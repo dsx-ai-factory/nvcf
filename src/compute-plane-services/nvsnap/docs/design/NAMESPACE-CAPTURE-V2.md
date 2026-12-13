@@ -884,6 +884,16 @@ cannot serve again.
   checked, and once the restore succeeded it is written for the
   placeholder (`writeRegistrations`, `writeRestoredRegistrations`): named
   after the placeholder, owned by it, at its address, in its namespace.
+  It is checked and moved by the schema every restore uses
+  (`registration_schema.go` `registrationSchema`, `moveRegistration`; see
+  ARCHITECTURE.md): an `addr` field's host must be the captured pod's own
+  address or name and becomes the placeholder's; a Dynamo namespace is
+  copied, and refuses a restore into another namespace when it holds the
+  captured Kubernetes namespace; everything else is copied unread. A
+  field the schema does not list refuses the restore with
+  `REGISTRATION_SCHEMA_UNKNOWN`, and the namespace starts cold. The
+  record's Services (`Record.Services`) are not read for this: they
+  serve the Service move below.
   Every GPU member's placeholder is passed, so one that registers through
   Kubernetes with none kept fails the restore as a backstop. If it cannot
   be checked, the namespace starts cold; if it cannot be written after

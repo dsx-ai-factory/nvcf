@@ -413,122 +413,52 @@ is a group record: a ConfigMap naming every member's checkpoint
    (`criu_group.go` `replaceColliding`).
    A Dynamo rank on Kubernetes discovery (`DYN_DISCOVERY_BACKEND=kubernetes`)
    gets its captured `DynamoWorkerMetadata` back, owned by its placeholder.
-   The restore rewrites only what is the pod's host, by the field it
-   stands in (`regField.role`) and the value's structure (`hostPosition`):
-   - Where a peer connects (`transport.tcp`, `transport.config.endpoint`,
-     `bootstrap_host`, and every field at any depth below
-     `runtime_data.router_hint_source_control_endpoints`), the pod's host
-     moves in every form: an address, `host:port`, `host:port/path`, a URL,
-     a qualified name, or its bare hostname. A peer field wins over a name
-     key (`transport.endpoint` is a peer field).
-   - A name (`display_name`, `name`, `model`, `model_name`,
-     `served_model_name`, `slug`, `source_path`, `namespace`, `component`,
-     `endpoint`, `topic`, `stable_routing_id`, and a transport's `kind`)
-     never moves: the restored process answers to it. It is judged as
-     text is (`judgeName`, percent-decoded too): any address (loopback
-     aside) in any spelling, the pod's qualified names, or a whole value
-     that is its hostname with a port (`worker-0:8080`) refuses the
-     registration, and the function starts cold; a name is never renamed.
-     Its bare hostname and other names pass, so a model may share the
-     pod's name.
-   - Under any other key a URL's host moves (read by `endpointHost` and
-     confirmed by `net/url`, as a model card file's `path`); a whole value
-     that is the pod's address or name in any other form is refused
-     (`podHostIn`), since whether it is a host would be a guess.
-   There the captured pod's
-   address becomes the placeholder's of the same family (compared parsed,
-   so every form matches), and its names become the placeholder's
-   (`podIdentity`, as in a group restore's `/etc/hosts`): its hostname,
-   its `<hostname>.<subdomain>.<namespace>.svc.<domain>` name and its pod
-   DNS name (`10-0-0-5.<ns>.pod.<domain>`), namespace included. Nothing
-   else moves: a URL's path, query and fragment, a transport's path, JSON
-   keys and other text keep the captured text, which the restored process
-   still serves and answers to; a path is judged as text, percent-decoded
-   too (up to three levels; text encoded deeper is refused; a malformed
-   escape such as `%zz` stays literal and the valid ones around it are
-   decoded), as a second
-   endpoint may hide in it. A transport's `kind` (`Zmq`) is a name, never
-   a host. A pod, its Dynamo namespace and its model
-   may share one name: restored under a new hostname, the tokenizer URL's
-   path, the endpoint key and the namespace published under it still
-   agree. A bare hostname outside a host is a word no peer resolves, and
-   passes. Any other text that holds an address (loopback aside), the
-   pod's qualified names, another Kubernetes name in its namespace
-   (`<service>.<namespace>`, `….<namespace>.svc…`, `….<namespace>.pod…`)
-   or its node's name is refused at capture and at restore: which part is
-   a host would be a guess. So is a URL `net/url` rejects or reads
-   differently, where a peer connects or where its host names the pod. Where a peer connects (a transport,
-   a model card file URL) any host other than the pod's own address or
-   name is refused, whatever its spelling (`judgeHosts`). A record captured
-   before the pod's names were kept does not move or judge names, and is
-   refused when a pod DNS name of the pod, or a headless service's name of
-   its address (`10-0-0-5.<service>.<namespace>.svc…`), names another
-   namespace than the placeholder's. A restore into another namespace
-   never publishes a host that resolves differently there than at capture
-   (`namespaceLeak`). A pod's resolver searches its own namespace
-   first, so a namespace-local name is one label (a Service; `localhost`
-   and kubelet's other `/etc/hosts` names aside), two whose second is the
-   pod's subdomain, or two to four whose last is a Service of its
-   namespace: CoreDNS reads the labels before the Service as a pod's
-   hostname (`etcd-0.etcd`), a port and a protocol (`http.tcp.web`,
-   `_http._tcp.web`), or all three, for a headless and a ClusterIP
-   Service alike. Capture lists the namespace's Services once
-   and keeps their names, ExternalName ones aside, once per namespace in
-   the record (`kubeServices.<namespace>`). The restore also lists the
-   placeholder namespace's Services once: a name whose last label is one
-   of them resolves there through that Service (`nats.dynamo-system`
-   where that namespace has a Service `dynamo-system`), and is refused
-   too. When either list failed, the capture's does not fit the
-   registration budget, or it is missing, the whole restore into another
-   namespace is refused (`errServicesUnknown`) and the pod cold starts:
-   no name is judged without both lists. A restore into the capture's
-   own namespace needs neither. A namespace-local name, with or without
-   a port, is refused, and the instance falls back. The pod's own
-   `<hostname>.<subdomain>` names move, and only when the placeholder's
-   namespace has a headless Service named after the subdomain (the only
-   kind Kubernetes guarantees the name through); without one, or when
-   its Services are not known, they are refused too. Its bare hostname,
-   dotted or not, needs no Service. The rule does not parse a value, so
-   no wrapper hides a name from it: every key and value is
-   percent-decoded (up to eight levels), lower-cased and cut at every
-   character a DNS name cannot hold, and each token is judged where it
-   stands. A name qualified by the capture namespace
-   (`….<namespace>.svc…`, `….<namespace>.pod…`, an SRV name such as
-   `_client._tcp.etcd.<namespace>.svc`) is refused anywhere, as is a
-   dotted namespace-local name (with the Services not known, only in a
-   host's place) and, in a value, the short form `<service>.<namespace>`
-   (in a key or a name, in a host's place). A host's place is before a
-   port by number or name, after `//`, `@`, `=` or `:`, a whole element
-   of a `,`, `;` or `|` list, and, in a peer field, its head or any
-   element of a list split at white space too; quotes, brackets and angle
-   brackets are looked through, and a URL's userinfo is not a host. A
-   one-label token there is refused when it is a Service of either
-   namespace or the subdomain; any other label is refused behind `//`,
-   before a numeric port in a value (a model name such as `llama3:70` is
-   a name's, and a key's `cuda:0` passes), and in a peer field anywhere
-   but after `:` or `=`. Numbers and addresses (a whole IPv6 address, its
-   zone included, is blanked first) pass. An absolute name (`gateway.`,
-   `api.example.com.`) searches no namespace and passes unless it is
-   qualified by the capture namespace. A label with `_`, a path's segment
-   (`unix:/tmp/worker.etcd`) and a scheme (`tcp:`, `unix:`, `file:`) pass
-   unless they name a Service.
-   `<service>.<another namespace>`, a public name whose last label is no
-   Service, a name of five labels or more, and one with a trailing dot
-   resolve alike in every namespace and pass; `<service>.<the capture
-   namespace>` is refused at capture. A same-namespace restore is
-   unaffected. A
-   model name equal to the pod's hostname is a name field's and stays. A loopback address (`127.0.0.0/8`, `::1`) passes as it
-   is. A registration that would still name a captured address, any other
-   address, or another host where a peer connects is not written, and the
-   instance starts again (`movePod`, `moveHost`, `judgeHosts`).
-   Text that
-   reads as an address, such as a four-part version (`1.2.3.4`), refuses
-   the capture too: the pod starts cold. Every registration is written only once the restore succeeded
-   (its instance IDs are claimed, and its name checked, before): a
-   placeholder can look ready before its engine is restored. A write that
-   still fails after 30 s fails the restore
-   (`internal/agent/kube_discovery.go` `writeRegistrations`,
+   Every restore (in the capture's namespace, into another, and the
+   namespace restore) moves it leaf by leaf by one schema
+   (`internal/agent/registration_schema.go` `registrationSchema`,
+   `moveRegistration`), which lists the fields Dynamo writes, each with a
+   kind:
+   - `addr`, where a peer connects (an endpoint's `transport/tcp`, an event
+     channel's `transport/config/endpoint`, a model card file's `path`): parsed
+     strictly as `[scheme://]host:port[/path]`, no userinfo, query, fragment
+     or white space. The host must be one of the captured pod's addresses
+     (any form of it, an IPv4-mapped one too) or names (its hostname,
+     `<hostname>.<subdomain>[.<namespace>.svc…]`, its pod DNS name
+     `10-0-0-5.<ns>.pod.<domain>`), and becomes the placeholder's of the
+     same family or kind; the path is the server's and is kept. Any other
+     host refuses the capture, and the restore of a record that holds one.
+   - `host`, an SGLang prefill worker's bootstrap host
+     (`runtime_config/disaggregated_endpoint/bootstrap_host`): as `addr`,
+     and the host may also stand alone, with no port.
+   - `dynns`, the Dynamo namespace (an instance's `namespace`, and the keys
+     of the registration maps): copied unchanged. A value that holds the
+     captured pod's Kubernetes namespace refuses a restore into another
+     namespace, where the restored process would answer under the old
+     one; in the capture's own namespace (the identity restore's only
+     target) it holds and is copied.
+   - `data`, everything else (names, numbers, checksums, flags): copied
+     unchanged, never read.
+   A field the schema does not list refuses the restore with
+   `REGISTRATION_SCHEMA_UNKNOWN` naming it: it could hold the pod's
+   address. A capture keeps such a registration and records it as not
+   restorable (`rankRegistrations.Unrestorable`); its restore refuses
+   before it runs and the pod starts cold. When Dynamo adds a field, its
+   restores start cold until the field is listed. Every registration is
+   written only once the restore succeeded (its instance IDs are claimed,
+   and its name checked, before): a placeholder can look ready before its
+   engine is restored. A write that still fails after 30 s fails the
+   restore (`internal/agent/kube_discovery.go` `writeRegistrations`,
    `writeRestoredRegistrations`, `unregisterRestored`).
+   A restore is restored only once its commit lands
+   (`internal/agent/restore_publish.go`): for a group restore the
+   compare-and-swap on the attempt's home record that its attempt still
+   owns, for a lone restore the restored mark bound to the pod's UID.
+   Every write before it (watches, registrations, marks) first checks the
+   attempt still owns the restore and registers its undo; any exit
+   without the commit (an error, a NotFound, a takeover) runs the one
+   undo path, which deletes the registrations, disposes of the pods and
+   records the failure. Writes after the commit are bookkeeping: a
+   failure there is logged and the restore stands.
 4. A namespace capture restored into another namespace (namespace capture v2)
    maps the captured namespace's Services to the new namespace's before
    any member restores. A restored process keeps the names it built from
