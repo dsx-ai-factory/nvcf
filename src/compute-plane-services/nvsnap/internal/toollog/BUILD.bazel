@@ -18,7 +18,9 @@ go_test(
         "bounds_test.go",
         "keep_names_test.go",
         "toollog_test.go",
+        "work_bounds_test.go",
         "work_test.go",
     ],
     embed = [":toollog"],
+    deps = ["//src/compute-plane-services/nvsnap/internal/report"],
 )

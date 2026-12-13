@@ -441,30 +441,40 @@ func enforceBounds(root string, keep ...string) {
 	var files []file
 	var dirs []string
 	var total int64
+	work := filepath.Join(root, WorkDir)
+	pinned := 0 // files of live work directories: counted, never pruned
 	_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return nil
 		}
 		if d.IsDir() {
-			if p == filepath.Join(root, WorkDir) {
-				return fs.SkipDir
-			}
-			if p != root {
+			// Work directories are counted, and a live run's is pinned;
+			// none is removed here, even empty (a tool may still create
+			// files in it): Remove and Sweep do that.
+			if p != root && p != work && filepath.Dir(p) != work && !strings.HasPrefix(p, work+"/") {
 				dirs = append(dirs, p)
 			}
 			return nil
 		}
-		if fi, ierr := d.Info(); ierr == nil {
-			files = append(files, file{p, fi.Size(), fi.ModTime()})
-			total += fi.Size()
+		fi, ierr := d.Info()
+		if ierr != nil {
+			return nil
 		}
+		total += fi.Size()
+		if rel, err := filepath.Rel(work, p); err == nil && !strings.HasPrefix(rel, "..") {
+			if run, _, _ := strings.Cut(rel, "/"); liveWork[filepath.Join(work, run)] {
+				pinned++
+				return nil
+			}
+		}
+		files = append(files, file{p, fi.Size(), fi.ModTime()})
 		return nil
 	})
-	if len(files) <= MaxFiles && total <= MaxTotalBytes {
+	if len(files)+pinned <= MaxFiles && total <= MaxTotalBytes {
 		return
 	}
 	sort.SliceStable(files, func(i, j int) bool { return files[i].at.Before(files[j].at) })
-	n := len(files)
+	n := len(files) + pinned
 	for _, f := range files {
 		if n <= MaxFiles && total <= MaxTotalBytes {
 			break

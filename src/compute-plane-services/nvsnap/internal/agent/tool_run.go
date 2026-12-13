@@ -429,17 +429,26 @@ func (c Config) CheckToolLogDir() error {
 // SecurePrivateDirs makes every private directory (privateDirs) private
 // whatever created it (a hostPath volume is made 0755 by the kubelet):
 // owned by the agent's user (root in the chart), mode 0700, set through a
-// descriptor of the directory (toollog.SecureDir). An error means the
-// agent must not start.
+// descriptor of the directory (toollog.SecureDir); then it proves each
+// takes a directory and a file (toollog.Probe): a read-only mount already
+// 0700 passes the first and fails the second. An error means the agent
+// must not start (private_dir_unsafe): restores and net-unlock need a
+// work directory in the tool log.
 func (c Config) SecurePrivateDirs() error {
 	private := c.privateDirs()
 	for _, f := range slices.Sorted(maps.Keys(private)) {
 		if err := toollog.SecureDir(private[f]); err != nil {
 			return fmt.Errorf("%s: %w", f, err)
 		}
+		if err := probeDir(private[f]); err != nil {
+			return fmt.Errorf("%s: not writable: %w", f, err)
+		}
 	}
 	return nil
 }
+
+// probeDir is toollog.Probe; tests stand in a read-only mount.
+var probeDir = toollog.Probe
 
 // criuDumpFailed is the failure err of a pid-namespace dump into dir, with
 // CRIU's dump.log there in the tool log.

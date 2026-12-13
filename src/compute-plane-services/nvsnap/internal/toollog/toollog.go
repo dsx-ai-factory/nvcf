@@ -321,8 +321,14 @@ func Sweep(before time.Time, keep func(record string) bool) int {
 	for _, e := range ents {
 		if e.Name() == FailedDir || e.Name() == WorkDir {
 			// Failed runs' files, and work directories a crash left, go
-			// by age alone: no record keeps them.
-			n += sweepDir(filepath.Join(cfg.dir, e.Name()), before, func(string) bool { return false })
+			// by age alone: no record keeps them. A live run's work
+			// directory stays.
+			dir := filepath.Join(cfg.dir, e.Name())
+			n += sweepDir(dir, before, func(name string) bool {
+				capMu.Lock()
+				defer capMu.Unlock()
+				return liveWork[filepath.Join(dir, name)]
+			})
 			continue
 		}
 		info, err := e.Info()

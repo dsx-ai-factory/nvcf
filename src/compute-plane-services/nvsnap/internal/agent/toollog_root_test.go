@@ -21,6 +21,7 @@ package agent
 
 import (
 	"bytes"
+	"errors"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -31,6 +32,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -414,5 +416,34 @@ func TestSecurePrivateDirs(t *testing.T) {
 	c.ToolLogDir = link
 	if err := c.SecurePrivateDirs(); err == nil {
 		t.Error("a symlinked tool log directory was accepted")
+	}
+}
+
+// A private directory already 0700 but not writable (a read-only mount)
+// is refused at startup: restores and net-unlock need a work directory in
+// the tool log. The probe stands in for the mount (making one needs root).
+func TestSecurePrivateDirs_ProvesWritable(t *testing.T) {
+	dir := t.TempDir()
+	c := Config{CheckpointDir: filepath.Join(dir, "ckpt"), ToolLogDir: filepath.Join(dir, "tool-logs")}
+	if err := os.Mkdir(c.ToolLogDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	probed := map[string]bool{}
+	orig := probeDir
+	t.Cleanup(func() { probeDir = orig })
+	probeDir = func(d string) error {
+		probed[d] = true
+		return syscall.EROFS
+	}
+	err := c.SecurePrivateDirs()
+	if !errors.Is(err, syscall.EROFS) || !probed[c.ToolLogDir] {
+		t.Fatalf("a read-only tool log: %v (probed %v)", err, probed)
+	}
+	if v := PrivateDirsVerdict(err); v.Ready || v.Result != DataFSPrivateDirUnsafe {
+		t.Errorf("verdict %+v: want blocked, %s", v, DataFSPrivateDirUnsafe)
+	}
+	probeDir = orig
+	if err := c.SecurePrivateDirs(); err != nil {
+		t.Errorf("a writable tool log: %v", err)
 	}
 }

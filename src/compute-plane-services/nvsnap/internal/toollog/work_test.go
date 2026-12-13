@@ -5,6 +5,7 @@ package toollog
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -16,7 +17,7 @@ import (
 // bounds while the tool runs, removed by its owner, and swept by age when
 // a crash left it.
 func TestNewWork(t *testing.T) {
-	if _, err := NewWork(context.Background(), "restore"); err != ErrNotConfigured {
+	if _, err := NewWork(context.Background(), "restore"); !errors.Is(err, ErrNotConfigured) {
 		t.Fatalf("no tool log: %v", err)
 	}
 	root := t.TempDir()
@@ -58,13 +59,24 @@ func TestNewWork(t *testing.T) {
 	}
 	var nilWork *Work
 	nilWork.Remove()
-	// A work directory a crash left goes with age.
-	old := time.Now().Add(-8 * 24 * time.Hour)
-	if err := os.Chtimes(w.Dir(), old, old); err != nil {
+	// A work directory a crash left (an earlier process made it) goes
+	// with age; a live run's stays.
+	crashed := filepath.Join(root, WorkDir, "ck1.restore.crashed")
+	if err := os.Mkdir(crashed, 0o700); err != nil {
 		t.Fatal(err)
 	}
+	old := time.Now().Add(-8 * 24 * time.Hour)
+	for _, d := range []string{w.Dir(), crashed} {
+		if err := os.Chtimes(d, old, old); err != nil {
+			t.Fatal(err)
+		}
+	}
 	Sweep(time.Now().Add(-7*24*time.Hour), func(string) bool { return true })
-	if _, err := os.Stat(w.Dir()); !os.IsNotExist(err) {
+	if _, err := os.Stat(crashed); !os.IsNotExist(err) {
 		t.Errorf("Sweep left a work directory a week old: %v", err)
 	}
+	if _, err := os.Stat(w.Dir()); err != nil {
+		t.Errorf("Sweep removed a live run's work directory: %v", err)
+	}
+	w.Remove()
 }
