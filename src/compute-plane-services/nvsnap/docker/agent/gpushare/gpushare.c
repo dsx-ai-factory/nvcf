@@ -2654,17 +2654,23 @@ static void gate_enter(struct gate *g)
         __atomic_add_fetch(&g->inflight, 1, __ATOMIC_SEQ_CST);
         if (!__atomic_load_n(&g->closed, __ATOMIC_SEQ_CST)) return;
         __atomic_sub_fetch(&g->inflight, 1, __ATOMIC_SEQ_CST);
+        /* Not cancellable while it waits: an app thread cancelled in the
+         * wait would leave with gate_mu held and counted as waiting; it is
+         * cancelled after, at a cancellation point of its own. */
+        int cs;
+        pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cs);
         pthread_mutex_lock(&gate_mu);
         g->waiting++;
         while (g->closed && !g->pass) pthread_cond_wait(&gate_cv, &gate_mu);
         g->waiting--;
-        if (g->closed) {  /* let through by "step" */
+        int passed = g->closed;
+        if (passed) {  /* let through by "step" */
             g->pass--;
             __atomic_add_fetch(&g->inflight, 1, __ATOMIC_SEQ_CST);
-            pthread_mutex_unlock(&gate_mu);
-            return;
         }
         pthread_mutex_unlock(&gate_mu);
+        pthread_setcancelstate(cs, NULL);
+        if (passed) return;
     }
 }
 

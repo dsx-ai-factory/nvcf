@@ -915,7 +915,8 @@ rollback.
   block in its flush (FUSE, NFS). Its request is on the heap, never on the
   asker's stack, and the handoff cannot be cancelled while it holds the
   handoff lock or the memory gate (an app thread cancelled there is
-  cancelled after). While 4 senders are still closing, a handoff is
+  cancelled after). No app thread is cancelled while it waits at a closed
+  gate either: it would leave with the gate's lock held. While 4 senders are still closing, a handoff is
   refused at once instead of waited for: the export has no reference, the
   process is not checkpointed from then on (`quiesce` and `void` answer
   `err keeper handoff refused (...)`), the keeper stays `up`, and later

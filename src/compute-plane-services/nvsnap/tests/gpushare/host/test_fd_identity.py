@@ -616,7 +616,10 @@ static void *rc_main(void *x)
 static volatile int cancel_exported;
 static void *cancel_main(void *a)
 {
-    if (a) {  /* cancelrdma: a verbs file handed over (libnvsnap_ibv's call) */
+    if (a == (void *)2) {  /* cancelgateunmap: another wrapper in the memory gate */
+        w_unmap(0x7f0000000000ULL, 2UL << 20);
+        __atomic_store_n(&cancel_exported, 1, __ATOMIC_SEQ_CST);
+    } else if (a) {  /* cancelrdma: a verbs file handed over (libnvsnap_ibv's call) */
         int fd = memfd_create("verbs", MFD_CLOEXEC);
         if (fd >= 0) nvsnap_gpushare_rdma_fd(fd, 1), __atomic_store_n(&cancel_exported, 1, __ATOMIC_SEQ_CST);
     } else if (exp_fd(8) >= 0) __atomic_store_n(&cancel_exported, 1, __ATOMIC_SEQ_CST);
@@ -1566,7 +1569,7 @@ int main(int argc, char **argv)
                blocked, ks, q, after, d2, kst());
         return 0;
     }
-    if (!strcmp(c, "cancelgate")) {
+    if (!strcmp(c, "cancelgate") || !strcmp(c, "cancelgateunmap")) {
         /* Review of #4189 (pass 21, N0): an app thread is cancelled while
          * its export waits at the closed memory gate. After the gate opens:
          * the export went through, nothing of the gate or the handoff lock
@@ -1579,7 +1582,7 @@ int main(int argc, char **argv)
         pthread_mutex_unlock(&klmu);
         if (gate_close(&mgate, 1000)) return 3;
         pthread_t t;
-        if (pthread_create(&t, NULL, cancel_main, NULL)) return 3;
+        if (pthread_create(&t, NULL, cancel_main, strcmp(c, "cancelgate") ? (void *)2 : NULL)) return 3;
         int in = 0;
         for (int i = 0; i < 2000 && !in; i++) {
             pthread_mutex_lock(&gate_mu);
@@ -2052,10 +2055,14 @@ class FdIdentity(unittest.TestCase):
         # Review of #4189 (pass 21, N0): cancelled while its export waits
         # at the closed memory gate, the thread goes through once it opens
         # and is cancelled after; the gate's lock and counts are whole.
-        out = self.probe("cancelgate")
-        self.assertEqual(out["in"], "1", "the export never waited at the gate: %s" % out)
-        self.assertEqual((out["kmu_free"], out["gate_inflight"], out["gate_waiting"]), ("1", "0", "0"), out)
-        self.assertEqual((out["exported"], out["kept"], out["kstate"], out["cancelled"]), ("1", "1", "up", "1"), out)
+        # The same for another wrapper in the gate (cuMemUnmap).
+        for case, kept in (("cancelgate", "1"), ("cancelgateunmap", "0")):
+            with self.subTest(case=case):
+                out = self.probe(case)
+                self.assertEqual(out["in"], "1", "the call never waited at the gate: %s" % out)
+                self.assertEqual((out["kmu_free"], out["gate_inflight"], out["gate_waiting"]), ("1", "0", "0"), out)
+                self.assertEqual((out["exported"], out["kept"], out["kstate"], out["cancelled"]),
+                                 ("1", kept, "up", "1"), out)
 
     def test_senders_still_closing_hold_off_the_checkpoint_until_done(self):
         # Review of #4189 (pass 21): a sender still closing its copy of the
