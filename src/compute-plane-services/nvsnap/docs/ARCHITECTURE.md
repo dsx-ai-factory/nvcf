@@ -470,10 +470,16 @@ is a group record: a ConfigMap naming every member's checkpoint
      one; in the capture's own namespace (the identity restore's only
      target) it holds and is copied.
    - `service`, another service's address (the Mooncake master's KV
-     events endpoint, a ZMQ broker's endpoints): a service of the
-     captured pod's namespace (`<service>.<namespace>.svc[.<domain>]`)
-     is named in the restored pod's namespace, one of the captured pod's
-     own addresses or names moves as an `addr`, anything else is copied.
+     events endpoint, a ZMQ broker's endpoints): a host that is the pod's
+     or a group member's own address or name (its FQDN included) moves as
+     an `addr`'s; any other service of the captured pod's namespace
+     (`<service>.<namespace>.svc[.<domain>]`) is named in the restored
+     pod's namespace; anything else is copied.
+   Every kind with a host part (`addr`, `host`, `embedded_addr`,
+   `host_tag`, `service`) parses the value once into its parts and moves
+   the host as captured, by the group's map first (`moveHost`); the
+   namespace label is renamed only for a host of no member, so a rename
+   never hides a member's name from its move.
    - `data`, everything else (names, numbers, checksums, flags, a card's
      `user_data` as a whole): copied unchanged. In a restore into another
      namespace, a `data` value naming a service of the captured pod's

@@ -501,7 +501,7 @@ func moveLeaves(v any, path []string, from, to podIdentity) (any, error) {
 			}
 			return moved, nil
 		}
-		moved, err := moveOwnHost(h, from, to)
+		moved, err := moveHost(h, from, to, refuseForeign)
 		if err != nil {
 			return nil, fmt.Errorf("%s: %w", at, err)
 		}
@@ -540,7 +540,7 @@ func moveLeaves(v any, path []string, from, to podIdentity) (any, error) {
 		if b := strings.TrimSuffix(strings.TrimPrefix(host, "["), "]"); b != host {
 			host = b
 		}
-		moved, err := moveOwnHost(host, from, to)
+		moved, err := moveHost(host, from, to, refuseForeign)
 		if err != nil {
 			return nil, fmt.Errorf("%s: %w", at, err)
 		}
@@ -638,68 +638,131 @@ func isLabelByte(b byte) bool {
 	return b == '-' || b >= 'a' && b <= 'z' || b >= '0' && b <= '9'
 }
 
-// moveService returns a, a leafService value, as the restored pod's: a
-// service of the captured pod's namespace named in the restored pod's
-// namespace (only the namespace label changes); one of the captured pod's
-// own addresses or names moved (moveAddr, or moveOwnHost for a bare
-// host); anything else copied. A cross-namespace value that still names
-// a service of the source namespace after (it named two) refuses, as
-// checkSourceService does.
-func moveService(a string, from, to podIdentity) (string, error) {
-	if from.Namespace != "" && !strings.EqualFold(from.Namespace, to.Namespace) {
-		if i, ok := sourceServiceAt(a, from.Namespace); ok {
-			a = a[:i+1] + to.Namespace + a[i+1+len(from.Namespace):]
-		}
-		if _, ok := sourceServiceAt(a, from.Namespace); ok {
-			return "", fmt.Errorf("%w: %q names more than one service in the captured pod's namespace %q", errRegistrationSourceNamespace, a, from.Namespace)
-		}
-	}
-	if moved, err := moveAddr(a, from, to); err == nil {
-		return moved, nil
-	}
-	if moved, err := moveOwnHost(a, from, to); err == nil {
-		return moved, nil
-	}
-	return a, nil
-}
+// endpoint is an address value in its parts: [scheme://]host:port[/path].
+type endpoint struct{ scheme, host, port, path string }
 
-// moveAddr returns s, an addr leaf, with its host, one of from's own
-// addresses or names, as to's. s is parsed strictly:
-// [scheme://]host:port[/path], the host an address (an IPv6 one in
-// brackets) or a DNS name, the port a number; no userinfo, query,
-// fragment or white space anywhere. The path is the server's and is
-// kept. Any other shape, or a host that is not from's, fails.
-func moveAddr(s string, from, to podIdentity) (string, error) {
-	scheme, rest := "", s
+// parseEndpoint parses s strictly: [scheme://]host:port[/path], the host an
+// address (an IPv6 one in brackets) or a DNS name, the port a number; no
+// userinfo, query, fragment or white space anywhere. The path is the
+// server's.
+func parseEndpoint(s string) (endpoint, error) {
+	var e endpoint
+	rest := s
 	if i := strings.Index(s, "://"); i >= 0 {
-		scheme, rest = s[:i+3], s[i+3:]
+		e.scheme, rest = s[:i+3], s[i+3:]
 		if !uriSchemeRe.MatchString(s[:i]) {
-			return "", fmt.Errorf("address %q: not a URL scheme", s)
+			return e, fmt.Errorf("address %q: not a URL scheme", s)
 		}
 	}
-	auth, path := rest, ""
+	auth := rest
 	if j := strings.IndexByte(rest, '/'); j >= 0 {
-		auth, path = rest[:j], rest[j:]
+		auth, e.path = rest[:j], rest[j:]
 	}
 	if strings.ContainsAny(auth, "@?#") {
-		return "", fmt.Errorf("address %q: not host:port", s)
+		return e, fmt.Errorf("address %q: not host:port", s)
 	}
-	if strings.ContainsAny(path, "?#") || strings.ContainsFunc(s, unicode.IsSpace) {
+	if strings.ContainsAny(e.path, "?#") || strings.ContainsFunc(s, unicode.IsSpace) {
 		// One endpoint and its path: no query, fragment or second address.
-		return "", fmt.Errorf("address %q: more than [scheme://]host:port[/path]", s)
+		return e, fmt.Errorf("address %q: more than [scheme://]host:port[/path]", s)
 	}
-	host, port, err := net.SplitHostPort(auth)
+	var err error
+	if e.host, e.port, err = net.SplitHostPort(auth); err != nil {
+		return e, fmt.Errorf("address %q: %w", s, err)
+	}
+	if n, err := strconv.Atoi(e.port); err != nil || n < 1 || n > 65535 || strconv.Itoa(n) != e.port {
+		return e, fmt.Errorf("address %q: port %q", s, e.port)
+	}
+	return e, nil
+}
+
+func (e endpoint) String() string { return e.scheme + net.JoinHostPort(e.host, e.port) + e.path }
+
+// foreignHost is what moveHost does with a host of no member of the group.
+type foreignHost int
+
+const (
+	// refuseForeign refuses it: an address the worker serves at.
+	refuseForeign foreignHost = iota
+	// serviceForeign names a service of the captured pod's namespace in
+	// the restored pod's (only its namespace label changes) and copies
+	// any other: another service's address.
+	serviceForeign
+)
+
+// moveHost is the one move of a host part of a value, whatever its kind
+// (addr, host, embedded_addr, host_tag, service): host as captured is
+// first moved as one of the group's own addresses or names
+// (moveOwnHost: the pod's, or another member's, by the group's map);
+// only a host of no member is then judged by foreign. A namespace
+// rewrite never runs first, so it never hides a member's name from its
+// move.
+func moveHost(host string, from, to podIdentity, foreign foreignHost) (string, error) {
+	if groupOwnsHost(from, host) || foreign == refuseForeign {
+		return moveOwnHost(host, from, to)
+	}
+	if from.Namespace != "" && !strings.EqualFold(from.Namespace, to.Namespace) {
+		if i, ok := sourceServiceAt(host, from.Namespace); ok {
+			return host[:i+1] + to.Namespace + host[i+1+len(from.Namespace):], nil
+		}
+	}
+	return host, nil
+}
+
+// groupOwnsHost reports whether host is an address or name of from or of
+// a member of its group.
+func groupOwnsHost(from podIdentity, host string) bool {
+	if ownsHost(from, host) {
+		return true
+	}
+	for _, m := range from.Members {
+		if ownsHost(m.From, host) {
+			return true
+		}
+	}
+	return false
+}
+
+// moveService returns a, a leafService value, as the restored pod's, its
+// parts moved from the value as captured (moveHost, serviceForeign): an
+// endpoint ([scheme://]host:port[/path]) or a bare host whose host is a
+// member's moves to that member's; one naming a service of the captured
+// pod's namespace names it in the restored pod's; any other is copied. A
+// cross-namespace value that still names a service of the source
+// namespace after (in its path, or a shape that is neither) refuses, as
+// checkSourceService does.
+func moveService(a string, from, to podIdentity) (string, error) {
+	moved := a
+	if e, err := parseEndpoint(a); err == nil {
+		if e.host, err = moveHost(e.host, from, to, serviceForeign); err != nil {
+			return "", err
+		}
+		moved = e.String()
+		if _, ok := sourceServiceAt(e.path, from.Namespace); ok && !strings.EqualFold(from.Namespace, to.Namespace) {
+			return "", fmt.Errorf("%w: %q names more than one service in the captured pod's namespace %q", errRegistrationSourceNamespace, a, from.Namespace)
+		}
+	} else if _, err := netip.ParseAddr(a); err == nil || dnsName(a) {
+		if moved, err = moveHost(a, from, to, serviceForeign); err != nil {
+			return "", err
+		}
+	} else if err := checkSourceService(a, "a service address", from, to); err != nil {
+		return "", err
+	}
+	return moved, nil
+}
+
+// moveAddr returns s, an addr leaf (parseEndpoint), with its host, one of
+// the group's own addresses or names, as the restored one (moveHost,
+// refuseForeign). The path is the server's and is kept. Any other shape,
+// or a host of no member, fails.
+func moveAddr(s string, from, to podIdentity) (string, error) {
+	e, err := parseEndpoint(s)
 	if err != nil {
+		return "", err
+	}
+	if e.host, err = moveHost(e.host, from, to, refuseForeign); err != nil {
 		return "", fmt.Errorf("address %q: %w", s, err)
 	}
-	if n, err := strconv.Atoi(port); err != nil || n < 1 || n > 65535 || strconv.Itoa(n) != port {
-		return "", fmt.Errorf("address %q: port %q", s, port)
-	}
-	moved, err := moveOwnHost(host, from, to)
-	if err != nil {
-		return "", fmt.Errorf("address %q: %w", s, err)
-	}
-	return scheme + net.JoinHostPort(moved, port) + path, nil
+	return e.String(), nil
 }
 
 // moveFile returns f, a model card file's location, as the restored

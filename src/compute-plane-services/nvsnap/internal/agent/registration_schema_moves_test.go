@@ -272,3 +272,65 @@ func TestWriteRegistrations_AGroupMovesEveryMembersAddress(t *testing.T) {
 		t.Error("a lone rank naming another pod's address was captured")
 	}
 }
+
+// A service leaf, or a host in any composite kind, that holds the
+// worker's own or a group member's FQDN moves to the restored member's
+// name in place and across namespaces: the host is moved from the value
+// as captured (the group's map first), the namespace only after, so the
+// rename never hides the name from its move. Values from the #4187 delta
+// review (mooncake kv_events_endpoint, ZMQ xsub/xpub).
+func TestRegistrationSchema_AMembersFQDNMovesAcrossNamespaces(t *testing.T) {
+	withService := func(ep string) func(map[string]any) {
+		return func(m map[string]any) {
+			runtimeData(m)["sglang_hicache_mooncake"] = map[string]any{"backend": "mooncake", "kv_events_endpoint": ep}
+			m["data"].(map[string]any)["event_channels"].(map[string]any)["kv"].(map[string]any)["transport"].(map[string]any)["config"].(map[string]any)["xsub_endpoints"] = []any{ep}
+		}
+	}
+	gotService := func(out map[string]any) []any {
+		cfg := out["data"].(map[string]any)["event_channels"].(map[string]any)["kv"].(map[string]any)["transport"].(map[string]any)["config"].(map[string]any)
+		return []any{runtimeData(out)["sglang_hicache_mooncake"].(map[string]any)["kv_events_endpoint"], cfg["xsub_endpoints"].([]any)[0]}
+	}
+	move := func(ep string, from, to podIdentity) map[string]any {
+		t.Helper()
+		spec := workerSpec(from.IPs[0])
+		withService(ep)(spec)
+		raw, err := json.Marshal(spec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out, err := moveRegistration(raw, from, to)
+		if err != nil {
+			t.Fatalf("%s into %s: %v", ep, to.Namespace, err)
+		}
+		return out
+	}
+	from := podIdentity{IPs: []string{"10.0.0.1"}, Hostname: "w-old", Subdomain: "hl", Namespace: "a"}
+	m0f := podIdentity{IPs: []string{"10.0.0.1"}, Hostname: "w-0", Subdomain: "hl", Namespace: "a"}
+	m1f := podIdentity{IPs: []string{"10.0.0.2"}, Hostname: "w-1", Subdomain: "hl", Namespace: "a"}
+	for _, ns := range []string{"a", "b"} {
+		to := podIdentity{IPs: []string{"10.0.0.9"}, Hostname: "w-new", Subdomain: "hl", Namespace: ns}
+		for ep, want := range map[string]string{
+			"tcp://w-old.hl.a.svc.cluster.local:5557": "tcp://w-new.hl." + ns + ".svc.cluster.local:5557",
+			"tcp://w-old.hl.a.svc:5555":               "tcp://w-new.hl." + ns + ".svc:5555",
+			"w-old.hl.a.svc.cluster.local":            "w-new.hl." + ns + ".svc.cluster.local",
+			"tcp://other.a.svc:5555":                  "tcp://other." + ns + ".svc:5555",
+		} {
+			out := move(ep, from, to)
+			for _, got := range gotService(out) {
+				if got != want {
+					t.Errorf("own FQDN into %s: %s moved to %v, want %s", ns, ep, got, want)
+				}
+			}
+		}
+		m0t := podIdentity{IPs: []string{"10.0.1.1"}, Hostname: "w-0x", Subdomain: "hl", Namespace: ns}
+		m1t := podIdentity{IPs: []string{"10.0.1.2"}, Hostname: "w-1x", Subdomain: "hl", Namespace: ns}
+		olds := groupMoves([]podIdentity{m0f, m1f}, []podIdentity{m0t, m1t})
+		ep, want := "tcp://w-1.hl.a.svc.cluster.local:5557", "tcp://w-1x.hl."+ns+".svc.cluster.local:5557"
+		out := move(ep, olds[0], m0t)
+		for _, got := range gotService(out) {
+			if got != want {
+				t.Errorf("member FQDN into %s: %s moved to %v, want %s", ns, ep, got, want)
+			}
+		}
+	}
+}
