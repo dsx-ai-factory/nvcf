@@ -2010,6 +2010,46 @@ int main(int argc, char **argv)
         printf("opened=%d errno_set=%d contexts=%d\n", x != NULL, e != 0, nvsnap_ibv_count());
         return 0;
     }
+    if (!strcmp(c, "wakereuse")) {
+        /* R1: every eventfd the library added to the app's table for a
+         * device NCCL opens is closed by the app and its number reused for
+         * the write end of the app's own pipe (a double close, then a
+         * pipe2). A suspend's wake and NCCL's close of the device must not
+         * write into the app's pipe or close it. */
+        char was[4096], now[4096];
+        memset(was, 0, sizeof(was)), memset(now, 0, sizeof(now));
+        for (int f = 0; f < 4096; f++) was[f] = fcntl(f, F_GETFD) >= 0;
+        up(0);
+        int rd[64], wr[64], n = 0;
+        for (int f = 3; f < 4096 && n < 64; f++) {
+            char p[64], l[64];
+            snprintf(p, sizeof(p), "/proc/self/fd/%d", f);
+            ssize_t k = readlink(p, l, sizeof(l) - 1);
+            if (was[f] || k <= 0) continue;
+            l[k] = 0;
+            if (strcmp(l, "anon_inode:[eventfd]")) continue;
+            int q[2];
+            if (pipe2(q, O_CLOEXEC | O_NONBLOCK)) return 3;
+            close(f);
+            dup2(q[1], f);
+            close(q[1]);
+            rd[n] = q[0], wr[n++] = f;
+        }
+        int s = stop_calls(rep, sizeof(rep));
+        reopen();
+        int c2 = ibv_close_device(ctx);
+        int written = 0, lost = 0;
+        for (int i = 0; i < n; i++) {
+            char b[64];
+            written += read(rd[i], b, sizeof(b)) > 0;
+            char p[64], l[64];
+            snprintf(p, sizeof(p), "/proc/self/fd/%d", wr[i]);
+            ssize_t k = readlink(p, l, sizeof(l) - 1);
+            lost += k <= 0 || strncmp(l, "pipe:", 5);
+        }
+        printf("wakes_in_app_table=%d stop=%d close=%d written=%d app_files_lost=%d\n", n, s, c2, written, lost);
+        return 0;
+    }
     return 2;
 }
 """
@@ -2752,6 +2792,16 @@ class Ibv(unittest.TestCase):
     def test_open_without_a_wake_fails(self):
         out = self.probe("noeventfd")
         self.assertEqual((out["opened"], out["errno_set"], out["contexts"]), ("0", "1", "0"), out)
+
+    def test_app_reusing_a_wake_eventfds_number_keeps_its_pipe(self):
+        # R1: the wake that stops an async event wait is not a number the
+        # app can close and reuse; a suspend never writes into, and NCCL's
+        # close never closes, the app's file put at that number.
+        out = self.probe("wakereuse")
+        self.assertEqual((out["stop"], out["close"]), ("0", "0"), out)
+        self.assertEqual(out["written"], "0", "a suspend wrote into the app's pipe: %s" % out)
+        self.assertEqual(out["app_files_lost"], "0", "closing the device closed the app's pipe: %s" % out)
+        self.assertEqual(out["wakes_in_app_table"], "0", "the wake is a number in the app's table: %s" % out)
 
 
 if __name__ == "__main__":

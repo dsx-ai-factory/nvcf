@@ -2017,7 +2017,7 @@ class FdIdentity(unittest.TestCase):
         out = self.probe("t7b")
         self.assertEqual(out["copy_voided"], "0", out)
         # The import's copy of its fd (its exporter unproven) goes to the
-        # keeper too (test_import_ufd.py), whose kcmp check meets the denial
+        # keeper too (test_import_keeper.py), whose kcmp check meets the denial
         # first: the keeper is broken. Either way "void" refuses.
         self.assertTrue(out["void"].startswith("err_fd-identity-unproven") or
                         out["void"].startswith("err_keeper_broken"), out)
