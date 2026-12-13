@@ -45,7 +45,8 @@ var boundaryFields = []string{"password: %s", "password=%s", "api_key: %s", "tok
 	// (\u003e, \u0026); an escaped apostrophe in a single-quoted value;
 	// a backtick-quoted value holding "}".
 	`cfg:\\n  password: |\\n    w %s\\n  user: bob\\n`, `token: |2+\\r\\n  %s\\r\\n`, `api_key: \u003e-\n  w %s\n`,
-	`https://h.example/p?a=1\u0026code=%s#f`, `token: 'w\\'%s,c'`, "refresh_token:\t`w}%s`"}
+	`https://h.example/p?a=1\u0026code=%s#f`, `token: 'w\\'%s,c'`, "refresh_token:\t`w}%s`",
+	`password: 'w\u0027%s c'`}
 
 // boundaryRecord is a record of two credential fields, separated by
 // sep, and their values.
@@ -403,6 +404,11 @@ func TestStringReviewPassM(t *testing.T) {
 		{"M3", `{"u":"https://h.example/p?a=1` + `\` + `u0026code=QzM3a#QzM3b"}`},
 		{"M5", `"token: 'QzM5a\\'QzM5b,c\n'"`},
 		{"M6", "refresh_token:\t`QzM6a}QzM6b`"},
+		// A JSON-escaped apostrophe inside a single-quoted value: it
+		// decodes to an escaped one, which does not close the value.
+		{"u0027", `password: 'QzU1a` + `\` + `u0027QzTail'`},
+		{"u0027-json", `{"m":"password: 'QzU2a` + `\` + `u0027QzU2b c'"}`},
+		{"u0027-2x", `{"m":"{\"c\":\"password: 'QzU3a` + `\\` + `u0027QzU3b c'\"}"}`},
 	} {
 		if out := String(c.in); strings.Contains(out, "Qz") {
 			t.Errorf("%s: String(%s) = %s", c.id, c.in, out)
@@ -411,7 +417,7 @@ func TestStringReviewPassM(t *testing.T) {
 	// What is decoded: each \u escape of the five, at its depth; nothing
 	// else, and no run that is not a depth.
 	for in, want := range map[string]string{
-		`a\u0026b \u003E \u0027 \u0022`:      `a&b > ' \"`,
+		`a\u0026b \u003E \u0027 \u0022`:      `a&b > \' \"`,
 		`\\u0026 \\u0022`:                    `& \\\"`,
 		`\\\u0026 \u0041 \u00e9 u0026 \u002`: `\\\u0026 \u0041 \u00e9 u0026 \u002`,
 	} {

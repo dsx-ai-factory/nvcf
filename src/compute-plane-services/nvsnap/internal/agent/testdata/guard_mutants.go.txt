@@ -2,6 +2,7 @@ package agent
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"os/exec"
 	"strings"
@@ -49,4 +50,15 @@ func zzM6() error {
 	cmd.Stderr = &errOut
 	err := cmd.Run()
 	return fmt.Errorf("x: %w: %s", err, lastLines(errOut.String(), 4)) // M6: as gpu_probe.go
+}
+
+func zzM7(cmd *exec.Cmd) error {
+	payload, _ := cmd.Output()
+	var message = string(payload) // M7: derived with var
+	return errors.New(message)
+}
+
+func zzM8(cmd *exec.Cmd) error {
+	var payload, err = cmd.Output() // M8: Output with var
+	return fmt.Errorf("%w: %s", err, payload)
 }

@@ -180,3 +180,25 @@ func TestKillGroupOnCancel(t *testing.T) {
 		}
 	}
 }
+
+// A suspend that exited 0 finished, however much it printed: a stdout past
+// toolOutputMax does not make it a suspend that changed nothing, which
+// would leave a frozen source that nothing resumes.
+func TestGPUShareSuspendPastTheOutputBoundIsSuspended(t *testing.T) {
+	stopped := false
+	stubTool(t, func(ctx context.Context, args []string) (string, error) {
+		switch args[0] {
+		case "gpus":
+			return "GPU-1\n", nil
+		case "stop":
+			stopped = true
+			return "", nil
+		}
+		script := fmt.Sprintf(`head -c %d /dev/zero | tr '\0' 'x'; echo; echo suspended`, toolOutputMax+1<<20)
+		return runTool(exec.CommandContext(ctx, "sh", "-c", script), args)
+	})
+	gpus, suspended, err := gpushareSuspend(t.Context(), 1, []int{7}, "", logrus.NewEntry(logrus.New()))
+	if !suspended || err != nil || gpus != "GPU-1\n" || !stopped {
+		t.Errorf("suspend past the output bound: gpus=%q suspended=%v stopped=%v err=%v; want suspended, stopped, no error", gpus, suspended, stopped, err)
+	}
+}

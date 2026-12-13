@@ -139,6 +139,12 @@ func guardToolOutput(name string, src []byte) []guardFinding {
 		}
 		return false
 	}
+	// isOutputCall is whether e is a call of a cmd's Output or
+	// CombinedOutput.
+	isOutputCall := func(e ast.Expr) bool {
+		c, ok := e.(*ast.CallExpr)
+		return ok && (selName(c.Fun) == "Output" || selName(c.Fun) == "CombinedOutput")
+	}
 	for _, d := range f.Decls {
 		fn, ok := d.(*ast.FuncDecl)
 		if !ok || fn.Body == nil {
@@ -227,20 +233,29 @@ func guardToolOutput(name string, src []byte) []guardFinding {
 						})
 					}
 				}
-				if len(v.Rhs) == 1 {
-					if c, ok := v.Rhs[0].(*ast.CallExpr); ok && (selName(c.Fun) == "Output" || selName(c.Fun) == "CombinedOutput") && len(v.Lhs) > 0 {
-						tainted[selName(v.Lhs[0])] = true
-					}
+				if len(v.Rhs) == 1 && len(v.Lhs) > 0 && isOutputCall(v.Rhs[0]) {
+					tainted[selName(v.Lhs[0])] = true
+				}
+			case *ast.ValueSpec: // var out, err = cmd.Output()
+				if len(v.Values) == 1 && len(v.Names) > 0 && isOutputCall(v.Values[0]) {
+					tainted[v.Names[0].Name] = true
 				}
 			}
 			return true
 		})
 		for range 4 { // what is derived from a tainted value, directly
 			ast.Inspect(fn.Body, func(n ast.Node) bool {
-				if a, ok := n.(*ast.AssignStmt); ok {
+				switch a := n.(type) {
+				case *ast.AssignStmt:
 					for i, r := range a.Rhs {
 						if i < len(a.Lhs) && direct(r) {
 							tainted[selName(a.Lhs[i])] = true
+						}
+					}
+				case *ast.ValueSpec:
+					for i, r := range a.Values {
+						if i < len(a.Names) && direct(r) {
+							tainted[a.Names[i].Name] = true
 						}
 					}
 				}
@@ -323,7 +338,7 @@ func TestGuardCatchesItsMutants(t *testing.T) {
 		}
 		hit[fn(n)[:4]] = true
 	}
-	for i := 1; i <= 6; i++ {
+	for i := 1; i <= 8; i++ {
 		if name := "zzM" + itoa(i); !hit[name] {
 			t.Errorf("%s is not caught", name)
 		}
@@ -339,7 +354,8 @@ func ok(cmd *exec.Cmd) error {
 	if err != nil {
 		return fmt.Errorf("x: %w", err)
 	}
-	return parse(b, len(b), quoteOutput(b))
+	var q = quoteOutput(b)
+	return parse(b, len(b), q)
 }
 `)); len(got) != 0 {
 		t.Errorf("guardToolOutput reports a bounded use: %v", got)

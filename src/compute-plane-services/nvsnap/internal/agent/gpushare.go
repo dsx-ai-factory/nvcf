@@ -293,7 +293,7 @@ func runTool(cmd *exec.Cmd, args []string) (string, error) {
 				}
 			}
 			if err == nil && out.dropped() {
-				err = fmt.Errorf("stdout is longer than %d bytes", toolOutputMax)
+				err = fmt.Errorf("%w (%d bytes)", errToolStdoutCut, toolOutputMax)
 			}
 			if err != nil {
 				return out.String(), &toolError{args: args, err: err, out: boundOutput(out.String() + errOut.String())}
@@ -359,6 +359,11 @@ func (e *toolError) Error() string {
 }
 
 func (e *toolError) Unwrap() error { return e.err }
+
+// errToolStdoutCut is a run that exited 0 with a stdout longer than
+// toolOutputMax: what it returns is only stdout's end. A caller that reads
+// no result from stdout (a suspend) still has a run that finished.
+var errToolStdoutCut = errors.New("stdout is longer than its bound")
 
 // toolOutputMax bounds the output a toolError keeps.
 const toolOutputMax = 4 << 20
@@ -491,7 +496,9 @@ func gpushareSuspend(ctx context.Context, hostPID int, pids []int, fabricDir str
 	// would leave the source in a state nothing records. nsenter forks the
 	// tool, so a cancel would kill only nsenter and lose the tool's result.
 	out, err := gpushareToolRun(context.WithoutCancel(ctx), hostPID, nil, 30*time.Minute, args...)
-	if err != nil {
+	// A suspend that exited 0 finished, however much it printed: only the
+	// log line below reads its stdout.
+	if err != nil && !errors.Is(err, errToolStdoutCut) {
 		return "", false, suspendFailure(err)
 	}
 	log.WithFields(logrus.Fields{"pids": pids, "duration": time.Since(t0).Round(time.Millisecond).String()}).

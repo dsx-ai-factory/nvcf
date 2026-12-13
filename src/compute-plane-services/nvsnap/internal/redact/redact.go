@@ -801,9 +801,12 @@ var jsonPunctOf = map[string]byte{"0022": '"', "0026": '&', "0027": '\'', "003c"
 // jsonPunct is s with each JSON \u escape of ", &, ', < or > (any case of
 // hex) decoded, at the depth it is written at. After a run of k
 // backslashes (k = 2^(d-1) at JSON depth d: \u0026, \\u0026, …), "&",
-// "'", "<" and ">" need no escape there and are written bare; '"' is
-// written as that depth escapes it (2k-1 backslashes). A run that is no
-// such depth (a literal backslash before an escape) is left as it is.
+// "<" and ">" need no escape there and are written bare; '"' is written
+// as that depth escapes it (2k-1 backslashes). "'" is written escaped the
+// same way, though JSON does not escape it: decoded bare, it would close
+// a single-quoted value it sits in (sqValue reads an escaped one as part
+// of the value). A run that is no such depth (a literal backslash before
+// an escape) is left as it is.
 func jsonPunct(s string) string {
 	if !strings.Contains(s, "u00") && !strings.Contains(s, "U00") {
 		return s
@@ -829,7 +832,7 @@ func jsonPunct(s string) string {
 			continue
 		}
 		b.WriteString(s[last:i])
-		if c == '"' {
+		if c == '"' || c == '\'' {
 			b.WriteString(strings.Repeat(`\`, 2*k-1))
 		}
 		b.WriteByte(c)
