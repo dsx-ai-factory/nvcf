@@ -218,6 +218,9 @@ func (a *Agent) reapCheckpoints(ctx context.Context, pods []corev1.Pod, now time
 		// counts it among what the reaper is about to free.
 		freeing = a.retireForDisk(ctx, records.Items, pods, now)
 	}
+	if a.criuRestore != nil {
+		a.criuRestore.retireAttemptRecords(ctx) // restore_claim.go
+	}
 	a.reapNSCold(ctx, pods, now) // nscold_cachedir.go
 	age := checkpointRetireAge
 	if freeing || a.checkpointDiskLow() {

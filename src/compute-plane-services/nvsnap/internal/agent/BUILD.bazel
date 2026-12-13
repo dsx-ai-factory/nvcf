@@ -398,6 +398,7 @@ go_test(
         "restore_claim_lease_rules_test.go",
         "restore_claim_lease_test.go",
         "restore_claim_lifecycle_test.go",
+        "restore_claim_renewal_bound_test.go",
         "restore_claim_rules_test.go",
         "restore_clock_gpu_test.go",
         "restore_clock_test.go",

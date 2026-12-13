@@ -2195,6 +2195,11 @@ func noteGroupWrite(d map[string]string, token string, now time.Time) {
 // reply was lost, does not apply it again. change's own results (variables
 // it sets) are then those of the call that was written.
 func (c *criuAutoRestorer) updateGroupRecord(ctx context.Context, key string, change func(map[string]string) bool) error {
+	return c.updateRecord(ctx, criuGroupConfigMapName(key), change)
+}
+
+// updateRecord is updateGroupRecord on the ConfigMap named name.
+func (c *criuAutoRestorer) updateRecord(ctx context.Context, name string, change func(map[string]string) bool) error {
 	token := newGroupWriteToken()
 	once := func(d map[string]string) bool {
 		if _, written := d[groupWritePrefix+token]; written {
@@ -2215,7 +2220,7 @@ func (c *criuAutoRestorer) updateGroupRecord(ctx context.Context, key string, ch
 	err := retryUntil(octx, groupRecordRetry.first, groupRecordRetry.most, groupRecordRetry.total, func() (bool, error) {
 		actx, cancel := context.WithTimeout(octx, groupRecordWriteTimeout)
 		defer cancel()
-		err := c.updateGroupRecordOnce(actx, key, once)
+		err := c.updateRecordOnce(actx, name, once)
 		if err == nil || !retriableAPIError(err) {
 			final = err
 			return true, nil
@@ -2228,8 +2233,8 @@ func (c *criuAutoRestorer) updateGroupRecord(ctx context.Context, key string, ch
 	return final
 }
 
-// updateGroupRecordOnce is one attempt of updateGroupRecord.
-func (c *criuAutoRestorer) updateGroupRecordOnce(ctx context.Context, key string, change func(map[string]string) bool) error {
+// updateRecordOnce is one attempt of updateRecord.
+func (c *criuAutoRestorer) updateRecordOnce(ctx context.Context, name string, change func(map[string]string) bool) error {
 	cms := c.a.kubeClient.CoreV1().ConfigMaps(c.a.criuFailedNamespace())
 	// The attempt's own error: retry.RetryOnConflict returns nil for a
 	// first try that ends with its context (wait.Interrupted), which would
@@ -2237,7 +2242,7 @@ func (c *criuAutoRestorer) updateGroupRecordOnce(ctx context.Context, key string
 	var last error
 	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		last = func() error {
-			cm, err := cms.Get(ctx, criuGroupConfigMapName(key), metav1.GetOptions{})
+			cm, err := cms.Get(ctx, name, metav1.GetOptions{})
 			if err != nil {
 				return err
 			}
@@ -2558,7 +2563,7 @@ func (c *criuAutoRestorer) restoreGroup(ctx context.Context, leader *corev1.Pod,
 		return
 	}
 	if err != nil || !ok {
-		c.leaseRenewed.Delete(leader.UID)
+		c.forgetRenewal(leader.UID, token)
 		// Another live leader drives the instance's restore, or the
 		// record cannot be read: the leader's next event asks again.
 		log.WithError(err).WithField("held", err == nil).Info("CRIU group restore: not starting; trying again on the leader's next event")
@@ -2584,8 +2589,9 @@ func (c *criuAutoRestorer) restoreGroup(ctx context.Context, leader *corev1.Pod,
 		// records a renewal after the attempt.
 		<-leaseDone
 		c.runningTokens.Delete(token)
-		c.leaseRenewed.Delete(leader.UID)
+		c.forgetRenewal(leader.UID, token)
 		c.dropLease(context.WithoutCancel(ctx), key, token, log)
+		c.retireAttemptRecord(context.WithoutCancel(ctx), key, log)
 	}()
 	if !c.mayRestoreShared(ctx, leader, key, nil, log) {
 		return
@@ -2669,12 +2675,12 @@ func (c *criuAutoRestorer) restoreGroup(ctx context.Context, leader *corev1.Pod,
 	// says nothing yet: the leader's next event tries again.
 	attempt := groupAttemptKey(leader)
 	superseded := false
-	if uerr := c.updateGroupRecord(ctx, key, func(d map[string]string) bool {
+	if uerr := c.updateLeaseRecord(ctx, key, func(d map[string]string) bool {
 		if superseded = !attemptCurrent(d[attempt], leader.UID, false); superseded {
 			return false
 		}
 		return recordAttemptRanks(d, leader, ranks)
-	}); uerr != nil && !apierrors.IsNotFound(uerr) {
+	}); uerr != nil {
 		log.WithError(uerr).Warn("CRIU group restore: cannot record the attempt's ranks yet; trying again on the leader's next event")
 		c.attempted.Delete("restore/" + string(leader.UID))
 		return
@@ -2701,7 +2707,7 @@ func (c *criuAutoRestorer) restoreGroup(ctx context.Context, leader *corev1.Pod,
 	}
 	// Still the instance's attempt once it holds its ranks: one that lost
 	// the instance meanwhile takes nothing over.
-	if serr := c.attemptStillCurrent(ctx, key, leader); serr != nil && !apierrors.IsNotFound(serr) {
+	if serr := c.attemptStillCurrent(ctx, key, leader); serr != nil {
 		c.failRanks(ctx, leader, key, ranks, false, serr, log)
 		return
 	}
@@ -2780,7 +2786,7 @@ func (c *criuAutoRestorer) restoreGroup(ctx context.Context, leader *corev1.Pod,
 	// instance's attempt, each bound to the pod as this attempt last wrote
 	// it. A rank whose claim is restoring is never a restore target, and
 	// is deleted once its attempt is not live (restore_claim.go).
-	if serr := c.attemptStillCurrent(ctx, key, leader); serr != nil && !apierrors.IsNotFound(serr) {
+	if serr := c.attemptStillCurrent(ctx, key, leader); serr != nil {
 		keeper.restored(serr)
 		c.failRanks(ctx, leader, key, ranks, false, serr, log)
 		return
@@ -3163,7 +3169,7 @@ func (c *criuAutoRestorer) attemptStillCurrent(ctx context.Context, key string, 
 	}
 	k := groupAttemptKey(leader)
 	stale := false
-	if err := c.updateGroupRecord(ctx, key, func(d map[string]string) bool {
+	if err := c.updateLeaseRecord(ctx, key, func(d map[string]string) bool {
 		stale = !attemptCurrent(d[k], leader.UID, false)
 		return false // read only
 	}); err != nil {
@@ -3171,6 +3177,10 @@ func (c *criuAutoRestorer) attemptStillCurrent(ctx context.Context, key string, 
 	}
 	if stale {
 		return errAttemptSuperseded
+	}
+	if c.leaseLapsed(leader.UID) {
+		// Lapsed during the read (it may take groupRecordRetry.total).
+		return errLeaseLapsed
 	}
 	return nil
 }
@@ -3261,11 +3271,12 @@ func attemptRoom(d map[string]string, live func() (map[string]bool, error)) (boo
 // it (that restore decides; the leader's next event asks again). A driver
 // that is gone or being deleted has lost the instance: the leader takes it
 // over, and that restore's later writes are fenced off (attemptCurrent).
-// Without a record, or one the leader may not act under (endGroup then
-// records nothing either), there is nothing to fence: the restore goes on,
-// unrecorded. A record or tenant scope that cannot be read, or a record
-// that cannot be written, is an error: the caller retries on the leader's
-// next event.
+// Without a group record, or with one the leader may not act under
+// (endGroup then records nothing there either), the entry and the lease
+// go on key's attempt record (createAttemptRecord), so every attempt is
+// fenced and leased the same way. A record or tenant scope that cannot be
+// read, or a record that cannot be written, is an error: the caller
+// retries on the leader's next event.
 func (c *criuAutoRestorer) beginAttempt(ctx context.Context, key string, leader *corev1.Pod) (bool, error) {
 	ok, _, err := c.beginAttemptToken(ctx, key, leader)
 	return ok, err
@@ -3274,15 +3285,12 @@ func (c *criuAutoRestorer) beginAttempt(ctx context.Context, key string, leader 
 // beginAttemptToken is beginAttempt that also returns the attempt's
 // token (restore_claim.go): the head it wrote, fresh on every attempt,
 // a driver's own earlier entry included, so the claims of an attempt cut
-// short (an agent restart) are no longer current. Unrecorded, the token
-// is still fresh, and its driver's presence tells whether it is current.
+// short (an agent restart) are no longer current.
 func (c *criuAutoRestorer) beginAttemptToken(ctx context.Context, key string, leader *corev1.Pod) (bool, string, error) {
 	head := newAttemptHead(leader)
-	if why, err := c.groupRecordRefusal(ctx, leader, key); err != nil {
+	why, err := c.groupRecordRefusal(ctx, leader, key)
+	if err != nil {
 		return false, "", err
-	} else if why != "" {
-		// As endGroup, which then records nothing either.
-		return true, head, nil
 	}
 	k := groupAttemptKey(leader)
 	held, leased := false, false
@@ -3297,7 +3305,7 @@ func (c *criuAutoRestorer) beginAttemptToken(ctx context.Context, key string, le
 		live, err = c.livePodUIDs(ctx)
 		return live, err
 	}
-	err := c.updateGroupRecord(ctx, key, func(d map[string]string) bool {
+	change := func(d map[string]string) bool {
 		// A retry after a conflict reads the record anew: its entries'
 		// pods are listed anew too, after that read.
 		held, lerr, live, leased, sentAt = false, nil, nil, false, time.Now()
@@ -3342,10 +3350,18 @@ func (c *criuAutoRestorer) beginAttemptToken(ctx context.Context, key string, le
 		d[k], d[leaseKey(head)] = head, leaseValue()
 		leased = true
 		return true
-	})
+	}
+	// Every attempt has its entry and lease (restore_claim.go): on the
+	// group record, or, when there is none or the leader may not act
+	// under it (endGroup records nothing there either), on the key's
+	// attempt record, created with them.
+	if why == "" {
+		err = c.updateGroupRecord(ctx, key, change)
+	}
+	if why != "" || apierrors.IsNotFound(err) {
+		err = c.createAttemptRecord(ctx, key, change)
+	}
 	switch {
-	case apierrors.IsNotFound(err):
-		return true, head, nil
 	case err != nil:
 		return false, "", err
 	case lerr != nil:
