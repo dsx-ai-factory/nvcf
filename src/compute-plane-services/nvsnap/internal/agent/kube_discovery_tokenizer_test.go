@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 )
 
 // The cross-namespace rule (namespaceLeak) does not parse a value: it
@@ -113,7 +114,6 @@ var knownLeaks = []string{
 	"etcd-0.etcd.a.svc.cluster.local:2379",
 	"_client._tcp.etcd.a.svc",
 	"ETCD-0.Etcd:2379",
-	"etcd-0.etcd.:2379",
 	"etcd%2D0.etcd:2379",
 	"etcd%252D0.etcd",
 	"0.etcd:2379",
@@ -207,6 +207,52 @@ func TestCrossNamespaceNamesOfNothingPass(t *testing.T) {
 		if err := publishedAcrossAt(t, c.where, c.v); err != nil {
 			t.Errorf("%s %q refused: %v", c.where, c.v, err)
 		}
+	}
+}
+
+// An absolute name searches no namespace: a Service named like its last
+// label does not make it local (a name qualified by the namespace still
+// is). A whole IPv6 address, its zone included, is no name, whatever
+// Service shares a group's or the zone's spelling; a hex-looking name
+// before a port is a name.
+func TestNamespaceLeakAbsoluteNamesAndAddresses(t *testing.T) {
+	own := podIdentity{Namespace: "b"}
+	com := podIdentity{Namespace: "a", Services: []string{"com", "eth0", "cafe"}, ServicesListed: true}
+	unknown := podIdentity{Namespace: "a"}
+	for _, tc := range []struct {
+		s     string
+		at    leakPos
+		place podIdentity
+		want  string
+	}{
+		{"api.example.com.:443", leakKey, com, ""},
+		{"api.example.com:443", leakKey, com, "api.example.com"},
+		{"etcd-0.etcd.:2379", leakPeer, leakPlaceA, ""},
+		{"etcd.a.svc.cluster.local.:2379", leakKey, com, "etcd.a.svc.cluster.local"},
+		{"[fe80::1%eth0]:80", leakKey, com, ""},
+		{"fe80::1%eth0", leakPeer, com, ""},
+		{"[eth0]:80", leakKey, com, "eth0"},
+		{"cafe:2379", leakPeer, unknown, "cafe"},
+		{"cafe:2379", leakKey, com, "cafe"},
+		{"[fd00::5]:2379", leakPeer, unknown, ""},
+		{"fd00:1::5", leakPeer, unknown, ""},
+		{"::ffff:10.0.0.5", leakPeer, unknown, ""},
+	} {
+		if got := namespaceLeak(tc.s, tc.at, own, tc.place); got != tc.want {
+			t.Errorf("namespaceLeak(%q, %d) = %q, want %q", tc.s, tc.at, got, tc.want)
+		}
+	}
+}
+
+// The rule reads a long value in linear time: no token rescans the rest.
+func TestNamespaceLeakIsLinear(t *testing.T) {
+	long := strings.Repeat("part=", 200000)
+	start := time.Now()
+	if h := namespaceLeak(long, leakValue, podIdentity{Namespace: "b"}, leakPlaceA); h != "" {
+		t.Fatalf("namespaceLeak = %q", h)
+	}
+	if took := time.Since(start); took > 5*time.Second {
+		t.Errorf("a 1 MB value took %s", took)
 	}
 }
 

@@ -976,7 +976,8 @@ func namespaceLeak(s string, at leakPos, own, place podIdentity) string {
 		}
 		d = u
 	}
-	d = strings.ToLower(d)
+	d = blankAddresses(strings.ToLower(d))
+	sc := newLeakScan(d, at == leakPeer)
 	for i := 0; i < len(d); {
 		if !dnsNameByte(d[i]) {
 			i++
@@ -986,13 +987,98 @@ func namespaceLeak(s string, at leakPos, own, place podIdentity) string {
 		for j < len(d) && dnsNameByte(d[j]) {
 			j++
 		}
-		if h := tokenLeak(d, i, j, at, own, place); h != "" {
+		if h := tokenLeak(sc, i, j, at, own, place); h != "" {
 			return h
 		}
 		i = j
 	}
 	return ""
 }
+
+// blankAddresses is d with every IPv6 address in it (a zone included,
+// bracketed or not: [fe80::1%eth0]:80, fd00:1::5) blanked: an address is
+// no name, and its groups and zone are not judged as names.
+func blankAddresses(d string) string {
+	if strings.Count(d, ":") < 2 {
+		return d
+	}
+	b := []byte(d)
+	for i := 0; i < len(d); {
+		if !ipv6Byte(d[i]) {
+			i++
+			continue
+		}
+		j := i
+		for j < len(d) && ipv6Byte(d[j]) {
+			j++
+		}
+		end := j
+		if end < len(d) && d[end] == '%' {
+			z := end + 1
+			for z < len(d) && dnsNameByte(d[z]) {
+				z++
+			}
+			end = z
+		}
+		if strings.Count(d[i:j], ":") >= 2 {
+			for _, e := range []int{end, j} {
+				if _, err := netip.ParseAddr(d[i:e]); err == nil {
+					for k := i; k < e; k++ {
+						b[k] = ' '
+					}
+					break
+				}
+			}
+		}
+		i = end
+	}
+	return string(b)
+}
+
+// ipv6Byte reports whether c may stand in a (lower-cased) IPv6 address
+// before its zone.
+func ipv6Byte(c byte) bool {
+	return '0' <= c && c <= '9' || 'a' <= c && c <= 'f' || c == ':' || c == '.'
+}
+
+// leakScan is what namespaceLeak reads once of a whole (decoded) string
+// d for hostPlace: whether it is a peer field's, whether it holds a list
+// separator, and, for each position, whether a URL's userinfo '@' follows
+// before the authority ends.
+type leakScan struct {
+	d      string
+	peer   bool
+	listed bool
+	userAt []bool // nil when d holds no '@'
+}
+
+func newLeakScan(d string, peer bool) *leakScan {
+	sc := &leakScan{d: d, peer: peer}
+	sc.listed = strings.ContainsFunc(d, func(r rune) bool { return r < 0x80 && sc.sep(byte(r)) })
+	if strings.Contains(d, "@") {
+		sc.userAt = make([]bool, len(d)+1)
+		for p := len(d) - 1; p >= 0; p-- {
+			switch d[p] {
+			case '@':
+				sc.userAt[p] = true
+			case '/', '?', '#', ',', ';', '|', '"', '\'', '[', ']', '<', '>', '(', ')', ' ', '\t', '\n':
+			default:
+				sc.userAt[p] = sc.userAt[p+1]
+			}
+		}
+	}
+	return sc
+}
+
+// sep reports whether c splits a list: ',', ';', '|', and white space in
+// a peer field.
+func (sc *leakScan) sep(c byte) bool {
+	return c == ',' || c == ';' || c == '|' || sc.peer && unicode.IsSpace(rune(c))
+}
+
+// userinfo reports whether the token ending at d[j] is a URL's userinfo
+// (an '@' follows it before the authority ends).
+func (sc *leakScan) userinfo(j int) bool { return sc.userAt != nil && sc.userAt[j] }
 
 // leakPos is where namespaceLeak's string stands in a registration.
 type leakPos int
@@ -1005,12 +1091,13 @@ const (
 )
 
 // tokenLeak is namespaceLeak's judgement of the token d[i:j].
-func tokenLeak(d string, i, j int, at leakPos, own, place podIdentity) string {
+func tokenLeak(sc *leakScan, i, j int, at leakPos, own, place podIdentity) string {
+	d := sc.d
 	tok := strings.Trim(d[i:j], ".-_")
 	if tok == "" {
 		return ""
 	}
-	where := hostPlace(d, i, j, at == leakPeer)
+	where := sc.hostPlace(i, j)
 	if _, ok := own.nameKind(tok); ok {
 		return localName(tok, own, place)
 	}
@@ -1026,6 +1113,9 @@ func tokenLeak(d string, i, j int, at leakPos, own, place podIdentity) string {
 	if qualifiedBy(tok, place.Namespace, false) && (at == leakValue || at == leakPeer || where != notHost) {
 		return tok
 	}
+	if strings.HasSuffix(strings.TrimRight(d[i:j], "-_"), ".") {
+		return "" // absolute (api.example.com.): no namespace is searched
+	}
 	if h := localName(tok, own, place); h != "" && (place.ServicesListed && !inPath(d, i) || where != notHost) {
 		return h
 	}
@@ -1040,8 +1130,8 @@ func tokenLeak(d string, i, j int, at leakPos, own, place podIdentity) string {
 // its head or as a whole element of its list, as no Service there may be
 // told from one that is not. A label that cannot be a host's (one with '_',
 // or an absolute "gateway."), localhost and kubelet's other /etc/hosts
-// names, numbers, an IPv6 address's groups and zone, and a scheme
-// (unless a Service's) pass.
+// names, numbers and a scheme (unless a Service's) pass; addresses are
+// blanked before (blankAddresses).
 func oneLabelLeak(tok, raw, d string, j int, where leakPlace, at leakPos, place podIdentity) string {
 	if where == notHost || etcHostsNames[tok] || strings.Trim(tok, "0123456789") == "" ||
 		strings.Contains(tok, "_") || strings.HasSuffix(raw, ".") {
@@ -1050,13 +1140,6 @@ func oneLabelLeak(tok, raw, d string, j int, where leakPlace, at leakPos, place 
 	if place.ServicesListed && (strings.EqualFold(tok, place.Subdomain) ||
 		slices.ContainsFunc(place.Services, func(svc string) bool { return strings.EqualFold(tok, svc) })) {
 		return tok
-	}
-	if start := j - len(raw); start > 0 && d[start-1] == '%' {
-		return "" // an IPv6 address's zone (fe80::1%eth0)
-	}
-	if len(tok) <= 4 && strings.Trim(tok, "0123456789abcdef") == "" &&
-		(j < len(d) && d[j] == ':' || j-len(raw) > 0 && d[j-len(raw)-1] == ':') {
-		return "" // an IPv6 address's group (fd00:1::5, ::ffff:10.0.0.5)
 	}
 	if strings.HasPrefix(d[j:], "://") || socketSchemes[tok] && strings.HasPrefix(d[j:], ":") {
 		return "" // a scheme (tcp://dyn://...: dyn; unix:), not a Service's
@@ -1071,20 +1154,6 @@ func oneLabelLeak(tok, raw, d string, j int, where leakPlace, at leakPos, place 
 // after one '/' (/tmp/worker.etcd), not a scheme's "//".
 func inPath(d string, i int) bool {
 	return i > 0 && d[i-1] == '/' && (i < 2 || d[i-2] != '/')
-}
-
-// userinfo reports whether the token ending at d[j] is a URL's userinfo
-// (an '@' follows it before the authority ends).
-func userinfo(d string, j int) bool {
-	for p := j; p < len(d); p++ {
-		switch d[p] {
-		case '@':
-			return true
-		case '/', '?', '#', ',', ';', '|', '"', '\'', '[', ']', '<', '>', '(', ')', ' ', '\t', '\n':
-			return false
-		}
-	}
-	return false
 }
 
 // isAlnum reports whether c is a lower-case letter or a digit.
@@ -1147,8 +1216,9 @@ const (
 // hostPlace reports where the token d[i:j] stands: quotes, brackets and
 // angle brackets around it are looked through. A URL's userinfo
 // (user:pw@) is not a host.
-func hostPlace(d string, i, j int, peer bool) leakPlace {
-	if userinfo(d, j) {
+func (sc *leakScan) hostPlace(i, j int) leakPlace {
+	d, peer := sc.d, sc.peer
+	if sc.userinfo(j) {
 		return notHost
 	}
 	where := notHost
@@ -1187,9 +1257,7 @@ func hostPlace(d string, i, j int, peer bool) leakPlace {
 		// after it or not (gateway/abc/generate, gateway:).
 		where |= hostListed
 	}
-	sep := func(c byte) bool { return c == ',' || c == ';' || c == '|' || peer && unicode.IsSpace(rune(c)) }
-	if (b == 0 || sep(d[b-1])) && (k == len(d) || sep(d[k])) &&
-		(peer || strings.ContainsFunc(d, func(r rune) bool { return r < 0x80 && sep(byte(r)) })) {
+	if (b == 0 || sc.sep(d[b-1])) && (k == len(d) || sc.sep(d[k])) && (peer || sc.listed) {
 		where |= hostListed
 	}
 	return where
