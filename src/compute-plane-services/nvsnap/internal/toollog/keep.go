@@ -50,34 +50,39 @@ var capMu sync.Mutex
 
 // KeepFailed keeps the regular files under src whose names match (a
 // failed run's logs, CRIU's dump.log above all) in FailedDir/<run>, each
-// within MaxBytes, at most keptFiles of them, and returns the paths under
-// src it kept, and how many matching files it could not keep (past
-// keptFiles, or a failed write). It follows no symlink and copies nothing
-// but regular files. A file is never lost to another's name: one already
-// there with the same content counts as kept, one with other content
-// keeps its name and this file takes a unique one (place). Nothing is
-// kept when no log is configured or run is not a plain name.
+// within MaxBytes, at most keptFiles in the run directory across calls
+// (and KeepFile), and returns the paths under src it kept, and how many
+// it could not keep: a matching file past the bound or whose copy failed,
+// an entry it could not read, and every matching file when it keeps
+// nothing (no log configured, run not a plain name, the run directory not
+// made). It follows no symlink and copies nothing but regular files. A
+// file is never lost to another's name: one already there with the same
+// content counts as kept, one with other content keeps its name and this
+// file takes a unique one (place).
 func KeepFailed(run, src string, match func(name string) bool) (kept []string, missed int) {
 	cfg := cur.Load()
 	if cfg == nil {
-		return nil, 0
+		return nil, countMatching(src, match)
 	}
 	if _, ok := report.NewLogRef("n", run, "s"); !ok {
-		return nil, 0
+		return nil, countMatching(src, match)
 	}
 	capMu.Lock()
 	defer capMu.Unlock()
 	dst, err := privateDir(cfg.dir, FailedDir, run)
 	if err != nil {
-		return nil, 0
+		return nil, countMatching(src, match)
 	}
+	// The bound is the run directory's, across calls (and KeepFile).
+	have := countRegular(dst)
 	var written []string
 	_ = filepath.WalkDir(src, func(p string, d fs.DirEntry, err error) error {
-		if err != nil || !d.Type().IsRegular() || !match(d.Name()) {
+		if err != nil {
+			// An entry, or a directory's listing, that could not be read.
+			missed++
 			return nil
 		}
-		if len(kept) >= keptFiles {
-			missed++
+		if !d.Type().IsRegular() || !match(d.Name()) {
 			return nil
 		}
 		rel, rerr := filepath.Rel(src, p)
@@ -85,10 +90,13 @@ func KeepFailed(run, src string, match func(name string) bool) (kept []string, m
 			missed++
 			return nil
 		}
-		out, cerr := copyRegular(p, dst, strings.ReplaceAll(rel, string(filepath.Separator), "_"))
+		out, created, cerr := copyRegular(p, dst, strings.ReplaceAll(rel, string(filepath.Separator), "_"), have < keptFiles)
 		if cerr != nil {
 			missed++
 			return nil
+		}
+		if created {
+			have++
 		}
 		kept = append(kept, p)
 		written = append(written, out)
@@ -109,7 +117,7 @@ func KeepFailed(run, src string, match func(name string) bool) (kept []string, m
 // FailedDir/<run>, within MaxBytes, and returns where. Run again after an
 // interruption it finds the copy it made (the same content) and returns
 // it, so a caller that removes src once KeepFile returns can always end
-// its move.
+// its move. A run directory that holds keptFiles files takes no new one.
 func KeepFile(run, name, src string) (string, error) {
 	cfg := cur.Load()
 	if cfg == nil {
@@ -124,7 +132,7 @@ func KeepFile(run, name, src string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	out, err := copyRegular(src, dst, name)
+	out, _, err := copyRegular(src, dst, name, countRegular(dst) < keptFiles)
 	if err != nil {
 		removeIfEmpty(dst)
 		return "", err
@@ -197,45 +205,50 @@ func privateDir(root string, parts ...string) (string, error) {
 
 // copyRegular copies the regular file src (opened without following a
 // symlink), within MaxBytes, as name in dir (place), and returns where.
-func copyRegular(src, dir, name string) (string, error) {
+func copyRegular(src, dir, name string, allowNew bool) (string, bool, error) {
 	f, err := os.OpenFile(src, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0) //nolint:gosec // a failed run's own file, no symlink followed
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 	defer func() { _ = f.Close() }()
 	fi, err := f.Stat()
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 	if !fi.Mode().IsRegular() {
-		return "", fmt.Errorf("toollog: %s is not a regular file", src)
+		return "", false, fmt.Errorf("toollog: %s is not a regular file", src)
 	}
 	var parts [][]byte
 	if size := fi.Size(); size <= MaxBytes {
 		b, rerr := io.ReadAll(io.LimitReader(f, MaxBytes))
 		if rerr != nil {
-			return "", rerr
+			return "", false, rerr
 		}
 		parts = [][]byte{b}
 	} else {
 		head := make([]byte, MaxBytes/2)
 		tail := make([]byte, MaxBytes/2)
 		if _, rerr := f.ReadAt(head, 0); rerr != nil {
-			return "", rerr
+			return "", false, rerr
 		}
 		if _, rerr := f.ReadAt(tail, size-int64(len(tail))); rerr != nil && !errors.Is(rerr, io.EOF) {
-			return "", rerr
+			return "", false, rerr
 		}
 		parts = bounded(head, tail, size)
 	}
-	return place(dir, name, parts)
+	return place(dir, name, parts, allowNew)
 }
 
+// errRunFull: the run directory holds keptFiles files.
+var errRunFull = fmt.Errorf("toollog: the run already holds %d files", keptFiles)
+
 // place writes parts as name in dir, a new 0600 file, and returns its
-// path. A file already there with the same content is taken as this one
-// (a copy an interrupted run made); one with other content keeps its
-// name, and parts go under name.1, name.2, ...: never dropped for a name.
-func place(dir, name string, parts [][]byte) (string, error) {
+// path and whether it made one. A file already there with the same
+// content is taken as this one (a copy an interrupted run made); one with
+// other content keeps its name, and parts go under name.1, name.2, ...:
+// never dropped for a name. Without allowNew (the run is full) only a
+// same-content copy already there is taken.
+func place(dir, name string, parts [][]byte, allowNew bool) (string, bool, error) {
 	want := bytes.Join(parts, nil)
 	for i := range nameTries {
 		n := name
@@ -243,18 +256,56 @@ func place(dir, name string, parts [][]byte) (string, error) {
 			n = fmt.Sprintf("%s.%d", name, i)
 		}
 		p := filepath.Join(dir, n)
+		if !allowNew {
+			if sameContent(p, want) {
+				return p, false, nil
+			}
+			continue
+		}
 		err := writeFile(p, [][]byte{want})
 		if err == nil {
-			return p, nil
+			return p, true, nil
 		}
 		if !errors.Is(err, fs.ErrExist) {
-			return "", err
+			return "", false, err
 		}
 		if sameContent(p, want) {
-			return p, nil
+			return p, false, nil
 		}
 	}
-	return "", fmt.Errorf("toollog: no free name for %s in %s", name, dir)
+	if !allowNew {
+		return "", false, errRunFull
+	}
+	return "", false, fmt.Errorf("toollog: no free name for %s in %s", name, dir)
+}
+
+// countRegular is how many regular files dir holds (not followed).
+func countRegular(dir string) int {
+	ents, err := os.ReadDir(dir)
+	if err != nil {
+		return 0
+	}
+	n := 0
+	for _, e := range ents {
+		if e.Type().IsRegular() {
+			n++
+		}
+	}
+	return n
+}
+
+// countMatching is how many regular files under src match, and entries
+// that could not be read: what KeepFailed could not keep when it keeps
+// nothing.
+func countMatching(src string, match func(string) bool) int {
+	n := 0
+	_ = filepath.WalkDir(src, func(_ string, d fs.DirEntry, err error) error {
+		if err != nil || (d.Type().IsRegular() && match(d.Name())) {
+			n++
+		}
+		return nil
+	})
+	return n
 }
 
 // sameContent reports whether p is a regular file (not followed) holding

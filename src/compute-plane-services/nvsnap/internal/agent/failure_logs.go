@@ -34,7 +34,7 @@ func keepFailedCapture(dir string, err error, log *logrus.Entry) error {
 		log.WithField("logs", len(kept)).Info("kept the failed capture's logs in the tool log")
 	}
 	if missed > 0 {
-		log.WithField("logs", missed).Warn("could not keep some of the failed capture's logs in the tool log (past the per-run bound, or a write failed)")
+		log.WithField("logs", missed).Warn("could not keep some of the failed capture's logs in the tool log (no tool log, past the per-run bound, an unreadable entry or a failed write)")
 	}
 	return err
 }

@@ -4,11 +4,13 @@
 package agent
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 
@@ -289,5 +291,30 @@ func TestMoveLegacyToolOutput_EveryCheckpointDir(t *testing.T) {
 		if canaryUnder(t, ckpt, "LEGACYCANARY") {
 			t.Errorf("a file under %s holds the canary", ckpt)
 		}
+	}
+}
+
+// A failed capture whose logs the tool log could not keep says so in the
+// agent's log, with how many, before the capture's directory goes.
+func TestKeepFailedCapture_LogsWhatItCouldNotKeep(t *testing.T) {
+	t.Cleanup(toollog.Configure("", ""))
+	dir := filepath.Join(t.TempDir(), "ck1")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range []string{"dump.log", "restore.log"} {
+		if err := os.WriteFile(filepath.Join(dir, n), []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var buf bytes.Buffer
+	l := logrus.New()
+	l.SetOutput(&buf)
+	want := errors.New("dump failed")
+	if err := keepFailedCapture(dir, want, logrus.NewEntry(l)); err != want {
+		t.Fatalf("err %v", err)
+	}
+	if out := buf.String(); !strings.Contains(out, "could not keep") || !strings.Contains(out, "logs=2") {
+		t.Errorf("no warning naming the 2 logs not kept: %q", out)
 	}
 }

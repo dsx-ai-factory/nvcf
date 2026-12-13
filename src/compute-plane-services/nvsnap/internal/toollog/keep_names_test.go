@@ -4,9 +4,11 @@
 package toollog
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -131,5 +133,80 @@ func TestSecureDir(t *testing.T) {
 	}
 	if err := SecureDir(link); err == nil {
 		t.Error("a symlink was taken as the directory")
+	}
+}
+
+// KeepFailed counts every file it could not keep: with no tool log, with
+// a tool log it cannot make its run directory in, and an entry it cannot
+// read.
+func TestKeepFailed_CountsEveryMiss(t *testing.T) {
+	src := t.TempDir()
+	for _, n := range []string{"dump.log", "restore.log", "sub/x.log"} {
+		if err := os.MkdirAll(filepath.Dir(filepath.Join(src, n)), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(src, n), []byte(n), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	isLog := func(n string) bool { return strings.HasSuffix(n, ".log") }
+	if kept, missed := KeepFailed("run", src, isLog); len(kept) != 0 || missed != 3 {
+		t.Errorf("no tool log: kept %d, missed %d, want 0 and 3", len(kept), missed)
+	}
+	notDir := filepath.Join(t.TempDir(), "file")
+	if err := os.WriteFile(notDir, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	restore := Configure(notDir, "n0")
+	if kept, missed := KeepFailed("run", src, isLog); len(kept) != 0 || missed != 3 {
+		t.Errorf("a tool log it cannot write: kept %d, missed %d, want 0 and 3", len(kept), missed)
+	}
+	restore()
+	t.Cleanup(Configure(t.TempDir(), "n0"))
+	if os.Geteuid() != 0 {
+		if err := os.Chmod(filepath.Join(src, "sub"), 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(filepath.Join(src, "sub"), 0o700) })
+		if kept, missed := KeepFailed("run", src, isLog); len(kept) != 2 || missed != 1 {
+			t.Errorf("an unreadable directory: kept %d, missed %d, want 2 and 1", len(kept), missed)
+		}
+	}
+}
+
+// The per-run bound holds for the run directory, across KeepFailed calls
+// and KeepFile; a rerun still finds its own copy in a full run.
+func TestKeepFailed_RunBoundAcrossCalls(t *testing.T) {
+	root := t.TempDir()
+	t.Cleanup(Configure(root, "n0"))
+	batch := func(prefix string, n int) string {
+		d := t.TempDir()
+		for i := range n {
+			if err := os.WriteFile(filepath.Join(d, fmt.Sprintf("%s%02d.log", prefix, i)), []byte(prefix+strconv.Itoa(i)), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return d
+	}
+	all := func(string) bool { return true }
+	a := batch("a", 20)
+	if kept, missed := KeepFailed("run", a, all); len(kept) != 20 || missed != 0 {
+		t.Fatalf("first call: kept %d, missed %d", len(kept), missed)
+	}
+	if kept, missed := KeepFailed("run", batch("b", 20), all); len(kept) != keptFiles-20 || missed != 40-keptFiles {
+		t.Errorf("second call: kept %d, missed %d, want %d and %d", len(kept), missed, keptFiles-20, 40-keptFiles)
+	}
+	run := filepath.Join(root, FailedDir, "run")
+	if n := countRegular(run); n != keptFiles {
+		t.Errorf("the run holds %d files, want %d", n, keptFiles)
+	}
+	if _, err := KeepFile("run", "c.log", filepath.Join(batch("c", 1), "c00.log")); err == nil {
+		t.Error("KeepFile added a file to a full run")
+	}
+	if p, err := KeepFile("run", "a00.log", filepath.Join(a, "a00.log")); err != nil || p != filepath.Join(run, "a00.log") {
+		t.Errorf("a rerun in a full run: %q %v", p, err)
+	}
+	if n := countRegular(run); n != keptFiles {
+		t.Errorf("the run holds %d files, want %d", n, keptFiles)
 	}
 }
