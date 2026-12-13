@@ -37,6 +37,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/toollog"
 	"github.com/sirupsen/logrus"
 )
 
@@ -593,11 +594,11 @@ const pidNSExtNetKey = "extNetNs"
 // pidns-restore-exec helper, in the placeholder's pid and network
 // namespaces: the images and the work directory are the agent's paths, and
 // the placeholder's root is mounted at root.
-func pidNSRestoreArgs(imgsDir, workDir, root string, mounts []string, listeners []UnixListener, gpushare, directIO bool, inetAddrMap, pluginDir string) []string {
+func pidNSRestoreArgs(imgsDir string, work *toollog.Work, root string, mounts []string, listeners []UnixListener, gpushare, directIO bool, inetAddrMap, pluginDir string) []string {
 	args := []string{
 		"restore",
 		"-D", imgsDir,
-		"-W", workDir,
+		"-W", work.Dir(),
 		"-o", "restore.log", "-v4",
 		"--root", root,
 		"--shell-job", "--tcp-established", "--ext-unix-sk", "--link-remap",

@@ -59,6 +59,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/toollog"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 )
 
@@ -351,20 +352,26 @@ func waitFabricVerdictFile(ctx context.Context, s *fabricSessionDir, name string
 // netUnlockArgs releases a group restore's network lock: CRIU reads the
 // lock's name from the images and removes it in the pod's network
 // namespace (through libnftables; no nft binary needed). The agent's own
-// CRIU runs it, with only the network namespace entered, so the binary and
-// the images are the agent's paths.
-func netUnlockArgs(hostPID int, imagesDir string) []string {
+// CRIU runs it, with only the network namespace entered, so the binary,
+// the images and the work directory (its log: never in the images, which
+// the node serves) are the agent's paths.
+func netUnlockArgs(hostPID int, imagesDir string, work *toollog.Work) []string {
 	return []string{"-t", strconv.Itoa(hostPID), "-n", "--",
-		v2BinDirInContainer + "/criu", "net-unlock", "-D", imagesDir, "-o", "net-unlock.log"}
+		v2BinDirInContainer + "/criu", "net-unlock", "-D", imagesDir, "-W", work.Dir(), "-o", "net-unlock.log"}
 }
 
 func netUnlock(ctx context.Context, hostPID int, imagesDir string, log *logrus.Entry) error {
+	work, err := toollog.NewWork(ctx, "net-unlock")
+	if err != nil {
+		return fmt.Errorf("criu net-unlock: work directory: %w", err)
+	}
+	defer work.Remove()
 	cctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
 	t0 := time.Now()
-	err := runCaptured(ctx, "criu", "net-unlock", exec.CommandContext(cctx, "nsenter", netUnlockArgs(hostPID, imagesDir)...)) //nolint:gosec // fixed binary; args are a pid and a path built here
+	err = runCaptured(ctx, "criu", "net-unlock", exec.CommandContext(cctx, "nsenter", netUnlockArgs(hostPID, imagesDir, work)...)) //nolint:gosec // fixed binary; args are a pid and paths built here
 	if err != nil {
-		return fmt.Errorf("criu net-unlock: %w", logFileFailure(ctx, err, "criu", "net-unlock", filepath.Join(imagesDir, "net-unlock.log")))
+		return fmt.Errorf("criu net-unlock: %w", logFileFailure(ctx, err, "criu", "net-unlock", work.File("net-unlock.log")))
 	}
 	log.WithField("duration", time.Since(t0).Round(time.Millisecond).String()).Info("group restore: network unlocked")
 	return nil

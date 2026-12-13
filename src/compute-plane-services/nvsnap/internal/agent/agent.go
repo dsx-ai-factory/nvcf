@@ -668,9 +668,11 @@ func (a *Agent) Run(ctx context.Context) error {
 	metrics.RegisterAgent()
 	// The output of the tools the agent runs stays on the node, in the
 	// tool log directory (internal/toollog). Failed captures' logs an
-	// earlier agent kept under the served checkpoint directory move there.
+	// earlier agent kept under a served checkpoint directory, this one or
+	// an earlier one, move there, and the restore work directories it
+	// left there go.
 	ConfigureToolLog(a.config)
-	migrateLegacyFailedLogs(a.config.CheckpointDir, logrus.NewEntry(a.log))
+	a.moveLegacyToolOutput()
 	// Every agent exports nvsnap_build_info, whatever its capture method,
 	// so a missing series means an agent is not scraped.
 	a.publishBuildInfo()

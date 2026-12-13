@@ -19,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/toollog"
 	"github.com/gorilla/mux"
 	"github.com/sirupsen/logrus"
 )
@@ -693,9 +694,14 @@ func TestPlanGroupRestore(t *testing.T) {
 }
 
 func TestNetUnlockArgs(t *testing.T) {
-	want := []string{"-t", "42", "-n", "--", "/criu-bundle/criu", "net-unlock", "-D", "/var/lib/nvsnap/checkpoints/c1", "-o", "net-unlock.log"}
-	if got := netUnlockArgs(42, "/var/lib/nvsnap/checkpoints/c1"); !reflect.DeepEqual(got, want) {
-		t.Errorf("netUnlockArgs = %v, want %v (network namespace only; the agent's CRIU and images)", got, want)
+	t.Cleanup(toollog.Configure(t.TempDir(), "n0"))
+	work, err := toollog.NewWork(context.Background(), "net-unlock")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"-t", "42", "-n", "--", "/criu-bundle/criu", "net-unlock", "-D", "/var/lib/nvsnap/checkpoints/c1", "-W", work.Dir(), "-o", "net-unlock.log"}
+	if got := netUnlockArgs(42, "/var/lib/nvsnap/checkpoints/c1", work); !reflect.DeepEqual(got, want) {
+		t.Errorf("netUnlockArgs = %v, want %v (network namespace only; the agent's CRIU and images, its log in the tool log)", got, want)
 	}
 	if !criuSupportsNetMigration("  --inet-addr-map OLD=NEW\n  net-unlock  release a kept lock\n") {
 		t.Error("probe misses a CRIU with both")

@@ -41,6 +41,28 @@ func keepFailedCapture(dir string, err error, log *logrus.Entry) error {
 
 func isLogFile(name string) bool { return strings.HasSuffix(name, ".log") }
 
+// moveLegacyToolOutput moves the failed captures' logs an earlier agent
+// kept under a checkpoint directory, this one or an earlier one (all
+// served), into the tool log, and removes the restore work directories it
+// left there.
+func (a *Agent) moveLegacyToolOutput() {
+	for _, d := range append([]string{a.config.CheckpointDir}, a.config.PreviousCheckpointDirs...) {
+		migrateLegacyFailedLogs(d, logrus.NewEntry(a.log))
+		removeLegacyRestoreWork(d)
+	}
+}
+
+// legacyRestoreWorkDir is where agents before toollog.NewWork gave a v2
+// restore's CRIU its work directory (its restore.log), under the served
+// checkpoint directory; a crash mid-restore left it there.
+const legacyRestoreWorkDir = ".restore-work"
+
+// removeLegacyRestoreWork removes <checkpointDir>/.restore-work, links
+// not followed.
+func removeLegacyRestoreWork(checkpointDir string) {
+	_ = os.RemoveAll(filepath.Join(checkpointDir, legacyRestoreWorkDir))
+}
+
 // legacyMoveStep runs after each step of migrateLegacyFailedLogs (a file
 // kept, an entry removed): tests stop the move there, as a crash would.
 var legacyMoveStep = func() {}

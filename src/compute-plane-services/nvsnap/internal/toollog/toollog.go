@@ -319,9 +319,10 @@ func Sweep(before time.Time, keep func(record string) bool) int {
 	}
 	n := 0
 	for _, e := range ents {
-		if e.Name() == FailedDir {
-			// Failed runs' files go by age alone: no record keeps them.
-			n += sweepDir(filepath.Join(cfg.dir, FailedDir), before, func(string) bool { return false })
+		if e.Name() == FailedDir || e.Name() == WorkDir {
+			// Failed runs' files, and work directories a crash left, go
+			// by age alone: no record keeps them.
+			n += sweepDir(filepath.Join(cfg.dir, e.Name()), before, func(string) bool { return false })
 			continue
 		}
 		info, err := e.Info()

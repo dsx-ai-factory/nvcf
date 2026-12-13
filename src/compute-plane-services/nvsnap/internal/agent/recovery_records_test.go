@@ -37,7 +37,7 @@ import (
 // in recoveryRecords.
 var notRecoveryRecords = map[string]string{
 	".group-freeze":    "the post-dump barrier of a dump running in this agent run; criu and its hook end with the run",
-	".restore-work":    "criu's work directory of a restore running in this agent run",
+	".restore-work":    "a v2 restore's CRIU work directory of an earlier agent; startup removes it (the work is now in the tool log)",
 	".rails-jobs":      "rails fetch job files of an earlier agent; startup deletes them with the rails pods of the earlier run",
 	".catalog-pending": "retries of catalog deletes for checkpoints in this directory; a root change orphans both together (restores start cold once)",
 	".diagnostics":     "logs of restored process stacks, read by people only",

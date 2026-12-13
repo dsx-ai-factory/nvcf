@@ -5,6 +5,7 @@ go_library(
     srcs = [
         "keep.go",
         "toollog.go",
+        "work.go",
     ],
     importpath = "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/toollog",
     visibility = ["//src/compute-plane-services/nvsnap:__subpackages__"],
@@ -17,6 +18,7 @@ go_test(
         "bounds_test.go",
         "keep_names_test.go",
         "toollog_test.go",
+        "work_test.go",
     ],
     embed = [":toollog"],
 )

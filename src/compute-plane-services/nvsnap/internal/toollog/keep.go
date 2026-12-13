@@ -341,7 +341,8 @@ func pruneRuns(dir string, keep int) {
 
 // enforceBounds removes the oldest files under root until it holds at
 // most MaxFiles files and MaxTotalBytes bytes, never one of keep (just
-// written), then the directories that emptied.
+// written), then the directories that emptied. Work directories (NewWork)
+// are their tools' while they run: neither counted nor touched.
 func enforceBounds(root string, keep ...string) {
 	type file struct {
 		path string
@@ -356,6 +357,9 @@ func enforceBounds(root string, keep ...string) {
 			return nil
 		}
 		if d.IsDir() {
+			if p == filepath.Join(root, WorkDir) {
+				return fs.SkipDir
+			}
 			if p != root {
 				dirs = append(dirs, p)
 			}

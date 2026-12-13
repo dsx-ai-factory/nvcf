@@ -258,3 +258,36 @@ func TestMigrateLegacyFailedLogs_RemovesWhatItCannotKeep(t *testing.T) {
 		t.Error("the symlink's target was touched")
 	}
 }
+
+// At startup the legacy logs move out of every checkpoint directory the
+// agent serves, the earlier ones too, and an earlier agent's restore work
+// directories (CRIU's restore.log) go.
+func TestMoveLegacyToolOutput_EveryCheckpointDir(t *testing.T) {
+	root := t.TempDir()
+	t.Cleanup(toollog.Configure(root, "n0"))
+	a := &Agent{log: logrus.New()}
+	var ckpts []string
+	for range 3 {
+		ckpt, _ := legacyFixture(t)
+		work := filepath.Join(ckpt, legacyRestoreWorkDir, "4242")
+		if err := os.MkdirAll(work, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(work, "restore.log"), []byte("LEGACYCANARY restore"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		ckpts = append(ckpts, ckpt)
+	}
+	a.config.CheckpointDir, a.config.PreviousCheckpointDirs = ckpts[0], ckpts[1:]
+	a.moveLegacyToolOutput()
+	for _, ckpt := range ckpts {
+		for _, d := range []string{legacyFailedLogsDir, legacyRestoreWorkDir} {
+			if _, err := os.Lstat(filepath.Join(ckpt, d)); !os.IsNotExist(err) {
+				t.Errorf("%s is still in the served checkpoint directory %s (%v)", d, ckpt, err)
+			}
+		}
+		if canaryUnder(t, ckpt, "LEGACYCANARY") {
+			t.Errorf("a file under %s holds the canary", ckpt)
+		}
+	}
+}
