@@ -537,7 +537,10 @@ TL_CASES=("reviewer-checkpoints-host|--set agent.dataRoot=/d --set agent.hostPat
           "mount-staging-around-rails-jobs|-f $EXAMPLES/values-crio.yaml --set agent.rails.enabled=true --set agent.hostPaths.nvsnapStaging=/var/lib/nvsnap"
           "tl-in-models-off|-f $EXAMPLES/values-crio.yaml --set agent.hostPaths.toolLogs=/var/lib/kubelet/nvsnap/models/logs"
           "tl-in-models-on|-f $EXAMPLES/values-crio.yaml --set agent.modelVolume.enabled=true --set agent.nodeModelCache.enabled=false --set agent.hostPaths.toolLogs=/var/lib/kubelet/nvsnap/models/logs"
-          "tl-in-modelcache-off|-f $EXAMPLES/values-crio.yaml --set agent.nodeModelCache.enabled=false --set agent.hostPaths.toolLogs=/var/lib/kubelet/nvsnap/model-cache/logs")
+          "tl-in-modelcache-off|-f $EXAMPLES/values-crio.yaml --set agent.nodeModelCache.enabled=false --set agent.hostPaths.toolLogs=/var/lib/kubelet/nvsnap/model-cache/logs"
+          "mount-sock-in-tool-logs|-f $EXAMPLES/values-crio.yaml --set agent.hostPaths.containerdSock=/var/lib/nvsnap/tool-logs/x.sock"
+          "mount-sock-around-rails-jobs|-f $EXAMPLES/values-crio.yaml --set agent.rails.enabled=true --set agent.hostPaths.containerdSock=/var/lib/x.sock"
+          "mount-sock-default|-f $EXAMPLES/values-crio.yaml")
 i=0
 for kv in "${TL_HOST_CASES[@]}"; do
   TL_CASES+=("host-$i|-f $EXAMPLES/values-crio.yaml --set $kv")
@@ -583,7 +586,8 @@ for want in "reviewer-checkpoints-host ok" "reviewer-model-volume-on container" 
             "rails-jobs-default ok" "rails-jobs-host-under-checkpoints host" "rails-jobs-host-around-checkpoints host" \
             "rails-jobs-host-under-tool-logs host" "rails-jobs-host-under-cache host" "rails-jobs-container-cache container" \
             "rails-off-jobs-under-checkpoints ok" "mount-staging-equal mount" "mount-staging-under mount" \
-            "mount-staging-around-rails-jobs mount" "tl-in-models-off ok" "tl-in-models-on host" "tl-in-modelcache-off ok"; do
+            "mount-staging-around-rails-jobs mount" "tl-in-models-off ok" "tl-in-models-on host" "tl-in-modelcache-off ok" \
+            "mount-sock-in-tool-logs mount" "mount-sock-around-rails-jobs mount" "mount-sock-default ok"; do
   python3 -c 'import json, sys; c = {x["name"]: x["chart"] for x in json.load(open(sys.argv[1]))}; n, v = sys.argv[2].split(); sys.exit(0 if c.get(n) == v else "%s: chart says %s, want %s" % (n, c.get(n), v))' "$TL_FIXTURE" "$want" \
     || fail "tool log case verdict"
 done

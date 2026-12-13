@@ -303,6 +303,9 @@ private directories there either.
 {{- with .Values.agent.hostPaths.containerdStorage }}
 {{- $out = append $out (printf "agent.hostPaths.containerdStorage=%s" .) }}
 {{- end }}
+{{- with .Values.agent.hostPaths.containerdSock }}
+{{- $out = append $out (printf "agent.hostPaths.containerdSock(dir)=%s" (dir .)) }}
+{{- end }}
 {{- join "\n" $out }}
 {{- end }}
 
