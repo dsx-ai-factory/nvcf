@@ -76,7 +76,7 @@ func (c *criuAutoRestorer) recoverInterruptedCaptures(ctx context.Context, start
 				return false
 			}
 			d["state"] = criuGroupStateFailed
-			setFailure(d, "reason", report.Msg("the capturing agent restarted during the capture"))
+			setFailure(d, "reason", report.Join(codeCaptureAbandoned.Safe(), report.Msg("the capturing agent restarted during the capture")))
 			return true
 		}); err != nil {
 			log.WithError(err).Warn("CRIU group capture: cannot fail the interrupted capture's record")

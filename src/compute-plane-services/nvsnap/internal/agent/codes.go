@@ -44,7 +44,6 @@ var (
 // report.SafeOf at each sink).
 var (
 	codeCaptureFailed    = report.NewCode("CAPTURE_FAILED")
-	codeCaptureRefused   = report.NewCode("CAPTURE_REFUSED")
 	codeRestoreFailed    = report.NewCode("RESTORE_FAILED")
 	codeRestoreNotRun    = report.NewCode("RESTORE_NOT_RUN")
 	codeRestoreStall     = report.NewCode("RESTORE_STALL")
@@ -55,7 +54,6 @@ var (
 	codeRecordAbandoned  = report.NewCode("RECORD_ABANDONED")
 	codeCaptureAbandoned = report.NewCode("CAPTURE_INTERRUPTED")
 	codeEventsUnread     = report.NewCode("EVENTS_UNREAD")
-	codeLogUnread        = report.NewCode("LOG_UNREAD")
 	codeDataFSBlocked    = report.NewCode("DATA_FS_BLOCKED")
 	codeRequestInvalid   = report.NewCode("REQUEST_INVALID")
 	codeNotFound         = report.NewCode("NOT_FOUND")
@@ -66,20 +64,12 @@ var (
 	codeInternal         = report.NewCode("INTERNAL")
 	codePeerFailed       = report.NewCode("PEER_FAILED")
 	codeMethodNotAllowed = report.NewCode("METHOD_NOT_ALLOWED")
-	codeTooLarge         = report.NewCode("REQUEST_TOO_LARGE")
-	codeUnprocessable    = report.NewCode("UNPROCESSABLE")
 	codeBadGateway       = report.NewCode("BAD_GATEWAY")
 	codeCheckpointFailed = report.NewCode("CHECKPOINT_FAILED")
-	codeRedirectedRootfs = report.NewCode("REDIRECTED_TO_ROOTFS")
-	codeCheckUnknown     = report.NewCode("PREFLIGHT_CHECK")
 	codeIPTablesNoRule   = report.NewCode("IPTABLES_NO_RULE")
-	codeProbeUnknownStep = report.NewCode("PROBE_STEP")
 	codeCaptureNoAgent   = report.NewCode("CAPTURE_REFUSED_NO_AGENT")
 	codeCaptureCompanion = report.NewCode("CAPTURE_REFUSED_COMPANION")
 	codeCapturePreflight = report.NewCode("CAPTURE_REFUSED_PREFLIGHT")
-	codeVerifyNotServed  = report.NewCode("VERIFY_NOT_SERVED")
-	codeTeardownDeadline = report.NewCode("TEARDOWN_DEADLINE")
-	codeNotAdmitted      = report.NewCode("NOT_ADMITTED")
 )
 
 // Event reasons: Kubernetes reasons, each a Code.

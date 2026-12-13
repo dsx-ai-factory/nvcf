@@ -678,7 +678,7 @@ func clearGPUShare(d map[string]string, bundle string, failure report.Safe) bool
 		d["state"] = criuGroupStateFailed
 	}
 	d[groupGPUShareClearedKey] = bundle
-	setFailure(d, groupGPUShareFailureKey, report.Join(report.Msg("without the library too:"), failure))
+	setFailure(d, groupGPUShareFailureKey, report.Join(codeGPUShareCleared.Safe(), report.Msg("without the library too:"), failure))
 	delete(d, groupGPUSharePreviousKey)
 	return true
 }

@@ -97,7 +97,7 @@ func abandonReason(ns string, d map[string]string) report.Safe {
 			report.Msg("capture attempts and starts cold until this record is retired,"), report.Int(int(idleRecordAge/(24*time.Hour))),
 			report.Msg("days after its last use"))
 	}
-	return report.Join(report.Msg("abandoned: namespace"), report.Name(ns), report.Msg("was removed before a restore of this capture served;"), next)
+	return report.Join(codeRecordAbandoned.Safe(), report.Msg("abandoned: namespace"), report.Name(ns), report.Msg("was removed before a restore of this capture served;"), next)
 }
 
 // observeAbandoned records a capture abandoned before its verification:

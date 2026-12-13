@@ -71,7 +71,7 @@ func TestResolveAbandonedVerifies(t *testing.T) {
 	}
 	for _, key := range []string{"gone", "ending"} {
 		d := get(key)
-		if d[groupAbandonedKey] != now.UTC().Format(time.RFC3339) || !strings.HasPrefix(d["reason"], "abandoned: namespace ") {
+		if d[groupAbandonedKey] != now.UTC().Format(time.RFC3339) || !strings.HasPrefix(d["reason"], "RECORD_ABANDONED abandoned: namespace ") {
 			t.Errorf("%s: not marked abandoned at the first sweep: %v", key, d)
 		}
 		if d["state"] != criuGroupStateVerifying || d["sourceNamespace"] == "" {
@@ -96,7 +96,7 @@ func TestResolveAbandonedVerifies(t *testing.T) {
 	cm, _ := kc.CoreV1().ConfigMaps(c.a.criuFailedNamespace()).Get(ctx, criuGroupConfigMapName("gone"), metav1.GetOptions{})
 	cm.Labels[fnstatus.LabelNamespace] = "deleted"
 	s := fnstatus.Project([]corev1.ConfigMap{*cm})["ns-deleted"]
-	if s.State != fnstatus.StateAbandoned || s.Method != "" || !strings.HasPrefix(s.Reason, "abandoned: namespace deleted") {
+	if s.State != fnstatus.StateAbandoned || s.Method != "" || !strings.HasPrefix(s.Reason, "RECORD_ABANDONED abandoned: namespace deleted") {
 		t.Errorf("status of an abandoned capture: state %q, method %q, reason %q", s.State, s.Method, s.Reason)
 	}
 }
