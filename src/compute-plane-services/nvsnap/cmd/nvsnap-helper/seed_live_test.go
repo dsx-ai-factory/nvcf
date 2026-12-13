@@ -57,68 +57,58 @@ func TestSeedMergeNeverRewritesALiveFileInPlace(t *testing.T) {
 	if fi, err := os.Stat(live); err != nil || !fi.ModTime().Equal(srcTime) {
 		t.Errorf("the copy did not keep its source's mtime: %v", err)
 	}
-	ents, _ := os.ReadDir(filepath.Dir(live))
+	assertNoCopyLeft(t, dst)
+}
+
+// assertNoCopyLeft fails when a copy, or a copy directory, of the seed is
+// left under dst: in the generation root, or anywhere else.
+func assertNoCopyLeft(t *testing.T, dst string) {
+	t.Helper()
+	ents, _ := os.ReadDir(filepath.Join(dst, genRootName))
 	for _, e := range ents {
-		if strings.HasPrefix(e.Name(), copyTmpPrefix) {
-			t.Errorf("a copy's temporary file was left: %s", e.Name())
+		if copyDirRE.MatchString(e.Name()) {
+			t.Errorf("a copy directory was left: %s", e.Name())
 		}
 	}
 }
 
-// A copy that fails leaves the file at the path as it was and no
-// temporary file.
-func TestSeedCopyFileFailureLeavesTheTarget(t *testing.T) {
+// A copy that fails leaves the file at the path as it was and no copy
+// behind: over a directory, or when its sync fails. A name near NAME_MAX
+// copies (the copy's own name is short).
+func TestSeedCopyFailureLeavesTheTarget(t *testing.T) {
 	src := t.TempDir()
 	writeTree(t, src, map[string]string{"k.bin": "new"})
 	dst := t.TempDir()
 	// A directory at the target: the rename over it fails.
-	target := filepath.Join(dst, "k.bin")
-	if err := os.MkdirAll(filepath.Join(target, "x"), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Join(dst, "k.bin", "x"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	info, err := os.Stat(filepath.Join(src, "k.bin"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := copyFile(filepath.Join(src, "k.bin"), target, info); err == nil {
+	if err := copyTree(src, dst, copyOpts{strict: true}); err == nil {
 		t.Error("a copy over a directory did not fail")
 	}
-	if fi, err := os.Stat(filepath.Join(target, "x")); err != nil || !fi.IsDir() {
+	if fi, err := os.Stat(filepath.Join(dst, "k.bin", "x")); err != nil || !fi.IsDir() {
 		t.Errorf("the target was changed: %v", err)
 	}
-	ents, _ := os.ReadDir(dst)
-	for _, e := range ents {
-		if strings.HasPrefix(e.Name(), copyTmpPrefix) {
-			t.Errorf("a failed copy left its temporary file: %s", e.Name())
-		}
-	}
+	assertNoCopyLeft(t, dst)
 	// A copy whose sync fails is not renamed into place.
-	plain := filepath.Join(dst, "plain")
-	if err := os.WriteFile(plain, []byte("old"), 0o644); err != nil {
+	plain := t.TempDir()
+	if err := os.WriteFile(filepath.Join(plain, "k.bin"), []byte("old"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	syncCopy = func(*os.File) error { return unix.EIO }
-	err = copyFile(filepath.Join(src, "k.bin"), plain, info)
-	syncCopy = (*os.File).Sync
+	syncCopy = func(int) error { return unix.EIO }
+	err := copyTree(src, plain, copyOpts{strict: true})
+	syncCopy = unix.Fsync
 	if err == nil {
 		t.Error("a copy whose sync failed did not fail")
 	}
-	if got := readOr(plain); got != "old" {
+	if got := readOr(filepath.Join(plain, "k.bin")); got != "old" {
 		t.Errorf("an unsynced copy was renamed into place: %q", got)
 	}
-	ents, _ = os.ReadDir(dst)
-	for _, e := range ents {
-		if strings.HasPrefix(e.Name(), copyTmpPrefix) {
-			t.Errorf("a copy whose sync failed left its temporary file: %s", e.Name())
-		}
-	}
-	// A name near NAME_MAX still copies: the temporary name is short.
+	assertNoCopyLeft(t, plain)
 	long := strings.Repeat("n", 250)
-	writeTree(t, src, map[string]string{long: "long"})
-	if info, err = os.Stat(filepath.Join(src, long)); err != nil {
-		t.Fatal(err)
-	}
-	if err := copyFile(filepath.Join(src, long), filepath.Join(dst, long), info); err != nil {
+	lsrc, ldst := t.TempDir(), t.TempDir()
+	writeTree(t, lsrc, map[string]string{long: "long"})
+	if err := copyTree(lsrc, ldst, copyOpts{strict: true}); err != nil || readOr(filepath.Join(ldst, long)) != "long" {
 		t.Errorf("a 250-byte name did not copy: %v", err)
 	}
 }
@@ -205,52 +195,42 @@ func TestSeedReadCappedRefusesAFIFOAndALink(t *testing.T) {
 	}
 }
 
-// A copy a killed merge seed left before its rename is removed by the
-// next seed and never listed in the index; a file that only looks a bit
-// like one is kept.
-func TestSeedMergeRemovesCopiesAKilledSeedLeft(t *testing.T) {
-	set := t.TempDir()
-	writeTree(t, set, map[string]string{"triton/k.bin": "k"})
+// A copy directory a killed seed left is removed by the next seed. A file
+// a seed installed keeps whatever its name: no installed name is taken for
+// a copy (copies live only in the helper's own directory), so a later seed
+// whose source omits it leaves it, and lists it.
+func TestSeedMergeRemovesCopiesAKilledSeedLeftAndKeepsSeededFiles(t *testing.T) {
+	first, second := t.TempDir(), t.TempDir()
+	named := []string{".nvsnap-copy-0123456789abcdef", "triton/.nvsnap-copy-0123456789abcdef", "triton/copy-0123456789abcdef"}
+	files := map[string]string{"triton/k.bin": "k"}
+	for _, n := range named {
+		files[n] = "seeded"
+	}
+	writeTree(t, first, files)
+	writeTree(t, second, map[string]string{"triton/k.bin": "k2"})
 	dst := t.TempDir()
-	left := copyTmpPrefix + "0123456789abcdef"
-	writeTree(t, dst, map[string]string{
-		"triton/" + left:         "partial",
-		left:                     "partial",
-		copyTmpPrefix + "engine": "the engine's",
-		"triton/" + copyTmpPrefix + "0123456789ABCDEF": "upper case",
-	})
-	// Not the merge seed's: a generation's file, and a link, named alike.
-	inGen := filepath.Join(genRootName, "gen-0123456789abcdef", "tree", left)
-	writeTree(t, dst, map[string]string{inGen: "a generation's"})
-	if err := os.Symlink("k.bin", filepath.Join(dst, "triton", copyTmpPrefix+"fedcba9876543210")); err != nil {
-		t.Fatal(err)
+	if n := seedMerge(first, dst, "rank 0", ".nvsnap-seeded", false); n != len(files) {
+		t.Fatalf("first seed copied %d of %d", n, len(files))
 	}
-	seedMerge(set, dst, "rank 0", ".nvsnap-seeded", false)
-	for _, p := range []string{inGen, "triton/" + copyTmpPrefix + "fedcba9876543210"} {
-		if _, err := os.Lstat(filepath.Join(dst, p)); err != nil {
-			t.Errorf("%s is not the merge seed's and was removed: %v", p, err)
-		}
-	}
-	for _, p := range []string{"triton/" + left, left} {
-		if _, err := os.Lstat(filepath.Join(dst, p)); err == nil {
-			t.Errorf("a killed seed's copy %s was left", p)
-		}
-	}
-	for _, p := range []string{copyTmpPrefix + "engine", "triton/" + copyTmpPrefix + "0123456789ABCDEF"} {
-		if _, err := os.Lstat(filepath.Join(dst, p)); err != nil {
-			t.Errorf("%s was removed: %v", p, err)
-		}
+	left := filepath.Join(dst, genRootName, "copy-00000000000000aa")
+	writeTree(t, left, map[string]string{"f1": "partial"})
+	seedMerge(second, dst, "rank 0", ".nvsnap-seeded", false)
+	if _, err := os.Lstat(left); err == nil {
+		t.Error("a killed seed's copy directory was left")
 	}
 	idx := readOr(filepath.Join(dst, ".nvsnap-seeded"))
-	if strings.Contains(idx, "0123456789abcdef") {
-		t.Errorf("the index lists a killed seed's copy:\n%s", idx)
+	for _, n := range named {
+		if got := readOr(filepath.Join(dst, n)); got != "seeded" {
+			t.Errorf("the seeded file %s was removed or changed: %q", n, got)
+		}
+		if !strings.Contains(idx, n+"\n") {
+			t.Errorf("the index lacks the seeded file %s:\n%s", n, idx)
+		}
 	}
-	if !strings.Contains(idx, "triton/k.bin") {
-		t.Errorf("the index lacks the seed's file:\n%s", idx)
+	if strings.Contains(idx, "copy-00000000000000aa") || strings.Contains(idx, genRootName) {
+		t.Errorf("the index lists the helper's own:\n%s", idx)
 	}
-	if isCopyTemp(copyTmpPrefix+"0123456789abcde") || isCopyTemp(copyTmpPrefix+"0123456789abcdef01") || isCopyTemp(copyTmpPrefix+"0123456789abcdeg") || !isCopyTemp(left) {
-		t.Error("isCopyTemp matches the wrong names")
-	}
+	assertNoCopyLeft(t, dst)
 }
 
 // A copy that fails is not counted as seeded.
@@ -272,18 +252,14 @@ func TestSeedMergeCountsOnlyTheFilesItCopied(t *testing.T) {
 }
 
 // A link at the target is replaced, never written through.
-func TestSeedCopyFileReplacesALinkAtTheTarget(t *testing.T) {
+func TestSeedCopyReplacesALinkAtTheTarget(t *testing.T) {
 	src, dst, outside := t.TempDir(), t.TempDir(), t.TempDir()
 	writeTree(t, src, map[string]string{"f": "new"})
 	writeTree(t, outside, map[string]string{"victim": "keep"})
 	if err := os.Symlink(filepath.Join(outside, "victim"), filepath.Join(dst, "f")); err != nil {
 		t.Fatal(err)
 	}
-	info, err := os.Lstat(filepath.Join(src, "f"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := copyFile(filepath.Join(src, "f"), filepath.Join(dst, "f"), info); err != nil {
+	if err := copyTree(src, dst, copyOpts{strict: true}); err != nil {
 		t.Fatal(err)
 	}
 	if b, _ := os.ReadFile(filepath.Join(outside, "victim")); string(b) != "keep" {

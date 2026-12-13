@@ -663,7 +663,7 @@ func TestSeedProblem(t *testing.T) {
 	setup := func(t *testing.T) (manifest, marker, dst string, before seedSource) {
 		c := newCapture(t, map[string]string{"a": "0123456789"}, nil)
 		dst = t.TempDir()
-		if err := copyTreeWith(c.tree, dst, copyOpts{strict: true}); err != nil {
+		if err := copyTree(c.tree, dst, copyOpts{strict: true}); err != nil {
 			t.Fatal(err)
 		}
 		var err error

@@ -109,34 +109,42 @@ func seedCmd(args []string) {
 }
 
 // seedMerge copies from into to over what is there, opens it to every
-// user unless exact, and lists the files under to into index.
+// user unless exact, and lists the files under to into index. The
+// destination root is reached and made without a link (openRoot), and
+// every write under it goes through its descriptor (copy.go).
 func seedMerge(from, to, label, index string, exact bool) (copied int) {
-	// Copies a killed seed left are removed first. The cachedir is an
-	// emptyDir of this pod, but the seed may not run alone: a native
-	// sidecar (an init container with restartPolicy Always) declared
-	// before it is already running. The sweep is still safe: it removes
-	// only names copyFile makes (the prefix and exactly 16 lower-case hex
-	// digits) that no copy of this seed is writing yet, and no other
-	// container makes such a name.
-	sweepCopyTemps(to)
+	root, err := openRoot(to, true)
+	if err != nil {
+		fmt.Printf("nvsnap: %s is not seeded: %v\n", label, err)
+		return 0
+	}
+	defer func() { _ = unix.Close(root) }()
+	b := &beneath{fd: root}
 	if from != "" {
 		if fi, err := os.Stat(from); err == nil && fi.IsDir() {
 			// Only the files copied into place: a copy that fails (the
-			// app's directory where the set has a file) is not seeded.
-			if err := copyTreeWith(from, to, copyOpts{exact: exact, copied: &copied}); err != nil {
+			// app's directory where the set has a file, a link on the
+			// way) is not seeded. Copies are written in the helper's own
+			// directory and renamed into place (copyTreeAt), so a native
+			// sidecar already running beside this init can neither
+			// redirect a write nor have a file of its taken for a copy.
+			if err := copyTreeAt(from, b, copyOpts{exact: exact, copied: &copied}); err != nil {
 				fmt.Fprintln(os.Stderr, "nvsnap: seed:", err)
 			}
 		}
 	}
-	_ = os.MkdirAll(to, 0o777)
 	if !exact {
-		openToAll(to)
+		openToAllAt(root, true)
 	}
-	// No copy of a killed seed is listed: the sweep above removed them, and
-	// a copy that fails removes its own.
-	files := listFiles(to, index)
+	dir, err := fdPath(root)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "nvsnap: seed:", err)
+		return copied
+	}
+	// "/.": the directory the magic link names, walked, not the link.
+	files := listFiles(dir+"/.", index)
 	if index != "" {
-		if err := writeNewBeneath(to, index, []byte(strings.Join(files, "\n")+"\n")); err != nil {
+		if err := writeNewBeneath(b, index, []byte(strings.Join(files, "\n")+"\n")); err != nil {
 			fmt.Fprintln(os.Stderr, "nvsnap: seed index:", err)
 		}
 	}
@@ -145,45 +153,14 @@ func seedMerge(from, to, label, index string, exact bool) (copied int) {
 	return copied
 }
 
-// isCopyTemp reports whether name is one copyFile writes before its
-// rename: the prefix and 16 hex digits.
-func isCopyTemp(name string) bool {
-	h, ok := strings.CutPrefix(name, copyTmpPrefix)
-	if !ok || len(h) != 16 {
-		return false
-	}
-	_, err := hex.DecodeString(h)
-	return err == nil && strings.ToLower(h) == h
-}
-
-// sweepCopyTemps removes the copies a killed merge seed left under root
-// (never under the generation root, and never through a link: WalkDir
-// does not follow one).
-func sweepCopyTemps(root string) {
-	_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
-		if err == nil && d.IsDir() && p == filepath.Join(root, genRootName) {
-			return fs.SkipDir
-		}
-		if err == nil && d.Type().IsRegular() && isCopyTemp(d.Name()) {
-			_ = os.Remove(p)
-		}
-		return nil
-	})
-}
-
-// writeNewBeneath writes data to name, a path under root reached without
-// a link, as a new file: what was at the name (a file, or a link a
+// writeNewBeneath writes data to name, a path under b's root reached
+// without a link, as a new file: what was at the name (a file, or a link a
 // previous writer planted) is unlinked, never opened, and the file is
-// created O_EXCL, so nothing outside root is ever written.
-func writeNewBeneath(root, name string, data []byte) error {
+// created O_EXCL, so nothing outside the root is ever written.
+func writeNewBeneath(b *beneath, name string, data []byte) error {
 	if !filepath.IsLocal(name) || filepath.Clean(name) != name {
-		return fmt.Errorf("%q is not a path under %s", name, root)
+		return fmt.Errorf("%q is not a path under the root", name)
 	}
-	b, err := openBeneath(root)
-	if err != nil {
-		return err
-	}
-	defer b.close()
 	dir, base, err := b.parent(name)
 	if err != nil {
 		return err
@@ -192,6 +169,7 @@ func writeNewBeneath(root, name string, data []byte) error {
 	if err := unix.Unlinkat(dir, base, 0); err != nil && !errors.Is(err, unix.ENOENT) {
 		return &fs.PathError{Op: "unlinkat", Path: name, Err: err}
 	}
+	atWriterCheck("index", dir, base)
 	return createAt(dir, base, data)
 }
 
@@ -252,13 +230,9 @@ type genOpts struct {
 // cachedir o.to, made current, and returns how many files it holds; or
 // why it did not, with o.to's `current` left as it was.
 func seedGeneration(o genOpts) (files int, reason string) {
-	if _, err := os.Lstat(o.to); errors.Is(err, fs.ErrNotExist) {
-		// Not there: made empty and open, as an emptyDir is.
-		if err := os.MkdirAll(o.to, 0o777); err == nil {
-			_ = os.Chmod(o.to, 0o777)
-		}
-	}
-	dfd, err := unix.Open(o.to, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	// Not there: made empty and open, as an emptyDir is; reached through
+	// a link: refused.
+	dfd, err := openRoot(o.to, true)
 	if err != nil {
 		return 0, fmt.Sprintf("cannot open the cachedir %s: %v", o.to, err)
 	}
@@ -281,6 +255,7 @@ func seedGeneration(o genOpts) (files int, reason string) {
 	if durable {
 		collectGens(gfd, cur)
 	}
+	sweepCopyDirs(gfd)
 	atSeedStep("collected")
 	// Whatever happens below, a current generation (this seed's or an
 	// earlier one's) has its consumer links, and the others go.
@@ -389,30 +364,27 @@ func buildGen(gfd int, o genOpts, before seedSource, m seedManifest, id []byte) 
 		return "", 0, fmt.Sprintf("cannot open the generation: %v", err)
 	}
 	defer func() { _ = unix.Close(gen) }()
-	// Its files are written through its descriptor: no rename of a
-	// parent redirects them.
 	root, err := fdPath(gen)
 	if err != nil {
 		return "", 0, err.Error()
 	}
 	tree := filepath.Join(root, genTree)
-	cerr := copyTreeWith(o.from, tree, copyOpts{exact: o.exact, strict: true})
-	atSeedStep("copied")
-	if cerr == nil {
-		// An empty capture copies no root.
-		if merr := unix.Mkdirat(gen, genTree, 0o755); merr != nil && !errors.Is(merr, unix.EEXIST) {
-			cerr = merr
-		}
+	// The tree is a directory of the generation's own, made here and
+	// opened without following; every write into it goes through it
+	// (copyInto), with copies written in a copy directory of the root.
+	if err := unix.Mkdirat(gen, genTree, 0o755); err != nil {
+		return "", 0, fmt.Sprintf("cannot make the tree: %v", err)
 	}
-	// The tree is a directory of the generation's own, never a link (a
-	// capture root that is a link copies as one): opened without
-	// following, before it is checked or anything is made in it.
 	tfd, terr := noLinkAt(gen, genTree, unix.O_PATH|unix.O_DIRECTORY)
 	if terr != nil {
 		return "", 0, fmt.Sprintf("the copied tree is not a directory of the generation: %v", terr)
 	}
 	tb := &beneath{fd: tfd}
 	defer tb.close()
+	cerr := withCopyDir(gfd, func(tmp int) error {
+		return copyInto(o.from, tb, tmp, copyOpts{exact: o.exact, strict: true})
+	})
+	atSeedStep("copied")
 	if why := seedProblem(before, o.marker, o.manifest, tree, cerr); why != "" {
 		return "", 0, why
 	}
@@ -425,6 +397,7 @@ func buildGen(gfd int, o genOpts, before seedSource, m seedManifest, id []byte) 
 		if err != nil {
 			return "", 0, fmt.Sprintf("link %s: %v", l, err)
 		}
+		atWriterCheck("gen-link", dir, base)
 		err = unix.Symlinkat(m.Links[l], dir, base)
 		_ = unix.Close(dir)
 		if err != nil {
@@ -438,7 +411,15 @@ func buildGen(gfd int, o genOpts, before seedSource, m seedManifest, id []byte) 
 	}
 	atSeedStep("linked")
 	if !o.exact {
-		openToAll(tree)
+		if fd, err := tb.open(".", unix.O_RDONLY|unix.O_DIRECTORY); err == nil {
+			openToAllAt(fd, false)
+			_ = unix.Close(fd)
+		}
+	}
+	// The tree as it is now, after its last change: every file, directory
+	// and link of the capture as the manifest lists it.
+	if why := genTreeProblem(tree, m); why != "" {
+		return "", 0, why
 	}
 	list := listFiles(tree, "")
 	gb := &beneath{fd: gen}
@@ -513,6 +494,7 @@ func mkdirsOpen(b *beneath, rel string) error {
 		}
 		err = unix.Mkdirat(dir, c, 0o777)
 		if err == nil {
+			atWriterCheck("gen-dir", dir, c)
 			if fd, oerr := noLinkAt(dir, c, unix.O_RDONLY|unix.O_DIRECTORY); oerr == nil {
 				_ = unix.Fchmod(fd, 0o777)
 				_ = unix.Close(fd)
@@ -536,6 +518,7 @@ func mkdirsOpen(b *beneath, rel string) error {
 // else is refused.
 func openGenRoot(dfd int) (int, error) {
 	if err := unix.Mkdirat(dfd, genRootName, 0o755); err == nil {
+		atWriterCheck("gen-root", dfd, genRootName)
 		if fd, oerr := noLinkAt(dfd, genRootName, unix.O_RDONLY|unix.O_DIRECTORY); oerr == nil {
 			_ = unix.Fchmod(fd, 0o755)
 			_ = unix.Close(fd)
@@ -671,6 +654,7 @@ func linkConsumer(dfd int, c string) error {
 	}()
 	for _, p := range parts[:len(parts)-1] {
 		made := unix.Mkdirat(cur, p, 0o777) == nil
+		atWriterCheck("consumer-dir", cur, p)
 		next, err := noLinkAt(cur, p, unix.O_RDONLY|unix.O_DIRECTORY)
 		if err != nil {
 			return fmt.Errorf("%s: %w", p, err)
@@ -691,6 +675,7 @@ func linkConsumer(dfd int, c string) error {
 	case err == nil:
 		return fmt.Errorf("a link to %q", got)
 	case errors.Is(err, unix.ENOENT):
+		atWriterCheck("consumer-link", cur, base)
 		if err := unix.Symlinkat(want, cur, base); err != nil {
 			return err
 		}
@@ -998,6 +983,30 @@ func seedProblem(before seedSource, marker, manifest, dst string, copyErr error)
 	return ""
 }
 
+// genTreeProblem is why the tree at dst does not hold the capture of m as
+// its manifest lists it: each file a regular file of its size, each
+// directory a directory, each link with its target; "" when it does.
+func genTreeProblem(dst string, m seedManifest) string {
+	at := func(p string) string { return filepath.Join(dst, filepath.FromSlash(p)) }
+	for _, f := range m.Files {
+		fi, err := os.Lstat(at(f.Path))
+		if err != nil || !fi.Mode().IsRegular() || fi.Size() != f.Size {
+			return fmt.Sprintf("%s is not the file the manifest lists (%v)", f.Path, err)
+		}
+	}
+	for _, d := range m.Dirs {
+		if fi, err := os.Lstat(at(d)); err != nil || !fi.IsDir() {
+			return fmt.Sprintf("%s is not a directory (%v)", d, err)
+		}
+	}
+	for l, target := range m.Links {
+		if got, err := os.Readlink(at(l)); err != nil || got != target {
+			return fmt.Sprintf("%s is not the link the manifest lists: %q (%v)", l, got, err)
+		}
+	}
+	return ""
+}
+
 // beneath resolves paths under a root directory without following a
 // symbolic link in any component (openat2 RESOLVE_BENEATH |
 // RESOLVE_NO_SYMLINKS).
@@ -1005,10 +1014,12 @@ type beneath struct{ fd int }
 
 const beneathResolve = unix.RESOLVE_BENEATH | unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_NO_MAGICLINKS
 
+// openBeneath opens the directory root (openRoot: no link on the way) as
+// the root of a beneath.
 func openBeneath(root string) (*beneath, error) {
-	fd, err := unix.Open(root, unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	fd, err := openRoot(root, false)
 	if err != nil {
-		return nil, &fs.PathError{Op: "open", Path: root, Err: err}
+		return nil, err
 	}
 	return &beneath{fd: fd}, nil
 }
