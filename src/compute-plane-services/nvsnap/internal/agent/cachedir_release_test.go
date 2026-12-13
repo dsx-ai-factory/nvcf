@@ -198,6 +198,12 @@ func TestCachedirSourceNeedsAWholeMount(t *testing.T) {
 		{"the engine's subtree and a sidecar's whole mount", [][]corev1.VolumeMount{{{Name: vol, MountPath: "/opt/nvsnap", SubPath: "project/a"}}, {{Name: vol, MountPath: "/scratch"}}}, false},
 		{"a subPathExpr", [][]corev1.VolumeMount{{{Name: vol, MountPath: "/opt/nvsnap"}, {Name: vol, MountPath: "/opt/nvsnap/x", SubPathExpr: "$(X)"}}}, false},
 		{"a subPathExpr over a whole mount", [][]corev1.VolumeMount{{{Name: vol, MountPath: "/opt/nvsnap"}, {Name: vol, MountPath: "/opt/nvsnap", SubPathExpr: "$(X)"}}}, false},
+		// What the container sees under the whole mount is not the
+		// volume's tree: the capture would hold what it never read.
+		{"its builds subtree over cache", [][]corev1.VolumeMount{{{Name: vol, MountPath: "/opt/nvsnap"}, {Name: vol, MountPath: "/opt/nvsnap/cache", SubPath: "builds"}}}, false},
+		{"another volume under it", [][]corev1.VolumeMount{{{Name: vol, MountPath: "/opt/nvsnap"}, {Name: "models", MountPath: "/opt/nvsnap/cache/hf"}}}, false},
+		{"another volume under a sidecar's whole mount", [][]corev1.VolumeMount{{{Name: vol, MountPath: "/opt/nvsnap"}}, {{Name: vol, MountPath: "/c"}, {Name: "x", MountPath: "/c/cache"}}}, false},
+		{"another volume beside it", [][]corev1.VolumeMount{{{Name: vol, MountPath: "/opt/nvsnap"}, {Name: "models", MountPath: "/opt/models"}}}, true},
 	} {
 		pod := enginePod(0)
 		pod.Spec.Volumes = []corev1.Volume{{Name: vol, VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}}}

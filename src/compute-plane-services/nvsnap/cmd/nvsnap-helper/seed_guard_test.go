@@ -12,6 +12,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/siteguard"
 )
 
 // The helper's own sources, read by the guard below.
@@ -204,5 +206,17 @@ func TestS1GuardCatchesAPathBasedWrite(t *testing.T) {
 		"_, _ = os.OpenFile(p, os.O_RDONLY|syscall.O_NOFOLLOW, 0)\n_ = unix.Fchmodat(unix.AT_FDCWD, fmt.Sprintf(\"/proc/self/fd/%d\", 3), 0, 0)\n}\n"
 	if found := seedPathWrites(t, map[string][]byte{"m.go": []byte(src)}); len(found) != 0 {
 		t.Errorf("reads and descriptor chmods are not writes by path: %v", found)
+	}
+}
+
+// S2b guard: the seed installs a capture only as CheckManifest, the
+// agent's own judgment before it publishes, allows.
+func TestS2bGuardSeedCallsCheckManifest(t *testing.T) {
+	missing, err := siteguard.Unreached(helperSourceFiles(t), []string{"seedGeneration"}, []string{"CheckManifest"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range missing {
+		t.Error(m)
 	}
 }

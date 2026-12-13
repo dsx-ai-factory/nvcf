@@ -200,9 +200,7 @@ const (
 	// file is refused, never allocated.
 	maxManifestBytes = 64 << 20
 	maxSourceBytes   = 4 << 10
-	// nameMax is NAME_MAX; pathMax keeps tree/<path> under PATH_MAX.
-	nameMax = 255
-	pathMax = 3800
+	nameMax          = cachedirlayout.NameMax
 )
 
 var (
@@ -844,106 +842,17 @@ func readCappedFile(f *os.File, max int64) ([]byte, error) {
 }
 
 // seedManifest is what a seed reads of a capture's manifest.
-type seedManifest struct {
-	Format string `json:"format"`
-	Files  []struct {
-		Path string `json:"path"`
-		Size int64  `json:"size"`
-	} `json:"files"`
-	Dirs  []string          `json:"dirs"`
-	Links map[string]string `json:"links"`
-}
+type seedManifest = cachedirlayout.Manifest
 
 // parseSeedManifest reads a capture's manifest and refuses one a
-// generation cannot hold as it is: of another format (a capture from when
-// the cachedir was HOME may hold credentials), a path that is not clean
-// and under the cachedir, a name longer than NAME_MAX, a file or link
-// outside the compile caches (consumers), a link at or above a compile
-// cache's own path, two entries of one path, or an entry under a link.
+// generation cannot hold as it is (cachedirlayout.CheckManifest, the
+// judgment the agent makes before it marks a capture ready).
 func parseSeedManifest(b []byte, consumers []string) (seedManifest, error) {
 	var m seedManifest
 	if err := json.Unmarshal(b, &m); err != nil {
 		return m, fmt.Errorf("the manifest cannot be read: %w", err)
 	}
-	if m.Format != "compile-caches" {
-		return m, errors.New("the capture is not of the compile caches only")
-	}
-	under := func(p string, strict bool) bool {
-		for _, c := range consumers {
-			if strings.HasPrefix(p, c+"/") || !strict && p == c {
-				return true
-			}
-		}
-		return false
-	}
-	above := func(p string) bool {
-		for _, c := range consumers {
-			if strings.HasPrefix(c, p+"/") {
-				return true
-			}
-		}
-		return false
-	}
-	seen := map[string]string{}
-	add := func(p, kind string) error {
-		if err := validSeedPath(p); err != nil {
-			return err
-		}
-		if k, dup := seen[p]; dup {
-			return fmt.Errorf("%s is both a %s and a %s in the manifest", p, k, kind)
-		}
-		seen[p] = kind
-		return nil
-	}
-	for _, f := range m.Files {
-		if err := add(f.Path, "file"); err != nil {
-			return m, err
-		}
-		if !under(f.Path, true) || f.Size < 0 {
-			return m, fmt.Errorf("file %s is outside the compile caches", f.Path)
-		}
-	}
-	for _, d := range m.Dirs {
-		if err := add(d, "directory"); err != nil {
-			return m, err
-		}
-		if !under(d, false) && !above(d) {
-			return m, fmt.Errorf("directory %s is outside the compile caches", d)
-		}
-	}
-	for l, target := range m.Links {
-		if err := add(l, "link"); err != nil {
-			return m, err
-		}
-		if !under(l, true) {
-			return m, fmt.Errorf("link %s is not inside a compile cache", l)
-		}
-		if target == "" || len(target) > pathMax || strings.ContainsRune(target, 0) {
-			return m, fmt.Errorf("link %s has no usable target", l)
-		}
-	}
-	for p := range seen {
-		for d := path.Dir(p); d != "."; d = path.Dir(d) {
-			if seen[d] == "link" || seen[d] == "file" {
-				return m, fmt.Errorf("%s is under the %s %s", p, seen[d], d)
-			}
-		}
-	}
-	return m, nil
-}
-
-// validSeedPath refuses a manifest path that is not clean, slash-separated
-// and under the cachedir, or with a name past NAME_MAX.
-func validSeedPath(p string) error {
-	if p == "" || len(p) > pathMax || strings.ContainsRune(p, 0) || !filepath.IsLocal(p) || path.Clean(p) != p || strings.Contains(p, "\\") {
-		return fmt.Errorf("%q is not a path in the cachedir", p)
-	}
-	for _, c := range strings.Split(p, "/") {
-		if len(c) > nameMax {
-			return fmt.Errorf("%q has a name longer than %d bytes", p, nameMax)
-		}
-	}
-	return nil
+	return m, cachedirlayout.CheckManifest(m, consumers)
 }
 
 // seedProblem is why the copy at dst is not the whole, current capture

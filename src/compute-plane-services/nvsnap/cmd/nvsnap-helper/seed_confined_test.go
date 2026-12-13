@@ -175,3 +175,26 @@ func TestSeedMergeOpensNothingThroughALink(t *testing.T) {
 		t.Errorf("the outside directory was opened: %v %v", fi.Mode(), err)
 	}
 }
+
+// A captured link whose relative target leaves the compile caches (a
+// plugin an earlier initializer put beside the triton cache) would resolve
+// inside the private generation and be broken there. The seed refuses the
+// capture, as the agent refuses to publish it: nothing is made current,
+// and the engine starts cold rather than read a broken link.
+func TestGenSeedRefusesALinkThatLeavesTheCaches(t *testing.T) {
+	const tc = "cache/.triton/cache"
+	dst := t.TempDir()
+	writeTree(t, dst, map[string]string{"cache/.triton/runtime/plugin.py": "module"})
+	c := newCapture(t, map[string]string{tc + "/x/k.so": "kernel"}, map[string]string{tc + "/x/plugin.py": "../../runtime/plugin.py"})
+	seedCmd(c.args(dst))
+	if cur := current(t, dst); cur != "" {
+		got, err := os.ReadFile(filepath.Join(dst, tc, "x", "plugin.py"))
+		t.Errorf("a capture with an escaping link was made current (%s); the link reads %q, %v", cur, got, err)
+	}
+	// One that stays in the caches is seeded and reads through.
+	c2 := newCapture(t, map[string]string{tc + "/x/k.so": "kernel", tc + "/y/plugin.py": "inside"}, map[string]string{tc + "/x/plugin.py": "../y/plugin.py"})
+	seedCmd(c2.args(dst))
+	if got := readOr(filepath.Join(dst, tc, "x", "plugin.py")); got != "inside" {
+		t.Errorf("a link inside the caches reads %q", got)
+	}
+}

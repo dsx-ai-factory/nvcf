@@ -65,6 +65,7 @@ go_test(
     deps = [
         "//src/compute-plane-services/nvsnap/internal/cachedirlayout",
         "//src/compute-plane-services/nvsnap/internal/modelcache",
+        "//src/compute-plane-services/nvsnap/internal/siteguard",
         "@org_golang_x_sys//unix",
     ],
 )

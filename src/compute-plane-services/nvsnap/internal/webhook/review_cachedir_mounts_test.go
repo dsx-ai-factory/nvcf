@@ -9,6 +9,7 @@ package webhook
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
@@ -188,6 +189,37 @@ func TestFallbackSeedsThePodsOwnCachedirAtItsSubPath(t *testing.T) {
 	for _, vm := range seed.VolumeMounts {
 		if vm.Name == cacheDirVolumeName && (vm.SubPath != "project/a" || vm.ReadOnly) {
 			t.Errorf("the seed mounts %+v; the app mounts project/a", vm)
+		}
+	}
+}
+
+// A worker that mounts its cachedir volume at the cachedir and a subtree
+// of it (builds) over cache/ sees builds there, not the volume's cache/:
+// a capture of the volume would give followers what the leader never
+// read. It is neither elected nor gated as a follower.
+func TestElectionSkipsAShadowedCachedir(t *testing.T) {
+	kc := fake.NewSimpleClientset()
+	el := &election.LeaseElector{KubeClient: kc, Namespace: "nvsnap-system", Deadline: 30 * time.Minute}
+	m := electionMutator(t, el, &pendingStub{pendingOK: true})
+	for i, extra := range []corev1.VolumeMount{
+		{Name: "work", MountPath: m.CacheDir + "/cache", SubPath: "builds"},
+		{Name: "models", MountPath: m.CacheDir + "/cache/hf"},
+	} {
+		pod := dynamoWorker()
+		pod.Name = fmt.Sprintf("w-%d", i)
+		pod.Spec.Volumes = append(pod.Spec.Volumes, corev1.Volume{Name: "work",
+			VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}})
+		pod.Spec.Containers[0].VolumeMounts = append(pod.Spec.Containers[0].VolumeMounts,
+			corev1.VolumeMount{Name: "work", MountPath: m.CacheDir}, extra)
+		if _, err := kc.CoreV1().Pods(pod.Namespace).Create(context.Background(), pod, metav1.CreateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		patches, err := m.Mutate(context.Background(), pod)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if role := viewPatches(patches).annotations[election.RoleAnnotation]; role != "" {
+			t.Errorf("%s under the cachedir: elected as %q", extra.MountPath, role)
 		}
 	}
 }

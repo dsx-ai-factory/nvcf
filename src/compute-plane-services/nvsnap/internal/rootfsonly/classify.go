@@ -229,10 +229,12 @@ func ClassifyVolumes(pod *corev1.PodSpec, mainContainer int) []Classified {
 // CachedirVolume is the volume a cachedir capture reads (Orchestrator,
 // cachedir mode): the emptyDir (not in memory) or hostPath volume the
 // main container mounts at cacheDir itself, whole (no subPath: the capture
-// reads the volume's root). Other mounts of the same volume (the subPath
-// mounts the webhook adds under cacheDir) do not change it. The webhook
-// elects a capturer by this same rule, so a pod it elects is one the
-// capture can read.
+// reads the volume's root), with nothing else mounted under cacheDir but
+// views of that same tree (Unshadowed: the subPath mounts the webhook
+// adds under cacheDir). A mount of anything else there hides part of the
+// tree from the engine, so the capture would hold what the engine never
+// saw: no such pod is captured. The webhook elects a capturer by this same
+// rule, so a pod it elects is one the capture can read.
 func CachedirVolume(spec *corev1.PodSpec, mainContainer int, cacheDir string) (Classified, bool) {
 	if spec == nil || mainContainer < 0 || mainContainer >= len(spec.Containers) || cacheDir == "" || !classifyMountPath(cacheDir) {
 		return Classified{}, false
@@ -243,7 +245,8 @@ func CachedirVolume(spec *corev1.PodSpec, mainContainer int, cacheDir string) (C
 			at = append(at, vm)
 		}
 	}
-	if len(at) != 1 || at[0].SubPath != "" || at[0].SubPathExpr != "" {
+	if len(at) != 1 || at[0].SubPath != "" || at[0].SubPathExpr != "" ||
+		!Unshadowed(spec.Containers[mainContainer].VolumeMounts, at[0].Name, "", cacheDir) {
 		return Classified{}, false
 	}
 	for i := range spec.Volumes {
@@ -263,4 +266,28 @@ func CachedirVolume(spec *corev1.PodSpec, mainContainer int, cacheDir string) (C
 		return cls, true
 	}
 	return Classified{}, false
+}
+
+// Unshadowed reports whether every mount in mounts strictly under root
+// is a view of the tree volume mounts at root from subPath: the same
+// volume at subPath joined with the mount's place under root. Any other
+// mount there (another volume, another subtree, a subPathExpr) shadows
+// part of what a container reads at root, so a capture, a seed or a
+// collection of the volume's tree would not be of what it reads. The one
+// rule of election, capture (CachedirVolume) and seed (the webhook's
+// cachedirMount).
+func Unshadowed(mounts []corev1.VolumeMount, volume, subPath, root string) bool {
+	root = path.Clean(root)
+	for _, o := range mounts {
+		p := path.Clean(o.MountPath)
+		if p == root || !strings.HasPrefix(p, strings.TrimSuffix(root, "/")+"/") {
+			continue
+		}
+		rel := strings.TrimPrefix(p, strings.TrimSuffix(root, "/")+"/")
+		// (A subPathExpr view has no subPath, so it never matches.)
+		if o.Name != volume || path.Clean(o.SubPath) != path.Join(subPath, rel) {
+			return false
+		}
+	}
+	return true
 }

@@ -27,6 +27,7 @@ import (
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/checkpointstore"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/modelvolume"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/rootfsonly"
 )
 
 // The steps a pod needs when it reads a shared read-only volume, used by
@@ -97,24 +98,10 @@ func cachedirMount(main *corev1.Container, cacheDir string, added bool) (volumeA
 	return at, true
 }
 
-// unshadowed reports whether every mount of main under at.Path is a view
-// of at's own subtree (the same volume at the matching subPath). Any other
-// shadows part of what the engine reads there, so a seed or a collection
-// of at's subtree would miss it.
+// unshadowed is rootfsonly.Unshadowed of main's mounts under at: the one
+// rule of election, capture and seed.
 func unshadowed(main *corev1.Container, at volumeAt) bool {
-	root := path.Clean(at.Path)
-	for _, o := range main.VolumeMounts {
-		p := path.Clean(o.MountPath)
-		if p == root || !pathUnder(p, root) {
-			continue
-		}
-		rel := strings.TrimPrefix(p, root+"/")
-		// (A subPathExpr view has no subPath, so it never matches.)
-		if o.Name != at.Volume || path.Clean(o.SubPath) != path.Join(at.SubPath, rel) {
-			return false
-		}
-	}
-	return true
+	return rootfsonly.Unshadowed(main.VolumeMounts, at.Volume, at.SubPath, at.Path)
 }
 
 // cachedirWriteMount is the app's own mount of the cachedir

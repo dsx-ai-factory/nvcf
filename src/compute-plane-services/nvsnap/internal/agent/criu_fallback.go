@@ -39,6 +39,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/util/retry"
 
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/cachedirlayout"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/metrics"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/modelvolume"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/rootfsonly"
@@ -76,7 +77,7 @@ const (
 	// holding only the compile caches (cachedirAllowed). A capture or rank
 	// without it was written when the cachedir was the pod's HOME and may
 	// hold its credentials: it is never served.
-	cachedirFormat = "compile-caches"
+	cachedirFormat = cachedirlayout.ManifestFormat
 	// cachedirCaptureStale is how long a rank may be capturing before
 	// another pod of it may take it over.
 	cachedirCaptureStale = 30 * time.Minute
@@ -758,6 +759,22 @@ type cachedirFile struct {
 	Size int64  `json:"size"`
 }
 
+// checkCachedirManifest is the helper's own check of a manifest
+// (cachedirlayout.CheckManifest): the agent never records or serves as
+// complete a capture that the seed would refuse, such as a compile cache
+// that is a link to another cache or a link whose target leaves the
+// compile caches.
+func checkCachedirManifest(man cachedirManifest) error {
+	m := cachedirlayout.Manifest{Format: man.Format, Dirs: man.Dirs, Links: man.Links}
+	for _, f := range man.Files {
+		m.Files = append(m.Files, cachedirlayout.ManifestFile{Path: f.Path, Size: f.Size})
+	}
+	if err := cachedirlayout.CheckManifest(m, cachedirlayout.Consumers()); err != nil {
+		return fmt.Errorf("the seed would refuse this capture: %w", err)
+	}
+	return nil
+}
+
 // claimCachedirRank makes this node the capturer of rank ordinal of key's
 // cachedir: it creates the record or takes the rank over when nobody
 // captured it or its capture went stale. False when another node holds or
@@ -851,7 +868,10 @@ func (c *criuAutoRestorer) endCachedirRank(ctx context.Context, key string, ordi
 // own container (the webhook's cachedir/<sub> mounts, cacheDirSubdirMounts):
 // one that is not (an engine mounting a subtree of the volume as its
 // cachedir, whatever a sidecar mounts) is not the tree the seed and the env
-// follow, and the volume is not read.
+// follow, and the volume is not read. Nor is it read when a container
+// mounts anything else under a whole mount of it (rootfsonly.Unshadowed,
+// the rule of election, capture and seed): the container does not see
+// the volume's tree there, and the capture would hold what it never read.
 func cachedirSource(pod *corev1.Pod) (string, error) {
 	for i := range pod.Spec.Volumes {
 		v := &pod.Spec.Volumes[i]
@@ -867,6 +887,9 @@ func cachedirSource(pod *corev1.Pod) (string, error) {
 			for _, vm := range c.VolumeMounts {
 				if vm.Name == v.Name && vm.SubPath == "" && vm.SubPathExpr == "" {
 					wholes = append(wholes, path.Clean(vm.MountPath))
+					if !rootfsonly.Unshadowed(c.VolumeMounts, v.Name, "", vm.MountPath) {
+						return "", fmt.Errorf("volume %s is mounted at %s in %s with another mount under it", v.Name, vm.MountPath, c.Name)
+					}
 				}
 			}
 			for _, vm := range c.VolumeMounts {
@@ -1153,6 +1176,9 @@ func (a *Agent) copyCachedirCapture(src, id string, safe func() error) (cachedir
 		if serr := safe(); serr != nil {
 			return cachedirManifest{}, serr
 		}
+	}
+	if err := checkCachedirManifest(man); err != nil {
+		return cachedirManifest{}, err
 	}
 	b, err := json.Marshal(man)
 	if err != nil {
@@ -1500,6 +1526,9 @@ func validCachedirCapture(dir string) (cachedirManifest, error) {
 		if !cachedirAllows(d, true) {
 			return man, fmt.Errorf("%s is outside the compile caches", d)
 		}
+	}
+	if err := checkCachedirManifest(man); err != nil {
+		return man, err
 	}
 	tree := filepath.Join(dir, webhook.FallbackCaptureTree)
 	seen := 0
