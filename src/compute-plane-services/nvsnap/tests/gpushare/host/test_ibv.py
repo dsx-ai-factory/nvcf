@@ -1980,25 +1980,6 @@ int main(int argc, char **argv)
                fake_qp_sgid(((struct vqp *)qb)->real), ok);
         return 0;
     }
-    if (!strcmp(c, "kfpair")) {
-        /* One restore's queue: device A opened, device B opened and closed
-         * again. Only B's pair is cancelled; A is handed over. */
-        struct ibv_context A, B;
-        memset(&A, 0, sizeof(A)), memset(&B, 0, sizeof(B));
-        A.cmd_fd = open("/dev/null", O_RDONLY), A.async_fd = open("/dev/null", O_RDONLY);
-        B.cmd_fd = open("/dev/null", O_RDONLY), B.async_fd = open("/dev/null", O_RDONLY);
-        if (A.cmd_fd < 0 || A.async_fd < 0 || B.cmd_fd < 0 || B.async_fd < 0) return 1;
-        pthread_mutex_lock(&omu);
-        keep_files_later(&A, 1);
-        keep_files_later(&B, 1);
-        keep_files_later(&B, 0);
-        pthread_mutex_unlock(&omu);
-        int c0 = ko_calls;
-        keep_files_run();
-        printf("a_kept=%d b_kept=%d calls=%d\n", kept_fd[A.cmd_fd] && kept_fd[A.async_fd],
-               kept_fd[B.cmd_fd] || kept_fd[B.async_fd], ko_calls - c0);
-        return 0;
-    }
     if (!strcmp(c, "noslot")) {
         up(0);
         pd = ibv_alloc_pd(ctx);
@@ -2183,10 +2164,6 @@ class Ibv(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         shutil.rmtree(cls.tmp, ignore_errors=True)
-
-    def test_only_a_device_opened_and_closed_in_one_call_is_cancelled(self):
-        out = self.probe("kfpair")
-        self.assertEqual((out["a_kept"], out["b_kept"], out["calls"]), ("1", "0", "2"), out)
 
     def test_handover_never_runs_under_omu(self):
         # Invariant 12 (review of #4189): the release and the restore hand

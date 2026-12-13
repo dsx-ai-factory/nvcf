@@ -437,11 +437,12 @@ struct swap { CUmemGenericAllocationHandle app_h, cur_h; int ret; int loaded; };
  * them). */
 struct exp { unsigned long long id; int mc; /* a multicast object */ CUmemGenericAllocationHandle h;
              int slot; unsigned gen;
-             int rel; /* id 0, and the app released h while a map of it was in the driver (struct pend) */ };
+             int rel; /* id 0, and the app released h while a map of it was in the driver (struct pend) */
+             unsigned long long agen; /* id 0: h's allocation (agen_of), as handle values are reused */ };
 /* A fabric handle this process exported (IMEX): importers identify us by
  * its bytes. Stale after a checkpoint, so dropped by "release". */
 struct fexp { CUmemFabricHandle fh; unsigned long long id; int mc; CUmemGenericAllocationHandle h;
-              int rel; /* as in struct exp */ };
+              int rel; /* as in struct exp */ unsigned long long agen; };
 
 /* An allocation this process shares, by id. VAs and handle values are
  * reused once freed, so peers re-request exports by id, and an id dies with
@@ -514,6 +515,24 @@ static int refuse_untracked(char *reply, size_t n)
 #define DEL(name, i) (name[i] = name[--n_##name])
 
 VEC(struct imp, imps);
+/* Each cuMemCreate's allocation, by the value it was handed out as (mu):
+ * the value is reused once freed, so an id-less export and a map in the
+ * driver name their allocation by agen too (a map completing later must
+ * not give its id to an earlier allocation's export of the same value). */
+struct hgen { CUmemGenericAllocationHandle h; unsigned long long agen; };
+VEC(struct hgen, hgens);
+static unsigned long long next_agen = 1;
+static unsigned long long agen_of(CUmemGenericAllocationHandle h)
+{
+    for (int i = 0; i < n_hgens; i++) if (hgens[i].h == h) return hgens[i].agen;
+    return 0;
+}
+static void agen_new(CUmemGenericAllocationHandle h)
+{
+    for (int i = 0; i < n_hgens; i++)
+        if (hgens[i].h == h) { hgens[i].agen = next_agen++; return; }
+    (void)TRY_PUSH(hgens, ((struct hgen){ h, next_agen++ }));  /* lost: not capturable */
+}
 VEC(struct map, maps);
 VEC(struct lmap, lmaps);
 VEC(struct lmap, rets);  /* handles from cuMemRetainAllocationHandle */
@@ -545,6 +564,12 @@ struct valloc {
     struct chunk *chunks;  /* the chunk store, one per STAGE_SIZE */
 };
 struct chunk { uint64_t h[2]; };  /* content hash; 0 = all zero, not stored */
+/* A cuMemFree of a valloc that failed part way (mu): the steps done (1
+ * unmapped, 2 released too), so the app's retry does the rest instead of
+ * passing the VMM address to the legacy cuMemFree. "quiesce" refuses while
+ * one is left: neither a restore nor a "release" can redo half a free. */
+struct vfree { CUdeviceptr va; size_t size; CUmemGenericAllocationHandle h; int done; };
+VEC(struct vfree, vfrees);
 VEC(struct valloc, vallocs);
 VEC(struct exp, exps);
 VEC(struct fexp, fexps);
@@ -987,6 +1012,7 @@ struct pend {
     int imp, mc;   /* the import or multicast object (index), else -1: a local allocation */
     int app_rel;   /* a local allocation the app released meanwhile (a bind: memh_released) */
     int bind;      /* mc_bind of local memory h (cuMulticastBindMem), not a map */
+    unsigned long long agen;  /* a local allocation: which one (agen_of h when the map began) */
 };
 VEC(struct pend, pends);
 static unsigned long long next_pend = 1;
@@ -1028,12 +1054,12 @@ static int n_untracked;
  * app_rel (mu held). 0 if it was never recorded (no memory: TRY_PUSH
  * marked the process untracked, so "quiesce" refuses): the call passes
  * through, and nothing may assume the record exists. */
-static int pend_take(unsigned long long id, int *app_rel)
+static int pend_take(unsigned long long id, int *app_rel, unsigned long long *agen)
 {
-    *app_rel = 0;
+    *app_rel = 0, *agen = 0;
     for (int p = 0; p < n_pends; p++)
         if (pends[p].id == id) {
-            *app_rel = pends[p].app_rel;
+            *app_rel = pends[p].app_rel, *agen = pends[p].agen;
             DEL(pends, p);
             return 1;
         }
@@ -1048,11 +1074,14 @@ static int imp_pending(int i)
     return 0;
 }
 
-/* Is a map in the driver that saw local allocation h released (mu held)? */
-static int released_pending(CUmemGenericAllocationHandle h)
+/* Is a map in the driver that saw local allocation h (of generation
+ * agen: the value may have been reused since) released (mu held)? */
+static int released_pending(CUmemGenericAllocationHandle h, unsigned long long agen)
 {
     for (int k = 0; k < n_pends; k++)
-        if (pends[k].imp < 0 && pends[k].mc < 0 && !pends[k].bind && pends[k].h == h && pends[k].app_rel) return 1;
+        if (pends[k].imp < 0 && pends[k].mc < 0 && !pends[k].bind && pends[k].h == h && pends[k].app_rel &&
+            pends[k].agen == agen)
+            return 1;
     return 0;
 }
 
@@ -1532,10 +1561,13 @@ static __thread int ctl_thread;
  *   unshare(CLONE_FILES) and closing every fd): an empty table of its own.
  *   It then opens a pidfd of this process there.
  * - An app thread asks it in memory (kqs under kqmu, a condition variable
- *   each way; kmu: one handoff at a time) and waits at most 2 s. The
- *   keeper takes its own copy of the app's fd with pidfd_getfd, by a number
- *   the asker holds and has not handed to the app yet (see keep_take), and
- *   answers with its number in its own table (the slot).
+ *   each way; kmu: one handoff at a time) and waits a bounded time (see
+ *   keep_fd). The keeper takes its own copy of the app's fd with
+ *   pidfd_getfd, by a number the asker holds and has not handed to the app
+ *   yet (see keep_take), and answers with its number in its own table (the
+ *   slot). Where pidfd_getfd is missing or denied, a short-lived thread
+ *   with a table of its own holding only that fd sends it over a socket
+ *   made there (keep_sock): no socket is ever in the app's table either.
  * - Any thread compares with kcmp(its tid, the keeper's tid, KCMP_FILE,
  *   fd, slot). Only the keeper closes a reference.
  * - "void" (frozen, after a release) points the app's copies at /dev/null
@@ -1639,11 +1671,15 @@ static int keeper_is_it(void)
     return kt && keep_st && task_start(kt) == keep_st;
 }
 
-/* In the keeper: an fd table of its own, empty. */
-static int keep_unshare(void)
+/* In the keeper (keep -1): an fd table of its own, empty. In a handoff's
+ * sender (keep_sock): one with only keep. */
+static int keep_unshare(int keep)
 {
-    if (syscall(SYS_close_range, 0U, ~0U, CLOSE_RANGE_UNSHARE) == 0) return 0;
-    if (unshare(CLONE_FILES)) return -1;  /* before 5.9: needs CAP_SYS_ADMIN under RuntimeDefault */
+    long u = keep < 0 ? syscall(SYS_close_range, 0U, ~0U, CLOSE_RANGE_UNSHARE)
+             : keep == 0 ? syscall(SYS_close_range, 1U, ~0U, CLOSE_RANGE_UNSHARE)
+             : syscall(SYS_close_range, 0U, (unsigned)keep - 1, CLOSE_RANGE_UNSHARE);
+    if (u == 0 && (keep <= 0 || syscall(SYS_close_range, (unsigned)keep + 1, ~0U, 0U) == 0)) return 0;
+    if (u != 0 && unshare(CLONE_FILES)) return -1;  /* before 5.9: needs CAP_SYS_ADMIN under RuntimeDefault */
     for (int closed = 1; closed;) {  /* closing while listing may skip entries: until a pass closes none */
         closed = 0;
         int d = open("/proc/thread-self/fd", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
@@ -1655,7 +1691,7 @@ static int keep_unshare(void)
                 struct ld64 *e = (struct ld64 *)(buf + o);
                 o += e->reclen;
                 int fd = atoi(e->name);
-                if (e->name[0] != '.' && fd != d) close(fd), closed = 1;
+                if (e->name[0] != '.' && fd != d && fd != keep) close(fd), closed = 1;
             }
         close(d);
         if (n < 0) return -1;
@@ -1715,20 +1751,32 @@ static struct sockaddr_un kaddr;
 static socklen_t kaddr_len;
 static int kmode_p;  /* the keeper's pidfd_getfd works (else every handoff is over its socket) */
 
+/* m, waiting at most ms on CLOCK_MONOTONIC (a step of the wall clock
+ * neither shortens nor stretches it; pthread_mutex_clocklock needs glibc
+ * 2.30, newer than the image builds against): 0, or ETIMEDOUT. */
+static int lock_within(pthread_mutex_t *m, int ms)
+{
+    struct timespec t0, t;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    for (;;) {
+        if (pthread_mutex_trylock(m) == 0) return 0;
+        clock_gettime(CLOCK_MONOTONIC, &t);
+        if ((t.tv_sec - t0.tv_sec) * 1000 + (t.tv_nsec - t0.tv_nsec) / 1000000 >= ms) return ETIMEDOUT;
+        struct timespec nap = { 0, 200000 };
+        nanosleep(&nap, NULL);
+    }
+}
+
 /* request op on queue q; its res, or -2 when the keeper did not answer
  * within ms, kqmu included (the request is then withdrawn if not taken
  * yet; a drop withdrawn is left in kdrops for the keeper). */
 static int kreq(int q, int op, int num, char kind, int ms)
 {
-    struct timespec ts, rt;
+    struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
-    clock_gettime(CLOCK_REALTIME, &rt);
-    long add_s = ms / 1000, add_ns = (long)(ms % 1000) * 1000000L;
-    ts.tv_sec += add_s, ts.tv_nsec += add_ns;
-    rt.tv_sec += add_s, rt.tv_nsec += add_ns;
+    ts.tv_sec += ms / 1000, ts.tv_nsec += (long)(ms % 1000) * 1000000L;
     if (ts.tv_nsec >= 1000000000L) ts.tv_sec++, ts.tv_nsec -= 1000000000L;
-    if (rt.tv_nsec >= 1000000000L) rt.tv_sec++, rt.tv_nsec -= 1000000000L;
-    if (pthread_mutex_timedlock(&kqmu, &rt)) {  /* a keeper stopped holding it: no answer */
+    if (lock_within(&kqmu, ms)) {  /* a keeper stopped holding it: no answer */
         if (op == KQ_DROP) kdrop_later(num);
         return -2;
     }
@@ -1737,13 +1785,15 @@ static int kreq(int q, int op, int num, char kind, int ms)
     k->op = op, k->num = num, k->kind = kind, k->tid = ktid(), k->seq = seq, k->waiting = seq;
     pthread_cond_broadcast(&kq_work);
     while (k->done != seq && pthread_cond_timedwait(&kq_done, &kqmu, &ts) != ETIMEDOUT) {}
-    int res = k->done == seq ? k->res : -2;
+    int res = k->done == seq ? k->res : -2, later = 0;
     if (res == -2 && k->taken != seq) {
         k->op = 0;  /* withdrawn: the keeper takes it and does nothing */
-        if (op == KQ_DROP) kdrop_later(num);
+        later = op == KQ_DROP;
     }
     k->waiting = 0;  /* a handoff the keeper finishes now has no one to take its slot */
     pthread_mutex_unlock(&kqmu);
+    /* after kqmu: out of memory, kdrop_later logs (mark_untracked) */
+    if (later) kdrop_later(num);
     return res;
 }
 
@@ -1866,32 +1916,39 @@ static void keep_drain(int ls)
 }
 
 /* In the keeper: the connection the asker (tid) made to its listening
- * socket ls, with num over SCM_RIGHTS and "k <seq>". Only a connection
- * from this process (SO_PEERCRED) with this seq counts; others (late ones
- * from requests given up) are closed with what they carried. Waits at most
- * 1 s. The slot, or -1. */
+ * socket ls, with num over SCM_RIGHTS and "k <seq>". The asker's sender
+ * has connected and sent before it asked, so its connection is queued
+ * already: every queued connection is taken, none waited for. One from
+ * another process (SO_PEERCRED) is closed unread; one of this process
+ * whose message is not this seq's (a request given up) is closed with what
+ * it carried. Bounded by 1 s even if connections keep coming. The slot, or
+ * -1 (ours not among them). */
 static int keep_accept(int ls, int num, pid_t tid, char kind, unsigned seq)
 {
-    for (int tries = 0; tries < 8; tries++) {
-        struct pollfd p = { ls, POLLIN, 0 };
-        struct timespec ts = { 1, 0 };
-        if (syscall(SYS_ppoll, &p, 1, &ts, NULL, 0) <= 0) return -1;
-        int c = accept4(ls, NULL, NULL, SOCK_CLOEXEC);
-        if (c < 0) continue;
+    struct timespec t0, t;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    for (;;) {
+        clock_gettime(CLOCK_MONOTONIC, &t);
+        if ((t.tv_sec - t0.tv_sec) * 1000 + (t.tv_nsec - t0.tv_nsec) / 1000000 >= 1000) return -1;
+        int c = accept4(ls, NULL, NULL, SOCK_CLOEXEC | SOCK_NONBLOCK);
+        if (c < 0) {
+            if (errno == EINTR || errno == ECONNABORTED) continue;
+            return -1;  /* the queue is empty (EAGAIN): ours is not there */
+        }
         struct ucred u;
         socklen_t ul = sizeof(u);
+        if (getsockopt(c, SOL_SOCKET, SO_PEERCRED, &u, &ul) || u.pid != getpid()) {
+            close(c);  /* another process's: never read, never waited on */
+            continue;
+        }
         char m[32] = "";
         unsigned got = 0;
         int fd = -1;
-        int ours = getsockopt(c, SOL_SOCKET, SO_PEERCRED, &u, &ul) == 0 && u.pid == getpid();
-        struct timeval tv = { 1, 0 };
-        setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-        int ok = keep_recv(c, m, sizeof(m), &fd) == 0 && ours && sscanf(m, "k %u", &got) == 1 && got == seq;
+        int ok = keep_recv(c, m, sizeof(m), &fd) == 0 && sscanf(m, "k %u", &got) == 1 && got == seq;
         close(c);
         if (ok && fd >= 0) return keep_record(fd, num, tid, kind);
         if (fd >= 0) close(fd);
     }
-    return -1;
 }
 
 /* The keeper: an empty fd table of its own; a pidfd of this process and a
@@ -1906,7 +1963,7 @@ static void *keeper_main(void *arg)
     int pfd = -1, ls = -1, kc = 1, ke = 0;
     struct sockaddr_un sa = { .sun_family = AF_UNIX };
     socklen_t sl = 0;
-    if (keep_unshare()) snprintf(why, sizeof(why), "close_range and unshare(CLONE_FILES) refused: %s", strerror(errno));
+    if (keep_unshare(-1)) snprintf(why, sizeof(why), "close_range and unshare(CLONE_FILES) refused: %s", strerror(errno));
     else {
         /* pidfd_getfd: the narrowest handoff (nothing in the app's table at
          * all). Where it is missing or denied, the socket. */
@@ -2075,8 +2132,8 @@ static int keeper_start(int probe)
     __atomic_store_n(&kcmp_state, kc, __ATOMIC_SEQ_CST);
     if (kc < 0) logf_("fd-identity-unverified: kcmp: %s: export copies are left at release and NCCL's verbs files "
                       "are told by number, as before", strerror(kcmp_errno));
-    if (!pm) logf_("fd identity: no pidfd_getfd here: each fd is handed to the keeper over its own socket, made in "
-                   "the call that hands it over");
+    if (!pm) logf_("fd identity: no pidfd_getfd here: each fd is handed to the keeper over a socket made by a "
+                   "short-lived thread with an fd table of its own");
     __atomic_add_fetch(&keep_gen, 1, __ATOMIC_SEQ_CST);
     __atomic_store_n(&keep_tid, tid, __ATOMIC_SEQ_CST);
     kset(KS_UP, NULL);
@@ -2088,57 +2145,71 @@ static int keeper_start(int probe)
 static int kmu_lock(void)
 {
     if (!ctl_thread) return pthread_mutex_lock(&kmu);
-    struct timespec ts;
-    clock_gettime(CLOCK_REALTIME, &ts);
-    ts.tv_sec += 2;
-    return pthread_mutex_timedlock(&kmu, &ts);
+    return lock_within(&kmu, 2000);
 }
 
-/* The socket handoff (kmu held): fd to the keeper's listening socket over
- * a socket made here and closed before this returns. Its number is in the
- * app's table only for this call: a thread that closed it and put its own
- * file there meanwhile (closing a number it does not own) would get the
- * connection instead. The slot; -1; -2 (no answer in 2 s); or -4: fd is
- * not open (the app closed it: nothing to keep). */
-static int keep_sock(int fd, char kind)
+/* The socket handoff's sender: a thread of its own with an fd table of
+ * its own holding only fd (keep_unshare), so the socket it makes, connects
+ * and sends over is never a number in the app's table, where an app thread
+ * could put its own file (closing a number it does not own) and get the
+ * export, or have its file closed. The keeper needs the same calls for its
+ * own table: there is no keeper, and no handoff, without them. */
+struct ksend { int fd, res; char m[32]; };
+static void *ksend_main(void *arg)
 {
-    if (!kaddr_len) return -1;
+    struct ksend *k = arg;
+    k->res = -1;
+    if (keep_unshare(k->fd)) return NULL;  /* its table goes with the thread */
+    if (fcntl(k->fd, F_GETFD) < 0) {  /* the app closed fd: nothing to keep */
+        k->res = -4;
+        return NULL;
+    }
     /* non-blocking: a full backlog (connections nobody else should make)
      * fails the handoff at once instead of holding kmu */
     int s = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
-    if (s < 0) return -1;
-    if (s == fd) {  /* fd was free: the app closed it (the socket would be sent as it) */
-        close(s);
-        return -4;
+    if (s >= 0 && connect(s, (struct sockaddr *)&kaddr, kaddr_len) == 0)
+        k->res = msg_send(s, k->m, k->fd) == 0 ? 0 : -1;
+    else if (s >= 0 && errno == EAGAIN)
+        k->res = -3;  /* the backlog is full: connections of others, which the keeper closes */
+    if (s >= 0) close(s);  /* what it sent stays queued for the keeper */
+    return NULL;
+}
+
+/* The socket handoff (kmu held): fd to the keeper's listening socket, sent
+ * by a ksend thread. When other processes' connections fill the keeper's
+ * backlog, the request is made anyway (the keeper closes them all, finds
+ * nothing of ours) and the send is tried once more. The slot; -1; -2 (no
+ * answer in 2 s); or -4: fd is not open (the app closed it: nothing to
+ * keep). */
+static int keep_sock(int fd, char kind)
+{
+    if (!kaddr_len) return -1;
+    for (int tries = 0;; tries++) {
+        /* the seq kreq gives this request: only kreq under kmu (held) sets it */
+        unsigned seq = __atomic_load_n(&kqs[KQ_H].seq, __ATOMIC_SEQ_CST) + 1;
+        struct ksend k = { .fd = fd, .res = -1 };
+        snprintf(k.m, sizeof(k.m), "k %u", seq);
+        sigset_t all, old;
+        sigfillset(&all);
+        pthread_sigmask(SIG_SETMASK, &all, &old);  /* inherited: no signal meant for the app lands on it */
+        pthread_t t;
+        int c = pthread_create(&t, NULL, ksend_main, &k);
+        pthread_sigmask(SIG_SETMASK, &old, NULL);
+        if (c) return -1;
+        pthread_join(t, NULL);  /* bounded: every call it makes is non-blocking */
+        if (k.res == 0) return kreq(KQ_H, KQ_KEEP_S, fd, kind, 2000);
+        if (k.res != -3 || tries) return k.res == -3 ? -1 : k.res;
+        if (kreq(KQ_H, KQ_KEEP_S, fd, kind, 2000) == -2) return -2;  /* clears the backlog */
     }
-    char m[32];
-    struct timespec rt;
-    clock_gettime(CLOCK_REALTIME, &rt);
-    rt.tv_sec += 2;
-    if (pthread_mutex_timedlock(&kqmu, &rt)) {  /* as kreq: no answer */
-        close(s);
-        return -2;
-    }
-    unsigned seq = kqs[KQ_H].seq + 1;  /* the seq kreq gives this request (kmu held: no other) */
-    pthread_mutex_unlock(&kqmu);
-    snprintf(m, sizeof(m), "k %u", seq);
-    int r = -1, sent = 0;
-    if (connect(s, (struct sockaddr *)&kaddr, kaddr_len) == 0) {
-        if (msg_send(s, m, fd) == 0) sent = 1;
-        else if (errno == EBADF) r = -4;
-    }
-    /* closed before the wait: its number is in the app's table only up to
-     * here, and what it sent stays queued for the keeper */
-    close(s);
-    if (sent) r = kreq(KQ_H, KQ_KEEP_S, fd, kind, 2000);
-    return r;
 }
 
 /* Hand fd to the keeper: its slot there (gen: the keeper's), or -1 (no
  * reference: KS_BROKEN after, and nothing is kept in the app's table
  * instead; except for an fd the app has closed, which has nothing to
- * keep). Waits at most 2 s for the keeper (4 s with the socket after a
- * failed pidfd_getfd). */
+ * keep). Waits at most 2 s for the keeper with pidfd_getfd, 4 s with the
+ * socket (2 s for kqmu, 2 s for the answer): about 6 s in the worst case,
+ * a socket handoff after a pidfd_getfd that failed; after kmu, which the
+ * control thread waits at most 2 s for. */
 static int keep_fd(int fd, char kind, unsigned *gen)
 {
     int slot = -1;
@@ -2554,9 +2625,19 @@ static CUresult dead_unmap(struct map *m)
         m->gone = NULL;
         return CUDA_SUCCESS;
     }
+    /* The granule map a failure below needs, reserved before any granule
+     * changes: out of memory, nothing is unmapped (never abort()). */
+    unsigned char *spare = calloc(ng, 1);
+    if (!spare) {
+        logf_("stale CUDA IPC mapping %#llx+%zu: out of memory: not unmapped", (unsigned long long)m->va, m->size);
+        return CUDA_ERROR_OUT_OF_MEMORY;
+    }
     for (; o < m->size; o += g)
         if ((r = REAL(r_unmap, "cuMemUnmap")(m->va + o, g)) != CUDA_SUCCESS) break;
-    if (r == CUDA_SUCCESS) return r;
+    if (r == CUDA_SUCCESS) {
+        free(spare);
+        return r;
+    }
     for (size_t b = 0; b < o; b += g) {
         int mapped = REAL(r_map, "cuMemMap")(m->va + b, g, 0, dead_h[m->dead_dev], 0) == CUDA_SUCCESS;
         if (mapped && REAL(r_set_access, "cuMemSetAccess")(m->va + b, g, m->acc, m->nacc) == CUDA_SUCCESS) continue;
@@ -2567,11 +2648,12 @@ static CUresult dead_unmap(struct map *m)
          * still mapped stays recorded, so close and "release" unmap it
          * (a reservation with a mapping in it cannot be freed). */
         int b_gone = !mapped || REAL(r_unmap, "cuMemUnmap")(m->va + b, g) == CUDA_SUCCESS;
-        if (!(m->gone = calloc(ng, 1))) { logf_("out of memory"); abort(); }  /* as PUSH */
+        m->gone = spare, spare = NULL;
         for (size_t k = b / g + !b_gone; k < o / g; k++) m->gone[k] = 1;
         m->down = 1;
         break;
     }
+    free(spare);
     return r;
 }
 
@@ -2618,6 +2700,14 @@ static CUresult dead_map(struct map *m, char *reply, size_t n)
         }
         rtn_new(dead_h[dev]);  /* a new handle, as at w_import */
     }
+    /* The granule map a failure below needs, reserved before any granule
+     * is mapped: out of memory, nothing is mapped (never abort()). */
+    unsigned char *gone = malloc(m->size / g);
+    if (!gone) {
+        r = CUDA_ERROR_OUT_OF_MEMORY;
+        what = "out of memory for its granule map";
+        goto fail;
+    }
     int stuck = 0;  /* granule o was mapped, its access failed, and it did not unmap */
     while (r == CUDA_SUCCESS && o < m->size) {
         what = "map the dead allocation";
@@ -2634,18 +2724,17 @@ static CUresult dead_map(struct map *m, char *reply, size_t n)
         /* A granule that will not unmap stays recorded (gone: the ones
          * unmapped), as dead_unmap leaves one: "remap" refuses, and close
          * or "release" unmaps only what is left. */
-        unsigned char *gone = NULL;
+        int left = 0;
+        memset(gone, 1, m->size / g);
         for (size_t b = 0; b <= o && b < m->size; b += g) {
             if (b < o ? REAL(r_unmap, "cuMemUnmap")(m->va + b, g) == CUDA_SUCCESS : !stuck) continue;
-            if (!gone) {
-                if (!(gone = malloc(m->size / g))) { logf_("out of memory"); abort(); }  /* as PUSH */
-                memset(gone, 1, m->size / g);
-            }
-            gone[b / g] = 0;
+            gone[b / g] = 0, left = 1;
         }
-        if (gone) m->gone = gone, m->dead = g, m->dead_dev = dev, m->down = 1;
+        if (left) m->gone = gone, m->dead = g, m->dead_dev = dev, m->down = 1;
+        else free(gone);
         goto fail;
     }
+    free(gone);
     m->down = 0;
     m->dead = g;
     m->dead_dev = dev;
@@ -3295,6 +3384,8 @@ static void do_quiesce(char *reply, size_t n)
     else if (n_untracked)
         snprintf(reply, n, "err %d mapping(s) or join(s) of memory whose entry was gone are not tracked "
                  "(see the log)", n_untracked);
+    else if (n_vfrees)
+        snprintf(reply, n, "err %d cuMemFree(s) failed part way and were not retried", n_vfrees);
     else if (n_legacy)
         snprintf(reply, n, "err %d CUDA IPC import(s) of memory not allocated through "
                  "libnvsnap_gpushare (cuMemAlloc >= 2 MiB) cannot be restored", n_legacy);
@@ -5724,7 +5815,8 @@ static CUresult mem_export(void *sh, CUmemGenericAllocationHandle h, CUmemAlloca
         int keep = slot >= 0;
         /* No memory: not recorded (untracked: quiesce refuses); its
          * references go after mu. */
-        if (keep && TRY_PUSH(exps, ((struct exp){ .id = id, .h = id ? 0 : h, .slot = slot, .gen = gen })))
+        if (keep && TRY_PUSH(exps, ((struct exp){ .id = id, .h = id ? 0 : h, .slot = slot, .gen = gen,
+                                                  .agen = id ? 0 : agen_of(h) })))
             keep = 0;
         pthread_mutex_unlock(&mu);
         if (!keep) keep_drop(slot, gen);
@@ -5746,7 +5838,7 @@ static CUresult mem_export(void *sh, CUmemGenericAllocationHandle h, CUmemAlloca
             for (int i = 0; !va && i < n_lmaps; i++) if (lmaps[i].h == h) va = lmaps[i].va;
             for (int i = 0; !va && i < n_rets; i++) if (rets[i].h == h) va = rets[i].va;
             if (va) e.id = xreg_id(va, 0);
-            if (!e.id) e.h = h;  /* registered when mapped, as above (or no id: out of memory) */
+            if (!e.id) e.h = h, e.agen = agen_of(h);  /* registered when mapped, as above (or no id: out of memory) */
             PUSH(fexps, e);
         }
         pthread_mutex_unlock(&mu);
@@ -5855,12 +5947,14 @@ static CUresult w_map(CUdeviceptr va, size_t size, size_t off, CUmemGenericAlloc
     if (m >= 0) h = mcs[m].cur_h;
     if (local) h = own_h(h);
     unsigned long long id = next_pend++;
-    (void)TRY_PUSH(pends, ((struct pend){ id, app, h, i, m, 0, 0 }));  /* lost: see pend_take */
+    unsigned long long agen = local ? agen_of(h) : 0;
+    (void)TRY_PUSH(pends, ((struct pend){ id, app, h, i, m, 0, 0, agen }));  /* lost: see pend_take */
     pthread_mutex_unlock(&mu);
     CUresult r = map ? map(va, size, off, h, flags) : CUDA_ERROR_NOT_FOUND;
     pthread_mutex_lock(&mu);
     int app_rel;
-    pend_take(id, &app_rel);
+    unsigned long long pagen;
+    if (pend_take(id, &app_rel, &pagen)) agen = pagen;
     if (i >= 0 && (i = imp_at(i, app, h)) < 0)
         m = mc_at(-1, app, h);  /* a join took it for a multicast object meanwhile (imp_to_mc) */
     else if (m >= 0)
@@ -5881,23 +5975,25 @@ static CUresult w_map(CUdeviceptr va, size_t size, size_t off, CUmemGenericAlloc
             /* rel exports are of the allocation this map saw released. No id
              * (out of memory): the entry keeps its handle, as before the map. */
             for (int j = 0; j < n_exps; j++)
-                if (exps[j].h == h && !exps[j].id && exps[j].rel == app_rel && (exps[j].id = xreg_id(va, 0)))
-                    exps[j].h = 0, exps[j].rel = 0;
+                if (exps[j].h == h && !exps[j].id && exps[j].rel == app_rel && exps[j].agen == agen &&
+                    (exps[j].id = xreg_id(va, 0)))
+                    exps[j].h = 0, exps[j].rel = 0, exps[j].agen = 0;
             for (int j = 0; j < n_fexps; j++)
-                if (fexps[j].h == h && !fexps[j].id && fexps[j].rel == app_rel && (fexps[j].id = xreg_id(va, 0)))
-                    fexps[j].h = 0, fexps[j].rel = 0;
+                if (fexps[j].h == h && !fexps[j].id && fexps[j].rel == app_rel && fexps[j].agen == agen &&
+                    (fexps[j].id = xreg_id(va, 0)))
+                    fexps[j].h = 0, fexps[j].rel = 0, fexps[j].agen = 0;
         }
-    } else if (app_rel && !released_pending(h)) {
+    } else if (app_rel && !released_pending(h, agen)) {
         /* Released while this map was in the driver, and now never mapped:
          * what w_release left for the map (see struct pend). */
         drop = n_exps ? malloc(n_exps * sizeof(*drop)) : NULL;
         for (int j = n_exps - 1; j >= 0; j--)
-            if (exps[j].rel && !exps[j].id && exps[j].h == h) {
+            if (exps[j].rel && !exps[j].id && exps[j].h == h && exps[j].agen == agen) {
                 if (exps[j].slot >= 0 && drop) drop[nd++] = exps[j];  /* no memory: the keeper holds it until "void" */
                 DEL(exps, j);
             }
         for (int j = n_fexps - 1; j >= 0; j--)
-            if (fexps[j].rel && !fexps[j].id && fexps[j].h == h) DEL(fexps, j);
+            if (fexps[j].rel && !fexps[j].id && fexps[j].h == h && fexps[j].agen == agen) DEL(fexps, j);
     } else if (i >= 0 && !imp_live(i)) {
         /* The app released the import while this map was in the driver
          * (w_release kept it for the map), and nothing else uses it now. */
@@ -6014,7 +6110,12 @@ static CUresult mem_release(CUmemGenericAllocationHandle h)
      * may release it again. */
     for (int j = 0; !paired && i < 0 && m < 0 && j < n_lmaps; j++)
         if (lmaps[j].h == h) lmaps[j].app_rel = 1, lmaps[j].ours = 0;
-    if (!paired && i < 0 && m < 0) xreg_dead(h);
+    /* Another mapping of h (or one in the driver) keeps the allocation,
+     * and its id: it dies with the last unmap instead (w_unmap). */
+    int mapped = 0;
+    for (int j = 0; j < n_lmaps; j++) mapped |= lmaps[j].h == h;
+    for (int k = 0; k < n_pends; k++) mapped |= !pends[k].bind && pends[k].app_h == h;
+    if (!paired && i < 0 && m < 0 && !mapped) xreg_dead(h);
     imps_forget();  /* an import's own release, or of a retain of it */
     /* A bind of it in the driver records its mcbind later, released. */
     for (int k = 0; !paired && i < 0 && m < 0 && k < n_pends; k++)
@@ -6087,6 +6188,10 @@ static CUresult w_set_access(CUdeviceptr va, size_t size, const CUmemAccessDesc 
     __typeof__(r_set_access) set = REAL(r_set_access, "cuMemSetAccess");  /* before mu, as mem_retain */
     gate_enter(&mgate);
     pthread_mutex_lock(&mu);
+    /* After any overlapping map in the driver has recorded itself (vops):
+     * otherwise the access lands on a mapping not recorded yet, and a
+     * restore maps it without the access the app set. */
+    vop_begin(va, size);
     CUresult r = set ? set(va, size, d, n) : CUDA_ERROR_NOT_FOUND;
     if (r == CUDA_SUCCESS) {
         for (int i = 0; i < n_maps; i++)
@@ -6094,6 +6199,7 @@ static CUresult w_set_access(CUdeviceptr va, size_t size, const CUmemAccessDesc 
         for (int i = 0; i < n_mcmaps; i++)
             if (mcmaps[i].va >= va && mcmaps[i].va < va + size) acc_merge(&mcmaps[i], d, n);
     }
+    vop_end(va, size);
     pthread_mutex_unlock(&mu);
     gate_exit(&mgate);
     return r;
@@ -6971,9 +7077,35 @@ static CUresult w_free(CUdeviceptr va)
     return r;
 }
 
+/* A step of mem_free failed: keep what is done for the retry (mu not held). */
+static CUresult vfree_keep(struct vfree f, CUresult r)
+{
+    pthread_mutex_lock(&mu);
+    (void)TRY_PUSH(vfrees, f);  /* lost (no memory): untracked, so "quiesce" refuses too */
+    pthread_mutex_unlock(&mu);
+    return r;
+}
+
 static CUresult mem_free(CUdeviceptr va)
 {
     pthread_mutex_lock(&mu);
+    for (int k = 0; k < n_vfrees; k++)
+        if (vfrees[k].va == va) {  /* a retry: do what is left */
+            struct vfree f = vfrees[k];
+            DEL(vfrees, k);
+            pthread_mutex_unlock(&mu);
+            CUresult r;
+            if (f.done < 1) {
+                if ((r = REAL(r_unmap, "cuMemUnmap")(f.va, f.size)) != CUDA_SUCCESS) return vfree_keep(f, r);
+                f.done = 1;
+            }
+            if (f.done < 2) {
+                if ((r = REAL(r_release, "cuMemRelease")(f.h)) != CUDA_SUCCESS) return vfree_keep(f, r);
+                f.done = 2;
+            }
+            if ((r = CU(cuMemAddressFree, f.va, f.size)) != CUDA_SUCCESS) return vfree_keep(f, r);
+            return r;
+        }
     int i = 0;
     while (i < n_vallocs && vallocs[i].va != va) i++;
     if (i == n_vallocs) {
@@ -6996,9 +7128,15 @@ static CUresult mem_free(CUdeviceptr va)
     xreg_kill(v.va, v.size);
     pthread_mutex_unlock(&mu);
     CU(cuCtxSynchronize);  /* cuMemFree waits for work using it; cuMemUnmap does not */
-    CUresult ru = REAL(r_unmap, "cuMemUnmap")(v.va, v.size);
-    CUresult rr = ru == CUDA_SUCCESS ? REAL(r_release, "cuMemRelease")(v.h) : ru;
-    if (rr == CUDA_SUCCESS && nid) {
+    /* A step that fails keeps the free for a retry (vfrees); its export
+     * ids stay unrecorded as freed, so "live" keeps refusing them. */
+    struct vfree f = { v.va, v.size, v.h, 0 };
+    CUresult rr = REAL(r_unmap, "cuMemUnmap")(v.va, v.size);
+    if (rr != CUDA_SUCCESS) return vfree_keep(f, rr);
+    f.done = 1;
+    if ((rr = REAL(r_release, "cuMemRelease")(v.h)) != CUDA_SUCCESS) return vfree_keep(f, rr);
+    f.done = 2;
+    if (nid) {
         pthread_mutex_lock(&mu);
         for (int k = 0; k < nid; k++)
             if (n_ipc_freed < IPC_FREED_MAX && !ipc_freed_has(ids[k])) ipc_freed[n_ipc_freed++] = ids[k];
@@ -7006,7 +7144,7 @@ static CUresult mem_free(CUdeviceptr va)
     }
     if (lost) logf_("cuMemFree %#llx: more than 8 export ids; the rest are not recorded as freed", (unsigned long long)v.va);
     CUresult rf = CU(cuMemAddressFree, v.va, v.size);
-    return rr != CUDA_SUCCESS ? rr : rf;  /* the first that failed */
+    return rf != CUDA_SUCCESS ? vfree_keep(f, rf) : rf;
 }
 
 static CUresult w_ipc_get(CUipcMemHandle *out, CUdeviceptr p)
@@ -7145,6 +7283,14 @@ static CUresult w_ipc_close(CUdeviceptr va)
     CUresult r;
     if (i >= 0 && maps[i].dead) {
         size = maps[i].size;
+        /* The "every granule gone" record a failed free below needs,
+         * reserved first: out of memory, nothing changes (never abort()). */
+        unsigned char *all = malloc(maps[i].size / maps[i].dead);
+        if (!all) {
+            pthread_mutex_unlock(&mu);
+            gate_exit(&mgate);
+            return CUDA_ERROR_OUT_OF_MEMORY;
+        }
         if ((r = dead_unmap(&maps[i])) == CUDA_SUCCESS) {
             if ((r = afree ? afree(va, size) : CUDA_ERROR_NOT_FOUND) == CUDA_SUCCESS) {
                 DEL(maps, i);
@@ -7152,11 +7298,13 @@ static CUresult w_ipc_close(CUdeviceptr va)
                 imps_trim();
             } else {  /* unmapped, not freed: every granule is gone */
                 size_t ng = maps[i].size / maps[i].dead;
-                if (!(maps[i].gone = malloc(ng))) { logf_("out of memory"); abort(); }  /* as PUSH */
+                free(maps[i].gone);  /* NULL: dead_unmap freed it */
+                maps[i].gone = all, all = NULL;
                 memset(maps[i].gone, 1, ng);
                 maps[i].down = 1;
             }
         }
+        free(all);
         pthread_mutex_unlock(&mu);
         gate_exit(&mgate);
         return r;
@@ -7215,6 +7363,7 @@ static CUresult mem_create(CUmemGenericAllocationHandle *h, size_t size, const C
     pthread_mutex_lock(&mu);
     /* A new allocation: the value's old one was freed. */
     rtn_new(*h);
+    agen_new(*h);
     for (int x = n_xregs - 1; x >= 0; x--) if (xregs[x].changed == *h) xreg_del(x);
     host_mark(*h, p->location.type == CU_MEM_LOCATION_TYPE_HOST);
     CUmemGenericAllocationHandle v = app_value(*h);
@@ -7348,7 +7497,7 @@ static CUresult mc_bind(CUmemGenericAllocationHandle mch, size_t mcoff, CUmemGen
     mch = m >= 0 ? mcs[m].cur_h : real_h(mch);  /* as in w_mc_add */
     if (memh) memh = own_h(memh);
     unsigned long long id = next_pend++;
-    if (memh) (void)TRY_PUSH(pends, ((struct pend){ id, 0, memh, -1, m, 0, 1 }));  /* see replace_alloc; lost: see pend_take */
+    if (memh) (void)TRY_PUSH(pends, ((struct pend){ id, 0, memh, -1, m, 0, 1, 0 }));  /* see replace_alloc; lost: see pend_take */
     bindop_begin(m);
     pthread_mutex_unlock(&mu);
     CUresult r = memh ? REAL(r_mc_bind_mem, "cuMulticastBindMem")(mch, mcoff, memh, memoff, size, flags)
@@ -7362,7 +7511,8 @@ static CUresult mc_bind(CUmemGenericAllocationHandle mch, size_t mcoff, CUmemGen
     }
     pthread_mutex_lock(&mu);
     int released = 0;  /* the app released memh while the bind was in the driver (w_release) */
-    if (memh) pend_take(id, &released);
+    unsigned long long bagen;
+    if (memh) pend_take(id, &released, &bagen);
     if (r == CUDA_SUCCESS && m >= 0)
         PUSH(mcbinds, ((struct mcbind){ .mc = m, .dev = dev, .mcoff = mcoff, .size = size, .flags = flags,
                                         .memh = memh, .memoff = memoff, .addr = addr,

@@ -383,7 +383,21 @@ static FILE *probe_fopen(const char *p, const char *m)
     return fopen(p, m);
 }
 #define fopen probe_fopen
+/* IPC_OOM_AT (ipc_dead): while one step runs, an allocation of exactly
+ * fv_fail_size bytes fails (the stale range's granule map: 4 granules). */
+static size_t fv_fail_size;
+static void *fv_malloc(size_t n) { return fv_fail_size && n == fv_fail_size ? NULL : malloc(n); }
+static void *fv_calloc(size_t a, size_t b) { return fv_fail_size && a * b == fv_fail_size ? NULL : calloc(a, b); }
+#define malloc fv_malloc
+#define calloc fv_calloc
 #include "gpushare.c"
+#undef malloc
+#undef calloc
+static void fv_oom(const char *step, int on)
+{
+    const char *at = getenv("IPC_OOM_AT");
+    if (at && !strcmp(at, step)) fv_fail_size = on ? 4 : 0;
+}
 #include <sys/wait.h>
 
 extern unsigned char *stub_mem[];
@@ -1350,7 +1364,9 @@ int main(int argc, char **argv)
                 do_release(rep, sizeof(rep), NULL);
                 snprintf(t, sizeof(t), " release_ok=%d", !strncmp(rep, "ok", 2));
                 strcat(out, t);
+                fv_oom("remap", 1);
                 do_remap(rep, sizeof(rep), NULL);
+                fv_oom("remap", 0);
                 for (char *q = rep; *q; q++) if (*q == ' ') *q = '_';
                 /* Each range, granule by granule (STUB_GRAN): what is
                  * mapped there. dead: all of it the dead allocation. */
@@ -1392,7 +1408,9 @@ int main(int argc, char **argv)
                 }
                 if (getenv("IPC_CLOSE_TWICE") && !strncmp(rep, "ok", 2)) {  /* "resume", then a close, retried */
                     gate_open();
+                    fv_oom("close1", 1);
                     CUresult c1 = w_ipc_close(0x50000000);
+                    fv_oom("close1", 0);
                     int kept = n_maps;
                     CUresult c2 = w_ipc_close(0x50000000);
                     int left = 0;
@@ -1432,7 +1450,9 @@ int main(int argc, char **argv)
                         maps[0].acc[0].location.id = 1;
                         pthread_mutex_unlock(&mu);
                     }
+                    fv_oom("release2", 1);
                     do_release(rep, sizeof(rep), NULL);
+                    fv_oom("release2", 0);
                     for (size_t o = 0; o < SZ; o += g) {
                         left += stub_h_at(0x50000000 + o, g) != 0;
                         deadleft += stub_h_at(0x50000000 + o, g) == dh;
@@ -2689,6 +2709,33 @@ class FabricVisible(unittest.TestCase):
             self.assertEqual(out["asked"], "1", out)
             for q in ("quiesce1", "quiesce2"):
                 self.assertIn("was_freed_by_this_process_while_pid", out[q], "keep %s: %s" % (keep, out))
+
+    def test_out_of_memory_for_a_broken_stale_range_at_release_changes_nothing(self):
+        # CodeRabbit (3d7b336b7): a granule neither unmaps nor maps back,
+        # and the granule map cannot be allocated. It used to abort() the
+        # workload. Now the map is reserved before any granule is touched:
+        # the release fails with the whole range still mapped.
+        out = self.ipc_dead("free", "ipc", STUB_GRAN=str(512 << 10), STUB_UNMAP_FAIL_ONCE="0x50100000",
+                            STUB_MAP_FAIL_VA="0x50000000", STUB_MAP_FAIL_NTH="2", IPC_OOM_AT="release2")
+        self.assertEqual((out["release2_ok"], out["left_after_release2"], out["dead_after_release2"]), ("0", "4", "4"), out)
+
+    def test_out_of_memory_for_a_failed_dead_map_changes_nothing(self):
+        # The same for "remap": out of memory for the granule map, it maps
+        # nothing (it used to abort() after a granule failed to unmap).
+        out = self.ipc_dead("free", "ipc", STUB_GRAN=str(512 << 10), STUB_MAP_FAIL_VA="0x50100000",
+                            STUB_MAP_FAIL_NTH="1", STUB_UNMAP_FAIL_ONCE="0x50080000", IPC_OOM_AT="remap")
+        self.assertTrue(out["remap"].startswith("err_remap_stale_CUDA_IPC_mapping"), out)
+        self.assertIn("out_of_memory", out["remap"], out)
+        self.assertEqual(out["mapped5"], "0", out)
+
+    def test_out_of_memory_for_a_close_whose_free_fails_changes_nothing(self):
+        # The app's close of a stale range whose address free fails: out of
+        # memory for the "every granule gone" record, it fails with
+        # OUT_OF_MEMORY before unmapping anything (it used to abort()), and
+        # a retried close goes on as before.
+        out = self.ipc_dead("free", "ipc", STUB_GRAN=str(512 << 10), STUB_AFREE_FAIL_ONCE="0x50000000",
+                            IPC_CLOSE_TWICE="1", IPC_OOM_AT="close1")
+        self.assertEqual((out["close1"], out["maps_after_close1"]), ("2", "1"), out)  # CUDA_ERROR_OUT_OF_MEMORY
 
     def test_failed_address_free_of_a_dead_range_is_retried(self):
         # CodeRabbit (#3996, DMGDr): the close dropped the record before the

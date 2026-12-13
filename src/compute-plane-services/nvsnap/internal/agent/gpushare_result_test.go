@@ -130,6 +130,7 @@ func TestToolResult_Malformed(t *testing.T) {
 		{"unknown outcome", resultLine("maybe", "suspended", "none"), 0},
 		{"unknown source", resultLine("ok", "somewhere", "none"), 0},
 		{"no source", `nvsnap-result v1 {"verb":"suspend","outcome":"ok","class":"none"}` + "\n", 0},
+		{"no class, failed with source resumed", `nvsnap-result v1 {"verb":"suspend","outcome":"failed","source":"resumed","exit":20}` + "\n", 20},
 		{"ok with a failing exit status", resultLine("ok", "suspended", "none"), 1},
 		{"failed with exit status 0", resultLine("failed", "resumed", "lock"), 0},
 		{"source suspended with the resumed status", resultLine("failed", "suspended", "rollback"), 20},

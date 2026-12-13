@@ -868,9 +868,16 @@ rollback.
   creation in the shim and the keeper's copy, such a thread could close it
   and put its own file there. The keeper then copies that file, and `kcmp`
   compares it with itself: it is kept as the export's, undetected (`kcmp`
-  catches only a replacement between the copy and the check). With the
-  socket handoff, the per-call socket's number is in the app's table from
-  its creation until the send, before the wait. A thread's close sweep
+  catches only a replacement between the copy and the check). Where
+  `pidfd_getfd` is missing or denied (RuntimeDefault), a short-lived thread
+  whose fd table is its own and holds only that fd
+  (`close_range(CLOSE_RANGE_UNSHARE)`, else `unshare(CLONE_FILES)`, the
+  calls the keeper needs too) makes a socket there and sends the fd to the
+  keeper's listening socket: no socket of the handoff is ever in the app's
+  table. The keeper checks each queued connection's peer (`SO_PEERCRED`)
+  before it reads it, closes other processes' connections unread, and
+  takes every queued connection, waiting on none; a backlog full of other
+  processes' connections is cleared and the send tried once more. A thread's close sweep
   (closing every number) between the export and `pidfd_getfd` loses that
   export (nothing to keep: the copy the app then has is not voided).
 - The keeper's state, logged at each change: `none` (none yet, or `void`

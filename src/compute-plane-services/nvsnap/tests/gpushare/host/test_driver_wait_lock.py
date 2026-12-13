@@ -68,6 +68,7 @@ int stub_hold_map;   /* cuMemMap waits while set, unless stub_map_go is its call
 int stub_map_go;
 CUmemGenericAllocationHandle stub_add_h;  /* the handle the last join got */
 int stub_fail_map;   /* cuMemMap fails */
+CUmemGenericAllocationHandle stub_reuse_h;  /* cuMemCreate returns this handle value, as the driver reuses one */
 int stub_wait_export;  /* 1 join, 2 unbind, 4 bind: wait until an export */
 int stub_hold_bind, stub_hold_unbind;  /* bind (unbind) waits while set */
 void (*stub_after_map)(void);  /* run by a map that succeeded, before it returns */
@@ -168,7 +169,7 @@ CUresult cuMemExportToShareableHandle(void *sh, CUmemGenericAllocationHandle h, 
 CUresult cuMemImportFromShareableHandle(CUmemGenericAllocationHandle *h, void *os, CUmemAllocationHandleType t)
 { (void)os; (void)t; *h = 0x3000 + n_imp++; return 0; }
 CUresult cuMemCreate(CUmemGenericAllocationHandle *h, size_t s, const CUmemAllocationProp *p, unsigned long long f)
-{ (void)s; (void)p; (void)f; *h = 0x2000 + n_mem++; return 0; }
+{ (void)s; (void)p; (void)f; *h = stub_reuse_h ? stub_reuse_h : 0x2000 + n_mem++; return 0; }
 CUresult cuMemRelease(CUmemGenericAllocationHandle h) { (void)h; INC(stub_releases); return 0; }
 """
 
@@ -177,7 +178,7 @@ PROBE = r"""
 #include <signal.h>
 
 extern int stub_hold_map, stub_map_go, stub_fail_map, stub_wait_export, stub_hold_bind, stub_hold_unbind;
-extern CUmemGenericAllocationHandle stub_add_h;
+extern CUmemGenericAllocationHandle stub_add_h, stub_reuse_h;
 extern void (*stub_after_map)(void);
 extern int stub_unmaps;
 extern int stub_in_map, stub_in_add, stub_in_unbind, stub_in_bind;
@@ -265,6 +266,14 @@ static void *peer_export(void *a)
     until(export_after, 1);
     int fd = -1;
     th_r = w_export(&fd, mem_new(), CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR, 0);
+    return NULL;
+}
+static CUresult th_ra = 99;
+static void *accessor(void *a)
+{
+    (void)a;
+    CUmemAccessDesc d = { { CU_MEM_LOCATION_TYPE_DEVICE, 0 }, CU_MEM_ACCESS_FLAGS_PROT_READWRITE };
+    th_ra = w_set_access(VA, SZ, &d, 1);
     return NULL;
 }
 static void *mapper(void *a)
@@ -406,6 +415,80 @@ int main(int argc, char **argv)
         pthread_join(t, NULL);
         printf("map=%d release=%d lmaps=%d app_rel=%d exps=%d id=%d\n", th_r, rr, n_lmaps,
                n_lmaps ? lmaps[0].app_rel : -1, n_exps, n_exps ? exps[0].id != 0 : -1);
+        return 0;
+    }
+    if (!strcmp(c, "relagenfail")) {
+        /* As relagen, B exported too, and A's map fails before B's map
+         * returns: A's failure drops only A's export; B's gets its id. */
+        th_h = mem_new();
+        int fd = -1;
+        if (w_export(&fd, th_h, CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR, 0)) return 5;
+        ST(stub_hold_map, 1);
+        pthread_create(&t, NULL, mapper, NULL);
+        until(&stub_in_map, 1);
+        CUresult ra = w_release(th_h);
+        ST(stub_reuse_h, th_h);
+        CUmemGenericAllocationHandle b = mem_new();
+        int fd2 = -1;
+        if (w_export(&fd2, b, CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR, 0)) return 5;
+        pthread_t t2;
+        pthread_create(&t2, NULL, mapper2, NULL);
+        until(&stub_in_map, 2);
+        CUresult rb = w_release(b);
+        ST(stub_fail_map, 1);
+        ST(stub_map_go, 1);
+        pthread_join(t, NULL);
+        int left = n_exps;
+        ST(stub_fail_map, 0);
+        ST(stub_map_go, 2);
+        pthread_join(t2, NULL);
+        printf("same_h=%d release_a=%d release_b=%d map_a=%d map_b=%d left_after_a=%d exps=%d b_id=%d\n", b == th_h, ra,
+               rb, th_r != 0, th_r3, left, n_exps, n_exps ? exps[0].id != 0 : -1);
+        return 0;
+    }
+    if (!strcmp(c, "relagen")) {
+        /* A is exported, then released while its map is in the driver. The
+         * driver hands A's handle value to a new allocation B, which is
+         * mapped and released while that map is in the driver too. B's map
+         * succeeds, then A's fails: A's export is B's no more than before. */
+        th_h = mem_new();
+        int fd = -1;
+        if (w_export(&fd, th_h, CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR, 0)) return 5;
+        ST(stub_hold_map, 1);
+        pthread_create(&t, NULL, mapper, NULL);
+        until(&stub_in_map, 1);
+        CUresult ra = w_release(th_h);
+        ST(stub_reuse_h, th_h);
+        CUmemGenericAllocationHandle b = mem_new();
+        pthread_t t2;
+        pthread_create(&t2, NULL, mapper2, NULL);
+        until(&stub_in_map, 2);
+        CUresult rb = w_release(b);
+        ST(stub_map_go, 2);
+        pthread_join(t2, NULL);
+        int b_id = n_exps ? exps[0].id != 0 : -1;
+        ST(stub_fail_map, 1);
+        ST(stub_map_go, 1);
+        pthread_join(t, NULL);
+        printf("same_h=%d release_a=%d release_b=%d map_b=%d map_a=%d a_got_b_id=%d lmaps=%d exps=%d\n",
+               b == th_h, ra, rb, th_r3, th_r != 0, b_id, n_lmaps, n_exps);
+        return 0;
+    }
+    if (!strcmp(c, "accmap")) {
+        /* The app sets access on a range while a map of it is in the
+         * driver: the access must reach the mapping's record (a restore
+         * sets only the recorded access). */
+        th_h = imp_new();
+        ST(stub_hold_map, 1);
+        pthread_create(&t, NULL, mapper, NULL);
+        until(&stub_in_map, 1);
+        pthread_t s;
+        pthread_create(&s, NULL, accessor, NULL);
+        usleep(200000);
+        ST(stub_hold_map, 0);
+        pthread_join(t, NULL);
+        pthread_join(s, NULL);
+        printf("map=%d access=%d maps=%d nacc=%d\n", th_r, th_ra, n_maps, n_maps ? (int)maps[0].nacc : -1);
         return 0;
     }
     if (!strcmp(c, "imptrim")) {
@@ -717,6 +800,26 @@ class DriverWaitLock(unittest.TestCase):
         self.assertNotEqual(out["map"], "0", out)
         self.assertEqual((out["lmaps"], out["exps"]), ("0", "0"),
                          "a released, never mapped export was kept after the map failed: %s" % out)
+
+    def test_a_reused_handle_value_does_not_give_its_export_id_to_the_old_allocation(self):
+        out = self.probe("relagen")
+        self.assertEqual((out["same_h"], out["release_a"], out["release_b"], out["map_b"], out["map_a"]),
+                         ("1", "0", "0", "0", "1"), out)
+        self.assertEqual(out["a_got_b_id"], "0", "the old allocation's export took the new one's id: %s" % out)
+        self.assertEqual((out["lmaps"], out["exps"]), ("1", "0"),
+                         "the old allocation's export outlived its failed map: %s" % out)
+
+    def test_access_set_during_a_map_reaches_the_mapping(self):
+        out = self.probe("accmap")
+        self.assertEqual((out["map"], out["access"], out["maps"]), ("0", "0", "1"), out)
+        self.assertEqual(out["nacc"], "1", "the access set while the map was in the driver was lost: %s" % out)
+
+    def test_a_failed_map_drops_only_its_own_allocations_export(self):
+        out = self.probe("relagenfail")
+        self.assertEqual((out["same_h"], out["release_a"], out["release_b"], out["map_a"], out["map_b"]),
+                         ("1", "0", "0", "1", "0"), out)
+        self.assertEqual(out["left_after_a"], "1", "the old allocation's failed map dropped the new one's export: %s" % out)
+        self.assertEqual((out["exps"], out["b_id"]), ("1", "1"), out)
 
     def test_import_released_during_a_map_stays_tracked(self):
         out = self.probe("imptrim")

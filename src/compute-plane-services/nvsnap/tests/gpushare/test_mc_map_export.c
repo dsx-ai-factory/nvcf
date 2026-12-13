@@ -66,7 +66,7 @@ static double now(void)
 
 static void on_alarm(int s)
 {
-    static const char m[] = "FAIL: cuMemMap of the multicast object did not return in 30 s (deadlock)\n";
+    static const char m[] = "FAIL: the map of the multicast object, or the late peer's export and join, did not finish in 30 s (deadlock)\n";
     ssize_t __attribute__((unused)) w = write(2, m, sizeof(m) - 1);
     (void)s;
     _exit(1);
@@ -126,8 +126,8 @@ int main(void)
     CK(cuMemMap(va, gran, 0, mc, 0));
     double took = now() - t0;
     int waited = __atomic_load_n(&joining, __ATOMIC_SEQ_CST);
-    alarm(0);
     pthread_join(t, NULL);
+    alarm(0);  /* after the peer returns too: a stall in its export or join fails here */
     printf("cuMemMap returned after %.2f s, %s device 1 was added\n", took, waited ? "once" : "before");
 
     CK(cuMemUnmap(va, gran));

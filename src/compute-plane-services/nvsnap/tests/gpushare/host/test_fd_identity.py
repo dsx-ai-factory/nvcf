@@ -103,24 +103,57 @@ static volatile int slow_take, slow_fired, slow_done;
         int st_ = __atomic_exchange_n(&slow_take, 0, __ATOMIC_SEQ_CST); \
         if (st_) { __atomic_store_n(&slow_fired, 1, __ATOMIC_SEQ_CST); sleep(st_ > 1 ? st_ : 3); \
                    __atomic_store_n(&slow_done, 1, __ATOMIC_SEQ_CST); } } while (0)
-/* Review of #4189 (pass 18): an app thread acts at the instant the library
- * reads a socket cookie (SO_COOKIE, 57) of a number in the app's table:
- * ckrace puts its own socket on that number (between a check and a send);
- * ckmade does it to the first one (between socketpair and the cookie
- * read). A library with nothing of the keeper's in the app's table reads
- * none: the hooks never fire, and nothing reaches the app's socket. */
+/* Review of #4189 (pass 18, re-aimed in pass 20): an app thread (racer)
+ * puts its own socket, in the app's table, on the number of the socket the
+ * library hands an fd to the keeper over (RuntimeDefault: no pidfd_getfd),
+ * at the instant the library sends on it (ckrace) or has just made it
+ * (ckmade). A library with that socket in a table of its own: the hooks
+ * fire, and nothing reaches the app's socket or closes its number. */
+#include <pthread.h>
 #include <sys/socket.h>
-static volatile int race_armed, race_with = -1, made_armed, made_with = -1, made_fd = -1;
-static int race_getsockopt(int fd, int lv, int on, void *v, socklen_t *l)
+#include <sys/un.h>
+static volatile int race_armed, made_armed, race_with = -1, rq_at = -1, rq_go, rq_done;
+static void *racer_main(void *a)
 {
-    if (made_armed && lv == SOL_SOCKET && on == 57) { made_armed = 0; made_fd = fd; dup2(made_with, fd); }
-    int r = getsockopt(fd, lv, on, v, l);
-    if (race_armed && lv == SOL_SOCKET && on == 57) { race_armed = 0; dup2(race_with, fd); }
-    return r;
+    (void)a;
+    for (int i = 0; i < 20000 && !__atomic_load_n(&rq_go, __ATOMIC_SEQ_CST); i++) usleep(500);
+    if (__atomic_load_n(&rq_go, __ATOMIC_SEQ_CST)) dup2(race_with, rq_at);  /* in the app's table */
+    __atomic_store_n(&rq_done, 1, __ATOMIC_SEQ_CST);
+    return NULL;
 }
-#define getsockopt race_getsockopt
+static void race_now(int at)
+{
+    rq_at = at;
+    __atomic_store_n(&rq_go, 1, __ATOMIC_SEQ_CST);
+    for (int i = 0; i < 2000 && !__atomic_load_n(&rq_done, __ATOMIC_SEQ_CST); i++) usleep(500);
+}
+static int keeper_peer(int fd)
+{
+    struct sockaddr_un a;
+    socklen_t l = sizeof(a);
+    memset(&a, 0, sizeof(a));
+    return getpeername(fd, (struct sockaddr *)&a, &l) == 0 && l > sizeof(sa_family_t) + 1 && a.sun_path[0] == 0 &&
+           !strncmp(a.sun_path + 1, "nvsnap-gs-keep", 14);
+}
+static ssize_t race_sendmsg(int fd, const struct msghdr *m, int fl)
+{
+    if (race_armed && keeper_peer(fd)) { race_armed = 0; race_now(fd); }
+    return sendmsg(fd, m, fl);
+}
+static int race_socket(int d, int t, int p)
+{
+    int s = socket(d, t, p);
+    if (made_armed && s >= 0 && d == AF_UNIX && (t & SOCK_NONBLOCK) && (t & 0xf) == SOCK_SEQPACKET) {
+        made_armed = 0;
+        race_now(s);
+    }
+    return s;
+}
+#define sendmsg race_sendmsg
+#define socket race_socket
 #include "gpushare.c"
-#undef getsockopt
+#undef sendmsg
+#undef socket
 #include <linux/filter.h>
 #include <linux/seccomp.h>
 #include <sys/ptrace.h>
@@ -1322,41 +1355,88 @@ int main(int argc, char **argv)
         printf("kstate=%s extra=%d\n", kst(), extra);
         return 0;
     }
-    if (!strcmp(c, "ckmade")) {
-        int rp, l = srv_up("gs-ckmade", &rp);
-        if (l < 0) return 3;
-        int s = srv_connect("gs-ckmade");
-        if (s < 0) return 3;
-        made_with = s; made_armed = 1;
-        int a = exp_fd(7);
-        int fired = !made_armed;
-        made_armed = 0;
-        int x = made_fd;
-        int still = x < 0 || (fcntl(x, F_GETFD) >= 0 && syscall(SYS_kcmp, getpid(), getpid(), KCMP_FILE, x, s) == 0);
-        close(l);
-        if (x >= 0 && fcntl(x, F_GETFD) >= 0) close(x);
-        close(s);
-        int fds = 0, msgs = 0;
-        for (char ch; read(rp, &ch, 1) == 1;) fds += ch == 'F', msgs += ch == 'M';
-        printf("fired=%d export=%d app_number_still_its_socket=%d server=%d_%d kstate=%s\n", fired, a >= 0, still,
-               fds, msgs, kst());
-        return 0;
-    }
-    if (!strcmp(c, "ckrace")) {
+    if (!strcmp(c, "ckrace") || !strcmp(c, "ckmade")) {
+        /* RuntimeDefault: no kcmp, no pidfd_getfd; every handoff is over
+         * the keeper's socket. */
+        static const int nrs[] = { SYS_kcmp, SYS_pidfd_getfd };
+        if (deny_errno(EPERM, 2, nrs)) return 3;
         int rp, l = srv_up("gs-ckrace", &rp);
         if (l < 0) return 3;
         int a = exp_fd(7);
         if (a < 0 || strcmp(kst(), "up")) return 3;
         int s = srv_connect("gs-ckrace");
         if (s < 0) return 3;
-        race_with = s; race_armed = 1;
-        int b = exp_fd(7);
-        int fired = !race_armed;
-        race_armed = 0;
-        close(l); close(s);
+        race_with = s;
+        pthread_t t;
+        if (pthread_create(&t, NULL, racer_main, NULL)) return 3;
+        int made = !strcmp(c, "ckmade");
+        if (made) made_armed = 1; else race_armed = 1;
+        int before = n_krefs, b = exp_fd(8);
+        int fired = made ? !made_armed : !race_armed;
+        made_armed = race_armed = 0;
+        __atomic_store_n(&rq_go, 1, __ATOMIC_SEQ_CST);  /* unarmed: the racer puts it at -1, i.e. nowhere */
+        pthread_join(t, NULL);
+        int at = fired ? rq_at : -1;
+        /* the number the app thread put its socket on: still the app's
+         * socket? (by inode: kcmp is denied here) */
+        struct stat sa_, sb_;
+        int still = at < 0 ? -1 : (fstat(at, &sa_) == 0 && fstat(s, &sb_) == 0 && sa_.st_ino == sb_.st_ino &&
+                                   sa_.st_dev == sb_.st_dev);
+        int kept = n_krefs - before;
+        const char *ks = kst();
+        if (at >= 0 && at != s && fcntl(at, F_GETFD) >= 0) close(at);
+        close(l);
+        close(s);
         int fds = 0, msgs = 0;
         for (char ch; read(rp, &ch, 1) == 1;) fds += ch == 'F', msgs += ch == 'M';
-        printf("fired=%d second_export=%d server=%d_%d kstate=%s\n", fired, b >= 0, fds, msgs, kst());
+        printf("fired=%d second_export=%d kept=%d app_number_still_its_socket=%d server=%d_%d kstate=%s\n", fired,
+               b >= 0, kept, still, fds, msgs, ks);
+        return 0;
+    }
+    if (!strncmp(c, "dos", 3)) {
+        /* Another process in the pod (a fork child) holds n idle
+         * connections to the keeper's address, read from /proc/net/unix as
+         * anyone there can (non-blocking: past the backlog they fail). The
+         * next exports, under RuntimeDefault. */
+        static const int nrs[] = { SYS_kcmp, SYS_pidfd_getfd };
+        if (deny_errno(EPERM, 2, nrs) || exp_fd(7) < 0 || strcmp(kst(), "up")) return 3;
+        char name[108] = "", me[32];
+        snprintf(me, sizeof(me), ".%d.", getpid());
+        FILE *f = fopen("/proc/net/unix", "r");
+        for (char ln[512]; f && fgets(ln, sizeof(ln), f);) {
+            char *p = strstr(ln, "@nvsnap-gs-keep.");
+            if (p && strstr(p, me)) { p[strcspn(p, "\n")] = 0; snprintf(name, sizeof(name), "%s", p + 1); }
+        }
+        if (f) fclose(f);
+        if (!name[0]) return 4;
+        int n = atoi(c + 3), sy[2];
+        if (n < 1 || pipe(sy)) return 3;
+        pid_t ch = fork();
+        if (ch < 0) return 3;
+        if (!ch) {
+            struct sockaddr_un sa = { .sun_family = AF_UNIX };
+            snprintf(sa.sun_path + 1, sizeof(sa.sun_path) - 1, "%s", name);
+            socklen_t sl = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + 1 + strlen(name));
+            int ok = 0;
+            for (int i = 0; i < n; i++) {
+                int t = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK, 0);
+                ok += t >= 0 && connect(t, (struct sockaddr *)&sa, sl) == 0;
+            }
+            char b = (char)(ok > 99 ? 99 : ok);
+            if (write(sy[1], &b, 1) != 1) _exit(1);
+            pause();
+            _exit(0);
+        }
+        char b = 0;
+        if (read(sy[0], &b, 1) != 1) return 3;
+        double t0 = secs();
+        int e = exp_fd(8), e2 = exp_fd(9);
+        double t1 = secs();
+        const char *ks = kst();
+        char r2x[512] = "";
+        request(getpid(), "quiesce", -1, r2x, sizeof(r2x), NULL); sp(r2x);
+        kill(ch, SIGKILL); waitpid(ch, NULL, 0);
+        printf("connected=%d export=%d secs=%.2f kstate=%s quiesce=%s\n", b, e >= 0 && e2 >= 0, t1 - t0, ks, r2x);
         return 0;
     }
     if (!strcmp(c, "midhandoff")) {
@@ -1680,23 +1760,36 @@ class FdIdentity(unittest.TestCase):
                 self.assertEqual(out["kstate"], "up", out)
 
     def test_socket_put_on_a_number_between_check_and_send_gets_no_export(self):
-        # Review of #4189 (pass 18, ckrace): an app thread puts its own
-        # socket on the number the library checks, between the check and
-        # the send. The server gets nothing; the export is kept.
+        # Review of #4189 (pass 18 ckrace, re-aimed in pass 20): under
+        # RuntimeDefault an app thread puts its own socket on the number
+        # the library sends the export over, as it sends. The hook fires;
+        # the app's server gets nothing; the export is kept.
         out = self.probe("ckrace")
-        self.assertEqual(out["server"], "0_0", out)
-        self.assertEqual(out["second_export"], "1", out)
-        self.assertEqual(out["kstate"], "up", out)
+        self.assertEqual(out["fired"], "1", "the handoff socket was never sent on: %s" % out)
+        self.assertEqual(out["server"], "0_0", "the export reached the app's socket: %s" % out)
+        self.assertEqual((out["second_export"], out["kept"], out["kstate"]), ("1", "1", "up"), out)
 
     def test_socket_put_on_a_number_as_it_is_made_gets_nothing_and_stays_open(self):
-        # Review of #4189 (pass 18, ckmade): an app thread puts its own
-        # socket on a number the library just made, before it reads its
-        # cookie. Nothing is sent to it and its number is not closed.
+        # Review of #4189 (pass 18 ckmade, re-aimed in pass 20): the same,
+        # as the library makes the socket. Nothing is sent to the app's
+        # socket and the library does not close its number.
         out = self.probe("ckmade")
-        self.assertEqual(out["server"], "0_0", out)
-        self.assertEqual(out["app_number_still_its_socket"], "1", out)
-        self.assertEqual(out["export"], "1", out)
-        self.assertEqual(out["kstate"], "up", out)
+        self.assertEqual(out["fired"], "1", "no handoff socket was made: %s" % out)
+        self.assertEqual(out["server"], "0_0", "the export reached the app's socket: %s" % out)
+        self.assertEqual(out["app_number_still_its_socket"], "1", "the library closed the app's number: %s" % out)
+        self.assertEqual((out["second_export"], out["kept"], out["kstate"]), ("1", "1", "up"), out)
+
+    def test_idle_connections_of_another_process_never_break_the_keeper(self):
+        # Review of #4189 (pass 20, P2-2): another process holds 1, 2 or 32
+        # idle connections to the keeper's address (32: past the backlog).
+        # The next exports are kept at once; the keeper stays up.
+        for n in (1, 2, 32):
+            with self.subTest(n=n):
+                out = self.probe("dos%d" % n)
+                self.assertNotEqual(out["connected"], "0", out)
+                self.assertEqual((out["export"], out["kstate"]), ("1", "up"), out)
+                self.assertLess(float(out["secs"]), 0.5, "the export waited on another process: %s" % out)
+                self.assertTrue(out["quiesce"].startswith("ok"), out)
 
     def test_no_pidfd_getfd_keeps_over_the_socket_and_no_own_table_never_starts_a_keeper(self):
         # Without pidfd_getfd (or pidfd_open) the keeper takes each fd over

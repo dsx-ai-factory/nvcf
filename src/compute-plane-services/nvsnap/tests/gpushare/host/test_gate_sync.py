@@ -1095,8 +1095,13 @@ int main(int argc, char **argv)
         pthread_mutex_lock(&mu);
         unsigned long long id = xreg_id(a, 0);  /* exported through A */
         pthread_mutex_unlock(&mu);
-        w_release(h);
-        w_unmap(a, sz);
+        if (argc > 2 && !strcmp(argv[2], "unmapfirst")) {  /* CodeRabbit: the other order */
+            w_unmap(a, sz);
+            w_release(h);
+        } else {
+            w_release(h);
+            w_unmap(a, sz);
+        }
         int kept = 0;
         pthread_mutex_lock(&mu);
         for (int x = 0; x < n_xregs; x++) kept += xregs[x].id == id && xregs[x].changed != 0;
@@ -1568,9 +1573,10 @@ class GateSync(unittest.TestCase):
         # refused, and a peer asking for the id got NOT_FOUND. Nobody
         # resolved the id and no fabric handle of it exists, so the kept
         # id does not refuse (the mapping at B keeps the memory).
-        out = self.probe("twomaps")
-        self.assertEqual((out.get("kept"), out.get("refused"), out.get("any_refusal")), ("1", "0", "0"), out)
-        self.assertEqual(out.get("left"), "0", out)  # gone with the last mapping
+        for order in (None, "unmapfirst"):  # released then unmapped at A, and unmapped at A then released
+            out = self.probe("twomaps", case=order)
+            self.assertEqual((out.get("kept"), out.get("refused"), out.get("any_refusal")), ("1", "0", "0"), (order, out))
+            self.assertEqual(out.get("left"), "0", (order, out))  # gone with the last mapping
 
     def test_retain_across_unmap_and_remap_keeps_who_holds_the_handle(self):
         # The app released its own handle, retained one, unmapped, mapped the

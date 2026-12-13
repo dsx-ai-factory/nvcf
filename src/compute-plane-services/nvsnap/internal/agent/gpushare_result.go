@@ -137,6 +137,12 @@ func parseToolResult(out string) (r toolResult, st resultState, why string) {
 	if !toolOutcomes[r.Outcome] || !toolSources[r.Source] {
 		return toolResult{}, resultMalformed, fmt.Sprintf("result line with outcome %q and source %q: %q", r.Outcome, r.Source, line)
 	}
+	// Every v1 line names a class (any value: a newer tool may add one).
+	// Without it the line is not trusted, so a lost field never reads as a
+	// verified rollback.
+	if r.Class == "" {
+		return toolResult{}, resultMalformed, fmt.Sprintf("result line with no class: %q", line)
+	}
 	if want, known := okSources[r.Verb]; known && r.Outcome == resultOK && r.Source != want {
 		return toolResult{}, resultMalformed, fmt.Sprintf("result line says %s succeeded with the source %s, not %s: %q", r.Verb, r.Source, want, line)
 	}

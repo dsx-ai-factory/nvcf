@@ -114,15 +114,17 @@ CUresult cuMemHostGetDevicePointer_v2(H *d, void *p, unsigned f) { (void)f; *d =
 CUresult cuMemCreate(H *h, size_t s, const void *p, unsigned long long f)
 { (void)s; (void)p; (void)f; *h = next_h++; stub_creates++; return 0; }
 CUresult cuMulticastCreate(H *h, const void *p) { (void)p; *h = next_h++; stub_creates++; return 0; }
-CUresult cuMemRelease(H h) { (void)h; stub_releases++; return 0; }
+int stub_fail_unmap, stub_fail_release, stub_fail_afree;  /* the next n such calls fail */
+CUresult cuMemRelease(H h) { (void)h; if (stub_fail_release) return stub_fail_release--, 2; stub_releases++; return 0; }
 CUresult cuMemRetainAllocationHandle(H *h, void *a) { (void)a; *h = next_h++; return 0; }
 CUresult cuMemImportFromShareableHandle(H *h, void *os, int t) { (void)os; (void)t; *h = next_h++; stub_imports++; return 0; }
 CUresult cuMemGetAllocationGranularity(size_t *g, const void *p, int o) { (void)p; (void)o; *g = 2 << 20; return 0; }
 CUresult cuMemAddressReserve(H *va, size_t s, size_t a, H addr, unsigned long long f)
 { static H next = 0x7f0000000000ULL; (void)a; (void)addr; (void)f; *va = next; next += s; return 0; }
-CUresult cuMemAddressFree(H va, size_t s) { (void)va; (void)s; return 0; }
+int stub_afrees;
+CUresult cuMemAddressFree(H va, size_t s) { (void)va; (void)s; if (stub_fail_afree) return stub_fail_afree--, 2; stub_afrees++; return 0; }
 CUresult cuMemMap(H va, size_t s, size_t o, H h, unsigned long long f) { (void)va; (void)s; (void)o; (void)h; (void)f; return 0; }
-CUresult cuMemUnmap(H va, size_t s) { (void)va; (void)s; stub_unmaps++; return 0; }
+CUresult cuMemUnmap(H va, size_t s) { (void)va; (void)s; if (stub_fail_unmap) return stub_fail_unmap--, 2; stub_unmaps++; return 0; }
 CUresult cuMemSetAccess(H va, size_t s, const void *d, size_t n) { (void)va; (void)s; (void)d; (void)n; return 0; }
 CUresult cuMemGetAccess(unsigned long long *f, const void *l, H va) { (void)l; (void)va; *f = 3; return 0; }
 CUresult cuMemcpyDtoH_v2(void *d, H s, size_t n) { (void)s; memset(d, 0, n); return 0; }
@@ -156,6 +158,7 @@ static void *probe_realloc(void *p, size_t n) { return fail_realloc ? NULL : rea
 extern int stub_creates, stub_releases, stub_unmaps, stub_allocs, stub_host_allocs, stub_host_unregs, stub_imports,
     stub_binds;
 extern unsigned long long stub_unbound, stub_freed;
+extern int stub_fail_unmap, stub_fail_release, stub_fail_afree, stub_afrees;
 extern void *stub_freed_host;
 static char rep[GPUSHARE_REPLY_MAX];
 static const char *word(const char *r) { return !strncmp(r, "err not capturable: shim_oom", 28) ? "shim_oom" : r; }
@@ -241,6 +244,24 @@ int main(int argc, char **argv)
         printf("free=%d driver_freed=%d\n", f, stub_freed == d);
         return 0;
     }
+    if (!strcmp(c, "freeretry")) {
+        /* One step of a VMM free fails (argv[2]); the app retries. */
+        CUdeviceptr d = 0;
+        CUresult r = w_alloc(&d, 4 << 20);
+        int u0 = stub_unmaps, r0 = stub_releases;
+        const char *step = argc > 2 ? argv[2] : "";
+        if (!strcmp(step, "unmap")) stub_fail_unmap = 1;
+        if (!strcmp(step, "release")) stub_fail_release = 1;
+        if (!strcmp(step, "afree")) stub_fail_afree = 1;
+        CUresult f1 = w_free(d);
+        do_quiesce(rep, sizeof(rep));
+        printf("quiesce_refused=%d\n", !strncmp(rep, "err", 3));
+        gate_open();
+        CUresult f2 = w_free(d);
+        printf("alloc=%d free1=%d free2=%d legacy=%d unmaps=%d releases=%d afrees=%d\n", r, f1, f2, stub_freed == d,
+               stub_unmaps - u0, stub_releases - r0, stub_afrees);
+        return 0;
+    }
     if (!strcmp(c, "hostalloc")) {
         void *p = NULL;
         fail_realloc = 1;
@@ -295,11 +316,21 @@ int main(int argc, char **argv)
         w_mc_create(&h, &q);
         fail_realloc = 0;
         if (write(down[1], "x", 1) != 1 || read(up[0], &b, 1) != 1) return 5;
+        /* gate_open (the control thread) writes lgate.closed under gate_mu. */
+        pthread_mutex_lock(&gate_mu);
         int closed_alive = lgate.closed;
+        pthread_mutex_unlock(&gate_mu);
         if (write(down[1], "x", 1) != 1) return 6;
         waitpid(k, NULL, 0);
-        for (int i = 0; i < 300 && lgate.closed; i++) usleep(10000);
-        printf("quiesced=%c refused=%c closed_while_alive=%d closed_after_exit=%d\n", a, b, closed_alive, lgate.closed);
+        int closed = 1;
+        for (int i = 0; i < 300; i++) {
+            pthread_mutex_lock(&gate_mu);
+            closed = lgate.closed;
+            pthread_mutex_unlock(&gate_mu);
+            if (!closed) break;
+            usleep(10000);
+        }
+        printf("quiesced=%c refused=%c closed_while_alive=%d closed_after_exit=%d\n", a, b, closed_alive, closed);
         return 0;
     }
     if (!strcmp(c, "ipcget")) {
@@ -958,6 +989,16 @@ static char rep[256];""", 1)
         # The tool reaches the process, which refuses.
         self.assertEqual((kv.get("ctl"), kv.get("quiesce")), ("0", "shim_oom"), out)
         self.assertEqual((kv.get("free"), kv.get("driver_freed")), ("0", "1"), out)
+
+    def test_a_vmm_free_that_fails_part_way_is_finished_by_the_retry(self):
+        for step in ("unmap", "release", "afree"):
+            kv, out = self.run_probe("gprobe", "freeretry", step)
+            self.assertEqual((kv.get("alloc"), kv.get("free1")), ("0", "2"), out)
+            self.assertEqual(kv.get("quiesce_refused"), "1", "quiesce took half a free (%s): %s" % (step, out))
+            self.assertEqual(kv.get("free2"), "0", out)
+            self.assertEqual(kv.get("legacy"), "0", "the retry went to the legacy cuMemFree (%s): %s" % (step, out))
+            self.assertEqual((kv.get("unmaps"), kv.get("releases"), kv.get("afrees")), ("1", "1", "1"),
+                             "each step ran once (%s): %s" % (step, out))
 
     def test_host_alloc_falls_back_to_the_drivers(self):
         kv, out = self.run_probe("gprobe", "hostalloc")
