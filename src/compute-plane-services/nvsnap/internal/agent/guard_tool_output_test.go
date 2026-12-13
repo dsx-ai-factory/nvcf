@@ -58,8 +58,8 @@ func TestGuardToolOutputIsBounded(t *testing.T) {
 					continue
 				}
 				if r.name == "a whole file read into a log's tail" && (f == "restore_v2.go" && strings.Contains(line, "tailOfText(string(b), 8)") ||
-					f == "checkpoint_v2.go" && strings.Contains(line, "tailOfText(string(b), n)")) {
-					continue // b is a bounded tail: readTail's (restoreLogTail), tailOfFile's window
+					f == "checkpoint_v2.go" && (strings.Contains(line, "tailOfText(string(b), n)") || strings.Contains(line, "tailOfText(string(head)+string(fromLineStart(tail)), n)"))) {
+					continue // bounded: readTail's tail (restoreLogTail), tailOfFile's windows
 				}
 				t.Errorf("%s:%d: %s: %s", f, i+1, r.name, strings.TrimSpace(line))
 			}
@@ -71,7 +71,7 @@ func TestGuardToolOutputIsBounded(t *testing.T) {
 // window, not its size.
 func TestTailOfFileReadsOnlyItsWindow(t *testing.T) {
 	p := filepath.Join(t.TempDir(), "dump.log")
-	body := strings.Repeat("(00.000001) filler line of a long CRIU log\n", (32<<20)/43) + "(00.1) Error (criu/cr-dump.c:1): the last error\n(00.2) Dumping FAILED.\n"
+	body := "(00.0) Error (criu/cr-dump.c:9): the first error\n" + strings.Repeat("(00.000001) filler line of a long CRIU log\n", (32<<20)/43) + "(00.1) Error (criu/cr-dump.c:1): the last error\n(00.2) Dumping FAILED.\n"
 	if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -83,7 +83,7 @@ func TestTailOfFileReadsOnlyItsWindow(t *testing.T) {
 	if alloc := after.TotalAlloc - before.TotalAlloc; alloc > 4<<20 {
 		t.Errorf("tailOfFile of a 32 MiB log allocated %d bytes", alloc)
 	}
-	if !strings.Contains(got, "Dumping FAILED") || !strings.Contains(got, "the last error") {
+	if !strings.Contains(got, "Dumping FAILED") || !strings.Contains(got, "the last error") || !strings.Contains(got, "first errors: (00.0) Error (criu/cr-dump.c:9): the first error") {
 		t.Errorf("tailOfFile = %q", got)
 	}
 	if got := tailOfFile(filepath.Join(t.TempDir(), "none.log"), 6); got != "(no none.log)" {

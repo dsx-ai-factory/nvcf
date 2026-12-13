@@ -856,10 +856,19 @@ func (w *headWriter) Write(p []byte) (int, error) {
 // quote is what an error quotes of the output: its head, redacted.
 func (w *headWriter) quote() string { return quoteOutput(w.b) }
 
-// quoteOutput is what an error or a log quotes of a tool's output b
-// (bounded where it was collected, toolOutput): its head, redacted.
+// quoteOutput is what an error or a log quotes of a tool's output or a
+// peer's error body b (bounded where it was collected, toolOutput,
+// peerBodyLimit): its head, redacted. A decision read from the quote
+// survives the cut: when b says its source must be replaced
+// (sourceMustBeReplacedText) and the head no longer does, the signals
+// are appended (replacementSignals).
 func quoteOutput(b []byte) string {
-	return redactHead(strings.TrimSpace(string(b)), quotedOutputMax)
+	s := strings.TrimSpace(string(b))
+	q := redactHead(s, quotedOutputMax)
+	if len(q) < len(s) && sourceMustBeReplacedText(s) && !sourceMustBeReplacedText(q) {
+		q += " ... " + strings.Join(replacementSignals(s), "; ")
+	}
+	return q
 }
 
 // runBounded runs cmd with its output (stdout and stderr, as

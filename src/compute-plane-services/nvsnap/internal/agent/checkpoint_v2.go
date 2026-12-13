@@ -47,6 +47,7 @@ limitations under the License.
 package agent
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -201,6 +202,21 @@ func sourceMustBeReplaced(err error) bool {
 func sourceMustBeReplacedText(s string) bool {
 	return strings.Contains(s, errSourceLeftSuspended.Error()) || strings.Contains(s, errSourceLeftLocked.Error()) ||
 		strings.Contains(s, errWorkloadExited.Error()) && strings.Contains(s, workloadExitedReplaced)
+}
+
+// replacementSignals are the texts of s that make sourceMustBeReplacedText
+// true, in its order: what a quote cut short keeps (quoteOutput).
+func replacementSignals(s string) []string {
+	var sig []string
+	for _, t := range []string{errSourceLeftSuspended.Error(), errSourceLeftLocked.Error()} {
+		if strings.Contains(s, t) {
+			sig = append(sig, t)
+		}
+	}
+	if strings.Contains(s, errWorkloadExited.Error()) && strings.Contains(s, workloadExitedReplaced) {
+		sig = append(sig, errWorkloadExited.Error(), workloadExitedReplaced)
+	}
+	return sig
 }
 
 // runDump runs a CRIU dump (name args...) to its end, under its own
@@ -872,12 +888,14 @@ func nsPidOf(procBase string, pid int) (int, error) {
 	return 0, fmt.Errorf("no NSpid line for %d", pid)
 }
 
-// tailOfFileWindow is how much of a log's end tailOfFile reads: a log can
-// be gigabytes, and only its last lines are quoted.
+// tailOfFileWindow is how much of a log's start and of its end tailOfFile
+// reads: a log can be gigabytes. Its first errors are near its start (the
+// cause) and how it gave up is at its end; both are quoted (tailOfText).
 const tailOfFileWindow = 64 << 10
 
-// tailOfFile is tailOfText of the last tailOfFileWindow bytes of the file
-// at path, from the first line that starts in them (fromLineStart).
+// tailOfFile is tailOfText of a log file, read as its first and its last
+// tailOfFileWindow bytes (each cut to whole lines) when it is longer than
+// both: what it allocates is bounded however long the log is.
 func tailOfFile(path string, n int) string {
 	f, err := os.Open(path) //nolint:gosec // logs the agent's own tools wrote
 	if err != nil {
@@ -888,17 +906,33 @@ func tailOfFile(path string, n int) string {
 	if err != nil {
 		return "(no " + filepath.Base(path) + ")"
 	}
-	from := max(0, st.Size()-tailOfFileWindow-1)
-	b := make([]byte, st.Size()-from)
-	k, err := f.ReadAt(b, from)
-	if err != nil && !errors.Is(err, io.EOF) {
+	read := func(from, size int64) ([]byte, bool) {
+		b := make([]byte, size)
+		k, err := f.ReadAt(b, from)
+		if err != nil && !errors.Is(err, io.EOF) {
+			return nil, false
+		}
+		return b[:k], true
+	}
+	if st.Size() <= 2*tailOfFileWindow {
+		b, ok := read(0, st.Size())
+		if !ok {
+			return "(no " + filepath.Base(path) + ")"
+		}
+		return tailOfText(string(b), n)
+	}
+	head, ok := read(0, tailOfFileWindow)
+	if !ok {
 		return "(no " + filepath.Base(path) + ")"
 	}
-	b = b[:k]
-	if from > 0 {
-		b = fromLineStart(b)
+	if k := bytes.LastIndexByte(head, '\n'); k >= 0 {
+		head = head[:k+1]
 	}
-	return tailOfText(string(b), n)
+	tail, ok := read(st.Size()-tailOfFileWindow-1, tailOfFileWindow+1)
+	if !ok {
+		return "(no " + filepath.Base(path) + ")"
+	}
+	return tailOfText(string(head)+string(fromLineStart(tail)), n)
 }
 
 // tailOfText is tailOfFile on a log's content.

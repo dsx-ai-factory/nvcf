@@ -40,7 +40,7 @@ var boundaryFields = []string{"password: %s", "password=%s", "api_key: %s", "tok
 	`secret: | # escaped\n  %s\n`,
 	// JSON escaped twice or more, and a key after an escaped break or tab;
 	// each value after a space, so a value cut at one is caught.
-	`{\\\"password\\\":\\\"w %s\\\"}`, `\\\"client_secret\\\": %s`, `\\\\\\\"token\\\\\\\": \\\\\\\"w %s\\\\\\\"`,
+	`{\\\"password\\\":\\\"w %s\\\"}`, `\\\"client_secret\\\": %s`, `\\\\\\\"token\\\\\\\": \\\\\\\"w %s\\\\\\\"`, `{\\\"password\\\":\\\"horse's %s\\\"}`, `{\\'password\\':\\'say "hi" %s\\'}`,
 	`\npass: 'w %s'`, `\tpass: "w %s"`, `\rpass => "w;%s"`}
 
 // boundaryRecord is a record of two credential fields, separated by
@@ -384,6 +384,21 @@ func TestB608SpansEndQuoteAlsoOpens(t *testing.T) {
 		}
 		if strings.Contains(String(s), "QzV") {
 			t.Errorf("String(%q) = %q", s, String(s))
+		}
+	}
+}
+
+// A value quoted with an escaped quote is closed only by that quote,
+// escaped as it was opened: the other quote is part of it (horse's), and
+// nothing of the value after it is kept.
+func TestStringEscapedValueClosesOnItsOwnQuote(t *testing.T) {
+	for _, s := range []string{
+		`{\\\"password\\\":\\\"QzFirst correct horse's QzTail\\\"}`,
+		`{\\'password\\':\\'QzFirst say "hi" QzTail\\'}`,
+		`x --password \\\"QzFirst it's QzTail\\\" y`,
+	} {
+		if got := String(s); strings.Contains(got, "Qz") {
+			t.Errorf("String(%s) = %s", s, got)
 		}
 	}
 }

@@ -247,23 +247,34 @@ const (
 	ndValue = `\\"(?:\\\\\\\\|\\\\\\"|\\\\[^\\"\r\n]|\\[^\\"\r\n]|[^\\"\r\n])*(?:(\\")|\\?(\r?)$)`
 )
 
-// mdValue is a quoted value whose quotes are escaped more than once
+// mdValue is a value quoted by q whose quotes are escaped more than once
 // (\\\"…\\\": JSON in a JSON string in a JSON string, or %q of an error
-// that quotes JSON): its opening run of backslashes and quote is in its
-// rule's group 1; it is closed by any run of them before a quote (group
-// 2), whatever runs of them are inside; unclosed, it runs to its line's
-// end. ndValue reads one level of escape; this one, any.
-const mdValue = `(?:[^"'\\\r\n]|\\+[^"'\\\r\n])*(?:(\\+["'])|\\*(\r?)$)`
+// that quotes JSON): its opening run of backslashes and q is in its
+// rule's group 1; it is closed only by a run of them before q (group 2),
+// so the other quote is part of it (horse's); unclosed, it runs to its
+// line's end. ndValue reads one level of escape; this one, any.
+func mdValue(q string) string {
+	return `(?:[^` + q + `\\\r\n]|\\+[^` + q + `\\\r\n])*(?:(\\+` + q + `)|\\*(\r?)$)`
+}
+
+// escapedQuotedRule is a rule of escapedQuotedRules: keyed is whether its
+// key is keySepGap's (quotedValues).
+type escapedQuotedRule struct {
+	re    *regexp.Regexp
+	keyed bool
+}
 
 // escapedQuotedRules replace, before quotedRules, a value whose opening
 // quote has a run of backslashes before it (\\\"password\\\":\\\"v w\\\"),
-// after each key of quotedRules. The key's own closing quote may be
-// escaped any number of times too (keySepGap's \\*).
-var escapedQuotedRules = func() []*regexp.Regexp {
-	var rules []*regexp.Regexp
-	for _, key := range []string{envWholeKey, `(?i:` + keySepGap + `)`, `(?i:` + flagKey + `(?:(?:\s|\\[nrt])+|=` + gap + `))`,
+// after each key of quotedRules, for each quote. The key's own closing
+// quote may be escaped any number of times too (keySepGap's \\*).
+var escapedQuotedRules = func() []escapedQuotedRule {
+	var rules []escapedQuotedRule
+	for i, key := range []string{envWholeKey, `(?i:` + keySepGap + `)`, `(?i:` + flagKey + `(?:(?:\s|\\[nrt])+|=` + gap + `))`,
 		`(?i:` + dockerPassKy + `(?:(?:[ \t]|\\t)+|=))`} {
-		rules = append(rules, regexp.MustCompile(`(?m)(`+key+`\\+["'])`+mdValue))
+		for _, q := range []string{`"`, `'`} {
+			rules = append(rules, escapedQuotedRule{regexp.MustCompile(`(?m)(` + key + `\\+` + q + `)` + mdValue(q)), i == 1})
+		}
 	}
 	return rules
 }()
@@ -436,8 +447,8 @@ func beforeSegments(s string) string {
 	// One escape before a quote is quotedRules' (ndValue); these read
 	// two or more, so they run only on text that holds a doubled one.
 	if strings.Contains(s, `\\"`) || strings.Contains(s, `\\'`) {
-		for i, r := range escapedQuotedRules {
-			s = quotedValues(s, r, "${1}"+Mark+"${2}${3}", i == 1)
+		for _, r := range escapedQuotedRules {
+			s = quotedValues(s, r.re, "${1}"+Mark+"${2}${3}", r.keyed)
 		}
 	}
 	for i, r := range quotedRules {
