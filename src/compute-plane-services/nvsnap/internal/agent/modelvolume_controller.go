@@ -23,6 +23,7 @@ import (
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/redact"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/tarstream"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/toollog"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 	"github.com/gorilla/mux"
 
@@ -146,7 +147,7 @@ type ModelVolumeController struct {
 	// markFailed leaves the failure marker on the primary of a download Job
 	// that gave up, on storage that is shared while written; nil uses a
 	// mount holder on this node.
-	markFailed func(ctx context.Context, uri, sysNS, claim, reason string) error
+	markFailed func(ctx context.Context, uri, sysNS, claim string, reason report.Safe) error
 
 	mu      sync.Mutex
 	holders map[string]*checkpointstore.MountHolder
@@ -283,7 +284,7 @@ func (c *ModelVolumeController) handle(ctx context.Context, obj any) {
 			// not sit out the Job's deadline: give up now so the readers
 			// are released and the pod's owner sees the real error.
 			if c.ownsDownload(ctx, uri, pod.Namespace, nil, log) {
-				c.giveUpOnce(ctx, uri, pod.Namespace, reason, log.WithField("reason", reason))
+				c.giveUpOnce(ctx, uri, pod.Namespace, reason, log)
 			}
 			return
 		}
@@ -379,8 +380,7 @@ func (c *ModelVolumeController) handleJob(ctx context.Context, obj any) {
 		// past its backoff limit) is given up here, or the readers pending
 		// on the claim it never produces would wait forever.
 		if cond := jobFailedCondition(job); cond != nil && c.ownsDownload(ctx, uri, job.Namespace, nil, log) {
-			reason := strings.TrimSpace(cond.Reason + ": " + cond.Message)
-			c.giveUpOnce(ctx, uri, job.Namespace, reason, log.WithField("reason", reason))
+			c.giveUpOnce(ctx, uri, job.Namespace, strings.TrimSpace(cond.Reason+": "+cond.Message), log)
 		}
 		return
 	}
@@ -443,11 +443,12 @@ func (c *ModelVolumeController) failJob(ctx context.Context, job *batchv1.Job, u
 	if seen {
 		return
 	}
-	reason := strings.TrimSpace(cond.Reason + ": " + cond.Message)
+	text := strings.TrimSpace(cond.Reason + ": " + cond.Message)
 	if last := c.jobPodLastWords(ctx, job); last != "" {
-		reason += "; download container: " + last
+		text += "; download container: " + last
 	}
-	log.WithField("reason", reason).Error("model volume: download job failed")
+	reason := modelFailureReason(ctx, uri, codeModelDownloadFailed, text)
+	log.WithField("reason", reason.String()).Error("model volume: download job failed")
 	if err := c.Provisioner.RecordFailure(ctx, uri, reason); err != nil {
 		log.WithError(err).Warn("model volume: record failure failed")
 	}
@@ -471,6 +472,21 @@ func (c *ModelVolumeController) failJob(ctx context.Context, job *batchv1.Job, u
 	}
 }
 
+// modelFailureReason keeps text, a model download's or copy's own words
+// (a Job's condition message, the download container's termination
+// message: the function's own init, so tenant or tool output; or an
+// error's text), in the tool log, and returns the failure record's
+// reason: code and the log's ref. The record (an annotation) and the
+// failure marker on the model volume, which every reader pod mounts,
+// carry only that (I1).
+func modelFailureReason(ctx context.Context, uri string, code report.Code, text string) report.Safe {
+	ref := toollog.WriteBytes(toollog.WithRecord(ctx, "model-"+modelvolume.Key(uri)), "model-failure", []byte(text+"\n"))
+	if ref.IsZero() {
+		return code.Safe()
+	}
+	return report.Join(code.Safe(), ref.Safe())
+}
+
 // jobRanHere reports whether one of the Job's pods ran on this node. The
 // Job's pods are usually gone with the Job; with no pod left to decide,
 // the agent that first sees the failure writes the marker (markFailed is
@@ -489,8 +505,10 @@ func (c *ModelVolumeController) jobRanHere(ctx context.Context, job *batchv1.Job
 }
 
 // markFailedThroughHolder mounts the primary on this node and writes the
-// failure marker with the reason.
-func (c *ModelVolumeController) markFailedThroughHolder(ctx context.Context, uri, sysNS, claim, reason string) error {
+// failure marker with the reason. The marker is read by every reader pod
+// of the model, so it takes only a report.Safe (I2): the text is in the
+// tool log (modelFailureReason).
+func (c *ModelVolumeController) markFailedThroughHolder(ctx context.Context, uri, sysNS, claim string, reason report.Safe) error {
 	attach := c.collectAttach
 	if attach == nil {
 		attach = c.holderAttach(c.Provisioner)
@@ -504,7 +522,7 @@ func (c *ModelVolumeController) markFailedThroughHolder(ctx context.Context, uri
 		defer cancel()
 		_ = release(cleanup)
 	}()
-	return os.WriteFile(filepath.Join(dst, modelvolume.FailedMarkerFile), []byte(reason+"\n"), 0o644)
+	return os.WriteFile(filepath.Join(dst, modelvolume.FailedMarkerFile), []byte(reason.String()+"\n"), 0o644) //nolint:gosec // read by the model's reader pods; holds a code and a ref only
 }
 
 // jobPodLastWords is the exit code and message of the download container
@@ -650,7 +668,7 @@ func (c *ModelVolumeController) promoteStaging(ctx context.Context, pod *corev1.
 			c.mu.Unlock()
 			log.WithError(cerr).WithField("attempt", n).Warn("model volume: staging copy failed")
 			if n >= c.StagingAttempts {
-				c.giveUp(ctx, uri, pod.Namespace, cerr.Error(), log)
+				c.giveUp(ctx, uri, pod.Namespace, codeModelStagingFailed, cerr.Error(), log)
 			}
 			return
 		}
@@ -665,7 +683,7 @@ func (c *ModelVolumeController) promoteStaging(ctx context.Context, pod *corev1.
 
 // giveUpOnce runs giveUp for a failing staging pod once per identity;
 // the pod keeps producing events while its Job is being deleted.
-func (c *ModelVolumeController) giveUpOnce(ctx context.Context, uri, jobNS, reason string, log logrus.FieldLogger) {
+func (c *ModelVolumeController) giveUpOnce(ctx context.Context, uri, jobNS, text string, log logrus.FieldLogger) {
 	c.mu.Lock()
 	if c.inflight[uri] {
 		c.mu.Unlock()
@@ -676,7 +694,7 @@ func (c *ModelVolumeController) giveUpOnce(ctx context.Context, uri, jobNS, reas
 	go func() {
 		defer func() { c.mu.Lock(); delete(c.inflight, uri); c.mu.Unlock() }()
 		log.Error("model volume: download cannot start on this node; giving up early")
-		c.giveUp(ctx, uri, jobNS, reason, log)
+		c.giveUp(ctx, uri, jobNS, codeModelDownloadFailed, text, log)
 	}()
 }
 
@@ -685,8 +703,11 @@ func (c *ModelVolumeController) giveUpOnce(ctx context.Context, uri, jobNS, reas
 // Job and the sized claim, and release the readers pending on a claim
 // that will not come, so their controllers recreate them and they are
 // admitted on their own path. Never a deadlock.
-func (c *ModelVolumeController) giveUp(ctx context.Context, uri, jobNS, reason string, log logrus.FieldLogger) {
-	log.Error("model volume: staging copy gave up; readers are released to their own download")
+// text, the download's or the copy's own words, goes to the tool log; the
+// record carries code and the log's ref.
+func (c *ModelVolumeController) giveUp(ctx context.Context, uri, jobNS string, code report.Code, text string, log logrus.FieldLogger) {
+	reason := modelFailureReason(ctx, uri, code, text)
+	log.WithField("reason", reason.String()).Error("model volume: staging copy gave up; readers are released to their own download")
 	if err := c.Provisioner.RecordFailure(ctx, uri, reason); err != nil {
 		log.WithError(err).Warn("model volume: record failure failed")
 	}
@@ -802,7 +823,7 @@ func (c *ModelVolumeController) captureModel(ctx context.Context, pod *corev1.Po
 				log.WithError(derr).Warn("model volume: delete claim after failure failed")
 			}
 			if n >= c.StagingAttempts {
-				if rerr := c.Provisioner.RecordFailure(ctx, uri, err.Error()); rerr != nil {
+				if rerr := c.Provisioner.RecordFailure(ctx, uri, modelFailureReason(ctx, uri, codeModelCaptureFailed, err.Error())); rerr != nil {
 					log.WithError(rerr).Warn("model volume: record failure failed")
 				}
 			}
@@ -1074,7 +1095,7 @@ func (c *ModelVolumeController) tryCollect(ctx context.Context, uri string, log 
 				log.WithError(derr).Warn("cache volume: delete claim after failure failed")
 			}
 			if n >= c.StagingAttempts {
-				if rerr := c.Cache.RecordFailure(ctx, uri, err.Error()); rerr != nil {
+				if rerr := c.Cache.RecordFailure(ctx, uri, modelFailureReason(ctx, uri, codeCacheCollectFailed, err.Error())); rerr != nil {
 					log.WithError(rerr).Warn("cache volume: record failure failed")
 				}
 			}

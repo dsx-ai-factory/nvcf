@@ -72,6 +72,16 @@ var (
 	codeCapturePreflight = report.NewCode("CAPTURE_REFUSED_PREFLIGHT")
 )
 
+// A model or cache volume's failure record (the nvsnap.io/model-failed
+// annotation and the failure marker on the volume): the code and the
+// tool log's ref, never the download's own words.
+var (
+	codeModelDownloadFailed = report.NewCode("MODEL_DOWNLOAD_FAILED")
+	codeModelStagingFailed  = report.NewCode("MODEL_STAGING_FAILED")
+	codeModelCaptureFailed  = report.NewCode("MODEL_CAPTURE_FAILED")
+	codeCacheCollectFailed  = report.NewCode("CACHE_COLLECT_FAILED")
+)
+
 // Event reasons: Kubernetes reasons, each a Code.
 var (
 	eventGPUFault         = report.NewCode("NvsnapGPUFault")

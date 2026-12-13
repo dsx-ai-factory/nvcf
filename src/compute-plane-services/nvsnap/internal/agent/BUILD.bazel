@@ -211,6 +211,7 @@ go_test(
     srcs = [
         "advertise_test.go",
         "alert_rules_test.go",
+        "annotation_guard_test.go",
         "auth_test.go",
         "bundle_digest_test.go",
         "bundle_tools_test.go",
@@ -298,6 +299,7 @@ go_test(
         "model_cache_flight_test.go",
         "model_cache_stream_test.go",
         "modelvolume_controller_test.go",
+        "modelvolume_failure_canary_test.go",
         "modelvolume_refresh_test.go",
         "modelvolume_release_test.go",
         "modelvolume_trust_test.go",

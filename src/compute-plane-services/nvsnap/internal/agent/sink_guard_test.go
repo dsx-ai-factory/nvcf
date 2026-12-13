@@ -49,6 +49,8 @@ var typedSinks = map[string][]string{
 	"spanFailed":    {"trace.Span", "report.Safe"},
 	"spanNoted":     {"trace.Span", "report.Safe"},
 	"writeRedirect": {"http.ResponseWriter", "BackendKind"},
+	// The failure marker on a model volume, read by every reader pod.
+	"markFailedThroughHolder": {"context.Context", "string", "string", "string", "report.Safe"},
 }
 
 // typedResults are functions whose result reaches a typed sink and must
