@@ -443,6 +443,7 @@ static ucp_worker_h untracked_w;  /* '[' */
 static int untracked_efd = -1;
 static char buf[4096];
 static int dupfd = -1;  /* the app's dup of the worker's event fd */
+static int epfd2 = -1;  /* ';': the app's second number for its epoll set */
 static ucp_worker_h extra[8];
 static int n_extra, extra_efd[8];
 static char cached_addr[64], cached_rkey[1024];  /* as NIXL keeps them in its agent metadata */
@@ -761,6 +762,26 @@ int plugin(char c, char *out, size_t n)
         else if (!s) s = 100 + n;
     }
     else if (c == 'Z') { s = close(epfd); epfd = -1; }              /* the app closes its epoll set */
+    else if (c == ';') s = (epfd2 = dup(epfd)) < 0;                 /* a second number for the epoll set */
+    else if (c == '_') {                                            /* the app closes its set's first number and a */
+        int ne = epoll_create1(EPOLL_CLOEXEC);                      /* new epoll set of its own takes it */
+        s = ne < 0 || close(epfd) || dup2(ne, epfd) != epfd || fcntl(epfd, F_SETFD, FD_CLOEXEC);
+        if (ne >= 0) close(ne);
+    } else if (c == '`') {                                          /* signal: does the set wake through epfd2? */
+        struct epoll_event ev = { 0 };
+        uint64_t v;
+        s = ucp_worker_signal(w);
+        int n = s ? -1 : epoll_wait(epfd2, &ev, 1, 2000);
+        if (n == 1 && ev.data.u64 == 7) s = read(efd, &v, sizeof(v)) == sizeof(v) ? 0 : 3;
+        else if (!s) s = 100 + n;
+    } else if (c == '\'') {                                         /* entries in the set now at epfd's number */
+        char path[64], line[256];
+        snprintf(path, sizeof(path), "/proc/self/fdinfo/%d", epfd);
+        FILE *f = fopen(path, "re");
+        s = f ? 0 : -1;
+        while (f && fgets(line, sizeof(line), f)) s += !strncmp(line, "tfd:", 4);
+        if (f) fclose(f);
+    }
     else if (c == 'Y') {                                            /* an epoll set watching a dup of the event fd */
         struct epoll_event ev = { .events = EPOLLIN, .data.u64 = 7 };
         epfd = epoll_create1(EPOLL_CLOEXEC);
@@ -1393,6 +1414,68 @@ class UcxRelease(unittest.TestCase):
             self.assertEqual(ids.changed(), {}, "resume, cycle %d" % k)
             self.assertEqual(self.do("W"), "0 live=1,1,0,1,0,0 uaf=0", "cycle %d" % k)
             self.assertEqual(self.do("e"), "0 live=1,1,0,1,0,0 uaf=0", "cycle %d" % k)
+
+    def test_an_epoll_number_the_app_reuses_during_the_release_is_left_alone(self):
+        # Design 4188-4189 R1': the release found the app's epoll set on the
+        # event fd (at two numbers of the app's). Inside UCX's worker
+        # destroy, before the stand-in is added, the app closes the first
+        # number and a new epoll set of its own takes it. The new set gets
+        # nothing; the set found keeps the stand-in (through the library's
+        # dup), and wakes after the rebuild.
+        hook = os.path.join(self.tmp, "hook-reuse-%d" % threading.get_ident())
+        os.mkdir(hook)
+        self.addCleanup(shutil.rmtree, hook, True)
+        for f in ("at", "go"):
+            os.mkfifo(os.path.join(hook, f))
+        self.start(DESTROY_HOOK=hook)
+        self.assertEqual(self.do("i"), "0 live=1,1,1,1,1,0 uaf=0")
+        self.assertEqual(self.do("E"), "0 live=1,1,1,1,1,0 uaf=0")
+        self.assertEqual(self.do(";"), "0 live=1,1,1,1,1,0 uaf=0")
+        self.assertEqual(self.ctl("quiesce"), "ok quiesced")
+        box = []
+        t = threading.Thread(target=lambda: box.append(self.ctl("release")), daemon=True)
+        t.start()
+        with open(os.path.join(hook, "at"), "rb") as f:
+            self.assertEqual(f.read(1), b"x")
+        self.assertEqual(self.do("_").split()[0], "0")  # the app's new set at the first number
+        new = AppFds(self.w.pid, [self.number("/")])
+        self.addCleanup(new.close)
+        with open(os.path.join(hook, "go"), "wb") as f:
+            f.write(b"g")
+        t.join(30)
+        self.assertTrue(box and box[0].startswith("ok"), box)
+        self.assertEqual(self.do("'").split()[0], "0", "the app's new epoll set was given the stand-in")
+        self.assertEqual(new.changed(), {})
+        self.assertTrue(self.ctl("load").startswith("ok"))
+        self.assertTrue(self.ctl("remap").startswith("ok"))
+        self.assertTrue(self.ctl("resume").startswith("ok"))
+        self.assertEqual(self.do("'").split()[0], "0", "the app's new epoll set was given the rebuilt event fd")
+        self.assertEqual(new.changed(), {})
+        self.assertEqual(self.do("`"), "0 live=1,1,0,1,0,0 uaf=0", "the set found no longer wakes")
+
+    def test_the_library_holds_no_dup_of_an_epoll_set_after_a_cycle(self):
+        # The library's dups of the app's sets are dropped at the end of
+        # the release and of the rebuild: none is left (none dumped).
+        self.start()
+        self.assertEqual(self.do("i"), "0 live=1,1,1,1,1,0 uaf=0")
+        self.assertEqual(self.do("E"), "0 live=1,1,1,1,1,0 uaf=0")
+
+        def sets():
+            n = 0
+            for fd in os.listdir("/proc/%d/fd" % self.w.pid):
+                try:
+                    n += os.readlink("/proc/%d/fd/%s" % (self.w.pid, fd)) == "anon_inode:[eventpoll]"
+                except OSError:
+                    pass
+            return n
+        before = sets()
+        self.assertEqual(self.ctl("quiesce"), "ok quiesced")
+        self.assertTrue(self.ctl("release").startswith("ok"))
+        self.assertEqual(sets(), before, "after the release")
+        self.assertTrue(self.ctl("load").startswith("ok"))
+        self.assertEqual(sets(), before, "after the rebuild")
+        self.assertTrue(self.ctl("resume").startswith("ok"))
+        self.assertEqual(self.do("W"), "0 live=1,1,0,1,0,0 uaf=0")
 
     def test_with_kcmp_denied_the_release_refuses_and_the_dup_still_wakes(self):
         # A runtime profile without kcmp: the app's dup of the worker's event

@@ -961,7 +961,13 @@ and passes the call on to the caller's UCX copy. No engine code is involved.
   worker's event fd from `/proc/self/fdinfo` of every epoll set (checked
   with `kcmp(KCMP_EPOLL_TFD)`) and adds them again on the file that takes
   the number: at `release` on the stand-in eventfd, at `load` on the
-  rebuilt worker's file. Reading, not recording `epoll_ctl` calls, finds
+  rebuilt worker's file. Each set is read and changed only through the
+  library's own dup of it, taken when the set is found (`F_DUPFD_CLOEXEC`
+  of the app's number, then the dup's fdinfo and `kcmp` slot are read).
+  It never goes through the app's number, which the app may close and
+  reuse for another set meanwhile. That set is then left alone, and the
+  set that was found still gets the entry. The dups are closed at the end
+  of `release` and of `load`, so none is in the dump. Reading, not recording `epoll_ctl` calls, finds
   entries made by a raw system call (as Go's runtime makes them), while
   released, or by CRIU's restore. When the epoll sets cannot be read,
   `release` refuses.
