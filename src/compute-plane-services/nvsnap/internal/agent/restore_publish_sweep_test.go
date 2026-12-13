@@ -1,0 +1,639 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+package agent
+
+// The fault sweep over every write a restore makes after its fence
+// (docs/design/IDENTITY-RESTORE.md, "Restore completion"): the group path
+// and the lone-rank path each fail their N-th write after the restore
+// returned, for every N, in three ways. Each run is judged by the final
+// state of the fake API, never by return values: the restore is either
+// committed (observed restored, every route there, every rank marked) or
+// undone (observed not restored, no route left, every rank it restored
+// into deleted by its UID, a newer attempt's or replacement's objects
+// untouched). A failure after the commit is bookkeeping: the restore stays
+// restored.
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/sirupsen/logrus"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
+	dynamicfake "k8s.io/client-go/dynamic/fake"
+	k8sfake "k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
+
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
+)
+
+// faultKind is how the sweep fails one write.
+type faultKind string
+
+const (
+	// faultError: the write, and every retry of it, fails with a server
+	// error.
+	faultError faultKind = "error"
+	// faultNotFound: the object written is deleted, and the write returns
+	// NotFound.
+	faultNotFound faultKind = "notfound"
+	// faultTakeover: just before the write goes through, the restore loses
+	// what it owns: a newer attempt takes the instance over (group), or
+	// the pod is replaced under its name (lone).
+	faultTakeover faultKind = "takeover"
+)
+
+var faultKinds = []faultKind{faultError, faultNotFound, faultTakeover}
+
+// writeKey names one write: verb, resource, subresource and object.
+type writeKey struct{ verb, resource, sub, ns, name string }
+
+func (k writeKey) String() string {
+	r := k.resource
+	if k.sub != "" {
+		r += "/" + k.sub
+	}
+	return k.verb + " " + r + " " + k.ns + "/" + k.name
+}
+
+// writeFaults counts the writes on a kube and a dynamic fake client once
+// armed (at the restore's fence) and fails the at-th one as kind.
+type writeFaults struct {
+	mu       sync.Mutex
+	armed    bool
+	at       int
+	kind     faultKind
+	seen     []writeKey
+	hit      *writeKey
+	takeover func()
+	// before runs, under no client lock but the one faulted, just before
+	// the fault: the test snapshots what was committed then.
+	before func()
+	kc     *k8sfake.Clientset
+	dyn    *dynamicfake.FakeDynamicClient
+	// gone: the objects the fault itself deleted (resource/ns/name).
+	gone map[string]bool
+}
+
+// apiPreconditions makes the fake API server refuse, as the real one
+// does, a ConfigMap update whose resourceVersion is not the stored one
+// (Conflict), and a pod patch whose metadata.uid is not the stored pod's
+// (Conflict): the fake tracker checks neither, and a write racing a
+// takeover would otherwise land over it.
+func apiPreconditions(kc *k8sfake.Clientset) {
+	kc.PrependReactor("update", "configmaps", func(a k8stesting.Action) (bool, runtime.Object, error) {
+		cm := a.(k8stesting.UpdateAction).GetObject().(*corev1.ConfigMap)
+		o, err := kc.Tracker().Get(corev1.SchemeGroupVersion.WithResource("configmaps"), a.GetNamespace(), cm.Name)
+		if err != nil {
+			return false, nil, nil
+		}
+		if cur := o.(*corev1.ConfigMap).ResourceVersion; cur != cm.ResourceVersion {
+			return true, nil, apierrors.NewConflict(corev1.Resource("configmaps"), cm.Name, fmt.Errorf("resourceVersion %s, stored %s", cm.ResourceVersion, cur))
+		}
+		return false, nil, nil
+	})
+	kc.PrependReactor("patch", "pods", func(a k8stesting.Action) (bool, runtime.Object, error) {
+		p := a.(k8stesting.PatchAction)
+		var body struct {
+			Metadata struct {
+				UID types.UID `json:"uid"`
+			} `json:"metadata"`
+		}
+		if json.Unmarshal(p.GetPatch(), &body) != nil || body.Metadata.UID == "" {
+			return false, nil, nil
+		}
+		o, err := kc.Tracker().Get(corev1.SchemeGroupVersion.WithResource("pods"), p.GetNamespace(), p.GetName())
+		if err != nil {
+			return false, nil, nil
+		}
+		if o.(*corev1.Pod).UID != body.Metadata.UID {
+			return true, nil, apierrors.NewConflict(corev1.Resource("pods"), p.GetName(), errors.New("Precondition failed: UID in precondition"))
+		}
+		return false, nil, nil
+	})
+}
+
+func newWriteFaults(kc *k8sfake.Clientset, dyn *dynamicfake.FakeDynamicClient, at int, kind faultKind) *writeFaults {
+	w := &writeFaults{at: at, kind: kind, kc: kc, dyn: dyn, gone: map[string]bool{}}
+	apiPreconditions(kc)
+	kc.PrependReactor("*", "*", w.react)
+	dyn.PrependReactor("*", "*", w.react)
+	return w
+}
+
+func (w *writeFaults) arm() {
+	w.mu.Lock()
+	w.armed = true
+	w.mu.Unlock()
+}
+
+func writeKeyOf(a k8stesting.Action) (writeKey, bool) {
+	k := writeKey{verb: a.GetVerb(), resource: a.GetResource().Resource, sub: a.GetSubresource(), ns: a.GetNamespace()}
+	switch t := a.(type) {
+	case k8stesting.CreateAction:
+		if o, ok := t.GetObject().(metav1.Object); ok {
+			k.name = o.GetName()
+		}
+	case k8stesting.UpdateAction:
+		if o, ok := t.GetObject().(metav1.Object); ok {
+			k.name = o.GetName()
+		}
+	case k8stesting.PatchAction:
+		k.name = t.GetName()
+	case k8stesting.DeleteAction:
+		k.name = t.GetName()
+	default:
+		return k, false
+	}
+	return k, true
+}
+
+func (w *writeFaults) react(a k8stesting.Action) (bool, runtime.Object, error) {
+	k, write := writeKeyOf(a)
+	if !write {
+		return false, nil, nil
+	}
+	w.mu.Lock()
+	if !w.armed {
+		w.mu.Unlock()
+		return false, nil, nil
+	}
+	if w.hit != nil && w.kind == faultError && *w.hit == k {
+		w.mu.Unlock()
+		return true, nil, apierrors.NewInternalError(errors.New("injected: the write keeps failing"))
+	}
+	w.seen = append(w.seen, k)
+	n := len(w.seen)
+	w.mu.Unlock()
+	if n != w.at {
+		return false, nil, nil
+	}
+	w.mu.Lock()
+	w.hit = &k
+	w.mu.Unlock()
+	if w.before != nil {
+		w.before()
+	}
+	gr := corev1.SchemeGroupVersion.WithResource(k.resource).GroupResource()
+	switch w.kind {
+	case faultError:
+		return true, nil, apierrors.NewInternalError(errors.New("injected: the write fails"))
+	case faultNotFound:
+		if k.verb != "create" {
+			w.mu.Lock()
+			w.gone[k.resource+"/"+k.ns+"/"+k.name] = true
+			w.mu.Unlock()
+			if k.resource == "dynamoworkermetadatas" {
+				_ = w.dyn.Tracker().Delete(dynamoWorkerMetadata, k.ns, k.name)
+			} else {
+				_ = w.kc.Tracker().Delete(corev1.SchemeGroupVersion.WithResource(k.resource), k.ns, k.name)
+			}
+		}
+		return true, nil, apierrors.NewNotFound(gr, k.name)
+	case faultTakeover:
+		if w.takeover != nil {
+			w.takeover()
+		}
+	}
+	return false, nil, nil
+}
+
+func (w *writeFaults) writes() []writeKey {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return append([]writeKey(nil), w.seen...)
+}
+
+// shortRetries makes every retry budget a restore's publication uses
+// short, so a write that keeps failing gives up within the test.
+func shortPublishRetries(t *testing.T) {
+	t.Helper()
+	oldReg, oldMark, oldRec := registrationRetry, markRestoredRetry, groupRecordRetry
+	t.Cleanup(func() { registrationRetry, markRestoredRetry, groupRecordRetry = oldReg, oldMark, oldRec })
+	registrationRetry.first, registrationRetry.most, registrationRetry.total = time.Millisecond, time.Millisecond, 20*time.Millisecond
+	markRestoredRetry.first, markRestoredRetry.most, markRestoredRetry.total = time.Millisecond, time.Millisecond, 20*time.Millisecond
+	groupRecordRetry.first, groupRecordRetry.most, groupRecordRetry.total = time.Millisecond, time.Millisecond, 50*time.Millisecond
+}
+
+// loggedTo routes a's log into a buffer the test reads.
+func loggedTo(a *Agent) *syncBuffer {
+	b := &syncBuffer{}
+	lg := logrus.New()
+	lg.SetOutput(b)
+	a.log = lg
+	return b
+}
+
+type syncBuffer struct {
+	mu sync.Mutex
+	sb strings.Builder
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.sb.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.sb.String()
+}
+
+// observedRestored reports whether the restore was observed restored.
+func observedRestored(logs string) bool { return strings.Contains(logs, "outcome=restored") }
+
+// routesOwnedBy lists the DynamoWorkerMetadata objects of ns owned by one
+// of uids.
+func routesOwnedBy(t *testing.T, dyn *dynamicfake.FakeDynamicClient, ns string, uids ...types.UID) []string {
+	t.Helper()
+	l, err := dyn.Resource(dynamoWorkerMetadata).Namespace(ns).List(context.Background(), metav1.ListOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []string
+	for _, o := range l.Items {
+		for _, r := range o.GetOwnerReferences() {
+			for _, u := range uids {
+				if r.UID == u {
+					out = append(out, o.GetName())
+				}
+			}
+		}
+	}
+	return out
+}
+
+// podState is a pod as the sweep judges it: there under uid, marked
+// restored, being deleted.
+func podState(kc *k8sfake.Clientset, ns, name string, uid types.UID) (there, marked, deleting bool) {
+	o, err := kc.Tracker().Get(corev1.SchemeGroupVersion.WithResource("pods"), ns, name)
+	if err != nil {
+		return false, false, false
+	}
+	p := o.(*corev1.Pod)
+	if p.UID != uid {
+		return false, false, false
+	}
+	return true, p.Annotations[webhook.CRIURestoredAnnotation] != "", p.DeletionTimestamp != nil
+}
+
+// groupSweepRun is one run of the group path with its N-th write after
+// the fence failed as kind (at 0: none).
+type groupSweepRun struct {
+	writes     []writeKey
+	hit        *writeKey
+	logs       string
+	committed  bool // the record named the restored pods at the fault, or does now
+	atFault    bool // ... already at the fault
+	routes     []string
+	ranks      map[string]types.UID
+	newer      *corev1.Pod
+	newerEntry string
+	gone       map[string]bool
+	f          *publishFixture
+}
+
+func runGroupSweep(t *testing.T, at int, kind faultKind) groupSweepRun {
+	t.Helper()
+	shortPublishRetries(t)
+	f := newPublishFixture(t, nil, nil)
+	uidDeleteKube(f.kc)
+	logs := loggedTo(f.c.a)
+	dyn := f.c.a.dynClient.(*dynamicfake.FakeDynamicClient)
+	ranks := map[string]types.UID{}
+	for _, n := range []string{"kimi-0", "kimi-1"} {
+		p, err := f.kc.CoreV1().Pods("fn").Get(context.Background(), n, metav1.GetOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ranks[n] = p.UID
+	}
+	want := string(ranks["kimi-0"]) + "/engine," + string(ranks["kimi-1"]) + "/engine"
+	cmGVR := corev1.SchemeGroupVersion.WithResource("configmaps")
+	restoredNow := func() bool {
+		o, err := f.kc.Tracker().Get(cmGVR, "nvsnap-system", criuGroupConfigMapName("k1"))
+		return err == nil && o.(*corev1.ConfigMap).Data[groupRestoredPodsKey] == want
+	}
+	w := newWriteFaults(f.kc, dyn, at, kind)
+	run := groupSweepRun{f: f, ranks: ranks}
+	w.before = func() { run.atFault = restoredNow() }
+	w.takeover = func() {
+		// A newer attempt of the instance: a new leader pod and its entry,
+		// written straight to the tracker (this runs inside a reactor).
+		b := f.leader.DeepCopy()
+		b.Name, b.UID, b.ResourceVersion = "kimi-0b", "b-kimi-0", ""
+		delete(b.Annotations, restoreClaimAnnotation)
+		_ = f.kc.Tracker().Add(b)
+		run.newer = b
+		o, err := f.kc.Tracker().Get(cmGVR, "nvsnap-system", criuGroupConfigMapName("k1"))
+		if err != nil {
+			return // the record is gone: nothing to take over on
+		}
+		cm := o.(*corev1.ConfigMap).DeepCopy()
+		run.newerEntry = b.Namespace + "/" + string(b.UID) + "@" + time.Now().UTC().Format(time.RFC3339)
+		cm.Data[groupAttemptKey(b)] = run.newerEntry
+		cm.ResourceVersion = "takeover"
+		_ = f.kc.Tracker().Update(cmGVR, cm, "nvsnap-system")
+	}
+	saved := restoreInstance
+	t.Cleanup(func() { restoreInstance = saved })
+	restoreInstance = func(*Agent, context.Context, GroupRestoreRequest, *logrus.Entry) (*GroupRestoreResult, error) {
+		w.arm()
+		return &GroupRestoreResult{}, nil
+	}
+	f.run(t)
+	run.writes, run.hit, run.logs, run.gone = w.writes(), w.hit, logs.String(), w.gone
+	run.committed = run.atFault || restoredNow()
+	run.routes = routesOwnedBy(t, dyn, "fn", ranks["kimi-0"], ranks["kimi-1"])
+	return run
+}
+
+// judgeGroup checks one group run's final state.
+func judgeGroup(t *testing.T, r groupSweepRun, kind faultKind) {
+	t.Helper()
+	observed := observedRestored(r.logs)
+	if observed != r.committed {
+		t.Errorf("observed restored=%v, but the commit landed=%v (fault at %v)", observed, r.committed, r.hit)
+	}
+	if kind == faultTakeover && r.hit != nil && !r.atFault && observed {
+		t.Errorf("taken over before its commit (at %v), yet observed restored", r.hit)
+	}
+	if observed {
+		if len(r.routes) < 2 {
+			t.Errorf("restored with routes %v; want every rank's route", r.routes)
+		}
+		for n, uid := range r.ranks {
+			if r.gone["pods/fn/"+n] {
+				continue // deleted by the fault itself
+			}
+			there, marked, deleting := podState(r.f.kc, "fn", n, uid)
+			if !there || !marked || deleting || r.f.deletes[n] != 0 {
+				t.Errorf("restored, but rank %s is there=%v marked=%v deleting=%v deletes=%d", n, there, marked, deleting, r.f.deletes[n])
+			}
+		}
+		return
+	}
+	if len(r.routes) != 0 {
+		t.Errorf("not restored, yet routes %v are left (fault at %v)", r.routes, r.hit)
+	}
+	for n, uid := range r.ranks {
+		there, _, deleting := podState(r.f.kc, "fn", n, uid)
+		if there && !deleting {
+			t.Errorf("not restored, yet rank %s (UID %s), which runs its restored engine, is left running (fault at %v)", n, uid, r.hit)
+		}
+	}
+	if r.newer != nil {
+		if r.f.deletes["kimi-0b"] != 0 {
+			t.Errorf("the newer attempt's leader was deleted (deletes=%v)", r.f.deletes)
+		}
+		o, err := r.f.kc.Tracker().Get(corev1.SchemeGroupVersion.WithResource("configmaps"), "nvsnap-system", criuGroupConfigMapName("k1"))
+		if err == nil && r.newerEntry != "" {
+			if _, driver, _ := parseAttempt(o.(*corev1.ConfigMap).Data[groupAttemptKey(r.newer)]); driver != r.newer.UID {
+				t.Errorf("the newer attempt lost the instance: its entry is %q", o.(*corev1.ConfigMap).Data[groupAttemptKey(r.newer)])
+			}
+		}
+	}
+}
+
+// Every write of the group path after its fence, failed every way.
+func TestRestorePublishSweep_GroupPath(t *testing.T) {
+	base := runGroupSweep(t, 0, faultError)
+	if !observedRestored(base.logs) || len(base.writes) < 6 {
+		t.Fatalf("the unfaulted run: restored=%v after %d writes %v; want a restore with routes, marks and a commit", observedRestored(base.logs), len(base.writes), base.writes)
+	}
+	t.Logf("%d writes after the fence: %v", len(base.writes), base.writes)
+	for _, kind := range faultKinds {
+		for n := 1; n <= len(base.writes); n++ {
+			t.Run(fmt.Sprintf("%s/%02d", kind, n), func(t *testing.T) {
+				judgeGroup(t, runGroupSweep(t, n, kind), kind)
+			})
+		}
+	}
+}
+
+// loneSweepRun is one run of the lone-rank path.
+type loneSweepRun struct {
+	writes    []writeKey
+	hit       *writeKey
+	logs      string
+	committed bool
+	atFault   bool
+	routes    []string
+	replaced  types.UID
+	kc        *k8sfake.Clientset
+	dyn       *dynamicfake.FakeDynamicClient
+	deletes   map[types.UID]int
+	group     map[string]string
+}
+
+const loneUID types.UID = "u1"
+
+func runLoneSweep(t *testing.T, at int, kind faultKind) loneSweepRun {
+	t.Helper()
+	shortPublishRetries(t)
+	noServiceAccount(t)
+	ctx := context.Background()
+	src := &Agent{kubeClient: noServices(), dynClient: fakeDyn(workerCR("a", "w-old", "w-old", "u-old", true, workerSpec("10.0.0.5")))}
+	data, err := src.recordRegistrations(ctx, []*corev1.Pod{containerModeRank("a", "w-old", "u-old", "10.0.0.5")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	data["state"], data["size"], data["checkpoint.0"] = "complete", "1", "abc__20261008-101010"
+	pod := containerModeRank("sr-1", "fn-0", string(loneUID), "10.0.1.5")
+	pod.Annotations = map[string]string{webhook.CRIURestoreAnnotation: "abc__20261008-101010", webhook.CRIURestoreContainerAnnotation: "main", webhook.CRIUGroupAnnotation: "k1"}
+	pod.OwnerReferences = []metav1.OwnerReference{ownedBy("ReplicaSet", true)}
+	pod.Status.Phase = corev1.PodRunning
+	kc := k8sfake.NewSimpleClientset(pod, &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: criuGroupConfigMapName("k1"), Namespace: "nvsnap-system"}, Data: data})
+	uidDeleteKube(kc)
+	dyn := fakeDyn()
+	run := loneSweepRun{kc: kc, dyn: dyn, deletes: map[types.UID]int{}}
+	podsGVR := corev1.SchemeGroupVersion.WithResource("pods")
+	var mu sync.Mutex
+	kc.PrependReactor("delete", "pods", func(a k8stesting.Action) (bool, runtime.Object, error) {
+		pc := a.(k8stesting.DeleteAction).GetDeleteOptions().Preconditions
+		if o, err := kc.Tracker().Get(podsGVR, a.GetNamespace(), a.(k8stesting.DeleteAction).GetName()); err == nil && (pc == nil || pc.UID == nil || *pc.UID == o.(*corev1.Pod).UID) {
+			mu.Lock()
+			run.deletes[o.(*corev1.Pod).UID]++
+			mu.Unlock()
+		}
+		return false, nil, nil
+	})
+	markedNow := func() bool {
+		_, marked, _ := podState(kc, "sr-1", "fn-0", loneUID)
+		return marked
+	}
+	w := newWriteFaults(kc, dyn, at, kind)
+	w.before = func() { run.atFault = markedNow() }
+	w.takeover = func() {
+		// The pod replaced under its name: a rollout's new pod, not
+		// restored, with a new UID.
+		o, err := kc.Tracker().Get(podsGVR, "sr-1", "fn-0")
+		if err != nil {
+			return
+		}
+		b := o.(*corev1.Pod).DeepCopy()
+		_ = kc.Tracker().Delete(podsGVR, "sr-1", "fn-0")
+		b.UID, b.ResourceVersion = "b-u1", ""
+		delete(b.Annotations, webhook.CRIURestoredAnnotation)
+		_ = kc.Tracker().Add(b)
+		run.replaced = b.UID
+	}
+	a := &Agent{kubeClient: kc, dynClient: dyn, config: Config{CheckpointDir: t.TempDir()}}
+	logs := loggedTo(a)
+	prev := restoreForRequest
+	t.Cleanup(func() { restoreForRequest = prev })
+	restoreForRequest = func(*Agent, context.Context, RestoreRequest) (*RestoreResult, error) {
+		w.arm()
+		return &RestoreResult{}, nil
+	}
+	a.criuRestorer().restore(ctx, "sr-1", "fn-0", loneUID, "abc__20261008-101010", "main", "k1", true)
+	run.writes, run.hit, run.logs = w.writes(), w.hit, logs.String()
+	run.committed = run.atFault || markedNow()
+	run.routes = routesOwnedBy(t, dyn, "sr-1", loneUID)
+	if o, err := kc.Tracker().Get(corev1.SchemeGroupVersion.WithResource("configmaps"), "nvsnap-system", criuGroupConfigMapName("k1")); err == nil {
+		run.group = o.(*corev1.ConfigMap).Data
+	}
+	return run
+}
+
+func judgeLone(t *testing.T, r loneSweepRun, kind faultKind) {
+	t.Helper()
+	observed := observedRestored(r.logs)
+	if observed != r.committed {
+		t.Errorf("observed restored=%v, but the mark (the commit) landed=%v (fault at %v)", observed, r.committed, r.hit)
+	}
+	if observed {
+		there, marked, deleting := podState(r.kc, "sr-1", "fn-0", loneUID)
+		if r.atFault && kind != faultError && !there {
+			// The pod went after its commit (the fault's own doing):
+			// nothing of the restore's to judge but its route.
+			return
+		}
+		if len(r.routes) == 0 {
+			t.Errorf("restored with no route (fault at %v)", r.hit)
+		}
+		if !there || !marked || deleting || r.deletes[loneUID] != 0 {
+			t.Errorf("restored, but the pod is there=%v marked=%v deleting=%v deletes=%d", there, marked, deleting, r.deletes[loneUID])
+		}
+		return
+	}
+	if len(r.routes) != 0 {
+		t.Errorf("not restored, yet routes %v are left (fault at %v)", r.routes, r.hit)
+	}
+	if there, _, deleting := podState(r.kc, "sr-1", "fn-0", loneUID); there && !deleting {
+		t.Errorf("not restored, yet the pod restored into (UID %s) is left running (fault at %v)", loneUID, r.hit)
+	}
+	if r.replaced != "" {
+		if r.deletes[r.replaced] != 0 {
+			t.Errorf("the replacement pod %s was deleted", r.replaced)
+		}
+		if left := routesOwnedBy(t, r.dyn, "sr-1", r.replaced); len(left) != 0 {
+			t.Errorf("the replacement pod has routes %v", left)
+		}
+	}
+}
+
+// Every write of the lone path after its fence, failed every way.
+func TestRestorePublishSweep_LonePath(t *testing.T) {
+	base := runLoneSweep(t, 0, faultError)
+	if !observedRestored(base.logs) || len(base.writes) < 2 {
+		t.Fatalf("the unfaulted run: restored=%v after %d writes %v; want a restore with a route and a mark", observedRestored(base.logs), len(base.writes), base.writes)
+	}
+	t.Logf("%d writes after the fence: %v", len(base.writes), base.writes)
+	for _, kind := range faultKinds {
+		for n := 1; n <= len(base.writes); n++ {
+			t.Run(fmt.Sprintf("%s/%02d", kind, n), func(t *testing.T) {
+				judgeLone(t, runLoneSweep(t, n, kind), kind)
+			})
+		}
+	}
+}
+
+// nthWrite is the index (from 1) of the first write after the fence in
+// the unfaulted run that matches, 0 when none does.
+func nthWrite(writes []writeKey, match func(writeKey) bool) int {
+	for i, w := range writes {
+		if match(w) {
+			return i + 1
+		}
+	}
+	return 0
+}
+
+func isMark(w writeKey) bool {
+	return w.verb == "patch" && w.resource == "pods" && w.sub == ""
+}
+
+// The lone path's commit, named: the mark fails, the pod is replaced at
+// it, or the pod is gone at it. Each undoes the restore: not observed
+// restored, its route withdrawn, the pod it restored into not left
+// running, a replacement untouched.
+func TestRestorePublish_LoneCommitFailuresUndoTheRestore(t *testing.T) {
+	n := nthWrite(runLoneSweep(t, 0, faultError).writes, isMark)
+	if n == 0 {
+		t.Fatal("the unfaulted run never marked the pod")
+	}
+	for _, tc := range []struct {
+		name string
+		kind faultKind
+	}{{"mark fails", faultError}, {"pod replaced", faultTakeover}, {"pod gone", faultNotFound}} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := runLoneSweep(t, n, tc.kind)
+			if observedRestored(r.logs) {
+				t.Errorf("observed restored although its commit failed (%v)", r.hit)
+			}
+			judgeLone(t, r, tc.kind)
+		})
+	}
+}
+
+// A failure of a bookkeeping write after the commit (the group record's
+// restored pods on the lone path, the lease drop on the group path)
+// leaves the restore restored and its routes in place.
+func TestRestorePublish_BookkeepingFailureAfterTheCommitKeepsTheRestore(t *testing.T) {
+	t.Run("lone", func(t *testing.T) {
+		base := runLoneSweep(t, 0, faultError)
+		mark := nthWrite(base.writes, isMark)
+		after := 0
+		for i := mark; i < len(base.writes); i++ {
+			if w := base.writes[i]; w.resource == "configmaps" {
+				after = i + 1
+				break
+			}
+		}
+		if mark == 0 || after == 0 {
+			t.Fatalf("the unfaulted run has no group-record write after its mark: %v", base.writes)
+		}
+		r := runLoneSweep(t, after, faultError)
+		if !observedRestored(r.logs) {
+			t.Errorf("a failed bookkeeping write (%v) after the commit undid the restore", r.hit)
+		}
+		judgeLone(t, r, faultError)
+	})
+	t.Run("group", func(t *testing.T) {
+		base := runGroupSweep(t, 0, faultError)
+		// The writes after the last mark; the last one is bookkeeping
+		// (the attempt's lease drop or record retirement).
+		last := len(base.writes)
+		if nthWrite(base.writes[last-1:], isMark) != 0 {
+			t.Fatalf("the last write is a mark: %v", base.writes)
+		}
+		r := runGroupSweep(t, last, faultError)
+		if !observedRestored(r.logs) {
+			t.Errorf("a failed bookkeeping write (%v) after the commit undid the restore", r.hit)
+		}
+		judgeGroup(t, r, faultError)
+	})
+}
