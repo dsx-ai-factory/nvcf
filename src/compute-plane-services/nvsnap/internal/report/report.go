@@ -554,11 +554,17 @@ func (f *Failure) UnmarshalJSON(b []byte) error {
 
 // JSON is v encoded as JSON, when what v holds is on an allowlist, at
 // any depth (onlyReport): report values and times; bools and single
-// numbers; structs and pointers of those; and slices or arrays of report
-// values or structs only. Nothing else: no string, map or interface, no
-// sequence of bare numbers (text as runes, bytes or any width), and no
-// type of its own that marshals itself (MarshalJSON, MarshalText). It is how a record keeps a structure (the evidence of a failure)
-// as Safe text.
+// numbers; pointers of those; registered shapes (JSONShape: named struct
+// types, not recursive) whose fields are all on the list; and slices or
+// arrays of report values or registered shapes only. Nothing else: no
+// string, map or interface, no unregistered or anonymous struct, no
+// sequence of bare numbers (text as runes, bytes or any width), no type
+// that holds itself (a list), and no type of its own that marshals itself
+// (MarshalJSON, MarshalText). A struct must be registered because a
+// sequence of structs with a number field can carry text as numbers as
+// well as a bare one: each shape is a reviewed decision, listed in one
+// place. It is how a record keeps a structure (the evidence of a
+// failure) as Safe text.
 func JSON(v any) (Safe, error) {
 	if err := onlyReport(reflect.TypeOf(v), nil); err != nil {
 		return Safe{}, err
@@ -568,6 +574,42 @@ func JSON(v any) (Safe, error) {
 		return Safe{}, err
 	}
 	return Safe{string(b)}, nil
+}
+
+// JSONShape registers T, a named struct type, as a shape JSON takes
+// (with fields on its allowlist). Call it in a package-level var, so
+// every shape is listed where it is declared; JSONShapes lists them.
+func JSONShape[T any]() struct{} {
+	shapesMu.Lock()
+	defer shapesMu.Unlock()
+	t := reflect.TypeFor[T]()
+	if !slices.Contains(shapes, t) {
+		shapes = append(shapes, t)
+	}
+	return struct{}{}
+}
+
+// JSONShapes are the registered shapes' names (package.Type), sorted.
+func JSONShapes() []string {
+	shapesMu.Lock()
+	defer shapesMu.Unlock()
+	out := make([]string, 0, len(shapes))
+	for _, t := range shapes {
+		out = append(out, t.String())
+	}
+	slices.Sort(out)
+	return out
+}
+
+var (
+	shapesMu sync.Mutex
+	shapes   []reflect.Type
+)
+
+func isShape(t reflect.Type) bool {
+	shapesMu.Lock()
+	defer shapesMu.Unlock()
+	return slices.Contains(shapes, t)
 }
 
 var reportTypes = []reflect.Type{reflect.TypeFor[Safe](), reflect.TypeFor[Code](), reflect.TypeFor[LogRef](),
@@ -581,8 +623,12 @@ func onlyReport(t reflect.Type, seen []reflect.Type) error {
 	if t == nil {
 		return errors.New("report: JSON of nil")
 	}
-	if slices.Contains(reportTypes, t) || slices.Contains(seen, t) {
+	if slices.Contains(reportTypes, t) {
 		return nil
+	}
+	if slices.Contains(seen, t) {
+		// A type that holds itself is a sequence of any length.
+		return fmt.Errorf("report: %s holds itself", t)
 	}
 	// A type that marshals itself writes what it likes.
 	pt := reflect.PointerTo(t)
@@ -604,10 +650,13 @@ func onlyReport(t reflect.Type, seen []reflect.Type) error {
 			e = e.Elem()
 		}
 		if !slices.Contains(reportTypes, e) && e.Kind() != reflect.Struct {
-			return fmt.Errorf("report: %s is a sequence of %s, not of report values or structs", t, e)
+			return fmt.Errorf("report: %s is a sequence of %s, not of report values or shapes", t, e)
 		}
 		return onlyReport(t.Elem(), append(seen, t))
 	case k == reflect.Struct:
+		if t.Name() == "" || !isShape(t) {
+			return fmt.Errorf("report: %s is not a registered shape (report.JSONShape)", t)
+		}
 		for i := 0; i < t.NumField(); i++ {
 			f := t.Field(i)
 			if err := onlyReport(f.Type, append(seen, t)); err != nil {

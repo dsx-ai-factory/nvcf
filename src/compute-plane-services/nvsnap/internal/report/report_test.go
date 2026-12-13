@@ -196,14 +196,21 @@ func TestFailureJSONKeepsNoPeerText(t *testing.T) {
 	}
 }
 
-func TestJSONTakesOnlyReportValues(t *testing.T) {
-	type ok struct {
+// ok is a shape: report values, a pointer to a shape, a time and refs.
+type (
+	ok struct {
 		A Safe
 		B []Code
-		C *struct{ N int }
+		C *okInner
 		D time.Time
 		E []LogRef
 	}
+	okInner struct{ N int }
+)
+
+var _ = JSONShape[okInner]()
+
+func TestJSONTakesOnlyReportValues(t *testing.T) {
 	if s, err := JSON(ok{A: Msg("x"), B: []Code{codeA}}); err != nil || !strings.Contains(s.String(), `"TEST_A"`) {
 		t.Errorf("JSON(ok) = %s, %v", s, err)
 	}

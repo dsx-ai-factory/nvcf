@@ -336,3 +336,14 @@ func sig(id string) sigID {
 	}
 	return c
 }
+
+// The shapes report.JSON takes in the agent are exactly these: a new one
+// is a reviewed change here (a sequence of shapes with a number field can
+// carry text as numbers).
+func TestTenantRecordShapes(t *testing.T) {
+	want := []string{"agent.eventShape", "agent.gpushareEvidence", "agent.logPointer", "agent.logScan",
+		"agent.probeShape", "agent.signature", "agent.terminationShape"}
+	if got := report.JSONShapes(); !slices.Equal(got, want) {
+		t.Errorf("report.JSONShapes() = %v, want %v", got, want)
+	}
+}

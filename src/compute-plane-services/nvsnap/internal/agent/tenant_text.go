@@ -121,6 +121,19 @@ var failureCatalogue = []sigRule{
 // it (report.JSON). A time.Time encodes as RFC 3339.
 func tenantRecord(v any) (report.Safe, error) { return report.JSON(v) }
 
+// The shapes a tenant record holds: report.JSON takes no other struct.
+// Each is bounded where it is built (a pod's containers, probes and
+// events, the scans encode keeps). TestTenantRecordShapes lists them.
+var (
+	_ = report.JSONShape[gpushareEvidence]()
+	_ = report.JSONShape[terminationShape]()
+	_ = report.JSONShape[probeShape]()
+	_ = report.JSONShape[eventShape]()
+	_ = report.JSONShape[logScan]()
+	_ = report.JSONShape[logPointer]()
+	_ = report.JSONShape[signature]()
+)
+
 // pyOther is a Python exception no row names: a traceback's last line.
 var pyOther = report.NewCode("py.other")
 

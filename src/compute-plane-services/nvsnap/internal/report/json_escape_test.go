@@ -4,6 +4,7 @@
 package report
 
 import (
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -21,41 +22,123 @@ type ptrJSON struct{ N int }
 
 func (*ptrJSON) MarshalJSON() ([]byte, error) { return []byte(`"zqcanary7x"`), nil }
 
-// JSON takes only what its allowlist names, so what would carry text it
-// cannot see is refused: a sequence of bare numbers of any width (runes,
-// bytes: text as numbers), and a type that marshals itself (MarshalJSON,
-// MarshalText), at any depth.
-func TestJSON_RefusesBytesAndSelfMarshalers(t *testing.T) {
-	for name, v := range map[string]any{
-		"byte slice":           struct{ Raw []byte }{[]byte("tool zqcanary7x")},
-		"byte array":           struct{ Raw [16]byte }{},
-		"nested byte slice":    struct{ In []struct{ Raw []uint8 } }{},
-		"MarshalText":          struct{ K textKind }{1},
-		"MarshalJSON":          struct{ K jsonKind }{1},
-		"pointer MarshalJSON":  struct{ P *ptrJSON }{&ptrJSON{}},
-		"value of pointer one": struct{ P ptrJSON }{},
-		"rune slice":           struct{ R []rune }{[]rune("tool zqcanary7x")},
-		"int8 slice":           struct{ R []int8 }{},
-		"uint16 slice":         struct{ R []uint16 }{},
-		"int64 slice":          struct{ R []int64 }{},
-		"int array":            struct{ R [4]int }{},
-		"pointer int slice":    struct{ R []*int }{},
-		"byte scalar":          struct{ B uint8 }{},
-	} {
-		s, err := JSON(v)
-		if err == nil || strings.Contains(s.String(), "zqcanary7x") {
-			t.Errorf("%s: JSON = %q, %v; want refused", name, s.String(), err)
-		}
+// Shapes the tests register: each holds one field kind the allowlist
+// refuses, so the refusal is the field's, not the shape's.
+type (
+	rawBytes     struct{ Raw []byte }
+	rawArray     struct{ Raw [16]byte }
+	inner        struct{ Raw []uint8 }
+	nestedBytes  struct{ In []inner }
+	textField    struct{ K textKind }
+	jsonField    struct{ K jsonKind }
+	ptrJSONField struct{ P *ptrJSON }
+	ptrJSONValue struct{ P ptrJSON }
+	runes        struct{ R []rune }
+	int8s        struct{ R []int8 }
+	uint16s      struct{ R []uint16 }
+	int64s       struct{ R []int64 }
+	intArray     struct{ R [4]int }
+	ptrInts      struct{ R []*int }
+	byteScalar   struct{ B uint8 }
+	charCode     struct{ C int32 }
+	charCodes    struct{ S []charCode }
+	unregistered struct{ C int32 }
+	unregSeq     struct{ S []unregistered }
+	anonSeq      struct{ S []struct{ C int32 } }
+	listNode     struct {
+		C    int32
+		Next *listNode
 	}
-	// What evidence holds still encodes.
-	if _, err := JSON(struct {
+	evidence struct {
 		C    Code
 		N    int64
 		P    *int32
 		Refs []LogRef
-		S    []struct{ At time.Time }
+		S    []atShape
 		F    Failure
-	}{}); err != nil {
+	}
+	atShape struct{ At time.Time }
+)
+
+var (
+	_ = JSONShape[rawBytes]()
+	_ = JSONShape[rawArray]()
+	_ = JSONShape[inner]()
+	_ = JSONShape[nestedBytes]()
+	_ = JSONShape[textField]()
+	_ = JSONShape[jsonField]()
+	_ = JSONShape[ptrJSONField]()
+	_ = JSONShape[ptrJSONValue]()
+	_ = JSONShape[runes]()
+	_ = JSONShape[int8s]()
+	_ = JSONShape[uint16s]()
+	_ = JSONShape[int64s]()
+	_ = JSONShape[intArray]()
+	_ = JSONShape[ptrInts]()
+	_ = JSONShape[byteScalar]()
+	_ = JSONShape[charCode]()
+	_ = JSONShape[charCodes]()
+	_ = JSONShape[unregSeq]()
+	_ = JSONShape[anonSeq]()
+	_ = JSONShape[listNode]()
+	_ = JSONShape[evidence]()
+	_ = JSONShape[atShape]()
+	_ = JSONShape[ok]()
+)
+
+// JSON takes only what its allowlist names, so what would carry text it
+// cannot see is refused: a sequence of bare numbers of any width (runes,
+// bytes: text as numbers), a type that marshals itself (MarshalJSON,
+// MarshalText), a struct that is not a registered shape (a sequence of
+// them carries text as numbers as well), and a type that holds itself (a
+// list of any length), at any depth.
+func TestJSON_RefusesBytesAndSelfMarshalers(t *testing.T) {
+	var list *listNode
+	for _, c := range []rune("tool zqcanary7x") {
+		list = &listNode{C: c, Next: list}
+	}
+	text := make([]unregistered, 0, 16)
+	for _, c := range "tool zqcanary7x" {
+		text = append(text, unregistered{C: c})
+	}
+	for name, v := range map[string]any{
+		"byte slice":                  rawBytes{[]byte("tool zqcanary7x")},
+		"byte array":                  rawArray{},
+		"nested byte slice":           nestedBytes{},
+		"MarshalText":                 textField{1},
+		"MarshalJSON":                 jsonField{1},
+		"pointer MarshalJSON":         ptrJSONField{&ptrJSON{}},
+		"value of pointer one":        ptrJSONValue{},
+		"rune slice":                  runes{[]rune("tool zqcanary7x")},
+		"int8 slice":                  int8s{},
+		"uint16 slice":                uint16s{},
+		"int64 slice":                 int64s{},
+		"int array":                   intArray{},
+		"pointer int slice":           ptrInts{},
+		"byte scalar":                 byteScalar{},
+		"unregistered struct":         unregistered{},
+		"sequence of unregistered":    unregSeq{S: text},
+		"top-level unregistered seq":  text,
+		"anonymous struct":            struct{ C int32 }{},
+		"sequence of anonymous":       anonSeq{},
+		"linked list of numbers":      list,
+		"pointer to unregistered":     &unregistered{},
+		"unregistered holding shapes": struct{ S []charCode }{},
+	} {
+		s, err := JSON(v)
+		if err == nil || strings.Contains(s.String(), "zqcanary7x") || strings.Contains(s.String(), "116") {
+			t.Errorf("%s: JSON = %q, %v; want refused", name, s.String(), err)
+		}
+	}
+	// What evidence holds still encodes, a registered shape's sequence of
+	// registered shapes included.
+	if _, err := JSON(evidence{}); err != nil {
 		t.Errorf("report values refused: %v", err)
+	}
+	if _, err := JSON(charCodes{S: []charCode{{1}}}); err != nil {
+		t.Errorf("a registered shape refused: %v", err)
+	}
+	if got := JSONShapes(); !slices.Contains(got, "report.evidence") {
+		t.Errorf("JSONShapes = %v", got)
 	}
 }
