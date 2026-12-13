@@ -522,3 +522,65 @@ func TestRegistrationSchema_NamespaceRestoreUsesTheSchema(t *testing.T) {
 		}
 	}
 }
+
+// withCardPath is workerSpec(ip) with its model card file at path.
+func withCardPath(ip, path string) map[string]any {
+	spec := workerSpec(ip)
+	for _, mc := range spec["data"].(map[string]any)["model_cards"].(map[string]any) {
+		mc.(map[string]any)["card_json"].(map[string]any)["extra_files"] = []any{map[string]any{"path": path}}
+	}
+	return spec
+}
+
+// cardPath is the model card file location of a moved registration.
+func cardPath(t *testing.T, m map[string]any) string {
+	t.Helper()
+	for _, mc := range m["data"].(map[string]any)["model_cards"].(map[string]any) {
+		return mc.(map[string]any)["card_json"].(map[string]any)["extra_files"].([]any)[0].(map[string]any)["path"].(string)
+	}
+	t.Fatal("no model card")
+	return ""
+}
+
+// A model card file's location (CheckedFile path, Either<PathBuf, Url>)
+// is one of three shapes Dynamo writes (lib/llm/src/local_model.rs:
+// 705-760): the worker's self-hosted http URL, which moves like an addr;
+// the file's path on the worker's disk, or an hf:// URL when the model is
+// not on disk, which are copied as they are. Capture records each, and a
+// restore in the namespace and into another publishes it. Any other shape
+// refuses.
+func TestRegistrationSchema_AModelFileLocationIsAnAddrOrData(t *testing.T) {
+	from := podIdentity{IPs: []string{"10.0.0.1"}, Hostname: "w-old", Namespace: "a"}
+	for _, c := range []struct{ path, want string }{
+		{"/models/Qwen3-0.6B/config.json", "/models/Qwen3-0.6B/config.json"},
+		{"hf://Qwen/Qwen3-0.6B/config.json", "hf://Qwen/Qwen3-0.6B/config.json"},
+		{"http://10.0.0.1:9090/v1/metadata/qwen/config.json", "http://10.0.0.9:9090/v1/metadata/qwen/config.json"},
+		{"https://10.0.0.1:9090/v1/metadata/qwen/config.json", "https://10.0.0.9:9090/v1/metadata/qwen/config.json"},
+	} {
+		spec := withCardPath("10.0.0.1", c.path)
+		regs, err := registrationsIn(kubeRank("a", "w-old", "u-old", "10.0.0.1", "kubernetes"), []unstructured.Unstructured{*workerCR("a", "w-old", "w-old", "u-old", true, spec)})
+		if err != nil || regs.Unrestorable != "" {
+			t.Errorf("capture of %q: err %v, unrestorable %q; want recorded restorable", c.path, err, regs.Unrestorable)
+			continue
+		}
+		for _, ns := range []string{"a", "b"} {
+			to := podIdentity{IPs: []string{"10.0.0.9"}, Hostname: "w-new", Namespace: ns}
+			moved, err := moveRegistration(regs.Objects[0].Spec, from, to)
+			if err != nil {
+				t.Errorf("restore of %q into %s: %v", c.path, ns, err)
+				continue
+			}
+			if got := cardPath(t, moved); got != c.want {
+				t.Errorf("restore of %q into %s: path %q, want %q", c.path, ns, got, c.want)
+			}
+		}
+	}
+	for _, path := range []string{"models/config.json", "file:///models/config.json", "s3://bucket/config.json", "ngc://org/team/model:1/config.json", "http://gateway:9090/x", ""} {
+		raw, _ := json.Marshal(withCardPath("10.0.0.1", path))
+		for _, ns := range []string{"a", "b"} {
+			if _, err := moveRegistration(raw, from, podIdentity{IPs: []string{"10.0.0.9"}, Hostname: "w-new", Namespace: ns}); err == nil {
+				t.Errorf("file location %q into %s: restored; want refused", path, ns)
+			}
+		}
+	}
+}

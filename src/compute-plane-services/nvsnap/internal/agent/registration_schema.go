@@ -15,6 +15,8 @@ package agent
 //     [scheme://]host:port[/path]; the host must be one of the captured
 //     pod's own addresses or names (podIdentity), and is rewritten to the
 //     restored pod's. Anything else refuses the restore.
+//   - file: a model card file's location: an http(s) URL is an addr; an
+//     absolute filesystem path or an hf:// URL is copied as data.
 //   - host: an addr that may also be a bare host, an address or a DNS
 //     name with no port (the bootstrap host a decode worker reaches an
 //     SGLang prefill worker at); the same host rule.
@@ -65,6 +67,10 @@ const (
 	// leafHost is an addr whose value may be the host alone, without a
 	// port (an SGLang prefill worker's bootstrap host).
 	leafHost
+	// leafFile is a model card file's location (a CheckedFile's path):
+	// an http(s) URL is an addr; an absolute filesystem path or an hf://
+	// URL is data; anything else refuses.
+	leafFile
 )
 
 // errRegistrationSchemaUnknown refuses a restore whose registration has a
@@ -78,10 +84,10 @@ var errRegistrationSchemaUnknown = errors.New("REGISTRATION_SCHEMA_UNKNOWN")
 var registrationMaps = map[string]bool{"endpoints": true, "model_cards": true, "event_channels": true, "event_sources": true}
 
 // checkedFile lists the leaves of a CheckedFile at prefix (dynamo
-// lib/llm/src/common/checked_file.rs:19): path, a URL a frontend fetches
-// the file from, on the worker's system port, is an addr.
+// lib/llm/src/common/checked_file.rs:19): path, Either<PathBuf, Url>
+// (checked_file.rs:20, written at :167-169), is a leafFile.
 func checkedFile(prefix string) map[string]leafKind {
-	return map[string]leafKind{prefix + "/path": leafAddr, prefix + "/checksum": leafData, prefix + "/size": leafData}
+	return map[string]leafKind{prefix + "/path": leafFile, prefix + "/checksum": leafData, prefix + "/size": leafData}
 }
 
 // instanceLeaves lists the leaves of a component::Instance at prefix
@@ -294,6 +300,16 @@ func moveLeaves(v any, path []string, from, to podIdentity) (any, error) {
 			return nil, fmt.Errorf("%s: %w", at, err)
 		}
 		return moved, nil
+	case leafFile:
+		f, isString := v.(string)
+		if !isString {
+			return nil, fmt.Errorf("%s: a file location that is not a string", at)
+		}
+		moved, err := moveFile(f, from, to)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", at, err)
+		}
+		return moved, nil
 	case leafDynns:
 		if s, isString := v.(string); isString {
 			if err := checkDynns(s, at, from, to); err != nil {
@@ -362,6 +378,25 @@ func moveAddr(s string, from, to podIdentity) (string, error) {
 		return "", fmt.Errorf("address %q: %w", s, err)
 	}
 	return scheme + net.JoinHostPort(moved, port) + path, nil
+}
+
+// moveFile returns f, a model card file's location, as the restored
+// pod's. A worker that hosts its model files serves them at
+// http://<its address>:<system port>/v1/metadata/... (dynamo
+// lib/llm/src/local_model.rs:745-760, move_to_self_host): an http(s) URL
+// is an addr. Without self-hosting it publishes the file's path on its
+// disk, or hf://<repo>/<file> when the model is not on its disk
+// (local_model.rs:705-727): neither is an address of the pod, and Dynamo
+// reads them locally or from the hub, so they are copied. Any other shape
+// refuses.
+func moveFile(f string, from, to podIdentity) (string, error) {
+	switch {
+	case strings.HasPrefix(f, "http://") || strings.HasPrefix(f, "https://"):
+		return moveAddr(f, from, to)
+	case strings.HasPrefix(f, "hf://"), strings.HasPrefix(f, "/"):
+		return f, nil
+	}
+	return "", fmt.Errorf("file location %q: neither an http(s) URL, an hf:// URL nor an absolute path", f)
 }
 
 // moveOwnHost returns host, one of from's addresses or names, as to's: an
