@@ -548,8 +548,8 @@ func TestCaptureFallbackRankNeedsItsGeneration(t *testing.T) {
 	pods := t.TempDir()
 	defer func(w, s time.Duration, r string) { cachedirWarmup, cachedirSettle, cachedirPodsRoot = w, s, r }(cachedirWarmup, cachedirSettle, cachedirPodsRoot)
 	cachedirWarmup, cachedirSettle, cachedirPodsRoot = 0, 0, pods
-	defer func(g func(string) (string, error)) { captureGeneration = g }(captureGeneration)
-	captureGeneration = func(string) (string, error) { return "", errors.New("injected") }
+	defer func(g func(string) error) { beforeCachedirRecord = g }(beforeCachedirRecord)
+	beforeCachedirRecord = func(string) error { return errors.New("injected") }
 	pod := ready(enginePod(1))
 	pod.Annotations[webhook.FallbackReasonAnnotation] = "failed"
 	pod.Spec.Volumes = []corev1.Volume{{Name: webhook.CacheDirVolumeName, VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}}}

@@ -142,14 +142,14 @@ func TestS3CaptureRecordsBeforeItMarks(t *testing.T) {
 	key := fnKey(t, a)
 	id := webhook.FallbackCaptureID(key, 1)
 	// The generation is read right before the record.
-	defer func(g func(string) (string, error)) { captureGeneration = g }(captureGeneration)
+	defer func(g func(string) error) { beforeCachedirRecord = g }(beforeCachedirRecord)
 	reached := false
-	captureGeneration = func(dir string) (string, error) {
+	beforeCachedirRecord = func(string) error {
 		reached = true
 		if got := markedGen(t, a, id); got != "" {
 			t.Errorf("marked %q before its generation was recorded", got)
 		}
-		return cachedirGeneration(dir)
+		return nil
 	}
 	if retry, err := c.captureFallbackRank(context.Background(), pod); err != nil || retry {
 		t.Fatalf("capture: %v retry %v", err, retry)
@@ -180,11 +180,11 @@ func TestS3TakeoverBetweenWriteAndRecordIsNeverMarked(t *testing.T) {
 	key := fnKey(t, a)
 	id := webhook.FallbackCaptureID(key, 1)
 	var written string
-	// The generation is read once the capture is written, right before
-	// the record: the rank is taken over there.
-	defer func(g func(string) (string, error)) { captureGeneration = g }(captureGeneration)
-	captureGeneration = func(dir string) (string, error) {
-		written, _ = cachedirGeneration(dir)
+	// Once the capture is written, right before the record, the rank is
+	// taken over.
+	defer func(g func(string) error) { beforeCachedirRecord = g }(beforeCachedirRecord)
+	beforeCachedirRecord = func(string) error {
+		written, _ = cachedirGeneration(filepath.Join(a.config.CheckpointDir, id))
 		cms := a.kubeClient.CoreV1().ConfigMaps(a.criuFailedNamespace())
 		rec, err := cms.Get(context.Background(), cachedirRecordName(key), metav1.GetOptions{})
 		if err != nil {
@@ -194,7 +194,7 @@ func TestS3TakeoverBetweenWriteAndRecordIsNeverMarked(t *testing.T) {
 		if _, err := cms.Update(context.Background(), rec, metav1.UpdateOptions{}); err != nil {
 			t.Fatal(err)
 		}
-		return written, nil
+		return nil
 	}
 	if retry, err := c.captureFallbackRank(context.Background(), pod); err != nil || retry {
 		t.Fatalf("capture: %v retry %v", err, retry)
@@ -291,5 +291,64 @@ func TestS3WithdrawalKeepsAMarkerWrittenSinceTheRead(t *testing.T) {
 	}
 	if got := markedGen(t, x, id); got != genB {
 		t.Errorf("the marker of B, written after the read, is %q; want %q", got, genB)
+	}
+}
+
+// The review of 699fba7f4 (P2): a fetch on the capturer's node, past its
+// record re-read (the released generation G0, still recorded complete),
+// installs its staged G0 between the writer's write and its record. The
+// writer records and marks only the generation it wrote, carried from its
+// write: the directory now holds G0, so it marks nothing, and the rank
+// recorded with what it wrote is released for a recapture. G0 is never
+// recorded, and a pod admitted now is not seeded from it.
+func TestS3WriterRecordsOnlyTheGenerationItWrote(t *testing.T) {
+	helper := seedHelper(t)
+	a, _ := fallbackAgent(t)
+	c := &criuAutoRestorer{a: a}
+	pod := fallbackCapturePod(t)
+	servePod(t, a, pod)
+	key := fnKey(t, a)
+	id := webhook.FallbackCaptureID(key, 1)
+	// G0: the generation the fetch downloaded (staged), from another node.
+	y := newTestAgent(t, t.TempDir())
+	if _, err := y.captureCachedir(genTree(t, "code0", "kernel0"), "/opt/nvsnap", id, nil); err != nil {
+		t.Fatal(err)
+	}
+	staged := filepath.Join(y.config.CheckpointDir, id)
+	g0, err := cachedirGeneration(staged)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var written string
+	defer func(g func(string) error) { beforeCachedirRecord = g }(beforeCachedirRecord)
+	beforeCachedirRecord = func(string) error {
+		written, _ = cachedirGeneration(filepath.Join(a.config.CheckpointDir, id))
+		// The fetch, past its record re-read (G0), takes the lock now.
+		if err := a.installStagedCachedir(id, staged, g0); err != nil {
+			t.Fatalf("install: %v", err)
+		}
+		return nil
+	}
+	_, _ = c.captureFallbackRank(context.Background(), pod)
+	if written == "" || written == g0 {
+		t.Fatalf("the writer wrote %q (G0 %q)", written, g0)
+	}
+	rec := getRecord(t, a, cachedirRecordName(key))
+	if rec["gen.1"] == g0 {
+		t.Errorf("the writer recorded G0 %.12s, not the generation it wrote %.12s", g0, written)
+	}
+	if rec["rank.1"] == cachedirComplete {
+		t.Errorf("the rank stays complete (gen %.12s) though its capture is not on the node: %v", rec["gen.1"], rec)
+	}
+	if got := markedGen(t, a, id); got == written {
+		t.Errorf("marked the generation it wrote, %.12s, which the directory no longer holds", got)
+	}
+	if fb, ok := a.criuFallbackFor(context.Background(), "fn", "cache://cfg", 1, ""); ok && fb.Generation != "" {
+		t.Errorf("a pod admitted now is given generation %.12s (wrote %.12s, G0 %.12s)", fb.Generation, written, g0)
+	}
+	// A pod admitted while the record named G0 is seeded G0, its own; one
+	// given what the writer wrote gets nothing: it is not on the node.
+	if got := seedOutcome(t, helper, a, id, written); got != "" {
+		t.Errorf("a pod given the written generation %.12s reads %q", written, got)
 	}
 }

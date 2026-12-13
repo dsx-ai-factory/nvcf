@@ -218,7 +218,11 @@ The generation the record names, read at admission, is the only gate of a seed. 
 (`--generation`); with no generation recorded, or a record it cannot read, the pod gets no seed and starts cold. The
 ready marker holds the generation it marks, and the helper seeds only when the marker and the manifest's digest are
 both that generation; a marker alone never decides. The capturer records the generation before it marks the capture
-ready, and a capture whose rank was taken over meanwhile is never marked and leaves the node.
+ready, and a capture whose rank was taken over meanwhile is never marked and leaves the node. What it records and marks
+is the generation it wrote, carried from its write, never read back from the directory: a fetch may install another
+there between the write and the record, and then the capturer marks nothing and its rank is released for a recapture.
+Every marker the agent writes is of a generation carried from the act that put it there (the write, or the install of
+a fetch checked against the record), and a directory that holds another is not marked.
 
 Restore, for a rank whose capture is complete:
 
@@ -356,9 +360,9 @@ Done (unit tested): 2.1, 2.3, 2.5. Done (unit tested, not yet on a cluster): 2.2
   `internal/siteguard`). A capture whose compile cache is a link is refused (`s2_repro_test.go`).
 - Generation: a fetch brings only the recorded generation, and a peer lists only the one asked for
   (`internal/agent/s3_repro_test.go`). The seed's gate is the generation of admission: a superseded marker during a
-  recapture, a takeover between the capture's write and its record, and an API timeout at admission each end with the
-  pod cold or seeded from its admitted generation only, checked on disk and through the real helper
-  (`internal/agent/s3_gate_test.go`).
+  recapture, a takeover between the capture's write and its record, a fetch installed between them, and an API
+  timeout at admission each end with the pod cold or seeded from its admitted generation only, checked on disk and
+  through the real helper (`internal/agent/s3_gate_test.go`).
 
 - Unit: one attempt per bundle version; a preflight refusal, legacy records included, falls back only in its
   namespace, is retried by another namespace and not by its own, and spends no attempt

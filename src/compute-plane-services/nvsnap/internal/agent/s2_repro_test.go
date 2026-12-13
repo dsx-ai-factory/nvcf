@@ -62,10 +62,10 @@ func TestS2bRefusedCaptureIsNeverRecorded(t *testing.T) {
 	if err := os.Symlink(".triton/cache", ti); err != nil {
 		t.Fatal(err)
 	}
-	defer func(g func(string) (string, error)) { captureGeneration = g }(captureGeneration)
-	captureGeneration = func(string) (string, error) {
+	defer func(g func(string) error) { beforeCachedirRecord = g }(beforeCachedirRecord)
+	beforeCachedirRecord = func(string) error {
 		t.Error("a capture the seed refuses reached its record")
-		return "", context.Canceled
+		return context.Canceled
 	}
 	_, _ = c.captureFallbackRank(context.Background(), pod)
 	key := fnKey(t, a)

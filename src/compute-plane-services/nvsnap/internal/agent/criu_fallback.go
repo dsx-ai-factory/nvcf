@@ -16,6 +16,8 @@ package agent
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -763,6 +765,11 @@ type cachedirManifest struct {
 	Bytes    int64             `json:"bytes"`
 	Node     string            `json:"node,omitempty"`
 	At       time.Time         `json:"capturedAt"`
+	// Gen is the generation of the manifest this writer wrote (the
+	// digest of the bytes it wrote, cachedirGeneration), carried from the
+	// write: never read back from the directory, which an installer may
+	// have replaced since. Not in the file.
+	Gen string `json:"-"`
 }
 
 type cachedirFile struct {
@@ -1047,13 +1054,15 @@ func (c *criuAutoRestorer) captureFallbackRank(ctx context.Context, pod *corev1.
 		release("")
 		return errors.Is(err, errCachedirChanged) || errors.Is(err, errCachedirRetry), err
 	}
-	// The rank is recorded complete only with its generation: a release
-	// judged on another generation must never match it.
-	gen, err := captureGeneration(filepath.Join(c.a.config.CheckpointDir, id))
-	if err != nil {
-		c.a.dropUnmarkedCachedir(id, "")
+	// The rank is recorded complete only with the generation this writer
+	// wrote, carried from its write (man.Gen): the directory may hold
+	// another by now (a fetch installed between the write and here), and
+	// a release judged on another generation must never match it.
+	gen := man.Gen
+	if err := beforeCachedirRecord(id); err != nil || gen == "" {
+		c.a.dropUnmarkedCachedir(id, gen)
 		release("claim")
-		return true, fmt.Errorf("read the capture's generation: %w", err)
+		return true, fmt.Errorf("the capture's generation is not known (%q): %w", gen, err)
 	}
 	ended, err := c.endCachedirRank(context.WithoutCancel(ctx), key, ordinal, man.Bytes, gen, true)
 	if err != nil || !ended {
@@ -1085,20 +1094,19 @@ func (c *criuAutoRestorer) captureFallbackRank(ctx context.Context, pod *corev1.
 	return false, nil
 }
 
-// publishCachedirOf marks capture id ready on this node if its directory
-// still holds generation gen, the one its rank record names, under the
-// capture's directory lock.
+// publishCachedirOf marks capture id ready on this node with generation
+// gen, the one its writer wrote and its rank record names, under the
+// capture's directory lock; a directory holding anything else is refused
+// (publishCachedirLocked).
 func (a *Agent) publishCachedirOf(id, gen string) error {
 	defer lockCachedirDir(id)()
-	if held, err := cachedirGeneration(filepath.Join(a.config.CheckpointDir, id)); err != nil || held != gen {
-		return fmt.Errorf("the capture's directory no longer holds generation %s (%q, %v)", gen, held, err)
-	}
-	return a.publishCachedirLocked(id)
+	return a.publishCachedirLocked(id, gen)
 }
 
 // dropUnmarkedCachedir removes what this node's writer put in capture id's
-// directory, under its lock, if it is still generation gen ("" for any):
-// a capture its rank never recorded.
+// directory, under its lock, if it is still generation gen, the one the
+// writer wrote ("" for any: a write that left no manifest): a capture its
+// rank never recorded.
 func (a *Agent) dropUnmarkedCachedir(id, gen string) {
 	defer lockCachedirDir(id)()
 	dir := filepath.Join(a.config.CheckpointDir, id)
@@ -1111,10 +1119,9 @@ func (a *Agent) dropUnmarkedCachedir(id, gen string) {
 	dropCachedirContent(dir)
 }
 
-// captureGeneration is the generation a finished capture is recorded
-// with (cachedirGeneration), read between its write and its record; a
-// test makes it fail, or takes the rank over there.
-var captureGeneration = cachedirGeneration
+// beforeCachedirRecord runs between a capture's write and its record; a
+// test makes it fail, takes the rank over, or installs a fetch there.
+var beforeCachedirRecord = func(string) error { return nil }
 
 // treeSignature summarizes a tree for the settle check: its entries,
 // bytes and latest modification or status change.
@@ -1282,7 +1289,12 @@ func (a *Agent) copyCachedirCapture(src, at, id string, safe func() error) (cach
 	if err := os.WriteFile(tmp, b, 0o644); err != nil {
 		return cachedirManifest{}, err
 	}
-	return man, os.Rename(tmp, filepath.Join(dir, cachedirManifestFile))
+	if err := os.Rename(tmp, filepath.Join(dir, cachedirManifestFile)); err != nil {
+		return cachedirManifest{}, err
+	}
+	sum := sha256.Sum256(b)
+	man.Gen = hex.EncodeToString(sum[:])
+	return man, nil
 }
 
 // entryState is what treeState records of one entry: any change to it
@@ -1687,10 +1699,16 @@ func (a *Agent) withdrawCachedirReady(id string) error {
 }
 
 // markCachedirReady tells the pods seeded from capture id on this node
-// that it is whole, once it is checked to be (publishCachedirLocked).
+// that the generation its directory holds is whole, once it is checked to
+// be (publishCachedirLocked). Tests only: the agent marks the generation
+// it wrote or installed, never one read back.
 func (a *Agent) markCachedirReady(id string) error {
 	defer lockCachedirDir(id)()
-	return a.publishCachedirLocked(id)
+	gen, err := cachedirGeneration(filepath.Join(a.config.CheckpointDir, id))
+	if err != nil {
+		return err
+	}
+	return a.publishCachedirLocked(id, gen)
 }
 
 // considerFallbackFetch brings the capture a pod is seeded from to this

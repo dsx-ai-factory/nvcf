@@ -144,23 +144,29 @@ func lockCachedirDir(id string) func() {
 // agent owns now; the sweep leaves them.
 var cachedirStagingOwned sync.Map // path -> struct{}
 
-// publishCachedirLocked marks capture id ready on this node, once its
-// directory holds every file its manifest lists, at its size
-// (completeCachedirCapture). A directory that does not loses its marker.
-// The caller holds lockCachedirDir(id).
-func (a *Agent) publishCachedirLocked(id string) error {
-	if err := completeCachedirCapture(filepath.Join(a.config.CheckpointDir, id)); err != nil {
-		if werr := a.withdrawCachedirReady(id); werr != nil {
-			return errors.Join(fmt.Errorf("capture %s is not whole: %w", id, err), werr)
-		}
-		return fmt.Errorf("capture %s is not whole; not marking it ready: %w", id, err)
-	}
-	gen, err := cachedirGeneration(filepath.Join(a.config.CheckpointDir, id))
+// publishCachedirLocked marks generation gen of capture id ready on this
+// node, once its directory holds every file its manifest lists, at its
+// size (completeCachedirCapture). gen is the generation the caller wrote
+// or installed and checked, carried from that act: a directory that holds
+// another (an installer replaced it since) is refused and its marker left
+// as it is, and a directory that is not whole loses its marker. The
+// caller holds lockCachedirDir(id).
+func (a *Agent) publishCachedirLocked(id, gen string) error {
+	held, err := cachedirGeneration(filepath.Join(a.config.CheckpointDir, id))
 	if err != nil {
 		if werr := a.withdrawCachedirReady(id); werr != nil {
 			return errors.Join(err, werr)
 		}
 		return fmt.Errorf("capture %s has no generation; not marking it ready: %w", id, err)
+	}
+	if held != gen {
+		return fmt.Errorf("capture %s holds generation %s, not %s; not marking it ready", id, held, gen)
+	}
+	if err := completeCachedirCapture(filepath.Join(a.config.CheckpointDir, id)); err != nil {
+		if werr := a.withdrawCachedirReady(id); werr != nil {
+			return errors.Join(fmt.Errorf("capture %s is not whole: %w", id, err), werr)
+		}
+		return fmt.Errorf("capture %s is not whole; not marking it ready: %w", id, err)
 	}
 	dir := a.cachedirReadyDir(id)
 	marker := filepath.Join(dir, webhook.FallbackReadyFile)
@@ -217,7 +223,7 @@ func (a *Agent) captureCachedir(src, at, id string, safe func() error) (cachedir
 	if err != nil {
 		return man, err
 	}
-	if err := a.publishCachedirLocked(id); err != nil {
+	if err := a.publishCachedirLocked(id, man.Gen); err != nil {
 		dropCachedirContent(filepath.Join(a.config.CheckpointDir, id))
 		return cachedirManifest{}, err
 	}
@@ -273,7 +279,7 @@ func (a *Agent) publishHeldCachedir(id, want string) (done bool, err error) {
 	if gen, gerr := cachedirGeneration(dir); gerr != nil || gen != want {
 		return false, a.withdrawCachedirReady(id)
 	}
-	return true, a.publishCachedirLocked(id)
+	return true, a.publishCachedirLocked(id, want)
 }
 
 // withdrawCachedirMarkerOf withdraws capture id's ready marker if it
@@ -421,7 +427,7 @@ func (a *Agent) installStagedCachedir(id, staged, want string) error {
 	dir := filepath.Join(a.config.CheckpointDir, id)
 	if _, err := validCachedirCapture(dir); err == nil {
 		if gen, gerr := cachedirGeneration(dir); gerr == nil && gen == want {
-			return a.publishCachedirLocked(id)
+			return a.publishCachedirLocked(id, want)
 		}
 	}
 	if gen, err := cachedirGeneration(staged); err != nil || gen != want {
@@ -453,7 +459,7 @@ func (a *Agent) installStagedCachedir(id, staged, want string) error {
 		dropCachedirContent(dir)
 		return err
 	}
-	if err := a.publishCachedirLocked(id); err != nil {
+	if err := a.publishCachedirLocked(id, want); err != nil {
 		dropCachedirContent(dir)
 		return err
 	}
