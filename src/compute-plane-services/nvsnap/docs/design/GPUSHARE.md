@@ -150,7 +150,8 @@ nvsnap-result v1 {"verb":"suspend","outcome":"failed","source":"resumed","class"
   what it saw across its pids: `suspended` if any pid is CUDA
   CHECKPOINTED, or CUDA RUNNING but stopped (SIGSTOP, a holder's freeze)
   or held (a holder marker); else `locked` if any is LOCKED; else
-  `resumed`. Every other verb reports `resumed` (`ok_source` in
+  `resumed`. A marker it cannot look up (the state directory fails its
+  check) fails `state` as `unknown`/`state`. Every other verb reports `resumed` (`ok_source` in
   `nvsnap-gpu-suspend.c`).
 - A usage refusal touches nothing. Its `source` is where its verb finds
   the workload (`fail_source`): `suspended` for `resume`, `open`, `stop`,
@@ -168,27 +169,34 @@ nvsnap-result v1 {"verb":"suspend","outcome":"failed","source":"resumed","class"
   (the CUDA API cannot load, or the holder cannot be started) reports
   `unknown`: a pid can be CHECKPOINTED with no marker (after `full-save`)
   or stopped (after `stop`), and neither shows in `/proc`.
+- A holder publishes every pid's marker before it reports success; one it
+  cannot write rolls the suspend back under the run locks and removes the
+  markers: `failed`/`resumed`/`state`, or `unknown` if a marker cannot be
+  removed (`suspended`/`rollback` if the rollback fails).
 - A holder marker is removed only by its holder, after a completed resume
   or stop. A marker still there means neither completed, whether or not
   its holder is alive, so no run clears it. A `suspend` of a group in
   which any pid has one is refused as `suspended`/`already-suspended`. A
   `resume` whose holder is gone fails as `unknown`/`holder` and keeps the
-  marker. Either way the agent replaces the pod. A `resume` signals the
-  first pid's holder only, so every pid it names must carry a marker of
-  that holder (same holder pid and start time); otherwise it is refused
-  as `unknown`/`holder`.
+  marker; so does a `resume` that finds no marker, takes the run locks and
+  then finds one (its suspend published it meanwhile and died). Either way
+  the agent replaces the pod. A `resume` or `stop` signals the first pid's
+  holder only, so every pid it names must carry a marker of that holder
+  (same holder pid and start time), and it must name every pid that holder
+  froze, in any order; otherwise it is refused as `unknown`/`holder`.
 - The marker (`STATE_DIR/<pid>.holder`) records
-  `<holder pid> <holder start time> <pid's start time>`, start times
-  from `/proc/<pid>/stat`. Pid numbers are reused, and the state
+  `<holder pid> <holder start time> <pid's start time> <pids the holder froze>`,
+  start times from `/proc/<pid>/stat`. Pid numbers are reused, and the state
   directory (the container's `/tmp`) can outlive a container restart:
   - a marker whose pid's start time differs is an earlier process's.
-    Nothing of this process is suspended: the marker is removed and does
-    not count. One that cannot be removed still counts, as a marker that
+    Nothing of this process is suspended: the marker does not count. Only
+    a run that holds the pid's run lock (`suspend`, `resume` with no
+    holder) removes it, since no holder can publish one then; other runs
+    leave it. One that cannot be removed still counts, as a marker that
     cannot be read;
-  - a holder that resumes the pids but cannot remove a marker reports
-    `unknown`, and the tool fails as `unknown`/`holder` (the pids run,
-    but a marker still says they are suspended). A `stop` that cannot
-    remove one reports failure;
+  - a holder that resumes or stops the pids but cannot remove a marker
+    reports `unknown`, and the tool fails as `unknown`/`holder` (a marker
+    still says the pids are held, by a holder that is gone);
   - a holder whose start time differs (or that is gone) is never
     signalled: `resume` and `stop` fail as `unknown`/`holder`.
 - One run at a time per pid: `suspend`, a `resume` with no holder, and
@@ -208,9 +216,21 @@ nvsnap-result v1 {"verb":"suspend","outcome":"failed","source":"resumed","class"
 - `resume` and `stop` through a holder signal only the holder they
   checked: every pid's marker names it (pid and start time), and it is
   still the one `pids[0]`'s marker names when the signal goes, or the run
-  is refused as `unknown`/`holder`. Each request carries an id
-  (`sigqueue`), which the holder writes back with its result; a result
-  with another id (a late reply to an earlier request) is not taken.
+  is refused as `unknown`/`holder`. The signal goes through a pidfd
+  (`pidfd_open`, Linux 5.3, then `pidfd_send_signal`) opened after that
+  check, whose start time is checked again: a holder that exits is never
+  replaced by a process that reuses its pid number (`failed`/`unknown`/`holder`).
+  There is no fallback to signalling by pid number: without pidfds the run
+  is refused as `suspended`/`holder` and the holder keeps the pids.
+- Each request carries a random 64-bit id (the signal's value). The holder
+  answers in `STATE_DIR/req-<id>.reply`, `<ok|fail|unknown> <resume|stop> <id>`,
+  published whole (`rename`). The caller takes only a reply with its own
+  operation and id, and removes only its own reply file, so concurrent or
+  later requests on the same pids never read or delete each other's.
+- A pid that answered on its control socket earlier in the run and then
+  cannot be reached (any `connect` error) is a failure, never a pid with
+  no control socket: a quiesce's rollback that cannot reach it reports
+  `unknown`, since its launches may stay held.
 - Known gap: the holder waits for its resume or stop signal with no
   deadline. A holder whose agent never comes back keeps the pids frozen
   until the pod is deleted.
@@ -853,10 +873,11 @@ rollback.
   (a seccomp profile), the shim keeps its earlier behaviour: no fd is proven
   the same (as when `kcmp` failed before), NCCL's RDMA files are told by
   number, nothing is voided, and `void` says `fd-identity-unverified`. If `void` fails, the tool does not roll back (the
-  copies may be half voided) and reports a failed rollback. A failed
-  `release` or lock is voided the same way before its rollback (a pid that
-  cannot be frozen is asked unfrozen, which does only if its own release
-  failed), and the tool refuses to checkpoint a process that still has a
+  copies may be half voided) and reports a failed rollback. Every rollback
+  after a successful `release` (a failed lock, a memory refusal, a memory
+  vote's abort, a freeze that fails), and a failed `release`, is voided the
+  same way first (a pid that cannot be frozen is asked unfrozen, which does
+  only if its own release failed; otherwise the rollback fails), and the tool refuses to checkpoint a process that still has a
   keeper thread. Quiesced, before the memory guard, the vote and any
   `release`, the tool sends each pid an unfrozen `void 0`, which changes
   nothing with no release pending. Any answer but `ok not released` means

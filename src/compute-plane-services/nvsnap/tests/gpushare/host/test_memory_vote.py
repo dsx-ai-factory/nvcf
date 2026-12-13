@@ -343,6 +343,9 @@ class MemoryVote(unittest.TestCase):
             after = self.after_release(node)
             self.assertIn("load", after)
             self.assertIn("remap", after)
+            # CodeRabbit (#4189, T19): released, so "void" before the rollback.
+            self.assertIn("void", after)
+            self.assertLess(after.index("void"), after.index("load"), after)
             held.append(next(float(t) for t, c in cmds if c.startswith("resume hold")))
             opened.append(next(float(t) for t, c in cmds if c == "open"))
         # No rank opens before every node's ranks are held at their resume

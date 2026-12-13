@@ -149,6 +149,7 @@ SPDX-License-Identifier: Apache-2.0
 #include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
@@ -279,6 +280,9 @@ static int exit_code(void)
  * are listed under "suspend / resume". */
 #ifndef TOOL_HOOK
 #define TOOL_HOOK(name, pid) do {} while (0)
+#endif
+#ifndef TOOL_HOOK_PATH
+#define TOOL_HOOK_PATH(name, path) do {} while (0)
 #endif
 
 static void pids_unlock(void);
@@ -1099,10 +1103,25 @@ static void thaw_all(struct frozen *fz, int n)
 
 /* ── Shared GPU memory (libnvsnap_gpushare control socket) ─────────────── */
 
+/* Which of this run's pids (res_pids) have had a control socket: one
+ * that answered once and then has none cannot be taken for a pid that
+ * shares no GPU memory (its launches may still be held). Set from
+ * ctl_rep_ms, which runs on several threads: one byte per pid. */
+static unsigned char ctl_seen[4096];
+
+static unsigned char *ctl_seen_of(int pid)
+{
+    for (int i = 0; i < res_n; i++)
+        if (res_pids[i] == pid) return &ctl_seen[i];
+    return NULL;
+}
+
 /* Send cmd to pid's control thread; its reply goes to rep (if not NULL),
  * and is printed unless quiet. Returns 1 if pid has none (it shares no GPU
- * memory), 0 on "ok", -2 on "busy" (retry), -3 if its library predates
- * cmd, -4 if no reply came within ms (0: cmd's own limit), -1 on error. */
+ * memory: no socket, and none answered earlier in this run), 0 on "ok",
+ * -2 on "busy" (retry), -3 if its library predates cmd, -4 if no reply
+ * came within ms (0: cmd's own limit), -1 on error (one that cannot be
+ * reached, or whose socket is gone after it answered, too). */
 static int ctl_rep_ms(int pid, const char *cmd, char *out, size_t outlen, int quiet, int ms)
 {
     struct sockaddr_un a = { .sun_family = AF_UNIX };
@@ -1119,12 +1138,15 @@ static int ctl_rep_ms(int pid, const char *cmd, char *out, size_t outlen, int qu
     if (ms > 0) tv.tv_sec = ms / 1000, tv.tv_usec = ms % 1000 * 1000;
     setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    unsigned char *seen = ctl_seen_of(pid);
     if (connect(s, (struct sockaddr *)&a, len) != 0) {
         int e = errno;
         close(s);
-        if (e != EAGAIN) return 1;  /* no control socket */
-        printf("pid=%d %s: err control socket not accepting (%s)\n", pid, cmd, strerror(e));
-        return ms > 0 ? -4 : -1;
+        int gone = e == ECONNREFUSED || e == ENOENT;
+        if (gone && !(seen && __atomic_load_n(seen, __ATOMIC_RELAXED))) return 1;  /* no control socket */
+        printf("pid=%d %s: err control socket %s (%s)\n", pid, cmd,
+               gone ? "gone after it answered" : e == EAGAIN ? "not accepting" : "cannot be reached", strerror(e));
+        return e == EAGAIN && ms > 0 ? -4 : -1;
     }
     /* An abstract name can be bound by anyone in the network namespace:
      * talk only to pid itself (so this tool must run in its pid namespace). */
@@ -1136,6 +1158,7 @@ static int ctl_rep_ms(int pid, const char *cmd, char *out, size_t outlen, int qu
                pid, cmd, pid, pid, cl == sizeof(cr) ? cr.pid : -1);
         return -1;
     }
+    if (seen) __atomic_store_n(seen, 1, __ATOMIC_RELAXED);
     char rep[GPUSHARE_REPLY_MAX] = "err no reply (timeout)";
     int timed_out = 0;
     if (send(s, cmd, strlen(cmd) + 1, MSG_NOSIGNAL) < 0) {
@@ -1450,14 +1473,18 @@ static int fabric_exchange(const int *pids, int n, char *remap, size_t len)
 
 /* ── suspend / resume ─────────────────────────────────────────────────── */
 
-/* TOOL_HOOK (defined before finish_result): "locked" in suspend between
- * the run lock and the markers' second check; "checked" and "send" in
- * signal_holder, after the caller checked the group and after the old
- * result is gone, before the signal; "reported" in the holder, after it
- * wrote its stop or resume result; "unlink" in the holder, before it
- * removes the markers after a stop or resume; "stale" before an earlier
- * process's marker is removed; "result" in finish_result, after the run
- * lock is released and before the result line. */
+/* TOOL_HOOK (defined before finish_result): "locked" in suspend and in a
+ * resume with no holder, between the run lock and the markers' check
+ * under it; "checked" and "send" in signal_holder, after the caller
+ * checked the group, and before the signal; "sent" after it, before the
+ * reply is read; "mismatch" when the reply read is not this request's;
+ * "marker" in the holder before each marker is written; "publish" before
+ * it publishes a reply; "reported" after it published its last stop or
+ * resume reply; "unlink" before it removes the markers after a stop or
+ * resume; "stale" before an earlier process's marker is removed;
+ * "result" in finish_result, after the run lock is released and before
+ * the result line. TOOL_HOOK_PATH("send", reply): the request's reply
+ * file, before the signal. */
 
 #ifndef STATE_DIR /* tests build with their own */
 #define STATE_DIR "/tmp/nvsnap-gpu-suspend"
@@ -1506,12 +1533,6 @@ static FILE *state_fopen(const char *name)
     return fp;
 }
 
-static int state_exists(const char *name)
-{
-    int d = state_dir();
-    return d >= 0 && faccessat(d, name, F_OK, AT_SYMLINK_NOFOLLOW) == 0;
-}
-
 /* 0 if name is gone from STATE_DIR (also: it was not there), -1 if it
  * may still be there (printed). */
 static int state_unlink(const char *name)
@@ -1551,29 +1572,46 @@ static int pid_frozen(int pid)
     return p[2] == 'T' || p[2] == 't';
 }
 
-/* pid's holder marker, "<holder pid> <holder start> <pid's start>":
- * 1 if there is one for this process, with *holder and *hstart (0 if the
+/* pid's holder marker, "<holder pid> <holder start> <pid's start>
+ * <members>" (members: how many pids its holder froze): 1 if there is one
+ * for this process, with *holder, *hstart and *members (all 0 if the
  * marker cannot be read: it still counts); 0 if none, or one an earlier
  * process with the same pid number left (its start time differs: a
- * restarted container's /tmp), which is removed: nothing of this process
- * is suspended. If it cannot be removed it stays, and counts as a marker
- * that cannot be read (1). A start time that was not known (0) proves nothing. */
-static int marker_get(int pid, int *holder, unsigned long long *hstart)
+ * restarted container's /tmp): nothing of this process is suspended.
+ * Such a marker is removed only by a run that holds pid's run lock
+ * (locked): no holder publishes a marker then, so the path still names the
+ * file read; without the lock it is left as it is. If it cannot be
+ * removed it stays, and counts as a marker that cannot be read (1). A
+ * start time that was not known (0) proves nothing. -1 if whether there is
+ * one cannot be told (the state directory fails its check; printed). */
+static int marker_get(int pid, int *holder, unsigned long long *hstart, int *members, int locked)
 {
     char path[256];
     state_path(path, sizeof(path), pid, "holder");
     *holder = 0;
     *hstart = 0;
-    if (!state_exists(path)) return 0;
+    *members = 0;
+    int d = state_dir();
+    if (d < 0) return -1;
+    if (faccessat(d, path, F_OK, AT_SYMLINK_NOFOLLOW) != 0) {
+        if (errno == ENOENT) return 0;
+        fprintf(stderr, "pid=%d: " STATE_DIR "/%s: %s: whether it is held cannot be told\n", pid, path,
+                strerror(errno));
+        return -1;
+    }
     FILE *fp = state_fopen(path);
     unsigned long long tstart = 0, now = 0;
-    int h = 0, got = fp ? fscanf(fp, "%d %llu %llu", &h, hstart, &tstart) : 0;
+    int h = 0, m = 0, got = fp ? fscanf(fp, "%d %llu %llu %d", &h, hstart, &tstart, &m) : 0;
     if (fp) fclose(fp);
-    if (got != 3) {
+    if (got != 4 || m < 1) {
         *hstart = 0;
         return 1;
     }
     if (tstart && pid_start(pid, &now) == 0 && now != tstart) {
+        if (!locked) {
+            *hstart = 0;
+            return 0;
+        }
         TOOL_HOOK("stale", pid);
         int gone = state_unlink(path) == 0;
         fprintf(stderr, "pid=%d: the holder marker is an earlier process's (start %llu, now %llu): %s\n", pid, tstart,
@@ -1583,6 +1621,7 @@ static int marker_get(int pid, int *holder, unsigned long long *hstart)
         return 1;
     }
     *holder = h;
+    *members = m;
     return 1;
 }
 
@@ -1638,12 +1677,18 @@ static void pids_unlock(void)
     n_lock_fds = 0;
 }
 
-static void write_file(const char *name, const char *text)
+/* 0 once text is name's whole content, -1 otherwise (errno set). */
+static int write_file(const char *name, const char *text)
 {
     int fd = state_open(name, O_WRONLY | O_CREAT | O_TRUNC);
-    if (fd < 0) return;
-    ssize_t __attribute__((unused)) w = write(fd, text, strlen(text));
-    close(fd);
+    if (fd < 0) return -1;
+    size_t len = strlen(text);
+    ssize_t w = write(fd, text, len);
+    int e = w < 0 ? errno : EIO;
+    if (close(fd) != 0 && w == (ssize_t)len) return -1;
+    if (w == (ssize_t)len) return 0;
+    errno = e;
+    return -1;
 }
 
 /* Wait until every thread of pid is in stopped state ('T'). */
@@ -1843,6 +1888,18 @@ static int void_all(const int *pids, int n)
 #define VOID_FAILED "suspend failed and so did the rollback: \"void\" failed (above), so the app's copies of " \
                     "its exported fds may be half voided; not rolled back, the workload stays released (and " \
                     "locked, if it was) (replace it)\n"
+
+/* Before any rollback after a successful "release" (shared): void_all,
+ * as after a failed release or lock. -1 (printed, result set: a failed
+ * rollback) if it neither voided every pid nor confirmed that a pid it
+ * could not freeze released nothing: the rollback must not run. */
+static int void_before_undo(const int *pids, int n, int shared)
+{
+    if (!shared || void_all(pids, n) == 0) return 0;
+    fprintf(stderr, VOID_FAILED);
+    set_result("failed", "unknown", "rollback");
+    return -1;
+}
 
 /* Holder: runs in the background, owns the ptrace freeze. */
 /* A suspend failed: undo the driver lock or checkpoint (locked), then
@@ -2546,11 +2603,65 @@ static int mvote_refuse(int attempt)
     return r;
 }
 
+/* Every pid's marker (marker_get): 0, or -1 (printed) if one was not
+ * written whole. */
+static int publish_markers(const int *pids, int n)
+{
+    char path[256], buf[96];
+    unsigned long long me = 0, ts = 0;
+    if (pid_start(getpid(), &me) < 0) me = 0;
+    for (int i = 0; i < n; i++) {
+        if (pid_start(pids[i], &ts) < 0) ts = 0;
+        snprintf(buf, sizeof(buf), "%d %llu %llu %d\n", (int)getpid(), me, ts, n);
+        state_path(path, sizeof(path), pids[i], "holder");
+        TOOL_HOOK("marker", pids[i]);
+        if (write_file(path, buf) < 0) {
+            fprintf(stderr, "pid=%d: cannot publish the holder marker " STATE_DIR "/%s: %s: rolling back\n", pids[i],
+                    path, strerror(errno));
+            return -1;
+        }
+    }
+    return 0;
+}
+
+/* A request's reply (signal_holder): STATE_DIR/req-<id>.reply, named by
+ * the request's id alone, so that no other request reads or removes it
+ * (whatever pid it names first). */
+static void reply_name(char *buf, size_t len, uintptr_t rid)
+{
+    snprintf(buf, len, "req-%016llx.reply", (unsigned long long)rid);
+}
+
+/* "<word> <op> <id>", published whole (rename): the caller of request rid
+ * reads it and removes it. No id (a plain kill): no caller to answer. */
+static void publish_reply(uintptr_t rid, const char *op, const char *word, int pid0)
+{
+    char name[64], tmp[72], line[96];
+    (void)pid0;  /* the test hook's */
+    if (!rid) return;
+    reply_name(name, sizeof(name), rid);
+    snprintf(tmp, sizeof(tmp), "%s.tmp", name);
+    snprintf(line, sizeof(line), "%s %s %016llx\n", word, op, (unsigned long long)rid);
+    TOOL_HOOK("publish", pid0);
+    int d = state_dir();
+    if (d < 0 || write_file(tmp, line) < 0 || renameat(d, tmp, d, name) != 0) {
+        fprintf(stderr, "cannot publish the reply to request %016llx (%s): %s; its caller times out\n",
+                (unsigned long long)rid, op, strerror(errno));
+        if (d >= 0) unlinkat(d, tmp, 0);
+    }
+}
+
 static int holder(const int *pids, int n, unsigned timeout_ms, int report_fd)
 {
     struct frozen *fz = calloc(n, sizeof(*fz));
-    char path[256], buf[80];
+    char path[256];
     int ok = 0;
+    sigset_t ctl_set;  /* resume (SIGUSR1/SIGTERM/SIGINT) and stop (SIGUSR2) */
+    sigemptyset(&ctl_set);
+    sigaddset(&ctl_set, SIGUSR1);
+    sigaddset(&ctl_set, SIGUSR2);
+    sigaddset(&ctl_set, SIGTERM);
+    sigaddset(&ctl_set, SIGINT);
 
     /* Not "resumed": without the API the pids' CUDA state cannot be read,
      * and a pid can be CHECKPOINTED with no marker (after full-save) or
@@ -2740,6 +2851,7 @@ static int holder(const int *pids, int n, unsigned timeout_ms, int report_fd)
             else if (v == 0) printf("refused: the memory vote was aborted: another node refused (its checkpoint would not "
                                     "fit in its host memory, or it had no verdict in time)\n");
             else printf("refused: no memory vote verdict by the deadline (%s)\n", mvote_why);
+            if (void_before_undo(pids, n, shared) < 0) goto out;
             if (memory_rollback(pids, n, shared, 1, "suspend refused") < 0) set_result("failed", "suspended", "rollback");
             else set_result("refused", "resumed", "memory");
             goto out;
@@ -2757,13 +2869,13 @@ static int holder(const int *pids, int n, unsigned timeout_ms, int report_fd)
             set_result("failed", "suspended", "rollback");
             goto out;
         }
-        undo(pids, n, 1, shared, "refused", "memory");
+        if (void_before_undo(pids, n, shared) == 0) undo(pids, n, 1, shared, "refused", "memory");
         goto out;
     }
     for (int i = 0; i < n; i++) {
         if (freeze_pid(pids[i], &fz[i], 1) < 0) {
             thaw_all(fz, n);
-            undo(pids, n, 1, shared, "failed", "freeze");
+            if (void_before_undo(pids, n, shared) == 0) undo(pids, n, 1, shared, "failed", "freeze");
             goto out;
         }
     }
@@ -2796,6 +2908,27 @@ static int holder(const int *pids, int n, unsigned timeout_ms, int report_fd)
         thaw_all(fz, n);
         goto out;
     }
+    /* The markers make this holder findable: the control signals wait for
+     * sigwait below from now on (see out). Every pid's marker must be
+     * there before success is reported: resume and stop find the holder,
+     * and its whole group, only through them. */
+    sigprocmask(SIG_BLOCK, &ctl_set, NULL);
+    if (publish_markers(pids, n) < 0) {
+        /* Rolled back as a failed checkpoint, still under the run locks,
+         * then the markers go: "resumed" only if both worked. */
+        undo(pids, n, 1, shared, "failed", "state");
+        thaw_all(fz, n);
+        int left = 0;
+        for (int i = 0; i < n; i++) {
+            state_path(path, sizeof(path), pids[i], "holder");
+            left += state_unlink(path) != 0;
+        }
+        if (left && !strcmp(res_source, "resumed")) {
+            fprintf(stderr, "rolled back, but %d holder marker(s) could not be removed: state unknown\n", left);
+            set_result("failed", "unknown", "state");
+        }
+        goto out;
+    }
     ok = 1;
     goto out;
 
@@ -2804,28 +2937,13 @@ quiesce_failed:
     set_result("failed", unresumed ? "unknown" : "resumed", "quiesce");
 
 out:;
-    /* Block the control signals before anyone can learn this holder exists:
-     * a resume or stop sent between the success report and the block would
-     * take its default action and kill the holder, losing the freeze while
-     * GPU state stays checkpointed. Blocked, they wait for sigwait below. */
-    sigset_t set;
-    sigemptyset(&set);
-    sigaddset(&set, SIGUSR1);
-    sigaddset(&set, SIGUSR2);
-    sigaddset(&set, SIGTERM);
-    sigaddset(&set, SIGINT);
-    sigprocmask(SIG_BLOCK, &set, NULL);
-
-    /* The marker names this holder and the pid by their start times as
-     * well (marker_get, signal_holder): pid numbers are reused. */
-    unsigned long long me = 0, ts = 0;
-    if (ok && pid_start(getpid(), &me) < 0) me = 0;
-    for (int i = 0; ok && i < n; i++) {
-        if (pid_start(pids[i], &ts) < 0) ts = 0;
-        snprintf(buf, sizeof(buf), "%d %llu %llu\n", (int)getpid(), me, ts);
-        state_path(path, sizeof(path), pids[i], "holder");
-        write_file(path, buf);
-    }
+    /* The control signals are blocked before anyone can learn this holder
+     * exists (its markers, published above): a resume or stop sent before
+     * the block would take its default action and kill the holder, losing
+     * the freeze while GPU state stays checkpointed. Blocked, they wait for
+     * sigwait below. The markers name this holder and the pid by their
+     * start times as well (marker_get, signal_holder): pid numbers are
+     * reused. */
     /* "1", or "0 <outcome> <source> <class>" for the parent's result line. */
     char report[96];
     int rl = ok ? snprintf(report, sizeof(report), "1")
@@ -2837,16 +2955,15 @@ out:;
 
     /* Hold the freeze until resume (SIGUSR1/SIGTERM/SIGINT) or stop (SIGUSR2). */
 
-    char result[256], line[48];
-    state_path(result, sizeof(result), pids[0], "result");
-    unsigned rid = 0;
+    uintptr_t rid = 0;
     for (;;) {
-        /* The request's id (sigqueue's value; 0 for a plain kill) goes back
-         * with its result: a caller takes no other request's result. */
+        /* The request's id (the signal's value; 0 for a plain kill) names
+         * its reply, which also says the operation: a caller takes no
+         * other request's reply. */
         siginfo_t si;
         int sig;
-        while ((sig = sigwaitinfo(&set, &si)) < 0 && errno == EINTR) {}
-        rid = sig > 0 && si.si_code == SI_QUEUE ? (unsigned)si.si_value.sival_int : 0;
+        while ((sig = sigwaitinfo(&ctl_set, &si)) < 0 && errno == EINTR) {}
+        rid = sig > 0 && si.si_code == SI_QUEUE ? (uintptr_t)si.si_value.sival_ptr : 0;
         if (sig == SIGUSR2) {
             /* SIGSTOP first: the traced threads stop again as soon as they
              * are detached, and the untraced restore thread stops now. */
@@ -2855,25 +2972,25 @@ out:;
             int ok_stop = 1;
             for (int i = 0; i < n; i++) ok_stop &= wait_all_stopped(pids[i]) == 0;
             printf("stop: all pids SIGSTOPped, holder exiting (%s)\n", ok_stop ? "ok" : "FAILED");
-            /* A marker that stays would make the pids look held: the
-             * state is not known, never "ok". */
+            /* A marker that stays would make the pids look held, and names
+             * this holder, which is gone: the state is not known, never
+             * "ok", and no retry can use it. */
+            int unlinked = 1;
             TOOL_HOOK("unlink", pids[0]);
             for (int i = 0; i < n; i++) {
                 state_path(path, sizeof(path), pids[i], "holder");
-                if (state_unlink(path)) ok_stop = 0;
+                if (state_unlink(path)) unlinked = 0;
             }
             pids_unlock();
-            snprintf(line, sizeof(line), "%s %u\n", ok_stop ? "ok" : "fail", rid);
-            write_file(result, line);
+            publish_reply(rid, "stop", !unlinked ? "unknown" : ok_stop ? "ok" : "fail", pids[0]);
             TOOL_HOOK("reported", pids[0]);
             free(fz);
-            return ok_stop ? 0 : 1;
+            return ok_stop && unlinked ? 0 : 1;
         }
         printf("resume requested (signal %d)\n", sig);
         if (full_restore(pids, n) == 0 && remap_all(pids, n) >= 0) break;
         /* Stay frozen (and locked): a thawed CHECKPOINTED process would crash. */
-        snprintf(line, sizeof(line), "fail %u\n", rid);
-        write_file(result, line);
+        publish_reply(rid, "resume", "fail", pids[0]);
     }
     thaw_all(fz, n);
     printf("thawed all pids\n");
@@ -2886,8 +3003,7 @@ out:;
         if (state_unlink(path)) unlinked = 0;
     }
     pids_unlock();
-    snprintf(line, sizeof(line), "%s %u\n", unlinked ? "ok" : "unknown", rid);
-    write_file(result, line);
+    publish_reply(rid, "resume", unlinked ? "ok" : "unknown", pids[0]);
     TOOL_HOOK("reported", pids[0]);
     free(fz);
     return unlinked ? 0 : 1;
@@ -2903,14 +3019,20 @@ static void cat_file(const char *name, long from)
     fclose(fp);
 }
 
-/* 1 if any pid has a holder marker (printed, result set). */
-static int any_marker(const int *pids, int n)
+/* 1 if any pid has a holder marker, or whether one has cannot be told
+ * (printed, result set). locked: this run holds the pids' run locks. */
+static int any_marker(const int *pids, int n, int locked)
 {
     for (int i = 0; i < n; i++) {
-        int h;
+        int h, m;
         unsigned long long hs;
         char path[256];
-        if (!marker_get(pids[i], &h, &hs)) continue;
+        int g = marker_get(pids[i], &h, &hs, &m, locked);
+        if (g < 0) {
+            set_result("refused", "unknown", "state");
+            return 1;
+        }
+        if (!g) continue;
         state_path(path, sizeof(path), pids[i], "holder");
         fprintf(stderr, "pid=%d already suspended (" STATE_DIR "/%s exists)\n", pids[i], path);
         set_result("refused", "suspended", "already-suspended");
@@ -2934,14 +3056,17 @@ static int suspend(const int *pids, int n, unsigned timeout_ms)
      * marker, not only the first's. Checked before the run lock (a held
      * pid's holder keeps it: "already-suspended" says more than "busy")
      * and again under it (a holder may have written one meanwhile). */
-    if (any_marker(pids, n) || pids_lock(pids, n) < 0) return -1;
+    if (any_marker(pids, n, 0) || pids_lock(pids, n) < 0) return -1;
     TOOL_HOOK("locked", pids[0]);
-    if (any_marker(pids, n)) return -1;
+    if (any_marker(pids, n, 1)) return -1;
     state_path(log, sizeof(log), pids[0], "log");
     /* Until the holder has read the pids' state, it is not known: a pid
      * can be CHECKPOINTED with no marker (full-save) or stopped (stop). */
     set_result("refused", "unknown", "internal");
-    if (pipe(fds) != 0) return -1;
+    if (pipe(fds) != 0) {
+        fprintf(stderr, "cannot create the pipe to the holder: %s\n", strerror(errno));
+        return -1;
+    }
 
     /* Fork before any CUDA call: CUDA is not usable across fork(). */
     pid_t child = fork();
@@ -2983,31 +3108,49 @@ static int suspend(const int *pids, int n, unsigned timeout_ms)
 static int signal_holder(const int *pids, int sig, unsigned timeout_s, int vh, unsigned long long vhs);
 
 /* The one holder of the group pids: 1 with *h, *hs (its pid and start
- * time) if pids[0] has a marker and every pid one of the same holder; 0 if
- * no pid has one; -1 (printed, refused) otherwise. The holder is found
- * through the first pid's marker (it wrote one per pid); a marker on
- * another pid alone is not a group this run can signal, nor one it may
- * take for unheld; and only pids[0]'s holder is signalled, so a pid of
- * another holder, or of none, would stay frozen under a reported success. */
+ * time) if pids[0] has a marker and every pid one of the same holder, and
+ * the pids are all it froze; 0 if no pid has one; -1 (printed, refused)
+ * otherwise. The holder is found through the first pid's marker (it wrote
+ * one per pid); a marker on another pid alone is not a group this run can
+ * signal, nor one it may take for unheld; and only pids[0]'s holder is
+ * signalled, so a pid of another holder, or of none, would stay frozen
+ * under a reported success. The holder acts on every pid it froze: a
+ * request that names only some of them would change the others too. */
 static int group_holder(const int *pids, int n, int *h, unsigned long long *hs)
 {
-    for (int i = 1; i < n; i++)
-        if (marker_get(pids[i], h, hs) && !marker_get(pids[0], h, hs)) {
+    int m0 = 0, members = 0;
+    for (int i = 0; i < n; i++) {
+        int hi, mi;
+        unsigned long long hsi;
+        int g = marker_get(pids[i], &hi, &hsi, &mi, 0);
+        if (g < 0) {
+            set_result("refused", "unknown", "state");
+            return -1;
+        }
+        if (i == 0) {
+            m0 = g, *h = hi, *hs = hsi, members = mi;
+            continue;
+        }
+        if (g && !m0) {
             fprintf(stderr, "pid=%d has a holder marker and pid=%d none: not the group its holder froze\n", pids[i],
                     pids[0]);
             set_result("refused", "unknown", "holder");
             return -1;
         }
-    if (!marker_get(pids[0], h, hs)) return 0;
-    for (int i = 1; i < n; i++) {
-        int hi;
-        unsigned long long hsi;
-        if (!marker_get(pids[i], &hi, &hsi) || hi != *h || hsi != *hs) {
+        if (m0 && (!g || hi != *h || hsi != *hs)) {
             fprintf(stderr, "pid=%d is not held by pid=%d's holder: not the group its holder froze\n", pids[i],
                     pids[0]);
             set_result("refused", "unknown", "holder");
             return -1;
         }
+    }
+    if (!m0) return 0;
+    /* The pids are distinct (main) and each carries this holder's marker. */
+    if (*h > 0 && members != n) {
+        fprintf(stderr, "the request names %d of the %d pids its holder froze (pid=%d's): not the group its holder "
+                "froze\n", n, members, pids[0]);
+        set_result("refused", "unknown", "holder");
+        return -1;
     }
     return 1;
 }
@@ -3028,23 +3171,61 @@ static int resume(const int *pids, int n, unsigned timeout_s)
     }
     /* No holder: no other run may be suspending these pids meanwhile. */
     if (pids_lock(pids, n) < 0) return -1;
+    TOOL_HOOK("locked", pids[0]);
+    /* Again under the lock: a suspend may have published a marker since
+     * the check above, and died. A holder keeps the lock while it holds,
+     * so a marker now names none that holds the pids: what it left them
+     * in is not known, and the marker stays (see suspend). */
+    for (int i = 0; i < n; i++) {
+        int hi, mi;
+        unsigned long long hsi;
+        int g = marker_get(pids[i], &hi, &hsi, &mi, 1);
+        if (g < 0) {
+            set_result("refused", "unknown", "state");
+            return -1;
+        }
+        if (g) {
+            fprintf(stderr, "pid=%d has a holder marker but no holder holds it (its run lock was free): state "
+                    "unknown (marker kept)\n", pids[i]);
+            set_result("failed", "unknown", "holder");
+            return -1;
+        }
+    }
     return resume_unheld(pids, n);
 }
 
+#ifndef SYS_pidfd_open
+#define SYS_pidfd_open 434  /* the same number on every architecture */
+#endif
+#ifndef SYS_pidfd_send_signal
+#define SYS_pidfd_send_signal 424
+#endif
+
 /* Signal the holder vh (start time vhs) that group_holder validated: it
  * must still be the one pids[0]'s marker names, or another holder would
- * get a request meant for the group checked. */
+ * get a request meant for the group checked. The signal goes through a
+ * pidfd opened after that check and checked again (start time): from
+ * then on it names that process, so a holder that exits is never
+ * replaced by another process with its pid number. Without pidfds the
+ * holder is not signalled at all. The request carries a random id (the
+ * signal's value); its reply, req-<id>.reply, says the operation and the
+ * id, and only this caller reads and removes it. */
 static int signal_holder(const int *pids, int sig, unsigned timeout_s, int vh, unsigned long long vhs)
 {
-    char path[256], result[256], log[256];
+    const char *op = sig == SIGUSR2 ? "stop" : "resume";
+    char path[256], reply[64], log[256];
     state_path(path, sizeof(path), pids[0], "holder");
-    state_path(result, sizeof(result), pids[0], "result");
     state_path(log, sizeof(log), pids[0], "log");
 
-    int holder_pid = 0;
+    int holder_pid = 0, members = 0;
     unsigned long long hstart = 0, now = 0;
     TOOL_HOOK("checked", pids[0]);
-    if (!marker_get(pids[0], &holder_pid, &hstart)) {
+    int g = marker_get(pids[0], &holder_pid, &hstart, &members, 0);
+    if (g < 0) {
+        set_result("refused", "unknown", "state");
+        return -1;
+    }
+    if (!g) {
         fprintf(stderr, "pid=%d is not suspended (no " STATE_DIR "/%s)\n", pids[0], path);
         set_result("refused", "unknown", "holder");
         return -1;
@@ -3056,48 +3237,102 @@ static int signal_holder(const int *pids, int sig, unsigned timeout_s, int vh, u
         return -1;
     }
     /* The holder by pid and start time: its pid number may name another
-     * process now, which must not be signalled. */
+     * process now, which must not be signalled. The marker stays (see
+     * suspend): what the holder left the pids in is not known, and no
+     * later run may take them for resumed. */
+#define HOLDER_GONE "holder for pid=%d is gone; pids are no longer frozen, state unknown (marker kept)\n"
     if (holder_pid <= 0 || !hstart || pid_start(holder_pid, &now) < 0 || now != hstart) {
-        /* The marker stays (see suspend): what the holder left the pids
-         * in is not known, and no later run may take them for resumed. */
-        fprintf(stderr, "holder for pid=%d is gone; pids are no longer frozen, state unknown (marker kept)\n", pids[0]);
+        fprintf(stderr, HOLDER_GONE, pids[0]);
+        set_result("failed", "unknown", "holder");
+        return -1;
+    }
+    uintptr_t rid = 0;
+    /* The syscall, not glibc's getrandom (2.25): the tool runs on glibc 2.17. */
+    if (syscall(SYS_getrandom, &rid, sizeof(rid), 0) != (long)sizeof(rid)) {
+        fprintf(stderr, "cannot draw a request id: %s; the holder is not signalled\n", strerror(errno));
+        set_result("refused", "suspended", "internal");
+        return -1;
+    }
+    rid |= 1;  /* 0 is a plain kill's */
+    reply_name(reply, sizeof(reply), rid);
+    int pfd = (int)syscall(SYS_pidfd_open, holder_pid, 0);
+    if (pfd < 0 && errno == ESRCH) {
+        fprintf(stderr, HOLDER_GONE, pids[0]);
+        set_result("failed", "unknown", "holder");
+        return -1;
+    }
+    if (pfd < 0) {
+        fprintf(stderr, "cannot open a pidfd for holder pid=%d: %s; it is signalled only through one, never by pid "
+                "number: not signalled, it still holds the pids\n", holder_pid, strerror(errno));
+        set_result("refused", "suspended", "holder");
+        return -1;
+    }
+    /* The pid number may have been reused between the check and the open. */
+    if (pid_start(holder_pid, &now) < 0 || now != hstart) {
+        close(pfd);
+        fprintf(stderr, HOLDER_GONE, pids[0]);
         set_result("failed", "unknown", "holder");
         return -1;
     }
 
     struct stat st;
     long log_off = state_dir() >= 0 && fstatat(state_dir(), log, &st, AT_SYMLINK_NOFOLLOW) == 0 ? (long)st.st_size : 0;
-    state_unlink(result);
     set_result("failed", "unknown", "holder");
-    /* The request's id: the holder writes it back with the result, and a
-     * result with another (an earlier request's, read late) is not ours. */
-    struct timespec t;
-    clock_gettime(CLOCK_MONOTONIC, &t);
-    unsigned rid = ((((unsigned)getpid() << 12) ^ (unsigned)t.tv_nsec) & 0x7fffffffu) | 1u;
-    union sigval v = { .sival_int = (int)rid };
+    siginfo_t si;
+    memset(&si, 0, sizeof(si));
+    si.si_signo = sig;
+    si.si_code = SI_QUEUE;
+    si.si_pid = getpid();
+    si.si_uid = getuid();
+    si.si_value.sival_ptr = (void *)rid;
+    TOOL_HOOK_PATH("send", reply);
     TOOL_HOOK("send", pids[0]);
-    if (sigqueue(holder_pid, sig, v) != 0) { perror("signal holder"); return -1; }
-    char buf[48] = "", word[16] = "";
-    unsigned got = 0;
+    long sent = syscall(SYS_pidfd_send_signal, pfd, sig, &si, 0);
+    int e = errno;
+    close(pfd);
+    if (sent != 0) {
+        if (e == ESRCH) {
+            fprintf(stderr, HOLDER_GONE, pids[0]);
+            return -1;
+        }
+        fprintf(stderr, "cannot signal holder pid=%d through its pidfd: %s; not signalled, it still holds the pids\n",
+                holder_pid, strerror(e));
+        set_result("refused", "suspended", "holder");
+        return -1;
+    }
+#undef HOLDER_GONE
+    TOOL_HOOK("sent", pids[0]);
+    char buf[64] = "", word[16] = "", rop[16] = "";
+    unsigned long long got = 0;
     for (unsigned waited = 0;; waited++) {
-        FILE *fp = state_exists(result) ? state_fopen(result) : NULL;
-        if (fp) { if (!fgets(buf, sizeof(buf), fp)) buf[0] = 0; fclose(fp); }
-        if (fp && sscanf(buf, "%15s %u", word, &got) == 2 && got == rid) break;
+        FILE *fp = state_fopen(reply);
+        if (fp) {
+            if (!fgets(buf, sizeof(buf), fp)) buf[0] = 0;
+            fclose(fp);
+            if (sscanf(buf, "%15s %15s %llx", word, rop, &got) == 3 && !strcmp(rop, op) && got == (unsigned long long)rid)
+                break;
+            TOOL_HOOK("mismatch", pids[0]);
+        }
         if (waited >= timeout_s * 10) {
-            fprintf(stderr, "holder timed out%s\n", fp ? " (the result there is another request's)" : "");
+            fprintf(stderr, "holder timed out%s\n", fp ? " (the reply there is not this request's)" : "");
+            state_unlink(reply);
             return -1;
         }
         usleep(100000);
     }
     cat_file(log, log_off);
-    state_unlink(result);
+    state_unlink(reply);
     if (!strcmp(word, "unknown")) {
-        fprintf(stderr, "holder resumed the pids, but its marker could not be removed: state unknown\n");
+        fprintf(stderr, "holder %s the pids, but its marker could not be removed: state unknown\n",
+                sig == SIGUSR2 ? "stopped" : "resumed");
         set_result("failed", "unknown", "holder");
         return -1;
     }
     if (strcmp(word, "ok") != 0) {
-        fprintf(stderr, "holder reported failure; pids stay frozen + CHECKPOINTED (retry)\n");
+        if (sig == SIGUSR2)
+            fprintf(stderr, "holder could not tell that every pid stopped; it has exited\n");
+        else
+            fprintf(stderr, "holder reported failure; pids stay frozen + CHECKPOINTED (retry)\n");
         set_result("failed", "suspended", sig == SIGUSR2 ? "holder" : "restore");
         return -1;
     }
@@ -3601,13 +3836,19 @@ static int run(int argc, char **argv)
                 }
                 /* CUDA RUNNING but stopped (SIGSTOP, a holder's freeze) or
                  * held (a marker): it serves nothing. */
-                int h, fr = r == 0 ? pid_frozen(pids[i]) : 0;
+                int h, m, fr = r == 0 ? pid_frozen(pids[i]) : 0;
                 unsigned long long hs;
                 if (r == 0 && fr < 0) {
                     set_result("failed", "unknown", "state");
                     r = -1;
                 }
-                if (r == 0 && (fr || marker_get(pids[i], &h, &hs))) res_ok_source = "suspended";
+                /* A marker that cannot be looked up proves nothing either way. */
+                int held = r == 0 && !fr ? marker_get(pids[i], &h, &hs, &m, 0) : 0;
+                if (held < 0) {
+                    set_result("failed", "unknown", "state");
+                    r = -1;
+                }
+                if (r == 0 && (fr || held)) res_ok_source = "suspended";
                 /* The least running pid's state: suspended, then locked. */
                 if (r == 0 && s == CU_PROCESS_STATE_CHECKPOINTED) res_ok_source = "suspended";
                 else if (r == 0 && s == CU_PROCESS_STATE_LOCKED && !res_ok_source) res_ok_source = "locked";
