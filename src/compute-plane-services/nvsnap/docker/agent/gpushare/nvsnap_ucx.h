@@ -22,6 +22,11 @@ NVSNAP_UCX_HIDDEN unsigned nvsnap_ucx_generation(void);
 NVSNAP_UCX_HIDDEN int nvsnap_ucx_quiesce(char *reply, size_t n, int ms);
 /* Let held UCX work run when no release followed (or no rebind will). */
 NVSNAP_UCX_HIDDEN void nvsnap_ucx_open(void);
+/* quiesce's UCX step held UCX work (1), and its undo for a quiesce refused
+ * after that step while launches stay held: UCX work runs again unless a
+ * rebuild holds it until its remap. */
+NVSNAP_UCX_HIDDEN int nvsnap_ucx_quiesced(void);
+NVSNAP_UCX_HIDDEN void nvsnap_ucx_unquiesce(void);
 /* "release": destroy every UCX object. 0 with "ok ..." (or nothing to do,
  * reply untouched), -1 with "err ..." before anything was destroyed, or
  * -2 with "err ..." when UCX was left half released (broken for good: the
@@ -41,6 +46,9 @@ NVSNAP_UCX_HIDDEN int nvsnap_ucx_map(FILE *f);
 /* Before an exchange's lines: forget the rows of any earlier one. */
 NVSNAP_UCX_HIDDEN void nvsnap_ucx_rebind_begin(void);
 NVSNAP_UCX_HIDDEN int nvsnap_ucx_rebind_line(const char *line);
+/* remap: the exchange read whole and parsed; its staged rows become the
+ * peers' table (before that no reader sees any of them). */
+NVSNAP_UCX_HIDDEN void nvsnap_ucx_rebind_commit(void);
 /* After peers' maps are in: make dead endpoints again to their peers' new
  * addresses, and their rkeys, under the values the app holds. -1 with
  * "err ..." when one whose peer sent a map cannot be made again. */

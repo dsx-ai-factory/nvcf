@@ -821,6 +821,7 @@ int plugin(char c, char *out, size_t n)
         int k = s ? -1 : epoll_wait(epfd, &ev, 1, 2000);
         s = k == 1 ? (read(dupfd, &v, sizeof(v)) == sizeof(v) ? 0 : 3) : 100 + k;
     }
+    else if (c == '|') s = open(getenv("STUB_IBDEV"), O_RDONLY | O_CLOEXEC) < 0;  /* an RDMA file outside UCX */
     else if (c == 'J') cbx_recycle = 1;                           /* the cancel callback recycles the dup's number */
     else if (c == 'N') {                                            /* does the pipe at the dup's number carry data? */
         char x = 'p', y = 0;
@@ -1404,6 +1405,59 @@ class UcxRelease(unittest.TestCase):
         rep = self.do("(")
         self.assertFalse(rep.startswith("0 "), "a row of an earlier exchange rebound the address: " + rep)
 
+    def put_waits(self, wait=3.0):
+        """Send a put; True when it is still held at the UCX gate after
+        wait seconds (the worker's thread in futex), else its reply."""
+        self.w.stdin.write("Q\n")
+        self.w.stdin.flush()
+        box = []
+        th = threading.Thread(target=lambda: box.append(self.w.stdout.readline()), daemon=True)
+        th.start()
+        self.addCleanup(self.w.kill)  # first: a reader left in readline holds stdout's lock
+        th.join(wait)
+        if not th.is_alive():
+            return box[0].strip()
+        self.assertTrue(blocked_in_futex(self.w.pid), "the put neither replied nor waits at the gate")
+        self._held_put = (th, box)
+        return True
+
+    def test_a_quiesce_refused_under_hold_lets_ucx_run_again(self):
+        # Review of #4188 (6f913fbe2): a quiesce under "hold" refused after
+        # it held UCX work (an RDMA file outside UCX) held the launches
+        # again, as found, but left UCX work held too: NIXL's transfers
+        # waited until the hold ended. UCX ran before; it runs after.
+        if FUTEX is None:
+            self.skipTest("no futex syscall number for " + os.uname().machine)
+        self.start()
+        self.assertEqual(self.do("i"), "0 live=1,1,1,1,1,0 uaf=0")
+        self.assertEqual(self.do("O"), "0 live=1,1,2,1,2,0 uaf=0")
+        self.assertEqual(self.ctl("hold"), "ok held")
+        self.assertEqual(self.do("Q"), "0 live=1,1,2,1,2,0 uaf=0")  # UCX runs under hold
+        self.assertEqual(self.do("|"), "0 live=1,1,2,1,2,0 uaf=0")
+        rep = self.ctl("quiesce")
+        self.assertRegex(rep, r"^err 1 RDMA device file\(s\) open", rep)
+        self.assertEqual(self.ctl("poll").split()[:2], ["ok", "idle"])  # launches still held
+        self.assertEqual(self.put_waits(), "0 live=1,1,2,1,2,0 uaf=0", "UCX work stays held after the refusal")
+
+    def test_a_quiesce_refused_while_ucx_waits_for_its_remap_keeps_it_waiting(self):
+        # The same refusal while a rebuild holds UCX work for the peers'
+        # maps ("load", no "remap" yet) must not let UCX run before them.
+        if FUTEX is None:
+            self.skipTest("no futex syscall number for " + os.uname().machine)
+        self.start()
+        self.assertEqual(self.do("i"), "0 live=1,1,1,1,1,0 uaf=0")
+        self.assertEqual(self.ctl("quiesce"), "ok quiesced")
+        self.assertTrue(self.ctl("release").startswith("ok"))
+        self.assertTrue(self.ctl("load").startswith("ok"))
+        self.assertEqual(self.do("|"), "0 live=1,1,0,1,0,0 uaf=0")
+        rep = self.ctl("quiesce")
+        self.assertTrue(rep.startswith("err"), rep)
+        self.assertIs(self.put_waits(), True, "UCX ran before its remap")
+        self.assertTrue(self.ctl("resume").startswith("ok"))
+        th, box = self._held_put
+        th.join(30)
+        self.assertTrue(box, "the held put never ran")
+
     def test_a_signal_while_ucx_is_held_is_sent_when_it_runs_again(self):
         # Review of #4188: ucp_worker_signal while UCX work is held answered
         # UCS_OK and signalled nothing; a capture that then aborts ("resume"
@@ -1839,6 +1893,19 @@ class UcxRelease(unittest.TestCase):
         self.assertTrue(self.ctl("resume").startswith("ok"))
         self.assertEqual(self.do("^"), "-22 live=1,1,0,1,0,0 uaf=0", "a create from before the rebuild ran on it")
         self.assertEqual(self.do("&"), "0 live=1,1,0,1,0,0 uaf=0", "a create from before the rebuild reached UCX")
+
+    def test_a_device_list_create_after_a_rebuild_fails_and_lets_quiesce_pass(self):
+        # A create after a rebuild fails (UNSUPPORTED, -22): its parameters
+        # may hold handles from before. It reaches no UCX and counts as
+        # nothing made since the rebuild, so the next capture goes ahead.
+        self.start()
+        self.assertEqual(self.do("i"), "0 live=1,1,1,1,1,0 uaf=0")
+        self.cycle(rebind=False)
+        self.assertEqual(self.do("$"), "0 live=1,1,0,1,0,0 uaf=0")
+        self.assertEqual(self.do("^"), "-22 live=1,1,0,1,0,0 uaf=0", "a create after the rebuild ran")
+        self.assertEqual(self.do("&"), "0 live=1,1,0,1,0,0 uaf=0", "a create after the rebuild reached UCX")
+        self.assertEqual(self.ctl("quiesce"), "ok quiesced")
+        self.assertTrue(self.ctl("resume").startswith("ok"))
 
     def test_a_release_ucx_refused_untouched_keeps_the_lease(self):
         # Review of #4188: a UCX refusal before anything is destroyed ended

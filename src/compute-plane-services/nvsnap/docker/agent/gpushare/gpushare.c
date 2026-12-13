@@ -96,13 +96,15 @@ static dlsym_fn real_dlsym_fn;
 /* Device memory lists live, plus creates under way: one count, so one load
  * sees a create and the list it makes. See ucp_device_local_mem_list_create. */
 static int ucx_dev_live;
-/* Lists this process has made, ever (released ones included). */
+/* Lists made since the last UCX rebuild (released ones included), and the
+ * rebuild generation they were made in: a rebuild starts the count again. */
 static int ucx_dev_made;
+static unsigned ucx_dev_made_gen;
 
 /* UCX's GPU-device API (see ucp_device_local_mem_list_create): GPU kernels
  * hold NIC handles that no release can take back. 1 (reply set) while a
- * device memory list is live, or once the process has made one: after a
- * rebuild every create fails (its parameters hold handles this library
+ * device memory list is live, or once one was made since the last UCX
+ * rebuild (generation): after a rebuild every create fails (its parameters hold handles this library
  * does not map), so a process that makes its lists again after a restore
  * (as it made them before) would be restored "ok" and then break. It is
  * not captured. */
@@ -110,6 +112,7 @@ static int ucx_dev_refused(char *reply, size_t n)
 {
     int dl = __atomic_load_n(&ucx_dev_live, __ATOMIC_SEQ_CST);
     int made = __atomic_load_n(&ucx_dev_made, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&ucx_dev_made_gen, __ATOMIC_SEQ_CST) != nvsnap_ucx_generation()) made = 0;  /* before a rebuild */
     if (dl <= 0 && !made) return 0;
     if (dl > 0)
         snprintf(reply, n, "err UCX's GPU-device API is in use (%d device memory list(s)): GPU kernels hold NIC "
@@ -1847,6 +1850,7 @@ static void do_quiesce(char *reply, size_t n)
      * (the check below leaves them out), so a quiesce that goes no further
      * leaves UCX as it was. */
     char uq[320] = "";
+    int ucx_held_before = nvsnap_ucx_quiesced();  /* by an earlier quiesce: left as found */
     if (!reply[0] && nvsnap_ucx_quiesce(uq, sizeof(uq), 2000) < 0) snprintf(reply, n, "%s", uq);
     /* RDMA left in the process but NCCL's (which "release" closes) fails
      * the dump after the workload has stopped: refuse here instead, while
@@ -1866,8 +1870,11 @@ static void do_quiesce(char *reply, size_t n)
     if (!reply[0] && ibv_devices() > 0 && ibv.fence(fq, sizeof(fq)) < 0)
         snprintf(reply, n, "err busy (NCCL verbs: %s)", fq + (strncmp(fq, "err ", 4) ? 0 : 4));
     if (reply[0]) {
-        if (holding) hold_launches();  /* as found: launches "hold" held stay held */
-        else gate_open();
+        if (holding) {
+            hold_launches();  /* as found: launches "hold" held stay held */
+            if (!ucx_held_before) nvsnap_ucx_unquiesce();  /* and UCX work, which ran, runs again */
+        } else
+            gate_open();
     }
     else {
         verify_log("quiesce");
@@ -2404,6 +2411,7 @@ static int read_fabmap(const char *path, char *reply, size_t n)
         else snprintf(reply, n, "err %.200s: a malformed UCX line", path);
         return -1;
     }
+    nvsnap_ucx_rebind_commit();  /* the whole exchange parsed: its rows are the table now */
     /* Peers' UCX addresses and keys are in: endpoints to them work again.
      * One that cannot fails the remap, with UCX work still held. UCX work
      * runs again only once every remap step has succeeded (do_remap). */
@@ -3907,6 +3915,8 @@ static void ucx_dev_record(void *h, void (*rel)(void *))
         if (ucx_dev_tab[i].h == h) DEL(ucx_dev_tab, i), i--, stale++;
     PUSH(ucx_dev_tab, ((struct ucx_dev_list){ h, rel }));
     pthread_mutex_unlock(&ucx_dev_mu);
+    unsigned g = nvsnap_ucx_generation();
+    if (__atomic_exchange_n(&ucx_dev_made_gen, g, __ATOMIC_SEQ_CST) != g) __atomic_store_n(&ucx_dev_made, 0, __ATOMIC_SEQ_CST);
     __atomic_add_fetch(&ucx_dev_made, 1, __ATOMIC_SEQ_CST);
     if (stale) {
         __atomic_sub_fetch(&ucx_dev_live, stale, __ATOMIC_SEQ_CST);

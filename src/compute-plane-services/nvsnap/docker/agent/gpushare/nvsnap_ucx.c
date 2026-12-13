@@ -2143,7 +2143,7 @@ int nvsnap_ucx_quiesce(char *reply, size_t n, int ms)
      * requests they hold. */
     __atomic_store_n(&ux_closed, 1, __ATOMIC_SEQ_CST);
     if (ux_drain(ux_now() + ms / 1e3) < 0) {
-        ux_open_gate();
+        if (!ux_held_for_rebind) ux_open_gate();  /* a rebuild's hold waits for its remap */
         snprintf(reply, n, "err busy (UCX: %d call(s) in progress, %d request(s) not freed by the app)",
                  __atomic_load_n(&ux_inflight, __ATOMIC_SEQ_CST), __atomic_load_n(&ux_outstanding, __ATOMIC_SEQ_CST));
         return -1;
@@ -2154,11 +2154,23 @@ int nvsnap_ucx_quiesce(char *reply, size_t n, int ms)
      * library importing a call not handled) after the checks above. Check
      * again, now that nothing more can be made until the gate opens. */
     if (ux_refuse(reply, n, &contexts) < 0) {
-        ux_open_gate();
+        if (!ux_held_for_rebind) ux_open_gate();
         return -1;
     }
     ux_quiesced = 1;
     return 0;
+}
+
+int nvsnap_ucx_quiesced(void) { return ux_quiesced; }
+
+/* A quiesce refused after its UCX step held UCX work, with launches
+ * held again as "hold" left them: UCX work runs again as it did before,
+ * unless a rebuild holds it until its remap. */
+void nvsnap_ucx_unquiesce(void)
+{
+    if (__atomic_load_n(&ux_released, __ATOMIC_SEQ_CST) || !ux_quiesced) return;
+    ux_quiesced = 0;
+    if (!ux_held_for_rebind) ux_open_gate();
 }
 
 /* After a quiesce that is not followed by a release (refused, given up,
@@ -2621,15 +2633,51 @@ static void *ux_unhex(const char *s, size_t n, size_t *len)
  * earlier restore's rows go (a peer not in this exchange stays dead, as
  * after a first restore); each row's cur stays allocated, as in
  * nvsnap_ucx_rebind_line: a call in flight may hold it. */
+/* The exchange being read: its rows reach the table only once the whole
+ * exchange has been read and parsed (nvsnap_ucx_rebind_commit). Only the
+ * control thread (remap) touches it. */
+static struct ux_blob *ux_stage;
+static int ux_n_stage;
+
+static void ux_stage_clear(void)
+{
+    for (int i = 0; i < ux_n_stage; i++) free(ux_stage[i].old), free(ux_stage[i].cur);
+    free(ux_stage);
+    ux_stage = NULL;
+    ux_n_stage = 0;
+}
+
 void nvsnap_ucx_rebind_begin(void)
 {
+    ux_stage_clear();
     pthread_mutex_lock(&ux_mu);
     for (int i = 0; i < ux_n_rb; i++) free(ux_rb[i].old);
     __atomic_store_n(&ux_n_rb, 0, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&ux_mu);
 }
 
-/* remap: one line of the exchange. A UCX line installs a peer's old -> new
+/* The exchange read whole and parsed: its rows become the table. */
+void nvsnap_ucx_rebind_commit(void)
+{
+    pthread_mutex_lock(&ux_mu);
+    for (int k = 0; k < ux_n_stage; k++) {
+        struct ux_blob *b = &ux_stage[k];
+        int i = 0;
+        while (i < ux_n_rb && !(ux_rb[i].type == b->type && ux_rb[i].old_len == b->old_len &&
+                                !memcmp(ux_rb[i].old, b->old, b->old_len)))
+            i++;
+        if (i == ux_n_rb) ux_rb = realloc(ux_rb, (ux_n_rb + 1) * sizeof(*ux_rb));
+        else free(ux_rb[i].old);  /* the old cur stays: a call in flight may hold it */
+        ux_rb[i] = *b;
+        if (i == ux_n_rb) __atomic_store_n(&ux_n_rb, ux_n_rb + 1, __ATOMIC_RELEASE);
+    }
+    pthread_mutex_unlock(&ux_mu);
+    free(ux_stage);  /* the rows' bytes are the table's now */
+    ux_stage = NULL;
+    ux_n_stage = 0;
+}
+
+/* remap: one line of the exchange. A UCX line stages a peer's old -> new
  * bytes: 1, or -1 when it does not parse; 0 for any other line. */
 int nvsnap_ucx_rebind_line(const char *line)
 {
@@ -2640,14 +2688,17 @@ int nvsnap_ucx_rebind_line(const char *line)
     size_t ol, cl, cn = strcspn(sp + 1, " \r\n");
     void *old = ux_unhex(o, sp - o, &ol), *cur = ux_unhex(sp + 1, cn, &cl);
     if (!old || !cur) return free(old), free(cur), -1;
-    pthread_mutex_lock(&ux_mu);
-    int i = 0;
-    while (i < ux_n_rb && !(ux_rb[i].type == type && ux_rb[i].old_len == ol && !memcmp(ux_rb[i].old, old, ol))) i++;
-    if (i == ux_n_rb) ux_rb = realloc(ux_rb, (ux_n_rb + 1) * sizeof(*ux_rb));
-    else free(ux_rb[i].old);  /* the old cur stays: a call in flight may hold it */
-    ux_rb[i] = (struct ux_blob){ old, ol, cur, cl, type };
-    if (i == ux_n_rb) __atomic_store_n(&ux_n_rb, ux_n_rb + 1, __ATOMIC_RELEASE);
-    pthread_mutex_unlock(&ux_mu);
+    int i = 0;  /* staged: no reader sees it before the commit (a later row for the same peer wins) */
+    while (i < ux_n_stage && !(ux_stage[i].type == type && ux_stage[i].old_len == ol && !memcmp(ux_stage[i].old, old, ol)))
+        i++;
+    if (i == ux_n_stage) {
+        struct ux_blob *g = realloc(ux_stage, (ux_n_stage + 1) * sizeof(*ux_stage));
+        if (!g) return free(old), free(cur), -1;
+        ux_stage = g;
+        ux_n_stage++;
+    } else
+        free(ux_stage[i].old), free(ux_stage[i].cur);
+    ux_stage[i] = (struct ux_blob){ old, ol, cur, cl, type };
     return 1;
 }
 

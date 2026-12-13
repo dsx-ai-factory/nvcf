@@ -356,7 +356,8 @@ Limits of the group checkpoint:
   retries about every 3 s until it is free (`lease_recover`). A `release`
   that refused before changing anything (busy state lock, not quiesced)
   keeps the lease too. A `quiesce` that refuses leaves launches as it
-  found them: held when `hold` held them. A `resume` or
+  found them: held when `hold` held them. UCX work it held runs again,
+  unless a rebuild holds it until its `remap`. A `resume` or
   `open` that fails keeps the lease, so the tool's exit still reopens the
   gates. After `release`, the gates stay closed until `resume`. The lease
   needs `pidfd_open` (Linux 5.3): where that fails, the process logs "no
@@ -992,7 +993,9 @@ and passes the call on to the caller's UCX copy. No engine code is involved.
   leaves out stays dead. An exchange that cannot be opened or read whole
   (a read error) or has a UCX row that does not parse fails the remap before
   anything is revived, and leaves the table empty: no row of it rebinds
-  an endpoint the app makes later. Processes restored as
+  an endpoint the app makes later. Rows are staged while the file is
+  read and become the table only once all of it has parsed. Processes
+  restored as
   clones are not in their sources' exchange: their peers outside it keep
   the sources.
   A packed rkey is kept up to 4 KiB to match a peer's map against (its
@@ -1328,9 +1331,11 @@ and passes the call on to the caller's UCX copy. No engine code is involved.
   GPU kernels hold NIC handles that no release can take back. While any
   device memory list is live, `quiesce` refuses with `err UCX's GPU-device
   API is in use (N device memory list(s)) ...`, before anything stops.
-  Once the process has made a list, even with none live, it refuses too
-  (`err UCX's GPU-device API was used ...`): after a rebuild every create
-  fails (its parameters hold UCX handles the library does not map), so a
+  Once the process has made a list since the last UCX rebuild, even with
+  none live, it refuses too (`err UCX's GPU-device API was used ...`):
+  after a rebuild every create fails with `UCS_ERR_UNSUPPORTED` and
+  reaches no UCX (its parameters may hold UCX handles from before, which
+  the library does not map), and counts as nothing made, so a
   process that makes its lists again after a restore would come back
   `ok` and then break. The
   library counts the lists and passes each call on to the caller's own UCX
