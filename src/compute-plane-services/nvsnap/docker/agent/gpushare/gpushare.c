@@ -161,7 +161,10 @@ static void *cuda_sym(const char *name)
  * subscription, and libcuda never subscribes again: fabric create, import
  * and multicast fail with NOT_PERMITTED. So the shim watches libcuda's
  * ioctls for root clients and the subscription, and after a restore
- * subscribes the new root client again (imex_resubscribe). The RM ABI is
+ * subscribes the new root client again: at once in the ioctl that creates
+ * it, and after "load" (imex_resubscribe) in the next ioctl libcuda makes
+ * on each root client it knows. Always on the fd of that call, libcuda's
+ * own number while its call runs: the shim keeps no copy of it. The RM ABI is
  * from open-gpu-kernel-modules (nvos.h, nv_escape.h, ctrl0000client.h). */
 struct rm_control { uint32_t hClient, hObject, cmd, flags; uint64_t params; uint32_t paramsSize, status; };
 struct rm_alloc { uint32_t hRoot, hObjectParent, hObjectNew, hClass; uint64_t pAllocParms, pRights;
@@ -181,7 +184,11 @@ struct rm_fabric_import { uint32_t imexChannel; uint8_t packet[32]; uint16_t ind
 #define NV_IOC(nr, T) ((3UL << 30) | ((unsigned long)sizeof(T) << 16) | ('F' << 8) | (nr))
 
 #define N_ROOTS 64
-static struct { int fd; uint32_t h; } roots[N_ROOTS];  /* newest root clients, a ring */
+/* Newest root clients, a ring: handles only, never their fds (each is
+ * subscribed on the fd of a call of libcuda's that names it). due: to be
+ * subscribed again at that call (imex_resubscribe; imex_due counts them). */
+static struct { uint32_t h; int due; } roots[N_ROOTS];
+static int imex_due;
 static unsigned n_roots;
 static char imex_path[64];                      /* channel libcuda subscribed to */
 static pthread_mutex_t imex_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -205,14 +212,70 @@ static void shim_fd_close(int *v)
 static struct { uint32_t h; int fd; } evs[16];
 static int n_evs;
 /* libcuda then waits on, and reads, the event fd it holds, which is -1:
- * this thread's last import event stands in for it (ioctl, poll, ppoll). */
-static __thread int import_ev = -1;
+ * this thread's last import event stands in for it (ioctl, poll, ppoll).
+ * The thread holds no fd number, only a reference: the slot in evs and
+ * the generation it was made in (evs_gen). A use resolves it to the fd
+ * with a use counted (ev_use, ev_done); "release" retires the events
+ * (evs_retire: no new reference while it runs, every old one stale, and
+ * the uses still running waited for, or the release refused) before it
+ * closes them. A close and a use never interleave: a stale reference is
+ * no stand-in (the call gets -1, as libcuda passed). */
+static unsigned evs_gen = 1;    /* atomics */
+static int evs_users, evs_closing;
+static __thread struct { int slot; unsigned gen; } import_ref = { -1, 0 };
 
-/* An OS event for client h: a GPU device file, like libcuda's (imex_mu). */
+/* Test hook (the host tests define it before including this file):
+ * nothing in a build of the library. In ev_use, after the reference is
+ * resolved to fd, before the use. */
+#ifndef GPUSHARE_EV_USE_HOOK
+#define GPUSHARE_EV_USE_HOOK(fd) do {} while (0)
+#endif
+
+/* The fd of this thread's import event, with a use counted (ev_done
+ * after the call), or -1: none, or stale. */
+static int ev_use(void)
+{
+    int slot = import_ref.slot;
+    if (slot < 0) return -1;
+    __atomic_add_fetch(&evs_users, 1, __ATOMIC_SEQ_CST);
+    int fd = -1;
+    if (import_ref.gen == __atomic_load_n(&evs_gen, __ATOMIC_SEQ_CST) && slot < __atomic_load_n(&n_evs, __ATOMIC_SEQ_CST))
+        fd = __atomic_load_n(&evs[slot].fd, __ATOMIC_SEQ_CST);
+    if (fd < 0) {
+        __atomic_sub_fetch(&evs_users, 1, __ATOMIC_SEQ_CST);
+        import_ref.slot = -1;
+        return -1;
+    }
+    GPUSHARE_EV_USE_HOOK(fd);
+    return fd;
+}
+static void ev_done(void) { __atomic_sub_fetch(&evs_users, 1, __ATOMIC_SEQ_CST); }
+
+/* "release": no new reference from here (evs_closing), every one made
+ * stale (evs_gen), and the uses still running waited for, ms at most.
+ * 0, or -1 (a use still running: nothing may be closed; evs_reopen). */
+static int evs_retire(int ms)
+{
+    pthread_mutex_lock(&imex_mu);
+    __atomic_store_n(&evs_closing, 1, __ATOMIC_SEQ_CST);
+    __atomic_add_fetch(&evs_gen, 1, __ATOMIC_SEQ_CST);
+    pthread_mutex_unlock(&imex_mu);
+    for (int i = 0; __atomic_load_n(&evs_users, __ATOMIC_SEQ_CST) && i < ms; i++) usleep(1000);
+    return __atomic_load_n(&evs_users, __ATOMIC_SEQ_CST) ? -1 : 0;
+}
+/* New references may be made again ("release" is over). */
+static void evs_reopen(void) { __atomic_store_n(&evs_closing, 0, __ATOMIC_SEQ_CST); }
+
+#ifndef GPUSHARE_NVIDIA_DEV  /* the host tests name their own */
+#define GPUSHARE_NVIDIA_DEV "/dev/nvidia"
+#endif
+/* An OS event for client h: a GPU device file, like libcuda's (imex_mu).
+ * Its slot in evs, or -1. */
 static int import_event(uint32_t h)
 {
+    if (__atomic_load_n(&evs_closing, __ATOMIC_SEQ_CST)) return -1;
     for (int i = 0; i < n_evs; i++)
-        if (evs[i].h == h) return evs[i].fd;
+        if (evs[i].h == h && evs[i].fd >= 0) return i;
     if (n_evs == (int)(sizeof(evs) / sizeof(evs[0]))) return -1;
     char p[64], t[64] = "";
     DIR *d = opendir("/proc/self/fd");
@@ -221,7 +284,8 @@ static int import_event(uint32_t h)
         snprintf(p, sizeof(p), "/proc/self/fd/%.20s", e->d_name);
         ssize_t k = readlink(p, t, sizeof(t) - 1);
         t[k > 0 ? k : 0] = 0;
-        if (strncmp(t, "/dev/nvidia", 11) || t[11] < '0' || t[11] > '9') t[0] = 0;
+        size_t dl = strlen(GPUSHARE_NVIDIA_DEV);
+        if (strncmp(t, GPUSHARE_NVIDIA_DEV, dl) || t[dl] < '0' || t[dl] > '9') t[0] = 0;
     }
     if (d) closedir(d);
     int fd = t[0] ? open(t, O_RDWR | O_CLOEXEC) : -1;
@@ -230,11 +294,38 @@ static int import_event(uint32_t h)
         close(fd);
         fd = -1;
     }
-    if (fd >= 0) {
-        evs[n_evs].h = h;
-        evs[n_evs++].fd = fd;
+    if (fd < 0) return -1;
+    evs[n_evs].h = h;
+    __atomic_store_n(&evs[n_evs].fd, fd, __ATOMIC_SEQ_CST);
+    __atomic_add_fetch(&n_evs, 1, __ATOMIC_SEQ_CST);
+    return n_evs - 1;
+}
+
+/* In libcuda's ioctl on fd, which names client h: if h is a root client
+ * due to be subscribed again (imex_resubscribe), subscribe it on fd now,
+ * before the call itself. */
+static void imex_due_call(int fd, uint32_t h)
+{
+    pthread_mutex_lock(&imex_mu);
+    int k = -1, left = 0;
+    for (unsigned i = 0; i < N_ROOTS && i < n_roots; i++) {
+        if (!roots[i].due) continue;
+        if (roots[i].h == h && k < 0) k = (int)i;
+        else left++;
     }
-    return fd;
+    if (k >= 0) {
+        roots[k].due = 0;
+        int ch = imex_path[0] ? open(imex_path, O_RDONLY | O_CLOEXEC) : -1;
+        struct rm_subscribe s = { (uint64_t)ch, (uint32_t)-1, 0 };
+        struct rm_control c = { h, h, CMD_SUBSCRIBE_IMEX, 0, (uint64_t)(uintptr_t)&s, sizeof(s), 0 };
+        int r = ch >= 0 ? real_ioctl(fd, NV_IOC(NV_ESC_RM_CONTROL, struct rm_control), &c) : -1;
+        if (ch >= 0) close(ch);
+        if (r || c.status) logf_("IMEX channel %s: subscribing root client %#x again failed (%s, status %#x)", imex_path, h,
+                                 ch < 0 ? "channel not opened" : r ? strerror(errno) : "driver", c.status);
+        else if (getenv("NVSNAP_GPUSHARE_DEBUG")) logf_("IMEX channel '%s': root client %#x subscribed again", imex_path, h);
+        __atomic_store_n(&imex_due, left, __ATOMIC_SEQ_CST);
+    }
+    pthread_mutex_unlock(&imex_mu);
 }
 
 int ioctl(int fd, unsigned long req, ...)
@@ -244,11 +335,16 @@ int ioctl(int fd, unsigned long req, ...)
     va_start(ap, req);
     void *arg = va_arg(ap, void *);
     va_end(ap);
-    if (fd == -1 && import_ev >= 0 && ((req >> 8) & 0xff) == 'F') fd = import_ev;
     if (!real_ioctl) {
         real_ioctl = (int (*)(int, unsigned long, ...))real_dlsym()(RTLD_NEXT, "ioctl");
     }
-    int r = real_ioctl(fd, req, arg);
+    if (arg && __atomic_load_n(&imex_due, __ATOMIC_SEQ_CST) && (req == NV_IOC(NV_ESC_RM_ALLOC, struct rm_alloc) ||
+                                                                req == NV_IOC(NV_ESC_RM_CONTROL, struct rm_control)))
+        imex_due_call(fd, req == NV_IOC(NV_ESC_RM_ALLOC, struct rm_alloc) ? ((struct rm_alloc *)arg)->hRoot
+                                                                          : ((struct rm_control *)arg)->hClient);
+    int ev = fd == -1 && ((req >> 8) & 0xff) == 'F' ? ev_use() : -1;
+    int r = real_ioctl(ev >= 0 ? ev : fd, req, arg);
+    if (ev >= 0) ev_done();
     if (r || !arg) return r;
     if (req == NV_IOC(NV_ESC_RM_ALLOC, struct rm_alloc)) {
         struct rm_alloc *a = arg;
@@ -259,18 +355,21 @@ int ioctl(int fd, unsigned long req, ...)
         if (a->hClass == NV00F9_MEMORY_FABRIC_IMPORT_V2 && a->status == NV_ERR_OBJECT_NOT_FOUND && a->pAllocParms) {
             struct rm_fabric_import *p = (void *)(uintptr_t)a->pAllocParms;
             pthread_mutex_lock(&imex_mu);
-            int ev = import_event(a->hRoot);
+            int slot = import_event(a->hRoot);
+            if (slot >= 0) import_ref.slot = slot, import_ref.gen = __atomic_load_n(&evs_gen, __ATOMIC_SEQ_CST);
             pthread_mutex_unlock(&imex_mu);
-            if (ev >= 0) {
-                import_ev = ev;
-                p->pOsEvent = (uint64_t)ev;
+            int e = slot >= 0 ? ev_use() : -1;
+            if (e >= 0) {
+                p->pOsEvent = (uint64_t)e;
                 a->status = 0;
-                if ((r = real_ioctl(fd, req, arg)) != 0) return r;
+                r = real_ioctl(fd, req, arg);
+                ev_done();
+                if (r) return r;
             }
         }
         if (!a->status && a->hClass == NV01_ROOT_CLIENT) {
             pthread_mutex_lock(&imex_mu);
-            roots[n_roots % N_ROOTS].fd = fd;
+            roots[n_roots % N_ROOTS].due = 0;
             roots[n_roots++ % N_ROOTS].h = a->hObjectNew;
             /* A root client libcuda's restore re-creates: subscribe it at
              * once, before the restore re-creates its memory exports,
@@ -300,10 +399,14 @@ int ioctl(int fd, unsigned long req, ...)
     return r;
 }
 
+/* 1 with a use counted (ev_done after the call) when this thread's
+ * import event stands in for libcuda's fd -1. */
 static int stand_in(struct pollfd *fds, nfds_t n)
 {
-    if (n != 1 || fds[0].fd != -1 || import_ev < 0) return 0;
-    fds[0].fd = import_ev;
+    if (n != 1 || fds[0].fd != -1) return 0;
+    int ev = ev_use();
+    if (ev < 0) return 0;
+    fds[0].fd = ev;
     fds[0].events = POLLIN;
     return 1;
 }
@@ -315,7 +418,7 @@ int poll(struct pollfd *fds, nfds_t n, int timeout)
         real = (int (*)(struct pollfd *, nfds_t, int))real_dlsym()(RTLD_NEXT, "poll");
     }
     int s = stand_in(fds, n), r = real(fds, n, timeout);
-    if (s) fds[0].fd = -1;
+    if (s) fds[0].fd = -1, ev_done();
     return r;
 }
 
@@ -326,33 +429,23 @@ int ppoll(struct pollfd *fds, nfds_t n, const struct timespec *ts, const sigset_
         real = (int (*)(struct pollfd *, nfds_t, const struct timespec *, const sigset_t *))real_dlsym()(RTLD_NEXT, "ppoll");
     }
     int s = stand_in(fds, n), r = real(fds, n, ts, mask);
-    if (s) fds[0].fd = -1;
+    if (s) fds[0].fd = -1, ev_done();
     return r;
 }
 
-/* After a restore: subscribe the process's root clients to the channel
- * again. libcuda's is among them, next to others (NVML's); stale ones are
- * refused (invalid client). Returns 0 if one was subscribed, or if libcuda
- * never was. */
-static int imex_resubscribe(void)
+/* After a restore ("load"): the process's root clients are to be
+ * subscribed to the channel again, each in the next ioctl of libcuda's
+ * that names it (imex_due_call), on that call's fd: the shim holds no fd
+ * of libcuda's to subscribe them with now. libcuda's is among them, next
+ * to others (NVML's); a stale one is never named again. Nothing to do if
+ * libcuda never subscribed. */
+static void imex_resubscribe(void)
 {
     pthread_mutex_lock(&imex_mu);
-    int ok = !imex_path[0], ch = ok ? -1 : open(imex_path, O_RDONLY | O_CLOEXEC), ns = 0;
-    uint32_t st = 0;
-    for (unsigned i = 0; ch >= 0 && i < N_ROOTS && i < n_roots; i++) {
-        unsigned k = (n_roots - 1 - i) % N_ROOTS;
-        struct rm_subscribe s = { (uint64_t)ch, (uint32_t)-1, 0 };
-        struct rm_control c = { roots[k].h, roots[k].h, CMD_SUBSCRIBE_IMEX, 0, (uint64_t)(uintptr_t)&s, sizeof(s), 0 };
-        if (real_ioctl(roots[k].fd, NV_IOC(NV_ESC_RM_CONTROL, struct rm_control), &c) == 0 && !(st = c.status))
-            ns++;
-    }
-    ok |= ns > 0;
-    if (ch >= 0) close(ch);
-    if (!ok) logf_("IMEX channel %s: subscribing again failed (status %#x)", imex_path, st);
-    else if (getenv("NVSNAP_GPUSHARE_DEBUG"))
-        logf_("IMEX channel '%s': subscribed %d of %u root client(s) again", imex_path, ns, n_roots);
+    int due = 0;
+    for (unsigned i = 0; imex_path[0] && i < N_ROOTS && i < n_roots; i++) roots[i].due = 1, due++;
+    __atomic_store_n(&imex_due, due, __ATOMIC_SEQ_CST);
     pthread_mutex_unlock(&imex_mu);
-    return ok ? 0 : -1;
 }
 
 /* Wrapped functions: real pointer, set from whichever lookup path the
@@ -4091,7 +4184,15 @@ static void log_left_to_driver(void)
           nm[0], bm[0] >> 20, nm[1], bm[1] >> 20, nm[2], bm[2] >> 20);
 }
 
+static void do_release_locked(char *reply, size_t n, const char *args);
+/* The events retired in it may be used again after (evs_reopen), whatever
+ * it answered. */
 static void do_release(char *reply, size_t n, const char *args)
+{
+    do_release_locked(reply, n, args);
+    evs_reopen();
+}
+static void do_release_locked(char *reply, size_t n, const char *args)
 {
     release_untouched = 1;
     if (lock_ctl()) {
@@ -4140,6 +4241,15 @@ static void do_release(char *reply, size_t n, const char *args)
      * mu (see "Locking"); "hold" closes only the launch gate. */
     if (!gated || !__atomic_load_n(&mgate.closed, __ATOMIC_SEQ_CST)) {
         snprintf(reply, n, "err not quiesced");
+        pthread_mutex_unlock(&mu);
+        return;
+    }
+    /* Our import events (see ioctl) are closed below: no thread may be
+     * using one then. Retired now, before anything changes; a use that
+     * does not end within 2 s refuses (busy, retried). */
+    if (evs_retire(2000)) {
+        evs_reopen();
+        snprintf(reply, n, "err busy (a driver call is waiting on an import event of the shim's)");
         pthread_mutex_unlock(&mu);
         return;
     }

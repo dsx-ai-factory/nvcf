@@ -81,6 +81,12 @@ static void drop_hook(void);
 /* "burst": a handoff's sender waits here, before it closes its copy of
  * the app's table, while ksend_hold is set (a slow close: many app fds). */
 static volatile int ksend_hold;
+/* "evreuse", "evbusy": the GPU device files import events are made from
+ * (a file of the test's), and a use of one held in ev_use while ev_hold. */
+static char ev_dev[64];
+#define GPUSHARE_NVIDIA_DEV ev_dev
+static volatile int ev_hold, ev_in;
+#define GPUSHARE_EV_USE_HOOK(fd) do { if (ev_hold) { ev_in = 1; for (int i_ = 0; ev_hold && i_ < 5000; i_++) usleep(1000); } } while (0)
 #define GPUSHARE_KSEND_CLOSE_HOOK() do { while (__atomic_load_n(&ksend_hold, __ATOMIC_SEQ_CST)) usleep(1000); } while (0)
 /* R1': every close, dup2/dup3 target and write the shim makes is checked
  * against the numbers the app owns (app_owned, set by the "appowned"
@@ -395,6 +401,73 @@ static void *start_ctl_thread(void *a)
     start_ctl();
     return a;
 }
+/* The driver for "evreuse" and "evbusy" (in place of the real ioctl):
+ * an OS event is registered on any file; a fabric import finds its event
+ * only when given an open fd; any other 'F' request on a number other
+ * than libcuda's device file is recorded (ev_seen_fd), as a stand-in's. */
+static int ev_libcuda_fd = -1, ev_seen_fd = -2, sub_fds[16], n_sub;
+static int fake_ioctl(int fd, unsigned long req, ...)
+{
+    va_list ap;
+    va_start(ap, req);
+    void *arg = va_arg(ap, void *);
+    va_end(ap);
+    if (req == NV_IOC(NV_ESC_RM_CONTROL, struct rm_control) && ((struct rm_control *)arg)->cmd == CMD_SUBSCRIBE_IMEX) {
+        if (n_sub < 16) sub_fds[n_sub++] = fd;  /* a subscription, on fd */
+        ((struct rm_control *)arg)->status = 0;
+        return 0;
+    }
+    if (req == NV_IOC(NV_ESC_ALLOC_OS_EVENT, struct rm_os_event)) { ((struct rm_os_event *)arg)->status = 0; return 0; }
+    if (req == NV_IOC(NV_ESC_RM_ALLOC, struct rm_alloc)) {
+        struct rm_alloc *a = arg;
+        if (a->hClass == NV00F9_MEMORY_FABRIC_IMPORT_V2) {
+            struct rm_fabric_import *p = (void *)(uintptr_t)a->pAllocParms;
+            int e = (int)(long long)p->pOsEvent;
+            a->status = e >= 0 && fcntl(e, F_GETFD) >= 0 ? 0 : NV_ERR_OBJECT_NOT_FOUND;
+        }
+        return 0;
+    }
+    if (((req >> 8) & 0xff) == 'F' && fd != ev_libcuda_fd) {
+        __atomic_store_n(&ev_seen_fd, fd, __ATOMIC_SEQ_CST);
+        if (fd < 0) { errno = EBADF; return -1; }
+        return 0;
+    }
+    return (int)syscall(SYS_ioctl, fd, req, arg);
+}
+/* libcuda's thread: a fabric import (the shim gives it an import event),
+ * then, told to (ev_stage 2), a wait on its OS event as libcuda makes it
+ * after a restore: poll and an 'F' ioctl on fd -1. */
+static volatile int ev_stage, ev_num = -1, ev_import_status = -1, ev_poll = -9, ev_ioctl = -9;
+static void *ev_thread(void *arg)
+{
+    (void)arg;
+    struct rm_fabric_import fp = { .pOsEvent = (uint64_t)-1 };
+    struct rm_alloc a = { .hRoot = 7, .hClass = NV00F9_MEMORY_FABRIC_IMPORT_V2, .pAllocParms = (uint64_t)(uintptr_t)&fp };
+    ioctl(ev_libcuda_fd, NV_IOC(NV_ESC_RM_ALLOC, struct rm_alloc), &a);
+    ev_import_status = (int)a.status;
+    ev_num = (int)(long long)fp.pOsEvent;
+    __atomic_store_n(&ev_stage, 1, __ATOMIC_SEQ_CST);
+    for (int i = 0; __atomic_load_n(&ev_stage, __ATOMIC_SEQ_CST) < 2 && i < 10000; i++) usleep(1000);
+    struct pollfd q = { -1, POLLIN, 0 };
+    ev_poll = poll(&q, 1, 0);
+    int x = 0;
+    ev_ioctl = ioctl(-1, NV_IOC(1, int), &x);
+    __atomic_store_n(&ev_stage, 3, __ATOMIC_SEQ_CST);
+    return NULL;
+}
+static int ev_setup(char *dir)
+{
+    if (!mkdtemp(dir)) return -1;
+    char f[96];
+    snprintf(ev_dev, sizeof(ev_dev), "%s/nvidia", dir);
+    snprintf(f, sizeof(f), "%s/nvidia0", dir);
+    int d = open(f, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    if (d < 0) return -1;
+    ev_libcuda_fd = d;
+    real_ioctl = fake_ioctl;
+    return 0;
+}
+static void ev_wait_stage(int st) { for (int i = 0; __atomic_load_n(&ev_stage, __ATOMIC_SEQ_CST) < st && i < 10000; i++) usleep(1000); }
 static void *importer(void *arg)
 {
     CUmemGenericAllocationHandle h = 0;
@@ -922,6 +995,118 @@ int main(int argc, char **argv)
         cycles_result(n0, bad);
         return 0;
     }
+    if (!strcmp(c, "evreuse")) {
+        /* After a restore libcuda waits on an import event of the shim's
+         * (its own fd is -1). "release" closes the event; the app opens a
+         * pipe that lands at its number and writes to it; then libcuda's
+         * thread waits on its event again (poll, ioctl on -1). Nothing of
+         * it may reach the app's pipe. */
+        char dir[] = "/tmp/gsevXXXXXX";
+        if (ev_setup(dir)) return 3;
+        start_ctl();
+        settled_count();
+        pthread_t t;
+        pthread_create(&t, NULL, ev_thread, NULL);
+        ev_wait_stage(1);
+        int e = ev_num, e_open = e >= 0 && fcntl(e, F_GETFD) >= 0;
+        char q[256] = "", r[256] = "";
+        ctl("quiesce", q, sizeof(q));
+        ctl("release", r, sizeof(r));
+        int closed = e >= 0 && fcntl(e, F_GETFD) < 0;
+        int p[2] = { -1, -1 }, mine = -1;
+        for (int i = 0; i < 64 && mine < 0; i++) {
+            if (pipe2(p, O_CLOEXEC)) return 3;
+            mine = p[0] == e ? p[0] : p[1] == e ? p[1] : -1;
+        }
+        int w = mine == p[0] ? p[1] : p[0];
+        struct stat s0;
+        if (mine < 0 || fstat(mine, &s0)) { printf("app_pipe_at_event=0\n"); return 3; }
+        if (mine == p[1]) { printf("app_pipe_at_event=write_end\n"); return 3; }
+        if (write(w, "abc", 3) != 3) return 3;
+        __atomic_store_n(&ev_stage, 2, __ATOMIC_SEQ_CST);
+        ev_wait_stage(3);
+        pthread_join(t, NULL);
+        struct stat s1;
+        char got[8] = "";
+        int same = fstat(mine, &s1) == 0 && s1.st_ino == s0.st_ino && s1.st_dev == s0.st_dev;
+        ssize_t k = read(mine, got, sizeof(got) - 1);
+        got[k < 0 ? 0 : k] = 0;
+        ctl("resume", r, sizeof(r));
+        sp(q);
+        printf("import_status=%d event=%d event_open=%d released_closed=%d app_pipe=%d poll=%d ioctl=%d seen_fd=%d "
+               "pipe_same=%d pipe_data=%s quiesce=%.20s\n", ev_import_status, e, e_open, closed, mine, ev_poll, ev_ioctl,
+               ev_seen_fd, same, got[0] ? got : "none", q);
+        return 0;
+    }
+    if (!strcmp(c, "imexresub")) {
+        /* libcuda creates a root client on its device file (the shim
+         * subscribes it in that call), later closes that file, and the app
+         * opens a pipe at its number. "load" then has the root clients
+         * subscribed again: never on the app's pipe, and on the fd of
+         * libcuda's next call that names the client. */
+        char dir[] = "/tmp/gsevXXXXXX";
+        if (ev_setup(dir)) return 3;
+        snprintf(imex_path, sizeof(imex_path), "%s/nvidia0", dir);  /* the channel: any file */
+        int d1 = ev_libcuda_fd;
+        struct rm_alloc a = { .hClass = NV01_ROOT_CLIENT, .hObjectNew = 0x55 };
+        ioctl(d1, NV_IOC(NV_ESC_RM_ALLOC, struct rm_alloc), &a);
+        int at_create = n_sub == 1 && sub_fds[0] == d1;
+        close(d1);
+        int p[2];
+        if (pipe2(p, O_CLOEXEC)) return 3;
+        int mine = p[0] == d1 ? p[0] : p[1] == d1 ? p[1] : -1;
+        if (mine < 0) { printf("app_pipe_at_number=0\n"); return 3; }
+        int before = n_sub;
+        imex_resubscribe();  /* as "load" does */
+        int at_load_on_pipe = 0;
+        for (int i = before; i < n_sub; i++) at_load_on_pipe += sub_fds[i] == mine;
+        int after_load = n_sub - before;
+        char f[96];
+        snprintf(f, sizeof(f), "%s/nvidia0", dir);
+        int d2 = open(f, O_RDWR | O_CLOEXEC);
+        while (d2 >= 0 && d2 <= mine) d2 = fcntl(d2, F_DUPFD_CLOEXEC, mine + 1);
+        ev_libcuda_fd = d2;
+        struct rm_control cc = { 0x55, 0x55, 0x1234, 0, 0, 0, 0 };
+        int b2 = n_sub;
+        ioctl(d2, NV_IOC(NV_ESC_RM_CONTROL, struct rm_control), &cc);  /* libcuda's next call on the client */
+        int on_next = n_sub - b2 == 1 && sub_fds[b2] == d2;
+        int b3 = n_sub;
+        ioctl(d2, NV_IOC(NV_ESC_RM_CONTROL, struct rm_control), &cc);
+        printf("at_create=%d load_subscribes_on_app_pipe=%d load_subscribes_at_once=%d on_next_call=%d again_after=%d\n",
+               at_create, at_load_on_pipe, after_load, on_next, n_sub - b3);
+        return 0;
+    }
+    if (!strcmp(c, "evbusy")) {
+        /* libcuda's thread is using its import event (held in ev_use) when
+         * "release" comes: the release refuses (busy) and closes nothing;
+         * once the use ends, a release closes it. */
+        char dir[] = "/tmp/gsevXXXXXX";
+        if (ev_setup(dir)) return 3;
+        start_ctl();
+        pthread_t t;
+        pthread_create(&t, NULL, ev_thread, NULL);
+        ev_wait_stage(1);
+        int e = ev_num;
+        ev_hold = 1;
+        __atomic_store_n(&ev_stage, 2, __ATOMIC_SEQ_CST);
+        for (int i = 0; !ev_in && i < 5000; i++) usleep(1000);
+        char q[256] = "", r1[256] = "", r2[256] = "", r3[256];
+        ctl("quiesce", q, sizeof(q));
+        double t0 = now_s();
+        ctl("release", r1, sizeof(r1));
+        double dt = now_s() - t0;
+        int open_during = e >= 0 && fcntl(e, F_GETFD) >= 0 && link_is(e, ev_dev);
+        ev_hold = 0;
+        ev_wait_stage(3);
+        pthread_join(t, NULL);
+        ctl("release", r2, sizeof(r2));
+        int closed_after = e >= 0 && fcntl(e, F_GETFD) < 0;
+        ctl("resume", r3, sizeof(r3));
+        sp(r1), sp(r2);
+        printf("event=%d held=%d release1=%.70s secs=%.1f open_during=%d release2=%.20s closed_after=%d poll=%d\n", e,
+               ev_in, r1, dt, open_during, r2, closed_after, ev_poll);
+        return 0;
+    }
     if (!strcmp(c, "leasefork")) {
         /* An ordinary app: the control thread ends a lease ("resume" after
          * "hold"); between its close of the lease pidfd and anything after
@@ -1243,6 +1428,164 @@ class ImportKeeper(unittest.TestCase):
                     bad.append("%s:%d: close(%s)" % (name, src.count("\n", 0, m.start()) + 1, m.group(1)))
         self.assertTrue({"lease_fd", "listen_fd", "evs"} <= seen, "the guard no longer finds the shim's fd globals: %s" % seen)
         self.assertEqual(bad, [], "close of a shim fd global outside shim_fd_close: %s" % bad)
+
+    # The IMEX OS events (review of b18bf8b55, item 1).
+
+    def test_a_released_import_event_never_reaches_the_app_file_at_its_number(self):
+        """release closes the event libcuda waits on; the app's pipe lands
+        at its number; libcuda's thread then polls and ioctls on -1. The
+        pipe is untouched (same file, its data unread) and the driver sees
+        no request on it."""
+        out = self.probe("evreuse")
+        self.assertEqual((out["import_status"], out["event_open"], out["released_closed"]), ("0", "1", "1"), out)
+        self.assertEqual(out["app_pipe"], out["event"], out)
+        self.assertEqual((out["pipe_same"], out["pipe_data"]), ("1", "abc"), "the app's pipe was touched: %s" % out)
+        self.assertEqual(out["poll"], "0", "libcuda's poll on -1 was given the app's pipe: %s" % out)
+        self.assertNotEqual(out["seen_fd"], out["app_pipe"], "an ioctl on -1 reached the app's pipe: %s" % out)
+        self.assertEqual(out["seen_fd"], "-1", out)
+
+    def test_release_refuses_while_a_driver_call_uses_an_import_event(self):
+        out = self.probe("evbusy")
+        self.assertEqual(out["held"], "1", out)
+        self.assertTrue(out["release1"].startswith("err_busy_(a_driver_call"), out)
+        self.assertEqual(out["open_during"], "1", "release closed an event a driver call was using: %s" % out)
+        self.assertTrue(out["release2"].startswith("ok_released"), out)
+        self.assertEqual(out["closed_after"], "1", out)
+
+    def test_load_subscribes_root_clients_on_libcudas_next_call_not_a_stored_number(self):
+        out = self.probe("imexresub")
+        self.assertEqual(out["at_create"], "1", out)
+        self.assertEqual(out["load_subscribes_on_app_pipe"], "0", "load subscribed on the app's pipe: %s" % out)
+        self.assertEqual(out["load_subscribes_at_once"], "0", out)
+        self.assertEqual((out["on_next_call"], out["again_after"]), ("1", "0"), out)
+
+    # Every int a library keeps beyond one call (file scope, __thread, a
+    # struct field) whose name says it holds an fd number, by role. "owner":
+    # the shim's own file, its only copy (closed through shim_fd_close or
+    # with its object). "keeper": a number in the keeper's table, never the
+    # app's. "handoff": a number held only while its owner waits on the
+    # handoff it names. "identity": an app-owned number kept only as a key,
+    # compared and printed, never handed to a call. "index": not an fd.
+    FD_FIELDS = {
+        ("gpushare.c", "evs", "fd"): "owner: the IMEX OS event; read only through ev_use",
+        ("gpushare.c", "", "lease_fd"): "owner",
+        ("gpushare.c", "", "listen_fd"): "owner",
+        ("nvsnap_ibv.c", "vctx", "wake"): "owner: the context's eventfd, closed with it",
+        ("gpushare.c", "ucopy", "slot"): "keeper",
+        ("gpushare.c", "exp", "slot"): "keeper",
+        ("gpushare.c", "kref", "slot"): "keeper",
+        ("gpushare.c", "rref", "slot"): "keeper",
+        ("gpushare.c", "", "kdrops"): "keeper",
+        ("gpushare.c", "kwhose", "fd"): "keeper: the keeper's dup, given to its kwhose thread",
+        ("gpushare.c", "kq", "num"): "handoff: the asker's number while it waits in kreq",
+        ("gpushare.c", "kstart", "probe"): "handoff: the creator's number while it waits for the keeper",
+        ("gpushare.c", "ksend", "fd"): "handoff: the sender thread's own dup",
+        ("nvsnap_ibv.c", "kfile", "f"): "handoff: the context's numbers, handed over in the same call",
+        ("gpushare.c", "rref", "fd"): "identity",
+        ("gpushare.c", "import_ref", "slot"): "index: into evs, with its generation",
+        ("nvsnap_ibv.c", "vqp", "slot"): "index: into qslots",
+        ("nvsnap_ibv.c", "vctx", "v"): "none: the context NCCL sees carries -1 for both numbers",
+    }
+    FD_NAME = re.compile(r"^(?:\w*fds?|fd\w*|\w*_fd\w*|wake|slot|num|probe|ev|evfd|sock\w*)$")
+
+    @staticmethod
+    def _c_source(name):
+        with open(os.path.join(F.SRC, name)) as f:
+            src = f.read()
+        src = re.sub(r"/\*.*?\*/", lambda m: re.sub(r"[^\n]", " ", m.group(0)), src, flags=re.S)
+        src = re.sub(r"//[^\n]*", lambda m: " " * len(m.group(0)), src)
+        # A directive ends a statement (the declaration after it starts anew).
+        return re.sub(r"^[ \t]*#(?:[^\n]*\\\n)*[^\n]*",
+                      lambda m: ";" + re.sub(r"[^\n]", " ", m.group(0))[1:], src, flags=re.M)
+
+    @staticmethod
+    def _close_brace(src, i):
+        d = 0
+        for j in range(i, len(src)):
+            d += {"{": 1, "}": -1}.get(src[j], 0)
+            if d == 0:
+                return j
+        raise AssertionError("unbalanced braces at %d" % i)
+
+    def _fd_fields(self, name):
+        """(container, field, thread-local) of every int kept beyond a call
+        whose name looks like an fd number, and every struct ibv_context
+        copied by value (its cmd_fd and async_fd)."""
+        src, out = self._c_source(name), set()
+
+        def decls(body, key, thread):
+            for d in re.sub(r"\{[^{}]*\}", ";", body).split(";"):
+                d = re.sub(r"\[[^]]*\]|=[^,]*", "", d).strip()
+                m = re.match(r"(?:volatile |unsigned |const )*int\s+([\w\s,*]+)$", d)
+                for v in (m.group(1).replace("*", "").split(",") if m else []):
+                    if self.FD_NAME.match(v.strip()):
+                        out.add((key, v.strip(), thread))
+                m = re.match(r"struct ibv_context\s+(\w+)$", d)
+                if m:
+                    out.add((key, m.group(1), thread))
+
+        for m in re.finditer(r"\bstruct\s*(\w*)\s*\{", src):
+            end = self._close_brace(src, m.end() - 1)
+            var = re.match(r"\s*(\w+)", src[end + 1:])
+            key = m.group(1) or (var.group(1) if var else "?")
+            thread = "__thread" in src[src.rfind("\n", 0, m.start()) + 1:m.start()]
+            decls(src[m.end():end], key, thread)
+            for inner in re.finditer(r"struct\s*\{([^{}]*)\}\s*(\w+)", src[m.end():end]):
+                decls(inner.group(1), "%s.%s" % (key, inner.group(2)), thread)
+        top, i = [], 0  # file scope: every brace block blanked
+        while i < len(src):
+            if src[i] == "{":
+                i = self._close_brace(src, i) + 1
+                top.append(";")
+                continue
+            top.append(src[i])
+            i += 1
+        for st in "".join(top).split(";"):
+            st = st.strip()
+            m = re.match(r"(?:static\s+)?((?:__thread\s+|volatile\s+|unsigned\s+)*)int\s+([^()]+)$", st)
+            for v in (re.sub(r"\[[^]]*\]|=[^,]*", "", m.group(2)).split(",") if m else []):
+                if self.FD_NAME.match(v.strip()):
+                    out.add(("", v.strip(), "__thread" in m.group(1)))
+            m = re.match(r"VEC\(int,\s*(\w+)\)", st)
+            if m:
+                out.add(("", m.group(1), False))
+        return out
+
+    def test_no_fd_number_is_kept_outside_its_owning_slot(self):
+        """Source guard (review of b18bf8b55, item 1): every fd number a
+        library keeps beyond one call is in FD_FIELDS, by role; a new one
+        fails until it is classified. No thread keeps an fd number (a
+        thread-local copy outlived the slot's close: import_ev). The IMEX
+        event's slot is read only by ev_use (under the use count release
+        waits on), import_event and release's shim_fd_close; an identity
+        key is only compared or printed."""
+        found = set()
+        for name in ("gpushare.c", "nvsnap_ibv.c", "nvsnap_rdma_users.c"):
+            for key, field, thread in self._fd_fields(name):
+                role = self.FD_FIELDS.get((name, key, field), "")
+                found.add((name, key, field))
+                self.assertTrue(role, "%s: %s.%s holds an fd number outside a classified slot (FD_FIELDS)"
+                                % (name, key or "<file scope>", field))
+                self.assertFalse(thread and not role.startswith("index"),
+                                 "%s: thread-local %s.%s keeps an fd number" % (name, key, field))
+        self.assertEqual(set(self.FD_FIELDS) - found, set(), "FD_FIELDS lists what the sweep no longer finds")
+        src = self._c_source("gpushare.c")
+        funcs = [(m.start(), m.group(1)) for m in re.finditer(r"^[a-z_][^;{(=]*?\b(\w+)\(", src, re.M)]
+
+        def func_at(pos):
+            return [n for p, n in funcs if p < pos][-1]
+        uses = [(func_at(m.start()), src[src.rfind("\n", 0, m.start()):src.find("\n", m.end())].strip())
+                for m in re.finditer(r"\bevs\[[^]]*\]\.fd\b", src)]
+        self.assertEqual({f for f, _ in uses}, {"ev_use", "import_event", "do_release_locked"},
+                         "the IMEX event's number is read outside ev_use: %s" % uses)
+        self.assertTrue(all("shim_fd_close(&evs[" in l for f, l in uses if f == "do_release_locked"), uses)
+        for m in re.finditer(r"\brrefs\[[^]]*\]\.fd\b", src):
+            stmt = src[max(src.rfind(c, 0, m.start()) for c in ";{}") + 1:src.find(";", m.end())]
+            self.assertTrue(re.match(r"\s*==", src[m.end():]) or stmt.strip().startswith("snprintf("),
+                            "an identity key (rrefs[].fd) is used as an fd: %s" % stmt.strip())
+        ibv = self._c_source("nvsnap_ibv.c")
+        self.assertEqual(re.findall(r"c->v\.(?:cmd|async)_fd = ([^;]*);", ibv), ["-1", "-1"])
+        self.assertNotRegex(src, r"\bimport_ev\b", "a thread-local copy of the IMEX event's number came back")
 
     def test_child_without_atfork_handlers_forgets_the_inherited_lease(self):
         """_Fork runs no atfork handler: the child's first start_ctl sees the

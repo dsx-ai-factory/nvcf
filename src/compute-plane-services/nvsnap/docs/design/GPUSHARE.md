@@ -942,7 +942,8 @@ rollback.
     `cuIpcOpenMemHandle`), each closed by the shim right after the driver
     call; the dma-buf fd `libnvsnap_ibv` gets from CUDA to register GPU
     memory again at restore (`ibv_reg_dmabuf_mr`); and the IMEX OS event,
-    held from the first cross-node import until `release` closes it.
+    held from the first cross-node import until `release` closes it (no
+    thread keeps a copy of its number; see IMEX and fabric handles).
 - Exported fds the app keeps: each export's fd is first handed to a keeper
   thread (`nvsnap-gs-keep`) with its own fd table, which the app cannot close
   or reuse. Nothing of the keeper's is ever in the app's fd table: its
@@ -1099,9 +1100,21 @@ rollback.
   libcuda does not renew it, so fabric create, import and multicast fail with
   `NOT_PERMITTED`. The shim watches libcuda's ioctls and subscribes each root
   client the restore creates (`NV0000_CTRL_CMD_CLIENT_SUBSCRIBE_TO_IMEX_CHANNEL`),
-  and again at `load`. Because the restore also closes the OS-event device
-  file libcuda waits on for cross-node imports, the shim registers its own and
-  has libcuda wait on it (`poll`/`ppoll` on fd -1), closing it at `release`.
+  on the fd of the call that creates it. `load` marks every known root
+  client due, and the shim subscribes each again on the fd of libcuda's next
+  call that names it (inside that call); it keeps only the client handles,
+  never an fd number libcuda may since have closed and the app reused.
+  Because the restore also closes the OS-event device file libcuda waits on
+  for cross-node imports, the shim registers its own and has libcuda wait on
+  it (`poll`/`ppoll`/`ioctl` on fd -1), closing it at `release`. A thread
+  keeps only a reference to its event (slot and generation), resolved to
+  the fd for each call with a use counted. `release` first makes every
+  reference stale and waits up to 2 s for the uses in progress; if one is
+  still running it refuses (`err busy`) and closes nothing, so a close
+  never overlaps a use and a stale reference is never resolved to a number
+  the app has since reused. `test_import_keeper.py` covers this
+  (`evreuse`, `evbusy`, `imexresub`, and a source check that no fd number
+  is kept outside its owning slot).
   Memory shared as fabric handles is copied into a new allocation at `load`
   before it is exported again. Fabric-capable memory still cannot be exported
   as a POSIX fd after a restore, and with an IMEX channel NCCL, PyTorch and
