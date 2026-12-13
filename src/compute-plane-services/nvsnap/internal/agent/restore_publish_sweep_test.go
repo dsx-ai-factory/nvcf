@@ -76,9 +76,10 @@ type writeFaults struct {
 	seen     []writeKey
 	hit      *writeKey
 	takeover func()
-	// before runs, under no client lock but the one faulted, just before
-	// the fault: the test snapshots what was committed then.
-	before func()
+	// before runs just before the fault, under w.mu: the test snapshots
+	// whether the restore was committed then (atFault).
+	before  func() bool
+	atFault bool
 	kc     *k8sfake.Clientset
 	dyn    *dynamicfake.FakeDynamicClient
 	// gone: the objects the fault itself deleted (resource/ns/name).
@@ -140,8 +141,17 @@ func (w *writeFaults) arm() {
 	w.mu.Unlock()
 }
 
+// sweptResources are the resources a restore's publication writes: its
+// records, its pods and its routes. Nothing else is counted or faulted,
+// so the N-th write is the same write on every run: the event broadcaster
+// writes Events asynchronously, at no fixed place among them.
+var sweptResources = map[string]bool{"configmaps": true, "pods": true, "dynamoworkermetadatas": true}
+
 func writeKeyOf(a k8stesting.Action) (writeKey, bool) {
 	k := writeKey{verb: a.GetVerb(), resource: a.GetResource().Resource, sub: a.GetSubresource(), ns: a.GetNamespace()}
+	if !sweptResources[k.resource] {
+		return k, false
+	}
 	switch t := a.(type) {
 	case k8stesting.CreateAction:
 		if o, ok := t.GetObject().(metav1.Object); ok {
@@ -188,10 +198,10 @@ func (w *writeFaults) react(a k8stesting.Action) (bool, runtime.Object, error) {
 	}
 	w.mu.Lock()
 	w.hit = &k
-	w.mu.Unlock()
 	if w.before != nil {
-		w.before()
+		w.atFault = w.before()
 	}
+	w.mu.Unlock()
 	gr := corev1.SchemeGroupVersion.WithResource(k.resource).GroupResource()
 	switch w.kind {
 	case faultError:
@@ -214,6 +224,22 @@ func (w *writeFaults) react(a k8stesting.Action) (bool, runtime.Object, error) {
 		}
 	}
 	return false, nil, nil
+}
+
+// result is what the run saw, read under w.mu: the write faulted, whether
+// the restore was committed at it, and the objects the fault deleted.
+func (w *writeFaults) result() (hit *writeKey, atFault bool, gone map[string]bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	gone = map[string]bool{}
+	for k, v := range w.gone {
+		gone[k] = v
+	}
+	if w.hit != nil {
+		h := *w.hit
+		hit = &h
+	}
+	return hit, w.atFault, gone
 }
 
 func (w *writeFaults) writes() []writeKey {
@@ -336,7 +362,7 @@ func runGroupSweep(t *testing.T, at int, kind faultKind) groupSweepRun {
 	}
 	w := newWriteFaults(f.kc, dyn, at, kind)
 	run := groupSweepRun{f: f, ranks: ranks}
-	w.before = func() { run.atFault = restoredNow() }
+	w.before = restoredNow
 	w.takeover = func() {
 		// A newer attempt of the instance: a new leader pod and its entry,
 		// written straight to the tracker (this runs inside a reactor).
@@ -362,7 +388,8 @@ func runGroupSweep(t *testing.T, at int, kind faultKind) groupSweepRun {
 		return &GroupRestoreResult{}, nil
 	}
 	f.run(t)
-	run.writes, run.hit, run.logs, run.gone = w.writes(), w.hit, logs.String(), w.gone
+	run.writes, run.logs = w.writes(), logs.String()
+	run.hit, run.atFault, run.gone = w.result()
 	run.committed = run.atFault || restoredNow()
 	run.routes = routesOwnedBy(t, dyn, "fn", ranks["kimi-0"], ranks["kimi-1"])
 	return run
@@ -512,7 +539,7 @@ func runLoneSweepWith(t *testing.T, at int, kind faultKind, lf loneFaults) loneS
 	w := newWriteFaults(kc, dyn, at, kind)
 	w.failAlso = lf.failAlso
 	run.undoFaulted, run.dropFaulted = lf.failAlso != nil, lf.recordDrop != nil
-	w.before = func() { run.atFault = markedNow() }
+	w.before = markedNow
 	w.takeover = func() {
 		// The pod replaced under its name: a rollout's new pod, not
 		// restored, with a new UID.
@@ -536,7 +563,8 @@ func runLoneSweepWith(t *testing.T, at int, kind faultKind, lf loneFaults) loneS
 		return &RestoreResult{}, nil
 	}
 	a.criuRestorer().restore(ctx, "sr-1", "fn-0", loneUID, "abc__20261008-101010", "main", "k1", true)
-	run.writes, run.hit, run.logs = w.writes(), w.hit, logs.String()
+	run.writes, run.logs = w.writes(), logs.String()
+	run.hit, run.atFault, _ = w.result()
 	run.committed = run.atFault || markedNow()
 	run.routes = routesOwnedBy(t, dyn, "sr-1", loneUID)
 	_, run.localRecorded = a.criuRestorer().restoredRecordOf(loneUID)
@@ -766,5 +794,25 @@ func TestRestorePublish_ACommitThatFailsIsNotCommitted(t *testing.T) {
 				t.Errorf("restored %d, failed %d, undone %d; want 0, 1, 1", restored, failed, undone)
 			}
 		})
+	}
+}
+
+// The sweep counts and faults only the publication's own writes: an Event
+// the broadcaster writes, at no fixed place, is neither counted nor
+// faulted, so the N-th write is the same on every run.
+func TestRestorePublishSweep_CountsOnlyThePublicationsWrites(t *testing.T) {
+	kc, dyn := k8sfake.NewSimpleClientset(), fakeDyn()
+	w := newWriteFaults(kc, dyn, 1, faultError)
+	w.arm()
+	ev := &corev1.Event{ObjectMeta: metav1.ObjectMeta{Namespace: "fn", Name: "kimi-0.1"}}
+	if _, err := kc.CoreV1().Events("fn").Create(context.Background(), ev, metav1.CreateOptions{}); err != nil {
+		t.Errorf("an Event was faulted: %v", err)
+	}
+	cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: "nvsnap-system", Name: "x"}}
+	if _, err := kc.CoreV1().ConfigMaps("nvsnap-system").Create(context.Background(), cm, metav1.CreateOptions{}); err == nil {
+		t.Error("the first publication write was not faulted: the Event was counted")
+	}
+	if got := w.writes(); len(got) != 1 || got[0].resource != "configmaps" {
+		t.Errorf("counted %v; want only the ConfigMap", got)
 	}
 }
