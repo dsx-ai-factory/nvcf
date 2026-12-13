@@ -471,6 +471,15 @@ func (a *Agent) groupRestore(ctx context.Context, req GroupRestoreRequest, log *
 	ex := <-exchanged
 	res.Fabric.Exchanged, res.Fabric.Handles = ex.Exchanged, ex.Handles
 
+	return a.groupRestoreOutcome(ctx, req, res, log)
+}
+
+// groupRestoreOutcome is the outcome of a group restore whose members
+// ended as res says: nil when every member restored, or when every member
+// refused as already running its engine and req lets that count as
+// restored (refusalCountsAsRestored); otherwise the failure, with the
+// failed members' pods deleted unless req keeps them.
+func (a *Agent) groupRestoreOutcome(ctx context.Context, req GroupRestoreRequest, res *GroupRestoreResult, log *logrus.Entry) (*GroupRestoreResult, error) {
 	var failed []string
 	for _, m := range res.Members {
 		if m.Error != "" {

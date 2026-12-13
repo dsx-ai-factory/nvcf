@@ -28,4 +28,21 @@ func TestRestoreGroup_EveryMemberRefusedIsAFailure(t *testing.T) {
 	if refusalCountsAsRestored(*got, ms) {
 		t.Errorf("a group restore (restoreGroup's request) whose every member refused as a non-placeholder counts as restored")
 	}
+	// The production outcome of that request with every member refused:
+	// a failure, and restoreGroup then publishes no mark.
+	_, err := f.c.a.groupRestoreOutcome(context.Background(), *got, &GroupRestoreResult{Members: ms}, logrus.NewEntry(logrus.New()))
+	if err == nil {
+		t.Fatal("groupRestoreOutcome: every member refused is a success for restoreGroup's request")
+	}
+	if _, err := f.c.a.groupRestoreOutcome(context.Background(), GroupRestoreRequest{KeepFailedPods: true}, &GroupRestoreResult{Members: ms}, logrus.NewEntry(logrus.New())); err != nil {
+		t.Errorf("without refusedIsFailure, every member refused counts as restored; got %v", err)
+	}
+	g := newPublishFixture(t, nil, nil)
+	restoreInstance = func(a *Agent, ctx context.Context, req GroupRestoreRequest, log *logrus.Entry) (*GroupRestoreResult, error) {
+		return a.groupRestoreOutcome(ctx, req, &GroupRestoreResult{Members: ms}, log)
+	}
+	g.run(t)
+	if len(g.marks) != 0 || len(g.routesLeft(t)) != 0 {
+		t.Errorf("marks=%v routes=%v: a restore whose every member refused published", g.marks, g.routesLeft(t))
+	}
 }
