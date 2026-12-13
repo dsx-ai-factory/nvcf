@@ -88,3 +88,59 @@ func TestContainerCgroupCommonLayouts(t *testing.T) {
 		}
 	}
 }
+
+// A map key in a host's place (name:port, a URL) that names a host of the
+// captured namespace in any form, its short form <service>.<namespace>
+// included, is refused across namespaces, as such a value is.
+func TestCrossNamespaceHostKeysOfTheCapturedNamespaceAreRefused(t *testing.T) {
+	for _, k := range []string{
+		"etcd.a.svc",
+		"etcd.a.svc.cluster.local:2379",
+		"http://etcd-0.etcd.a.svc:2379",
+		"etcd.a:2379",
+		"http://etcd.a:2379",
+		"etcd-0.etcd:2379",
+	} {
+		t.Run(k, func(t *testing.T) {
+			rec := captureWithEtcd(t, func(s map[string]any) { s["data"].(map[string]any)["peers"] = map[string]any{k: "x"} })
+			if err := restoreInto(context.Background(), rec, "b"); err == nil {
+				t.Errorf("map key %q (resolves through namespace a) published into namespace b", k)
+			}
+		})
+	}
+}
+
+// Bracketed text is judged as the name inside it is: a version, a file
+// name or a model name in brackets is not a host.
+func TestCrossNamespaceBracketedTextPasses(t *testing.T) {
+	for _, v := range []string{
+		"[Qwen2.5-7B-Instruct]",
+		"model=[meta-llama/Llama-3.1-8B]",
+		"[v0.4.1]",
+		"[2026-12-12 10:00:00.123]",
+		"[config.yaml]",
+		"see [docs.md] for details",
+		"items[0].name",
+		"arr[1]:2",
+	} {
+		t.Run(v, func(t *testing.T) {
+			rec := captureWithEtcd(t, func(s map[string]any) { s["data"].(map[string]any)["note"] = v })
+			if err := restoreInto(context.Background(), rec, "b"); err != nil {
+				t.Errorf("%q refused across namespaces: %v", v, err)
+			}
+		})
+	}
+}
+
+// Dotted map keys that are not in a host's place pass across namespaces,
+// one with the namespace and "svc" inside a longer label too.
+func TestCrossNamespaceDottedKeysPass(t *testing.T) {
+	for _, k := range []string{"Qwen2.5-7B-Instruct", "nvidia/llama-3.1-nemotron-70b", "foo.a.b", "x.a.podman", "metrics.a.svc_count", "etcd.a", "api.example.com:443", "https://hub.example.org/v1", "a.b:8080"} {
+		t.Run(k, func(t *testing.T) {
+			rec := captureWithEtcd(t, func(s map[string]any) { s["data"].(map[string]any)["models"] = map[string]any{k: "x"} })
+			if err := restoreInto(context.Background(), rec, "b"); err != nil {
+				t.Errorf("map key %q refused across namespaces: %v", k, err)
+			}
+		})
+	}
+}

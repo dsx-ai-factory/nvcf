@@ -870,6 +870,13 @@ func judgeHosts(spec json.RawMessage, own, place podIdentity) string {
 			if other == "" {
 				other = namespaceQualifiedName(k, place.Namespace)
 			}
+			if other == "" {
+				// name:port or a URL's host qualified by the captured
+				// namespace in its short form (etcd.a:2379,
+				// http://etcd.a:2379); a namespace-local one
+				// (etcd-0.etcd:2379) is namespaceLocalAnywhere's.
+				other = namespaceShortHost(k, place.Namespace)
+			}
 		})
 	}
 	walkStrings(v, regField{}, func(s string, at regField) string {
@@ -1001,8 +1008,12 @@ func namespaceLocalAnywhere(s string, own, place podIdentity) string {
 	for _, part := range strings.FieldsFunc(s, func(r rune) bool { return r == ',' || r == ';' || unicode.IsSpace(r) }) {
 		if b := bracketedNonAddress(part); b != "" {
 			// [name]: Go's resolver dials the name inside; only an IPv6
-			// literal is an address there. Refused (fail closed).
-			return b
+			// literal is an address there. Judged as a clean name is:
+			// refused when it resolves through place's namespace, or
+			// when that cannot be told (localName fails closed).
+			if h := localName(b, own, place); h != "" {
+				return h
+			}
 		}
 		host, clean := partHost(part)
 		if clean {
@@ -1035,7 +1046,8 @@ func namespaceQualifiedName(s, ns string) string {
 	if ns == "" {
 		return ""
 	}
-	for _, chunk := range strings.FieldsFunc(s, func(r rune) bool { return !strings.ContainsRune(dnsLabelChars+".", r) }) {
+	// '_' stays in a chunk: metrics.a.svc_count has no label "svc".
+	for _, chunk := range strings.FieldsFunc(s, func(r rune) bool { return !strings.ContainsRune(dnsLabelChars+"._", r) }) {
 		labels := strings.Split(strings.Trim(chunk, "."), ".")
 		for i := 1; i+1 < len(labels); i++ {
 			if strings.EqualFold(labels[i], ns) && (strings.EqualFold(labels[i+1], "svc") || strings.EqualFold(labels[i+1], "pod")) {
@@ -1044,6 +1056,29 @@ func namespaceQualifiedName(s, ns string) string {
 		}
 	}
 	return ""
+}
+
+// namespaceShortHost is the host of s when s is name:port (a numeric
+// port) or a URL with a host, and that host is qualified by namespace ns
+// in its short form (<service>.<ns>, <pod>.<service>.<ns>): it resolves
+// through ns from any namespace. "" otherwise: a dotted key that is not
+// in a host's place (foo.a, x.a.podman) is a name.
+func namespaceShortHost(s, ns string) string {
+	if ns == "" {
+		return ""
+	}
+	s = strings.TrimSpace(s)
+	host := ""
+	if u, err := url.Parse(s); err == nil && u.Scheme != "" && u.Host != "" {
+		host = u.Hostname()
+	} else if h, p, err := net.SplitHostPort(s); err == nil && p != "" && strings.Trim(p, "0123456789") == "" {
+		host = h
+	}
+	labels := strings.Split(strings.TrimSuffix(host, "."), ".")
+	if len(labels) < 2 || len(labels) > 1+maxServiceNameLabels || !strings.EqualFold(labels[len(labels)-1], ns) {
+		return ""
+	}
+	return host
 }
 
 // bracketedNonAddress is the first text inside a pair of brackets of
