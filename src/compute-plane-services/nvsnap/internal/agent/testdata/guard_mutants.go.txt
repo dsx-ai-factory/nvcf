@@ -62,3 +62,8 @@ func zzM8(cmd *exec.Cmd) error {
 	var payload, err = cmd.Output() // M8: Output with var
 	return fmt.Errorf("%w: %s", err, payload)
 }
+
+func zzM9(cmd *exec.Cmd) {
+	out, _ := cmd.Output()
+	logrus.WithError(errors.New("x")).Errorln(string(out)) // M9: a logger's ...ln form
+}

@@ -426,3 +426,140 @@ func TestStringReviewPassM(t *testing.T) {
 		}
 	}
 }
+
+// Review pass n (1fa6c55ad): a decoded escape ends a value where its
+// escaped form did not ("&" ends an unquoted value, \" a value quoted
+// with \"), so decoding before redacting kept what follows it. Decoding
+// only adds to what is replaced: nothing of these values is kept.
+func TestStringDecodedPunctKeepsNoPartOfAValue(t *testing.T) {
+	for _, c := range []struct{ id, in string }{
+		{"P2-1", `{"msg":"PGPASSWORD=Pa\u0026QzB"}`},
+		{"unq-0022", `password=QzA\u0022QzB`},
+		{"unq-0027", `password=QzA\u0027QzB`},
+		{"unq-0026", `password=QzA\u0026QzB`},
+		{"unq-003c", `password=QzA\u003cQzB`},
+		{"unq-003e", `password=QzA\u003eQzB`},
+		{"unq-0022-k2", `password=QzA\\u0022QzB`},
+		{"unq-0026-json", `{"msg":"password=QzA\u0026QzB"}`},
+		{"dq-in-nd", `password=\"QzA\u0022 QzB\"`},
+		{"dq-in-nd-json", `{\"password\":\"QzA\u0022 QzB\"}`},
+		{"dq-in-nd-json-nested", `{"m":"{\"password\":\"QzA\u0022 QzB\"}"}`},
+		{"sur-2", `password=\"\ud83d\u0022QzA QzB\"`},
+		// What decoding found before is still found.
+		{"net-d1", `{\u0022password\u0022:\u0022QzA QzB\u0022}`},
+		{"url", `https://h/p?a=1\u0026token=QzA\u0026b=2`},
+		{"u0027", `password: 'QzU1a\u0027QzTail'`},
+	} {
+		out := String(c.in)
+		if strings.Contains(out, "Qz") {
+			t.Errorf("%s: String(%s) = %s", c.id, c.in, out)
+		}
+		if String(out) != out {
+			t.Errorf("%s: String is not idempotent on %s", c.id, out)
+		}
+	}
+}
+
+// Whatever String replaces reading a text as it is, it replaces reading
+// it decoded too (stringWith without decode is the first alone): over
+// each value form, key quoting and escape depth of the five escapes
+// jsonPunct decodes, and over random texts of escapes, quotes and
+// punctuation after a key.
+func TestStringDecodingOnlyAdds(t *testing.T) {
+	check := func(in string, marks []string) {
+		t.Helper()
+		raw, both := stringWith(in, false), String(in)
+		for _, m := range marks {
+			if !strings.Contains(raw, m) && strings.Contains(both, m) {
+				t.Errorf("decoding keeps %s:\n in   %s\n raw  %s\n both %s", m, in, raw, both)
+			}
+		}
+	}
+	forms := []func(v string) string{
+		func(v string) string { return v },
+		func(v string) string { return `"` + v + `"` },
+		func(v string) string { return `'` + v + `'` },
+		func(v string) string { return `\"` + v + `\"` },
+		func(v string) string { return `\\\"` + v + `\\\"` },
+		func(v string) string { return "`" + v + "`" },
+	}
+	wraps := []func(s string) string{
+		func(s string) string { return s },
+		func(s string) string { return `{"msg":"x ` + s + ` y"}` },
+		func(s string) string { return "x " + s + "\n" },
+	}
+	for _, k := range []string{"password", "token", "api_key", "client_secret", "PGPASSWORD", "secret"} {
+		for _, kq := range []string{"%s", `"%s"`, `\"%s\"`, `'%s'`} {
+			for _, sp := range []string{"=", ": ", ":", " = "} {
+				for _, e := range []string{"0022", "0027", "0026", "003c", "003e"} {
+					for _, depth := range []int{1, 2, 4} {
+						v := "QzA" + strings.Repeat(`\`, depth) + "u" + e + "QzB"
+						for _, f := range forms {
+							for _, w := range wraps {
+								check(w(fmt.Sprintf(kq, k)+sp+f(v)), []string{"QzA", "QzB"})
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	parts := []string{`\u0022`, `\u0026`, `\u0027`, `\u003c`, `\u003e`, `\\u0022`, `\\u0026`, `\\\\u0027`, `\U0022`,
+		`"`, `'`, `\"`, `\'`, `\\'`, `\\"`, `\\`, `&`, ` `, `,`, `;`, `}`, `{`, `:`, `=`, `\n`, "\n", `%3D`, "`", `#`, `?`}
+	keys := []string{`password=`, `"token": `, `\"secret\":`, `'api_key': `, `PGPASSWORD=`, `--token `, `sig=`, `https://h/p?a=1\u0026token=`}
+	rng := rand.New(rand.NewSource(4186))
+	for n := 0; n < 4000; n++ {
+		var b strings.Builder
+		var marks []string
+		for range 1 + rng.Intn(2) {
+			b.WriteString(keys[rng.Intn(len(keys))])
+			for range 2 + rng.Intn(5) {
+				if rng.Intn(2) == 0 {
+					m := fmt.Sprintf("Qz%d", len(marks)+10)
+					marks = append(marks, m)
+					b.WriteString(m)
+				}
+				b.WriteString(parts[rng.Intn(len(parts))])
+			}
+			b.WriteString(" ")
+		}
+		check(b.String(), marks)
+	}
+}
+
+// Review pass n (1fa6c55ad): a single-quoted value read at its own depth
+// ends at a quote after an even run of backslashes (escaped backslashes,
+// as in C:\\), and the field after it is found; read inside a JSON string,
+// where an even run escapes the quote, nothing of it is kept either.
+func TestStringSingleQuotedEscapeParity(t *testing.T) {
+	for _, in := range []string{
+		`token='C:\\' password='QzA QzB'`,
+		`token='x\\', password='QzA'`,
+		`{'token': 'x\\', 'password': 'QzA'}`,
+		`token='x\\' api_key='QzA'`,
+		`token='x\\' client_secret: 'QzA'`,
+		`token='x\\'db.password'%3AQzA`,
+		`token='x\\'password'=QzA`,
+		`token='x\\'password': QzA`,
+		`token='x\\' 'password'=QzA`,
+		`token='x\\', 'password': QzA`,
+		`{"m":"{'token': 'x\\\\', 'password': 'QzA'}"}`,
+		// An even run inside a JSON string escapes the quote.
+		`"token: 'QzM5a\\'QzM5b,c\n'"`,
+		`{"m":"password: 'QzU2a\\'QzU2b c'"}`,
+		// An odd run escapes it at any depth.
+		`token='QzA\'QzB' user=bob`,
+		`token='QzA\\\'QzB' user=bob`,
+	} {
+		out := String(in)
+		if strings.Contains(out, "Qz") {
+			t.Errorf("String(%s) = %s", in, out)
+		}
+		if String(out) != out {
+			t.Errorf("String is not idempotent on %s", out)
+		}
+	}
+	if out := String(`token='x\\' user='bob'`); !strings.Contains(out, "bob") {
+		t.Errorf("the field after a value closed after an escaped backslash is lost: %s", out)
+	}
+}

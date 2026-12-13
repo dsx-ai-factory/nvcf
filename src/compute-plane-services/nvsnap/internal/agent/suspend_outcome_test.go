@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -200,5 +201,71 @@ func TestGPUShareSuspendPastTheOutputBoundIsSuspended(t *testing.T) {
 	gpus, suspended, err := gpushareSuspend(t.Context(), 1, []int{7}, "", logrus.NewEntry(logrus.New()))
 	if !suspended || err != nil || gpus != "GPU-1\n" || !stopped {
 		t.Errorf("suspend past the output bound: gpus=%q suspended=%v stopped=%v err=%v; want suspended, stopped, no error", gpus, suspended, stopped, err)
+	}
+}
+
+// A stop reads no result from stdout either: one that exited 0 past the
+// output bound finished, and does not fail the capture. One that failed
+// past it still fails it, and the GPU map, which is read from stdout, is
+// never taken from a cut one.
+func TestGPUShareStopPastTheOutputBound(t *testing.T) {
+	big := fmt.Sprintf(`head -c %d /dev/zero | tr '\0' 'x'; echo`, toolOutputMax+1<<20)
+	for _, c := range []struct {
+		name, gpus, stop  string
+		wantErr, wantSusp bool
+	}{
+		{"stop exit 0", "", big, false, true},
+		{"stop exit 1", "", big + "; exit 1", true, true},
+		{"gpus past the bound", big, "", true, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			stubTool(t, func(ctx context.Context, args []string) (string, error) {
+				script := map[string]string{"gpus": c.gpus, "stop": c.stop}[args[0]]
+				if args[0] != "gpus" && args[0] != "stop" {
+					return "suspended\n", nil
+				}
+				if script == "" {
+					return "GPU-1\n", nil
+				}
+				return runTool(exec.CommandContext(ctx, "sh", "-c", script), args)
+			})
+			_, suspended, err := gpushareSuspend(t.Context(), 1, []int{7}, "", logrus.NewEntry(logrus.New()))
+			if (err != nil) != c.wantErr || suspended != c.wantSusp {
+				t.Errorf("suspended=%v err=%.200v; want suspended=%v, error=%v", suspended, err, c.wantSusp, c.wantErr)
+			}
+		})
+	}
+}
+
+// Whether a failed suspend's rollback failed is read from the tool's
+// output as it printed it: neither the cap on failure lines nor a secret's
+// shape before the marker, which the redactor takes to the text's end,
+// hides it in the error's text.
+func TestSuspendFailureReadsTheRawOutput(t *testing.T) {
+	var pre strings.Builder
+	for i := 0; i < toolFailureMax+5; i++ {
+		fmt.Fprintf(&pre, "pid=%d lock: err failed %d\n", 100+i, i)
+	}
+	for name, before := range map[string]string{
+		"private key opened": "-----BEGIN PRIVATE KEY-----\n",
+		"yaml block":         "token: |\n",
+		"plain":              "",
+	} {
+		f := filepath.Join(t.TempDir(), "stderr")
+		if err := os.WriteFile(f, []byte(pre.String()+before+suspendRollbackFailed+": the workload may be stuck (errors above)\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_, err := runTool(exec.CommandContext(t.Context(), "sh", "-c", "cat "+f+" >&2; exit 1"), []string{"suspend"})
+		if err == nil {
+			t.Fatal("no error")
+		}
+		if got := suspendFailure(err); !errors.Is(got, errSourceLeftSuspended) {
+			t.Errorf("%s: the rollback's failure is lost: %.300s", name, got.Error())
+		}
+	}
+	// Without the marker, a suspend that exited is rolled back.
+	_, err := runTool(exec.CommandContext(t.Context(), "sh", "-c", "echo 'suspend failed; rolled back' >&2; exit 1"), []string{"suspend"})
+	if got := suspendFailure(err); errors.Is(got, errSourceLeftSuspended) {
+		t.Errorf("rolled back reported left suspended: %v", got)
 	}
 }

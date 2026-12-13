@@ -503,7 +503,9 @@ func gpushareSuspend(ctx context.Context, hostPID int, pids []int, fabricDir str
 	}
 	log.WithFields(logrus.Fields{"pids": pids, "duration": time.Since(t0).Round(time.Millisecond).String()}).
 		Info("gpushare: suspended " + lastLines(out, 1))
-	if _, err := gpushareToolRun(ctx, hostPID, nil, 2*time.Minute, append([]string{"stop"}, intsToStrings(pids)...)...); err != nil {
+	// A stop reads no result from stdout either: one that exited 0
+	// finished, however much it printed.
+	if _, err := gpushareToolRun(ctx, hostPID, nil, 2*time.Minute, append([]string{"stop"}, intsToStrings(pids)...)...); err != nil && !errors.Is(err, errToolStdoutCut) {
 		return "", true, err
 	}
 	return gpus, true, nil
@@ -518,6 +520,10 @@ const suspendRollbackFailed = "suspend failed and so did the rollback"
 // was, unless the tool says its rollback failed. A suspend that did not
 // exit (it timed out and was killed) left it in a state nobody knows. A
 // tool that never started changed nothing.
+//
+// The tool's word is read from its output as it printed it (toolError's
+// out), not from the error's text: that is redacted and cut to a few
+// lines, either of which can take the marker with it.
 func suspendFailure(err error) error {
 	var ee *exec.ExitError
 	switch {
@@ -525,11 +531,22 @@ func suspendFailure(err error) error {
 		return err
 	case !ee.Exited():
 		return fmt.Errorf("%w: the suspend did not finish: %w", errSourceLeftSuspended, err)
-	case strings.Contains(err.Error(), suspendRollbackFailed):
+	case rollbackFailed(err):
 		return fmt.Errorf("%w: the suspend's rollback failed: %w", errSourceLeftSuspended, err)
 	default:
 		return err
 	}
+}
+
+// rollbackFailed is whether a failed suspend's output says its rollback
+// failed: in the tool's output as it printed it, or in err's text when err
+// carries no output.
+func rollbackFailed(err error) bool {
+	var te *toolError
+	if errors.As(err, &te) && strings.Contains(te.out, suspendRollbackFailed) {
+		return true
+	}
+	return strings.Contains(err.Error(), suspendRollbackFailed)
 }
 
 // gpushareResume restores the driver state of pids, loads their saved GPU

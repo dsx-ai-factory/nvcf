@@ -88,7 +88,8 @@ type guardFinding struct{ at, what string }
 var (
 	guardSinks = map[string]bool{"Errorf": true, "Sprintf": true, "New": true, "WithField": true, "WithFields": true,
 		"Warn": true, "Warnf": true, "Warning": true, "Warningf": true, "Info": true, "Infof": true, "Error": true,
-		"Debug": true, "Debugf": true, "Print": true, "Printf": true, "Println": true, "Wrap": true, "Wrapf": true}
+		"Debug": true, "Debugf": true, "Print": true, "Printf": true, "Println": true, "Wrap": true, "Wrapf": true,
+		"Errorln": true, "Warnln": true, "Warningln": true, "Infoln": true, "Debugln": true}
 	guardBounds = map[string]bool{"quoteOutput": true, "redactHead": true, "quote": true, "len": true, "cap": true}
 )
 
@@ -338,7 +339,7 @@ func TestGuardCatchesItsMutants(t *testing.T) {
 		}
 		hit[fn(n)[:4]] = true
 	}
-	for i := 1; i <= 8; i++ {
+	for i := 1; i <= 9; i++ {
 		if name := "zzM" + itoa(i); !hit[name] {
 			t.Errorf("%s is not caught", name)
 		}
