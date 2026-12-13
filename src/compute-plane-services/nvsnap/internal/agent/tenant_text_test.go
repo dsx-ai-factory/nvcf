@@ -7,6 +7,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
@@ -346,4 +350,62 @@ func TestTenantRecordShapes(t *testing.T) {
 	if got := report.JSONShapes(); !slices.Equal(got, want) {
 		t.Errorf("report.JSONShapes() = %v, want %v", got, want)
 	}
+}
+
+// The agent registers its tenant record shapes in one place: the
+// package-level var block of tenant_text.go, where TestTenantRecordShapes
+// lists them. A JSONShape call anywhere else in the agent is refused.
+func TestTenantRecordShapes_RegisteredInOneFile(t *testing.T) {
+	fset := token.NewFileSet()
+	if v := shapeRegistrationViolations(fset, agentFiles(t, fset)); len(v) > 0 {
+		t.Errorf("JSONShape outside tenant_text.go's var block:\n%s", strings.Join(v, "\n"))
+	}
+	for name, src := range map[string]string{
+		"in a function":       `func f() { _ = report.JSONShape[x]() }`,
+		"a var in a function": `func f() { var _ = report.JSONShape[x]() }`,
+	} {
+		f, err := parser.ParseFile(fset, "tenant_text.go", "package agent\n"+src, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(shapeRegistrationViolations(fset, []*ast.File{f})) == 0 {
+			t.Errorf("%s: not found", name)
+		}
+	}
+	f, _ := parser.ParseFile(fset, "other.go", "package agent\nvar _ = report.JSONShape[x]()", 0)
+	if len(shapeRegistrationViolations(fset, []*ast.File{f})) == 0 {
+		t.Error("a package-level var in another file: not found")
+	}
+}
+
+func shapeRegistrationViolations(fset *token.FileSet, files []*ast.File) []string {
+	var out []string
+	isShape := func(n ast.Node) bool {
+		c, ok := n.(*ast.CallExpr)
+		if !ok {
+			return false
+		}
+		ix, ok := c.Fun.(*ast.IndexExpr)
+		if !ok {
+			return false
+		}
+		s, ok := ix.X.(*ast.SelectorExpr)
+		return ok && s.Sel.Name == "JSONShape"
+	}
+	for _, f := range files {
+		name := filepath.Base(fset.Position(f.Pos()).Filename)
+		for _, d := range f.Decls {
+			allowed := false
+			if g, ok := d.(*ast.GenDecl); ok && g.Tok == token.VAR && name == "tenant_text.go" {
+				allowed = true
+			}
+			ast.Inspect(d, func(n ast.Node) bool {
+				if isShape(n) && !allowed {
+					out = append(out, fset.Position(n.Pos()).String())
+				}
+				return true
+			})
+		}
+	}
+	return out
 }

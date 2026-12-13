@@ -25,6 +25,7 @@ import (
 	"fmt"
 	"reflect"
 	"regexp"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -577,9 +578,13 @@ func JSON(v any) (Safe, error) {
 }
 
 // JSONShape registers T, a named struct type, as a shape JSON takes
-// (with fields on its allowlist). Call it in a package-level var, so
-// every shape is listed where it is declared; JSONShapes lists them.
+// (with fields on its allowlist). It is called only in a package-level
+// var, so every shape is listed where it is declared, before anything
+// runs: called from a function it panics. JSONShapes lists them.
 func JSONShape[T any]() struct{} {
+	if !fromPackageVar() {
+		panic("report.JSONShape[" + reflect.TypeFor[T]().String() + "]: register a shape in a package-level var")
+	}
 	shapesMu.Lock()
 	defer shapesMu.Unlock()
 	t := reflect.TypeFor[T]()
@@ -587,6 +592,18 @@ func JSONShape[T any]() struct{} {
 		shapes = append(shapes, t)
 	}
 	return struct{}{}
+}
+
+// fromPackageVar reports whether JSONShape's caller initialises a
+// package's vars: the function <package>.init, not an init func
+// (<package>.init.N) or any other.
+func fromPackageVar() bool {
+	pc, _, _, ok := runtime.Caller(2)
+	if !ok {
+		return false
+	}
+	f := runtime.FuncForPC(pc)
+	return f != nil && strings.HasSuffix(f.Name(), ".init")
 }
 
 // JSONShapes are the registered shapes' names (package.Type), sorted.

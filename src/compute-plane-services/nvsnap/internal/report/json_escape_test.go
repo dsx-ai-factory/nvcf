@@ -142,3 +142,21 @@ func TestJSON_RefusesBytesAndSelfMarshalers(t *testing.T) {
 		t.Errorf("JSONShapes = %v", got)
 	}
 }
+
+// JSONShape registers only from a package-level var (its package's
+// initialisation): a shape registered in a function, at run time, is
+// refused, and JSON still refuses it.
+func TestJSONShape_OnlyFromPackageVars(t *testing.T) {
+	type local struct{ C int32 }
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Error("a function registered a shape at run time")
+			}
+		}()
+		_ = JSONShape[local]()
+	}()
+	if _, err := JSON(local{C: 1}); err == nil {
+		t.Error("JSON took a shape registered at run time")
+	}
+}
