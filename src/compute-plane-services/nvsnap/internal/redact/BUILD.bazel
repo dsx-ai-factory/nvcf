@@ -49,7 +49,7 @@ go_test(
     ],
     # Only redact_cost_test.go's tests: the other files hold its helpers,
     # and their own tests run in redact_test.
-    args = ["-test.run=^(TestStringRedactsALongTextWhole|TestStringNoRegressionFromB608|TestStringCost|TestStringIsNotCapped|TestStringHeadersStayLinear|TestExtraIsLinear|TestStringIsLinearOnRewrites|TestB608SpansIsLinear)$$"],  # keep
+    args = ["-test.run=^(TestStringRedactsALongTextWhole|TestStringNoRegressionFromB608|TestStringCost|TestStringCostDeepQuote|TestStringIsNotCapped|TestStringHeadersStayLinear|TestExtraIsLinear|TestStringIsLinearOnRewrites|TestB608SpansIsLinear)$$"],  # keep
     data = glob(["testdata/**"]),  # keep
     embed = [":redact"],  # keep
     gotags = ["redact_cost"],  # keep

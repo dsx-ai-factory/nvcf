@@ -30,8 +30,9 @@
 // body lines, and tokens by their shape. Terminal escapes are removed
 // first. A JSON \u escape of punctuation (\u0026, \u0022, \u0027, \u003c,
 // \u003e) is read both as written and decoded, at a JSON depth (a run of
-// 1, 2, 4, … backslashes before it), and what either reading finds is
-// replaced (step's views): decoding only adds to what is replaced.
+// 1, 2, 4, … backslashes before it), when decoding may find more
+// (decodedMayAdd), and what either reading finds is replaced (stepViews,
+// unionOf): decoding only adds to what is replaced.
 //
 // String is two redactors, their results united (step): b608d2518's,
 // frozen (b608.go), over the whole text, and extra, the one after it, over
@@ -80,8 +81,8 @@
 // read past a decoded "'" inside it. A text with a key in it costs about
 // three times what it cost b608d2518's redactor alone (BenchmarkString),
 // as its redactor runs again to know String is done; a text with a \u
-// escape of punctuation in it, or a run of backslashes before a "'", is
-// read in more views, each about as costly as the first.
+// escape of punctuation next to a key, a flag or a token's shape is read
+// decoded too, at about twice the cost.
 package redact
 
 import (
@@ -99,7 +100,14 @@ const Mark = "[REDACTED]"
 
 // url matches a URL: a scheme, then everything to a space, a quote or an
 // angle bracket. Its parts are split in allowURL.
-var urlRE = regexp.MustCompile(`(?i)\b[a-z][a-z0-9+.-]{1,15}://[^\s"'<>\x60\\]+`)
+//
+// A JSON escape of "&", "<" or ">" (\u0026, at any depth: urlEscPunct) is
+// part of it, as the character it stands for is: a query Go's
+// encoding/json wrote is one query, read as written or decoded.
+var urlRE = regexp.MustCompile(`(?i)\b[a-z][a-z0-9+.-]{1,15}://(?:[^\s"'<>\x60\\]|` + urlEscPunct + `)+`)
+
+// urlEscPunct is a JSON escape of "&", "<" or ">" at any depth.
+const urlEscPunct = `\\+[uU]00(?:26|3[cCeE])`
 
 // userinfo is a URL's userinfo, with a scheme of any length or none
 // (//user:pass@host): the user, then the password to the "@", whatever
@@ -120,7 +128,7 @@ const secretEnvWords = `(?:SECRETS?|PASSWORDS?|PASSWD|TOKENS?|API_?KEYS?|PRIVATE
 
 // barePath matches a path with a query or a fragment and no scheme (an
 // HTTP probe's path, a request line's target): the path is kept.
-var barePathRE = regexp.MustCompile(`(^|[\s"'(=:,\[])(/[^\s?#"'<>\x60\\]*)[?#][^\s"'<>\x60\\]*`)
+var barePathRE = regexp.MustCompile(`(^|[\s"'(=:,\[])(/[^\s?#"'<>\x60\\]*)[?#](?:[^\s"'<>\x60\\]|` + urlEscPunct + `)*`)
 
 // secretKeys is how a key that names a secret ends: singular or plural
 // (keys, secrets, passwords; not tokens, so max_tokens stays).
@@ -268,8 +276,8 @@ const (
 // value (token='C:\\' password='v'). In a JSON string the same value's
 // backslashes are doubled, and an even run escapes the quote ("token:
 // 'a\\'b'"): sqValueDeep reads any run before a quote as escaping it.
-// Which one the text is cannot be told from the value, so String redacts
-// what either finds (step's views).
+// Which one the text is cannot be told from the value, so each step
+// redacts what either finds (stepView.step, deepValues).
 const (
 	dqValue     = `"(?:[^"\\\r\n]|\\.)*(?:(")|\\?(\r?)$)`
 	sqValue     = `'(?:[^'\\\r\n]|\\.)*(?:(')|\\?(\r?)$)`
@@ -388,7 +396,7 @@ func escapeDepths(s string) (depths []int, deeper bool) {
 var quotedRules = quotedRulesWith(sqValue)
 
 // quotedRulesDeep are quotedRules with sqValueDeep for a single-quoted
-// value.
+// value; only those are run (deepValues).
 var quotedRulesDeep = quotedRulesWith(sqValueDeep)
 
 // quotedRule is one of quotedRules.
@@ -552,11 +560,7 @@ var envLineRE = regexp.MustCompile(`(?m)(` + envLeft + `(?:[A-Z0-9]+_)*` + secre
 // would split: a quoted value after a key (quotedRules), a value a line
 // break or an escaped tab puts after its key (breakRules), and an
 // unquoted value with an escape in it (escRules, envLineRE).
-func beforeSegments(s string) string { return beforeSegmentsWith(s, quotedRules) }
-
-// beforeSegmentsWith is beforeSegments with quoted, quotedRules or
-// quotedRulesDeep.
-func beforeSegmentsWith(s string, quoted []quotedRule) string {
+func beforeSegments(s string) string {
 	if !keyHintRE.MatchString(s) {
 		return s
 	}
@@ -585,7 +589,7 @@ func beforeSegmentsWith(s string, quoted []quotedRule) string {
 			s = quotedValues(s, r.re, "${1}`"+Mark+"${2}${3}", r.keyed)
 		}
 	}
-	for i, r := range quoted {
+	for i, r := range quotedRules {
 		if hasQuote && (i >= 3 || underscore) && (i < 6 || dash) && (i < 9 || docker) {
 			s = quotedValues(s, r.re, r.with, i >= 3 && i < 3+keyedQuotedRules)
 		}
@@ -797,10 +801,11 @@ func values(s string, re *regexp.Regexp, keep func(v string) bool) string {
 // Steps run until the text no longer changes (at most stagePasses), so
 // String is idempotent.
 //
-// Each step reads the text as it is and, when it holds one, with each
-// JSON \u escape of the punctuation the rules read decoded (\u0026 for
-// "&", \u003e for ">", which Go's encoding/json writes; jsonPunct), and
-// replaces what either reading finds (step's views): a decoded escape can
+// The text is read as it is and, when decoding may find more
+// (decodedMayAdd), with each JSON \u escape of the punctuation the rules
+// read decoded (\u0026 for "&", \u003e for ">", which Go's encoding/json
+// writes; jsonPunct). Each reading runs its steps to its own fixpoint,
+// and what either replaces is replaced (unionOf): a decoded escape can
 // end a value early ("&" ends an unquoted one), so decoding only adds to
 // what is replaced, never takes from it.
 func String(s string) string { return stringWith(s, true) }
@@ -812,7 +817,19 @@ func stringWith(s string, decode bool) string {
 		return s
 	}
 	for i := 0; i < stagePasses; i++ {
-		out := stepWith(s, decode)
+		u := b608ansiRE.ReplaceAllString(s, "")
+		views := stepViews(u, decode)
+		var out string
+		if len(views) == 1 {
+			// One view: its fixpoint is String's, unless what it wrote
+			// makes another view read the text otherwise.
+			out = views[0].fixpoint()
+			if len(stepViews(out, decode)) == 1 {
+				return out
+			}
+		} else {
+			out = unionOf(u, views)
+		}
 		if out == s {
 			return out
 		}
@@ -933,90 +950,258 @@ const stagePasses = 16
 // through an escaped line break into the next key (password: a\napi_key:
 // v is one value to it, then v), which extra could no longer see.
 //
-// u is read in up to four views (stepViews): as it is, and with its JSON
-// \u escapes of punctuation decoded (jsonPunctMap), each with sqValue and,
-// when a run of backslashes stands before a "'", with sqValueDeep too. The
-// spans each view finds are mapped back to u (toRaw) and all of them are
-// replaced: a view can only add to what is replaced. A view whose output
-// is not its text with spans replaced (TestB608SpansAlign holds that it
-// is not reached) is run on the result instead, as text: what it does
-// there only replaces too.
+// When b608String's output is still not u with spans replaced, step is
+// extra of b608String's output: what extra does only replaces, so that
+// holds too. TestB608SpansAlign holds that it is not reached.
+//
+// String runs step in views of u (stepViews), each to its own fixpoint,
+// and unites what they replace (unionOf).
 func step(s string) string { return stepWith(s, true) }
 
-// stepWith is step; without decode, it reads u only as it is.
+// stepWith is one round of String: the views of s (with decode, the
+// decoded ones too), each to its fixpoint, united.
 func stepWith(s string, decode bool) string {
 	u := b608ansiRE.ReplaceAllString(s, "")
+	return unionOf(u, stepViews(u, decode))
+}
+
+// unionOf is u with what each of views replaces, run to its fixpoint, all
+// replaced. Each view runs on its own: a value a view finds over two of
+// its steps (the second reads the first's output) is found whole, as
+// another view's span cannot take its key between them. Each fixpoint is
+// u (or its decoded text) with spans replaced (b608Spans aligns what
+// b608String writes beside a Mark), mapped back to u (toRaw) and widened
+// to whole escapes, so a view can only add to what is replaced. A view
+// whose fixpoint does not align (TestB608SpansAlign holds that it is not
+// reached) is run on the result instead, as text: it only replaces there
+// too.
+func unionOf(u string, views []stepView) string {
+	if len(views) == 1 {
+		return views[0].step(views[0].text)
+	}
 	var spans []span
 	var failed []stepView
-	for _, v := range stepViews(u, decode) {
-		more, ok := v.spans()
+	for _, v := range views {
+		more, ok := b608Spans(v.text, v.fixpoint())
 		if !ok {
 			failed = append(failed, v)
 			continue
 		}
 		for _, sp := range more {
 			sp.start, sp.end = toRaw(v.escs, sp.start, false), toRaw(v.escs, sp.end, true)
+			sp.start, sp.end = wholeEscapes(u, sp.start, sp.end)
 			spans = append(spans, sp)
 		}
 	}
 	out := withSpans(u, spans)
 	for _, v := range failed {
-		t := out
 		if v.escs != nil {
-			t = jsonPunct(t)
+			out = jsonPunct(out)
 		}
-		out = extraWith(b608String(t), v.quoted)
+		out = stepView{text: out}.fixpoint()
 	}
 	return out
+}
+
+// wholeEscapes is the span [start, end) of u widened so that it splits no
+// escape: an escaped byte goes with the backslash before it. Views cut a
+// text at different places (one ends a value at an escaped line break,
+// another starts the next value after it); their spans united must not
+// leave half an escape between two Marks, which the next step would read
+// as an escape of the Mark (\[REDACTED]) and lose the key after it.
+func wholeEscapes(u string, start, end int) (int, int) {
+	if start > 0 && start < len(u) && oddRunBefore(u, start) {
+		start--
+	}
+	if end > start && end < len(u) && oddRunBefore(u, end) {
+		end++
+	}
+	return start, end
+}
+
+// oddRunBefore is whether an odd run of backslashes ends at u[i]: the
+// byte at i is escaped.
+func oddRunBefore(u string, i int) bool {
+	n := 0
+	for i-n > 0 && u[i-n-1] == '\\' {
+		n++
+	}
+	return n%2 == 1
 }
 
 // stepView is a reading of a step's text: text is it, decoded when escs
 // is set (jsonPunctMap), and quoted the rules its single-quoted values are
 // read with.
 type stepView struct {
-	text   string
-	escs   []punctEsc
-	quoted []quotedRule
-	b608   string // b608String(text)
+	text string
+	escs []punctEsc
 }
 
-// stepViews are the views step reads u in: u with quotedRules; u with
-// quotedRulesDeep when a run of two backslashes or more stands before a
-// "'" (else both read it alike); and, with decode, the same of
-// jsonPunct(u), when it decodes anything.
-func stepViews(u string, decode bool) []stepView {
-	views := []stepView{{text: u, quoted: quotedRules, b608: b608String(u)}}
-	if strings.Contains(u, `\\'`) {
-		views = append(views, stepView{text: u, quoted: quotedRulesDeep, b608: views[0].b608})
+// step is one step of a view on t (its text or what an earlier step made
+// of it): t with what b608String and extra replace in it replaced, and,
+// when sqValueDeep may read t otherwise than sqValue (deepMayAdd), what
+// it finds (deepValues) too.
+func (stepView) step(t string) string {
+	b := b608String(t)
+	t = b608ansiRE.ReplaceAllString(t, "")
+	spans, ok := b608Spans(t, b)
+	if !ok {
+		return extra(b)
 	}
+	if e := extra(t); e != t {
+		more, ok := spansOf(t, e)
+		if !ok {
+			return extra(b)
+		}
+		spans = append(spans, more...)
+	}
+	if deepMayAdd(t) {
+		if e := deepValues(t); e != t {
+			if more, ok := spansOf(t, e); ok {
+				for _, sp := range more {
+					sp.start, sp.end = wholeEscapes(t, sp.start, sp.end)
+					spans = append(spans, sp)
+				}
+			}
+		}
+	}
+	return withSpans(t, spans)
+}
+
+// fixpoint is v's steps from v.text until they change nothing (at most
+// stagePasses).
+func (v stepView) fixpoint() string {
+	t := v.text
+	for i := 0; i < stagePasses; i++ {
+		out := v.step(t)
+		if out == t {
+			return out
+		}
+		t = out
+	}
+	return t
+}
+
+// deepValues is s with each single-quoted value after a key that
+// sqValueDeep reads replaced (quotedRulesDeep's rules for one). It is
+// what reading s with sqValueDeep adds to reading it with sqValue: the
+// rest of a pass reads both alike, and what follows a value sqValueDeep
+// closes later is read by the pass with sqValue, which closed it earlier
+// and so reads more of the text as outside it.
+func deepValues(s string) string {
+	for i := 2; i < len(quotedRulesDeep); i += 3 {
+		r := quotedRulesDeep[i]
+		s = quotedValues(s, r.re, r.with, i >= 3 && i < 3+keyedQuotedRules)
+	}
+	return s
+}
+
+// stepViews are the views String reads u in: u as written; and, with
+// decode, jsonPunct(u), when decoding may find what u as written does not
+// (decodedMayAdd). A view that cannot add to what the first finds is not
+// run: each costs about what the first does.
+func stepViews(u string, decode bool) []stepView {
+	views := []stepView{{text: u}}
 	if !decode {
 		return views
 	}
-	if d, escs := jsonPunctMap(u); escs != nil {
-		dv := stepView{text: d, escs: escs, quoted: quotedRules, b608: b608String(d)}
-		views = append(views, dv)
-		if strings.Contains(d, `\\'`) {
-			dv.quoted = quotedRulesDeep
-			views = append(views, dv)
-		}
+	if d, escs := jsonPunctMap(u); escs != nil && decodedMayAdd(u, escs) {
+		views = append(views, stepView{text: d, escs: escs})
 	}
 	return views
 }
 
-// spans are the spans of v.text that b608String and extra replace in it.
-func (v stepView) spans() ([]span, bool) {
-	spans, ok := b608Spans(v.text, v.b608)
-	if !ok {
-		return nil, false
-	}
-	if e := extraWith(v.text, v.quoted); e != v.text {
-		more, ok := spansOf(v.text, e)
-		if !ok {
-			return nil, false
+// deepMayAdd is whether sqValueDeep may read s otherwise than sqValue: s
+// has a run of two backslashes or more before a "'" on a line (between
+// real line breaks; a single-quoted value does not cross one) with a key
+// before it (keyHintRE). One pass over s.
+func deepMayAdd(s string) bool {
+	for len(s) > 0 {
+		end := strings.IndexAny(s, "\r\n")
+		if end < 0 {
+			end = len(s)
 		}
-		spans = append(spans, more...)
+		if i := strings.LastIndex(s[:end], `\\'`); i >= 0 && keyHintRE.MatchString(s[:i]) {
+			return true
+		}
+		if end == len(s) {
+			return false
+		}
+		s = s[end+1:]
 	}
-	return spans, true
+	return false
+}
+
+// decodedMayAdd is whether reading u decoded (jsonPunctMap) may find what
+// reading it as written does not, so that the decoded view has to run.
+//
+// A decoded quote opens or closes a value: it may, when u holds a key.
+// A decoded "&", "<" or ">" is not part of a value, so a value read as
+// written runs on through it (it only ever takes more); a URL's or a bare
+// path's query takes its escape too (urlEscPunct). Decoded, it adds only
+// what a character that is not a word's makes: a boundary before what
+// follows it, so a key, a flag ("-"), Bearer, Basic, docker or a token's
+// shape right after it (tokenPrefixes, keyHintRE) may start there; and a
+// separator after a key's (password: > is a block scalar, password=> v
+// a value). It may, when either is next to it.
+func decodedMayAdd(u string, escs []punctEsc) bool {
+	keyed := -1
+	for _, e := range escs {
+		switch u[e.rawEnd-2 : e.rawEnd] {
+		case "22", "27":
+			if keyed < 0 {
+				keyed = 0
+				if keyHintRE.MatchString(u) {
+					keyed = 1
+				}
+			}
+			if keyed == 1 {
+				return true
+			}
+		default:
+			if punctMayAdd(u, e) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// punctMayAdd is decodedMayAdd for the escape e of "&", "<" or ">": what
+// follows it, to a space or a quote (64 bytes at most), holds the start of
+// a key, a flag or a token; or what is before it, past a gap (trimGap),
+// ends in a separator or a key (trailingKeyRE: a flag, Bearer, …).
+func punctMayAdd(u string, e punctEsc) bool {
+	after := u[e.rawEnd:min(len(u), e.rawEnd+64)]
+	if i := strings.IndexAny(after, " \t\r\n\"'"); i >= 0 {
+		after = after[:i]
+	}
+	if strings.HasPrefix(after, "-") || keyHintRE.MatchString(after) {
+		return true
+	}
+	for _, p := range tokenPrefixes {
+		if strings.Contains(after, p) {
+			return true
+		}
+	}
+	before := trimGap(u[max(0, e.raw-64):e.raw])
+	return strings.HasSuffix(before, ":") || strings.HasSuffix(before, "=") || trailingKeyRE.MatchString(before)
+}
+
+// trimGap is s without the gap it ends in: spaces, line breaks and
+// escaped ones (\n, \\r, \t at any depth), what may stand between a key
+// and its value.
+func trimGap(s string) string {
+	for {
+		t := strings.TrimRight(s, " \t\r\n\v\f")
+		if n := len(t); n >= 2 && strings.IndexByte("nrt", t[n-1]) >= 0 && t[n-2] == '\\' {
+			t = strings.TrimRight(t[:n-1], `\`)
+		}
+		if t == s {
+			return s
+		}
+		s = t
+	}
 }
 
 // span is the bytes [start, end) of a text, replaced by Mark: what one
@@ -1196,10 +1381,7 @@ func withSpans(u string, spans []span) string {
 // apart from the rest (a value's key may be anywhere before it), and its
 // time is linear (TestStringRedactsALongTextWhole). A text with no key in it
 // (extraHint) is returned as it is.
-func extra(s string) string { return extraWith(s, quotedRules) }
-
-// extraWith is extra with quoted, quotedRules or quotedRulesDeep.
-func extraWith(s string, quoted []quotedRule) string {
+func extra(s string) string {
 	if !extraHint(s) {
 		return s
 	}
@@ -1208,7 +1390,7 @@ func extraWith(s string, quoted []quotedRule) string {
 	// One pass: what it leaves that a pass would take further (a value
 	// redacted to a segment's end, its terminator taken with it, may run
 	// on past an escape, as escRules read it) String's next step takes.
-	return redactPassWith(s, quoted)
+	return redactPass(s)
 }
 
 // extraHintRE is what extra has to find something in: a key that names a
@@ -1290,11 +1472,8 @@ func hasBase64Run(s string, n int) bool {
 }
 
 // redactPass is one pass of extra over a text with no terminal escapes.
-func redactPass(s string) string { return redactPassWith(s, quotedRules) }
-
-// redactPassWith is redactPass with quoted, quotedRules or quotedRulesDeep.
-func redactPassWith(s string, quoted []quotedRule) string {
-	s = bySegment(beforeSegmentsWith(multiLine(s), quoted), segment)
+func redactPass(s string) string {
+	s = bySegment(beforeSegments(multiLine(s)), segment)
 	// A compound name a value ran into is kept, and its value redacted to
 	// its segment's end; it is to its line's end (envLineRE), as String
 	// of the result would take it.

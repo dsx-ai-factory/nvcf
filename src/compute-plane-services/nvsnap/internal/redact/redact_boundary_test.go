@@ -300,6 +300,10 @@ var rewriteFamilies = map[string]string{
 	`token="`:      "token=\"abc\n",
 	"s3-fragment":  "s3://b/k#frag\n",
 	`token='x/p?q`: "token='x\n/p?q\n",
+	// Review pass p: texts read in more than one view.
+	"json-query": `{"msg":"GET /p?a=1\u0026b=2 \u003cok\u003e"}` + "\n",
+	"json-key":   `{"msg":"password=x\u0026y=1 token=\u0022a b\u0022"}` + "\n",
+	"sq-deep":    `token: 'a\\'b' user=bob` + "\n",
 }
 
 // A value reopened after an escaped closing quote that ends in a key
@@ -561,5 +565,48 @@ func TestStringSingleQuotedEscapeParity(t *testing.T) {
 	}
 	if out := String(`token='x\\' user='bob'`); !strings.Contains(out, "bob") {
 		t.Errorf("the field after a value closed after an escaped backslash is lost: %s", out)
+	}
+}
+
+// Review pass p (6077073c9): a decoded escape right after a flag or a key
+// and a line break starts that key's value; and a value the decoded
+// reading finds over two steps keeps its key while the reading as written
+// replaces the text around it. Nothing of these values is kept.
+func TestStringReviewPassP(t *testing.T) {
+	for _, c := range []struct{ in, secret string }{
+		{"--passwordapi_key--password\n\\\\u0026QzP1a &Authorization: Bearer \tQzP1b>", "QzP1a"},
+		{"u0022\\\\u0026 x--password--passwordtoken\\r\\n\\\\u0026QzP2a\"", "QzP2a"},
+		{"Authorization: Bearer --password\\U0022--passwordPGPASSWORD\tPGPASSWORD&secret\\rQzP3a\"QzP3b", "QzP3a"},
+		{"Authorization: Bearer --password\\U0022--passwordPGPASSWORD\tPGPASSWORD&secret\\rQzP3a\"QzP3b", "QzP3b"},
+		{"\n%22x PGPASSWORD\\'--password\n\\\\u0026QzP4a<'", "QzP4a"},
+		{"\\\"\"\\'>&>x--password\\n\t\\\\u0026<QzP5a\nrest", "QzP5a"},
+		{"}--password\\r\\\\u0026QzP6a", "QzP6a"},
+	} {
+		if out := String(c.in); strings.Contains(out, c.secret) {
+			t.Errorf("String(%q) = %q keeps %s", c.in, out, c.secret)
+		}
+	}
+}
+
+// A text is read decoded too only when decoding may find more
+// (decodedMayAdd): an escape of "&", "<" or ">" in a query or between
+// words costs one reading; one before a key, a flag or a token, or after
+// a key's separator, and a quote's escape in a text with a key, cost two.
+func TestStepViewsReadDecodedOnlyWhenItMayAdd(t *testing.T) {
+	for in, want := range map[string]int{
+		`{"msg":"GET /v1/models?limit=10\u0026offset=20 \u003cok\u003e"}`: 1,
+		`{"msg":"retry with key=abc password=x\u0026y=1"}`:                1,
+		`{"msg":"a \u0026 b"}`:                          1,
+		`{"msg":"a\u0026token=v"}`:                      2,
+		`{"msg":"a \u0026--password v"}`:                2,
+		`{"msg":"x\u0026ghp_0123456789abcdefghij0123"}`: 2,
+		`{"config":"api_key: \u003e-\n  v"}`:            2,
+		"--password\n\\\\u0026v":                        2,
+		`{\u0022password\u0022:\u0022v w\u0022}`:        2,
+		`{\u0022msg\u0022:\u0022hello\u0022}`:           1,
+	} {
+		if got := len(stepViews(in, true)); got != want {
+			t.Errorf("stepViews(%s): %d views, want %d", in, got, want)
+		}
 	}
 }

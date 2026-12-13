@@ -158,6 +158,31 @@ func TestStringCost(t *testing.T) {
 	}
 }
 
+// TestStringCostDeepQuote holds what reading a single-quoted value with
+// sqValueDeep too (deepMayAdd, deepValues) costs: String on a JSON log
+// line with an escaped backslash before a "'" after a key, against the
+// same line with one backslash, which sqValue and sqValueDeep read alike.
+// Such a line is not timed against b608d2518 (perfCases): the escaped
+// quoted rules it runs already cost 4.7 to 5.6 times b608d2518 on it at
+// 1fa6c55ad, before deepValues (review pass p).
+func TestStringCostDeepQuote(t *testing.T) {
+	if testing.Short() {
+		t.Skip("timing")
+	}
+	deep := strings.Repeat(`{"msg":"retry with key=abc; it\\'s \\'quoted\\' ok \u0026 done"}`+"\n", 64)
+	twin := strings.ReplaceAll(deep, `\\'`, `\'`)
+	if !deepMayAdd(deep) || deepMayAdd(twin) {
+		t.Fatalf("deepMayAdd: %v on the line, %v on its twin; want true, false", deepMayAdd(deep), deepMayAdd(twin))
+	}
+	n := max(1, 200<<10/len(deep))
+	ours, ref := perCallPair(String, func(string) string { return String(twin) }, deep, n)
+	ratio := float64(ours) / float64(ref)
+	t.Logf("String %v on the line, %v on its twin (%.2fx)", ours, ref, ratio)
+	if ratio > 1.6 {
+		t.Errorf("String takes %v on a line with an escaped backslash before a quote, %.2f times its %v on the twin; budget 1.6", ours, ratio, ref)
+	}
+}
+
 // costRounds is how many timed rounds perCallPair and bestPair take the
 // best of. A test that shares its host with others (bazel runs targets
 // side by side) loses whole rounds to them; the best of several,

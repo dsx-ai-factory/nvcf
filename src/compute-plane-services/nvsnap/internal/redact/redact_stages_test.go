@@ -214,6 +214,14 @@ var perfCases = []struct{ name, in string }{
 	{"headers-4KiB", strings.Repeat("Authorization: Basic dXNlcjpwYXNz\n", 120)},
 	{"headers-64KiB", strings.Repeat("Authorization: Basic dXNlcjpwYXNz\n", 1900)},
 	{"plain-64KiB", strings.Repeat("INFO filler line ok and nothing else\n", 1750)},
+	// Log lines as Go's encoding/json writes them ("&", "<" and ">" as \u
+	// escapes; review pass p): what may make String read a text decoded
+	// too. Each holds something to redact (a bare path's query, a key), so
+	// none of them is a text with no key. An escaped backslash before a
+	// "'" is timed against its twin instead (TestStringCostDeepQuote).
+	{"json-query-300B", `{"level":"info","msg":"GET /v1/models?limit=10\u0026offset=20\u0026sort=name returned 200 in 12ms","node":"n-17","pod":"fn/engine-0"}`},
+	{"json-query-4KiB", strings.Repeat(`{"level":"info","msg":"GET /v1/x?a=1\u0026b=2 \u003cok\u003e"}`+"\n", 64)},
+	{"json-key-4KiB", strings.Repeat(`{"msg":"dial failed; retry with key=abc password=x\u0026y=1 Authorization: Bearer z"}`+"\n", 48)},
 }
 
 func BenchmarkString(b *testing.B) {
