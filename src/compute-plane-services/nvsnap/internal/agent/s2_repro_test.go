@@ -4,6 +4,7 @@
 package agent
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"testing"
@@ -39,5 +40,39 @@ func TestS2bCaptureRefusesASymlinkedCompileCacheRoot(t *testing.T) {
 	}
 	if serves, _ := a.cachedirServed(id, true); serves != nil {
 		t.Error("a capture the seed refuses is served to peers")
+	}
+}
+
+// The same capture through the capturer's whole path: the refusal comes
+// before the record, so the rank never names the refused capture's
+// generation, and a pod admitted after gets none.
+func TestS2bRefusedCaptureIsNeverRecorded(t *testing.T) {
+	a, _ := fallbackAgent(t)
+	c := &criuAutoRestorer{a: a}
+	pod := fallbackCapturePod(t)
+	servePod(t, a, pod)
+	src, err := cachedirSource(pod)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ti := filepath.Join(src, "cache", "torchinductor")
+	if err := os.RemoveAll(ti); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(".triton/cache", ti); err != nil {
+		t.Fatal(err)
+	}
+	defer func(g func(string) (string, error)) { captureGeneration = g }(captureGeneration)
+	captureGeneration = func(string) (string, error) {
+		t.Error("a capture the seed refuses reached its record")
+		return "", context.Canceled
+	}
+	_, _ = c.captureFallbackRank(context.Background(), pod)
+	key := fnKey(t, a)
+	if gen := getRecord(t, a, cachedirRecordName(key))["gen.1"]; gen != "" {
+		t.Errorf("the record names %q for a capture the seed refuses", gen)
+	}
+	if got := markedGen(t, a, webhook.FallbackCaptureID(key, 1)); got != "" {
+		t.Errorf("a capture the seed refuses is marked %q", got)
 	}
 }
