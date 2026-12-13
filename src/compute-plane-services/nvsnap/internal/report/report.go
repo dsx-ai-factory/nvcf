@@ -19,6 +19,7 @@
 package report
 
 import (
+	"encoding"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -551,8 +552,9 @@ func (f *Failure) UnmarshalJSON(b []byte) error {
 }
 
 // JSON is v encoded as JSON, when everything v holds is a report value,
-// a number, a bool or a time: no string, no map and no interface, at any
-// depth. It is how a record keeps a structure (the evidence of a failure)
+// a number, a bool or a time: no string, no map and no interface, no
+// byte slice or array, and no type of its own that marshals itself
+// (MarshalJSON, MarshalText), at any depth. It is how a record keeps a structure (the evidence of a failure)
 // as Safe text.
 func JSON(v any) (Safe, error) {
 	if err := onlyReport(reflect.TypeOf(v), nil); err != nil {
@@ -581,6 +583,17 @@ func onlyReport(t reflect.Type, seen []reflect.Type) error {
 		if s == t {
 			return nil
 		}
+	}
+	// A type that marshals itself writes what it likes; bytes would be
+	// tool output, as base64 or numbers.
+	pt := reflect.PointerTo(t)
+	for _, m := range []reflect.Type{reflect.TypeFor[json.Marshaler](), reflect.TypeFor[encoding.TextMarshaler]()} {
+		if t.Implements(m) || pt.Implements(m) {
+			return fmt.Errorf("report: %s marshals itself", t)
+		}
+	}
+	if (t.Kind() == reflect.Slice || t.Kind() == reflect.Array) && t.Elem().Kind() == reflect.Uint8 {
+		return fmt.Errorf("report: %s holds bytes", t)
 	}
 	switch t.Kind() {
 	case reflect.Bool, reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,

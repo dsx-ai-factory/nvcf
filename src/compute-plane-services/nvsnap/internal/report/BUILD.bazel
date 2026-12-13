@@ -10,6 +10,7 @@ go_library(
 go_test(
     name = "report_test",
     srcs = [
+        "json_escape_test.go",
         "msg_compile_test.go",
         "report_test.go",
     ],
