@@ -1001,6 +1001,11 @@ int main(int argc, char **argv)
         if (ctl("hold", rep, sizeof(rep)) || strcmp(rep, "ok held")) { printf("hold=%s\n", rep); return 3; }
         int lnum = lease_fd, res[2];
         if (lnum < 0 || pipe(res)) return 3;
+        /* The parent's threads idle first (see "rawkeeper"). */
+        for (int i = 0; i < 3000 && (__atomic_load_n(&ksenders, __ATOMIC_SEQ_CST) ||
+                                     __atomic_load_n(&kwhosers, __ATOMIC_SEQ_CST)); i++)
+            usleep(1000);
+        settled_count();
         extern pid_t _Fork(void);
         pid_t k = _Fork();
         if (k < 0) return 3;
@@ -1030,6 +1035,15 @@ int main(int argc, char **argv)
         close(res[1]);
         char o[256] = "";
         int st = 0;
+        /* A child that hangs is killed and reported, never left running. */
+        struct pollfd pw = { res[0], POLLIN, 0 };
+        if (poll(&pw, 1, 30000) != 1) {
+            kill(k, SIGKILL);
+            waitpid(k, &st, 0);
+            ctl("resume", rep, sizeof(rep));
+            printf("lease_num=%d child_status=hung\n", lnum);
+            return 0;
+        }
         if (read(res[0], o, sizeof(o) - 1) < 0) return 4;
         waitpid(k, &st, 0);
         ctl("resume", rep, sizeof(rep));
@@ -1848,7 +1862,7 @@ class ImportKeeper(unittest.TestCase):
         (never closes them), so its own file at the lease's old number
         survives its first hold (review of 35c526d73, F4)."""
         out = self.probe("rawfork")
-        self.assertEqual(out["child_status"], "0", out)
+        self.assertEqual(out["child_status"], "0", "the _Fork child did not finish (hung: killed): %s" % out)
         self.assertEqual((out["child_inherited_lease_open"], out["app_file_at"]), ("1", out["lease_num"]), out)
         self.assertEqual(out["child_app_file_kept"], "1", "the child closed its own file at the inherited lease's number: %s" % out)
         self.assertEqual((out["child_hold"], out["child_resume_ok"]), ("ok_held", "1"), out)
