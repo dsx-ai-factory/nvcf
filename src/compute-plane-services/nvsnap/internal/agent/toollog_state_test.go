@@ -95,8 +95,8 @@ func TestToolLog_FinalStateOfAFailure(t *testing.T) {
 			t.Errorf("the error %q lacks %q", msg, want)
 		}
 	}
-	if ref.String() != "node-a/ckpt-1/"+te.Step {
-		t.Errorf("LogRef = %s, want node-a/ckpt-1/%s", ref, te.Step)
+	if ref.Node() != "node-a" || ref.Record() != "ckpt-1" || !strings.HasPrefix(ref.Step(), te.Step+".") {
+		t.Errorf("LogRef = %s, want node-a/ckpt-1/%s.…", ref, te.Step)
 	}
 }
 
