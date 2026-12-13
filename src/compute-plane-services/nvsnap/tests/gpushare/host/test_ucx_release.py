@@ -1486,6 +1486,37 @@ class UcxRelease(unittest.TestCase):
         # Review of #4188: a valid row followed by a malformed one (or a
         # read error) failed the remap but left the valid row in the table;
         # a later resume revived an endpoint from that half exchange.
+        self.assert_bad_row_rejected(lambda ucx: ucx.split()[0] + " not-hex")
+
+    def test_a_row_with_half_a_hex_pair_is_malformed(self):
+        # Review of #4188: "%2x" reads "0g" as 0, so a row whose bytes
+        # are half hexadecimal parsed, and the valid rows before it became
+        # the table. Every byte pair is two hex digits (either case).
+        self.assert_bad_row_rejected(lambda ucx: "ucxa:0g 00")
+        self.assert_bad_row_rejected(lambda ucx: ucx.split()[0] + " " + ucx.split()[1][:-2] + "0g")
+
+    def test_upper_case_hex_rows_parse(self):
+        self.start()
+        self.assertEqual(self.do("i"), "0 live=1,1,1,1,1,0 uaf=0")
+        self.assertEqual(self.do("O"), "0 live=1,1,2,1,2,0 uaf=0")
+        self.assertEqual(self.ctl("quiesce"), "ok quiesced")
+        self.assertTrue(self.ctl("release").startswith("ok"))
+        self.assertTrue(self.ctl("load").startswith("ok"))
+        m = os.path.join(self.tmp, "fab-%d" % self.w.pid)
+        self.assertTrue(self.ctl("fabmap " + m).endswith(", 2 UCX line(s)"))
+        with open(m) as f:
+            rows = [r[:5] + r[5:].upper() if r.startswith("ucx") else r for r in f.read().splitlines()]
+        with open(m, "w") as f:
+            f.write("\n".join(rows) + "\n")
+        rep = self.ctl("remap " + m)
+        self.assertTrue(rep.startswith("ok"), rep)
+        self.assertTrue(self.ctl("resume").startswith("ok"))
+        self.assertEqual(self.do("Q"), "0 live=1,1,1,1,1,0 uaf=0")  # revived from upper-case rows
+
+    def assert_bad_row_rejected(self, bad):
+        if getattr(self, "w", None):
+            self.w.kill()
+            self.w.wait()
         self.start()
         self.assertEqual(self.do("i"), "0 live=1,1,1,1,1,0 uaf=0")
         self.assertEqual(self.do("O"), "0 live=1,1,2,1,2,0 uaf=0")
@@ -1498,7 +1529,7 @@ class UcxRelease(unittest.TestCase):
             rows = f.read().splitlines()
         with open(m, "w") as f:
             ucx = [r for r in rows if r.startswith("ucxa:")][0]
-            f.write("\n".join(rows + [ucx.split()[0] + " not-hex"]) + "\n")
+            f.write("\n".join(rows + [bad(ucx)]) + "\n")
         rep = self.ctl("remap " + m)
         self.assertTrue(rep.startswith("err"), rep)
         self.assertTrue(self.ctl("resume").startswith("ok"))

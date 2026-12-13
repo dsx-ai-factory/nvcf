@@ -2616,14 +2616,19 @@ int nvsnap_ucx_map(FILE *f)
     return nl;
 }
 
+static int ux_hexval(char c)
+{
+    return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
+}
+
 static void *ux_unhex(const char *s, size_t n, size_t *len)
 {
     if (!n || n % 2) return NULL;
     unsigned char *b = malloc(n / 2);
     for (size_t i = 0; b && i < n / 2; i++) {
-        unsigned v;
-        if (sscanf(s + 2 * i, "%2x", &v) != 1) return free(b), NULL;
-        b[i] = v;
+        int hi = ux_hexval(s[2 * i]), lo = ux_hexval(s[2 * i + 1]);  /* both digits ("%2x" took "0g" as 0) */
+        if (hi < 0 || lo < 0) return free(b), NULL;
+        b[i] = (unsigned char)(hi << 4 | lo);
     }
     *len = n / 2;
     return b;
@@ -2659,20 +2664,17 @@ void nvsnap_ucx_rebind_begin(void)
 /* The exchange read whole and parsed: its rows become the table. */
 void nvsnap_ucx_rebind_commit(void)
 {
+    /* The staged array (already one row per peer) becomes the table as it
+     * is: nothing to allocate here. Readers use ux_rb under ux_mu only.
+     * Rows still in the table (none after nvsnap_ucx_rebind_begin) lose
+     * their old bytes; each cur stays allocated: a call in flight may
+     * hold it. */
     pthread_mutex_lock(&ux_mu);
-    for (int k = 0; k < ux_n_stage; k++) {
-        struct ux_blob *b = &ux_stage[k];
-        int i = 0;
-        while (i < ux_n_rb && !(ux_rb[i].type == b->type && ux_rb[i].old_len == b->old_len &&
-                                !memcmp(ux_rb[i].old, b->old, b->old_len)))
-            i++;
-        if (i == ux_n_rb) ux_rb = realloc(ux_rb, (ux_n_rb + 1) * sizeof(*ux_rb));
-        else free(ux_rb[i].old);  /* the old cur stays: a call in flight may hold it */
-        ux_rb[i] = *b;
-        if (i == ux_n_rb) __atomic_store_n(&ux_n_rb, ux_n_rb + 1, __ATOMIC_RELEASE);
-    }
+    for (int i = 0; i < ux_n_rb; i++) free(ux_rb[i].old);
+    free(ux_rb);
+    ux_rb = ux_stage;
+    __atomic_store_n(&ux_n_rb, ux_n_stage, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&ux_mu);
-    free(ux_stage);  /* the rows' bytes are the table's now */
     ux_stage = NULL;
     ux_n_stage = 0;
 }
