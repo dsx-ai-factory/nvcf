@@ -50,13 +50,17 @@ func TestS4RealCaptureRealHelperLinkThroughLink(t *testing.T) {
 		t.Fatalf("capture: %v", err)
 	}
 	dir := filepath.Join(a.config.CheckpointDir, id)
+	gen, err := cachedirGeneration(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
 	// A new pod at the same path: its compile caches are not there yet.
 	if err := os.RemoveAll(filepath.Join(src, "cache")); err != nil {
 		t.Fatal(err)
 	}
 	out, err := exec.CommandContext(t.Context(), helper, "seed", "--from", filepath.Join(dir, webhook.FallbackCaptureTree), "--to", src, //nolint:gosec // the test's own helper
 		"--label", "fb", "--index", ".nvsnap-seeded", "--marker", filepath.Join(a.cachedirReadyDir(id), webhook.FallbackReadyFile),
-		"--deadline", "1", "--links", filepath.Join(dir, cachedirManifestFile)).CombinedOutput()
+		"--deadline", "1", "--links", filepath.Join(dir, cachedirManifestFile), "--generation", gen).CombinedOutput()
 	if err != nil {
 		t.Fatalf("seed: %v\n%s", err, out)
 	}

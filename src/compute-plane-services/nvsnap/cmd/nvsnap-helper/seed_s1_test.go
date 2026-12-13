@@ -315,7 +315,7 @@ func TestS1TwoHundredSeedCyclesLeaveNothingBehind(t *testing.T) {
 		if err := os.Remove(c.marker); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(c.marker, []byte(fmt.Sprint(i)), 0o644); err != nil {
+		if err := os.WriteFile(c.marker, []byte(c.gen(t)), 0o644); err != nil {
 			t.Fatal(err)
 		}
 		quiet(t, func() {

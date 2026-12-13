@@ -236,9 +236,19 @@ func treeBytes(dir string) int64 {
 
 // awaitMarker waits for marker, polling every poll, for at most deadline.
 func awaitMarker(marker string, deadline, poll time.Duration) bool {
+	return awaitMarkerOf(marker, "", deadline, poll)
+}
+
+// awaitMarkerOf waits for marker to mark generation gen (any marker when
+// gen is ""), polling every poll, for at most deadline: a marker of
+// another generation is one the agent has yet to replace.
+func awaitMarkerOf(marker, gen string, deadline, poll time.Duration) bool {
 	start := time.Now()
 	for {
-		if exists(marker) {
+		if gen == "" && exists(marker) {
+			return true
+		}
+		if b, err := readCapped(marker, maxMarkerBytes); gen != "" && err == nil && string(b) == gen {
 			return true
 		}
 		if time.Since(start) >= deadline {

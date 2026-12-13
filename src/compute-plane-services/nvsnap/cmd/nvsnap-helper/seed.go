@@ -86,8 +86,9 @@ func seedCmd(args []string) {
 	marker := fs.String("marker", "", "wait for this file before copying: --from is being brought to the node")
 	links := fs.String("links", "", "JSON manifest of the capture: its files, directories and links")
 	deadline := fs.Int("deadline", 900, "seconds to wait for --marker; past them nothing is copied")
+	generation := fs.String("generation", "", "the generation of the capture the pod's rank record named at admission: the only one seeded")
 	_ = fs.Parse(args)
-	if *marker != "" && !awaitMarker(*marker, time.Duration(*deadline)*time.Second, 2*time.Second) {
+	if *marker != "" && !awaitMarkerOf(*marker, *generation, time.Duration(*deadline)*time.Second, 2*time.Second) {
 		fmt.Printf("nvsnap: %s not ready after %ds; the engine starts without it\n", *label, *deadline)
 		*from = ""
 	}
@@ -96,7 +97,7 @@ func seedCmd(args []string) {
 		return
 	}
 	n, reason := seedGeneration(genOpts{from: *from, to: *to, marker: *marker, manifest: *links, index: *index,
-		exact: *keepOwners, consumers: cachedirlayout.Consumers()})
+		generation: *generation, exact: *keepOwners, consumers: cachedirlayout.Consumers()})
 	if reason == alreadySeeded {
 		fmt.Printf("nvsnap: %s: %s; nothing to do\n", *label, reason)
 		return
@@ -200,6 +201,7 @@ const (
 	// file is refused, never allocated.
 	maxManifestBytes = 64 << 20
 	maxSourceBytes   = 4 << 10
+	maxMarkerBytes   = 2 * sha256.Size
 	nameMax          = cachedirlayout.NameMax
 )
 
@@ -217,9 +219,11 @@ var atSeedStep = func(step string) {}
 // consumer paths are made; tests set it.
 var afterSeedCheck = func() {}
 
-// genOpts is a generation seed's input.
+// genOpts is a generation seed's input. generation is the one the pod's
+// rank record named at admission: the only one seeded.
 type genOpts struct {
 	from, to, marker, manifest, index string
+	generation                        string
 	exact                             bool
 	consumers                         []string
 }
@@ -279,9 +283,18 @@ func seedGeneration(o genOpts) (files int, reason string) {
 	if o.marker == "" {
 		return 0, "a capture is seeded only with its ready marker (--marker)"
 	}
+	// The one gate: the generation the rank record named when the pod was
+	// admitted. A marker alone never decides; without a generation the
+	// engine starts cold.
+	if o.generation == "" {
+		return 0, "a capture is seeded only with the generation its rank record names (--generation)"
+	}
 	before, err := readSeedSource(o.marker, o.manifest)
 	if err != nil {
 		return 0, "the capture cannot be read: " + err.Error()
+	}
+	if why := before.notOf(o.generation); why != "" {
+		return 0, why
 	}
 	m, err := parseSeedManifest(before.manifest, o.consumers)
 	if err != nil {
@@ -769,10 +782,32 @@ func sortedKeys(m map[string]string) []string {
 }
 
 // seedSource is what identifies the capture a seed copies: its ready
-// marker's identity and its manifest's bytes.
+// marker's identity and the generation it marks, and its manifest's
+// bytes.
 type seedSource struct {
 	marker   markerID
+	marked   string
 	manifest []byte
+}
+
+// generationOf is the generation of a capture's manifest bytes: their
+// digest, as the agent records it.
+func generationOf(manifest []byte) string {
+	sum := sha256.Sum256(manifest)
+	return hex.EncodeToString(sum[:])
+}
+
+// notOf is why s is not generation gen, the one the rank record named at
+// admission: the marker marks another, or the manifest is of another; ""
+// when it is.
+func (s seedSource) notOf(gen string) string {
+	if s.marked != gen {
+		return fmt.Sprintf("the node marks generation %.12s, the pod was admitted with %.12s", s.marked, gen)
+	}
+	if got := generationOf(s.manifest); got != gen {
+		return fmt.Sprintf("the capture is of generation %.12s, the pod was admitted with %.12s", got, gen)
+	}
+	return ""
 }
 
 // identity is the source record a generation of s holds.
@@ -809,6 +844,11 @@ func readSeedSource(marker, manifest string) (seedSource, error) {
 		if s.marker, err = readMarkerID(marker); err != nil {
 			return s, err
 		}
+		b, err := readCapped(marker, maxMarkerBytes)
+		if err != nil {
+			return s, err
+		}
+		s.marked = string(b)
 	}
 	if manifest != "" {
 		if s.manifest, err = readCapped(manifest, maxManifestBytes); err != nil {
@@ -877,7 +917,7 @@ func seedProblem(before seedSource, marker, manifest, dst string, copyErr error)
 	if err != nil {
 		return "the capture was withdrawn during the copy: " + err.Error()
 	}
-	if after.marker != before.marker || !bytes.Equal(after.manifest, before.manifest) {
+	if after.marker != before.marker || after.marked != before.marked || !bytes.Equal(after.manifest, before.manifest) {
 		return "the capture changed during the copy"
 	}
 	if manifest == "" {

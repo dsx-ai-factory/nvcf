@@ -155,18 +155,56 @@ func (a *Agent) publishCachedirLocked(id string) error {
 		}
 		return fmt.Errorf("capture %s is not whole; not marking it ready: %w", id, err)
 	}
+	gen, err := cachedirGeneration(filepath.Join(a.config.CheckpointDir, id))
+	if err != nil {
+		if werr := a.withdrawCachedirReady(id); werr != nil {
+			return errors.Join(err, werr)
+		}
+		return fmt.Errorf("capture %s has no generation; not marking it ready: %w", id, err)
+	}
 	dir := a.cachedirReadyDir(id)
 	marker := filepath.Join(dir, webhook.FallbackReadyFile)
-	// A marker already there names this capture (every change withdraws
-	// it first) and stays as it is: a seeding pod takes a marker written
-	// again for another capture (nvsnap-helper seed).
-	if _, err := os.Stat(marker); err == nil {
+	// The marker holds the generation it marks: the seed installs only the
+	// generation its pod was admitted with (nvsnap-helper seed
+	// --generation). One already there of this generation stays as it is:
+	// a seeding pod takes a marker written again for another capture.
+	if held, err := readCachedirMarker(marker); err == nil && held == gen {
 		return nil
 	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
-	return os.WriteFile(marker, nil, 0o644)
+	tmp, err := os.CreateTemp(dir, "."+webhook.FallbackReadyFile+".")
+	if err != nil {
+		return err
+	}
+	_, werr := tmp.WriteString(gen)
+	if cerr := tmp.Close(); werr == nil {
+		werr = cerr
+	}
+	if werr == nil {
+		werr = os.Chmod(tmp.Name(), 0o644)
+	}
+	if werr == nil {
+		werr = os.Rename(tmp.Name(), marker)
+	}
+	if werr != nil {
+		_ = os.Remove(tmp.Name())
+	}
+	return werr
+}
+
+// readCachedirMarker is the generation a ready marker marks; a marker
+// larger than a generation is none.
+func readCachedirMarker(marker string) (string, error) {
+	b, err := os.ReadFile(marker) //nolint:gosec // the agent's own checkpoint directory
+	if err != nil {
+		return "", err
+	}
+	if len(b) > 2*sha256.Size {
+		return "", fmt.Errorf("%s is not a generation", marker)
+	}
+	return string(b), nil
 }
 
 // captureCachedir writes the cachedir at src as capture id
@@ -238,6 +276,16 @@ func (a *Agent) publishHeldCachedir(id, want string) (done bool, err error) {
 	return true, a.publishCachedirLocked(id)
 }
 
+// withdrawCachedirMarkerOf withdraws capture id's ready marker if it
+// still marks generation gen, under the capture's directory lock.
+func (a *Agent) withdrawCachedirMarkerOf(id, gen string) error {
+	defer lockCachedirDir(id)()
+	if held, err := readCachedirMarker(filepath.Join(a.cachedirReadyDir(id), webhook.FallbackReadyFile)); err != nil || held != gen {
+		return nil
+	}
+	return a.withdrawCachedirReady(id)
+}
+
 // errNoRecordedGeneration: the rank record of a capture names no complete
 // generation of it, so nothing of it may be fetched or marked ready.
 var errNoRecordedGeneration = errors.New("the rank record names no complete generation of the capture")
@@ -287,8 +335,21 @@ func wantedCachedirGeneration(ctx context.Context) string {
 // (recordedCachedirGeneration): every peer is asked for it and refuses
 // another, and what is fetched is checked to be of it before it is
 // installed. A capture with no recorded generation is not fetched.
+//
+// When the record names no generation (the rank is being captured again),
+// no generation this node holds may be marked: the marker goes, unless a
+// writer marked another generation since the record was read. An error
+// reading the record leaves the marker as it is: the marker is not what
+// gates a seed, the generation each pod was admitted with is.
 func (a *Agent) ensureCachedirLocal(ctx context.Context, id string) error {
+	marker := filepath.Join(a.cachedirReadyDir(id), webhook.FallbackReadyFile)
+	held, _ := readCachedirMarker(marker)
 	want, err := a.recordedCachedirGeneration(ctx, id)
+	if errors.Is(err, errNoRecordedGeneration) && held != "" {
+		if werr := a.withdrawCachedirMarkerOf(id, held); werr != nil {
+			err = errors.Join(err, werr)
+		}
+	}
 	if err != nil {
 		return fmt.Errorf("capture %s is not fetched: %w", id, err)
 	}

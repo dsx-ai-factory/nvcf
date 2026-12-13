@@ -179,17 +179,57 @@ func TestSeed_Marker(t *testing.T) {
 		t.Error("no cache directory past the deadline")
 	}
 
-	_ = os.WriteFile(marker, nil, 0o644)
+	gen := manifestGen(t, man)
+	// A marker of another generation, or a pod admitted with another, or
+	// with none: never seeded (S3).
+	other := strings.Repeat("0", len(gen))
+	for name, tc := range map[string]struct{ marked, admitted string }{
+		"marker of another": {other, gen}, "admitted with another": {gen, other}, "admitted with none": {gen, ""},
+	} {
+		_ = os.WriteFile(marker, []byte(tc.marked), 0o644)
+		dst := filepath.Join(t.TempDir(), "c")
+		seedCmd([]string{"--from", src, "--to", dst, "--marker", marker, "--deadline", "0", "--links", man, "--generation", tc.admitted})
+		if _, err := os.Stat(filepath.Join(dst, "cache", "torchinductor", "k.bin")); err == nil {
+			t.Errorf("%s: seeded", name)
+		}
+	}
+	// The marker of the pod's generation, but a manifest of another (the
+	// capture rewritten under it): not seeded either.
+	_ = os.WriteFile(marker, []byte(gen), 0o644)
+	other2 := filepath.Join(t.TempDir(), "nvsnap-cachedir.json")
+	_ = os.WriteFile(other2, []byte(`{"format":"compile-caches","files":[{"path":"cache/torchinductor/k.bin","size":6}],"dirs":[]}`), 0o644)
+	dst := filepath.Join(t.TempDir(), "c")
+	seedCmd([]string{"--from", src, "--to", dst, "--marker", marker, "--deadline", "0", "--links", other2, "--generation", gen})
+	if _, err := os.Stat(filepath.Join(dst, "cache", "torchinductor", "k.bin")); err == nil {
+		t.Error("a manifest of another generation under the pod's marker: seeded")
+	}
 	ready := filepath.Join(t.TempDir(), "ready")
-	seedCmd([]string{"--from", src, "--to", ready, "--marker", marker, "--deadline", "0", "--links", man})
+	seedCmd([]string{"--from", src, "--to", ready, "--marker", marker, "--deadline", "0", "--links", man, "--generation", gen})
 	if b, err := os.ReadFile(filepath.Join(ready, "cache", "torchinductor", "k.bin")); err != nil || string(b) != "kernel" {
 		t.Errorf("ready source not copied: %q %v", b, err)
 	}
 	// Without its manifest a capture is not seeded.
 	bare := filepath.Join(t.TempDir(), "bare")
-	seedCmd([]string{"--from", src, "--to", bare, "--marker", marker, "--deadline", "0"})
+	seedCmd([]string{"--from", src, "--to", bare, "--marker", marker, "--deadline", "0", "--generation", gen})
 	if _, err := os.Stat(filepath.Join(bare, "cache", "torchinductor", "k.bin")); err == nil {
 		t.Error("a capture without its manifest was seeded")
+	}
+}
+
+// The seed waits for a marker of its pod's generation: one of another is
+// the agent's to replace, not a reason to stop waiting.
+func TestAwaitMarkerOfTheAdmittedGeneration(t *testing.T) {
+	marker := filepath.Join(t.TempDir(), "ready")
+	_ = os.WriteFile(marker, []byte("old"), 0o644)
+	if awaitMarkerOf(marker, "new", 30*time.Millisecond, 5*time.Millisecond) {
+		t.Fatal("a marker of another generation ended the wait")
+	}
+	go func() {
+		time.Sleep(20 * time.Millisecond)
+		_ = os.WriteFile(marker, []byte("new"), 0o644)
+	}()
+	if !awaitMarkerOf(marker, "new", 5*time.Second, 5*time.Millisecond) {
+		t.Error("the marker of the generation, written while waiting, was missed")
 	}
 }
 
@@ -216,18 +256,30 @@ func TestSeed_Links(t *testing.T) {
 	man := filepath.Join(dir, "nvsnap-cachedir.json")
 	_ = os.WriteFile(man, []byte(`{"format":"compile-caches","files":[{"path":"cache/torchinductor/blobs/b1","size":7}],"links":{"cache/torchinductor/snapshots/w":"../blobs/b1"}}`), 0o644)
 	marker := filepath.Join(dir, "ready")
-	_ = os.WriteFile(marker, nil, 0o644)
+	_ = os.WriteFile(marker, []byte(manifestGen(t, man)), 0o644)
 	to := filepath.Join(t.TempDir(), "c")
-	seedCmd([]string{"--from", src, "--to", to, "--links", man, "--marker", marker, "--deadline", "1"})
+	seedCmd([]string{"--from", src, "--to", to, "--links", man, "--marker", marker, "--deadline", "1", "--generation", manifestGen(t, man)})
 	if b, err := os.ReadFile(filepath.Join(to, "cache", "torchinductor", "snapshots", "w")); err != nil || string(b) != "weights" {
 		t.Errorf("link: %q %v", b, err)
 	}
 	for _, links := range []string{`{"../../out":"/etc"}`, `{"model/w":"x"}`, `{"cache/torchinductor":"/etc"}`} {
 		_ = os.WriteFile(man, []byte(`{"format":"compile-caches","files":[],"links":`+links+`}`), 0o644)
+		_ = os.WriteFile(marker, []byte(manifestGen(t, man)), 0o644)
 		other := filepath.Join(t.TempDir(), "c")
-		seedCmd([]string{"--from", src, "--to", other, "--links", man, "--marker", marker, "--deadline", "1"})
+		seedCmd([]string{"--from", src, "--to", other, "--links", man, "--marker", marker, "--deadline", "1", "--generation", manifestGen(t, man)})
 		if _, err := os.Lstat(filepath.Join(other, ".nvsnap-seed", "current")); err == nil {
 			t.Errorf("a capture with links %s was seeded", links)
 		}
 	}
+}
+
+// manifestGen is the generation of the manifest at p, as the rank record
+// names it.
+func manifestGen(t *testing.T, p string) string {
+	t.Helper()
+	b, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return generationOf(b)
 }

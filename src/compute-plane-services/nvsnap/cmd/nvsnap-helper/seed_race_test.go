@@ -11,8 +11,6 @@ import (
 	"slices"
 	"strings"
 	"testing"
-
-	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/cachedirlayout"
 )
 
 // writerPoints are the places the writer has checked or made an entry and
@@ -61,8 +59,7 @@ var raceScenarios = map[string]raceScenario{
 	"generation": func(t *testing.T, dst string) (bool, []string) {
 		c := newCapture(t, map[string]string{ti + "/triton/k.so": "kernel", ti + "/triton/sub/m.so": "m", ti + "/a.py": "a"},
 			map[string]string{ti + "/triton/l": "k.so"})
-		_, reason := seedGeneration(genOpts{from: c.tree, to: dst, marker: c.marker, manifest: c.manifest, index: ".nvsnap-seeded",
-			consumers: cachedirlayout.Consumers()})
+		_, reason := seedGeneration(c.opts(dst))
 		if reason != "" {
 			return false, nil
 		}

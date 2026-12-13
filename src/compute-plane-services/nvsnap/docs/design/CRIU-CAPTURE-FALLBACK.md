@@ -211,7 +211,13 @@ The capture is served and fetched like any CRIU checkpoint: the node's nvstor-pe
 takes CRIU's `inventory.img`. A fetch brings only the generation the record names: it asks peers for that generation
 (a peer holding another answers 409), refuses a manifest of another, and installs the staged copy only if the record
 still names its generation after the download. A held copy of a superseded generation loses its ready marker and is
-fetched again.
+fetched again; while the record names no generation (the rank is being captured again), a node withdraws its marker.
+
+The generation the record names, read at admission, is the only gate of a seed. The webhook passes it to the seed
+(`--generation`); with no generation recorded, or a record it cannot read, the pod gets no seed and starts cold. The
+ready marker holds the generation it marks, and the helper seeds only when the marker and the manifest's digest are
+both that generation; a marker alone never decides. The capturer records the generation before it marks the capture
+ready, and a capture whose rank was taken over meanwhile is never marked and leaves the node.
 
 Restore, for a rank whose capture is complete:
 
@@ -225,8 +231,9 @@ Restore, for a rank whose capture is complete:
   seed, and the pod starts cold (`cachedirWriteMount`): a seed of a shared cachedir would switch `current` under
   another replica's running engine and remove the generation it reads. Capture is unchanged;
 - the agent on the pod's node fetches the capture (`EnsureLocal`) and writes the marker; the capturing node writes it
-  when the capture completes;
-- past 15 minutes without the marker, the init container copies nothing and the engine starts and compiles as usual.
+  once the rank record names the capture's generation;
+- past 15 minutes without a marker of the pod's generation, the init container copies nothing and the engine starts
+  and compiles as usual.
 
 The pod mounts only its capture and marker directory, never the checkpoint directory. No new process, port or pod.
 The checkpoint reaper retires captures no record names.
@@ -345,7 +352,10 @@ Done (unit tested): 2.1, 2.3, 2.5. Done (unit tested, not yet on a cluster): 2.2
   `cachedirlayout.CheckManifest` (`s2_guard_test.go` in `internal/agent`, `internal/webhook`, `internal/rootfsonly`;
   `internal/siteguard`). A capture whose compile cache is a link is refused (`s2_repro_test.go`).
 - Generation: a fetch brings only the recorded generation, and a peer lists only the one asked for
-  (`internal/agent/s3_repro_test.go`).
+  (`internal/agent/s3_repro_test.go`). The seed's gate is the generation of admission: a superseded marker during a
+  recapture, a takeover between the capture's write and its record, and an API timeout at admission each end with the
+  pod cold or seeded from its admitted generation only, checked on disk and through the real helper
+  (`internal/agent/s3_gate_test.go`).
 
 - Unit: one attempt per bundle version; a preflight refusal, legacy records included, falls back only in its
   namespace, is retried by another namespace and not by its own, and spends no attempt

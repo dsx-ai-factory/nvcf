@@ -118,7 +118,7 @@ func TestCachedirRestore_VolumeNameTakenByTheWorkload(t *testing.T) {
 // and its ready directory from volumes of its own.
 func TestCRIUFallbackSeedVolumeNamesTakenByTheWorkload(t *testing.T) {
 	id := FallbackCaptureID("k", 0)
-	m, pod, _ := fallbackModelMutator(t, CRIUFallback{Reason: FallbackGPUShareFailed, Capture: id}, true)
+	m, pod, _ := fallbackModelMutator(t, CRIUFallback{Reason: FallbackGPUShareFailed, Capture: id, Generation: testFallbackGen}, true)
 	for i, name := range []string{fallbackCaptureVolume, fallbackReadyVolume} {
 		pod.Spec.Volumes = append(pod.Spec.Volumes, corev1.Volume{Name: name, VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}})
 		pod.Spec.Containers[0].VolumeMounts = append(pod.Spec.Containers[0].VolumeMounts,
@@ -160,7 +160,7 @@ func TestCRIUFallbackSeedVolumeNamesTakenByTheWorkload(t *testing.T) {
 // patch is dropped and counted, and the pod is admitted as it came.
 func TestCRIUFallbackSeedInitNameTakenByTheWorkload(t *testing.T) {
 	id := FallbackCaptureID("k", 0)
-	m, pod, _ := fallbackModelMutator(t, CRIUFallback{Reason: FallbackGPUShareFailed, Capture: id}, true)
+	m, pod, _ := fallbackModelMutator(t, CRIUFallback{Reason: FallbackGPUShareFailed, Capture: id, Generation: testFallbackGen}, true)
 	if patches, err := m.Mutate(context.Background(), pod.DeepCopy()); err != nil || initNamed(applyPatches(t, pod, patches), fallbackSeedInit) == nil {
 		t.Fatalf("the path under test was not taken: %v, %v", err, patches)
 	}
@@ -365,7 +365,7 @@ func TestMutate_RefusedCachedirRestoreDoesNotFallThroughToL1(t *testing.T) {
 // volume; the model landing's own patches stay.
 func TestCRIUFallbackSidecarOwnsTheCachedirName(t *testing.T) {
 	id := FallbackCaptureID("k", 0)
-	m, pod, _ := fallbackModelMutator(t, CRIUFallback{Reason: FallbackGPUShareFailed, Capture: id}, true)
+	m, pod, _ := fallbackModelMutator(t, CRIUFallback{Reason: FallbackGPUShareFailed, Capture: id, Generation: testFallbackGen}, true)
 	pod.Spec.Volumes = append(pod.Spec.Volumes, corev1.Volume{Name: cacheDirVolumeName, VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}})
 	pod.Spec.Containers = append(pod.Spec.Containers, corev1.Container{Name: "sidecar", Image: "busybox",
 		VolumeMounts: []corev1.VolumeMount{{Name: cacheDirVolumeName, MountPath: "/side"}}})

@@ -157,25 +157,46 @@ func (c capture) write(t *testing.T, files, links map[string]string) {
 	c.mark(t)
 }
 
-// mark marks the capture ready, as the agent's publish does.
+// mark marks the capture ready, as the agent's publish does: the marker
+// holds the generation it marks.
 func (c capture) mark(t *testing.T) {
 	t.Helper()
-	if err := os.WriteFile(c.marker, nil, 0o644); err != nil {
+	if err := os.WriteFile(c.marker, []byte(c.gen(t)), 0o644); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// gen is the capture's generation, as its rank record names it: the
+// digest of its manifest.
+func (c capture) gen(t *testing.T) string {
+	t.Helper()
+	b, err := os.ReadFile(c.manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return generationOf(b)
 }
 
 // opts are the generation seed's options for the capture into dst, as
 // the webhook's arguments give them.
 func (c capture) opts(dst string) genOpts {
+	gen := ""
+	if b, err := os.ReadFile(c.manifest); err == nil {
+		gen = generationOf(b)
+	}
 	return genOpts{from: c.tree, to: dst, marker: c.marker, manifest: c.manifest, index: ".nvsnap-seeded",
-		consumers: cachedirlayout.Consumers()}
+		generation: gen, consumers: cachedirlayout.Consumers()}
 }
 
-// args are the fallback seed's arguments, as the webhook writes them.
+// args are the fallback seed's arguments, as the webhook writes them,
+// with the generation the record names now (the capture's).
 func (c capture) args(dst string) []string {
+	gen := ""
+	if b, err := os.ReadFile(c.manifest); err == nil {
+		gen = generationOf(b)
+	}
 	return []string{"--from", c.tree, "--to", dst, "--label", "fallback cache", "--index", ".nvsnap-seeded",
-		"--marker", c.marker, "--deadline", "1", "--links", c.manifest}
+		"--marker", c.marker, "--deadline", "1", "--links", c.manifest, "--generation", gen}
 }
 
 func writeTree(t *testing.T, dir string, files map[string]string) {

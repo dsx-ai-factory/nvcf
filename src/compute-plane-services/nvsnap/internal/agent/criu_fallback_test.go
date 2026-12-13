@@ -312,7 +312,8 @@ func TestCRIUFallbackFor(t *testing.T) {
 	for _, r := range []corev1.ConfigMap{
 		record(criuGroupConfigMapName(own), map[string]string{"state": "alias", "alias": "inst"}),
 		record(criuGroupConfigMapName("inst"), map[string]string{"state": "failed", "captures": "1", groupAgentBundleKey: fbBundle}),
-		record(cachedirRecordName(own), map[string]string{"rank.0": "complete", "format.0": cachedirFormat, "rank.1": "capturing"}),
+		record(cachedirRecordName(own), map[string]string{"rank.0": "complete", "format.0": cachedirFormat, "gen.0": "g0", "rank.1": "capturing",
+			"rank.2": "complete", "format.2": cachedirFormat}),
 	} {
 		if _, err := a.kubeClient.CoreV1().ConfigMaps(a.criuFailedNamespace()).Create(context.Background(), &r, metav1.CreateOptions{}); err != nil {
 			t.Fatal(err)
@@ -320,11 +321,14 @@ func TestCRIUFallbackFor(t *testing.T) {
 	}
 	ctx := context.Background()
 	fb, ok := a.criuFallbackFor(ctx, "fn", "cache://cfg", 0, "")
-	if !ok || fb.Reason != "failed" || fb.Capture != webhook.FallbackCaptureID(own, 0) {
+	if !ok || fb.Reason != "failed" || fb.Capture != webhook.FallbackCaptureID(own, 0) || fb.Generation != "g0" {
 		t.Fatalf("rank 0: %+v %v", fb, ok)
 	}
-	if fb, ok := a.criuFallbackFor(ctx, "fn", "cache://cfg", 1, ""); !ok || fb.Capture != "" {
+	if fb, ok := a.criuFallbackFor(ctx, "fn", "cache://cfg", 1, ""); !ok || fb.Capture != "" || fb.Generation != "" {
 		t.Fatalf("rank 1 is still capturing: %+v %v", fb, ok)
+	}
+	if fb, ok := a.criuFallbackFor(ctx, "fn", "cache://cfg", 2, ""); !ok || fb.Capture != "" || fb.Generation != "" {
+		t.Fatalf("rank 2 is recorded with no generation: %+v %v", fb, ok)
 	}
 	if _, ok := a.criuFallbackFor(ctx, "fn", "cache://other", 0, ""); ok {
 		t.Fatal("a configuration without a record falls back")
@@ -348,7 +352,7 @@ func TestClaimCachedirRank(t *testing.T) {
 	if ok, _ := c.claimCachedirRank(ctx, "k", 0, now.Add(cachedirCaptureStale+time.Minute)); !ok {
 		t.Fatal("a stale capture was not taken over")
 	}
-	if err := c.endCachedirRank(ctx, "k", 0, 42, "g1", true); err != nil {
+	if _, err := c.endCachedirRank(ctx, "k", 0, 42, "g1", true); err != nil {
 		t.Fatal(err)
 	}
 	d := getRecord(t, a, cachedirRecordName("k"))
@@ -358,7 +362,7 @@ func TestClaimCachedirRank(t *testing.T) {
 	if ok, _ := c.claimCachedirRank(ctx, "k", 0, now.Add(time.Hour)); ok {
 		t.Fatal("a complete rank was claimed")
 	}
-	if err := c.endCachedirRank(ctx, "k", 1, 0, "", false); err != nil {
+	if _, err := c.endCachedirRank(ctx, "k", 1, 0, "", false); err != nil {
 		t.Fatal(err)
 	}
 	if d := getRecord(t, a, cachedirRecordName("k")); d["rank.1"] != "" {

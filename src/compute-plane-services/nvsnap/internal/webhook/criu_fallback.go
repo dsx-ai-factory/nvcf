@@ -78,6 +78,10 @@ type CRIUFallback struct {
 	// Capture is the complete cachedir capture of the pod's rank, a
 	// directory of the checkpoint directory; "" for none yet.
 	Capture string
+	// Generation is the generation of Capture the rank record names, read
+	// at admission: the only one the pod's seed installs. A capture with
+	// none is not seeded.
+	Generation string
 }
 
 // FallbackCaptureID is the name of the cachedir capture of rank ordinal of
@@ -90,6 +94,20 @@ func FallbackCaptureID(key string, ordinal int) string {
 // host path: one segment, of the capture prefix.
 func validFallbackCapture(id string) bool {
 	return strings.HasPrefix(id, FallbackCapturePrefix) && !strings.ContainsAny(id, "/\x00") && id != "." && id != ".."
+}
+
+// validFallbackGeneration reports a generation the seed may be given: a
+// manifest digest, 64 lower-case hex digits.
+func validFallbackGeneration(gen string) bool {
+	if len(gen) != 64 {
+		return false
+	}
+	for _, c := range gen {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
 }
 
 // criuFallback reports whether pod's configuration falls back, and how.
@@ -110,8 +128,8 @@ func (m *Mutator) criuFallback(ctx context.Context, pod *corev1.Pod) (CRIUFallba
 	if !ok || fb.Reason == "" {
 		return CRIUFallback{}, false
 	}
-	if fb.Capture != "" && !validFallbackCapture(fb.Capture) {
-		fb.Capture = ""
+	if fb.Capture != "" && (!validFallbackCapture(fb.Capture) || !validFallbackGeneration(fb.Generation)) {
+		fb.Capture, fb.Generation = "", ""
 	}
 	return fb, true
 }
@@ -177,7 +195,8 @@ func (m *Mutator) fallbackPatches(pod *corev1.Pod, main *corev1.Container, fb CR
 	seed := seedStep(fallbackSeedInit, main, volumeAt{Volume: captureVol, Path: fallbackCaptureMount}, FallbackCaptureTree,
 		dst, "", "fallback cache "+fb.Capture, rootPosture, false)
 	seed.Command = append(seed.Command, "--marker", path.Join(fallbackReadyMount, FallbackReadyFile),
-		"--deadline", strconv.Itoa(fallbackSeedDeadline), "--links", path.Join(fallbackCaptureMount, FallbackManifestFile))
+		"--deadline", strconv.Itoa(fallbackSeedDeadline), "--links", path.Join(fallbackCaptureMount, FallbackManifestFile),
+		"--generation", fb.Generation)
 	seed.VolumeMounts = append(seed.VolumeMounts, corev1.VolumeMount{Name: readyVol, MountPath: fallbackReadyMount, ReadOnly: true})
 	return m.withHelperVolume(pod, appendInits(pod, patches, seed))
 }

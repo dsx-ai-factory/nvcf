@@ -352,6 +352,7 @@ go_test(
         "rootfsonly_integration_test.go",
         "s2_guard_test.go",
         "s2_repro_test.go",
+        "s3_gate_test.go",
         "s3_repro_test.go",
         "s4_links_test.go",
         "session_owner_test.go",
@@ -674,6 +675,7 @@ go_test(
         "workload_exited_test.go",
         "s3_repro_test.go",
         "s4_links_test.go",
+        "s3_gate_test.go",
     ],
     env = {"NVSNAP_HELPER_RLOCATION": "$(rlocationpath //src/compute-plane-services/nvsnap/cmd/nvsnap-helper)"},  # keep
     deps = [

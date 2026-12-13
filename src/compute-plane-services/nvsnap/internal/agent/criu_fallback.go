@@ -252,9 +252,14 @@ func (a *Agent) criuFallbackFor(ctx context.Context, ns, uri string, ordinal int
 		return webhook.CRIUFallback{}, false
 	}
 	fb := webhook.CRIUFallback{Reason: reason}
+	// Seeded only from the generation the record names now: the one gate
+	// of the pod's seed. A rank being captured again, a record of no
+	// generation, or a read that fails starts the pod cold.
 	rec, err := a.kubeClient.CoreV1().ConfigMaps(a.criuFailedNamespace()).Get(ctx, cachedirRecordName(key), metav1.GetOptions{})
-	if n := strconv.Itoa(ordinal); err == nil && rec.Data["rank."+n] == cachedirComplete && rec.Data["format."+n] == cachedirFormat {
-		fb.Capture = webhook.FallbackCaptureID(key, ordinal)
+	if n := strconv.Itoa(ordinal); err == nil && rec.Data["rank."+n] == cachedirComplete && rec.Data["format."+n] == cachedirFormat && rec.Data["gen."+n] != "" {
+		fb.Capture, fb.Generation = webhook.FallbackCaptureID(key, ordinal), rec.Data["gen."+n]
+	} else if err != nil && !apierrors.IsNotFound(err) {
+		a.log.WithError(err).WithField("criuGroup", key).Warn("CRIU fallback: cannot read the rank record; the pod starts without a capture")
 	}
 	return fb, true
 }
@@ -836,11 +841,14 @@ func (c *criuAutoRestorer) claimCachedirRank(ctx context.Context, key string, or
 
 // endCachedirRank records the end of this node's capture of rank ordinal:
 // complete with its bytes and generation (the digest of its manifest,
-// cachedirGeneration), or released for another pod to capture.
-func (c *criuAutoRestorer) endCachedirRank(ctx context.Context, key string, ordinal int, bytes int64, gen string, ok bool) error {
+// cachedirGeneration), or released for another pod to capture. ended is
+// false when the rank was taken over: nothing is recorded, and the
+// capture is not the rank's.
+func (c *criuAutoRestorer) endCachedirRank(ctx context.Context, key string, ordinal int, bytes int64, gen string, ok bool) (ended bool, err error) {
 	cms := c.a.kubeClient.CoreV1().ConfigMaps(c.a.criuFailedNamespace())
 	n := strconv.Itoa(ordinal)
-	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+	err = retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		ended = false
 		rec, err := cms.Get(ctx, cachedirRecordName(key), metav1.GetOptions{})
 		if err != nil {
 			return err
@@ -862,9 +870,13 @@ func (c *criuAutoRestorer) endCachedirRank(ctx context.Context, key string, ordi
 			delete(rec.Data, "startedAt."+n)
 			delete(rec.Data, "gen."+n)
 		}
-		_, err = cms.Update(ctx, rec, metav1.UpdateOptions{})
-		return err
+		if _, err := cms.Update(ctx, rec, metav1.UpdateOptions{}); err != nil {
+			return err
+		}
+		ended = true
+		return nil
 	})
+	return ended, err
 }
 
 // cachedirSource is the host path, in the agent's view, of a pod's
@@ -1015,9 +1027,14 @@ func (c *criuAutoRestorer) captureFallbackRank(ctx context.Context, pod *corev1.
 	}
 	id := webhook.FallbackCaptureID(key, ordinal)
 	start := time.Now()
-	// Written and marked ready as one actor (cachedir_fetch.go): a fetch
-	// of the same capture on this node never changes it meanwhile.
-	man, err := c.a.captureCachedir(src, at, id, func() error {
+	release := func(why string) {
+		if _, err := c.endCachedirRank(context.WithoutCancel(ctx), key, ordinal, 0, "", false); err != nil {
+			log.WithError(err).Warn("CRIU fallback: cannot release the rank " + why)
+		}
+	}
+	// Written, not marked: the generation is recorded first, and only a
+	// generation the record names is ever marked ready (S3).
+	man, err := c.a.writeCachedirCapture(src, at, id, func() error {
 		if denied, derr := c.a.cachedirDenials(ctx, pod); derr != nil {
 			return derr
 		} else if len(denied) > 0 {
@@ -1027,10 +1044,31 @@ func (c *criuAutoRestorer) captureFallbackRank(ctx context.Context, pod *corev1.
 	})
 	if err != nil {
 		c.observeCachedirCapture(ctx, pod, 0, err, time.Since(start), log)
-		if endErr := c.endCachedirRank(context.WithoutCancel(ctx), key, ordinal, 0, "", false); endErr != nil {
-			log.WithError(endErr).Warn("CRIU fallback: cannot release the rank")
-		}
+		release("")
 		return errors.Is(err, errCachedirChanged) || errors.Is(err, errCachedirRetry), err
+	}
+	// The rank is recorded complete only with its generation: a release
+	// judged on another generation must never match it.
+	gen, err := captureGeneration(filepath.Join(c.a.config.CheckpointDir, id))
+	if err != nil {
+		c.a.dropUnmarkedCachedir(id, "")
+		release("claim")
+		return true, fmt.Errorf("read the capture's generation: %w", err)
+	}
+	ended, err := c.endCachedirRank(context.WithoutCancel(ctx), key, ordinal, man.Bytes, gen, true)
+	if err != nil || !ended {
+		// Not the rank's: never marked, and gone from the node.
+		c.a.dropUnmarkedCachedir(id, gen)
+		if err != nil {
+			return false, fmt.Errorf("record the rank complete: %w", err)
+		}
+		log.WithField("capture", id).Info("CRIU fallback: the rank was taken over while it was captured; the capture is dropped")
+		return false, nil
+	}
+	if err := c.a.publishCachedirOf(id, gen); err != nil {
+		// Recorded but not markable here: released for a recapture.
+		c.a.invalidateCachedirCapture(id, gen, err)
+		return false, fmt.Errorf("mark the capture ready: %w", err)
 	}
 	if c.a.config.CatalogURL != "" {
 		rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
@@ -1041,26 +1079,41 @@ func (c *criuAutoRestorer) captureFallbackRank(ctx context.Context, pod *corev1.
 		}
 		cancel()
 	}
-	// The rank is recorded complete only with its generation: a release
-	// judged on another generation must never match it.
-	gen, err := captureGeneration(filepath.Join(c.a.config.CheckpointDir, id))
-	if err != nil {
-		if eerr := c.endCachedirRank(context.WithoutCancel(ctx), key, ordinal, 0, "", false); eerr != nil {
-			log.WithError(eerr).Warn("CRIU fallback: cannot release the rank's claim")
-		}
-		return true, fmt.Errorf("read the capture's generation: %w", err)
-	}
-	if err := c.endCachedirRank(context.WithoutCancel(ctx), key, ordinal, man.Bytes, gen, true); err != nil {
-		return false, fmt.Errorf("record the rank complete: %w", err)
-	}
 	log.WithFields(logrus.Fields{"capture": id, "bytes": man.Bytes, "files": len(man.Files), "elapsed": time.Since(start).Round(time.Millisecond)}).
 		Info("CRIU fallback: captured the rank's cachedir")
 	c.observeCachedirCapture(ctx, pod, man.Bytes, nil, time.Since(start), log)
 	return false, nil
 }
 
+// publishCachedirOf marks capture id ready on this node if its directory
+// still holds generation gen, the one its rank record names, under the
+// capture's directory lock.
+func (a *Agent) publishCachedirOf(id, gen string) error {
+	defer lockCachedirDir(id)()
+	if held, err := cachedirGeneration(filepath.Join(a.config.CheckpointDir, id)); err != nil || held != gen {
+		return fmt.Errorf("the capture's directory no longer holds generation %s (%q, %v)", gen, held, err)
+	}
+	return a.publishCachedirLocked(id)
+}
+
+// dropUnmarkedCachedir removes what this node's writer put in capture id's
+// directory, under its lock, if it is still generation gen ("" for any):
+// a capture its rank never recorded.
+func (a *Agent) dropUnmarkedCachedir(id, gen string) {
+	defer lockCachedirDir(id)()
+	dir := filepath.Join(a.config.CheckpointDir, id)
+	if held, err := cachedirGeneration(dir); gen != "" && (err != nil || held != gen) {
+		return
+	}
+	if err := a.withdrawCachedirReady(id); err != nil {
+		return
+	}
+	dropCachedirContent(dir)
+}
+
 // captureGeneration is the generation a finished capture is recorded
-// with (cachedirGeneration); a test makes it fail.
+// with (cachedirGeneration), read between its write and its record; a
+// test makes it fail, or takes the rank over there.
 var captureGeneration = cachedirGeneration
 
 // treeSignature summarizes a tree for the settle check: its entries,

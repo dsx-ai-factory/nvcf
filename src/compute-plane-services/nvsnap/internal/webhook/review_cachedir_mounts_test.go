@@ -56,7 +56,7 @@ func TestReviewSeedMountsOnlyTheAppsCachedirSubtree(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			id := FallbackCaptureID("k", 0)
-			m, pod, _ := fallbackModelMutator(t, CRIUFallback{Reason: FallbackGPUShareFailed, Capture: id}, true)
+			m, pod, _ := fallbackModelMutator(t, CRIUFallback{Reason: FallbackGPUShareFailed, Capture: id, Generation: testFallbackGen}, true)
 			withCachedirClaim(pod, tc.readOnly, tc.subPath, tc.subPathExpr)
 			got := admit(t, m, pod)
 			for _, c := range append(append([]corev1.Container{}, got.Spec.InitContainers...), got.Spec.Containers[1:]...) {
@@ -156,7 +156,7 @@ func TestElectionSkipsACachedirMountedThroughASubPath(t *testing.T) {
 func TestSharedCachedirClaimIsNeverSeeded(t *testing.T) {
 	id := FallbackCaptureID("k", 0)
 	for _, name := range []string{"replica-0", "replica-1"} {
-		m, pod, _ := fallbackModelMutator(t, CRIUFallback{Reason: FallbackGPUShareFailed, Capture: id}, true)
+		m, pod, _ := fallbackModelMutator(t, CRIUFallback{Reason: FallbackGPUShareFailed, Capture: id, Generation: testFallbackGen}, true)
 		pod.Name = name
 		withCachedirClaim(pod, false, "shared", "")
 		got := admit(t, m, pod)
@@ -179,7 +179,7 @@ func TestSharedCachedirClaimIsNeverSeeded(t *testing.T) {
 // The pod's own emptyDir mounted at a subPath is seeded at that subPath.
 func TestFallbackSeedsThePodsOwnCachedirAtItsSubPath(t *testing.T) {
 	id := FallbackCaptureID("k", 0)
-	m, pod, _ := fallbackModelMutator(t, CRIUFallback{Reason: FallbackGPUShareFailed, Capture: id}, true)
+	m, pod, _ := fallbackModelMutator(t, CRIUFallback{Reason: FallbackGPUShareFailed, Capture: id, Generation: testFallbackGen}, true)
 	withCachedirEmptyDir(pod, "project/a")
 	got := admit(t, m, pod)
 	seed := initNamed(got, fallbackSeedInit)

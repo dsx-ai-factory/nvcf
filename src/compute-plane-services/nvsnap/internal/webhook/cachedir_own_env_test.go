@@ -31,7 +31,7 @@ func TestCachedir_WebhookOwnEnvNeverDenied(t *testing.T) {
 		return &Mutator{Backend: newBackend(t), CacheDir: "/opt/nvsnap", Composer: &rootfsonly.HashInputComposer{CUDADriverMajor: 610}, CRIUCapture: true,
 			CheckpointHostRoot: fbCheckpoints,
 			CRIUFallback: func(context.Context, string, string, int, string) (CRIUFallback, bool) {
-				return CRIUFallback{Reason: "restore-failed", Capture: FallbackCaptureID("k", 0)}, true
+				return CRIUFallback{Reason: "restore-failed", Capture: FallbackCaptureID("k", 0), Generation: testFallbackGen}, true
 			}}
 	}
 	for name, tc := range map[string]struct {
@@ -53,11 +53,11 @@ func TestCachedir_WebhookOwnEnvNeverDenied(t *testing.T) {
 			return admit(t, m, onLanding(ngcFunctionPod()))
 		}},
 		"model volume, HF_HOME on the landing, CRIU fallback": {modules: true, admit: func(t *testing.T) *corev1.Pod {
-			m, pod, _ := fallbackModelMutator(t, CRIUFallback{Reason: FallbackGPUShareFailed, Capture: FallbackCaptureID("k", 0)}, true)
+			m, pod, _ := fallbackModelMutator(t, CRIUFallback{Reason: FallbackGPUShareFailed, Capture: FallbackCaptureID("k", 0), Generation: testFallbackGen}, true)
 			return admit(t, m, onLanding(pod))
 		}},
 		"model volume, HF_HOME on the landing, CRIU fallback, read-only root filesystem": {modules: true, admit: func(t *testing.T) *corev1.Pod {
-			m, pod, _ := fallbackModelMutator(t, CRIUFallback{Reason: FallbackGPUShareFailed, Capture: FallbackCaptureID("k", 0)}, true)
+			m, pod, _ := fallbackModelMutator(t, CRIUFallback{Reason: FallbackGPUShareFailed, Capture: FallbackCaptureID("k", 0), Generation: testFallbackGen}, true)
 			ro := true
 			pod.Spec.Containers[0].SecurityContext = &corev1.SecurityContext{ReadOnlyRootFilesystem: &ro}
 			return admit(t, m, onLanding(pod))
@@ -71,7 +71,7 @@ func TestCachedir_WebhookOwnEnvNeverDenied(t *testing.T) {
 			pod.Spec.Volumes = append(pod.Spec.Volumes, corev1.Volume{Name: "model", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}})
 			pod.Spec.Containers[0].VolumeMounts = append(pod.Spec.Containers[0].VolumeMounts, corev1.VolumeMount{Name: "model", MountPath: modelid.NVSnapHFHome})
 			land := modelid.Landing{Path: modelid.NVSnapHFHome, VolumeName: "model", MountPath: modelid.NVSnapHFHome}
-			ctx := withCRIUFallback(context.Background(), CRIUFallback{Reason: "restore-failed", Capture: FallbackCaptureID("k", 0)})
+			ctx := withCRIUFallback(context.Background(), CRIUFallback{Reason: "restore-failed", Capture: FallbackCaptureID("k", 0), Generation: testFallbackGen})
 			return applyPatches(t, pod, m.modelCacheEnvPatches(ctx, pod, &pod.Spec.Containers[0], land, "hf://Qwen/Qwen2.5-32B-Instruct"))
 		}},
 	} {

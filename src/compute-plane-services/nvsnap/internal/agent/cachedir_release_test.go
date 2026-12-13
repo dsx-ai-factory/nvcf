@@ -51,7 +51,7 @@ func TestCachedirUnusableCaptureReleasesItsRank(t *testing.T) {
 		if id == other {
 			gen = "a-later-recapture"
 		}
-		if err := c.endCachedirRank(ctx, "k", i, 5, gen, true); err != nil {
+		if _, err := c.endCachedirRank(ctx, "k", i, 5, gen, true); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -92,7 +92,7 @@ func TestCachedirUnusableCaptureReadEarlyIsReleasedLater(t *testing.T) {
 	if d := getRecord(t, a, cachedirRecordName("e")); d["rank.0"] != cachedirCapturing {
 		t.Fatalf("a rank still capturing changed: %v", d)
 	}
-	if err := c.endCachedirRank(ctx, "e", 0, 5, gen, true); err != nil {
+	if _, err := c.endCachedirRank(ctx, "e", 0, 5, gen, true); err != nil {
 		t.Fatal(err)
 	}
 	if serves, _ := a.cachedirServed(id, true); serves != nil {
@@ -113,7 +113,7 @@ func TestCachedirInvalidateReleasesOnlyTheJudgedGeneration(t *testing.T) {
 	if ok, err := c.claimCachedirRank(ctx, "j", 0, time.Now()); err != nil || !ok {
 		t.Fatal(ok, err)
 	}
-	if err := c.endCachedirRank(ctx, "j", 0, 5, "g2", true); err != nil {
+	if _, err := c.endCachedirRank(ctx, "j", 0, 5, "g2", true); err != nil {
 		t.Fatal(err)
 	}
 	a.invalidateCachedirCapture(id, "g1", fmt.Errorf("judged unusable"))
@@ -129,7 +129,7 @@ func TestCachedirInvalidateReleasesOnlyTheJudgedGeneration(t *testing.T) {
 	if ok, err := c.claimCachedirRank(ctx, "j", 0, time.Now()); err != nil || !ok {
 		t.Fatal(ok, err)
 	}
-	if err := c.endCachedirRank(ctx, "j", 0, 5, "", true); err != nil {
+	if _, err := c.endCachedirRank(ctx, "j", 0, 5, "", true); err != nil {
 		t.Fatal(err)
 	}
 	a.invalidateCachedirCapture(id, "g1", fmt.Errorf("judged unusable"))
@@ -172,7 +172,7 @@ func TestCachedirFetchedUnusableCaptureReleasesItsRank(t *testing.T) {
 	if ok, err := c.claimCachedirRank(ctx, "f", 0, time.Now()); err != nil || !ok {
 		t.Fatal(ok, err)
 	}
-	if err := c.endCachedirRank(ctx, "f", 0, 5, gen, true); err != nil {
+	if _, err := c.endCachedirRank(ctx, "f", 0, 5, gen, true); err != nil {
 		t.Fatal(err)
 	}
 	if err := a.installStagedCachedir(id, filepath.Join(staging.config.CheckpointDir, id), genOf(t, filepath.Join(staging.config.CheckpointDir, id))); err == nil {

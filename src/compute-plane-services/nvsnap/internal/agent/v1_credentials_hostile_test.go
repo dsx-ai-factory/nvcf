@@ -425,10 +425,17 @@ func TestHostile_SeedHelperInstallsNoCredential(t *testing.T) {
 			fakeProcs(t, pod, proc)
 			dir := captureHostile(t, pod)
 			to := filepath.Join(t.TempDir(), "nvsnap")
-			marker := filepath.Join(t.TempDir(), webhook.FallbackReadyFile) // as the agent writes it once the capture is here
-			plant(t, marker, "")
+			// As the agent marks it once the capture is here, and the
+			// webhook names the generation the record names.
+			gen, gerr := cachedirGeneration(dir)
+			if gerr != nil && !tc.refused {
+				t.Fatal(gerr)
+			}
+			marker := filepath.Join(t.TempDir(), webhook.FallbackReadyFile)
+			plant(t, marker, gen)
 			out, err := exec.CommandContext(t.Context(), helper, "seed", "--from", filepath.Join(dir, webhook.FallbackCaptureTree), "--to", to, //nolint:gosec // the test's own helper
-				"--links", filepath.Join(dir, webhook.FallbackManifestFile), "--marker", marker, "--deadline", "1", "--label", "hostile").CombinedOutput()
+				"--links", filepath.Join(dir, webhook.FallbackManifestFile), "--marker", marker, "--deadline", "1", "--label", "hostile",
+				"--generation", gen).CombinedOutput()
 			if err != nil {
 				t.Fatalf("seed: %v\n%s", err, out)
 			}
