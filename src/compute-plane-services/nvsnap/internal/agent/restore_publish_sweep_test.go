@@ -19,6 +19,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -347,6 +349,7 @@ func runGroupSweep(t *testing.T, at int, kind faultKind) groupSweepRun {
 	shortPublishRetries(t)
 	f := newPublishFixture(t, nil, nil)
 	uidDeleteKube(f.kc)
+	setRecord(t, f.kc, seededCounters)
 	logs := loggedTo(f.c.a)
 	dyn := f.c.a.dynClient.(*dynamicfake.FakeDynamicClient)
 	ranks := map[string]types.UID{}
@@ -539,6 +542,9 @@ func runLoneSweepWith(t *testing.T, at int, kind faultKind, lf loneFaults) loneS
 		t.Fatal(err)
 	}
 	data["state"], data["size"], data["checkpoint.0"] = "complete", "1", "abc__20261008-101010"
+	for k, v := range seededCounters {
+		data[k] = v
+	}
 	pod := containerModeRank("sr-1", "fn-0", string(loneUID), "10.0.1.5")
 	pod.Annotations = map[string]string{webhook.CRIURestoreAnnotation: "abc__20261008-101010", webhook.CRIURestoreContainerAnnotation: "main", webhook.CRIUGroupAnnotation: "k1"}
 	pod.OwnerReferences = []metav1.OwnerReference{ownedBy("ReplicaSet", true)}
@@ -864,31 +870,61 @@ func recordData(kc *k8sfake.Clientset, name string) map[string]string {
 }
 
 // undoField reports a record field an undone restore may change: the
-// failure the undo records (recordFailure: a stall, a restore failure, a
-// node refusal), the write tokens of its writes (groupWritePrefix) and
-// its attempt's own entry and lease, which ending it removes. Everything
-// else (restoredPods, the history, the counters a commit clears) must be
-// as it was at the fence.
+// reason texts of the failure the undo records (recordFailure), a restore
+// failure (which may mark the capture failed), the write tokens of its
+// writes (groupWritePrefix) and its attempt's own entry and lease, which
+// ending it removes. Everything else (restoredPods, the history, the
+// counters a commit clears) must be as it was at the fence; the counters
+// recordFailure adds to are held to their exact delta (undoCounters).
 func undoField(k string) bool {
 	switch k {
-	case "stalls", "lastStall", groupRestoreFailuresKey, groupLastRestoreFailureKey, "state", "reason",
-		groupNodeRefusalsKey, groupLastNodeRefusalKey, groupLastNodeRefusalAtKey:
+	case "lastStall", groupRestoreFailuresKey, groupLastRestoreFailureKey, "state", "reason",
+		groupLastNodeRefusalKey, groupLastNodeRefusalAtKey:
 		return true
 	}
 	return strings.HasPrefix(k, groupWritePrefix) || strings.HasPrefix(k, claimLeasePrefix) || strings.HasPrefix(k, groupAttemptPrefix)
 }
 
+// undoCounters are the counters an undone restore's failure adds one to
+// (recordFailure: a stall, or a node's refusal): at most one of them, by
+// exactly one. None is ever cleared or lowered before a commit.
+var undoCounters = []string{"stalls", groupNodeRefusalsKey}
+
+// seededCounters are the counters and history a record holds at the fence
+// in the sweeps: what a commit clears, and an undone restore must leave.
+var seededCounters = map[string]string{
+	"stalls": "2", "lastStall": "an earlier stall", "replacements": "1",
+	groupNodeRefusalsKey: "3", groupLastNodeRefusalKey: "an earlier refusal", groupLastNodeRefusalAtKey: "2026-12-01T00:00:00Z",
+	groupRestoresKey: "c0@2026-12-01T00:00:00Z/1s/u-earlier",
+}
+
 // recordChanged lists the fields of a record that differ between before
-// and after, the undo's own fields aside.
+// and after, the undo's own fields aside, and a counter of undoCounters
+// that changed by anything but one added to one of them.
 func recordChanged(before, after map[string]string) []string {
 	var out []string
+	added := 0
+	for _, k := range undoCounters {
+		b, _ := strconv.Atoi(before[k])
+		a, _ := strconv.Atoi(after[k])
+		switch {
+		case before[k] == after[k]:
+		case a == b+1:
+			added++
+		default:
+			out = append(out, fmt.Sprintf("%s: %q -> %q (a counter changed by other than one added)", k, before[k], after[k]))
+		}
+	}
+	if added > 1 {
+		out = append(out, fmt.Sprintf("more than one counter added to: %v", undoCounters))
+	}
 	for k, v := range after {
-		if before[k] != v && !undoField(k) {
+		if before[k] != v && !undoField(k) && !slices.Contains(undoCounters, k) {
 			out = append(out, fmt.Sprintf("%s: %q -> %q", k, before[k], v))
 		}
 	}
 	for k, v := range before {
-		if _, ok := after[k]; !ok && !undoField(k) {
+		if _, ok := after[k]; !ok && !undoField(k) && !slices.Contains(undoCounters, k) {
 			out = append(out, fmt.Sprintf("%s: %q -> (gone)", k, v))
 		}
 	}

@@ -182,8 +182,10 @@ func TestRestorePublish_AnUndoneLoneRestoreLeavesNoHistory(t *testing.T) {
 	if observedRestored(r.logs) {
 		t.Fatal("observed restored although its mark failed")
 	}
-	if r.group[groupRestoresKey] != "" || r.group[groupRestoredPodsKey] != "" {
-		t.Errorf("an undone lone restore left restores=%q restoredPods=%q on the group record", r.group[groupRestoresKey], r.group[groupRestoredPodsKey])
+	if r.group[groupRestoresKey] != seededCounters[groupRestoresKey] || r.group[groupRestoredPodsKey] != "" ||
+		r.group["replacements"] != "1" || r.group[groupNodeRefusalsKey] != "3" || r.group["stalls"] != "3" {
+		t.Errorf("an undone lone restore left restores=%q restoredPods=%q replacements=%q nodeRefusals=%q stalls=%q on the group record; want the seeded history and counters, one stall more",
+			r.group[groupRestoresKey], r.group[groupRestoredPodsKey], r.group["replacements"], r.group[groupNodeRefusalsKey], r.group["stalls"])
 	}
 	if d := recordChanged(r.before, r.group); len(d) != 0 {
 		t.Errorf("an undone lone restore changed the group record: %v", d)
