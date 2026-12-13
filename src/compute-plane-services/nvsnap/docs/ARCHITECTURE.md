@@ -420,7 +420,15 @@ is a group record: a ConfigMap naming every member's checkpoint
    Dynamo's `DiscoveryMetadata`, each with a kind. The fields, with their
    Dynamo source lines and the Dynamo commit, are in
    `internal/agent/testdata/dynamo_registration_fields.json`, and a test
-   holds the schema to that list both ways:
+   holds the schema to that list both ways. Each field there also cites
+   the Dynamo line that builds its value (`derived_from`, with that
+   line's text) and where the value comes from (`origin`): a field whose
+   writer builds it from the pod's address, hostname or name is never a
+   copied kind, whatever it is used for, and the test fails on one that
+   is (by its origin, or by its writer line calling a pod-address source
+   such as `gethostname`, `POD_IP` or `get_actual_tcp_rpc_address`). A
+   hash of the pod's name (an instance or connection ID) is the restored
+   process's own identity, which it keeps, and is copied.
    - `addr`, a network address the worker serves at (an endpoint's
      `transport/tcp`, an event channel's `transport/config/endpoint`, the
      KV routing hint's `runtime_data/router_hint_source_control_endpoints`): parsed
@@ -437,6 +445,16 @@ is a group record: a ConfigMap naming every member's checkpoint
    - `host`, an SGLang prefill worker's bootstrap host
      (`runtime_config/disaggregated_endpoint/bootstrap_host`): as `addr`,
      and the host may also stand alone, with no port.
+   - `embedded_addr`, an `addr` behind a fixed prefix: SGLang's
+     multi-node group ID `dist_init:tcp://<leader's address>:<port>`
+     (`runtime_data/sglang_worker_group_id`); the address moves, the
+     prefix stays, any other shape refuses.
+   - `host_tag`, `<host>:<number>`: SGLang's gateway engine
+     `<hostname>:<pid>` (`runtime_data/dynamo.sglang.gateway_engine`);
+     the host moves as an `addr`'s, the number is kept.
+   - `own_name`, the stable routing ID (`runtime_config/stable_routing_id`,
+     the pod's name by Dynamo's recipe): the pod's own name moves as its
+     hostname does; any other value is the deployment's and is copied.
    - `dynns`, the Dynamo namespace (an instance's `namespace`, the keys
      of the registration maps, and the NATS subjects that hold it): copied
      unchanged. A value that holds the

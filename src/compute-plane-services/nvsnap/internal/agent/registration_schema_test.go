@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"regexp"
 	"slices"
 	"sort"
 	"strings"
@@ -594,7 +595,23 @@ const dynamoFieldsFile = "testdata/dynamo_registration_fields.json"
 // dynamoFieldsCommit is the Dynamo commit the fixture was generated at.
 const dynamoFieldsCommit = "2fd65eb40ce026a57327ab083f4912d41966671a"
 
-type dynamoField struct{ Path, Kind, Source, Note string }
+type dynamoField struct {
+	Path, Kind, Source, Note string
+	// DerivedFrom is the Dynamo line that builds the field's value,
+	// DerivedText that line, Origin where the value comes from.
+	DerivedFrom string `json:"derived_from"`
+	DerivedText string `json:"derived_text"`
+	Origin      string
+}
+
+// podAddressSource matches a Dynamo writer line that builds a value from
+// the pod's own address or hostname.
+var podAddressSource = regexp.MustCompile(`gethostname|HOSTNAME|POD_IP|get_actual_tcp_rpc_address|advertised_socket_addr|advertised_host|` +
+	`resolve_local_host|get_local_ip|local_ip_for_advertise|advertise_host|dist_init|to_tcp\(`)
+
+// copiedKinds are the fixture kinds whose values the restore copies as
+// they are (a dynns is checked, not moved).
+var copiedKinds = map[string]bool{"data": true, "dynns": true, "tree": true, "map": true}
 
 // The schema is Dynamo's: each field the fixture lists is in the schema
 // with its kind, and the schema lists nothing the fixture does not.
@@ -614,11 +631,14 @@ func TestRegistrationSchema_CoversEveryDynamoField(t *testing.T) {
 		t.Fatalf("fixture of Dynamo %s, want %s", fx.Commit, dynamoFieldsCommit)
 	}
 	kinds := map[string]leafKind{"data": leafData, "addr": leafAddr, "dynns": leafDynns, "host": leafHost, "file": leafFile,
-		"service": leafService}
+		"embedded_addr": leafEmbeddedAddr, "host_tag": leafHostTag, "own_name": leafOwnName, "service": leafService}
 	leaves, maps, trees := map[string]bool{}, map[string]bool{}, map[string]bool{}
 	for _, f := range fx.Fields {
 		if f.Source == "" {
 			t.Errorf("%s: no Dynamo source line", f.Path)
+		}
+		if err := copiedFromThePod(f); err != nil {
+			t.Error(err)
 		}
 		switch f.Kind {
 		case "map":
@@ -659,6 +679,52 @@ func TestRegistrationSchema_CoversEveryDynamoField(t *testing.T) {
 		if !trees[p] {
 			t.Errorf("schema data tree %s is no Dynamo field", p)
 		}
+	}
+}
+
+// copiedFromThePod refuses fixture field f when the restore would copy a
+// value its writer builds from the pod's own address, hostname or name
+// (its origin, or the writer line it cites), or another service's address
+// with no kind that names it in the target namespace. A pod-name hash is
+// the restored process's own identity, which it keeps.
+func copiedFromThePod(f dynamoField) error {
+	switch {
+	case f.DerivedFrom == "" || f.DerivedText == "" || f.Origin == "":
+		return fmt.Errorf("%s: no writer line (derived_from), its text or the value's origin", f.Path)
+	case !copiedKinds[f.Kind]:
+		return nil
+	case slices.Contains([]string{"pod_address", "pod_hostname", "pod_name", "embedded_pod_address"}, f.Origin):
+		return fmt.Errorf("%s (%s): kind %s copies a value built from the pod (%s, %s: %s)", f.Path, f.Source, f.Kind, f.Origin, f.DerivedFrom, f.DerivedText)
+	case podAddressSource.MatchString(f.DerivedText):
+		return fmt.Errorf("%s (%s): kind %s copies a value its writer builds from the pod's address (%s: %s)", f.Path, f.Source, f.Kind, f.DerivedFrom, f.DerivedText)
+	case f.Origin == "other_service_address":
+		return fmt.Errorf("%s (%s): kind %s copies another service's address (%s: %s)", f.Path, f.Source, f.Kind, f.DerivedFrom, f.DerivedText)
+	}
+	return nil
+}
+
+// The fixture rule itself: a copied field whose writer builds it from the
+// pod refuses, by its origin or by the writer line it cites.
+func TestRegistrationSchema_ACopiedFieldBuiltFromThePodFails(t *testing.T) {
+	ok := dynamoField{Path: "p", Kind: "data", DerivedFrom: "f:1", DerivedText: "x = config.x", Origin: "config"}
+	if err := copiedFromThePod(ok); err != nil {
+		t.Fatalf("config data refused: %v", err)
+	}
+	for name, f := range map[string]dynamoField{
+		"group id (R1)":         {Path: "p", Kind: "data", DerivedFrom: "f:1", DerivedText: `return f"dist_init:{resolved.to_tcp()}"`, Origin: "config"},
+		"gateway engine":        {Path: "p", Kind: "data", DerivedFrom: "f:1", DerivedText: `return f"{socket.gethostname()}:{pid}"`, Origin: "other"},
+		"origin pod address":    {Path: "p", Kind: "tree", DerivedFrom: "f:1", DerivedText: "x", Origin: "pod_address"},
+		"pod name":              {Path: "p", Kind: "data", DerivedFrom: "f:1", DerivedText: "x", Origin: "pod_name"},
+		"a service":             {Path: "p", Kind: "data", DerivedFrom: "f:1", DerivedText: "x", Origin: "other_service_address"},
+		"no writer":             {Path: "p", Kind: "addr", Origin: "pod_address"},
+		"dynns from the pod ip": {Path: "p", Kind: "dynns", DerivedFrom: "f:1", DerivedText: `ns = os.environ["POD_IP"]`, Origin: "config"},
+	} {
+		if copiedFromThePod(f) == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+	if err := copiedFromThePod(dynamoField{Path: "p", Kind: "embedded_addr", DerivedFrom: "f:1", DerivedText: "dist_init", Origin: "embedded_pod_address"}); err != nil {
+		t.Errorf("a moved kind refused: %v", err)
 	}
 }
 

@@ -24,6 +24,63 @@ func moveSpec(t *testing.T, mut func(m map[string]any), ns string) (map[string]a
 	return moveRegistration(raw, from, to)
 }
 
+// rev4187 review R1 (TestReview4187b_SGLangGroupIDKeepsOldAddress): every
+// leaf whose Dynamo writer builds it from the pod's address or hostname
+// is moved, whatever it is used for. The SGLang group ID
+// (dist_init:tcp://<address>) moves its address and keeps its prefix, as
+// bootstrap_host of the same record moves; the gateway engine
+// (<hostname>:<pid>) moves its host and keeps the pid; the stable routing
+// ID moves when it is the pod's name, and is data otherwise.
+func TestRegistrationSchema_LeavesBuiltFromThePodAreMoved(t *testing.T) {
+	for _, ns := range []string{"a", "b"} {
+		out, err := moveSpec(t, func(m map[string]any) {
+			runtimeConfig(m)["disaggregated_endpoint"] = map[string]any{"bootstrap_host": "10.0.0.1", "bootstrap_port": 8998}
+			runtimeConfig(m)["stable_routing_id"] = "w-old"
+			runtimeData(m)["sglang_worker_group_id"] = "dist_init:tcp://10.0.0.1:5000"
+			runtimeData(m)["dynamo.sglang.gateway_engine"] = "w-old:4242"
+		}, ns)
+		if err != nil {
+			t.Fatalf("into %s: %v", ns, err)
+		}
+		rc, rd := runtimeConfig(out), runtimeData(out)
+		for k, want := range map[string]any{
+			"bootstrap_host":    "10.0.0.9",
+			"group id":          "dist_init:tcp://10.0.0.9:5000",
+			"gateway engine":    "w-new:4242",
+			"stable routing id": "w-new",
+		} {
+			got := map[string]any{
+				"bootstrap_host":    rc["disaggregated_endpoint"].(map[string]any)["bootstrap_host"],
+				"group id":          rd["sglang_worker_group_id"],
+				"gateway engine":    rd["dynamo.sglang.gateway_engine"],
+				"stable routing id": rc["stable_routing_id"],
+			}[k]
+			if got != want {
+				t.Errorf("into %s: %s = %v, want %v", ns, k, got, want)
+			}
+		}
+	}
+	// A stable routing ID that is not the pod's name is the deployment's.
+	out, err := moveSpec(t, func(m map[string]any) { runtimeConfig(m)["stable_routing_id"] = "replica-7" }, "b")
+	if err != nil || runtimeConfig(out)["stable_routing_id"] != "replica-7" {
+		t.Errorf("a stable routing ID of the deployment's: %v, %v", out, err)
+	}
+	// Shapes the kinds do not know, or a host that is not the pod's, refuse.
+	for name, mut := range map[string]func(m map[string]any){
+		"group id without its prefix":     func(m map[string]any) { runtimeData(m)["sglang_worker_group_id"] = "tcp://10.0.0.1:5000" },
+		"group id of another address":     func(m map[string]any) { runtimeData(m)["sglang_worker_group_id"] = "dist_init:tcp://10.0.0.7:5000" },
+		"group id not a string":           func(m map[string]any) { runtimeData(m)["sglang_worker_group_id"] = 5 },
+		"gateway engine of another host":  func(m map[string]any) { runtimeData(m)["dynamo.sglang.gateway_engine"] = "w-other:4242" },
+		"gateway engine without a pid":    func(m map[string]any) { runtimeData(m)["dynamo.sglang.gateway_engine"] = "w-old" },
+		"gateway engine with a word tag":  func(m map[string]any) { runtimeData(m)["dynamo.sglang.gateway_engine"] = "w-old:pid" },
+		"gateway engine with a signed id": func(m map[string]any) { runtimeData(m)["dynamo.sglang.gateway_engine"] = "w-old:+42" },
+	} {
+		if _, err := moveSpec(t, mut, "a"); err == nil {
+			t.Errorf("%s: moved", name)
+		}
+	}
+}
+
 // rev4187 review R4 (TestReview4187b_DataAddrNamingSourceNamespace): a
 // leaf naming a service in the captured pod's namespace. A service kind
 // (the Mooncake KV events endpoint) names it in the restored pod's

@@ -74,6 +74,18 @@ const (
 	// an http(s) URL is an addr; an absolute filesystem path or an hf://
 	// URL is data; anything else refuses.
 	leafFile
+	// leafEmbeddedAddr is an addr behind a fixed prefix
+	// (embeddedAddrPrefix): only the address part is moved, the prefix is
+	// kept; a value without the prefix refuses.
+	leafEmbeddedAddr
+	// leafHostTag is <host>:<tag>, the host one of the pod's own names or
+	// addresses, the tag a number that is not a port (a process ID): the
+	// host is moved, the tag kept.
+	leafHostTag
+	// leafOwnName is a value a worker's deployment sets, by Dynamo's
+	// documented recipe to the pod's own name: that name is moved as the
+	// pod's hostname is; any other value is data.
+	leafOwnName
 	// leafService is an address of another service: one that names a
 	// service in the captured pod's namespace
 	// (<service>.<namespace>.svc[.<domain>]) names it in the restored
@@ -81,6 +93,14 @@ const (
 	// is copied.
 	leafService
 )
+
+// embeddedAddrPrefix is the prefix of each leafEmbeddedAddr.
+var embeddedAddrPrefix = map[string]string{
+	// dist_init:<resolved dist_init_addr as tcp://ip:port> (dynamo
+	// components/src/dynamo/sglang/_disagg.py:143, and
+	// lib/sidecar/sglang/src/client.rs:204 alike).
+	"data/model_cards/*/card_json/runtime_config/runtime_data/sglang_worker_group_id": "dist_init:",
+}
 
 // errRegistrationSourceNamespace refuses a restore into another namespace
 // whose registration holds, in a leaf that no kind rewrites, a service
@@ -278,7 +298,7 @@ var registrationSchema = func() map[string]leafKind {
 		"reasoning_parser", "tool_call_arguments_format", "tokenizer_backend", "tokenizer_fallback_enabled",
 		"structural_tag_mode", "structural_tag_scope", "structural_tag_schema", "exclude_tools_when_tool_choice_none",
 		"data_parallel_start_rank", "data_parallel_size", "enable_local_indexer", "kv_event_publishing_enabled",
-		"kv_event_source_mode", "enable_eagle", "taints[]", "stable_routing_id", "topology_domains/*",
+		"kv_event_source_mode", "enable_eagle", "taints[]", "topology_domains/*",
 		"kv_transfer_domain", "kv_transfer_enforcement", "kv_transfer_preferred_weight", "max_gpu_lora_count",
 		"structural_tag/scope", "structural_tag/schema", "structural_tag/allow_tool_calls_with_structured_output",
 		"structural_tag/exclude_special_tokens", "structural_tag/reasoning_boundary", "structural_tag/tool_arguments_any_order",
@@ -288,15 +308,22 @@ var registrationSchema = func() map[string]leafKind {
 	// published by lib/backend-common/src/worker.rs:2185): where a decode
 	// worker bootstraps the KV transfer from.
 	s[rc+"disaggregated_endpoint/bootstrap_host"] = leafHost
+	// DYN_STABLE_ROUTING_ID (runtime_config.rs:866), the pod's name by
+	// Dynamo's recipe (runtime_config.rs:378-385: metadata.name).
+	s[rc+"stable_routing_id"] = leafOwnName
 	// runtime_data: what the workers' engines set (set_engine_specific,
-	// runtime_config.rs:767), key by key. Only the KV routing hint's
-	// source control endpoints are the worker's addresses
-	// (components/src/dynamo/vllm/kv_hints.py:126-161); the SGLang group
-	// and gateway names are identities, never dialed. The Mooncake KV
+	// runtime_config.rs:767), key by key. Every leaf a writer builds from
+	// the pod's address or hostname is moved, whatever it is used for:
+	// the KV routing hint's source control endpoints
+	// (components/src/dynamo/vllm/kv_hints.py:160), the SGLang group ID
+	// (dist_init:<leader's address>, sglang/_disagg.py:143) and gateway
+	// engine (<hostname>:<pid>, sglang/gateway.py:217). The Mooncake KV
 	// events endpoint (DYN_MOONCAKE_KV_EVENTS_ENDPOINT,
 	// sglang/register.py:464) is the Mooncake master's, a service.
 	rd := rc + "runtime_data/"
 	s[rd+"router_hint_source_control_endpoints/*"] = leafAddr
+	s[rd+"sglang_worker_group_id"] = leafEmbeddedAddr
+	s[rd+"dynamo.sglang.gateway_engine"] = leafHostTag
 	s[rd+"sglang_hicache_mooncake/kv_events_endpoint"] = leafService
 	data(rd, "spec_decode/nextn", "spec_decode/source", "spec_decode/method",
 		"tool_call_structural_tag_excludes_reasoning", "tool_call_structural_tag_reasoning_gate", "default_thinking_mode",
@@ -307,7 +334,7 @@ var registrationSchema = func() map[string]leafKind {
 		"vllm_qwen_video_processor_contract/runless_boundary_hash", "vllm_nemotron_video_processor_contract/video_pruning_rate",
 		"sglang_qwen_video_processor_contract/placeholder_target", "sglang_qwen_video_processor_contract/resize_mode",
 		"sglang_qwen_video_processor_contract/runless_boundary_hash",
-		"sglang_worker_group_id", "dynamo.sglang.gateway_engine", "dynamo.sglang.gateway_workers",
+		"dynamo.sglang.gateway_workers",
 		"native_offloading_capacity/total_tokens", "output_replay_consumer", "encoder_result_handoff",
 		"lora_requires_registration", "grpc_service",
 		"trtllm_node/version", "trtllm_node/engine_id", "trtllm_node/node_id", "trtllm_node/leader", "trtllm_node/node_count",
@@ -489,6 +516,46 @@ func moveLeaves(v any, path []string, from, to podIdentity) (any, error) {
 			return nil, fmt.Errorf("%s: %w", at, err)
 		}
 		return moved, nil
+	case leafEmbeddedAddr:
+		e, isString := v.(string)
+		prefix := embeddedAddrPrefix[at]
+		if !isString || prefix == "" || !strings.HasPrefix(e, prefix) {
+			return nil, fmt.Errorf("%s: %v is not %s<address>", at, v, prefix)
+		}
+		moved, err := moveAddr(strings.TrimPrefix(e, prefix), from, to)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", at, err)
+		}
+		return prefix + moved, nil
+	case leafHostTag:
+		e, isString := v.(string)
+		i := strings.LastIndexByte(e, ':')
+		if !isString || i <= 0 {
+			return nil, fmt.Errorf("%s: %v is not <host>:<tag>", at, v)
+		}
+		host, tag := e[:i], e[i+1:]
+		if n, err := strconv.ParseUint(tag, 10, 64); err != nil || strconv.FormatUint(n, 10) != tag {
+			return nil, fmt.Errorf("%s: %q is not <host>:<number>", at, e)
+		}
+		if b := strings.TrimSuffix(strings.TrimPrefix(host, "["), "]"); b != host {
+			host = b
+		}
+		moved, err := moveOwnHost(host, from, to)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", at, err)
+		}
+		if strings.Contains(moved, ":") {
+			moved = "[" + moved + "]"
+		}
+		return moved + ":" + tag, nil
+	case leafOwnName:
+		if n, isString := v.(string); isString && from.ownName(n) {
+			moved, ok := moveName(n, from, to)
+			if !ok {
+				return nil, fmt.Errorf("%s: the restored pod has no name matching %s", at, n)
+			}
+			return moved, nil
+		}
 	case leafService:
 		if a, isString := v.(string); isString {
 			moved, err := moveService(a, from, to)
@@ -533,9 +600,10 @@ func checkDynns(s, at string, from, to podIdentity) error {
 	return nil
 }
 
-// checkSourceService refuses s, a leaf no kind rewrote (data), when the
-// restore moves the pod to another namespace and s names a service in the
-// captured pod's namespace (<name>.<namespace>.svc, alone or in a URL): copied, the
+// checkSourceService refuses s, a leaf no kind rewrote (data, or a value
+// of leafOwnName that is not the pod's name), when the restore moves the
+// pod to another namespace and s names a service in the captured pod's
+// namespace (<name>.<namespace>.svc, alone or in a URL): copied, the
 // restored record would point at the source namespace's service.
 func checkSourceService(s, at string, from, to podIdentity) error {
 	if strings.EqualFold(from.Namespace, to.Namespace) || from.Namespace == "" {
