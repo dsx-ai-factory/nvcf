@@ -13,7 +13,7 @@
   "host_tag": "<host>:<number>: the host is moved, the number kept",
   "own_name": "the pod's own name when it is one (moved), data otherwise",
   "service": "another service's address: one in the source namespace is named in the target's",
-  "placement": "built from the pod's labels (its node's placement): rebuilt from the restored pod's"
+  "placement": "built from the pod's labels (its node's placement): copied only when the restored pod's labels give the same, else the restore is refused"
  },
  "origins": {
   "pod_address": "the pod's own address",

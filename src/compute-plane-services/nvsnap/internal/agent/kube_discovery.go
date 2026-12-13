@@ -329,7 +329,7 @@ func (a *Agent) writeRegistrations(ctx context.Context, record map[string]string
 		}
 		kept[i] = &regs
 		to := podIdentityOf(p)
-		to.Placement = placementOf(p)
+		to.Placement = podLabelsOf(p)
 		froms, tos, at = append(froms, regs.identity()), append(tos, to), append(at, i)
 	}
 	// One map of the group, captured to restored, for every rank's move:

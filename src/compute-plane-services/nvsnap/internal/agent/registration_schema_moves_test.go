@@ -341,9 +341,11 @@ func TestRegistrationSchema_AMembersFQDNMovesAcrossNamespaces(t *testing.T) {
 	}
 }
 
-// topologyPod is pod with the Dynamo operator's topology volume
-// (component_worker.go:131-173): a downward API projection of its
-// nvidia.com/dynamo-topology.<domain> labels at /etc/dynamo/topology.
+// topologyPod is pod as the Dynamo operator and its topology label
+// controller leave it: labels nvidia.com/dynamo-topology.<domain>
+// copied from its node (consts.go:163-177), projected by a downward API
+// volume into its runtime container (component_worker.go:131-173). The
+// volume is only there to show it is not read.
 func topologyPod(pod *corev1.Pod, labels map[string]string, domains ...string) *corev1.Pod {
 	var items []corev1.DownwardAPIVolumeFile
 	for _, d := range domains {
@@ -363,25 +365,39 @@ func topologyPod(pod *corev1.Pod, labels map[string]string, domains ...string) *
 	return pod
 }
 
-// A registration's topology domains and taints are built from its pod's
-// labels, which carry its node's placement: restored onto a pod with
-// other zone and rack labels, the registration carries the restored
-// pod's, as Dynamo's worker would read them there; a domain the restored
-// pod lacks is left out (Dynamo leaves out an empty file), an operator's
-// own taint is kept, and a pod whose topology mount cannot be read
-// refuses with REGISTRATION_PLACEMENT_UNKNOWN.
-func TestWriteRegistrations_PlacementIsTheRestoredPods(t *testing.T) {
-	ctx := context.Background()
+// placementRecord is the capture of a worker in zone us-east-1a rack r1
+// whose runtime_config carries the operator's topology (kvTransferPolicy
+// domain zone, required), or none when bare.
+func placementRecord(t *testing.T, bare bool) map[string]string {
+	t.Helper()
 	spec := workerSpec("10.0.0.1")
-	rc := runtimeConfig(spec)
-	rc["topology_domains"] = map[string]any{"zone": "us-east-1a", "rack": "r1"}
-	rc["taints"] = []any{"dynamo.topology/rack=r1", "dynamo.topology/zone=us-east-1a", "maintenance"}
+	if !bare {
+		rc := runtimeConfig(spec)
+		rc["topology_domains"] = map[string]any{"zone": "us-east-1a", "rack": "r1"}
+		rc["taints"] = []any{"dynamo.topology/rack=r1", "dynamo.topology/zone=us-east-1a", "maintenance"}
+		rc["kv_transfer_domain"] = "zone"
+		rc["kv_transfer_enforcement"] = "required"
+	}
 	src := topologyPod(kubeRank("a", "w-0", "u0", "10.0.0.1", "kubernetes"), map[string]string{"zone": "us-east-1a", "rack": "r1"}, "zone", "rack")
-	record, err := (&Agent{kubeClient: noServices(), dynClient: fakeDyn(workerCR("a", "w-0", "w-0", "u0", true, spec))}).recordRegistrations(ctx, []*corev1.Pod{src})
+	record, err := (&Agent{kubeClient: noServices(), dynClient: fakeDyn(workerCR("a", "w-0", "w-0", "u0", true, spec))}).recordRegistrations(context.Background(), []*corev1.Pod{src})
 	if err != nil {
 		t.Fatalf("capture: %v", err)
 	}
-	write := func(ph *corev1.Pod) (map[string]any, error) {
+	return record
+}
+
+// A registration's topology domains and taints come from its pod's
+// labels, which carry its node's placement, and the restored process
+// keeps the captured ones in memory: a restore is a precondition on
+// placement, never a rewrite. It proceeds, copying them, only when the
+// restored pod's labels give exactly the captured domains, whatever
+// container runs the runtime (a user sidecar, the native-sidecar shape);
+// a changed, missing or extra domain refuses with
+// REGISTRATION_PLACEMENT_CHANGED (the pod starts cold). A capture
+// without topology is restored as before. (#4187 review D1, D2.)
+func TestWriteRegistrations_PlacementIsAPrecondition(t *testing.T) {
+	ctx := context.Background()
+	write := func(record map[string]string, ph *corev1.Pod) (map[string]any, error) {
 		t.Helper()
 		later, err := (&Agent{dynClient: fakeDyn(), kubeClient: k8sfake.NewSimpleClientset(), log: logrus.New()}).writeRegistrations(ctx, record, []*corev1.Pod{ph})
 		if err != nil {
@@ -389,100 +405,80 @@ func TestWriteRegistrations_PlacementIsTheRestoredPods(t *testing.T) {
 		}
 		return runtimeConfig(later[0].spec), nil
 	}
+	same := map[string]string{"zone": "us-east-1a", "rack": "r1"}
+	sidecar := func(p *corev1.Pod) *corev1.Pod {
+		p.Spec.Containers = append(p.Spec.Containers, corev1.Container{Name: "log-shipper"})
+		return p
+	}
+	nativeSidecar := func(p *corev1.Pod) *corev1.Pod {
+		rt := p.Spec.Containers[0]
+		rt.Name = "runtime"
+		always := corev1.ContainerRestartPolicyAlways
+		rt.RestartPolicy = &always
+		p.Spec.InitContainers = []corev1.Container{rt}
+		p.Spec.Containers = []corev1.Container{{Name: "main"}}
+		return p
+	}
+	record := placementRecord(t, false)
 	for _, ns := range []string{"a", "b"} {
-		got, err := write(topologyPod(kubeRank(ns, "w-0", "n0", "10.0.9.1", "kubernetes"), map[string]string{"zone": "us-west-2b", "rack": "r7"}, "zone", "rack"))
-		if err != nil {
-			t.Fatalf("into %s: %v", ns, err)
+		for name, ph := range map[string]*corev1.Pod{
+			"same zone":            topologyPod(kubeRank(ns, "w-0", "n0", "10.0.9.1", "kubernetes"), same, "zone", "rack"),
+			"user sidecar":         sidecar(topologyPod(kubeRank(ns, "w-0", "n0", "10.0.9.1", "kubernetes"), same, "zone", "rack")),
+			"native sidecar":       nativeSidecar(topologyPod(kubeRank(ns, "w-0", "n0", "10.0.9.1", "kubernetes"), same, "zone", "rack")),
+			"stripped":             topologyPod(kubeRank(ns, "w-0", "n0", "10.0.9.1", "kubernetes"), map[string]string{"zone": " us-east-1a ", "rack": "r1"}, "zone", "rack"),
+			"an empty extra label": topologyPod(kubeRank(ns, "w-0", "n0", "10.0.9.1", "kubernetes"), map[string]string{"zone": "us-east-1a", "rack": "r1", "block": " "}, "zone", "rack"),
+		} {
+			got, err := write(record, ph)
+			if err != nil {
+				t.Errorf("%s into %s: %v", name, ns, err)
+				continue
+			}
+			if fmt.Sprint(got["topology_domains"]) != "map[rack:r1 zone:us-east-1a]" || fmt.Sprint(got["taints"]) != "[dynamo.topology/rack=r1 dynamo.topology/zone=us-east-1a maintenance]" || got["kv_transfer_domain"] != "zone" {
+				t.Errorf("%s into %s: domains %v taints %v transfer domain %v, want the captured ones copied", name, ns, got["topology_domains"], got["taints"], got["kv_transfer_domain"])
+			}
 		}
-		if want := map[string]any{"zone": "us-west-2b", "rack": "r7"}; fmt.Sprint(got["topology_domains"]) != fmt.Sprint(want) {
-			t.Errorf("into %s: topology_domains %v, want %v", ns, got["topology_domains"], want)
+		for name, ph := range map[string]*corev1.Pod{
+			"another zone":          topologyPod(kubeRank(ns, "w-0", "n0", "10.0.9.1", "kubernetes"), map[string]string{"zone": "us-west-2b", "rack": "r1"}, "zone", "rack"),
+			"another rack":          topologyPod(kubeRank(ns, "w-0", "n0", "10.0.9.1", "kubernetes"), map[string]string{"zone": "us-east-1a", "rack": "r7"}, "zone", "rack"),
+			"labels not copied":     topologyPod(kubeRank(ns, "w-0", "n0", "10.0.9.1", "kubernetes"), nil, "zone", "rack"),
+			"zone label missing":    topologyPod(kubeRank(ns, "w-0", "n0", "10.0.9.1", "kubernetes"), map[string]string{"rack": "r1"}, "zone", "rack"),
+			"zone label empty":      topologyPod(kubeRank(ns, "w-0", "n0", "10.0.9.1", "kubernetes"), map[string]string{"zone": " ", "rack": "r1"}, "zone", "rack"),
+			"an extra domain":       topologyPod(kubeRank(ns, "w-0", "n0", "10.0.9.1", "kubernetes"), map[string]string{"zone": "us-east-1a", "rack": "r1", "block": "b2"}, "zone", "rack"),
+			"sidecar, another zone": sidecar(topologyPod(kubeRank(ns, "w-0", "n0", "10.0.9.1", "kubernetes"), map[string]string{"zone": "us-west-2b", "rack": "r1"}, "zone", "rack")),
+		} {
+			if _, err := write(record, ph); !errors.Is(err, errRegistrationPlacementChanged) {
+				t.Errorf("%s into %s: %v, want %v", name, ns, err, errRegistrationPlacementChanged)
+			}
 		}
-		if want := []any{"maintenance", "dynamo.topology/rack=r7", "dynamo.topology/zone=us-west-2b"}; fmt.Sprint(got["taints"]) != fmt.Sprint(want) {
-			t.Errorf("into %s: taints %v, want %v", ns, got["taints"], want)
-		}
 	}
-	// A domain the restored pod has no label for is left out, its taint too.
-	got, err := write(topologyPod(kubeRank("a", "w-0", "n0", "10.0.9.1", "kubernetes"), map[string]string{"zone": "us-west-2b", "rack": "  "}, "zone", "rack"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if fmt.Sprint(got["topology_domains"]) != "map[zone:us-west-2b]" || fmt.Sprint(got["taints"]) != "[maintenance dynamo.topology/zone=us-west-2b]" {
-		t.Errorf("a missing rack label: domains %v taints %v", got["topology_domains"], got["taints"])
-	}
-	// No labels and no taint of its own: both fields left out, as Dynamo
-	// serializes an empty map and set.
-	bare := topologyPod(kubeRank("a", "w-0", "n0", "10.0.9.1", "kubernetes"), nil, "zone", "rack")
-	only := map[string]string{fmt.Sprintf(kubeRegistrationKey, 0): strings.Replace(record[fmt.Sprintf(kubeRegistrationKey, 0)], `"maintenance"`, `"dynamo.topology/x=y"`, 1)}
-	if only[fmt.Sprintf(kubeRegistrationKey, 0)] == record[fmt.Sprintf(kubeRegistrationKey, 0)] {
-		t.Fatal("test: no maintenance taint in the record")
-	}
-	later, err := (&Agent{dynClient: fakeDyn(), kubeClient: k8sfake.NewSimpleClientset(), log: logrus.New()}).writeRegistrations(ctx, only, []*corev1.Pod{bare})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if rc := runtimeConfig(later[0].spec); rc["topology_domains"] != nil || rc["taints"] != nil {
-		t.Errorf("no placement labels: domains %v taints %v, want both left out", rc["topology_domains"], rc["taints"])
-	}
-	// A topology mount the restore cannot read refuses.
-	cm := topologyPod(kubeRank("a", "w-0", "n0", "10.0.9.1", "kubernetes"), nil)
-	cm.Spec.Volumes[len(cm.Spec.Volumes)-1].VolumeSource = corev1.VolumeSource{ConfigMap: &corev1.ConfigMapVolumeSource{}}
-	if _, err := write(cm); !errors.Is(err, errRegistrationPlacementUnknown) {
-		t.Errorf("a config map at the topology mount: %v, want %v", err, errRegistrationPlacementUnknown)
+	// No topology captured: restored as before, wherever.
+	got, err := write(placementRecord(t, true), topologyPod(kubeRank("b", "w-0", "n0", "10.0.9.1", "kubernetes"), map[string]string{"zone": "us-west-2b"}, "zone"))
+	if err != nil || got["topology_domains"] != nil || got["taints"] != nil {
+		t.Errorf("no topology captured: %v, domains %v taints %v", err, got["topology_domains"], got["taints"])
 	}
 }
 
-// placementOf reads a pod's topology domains as Dynamo's worker would.
-func TestPlacementOf(t *testing.T) {
-	base := func() *corev1.Pod {
-		return topologyPod(&corev1.Pod{}, map[string]string{"zone": " z1 ", "rack": "r1"}, "zone", "rack")
+// The single-domain shape: the operator copies one node label under its
+// own key, named by the pod's nvidia.com/topology-label-key annotation
+// (component_worker.go:152-160, consts.go:163-170).
+func TestCheckPlacement_TheSingleLabelShape(t *testing.T) {
+	spec := map[string]any{"data": map[string]any{"model_cards": map[string]any{"c": map[string]any{"card_json": map[string]any{"runtime_config": map[string]any{
+		"topology_domains": map[string]any{"zone": "us-east-1a"},
+	}}}}}}
+	ann := map[string]string{topologyLabelKeyAnnotation: "topology.kubernetes.io/zone"}
+	if err := checkPlacement(spec, &podLabels{Labels: map[string]string{"topology.kubernetes.io/zone": "us-east-1a"}, Annotations: ann}); err != nil {
+		t.Errorf("same zone: %v", err)
 	}
-	for name, c := range map[string]struct {
-		mut     func(p *corev1.Pod)
-		want    string
-		unknown bool
-	}{
-		"operator volume": {func(*corev1.Pod) {}, "map[rack:r1 zone:z1]", false},
-		"no mount":        {func(p *corev1.Pod) { p.Spec.Containers[0].VolumeMounts = nil }, "map[]", false},
-		"other mount path": {func(p *corev1.Pod) {
-			p.Spec.Containers[0].Env = []corev1.EnvVar{{Name: "DYN_TOPOLOGY_MOUNT_PATH", Value: "/elsewhere"}}
-		}, "map[]", false},
-		"hidden and nested": {func(p *corev1.Pod) {
-			it := &p.Spec.Volumes[0].DownwardAPI.Items
-			(*it)[0].Path = ".zone"
-			(*it)[1].Path = "d/rack"
-		}, "map[]", false},
-		"annotation": {func(p *corev1.Pod) {
-			p.Annotations = map[string]string{"a": "v"}
-			p.Spec.Volumes[0].DownwardAPI.Items[0].FieldRef.FieldPath = "metadata.annotations['a']"
-		}, "map[rack:r1 zone:v]", false},
-		"projected": {func(p *corev1.Pod) {
-			v := &p.Spec.Volumes[0]
-			v.Projected = &corev1.ProjectedVolumeSource{Sources: []corev1.VolumeProjection{{DownwardAPI: &corev1.DownwardAPIProjection{Items: v.DownwardAPI.Items}}}}
-			v.DownwardAPI = nil
-		}, "map[rack:r1 zone:z1]", false},
-		"projected secret": {func(p *corev1.Pod) {
-			v := &p.Spec.Volumes[0]
-			v.Projected = &corev1.ProjectedVolumeSource{Sources: []corev1.VolumeProjection{{Secret: &corev1.SecretProjection{}}}}
-			v.DownwardAPI = nil
-		}, "", true},
-		"other field": {func(p *corev1.Pod) { p.Spec.Volumes[0].DownwardAPI.Items[0].FieldRef.FieldPath = "metadata.name" }, "", true},
-		"resource field": {func(p *corev1.Pod) {
-			it := &p.Spec.Volumes[0].DownwardAPI.Items[0]
-			it.FieldRef, it.ResourceFieldRef = nil, &corev1.ResourceFieldSelector{}
-		}, "", true},
-		"sub-path":     {func(p *corev1.Pod) { p.Spec.Containers[0].VolumeMounts[0].SubPath = "x" }, "", true},
-		"parent mount": {func(p *corev1.Pod) { p.Spec.Containers[0].VolumeMounts[0].MountPath = "/etc/dynamo" }, "", true},
-		"path from a source": {func(p *corev1.Pod) {
-			p.Spec.Containers[0].Env = []corev1.EnvVar{{Name: "DYN_TOPOLOGY_MOUNT_PATH", ValueFrom: &corev1.EnvVarSource{}}}
-		}, "", true},
-		"containers disagree": {func(p *corev1.Pod) { p.Spec.Containers = append(p.Spec.Containers, corev1.Container{Name: "side"}) }, "", true},
-		"containers agree":    {func(p *corev1.Pod) { p.Spec.Containers = append(p.Spec.Containers, p.Spec.Containers[0]) }, "map[rack:r1 zone:z1]", false},
+	for name, labels := range map[string]map[string]string{
+		"another zone": {"topology.kubernetes.io/zone": "us-west-2b"},
+		"no label":     {},
+		"prefix label": {"nvidia.com/dynamo-topology.zone": "us-east-1a"},
 	} {
-		p := base()
-		c.mut(p)
-		pl := placementOf(p)
-		if (pl.Unknown != "") != c.unknown || (!c.unknown && fmt.Sprint(pl.Domains) != c.want) {
-			t.Errorf("%s: %+v, want %s unknown=%v", name, pl, c.want, c.unknown)
+		if err := checkPlacement(spec, &podLabels{Labels: labels, Annotations: ann}); !errors.Is(err, errRegistrationPlacementChanged) {
+			t.Errorf("%s: %v", name, err)
 		}
+	}
+	if err := checkPlacement(spec, nil); err != nil {
+		t.Errorf("a capture's check: %v", err)
 	}
 }
