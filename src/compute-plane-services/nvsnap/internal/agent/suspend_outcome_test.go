@@ -255,7 +255,7 @@ func TestSuspendFailureReadsTheRawOutput(t *testing.T) {
 		if err := os.WriteFile(f, []byte(pre.String()+before+suspendRollbackFailed+": the workload may be stuck (errors above)\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		_, err := runTool(exec.CommandContext(t.Context(), "sh", "-c", "cat "+f+" >&2; exit 1"), []string{"suspend"})
+		_, err := runTool(exec.CommandContext(t.Context(), "sh", "-c", `cat < "$1" >&2; exit 1`, "sh", f), []string{"suspend"})
 		if err == nil {
 			t.Fatal("no error")
 		}

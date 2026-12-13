@@ -151,7 +151,9 @@ func guardToolOutput(name string, src []byte) []guardFinding {
 		if !ok || fn.Body == nil {
 			continue
 		}
-		bufs, tainted, called := map[string]bool{}, map[string]bool{}, map[ast.Expr]bool{}
+		// bufs and tainted are keyed by binding (guardKey), so that a name
+		// declared again in an inner block is another value.
+		bufs, tainted, called := map[any]bool{}, map[any]bool{}, map[ast.Expr]bool{}
 		ast.Inspect(fn.Body, func(n ast.Node) bool {
 			switch v := n.(type) {
 			case *ast.CallExpr:
@@ -159,13 +161,13 @@ func guardToolOutput(name string, src []byte) []guardFinding {
 			case *ast.ValueSpec:
 				if v.Type != nil && isBufType(v.Type) {
 					for _, id := range v.Names {
-						bufs[id.Name] = true
+						bufs[guardKey(id)] = true
 					}
 				}
 			case *ast.AssignStmt:
 				for i, r := range v.Rhs {
 					if i < len(v.Lhs) && newBuf(r) {
-						bufs[selName(v.Lhs[i])] = true
+						bufs[guardKey(v.Lhs[i])] = true
 					}
 				}
 			}
@@ -183,7 +185,7 @@ func guardToolOutput(name string, src []byte) []guardFinding {
 				if c, ok := n.(*ast.CallExpr); ok && guardBounds[selName(c.Fun)] {
 					return false
 				}
-				if id, ok := n.(*ast.Ident); ok && tainted[id.Name] {
+				if id, ok := n.(*ast.Ident); ok && tainted[guardKey(id)] {
 					hit = true
 				}
 				return true
@@ -196,7 +198,7 @@ func guardToolOutput(name string, src []byte) []guardFinding {
 		direct = func(e ast.Expr) bool {
 			switch v := e.(type) {
 			case *ast.Ident:
-				return tainted[v.Name]
+				return tainted[guardKey(v)]
 			case *ast.ParenExpr:
 				return direct(v.X)
 			case *ast.CallExpr:
@@ -227,19 +229,19 @@ func guardToolOutput(name string, src []byte) []guardFinding {
 					if s, ok := l.(*ast.SelectorExpr); ok && (s.Sel.Name == "Stdout" || s.Sel.Name == "Stderr") {
 						r := v.Rhs[min(i, len(v.Rhs)-1)]
 						ast.Inspect(r, func(n ast.Node) bool {
-							if id, ok := n.(*ast.Ident); ok && bufs[id.Name] {
-								tainted[id.Name] = true
+							if id, ok := n.(*ast.Ident); ok && bufs[guardKey(id)] {
+								tainted[guardKey(id)] = true
 							}
 							return true
 						})
 					}
 				}
 				if len(v.Rhs) == 1 && len(v.Lhs) > 0 && isOutputCall(v.Rhs[0]) {
-					tainted[selName(v.Lhs[0])] = true
+					tainted[guardKey(v.Lhs[0])] = true
 				}
 			case *ast.ValueSpec: // var out, err = cmd.Output()
 				if len(v.Values) == 1 && len(v.Names) > 0 && isOutputCall(v.Values[0]) {
-					tainted[v.Names[0].Name] = true
+					tainted[guardKey(v.Names[0])] = true
 				}
 			}
 			return true
@@ -250,13 +252,13 @@ func guardToolOutput(name string, src []byte) []guardFinding {
 				case *ast.AssignStmt:
 					for i, r := range a.Rhs {
 						if i < len(a.Lhs) && direct(r) {
-							tainted[selName(a.Lhs[i])] = true
+							tainted[guardKey(a.Lhs[i])] = true
 						}
 					}
 				case *ast.ValueSpec:
 					for i, r := range a.Values {
 						if i < len(a.Names) && direct(r) {
-							tainted[a.Names[i].Name] = true
+							tainted[guardKey(a.Names[i])] = true
 						}
 					}
 				}
@@ -278,6 +280,22 @@ func guardToolOutput(name string, src []byte) []guardFinding {
 	}
 	sort.Slice(found, func(i, j int) bool { return found[i].at < found[j].at })
 	return found
+}
+
+// guardKey is what guardToolOutput keys a value by: a variable's binding
+// (the parser's resolution of a name declared in the file), else its name
+// (a field, x.out, or a name declared elsewhere).
+func guardKey(e ast.Expr) any {
+	switch v := e.(type) {
+	case *ast.Ident:
+		if v.Obj != nil {
+			return v.Obj
+		}
+		return v.Name
+	case *ast.SelectorExpr:
+		return v.Sel.Name
+	}
+	return ""
 }
 
 // withoutCalls is line without the calls to the functions named (with
@@ -360,6 +378,22 @@ func ok(cmd *exec.Cmd) error {
 }
 `)); len(got) != 0 {
 		t.Errorf("guardToolOutput reports a bounded use: %v", got)
+	}
+	// A name declared again in an inner block is another value: its use
+	// is not the tool's output, and the output's own use still is.
+	got := guardToolOutput("shadow.go", []byte(`package agent
+func shadow(cmd *exec.Cmd) error {
+	out, err := cmd.Output()
+	if err == nil {
+		out := "done"
+		log.Debug(out)
+	}
+	log.Debug(out)
+	return err
+}
+`))
+	if len(got) != 1 || got[0].at != "shadow.go:8" {
+		t.Errorf("guardToolOutput on a shadowed name: %v; want only shadow.go:8", got)
 	}
 }
 

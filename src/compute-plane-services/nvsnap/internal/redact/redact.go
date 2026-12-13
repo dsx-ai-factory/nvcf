@@ -81,8 +81,9 @@
 // read past a decoded "'" inside it. A text with a key in it costs about
 // three times what it cost b608d2518's redactor alone (BenchmarkString),
 // as its redactor runs again to know String is done; a text with a \u
-// escape of punctuation next to a key, a flag or a token's shape is read
-// decoded too, at about twice the cost.
+// escape of punctuation next to a key, a flag, a token's shape or an
+// escaped line break, or in a URL's path, is read decoded too, at about
+// twice the cost.
 package redact
 
 import (
@@ -1112,40 +1113,34 @@ func stepViews(u string, decode bool) []stepView {
 }
 
 // deepMayAdd is whether sqValueDeep may read s otherwise than sqValue: s
-// has a run of two backslashes or more before a "'" on a line (between
-// real line breaks; a single-quoted value does not cross one) with a key
-// before it (keyHintRE). One pass over s.
+// has a run of two backslashes or more before a "'" with a key before it
+// (keyHintRE), on its line or an earlier one: a key's value may start on
+// the line after the key (CodeRabbit on fc5b50458). One pass over s.
 func deepMayAdd(s string) bool {
-	for len(s) > 0 {
-		end := strings.IndexAny(s, "\r\n")
-		if end < 0 {
-			end = len(s)
-		}
-		if i := strings.LastIndex(s[:end], `\\'`); i >= 0 && keyHintRE.MatchString(s[:i]) {
-			return true
-		}
-		if end == len(s) {
-			return false
-		}
-		s = s[end+1:]
-	}
-	return false
+	i := strings.LastIndex(s, `\\'`)
+	return i >= 0 && keyHintRE.MatchString(s[:i])
 }
 
 // decodedMayAdd is whether reading u decoded (jsonPunctMap) may find what
 // reading it as written does not, so that the decoded view has to run.
 //
-// A decoded quote opens or closes a value: it may, when u holds a key.
-// A decoded "&", "<" or ">" is not part of a value, so a value read as
-// written runs on through it (it only ever takes more); a URL's or a bare
-// path's query takes its escape too (urlEscPunct). Decoded, it adds only
-// what a character that is not a word's makes: a boundary before what
-// follows it, so a key, a flag ("-"), Bearer, Basic, docker or a token's
-// shape right after it (tokenPrefixes, keyHintRE) may start there; and a
-// separator after a key's (password: > is a block scalar, password=> v
-// a value). It may, when either is next to it.
+// A decoded quote opens or closes a value: it may, when u holds a key;
+// and it makes a boundary before a token's shape (startsAfter), as a
+// decoded "&", "<" or ">" does (below).
+// A value read as written runs on through an escape of "&", "<" or ">"
+// (it only ever takes more), but where an escaped line break ends a
+// value's first line (escValue); a URL's or a bare path's query takes its
+// escape too (urlEscPunct), but not its host or path. Elsewhere, decoded,
+// it adds only what a character that is not a word's makes: a boundary
+// before what follows it, so a key, a flag ("-"), a path, a URL, Bearer,
+// Basic, docker or a token's shape right after it (startsAfter) may start
+// there; and a separator after a key's (password: > is a block scalar,
+// password=> v a value). It may, when any of these is next to it.
 func decodedMayAdd(u string, escs []punctEsc) bool {
 	keyed := -1
+	// path and query are whether the run of u before an escape, back to a
+	// space or a quote, holds a "/" and a "?" or "#" (one pass over u).
+	path, query, scanned := false, false, 0
 	for _, e := range escs {
 		switch u[e.rawEnd-2 : e.rawEnd] {
 		case "22", "27":
@@ -1155,11 +1150,22 @@ func decodedMayAdd(u string, escs []punctEsc) bool {
 					keyed = 1
 				}
 			}
-			if keyed == 1 {
+			if keyed == 1 || startsAfter(u, e) {
 				return true
 			}
 		default:
-			if punctMayAdd(u, e) {
+			seg := u[scanned:e.raw]
+			if i := strings.LastIndexAny(seg, " \t\r\n\v\f\"'\x60"); i >= 0 {
+				path, query, seg = false, false, seg[i+1:]
+			}
+			path = path || strings.Contains(seg, "/")
+			query = query || strings.ContainsAny(seg, "?#")
+			scanned = e.rawEnd
+			// In a URL's or a bare path's host or path, the escape ends
+			// what is read as written (a query is read only after a "?");
+			// right after an escaped line break, it ends a value
+			// (escValue takes no backslash there).
+			if path && !query || afterEscapedBreak(u, e.raw) || punctMayAdd(u, e) {
 				return true
 			}
 		}
@@ -1167,16 +1173,36 @@ func decodedMayAdd(u string, escs []punctEsc) bool {
 	return false
 }
 
+// afterEscapedBreak is whether u[:i] ends in an escaped line break or tab
+// (\n, \r, \t).
+func afterEscapedBreak(u string, i int) bool {
+	return i >= 2 && u[i-2] == '\\' && strings.IndexByte("nrt", u[i-1]) >= 0
+}
+
 // punctMayAdd is decodedMayAdd for the escape e of "&", "<" or ">": what
-// follows it, to a space or a quote (64 bytes at most), holds the start of
-// a key, a flag or a token; or what is before it, past a gap (trimGap),
-// ends in a separator or a key (trailingKeyRE: a flag, Bearer, …).
+// follows it may start a match (startsAfter), or what is before it, past
+// a gap of any length (trimGap), ends in a separator or a key
+// (trailingKeyRE: a flag, Bearer, …).
 func punctMayAdd(u string, e punctEsc) bool {
+	if startsAfter(u, e) {
+		return true
+	}
+	before := trimGap(u[:e.raw])
+	before = before[max(0, len(before)-64):]
+	return strings.HasSuffix(before, ":") || strings.HasSuffix(before, "=") || trailingKeyRE.MatchString(before)
+}
+
+// startsAfter is whether what follows the escape e, to a space or a quote
+// (64 bytes at most), holds the start of a key, a flag, a path (a bare
+// path's query, a URL's userinfo), a URL or a token (keyHintRE,
+// tokenPrefixes): what the boundary a decoded e makes may let a rule
+// start at.
+func startsAfter(u string, e punctEsc) bool {
 	after := u[e.rawEnd:min(len(u), e.rawEnd+64)]
 	if i := strings.IndexAny(after, " \t\r\n\"'"); i >= 0 {
 		after = after[:i]
 	}
-	if strings.HasPrefix(after, "-") || keyHintRE.MatchString(after) {
+	if strings.HasPrefix(after, "-") || strings.HasPrefix(after, "/") || strings.Contains(after, "://") || keyHintRE.MatchString(after) {
 		return true
 	}
 	for _, p := range tokenPrefixes {
@@ -1184,8 +1210,7 @@ func punctMayAdd(u string, e punctEsc) bool {
 			return true
 		}
 	}
-	before := trimGap(u[max(0, e.raw-64):e.raw])
-	return strings.HasSuffix(before, ":") || strings.HasSuffix(before, "=") || trailingKeyRE.MatchString(before)
+	return false
 }
 
 // trimGap is s without the gap it ends in: spaces, line breaks and
@@ -1197,7 +1222,7 @@ func trimGap(s string) string {
 		if n := len(t); n >= 2 && strings.IndexByte("nrt", t[n-1]) >= 0 && t[n-2] == '\\' {
 			t = strings.TrimRight(t[:n-1], `\`)
 		}
-		if t == s {
+		if len(t) == len(s) { // t is a prefix of s
 			return s
 		}
 		s = t

@@ -361,13 +361,16 @@ func TestStringKeepsEscapedBackslashes(t *testing.T) {
 
 // Every test of redact_cost_test.go is in redact_cost_test's -test.run
 // (BUILD.bazel; "$$" is bazel's "$"): one left out would run nowhere
-// under bazel. Bazel runs this without the sources, and skips it; go
-// test runs it.
+// under bazel. Both files are beside the test under go test, and in its
+// runfiles under bazel (redact_test's data).
 func TestCostTestsAreAllRun(t *testing.T) {
 	src, err := os.ReadFile("redact_cost_test.go")
-	build, err2 := os.ReadFile("BUILD.bazel")
-	if err != nil || err2 != nil {
-		t.Skip("the package's sources are not beside the test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	build, err := os.ReadFile("BUILD.bazel")
+	if err != nil {
+		t.Fatal(err)
 	}
 	run := regexp.MustCompile(`-test\.run=\^\(([^)]*)\)\$\$"`).FindSubmatch(build)
 	if run == nil {

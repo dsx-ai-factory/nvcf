@@ -563,8 +563,19 @@ func TestStringSingleQuotedEscapeParity(t *testing.T) {
 			t.Errorf("String is not idempotent on %s", out)
 		}
 	}
-	if out := String(`token='x\\' user='bob'`); !strings.Contains(out, "bob") {
-		t.Errorf("the field after a value closed after an escaped backslash is lost: %s", out)
+	// What is kept after such a value: the reading with sqValueDeep, where
+	// the even run escapes the quote, takes the text to the next quote or
+	// the line's end, and what either reading finds is replaced (a value
+	// cannot tell which it is; 1fa6c55ad read it so alone). The field
+	// after it is lost with the value, and no more than that.
+	for in, want := range map[string]string{
+		`token='x\\' user='bob'`:            `token='[REDACTED]'bob'`,
+		`token='x\\' user=bob status=ready`: `token='[REDACTED]'`,
+		`token='x\\', user='bob', id=7`:     `token='[REDACTED]'bob', id=7`,
+	} {
+		if out := String(in); out != want {
+			t.Errorf("String(%s) = %s; want %s", in, out, want)
+		}
 	}
 }
 
@@ -588,6 +599,37 @@ func TestStringReviewPassP(t *testing.T) {
 	}
 }
 
+// The CodeRabbit review of fc5b50458: a key on the line before a value
+// with an escaped backslash before a "'" (deepMayAdd read the value's line
+// only), a quote's escape right before a token in a text with no key
+// (decodedMayAdd's quote case did not look for a token), and a block
+// scalar's escaped header 64 spaces after its key (punctMayAdd read 64
+// bytes before the escape). Each kept its secret at fc5b50458, not at
+// 1fa6c55ad; so did the last two, found by a differential.
+func TestStringCodeRabbitFc5b50458(t *testing.T) {
+	gap := strings.Repeat(" ", 64)
+	for _, c := range []struct{ in, secret string }{
+		{"password:\n'head\\\\'QzCR1a'", "QzCR1a"},
+		{"password:\r\n\n  'head\\\\'QzCR1b' user=bob", "QzCR1b"},
+		{`{"msg":"x~U0022ghp_QzCR2aBcdefghijklmnopqrstuvwxyz012345"}`, "QzCR2a"},
+		{`{"msg":"x~U0027ghp_QzCR2bBcdefghijklmnopqrstuvwxyz012345~U0027"}`, "QzCR2b"},
+		{"password:" + gap + "~U003e\n  QzCR3a\n", "QzCR3a"},
+		{"password:" + gap + gap + gap + "~U003e-\n  QzCR3b\n", "QzCR3b"},
+		{"--password" + gap + "~U0026QzCR3c", "QzCR3c"},
+		// From a differential of the gated readings against 1fa6c55ad and
+		// one that reads every text decoded: an escape right after an
+		// escaped line break in a value, and one in a URL's path before
+		// its query.
+		{"PGPASSWORD\\\\':xoxb-\\n~U003EQzCR4a~U003c{:", "QzCR4a"},
+		{"Authorization: Bearer Qz6340801x'Qz6340802x secretQz6340803xhttp://h/~U0026Qz6340804x%22/p?Qz6340805x\\\\'\\\\\\~U0026~U0026", "Qz6340805x"},
+	} {
+		in := strings.ReplaceAll(c.in, "~U", "\\u")
+		if out := String(in); strings.Contains(out, c.secret) {
+			t.Errorf("String(%q) = %q keeps %s", in, out, c.secret)
+		}
+	}
+}
+
 // A text is read decoded too only when decoding may find more
 // (decodedMayAdd): an escape of "&", "<" or ">" in a query or between
 // words costs one reading; one before a key, a flag or a token, or after
@@ -604,6 +646,10 @@ func TestStepViewsReadDecodedOnlyWhenItMayAdd(t *testing.T) {
 		"--password\n\\\\u0026v":                        2,
 		`{\u0022password\u0022:\u0022v w\u0022}`:        2,
 		`{\u0022msg\u0022:\u0022hello\u0022}`:           1,
+		`{"msg":"x\u0022ghp_0123456789abcdefghij0123"}`: 2,
+		`{"msg":"x\u0022hello"}`:                        1,
+		`{"msg":"see http://h/a\u0026b/c?x=1"}`:         2,
+		`{"msg":"a: b\\n\u003cc"}`:                      2,
 	} {
 		if got := len(stepViews(in, true)); got != want {
 			t.Errorf("stepViews(%s): %d views, want %d", in, got, want)

@@ -24,7 +24,12 @@ go_test(
         "redact_stages_test.go",
         "redact_test.go",
     ],
-    data = glob(["testdata/**"]),
+    # BUILD.bazel and redact_cost_test.go: TestCostTestsAreAllRun reads
+    # them, to hold that redact_cost_test runs every cost test.
+    data = glob(["testdata/**"]) + [
+        "BUILD.bazel",
+        "redact_cost_test.go",
+    ],  # keep
     embed = [":redact"],
     shard_count = 4,
     deps = [
