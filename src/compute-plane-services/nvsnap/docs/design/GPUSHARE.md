@@ -177,6 +177,17 @@ nvsnap-result v1 {"verb":"suspend","outcome":"failed","source":"resumed","class"
   before it asks anything and reads it again for the marker, and its own
   too; one that cannot be read, or that changed (the pid is gone), writes
   no marker. A marker never carries a start time of 0.
+- The holder's preflight reads each pid's start time before and after it
+  reads the pid's CUDA state and stop state: if the two differ (the pid
+  number went to another process in between) the suspend is refused as
+  `unknown`/`state` and nothing is asked of it. That start time is the
+  pid's identity for the rest of the suspend: before every action on it
+  (a control-socket request, a CUDA call, the freeze, SIGSTOP) the holder
+  checks it again. A pid that fails the check (its start time unreadable,
+  or another process's) is lost: nothing is done to it again, not even a
+  rollback. The other pids still roll back, and the result is
+  `unknown`, never `resumed` (`failed`/`unknown`/`state` when this
+  happens at publication).
 - A holder marker is removed only by its holder, after a completed resume
   or stop. A marker still there means neither completed, whether or not
   its holder is alive, so no run clears it. A `suspend` of a group in

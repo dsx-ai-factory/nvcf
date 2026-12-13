@@ -225,6 +225,48 @@ static int res_none;      /* probe: no line */
 static int res_unsynced;  /* SYNC_OPEN_UNSYNCED printed */
 static const char *res_ok_source;  /* state: what it saw, not the verb's default */
 
+/* The suspend holder's targets by identity (res_pids order): the start
+ * time its preflight recorded for each, 0 where none was recorded (every
+ * other verb: no check). A pid that then fails the check (its start time
+ * cannot be read, or differs: another process has its number) is lost
+ * for good: nothing is asked of it, signalled to it or done to it again,
+ * not even a rollback, since what it is now was never checked. */
+static unsigned long long id_start[4096];
+static unsigned char id_lost[4096];
+static int pid_start(int pid, unsigned long long *start);
+
+static int id_index(int pid)
+{
+    for (int i = 0; i < res_n; i++)
+        if (res_pids[i] == pid) return i;
+    return -1;
+}
+
+/* 1 if pid may be acted on: no identity recorded for it, or it still has
+ * the one recorded (checked again now); 0 if it is lost (printed once).
+ * Runs on several threads (ctl_all_par, lock_all). */
+static int pid_is_target(int pid)
+{
+    int i = id_index(pid);
+    if (i < 0 || !id_start[i]) return 1;
+    if (__atomic_load_n(&id_lost[i], __ATOMIC_RELAXED)) return 0;
+    unsigned long long now = 0;
+    int rd = pid_start(pid, &now);
+    if (rd == 0 && now == id_start[i]) return 1;
+    if (!__atomic_exchange_n(&id_lost[i], 1, __ATOMIC_RELAXED))
+        fprintf(stderr, "pid=%d: its start time cannot be verified (%s): it is not the process this suspend "
+                "checked, and nothing is done to it again\n", pid, rd < 0 ? "/proc unreadable: gone?" :
+                "another process now");
+    return 0;
+}
+
+static int ids_lost(void)
+{
+    for (int i = 0; i < res_n; i++)
+        if (__atomic_load_n(&id_lost[i], __ATOMIC_RELAXED)) return 1;
+    return 0;
+}
+
 /* s if it is one of set's strings, else dflt; set's own copy either way. */
 static const char *res_pick(const char *s, const char *const *set, const char *dflt)
 {
@@ -485,7 +527,7 @@ static int thread_stopped(int pid, int tid)
 static int is_stopped(int pid)
 {
     int tid = -1;
-    if (!fn_restore_tid || fn_restore_tid(pid, &tid) != CUDA_SUCCESS || tid <= 0)
+    if (!pid_is_target(pid) || !fn_restore_tid || fn_restore_tid(pid, &tid) != CUDA_SUCCESS || tid <= 0)
         return 0;
     return thread_stopped(pid, tid);
 }
@@ -493,6 +535,7 @@ static int is_stopped(int pid)
 /* 0, or -1 when the query failed, or -2 when pid is SIGSTOPped. */
 static int get_state(int pid, CUprocessState *s)
 {
+    if (!pid_is_target(pid)) return -1;
     if (is_stopped(pid)) {
         fprintf(stderr, "pid=%d is SIGSTOPped (after stop / CRIU restore); "
                         "CUDA state unavailable until resume\n", pid);
@@ -511,6 +554,7 @@ static int do_lock(int pid, unsigned timeout_ms)
     CUcheckpointLockArgs args;
     memset(&args, 0, sizeof(args));
     args.timeoutMs = timeout_ms;
+    if (!pid_is_target(pid)) return -1;
     CUresult r = fn_lock(pid, &args);
     printf("pid=%d lock=%s\n", pid, err_name(r));
     return r == CUDA_SUCCESS ? 0 : -1;
@@ -518,6 +562,7 @@ static int do_lock(int pid, unsigned timeout_ms)
 
 static int do_checkpoint(int pid)
 {
+    if (!pid_is_target(pid)) return -1;
     CUresult r = fn_ckpt(pid, NULL);
     printf("pid=%d checkpoint=%s\n", pid, err_name(r));
     return r == CUDA_SUCCESS ? 0 : -1;
@@ -698,6 +743,7 @@ static int do_restore(int pid)
         return -1;
     }
 #endif
+    if (!pid_is_target(pid)) return -1;
     CUresult r = fn_restore(pid, args);
     printf("pid=%d restore=%s\n", pid, err_name(r));
     return r == CUDA_SUCCESS ? 0 : -1;
@@ -705,6 +751,7 @@ static int do_restore(int pid)
 
 static int do_unlock(int pid)
 {
+    if (!pid_is_target(pid)) return -1;
     CUresult r = fn_unlock(pid, NULL);
     printf("pid=%d unlock=%s\n", pid, err_name(r));
     return r == CUDA_SUCCESS ? 0 : -1;
@@ -989,6 +1036,7 @@ static int named_like_ours(int pid, int tid)
  * own_check once it can. */
 static int freeze_pid(int pid, struct frozen *f, int ask)
 {
+    if (!pid_is_target(pid)) return -1;
     if (ask && own_threads(pid, &f->own) < 0) return -1;
     f->asked = ask;
     int keep = -1;
@@ -1124,6 +1172,7 @@ static unsigned char *ctl_seen_of(int pid)
  * reached, or whose socket is gone after it answered, too). */
 static int ctl_rep_ms(int pid, const char *cmd, char *out, size_t outlen, int quiet, int ms)
 {
+    if (!pid_is_target(pid)) return -1;  /* lost: never asked anything again */
     struct sockaddr_un a = { .sun_family = AF_UNIX };
     int n = snprintf(a.sun_path + 1, sizeof(a.sun_path) - 1, GPUSHARE_SOCK_FMT, pid);
     socklen_t len = offsetof(struct sockaddr_un, sun_path) + 1 + n;
@@ -1478,7 +1527,9 @@ static int fabric_exchange(const int *pids, int n, char *remap, size_t len)
  * under it; "checked" and "send" in signal_holder, after the caller
  * checked the group, and before the signal; "sent" after it, before the
  * reply is read; "mismatch" when the reply read is not this request's;
- * "marker" in the holder before each marker is written; "publish" before
+ * "preflight" in the holder between its state read of a pid and the
+ * second read of its start time; "marker" in the holder before each
+ * marker is written; "publish" before
  * it publishes a reply; "reported" after it published its last stop or
  * resume reply; "unlink" before it removes the markers after a stop or
  * resume; "stale" before an earlier process's marker is removed;
@@ -2605,14 +2656,15 @@ static int mvote_refuse(int attempt)
 
 /* Every pid's marker (marker_get): 0, or -1 (printed) if one was not
  * written whole, or if an identity in it cannot be verified: this
- * holder's start time, or a pid's (start[i], read before anything was
- * asked of it) that cannot be read now or differs. A marker with an
- * unknown start time could not tell its process from a later one with
- * the same pid number: none is written with one. */
-static int publish_markers(const int *pids, int n, const unsigned long long *start)
+ * holder's start time, or a pid's (id_start, read around its preflight
+ * state check) that cannot be read now or differs (pid_is_target: the
+ * pid is lost). A marker with an unknown start time could not tell its
+ * process from a later one with the same pid number: none is written
+ * with one. */
+static int publish_markers(const int *pids, int n)
 {
     char path[256], buf[96];
-    unsigned long long me = 0, ts = 0;
+    unsigned long long me = 0;
     if (pid_start(getpid(), &me) < 0 || !me) {
         fprintf(stderr, "the holder's own start time cannot be verified (/proc/%d/stat): no marker, rolling back\n",
                 (int)getpid());
@@ -2621,13 +2673,12 @@ static int publish_markers(const int *pids, int n, const unsigned long long *sta
     for (int i = 0; i < n; i++) {
         state_path(path, sizeof(path), pids[i], "holder");
         TOOL_HOOK("marker", pids[i]);
-        int rd = pid_start(pids[i], &ts);
-        if (rd < 0 || ts != start[i]) {
-            fprintf(stderr, "pid=%d: its start time cannot be verified (%s): no marker, rolling back\n", pids[i],
-                    rd < 0 ? "/proc unreadable: gone?" : "another process now");
+        int k = id_index(pids[i]);
+        if (k < 0 || !id_start[k] || !pid_is_target(pids[i])) {
+            fprintf(stderr, "pid=%d: no marker, rolling back\n", pids[i]);
             return -1;
         }
-        snprintf(buf, sizeof(buf), "%d %llu %llu %d\n", (int)getpid(), me, start[i], n);
+        snprintf(buf, sizeof(buf), "%d %llu %llu %d\n", (int)getpid(), me, id_start[k], n);
         if (write_file(path, buf) < 0) {
             fprintf(stderr, "pid=%d: cannot publish the holder marker " STATE_DIR "/%s: %s: rolling back\n", pids[i],
                     path, strerror(errno));
@@ -2705,7 +2756,6 @@ static void publish_reply(uintptr_t rid, const char *op, const char *word, int p
 static int holder(const int *pids, int n, unsigned timeout_ms, int report_fd)
 {
     struct frozen *fz = calloc(n, sizeof(*fz));
-    unsigned long long *start = calloc(n, sizeof(*start));  /* each pid's, for its marker */
     char path[256];
     int ok = 0;
     sigset_t ctl_set;  /* resume (SIGUSR1/SIGTERM/SIGINT) and stop (SIGUSR2) */
@@ -2725,7 +2775,27 @@ static int holder(const int *pids, int n, unsigned timeout_ms, int report_fd)
      * "resumed" for it. */
     for (int i = 0; i < n; i++) {
         CUprocessState s = CU_PROCESS_STATE_RUNNING;
+        /* Its identity (start time) before and after the state read: the
+         * same process both times, or the state read may be another's
+         * (its pid number reused between them). Recorded for the marker
+         * and every later action on it (pid_is_target). */
+        unsigned long long st0 = 0, st1 = 0;
+        int k = id_index(pids[i]), s0 = pid_start(pids[i], &st0);
         int r = get_state(pids[i], &s), fr = pid_frozen(pids[i]);
+        TOOL_HOOK("preflight", pids[i]);
+        int s1 = pid_start(pids[i], &st1);
+        if (k < 0 || s0 < 0 || s1 < 0 || !st0) {
+            fprintf(stderr, "pid=%d: its start time cannot be read: not suspended\n", pids[i]);
+            set_result("refused", "unknown", "state");
+            goto out;
+        }
+        if (st1 != st0) {
+            fprintf(stderr, "pid=%d: its start time changed while its state was read (another process has its "
+                    "number): not suspended\n", pids[i]);
+            set_result("refused", "unknown", "state");
+            goto out;
+        }
+        id_start[k] = st0;
         if (r == -1 || (r == 0 && s == CU_PROCESS_STATE_FAILED) || fr < 0) {
             fprintf(stderr, "pid=%d: its state cannot be read (CUDA %s): not suspended\n", pids[i],
                     r == 0 ? state_name(s) : "unknown");
@@ -2737,13 +2807,6 @@ static int holder(const int *pids, int n, unsigned timeout_ms, int report_fd)
                     r == 0 ? state_name(s) : "unknown", r == -2 || fr ? ", stopped" : "");
             set_result("refused", r == 0 && !fr && s == CU_PROCESS_STATE_LOCKED ? "locked" : "suspended",
                        "already-suspended");
-            goto out;
-        }
-        /* Its identity for the marker, before anything is asked of it:
-         * publish_markers checks it again. */
-        if (!start || pid_start(pids[i], &start[i]) < 0 || !start[i]) {
-            fprintf(stderr, "pid=%d: its start time cannot be read: not suspended\n", pids[i]);
-            set_result("refused", "unknown", "state");
             goto out;
         }
     }
@@ -2972,10 +3035,22 @@ static int holder(const int *pids, int n, unsigned timeout_ms, int report_fd)
      * there before success is reported: resume and stop find the holder,
      * and its whole group, only through them. */
     sigprocmask(SIG_BLOCK, &ctl_set, NULL);
-    if (publish_markers(pids, n, start) < 0) {
+    if (publish_markers(pids, n) < 0) {
         /* Rolled back as a failed checkpoint, still under the run locks,
-         * then the markers go: "resumed" only if both worked. */
-        undo(pids, n, 1, shared, "failed", "state");
+         * then the markers go: "resumed" only if both worked. Only the
+         * pids still verified: one that failed its identity check is not
+         * the process this suspend changed (pid_is_target), and is left
+         * alone; then no one can tell the group rolled back (unknown). */
+        int *mine = malloc(n * sizeof(*mine)), nm = 0;
+        for (int i = 0; mine && i < n; i++)
+            if (pid_is_target(pids[i])) mine[nm++] = pids[i];
+        if (mine) undo(mine, nm, 1, shared, "failed", "state");
+        free(mine);
+        if (!mine || nm < n) {
+            fprintf(stderr, "%d pid(s) failed the identity check and were not rolled back: state unknown\n",
+                    n - nm);
+            set_result("failed", "unknown", "state");
+        }
         thaw_all(fz, n);
         int left = 0;
         for (int i = 0; i < n; i++) {
@@ -3003,6 +3078,11 @@ out:;
      * sigwait below. The markers name this holder and the pid by their
      * start times as well (marker_get, signal_holder): pid numbers are
      * reused. */
+    /* A target lost (pid_is_target) was not undone: never "resumed". */
+    if (!ok && ids_lost() && res_source && !strcmp(res_source, "resumed")) {
+        fprintf(stderr, "a pid failed its identity check and was left alone: state unknown\n");
+        set_result(res_outcome ? res_outcome : "failed", "unknown", res_class ? res_class : "state");
+    }
     /* "1", or "0 <outcome> <source> <class>" for the parent's result line. */
     char report[96];
     int rl = ok ? snprintf(report, sizeof(report), "1")
@@ -3010,7 +3090,6 @@ out:;
                            res_source ? res_source : "unknown", res_class ? res_class : "error");
     if (write(report_fd, report, rl) != rl) { /* parent gone */ }
     close(report_fd);
-    free(start);
     if (!ok) { free(fz); return 1; }
 
     /* Hold the freeze until resume (SIGUSR1/SIGTERM/SIGINT) or stop (SIGUSR2). */
@@ -3027,7 +3106,8 @@ out:;
         if (sig == SIGUSR2) {
             /* SIGSTOP first: the traced threads stop again as soon as they
              * are detached, and the untraced restore thread stops now. */
-            for (int i = 0; i < n; i++) kill(pids[i], SIGSTOP);
+            for (int i = 0; i < n; i++)
+                if (pid_is_target(pids[i])) kill(pids[i], SIGSTOP);
             thaw_all(fz, n);
             int ok_stop = 1;
             for (int i = 0; i < n; i++) ok_stop &= wait_all_stopped(pids[i]) == 0;
