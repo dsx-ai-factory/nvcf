@@ -46,6 +46,8 @@ var typedSinks = map[string][]string{
 	"putEvidence":   {"map[string]string", "string", "report.Safe"},
 	"memberFailure": {"report.Safe", "report.Failure"},
 	"spanFailed":    {"trace.Span", "report.Safe"},
+	"spanNoted":     {"trace.Span", "report.Safe"},
+	"writeRedirect": {"http.ResponseWriter", "BackendKind"},
 }
 
 // typedResults are functions whose result reaches a typed sink and must
@@ -71,8 +73,22 @@ var goneHelpers = []string{"lastLines", "toolFailures", "redactLines", "redactHe
 	"sourceMustBeReplacedText", "toolOutput", "headWriter", "tailWriter", "redactErrors", "errorReply"}
 
 // outputAllowed are the functions that may read a command's output with
-// Output: they parse it into values and quote none of it.
-var outputAllowed = map[string]bool{}
+// Output or CombinedOutput: they parse it into values and quote none of
+// it, or (pySpyDump) it goes to a file on the node and nowhere else.
+var outputAllowed = map[string]bool{
+	"agentCRIUHelp":           true, // the agent's own CRIU's --help, read for its flags
+	"hostNvidiaSMI":           true, // CSV of pids and GPUs, parsed into numbers
+	"dumpedTaskIDs":           true, // crit's JSON of pstree.img, parsed into pids
+	"precreateUnixSocketDirs": true, // crit's JSON of files.img, parsed into socket paths
+	"dumpedMonotonic":         true, // crit's JSON of a timens image, parsed into a clock
+	"pySpyDump":               true, // a hung restore's stacks, to a 0600 file on the node (restored_stacks.go)
+}
+
+// jsonStatusWriters are the only callers of writeJSONStatus, the one
+// function that writes a non-success HTTP status: a failure
+// (writeFailure), a group's result of report.Failure members
+// (writeResult) and the rootfs redirect of constants (writeRedirect).
+var jsonStatusWriters = map[string]bool{"writeFailure": true, "writeResult": true, "writeRedirect": true}
 
 // successStatus are the statuses a handler may write itself.
 var successStatus = map[string]bool{"StatusOK": true, "StatusNoContent": true, "StatusAccepted": true,
@@ -83,7 +99,7 @@ var captureUses = map[string]bool{"Out": true, "Err": true, "Stdout": true, "Cut
 
 // captureSinks are the functions a Capture may be handed to: the tool log
 // and the catalogue.
-var captureSinks = map[string]bool{"toollog.Write": true, "toolCode": true, "criuCode": true, "toolFailed": true}
+var captureSinks = map[string]bool{"toollog.Write": true, "captureCodes": true, "toolFailed": true}
 
 // validatingCtors are report's constructors of a string: none may be
 // handed an error's text or a formatted string.
@@ -228,12 +244,15 @@ func sinkGuardViolations(fset *token.FileSet, files []*ast.File) []string {
 					case sel != nil && (sel.Sel.Name == "Event" || sel.Sel.Name == "Eventf" || sel.Sel.Name == "AnnotatedEventf") &&
 						strings.HasSuffix(exprString(sel.X), "events") && fn != "event":
 						at(x, fn+" records an event itself: only event does")
-					case callee == "http.Error" && fn != "writeFailure":
+					case callee == "http.Error":
 						at(x, fn+" writes an HTTP error reply itself: only writeFailure does")
-					case sel != nil && sel.Sel.Name == "WriteHeader" && len(x.Args) == 1 && fn != "writeFailure" && !successArg(x.Args[0]):
+					case sel != nil && sel.Sel.Name == "WriteHeader" && len(x.Args) == 1 && fn != "writeJSONStatus" && !successArg(x.Args[0]) &&
+						!tarHeader(x.Args[0]):
 						at(x, fn+" writes a failure status itself ("+exprString(x.Args[0])+"): only writeFailure does")
-					case sel != nil && (sel.Sel.Name == "SetStatus" || sel.Sel.Name == "RecordError") && fn != "spanFailed":
-						at(x, fn+" sets a span's status or error itself: only spanFailed does")
+					case callee == "writeJSONStatus" && !jsonStatusWriters[fn]:
+						at(x, fn+" writes a JSON status reply itself: only writeFailure, writeResult and writeRedirect do")
+					case sel != nil && (sel.Sel.Name == "SetStatus" || sel.Sel.Name == "RecordError") && fn != "spanFailed" && fn != "spanNoted":
+						at(x, fn+" sets a span's status or error itself: only spanFailed and spanNoted do")
 					case sel != nil && (sel.Sel.Name == "CombinedOutput" || sel.Sel.Name == "Output") && len(x.Args) == 0 && !outputAllowed[fn]:
 						at(x, fn+" reads a command's output with "+sel.Sel.Name+": collect it in a toollog.Capture")
 					case sel != nil && exprString(sel.X) == "report" && validatingCtors[sel.Sel.Name]:
@@ -278,6 +297,21 @@ func sinkGuardViolations(fset *token.FileSet, files []*ast.File) []string {
 	}
 	sort.Strings(out)
 	return out
+}
+
+// tarHeader is whether a WriteHeader argument is a tar header (a
+// tar.Writer's WriteHeader, not an HTTP status): a variable named hdr or
+// a tar.Header literal.
+func tarHeader(e ast.Expr) bool {
+	switch x := e.(type) {
+	case *ast.Ident:
+		return x.Name == "hdr"
+	case *ast.UnaryExpr:
+		if c, ok := x.X.(*ast.CompositeLit); ok {
+			return exprString(c.Type) == "tar.Header"
+		}
+	}
+	return false
 }
 
 // successArg is whether a WriteHeader argument is a success constant.
@@ -381,6 +415,8 @@ func setFailure(d map[string]string, key string, s report.Safe) {}
 func putEvidence(d map[string]string, key string, s report.Safe) {}
 func memberFailure(name report.Safe, f report.Failure) report.Safe { return name }
 func spanFailed(span trace.Span, s report.Safe) {}
+func spanNoted(span trace.Span, s report.Safe) {}
+func writeRedirect(w http.ResponseWriter, backend BackendKind) {}
 func (a *Agent) nodeEvent(warning bool, reason report.Code, fields ...report.Safe) {}
 func failedStart(pod *corev1.Pod) string { return "" }
 func (a *Agent) kubeletKill() report.Safe { return report.Safe{} }
@@ -401,6 +437,7 @@ func bypass(a *Agent, w http.ResponseWriter, d map[string]string, err error, spa
 	c := toollog.NewCapture(1)
 	_ = fmt.Errorf("%s", c)
 	log.Info(c.Bytes())
+	writeJSONStatus(w, 502, err)
 }
 
 func fine(w http.ResponseWriter, d map[string]string, fields logrus.Fields, c *exec.Cmd) {
@@ -410,7 +447,8 @@ func fine(w http.ResponseWriter, d map[string]string, fields logrus.Fields, c *e
 	c.Stdout = cap.Out()
 	_ = cap.Stdout()
 	_ = toollog.Write(ref, cap)
-	_ = toolCode("suspend", 1, cap)
+	_ = captureCodes(cap)
+	_ = tw.WriteHeader(hdr)
 	_ = corev1.Event{Message: report.Msg("x").String()}
 }
 `
@@ -425,7 +463,7 @@ func fine(w http.ResponseWriter, d map[string]string, fields logrus.Fields, c *e
 		"bypass records an event itself", "bypass writes an HTTP error reply itself", "bypass writes a failure status itself",
 		"bypass sets a span's status or error itself", "bypass writes record field \"reason\"", "bypass writes record field groupLastRestoreFailureKey",
 		"reads a command's output with CombinedOutput", "hands report.Name an error's text", "hands report.Reason an error's text",
-		"sets an Event's message from err.Error", "uses toollog.Capture c",
+		"sets an Event's message from err.Error", "uses toollog.Capture c", "bypass writes a JSON status reply itself",
 	} {
 		if !strings.Contains(got, want) {
 			t.Errorf("the guard missed %q; it reported:\n%s", want, got)

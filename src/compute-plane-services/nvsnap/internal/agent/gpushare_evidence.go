@@ -29,24 +29,22 @@ package agent
 //
 // None of it is tenant text (tenant_text.go): a termination, an event and
 // a log keep their failure signatures, an event its message only when it
-// is a kubelet template, a probe its shape. The record is a redact.Record
+// is a kubelet template, a probe its shape. The record is a report.Safe
 // (putEvidence is its only writer) of those typed shapes.
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"sync"
 	"time"
 
 	"github.com/sirupsen/logrus"
-	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/trace"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 
-	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/redact"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/tracing"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 )
@@ -89,11 +87,11 @@ const (
 var failureEvidenceBudget = 5 * time.Second
 
 // gpushareEvidence is what the record keeps of a pod's failed starts. It
-// holds no tenant text: its strings are tenant_text.go's derived types.
+// holds no tenant text: its values are report values (tenant_text.go).
 type gpushareEvidence struct {
 	Namespace     kubeName          `json:"namespace"`
 	Pod           kubeName          `json:"pod"`
-	UID           types.UID         `json:"uid"`
+	UID           report.Safe       `json:"uid"`
 	Container     kubeName          `json:"container"`
 	RestartCount  int32             `json:"restartCount"`
 	LastState     *terminationShape `json:"lastState,omitempty"`
@@ -115,7 +113,7 @@ type gpushareEvidence struct {
 // newGPUShareEvidence is the evidence of container of pod, failed in its
 // last run t, with the pod's events evs (any order).
 func newGPUShareEvidence(pod *corev1.Pod, container string, t *corev1.ContainerStateTerminated, evs []corev1.Event) gpushareEvidence {
-	e := gpushareEvidence{Namespace: kubeNameOf(pod.Namespace), Pod: kubeNameOf(pod.Name), UID: pod.UID,
+	e := gpushareEvidence{Namespace: kubeNameOf(pod.Namespace), Pod: kubeNameOf(pod.Name), UID: report.UID(string(pod.UID)),
 		Container: kubeNameOf(container), GracePeriodS: pod.Spec.TerminationGracePeriodSeconds}
 	e.RestartCount, _ = containerRestartCount(pod, container)
 	if t != nil {
@@ -157,11 +155,11 @@ func newGPUShareEvidence(pod *corev1.Pod, container string, t *corev1.ContainerS
 // gpushareEvidenceMax: the oldest events go first, then the probes, then
 // the log scans, the GPU container's last. The zero Record when it cannot
 // be kept.
-func (e gpushareEvidence) encode() redact.Record {
+func (e gpushareEvidence) encode() report.Safe {
 	for {
 		r, err := tenantRecord(e)
 		if err != nil {
-			return redact.Record{}
+			return report.Safe{}
 		}
 		switch {
 		case len(r.String()) <= gpushareEvidenceMax:
@@ -175,7 +173,7 @@ func (e gpushareEvidence) encode() redact.Record {
 			e.LogScans = e.LogScans[:len(e.LogScans)-1]
 			e.LogScansDropped++
 		default:
-			return redact.Record{}
+			return report.Safe{}
 		}
 	}
 }
@@ -183,10 +181,10 @@ func (e gpushareEvidence) encode() redact.Record {
 // gpushareFailureEvidence reads the evidence of pod's failed container
 // (lastFailure). Empty when it has none. A read that fails leaves out what
 // it would have read.
-func (a *Agent) gpushareFailureEvidence(ctx context.Context, pod *corev1.Pod, log *logrus.Entry) redact.Record {
+func (a *Agent) gpushareFailureEvidence(ctx context.Context, pod *corev1.Pod, log *logrus.Entry) report.Safe {
 	name, t, _ := lastFailure(pod)
 	if name == "" || t == nil {
-		return redact.Record{}
+		return report.Safe{}
 	}
 	return a.podsFailureEvidence(ctx, []*corev1.Pod{pod}, log)
 }
@@ -200,9 +198,9 @@ func (a *Agent) gpushareFailureEvidence(ctx context.Context, pod *corev1.Pod, lo
 // that exited during it is the failure. Its reads run in parallel, all
 // within failureEvidenceBudget; a read that fails or runs out of it
 // leaves out what it would have read.
-func (a *Agent) podsFailureEvidence(ctx context.Context, pods []*corev1.Pod, log *logrus.Entry) redact.Record {
+func (a *Agent) podsFailureEvidence(ctx context.Context, pods []*corev1.Pod, log *logrus.Entry) report.Safe {
 	if a.kubeClient == nil || len(pods) == 0 || pods[0] == nil {
-		return redact.Record{}
+		return report.Safe{}
 	}
 	bctx, cancel := context.WithTimeout(ctx, failureEvidenceBudget)
 	defer cancel()
@@ -235,9 +233,9 @@ func (a *Agent) currentPods(ctx context.Context, pods []*corev1.Pod) []*corev1.P
 }
 
 // failureEvidence is podsFailureEvidence within ctx's deadline.
-func (a *Agent) failureEvidence(ctx context.Context, pods []*corev1.Pod, log *logrus.Entry) redact.Record {
+func (a *Agent) failureEvidence(ctx context.Context, pods []*corev1.Pod, log *logrus.Entry) report.Safe {
 	if a.kubeClient == nil || len(pods) == 0 || pods[0] == nil {
-		return redact.Record{}
+		return report.Safe{}
 	}
 	lead := pods[0]
 	name, t := failedTermination(lead)
@@ -257,7 +255,7 @@ func (a *Agent) failureEvidence(ctx context.Context, pods []*corev1.Pod, log *lo
 	read := <-evs
 	e := newGPUShareEvidence(lead, name, t, read.items)
 	if read.err != nil {
-		e.EventsError = ourErr(errors.New(truncateMiddle(read.err.Error(), evidenceErrorMax)))
+		e.EventsError = report.Join(codeEventsUnread.Safe(), apiErr(read.err)).Cut(evidenceErrorMax)
 	}
 	e.LogScans = scans
 	return e.encode()
@@ -266,7 +264,7 @@ func (a *Agent) failureEvidence(ctx context.Context, pods []*corev1.Pod, log *lo
 // withRestoreEvidence is change, keeping a failed restore's evidence on
 // the record when change records the failure (empty: none read; an
 // earlier one stays).
-func withRestoreEvidence(evidence redact.Record, change func(map[string]string) bool) func(map[string]string) bool {
+func withRestoreEvidence(evidence report.Safe, change func(map[string]string) bool) func(map[string]string) bool {
 	return func(d map[string]string) bool {
 		recorded := change(d)
 		if recorded {
@@ -302,9 +300,9 @@ func failedTermination(pod *corev1.Pod) (string, *corev1.ContainerStateTerminate
 // podEvidence reads the evidence of pod ns/name (podsFailureEvidence),
 // when it is still the pod uid, all within failureEvidenceBudget; empty
 // otherwise.
-func (a *Agent) podEvidence(ctx context.Context, ns, name string, uid types.UID, log *logrus.Entry) redact.Record {
+func (a *Agent) podEvidence(ctx context.Context, ns, name string, uid types.UID, log *logrus.Entry) report.Safe {
 	if a.kubeClient == nil {
-		return redact.Record{}
+		return report.Safe{}
 	}
 	bctx, cancel := context.WithTimeout(ctx, failureEvidenceBudget)
 	defer cancel()
@@ -313,10 +311,10 @@ func (a *Agent) podEvidence(ctx context.Context, ns, name string, uid types.UID,
 	p, err := a.kubeClient.CoreV1().Pods(ns).Get(bctx, name, metav1.GetOptions{})
 	if err != nil || p.UID != uid {
 		if err != nil {
-			span.RecordError(err)
+			spanNoted(span, report.SafeOf(err, codeInternal))
 		}
 		log.WithError(err).Info("cannot read the failed pod; its evidence is not kept")
-		return redact.Record{}
+		return report.Safe{}
 	}
 	return a.failureEvidence(bctx, []*corev1.Pod{p}, log)
 }
@@ -334,8 +332,7 @@ func (a *Agent) podEvents(ctx context.Context, pod *corev1.Pod, log *logrus.Entr
 	defer span.End()
 	list, err := a.kubeClient.CoreV1().Events(pod.Namespace).List(ectx, metav1.ListOptions{FieldSelector: "involvedObject.uid=" + string(pod.UID)})
 	if err != nil {
-		span.RecordError(err)
-		span.SetStatus(codes.Error, "list the pod's events")
+		spanFailed(span, report.Join(report.Msg("list the pod's events"), report.SafeOf(err, codeInternal)))
 		log.WithError(err).Info("cannot read the failed pod's events; its evidence goes without them")
 		return nil, err
 	}
@@ -425,8 +422,8 @@ func (a *Agent) failedLogScans(ctx context.Context, targets []logTarget, log *lo
 	}
 	wg.Wait()
 	for i := range scans {
-		if !scans[i].Err.Empty() {
-			span.SetStatus(codes.Error, "read a failed run's log")
+		if !scans[i].Err.IsZero() {
+			spanFailed(span, report.Msg("read a failed run's log"))
 			log.WithFields(scans[i].fields()).Info("cannot read a failed run's log; the record keeps its evidence without its signatures")
 		}
 	}
@@ -447,20 +444,20 @@ func (a *Agent) recordLogScan(ctx context.Context, pod *corev1.Pod, container st
 	// ctx, up to gpushareFirstLogTries reads: the crash's line is often
 	// past the cut. Short of a whole read, the one with the most lines is
 	// kept, with its error.
-	for try := 1; try < gpushareFirstLogTries && !s.Err.Empty() && ctx.Err() == nil; try++ {
-		if again := a.scanTenantLog(ctx, pod, container, run); (again.Err.Empty() && again.Lines > 0) || again.Lines > s.Lines ||
-			(again.Lines == s.Lines && again.Err.Empty()) {
+	for try := 1; try < gpushareFirstLogTries && !s.Err.IsZero() && ctx.Err() == nil; try++ {
+		if again := a.scanTenantLog(ctx, pod, container, run); (again.Err.IsZero() && again.Lines > 0) || again.Lines > s.Lines ||
+			(again.Lines == s.Lines && again.Err.IsZero()) {
 			s = again
 		}
 	}
 	if run == runPrevious && s.Lines == 0 {
 		cur := a.scanTenantLog(ctx, pod, container, runCurrent)
 		switch {
-		case cur.Err.Empty() && cur.Lines > 0:
+		case cur.Err.IsZero() && cur.Lines > 0:
 			s = cur
-		case !cur.Err.Empty() && !s.Err.Empty():
-			s.Err = ourErr(fmt.Errorf("previous run: %s; current run: %s", s.Err, cur.Err))
-		case !cur.Err.Empty():
+		case !cur.Err.IsZero() && !s.Err.IsZero():
+			s.Err = report.Join(report.Msg("previous run:"), s.Err, report.Msg("; current run:"), cur.Err)
+		case !cur.Err.IsZero():
 			s = cur
 		}
 	}
@@ -526,13 +523,13 @@ func (a *Agent) logFailedRunSignatures(ctx context.Context, pod *corev1.Pod, con
 	defer span.End()
 	s := a.scanFailedRun(lctx, pod, container)
 	l := log.WithField("container", container).WithFields(s.fields())
-	if !s.Err.Empty() || s.Pointer.Unverified {
-		span.SetStatus(codes.Error, "read the failed run's log")
+	if !s.Err.IsZero() || s.Pointer.Unverified {
+		spanFailed(span, report.Msg("read the failed run's log"))
 	}
 	ours := s.Lines > 0 && !s.Pointer.Unverified
 	// Whole: read to the log's end. A read cut at its byte bound is a part
 	// (the crash's line is past the cut), however it ended.
-	if ours && s.Err.Empty() && !s.Cut {
+	if ours && s.Err.IsZero() && !s.Cut {
 		l.Warn(msg)
 		return true
 	}
@@ -546,7 +543,7 @@ func (a *Agent) logFailedRunSignatures(ctx context.Context, pod *corev1.Pod, con
 		l.Info("gpushare: the failed run's log was cut at its byte bound; it is kept as a part, read again later")
 	case s.Lines > 0:
 		l.Info("gpushare: the failed run's log was cut short; it is read again later")
-	case !s.Err.Empty():
+	case !s.Err.IsZero():
 		l.Info("gpushare: cannot read the failed run's log")
 	default:
 		l.Info("gpushare: the failed run's log is empty")
@@ -569,12 +566,12 @@ func (a *Agent) scanFailedRun(ctx context.Context, pod *corev1.Pod, container st
 	run := failedRunLog(pod, container)
 	want, _ := containerRestartCount(pod, container)
 	s := a.scanTenantLog(ctx, pod, container, run)
-	if !s.Err.Empty() && s.Lines == 0 {
+	if !s.Err.IsZero() && s.Lines == 0 {
 		return s
 	}
 	now, ok := a.liveRestartCount(ctx, pod, container)
 	if ok && now == want+1 && run == runCurrent {
-		if again := a.scanTenantLog(ctx, pod, container, runPrevious); again.Err.Empty() {
+		if again := a.scanTenantLog(ctx, pod, container, runPrevious); again.Err.IsZero() {
 			s, want = again, want+1
 			s.Pointer.RestartCount = want
 			now, ok = a.liveRestartCount(ctx, pod, container)
@@ -586,6 +583,9 @@ func (a *Agent) scanFailedRun(ctx context.Context, pod *corev1.Pod, container st
 	return s
 }
 
+// errPodReplaced is a pod read back under its name with another UID.
+var errPodReplaced = report.Sentinel(report.NewCode("POD_REPLACED"), report.Msg("the pod was replaced under its name: its log is not this run's"))
+
 // samePod is the pod named as pod is, read back, when it is still pod
 // (its UID); an error otherwise.
 func (a *Agent) samePod(ctx context.Context, pod *corev1.Pod) (*corev1.Pod, error) {
@@ -594,7 +594,7 @@ func (a *Agent) samePod(ctx context.Context, pod *corev1.Pod) (*corev1.Pod, erro
 		return nil, fmt.Errorf("read the pod back: %w", err)
 	}
 	if live.UID != pod.UID {
-		return nil, fmt.Errorf("the pod was replaced under its name (UID %s, now %s): its log is not this run's", pod.UID, live.UID)
+		return nil, errPodReplaced
 	}
 	return live, nil
 }
@@ -635,25 +635,16 @@ func failedRunLog(pod *corev1.Pod, container string) word {
 
 // keepEvidence puts a failed pod's evidence on marked record data d; none
 // leaves what an earlier pod's mark kept.
-func keepEvidence(d map[string]string, evidence redact.Record) {
+func keepEvidence(d map[string]string, evidence report.Safe) {
 	putEvidence(d, groupGPUShareEvidenceKey, evidence)
 }
 
 // putEvidence is the only writer of evidence on a group record: it takes
-// a redact.Record, so what it writes has been redacted. None leaves what
-// the record kept. (redact_guard_test.go fails on any other write.)
-func putEvidence(d map[string]string, key string, evidence redact.Record) {
-	if !evidence.Empty() {
+// a report.Safe (report.JSON of report values), so what it writes is the
+// agent's own. None leaves what the record kept. (sink_guard_test.go
+// fails on any other write.)
+func putEvidence(d map[string]string, key string, evidence report.Safe) {
+	if !evidence.IsZero() {
 		d[key] = evidence.String()
 	}
-}
-
-// recordText is s as a group record keeps a failure's text (its reason, a
-// failure, a stall): its head, redacted (redactHead), to groupReasonMax.
-// An error's text can name a signed URL; a failure, a workload's
-// termination message. Only groupReasonMax and redactHead's margin of it
-// are redacted, so a long text costs no more than a short one.
-// (redact_guard_test.go fails on a record text bounded without it.)
-func recordText(s string) string {
-	return redactHead(s, groupReasonMax)
 }

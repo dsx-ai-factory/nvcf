@@ -36,7 +36,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"reflect"
 	"regexp"
 	"regexp/syntax"
 	"sort"
@@ -45,14 +44,16 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
 
-	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/redact"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
 )
 
-// sigID names a failure signature. Its only values are failureCatalogue's.
-type sigID string
+// sigID names a failure signature: a report.Code, whose only values are
+// failureCatalogue's and pyOther.
+type sigID = report.Code
 
 // sigRule is a catalogue row: a failure, and the lines that show it.
 type sigRule struct {
@@ -64,73 +65,64 @@ type sigRule struct {
 // text. A row's pattern is matched against one line at a time; a line
 // counts once per row.
 var failureCatalogue = []sigRule{
-	{"cuda.oom", `CUDA out of memory|cudaErrorMemoryAllocation|CUDA_ERROR_OUT_OF_MEMORY`},
-	{"cuda.illegal_address", `an illegal memory access was encountered|cudaErrorIllegalAddress|CUDA_ERROR_ILLEGAL_ADDRESS`},
-	{"cuda.ecc_uncorrectable", `uncorrectable ECC error encountered|cudaErrorECCUncorrectable|CUDA_ERROR_ECC_UNCORRECTABLE`},
-	{"cuda.launch_failure", `unspecified launch failure|cudaErrorLaunchFailure|CUDA_ERROR_LAUNCH_FAILED`},
-	{"cuda.no_device", `no CUDA-capable device is detected|cudaErrorNoDevice|CUDA_ERROR_NO_DEVICE`},
-	{"cuda.driver_too_old", `CUDA driver version is insufficient|cudaErrorInsufficientDriver`},
-	{"cuda.not_initialized", `CUDA_ERROR_NOT_INITIALIZED|cudaErrorInitializationError`},
-	{"xid.13", `\bXid \([^)]*\): 13\b`},
-	{"xid.31", `\bXid \([^)]*\): 31\b`},
-	{"xid.43", `\bXid \([^)]*\): 43\b`},
-	{"xid.48", `\bXid \([^)]*\): 48\b`},
-	{"xid.63", `\bXid \([^)]*\): 63\b`},
-	{"xid.64", `\bXid \([^)]*\): 64\b`},
-	{"xid.74", `\bXid \([^)]*\): 74\b`},
-	{"xid.79", `\bXid \([^)]*\): 79\b`},
-	{"xid.94", `\bXid \([^)]*\): 94\b`},
-	{"xid.95", `\bXid \([^)]*\): 95\b`},
-	{"nccl.system_error", `ncclSystemError|NCCL error[^\n]*unhandled system error`},
-	{"nccl.internal_error", `ncclInternalError|NCCL error[^\n]*internal error`},
-	{"nccl.unhandled_cuda_error", `ncclUnhandledCudaError|NCCL error[^\n]*unhandled cuda error`},
-	{"nccl.remote_error", `ncclRemoteError|NCCL error[^\n]*remote process exited`},
-	{"nccl.invalid_usage", `ncclInvalidUsage|NCCL error[^\n]*invalid usage`},
-	{"nccl.watchdog_timeout", `Watchdog caught collective operation timeout`},
-	{"py.RuntimeError", `\bRuntimeError:`},
-	{"py.torch.OutOfMemoryError", `\btorch\.(?:cuda\.)?OutOfMemoryError\b`},
-	{"py.ValueError", `\bValueError:`},
-	{"py.KeyError", `\bKeyError:`},
-	{"py.ImportError", `\bImportError:`},
-	{"py.ModuleNotFoundError", `\bModuleNotFoundError:`},
-	{"py.AssertionError", `\bAssertionError\b`},
-	{"py.OSError", `\bOSError:`},
-	{"py.FileNotFoundError", `\bFileNotFoundError:`},
-	{"py.ConnectionError", `\bConnectionError:`},
-	{"py.TimeoutError", `\bTimeoutError:`},
-	{"py.EngineDeadError", `\bEngineDeadError\b`},
-	{"hf.GatedRepoError", `\bGatedRepoError\b`},
-	{"hf.RepositoryNotFoundError", `\bRepositoryNotFoundError\b`},
-	{"proc.segfault", `Segmentation fault|SIGSEGV`},
-	{"proc.core_dumped", `core dumped`},
-	{"proc.bad_alloc", `std::bad_alloc`},
-	{"proc.terminate_called", `terminate called after throwing`},
-	{"proc.killed", `^Killed\s*$`},
-	{"env.addr_in_use", `Address already in use|EADDRINUSE`},
-	{"env.no_space", `No space left on device|ENOSPC`},
-	{"env.permission_denied", `Permission denied|EACCES`},
-	{"env.conn_refused", `Connection refused|ECONNREFUSED`},
-	{"probe.liveness_failed", `^Liveness probe failed|failed liveness probe, will be restarted`},
-	{"probe.readiness_failed", `^Readiness probe failed`},
-	{"probe.startup_failed", `^Startup probe failed|failed startup probe, will be restarted`},
-	{"probe.errored", `^(?:Liveness|Readiness|Startup) probe errored`},
+	{report.NewCode("cuda.oom"), `CUDA out of memory|cudaErrorMemoryAllocation|CUDA_ERROR_OUT_OF_MEMORY`},
+	{report.NewCode("cuda.illegal_address"), `an illegal memory access was encountered|cudaErrorIllegalAddress|CUDA_ERROR_ILLEGAL_ADDRESS`},
+	{report.NewCode("cuda.ecc_uncorrectable"), `uncorrectable ECC error encountered|cudaErrorECCUncorrectable|CUDA_ERROR_ECC_UNCORRECTABLE`},
+	{report.NewCode("cuda.launch_failure"), `unspecified launch failure|cudaErrorLaunchFailure|CUDA_ERROR_LAUNCH_FAILED`},
+	{report.NewCode("cuda.no_device"), `no CUDA-capable device is detected|cudaErrorNoDevice|CUDA_ERROR_NO_DEVICE`},
+	{report.NewCode("cuda.driver_too_old"), `CUDA driver version is insufficient|cudaErrorInsufficientDriver`},
+	{report.NewCode("cuda.not_initialized"), `CUDA_ERROR_NOT_INITIALIZED|cudaErrorInitializationError`},
+	{report.NewCode("xid.13"), `\bXid \([^)]*\): 13\b`},
+	{report.NewCode("xid.31"), `\bXid \([^)]*\): 31\b`},
+	{report.NewCode("xid.43"), `\bXid \([^)]*\): 43\b`},
+	{report.NewCode("xid.48"), `\bXid \([^)]*\): 48\b`},
+	{report.NewCode("xid.63"), `\bXid \([^)]*\): 63\b`},
+	{report.NewCode("xid.64"), `\bXid \([^)]*\): 64\b`},
+	{report.NewCode("xid.74"), `\bXid \([^)]*\): 74\b`},
+	{report.NewCode("xid.79"), `\bXid \([^)]*\): 79\b`},
+	{report.NewCode("xid.94"), `\bXid \([^)]*\): 94\b`},
+	{report.NewCode("xid.95"), `\bXid \([^)]*\): 95\b`},
+	{report.NewCode("nccl.system_error"), `ncclSystemError|NCCL error[^\n]*unhandled system error`},
+	{report.NewCode("nccl.internal_error"), `ncclInternalError|NCCL error[^\n]*internal error`},
+	{report.NewCode("nccl.unhandled_cuda_error"), `ncclUnhandledCudaError|NCCL error[^\n]*unhandled cuda error`},
+	{report.NewCode("nccl.remote_error"), `ncclRemoteError|NCCL error[^\n]*remote process exited`},
+	{report.NewCode("nccl.invalid_usage"), `ncclInvalidUsage|NCCL error[^\n]*invalid usage`},
+	{report.NewCode("nccl.watchdog_timeout"), `Watchdog caught collective operation timeout`},
+	{report.NewCode("py.RuntimeError"), `\bRuntimeError:`},
+	{report.NewCode("py.torch.OutOfMemoryError"), `\btorch\.(?:cuda\.)?OutOfMemoryError\b`},
+	{report.NewCode("py.ValueError"), `\bValueError:`},
+	{report.NewCode("py.KeyError"), `\bKeyError:`},
+	{report.NewCode("py.ImportError"), `\bImportError:`},
+	{report.NewCode("py.ModuleNotFoundError"), `\bModuleNotFoundError:`},
+	{report.NewCode("py.AssertionError"), `\bAssertionError\b`},
+	{report.NewCode("py.OSError"), `\bOSError:`},
+	{report.NewCode("py.FileNotFoundError"), `\bFileNotFoundError:`},
+	{report.NewCode("py.ConnectionError"), `\bConnectionError:`},
+	{report.NewCode("py.TimeoutError"), `\bTimeoutError:`},
+	{report.NewCode("py.EngineDeadError"), `\bEngineDeadError\b`},
+	{report.NewCode("hf.GatedRepoError"), `\bGatedRepoError\b`},
+	{report.NewCode("hf.RepositoryNotFoundError"), `\bRepositoryNotFoundError\b`},
+	{report.NewCode("proc.segfault"), `Segmentation fault|SIGSEGV`},
+	{report.NewCode("proc.core_dumped"), `core dumped`},
+	{report.NewCode("proc.bad_alloc"), `std::bad_alloc`},
+	{report.NewCode("proc.terminate_called"), `terminate called after throwing`},
+	{report.NewCode("proc.killed"), `^Killed\s*$`},
+	{report.NewCode("env.addr_in_use"), `Address already in use|EADDRINUSE`},
+	{report.NewCode("env.no_space"), `No space left on device|ENOSPC`},
+	{report.NewCode("env.permission_denied"), `Permission denied|EACCES`},
+	{report.NewCode("env.conn_refused"), `Connection refused|ECONNREFUSED`},
+	{report.NewCode("probe.liveness_failed"), `^Liveness probe failed|failed liveness probe, will be restarted`},
+	{report.NewCode("probe.readiness_failed"), `^Readiness probe failed`},
+	{report.NewCode("probe.startup_failed"), `^Startup probe failed|failed startup probe, will be restarted`},
+	{report.NewCode("probe.errored"), `^(?:Liveness|Readiness|Startup) probe errored`},
 }
 
-// derivedTypes are the string types of this file: none holds tenant text.
-// A group record of them is a redact.Record (tenantRecord).
-var derivedTypes = []reflect.Type{
-	reflect.TypeFor[sigID](), reflect.TypeFor[kubeName](), reflect.TypeFor[kubeReason](), reflect.TypeFor[word](),
-	reflect.TypeFor[types.UID](), reflect.TypeFor[ourError](),
-}
-
-// tenantRecord is v, made of derived types, as a group record keeps it.
-// A time.Time encodes as RFC 3339.
-func tenantRecord(v any) (redact.Record, error) {
-	return redact.JSONOf(v, append([]reflect.Type{reflect.TypeFor[time.Time]()}, derivedTypes...)...)
-}
+// tenantRecord is v, made of report values only, as a group record keeps
+// it (report.JSON). A time.Time encodes as RFC 3339.
+func tenantRecord(v any) (report.Safe, error) { return report.JSON(v) }
 
 // pyOther is a Python exception no row names: a traceback's last line.
-const pyOther sigID = "py.other"
+var pyOther = report.NewCode("py.other")
 
 // catalogueRow is a compiled catalogue row. A regexp pass over a line
 // costs about 30 MB/s, a literal search over 1 GB/s: a row's pattern runs
@@ -236,7 +228,7 @@ func countSignatures(line []byte, counts map[sigID]int) {
 		if r := &catalogueRows[i]; r.mayMatch(line) && r.re.Match(line) {
 			counts[r.id]++
 			// A named Python exception: a py. row, or a library's (hf.).
-			py = py || strings.HasPrefix(string(r.id), "py.") || strings.HasPrefix(string(r.id), "hf.")
+			py = py || strings.HasPrefix(r.id.String(), "py.") || strings.HasPrefix(r.id.String(), "hf.")
 		}
 	}
 	if !py && pyExceptionRE.Match(line) {
@@ -268,6 +260,18 @@ func scanText(s string) []signature {
 	return signaturesOf(counts)
 }
 
+// signaturesSafe is sigs as Safe text ("cuda.oom x2, …"), or "none".
+func signaturesSafe(sigs []signature) report.Safe {
+	if len(sigs) == 0 {
+		return report.Msg("none")
+	}
+	parts := make([]report.Safe, len(sigs))
+	for i, s := range sigs {
+		parts[i] = report.Join(s.ID.Safe(), report.Times(s.Count))
+	}
+	return report.List(parts...)
+}
+
 // formatSignatures is sigs as the agent logs them ("cuda.oom x2, …"), or
 // "none".
 func formatSignatures(sigs []signature) string {
@@ -282,65 +286,66 @@ func formatSignatures(sigs []signature) string {
 }
 
 // kubeName is a Kubernetes object or container name: a DNS label or
-// subdomain. kubeNameOf makes one; anything else is notAName.
-type kubeName string
+// subdomain (report.Name); anything else is report.NotAName.
+type kubeName = report.Safe
 
-const notAName kubeName = "(not a name)"
-
-var kubeNameRE = regexp.MustCompile(`^[a-z0-9](?:[-a-z0-9.]{0,251}[a-z0-9])?$`)
-
-func kubeNameOf(s string) kubeName {
-	if kubeNameRE.MatchString(s) {
-		return kubeName(s)
-	}
-	return notAName
-}
+func kubeNameOf(s string) kubeName { return report.Name(s) }
 
 // kubeReason is a Kubernetes reason (an event's, a termination's), a
-// CamelCase word. kubeReasonOf makes one; anything else is otherReason.
-type kubeReason string
+// CamelCase word (report.Reason); anything else is report.OtherReason.
+type kubeReason = report.Safe
 
-const otherReason kubeReason = "Other"
-
-var kubeReasonRE = regexp.MustCompile(`^[A-Z][A-Za-z]{0,63}$`)
-
-func kubeReasonOf(s string) kubeReason {
-	if kubeReasonRE.MatchString(s) {
-		return kubeReason(s)
-	}
-	return otherReason
-}
+func kubeReasonOf(s string) kubeReason { return report.Reason(s) }
 
 // word is one of nvsnap's own constant words: a run, a probe's kind or
 // handler.
-type word string
+type word = report.Safe
 
-const (
-	runPrevious word = "previous"
-	runCurrent  word = "current"
+var (
+	runPrevious = report.Msg("previous")
+	runCurrent  = report.Msg("current")
 )
 
-// ourError is the redacted text of an error nvsnap or the API server
-// made, never tenant text: a log read's, an events read's.
-type ourError struct{ t redact.Text }
+// ourError is what may be said of an error nvsnap or the API server made:
+// a log read's, an events read's (report.SafeOf).
+type ourError = report.Safe
 
-func ourErr(err error) ourError                 { return ourError{redact.Of(err.Error())} }
-func (e ourError) String() string               { return e.t.String() }
-func (e ourError) Empty() bool                  { return e.t.Empty() }
-func (e ourError) MarshalJSON() ([]byte, error) { return e.t.MarshalJSON() }
+func ourErr(err error) ourError { return apiErr(err) }
 
-// UnmarshalJSON reads a record's error back, redacting it again.
-func (e *ourError) UnmarshalJSON(b []byte) error { return e.t.UnmarshalJSON(b) }
+var (
+	codeLogDeadline  = report.NewCode("LOG_READ_DEADLINE")
+	codeAPINotFound  = report.NewCode("API_NOT_FOUND")
+	codeAPIForbidden = report.NewCode("API_FORBIDDEN")
+)
+
+// apiErr is what may be said of err, an error of a read from the API
+// server or of the agent's own: its codes, or what kind of error it is
+// (the API server's text quotes names a tenant chose, so it is read for
+// its kind, never repeated).
+func apiErr(err error) report.Safe {
+	if report.CodeOf(err, report.Code{}) != (report.Code{}) {
+		return report.SafeOf(err, report.Unknown)
+	}
+	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		return report.Join(codeLogDeadline.Safe(), report.Msg("deadline exceeded"))
+	case apierrors.IsNotFound(err) || strings.Contains(err.Error(), "not found"):
+		return report.Join(codeAPINotFound.Safe(), report.Msg("not found"))
+	case apierrors.IsForbidden(err) || strings.Contains(err.Error(), "forbidden"):
+		return report.Join(codeAPIForbidden.Safe(), report.Msg("forbidden"))
+	}
+	return report.Unknown.Safe()
+}
 
 // logPointer is where a human reads a run's log: kubectl logs -n
 // Namespace Pod -c Container [--previous], while the pod is UID.
 type logPointer struct {
-	Namespace    kubeName  `json:"namespace"`
-	Pod          kubeName  `json:"pod"`
-	UID          types.UID `json:"uid"`
-	Container    kubeName  `json:"container"`
-	RestartCount int32     `json:"restartCount"`
-	Run          word      `json:"run"`
+	Namespace    kubeName    `json:"namespace"`
+	Pod          kubeName    `json:"pod"`
+	UID          report.Safe `json:"uid"`
+	Container    kubeName    `json:"container"`
+	RestartCount int32       `json:"restartCount"`
+	Run          word        `json:"run"`
 	// Unverified: the container restarted during the read, so the run read
 	// may be a later one.
 	Unverified bool `json:"unverified,omitempty"`
@@ -362,11 +367,11 @@ type logScan struct {
 // fields is s as the agent logs it.
 func (s logScan) fields() map[string]any {
 	f := map[string]any{
-		"logPod":          string(s.Pointer.Namespace) + "/" + string(s.Pointer.Pod),
-		"logUID":          string(s.Pointer.UID),
-		"logContainer":    string(s.Pointer.Container),
+		"logPod":          s.Pointer.Namespace.String() + "/" + s.Pointer.Pod.String(),
+		"logUID":          s.Pointer.UID.String(),
+		"logContainer":    s.Pointer.Container.String(),
 		"logRestartCount": s.Pointer.RestartCount,
-		"logRun":          string(s.Pointer.Run),
+		"logRun":          s.Pointer.Run.String(),
 		"logLines":        s.Lines,
 		"logSignatures":   formatSignatures(s.Signatures),
 	}
@@ -379,7 +384,7 @@ func (s logScan) fields() map[string]any {
 	if s.Cut {
 		f["logCut"] = "the read stopped at its byte bound, before the log's end"
 	}
-	if !s.Err.Empty() {
+	if !s.Err.IsZero() {
 		f["logError"] = s.Err.String()
 	}
 	return f
@@ -416,7 +421,7 @@ const (
 )
 
 // errScanBusy: every scan slot stayed taken until the scan's deadline.
-var errScanBusy = errors.New("scan skipped: busy")
+var errScanBusy = report.Sentinel(report.NewCode("SCAN_BUSY"), report.Msg("scan skipped: busy"))
 
 // tenantScanState is an agent's tenant log scans: the slots that bound
 // them (tenantLogScans), and the scans kept by run (tenantScanKeep).
@@ -475,7 +480,7 @@ func (t *tenantScanState) get(k scanKey, now time.Time) (logScan, bool) {
 // keep keeps s for k: only a scan that read a log through, and found
 // lines in it (an empty log may be one the kubelet does not have yet).
 func (t *tenantScanState) keep(k scanKey, s logScan, now time.Time) {
-	if !s.Err.Empty() || s.Lines == 0 {
+	if !s.Err.IsZero() || s.Lines == 0 {
 		return
 	}
 	t.init()
@@ -505,7 +510,7 @@ func (t *tenantScanState) keep(k scanKey, s logScan, now time.Time) {
 // failure read it once.
 func (a *Agent) scanTenantLog(ctx context.Context, pod *corev1.Pod, container string, run word) logScan {
 	restarts, _ := containerRestartCount(pod, container)
-	s := logScan{Pointer: logPointer{Namespace: kubeNameOf(pod.Namespace), Pod: kubeNameOf(pod.Name), UID: pod.UID,
+	s := logScan{Pointer: logPointer{Namespace: kubeNameOf(pod.Namespace), Pod: kubeNameOf(pod.Name), UID: report.UID(string(pod.UID)),
 		Container: kubeNameOf(container), RestartCount: restarts, Run: run}}
 	if err := a.tenantScans.acquire(ctx); err != nil {
 		s.Err = ourErr(err)
@@ -593,9 +598,9 @@ func currentRunNamed(pod *corev1.Pod, container string) bool {
 type eventShape struct {
 	At        time.Time  `json:"at"`
 	Reason    kubeReason `json:"reason"`
-	Type      kubeReason `json:"type,omitempty"`
+	Type      kubeReason `json:"type,omitzero"`
 	Count     int32      `json:"count,omitempty"`
-	Container kubeName   `json:"container,omitempty"`
+	Container kubeName   `json:"container,omitzero"`
 	// Signatures are the failures its message shows. The message itself is
 	// never kept: a kubelet template quotes an image or a container name,
 	// and a tenant chooses both.
@@ -608,7 +613,7 @@ var fieldPathRE = regexp.MustCompile(`^spec\.(?:initContainers|containers|epheme
 func eventShapeOf(ev *corev1.Event) eventShape {
 	e := eventShape{At: eventTime(ev).UTC(), Reason: kubeReasonOf(ev.Reason), Type: kubeReasonOf(ev.Type), Count: ev.Count}
 	if ev.Type == "" {
-		e.Type = ""
+		e.Type = report.Safe{}
 	}
 	if m := fieldPathRE.FindStringSubmatch(ev.InvolvedObject.FieldPath); m != nil {
 		e.Container = kubeNameOf(m[1])
@@ -617,14 +622,15 @@ func eventShapeOf(ev *corev1.Event) eventShape {
 	return e
 }
 
-// String is e on one line, for a failure's reason.
-func (e eventShape) String() string {
-	s := string(e.Reason)
-	if len(e.Signatures) > 0 {
-		s += " (" + formatSignatures(e.Signatures) + ")"
+// Safe is e on one line, for a failure's reason.
+func (e eventShape) Safe() report.Safe {
+	if len(e.Signatures) == 0 {
+		return e.Reason
 	}
-	return s
+	return report.Join(e.Reason, report.Msg("("), signaturesSafe(e.Signatures), report.Msg(")"))
 }
+
+func (e eventShape) String() string { return e.Safe().String() }
 
 // probeShape is what nvsnap keeps of a probe: never its path, command or
 // headers, which are the workload's.
@@ -632,22 +638,22 @@ type probeShape struct {
 	Kind             word     `json:"kind"`
 	Handler          word     `json:"handler"`
 	Port             int32    `json:"port,omitempty"`
-	PortName         kubeName `json:"portName,omitempty"`
+	PortName         kubeName `json:"portName,omitzero"`
 	InitialDelayS    int32    `json:"initialDelaySeconds"`
 	PeriodS          int32    `json:"periodSeconds"`
 	TimeoutS         int32    `json:"timeoutSeconds"`
 	FailureThreshold int32    `json:"failureThreshold"`
 }
 
-const (
-	probeLiveness  word = "liveness"
-	probeReadiness word = "readiness"
-	probeStartup   word = "startup"
+var (
+	probeLiveness  = report.Msg("liveness")
+	probeReadiness = report.Msg("readiness")
+	probeStartup   = report.Msg("startup")
 )
 
 // probeShapeOf is p's shape; kind is liveness, readiness or startup.
 func probeShapeOf(kind word, p *corev1.Probe) probeShape {
-	s := probeShape{Kind: kind, Handler: "unknown", InitialDelayS: p.InitialDelaySeconds, PeriodS: p.PeriodSeconds,
+	s := probeShape{Kind: kind, Handler: report.Msg("unknown"), InitialDelayS: p.InitialDelaySeconds, PeriodS: p.PeriodSeconds,
 		TimeoutS: p.TimeoutSeconds, FailureThreshold: p.FailureThreshold}
 	port := func(p intstr.IntOrString) {
 		if p.Type == intstr.String {
@@ -658,27 +664,27 @@ func probeShapeOf(kind word, p *corev1.Probe) probeShape {
 	}
 	switch {
 	case p.HTTPGet != nil:
-		s.Handler = "http"
+		s.Handler = report.Msg("http")
 		port(p.HTTPGet.Port)
 	case p.TCPSocket != nil:
-		s.Handler = "tcp"
+		s.Handler = report.Msg("tcp")
 		port(p.TCPSocket.Port)
 	case p.GRPC != nil:
-		s.Handler, s.Port = "grpc", p.GRPC.Port
+		s.Handler, s.Port = report.Msg("grpc"), p.GRPC.Port
 	case p.Exec != nil:
-		s.Handler = "exec"
+		s.Handler = report.Msg("exec")
 	}
 	return s
 }
 
 // String is s on one line.
 func (s probeShape) String() string {
-	h := string(s.Handler)
+	h := s.Handler.String()
 	switch {
 	case s.Port > 0:
 		h += fmt.Sprintf(" :%d", s.Port)
-	case s.PortName != "":
-		h += " :" + string(s.PortName)
+	case !s.PortName.IsZero():
+		h += " :" + s.PortName.String()
 	}
 	return fmt.Sprintf("%s %s initialDelay=%ds period=%ds timeout=%ds failureThreshold=%d",
 		s.Kind, h, s.InitialDelayS, s.PeriodS, s.TimeoutS, s.FailureThreshold)

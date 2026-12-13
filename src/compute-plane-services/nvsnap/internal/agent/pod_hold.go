@@ -33,6 +33,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
 	"github.com/sirupsen/logrus"
 )
 
@@ -268,7 +269,7 @@ func (a *Agent) heldTargetSince(key string) (clocks, bool) {
 var holdRegistered func(key string)
 
 // errHoldReleased refuses a hold whose capture already released it.
-var errHoldReleased = errors.New("pod hold: the capture already released this hold")
+var errHoldReleased = report.Sentinel(report.NewCode("HOLD_RELEASED"), report.Msg("pod hold: the capture already released this hold"))
 
 // releaseHold thaws every container a hold froze. A key without a hold is
 // remembered as released, so a hold arriving after it does not freeze.

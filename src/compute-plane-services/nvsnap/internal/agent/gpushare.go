@@ -31,7 +31,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -39,13 +38,13 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"sync"
 	"syscall"
 	"time"
 
 	"github.com/sirupsen/logrus"
 
-	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/redact"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/toollog"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 )
 
@@ -244,214 +243,7 @@ func gpushareToolEnv(ctx context.Context, hostPID int, env []string, timeout tim
 	cmd := exec.CommandContext(cctx, "nsenter", nsArgs...) //nolint:gosec // fixed binary; args are descriptors and tool verbs built here
 	cmd.ExtraFiles = files
 	cmd.Env = append([]string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "HOME=/root"}, env...)
-	return runTool(cmd, args)
-}
-
-// gpushareNoProgress is how long a run of nvsnap-gpu-suspend may print
-// nothing before it is taken as stalled and stopped. The tool prints a line
-// per pid as each step ends; the longest legitimate silence is one pid's
-// release or load of its share of the store (seconds here, minutes for a
-// large model from a cold store). A resume that waited on a process whose
-// CUDA restore had been skipped printed nothing for 51 minutes, with the
-// workload frozen, until the pod was deleted. A variable for tests.
-var gpushareNoProgress = 10 * time.Minute
-
-// runTool runs cmd, the tool with args (its context carries the run's
-// deadline): a run that prints nothing on stdout or stderr for
-// gpushareNoProgress is stopped as stalled, its whole process group killed,
-// and fails with that cause.
-func runTool(cmd *exec.Cmd, args []string) (string, error) {
-	// nsenter -p forks the tool: a deadline or a cancel must stop the tool
-	// itself, not leave it running unseen behind a killed nsenter.
-	killGroupOnCancel(cmd)
-	// Stdout only is returned (the GPU map is read from it); stderr joins
-	// it in the error so a failure carries the tool's own explanation.
-	// Both are bounded where they are collected: what an error quotes is
-	// their end (boundOutput), and a stdout past toolOutputMax is no GPU
-	// map.
-	out, errOut := &tailWriter{max: toolOutputMax}, &tailWriter{max: toolOutputMax}
-	p := &progress{last: time.Now()}
-	cmd.Stdout, cmd.Stderr = &progressWriter{out, p}, &progressWriter{errOut, p}
-	if err := cmd.Start(); err != nil {
-		return "", &toolError{args: args, err: err}
-	}
-	stalled := make(chan struct{})
-	done := make(chan error, 1)
-	go func() { done <- cmd.Wait() }()
-	tick := time.NewTicker(min(gpushareNoProgress/10, 10*time.Second))
-	defer tick.Stop()
-	for {
-		select {
-		case err := <-done:
-			// A run that exited on its own in the instant the limit fired
-			// keeps its success; only a failure is the stall's.
-			if err != nil {
-				select {
-				case <-stalled:
-					err = fmt.Errorf("printed nothing for %s: stalled, stopped: %w", gpushareNoProgress, err)
-				default:
-				}
-			}
-			if err == nil && out.dropped() {
-				err = fmt.Errorf("%w (%d bytes)", errToolStdoutCut, toolOutputMax)
-			}
-			if err != nil {
-				return out.String(), &toolError{args: args, err: err, out: boundOutput(out.String() + errOut.String())}
-			}
-			return out.String(), nil
-		case <-tick.C:
-			if p.since() >= gpushareNoProgress {
-				select {
-				case <-stalled:
-				default:
-					close(stalled)
-					_ = cmd.Cancel()
-				}
-			}
-		}
-	}
-}
-
-// progress is when a tool run last printed.
-type progress struct {
-	mu   sync.Mutex
-	last time.Time
-}
-
-func (p *progress) since() time.Duration {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return time.Since(p.last)
-}
-
-// progressWriter records a write to w as progress.
-type progressWriter struct {
-	w io.Writer
-	p *progress
-}
-
-func (pw *progressWriter) Write(b []byte) (int, error) {
-	pw.p.mu.Lock()
-	pw.p.last = time.Now()
-	n, err := pw.w.Write(b)
-	pw.p.mu.Unlock()
-	return n, err
-}
-
-// toolError is a failed run of nvsnap-gpu-suspend. Its message leads with
-// what failed, every distinct failure line with how often it was printed,
-// so the cause survives the cuts a group record makes (memberFailure keeps
-// a member's first third and its end); then the command and the output's
-// last lines. out, the whole output, is kept with a failed capture's logs
-// (writeToolOutput).
-type toolError struct {
-	args []string
-	err  error
-	out  string
-}
-
-func (e *toolError) Error() string {
-	head := gpushareToolName + " " + toolVerb(e.args) + ": " + e.err.Error()
-	if f := toolFailures(e.out); f != "" {
-		head += ": " + f
-	}
-	return fmt.Sprintf("%s (command: %s %s; output: %s)", head, gpushareToolName, strings.Join(e.args, " "), lastLines(e.out, 8))
-}
-
-func (e *toolError) Unwrap() error { return e.err }
-
-// errToolStdoutCut is a run that exited 0 with a stdout longer than
-// toolOutputMax: what it returns is only stdout's end. A caller that reads
-// no result from stdout (a suspend) still has a run that finished.
-var errToolStdoutCut = errors.New("stdout is longer than its bound")
-
-// toolOutputMax bounds the output a toolError keeps.
-const toolOutputMax = 4 << 20
-
-// boundOutput keeps the end of s when it is longer than toolOutputMax,
-// from a line's start (fromLineStart), so that what reads it (lastLines,
-// toolFailures) redacts whole lines. The cut is marked on a line of its
-// own: in front of a line, it would hide that line from the redactor.
-func boundOutput(s string) string {
-	if len(s) <= toolOutputMax {
-		return s
-	}
-	return "…\n" + fromLineStart(s[len(s)-toolOutputMax-1:])
-}
-
-// toolVerb is the tool's command among args: the first that is not a flag
-// or a flag's value.
-func toolVerb(args []string) string {
-	for i := 0; i < len(args); i++ {
-		a := args[i]
-		if strings.HasPrefix(a, "--") {
-			if !strings.Contains(a, "=") && !toolBoolFlags[a] {
-				i++ // its value
-			}
-			continue
-		}
-		return a
-	}
-	return ""
-}
-
-// toolBoolFlags are the tool's flags that take no value.
-var toolBoolFlags = map[string]bool{"--hold-gate": true}
-
-// toolFailureLine is a line of the tool's output that reports a failure:
-// a process's error reply ("pid=1152 quiesce: err busy (…)") or the tool's
-// own account of one.
-var toolFailureLine = regexp.MustCompile(`^pid=\d+ [^:]+: err |failed|cannot |rolling back`)
-
-// bareBase64 is a line of base64 alone, long enough to be a key's.
-var bareBase64 = regexp.MustCompile(`^[A-Za-z0-9+/]{16,}={0,2}$`)
-
-// toolFailureLineMax bounds each failure line toolFailures reports.
-const toolFailureLineMax = 1 << 10
-
-// toolFailureMax bounds the distinct failure lines toolFailures reports.
-const toolFailureMax = 8
-
-// toolFailures is every distinct failure line of out, in the order first
-// printed, each with how many times it was (a quiesce retried every 250 ms
-// prints the same busy reply hundreds of times); "" when there is none.
-//
-// Only the lines reported are redacted (internal/redact), each on its own:
-// out can be megabytes. A line of base64 alone is not reported: it is a
-// private key's body line as likely as anything, and says nothing.
-func toolFailures(out string) string {
-	var order []string
-	count := map[string]int{}
-	for _, l := range strings.Split(out, "\n") {
-		l = strings.TrimSpace(l)
-		if l == "" || !toolFailureLine.MatchString(l) || bareBase64.MatchString(l) {
-			continue
-		}
-		if count[l] == 0 {
-			order = append(order, l)
-		}
-		count[l]++
-	}
-	more := 0
-	if len(order) > toolFailureMax {
-		more = len(order) - toolFailureMax
-		order = order[:toolFailureMax]
-	}
-	parts := make([]string, 0, len(order)+1)
-	for _, l := range order {
-		n := count[l]
-		// Its head only (redactHead): a line can be megabytes, too much to
-		// redact whole.
-		l = redactHead(l, toolFailureLineMax)
-		if n > 1 {
-			l += fmt.Sprintf(" (%d times)", n)
-		}
-		parts = append(parts, l)
-	}
-	if more > 0 {
-		parts = append(parts, fmt.Sprintf("%d more", more))
-	}
-	return strings.Join(parts, " | ")
+	return runTool(ctx, cmd, args)
 }
 
 // killGroupOnCancel makes the cancel of cmd's context (a deadline, a
@@ -495,14 +287,14 @@ func gpushareSuspend(ctx context.Context, hostPID int, pids []int, fabricDir str
 	// client went away, the group's driver timed out): killed half-way, it
 	// would leave the source in a state nothing records. nsenter forks the
 	// tool, so a cancel would kill only nsenter and lose the tool's result.
-	out, err := gpushareToolRun(context.WithoutCancel(ctx), hostPID, nil, 30*time.Minute, args...)
+	_, err = gpushareToolRun(context.WithoutCancel(ctx), hostPID, nil, 30*time.Minute, args...)
 	// A suspend that exited 0 finished, however much it printed: only the
 	// log line below reads its stdout.
 	if err != nil && !errors.Is(err, errToolStdoutCut) {
 		return "", false, suspendFailure(err)
 	}
 	log.WithFields(logrus.Fields{"pids": pids, "duration": time.Since(t0).Round(time.Millisecond).String()}).
-		Info("gpushare: suspended " + lastLines(out, 1))
+		Info("gpushare: suspended")
 	// A stop reads no result from stdout either: one that exited 0
 	// finished, however much it printed.
 	if _, err := gpushareToolRun(ctx, hostPID, nil, 2*time.Minute, append([]string{"stop"}, intsToStrings(pids)...)...); err != nil && !errors.Is(err, errToolStdoutCut) {
@@ -521,9 +313,8 @@ const suspendRollbackFailed = "suspend failed and so did the rollback"
 // exit (it timed out and was killed) left it in a state nobody knows. A
 // tool that never started changed nothing.
 //
-// The tool's word is read from its output as it printed it (toolError's
-// out), not from the error's text: that is redacted and cut to a few
-// lines, either of which can take the marker with it.
+// The tool's word is read from its output by the catalogue (toolError's
+// codes), never from an error's text.
 func suspendFailure(err error) error {
 	var ee *exec.ExitError
 	switch {
@@ -539,14 +330,9 @@ func suspendFailure(err error) error {
 }
 
 // rollbackFailed is whether a failed suspend's output says its rollback
-// failed: in the tool's output as it printed it, or in err's text when err
-// carries no output.
+// failed (the catalogue's GPUSHARE_ROLLBACK_FAILED).
 func rollbackFailed(err error) bool {
-	var te *toolError
-	if errors.As(err, &te) && strings.Contains(te.out, suspendRollbackFailed) {
-		return true
-	}
-	return strings.Contains(err.Error(), suspendRollbackFailed)
+	return errorHasToolCode(err, codeRollbackFailed)
 }
 
 // gpushareResume restores the driver state of pids, loads their saved GPU
@@ -590,14 +376,15 @@ func gpushareResumeWithGPUsOf(ctx context.Context, hostPID, gpusPID int, pids []
 		return 0, err
 	}
 	log.WithFields(logrus.Fields{"pids": pids, "duration": time.Since(t0).Round(time.Millisecond).String()}).
-		Info("gpushare: resumed " + lastLines(out, 1))
-	if err := resumeOutputErr(out); err != nil {
+		Info("gpushare: resumed")
+	if err := resumeOutputErr(ctx, out); err != nil {
 		return 0, err
 	}
-	// Each pid's remap reply: what it remapped, and where the time went
-	// (host register, imports, map, multicast).
-	for _, l := range remapReplies(out) {
-		log.Info("gpushare: " + l)
+	// Each pid's remap reply: what it remapped, and in how long (the
+	// tool log of a failure has the rest).
+	for _, r := range remapReplies(out) {
+		log.WithFields(logrus.Fields{"pid": r.pid, "mappings": r.mappings, "hostBuffers": r.hostBuffers, "seconds": r.seconds}).
+			Info("gpushare: remapped")
 	}
 	if clockAt <= 0 {
 		return 0, nil
@@ -605,30 +392,34 @@ func gpushareResumeWithGPUsOf(ctx context.Context, hostPID, gpusPID int, pids []
 	// Each pid's distance from the dumped clock when it was thawed:
 	// "behind" means it waited for it, "past" that the restore overran its
 	// clock budget (restore_clock_gpu.go).
-	for _, l := range strings.Split(out, "\n") {
-		if clockLine.MatchString(l) {
-			log.Info("gpushare: " + strings.TrimSpace(l))
-		}
+	for _, m := range clockLine.FindAllStringSubmatch(out, -1) {
+		log.WithFields(logrus.Fields{"pid": m[1], "seconds": m[2], "clock": m[3]}).Info("gpushare: thawed against the dumped clock")
 	}
 	return clockWaited(out), nil
 }
 
-// remapLine is the tool's report of one pid's reply to remap.
-var remapLine = regexp.MustCompile(`^pid=\d+ remap `)
+// remapLine is the tool's report of one pid's reply to remap: its
+// numbers are what the agent logs of it.
+var remapLine = regexp.MustCompile(`^pid=(\d+) remap \S+ ok remapped (\d+) mapping\(s\)(?:, (\d+) host buffer\(s\))?(?: in ([0-9.]+)s)?`)
 
-// remapReplies returns the remap reply lines of a resume's output, whole.
-func remapReplies(out string) []string {
-	var lines []string
+// remapReply is the numbers of a remap reply.
+type remapReply struct {
+	pid, mappings, hostBuffers, seconds string
+}
+
+// remapReplies returns the numbers of a resume's remap replies.
+func remapReplies(out string) []remapReply {
+	var r []remapReply
 	for _, l := range strings.Split(out, "\n") {
-		if l = strings.TrimSpace(l); remapLine.MatchString(l) {
-			lines = append(lines, l)
+		if m := remapLine.FindStringSubmatch(strings.TrimSpace(l)); m != nil {
+			r = append(r, remapReply{pid: m[1], mappings: m[2], hostBuffers: m[3], seconds: m[4]})
 		}
 	}
-	return lines
+	return r
 }
 
 // clockLine is the tool's report of a pid's clock at its thaw.
-var clockLine = regexp.MustCompile(`pid=\d+ clock ([0-9.]+)s (behind|past) the dump`)
+var clockLine = regexp.MustCompile(`pid=(\d+) clock ([0-9.]+)s (behind|past) the dump`)
 
 // clockWaited is how long a resume waited for the dumped clock: the
 // largest "behind" of its pids (they wait one after another, so the first
@@ -636,10 +427,10 @@ var clockLine = regexp.MustCompile(`pid=\d+ clock ([0-9.]+)s (behind|past) the d
 func clockWaited(out string) time.Duration {
 	var w time.Duration
 	for _, m := range clockLine.FindAllStringSubmatch(out, -1) {
-		if m[2] != "behind" {
+		if m[3] != "behind" {
 			continue
 		}
-		if s, err := strconv.ParseFloat(m[1], 64); err == nil && time.Duration(s*float64(time.Second)) > w {
+		if s, err := strconv.ParseFloat(m[2], 64); err == nil && time.Duration(s*float64(time.Second)) > w {
 			w = time.Duration(s * float64(time.Second))
 		}
 	}
@@ -687,13 +478,12 @@ const openUnsyncedText = "GPU launches let through before every node resumed"
 // before every node had resumed. The workload runs, its gates open: a
 // stalled resume (it may hang on memory another node had not bound yet),
 // not a source left suspended.
-func resumeOutputErr(out string) error {
-	for _, l := range strings.Split(out, "\n") {
-		if l = strings.TrimSpace(l); strings.Contains(l, openUnsyncedText) {
-			return fmt.Errorf("%w: %s", errResumeStalled, l)
-		}
+func resumeOutputErr(ctx context.Context, out string) error {
+	if !strings.Contains(out, openUnsyncedText) {
+		return nil
 	}
-	return nil
+	ref := toollog.WriteBytes(ctx, "resume", []byte(out))
+	return report.New(codeOpenUnsynced).WithRefs(ref).Wrap(errResumeStalled)
 }
 
 // gpushareResumeArgs builds the resume command line. syncOpen goes with
@@ -734,12 +524,12 @@ func gpushareHoldGateSupported(toolText string) bool {
 // a capture made before the hold opened at resume, which open accepts.
 func gpushareOpen(ctx context.Context, hostPID int, pids []int, log *logrus.Entry) error {
 	t0 := time.Now()
-	out, err := gpushareTool(ctx, hostPID, 2*time.Minute, append([]string{"open"}, intsToStrings(pids)...)...)
+	_, err := gpushareTool(ctx, hostPID, 2*time.Minute, append([]string{"open"}, intsToStrings(pids)...)...)
 	if err != nil {
 		return err
 	}
 	log.WithFields(logrus.Fields{"pids": pids, "duration": time.Since(t0).Round(time.Millisecond).String()}).
-		Info("gpushare: opened " + lastLines(out, 1))
+		Info("gpushare: opened")
 	return nil
 }
 
@@ -753,7 +543,8 @@ func openHeldGPUOnUnlock(session, verdict string, err error, open func() error) 
 		return err
 	}
 	if verdict != fabricVerdictUnlock {
-		return fmt.Errorf("criu-v2: group restore %s aborted: another pod of the instance failed to restore; this pod stays locked, its GPU launches held, until it is deleted", session)
+		return report.New(codeGroupAborted, report.Msg("criu-v2: group restore"), report.Name(session),
+			report.Msg("aborted: another pod of the instance failed to restore; this pod stays locked, its GPU launches held, until it is deleted"))
 	}
 	if err := open(); err != nil {
 		return fmt.Errorf("gpushare open: %w", err)
@@ -769,191 +560,9 @@ func intsToStrings(v []int) []string {
 	return out
 }
 
-// lastLines is s's last n lines, redacted (redactLines), joined by " | ".
-func lastLines(s string, n int) string {
-	lines := strings.Split(strings.TrimRight(s, "\n"), "\n")
-	if len(lines) > n {
-		lines = lines[len(lines)-n:]
-	}
-	return strings.Join(redactLines(lines), " | ")
-}
-
-// redactLines is lines redacted (internal/redact) together, as the text
-// they were, before anything joins them on one line: joined, a secret
-// recognized one line at a time (a private key's body) no longer is. Only
-// the lines kept are redacted: the text they are kept from can be
-// megabytes, too much to redact whole.
-func redactLines(lines []string) []string {
-	return strings.Split(redact.String(strings.Join(lines, "\n")), "\n")
-}
-
-// redactHeadMargin is how far past its cut redactHead redacts: a secret
-// the cut splits is redacted whole when it ends within it.
-const redactHeadMargin = 4 << 10
-
-// redactHead is s's first n bytes, redacted. It redacts s up to
-// redactHeadMargin past the cut before it cuts, so that the cut cannot
-// split a secret past recognition (a shaped token cut below its pattern's
-// length, a quoted value cut before its close); only that window is
-// redacted, s can be megabytes. A quoted value still open at the window's
-// end is redacted to it (internal/redact). A word the cut at n splits is
-// dropped whole (headWordCut): a token longer than the window (a JWT past
-// redactHeadMargin, cut before its last segment) is no shape the
-// redactor knows, so what the cut leaves of it is not kept either.
-func redactHead(s string, n int) string {
-	if len(s) > n+redactHeadMargin {
-		s = s[:n+redactHeadMargin]
-	}
-	r := redact.String(s)
-	if len(r) <= n {
-		return r
-	}
-	return headWordCut(r, n)
-}
-
-// headWordSeps end a word for headWordCut: a space, a quote, a bracket
-// or what separates a key from its value or one field from the next.
-const headWordSeps = " \t\r\n\v\f\"'`,;&=:()[]{}<>|"
-
-// headWordCut is r cut to at most n bytes (r is longer): r[:n] when the
-// cut splits no word (r[n] or r[n-1] separates words). A word it splits
-// that could be a credential (any but letters of one case: digits, mixed
-// case, symbols, a path or a token) is dropped whole and Mark put in its
-// place, as much of it as fits, so no prefix of a token the redactor did
-// not know whole is kept; a plain word is cut at n. It is empty only for
-// an empty r[:n].
-func headWordCut(r string, n int) string {
-	if strings.IndexByte(headWordSeps, r[n]) >= 0 || strings.IndexByte(headWordSeps, r[n-1]) >= 0 {
-		return r[:n]
-	}
-	k := strings.LastIndexAny(r[:n], headWordSeps) + 1
-	if plainWord(r[k:n]) {
-		return r[:n]
-	}
-	if k+len(redact.Mark) <= n {
-		return r[:k] + redact.Mark
-	}
-	if k > 0 {
-		return r[:k]
-	}
-	return redact.Mark[:n]
-}
-
-// plainWord is whether w is letters of one case only: prose, no
-// credential's shape.
-func plainWord(w string) bool {
-	lower, upper := false, false
-	for i := 0; i < len(w); i++ {
-		switch c := w[i]; {
-		case c >= 'a' && c <= 'z':
-			lower = true
-		case c >= 'A' && c <= 'Z':
-			upper = true
-		default:
-			return false
-		}
-	}
-	return !(lower && upper)
-}
-
-// quotedOutputMax bounds a failed tool's output (tar's stderr, CRIU's)
-// that an error quotes: the error goes on to a record, the log, an event
-// and a peer's error reply, each redacted, and the redactor's time grows
-// with its text (seconds a MiB). The output is collected only to
-// quotedOutputMax + redactHeadMargin (headWriter), so that redactHead can
-// redact past its cut, and quoted as redactHead(out, quotedOutputMax).
-const quotedOutputMax = 16 << 10
-
-// headWriter keeps the first max bytes written to it and drops the rest,
-// reporting every write whole: a tool that writes megabytes of output is
-// neither held in memory nor slowed.
-type headWriter struct {
-	b   []byte
-	max int
-}
-
-// toolOutput is a headWriter for a tool's output that an error quotes.
-func toolOutput() *headWriter { return &headWriter{max: quotedOutputMax + redactHeadMargin} }
-
-func (w *headWriter) Write(p []byte) (int, error) {
-	if keep := min(len(p), w.max-len(w.b)); keep > 0 {
-		w.b = append(w.b, p[:keep]...)
-	}
-	return len(p), nil
-}
-
-// tailWriter keeps the last max bytes written to it (a tool's stdout or
-// stderr, whose end says how it failed); cut is whether it dropped any.
-// It holds at most 2*max: the kept bytes are moved down only when that
-// fills, so writing n bytes costs O(n).
-type tailWriter struct {
-	b   []byte
-	max int
-	cut bool
-}
-
-func (w *tailWriter) Write(p []byte) (int, error) {
-	n := len(p)
-	if len(p) > w.max {
-		p, w.cut = p[len(p)-w.max:], true
-	}
-	if len(w.b)+len(p) > 2*w.max {
-		keep := w.max - len(p)
-		w.b, w.cut = append(w.b[:0], w.b[len(w.b)-keep:]...), true
-	}
-	w.b = append(w.b, p...)
-	return n, nil
-}
-
-// dropped is whether more than max bytes were written.
-func (w *tailWriter) dropped() bool { return w.cut || len(w.b) > w.max }
-
-// String is the last max bytes written, from a line's start when bytes
-// were dropped (fromLineStart: what reads it redacts whole lines).
-func (w *tailWriter) String() string {
-	b := w.b[max(0, len(w.b)-w.max):]
-	if w.dropped() {
-		return "…\n" + string(fromLineStart(b))
-	}
-	return string(b)
-}
-
-// quote is what an error quotes of the output: its head, redacted.
-func (w *headWriter) quote() string { return quoteOutput(w.b) }
-
-// quoteOutput is what an error or a log quotes of a tool's output or a
-// peer's error body b (bounded where it was collected, toolOutput,
-// peerBodyLimit): its head, redacted. A decision read from the quote
-// survives it: when b says its source must be replaced
-// (sourceMustBeReplacedText), the signals (replacementSignals) lead the
-// quote. In front of it, neither the cut nor a later sink's redaction
-// can take them: what b left open before them (a quoted value, a key)
-// would take them as its value.
-func quoteOutput(b []byte) string {
-	s := strings.TrimSpace(string(b))
-	q := redactHead(s, quotedOutputMax)
-	if sourceMustBeReplacedText(s) {
-		q = strings.Join(replacementSignals(s), "; ") + ": " + q
-	}
-	return q
-}
-
-// runBounded runs cmd with its output (stdout and stderr, as
-// CombinedOutput) collected through toolOutput: bounded, for an error to
-// quote (headWriter.quote). guard_tool_output_test.go fails on a
-// CombinedOutput in this package.
-func runBounded(cmd *exec.Cmd) (*headWriter, error) {
-	out := toolOutput()
-	cmd.Stdout, cmd.Stderr = out, out
-	return out, cmd.Run()
-}
-
 // fromLineStart is b from the first line that starts in it, "" when none
-// does. b is a log's end as cut from it, with the byte before the cut
-// (b[0]): a line starts in b only after a newline. What comes before one
-// is the end of a line whose start (a secret's key) the cut left behind,
-// which nothing could redact, so it is dropped, a window inside one line
-// whole.
+// does. b is a file's end as cut from it, with the byte before the cut
+// (b[0]): a line starts in b only after a newline.
 func fromLineStart[T ~string | ~[]byte](b T) T {
 	for i := 0; i < len(b); i++ {
 		if b[i] == '\n' {

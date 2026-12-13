@@ -53,6 +53,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
 	"github.com/sirupsen/logrus"
 
 	corev1 "k8s.io/api/core/v1"
@@ -214,7 +215,7 @@ var railsPodUnschedulableGrace = 15 * time.Second
 // errRailsUnavailable marks a rails fetch that did not run: the tier is
 // off, no source is reachable, or the pods could not start. EnsureLocal
 // falls through on any error; this one is logged at Info.
-var errRailsUnavailable = errors.New("rails tier unavailable")
+var errRailsUnavailable = report.Sentinel(report.NewCode("RAILS_UNAVAILABLE"), report.Msg("rails tier unavailable"))
 
 // errRailsSmall marks a checkpoint under the rails minimum: EnsureLocal
 // asks the HTTP peers for it first.

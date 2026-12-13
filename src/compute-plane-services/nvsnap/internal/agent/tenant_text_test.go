@@ -13,13 +13,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/types"
 )
 
 // catalogueSamples is a line each catalogue row must recognize.
-var catalogueSamples = map[sigID]string{
+var catalogueSamples = map[string]string{
 	"cuda.oom":                   "torch.OutOfMemoryError: CUDA out of memory. Tried to allocate 2.00 GiB",
 	"cuda.illegal_address":       "RuntimeError: CUDA error: an illegal memory access was encountered",
 	"cuda.ecc_uncorrectable":     "CUDA error: uncorrectable ECC error encountered",
@@ -75,7 +75,7 @@ var catalogueSamples = map[sigID]string{
 // Every catalogue row recognizes its sample, and every row has one.
 func TestFailureCatalogue_EachRowRecognizesItsSample(t *testing.T) {
 	for _, r := range failureCatalogue {
-		sample, ok := catalogueSamples[r.id]
+		sample, ok := catalogueSamples[r.id.String()]
 		if !ok {
 			t.Errorf("row %s has no sample", r.id)
 			continue
@@ -96,22 +96,22 @@ func TestFailureCatalogue_EachRowRecognizesItsSample(t *testing.T) {
 	if got := scanText("Exception: operation failed"); len(got) != 1 || got[0] != (signature{pyOther, 1}) {
 		t.Errorf("bare Exception: %v", got)
 	}
-	for _, id := range []sigID{"hf.GatedRepoError", "hf.RepositoryNotFoundError"} {
-		if got := scanText(catalogueSamples[id]); len(got) != 1 || got[0] != (signature{id, 1}) {
+	for _, id := range []sigID{sig("hf.GatedRepoError"), sig("hf.RepositoryNotFoundError")} {
+		if got := scanText(catalogueSamples[id.String()]); len(got) != 1 || got[0] != (signature{id, 1}) {
 			t.Errorf("%s: %v, want it alone", id, got)
 		}
 	}
 	// The kubelet's Killing message for a probe names the probe's kind.
 	for msg, id := range map[string]sigID{
-		"Container engine failed liveness probe, will be restarted": "probe.liveness_failed",
-		"Container engine failed startup probe, will be restarted":  "probe.startup_failed",
+		"Container engine failed liveness probe, will be restarted": sig("probe.liveness_failed"),
+		"Container engine failed startup probe, will be restarted":  sig("probe.startup_failed"),
 	} {
 		if got := scanText(msg); len(got) != 1 || got[0] != (signature{id, 1}) {
 			t.Errorf("%q: %v, want %s", msg, got, id)
 		}
 	}
 	// Counts are of lines.
-	if got := scanText(strings.Repeat(catalogueSamples["cuda.oom"]+"\n", 3)); len(got) == 0 || got[0] != (signature{"cuda.oom", 3}) {
+	if got := scanText(strings.Repeat(catalogueSamples["cuda.oom"]+"\n", 3)); len(got) == 0 || got[0] != (signature{sig("cuda.oom"), 3}) {
 		t.Errorf("counts %v", got)
 	}
 }
@@ -172,7 +172,7 @@ func TestEventShape_KeepsNoMessage(t *testing.T) {
 					t.Errorf("%s %q: the event's shape keeps its message: %s", reason, msg, out)
 				}
 			}
-			if shape.Reason != kubeReason(reason) || shape.Count != 2 || shape.Container != "engine" {
+			if shape.Reason != report.Reason(reason) || shape.Count != 2 || shape.Container != report.Name("engine") {
 				t.Errorf("%s: shape %+v", reason, shape)
 			}
 		}
@@ -194,8 +194,8 @@ func TestScanTenantLog_LongLinesAndPointer(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := a.scanTenantLog(context.Background(), pod, "engine", runPrevious)
-	want := logPointer{Namespace: "fn", Pod: "engine-0", UID: "uid-0", Container: "engine", RestartCount: 2, Run: runPrevious}
-	if s.Pointer != want || s.Lines != 3 || s.LongLines != 1 || !s.Err.Empty() || len(s.Signatures) == 0 || s.Signatures[0].ID != "cuda.oom" {
+	want := logPointer{Namespace: report.Name("fn"), Pod: report.Name("engine-0"), UID: report.UID("uid-0"), Container: report.Name("engine"), RestartCount: 2, Run: runPrevious}
+	if s.Pointer != want || s.Lines != 3 || s.LongLines != 1 || !s.Err.IsZero() || len(s.Signatures) == 0 || s.Signatures[0].ID != sig("cuda.oom") {
 		t.Errorf("scan %+v", s)
 	}
 	b, _ := json.Marshal(s)
@@ -225,7 +225,7 @@ func TestFailureCatalogue_KeysPrefilterEveryRow(t *testing.T) {
 			t.Errorf("%s: no keys; every line runs its pattern", r.id)
 			continue
 		}
-		if sample := catalogueSamples[r.id]; sample != "" && !r.mayMatch([]byte(sample)) {
+		if sample := catalogueSamples[r.id.String()]; sample != "" && !r.mayMatch([]byte(sample)) {
 			t.Errorf("%s: its keys %q miss its sample %q", r.id, r.keys, sample)
 		}
 		for _, m := range r.re.FindAll(joined, -1) {
@@ -284,19 +284,17 @@ func TestScanTenantLog_MarksAReadCutAtItsBound(t *testing.T) {
 	if _, err := cs.CoreV1().Pods("fn").Create(context.Background(), pod, metav1.CreateOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	if s := a.scanTenantLog(context.Background(), pod, "engine", runPrevious); !s.Cut || !s.Err.Empty() {
+	if s := a.scanTenantLog(context.Background(), pod, "engine", runPrevious); !s.Cut || !s.Err.IsZero() {
 		t.Errorf("scan cut %v, error %q: want cut, no error", s.Cut, s.Err.String())
 	}
 }
 
 // The types that leave tenant_text.go, and the evidence made of them, hold
-// no string but the derived types: the proof, with the guard's rules on
+// no string but report's types: the proof, with report's own rules on
 // their makers, that no tenant text reaches a sink through them.
 func TestTenantTypes_HoldNoFreeText(t *testing.T) {
-	allowed := map[reflect.Type]bool{reflect.TypeFor[time.Time](): true}
-	for _, d := range derivedTypes {
-		allowed[d] = true
-	}
+	allowed := map[reflect.Type]bool{reflect.TypeFor[time.Time](): true, reflect.TypeFor[report.Safe](): true,
+		reflect.TypeFor[report.Code](): true, reflect.TypeFor[report.LogRef](): true}
 	var walk func(path string, ty reflect.Type, seen map[reflect.Type]bool)
 	walk = func(path string, ty reflect.Type, seen map[reflect.Type]bool) {
 		if allowed[ty] || seen[ty] {
@@ -322,17 +320,19 @@ func TestTenantTypes_HoldNoFreeText(t *testing.T) {
 		reflect.TypeFor[probeShape](), reflect.TypeFor[terminationShape](), reflect.TypeFor[signature]()} {
 		walk(ty.Name(), ty, map[reflect.Type]bool{})
 	}
-	// The derived types are strings: their makers are the guard's business
-	// (derivedMakers); ourError is the one redact.Text, of an error.
-	for _, d := range derivedTypes {
-		if d != reflect.TypeFor[ourError]() && d.Kind() != reflect.String {
-			t.Errorf("derived type %s is not a string type", d)
-		}
-	}
 	if _, err := tenantRecord(struct{ S string }{"x"}); err == nil {
 		t.Error("tenantRecord took a plain string")
 	}
-	if _, err := tenantRecord(gpushareEvidence{UID: types.UID("u")}); err != nil {
+	if _, err := tenantRecord(gpushareEvidence{UID: report.UID("u")}); err != nil {
 		t.Errorf("tenantRecord refused the evidence: %v", err)
 	}
+}
+
+// sig is the catalogue's Code id.
+func sig(id string) sigID {
+	c, ok := report.ParseCode(id)
+	if !ok {
+		panic("no catalogue code " + id)
+	}
+	return c
 }

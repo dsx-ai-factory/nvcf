@@ -104,10 +104,10 @@ func TestResolveAbandonedVerifies(t *testing.T) {
 // The abandon reason says what happens next: captured again on the next
 // deployment within the attempts, cold until retirement past them.
 func TestAbandonReasonSaysWhatComesNext(t *testing.T) {
-	if r := abandonReason("ns", map[string]string{"captures": "1"}); !strings.Contains(r, "next deployment captures it again") {
+	if r := abandonReason("ns", map[string]string{"captures": "1"}).String(); !strings.Contains(r, "next deployment captures it again") {
 		t.Errorf("within the attempts: %q", r)
 	}
-	r := abandonReason("ns", map[string]string{"captures": strconv.Itoa(criuGroupMaxCaptures)})
+	r := abandonReason("ns", map[string]string{"captures": strconv.Itoa(criuGroupMaxCaptures)}).String()
 	if strings.Contains(r, "captures it again") || !strings.Contains(r, "until this record is retired, 7 days") {
 		t.Errorf("past the attempts: %q", r)
 	}

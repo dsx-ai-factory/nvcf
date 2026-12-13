@@ -29,6 +29,7 @@ import (
 	k8stesting "k8s.io/client-go/testing"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/redact"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 )
 
@@ -69,13 +70,13 @@ func TestConsiderGPUShareFailure_KeepsTheEvidence(t *testing.T) {
 
 	raw := getRecord(t, a, criuGroupConfigMapName(fnKey(t, a)))[groupGPUShareEvidenceKey]
 	var e gpushareEvidence
-	if err := json.Unmarshal([]byte(raw), &e); err != nil {
+	if err := decodeReport([]byte(raw), &e); err != nil {
 		t.Fatalf("evidence %q: %v", raw, err)
 	}
-	if e.Namespace != "fn" || e.Pod != "engine-0" || e.UID != "uid-0" || e.Container != "engine" || e.RestartCount != 2 {
+	if e.Namespace.String() != "fn" || e.Pod.String() != "engine-0" || e.UID.String() != "uid-0" || e.Container.String() != "engine" || e.RestartCount != 2 {
 		t.Errorf("evidence names %s/%s %s %s restarts %d", e.Namespace, e.Pod, e.UID, e.Container, e.RestartCount)
 	}
-	if e.LastState == nil || e.LastState.Reason != "Error" || e.LastState.ExitCode != 137 || !e.LastState.FinishedAt.Equal(term.FinishedAt.Time) {
+	if e.LastState == nil || e.LastState.Reason.String() != "Error" || e.LastState.ExitCode != 137 || !e.LastState.FinishedAt.Equal(term.FinishedAt.Time) {
 		t.Errorf("lastState %+v", e.LastState)
 	}
 	if len(e.Probes) != 1 || e.Probes[0].String() != "liveness http :8000 initialDelay=0s period=10s timeout=1s failureThreshold=3" {
@@ -84,7 +85,7 @@ func TestConsiderGPUShareFailure_KeepsTheEvidence(t *testing.T) {
 	if e.GracePeriodS == nil || *e.GracePeriodS != 30 {
 		t.Errorf("grace period %v", e.GracePeriodS)
 	}
-	if len(e.Events) != 1 || e.Events[0].Reason != "Killing" || e.Events[0].Container != "engine" ||
+	if len(e.Events) != 1 || e.Events[0].Reason.String() != "Killing" || e.Events[0].Container.String() != "engine" ||
 		strings.Contains(raw, "will be restarted") {
 		t.Errorf("events %+v, or the record keeps an event's message", e.Events)
 	}
@@ -177,17 +178,17 @@ func TestGPUShareEvidence_Bounded(t *testing.T) {
 	}
 
 	// Past the byte bound, the oldest events go first.
-	big := gpushareEvidence{Pod: "p", Container: "c"}
+	big := gpushareEvidence{Pod: report.Name("p"), Container: report.Name("c")}
 	for i := range 400 {
-		big.Events = append(big.Events, eventShape{At: base.Add(time.Duration(i) * time.Second), Reason: "Unhealthy", Type: "Warning",
-			Container: "engine", Signatures: []signature{{"probe.liveness_failed", 1}, {"py.RuntimeError", 3}}})
+		big.Events = append(big.Events, eventShape{At: base.Add(time.Duration(i) * time.Second), Reason: report.Reason("Unhealthy"), Type: report.Reason("Warning"),
+			Container: report.Name("engine"), Signatures: []signature{{sig("probe.liveness_failed"), 1}, {sig("py.RuntimeError"), 3}}})
 	}
 	s := big.encode().String()
 	if s == "" || len(s) > gpushareEvidenceMax {
 		t.Fatalf("encoded %d bytes, max %d", len(s), gpushareEvidenceMax)
 	}
 	var back gpushareEvidence
-	if err := json.Unmarshal([]byte(s), &back); err != nil {
+	if err := decodeReport([]byte(s), &back); err != nil {
 		t.Fatal(err)
 	}
 	if back.EventsDropped == 0 || !back.Events[len(back.Events)-1].At.Equal(base.Add(399*time.Second)) {
@@ -473,7 +474,7 @@ func recordEvidence(t *testing.T, a *Agent) (gpushareEvidence, string) {
 	}
 	raw := d[groupGPUShareEvidenceKey]
 	var e gpushareEvidence
-	if err := json.Unmarshal([]byte(raw), &e); err != nil {
+	if err := decodeReport([]byte(raw), &e); err != nil {
 		t.Fatalf("evidence %q: %v", raw, err)
 	}
 	return e, raw
@@ -519,8 +520,8 @@ func TestConsiderGPUShareFailure_ScansTheFailedContainersLogs(t *testing.T) {
 	}
 	var names []string
 	for _, s := range e.LogScans {
-		names = append(names, string(s.Pointer.Container))
-		if s.Pointer.Pod != "engine-0" || s.Pointer.UID != "uid-0" || s.Pointer.Run != runPrevious || s.Lines != 501 || !s.Err.Empty() {
+		names = append(names, s.Pointer.Container.String())
+		if s.Pointer.Pod.String() != "engine-0" || s.Pointer.UID.String() != "uid-0" || s.Pointer.Run != runPrevious || s.Lines != 501 || !s.Err.IsZero() {
 			t.Errorf("%s: scan %+v", s.Pointer.Container, s)
 		}
 		if formatSignatures(s.Signatures) != "cuda.oom x1, py.torch.OutOfMemoryError x1" {
@@ -547,7 +548,7 @@ func TestRecordLogScan_EmptyPreviousReadsCurrent(t *testing.T) {
 		return []byte("current run: " + oomLine + "\n"), nil
 	})
 	s := a.recordLogScan(context.Background(), createdPod(t, cs, withLibrary(crashing(enginePod(0), 2, 137))), "engine")
-	if s.Pointer.Run != runCurrent || s.Lines != 1 || !s.Err.Empty() || !strings.HasPrefix(formatSignatures(s.Signatures), "cuda.oom x1") {
+	if s.Pointer.Run != runCurrent || s.Lines != 1 || !s.Err.IsZero() || !strings.HasPrefix(formatSignatures(s.Signatures), "cuda.oom x1") {
 		t.Errorf("scan %+v", s)
 	}
 }
@@ -563,7 +564,7 @@ func TestConsiderGPUShareFailure_LogReadFailureStillWritesRecord(t *testing.T) {
 	(&criuAutoRestorer{a: a}).considerFallback(context.Background(), pod)
 
 	e, _ := recordEvidence(t, a)
-	if e.Container != "engine" || e.LastState == nil || e.LastState.ExitCode != 137 {
+	if e.Container.String() != "engine" || e.LastState == nil || e.LastState.ExitCode != 137 {
 		t.Errorf("evidence %+v", e)
 	}
 	if len(e.LogScans) != 1 || e.LogScans[0].Lines != 0 || !strings.Contains(e.LogScans[0].Err.String(), "not found") {
@@ -614,7 +615,7 @@ func TestGPUShareEvidence_KeepsNoTerminationOrEventText(t *testing.T) {
 	if e.LastState == nil || formatSignatures(e.LastState.Signatures) != "py.RuntimeError x1" {
 		t.Errorf("last state %+v", e.LastState)
 	}
-	if len(e.Events) != 1 || e.Events[0].Reason != "Failed" {
+	if len(e.Events) != 1 || e.Events[0].Reason.String() != "Failed" {
 		t.Errorf("events %+v", e.Events)
 	}
 }
@@ -637,7 +638,7 @@ func TestGPUShareEvidence_DropsPolicyEvents(t *testing.T) {
 	if e.PolicyEventsDropped != 100 || e.EventsDropped != 0 {
 		t.Errorf("dropped %d policy events and %d others, want 100 and 0", e.PolicyEventsDropped, e.EventsDropped)
 	}
-	if len(e.Events) != 3 || e.Events[0].Reason != "Scheduled" || e.Events[2].Reason != "BackOff" {
+	if len(e.Events) != 3 || e.Events[0].Reason.String() != "Scheduled" || e.Events[2].Reason.String() != "BackOff" {
 		t.Errorf("events %+v", e.Events)
 	}
 }
@@ -650,20 +651,20 @@ func TestGPUShareEvidence_LogScansStayBounded(t *testing.T) {
 	for _, r := range failureCatalogue {
 		sigs = append(sigs, signature{r.id, 1 << 20})
 	}
-	e := gpushareEvidence{Namespace: "fn", Pod: "p", Container: "engine"}
+	e := gpushareEvidence{Namespace: report.Name("fn"), Pod: report.Name("p"), Container: report.Name("engine")}
 	for i := 0; i < 40; i++ {
-		e.LogScans = append(e.LogScans, logScan{Pointer: logPointer{Namespace: "fn", Pod: "p", Container: kubeNameOf(fmt.Sprintf("c%d", i)), Run: runPrevious}, Signatures: sigs})
+		e.LogScans = append(e.LogScans, logScan{Pointer: logPointer{Namespace: report.Name("fn"), Pod: report.Name("p"), Container: kubeNameOf(fmt.Sprintf("c%d", i)), Run: runPrevious}, Signatures: sigs})
 	}
-	e.LogScans[0].Pointer.Container = "engine"
+	e.LogScans[0].Pointer.Container = report.Name("engine")
 	enc := e.encode().String()
 	if enc == "" || len(enc) > gpushareEvidenceMax {
 		t.Fatalf("encoded %d bytes, want 1..%d", len(enc), gpushareEvidenceMax)
 	}
 	var back gpushareEvidence
-	if err := json.Unmarshal([]byte(enc), &back); err != nil {
+	if err := decodeReport([]byte(enc), &back); err != nil {
 		t.Fatalf("not valid JSON: %v", err)
 	}
-	if len(back.LogScans) == 0 || back.LogScans[0].Pointer.Container != "engine" || back.LogScansDropped != 40-len(back.LogScans) {
+	if len(back.LogScans) == 0 || back.LogScans[0].Pointer.Container.String() != "engine" || back.LogScansDropped != 40-len(back.LogScans) {
 		t.Errorf("kept %d scans (first %v), %d dropped", len(back.LogScans), back.LogScans[0].Pointer.Container, back.LogScansDropped)
 	}
 	if len(e.LogScans) != 40 {
@@ -687,15 +688,15 @@ func checkEvidence(t *testing.T, what, raw, secret string, wantScans ...string) 
 		t.Errorf("%s: the evidence keeps the log's text: %s", what, raw)
 	}
 	var e gpushareEvidence
-	if err := json.Unmarshal([]byte(raw), &e); err != nil {
+	if err := decodeReport([]byte(raw), &e); err != nil {
 		t.Fatalf("%s: evidence %q: %v", what, raw, err)
 	}
-	if e.PolicyEventsDropped != 30 || len(e.Events) == 0 || e.Events[0].Reason != "BackOff" || strings.Contains(raw, gpusharePolicyEventReason) {
+	if e.PolicyEventsDropped != 30 || len(e.Events) == 0 || e.Events[0].Reason.String() != "BackOff" || strings.Contains(raw, gpusharePolicyEventReason) {
 		t.Errorf("%s: events %+v, %d policy events dropped; want the BackOff first, no policy event, 30 dropped", what, e.Events, e.PolicyEventsDropped)
 	}
 	var got []string
 	for _, s := range e.LogScans {
-		got = append(got, string(s.Pointer.Pod)+"/"+string(s.Pointer.Container))
+		got = append(got, s.Pointer.Pod.String()+"/"+s.Pointer.Container.String())
 		if formatSignatures(s.Signatures) != "py.RuntimeError x1" || s.Lines != 3 {
 			t.Errorf("%s: scan of %s/%s: %+v", what, s.Pointer.Pod, s.Pointer.Container, s)
 		}
@@ -718,7 +719,7 @@ func TestRecordLogScan_KeepsTheCurrentRunsError(t *testing.T) {
 		return nil, errors.New("container not found")
 	})
 	s := a.recordLogScan(context.Background(), pod, "engine")
-	if s.Pointer.Run != runCurrent || !strings.Contains(s.Err.String(), "container not found") {
+	if s.Pointer.Run != runCurrent || s.Err.String() != "API_NOT_FOUND not found" {
 		t.Errorf("scan %+v", s)
 	}
 	a.kubeClient = kc
@@ -729,8 +730,7 @@ func TestRecordLogScan_KeepsTheCurrentRunsError(t *testing.T) {
 		return nil, errors.New("container not found")
 	})
 	s = a.recordLogScan(context.Background(), pod, "engine")
-	if !strings.Contains(s.Err.String(), "previous run: ") || !strings.Contains(s.Err.String(), "previous terminated container not found") ||
-		!strings.Contains(s.Err.String(), "current run: ") {
+	if s.Err.String() != "previous run: API_NOT_FOUND not found; current run: API_NOT_FOUND not found" {
 		t.Errorf("scan %+v", s)
 	}
 }
@@ -903,7 +903,7 @@ func TestCaptureFailed_KeepsEvidence(t *testing.T) {
 	}
 	data := map[string]string{"state": criuGroupStateCapturing}
 	c.captureFailed(context.Background(), data, []*corev1.Pod{leader, other}, errors.New("checkpoint kimi-1: criu dump: exit status 1"), logrus.NewEntry(logrus.New()))
-	if data["state"] != criuGroupStateFailed || !strings.Contains(data["reason"], "criu dump") {
+	if data["state"] != criuGroupStateFailed || data["reason"] == "" || strings.Contains(data["reason"], "criu dump") {
 		t.Errorf("record %v", data)
 	}
 	checkEvidence(t, "capture", data[groupCaptureEvidenceKey], secret, "kimi-0/engine", "kimi-1/engine")
@@ -932,7 +932,7 @@ func TestCaptureFailed_ReadsTheLeadersCurrentStatus(t *testing.T) {
 	data := map[string]string{"state": criuGroupStateCapturing}
 	c.captureFailed(ctx, data, []*corev1.Pod{leader}, errors.New("checkpoint kimi-0: criu dump: exit status 1"), logrus.NewEntry(logrus.New()))
 	var e gpushareEvidence
-	if err := json.Unmarshal([]byte(data[groupCaptureEvidenceKey]), &e); err != nil {
+	if err := decodeReport([]byte(data[groupCaptureEvidenceKey]), &e); err != nil {
 		t.Fatalf("evidence %q: %v", data[groupCaptureEvidenceKey], err)
 	}
 	if e.RestartCount != 1 || e.LastState == nil || e.LastState.ExitCode != 137 {
@@ -965,7 +965,7 @@ func TestCaptureFailed_RefreshedReadyPodKeepsTheFailure(t *testing.T) {
 	data := map[string]string{"state": criuGroupStateCapturing}
 	c.captureFailed(ctx, data, []*corev1.Pod{leader}, errors.New("checkpoint kimi-0: criu dump: exit status 1"), logrus.NewEntry(logrus.New()))
 	var e gpushareEvidence
-	if err := json.Unmarshal([]byte(data[groupCaptureEvidenceKey]), &e); err != nil {
+	if err := decodeReport([]byte(data[groupCaptureEvidenceKey]), &e); err != nil {
 		t.Fatalf("evidence %q: %v", data[groupCaptureEvidenceKey], err)
 	}
 	if e.RestartCount != 1 || e.LastState == nil || e.LastState.ExitCode != 137 {
@@ -1110,7 +1110,7 @@ func TestFailGroup_EvidenceBudgetHoldsWhenLogReadsHang(t *testing.T) {
 	}
 	cm, _ := kc.CoreV1().ConfigMaps("nvsnap-system").Get(context.Background(), criuGroupConfigMapName("k1"), metav1.GetOptions{})
 	var e gpushareEvidence
-	if err := json.Unmarshal([]byte(cm.Data[groupRestoreEvidenceKey]), &e); err != nil {
+	if err := decodeReport([]byte(cm.Data[groupRestoreEvidenceKey]), &e); err != nil {
 		t.Fatalf("evidence %q: %v", cm.Data[groupRestoreEvidenceKey], err)
 	}
 	if len(e.LogScans) != gpushareLogScanContainers {
@@ -1175,14 +1175,14 @@ func TestFailGroup_EvidenceReadsContainersInParallel(t *testing.T) {
 	c.failGroup(context.Background(), leader, "k1", true, errors.New("criu restore: exit status 1"), logrus.NewEntry(logrus.New()))
 	cm, _ := kc.CoreV1().ConfigMaps("nvsnap-system").Get(context.Background(), criuGroupConfigMapName("k1"), metav1.GetOptions{})
 	var e gpushareEvidence
-	if err := json.Unmarshal([]byte(cm.Data[groupRestoreEvidenceKey]), &e); err != nil {
+	if err := decodeReport([]byte(cm.Data[groupRestoreEvidenceKey]), &e); err != nil {
 		t.Fatalf("evidence %q: %v", cm.Data[groupRestoreEvidenceKey], err)
 	}
 	if len(e.LogScans) != gpushareLogScanContainers {
 		t.Fatalf("log scans %+v", e.LogScans)
 	}
 	for _, s := range e.LogScans {
-		if !s.Err.Empty() || s.Lines != 1 {
+		if !s.Err.IsZero() || s.Lines != 1 {
 			t.Errorf("scan %+v, want every log read within the budget", s)
 		}
 	}
@@ -1211,16 +1211,16 @@ func TestFailureEvidence_KeepsTheEventsReadError(t *testing.T) {
 		t.Fatalf("the evidence keeps the secret: %s", rec.String())
 	}
 	var e gpushareEvidence
-	if err := json.Unmarshal([]byte(rec.String()), &e); err != nil {
+	if err := decodeReport([]byte(rec.String()), &e); err != nil {
 		t.Fatalf("evidence %q: %v", rec.String(), err)
 	}
-	if !strings.Contains(e.EventsError.String(), "events is forbidden: HF_TOKEN=[REDACTED]") || len(e.Events) != 0 {
+	if e.EventsError.String() != "EVENTS_UNREAD API_FORBIDDEN forbidden" || len(e.Events) != 0 {
 		t.Errorf("events %q, events error %q", e.Events, e.EventsError.String())
 	}
 }
 
-// An events read error longer than the evidence's bound is cut: the
-// record keeps the failure's evidence beside it, not nothing.
+// An events read error, however long, is kept as its kind: the record
+// keeps the failure's evidence beside it, not the API server's text.
 func TestFailureEvidence_BoundsTheEventsReadError(t *testing.T) {
 	a, cs := fallbackAgent(t)
 	cs.PrependReactor("list", "events", func(k8stesting.Action) (bool, runtime.Object, error) {
@@ -1232,11 +1232,11 @@ func TestFailureEvidence_BoundsTheEventsReadError(t *testing.T) {
 	pod := createdPod(t, cs, withLibrary(crashing(enginePod(0), 2, 137)))
 	rec := a.failureEvidence(context.Background(), []*corev1.Pod{pod}, logrus.NewEntry(logrus.New()))
 	var e gpushareEvidence
-	if err := json.Unmarshal([]byte(rec.String()), &e); err != nil {
+	if err := decodeReport([]byte(rec.String()), &e); err != nil {
 		t.Fatalf("evidence %q: %v", rec.String(), err)
 	}
-	if e.LastState == nil || len(e.EventsError.String()) > evidenceErrorMax+len(" … ") ||
-		!strings.HasPrefix(e.EventsError.String(), "events is forbidden") {
+	if e.LastState == nil || len(e.EventsError.String()) > evidenceErrorMax ||
+		e.EventsError.String() != "EVENTS_UNREAD API_FORBIDDEN forbidden" {
 		t.Errorf("last state %+v, events error of %d bytes; want the evidence kept and the error cut", e.LastState, len(e.EventsError.String()))
 	}
 }
@@ -1255,7 +1255,7 @@ func TestRecordLogScan_KeepsAPartlyReadPreviousRun(t *testing.T) {
 			return nil
 		}}
 	s := a.recordLogScan(context.Background(), pod, "engine")
-	if s.Pointer.Run != runPrevious || !strings.HasPrefix(formatSignatures(s.Signatures), "cuda.oom") || s.Err.Empty() {
+	if s.Pointer.Run != runPrevious || !strings.HasPrefix(formatSignatures(s.Signatures), "cuda.oom") || s.Err.IsZero() {
 		t.Errorf("scan %+v, want the previous run's signatures and its read error", s)
 	}
 }
@@ -1287,9 +1287,9 @@ func TestRecordLogScan_RereadsAReadCutShort(t *testing.T) {
 			}}
 		s := a.recordLogScan(context.Background(), pod, "engine")
 		switch {
-		case !always && (prev != 2 || !s.Err.Empty() || !strings.HasPrefix(formatSignatures(s.Signatures), "cuda.oom")):
+		case !always && (prev != 2 || !s.Err.IsZero() || !strings.HasPrefix(formatSignatures(s.Signatures), "cuda.oom")):
 			t.Errorf("%d previous reads, scan %+v; want the OOM from a second, whole read", prev, s)
-		case always && (prev != gpushareFirstLogTries || s.Err.Empty() || s.Pointer.Run != runPrevious):
+		case always && (prev != gpushareFirstLogTries || s.Err.IsZero() || s.Pointer.Run != runPrevious):
 			t.Errorf("%d previous reads, scan %+v; want %d reads, the part read, and its error", prev, s, gpushareFirstLogTries)
 		}
 	}
@@ -1455,7 +1455,7 @@ func TestScanTenantLog_AtMostTwoAtOnce(t *testing.T) {
 		t.Errorf("at most %d reads at once, want 2", h.max)
 	}
 	for i, s := range scans {
-		if !s.Err.Empty() || len(s.Signatures) == 0 {
+		if !s.Err.IsZero() || len(s.Signatures) == 0 {
 			t.Errorf("scan %d: %+v, want the log scanned once a slot was free", i, s)
 		}
 	}
@@ -1481,7 +1481,7 @@ func TestScanTenantLog_SkippedWhenBusy(t *testing.T) {
 	s := a.scanTenantLog(ctx, pod, "engine", runCurrent)
 	h.done()
 	wg.Wait()
-	if s.Err.String() != "scan skipped: busy" || s.Lines != 0 || h.max != tenantLogScans {
+	if s.Err.String() != "SCAN_BUSY scan skipped: busy" || s.Lines != 0 || h.max != tenantLogScans {
 		t.Errorf("scan %+v, %d reads at once; want it skipped as busy, unread", s, h.max)
 	}
 }
@@ -1533,7 +1533,7 @@ func TestScanTenantLog_CurrentRunNotKept(t *testing.T) {
 			reads := 0
 			a.kubeClient = plantedLogs{Interface: cs, body: oomLine + "\n", onRead: func() { reads++ }}
 			for range 2 {
-				if s := a.scanTenantLog(context.Background(), pod, "engine", runCurrent); !s.Err.Empty() || len(s.Signatures) == 0 {
+				if s := a.scanTenantLog(context.Background(), pod, "engine", runCurrent); !s.Err.IsZero() || len(s.Signatures) == 0 {
 					t.Fatalf("scan %+v", s)
 				}
 			}
@@ -1665,7 +1665,7 @@ func TestRecordLogScanKeepsTheMostLines(t *testing.T) {
 		},
 		failAfter: func(*corev1.PodLogOptions) error { return errors.New("stream error: INTERNAL_ERROR") }}
 	s := a.recordLogScan(context.Background(), pod, "engine")
-	if reads != gpushareFirstLogTries || s.Lines != 2 || !strings.Contains(fmt.Sprint(s.Signatures), "cuda.oom") || s.Err.Empty() {
+	if reads != gpushareFirstLogTries || s.Lines != 2 || !strings.Contains(fmt.Sprint(s.Signatures), "cuda.oom") || s.Err.IsZero() {
 		t.Errorf("reads %d, scan %+v; want %d reads and the 2-line read with the OOM and its error", reads, s, gpushareFirstLogTries)
 	}
 }
@@ -1715,7 +1715,7 @@ func TestRecordLogScanTakesAWholeReadOfAsManyLines(t *testing.T) {
 			}
 			return nil, nil
 		}}
-	if s := a.recordLogScan(context.Background(), pod, "engine"); !s.Err.Empty() || reads != 2 {
+	if s := a.recordLogScan(context.Background(), pod, "engine"); !s.Err.IsZero() || reads != 2 {
 		t.Errorf("reads %d, error %q; want the second, whole read, with no error", reads, s.Err)
 	}
 }

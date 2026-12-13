@@ -446,6 +446,9 @@ func main() {
 	if !verdict.Ready {
 		ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 		defer cancel()
+		// The verdict's details go to the tool log on the node; its event
+		// and replies name it.
+		agent.ConfigureToolLog(config)
 		kc := recordDataFSBlocked(ctx, config.NodeName, verdict, log.WithField("subsys", "data-fs"))
 		if err := runDataFSBlocked(ctx, config, verdict, kc, log.WithField("subsys", "data-fs"), agent.ServeDataFSBlocked); err != nil {
 			log.WithError(err).Fatal("data filesystem guard: serving probes failed")

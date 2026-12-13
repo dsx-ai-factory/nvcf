@@ -4,14 +4,12 @@
 package agent
 
 // A failed capture's directory is removed at once: nothing in it can be
-// restored. Its logs (criu's dump.log above all) are the only account of
-// why it failed, and the error carries only their tail, so they are kept
-// under <checkpoint dir>/.failed-logs/<capture>, the newest
-// failureLogsKept of them.
+// restored. Its logs (criu's dump.log above all) are kept under
+// <checkpoint dir>/.failed-logs/<capture>, the newest failureLogsKept of
+// them; the one that failed it is in the tool log too, which its error
+// names.
 
 import (
-	"errors"
-	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -28,37 +26,12 @@ const (
 	failureLogMax = 64 << 20
 )
 
-// writeToolOutput writes the whole output of the nvsnap-gpu-suspend run
-// that failed the capture (a toolError in err) into dir, as
-// nvsnap-gpu-suspend-<command>.log, for keepFailureLogs to keep: the error
-// carries only what failed and the output's last lines.
-// It returns the file's name, "" when it wrote none.
-func writeToolOutput(dir string, err error) string {
-	var te *toolError
-	if !errors.As(err, &te) || te.out == "" {
-		return ""
-	}
-	name := filepath.Base(gpushareToolName + "-" + toolVerb(te.args) + ".log")
-	if werr := os.WriteFile(filepath.Join(dir, name), []byte(te.out), 0o644); werr != nil { //nolint:gosec // dir is the capture's own directory
-		return ""
-	}
-	return name
-}
-
 // keepFailedCapture keeps the logs of the failed capture in dir (failed
-// with err) under root, the tool's whole output with them, and returns err
-// told where that output is kept: err carries only its last lines. It
-// says so only when that output itself was kept, not only other logs.
+// with err) under root and returns err. The output of the tool that
+// failed it is in the tool log already (internal/toollog), named by err.
 func keepFailedCapture(root, dir string, err error, log *logrus.Entry) error {
-	name := writeToolOutput(dir, err)
-	kept := keepFailureLogs(root, dir, log)
-	if name == "" || kept == "" {
-		return err
-	}
-	if fi, serr := os.Lstat(filepath.Join(kept, name)); serr != nil || !fi.Mode().IsRegular() {
-		return err
-	}
-	return fmt.Errorf("%w (the tool's whole output is kept on the node in %s)", err, filepath.Join(kept, name))
+	keepFailureLogs(root, dir, log)
+	return err
 }
 
 // keepFailureLogs copies the *.log files of the failed capture in dir into

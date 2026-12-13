@@ -47,11 +47,9 @@ limitations under the License.
 package agent
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -64,7 +62,7 @@ import (
 	"github.com/sirupsen/logrus"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/containerd"
-	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/redact"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 )
 
@@ -182,58 +180,37 @@ func procOwner(procBase string, pid int) (uid, gid int, err error) {
 // errSourceLeftSuspended marks a capture whose source workload could not
 // be resumed: it holds no GPU memory and serves nothing, while its pod
 // still reads Ready.
-var errSourceLeftSuspended = errors.New("gpushare: the source workload could not be resumed and stays suspended")
+var errSourceLeftSuspended = report.Sentinel(codeSourceLeftSuspended, report.Msg("gpushare: the source workload could not be resumed and stays suspended"))
 
 // errSourceLeftLocked marks a capture whose dump was killed before CRIU
 // released the workload's network lock (an nftables table in the pod's
 // network namespace, named by a run id only CRIU knew): the workload no
 // longer reaches its peers, and the caller replaces it.
-var errSourceLeftLocked = errors.New("criu: the dump was killed before it released the workload's network lock")
+var errSourceLeftLocked = report.Sentinel(codeSourceLeftLocked, report.Msg("criu: the dump was killed before it released the workload's network lock"))
 
 // sourceMustBeReplaced reports whether a capture left its source unusable
-// (suspended, or with its network locked): its pods are replaced.
+// (suspended, or with its network locked): its pods are replaced. A
+// peer's reply says so by its Code (peerFailure); a source that exited
+// while suspended (markWorkloadExited) is replaced too.
 func sourceMustBeReplaced(err error) bool {
-	return errors.Is(err, errSourceLeftSuspended) || errors.Is(err, errSourceLeftLocked)
-}
-
-// sourceMustBeReplacedText is sourceMustBeReplaced on an error's text, as
-// it comes back from another node's agent; a source that exited while
-// suspended (markWorkloadExited) is replaced too.
-func sourceMustBeReplacedText(s string) bool {
-	return strings.Contains(s, errSourceLeftSuspended.Error()) || strings.Contains(s, errSourceLeftLocked.Error()) ||
-		strings.Contains(s, errWorkloadExited.Error()) && strings.Contains(s, workloadExitedReplaced)
-}
-
-// replacementSignals are the texts of s that make sourceMustBeReplacedText
-// true, in its order: what a quote cut short keeps (quoteOutput).
-func replacementSignals(s string) []string {
-	var sig []string
-	for _, t := range []string{errSourceLeftSuspended.Error(), errSourceLeftLocked.Error()} {
-		if strings.Contains(s, t) {
-			sig = append(sig, t)
-		}
-	}
-	if strings.Contains(s, errWorkloadExited.Error()) && strings.Contains(s, workloadExitedReplaced) {
-		sig = append(sig, errWorkloadExited.Error(), workloadExitedReplaced)
-	}
-	return sig
+	return errors.Is(err, errSourceLeftSuspended) || errors.Is(err, errSourceLeftLocked) ||
+		report.HasCode(err, codeWorkloadExitedReplaced)
 }
 
 // runDump runs a CRIU dump (name args...) to its end, under its own
 // deadline rather than its caller's context: killed half-way, CRIU leaves
 // the workload stopped behind its network lock. A dump the deadline kills
 // is reported as errSourceLeftLocked.
-func runDump(ctx context.Context, deadline time.Duration, env []string, name string, args ...string) ([]byte, error) {
+func runDump(ctx context.Context, deadline time.Duration, env []string, name string, args ...string) error {
 	dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), deadline)
 	defer cancel()
 	cmd := exec.CommandContext(dctx, name, args...) //nolint:gosec // nsenter and CRIU, with arguments the agent builds
 	cmd.Env = env
-	w, err := runBounded(cmd)
-	out := w.b
+	err := runCaptured(ctx, "criu", "dump", cmd)
 	if err != nil && dctx.Err() != nil {
-		return out, fmt.Errorf("%w (after %s): %w", errSourceLeftLocked, deadline, err)
+		return fmt.Errorf("%w (after %s): %w", errSourceLeftLocked, deadline, err)
 	}
-	return out, err
+	return err
 }
 
 // dumpV2Opts are the choices of one dumpV2.
@@ -886,90 +863,6 @@ func nsPidOf(procBase string, pid int) (int, error) {
 		}
 	}
 	return 0, fmt.Errorf("no NSpid line for %d", pid)
-}
-
-// tailOfFileWindow is how much of a log's start and of its end tailOfFile
-// reads: a log can be gigabytes. Its first errors are near its start (the
-// cause) and how it gave up is at its end; both are quoted (tailOfText).
-const tailOfFileWindow = 64 << 10
-
-// tailOfFile is tailOfText of a log file, read as its first and its last
-// tailOfFileWindow bytes (each cut to whole lines) when it is longer than
-// both: what it allocates is bounded however long the log is.
-func tailOfFile(path string, n int) string {
-	f, err := os.Open(path) //nolint:gosec // logs the agent's own tools wrote
-	if err != nil {
-		return "(no " + filepath.Base(path) + ")"
-	}
-	defer func() { _ = f.Close() }()
-	st, err := f.Stat()
-	if err != nil {
-		return "(no " + filepath.Base(path) + ")"
-	}
-	read := func(from, size int64) ([]byte, bool) {
-		b := make([]byte, size)
-		k, err := f.ReadAt(b, from)
-		if err != nil && !errors.Is(err, io.EOF) {
-			return nil, false
-		}
-		return b[:k], true
-	}
-	if st.Size() <= 2*tailOfFileWindow {
-		b, ok := read(0, st.Size())
-		if !ok {
-			return "(no " + filepath.Base(path) + ")"
-		}
-		return tailOfText(string(b), n)
-	}
-	head, ok := read(0, tailOfFileWindow)
-	if !ok {
-		return "(no " + filepath.Base(path) + ")"
-	}
-	// A head with no whole line is dropped: joined to the tail, its part
-	// of a line would read as a line the log never had.
-	head = head[:bytes.LastIndexByte(head, '\n')+1]
-	tail, ok := read(st.Size()-tailOfFileWindow-1, tailOfFileWindow+1)
-	if !ok {
-		return "(no " + filepath.Base(path) + ")"
-	}
-	return tailOfText(string(head)+string(fromLineStart(tail)), n)
-}
-
-// tailOfText is tailOfFile on a log's content, which its callers bound
-// (tailOfFile's windows, restoreLogTail).
-//
-// The content is redacted whole before its lines are chosen: a secret
-// may be recognised only with the lines before it (a YAML block scalar's
-// value, under its key and "|"), which a chosen line alone does not have.
-// The lines kept are redacted again (redactLines) before they are joined:
-// the join can hide a secret from the redactor.
-func tailOfText(content string, n int) string {
-	lines := strings.Split(strings.TrimSpace(redact.String(content)), "\n")
-	// CRIU's first errors name the cause; the tail is how it gave up
-	// ("Unfreezing tasks", "Dumping FAILED"). Report both.
-	var first []string
-	for i, l := range lines {
-		if i >= len(lines)-n {
-			break
-		}
-		if strings.Contains(l, "Error (") {
-			first = append(first, l)
-			if len(first) == 3 {
-				break
-			}
-		}
-	}
-	if len(lines) > n {
-		lines = lines[len(lines)-n:]
-	}
-	tail := strings.Join(redactLines(lines), " | ")
-	if len(first) > 0 {
-		for i := range first {
-			first[i] = redact.String(first[i])
-		}
-		return "first errors: " + strings.Join(first, " | ") + " ... " + tail
-	}
-	return tail
 }
 
 func criuSupportsDirectImageIO(help string) bool {

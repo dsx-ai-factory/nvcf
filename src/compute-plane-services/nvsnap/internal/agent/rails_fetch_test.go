@@ -30,6 +30,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -209,7 +210,7 @@ func TestFreeSpaceAllows(t *testing.T) {
 }
 
 func TestParseFetchOutput(t *testing.T) {
-	res, err := parseFetchOutput(0, "copied 3 files\n"+`{"ok":true,"exit_code":0,"error":null,"error_kind":null,"files":3,"bytes":1073741824,"seconds":0.5,"retries":0,"reconnects":0,"failovers":0,"source":"10.0.0.1:9890","content_digest":"ab","attributes":"mode+mtime+owner","setid_kept":false,"setid_cleared":0,"version":"0.1.0","commit":"fd09ff3"}`+"\n", "")
+	res, err := parseFetchOutput(t.Context(), 0, "copied 3 files\n"+`{"ok":true,"exit_code":0,"error":null,"error_kind":null,"files":3,"bytes":1073741824,"seconds":0.5,"retries":0,"reconnects":0,"failovers":0,"source":"10.0.0.1:9890","content_digest":"ab","attributes":"mode+mtime+owner","setid_kept":false,"setid_cleared":0,"version":"0.1.0","commit":"fd09ff3"}`+"\n", "")
 	if err != nil || res.Files != 3 || res.Bytes != 1<<30 || res.Version != "0.1.0" {
 		t.Fatalf("success: %+v %v", res, err)
 	}
@@ -217,19 +218,22 @@ func TestParseFetchOutput(t *testing.T) {
 		t.Errorf("rate %s, want 2.00", g)
 	}
 
-	_, err = parseFetchOutput(4, `{"ok":false,"exit_code":4,"error":"all sources busy","error_kind":"unavailable","files":0,"bytes":0}`, "")
-	if err == nil || !strings.Contains(err.Error(), "unavailable") || !strings.Contains(err.Error(), "all sources busy") {
+	_, err = parseFetchOutput(t.Context(), 4, `{"ok":false,"exit_code":4,"error":"all sources busy","error_kind":"unavailable","files":0,"bytes":0}`, "")
+	// The kind is the tool's word, the message its text: only the first
+	// is said, the second goes to the tool log.
+	if err == nil || !strings.Contains(err.Error(), "kind=unavailable") || strings.Contains(err.Error(), "all sources busy") ||
+		!report.HasCode(err, codeRailsFetchFailed) {
 		t.Errorf("exit 4: %v", err)
 	}
 
 	// Killed by a signal: no JSON line, the exit code decides.
-	_, err = parseFetchOutput(143, "", "")
+	_, err = parseFetchOutput(t.Context(), 143, "", "")
 	if err == nil || !strings.Contains(err.Error(), "143") {
 		t.Errorf("killed: %v", err)
 	}
 
 	// A zero exit with a line that says otherwise is a failure.
-	if _, err = parseFetchOutput(0, `{"ok":false,"exit_code":1,"error":"x","error_kind":"other"}`, ""); err == nil {
+	if _, err = parseFetchOutput(t.Context(), 0, `{"ok":false,"exit_code":1,"error":"x","error_kind":"other"}`, ""); err == nil {
 		t.Error("ok:false accepted")
 	}
 }

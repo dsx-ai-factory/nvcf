@@ -41,6 +41,7 @@ GPUSHARE_NIXL_UCX_VERSION	pid=1452 nixl pause: err RuntimeError: UCX 1.18.0 is n
 GPUSHARE_MX_VERSION	pid=1452 mx pause: err RuntimeError: needs ModelExpress >= 0.7
 GPUSHARE_RDMA_STILL_OPEN	pid=1452 nixl pause: err RuntimeError: RDMA device files still open after the release
 GPUSHARE_RDMA_STILL_OPEN	pid=1452 nixl pause: err 8 RDMA device files still open
+GPUSHARE_RDMA_STILL_OPEN	pid=7 mx pause: err 2 RDMA device file(s) still open, 0 mapped (/dev/infiniband/uverbs0): CRIU cannot dump them
 GPUSHARE_VOTE_ABORTED	quiesce: the vote was aborted at attempt 31: rolling back
 GPUSHARE_ROLLED_BACK	suspend failed; rolled back, the workload runs as before
 GPUSHARE_ROLLBACK_FAILED	suspend failed and so did the rollback: pid 1452 stays suspended

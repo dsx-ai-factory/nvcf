@@ -25,7 +25,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	corev1 "k8s.io/api/core/v1"
 	"net/http"
 	"net/http/pprof"
 	"os"
@@ -38,10 +37,11 @@ import (
 	"syscall"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
+
 	"github.com/gorilla/mux"
 	"github.com/sirupsen/logrus"
 	"go.opentelemetry.io/otel/attribute"
-	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/trace"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
@@ -55,6 +55,7 @@ import (
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/modelvolume"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/objectstore"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/redact"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/runtime"
 	_ "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/runtime/crio" // register CRI-O factory
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/tenant"
@@ -660,6 +661,9 @@ func New(cfg Config) (*Agent, error) {
 // Run starts the agent
 func (a *Agent) Run(ctx context.Context) error {
 	metrics.RegisterAgent()
+	// The output of the tools the agent runs stays on the node, in the
+	// tool log under its data directory (internal/toollog).
+	ConfigureToolLog(a.config)
 	// Every agent exports nvsnap_build_info, whatever its capture method,
 	// so a missing series means an agent is not scraped.
 	a.publishBuildInfo()
@@ -833,7 +837,7 @@ func (a *Agent) Run(ctx context.Context) error {
 
 	a.server = &http.Server{
 		Addr:              a.config.ListenAddr,
-		Handler:           redactErrors(router),
+		Handler:           router,
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
@@ -957,7 +961,7 @@ func (a *Agent) healthHandler(w http.ResponseWriter, r *http.Request) {
 func (a *Agent) checkpointHandler(w http.ResponseWriter, r *http.Request) {
 	var req CheckpointRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, fmt.Sprintf("invalid request: %v", err), http.StatusBadRequest)
+		failErr(w, http.StatusBadRequest, err, codeRequestInvalid)
 		return
 	}
 
@@ -983,18 +987,12 @@ func (a *Agent) checkpointHandler(w http.ResponseWriter, r *http.Request) {
 			metrics.CheckpointTotal.WithLabelValues("redirected", workload, ns).Inc()
 			a.log.WithField("backend", string(redirect.Backend)).
 				Warn("Checkpoint redirected to rootfs capture path")
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusUnprocessableEntity)
-			_ = json.NewEncoder(w).Encode(map[string]string{
-				"redirect": "rootfs",
-				"backend":  string(redirect.Backend),
-				"reason":   redirect.Error(),
-			})
+			writeRedirect(w, redirect.Backend)
 			return
 		}
 		metrics.CheckpointTotal.WithLabelValues("failed", workload, ns).Inc()
 		a.log.WithError(err).Error("Checkpoint failed")
-		http.Error(w, fmt.Sprintf("checkpoint failed: %v", err), http.StatusInternalServerError)
+		failErr(w, http.StatusInternalServerError, err, codeCheckpointFailed)
 		return
 	}
 
@@ -1016,7 +1014,7 @@ var restoreForRequest = (*Agent).restoreProbed
 func (a *Agent) restoreHandler(w http.ResponseWriter, r *http.Request) {
 	var req RestoreRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, fmt.Sprintf("invalid request: %v", err), http.StatusBadRequest)
+		failErr(w, http.StatusBadRequest, err, codeRequestInvalid)
 		return
 	}
 
@@ -1063,7 +1061,7 @@ func (a *Agent) deleteCheckpointHandler(w http.ResponseWriter, r *http.Request) 
 	id := mux.Vars(r)["id"]
 	dir := filepath.Join(a.config.CheckpointDir, id)
 	if _, err := os.Stat(dir); os.IsNotExist(err) {
-		http.Error(w, "checkpoint not found", http.StatusNotFound)
+		fail(w, http.StatusNotFound, codeNotFound, report.Msg("checkpoint not found"))
 		return
 	}
 	// A copy a pod on this node restores from, or restored from, stays: a
@@ -1071,15 +1069,15 @@ func (a *Agent) deleteCheckpointHandler(w http.ResponseWriter, r *http.Request) 
 	// pull it from under a restore. Its own node retires it once no pod
 	// holds it.
 	if pod, err := a.podRestoringFrom(r.Context(), id); err != nil || pod != "" {
-		why := "pod " + pod + " on this node restores from it"
+		why := report.Join(report.Msg("checkpoint kept: pod"), report.Name(pod), report.Msg("on this node restores from it"))
 		if err != nil {
-			why = "cannot tell whether a pod on this node restores from it: " + err.Error()
+			why = report.Join(report.Msg("checkpoint kept: cannot tell whether a pod on this node restores from it:"), report.SafeOf(err, codeInternal))
 		}
-		http.Error(w, "checkpoint kept: "+why, http.StatusConflict)
+		fail(w, http.StatusConflict, codeConflict, why)
 		return
 	}
 	if err := os.RemoveAll(dir); err != nil {
-		http.Error(w, fmt.Sprintf("failed to delete: %v", err), http.StatusInternalServerError)
+		failErr(w, http.StatusInternalServerError, err, codeInternal)
 		return
 	}
 	a.log.WithField("id", id).Info("Deleted checkpoint")
@@ -1089,7 +1087,7 @@ func (a *Agent) deleteCheckpointHandler(w http.ResponseWriter, r *http.Request) 
 func (a *Agent) listCheckpointsHandler(w http.ResponseWriter, r *http.Request) {
 	entries, err := os.ReadDir(a.config.CheckpointDir)
 	if err != nil {
-		http.Error(w, fmt.Sprintf("failed to list checkpoints: %v", err), http.StatusInternalServerError)
+		failErr(w, http.StatusInternalServerError, err, codeInternal)
 		return
 	}
 
@@ -1138,7 +1136,7 @@ func (a *Agent) listCheckpointsHandler(w http.ResponseWriter, r *http.Request) {
 func (a *Agent) listContainersHandler(w http.ResponseWriter, r *http.Request) {
 	containers, err := a.runtime.ListContainers(r.Context())
 	if err != nil {
-		http.Error(w, fmt.Sprintf("failed to list containers: %v", err), http.StatusInternalServerError)
+		failErr(w, http.StatusInternalServerError, err, codeInternal)
 		return
 	}
 
@@ -1150,7 +1148,7 @@ func (a *Agent) listContainersHandler(w http.ResponseWriter, r *http.Request) {
 func (a *Agent) gpuProcessesHandler(w http.ResponseWriter, r *http.Request) {
 	pids, err := a.cuda.FindGPUProcesses(r.Context())
 	if err != nil {
-		http.Error(w, fmt.Sprintf("failed to get GPU processes: %v", err), http.StatusInternalServerError)
+		failErr(w, http.StatusInternalServerError, err, codeInternal)
 		return
 	}
 
@@ -1165,14 +1163,14 @@ func (a *Agent) gpuProcessesHandler(w http.ResponseWriter, r *http.Request) {
 func (a *Agent) getPlaceholderManifestHandler(w http.ResponseWriter, r *http.Request) {
 	var req PlaceholderManifestRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, fmt.Sprintf("invalid request: %v", err), http.StatusBadRequest)
+		failErr(w, http.StatusBadRequest, err, codeRequestInvalid)
 		return
 	}
 
 	manifest, err := a.GeneratePlaceholderManifest(r.Context(), req)
 	if err != nil {
 		a.log.WithError(err).Error("Generate manifest failed")
-		http.Error(w, fmt.Sprintf("generate manifest failed: %v", err), http.StatusInternalServerError)
+		failErr(w, http.StatusInternalServerError, err, codeInternal)
 		return
 	}
 
@@ -1189,7 +1187,7 @@ func (a *Agent) listCheckpointFilesHandler(w http.ResponseWriter, r *http.Reques
 
 	// Validate checkpoint exists
 	if _, err := os.Stat(checkpointDir); os.IsNotExist(err) {
-		http.Error(w, "checkpoint not found", http.StatusNotFound)
+		fail(w, http.StatusNotFound, codeNotFound, report.Msg("checkpoint not found"))
 		return
 	}
 
@@ -1198,7 +1196,7 @@ func (a *Agent) listCheckpointFilesHandler(w http.ResponseWriter, r *http.Reques
 	if relPath != "" {
 		cleaned := filepath.Clean(relPath)
 		if strings.Contains(cleaned, "..") {
-			http.Error(w, "invalid path", http.StatusBadRequest)
+			fail(w, http.StatusBadRequest, codeRequestInvalid, report.Msg("invalid path"))
 			return
 		}
 		targetDir = filepath.Join(checkpointDir, cleaned)
@@ -1207,7 +1205,7 @@ func (a *Agent) listCheckpointFilesHandler(w http.ResponseWriter, r *http.Reques
 	// Double-check the resolved path is still under checkpointDir
 	absTarget, err := filepath.Abs(targetDir)
 	if err != nil || !strings.HasPrefix(absTarget, checkpointDir) {
-		http.Error(w, "invalid path", http.StatusBadRequest)
+		fail(w, http.StatusBadRequest, codeRequestInvalid, report.Msg("invalid path"))
 		return
 	}
 	serves, ok := a.peerServes(w, r, id, true)
@@ -1217,13 +1215,13 @@ func (a *Agent) listCheckpointFilesHandler(w http.ResponseWriter, r *http.Reques
 	relDir, _ := filepath.Rel(checkpointDir, targetDir)
 	relDir = filepath.ToSlash(relDir)
 	if !serves(relDir, true) {
-		http.Error(w, "failed to read directory", http.StatusNotFound)
+		fail(w, http.StatusNotFound, codeNotFound, report.Msg("failed to read directory"))
 		return
 	}
 
 	entries, err := os.ReadDir(targetDir)
 	if err != nil {
-		http.Error(w, fmt.Sprintf("failed to read directory: %v", err), http.StatusInternalServerError)
+		failErr(w, http.StatusInternalServerError, err, codeInternal)
 		return
 	}
 
@@ -1279,7 +1277,7 @@ func (a *Agent) checkpointManifestHandler(w http.ResponseWriter, r *http.Request
 	id := mux.Vars(r)["id"]
 	checkpointDir := filepath.Join(a.config.CheckpointDir, id)
 	if _, err := os.Stat(checkpointDir); os.IsNotExist(err) {
-		http.Error(w, "checkpoint not found", http.StatusNotFound)
+		fail(w, http.StatusNotFound, codeNotFound, report.Msg("checkpoint not found"))
 		return
 	}
 	serves, ok := a.peerServes(w, r, id, true)
@@ -1319,7 +1317,7 @@ func (a *Agent) checkpointManifestHandler(w http.ResponseWriter, r *http.Request
 		return nil
 	})
 	if err != nil {
-		http.Error(w, fmt.Sprintf("walk: %v", err), http.StatusInternalServerError)
+		failErr(w, http.StatusInternalServerError, err, codeInternal)
 		return
 	}
 
@@ -1350,11 +1348,11 @@ func (a *Agent) peerServes(w http.ResponseWriter, r *http.Request, id string, fr
 	case serves == nil:
 		_, span := tracing.Tracer().Start(r.Context(), peerCachedirRefusedSpan,
 			trace.WithAttributes(attribute.String("nvsnap.checkpoint", id), attribute.String("nvsnap.peer_route", r.URL.Path)))
-		span.SetStatus(codes.Error, "cachedir capture refused")
+		spanFailed(span, report.Msg("cachedir capture refused"))
 		span.End()
 		a.log.WithFields(logrus.Fields{"checkpoint": id, "route": r.URL.Path}).
 			Info("peer API: not serving a cachedir capture the receiving side would refuse (invalid or incomplete)")
-		http.Error(w, "checkpoint not found", http.StatusNotFound)
+		fail(w, http.StatusNotFound, codeNotFound, report.Msg("checkpoint not found"))
 		return nil, false
 	}
 	return serves, true
@@ -1370,12 +1368,12 @@ func (a *Agent) peerServes(w http.ResponseWriter, r *http.Request, id string, fr
 func (a *Agent) ensureLocalHandler(w http.ResponseWriter, r *http.Request) {
 	id := mux.Vars(r)["id"]
 	if id == "" {
-		http.Error(w, "checkpoint id required", http.StatusBadRequest)
+		fail(w, http.StatusBadRequest, codeRequestInvalid, report.Msg("checkpoint id required"))
 		return
 	}
 	if err := a.EnsureLocal(r.Context(), id); err != nil {
 		a.log.WithError(err).WithField("checkpoint_id", id).Warn("ensure-local cascade failed")
-		http.Error(w, err.Error(), http.StatusBadGateway)
+		failErr(w, http.StatusBadGateway, err, codeBadGateway)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
@@ -1394,12 +1392,12 @@ func (a *Agent) ensureLocalHandler(w http.ResponseWriter, r *http.Request) {
 func (a *Agent) ensureCaptureLocalHandler(w http.ResponseWriter, r *http.Request) {
 	hash := mux.Vars(r)["hash"]
 	if hash == "" {
-		http.Error(w, "capture hash required", http.StatusBadRequest)
+		fail(w, http.StatusBadRequest, codeRequestInvalid, report.Msg("capture hash required"))
 		return
 	}
 	if err := a.EnsureCaptureLocal(r.Context(), hash); err != nil {
 		a.log.WithError(err).WithField("hash", hash).Warn("ensure-capture-local cascade failed")
-		http.Error(w, err.Error(), http.StatusBadGateway)
+		failErr(w, http.StatusBadGateway, err, codeBadGateway)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
@@ -1410,7 +1408,7 @@ func (a *Agent) readCheckpointFileHandler(w http.ResponseWriter, r *http.Request
 	id := mux.Vars(r)["id"]
 	relPath := r.URL.Query().Get("path")
 	if relPath == "" {
-		http.Error(w, "path parameter required", http.StatusBadRequest)
+		fail(w, http.StatusBadRequest, codeRequestInvalid, report.Msg("path parameter required"))
 		return
 	}
 
@@ -1418,13 +1416,13 @@ func (a *Agent) readCheckpointFileHandler(w http.ResponseWriter, r *http.Request
 
 	// Validate checkpoint exists
 	if _, err := os.Stat(checkpointDir); os.IsNotExist(err) {
-		http.Error(w, "checkpoint not found", http.StatusNotFound)
+		fail(w, http.StatusNotFound, codeNotFound, report.Msg("checkpoint not found"))
 		return
 	}
 	if serves, ok := a.peerServes(w, r, id, false); !ok {
 		return
 	} else if !serves(filepath.ToSlash(relPath), false) {
-		http.Error(w, "file not found", http.StatusNotFound)
+		fail(w, http.StatusNotFound, codeNotFound, report.Msg("file not found"))
 		return
 	}
 
@@ -1433,20 +1431,20 @@ func (a *Agent) readCheckpointFileHandler(w http.ResponseWriter, r *http.Request
 	targetFile, err := resolveWithinRoot(checkpointDir, relPath)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			http.Error(w, "file not found", http.StatusNotFound)
+			fail(w, http.StatusNotFound, codeNotFound, report.Msg("file not found"))
 		} else {
-			http.Error(w, "invalid path", http.StatusBadRequest)
+			fail(w, http.StatusBadRequest, codeRequestInvalid, report.Msg("invalid path"))
 		}
 		return
 	}
 
 	info, err := os.Stat(targetFile)
 	if err != nil {
-		http.Error(w, "file not found", http.StatusNotFound)
+		fail(w, http.StatusNotFound, codeNotFound, report.Msg("file not found"))
 		return
 	}
 	if info.IsDir() {
-		http.Error(w, "path is a directory", http.StatusBadRequest)
+		fail(w, http.StatusBadRequest, codeRequestInvalid, report.Msg("path is a directory"))
 		return
 	}
 
@@ -1457,7 +1455,7 @@ func (a *Agent) readCheckpointFileHandler(w http.ResponseWriter, r *http.Request
 	// receiver saturate network bandwidth on a single file).
 	f, err := os.Open(targetFile)
 	if err != nil {
-		http.Error(w, fmt.Sprintf("failed to open file: %v", err), http.StatusInternalServerError)
+		failErr(w, http.StatusInternalServerError, err, codeInternal)
 		return
 	}
 	defer func() { _ = f.Close() }()

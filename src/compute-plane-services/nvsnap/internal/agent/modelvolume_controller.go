@@ -9,10 +9,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/redact"
-	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/tarstream"
-	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
-	"github.com/gorilla/mux"
 	"io"
 	"net/http"
 	"os"
@@ -23,6 +19,12 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/redact"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/tarstream"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
+	"github.com/gorilla/mux"
 
 	"github.com/sirupsen/logrus"
 	batchv1 "k8s.io/api/batch/v1"
@@ -1276,7 +1278,7 @@ func (c *ModelVolumeController) ServeRank(w http.ResponseWriter, r *http.Request
 	key, ordinal := vars["key"], vars["ordinal"]
 	pods, err := c.Kube.CoreV1().Pods("").List(r.Context(), metav1.ListOptions{LabelSelector: modelvolume.CacheKeyLabel + "=" + key, FieldSelector: "spec.nodeName=" + c.NodeName})
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		failErr(w, http.StatusInternalServerError, err, codeInternal)
 		return
 	}
 	for i := range pods.Items {
@@ -1286,7 +1288,7 @@ func (c *ModelVolumeController) ServeRank(w http.ResponseWriter, r *http.Request
 		}
 		tree, err := c.emptyDirTree(p, p.Annotations[cacheVolumeAnnotation], p.Annotations[cacheSubpathAnnotation])
 		if err != nil {
-			http.Error(w, err.Error(), http.StatusForbidden)
+			failErr(w, http.StatusForbidden, err, codeForbidden)
 			return
 		}
 		src := filepath.Join(c.HostFSRoot, tree)
@@ -1295,7 +1297,7 @@ func (c *ModelVolumeController) ServeRank(w http.ResponseWriter, r *http.Request
 			// not from the stamp made when the rank first reported Ready.
 			bytes, files, err := c.treeStat(src)
 			if err != nil {
-				http.Error(w, err.Error(), http.StatusInternalServerError)
+				failErr(w, http.StatusInternalServerError, err, codeInternal)
 				return
 			}
 			w.Header().Set("Content-Type", "application/json")
@@ -1308,7 +1310,7 @@ func (c *ModelVolumeController) ServeRank(w http.ResponseWriter, r *http.Request
 		}
 		return
 	}
-	http.Error(w, "no ready rank "+ordinal+" for key "+key+" on this node", http.StatusNotFound)
+	fail(w, http.StatusNotFound, codeNotFound, report.Msg("no ready rank"), report.Name(ordinal), report.Msg("for the key on this node"))
 }
 
 const agentAPIPort = 8081

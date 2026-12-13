@@ -49,6 +49,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
 	"github.com/sirupsen/logrus"
 	"github.com/vishvananda/netlink"
 	"github.com/vishvananda/netns"
@@ -213,11 +214,8 @@ var runNetUnlock = func(ctx context.Context, ns netns.NsHandle, criu, imagesDir 
 	defer cancel()
 	cmd := netUnlockCmd(cctx, criu, imagesDir)
 	cmd.ExtraFiles = []*os.File{f}
-	out := toolOutput()
-	cmd.Stdout, cmd.Stderr = out, out
-	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("criu net-unlock: %w (output: %s; log: %s)", err, out.quote(),
-			tailOfFile(filepath.Join(imagesDir, "net-unlock-source.log"), 6))
+	if err := runCaptured(ctx, "criu", "net-unlock", cmd); err != nil {
+		return fmt.Errorf("criu net-unlock: %w", logFileFailure(ctx, err, "criu", "net-unlock", filepath.Join(imagesDir, "net-unlock-source.log")))
 	}
 	return nil
 }
@@ -303,7 +301,7 @@ func (r *sourcePeerReset) afterDump(ctx context.Context, criu, imagesDir string)
 
 // errProbeUnconfirmed is a probe whose peer was not seen to drop the old
 // connection.
-var errProbeUnconfirmed = errors.New("the peer was not seen to drop the old connection")
+var errProbeUnconfirmed = report.Sentinel(report.NewCode("PROBE_UNCONFIRMED"), report.Msg("the peer was not seen to drop the old connection"))
 
 // probeReset sends, from the calling thread's network namespace, a SYN on
 // connection c's own address pair (see the file comment) and waits, at

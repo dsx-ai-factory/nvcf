@@ -93,12 +93,10 @@ func placeholderFiles(ctx context.Context, hostPID int, listeners []UnixListener
 		tools.path(pidNSRestoreHelperName), "placeholder-files")...)
 	cmd.ExtraFiles = append([]*os.File{theirs}, nsFiles...)
 	cmd.Env = []string{PIDNSUnixListenersEnv + "=" + encodeUnixListeners(listeners)}
-	out := toolOutput()
-	cmd.Stdout, cmd.Stderr = out, out
-	err = cmd.Run()
+	err = runCaptured(ctx, pidNSRestoreHelperName, "placeholder-files", cmd)
 	_ = theirs.Close()
 	if err != nil {
-		return nil, fmt.Errorf("the placeholder's root and listening sockets: %w (%s)", err, out.quote())
+		return nil, fmt.Errorf("the placeholder's root and listening sockets: %w", err)
 	}
 	want := 1 + len(listeners)
 	buf, oob := make([]byte, 1), make([]byte, unix.CmsgSpace(4*want))

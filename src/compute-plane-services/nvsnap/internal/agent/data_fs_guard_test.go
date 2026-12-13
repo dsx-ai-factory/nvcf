@@ -21,6 +21,8 @@ import (
 	logtest "github.com/sirupsen/logrus/hooks/test"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/metrics"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/toollog"
 )
 
 // fakeFS maps paths to a device; a path absent from it does not exist, and
@@ -344,6 +346,7 @@ func TestReportDataFSSetsGaugeAndLogsError(t *testing.T) {
 }
 
 func TestDataFSBlockedHandler(t *testing.T) {
+	t.Cleanup(toollog.Configure(t.TempDir(), "n0"))
 	v := DataFSVerdict{Result: DataFSOnImage, Reason: "nvsnap data checkpoints=/x is on /var/lib/containers/storage"}
 	srv := httptest.NewServer(dataFSBlockedHandler(v))
 	defer srv.Close()
@@ -366,9 +369,10 @@ func TestDataFSBlockedHandler(t *testing.T) {
 	if code != http.StatusServiceUnavailable {
 		t.Errorf("/ready=%d, want 503", code)
 	}
-	var got DataFSVerdict
-	if err := json.Unmarshal([]byte(body), &got); err != nil || got.Reason != v.Reason || got.Result != DataFSOnImage {
-		t.Errorf("/ready body %q, want the verdict", body)
+	var got report.Failure
+	if err := json.Unmarshal([]byte(body), &got); err != nil || got.Code != codeDataFSBlocked || len(got.Refs) != 1 ||
+		strings.Contains(body, v.Reason) {
+		t.Errorf("/ready body %q, want the failure and its log, not the verdict's reason", body)
 	}
 	if code, _ := get("/v1/checkpoint"); code != http.StatusServiceUnavailable {
 		t.Errorf("/v1/checkpoint=%d, want 503: a blocked agent serves no API", code)

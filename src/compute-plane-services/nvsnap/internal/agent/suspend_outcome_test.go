@@ -22,11 +22,11 @@ import (
 // gpushareToolEnv does, with the tool's output in the message.
 func toolErr(t *testing.T, script string) error {
 	t.Helper()
-	out, err := exec.CommandContext(t.Context(), "sh", "-c", script).CombinedOutput() //nolint:gosec // fixed scripts of this test
+	_, err := runTool(t.Context(), exec.CommandContext(t.Context(), "sh", "-c", script), []string{"suspend", "7"}) //nolint:gosec // fixed scripts of this test
 	if err == nil {
 		t.Fatalf("%q succeeded", script)
 	}
-	return fmt.Errorf("%s suspend 7: %w (output: %s)", gpushareToolName, err, strings.TrimSpace(string(out)))
+	return err
 }
 
 // A suspend that exited rolled back unless the tool says its rollback
@@ -125,15 +125,15 @@ func TestGPUShareSuspendOutlivesTheCapture(t *testing.T) {
 func TestRunDump(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	out, err := runDump(ctx, 10*time.Second, nil, "sh", "-c", "sleep 0.2; echo dumped")
-	if err != nil || strings.TrimSpace(string(out)) != "dumped" {
-		t.Errorf("a dump under a cancelled caller: %q, %v", out, err)
+	err := runDump(ctx, 10*time.Second, nil, "sh", "-c", "sleep 0.2")
+	if err != nil {
+		t.Errorf("a dump under a cancelled caller: %v", err)
 	}
-	_, err = runDump(t.Context(), 100*time.Millisecond, nil, "sleep", "5")
+	err = runDump(t.Context(), 100*time.Millisecond, nil, "sleep", "5")
 	if !errors.Is(err, errSourceLeftLocked) || !sourceMustBeReplaced(err) {
 		t.Errorf("a dump past its deadline: %v, want errSourceLeftLocked", err)
 	}
-	_, err = runDump(t.Context(), 10*time.Second, nil, "sh", "-c", "exit 1")
+	err = runDump(t.Context(), 10*time.Second, nil, "sh", "-c", "exit 1")
 	if err == nil || sourceMustBeReplaced(err) {
 		t.Errorf("a dump that failed by itself (CRIU cleaned up): %v", err)
 	}
@@ -144,11 +144,11 @@ func TestRunDump(t *testing.T) {
 func TestSourceMustBeReplaced(t *testing.T) {
 	for _, e := range []error{errSourceLeftSuspended, errSourceLeftLocked} {
 		wrapped := fmt.Errorf("member 1: %w", e)
-		if !sourceMustBeReplaced(wrapped) || !sourceMustBeReplacedText("agent said: "+wrapped.Error()) {
+		if !sourceMustBeReplaced(wrapped) || !replacedAcrossTheWire(wrapped) {
 			t.Errorf("%v not recognised", e)
 		}
 	}
-	if sourceMustBeReplaced(errors.New("criu dump failed")) || sourceMustBeReplacedText("criu dump failed") {
+	if sourceMustBeReplaced(errors.New("criu dump failed")) || replacedAcrossTheWire(errors.New("criu dump failed")) {
 		t.Error("an ordinary failure asks for the workload to be replaced")
 	}
 }
@@ -196,7 +196,7 @@ func TestGPUShareSuspendPastTheOutputBoundIsSuspended(t *testing.T) {
 			return "", nil
 		}
 		script := fmt.Sprintf(`head -c %d /dev/zero | tr '\0' 'x'; echo; echo suspended`, toolOutputMax+1<<20)
-		return runTool(exec.CommandContext(ctx, "sh", "-c", script), args)
+		return runTool(t.Context(), exec.CommandContext(ctx, "sh", "-c", script), args)
 	})
 	gpus, suspended, err := gpushareSuspend(t.Context(), 1, []int{7}, "", logrus.NewEntry(logrus.New()))
 	if !suspended || err != nil || gpus != "GPU-1\n" || !stopped {
@@ -227,7 +227,7 @@ func TestGPUShareStopPastTheOutputBound(t *testing.T) {
 				if script == "" {
 					return "GPU-1\n", nil
 				}
-				return runTool(exec.CommandContext(ctx, "sh", "-c", script), args)
+				return runTool(t.Context(), exec.CommandContext(ctx, "sh", "-c", script), args)
 			})
 			_, suspended, err := gpushareSuspend(t.Context(), 1, []int{7}, "", logrus.NewEntry(logrus.New()))
 			if (err != nil) != c.wantErr || suspended != c.wantSusp {
@@ -238,12 +238,11 @@ func TestGPUShareStopPastTheOutputBound(t *testing.T) {
 }
 
 // Whether a failed suspend's rollback failed is read from the tool's
-// output as it printed it: neither the cap on failure lines nor a secret's
-// shape before the marker, which the redactor takes to the text's end,
-// hides it in the error's text.
+// output as it printed it: neither many failure lines nor a secret's
+// shape before the marker hides it.
 func TestSuspendFailureReadsTheRawOutput(t *testing.T) {
 	var pre strings.Builder
-	for i := 0; i < toolFailureMax+5; i++ {
+	for i := 0; i < 50; i++ {
 		fmt.Fprintf(&pre, "pid=%d lock: err failed %d\n", 100+i, i)
 	}
 	for name, before := range map[string]string{
@@ -255,7 +254,7 @@ func TestSuspendFailureReadsTheRawOutput(t *testing.T) {
 		if err := os.WriteFile(f, []byte(pre.String()+before+suspendRollbackFailed+": the workload may be stuck (errors above)\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		_, err := runTool(exec.CommandContext(t.Context(), "sh", "-c", `cat < "$1" >&2; exit 1`, "sh", f), []string{"suspend"})
+		_, err := runTool(t.Context(), exec.CommandContext(t.Context(), "sh", "-c", `cat < "$1" >&2; exit 1`, "sh", f), []string{"suspend"})
 		if err == nil {
 			t.Fatal("no error")
 		}
@@ -264,7 +263,7 @@ func TestSuspendFailureReadsTheRawOutput(t *testing.T) {
 		}
 	}
 	// Without the marker, a suspend that exited is rolled back.
-	_, err := runTool(exec.CommandContext(t.Context(), "sh", "-c", "echo 'suspend failed; rolled back' >&2; exit 1"), []string{"suspend"})
+	_, err := runTool(t.Context(), exec.CommandContext(t.Context(), "sh", "-c", "echo 'suspend failed; rolled back' >&2; exit 1"), []string{"suspend"})
 	if got := suspendFailure(err); errors.Is(got, errSourceLeftSuspended) {
 		t.Errorf("rolled back reported left suspended: %v", got)
 	}

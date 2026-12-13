@@ -34,7 +34,9 @@ import (
 	"github.com/sirupsen/logrus"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/checkpointstore"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/runtime"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/toollog"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
@@ -1921,21 +1923,27 @@ func TestTenantPodNodes_SkipsRestoringPlaceholders(t *testing.T) {
 	}
 }
 
-// A server that exits before listening reports why: its exit status and
-// the last line of its stderr.
+// A server that exits before listening reports its exit status, and its
+// stderr is in the tool log, not the error.
 func TestServeExitError_CarriesTheReason(t *testing.T) {
+	t.Cleanup(toollog.Configure(t.TempDir(), "n0"))
 	cmd := exec.Command("sh", "-c", "echo 'nvstor-peer: opening devices' >&2; echo 'nvstor-peer: bind [fdcd::1]:9890: Cannot assign requested address' >&2; exit 1")
 	var stderr bytes.Buffer
 	cmd.Stderr = &limitedBuffer{buf: &stderr, max: 64 << 10}
 	_ = cmd.Run()
-	err := serveExitError(cmd, stderr.String())
-	if !strings.Contains(err.Error(), "Cannot assign requested address") || !strings.Contains(err.Error(), "exit status 1") ||
-		strings.Contains(err.Error(), "opening devices") {
-		t.Errorf("error %q, want the exit status and the last stderr line", err)
+	err := serveExitError(t.Context(), cmd, stderr.String())
+	if strings.Contains(err.Error(), "Cannot assign requested address") || !strings.Contains(err.Error(), "exit=1") ||
+		!report.HasCode(err, codeRailsServeExited) {
+		t.Errorf("error %q, want its code and exit, not its stderr", err)
+	}
+	if refs := report.RefsOf(err); len(refs) != 1 {
+		t.Errorf("error %q names no tool log", err)
+	} else if b, rerr := os.ReadFile(toollog.Path(refs[0])); rerr != nil || !strings.Contains(string(b), "Cannot assign requested address") {
+		t.Errorf("tool log %q, %v", b, rerr)
 	}
 	quiet := exec.Command("true")
 	_ = quiet.Run()
-	if err := serveExitError(quiet, ""); !strings.Contains(err.Error(), "nothing on stderr") {
+	if err := serveExitError(t.Context(), quiet, ""); !strings.Contains(err.Error(), "nothing on stderr") {
 		t.Errorf("error %q", err)
 	}
 }

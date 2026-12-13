@@ -6,44 +6,11 @@ package agent
 import (
 	"bytes"
 	"context"
-	"net/http"
-	"net/http/httptest"
 	"strings"
 	"testing"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
-
-// TestRedactErrors_LongReplyHidesItsKeys sends a 502 whose error holds a
-// password field and an opaque API key separated by an escaped line
-// break (\n, two characters), alone and after routine diagnostics, on
-// both sides of 64 KiB: no part of the body is left unredacted, so
-// neither key is in it.
-func TestRedactErrors_LongReplyHidesItsKeys(t *testing.T) {
-	const pass, key = "QzP16hunter2", "QzP16k9Xv2LmQ8rTz"
-	diag := "cascade: peer n7 tier rack: GET /v1/checkpoints/ck-42/files: 404 Not Found; retrying in 2s\n"
-	fields := []string{
-		`password=` + pass + `\napi_key=` + key,
-		`"password": "` + pass + `"\n"api_key": "` + key + `"`,
-		`password: ` + pass + `\napi_key: ` + key,
-		`password=` + pass + `\nAPI_KEY ` + key,
-	}
-	for _, f := range fields {
-		for _, n := range []int{0, 600, 700, 900, 2000} {
-			body := strings.Repeat(diag, n) + "ensure-local cascade failed: " + f
-			h := redactErrors(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-				http.Error(w, body, http.StatusBadGateway)
-			}))
-			rec := httptest.NewRecorder()
-			h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/checkpoints/ck-42/ensure-local", nil))
-			got := rec.Body.String()
-			if rec.Code != http.StatusBadGateway || strings.Contains(got, pass) || strings.Contains(got, key) {
-				t.Errorf("%d-byte 502 (%q after %d diagnostic lines): status %d, keys left: %v, %v",
-					len(body), f, n, rec.Code, strings.Contains(got, pass), strings.Contains(got, key))
-			}
-		}
-	}
-}
 
 // TestFirstFailedRunCutScanStaysPartial puts the first failed run's fatal
 // line past the scan's byte bound: the scan is cut, so it is not the

@@ -293,11 +293,8 @@ func nsenterIptables(pid int, tool string, args ...string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), iptablesStepTimeout)
 	defer cancel()
 	netns := "--net=" + hostProcBase() + "/" + strconv.Itoa(pid) + "/ns/net"
-	out, err := runBounded(exec.CommandContext(ctx, "nsenter", append([]string{netns, "--", tool, "-w"}, args...)...)) //nolint:gosec // fixed tool; addresses parsed as IPs
-	if err != nil {
-		return fmt.Errorf("%w (%s)", err, out.quote())
-	}
-	return nil
+	err := runCaptured(ctx, tool, tool, exec.CommandContext(ctx, "nsenter", append([]string{netns, "--", tool, "-w"}, args...)...)) //nolint:gosec // fixed tool; addresses parsed as IPs
+	return err
 }
 
 // nsenterRun runs argv in the network namespace of host pid pid.
@@ -305,11 +302,8 @@ func nsenterRun(pid int, argv ...string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), iptablesStepTimeout)
 	defer cancel()
 	netns := "--net=" + hostProcBase() + "/" + strconv.Itoa(pid) + "/ns/net"
-	out, err := runBounded(exec.CommandContext(ctx, "nsenter", append([]string{netns, "--"}, argv...)...)) //nolint:gosec // fixed commands; addresses parsed as IPs
-	if err != nil {
-		return fmt.Errorf("%w (%s)", err, out.quote())
-	}
-	return nil
+	err := runCaptured(ctx, "nsenter", toolStep(argv[0]), exec.CommandContext(ctx, "nsenter", append([]string{netns, "--"}, argv...)...)) //nolint:gosec // fixed commands; addresses parsed as IPs
+	return err
 }
 
 // podWithIP names the pod of the cluster, other than skip ("namespace/name"),

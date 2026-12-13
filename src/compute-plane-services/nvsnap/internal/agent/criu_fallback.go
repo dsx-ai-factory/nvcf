@@ -42,7 +42,7 @@ import (
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/metrics"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/modelvolume"
-	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/redact"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/rootfsonly"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 )
@@ -400,16 +400,17 @@ func (c *criuAutoRestorer) forgetFallback(uid types.UID) {
 // failedStart returns the last failed termination of the pod's GPU
 // container once it has failed gpushareFailedStarts times, and the pod is
 // not Ready: "" otherwise.
-func failedStart(pod *corev1.Pod) string {
+func failedStart(pod *corev1.Pod) report.Safe {
 	name, t, failures := lastFailure(pod)
 	if t == nil || failures < gpushareFailedStarts {
-		return ""
+		return report.Safe{}
 	}
-	s := fmt.Sprintf("container %s failed %d times; last: %s, exit code %d, signal %d", name, failures, kubeReasonOf(t.Reason), t.ExitCode, t.Signal)
+	s := report.Join(report.Msg("container"), report.Name(name), report.Msg("failed"), report.Int(failures), report.Msg("times; last:"),
+		kubeReasonOf(t.Reason), report.Msg(", exit code"), report.Int(t.ExitCode), report.Msg(", signal"), report.Int(t.Signal))
 	// The termination message is the workload's own text: only the
 	// failures it shows are kept (tenant_text.go).
 	if sigs := scanText(t.Message); len(sigs) > 0 {
-		s += "; its termination message shows " + formatSignatures(sigs)
+		s = report.Join(s, report.Msg("; its termination message shows"), signaturesSafe(sigs))
 	}
 	return s
 }
@@ -467,9 +468,9 @@ const killEventSlack = 5 * time.Second
 // its end (killEventSlack after it); "" when no event of t says so or the
 // events cannot be read. Exit code 137 alone does not tell a probe's kill
 // from any other SIGKILL, and an earlier run's kill is not t's.
-func (a *Agent) kubeletKill(ctx context.Context, pod *corev1.Pod, container string, t *corev1.ContainerStateTerminated) string {
+func (a *Agent) kubeletKill(ctx context.Context, pod *corev1.Pod, container string, t *corev1.ContainerStateTerminated) report.Safe {
 	if a.kubeClient == nil || t == nil || t.StartedAt.IsZero() || t.FinishedAt.IsZero() {
-		return ""
+		return report.Safe{}
 	}
 	during := func(e *corev1.Event) bool {
 		// A repeated event keeps its first and its last time: it belongs to
@@ -485,7 +486,7 @@ func (a *Agent) kubeletKill(ctx context.Context, pod *corev1.Pod, container stri
 	evs, err := a.kubeClient.CoreV1().Events(pod.Namespace).List(ctx, metav1.ListOptions{FieldSelector: "involvedObject.uid=" + string(pod.UID)})
 	if err != nil {
 		a.log.WithError(err).WithField("pod", pod.Namespace+"/"+pod.Name).Debug("cannot read the pod's events for why it was killed")
-		return ""
+		return report.Safe{}
 	}
 	fieldPath := "spec.containers{" + container + "}"
 	var killing, unhealthy *corev1.Event
@@ -506,16 +507,16 @@ func (a *Agent) kubeletKill(ctx context.Context, pod *corev1.Pod, container stri
 		}
 	}
 	if killing == nil {
-		return ""
+		return report.Safe{}
 	}
 	// Their messages are kept only as tenant_text.go keeps an event's: as
 	// signatures (a probe's Killing names the probe's kind; the probe
 	// failure's message quotes the probe's output).
-	why := "the kubelet: " + eventShapeOf(killing).String()
+	why := report.Join(report.Msg("the kubelet:"), eventShapeOf(killing).Safe())
 	if unhealthy != nil && !eventTime(unhealthy).After(eventTime(killing)) {
-		why += ", after " + eventShapeOf(unhealthy).String()
+		why = report.Join(why, report.Msg(", after"), eventShapeOf(unhealthy).Safe())
 	}
-	return truncateMiddle(why, terminationMessageMax)
+	return why.Cut(terminationMessageMax)
 }
 
 // eventTime is when an event last happened.
@@ -543,7 +544,7 @@ func (c *criuAutoRestorer) considerGPUShareFailure(ctx context.Context, pod *cor
 	}
 	c.logFirstFailedRun(ctx, pod)
 	failure := failedStart(pod)
-	if failure == "" {
+	if failure.IsZero() {
 		return
 	}
 	withLib := c.a.gpushareEnabledFor(pod)
@@ -558,11 +559,11 @@ func (c *criuAutoRestorer) considerGPUShareFailure(ctx context.Context, pod *cor
 	// Once per pod: the events say why a SIGKILL came, which its exit code
 	// does not.
 	if name, t, _ := lastFailure(pod); killedFromOutside(t) {
-		if why := c.a.kubeletKill(ctx, pod, name, t); why != "" {
-			failure += "; " + why
+		if why := c.a.kubeletKill(ctx, pod, name, t); !why.IsZero() {
+			failure = report.Join(failure, report.Msg(";"), why)
 		}
 	}
-	log := c.a.log.WithFields(logrus.Fields{"pod": pod.Namespace + "/" + pod.Name, "failure": failure})
+	log := c.a.log.WithFields(logrus.Fields{"pod": pod.Namespace + "/" + pod.Name, "failure": failure.String()})
 	key, ordinal, err := c.a.podFallbackKey(ctx, pod)
 	if err != nil {
 		log.WithError(err).Info("gpushare: a pod failed to start; its configuration cannot be named, so it is not marked")
@@ -579,7 +580,7 @@ func (c *criuAutoRestorer) considerGPUShareFailure(ctx context.Context, pod *cor
 	log = log.WithField("criuGroup", key)
 	// A pod on a faulty GPU fails with the library or without it: its
 	// failure says nothing about the library, either way.
-	if onFaultyGPU(c.a.onPodGPUFault(ctx, pod, gpuContainer(pod), errors.New(failure), log)) != nil {
+	if onFaultyGPU(c.a.onPodGPUFault(ctx, pod, gpuContainer(pod), report.New(codeGPUShareFailed, failure), log)) != nil {
 		log.Warn("gpushare: the pod failed on a faulty GPU; that says nothing about the library, so its configuration is left as it is")
 		return
 	}
@@ -640,7 +641,7 @@ func (c *criuAutoRestorer) considerGPUShareFailure(ctx context.Context, pod *cor
 // not start under the library with bundle. A usable record (its pods
 // restore and never start under the library), one being captured, or one
 // whose mark was cleared under bundle, is left alone.
-func markGPUShare(d map[string]string, bundle, failure string, now time.Time) bool {
+func markGPUShare(d map[string]string, bundle string, failure report.Safe, now time.Time) bool {
 	if recordUsable(d) || d[groupGPUShareClearedKey] == bundle {
 		return false
 	}
@@ -649,7 +650,7 @@ func markGPUShare(d map[string]string, bundle, failure string, now time.Time) bo
 		d[groupGPUSharePreviousKey] = d["state"]
 	case criuGroupStateGPUShareFailed:
 		if d[groupAgentBundleKey] == bundle {
-			d[groupGPUShareFailureKey] = recordText(failure)
+			setFailure(d, groupGPUShareFailureKey, failure)
 			return true
 		}
 	case criuGroupStateCapturing:
@@ -662,12 +663,12 @@ func markGPUShare(d map[string]string, bundle, failure string, now time.Time) bo
 		return false
 	}
 	d["state"], d[groupAgentBundleKey] = criuGroupStateGPUShareFailed, bundle
-	d[groupGPUShareFailureKey] = recordText(failure)
+	setFailure(d, groupGPUShareFailureKey, failure)
 	return true
 }
 
 // clearGPUShare undoes the mark of bundle on d.
-func clearGPUShare(d map[string]string, bundle, failure string) bool {
+func clearGPUShare(d map[string]string, bundle string, failure report.Safe) bool {
 	if d["state"] != criuGroupStateGPUShareFailed || d[groupAgentBundleKey] != bundle {
 		return false
 	}
@@ -677,7 +678,7 @@ func clearGPUShare(d map[string]string, bundle, failure string) bool {
 		d["state"] = criuGroupStateFailed
 	}
 	d[groupGPUShareClearedKey] = bundle
-	d[groupGPUShareFailureKey] = recordText("without the library too: " + failure)
+	setFailure(d, groupGPUShareFailureKey, report.Join(report.Msg("without the library too:"), failure))
 	delete(d, groupGPUSharePreviousKey)
 	return true
 }
@@ -686,7 +687,7 @@ func clearGPUShare(d map[string]string, bundle, failure string) bool {
 // through an alias), creating it when there is none, and keeps the failed
 // pod's evidence (gpushare_evidence.go) and process configuration
 // (markFailedConfiguration; pod is rank ordinal) with the mark.
-func (c *criuAutoRestorer) markGPUShareFailed(ctx context.Context, key, bundle, failure string, evidence redact.Record, pod *corev1.Pod, ordinal int) (bool, error) {
+func (c *criuAutoRestorer) markGPUShareFailed(ctx context.Context, key, bundle string, failure, evidence report.Safe, pod *corev1.Pod, ordinal int) (bool, error) {
 	cms := c.a.kubeClient.CoreV1().ConfigMaps(c.a.criuFailedNamespace())
 	target := key
 	if cm, err := cms.Get(ctx, criuGroupConfigMapName(key), metav1.GetOptions{}); err == nil && cm.Data["state"] == criuGroupStateAlias {
@@ -724,7 +725,7 @@ func (c *criuAutoRestorer) markGPUShareFailed(ctx context.Context, key, bundle, 
 // clearGPUShareFailed clears the mark of bundle on the group record of key
 // (its instance's through an alias), keeping the failed pod's evidence
 // (gpushare_evidence.go) beside the one the mark kept.
-func (c *criuAutoRestorer) clearGPUShareFailed(ctx context.Context, key, bundle, failure string, evidence redact.Record) (bool, error) {
+func (c *criuAutoRestorer) clearGPUShareFailed(ctx context.Context, key, bundle string, failure, evidence report.Safe) (bool, error) {
 	cms := c.a.kubeClient.CoreV1().ConfigMaps(c.a.criuFailedNamespace())
 	target := key
 	cm, err := cms.Get(ctx, criuGroupConfigMapName(key), metav1.GetOptions{})
@@ -1160,7 +1161,7 @@ func treeState(root string) (map[string]entryState, error) {
 
 // errCachedirChanged is a cachedir that changed while it was captured:
 // nothing is captured, and a later event tries again.
-var errCachedirChanged = errors.New("the cachedir changed while it was captured")
+var errCachedirChanged = report.Sentinel(report.NewCode("CACHEDIR_CHANGED"), report.Msg("the cachedir changed while it was captured"))
 
 // beforeCachedirWalk runs between the resolution of the denied paths and
 // the walk; a test hook.
@@ -1291,7 +1292,7 @@ func (a *Agent) cachedirDenials(ctx context.Context, pod *corev1.Pod) ([]webhook
 
 // errCachedirRetry is a judgment that could not be made now (the API did
 // not answer): the capture is not kept, and is tried on a later event.
-var errCachedirRetry = errors.New("cannot judge the cachedir now")
+var errCachedirRetry = report.Sentinel(report.NewCode("CACHEDIR_RETRY"), report.Msg("cannot judge the cachedir now"))
 
 // ended reports an error reading a /proc entry of a process that is gone.
 func ended(err error) bool {

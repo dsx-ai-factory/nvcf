@@ -38,6 +38,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
 	"github.com/gorilla/mux"
 	"github.com/sirupsen/logrus"
 )
@@ -176,7 +177,7 @@ func (a *Agent) freezeHandler(w http.ResponseWriter, r *http.Request) {
 	case "hold":
 		// POST ?container=&keep=: freeze the member's pod (pod_hold.go).
 		if r.Method != http.MethodPost {
-			http.Error(w, "hold is POST", http.StatusMethodNotAllowed)
+			fail(w, http.StatusMethodNotAllowed, codeMethodNotAllowed, report.Msg("hold is POST"))
 			return
 		}
 		q := r.URL.Query()
@@ -185,7 +186,7 @@ func (a *Agent) freezeHandler(w http.ResponseWriter, r *http.Request) {
 			if errors.Is(err, errHoldReleased) {
 				code = http.StatusConflict
 			}
-			http.Error(w, err.Error(), code)
+			failErr(w, code, err, codeInternal)
 			return
 		}
 		w.WriteHeader(http.StatusNoContent)
@@ -203,11 +204,11 @@ func (a *Agent) freezeHandler(w http.ResponseWriter, r *http.Request) {
 				name = "go"
 			}
 			if err := os.MkdirAll(dir, 0o755); err != nil {
-				http.Error(w, err.Error(), http.StatusInternalServerError)
+				failErr(w, http.StatusInternalServerError, err, codeInternal)
 				return
 			}
 			if err := os.WriteFile(filepath.Join(dir, name), nil, 0o644); err != nil {
-				http.Error(w, err.Error(), http.StatusInternalServerError)
+				failErr(w, http.StatusInternalServerError, err, codeInternal)
 				return
 			}
 			w.WriteHeader(http.StatusNoContent)
@@ -583,7 +584,7 @@ func postNoContent(ctx context.Context, client *http.Client, u string) error {
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode/100 != 2 {
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return fmt.Errorf("%s: %s", resp.Status, quoteOutput(b))
+		return peerBodyFailure(ctx, "group-freeze", resp.StatusCode, b)
 	}
 	return nil
 }

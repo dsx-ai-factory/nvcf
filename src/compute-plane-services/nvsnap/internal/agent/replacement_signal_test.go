@@ -5,143 +5,70 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 
-	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/redact"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
 )
 
-// A peer's checkpoint error whose diagnostic fills the quote still says
-// its source must be replaced: groupCheckpoint reads that from the error's
-// text (sourceMustBeReplacedText), and the cut must not drop it.
+// A peer's checkpoint failure says its source must be replaced by its
+// Code: groupCheckpoint reads that (sourceMustBeReplaced), whatever else
+// the failure carried.
 func TestPostCheckpointKeepsTheReplacementSignal(t *testing.T) {
-	filler := strings.Repeat("criu: Error (compel/src/lib/infect.c:1234): diagnostic line\n", 600) // ~36 KiB
-	for name, tail := range map[string]string{
-		"suspended": errSourceLeftSuspended.Error(),
-		"locked":    errSourceLeftLocked.Error(),
-		"exited":    errWorkloadExited.Error() + ": " + workloadExitedReplaced,
+	exited := markWorkloadExited(errSourceLeftSuspended)
+	for name, cause := range map[string]error{
+		"suspended": errSourceLeftSuspended,
+		"locked":    errSourceLeftLocked,
+		"exited":    exited,
+		"wrapped":   errors.Join(errors.New("criu-v2 pid-namespace dump"), errSourceLeftLocked),
 	} {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			http.Error(w, "capture: "+filler+tail, http.StatusInternalServerError)
+			writeFailure(w, http.StatusInternalServerError, report.FailureOf(cause, codeCaptureFailed))
 		}))
 		_, err := postCheckpoint(context.Background(), srv.Client(), srv.URL, CheckpointRequest{})
 		srv.Close()
-		if err == nil || !sourceMustBeReplacedText(err.Error()) {
-			t.Errorf("%s: the replacement signal is lost from the peer's error (%d bytes)", name, len(errText(err)))
-		}
-		if len(errText(err)) > quotedOutputMax+redactHeadMargin+1024 {
-			t.Errorf("%s: the quoted error is %d bytes", name, len(errText(err)))
-		}
-	}
-	// The signals lead the quote, short or cut: what the body leaves open
-	// before them cannot take them (TestReplacementSignalSurvivesASink).
-	if got := quoteOutput([]byte("x: " + errSourceLeftLocked.Error())); !strings.HasPrefix(got, errSourceLeftLocked.Error()+": ") {
-		t.Errorf("quoteOutput of a short body = %q", got)
-	}
-	// A body that says nothing of a replacement gains nothing.
-	if got := quoteOutput([]byte(filler)); sourceMustBeReplacedText(got) || strings.Contains(got, " ... ") {
-		t.Errorf("quoteOutput of a diagnostic gained a signal: %q", got[max(0, len(got)-80):])
-	}
-}
-
-func errText(err error) string {
-	if err == nil {
-		return ""
-	}
-	return err.Error()
-}
-
-var replacementSignalTexts = map[string]string{
-	"locked":    errSourceLeftLocked.Error(),
-	"suspended": errSourceLeftSuspended.Error(),
-	"exited":    errWorkloadExited.Error() + ": " + workloadExitedReplaced,
-}
-
-// The signal survives quoteOutput and then a sink's redact.String (the
-// peer's HTTP error reply is redacted again), for heads that end inside
-// an unclosed value or quote, cut or not (review, pass m).
-func TestReplacementSignalSurvivesASink(t *testing.T) {
-	fill := strings.Repeat("criu: diag line\n", 1100) // ~17.6 KiB
-	for name, sig := range replacementSignalTexts {
-		for pname, pre := range map[string]string{
-			"plain":            fill,
-			"unclosed-dq":      fill[:quotedOutputMax-40] + `token="abc ` + strings.Repeat("y", 3000) + "\n",
-			"unclosed-sq":      fill[:quotedOutputMax-40] + `password: 'abc ` + strings.Repeat("y", 3000) + "\n",
-			"unclosed-esc":     fill[:quotedOutputMax-40] + `{\\\"password\\\":\\\"abc ` + strings.Repeat("y", 3000) + "\n",
-			"unclosed-esc-sig": fill[:quotedOutputMax-40] + `{\\\"password\\\":\\\"abc `,
-			"yaml":             fill[:quotedOutputMax-40] + "password: |\n  abc\n  " + strings.Repeat("y", 3000) + "\n",
-			"bearer":           fill[:quotedOutputMax-40] + "Authorization: Bearer ",
-			"sig-on-key-line":  fill + "token: ",
-			"short-unclosed":   `password="`,
-			"short-unclosed-2": `x \\\"token\\\": \\\"`,
-		} {
-			s := pre + sig + "\n"
-			q := quoteOutput([]byte(s))
-			if !sourceMustBeReplacedText(q) {
-				t.Errorf("%s/%s: quoteOutput lost the signal: ...%q", name, pname, q[max(0, len(q)-200):])
-				continue
-			}
-			// The error text crosses a peer's HTTP reply (redacted) and
-			// lands in a member's Error, read again.
-			w := redact.String("capture: " + q)
-			if !sourceMustBeReplacedText(w) {
-				t.Errorf("%s/%s: the sink's redaction lost the appended signal: ...%q", name, pname, w[max(0, len(w)-200):])
-			}
+		if err == nil || !sourceMustBeReplaced(err) {
+			t.Errorf("%s: the replacement signal is lost from the peer's failure: %v", name, err)
 		}
 	}
 }
 
-// A body with no whole signal gains none: half of one, or the exited
-// text without its replacement, is no signal (quoteOutput forges none).
+// A reply that is no Failure (text a proxy, or anything but an agent,
+// wrote) is a PEER_FAILED: its text, whatever it says, is no signal, and
+// it stays in the tool log.
 func TestReplacementSignalNotForged(t *testing.T) {
-	half := errSourceLeftLocked.Error()[:20]
-	s := strings.Repeat("z ", 9000) + half + " password=abc " + errSourceLeftLocked.Error()[20:]
-	q := quoteOutput([]byte(s))
-	if sourceMustBeReplacedText(q) && !sourceMustBeReplacedText(s) {
-		t.Errorf("forged: %q", q[len(q)-200:])
+	body := "capture: " + strings.Repeat("diag\n", 100) + errSourceLeftSuspended.Error() + "\n" + errSourceLeftLocked.Error()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(body))
+	}))
+	defer srv.Close()
+	_, err := postCheckpoint(context.Background(), srv.Client(), srv.URL, CheckpointRequest{})
+	if err == nil || sourceMustBeReplaced(err) {
+		t.Errorf("a text reply made a replacement signal: %v", err)
 	}
-	// exited needs both texts; only one present gains nothing.
-	s = strings.Repeat("z ", 9000) + errWorkloadExited.Error()
-	if q := quoteOutput([]byte(s)); sourceMustBeReplacedText(q) {
-		t.Errorf("exited alone made a signal")
+	if !report.HasCode(err, codePeerFailed) {
+		t.Errorf("a text reply is %v, want %s", err, codePeerFailed)
+	}
+	if strings.Contains(err.Error(), "diag") {
+		t.Errorf("the peer's text reached the error: %v", err)
+	}
+	// A Failure of a code no agent has is UNKNOWN, no signal.
+	srv2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(`{"code":"SOURCE_LEFT_SUSPENDED_NOT","detail":"` + errSourceLeftSuspended.Error() + `"}`))
+	}))
+	defer srv2.Close()
+	if _, err := postCheckpoint(context.Background(), srv2.Client(), srv2.URL, CheckpointRequest{}); err == nil || sourceMustBeReplaced(err) {
+		t.Errorf("an unknown code made a replacement signal: %v", err)
 	}
 }
 
-// redactHead keeps no secret its cut splits, at the escape depths and
-// shapes the redactor reads (escaped JSON, escaped block scalars,
-// escaped key boundaries), wherever the cut falls near it.
-func TestRedactHeadEscapedStraddle(t *testing.T) {
-	leaks := 0
-	// The cut's place, not the text's size, is what is tested: a short
-	// window costs the same cases a fraction of quotedOutputMax's time.
-	for _, n := range []int{64, 400, 2048} {
-		for _, sh := range []string{
-			`{\\\"password\\\":\\\"QzHa QzHb QzHc\\\"}`,
-			`\\\\\\\"token\\\\\\\": \\\\\\\"QzHa QzHb\\\\\\\"`,
-			`{\\'password\\':\\'QzHa it's QzHb\\'}`,
-			`\\\"client_secret\\\": QzHaQzHbQzHc`,
-			"password: | # c\n  QzHa\n  QzHb\n",
-			`password: | # c\n  QzHa\n  QzHb\n`,
-			`\tpass: "QzHa QzHb"`,
-		} {
-			for k := -60; k < 60; k++ {
-				start := n - k
-				if start < 1 {
-					continue
-				}
-				fill := strings.Repeat("x ", start/2+1)[:start-1] + " "
-				out := redactHead(fill+sh+" tail tail", n)
-				if strings.Contains(out, "QzH") {
-					if leaks++; leaks <= 15 {
-						t.Errorf("n=%d k=%d sh=%q: %q", n, k, sh, out[max(0, strings.Index(out, "QzH")-60):])
-					}
-				}
-			}
-		}
-	}
-	if leaks > 0 {
-		t.Errorf("%d leaks", leaks)
-	}
+// replacedAcrossTheWire is sourceMustBeReplaced of err as a peer reads
+// it: the Failure the agent replies with.
+func replacedAcrossTheWire(err error) bool {
+	return sourceMustBeReplaced(report.FailureOf(err, codeCheckpointFailed).Err())
 }

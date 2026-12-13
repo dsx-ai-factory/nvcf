@@ -82,6 +82,9 @@ func Int[T Integer](v T) Safe {
 	return Safe{strconv.FormatUint(uint64(v), 10)}
 }
 
+// Times is "x<n>", a count of occurrences.
+func Times[T Integer](n T) Safe { return Safe{"x" + Int(n).s} }
+
 // Dur is d rounded to a millisecond.
 func Dur(d time.Duration) Safe { return Safe{d.Round(time.Millisecond).String()} }
 
@@ -134,7 +137,9 @@ func Reason(s string) Safe {
 	return Safe{OtherReason}
 }
 
-// Join is parts joined by spaces, the empty ones left out.
+// Join is parts joined by spaces, the empty ones left out: no space
+// before a part that starts with punctuation that follows a word (",",
+// ";", ":", ")"), nor after one that ends with "(".
 func Join(parts ...Safe) Safe { return joinWith(" ", parts) }
 
 // List is parts joined by "; ", the empty ones left out.
@@ -146,12 +151,17 @@ func joinWith(sep string, parts []Safe) Safe {
 		if p.s == "" {
 			continue
 		}
-		if b.Len() > 0 {
+		if b.Len() > 0 && (sep != " " || !glued(b.String(), p.s)) {
 			b.WriteString(sep)
 		}
 		b.WriteString(p.s)
 	}
 	return Safe{b.String()}
+}
+
+// glued is whether next follows prev in Join without a space.
+func glued(prev, next string) bool {
+	return strings.HasSuffix(prev, "(") || strings.ContainsRune(",;:)", rune(next[0]))
 }
 
 // KV is key=v.

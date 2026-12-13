@@ -1,0 +1,15 @@
+load("@rules_go//go:def.bzl", "go_library", "go_test")
+
+go_library(
+    name = "toollog",
+    srcs = ["toollog.go"],
+    importpath = "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/toollog",
+    visibility = ["//src/compute-plane-services/nvsnap:__subpackages__"],
+    deps = ["//src/compute-plane-services/nvsnap/internal/report"],
+)
+
+go_test(
+    name = "toollog_test",
+    srcs = ["toollog_test.go"],
+    embed = [":toollog"],
+)

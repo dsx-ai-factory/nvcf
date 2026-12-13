@@ -20,8 +20,6 @@ import (
 
 	"github.com/sirupsen/logrus"
 
-	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/metrics"
-
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -60,7 +58,7 @@ func TestGPUFaultWatch_FailsOnXid(t *testing.T) {
 	if !errors.Is(err, errXidFault) {
 		t.Fatalf("check = %v, want a GPU fault", err)
 	}
-	if got := metrics.Reason(err.Error()); got != "gpu_xid" {
+	if got := metricReason(err, codeInternal); got != "gpu_xid" {
 		t.Errorf("reason %q", got)
 	}
 	b, rerr := os.ReadFile(filepath.Join(dir, kernelGPUFaultsLog))
@@ -121,7 +119,7 @@ func TestMembersAfterResume(t *testing.T) {
 	if !errors.Is(err, errResumeStalled) || !strings.Contains(err.Error(), "812") {
 		t.Fatalf("one ended: %v, want a stall naming 812", err)
 	}
-	if got := metrics.Reason(err.Error()); got != "resume_stalled" {
+	if got := metricReason(err, codeInternal); got != "resume_stalled" {
 		t.Errorf("reason %q", got)
 	}
 	if sourceMustBeReplaced(err) {
@@ -190,10 +188,10 @@ func TestWatchMembersAfterResume_Failures(t *testing.T) {
 			if !errors.Is(err, errResumeStalled) || !strings.Contains(err.Error(), tc.want) || !strings.Contains(err.Error(), "ns/a") {
 				t.Fatalf("%v, want a stall naming ns/a and %q", err, tc.want)
 			}
-			if got := metrics.Reason(err.Error()); got != "resume_stalled" {
+			if got := metricReason(err, codeInternal); got != "resume_stalled" {
 				t.Errorf("reason %q", got)
 			}
-			if sourceMustBeReplacedText(err.Error()) {
+			if replacedAcrossTheWire(err) {
 				t.Error("a stall deletes the pods")
 			}
 		})
@@ -502,7 +500,7 @@ func TestGroupCheckpoint_LeaveRunningOpensOnceEveryMemberResumed(t *testing.T) {
 	if !errors.Is(err, errResumeStalled) || !strings.Contains(err.Error(), "ended before reporting resumed: ns/b") {
 		t.Fatalf("b failed without resuming: %v, want a stall naming ns/b", err)
 	}
-	if sourceMustBeReplacedText(err.Error()) {
+	if replacedAcrossTheWire(err) {
 		t.Errorf("an unsynced open deletes the pods: %v", err)
 	}
 }

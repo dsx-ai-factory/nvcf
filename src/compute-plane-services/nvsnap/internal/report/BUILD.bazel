@@ -1,0 +1,17 @@
+load("@rules_go//go:def.bzl", "go_library", "go_test")
+
+go_library(
+    name = "report",
+    srcs = ["report.go"],
+    importpath = "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report",
+    visibility = ["//src/compute-plane-services/nvsnap:__subpackages__"],
+)
+
+go_test(
+    name = "report_test",
+    srcs = [
+        "msg_compile_test.go",
+        "report_test.go",
+    ],
+    embed = [":report"],
+)

@@ -1037,7 +1037,7 @@ func TestDriveFabric_OpenOnceEveryMemberResumed(t *testing.T) {
 	}
 	ds.set(0)
 	ds.set(1)
-	if out := <-res; !out.Opened || out.OpenAborted != "" {
+	if out := <-res; !out.Opened || !out.OpenAborted.IsZero() {
 		t.Errorf("outcome = %+v, want opened", out)
 	}
 }
@@ -1071,7 +1071,7 @@ func TestDriveFabric_OpenAbortsAtTheDeadline(t *testing.T) {
 	ds.set(0)
 	ds.set(1)
 	out := <-res
-	if out.Opened || !strings.HasSuffix(out.OpenAborted, ": b") {
+	if out.Opened || !strings.HasSuffix(out.OpenAborted.String(), ": b") {
 		t.Errorf("outcome = %+v, want aborted naming b", out)
 	}
 }
@@ -1092,7 +1092,7 @@ func TestDriveFabric_OpenAbortsWhenAMemberEndsWithoutResuming(t *testing.T) {
 		t.Errorf("a got %v", o)
 	}
 	ds.set(0)
-	if out := <-res; out.Opened || !strings.HasSuffix(out.OpenAborted, "ended before reporting resumed: b") {
+	if out := <-res; out.Opened || !strings.HasSuffix(out.OpenAborted.String(), "ended before reporting resumed: b") {
 		t.Errorf("outcome = %+v, want aborted naming b", out)
 	}
 }
@@ -1151,7 +1151,7 @@ func TestDriveFabric_OpenInFlightIsNotOvertakenByAbort(t *testing.T) {
 		t.Errorf("b got %v, want the open a got", o)
 	}
 	ds.set(1)
-	if out := <-res; !out.Opened || out.OpenAborted != "" {
+	if out := <-res; !out.Opened || !out.OpenAborted.IsZero() {
 		t.Errorf("outcome = %+v", out)
 	}
 }

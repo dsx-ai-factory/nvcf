@@ -33,7 +33,7 @@ func fakeMX(t *testing.T, fail map[string]bool) *[]string {
 		if fail[verb] {
 			// As gpushareTool fails: a toolError carrying the output.
 			out := "pid=7 mx pause: err 2 RDMA device file(s) still open or mapped\n"
-			return out, &toolError{args: append([]string{verb}, intsToStrings(pids)...), err: errors.New("exit status 1"), out: out}
+			return out, toolErrorOf(t.Context(), append([]string{verb}, intsToStrings(pids)...), errors.New("exit status 1"), out)
 		}
 		return "ok", nil
 	}
@@ -149,7 +149,8 @@ func TestPauseModelExpress_OnlyWhenUsedAndSupported(t *testing.T) {
 }
 
 // A refused pause puts back what it paused (some processes may have
-// released before one refused) and says why, as errMXPauseRefused.
+// released before one refused) and says why, as errMXPauseRefused with
+// the tool's code.
 func TestPauseModelExpress_RefusedResumesWhatItPaused(t *testing.T) {
 	calls := fakeMX(t, map[string]bool{"mx-pause": true})
 	paused, err := pauseModelExpress(context.Background(), true, mxToolText, 42, []int{7, 8}, testLog())
@@ -159,8 +160,8 @@ func TestPauseModelExpress_RefusedResumesWhatItPaused(t *testing.T) {
 	if !errors.Is(err, errMXPauseRefused) {
 		t.Fatalf("err = %v, want errMXPauseRefused", err)
 	}
-	if !strings.Contains(err.Error(), "RDMA device file(s) still open") {
-		t.Errorf("err %q lacks the tool's reason", err)
+	if !errorHasToolCode(err, sig("GPUSHARE_RDMA_STILL_OPEN")) || strings.Contains(err.Error(), "RDMA device file") {
+		t.Errorf("err %q: want the tool's reason as its code, not its text", err)
 	}
 	if want := []string{"mx-pause@42 [7 8]", "mx-resume@42 [7 8]"}; !slices.Equal(*calls, want) {
 		t.Errorf("calls = %v, want %v", *calls, want)

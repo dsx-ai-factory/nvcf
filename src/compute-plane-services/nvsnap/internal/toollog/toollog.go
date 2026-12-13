@@ -15,6 +15,7 @@
 package toollog
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -101,7 +102,7 @@ func (w captureWriter) Write(p []byte) (int, error) {
 	b := p
 	if room := MaxBytes/2 - len(c.head); room > 0 {
 		k := min(room, len(b))
-		c.head = append(c.head, b[:k]...)
+		c.head = appendCapped(c.head, b[:k], MaxBytes/2)
 		b = b[k:]
 	}
 	if len(b) > 0 {
@@ -148,6 +149,14 @@ func (c *Capture) Len() int64 {
 	return c.total
 }
 
+// Contains is whether what was kept holds key, in the head or the end: a
+// whole-output test before a scan of its lines.
+func (c *Capture) Contains(key []byte) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return bytes.Contains(c.head, key) || bytes.Contains(c.tail.bytes(), key)
+}
+
 // Lines calls f on each line kept, the head's then the end's. f must not
 // keep the line.
 func (c *Capture) Lines(f func(line []byte)) {
@@ -168,15 +177,17 @@ func (c *Capture) Lines(f func(line []byte)) {
 	}
 }
 
-// kept is what was collected, with the gap marked.
-func (c *Capture) kept() []byte {
+// kept is what was collected, with the gap marked, in parts: the head,
+// the gap's line and the end (not copied: c must not be written to while
+// they are in use).
+func (c *Capture) kept() [][]byte {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	out := append([]byte(nil), c.head...)
+	out := [][]byte{c.head}
 	if dropped := c.total - int64(len(c.head)) - int64(len(c.tail.bytes())); dropped > 0 {
-		out = append(out, fmt.Sprintf("\n… %d bytes not kept …\n", dropped)...)
+		out = append(out, []byte(fmt.Sprintf("\n… %d bytes not kept …\n", dropped)))
 	}
-	return append(out, c.tail.bytes()...)
+	return append(out, c.tail.bytes())
 }
 
 // tailBuf keeps the last max bytes written to it, in at most 2*max: the
@@ -200,7 +211,18 @@ func (t *tailBuf) write(p []byte) {
 		keep := t.max - len(p)
 		t.b, t.cut = append(t.b[:0], t.b[len(t.b)-keep:]...), true
 	}
-	t.b = append(t.b, p...)
+	t.b = appendCapped(t.b, p, 2*t.max)
+}
+
+// appendCapped is append(b, p...) for a slice that never holds more than
+// limit: its capacity doubles up to limit, so filling it allocates about
+// 2*limit in all, not the many copies of append's slower growth.
+func appendCapped(b, p []byte, limit int) []byte {
+	if need := len(b) + len(p); need > cap(b) {
+		n := min(limit, max(need, 2*cap(b), 4096))
+		b = append(make([]byte, 0, max(n, need)), b...)
+	}
+	return append(b, p...)
 }
 
 func (t *tailBuf) bytes() []byte { return t.b[max(0, len(t.b)-t.max):] }
@@ -213,7 +235,7 @@ var seq atomic.Uint64
 // plain name) of ctx's record, in a file of its own, and returns its ref.
 // The zero ref when no log is configured or the file cannot be written.
 func Write(ctx context.Context, step string, c *Capture) report.LogRef {
-	return write(ctx, step, c.kept())
+	return write(ctx, step, c.kept()...)
 }
 
 // WriteBytes is Write of b: a log file the tool left, a peer's reply
@@ -226,8 +248,8 @@ func WriteBytes(ctx context.Context, step string, b []byte) report.LogRef {
 	return write(ctx, step, b)
 }
 
-// write keeps b, already bounded, as a log of its own.
-func write(ctx context.Context, step string, b []byte) report.LogRef {
+// write keeps parts, already bounded, as a log of its own.
+func write(ctx context.Context, step string, parts ...[]byte) report.LogRef {
 	cfg := cur.Load()
 	if cfg == nil {
 		return report.LogRef{}
@@ -249,7 +271,12 @@ func write(ctx context.Context, step string, b []byte) report.LogRef {
 	if err != nil {
 		return report.LogRef{}
 	}
-	_, werr := f.Write(b)
+	var werr error
+	for _, b := range parts {
+		if _, werr = f.Write(b); werr != nil {
+			break
+		}
+	}
 	if cerr := f.Close(); werr == nil {
 		werr = cerr
 	}

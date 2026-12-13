@@ -23,7 +23,6 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -31,6 +30,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/toollog"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
@@ -129,7 +130,7 @@ func (j railsJob) remove() {
 
 // errRailsPodGone marks a fetch whose rails pod ended or was deleted
 // before it finished.
-var errRailsPodGone = errors.New("the rails pod running the fetch is gone")
+var errRailsPodGone = report.Sentinel(report.NewCode("RAILS_POD_GONE"), report.Msg("the rails pod running the fetch is gone"))
 
 // waitRailsJob waits for job, run by rails pod pod, to end and reads its
 // result. On timeout or a cancelled ctx it asks the pod to stop the fetch.
@@ -146,10 +147,10 @@ func (a *Agent) waitRailsJob(ctx context.Context, pod string, j railsJob, timeou
 			if cerr != nil {
 				return nil, fmt.Errorf("rails fetch %s: exit code %q", j.id, strings.TrimSpace(string(code)))
 			}
-			res, perr := parseFetchOutput(exit, string(out), "")
+			res, perr := parseFetchOutput(ctx, exit, string(out), "")
 			if perr != nil {
 				if log, _ := os.ReadFile(j.path(".log")); len(log) > 0 {
-					perr = fmt.Errorf("%w; log: %s", perr, redactHead(strings.TrimSpace(string(log)), 400))
+					perr = &logFileError{err: perr, ref: toollog.WriteBytes(ctx, "nvstor-peer-fetch.log", log)}
 				}
 			}
 			return res, perr
@@ -179,7 +180,7 @@ func (a *Agent) waitRailsJob(ctx context.Context, pod string, j railsJob, timeou
 // writing into its checkpoint directory: neither its files nor the
 // directory may be touched until it ends (EnsureLocal does not fall
 // through to another tier).
-var errRailsFetchRunning = errors.New("the cancelled rails fetch may still be running")
+var errRailsFetchRunning = report.Sentinel(report.NewCode("RAILS_FETCH_RUNNING"), report.Msg("the cancelled rails fetch may still be running"))
 
 // railsStopWait bounds the wait for a cancelled fetch to end; past it the
 // rails pod is deleted, which ends the fetch with it. Variables for tests.
@@ -244,7 +245,7 @@ func (a *Agent) waitRailsJobGone(ctx context.Context, pod string, j railsJob) bo
 // parseFetchOutput reads a nvstor-peer fetch's result from its exit code
 // and its --json line (the last line of out). reason names how it ended
 // when it printed nothing (a signal).
-func parseFetchOutput(exit int, out, reason string) (*railsFetchResult, error) {
+func parseFetchOutput(ctx context.Context, exit int, out, reason string) (*railsFetchResult, error) {
 	lines := strings.Split(strings.TrimSpace(out), "\n")
 	var res railsFetchResult
 	if err := json.Unmarshal([]byte(strings.TrimSpace(lines[len(lines)-1])), &res); err != nil {
@@ -259,7 +260,11 @@ func parseFetchOutput(exit int, out, reason string) (*railsFetchResult, error) {
 		if res.Error != nil {
 			msg = *res.Error
 		}
-		return nil, fmt.Errorf("nvstor-peer fetch exited %d (%s): %s", exit, kind, redactHead(msg, quotedOutputMax))
+		e := report.New(codeRailsFetchFailed, report.KV("exit", report.Int(exit)), report.KV("kind", report.Name(kind)))
+		if msg != "" {
+			e = e.WithRefs(toollog.WriteBytes(ctx, "nvstor-peer-fetch", []byte(msg)))
+		}
+		return nil, e
 	}
 	return &res, nil
 }

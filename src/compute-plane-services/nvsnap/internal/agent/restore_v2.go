@@ -35,10 +35,12 @@ limitations under the License.
 package agent
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -49,16 +51,16 @@ import (
 
 	"github.com/sirupsen/logrus"
 	"go.opentelemetry.io/otel/attribute"
-	"go.opentelemetry.io/otel/codes"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/containerd"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/tracing"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 )
 
 // errNotPlaceholder marks a restore refused because the target already runs
 // a GPU workload: a pod restored before, or not a placeholder at all.
-var errNotPlaceholder = errors.New("refusing to restore into a non-placeholder")
+var errNotPlaceholder = report.Sentinel(report.NewCode("NOT_PLACEHOLDER"), report.Msg("refusing to restore into a non-placeholder"))
 
 func (a *Agent) restoreV2(ctx context.Context, metadata *CheckpointMetadata, checkpointDir string, placeholderInfo *containerd.ContainerInfo, startTime time.Time, group restoreV2Group, log *logrus.Entry) (*RestoreResult, error) {
 	if placeholderInfo == nil {
@@ -348,18 +350,16 @@ func (a *Agent) restoreV2(ctx context.Context, metadata *CheckpointMetadata, che
 		cmd.SysProcAttr.UseCgroupFD = true
 		cmd.SysProcAttr.CgroupFD = cgFD
 	}
-	out := toolOutput()
-	cmd.Stdout, cmd.Stderr = out, out
-	err = cmd.Run()
+	err = runCaptured(ctx, "criu", "restore", cmd)
 	if err != nil {
-		criuSpan.RecordError(err)
-		criuSpan.SetStatus(codes.Error, "CRIU restore failed (criu-v2)")
-		criuSpan.End()
-		tail := "(no restore.log)"
+		var log io.Reader
 		if b, terr := criuWork.readTail("restore.log", restoreLogTail); terr == nil {
-			tail = tailOfText(string(b), 8)
+			log = bytes.NewReader(b)
 		}
-		return nil, fmt.Errorf("criu-v2 restore: %w (output: %s; restore.log tail: %s)", err, out.quote(), tail)
+		err = criuRestoreFailed(ctx, err, log)
+		spanFailed(criuSpan, report.SafeOf(err, codeRestoreFailed))
+		criuSpan.End()
+		return nil, err
 	}
 	criuSpan.End()
 	times.add("criu", time.Since(criuStart))
@@ -457,8 +457,7 @@ func (a *Agent) restoreV2(ctx context.Context, metadata *CheckpointMetadata, che
 			log.WithField("gpuEntries", made).Info("criu-v2: the restored tree has the pod's GPUs")
 			rdma, err := installPlaceholderRDMA(procBase, hostPID, p)
 			if err != nil {
-				gsSpan.RecordError(err)
-				gsSpan.SetStatus(codes.Error, "give the restored tree the pod's RDMA devices")
+				spanFailed(gsSpan, report.Join(report.Msg("give the restored tree the pod's RDMA devices"), report.SafeOf(err, codeInternal)))
 				gsSpan.End()
 				return fmt.Errorf("gpushare resume: give the restored tree the pod's RDMA devices: %w", err)
 			}
@@ -484,8 +483,7 @@ func (a *Agent) restoreV2(ctx context.Context, metadata *CheckpointMetadata, che
 			times.add("clock_wait", waited)
 		}
 		if err != nil {
-			gsSpan.RecordError(err)
-			gsSpan.SetStatus(codes.Error, "gpushare resume failed")
+			spanFailed(gsSpan, report.Join(report.Msg("gpushare resume failed"), report.SafeOf(err, codeInternal)))
 			gsSpan.End()
 			return fmt.Errorf("gpushare resume: %w", err)
 		}

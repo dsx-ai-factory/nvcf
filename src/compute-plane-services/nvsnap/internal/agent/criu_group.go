@@ -27,14 +27,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"k8s.io/apimachinery/pkg/types"
 	"maps"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
-	"unicode/utf8"
+
+	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/sirupsen/logrus"
 	corev1 "k8s.io/api/core/v1"
@@ -44,7 +44,7 @@ import (
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/metrics"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/modelvolume"
-	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/redact"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/rootfsonly"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 )
@@ -811,7 +811,8 @@ func (c *criuAutoRestorer) captureGroup(ctx context.Context, leader *corev1.Pod,
 			log.WithError(err).Info("CRIU group capture: waiting for the node agents to settle")
 			return true
 		}
-		c.observeRefusal(ctx, "", leader, len(ranks), fmt.Sprintf("no nvsnap agent came after %s: %v", agentArrivalWait, err), log)
+		c.observeRefusal(ctx, "", leader, len(ranks), report.Join(report.Msg("no nvsnap agent came after"), report.Dur(agentArrivalWait),
+			report.Msg(":"), report.SafeOf(err, codeCaptureNoAgent)), log)
 		return false
 	}
 	c.agentWaitSince.Delete(leader.UID)
@@ -820,7 +821,7 @@ func (c *criuAutoRestorer) captureGroup(ctx context.Context, leader *corev1.Pod,
 		// Decided before anything waits on that node's agent, which does
 		// not exist, so the instance's held pods serve at once. Counted
 		// for this instance only: no record.
-		c.observeRefusal(ctx, "", leader, len(ranks), noAgent.Error(), log)
+		c.observeRefusal(ctx, "", leader, len(ranks), noAgent.Safe(), log)
 		return false
 	}
 	if err != nil {
@@ -941,7 +942,7 @@ func (c *criuAutoRestorer) captureGroup(ctx context.Context, leader *corev1.Pod,
 				// readback both lost: finished as any retry of it
 				// (recordRefusal), so it is observed once, its event and
 				// summary included, rather than settled unobserved.
-				if rerr := c.recordRefusal(ctx, key, scope, drv, uris, len(ranks), leader, uid, prev.Data["reason"], log); rerr != nil {
+				if rerr := c.recordRefusal(ctx, key, scope, drv, uris, len(ranks), leader, uid, recordedCode(prev.Data["reason"]), log); rerr != nil {
 					log.WithError(rerr).Warn("CRIU group capture: cannot finish recording the preflight's refusal; tried again")
 					return true
 				}
@@ -1010,7 +1011,7 @@ func (c *criuAutoRestorer) captureGroup(ctx context.Context, leader *corev1.Pod,
 			return true
 		}
 		log.WithField("blocking", len(b)).Warn("CRIU group capture: skipped; the preflight found what would fail it")
-		if why := configurationRefusal(b); why != "" {
+		if why := configurationRefusal(b); !why.IsZero() {
 			if rerr := c.recordRefusal(ctx, key, scope, drv, uris, len(ranks), leader, nsUID, why, log); rerr != nil {
 				// Nothing is settled: unrecorded, the refusal would leave
 				// the configuration admitted for CRIU in this namespace,
@@ -1163,7 +1164,7 @@ func (c *criuAutoRestorer) captureGroup(ctx context.Context, leader *corev1.Pod,
 	}
 	c.observeGroupCapture(ctx, key, leader, len(ranks), len(members), err, time.Since(t0), log)
 	// A failed capture that stopped the instance replaces its pods.
-	replaceStopped := err != nil && (stopped || sourceMustBeReplacedText(err.Error()))
+	replaceStopped := err != nil && (stopped || sourceMustBeReplaced(err))
 	c.commitCapture(context.WithoutCancel(ctx), key, record.Data["startedAt"], data, members, starts, replaceStopped, func() {
 		c.writeGroupAliases(context.WithoutCancel(ctx), key, scope, drv, uris, len(ranks), log)
 		nodes := make([]string, len(members))
@@ -1181,7 +1182,8 @@ func (c *criuAutoRestorer) captureGroup(ctx context.Context, leader *corev1.Pod,
 // (gpushare_evidence.go): the capture leaves them stopped or replaced.
 func (c *criuAutoRestorer) captureFailed(ctx context.Context, data map[string]string, members []*corev1.Pod, err error, log *logrus.Entry) {
 	log.WithError(err).Error("CRIU group capture failed; this configuration starts fresh")
-	data["state"], data["reason"] = criuGroupStateFailed, recordText(err.Error())
+	data["state"] = criuGroupStateFailed
+	setFailure(data, "reason", report.SafeOf(err, codeCaptureFailed))
 	putEvidence(data, groupCaptureEvidenceKey, c.a.podsFailureEvidence(ctx, members, log))
 }
 
@@ -1273,8 +1275,9 @@ func (c *criuAutoRestorer) companionsUnknown(ctx context.Context, key string, le
 		return true
 	}
 	c.companionFailures.Delete(leader.UID)
-	why := fmt.Sprintf("a companion of the instance cannot be captured (%d attempts): %v", n, err)
-	log.WithError(err).Warn("CRIU group capture: skipped; " + why)
+	why := report.Join(report.Msg("a companion of the instance cannot be captured ("), report.Int(n), report.Msg("attempts):"),
+		report.SafeOf(err, codeCaptureCompanion))
+	log.WithError(err).Warn("CRIU group capture: skipped; " + why.String())
 	c.observeRefusal(ctx, key, leader, ranks, why, log)
 	return false
 }
@@ -1602,7 +1605,7 @@ func (c *criuAutoRestorer) takeGroupRecord(ctx context.Context, key string, drv 
 	}
 	data["captures"] = strconv.Itoa(n + 1)
 	if prev.Data["reason"] != "" {
-		data["previousReason"] = recordText(prev.Data["reason"])
+		setFailure(data, "previousReason", recordedCode(prev.Data["reason"]))
 	}
 	old := prev.Data
 	prev.Data = data
@@ -1741,7 +1744,7 @@ func processConfigChanged(data map[string]string, members []*corev1.Pod, ranks i
 // ambiguous error) may have committed: the record is read again, and a
 // refusal found there with this agent's token is this agent's, observed
 // once (its metric and event) as one whose reply came back.
-func (c *criuAutoRestorer) recordRefusal(ctx context.Context, key, scope string, drv int, uris []string, ranks int, leader *corev1.Pod, nsUID, why string, log *logrus.Entry) error {
+func (c *criuAutoRestorer) recordRefusal(ctx context.Context, key, scope string, drv int, uris []string, ranks int, leader *corev1.Pod, nsUID string, why report.Safe, log *logrus.Entry) error {
 	now, err := c.a.namespaceUID(ctx, leader.Namespace)
 	if err != nil && !apierrors.IsNotFound(err) {
 		return err
@@ -1769,7 +1772,8 @@ func (c *criuAutoRestorer) recordRefusal(ctx context.Context, key, scope string,
 			}
 		}
 		d[refusalKeyPrefix+nsUID] = token
-		d["state"], d["reason"] = criuGroupStateFailed, recordText(why)
+		d["state"] = criuGroupStateFailed
+		setFailure(d, "reason", why)
 		if n, _ := strconv.Atoi(d["captures"]); n > 0 {
 			d["captures"] = strconv.Itoa(n - 1)
 		}
@@ -2209,7 +2213,7 @@ func (c *criuAutoRestorer) mayRestoreShared(ctx context.Context, leader *corev1.
 // capture: the restore counts as a node refusal (the configuration starts
 // cold for criuGroupNodeRefusalHold), not as a stall, which after
 // criuGroupMaxStalls retires a complete capture for good.
-var errPlaceholdersUnschedulable = errors.New("a placeholder cannot be scheduled: the cluster has no room for it")
+var errPlaceholdersUnschedulable = report.Sentinel(report.NewCode("PLACEHOLDERS_UNSCHEDULABLE"), report.Msg("a placeholder cannot be scheduled: the cluster has no room for it"))
 
 // groupPlaceholderWait and groupPlaceholderPoll are how long restoreGroup
 // waits for an instance's placeholders to run (criuGroupPlaceholderWait)
@@ -2607,7 +2611,7 @@ func (c *criuAutoRestorer) endGroup(ctx context.Context, leader *corev1.Pod, key
 	}
 	// What the failure leaves on the record outlives the pods, deleted
 	// below, their namespace and this agent's log (gpushare_evidence.go).
-	var evidence redact.Record
+	var evidence report.Safe
 	if mayRecord {
 		evidence = c.a.podsFailureEvidence(ctx, append([]*corev1.Pod{leader}, members...), log)
 	}
@@ -2667,7 +2671,7 @@ func (c *criuAutoRestorer) endGroup(ctx context.Context, leader *corev1.Pod, key
 // one kept), and reports whether its checkpoints are to
 // be blocked: always but for a verified capture of this record that has
 // failures to spare. When the record cannot be read or updated, they are.
-func (c *criuAutoRestorer) failedRestoreBlocks(ctx context.Context, key, id string, cause error, evidence redact.Record, log *logrus.Entry) bool {
+func (c *criuAutoRestorer) failedRestoreBlocks(ctx context.Context, key, id string, cause error, evidence report.Safe, log *logrus.Entry) bool {
 	if key == "" {
 		return true
 	}
@@ -2702,23 +2706,27 @@ func recordFailure(d map[string]string, id string, restoreFailed bool, cause err
 		if d["state"] == criuGroupStateComplete {
 			n, _ := strconv.Atoi(d[groupRestoreFailuresKey])
 			if n+1 < criuGroupMaxRestoreFailures {
-				d[groupRestoreFailuresKey], d[groupLastRestoreFailureKey] = strconv.Itoa(n+1), recordText(cause.Error())
+				d[groupRestoreFailuresKey] = strconv.Itoa(n + 1)
+				setFailure(d, groupLastRestoreFailureKey, report.SafeOf(cause, codeRestoreFailed))
 				return true
 			}
 		}
 		delete(d, groupRestoreFailuresKey)
 		delete(d, groupLastRestoreFailureKey)
-		d["state"], d["reason"] = criuGroupStateRestoreFailed, recordText(cause.Error())
+		d["state"] = criuGroupStateRestoreFailed
+		setFailure(d, "reason", report.SafeOf(cause, codeRestoreFailed))
 		return true
 	}
 	if errors.Is(cause, errNIXLResumeUnavailable) || errors.Is(cause, errPlaceholdersUnschedulable) {
 		n, _ := strconv.Atoi(d[groupNodeRefusalsKey])
-		d[groupNodeRefusalsKey], d[groupLastNodeRefusalKey] = strconv.Itoa(n+1), recordText(cause.Error())
+		d[groupNodeRefusalsKey] = strconv.Itoa(n + 1)
+		setFailure(d, groupLastNodeRefusalKey, report.SafeOf(cause, codeNodeRefused))
 		d[groupLastNodeRefusalAtKey] = time.Now().UTC().Format(time.RFC3339)
 		return true
 	}
 	n, _ := strconv.Atoi(d["stalls"])
-	d["stalls"], d["lastStall"] = strconv.Itoa(n+1), recordText(cause.Error())
+	d["stalls"] = strconv.Itoa(n + 1)
+	setFailure(d, "lastStall", report.SafeOf(cause, codeRestoreStall))
 	return true
 }
 
@@ -2729,12 +2737,13 @@ func recordGPUFault(d map[string]string, id string, f *gpuFaultError) bool {
 	if !recordUsable(d) || !recordOf(d, id) {
 		return false
 	}
-	gpus := make([]string, len(f.Faults))
+	gpus := make([]report.Safe, len(f.Faults))
 	for i, g := range f.Faults {
-		gpus[i] = g.String()
+		gpus[i] = g.Safe()
 	}
 	n, _ := strconv.Atoi(d[groupGPUFaultsKey])
-	d[groupGPUFaultsKey], d[groupLastGPUFaultKey] = strconv.Itoa(n+1), recordText(strings.Join(gpus, ", "))
+	d[groupGPUFaultsKey] = strconv.Itoa(n + 1)
+	setFailure(d, groupLastGPUFaultKey, report.List(gpus...))
 	return true
 }
 
@@ -2787,42 +2796,41 @@ const (
 	groupReasonMax      = 16 << 10
 )
 
-// memberFailure is one member's part of a group's failure: the start of
-// its error (what failed) and its end (why: a tool's error comes last,
-// after its command line and progress). A failed gpushare resume's error
-// was cut after the progress, losing the cause (2026-11-06).
-func memberFailure(name, err string) string {
-	return name + ": " + truncateMiddle(err, groupMemberErrorMax)
+// memberFailed is a member of a group operation that failed, and how.
+type memberFailed struct {
+	name report.Safe
+	f    report.Failure
 }
 
-// truncateMiddle bounds s to n bytes, keeping its first third and its end,
-// with "…" between them. s is redacted first (internal/redact): a cut can
-// split a secret past recognition (its key cut off, its value kept), so
-// nothing cut here can be redacted after.
-func truncateMiddle(s string, n int) string {
-	const gap = " … "
-	s = redact.String(s)
-	if len(s) <= n || n <= 3*len(gap) {
-		return truncate(s, n)
-	}
-	// Both cuts move inward to rune boundaries, so a multibyte rune at
-	// either is left out whole, never split.
-	head := n / 3
-	for head > 0 && !utf8.RuneStart(s[head]) {
-		head--
-	}
-	from := len(s) - (n - n/3 - len(gap))
-	for from < len(s) && !utf8.RuneStart(s[from]) {
-		from++
-	}
-	return s[:head] + gap + s[from:]
+// memberFailure is one member's part of a group's failure: its name, its
+// Code and its tool logs (the logs say the rest, on its node).
+func memberFailure(name report.Safe, f report.Failure) report.Safe {
+	return report.Join(name, report.Msg("failed:"), f.Safe().Cut(groupMemberErrorMax))
 }
 
 // membersFailed is the failure of a group operation (what, in session)
-// that failed members of total failed, each named with its own error.
-func membersFailed(what, session string, total int, failed []string) error {
-	return fmt.Errorf("%s %s: %d of %d members failed: %s", what, session, len(failed), total, strings.Join(failed, "; "))
+// that failed members of total failed, each named with its own failure:
+// each member's is in its chain (errors.Is, report.HasCode, its tool logs).
+func membersFailed(what report.Safe, session string, total int, failed []memberFailed) error {
+	errs := make([]error, len(failed))
+	for i, m := range failed {
+		errs[i] = &memberError{s: memberFailure(m.name, m.f), f: m.f}
+	}
+	return report.New(codeGroupMembers, what, report.KV("session", report.Name(session)), report.Int(len(failed)), report.Msg("of"),
+		report.Int(total), report.Msg("members failed")).Wrap(errors.Join(errs...))
 }
+
+// memberError is one member's failure in a group's error.
+type memberError struct {
+	s report.Safe
+	f report.Failure
+}
+
+func (e *memberError) Error() string         { return e.s.String() }
+func (e *memberError) Safe() report.Safe     { return e.s }
+func (e *memberError) Code() report.Code     { return e.f.Code }
+func (e *memberError) Refs() []report.LogRef { return e.f.Refs }
+func (e *memberError) Is(target error) bool  { return errors.Is(e.f.Err(), target) }
 
 func truncate(s string, n int) string {
 	if len(s) > n {

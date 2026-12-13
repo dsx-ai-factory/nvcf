@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/toollog"
 	"github.com/sirupsen/logrus"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -19,6 +20,7 @@ import (
 // A blocked agent runs nothing, so the refusal must reach the cluster
 // without it: a Warning Event on the node, recorded once at startup.
 func TestRecordDataFSBlockedEventOnNode(t *testing.T) {
+	t.Cleanup(toollog.Configure(t.TempDir(), "n0"))
 	kc := fake.NewSimpleClientset()
 	v := DataFSVerdict{Result: DataFSOnImage, Reason: "checkpoints /var/lib/containers/x is on the image filesystem"}
 	if err := RecordDataFSBlockedEvent(context.Background(), kc, "node-a", v); err != nil {
@@ -38,8 +40,10 @@ func TestRecordDataFSBlockedEventOnNode(t *testing.T) {
 	if e.InvolvedObject.Kind != "Node" || e.InvolvedObject.Name != "node-a" {
 		t.Errorf("event involves %s/%s, want Node/node-a", e.InvolvedObject.Kind, e.InvolvedObject.Name)
 	}
-	if !strings.Contains(e.Message, "on_image_fs") || !strings.Contains(e.Message, v.Reason) {
-		t.Errorf("event message %q lacks the result or reason", e.Message)
+	// The verdict's reason names paths on the node: it is in the tool
+	// log the message names, not the message.
+	if !strings.Contains(e.Message, "on_image_fs") || strings.Contains(e.Message, v.Reason) || !strings.Contains(e.Message, "log=") {
+		t.Errorf("event message %q: want the result and the log, not the reason", e.Message)
 	}
 }
 

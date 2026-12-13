@@ -27,6 +27,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
 	"github.com/sirupsen/logrus"
 )
 
@@ -49,7 +50,7 @@ const (
 
 // errXidFault marks a capture during which the kernel reported a fault on
 // the workload's GPUs (metrics.GPUFaultText, in lower case).
-var errXidFault = errors.New("the kernel reported a GPU fault during the capture")
+var errXidFault = report.Sentinel(report.NewCode("XID_FAULT"), report.Msg("the kernel reported a GPU fault during the capture"))
 
 // kmsgCursor reads the kernel log from where it was opened.
 type kmsgCursor struct {

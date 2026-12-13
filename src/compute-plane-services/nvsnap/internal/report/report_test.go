@@ -12,6 +12,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 var (
@@ -215,6 +216,27 @@ func TestJSONTakesOnlyReportValues(t *testing.T) {
 	} {
 		if _, err := JSON(v); err == nil {
 			t.Errorf("JSON(%T) took a value that is not a report value", v)
+		}
+	}
+}
+
+func TestJoinPunctuation(t *testing.T) {
+	got := Join(Msg("last:"), Msg("Error"), Msg(","), Msg("exit code"), Int(1), Msg("("), Msg("x"), Int(2), Msg(")"), Msg(";"), Msg("done")).String()
+	if want := "last: Error, exit code 1 (x 2); done"; got != want {
+		t.Errorf("Join = %q, want %q", got, want)
+	}
+	if got := List(Msg("a"), Msg(":b")).String(); got != "a; :b" {
+		t.Errorf("List = %q", got)
+	}
+}
+
+func TestCutKeepsRunes(t *testing.T) {
+	for _, s := range []string{"aé" + strings.Repeat("b", 20), "a世" + strings.Repeat("b", 20), "a🙂" + strings.Repeat("b", 20)} {
+		for n := 1; n < 12; n++ {
+			got := Safe{s}.Cut(n).String()
+			if !utf8.ValidString(got) || len(got) > n {
+				t.Errorf("Cut(%q, %d) = %q", s, n, got)
+			}
 		}
 	}
 }

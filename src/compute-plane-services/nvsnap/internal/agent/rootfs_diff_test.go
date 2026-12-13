@@ -29,7 +29,9 @@ import (
 	"slices"
 	"strings"
 	"testing"
-	"time"
+
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/toollog"
 )
 
 var osExecCommand = exec.Command
@@ -484,17 +486,15 @@ func TestReplayDiffOpts_LeavesOutMountpointsAndAgentDirs(t *testing.T) {
 	}
 }
 
-// A tar that fails with megabytes of stderr: the error quotes a bounded,
-// redacted head of it (headWriter, redactHead), not the whole, and the
-// rest is not held, so the
-// error's sinks (a record, the log, an event, a peer's error reply) do
-// not redact megabytes on the failing capture. A secret the cut splits
-// is not quoted either.
+// A tar that fails with 128 MiB of stderr: the error quotes none of
+// it, and its tool log keeps a bounded part (toollog.MaxBytes), not the
+// whole: nothing holds megabytes on the failing capture.
 func TestArchiveOverlayDirBoundsTarStderr(t *testing.T) {
 	bin := t.TempDir()
-	// The secret starts before the cut (quotedOutputMax) and ends after it.
-	pad := quotedOutputMax - 12
-	script := fmt.Sprintf("#!/bin/sh\nhead -c %d /dev/zero | tr '\\0' 'x' >&2\nprintf ' password=QzStraddle0123456789abcdef ' >&2\nhead -c %d /dev/zero | tr '\\0' 'y' >&2\nexit 2\n", pad, 32<<20)
+	logs := t.TempDir()
+	t.Cleanup(toollog.Configure(logs, "n0"))
+	pad := 4096
+	script := fmt.Sprintf("#!/bin/sh\nhead -c %d /dev/zero | tr '\\0' 'x' >&2\nprintf ' password=QzStraddle0123456789abcdef ' >&2\nhead -c %d /dev/zero | tr '\\0' 'y' >&2\nexit 2\n", pad, 128<<20)
 	if err := os.WriteFile(filepath.Join(bin, "tar"), []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -505,103 +505,24 @@ func TestArchiveOverlayDirBoundsTarStderr(t *testing.T) {
 	runtime.ReadMemStats(&before)
 	err := archiveOverlayDir(src, filepath.Join(t.TempDir(), "out.tar"), nil, nil, nil)
 	runtime.ReadMemStats(&after)
-	// 32 MiB of stderr is not held: what is allocated is about the head.
-	if alloc := after.TotalAlloc - before.TotalAlloc; alloc > 8<<20 {
-		t.Errorf("a failing tar with 32 MiB of stderr allocated %d bytes", alloc)
+	// 128 MiB of stderr is not held: what is allocated is about the
+	// tool log's bound (its head and its end), whatever the output.
+	if alloc := after.TotalAlloc - before.TotalAlloc; alloc > 5*toollog.MaxBytes {
+		t.Errorf("a failing tar with 128 MiB of stderr allocated %d bytes", alloc)
 	}
 	if err == nil {
 		t.Fatal("archiveOverlayDir: no error from a failing tar")
 	}
 	msg := err.Error()
-	if len(msg) > quotedOutputMax+1024 {
-		t.Errorf("error is %d bytes; want at most %d", len(msg), quotedOutputMax+1024)
+	if strings.Contains(msg, "QzStr") || strings.Contains(msg, "yyyy") || strings.Contains(msg, "xxxx") {
+		t.Errorf("error quotes the tool's output: %.300q", msg)
 	}
-	if strings.Contains(msg, "QzStr") || strings.Contains(msg, "yyyy") {
-		t.Errorf("error quotes the secret or past the cut: …%q", msg[max(0, len(msg)-200):])
+	refs := report.RefsOf(err)
+	if len(refs) != 1 || !strings.Contains(msg, refs[0].String()) {
+		t.Fatalf("error %q does not name its tool log", msg)
 	}
-	if !strings.Contains(msg, "xxxx") {
-		t.Errorf("error does not quote stderr's head: %.200q", msg)
-	}
-}
-
-// headWriter keeps its head, reports every write whole, and quote
-// redacts a secret its cut splits.
-func TestHeadWriter(t *testing.T) {
-	w := toolOutput()
-	for i := 0; i < 64; i++ {
-		n, err := w.Write(bytes.Repeat([]byte("z"), 64<<10))
-		if n != 64<<10 || err != nil {
-			t.Fatalf("Write = %d, %v", n, err)
-		}
-	}
-	if len(w.b) != quotedOutputMax+redactHeadMargin {
-		t.Errorf("kept %d bytes; want %d", len(w.b), quotedOutputMax+redactHeadMargin)
-	}
-	w = toolOutput()
-	_, _ = w.Write([]byte(strings.Repeat("a", quotedOutputMax-4) + " token=QzHeadCut0123456789 tail"))
-	if q := w.quote(); strings.Contains(q, "QzHead") || len(q) > quotedOutputMax {
-		t.Errorf("quote: %d bytes, ends %q", len(q), q[max(0, len(q)-40):])
-	}
-}
-
-// recordText bounds a long failure's text before it redacts it: a record
-// of a megabytes-long error is its redacted head.
-func TestRecordTextBoundsBeforeRedacting(t *testing.T) {
-	s := strings.Repeat("password=QzRecordLong0123 ", 80<<10)
-	start := time.Now()
-	got := recordText(s)
-	if d := time.Since(start); d > 2*time.Second {
-		t.Errorf("recordText of %d bytes took %v", len(s), d)
-	}
-	if len(got) > groupReasonMax || strings.Contains(got, "QzRecord") {
-		t.Errorf("recordText: %d bytes, %.120q", len(got), got)
-	}
-}
-
-// A keyless token longer than redactHead's window (a JWT cut before its
-// last segment, which no pattern then knows) leaves nothing of itself
-// in the head (review: redactHead and a long JWT).
-func TestRedactHeadDropsATokenItsCutSplits(t *testing.T) {
-	jwt := "eyJhbGciOiJIUzI1NiJ9." + strings.Repeat("QzJwtPayload", 1024) + ".QzJwtSignature0123"
-	for _, s := range []string{
-		"failed: " + jwt + " after",
-		jwt,
-		strings.Repeat("ok ", 300) + jwt,
-	} {
-		for _, n := range []int{64, 1024, toolFailureLineMax} {
-			got := redactHead(s, n)
-			if len(got) > n || strings.Contains(got, "eyJ") || strings.Contains(got, "QzJwt") {
-				t.Errorf("redactHead(%d-byte text, %d) = %d bytes, ends %q", len(s), n, len(got), got[max(0, len(got)-40):])
-			}
-		}
-	}
-	if got := redactHead("short text kept", 64); got != "short text kept" {
-		t.Errorf("redactHead of a short text = %q", got)
-	}
-	if got := redactHead("alpha bravo charlie", 11); got != "alpha bravo" {
-		t.Errorf("redactHead cut at a word's end = %q; want %q", got, "alpha bravo")
-	}
-}
-
-// redactHead never returns empty for a non-empty text: a head with no word
-// separator is cut at n when it is a plain word, and when it could be a
-// credential (a path, digits, mixed case) it gives the marker, never a
-// prefix of the run.
-func TestRedactHeadNeverEmpty(t *testing.T) {
-	if got := redactHead(strings.Repeat("a", 100), 64); got != strings.Repeat("a", 64) {
-		t.Errorf("redactHead(100 x 'a', 64) = %q; want 64 x 'a'", got)
-	}
-	if got := recordText("/var/lib/nvsnap/" + strings.Repeat("d/", 20000) + "x: no such file"); got == "" || strings.Contains(got, "/var/lib") {
-		t.Errorf("recordText of a 40 KB path error = %q; want the marker, not the path", got)
-	}
-	tok := "QzTok" + strings.Repeat("9aB", 100)
-	mixed := "QzTok" + strings.Repeat("wXyZ", 80) // letters only, mixed case
-	for _, s := range []string{tok, "x=" + tok, strings.Repeat("a", 30) + tok, mixed} {
-		for _, n := range []int{1, 3, 8, 16, 64} {
-			got := redactHead(s, n)
-			if got == "" || len(got) > n || strings.Contains(got, "QzTok") || strings.Contains(got, "9aB") || strings.Contains(got, "wXyZ") {
-				t.Errorf("redactHead(%q..., %d) = %q", s[:12], n, got)
-			}
-		}
+	fi, serr := os.Stat(toollog.Path(refs[0]))
+	if serr != nil || fi.Size() > toollog.MaxBytes+1024 || fi.Mode().Perm() != 0o600 {
+		t.Errorf("tool log %v: want at most %d bytes, mode 0600", fi, toollog.MaxBytes)
 	}
 }

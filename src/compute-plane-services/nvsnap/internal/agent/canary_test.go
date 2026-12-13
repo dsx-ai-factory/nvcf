@@ -50,17 +50,17 @@ const canaryToken = "cnryQ7x9Zt4LmW2pB8vKd3"
 func canaryForms() []string {
 	esc := `\u00` + strconv.FormatInt(int64(canaryToken[0]), 16) + canaryToken[1:]
 	return []string{
-		"token: !!str " + canaryToken,                         // YAML tag
-		"anchor: &a " + canaryToken,                           // YAML anchor
-		`{"detail":"` + esc + `"}`,                            // JSON-escaped
+		"token: !!str " + canaryToken,                          // YAML tag
+		"anchor: &a " + canaryToken,                            // YAML anchor
+		`{"detail":"` + esc + `"}`,                             // JSON-escaped
 		base64.StdEncoding.EncodeToString([]byte(canaryToken)), // base64
-		`password="` + canaryToken,                            // unclosed quote
-		"key: |",                                              // block scalar
+		`password="` + canaryToken,                             // unclosed quote
+		"key: |",                                               // block scalar
 		"  " + canaryToken,
-		"https://store.example/ckpt?sig=" + canaryToken,      // URL query
-		"--hf_token " + canaryToken + " -p " + canaryToken,   // flags
-		"Error (criu/cr-dump.c:1): " + canaryToken,           // a CRIU error line
-		"pid=7 quiesce: err busy (" + canaryToken + ")",      // a gpushare reply
+		"https://store.example/ckpt?sig=" + canaryToken,    // URL query
+		"--hf_token " + canaryToken + " -p " + canaryToken, // flags
+		"Error (criu/cr-dump.c:1): " + canaryToken,         // a CRIU error line
+		"pid=7 quiesce: err busy (" + canaryToken + ")",    // a gpushare reply
 	}
 }
 
@@ -413,8 +413,8 @@ func TestCanary_TerminationMessageAndEvents(t *testing.T) {
 	first.Status.ContainerStatuses[0].RestartCount = 1
 	c.logFirstFailedRun(ctx, first)
 	c.considerFallback(ctx, pod)
-	s.extra["kubelet kill"] = s.a.kubeletKill(ctx, pod, "engine", term)
-	s.extra["failed start"] = fmt.Sprint(failedStart(pod))
+	s.extra["kubelet kill"] = s.a.kubeletKill(ctx, pod, "engine", term).String()
+	s.extra["failed start"] = failedStart(pod).String()
 	// Tenant text is not a tool's: no tool log is asked of it.
 	for sink, text := range s.all() {
 		for _, n := range canaryNeedles() {

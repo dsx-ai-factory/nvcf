@@ -27,7 +27,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
-	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/redact"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 )
 
@@ -188,7 +188,7 @@ func (c *criuAutoRestorer) failRestored(ctx context.Context, pod *corev1.Pod, re
 	log := c.a.log.WithFields(logrus.Fields{"pod": pod.Namespace + "/" + pod.Name, "checkpoint": id})
 	// Only a record of this checkpoint is touched (recordFailure), with
 	// the pod's evidence, which outlives it (gpushare_evidence.go).
-	var evidence redact.Record
+	var evidence report.Safe
 	if pod.Annotations[webhook.CRIUGroupAnnotation] != "" {
 		evidence = c.a.podsFailureEvidence(ctx, []*corev1.Pod{pod}, log)
 	}

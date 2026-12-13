@@ -58,6 +58,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 )
 
@@ -337,7 +338,7 @@ func waitFabricVerdictFile(ctx context.Context, s *fabricSessionDir, name string
 			return "", fmt.Errorf("group restore: unexpected verdict %q", v)
 		}
 		if time.Since(t0) > limit {
-			return "", fmt.Errorf("group restore: no unlock after %s; the other pods did not finish restoring", limit)
+			return "", report.New(codeGroupAborted, report.Msg("group restore: no unlock after"), report.Dur(limit), report.Msg("; the other pods did not finish restoring"))
 		}
 		select {
 		case <-ctx.Done():
@@ -361,10 +362,9 @@ func netUnlock(ctx context.Context, hostPID int, imagesDir string, log *logrus.E
 	cctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
 	t0 := time.Now()
-	out, err := runBounded(exec.CommandContext(cctx, "nsenter", netUnlockArgs(hostPID, imagesDir)...)) //nolint:gosec // fixed binary; args are a pid and a path built here
+	err := runCaptured(ctx, "criu", "net-unlock", exec.CommandContext(cctx, "nsenter", netUnlockArgs(hostPID, imagesDir)...)) //nolint:gosec // fixed binary; args are a pid and a path built here
 	if err != nil {
-		return fmt.Errorf("criu net-unlock: %w (output: %s; net-unlock.log tail: %s)", err,
-			out.quote(), tailOfFile(filepath.Join(imagesDir, "net-unlock.log"), 6))
+		return fmt.Errorf("criu net-unlock: %w", logFileFailure(ctx, err, "criu", "net-unlock", filepath.Join(imagesDir, "net-unlock.log")))
 	}
 	log.WithField("duration", time.Since(t0).Round(time.Millisecond).String()).Info("group restore: network unlocked")
 	return nil
@@ -456,14 +456,14 @@ func readFabricState(s *fabricSessionDir) (fabricState, error) {
 func (a *Agent) fabricDirFor(w http.ResponseWriter, r *http.Request) (*fabricSessionDir, bool) {
 	v := mux.Vars(r)
 	if !validFabricSession(v["session"]) {
-		http.Error(w, "invalid session", http.StatusBadRequest)
+		fail(w, http.StatusBadRequest, codeRequestInvalid, report.Msg("invalid session"))
 		return nil, false
 	}
 	d, ok := a.fabricSessions.Load(fabricKey(v["session"], v["namespace"], v["pod"]))
 	if !ok {
 		// Not yet registered (the member's checkpoint has not reached the
 		// suspend) or already closed: the driver polls again.
-		http.Error(w, "no such fabric session on this node", http.StatusNotFound)
+		fail(w, http.StatusNotFound, codeNotFound, report.Msg("no such fabric session on this node"))
 		return nil, false
 	}
 	return d.(*fabricSessionDir), true
@@ -476,7 +476,7 @@ func (a *Agent) fabricStateHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	st, err := readFabricState(dir)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		failErr(w, http.StatusInternalServerError, err, codeInternal)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
@@ -491,11 +491,11 @@ func (a *Agent) fabricVerdictHandler(w http.ResponseWriter, r *http.Request) {
 	attempt, err := strconv.Atoi(r.URL.Query().Get("attempt"))
 	verdict := r.URL.Query().Get("verdict")
 	if err != nil || attempt < 0 || (verdict != "go" && verdict != "retry" && verdict != fabricVerdictAbort) {
-		http.Error(w, "attempt (>= 0) and verdict (go, retry, abort) required", http.StatusBadRequest)
+		fail(w, http.StatusBadRequest, codeRequestInvalid, report.Msg("attempt (>= 0) and verdict (go, retry, abort) required"))
 		return
 	}
 	if err := dir.write("d", []byte(fmt.Sprintf("%d %s\n", attempt, verdict))); err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		failErr(w, http.StatusInternalServerError, err, codeInternal)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
@@ -508,11 +508,11 @@ func (a *Agent) fabricUnlockHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	verdict := r.URL.Query().Get("verdict")
 	if verdict != "unlock" && verdict != fabricVerdictAbort {
-		http.Error(w, "verdict (unlock, abort) required", http.StatusBadRequest)
+		fail(w, http.StatusBadRequest, codeRequestInvalid, report.Msg("verdict (unlock, abort) required"))
 		return
 	}
 	if err := dir.write("u", []byte(verdict+"\n")); err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		failErr(w, http.StatusInternalServerError, err, codeInternal)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
@@ -527,11 +527,11 @@ func (a *Agent) fabricOpenHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	token, verdict := r.URL.Query().Get("token"), r.URL.Query().Get("verdict")
 	if !fabricOpenTokenRe.MatchString(token) || (verdict != fabricVerdictOpen && verdict != fabricVerdictAbort) {
-		http.Error(w, "token (<pid>-<round>) and verdict (open, abort) required", http.StatusBadRequest)
+		fail(w, http.StatusBadRequest, codeRequestInvalid, report.Msg("token (<pid>-<round>) and verdict (open, abort) required"))
 		return
 	}
 	if err := dir.write("o", []byte(token+" "+verdict+"\n")); err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		failErr(w, http.StatusInternalServerError, err, codeInternal)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
@@ -548,11 +548,11 @@ func (a *Agent) fabricInHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	data, err := io.ReadAll(io.LimitReader(r.Body, fabricInLimit+1))
 	if err != nil || len(data) > fabricInLimit {
-		http.Error(w, "unreadable or oversized handle list", http.StatusBadRequest)
+		fail(w, http.StatusBadRequest, codeRequestInvalid, report.Msg("unreadable or oversized handle list"))
 		return
 	}
 	if err := dir.write("in", data); err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		failErr(w, http.StatusInternalServerError, err, codeInternal)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
@@ -584,7 +584,7 @@ type fabricOutcome struct {
 	Opened bool `json:"opened,omitempty"`
 	// OpenAborted says why the members that resumed got "abort" instead,
 	// naming the members that did not report resumed.
-	OpenAborted string `json:"openAborted,omitempty"`
+	OpenAborted report.Safe `json:"openAborted,omitzero"`
 }
 
 // fabricDriveOpts picks the phases a session runs.
@@ -792,7 +792,7 @@ type fabricOpener struct {
 	sent     map[int]string // the token each member has the verdict for
 	first    time.Time      // when the first resumed marker was seen
 	verdict  string         // "", fabricVerdictOpen or fabricVerdictAbort
-	reason   string
+	reason   report.Safe
 	done     bool
 }
 
@@ -836,19 +836,19 @@ func (o *fabricOpener) drive(ctx context.Context, members []fabricMember, runnin
 		}
 		switch {
 		case len(ended) > 0:
-			o.verdict, o.reason = fabricVerdictAbort, "member(s) ended before reporting resumed: "+strings.Join(ended, ", ")
+			o.verdict, o.reason = fabricVerdictAbort, report.Join(report.Msg("member(s) ended before reporting resumed:"), podNames(ended))
 		case waiting > 0 && len(missing) == 0:
 			o.verdict = fabricVerdictOpen
 		case o.deadline > 0 && !o.first.IsZero() && time.Since(o.first) > o.deadline:
-			o.verdict, o.reason = fabricVerdictAbort, fmt.Sprintf("member(s) did not report resumed within %s of the first: %s",
-				o.deadline, strings.Join(missing, ", "))
+			o.verdict, o.reason = fabricVerdictAbort, report.Join(report.Msg("member(s) did not report resumed within"), report.Dur(o.deadline),
+				report.Msg("of the first:"), podNames(missing))
 		}
 		switch o.verdict {
 		case fabricVerdictOpen:
 			log.WithFields(logrus.Fields{"members": waiting, "spread": time.Since(o.first).Round(time.Millisecond).String()}).
 				Info("gpushare fabric: every node resumed; opening the GPU launch gates")
 		case fabricVerdictAbort:
-			log.Warn("gpushare fabric: not every node resumed (" + o.reason + "); the nodes that did let their GPU launches through anyway")
+			log.WithField("reason", o.reason.String()).Warn("gpushare fabric: not every node resumed; the nodes that did let their GPU launches through anyway")
 		}
 	}
 	if o.verdict == "" {
@@ -873,7 +873,7 @@ func (o *fabricOpener) drive(ctx context.Context, members []fabricMember, runnin
 			continue
 		}
 		o.sent[i] = tok
-		if o.verdict == fabricVerdictAbort && out.OpenAborted == "" {
+		if o.verdict == fabricVerdictAbort && out.OpenAborted.IsZero() {
 			out.OpenAborted = o.reason
 		}
 	}
@@ -1048,7 +1048,7 @@ func (m *httpFabricMember) State(ctx context.Context) (fabricState, bool, error)
 	}
 	if resp.StatusCode != http.StatusOK {
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return st, false, fmt.Errorf("state %s: %s: %s", m.Name(), resp.Status, quoteOutput(b))
+		return st, false, fmt.Errorf("state %s: %w", m.Name(), peerBodyFailure(ctx, "fabric-state", resp.StatusCode, b))
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&st); err != nil {
 		return st, false, err
@@ -1070,7 +1070,7 @@ func (m *httpFabricMember) send(ctx context.Context, u string, body []byte) erro
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusNoContent {
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return fmt.Errorf("%s: %s: %s", m.Name(), resp.Status, quoteOutput(b))
+		return fmt.Errorf("%s: %w", m.Name(), peerBodyFailure(ctx, "fabric-send", resp.StatusCode, b))
 	}
 	return nil
 }
@@ -1117,7 +1117,8 @@ type GroupMemberResult struct {
 	Namespace string            `json:"namespace"`
 	PodName   string            `json:"podName"`
 	Result    *CheckpointResult `json:"result,omitempty"`
-	Error     string            `json:"error,omitempty"`
+	// Failure is the member's failure: its Code and tool logs.
+	Failure report.Failure `json:"failure,omitzero"`
 }
 
 // GroupCheckpointResult reports a group checkpoint.
@@ -1205,7 +1206,7 @@ func (a *Agent) groupCheckpoint(ctx context.Context, req GroupCheckpointRequest,
 			defer mu.Unlock()
 			res.Members[i] = GroupMemberResult{Namespace: m.Namespace, PodName: m.PodName, Result: r}
 			if err != nil {
-				res.Members[i].Error = err.Error()
+				res.Members[i].Failure = report.FailureOf(err, codeCaptureFailed)
 			}
 			finished[i] = true
 		}(i, m)
@@ -1264,12 +1265,12 @@ func (a *Agent) groupCheckpoint(ctx context.Context, req GroupCheckpointRequest,
 	wg.Wait()
 	<-freezeDone
 
-	var failed []string
+	var failed []memberFailed
 	replace := false
 	for _, m := range res.Members {
-		if m.Error != "" {
-			failed = append(failed, memberFailure(m.Namespace+"/"+m.PodName, m.Error))
-			replace = replace || sourceMustBeReplacedText(m.Error)
+		if !m.Failure.IsZero() {
+			failed = append(failed, memberFailed{report.NamespacedName(m.Namespace, m.PodName), m.Failure})
+			replace = replace || sourceMustBeReplaced(m.Failure.Err())
 		}
 	}
 	if replace {
@@ -1283,12 +1284,12 @@ func (a *Agent) groupCheckpoint(ctx context.Context, req GroupCheckpointRequest,
 	// node had: each fails as stalled on its own node too; this names the
 	// members that did not report resumed.
 	var openErr error
-	if res.Fabric.OpenAborted != "" {
-		openErr = fmt.Errorf("group checkpoint %s: %w: the GPU launch gates were opened before every node resumed: %s",
-			session, errResumeStalled, res.Fabric.OpenAborted)
+	if !res.Fabric.OpenAborted.IsZero() {
+		openErr = report.New(codeResumeStalled, report.Msg("group checkpoint"), report.Name(session),
+			report.Msg(": the GPU launch gates were opened before every node resumed;"), res.Fabric.OpenAborted).Wrap(errResumeStalled)
 	}
 	if len(failed) > 0 {
-		return res, errors.Join(membersFailed("group checkpoint", session, len(res.Members), failed), openErr)
+		return res, errors.Join(membersFailed(report.Msg("group checkpoint"), session, len(res.Members), failed), openErr)
 	}
 	if openErr != nil {
 		return res, openErr
@@ -1338,7 +1339,7 @@ func postCheckpoint(ctx context.Context, client *http.Client, base string, req C
 		return nil, err
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("%s: %s", resp.Status, quoteOutput(b))
+		return nil, peerBodyFailure(ctx, "group-checkpoint", resp.StatusCode, b)
 	}
 	var r CheckpointResult
 	if err := json.Unmarshal(b, &r); err != nil {
@@ -1368,17 +1369,18 @@ func peerBodyLimit(resp *http.Response) int64 {
 func (a *Agent) groupCheckpointHandler(w http.ResponseWriter, r *http.Request) {
 	var req GroupCheckpointRequest
 	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
-		http.Error(w, fmt.Sprintf("invalid request: %v", err), http.StatusBadRequest)
+		failErr(w, http.StatusBadRequest, err, codeRequestInvalid)
 		return
 	}
 	res, err := a.groupCheckpoint(r.Context(), req, logrus.WithField("op", "group-checkpoint"))
 	w.Header().Set("Content-Type", "application/json")
 	if err != nil && res == nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
+		failErr(w, http.StatusBadRequest, err, codeRequestInvalid)
 		return
 	}
+	status := http.StatusOK
 	if err != nil {
-		w.WriteHeader(http.StatusBadGateway)
+		status = http.StatusBadGateway
 	}
-	_ = json.NewEncoder(w).Encode(res)
+	writeResult(w, status, res)
 }
