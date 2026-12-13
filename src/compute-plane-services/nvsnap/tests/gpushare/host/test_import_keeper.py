@@ -912,6 +912,12 @@ int main(int argc, char **argv)
         const char *pks = kstate_name[kget()];
         pid_t ptid = __atomic_load_n(&keep_tid, __ATOMIC_SEQ_CST);
         if (pipe(res)) return 3;
+        /* The parent's threads idle first: a _Fork child inherits any lock
+         * one held (glibc's included), with no handler to free it. */
+        for (int i = 0; i < 3000 && (__atomic_load_n(&ksenders, __ATOMIC_SEQ_CST) ||
+                                     __atomic_load_n(&kwhosers, __ATOMIC_SEQ_CST)); i++)
+            usleep(1000);
+        settled_count();
         extern pid_t _Fork(void);
         pid_t k = _Fork();
         if (k < 0) return 3;
@@ -942,6 +948,14 @@ int main(int argc, char **argv)
         close(res[1]);
         char o[320] = "";
         int st = 0;
+        /* A child that hangs is killed and reported, never left running. */
+        struct pollfd pw = { res[0], POLLIN, 0 };
+        if (poll(&pw, 1, 30000) != 1) {
+            kill(k, SIGKILL);
+            waitpid(k, &st, 0);
+            printf("parent_kstate=%s child_status=hung\n", pks);
+            return 0;
+        }
         if (read(res[0], o, sizeof(o) - 1) < 0) return 4;
         waitpid(k, &st, 0);
         printf("parent_kstate=%s %s child_status=%d parent_kstate_after=%s\n", pks, o, st, kstate_name[kget()]);
@@ -1074,6 +1088,14 @@ int main(int argc, char **argv)
         if (mine < 0 || fstat(mine, &s0)) { printf("app_pipe_at_event=0\n"); return 3; }
         if (mine == p[1]) { printf("app_pipe_at_event=write_end\n"); return 3; }
         if (write(w, "abc", 3) != 3) return 3;
+        /* Another client's import makes a new event, in the slot the
+         * released one had: the waiting thread's reference is stale and
+         * must not reach it either. */
+        struct rm_fabric_import fp2 = { .pOsEvent = (uint64_t)-1 };
+        struct rm_alloc a2 = { .hRoot = 8, .hClass = NV00F9_MEMORY_FABRIC_IMPORT_V2,
+                               .pAllocParms = (uint64_t)(uintptr_t)&fp2 };
+        ioctl(ev_libcuda_fd, NV_IOC(NV_ESC_RM_ALLOC, struct rm_alloc), &a2);
+        int e2 = (int)(long long)fp2.pOsEvent;
         __atomic_store_n(&ev_stage, 2, __ATOMIC_SEQ_CST);
         ev_wait_stage(3);
         pthread_join(t, NULL);
@@ -1085,8 +1107,8 @@ int main(int argc, char **argv)
         ctl("resume", r, sizeof(r));
         sp(q);
         printf("import_status=%d event=%d event_open=%d released_closed=%d app_pipe=%d poll=%d ioctl=%d seen_fd=%d "
-               "pipe_same=%d pipe_data=%s quiesce=%.20s\n", ev_import_status, e, e_open, closed, mine, ev_poll, ev_ioctl,
-               ev_seen_fd, same, got[0] ? got : "none", q);
+               "pipe_same=%d pipe_data=%s quiesce=%.20s new_event=%d new_slot=%d\n", ev_import_status, e, e_open, closed, mine,
+               ev_poll, ev_ioctl, ev_seen_fd, same, got[0] ? got : "none", q, e2, import_ref.slot);
         return 0;
     }
     if (!strcmp(c, "imexresub")) {
@@ -1494,6 +1516,8 @@ class ImportKeeper(unittest.TestCase):
         self.assertEqual(out["poll"], "0", "libcuda's poll on -1 was given the app's pipe: %s" % out)
         self.assertNotEqual(out["seen_fd"], out["app_pipe"], "an ioctl on -1 reached the app's pipe: %s" % out)
         self.assertEqual(out["seen_fd"], "-1", out)
+        self.assertNotEqual(out["new_event"], "-1", out)
+        self.assertEqual(out["new_slot"], "0", "the new event is not in the released one's slot: %s" % out)
 
     def test_release_refuses_while_a_driver_call_uses_an_import_event(self):
         out = self.probe("evbusy")
@@ -1655,7 +1679,7 @@ class ImportKeeper(unittest.TestCase):
         kept at once by a keeper of its own, never left waiting 2 s for the
         parent's and broken (review of b18bf8b55, item 2)."""
         out = self.probe("rawkeeper")
-        self.assertEqual(out["child_status"], "0", out)
+        self.assertEqual(out["child_status"], "0", "the _Fork child did not finish (hung: killed): %s" % out)
         self.assertEqual((out["parent_kstate"], out["child_inherited_kstate"]), ("up", "up"), out)
         self.assertEqual((out["child_export"], out["child_import"]), ("0", "0"), out)
         self.assertEqual((out["child_export_kept"], out["child_import_kept"]), ("1", "1"), out)
