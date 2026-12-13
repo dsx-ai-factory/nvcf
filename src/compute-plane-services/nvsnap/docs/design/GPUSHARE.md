@@ -910,8 +910,19 @@ rollback.
   nothing with no release pending. Any answer but `ok not released` means
   the copies cannot be made safe: the tool refuses (a library that answers
   "unknown command": `refused: ... does not know "void"`) and resumes the
-  workload, so the capture fails and falls back. Fds received from another
-  process and kept are not covered. Accepted limits, all needing an app
+  workload, so the capture fails and falls back. An import whose exporter
+  is not found when it is made keeps a copy of its fd (looked up again at
+  `quiesce`), a number in the app's table. Its identity is recorded with
+  the copy: `st_dev` and `st_ino`, and a keeper reference compared with
+  `kcmp` (every driver export is an open of `/dev/nvidiactl`, so the inode
+  alone cannot tell two exports apart). Before the shim closes that number
+  or sends it in a `whose`, it compares. A copy the app closed and reused
+  is neither closed nor sent: the number is left to the app, the loss is
+  logged and counted, and `quiesce` and `release` refuse from then on
+  (`err fd-identity: ...`; the process restarts to be capturable again).
+  With `kcmp` denied, only `st_dev` and `st_ino` are compared. A copy
+  replaced between the check and its use is not caught (closing that
+  needs a copy outside the app's table: a follow-up). Accepted limits, all needing an app
   thread that closes a number it does not own: between the number's
   creation in the shim and the keeper's copy, such a thread could close it
   and put its own file there. The keeper then copies that file, and `kcmp`
@@ -936,8 +947,15 @@ rollback.
   would leave a lock held, a gate entered or a record half made, and every
   later call would wait for good. `ibv_get_async_event` stays cancellable
   in its wait, as the real call is in its read: it holds nothing there.
-  `tests/gpushare/host/test_nocancel.py` checks from the source that
-  every entry point that can lock, wait or sleep starts with it. Each
+  `dlsym` cannot start with `NOCANCEL` (its last lookup must be a tail
+  call, which the cleanup on return would prevent): it takes no lock
+  itself, and the lookups it wraps are in `dlsym_cu` and `dlsym_nccl`,
+  which start with it. `tests/gpushare/host/test_nocancel.py` checks from
+  the source, every file the libraries include from their directory, that
+  every entry point (every exported definition, also one the library
+  calls itself, every function whose address is taken) that can lock,
+  wait or sleep has `NOCANCEL` as its first statement; the exceptions are
+  listed there with their reason. Each
   socket handoff has its own generation (64 bits, never reused), sent with
   its file; the keeper takes only the one its asker waits for, and closes
   and counts a sender's that came too late for its asker (refused). While
@@ -953,7 +971,9 @@ rollback.
   refusal is permanent for the process: `keeper_health` checks it before
   the senders, so once a handoff was refused the answer is `handoff
   refused` even while senders are still closing, and their finishing does
-  not clear it. Until a sender has closed
+  not clear it; the process restarts (its pod is replaced) to be
+  capturable again. A fork child does not inherit it: it has none of the
+  parent's references. Until a sender has closed
   its copy, a file the app closed meanwhile stays open there (a pipe's
   reader sees no end of file until then). The keeper checks each queued connection's peer (`SO_PEERCRED`)
   before it reads it, closes other processes' connections unread, and

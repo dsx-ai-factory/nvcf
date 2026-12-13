@@ -367,6 +367,17 @@ static void *real_of(void **p, const char *name)
 
 /* ── State ───────────────────────────────────────────────────────────── */
 
+/* The identity of an import's copy of its fd (ufd), recorded when the
+ * copy is made (see ufd_check). */
+struct ufid {
+    dev_t dev;
+    ino_t ino;
+    int slot;      /* the keeper's reference to it (kind 'u'), or -1 */
+    unsigned gen;  /* that keeper's */
+};
+static int ufd_check(int *ufd, struct ufid *u);
+static void ufd_close(int *ufd, struct ufid *u);
+
 /* An allocation imported from another process. */
 struct imp {
     CUmemGenericAllocationHandle app_h;  /* handle the app knows */
@@ -380,6 +391,7 @@ struct imp {
      * again at "quiesce" by the fabric handle or a dup of the fd. */
     CUmemFabricHandle fh;
     int ufd;                             /* 0 = none */
+    struct ufid uid;                     /* ufd's identity */
     /* The exporter, found at "quiesce", says this is a multicast object:
      * not restorable as an import (see do_quiesce). Kept so that every
      * later "quiesce" refuses too, not only the one that found it. */
@@ -605,6 +617,7 @@ struct mcobj {
     int fab;                             /* imported as a fabric handle */
     CUmemFabricHandle fh;                /* from another node: its handle */
     int ufd;                             /* creator not found yet: a dup of the fd (0 = none) */
+    struct ufid uid;                     /* ufd's identity */
     int bindop;                          /* a bind or unbind of it is in the driver (see mc_bind) */
 };
 /* Memory this process bound to a multicast object. */
@@ -696,8 +709,7 @@ static void imps_forget(void)
 {
     for (int i = 0; i < n_imps; i++) {
         if (!imps[i].cur_h || imp_live(i)) continue;
-        if (imps[i].ufd) close(imps[i].ufd);
-        imps[i].ufd = 0;
+        ufd_close(&imps[i].ufd, &imps[i].uid);
         imps[i].cur_h = 0;
     }
 }
@@ -1771,10 +1783,12 @@ static pthread_once_t kq_once = PTHREAD_ONCE_INIT;
  * when kqmu could not be had). Lost (no memory): not capturable. */
 VEC(int, kdrops);
 static pthread_mutex_t kdmu = PTHREAD_MUTEX_INITIALIZER;
+static int kdrops_due;  /* kdrops is not empty: the keeper does them without a request */
 static void kdrop_later(int slot)
 {
     pthread_mutex_lock(&kdmu);
     (void)TRY_PUSH(kdrops, slot);
+    __atomic_store_n(&kdrops_due, n_kdrops > 0, __ATOMIC_SEQ_CST);
     pthread_mutex_unlock(&kdmu);
 }
 
@@ -2041,16 +2055,18 @@ static void *keeper_main(void *arg)
     for (;;) {
         pthread_mutex_lock(&kqmu);
         struct kq *k = NULL;
-        while (!k) {
+        for (;;) {  /* a request, or drops left without one (ufd_unkeep) */
             for (int q = 0; !k && q < 2; q++) if (kqs[q].taken != kqs[q].seq) k = &kqs[q];
-            if (!k) pthread_cond_wait(&kq_work, &kqmu);
+            if (k || __atomic_load_n(&kdrops_due, __ATOMIC_SEQ_CST)) break;
+            pthread_cond_wait(&kq_work, &kqmu);
         }
-        struct kq r = *k;
-        k->taken = r.seq;
+        struct kq r = k ? *k : (struct kq){ 0 };
+        if (k) k->taken = r.seq;
         pthread_mutex_unlock(&kqmu);
         pthread_mutex_lock(&kdmu);
         int *dr = kdrops, ndr = n_kdrops;
         kdrops = NULL, n_kdrops = cap_kdrops = 0;
+        __atomic_store_n(&kdrops_due, 0, __ATOMIC_SEQ_CST);
         pthread_mutex_unlock(&kdmu);
         if (ndr) {  /* drops their askers gave up on */
             pthread_mutex_lock(&klmu);
@@ -2060,6 +2076,7 @@ static void *keeper_main(void *arg)
             pthread_mutex_unlock(&klmu);
         }
         free(dr);
+        if (!k) continue;
         if (r.op == KQ_KEEP || r.op == KQ_DROP) keep_drain(ls);
         int res = -1;
         if (r.op == KQ_KEEP) res = keep_take(pfd, r.num, r.tid, r.kind);
@@ -2125,6 +2142,7 @@ static int keeper_start(int probe)
     pthread_mutex_lock(&kdmu);  /* a dropped keeper's slots are not this one's */
     free(kdrops);
     kdrops = NULL, n_kdrops = cap_kdrops = 0;
+    __atomic_store_n(&kdrops_due, 0, __ATOMIC_SEQ_CST);
     pthread_mutex_unlock(&kdmu);
     sigset_t all, old;
     sigfillset(&all);
@@ -2439,6 +2457,79 @@ static int exp_same(int i, int fd)
     return kref_same(fd, exps[i].slot, exps[i].gen);
 }
 
+/* ── fd identity of an import's copy (invariant 9) ─────────────────── *
+ * An import whose exporter was not found keeps a copy of its fd (ufd),
+ * looked up again at "quiesce" (struct imp). The copy is a number in the
+ * app's table: the app can close it (a double close, a close_range) and
+ * reuse it. Its identity is recorded when the copy is made (ufd_id):
+ * st_dev and st_ino, and a reference the keeper holds (kind 'u'),
+ * compared with kcmp where kcmp works. The driver's export fds are all
+ * opens of /dev/nvidiactl, so st_dev and st_ino alone cannot tell two
+ * exports apart. Before the shim closes the number or sends it ("whose"),
+ * ufd_check compares. On a mismatch it does neither: the number is the
+ * app's, it is forgotten, and the loss is counted (ufd_lost), so
+ * "quiesce" and "release" refuse from then on (fd-identity, see
+ * shared_refusal). With kcmp denied at the keeper's start, no keeper (a
+ * fork child before its first export) or a reference from a keeper since
+ * gone, st_dev and st_ino only are compared. A copy replaced between the
+ * check and its use is not caught: only a copy the app's table never
+ * holds closes that (a follow-up). */
+static int ufd_lost;  /* mu */
+
+/* Record ufd's identity (u). Before mu: keep_fd takes kmu. */
+static void ufd_id(int ufd, struct ufid *u)
+{
+    struct stat st;
+    u->dev = 0, u->ino = 0;  /* unreadable: nothing matches, never closed or sent */
+    if (!fstat(ufd, &st)) u->dev = st.st_dev, u->ino = st.st_ino;
+    u->slot = keep_fd(ufd, 'u', &u->gen);
+}
+
+/* The keeper drops its reference u, if that keeper is still there.
+ * Without kmu (callers hold mu, which comes after it): left in kdrops,
+ * and the keeper woken; a kqmu held past 100 ms (by a frozen app thread)
+ * leaves the drop to its next request. */
+static void ufd_unkeep(struct ufid *u)
+{
+    if (u->slot >= 0 && __atomic_load_n(&keep_tid, __ATOMIC_SEQ_CST) &&
+        u->gen == __atomic_load_n(&keep_gen, __ATOMIC_SEQ_CST)) {
+        kdrop_later(u->slot);
+        if (!lock_within(&kqmu, 100)) {
+            pthread_cond_broadcast(&kq_work);
+            pthread_mutex_unlock(&kqmu);
+        }
+    }
+    u->slot = -1;
+}
+
+/* Is *ufd still the file u recorded (mu held)? 1 yes. Else 0: the number
+ * is the app's now; it is forgotten (*ufd 0), not closed, and counted. */
+static int ufd_check(int *ufd, struct ufid *u)
+{
+    struct stat st;
+    int same = !fstat(*ufd, &st) && st.st_dev == u->dev && st.st_ino == u->ino;
+    pid_t kt = __atomic_load_n(&keep_tid, __ATOMIC_SEQ_CST);
+    if (same && u->slot >= 0 && kt && u->gen == __atomic_load_n(&keep_gen, __ATOMIC_SEQ_CST) &&
+        __atomic_load_n(&kcmp_state, __ATOMIC_SEQ_CST) == 1)
+        same = syscall(SYS_kcmp, ktid(), kt, KCMP_FILE, *ufd, u->slot) == 0;  /* an error after it worked: unproven */
+    if (same) return 1;
+    ufd_lost++;
+    logf_("fd identity: the shim's copy of an import's fd (number %d) is another file now (the app closed and "
+          "reused it): left to the app; this process cannot be checkpointed", *ufd);
+    ufd_unkeep(u);
+    *ufd = 0;
+    return 0;
+}
+
+/* Close an import's copy, if it is still the shim's (mu held). */
+static void ufd_close(int *ufd, struct ufid *u)
+{
+    if (!*ufd || !ufd_check(ufd, u)) return;
+    close(*ufd);
+    ufd_unkeep(u);
+    *ufd = 0;
+}
+
 /* Before anything is released (control thread): 0 if the keeper's state
  * lets the app's copies of its exports be told: KS_NONE, or KS_UP with
  * the keeper the thread it was (tid and start time) and a "ping" answered
@@ -2488,11 +2579,16 @@ static void keep_atfork_child(void)
     kaddr_len = 0, kmode_p = 0;
     ksenders = 0;  /* the parent's senders are not threads here */
     pthread_mutex_init(&khand_mu, NULL);
+    khand_refused = 0;  /* the parent's refused handoff left a reference missing there, not here */
+    khand_why[0] = 0;
     pthread_mutex_init(&kdmu, NULL);
     kdrops = NULL, n_kdrops = cap_kdrops = 0;
+    kdrops_due = 0;
     kstate = KS_NONE;
     n_krefs = n_rrefs = 0;
     for (int i = 0; i < n_exps; i++) exps[i].slot = -1;
+    for (int i = 0; i < n_imps; i++) imps[i].uid.slot = -1;  /* the parent keeper's */
+    for (int i = 0; i < n_mcs; i++) mcs[i].uid.slot = -1;
     pthread_mutex_init(&kmu, NULL);
     pthread_mutex_init(&klmu, NULL);
     pthread_mutex_init(&rmu, NULL);
@@ -2925,13 +3021,12 @@ static void resolve_import(struct imp *im)
         char req[16 + 2 * sizeof(im->fh.data)] = "whosefab ";
         hex_encode(im->fh.data, sizeof(im->fh.data), req + 9);
         im->peer = find_exporter(req, -1, &key, &mc, &im->unsure);
-    } else if (im->ufd) {
+    } else if (im->ufd && ufd_check(&im->ufd, &im->uid)) {
         im->peer = find_exporter("whose", im->ufd, &key, &mc, &im->unsure);
     }
     if (!im->peer) return;
     im->key = key;
-    if (im->ufd) close(im->ufd);
-    im->ufd = 0;
+    ufd_close(&im->ufd, &im->uid);
     im->mc = mc;
 }
 
@@ -2941,11 +3036,11 @@ static void resolve_mc(struct mcobj *m)
 {
     unsigned long long key = 0;
     int mc = 0;
+    if (!ufd_check(&m->ufd, &m->uid)) return;
     m->peer = find_exporter("whose", m->ufd, &key, &mc, NULL);
     if (!m->peer) return;
     m->key = key;
-    close(m->ufd);
-    m->ufd = 0;
+    ufd_close(&m->ufd, &m->uid);
 }
 
 /* Is the multicast object still in use by the app (mu held)? */
@@ -3379,6 +3474,15 @@ static int id_live(unsigned long long id)
  * starts cold: nothing is touched (mu held; the reason in reply). */
 static void shared_refusal(char *reply, size_t n)
 {
+    /* An import's copy of its fd the app closed and reused (ufd_check):
+     * checked here too, before anything is released. */
+    for (int i = 0; i < n_imps; i++) if (imps[i].ufd) (void)ufd_check(&imps[i].ufd, &imps[i].uid);
+    for (int i = 0; i < n_mcs; i++) if (mcs[i].ufd) (void)ufd_check(&mcs[i].ufd, &mcs[i].uid);
+    if (ufd_lost) {
+        snprintf(reply, n, "err fd-identity: %d copy(ies) the shim kept of an import's fd were closed and reused by "
+                 "the app: the import cannot be told (cold start)", ufd_lost);
+        return;
+    }
     int remote_ok = fabric_path();
     /* Not asked of the driver: a handle the app may have freed is never
      * passed to it (see export_id). */
@@ -3908,13 +4012,9 @@ static void do_release(char *reply, size_t n, const char *args)
             what = "release the dead allocation";
             if ((r = REAL(r_release, "cuMemRelease")(dead_h[d])) == CUDA_SUCCESS) dead_h[d] = 0;
         }
-    for (int i = 0; i < n_mcs; i++) {
-        if (mcs[i].ufd) close(mcs[i].ufd);  /* as below */
-        mcs[i].ufd = 0;
-    }
+    for (int i = 0; i < n_mcs; i++) ufd_close(&mcs[i].ufd, &mcs[i].uid);  /* as below */
     for (int i = 0; r == CUDA_SUCCESS && i < n_imps; i++) {
-        if (imps[i].ufd) close(imps[i].ufd);  /* would pin the exporter's memory */
-        imps[i].ufd = 0;
+        ufd_close(&imps[i].ufd, &imps[i].uid);  /* would pin the exporter's memory */
         if (imps[i].released) continue;
         what = "release import";
         if (!imps[i].app_released) r = REAL(r_release, "cuMemRelease")(imps[i].cur_h);
@@ -6071,13 +6171,14 @@ static CUresult w_import(CUmemGenericAllocationHandle *h, void *os, CUmemAllocat
     if (!peer && fab) im.fh = *(CUmemFabricHandle *)os;
     if (!peer && !fab) im.ufd = fcntl((int)(uintptr_t)os, F_DUPFD_CLOEXEC, 3);
     if (im.ufd < 0) im.ufd = 0;
+    if (im.ufd) ufd_id(im.ufd, &im.uid);  /* before mu (kmu) */
     pthread_mutex_lock(&mu);
     rtn_new(im.cur_h);  /* a new import: no retain of an earlier one with this value */
     CUmemGenericAllocationHandle v = app_value(*h);
     im.app_h = v;
     int lost = mc ? TRY_PUSH(mcs, ((struct mcobj){ .app_h = v, .cur_h = im.cur_h, .peer = peer, .key = key, .fab = fab }))
                   : TRY_PUSH(imps, im);
-    if (lost && im.ufd) close(im.ufd);
+    if (lost) ufd_close(&im.ufd, &im.uid);
     if (lost && v != im.cur_h) {
         /* A value of ours (after a release) means nothing to the driver
          * without its record: undo the import, as an out-of-memory driver
@@ -6186,7 +6287,7 @@ static CUresult w_map(CUdeviceptr va, size_t size, size_t off, CUmemGenericAlloc
 static void imps_trim(void)
 {
     while (n_imps && !imp_live(n_imps - 1)) {
-        if (imps[n_imps - 1].ufd) close(imps[n_imps - 1].ufd);
+        ufd_close(&imps[n_imps - 1].ufd, &imps[n_imps - 1].uid);
         n_imps--;
     }
 }
@@ -7609,7 +7710,7 @@ static int imp_to_mc(CUmemGenericAllocationHandle h)
         if (maps[j].imp == i) return -1;
     /* Not recorded: it stays an import (the caller passes its live handle). */
     if (TRY_PUSH(mcs, ((struct mcobj){ .app_h = imps[i].app_h, .cur_h = imps[i].cur_h, .fab = imps[i].fab,
-                                       .fh = imps[i].fh, .ufd = imps[i].ufd })))
+                                       .fh = imps[i].fh, .ufd = imps[i].ufd, .uid = imps[i].uid })))
         return -1;
     imps[i].ufd = 0;  /* the multicast object's now */
     imps[i].app_h = imps[i].cur_h = 0;  /* no longer an import */
@@ -8147,28 +8248,40 @@ EXPORT(CUresult, cuGetProcAddress_v2, w_gpa2, (const char *s, void **p, int v, c
 static void *nccl_sym(void *handle, const char *name, void *real);
 static void nccl_miss(void *handle, const char *name);
 
+/* dlsym's lookups that it wraps (dlsym_nccl takes locks; dlsym_cu does
+ * not today): under NOCANCEL, which dlsym itself cannot start with (its last lookup is a tail call, which
+ * the cleanup NOCANCEL runs on return would prevent). */
+static void *dlsym_cu(void *handle, const char *name, dlsym_fn next)
+{
+    NOCANCEL;
+    void *real = next(handle, name);
+    return real ? wrapper_for(name, real, 0, 0) : NULL;
+}
+static void *dlsym_nccl(void *handle, const char *name, dlsym_fn next)
+{
+    NOCANCEL;
+    void *real = next(handle, name);
+    if (!real) nccl_miss(handle, name);
+    return real ? nccl_sym(handle, name, real) : NULL;
+}
+
 /* glibc resolves RTLD_NEXT relative to the object that calls its dlsym, so
  * that lookup is a tail call (-O2; musttail where the compiler has it): our
  * caller's, not ours. A library after this one asking for the next
  * definition of a function it interposes would otherwise get its own back.
  * It is not wrapped: callers linking the driver reach the exports above,
- * and an interposer after this library wants the driver's. */
+ * and an interposer after this library wants the driver's. dlsym takes no
+ * lock itself: what it wraps is in dlsym_cu and dlsym_nccl. */
 void *dlsym(void *handle, const char *name)
 {
     dlsym_fn next = real_dlsym();
-    if (handle != RTLD_NEXT && name[0] == 'c' && name[1] == 'u') {
-        void *real = next(handle, name);
-        return real ? wrapper_for(name, real, 0, 0) : NULL;
-    }
+    if (handle != RTLD_NEXT && name[0] == 'c' && name[1] == 'u') return dlsym_cu(handle, name, next);
     /* NCCL's plugin tables, and the DEVX functions its DOCA layer looks up
      * in libmlx5 (nvsnap_rdma_users.c). Only from a handle: the default
      * scope is the caller's. */
     if (handle != RTLD_NEXT && handle != RTLD_DEFAULT &&
-        (!strncmp(name, "nccl", 4) || !strncmp(name, "mlx5dv_devx_obj_", 16))) {
-        void *real = next(handle, name);
-        if (!real) nccl_miss(handle, name);
-        return real ? nccl_sym(handle, name, real) : NULL;
-    }
+        (!strncmp(name, "nccl", 4) || !strncmp(name, "mlx5dv_devx_obj_", 16)))
+        return dlsym_nccl(handle, name, next);
 #if __has_attribute(musttail)
     __attribute__((musttail))
 #endif

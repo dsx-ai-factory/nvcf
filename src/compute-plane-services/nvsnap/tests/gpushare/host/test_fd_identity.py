@@ -25,7 +25,7 @@ a fake rank. The test checks that (each fails on the code before):
   * T7: with kcmp denied from the start, nothing is voided and nothing new
     refuses; the void reply says fd-identity-unverified;
   * T7b: kcmp that worked when the keeper started and is denied later
-    refuses (fd-identity-unproven);
+    refuses (fd-identity-unproven, or the keeper broken);
   * T8: "void" with app threads running is refused;
   * T9: the tool refuses to checkpoint a process with a keeper thread;
   * T10: a lock that fails after a release voids frozen before the undo,
@@ -761,6 +761,30 @@ int main(int argc, char **argv)
         request(getpid(), "whose", a, rep, sizeof(rep), NULL);
         sp(rep);
         printf("%s parent_whose=%s\n", o, rep);
+        return 0;
+    }
+    if (!strcmp(c, "forkrefused")) {
+        /* A refused handoff marks the parent (its export has no
+         * reference); a fork child has none of the parent's references. */
+        mark_handoff_refused("test");
+        int p[2];
+        if (pipe(p)) return 3;
+        pid_t k = fork();
+        if (!k) {
+            char w[160] = "", o[256];
+            int h = keeper_health(w, sizeof(w));
+            sp(w);
+            snprintf(o, sizeof(o), "child_health=%d child_why=%s", h, w[0] ? w : "-");
+            if (write(p[1], o, strlen(o) + 1) < 0) _exit(4);
+            _exit(0);
+        }
+        close(p[1]);
+        waitpid(k, NULL, 0);
+        char o[256] = "", w[160] = "";
+        if (read(p[0], o, sizeof(o) - 1) < 0) return 4;
+        int h = keeper_health(w, sizeof(w));
+        sp(w);
+        printf("%s parent_health=%d parent_why=%s\n", o, h, w[0] ? w : "-");
         return 0;
     }
     if (!strcmp(c, "hygiene")) {
@@ -1991,13 +2015,23 @@ class FdIdentity(unittest.TestCase):
     def test_t7b_kcmp_denied_after_it_worked_refuses(self):
         out = self.probe("t7b")
         self.assertEqual(out["copy_voided"], "0", out)
-        self.assertTrue(out["void"].startswith("err_fd-identity-unproven"), out)
+        # The import's copy of its fd (its exporter unproven) goes to the
+        # keeper too (test_import_ufd.py), whose kcmp check meets the denial
+        # first: the keeper is broken. Either way "void" refuses.
+        self.assertTrue(out["void"].startswith("err_fd-identity-unproven") or
+                        out["void"].startswith("err_keeper_broken"), out)
         self.assertEqual(out["whose"], "err_unproven", out)
         self.assertEqual(out["key"], "0", out)
 
     def test_t8_void_with_app_threads_running_is_refused(self):
         out = self.probe("t8")
         self.assertTrue(out["void"].startswith("err_not_frozen"), out)
+
+    def test_fork_child_does_not_inherit_a_refused_handoff(self):
+        out = self.probe("forkrefused")
+        self.assertEqual(out["child_health"], "0", out)
+        self.assertEqual(out["parent_health"], "-1", out)
+        self.assertTrue(out["parent_why"].startswith("handoff_refused"), out)
 
     def test_t11_fork_child_never_answers_with_the_parents_identities(self):
         out = self.probe("t11")

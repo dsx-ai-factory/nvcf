@@ -20,15 +20,23 @@ miss it:
     and every function is parsed with the calls it makes;
   * a function "locks" if it takes a mutex, waits on a condition variable,
     sleeps, or enters a gate, or calls one that does;
-  * an entry point is a function nothing in the library calls but that is
-    exported, or whose address is taken (the hook table, cuGetProcAddress's
-    wrappers, callbacks);
-  * every entry point that locks starts with NOCANCEL, or only forwards to
-    one that does (return g(args);), except the threads the library starts
-    itself and its fork and signal handlers, and the blocking calls that
-    stay cancellable where the real call is (SHELLS), listed below with the
-    reason; a SHELL takes no lock itself and calls only lockers that start
-    with NOCANCEL.
+  * every .c and .h file in the library's directory that it includes is
+    scanned with it, and every .c file there is a library scanned here, one
+    included by one, or the tool (NOT_LIBRARY);
+  * a function "locks" if it takes a mutex, a semaphore, a barrier or a
+    spin lock, waits on a condition variable, sleeps, or enters a gate, or
+    calls one that does;
+  * an entry point is a function the library exports (any definition that
+    is not static and has default visibility, also one the library calls
+    itself, as dlsym), one nothing in the library calls, or one whose
+    address is taken (the hook table, cuGetProcAddress's wrappers,
+    callbacks);
+  * every entry point that locks has NOCANCEL as its first statement (not
+    in a nested block), or only forwards to one that does (return
+    g(args);), except the threads the library starts itself and its fork
+    and signal handlers, and the entry points that cannot start with it
+    (SHELLS), listed below with the reason; a SHELL takes no lock itself
+    and calls only lockers that start with NOCANCEL.
 
 It also checks that the scan can fail: the same scan of a copy with NOCANCEL
 taken out of one wrapper must name that wrapper. The behaviour (a cancelled
@@ -69,21 +77,32 @@ OWN = {
     "nvsnap_ibv.c": {},
 }
 
-# Entry points that stay cancellable where the real call is (a blocking
-# wait that holds nothing): each takes no lock itself, and every function
-# it calls that locks starts with NOCANCEL.
+# Entry points that cannot start with NOCANCEL: each takes no lock itself,
+# and every function it calls that locks starts with NOCANCEL.
 SHELLS = {
-    "gpushare.c": {},
+    "gpushare.c": {
+        "dlsym": "its last lookup is a tail call (glibc resolves RTLD_NEXT from the object that calls it), which "
+                 "NOCANCEL's cleanup on return would prevent; what it wraps is in dlsym_cu and dlsym_nccl, "
+                 "which start with NOCANCEL",
+    },
     "nvsnap_ibv.c": {
         "ibv_get_async_event": "waits in poll as the real call waits in read; its gate work is in "
                                "async_arm and async_take",
     },
 }
 
-LOCKS = re.compile(r"\b(pthread_mutex_lock|pthread_mutex_trylock|pthread_mutex_timedlock|pthread_cond_wait|"
-                   r"pthread_cond_timedwait|pthread_rwlock_\w*lock|lock_within|kmu_lock|gate_enter|usleep|"
-                   r"nanosleep|sleep|pthread_join|pthread_timedjoin_np)\s*\(")
-GUARD = "nocancel_restore"  # what NOCANCEL expands to (cleanup attribute)
+LOCKS = re.compile(r"\b(pthread_mutex_lock|pthread_mutex_trylock|pthread_mutex_timedlock|pthread_mutex_clocklock|"
+                   r"pthread_cond_wait|pthread_cond_timedwait|pthread_cond_clockwait|pthread_rwlock_\w*lock|"
+                   r"sem_wait|sem_trywait|sem_timedwait|sem_clockwait|pthread_barrier_wait|pthread_spin_lock|"
+                   r"pthread_spin_trylock|lock_within|kmu_lock|gate_enter|usleep|nanosleep|clock_nanosleep|sleep|"
+                   r"pthread_join|pthread_timedjoin_np|pthread_clockjoin_np)\s*\(")
+# What NOCANCEL expands to, as the first statement of a body.
+GUARD = re.compile(r"\s*int\s+nocancel_cs_\s+__attribute__\s*\(\(\s*cleanup\s*\(\s*nocancel_restore\s*\)")
+# Libraries built with -fvisibility=hidden (Makefile): only a definition
+# marked visibility("default") is exported there.
+HIDDEN = {"gpushare.c": False, "nvsnap_ibv.c": True}
+# The .c files in the directory that are no library's.
+NOT_LIBRARY = {"nvsnap-gpu-suspend.c": "the tool (a program, no app thread runs it)"}
 
 
 def preprocess(path, extra):
@@ -91,16 +110,20 @@ def preprocess(path, extra):
                        capture_output=True, text=True)
     if p.returncode:
         raise RuntimeError(p.stderr[-2000:])
-    # Keep only the text from the library's own files (line markers).
-    keep, out, own = False, [], (os.path.basename(path), "nvsnap_rdma_users.c")
+    # Keep only the text from the files in the library's directory (line
+    # markers: as gcc opened them, relative to its working directory).
+    keep, out, home = False, [], os.path.realpath(os.path.dirname(os.path.abspath(path)))
     for ln in p.stdout.splitlines():
         m = re.match(r'# \d+ "([^"]+)"', ln)
         if m:
-            keep = os.path.basename(m.group(1)) in own
+            f = m.group(1)
+            keep = not f.startswith("<") and os.path.realpath(os.path.dirname(os.path.abspath(f))) == home
             continue
         if keep:
             out.append(ln)
     text = "\n".join(out)
+    # visibility("x") survives the string blanking below as visibility_x.
+    text = re.sub(r'visibility\s*\(\s*"(\w+)"\s*\)', r"visibility_\1", text)
     text = re.sub(r'"(\\.|[^"\\])*"', '""', text)
     text = re.sub(r"'(\\.|[^'\\])*'", "''", text)
     return text
@@ -108,7 +131,13 @@ def preprocess(path, extra):
 
 def functions(text):
     """name -> body text, for every function defined at file scope."""
-    funcs, depth, start, last = {}, 0, 0, 0
+    return definitions(text)[0]
+
+
+def definitions(text):
+    """(name -> body text, name -> declaration before the body), for every
+    function defined at file scope."""
+    funcs, heads, depth, start, last = {}, {}, 0, 0, 0
     i, n = 0, len(text)
     while i < n:
         c = text[i]
@@ -122,22 +151,25 @@ def functions(text):
                     "if", "for", "while", "switch", "sizeof", "__attribute__", "__typeof__", "typeof")
                 start = i
                 fname = m.group(1) if is_fn else None
+                fhead = head
             depth += 1
         elif c == "}":
             depth -= 1
             if depth == 0:
                 if fname:
                     funcs[fname] = text[start + 1:i]
+                    heads[fname] = fhead
                 last = i + 1
         elif c == ";" and depth == 0:
             last = i + 1
         i += 1
-    return funcs
+    return funcs, heads
 
 
-def analyse(text):
-    """Returns (functions, the ones that lock, entry points, guarded ones)."""
-    funcs = functions(text)
+def analyse(text, hidden=False):
+    """Returns (functions, the calls of each, the ones that lock, entry
+    points, guarded ones). hidden: built with -fvisibility=hidden."""
+    funcs, heads = definitions(text)
     names = set(funcs)
     calls = {f: {m.group(1) for m in re.finditer(r"\b(\w+)\s*\(", body) if m.group(1) in names}
              for f, body in funcs.items()}
@@ -159,8 +191,11 @@ def analyse(text):
             if calls[f] & locks:
                 locks.add(f)
                 changed = True
+    # Exported: not static, and default visibility.
+    exported |= {f for f, h in heads.items() if not re.search(r"\bstatic\b", h) and
+                 ("visibility_default" in h if hidden else "visibility_hidden" not in h)}
     roots = {f for f in names if f in addr or f in exported or f not in called}
-    guarded = {f for f, body in funcs.items() if GUARD in body.split(";", 1)[0]}
+    guarded = {f for f, body in funcs.items() if GUARD.match(body)}
     # A forwarder, whose whole body is "return g(args);" with g guarded and
     # args that lock nothing, is guarded by g.
     for f, body in funcs.items():
@@ -174,7 +209,7 @@ def unguarded(path, extra, own, shells):
     """The entry points that lock without NOCANCEL (a SHELL: one that locks
     itself, or calls a locker without it)."""
     text = preprocess(path, extra)
-    funcs, calls, locks, roots, guarded = analyse(text)
+    funcs, calls, locks, roots, guarded = analyse(text, HIDDEN.get(os.path.basename(path), False))
     bad = set()
     for f in roots & locks:
         if f in guarded or f in own:
@@ -199,7 +234,31 @@ CUTS = (
     ("nvsnap_ibv.c", r"(EXPORT int \(ibv_query_port\)\([^)]*\)\s*\{\s*)NOCANCEL;\s*", "ibv_query_port"),
     # a SHELL is fine only while every locker it calls is guarded
     ("nvsnap_ibv.c", r"(static int async_take\([^)]*\)\s*\{\s*)NOCANCEL;\s*", "ibv_get_async_event"),
+    ("gpushare.c", r"(static void \*dlsym_nccl\([^)]*\)\s*\{\s*)NOCANCEL;\s*", "dlsym"),
 )
+
+
+def scan_edit(lib, edit, extra_files=None, shells=None):
+    """The scan of a copy of the directory with lib edited (and files
+    added): the entry points it names."""
+    tmp = tempfile.mkdtemp()
+    try:
+        for fn in os.listdir(SRC):
+            if fn.endswith((".c", ".h")):
+                shutil.copy(os.path.join(SRC, fn), tmp)
+        with open(os.path.join(tmp, lib)) as f:
+            src = f.read()
+        src2 = edit(src)
+        assert src2 != src, "edit did not apply"
+        with open(os.path.join(tmp, lib), "w") as f:
+            f.write(src2)
+        for name, text in (extra_files or {}).items():
+            with open(os.path.join(tmp, name), "w") as f:
+                f.write(text)
+        bad, _, _ = unguarded(os.path.join(tmp, lib), ["-I", tmp], OWN[lib], SHELLS[lib] if shells is None else shells)
+        return bad
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
 
 
 class NoCancel(unittest.TestCase):
@@ -235,6 +294,73 @@ class NoCancel(unittest.TestCase):
                     self.assertIn(name, bad)
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_every_c_file_is_scanned_or_listed(self):
+        with open(os.path.join(SRC, "Makefile")) as f:
+            mk = f.read()
+        libs = set(OWN)
+        included = set()
+        for lib in libs:
+            with open(os.path.join(SRC, lib)) as f:
+                included |= set(re.findall(r'#include "([^"]+\.c)"', f.read()))
+        for fn in sorted(os.listdir(SRC)):
+            if fn.endswith(".c"):
+                self.assertTrue(fn in libs or fn in included or fn in NOT_LIBRARY, "%s is not scanned" % fn)
+        # HIDDEN as the Makefile builds each library
+        for lib in libs:
+            rule = [ln for ln in mk.replace("\\\n", " ").splitlines() if " " + lib in ln and "-shared" in ln]
+            self.assertEqual(len(rule), 1, "no single Makefile rule builds %s" % lib)
+            self.assertEqual("-fvisibility=hidden" in rule[0], HIDDEN[lib], lib)
+
+    # Review of #4189 (pass 23): ways a locking entry point without
+    # NOCANCEL passed the scan.
+    def test_an_exported_function_the_library_also_calls_is_an_entry_point(self):
+        text = preprocess(os.path.join(SRC, "gpushare.c"), [])
+        funcs, calls, locks, roots, guarded = analyse(text)
+        # dlsym is exported (over glibc's), called by the library too (do_py),
+        # and reaches locks (wrapper_for, nccl_sym): scanned, and passes only
+        # as a listed SHELL.
+        self.assertIn("dlsym", roots)
+        self.assertIn("dlsym", locks)
+        self.assertNotIn("dlsym", guarded)
+        bad, _, _ = unguarded(os.path.join(SRC, "gpushare.c"), [], OWN["gpushare.c"], {})
+        self.assertIn("dlsym", bad)
+
+        def edit(s):
+            s = re.sub(r"(void nvsnap_gpushare_rdma_fd\(int fd, int open\)\s*\{\s*)NOCANCEL;\s*", r"\1", s, count=1)
+            return s.replace("static int rref_ok(int fd)\n{\n",
+                             "static int rref_ok(int fd)\n{\n    if (fd < -1) nvsnap_gpushare_rdma_fd(fd, 0);\n", 1)
+        self.assertIn("nvsnap_gpushare_rdma_fd", scan_edit("gpushare.c", edit))
+
+    def test_a_guard_in_a_nested_block_is_not_a_guard(self):
+        def edit(s):
+            return re.sub(r"(static int w_poll_cq\([^)]*\)\s*\{\s*)NOCANCEL;", r"\1{ NOCANCEL; }", s, count=1)
+        self.assertIn("w_poll_cq", scan_edit("nvsnap_ibv.c", edit))
+
+    def test_a_guard_after_another_statement_is_not_a_guard(self):
+        def edit(s):
+            return re.sub(r"(static int w_poll_cq\([^)]*\)\s*\{\s*)NOCANCEL;", r"\1(void)0; NOCANCEL;", s, count=1)
+        self.assertIn("w_poll_cq", scan_edit("nvsnap_ibv.c", edit))
+
+    def test_a_wrapper_in_a_new_included_file_is_scanned(self):
+        extra = {"newwrap.c": "int nvsnap_new_entry(void) { pthread_mutex_lock(&mu); pthread_mutex_unlock(&mu); "
+                              "return 0; }\n"}
+
+        def edit(s):
+            return s.replace('#include "nvsnap_rdma_users.c"', '#include "nvsnap_rdma_users.c"\n#include "newwrap.c"', 1)
+        self.assertIn("nvsnap_new_entry", scan_edit("gpushare.c", edit, extra))
+
+    def test_semaphores_barriers_and_spin_locks_lock(self):
+        for call in ("sem_wait(&s_)", "pthread_barrier_wait(&b_)", "pthread_spin_lock(&p_)"):
+            with self.subTest(call=call):
+                extra = {"newwrap.c": "#include <semaphore.h>\nstatic sem_t s_; static pthread_barrier_t b_; "
+                                      "static pthread_spinlock_t p_;\n"
+                                      "int nvsnap_new_entry(void) { %s; return 0; }\n" % call}
+
+                def edit(s):
+                    return s.replace('#include "nvsnap_rdma_users.c"',
+                                     '#include "nvsnap_rdma_users.c"\n#include "newwrap.c"', 1)
+                self.assertIn("nvsnap_new_entry", scan_edit("gpushare.c", edit, extra))
 
 
 if __name__ == "__main__":
