@@ -2589,6 +2589,7 @@ func (c *criuAutoRestorer) restoreGroup(ctx context.Context, leader *corev1.Pod,
 		// records a renewal after the attempt.
 		<-leaseDone
 		c.runningTokens.Delete(token)
+		c.begun.Delete(token)
 		c.forgetRenewal(leader.UID, token)
 		c.dropLease(context.WithoutCancel(ctx), key, token, log)
 		c.retireAttemptRecord(context.WithoutCancel(ctx), key, log)
@@ -2673,10 +2674,9 @@ func (c *criuAutoRestorer) restoreGroup(ctx context.Context, leader *corev1.Pod,
 	// having restored nothing: its ranks are plain placeholders, the
 	// newer attempt's to choose. A record that cannot be read or written
 	// says nothing yet: the leader's next event tries again.
-	attempt := groupAttemptKey(leader)
 	superseded := false
-	if uerr := c.updateLeaseRecord(ctx, key, token, func(d map[string]string, _ string) bool {
-		if superseded = !attemptHeld(d[attempt], leader.UID); superseded {
+	if uerr := c.updateLeaseRecord(ctx, key, token, func(d map[string]string, rec string) bool {
+		if superseded = !c.attemptOwns(d, rec, leader, token); superseded {
 			return false
 		}
 		return recordAttemptRanks(d, leader, ranks)
@@ -2805,7 +2805,7 @@ func (c *criuAutoRestorer) restoreGroup(ctx context.Context, leader *corev1.Pod,
 		// same leader drives the instance again once the replacements
 		// run.
 		c.releaseClaims(context.WithoutCancel(ctx), ranks, token, log)
-		c.replaceColliding(ctx, leader, key, ranks, ac, log)
+		c.replaceColliding(ctx, leader, key, token, ranks, ac, log)
 		return
 	}
 	if err == nil {
@@ -2902,7 +2902,7 @@ func (c *criuAutoRestorer) restoreGroup(ctx context.Context, leader *corev1.Pod,
 			// The pods this restore made, which verification reads; the
 			// watch has their own entries. Not for a restore another one
 			// of the instance has superseded since.
-			if superseded = !attemptHeld(d[attempt], leader.UID); superseded {
+			if superseded = !c.attemptOwns(d, criuGroupConfigMapName(key), leader, token); superseded {
 				return false
 			}
 			changed := recordRestored(d, id, strings.Join(uids, ","))
@@ -2971,7 +2971,7 @@ func (c *criuAutoRestorer) placeholderWithoutAgent(ctx context.Context, pods []c
 // Only the restore's own ranks are deleted, each bound to the UID the
 // restore chose it under: a pod of that name another rollout made since
 // is not this restore's to replace.
-func (c *criuAutoRestorer) replaceColliding(agentCtx context.Context, leader *corev1.Pod, key string, ranks []*corev1.Pod, ac *addressCollision, log *logrus.Entry) {
+func (c *criuAutoRestorer) replaceColliding(agentCtx context.Context, leader *corev1.Pod, key, token string, ranks []*corev1.Pod, ac *addressCollision, log *logrus.Entry) {
 	ctx := context.WithoutCancel(agentCtx)
 	id := leader.Annotations[webhook.CRIURestoreAnnotation]
 	// A replaced companion's slot is its replacement's: its claim, held for
@@ -2990,12 +2990,11 @@ func (c *criuAutoRestorer) replaceColliding(agentCtx context.Context, leader *co
 	}
 	// A restore another one of the instance superseded counts no
 	// replacement, releases no claim and replaces nothing: checked at the
-	// write (attemptCurrent).
+	// write (attemptOwns).
 	n := 0
 	stale := false
-	k := groupAttemptKey(leader)
 	if err := c.updateGroupRecord(ctx, key, func(d map[string]string) bool {
-		stale = !attemptCurrent(d[k], leader.UID, false)
+		stale = !c.attemptOwns(d, criuGroupConfigMapName(key), leader, token)
 		if stale || !recordOf(d, id) {
 			return false
 		}
@@ -3168,16 +3167,25 @@ func (c *criuAutoRestorer) attemptStillCurrent(ctx context.Context, key string, 
 		// live and end its pods. It publishes nothing more.
 		return errLeaseLapsed
 	}
-	k := groupAttemptKey(leader)
-	stale := false
-	if err := c.updateLeaseRecord(ctx, key, token, func(d map[string]string, _ string) bool {
-		stale = !attemptHeld(d[k], leader.UID)
-		return false // read only
-	}); err != nil {
-		return fmt.Errorf("cannot tell whether this restore is still the instance's: %w", err)
+	// Both records of key: a takeover on either supersedes it.
+	cms := c.a.kubeClient.CoreV1().ConfigMaps(c.a.criuFailedNamespace())
+	found := false
+	for _, rec := range []string{criuGroupConfigMapName(key), attemptRecordName(key)} {
+		cm, err := cms.Get(ctx, rec, metav1.GetOptions{})
+		if apierrors.IsNotFound(err) {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("cannot tell whether this restore is still the instance's: %w", err)
+		}
+		found = true
+		if !c.attemptOwns(cm.Data, rec, leader, token) {
+			return errAttemptSuperseded
+		}
 	}
-	if stale {
-		return errAttemptSuperseded
+	if !found {
+		return fmt.Errorf("cannot tell whether this restore is still the instance's: %w",
+			apierrors.NewNotFound(corev1.Resource("configmaps"), attemptRecordName(key)))
 	}
 	if c.leaseLapsed(leader.UID) {
 		// Lapsed during the read (it may take groupRecordRetry.total).
@@ -3244,6 +3252,34 @@ func attemptHeld(v string, actor types.UID) bool {
 	return v != "" && attemptCurrent(v, actor, false)
 }
 
+// attemptBegun is where a running attempt began (beginAttemptToken):
+// home, the record its entry and lease were written to, and seen, its
+// instance's entry on key's other record just before.
+type attemptBegun struct{ home, seen string }
+
+// attemptOwns reports whether record rec's data d, read for a write the
+// running attempt token of leader makes (in its compare-and-swap), leaves
+// the attempt its instance's current one (invariant 2): on its home
+// record its entry is still leader's (attemptHeld); on key's other record
+// the instance's entry is none, the one there when the attempt began, or
+// leader's. Any other there is a restore that took the instance over on
+// that record: a takeover on either record supersedes the attempt. An
+// attempt this agent did not begin, or no longer runs, is current
+// nowhere.
+func (c *criuAutoRestorer) attemptOwns(d map[string]string, rec string, leader *corev1.Pod, token string) bool {
+	b, ok := c.begun.Load(token)
+	if !ok {
+		return false
+	}
+	at := b.(attemptBegun)
+	v := d[groupAttemptKey(leader)]
+	if rec == at.home {
+		return attemptHeld(v, leader.UID)
+	}
+	_, driver, _ := parseAttempt(v)
+	return v == "" || attemptToken(v) == attemptToken(at.seen) || driver == leader.UID
+}
+
 // attemptRoom reports whether record data d may take one more attempt
 // entry, first dropping, when it is full, the entries none of whose pods
 // (driver or restored ranks) is among live.
@@ -3304,6 +3340,32 @@ func (c *criuAutoRestorer) beginAttemptToken(ctx context.Context, key string, le
 		return false, "", err
 	}
 	k := groupAttemptKey(leader)
+	// The instance's entry on each record of key before this attempt
+	// writes its own. One a live other driver wrote holds the instance,
+	// on either record (invariant 2); on the record this attempt does not
+	// write, another driver's later change is a takeover there
+	// (attemptOwns).
+	before := map[string]string{}
+	for _, name := range []string{criuGroupConfigMapName(key), attemptRecordName(key)} {
+		cm, gerr := c.a.kubeClient.CoreV1().ConfigMaps(c.a.criuFailedNamespace()).Get(ctx, name, metav1.GetOptions{})
+		if apierrors.IsNotFound(gerr) {
+			continue
+		}
+		if gerr != nil {
+			return false, "", gerr
+		}
+		v := cm.Data[k]
+		before[name] = v
+		if ns, driver, _ := parseAttempt(v); v != "" && driver != leader.UID {
+			alive, aerr := leaderAlive(ctx, c.a.kubeClient, ns, string(driver))
+			if aerr != nil {
+				return false, "", aerr
+			}
+			if alive {
+				return false, head, nil
+			}
+		}
+	}
 	held, leased := false, false
 	var sentAt time.Time // when the lease write was sent
 	var lerr error
@@ -3384,6 +3446,11 @@ func (c *criuAutoRestorer) beginAttemptToken(ctx context.Context, key string, le
 	if leased {
 		c.renewed(leader.UID, head, sentAt)
 		c.forgetSightings(gone)
+		other := criuGroupConfigMapName(key)
+		if rec == other {
+			other = attemptRecordName(key)
+		}
+		c.begun.Store(head, attemptBegun{home: rec, seen: before[other]})
 	}
 	return !held, head, nil
 }

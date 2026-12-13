@@ -26,7 +26,7 @@ import (
 // startAttempt records on group record k1, as the restore of leader's
 // instance does when it starts, that leader (by UID) drives it: written
 // straight to the record, as another node's agent would.
-func startAttempt(t *testing.T, kc *k8sfake.Clientset, leader *corev1.Pod) {
+func startAttempt(t *testing.T, kc *k8sfake.Clientset, leader *corev1.Pod) string {
 	t.Helper()
 	sum := sha256.Sum256([]byte(leader.Namespace + "\x00" + instanceIdentity(leader)))
 	k := "attempt." + hex.EncodeToString(sum[:8])
@@ -40,6 +40,17 @@ func startAttempt(t *testing.T, kc *k8sfake.Clientset, leader *corev1.Pod) {
 	if err := kc.Tracker().Update(gvr, cm, "nvsnap-system"); err != nil {
 		t.Fatal(err)
 	}
+	return cm.Data[k]
+}
+
+// begunAttempt is startAttempt for an attempt c drives, as
+// beginAttemptToken leaves it: c knows it began on the group record
+// (attemptOwns). Its token.
+func begunAttempt(t *testing.T, c *criuAutoRestorer, kc *k8sfake.Clientset, leader *corev1.Pod) string {
+	t.Helper()
+	token := startAttempt(t, kc, leader)
+	c.begun.Store(token, attemptBegun{home: criuGroupConfigMapName("k1")})
+	return token
 }
 
 func groupData(t *testing.T, kc *k8sfake.Clientset) map[string]string {
@@ -102,7 +113,8 @@ func TestReplaceColliding_SupersededAfterTheRead(t *testing.T) {
 		}
 		return false, nil, nil
 	})
-	c.replaceColliding(ctx, leader, "k1", namedPods(t, kc, "fn", "kimi-0", "kimi-1"), &addressCollision{Pods: []string{"fn/kimi-1"}}, logrus.NewEntry(logrus.New()))
+	token := begunAttempt(t, c, kc, leader)
+	c.replaceColliding(ctx, leader, "k1", token, namedPods(t, kc, "fn", "kimi-0", "kimi-1"), &addressCollision{Pods: []string{"fn/kimi-1"}}, logrus.NewEntry(logrus.New()))
 	if !fired {
 		t.Fatal("the record was never read")
 	}
@@ -217,8 +229,8 @@ func TestReplaceColliding_CurrentAttemptCounts(t *testing.T) {
 	c, kc, leader := groupFixture(t)
 	uidDeleteKube(kc)
 	ctx := context.Background()
-	startAttempt(t, kc, leader)
-	c.replaceColliding(ctx, leader, "k1", namedPods(t, kc, "fn", "kimi-0", "kimi-1"), &addressCollision{Pods: []string{"fn/kimi-1"}}, logrus.NewEntry(logrus.New()))
+	token := begunAttempt(t, c, kc, leader)
+	c.replaceColliding(ctx, leader, "k1", token, namedPods(t, kc, "fn", "kimi-0", "kimi-1"), &addressCollision{Pods: []string{"fn/kimi-1"}}, logrus.NewEntry(logrus.New()))
 	if d := groupData(t, kc); d["replacements"] != "1" {
 		t.Errorf("replacements=%q, want 1", d["replacements"])
 	}
@@ -242,7 +254,8 @@ func TestReplaceColliding_UnreadableRecordRetries(t *testing.T) {
 		return false, nil, nil
 	})
 	c.attempted.Store("restore/"+string(leader.UID), struct{}{})
-	c.replaceColliding(ctx, leader, "k1", namedPods(t, kc, "fn", "kimi-0", "kimi-1"), &addressCollision{Pods: []string{"fn/kimi-1"}}, logrus.NewEntry(logrus.New()))
+	token := begunAttempt(t, c, kc, leader)
+	c.replaceColliding(ctx, leader, "k1", token, namedPods(t, kc, "fn", "kimi-0", "kimi-1"), &addressCollision{Pods: []string{"fn/kimi-1"}}, logrus.NewEntry(logrus.New()))
 	if _, err := kc.CoreV1().Pods("fn").Get(ctx, "kimi-1", metav1.GetOptions{}); err != nil {
 		t.Errorf("a rank was replaced with the record unread (%v)", err)
 	}
@@ -406,7 +419,8 @@ func TestReplaceColliding_SupersededBetweenReadAndWrite(t *testing.T) {
 		startAttempt(t, kc, b)
 		return true, nil, apierrors.NewConflict(corev1.Resource("configmaps"), criuGroupConfigMapName("k1"), errors.New("the object has been modified"))
 	})
-	c.replaceColliding(ctx, leader, "k1", namedPods(t, kc, "fn", "kimi-0", "kimi-1"), &addressCollision{Pods: []string{"fn/kimi-1"}}, logrus.NewEntry(logrus.New()))
+	token := begunAttempt(t, c, kc, leader)
+	c.replaceColliding(ctx, leader, "k1", token, namedPods(t, kc, "fn", "kimi-0", "kimi-1"), &addressCollision{Pods: []string{"fn/kimi-1"}}, logrus.NewEntry(logrus.New()))
 	if !fired {
 		t.Fatal("the record was never written")
 	}

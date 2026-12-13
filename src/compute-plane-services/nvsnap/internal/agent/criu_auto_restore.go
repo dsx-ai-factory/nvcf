@@ -113,6 +113,9 @@ type criuAutoRestorer struct {
 	// -> when its restoring claim was last checked (restore_claim.go).
 	runningTokens sync.Map
 	claimSweptAt  sync.Map
+	// begun: attempt token -> attemptBegun, for each attempt this agent
+	// began (beginAttemptToken) and still runs.
+	begun sync.Map
 	// leaseSeen: group key and lease key -> leaseSighting, when this agent
 	// first read each lease value (leaseLive); leaseRenewed: leader UID ->
 	// leaseRenewal, the last lease write of the attempt the leader drives
