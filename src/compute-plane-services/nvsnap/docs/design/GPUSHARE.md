@@ -956,8 +956,11 @@ rollback.
   is neither closed nor sent: the number is left to the app, the loss is
   logged and counted, and `quiesce` and `release` refuse from then on
   (`err fd-identity: ...`; the process restarts to be capturable again).
-  With `kcmp` denied, only `st_dev` and `st_ino` are compared. A copy
-  replaced between the check and its use is not caught (closing that
+  With `kcmp` denied (or no keeper reference), a copy whose `st_dev` and
+  `st_ino` still match is unproven, so not ours: it is neither closed nor
+  sent, it stays open until the process exits (pinning the exporter's
+  memory), and `quiesce` and `release` refuse (`err
+  fd-identity-unproven: ...`). A copy replaced between the check and its use is not caught (closing that
   needs a copy outside the app's table: a follow-up). Accepted limits, all needing an app
   thread that closes a number it does not own: between the number's
   creation in the shim and the keeper's copy, such a thread could close it

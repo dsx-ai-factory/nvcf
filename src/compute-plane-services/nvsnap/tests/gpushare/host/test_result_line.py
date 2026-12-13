@@ -1647,10 +1647,11 @@ class ResultLine(unittest.TestCase):
         for verb in ("resume", "state", "suspend", "stop"):
             with self.subTest(verb=verb):
                 p = self.run_tool(tool, verb, str(self.pid))
+                if verb == "state":
+                    self.result(p, "state", "ok", "suspended")
+                    continue
                 line = [l for l in p.stderr.splitlines() if l.startswith(PREFIX)][-1]
-                self.assertNotIn('"outcome":"ok","source":"resumed"', line)
-                if verb != "state":
-                    self.assertNotIn('"outcome":"ok"', line)
+                self.assertNotIn('"outcome":"ok"', line)
         self.assertTrue(self.marker(d))
 
     # The targets are signalled only through a pidfd checked against the
@@ -1754,6 +1755,82 @@ class ResultLine(unittest.TestCase):
                 self.result(p, "resume", "refused", "suspended", "internal")
                 self.assertIn("pidfd", p.stderr)
         self.result(self.run_tool(tool, "resume", str(self.pid), state=2), "resume", "ok", "resumed", "none")
+
+    def kill_nr(self):
+        """kill(2)'s syscall number here."""
+        import platform
+        nr = {"x86_64": 62, "aarch64": 129}.get(platform.machine())
+        if nr is None:
+            self.skipTest("kill's syscall number is not known for " + platform.machine())
+        return nr
+
+    def test_stop_and_resume_signal_a_verified_rank_through_its_pidfd(self):
+        # CodeRabbit (#4189, pass 23): the identity cases return before the
+        # send, so a send by pid number at the end would pass them. With
+        # kill(2) failing, a verified rank is still stopped and continued:
+        # the signals go through its pidfd.
+        tool, d = self.own_state_dir_tool()
+        nosys = self.seccomp_launcher()
+        nr = str(self.kill_nr())
+        env = dict(os.environ, LD_LIBRARY_PATH=self.tmp, STUB_FAIL="", STUB_STATE="0")
+        self.result(self.run_tool(tool, "suspend", str(self.pid)), "suspend", "ok", "suspended", "none")
+        self.addCleanup(os.kill, self.pid, signal.SIGCONT)
+        p = subprocess.run([nosys, nr, tool, "stop", str(self.pid)], env=env, capture_output=True, text=True,
+                           timeout=60)
+        if p.returncode == 99:
+            self.skipTest("no seccomp here: " + p.stderr)
+        self.result(p, "stop", "ok", "suspended", "none")
+        self.assertEqual(self.proc_state(self.pid), "T", "the rank was not stopped without kill(2)")
+        p = subprocess.run([nosys, nr, tool, "resume", str(self.pid)], env=dict(env, STUB_STATE="2"),
+                           capture_output=True, text=True, timeout=60)
+        self.result(p, "resume", "ok", "resumed", "none")
+        self.assertNotEqual(self.proc_state(self.pid), "T", "the rank was not continued without kill(2)")
+
+    def test_resume_after_stop_whose_identity_cannot_be_read_is_unknown(self):
+        # CodeRabbit (#4189, pass 23): a pid whose start time cannot be read
+        # (it still exists) was refused as suspended, though nothing about
+        # it was checked: unknown.
+        tool, d = self.own_state_dir_tool()
+        self.stopped_rank(tool)
+        arm = os.path.join(d, "..", "arm")
+        open(arm, "w").close()
+        p = self.env_run(tool, "resume", str(self.pid), LD_PRELOAD=self.procfake(), PF_ARM=arm,
+                         PF_GONE=str(self.pid), STUB_STATE="2")
+        self.result(p, "resume", "refused", "unknown", "state")
+        self.assertEqual(self.proc_state(self.pid), "T")
+
+    def test_suspend_reads_every_ranks_state_before_a_pidfd_refusal(self):
+        # CodeRabbit (#4189, pass 23): the first rank's pidfd refusal said
+        # "resumed" before the second rank's state was read. Every rank's
+        # state comes first: one that cannot be read is unknown.
+        other = self.good_rank()
+        tool, d = self.own_state_dir_tool()
+        arm = os.path.join(d, "..", "arm")
+        open(arm, "w").close()
+        nosys = self.seccomp_launcher()
+        env = dict(os.environ, LD_LIBRARY_PATH=self.tmp, STUB_FAIL="", STUB_STATE="0", LD_PRELOAD=self.procfake(),
+                   PF_ARM=arm, PF_GONE=str(other))
+        p = subprocess.run([nosys, "424", tool, "suspend", str(self.pid), str(other)], env=env, capture_output=True,
+                           text=True, timeout=60)
+        if p.returncode == 99:
+            self.skipTest("no seccomp here: " + p.stderr)
+        self.result(p, "suspend", "refused", "unknown", "state")
+        self.assertFalse(self.marker(d))
+
+    def test_full_restore_restores_none_once_a_pid_is_lost_in_its_scan(self):
+        # CodeRabbit (#4189, pass 23): full_restore restored the pids it had
+        # queued before a later pid was found lost. None is restored.
+        other = self.good_rank()
+        tool, d = self.own_state_dir_tool(hook=True)
+        base = os.path.join(d, "..")
+        arm, cuda = os.path.join(base, "arm"), os.path.join(base, "cuda.log")
+        p = self.env_run(tool, "full-restore", str(self.pid), str(other), LD_PRELOAD=self.procfake(), PF_ARM=arm,
+                         PF_SHIFT=str(other), HOOK_TOUCH_AT="cuda-state", HOOK_TOUCH_FILE=arm, STUB_STATE="2",
+                         STUB_LOG=cuda)
+        self.assertTrue(os.path.exists(arm), "never queried the state:\n" + p.stdout + p.stderr)
+        self.assertEqual([c for c in self.cuda_calls(cuda) if c[0] == "restore"], [],
+                         "a pid was restored though another was lost")
+        self.result(p, "full-restore", "failed", "unknown")
 
     def test_suspend_without_a_pidfd_for_its_ranks_is_refused(self):
         # A holder that cannot signal its ranks through a pidfd could only

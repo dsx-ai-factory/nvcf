@@ -2469,11 +2469,14 @@ static int exp_same(int i, int fd)
  * ufd_check compares. On a mismatch it does neither: the number is the
  * app's, it is forgotten, and the loss is counted (ufd_lost), so
  * "quiesce" and "release" refuse from then on (fd-identity, see
- * shared_refusal). With kcmp denied at the keeper's start, no keeper (a
- * fork child before its first export) or a reference from a keeper since
- * gone, st_dev and st_ino only are compared. A copy replaced between the
- * check and its use is not caught: only a copy the app's table never
- * holds closes that (a follow-up). */
+ * shared_refusal). Identity unproven (st_dev and st_ino match, but there
+ * is nothing to compare with kcmp: kcmp denied at the keeper's start, no
+ * keeper reference, a fork child, a keeper since gone) is not ours either
+ * (invariant 9): the copy is neither closed nor sent, it stays recorded
+ * (pinning the exporter's memory until the process exits), and
+ * "quiesce" and "release" refuse while it is there. A copy replaced
+ * between the check and its use is not caught: only a copy the app's
+ * table never holds closes that (a follow-up). */
 static int ufd_lost;  /* mu */
 
 /* Record ufd's identity (u). Before mu: keep_fd takes kmu. */
@@ -2505,16 +2508,20 @@ static void ufd_unkeep(struct ufid *u)
     u->slot = -1;
 }
 
-/* Is *ufd still the file u recorded (mu held)? 1 yes. Else 0: the number
- * is the app's now; it is forgotten (*ufd 0), not closed, and counted. */
+/* Is *ufd still the file u recorded (mu held)? 1 yes (kcmp against the
+ * keeper's reference). -1 unproven: st_dev and st_ino match, but nothing
+ * can be compared with kcmp; the number is left alone and kept. Else 0:
+ * the number is the app's now; it is forgotten (*ufd 0), not closed, and
+ * counted. */
 static int ufd_check(int *ufd, struct ufid *u)
 {
     struct stat st;
     int same = !fstat(*ufd, &st) && st.st_dev == u->dev && st.st_ino == u->ino;
     pid_t kt = __atomic_load_n(&keep_tid, __ATOMIC_SEQ_CST);
-    if (same && u->slot >= 0 && kt && u->gen == __atomic_load_n(&keep_gen, __ATOMIC_SEQ_CST) &&
-        __atomic_load_n(&kcmp_state, __ATOMIC_SEQ_CST) == 1)
-        same = syscall(SYS_kcmp, ktid(), kt, KCMP_FILE, *ufd, u->slot) == 0;  /* an error after it worked: unproven */
+    if (same && !(u->slot >= 0 && kt && u->gen == __atomic_load_n(&keep_gen, __ATOMIC_SEQ_CST) &&
+                  __atomic_load_n(&kcmp_state, __ATOMIC_SEQ_CST) == 1))
+        return -1;
+    if (same) same = syscall(SYS_kcmp, ktid(), kt, KCMP_FILE, *ufd, u->slot) == 0;  /* an error after it worked: unproven */
     if (same) return 1;
     ufd_lost++;
     logf_("fd identity: the shim's copy of an import's fd (number %d) is another file now (the app closed and "
@@ -2524,10 +2531,10 @@ static int ufd_check(int *ufd, struct ufid *u)
     return 0;
 }
 
-/* Close an import's copy, if it is still the shim's (mu held). */
+/* Close an import's copy, if it is proven still the shim's (mu held). */
 static void ufd_close(int *ufd, struct ufid *u)
 {
-    if (!*ufd || !ufd_check(ufd, u)) return;
+    if (!*ufd || ufd_check(ufd, u) != 1) return;
     close(*ufd);
     ufd_unkeep(u);
     *ufd = 0;
@@ -3024,7 +3031,7 @@ static void resolve_import(struct imp *im)
         char req[16 + 2 * sizeof(im->fh.data)] = "whosefab ";
         hex_encode(im->fh.data, sizeof(im->fh.data), req + 9);
         im->peer = find_exporter(req, -1, &key, &mc, &im->unsure);
-    } else if (im->ufd && ufd_check(&im->ufd, &im->uid)) {
+    } else if (im->ufd && ufd_check(&im->ufd, &im->uid) == 1) {
         im->peer = find_exporter("whose", im->ufd, &key, &mc, &im->unsure);
     }
     if (!im->peer) return;
@@ -3039,7 +3046,7 @@ static void resolve_mc(struct mcobj *m)
 {
     unsigned long long key = 0;
     int mc = 0;
-    if (!ufd_check(&m->ufd, &m->uid)) return;
+    if (ufd_check(&m->ufd, &m->uid) != 1) return;
     m->peer = find_exporter("whose", m->ufd, &key, &mc, NULL);
     if (!m->peer) return;
     m->key = key;
@@ -3479,11 +3486,17 @@ static void shared_refusal(char *reply, size_t n)
 {
     /* An import's copy of its fd the app closed and reused (ufd_check):
      * checked here too, before anything is released. */
-    for (int i = 0; i < n_imps; i++) if (imps[i].ufd) (void)ufd_check(&imps[i].ufd, &imps[i].uid);
-    for (int i = 0; i < n_mcs; i++) if (mcs[i].ufd) (void)ufd_check(&mcs[i].ufd, &mcs[i].uid);
+    int unproven = 0;
+    for (int i = 0; i < n_imps; i++) if (imps[i].ufd) unproven += ufd_check(&imps[i].ufd, &imps[i].uid) < 0;
+    for (int i = 0; i < n_mcs; i++) if (mcs[i].ufd) unproven += ufd_check(&mcs[i].ufd, &mcs[i].uid) < 0;
     if (ufd_lost) {
         snprintf(reply, n, "err fd-identity: %d copy(ies) the shim kept of an import's fd were closed and reused by "
                  "the app: the import cannot be told (cold start)", ufd_lost);
+        return;
+    }
+    if (unproven) {
+        snprintf(reply, n, "err fd-identity-unproven: %d copy(ies) the shim kept of an import's fd cannot be told "
+                 "from another open of the same file (no kcmp reference) (cold start)", unproven);
         return;
     }
     int remote_ok = fabric_path();

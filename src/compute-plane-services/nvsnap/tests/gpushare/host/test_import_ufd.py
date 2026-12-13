@@ -22,7 +22,9 @@ test_fd_identity.py). The test checks that (each fails on the code before):
   * a reused number holding another export (every export is one open
     device file, as /dev/nvidiactl is: st_dev and st_ino are the same) is
     never sent as the import, so the import is not taken for that export;
-  * with kcmp denied, st_dev and st_ino still tell the app's file apart;
+  * with kcmp denied, st_dev and st_ino still tell the app's file apart,
+    and a copy whose st_dev and st_ino match (another open of the same
+    device, or the copy itself) is unproven: never closed, and refused;
   * the keeper's reference to a copy is dropped when the copy is closed
     (the import released), without a request to wake the keeper for it.
 
@@ -104,7 +106,7 @@ int main(int argc, char **argv)
 {
     const char *c = argc > 1 ? argv[1] : "";
     char rep[512];
-    if (!strcmp(c, "nokcmp") && deny_kcmp()) return 3;
+    if ((!strcmp(c, "nokcmp") || !strcmp(c, "nokcmpsame")) && deny_kcmp()) return 3;
     start_ctl();
     if (!strcmp(c, "reuse") || !strcmp(c, "nokcmp")) {
         /* An fd from an exporter no shim on this node knows (another pod,
@@ -124,6 +126,23 @@ int main(int argc, char **argv)
         w_release(h);  /* the app is done with the import: imps_forget */
         refusal(rep, sizeof(rep));
         printf("ufd=%d app_file_kept=%d refusal=%s\n", u, is(u, "/dev/zero"), rep);
+        return 0;
+    }
+    if (!strcmp(c, "nokcmpsame")) {
+        /* kcmp denied; the import's fd and the app's next open are both
+         * /dev/null (as two driver exports are both /dev/nvidiactl). */
+        int x = open("/dev/null", O_RDWR | O_CLOEXEC);
+        CUmemGenericAllocationHandle h = 0;
+        if (x < 0 || w_import(&h, (void *)(uintptr_t)x, CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR)) return 3;
+        close(x);
+        int u = n_imps ? imps[n_imps - 1].ufd : 0;
+        if (u <= 0) { printf("ufd=0\n"); return 0; }
+        close(u);
+        int z = open("/dev/null", O_RDWR | O_CLOEXEC);
+        if (z != u) { if (dup2(z, u) != u) return 4; close(z); }
+        w_release(h);
+        refusal(rep, sizeof(rep));
+        printf("ufd=%d app_file_kept=%d refusal=%s\n", u, fcntl(u, F_GETFD) >= 0, rep);
         return 0;
     }
     if (!strcmp(c, "drop")) {
@@ -232,6 +251,12 @@ class ImportUfd(unittest.TestCase):
         self.assertEqual(out["held"], "1", out)
         self.assertEqual(out["after"], "0", out)
         self.assertEqual(out["app_ufd_closed"], "1", out)
+
+    def test_kcmp_denied_never_closes_a_copy_it_cannot_prove(self):
+        out = self.probe("nokcmpsame")
+        self.assertNotEqual(out.get("ufd"), "0", "no ufd kept: gap not reachable here")
+        self.assertEqual(out["app_file_kept"], "1", "the shim closed a number it could not prove its own: %s" % out)
+        self.assertTrue(out["refusal"].startswith("err_fd-identity-unproven"), out)
 
     def test_kcmp_denied_still_tells_another_file_by_device_and_inode(self):
         out = self.probe("nokcmp")

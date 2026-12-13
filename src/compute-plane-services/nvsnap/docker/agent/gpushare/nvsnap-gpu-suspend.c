@@ -378,8 +378,9 @@ static int id_pidfd_open(int pid)
 
 /* Record each pid's identity (start time) at the start of a run that acts
  * on the pids by number, for pid_is_target before every CUDA call and
- * signal; with pidfd, also a pidfd (id_pidfd_open) for its signals. 0, or
- * -1 (printed): a start time that cannot be read, or no pidfd. */
+ * signal; with pidfd, also a pidfd (id_pidfd_open) for its signals. 0;
+ * -2 (printed): a start time that cannot be read (nothing is known of
+ * that pid); -1 (printed): no pidfd, or the pid is lost. */
 static int targets_record(const int *pids, int n, int pidfd)
 {
     for (int i = 0; i < n; i++) {
@@ -387,7 +388,7 @@ static int targets_record(const int *pids, int n, int pidfd)
         int k = id_index(pids[i]);
         if (k < 0 || pid_start(pids[i], &st) < 0 || !st) {
             fprintf(stderr, "pid=%d: its start time cannot be read: its identity cannot be recorded\n", pids[i]);
-            return -1;
+            return -2;
         }
         id_start[k] = st;
         if (pidfd && id_pidfd_open(pids[i]) < 0) return -1;
@@ -416,6 +417,7 @@ static int signal_target(int pid, int sig)
 }
 
 static void pids_unlock(void);
+static int res_group_lost;  /* the holder answered "lost": the group's other pids stay held */
 static int finish_result(int rc)
 {
     /* A pid lost in this run (pid_is_target) was left alone wherever it
@@ -434,7 +436,7 @@ static int finish_result(int rc)
         else set_result("refused", fail_source(), "usage");
     }
     /* A pid that is gone: whatever this run did, nothing is left to resume. */
-    for (int i = 0; rc != 0 && i < res_n; i++)
+    for (int i = 0; rc != 0 && !res_group_lost && i < res_n; i++)
         if (kill(res_pids[i], 0) < 0 && errno == ESRCH) { res_source = "exited"; break; }
     /* The run lock goes before the result is written: a caller that acts on
      * the line is never refused as busy by this run. A holder that still
@@ -1003,7 +1005,9 @@ static int full_restore(const int *pids, int n)
         }
         todo[nt++] = pids[i];
     }
-    failures += each_par(todo, nt, do_restore);
+    /* A pid lost or unreadable in the scan: none is restored (a group with
+     * a lost rank stays as it is, see the holder's resume). */
+    if (!failures) failures += each_par(todo, nt, do_restore);
     free(todo);
     if (failures) {
         fprintf(stderr, "%d pid(s) not restored; restored pids stay LOCKED "
@@ -1948,8 +1952,10 @@ static int resume_unheld(const int *pids, int n)
     /* Each pid's identity (start time) and a pidfd, before anything is
      * done: every CUDA call and signal below checks it again just before
      * (pid_is_target), and SIGCONT / SIGSTOP go only through the pidfd. */
-    if (targets_record(pids, n, 1) < 0) {
-        set_result("refused", ids_lost() ? "unknown" : "suspended", ids_lost() ? "state" : "internal");
+    int tr = targets_record(pids, n, 1);
+    if (tr < 0) {
+        int unk = tr == -2 || ids_lost();  /* not checked, or lost: where it is is not known */
+        set_result("refused", unk ? "unknown" : "suspended", unk ? "state" : "internal");
         return -1;
     }
     if (load_api(pids, n) < 0) { set_result("refused", "suspended", "cuda"); return -1; }
@@ -2945,16 +2951,18 @@ static int holder(const int *pids, int n, unsigned timeout_ms, int report_fd)
                        "already-suspended");
             goto out;
         }
-        /* Its SIGSTOP (stop) goes only through a pidfd of the process
-         * recorded: without one the pid could only be stopped by number.
-         * Nothing has been asked of any pid yet, and each runs. */
+    }
+    /* Each SIGSTOP (stop) goes only through a pidfd of the process
+     * recorded: without one the pid could only be stopped by number.
+     * Opened once every pid's state was read: nothing has been asked of
+     * any pid yet, and each runs. */
+    for (int i = 0; i < n; i++)
         if (id_pidfd_open(pids[i]) < 0) {
             fprintf(stderr, "pid=%d: no pidfd for it: not suspended\n", pids[i]);
             int lost = !pid_is_target(pids[i]);
             set_result("refused", lost ? "unknown" : "resumed", lost ? "state" : "internal");
             goto out;
         }
-    }
     /* A quiesce that fails resumes every pid (resume_all); a pid whose
      * resume failed (unresumed, from the last resume_all) stays held. */
     int unresumed = 0;
@@ -3628,6 +3636,7 @@ static int signal_holder(const int *pids, int sig, unsigned timeout_s, int vh, u
     if (!strcmp(word, "lost")) {
         fprintf(stderr, "a pid the holder held failed its identity check (it is gone, or its number names another "
                 "process): nothing was done to it, state unknown\n");
+        res_group_lost = 1;  /* the others stay held: not "exited", even if it was reaped */
         set_result("failed", "unknown", "state");
         return -1;
     }
@@ -4111,9 +4120,9 @@ static int run(int argc, char **argv)
      * (start time) is recorded now and checked again just before each
      * call (pid_is_target); a pid that fails is never named again. An
      * unknown verb is refused below, as usage. */
-    if (*res_verb && targets_record(pids, n, 0) < 0) {
+    if (*res_verb && targets_record(pids, n, 0) < 0) {  /* -2 only: no pidfd is asked for */
         free(pids);
-        set_result("refused", fail_source(), "state");
+        set_result("refused", "unknown", "state");  /* a pid whose identity cannot be read is not known */
         return 1;
     }
     if (load_api(pids, n) < 0) {
