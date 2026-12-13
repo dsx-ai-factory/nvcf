@@ -291,6 +291,7 @@ int main(int argc, char **argv)
          * import and its release, and again at the drop itself. */
         start_ctl();
         CUmemGenericAllocationHandle h = 0;
+        settled_count();  /* no number of a starting thread of the shim in base */
         fdlist(base);
         if (imp_one(&h)) return 3;
         reuse_now();
@@ -435,6 +436,7 @@ int main(int argc, char **argv)
          * shim's lease took in its table and reuses it; "resume" ends the
          * lease. */
         start_ctl();
+        settled_count();  /* no number of a starting thread of the shim in base */
         fdlist(base);
         if (ctl("hold", rep, sizeof(rep)) || strcmp(rep, "ok held")) { printf("hold=%s\n", rep); return 3; }
         int seen = 0;
@@ -491,6 +493,7 @@ int main(int argc, char **argv)
         int acc = -1, go = -1;
         pid_t k = fake_peer(&acc, &go);
         if (k < 0) return 3;
+        settled_count();  /* no number of a starting thread of the shim in base */
         fdlist(base);
         int ir = -9;
         pthread_t t;
