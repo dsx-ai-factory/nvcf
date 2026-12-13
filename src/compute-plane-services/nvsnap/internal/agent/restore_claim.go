@@ -529,16 +529,17 @@ func (c *criuAutoRestorer) renewLease(ctx context.Context, key string, leader *c
 		}
 		stop, lapsed := false, false
 		var at time.Time
+		var gone []string // sightings to forget once the write lands
 		// Each write within the margin: one that lands later could renew
 		// a lease a reader has taken as expired.
 		wctx, cancel := context.WithTimeout(ctx, claimLeaseMargin())
 		err := c.updateLeaseRecord(wctx, key, token, func(d map[string]string, rec string) bool {
-			at = time.Now() // before the write is sent
+			at, gone = time.Now(), nil // before the write is sent
 			stop = attemptToken(d[k]) != token
 			if stop {
 				_, had := d[lk]
 				delete(d, lk)
-				c.leaseSeen.Delete(rec + "\x00" + lk)
+				gone = []string{rec + "\x00" + lk}
 				return had
 			}
 			if lapsed = c.leaseLapsed(leader.UID); lapsed {
@@ -547,7 +548,7 @@ func (c *criuAutoRestorer) renewLease(ctx context.Context, key string, leader *c
 				// attempt stops at its next check (attemptStillCurrent).
 				return false
 			}
-			c.pruneLeases(rec, d)
+			gone = c.pruneLeases(rec, d)
 			d[lk] = leaseValue()
 			return true
 		})
@@ -556,6 +557,7 @@ func (c *criuAutoRestorer) renewLease(ctx context.Context, key string, leader *c
 			log.WithError(err).Warn("CRIU group restore: cannot renew the attempt's lease; trying again")
 			continue
 		}
+		c.forgetSightings(gone)
 		if lapsed {
 			log.Warn("CRIU group restore: the attempt's lease lapsed; not renewing it")
 		}
@@ -568,21 +570,33 @@ func (c *criuAutoRestorer) renewLease(ctx context.Context, key string, leader *c
 
 // pruneLeases drops, from data d of record rec, every lease this agent
 // has seen unchanged for claimLeaseTTL (leaseLive): its attempt is not
-// live. The sightings of rec's leases d no longer holds go with them.
-func (c *criuAutoRestorer) pruneLeases(rec string, d map[string]string) {
+// live. It returns the sightings of rec's leases d no longer holds, which
+// its caller forgets once the write that removes them has landed
+// (forgetSightings): until then the lease is still there, and a sighting
+// dropped early would make it live again for a TTL.
+func (c *criuAutoRestorer) pruneLeases(rec string, d map[string]string) []string {
 	for k, v := range d {
 		if strings.HasPrefix(k, claimLeasePrefix) && !c.leaseLive(rec, k, v) {
 			delete(d, k)
 		}
 	}
+	var gone []string
 	c.leaseSeen.Range(func(id, _ any) bool {
 		if lk, ok := strings.CutPrefix(id.(string), rec+"\x00"); ok {
 			if _, held := d[lk]; !held {
-				c.leaseSeen.Delete(id)
+				gone = append(gone, id.(string))
 			}
 		}
 		return true
 	})
+	return gone
+}
+
+// forgetSightings drops sightings ids: their leases' removal landed.
+func (c *criuAutoRestorer) forgetSightings(ids []string) {
+	for _, id := range ids {
+		c.leaseSeen.Delete(id)
+	}
 }
 
 // dropLease removes the lease of token's attempt from the record that
@@ -590,12 +604,16 @@ func (c *criuAutoRestorer) pruneLeases(rec string, d map[string]string) {
 // the attempt has ended, and its claims are not live from now on.
 func (c *criuAutoRestorer) dropLease(ctx context.Context, key, token string, log *logrus.Entry) {
 	lk := leaseKey(token)
+	var gone []string
 	err := c.updateLeaseRecord(ctx, key, token, func(d map[string]string, rec string) bool {
 		_, had := d[lk]
 		delete(d, lk)
-		c.leaseSeen.Delete(rec + "\x00" + lk)
+		gone = []string{rec + "\x00" + lk}
 		return had
 	})
+	if err == nil {
+		c.forgetSightings(gone)
+	}
 	if err != nil && !apierrors.IsNotFound(err) {
 		log.WithError(err).Warn("CRIU group restore: cannot drop the attempt's lease; it expires")
 	}

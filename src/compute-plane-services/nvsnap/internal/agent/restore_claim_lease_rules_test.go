@@ -1089,8 +1089,8 @@ func TestRestoreClaim_SightingsOfPrunedLeasesGo(t *testing.T) {
 	f := newPublishFixture(t, nil, nil)
 	lk := leaseKey("t-gone")
 	f.c.leaseLive("k1", lk, "v1")
-	d := map[string]string{} // the lease was dropped by its attempt
-	f.c.pruneLeases("k1", d)
+	d := map[string]string{}                      // the lease was dropped by its attempt
+	f.c.forgetSightings(f.c.pruneLeases("k1", d)) // once the write lands
 	n := 0
 	f.c.leaseSeen.Range(func(_, _ any) bool { n++; return true })
 	if n != 0 {
@@ -1275,4 +1275,114 @@ func wipeEntry(t *testing.T, f *publishFixture) bool {
 	}
 	delete(cm.Data, groupAttemptKey(f.leader))
 	return f.kc.Tracker().Update(gvr, cm, "nvsnap-system") == nil
+}
+
+// A prune whose write fails keeps the sighting of the lease it would have
+// removed: the lease is still on the record, and stays expired.
+func TestRestoreClaim_AFailedPruneKeepsTheSighting(t *testing.T) {
+	f := newPublishFixture(t, nil, nil)
+	ctx := context.Background()
+	cms := f.kc.CoreV1().ConfigMaps("nvsnap-system")
+	rec, err := cms.Get(ctx, criuGroupConfigMapName("k1"), metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dead := leaseKey("t-dead")
+	rec.Data[dead] = "v1"
+	if _, err := cms.Update(ctx, rec, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	id := criuGroupConfigMapName("k1") + "\x00" + dead
+	f.c.leaseSeen.Store(id, leaseSighting{v: "v1", at: time.Now().Add(-2 * claimLeaseTTL)})
+	f.kc.PrependReactor("update", "configmaps", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewBadRequest("refused")
+	})
+	if _, _, err := f.c.beginAttemptToken(ctx, "k1", f.leader); err == nil {
+		t.Fatal("the begin's write did not fail: the case proves nothing")
+	}
+	if f.c.leaseLive(criuGroupConfigMapName("k1"), dead, "v1") {
+		t.Error("an expired lease still on its record is live again after a prune whose write failed")
+	}
+}
+
+// putDeadLease puts lease t-dead on group record k1 with an expired
+// sighting, returning the sighting's id.
+func putDeadLease(t *testing.T, f *publishFixture) string {
+	t.Helper()
+	ctx := context.Background()
+	cms := f.kc.CoreV1().ConfigMaps("nvsnap-system")
+	rec, err := cms.Get(ctx, criuGroupConfigMapName("k1"), metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec.Data[leaseKey("t-dead")] = "v1"
+	if _, err := cms.Update(ctx, rec, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	id := criuGroupConfigMapName("k1") + "\x00" + leaseKey("t-dead")
+	f.c.leaseSeen.Store(id, leaseSighting{v: "v1", at: time.Now().Add(-2 * claimLeaseTTL)})
+	return id
+}
+
+// A begin and a renewal whose prune landed forget the pruned lease's
+// sighting.
+func TestRestoreClaim_ALandedPruneForgetsTheSighting(t *testing.T) {
+	t.Run("begin", func(t *testing.T) {
+		f := newPublishFixture(t, nil, nil)
+		id := putDeadLease(t, f)
+		if ok, _, err := f.c.beginAttemptToken(context.Background(), "k1", f.leader); err != nil || !ok {
+			t.Fatalf("beginAttemptToken = %v, %v", ok, err)
+		}
+		if _, kept := f.c.leaseSeen.Load(id); kept {
+			t.Error("the sighting of a lease the begin pruned was kept")
+		}
+	})
+	t.Run("renewal", func(t *testing.T) {
+		shortLease(t, 20*time.Millisecond, time.Hour)
+		f := newPublishFixture(t, nil, nil)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		ok, token, err := f.c.beginAttemptToken(ctx, "k1", f.leader)
+		if err != nil || !ok {
+			t.Fatalf("beginAttemptToken = %v, %v", ok, err)
+		}
+		id := putDeadLease(t, f)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			f.c.renewLease(ctx, "k1", f.leader, token, logrus.NewEntry(logrus.New()))
+		}()
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			if _, kept := f.c.leaseSeen.Load(id); !kept {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Error("the sighting of a lease a renewal pruned was kept")
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		cancel()
+		<-done
+	})
+}
+
+// A drop whose write fails keeps the sighting: the lease is still there.
+func TestRestoreClaim_AFailedDropKeepsTheSighting(t *testing.T) {
+	f := newPublishFixture(t, nil, nil)
+	ctx := context.Background()
+	ok, token, err := f.c.beginAttemptToken(ctx, "k1", f.leader)
+	if err != nil || !ok {
+		t.Fatalf("beginAttemptToken = %v, %v", ok, err)
+	}
+	id := criuGroupConfigMapName("k1") + "\x00" + leaseKey(token)
+	f.c.leaseSeen.Store(id, leaseSighting{v: "v", at: time.Now().Add(-2 * claimLeaseTTL)})
+	f.kc.PrependReactor("update", "configmaps", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewBadRequest("refused")
+	})
+	f.c.dropLease(ctx, "k1", token, logrus.NewEntry(logrus.New()))
+	if _, kept := f.c.leaseSeen.Load(id); !kept {
+		t.Error("the sighting of a lease whose drop failed was forgotten: the lease, still there, is live again")
+	}
 }

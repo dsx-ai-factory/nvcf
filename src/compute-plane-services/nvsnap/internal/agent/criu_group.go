@@ -3317,17 +3317,18 @@ func (c *criuAutoRestorer) beginAttemptToken(ctx context.Context, key string, le
 		return live, err
 	}
 	rec := criuGroupConfigMapName(key) // the record change writes
+	var gone []string                  // sightings to forget once it lands
 	change := func(d map[string]string) bool {
 		// A retry after a conflict reads the record anew: its entries'
 		// pods are listed anew too, after that read.
-		held, lerr, live, leased, sentAt = false, nil, nil, false, time.Now()
+		held, lerr, live, leased, sentAt, gone = false, nil, nil, false, time.Now(), nil
 		if v, ok := d[k]; ok {
 			ns, driver, _ := parseAttempt(v)
 			if driver == leader.UID {
 				// Its own, from an earlier pass: a fresh token, and no
 				// ranks until this attempt chooses them.
 				delete(d, leaseKey(attemptToken(v)))
-				c.pruneLeases(rec, d)
+				gone = c.pruneLeases(rec, d)
 				d[k], d[leaseKey(head)] = head, leaseValue()
 				leased = true
 				return true
@@ -3358,7 +3359,7 @@ func (c *criuAutoRestorer) beginAttemptToken(ctx context.Context, key string, le
 		if v, ok := d[k]; ok {
 			delete(d, leaseKey(attemptToken(v)))
 		}
-		c.pruneLeases(rec, d)
+		gone = c.pruneLeases(rec, d)
 		d[k], d[leaseKey(head)] = head, leaseValue()
 		leased = true
 		return true
@@ -3382,6 +3383,7 @@ func (c *criuAutoRestorer) beginAttemptToken(ctx context.Context, key string, le
 	}
 	if leased {
 		c.renewed(leader.UID, head, sentAt)
+		c.forgetSightings(gone)
 	}
 	return !held, head, nil
 }
