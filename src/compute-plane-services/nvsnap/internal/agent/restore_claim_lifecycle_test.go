@@ -15,6 +15,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/sirupsen/logrus"
 	corev1 "k8s.io/api/core/v1"
@@ -101,6 +102,30 @@ func rvPatchKube(t *testing.T, kc *k8sfake.Clientset) {
 	})
 }
 
+// setLease writes the lease of token's attempt on group record k1, as
+// renewed at.
+func setLease(t *testing.T, kc *k8sfake.Clientset, token string, at time.Time) {
+	t.Helper()
+	gvr := corev1.SchemeGroupVersion.WithResource("configmaps")
+	o, err := kc.Tracker().Get(gvr, "nvsnap-system", criuGroupConfigMapName("k1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cm := o.(*corev1.ConfigMap).DeepCopy()
+	cm.Data[leaseKey(token)] = at.UTC().Format(time.RFC3339Nano)
+	if err := kc.Tracker().Update(gvr, cm, "nvsnap-system"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// sweep runs the claim sweep on pod name past its throttle.
+func sweep(t *testing.T, f *publishFixture, name string) {
+	t.Helper()
+	p := trackedPod(t, f.kc, name)
+	f.c.claimSweptAt.Delete(p.UID)
+	f.c.considerRestoringClaim(context.Background(), p)
+}
+
 // A restore runs only into ranks that each carry its restoring claim,
 // under the token its attempt entry holds; a success replaces every claim
 // with the restored mark.
@@ -145,6 +170,7 @@ func TestRestoreClaim_ARankChangedSinceItWasChosenStopsTheRestore(t *testing.T) 
 	saved := groupDriverCheck
 	t.Cleanup(func() { groupDriverCheck = saved })
 	groupDriverCheck = func(*criuAutoRestorer, context.Context, string, []*corev1.Pod) string {
+		setLease(t, f.kc, "fn/other@2026-12-12T00:00:00Z#1", time.Now())
 		setClaim(t, f.kc, "kimi-1", claimChosen+" fn/other@2026-12-12T00:00:00Z#1")
 		return ""
 	}
@@ -400,75 +426,19 @@ func TestRestoreClaim_ARestoringPodIsNeverARestoreTarget(t *testing.T) {
 	}
 }
 
-// Restart mid-restore: the agent driving a restore restarted with both
-// ranks restoring under its token, which the record still names. A new
-// attempt never restores into them; the sweep deletes each, the leader by
-// its own agent (it drives no such attempt now), then the follower once
-// its driver is gone.
-func TestRestoreClaim_RestartMidRestoreIsEndedByTheSweep(t *testing.T) {
-	f := newPublishFixture(t, nil, nil)
-	uidDeleteKube(f.kc)
-	head := newAttemptHead(f.leader)
-	gvr := corev1.SchemeGroupVersion.WithResource("configmaps")
-	o, err := f.kc.Tracker().Get(gvr, "nvsnap-system", criuGroupConfigMapName("k1"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	cm := o.(*corev1.ConfigMap).DeepCopy()
-	cm.Data[groupAttemptKey(f.leader)] = head + ";" + string(f.leader.UID) + "," + string(trackedPod(t, f.kc, "kimi-1").UID)
-	if err := f.kc.Tracker().Update(gvr, cm, "nvsnap-system"); err != nil {
-		t.Fatal(err)
-	}
-	for _, n := range []string{"kimi-0", "kimi-1"} {
-		setClaim(t, f.kc, n, claimRestoring+" "+head)
-	}
-	ctx := context.Background()
-	if _, _, ok := criuGroupRestoreLeader(trackedPod(t, f.kc, "kimi-0")); ok {
-		t.Fatal("a leader an earlier attempt restored into drives a new restore")
-	}
-	if _, _, ready := criuRestoreTarget(trackedPod(t, f.kc, "kimi-1")); ready {
-		t.Fatal("a follower an earlier attempt restored into is a restore target")
-	}
-
-	// The follower's agent (another node): the record names the attempt
-	// and its driver is there: kept.
-	f.c.a.config.NodeName = "node-kimi-1"
-	f.c.considerRestoringClaim(ctx, trackedPod(t, f.kc, "kimi-1"))
-	if f.deletes["kimi-1"] != 0 {
-		t.Fatalf("deletes=%v: the follower was deleted while its driver's agent may run the attempt", f.deletes)
-	}
-	// The leader's agent: it runs no attempt of its leader, so the claim
-	// is not current.
-	f.c.a.config.NodeName = "node-kimi-0"
-	f.c.claimSweptAt.Delete(trackedPod(t, f.kc, "kimi-0").UID)
-	f.c.considerRestoringClaim(ctx, trackedPod(t, f.kc, "kimi-0"))
-	if f.deletes["kimi-0"] == 0 {
-		t.Fatalf("deletes=%v: the leader restored into by an attempt cut short by a restart was left", f.deletes)
-	}
-	// The follower's agent again, after its throttle: its driver is gone.
-	f.c.a.config.NodeName = "node-kimi-1"
-	f.c.claimSweptAt.Delete(trackedPod(t, f.kc, "kimi-1").UID)
-	f.c.considerRestoringClaim(ctx, trackedPod(t, f.kc, "kimi-1"))
-	if f.deletes["kimi-1"] == 0 {
-		t.Errorf("deletes=%v: the follower of a driver that is gone was left", f.deletes)
-	}
-}
-
-// The sweep keeps a pod of an attempt this agent runs now, and one whose
-// driver runs elsewhere under the record's current entry; it deletes one
-// whose record entry names another attempt. It asks again for one pod at
-// most once per claimSweepEvery.
-func TestRestoreClaim_TheSweepDeletesOnlyClaimsNoLongerCurrent(t *testing.T) {
+// The sweep keeps a claim of an attempt this agent runs now or whose
+// lease is fresh; it deletes a restoring pod, and releases a chosen one,
+// whose attempt's lease expired, is gone, or was never written. It asks
+// again for one pod at most once per claimSweepEvery.
+func TestRestoreClaim_TheSweepEndsOnlyClaimsWhoseAttemptIsNotLive(t *testing.T) {
 	f := newPublishFixture(t, nil, nil)
 	uidDeleteKube(f.kc)
 	ctx := context.Background()
-	f.c.a.config.NodeName = "node-kimi-1"
 	head := newAttemptHead(f.leader)
-	startAttempt(t, f.kc, f.leader) // the record's entry: another head
 	setClaim(t, f.kc, "kimi-1", claimRestoring+" "+head)
 
 	f.c.runningTokens.Store(head, struct{}{})
-	f.c.considerRestoringClaim(ctx, trackedPod(t, f.kc, "kimi-1"))
+	sweep(t, f, "kimi-1")
 	if f.deletes["kimi-1"] != 0 {
 		t.Fatalf("deletes=%v: a pod of an attempt this agent runs was deleted", f.deletes)
 	}
@@ -477,25 +447,24 @@ func TestRestoreClaim_TheSweepDeletesOnlyClaimsNoLongerCurrent(t *testing.T) {
 	if f.deletes["kimi-1"] != 0 {
 		t.Fatalf("deletes=%v: asked again within claimSweepEvery", f.deletes)
 	}
-	recordNewerAttempt(t, f.kc, f.leader, f.leader.UID)
-	cmHead := attemptToken(groupData(t, f.kc)[groupAttemptKey(f.leader)])
-	setClaim(t, f.kc, "kimi-1", claimRestoring+" "+cmHead)
-	f.c.claimSweptAt.Delete(trackedPod(t, f.kc, "kimi-1").UID)
-	f.c.considerRestoringClaim(ctx, trackedPod(t, f.kc, "kimi-1"))
+	setLease(t, f.kc, head, time.Now().Add(-claimLeaseTTL/2))
+	sweep(t, f, "kimi-1")
 	if f.deletes["kimi-1"] != 0 {
-		t.Fatalf("deletes=%v: a pod of the record's current attempt, driven elsewhere, was deleted", f.deletes)
+		t.Fatalf("deletes=%v: a pod of an attempt whose lease is fresh was deleted", f.deletes)
 	}
+	setLease(t, f.kc, head, time.Now().Add(-claimLeaseTTL-time.Second))
 	setClaim(t, f.kc, "kimi-1", claimChosen+" "+head)
-	f.c.claimSweptAt.Delete(trackedPod(t, f.kc, "kimi-1").UID)
-	f.c.considerRestoringClaim(ctx, trackedPod(t, f.kc, "kimi-1"))
+	sweep(t, f, "kimi-1")
 	if f.deletes["kimi-1"] != 0 {
-		t.Fatalf("deletes=%v: a placeholder only chosen by an attempt no longer current was deleted", f.deletes)
+		t.Fatalf("deletes=%v: a placeholder only chosen by an attempt no longer live was deleted", f.deletes)
+	}
+	if v, ok := trackedPod(t, f.kc, "kimi-1").Annotations[restoreClaimAnnotation]; ok {
+		t.Fatalf("claim %q: a placeholder chosen by an attempt no longer live was not released", v)
 	}
 	setClaim(t, f.kc, "kimi-1", claimRestoring+" "+head)
-	f.c.claimSweptAt.Delete(trackedPod(t, f.kc, "kimi-1").UID)
-	f.c.considerRestoringClaim(ctx, trackedPod(t, f.kc, "kimi-1"))
+	sweep(t, f, "kimi-1")
 	if f.deletes["kimi-1"] == 0 {
-		t.Errorf("deletes=%v: a pod of an attempt the record no longer names was left", f.deletes)
+		t.Errorf("deletes=%v: a pod restored into by an attempt whose lease expired was left", f.deletes)
 	}
 }
 
@@ -539,6 +508,7 @@ func TestRestoreClaim_UnclaimReleasesOnlyItsOwnChosenClaim(t *testing.T) {
 func TestRestoreClaim_ClaimRanksRefusesWhatIsNotItsToClaim(t *testing.T) {
 	f := newPublishFixture(t, nil, nil)
 	uidPatchKube(f.kc)
+	setLease(t, f.kc, "fn/live@t#c", time.Now())
 	ctx := context.Background()
 	const mine = "fn/kimi-0@2026-12-12T00:00:00Z#a"
 	for _, tc := range []struct {
@@ -547,6 +517,7 @@ func TestRestoreClaim_ClaimRanksRefusesWhatIsNotItsToClaim(t *testing.T) {
 	}{
 		{name: "choose a free pod", phase: claimChosen, ok: true},
 		{name: "choose a pod another ended attempt chose", was: claimChosen + " fn/x@t#b", phase: claimChosen, ok: true},
+		{name: "choose a pod another live attempt chose", was: claimChosen + " fn/live@t#c", phase: claimChosen},
 		{name: "choose a pod another attempt restores into", was: claimRestoring + " fn/x@t#b", phase: claimChosen},
 		{name: "choose a replaced pod", phase: claimChosen, replaced: true},
 		{name: "restore into its chosen pod", was: claimChosen + " " + mine, phase: claimRestoring, ok: true},
