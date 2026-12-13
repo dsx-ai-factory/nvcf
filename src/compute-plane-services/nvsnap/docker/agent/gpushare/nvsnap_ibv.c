@@ -51,6 +51,8 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "nocancel.h"
+
 #define V11 "IBVERBS_1.1"
 
 /* Write a log line to stderr. A dead stderr (a pipe whose reader has gone)
@@ -457,6 +459,7 @@ static void keep_files_run(void)
 
 EXPORT struct ibv_context *ibv_open_device(struct ibv_device *dev)
 {
+    NOCANCEL;
     if (!real_ok()) { errno = ENOSYS; return NULL; }
     /* Without its wake, a suspend could not stop a thread waiting for its
      * async events before closing the real context. */
@@ -498,6 +501,7 @@ EXPORT struct ibv_context *ibv_open_device(struct ibv_device *dev)
  * included (see suspended). */
 EXPORT int ibv_close_device(struct ibv_context *ctx)
 {
+    NOCANCEL;
     struct vctx *c = (struct vctx *)ctx;
     enter();
     pthread_mutex_lock(&omu);
@@ -517,6 +521,7 @@ EXPORT int ibv_close_device(struct ibv_context *ctx)
 
 EXPORT int ibv_query_device(struct ibv_context *ctx, struct ibv_device_attr *a)
 {
+    NOCANCEL;
     enter(); int r = R.query_device(((struct vctx *)ctx)->real, a); leave(); return r;
 }
 
@@ -611,6 +616,7 @@ static int gid_read(struct vctx *c, uint8_t port, int index, union ibv_gid *gid)
 
 EXPORT int ibv_query_gid(struct ibv_context *ctx, uint8_t port, int index, union ibv_gid *gid)
 {
+    NOCANCEL;
     struct vctx *c = (struct vctx *)ctx;
     if (gid_cached(c, port, index, gid)) return 0;
     enter();
@@ -621,18 +627,21 @@ EXPORT int ibv_query_gid(struct ibv_context *ctx, uint8_t port, int index, union
 
 EXPORT int ibv_query_pkey(struct ibv_context *ctx, uint8_t port, int index, __be16 *pkey)
 {
+    NOCANCEL;
     enter(); int r = R.query_pkey(((struct vctx *)ctx)->real, port, index, pkey); leave(); return r;
 }
 
 int ibv_query_port_speed(struct ibv_context *ctx, uint8_t port, uint64_t *speed);
 EXPORT int ibv_query_port_speed(struct ibv_context *ctx, uint8_t port, uint64_t *speed)
 {
+    NOCANCEL;
     if (!R.query_port_speed) return EOPNOTSUPP;
     enter(); int r = R.query_port_speed(((struct vctx *)ctx)->real, port, speed); leave(); return r;
 }
 
 EXPORT struct ibv_pd *ibv_alloc_pd(struct ibv_context *ctx)
 {
+    NOCANCEL;
     struct vctx *c = (struct vctx *)ctx;
     enter();
     struct ibv_pd *r = R.alloc_pd(c->real);
@@ -655,6 +664,7 @@ EXPORT struct ibv_pd *ibv_alloc_pd(struct ibv_context *ctx)
  * suspend still sees it. Inside the gate, so no suspend runs in between. */
 EXPORT int ibv_dealloc_pd(struct ibv_pd *pd)
 {
+    NOCANCEL;
     struct vpd *p = (struct vpd *)pd;
     enter();
     int r = p->real ? R.dealloc_pd(p->real) : 0;
@@ -722,6 +732,7 @@ EXPORT struct ibv_mr *(ibv_reg_mr)(struct ibv_pd *pd, void *addr, size_t len, in
 
 EXPORT struct ibv_mr *ibv_reg_mr_iova2(struct ibv_pd *pd, void *addr, size_t len, uint64_t iova, unsigned access)
 {
+    NOCANCEL;
     struct vpd *p = (struct vpd *)pd;
     if (!R.reg_mr_iova2) { errno = EOPNOTSUPP; return NULL; }
     enter();
@@ -735,6 +746,7 @@ EXPORT struct ibv_mr *ibv_reg_mr_iova2(struct ibv_pd *pd, void *addr, size_t len
  * restore gets a new dma-buf of the same range from CUDA. */
 EXPORT struct ibv_mr *ibv_reg_dmabuf_mr(struct ibv_pd *pd, uint64_t off, size_t len, uint64_t iova, int fd, int access)
 {
+    NOCANCEL;
     struct vpd *p = (struct vpd *)pd;
     if (!R.reg_dmabuf_mr) { errno = EOPNOTSUPP; return NULL; }
     off_t size = lseek(fd, 0, SEEK_END);
@@ -747,6 +759,7 @@ EXPORT struct ibv_mr *ibv_reg_dmabuf_mr(struct ibv_pd *pd, uint64_t off, size_t 
 
 EXPORT int ibv_dereg_mr(struct ibv_mr *mr)
 {
+    NOCANCEL;
     struct vmr *m = (struct vmr *)mr;
     enter();
     int r = m->real ? R.dereg_mr(m->real) : 0;
@@ -763,6 +776,7 @@ EXPORT int ibv_dereg_mr(struct ibv_mr *mr)
 EXPORT struct ibv_cq *ibv_create_cq(struct ibv_context *ctx, int cqe, void *cq_context,
                                     struct ibv_comp_channel *ch, int vec)
 {
+    NOCANCEL;
     struct vctx *c = (struct vctx *)ctx;
     if (ch) { errno = EOPNOTSUPP; return NULL; }  /* not re-creatable here: NCCL polls */
     enter();
@@ -786,6 +800,7 @@ EXPORT struct ibv_cq *ibv_create_cq(struct ibv_context *ctx, int cqe, void *cq_c
 
 EXPORT int ibv_destroy_cq(struct ibv_cq *cq)
 {
+    NOCANCEL;
     struct vcq *q = (struct vcq *)cq;
     enter();
     int r = q->real ? R.destroy_cq(q->real) : 0;
@@ -801,6 +816,7 @@ EXPORT int ibv_destroy_cq(struct ibv_cq *cq)
 
 EXPORT struct ibv_qp *ibv_create_qp(struct ibv_pd *pd, struct ibv_qp_init_attr *ia)
 {
+    NOCANCEL;
     struct vpd *p = (struct vpd *)pd;
     if (ia->srq || ia->qp_type != IBV_QPT_RC) {
         __atomic_store_n(&unsupported, 1, __ATOMIC_SEQ_CST);
@@ -855,6 +871,7 @@ EXPORT struct ibv_qp *ibv_create_qp(struct ibv_pd *pd, struct ibv_qp_init_attr *
 
 EXPORT int ibv_modify_qp(struct ibv_qp *qp, struct ibv_qp_attr *a, int mask)
 {
+    NOCANCEL;
     struct vqp *q = (struct vqp *)qp;
     int k = !(mask & IBV_QP_STATE) ? -1 : a->qp_state == IBV_QPS_INIT ? 0 : a->qp_state == IBV_QPS_RTR ? 1
             : a->qp_state == IBV_QPS_RTS ? 2 : -1;
@@ -889,6 +906,7 @@ EXPORT int ibv_modify_qp(struct ibv_qp *qp, struct ibv_qp_attr *a, int mask)
 
 EXPORT int ibv_query_qp(struct ibv_qp *qp, struct ibv_qp_attr *a, int mask, struct ibv_qp_init_attr *ia)
 {
+    NOCANCEL;
     struct vqp *q = (struct vqp *)qp;
     enter(); int r = R.query_qp(q->real, a, mask, ia); leave();
     if (!r && ia) ia->send_cq = q->v.send_cq, ia->recv_cq = q->v.recv_cq, ia->srq = NULL;
@@ -898,6 +916,7 @@ EXPORT int ibv_query_qp(struct ibv_qp *qp, struct ibv_qp_attr *a, int mask, stru
 
 EXPORT int ibv_destroy_qp(struct ibv_qp *qp)
 {
+    NOCANCEL;
     struct vqp *q = (struct vqp *)qp;
     enter();
     int r = q->real ? R.destroy_qp(q->real) : 0;
@@ -918,12 +937,14 @@ EXPORT int ibv_destroy_qp(struct ibv_qp *qp)
 
 EXPORT int ibv_query_ece(struct ibv_qp *qp, struct ibv_ece *ece)
 {
+    NOCANCEL;
     if (!R.query_ece) return EOPNOTSUPP;
     enter(); int r = R.query_ece(((struct vqp *)qp)->real, ece); leave(); return r;
 }
 
 EXPORT int ibv_set_ece(struct ibv_qp *qp, struct ibv_ece *ece)
 {
+    NOCANCEL;
     struct vqp *q = (struct vqp *)qp;
     if (!R.set_ece) return EOPNOTSUPP;
     enter();
@@ -976,53 +997,76 @@ static int unacked_count(void)
  * context's generation, taken with the descriptor, tells a wait that
  * outlived a whole suspend and restore (the descriptor it saw ready is
  * gone, and the new context may have no event: its read would block while
- * holding the gate) from one that can read. */
+ * holding the gate) from one that can read.
+ *
+ * The wait itself stays a cancellation point, as the real call's read is:
+ * it holds nothing. What is done in the gate (async_arm, async_take) is not
+ * cancellable (NOCANCEL), as every other entry point. */
+static unsigned async_arm(struct vctx *c, struct pollfd *p)
+{
+    NOCANCEL;
+    enter();
+    unsigned gen = __atomic_load_n(&c->gen, __ATOMIC_SEQ_CST);
+    p[0] = (struct pollfd){ c->real->async_fd, POLLIN, 0 };
+    p[1] = (struct pollfd){ c->wake, POLLIN, 0 };
+    leave();
+    return gen;
+}
+
+#define ASYNC_AGAIN INT_MIN  /* the wait outlived a suspend: wait again */
+
+static int async_take(struct vctx *c, unsigned gen, struct ibv_async_event *ev)
+{
+    NOCANCEL;
+    enter();
+    if (__atomic_load_n(&suspended, __ATOMIC_SEQ_CST) || __atomic_load_n(&c->gen, __ATOMIC_SEQ_CST) != gen) {
+        leave();
+        return ASYNC_AGAIN;
+    }
+    int r = R.get_async_event(c->real, ev);
+    int cq;
+    void **obj = r ? NULL : event_obj(ev, &cq);
+    if (obj) {
+        /* Through the real object's own context field, which holds its
+         * shadow: also one whose record failed (out of memory), which
+         * no list has. NCCL never gets the provider's object. */
+        void *real = *obj;
+        *obj = cq ? ((struct ibv_cq *)real)->cq_context : ((struct ibv_qp *)real)->qp_context;
+        if (*obj != real) {
+            struct unacked u = { *obj, real };
+            pthread_mutex_lock(&amu);
+            /* Out of memory: a spare record. With none left, NCCL gets
+             * the real object, whose ack then reaches it as it is (a
+             * shadow would leave it unacknowledged, and its destroy
+             * waiting); the process is marked, and the fence refuses. */
+            if (PUSHP(unacked, n_unacked, u)) {
+                if (n_spare_unacked < SPARE_UNACKED) spare_unacked[n_spare_unacked++] = u;
+                else *obj = real, lost("async events");
+            }
+            pthread_mutex_unlock(&amu);
+        }
+    }
+    leave();
+    return r;
+}
+
 EXPORT int ibv_get_async_event(struct ibv_context *ctx, struct ibv_async_event *ev)
 {
     struct vctx *c = (struct vctx *)ctx;
     for (;;) {
-        enter();
-        unsigned gen = __atomic_load_n(&c->gen, __ATOMIC_SEQ_CST);
-        struct pollfd p[2] = { { c->real->async_fd, POLLIN, 0 }, { c->wake, POLLIN, 0 } };
-        leave();
+        struct pollfd p[2];
+        unsigned gen = async_arm(c, p);
         if (poll(p, 2, -1) < 0 && errno != EINTR) return -1;
         if (p[1].revents) { uint64_t x; ssize_t __attribute__((unused)) n = read(c->wake, &x, sizeof(x)); continue; }
         if (!(p[0].revents & POLLIN)) continue;  /* also a descriptor a suspend closed */
-        enter();
-        if (__atomic_load_n(&suspended, __ATOMIC_SEQ_CST) || __atomic_load_n(&c->gen, __ATOMIC_SEQ_CST) != gen) {
-            leave();
-            continue;
-        }
-        int r = R.get_async_event(c->real, ev);
-        int cq;
-        void **obj = r ? NULL : event_obj(ev, &cq);
-        if (obj) {
-            /* Through the real object's own context field, which holds its
-             * shadow: also one whose record failed (out of memory), which
-             * no list has. NCCL never gets the provider's object. */
-            void *real = *obj;
-            *obj = cq ? ((struct ibv_cq *)real)->cq_context : ((struct ibv_qp *)real)->qp_context;
-            if (*obj != real) {
-                struct unacked u = { *obj, real };
-                pthread_mutex_lock(&amu);
-                /* Out of memory: a spare record. With none left, NCCL gets
-                 * the real object, whose ack then reaches it as it is (a
-                 * shadow would leave it unacknowledged, and its destroy
-                 * waiting); the process is marked, and the fence refuses. */
-                if (PUSHP(unacked, n_unacked, u)) {
-                    if (n_spare_unacked < SPARE_UNACKED) spare_unacked[n_spare_unacked++] = u;
-                    else *obj = real, lost("async events");
-                }
-                pthread_mutex_unlock(&amu);
-            }
-        }
-        leave();
-        return r;
+        int r = async_take(c, gen, ev);
+        if (r != ASYNC_AGAIN) return r;
     }
 }
 
 EXPORT void ibv_ack_async_event(struct ibv_async_event *ev)
 {
+    NOCANCEL;
     struct ibv_async_event e = *ev;
     int cq;
     void **obj = event_obj(&e, &cq);
@@ -1154,6 +1198,7 @@ static void *post_buf(void *stack, size_t fits, size_t n, size_t size)
 
 static int w_post_send(struct ibv_qp *qp, struct ibv_send_wr *wr, struct ibv_send_wr **bad)
 {
+    NOCANCEL;
     struct vqp *q = (struct vqp *)qp;
     enter();
     int r;
@@ -1206,6 +1251,7 @@ static int w_post_send(struct ibv_qp *qp, struct ibv_send_wr *wr, struct ibv_sen
 
 static int w_post_recv(struct ibv_qp *qp, struct ibv_recv_wr *wr, struct ibv_recv_wr **bad)
 {
+    NOCANCEL;
     struct vqp *q = (struct vqp *)qp;
     enter();
     int tr = __atomic_load_n(&translated, __ATOMIC_RELAXED);
@@ -1300,6 +1346,7 @@ static int seen_wc(struct vcq *cq, const struct ibv_wc *w)
  * with NCCL's queue pair numbers, less the fence writes. */
 static int w_poll_cq(struct ibv_cq *cq, int n, struct ibv_wc *wc)
 {
+    NOCANCEL;
     struct vcq *q = (struct vcq *)cq;
     enter();
     int got = 0;
@@ -1574,6 +1621,7 @@ static int untracked(char *reply, size_t n)
  * process run again without a release calls nvsnap_ibv_open. */
 EXPORT int nvsnap_ibv_fence(char *reply, size_t n)
 {
+    NOCANCEL;
     if (doomed()) {
         snprintf(reply, n, "err a release refused after the fence: NCCL's verbs calls stay held");
         return -1;
@@ -1595,6 +1643,7 @@ EXPORT int nvsnap_ibv_fence(char *reply, size_t n)
  * NCCL has posted nothing since (its calls stayed held). */
 EXPORT int nvsnap_ibv_suspend(char *reply, size_t n)
 {
+    NOCANCEL;
     if (stop_calls(reply, n) < 0) {
         release_refused();
         return -1;
@@ -1763,6 +1812,7 @@ static const char *gid_type_name(int t)
  * sets it up from the start instead of taking it for done. */
 EXPORT int nvsnap_ibv_restore(char *reply, size_t n)
 {
+    NOCANCEL;
     pthread_mutex_lock(&omu);
     int nd = 0, bad = 0;
     struct ibv_device **l = n_ctxs ? R.get_device_list(&nd) : NULL;
@@ -1951,6 +2001,7 @@ static struct vgid *map_gid(struct vqp *q) { return q->real && q->mask[1] & IBV_
 static uint32_t map_token; static pid_t map_token_pid;  /* this process's token in ibvn lines */
 EXPORT int nvsnap_ibv_map(FILE *fp)
 {
+    NOCANCEL;
     char a[33], b[33];
     int lines = 0;
     pthread_mutex_lock(&omu);
@@ -2169,6 +2220,7 @@ static int peer_attr(struct vqp *q, struct ibv_qp_attr *a, int *ri, const char *
  * every queue pair is checked against it before any is changed. */
 EXPORT int nvsnap_ibv_connect(const char *path, char *reply, size_t n)
 {
+    NOCANCEL;
     char w1[160], w2[160];
     /* A call that reaches the gate while NCCL's calls are held counts in
      * inflight for a moment before it waits: let it pass (as stop_calls). */
@@ -2298,6 +2350,7 @@ EXPORT int nvsnap_ibv_connect(const char *path, char *reply, size_t n)
  * the real objects are gone: a call would use a destroyed one. */
 EXPORT void nvsnap_ibv_open(void)
 {
+    NOCANCEL;
     if (doomed()) {
         static int said;
         if (!__atomic_exchange_n(&said, 1, __ATOMIC_SEQ_CST))
@@ -2339,6 +2392,7 @@ EXPORT int nvsnap_ibv_doom_if_fenced(void)
  * which closes them, instead of failing on them. */
 EXPORT int nvsnap_ibv_fds(int *fds, int max)
 {
+    NOCANCEL;
     int k = 0;
     pthread_mutex_lock(&omu);
     for (int i = 0; i < n_ctxs; i++) {
@@ -2355,6 +2409,7 @@ EXPORT int nvsnap_ibv_fds(int *fds, int max)
  * connects no queue pair: one node, NVLink only). */
 EXPORT int nvsnap_ibv_count(void)
 {
+    NOCANCEL;
     pthread_mutex_lock(&omu);
     int r = n_ctxs;
     pthread_mutex_unlock(&omu);

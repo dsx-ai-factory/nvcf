@@ -150,6 +150,7 @@ static void gin_create_exit(int s, nres r, int type)
 
 static nres gin_create(int s, void *coll, void *cfg, void **ctx, void **dh)
 {
+    NOCANCEL;
     gin_create_enter(s);
     gin_sync(s);
     nres (*f)(void *, void *, void **, void **) = (nres(*)(void *, void *, void **, void **))gin_cur(s, gins[s].ci);
@@ -162,6 +163,7 @@ static nres gin_create(int s, void *coll, void *cfg, void **ctx, void **dh)
 /* ncclRma_v14_t and _v15_t: no device handle. */
 static nres gin_create3(int s, void *coll, void *cfg, void **ctx)
 {
+    NOCANCEL;
     gin_create_enter(s);
     gin_sync(s);
     nres (*f)(void *, void *, void **) = (nres(*)(void *, void *, void **))gin_cur(s, gins[s].ci);
@@ -173,6 +175,7 @@ static nres gin_create3(int s, void *coll, void *cfg, void **ctx)
 
 static nres gin_destroy(int s, void *ctx)
 {
+    NOCANCEL;
     gin_sync(s);
     nres (*f)(void *) = (nres(*)(void *))gin_cur(s, gins[s].di);
     if (!f) return NCCL_INTERNAL_ERROR;
@@ -488,6 +491,7 @@ static long devx_creating; /* creates under way (atomic) */
  * quiesced or released; one under way is counted. */
 static void *devx_create(int s, void *ctx, const void *in, size_t inlen, void *out, size_t outlen, const void *caller)
 {
+    NOCANCEL;
     for (;;) {
         __atomic_add_fetch(&devx_creating, 1, __ATOMIC_SEQ_CST);
         if (!__atomic_load_n(&mgate.closed, __ATOMIC_SEQ_CST)) break;
@@ -522,6 +526,7 @@ static void *devx_create(int s, void *ctx, const void *in, size_t inlen, void *o
  * address meanwhile is not the one taken off. */
 static int devx_destroy(int s, void *o)
 {
+    NOCANCEL;
     pthread_mutex_lock(&nccl_mu);
     for (int i = 0; i < n_devx_objs; i++)
         if (devx_objs[i].obj == o && !devx_objs[i].dying) {

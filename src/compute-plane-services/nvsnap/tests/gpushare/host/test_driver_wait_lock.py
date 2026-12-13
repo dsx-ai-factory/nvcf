@@ -40,6 +40,10 @@ into a failure. The test checks that
     allocation under a map or a bind in the driver, an export released during a map
     goes only to that map, and a join of an import being mapped gets the
     driver's handle.
+  * an app thread cancelled while its unmap waits for a map of the same
+    range goes through and is cancelled after, leaving mu and the range
+    records free; a call keeps the caller's cancel state and a pending
+    cancel (NOCANCEL).
 
 Run: python3 -I tests/gpushare/host/test_driver_wait_lock.py
 (CUDA_INC names the directory with cuda.h; default /usr/local/cuda/include.)
@@ -181,9 +185,13 @@ PROBE = r"""
  * on, once it does (acc_cv). */
 static __thread int acc_thread;
 static pthread_cond_t *volatile acc_cv;
+/* cancelvop: how many waits on watch_cv began. */
+static pthread_cond_t *volatile watch_cv;
+static int watch_in;
 static int probe_cond_wait(pthread_cond_t *c, pthread_mutex_t *m)
 {
     if (acc_thread) __atomic_store_n(&acc_cv, c, __ATOMIC_SEQ_CST);
+    if (c == watch_cv) __atomic_add_fetch(&watch_in, 1, __ATOMIC_SEQ_CST);
     return pthread_cond_wait(c, m);
 }
 #define pthread_cond_wait probe_cond_wait
@@ -325,6 +333,25 @@ static void *binder_addr(void *a) { (void)a; th_rb = w_mc_bind_addr(th_h, 0, VA,
 static void *unbinder(void *a) { (void)a; th_r = w_mc_unbind(th_h, 0, 0, SZ); return NULL; }
 static char q_rep[256];
 static void *quiescer(void *a) { (void)a; do_quiesce(q_rep, sizeof(q_rep)); return NULL; }
+
+/* cancelvop, cancelstate: an app thread's unmap; then whether it returned
+ * (cv_returned), its cancel state after the call (cv_state), and whether
+ * it ran past a cancellation point after it (cv_after). */
+static int cv_returned, cv_state = -1, cv_after;
+static void *cancel_unmapper(void *a)
+{
+    if (a == (void *)1) pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, NULL);
+    if (a == (void *)2) pthread_cancel(pthread_self());  /* pending when the call starts */
+    w_unmap(VA, SZ);
+    ST(cv_returned, 1);
+    int st = -1;
+    pthread_setcancelstate(PTHREAD_CANCEL_ENABLE, &st);  /* not a cancellation point */
+    ST(cv_state, st);
+    if (a == (void *)1) pthread_setcancelstate(st, NULL);
+    pthread_testcancel();
+    ST(cv_after, 1);
+    return NULL;
+}
 
 /* Gated calls. */
 static void *g_map(void *a) { (void)a; th_r = w_map(VA, SZ, 0, th_h, 0); return NULL; }
@@ -639,6 +666,52 @@ int main(int argc, char **argv)
         printf("map=%d unmapped=%d unmaps=%d recorded=%d\n", th_r, LD(unmap_done), LD(stub_unmaps), left);
         return 0;
     }
+    if (!strcmp(c, "cancelvop")) {
+        /* Review of #4189 (pass 22): an app thread's unmap waits for a map
+         * of the same range that is in the driver (vop_begin) and is
+         * cancelled there. Cancelled in the wait, it would leave with mu
+         * held: every later call, and the map's own record, would hang. */
+        th_h = mem_new();
+        ST(stub_hold_map, 1);
+        pthread_create(&t, NULL, mapper, NULL);
+        until(&stub_in_map, 1);
+        watch_cv = &vop_cv;
+        pthread_t u;
+        pthread_create(&u, NULL, cancel_unmapper, NULL);
+        until(&watch_in, 1);
+        usleep(50000);
+        pthread_cancel(u);
+        usleep(200000);
+        ST(stub_hold_map, 0);
+        pthread_join(t, NULL);
+        void *rv = NULL;
+        pthread_join(u, &rv);
+        int mu_free = pthread_mutex_trylock(&mu) == 0;
+        int vops_left = n_vops, left = 0;
+        for (int i = 0; i < n_lmaps; i++) left += lmaps[i].va == VA;
+        if (mu_free) pthread_mutex_unlock(&mu);
+        printf("in=%d map=%d unmaps=%d returned=%d cancelled=%d after=%d mu_free=%d vops=%d recorded=%d\n",
+               LD(watch_in), th_r, LD(stub_unmaps), LD(cv_returned), rv == PTHREAD_CANCELED, LD(cv_after), mu_free,
+               vops_left, left);
+        return 0;
+    }
+    if (!strcmp(c, "cancelstate")) {
+        /* Review of #4189 (pass 22): a call leaves the app thread's cancel
+         * state as it found it, and a cancel pending at the call acts at
+         * the thread's next cancellation point after it. */
+        const char *nm[] = { "enabled", "disabled", "pending" };
+        for (long k = 0; k < 3; k++) {
+            ST(cv_returned, 0), ST(cv_state, -1), ST(cv_after, 0);
+            void *rv = NULL;
+            pthread_create(&t, NULL, cancel_unmapper, (void *)k);
+            pthread_join(t, &rv);
+            printf("%s=%d,%s,%d,%d ", nm[k], LD(cv_returned),
+                   LD(cv_state) == PTHREAD_CANCEL_ENABLE ? "enable" : LD(cv_state) == PTHREAD_CANCEL_DISABLE ? "disable" : "?",
+                   rv == PTHREAD_CANCELED, LD(cv_after));
+        }
+        printf("\n");
+        return 0;
+    }
     if (!strcmp(c, "mapfail")) {
         /* A failed map of an import, a multicast object and a local
          * allocation changes no table. */
@@ -781,6 +854,28 @@ class DriverWaitLock(unittest.TestCase):
         out = self.probe("mapunmap")
         self.assertEqual((out["map"], out["unmapped"], out["unmaps"]), ("0", "1", "1"), out)
         self.assertEqual(out["recorded"], "0", "a mapping unmapped while its map was being recorded stayed recorded: %s" % out)
+
+    def test_cancelled_unmap_waiting_for_a_map_of_its_range_leaves_nothing_held(self):
+        # Review of #4189 (pass 22): an unmap that waits for a map of the
+        # same range (vop_begin) is cancelled there. It goes through once
+        # the map is recorded and is cancelled after; mu and the range
+        # records are free, the mapping is gone.
+        out = self.probe("cancelvop")
+        self.assertEqual(out["in"], "1", "the unmap never waited for the map: %s" % out)
+        self.assertEqual((out["mu_free"], out["vops"]), ("1", "0"), "left held: %s" % out)
+        self.assertEqual((out["map"], out["unmaps"], out["recorded"]), ("0", "1", "0"), out)
+        self.assertEqual((out["returned"], out["cancelled"], out["after"]), ("1", "1", "0"), out)
+
+    def test_a_call_keeps_the_callers_cancel_state_and_a_pending_cancel(self):
+        # Review of #4189 (pass 22): every entry point disables cancellation
+        # for the call only. The caller's state after the call is the one
+        # it had (enabled, disabled); a cancel pending at the call acts at
+        # the caller's next cancellation point after it (cancelled, and
+        # nothing past it ran); a disabled thread is not cancelled.
+        out = self.probe("cancelstate")
+        self.assertEqual(out["enabled"], "1,enable,0,1", out)
+        self.assertEqual(out["disabled"], "1,disable,0,1", out)
+        self.assertEqual(out["pending"], "1,enable,1,0", out)
 
     def test_multicast_map_does_not_block_the_export_its_peer_waits_for(self):
         out = self.probe("mcmap")

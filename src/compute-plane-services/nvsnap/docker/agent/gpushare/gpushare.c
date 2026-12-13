@@ -70,6 +70,7 @@ SPDX-License-Identifier: Apache-2.0
 #include <unistd.h>
 
 #include "gpushare.h"
+#include "nocancel.h"
 
 #define MAX_ACC 8
 
@@ -222,6 +223,7 @@ static int import_event(uint32_t h)
 
 int ioctl(int fd, unsigned long req, ...)
 {
+    NOCANCEL;
     va_list ap;
     va_start(ap, req);
     void *arg = va_arg(ap, void *);
@@ -1729,7 +1731,8 @@ static void kref_close_all(void)
  * in the app's fd table, where an app thread could close or replace it.
  * Two queues of one request each: KQ_H, handoffs and drops from app
  * threads (one at a time: kmu); KQ_C, the control thread's "ping" and
- * "exit". A request is seq; the keeper sets taken, then done with res. The
+ * "exit". A request is seq (64 bits, never reused); the keeper sets taken,
+ * then done with res, and an asker takes only the answer to its own seq. The
  * asker waits a bounded time (for kqmu too) and is "waiting" on seq until
  * it returns: a reference the keeper takes for a handoff nobody waits for
  * any more is dropped, and a drop given up before the keeper took it is
@@ -1737,8 +1740,20 @@ static void kref_close_all(void)
 enum { KQ_KEEP = 1, KQ_KEEP_S, KQ_DROP, KQ_PING, KQ_EXIT };
 enum { KQ_H, KQ_C };
 #define KR_SOCKET (-3)  /* KQ_KEEP: no pidfd_getfd copy; hand it over the keeper's socket */
-struct kq { int op, num, res; pid_t tid; char kind; unsigned seq, taken, done, waiting; };
+struct kq {
+    int op, num, res;
+    pid_t tid;
+    char kind;
+    unsigned long long seq, taken, done, waiting;
+    unsigned long long hid;  /* KQ_KEEP_S: the handoff's generation (khand_gen) */
+};
 static struct kq kqs[2];
+/* Socket handoffs: each one's generation (never reused: 64 bits, only
+ * counted up), sent with its file; the keeper takes only the one its asker
+ * waits for. A sender too late for its asker sends a file nobody waits
+ * for: the keeper closes it and counts it in khand_stale (it writes no
+ * log: no fd of the app's). */
+static unsigned long long khand_gen, khand_stale;
 static pthread_mutex_t kqmu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t kq_work, kq_done;  /* CLOCK_MONOTONIC (kq_init) */
 static void kq_init(void)
@@ -1788,7 +1803,7 @@ static int lock_within(pthread_mutex_t *m, int ms)
 /* request op on queue q; its res, or -2 when the keeper did not answer
  * within ms, kqmu included (the request is then withdrawn if not taken
  * yet; a drop withdrawn is left in kdrops for the keeper). */
-static int kreq(int q, int op, int num, char kind, int ms)
+static int kreq(int q, int op, int num, char kind, unsigned long long hid, int ms)
 {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -1799,8 +1814,8 @@ static int kreq(int q, int op, int num, char kind, int ms)
         return -2;
     }
     struct kq *k = &kqs[q];
-    unsigned seq = k->seq + 1;
-    k->op = op, k->num = num, k->kind = kind, k->tid = ktid(), k->seq = seq, k->waiting = seq;
+    unsigned long long seq = k->seq + 1;
+    k->op = op, k->num = num, k->kind = kind, k->hid = hid, k->tid = ktid(), k->seq = seq, k->waiting = seq;
     pthread_cond_broadcast(&kq_work);
     while (k->done != seq && pthread_cond_timedwait(&kq_done, &kqmu, &ts) != ETIMEDOUT) {}
     int res = k->done == seq ? k->res : -2, later = 0;
@@ -1934,14 +1949,15 @@ static void keep_drain(int ls)
 }
 
 /* In the keeper: the connection the asker (tid) made to its listening
- * socket ls, with num over SCM_RIGHTS and "k <seq>". The asker's sender
+ * socket ls, with num over SCM_RIGHTS and "k <hid>". The asker's sender
  * has connected and sent before it asked, so its connection is queued
  * already: every queued connection is taken, none waited for. One from
  * another process (SO_PEERCRED) is closed unread; one of this process
- * whose message is not this seq's (a request given up) is closed with what
- * it carried. Bounded by 1 s even if connections keep coming. The slot, or
- * -1 (ours not among them). */
-static int keep_accept(int ls, int num, pid_t tid, char kind, unsigned seq)
+ * whose message is not this handoff's generation (a sender too late for a
+ * handoff given up) is closed with what it carried, and counted stale.
+ * Bounded by 1 s even if connections keep coming. The slot, or -1 (ours
+ * not among them). */
+static int keep_accept(int ls, int num, pid_t tid, char kind, unsigned long long hid)
 {
     struct timespec t0, t;
     clock_gettime(CLOCK_MONOTONIC, &t0);
@@ -1960,11 +1976,12 @@ static int keep_accept(int ls, int num, pid_t tid, char kind, unsigned seq)
             continue;
         }
         char m[32] = "";
-        unsigned got = 0;
+        unsigned long long got = 0;
         int fd = -1;
-        int ok = keep_recv(c, m, sizeof(m), &fd) == 0 && sscanf(m, "k %u", &got) == 1 && got == seq;
+        int rd = keep_recv(c, m, sizeof(m), &fd) == 0 && sscanf(m, "k %llu", &got) == 1;
         close(c);
-        if (ok && fd >= 0) return keep_record(fd, num, tid, kind);
+        if (rd && got == hid && fd >= 0) return keep_record(fd, num, tid, kind);
+        if (rd && got != hid) __atomic_add_fetch(&khand_stale, 1, __ATOMIC_SEQ_CST);
         if (fd >= 0) close(fd);
     }
 }
@@ -2046,7 +2063,7 @@ static void *keeper_main(void *arg)
         if (r.op == KQ_KEEP || r.op == KQ_DROP) keep_drain(ls);
         int res = -1;
         if (r.op == KQ_KEEP) res = keep_take(pfd, r.num, r.tid, r.kind);
-        else if (r.op == KQ_KEEP_S) res = ls < 0 ? -1 : keep_accept(ls, r.num, r.tid, r.kind, r.seq);
+        else if (r.op == KQ_KEEP_S) res = ls < 0 ? -1 : keep_accept(ls, r.num, r.tid, r.kind, r.hid);
         else if (r.op == KQ_DROP) {
             pthread_mutex_lock(&klmu);
             for (int i = 0; i < n_krefs; i++)
@@ -2178,9 +2195,13 @@ static int kmu_lock(void)
  * waiting. Its request (struct ksend) is on the heap, shared with its
  * asker (refs), never on the asker's stack. ksenders counts the senders
  * not done closing; at KSEND_MAX a handoff is refused instead (none is
- * waited for), and handoffs work again once they finish. */
+ * waited for), and handoffs work again once they finish. A sender frees
+ * its count only once its copy is closed: one that cannot close it keeps
+ * it (the copies may still be open, in a table a checkpoint would miss)
+ * and marks the process not capturable (mark_handoff_refused). */
 #define KSEND_MAX 4
 static int ksenders;
+static void mark_handoff_refused(const char *why);
 struct ksend {
     int fd, res, done, refs;
     char m[32];
@@ -2222,7 +2243,11 @@ static void *ksend_main(void *arg)
     pthread_mutex_unlock(&k->mu);
     ksend_unref(k);
     GPUSHARE_KSEND_CLOSE_HOOK();
-    if (own) (void)own_table_close();  /* else it is the app's table: nothing of it is closed */
+    /* not own: it is the app's table, nothing of it is closed */
+    if (own && own_table_close()) {
+        mark_handoff_refused("a handoff's sender could not close its copy of the fd table");
+        return NULL;  /* its count stays */
+    }
     __atomic_sub_fetch(&ksenders, 1, __ATOMIC_SEQ_CST);
     return NULL;
 }
@@ -2291,14 +2316,13 @@ static int keep_sock(int fd, char kind, char *why, size_t wn)
 {
     if (!kaddr_len) return -1;
     for (int tries = 0;; tries++) {
-        /* the seq kreq gives this request: only kreq under kmu (held) sets it */
-        unsigned seq = __atomic_load_n(&kqs[KQ_H].seq, __ATOMIC_SEQ_CST) + 1;
+        unsigned long long hid = __atomic_add_fetch(&khand_gen, 1, __ATOMIC_SEQ_CST);
         char m[32];
-        snprintf(m, sizeof(m), "k %u", seq);
+        snprintf(m, sizeof(m), "k %llu", hid);
         int res = ksend_run(fd, m, why, wn);
-        if (res == 0) return kreq(KQ_H, KQ_KEEP_S, fd, kind, 2000);
+        if (res == 0) return kreq(KQ_H, KQ_KEEP_S, fd, kind, hid, 2000);
         if (res != -3 || tries) return res == -3 ? -1 : res;
-        if (kreq(KQ_H, KQ_KEEP_S, fd, kind, 2000) == -2) return -2;  /* clears the backlog */
+        if (kreq(KQ_H, KQ_KEEP_S, fd, kind, hid, 2000) == -2) return -2;  /* clears the backlog */
     }
 }
 
@@ -2327,21 +2351,17 @@ static void mark_handoff_refused(const char *why)
  * request to the keeper waits at most 2 s, kqmu included (kreq), and each
  * sender's answer 2 s: 12 s in the worst case, a pidfd_getfd that failed
  * then a socket handoff that met a full backlog and sent again; after kmu,
- * which the control thread waits at most 2 s for. Not cancellable while
- * it holds kmu (an app thread cancelled meanwhile is cancelled after). */
+ * which the control thread waits at most 2 s for. An app thread is here
+ * only through an entry point, which is not cancellable (NOCANCEL). */
 static int keep_fd(int fd, char kind, unsigned *gen)
 {
-    int slot = -1, cs;
+    int slot = -1;
     *gen = 0;
     if (fd < 0) return -1;
-    pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cs);
-    if (kmu_lock()) {
-        pthread_setcancelstate(cs, NULL);
-        return -1;
-    }
+    if (kmu_lock()) return -1;
     char why[160] = "";
     if (keeper_start(fd) == KS_UP) {
-        slot = kmode_p ? kreq(KQ_H, KQ_KEEP, fd, kind, 2000) : KR_SOCKET;
+        slot = kmode_p ? kreq(KQ_H, KQ_KEEP, fd, kind, 0, 2000) : KR_SOCKET;
         if (slot == KR_SOCKET) slot = keep_sock(fd, kind, why, sizeof(why));
         *gen = __atomic_load_n(&keep_gen, __ATOMIC_SEQ_CST);
         if (slot == -5) mark_handoff_refused(why);
@@ -2351,26 +2371,18 @@ static int keep_fd(int fd, char kind, unsigned *gen)
         if (slot < 0) slot = -1;
     }
     pthread_mutex_unlock(&kmu);
-    pthread_setcancelstate(cs, NULL);
     return slot;
 }
 
-/* The keeper closes slot (of keeper gen), if that keeper is still there.
- * Not cancellable while it holds kmu, as keep_fd. */
+/* The keeper closes slot (of keeper gen), if that keeper is still there. */
 static void keep_drop(int slot, unsigned gen)
 {
-    int cs;
     if (slot < 0) return;
-    pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cs);
-    if (kmu_lock()) {
-        pthread_setcancelstate(cs, NULL);
-        return;
-    }
+    if (kmu_lock()) return;
     if (__atomic_load_n(&keep_tid, __ATOMIC_SEQ_CST) && gen == __atomic_load_n(&keep_gen, __ATOMIC_SEQ_CST) &&
-        kreq(KQ_H, KQ_DROP, slot, 0, 2000) == -2)
+        kreq(KQ_H, KQ_DROP, slot, 0, 0, 2000) == -2)
         kset(KS_BROKEN, "the keeper did not drop a reference within 2 s");
     pthread_mutex_unlock(&kmu);
-    pthread_setcancelstate(cs, NULL);
 }
 
 /* Is fd (in this process's table) the file at slot (keeper gen)? 1 yes,
@@ -2395,6 +2407,7 @@ static pthread_mutex_t rmu = PTHREAD_MUTEX_INITIALIZER;
  * is about to close (0). */
 __attribute__((visibility("default"))) void nvsnap_gpushare_rdma_fd(int fd, int open)
 {
+    NOCANCEL;
     if (fd < 0) return;
     unsigned gen = 0;
     int slot = open ? keep_fd(fd, 'r', &gen) : -1, old = -1;
@@ -2453,7 +2466,7 @@ static int keeper_health(char *why, size_t n)
     if (k != KS_UP) return 0;
     const char *bad = NULL;
     if (!keeper_is_it()) bad = "the keeper thread is gone";
-    else if (kreq(KQ_C, KQ_PING, 0, 0, 500) != 0) bad = "no pong within 500 ms";
+    else if (kreq(KQ_C, KQ_PING, 0, 0, 0, 500) != 0) bad = "no pong within 500 ms";
     if (!bad) return 0;
     kset(KS_BROKEN, bad);
     snprintf(why, n, "unhealthy (%s)", bad);
@@ -2625,7 +2638,7 @@ static void do_void(char *reply, size_t n, const char *arg)
         return;
     }
     if (kt) {
-        int ok = kreq(KQ_C, KQ_EXIT, 0, 0, 2000) == 0;
+        int ok = kreq(KQ_C, KQ_EXIT, 0, 0, 0, 2000) == 0;
         struct timespec ts;
         clock_gettime(CLOCK_REALTIME, &ts);
         ts.tv_sec += 2;
@@ -2654,11 +2667,9 @@ static void gate_enter(struct gate *g)
         __atomic_add_fetch(&g->inflight, 1, __ATOMIC_SEQ_CST);
         if (!__atomic_load_n(&g->closed, __ATOMIC_SEQ_CST)) return;
         __atomic_sub_fetch(&g->inflight, 1, __ATOMIC_SEQ_CST);
-        /* Not cancellable while it waits: an app thread cancelled in the
-         * wait would leave with gate_mu held and counted as waiting; it is
-         * cancelled after, at a cancellation point of its own. */
-        int cs;
-        pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cs);
+        /* An app thread waits here only through an entry point, which is
+         * not cancellable (NOCANCEL): cancelled in the wait it would leave
+         * with gate_mu held and counted as waiting. */
         pthread_mutex_lock(&gate_mu);
         g->waiting++;
         while (g->closed && !g->pass) pthread_cond_wait(&gate_cv, &gate_mu);
@@ -2669,7 +2680,6 @@ static void gate_enter(struct gate *g)
             __atomic_add_fetch(&g->inflight, 1, __ATOMIC_SEQ_CST);
         }
         pthread_mutex_unlock(&gate_mu);
-        pthread_setcancelstate(cs, NULL);
         if (passed) return;
     }
 }
@@ -6011,14 +6021,10 @@ static CUresult mem_export(void *sh, CUmemGenericAllocationHandle h, CUmemAlloca
 static CUresult w_export(void *sh, CUmemGenericAllocationHandle h, CUmemAllocationHandleType type,
                          unsigned long long flags)
 {
-    /* Not cancellable in the gate: an app thread cancelled there would
-     * leave it entered (and kmu held, keep_fd); it is cancelled after. */
-    int cs;
-    pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cs);
+    NOCANCEL;
     gate_enter(&mgate);
     CUresult r = mem_export(sh, h, type, flags);
     gate_exit(&mgate);
-    pthread_setcancelstate(cs, NULL);
     return r;
 }
 
@@ -6043,6 +6049,7 @@ static int self_export(void *os, int fab, unsigned long long *key, int *mc)
 
 static CUresult w_import(CUmemGenericAllocationHandle *h, void *os, CUmemAllocationHandleType type)
 {
+    NOCANCEL;
     CUresult r = REAL(r_import, "cuMemImportFromShareableHandle")(h, os, type);
     int fab = type == CU_MEM_HANDLE_TYPE_FABRIC;
     if (r != CUDA_SUCCESS || (type != CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR && !fab)) return r;
@@ -6101,6 +6108,7 @@ static CUresult w_import(CUmemGenericAllocationHandle *h, void *os, CUmemAllocat
 static CUresult w_map(CUdeviceptr va, size_t size, size_t off, CUmemGenericAllocationHandle h,
                       unsigned long long flags)
 {
+    NOCANCEL;
     CUmemGenericAllocationHandle app = h;
     gate_enter(&mgate);
     __typeof__(r_map) map = REAL(r_map, "cuMemMap");  /* before mu, as mem_release */
@@ -6228,6 +6236,7 @@ static CUresult mem_unmap(CUdeviceptr va, size_t size)
 /* In the memory gate, as w_map. */
 static CUresult w_unmap(CUdeviceptr va, size_t size)
 {
+    NOCANCEL;
     gate_enter(&mgate);
     CUresult r = mem_unmap(va, size);
     gate_exit(&mgate);
@@ -6314,6 +6323,7 @@ static CUresult mem_release(CUmemGenericAllocationHandle h)
  * allocation "plan" left out eligible, and "release" would copy it. */
 static CUresult w_release(CUmemGenericAllocationHandle h)
 {
+    NOCANCEL;
     gate_enter(&mgate);
     CUresult r = mem_release(h);
     gate_exit(&mgate);
@@ -6349,6 +6359,7 @@ static void acc_merge(struct map *m, const CUmemAccessDesc *d, size_t n)
  * in acc in the same order, so "remap" replays the driver's last one. */
 static CUresult w_set_access(CUdeviceptr va, size_t size, const CUmemAccessDesc *d, size_t n)
 {
+    NOCANCEL;
     __typeof__(r_set_access) set = REAL(r_set_access, "cuMemSetAccess");  /* before mu, as mem_retain */
     gate_enter(&mgate);
     pthread_mutex_lock(&mu);
@@ -6412,6 +6423,7 @@ static CUresult mem_retain(CUmemGenericAllocationHandle *h, void *addr)
  * ineligible for "release" (xd_eligible). */
 static CUresult w_retain(CUmemGenericAllocationHandle *h, void *addr)
 {
+    NOCANCEL;
     gate_enter(&mgate);
     CUresult r = mem_retain(h, addr);
     gate_exit(&mgate);
@@ -6422,6 +6434,7 @@ static __typeof__(&cuMemGetAllocationPropertiesFromHandle) r_props;
 
 static CUresult w_props(CUmemAllocationProp *p, CUmemGenericAllocationHandle h)
 {
+    NOCANCEL;
     pthread_mutex_lock(&mu);
     h = real_h(h);
     pthread_mutex_unlock(&mu);
@@ -6555,6 +6568,7 @@ free_h:
  * allocations call the driver directly and never wait here. */
 static CUresult w_alloc_at(CUdeviceptr *dptr, size_t size, void *caller)
 {
+    NOCANCEL;
     gate_enter(&mgate);
     CUresult r = alloc_sync(dptr, size, caller);
     gate_exit(&mgate);
@@ -6563,6 +6577,7 @@ static CUresult w_alloc_at(CUdeviceptr *dptr, size_t size, void *caller)
 
 static CUresult w_alloc(CUdeviceptr *dptr, size_t size)
 {
+    NOCANCEL;
     return w_alloc_at(dptr, size, __builtin_return_address(0));
 }
 
@@ -7235,6 +7250,7 @@ static CUresult mem_free(CUdeviceptr va);
  * the checks "quiesce" made; it waits until the checkpoint is over. */
 static CUresult w_free(CUdeviceptr va)
 {
+    NOCANCEL;
     gate_enter(&mgate);
     CUresult r = mem_free(va);
     gate_exit(&mgate);
@@ -7313,6 +7329,7 @@ static CUresult mem_free(CUdeviceptr va)
 
 static CUresult w_ipc_get(CUipcMemHandle *out, CUdeviceptr p)
 {
+    NOCANCEL;
     struct wc_ipc w = { .magic = IPC_MAGIC, .pid = getpid() };
     pthread_mutex_lock(&mu);
     for (int i = 0; i < n_vallocs && !w.size; i++)
@@ -7346,6 +7363,7 @@ static CUresult w_ipc_get(CUipcMemHandle *out, CUdeviceptr p)
 
 static CUresult w_ipc_open(CUdeviceptr *out, CUipcMemHandle hd, unsigned flags)
 {
+    NOCANCEL;
     struct wc_ipc w;
     memcpy(&w, &hd, sizeof(w));
     if (w.magic != IPC_MAGIC) {
@@ -7421,6 +7439,7 @@ release:
 
 static CUresult w_ipc_close(CUdeviceptr va)
 {
+    NOCANCEL;
     size_t size = 0;
     pthread_mutex_lock(&mu);
     for (int i = n_maps - 1; i >= 0; i--)
@@ -7546,6 +7565,7 @@ static CUresult mem_create(CUmemGenericAllocationHandle *h, size_t size, const C
 static CUresult w_mem_create(CUmemGenericAllocationHandle *h, size_t size, const CUmemAllocationProp *p,
                              unsigned long long flags)
 {
+    NOCANCEL;
     gate_enter(&mgate);
     CUresult r = mem_create(h, size, p, flags);
     gate_exit(&mgate);
@@ -7556,6 +7576,7 @@ static CUresult w_mem_create(CUmemGenericAllocationHandle *h, size_t size, const
 
 static CUresult w_mc_create(CUmemGenericAllocationHandle *h, const CUmulticastObjectProp *p)
 {
+    NOCANCEL;
     CUmulticastObjectProp q = *p;
     if (q.handleTypes & CU_MEM_HANDLE_TYPE_FABRIC) q.handleTypes |= CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR;
     CUresult r = REAL(r_mc_create, "cuMulticastCreate")(h, &q);
@@ -7605,6 +7626,7 @@ static int imp_to_mc(CUmemGenericAllocationHandle h)
  * stands if the join fails, as it did before the join ran without mu. */
 static CUresult w_mc_add(CUmemGenericAllocationHandle h, CUdevice dev)
 {
+    NOCANCEL;
     CUmemGenericAllocationHandle app = h;
     gate_enter(&mgate);
     pthread_mutex_lock(&mu);
@@ -7690,12 +7712,14 @@ static CUresult mc_bind(CUmemGenericAllocationHandle mch, size_t mcoff, CUmemGen
 static CUresult w_mc_bind_mem(CUmemGenericAllocationHandle mch, size_t mcoff, CUmemGenericAllocationHandle memh,
                               size_t memoff, size_t size, unsigned long long flags)
 {
+    NOCANCEL;
     return mc_bind(mch, mcoff, memh, memoff, 0, size, flags);
 }
 
 static CUresult w_mc_bind_addr(CUmemGenericAllocationHandle mch, size_t mcoff, CUdeviceptr addr, size_t size,
                                unsigned long long flags)
 {
+    NOCANCEL;
     return mc_bind(mch, mcoff, 0, 0, addr, size, flags);
 }
 
@@ -7706,6 +7730,7 @@ static CUresult w_mc_bind_addr(CUmemGenericAllocationHandle mch, size_t mcoff, C
  * mcbinds entries are found again by their fields. */
 static CUresult w_mc_unbind(CUmemGenericAllocationHandle mch, CUdevice dev, size_t mcoff, size_t size)
 {
+    NOCANCEL;
     CUmemGenericAllocationHandle app = mch;
     gate_enter(&mgate);
     pthread_mutex_lock(&mu);
@@ -7739,6 +7764,7 @@ static __typeof__(&cuMemHostAlloc) r_host_alloc;
 
 static CUresult w_host_alloc(void **pp, size_t size, unsigned flags)
 {
+    NOCANCEL;
     size_t pg = sysconf(_SC_PAGESIZE), len = (size + pg - 1) / pg * pg;
     void *p = mmap(NULL, len ? len : pg, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (p == MAP_FAILED) return CUDA_ERROR_OUT_OF_MEMORY;
@@ -7763,6 +7789,7 @@ static CUresult w_alloc_host(void **pp, size_t size) { return w_host_alloc(pp, s
 
 static CUresult w_free_host(void *p)
 {
+    NOCANCEL;
     pthread_mutex_lock(&mu);
     int i = 0;
     while (i < n_hregs && !(hregs[i].owned && hregs[i].p == p)) i++;
@@ -7780,6 +7807,7 @@ static CUresult w_free_host(void *p)
 
 static CUresult w_host_reg(void *p, size_t size, unsigned flags)
 {
+    NOCANCEL;
     pthread_mutex_lock(&mu);
     CUresult r = REAL(r_host_reg, "cuMemHostRegister_v2")(p, size, flags);
     if (r == CUDA_SUCCESS) PUSH(hregs, ((struct hreg){ p, size, flags, 0, 0, 0 }));
@@ -7790,6 +7818,7 @@ static CUresult w_host_reg(void *p, size_t size, unsigned flags)
 
 static CUresult w_host_unreg(void *p)
 {
+    NOCANCEL;
     pthread_mutex_lock(&mu);
     CUresult r = REAL(r_host_unreg, "cuMemHostUnregister")(p);
     if (r == CUDA_SUCCESS)
@@ -7840,12 +7869,14 @@ static CUresult peer_access(CUcontext peer, int on)
 
 static CUresult w_peer_on(CUcontext peer, unsigned flags)
 {
+    NOCANCEL;
     CUresult r = REAL(r_peer_on, "cuCtxEnablePeerAccess")(peer, flags);
     return r == CUDA_SUCCESS ? peer_access(peer, 1) : r;
 }
 
 static CUresult w_peer_off(CUcontext peer)
 {
+    NOCANCEL;
     CUresult r = REAL(r_peer_off, "cuCtxDisablePeerAccess")(peer);
     return r == CUDA_SUCCESS ? peer_access(peer, 0) : r;
 }
@@ -7855,9 +7886,9 @@ static CUresult w_peer_off(CUcontext peer)
 #define GATED_G(g, name, params, args) \
     static CUresult (*r_##name) params, (*r_##name##_ptsz) params; \
     static CUresult w_##name params \
-    { gate_enter(&g); CUresult r_ = REAL(r_##name, #name) args; gate_exit(&g); return r_; } \
+    { NOCANCEL; gate_enter(&g); CUresult r_ = REAL(r_##name, #name) args; gate_exit(&g); return r_; } \
     static CUresult w_##name##_ptsz params \
-    { gate_enter(&g); CUresult r_ = REAL(r_##name##_ptsz, #name "_ptsz") args; gate_exit(&g); return r_; }
+    { NOCANCEL; gate_enter(&g); CUresult r_ = REAL(r_##name##_ptsz, #name "_ptsz") args; gate_exit(&g); return r_; }
 #define GATED(name, params, args) GATED_G(lgate, name, params, args)
 #define GATED_M(name, params, args) GATED_G(mgate, name, params, args)
 
@@ -7874,9 +7905,9 @@ GATED(cuGraphLaunch, (CUgraphExec g, CUstream st), (g, st))
 #define GATED_DS(name, params, args) \
     static CUresult (*r_##name) params, (*r_##name##_ptds) params; \
     static CUresult w_##name params \
-    { gate_enter(&mgate); CUresult r_ = REAL(r_##name, #name) args; gate_exit(&mgate); return r_; } \
+    { NOCANCEL; gate_enter(&mgate); CUresult r_ = REAL(r_##name, #name) args; gate_exit(&mgate); return r_; } \
     static CUresult w_##name##_ptds params \
-    { gate_enter(&mgate); CUresult r_ = REAL(r_##name##_ptds, #name "_ptds") args; gate_exit(&mgate); return r_; }
+    { NOCANCEL; gate_enter(&mgate); CUresult r_ = REAL(r_##name##_ptds, #name "_ptds") args; gate_exit(&mgate); return r_; }
 
 GATED_DS(cuMemcpy, (CUdeviceptr d, CUdeviceptr s, size_t n), (d, s, n))
 GATED_DS(cuMemcpyPeer, (CUdeviceptr d, CUcontext dc, CUdeviceptr s, CUcontext sc, size_t n), (d, dc, s, sc, n))
@@ -7952,6 +7983,7 @@ static void ctl_on_cuda_use(void)
 static CUresult w_gpa2(const char *sym, void **pfn, int ver, cuuint64_t flags,
                        CUdriverProcAddressQueryResult *st)
 {
+    NOCANCEL;
     CUresult r = REAL(r_gpa2, "cuGetProcAddress_v2")(sym, pfn, ver, flags, st);
     if (r == CUDA_SUCCESS && *pfn) *pfn = wrapper_for(sym, *pfn, ver, flags);
     ctl_on_cuda_use();
@@ -7960,6 +7992,7 @@ static CUresult w_gpa2(const char *sym, void **pfn, int ver, cuuint64_t flags,
 
 static CUresult w_gpa1(const char *sym, void **pfn, int ver, cuuint64_t flags)
 {
+    NOCANCEL;
     CUresult r = REAL(r_gpa1, "cuGetProcAddress")(sym, pfn, ver, flags);
     if (r == CUDA_SUCCESS && *pfn) *pfn = wrapper_for(sym, *pfn, ver, flags);
     ctl_on_cuda_use();

@@ -913,17 +913,33 @@ rollback.
   for the keeper's answer; the sender then closes its copy of the table
   with no lock held and no one waiting, as closing a copy of a file can
   block in its flush (FUSE, NFS). Its request is on the heap, never on the
-  asker's stack, and the handoff cannot be cancelled while it holds the
-  handoff lock or the memory gate (an app thread cancelled there is
-  cancelled after). No app thread is cancelled while it waits at a closed
-  gate either: it would leave with the gate's lock held. While 4 senders are still closing, a handoff is
-  refused at once instead of waited for: the export has no reference, the
-  process is not checkpointed from then on (`quiesce` and `void` answer
-  `err keeper handoff refused (...)`), the keeper stays `up`, and later
-  handoffs work again once the senders finish. While any sender is still
-  closing, its table holds copies of the app's files (exports included)
-  that a checkpoint would miss: `quiesce` and `void` answer `err keeper
-  busy (...)` until it is done. Until a sender has closed
+  asker's stack. No app thread is cancelled inside either library: every
+  entry point an app thread reaches them through (the hooked driver calls,
+  the exported ones, the verbs calls, `nvsnap_gpushare_rdma_fd`) starts
+  with `NOCANCEL` (`nocancel.h`), which disables cancellation for the call
+  and restores the caller's state on return; a cancel requested meanwhile
+  acts at the caller's next cancellation point. Cancelled inside, a thread
+  would leave a lock held, a gate entered or a record half made, and every
+  later call would wait for good. `ibv_get_async_event` stays cancellable
+  in its wait, as the real call is in its read: it holds nothing there.
+  `tests/gpushare/host/test_nocancel.py` checks from the source that
+  every entry point that can lock, wait or sleep starts with it. Each
+  socket handoff has its own generation (64 bits, never reused), sent with
+  its file; the keeper takes only the one its asker waits for, and closes
+  and counts a sender's that came too late for its asker (refused). While
+  4 senders are still closing, a handoff is refused at once instead of
+  waited for: the export has no reference, the process is not checkpointed
+  from then on (`quiesce` and `void` answer `err keeper handoff refused
+  (...)`), the keeper stays `up`, and later handoffs work again once the
+  senders finish. A sender that cannot close its copy keeps its count (its
+  copies may still be open) and refuses the same way. While any sender is
+  still closing, its table holds copies of the app's files (exports
+  included) that a checkpoint would miss: `quiesce` and `void` answer `err
+  keeper busy (...)` until it is done, a transient refusal (retry). A
+  refusal is permanent for the process: `keeper_health` checks it before
+  the senders, so once a handoff was refused the answer is `handoff
+  refused` even while senders are still closing, and their finishing does
+  not clear it. Until a sender has closed
   its copy, a file the app closed meanwhile stays open there (a pipe's
   reader sees no end of file until then). The keeper checks each queued connection's peer (`SO_PEERCRED`)
   before it reads it, closes other processes' connections unread, and
