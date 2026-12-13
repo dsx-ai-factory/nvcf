@@ -26,6 +26,7 @@ the group record), `internal/webhook/mutate.go`, `cachedir.go` and `gpushare.go`
 - [3. Status](#3-status)
 - [4. Tests](#4-tests)
 - [5. Not in this design](#5-not-in-this-design)
+- [6. Known follow-ups](#6-known-follow-ups)
 <!-- /toc -->
 
 ## 1. Problem
