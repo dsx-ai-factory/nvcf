@@ -744,8 +744,19 @@ func moveFile(f string, from, to podIdentity) (string, error) {
 
 // moveOwnHost returns host, one of from's addresses or names, as to's: an
 // address as to's of the same family (an IPv4-mapped one keeps its form),
-// a name as to's matching name (moveName). Any other host fails.
+// a name as to's matching name (moveName). A host of another member of
+// from's group (from.Members: the namespace of pods restored as one, such
+// as an SGLang multi-node instance whose every rank names its leader's
+// address) moves to that member's restored address or name the same way.
+// A host that is no member's fails.
 func moveOwnHost(host string, from, to podIdentity) (string, error) {
+	if !ownsHost(from, host) {
+		for _, m := range from.Members {
+			if ownsHost(m.From, host) {
+				return moveOwnHost(host, m.From.alone(), m.To)
+			}
+		}
+	}
 	if a, err := netip.ParseAddr(host); err == nil {
 		if a.Zone() != "" || !containsAddr(parseAddrs(from.IPs), a.Unmap()) {
 			return "", fmt.Errorf("%s is not the captured pod's address %v", host, from.IPs)
@@ -767,6 +778,14 @@ func moveOwnHost(host string, from, to podIdentity) (string, error) {
 		return "", fmt.Errorf("the restored pod has no name matching %s", host)
 	}
 	return n, nil
+}
+
+// ownsHost reports whether host is one of id's own addresses or names.
+func ownsHost(id podIdentity, host string) bool {
+	if a, err := netip.ParseAddr(host); err == nil {
+		return a.Zone() == "" && containsAddr(parseAddrs(id.IPs), a.Unmap())
+	}
+	return dnsName(host) && id.ownName(host)
 }
 
 func containsAddr(l []netip.Addr, a netip.Addr) bool {
@@ -836,6 +855,36 @@ func unknownLeaf(spec json.RawMessage) string {
 type podIdentity struct {
 	IPs                                  []string
 	Hostname, Subdomain, Namespace, Node string
+	// Members are the members of the captured pod's group, each as
+	// captured and as restored (the pod itself among them): a
+	// registration may name any of them (moveOwnHost). Built once per
+	// restore (groupMoves); a lone restore's group is the pod alone.
+	Members []podMove
+}
+
+// podMove is a member of a group as captured (From) and as restored (To).
+type podMove struct{ From, To podIdentity }
+
+// alone is id without its group.
+func (id podIdentity) alone() podIdentity {
+	id.Members = nil
+	return id
+}
+
+// groupMoves is the group of the members moved from froms[i] to tos[i]:
+// each From carries the whole group (podIdentity.Members), so the
+// registration of any one moves an address of any other.
+func groupMoves(froms, tos []podIdentity) []podIdentity {
+	ms := make([]podMove, len(froms))
+	for i := range froms {
+		ms[i] = podMove{From: froms[i].alone(), To: tos[i].alone()}
+	}
+	out := make([]podIdentity, len(froms))
+	for i := range froms {
+		out[i] = froms[i].alone()
+		out[i].Members = ms
+	}
+	return out
 }
 
 // podIdentityOf is pod's podIdentity.

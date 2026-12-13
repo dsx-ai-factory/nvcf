@@ -57,7 +57,7 @@ func newCrossBed(t *testing.T) *crossBed {
 		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "a", Labels: fv}},
 		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "b", Labels: fv}})
 	src := &Agent{kubeClient: noServices(), dynClient: fakeDyn(workerCR("a", "w-old", "w-old", "u-old", true, workerSpec("10.0.0.1")))}
-	regs, err := src.registrationsOf(ctx, kubeRank("a", "w-old", "u-old", "10.0.0.1", "kubernetes"))
+	regs, err := src.registrationsOf(ctx, kubeRank("a", "w-old", "u-old", "10.0.0.1", "kubernetes"), nil)
 	if err != nil {
 		t.Fatal(err)
 	}

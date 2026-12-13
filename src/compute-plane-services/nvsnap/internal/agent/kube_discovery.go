@@ -157,7 +157,7 @@ func (r rankRegistrations) identity() podIdentity {
 
 // registrationsOf reads the DynamoWorkerMetadata objects pod owns, to
 // keep with its capture.
-func (a *Agent) registrationsOf(ctx context.Context, pod *corev1.Pod) (rankRegistrations, error) {
+func (a *Agent) registrationsOf(ctx context.Context, pod *corev1.Pod, group []*corev1.Pod) (rankRegistrations, error) {
 	var out rankRegistrations
 	if a.dynClient == nil {
 		return out, fmt.Errorf("no client for custom resources")
@@ -170,12 +170,20 @@ func (a *Agent) registrationsOf(ctx context.Context, pod *corev1.Pod) (rankRegis
 	if err != nil {
 		return out, fmt.Errorf("list DynamoWorkerMetadata in %s: %w", pod.Namespace, err)
 	}
-	return registrationsIn(pod, list.Items)
+	return registrationsInGroup(pod, list.Items, group)
 }
 
-// registrationsIn is registrationsOf over the DynamoWorkerMetadata objects
-// items of pod's namespace, as listed.
+// registrationsIn is registrationsInGroup of pod alone.
 func registrationsIn(pod *corev1.Pod, items []unstructured.Unstructured) (rankRegistrations, error) {
+	return registrationsInGroup(pod, items, nil)
+}
+
+// registrationsInGroup is registrationsOf over the DynamoWorkerMetadata
+// objects items of pod's namespace, as listed. group is the pods captured
+// with pod whose registrations are kept (pod among them, or nil for pod
+// alone): its registration may name any of their addresses, which a
+// restore moves to theirs (groupMoves); an address of no member refuses.
+func registrationsInGroup(pod *corev1.Pod, items []unstructured.Unstructured, group []*corev1.Pod) (rankRegistrations, error) {
 	var out rankRegistrations
 	ip := pod.Status.PodIP
 	if net.ParseIP(ip).To4() == nil {
@@ -184,6 +192,15 @@ func registrationsIn(pod *corev1.Pod, items []unstructured.Unstructured) (rankRe
 	out.PodIP, out.PodIPs = ip, podIPsOf(pod)
 	id := podIdentityOf(pod)
 	out.Hostname, out.Subdomain, out.Namespace, out.Node = id.Hostname, id.Subdomain, id.Namespace, id.Node
+	// Checked as a restore in place would move it: each member to itself.
+	check := id
+	if len(group) > 0 {
+		ids := make([]podIdentity, len(group))
+		for i, g := range group {
+			ids[i] = podIdentityOf(g)
+		}
+		check.Members = groupMoves(ids, ids)[0].Members
+	}
 	for i := range items {
 		o := &items[i]
 		owner, controller := false, false
@@ -211,7 +228,7 @@ func registrationsIn(pod *corev1.Pod, items []unstructured.Unstructured) (rankRe
 			if out.Unrestorable == "" {
 				out.Unrestorable = fmt.Sprintf("DynamoWorkerMetadata %s: %s is not a registration field the restore knows", o.GetName(), leaf)
 			}
-		} else if _, err := moveRegistration(raw, id, id); err != nil {
+		} else if _, err := moveRegistration(raw, check, id); err != nil {
 			// What no restore could move: an addr that is not the
 			// pod's own, a Dynamo namespace that names its namespace.
 			return out, fmt.Errorf("DynamoWorkerMetadata %s: %w", o.GetName(), err)
@@ -230,11 +247,17 @@ func registrationsIn(pod *corev1.Pod, items []unstructured.Unstructured) (rankRe
 func (a *Agent) recordRegistrations(ctx context.Context, ranks []*corev1.Pod) (map[string]string, error) {
 	data := map[string]string{}
 	total := 0
+	var group []*corev1.Pod
+	for _, r := range ranks {
+		if kubeDiscoveryRank(r) {
+			group = append(group, r)
+		}
+	}
 	for i, r := range ranks {
 		if !kubeDiscoveryRank(r) {
 			continue
 		}
-		regs, err := a.registrationsOf(ctx, r)
+		regs, err := a.registrationsOf(ctx, r, group)
 		if err != nil {
 			return nil, err
 		}
@@ -269,7 +292,9 @@ type pendingRegistration struct {
 // writeRestoredRegistrations once the restore succeeded. None is written
 // before: a placeholder can look ready while its engine is not restored.
 func (a *Agent) writeRegistrations(ctx context.Context, record map[string]string, ranks []*corev1.Pod) ([]pendingRegistration, error) {
-	var later []pendingRegistration
+	kept := make([]*rankRegistrations, len(ranks))
+	var froms, tos []podIdentity
+	var at []int
 	for i, p := range ranks {
 		v := record[fmt.Sprintf(kubeRegistrationKey, i)]
 		if w := record[fmt.Sprintf(kubeRegistrationAfterRestoreKey, i)]; w != "" {
@@ -302,16 +327,25 @@ func (a *Agent) writeRegistrations(ctx context.Context, record map[string]string
 		if net.ParseIP(ip).To4() == nil {
 			return nil, fmt.Errorf("placeholder %s has no IPv4 address (%q)", p.Name, ip)
 		}
-		old := regs.identity()
+		kept[i] = &regs
+		froms, tos, at = append(froms, regs.identity()), append(tos, podIdentityOf(p)), append(at, i)
+	}
+	// One map of the group, captured to restored, for every rank's move:
+	// a rank's registration may name another rank (an SGLang non-leader
+	// names its leader's address).
+	olds := groupMoves(froms, tos)
+	var later []pendingRegistration
+	for j, i := range at {
+		p, regs := ranks[i], kept[i]
 		var rank []pendingRegistration
 		for _, o := range regs.Objects {
-			spec, err := moveRegistration(o.Spec, old, podIdentityOf(p))
+			spec, err := moveRegistration(o.Spec, olds[j], tos[j])
 			if err != nil {
 				return nil, fmt.Errorf("rank %d: %w", i, err)
 			}
 			rank = append(rank, pendingRegistration{pod: p, name: p.Name + o.Suffix, controller: o.Controller, spec: spec})
 		}
-		if err := a.registrationsFree(ctx, p, regs, rank); err != nil {
+		if err := a.registrationsFree(ctx, p, *regs, rank); err != nil {
 			return nil, fmt.Errorf("rank %d: %w", i, err)
 		}
 		later = append(later, rank...)

@@ -1449,10 +1449,14 @@ func (a *Agent) memberRegistrations(ctx context.Context, plan *nscapture.Plan) (
 	if err != nil {
 		return nil, &nscapture.Refusal{Reason: nscapture.ReasonMemberChanged, Detail: fmt.Sprintf("the members' Kubernetes registrations cannot be read now: list DynamoWorkerMetadata in %s: %v", plan.Namespace, err)}
 	}
+	group := make([]*corev1.Pod, len(ranks))
+	for j, i := range ranks {
+		group[j] = plan.Members[i].Pod
+	}
 	total := 0
 	for _, i := range ranks {
 		m := plan.Members[i]
-		r, err := registrationsIn(m.Pod, list.Items)
+		r, err := registrationsInGroup(m.Pod, list.Items, group)
 		if err != nil {
 			return nil, &nscapture.Refusal{Reason: nscapture.ReasonMemberChanged, Detail: fmt.Sprintf("pod %s: its Kubernetes registration cannot be read now: %v", m.Pod.Name, err)}
 		}

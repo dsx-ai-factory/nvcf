@@ -437,8 +437,13 @@ is a group record: a ConfigMap naming every member's checkpoint
      (any form of it, an IPv4-mapped one too) or names (its hostname,
      `<hostname>.<subdomain>[.<namespace>.svc…]`, its pod DNS name
      `10-0-0-5.<ns>.pod.<domain>`), and becomes the placeholder's of the
-     same family or kind; the path is the server's and is kept. Any other
-     host refuses the capture, and the restore of a record that holds one.
+     same family or kind; the path is the server's and is kept. A host of
+     another member of the pod's group (the ranks restored as one, such
+     as an SGLang multi-node instance whose every rank names its leader)
+     becomes that member's placeholder's, through one map of the group
+     built once per restore (a lone restore's group is the pod alone).
+     Any other host refuses the capture, and the restore of a record that
+     holds one.
    - `file`, a model card file's `path`: an `http(s)://` URL (the worker
      serving the file itself) is an `addr`, its port the scheme's default
      when it has none (Dynamo's URLs drop port 80 and 443), and keeps its

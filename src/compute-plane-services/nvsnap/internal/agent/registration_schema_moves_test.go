@@ -4,10 +4,17 @@
 package agent
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
+
+	"github.com/sirupsen/logrus"
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	k8sfake "k8s.io/client-go/kubernetes/fake"
 )
 
 // moveSpec moves workerSpec("10.0.0.1"), changed by mut, from pod w-old
@@ -189,5 +196,79 @@ func TestRegistrationSchema_ACardURLOnTheDefaultPortMoves(t *testing.T) {
 	to := podIdentity{IPs: []string{"fd00::9"}, Hostname: "w-new", Namespace: "a"}
 	if got, err := moveFile("http://[fd00::1]/v1/x", v6, to); err != nil || got != "http://[fd00::9]/v1/x" {
 		t.Errorf("IPv6 on the default port = %q, %v", got, err)
+	}
+}
+
+// sglangRank is a 2-node SGLang rank's registration: every rank of the
+// group publishes its leader's resolved dist_init address as the group
+// ID and the bootstrap host (dynamo components/src/dynamo/sglang/
+// _disagg.py:97,143), whatever its own address.
+func sglangRank(own, leader string, id int64) map[string]any {
+	spec := workerSpecID(own, id)
+	rc := runtimeConfig(spec)
+	rc["disaggregated_endpoint"] = map[string]any{"bootstrap_host": leader, "bootstrap_port": int64(8998)}
+	runtimeData(spec)["sglang_worker_group_id"] = "dist_init:tcp://" + leader + ":5000"
+	return spec
+}
+
+// The unit is the group: an addr-like leaf naming any member of the
+// captured group moves to that member's restored address, through one
+// map of the group built once per restore (groupMoves). A 2-node SGLang
+// group: the non-leader's group ID and bootstrap host name the leader,
+// and after the restore name the new leader, in the same namespace and
+// in another. An address of no member still refuses, at capture and at
+// restore.
+func TestWriteRegistrations_AGroupMovesEveryMembersAddress(t *testing.T) {
+	ctx := context.Background()
+	leader, follower := kubeRank("a", "s-0", "u0", "10.0.0.1", "kubernetes"), kubeRank("a", "s-1", "u1", "10.0.0.2", "kubernetes")
+	src := &Agent{kubeClient: noServices(), dynClient: fakeDyn(
+		workerCR("a", "s-0", "s-0", "u0", true, sglangRank("10.0.0.1", "10.0.0.1", 1)),
+		workerCR("a", "s-1", "s-1", "u1", true, sglangRank("10.0.0.2", "10.0.0.1", 2)))}
+	record, err := src.recordRegistrations(ctx, []*corev1.Pod{leader, follower})
+	if err != nil {
+		t.Fatalf("capture of the group: %v", err)
+	}
+	for _, ns := range []string{"a", "b"} {
+		dyn := fakeDyn()
+		dst := &Agent{dynClient: dyn, kubeClient: k8sfake.NewSimpleClientset(), log: logrus.New()}
+		ph := []*corev1.Pod{kubeRank(ns, "s-0", "n0", "10.0.9.1", "kubernetes"), kubeRank(ns, "s-1", "n1", "10.0.9.2", "kubernetes")}
+		later, err := dst.writeRegistrations(ctx, record, ph)
+		if err != nil {
+			t.Fatalf("into %s: %v", ns, err)
+		}
+		if len(later) != 2 {
+			t.Fatalf("into %s: %d registrations", ns, len(later))
+		}
+		for _, r := range later {
+			rc, rd := runtimeConfig(r.spec), runtimeData(r.spec)
+			host := rc["disaggregated_endpoint"].(map[string]any)["bootstrap_host"]
+			if host != "10.0.9.1" || rd["sglang_worker_group_id"] != "dist_init:tcp://10.0.9.1:5000" {
+				t.Errorf("into %s: %s names bootstrap_host=%v group id=%v; want the new leader's 10.0.9.1", ns, r.name, host, rd["sglang_worker_group_id"])
+			}
+		}
+	}
+	// An address of no member of the group: refused at capture...
+	foreign := &Agent{kubeClient: noServices(), dynClient: fakeDyn(
+		workerCR("a", "s-0", "s-0", "u0", true, sglangRank("10.0.0.1", "10.0.0.1", 1)),
+		workerCR("a", "s-1", "s-1", "u1", true, sglangRank("10.0.0.2", "10.0.0.7", 2)))}
+	if _, err := foreign.recordRegistrations(ctx, []*corev1.Pod{leader, follower}); err == nil {
+		t.Error("a registration naming no member's address was captured")
+	}
+	// ... and at restore (a record written before the rule).
+	regs, err := registrationsIn(follower, []unstructured.Unstructured{*workerCR("a", "s-1", "s-1", "u1", true, workerSpecID("10.0.0.2", 2))})
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := json.Marshal(sglangRank("10.0.0.2", "10.0.0.7", 2))
+	regs.Objects[0].Spec = raw
+	b, _ := json.Marshal(regs)
+	bad := map[string]string{fmt.Sprintf(kubeRegistrationKey, 0): record[fmt.Sprintf(kubeRegistrationKey, 0)], fmt.Sprintf(kubeRegistrationKey, 1): string(b)}
+	dst := &Agent{dynClient: fakeDyn(), kubeClient: k8sfake.NewSimpleClientset(), log: logrus.New()}
+	if _, err := dst.writeRegistrations(ctx, bad, []*corev1.Pod{kubeRank("b", "s-0", "n0", "10.0.9.1", "kubernetes"), kubeRank("b", "s-1", "n1", "10.0.9.2", "kubernetes")}); err == nil {
+		t.Error("a registration naming no member's address was restored")
+	}
+	// A lone rank (a group of one) naming another pod refuses as before.
+	if _, err := registrationsIn(follower, []unstructured.Unstructured{*workerCR("a", "s-1", "s-1", "u1", true, sglangRank("10.0.0.2", "10.0.0.1", 2))}); err == nil {
+		t.Error("a lone rank naming another pod's address was captured")
 	}
 }

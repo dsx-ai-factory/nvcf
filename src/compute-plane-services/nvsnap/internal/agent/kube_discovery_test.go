@@ -187,7 +187,7 @@ func TestRegistrationsOf(t *testing.T) {
 		workerCR("a", "worker-x-sidecar", "worker-x", "u1", false, workerSpec("10.0.0.1")),
 		workerCR("a", "worker-y", "worker-y", "u2", true, workerSpec("10.0.0.2")), // another pod's
 	)}
-	got, err := a.registrationsOf(ctx, pod)
+	got, err := a.registrationsOf(ctx, pod, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -229,7 +229,7 @@ func TestRegistrationsOfFailsClosed(t *testing.T) {
 			kubeRank("a", "w", "u1", "10.0.0.1", "kubernetes"), "not named after it"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if _, err := tc.a.registrationsOf(ctx, tc.pod); err == nil || !strings.Contains(err.Error(), tc.want) {
+			if _, err := tc.a.registrationsOf(ctx, tc.pod, nil); err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Errorf("err = %v, want %q", err, tc.want)
 			}
 		})
@@ -884,10 +884,10 @@ func TestWriteRegistrationsMovesAnIPv4MappedAddress(t *testing.T) {
 func TestRegistrationsOfRefusesAForeignIPv6Address(t *testing.T) {
 	ctx := context.Background()
 	src := &Agent{kubeClient: noServices(), dynClient: fakeDyn(workerCR("a", "w", "w", "u", true, workerSpecV6("10.0.0.5", "fd00::99")))}
-	if _, err := src.registrationsOf(ctx, dualStack(containerModeRank("a", "w", "u", "10.0.0.5"), "fd00::5")); err == nil {
+	if _, err := src.registrationsOf(ctx, dualStack(containerModeRank("a", "w", "u", "10.0.0.5"), "fd00::5"), nil); err == nil {
 		t.Error("a registration serving at another pod's IPv6 address was captured")
 	}
-	if _, err := src.registrationsOf(ctx, containerModeRank("a", "w", "u", "10.0.0.5")); err == nil {
+	if _, err := src.registrationsOf(ctx, containerModeRank("a", "w", "u", "10.0.0.5"), nil); err == nil {
 		t.Error("a registration serving at an IPv6 address of an IPv4-only pod was captured")
 	}
 }
