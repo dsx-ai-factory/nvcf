@@ -867,6 +867,9 @@ func judgeHosts(spec json.RawMessage, own, place podIdentity) string {
 			if other == "" {
 				other = namespaceLocalAnywhere(k, own, place)
 			}
+			if other == "" {
+				other = namespaceQualifiedName(k, place.Namespace)
+			}
 		})
 	}
 	walkStrings(v, regField{}, func(s string, at regField) string {
@@ -1023,10 +1026,33 @@ func namespaceLocalAnywhere(s string, own, place podIdentity) string {
 	return ""
 }
 
+// namespaceQualifiedName is the first name in s qualified by namespace
+// ns (<name>.<ns>.svc..., <name>.<ns>.pod...), "" when there is none: in
+// a map key, which a restore never moves, it resolves through the
+// captured namespace wherever the pod runs. Other keys (model names,
+// paths, dotted identifiers) pass.
+func namespaceQualifiedName(s, ns string) string {
+	if ns == "" {
+		return ""
+	}
+	for _, chunk := range strings.FieldsFunc(s, func(r rune) bool { return !strings.ContainsRune(dnsLabelChars+".", r) }) {
+		labels := strings.Split(strings.Trim(chunk, "."), ".")
+		for i := 1; i+1 < len(labels); i++ {
+			if strings.EqualFold(labels[i], ns) && (strings.EqualFold(labels[i+1], "svc") || strings.EqualFold(labels[i+1], "pod")) {
+				return chunk
+			}
+		}
+	}
+	return ""
+}
+
 // bracketedNonAddress is the first text inside a pair of brackets of
 // part that is not an IPv6 literal (a zone allowed) but could be a host
-// name (DNS label characters, at least one letter), "" when there is
-// none: [etcd-0.etcd]:2379 is dialed by Go's resolver as that name.
+// name (DNS label characters, at least one letter) and reads as one: it
+// has a dot, or a port follows the brackets ([etcd-0.etcd]:2379 is dialed
+// by Go's resolver as that name). "" when there is none: a lone word in
+// brackets ([default], [INFO], [INST]) is text, as a lone word is for the
+// 2-4-label rule.
 func bracketedNonAddress(part string) string {
 	for rest := part; ; {
 		i := strings.IndexByte(rest, '[')
@@ -1039,8 +1065,10 @@ func bracketedNonAddress(part string) string {
 		}
 		in := rest[i+1 : i+j]
 		rest = rest[i+j+1:]
+		port := len(rest) > 1 && rest[0] == ':' && rest[1] >= '0' && rest[1] <= '9'
 		// An address (IPv6, zone or not, or IPv4) has a ':' or no letter.
-		if in != "" && strings.Trim(in, dnsLabelChars+"._") == "" && strings.ContainsFunc(in, unicode.IsLetter) {
+		if in != "" && strings.Trim(in, dnsLabelChars+"._") == "" && strings.ContainsFunc(in, unicode.IsLetter) &&
+			(strings.Contains(in, ".") || port) {
 			return in
 		}
 	}

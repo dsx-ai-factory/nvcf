@@ -107,14 +107,21 @@ func TestNamespaceLocalAnywhereFailsClosedWithoutServices(t *testing.T) {
 // empty pair is not a name.
 func TestBracketedNonAddress(t *testing.T) {
 	for in, want := range map[string]string{
-		"[etcd-0.etcd]:2379": "etcd-0.etcd",
-		"[fd00::1]:8000":     "",
-		"[fe80::1%eth0]:80":  "",
-		"[10.0.0.1]:80":      "",
-		"items[0]":           "",
-		"[]":                 "",
-		"[a":                 "",
-		"[fd00::1]/[web-0]":  "web-0",
+		"[etcd-0.etcd]:2379":         "etcd-0.etcd",
+		"[fd00::1]:8000":             "",
+		"[fe80::1%eth0]:80":          "",
+		"[10.0.0.1]:80":              "",
+		"items[0]":                   "",
+		"[]":                         "",
+		"[a":                         "",
+		"[fd00::1]/[web-0]:80":       "web-0",
+		"[web-0]:8000":               "web-0",
+		"[default]":                  "",
+		"level=[INFO]":               "",
+		"[a-z]+":                     "",
+		"<s>[INST] {prompt} [/INST]": "",
+		"[web-0]:x":                  "",
+		"[INFO]: ready":              "",
 	} {
 		if got := bracketedNonAddress(in); got != want {
 			t.Errorf("bracketedNonAddress(%q) = %q, want %q", in, got, want)

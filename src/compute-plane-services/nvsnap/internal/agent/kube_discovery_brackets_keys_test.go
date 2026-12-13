@@ -34,3 +34,18 @@ func TestCrossNamespaceHostInAMapKeyIsRefused(t *testing.T) {
 		t.Errorf("a map key etcd-0.etcd:2379 (namespace a's Service etcd) published into namespace b")
 	}
 }
+
+// A map key naming the captured namespace by its absolute name: never
+// moved, it still resolves through namespace a.
+func TestCrossNamespaceAbsoluteHostInAMapKeyIsRefused(t *testing.T) {
+	for _, k := range []string{"etcd-0.etcd.a.svc.cluster.local:2379", "etcd.a.svc", "http://10-0-0-5.a.pod.cluster.local:80/x"} {
+		t.Run(k, func(t *testing.T) {
+			rec := captureWithEtcd(t, func(s map[string]any) {
+				s["data"].(map[string]any)["peers"] = map[string]any{k: "leader"}
+			})
+			if err := restoreInto(context.Background(), rec, "b"); err == nil {
+				t.Errorf("a map key %s (namespace a) published into namespace b", k)
+			}
+		})
+	}
+}
