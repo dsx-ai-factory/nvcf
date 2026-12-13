@@ -19,9 +19,11 @@ package mscontroller
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -358,7 +360,83 @@ func (r *Reconciler) confirmedHAUtilsInitState(ctx context.Context, ms *v1alpha1
 		log.V(1).Info("The utils Deployment is being deleted, waiting", "deploymentUID", live.UID)
 		return false, reconcile.Result{Requeue: true}, nil
 	}
+	// The recovery is durable before the gate approves: a later loss must find it (replacementWindow).
+	if recorded, err := r.recordReplicaRecovered(ctx, live, timeout, r.now()); err != nil || !recorded {
+		return false, reconcile.Result{Requeue: !recorded && err == nil}, err
+	}
 	return true, reconcile.Result{}, nil
+}
+
+// recordReplicaRecovered stores, on the utils Deployment, when a replica last passed the init gate. A replacement
+// deadline is only stored while no listed replica has completed init, so a replica that passes ends that shortage, and
+// any later loss is a new one. The pod that proved it can be gone by the next list (removed at once) and the
+// Deployment's status may show no trace of the loss (Available False since its creation, no replica counted), so this
+// time is kept as the evidence: replacementWindow gives a shortage after it a full window of its own.
+//
+// It writes only when the stored evidence does not already end the current shortage (replicaRecoveryRecorded): every
+// write is a Deployment event that runs the reconcile again, and an approval that changes nothing must not cause one.
+// The write merges this one annotation into dep, which the gate confirmed on the API server just before, so it does not
+// wait on other writes to the Deployment. The patch carries dep's UID as a precondition: a Deployment replaced under
+// the same name after that check is rejected (uidPreconditionFailed), never marked recovered. recorded is false when
+// the write did not land (a conflict, a replaced Deployment, the Deployment gone, a transient error): the gate then
+// waits and runs again rather than approve without the evidence. Any other error is returned.
+func (r *Reconciler) recordReplicaRecovered(ctx context.Context, dep *appsv1.Deployment, timeout time.Duration,
+	now time.Time) (recorded bool, err error) {
+	if replicaRecoveryRecorded(dep, timeout) {
+		return true, nil
+	}
+	at := now.UTC().Format(time.RFC3339Nano)
+	patch, err := uidCheckedAnnotationPatch(dep.UID, map[string]string{replicaRecoveredAtAnnotation: at})
+	if err != nil {
+		return false, fmt.Errorf("build the utils replica recovery patch for %s: %w", dep.Name, err)
+	}
+	switch err := r.Client.Patch(ctx, dep, patch); {
+	case apierrors.IsConflict(err) || apierrors.IsNotFound(err) || uidPreconditionFailed(err) ||
+		(err != nil && k8sutil.IsTransientK8sError(err)):
+		logf.FromContext(ctx).V(1).Info("Cannot record the utils replica recovery yet, will retry",
+			"deployment", dep.Name,
+			"error", err.Error())
+		return false, nil
+	case err != nil:
+		return false, fmt.Errorf("record the utils replica recovery on %s: %w", dep.Name, err)
+	}
+	return true, nil
+}
+
+// uidCheckedAnnotationPatch returns a JSON merge patch that sets annotations on the object with uid. The uid is a
+// precondition: the API server rejects the patch when the object stored under the name has another uid
+// (uidPreconditionFailed).
+func uidCheckedAnnotationPatch(uid types.UID, annotations map[string]string) (client.Patch, error) {
+	body, err := json.Marshal(map[string]any{"metadata": map[string]any{"uid": uid, "annotations": annotations}})
+	if err != nil {
+		return nil, err
+	}
+	return client.RawPatch(types.MergePatchType, body), nil
+}
+
+// uidPreconditionFailed reports whether err rejects a patch whose metadata.uid names another object than the one
+// stored under its name. The API server treats that uid as a change of the immutable field and answers Invalid with
+// the metadata.uid cause, not Conflict.
+func uidPreconditionFailed(err error) bool {
+	var status apierrors.APIStatus
+	if !apierrors.IsInvalid(err) || !errors.As(err, &status) || status.Status().Details == nil {
+		return false
+	}
+	return slices.ContainsFunc(status.Status().Details.Causes, func(c metav1.StatusCause) bool {
+		return c.Field == "metadata.uid"
+	})
+}
+
+// replicaRecoveryRecorded reports whether dep already holds a recovery that ends its current shortage: one recorded
+// after the stored wait started, or any one while no wait is stored (replacementWindow then gives the next shortage a
+// window from its own start).
+func replicaRecoveryRecorded(dep *appsv1.Deployment, timeout time.Duration) bool {
+	recovered, err := time.Parse(time.RFC3339Nano, dep.Annotations[replicaRecoveredAtAnnotation])
+	if err != nil {
+		return false
+	}
+	stored, err := time.Parse(time.RFC3339Nano, dep.Annotations[replicaWaitUntilAnnotation])
+	return err != nil || recovered.After(stored.Add(-timeout))
 }
 
 // reconcileStaleUtilsRecord handles a cached utils Deployment whose UID differs from the recorded one. The API server
@@ -500,6 +578,12 @@ func (r *Reconciler) utilsInfraObject(ctx context.Context, log logr.Logger, ms *
 	if !hadHA && recordedBareUtilsPod(ms) {
 		// The instance was created with the bare pod: recreate it, also after it was lost, whatever the switches say now.
 		log.V(1).Info("The instance was created with the bare utils pod, keeping that form")
+		return utilsInfra{Apply: pod, Plan: utilsHAPlan{Replicas: 1}}, nil
+	}
+	if !hadHA && installStartedByOlderBuild(ms) {
+		// An older build started this install with the bare pod and recorded no form. Keep that form, also after the
+		// pod was lost, so the instance does not change form during its install.
+		log.V(1).Info("The install started on a build that records no utils form, keeping the bare utils pod")
 		return utilsInfra{Apply: pod, Plan: utilsHAPlan{Replicas: 1}}, nil
 	}
 	if !hadHA && allowed {
@@ -659,6 +743,11 @@ func (r *Reconciler) haUtilsInitReplica(ctx context.Context, ms *v1alpha1.MiniSe
 			lastReason = fmt.Sprintf("%s: %s", st.Status, st.Reason)
 			continue
 		}
+		if replicaNeverStarted(p, r.K8sTimeConfig, timeout, now) {
+			terminal++
+			lastReason = fmt.Sprintf("%s: %s", podFailedContainerStuck, podNeverStartedReason)
+			continue
+		}
 		if isInitContainersComplete(p) {
 			return p, reconcile.Result{}, nil
 		}
@@ -680,10 +769,7 @@ func (r *Reconciler) haUtilsInitReplica(ctx context.Context, ms *v1alpha1.MiniSe
 		return nil, reconcile.Result{}, reconcile.TerminalError(fmt.Errorf("no utils replica was running within %s", timeout))
 	}
 	if terminal == len(active) {
-		desired := recordedUtilsHAReplicas(ms)
-		if desired == 0 && dep.Spec.Replicas != nil {
-			desired = *dep.Spec.Replicas
-		}
+		desired := desiredUtilsReplicas(ms, dep)
 		// A replica that does not exist yet, or replaces one that is terminating or failed (for example evicted), may still
 		// complete init. Wait for it as long as a pod may wait to schedule.
 		running := 0
@@ -709,11 +795,94 @@ func (r *Reconciler) haUtilsInitReplica(ctx context.Context, ms *v1alpha1.MiniSe
 	if initWait, initOK := nextInitDeadline(waiting, r.K8sTimeConfig, now); initOK && (!ok || initWait < wait) {
 		wait, ok = initWait, true
 	}
+	if startWait, startOK := nextPreStartCheck(waiting, timeout, now); startOK && (!ok || startWait < wait) {
+		wait, ok = startWait, true
+	}
+	endWait, endOK := nextNeverStartedDeadline(waiting, r.K8sTimeConfig, timeout, now)
+	if endOK && (!ok || endWait < wait) {
+		wait, ok = endWait, true
+	}
 	if ok {
 		// The deadline was chosen against now; the requeue timer starts after the leader and share writes above.
 		return nil, reconcile.Result{RequeueAfter: max(wait-r.now().Sub(now), podSchedulingRequeueSlack)}, nil
 	}
 	return nil, reconcile.Result{}, nil
+}
+
+// nextPreStartCheck returns how long until the gate checks again a replica that is bound to a node but that the kubelet
+// has not started (no start time). Such a replica has no launch time, so neither the scheduling nor the init deadlines
+// cover it, and a node that never starts it may produce no further pod event. The check runs one scheduling timeout
+// after the replica was bound (its PodScheduled transition, or its creation when that time is not set), then every
+// scheduling timeout, plus podSchedulingRequeueSlack. ok is false when no listed replica is in that state.
+func nextPreStartCheck(pods []*corev1.Pod, schedulingTimeout time.Duration, now time.Time) (time.Duration, bool) {
+	var next time.Duration
+	found := false
+	for _, p := range pods {
+		if !boundNotStarted(p) {
+			continue
+		}
+		bound := p.CreationTimestamp.Time
+		for _, c := range p.Status.Conditions {
+			if c.Type == corev1.PodScheduled && !c.LastTransitionTime.IsZero() {
+				bound = c.LastTransitionTime.Time
+			}
+		}
+		wait := schedulingTimeout
+		if !bound.IsZero() {
+			if until := bound.Add(schedulingTimeout).Sub(now); until > 0 {
+				wait = until
+			}
+		}
+		if wait += podSchedulingRequeueSlack; !found || wait < next {
+			next, found = wait, true
+		}
+	}
+	return next, found
+}
+
+// podNeverStartedReason is the HA init gate's reason for a replica that is bound to a node and never started.
+const podNeverStartedReason = "PodNeverStarted"
+
+// boundNotStarted reports whether p is bound to a node, has no start time and has not completed init.
+func boundNotStarted(p *corev1.Pod) bool {
+	return k8sutil.IsPodScheduled(p.Status) && (p.Status.StartTime == nil || p.Status.StartTime.IsZero()) &&
+		!isInitContainersComplete(p)
+}
+
+// neverStartedAt is when the HA init gate gives up on a replica that is bound to a node and never started: its creation
+// plus the scheduling timeout and the launch timeout of a pod whose init fails. getPodStatus has no launch time for
+// such a replica, so none of its timeouts applies; the creation time is the one bound the scheduler cannot rewrite. ok
+// is false without a creation time.
+func neverStartedAt(p *corev1.Pod, cfg *k8sutil.TimeConfig, schedulingTimeout time.Duration) (time.Time, bool) {
+	if p.CreationTimestamp.IsZero() {
+		return time.Time{}, false
+	}
+	return p.CreationTimestamp.Add(schedulingTimeout + cfg.PodLaunchThresholdMinutesOnInitFailure), true
+}
+
+// replicaNeverStarted reports whether p is bound to a node and was not started by neverStartedAt: the HA init gate
+// counts it as terminally bad. The bare utils pod gate does not use it.
+func replicaNeverStarted(p *corev1.Pod, cfg *k8sutil.TimeConfig, schedulingTimeout time.Duration, now time.Time) bool {
+	at, ok := neverStartedAt(p, cfg, schedulingTimeout)
+	return ok && boundNotStarted(p) && now.After(at)
+}
+
+// nextNeverStartedDeadline returns how long until the first listed replica that is bound and not started reaches
+// neverStartedAt, plus podSchedulingRequeueSlack. ok is false when none is waiting for it.
+func nextNeverStartedDeadline(pods []*corev1.Pod, cfg *k8sutil.TimeConfig, schedulingTimeout time.Duration,
+	now time.Time) (time.Duration, bool) {
+	var next time.Duration
+	found := false
+	for _, p := range pods {
+		at, ok := neverStartedAt(p, cfg, schedulingTimeout)
+		if !ok || !boundNotStarted(p) || !at.After(now) {
+			continue
+		}
+		if wait := at.Sub(now) + podSchedulingRequeueSlack; !found || wait < next {
+			next, found = wait, true
+		}
+	}
+	return next, found
 }
 
 // uncachedReader reads the API server without the cache, or the client when no API reader is set (unit tests).
@@ -741,8 +910,10 @@ func (r *Reconciler) liveReplicaAppeared(ctx context.Context, ms *v1alpha1.MiniS
 	case err != nil:
 		return reconcile.Result{}, false, err
 	}
+	listed := r.now()
 	for _, p := range pods {
-		if p.DeletionTimestamp == nil && !getPodStatus(p, r.K8sTimeConfig, timeout).TerminalBad {
+		if p.DeletionTimestamp == nil && !getPodStatus(p, r.K8sTimeConfig, timeout).TerminalBad &&
+			!replicaNeverStarted(p, r.K8sTimeConfig, timeout, listed) {
 			return reconcile.Result{Requeue: true}, true, nil
 		}
 	}
@@ -760,6 +931,18 @@ func (r *Reconciler) liveReplicaAppeared(ctx context.Context, ms *v1alpha1.MiniS
 			"checking the current one on the next pass")
 		return reconcile.Result{Requeue: true}, true, nil
 	}
+	// The API server can show a loss the cached list did not: a replica that recovered and was lost again after the
+	// first list. That is a new shortage with its own window; the next pass stores it once the cache has caught up.
+	// Terminal replicas that the ReplicaSet does not replace leave no shortage, and get no window.
+	now := r.now()
+	if activeReplicaCount(pods) >= desiredUtilsReplicas(ms, current) {
+		return reconcile.Result{}, false, nil
+	}
+	if until, _ := replacementWindow(current, pods, timeout, now); until.After(now) {
+		logf.FromContext(ctx).V(1).Info("A replica loss the cache has not shown yet opens a new wait, will retry",
+			"until", until)
+		return reconcile.Result{Requeue: true}, true, nil
+	}
 	return reconcile.Result{}, false, nil
 }
 
@@ -768,29 +951,19 @@ func (r *Reconciler) liveReplicaAppeared(ctx context.Context, ms *v1alpha1.MiniS
 // condition was already False), so it is stored to keep a later pass from ending the wait earlier.
 const replicaWaitUntilAnnotation = "nvca.nvcf.nvidia.io/utils-replica-wait-until"
 
-// replacementDeadline returns when the wait for a replacement replica ends: the scheduling timeout after
-// replicaWaitStart, and never before a deadline an earlier pass granted. A new, later deadline is stored on the
-// Deployment; a failed write is returned, and the next pass computes it again. Every write is checked against the
-// version the Deployment was read at, so a Deployment replaced under the same name does not take this one's deadline.
-// An expired deadline is confirmed the same way before the gate ends the wait: the cached Deployment can lag the pod
-// removal, and then miss a later deadline a pass already stored; the check fails with a conflict and the pass is
-// repeated.
-//
-// A replica can be lost without a trace the list shows: it was removed at once, and the Deployment's Available condition
-// has not turned False yet. The Deployment status still counts it then, so when no live replica is listed but the status
-// counts one, the loss is taken as now, but only while no deadline is stored: the window is granted once and not
-// renewed after it expires, so a status that keeps counting a replica cannot hold the install forever.
+// replicaRecoveredAtAnnotation on the utils Deployment keeps when a replica last passed the init gate
+// (recordReplicaRecovered): every shortage after it is a new one.
+const replicaRecoveredAtAnnotation = "nvca.nvcf.nvidia.io/utils-replica-recovered-at"
+
+// replacementDeadline returns when the wait for a replacement replica ends (replacementWindow). A new deadline is
+// stored on the Deployment; a failed write is returned, and the next pass computes it again. Every write is checked
+// against the version the Deployment was read at, so a Deployment replaced under the same name does not take this one's
+// deadline. An expired deadline is confirmed the same way before the gate ends the wait: the cached Deployment can lag
+// the pod removal, and then miss a later deadline a pass already stored; the check fails with a conflict and the pass
+// is repeated.
 func (r *Reconciler) replacementDeadline(ctx context.Context, dep *appsv1.Deployment, pods []*corev1.Pod,
 	timeout time.Duration, now time.Time) (time.Time, error) {
-	deadline := replicaWaitStart(dep, pods).Add(timeout)
-	stored, err := time.Parse(time.RFC3339Nano, dep.Annotations[replicaWaitUntilAnnotation])
-	if err != nil && dep.Status.Replicas > 0 && !hasLiveReplica(pods) {
-		deadline = latest(deadline, now.Add(timeout))
-	}
-	keep := err == nil && !stored.Before(deadline)
-	if keep {
-		deadline = stored
-	}
+	deadline, keep := replacementWindow(dep, pods, timeout, now)
 	if keep && deadline.After(now) {
 		return deadline, nil
 	}
@@ -808,14 +981,86 @@ func (r *Reconciler) replacementDeadline(ctx context.Context, dep *appsv1.Deploy
 	return deadline, nil
 }
 
-// hasLiveReplica reports whether pods holds a replica that is not being deleted.
-func hasLiveReplica(pods []*corev1.Pod) bool {
-	for _, p := range pods {
-		if p.DeletionTimestamp == nil {
+// replacementWindow returns the end of the wait for a replacement replica, and keep when it is the stored deadline of
+// the current shortage, unchanged.
+//
+// The stored deadline belongs to one shortage, which starts one scheduling timeout before it. While no replica has
+// recovered since that start, the stored deadline holds as it is: a replacement that fails or is deleted before its
+// init completes is part of the same shortage and does not extend the wait, so a ReplicaSet that keeps creating
+// replicas that fail cannot hold the install forever. A replica that completed init after the start, or a change of the
+// Deployment's Available condition after it, ends that shortage: a later loss is a new one and gets a full window,
+// measured from replicaWaitStart. A new window never ends before an open one an earlier pass stored.
+//
+// A replica can be lost without a trace the list shows: it was removed at once, and the Deployment's Available
+// condition has not turned False yet. The Deployment status still counts it then (its replicas are the pods that are
+// neither deleted nor finished), so when it counts more than the list holds, the loss is taken as now. That happens
+// only when a shortage starts: the window is granted once and not renewed after it expires, so a status that keeps
+// counting a replica cannot hold the install forever.
+func replacementWindow(dep *appsv1.Deployment, pods []*corev1.Pod, timeout time.Duration,
+	now time.Time) (deadline time.Time, keep bool) {
+	stored, err := time.Parse(time.RFC3339Nano, dep.Annotations[replicaWaitUntilAnnotation])
+	if err == nil && !replicaRecoveredSince(dep, pods, stored.Add(-timeout)) {
+		return stored, true
+	}
+	deadline = replicaWaitStart(dep, pods).Add(timeout)
+	// A shortage after a confirmed recovery, without a deadline of its own yet, is new: its loss happened after the
+	// recovery, at a time nothing may show, so it gets a full window from now. Its stored deadline then starts after
+	// the recovery and holds.
+	recovered, rerr := time.Parse(time.RFC3339Nano, dep.Annotations[replicaRecoveredAtAnnotation])
+	newAfterRecovery := rerr == nil && (err != nil || stored.Add(-timeout).Before(recovered))
+	if dep.Status.Replicas > activeReplicaCount(pods) || newAfterRecovery {
+		deadline = latest(deadline, now.Add(timeout))
+	}
+	if err == nil {
+		deadline = latest(deadline, stored)
+	}
+	return deadline, err == nil && deadline.Equal(stored)
+}
+
+// replicaRecoveredSince reports whether the shortage that started at since has ended: a replica passed the init gate
+// after it (recordReplicaRecovered), a listed replica completed init after it, or the Deployment became Available
+// after it. A transition to unavailable is a loss and never ends the shortage.
+func replicaRecoveredSince(dep *appsv1.Deployment, pods []*corev1.Pod, since time.Time) bool {
+	if t, err := time.Parse(time.RFC3339Nano, dep.Annotations[replicaRecoveredAtAnnotation]); err == nil &&
+		t.After(since) {
+		return true
+	}
+	// Only becoming available ends a shortage; a transition to unavailable is a loss, not a recovery.
+	for _, c := range dep.Status.Conditions {
+		if c.Type == appsv1.DeploymentAvailable && c.Status == corev1.ConditionTrue &&
+			c.LastTransitionTime.After(since) {
 			return true
 		}
 	}
+	for _, p := range pods {
+		for _, c := range p.Status.Conditions {
+			if c.Type == corev1.PodInitialized && c.Status == corev1.ConditionTrue &&
+				c.LastTransitionTime.After(since) {
+				return true
+			}
+		}
+	}
 	return false
+}
+
+// desiredUtilsReplicas is the replica count the instance should run: the recorded one, or the Deployment's.
+func desiredUtilsReplicas(ms *v1alpha1.MiniService, dep *appsv1.Deployment) int32 {
+	desired := recordedUtilsHAReplicas(ms)
+	if desired == 0 && dep.Spec.Replicas != nil {
+		desired = *dep.Spec.Replicas
+	}
+	return desired
+}
+
+// activeReplicaCount counts the listed replicas the Deployment status counts: not being deleted and not finished.
+func activeReplicaCount(pods []*corev1.Pod) int32 {
+	var n int32
+	for _, p := range pods {
+		if p.DeletionTimestamp == nil && p.Status.Phase != corev1.PodFailed && p.Status.Phase != corev1.PodSucceeded {
+			n++
+		}
+	}
+	return n
 }
 
 func latest(a, b time.Time) time.Time {
@@ -902,14 +1147,24 @@ func podFailedAt(p *corev1.Pod) time.Time {
 	return failed
 }
 
-// markFirstMeteringLeader marks the metering leader while the install waits for the first replica's init containers,
-// so worker-init of that replica sees the mark and meters the instance's startup. The status path keeps the mark up to
-// date afterwards. It also sets the replicas' concurrency shares, so utils starts with its own share, and their log
-// reader marks. A failure here only delays the marks or the shares, so it is logged and the install goes on.
+// markFirstMeteringLeader grants metering while the install waits for the first replica's init containers, so
+// worker-init of that replica sees the grant and meters the instance's startup. The status path keeps the grant current
+// afterwards. It also sets the replicas' concurrency shares, so utils starts with its own share, and their log reader
+// marks. A failure here only delays the grant, the marks or the shares, so it is logged and the install goes on.
 func (r *Reconciler) markFirstMeteringLeader(ctx context.Context, ms *v1alpha1.MiniService,
 	icmsReq *nvcav2beta1.ICMSRequest, dep *appsv1.Deployment, pods []*corev1.Pod) {
-	// An update runs this gate while replicas already serve: pick the leader with the status path's replica statuses
-	// and mode, so the gate and the status path agree and the mark does not move back and forth between them.
+	r.queueMeteringRenewal(ms)
+	// An update runs this gate while replicas already serve: pick the leader with the status path's replica statuses,
+	// mode and unreachable-node filter, so the gate and the status path agree and the mark does not move back and forth
+	// between them.
+	byWorkerReadiness := ms.Spec.WorkloadConfig.IsFeatureFlagEnabled(featureflag.StatusByWorkerReadiness)
+	if byWorkerReadiness {
+		var err error
+		if pods, err = r.withoutUnreachableSidecarException(ctx, pods); err != nil {
+			logUtilsAnnotationError(ctx, err, "Cannot mark the metering leader yet")
+			return
+		}
+	}
 	statuses := make([]ObjectStatus, len(pods))
 	for i, p := range pods {
 		st, err := r.checkPodStatus(ctx, p, icmsReq)
@@ -919,8 +1174,7 @@ func (r *Reconciler) markFirstMeteringLeader(ctx context.Context, ms *v1alpha1.M
 		}
 		statuses[i] = st
 	}
-	byWorkerReadiness := ms.Spec.WorkloadConfig.IsFeatureFlagEnabled(featureflag.StatusByWorkerReadiness)
-	if err := r.ensureMeteringLeader(ctx, dep, pods, statuses, byWorkerReadiness); err != nil {
+	if err := r.ensureMeteringLeader(ctx, ms, pods, statuses, byWorkerReadiness); err != nil {
 		logUtilsAnnotationError(ctx, err, "Cannot mark the metering leader yet")
 	}
 	if err := r.ensureUtilsConcurrencyShares(ctx, dep, pods); err != nil {

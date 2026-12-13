@@ -692,9 +692,13 @@ func (r *Reconciler) doStatusByWorkerReadiness(
 		switch {
 		case haView != nil:
 			// Utils replicas: requeue when the next unscheduled pod reaches the scheduling timeout in case no progress
-			// is made.
+			// is made. A replica whose init stalls may get no further pod event, so it is also checked at its init
+			// deadline.
 			res.RequeueAfter = r.podSchedulingRequeueAfter(ctx, ms.Spec.Namespace,
 				getPodSchedulingTimeout(ctx, icmsReq, r.K8sTimeConfig))
+			if initWait, ok := nextInitDeadline(haView.pods, r.K8sTimeConfig, viewedAt); ok {
+				res.RequeueAfter = min(res.RequeueAfter, max(initWait-r.now().Sub(viewedAt), podSchedulingRequeueSlack))
+			}
 		case workerScheduled:
 			// The scheduling timeout no longer applies to a scheduled worker pod. Requeue when its next worker-health
 			// deadline passes in case it does not become ready. The pending timeout is measured from the condition
@@ -1167,14 +1171,16 @@ func nextSchedulingDeadline(pods []*corev1.Pod, schedulingTimeout time.Duration,
 	return requeueAfter, found
 }
 
-// nextInitDeadline returns how long until the first scheduled pod of pods whose init containers are incomplete reaches a
-// deadline getPodStatus checks (image pull issues, failed restarts, init failure), plus podSchedulingRequeueSlack. A stalled pull may
-// produce no further pod event, so the gate checks again then. ok is false when no such pod has a deadline ahead.
+// nextInitDeadline returns how long until the first scheduled pod of pods that has not launched yet reaches a deadline
+// getPodStatus checks (image pull issues, failed restarts, init failure), plus podSchedulingRequeueSlack. A pod has not
+// launched while its init containers are incomplete, or while it is still Pending after they completed (getPodStatus
+// applies the same launch deadlines to a scheduled Pending pod). A stalled pull may produce no further pod event, so
+// the gate checks again then. ok is false when no such pod has a deadline ahead.
 func nextInitDeadline(pods []*corev1.Pod, cfg *nvcak8sutil.TimeConfig, now time.Time) (time.Duration, bool) {
 	var next time.Duration
 	found := false
 	for _, pod := range pods {
-		if !nvcak8sutil.IsPodScheduled(pod.Status) || isInitContainersComplete(pod) {
+		if !nvcak8sutil.IsPodScheduled(pod.Status) || (isInitContainersComplete(pod) && !podPhasePending(pod)) {
 			continue
 		}
 		launched, ok := nvcak8sutil.PodLaunchTime(pod)
@@ -1364,6 +1370,15 @@ func requeuesForDegradationDeadline(s ObjectStatus, isTask bool) bool {
 // isTaskRequest reports whether icmsReq launches a task rather than a function.
 func isTaskRequest(icmsReq *nvcav2beta1.ICMSRequest) bool {
 	return icmsReq.Spec.Action == common.RequestICMSInstancesForTask || icmsReq.Spec.Action == common.TaskCreationAction
+}
+
+// podPhasePending reports whether pod is in a phase getPodStatus treats as not launched yet.
+func podPhasePending(pod *corev1.Pod) bool {
+	switch pod.Status.Phase {
+	case corev1.PodPending, corev1.PodUnknown, "":
+		return true
+	}
+	return false
 }
 
 func isTaskUtilsContainerExitedSuccessfully(pod *corev1.Pod) bool {

@@ -491,8 +491,9 @@ func TestHAStatusAfterAnNVCARestart(t *testing.T) {
 	t.Run("a pod outside the ownership chain that looks healthy is not a replica", func(t *testing.T) {
 		forged := servingReplica("forged", now)
 		forged.OwnerReferences = nil
-		run := runStatus(t, statusMS(true, "2"), now, append(ownedUtilsDeployment(), forged, failingReplica("utils-h1-b", now))...)
-		require.Error(t, run.err, "the only real replica is failing, the forged pod must not keep the instance alive")
+		run := runStatus(t, statusMS(true, "2"), now, append(ownedUtilsDeployment(), forged,
+			failingReplica("utils-h1-b", now), failingReplica("utils-h1-c", now))...)
+		require.Error(t, run.err, "both real replicas are failing, the forged pod must not keep the instance alive")
 		assert.True(t, isTerminalErr(run.err))
 	})
 }
@@ -1238,29 +1239,30 @@ func TestHAStatusRunningInstanceThatLostEveryReplica(t *testing.T) {
 	})
 }
 
-// TestHAStatusLeaderWriteErrorStillWritesShares checks that a failed leader write on the Deployment does not hold back
-// the replicas' concurrency shares, and that the leader error still surfaces.
+// TestHAStatusLeaderWriteErrorStillWritesShares checks that a failed metering grant write on the MiniService does not
+// hold back the replicas' concurrency shares, and that the grant error still surfaces.
 func TestHAStatusLeaderWriteErrorStillWritesShares(t *testing.T) {
 	now := time.Now()
 	objs := ownedUtilsDeployment()
 	objs[0].SetAnnotations(map[string]string{utilsTotalConcurrencyAnnotation: "4"})
 	ms := statusMS(true, "2")
 	r, ctx, icmsReq := statusReconciler(t, ms, now, nil,
-		append(objs, servingReplica("utils-h1-a", now), servingReplica("utils-h1-b", now))...)
-	depWrites := 0
+		append(objs, ms, servingReplica("utils-h1-a", now), servingReplica("utils-h1-b", now))...)
+	ms.ResourceVersion = storedMS(t, r.Client, ms).ResourceVersion // the grant write is checked against it
+	grantWrites := 0
 	r.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
-		Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch,
-			opts ...client.PatchOption) error {
-			if _, ok := obj.(*appsv1.Deployment); ok {
-				depWrites++
-				return apierrors.NewForbidden(schema.GroupResource{Group: "apps", Resource: "deployments"}, UtilsDeploymentName, nil)
+		SubResourcePatch: func(ctx context.Context, c client.Client, sub string, obj client.Object, patch client.Patch,
+			opts ...client.SubResourcePatchOption) error {
+			if _, ok := obj.(*v1alpha1.MiniService); ok {
+				grantWrites++
+				return apierrors.NewForbidden(schema.GroupResource{Resource: "miniservices"}, obj.GetName(), nil)
 			}
-			return c.Patch(ctx, obj, patch, opts...)
+			return c.SubResource(sub).Patch(ctx, obj, patch, opts...)
 		},
 	})
 
 	_, err := r.doStatus(ctx, ms, icmsReq)
-	require.Positive(t, depWrites, "the leader write was attempted")
+	require.Positive(t, grantWrites, "the grant write was attempted")
 	require.Error(t, err)
 	assert.True(t, apierrors.IsForbidden(err))
 	for _, name := range []string{"utils-h1-a", "utils-h1-b"} {
@@ -1303,8 +1305,8 @@ func TestUtilsHAWriteError(t *testing.T) {
 	}
 }
 
-// TestHAStatusMarkWriteErrors checks that a failed metering leader mark is classified like any other API error: a
-// transient failure requeues silently, a non-transient one surfaces.
+// TestHAStatusMarkWriteErrors checks that a failed copy of the metering grant to the pod is classified like any other
+// API error: a transient failure requeues silently, a non-transient one surfaces.
 func TestHAStatusMarkWriteErrors(t *testing.T) {
 	now := time.Now()
 	for name, tc := range map[string]struct {
@@ -1319,7 +1321,8 @@ func TestHAStatusMarkWriteErrors(t *testing.T) {
 			t.Run(fmt.Sprintf("%s, byWorkerReadiness=%v", name, byWorker), func(t *testing.T) {
 				ms := statusMS(byWorker, "2")
 				r, ctx, icmsReq := statusReconciler(t, ms, now, nil,
-					append(ownedUtilsDeployment(), servingReplica("utils-h1-a", now))...)
+					append(ownedUtilsDeployment(), ms, servingReplica("utils-h1-a", now))...)
+				ms.ResourceVersion = storedMS(t, r.Client, ms).ResourceVersion // the grant is recorded first
 				podWrites := 0
 				r.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
 					Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch,

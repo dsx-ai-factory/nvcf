@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -30,116 +31,69 @@ import (
 	"go.uber.org/zap"
 )
 
-// Metering leader for utils HA. NVCA marks one replica of an HA instance with MeteringLeaderAnnotation and
-// sets HAReplicaEnv on the replicas' worker-init and utils containers. It also mounts the pod's annotations as a
-// downward API file (PodInfoAnnotationsFile). The kubelet refreshes that file on its periodic sync, so a new mark can
-// take up to about a minute to appear. A process with HAReplicaEnv sends infrastructure metering events only while the
-// file carries a mark for it. The replica needs no Kubernetes API access. Without HAReplicaEnv nothing changes. The
-// names are shared with NVCA (internal/miniservice/utils_metering_leader.go).
+// Leader-only metering for utils HA. NVCA grants one replica of an HA instance a metering interval and copies it to
+// that replica's pod as MeteringGrantAnnotation, after it recorded the grant on the MiniService. NVCA sets HAReplicaEnv
+// on the replicas' worker-init and utils containers and mounts the pod's annotations as a downward API file
+// (PodInfoAnnotationsFile), which the kubelet refreshes within seconds of a change, at worst on its periodic sync. A
+// process with HAReplicaEnv sends infrastructure metering events only inside the grants it has read and only after
+// its own cursor, so it never meters past the end of a grant it has seen. The replica needs no Kubernetes API access.
+// Without HAReplicaEnv nothing changes. The names are shared with NVCA
+// (internal/miniservice/utils_metering_leader.go).
 const (
-	HAReplicaEnv             = "NVCF_UTILS_HA_REPLICA"
-	MeteringLeaderAnnotation = "nvca.nvcf.nvidia.io/metering-leader"
+	HAReplicaEnv = "NVCF_UTILS_HA_REPLICA"
+	// MeteringGrantAnnotation is "from=<RFC3339Nano>;to=<RFC3339Nano>": the interval this pod may meter.
+	MeteringGrantAnnotation = "nvca.nvcf.nvidia.io/metering-grant"
 	// PodInfoAnnotationsFile is the downward API file with this pod's annotations.
 	PodInfoAnnotationsFile = "/var/run/nvcf/pod-info/annotations"
 	// LeaderPollInterval is how often a replica reads the file. It is a local read, so it can be frequent.
 	LeaderPollInterval = time.Second
-	// finalCheckTimeout bounds the last read of the mark when the process stops.
+	// LeaderEventInterval is the shortest interval a leader sends, except the one that ends at the grant's end and the
+	// last one before the process stops.
+	LeaderEventInterval = 10 * time.Second
+	// finalCheckTimeout bounds how long Close waits for the last event.
 	finalCheckTimeout = 2 * time.Second
+	// meteringStartedMarker, in the pod's shared state directory, records that a process of this pod may have sent
+	// infrastructure metering events.
+	meteringStartedMarker = ".nvcf-metering-started"
 )
 
-// ReplicaProcess says which process of an HA replica meters: worker-init (the init container) or utils.
-type ReplicaProcess int
-
-const (
-	// UtilsProcess is the utils container. It is the leader only while the mark names its own container start.
-	UtilsProcess ReplicaProcess = iota
-	// InitProcess is worker-init. It is the leader while the pod is marked and the utils container has not started.
-	InitProcess
-)
-
-// LeaderState is what a replica learned from its mark.
-type LeaderState struct {
-	// Leader is true while this process is the metering leader.
-	Leader bool
-	// Since is where the leader's metered interval starts (the pod's creation for an instance's first leader,
-	// otherwise the designation time).
-	Since time.Time
-	// Until, when set, is when NVCA ended this replica's lead.
-	Until time.Time
+// Grant is the metering interval NVCA granted this pod.
+type Grant struct {
+	From, To time.Time
 }
 
-// LeaderCheck reads this replica's metering leader state.
-type LeaderCheck func(ctx context.Context) (LeaderState, error)
-
-// leaderMark is a parsed metering leader mark value. The format is shared with NVCA
-// (internal/miniservice/utils_metering_leader.go): "utils=<start>;since=<RFC3339Nano>" for the leader, where start is the
-// RFC3339 start time of the utils container it was given to, or "init" before that container runs, and
-// "until=<RFC3339Nano>" for a former leader. Any other value, including the earlier "true" and the restart-count form
-// "utils=<n>", means not the leader.
-type leaderMark struct {
-	leader bool
-	// utilsStarted is the marked utils container's start; zero means "init".
-	utilsStarted time.Time
-	since, until time.Time
+// ParseGrant parses a MeteringGrantAnnotation value. ok is false for an empty or malformed value.
+func ParseGrant(v string) (g Grant, ok bool) {
+	from, to, found := strings.Cut(v, ";")
+	if !found {
+		return Grant{}, false
+	}
+	from, okFrom := strings.CutPrefix(from, "from=")
+	to, okTo := strings.CutPrefix(to, "to=")
+	if !okFrom || !okTo {
+		return Grant{}, false
+	}
+	var errFrom, errTo error
+	g.From, errFrom = time.Parse(time.RFC3339Nano, from)
+	g.To, errTo = time.Parse(time.RFC3339Nano, to)
+	if errFrom != nil || errTo != nil || !g.To.After(g.From) {
+		return Grant{}, false
+	}
+	return g, true
 }
 
-func parseLeaderMark(v string) (leaderMark, bool) {
-	fields := map[string]string{}
-	for _, part := range strings.Split(v, ";") {
-		k, val, found := strings.Cut(strings.TrimSpace(part), "=")
-		if !found {
-			return leaderMark{}, false
-		}
-		fields[k] = val
-	}
-	if u, has := fields["until"]; has && len(fields) == 1 {
-		t, err := time.Parse(time.RFC3339Nano, u)
-		return leaderMark{until: t}, err == nil
-	}
-	since, err := time.Parse(time.RFC3339Nano, fields["since"])
-	if len(fields) != 2 || err != nil {
-		return leaderMark{}, false
-	}
-	m := leaderMark{leader: true, since: since}
-	if u := fields["utils"]; u != "init" {
-		started, err := time.Parse(time.RFC3339, u)
+// GrantReader returns this pod's MeteringGrantAnnotation value, "" when it has none.
+type GrantReader func() (string, error)
+
+// FileGrantReader reads the grant from the downward API annotations file at path.
+func FileGrantReader(path string) GrantReader {
+	return func() (string, error) {
+		v, err := ReadAnnotation(path, MeteringGrantAnnotation)
 		if err != nil {
-			return leaderMark{}, false
+			return "", fmt.Errorf("read the metering grant: %w", err)
 		}
-		m.utilsStarted = started
+		return v, nil
 	}
-	return m, true
-}
-
-// startMatchTolerance is how far this process's start may be from the container start in the mark: the mark keeps
-// whole seconds, the process starts just after its container, and the start read from /proc is accurate to about a
-// second. A container restarted within a few seconds of the marked start is taken as the marked one. Its predecessor's
-// time is still not billed twice: NVCA re-marks on the container start it observes, and utils starts its interval no
-// earlier than its own process start.
-const startMatchTolerance = 3 * time.Second
-
-// leaderStateOf decides the state of process from the mark value. worker-init runs only before the utils container,
-// so it leads only while the pod carries an init mark. A mark that names a utils container start was written for a
-// utils process that ran before; worker-init running again (a pod sandbox restart) must not take over its since and
-// count that process's time again. NVCA gives it an init mark of its own. utils leads only while the mark names its own
-// container start (procStart, zero when unknown, which never matches): a restarted utils process waits until NVCA
-// marks it again.
-func leaderStateOf(mark string, process ReplicaProcess, procStart time.Time) LeaderState {
-	m, ok := parseLeaderMark(mark)
-	if !ok {
-		return LeaderState{}
-	}
-	if !m.leader {
-		return LeaderState{Until: m.until}
-	}
-	if process == InitProcess {
-		return LeaderState{Leader: m.utilsStarted.IsZero(), Since: m.since}
-	}
-	if m.utilsStarted.IsZero() || procStart.IsZero() {
-		return LeaderState{}
-	}
-	d := procStart.Sub(m.utilsStarted)
-	return LeaderState{Leader: d > -startMatchTolerance && d < startMatchTolerance, Since: m.since}
 }
 
 // ReadAnnotation returns the value of key from a downward API annotations file, "" when it is not set. The kubelet
@@ -163,94 +117,64 @@ func ReadAnnotation(path, key string) (string, error) {
 	return "", nil
 }
 
-// readProcessStart is processStartTime, replaced in tests.
-var readProcessStart = processStartTime
-
-// processStartTime returns when this process started, from /proc (start ticks after boot plus the boot time), or the
-// zero time when it cannot be read.
-func processStartTime() time.Time {
-	stat, err := os.ReadFile("/proc/self/stat")
-	if err != nil {
-		return time.Time{}
-	}
-	// The command name in field 2 can hold spaces; the fields after it follow the closing parenthesis.
-	i := strings.LastIndexByte(string(stat), ')')
-	if i < 0 {
-		return time.Time{}
-	}
-	fields := strings.Fields(string(stat)[i+1:])
-	if len(fields) < 20 {
-		return time.Time{}
-	}
-	ticks, err := strconv.ParseInt(fields[19], 10, 64) // field 22 of the whole line: starttime
-	if err != nil {
-		return time.Time{}
-	}
-	procStat, err := os.ReadFile("/proc/stat")
-	if err != nil {
-		return time.Time{}
-	}
-	for _, line := range strings.Split(string(procStat), "\n") {
-		if v, found := strings.CutPrefix(line, "btime "); found {
-			boot, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
-			if err != nil {
-				return time.Time{}
-			}
-			const clockTicksPerSecond = 100 // /proc reports USER_HZ, fixed at 100 on amd64 and arm64
-			return processStartFromTicks(boot, ticks, clockTicksPerSecond)
-		}
-	}
-	return time.Time{}
-}
-
-// processStartFromTicks converts a start time in clock ticks after boot to a time. Whole seconds and the remaining
-// ticks are converted separately, so a long uptime cannot overflow the intermediate duration.
-func processStartFromTicks(bootUnix, ticks, ticksPerSecond int64) time.Time {
-	secs, rest := ticks/ticksPerSecond, ticks%ticksPerSecond
-	return time.Unix(bootUnix+secs, rest*int64(time.Second)/ticksPerSecond).UTC()
-}
-
 // HAReplicaFromEnv reports whether this process runs in an HA utils replica.
 func HAReplicaFromEnv() bool {
 	return os.Getenv(HAReplicaEnv) == "true"
 }
 
-// NewInfraMeteringForReplica is NewInfraMeteringForProcess for the utils container.
+// NewInfraMeteringForReplica returns today's infrastructure metering when the process is not an HA replica, and
+// leader-only metering from the process's own start when it is. worker-init and utils use it alike.
 func NewInfraMeteringForReplica(ctx context.Context, workload Workload, config *Config, status InfraStatus) *InfraMetering {
-	return NewInfraMeteringForProcess(ctx, workload, config, status, UtilsProcess)
-}
-
-// NewInfraMeteringForProcess returns today's infrastructure metering when the process is not an HA replica, and
-// leader-only metering when it is. A replica that cannot read its mark never meters: with two replicas, metering
-// without knowing who leads would count the instance's time twice.
-func NewInfraMeteringForProcess(ctx context.Context, workload Workload, config *Config, status InfraStatus,
-	process ReplicaProcess) *InfraMetering {
 	if !HAReplicaFromEnv() {
 		return NewInfraMetering(ctx, workload, config, status)
 	}
-	log := zap.L().With(zap.String("function_id", config.FunctionId), zap.String("nca_id", config.NcaId))
-	return NewLeaderInfraMetering(ctx, workload, config, status, process,
-		FileLeaderCheck(PodInfoAnnotationsFile, process, log), LeaderPollInterval)
+	return NewLeaderInfraMetering(ctx, workload, config, status, ownStart(config, time.Now().UTC()),
+		FileGrantReader(PodInfoAnnotationsFile), LeaderPollInterval)
 }
 
-// NewLeaderInfraMetering sends infrastructure metering events only while check reports this process as the leader.
-// The state starts unknown, which counts as not leader; a failed check keeps the last known state.
-//
-// Interval rules, so the instance's time is counted once:
-//   - On becoming leader the interval starts at the mark's since. worker-init uses it as is, so the first leader meters
-//     the instance's startup from pod creation. utils starts at the later of since and its own start, so it never
-//     re-bills what worker-init (or an earlier utils process) metered. A process that leads again never starts
-//     before the end of the last event it sent.
-//   - On losing the lead it sends one final event that ends at the mark's until (when NVCA set one in the interval),
-//     otherwise now. It then sends nothing until it is designated again.
-func NewLeaderInfraMetering(ctx context.Context, workload Workload, config *Config, status InfraStatus,
-	process ReplicaProcess, check LeaderCheck, pollEvery time.Duration) *InfraMetering {
-	ctx, cancel := context.WithCancel(ctx)
-	now := time.Now().UTC()
+// ownStart is the cursor a process starts with: its start time, and not later than now. Processes of one pod run one
+// after another, so a process that starts there never meters what an earlier process of the pod may have metered.
+func ownStart(config *Config, now time.Time) time.Time {
 	started := config.StartupTime.UTC()
 	if started.IsZero() || started.After(now) {
 		started = now
 	}
+	return started
+}
+
+// markerCreator returns a function that creates the metering marker in dir exclusively, nil when dir is empty.
+func markerCreator(dir string) func() error {
+	if dir == "" {
+		return nil
+	}
+	path := filepath.Join(dir, meteringStartedMarker)
+	return func() error {
+		f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		if err != nil {
+			return err
+		}
+		_ = f.Close() // the exclusive create succeeded, so the marker exists
+		return nil
+	}
+}
+
+// NewLeaderInfraMetering sends infrastructure metering events only inside the grants read, and only after the
+// process's cursor, which starts at start, the process's own start. At the first poll with a grant, before any event,
+// the process decides once whether it may meter from the grant's start instead (see leaderGate.decide). Each poll
+// sends [max(cursor, from), min(now, to)] when it is not empty and either at least LeaderEventInterval long or ends
+// at to, then moves the cursor to its end. A newer grant waits until the current one is sent up to its to. When the
+// process stops it sends what is left up to min(now, to). A renewal that arrives late is caught up from the cursor;
+// nothing past a to that was read is ever sent.
+func NewLeaderInfraMetering(ctx context.Context, workload Workload, config *Config, status InfraStatus,
+	start time.Time, read GrantReader, pollEvery time.Duration) *InfraMetering {
+	return newLeaderInfraMetering(ctx, workload, config, status, start, read, pollEvery,
+		func() time.Time { return time.Now().UTC() })
+}
+
+// newLeaderInfraMetering is NewLeaderInfraMetering on the clock now.
+func newLeaderInfraMetering(ctx context.Context, workload Workload, config *Config, status InfraStatus,
+	start time.Time, read GrantReader, pollEvery time.Duration, now func() time.Time) *InfraMetering {
+	ctx, cancel := context.WithCancel(ctx)
 	im := &InfraMetering{
 		status:       status,
 		workloadType: workload,
@@ -258,153 +182,166 @@ func NewLeaderInfraMetering(ctx context.Context, workload Workload, config *Conf
 		ctx:          ctx,
 		cancel:       cancel,
 		lock:         &sync.RWMutex{},
-		ticker:       time.NewTicker(config.InfraHeartbeatInterval),
-		lastEvent:    now,
+		lastEvent:    start,
 	}
-	g := &leaderGate{im: im, check: check, process: process, started: started, now: func() time.Time { return time.Now().UTC() },
-		done: make(chan struct{})}
+	g := &leaderGate{read: read, now: now, cursor: start, createMarker: markerCreator(config.StateDir),
+		done: make(chan struct{}), log: zap.L().With(zap.String("function_id", config.FunctionId),
+			zap.String("nca_id", config.NcaId))}
+	g.emit = func(start, end time.Time) error {
+		im.lastEvent = start
+		return im.logEventUntil(end)
+	}
 	im.stopped = g.done
-	g.poll(ctx) // know the state before the first heartbeat
-	go g.run(pollEvery)
+	g.poll(false) // know the grant before the first interval
+	go g.run(im.ctx, pollEvery)
 	return im
 }
 
 type leaderGate struct {
-	im      *InfraMetering
-	check   LeaderCheck
-	process ReplicaProcess
-	started time.Time
-	now     func() time.Time
-	leader  bool
-	// led is set once this process has led; from then on lastEvent holds the end of the last event it sent.
-	led bool
-	// since is the designation this process leads under.
-	since   time.Time
-	failing bool
-	done    chan struct{}
+	read GrantReader
+	now  func() time.Time
+	// emit sends the event for [start, end].
+	emit func(start, end time.Time) error
+	// createMarker creates the pod's metering marker exclusively. It is nil when the pod has no state directory.
+	createMarker func() error
+	log          *zap.Logger
+	// cursor is the end of what this process has sent; zero means from the grant's start.
+	cursor time.Time
+	// grant is the grant being metered. pending is a newer grant, metered once the cursor reached grant.To.
+	grant, pending Grant
+	// decided is set once the process knows where its cursor starts. It sends nothing before.
+	decided bool
+	// failing and markerFailing keep a failing read and a failing marker logged once.
+	failing, markerFailing bool
+	done                   chan struct{}
 }
 
-// log returns the logger for leader-state changes, with the function and account the replica meters for.
-func (g *leaderGate) log() *zap.Logger {
-	if g.im == nil || g.im.config == nil {
-		return zap.L()
+// nextInterval returns the interval to send at now under grant g from cursor c: [max(c, from), min(now, to)], when it
+// is not empty and flush is set, it ends at to, or it is at least LeaderEventInterval long.
+func nextInterval(c time.Time, g Grant, now time.Time, flush bool) (start, end time.Time, ok bool) {
+	if g.To.IsZero() {
+		return time.Time{}, time.Time{}, false
 	}
-	return zap.L().With(zap.String("function_id", g.im.config.FunctionId), zap.String("nca_id", g.im.config.NcaId))
+	start, end = c, now
+	if g.From.After(start) {
+		start = g.From
+	}
+	if g.To.Before(end) {
+		end = g.To
+	}
+	if !end.After(start) {
+		return time.Time{}, time.Time{}, false
+	}
+	return start, end, flush || end.Equal(g.To) || end.Sub(start) >= LeaderEventInterval
 }
 
-func (g *leaderGate) poll(ctx context.Context) {
-	st, err := g.check(ctx)
+// poll reads the grant and sends what is due. flush sends what is left (the process stops): the rest of the current
+// grant up to min(now, to) and, once that finishes it, of the pending grant.
+func (g *leaderGate) poll(flush bool) {
+	g.refresh()
+	if !g.decide() {
+		return
+	}
+	now := g.now() // one now per poll, so the loop ends: each event ends at now or at a to
+	for {
+		g.advance()
+		start, end, ok := nextInterval(g.cursor, g.grant, now, flush)
+		if !ok {
+			return
+		}
+		if err := g.emit(start, end); err != nil {
+			if !errors.Is(err, errEncodeEvent) { // an encoding failure is already logged by logEventUntil
+				g.log.Error("Cannot send the infrastructure metering event", zap.Error(err))
+			}
+			return
+		}
+		g.cursor = end
+	}
+}
+
+// decide takes, at the first poll with a grant, the decision where the process's cursor starts. Only the process that
+// creates the marker meters from the grant's start. No process sends before its decision, so no process of the pod
+// has sent an event yet, and the pod's startup is metered once. A marker that exists keeps the process's own start, as
+// does a pod without a state directory. Any other failure to create the marker leaves the decision open: the process
+// sends nothing and tries again at the next poll. decide reports whether the decision is taken.
+func (g *leaderGate) decide() bool {
+	if g.decided {
+		return true
+	}
+	if g.grant.To.IsZero() {
+		return false
+	}
+	if g.createMarker != nil {
+		switch err := g.createMarker(); {
+		case err == nil:
+			g.cursor = time.Time{}
+			g.log.Info("No process of this pod has sent metering events yet, metering from the grant's start",
+				zap.Time("from", g.grant.From))
+		case errors.Is(err, os.ErrExist):
+			g.log.Info("A process of this pod may have sent metering events, metering from this process's start",
+				zap.Time("start", g.cursor))
+		default:
+			if !g.markerFailing {
+				g.log.Warn("Cannot create the metering marker, sending no metering event until it is created",
+					zap.Error(err))
+			}
+			g.markerFailing = true
+			return false
+		}
+	}
+	g.decided = true
+	return true
+}
+
+// refresh reads the grant. A grant with the current one's from replaces it: a renewal, or a late write with a smaller
+// to. A grant with a later from is newer, as NVCA starts a new grant at or after every earlier to. It waits as pending
+// until the current one is sent up to its to, so the current one's rest is not lost. Only the newest pending grant is
+// kept, and an older grant delivered late is ignored. A failed read, a missing or a malformed value keeps the grants
+// read: every grant this pod got was recorded for it, and the cursor keeps anything from being sent twice.
+func (g *leaderGate) refresh() {
+	v, err := g.read()
 	if err != nil {
 		if !g.failing {
-			g.log().Warn("Cannot read the metering leader mark, keeping the last known state",
-				zap.Bool("leader", g.leader), zap.Error(err))
+			g.log.Warn("Cannot read the metering grant, keeping the last one read", zap.Error(err))
 		}
 		g.failing = true
 		return
 	}
 	g.failing = false
-	now := g.now()
+	gr, ok := ParseGrant(v)
 	switch {
-	case st.Leader && !g.leader && st.Since.After(now):
-		// NVCA starts the interval a little in the future after a previous leader vanished; take the lead once it has
-		// passed (the interval still starts at since).
-	case st.Leader && !g.leader:
-		start := st.Since
-		if start.IsZero() {
-			start = now // no since: count from now, never backdate
-		} else if g.process == UtilsProcess && g.started.After(start) {
-			start = g.started
-		}
-		// lastEvent is the end of the last event this process sent once it has led: a grant it held before and gets
-		// again must not bill that time twice. Only the first grant may start before it, at the mark's since.
-		if g.led && g.im.lastEvent.After(start) {
-			start = g.im.lastEvent
-		}
-		g.im.lastEvent = start
-		g.leader, g.led, g.since = true, true, st.Since
-		g.log().Info("This utils replica is the metering leader, sending infrastructure metering events",
-			zap.Time("since", start))
-	case st.Leader && g.leader && !st.Since.Equal(g.since) && !st.Since.After(now):
-		// A new designation while this process still leads: it missed the until= of a handoff and was designated again.
-		// The new interval starts at the new since. Time up to lastEvent was already sent and is not sent again; the gap
-		// before since was led by another replica and is skipped.
-		if st.Since.After(g.im.lastEvent) {
-			g.im.lastEvent = st.Since
-		}
-		g.since = st.Since
-		g.log().Info("This utils replica was designated the metering leader again", zap.Time("since", st.Since))
-	case st.Leader && g.leader && !st.Since.Equal(g.since):
-		// A new designation from a later time while this process still leads: it missed the until= of a handoff, and
-		// another replica leads until since. Its own interval ended at an unknown time; stop without sending (a short
-		// gap is accepted, counting time twice is not). The case above takes the lead again once since has passed.
-		g.leader = false
-		g.log().Info("This utils replica was designated the metering leader again from a later time, waiting for it",
-			zap.Time("since", st.Since))
-	case !st.Leader && g.leader:
-		end := now
-		if !st.Until.IsZero() && st.Until.Before(end) {
-			end = st.Until
-		}
-		if end.After(g.im.lastEvent) {
-			g.send(end) // close the interval this replica led
-		}
-		g.leader = false
-		g.log().Info("This utils replica is no longer the metering leader, stopped sending infrastructure metering events",
-			zap.Time("until", end))
+	case !ok:
+	case g.grant.To.IsZero():
+		g.grant = gr
+		g.log.Info("This utils replica has a metering grant", zap.Time("from", gr.From), zap.Time("to", gr.To))
+	case gr.From.Equal(g.grant.From):
+		g.grant = gr
+	case gr.From.After(g.grant.From) && (g.pending.To.IsZero() || !gr.From.Before(g.pending.From)):
+		g.pending = gr
 	}
 }
 
-// send logs the metering event for the interval up to until. An encoding failure is already logged by logEventUntil.
-func (g *leaderGate) send(until time.Time) {
-	if err := g.im.logEventUntil(until); err != nil && !errors.Is(err, errEncodeEvent) {
-		g.log().Error("Cannot send the infrastructure metering event", zap.Error(err))
+// advance makes the pending grant the current one once the cursor has reached the current one's to.
+func (g *leaderGate) advance() {
+	if g.pending.To.IsZero() || g.cursor.Before(g.grant.To) {
+		return
 	}
+	g.grant, g.pending = g.pending, Grant{}
+	g.log.Info("This utils replica has a metering grant", zap.Time("from", g.grant.From), zap.Time("to", g.grant.To))
 }
 
-func (g *leaderGate) run(pollEvery time.Duration) {
+func (g *leaderGate) run(ctx context.Context, pollEvery time.Duration) {
 	defer close(g.done)
 	poller := time.NewTicker(pollEvery)
 	defer poller.Stop()
 	for {
 		select {
-		case <-g.im.ctx.Done():
-			g.im.ticker.Stop()
-			// Read the mark once more, best effort: a short-lived process (worker-init) can exit just after NVCA marked
-			// it, and its interval since the mark's since would otherwise go unmetered. The file may not show the mark
-			// yet, since the kubelet refreshes it only on its periodic sync.
-			final, cancel := context.WithTimeout(context.Background(), finalCheckTimeout)
-			g.poll(final)
-			cancel()
-			if g.leader {
-				g.send(time.Now().UTC())
-			}
+		case <-ctx.Done():
+			// Read the grant once more: a short-lived process (worker-init) can exit just after its grant arrived.
+			g.poll(true)
 			return
 		case <-poller.C:
-			g.poll(g.im.ctx)
-		case <-g.im.ticker.C:
-			if g.leader {
-				g.send(time.Now().UTC())
-			}
+			g.poll(false)
 		}
-	}
-}
-
-// FileLeaderCheck reads the mark from the downward API annotations file at path and reports the metering leader state
-// of process. It uses only a local file: the replica needs no Kubernetes API access.
-func FileLeaderCheck(path string, process ReplicaProcess, log *zap.Logger) LeaderCheck {
-	var procStart time.Time
-	if process == UtilsProcess {
-		procStart = readProcessStart()
-		if procStart.IsZero() {
-			log.Error("Cannot read this process's start time: this HA utils replica will not send infrastructure " +
-				"metering events")
-		}
-	}
-	return func(context.Context) (LeaderState, error) {
-		mark, err := ReadAnnotation(path, MeteringLeaderAnnotation)
-		if err != nil {
-			return LeaderState{}, fmt.Errorf("read the metering leader mark: %w", err)
-		}
-		return leaderStateOf(mark, process, procStart), nil
 	}
 }

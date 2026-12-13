@@ -98,6 +98,7 @@ func recordUtilsHA(ms *v1alpha1.MiniService, rec utilsHARecord) bool {
 	if err != nil {
 		return false
 	}
+	clearUtilsFormPending(ms)
 	return meta.SetStatusCondition(&ms.Status.Conditions, metav1.Condition{
 		Type: ConditionUtilsHA, Status: metav1.ConditionTrue, Reason: "UtilsDeploymentCreated",
 		Message: string(msg), ObservedGeneration: ms.Generation,
@@ -114,6 +115,7 @@ func recordBareUtilsPod(ms *v1alpha1.MiniService) bool {
 	if c := meta.FindStatusCondition(ms.Status.Conditions, ConditionUtilsHA); c != nil && c.Status == metav1.ConditionTrue {
 		return false
 	}
+	clearUtilsFormPending(ms)
 	return meta.SetStatusCondition(&ms.Status.Conditions, metav1.Condition{
 		Type: ConditionUtilsHA, Status: metav1.ConditionFalse, Reason: bareUtilsPodReason,
 		Message: "the instance uses the bare utils pod", ObservedGeneration: ms.Generation,
@@ -154,18 +156,58 @@ func (r *Reconciler) bareUtilsPodMissing(ctx context.Context, ms *v1alpha1.MiniS
 	return false
 }
 
+// utilsFormPendingReason is the UtilsHA condition reason, with status Unknown, that marks an instance whose first
+// install pass ran on a build that records the utils form. Until the form is recorded, the marker tells such an
+// instance from one whose install started on an older build, which recorded no form.
+const utilsFormPendingReason = "UtilsFormPending"
+
+// markUtilsFormPending sets the pending marker on an instance's first install pass (observedGeneration 0), unless a
+// form is already recorded. recordUtilsHA and recordBareUtilsPod replace it. A task always gets the bare pod and is not
+// marked.
+func markUtilsFormPending(ms *v1alpha1.MiniService) {
+	if ms.Status.ObservedGeneration != 0 || isTaskObject(ms) ||
+		meta.FindStatusCondition(ms.Status.Conditions, ConditionUtilsHA) != nil {
+		return
+	}
+	meta.SetStatusCondition(&ms.Status.Conditions, metav1.Condition{
+		Type: ConditionUtilsHA, Status: metav1.ConditionUnknown, Reason: utilsFormPendingReason,
+		Message: "the utils form is not decided yet", ObservedGeneration: ms.Generation,
+	})
+}
+
+// clearUtilsFormPending removes the pending marker before a form is recorded, so the record takes the place in the
+// condition list it had before the marker existed.
+func clearUtilsFormPending(ms *v1alpha1.MiniService) {
+	if c := meta.FindStatusCondition(ms.Status.Conditions, ConditionUtilsHA); c != nil &&
+		c.Reason == utilsFormPendingReason {
+		meta.RemoveStatusCondition(&ms.Status.Conditions, ConditionUtilsHA)
+	}
+}
+
+// installStartedByOlderBuild reports whether an install pass of ms runs after an earlier pass of a build that recorded
+// no utils form: the instance has been reconciled (observedGeneration set) and has no UtilsHA condition, not even the
+// pending marker. Such an instance was created with the bare utils pod.
+func installStartedByOlderBuild(ms *v1alpha1.MiniService) bool {
+	return ms.Status.ObservedGeneration != 0 && meta.FindStatusCondition(ms.Status.Conditions, ConditionUtilsHA) == nil
+}
+
 // recordedBareUtilsPod reports whether the instance was recorded as created with the bare utils pod.
 func recordedBareUtilsPod(ms *v1alpha1.MiniService) bool {
 	c := meta.FindStatusCondition(ms.Status.Conditions, ConditionUtilsHA)
 	return c != nil && c.Status == metav1.ConditionFalse && c.Reason == bareUtilsPodReason
 }
 
-// newUtilsHARecord builds the record from the Deployment NVCA created.
+// newUtilsHARecord builds the record from the Deployment NVCA created. The record describes that Deployment, so its
+// replica count wins over the planned one: an existing or replacement Deployment can run a count other than this pass
+// planned. A count below 2 is not an HA record, so then the planned count is kept.
 func newUtilsHARecord(replicas int32, dep *appsv1.Deployment) utilsHARecord {
 	rec := utilsHARecord{Replicas: replicas}
 	if dep != nil {
 		rec.DeploymentUID = dep.UID
 		rec.TerminationGracePeriodSeconds = dep.Spec.Template.Spec.TerminationGracePeriodSeconds
+		if n := dep.Spec.Replicas; n != nil && *n > 1 {
+			rec.Replicas = *n
+		}
 	}
 	return rec
 }

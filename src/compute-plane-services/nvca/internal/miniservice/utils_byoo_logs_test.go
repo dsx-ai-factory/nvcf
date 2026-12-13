@@ -33,7 +33,7 @@ import (
 )
 
 func readerPod(name string, age time.Duration, node, mark string) *corev1.Pod {
-	p := leaderTestPod(name, age, true, false)
+	p := leaderTestPod(name, age, true)
 	p.Spec.NodeName = node
 	running := corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}
 	p.Status.ContainerStatuses = append(p.Status.ContainerStatuses,

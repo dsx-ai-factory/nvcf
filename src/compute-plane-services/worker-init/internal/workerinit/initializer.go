@@ -163,6 +163,8 @@ func NewInitializer(config configs.InitConfig) (Initializer, error) {
 		FunctionId:             config.FunctionId,
 		FunctionVersionId:      config.FunctionVersionId,
 		FunctionTags:           config.FunctionTags,
+		// Shared with utils and kept across restarts: the metering marker of an HA replica.
+		StateDir: config.SharedConfigDir,
 	}
 	base := baseInitializer{
 		config:        config,

@@ -21,14 +21,17 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/util/workqueue"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
@@ -72,8 +75,10 @@ func workerReady(pod *corev1.Pod) (ready, present bool) {
 //
 //   - At least one serving replica: the instance is healthy, whatever the others do. A failing replacement next to a
 //     serving replica is reported in the message, not as an instance failure.
-//   - No serving replica and every replica terminally bad: terminal. This feeds the existing failing-objects backoff and
-//     failure path, so the grace period is the existing FailingObjectsBackoffTimeout.
+//   - No serving replica, every replica terminally bad, and at least Desired live replicas: terminal. This feeds the
+//     existing failing-objects backoff and failure path, so the grace period is the existing
+//     FailingObjectsBackoffTimeout. With fewer live replicas than Desired a replacement may still come up, possibly not
+//     in the cache yet, so the set waits, bounded by MaxRunningTimeout.
 //   - Otherwise the instance is still starting, or has lost its serving replicas and a replacement is coming.
 //
 // statuses is aligned with pods.
@@ -128,7 +133,7 @@ func summarizeUtilsReplicasFor(desired int32, pods []*corev1.Pod, statuses []Obj
 			combined.Reason += fmt.Sprintf(", %d terminating", s.Terminating)
 		}
 		// A replica that is not terminal but not serving yet is not pending the instance: it already serves.
-	case s.Total-s.Terminating > 0 && s.Failed == s.Total-s.Terminating:
+	case s.Total-s.Terminating > 0 && s.Failed == s.Total-s.Terminating && s.Total-s.Terminating >= desired:
 		combined.TerminalBad = true
 		combined.Status = statusFailed
 		combined.Reason = fmt.Sprintf("all %d utils replicas failed", s.Failed)
@@ -192,6 +197,49 @@ type haUtilsView struct {
 	missing bool
 }
 
+// leaseRenewalWait is the wait from now until a renewal pass is due by, at least podSchedulingRequeueSlack, or 0 when
+// nothing needs a renewal.
+func leaseRenewalWait(by, now time.Time) time.Duration {
+	if by.IsZero() {
+		return 0
+	}
+	return max(by.Sub(now), podSchedulingRequeueSlack)
+}
+
+// leaseRenewalQueue queues the renewal pass of an HA instance's metering grant into the controller's work queue,
+// whatever the result of the pass that saw the grant. A pass that returns an error is retried with an exponential
+// backoff that soon grows past the grant, and controller-runtime ignores its RequeueAfter. The queue keeps one entry
+// per instance at the earliest time asked for, so repeated passes do not pile up, and a pass for a deleted instance
+// finds nothing to do.
+type leaseRenewalQueue struct {
+	mu    sync.Mutex
+	queue workqueue.TypedRateLimitingInterface[reconcile.Request]
+}
+
+// start is the controller source: it keeps the controller's work queue.
+func (q *leaseRenewalQueue) start(_ context.Context,
+	queue workqueue.TypedRateLimitingInterface[reconcile.Request]) error {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.queue = queue
+	return nil
+}
+
+// renewBy queues a pass of ms due by the deadline by. A zero deadline, or a queue that is not started, queues nothing.
+func (q *leaseRenewalQueue) renewBy(ms *v1alpha1.MiniService, by, now time.Time) {
+	if q == nil || by.IsZero() {
+		return
+	}
+	q.mu.Lock()
+	queue := q.queue
+	q.mu.Unlock()
+	if queue == nil {
+		return
+	}
+	queue.AddAfter(reconcile.Request{NamespacedName: types.NamespacedName{Namespace: ms.Namespace, Name: ms.Name}},
+		leaseRenewalWait(by, now))
+}
+
 // haUtilsView returns the replica view when the instance is an HA instance, and nil when it is not. When only the
 // metering leader or concurrency share write fails, it returns the view with the error, so the caller can still publish
 // the observed health before it reports the error. A recorded HA instance
@@ -202,6 +250,7 @@ type haUtilsView struct {
 // Replicas are found through the ownership chain by UID, never by label alone.
 func (r *Reconciler) haUtilsView(ctx context.Context, ms *v1alpha1.MiniService, icmsReq *nvcav2beta1.ICMSRequest,
 	tryDeployment bool) (*haUtilsView, error) {
+	r.queueMeteringRenewal(ms)
 	desired := recordedUtilsHAReplicas(ms)
 	if desired == 0 && !tryDeployment {
 		return nil, nil
@@ -217,8 +266,7 @@ func (r *Reconciler) haUtilsView(ctx context.Context, ms *v1alpha1.MiniService, 
 			logf.FromContext(ctx).V(1).Info("Utils Deployment of an HA instance not found", "desired", desired)
 			summary := utilsReplicasSummary{Desired: desired}
 			setUtilsReplicasDegraded(ms, summary, "utils Deployment not found")
-			// A saved Running phase shows the instance served, also before an NVCA restart.
-			r.recordUtilsReplicaHealth(ctx, ms, summary, ms.Status.Phase == v1alpha1.MiniServiceRunning)
+			r.recordUtilsReplicaHealth(ctx, ms, summary, utilsReplicasServedBefore(ms))
 			return &haUtilsView{summary: summary, missing: true}, nil
 		}
 		return nil, nil
@@ -226,6 +274,12 @@ func (r *Reconciler) haUtilsView(ctx context.Context, ms *v1alpha1.MiniService, 
 	pods, err := listReplicaPodsOf(ctx, r.Client, ms, dep)
 	if err != nil {
 		return nil, err
+	}
+	byWorkerReadiness := ms.Spec.WorkloadConfig.IsFeatureFlagEnabled(featureflag.StatusByWorkerReadiness)
+	if byWorkerReadiness {
+		if pods, err = r.withoutUnreachableSidecarException(ctx, pods); err != nil {
+			return nil, err
+		}
 	}
 	if desired == 0 && dep.Spec.Replicas != nil {
 		desired = *dep.Spec.Replicas
@@ -238,7 +292,6 @@ func (r *Reconciler) haUtilsView(ctx context.Context, ms *v1alpha1.MiniService, 
 		}
 		statuses = append(statuses, st)
 	}
-	byWorkerReadiness := ms.Spec.WorkloadConfig.IsFeatureFlagEnabled(featureflag.StatusByWorkerReadiness)
 	summary := summarizeUtilsReplicasFor(desired, pods, statuses, byWorkerReadiness)
 	if summary.Serving < desired {
 		// Capacity is reduced while a replica is lost or replaced. The serving count is the evidence that a replica on an
@@ -250,10 +303,13 @@ func (r *Reconciler) haUtilsView(ctx context.Context, ms *v1alpha1.MiniService, 
 	// is saved even when this returns an error.
 	setUtilsReplicasDegraded(ms, summary, "")
 	r.recordUtilsReplicaHealth(ctx, ms, summary, servedBeforeNVCAStart(ms, dep))
+	if summary.Serving > 0 || ms.Status.Phase == v1alpha1.MiniServiceRunning {
+		setUtilsReplicasServed(ms)
+	}
 	view := &haUtilsView{pods: pods, summary: summary}
 	// The share write does not depend on the leader write, so a failed leader write does not hold back a replacement's
 	// share, as on the install path.
-	leaderErr := r.ensureMeteringLeader(ctx, dep, pods, statuses, byWorkerReadiness)
+	leaderErr := r.ensureMeteringLeader(ctx, ms, pods, statuses, byWorkerReadiness)
 	shareErr := r.ensureUtilsConcurrencyShares(ctx, dep, pods)
 	logReaderErr := r.ensureLogReaders(ctx, dep, pods)
 	return view, utilsHAWriteError(leaderErr, utilsHAWriteError(shareErr, logReaderErr))
@@ -310,7 +366,8 @@ func podReadyConditionTrue(pod *corev1.Pod) bool {
 // podNotReadyByKubeletContainers reports whether the pod Ready condition is False because the kubelet found a container
 // not ready (reason ContainersNotReady). The node controller marks the pods of an unreachable node not ready without
 // that reason, so such a pod is not taken as reachable. A pod whose sidecar was already not ready when its node became
-// unreachable keeps the reason until the pod is evicted.
+// unreachable keeps the reason until the pod is evicted; haUtilsView checks the node of such a pod
+// (withoutUnreachableSidecarException).
 func podNotReadyByKubeletContainers(pod *corev1.Pod) bool {
 	for _, c := range pod.Status.Conditions {
 		if c.Type == corev1.PodReady {
@@ -318,6 +375,73 @@ func podNotReadyByKubeletContainers(pod *corev1.Pod) bool {
 		}
 	}
 	return false
+}
+
+// nodeUnreachableReason replaces the Ready condition reason of a replica copy whose node is not reachable, so the
+// ContainersNotReady exception of the worker-readiness mode no longer applies to it.
+const nodeUnreachableReason = "NodeUnreachable"
+
+// withoutUnreachableSidecarException returns pods with the replicas that would serve only through the worker-readiness
+// exception (podNotReadyByKubeletContainers) replaced by copies that no longer qualify when their node is not
+// reachable. A pod whose sidecar was already not ready when its node became unreachable keeps the kubelet reason, and
+// its stale worker status still looks ready, so the pod condition alone cannot tell it from a reachable one. Only these
+// candidates cost a Node read; the read bypasses the cache, so no cluster-wide Node informer is started. The pod list
+// is not changed in place: it may be shared with the cache.
+func (r *Reconciler) withoutUnreachableSidecarException(ctx context.Context, pods []*corev1.Pod) ([]*corev1.Pod,
+	error) {
+	out, copied := pods, false
+	reachable := map[string]bool{}
+	for i, p := range pods {
+		if p.DeletionTimestamp != nil || podReadyConditionTrue(p) || !replicaServes(p, true) {
+			continue
+		}
+		ok, seen := reachable[p.Spec.NodeName]
+		if !seen {
+			var err error
+			if ok, err = r.nodeReachable(ctx, p.Spec.NodeName); err != nil {
+				return nil, fmt.Errorf("read node %q of utils replica %s: %w", p.Spec.NodeName, p.Name, err)
+			}
+			reachable[p.Spec.NodeName] = ok
+		}
+		if ok {
+			continue
+		}
+		logf.FromContext(ctx).V(1).Info(
+			"Utils replica with a not-ready sidecar is on an unreachable node, it does not serve",
+			"pod", p.Name, "node", p.Spec.NodeName)
+		if !copied {
+			out, copied = slices.Clone(pods), true
+		}
+		c := p.DeepCopy()
+		for j := range c.Status.Conditions {
+			if c.Status.Conditions[j].Type == corev1.PodReady {
+				c.Status.Conditions[j].Reason = nodeUnreachableReason
+			}
+		}
+		out[i] = c
+	}
+	return out, nil
+}
+
+// nodeReachable reports whether the node named name is reachable: it exists and its Ready condition is True. The node
+// controller sets Ready Unknown when the kubelet stops reporting. A pod without a node is not reachable.
+func (r *Reconciler) nodeReachable(ctx context.Context, name string) (bool, error) {
+	if name == "" {
+		return false, nil
+	}
+	node := &corev1.Node{}
+	if err := r.uncachedReader().Get(ctx, client.ObjectKey{Name: name}, node); err != nil {
+		if apierrors.IsNotFound(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	for _, c := range node.Status.Conditions {
+		if c.Type == corev1.NodeReady {
+			return c.Status == corev1.ConditionTrue, nil
+		}
+	}
+	return false, nil
 }
 
 // ConditionUtilsReplicasDegraded is set on an HA utils instance while fewer replicas serve than desired. The instance
@@ -409,8 +533,8 @@ func nextUtilsReplicaHealth(h utilsReplicaHealth, seen utilsReplicaServing, exis
 
 // recordUtilsReplicaHealth updates the degraded gauge and logs a change of the instance's serving state once:
 // one replica lost at warn, all replicas lost at error, one serving again after all were lost at warn (still degraded),
-// all serving again after a loss at info. existing is true when the instance served before this NVCA process started
-// (servedBeforeNVCAStart).
+// all serving again after a loss at info. existing is true when the saved status shows the instance served before
+// (servedBeforeNVCAStart, utilsReplicasServedBefore).
 func (r *Reconciler) recordUtilsReplicaHealth(ctx context.Context, ms *v1alpha1.MiniService, s utilsReplicasSummary, existing bool) {
 	prev, cur, _ := r.utilsDegraded.observe(client.ObjectKeyFromObject(ms), utilsReplicaServingOf(s), existing,
 		r.Metrics.SetUtilsReplicasDegradedInstances)
@@ -449,14 +573,38 @@ func (r *Reconciler) recordUtilsReplicaHealth(ctx context.Context, ms *v1alpha1.
 	}
 }
 
+// ConditionUtilsReplicasServed records that a utils replica of an HA instance has served: status True, added the first
+// time a replica serves and never removed. A workload update moves a running instance back to Installing and then
+// Installed, so the phase alone loses that evidence; the condition keeps it across updates and NVCA restarts.
+const ConditionUtilsReplicasServed = "UtilsReplicasServed"
+
+// setUtilsReplicasServed adds ConditionUtilsReplicasServed once.
+func setUtilsReplicasServed(ms *v1alpha1.MiniService) {
+	if meta.IsStatusConditionTrue(ms.Status.Conditions, ConditionUtilsReplicasServed) {
+		return
+	}
+	meta.SetStatusCondition(&ms.Status.Conditions, metav1.Condition{Type: ConditionUtilsReplicasServed,
+		Status: metav1.ConditionTrue, Reason: "ReplicaServed", ObservedGeneration: ms.Generation,
+		Message: "a utils replica has served"})
+}
+
 // nvcaProcessStart separates instances that existed before this NVCA process from new ones. A variable for tests.
 var nvcaProcessStart = time.Now()
 
 // servedBeforeNVCAStart reports whether the instance served before this NVCA process started: its utils Deployment is
-// older than the process and its saved phase is Running. A Running instance keeps that phase while it waits for lost
-// replicas, and one that never served has another phase, so an NVCA restart before the first serving stays quiet.
+// older than the process and its saved status shows it served (utilsReplicasServedBefore).
 func servedBeforeNVCAStart(ms *v1alpha1.MiniService, dep *appsv1.Deployment) bool {
-	return dep != nil && dep.CreationTimestamp.Time.Before(nvcaProcessStart) && ms.Status.Phase == v1alpha1.MiniServiceRunning
+	return dep != nil && dep.CreationTimestamp.Time.Before(nvcaProcessStart) && utilsReplicasServedBefore(ms)
+}
+
+// utilsReplicasServedBefore reports whether the instance has served before, from the saved status: the served
+// condition, or a saved Running phase (instances that served before the condition existed). It seeds the replica event
+// state of an instance this NVCA process has not seen yet, so a loss after an NVCA restart is logged, also while a
+// workload update holds the instance in Installing or Installed, and an instance that never served stays quiet while it
+// starts.
+func utilsReplicasServedBefore(ms *v1alpha1.MiniService) bool {
+	return meta.IsStatusConditionTrue(ms.Status.Conditions, ConditionUtilsReplicasServed) ||
+		ms.Status.Phase == v1alpha1.MiniServiceRunning
 }
 
 // utilsReplicaLogFields are the identifiers the replica event logs carry, where the MiniService carries them.

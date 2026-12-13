@@ -113,7 +113,7 @@ func (im *InfraMetering) logEvent() error {
 }
 
 // logEventUntil logs the event for the interval from the previous event to now. The leader-only metering of HA
-// replicas uses it to end a former leader's last interval at the time NVCA moved the mark.
+// replicas uses it to send an interval inside its grant.
 func (im *InfraMetering) logEventUntil(now time.Time) error {
 	im.lock.RLock()
 	status := im.status
