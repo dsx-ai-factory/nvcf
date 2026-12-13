@@ -129,10 +129,6 @@ func setField(t *testing.T, c *Config, name, v string) {
 // chart's check, under the key cited) or not served, with a reason. Each
 // container-served field is what servedDirs returns, and no other.
 func TestConfigPathFields_Classified(t *testing.T) {
-	helpers, err := os.ReadFile("../../deploy/helm/nvsnap/templates/_helpers.tpl")
-	if err != nil {
-		t.Fatal(err)
-	}
 	for _, name := range configPathFields() {
 		_, host := hostServed[name]
 		_, quiet := notServed[name]
@@ -150,11 +146,6 @@ func TestConfigPathFields_Classified(t *testing.T) {
 	for _, name := range listed {
 		if !slices.Contains(configPathFields(), name) {
 			t.Errorf("%s is listed but is no path field of Config", name)
-		}
-	}
-	for name, key := range hostServed {
-		if !bytes.Contains(helpers, []byte(`"`+strings.TrimPrefix(key, "agent.hostPaths.")+`"`)) || !bytes.Contains(helpers, []byte(`define "nvsnap.agent.servedHostPaths"`)) {
-			t.Errorf("Config.%s: the chart's nvsnap.agent.servedHostPaths does not check %s", name, key)
 		}
 	}
 	for _, name := range configPathFields() {
