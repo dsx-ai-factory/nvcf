@@ -136,6 +136,12 @@ func TestRegistrationSchema_ASourceNamespaceServiceIsRenamedOrRefused(t *testing
 		"a data leaf":    func(m map[string]any) { runtimeData(m)["grpc_service"] = "router.a.svc:9000" },
 		"bare name":      func(m map[string]any) { runtimeData(m)["grpc_service"] = "router.a.svc" },
 		"a list element": func(m map[string]any) { runtimeConfig(m)["taints"] = []any{"x", "db.a.svc.cluster.local"} },
+		"a map key": func(m map[string]any) {
+			runtimeData(m)["router_hint_source_control_endpoints"] = map[string]any{"db.a.svc": "tcp://10.0.0.1:5"}
+		},
+		"a card map key": func(m map[string]any) {
+			runtimeConfig(m)["topology_domains"] = map[string]any{"router.a.svc.cluster.local": "z"}
+		},
 	} {
 		_, err := moveSpec(t, mut, "b")
 		if !errors.Is(err, errRegistrationSourceNamespace) {

@@ -467,6 +467,11 @@ func moveLeaves(v any, path []string, from, to podIdentity) (any, error) {
 					return nil, err
 				}
 			}
+			// A name in a map is copied: one naming a service of the
+			// captured pod's namespace refuses, as a copied value does.
+			if err := checkSourceService(k, strings.Join(p, "/")+" (key)", from, to); err != nil {
+				return nil, err
+			}
 			e, err := moveLeaves(t[k], p, from, to)
 			if err != nil {
 				return nil, err
