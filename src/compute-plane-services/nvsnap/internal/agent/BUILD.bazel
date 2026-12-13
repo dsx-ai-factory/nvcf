@@ -367,6 +367,7 @@ go_test(
         "tar_extract_test.go",
         "tar_pipe_test.go",
         "teardown_barrier_test.go",
+        "tenant_guard_test.go",
         "tenant_text_sinks_test.go",
         "tenant_text_test.go",
         "toollog_state_test.go",
