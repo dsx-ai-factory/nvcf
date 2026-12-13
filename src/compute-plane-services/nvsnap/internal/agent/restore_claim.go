@@ -570,25 +570,39 @@ func (c *criuAutoRestorer) renewLease(ctx context.Context, key string, leader *c
 
 // pruneLeases drops, from data d of record rec, every lease this agent
 // has seen unchanged for claimLeaseTTL (leaseLive): its attempt is not
-// live. It returns the sightings of rec's leases d no longer holds, which
-// its caller forgets once the write that removes them has landed
-// (forgetSightings): until then the lease is still there, and a sighting
-// dropped early would make it live again for a TTL.
+// live. A sighting of a lease d does not hold as read goes now: no write
+// is needed for the record not to hold it. It returns the sightings of
+// the leases it dropped from d, which its caller forgets once the write
+// that removes them has landed (forgetSightings): until then the lease
+// is still there, and a sighting dropped early would make it live again
+// for a TTL. A caller that drops a lease itself does so after this call
+// (dropLeaseFrom).
 func (c *criuAutoRestorer) pruneLeases(rec string, d map[string]string) []string {
-	for k, v := range d {
-		if strings.HasPrefix(k, claimLeasePrefix) && !c.leaseLive(rec, k, v) {
-			delete(d, k)
-		}
-	}
-	var gone []string
 	c.leaseSeen.Range(func(id, _ any) bool {
 		if lk, ok := strings.CutPrefix(id.(string), rec+"\x00"); ok {
 			if _, held := d[lk]; !held {
-				gone = append(gone, id.(string))
+				c.leaseSeen.Delete(id)
 			}
 		}
 		return true
 	})
+	var gone []string
+	for k, v := range d {
+		if strings.HasPrefix(k, claimLeasePrefix) && !c.leaseLive(rec, k, v) {
+			delete(d, k)
+			gone = append(gone, rec+"\x00"+k)
+		}
+	}
+	return gone
+}
+
+// dropLeaseFrom drops lease lk from data d of record rec, and adds its
+// sighting to gone, to be forgotten once the write lands.
+func dropLeaseFrom(rec string, d map[string]string, lk string, gone []string) []string {
+	if _, ok := d[lk]; ok {
+		delete(d, lk)
+		gone = append(gone, rec+"\x00"+lk)
+	}
 	return gone
 }
 

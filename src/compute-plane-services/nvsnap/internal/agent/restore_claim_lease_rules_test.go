@@ -1083,18 +1083,43 @@ func TestRestoreClaim_ARefusedAttemptsLeaseIsSeenWhereItWasWritten(t *testing.T)
 	}
 }
 
-// rev4187r P3-4. The sighting of a lease pruned or dropped from a record
-// that stays goes with it.
+// rev4187r P3-4 (rev4187t P3-1). The sighting of a lease its record no
+// longer holds, as read, goes at once: no write is needed for that.
 func TestRestoreClaim_SightingsOfPrunedLeasesGo(t *testing.T) {
 	f := newPublishFixture(t, nil, nil)
 	lk := leaseKey("t-gone")
 	f.c.leaseLive("k1", lk, "v1")
-	d := map[string]string{}                      // the lease was dropped by its attempt
-	f.c.forgetSightings(f.c.pruneLeases("k1", d)) // once the write lands
+	d := map[string]string{} // the lease was dropped by its attempt
+	f.c.pruneLeases("k1", d)
 	n := 0
 	f.c.leaseSeen.Range(func(_, _ any) bool { n++; return true })
 	if n != 0 {
 		t.Errorf("%d sightings kept for leases no record holds any more", n)
+	}
+}
+
+// A lease pruned by the write being prepared is still in the record until
+// that write lands: its sighting stays until then (forgetSightings), or
+// it would be live again for a TTL should the write fail.
+func TestRestoreClaim_ALeasePrunedNowIsForgottenOnlyOnceItsWriteLands(t *testing.T) {
+	f := newPublishFixture(t, nil, nil)
+	lk := leaseKey("t-stale")
+	id := "k1\x00" + lk
+	f.c.leaseSeen.Store(id, leaseSighting{v: "v1", at: time.Now().Add(-2 * claimLeaseTTL)})
+	d := map[string]string{lk: "v1"}
+	gone := f.c.pruneLeases("k1", d)
+	if _, held := d[lk]; held {
+		t.Fatal("a lease seen unchanged for two TTLs was not pruned")
+	}
+	if _, ok := f.c.leaseSeen.Load(id); !ok {
+		t.Error("the sighting of a lease pruned by a write not yet landed went before the write")
+	}
+	if !slices.Contains(gone, id) {
+		t.Errorf("gone = %v, want %q to forget once the write lands", gone, id)
+	}
+	f.c.forgetSightings(gone)
+	if _, ok := f.c.leaseSeen.Load(id); ok {
+		t.Error("the sighting stayed after its write landed")
 	}
 }
 

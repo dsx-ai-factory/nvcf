@@ -3383,8 +3383,7 @@ func (c *criuAutoRestorer) beginAttemptToken(ctx context.Context, key string, le
 			if driver == leader.UID {
 				// Its own, from an earlier pass: a fresh token, and no
 				// ranks until this attempt chooses them.
-				delete(d, leaseKey(attemptToken(v)))
-				gone = c.pruneLeases(rec, d)
+				gone = dropLeaseFrom(rec, d, leaseKey(attemptToken(v)), c.pruneLeases(rec, d))
 				d[k], d[leaseKey(head)] = head, leaseValue()
 				leased = true
 				return true
@@ -3411,11 +3410,11 @@ func (c *criuAutoRestorer) beginAttemptToken(ctx context.Context, key string, le
 				return false
 			}
 		}
+		gone = c.pruneLeases(rec, d)
 		// The attempt taken over is not live from now on.
 		if v, ok := d[k]; ok {
-			delete(d, leaseKey(attemptToken(v)))
+			gone = dropLeaseFrom(rec, d, leaseKey(attemptToken(v)), gone)
 		}
-		gone = c.pruneLeases(rec, d)
 		d[k], d[leaseKey(head)] = head, leaseValue()
 		leased = true
 		return true
