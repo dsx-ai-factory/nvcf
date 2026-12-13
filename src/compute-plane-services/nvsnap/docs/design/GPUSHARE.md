@@ -921,7 +921,11 @@ rollback.
   (fork-started CUDA workers need it). A child made without the atfork
   handlers (`_Fork`, a raw clone) is told by its pid at that first use: it
   forgets the inherited numbers (sets them to -1, never closes them, as
-  the child may have put its own files there). A shim fd kept in a global (the
+  the child may have put its own files there). Its first use of the keeper
+  also resets the keeper state it inherited (the parent keeper's tid,
+  slots, queue and locks), so it starts a keeper of its own at once
+  instead of waiting 2 s for the parent's and marking it broken
+  (`test_import_keeper.py`: `rawkeeper`). A shim fd kept in a global (the
   control socket, the lease pidfd, the IMEX OS events) is released only
   through `shim_fd_close`, which sets the variable to -1 before it closes
   the number: a fork at any instant sees the open fd or -1, never a number

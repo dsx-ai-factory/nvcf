@@ -1745,6 +1745,11 @@ static unsigned keep_gen;          /* bumped at each keeper's start */
 static int kcmp_state;             /* 1: kcmp worked at this keeper's start; -1: denied there */
 static int kcmp_errno;
 static int void_armed;             /* a "release" succeeded since the last "void" */
+/* The process this keeper state is for: set at a keeper's start, 0 after
+ * a reset. Another pid's: a child made without the atfork handlers (see
+ * keep_image). */
+static pid_t keep_pid;
+static void keep_image(void);
 
 struct ld64 { unsigned long long ino; long long off; unsigned short reclen; unsigned char type; char name[]; };
 
@@ -2376,6 +2381,7 @@ static int keeper_start(int probe)
     if (!pm) logf_("fd identity: no pidfd_getfd here: each fd is handed to the keeper over a socket made by a "
                    "short-lived thread with an fd table of its own");
     __atomic_add_fetch(&keep_gen, 1, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&keep_pid, getpid(), __ATOMIC_SEQ_CST);
     __atomic_store_n(&keep_tid, tid, __ATOMIC_SEQ_CST);
     kset(KS_UP, NULL);
     pthread_once(&atfork, keep_atfork_register);
@@ -2385,6 +2391,7 @@ static int keeper_start(int probe)
 /* kmu: app threads wait; the control thread at most 2 s. */
 static int kmu_lock(void)
 {
+    keep_image();
     if (!ctl_thread) return pthread_mutex_lock(&kmu);
     return lock_within(&kmu, 2000);
 }
@@ -2628,6 +2635,7 @@ static void keep_drop(int slot, unsigned gen)
  * -1 unproven (kcmp worked there and errs now). */
 static int kref_same(int fd, int slot, unsigned gen)
 {
+    keep_image();
     pid_t kt = __atomic_load_n(&keep_tid, __ATOMIC_SEQ_CST);
     if (slot < 0 || !kt || gen != __atomic_load_n(&keep_gen, __ATOMIC_SEQ_CST)) return 0;
     long r = syscall(SYS_kcmp, ktid(), kt, KCMP_FILE, fd, slot);
@@ -2647,6 +2655,7 @@ __attribute__((visibility("default"))) void nvsnap_gpushare_rdma_fd(int fd, int 
 {
     NOCANCEL;
     if (fd < 0) return;
+    keep_image();
     unsigned gen = 0;
     int ue = 0, slot = open ? keep_fd(fd, 'r', &gen, &ue) : -1, old = -1;
     unsigned ogen = 0;
@@ -2662,6 +2671,7 @@ __attribute__((visibility("default"))) void nvsnap_gpushare_rdma_fd(int fd, int 
  * keeper, or kcmp denied at its start: yes (told by number, as before). */
 static int rref_ok(int fd)
 {
+    keep_image();
     if (!__atomic_load_n(&keep_tid, __ATOMIC_SEQ_CST) || __atomic_load_n(&kcmp_state, __ATOMIC_SEQ_CST) != 1) return 1;
     int slot = -1;
     unsigned gen = 0;
@@ -2714,6 +2724,7 @@ static void ucopy_keep(int fd, struct ucopy *u)
 static void ucopy_drop(struct ucopy *u)
 {
     if (!u->kept) return;
+    keep_image();
     GPUSHARE_IMPORT_DROP_HOOK();
     if (__atomic_load_n(&keep_tid, __ATOMIC_SEQ_CST) && u->gen == __atomic_load_n(&keep_gen, __ATOMIC_SEQ_CST)) {
         kdrop_later(u->slot);
@@ -2732,6 +2743,7 @@ static void ucopy_drop(struct ucopy *u)
 #define KWHOSE_MS 120000
 static int ucopy_whose(struct ucopy *u, unsigned long long *key, int *mc, int *busy)
 {
+    keep_image();
     if (busy) *busy = 0;
     if (!u->kept || !__atomic_load_n(&keep_tid, __ATOMIC_SEQ_CST) ||
         u->gen != __atomic_load_n(&keep_gen, __ATOMIC_SEQ_CST))
@@ -2775,6 +2787,7 @@ static int ucopy_whose(struct ucopy *u, unsigned long long *key, int *mc, int *b
  * after). */
 static int keeper_health(char *why, size_t n)
 {
+    keep_image();
     if (__atomic_load_n(&khand_refused, __ATOMIC_SEQ_CST)) {
         pthread_mutex_lock(&khand_mu);
         snprintf(why, n, "handoff refused (%.70s)", khand_why);
@@ -2809,9 +2822,11 @@ static int keeper_health(char *why, size_t n)
 }
 
 /* A fork child has no keeper: the parent's slots are not its references.
- * Runs in the child while it has one thread. */
-static void keep_atfork_child(void)
+ * Runs in the child, before any of its threads uses the keeper (the
+ * atfork child handler, or keep_image). */
+static void keep_reset(void)
 {
+    __atomic_store_n(&keep_pid, 0, __ATOMIC_SEQ_CST);
     __atomic_store_n(&keep_tid, 0, __ATOMIC_SEQ_CST);
     keep_st = 0;
     kcmp_state = 0;
@@ -2838,7 +2853,31 @@ static void keep_atfork_child(void)
     pthread_mutex_init(&klmu, NULL);
     pthread_mutex_init(&rmu, NULL);
 }
+static void keep_atfork_child(void) { keep_reset(); }
 static void keep_atfork_register(void) { pthread_atfork(NULL, NULL, keep_atfork_child); }
+
+/* A child made without the atfork handlers (_Fork, a raw clone) has its
+ * parent's keeper state and no keeper: KS_UP, the parent keeper's tid
+ * and slots, its queue, and locks a parent thread may have held. Its
+ * first use of the keeper resets that state here, so it starts a keeper
+ * of its own at once, never waits for the parent's (2 s) and breaks.
+ * Every way into the keeper's state calls this before it takes any of
+ * its locks (kmu_lock, start_ctl, keeper_health, kref_same, rref_ok,
+ * nvsnap_gpushare_rdma_fd, ucopy_drop, ucopy_whose): in such a child, no
+ * thread holds one of them before the reset. kimu is taken only there. */
+static pthread_mutex_t kimu = PTHREAD_MUTEX_INITIALIZER;
+static void keep_image(void)
+{
+    pid_t me = getpid(), k = __atomic_load_n(&keep_pid, __ATOMIC_SEQ_CST);
+    if (!k || k == me) return;
+    pthread_mutex_lock(&kimu);
+    k = __atomic_load_n(&keep_pid, __ATOMIC_SEQ_CST);
+    if (k && k != me) {
+        keep_reset();
+        logf_("fd identity: a child made without fork's handlers: the parent's keeper state is forgotten");
+    }
+    pthread_mutex_unlock(&kimu);
+}
 
 /* Each entry of directory path (getdents64: no malloc, as threads that
  * may hold the allocator's lock are frozen): fn(name, arg); 0, or -1. */
@@ -5981,6 +6020,7 @@ static void start_ctl(void)
          * clone): forgotten, never closed. No control thread runs here yet,
          * so nothing else reads them. Else ctl_atfork_child closed them. */
         if (ctl_pid) {
+            keep_image();  /* and the parent's keeper state */
             __atomic_store_n(&listen_fd, -1, __ATOMIC_SEQ_CST);
             __atomic_store_n(&lease_fd, -1, __ATOMIC_SEQ_CST);
             lease_pid = expiry_pid = 0;

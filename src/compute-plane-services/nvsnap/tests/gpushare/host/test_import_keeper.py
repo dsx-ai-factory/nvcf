@@ -896,6 +896,57 @@ int main(int argc, char **argv)
                v1, q1, v2, q2);
         return 0;
     }
+    if (!strcmp(c, "rawkeeper")) {
+        /* _Fork: no atfork handler runs in the child, which inherits the
+         * parent's keeper state (KS_UP, its keeper's tid) but no keeper
+         * thread. The child's first export and import must start a keeper
+         * of its own and be kept at once, never wait for the parent's
+         * keeper and break (review of b18bf8b55, item 2). */
+        CUmemAllocationProp pr = { .type = CU_MEM_ALLOCATION_TYPE_PINNED,
+                                   .location = { CU_MEM_LOCATION_TYPE_DEVICE, 0 } };
+        CUmemGenericAllocationHandle h = 0, h2 = 0, hi = 0;
+        int fd = -1, res[2];
+        start_ctl();
+        if (w_mem_create(&h, 2 << 20, &pr, 0) || w_export(&fd, h, CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR, 0) || fd < 0)
+            return 3;
+        const char *pks = kstate_name[kget()];
+        pid_t ptid = __atomic_load_n(&keep_tid, __ATOMIC_SEQ_CST);
+        if (pipe(res)) return 3;
+        extern pid_t _Fork(void);
+        pid_t k = _Fork();
+        if (k < 0) return 3;
+        if (!k) {
+            close(res[0]);
+            const char *inh = kstate_name[kget()];
+            int fd2 = -1;
+            double t0 = now_s();
+            int er = w_mem_create(&h2, 2 << 20, &pr, 0) || w_export(&fd2, h2, CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR, 0);
+            double t_exp = now_s() - t0;
+            int ekept = 0;
+            pthread_mutex_lock(&mu);
+            for (int i = 0; i < n_exps; i++) ekept += exps[i].h == h2 && exps[i].slot >= 0;
+            pthread_mutex_unlock(&mu);
+            t0 = now_s();
+            int ir = imp_one(&hi);
+            double t_imp = now_s() - t0;
+            int ukept = urefs_settle(1);
+            pid_t ctid = __atomic_load_n(&keep_tid, __ATOMIC_SEQ_CST);
+            char o[320];
+            snprintf(o, sizeof(o), "child_inherited_kstate=%s child_export=%d child_export_kept=%d child_export_secs=%.1f "
+                     "child_import=%d child_import_kept=%d child_import_secs=%.1f child_kstate=%s child_keeper_own=%d "
+                     "child_refused=%d", inh, er, ekept, t_exp, ir, ukept, t_imp, kstate_name[kget()],
+                     ctid != 0 && ctid != ptid && keeper_is_it(), __atomic_load_n(&khand_refused, __ATOMIC_SEQ_CST));
+            if (write(res[1], o, strlen(o) + 1) < 0) _exit(4);
+            _exit(0);
+        }
+        close(res[1]);
+        char o[320] = "";
+        int st = 0;
+        if (read(res[0], o, sizeof(o) - 1) < 0) return 4;
+        waitpid(k, &st, 0);
+        printf("parent_kstate=%s %s child_status=%d parent_kstate_after=%s\n", pks, o, st, kstate_name[kget()]);
+        return 0;
+    }
     if (!strcmp(c, "rawfork")) {
         /* _Fork: no atfork handler runs in the child. The parent holds a
          * lease. The child closes everything it inherited (close_range,
@@ -1597,6 +1648,21 @@ class ImportKeeper(unittest.TestCase):
         self.assertEqual((out["child_inherited_lease_open"], out["app_file_at"]), ("1", out["lease_num"]), out)
         self.assertEqual(out["child_app_file_kept"], "1", "the child closed its own file at the inherited lease's number: %s" % out)
         self.assertEqual((out["child_hold"], out["child_resume_ok"]), ("ok_held", "1"), out)
+
+    def test_child_without_atfork_handlers_starts_a_keeper_of_its_own(self):
+        """_Fork: the child inherits the parent's keeper state (up, the
+        parent keeper's tid) and no keeper. Its first export and import are
+        kept at once by a keeper of its own, never left waiting 2 s for the
+        parent's and broken (review of b18bf8b55, item 2)."""
+        out = self.probe("rawkeeper")
+        self.assertEqual(out["child_status"], "0", out)
+        self.assertEqual((out["parent_kstate"], out["child_inherited_kstate"]), ("up", "up"), out)
+        self.assertEqual((out["child_export"], out["child_import"]), ("0", "0"), out)
+        self.assertEqual((out["child_export_kept"], out["child_import_kept"]), ("1", "1"), out)
+        self.assertLess(float(out["child_export_secs"]), 1.0, "the child waited for its parent's keeper: %s" % out)
+        self.assertLess(float(out["child_import_secs"]), 1.0, out)
+        self.assertEqual((out["child_kstate"], out["child_keeper_own"], out["child_refused"]), ("up", "1", "0"), out)
+        self.assertEqual(out["parent_kstate_after"], "up", out)
 
     def test_fork_child_frees_the_inherited_control_fds_before_app_code(self):
         out = self.probe("forkchild")
