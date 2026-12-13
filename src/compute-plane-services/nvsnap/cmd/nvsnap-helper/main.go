@@ -236,23 +236,48 @@ func treeBytes(dir string) int64 {
 
 // awaitMarker waits for marker, polling every poll, for at most deadline.
 func awaitMarker(marker string, deadline, poll time.Duration) bool {
-	return awaitMarkerOf(marker, "", deadline, poll)
+	ok, _ := awaitMarkerOf(marker, "", deadline, poll)
+	return ok
 }
 
+// otherMarkerGrace is how long a marker of another generation may stay
+// before the seed gives up on its own: the time the node's agent takes to
+// see the pod and withdraw a marker of a generation the record no longer
+// names (ensureCachedirLocal withdraws it before it fetches). Not
+// measured on a cluster; it bounds a wait that is otherwise the whole
+// deadline.
+var otherMarkerGrace = 30 * time.Second
+
 // awaitMarkerOf waits for marker to mark generation gen (any marker when
-// gen is ""), polling every poll, for at most deadline: a marker of
-// another generation is one the agent has yet to replace.
-func awaitMarkerOf(marker, gen string, deadline, poll time.Duration) bool {
+// gen is ""), polling every poll, for at most deadline; why it stopped
+// waiting when it did not get it. No marker, or one being replaced, is
+// waited for. A marker of another generation that stays otherMarkerGrace
+// ends the wait at once: the node holds a generation the agent is not
+// replacing (the record moved on since the pod was admitted), and the
+// engine starts cold rather than after the deadline.
+func awaitMarkerOf(marker, gen string, deadline, poll time.Duration) (ok bool, why string) {
 	start := time.Now()
+	other, otherSince := "", time.Time{}
 	for {
 		if gen == "" && exists(marker) {
-			return true
+			return true, ""
 		}
-		if b, err := readCapped(marker, maxMarkerBytes); gen != "" && err == nil && string(b) == gen {
-			return true
+		b, err := readCapped(marker, maxMarkerBytes)
+		switch {
+		case gen != "" && err == nil && string(b) == gen:
+			return true, ""
+		case gen != "" && err == nil:
+			if string(b) != other || otherSince.IsZero() {
+				other, otherSince = string(b), time.Now()
+			}
+			if time.Since(otherSince) >= otherMarkerGrace {
+				return false, fmt.Sprintf("the node marks generation %.12s, not %.12s, the pod's", other, gen)
+			}
+		default:
+			other, otherSince = "", time.Time{}
 		}
 		if time.Since(start) >= deadline {
-			return false
+			return false, fmt.Sprintf("not ready after %s", deadline)
 		}
 		time.Sleep(poll)
 	}

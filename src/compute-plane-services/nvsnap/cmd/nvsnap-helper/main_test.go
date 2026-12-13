@@ -219,17 +219,84 @@ func TestSeed_Marker(t *testing.T) {
 // The seed waits for a marker of its pod's generation: one of another is
 // the agent's to replace, not a reason to stop waiting.
 func TestAwaitMarkerOfTheAdmittedGeneration(t *testing.T) {
+	defer func(g time.Duration) { otherMarkerGrace = g }(otherMarkerGrace)
+	otherMarkerGrace = time.Hour
 	marker := filepath.Join(t.TempDir(), "ready")
 	_ = os.WriteFile(marker, []byte("old"), 0o644)
-	if awaitMarkerOf(marker, "new", 30*time.Millisecond, 5*time.Millisecond) {
+	if ok, _ := awaitMarkerOf(marker, "new", 30*time.Millisecond, 5*time.Millisecond); ok {
 		t.Fatal("a marker of another generation ended the wait")
 	}
 	go func() {
 		time.Sleep(20 * time.Millisecond)
 		_ = os.WriteFile(marker, []byte("new"), 0o644)
 	}()
-	if !awaitMarkerOf(marker, "new", 5*time.Second, 5*time.Millisecond) {
-		t.Error("the marker of the generation, written while waiting, was missed")
+	if ok, why := awaitMarkerOf(marker, "new", 5*time.Second, 5*time.Millisecond); !ok {
+		t.Errorf("the marker of the generation, written while waiting, was missed: %s", why)
+	}
+}
+
+// The review of 699fba7f4 (P3): a marker of another generation that
+// stays ends the wait after otherMarkerGrace, not after the deadline; no
+// marker is waited for to the deadline; a marker of another generation
+// the agent replaces within the grace (withdrawn, then the pod's) is
+// waited for and seeded.
+func TestAwaitMarkerOfAnotherGenerationEndsAfterTheGrace(t *testing.T) {
+	defer func(g time.Duration) { otherMarkerGrace = g }(otherMarkerGrace)
+	otherMarkerGrace = 100 * time.Millisecond
+	dir := t.TempDir()
+	marker := filepath.Join(dir, "ready")
+	_ = os.WriteFile(marker, []byte("old"), 0o644)
+	start := time.Now()
+	ok, why := awaitMarkerOf(marker, "new", time.Hour, 5*time.Millisecond)
+	if took := time.Since(start); ok || took < otherMarkerGrace || took > 5*time.Second {
+		t.Errorf("a lasting marker of another generation: ok %v after %s (%s); want cold after the %s grace", ok, took, why, otherMarkerGrace)
+	}
+	if !strings.Contains(why, "marks generation") {
+		t.Errorf("why: %q", why)
+	}
+
+	missing := filepath.Join(dir, "none")
+	start = time.Now()
+	if ok, _ := awaitMarkerOf(missing, "new", 300*time.Millisecond, 5*time.Millisecond); ok || time.Since(start) < 300*time.Millisecond {
+		t.Errorf("no marker: ok %v after %s; want a wait to the deadline", ok, time.Since(start))
+	}
+
+	_ = os.WriteFile(marker, []byte("old"), 0o644)
+	go func() {
+		time.Sleep(50 * time.Millisecond)
+		_ = os.Remove(marker) // withdrawn: the fetch of the pod's generation starts
+		time.Sleep(200 * time.Millisecond)
+		_ = os.WriteFile(marker, []byte("new"), 0o644)
+	}()
+	if ok, why := awaitMarkerOf(marker, "new", 5*time.Second, 5*time.Millisecond); !ok {
+		t.Errorf("a marker replaced by the pod's generation: %s", why)
+	}
+}
+
+// Through the seed command with its own poll: a marker of another
+// generation ends the seed long before the deadline, and nothing is
+// seeded.
+func TestSeedStartsColdAtAMarkerOfAnotherGeneration(t *testing.T) {
+	defer func(g time.Duration) { otherMarkerGrace = g }(otherMarkerGrace)
+	otherMarkerGrace = 0
+	c := newCapture(t, map[string]string{"cache/torchinductor/a.py": "code"}, nil)
+	if err := os.WriteFile(c.marker, []byte("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	dst := t.TempDir()
+	args := c.args(dst)
+	for i, a := range args {
+		if a == "--deadline" {
+			args[i+1] = "900"
+		}
+	}
+	start := time.Now()
+	seedCmd(args)
+	if took := time.Since(start); took > 10*time.Second {
+		t.Errorf("the seed took %s at a marker of another generation", took)
+	}
+	if _, err := os.ReadFile(filepath.Join(dst, "cache", "torchinductor", "a.py")); err == nil {
+		t.Error("seeded under a marker of another generation")
 	}
 }
 

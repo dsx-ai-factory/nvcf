@@ -238,7 +238,9 @@ Restore, for a rank whose capture is complete:
 - the agent on the pod's node fetches the capture (`EnsureLocal`) and writes the marker; the capturing node writes it
   once the rank record names the capture's generation;
 - past 15 minutes without a marker of the pod's generation, the init container copies nothing and the engine starts
-  and compiles as usual.
+  and compiles as usual. A marker of another generation that stays 30 seconds ends the wait at once: the agent
+  withdraws a marker the record no longer names when it starts the pod's fetch, so one that stays is of a generation
+  nobody is replacing (the record moved on after the pod's admission). The 30 seconds are not measured on a cluster.
 
 The pod mounts only its capture and marker directory, never the checkpoint directory. No new process, port or pod.
 The checkpoint reaper retires captures no record names.
@@ -362,7 +364,8 @@ Done (unit tested): 2.1, 2.3, 2.5. Done (unit tested, not yet on a cluster): 2.2
   (`internal/agent/s3_repro_test.go`). The seed's gate is the generation of admission: a superseded marker during a
   recapture, a takeover between the capture's write and its record, a fetch installed between them, and an API
   timeout at admission each end with the pod cold or seeded from its admitted generation only, checked on disk and
-  through the real helper (`internal/agent/s3_gate_test.go`).
+  through the real helper (`internal/agent/s3_gate_test.go`). A marker of another generation that stays ends the
+  seed's wait after the grace, not the deadline (`cmd/nvsnap-helper/main_test.go`).
 
 - Unit: one attempt per bundle version; a preflight refusal, legacy records included, falls back only in its
   namespace, is retried by another namespace and not by its own, and spends no attempt

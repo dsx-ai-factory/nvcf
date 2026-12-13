@@ -88,9 +88,11 @@ func seedCmd(args []string) {
 	deadline := fs.Int("deadline", 900, "seconds to wait for --marker; past them nothing is copied")
 	generation := fs.String("generation", "", "the generation of the capture the pod's rank record named at admission: the only one seeded")
 	_ = fs.Parse(args)
-	if *marker != "" && !awaitMarkerOf(*marker, *generation, time.Duration(*deadline)*time.Second, 2*time.Second) {
-		fmt.Printf("nvsnap: %s not ready after %ds; the engine starts without it\n", *label, *deadline)
-		*from = ""
+	if *marker != "" {
+		if ok, why := awaitMarkerOf(*marker, *generation, time.Duration(*deadline)*time.Second, 2*time.Second); !ok {
+			fmt.Printf("nvsnap: %s: %s; the engine starts without it\n", *label, why)
+			*from = ""
+		}
 	}
 	if *marker == "" && *links == "" {
 		seedMerge(*from, *to, *label, *index, *keepOwners)
