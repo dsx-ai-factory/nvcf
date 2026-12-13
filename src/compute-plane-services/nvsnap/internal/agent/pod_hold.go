@@ -34,6 +34,7 @@ import (
 	"time"
 
 	"github.com/sirupsen/logrus"
+	"golang.org/x/sys/unix"
 )
 
 // podHoldTimeout ends a hold whose capture never ended it: its driver
@@ -75,18 +76,52 @@ var cgroupRoot = func() string {
 	return "/sys/fs/cgroup"
 }
 
-// processCgroup returns the cgroup v2 path of host pid pid ("/kubepods/...").
+// processCgroup returns the cgroup v2 path of host pid pid
+// ("/kubepods/..."), as the host's cgroup namespace sees it. An agent in a
+// private cgroup namespace (the default for a container on cgroup v2)
+// reads another container's cgroup relative to its own ("/../../..."):
+// that path is read again in the host's cgroup namespace (that of host
+// pid 1, the agent runs with hostPID). cgroup v2 is a prerequisite
+// (docs/operate/INSTALL.md): a host with no v2 entry is an error.
 func processCgroup(procBase string, pid int) (string, error) {
 	b, err := os.ReadFile(filepath.Join(procBase, strconv.Itoa(pid), "cgroup"))
 	if err != nil {
 		return "", err
 	}
+	cg, err := cgroupV2Entry(b, pid)
+	if err != nil || !strings.HasPrefix(cg, "/..") {
+		return cg, err
+	}
+	if b, err = readCgroupInHostNS(procBase, pid); err != nil {
+		return "", fmt.Errorf("pid %d: cgroup %s is outside the agent's cgroup namespace, and the host's cannot be read: %w", pid, cg, err)
+	}
+	if cg, err = cgroupV2Entry(b, pid); err == nil && strings.HasPrefix(cg, "/..") {
+		return "", fmt.Errorf("pid %d: cgroup %s is outside the host's cgroup namespace too", pid, cg)
+	}
+	return cg, err
+}
+
+// cgroupV2Entry is the cgroup v2 path in /proc/<pid>/cgroup content b.
+func cgroupV2Entry(b []byte, pid int) (string, error) {
 	for _, line := range strings.Split(strings.TrimSpace(string(b)), "\n") {
 		if rest, ok := strings.CutPrefix(line, "0::"); ok && rest != "" {
 			return rest, nil
 		}
 	}
 	return "", fmt.Errorf("no cgroup v2 entry for pid %d", pid)
+}
+
+// readCgroupInHostNS reads /proc/<pid>/cgroup from a thread in the cgroup
+// namespace of host pid 1: the kernel writes it relative to the reader's
+// namespace. A variable for tests.
+var readCgroupInHostNS = func(procBase string, pid int) ([]byte, error) {
+	var b []byte
+	err := enterProcNsWith(unix.Setns, procBase, 1, "cgroup", unix.CLONE_NEWCGROUP, func() error {
+		var err error
+		b, err = os.ReadFile(filepath.Join(procBase, strconv.Itoa(pid), "cgroup"))
+		return err
+	})
+	return b, err
 }
 
 // containerCgroupOf returns the cgroup v2 path of the container host pid
