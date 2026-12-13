@@ -1048,10 +1048,14 @@ and passes the call on to the caller's UCX copy. No engine code is involved.
   - A dup the app makes of the stand-in while released fails the
     rebuild (`load` refuses, logged as `ucx-efd-aliases`), and is left
     alone.
-  - An app thread outside UCX that closes the event fd's number between
-    the `kcmp` and the `dup2` is not excluded. That close is of a number
-    the app does not own (the worker's), which is the documented limit of
-    design 4188-4189 R1'.
+  - After a rebuild, the number at the app's event fd holds a file the
+    library put there: its `dup2` of the rebuilt worker's event fd over
+    its own stand-in. The app never closes UCX's event fd, so that number
+    is the library's (design 4188-4189 R1'). The `kcmp` before the next
+    `dup2` there is a second check, not the proof.
+  - Documented limit: if the app closes UCX's event fd number itself,
+    its number may be another file of its own when the library acts on
+    it. Every library with long-lived fds has that exposure.
 - **Handle values:** the app keeps the values it holds. After a rebuild an
   old value maps to the new object; a new object at an address the app
   still holds for an old one is given a stand-in value.

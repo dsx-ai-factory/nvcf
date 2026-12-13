@@ -2267,8 +2267,13 @@ int nvsnap_ucx_release(char *reply, size_t n)
         o->u.w.alias = NULL;
         o->u.w.n_alias = 0;
         int kcmp = 0;
-        /* The app's number (a dup of UCX's after a rebuild) must still be
-         * UCX's file: one the app closed may be another file of its own. */
+        /* After a rebuild the app's number holds a file the library put
+         * there (its dup2 of the rebuilt worker's event fd over its own
+         * stand-in), and the app never closes UCX's event fd: the number
+         * is the library's (design 4188-4189 R1'), as is the stand-in it
+         * gets at the release below. kcmp checks it is still UCX's file
+         * anyway: an app that closed UCX's number (its documented limit)
+         * may have another file of its own there. */
         int same = o->u.w.efd == o->u.w.real_efd ? 1 : ux_same_file(o->u.w.efd, o->u.w.real_efd);
         if (same <= 0) {
             snprintf(reply, n, "err UCX cannot be released: the app's number %d for a UCX worker's event fd %s",
