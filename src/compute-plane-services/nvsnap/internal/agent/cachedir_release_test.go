@@ -125,6 +125,17 @@ func TestCachedirInvalidateReleasesOnlyTheJudgedGeneration(t *testing.T) {
 	if d := getRecord(t, a, cachedirRecordName("j")); d["rank.0"] != "" {
 		t.Errorf("the judged generation's rank is kept: %v", d)
 	}
+	// A rank recorded complete with no generation is matched by none.
+	if ok, err := c.claimCachedirRank(ctx, "j", 0, time.Now()); err != nil || !ok {
+		t.Fatal(ok, err)
+	}
+	if err := c.endCachedirRank(ctx, "j", 0, 5, "", true); err != nil {
+		t.Fatal(err)
+	}
+	a.invalidateCachedirCapture(id, "g1", fmt.Errorf("judged unusable"))
+	if d := getRecord(t, a, cachedirRecordName("j")); d["rank.0"] != cachedirComplete {
+		t.Errorf("a rank recorded with no generation was released: %v", d)
+	}
 }
 
 func TestParseFallbackCaptureID(t *testing.T) {

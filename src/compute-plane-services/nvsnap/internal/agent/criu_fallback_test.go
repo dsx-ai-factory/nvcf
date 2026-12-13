@@ -5,6 +5,7 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"maps"
 	"os"
 	"path/filepath"
@@ -510,8 +511,12 @@ func TestCaptureFallbackRank(t *testing.T) {
 	}
 	key := fnKey(t, a)
 	id := webhook.FallbackCaptureID(key, 1)
-	if d := getRecord(t, a, cachedirRecordName(key)); d["rank.1"] != "complete" || d["node.1"] != "n0" {
-		t.Fatalf("record %v", d)
+	gen, err := cachedirGeneration(filepath.Join(a.config.CheckpointDir, webhook.FallbackCaptureID(key, 1)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d := getRecord(t, a, cachedirRecordName(key)); d["rank.1"] != "complete" || d["node.1"] != "n0" || d["gen.1"] != gen {
+		t.Fatalf("record %v; want generation %s", d, gen)
 	}
 	if _, err := os.Stat(filepath.Join(a.cachedirReadyDir(id), webhook.FallbackReadyFile)); err != nil {
 		t.Fatal("not marked ready on its node")
@@ -526,6 +531,36 @@ func TestCaptureFallbackRank(t *testing.T) {
 	}
 	if d := getRecord(t, a, cachedirRecordName(key)); !maps.Equal(d, before) {
 		t.Fatalf("a second pod changed the record: %v -> %v", before, d)
+	}
+}
+
+// A capture whose generation cannot be read is not recorded complete: a
+// rank with no generation could never be released as unusable. Its claim
+// is let go and the pod is asked again.
+func TestCaptureFallbackRankNeedsItsGeneration(t *testing.T) {
+	a, _ := fallbackAgent(t)
+	c := &criuAutoRestorer{a: a}
+	pods := t.TempDir()
+	defer func(w, s time.Duration, r string) { cachedirWarmup, cachedirSettle, cachedirPodsRoot = w, s, r }(cachedirWarmup, cachedirSettle, cachedirPodsRoot)
+	cachedirWarmup, cachedirSettle, cachedirPodsRoot = 0, 0, pods
+	defer func(g func(string) (string, error)) { captureGeneration = g }(captureGeneration)
+	captureGeneration = func(string) (string, error) { return "", errors.New("injected") }
+	pod := ready(enginePod(1))
+	pod.Annotations[webhook.FallbackReasonAnnotation] = "failed"
+	pod.Spec.Volumes = []corev1.Volume{{Name: webhook.CacheDirVolumeName, VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}}}
+	vol := filepath.Join(pods, string(pod.UID), "volumes", "kubernetes.io~empty-dir", webhook.CacheDirVolumeName)
+	if err := os.MkdirAll(filepath.Dir(vol), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(cacheTree(t), vol); err != nil {
+		t.Fatal(err)
+	}
+	servePod(t, a, pod)
+	if retry, err := c.captureFallbackRank(context.Background(), pod); err == nil || !retry {
+		t.Fatalf("capture with no generation: %v retry %v", err, retry)
+	}
+	if d := getRecord(t, a, cachedirRecordName(fnKey(t, a))); d["rank.1"] != "" {
+		t.Errorf("a capture with no generation was recorded: %v", d)
 	}
 }
 

@@ -988,7 +988,15 @@ func (c *criuAutoRestorer) captureFallbackRank(ctx context.Context, pod *corev1.
 		}
 		cancel()
 	}
-	gen, _ := cachedirGeneration(filepath.Join(c.a.config.CheckpointDir, id))
+	// The rank is recorded complete only with its generation: a release
+	// judged on another generation must never match it.
+	gen, err := captureGeneration(filepath.Join(c.a.config.CheckpointDir, id))
+	if err != nil {
+		if eerr := c.endCachedirRank(context.WithoutCancel(ctx), key, ordinal, 0, "", false); eerr != nil {
+			log.WithError(eerr).Warn("CRIU fallback: cannot release the rank's claim")
+		}
+		return true, fmt.Errorf("read the capture's generation: %w", err)
+	}
 	if err := c.endCachedirRank(context.WithoutCancel(ctx), key, ordinal, man.Bytes, gen, true); err != nil {
 		return false, fmt.Errorf("record the rank complete: %w", err)
 	}
@@ -997,6 +1005,10 @@ func (c *criuAutoRestorer) captureFallbackRank(ctx context.Context, pod *corev1.
 	c.observeCachedirCapture(ctx, pod, man.Bytes, nil, time.Since(start), log)
 	return false, nil
 }
+
+// captureGeneration is the generation a finished capture is recorded
+// with (cachedirGeneration); a test makes it fail.
+var captureGeneration = cachedirGeneration
 
 // treeSignature summarizes a tree for the settle check: its entries,
 // bytes and latest modification or status change.
@@ -1681,8 +1693,8 @@ var cachedirInvalidated sync.Map
 // caller with the check) fails the check on read (validCachedirCapture): a
 // rank recorded complete whose capture nobody can use is captured again,
 // never kept complete-but-unusable. Only that generation is released (the
-// record's gen, when it has one, must be gen): a recapture recorded since
-// is kept. A release that does not happen (an error, or a rank not
+// record's gen must be gen): a recapture recorded since, or a rank
+// recorded with no generation, is kept. A release that does not happen (an error, or a rank not
 // recorded complete yet) is tried again on the next read.
 func (a *Agent) invalidateCachedirCapture(id, gen string, why error) {
 	if gen == "" || a.kubeClient == nil {
@@ -1708,8 +1720,8 @@ func (a *Agent) invalidateCachedirCapture(id, gen string, why error) {
 }
 
 // releaseCachedirRank clears the complete state of the rank capture id
-// names, if it is recorded complete of generation gen (or of none);
-// whether it did.
+// names, if it is recorded complete of generation gen (a rank recorded
+// with no generation is never matched); whether it did.
 func (a *Agent) releaseCachedirRank(ctx context.Context, id, gen string) (bool, error) {
 	key, ordinal, ok := parseFallbackCaptureID(id)
 	if !ok {
@@ -1727,7 +1739,7 @@ func (a *Agent) releaseCachedirRank(ctx context.Context, id, gen string) (bool, 
 		if err != nil {
 			return err
 		}
-		if rec.Data["rank."+n] != cachedirComplete || rec.Data["gen."+n] != "" && rec.Data["gen."+n] != gen {
+		if rec.Data["rank."+n] != cachedirComplete || gen == "" || rec.Data["gen."+n] != gen {
 			return nil
 		}
 		for _, f := range []string{"rank.", "node.", "startedAt.", "bytes.", "format.", "gen."} {
