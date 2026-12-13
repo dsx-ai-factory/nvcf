@@ -173,7 +173,7 @@ func seedLiveAgain(t *testing.T, live string) (before, after map[string]string, 
 	return before, after, reason
 }
 
-// The reviewer's table (P2-2 of the review of b3fc0b64b): a link means
+// The reviewer's table (P2-1 of the review of b3fc0b64b): a link means
 // what the kernel resolved at capture, a link on the way and a ".." after
 // it included. Each entry of the compile caches reads after the seed what
 // it read in the capture pod.

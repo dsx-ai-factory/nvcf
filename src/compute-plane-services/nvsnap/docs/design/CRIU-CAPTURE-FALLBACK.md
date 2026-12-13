@@ -345,9 +345,11 @@ Done (unit tested): 2.1, 2.3, 2.5. Done (unit tested, not yet on a cluster): 2.2
   current (`seed_kill_test.go`); planted links on every shared path are never followed, oversized and sparse files
   are refused unread, and bad manifests are refused whole (`seed_gen_test.go`, `seed_review_test.go`). A link
   swapped in by another process at each of the writer's twelve check points (`atWriterCheck`), for each kind of
-  swap, is refused and nothing outside the cachedir changes (`seed_race_test.go`, `seed_s1_test.go`); every write
-  reachable from the seed goes through a descriptor (`seed_guard_test.go`, an AST check); a relative link out of a
-  cache still reads its target after the seed (`s4_repro_test.go`).
+  swap (also a relative link, a `/proc/self/root` link, a FIFO and a socket), is refused and nothing outside the
+  cachedir changes (`seed_race_test.go`, `seed_race_kinds_test.go`, `seed_s1_test.go`); every write reachable from
+  the seed goes through a descriptor (`seed_guard_test.go`, an AST check); a link reads after the seed what the
+  kernel read at capture, for the reviewer's cases through the real capture and helper and for 500 random link
+  graphs (`s4_repro_test.go`, `seed_links_test.go`, `internal/agent/s4_links_test.go`).
 - One rule per level: each pod-level site reaches `rootfsonly.Unshadowed` and each artifact-level site reaches
   `cachedirlayout.CheckManifest` (`s2_guard_test.go` in `internal/agent`, `internal/webhook`, `internal/rootfsonly`;
   `internal/siteguard`). A capture whose compile cache is a link is refused (`s2_repro_test.go`).
@@ -377,3 +379,27 @@ Done (unit tested): 2.1, 2.3, 2.5. Done (unit tested, not yet on a cluster): 2.2
 
 - Cluster-wide opt-in (`criuCaptureOptIn: [{label: function-id}]`) stays off until 2.4 is fixed and the gate's
   failure scenario passes.
+
+## 6. Known follow-ups
+
+From the review of b3fc0b64b; none changes what a seed reports before its commit.
+
+- A failed fsync of the generation root after the flip is reported as seeded: the rename is the commit, and the rule
+  (never report success for a write that did not land) applies before the commit; the previous generation stays
+  until a sync succeeds.
+- A failed fsync of `current` after the consumer link is made prints "starts cold" while the link exists: the link
+  names a complete generation, so the engine reads a whole cache either way; only the message is wrong.
+- `mkdirsOpen` and `openToAllAt` ignore `fchmod` errors: a directory the seed created stays owned by the seed's user,
+  so a non-root engine fails its own write and recompiles; it never reads a wrong file.
+- A relative link from one compile cache into another reaches this generation's copy, not the engine's own
+  directory, when that consumer path was left by a cold start: the content is the same at seed time and can only
+  drift by the engine's own later writes.
+- A walk that leaves the volume through a link the capture cannot read, comes back into a compile cache and climbs
+  out of it with `..`, climbs out of the generation tree after the seed: the agent cannot read outside the volume to
+  see the walk (not tested: no such link has been seen in an engine cache).
+- An `envFrom` Secret that binds `HF_MODULES_CACHE` into the scratch place leaves it read-only at restore: accepted
+  and documented; the engine fails its write and does not read wrong code.
+- `siteguard.Unreached` proves a site calls the predicate, not that the decision uses its result: the per-site tests
+  check the decision; a data-flow check is out of scope for an AST guard.
+- `cachedirSource` (capture) judges every container and `cachedirMount` (seed) only the main one: a sidecar that
+  mounts the cachedir whole with a mount under it leaves its rank cold, never seeded wrong.
