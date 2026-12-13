@@ -107,18 +107,31 @@ func sweepCopyDirs(gfd int) {
 }
 
 // withCopyDir runs f with a fresh copy directory (0700) of the generation
-// root open at gfd, removed after.
+// root open at gfd. After, what is in it is removed through its own
+// descriptor, and the directory itself only while its name is still that
+// directory: cleanup never goes by a name pattern.
 func withCopyDir(gfd int, f func(tmp int) error) error {
 	name := "copy-" + randomHex()
 	if err := unix.Mkdirat(gfd, name, 0o700); err != nil {
 		return fmt.Errorf("cannot make a copy directory: %w", err)
 	}
-	defer func() { _ = removeAllAt(gfd, name) }()
 	tmp, err := noLinkAt(gfd, name, unix.O_RDONLY|unix.O_DIRECTORY)
 	if err != nil {
 		return err
 	}
-	defer func() { _ = unix.Close(tmp) }()
+	defer func() {
+		if names, derr := dirNames(tmp); derr == nil {
+			for _, n := range names {
+				_ = removeAllAt(tmp, n)
+			}
+		}
+		var mine, there unix.Stat_t
+		if unix.Fstat(tmp, &mine) == nil && unix.Fstatat(gfd, name, &there, unix.AT_SYMLINK_NOFOLLOW) == nil &&
+			mine.Dev == there.Dev && mine.Ino == there.Ino {
+			_ = unix.Unlinkat(gfd, name, unix.AT_REMOVEDIR)
+		}
+		_ = unix.Close(tmp)
+	}()
 	return f(tmp)
 }
 

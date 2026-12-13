@@ -260,13 +260,17 @@ func TestConcurrentSafeCachedirSuccessfulFetchDuringRecaptureWaitsForTheWriter(t
 	if again, err := (&criuAutoRestorer{a: a}).captureFallbackRank(ctx, pod); err != nil || again {
 		t.Fatalf("capture: %v, again %v", err, again)
 	}
+	// While the rank is being captured its record names no complete
+	// generation: that fetch brings nothing, or the writer's capture.
 	select {
 	case err := <-fetched:
-		if err != nil {
-			t.Errorf("the fetch: %v", err)
-		}
+		t.Logf("the fetch during the capture: %v", err)
 	case <-time.After(30 * time.Second):
 		t.Fatal("the fetch never ended")
+	}
+	// Once recorded, a fetch publishes the writer's capture.
+	if err := a.fetchCachedirCapture(ctx, id); err != nil {
+		t.Errorf("a fetch after the capture: %v", err)
 	}
 	assertPublishedWhole(t, a, id)
 	man, err := readCachedirManifest(filepath.Join(a.config.CheckpointDir, id))
@@ -291,7 +295,8 @@ func TestCachedirInstallKeepsAWholeCapture(t *testing.T) {
 	if _, err := other.writeCachedirCapture(src, id, nil); err != nil {
 		t.Fatal(err)
 	}
-	if err := a.installStagedCachedir(id, filepath.Join(other.config.CheckpointDir, id)); err != nil {
+	// The record names the writer's capture, the one the directory holds.
+	if err := a.installStagedCachedir(id, filepath.Join(other.config.CheckpointDir, id), genOf(t, filepath.Join(a.config.CheckpointDir, id))); err != nil {
 		t.Fatal(err)
 	}
 	assertPublishedWhole(t, a, id)
@@ -354,6 +359,17 @@ func TestConcurrentSafeCachedirDownloadFinishingAfterTheWriterKeepsTheWritersCap
 		t.Fatal(err)
 	}
 	servePod(t, a, pod)
+	// The rank is recorded complete of the peer's generation: that is
+	// what the fetch is pinned to.
+	pm, err := getPeerManifest(ctx, peer, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cms := a.kubeClient.CoreV1().ConfigMaps(a.criuFailedNamespace())
+	rec := record(cachedirRecordName(key), map[string]string{"rank.1": cachedirComplete, "format.1": cachedirFormat, "gen.1": pm.Generation, "node.1": "node-A"})
+	if _, err := cms.Create(ctx, &rec, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
 	fetched, done := make(chan error, 1), make(chan struct{})
 	go func() { defer close(done); fetched <- a.fetchCachedirCapture(ctx, id) }()
 	// Registered after the servers, so it runs before they close: no
@@ -373,6 +389,11 @@ func TestConcurrentSafeCachedirDownloadFinishingAfterTheWriterKeepsTheWritersCap
 		t.Fatalf("the fetch ended before its download: %v", err)
 	case <-time.After(30 * time.Second):
 		t.Fatal("the download never started")
+	}
+	// The peer's capture is found unusable and released; this node
+	// recaptures the rank while the download is in flight.
+	if released, err := a.releaseCachedirRank(ctx, id, pm.Generation); err != nil || !released {
+		t.Fatalf("release: %v %v", released, err)
 	}
 	if again, err := (&criuAutoRestorer{a: a}).captureFallbackRank(ctx, pod); err != nil || again {
 		t.Fatalf("capture: %v, again %v", err, again)
@@ -447,7 +468,7 @@ func TestCachedirPublishKeepsAMarkerThatIsThere(t *testing.T) {
 		t.Fatal(err)
 	}
 	before, _ := os.Stat(marker)
-	if done, err := a.publishHeldCachedir(id); !done || err != nil {
+	if done, err := a.publishHeldCachedir(id, genOf(t, filepath.Join(a.config.CheckpointDir, id))); !done || err != nil {
 		t.Fatalf("publish again: %v, %v", done, err)
 	}
 	after, err := os.Stat(marker)
@@ -497,7 +518,9 @@ func TestConcurrentSafeCachedirInstallWaitsForTheDirectoryLock(t *testing.T) {
 	dir := filepath.Join(a.config.CheckpointDir, id)
 	unlock := lockCachedirDir(id)
 	installed := make(chan error, 1)
-	go func() { installed <- a.installStagedCachedir(id, filepath.Join(src.config.CheckpointDir, id)) }()
+	go func() {
+		installed <- a.installStagedCachedir(id, filepath.Join(src.config.CheckpointDir, id), genOf(t, filepath.Join(src.config.CheckpointDir, id)))
+	}()
 	select {
 	case err := <-installed:
 		unlock()
@@ -797,6 +820,8 @@ func TestCachedirFetchRefusesAListingNotOfItsManifest(t *testing.T) {
 			t.Cleanup(srv.Close)
 			catalogURL, _ := fakeCatalog(t, []map[string]string{{"node_name": "node-A", "agent_url": srv.URL}})
 			a, _ := receiverAgent(t, catalogURL)
+			// The record names the real generation; the listing lies.
+			a.recordedGen = func(context.Context, string) (string, error) { return real, nil }
 			if err := a.fetchCachedirCapture(context.Background(), id); err == nil {
 				t.Error("the fetch succeeded")
 			}

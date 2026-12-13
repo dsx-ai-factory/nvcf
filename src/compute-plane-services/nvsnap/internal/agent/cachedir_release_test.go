@@ -175,7 +175,7 @@ func TestCachedirFetchedUnusableCaptureReleasesItsRank(t *testing.T) {
 	if err := c.endCachedirRank(ctx, "f", 0, 5, gen, true); err != nil {
 		t.Fatal(err)
 	}
-	if err := a.installStagedCachedir(id, filepath.Join(staging.config.CheckpointDir, id)); err == nil {
+	if err := a.installStagedCachedir(id, filepath.Join(staging.config.CheckpointDir, id), genOf(t, filepath.Join(staging.config.CheckpointDir, id))); err == nil {
 		t.Fatal("an unusable fetched capture was installed")
 	}
 	if d := getRecord(t, a, cachedirRecordName("f")); d["rank.0"] != "" {

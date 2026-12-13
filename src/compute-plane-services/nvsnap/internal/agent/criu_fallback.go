@@ -1616,8 +1616,12 @@ func (c *criuAutoRestorer) considerFallbackFetch(ctx context.Context, pod *corev
 		return
 	}
 	if _, err := os.Stat(filepath.Join(c.a.cachedirReadyDir(id), webhook.FallbackReadyFile)); err == nil {
-		if _, err := validCachedirCapture(filepath.Join(c.a.config.CheckpointDir, id)); err == nil {
-			return
+		dir := filepath.Join(c.a.config.CheckpointDir, id)
+		if _, err := validCachedirCapture(dir); err == nil {
+			gen, gerr := cachedirGeneration(dir)
+			if want, werr := c.a.recordedCachedirGeneration(ctx, id); gerr == nil && werr == nil && gen == want {
+				return
+			}
 		}
 	}
 	// A capture marked ready that is not whole (from when the cachedir was

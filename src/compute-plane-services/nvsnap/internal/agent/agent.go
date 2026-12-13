@@ -471,6 +471,9 @@ type Agent struct {
 	// enabled; populated by startRootfsCapture before the webhook
 	// server starts.
 	kubeClient kubernetes.Interface
+	// recordedGen, when set (tests), stands in for the rank record a
+	// cachedir fetch reads its generation from (recordedCachedirGeneration).
+	recordedGen func(ctx context.Context, id string) (string, error)
 
 	// dynClient reads custom resources (grove_replicas.go); nil without
 	// a kube client.
@@ -1283,6 +1286,12 @@ func (a *Agent) checkpointManifestHandler(w http.ResponseWriter, r *http.Request
 			http.Error(w, "checkpoint not found", http.StatusNotFound)
 			return
 		}
+	}
+	// A fetch names the generation its record names; any other is refused,
+	// listing included (S3: the peer serves only the generation asked for).
+	if want := r.URL.Query().Get(cachedirGenerationParam); cachedir && want != "" && want != generation {
+		http.Error(w, "this node holds another generation of the capture", http.StatusConflict)
+		return
 	}
 	serves, ok := a.peerServes(w, r, id, true)
 	if !ok {

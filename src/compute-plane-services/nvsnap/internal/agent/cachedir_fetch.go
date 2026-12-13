@@ -36,10 +36,13 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
+
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 )
@@ -204,7 +207,11 @@ func dropCachedirContent(dir string) {
 // manifest names what a capture may not hold) is unusable here and
 // everywhere it is served from: its rank is released for a recapture
 // (invalidateCachedirCapture), once the lock is let go.
-func (a *Agent) publishHeldCachedir(id string) (done bool, err error) {
+//
+// A capture of another generation than want (the one the rank record
+// names) is not done either: its marker is withdrawn and the recorded
+// generation fetched in its place.
+func (a *Agent) publishHeldCachedir(id, want string) (done bool, err error) {
 	dir := filepath.Join(a.config.CheckpointDir, id)
 	var invalid error
 	var invalidGen string
@@ -225,17 +232,70 @@ func (a *Agent) publishHeldCachedir(id string) (done bool, err error) {
 		}
 		return false, a.withdrawCachedirReady(id)
 	}
+	if gen, gerr := cachedirGeneration(dir); gerr != nil || gen != want {
+		return false, a.withdrawCachedirReady(id)
+	}
 	return true, a.publishCachedirLocked(id)
+}
+
+// errNoRecordedGeneration: the rank record of a capture names no complete
+// generation of it, so nothing of it may be fetched or marked ready.
+var errNoRecordedGeneration = errors.New("the rank record names no complete generation of the capture")
+
+// recordedCachedirGeneration is the generation of capture id its rank
+// record names complete: the only one a fetch of it may bring.
+func (a *Agent) recordedCachedirGeneration(ctx context.Context, id string) (string, error) {
+	if a.recordedGen != nil {
+		return a.recordedGen(ctx, id)
+	}
+	key, ordinal, ok := parseFallbackCaptureID(id)
+	if !ok {
+		return "", fmt.Errorf("%s is not a cachedir capture id", id)
+	}
+	if a.kubeClient == nil {
+		return "", errors.New("no API client to read the rank record")
+	}
+	rec, err := a.kubeClient.CoreV1().ConfigMaps(a.criuFailedNamespace()).Get(ctx, cachedirRecordName(key), metav1.GetOptions{})
+	if err != nil {
+		return "", err
+	}
+	n := strconv.Itoa(ordinal)
+	gen := rec.Data["gen."+n]
+	if rec.Data["rank."+n] != cachedirComplete || rec.Data["format."+n] != cachedirFormat || gen == "" {
+		return "", errNoRecordedGeneration
+	}
+	return gen, nil
+}
+
+// cachedirGenKey carries, in a fetch's context, the generation of the
+// cachedir capture it may bring (fetchFromPeer).
+type cachedirGenKey struct{}
+
+// wantedCachedirGeneration is the generation ctx's fetch may bring; "" for
+// none named.
+func wantedCachedirGeneration(ctx context.Context) string {
+	g, _ := ctx.Value(cachedirGenKey{}).(string)
+	return g
 }
 
 // ensureCachedirLocal brings capture id to this node and marks it ready:
 // at once when this node holds it whole; otherwise fetched into a staging
 // directory of its own and installed (installStagedCachedir). A fetch
 // that fails removes its staging directory and nothing else.
+//
+// Only the generation the rank record names is brought or marked ready
+// (recordedCachedirGeneration): every peer is asked for it and refuses
+// another, and what is fetched is checked to be of it before it is
+// installed. A capture with no recorded generation is not fetched.
 func (a *Agent) ensureCachedirLocal(ctx context.Context, id string) error {
+	want, err := a.recordedCachedirGeneration(ctx, id)
+	if err != nil {
+		return fmt.Errorf("capture %s is not fetched: %w", id, err)
+	}
+	ctx = context.WithValue(ctx, cachedirGenKey{}, want)
 	// One fetch of a capture at a time: the next finds it here.
 	defer lockLocalFetch(id)()
-	if done, err := a.publishHeldCachedir(id); done || err != nil {
+	if done, err := a.publishHeldCachedir(id, want); done || err != nil {
 		if done && err == nil && a.config.CatalogURL != "" {
 			// As EnsureLocal's same-node hit: the catalog may have
 			// forgotten this node since an agent restart.
@@ -261,7 +321,13 @@ func (a *Agent) ensureCachedirLocal(ctx context.Context, id string) error {
 	if err := a.ensureLocalIn(ctx, stage, id, false); err != nil {
 		return err
 	}
-	if err := a.installStagedCachedir(id, filepath.Join(stage, id)); err != nil {
+	// The record again, as it is now: a recapture recorded during the
+	// download supersedes what was downloaded.
+	now, err := a.recordedCachedirGeneration(ctx, id)
+	if err != nil {
+		return fmt.Errorf("capture %s is not installed: %w", id, err)
+	}
+	if err := a.installStagedCachedir(id, filepath.Join(stage, id), now); err != nil {
 		return err
 	}
 	// A source only once the capture is published here.
@@ -279,7 +345,10 @@ func (a *Agent) ensureCachedirLocal(ctx context.Context, id string) error {
 // came first) is kept and the staged one dropped. The staged capture is
 // checked before anything in the directory changes, and the directory
 // again before it is marked (publishCachedirLocked).
-func (a *Agent) installStagedCachedir(id, staged string) error {
+//
+// Both are of generation want, the recorded one: a directory holding
+// another is replaced, and a staged capture of another is refused.
+func (a *Agent) installStagedCachedir(id, staged, want string) error {
 	var invalid error
 	var invalidGen string
 	defer func() {
@@ -290,7 +359,12 @@ func (a *Agent) installStagedCachedir(id, staged string) error {
 	defer lockCachedirDir(id)()
 	dir := filepath.Join(a.config.CheckpointDir, id)
 	if _, err := validCachedirCapture(dir); err == nil {
-		return a.publishCachedirLocked(id)
+		if gen, gerr := cachedirGeneration(dir); gerr == nil && gen == want {
+			return a.publishCachedirLocked(id)
+		}
+	}
+	if gen, err := cachedirGeneration(staged); err != nil || gen != want {
+		return fmt.Errorf("the fetched capture is of generation %q, the record names %q (%v)", gen, want, err)
 	}
 	if err := completeCachedirCapture(staged); err != nil {
 		if gen, gerr := cachedirGeneration(staged); gerr == nil {

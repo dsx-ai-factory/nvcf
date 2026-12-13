@@ -538,12 +538,16 @@ func (a *Agent) fetchFromPeer(ctx context.Context, peerURL string, alternateURLs
 	if err != nil {
 		return err
 	}
-	// A cachedir capture is fetched of one generation: the manifest
-	// response names it, every file is asked of it, and the manifest
-	// fetched must be the one it names.
+	// A cachedir capture is fetched of one generation, the one its rank
+	// record names (wantedCachedirGeneration): the manifest response
+	// names it, every file is asked of it, and the manifest fetched must
+	// be the one it names.
 	cachedir := strings.HasPrefix(checkpointID, webhook.FallbackCapturePrefix)
 	if cachedir && m.Generation == "" {
 		return fmt.Errorf("peer %s lists cachedir capture %s without its generation", peerURL, checkpointID)
+	}
+	if want := wantedCachedirGeneration(ctx); cachedir && m.Generation != want {
+		return fmt.Errorf("peer %s holds generation %s of cachedir capture %s; the record names %q", peerURL, m.Generation, checkpointID, want)
 	}
 
 	if err := os.MkdirAll(destDir, 0o755); err != nil {
@@ -602,6 +606,9 @@ func (a *Agent) fetchFromPeer(ctx context.Context, peerURL string, alternateURLs
 // getPeerManifest asks a peer agent for its file list of checkpointID.
 func getPeerManifest(ctx context.Context, peerURL, checkpointID string) (*peerManifest, error) {
 	manifestURL := fmt.Sprintf("%s/v1/checkpoints/%s/manifest", peerURL, url.PathEscape(checkpointID))
+	if want := wantedCachedirGeneration(ctx); want != "" {
+		manifestURL += "?" + cachedirGenerationParam + "=" + url.QueryEscape(want)
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, manifestURL, http.NoBody)
 	if err != nil {
 		return nil, err

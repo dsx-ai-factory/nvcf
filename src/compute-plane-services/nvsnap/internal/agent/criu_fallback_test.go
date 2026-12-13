@@ -45,6 +45,7 @@ func fallbackAgent(t *testing.T, objs ...corev1.ConfigMap) (*Agent, *fake.Client
 	}
 	a.kubeClient = cs
 	a.config.NodeName = "n0"
+	a.recordedGen = nil // the rank record itself
 	return a, cs
 }
 
