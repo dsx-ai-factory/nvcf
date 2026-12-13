@@ -133,8 +133,13 @@ cluster's bulk data by itself:
 | Restore overlays | `<dataRoot>/overlays` | `agent.hostPaths.nvsnapOverlays` |
 | Model volume binds (`agent.modelVolume`) | `<dataRoot>/models` | `agent.hostPaths.nvsnapModels` |
 | Node model cache (`agent.nodeModelCache`) | `<dataRoot>/model-cache` | `agent.nodeModelCache.root` |
+| Tool logs: a failed tool's output, on the node only ([Reading a tool log](RUNBOOK.md#reading-a-tool-log)) | `<dataRoot>/tool-logs` | `agent.hostPaths.toolLogs` |
 
-When every override is set, `agent.dataRoot` is not needed.
+When every override is set, `agent.dataRoot` is not needed. A release that
+set every path before the tool log directory existed, and no
+`agent.dataRoot`, sets `agent.hostPaths.toolLogs` on upgrade: the render
+asks for `agent.dataRoot` otherwise. The chart refuses a tool log path that
+contains, or lies under, the checkpoints path.
 
 The data never goes on the container runtime's image filesystem
 (`/var/lib/containerd`, `/var/lib/containers`). Image pulls and nvsnap's

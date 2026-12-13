@@ -419,7 +419,7 @@ agent:
     # kubelet volume (ext4 or xfs) qualifies.
     nvsnapOverlays: ""
     # Tool logs: what a failed tool (CRIU, gpushare, ...) printed, kept on
-    # the node for an operator to read (docs/RUNBOOK.md, "Reading a tool
+    # the node for an operator to read (docs/operate/RUNBOOK.md, "Reading a tool
     # log"). A directory of its own: never one under checkpoints, which the
     # node's rails serve exports and the L2 tier copies off the node.
     toolLogs: ""

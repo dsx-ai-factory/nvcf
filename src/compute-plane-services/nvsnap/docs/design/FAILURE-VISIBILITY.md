@@ -167,11 +167,19 @@ record its run belongs to (a checkpoint ID, a pod UID, or `unattributed`),
 and the step with a unique suffix. Its file is, on that node:
 
 ```text
-<checkpoint dir>/.logs/<record>/<step>.log
+<tool log dir>/<record>/<step>.log
 ```
 
-`<checkpoint dir>` is the agent's `--checkpoint-dir`
-(`/var/lib/nvsnap/checkpoints` in the agent container by default). Each
+`<tool log dir>` is the agent's `--tool-log-dir`
+(`/var/lib/nvsnap/tool-logs` in the agent container; on the host,
+`agent.hostPaths.toolLogs`, by default `<dataRoot>/tool-logs`). It is a
+directory of its own, mounted by the agent container alone. The agent
+refuses to start when it lies under, or contains, a directory whose
+contents leave the node or reach a pod, the checkpoint directory above all,
+which the node's rails serve exports and L2 copies
+(`Config.CheckToolLogDir`), and the chart refuses to render one that nests
+with the checkpoints. A failed capture's own logs (CRIU's `dump.log`) are
+kept there too, under `.failed-logs/<capture>`, the newest 20. Each
 file is mode 0600 and holds the tool's stdout and stderr as written, up to
 8 MiB: past that, the first and last 4 MiB, with a line saying how much was
 left out (`toollog.MaxBytes`). A checkpoint's logs are removed with the
@@ -184,7 +192,7 @@ To read one, on the node the ref names:
 agent=$(kubectl -n nvsnap-system get pods -l app=nvsnap-agent \
   --field-selector spec.nodeName=<node> -o name)
 kubectl -n nvsnap-system exec "$agent" -c agent -- \
-  cat /var/lib/nvsnap/checkpoints/.logs/<record>/<step>.log
+  cat /var/lib/nvsnap/tool-logs/<record>/<step>.log
 ```
 
 ### What a failure no longer says

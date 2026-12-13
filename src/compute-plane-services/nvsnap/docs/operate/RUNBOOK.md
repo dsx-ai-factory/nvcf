@@ -134,7 +134,7 @@ until its record is retired, 7 days after its last use. Failures of the workload
    failure (`<ns>/<pod> failed:` and its codes). `GPUSHARE_BUSY` means GPU work never drained: requests kept reaching
    the engine during the capture.
 2. The node keeps the failed capture's logs (newest 20), including the GPU tool's whole output:
-   `kubectl -n nvsnap-system exec <agent> -c agent -- ls /var/lib/nvsnap/checkpoints/.failed-logs`.
+   `kubectl -n nvsnap-system exec <agent> -c agent -- ls /var/lib/nvsnap/tool-logs/.failed-logs`.
    The record keeps the instance's `captureEvidence` ([Failure evidence on the record](#failure-evidence-on-the-record)).
 3. `gpushare-failed`: the record's `gpushareFailure` (last termination) and `gpushareEvidence` (times, probe shapes,
    last 20 events, failure signatures). When the pods admitted without the library fail too (`without the library
@@ -152,10 +152,13 @@ reply. A failure names it as `log=<node>/<record>/<step>`. Read it on that node'
 
 ```sh
 agent=$(kubectl -n nvsnap-system get pods -l app=nvsnap-agent --field-selector spec.nodeName=<node> -o name)
-kubectl -n nvsnap-system exec "$agent" -c agent -- cat /var/lib/nvsnap/checkpoints/.logs/<record>/<step>.log
+kubectl -n nvsnap-system exec "$agent" -c agent -- cat /var/lib/nvsnap/tool-logs/<record>/<step>.log
 ```
 
-A checkpoint's tool logs go with it; others are kept 7 days.
+A checkpoint's tool logs go with it; others are kept 7 days. The tool logs have a directory of their own
+(`agent.hostPaths.toolLogs`, by default `<dataRoot>/tool-logs`), outside the checkpoints the node serves to other
+nodes; an agent whose `--tool-log-dir` nests with a served directory exits at startup with
+`invalid tool log directory`.
 
 ### Failure evidence on the record
 
@@ -362,7 +365,7 @@ thaws pods held for a capture and deletes a pod, for its controller to replace, 
   kubelet root; `kubectl -n nvsnap-system port-forward <agent> 8081`, then `curl -s localhost:8081/health`, gives the
   verdict (`DATA_FS_BLOCKED`) and the tool log holding its reason and directories ([Reading a tool log](#reading-a-tool-log)).
 - **Fix:** remove the per-path overrides (`agent.hostPaths.checkpoints`, `nvsnapCache`, `nvsnapStaging`,
-  `nvsnapOverlays`, `nvsnapModels`, `agent.nodeModelCache.root`) so they derive from `agent.dataRoot`, or point
+  `nvsnapOverlays`, `nvsnapModels`, `toolLogs`, `agent.nodeModelCache.root`) so they derive from `agent.dataRoot`, or point
   `agent.dataRoot` at another local disk, then upgrade and clean the old directories
   ([Moving data](INSTALL.md#moving-data)).
 - **Data on a small disk:** `nvsnap_agent_data_fs_smaller_than_image` 1 means the data sits on a smaller filesystem than
