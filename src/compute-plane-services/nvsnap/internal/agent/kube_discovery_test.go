@@ -1999,3 +1999,46 @@ func TestCRIUAutoRestore_RestoredBeforeRestartRouteFailsClosed(t *testing.T) {
 		t.Errorf("the unreachable worker's pod is left (get: %v), want it deleted", gerr)
 	}
 }
+
+// Past groupWriteCap tokens a record drops those older than any writer's
+// retry window, and never one a writer may still retry: the record stays
+// bounded under tens of workers without evicting a live token.
+func TestNoteGroupWriteCapsTokensOutsideTheRetryWindow(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0)
+	window := 2 * (groupRecordRetry.total + groupRecordWriteTimeout)
+	count := func(d map[string]string) int {
+		n := 0
+		for k := range d {
+			if strings.HasPrefix(k, groupWritePrefix) {
+				n++
+			}
+		}
+		return n
+	}
+	d := map[string]string{}
+	for i := 0; i < groupWriteCap; i++ {
+		d[fmt.Sprintf("%sold%04d", groupWritePrefix, i)] = strconv.FormatInt(now.Add(-window-time.Minute).Unix(), 10)
+	}
+	for i := 0; i < 100; i++ {
+		d[fmt.Sprintf("%slive%04d", groupWritePrefix, i)] = strconv.FormatInt(now.Add(-window+time.Second).Unix(), 10)
+	}
+	noteGroupWrite(d, "new", now)
+	if n := count(d); n != 101 {
+		t.Errorf("%d tokens kept past the cap, want the 100 in the retry window and the new one", n)
+	}
+	// Under the cap, a token past the window is kept for the clocks' skew.
+	d = map[string]string{groupWritePrefix + "skew": strconv.FormatInt(now.Add(-window-time.Minute).Unix(), 10)}
+	noteGroupWrite(d, "new", now)
+	if count(d) != 2 {
+		t.Errorf("under the cap a token within groupWriteTTL was dropped: %v", d)
+	}
+	// Every token in the window stays, however many.
+	d = map[string]string{}
+	for i := 0; i < 2*groupWriteCap; i++ {
+		d[fmt.Sprintf("%slive%04d", groupWritePrefix, i)] = strconv.FormatInt(now.Unix(), 10)
+	}
+	noteGroupWrite(d, "new", now)
+	if n := count(d); n != 2*groupWriteCap+1 {
+		t.Errorf("%d tokens kept, want every live one", n)
+	}
+}

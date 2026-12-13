@@ -2153,9 +2153,9 @@ const groupWritePrefix = "write."
 // its token back only within its own retry loop: the token is written no
 // earlier than the call starts, and every attempt of the call, its reads
 // included, ends within groupRecordRetry.total of that (one context bounds
-// them all), 60s as set. Tokens are dropped by age alone, never by count,
-// so no number of writes by other agents evicts a token whose writer may
-// still retry. noteGroupWrite uses the larger of this and twice the sum of
+// them all), 60s as set. No number of writes by other agents evicts a
+// token whose writer may still retry: past groupWriteCap tokens, only
+// those older than every writer's retry window go early. noteGroupWrite uses the larger of this and twice the sum of
 // groupRecordRetry.total and groupRecordWriteTimeout; the 10 minutes leave
 // about 9 for the clocks of the agents that write the record to differ. A
 // token takes about 30 bytes, so a record reaches the 1 MiB ConfigMap limit
@@ -2170,10 +2170,21 @@ func newGroupWriteToken() string {
 	return hex.EncodeToString(b)
 }
 
+// groupWriteCap is the number of write tokens past which a record keeps
+// only the tokens whose writers may still retry (noteGroupWrite): tens of
+// workers, each writing a few times a minute, stay below it within
+// groupWriteTTL.
+const groupWriteCap = 512
+
 // noteGroupWrite records token on group record d, and drops the tokens
-// older than groupWriteTTL.
+// older than groupWriteTTL. Past groupWriteCap tokens it drops, too, those
+// older than any writer's retry window (twice groupRecordRetry.total plus
+// groupRecordWriteTimeout), giving up the margin for clock skew only then;
+// a token whose writer may still retry is never dropped.
 func noteGroupWrite(d map[string]string, token string, now time.Time) {
-	ttl := max(groupWriteTTL, 2*(groupRecordRetry.total+groupRecordWriteTimeout))
+	window := 2 * (groupRecordRetry.total + groupRecordWriteTimeout)
+	ttl := max(groupWriteTTL, window)
+	n := 0
 	for k, v := range d {
 		if !strings.HasPrefix(k, groupWritePrefix) {
 			continue
@@ -2181,6 +2192,15 @@ func noteGroupWrite(d map[string]string, token string, now time.Time) {
 		at, err := strconv.ParseInt(v, 10, 64)
 		if err != nil || now.Sub(time.Unix(at, 0)) > ttl {
 			delete(d, k)
+			continue
+		}
+		n++
+	}
+	if n >= groupWriteCap {
+		for k, v := range d {
+			if at, _ := strconv.ParseInt(v, 10, 64); strings.HasPrefix(k, groupWritePrefix) && now.Sub(time.Unix(at, 0)) > window {
+				delete(d, k)
+			}
 		}
 	}
 	d[groupWritePrefix+token] = strconv.FormatInt(now.Unix(), 10)
