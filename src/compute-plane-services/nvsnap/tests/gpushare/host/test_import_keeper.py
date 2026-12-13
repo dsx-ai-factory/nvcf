@@ -21,9 +21,18 @@ test_fd_identity.py). The test checks that:
     that registers after the import is still found, through the
     keeper's copy; with no keeper, nothing is kept and "quiesce"
     refuses; the keeper's reference goes with the import;
-  * 1000 export, lease and fork cycles, under the same limit, leave the
-    app's fd count as it was, and a fork child keeps every number it
-    inherited;
+  * 1000 import, export, lease, fork, fork+exec and quiesce cycles,
+    under the same limit, unconfined, with kcmp denied, with pidfd_getfd
+    denied and with both denied (RuntimeDefault), leave the app's fd count
+    as it was; a fork child keeps every number it inherited, and an
+    exec'd child inherits no fd of the shim's;
+  * a fork at the instant the shim closes a global fd (a lease ending, a
+    failed control socket) leaves the child's app file at that number;
+    no close() of such a variable exists outside shim_fd_close; a child
+    made without atfork handlers forgets the inherited lease;
+  * a handoff that fails (a full fd table, busy senders) leaves only its
+    import or export unkept: "void 0" and "quiesce" refuse, naming it,
+    while it lives, and pass once it is released; the keeper stays up;
   * the shim never closes, dup2s over or writes to a number the app owns
     (a test hook over every close, dup2, dup3, write, writev and sendmsg
     the shim makes in the app's table), through an import, quiesce,
@@ -846,6 +855,59 @@ int main(int argc, char **argv)
         printf("lease_num=%d %s child_status=%d\n", lnum, o, st);
         return 0;
     }
+    if (!strcmp(c, "forkexeccycles")) {
+        /* A fork child that uses the shim (an import), then execs a shell
+         * that counts its own fds: the exec'd image inherits none of the
+         * shim's (only stdio and its own directory, 4). */
+        limit96();
+        start_ctl();
+        int n0 = settled_count(), bad = 0, leaked = 0;
+        for (int i = 0; i < 1000 && !bad; i++) {
+            pid_t k = fork();
+            if (k < 0) { bad = i + 1; break; }
+            if (!k) {
+                CUmemGenericAllocationHandle h = 0;
+                if (imp_one(&h)) _exit(6);
+                execl("/bin/sh", "sh", "-c", "[ \"$(ls /proc/self/fd | wc -l)\" -le 4 ] || exit 5", (char *)NULL);
+                _exit(9);
+            }
+            int st = 0;
+            if (waitpid(k, &st, 0) != k || !WIFEXITED(st)) bad = i + 1;
+            else if (WEXITSTATUS(st) == 5) leaked++;
+            else if (WEXITSTATUS(st)) bad = i + 1;
+        }
+        printf("exec_saw_extra_fds=%d ", leaked);
+        cycles_result(n0, bad);
+        return 0;
+    }
+    if (!strcmp(c, "quiescecycles")) {
+        /* hold, quiesce, resume; with an export the app keeps, and an
+         * import of an exporter no one knows released before each. */
+        limit96();
+        start_ctl();
+        CUmemAllocationProp pr = { .type = CU_MEM_ALLOCATION_TYPE_PINNED,
+                                   .requestedHandleTypes = CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR,
+                                   .location = { .type = CU_MEM_LOCATION_TYPE_DEVICE, .id = 0 } };
+        int n0 = settled_count(), bad = 0;  /* before the export: its fd is closed at the end */
+        CUmemGenericAllocationHandle he = 0;
+        int ef = -1;
+        if (w_mem_create(&he, 2 << 20, &pr, 0) || w_export(&ef, he, CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR, 0)) return 3;
+        char why[160] = "";
+        for (int i = 0; i < 1000 && !bad; i++) {
+            CUmemGenericAllocationHandle h = 0;
+            if (imp_one(&h)) { bad = i + 1; break; }
+            w_release(h);
+            if (ctl("hold", rep, sizeof(rep)) || ctl("quiesce", rep, sizeof(rep)) || strncmp(rep, "ok", 2))
+                bad = i + 1, snprintf(why, sizeof(why), "%s", rep);
+            ctl("resume", rep, sizeof(rep));
+        }
+        close(ef);
+        w_release(he);
+        sp(why);
+        printf("why=%s kstate=%s ", why[0] ? why : "none", kstate_name[kget()]);
+        cycles_result(n0, bad);
+        return 0;
+    }
     if (!strcmp(c, "leasefork")) {
         /* An ordinary app: the control thread ends a lease ("resume" after
          * "hold"); between its close of the lease pidfd and anything after
@@ -966,11 +1028,19 @@ class ImportKeeper(unittest.TestCase):
 
     # Imports.
 
-    def test_1000_import_release_cycles_under_96_fds_leave_the_app_its_fds(self):
-        self.check_cycles("emfile")
+    # Every environment: unconfined, kcmp denied, pidfd_getfd denied (the
+    # socket handoff), both denied (RuntimeDefault without CAP_SYS_PTRACE).
+    ENVS = ("none", "nokcmp", "nogetfd", "rtd")
 
-    def test_1000_import_release_cycles_under_96_fds_leave_the_app_its_fds_kcmp_denied(self):
-        self.check_cycles("emfile", "nokcmp")
+    def check_cycles_everywhere(self, case):
+        outs = {}
+        for env in self.ENVS:
+            with self.subTest(env=env):
+                outs[env] = self.check_cycles(case, env)
+        return outs
+
+    def test_1000_import_release_cycles_under_96_fds_leave_the_app_its_fds(self):
+        self.check_cycles_everywhere("emfile")
 
     def check_count(self, *mode):
         out = self.probe("count", *mode)
@@ -1024,24 +1094,22 @@ class ImportKeeper(unittest.TestCase):
     # Exports, leases and forks: N cycles.
 
     def test_1000_export_cycles_under_96_fds(self):
-        self.check_cycles("expcycles")
-
-    def test_1000_export_cycles_under_96_fds_kcmp_denied(self):
-        self.check_cycles("expcycles", "nokcmp")
+        self.check_cycles_everywhere("expcycles")
 
     def test_1000_lease_cycles_under_96_fds(self):
-        self.check_cycles("leasecycles")
-
-    def test_1000_lease_cycles_under_96_fds_kcmp_denied(self):
-        self.check_cycles("leasecycles", "nokcmp")
+        self.check_cycles_everywhere("leasecycles")
 
     def test_1000_fork_cycles_under_96_fds(self):
-        out = self.check_cycles("forkcycles")
-        self.assertEqual(out["inherited_closed"], "0", "a fork child closed a number it inherited: %s" % out)
+        for env, out in self.check_cycles_everywhere("forkcycles").items():
+            self.assertEqual(out["inherited_closed"], "0", "a fork child closed a number it inherited (%s): %s" % (env, out))
 
-    def test_1000_fork_cycles_under_96_fds_kcmp_denied(self):
-        out = self.check_cycles("forkcycles", "nokcmp")
-        self.assertEqual(out["inherited_closed"], "0", "a fork child closed a number it inherited: %s" % out)
+    def test_1000_fork_exec_cycles_under_96_fds(self):
+        for env, out in self.check_cycles_everywhere("forkexeccycles").items():
+            self.assertEqual(out["exec_saw_extra_fds"], "0", "an exec'd child inherited a shim fd (%s): %s" % (env, out))
+
+    def test_1000_quiesce_cycles_under_96_fds(self):
+        for env, out in self.check_cycles_everywhere("quiescecycles").items():
+            self.assertEqual((out["why"], out["kstate"]), ("none", "up"), "(%s): %s" % (env, out))
 
     # R1': the shim never touches a number the app owns.
 
