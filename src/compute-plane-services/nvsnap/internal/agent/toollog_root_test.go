@@ -34,8 +34,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/sirupsen/logrus"
-
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/toollog"
 )
 
@@ -249,16 +247,26 @@ func TestRailsServe_ExportsNoToolLog(t *testing.T) {
 	}
 }
 
-// A failed capture's logs (CRIU's dump.log: tool output) are kept in the
-// tool log directory: every call that keeps them, outside tests, passes
-// toollog.Root() as the root, never a served directory.
-func TestFailedCaptureLogs_KeptInToolLogDir(t *testing.T) {
-	files, err := filepath.Glob("*.go")
-	if err != nil {
-		t.Fatal(err)
+// The tool log is the only writer into its directory. Outside
+// internal/toollog, no production code names it: nothing reads
+// toollog.Root, and the tool log directory setting (ToolLogDir,
+// toolLogDir) is read only where it is configured, checked or measured,
+// never where a file could be made under it.
+func TestToolLogDir_OnlyToollogWrites(t *testing.T) {
+	allowed := map[string]bool{
+		"ConfigureToolLog": true, "toolLogDir": true, "CheckToolLogDir": true, "DataDirs": true,
+		"main": true, // the --tool-log-dir flag
+	}
+	var files []string
+	for _, dir := range []string{".", "../../cmd/agent"} {
+		m, err := filepath.Glob(filepath.Join(dir, "*.go"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		files = append(files, m...)
 	}
 	fset := token.NewFileSet()
-	calls := 0
+	seen := 0
 	for _, f := range files {
 		if strings.HasSuffix(f, "_test.go") {
 			continue
@@ -267,49 +275,29 @@ func TestFailedCaptureLogs_KeptInToolLogDir(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		ast.Inspect(file, func(n ast.Node) bool {
-			call, ok := n.(*ast.CallExpr)
+		for _, decl := range file.Decls {
+			fn, ok := decl.(*ast.FuncDecl)
 			if !ok {
+				continue
+			}
+			ast.Inspect(fn, func(n ast.Node) bool {
+				switch x := n.(type) {
+				case *ast.SelectorExpr:
+					if exprString(x) == "toollog.Root" {
+						t.Errorf("%s: %s reads toollog.Root: only internal/toollog writes under the tool log directory", fset.Position(x.Pos()), fn.Name.Name)
+					}
+					if x.Sel.Name == "ToolLogDir" || x.Sel.Name == "toolLogDir" {
+						seen++
+						if !allowed[fn.Name.Name] {
+							t.Errorf("%s: %s reads the tool log directory: only internal/toollog writes under it", fset.Position(x.Pos()), fn.Name.Name)
+						}
+					}
+				}
 				return true
-			}
-			fn, ok := call.Fun.(*ast.Ident)
-			if !ok || (fn.Name != "keepFailedCapture" && fn.Name != "keepFailureLogs") || len(call.Args) == 0 {
-				return true
-			}
-			if f == "failure_logs.go" && fn.Name == "keepFailureLogs" {
-				return true // keepFailedCapture passes its own root on
-			}
-			calls++
-			got := exprString(call.Args[0])
-			if c, ok := call.Args[0].(*ast.CallExpr); ok {
-				got = exprString(c.Fun) + "()"
-			}
-			if got != "toollog.Root()" {
-				t.Errorf("%s: %s keeps a failed capture's logs under %s, not toollog.Root()", fset.Position(call.Pos()), fn.Name, got)
-			}
-			return true
-		})
+			})
+		}
 	}
-	if calls == 0 {
-		t.Error("no call keeps a failed capture's logs: the check went stale")
-	}
-	// And keepFailedCapture puts them under that root.
-	logRoot, ckpt := t.TempDir(), t.TempDir()
-	dir := filepath.Join(ckpt, "abc__20261213-000000")
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, "dump.log"), []byte("criu output\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	_ = keepFailedCapture(logRoot, dir, nil, logrus.NewEntry(logrus.New()))
-	if _, err := os.Stat(filepath.Join(logRoot, failureLogsDir, "abc__20261213-000000", "dump.log")); err != nil {
-		t.Errorf("dump.log not kept under the tool log directory: %v", err)
-	}
-	if _, err := os.Stat(filepath.Join(ckpt, failureLogsDir)); !os.IsNotExist(err) {
-		t.Errorf("a failed-logs directory under the checkpoints: %v", err)
-	}
-	if got := keepFailureLogs("", dir, logrus.NewEntry(logrus.New())); got != "" {
-		t.Errorf("no tool log directory kept the logs in %q", got)
+	if seen == 0 {
+		t.Error("no read of the tool log directory found: the check went stale")
 	}
 }

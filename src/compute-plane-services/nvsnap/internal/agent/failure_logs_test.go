@@ -4,20 +4,26 @@
 package agent
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
-	"time"
 
 	"github.com/sirupsen/logrus"
+
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/toollog"
 )
 
-func TestKeepFailureLogs(t *testing.T) {
-	root := t.TempDir()
-	dir := filepath.Join(root, "abc__20261016-171936")
-	for name, body := range map[string]string{"dump.log": "Error (criu/x.c:1): boom", "pages-1.img": "image", "sub/restore.log": "r"} {
-		p := filepath.Join(dir, name)
+// failedCaptureDir is a failed capture's directory: CRIU's dump.log, a
+// nested log, an image, and a log that is a symlink to a file outside.
+func failedCaptureDir(t *testing.T, name string) (dir, outside string) {
+	t.Helper()
+	dir = filepath.Join(t.TempDir(), name)
+	for f, body := range map[string]string{"dump.log": "Error (criu/x.c:1): boom", "pages-1.img": "image", "sub/restore.log": "r"} {
+		p := filepath.Join(dir, f)
 		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -25,55 +31,108 @@ func TestKeepFailureLogs(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	keepFailureLogs(root, dir, logrus.NewEntry(logrus.New()))
-	kept := filepath.Join(root, failureLogsDir, "abc__20261016-171936")
-	if b, err := os.ReadFile(filepath.Join(kept, "dump.log")); err != nil || string(b) != "Error (criu/x.c:1): boom" {
-		t.Fatalf("dump.log not kept: %q %v", b, err)
+	outside = filepath.Join(t.TempDir(), "host-file")
+	if err := os.WriteFile(outside, []byte("HOSTSECRET"), 0o600); err != nil {
+		t.Fatal(err)
 	}
-	if _, err := os.Stat(filepath.Join(kept, "sub", "restore.log")); err != nil {
-		t.Errorf("a nested log was not kept: %v", err)
+	if err := os.Symlink(outside, filepath.Join(dir, "evil.log")); err != nil {
+		t.Fatal(err)
 	}
-	if _, err := os.Stat(filepath.Join(kept, "pages-1.img")); !os.IsNotExist(err) {
-		t.Errorf("an image was kept with the logs: %v", err)
+	return dir, outside
+}
+
+// A failed capture's logs are kept in the tool log, 0600 files in 0700
+// directories under umask 002 and 022, images and symlinks left out, and
+// its error is returned as it was.
+func TestKeepFailedCapture_PrivateAndRegularOnly(t *testing.T) {
+	for _, mask := range []int{0o002, 0o022} {
+		root := t.TempDir()
+		if err := os.Chmod(root, 0o755); err != nil { // as a hostPath DirectoryOrCreate makes it
+			t.Fatal(err)
+		}
+		restore := toollog.Configure(root, "n0")
+		dir, _ := failedCaptureDir(t, "abc__20261016-171936")
+		old := syscall.Umask(mask)
+		in := errors.New("capture failed")
+		got := keepFailedCapture(dir, in, logrus.NewEntry(logrus.New()))
+		syscall.Umask(old)
+		restore()
+		if got != in {
+			t.Errorf("error became %v", got)
+		}
+		kept := filepath.Join(root, toollog.FailedDir, "abc__20261016-171936")
+		if b, err := os.ReadFile(filepath.Join(kept, "dump.log")); err != nil || string(b) != "Error (criu/x.c:1): boom" {
+			t.Errorf("umask %03o: dump.log not kept: %q %v", mask, b, err)
+		}
+		var files []string
+		_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+			if err != nil || p == root {
+				return nil
+			}
+			fi, _ := os.Lstat(p)
+			want := fs.FileMode(0o600)
+			if d.IsDir() {
+				want = fs.ModeDir | 0o700
+			} else {
+				rel, _ := filepath.Rel(kept, p)
+				files = append(files, rel)
+			}
+			if fi.Mode() != want {
+				t.Errorf("umask %03o: %s is %v, want %v", mask, p, fi.Mode(), want)
+			}
+			return nil
+		})
+		if fmt.Sprint(files) != "[dump.log sub_restore.log]" {
+			t.Errorf("umask %03o: kept %v, want the two regular logs", mask, files)
+		}
 	}
 }
 
-func TestPruneFailureLogs(t *testing.T) {
-	dir := t.TempDir()
-	now := time.Now()
-	for i := range 5 {
-		p := filepath.Join(dir, fmt.Sprintf("c%d", i))
-		if err := os.Mkdir(p, 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Chtimes(p, now, now.Add(time.Duration(i)*time.Minute)); err != nil {
-			t.Fatal(err)
-		}
-	}
-	pruneFailureLogs(dir, 3)
-	ents, _ := os.ReadDir(dir)
-	if len(ents) != 3 || ents[0].Name() != "c2" || ents[2].Name() != "c4" {
-		t.Errorf("kept %v, want the three newest", ents)
+// With no tool log configured nothing is kept anywhere, and the error is
+// returned as it was.
+func TestKeepFailedCapture_Unconfigured(t *testing.T) {
+	t.Cleanup(toollog.Configure("", "n0"))
+	dir, _ := failedCaptureDir(t, "abc")
+	in := errors.New("x")
+	if got := keepFailedCapture(dir, in, logrus.NewEntry(logrus.New())); got != in {
+		t.Errorf("error became %v", got)
 	}
 }
 
-// A failed capture keeps its logs and returns its error as it was: where
-// the tool's output is, is the error's LogRef (TestToolError_CodeNotOutput).
-func TestKeepFailedCapture_KeepsTheError(t *testing.T) {
-	root := t.TempDir()
-	dir := filepath.Join(root, "abc__20261122-233816")
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+// Failed captures' logs an earlier agent kept under the checkpoint
+// directory move into the tool log: each moved file leaves the served
+// directory, which keeps nothing else of them; other files stay.
+func TestMigrateLegacyFailedLogs(t *testing.T) {
+	root, ckpt := t.TempDir(), t.TempDir()
+	t.Cleanup(toollog.Configure(root, "n0"))
+	legacy := filepath.Join(ckpt, legacyFailedLogsDir)
+	run, outside := failedCaptureDir(t, "abc__20261122-233816")
+	if err := os.MkdirAll(legacy, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "dump.log"), []byte("criu"), 0o600); err != nil {
+	if err := os.Rename(run, filepath.Join(legacy, "abc__20261122-233816")); err != nil {
 		t.Fatal(err)
 	}
-	te := toolErrorOf(t.Context(), suspendArgs, exitError(t), "pid=811 hold: ok held\n")
-	in := fmt.Errorf("gpushare suspend: %w", te)
-	if got := keepFailedCapture(root, dir, in, logrus.NewEntry(logrus.New())); got != in {
-		t.Errorf("error became %q", got)
+	if n := migrateLegacyFailedLogs(ckpt, logrus.NewEntry(logrus.New())); n != 2 {
+		t.Errorf("moved %d files, want 2", n)
 	}
-	if _, err := os.Stat(filepath.Join(root, failureLogsDir, "abc__20261122-233816", "dump.log")); err != nil {
-		t.Errorf("the logs were not kept: %v", err)
+	if b, err := os.ReadFile(filepath.Join(root, toollog.FailedDir, "abc__20261122-233816", "dump.log")); err != nil || len(b) == 0 {
+		t.Errorf("dump.log not in the tool log: %v", err)
+	}
+	var left []string
+	_ = filepath.WalkDir(legacy, func(p string, d fs.DirEntry, err error) error {
+		if err == nil && !d.IsDir() {
+			left = append(left, filepath.Base(p))
+		}
+		return nil
+	})
+	if fmt.Sprint(left) != "[evil.log pages-1.img]" {
+		t.Errorf("left under the checkpoint directory: %v, want only the image and the symlink", left)
+	}
+	if b, _ := os.ReadFile(outside); string(b) != "HOSTSECRET" {
+		t.Error("the symlink's target was touched")
+	}
+	if n := migrateLegacyFailedLogs(t.TempDir(), logrus.NewEntry(logrus.New())); n != 0 {
+		t.Errorf("moved %d from a directory without legacy logs", n)
 	}
 }

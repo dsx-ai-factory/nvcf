@@ -84,9 +84,15 @@ func TestCaptureBounds(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(got) > MaxBytes+64 || !bytes.HasPrefix(got, big[:1024]) || !bytes.HasSuffix(got, big[len(big)-1024:]) ||
-		!bytes.Contains(got, []byte(fmt.Sprintf("%d bytes not kept", len(big)-MaxBytes))) {
-		t.Errorf("capped log of %d bytes", len(got))
+	var dropped int
+	i := bytes.Index(got, []byte("\n… "))
+	if i >= 0 {
+		_, _ = fmt.Sscanf(string(got[i+len("\n… "):]), "%d bytes not kept", &dropped)
+	}
+	gap := len(fmt.Sprintf("\n… %d bytes not kept …\n", dropped))
+	if len(got) > MaxBytes || !bytes.HasPrefix(got, big[:1024]) || !bytes.HasSuffix(got, big[len(big)-1024:]) ||
+		len(got)-gap+dropped != len(big) {
+		t.Errorf("capped log of %d bytes, %d said dropped, of %d", len(got), dropped, len(big))
 	}
 	n := 0
 	c.Lines(func(l []byte) { n++ })

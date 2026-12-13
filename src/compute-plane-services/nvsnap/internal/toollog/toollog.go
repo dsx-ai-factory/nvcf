@@ -18,7 +18,6 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -43,10 +42,15 @@ var cur atomic.Pointer[config]
 
 // Configure puts the logs under root, a directory of their own that
 // nothing serves or copies off the node (the agent's --tool-log-dir),
-// and names them for node. Until it is called, Write keeps nothing. It
-// returns a func that restores the configuration before it, for tests.
+// and names them for node. Until it is called, or with an empty root,
+// Write keeps nothing. It returns a func that restores the configuration
+// before it, for tests.
 func Configure(root, node string) (restore func()) {
-	prev := cur.Swap(&config{dir: root, node: node})
+	var next *config
+	if root != "" {
+		next = &config{dir: root, node: node}
+	}
+	prev := cur.Swap(next)
 	return func() { cur.Store(prev) }
 }
 
@@ -188,11 +192,7 @@ func (c *Capture) Lines(f func(line []byte)) {
 func (c *Capture) kept() [][]byte {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	out := [][]byte{c.head}
-	if dropped := c.total - int64(len(c.head)) - int64(len(c.tail.bytes())); dropped > 0 {
-		out = append(out, []byte(fmt.Sprintf("\n… %d bytes not kept …\n", dropped)))
-	}
-	return append(out, c.tail.bytes())
+	return bounded(c.head, c.tail.bytes(), c.total)
 }
 
 // tailBuf keeps the last max bytes written to it, in at most 2*max: the
@@ -247,8 +247,7 @@ func Write(ctx context.Context, step string, c *Capture) report.LogRef {
 // body. b past MaxBytes keeps its head and its end.
 func WriteBytes(ctx context.Context, step string, b []byte) report.LogRef {
 	if len(b) > MaxBytes {
-		gap := fmt.Sprintf("\n… %d bytes not kept …\n", len(b)-MaxBytes)
-		b = append(append(append([]byte(nil), b[:MaxBytes/2]...), gap...), b[len(b)-MaxBytes/2:]...)
+		return write(ctx, step, bounded(b[:MaxBytes/2], b[len(b)-MaxBytes/2:], int64(len(b)))...)
 	}
 	return write(ctx, step, b)
 }
@@ -268,30 +267,20 @@ func write(ctx context.Context, step string, parts ...[]byte) report.LogRef {
 			return report.LogRef{}
 		}
 	}
-	dir := filepath.Join(cfg.dir, ref.Record())
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return report.LogRef{}
-	}
-	f, err := os.OpenFile(filepath.Join(dir, ref.Step()+".log"), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600) //nolint:gosec // a name NewLogRef validated
+	capMu.Lock()
+	defer capMu.Unlock()
+	dir, err := privateDir(cfg.dir, ref.Record())
 	if err != nil {
 		return report.LogRef{}
 	}
-	var werr error
-	for _, b := range parts {
-		if _, werr = f.Write(b); werr != nil {
-			break
-		}
-	}
-	if cerr := f.Close(); werr == nil {
-		werr = cerr
-	}
-	if werr != nil {
-		_ = os.Remove(f.Name())
+	file := filepath.Join(dir, ref.Step()+".log")
+	if writeFile(file, parts) != nil {
 		return report.LogRef{}
 	}
 	// The record's directory is as recent as its last log (Sweep).
 	now := time.Now()
 	_ = os.Chtimes(dir, now, now)
+	enforceBounds(cfg.dir, file)
 	return ref
 }
 
@@ -330,11 +319,36 @@ func Sweep(before time.Time, keep func(record string) bool) int {
 	}
 	n := 0
 	for _, e := range ents {
+		if e.Name() == FailedDir {
+			// Failed runs' files go by age alone: no record keeps them.
+			n += sweepDir(filepath.Join(cfg.dir, FailedDir), before, func(string) bool { return false })
+			continue
+		}
 		info, err := e.Info()
 		if err != nil || !e.IsDir() || !info.ModTime().Before(before) || keep(e.Name()) {
 			continue
 		}
 		if os.RemoveAll(filepath.Join(cfg.dir, e.Name())) == nil {
+			n++
+		}
+	}
+	return n
+}
+
+// sweepDir removes each directory under dir last written before before,
+// unless keep says otherwise, and returns how many it removed.
+func sweepDir(dir string, before time.Time, keep func(string) bool) int {
+	ents, err := os.ReadDir(dir)
+	if err != nil {
+		return 0
+	}
+	n := 0
+	for _, e := range ents {
+		info, err := e.Info()
+		if err != nil || !e.IsDir() || !info.ModTime().Before(before) || keep(e.Name()) {
+			continue
+		}
+		if os.RemoveAll(filepath.Join(dir, e.Name())) == nil {
 			n++
 		}
 	}
