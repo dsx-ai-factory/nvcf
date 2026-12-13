@@ -151,7 +151,7 @@ var CachedirCompileDirs = cachedirlayout.CompileDirs
 // subtree, by the env name nvsnap points there: writable whatever the
 // pod's root filesystem, never in a fallback capture (which reads only
 // CachedirCompileDirs) or a cache set (cache/ only), and made writable
-// again at a read-only cachedir restore (cacheScratchMounts).
+// again at a read-only cachedir restore (cacheScratchFor).
 // Transformers' module cache, which must leave a read-only model landing,
 // is one.
 var CachedirScratchDirs = map[string]string{"HF_MODULES_CACHE": "hf_modules"}
@@ -451,14 +451,14 @@ func sortedEnvVars(env map[string]string) []corev1.EnvVar {
 // writes its caches + model there; the agent's cachedir capture grabs the
 // whole dir as the rox PVC root. No-op when cachedir mode is off or the
 // main-container index is out of range.
-func (m *Mutator) cacheDirCapturePatches(pod *corev1.Pod) []PatchOp {
-	return m.cacheDirCapturePatchesFor(pod, false)
+func (m *Mutator) cacheDirCapturePatches(ctx context.Context, pod *corev1.Pod) []PatchOp {
+	return m.cacheDirCapturePatchesFor(ctx, pod, false)
 }
 
 // cacheDirCapturePatchesFor is cacheDirCapturePatches with the opt-in
 // label check skipped for an elected leader, which is chosen by the
 // election rather than by the chart author.
-func (m *Mutator) cacheDirCapturePatchesFor(pod *corev1.Pod, elected bool) []PatchOp {
+func (m *Mutator) cacheDirCapturePatchesFor(ctx context.Context, pod *corev1.Pod, elected bool) []PatchOp {
 	// With CRIU capture a pod is captured whole; no cachedir capture runs.
 	if m.CacheDir == "" || m.CRIUCapture {
 		return nil
@@ -469,6 +469,16 @@ func (m *Mutator) cacheDirCapturePatchesFor(pod *corev1.Pod, elected bool) []Pat
 	// anything not meant for capture) are left untouched. See CaptureLabel.
 	if !elected && pod.Labels[CaptureLabel] != "true" {
 		return nil
+	}
+	// The scratch decision the restore reads (cacheScratchFor): a pod
+	// whose scratch path cannot be read here is no cachedir candidate, as
+	// its restore could not know which place to make writable.
+	if m.MainContainer >= 0 && m.MainContainer < len(pod.Spec.Containers) {
+		if d := m.cacheScratchFor(ctx, pod.Namespace, &pod.Spec.Containers[m.MainContainer], m.cacheEnvFor(m.CacheDir+"/cache", m.CacheDir+"/model")); d.skip != "" {
+			m.logger().WithFields(map[string]any{"pod": pod.Namespace + "/" + pod.Name, "code": d.skip, "env": d.name}).
+				Info("cachedir: the scratch path cannot be read at admission; not a cachedir candidate")
+			return nil
+		}
 	}
 	return m.cacheDirPatches(pod)
 }
@@ -762,7 +772,7 @@ func (m *Mutator) tryL2CacheDir(ctx context.Context, pod *corev1.Pod, hash strin
 	} else {
 		envs = cacheDirEnvVars(m.CacheDir)
 	}
-	return m.cacheDirRestorePatches(pod, pm.Volume, envs)
+	return m.cacheDirRestorePatches(ctx, pod, pm.Volume, envs)
 }
 
 // cacheDirVolumeMeta is the L2 mount request for the cachedir rox.
@@ -786,7 +796,7 @@ var errCachedirNotDecorated = errors.New("the pod is not decorated with a cached
 // shadowing the cache subtree seeded from the rox, the page-cache prewarm,
 // and the cache env. The volume may name a claim that does not exist yet
 // (an election follower); nothing here checks the cluster.
-func (m *Mutator) cacheDirRestorePatches(pod *corev1.Pod, roxVol corev1.Volume, envs []corev1.EnvVar) ([]PatchOp, error) {
+func (m *Mutator) cacheDirRestorePatches(ctx context.Context, pod *corev1.Pod, roxVol corev1.Volume, envs []corev1.EnvVar) ([]PatchOp, error) {
 	if m.MainContainer < 0 || m.MainContainer >= len(pod.Spec.Containers) {
 		return nil, fmt.Errorf("MainContainer index %d out of range (have %d containers)",
 			m.MainContainer, len(pod.Spec.Containers))
@@ -841,7 +851,14 @@ func (m *Mutator) cacheDirRestorePatches(pod *corev1.Pod, roxVol corev1.Volume, 
 	//   - roxVol: rox PVC (RO) — the captured cache+model tree.
 	cacheRWVol := corev1.Volume{Name: rwName, VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}}
 	vols := []corev1.Volume{roxVol, cacheRWVol}
-	scratch := m.cacheScratchMounts(&main, envs)
+	// The capture's scratch decision (cacheScratchFor): a place the engine
+	// writes is made writable whatever its path came from, and a path that
+	// cannot be read here leaves the pod without a cachedir restore.
+	sd := m.cacheScratchFor(ctx, pod.Namespace, &main, envs)
+	if sd.skip != "" {
+		return nil, fmt.Errorf("%w: %s %s", errCachedirNotDecorated, sd.skip, sd.name)
+	}
+	scratch := sd.mounts
 	for i := range scratch {
 		scratch[i].Name = scratchName
 	}
@@ -906,44 +923,6 @@ func (m *Mutator) cacheDirRestorePatches(pod *corev1.Pod, roxVol corev1.Volume, 
 	// No securityContext, SYS_ADMIN or seccomp changes: this path only adds
 	// volumes, mounts, env and a copying init container.
 	return patches, nil
-}
-
-// cacheScratchMounts makes writable, at a cachedir restore, each scratch
-// place (CachedirScratchDirs) the replayed env points at: the read-only
-// rox holds it empty or not at all, and the engine writes there. Only a
-// place the env names is mounted: a capture taken before the place was
-// made at capture (cachedirSubdirs) has no mount point for it in the
-// read-only rox. A place main mounts itself keeps the pod's mount, as at
-// capture (cacheDirSubdirMounts): a second mount there is rejected.
-func (m *Mutator) cacheScratchMounts(main *corev1.Container, envs []corev1.EnvVar) []corev1.VolumeMount {
-	// The environment the engine runs with: its own, then the ones set
-	// here, each binding last, and each value expanded as the kubelet
-	// does, from the bindings before it ($(NAME) of an earlier one).
-	effective, defined := map[string]corev1.EnvVar{}, map[string]string{}
-	for _, e := range append(slices.Clone(main.Env), envs...) {
-		if e.ValueFrom == nil {
-			e.Value = expandEnvRefs(e.Value, defined)
-			defined[e.Name] = e.Value
-		} else {
-			delete(defined, e.Name)
-		}
-		effective[e.Name] = e
-	}
-	envs = slices.Collect(maps.Values(effective))
-	var out []corev1.VolumeMount
-	for _, d := range slices.Sorted(maps.Values(CachedirScratchDirs)) {
-		at := path.Join(path.Clean(m.CacheDir), d)
-		if slices.ContainsFunc(main.VolumeMounts, func(vm corev1.VolumeMount) bool { return path.Clean(vm.MountPath) == at }) {
-			continue // the pod mounts its own volume there
-		}
-		for _, e := range envs {
-			if e.ValueFrom == nil && pathUnder(path.Clean(e.Value), at) {
-				out = append(out, corev1.VolumeMount{Name: cacheScratchVolumeName, MountPath: at, SubPath: d})
-				break
-			}
-		}
-	}
-	return out
 }
 
 // prewarmChunkBytes is the read unit of the sweep: 256 MiB, 16 dd blocks

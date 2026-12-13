@@ -99,7 +99,7 @@ func (m *Mutator) electionPatches(ctx context.Context, pod *corev1.Pod) ([]Patch
 	// volume the capturer reads (rootfsonly.CachedirVolume, the capturer's
 	// own rule). One whose cachedir volume is a sidecar's, or that mounts
 	// one of its own elsewhere, would hold the lease and never capture.
-	probe, err := applyPatchOps(pod, m.cacheDirCapturePatchesFor(pod, true))
+	probe, err := applyPatchOps(pod, m.cacheDirCapturePatchesFor(ctx, pod, true))
 	if err != nil {
 		return nil, fmt.Errorf("judge the capture decoration: %w", err)
 	}
@@ -117,7 +117,7 @@ func (m *Mutator) electionPatches(ctx context.Context, pod *corev1.Pod) ([]Patch
 		patches := mp.stamp(hash, election.RoleLeader, cc)
 		patches = append(patches, mp.annotation(election.ElectionIDAnnotation, id)...)
 		patches = append(patches, mp.label(CaptureLabel, "true")...)
-		patches = append(patches, m.cacheDirCapturePatchesFor(pod, true)...)
+		patches = append(patches, m.cacheDirCapturePatchesFor(ctx, pod, true)...)
 		log.WithField("election_id", id).Info("election: leader; capture decoration applied")
 		return patches, nil
 	case election.RoleFollower:
@@ -133,7 +133,7 @@ func (m *Mutator) electionPatches(ctx context.Context, pod *corev1.Pod) ([]Patch
 		}
 		patches := mp.stamp(hash, election.RoleFollower, cc)
 		patches = append(patches, mp.label(election.GatedLabel, "true")...)
-		restore, err := m.cacheDirRestorePatches(pod, pm.Volume, m.cacheEnvFor(m.CacheDir+"/cache", m.CacheDir+"/model"))
+		restore, err := m.cacheDirRestorePatches(ctx, pod, pm.Volume, m.cacheEnvFor(m.CacheDir+"/cache", m.CacheDir+"/model"))
 		if errors.Is(err, errCachedirNotDecorated) || (err == nil && restore == nil) {
 			log.WithError(err).Info("election: follower refuses the cachedir restore (it carries the cache mount); admitting unchanged")
 			return nil, nil

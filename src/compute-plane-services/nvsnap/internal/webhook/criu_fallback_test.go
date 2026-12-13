@@ -340,7 +340,7 @@ func TestCachedirCaptureStillMovesTheModel(t *testing.T) {
 		PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "model-cache"}}}}
 	pod.Spec.Containers[0].VolumeMounts = []corev1.VolumeMount{{Name: "models", MountPath: "/opt/models"}}
 	pod.Spec.Containers[0].Env = []corev1.EnvVar{{Name: "HF_HOME", Value: "/opt/models"}}
-	got := applyPatches(t, pod, m.cacheDirCapturePatches(pod))
+	got := applyPatches(t, pod, m.cacheDirCapturePatches(context.Background(), pod))
 	if v := fbEnv(got.Spec.Containers[0])["HF_HOME"]; v != "/opt/nvsnap/model" {
 		t.Errorf("HF_HOME %q, want the cachedir's", v)
 	}

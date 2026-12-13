@@ -187,7 +187,7 @@ func TestCachedirRestore_ScratchDirsWritable(t *testing.T) {
 // may have no mount point for it.
 func TestCachedirRestore_NoScratchMountUnlessNamed(t *testing.T) {
 	m := &Mutator{CacheDir: "/opt/nvsnap"}
-	for _, vm := range m.cacheScratchMounts(&corev1.Container{}, []corev1.EnvVar{{Name: "TORCHINDUCTOR_CACHE_DIR", Value: "/opt/nvsnap/cache/torchinductor"}}) {
+	for _, vm := range m.cacheScratchFor(context.Background(), "ns", &corev1.Container{}, []corev1.EnvVar{{Name: "TORCHINDUCTOR_CACHE_DIR", Value: "/opt/nvsnap/cache/torchinductor"}}).mounts {
 		t.Errorf("scratch mount without a stamped name: %v", vm)
 	}
 }
@@ -198,17 +198,17 @@ func TestCachedirRestore_ScratchFollowsTheAppsOwnEnv(t *testing.T) {
 	m := &Mutator{CacheDir: "/opt/nvsnap"}
 	main := &corev1.Container{Env: []corev1.EnvVar{{Name: "HF_MODULES_CACHE", Value: "/opt/nvsnap/hf_modules"}}}
 	defaults := []corev1.EnvVar{{Name: "TORCHINDUCTOR_CACHE_DIR", Value: "/opt/nvsnap/cache/torchinductor"}}
-	if got := m.cacheScratchMounts(main, defaults); len(got) != 1 || got[0].MountPath != "/opt/nvsnap/hf_modules" {
+	if got := m.cacheScratchFor(context.Background(), "ns", main, defaults).mounts; len(got) != 1 || got[0].MountPath != "/opt/nvsnap/hf_modules" {
 		t.Errorf("the app's HF_MODULES_CACHE in the cachedir got %v", got)
 	}
 	over := append(defaults, corev1.EnvVar{Name: "HF_MODULES_CACHE", Value: "/elsewhere"})
-	if got := m.cacheScratchMounts(main, over); len(got) != 0 {
+	if got := m.cacheScratchFor(context.Background(), "ns", main, over).mounts; len(got) != 0 {
 		t.Errorf("an env set here did not bind last: %v", got)
 	}
 	// A value referring to an earlier binding is judged expanded, as the
 	// kubelet hands it to the engine.
 	ref := &corev1.Container{Env: []corev1.EnvVar{{Name: "BASE", Value: "/opt/nvsnap"}, {Name: "HF_MODULES_CACHE", Value: "$(BASE)/hf_modules"}}}
-	if got := m.cacheScratchMounts(ref, defaults); len(got) != 1 || got[0].MountPath != "/opt/nvsnap/hf_modules" {
+	if got := m.cacheScratchFor(context.Background(), "ns", ref, defaults).mounts; len(got) != 1 || got[0].MountPath != "/opt/nvsnap/hf_modules" {
 		t.Errorf("HF_MODULES_CACHE=$(BASE)/hf_modules got %v", got)
 	}
 }

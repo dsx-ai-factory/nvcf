@@ -1,6 +1,7 @@
 package webhook
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -49,7 +50,7 @@ func TestHostile_AdmissionExpandsEnvBeforeJudging(t *testing.T) {
 			pod.Spec.Containers[0].Env = tc.env
 			pod.Spec.Containers[0].WorkingDir = tc.dir
 			pod.Spec.Containers[0].EnvFrom = tc.from
-			if p := m.cacheDirCapturePatches(pod); (p != nil) != tc.inject {
+			if p := m.cacheDirCapturePatches(context.Background(), pod); (p != nil) != tc.inject {
 				t.Errorf("cachedir injected %v, want %v", p != nil, tc.inject)
 			}
 		})
@@ -87,7 +88,7 @@ func TestHostile_AdmissionJudgesWhereEachPathLands(t *testing.T) {
 				pod.Spec.Volumes = []corev1.Volume{claim}
 				pod.Spec.Containers[0].VolumeMounts = []corev1.VolumeMount{{Name: "own", MountPath: tc.mount}}
 			}
-			if p := m.cacheDirCapturePatches(pod); (p != nil) != tc.inject {
+			if p := m.cacheDirCapturePatches(context.Background(), pod); (p != nil) != tc.inject {
 				t.Errorf("cachedir injected %v, want %v", p != nil, tc.inject)
 			}
 		})

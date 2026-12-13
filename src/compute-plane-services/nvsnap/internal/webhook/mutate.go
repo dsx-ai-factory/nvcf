@@ -759,7 +759,7 @@ func (m *Mutator) mutate(ctx context.Context, pod *corev1.Pod) ([]PatchOp, error
 		if isFallback {
 			injectPatches = append(injectPatches, m.fallbackCacheDirPatches(pod, fallback)...)
 		} else {
-			injectPatches = append(injectPatches, m.cacheDirCapturePatches(pod)...)
+			injectPatches = append(injectPatches, m.cacheDirCapturePatches(ctx, pod)...)
 		}
 		// Return whatever model-volume + cachedir-capture produced (may be
 		// nil, which is fine — pod admitted unchanged).
