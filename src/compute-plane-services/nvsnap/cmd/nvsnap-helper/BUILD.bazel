@@ -31,6 +31,7 @@ go_test(
         "pidfloor_test.go",
         "seed_gen_test.go",
         "seed_kill_test.go",
+        "seed_live_test.go",
         "seed_openat2_test.go",
         "seed_review_test.go",
         "v1_netrc_repro_test.go",

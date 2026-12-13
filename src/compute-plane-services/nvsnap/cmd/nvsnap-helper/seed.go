@@ -110,12 +110,13 @@ func seedCmd(args []string) {
 
 // seedMerge copies from into to over what is there, opens it to every
 // user unless exact, and lists the files under to into index.
-func seedMerge(from, to, label, index string, exact bool) {
+func seedMerge(from, to, label, index string, exact bool) (copied int) {
 	if from != "" {
 		if fi, err := os.Stat(from); err == nil && fi.IsDir() {
 			if err := copyTree(from, to, exact); err != nil {
 				fmt.Fprintln(os.Stderr, "nvsnap: seed:", err)
 			}
+			copied = len(listFiles(from, ""))
 		}
 	}
 	_ = os.MkdirAll(to, 0o777)
@@ -128,7 +129,9 @@ func seedMerge(from, to, label, index string, exact bool) {
 			fmt.Fprintln(os.Stderr, "nvsnap: seed index:", err)
 		}
 	}
-	fmt.Printf("nvsnap: seeded %s, %d files\n", label, len(files))
+	// The files of the seed, not what the cachedir held before it.
+	fmt.Printf("nvsnap: seeded %s, %d files (%d in the cachedir)\n", label, copied, len(files))
+	return copied
 }
 
 // writeNewBeneath writes data to name, a path under root reached without
@@ -542,7 +545,9 @@ func readGenSource(gfd int, name string) []byte {
 		return nil
 	}
 	defer func() { _ = unix.Close(gen) }()
-	fd, err := noLinkAt(gen, genSource, unix.O_RDONLY)
+	// O_NONBLOCK: a FIFO planted there is opened at once, not waited on,
+	// and then refused by its fstat (readCappedFile).
+	fd, err := noLinkAt(gen, genSource, unix.O_RDONLY|unix.O_NONBLOCK)
 	if err != nil {
 		return nil
 	}
@@ -785,7 +790,9 @@ func readSeedSource(marker, manifest string) (seedSource, error) {
 // its size is checked before anything is read, and no more than max+1
 // bytes are, so a large or sparse file is refused, not allocated.
 func readCapped(p string, max int64) ([]byte, error) {
-	f, err := os.Open(p) //nolint:gosec // the init container's own read-only mount
+	// O_NONBLOCK: a FIFO is opened at once and refused by its fstat;
+	// O_NOFOLLOW: a link is refused, not read through.
+	f, err := os.OpenFile(p, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0) //nolint:gosec // the init container's own read-only mount
 	if err != nil {
 		return nil, err
 	}

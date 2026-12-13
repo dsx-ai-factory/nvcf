@@ -29,11 +29,19 @@ func withCachedirClaim(pod *corev1.Pod, readOnly bool, subPath, subPathExpr stri
 		ReadOnly: readOnly, SubPath: subPath, SubPathExpr: subPathExpr})
 }
 
+// withCachedirEmptyDir gives pod's main container an emptyDir of its own
+// under the cachedir volume's name, mounted at the cachedir at subPath.
+func withCachedirEmptyDir(pod *corev1.Pod, subPath string) {
+	pod.Spec.Volumes = append(pod.Spec.Volumes, corev1.Volume{Name: cacheDirVolumeName, VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}})
+	main := &pod.Spec.Containers[0]
+	main.VolumeMounts = append(main.VolumeMounts, corev1.VolumeMount{Name: cacheDirVolumeName, MountPath: "/opt/nvsnap", SubPath: subPath})
+}
+
 // Row 2. A model reader whose chart mounts a shared claim at the cachedir,
 // read-only and at its own subPath: no step of the admission mounts the
 // claim writable, and a step that mounts it at all mounts only the app's
-// subtree. A writable mount at a subPath is seeded at that subPath; one
-// at a subPathExpr is not seeded.
+// subtree. A claim is never seeded, writable or not: the replicas that
+// share it run engines on what a seed would switch or rewrite.
 func TestReviewSeedMountsOnlyTheAppsCachedirSubtree(t *testing.T) {
 	for _, tc := range []struct {
 		name                 string
@@ -42,7 +50,7 @@ func TestReviewSeedMountsOnlyTheAppsCachedirSubtree(t *testing.T) {
 		seeded               bool
 	}{
 		{"read-only subPath", true, "project/a", "", false},
-		{"writable subPath", false, "project/a", "", true},
+		{"writable subPath", false, "project/a", "", false}, // a claim other replicas share is never seeded
 		{"subPathExpr", false, "", "project/$(POD_NAME)", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -136,5 +144,50 @@ func TestElectionSkipsACachedirMountedThroughASubPath(t *testing.T) {
 	}
 	if role := viewPatches(patches).annotations[election.RoleAnnotation]; role != "" {
 		t.Errorf("a pod whose cachedir is a subPath got role %q", role)
+	}
+}
+
+// Two replicas of one deployment mount the same writable claim at the
+// cachedir, at the same subPath. Neither is seeded, by the CRIU fallback
+// or by a cache set: a seed of one would switch the generation, and
+// collect the one, the other's running engine reads. No step but the
+// app's own mount touches the claim, and the capture id is not stamped.
+func TestSharedCachedirClaimIsNeverSeeded(t *testing.T) {
+	id := FallbackCaptureID("k", 0)
+	for _, name := range []string{"replica-0", "replica-1"} {
+		m, pod, _ := fallbackModelMutator(t, CRIUFallback{Reason: FallbackGPUShareFailed, Capture: id}, true)
+		pod.Name = name
+		withCachedirClaim(pod, false, "shared", "")
+		got := admit(t, m, pod)
+		if seed := initNamed(got, fallbackSeedInit); seed != nil {
+			t.Errorf("%s: the shared claim is seeded: %+v", name, seed.VolumeMounts)
+		}
+		if a := got.Annotations[FallbackCaptureAnnotation]; a != "" {
+			t.Errorf("%s: capture %q stamped on a pod that is not seeded", name, a)
+		}
+		for _, c := range got.Spec.InitContainers {
+			for _, vm := range c.VolumeMounts {
+				if vm.Name == cacheDirVolumeName && !vm.ReadOnly {
+					t.Errorf("%s: init %s mounts the shared claim writable", name, c.Name)
+				}
+			}
+		}
+	}
+}
+
+// The pod's own emptyDir mounted at a subPath is seeded at that subPath.
+func TestFallbackSeedsThePodsOwnCachedirAtItsSubPath(t *testing.T) {
+	id := FallbackCaptureID("k", 0)
+	m, pod, _ := fallbackModelMutator(t, CRIUFallback{Reason: FallbackGPUShareFailed, Capture: id}, true)
+	withCachedirEmptyDir(pod, "project/a")
+	got := admit(t, m, pod)
+	seed := initNamed(got, fallbackSeedInit)
+	if seed == nil || got.Annotations[FallbackCaptureAnnotation] != id {
+		t.Fatalf("the pod's own cachedir is not seeded: %v %q", seed != nil, got.Annotations[FallbackCaptureAnnotation])
+	}
+	for _, vm := range seed.VolumeMounts {
+		if vm.Name == cacheDirVolumeName && (vm.SubPath != "project/a" || vm.ReadOnly) {
+			t.Errorf("the seed mounts %+v; the app mounts project/a", vm)
+		}
 	}
 }

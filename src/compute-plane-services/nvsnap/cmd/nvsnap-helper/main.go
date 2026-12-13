@@ -351,19 +351,57 @@ func copyFile(src, dst string, info fs.FileInfo) error {
 		return err
 	}
 	defer func() { _ = in.Close() }()
-	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, info.Mode().Perm())
-	if err != nil {
+	// Never rewritten in place: written whole under a fresh name in the
+	// same directory, synced, then renamed over dst. A file another
+	// process has open or mapped keeps its old bytes (no truncation: no
+	// SIGBUS, no torn read), and a link at dst is replaced, not followed.
+	// The name is short whatever dst's, so a name near NAME_MAX copies.
+	var out *os.File
+	var tmp string
+	for try := 0; ; try++ {
+		tmp = filepath.Join(filepath.Dir(dst), copyTmpPrefix+randomHex())
+		out, err = os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, info.Mode().Perm()) //nolint:gosec // the seed's destination
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, fs.ErrExist) || try == 8 {
+			return err
+		}
+	}
+	placed := false
+	defer func() {
+		if !placed {
+			_ = os.Remove(tmp)
+		}
+	}()
+	if _, err := io.Copy(out, in); err != nil {
+		_ = out.Close()
 		return err
 	}
-	if _, err := io.Copy(out, in); err != nil {
+	if err := syncCopy(out); err != nil {
 		_ = out.Close()
 		return err
 	}
 	if err := out.Close(); err != nil {
 		return err
 	}
-	return os.Chtimes(dst, info.ModTime(), info.ModTime())
+	if err := os.Chtimes(tmp, info.ModTime(), info.ModTime()); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, dst); err != nil {
+		return err
+	}
+	placed = true
+	return nil
 }
+
+// syncCopy syncs a copy before it is renamed into place; a variable so a
+// test can make it fail.
+var syncCopy = (*os.File).Sync
+
+// copyTmpPrefix names the file copyFile writes before it renames it into
+// place.
+const copyTmpPrefix = ".nvsnap-copy-"
 
 // openToAll gives every user read on the tree, read, write and search on
 // its directories, and execute on files already executable by someone;

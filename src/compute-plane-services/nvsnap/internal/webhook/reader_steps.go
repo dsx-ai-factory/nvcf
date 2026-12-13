@@ -66,15 +66,13 @@ type volumeAt struct {
 	SubPath string
 }
 
-// cachedirWriteMount is where a step that writes the pod's cachedir
-// mounts it: the same volume and subPath as the app's own mount of the
-// cachedir volume at cacheDir, writable. A mount the admission adds
-// itself (added) is the volume's root. ok is false when the app's mount
-// cannot be matched safely: none, more than one, read-only (the app reads
-// a shared volume the step must not write), or a subPathExpr (expanded
-// from the app container's env, which the step does not have). Then
-// nothing is seeded into it and the engine starts cold.
-func cachedirWriteMount(main *corev1.Container, cacheDir string, added bool) (volumeAt, bool) {
+// cachedirMount is the app's own mount of the cachedir volume at
+// cacheDir: its volume and subPath, writable. A mount the admission adds
+// itself (added) is the volume's root. ok is false when it cannot be
+// matched safely: none, more than one, read-only (the app reads a shared
+// volume no step may write), or a subPathExpr (expanded from the app
+// container's env, which a step does not have).
+func cachedirMount(main *corev1.Container, cacheDir string, added bool) (volumeAt, bool) {
 	if added {
 		return volumeAt{Volume: cacheDirVolumeName, Path: cacheDir}, true
 	}
@@ -92,6 +90,29 @@ func cachedirWriteMount(main *corev1.Container, cacheDir string, added bool) (vo
 		return volumeAt{}, false
 	}
 	return volumeAt{Volume: vm.Name, Path: cacheDir, SubPath: vm.SubPath}, true
+}
+
+// cachedirWriteMount is where a step that writes the pod's cachedir (a
+// seed) mounts it: the app's own mount (cachedirMount), and only when the
+// volume is the pod's own, an emptyDir or a generic ephemeral volume. A
+// volume other pods can mount (a claim, or any other shared source) is
+// never seeded: a seed there would switch the generation, or rewrite the
+// files, another pod's running engine reads. Then nothing is seeded and
+// the engine starts cold.
+func cachedirWriteMount(pod *corev1.Pod, main *corev1.Container, cacheDir string, added bool) (volumeAt, bool) {
+	at, ok := cachedirMount(main, cacheDir, added)
+	if !ok || added {
+		return at, ok
+	}
+	for i := range pod.Spec.Volumes {
+		if v := &pod.Spec.Volumes[i]; v.Name == at.Volume {
+			if v.EmptyDir != nil || v.Ephemeral != nil {
+				return at, true
+			}
+			return volumeAt{}, false
+		}
+	}
+	return volumeAt{}, false
 }
 
 // sweepResources give the sweep real cores and no memory ceiling. Page

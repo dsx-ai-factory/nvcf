@@ -209,9 +209,11 @@ Restore, for a rank whose capture is complete:
 
 - the webhook mounts `<checkpoint dir>/cachedir-<key>-<n>` read-only, plus a per-capture ready directory, and adds an
   init container that waits for the ready marker and seeds the capture into the pod's cachedir as a generation (below).
-  The init container mounts the cachedir exactly as the app mounts it (the same volume and `subPath`); an app mount
-  it cannot match (read-only, `subPathExpr`, or more than one) gets no seed, and the pod starts cold
-  (`cachedirWriteMount`);
+  The init container mounts the cachedir exactly as the app mounts it (the same volume and `subPath`), and only when
+  that volume is the pod's own (an `emptyDir` or a generic ephemeral volume). An app mount it cannot match
+  (read-only, `subPathExpr`, or more than one), and any volume other pods can share (a claim, a host path, NFS),
+  gets no seed, and the pod starts cold (`cachedirWriteMount`): a seed of a shared cachedir would switch `current`
+  under another replica's running engine and remove the generation it reads. Capture is unchanged;
 - the agent on the pod's node fetches the capture (`EnsureLocal`) and writes the marker; the capturing node writes it
   when the capture completes;
 - past 15 minutes without the marker, the init container copies nothing and the engine starts and compiles as usual.
