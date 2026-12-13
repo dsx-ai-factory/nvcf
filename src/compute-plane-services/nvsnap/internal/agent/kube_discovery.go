@@ -328,7 +328,9 @@ func (a *Agent) writeRegistrations(ctx context.Context, record map[string]string
 			return nil, fmt.Errorf("placeholder %s has no IPv4 address (%q)", p.Name, ip)
 		}
 		kept[i] = &regs
-		froms, tos, at = append(froms, regs.identity()), append(tos, podIdentityOf(p)), append(at, i)
+		to := podIdentityOf(p)
+		to.Placement = placementOf(p)
+		froms, tos, at = append(froms, regs.identity()), append(tos, to), append(at, i)
 	}
 	// One map of the group, captured to restored, for every rank's move:
 	// a rank's registration may name another rank (an SGLang non-leader

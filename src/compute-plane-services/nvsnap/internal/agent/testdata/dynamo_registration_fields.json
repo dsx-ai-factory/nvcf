@@ -12,12 +12,14 @@
   "embedded_addr": "an addr behind a fixed prefix: the address part is moved",
   "host_tag": "<host>:<number>: the host is moved, the number kept",
   "own_name": "the pod's own name when it is one (moved), data otherwise",
-  "service": "another service's address: one in the source namespace is named in the target's"
+  "service": "another service's address: one in the source namespace is named in the target's",
+  "placement": "built from the pod's labels (its node's placement): rebuilt from the restored pod's"
  },
  "origins": {
   "pod_address": "the pod's own address",
   "pod_hostname": "the pod's hostname",
   "pod_name": "the pod's name",
+  "pod_placement": "the pod's own labels or its node's placement",
   "embedded_pod_address": "a value with the pod's address inside",
   "pod_name_hash": "a hash of the pod's name: the process's identity, which it keeps",
   "other_service_address": "another service's address",
@@ -1844,11 +1846,11 @@
   },
   {
    "path": "data/model_cards/*/card_json/runtime_config/taints[]",
-   "kind": "data",
+   "kind": "placement",
    "source": "lib/llm/src/local_model/runtime_config.rs:371",
    "derived_from": "lib/llm/src/local_model/runtime_config.rs:69",
    "derived_text": "format!(\"{TOPOLOGY_TAINT_PREFIX}{domain}={value}\")",
-   "origin": "config"
+   "origin": "pod_placement"
   },
   {
    "path": "data/model_cards/*/card_json/runtime_config/stable_routing_id",
@@ -1972,11 +1974,11 @@
   },
   {
    "path": "data/model_cards/*/card_json/runtime_config/topology_domains/*",
-   "kind": "data",
+   "kind": "placement",
    "source": "lib/llm/src/local_model/runtime_config.rs:394",
    "derived_from": "components/src/dynamo/common/utils/topology.py:81",
    "derived_text": "value = topology_file.read_text().strip()",
-   "origin": "config"
+   "origin": "pod_placement"
   },
   {
    "path": "data/model_cards/*/card_json/runtime_config/disaggregated_endpoint/bootstrap_host",

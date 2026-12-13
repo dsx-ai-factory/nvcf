@@ -631,7 +631,7 @@ func TestRegistrationSchema_CoversEveryDynamoField(t *testing.T) {
 		t.Fatalf("fixture of Dynamo %s, want %s", fx.Commit, dynamoFieldsCommit)
 	}
 	kinds := map[string]leafKind{"data": leafData, "addr": leafAddr, "dynns": leafDynns, "host": leafHost, "file": leafFile,
-		"embedded_addr": leafEmbeddedAddr, "host_tag": leafHostTag, "own_name": leafOwnName, "service": leafService}
+		"embedded_addr": leafEmbeddedAddr, "host_tag": leafHostTag, "own_name": leafOwnName, "service": leafService, "placement": leafPlacement}
 	leaves, maps, trees := map[string]bool{}, map[string]bool{}, map[string]bool{}
 	for _, f := range fx.Fields {
 		if f.Source == "" {
@@ -699,6 +699,8 @@ func copiedFromThePod(f dynamoField) error {
 		return fmt.Errorf("%s (%s): kind %s copies a value its writer builds from the pod's address (%s: %s)", f.Path, f.Source, f.Kind, f.DerivedFrom, f.DerivedText)
 	case f.Origin == "other_service_address":
 		return fmt.Errorf("%s (%s): kind %s copies another service's address (%s: %s)", f.Path, f.Source, f.Kind, f.DerivedFrom, f.DerivedText)
+	case f.Origin == "pod_placement":
+		return fmt.Errorf("%s (%s): kind %s copies a value built from the pod's labels or its node's placement (%s: %s)", f.Path, f.Source, f.Kind, f.DerivedFrom, f.DerivedText)
 	}
 	return nil
 }
@@ -716,6 +718,7 @@ func TestRegistrationSchema_ACopiedFieldBuiltFromThePodFails(t *testing.T) {
 		"origin pod address":    {Path: "p", Kind: "tree", DerivedFrom: "f:1", DerivedText: "x", Origin: "pod_address"},
 		"pod name":              {Path: "p", Kind: "data", DerivedFrom: "f:1", DerivedText: "x", Origin: "pod_name"},
 		"a service":             {Path: "p", Kind: "data", DerivedFrom: "f:1", DerivedText: "x", Origin: "other_service_address"},
+		"node placement (N2)":   {Path: "p", Kind: "data", DerivedFrom: "f:1", DerivedText: "value = topology_file.read_text().strip()", Origin: "pod_placement"},
 		"no writer":             {Path: "p", Kind: "addr", Origin: "pod_address"},
 		"dynns from the pod ip": {Path: "p", Kind: "dynns", DerivedFrom: "f:1", DerivedText: `ns = os.environ["POD_IP"]`, Origin: "config"},
 	} {
@@ -725,6 +728,9 @@ func TestRegistrationSchema_ACopiedFieldBuiltFromThePodFails(t *testing.T) {
 	}
 	if err := copiedFromThePod(dynamoField{Path: "p", Kind: "embedded_addr", DerivedFrom: "f:1", DerivedText: "dist_init", Origin: "embedded_pod_address"}); err != nil {
 		t.Errorf("a moved kind refused: %v", err)
+	}
+	if err := copiedFromThePod(dynamoField{Path: "p", Kind: "placement", DerivedFrom: "f:1", DerivedText: "x", Origin: "pod_placement"}); err != nil {
+		t.Errorf("a rebuilt placement refused: %v", err)
 	}
 }
 

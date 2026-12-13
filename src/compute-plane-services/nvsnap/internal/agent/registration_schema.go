@@ -47,8 +47,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"net/netip"
+	"path"
 	"regexp"
 	"slices"
 	"sort"
@@ -92,6 +94,16 @@ const (
 	// pod's; one of the captured pod's own is moved as an addr; any other
 	// is copied.
 	leafService
+	// leafPlacement is a value Dynamo builds from the pod's own labels,
+	// which carry its node's placement: a runtime_config's
+	// topology_domains (one file per domain under DYN_TOPOLOGY_MOUNT_PATH,
+	// a downward API projection of the pod's labels; dynamo
+	// components/src/dynamo/common/utils/topology.py:62-91,
+	// deploy/operator/internal/dynamo/component_worker.go:148-173) and
+	// the dynamo.topology/<domain>=<value> taints built from them
+	// (runtime_config.rs:838-852). A restore rebuilds them from the
+	// restored pod's labels (movePlacement); a capture copies them.
+	leafPlacement
 )
 
 // embeddedAddrPrefix is the prefix of each leafEmbeddedAddr.
@@ -111,6 +123,12 @@ var errRegistrationSourceNamespace = errors.New("REGISTRATION_SOURCE_NAMESPACE_S
 // errRegistrationSchemaUnknown refuses a restore whose registration has a
 // leaf registrationSchema does not list.
 var errRegistrationSchemaUnknown = errors.New("REGISTRATION_SCHEMA_UNKNOWN")
+
+// errRegistrationPlacementUnknown refuses a restore whose registration
+// carries topology domains when the restored pod's cannot be read from
+// its spec (placementOf): copied, the record would place the worker
+// where its captured pod was.
+var errRegistrationPlacementUnknown = errors.New("REGISTRATION_PLACEMENT_UNKNOWN")
 
 // registrationMaps are the maps of a DynamoWorkerMetadata spec's data,
 // each keyed by the path of the instance it holds (dynamo
@@ -298,12 +316,13 @@ var registrationSchema = func() map[string]leafKind {
 		"reasoning_parser", "tool_call_arguments_format", "tokenizer_backend", "tokenizer_fallback_enabled",
 		"structural_tag_mode", "structural_tag_scope", "structural_tag_schema", "exclude_tools_when_tool_choice_none",
 		"data_parallel_start_rank", "data_parallel_size", "enable_local_indexer", "kv_event_publishing_enabled",
-		"kv_event_source_mode", "enable_eagle", "taints[]", "topology_domains/*",
+		"kv_event_source_mode", "enable_eagle",
 		"kv_transfer_domain", "kv_transfer_enforcement", "kv_transfer_preferred_weight", "max_gpu_lora_count",
 		"structural_tag/scope", "structural_tag/schema", "structural_tag/allow_tool_calls_with_structured_output",
 		"structural_tag/exclude_special_tokens", "structural_tag/reasoning_boundary", "structural_tag/tool_arguments_any_order",
 		"disaggregated_endpoint/bootstrap_port")
 	add(endpointID(rc + "kv_state_endpoint"))
+	s[rc+"topology_domains/*"], s[rc+"taints[]"] = leafPlacement, leafPlacement
 	// A prefill worker's DisaggregatedEndpoint (runtime_config.rs:237-243,
 	// published by lib/backend-common/src/worker.rs:2185): where a decode
 	// worker bootstraps the KV transfer from.
@@ -422,6 +441,9 @@ func moveRegistration(spec json.RawMessage, from, to podIdentity) (map[string]an
 	}
 	out, err := moveLeaves(v, nil, from, to)
 	if err != nil {
+		return nil, err
+	}
+	if err := movePlacement(out.(map[string]any), to.Placement); err != nil {
 		return nil, err
 	}
 	return out.(map[string]any), nil
@@ -556,6 +578,12 @@ func moveLeaves(v any, path []string, from, to podIdentity) (any, error) {
 			}
 			return moved, nil
 		}
+	case leafPlacement:
+		if _, isString := v.(string); !isString {
+			return nil, fmt.Errorf("%s: a placement value that is not a string", at)
+		}
+		// Checked as data here (an operator-pushed taint is copied);
+		// rebuilt after the walk from the restored pod (movePlacement).
 	case leafService:
 		if a, isString := v.(string); isString {
 			moved, err := moveService(a, from, to)
@@ -923,6 +951,9 @@ type podIdentity struct {
 	// registration may name any of them (moveOwnHost). Built once per
 	// restore (groupMoves); a lone restore's group is the pod alone.
 	Members []podMove
+	// Placement is the restored pod's topology domains (placementOf),
+	// set only on a restored identity; nil copies the placement leaves.
+	Placement *podPlacement
 }
 
 // podMove is a member of a group as captured (From) and as restored (To).
@@ -1107,3 +1138,186 @@ func dnsName(s string) bool {
 
 // uriSchemeRe matches a URI scheme (RFC 3986).
 var uriSchemeRe = regexp.MustCompile(`^[A-Za-z][-+.A-Za-z0-9]*$`)
+
+// Dynamo's topology mount (components/src/dynamo/common/utils/topology.py:36-40).
+const (
+	topologyMountPathEnv     = "DYN_TOPOLOGY_MOUNT_PATH"
+	topologyMountPathDefault = "/etc/dynamo/topology"
+	// topologyTaintPrefix is runtime_config.rs:32 TOPOLOGY_TAINT_PREFIX.
+	topologyTaintPrefix = "dynamo.topology/"
+)
+
+// podPlacement is a pod's topology domains as its Dynamo worker reads
+// them. Unknown, when set, says why they cannot be read from the pod's
+// spec.
+type podPlacement struct {
+	Domains map[string]string
+	Unknown string
+}
+
+// placementOf is pod's topology domains as Dynamo's worker would read
+// them (topology.py _read_topology_domains): each container's mount at
+// DYN_TOPOLOGY_MOUNT_PATH (default /etc/dynamo/topology), a downward API
+// volume (the operator's, component_worker.go:131-173) or a projection
+// of downward API sources, gives one domain per item, its file name the
+// item's path and its value the stripped label or annotation the item
+// names; a hidden or nested path, or an empty value, is no domain. No
+// such mount is no domains, as Dynamo reads a missing directory. Any
+// other volume, a sub-path or parent mount, a path set from elsewhere,
+// another field, or two containers that read differently is unknown.
+func placementOf(pod *corev1.Pod) *podPlacement {
+	unknown := func(f string, a ...any) *podPlacement { return &podPlacement{Unknown: fmt.Sprintf(f, a...)} }
+	vols := map[string]corev1.Volume{}
+	for _, v := range pod.Spec.Volumes {
+		vols[v.Name] = v
+	}
+	var got map[string]string
+	seen := false
+	for _, c := range pod.Spec.Containers {
+		mount := topologyMountPathDefault
+		for _, e := range c.Env {
+			if e.Name == topologyMountPathEnv {
+				if e.ValueFrom != nil {
+					return unknown("container %s sets %s from a source", c.Name, topologyMountPathEnv)
+				}
+				mount = e.Value
+			}
+		}
+		mount = path.Clean(mount)
+		var vm *corev1.VolumeMount
+		for i, m := range c.VolumeMounts {
+			mp := path.Clean(m.MountPath)
+			if mp == mount {
+				vm = &c.VolumeMounts[i]
+			} else if strings.HasPrefix(mount, strings.TrimSuffix(mp, "/")+"/") {
+				return unknown("container %s mounts %s above %s", c.Name, mp, mount)
+			}
+		}
+		domains := map[string]string{}
+		if vm != nil {
+			if vm.SubPath != "" || vm.SubPathExpr != "" {
+				return unknown("container %s mounts %s from a sub-path", c.Name, mount)
+			}
+			v, ok := vols[vm.Name]
+			if !ok {
+				return unknown("container %s mounts %s from no volume", c.Name, mount)
+			}
+			var items []corev1.DownwardAPIVolumeFile
+			switch {
+			case v.DownwardAPI != nil:
+				items = v.DownwardAPI.Items
+			case v.Projected != nil:
+				for _, src := range v.Projected.Sources {
+					if src.DownwardAPI == nil {
+						return unknown("volume %s projects more than the downward API", v.Name)
+					}
+					items = append(items, src.DownwardAPI.Items...)
+				}
+			default:
+				return unknown("volume %s at %s is not a downward API volume", v.Name, mount)
+			}
+			for _, it := range items {
+				if it.FieldRef == nil {
+					return unknown("volume %s item %s is not a label or annotation", v.Name, it.Path)
+				}
+				val, ok := downwardMetadata(pod, it.FieldRef.FieldPath)
+				if !ok {
+					return unknown("volume %s item %s reads %q", v.Name, it.Path, it.FieldRef.FieldPath)
+				}
+				p := path.Clean(it.Path)
+				if strings.HasPrefix(p, ".") || strings.Contains(p, "/") {
+					continue // a hidden file or a directory: Dynamo reads neither
+				}
+				if val = strings.TrimSpace(val); val != "" {
+					domains[p] = val
+				}
+			}
+		}
+		if seen && !maps.Equal(got, domains) {
+			return unknown("containers read different topology domains")
+		}
+		got, seen = domains, true
+	}
+	return &podPlacement{Domains: got}
+}
+
+// downwardMetadata is the value of a downward API field path that names
+// one of the pod's labels or annotations: metadata.labels['k'] or
+// metadata.annotations['k'].
+func downwardMetadata(pod *corev1.Pod, fp string) (string, bool) {
+	for prefix, m := range map[string]map[string]string{"metadata.labels['": pod.Labels, "metadata.annotations['": pod.Annotations} {
+		if k, ok := strings.CutPrefix(fp, prefix); ok {
+			if k, ok = strings.CutSuffix(k, "']"); ok && k != "" {
+				return m[k], true
+			}
+		}
+	}
+	return "", false
+}
+
+// movePlacement rebuilds, in each model card's runtime_config that
+// carries topology domains or topology taints, both from pl, the
+// restored pod's placement, as Dynamo's worker would publish them
+// started there: topology_domains the restored pod's (an absent domain
+// is left out, as Dynamo leaves out an empty file; none leaves the field
+// out, runtime_config.rs:390-394), its dynamo.topology/ taints rebuilt
+// from them, every other taint kept (add_topology_taints,
+// runtime_config.rs:838-852). A runtime_config that carries neither is
+// left as captured. A nil pl (a capture's check) copies; an unknown one
+// refuses (errRegistrationPlacementUnknown).
+func movePlacement(spec map[string]any, pl *podPlacement) error {
+	if pl == nil {
+		return nil
+	}
+	data, _ := spec["data"].(map[string]any)
+	cards, _ := data["model_cards"].(map[string]any)
+	names := slices.Sorted(maps.Keys(cards))
+	for _, name := range names {
+		card, _ := cards[name].(map[string]any)
+		cj, _ := card["card_json"].(map[string]any)
+		rc, _ := cj["runtime_config"].(map[string]any)
+		if rc == nil {
+			continue
+		}
+		domains, _ := rc["topology_domains"].(map[string]any)
+		taints, _ := rc["taints"].([]any)
+		placed := len(domains) > 0
+		var kept []any
+		for _, t := range taints {
+			if s, _ := t.(string); strings.HasPrefix(s, topologyTaintPrefix) {
+				placed = true
+				continue
+			}
+			kept = append(kept, t)
+		}
+		if !placed {
+			continue
+		}
+		if pl.Unknown != "" {
+			return fmt.Errorf("%w: data/model_cards/%s/card_json/runtime_config: topology domains, and the restored pod's cannot be read: %s", errRegistrationPlacementUnknown, name, pl.Unknown)
+		}
+		nd := map[string]any{}
+		var gen []string
+		for d, v := range pl.Domains {
+			nd[d] = v
+			if d, v := strings.TrimSpace(d), strings.TrimSpace(v); d != "" && v != "" {
+				gen = append(gen, topologyTaintPrefix+d+"="+v)
+			}
+		}
+		slices.Sort(gen)
+		for _, g := range gen {
+			kept = append(kept, g)
+		}
+		if len(nd) > 0 {
+			rc["topology_domains"] = nd
+		} else {
+			delete(rc, "topology_domains")
+		}
+		if len(kept) > 0 {
+			rc["taints"] = kept
+		} else {
+			delete(rc, "taints")
+		}
+	}
+	return nil
+}

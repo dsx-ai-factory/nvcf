@@ -475,6 +475,18 @@ is a group record: a ConfigMap naming every member's checkpoint
      an `addr`'s; any other service of the captured pod's namespace
      (`<service>.<namespace>.svc[.<domain>]`) is named in the restored
      pod's namespace; anything else is copied.
+   - `placement`, a runtime_config's `topology_domains` and its
+     `dynamo.topology/<domain>=<value>` taints: Dynamo builds them from
+     the pod's own labels, which carry its node's placement (the
+     operator's downward API volume at `DYN_TOPOLOGY_MOUNT_PATH`,
+     default `/etc/dynamo/topology`). A restore rebuilds both from the
+     restored pod's labels as its worker would read them (`placementOf`,
+     `movePlacement`): a domain the pod has no label for is left out, as
+     are both fields when none is left; any other taint is kept. A
+     topology mount the restore cannot read (another volume type, a
+     sub-path, a field other than a label or annotation) refuses with
+     `REGISTRATION_PLACEMENT_UNKNOWN`. A runtime_config that carries no
+     topology is left as captured.
    Every kind with a host part (`addr`, `host`, `embedded_addr`,
    `host_tag`, `service`) parses the value once into its parts and moves
    the host as captured, by the group's map first (`moveHost`); the
