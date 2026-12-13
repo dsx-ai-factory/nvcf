@@ -403,7 +403,8 @@ agent:
 
   hostPaths:
     # nvsnap data directories. Empty = derived from agent.dataRoot
-    # (<dataRoot>/checkpoints, /cache, /staging, /overlays, /models). Set one
+    # (<dataRoot>/checkpoints, /cache, /staging, /overlays, /models,
+    # /tool-logs). Set one
     # only to keep an existing cluster's path; one under /var/lib/containerd,
     # /var/lib/containers or containerdStorage fails the render, and one on
     # the image filesystem of a node stops the agent becoming ready (see
@@ -417,6 +418,11 @@ agent:
     # overlayfs needs an upperdir on a filesystem with d_type support; the
     # kubelet volume (ext4 or xfs) qualifies.
     nvsnapOverlays: ""
+    # Tool logs: what a failed tool (CRIU, gpushare, ...) printed, kept on
+    # the node for an operator to read (docs/RUNBOOK.md, "Reading a tool
+    # log"). A directory of its own: never one under checkpoints, which the
+    # node's rails serve exports and the L2 tier copies off the node.
+    toolLogs: ""
     # Container runtime paths, not nvsnap data: the runtime socket, and the
     # runtime's image storage, which the agent reads and which its data must
     # never share a filesystem with (/var/lib/containers/storage on CRI-O).

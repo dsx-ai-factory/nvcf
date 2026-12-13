@@ -606,6 +606,7 @@ func (c Config) DataDirs() []DataDir {
 		{Name: "checkpoints", Path: c.CheckpointDir},
 		{Name: "cache", Path: c.RootfsCapture.CacheDir},
 		{Name: "overlays", Path: c.OverlayRoot},
+		{Name: "tool-logs", Path: c.toolLogDir()},
 	}
 	if c.ModelVolume.Enabled {
 		root := c.ModelVolume.HostRoot

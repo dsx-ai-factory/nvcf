@@ -131,6 +131,7 @@ func main() {
 	flag.StringVar(&authMode, "auth-mode", os.Getenv("NVSNAP_AGENT_AUTH_MODE"),
 		"Agent API authentication: disabled (default), permissive (check, log failures, still serve), or required (401). Token comes from NVSNAP_AGENT_TOKEN. See GH #486.")
 	flag.StringVar(&config.CheckpointDir, "checkpoint-dir", "/var/lib/nvsnap/checkpoints", "Checkpoint storage directory (in-agent-container path)")
+	flag.StringVar(&config.ToolLogDir, "tool-log-dir", agent.DefaultToolLogDir, "Directory of the tool logs (what a failed tool printed, kept on the node): a directory of its own, under no directory the agent serves or copies off the node")
 	flag.StringVar(&config.CheckpointHostDir, "checkpoint-host-dir", "/var/lib/containerd/nvsnap-checkpoints", "Host path that backs --checkpoint-dir (must match the DaemonSet hostPath mount; used to translate paths for the capture-write writer Job)")
 	flag.StringVar(&config.CRIUPath, "criu-path", "/usr/local/sbin/criu", "Path to CRIU binary (on host filesystem)")
 	flag.StringVar(&config.CudaCheckpointPath, "cuda-checkpoint-path", "/usr/local/bin/cuda-checkpoint", "Path to cuda-checkpoint binary (on host filesystem)")

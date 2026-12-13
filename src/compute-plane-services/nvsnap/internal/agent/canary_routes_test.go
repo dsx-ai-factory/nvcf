@@ -35,8 +35,8 @@ func (s *canarySinks) sweepRoutes() {
 	t.Helper()
 	router := s.a.newRouter()
 	root := toollog.Root()
-	ids := []string{"..", ".", ".logs", toollog.Subdir, toollog.Unattributed, "n0", filepath.Base(root)}
-	paths := []string{"..", ".logs", toollog.Subdir}
+	ids := []string{"..", ".", ".logs", "tool-logs", toollog.Unattributed, "n0", filepath.Base(root)}
+	paths := []string{"..", ".logs", "tool-logs"}
 	_ = filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
 		if err != nil || p == root {
 			return nil

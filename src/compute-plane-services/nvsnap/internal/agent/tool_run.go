@@ -330,16 +330,28 @@ func toolStep(name string) string {
 	return name
 }
 
-// ConfigureToolLog puts the tool log under cfg's data directory
-// (CheckpointDir), named for its node (the host's name when cfg names
-// none). It returns a func that restores the configuration before it,
-// for tests.
+// DefaultToolLogDir is the tool log directory when the configuration
+// names none (--tool-log-dir).
+const DefaultToolLogDir = "/var/lib/nvsnap/tool-logs"
+
+// ConfigureToolLog puts the tool log in cfg.ToolLogDir
+// (DefaultToolLogDir when empty), named for its node (the host's name
+// when cfg names none). It returns a func that restores the
+// configuration before it, for tests.
 func ConfigureToolLog(cfg Config) (restore func()) {
 	node := cfg.NodeName
 	if node == "" {
 		node, _ = os.Hostname()
 	}
-	return toollog.Configure(cfg.CheckpointDir, node)
+	return toollog.Configure(cfg.toolLogDir(), node)
+}
+
+// toolLogDir is cfg.ToolLogDir, DefaultToolLogDir when empty.
+func (c Config) toolLogDir() string {
+	if c.ToolLogDir != "" {
+		return c.ToolLogDir
+	}
+	return DefaultToolLogDir
 }
 
 // criuDumpFailed is the failure err of a pid-namespace dump into dir, with

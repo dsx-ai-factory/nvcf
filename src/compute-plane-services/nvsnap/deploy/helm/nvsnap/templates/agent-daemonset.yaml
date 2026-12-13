@@ -18,10 +18,17 @@
        now rather than when the feature is turned on. */ -}}
 {{- with .Values.agent.dataRoot }}{{ include "nvsnap.agent.validateDataPath" (dict "key" "agent.dataRoot" "path" (trimSuffix "/" .) "Values" $.Values) }}{{ end }}
 {{- $hp := .Values.agent.hostPaths }}
-{{- range $k := list "checkpoints" "nvsnapCache" "nvsnapStaging" "nvsnapOverlays" "nvsnapModels" }}
+{{- range $k := list "checkpoints" "nvsnapCache" "nvsnapStaging" "nvsnapOverlays" "nvsnapModels" "toolLogs" }}
 {{- with index $hp $k }}{{ include "nvsnap.agent.validateDataPath" (dict "key" (printf "agent.hostPaths.%s" $k) "path" . "Values" $.Values) }}{{ end }}
 {{- end }}
 {{- with (.Values.agent.nodeModelCache | default dict).root }}{{ include "nvsnap.agent.validateDataPath" (dict "key" "agent.nodeModelCache.root" "path" . "Values" $.Values) }}{{ end }}
+{{- /* The tool logs stay on the node: never under the checkpoints, which
+       the node rails serve exports and the L2 tier copies off it. */ -}}
+{{- $tl := printf "%s/" (trimSuffix "/" (include "nvsnap.agent.toolLogsPath" .)) }}
+{{- $ck := printf "%s/" (trimSuffix "/" (include "nvsnap.agent.checkpointsPath" .)) }}
+{{- if or (hasPrefix $ck $tl) (hasPrefix $tl $ck) }}
+{{- fail (printf "agent.hostPaths.toolLogs (%s) and the checkpoints directory (%s) must not contain one another: the checkpoints are served off the node, the tool logs never are" $tl $ck) }}
+{{- end }}
 apiVersion: apps/v1
 kind: DaemonSet
 metadata:
@@ -107,6 +114,9 @@ spec:
             # for the capture-write writer Job. MUST match the hostPath
             # mount below.
             - --checkpoint-host-dir={{ include "nvsnap.agent.checkpointsPath" . }}
+            # Tool logs, on the node only: the tool-logs mount below, a
+            # directory of its own outside the checkpoints the node serves.
+            - --tool-log-dir=/var/lib/nvsnap/tool-logs
             {{- with .Values.agent.rails }}
             {{- if .enabled }}
             # Rails tier of the restore fetch (templates/rails.yaml).
@@ -468,6 +478,8 @@ spec:
               mountPropagation: Bidirectional
             - name: checkpoints
               mountPath: /var/lib/nvsnap/checkpoints
+            - name: tool-logs
+              mountPath: /var/lib/nvsnap/tool-logs
             - name: nvsnap-records
               mountPath: /run/nvsnap
             {{- range $i, $d := splitList "," (include "nvsnap.agent.previousCheckpointDirs" .) }}
@@ -628,6 +640,12 @@ spec:
         - name: checkpoints
           hostPath:
             path: {{ include "nvsnap.agent.checkpointsPath" . }}
+            type: DirectoryOrCreate
+        # Tool logs (--tool-log-dir): kept on the node, read by an
+        # operator; no pod but the agent mounts them.
+        - name: tool-logs
+          hostPath:
+            path: {{ include "nvsnap.agent.toolLogsPath" . }}
             type: DirectoryOrCreate
         # Recovery records: tmpfs on the host, so they last exactly as long
         # as what they record can (until reboot), wherever the data root is.

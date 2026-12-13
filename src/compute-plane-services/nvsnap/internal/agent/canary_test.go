@@ -105,6 +105,7 @@ func newCanarySinks(t *testing.T) *canarySinks {
 	t.Cleanup(redact.SetIdentityForTesting())
 	a, _ := fallbackAgent(t)
 	a.config.CheckpointDir = t.TempDir()
+	a.config.ToolLogDir = t.TempDir()
 	canaryToolLog(t, a)
 	s := &canarySinks{t: t, a: a, log: &bytes.Buffer{}, std: &bytes.Buffer{}, rec: k8sevents.NewFakeRecorder(1024), extra: map[string]string{}}
 	a.log = sinkLogger(s.log)
@@ -170,8 +171,9 @@ func (s *canarySinks) all() map[string]string {
 	return out
 }
 
-// check fails on a canary in any sink, and unless the tool log on the data
-// volume holds it.
+// check fails on a canary in any sink or in any file under the checkpoint
+// directory (which the rails serve exports and L2 copies off the node),
+// and unless the tool log directory holds it.
 func (s *canarySinks) check() {
 	t := s.t
 	t.Helper()
@@ -184,8 +186,11 @@ func (s *canarySinks) check() {
 			}
 		}
 	}
-	if !canaryInToolLog(t, s.a.config.CheckpointDir) {
-		t.Errorf("no tool log under the data volume %s holds the canary: the raw output is lost to the operator", s.a.config.CheckpointDir)
+	if canaryInToolLog(t, s.a.config.CheckpointDir) {
+		t.Errorf("a file under the checkpoint directory %s holds the canary: the node's serve and L2 copy it off the node", s.a.config.CheckpointDir)
+	}
+	if !canaryInToolLog(t, s.a.config.ToolLogDir) {
+		t.Errorf("no tool log under %s holds the canary: the raw output is lost to the operator", s.a.config.ToolLogDir)
 	}
 }
 

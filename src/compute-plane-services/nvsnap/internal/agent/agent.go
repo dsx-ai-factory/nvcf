@@ -71,6 +71,11 @@ type Config struct {
 	// own tenant.
 	TenantLabel   string
 	CheckpointDir string
+	// ToolLogDir holds the tool logs (internal/toollog): what a tool
+	// printed, kept on the node. It is a directory of its own, under no
+	// directory the agent serves or copies off the node (servedDirs,
+	// toollog_root_test.go). Empty is DefaultToolLogDir.
+	ToolLogDir string
 	// RecordDir holds the records startup recovery reads (recoveryRecords:
 	// pod holds, capture markers), in a directory no data root change can
 	// move or hide (the chart mounts the host's /run/nvsnap). Empty keeps

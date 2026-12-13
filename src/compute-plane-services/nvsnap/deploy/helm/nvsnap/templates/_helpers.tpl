@@ -234,6 +234,10 @@ imagePullSecrets:
 {{- include "nvsnap.agent.dataPath" (dict "path" .Values.agent.hostPaths.nvsnapOverlays "sub" "overlays" "key" "agent.hostPaths.nvsnapOverlays" "ctx" .) -}}
 {{- end }}
 
+{{- define "nvsnap.agent.toolLogsPath" -}}
+{{- include "nvsnap.agent.dataPath" (dict "path" .Values.agent.hostPaths.toolLogs "sub" "tool-logs" "key" "agent.hostPaths.toolLogs" "ctx" .) -}}
+{{- end }}
+
 {{- define "nvsnap.agent.modelsPath" -}}
 {{- include "nvsnap.agent.dataPath" (dict "path" .Values.agent.hostPaths.nvsnapModels "sub" "models" "key" "agent.hostPaths.nvsnapModels" "ctx" .) -}}
 {{- end }}

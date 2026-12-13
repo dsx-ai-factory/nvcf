@@ -106,7 +106,7 @@ func TestWriteBytesCapsAndSweep(t *testing.T) {
 	}
 	past := time.Now().Add(-time.Hour)
 	for _, r := range []string{"old", "live"} {
-		if err := os.Chtimes(filepath.Join(dir, Subdir, r), past, past); err != nil {
+		if err := os.Chtimes(filepath.Join(dir, r), past, past); err != nil {
 			t.Fatal(err)
 		}
 	}

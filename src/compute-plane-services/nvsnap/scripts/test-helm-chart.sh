@@ -288,7 +288,7 @@ import sys, yaml
 root, want = sys.argv[1].rstrip("/") + "/", set(sys.argv[2].split(","))  # root "-": skip the location check
 image_roots = ("/var/lib/containerd", "/var/lib/containers")
 volumes = {"checkpoints", "nvsnap-cache", "nvsnap-staging", "nvsnap-overlays",
-           "nvsnap-models", "nvsnap-model-cache"}
+           "nvsnap-models", "nvsnap-model-cache", "tool-logs"}
 flags = {"--checkpoint-host-dir=": "checkpoints", "--rootfs-cache-dir=": "nvsnap-cache",
          "--overlay-root=": "nvsnap-overlays", "--model-volume-host-root=": "nvsnap-models",
          "--node-model-cache-root=": "nvsnap-model-cache"}
@@ -305,12 +305,13 @@ for v in spec.get("volumes", []):
         host[v["name"]] = v["hostPath"]["path"]
         paths.append(("volume " + v["name"], v["hostPath"]["path"]))
 # Each data path agrees everywhere it is named: the hostPath volume, the
-# agent mount (at the host path; checkpoints at a fixed in-container path),
+# agent mount (at the host path; checkpoints and tool-logs at a fixed
+# in-container path),
 # the agent flag and the env. A mismatch is a restore that mounts an empty
 # directory.
 mismatch = []
 for m in agent.get("volumeMounts", []):
-    if m["name"] in volumes and m["name"] != "checkpoints":
+    if m["name"] in volumes and m["name"] not in ("checkpoints", "tool-logs"):
         paths.append(("mount " + m["name"], m["mountPath"]))
         if m["mountPath"] != host.get(m["name"]):
             mismatch.append("mount %s=%s, volume %s" % (m["name"], m["mountPath"], host.get(m["name"])))
@@ -321,6 +322,19 @@ for a in agent.get("args", []):
             paths.append(("flag " + f.rstrip("="), a[len(f):]))
             if a[len(f):] != host.get(vol):
                 mismatch.append("%s%s, volume %s" % (f, a[len(f):], host.get(vol)))
+# The tool logs stay on the node: the agent writes them where tool-logs is
+# mounted, no other container mounts them, and they are not under the
+# checkpoints the node rails serve exports.
+tl = [m["mountPath"] for m in agent.get("volumeMounts", []) if m["name"] == "tool-logs"]
+tla = [a[len("--tool-log-dir="):] for a in agent.get("args", []) if a.startswith("--tool-log-dir=")]
+if tl != ["/var/lib/nvsnap/tool-logs"] or tla not in ([], tl):
+    mismatch.append("tool-logs mount %s, --tool-log-dir %s" % (tl, tla))
+for c in spec["containers"] + spec.get("initContainers", []):
+    if c["name"] != "agent" and any(m["name"] == "tool-logs" for m in c.get("volumeMounts", [])):
+        mismatch.append("container %s mounts the tool logs" % c["name"])
+tlh, ckh = host.get("tool-logs", ""), host.get("checkpoints", "")
+if tlh and ckh and (tlh.rstrip("/") + "/").startswith(ckh.rstrip("/") + "/"):
+    mismatch.append("tool-logs %s is under checkpoints %s" % (tlh, ckh))
 if "NVSNAP_CHECKPOINT_HOST_PATH" in env:
     paths.append(("env NVSNAP_CHECKPOINT_HOST_PATH", env["NVSNAP_CHECKPOINT_HOST_PATH"]))
     if env["NVSNAP_CHECKPOINT_HOST_PATH"] != host.get("checkpoints"):
@@ -357,7 +371,7 @@ if bad:
 print("%d data paths under %s" % (len(paths), root))
 '
 EXAMPLES="$REPO_ROOT/deploy/helm/examples"
-BASE_VOLS=checkpoints,nvsnap-cache,nvsnap-staging,nvsnap-overlays
+BASE_VOLS=checkpoints,nvsnap-cache,nvsnap-staging,nvsnap-overlays,tool-logs
 KUBELET_ROOT=/var/lib/kubelet/nvsnap
 check_data_paths() { # <name> <root> <volumes> [helm args...]
   local name=$1 root=$2 vols=$3 out
@@ -428,6 +442,7 @@ for kv in agent.hostPaths.checkpoints=/var/lib/containers/nvsnap-checkpoints \
           agent.hostPaths.nvsnapStaging=/var/lib/containers/storage/x \
           agent.hostPaths.nvsnapOverlays=/var/lib/containerd \
           agent.hostPaths.nvsnapModels=/var/lib/containerd/nvsnap-models/ \
+          agent.hostPaths.toolLogs=/var/lib/containerd/nvsnap-tool-logs \
           agent.nodeModelCache.root=/var/lib/containers/nvsnap-model-cache \
           agent.hostPaths.checkpoints=relative/ckpt; do
   if OUT=$(helm template "$RELEASE" "$CHART" --namespace "$NS" -f "$EXAMPLES/values-crio.yaml" --set "$kv" 2>&1); then
@@ -435,8 +450,10 @@ for kv in agent.hostPaths.checkpoints=/var/lib/containers/nvsnap-checkpoints \
   fi
   grep -qF "${kv%%=*}" <<<"$OUT" || fail "$kv failed the render without naming the key: $OUT"
 done
+# The previous chart had no tool-logs path: with no dataRoot to derive it
+# from, the upgrade names one (it renders without it only with a dataRoot).
 OVR=$(helm template "$RELEASE" "$CHART" --namespace "$NS" -f "$OLD_DEFAULTS" "${MC[@]}" \
-  --set agent.allowDataOnImageFs=true) \
+  --set agent.allowDataOnImageFs=true --set agent.hostPaths.toolLogs=/var/lib/containerd/nvsnap-tool-logs) \
   || fail "with agent.allowDataOnImageFs=true the previous default paths should render"
 python3 -c "$DATA_PATHS_CHECK" - "$BASE_VOLS,nvsnap-model-cache" <<<"$OVR" >/dev/null \
   || fail "the previous chart's default paths render inconsistently"
@@ -447,11 +464,22 @@ for want in '--checkpoint-host-dir=/var/lib/containerd/nvsnap-checkpoints' \
             '--node-model-cache-root=/var/lib/containers/nvsnap-model-cache'; do
   grep -qF -- "$want" <<<"$OVR" || fail "previous default paths render lacks: $want"
 done
+# The tool logs never go under the checkpoints the node serves, nor the
+# checkpoints under them.
+for kv in agent.hostPaths.toolLogs=/var/lib/kubelet/nvsnap/checkpoints/.logs \
+          agent.hostPaths.toolLogs=/var/lib/kubelet/nvsnap/checkpoints/ \
+          agent.hostPaths.checkpoints=/var/lib/kubelet/nvsnap/tool-logs/checkpoints; do
+  if OUT=$(helm template "$RELEASE" "$CHART" --namespace "$NS" -f "$EXAMPLES/values-crio.yaml" --set "$kv" 2>&1); then
+    fail "$kv rendered; the tool logs must not share a tree with the checkpoints"
+  fi
+  grep -qF "agent.hostPaths.toolLogs" <<<"$OUT" || fail "$kv failed the render for another reason: $OUT"
+done
 # One explicit key off the image storage, the rest derived.
 OVR=$(helm template "$RELEASE" "$CHART" --namespace "$NS" -f "$EXAMPLES/values-crio.yaml" \
   --set agent.hostPaths.checkpoints=/mnt/nvme/nvsnap-checkpoints) \
   || fail "an explicit per-path override should render"
-for want in 'path: /mnt/nvme/nvsnap-checkpoints' '--rootfs-cache-dir=/var/lib/kubelet/nvsnap/cache'; do
+for want in 'path: /mnt/nvme/nvsnap-checkpoints' '--rootfs-cache-dir=/var/lib/kubelet/nvsnap/cache' \
+            'path: /var/lib/kubelet/nvsnap/tool-logs'; do
   grep -qF -- "$want" <<<"$OVR" || fail "explicit override render lacks: $want"
 done
 pass "nvsnap data paths derive from an explicit agent.dataRoot, agree across volume, mount, flag and env, and never render onto the image storage (dataRoot or any per-path key, --reuse-values included) without the escape hatch; probes fit the startup guard"

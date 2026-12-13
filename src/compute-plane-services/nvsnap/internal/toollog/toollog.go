@@ -7,7 +7,7 @@
 //
 // A command's stdout and stderr are collected in a Capture, bounded. When
 // the run fails, Write puts what was collected in one file of its own,
-// <data dir>/.logs/<record>/<step>.log, mode 0600, and returns the
+// <root>/<record>/<step>.log, mode 0600, and returns the
 // report.LogRef that names it. That ref is all an error, a record or a
 // reply carries of the output. An operator reads the file on the node
 // (kubectl exec into the agent, then cat). The record GC removes a
@@ -34,10 +34,6 @@ import (
 // kept, and a line between them says how much was left out.
 const MaxBytes = 8 << 20
 
-// Subdir is the logs' directory under the data directory: a dot
-// directory, which the checkpoint reaper's scan skips.
-const Subdir = ".logs"
-
 // Unattributed is the record of a log whose run named none.
 const Unattributed = "unattributed"
 
@@ -45,11 +41,12 @@ type config struct{ dir, node string }
 
 var cur atomic.Pointer[config]
 
-// Configure puts the logs under dataDir (the agent's data volume) and
-// names them for node. Until it is called, Write keeps nothing. It
+// Configure puts the logs under root, a directory of their own that
+// nothing serves or copies off the node (the agent's --tool-log-dir),
+// and names them for node. Until it is called, Write keeps nothing. It
 // returns a func that restores the configuration before it, for tests.
-func Configure(dataDir, node string) (restore func()) {
-	prev := cur.Swap(&config{dir: filepath.Join(dataDir, Subdir), node: node})
+func Configure(root, node string) (restore func()) {
+	prev := cur.Swap(&config{dir: root, node: node})
 	return func() { cur.Store(prev) }
 }
 

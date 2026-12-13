@@ -143,7 +143,7 @@ func TestToolLog_EachFailureItsOwnFile(t *testing.T) {
 func TestToolLog_RemovedByRecordGC(t *testing.T) {
 	a, _ := fallbackAgent(t)
 	a.config.CheckpointDir = t.TempDir()
-	t.Cleanup(toollog.Configure(a.config.CheckpointDir, "n0"))
+	t.Cleanup(toollog.Configure(t.TempDir(), "n0"))
 	ctx := context.Background()
 	now := time.Now()
 	// A blocked checkpoint is retired; its failure's log goes with it.

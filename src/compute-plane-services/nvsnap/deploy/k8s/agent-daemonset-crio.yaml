@@ -53,6 +53,9 @@ spec:
           args:
             - --cuda-checkpoint-path=/criu-bundle/cuda-checkpoint
             - --criu-path=/criu-bundle/criu
+            # Tool logs (what a failed tool printed): on the node only, in
+            # a directory of their own outside the served checkpoints.
+            - --tool-log-dir=/var/lib/nvsnap/tool-logs
           securityContext:
             privileged: true
           env:
@@ -83,6 +86,8 @@ spec:
           volumeMounts:
             - name: checkpoints
               mountPath: /var/lib/nvsnap/checkpoints
+            - name: tool-logs
+              mountPath: /var/lib/nvsnap/tool-logs
             # CRI-O socket — path differs from containerd
             - name: crio-sock
               mountPath: /run/crio/crio.sock
@@ -132,6 +137,10 @@ spec:
           hostPath:
             # Neutral path on host — not tied to any runtime
             path: /var/lib/nvsnap/checkpoints
+            type: DirectoryOrCreate
+        - name: tool-logs
+          hostPath:
+            path: /var/lib/nvsnap/tool-logs
             type: DirectoryOrCreate
         - name: crio-sock
           hostPath:

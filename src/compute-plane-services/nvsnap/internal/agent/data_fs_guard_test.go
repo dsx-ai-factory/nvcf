@@ -396,7 +396,7 @@ func TestConfigDataDirs(t *testing.T) {
 		}
 		return strings.Join(n, ",")
 	}
-	if got := names(); got != "checkpoints=/var/lib/nvsnap/checkpoints,cache=/c,overlays=/o" {
+	if got := names(); got != "checkpoints=/var/lib/nvsnap/checkpoints,cache=/c,overlays=/o,tool-logs="+DefaultToolLogDir {
 		t.Errorf("base: %s", got)
 	}
 	c.ModelVolume.Enabled = true
@@ -404,6 +404,10 @@ func TestConfigDataDirs(t *testing.T) {
 	c.NodeModelCache.Root = "/mc"
 	if got := names(); !strings.HasSuffix(got, ",models="+defaultModelVolumeHostRoot+",model-cache=/mc") {
 		t.Errorf("features on: %s", got)
+	}
+	c.ToolLogDir = "/t"
+	if got := names(); !strings.Contains(got, ",tool-logs=/t,") {
+		t.Errorf("tool log dir: %s", got)
 	}
 }
 
