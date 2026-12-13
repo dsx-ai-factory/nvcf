@@ -211,11 +211,11 @@ Restore, for a rank whose capture is complete:
   init container that waits for the ready marker and seeds the capture into the pod's cachedir as a generation (below).
   The init container mounts the cachedir exactly as the app mounts it (the same volume and `subPath`), and only when
   that volume is an `emptyDir` of the pod (the one the admission adds, judged by its source, or the pod's own), the
-  agent's own trust rule (`emptyDirTree`). An app mount it cannot match (read-only, `subPathExpr`, or more than one),
-  and any other volume (a claim, a generic ephemeral volume, whose class can put every replica's claim in one shared
-  directory, a host path, NFS) gets no seed, and the pod starts cold (`cachedirWriteMount`): a seed of a shared
-  cachedir would switch `current` under another replica's running engine and remove the generation it reads.
-  Capture is unchanged;
+  agent's own trust rule (`emptyDirTree`). An app mount it cannot match (read-only, `subPathExpr`, more than one,
+  or with a mount under it that is not a view of the same subtree), and any other volume (a claim, a generic
+  ephemeral volume, whose class can put every replica's claim in one shared directory, a host path, NFS) gets no
+  seed, and the pod starts cold (`cachedirWriteMount`): a seed of a shared cachedir would switch `current` under
+  another replica's running engine and remove the generation it reads. Capture is unchanged;
 - the agent on the pod's node fetches the capture (`EnsureLocal`) and writes the marker; the capturing node writes it
   when the capture completes;
 - past 15 minutes without the marker, the init container copies nothing and the engine starts and compiles as usual.

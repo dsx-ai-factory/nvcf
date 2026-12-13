@@ -89,6 +89,21 @@ func cachedirMount(main *corev1.Container, cacheDir string, added bool) (volumeA
 	if vm.ReadOnly || vm.SubPathExpr != "" {
 		return volumeAt{}, false
 	}
+	// A mount under the cachedir that is not a view of the same subtree
+	// (the same volume at the matching subPath) shadows part of what the
+	// engine reads: a seed or a collection of the subtree would miss it.
+	root := path.Clean(cacheDir)
+	for _, o := range main.VolumeMounts {
+		p := path.Clean(o.MountPath)
+		if p == root || !pathUnder(p, root) {
+			continue
+		}
+		rel := strings.TrimPrefix(p, root+"/")
+		// (A subPathExpr view has no subPath, so it never matches.)
+		if o.Name != vm.Name || path.Clean(o.SubPath) != path.Join(vm.SubPath, rel) {
+			return volumeAt{}, false
+		}
+	}
 	return volumeAt{Volume: vm.Name, Path: cacheDir, SubPath: vm.SubPath}, true
 }
 
