@@ -416,10 +416,14 @@ is a group record: a ConfigMap naming every member's checkpoint
    Every restore (in the capture's namespace, into another, and the
    namespace restore) moves it leaf by leaf by one schema
    (`internal/agent/registration_schema.go` `registrationSchema`,
-   `moveRegistration`), which lists the fields Dynamo writes, each with a
-   kind:
-   - `addr`, where a peer connects (an endpoint's `transport/tcp`, an event
-     channel's `transport/config/endpoint`, a model card file's `path`): parsed
+   `moveRegistration`), which lists every serde field reachable from
+   Dynamo's `DiscoveryMetadata`, each with a kind. The fields, with their
+   Dynamo source lines and the Dynamo commit, are in
+   `internal/agent/testdata/dynamo_registration_fields.json`, and a test
+   holds the schema to that list both ways:
+   - `addr`, a network address the worker serves at (an endpoint's
+     `transport/tcp`, an event channel's `transport/config/endpoint`, the
+     KV routing hint's `runtime_data/router_hint_source_control_endpoints`): parsed
      strictly as `[scheme://]host:port[/path]`, no userinfo, query, fragment
      or white space. The host must be one of the captured pod's addresses
      (any form of it, an IPv4-mapped one too) or names (its hostname,
@@ -427,17 +431,24 @@ is a group record: a ConfigMap naming every member's checkpoint
      `10-0-0-5.<ns>.pod.<domain>`), and becomes the placeholder's of the
      same family or kind; the path is the server's and is kept. Any other
      host refuses the capture, and the restore of a record that holds one.
+   - `file`, a model card file's `path`: an `http(s)://` URL (the worker
+     serving the file itself) is an `addr`; an absolute path on the
+     worker's disk or an `hf://` URL is copied; anything else refuses.
    - `host`, an SGLang prefill worker's bootstrap host
      (`runtime_config/disaggregated_endpoint/bootstrap_host`): as `addr`,
      and the host may also stand alone, with no port.
-   - `dynns`, the Dynamo namespace (an instance's `namespace`, and the keys
-     of the registration maps): copied unchanged. A value that holds the
+   - `dynns`, the Dynamo namespace (an instance's `namespace`, the keys
+     of the registration maps, and the NATS subjects that hold it): copied
+     unchanged. A value that holds the
      captured pod's Kubernetes namespace refuses a restore into another
      namespace, where the restored process would answer under the old
      one; in the capture's own namespace (the identity restore's only
      target) it holds and is copied.
-   - `data`, everything else (names, numbers, checksums, flags): copied
-     unchanged, never read.
+   - `data`, everything else (names, numbers, checksums, flags, another
+     service's address such as a ZMQ broker's or the Mooncake master's, a
+     card's `user_data` as a whole): copied unchanged, never read.
+   A `null` may stand at any listed object or map position, as Kubernetes
+   server-side apply writes an empty map back.
    A field the schema does not list refuses the restore with
    `REGISTRATION_SCHEMA_UNKNOWN` naming it: it could hold the pod's
    address. A capture keeps such a registration and records it as not

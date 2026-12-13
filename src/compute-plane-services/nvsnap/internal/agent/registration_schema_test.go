@@ -584,3 +584,212 @@ func TestRegistrationSchema_AModelFileLocationIsAnAddrOrData(t *testing.T) {
 		}
 	}
 }
+
+// dynamoFieldsFile lists every serde field reachable from Dynamo's
+// DiscoveryMetadata at one Dynamo commit, with its kind and its source
+// line (generated from the Dynamo tree; the generator is cited in the
+// commit that added it).
+const dynamoFieldsFile = "testdata/dynamo_registration_fields.json"
+
+// dynamoFieldsCommit is the Dynamo commit the fixture was generated at.
+const dynamoFieldsCommit = "2fd65eb40ce026a57327ab083f4912d41966671a"
+
+type dynamoField struct{ Path, Kind, Source, Note string }
+
+// The schema is Dynamo's: each field the fixture lists is in the schema
+// with its kind, and the schema lists nothing the fixture does not.
+func TestRegistrationSchema_CoversEveryDynamoField(t *testing.T) {
+	b, err := os.ReadFile(dynamoFieldsFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fx struct {
+		Commit string
+		Fields []dynamoField
+	}
+	if err := json.Unmarshal(b, &fx); err != nil {
+		t.Fatal(err)
+	}
+	if fx.Commit != dynamoFieldsCommit {
+		t.Fatalf("fixture of Dynamo %s, want %s", fx.Commit, dynamoFieldsCommit)
+	}
+	kinds := map[string]leafKind{"data": leafData, "addr": leafAddr, "dynns": leafDynns, "host": leafHost, "file": leafFile}
+	leaves, maps, trees := map[string]bool{}, map[string]bool{}, map[string]bool{}
+	for _, f := range fx.Fields {
+		if f.Source == "" {
+			t.Errorf("%s: no Dynamo source line", f.Path)
+		}
+		switch f.Kind {
+		case "map":
+			maps[f.Path] = true
+			if !registrationMapPositions[f.Path] {
+				t.Errorf("%s (%s): a map of names the schema does not key by \"*\"", f.Path, f.Source)
+			}
+		case "tree":
+			trees[f.Path] = true
+			if !slices.Contains(registrationDataTrees, f.Path) {
+				t.Errorf("%s (%s): a JSON value the schema does not copy whole", f.Path, f.Source)
+			}
+		default:
+			leaves[f.Path] = true
+			want, known := kinds[f.Kind]
+			got, listed := registrationSchema[f.Path]
+			switch {
+			case !known:
+				t.Errorf("%s: kind %q", f.Path, f.Kind)
+			case !listed:
+				t.Errorf("%s (%s, %s): not in the schema", f.Path, f.Kind, f.Source)
+			case got != want:
+				t.Errorf("%s (%s): schema kind %d, Dynamo's %s", f.Path, f.Source, got, f.Kind)
+			}
+		}
+	}
+	for p := range registrationSchema {
+		if !leaves[p] {
+			t.Errorf("schema leaf %s is no Dynamo field", p)
+		}
+	}
+	for p := range registrationMapPositions {
+		if !maps[p] {
+			t.Errorf("schema map %s is no Dynamo map", p)
+		}
+	}
+	for _, p := range registrationDataTrees {
+		if !trees[p] {
+			t.Errorf("schema data tree %s is no Dynamo field", p)
+		}
+	}
+}
+
+// firstCard is the first model card of spec m.
+func firstCard(m map[string]any) map[string]any {
+	for _, v := range m["data"].(map[string]any)["model_cards"].(map[string]any) {
+		return v.(map[string]any)["card_json"].(map[string]any)
+	}
+	return nil
+}
+
+// runtimeConfig is the first model card's runtime_config of spec m.
+func runtimeConfig(m map[string]any) map[string]any {
+	c := firstCard(m)
+	rc, _ := c["runtime_config"].(map[string]any)
+	if rc == nil {
+		rc = map[string]any{}
+		c["runtime_config"] = rc
+	}
+	return rc
+}
+
+// runtimeData is the first model card's runtime_data of spec m.
+func runtimeData(m map[string]any) map[string]any {
+	rc := runtimeConfig(m)
+	rd, _ := rc["runtime_data"].(map[string]any)
+	if rd == nil {
+		rd = map[string]any{}
+		rc["runtime_data"] = rd
+	}
+	return rd
+}
+
+// The shapes Dynamo's types give a registration (the external review's
+// cases), each in a captured worker's registration: capture records it
+// restorable, and a restore in the namespace and into another publishes
+// it. A null stands at any object or map position.
+func TestRegistrationSchema_DynamoShapesRestore(t *testing.T) {
+	cases := map[string]func(m map[string]any){
+		"card file on disk": func(m map[string]any) {
+			firstCard(m)["model_info"] = map[string]any{"hf_config_json": map[string]any{"path": "/models/Qwen3-0.6B/config.json", "checksum": "blake3:00"}}
+		},
+		"card file on hub": func(m map[string]any) {
+			firstCard(m)["model_info"] = map[string]any{"hf_config_json": map[string]any{"path": "hf://Qwen/Qwen3-0.6B/config.json", "checksum": "blake3:00"}}
+		},
+		"data null":           func(m map[string]any) { m["data"] = nil },
+		"event_channels null": func(m map[string]any) { m["data"].(map[string]any)["event_channels"] = nil },
+		"model_info null":     func(m map[string]any) { firstCard(m)["model_info"] = nil },
+		"runtime_data null":   func(m map[string]any) { runtimeConfig(m)["runtime_data"] = nil },
+		"spec_decode": func(m map[string]any) {
+			runtimeData(m)["spec_decode"] = map[string]any{"nextn": 1, "source": "backend_config", "method": "mtp"}
+		},
+		"reasoning gate":    func(m map[string]any) { runtimeData(m)["tool_call_structural_tag_reasoning_gate"] = true },
+		"tokenizer backend": func(m map[string]any) { runtimeConfig(m)["tokenizer_backend"] = "fastokens" },
+		"kv_state_endpoint": func(m map[string]any) {
+			runtimeConfig(m)["kv_state_endpoint"] = map[string]any{"namespace": "qwen", "component": "backend", "name": "kv"}
+		},
+		"topology": func(m map[string]any) {
+			rc := runtimeConfig(m)
+			rc["topology_domains"] = map[string]any{"zone": "us-east-1a"}
+			rc["taints"] = []any{"dynamo.topology/zone=us-east-1a"}
+			rc["kv_transfer_domain"] = "zone"
+		},
+		"lora": func(m map[string]any) { firstCard(m)["lora"] = map[string]any{"name": "a", "max_gpu_lora_count": 4} },
+		"user_data": func(m map[string]any) {
+			firstCard(m)["user_data"] = map[string]any{"k": []any{"v", map[string]any{"x": 1}}}
+		},
+		"aliases": func(m map[string]any) { firstCard(m)["aliases"] = []any{"qwen-small"} },
+		"media decoder": func(m map[string]any) {
+			firstCard(m)["media_decoder"] = map[string]any{"image": map[string]any{"limits": map[string]any{"max_alloc": 1}}}
+		},
+		"kv routing hint": func(m map[string]any) {
+			runtimeData(m)["router_hint_source_control_endpoints"] = map[string]any{"0": "tcp://10.0.0.1:23280"}
+			runtimeData(m)["router_hint"] = true
+		},
+		"mooncake": func(m map[string]any) {
+			runtimeData(m)["sglang_hicache_mooncake"] = map[string]any{"backend": "mooncake", "kv_events_endpoint": "tcp://mooncake-master:5557", "page_size": 64}
+		},
+		"nats request plane": func(m map[string]any) {
+			for _, e := range m["data"].(map[string]any)["endpoints"].(map[string]any) {
+				e.(map[string]any)["transport"] = map[string]any{"nats_tcp": "qwen_backend.generate-1c4c"}
+			}
+		},
+	}
+	from := podIdentity{IPs: []string{"10.0.0.1"}, Hostname: "w-old", Namespace: "a"}
+	for name, mut := range cases {
+		spec := workerSpec("10.0.0.1")
+		mut(spec)
+		regs, err := registrationsIn(kubeRank("a", "w-old", "u-old", "10.0.0.1", "kubernetes"), []unstructured.Unstructured{*workerCR("a", "w-old", "w-old", "u-old", true, spec)})
+		if err != nil || regs.Unrestorable != "" {
+			t.Errorf("%s: capture err %v, unrestorable %q; want recorded restorable", name, err, regs.Unrestorable)
+			continue
+		}
+		for _, ns := range []string{"a", "b"} {
+			if _, err := moveRegistration(regs.Objects[0].Spec, from, podIdentity{IPs: []string{"10.0.0.9"}, Hostname: "w-new", Namespace: ns}); err != nil {
+				t.Errorf("%s: restore into %s: %v", name, ns, err)
+			}
+		}
+	}
+}
+
+// The KV routing hint's source control endpoint is the worker's address:
+// moved to the restored pod's, and one naming another host refuses. A
+// null where the schema lists no field refuses as an unknown leaf.
+func TestRegistrationSchema_RuntimeDataAddrsMoveAndUnlistedNullsRefuse(t *testing.T) {
+	from := podIdentity{IPs: []string{"10.0.0.1"}, Hostname: "w-old", Namespace: "a"}
+	to := podIdentity{IPs: []string{"10.0.0.9"}, Hostname: "w-new", Namespace: "a"}
+	spec := workerSpec("10.0.0.1")
+	runtimeData(spec)["router_hint_source_control_endpoints"] = map[string]any{"0": "tcp://10.0.0.1:23280", "1": "tcp://10.0.0.1:23281"}
+	raw, _ := json.Marshal(spec)
+	moved, err := moveRegistration(raw, from, to)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := runtimeData(moved)["router_hint_source_control_endpoints"].(map[string]any)
+	if got["0"] != "tcp://10.0.0.9:23280" || got["1"] != "tcp://10.0.0.9:23281" {
+		t.Errorf("source control endpoints %v, want the restored pod's", got)
+	}
+	runtimeData(spec)["router_hint_source_control_endpoints"] = map[string]any{"0": "tcp://cache-owner.example:23280"}
+	raw, _ = json.Marshal(spec)
+	if _, err := moveRegistration(raw, from, to); err == nil {
+		t.Error("a source control endpoint on another host restored; want refused")
+	}
+	for name, mut := range map[string]func(m map[string]any){
+		"card":         func(m map[string]any) { firstCard(m)["nvsnap_probe_field"] = nil },
+		"runtime_data": func(m map[string]any) { runtimeData(m)["nvsnap_probe_field"] = nil },
+	} {
+		spec := workerSpec("10.0.0.1")
+		mut(spec)
+		raw, _ := json.Marshal(spec)
+		if _, err := moveRegistration(raw, from, to); err == nil || !strings.Contains(err.Error(), "REGISTRATION_SCHEMA_UNKNOWN") {
+			t.Errorf("an unlisted %s field holding null: err %v; want REGISTRATION_SCHEMA_UNKNOWN", name, err)
+		}
+	}
+}

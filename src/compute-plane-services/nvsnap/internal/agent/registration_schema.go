@@ -31,13 +31,16 @@ package agent
 // A leaf the schema does not list refuses the restore with
 // REGISTRATION_SCHEMA_UNKNOWN naming it: it could hold the captured pod's
 // address. A capture keeps such a registration but records it as not
-// restorable (rankRegistrations.Unrestorable). The schema lists the
-// leaves Dynamo writes (dynamo lib/runtime/src/discovery/metadata.rs:38,
-// mod.rs:714 DiscoveryInstance, and lib/llm/src/model_card.rs:977
-// ModelDeploymentCard as a worker serializes it), as seen in the 75
-// captured registrations of testdata/kube_discovery_corpus.json. When
-// Dynamo adds a field, cross-namespace and in-place restores of that build
-// start cold until the field is listed here.
+// restorable (rankRegistrations.Unrestorable). The schema lists every
+// serde field reachable from Dynamo's DiscoveryMetadata (dynamo
+// lib/runtime/src/discovery/metadata.rs:38): DiscoveryInstance
+// (mod.rs:714), the ModelDeploymentCard a worker writes as card_json
+// (lib/llm/src/model_card.rs:977), its ModelRuntimeConfig with the
+// runtime_data keys the engines set, and EventTransport. Each is in
+// testdata/dynamo_registration_fields.json with its Dynamo source line,
+// at the commit that file names. A null may stand at any listed object or
+// map position. When Dynamo adds a field, restores of that build start
+// cold until the field is listed here.
 
 import (
 	"bytes"
@@ -79,33 +82,86 @@ var errRegistrationSchemaUnknown = errors.New("REGISTRATION_SCHEMA_UNKNOWN")
 
 // registrationMaps are the maps of a DynamoWorkerMetadata spec's data,
 // each keyed by the path of the instance it holds (dynamo
-// lib/runtime/src/discovery/metadata.rs:38 DiscoveryMetadata). A key names
-// the Dynamo namespace (leafDynns); in a schema path it is "*".
+// lib/runtime/src/discovery/metadata.rs:41-50 DiscoveryMetadata). A key
+// names the Dynamo namespace (leafDynns); in a schema path it is "*".
 var registrationMaps = map[string]bool{"endpoints": true, "model_cards": true, "event_channels": true, "event_sources": true}
 
+// The schema lists every serde field reachable from Dynamo's
+// DiscoveryMetadata at the commit testdata/dynamo_registration_fields.json
+// names, with the Dynamo source line of each: that fixture is the
+// reference, and TestRegistrationSchema_CoversEveryDynamoField holds the
+// schema to it, both ways. Its paths: keys from the spec's root joined by
+// "/", a map's own keys (registrationMapPositions) as "*", an array's
+// elements as "[]" after its key.
+
 // checkedFile lists the leaves of a CheckedFile at prefix (dynamo
-// lib/llm/src/common/checked_file.rs:19): path, Either<PathBuf, Url>
-// (checked_file.rs:20, written at :167-169), is a leafFile.
+// lib/llm/src/common/checked_file.rs:20-26): path, Either<PathBuf, Url>
+// (written at :167-169), is a leafFile.
 func checkedFile(prefix string) map[string]leafKind {
 	return map[string]leafKind{prefix + "/path": leafFile, prefix + "/checksum": leafData, prefix + "/size": leafData}
 }
 
+// endpointID lists the leaves of an EndpointId at prefix (dynamo
+// lib/runtime/src/protocols.rs:42-46).
+func endpointID(prefix string) map[string]leafKind {
+	return map[string]leafKind{prefix + "/namespace": leafDynns, prefix + "/component": leafData, prefix + "/name": leafData}
+}
+
+// eventScope lists the leaves of an EventScope at prefix (dynamo
+// lib/runtime/src/discovery/mod.rs:249-261), tagged by kind.
+func eventScope(prefix string) map[string]leafKind {
+	s := map[string]leafKind{prefix + "/kind": leafData, prefix + "/name": leafDynns, prefix + "/namespace": leafDynns, prefix + "/component": leafData}
+	for k, v := range endpointID(prefix + "/endpoint") {
+		s[k] = v
+	}
+	return s
+}
+
 // instanceLeaves lists the leaves of a component::Instance at prefix
-// (dynamo lib/runtime/src/component.rs:111).
+// (dynamo lib/runtime/src/component.rs:111-123).
 func instanceLeaves(prefix string) map[string]leafKind {
 	return map[string]leafKind{
 		prefix + "/component": leafData, prefix + "/endpoint": leafData, prefix + "/namespace": leafDynns,
 		prefix + "/instance_id": leafData, prefix + "/device_type": leafData, prefix + "/request_plane_codec": leafData,
-		// TransportType::Tcp(address), the request plane address
-		// (dynamo lib/runtime/src/component.rs:79). TransportType::Nats
-		// (nats_tcp) names a NATS server, never the pod: not listed.
-		prefix + "/transport/tcp": leafAddr,
+		// TransportType (component.rs:77-83): Tcp is the request plane
+		// address the worker serves at; Nats (nats_tcp) is a NATS subject,
+		// <Dynamo namespace>_<component>.<endpoint>-<instance>
+		// (lib/runtime/src/transports/nats.rs:1145).
+		prefix + "/transport/tcp": leafAddr, prefix + "/transport/nats_tcp": leafDynns,
 	}
 }
 
-// registrationSchema is every leaf a restore may publish, by its path:
-// keys from the spec's root joined by "/", a registration map's key as
-// "*", an array's elements as "[]" after its key.
+// registrationMapPositions are the objects whose keys are names, not
+// fields: Dynamo's four registration maps, and the maps of names inside a
+// model card. A key there is "*" in a schema path.
+var registrationMapPositions = func() map[string]bool {
+	m := map[string]bool{}
+	for k := range registrationMaps {
+		m["data/"+k] = true
+	}
+	card := "data/model_cards/*/card_json/"
+	for _, p := range []string{
+		"tensor_model_config/inputs[]/parameters", "tensor_model_config/outputs[]/parameters",
+		"indexer_identity/semantics", "indexer_identity/routing_scope",
+		"runtime_config/topology_domains",
+		"runtime_config/runtime_data/router_hint_source_control_endpoints",
+		"runtime_config/runtime_data/trtllm_node/source_owners",
+	} {
+		m[card+p] = true
+	}
+	return m
+}()
+
+// registrationDataTrees are the values copied whole as data: a model
+// card's user_data (model_card.rs:1072), JSON the user defines, and the
+// SGLang preprocessing a video processor contract carries
+// (lib/llm/src/preprocessor/mm_routing/mod.rs:66).
+var registrationDataTrees = []string{
+	"data/model_cards/*/card_json/user_data",
+	"data/model_cards/*/card_json/runtime_config/runtime_data/vllm_qwen_video_processor_contract/sglang_preprocess",
+}
+
+// registrationSchema is every leaf a restore may publish, by its path.
 var registrationSchema = func() map[string]leafKind {
 	s := map[string]leafKind{}
 	add := func(m map[string]leafKind) {
@@ -113,69 +169,51 @@ var registrationSchema = func() map[string]leafKind {
 			s[k] = v
 		}
 	}
-	// DiscoveryInstance::Endpoint (dynamo lib/runtime/src/discovery/mod.rs:716).
-	add(instanceLeaves("data/endpoints/*"))
-	s["data/endpoints/*/type"] = leafData
-	// DiscoveryInstance::EventChannel (mod.rs:730), its EventScope
-	// (mod.rs:250) and EventTransport (mod.rs:148): Zmq's endpoint, where
-	// subscribers connect, is an addr; Nats and ZmqBroker are not listed.
-	add(map[string]leafKind{
-		"data/event_channels/*/type": leafData, "data/event_channels/*/instance_id": leafData, "data/event_channels/*/topic": leafData,
-		"data/event_channels/*/namespace": leafDynns, "data/event_channels/*/component": leafData,
-		"data/event_channels/*/scope/kind": leafData, "data/event_channels/*/scope/endpoint/namespace": leafDynns,
-		"data/event_channels/*/scope/endpoint/component": leafData, "data/event_channels/*/scope/endpoint/name": leafData,
-		"data/event_channels/*/transport/kind":            leafData,
-		"data/event_channels/*/transport/config/endpoint": leafAddr,
-	})
-	// DiscoveryInstance::EventSource (mod.rs:739): its metadata is the
-	// publisher's own JSON; the KV router's, as captured.
-	add(map[string]leafKind{
-		"data/event_sources/*/type": leafData, "data/event_sources/*/topic": leafData, "data/event_sources/*/publisher_id": leafData,
-		"data/event_sources/*/scope/kind": leafData, "data/event_sources/*/scope/endpoint/namespace": leafDynns,
-		"data/event_sources/*/scope/endpoint/component": leafData, "data/event_sources/*/scope/endpoint/name": leafData,
-		"data/event_sources/*/metadata/publisher_id":                leafData,
-		"data/event_sources/*/metadata/kv_state_endpoint/namespace": leafDynns,
-		"data/event_sources/*/metadata/kv_state_endpoint/component": leafData,
-		"data/event_sources/*/metadata/kv_state_endpoint/name":      leafData,
-		"data/event_sources/*/metadata/worker/dp_rank":              leafData,
-		"data/event_sources/*/metadata/worker/worker_id":            leafData,
-	})
-	add(instanceLeaves("data/event_sources/*/metadata/recovery_target"))
-	// DiscoveryInstance::Model (mod.rs:717) and its card_json, a
-	// ModelDeploymentCard (dynamo lib/llm/src/model_card.rs:977).
-	add(map[string]leafKind{
-		"data/model_cards/*/type": leafData, "data/model_cards/*/namespace": leafDynns, "data/model_cards/*/component": leafData,
-		"data/model_cards/*/endpoint": leafData, "data/model_cards/*/instance_id": leafData, "data/model_cards/*/model_suffix": leafData,
-	})
-	card := "data/model_cards/*/card_json/"
-	for _, k := range []string{
-		"display_name", "slug", "source_path", "worker_type", "context_length", "architectural_max_context_length",
-		"kv_cache_block_size", "migration_limit", "model_type", "model_input", "media_decoder", "media_fetcher", "needs[][]",
-		"runtime_config/context_length", "runtime_config/data_parallel_size", "runtime_config/data_parallel_start_rank",
-		"runtime_config/enable_eagle", "runtime_config/enable_local_indexer", "runtime_config/exclude_tools_when_tool_choice_none",
-		"runtime_config/kv_event_publishing_enabled", "runtime_config/max_num_batched_tokens", "runtime_config/max_num_seqs",
-		"runtime_config/reasoning_parser", "runtime_config/tool_call_parser", "runtime_config/tool_call_arguments_format",
-		"runtime_config/total_kv_blocks", "runtime_config/structural_tag_mode", "runtime_config/structural_tag_schema",
-		"runtime_config/structural_tag_scope",
-		"runtime_config/structural_tag/allow_tool_calls_with_structured_output", "runtime_config/structural_tag/reasoning_boundary",
-		"runtime_config/structural_tag/schema", "runtime_config/structural_tag/scope", "runtime_config/structural_tag/tool_arguments_any_order",
-		"runtime_config/runtime_data/lora_requires_registration", "runtime_config/runtime_data/stream_interval",
-		"runtime_config/runtime_data/token_budget/combined_limit", "runtime_config/runtime_data/token_budget/reject_prompt_overflow",
-		"runtime_config/runtime_data/token_budget/reject_total_overflow",
-		"runtime_config/runtime_data/tool_call_structural_tag_excludes_reasoning",
-		"runtime_config/runtime_data/vllm_enable_tower_connector_lora", "runtime_config/runtime_data/vllm_inference_v1_generate",
-		"runtime_config/disaggregated_endpoint/bootstrap_port",
-	} {
-		s[card+k] = leafData
+	data := func(prefix string, keys ...string) {
+		for _, k := range keys {
+			s[prefix+k] = leafData
+		}
 	}
-	// A prefill worker's DisaggregatedEndpoint (dynamo
-	// lib/llm/src/local_model/runtime_config.rs:237, published by
-	// lib/backend-common/src/worker.rs:2185): where a decode worker
-	// bootstraps the KV transfer from.
-	s[card+"runtime_config/disaggregated_endpoint/bootstrap_host"] = leafHost
-	// The card's CheckedFiles (model_card.rs): model_info (382),
-	// tokenizer (408-409), prompt_formatter and chat_template_file
-	// (451-460, 999-1003), gen_config (507), extra_files (1118).
+	for k := range registrationMaps {
+		// DiscoveryInstance's tag (mod.rs:713).
+		s["data/"+k+"/*/type"] = leafData
+	}
+	// DiscoveryInstance::Endpoint (mod.rs:716).
+	add(instanceLeaves("data/endpoints/*"))
+	// DiscoveryInstance::EventChannel (mod.rs:730-737) and its
+	// EventTransport (mod.rs:147-166): Zmq's endpoint is where the worker
+	// publishes, an addr; Nats's subject prefix names the Dynamo namespace;
+	// ZmqBroker's endpoints are a broker's, another service's, data.
+	add(eventScope("data/event_channels/*/scope"))
+	data("data/event_channels/*/", "topic", "instance_id", "transport/kind",
+		"transport/config/xsub_endpoints[]", "transport/config/xpub_endpoints[]")
+	s["data/event_channels/*/transport/config/endpoint"] = leafAddr
+	s["data/event_channels/*/transport/config/subject_prefix"] = leafDynns
+	// Not in EventChannel at that commit: the Dynamo builds of the corpus
+	// wrote the channel's namespace and component beside its scope, and
+	// newer readers ignore them.
+	s["data/event_channels/*/namespace"] = leafDynns
+	s["data/event_channels/*/component"] = leafData
+	// DiscoveryInstance::EventSource (mod.rs:739-744); its metadata is the
+	// KV publisher's KvEventSource (lib/llm/src/discovery/
+	// kv_source_membership.rs:40-46, written by lib/llm/src/kv_router/
+	// publisher/mod.rs:443), the only event source a worker advertises.
+	add(eventScope("data/event_sources/*/scope"))
+	data("data/event_sources/*/", "topic", "publisher_id", "metadata/publisher_id", "metadata/worker/worker_id", "metadata/worker/dp_rank")
+	add(endpointID("data/event_sources/*/metadata/kv_state_endpoint"))
+	add(instanceLeaves("data/event_sources/*/metadata/recovery_target"))
+	// DiscoveryInstance::Model (mod.rs:717-728).
+	s["data/model_cards/*/namespace"] = leafDynns
+	data("data/model_cards/*/", "component", "endpoint", "instance_id", "model_suffix")
+
+	// Its card_json, a ModelDeploymentCard (lib/llm/src/model_card.rs:977-1120).
+	card := "data/model_cards/*/card_json/"
+	data(card, "display_name", "slug", "source_path", "architectural_max_context_length", "context_length",
+		"kv_cache_block_size", "migration_limit", "model_type", "model_input", "worker_type", "needs[][]",
+		"aliases[]", "prompt_context[]", "lora/name", "lora/max_gpu_lora_count")
+	// Its CheckedFiles: model_info (model_card.rs:381), tokenizer (407),
+	// prompt_formatter and chat_template_file (450-461),
+	// gen_config (506), extra_files.
 	add(checkedFile(card + "model_info/hf_config_json"))
 	add(checkedFile(card + "tokenizer/hf_tokenizer_json"))
 	add(checkedFile(card + "tokenizer/tiktoken_model"))
@@ -183,18 +221,138 @@ var registrationSchema = func() map[string]leafKind {
 	add(checkedFile(card + "extra_files[]"))
 	for _, pf := range []string{"prompt_formatter", "chat_template_file"} {
 		add(checkedFile(card + pf + "/hf_tokenizer_config_json"))
-		for _, v := range []string{"hf_chat_template", "hf_chat_template_json"} {
+		for _, v := range []string{"hf_chat_template", "hf_chat_template_jinja", "hf_chat_template_json"} {
 			add(checkedFile(card + pf + "/" + v + "/file"))
 			s[card+pf+"/"+v+"/is_custom"] = leafData
 		}
 	}
+	// TensorModelConfig (lib/llm/src/protocols/tensor.rs:126-148).
+	data(card+"tensor_model_config/", "name", "triton_model_config[]")
+	for _, io := range []string{"inputs[]/", "outputs[]/"} {
+		data(card+"tensor_model_config/"+io, "name", "data_type", "shape[]",
+			"parameters/*/bool", "parameters/*/int64", "parameters/*/string", "parameters/*/double", "parameters/*/uint64")
+	}
+	// MediaDecoder and MediaFetcher (lib/llm/src/preprocessor/media/
+	// decoders.rs:52, decoders/image.rs:42-95, decoders/video.rs:27-59,
+	// loader.rs:175-194): allowed_media_domains is an allowlist, data.
+	data(card+"media_decoder/", "image/limits/max_image_width", "image/limits/max_image_height", "image/limits/max_alloc",
+		"video/limits/max_alloc", "video/fps", "video/max_frames", "video/num_frames", "video/strict")
+	data(card+"media_fetcher/", "user_agent", "allow_direct_ip", "allow_direct_port", "allow_private_ips",
+		"allowed_media_domains[]", "timeout/secs", "timeout/nanos")
+	// RouterConfig (lib/llm/src/entrypoint.rs:46-58), its KvRouterConfig
+	// (lib/kv-router/src/scheduling/config.rs:798-933, and the names its
+	// deserializer KvRouterConfigSerde also reads, :697-742) and
+	// LoadThresholdConfig (lib/llm/src/discovery/worker_monitor.rs:96-110).
+	data(card+"router_config/", "router_mode", "enforce_disagg", "session_affinity_ttl_secs", "session_affinity_mode",
+		"load_threshold_config/active_decode_blocks_threshold", "load_threshold_config/active_prefill_tokens_threshold",
+		"load_threshold_config/active_prefill_tokens_threshold_frac")
+	data(card+"router_config/kv_router_config/", "overlap_score_credit", "overlap_score_credit_decay", "prefill_load_scale",
+		"decode_active_request_weight", "host_cache_hit_weight", "disk_cache_hit_weight", "router_temperature", "use_kv_events",
+		"router_replica_sync", "router_track_active_blocks", "router_track_output_blocks", "router_assume_kv_reuse",
+		"router_track_prefill_tokens", "router_tracking_hash", "router_tracking_key_file", "router_tracking_key_id",
+		"router_prefill_load_model", "router_ttl_secs", "router_queue_threshold", "router_policy_config", "router_event_threads",
+		"skip_initial_worker_wait", "router_queue_policy", "use_remote_indexer", "serve_indexer", "enable_session_prefix_index",
+		"shared_cache_multiplier", "shared_cache_type", "router_predicted_ttl_secs", "conditional_disagg_enabled",
+		"conditional_disagg_policy", "conditional_disagg_eff_isl_threshold", "conditional_disagg_eff_isl_ratio_threshold",
+		"conditional_disagg_prefill_busy_threshold", "conditional_disagg_decode_busy_threshold",
+		"overlap_score_weight", "durable_kv_events", "router_snapshot_threshold", "router_reset_states")
+	// IndexerIdentitySpec (lib/kv-router/src/identity.rs:355-389).
+	data(card+"indexer_identity/", "semantics/*", "routing_scope/*")
+
+	// ModelRuntimeConfig (lib/llm/src/local_model/runtime_config.rs:266-418).
+	rc := card + "runtime_config/"
+	data(rc, "context_length", "total_kv_blocks", "max_num_seqs", "max_num_batched_tokens", "tool_call_parser",
+		"reasoning_parser", "tool_call_arguments_format", "tokenizer_backend", "tokenizer_fallback_enabled",
+		"structural_tag_mode", "structural_tag_scope", "structural_tag_schema", "exclude_tools_when_tool_choice_none",
+		"data_parallel_start_rank", "data_parallel_size", "enable_local_indexer", "kv_event_publishing_enabled",
+		"kv_event_source_mode", "enable_eagle", "taints[]", "stable_routing_id", "topology_domains/*",
+		"kv_transfer_domain", "kv_transfer_enforcement", "kv_transfer_preferred_weight", "max_gpu_lora_count",
+		"structural_tag/scope", "structural_tag/schema", "structural_tag/allow_tool_calls_with_structured_output",
+		"structural_tag/exclude_special_tokens", "structural_tag/reasoning_boundary", "structural_tag/tool_arguments_any_order",
+		"disaggregated_endpoint/bootstrap_port")
+	add(endpointID(rc + "kv_state_endpoint"))
+	// A prefill worker's DisaggregatedEndpoint (runtime_config.rs:237-243,
+	// published by lib/backend-common/src/worker.rs:2185): where a decode
+	// worker bootstraps the KV transfer from.
+	s[rc+"disaggregated_endpoint/bootstrap_host"] = leafHost
+	// runtime_data: what the workers' engines set (set_engine_specific,
+	// runtime_config.rs:767), key by key. Only the KV routing hint's
+	// source control endpoints are the worker's addresses
+	// (components/src/dynamo/vllm/kv_hints.py:126-161); the Mooncake KV
+	// events endpoint is the Mooncake master's, and the SGLang group and
+	// gateway names are identities, never dialed.
+	rd := rc + "runtime_data/"
+	s[rd+"router_hint_source_control_endpoints/*"] = leafAddr
+	data(rd, "spec_decode/nextn", "spec_decode/source", "spec_decode/method",
+		"tool_call_structural_tag_excludes_reasoning", "tool_call_structural_tag_reasoning_gate", "default_thinking_mode",
+		"stream_interval", "vllm_inference_v1_generate", "vllm_enable_tower_connector_lora", "sglang_generate",
+		"disagg_prefill_cancel_anytime_v1", "token_budget/combined_limit", "token_budget/reject_prompt_overflow",
+		"token_budget/reject_total_overflow", "router_hint", "router_hint_worker_type",
+		"vllm_qwen_video_processor_contract/placeholder_target", "vllm_qwen_video_processor_contract/resize_mode",
+		"vllm_qwen_video_processor_contract/runless_boundary_hash", "vllm_nemotron_video_processor_contract/video_pruning_rate",
+		"sglang_qwen_video_processor_contract/placeholder_target", "sglang_qwen_video_processor_contract/resize_mode",
+		"sglang_qwen_video_processor_contract/runless_boundary_hash",
+		"sglang_worker_group_id", "dynamo.sglang.gateway_engine", "dynamo.sglang.gateway_workers",
+		"native_offloading_capacity/total_tokens", "output_replay_consumer", "encoder_result_handoff",
+		"lora_requires_registration", "grpc_service",
+		"trtllm_node/version", "trtllm_node/engine_id", "trtllm_node/node_id", "trtllm_node/leader", "trtllm_node/node_count",
+		"trtllm_node/kv_block_size", "trtllm_node/local_dp_ranks[]", "trtllm_node/source_owners/*",
+		"sglang_sidecar_kv_events/block_size", "sglang_sidecar_kv_events/local_dp_ranks[]")
+	for _, k := range []string{"image_factor", "video_min_pixels", "video_max_pixels", "video_total_pixels", "frame_factor", "fps", "min_frames", "max_frames"} {
+		s[rd+"sglang_qwen_video_processor_contract/sglang_preprocess/"+k] = leafData
+	}
+	for _, k := range []string{"backend", "tenant_id", "page_size", "tp_size", "pp_size", "is_mla_model", "is_eagle", "tp_lcm_size",
+		"should_split_heads", "extra_backend_tag", "key_prefix", "kv_events_endpoint"} {
+		s[rd+"sglang_hicache_mooncake/"+k] = leafData
+	}
 	return s
 }()
 
-// schemaPath is the schema path of the key k under path: a registration
-// map's key is "*".
+// registrationObjects are the positions that hold an object or a map in a
+// registration: every proper prefix of a listed path. A null there, as
+// Kubernetes server-side apply writes an empty map back (dynamo
+// lib/runtime/src/discovery/metadata.rs:14-33), carries nothing and is
+// copied.
+var registrationObjects = func() map[string]bool {
+	m := map[string]bool{}
+	for p := range registrationSchema {
+		for i := 0; i < len(p); i++ {
+			if p[i] == '/' {
+				m[p[:i]] = true
+			}
+		}
+	}
+	for p := range registrationMapPositions {
+		m[p] = true
+	}
+	return m
+}()
+
+// schemaLeaf is the kind of the leaf at schema path at: a listed leaf, or
+// one inside a data tree (registrationDataTrees).
+func schemaLeaf(at string) (leafKind, bool) {
+	if k, ok := registrationSchema[at]; ok {
+		return k, true
+	}
+	for _, t := range registrationDataTrees {
+		if at == t || strings.HasPrefix(at, t+"/") || strings.HasPrefix(at, t+"[]") {
+			return leafData, true
+		}
+	}
+	return 0, false
+}
+
+// schemaNull reports whether a null may stand at schema path at: at a
+// listed leaf, object or map, or inside a data tree.
+func schemaNull(at string) bool {
+	_, leaf := schemaLeaf(at)
+	return leaf || registrationObjects[at]
+}
+
+// schemaPath is the schema path of the key k under path: a map's own key
+// (registrationMapPositions) is "*".
 func schemaPath(path []string, k string) []string {
-	if len(path) == 2 && path[0] == "data" && registrationMaps[path[1]] {
+	if registrationMapPositions[strings.Join(path, "/")] {
 		k = "*"
 	}
 	return append(append([]string(nil), path...), k)
@@ -239,7 +397,7 @@ func moveLeaves(v any, path []string, from, to podIdentity) (any, error) {
 		sort.Strings(keys)
 		for _, k := range keys {
 			p := schemaPath(path, k)
-			if p[len(p)-1] == "*" {
+			if len(path) == 2 && path[0] == "data" && registrationMaps[path[1]] {
 				// The instance's path: names the Dynamo namespace.
 				if err := checkDynns(k, strings.Join(p, "/")+" (key)", from, to); err != nil {
 					return nil, err
@@ -267,7 +425,13 @@ func moveLeaves(v any, path []string, from, to podIdentity) (any, error) {
 		return t, nil
 	}
 	at := strings.Join(path, "/")
-	kind, ok := registrationSchema[at]
+	if v == nil {
+		if !schemaNull(at) {
+			return nil, fmt.Errorf("%w: %s is not a registration field the restore knows (registrationSchema)", errRegistrationSchemaUnknown, at)
+		}
+		return nil, nil
+	}
+	kind, ok := schemaLeaf(at)
 	if !ok {
 		return nil, fmt.Errorf("%w: %s is not a registration field the restore knows (registrationSchema)", errRegistrationSchemaUnknown, at)
 	}
@@ -470,7 +634,13 @@ func unknownLeaf(spec json.RawMessage) string {
 			return ""
 		}
 		at := strings.Join(path, "/")
-		if _, ok := registrationSchema[at]; !ok {
+		if v == nil {
+			if !schemaNull(at) {
+				return at
+			}
+			return ""
+		}
+		if _, ok := schemaLeaf(at); !ok {
 			return at
 		}
 		return ""

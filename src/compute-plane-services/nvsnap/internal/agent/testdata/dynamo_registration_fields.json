@@ -1,0 +1,1579 @@
+{
+ "dynamo": "https://github.com/ai-dynamo/dynamo",
+ "commit": "2fd65eb40ce026a57327ab083f4912d41966671a",
+ "kinds": {
+  "addr": "a network address the worker serves at",
+  "host": "an addr that may be a bare host",
+  "file": "a model card file location (http(s) URL: addr; absolute path or hf://: data)",
+  "dynns": "a Dynamo namespace, or a name that holds one",
+  "data": "copied unchanged",
+  "tree": "a JSON value copied whole as data",
+  "map": "an object whose keys are names (\"*\")"
+ },
+ "fields": [
+  {
+   "path": "data/endpoints",
+   "kind": "map",
+   "source": "lib/runtime/src/discovery/metadata.rs:41"
+  },
+  {
+   "path": "data/endpoints/*/type",
+   "kind": "data",
+   "source": "lib/runtime/src/discovery/mod.rs:713"
+  },
+  {
+   "path": "data/model_cards",
+   "kind": "map",
+   "source": "lib/runtime/src/discovery/metadata.rs:44"
+  },
+  {
+   "path": "data/model_cards/*/type",
+   "kind": "data",
+   "source": "lib/runtime/src/discovery/mod.rs:713"
+  },
+  {
+   "path": "data/event_channels",
+   "kind": "map",
+   "source": "lib/runtime/src/discovery/metadata.rs:47"
+  },
+  {
+   "path": "data/event_channels/*/type",
+   "kind": "data",
+   "source": "lib/runtime/src/discovery/mod.rs:713"
+  },
+  {
+   "path": "data/event_sources",
+   "kind": "map",
+   "source": "lib/runtime/src/discovery/metadata.rs:50"
+  },
+  {
+   "path": "data/event_sources/*/type",
+   "kind": "data",
+   "source": "lib/runtime/src/discovery/mod.rs:713"
+  },
+  {
+   "path": "data/endpoints/*/component",
+   "kind": "data",
+   "source": "lib/runtime/src/component.rs:112"
+  },
+  {
+   "path": "data/endpoints/*/endpoint",
+   "kind": "data",
+   "source": "lib/runtime/src/component.rs:113"
+  },
+  {
+   "path": "data/endpoints/*/namespace",
+   "kind": "dynns",
+   "source": "lib/runtime/src/component.rs:114"
+  },
+  {
+   "path": "data/endpoints/*/instance_id",
+   "kind": "data",
+   "source": "lib/runtime/src/component.rs:115"
+  },
+  {
+   "path": "data/endpoints/*/device_type",
+   "kind": "data",
+   "source": "lib/runtime/src/component.rs:118"
+  },
+  {
+   "path": "data/endpoints/*/request_plane_codec",
+   "kind": "data",
+   "source": "lib/runtime/src/component.rs:122"
+  },
+  {
+   "path": "data/endpoints/*/transport/tcp",
+   "kind": "addr",
+   "source": "lib/runtime/src/component.rs:82"
+  },
+  {
+   "path": "data/endpoints/*/transport/nats_tcp",
+   "kind": "dynns",
+   "source": "lib/runtime/src/component.rs:80",
+   "note": "a NATS subject <dynamo namespace>_<component>.<endpoint>-<id> (lib/runtime/src/transports/nats.rs:1145)"
+  },
+  {
+   "path": "data/model_cards/*/namespace",
+   "kind": "dynns",
+   "source": "lib/runtime/src/discovery/mod.rs:718"
+  },
+  {
+   "path": "data/model_cards/*/component",
+   "kind": "data",
+   "source": "lib/runtime/src/discovery/mod.rs:719"
+  },
+  {
+   "path": "data/model_cards/*/endpoint",
+   "kind": "data",
+   "source": "lib/runtime/src/discovery/mod.rs:720"
+  },
+  {
+   "path": "data/model_cards/*/instance_id",
+   "kind": "data",
+   "source": "lib/runtime/src/discovery/mod.rs:721"
+  },
+  {
+   "path": "data/model_cards/*/model_suffix",
+   "kind": "data",
+   "source": "lib/runtime/src/discovery/mod.rs:727"
+  },
+  {
+   "path": "data/event_channels/*/scope/kind",
+   "kind": "data",
+   "source": "lib/runtime/src/discovery/mod.rs:249"
+  },
+  {
+   "path": "data/event_channels/*/scope/name",
+   "kind": "dynns",
+   "source": "lib/runtime/src/discovery/mod.rs:252"
+  },
+  {
+   "path": "data/event_channels/*/scope/namespace",
+   "kind": "dynns",
+   "source": "lib/runtime/src/discovery/mod.rs:255"
+  },
+  {
+   "path": "data/event_channels/*/scope/component",
+   "kind": "data",
+   "source": "lib/runtime/src/discovery/mod.rs:256"
+  },
+  {
+   "path": "data/event_channels/*/scope/endpoint/namespace",
+   "kind": "dynns",
+   "source": "lib/runtime/src/protocols.rs:43"
+  },
+  {
+   "path": "data/event_channels/*/scope/endpoint/component",
+   "kind": "data",
+   "source": "lib/runtime/src/protocols.rs:44"
+  },
+  {
+   "path": "data/event_channels/*/scope/endpoint/name",
+   "kind": "data",
+   "source": "lib/runtime/src/protocols.rs:45"
+  },
+  {
+   "path": "data/event_channels/*/topic",
+   "kind": "data",
+   "source": "lib/runtime/src/discovery/mod.rs:733"
+  },
+  {
+   "path": "data/event_channels/*/instance_id",
+   "kind": "data",
+   "source": "lib/runtime/src/discovery/mod.rs:734"
+  },
+  {
+   "path": "data/event_channels/*/transport/kind",
+   "kind": "data",
+   "source": "lib/runtime/src/discovery/mod.rs:147"
+  },
+  {
+   "path": "data/event_channels/*/transport/config/subject_prefix",
+   "kind": "dynns",
+   "source": "lib/runtime/src/discovery/mod.rs:152"
+  },
+  {
+   "path": "data/event_channels/*/transport/config/endpoint",
+   "kind": "addr",
+   "source": "lib/runtime/src/discovery/mod.rs:157"
+  },
+  {
+   "path": "data/event_channels/*/transport/config/xsub_endpoints[]",
+   "kind": "data",
+   "source": "lib/runtime/src/discovery/mod.rs:162",
+   "note": "a ZMQ broker's endpoints: another service's, not the worker's"
+  },
+  {
+   "path": "data/event_channels/*/transport/config/xpub_endpoints[]",
+   "kind": "data",
+   "source": "lib/runtime/src/discovery/mod.rs:164",
+   "note": "a ZMQ broker's endpoints: another service's, not the worker's"
+  },
+  {
+   "path": "data/event_channels/*/namespace",
+   "kind": "dynns",
+   "source": "nvsnap internal/agent/testdata/kube_discovery_corpus.json (record-00..)",
+   "note": "legacy: written by earlier Dynamo builds, absent from EventChannel at this commit"
+  },
+  {
+   "path": "data/event_channels/*/component",
+   "kind": "data",
+   "source": "nvsnap internal/agent/testdata/kube_discovery_corpus.json (record-00..)",
+   "note": "legacy: written by earlier Dynamo builds, absent from EventChannel at this commit"
+  },
+  {
+   "path": "data/event_sources/*/scope/kind",
+   "kind": "data",
+   "source": "lib/runtime/src/discovery/mod.rs:249"
+  },
+  {
+   "path": "data/event_sources/*/scope/name",
+   "kind": "dynns",
+   "source": "lib/runtime/src/discovery/mod.rs:252"
+  },
+  {
+   "path": "data/event_sources/*/scope/namespace",
+   "kind": "dynns",
+   "source": "lib/runtime/src/discovery/mod.rs:255"
+  },
+  {
+   "path": "data/event_sources/*/scope/component",
+   "kind": "data",
+   "source": "lib/runtime/src/discovery/mod.rs:256"
+  },
+  {
+   "path": "data/event_sources/*/scope/endpoint/namespace",
+   "kind": "dynns",
+   "source": "lib/runtime/src/protocols.rs:43"
+  },
+  {
+   "path": "data/event_sources/*/scope/endpoint/component",
+   "kind": "data",
+   "source": "lib/runtime/src/protocols.rs:44"
+  },
+  {
+   "path": "data/event_sources/*/scope/endpoint/name",
+   "kind": "data",
+   "source": "lib/runtime/src/protocols.rs:45"
+  },
+  {
+   "path": "data/event_sources/*/topic",
+   "kind": "data",
+   "source": "lib/runtime/src/discovery/mod.rs:741"
+  },
+  {
+   "path": "data/event_sources/*/publisher_id",
+   "kind": "data",
+   "source": "lib/runtime/src/discovery/mod.rs:742"
+  },
+  {
+   "path": "data/event_sources/*/metadata/publisher_id",
+   "kind": "data",
+   "source": "lib/llm/src/discovery/kv_source_membership.rs:43"
+  },
+  {
+   "path": "data/event_sources/*/metadata/kv_state_endpoint/namespace",
+   "kind": "dynns",
+   "source": "lib/runtime/src/protocols.rs:43"
+  },
+  {
+   "path": "data/event_sources/*/metadata/kv_state_endpoint/component",
+   "kind": "data",
+   "source": "lib/runtime/src/protocols.rs:44"
+  },
+  {
+   "path": "data/event_sources/*/metadata/kv_state_endpoint/name",
+   "kind": "data",
+   "source": "lib/runtime/src/protocols.rs:45"
+  },
+  {
+   "path": "data/event_sources/*/metadata/worker/worker_id",
+   "kind": "data",
+   "source": "lib/kv-router/src/protocols.rs:461"
+  },
+  {
+   "path": "data/event_sources/*/metadata/worker/dp_rank",
+   "kind": "data",
+   "source": "lib/kv-router/src/protocols.rs:462"
+  },
+  {
+   "path": "data/event_sources/*/metadata/recovery_target/component",
+   "kind": "data",
+   "source": "lib/runtime/src/component.rs:112"
+  },
+  {
+   "path": "data/event_sources/*/metadata/recovery_target/endpoint",
+   "kind": "data",
+   "source": "lib/runtime/src/component.rs:113"
+  },
+  {
+   "path": "data/event_sources/*/metadata/recovery_target/namespace",
+   "kind": "dynns",
+   "source": "lib/runtime/src/component.rs:114"
+  },
+  {
+   "path": "data/event_sources/*/metadata/recovery_target/instance_id",
+   "kind": "data",
+   "source": "lib/runtime/src/component.rs:115"
+  },
+  {
+   "path": "data/event_sources/*/metadata/recovery_target/device_type",
+   "kind": "data",
+   "source": "lib/runtime/src/component.rs:118"
+  },
+  {
+   "path": "data/event_sources/*/metadata/recovery_target/request_plane_codec",
+   "kind": "data",
+   "source": "lib/runtime/src/component.rs:122"
+  },
+  {
+   "path": "data/event_sources/*/metadata/recovery_target/transport/tcp",
+   "kind": "addr",
+   "source": "lib/runtime/src/component.rs:82"
+  },
+  {
+   "path": "data/event_sources/*/metadata/recovery_target/transport/nats_tcp",
+   "kind": "dynns",
+   "source": "lib/runtime/src/component.rs:80",
+   "note": "a NATS subject <dynamo namespace>_<component>.<endpoint>-<id> (lib/runtime/src/transports/nats.rs:1145)"
+  },
+  {
+   "path": "data/model_cards/*/card_json/display_name",
+   "kind": "data",
+   "source": "lib/llm/src/model_card.rs:979"
+  },
+  {
+   "path": "data/model_cards/*/card_json/slug",
+   "kind": "data",
+   "source": "lib/llm/src/model_card.rs:982"
+  },
+  {
+   "path": "data/model_cards/*/card_json/source_path",
+   "kind": "data",
+   "source": "lib/llm/src/model_card.rs:989"
+  },
+  {
+   "path": "data/model_cards/*/card_json/architectural_max_context_length",
+   "kind": "data",
+   "source": "lib/llm/src/model_card.rs:1016"
+  },
+  {
+   "path": "data/model_cards/*/card_json/context_length",
+   "kind": "data",
+   "source": "lib/llm/src/model_card.rs:1030"
+  },
+  {
+   "path": "data/model_cards/*/card_json/kv_cache_block_size",
+   "kind": "data",
+   "source": "lib/llm/src/model_card.rs:1034"
+  },
+  {
+   "path": "data/model_cards/*/card_json/migration_limit",
+   "kind": "data",
+   "source": "lib/llm/src/model_card.rs:1038"
+  },
+  {
+   "path": "data/model_cards/*/card_json/model_type",
+   "kind": "data",
+   "source": "lib/llm/src/model_card.rs:1041"
+  },
+  {
+   "path": "data/model_cards/*/card_json/model_input",
+   "kind": "data",
+   "source": "lib/llm/src/model_card.rs:1046"
+  },
+  {
+   "path": "data/model_cards/*/card_json/worker_type",
+   "kind": "data",
+   "source": "lib/llm/src/model_card.rs:1059"
+  },
+  {
+   "path": "data/model_cards/*/card_json/needs[][]",
+   "kind": "data",
+   "source": "lib/llm/src/model_card.rs:1070"
+  },
+  {
+   "path": "data/model_cards/*/card_json/aliases[]",
+   "kind": "data",
+   "source": "lib/llm/src/model_card.rs:1079"
+  },
+  {
+   "path": "data/model_cards/*/card_json/prompt_context[]",
+   "kind": "data",
+   "source": "lib/llm/src/model_card.rs:1011"
+  },
+  {
+   "path": "data/model_cards/*/card_json/user_data",
+   "kind": "tree",
+   "source": "lib/llm/src/model_card.rs:1083",
+   "note": "user-defined JSON, copied whole"
+  },
+  {
+   "path": "data/model_cards/*/card_json/model_info/hf_config_json/path",
+   "kind": "file",
+   "source": "lib/llm/src/common/checked_file.rs:20"
+  },
+  {
+   "path": "data/model_cards/*/card_json/model_info/hf_config_json/checksum",
+   "kind": "data",
+   "source": "lib/llm/src/common/checked_file.rs:23"
+  },
+  {
+   "path": "data/model_cards/*/card_json/model_info/hf_config_json/size",
+   "kind": "data",
+   "source": "lib/llm/src/common/checked_file.rs:26"
+  },
+  {
+   "path": "data/model_cards/*/card_json/tokenizer/hf_tokenizer_json/path",
+   "kind": "file",
+   "source": "lib/llm/src/common/checked_file.rs:20"
+  },
+  {
+   "path": "data/model_cards/*/card_json/tokenizer/hf_tokenizer_json/checksum",
+   "kind": "data",
+   "source": "lib/llm/src/common/checked_file.rs:23"
+  },
+  {
+   "path": "data/model_cards/*/card_json/tokenizer/hf_tokenizer_json/size",
+   "kind": "data",
+   "source": "lib/llm/src/common/checked_file.rs:26"
+  },
+  {
+   "path": "data/model_cards/*/card_json/tokenizer/tiktoken_model/path",
+   "kind": "file",
+   "source": "lib/llm/src/common/checked_file.rs:20"
+  },
+  {
+   "path": "data/model_cards/*/card_json/tokenizer/tiktoken_model/checksum",
+   "kind": "data",
+   "source": "lib/llm/src/common/checked_file.rs:23"
+  },
+  {
+   "path": "data/model_cards/*/card_json/tokenizer/tiktoken_model/size",
+   "kind": "data",
+   "source": "lib/llm/src/common/checked_file.rs:26"
+  },
+  {
+   "path": "data/model_cards/*/card_json/gen_config/hf_generation_config_json/path",
+   "kind": "file",
+   "source": "lib/llm/src/common/checked_file.rs:20"
+  },
+  {
+   "path": "data/model_cards/*/card_json/gen_config/hf_generation_config_json/checksum",
+   "kind": "data",
+   "source": "lib/llm/src/common/checked_file.rs:23"
+  },
+  {
+   "path": "data/model_cards/*/card_json/gen_config/hf_generation_config_json/size",
+   "kind": "data",
+   "source": "lib/llm/src/common/checked_file.rs:26"
+  },
+  {
+   "path": "data/model_cards/*/card_json/extra_files[]/path",
+   "kind": "file",
+   "source": "lib/llm/src/common/checked_file.rs:20"
+  },
+  {
+   "path": "data/model_cards/*/card_json/extra_files[]/checksum",
+   "kind": "data",
+   "source": "lib/llm/src/common/checked_file.rs:23"
+  },
+  {
+   "path": "data/model_cards/*/card_json/extra_files[]/size",
+   "kind": "data",
+   "source": "lib/llm/src/common/checked_file.rs:26"
+  },
+  {
+   "path": "data/model_cards/*/card_json/prompt_formatter/hf_tokenizer_config_json/path",
+   "kind": "file",
+   "source": "lib/llm/src/common/checked_file.rs:20"
+  },
+  {
+   "path": "data/model_cards/*/card_json/prompt_formatter/hf_tokenizer_config_json/checksum",
+   "kind": "data",
+   "source": "lib/llm/src/common/checked_file.rs:23"
+  },
+  {
+   "path": "data/model_cards/*/card_json/prompt_formatter/hf_tokenizer_config_json/size",
+   "kind": "data",
+   "source": "lib/llm/src/common/checked_file.rs:26"
+  },
+  {
+   "path": "data/model_cards/*/card_json/prompt_formatter/hf_chat_template/is_custom",
+   "kind": "data",
+   "source": "lib/llm/src/model_card.rs:454"
+  },
+  {
+   "path": "data/model_cards/*/card_json/prompt_formatter/hf_chat_template/file/path",
+   "kind": "file",
+   "source": "lib/llm/src/common/checked_file.rs:20"
+  },
+  {
+   "path": "data/model_cards/*/card_json/prompt_formatter/hf_chat_template/file/checksum",
+   "kind": "data",
+   "source": "lib/llm/src/common/checked_file.rs:23"
+  },
+  {
+   "path": "data/model_cards/*/card_json/prompt_formatter/hf_chat_template/file/size",
+   "kind": "data",
+   "source": "lib/llm/src/common/checked_file.rs:26"
+  },
+  {
+   "path": "data/model_cards/*/card_json/prompt_formatter/hf_chat_template_jinja/is_custom",
+   "kind": "data",
+   "source": "lib/llm/src/model_card.rs:454"
+  },
+  {
+   "path": "data/model_cards/*/card_json/prompt_formatter/hf_chat_template_jinja/file/path",
+   "kind": "file",
+   "source": "lib/llm/src/common/checked_file.rs:20"
+  },
+  {
+   "path": "data/model_cards/*/card_json/prompt_formatter/hf_chat_template_jinja/file/checksum",
+   "kind": "data",
+   "source": "lib/llm/src/common/checked_file.rs:23"
+  },
+  {
+   "path": "data/model_cards/*/card_json/prompt_formatter/hf_chat_template_jinja/file/size",
+   "kind": "data",
+   "source": "lib/llm/src/common/checked_file.rs:26"
+  },
+  {
+   "path": "data/model_cards/*/card_json/prompt_formatter/hf_chat_template_json/is_custom",
+   "kind": "data",
+   "source": "lib/llm/src/model_card.rs:458"
+  },
+  {
+   "path": "data/model_cards/*/card_json/prompt_formatter/hf_chat_template_json/file/path",
+   "kind": "file",
+   "source": "lib/llm/src/common/checked_file.rs:20"
+  },
+  {
+   "path": "data/model_cards/*/card_json/prompt_formatter/hf_chat_template_json/file/checksum",
+   "kind": "data",
+   "source": "lib/llm/src/common/checked_file.rs:23"
+  },
+  {
+   "path": "data/model_cards/*/card_json/prompt_formatter/hf_chat_template_json/file/size",
+   "kind": "data",
+   "source": "lib/llm/src/common/checked_file.rs:26"
+  },
+  {
+   "path": "data/model_cards/*/card_json/chat_template_file/hf_tokenizer_config_json/path",
+   "kind": "file",
+   "source": "lib/llm/src/common/checked_file.rs:20"
+  },
+  {
+   "path": "data/model_cards/*/card_json/chat_template_file/hf_tokenizer_config_json/checksum",
+   "kind": "data",
+   "source": "lib/llm/src/common/checked_file.rs:23"
+  },
+  {
+   "path": "data/model_cards/*/card_json/chat_template_file/hf_tokenizer_config_json/size",
+   "kind": "data",
+   "source": "lib/llm/src/common/checked_file.rs:26"
+  },
+  {
+   "path": "data/model_cards/*/card_json/chat_template_file/hf_chat_template/is_custom",
+   "kind": "data",
+   "source": "lib/llm/src/model_card.rs:454"
+  },
+  {
+   "path": "data/model_cards/*/card_json/chat_template_file/hf_chat_template/file/path",
+   "kind": "file",
+   "source": "lib/llm/src/common/checked_file.rs:20"
+  },
+  {
+   "path": "data/model_cards/*/card_json/chat_template_file/hf_chat_template/file/checksum",
+   "kind": "data",
+   "source": "lib/llm/src/common/checked_file.rs:23"
+  },
+  {
+   "path": "data/model_cards/*/card_json/chat_template_file/hf_chat_template/file/size",
+   "kind": "data",
+   "source": "lib/llm/src/common/checked_file.rs:26"
+  },
+  {
+   "path": "data/model_cards/*/card_json/chat_template_file/hf_chat_template_jinja/is_custom",
+   "kind": "data",
+   "source": "lib/llm/src/model_card.rs:454"
+  },
+  {
+   "path": "data/model_cards/*/card_json/chat_template_file/hf_chat_template_jinja/file/path",
+   "kind": "file",
+   "source": "lib/llm/src/common/checked_file.rs:20"
+  },
+  {
+   "path": "data/model_cards/*/card_json/chat_template_file/hf_chat_template_jinja/file/checksum",
+   "kind": "data",
+   "source": "lib/llm/src/common/checked_file.rs:23"
+  },
+  {
+   "path": "data/model_cards/*/card_json/chat_template_file/hf_chat_template_jinja/file/size",
+   "kind": "data",
+   "source": "lib/llm/src/common/checked_file.rs:26"
+  },
+  {
+   "path": "data/model_cards/*/card_json/chat_template_file/hf_chat_template_json/is_custom",
+   "kind": "data",
+   "source": "lib/llm/src/model_card.rs:458"
+  },
+  {
+   "path": "data/model_cards/*/card_json/chat_template_file/hf_chat_template_json/file/path",
+   "kind": "file",
+   "source": "lib/llm/src/common/checked_file.rs:20"
+  },
+  {
+   "path": "data/model_cards/*/card_json/chat_template_file/hf_chat_template_json/file/checksum",
+   "kind": "data",
+   "source": "lib/llm/src/common/checked_file.rs:23"
+  },
+  {
+   "path": "data/model_cards/*/card_json/chat_template_file/hf_chat_template_json/file/size",
+   "kind": "data",
+   "source": "lib/llm/src/common/checked_file.rs:26"
+  },
+  {
+   "path": "data/model_cards/*/card_json/lora/name",
+   "kind": "data",
+   "source": "lib/llm/src/model_card.rs:1132"
+  },
+  {
+   "path": "data/model_cards/*/card_json/lora/max_gpu_lora_count",
+   "kind": "data",
+   "source": "lib/llm/src/model_card.rs:1136"
+  },
+  {
+   "path": "data/model_cards/*/card_json/tensor_model_config/name",
+   "kind": "data",
+   "source": "lib/llm/src/protocols/tensor.rs:141"
+  },
+  {
+   "path": "data/model_cards/*/card_json/tensor_model_config/triton_model_config[]",
+   "kind": "data",
+   "source": "lib/llm/src/protocols/tensor.rs:147"
+  },
+  {
+   "path": "data/model_cards/*/card_json/tensor_model_config/inputs[]/name",
+   "kind": "data",
+   "source": "lib/llm/src/protocols/tensor.rs:129"
+  },
+  {
+   "path": "data/model_cards/*/card_json/tensor_model_config/inputs[]/data_type",
+   "kind": "data",
+   "source": "lib/llm/src/protocols/tensor.rs:130"
+  },
+  {
+   "path": "data/model_cards/*/card_json/tensor_model_config/inputs[]/shape[]",
+   "kind": "data",
+   "source": "lib/llm/src/protocols/tensor.rs:131"
+  },
+  {
+   "path": "data/model_cards/*/card_json/tensor_model_config/inputs[]/parameters",
+   "kind": "map",
+   "source": "lib/llm/src/protocols/tensor.rs:135"
+  },
+  {
+   "path": "data/model_cards/*/card_json/tensor_model_config/inputs[]/parameters/*/bool",
+   "kind": "data",
+   "source": "lib/llm/src/protocols/tensor.rs:311"
+  },
+  {
+   "path": "data/model_cards/*/card_json/tensor_model_config/inputs[]/parameters/*/int64",
+   "kind": "data",
+   "source": "lib/llm/src/protocols/tensor.rs:312"
+  },
+  {
+   "path": "data/model_cards/*/card_json/tensor_model_config/inputs[]/parameters/*/string",
+   "kind": "data",
+   "source": "lib/llm/src/protocols/tensor.rs:313"
+  },
+  {
+   "path": "data/model_cards/*/card_json/tensor_model_config/inputs[]/parameters/*/double",
+   "kind": "data",
+   "source": "lib/llm/src/protocols/tensor.rs:314"
+  },
+  {
+   "path": "data/model_cards/*/card_json/tensor_model_config/inputs[]/parameters/*/uint64",
+   "kind": "data",
+   "source": "lib/llm/src/protocols/tensor.rs:315"
+  },
+  {
+   "path": "data/model_cards/*/card_json/tensor_model_config/outputs[]/name",
+   "kind": "data",
+   "source": "lib/llm/src/protocols/tensor.rs:129"
+  },
+  {
+   "path": "data/model_cards/*/card_json/tensor_model_config/outputs[]/data_type",
+   "kind": "data",
+   "source": "lib/llm/src/protocols/tensor.rs:130"
+  },
+  {
+   "path": "data/model_cards/*/card_json/tensor_model_config/outputs[]/shape[]",
+   "kind": "data",
+   "source": "lib/llm/src/protocols/tensor.rs:131"
+  },
+  {
+   "path": "data/model_cards/*/card_json/tensor_model_config/outputs[]/parameters",
+   "kind": "map",
+   "source": "lib/llm/src/protocols/tensor.rs:135"
+  },
+  {
+   "path": "data/model_cards/*/card_json/tensor_model_config/outputs[]/parameters/*/bool",
+   "kind": "data",
+   "source": "lib/llm/src/protocols/tensor.rs:311"
+  },
+  {
+   "path": "data/model_cards/*/card_json/tensor_model_config/outputs[]/parameters/*/int64",
+   "kind": "data",
+   "source": "lib/llm/src/protocols/tensor.rs:312"
+  },
+  {
+   "path": "data/model_cards/*/card_json/tensor_model_config/outputs[]/parameters/*/string",
+   "kind": "data",
+   "source": "lib/llm/src/protocols/tensor.rs:313"
+  },
+  {
+   "path": "data/model_cards/*/card_json/tensor_model_config/outputs[]/parameters/*/double",
+   "kind": "data",
+   "source": "lib/llm/src/protocols/tensor.rs:314"
+  },
+  {
+   "path": "data/model_cards/*/card_json/tensor_model_config/outputs[]/parameters/*/uint64",
+   "kind": "data",
+   "source": "lib/llm/src/protocols/tensor.rs:315"
+  },
+  {
+   "path": "data/model_cards/*/card_json/media_decoder/image/limits/max_image_width",
+   "kind": "data",
+   "source": "lib/llm/src/preprocessor/media/decoders/image.rs:44"
+  },
+  {
+   "path": "data/model_cards/*/card_json/media_decoder/image/limits/max_image_height",
+   "kind": "data",
+   "source": "lib/llm/src/preprocessor/media/decoders/image.rs:46"
+  },
+  {
+   "path": "data/model_cards/*/card_json/media_decoder/image/limits/max_alloc",
+   "kind": "data",
+   "source": "lib/llm/src/preprocessor/media/decoders/image.rs:49"
+  },
+  {
+   "path": "data/model_cards/*/card_json/media_decoder/video/limits/max_alloc",
+   "kind": "data",
+   "source": "lib/llm/src/preprocessor/media/decoders/video.rs:30"
+  },
+  {
+   "path": "data/model_cards/*/card_json/media_decoder/video/fps",
+   "kind": "data",
+   "source": "lib/llm/src/preprocessor/media/decoders/video.rs:49"
+  },
+  {
+   "path": "data/model_cards/*/card_json/media_decoder/video/max_frames",
+   "kind": "data",
+   "source": "lib/llm/src/preprocessor/media/decoders/video.rs:52"
+  },
+  {
+   "path": "data/model_cards/*/card_json/media_decoder/video/num_frames",
+   "kind": "data",
+   "source": "lib/llm/src/preprocessor/media/decoders/video.rs:55"
+  },
+  {
+   "path": "data/model_cards/*/card_json/media_decoder/video/strict",
+   "kind": "data",
+   "source": "lib/llm/src/preprocessor/media/decoders/video.rs:58"
+  },
+  {
+   "path": "data/model_cards/*/card_json/media_fetcher/user_agent",
+   "kind": "data",
+   "source": "lib/llm/src/preprocessor/media/loader.rs:176"
+  },
+  {
+   "path": "data/model_cards/*/card_json/media_fetcher/allow_direct_ip",
+   "kind": "data",
+   "source": "lib/llm/src/preprocessor/media/loader.rs:177"
+  },
+  {
+   "path": "data/model_cards/*/card_json/media_fetcher/allow_direct_port",
+   "kind": "data",
+   "source": "lib/llm/src/preprocessor/media/loader.rs:178"
+  },
+  {
+   "path": "data/model_cards/*/card_json/media_fetcher/allow_private_ips",
+   "kind": "data",
+   "source": "lib/llm/src/preprocessor/media/loader.rs:191"
+  },
+  {
+   "path": "data/model_cards/*/card_json/media_fetcher/allowed_media_domains[]",
+   "kind": "data",
+   "source": "lib/llm/src/preprocessor/media/loader.rs:192"
+  },
+  {
+   "path": "data/model_cards/*/card_json/media_fetcher/timeout/secs",
+   "kind": "data",
+   "source": "lib/llm/src/preprocessor/media/loader.rs:193",
+   "note": "std::time::Duration as serde writes it"
+  },
+  {
+   "path": "data/model_cards/*/card_json/media_fetcher/timeout/nanos",
+   "kind": "data",
+   "source": "lib/llm/src/preprocessor/media/loader.rs:193",
+   "note": "std::time::Duration as serde writes it"
+  },
+  {
+   "path": "data/model_cards/*/card_json/router_config/router_mode",
+   "kind": "data",
+   "source": "lib/llm/src/entrypoint.rs:47"
+  },
+  {
+   "path": "data/model_cards/*/card_json/router_config/enforce_disagg",
+   "kind": "data",
+   "source": "lib/llm/src/entrypoint.rs:53"
+  },
+  {
+   "path": "data/model_cards/*/card_json/router_config/session_affinity_ttl_secs",
+   "kind": "data",
+   "source": "lib/llm/src/entrypoint.rs:55"
+  },
+  {
+   "path": "data/model_cards/*/card_json/router_config/session_affinity_mode",
+   "kind": "data",
+   "source": "lib/llm/src/entrypoint.rs:57"
+  },
+  {
+   "path": "data/model_cards/*/card_json/router_config/load_threshold_config/active_decode_blocks_threshold",
+   "kind": "data",
+   "source": "lib/llm/src/discovery/worker_monitor.rs:100"
+  },
+  {
+   "path": "data/model_cards/*/card_json/router_config/load_threshold_config/active_prefill_tokens_threshold",
+   "kind": "data",
+   "source": "lib/llm/src/discovery/worker_monitor.rs:105"
+  },
+  {
+   "path": "data/model_cards/*/card_json/router_config/load_threshold_config/active_prefill_tokens_threshold_frac",
+   "kind": "data",
+   "source": "lib/llm/src/discovery/worker_monitor.rs:110"
+  },
+  {
+   "path": "data/model_cards/*/card_json/router_config/kv_router_config/overlap_score_credit",
+   "kind": "data",
+   "source": "lib/kv-router/src/scheduling/config.rs:802"
+  },
+  {
+   "path": "data/model_cards/*/card_json/router_config/kv_router_config/overlap_score_credit_decay",
+   "kind": "data",
+   "source": "lib/kv-router/src/scheduling/config.rs:807"
+  },
+  {
+   "path": "data/model_cards/*/card_json/router_config/kv_router_config/prefill_load_scale",
+   "kind": "data",
+   "source": "lib/kv-router/src/scheduling/config.rs:811"
+  },
+  {
+   "path": "data/model_cards/*/card_json/router_config/kv_router_config/decode_active_request_weight",
+   "kind": "data",
+   "source": "lib/kv-router/src/scheduling/config.rs:817"
+  },
+  {
+   "path": "data/model_cards/*/card_json/router_config/kv_router_config/host_cache_hit_weight",
+   "kind": "data",
+   "source": "lib/kv-router/src/scheduling/config.rs:820"
+  },
+  {
+   "path": "data/model_cards/*/card_json/router_config/kv_router_config/disk_cache_hit_weight",
+   "kind": "data",
+   "source": "lib/kv-router/src/scheduling/config.rs:823"
+  },
+  {
+   "path": "data/model_cards/*/card_json/router_config/kv_router_config/router_temperature",
+   "kind": "data",
+   "source": "lib/kv-router/src/scheduling/config.rs:825"
+  },
+  {
+   "path": "data/model_cards/*/card_json/router_config/kv_router_config/use_kv_events",
+   "kind": "data",
+   "source": "lib/kv-router/src/scheduling/config.rs:827"
+  },
+  {
+   "path": "data/model_cards/*/card_json/router_config/kv_router_config/router_replica_sync",
+   "kind": "data",
+   "source": "lib/kv-router/src/scheduling/config.rs:829"
+  },
+  {
+   "path": "data/model_cards/*/card_json/router_config/kv_router_config/router_track_active_blocks",
+   "kind": "data",
+   "source": "lib/kv-router/src/scheduling/config.rs:832"
+  },
+  {
+   "path": "data/model_cards/*/card_json/router_config/kv_router_config/router_track_output_blocks",
+   "kind": "data",
+   "source": "lib/kv-router/src/scheduling/config.rs:837"
+  },
+  {
+   "path": "data/model_cards/*/card_json/router_config/kv_router_config/router_assume_kv_reuse",
+   "kind": "data",
+   "source": "lib/kv-router/src/scheduling/config.rs:842"
+  },
+  {
+   "path": "data/model_cards/*/card_json/router_config/kv_router_config/router_track_prefill_tokens",
+   "kind": "data",
+   "source": "lib/kv-router/src/scheduling/config.rs:848"
+  },
+  {
+   "path": "data/model_cards/*/card_json/router_config/kv_router_config/router_tracking_hash",
+   "kind": "data",
+   "source": "lib/kv-router/src/scheduling/config.rs:852"
+  },
+  {
+   "path": "data/model_cards/*/card_json/router_config/kv_router_config/router_tracking_key_file",
+   "kind": "data",
+   "source": "lib/kv-router/src/scheduling/config.rs:856"
+  },
+  {
+   "path": "data/model_cards/*/card_json/router_config/kv_router_config/router_tracking_key_id",
+   "kind": "data",
+   "source": "lib/kv-router/src/scheduling/config.rs:860"
+  },
+  {
+   "path": "data/model_cards/*/card_json/router_config/kv_router_config/router_prefill_load_model",
+   "kind": "data",
+   "source": "lib/kv-router/src/scheduling/config.rs:863"
+  },
+  {
+   "path": "data/model_cards/*/card_json/router_config/kv_router_config/router_ttl_secs",
+   "kind": "data",
+   "source": "lib/kv-router/src/scheduling/config.rs:866"
+  },
+  {
+   "path": "data/model_cards/*/card_json/router_config/kv_router_config/router_queue_threshold",
+   "kind": "data",
+   "source": "lib/kv-router/src/scheduling/config.rs:879"
+  },
+  {
+   "path": "data/model_cards/*/card_json/router_config/kv_router_config/router_policy_config",
+   "kind": "data",
+   "source": "lib/kv-router/src/scheduling/config.rs:882"
+  },
+  {
+   "path": "data/model_cards/*/card_json/router_config/kv_router_config/router_event_threads",
+   "kind": "data",
+   "source": "lib/kv-router/src/scheduling/config.rs:909"
+  },
+  {
+   "path": "data/model_cards/*/card_json/router_config/kv_router_config/skip_initial_worker_wait",
+   "kind": "data",
+   "source": "lib/kv-router/src/scheduling/config.rs:911"
+  },
+  {
+   "path": "data/model_cards/*/card_json/router_config/kv_router_config/router_queue_policy",
+   "kind": "data",
+   "source": "lib/kv-router/src/scheduling/config.rs:916"
+  },
+  {
+   "path": "data/model_cards/*/card_json/router_config/kv_router_config/use_remote_indexer",
+   "kind": "data",
+   "source": "lib/kv-router/src/scheduling/config.rs:921"
+  },
+  {
+   "path": "data/model_cards/*/card_json/router_config/kv_router_config/serve_indexer",
+   "kind": "data",
+   "source": "lib/kv-router/src/scheduling/config.rs:925"
+  },
+  {
+   "path": "data/model_cards/*/card_json/router_config/kv_router_config/enable_session_prefix_index",
+   "kind": "data",
+   "source": "lib/kv-router/src/scheduling/config.rs:929"
+  },
+  {
+   "path": "data/model_cards/*/card_json/router_config/kv_router_config/shared_cache_multiplier",
+   "kind": "data",
+   "source": "lib/kv-router/src/scheduling/config.rs:935"
+  },
+  {
+   "path": "data/model_cards/*/card_json/router_config/kv_router_config/shared_cache_type",
+   "kind": "data",
+   "source": "lib/kv-router/src/scheduling/config.rs:939"
+  },
+  {
+   "path": "data/model_cards/*/card_json/router_config/kv_router_config/router_predicted_ttl_secs",
+   "kind": "data",
+   "source": "lib/kv-router/src/scheduling/config.rs:947"
+  },
+  {
+   "path": "data/model_cards/*/card_json/router_config/kv_router_config/conditional_disagg_enabled",
+   "kind": "data",
+   "source": "lib/kv-router/src/scheduling/config.rs:952"
+  },
+  {
+   "path": "data/model_cards/*/card_json/router_config/kv_router_config/conditional_disagg_policy",
+   "kind": "data",
+   "source": "lib/kv-router/src/scheduling/config.rs:956"
+  },
+  {
+   "path": "data/model_cards/*/card_json/router_config/kv_router_config/conditional_disagg_eff_isl_threshold",
+   "kind": "data",
+   "source": "lib/kv-router/src/scheduling/config.rs:963"
+  },
+  {
+   "path": "data/model_cards/*/card_json/router_config/kv_router_config/conditional_disagg_eff_isl_ratio_threshold",
+   "kind": "data",
+   "source": "lib/kv-router/src/scheduling/config.rs:970"
+  },
+  {
+   "path": "data/model_cards/*/card_json/router_config/kv_router_config/conditional_disagg_prefill_busy_threshold",
+   "kind": "data",
+   "source": "lib/kv-router/src/scheduling/config.rs:975"
+  },
+  {
+   "path": "data/model_cards/*/card_json/router_config/kv_router_config/conditional_disagg_decode_busy_threshold",
+   "kind": "data",
+   "source": "lib/kv-router/src/scheduling/config.rs:980"
+  },
+  {
+   "path": "data/model_cards/*/card_json/router_config/kv_router_config/overlap_score_weight",
+   "kind": "data",
+   "source": "lib/kv-router/src/scheduling/config.rs:701",
+   "note": "read by KvRouterConfigSerde, not written"
+  },
+  {
+   "path": "data/model_cards/*/card_json/router_config/kv_router_config/durable_kv_events",
+   "kind": "data",
+   "source": "lib/kv-router/src/scheduling/config.rs:710",
+   "note": "read by KvRouterConfigSerde, not written"
+  },
+  {
+   "path": "data/model_cards/*/card_json/router_config/kv_router_config/router_snapshot_threshold",
+   "kind": "data",
+   "source": "lib/kv-router/src/scheduling/config.rs:721",
+   "note": "read by KvRouterConfigSerde, not written"
+  },
+  {
+   "path": "data/model_cards/*/card_json/router_config/kv_router_config/router_reset_states",
+   "kind": "data",
+   "source": "lib/kv-router/src/scheduling/config.rs:723",
+   "note": "read by KvRouterConfigSerde, not written"
+  },
+  {
+   "path": "data/model_cards/*/card_json/indexer_identity/semantics",
+   "kind": "map",
+   "source": "lib/kv-router/src/identity.rs:357"
+  },
+  {
+   "path": "data/model_cards/*/card_json/indexer_identity/semantics/*",
+   "kind": "data",
+   "source": "lib/kv-router/src/identity.rs:388"
+  },
+  {
+   "path": "data/model_cards/*/card_json/indexer_identity/routing_scope",
+   "kind": "map",
+   "source": "lib/kv-router/src/identity.rs:359"
+  },
+  {
+   "path": "data/model_cards/*/card_json/indexer_identity/routing_scope/*",
+   "kind": "data",
+   "source": "lib/kv-router/src/identity.rs:388"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/context_length",
+   "kind": "data",
+   "source": "lib/llm/src/local_model/runtime_config.rs:269"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/total_kv_blocks",
+   "kind": "data",
+   "source": "lib/llm/src/local_model/runtime_config.rs:278"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/max_num_seqs",
+   "kind": "data",
+   "source": "lib/llm/src/local_model/runtime_config.rs:280"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/max_num_batched_tokens",
+   "kind": "data",
+   "source": "lib/llm/src/local_model/runtime_config.rs:282"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/tool_call_parser",
+   "kind": "data",
+   "source": "lib/llm/src/local_model/runtime_config.rs:284"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/reasoning_parser",
+   "kind": "data",
+   "source": "lib/llm/src/local_model/runtime_config.rs:286"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/tool_call_arguments_format",
+   "kind": "data",
+   "source": "lib/llm/src/local_model/runtime_config.rs:295"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/tokenizer_backend",
+   "kind": "data",
+   "source": "lib/llm/src/local_model/runtime_config.rs:300"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/tokenizer_fallback_enabled",
+   "kind": "data",
+   "source": "lib/llm/src/local_model/runtime_config.rs:305"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/structural_tag_mode",
+   "kind": "data",
+   "source": "lib/llm/src/local_model/runtime_config.rs:315"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/structural_tag_scope",
+   "kind": "data",
+   "source": "lib/llm/src/local_model/runtime_config.rs:317"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/structural_tag_schema",
+   "kind": "data",
+   "source": "lib/llm/src/local_model/runtime_config.rs:319"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/exclude_tools_when_tool_choice_none",
+   "kind": "data",
+   "source": "lib/llm/src/local_model/runtime_config.rs:323"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/data_parallel_start_rank",
+   "kind": "data",
+   "source": "lib/llm/src/local_model/runtime_config.rs:327"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/data_parallel_size",
+   "kind": "data",
+   "source": "lib/llm/src/local_model/runtime_config.rs:331"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/enable_local_indexer",
+   "kind": "data",
+   "source": "lib/llm/src/local_model/runtime_config.rs:335"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/kv_event_publishing_enabled",
+   "kind": "data",
+   "source": "lib/llm/src/local_model/runtime_config.rs:341"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/kv_event_source_mode",
+   "kind": "data",
+   "source": "lib/llm/src/local_model/runtime_config.rs:349"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/enable_eagle",
+   "kind": "data",
+   "source": "lib/llm/src/local_model/runtime_config.rs:368"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/taints[]",
+   "kind": "data",
+   "source": "lib/llm/src/local_model/runtime_config.rs:371"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/stable_routing_id",
+   "kind": "data",
+   "source": "lib/llm/src/local_model/runtime_config.rs:387"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/kv_transfer_domain",
+   "kind": "data",
+   "source": "lib/llm/src/local_model/runtime_config.rs:399"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/kv_transfer_enforcement",
+   "kind": "data",
+   "source": "lib/llm/src/local_model/runtime_config.rs:403"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/kv_transfer_preferred_weight",
+   "kind": "data",
+   "source": "lib/llm/src/local_model/runtime_config.rs:408"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/max_gpu_lora_count",
+   "kind": "data",
+   "source": "lib/llm/src/local_model/runtime_config.rs:416"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/structural_tag/scope",
+   "kind": "data",
+   "source": "lib/llm/src/local_model/runtime_config.rs:109"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/structural_tag/schema",
+   "kind": "data",
+   "source": "lib/llm/src/local_model/runtime_config.rs:110"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/structural_tag/allow_tool_calls_with_structured_output",
+   "kind": "data",
+   "source": "lib/llm/src/local_model/runtime_config.rs:111"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/structural_tag/exclude_special_tokens",
+   "kind": "data",
+   "source": "lib/llm/src/local_model/runtime_config.rs:113"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/structural_tag/reasoning_boundary",
+   "kind": "data",
+   "source": "lib/llm/src/local_model/runtime_config.rs:114"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/structural_tag/tool_arguments_any_order",
+   "kind": "data",
+   "source": "lib/llm/src/local_model/runtime_config.rs:115"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/kv_state_endpoint/namespace",
+   "kind": "dynns",
+   "source": "lib/runtime/src/protocols.rs:43"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/kv_state_endpoint/component",
+   "kind": "data",
+   "source": "lib/runtime/src/protocols.rs:44"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/kv_state_endpoint/name",
+   "kind": "data",
+   "source": "lib/runtime/src/protocols.rs:45"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/topology_domains",
+   "kind": "map",
+   "source": "lib/llm/src/local_model/runtime_config.rs:394"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/topology_domains/*",
+   "kind": "data",
+   "source": "lib/llm/src/local_model/runtime_config.rs:394"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/disaggregated_endpoint/bootstrap_host",
+   "kind": "host",
+   "source": "lib/llm/src/local_model/runtime_config.rs:239"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/disaggregated_endpoint/bootstrap_port",
+   "kind": "data",
+   "source": "lib/llm/src/local_model/runtime_config.rs:242"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/runtime_data/spec_decode/nextn",
+   "kind": "data",
+   "source": "components/src/dynamo/vllm/capacity.py:126"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/runtime_data/spec_decode/source",
+   "kind": "data",
+   "source": "components/src/dynamo/vllm/capacity.py:126"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/runtime_data/spec_decode/method",
+   "kind": "data",
+   "source": "components/src/dynamo/vllm/capacity.py:127"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/runtime_data/tool_call_structural_tag_excludes_reasoning",
+   "kind": "data",
+   "source": "lib/llm/src/local_model/runtime_config.rs:43"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/runtime_data/default_thinking_mode",
+   "kind": "data",
+   "source": "lib/llm/src/preprocessor.rs:467"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/runtime_data/stream_interval",
+   "kind": "data",
+   "source": "components/src/dynamo/vllm/main.py:1013"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/runtime_data/vllm_inference_v1_generate",
+   "kind": "data",
+   "source": "lib/llm/src/local_model/runtime_config.rs:149"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/runtime_data/vllm_enable_tower_connector_lora",
+   "kind": "data",
+   "source": "lib/llm/src/local_model/runtime_config.rs:172"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/runtime_data/token_budget/combined_limit",
+   "kind": "data",
+   "source": "lib/llm/src/local_model/runtime_config.rs:57"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/runtime_data/token_budget/reject_prompt_overflow",
+   "kind": "data",
+   "source": "lib/llm/src/local_model/runtime_config.rs:59"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/runtime_data/token_budget/reject_total_overflow",
+   "kind": "data",
+   "source": "lib/llm/src/local_model/runtime_config.rs:61"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/runtime_data/router_hint",
+   "kind": "data",
+   "source": "components/src/dynamo/common/constants.py:9"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/runtime_data/router_hint_worker_type",
+   "kind": "data",
+   "source": "components/src/dynamo/common/constants.py:10"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/runtime_data/router_hint_source_control_endpoints",
+   "kind": "map",
+   "source": "components/src/dynamo/common/constants.py:11"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/runtime_data/router_hint_source_control_endpoints/*",
+   "kind": "addr",
+   "source": "components/src/dynamo/vllm/kv_hints.py:160",
+   "note": "tcp://<control_advertise_host>:<control port>: the worker's own KV connector control port, keyed by DP rank"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/runtime_data/vllm_qwen_video_processor_contract/placeholder_target",
+   "kind": "data",
+   "source": "components/src/dynamo/vllm/multimodal_utils/models/qwen_video_routing.py:130"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/runtime_data/vllm_qwen_video_processor_contract/resize_mode",
+   "kind": "data",
+   "source": "components/src/dynamo/vllm/multimodal_utils/models/qwen_video_routing.py:131"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/runtime_data/vllm_qwen_video_processor_contract/runless_boundary_hash",
+   "kind": "data",
+   "source": "lib/llm/src/preprocessor/mm_routing/mod.rs:54",
+   "note": "read by the frontend, written by SGLang workers (below)"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/runtime_data/vllm_qwen_video_processor_contract/sglang_preprocess",
+   "kind": "tree",
+   "source": "lib/llm/src/preprocessor/mm_routing/mod.rs:55",
+   "note": "read by the frontend, written by SGLang workers (below)"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/runtime_data/vllm_nemotron_video_processor_contract/video_pruning_rate",
+   "kind": "data",
+   "source": "components/src/dynamo/vllm/multimodal_utils/models/nemotron_video_routing.py:168"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/runtime_data/sglang_qwen_video_processor_contract/placeholder_target",
+   "kind": "data",
+   "source": "components/src/dynamo/sglang/video_routing.py:140"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/runtime_data/sglang_qwen_video_processor_contract/resize_mode",
+   "kind": "data",
+   "source": "components/src/dynamo/sglang/video_routing.py:141"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/runtime_data/sglang_qwen_video_processor_contract/runless_boundary_hash",
+   "kind": "data",
+   "source": "components/src/dynamo/sglang/video_routing.py:144"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/runtime_data/sglang_qwen_video_processor_contract/sglang_preprocess/image_factor",
+   "kind": "data",
+   "source": "components/src/dynamo/sglang/video_routing.py:146"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/runtime_data/sglang_qwen_video_processor_contract/sglang_preprocess/video_min_pixels",
+   "kind": "data",
+   "source": "components/src/dynamo/sglang/video_routing.py:147"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/runtime_data/sglang_qwen_video_processor_contract/sglang_preprocess/video_max_pixels",
+   "kind": "data",
+   "source": "components/src/dynamo/sglang/video_routing.py:148"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/runtime_data/sglang_qwen_video_processor_contract/sglang_preprocess/video_total_pixels",
+   "kind": "data",
+   "source": "components/src/dynamo/sglang/video_routing.py:149"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/runtime_data/sglang_qwen_video_processor_contract/sglang_preprocess/frame_factor",
+   "kind": "data",
+   "source": "components/src/dynamo/sglang/video_routing.py:150"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/runtime_data/sglang_qwen_video_processor_contract/sglang_preprocess/fps",
+   "kind": "data",
+   "source": "components/src/dynamo/sglang/video_routing.py:151"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/runtime_data/sglang_qwen_video_processor_contract/sglang_preprocess/min_frames",
+   "kind": "data",
+   "source": "components/src/dynamo/sglang/video_routing.py:152"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/runtime_data/sglang_qwen_video_processor_contract/sglang_preprocess/max_frames",
+   "kind": "data",
+   "source": "components/src/dynamo/sglang/video_routing.py:153"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/runtime_data/sglang_generate",
+   "kind": "data",
+   "source": "lib/llm/src/local_model/runtime_config.rs:180"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/runtime_data/disagg_prefill_cancel_anytime_v1",
+   "kind": "data",
+   "source": "components/src/dynamo/sglang/engine_generate.py:16"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/runtime_data/tool_call_structural_tag_reasoning_gate",
+   "kind": "data",
+   "source": "lib/llm/src/local_model/runtime_config.rs:48"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/runtime_data/sglang_worker_group_id",
+   "kind": "data",
+   "source": "components/src/dynamo/sglang/_disagg.py:36",
+   "note": "dist_init:tcp://<node 0's rendezvous address>: compared as a group ID, never dialed; the same in every member of the group"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/runtime_data/dynamo.sglang.gateway_engine",
+   "kind": "data",
+   "source": "components/src/dynamo/sglang/gateway.py:35",
+   "note": "<hostname>:<parent pid>: an engine identity, never dialed"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/runtime_data/dynamo.sglang.gateway_workers",
+   "kind": "data",
+   "source": "components/src/dynamo/sglang/gateway.py:36"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/runtime_data/sglang_hicache_mooncake/backend",
+   "kind": "data",
+   "source": "lib/llm/src/kv_router/shared_cache.rs:46"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/runtime_data/sglang_hicache_mooncake/tenant_id",
+   "kind": "data",
+   "source": "lib/llm/src/kv_router/shared_cache.rs:48"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/runtime_data/sglang_hicache_mooncake/page_size",
+   "kind": "data",
+   "source": "lib/llm/src/kv_router/shared_cache.rs:49"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/runtime_data/sglang_hicache_mooncake/tp_size",
+   "kind": "data",
+   "source": "lib/llm/src/kv_router/shared_cache.rs:50"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/runtime_data/sglang_hicache_mooncake/pp_size",
+   "kind": "data",
+   "source": "lib/llm/src/kv_router/shared_cache.rs:51"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/runtime_data/sglang_hicache_mooncake/is_mla_model",
+   "kind": "data",
+   "source": "lib/llm/src/kv_router/shared_cache.rs:52"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/runtime_data/sglang_hicache_mooncake/is_eagle",
+   "kind": "data",
+   "source": "lib/llm/src/kv_router/shared_cache.rs:53"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/runtime_data/sglang_hicache_mooncake/tp_lcm_size",
+   "kind": "data",
+   "source": "lib/llm/src/kv_router/shared_cache.rs:55"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/runtime_data/sglang_hicache_mooncake/should_split_heads",
+   "kind": "data",
+   "source": "lib/llm/src/kv_router/shared_cache.rs:56"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/runtime_data/sglang_hicache_mooncake/extra_backend_tag",
+   "kind": "data",
+   "source": "lib/llm/src/kv_router/shared_cache.rs:58"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/runtime_data/sglang_hicache_mooncake/key_prefix",
+   "kind": "data",
+   "source": "lib/llm/src/kv_router/shared_cache.rs:62"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/runtime_data/sglang_hicache_mooncake/kv_events_endpoint",
+   "kind": "data",
+   "source": "lib/llm/src/kv_router/shared_cache.rs:64",
+   "note": "the Mooncake master's PUB endpoint (DYN_MOONCAKE_KV_EVENTS_ENDPOINT): another service's, not the worker's"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/runtime_data/native_offloading_capacity/total_tokens",
+   "kind": "data",
+   "source": "components/src/dynamo/common/native_offloading.py:25"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/runtime_data/output_replay_consumer",
+   "kind": "data",
+   "source": "lib/llm/src/kv_router/routing_host.rs:63"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/runtime_data/encoder_result_handoff",
+   "kind": "data",
+   "source": "lib/backend-common/src/worker.rs:2203"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/runtime_data/lora_requires_registration",
+   "kind": "data",
+   "source": "lib/llm/src/lora.rs:37"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/runtime_data/grpc_service",
+   "kind": "data",
+   "source": "lib/sidecar/trtllm/src/model.rs:29"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/runtime_data/trtllm_node/version",
+   "kind": "data",
+   "source": "lib/sidecar/trtllm/src/node.rs:17"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/runtime_data/trtllm_node/engine_id",
+   "kind": "data",
+   "source": "lib/sidecar/trtllm/src/node.rs:18"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/runtime_data/trtllm_node/node_id",
+   "kind": "data",
+   "source": "lib/sidecar/trtllm/src/node.rs:19"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/runtime_data/trtllm_node/leader",
+   "kind": "data",
+   "source": "lib/sidecar/trtllm/src/node.rs:20"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/runtime_data/trtllm_node/node_count",
+   "kind": "data",
+   "source": "lib/sidecar/trtllm/src/node.rs:21"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/runtime_data/trtllm_node/kv_block_size",
+   "kind": "data",
+   "source": "lib/sidecar/trtllm/src/node.rs:22"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/runtime_data/trtllm_node/local_dp_ranks[]",
+   "kind": "data",
+   "source": "lib/sidecar/trtllm/src/node.rs:23"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/runtime_data/trtllm_node/source_owners",
+   "kind": "map",
+   "source": "lib/sidecar/trtllm/src/node.rs:24"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/runtime_data/trtllm_node/source_owners/*",
+   "kind": "data",
+   "source": "lib/sidecar/trtllm/src/node.rs:24"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/runtime_data/sglang_sidecar_kv_events/block_size",
+   "kind": "data",
+   "source": "lib/sidecar/sglang/src/engine.rs:767"
+  },
+  {
+   "path": "data/model_cards/*/card_json/runtime_config/runtime_data/sglang_sidecar_kv_events/local_dp_ranks[]",
+   "kind": "data",
+   "source": "lib/sidecar/sglang/src/engine.rs:768"
+  }
+ ]
+}
