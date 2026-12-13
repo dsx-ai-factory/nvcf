@@ -173,9 +173,9 @@ func (a *Agent) publishCachedirLocked(id string) error {
 // (writeCachedirCaptureLocked) and marks it ready, as one actor: under
 // the capture's directory lock. A capture that is not whole when it
 // would be marked is removed: it is the writer's own.
-func (a *Agent) captureCachedir(src, id string, safe func() error) (cachedirManifest, error) {
+func (a *Agent) captureCachedir(src, at, id string, safe func() error) (cachedirManifest, error) {
 	defer lockCachedirDir(id)()
-	man, err := a.writeCachedirCaptureLocked(src, id, safe)
+	man, err := a.writeCachedirCaptureLocked(src, at, id, safe)
 	if err != nil {
 		return man, err
 	}

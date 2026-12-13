@@ -35,6 +35,7 @@ go_test(
         "seed_gen_test.go",
         "seed_guard_test.go",
         "seed_kill_test.go",
+        "seed_links_test.go",
         "seed_live_test.go",
         "seed_openat2_test.go",
         "seed_race_test.go",
@@ -63,6 +64,7 @@ go_test(
         "seed_s1_test.go",
         "v1_netrc_repro_test.go",
         "s4_repro_test.go",
+        "seed_links_test.go",
     ],
     deps = [
         "//src/compute-plane-services/nvsnap/internal/cachedirlayout",

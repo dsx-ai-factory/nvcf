@@ -132,7 +132,7 @@ func TestCachedirReadyMarkerRequiresEveryListedFile(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			a := bundleAgent(t)
 			id := webhook.FallbackCaptureID("k", 0)
-			if _, err := a.writeCachedirCapture(cacheTree(t), id, nil); err != nil {
+			if _, err := a.writeCachedirCapture(cacheTree(t), "/opt/nvsnap", id, nil); err != nil {
 				t.Fatal(err)
 			}
 			damage(t, filepath.Join(a.config.CheckpointDir, id, webhook.FallbackCaptureTree))
@@ -146,7 +146,7 @@ func TestCachedirReadyMarkerRequiresEveryListedFile(t *testing.T) {
 	}
 	a := bundleAgent(t)
 	id := webhook.FallbackCaptureID("k", 0)
-	if _, err := a.writeCachedirCapture(cacheTree(t), id, nil); err != nil {
+	if _, err := a.writeCachedirCapture(cacheTree(t), "/opt/nvsnap", id, nil); err != nil {
 		t.Fatal(err)
 	}
 	if err := a.markCachedirReady(id); err != nil {

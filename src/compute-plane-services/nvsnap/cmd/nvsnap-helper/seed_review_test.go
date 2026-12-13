@@ -21,6 +21,8 @@ import (
 	"testing"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/cachedirlayout"
 )
 
 // The child mode of the test binary: TestMain runs the seed with the
@@ -152,9 +154,22 @@ func (c capture) write(t *testing.T, files, links map[string]string) {
 	if err := os.WriteFile(c.manifest, b, 0o644); err != nil {
 		t.Fatal(err)
 	}
+	c.mark(t)
+}
+
+// mark marks the capture ready, as the agent's publish does.
+func (c capture) mark(t *testing.T) {
+	t.Helper()
 	if err := os.WriteFile(c.marker, nil, 0o644); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// opts are the generation seed's options for the capture into dst, as
+// the webhook's arguments give them.
+func (c capture) opts(dst string) genOpts {
+	return genOpts{from: c.tree, to: dst, marker: c.marker, manifest: c.manifest, index: ".nvsnap-seeded",
+		consumers: cachedirlayout.Consumers()}
 }
 
 // args are the fallback seed's arguments, as the webhook writes them.

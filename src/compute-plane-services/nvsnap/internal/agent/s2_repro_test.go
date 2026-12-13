@@ -27,7 +27,7 @@ func TestS2bCaptureRefusesASymlinkedCompileCacheRoot(t *testing.T) {
 		t.Fatal(err)
 	}
 	id := webhook.FallbackCaptureID("k", 0)
-	if _, err := a.captureCachedir(src, id, nil); err == nil {
+	if _, err := a.captureCachedir(src, src, id, nil); err == nil {
 		t.Error("a capture the seed refuses was taken")
 	}
 	if _, err := os.Stat(filepath.Join(a.cachedirReadyDir(id), webhook.FallbackReadyFile)); err == nil {

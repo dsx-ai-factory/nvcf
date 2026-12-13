@@ -393,7 +393,7 @@ func TestCachedirCaptureRoundTrip(t *testing.T) {
 	a := bundleAgent(t)
 	src := cacheTree(t)
 	id := webhook.FallbackCaptureID("k", 0)
-	man, err := a.writeCachedirCapture(src, id, nil)
+	man, err := a.writeCachedirCapture(src, src, id, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -478,7 +478,7 @@ func TestCachedirCaptureDoesNotFollowLinks(t *testing.T) {
 	if err := os.Symlink(secret, filepath.Join(src, "cache", "torchinductor", "steal")); err != nil {
 		t.Fatal(err)
 	}
-	man, err := a.writeCachedirCapture(src, webhook.FallbackCaptureID("k", 0), nil)
+	man, err := a.writeCachedirCapture(src, src, webhook.FallbackCaptureID("k", 0), nil)
 	if err != nil {
 		t.Fatal(err)
 	}

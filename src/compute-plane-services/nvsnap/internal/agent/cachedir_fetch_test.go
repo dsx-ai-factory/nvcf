@@ -38,7 +38,7 @@ func cachedirPeer(t *testing.T, id string) string {
 func cachedirPeerVia(t *testing.T, id string, mw func(http.Handler) http.Handler) string {
 	t.Helper()
 	src := newTestAgent(t, t.TempDir())
-	if _, err := src.captureCachedir(cacheTree(t), id, nil); err != nil {
+	if _, err := src.captureCachedir(cacheTree(t), "/opt/nvsnap", id, nil); err != nil {
 		t.Fatal(err)
 	}
 	router := mux.NewRouter()
@@ -106,7 +106,7 @@ func TestCachedirFetchInstallsTheStagedCaptureWhole(t *testing.T) {
 func TestCachedirFetchPublishesAWholeUnmarkedCapture(t *testing.T) {
 	a := bundleAgent(t)
 	id := webhook.FallbackCaptureID("k", 0)
-	if _, err := a.writeCachedirCapture(cacheTree(t), id, nil); err != nil {
+	if _, err := a.writeCachedirCapture(cacheTree(t), "/opt/nvsnap", id, nil); err != nil {
 		t.Fatal(err)
 	}
 	if err := a.fetchCachedirCapture(context.Background(), id); err != nil {
@@ -121,7 +121,7 @@ func TestCachedirFetchPublishesAWholeUnmarkedCapture(t *testing.T) {
 func TestCachedirFetchWithdrawsTheMarkerOfABrokenCapture(t *testing.T) {
 	a := bundleAgent(t)
 	id := webhook.FallbackCaptureID("k", 0)
-	if _, err := a.writeCachedirCapture(cacheTree(t), id, nil); err != nil {
+	if _, err := a.writeCachedirCapture(cacheTree(t), "/opt/nvsnap", id, nil); err != nil {
 		t.Fatal(err)
 	}
 	if err := a.markCachedirReady(id); err != nil {
@@ -194,7 +194,7 @@ func TestCachedirStagingSweep(t *testing.T) {
 func TestRetireCachedirCaptureUnderItsLock(t *testing.T) {
 	a := bundleAgent(t)
 	id := webhook.FallbackCaptureID("k", 0)
-	if _, err := a.captureCachedir(cacheTree(t), id, nil); err != nil {
+	if _, err := a.captureCachedir(cacheTree(t), "/opt/nvsnap", id, nil); err != nil {
 		t.Fatal(err)
 	}
 	if retired, err := a.retireCachedirCapture(id, func() bool { return false }); err != nil || retired {
@@ -285,14 +285,14 @@ func TestCachedirInstallKeepsAWholeCapture(t *testing.T) {
 	a := bundleAgent(t)
 	a.config.NodeName = "writer"
 	id := webhook.FallbackCaptureID("k", 0)
-	if _, err := a.captureCachedir(cacheTree(t), id, nil); err != nil {
+	if _, err := a.captureCachedir(cacheTree(t), "/opt/nvsnap", id, nil); err != nil {
 		t.Fatal(err)
 	}
 	other := bundleAgent(t)
 	other.config.NodeName = "other"
 	src := cacheTree(t)
 	plant(t, filepath.Join(src, "cache", "torchinductor", "more.py"), "more")
-	if _, err := other.writeCachedirCapture(src, id, nil); err != nil {
+	if _, err := other.writeCachedirCapture(src, src, id, nil); err != nil {
 		t.Fatal(err)
 	}
 	// The record names the writer's capture, the one the directory holds.
@@ -427,7 +427,7 @@ func TestCachedirFetchNeverCopiesFromTheSharedStore(t *testing.T) {
 	catalogURL, peerAdds := fakeCatalog(t, nil)
 	a, dir := receiverAgent(t, catalogURL)
 	src := newTestAgent(t, t.TempDir())
-	if _, err := src.captureCachedir(cacheTree(t), id, nil); err != nil {
+	if _, err := src.captureCachedir(cacheTree(t), "/opt/nvsnap", id, nil); err != nil {
 		t.Fatal(err)
 	}
 	store := t.TempDir()
@@ -459,7 +459,7 @@ func TestCachedirFetchNeverCopiesFromTheSharedStore(t *testing.T) {
 func TestCachedirPublishKeepsAMarkerThatIsThere(t *testing.T) {
 	a := newTestAgent(t, t.TempDir())
 	id := webhook.FallbackCaptureID("k", 0)
-	if _, err := a.captureCachedir(cacheTree(t), id, nil); err != nil {
+	if _, err := a.captureCachedir(cacheTree(t), "/opt/nvsnap", id, nil); err != nil {
 		t.Fatal(err)
 	}
 	marker := filepath.Join(a.cachedirReadyDir(id), webhook.FallbackReadyFile)
@@ -495,7 +495,7 @@ func TestCachedirCaptureThatCannotBePublishedIsRemoved(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.Chmod(ready, 0o755) })
-	if _, err := a.captureCachedir(cacheTree(t), id, nil); err == nil {
+	if _, err := a.captureCachedir(cacheTree(t), "/opt/nvsnap", id, nil); err == nil {
 		t.Fatal("published a capture with no ready marker")
 	}
 	dir := filepath.Join(a.config.CheckpointDir, id)
@@ -511,7 +511,7 @@ func TestCachedirCaptureThatCannotBePublishedIsRemoved(t *testing.T) {
 func TestConcurrentSafeCachedirInstallWaitsForTheDirectoryLock(t *testing.T) {
 	id := webhook.FallbackCaptureID("k", 0)
 	src := newTestAgent(t, t.TempDir())
-	if _, err := src.captureCachedir(cacheTree(t), id, nil); err != nil {
+	if _, err := src.captureCachedir(cacheTree(t), "/opt/nvsnap", id, nil); err != nil {
 		t.Fatal(err)
 	}
 	a := newTestAgent(t, t.TempDir())
@@ -548,7 +548,7 @@ func TestCachedirRetireWithdrawsTheMarkerFirst(t *testing.T) {
 	defer func(f func(string)) { beforeCachedirRetireRemove = f }(beforeCachedirRetireRemove)
 	a := newTestAgent(t, t.TempDir())
 	id := webhook.FallbackCaptureID("k", 0)
-	if _, err := a.captureCachedir(cacheTree(t), id, nil); err != nil {
+	if _, err := a.captureCachedir(cacheTree(t), "/opt/nvsnap", id, nil); err != nil {
 		t.Fatal(err)
 	}
 	called := false
@@ -586,7 +586,7 @@ func TestCachedirFetchAsksThePeersFirst(t *testing.T) {
 	a, _ := receiverAgent(t, catalogURL)
 	// The shared store holds the capture too.
 	src := newTestAgent(t, t.TempDir())
-	if _, err := src.captureCachedir(cacheTree(t), id, nil); err != nil {
+	if _, err := src.captureCachedir(cacheTree(t), "/opt/nvsnap", id, nil); err != nil {
 		t.Fatal(err)
 	}
 	store := t.TempDir()
@@ -625,7 +625,7 @@ func genTree(t *testing.T, module, kernel string) string {
 func TestCachedirFetchAcrossAPeerRecaptureIsOneGeneration(t *testing.T) {
 	id := webhook.FallbackCaptureID("k", 0)
 	src := newTestAgent(t, t.TempDir())
-	if _, err := src.captureCachedir(genTree(t, "codeA", "kernelA"), id, nil); err != nil {
+	if _, err := src.captureCachedir(genTree(t, "codeA", "kernelA"), "/opt/nvsnap", id, nil); err != nil {
 		t.Fatal(err)
 	}
 	genB := genTree(t, "codeB", "kernelB")
@@ -650,7 +650,7 @@ func TestCachedirFetchAcrossAPeerRecaptureIsOneGeneration(t *testing.T) {
 				}
 			}
 			once.Do(func() {
-				if _, err := src.captureCachedir(genB, id, nil); err != nil {
+				if _, err := src.captureCachedir(genB, genB, id, nil); err != nil {
 					t.Errorf("recapture: %v", err)
 				}
 			})
@@ -691,7 +691,7 @@ func TestCachedirFetchAcrossAPeerRecaptureIsOneGeneration(t *testing.T) {
 func TestCachedirPeerServesOnlyTheGenerationAskedFor(t *testing.T) {
 	a := newTestAgent(t, t.TempDir())
 	id := webhook.FallbackCaptureID("k", 0)
-	if _, err := a.captureCachedir(genTree(t, "codeA", "kernelA"), id, nil); err != nil {
+	if _, err := a.captureCachedir(genTree(t, "codeA", "kernelA"), "/opt/nvsnap", id, nil); err != nil {
 		t.Fatal(err)
 	}
 	dir := filepath.Join(a.config.CheckpointDir, id)
@@ -719,7 +719,7 @@ func TestCachedirPeerServesOnlyTheGenerationAskedFor(t *testing.T) {
 	if code, _ := get(""); code != http.StatusConflict {
 		t.Errorf("no generation: %d, want 409", code)
 	}
-	if _, err := a.captureCachedir(genTree(t, "codeB", "kernelB"), id, nil); err != nil {
+	if _, err := a.captureCachedir(genTree(t, "codeB", "kernelB"), "/opt/nvsnap", id, nil); err != nil {
 		t.Fatal(err)
 	}
 	if code, body := get(genA); code != http.StatusConflict || strings.Contains(body, "kernel") {
@@ -735,7 +735,7 @@ func TestCachedirPeerRefusesWhatChangedUnderIt(t *testing.T) {
 		t.Run(step, func(t *testing.T) {
 			a := newTestAgent(t, t.TempDir())
 			id := webhook.FallbackCaptureID("k", 0)
-			if _, err := a.captureCachedir(genTree(t, "codeA", "kernelA"), id, nil); err != nil {
+			if _, err := a.captureCachedir(genTree(t, "codeA", "kernelA"), "/opt/nvsnap", id, nil); err != nil {
 				t.Fatal(err)
 			}
 			genA, err := cachedirGeneration(filepath.Join(a.config.CheckpointDir, id))
@@ -744,7 +744,7 @@ func TestCachedirPeerRefusesWhatChangedUnderIt(t *testing.T) {
 			}
 			genB := genTree(t, "codeB", "kernelB")
 			recapture := func(string) {
-				if _, err := a.captureCachedir(genB, id, nil); err != nil {
+				if _, err := a.captureCachedir(genB, genB, id, nil); err != nil {
 					t.Errorf("recapture: %v", err)
 				}
 			}
@@ -786,7 +786,7 @@ func TestCachedirFetchRefusesAListingNotOfItsManifest(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			id := webhook.FallbackCaptureID("k", 0)
 			src := newTestAgent(t, t.TempDir())
-			if _, err := src.captureCachedir(genTree(t, "codeA", "kernelA"), id, nil); err != nil {
+			if _, err := src.captureCachedir(genTree(t, "codeA", "kernelA"), "/opt/nvsnap", id, nil); err != nil {
 				t.Fatal(err)
 			}
 			real, err := cachedirGeneration(filepath.Join(src.config.CheckpointDir, id))
@@ -847,7 +847,7 @@ func TestCachedirServingSmallFilesReadsTheManifestRarely(t *testing.T) {
 		}
 		rels = append(rels, rel)
 	}
-	if _, err := a.captureCachedir(tree, id, nil); err != nil {
+	if _, err := a.captureCachedir(tree, tree, id, nil); err != nil {
 		t.Fatal(err)
 	}
 	dir := filepath.Join(a.config.CheckpointDir, id)

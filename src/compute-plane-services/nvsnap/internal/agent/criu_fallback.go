@@ -744,14 +744,20 @@ func cachedirAllows(rel string, dir bool) bool {
 // cachedirManifest is what a cachedir capture holds, under its tree: the
 // regular files with their sizes, the directories (empty ones included)
 // and the symbolic links, which a fetch from another node does not carry.
+//
+// Root is where the capture's engine mounts the cachedir, and Resolved
+// the place each link resolved to there when it was captured
+// (cachedirlayout.ResolveLink), which the seed writes it as.
 type cachedirManifest struct {
-	Format string            `json:"format,omitempty"`
-	Files  []cachedirFile    `json:"files"`
-	Dirs   []string          `json:"dirs,omitempty"`
-	Links  map[string]string `json:"links,omitempty"`
-	Bytes  int64             `json:"bytes"`
-	Node   string            `json:"node,omitempty"`
-	At     time.Time         `json:"capturedAt"`
+	Format   string            `json:"format,omitempty"`
+	Files    []cachedirFile    `json:"files"`
+	Dirs     []string          `json:"dirs,omitempty"`
+	Links    map[string]string `json:"links,omitempty"`
+	Root     string            `json:"root,omitempty"`
+	Resolved map[string]string `json:"resolved,omitempty"`
+	Bytes    int64             `json:"bytes"`
+	Node     string            `json:"node,omitempty"`
+	At       time.Time         `json:"capturedAt"`
 }
 
 type cachedirFile struct {
@@ -764,7 +770,7 @@ type cachedirFile struct {
 // complete a capture that the seed would refuse, such as a compile cache
 // that is a link to another cache.
 func checkCachedirManifest(man cachedirManifest) error {
-	m := cachedirlayout.Manifest{Format: man.Format, Dirs: man.Dirs, Links: man.Links}
+	m := cachedirlayout.Manifest{Format: man.Format, Dirs: man.Dirs, Links: man.Links, Root: man.Root, Resolved: man.Resolved}
 	for _, f := range man.Files {
 		m.Files = append(m.Files, cachedirlayout.ManifestFile{Path: f.Path, Size: f.Size})
 	}
@@ -912,6 +918,30 @@ func cachedirSource(pod *corev1.Pod) (string, error) {
 	return "", fmt.Errorf("the pod has no %s volume", webhook.CacheDirVolumeName)
 }
 
+// cachedirMountRoot is where the engine sees the cachedir volume's root:
+// the path of the GPU container's whole mount of it, or of the first
+// container's that has one; "" when no container mounts it whole (none
+// reads it through a link then). A link of the capture is resolved as the
+// engine resolves it, from there (cachedirlayout.ResolveLink).
+func cachedirMountRoot(pod *corev1.Pod) string {
+	main := gpuContainer(pod)
+	at := ""
+	for _, c := range pod.Spec.Containers {
+		for _, vm := range c.VolumeMounts {
+			if vm.Name != webhook.CacheDirVolumeName || vm.SubPath != "" || vm.SubPathExpr != "" || !path.IsAbs(vm.MountPath) {
+				continue
+			}
+			if c.Name == main {
+				return path.Clean(vm.MountPath)
+			}
+			if at == "" {
+				at = path.Clean(vm.MountPath)
+			}
+		}
+	}
+	return at
+}
+
 // considerFallbackCapture captures the cachedir of a fallback pod's rank
 // once the pod has served for the warm-up and its tree has settled.
 func (c *criuAutoRestorer) considerFallbackCapture(ctx context.Context, pod *corev1.Pod) {
@@ -954,6 +984,7 @@ func (c *criuAutoRestorer) captureFallbackRank(ctx context.Context, pod *corev1.
 	if err != nil {
 		return false, err
 	}
+	at := cachedirMountRoot(pod)
 	select {
 	case <-time.After(cachedirWarmup):
 	case <-ctx.Done():
@@ -986,7 +1017,7 @@ func (c *criuAutoRestorer) captureFallbackRank(ctx context.Context, pod *corev1.
 	start := time.Now()
 	// Written and marked ready as one actor (cachedir_fetch.go): a fetch
 	// of the same capture on this node never changes it meanwhile.
-	man, err := c.a.captureCachedir(src, id, func() error {
+	man, err := c.a.captureCachedir(src, at, id, func() error {
 		if denied, derr := c.a.cachedirDenials(ctx, pod); derr != nil {
 			return derr
 		} else if len(denied) > 0 {
@@ -1065,7 +1096,9 @@ func treeSignature(root string) (string, error) {
 // can write src while it is read, so it is read through an os.Root: no
 // path resolves outside it. Its symbolic links are recorded in the
 // manifest only, never made in the checkpoint directory, which the peers
-// serve; the seed makes them in the pod's own cachedir.
+// serve; the seed makes them in the pod's own cachedir. Each is recorded
+// with the place the kernel resolves it to from where it is, the cachedir
+// mounted at at (the engine's path of it, cachedirMountRoot).
 //
 // What it holds is decided by identity, not by name: no file with more
 // than one link (it may be a credential anywhere in the volume). safe is
@@ -1073,20 +1106,20 @@ func treeSignature(root string) (string, error) {
 // changed while it was copied, keeps nothing; nil asks nothing more.
 // It holds the capture's directory lock (cachedir_fetch.go) and marks
 // nothing ready: captureCachedir does both.
-func (a *Agent) writeCachedirCapture(src, id string, safe func() error) (cachedirManifest, error) {
+func (a *Agent) writeCachedirCapture(src, at, id string, safe func() error) (cachedirManifest, error) {
 	defer lockCachedirDir(id)()
-	return a.writeCachedirCaptureLocked(src, id, safe)
+	return a.writeCachedirCaptureLocked(src, at, id, safe)
 }
 
 // writeCachedirCaptureLocked is writeCachedirCapture under the capture's
 // directory lock, which the caller holds.
-func (a *Agent) writeCachedirCaptureLocked(src, id string, safe func() error) (cachedirManifest, error) {
+func (a *Agent) writeCachedirCaptureLocked(src, at, id string, safe func() error) (cachedirManifest, error) {
 	// The capture it replaces goes, its ready marker first: a marker that
 	// stays keeps the capture it names, and nothing is captured.
 	if err := a.withdrawCachedirReady(id); err != nil {
 		return cachedirManifest{}, fmt.Errorf("withdraw the ready marker: %w", err)
 	}
-	man, err := a.copyCachedirCapture(src, id, safe)
+	man, err := a.copyCachedirCapture(src, at, id, safe)
 	if err != nil {
 		// Nothing of a refused or failed capture stays on the node.
 		dir := filepath.Join(a.config.CheckpointDir, id)
@@ -1099,7 +1132,7 @@ func (a *Agent) writeCachedirCaptureLocked(src, id string, safe func() error) (c
 // copyCachedirCapture is writeCachedirCapture but for the withdrawal of
 // the ready marker before it and the removal of what it copied when it
 // fails.
-func (a *Agent) copyCachedirCapture(src, id string, safe func() error) (cachedirManifest, error) {
+func (a *Agent) copyCachedirCapture(src, at, id string, safe func() error) (cachedirManifest, error) {
 	dir := filepath.Join(a.config.CheckpointDir, id)
 	tree := filepath.Join(dir, webhook.FallbackCaptureTree)
 	_ = os.Remove(filepath.Join(dir, cachedirManifestFile))
@@ -1117,7 +1150,8 @@ func (a *Agent) copyCachedirCapture(src, id string, safe func() error) (cachedir
 	if err != nil {
 		return cachedirManifest{}, vanishedIsChanged(err)
 	}
-	man := cachedirManifest{Format: cachedirFormat, Links: map[string]string{}, Node: a.config.NodeName, At: time.Now().UTC()}
+	man := cachedirManifest{Format: cachedirFormat, Links: map[string]string{}, Root: at, Resolved: map[string]string{},
+		Node: a.config.NodeName, At: time.Now().UTC()}
 	beforeCachedirWalk()
 	err = fs.WalkDir(root.FS(), ".", func(rel string, d fs.DirEntry, walkErr error) error {
 		if dir := d != nil && d.IsDir(); !cachedirAllows(rel, dir) {
@@ -1148,6 +1182,14 @@ func (a *Agent) copyCachedirCapture(src, id string, safe func() error) (cachedir
 				return err
 			}
 			man.Links[rel] = target
+			// What the kernel resolves it to in the engine's view, read
+			// now on the live tree: the one meaning the seed gives it.
+			if at == "" {
+				return nil
+			}
+			if r, ok := cachedirlayout.ResolveLink(root, at, rel); ok {
+				man.Resolved[rel] = r
+			}
 			return nil
 		case info.Mode().IsRegular():
 			n, err := copyConfinedFile(root, rel, dst, info)

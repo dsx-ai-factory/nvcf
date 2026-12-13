@@ -263,11 +263,22 @@ the generation, never a link. A manifest the generation cannot hold as it is (an
 past NAME_MAX, an entry outside the compile caches, a link at or above a compile cache, an entry under a link) is
 refused, and so is a manifest over 64 MiB, read with a cap. A seed the helper refuses leaves `current` as it was.
 
-A captured link keeps the meaning it had in the cachedir (`cachedirlayout.SeedLinkTarget`). An absolute link, and a
-relative one that stays inside the compile caches, is written as it was. A relative link that leaves its cache tree
-(a triton `plugin.py -> ../../runtime/plugin.py` put there by an earlier initializer) would resolve inside the
-generation and dangle there, so it is written as the absolute path it named from its place in the cachedir mount. The
-capture is not refused for it; a target that is not there at run time stays a dangling link, as it was before.
+A captured link means what the kernel resolved it to at capture: one rule, `cachedirlayout.ResolveLink`. The agent
+walks each link on the live cachedir, from where the link is, as the kernel does: a link on the way is followed from
+where it is, and `..` applies to where the walk has got to, never to the text. The manifest records the cachedir's
+path in the engine (`root`) and the absolute place each link resolved to (`resolved`). The seed writes that place
+(`cachedirlayout.SeedLinkTarget`):
+
+- a place in the cachedir is written under the seed's cachedir path; inside a compile cache that is the consumer path,
+  a link into `current`, so it reaches the seeded copy;
+- a place outside the cachedir keeps its absolute path;
+- a walk that fails (a missing entry, a file with more path after it, a loop) is written as the place it failed at
+  followed by what was left, so the read fails the same way;
+- a walk that leaves the volume keeps what was left as it is, for the kernel to walk outside as it did at capture.
+
+A link of the triton `plugin.py -> ../../runtime/plugin.py` kind, put there by an earlier initializer, keeps reading
+that file. `TestS4RandomLinkGraphsReadTheSameAfterTheSeed` checks 500 random link graphs: every compile cache entry
+reads the same after the seed as in the capture pod, or fails with the same errno.
 
 ### 2.8 GPU drivers CRIU cannot serve on
 

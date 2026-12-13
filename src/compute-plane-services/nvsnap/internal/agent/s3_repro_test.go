@@ -59,7 +59,7 @@ func recordedReceiver(t *testing.T, catalogURL, gen string) *Agent {
 func TestS3FetchBringsOnlyTheRecordedGeneration(t *testing.T) {
 	id := webhook.FallbackCaptureID("k", 0)
 	holderA := newTestAgent(t, t.TempDir())
-	if _, err := holderA.captureCachedir(genTree(t, "codeA", "kernelA"), id, nil); err != nil {
+	if _, err := holderA.captureCachedir(genTree(t, "codeA", "kernelA"), "/opt/nvsnap", id, nil); err != nil {
 		t.Fatal(err)
 	}
 	genA, err := cachedirGeneration(filepath.Join(holderA.config.CheckpointDir, id))
@@ -67,7 +67,7 @@ func TestS3FetchBringsOnlyTheRecordedGeneration(t *testing.T) {
 		t.Fatal(err)
 	}
 	sourceB := newTestAgent(t, t.TempDir())
-	if _, err := sourceB.captureCachedir(genTree(t, "codeB", "kernelB"), id, nil); err != nil {
+	if _, err := sourceB.captureCachedir(genTree(t, "codeB", "kernelB"), "/opt/nvsnap", id, nil); err != nil {
 		t.Fatal(err)
 	}
 	genB, err := cachedirGeneration(filepath.Join(sourceB.config.CheckpointDir, id))
@@ -98,7 +98,7 @@ func TestS3FetchBringsOnlyTheRecordedGeneration(t *testing.T) {
 func TestS3PeerListsOnlyTheGenerationAskedFor(t *testing.T) {
 	a := newTestAgent(t, t.TempDir())
 	id := webhook.FallbackCaptureID("k", 0)
-	if _, err := a.captureCachedir(genTree(t, "codeA", "kernelA"), id, nil); err != nil {
+	if _, err := a.captureCachedir(genTree(t, "codeA", "kernelA"), "/opt/nvsnap", id, nil); err != nil {
 		t.Fatal(err)
 	}
 	gen, err := cachedirGeneration(filepath.Join(a.config.CheckpointDir, id))

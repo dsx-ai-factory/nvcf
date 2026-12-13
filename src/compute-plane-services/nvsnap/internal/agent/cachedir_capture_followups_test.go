@@ -22,14 +22,14 @@ func TestCachedirFailedRecaptureWithdrawsReadyMarker(t *testing.T) {
 	a := bundleAgent(t)
 	src := cacheTree(t)
 	id := webhook.FallbackCaptureID("k", 0)
-	if _, err := a.writeCachedirCapture(src, id, nil); err != nil {
+	if _, err := a.writeCachedirCapture(src, src, id, nil); err != nil {
 		t.Fatal(err)
 	}
 	if err := a.markCachedirReady(id); err != nil {
 		t.Fatal(err)
 	}
 	refused := errors.New("refused")
-	if _, err := a.writeCachedirCapture(src, id, func() error { return refused }); !errors.Is(err, refused) {
+	if _, err := a.writeCachedirCapture(src, src, id, func() error { return refused }); !errors.Is(err, refused) {
 		t.Fatalf("re-capture: %v, want %v", err, refused)
 	}
 	if _, err := os.Stat(filepath.Join(a.cachedirReadyDir(id), webhook.FallbackReadyFile)); !errors.Is(err, fs.ErrNotExist) {
@@ -83,14 +83,14 @@ func TestCachedirRecaptureKeepsCaptureWhenMarkerStays(t *testing.T) {
 	a := bundleAgent(t)
 	src := cacheTree(t)
 	id := webhook.FallbackCaptureID("k", 0)
-	if _, err := a.writeCachedirCapture(src, id, nil); err != nil {
+	if _, err := a.writeCachedirCapture(src, src, id, nil); err != nil {
 		t.Fatal(err)
 	}
 	// A marker os.Remove cannot remove: a non-empty directory in its place.
 	if err := os.MkdirAll(filepath.Join(a.cachedirReadyDir(id), webhook.FallbackReadyFile, "x"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := a.writeCachedirCapture(src, id, nil); err == nil {
+	if _, err := a.writeCachedirCapture(src, src, id, nil); err == nil {
 		t.Fatal("re-captured while the ready marker could not be withdrawn")
 	}
 	if !cachedirCaptureComplete(filepath.Join(a.config.CheckpointDir, id)) {
@@ -103,7 +103,7 @@ func TestCachedirCaptureSkipsModulesCache(t *testing.T) {
 	a := bundleAgent(t)
 	src := cacheTree(t)
 	plant(t, filepath.Join(src, "hf_modules", "transformers_modules", "m.py"), "module")
-	man, err := a.writeCachedirCapture(src, webhook.FallbackCaptureID("k", 0), nil)
+	man, err := a.writeCachedirCapture(src, src, webhook.FallbackCaptureID("k", 0), nil)
 	if err != nil {
 		t.Fatal(err)
 	}

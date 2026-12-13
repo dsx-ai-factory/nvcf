@@ -4,39 +4,70 @@
 package cachedirlayout
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
 
-// A link resolves the same in a generation only when it stays in the
-// tree: inside the compile caches at its end, through no other link, never
-// above the cachedir, and only through places the tree holds.
-func TestLinkStaysInCaches(t *testing.T) {
-	links := map[string]bool{"cache/.triton/cache/d": true, "cache/.triton/cache/up": true}
-	isLink := func(p string) bool { return links[p] }
-	for _, tc := range []struct {
-		link, target string
-		ok           bool
-	}{
-		{"cache/.triton/cache/x/plugin.py", "../y/plugin.py", true},
-		{"cache/.triton/cache/x/plugin.py", "../../cache/y.py", true},           // up to the cache root and back in
-		{"cache/torchinductor/a/k.py", "../../.triton/cache/k.so", true},        // into another compile cache, through cache/
-		{"cache/.triton/cache/x/plugin.py", "/usr/lib/python3/plugin.py", true}, // absolute: the same anywhere
-		{"cache/.triton/cache/x/self", ".", true},
-		{"cache/.triton/cache/x/plugin.py", "../../runtime/plugin.py", false}, // a sibling of the cache the tree lacks
-		{"cache/.triton/cache/x/plugin.py", "../../../runtime/plugin.py", false},
-		{"cache/torchinductor/k.py", "../../../../etc/passwd", false},   // above the cachedir
-		{"cache/torchinductor/k.py", "../../model/w.bin", false},        // outside the caches
-		{"cache/torchinductor/k.py", "..", false},                       // ends at cache/, not in a cache
-		{"cache/.triton/cache/x/k", "../d/../../runtime", false},        // through a link
-		{"cache/.triton/cache/x/k", "../d/inner.py", false},             // through a link, though it looks inside
-		{"cache/.triton/cache/x/k", "../d", true},                       // to a link: its own target is judged
-		{"cache/.triton/cache/x/k", "../runtime/../y", true},            // through cache/.triton/cache/runtime: in the cache
-		{"cache/torchinductor/k", "../other/../torchinductor/y", false}, // through cache/other, which the tree lacks
-	} {
-		if got := LinkStaysInCaches(tc.link, tc.target, Consumers(), isLink); got != tc.ok {
-			t.Errorf("%s -> %s: %v; want %v", tc.link, tc.target, got, tc.ok)
+// A link means what the kernel resolves it to from where it is: a link
+// on the way is followed, and ".." applies to where the walk got to. A
+// walk that fails names the place it failed at and what was left; one
+// that leaves the volume keeps what was left as it is.
+func TestResolveLink(t *testing.T) {
+	live := filepath.Join(t.TempDir(), "cachedir")
+	const ti, tr = "cache/torchinductor", "cache/.triton/cache"
+	for _, d := range []string{ti, tr + "/dir", "cache/.triton/runtime"} {
+		if err := os.MkdirAll(filepath.Join(live, d), 0o755); err != nil {
+			t.Fatal(err)
 		}
+	}
+	for _, f := range []string{tr + "/y", ti + "/y", ti + "/f", "cache/.triton/runtime/plugin.py"} {
+		if err := os.WriteFile(filepath.Join(live, f), nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	links := map[string]string{
+		ti + "/s":       "../.triton/cache/dir",
+		ti + "/p":       "s/../y", // through s: the triton cache's y, not this one's
+		ti + "/plugin":  "../.triton/runtime/plugin.py",
+		ti + "/abs":     live + "/" + tr + "/y",
+		ti + "/absout":  "/usr/lib/p.py",
+		ti + "/up":      "../../../etc/x/../y",
+		ti + "/missing": "s/nothere/../y",
+		ti + "/notdir":  "f/x",
+		ti + "/a":       "b",
+		ti + "/b":       "a",
+		ti + "/self":    ".",
+	}
+	for l, target := range links {
+		if err := os.Symlink(target, filepath.Join(live, l)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	root, err := os.OpenRoot(live)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = root.Close() }()
+	for l, want := range map[string]string{
+		ti + "/s":       live + "/" + tr + "/dir",
+		ti + "/p":       live + "/" + tr + "/y",
+		ti + "/plugin":  live + "/cache/.triton/runtime/plugin.py",
+		ti + "/abs":     live + "/" + tr + "/y",
+		ti + "/absout":  "/usr/lib/p.py",
+		ti + "/up":      filepath.Dir(live) + "/etc/x/../y",
+		ti + "/missing": live + "/" + tr + "/dir/nothere/../y",
+		ti + "/notdir":  live + "/" + ti + "/f/x",
+		ti + "/a":       live + "/" + ti + "/a", // the loop's link it gave up at: the kernel loops there too
+		ti + "/self":    live + "/" + ti,
+	} {
+		if got, ok := ResolveLink(root, live, l); !ok || got != want {
+			t.Errorf("%s -> %s: %q %v, want %q", l, links[l], got, ok, want)
+		}
+	}
+	if _, ok := ResolveLink(root, live, ti+"/f"); ok {
+		t.Error("a file resolves as a link")
 	}
 }
 
@@ -85,24 +116,35 @@ func TestCheckManifest(t *testing.T) {
 	}
 }
 
-// A link keeps the meaning it had in the cachedir: one that stays in the
-// tree is written as it is, an absolute one too, and a relative one that
-// leaves it is written as the absolute path it named from its place.
+// The seed writes the place a link resolved to at capture, under its own
+// root when it is in the cachedir; a link with none as it was.
 func TestSeedLinkTarget(t *testing.T) {
-	m := Manifest{Links: map[string]string{"cache/.triton/cache/d": "x"}}
-	for _, tc := range []struct{ link, target, want string }{
-		{"cache/.triton/cache/x/plugin.py", "../y/plugin.py", "../y/plugin.py"},
-		{"cache/.triton/cache/x/plugin.py", "/usr/lib/p.py", "/usr/lib/p.py"},
-		{"cache/.triton/cache/x/plugin.py", "../../runtime/plugin.py", "/opt/nvsnap/cache/.triton/runtime/plugin.py"},
-		{"cache/torchinductor/k.py", "../../model/w.bin", "/opt/nvsnap/model/w.bin"},
-		{"cache/.triton/cache/x/k", "../d/inner.py", "/opt/nvsnap/cache/.triton/cache/d/inner.py"},
+	m := Manifest{Root: "/opt/nvsnap", Links: map[string]string{"a": "x", "b": "y", "c": "z", "d": "w"},
+		Resolved: map[string]string{"a": "/opt/nvsnap/cache/.triton/cache/y", "b": "/usr/lib/p.py", "c": "/opt/nvsnap"}}
+	for l, want := range map[string]string{
+		"a": "/seed/cache/.triton/cache/y",
+		"b": "/usr/lib/p.py",
+		"c": "/seed",
+		"d": "w",
 	} {
-		if got := SeedLinkTarget(tc.link, tc.target, "/opt/nvsnap", m, Consumers()); got != tc.want {
-			t.Errorf("%s -> %s: %q, want %q", tc.link, tc.target, got, tc.want)
+		if got := SeedLinkTarget(l, m, "/seed"); got != want {
+			t.Errorf("%s: %q, want %q", l, got, want)
 		}
 	}
-	if err := CheckManifest(Manifest{Format: ManifestFormat, Dirs: []string{"cache", "cache/.triton", "cache/.triton/cache", "cache/.triton/cache/x"},
-		Links: map[string]string{"cache/.triton/cache/x/plugin.py": "../../runtime/plugin.py"}}, Consumers()); err != nil {
-		t.Errorf("a link that leaves the caches is refused: %v", err)
+	bad := Manifest{Format: ManifestFormat, Dirs: []string{"cache", "cache/torchinductor"}, Links: map[string]string{"cache/torchinductor/l": "x"}}
+	for name, tc := range map[string]struct {
+		root     string
+		resolved map[string]string
+	}{
+		"relative root":     {"opt", map[string]string{"cache/torchinductor/l": "/x"}},
+		"slash root":        {"/", map[string]string{"cache/torchinductor/l": "/x"}},
+		"relative resolved": {"/opt", map[string]string{"cache/torchinductor/l": "x"}},
+		"not a link":        {"/opt", map[string]string{"cache/torchinductor/m": "/x"}},
+	} {
+		m := bad
+		m.Root, m.Resolved = tc.root, tc.resolved
+		if err := CheckManifest(m, Consumers()); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
 	}
 }
