@@ -1074,6 +1074,9 @@ func namespaceShortHost(s, ns string) string {
 	} else if h, p, err := net.SplitHostPort(s); err == nil && p != "" && strings.Trim(p, "0123456789") == "" {
 		host = h
 	}
+	if net.ParseIP(host) != nil {
+		return "" // an address resolves nowhere (127.0.0.1 with namespace "1")
+	}
 	labels := strings.Split(strings.TrimSuffix(host, "."), ".")
 	if len(labels) < 2 || len(labels) > 1+maxServiceNameLabels || !strings.EqualFold(labels[len(labels)-1], ns) {
 		return ""

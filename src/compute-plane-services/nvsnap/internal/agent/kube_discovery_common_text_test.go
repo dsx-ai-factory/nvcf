@@ -144,3 +144,22 @@ func TestCrossNamespaceDottedKeysPass(t *testing.T) {
 		})
 	}
 }
+
+// An address is never a short-form host, even when its last label is the
+// namespace's name (a namespace may be named "1").
+func TestNamespaceShortHost(t *testing.T) {
+	for _, tc := range []struct{ s, ns, want string }{
+		{"127.0.0.1:2379", "1", ""},
+		{"http://10.0.0.1:2379", "1", ""},
+		{"[::1]:2379", "1", ""},
+		{"etcd.1:2379", "1", "etcd.1"},
+		{"etcd.a:2379", "a", "etcd.a"},
+		{"http://etcd.a:2379/v3", "a", "etcd.a"},
+		{"etcd.a", "a", ""},
+		{"etcd.b:2379", "a", ""},
+	} {
+		if got := namespaceShortHost(tc.s, tc.ns); got != tc.want {
+			t.Errorf("namespaceShortHost(%q, %q) = %q, want %q", tc.s, tc.ns, got, tc.want)
+		}
+	}
+}

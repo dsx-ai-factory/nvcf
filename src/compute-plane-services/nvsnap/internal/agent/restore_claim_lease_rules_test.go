@@ -13,6 +13,7 @@ import (
 	"errors"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -30,10 +31,14 @@ import (
 // attempt and has seen no lease yet.
 func otherAgent(f *publishFixture) *criuAutoRestorer { return &criuAutoRestorer{a: f.c.a} }
 
-// sweepAs runs the claim sweep on pod name as agent c, past its throttle.
+// sweepAs runs the claim sweep on pod name as agent c, past its throttle,
+// on a node that runs no pod of the fixture.
 func sweepAs(t *testing.T, c *criuAutoRestorer, f *publishFixture, name string) {
 	t.Helper()
 	p := trackedPod(t, f.kc, name)
+	node := c.a.config.NodeName
+	c.a.config.NodeName = "another-node"
+	defer func() { c.a.config.NodeName = node }()
 	c.claimSweptAt.Delete(p.UID)
 	c.considerRestoringClaim(context.Background(), p)
 }
@@ -81,11 +86,20 @@ func TestRestoreClaim_AnotherNodesSweepKeepsALiveAttemptsRestoringPod(t *testing
 	f := newPublishFixture(t, nil, nil)
 	dels := gracefulDelete(t, f, "kimi-1")
 	other := otherAgent(f)
+	swept := false
 	restoreInstance = func(*Agent, context.Context, GroupRestoreRequest, *logrus.Entry) (*GroupRestoreResult, error) {
+		token := attemptToken(groupData(t, f.kc)[groupAttemptKey(f.leader)])
+		if got := trackedPod(t, f.kc, "kimi-1").Annotations[restoreClaimAnnotation]; got != claimRestoring+" "+token {
+			t.Errorf("follower claim %q, want this attempt's restoring claim", got)
+		}
 		sweepAs(t, other, f, "kimi-1")
+		swept = true
 		return &GroupRestoreResult{}, nil
 	}
 	f.run(t)
+	if !swept {
+		t.Fatal("the restore never ran: the case proves nothing")
+	}
 	if *dels != 0 {
 		t.Errorf("the follower's agent deleted the restoring pod of a live attempt (deletes=%d)", *dels)
 	}
@@ -211,7 +225,7 @@ func TestRestoreClaim_ARecordGoneMidRestoreLeavesTheRestoringPodToTheAttempt(t *
 	dels := gracefulDelete(t, f, "kimi-1")
 	logs := captureLogs(f)
 	other := otherAgent(f)
-	byOther := 0
+	byOther := -1
 	restoreInstance = func(*Agent, context.Context, GroupRestoreRequest, *logrus.Entry) (*GroupRestoreResult, error) {
 		if err := f.kc.CoreV1().ConfigMaps("nvsnap-system").Delete(context.Background(), criuGroupConfigMapName("k1"), metav1.DeleteOptions{}); err != nil {
 			t.Fatal(err)
@@ -222,11 +236,36 @@ func TestRestoreClaim_ARecordGoneMidRestoreLeavesTheRestoringPodToTheAttempt(t *
 		return &GroupRestoreResult{}, nil
 	}
 	f.run(t)
+	if byOther < 0 {
+		t.Fatal("the record was never deleted: the case proves nothing")
+	}
 	if byOther != 0 {
 		t.Error("the follower's agent deleted a live attempt's restoring pod once the record was gone")
 	}
-	if p := trackedPod(t, f.kc, "kimi-1"); p.DeletionTimestamp != nil && strings.Contains(logs.String(), "outcome=restored") {
-		t.Error("observed restored with rank kimi-1 terminating")
+	if strings.Contains(logs.String(), "outcome=restored") {
+		t.Error("observed restored although its record went mid-restore")
+	}
+}
+
+// With the record gone, the driver's own node's agent, which runs no such
+// attempt (an agent restart ended it), ends the restoring pods; another
+// node's agent keeps them while the driver is there.
+func TestRestoreClaim_ARecordGoneIsEndedByTheDriversOwnAgent(t *testing.T) {
+	f := newPublishFixture(t, nil, nil)
+	uidDeleteKube(f.kc)
+	tok := newAttemptHead(f.leader)
+	if err := f.kc.CoreV1().ConfigMaps("nvsnap-system").Delete(context.Background(), criuGroupConfigMapName("k1"), metav1.DeleteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	setClaim(t, f.kc, "kimi-1", claimRestoring+" "+tok)
+	sweepAs(t, otherAgent(f), f, "kimi-1")
+	if f.deletes["kimi-1"] != 0 {
+		t.Fatal("another node's agent deleted a restoring pod whose driver is there")
+	}
+	f.c.a.config.NodeName = trackedPod(t, f.kc, f.leader.Name).Spec.NodeName
+	sweep(t, f, "kimi-1")
+	if f.deletes["kimi-1"] == 0 {
+		t.Error("the driver's own agent, running no such attempt, kept its restoring pod")
 	}
 }
 
@@ -440,7 +479,146 @@ func TestMarkRestoredConfirmed_APodDeletedDuringTheMarkIsNotMarked(t *testing.T)
 		return false, nil, nil
 	})
 	err := f.c.a.markRestoredConfirmed(context.Background(), "fn", "kimi-1", p.UID, time.Now(), logrus.NewEntry(logrus.New()))
+	if trackedPod(t, f.kc, "kimi-1").DeletionTimestamp == nil {
+		t.Fatal("the delete never started: the case proves nothing")
+	}
 	if !errors.Is(err, errRankNotMarked) {
 		t.Errorf("err = %v, want errRankNotMarked: a pod being deleted was reported marked", err)
 	}
+	if c := trackedPod(t, f.kc, "kimi-1"); restoredConditionTrue(c) {
+		t.Error("the restored condition was set on a pod being deleted")
+	}
+}
+
+// slowRecordWrites makes every write of group record k1 land, then answer
+// after delay while on() holds; it returns the times the writes landed.
+func slowRecordWrites(t *testing.T, f *publishFixture, delay time.Duration, on func() bool) *[]time.Time {
+	t.Helper()
+	var landed []time.Time
+	cms := corev1.SchemeGroupVersion.WithResource("configmaps")
+	f.kc.PrependReactor("update", "configmaps", func(act k8stesting.Action) (bool, runtime.Object, error) {
+		u := act.(k8stesting.UpdateAction)
+		if !on() || u.GetObject().(metav1.Object).GetName() != criuGroupConfigMapName("k1") {
+			return false, nil, nil
+		}
+		if err := f.kc.Tracker().Update(cms, u.GetObject(), u.GetNamespace()); err != nil {
+			return true, nil, err
+		}
+		landed = append(landed, time.Now())
+		time.Sleep(delay)
+		return true, u.GetObject(), nil
+	})
+	return &landed
+}
+
+// A renewal, and the first lease write, are timed from before the write
+// is sent, not from when its answer comes: a reader may have seen the
+// value since it landed.
+func TestRestoreClaim_ALeaseWriteIsTimedFromBeforeItIsSent(t *testing.T) {
+	shortLease(t, 5*time.Millisecond, time.Hour)
+	f := newPublishFixture(t, nil, nil)
+	landed := slowRecordWrites(t, f, 40*time.Millisecond, func() bool { return true })
+	ok, token, err := f.c.beginAttemptToken(context.Background(), "k1", f.leader)
+	if err != nil || !ok || len(*landed) != 1 {
+		t.Fatalf("beginAttemptToken = %v, %v; writes %d", ok, err, len(*landed))
+	}
+	at := func() time.Time {
+		o, _ := f.c.leaseRenewed.Load(f.leader.UID)
+		return o.(leaseRenewal).at
+	}
+	if at().After((*landed)[0]) {
+		t.Errorf("first lease timed %v after it landed", at().Sub((*landed)[0]))
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { defer close(done); f.c.renewLease(ctx, "k1", f.leader, token, logrus.NewEntry(logrus.New())) }()
+	deadline := time.Now().Add(5 * time.Second)
+	for len(*landed) < 3 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	cancel()
+	<-done
+	if n := len(*landed); n < 2 || at().After((*landed)[n-1]) {
+		t.Errorf("renewal timed after the write landed (writes %d)", n)
+	}
+}
+
+// A lapse is final: the attempt's renewal stops without writing, and a
+// renewal recorded later does not revive the token.
+func TestRestoreClaim_ALapsedLeaseIsNeverRenewedAgain(t *testing.T) {
+	shortLease(t, 5*time.Millisecond, time.Second)
+	f := newPublishFixture(t, nil, nil)
+	ok, token, err := f.c.beginAttemptToken(context.Background(), "k1", f.leader)
+	if err != nil || !ok {
+		t.Fatalf("beginAttemptToken = %v, %v", ok, err)
+	}
+	f.c.leaseRenewed.Store(f.leader.UID, leaseRenewal{token: token, at: time.Now().Add(-claimLeaseTTL)})
+	before := groupData(t, f.kc)[leaseKey(token)]
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	f.c.renewLease(ctx, "k1", f.leader, token, logrus.NewEntry(logrus.New()))
+	if ctx.Err() != nil {
+		t.Fatal("the renewal of a lapsed lease never stopped")
+	}
+	if got := groupData(t, f.kc)[leaseKey(token)]; got != before {
+		t.Errorf("lease %q renewed to %q after it lapsed", before, got)
+	}
+	f.c.renewed(f.leader.UID, token, time.Now())
+	if !f.c.leaseLapsed(f.leader.UID) {
+		t.Error("a later renewal revived a lapsed token")
+	}
+}
+
+// The attempt's end waits for a renewal in flight: no lease is written
+// after the attempt drops it, and no renewal is recorded after it.
+func TestRestoreClaim_NoRenewalLandsAfterTheAttemptEnds(t *testing.T) {
+	shortLease(t, 2*time.Millisecond, time.Hour)
+	f := newPublishFixture(t, nil, nil)
+	var slow atomicBool
+	cms := corev1.SchemeGroupVersion.WithResource("configmaps")
+	f.kc.PrependReactor("update", "configmaps", func(act k8stesting.Action) (bool, runtime.Object, error) {
+		u := act.(k8stesting.UpdateAction)
+		if slow.get() && u.GetObject().(metav1.Object).GetName() == criuGroupConfigMapName("k1") {
+			if d := u.GetObject().(*corev1.ConfigMap).Data; slices.ContainsFunc(mapKeys(d), func(k string) bool { return strings.HasPrefix(k, claimLeasePrefix) }) {
+				time.Sleep(30 * time.Millisecond) // then it lands
+				if err := f.kc.Tracker().Update(cms, u.GetObject(), u.GetNamespace()); err != nil {
+					return true, nil, err
+				}
+				return true, u.GetObject(), nil
+			}
+		}
+		return false, nil, nil
+	})
+	var token string
+	restoreInstance = func(*Agent, context.Context, GroupRestoreRequest, *logrus.Entry) (*GroupRestoreResult, error) {
+		token = attemptToken(groupData(t, f.kc)[groupAttemptKey(f.leader)])
+		slow.set(true)
+		time.Sleep(10 * time.Millisecond) // a renewal is in flight
+		return &GroupRestoreResult{}, nil
+	}
+	f.run(t)
+	slow.set(false)
+	time.Sleep(60 * time.Millisecond) // anything still in flight lands
+	if v, ok := groupData(t, f.kc)[leaseKey(token)]; ok {
+		t.Errorf("lease %q written after the attempt ended", v)
+	}
+	if _, ok := f.c.leaseRenewed.Load(f.leader.UID); ok {
+		t.Error("a renewal recorded after the attempt ended")
+	}
+}
+
+type atomicBool struct {
+	mu sync.Mutex
+	v  bool
+}
+
+func (b *atomicBool) set(v bool) { b.mu.Lock(); b.v = v; b.mu.Unlock() }
+func (b *atomicBool) get() bool  { b.mu.Lock(); defer b.mu.Unlock(); return b.v }
+
+func mapKeys(d map[string]string) []string {
+	ks := make([]string, 0, len(d))
+	for k := range d {
+		ks = append(ks, k)
+	}
+	return ks
 }

@@ -145,9 +145,18 @@ func (c *criuAutoRestorer) leaseLive(key, lk, v string) bool {
 	return true
 }
 
-// renewed records that leader's attempt token wrote its lease now.
-func (c *criuAutoRestorer) renewed(leader types.UID, token string) {
-	c.leaseRenewed.Store(leader, leaseRenewal{token: token, at: time.Now()})
+// renewed records that leader's attempt token wrote its lease, at being
+// when the write was sent (before it: a reader sees the value no earlier
+// than that). A lapse is final: a token whose previous write is older
+// than the lapse bound at at is not renewed again, as a reader may have
+// ended its pods already.
+func (c *criuAutoRestorer) renewed(leader types.UID, token string, at time.Time) {
+	if o, ok := c.leaseRenewed.Load(leader); ok {
+		if r := o.(leaseRenewal); r.token == token && at.Sub(r.at) > claimLeaseTTL-claimLeaseMargin() {
+			return
+		}
+	}
+	c.leaseRenewed.Store(leader, leaseRenewal{token: token, at: at})
 }
 
 // leaseLapsed reports whether the attempt leader drives here last wrote
@@ -334,12 +343,30 @@ func (c *criuAutoRestorer) claimLive(ctx context.Context, p *corev1.Pod, token s
 		if phase, _ := podClaim(p); phase != claimRestoring {
 			return false, nil
 		}
-		return leaderAlive(ctx, c.a.kubeClient, p.Namespace, string(claimDriver(token)))
+		return c.driverRunsIt(ctx, p.Namespace, claimDriver(token))
 	}
 	if err != nil {
 		return false, err
 	}
 	return c.leaseLive(key, leaseKey(token), cm.Data[leaseKey(token)]), nil
+}
+
+// driverRunsIt tells, without a group record, whether the attempt driven
+// by pod driver of namespace ns may still run: its driver is there, not
+// being deleted, and on another node. The driver's own node's agent runs
+// every attempt of that driver; one this agent does not run (claimLive
+// read runningTokens first) ended with an agent restart.
+func (c *criuAutoRestorer) driverRunsIt(ctx context.Context, ns string, driver types.UID) (bool, error) {
+	pods, err := c.a.kubeClient.CoreV1().Pods(ns).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return false, err
+	}
+	for i := range pods.Items {
+		if d := &pods.Items[i]; d.UID == driver {
+			return d.DeletionTimestamp == nil && (d.Spec.NodeName == "" || d.Spec.NodeName != c.a.config.NodeName), nil
+		}
+	}
+	return false, nil
 }
 
 // renewLease keeps the lease of leader's attempt token on group record key
@@ -357,26 +384,41 @@ func (c *criuAutoRestorer) renewLease(ctx context.Context, key string, leader *c
 			return
 		case <-t.C:
 		}
-		stop := false
-		err := c.updateGroupRecord(ctx, key, func(d map[string]string) bool {
+		stop, lapsed := false, false
+		var at time.Time
+		// Each write within the margin: one that lands later could renew
+		// a lease a reader has taken as expired.
+		wctx, cancel := context.WithTimeout(ctx, claimLeaseMargin())
+		err := c.updateGroupRecord(wctx, key, func(d map[string]string) bool {
+			at = time.Now() // before the write is sent
 			stop = attemptToken(d[k]) != token
 			if stop {
 				_, had := d[lk]
 				delete(d, lk)
 				return had
 			}
+			if lapsed = c.leaseLapsed(leader.UID); lapsed {
+				// Final: a reader may have ended the attempt's pods; a new
+				// value would make them live again to the rest. The
+				// attempt stops at its next check (attemptStillCurrent).
+				return false
+			}
 			c.pruneLeases(key, d)
 			d[lk] = leaseValue()
 			return true
 		})
+		cancel()
 		if err != nil {
 			log.WithError(err).Warn("CRIU group restore: cannot renew the attempt's lease; trying again")
 			continue
 		}
-		if stop {
+		if lapsed {
+			log.Warn("CRIU group restore: the attempt's lease lapsed; not renewing it")
+		}
+		if stop || lapsed {
 			return
 		}
-		c.renewed(leader.UID, token)
+		c.renewed(leader.UID, token, at)
 	}
 }
 

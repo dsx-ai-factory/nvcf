@@ -2572,9 +2572,17 @@ func (c *criuAutoRestorer) restoreGroup(ctx context.Context, leader *corev1.Pod,
 	log = log.WithField("attempt", token)
 	c.runningTokens.Store(token, struct{}{})
 	leaseCtx, stopLease := context.WithCancel(ctx)
-	go c.renewLease(leaseCtx, key, leader, token, log)
+	leaseDone := make(chan struct{})
+	go func() {
+		defer close(leaseDone)
+		c.renewLease(leaseCtx, key, leader, token, log)
+	}()
 	defer func() {
 		stopLease()
+		// A renewal in flight ends first (each is bounded by
+		// claimLeaseMargin): none lands after the lease is dropped, nor
+		// records a renewal after the attempt.
+		<-leaseDone
 		c.runningTokens.Delete(token)
 		c.leaseRenewed.Delete(leader.UID)
 		c.dropLease(context.WithoutCancel(ctx), key, token, log)
@@ -3278,6 +3286,7 @@ func (c *criuAutoRestorer) beginAttemptToken(ctx context.Context, key string, le
 	}
 	k := groupAttemptKey(leader)
 	held, leased := false, false
+	var sentAt time.Time // when the lease write was sent
 	var lerr error
 	var live map[string]bool // listed on each record read, only for a full record
 	listLive := func() (map[string]bool, error) {
@@ -3291,7 +3300,7 @@ func (c *criuAutoRestorer) beginAttemptToken(ctx context.Context, key string, le
 	err := c.updateGroupRecord(ctx, key, func(d map[string]string) bool {
 		// A retry after a conflict reads the record anew: its entries'
 		// pods are listed anew too, after that read.
-		held, lerr, live, leased = false, nil, nil, false
+		held, lerr, live, leased, sentAt = false, nil, nil, false, time.Now()
 		if v, ok := d[k]; ok {
 			ns, driver, _ := parseAttempt(v)
 			if driver == leader.UID {
@@ -3343,7 +3352,7 @@ func (c *criuAutoRestorer) beginAttemptToken(ctx context.Context, key string, le
 		return false, "", lerr
 	}
 	if leased {
-		c.renewed(leader.UID, head)
+		c.renewed(leader.UID, head, sentAt)
 	}
 	return !held, head, nil
 }
