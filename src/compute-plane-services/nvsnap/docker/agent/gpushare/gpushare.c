@@ -5729,14 +5729,36 @@ static void *ctl_main(void *arg)
     return arg;
 }
 
+/* A fork child inherits the parent's listening socket and lease pidfd:
+ * the shim's own fds (R1' in docs/design/GPUSHARE.md), which no code of
+ * the child's uses. They are closed in the atfork child handler, before
+ * fork returns to any app code, so no app file can be at those numbers
+ * yet. A close at the child's first use of the shim instead could close
+ * a file the child had put there meanwhile. The child starts its own
+ * control thread on first use (start_ctl). A child made without the
+ * atfork handlers (a raw clone) keeps the inherited fds open: they are
+ * forgotten, never closed later. Only close() and plain stores here: the
+ * child has one thread and may be in a signal-handler-like state. */
+static pthread_mutex_t smu = PTHREAD_MUTEX_INITIALIZER;
+static void ctl_atfork_child(void)
+{
+    if (listen_fd >= 0) close(listen_fd);
+    if (lease_fd >= 0) close(lease_fd);
+    listen_fd = lease_fd = -1;
+    lease_pid = expiry_pid = 0;
+    pthread_mutex_init(&smu, NULL);  /* another thread may have held it */
+}
+static void ctl_atfork_register(void) { pthread_atfork(NULL, NULL, ctl_atfork_child); }
+
 static void start_ctl(void)
 {
-    static pthread_mutex_t smu = PTHREAD_MUTEX_INITIALIZER;
+    static pthread_once_t atfork = PTHREAD_ONCE_INIT;
+    pthread_once(&atfork, ctl_atfork_register);  /* before the first fd it guards */
     pthread_mutex_lock(&smu);
     if (ctl_pid != getpid()) {
         struct sockaddr_un a;
         socklen_t len = sock_addr(getpid(), &a);
-        if (listen_fd >= 0) close(listen_fd);  /* inherited across fork */
+        /* An inherited one is closed in ctl_atfork_child, or forgotten. */
         listen_fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
         pthread_t t;
         static int handled;  /* the fault handler: once per process image */
@@ -5751,7 +5773,10 @@ static void start_ctl(void)
             pthread_detach(t);
             ctl_pid = getpid();
         } else {
-            logf_("control socket: %s", strerror(errno));
+            int e = errno;
+            if (listen_fd >= 0) close(listen_fd);  /* its own, made above: the next use tries again */
+            listen_fd = -1;
+            logf_("control socket: %s", strerror(e));
         }
     }
     pthread_mutex_unlock(&smu);

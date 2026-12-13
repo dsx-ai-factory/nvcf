@@ -29,8 +29,11 @@ test_fd_identity.py). The test checks that:
     app that closes the number and reuses it keeps its file: the lease
     pidfd ("hold", then "resume"), the control socket's listening socket
     (the app's own listener put at its number), a peer request socket
-    while the peer has not answered, and a fork child's inherited
-    control socket (its first use of the shim must not close the number).
+    while the peer has not answered;
+  * a fork child's inherited control socket and lease pidfd are closed
+    before fork returns (the atfork handler), so the child's own file at
+    one of those numbers survives its first use of the shim, and the
+    child's own control socket answers.
 
 The import cases fail on 599db5d0d, which kept a dup in the app's table.
 The lease, listening socket, peer socket and fork child cases fail there
@@ -510,30 +513,45 @@ int main(int argc, char **argv)
         return 0;
     }
     if (!strcmp(c, "forkchild")) {
-        /* A fork child closes the number of its inherited control socket
-         * (as a close_range before its own work would) and opens a pipe,
-         * which gets that number; then its first use of the shim starts
-         * its own control thread. */
+        /* The parent holds its control socket and a lease. In the fork
+         * child, both numbers are free as fork returns (closed in the
+         * atfork handler, before any app code). The child puts its own
+         * pipe at the control socket's old number, then its first use of
+         * the shim starts its own control thread: the pipe stays, and the
+         * child's control socket answers. */
         start_ctl();
-        int lf = listen_fd, res[2];
-        if (lf < 0 || pipe(res)) return 3;
+        settled_count();
+        fdlist(base);
+        if (ctl("hold", rep, sizeof(rep)) || strcmp(rep, "ok held")) { printf("hold=%s\n", rep); return 3; }
+        int lf = listen_fd, lp = -1, res[2];
+        char now[NFD];
+        fdlist(now);
+        for (int f = 3; f < NFD; f++) if (now[f] && !base[f] && link_is(f, "anon_inode:[pidfd]")) lp = f;
+        if (lf < 0 || lp < 0 || pipe(res)) return 3;
         pid_t k = fork();
         if (k < 0) return 3;
         if (!k) {
+            /* first thing in the child: are the inherited numbers free? */
+            int lf_open = fcntl(lf, F_GETFD) >= 0, lp_open = fcntl(lp, F_GETFD) >= 0;
             int p[2];
-            close(lf);
             if (pipe2(p, O_CLOEXEC)) _exit(3);
             if (p[0] != lf) { dup2(p[0], lf); close(p[0]); }
             start_ctl();
-            char o = '0' + is_pipe(lf);
-            if (write(res[1], &o, 1) != 1) _exit(4);
+            char r2[128] = "";
+            int answered = ctl("tids", r2, sizeof(r2)) == 0 && !strncmp(r2, "ok tids", 7);
+            char o[128];
+            snprintf(o, sizeof(o), "child_listen_open=%d child_lease_open=%d child_pipe_kept=%d child_ctl=%d",
+                     lf_open, lp_open, is_pipe(lf), answered);
+            if (write(res[1], o, strlen(o) + 1) < 0) _exit(4);
             _exit(0);
         }
-        char o = '?';
+        char o[128] = "";
         int st = 0;
         waitpid(k, &st, 0);
-        if (read(res[0], &o, 1) != 1) return 4;
-        printf("child_status=%d child_pipe_kept=%c\n", st, o);
+        close(res[1]);
+        if (read(res[0], o, sizeof(o) - 1) < 0) return 4;
+        int r = ctl("resume", rep, sizeof(rep));
+        printf("%s child_status=%d parent_ctl=%d\n", o, st, r == 0 && !strncmp(rep, "ok", 2));
         return 0;
     }
     return 2;
@@ -676,10 +694,14 @@ class ImportKeeper(unittest.TestCase):
         self.assertEqual(out["app_files_lost"], "0", "the shim closed the app's file: %s" % out)
         self.assertEqual(out["reused"], "0", "the shim held numbers in the app's table during the request: %s" % out)
 
-    def test_fork_child_never_closes_an_inherited_number(self):
+    def test_fork_child_frees_the_inherited_control_fds_before_app_code(self):
         out = self.probe("forkchild")
         self.assertEqual(out["child_status"], "0", out)
+        self.assertEqual((out["child_listen_open"], out["child_lease_open"]), ("0", "0"),
+                         "the child's inherited control socket or lease was open when fork returned: %s" % out)
         self.assertEqual(out["child_pipe_kept"], "1", "the child's first use closed its file: %s" % out)
+        self.assertEqual(out["child_ctl"], "1", "the child's own control socket did not answer: %s" % out)
+        self.assertEqual(out["parent_ctl"], "1", out)
 
 
 if __name__ == "__main__":
