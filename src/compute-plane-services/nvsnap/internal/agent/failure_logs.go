@@ -4,9 +4,11 @@
 package agent
 
 // A failed capture's directory is removed at once: nothing in it can be
-// restored. Its logs (criu's dump.log above all) are kept under
-// <checkpoint dir>/.failed-logs/<capture>, the newest failureLogsKept of
-// them; the one that failed it is in the tool log too, which its error
+// restored. Its logs (criu's dump.log above all) are tool output, so they
+// are kept on the node only, in the tool log directory:
+// <tool log dir>/.failed-logs/<capture>, the newest failureLogsKept of
+// them, never under the checkpoint directory the node serves. The output
+// of the tool that failed it is in the tool log too, which its error
 // names.
 
 import (
@@ -27,7 +29,8 @@ const (
 )
 
 // keepFailedCapture keeps the logs of the failed capture in dir (failed
-// with err) under root and returns err. The output of the tool that
+// with err) under root, the tool log directory (toollog.Root), and
+// returns err. An empty root keeps nothing. The output of the tool that
 // failed it is in the tool log already (internal/toollog), named by err.
 func keepFailedCapture(root, dir string, err error, log *logrus.Entry) error {
 	keepFailureLogs(root, dir, log)
@@ -39,6 +42,9 @@ func keepFailedCapture(root, dir string, err error, log *logrus.Entry) error {
 // failureLogsKept. It returns the directory they are kept in, "" when
 // none was kept.
 func keepFailureLogs(root, dir string, log *logrus.Entry) string {
+	if root == "" {
+		return ""
+	}
 	dst := filepath.Join(root, failureLogsDir, filepath.Base(dir))
 	n := 0
 	_ = filepath.WalkDir(dir, func(p string, d os.DirEntry, err error) error {
