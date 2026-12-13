@@ -522,19 +522,15 @@ func moveLeaves(v any, path []string, from, to podIdentity) (any, error) {
 		if !isString {
 			return nil, fmt.Errorf("%s: a host that is not a string", at)
 		}
-		if _, err := netip.ParseAddr(h); err != nil && !dnsName(h) {
-			// Not a bare host: host:port[/path], as an addr.
-			moved, err := moveAddr(h, from, to)
-			if err != nil {
-				return nil, fmt.Errorf("%s: %w", at, err)
-			}
-			return moved, nil
+		// The host alone, or host:port[/path] as an addr.
+		e, err := moveEndpoint(h, shapeBareHost, from, to, refuseForeign)
+		if errors.Is(err, errNotThisShape) {
+			e, err = moveEndpoint(h, shapeAddr, from, to, refuseForeign)
 		}
-		moved, err := moveHost(h, from, to, refuseForeign)
 		if err != nil {
 			return nil, fmt.Errorf("%s: %w", at, err)
 		}
-		return moved, nil
+		return e.String(), nil
 	case leafFile:
 		f, isString := v.(string)
 		if !isString {
@@ -557,26 +553,15 @@ func moveLeaves(v any, path []string, from, to podIdentity) (any, error) {
 		}
 		return prefix + moved, nil
 	case leafHostTag:
-		e, isString := v.(string)
-		i := strings.LastIndexByte(e, ':')
-		if !isString || i <= 0 {
+		s, isString := v.(string)
+		if !isString {
 			return nil, fmt.Errorf("%s: %v is not <host>:<tag>", at, v)
 		}
-		host, tag := e[:i], e[i+1:]
-		if n, err := strconv.ParseUint(tag, 10, 64); err != nil || strconv.FormatUint(n, 10) != tag {
-			return nil, fmt.Errorf("%s: %q is not <host>:<number>", at, e)
-		}
-		if b := strings.TrimSuffix(strings.TrimPrefix(host, "["), "]"); b != host {
-			host = b
-		}
-		moved, err := moveHost(host, from, to, refuseForeign)
+		e, err := moveEndpoint(s, shapeHostTag, from, to, refuseForeign)
 		if err != nil {
 			return nil, fmt.Errorf("%s: %w", at, err)
 		}
-		if strings.Contains(moved, ":") {
-			moved = "[" + moved + "]"
-		}
-		return moved + ":" + tag, nil
+		return e.String(), nil
 	case leafOwnName:
 		if n, isString := v.(string); isString && from.ownName(n) {
 			moved, ok := moveName(n, from, to)
@@ -672,44 +657,122 @@ func isLabelByte(b byte) bool {
 	return b == '-' || b >= 'a' && b <= 'z' || b >= '0' && b <= '9'
 }
 
-// endpoint is an address value in its parts: [scheme://]host:port[/path].
-type endpoint struct{ scheme, host, port, path string }
+// endpointShape is the shape of a value with a host part.
+type endpointShape int
 
-// parseEndpoint parses s strictly: [scheme://]host:port[/path], the host an
-// address (an IPv6 one in brackets) or a DNS name, the port a number; no
+const (
+	// shapeAddr is [scheme://]host:port[/path], the port 1-65535.
+	shapeAddr endpointShape = iota
+	// shapeHostTag is host:tag, the tag a number that is not a port (a
+	// process ID).
+	shapeHostTag
+	// shapeBareHost is the host alone.
+	shapeBareHost
+)
+
+// endpoint is a value with a host part, in its parts.
+type endpoint struct {
+	shape                    endpointShape
+	scheme, host, port, path string
+	// bracketed: a bare IPv6 host written in brackets.
+	bracketed bool
+}
+
+// errEndpointHost is a value of an endpoint's shape whose host is neither
+// an address nor a DNS name: refused.
+var errEndpointHost = errors.New("not an address or a DNS name")
+
+// errNotThisShape is a value that is not of the shape asked for.
+var errNotThisShape = errors.New("not of this shape")
+
+// parseEndpoint is the one parse of every value with a host part, by its
+// shape: the host an IP address without a zone (an IPv6 one in brackets
+// where a port or tag follows) or a DNS name (dnsName), and anything else
+// refused (errEndpointHost); a port or tag in canonical decimal; no
 // userinfo, query, fragment or white space anywhere. The path is the
 // server's.
-func parseEndpoint(s string) (endpoint, error) {
-	var e endpoint
+func parseEndpoint(s string, shape endpointShape) (endpoint, error) {
+	e := endpoint{shape: shape}
+	if strings.ContainsFunc(s, unicode.IsSpace) {
+		return e, fmt.Errorf("address %q: white space: %w", s, errNotThisShape)
+	}
+	if shape == shapeBareHost {
+		h := s
+		if b, ok := strings.CutPrefix(h, "["); ok {
+			if h, ok = strings.CutSuffix(b, "]"); !ok {
+				return e, fmt.Errorf("address %q: %w", s, errNotThisShape)
+			}
+			e.bracketed = true
+		}
+		e.host = h
+		if a, err := netip.ParseAddr(h); err == nil && a.Zone() == "" && (!e.bracketed || a.Is6()) {
+			return e, nil
+		}
+		if e.bracketed || !dnsName(h) {
+			return e, fmt.Errorf("address %q: not a host: %w", s, errNotThisShape)
+		}
+		return e, nil
+	}
 	rest := s
-	if i := strings.Index(s, "://"); i >= 0 {
+	if i := strings.Index(s, "://"); i >= 0 && shape == shapeAddr {
 		e.scheme, rest = s[:i+3], s[i+3:]
 		if !uriSchemeRe.MatchString(s[:i]) {
-			return e, fmt.Errorf("address %q: not a URL scheme", s)
+			return e, fmt.Errorf("address %q: not a URL scheme: %w", s, errNotThisShape)
 		}
 	}
 	auth := rest
-	if j := strings.IndexByte(rest, '/'); j >= 0 {
+	if j := strings.IndexByte(rest, '/'); j >= 0 && shape == shapeAddr {
 		auth, e.path = rest[:j], rest[j:]
 	}
-	if strings.ContainsAny(auth, "@?#") {
-		return e, fmt.Errorf("address %q: not host:port", s)
-	}
-	if strings.ContainsAny(e.path, "?#") || strings.ContainsFunc(s, unicode.IsSpace) {
-		// One endpoint and its path: no query, fragment or second address.
-		return e, fmt.Errorf("address %q: more than [scheme://]host:port[/path]", s)
+	if strings.ContainsAny(auth, "@?#/") || strings.ContainsAny(e.path, "?#") {
+		// One endpoint and its path: no userinfo, query, fragment or
+		// second address.
+		return e, fmt.Errorf("address %q: more than [scheme://]host:port[/path]: %w", s, errNotThisShape)
 	}
 	var err error
 	if e.host, e.port, err = net.SplitHostPort(auth); err != nil {
-		return e, fmt.Errorf("address %q: %w", s, err)
+		return e, fmt.Errorf("address %q: %v: %w", s, err, errNotThisShape)
 	}
-	if n, err := strconv.Atoi(e.port); err != nil || n < 1 || n > 65535 || strconv.Itoa(n) != e.port {
-		return e, fmt.Errorf("address %q: port %q", s, e.port)
+	if shape == shapeHostTag {
+		if n, err := strconv.ParseUint(e.port, 10, 64); err != nil || strconv.FormatUint(n, 10) != e.port {
+			return e, fmt.Errorf("address %q: tag %q is not a number: %w", s, e.port, errNotThisShape)
+		}
+	} else if n, err := strconv.Atoi(e.port); err != nil || n < 1 || n > 65535 || strconv.Itoa(n) != e.port {
+		return e, fmt.Errorf("address %q: port %q: %w", s, e.port, errNotThisShape)
+	}
+	if a, err := netip.ParseAddr(e.host); err == nil {
+		if a.Zone() != "" {
+			return e, fmt.Errorf("address %q: %w", s, errEndpointHost)
+		}
+	} else if !dnsName(e.host) {
+		return e, fmt.Errorf("address %q: host %q: %w", s, e.host, errEndpointHost)
 	}
 	return e, nil
 }
 
-func (e endpoint) String() string { return e.scheme + net.JoinHostPort(e.host, e.port) + e.path }
+// String reassembles e in its shape; an IPv6 host is bracketed where a
+// port or tag follows it, or where it was.
+func (e endpoint) String() string {
+	if e.shape == shapeBareHost {
+		if e.bracketed && strings.Contains(e.host, ":") {
+			return "[" + e.host + "]"
+		}
+		return e.host
+	}
+	return e.scheme + net.JoinHostPort(e.host, e.port) + e.path
+}
+
+// moveEndpoint parses s in shape and moves its host (moveHost, foreign).
+func moveEndpoint(s string, shape endpointShape, from, to podIdentity, foreign foreignHost) (endpoint, error) {
+	e, err := parseEndpoint(s, shape)
+	if err != nil {
+		return e, err
+	}
+	if e.host, err = moveHost(e.host, from, to, foreign); err != nil {
+		return e, fmt.Errorf("address %q: %w", s, err)
+	}
+	return e, nil
+}
 
 // foreignHost is what moveHost does with a host of no member of the group.
 type foreignHost int
@@ -765,23 +828,25 @@ func groupOwnsHost(from podIdentity, host string) bool {
 // namespace after (in its path, or a shape that is neither) refuses, as
 // checkSourceService does.
 func moveService(a string, from, to podIdentity) (string, error) {
-	moved := a
-	if e, err := parseEndpoint(a); err == nil {
-		if e.host, err = moveHost(e.host, from, to, serviceForeign); err != nil {
+	for _, shape := range []endpointShape{shapeAddr, shapeBareHost} {
+		e, err := moveEndpoint(a, shape, from, to, serviceForeign)
+		if err == nil {
+			if _, ok := sourceServiceAt(e.path, from.Namespace); ok && !strings.EqualFold(from.Namespace, to.Namespace) {
+				return "", fmt.Errorf("%w: %q names more than one service in the captured pod's namespace %q", errRegistrationSourceNamespace, a, from.Namespace)
+			}
+			return e.String(), nil
+		}
+		if !errors.Is(err, errNotThisShape) {
+			// A host that is not one (errEndpointHost), or a member's
+			// that does not move: refused.
 			return "", err
 		}
-		moved = e.String()
-		if _, ok := sourceServiceAt(e.path, from.Namespace); ok && !strings.EqualFold(from.Namespace, to.Namespace) {
-			return "", fmt.Errorf("%w: %q names more than one service in the captured pod's namespace %q", errRegistrationSourceNamespace, a, from.Namespace)
-		}
-	} else if _, err := netip.ParseAddr(a); err == nil || dnsName(a) {
-		if moved, err = moveHost(a, from, to, serviceForeign); err != nil {
-			return "", err
-		}
-	} else if err := checkSourceService(a, "a service address", from, to); err != nil {
+	}
+	// No endpoint at all: copied, unless it names a source service.
+	if err := checkSourceService(a, "a service address", from, to); err != nil {
 		return "", err
 	}
-	return moved, nil
+	return a, nil
 }
 
 // moveAddr returns s, an addr leaf (parseEndpoint), with its host, one of
@@ -789,12 +854,9 @@ func moveService(a string, from, to podIdentity) (string, error) {
 // refuseForeign). The path is the server's and is kept. Any other shape,
 // or a host of no member, fails.
 func moveAddr(s string, from, to podIdentity) (string, error) {
-	e, err := parseEndpoint(s)
+	e, err := moveEndpoint(s, shapeAddr, from, to, refuseForeign)
 	if err != nil {
 		return "", err
-	}
-	if e.host, err = moveHost(e.host, from, to, refuseForeign); err != nil {
-		return "", fmt.Errorf("address %q: %w", s, err)
 	}
 	return e.String(), nil
 }

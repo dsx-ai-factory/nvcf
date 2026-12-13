@@ -495,7 +495,11 @@ is a group record: a ConfigMap naming every member's checkpoint
      controller copied its labels) gets no restore and pays a full cold
      start (model load and warm-up) rather than the restore's.
    Every kind with a host part (`addr`, `host`, `embedded_addr`,
-   `host_tag`, `service`) parses the value once into its parts and moves
+   `host_tag`, `service`) parses the value once into its parts, by its
+   shape (`parseEndpoint`: `[scheme://]host:port[/path]`, `host:tag` or
+   the host alone), and takes a host only when it is an IP address
+   without a zone or a DNS name: a value of one of those shapes with any
+   other host refuses, whatever its kind. It moves
    the host as captured, by the group's map first (`moveHost`); the
    namespace label is renamed only for a host of no member, so a rename
    never hides a member's name from its move.

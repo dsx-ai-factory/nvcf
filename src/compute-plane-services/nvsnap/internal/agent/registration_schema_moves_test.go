@@ -672,3 +672,95 @@ func TestWriteRegistrations_AMemberWithoutARegistrationMoves(t *testing.T) {
 		t.Error("a group of two restored onto one rank")
 	}
 }
+
+// Every kind with a host part goes through one parse (parseEndpoint),
+// which takes a host only when it is an IP address or a DNS name: a
+// value of an endpoint's shape whose host is anything else refuses,
+// whatever its kind, rather than be copied with a member's name inside
+// it. A bare bracketed IPv6 host and a host_tag's are parsed and moved
+// as any other (#4187 review, P3).
+func TestRegistrationSchema_OneParseValidatesTheHost(t *testing.T) {
+	from := podIdentity{IPs: []string{"10.0.0.1", "fd00::1"}, Hostname: "w-old", Subdomain: "hl", Namespace: "a"}
+	set := map[string]func(m map[string]any, v string){
+		"service": func(m map[string]any, v string) {
+			runtimeData(m)["sglang_hicache_mooncake"] = map[string]any{"kv_events_endpoint": v}
+		},
+		"host": func(m map[string]any, v string) {
+			runtimeConfig(m)["disaggregated_endpoint"] = map[string]any{"bootstrap_host": v}
+		},
+		"host_tag": func(m map[string]any, v string) { runtimeData(m)["dynamo.sglang.gateway_engine"] = v },
+		"addr": func(m map[string]any, v string) {
+			runtimeData(m)["router_hint_source_control_endpoints"] = map[string]any{"0": v}
+		},
+		"embedded": func(m map[string]any, v string) { runtimeData(m)["sglang_worker_group_id"] = "dist_init:" + v },
+	}
+	get := map[string]func(m map[string]any) any{
+		"service": func(m map[string]any) any {
+			return runtimeData(m)["sglang_hicache_mooncake"].(map[string]any)["kv_events_endpoint"]
+		},
+		"host": func(m map[string]any) any {
+			return runtimeConfig(m)["disaggregated_endpoint"].(map[string]any)["bootstrap_host"]
+		},
+		"host_tag": func(m map[string]any) any { return runtimeData(m)["dynamo.sglang.gateway_engine"] },
+		"addr": func(m map[string]any) any {
+			return runtimeData(m)["router_hint_source_control_endpoints"].(map[string]any)["0"]
+		},
+		"embedded": func(m map[string]any) any {
+			return strings.TrimPrefix(runtimeData(m)["sglang_worker_group_id"].(string), "dist_init:")
+		},
+	}
+	for _, ns := range []string{"a", "b"} {
+		to := podIdentity{IPs: []string{"10.0.0.9", "fd00::9"}, Hostname: "w-new", Subdomain: "hl", Namespace: ns}
+		for _, c := range []struct{ kind, v, want string }{
+			// Moved: hosts of the pod, in every shape.
+			{"service", "[fd00::1]", "[fd00::9]"},
+			{"service", "fd00::1", "fd00::9"},
+			{"service", "tcp://[fd00::1]:5555", "tcp://[fd00::9]:5555"},
+			{"host", "[fd00::1]", "[fd00::9]"},
+			{"host", "w-old.hl.a.svc", "w-new.hl." + ns + ".svc"},
+			{"host", "10.0.0.1:8998", "10.0.0.9:8998"},
+			{"host_tag", "w-old:42", "w-new:42"},
+			{"host_tag", "[fd00::1]:42", "[fd00::9]:42"},
+			{"host_tag", "w-old.hl.a.svc:4194304", "w-new.hl." + ns + ".svc:4194304"},
+			{"addr", "tcp://w-old.hl.a.svc:5557", "tcp://w-new.hl." + ns + ".svc:5557"},
+			{"embedded", "tcp://10.0.0.1:5000", "tcp://10.0.0.9:5000"},
+			// Refused: a host that is not an address or a DNS name.
+			{"service", "tcp://eth0;w-old.hl.a.svc:5556", ""},
+			{"service", "tcp://*:5555", ""},
+			{"service", "tcp://[fe80::1%eth0]:5555", ""},
+			{"service", "tcp://w_old.hl.a.svc:5556", ""},
+			{"addr", "tcp://eth0;w-old.hl.a.svc:5556", ""},
+			{"embedded", "tcp://eth0;10.0.0.1:5000", ""},
+			{"host", "eth0;w-old", ""},
+			{"host", "[10.0.0.1]", ""},
+			{"host_tag", "eth0;w-old:42", ""},
+			{"host_tag", "fd00::1:42", ""},
+			{"host_tag", "w-old:042", ""},
+			{"host_tag", "w-old", ""},
+		} {
+			spec := workerSpec("10.0.0.1")
+			set[c.kind](spec, c.v)
+			raw, _ := json.Marshal(spec)
+			out, err := moveRegistration(raw, from, to)
+			switch {
+			case c.want == "" && err == nil:
+				t.Errorf("%s %q into %s: moved to %v, want refused", c.kind, c.v, ns, get[c.kind](out))
+			case c.want != "" && err != nil:
+				t.Errorf("%s %q into %s: %v, want %s", c.kind, c.v, ns, err, c.want)
+			case c.want != "" && get[c.kind](out) != c.want:
+				t.Errorf("%s %q into %s: %v, want %s", c.kind, c.v, ns, get[c.kind](out), c.want)
+			}
+		}
+	}
+	// A service value of no endpoint shape is copied as before, unless it
+	// names a source-namespace service across namespaces.
+	for ns, wantErr := range map[string]bool{"a": false, "b": true} {
+		to := podIdentity{IPs: []string{"10.0.0.9"}, Hostname: "w-new", Subdomain: "hl", Namespace: ns}
+		spec := workerSpec("10.0.0.1")
+		set["service"](spec, "ipc:///tmp/w-old.hl.a.svc")
+		raw, _ := json.Marshal(spec)
+		if _, err := moveRegistration(raw, from, to); (err != nil) != wantErr {
+			t.Errorf("an ipc path into %s: %v", ns, err)
+		}
+	}
+}
