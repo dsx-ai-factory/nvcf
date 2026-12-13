@@ -15,6 +15,9 @@ package agent
 //     [scheme://]host:port[/path]; the host must be one of the captured
 //     pod's own addresses or names (podIdentity), and is rewritten to the
 //     restored pod's. Anything else refuses the restore.
+//   - host: an addr that may also be a bare host, an address or a DNS
+//     name with no port (the bootstrap host a decode worker reaches an
+//     SGLang prefill worker at); the same host rule.
 //   - dynns: the Dynamo namespace. Copied unchanged; a value that holds the
 //     captured pod's Kubernetes namespace refuses a restore into another
 //     namespace: the restored process answers under it there. Capture
@@ -41,11 +44,15 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
+	corev1 "k8s.io/api/core/v1"
 )
 
 // leafKind is what a registration leaf holds (registrationSchema).
@@ -55,6 +62,9 @@ const (
 	leafData leafKind = iota
 	leafAddr
 	leafDynns
+	// leafHost is an addr whose value may be the host alone, without a
+	// port (an SGLang prefill worker's bootstrap host).
+	leafHost
 )
 
 // errRegistrationSchemaUnknown refuses a restore whose registration has a
@@ -148,9 +158,15 @@ var registrationSchema = func() map[string]leafKind {
 		"runtime_config/runtime_data/token_budget/reject_total_overflow",
 		"runtime_config/runtime_data/tool_call_structural_tag_excludes_reasoning",
 		"runtime_config/runtime_data/vllm_enable_tower_connector_lora", "runtime_config/runtime_data/vllm_inference_v1_generate",
+		"runtime_config/disaggregated_endpoint/bootstrap_port",
 	} {
 		s[card+k] = leafData
 	}
+	// A prefill worker's DisaggregatedEndpoint (dynamo
+	// lib/llm/src/local_model/runtime_config.rs:237, published by
+	// lib/backend-common/src/worker.rs:2185): where a decode worker
+	// bootstraps the KV transfer from.
+	s[card+"runtime_config/disaggregated_endpoint/bootstrap_host"] = leafHost
 	// The card's CheckedFiles (model_card.rs): model_info (382),
 	// tokenizer (408-409), prompt_formatter and chat_template_file
 	// (451-460, 999-1003), gen_config (507), extra_files (1118).
@@ -260,6 +276,24 @@ func moveLeaves(v any, path []string, from, to podIdentity) (any, error) {
 			return nil, fmt.Errorf("%s: %w", at, err)
 		}
 		return moved, nil
+	case leafHost:
+		h, isString := v.(string)
+		if !isString {
+			return nil, fmt.Errorf("%s: a host that is not a string", at)
+		}
+		if _, err := netip.ParseAddr(h); err != nil && !dnsName(h) {
+			// Not a bare host: host:port[/path], as an addr.
+			moved, err := moveAddr(h, from, to)
+			if err != nil {
+				return nil, fmt.Errorf("%s: %w", at, err)
+			}
+			return moved, nil
+		}
+		moved, err := moveOwnHost(h, from, to)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", at, err)
+		}
+		return moved, nil
 	case leafDynns:
 		if s, isString := v.(string); isString {
 			if err := checkDynns(s, at, from, to); err != nil {
@@ -294,9 +328,9 @@ func checkDynns(s, at string, from, to podIdentity) error {
 // moveAddr returns s, an addr leaf, with its host, one of from's own
 // addresses or names, as to's. s is parsed strictly:
 // [scheme://]host:port[/path], the host an address (an IPv6 one in
-// brackets) or a DNS name, the port a number, and no userinfo, query or
-// fragment before the path. The path is the server's and is kept. Any
-// other shape, or a host that is not from's, fails.
+// brackets) or a DNS name, the port a number; no userinfo, query,
+// fragment or white space anywhere. The path is the server's and is
+// kept. Any other shape, or a host that is not from's, fails.
 func moveAddr(s string, from, to podIdentity) (string, error) {
 	scheme, rest := "", s
 	if i := strings.Index(s, "://"); i >= 0 {
@@ -309,8 +343,12 @@ func moveAddr(s string, from, to podIdentity) (string, error) {
 	if j := strings.IndexByte(rest, '/'); j >= 0 {
 		auth, path = rest[:j], rest[j:]
 	}
-	if strings.ContainsAny(auth, "@?# \t") {
+	if strings.ContainsAny(auth, "@?#") {
 		return "", fmt.Errorf("address %q: not host:port", s)
+	}
+	if strings.ContainsAny(path, "?#") || strings.ContainsFunc(s, unicode.IsSpace) {
+		// One endpoint and its path: no query, fragment or second address.
+		return "", fmt.Errorf("address %q: more than [scheme://]host:port[/path]", s)
 	}
 	host, port, err := net.SplitHostPort(auth)
 	if err != nil {
@@ -404,3 +442,172 @@ func unknownLeaf(spec json.RawMessage) string {
 	}
 	return walk(v, nil)
 }
+
+// podIdentity is what names a pod in a registration: its addresses, and
+// the names Kubernetes gives it (as kubelet writes them into its
+// /etc/hosts: <hostname>, and <hostname>.<subdomain>.<namespace>.svc.<domain>
+// under a headless service; and its pod DNS name,
+// <address with dashes>.<namespace>.pod.<domain>), with the node it runs
+// on. The names follow the pod across a restore, as its addresses do.
+type podIdentity struct {
+	IPs                                  []string
+	Hostname, Subdomain, Namespace, Node string
+}
+
+// podIdentityOf is pod's podIdentity.
+func podIdentityOf(pod *corev1.Pod) podIdentity {
+	h := pod.Spec.Hostname
+	if h == "" {
+		h = pod.Name
+	}
+	return podIdentity{IPs: podIPsOf(pod), Hostname: h, Subdomain: pod.Spec.Subdomain, Namespace: pod.Namespace, Node: pod.Spec.NodeName}
+}
+
+// ownName reports whether name is one of the pod's own names: its
+// hostname; <hostname>.<subdomain>, with its namespace and anything after
+// .svc; or its pod DNS name in its namespace. DNS names compare without
+// case. None without a hostname.
+func (id podIdentity) ownName(name string) bool {
+	_, ok := id.nameKind(name)
+	return ok
+}
+
+// nameKind is ownName, with the kind of name it is: 'h' a hostname name,
+// 'p' a pod DNS name.
+func (id podIdentity) nameKind(name string) (byte, bool) {
+	if id.Hostname == "" {
+		return 0, false
+	}
+	l := strings.Split(strings.TrimSuffix(name, "."), ".")
+	// The hostname whole: a pod name used as its hostname may hold dots.
+	hl := strings.Split(id.Hostname, ".")
+	if len(l) >= len(hl) && slices.EqualFunc(l[:len(hl)], hl, strings.EqualFold) {
+		r := l[len(hl):]
+		switch {
+		case len(r) == 0:
+			return 'h', true
+		case id.Subdomain == "" || !strings.EqualFold(r[0], id.Subdomain):
+			return 0, false
+		case len(r) == 1:
+			return 'h', true
+		case !strings.EqualFold(r[1], id.Namespace):
+			return 0, false
+		case len(r) == 2 || strings.EqualFold(r[2], "svc"):
+			return 'h', true
+		}
+		return 0, false
+	}
+	if a, pod := podDNSAddr(name); pod && strings.EqualFold(l[1], id.Namespace) && slices.Contains(parseAddrs(id.IPs), a) {
+		return 'p', true
+	}
+	return 0, false
+}
+
+// moveName returns n, one of from's own names (ownName), as to's matching
+// name: the hostname, its subdomain and namespace, or the pod DNS name's
+// address and namespace. ok is false when n is none of from's names, or
+// to has no match for it (no subdomain, no address of the family).
+func moveName(n string, from, to podIdentity) (string, bool) {
+	if from.Hostname == "" || to.Hostname == "" {
+		return "", false
+	}
+	kind, ok := from.nameKind(n)
+	if !ok {
+		return "", false
+	}
+	l := strings.Split(n, ".")
+	switch kind {
+	case 'h':
+		r := l[len(strings.Split(from.Hostname, ".")):]
+		if len(r) > 0 && r[0] != "" {
+			if to.Subdomain == "" {
+				return "", false
+			}
+			r[0] = to.Subdomain
+		}
+		if len(r) > 1 && r[1] != "" {
+			r[1] = to.Namespace
+		}
+		l = append([]string{to.Hostname}, r...)
+	case 'p':
+		a, _ := podDNSAddr(n)
+		dst, ok := sameFamily(to, a)
+		if !ok {
+			return "", false
+		}
+		l[0], l[1] = dashedAddr(dst), to.Namespace
+	}
+	return strings.Join(l, "."), true
+}
+
+// podDNSAddr is the address a pod's DNS name spells
+// (<address with dashes>.<namespace>.pod[.<domain>]: 10-0-0-5 for
+// 10.0.0.5, fd00--5 for fd00::5), which resolves to that pod. pod is
+// false for any other name.
+func podDNSAddr(host string) (a netip.Addr, pod bool) {
+	labels := strings.Split(strings.TrimSuffix(host, "."), ".")
+	if len(labels) < 3 || !strings.EqualFold(labels[2], "pod") || !strings.Contains(labels[0], "-") {
+		return netip.Addr{}, false
+	}
+	if a, err := netip.ParseAddr(strings.ReplaceAll(labels[0], "-", ".")); err == nil && a.Is4() {
+		return a, true
+	}
+	if a, err := netip.ParseAddr(strings.ReplaceAll(labels[0], "-", ":")); err == nil && a.Is6() && a.Zone() == "" {
+		return a.Unmap(), true
+	}
+	return netip.Addr{}, false
+}
+
+// sameFamily is id's first address of a's family.
+func sameFamily(id podIdentity, a netip.Addr) (netip.Addr, bool) {
+	for _, x := range parseAddrs(id.IPs) {
+		if x.Is4() == a.Is4() {
+			return x, true
+		}
+	}
+	return netip.Addr{}, false
+}
+
+// dashedAddr is a as a pod DNS name's first label spells it.
+func dashedAddr(a netip.Addr) string {
+	return strings.NewReplacer(".", "-", ":", "-").Replace(a.String())
+}
+
+// parseAddrs returns the addresses of ips that parse, unmapped (an
+// IPv4-mapped IPv6 address as its IPv4 address).
+func parseAddrs(ips []string) []netip.Addr {
+	var out []netip.Addr
+	for _, s := range ips {
+		if a, err := netip.ParseAddr(s); err == nil {
+			out = append(out, a.Unmap())
+		}
+	}
+	return out
+}
+
+// dnsName reports whether s is a DNS name as a resolver takes it: labels
+// of 1 to 63 letters, digits and hyphens, of either case, neither starting
+// nor ending with a hyphen, a label may start with a digit (RFC 1123), and
+// a single trailing dot. It does not tell a name from an address:
+// callers try the address first.
+func dnsName(s string) bool {
+	s = strings.TrimSuffix(s, ".")
+	if s == "" || len(s) > 253 {
+		return false
+	}
+	for _, l := range strings.Split(s, ".") {
+		if len(l) == 0 || len(l) > 63 || l[0] == '-' || l[len(l)-1] == '-' {
+			return false
+		}
+		for i := 0; i < len(l); i++ {
+			c := l[i]
+			if c != '-' && !(c >= '0' && c <= '9') && !(c >= 'a' && c <= 'z') && !(c >= 'A' && c <= 'Z') {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// uriSchemeRe matches a URI scheme (RFC 3986).
+var uriSchemeRe = regexp.MustCompile(`^[A-Za-z][-+.A-Za-z0-9]*$`)

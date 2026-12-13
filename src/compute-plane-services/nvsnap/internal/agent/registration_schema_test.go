@@ -29,6 +29,23 @@ import (
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 )
 
+// corpusRecord is one registration of the corpus
+// (testdata/kube_discovery_corpus.json): DynamoWorkerMetadata specs and
+// etcd instances from Dynamo deployments and test beds, anonymized
+// (names, namespaces and model names replaced, node addresses in
+// 192.0.2.0/24, pod addresses in 10.0.0.0/8), with the pod identity each
+// was captured under.
+type corpusRecord struct {
+	Src string `json:"src"`
+	ID  struct {
+		IPs                                  []string
+		Hostname, Subdomain, Namespace, Node string
+	} `json:"id"`
+	Spec json.RawMessage `json:"spec"`
+}
+
+const corpusFile = "testdata/kube_discovery_corpus.json"
+
 // schemaCorpus reads the corpus records.
 func schemaCorpus(t *testing.T) []corpusRecord {
 	t.Helper()
@@ -149,7 +166,7 @@ func TestRegistrationSchema_CorpusRestoresEverywhere(t *testing.T) {
 	for _, cross := range []bool{false, true} {
 		for _, c := range schemaCorpus(t) {
 			old, nw := corpusIdentity(c), restoredIdentity(c, cross)
-			out, err := movePod(c.Spec, old, nw)
+			out, err := moveRegistration(c.Spec, old, nw)
 			named := slices.ContainsFunc(dynnsValues(t, c.Spec), func(v string) bool { return webhook.NamesNamespace(v, old.Namespace) })
 			if cross && named {
 				if err == nil || !strings.Contains(err.Error(), "names the captured pod's namespace") {
@@ -313,7 +330,7 @@ func TestRegistrationSchema_AnAddrNamingAnotherHostRefuses(t *testing.T) {
 				t.Fatalf("%s has no %s leaf", rec.Src, kind)
 			}
 			for _, cross := range []bool{false, true} {
-				if _, err := movePod(spec, corpusIdentity(rec), restoredIdentity(rec, cross)); err == nil {
+				if _, err := moveRegistration(spec, corpusIdentity(rec), restoredIdentity(rec, cross)); err == nil {
 					t.Errorf("%s = %q, cross-namespace=%v: restored; want refused", kind, v, cross)
 				}
 			}
@@ -355,7 +372,7 @@ func TestRegistrationSchema_AnUnknownLeafRefusesWithItsCode(t *testing.T) {
 		}
 		spec, _ := json.Marshal(m)
 		for _, cross := range []bool{false, true} {
-			_, err := movePod(spec, corpusIdentity(c), restoredIdentity(c, cross))
+			_, err := moveRegistration(spec, corpusIdentity(c), restoredIdentity(c, cross))
 			if err == nil || !strings.Contains(err.Error(), "REGISTRATION_SCHEMA_UNKNOWN") || !strings.Contains(err.Error(), "nvsnap_probe_field") {
 				t.Errorf("%s, cross-namespace=%v: err %v; want REGISTRATION_SCHEMA_UNKNOWN naming the leaf", c.Src, cross, err)
 			}
@@ -379,10 +396,10 @@ func TestRegistrationSchema_ADynamoNamespaceNamingTheSourceNamespaceRefuses(t *t
 			e.(map[string]any)["namespace"] = dynns
 		}
 		raw, _ := json.Marshal(spec)
-		if _, err := movePod(raw, old, nw); err == nil {
+		if _, err := moveRegistration(raw, old, nw); err == nil {
 			t.Errorf("Dynamo namespace %q restored into %s; want refused", dynns, nw.Namespace)
 		}
-		out, err := movePod(raw, old, same)
+		out, err := moveRegistration(raw, old, same)
 		if err != nil {
 			t.Errorf("Dynamo namespace %q refused in its own namespace: %v", dynns, err)
 			continue
@@ -401,12 +418,12 @@ func TestRegistrationSchema_ADynamoNamespaceNamingTheSourceNamespaceRefuses(t *t
 		eps["fn-a/backend/generate/1c4c"] = e
 	}
 	raw, _ := json.Marshal(spec)
-	if _, err := movePod(raw, old, nw); err == nil {
+	if _, err := moveRegistration(raw, old, nw); err == nil {
 		t.Errorf("a key naming %s restored into %s; want refused", old.Namespace, nw.Namespace)
 	}
 	// One that does not name it is copied unchanged.
 	raw, _ = json.Marshal(workerSpec("10.0.0.5"))
-	out, err := movePod(raw, old, nw)
+	out, err := moveRegistration(raw, old, nw)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -434,7 +451,7 @@ func TestRegistrationSchema_OwnNamesMove(t *testing.T) {
 			e.(map[string]any)["transport"] = map[string]any{"tcp": tc.in}
 		}
 		raw, _ := json.Marshal(spec)
-		out, err := movePod(raw, old, nw)
+		out, err := moveRegistration(raw, old, nw)
 		if err != nil {
 			t.Errorf("%q: %v", tc.in, err)
 			continue

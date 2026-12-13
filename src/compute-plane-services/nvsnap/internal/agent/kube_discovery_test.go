@@ -77,99 +77,65 @@ func workerCR(ns, name, ownerName, ownerUID string, controller bool, spec map[st
 	return u
 }
 
+// noServices is a Kubernetes client with no objects.
+func noServices() *k8sfake.Clientset { return k8sfake.NewSimpleClientset() }
+
 func fakeDyn(objs ...runtime.Object) *dynamicfake.FakeDynamicClient {
 	return dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(),
 		map[schema.GroupVersionResource]string{dynamoWorkerMetadata: "DynamoWorkerMetadataList"}, objs...)
 }
 
-// moveIn moves old to new in the string s, as movePodAddresses moves a
-// registration's strings.
-func moveIn(t *testing.T, s string, old, new []string) string {
-	t.Helper()
-	raw, _ := json.Marshal(map[string]any{"transport": map[string]any{"k": s}})
-	v, err := movePodAddresses(raw, old, new)
-	if err != nil {
-		t.Fatalf("movePodAddresses(%q): %v", s, err)
-	}
-	return v["transport"].(map[string]any)["k"].(string)
+// movePodAddresses moves spec by registrationSchema from a pod with
+// addresses old to one with addresses new, in one namespace.
+func movePodAddresses(spec json.RawMessage, old, new []string) (map[string]any, error) {
+	return moveRegistration(spec, podIdentity{IPs: old, Namespace: "a"}, podIdentity{IPs: new, Namespace: "a"})
 }
 
+// withTransport is workerSpec(ip) with its endpoint's transport s.
+func withTransport(ip, s string) json.RawMessage {
+	spec := workerSpec(ip)
+	spec["data"].(map[string]any)["endpoints"].(map[string]any)["qwen/backend/generate/1c4c"].(map[string]any)["transport"] = map[string]any{"tcp": s}
+	raw, _ := json.Marshal(spec)
+	return raw
+}
+
+// transportOf is the endpoint's transport of a moved workerSpec.
+func transportOf(v map[string]any) string {
+	return v["data"].(map[string]any)["endpoints"].(map[string]any)["qwen/backend/generate/1c4c"].(map[string]any)["transport"].(map[string]any)["tcp"].(string)
+}
+
+// An addr leaf's host moves when it is the captured pod's address, in
+// any of its forms; the path after it is the server's and is kept.
+// Anything else in an addr leaf refuses the restore: another address, a
+// host that only contains the pod's address, a query, a second endpoint
+// in the same string.
 func TestMovePodAddressesWholeAddressOnly(t *testing.T) {
+	old, nw := []string{"10.0.0.1", "fd00::5"}, []string{"10.9.9.9", "fd00:1::7"}
 	for _, tc := range []struct{ in, want string }{
 		{"10.0.0.1:80/x", "10.9.9.9:80/x"},
 		{"tcp://10.0.0.1:5", "tcp://10.9.9.9:5"},
-		{"10.0.0.12:80", "10.0.0.12:80"},               // a longer address
-		{"110.0.0.1:80", "110.0.0.1:80"},               // a longer address
-		{"10.0.0.1.5", "10.0.0.1.5"},                   // not an address
-		{"a10.0.0.1", "a10.0.0.1"},                     // not a host
-		{"10.0.0.1:80/v1/qwen", "10.9.9.9:80/v1/qwen"}, // the host; the path is the server's
+		{"10.0.0.1:80/v1/qwen", "10.9.9.9:80/v1/qwen"},
 		{"http://10.0.0.1:9/v1/qwen/t", "http://10.9.9.9:9/v1/qwen/t"},
+		{"10.0.0.1:80/10.0.0.1/x", "10.9.9.9:80/10.0.0.1/x"}, // a path is the server's
+		{"[fd00:0::5]:1/x", "[fd00:1::7]:1/x"},
+		{"[::ffff:10.0.0.1]:1/x", "[::ffff:10.9.9.9]:1/x"},
 	} {
-		// The other addresses are the destination's too: only what moves is
-		// at issue here, not what foreignAddress refuses.
-		if got := moveIn(t, tc.in, []string{"10.0.0.1"}, []string{"10.9.9.9", "10.0.0.12", "110.0.0.1"}); got != tc.want {
+		v, err := movePodAddresses(withTransport("10.0.0.1", tc.in), old, nw)
+		if err != nil {
+			t.Errorf("%q: %v", tc.in, err)
+			continue
+		}
+		if got := transportOf(v); got != tc.want {
 			t.Errorf("moved %q = %q, want %q", tc.in, got, tc.want)
 		}
 	}
-	if got := moveIn(t, "[fd00:0::5]:1/x", []string{"fd00::5"}, []string{"fd00:1::7"}); got != "[fd00:1::7]:1/x" {
-		t.Errorf("moved IPv6 = %q", got)
-	}
-	// After the host, a path or a query is not moved: the captured address
-	// there, or a second endpoint, is refused.
 	for _, s := range []string{
-		"http://10.0.0.1:9/t?h=10.0.0.1", "10.0.0.1:80/10.0.0.1/x", "http://10.0.0.1:9/v1/10.0.0.1/t",
-		"[fd00:0::5]:1/fd00::5", "10.0.0.1:44325/a,10.0.0.1:44326/b", "http://10.0.0.1:9/a http://10.0.0.1:10/b",
-		"10.0.0.1:44325/gen?reply=10.0.0.9:1",
+		"10.0.0.12:80", "110.0.0.1:80", "10.0.0.1.5:80", "a10.0.0.1:80", "10.0.0.1", "http://worker-old/tokenizer.json",
+		"http://10.0.0.1:9/t?h=10.0.0.1", "http://10.0.0.1:9/a http://10.0.0.1:10/b", "10.0.0.1:44325?reply=10.0.0.9:1",
+		"u@10.0.0.1:5", "fd00::5:44325/x", "10.0.0.1:080/x", "10.0.0.1:0/x", "[fe80::1%eth0]:1",
 	} {
-		raw, _ := json.Marshal(map[string]any{"transport": map[string]any{"k": s}})
-		if _, err := movePodAddresses(raw, []string{"10.0.0.1", "fd00::5"}, []string{"10.9.9.9", "fd00:1::7"}); err == nil {
-			t.Errorf("%q: restored with an address after the host", s)
-		}
-	}
-}
-
-// The host a peer connects to is found in a URL (its host only) or at the
-// head of a transport string: an address in any of its forms, a name, or
-// a host that cannot be told (an IPv6 address with its port and no
-// brackets). Other text names none.
-func TestEndpointHost(t *testing.T) {
-	for _, tc := range []struct {
-		in        string
-		transport bool
-		want      string
-	}{
-		{"tcp://10.0.0.1:5/1.2.3/4.5.6.7.8", false, "10.0.0.1"},
-		{"http://10.0.0.5:9/v1/10.0.0.6/x?h=10.0.0.7", false, "10.0.0.5"},
-		{"http://u@10.0.0.5/x", false, "10.0.0.5"},
-		{"[fd00:0::5]:44325/x", true, "fd00::5"},
-		{"tcp://[fd00::5]:1", false, "fd00::5"},
-		{"fd00::5:44325/x", true, "unclear"},
-		{"at 12:34:56", true, "unclear"}, // text before a port: a host it cannot tell, refused
-		{"at 12h34", true, "none"},
-		{"10.0.0.5:9090", true, "10.0.0.5"},
-		{"10.0.0.5:9090", false, "none"},
-		{"::ffff:10.0.0.5", true, "mapped 10.0.0.5"},
-		{"[::ffff:a00:5]:1", true, "mapped 10.0.0.5"},
-		{"worker-old:44325/x", true, "name"},
-		{"http://worker-old/tokenizer.json", false, "name"},
-		{"Zmq", true, "none"},
-		{"Worker [fd00::5]", false, "none"},
-	} {
-		h, ok := endpointHost(tc.in, tc.transport)
-		got := "none"
-		switch {
-		case !ok:
-		case h.kind == hostName:
-			got = "name"
-		case h.kind == hostUnclear:
-			got = "unclear"
-		case h.mapped:
-			got = "mapped " + h.addr.String()
-		default:
-			got = h.addr.String()
-		}
-		if got != tc.want {
-			t.Errorf("endpointHost(%q, %v) = %s, want %s", tc.in, tc.transport, got, tc.want)
+		if _, err := movePodAddresses(withTransport("10.0.0.1", s), old, nw); err == nil {
+			t.Errorf("%q: restored; want refused", s)
 		}
 	}
 }
@@ -196,22 +162,20 @@ func TestMovePodAddresses(t *testing.T) {
 	}
 }
 
-// An IPv6 address written with its low 32 bits as a dotted quad moves as
-// the IPv6 address it is: its embedded IPv4 text is not moved first as
-// the captured pod's IPv4 address, which would leave an address neither
-// pod has and refuse the registration.
+// An IPv6 address written with its low 32 bits as a dotted quad is the
+// IPv6 address it is: captured as the pod's own, and moved whole.
 func TestMovePodAddressesMixedNotationIPv6(t *testing.T) {
-	raw, _ := json.Marshal(map[string]any{"transport": map[string]any{"tcp": "[2001:db8::10.0.0.1]:8000/path"}})
-	if other := foreignAddress(raw, []string{"10.0.0.1", "2001:db8::a00:1"}); other != "" {
-		t.Fatalf("the capture would refuse the registration (%s)", other)
+	raw := withTransport("10.0.0.1", "[2001:db8::10.0.0.1]:8000/path")
+	own := podIdentity{IPs: []string{"10.0.0.1", "2001:db8::a00:1"}, Namespace: "a"}
+	if _, err := moveRegistration(raw, own, own); err != nil {
+		t.Fatalf("the capture would refuse the registration: %v", err)
 	}
 	got, err := movePodAddresses(raw, []string{"10.0.0.1", "2001:db8::a00:1"}, []string{"10.0.0.2", "fd00::2"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	b, _ := json.Marshal(got)
-	if want := `"tcp":"[fd00::2]:8000/path"`; !strings.Contains(string(b), want) {
-		t.Errorf("spec lacks %s: %s", want, b)
+	if got := transportOf(got); got != "[fd00::2]:8000/path" {
+		t.Errorf("moved to %q, want [fd00::2]:8000/path", got)
 	}
 }
 
@@ -254,13 +218,13 @@ func TestRegistrationsOfFailsClosed(t *testing.T) {
 		{"not registered", &Agent{kubeClient: noServices(), dynClient: fakeDyn()}, kubeRank("a", "w", "u1", "10.0.0.1", "kubernetes"), "has not registered"},
 		{"no address", &Agent{kubeClient: noServices(), dynClient: fakeDyn()}, kubeRank("a", "w", "u1", "", "kubernetes"), "no IPv4"},
 		{"another address", &Agent{kubeClient: noServices(), dynClient: fakeDyn(workerCR("a", "w", "w", "u1", true, workerSpec("10.0.0.7")))},
-			kubeRank("a", "w", "u1", "10.0.0.1", "kubernetes"), "serves at 10.0.0.7"},
+			kubeRank("a", "w", "u1", "10.0.0.1", "kubernetes"), "10.0.0.7 is not the captured pod's address"},
 		{"a URL at another address", &Agent{kubeClient: noServices(), dynClient: fakeDyn(workerCR("a", "w", "w", "u1", true, func() map[string]any {
 			s := workerSpec("10.0.0.1")
 			card := s["data"].(map[string]any)["model_cards"].(map[string]any)["qwen/backend/generate/1c4c"].(map[string]any)["card_json"].(map[string]any)
 			card["extra_files"] = []any{map[string]any{"path": "http://10.0.0.8:9090/x"}}
 			return s
-		}()))}, kubeRank("a", "w", "u1", "10.0.0.1", "kubernetes"), "serves at 10.0.0.8"},
+		}()))}, kubeRank("a", "w", "u1", "10.0.0.1", "kubernetes"), "10.0.0.8 is not the captured pod's address"},
 		{"misnamed", &Agent{kubeClient: noServices(), dynClient: fakeDyn(workerCR("a", "other", "w", "u1", true, workerSpec("10.0.0.1")))},
 			kubeRank("a", "w", "u1", "10.0.0.1", "kubernetes"), "not named after it"},
 	} {
@@ -444,17 +408,18 @@ func TestDeleteRegistrations(t *testing.T) {
 	}
 }
 
+// A transport naming a host that is not the pod's own refuses the
+// capture: no restore could move it.
 func TestForeignAddressNamedHost(t *testing.T) {
+	pod := kubeRank("a", "w-old", "u-old", "10.0.0.1", "kubernetes")
 	spec := workerSpec("10.0.0.1")
 	spec["data"].(map[string]any)["endpoints"].(map[string]any)["qwen/backend/generate/1c4c"].(map[string]any)["transport"] =
 		map[string]any{"tcp": "worker-0.svc.cluster.local:44325/1c4c/generate"}
-	raw, _ := json.Marshal(spec)
-	if got := foreignAddress(raw, []string{"10.0.0.1"}); got == "" {
-		t.Error("a transport naming a host passed: the restore cannot move it")
+	if _, err := registrationsIn(pod, []unstructured.Unstructured{*workerCR("a", "w-old", "w-old", "u-old", true, spec)}); err == nil {
+		t.Error("a transport naming another host was captured: the restore cannot move it")
 	}
-	raw, _ = json.Marshal(workerSpec("10.0.0.1"))
-	if got := foreignAddress(raw, []string{"10.0.0.1"}); got != "" {
-		t.Errorf("own address flagged: %s", got)
+	if _, err := registrationsIn(pod, []unstructured.Unstructured{*workerCR("a", "w-old", "w-old", "u-old", true, workerSpec("10.0.0.1"))}); err != nil {
+		t.Errorf("own address refused: %v", err)
 	}
 }
 
@@ -506,20 +471,6 @@ func TestDeleteRegistrationsPreconditionUID(t *testing.T) {
 	}
 	if got == nil || got.UID == nil || *got.UID != "obj-1" {
 		t.Errorf("delete preconditions %+v, want UID obj-1", got)
-	}
-}
-
-func TestForeignAddressURLHostWithoutPort(t *testing.T) {
-	spec := workerSpec("10.0.0.1")
-	spec["data"].(map[string]any)["model_card"] = map[string]any{"tokenizer": map[string]any{"hf_tokenizer_json": map[string]any{"path": "http://worker-old/tokenizer.json"}}}
-	raw, _ := json.Marshal(spec)
-	if got := foreignAddress(raw, []string{"10.0.0.1"}); got == "" {
-		t.Error("a URL naming another host without a port passed")
-	}
-	spec["data"].(map[string]any)["model_card"] = map[string]any{"tokenizer": map[string]any{"hf_tokenizer_json": map[string]any{"path": "http://10.0.0.1/tokenizer.json"}}}
-	raw, _ = json.Marshal(spec)
-	if got := foreignAddress(raw, []string{"10.0.0.1"}); got != "" {
-		t.Errorf("own address without a port flagged: %s", got)
 	}
 }
 
@@ -631,11 +582,12 @@ func dualStack(pod *corev1.Pod, v6 string) *corev1.Pod {
 	return pod
 }
 
-// workerSpecV6 is workerSpec that also serves at the IPv6 address v6.
+// workerSpecV6 is workerSpec whose event channel publishes at the IPv6
+// address v6.
 func workerSpecV6(ip, v6 string) map[string]any {
 	spec := workerSpec(ip)
-	for _, e := range spec["data"].(map[string]any)["endpoints"].(map[string]any) {
-		e.(map[string]any)["transport"].(map[string]any)["tcp6"] = "[" + v6 + "]:44325/1c4c47d2f1de51/generate"
+	for _, e := range spec["data"].(map[string]any)["event_channels"].(map[string]any) {
+		e.(map[string]any)["transport"].(map[string]any)["config"].(map[string]any)["endpoint"] = "tcp://[" + v6 + "]:34203"
 	}
 	return spec
 }
@@ -680,7 +632,7 @@ func TestWriteRegistrationsDeferredDualStackFollower(t *testing.T) {
 				t.Fatalf("write: %v; get: %v", err, gerr)
 			}
 			sb, _ := json.Marshal(got.Object["spec"])
-			if !strings.Contains(string(sb), "[fd00:1::5]:44325") {
+			if !strings.Contains(string(sb), "[fd00:1::5]:34203") {
 				t.Errorf("the advertised IPv6 address is not the destination pod's: %s", sb)
 			}
 			if strings.Contains(string(sb), "fd00:0::5") || strings.Contains(string(sb), "fd00::5]") || strings.Contains(string(sb), "10.0.0.5") {
@@ -756,19 +708,13 @@ func TestWriteRegistrationsDecidesFromTheDestination(t *testing.T) {
 	}
 }
 
-// A URL under a model name's key is a name: it never moves, and when it
-// holds the pod's address it is refused rather than left stale. A URL
-// naming another host by name (a model hub's) does not stop the restore.
-func TestMovePodAddressesURLShapedNamesRefuse(t *testing.T) {
+// A data leaf (a model's name) is the restored process's own: copied
+// unchanged, whatever it holds, while the addr leaves move.
+func TestMovePodAddressesURLShapedNamesAreData(t *testing.T) {
 	spec := workerSpec("10.0.0.5")
 	card := spec["data"].(map[string]any)["model_cards"].(map[string]any)["qwen/backend/generate/1c4c"].(map[string]any)["card_json"].(map[string]any)
-	card["display_name"] = "http://[fd00::5]/model"
-	raw, _ := json.Marshal(spec)
-	if _, err := movePodAddresses(raw, []string{"10.0.0.5", "fd00::5"}, []string{"10.0.1.5", "fd00::7"}); err == nil {
-		t.Error("restored with the captured address in a model name")
-	}
 	card["display_name"] = "http://worker-old/model"
-	raw, _ = json.Marshal(spec)
+	raw, _ := json.Marshal(spec)
 	got, err := movePodAddresses(raw, []string{"10.0.0.5"}, []string{"10.0.1.5"})
 	if err != nil {
 		t.Fatalf("a URL-shaped model name stopped the restore: %v", err)
@@ -782,21 +728,21 @@ func TestMovePodAddressesURLShapedNamesRefuse(t *testing.T) {
 	}
 }
 
-// Text that holds the captured address but is no host, such as a note
-// under a key that names no host, is not rewritten: which part is a host
-// is a guess.
-// The capture refuses it, and so does a restore of a record an earlier
-// build kept, rather than publish the captured address.
-func TestMovePodAddressesRefusesOtherText(t *testing.T) {
+// A field the schema does not list, such as a note holding the captured
+// address, refuses the restore (REGISTRATION_SCHEMA_UNKNOWN), and the
+// capture records the registration as not restorable.
+func TestMovePodAddressesRefusesAnUnknownField(t *testing.T) {
 	spec := workerSpec("10.0.0.5")
 	card := spec["data"].(map[string]any)["model_cards"].(map[string]any)["qwen/backend/generate/1c4c"].(map[string]any)["card_json"].(map[string]any)
 	card["note"] = "Worker [fd00::5] 10.0.0.5"
 	raw, _ := json.Marshal(spec)
-	if _, err := movePodAddresses(raw, []string{"10.0.0.5", "fd00::5"}, []string{"10.0.1.5", "fd00::7"}); err == nil {
-		t.Error("restored with the captured address in a note")
+	if _, err := movePodAddresses(raw, []string{"10.0.0.5", "fd00::5"}, []string{"10.0.1.5", "fd00::7"}); !errors.Is(err, errRegistrationSchemaUnknown) {
+		t.Errorf("err %v; want REGISTRATION_SCHEMA_UNKNOWN", err)
 	}
-	if other := foreignAddress(raw, []string{"10.0.0.5", "fd00::5"}); other == "" {
-		t.Error("captured with the pod's address in a note")
+	pod := kubeRank("a", "w-old", "u-old", "10.0.0.5", "kubernetes")
+	regs, err := registrationsIn(pod, []unstructured.Unstructured{*workerCR("a", "w-old", "w-old", "u-old", true, spec)})
+	if err != nil || !strings.Contains(regs.Unrestorable, "card_json/note") {
+		t.Errorf("capture: %v, unrestorable %q; want captured, not restorable, naming the field", err, regs.Unrestorable)
 	}
 }
 
@@ -904,7 +850,7 @@ func TestWriteRegistrationsMovesAnIPv4MappedAddress(t *testing.T) {
 	ctx := context.Background()
 	spec := workerSpec("10.0.0.5")
 	for _, e := range spec["data"].(map[string]any)["endpoints"].(map[string]any) {
-		e.(map[string]any)["transport"].(map[string]any)["tcp6"] = "[::ffff:a00:5]:44325/1c4c47d2f1de51/generate"
+		e.(map[string]any)["transport"].(map[string]any)["tcp"] = "[::ffff:a00:5]:44325/1c4c47d2f1de51/generate"
 	}
 	src := &Agent{kubeClient: noServices(), dynClient: fakeDyn(workerCR("a", "wkr-old", "wkr-old", "u-w", true, spec))}
 	record, err := src.recordRegistrations(ctx, []*corev1.Pod{kubeRank("a", "wkr-old", "u-w", "10.0.0.5", "kubernetes")})
