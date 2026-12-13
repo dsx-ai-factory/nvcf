@@ -53,6 +53,10 @@ SPDX-License-Identifier: Apache-2.0
  *   lease    (after "resume hold", from the process that will send "open")
  *            the same lease alone; "err no lease (why): launches let
  *            through" when none can be taken ("hold" too).
+ *   hold     (the tool's rounds while ranks catch up)  hold launches only,
+ *            with a lease on the sender: memory calls, NCCL's verbs and UCX
+ *            work a quiesce held run again (UCX's not after "release", nor
+ *            while a rebuild holds it until its remap).
  *   mx pause  (before quiesce)  ModelExpress stops serving its weights to
  *            peers and drops its NIXL/RDMA state, which CRIU cannot dump.
  *   mx resume (after open)  it registers them again and republishes.

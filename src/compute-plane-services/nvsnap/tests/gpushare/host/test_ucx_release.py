@@ -1439,6 +1439,38 @@ class UcxRelease(unittest.TestCase):
         self.assertEqual(self.ctl("poll").split()[:2], ["ok", "idle"])  # launches still held
         self.assertEqual(self.put_waits(), "0 live=1,1,2,1,2,0 uaf=0", "UCX work stays held after the refusal")
 
+    def test_a_hold_after_a_quiesce_lets_ucx_run(self):
+        # Review of #4188 (69e7b4d83): the tool's multi-node rounds send
+        # "hold" after a quiesce that passed while another node is busy.
+        # "hold" went back to holding launches only, but UCX work stayed
+        # held by the quiesce through every later round.
+        if FUTEX is None:
+            self.skipTest("no futex syscall number for " + os.uname().machine)
+        self.start()
+        self.assertEqual(self.do("i"), "0 live=1,1,1,1,1,0 uaf=0")
+        self.assertEqual(self.do("O"), "0 live=1,1,2,1,2,0 uaf=0")
+        self.assertEqual(self.ctl("hold"), "ok held")
+        self.assertEqual(self.do("Q"), "0 live=1,1,2,1,2,0 uaf=0")  # UCX runs under hold
+        self.assertEqual(self.ctl("quiesce"), "ok quiesced")        # round 1: this node ok
+        self.assertEqual(self.ctl("hold"), "ok held")               # round 2 (another node busy)
+        self.assertEqual(self.put_waits(), "0 live=1,1,2,1,2,0 uaf=0",
+                         "UCX work stays held under 'hold' after a quiesce passed")
+
+    def test_a_quiesce_refused_in_a_later_hold_round_lets_ucx_run(self):
+        if FUTEX is None:
+            self.skipTest("no futex syscall number for " + os.uname().machine)
+        self.start()
+        self.assertEqual(self.do("i"), "0 live=1,1,1,1,1,0 uaf=0")
+        self.assertEqual(self.do("O"), "0 live=1,1,2,1,2,0 uaf=0")
+        self.assertEqual(self.ctl("hold"), "ok held")
+        self.assertEqual(self.ctl("quiesce"), "ok quiesced")
+        self.assertEqual(self.ctl("hold"), "ok held")
+        self.assertEqual(self.do("|"), "0 live=1,1,2,1,2,0 uaf=0")  # an RDMA file outside UCX
+        rep = self.ctl("quiesce")
+        self.assertRegex(rep, r"^err 1 RDMA device file\(s\) open", rep)
+        self.assertEqual(self.put_waits(), "0 live=1,1,2,1,2,0 uaf=0",
+                         "UCX work stays held after a refused quiesce in a later hold round")
+
     def test_a_quiesce_refused_while_ucx_waits_for_its_remap_keeps_it_waiting(self):
         # The same refusal while a rebuild holds UCX work for the peers'
         # maps ("load", no "remap" yet) must not let UCX run before them.
@@ -1457,6 +1489,16 @@ class UcxRelease(unittest.TestCase):
         th, box = self._held_put
         th.join(30)
         self.assertTrue(box, "the held put never ran")
+
+    def test_revive_logs_nothing_under_the_record_lock(self):
+        # Review of #4188: nvsnap_ucx_revive wrote its "stays dead" lines
+        # with ux_mu held; a full stderr pipe then blocked every UCX call
+        # that takes the lock. They are counted and written after unlock.
+        with open(os.path.join(SRC, "nvsnap_ucx.c")) as f:
+            body = f.read().split("\nint nvsnap_ucx_revive(", 1)[1].split("\n}\n", 1)[0]
+        held = body.split("pthread_mutex_lock(&ux_mu);", 1)[1].rsplit("pthread_mutex_unlock(&ux_mu);", 1)[0]
+        self.assertNotIn("ux_ulog(", held)
+        self.assertIn("ux_ulog(", body.rsplit("pthread_mutex_unlock(&ux_mu);", 1)[1])
 
     def test_a_signal_while_ucx_is_held_is_sent_when_it_runs_again(self):
         # Review of #4188: ucp_worker_signal while UCX work is held answered

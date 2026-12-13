@@ -22,10 +22,9 @@ NVSNAP_UCX_HIDDEN unsigned nvsnap_ucx_generation(void);
 NVSNAP_UCX_HIDDEN int nvsnap_ucx_quiesce(char *reply, size_t n, int ms);
 /* Let held UCX work run when no release followed (or no rebind will). */
 NVSNAP_UCX_HIDDEN void nvsnap_ucx_open(void);
-/* quiesce's UCX step held UCX work (1), and its undo for a quiesce refused
- * after that step while launches stay held: UCX work runs again unless a
- * rebuild holds it until its remap. */
-NVSNAP_UCX_HIDDEN int nvsnap_ucx_quiesced(void);
+/* Launches held again ("hold", or a quiesce refused under it): UCX work a
+ * quiesce held runs again, unless "release" took UCX down or a rebuild
+ * holds it until its remap. */
 NVSNAP_UCX_HIDDEN void nvsnap_ucx_unquiesce(void);
 /* "release": destroy every UCX object. 0 with "ok ..." (or nothing to do,
  * reply untouched), -1 with "err ..." before anything was destroyed, or

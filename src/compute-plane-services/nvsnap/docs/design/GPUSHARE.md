@@ -356,8 +356,11 @@ Limits of the group checkpoint:
   retries about every 3 s until it is free (`lease_recover`). A `release`
   that refused before changing anything (busy state lock, not quiesced)
   keeps the lease too. A `quiesce` that refuses leaves launches as it
-  found them: held when `hold` held them. UCX work it held runs again,
-  unless a rebuild holds it until its `remap`. A `resume` or
+  found them: held when `hold` held them. `hold` holds launches only: UCX
+  work a quiesce held runs again at each `hold` (NIXL's transfers go on
+  through the tool's later rounds) and after a refused `quiesce`, unless
+  `release` took UCX down or a rebuild holds it until its `remap`. A
+  `resume` or
   `open` that fails keeps the lease, so the tool's exit still reopens the
   gates. After `release`, the gates stay closed until `resume`. The lease
   needs `pidfd_open` (Linux 5.3): where that fails, the process logs "no
@@ -492,7 +495,7 @@ library (`docker/agent/gpushare/nvsnap_ibv.c`), and:
   write would otherwise go out on a queue pair `release` destroys. Held, it
   goes out on the new queue pair after the restore. Whatever lets the
   process run again without a release (the gates opening, a `hold` to catch
-  up again) lets the calls run too.
+  up again) lets the calls run too, UCX's included.
 - `quiesce` also refuses RDMA device files, verbs event files or device
   mappings left in the process other than NCCL's and UCX's (which `release`
   closes; see "UCX"), before anything stops: the dump could not save them.
@@ -1331,11 +1334,11 @@ and passes the call on to the caller's UCX copy. No engine code is involved.
   GPU kernels hold NIC handles that no release can take back. While any
   device memory list is live, `quiesce` refuses with `err UCX's GPU-device
   API is in use (N device memory list(s)) ...`, before anything stops.
-  Once the process has made a list since the last UCX rebuild, even with
-  none live, it refuses too (`err UCX's GPU-device API was used ...`):
-  after a rebuild every create fails with `UCS_ERR_UNSUPPORTED` and
-  reaches no UCX (its parameters may hold UCX handles from before, which
-  the library does not map), and counts as nothing made, so a
+  Once the process has made a list, even with none live, it refuses too,
+  for good (`err UCX's GPU-device API was used ...`): after a rebuild
+  every create fails with `UCS_ERR_UNSUPPORTED` and reaches no UCX (its
+  parameters may hold UCX handles from before, which the library does
+  not map), so a
   process that makes its lists again after a restore would come back
   `ok` and then break. The
   library counts the lists and passes each call on to the caller's own UCX

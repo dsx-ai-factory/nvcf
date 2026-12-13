@@ -2161,11 +2161,9 @@ int nvsnap_ucx_quiesce(char *reply, size_t n, int ms)
     return 0;
 }
 
-int nvsnap_ucx_quiesced(void) { return ux_quiesced; }
-
-/* A quiesce refused after its UCX step held UCX work, with launches
- * held again as "hold" left them: UCX work runs again as it did before,
- * unless a rebuild holds it until its remap. */
+/* Launches held again ("hold", or a quiesce refused under it): UCX work
+ * a quiesce held runs again, as it did before that quiesce, unless
+ * "release" took UCX down or a rebuild holds it until its remap. */
 void nvsnap_ucx_unquiesce(void)
 {
     if (__atomic_load_n(&ux_released, __ATOMIC_SEQ_CST) || !ux_quiesced) return;
@@ -2829,6 +2827,11 @@ static const struct ux_blob *ux_rebound_prefix(char type, const unsigned char *p
 int nvsnap_ucx_revive(char *reply, size_t n)
 {
     int ne = 0, nk = 0, bad = 0;
+    /* What stays dead, logged once ux_mu is released (a log write may
+     * block on a full stderr): counts, with the first peer and status. */
+    int e_nomap = 0, e_fail = 0, k_nomap = 0, k_fail = 0, e_st = 0, k_st = 0;
+    char h[49] = "";
+    size_t h_n = 0;
     pthread_mutex_lock(&ux_mu);
     if (ux_poisoned) {  /* no endpoint on half a UCX */
         pthread_mutex_unlock(&ux_mu);
@@ -2840,9 +2843,10 @@ int nvsnap_ucx_revive(char *reply, size_t n)
         if (o->kind != K_EP || !o->dead || !o->u.e.revivable || !o->parent || !o->parent->real) continue;
         const struct ux_blob *b = ux_rebound_prefix('A', o->u.e.addr, o->u.e.addr_n);
         if (!b) {  /* stays dead: say which peer, for whoever reads why a connection did not come back */
-            char h[49] = "";
-            for (size_t i = 0; i < 24 && i < o->u.e.addr_n; i++) sprintf(h + 2 * i, "%02x", o->u.e.addr[i]);
-            ux_ulog("endpoint to %s... (%zu bytes kept) has no peer map: stays dead", h, o->u.e.addr_n);
+            if (!e_nomap++) {
+                for (size_t i = 0; i < 24 && i < o->u.e.addr_n; i++) sprintf(h + 2 * i, "%02x", o->u.e.addr[i]);
+                h_n = o->u.e.addr_n;
+            }
             continue;
         }
         ucp_ep_params_t p = o->u.e.p;
@@ -2851,7 +2855,7 @@ int nvsnap_ucx_revive(char *reply, size_t n)
         ucp_ep_h real;
         ucs_status_t st = o->lib->ep_create(o->parent->real, &p, &real);
         if (st != UCS_OK) {
-            ux_ulog("endpoint to a rebound peer could not be made again (status %d): stays dead", (int)st);
+            if (!e_fail++) e_st = (int)st;
             if (!bad++) snprintf(reply, n, "err UCX endpoint to a rebound peer could not be made again (status %d)", (int)st);
             continue;
         }
@@ -2865,12 +2869,12 @@ int nvsnap_ucx_revive(char *reply, size_t n)
         const struct ux_blob *b = ux_rebound_prefix('R', o->u.k.buf, o->u.k.buf_n);
         ucp_rkey_h real;
         if (!b) {
-            ux_ulog("rkey on a revived endpoint has no peer map: stays dead");
+            k_nomap++;
             continue;
         }
         ucs_status_t st = o->lib->ep_rkey_unpack(o->parent->real, b->cur, &real);
         if (st != UCS_OK) {
-            ux_ulog("rkey on a revived endpoint could not be unpacked again (status %d): stays dead", (int)st);
+            if (!k_fail++) k_st = (int)st;
             if (!bad++) snprintf(reply, n, "err UCX rkey on a revived endpoint could not be unpacked again (status %d)", (int)st);
             continue;
         }
@@ -2879,6 +2883,13 @@ int nvsnap_ucx_revive(char *reply, size_t n)
         nk++;
     }
     pthread_mutex_unlock(&ux_mu);
+    if (e_nomap)
+        ux_ulog("%d endpoint(s) have no peer map: stay dead (first to %s..., %zu bytes kept)", e_nomap, h, h_n);
+    if (e_fail)
+        ux_ulog("%d endpoint(s) to a rebound peer could not be made again (first status %d): stay dead", e_fail, e_st);
+    if (k_nomap) ux_ulog("%d rkey(s) on a revived endpoint have no peer map: stay dead", k_nomap);
+    if (k_fail)
+        ux_ulog("%d rkey(s) on a revived endpoint could not be unpacked again (first status %d): stay dead", k_fail, k_st);
     if (ne || nk) ux_ulog("rebound %d endpoint(s), %d rkey(s) to their peers' new addresses and keys", ne, nk);
     return bad ? -1 : ne;
 }
