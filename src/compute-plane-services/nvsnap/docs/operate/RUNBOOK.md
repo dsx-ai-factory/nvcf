@@ -157,12 +157,14 @@ kubectl -n nvsnap-system exec "$agent" -c agent -- cat /var/lib/nvsnap/tool-logs
 
 A checkpoint's tool logs go with it; others are kept 7 days. Each file is at most 8 MiB, and the directory at most
 256 MiB and 1024 files: past either, the oldest files are removed first. Logs an older agent kept under
-`<checkpoint dir>/.failed-logs` are moved here at startup. The tool logs have a directory of their own
+`<checkpoint dir>/.failed-logs` are moved here at startup, and that directory removed. The tool logs have a directory of their own
 (`agent.hostPaths.toolLogs`, by default `<dataRoot>/tool-logs`), outside the checkpoints the node serves to other
 nodes; an agent whose `--tool-log-dir` nests with a directory it serves (by its path in the agent container) exits at
 startup with `invalid tool log directory`. With rails on, the same holds for `--rails-jobs-dir` (host
 `agent.hostPaths.railsJobs`), where the rails pod writes what each fetch prints; the agent moves a failed fetch's
-output into the tool log and removes the job files as each fetch ends.
+output into the tool log and removes the job files as each fetch ends. At startup the agent makes both directories
+owned by its user and mode 0700, and exits if it cannot (`cannot make the tool log and rails jobs directories
+private`).
 
 ### Failure evidence on the record
 

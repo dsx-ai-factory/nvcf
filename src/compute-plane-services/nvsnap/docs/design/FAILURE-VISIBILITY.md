@@ -194,6 +194,16 @@ compared where they live:
   the other one. The agent does not compare host paths with its
   in-container ones.
 
+At startup the agent also makes each private directory private whatever
+made it (the kubelet makes a missing hostPath directory 0755): owned by the
+agent's user (root in the chart) and mode 0700, set through a descriptor
+opened with `O_DIRECTORY|O_NOFOLLOW`; it refuses to start if it cannot
+(`Config.SecurePrivateDirs`). The rails pod's script runs with `umask 077`,
+so a fetch's files are 0600 while it runs. The chart also keeps the private
+directories apart from the host directories the agent mounts at their host
+path without a flag (staging, the runtime storage)
+(`nvsnap.agent.mountedContainerPaths`).
+
 `cmd/agent/chart_tool_log_test.go` feeds the chart's renders to the
 agent's flag parsing and check: the agent accepts what the chart accepts.
 
@@ -201,8 +211,13 @@ agent's flag parsing and check: the agent accepts what the chart accepts.
 0700, files 0600, created without following a link. A failed capture's own
 logs (CRIU's `dump.log`) are copied there by it too, under
 `.failed-logs/<capture>`: regular files only, opened without following a
-link, the newest 32 per capture and 20 captures. Logs an older agent kept
-under `<checkpoint dir>/.failed-logs` are moved there at startup. A
+link, the newest 32 per capture and 20 captures; a name already taken by
+other content gets a numbered suffix, never dropped. Logs an older agent
+kept under `<checkpoint dir>/.failed-logs` are moved there at startup:
+every regular file (top-level ones under `legacy`), each removed once kept;
+links and other entries are removed without being followed, then the
+directory. A move stopped part way finishes on the next start: a file
+already kept with the same content is not kept twice. A
 failed rails fetch's output is kept there the same way; the job files the
 rails pod writes in the rails jobs directory are read and removed at once.
 Job files an older agent left under `<checkpoint dir>/.rails-jobs` are

@@ -142,11 +142,12 @@ set every path before the tool log directory existed, and no
 asks for `agent.dataRoot` otherwise. The chart refuses a tool log path that
 contains, or lies under, any host directory served off the node or mounted
 into pods: the checkpoints and earlier checkpoint directories, the cache,
-staging, overlays, model volumes, node model cache, kubelet pods directory
-and bundle root. It also refuses a cache, overlays, model volume (when on),
-node model cache (when on) or bundle root path that contains, or lies
-under, `/var/lib/nvsnap/tool-logs`: the agent mounts those at their host
-path, beside its tool logs there, and would refuse to start. With
+staging, overlays, model volumes (when on), node model cache (when on),
+kubelet pods directory and bundle root. It also refuses a cache, staging,
+overlays, model volume (when on), node model cache (when on), runtime
+storage or bundle root path that contains, or lies under,
+`/var/lib/nvsnap/tool-logs`: the agent mounts those at their host path,
+beside its tool logs there. With
 `agent.rails.enabled`, the same holds for the rails jobs
 (`agent.hostPaths.railsJobs`, `/var/lib/nvsnap/rails-jobs` in the agent),
 which also must not nest with the tool logs; a release with rails on and no
