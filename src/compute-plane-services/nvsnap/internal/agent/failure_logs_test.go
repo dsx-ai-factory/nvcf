@@ -223,3 +223,38 @@ func TestMigrateLegacyFailedLogs_StoppedAtEveryStep(t *testing.T) {
 		restore()
 	}
 }
+
+// A file the tool log cannot keep (here every name it may take is held
+// by other content) is still removed from the served checkpoint
+// directory: the move ends with the legacy directory gone, and counts
+// the file as not kept.
+func TestMigrateLegacyFailedLogs_RemovesWhatItCannotKeep(t *testing.T) {
+	root := t.TempDir()
+	t.Cleanup(toollog.Configure(root, "n0"))
+	taken := filepath.Join(root, toollog.FailedDir, "legacy")
+	if err := os.MkdirAll(taken, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 64 {
+		n := "stray.log"
+		if i > 0 {
+			n = fmt.Sprintf("stray.log.%d", i)
+		}
+		if err := os.WriteFile(filepath.Join(taken, n), []byte("other"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ckpt, outside := legacyFixture(t)
+	if n := migrateLegacyFailedLogs(ckpt, logrus.NewEntry(logrus.New())); n != 4 {
+		t.Errorf("moved %d files, want 4 (stray.log has no free name)", n)
+	}
+	if _, err := os.Lstat(filepath.Join(ckpt, legacyFailedLogsDir)); !os.IsNotExist(err) {
+		t.Errorf("the legacy directory is still in the served checkpoint directory (%v)", err)
+	}
+	if canaryUnder(t, ckpt, "LEGACYCANARY") {
+		t.Error("a file under the checkpoint directory holds the canary")
+	}
+	if b, _ := os.ReadFile(outside); string(b) != "HOSTSECRET" {
+		t.Error("the symlink's target was touched")
+	}
+}

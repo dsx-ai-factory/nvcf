@@ -375,3 +375,44 @@ func TestToolLogDir_OnlyToollogWrites(t *testing.T) {
 		t.Error("no read of the tool log directory found: the check went stale")
 	}
 }
+
+// SecurePrivateDirs makes every private directory 0700, however it was
+// made (the kubelet makes a DirectoryOrCreate hostPath 0755), and refuses
+// one that is a symlink.
+func TestSecurePrivateDirs(t *testing.T) {
+	dir := t.TempDir()
+	var c Config
+	c.CheckpointDir = filepath.Join(dir, "ckpt")
+	c.ToolLogDir = filepath.Join(dir, "tool-logs")
+	c.Rails = testRailsConfig()
+	c.Rails.JobsDir = filepath.Join(dir, "rails-jobs")
+	c.Rails.JobsHostDir = c.Rails.JobsDir
+	for _, d := range []string{c.ToolLogDir, c.Rails.JobsDir} {
+		if err := os.Mkdir(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := c.SecurePrivateDirs(); err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range []string{c.ToolLogDir, c.Rails.JobsDir} {
+		fi, err := os.Lstat(d)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fi.Mode().Perm() != 0o700 {
+			t.Errorf("%s: mode %v, want 0700", d, fi.Mode().Perm())
+		}
+	}
+	link := filepath.Join(dir, "link")
+	if err := os.Symlink(c.ToolLogDir, link); err != nil {
+		t.Fatal(err)
+	}
+	c.ToolLogDir = link
+	if err := c.SecurePrivateDirs(); err == nil {
+		t.Error("a symlinked tool log directory was accepted")
+	}
+}
