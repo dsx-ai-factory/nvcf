@@ -542,3 +542,45 @@ func TestCRIUAutoRestore_AnUnmarkedRestoreIsNotObservedRestored(t *testing.T) {
 		t.Errorf("the unmarked restore was not observed as not run:\n%s", logs.String())
 	}
 }
+
+// A lone restore whose pod is gone before the mark is not observed as
+// restored either: only a confirmed mark is. Both the fresh restore and
+// one found already done (errNotPlaceholder, unrecorded) are covered.
+func TestCRIUAutoRestore_ARestoreWhosePodIsGoneIsNotObservedRestored(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{{"fresh", nil}, {"found-restored", errNotPlaceholder}} {
+		t.Run(tc.name, func(t *testing.T) { aRestoreWhosePodIsGone(t, tc.err) })
+	}
+}
+
+func aRestoreWhosePodIsGone(t *testing.T, restoreErr error) {
+	defer func(r struct{ first, most, total time.Duration }) { markRestoredRetry = r }(markRestoredRetry)
+	markRestoredRetry = struct{ first, most, total time.Duration }{time.Millisecond, time.Millisecond, 50 * time.Millisecond}
+	cmd, _ := startPlaceholder(t, "/bin/sh", "-c", "exec sleep 30")
+	pod := placeholderPod(ownedBy("ReplicaSet", true))
+	kc := fake.NewSimpleClientset(pod)
+	var logs strings.Builder
+	lg := logrus.New()
+	lg.SetOutput(&logs)
+	a := &Agent{kubeClient: kc, log: lg, runtime: pidRuntime{pid: procPID(cmd)}, config: Config{CheckpointDir: t.TempDir()}}
+	prev := restoreForRequest
+	restoreForRequest = func(*Agent, context.Context, RestoreRequest) (*RestoreResult, error) {
+		_ = kc.Tracker().Delete(corev1.SchemeGroupVersion.WithResource("pods"), pod.Namespace, pod.Name)
+		if restoreErr != nil {
+			return nil, restoreErr
+		}
+		return &RestoreResult{}, nil
+	}
+	t.Cleanup(func() { restoreForRequest = prev })
+
+	a.criuRestorer().restore(context.Background(), pod.Namespace, pod.Name, pod.UID, "abc__20261008-101010", "inference", "", false)
+
+	if strings.Contains(logs.String(), "outcome=restored") {
+		t.Errorf("observed restored although its pod was gone before the mark:\n%s", logs.String())
+	}
+	if !strings.Contains(logs.String(), "outcome=not-run") {
+		t.Errorf("the unmarked restore was not observed as not run:\n%s", logs.String())
+	}
+}

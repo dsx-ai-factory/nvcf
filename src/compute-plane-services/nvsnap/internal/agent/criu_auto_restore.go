@@ -426,11 +426,15 @@ func (c *criuAutoRestorer) restore(ctx context.Context, ns, pod string, uid type
 			changed := recordRestored(d, id, string(uid)+"/"+container)
 			return recordRestoreHistory(d, id, now, took, uid) || changed
 		})
-		if merr := a.markRestored(context.WithoutCancel(ctx), ns, pod, uid, finished, log); merr != nil {
-			// Restored, and never Ready unmarked: disposed of as a
-			// restore that did not run, so its replacement restores again.
+		if merr := a.markRestoredConfirmed(context.WithoutCancel(ctx), ns, pod, uid, finished, log); merr != nil {
+			// Not marked: observed as a restore that did not run. Restored,
+			// and never Ready unmarked, the pod is disposed of so its
+			// replacement restores again; one replaced or gone already
+			// (errRankNotMarked) is left be.
 			c.observeRestore(groupKey, ref, a.nodeGPU(ctx, a.config.NodeName), 1, metrics.RestoreNotRun, merr, 0, log)
-			a.disposeFailedPlaceholder(context.WithoutCancel(ctx), ns, pod, uid, container, log)
+			if !errors.Is(merr, errRankNotMarked) {
+				a.disposeFailedPlaceholder(context.WithoutCancel(ctx), ns, pod, uid, container, log)
+			}
 			return
 		}
 		// Observed restored only once marked: an unmarked pod is disposed of.
@@ -479,11 +483,13 @@ func (c *criuAutoRestorer) restore(ctx context.Context, ns, pod string, uid type
 		if recorded {
 			at = rec.At
 		}
-		if merr := a.markRestored(context.WithoutCancel(ctx), ns, pod, uid, at, log); merr != nil {
+		if merr := a.markRestoredConfirmed(context.WithoutCancel(ctx), ns, pod, uid, at, log); merr != nil {
 			if !recorded {
 				c.observeRestore(groupKey, ref, a.nodeGPU(ctx, a.config.NodeName), 1, metrics.RestoreNotRun, merr, 0, log)
 			}
-			a.disposeFailedPlaceholder(context.WithoutCancel(ctx), ns, pod, uid, container, log)
+			if !errors.Is(merr, errRankNotMarked) {
+				a.disposeFailedPlaceholder(context.WithoutCancel(ctx), ns, pod, uid, container, log)
+			}
 			return
 		}
 		if !recorded {
