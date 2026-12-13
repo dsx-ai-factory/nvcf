@@ -27,19 +27,37 @@ import (
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/toollog"
 )
 
+// criuLongFlags are CRIU's long flags for the short ones the guards read.
+var criuLongFlags = map[string]string{"--images-dir": "-D", "--work-dir": "-W", "--log-file": "-o"}
+
 // criuLogOf is where CRIU writes its log for args: it changes to its work
 // directory (-W, else the images directory -D) and opens -o there
-// (criu/crtools.c: chdir(opts.work_dir), then log_init(opts.output)).
+// (criu/crtools.c: chdir(opts.work_dir), then log_init(opts.output)). The
+// long flags and their joined forms (--work-dir=<dir>) count as the short.
 func criuLogOf(args []string) (workDir, logFile string) {
 	var d, w, o string
-	for i := 0; i+1 < len(args); i++ {
-		switch args[i] {
+	set := func(flag, v string) {
+		switch flag {
 		case "-D":
-			d = args[i+1]
+			d = v
 		case "-W":
-			w = args[i+1]
+			w = v
 		case "-o":
-			o = args[i+1]
+			o = v
+		}
+	}
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if k, v, ok := strings.Cut(a, "="); ok && criuLongFlags[k] != "" {
+			set(criuLongFlags[k], v)
+			continue
+		}
+		if short := criuLongFlags[a]; short != "" {
+			a = short
+		}
+		if i+1 < len(args) && (a == "-D" || a == "-W" || a == "-o") {
+			set(a, args[i+1])
+			i++
 		}
 	}
 	if w == "" {
@@ -97,10 +115,11 @@ func TestToolArgv_LogsAndWorkDirsInTheToolLog(t *testing.T) {
 	}
 }
 
-// The builders' source: an argv that names CRIU's images (-D) names its
-// work directory (-W) as the Dir of a *toollog.Work parameter, its log
-// (-o) as a plain name in it, and no other function builds one; no
-// --work-dir, --log-file or "-W" anywhere else.
+// The builders' source: an argv that names CRIU's images (-D or
+// --images-dir) names its work directory (-W or --work-dir) as the Dir of
+// a *toollog.Work parameter, its log (-o or --log-file) as a plain name in
+// it, and no other function builds one; no work directory anywhere else,
+// and no joined long flag (--work-dir=<dir>) anywhere.
 func TestToolArgv_BuildersTakeTheirWorkFromTheToolLog(t *testing.T) {
 	fset := token.NewFileSet()
 	if v := toolArgvViolations(fset, agentFiles(t, fset)); len(v) > 0 {
@@ -148,12 +167,32 @@ func toolArgvViolations(fset *token.FileSet, files []*ast.File) []string {
 				}
 				hasD, hasW := false, false
 				for i, e := range elts {
+					// A joined long flag (--work-dir=<dir>), literal or
+					// built, hides its value from this guard.
+					head := e
+					for {
+						b, ok := head.(*ast.BinaryExpr)
+						if !ok {
+							break
+						}
+						head = b.X
+					}
+					if h, ok := lit(head); ok {
+						if k, _, joined := strings.Cut(h, "="); joined && criuLongFlags[k] != "" {
+							bad(e, "%s: a joined %s: give the flag and its value apart", fn.Name.Name, k)
+							continue
+						}
+					}
 					s, ok := lit(e)
 					if !ok {
 						continue
 					}
+					long := s
+					if short := criuLongFlags[s]; short != "" {
+						s = short
+					}
 					switch s {
-					case "--work-dir", "--log-file", ".restore-work":
+					case ".restore-work":
 						bad(e, "%q in %s", s, fn.Name.Name)
 					case "-D":
 						hasD = true
@@ -168,8 +207,9 @@ func toolArgvViolations(fset *token.FileSet, files []*ast.File) []string {
 						}
 					case "-o":
 						// CRIU's log, after its -D (iptables' -o, an
-						// interface, comes without one).
-						if v, ok := "", false; hasD && i+1 < len(elts) {
+						// interface, comes without one); --log-file is
+						// a log wherever it is.
+						if v, ok := "", false; (hasD || long == "--log-file") && i+1 < len(elts) {
 							if v, ok = lit(elts[i+1]); !ok || filepath.IsAbs(v) || strings.Contains(v, "/") {
 								bad(e, "%s: CRIU's -o is not a plain name in its work directory", fn.Name.Name)
 							}
@@ -212,6 +252,11 @@ func TestToolArgv_GuardFindsEachShape(t *testing.T) {
 		"an absolute -o":                 `func netUnlockCmd(imgs string, work *toollog.Work) []string { return []string{"-D", imgs, "-W", work.Dir(), "-o", imgs + "/x.log"} }`,
 		"a string work dir":              `func netUnlockCmd(imgs, work string) []string { return []string{"-D", imgs, "-W", work} }`,
 		"the old work dir name":          `func f() string { return filepath.Join("x", ".restore-work") }`,
+		"long images dir, no work dir":   `func netUnlockArgs(imgs string, work *toollog.Work) []string { return []string{"--images-dir", imgs, "-o", "x.log"} }`,
+		"long work dir under the images": `func pidNSRestoreArgs(imgs string, work *toollog.Work) []string { return []string{"--images-dir", imgs, "--work-dir", imgs + "/w"} }`,
+		"long log file, absolute":        `func netUnlockCmd(imgs string, work *toollog.Work) []string { return []string{"-D", imgs, "-W", work.Dir(), "--log-file", imgs + "/x.log"} }`,
+		"joined images dir":              `func pidNSRestoreArgs(imgs string, work *toollog.Work) []string { return []string{"--images-dir=" + imgs, "-W", work.Dir()} }`,
+		"joined work dir literal":        `func f() []string { return []string{"--work-dir=/srv/ck/.w"} }`,
 	} {
 		fset := token.NewFileSet()
 		f, err := parser.ParseFile(fset, "x.go", "package agent\n"+src, parser.SkipObjectResolution)
@@ -221,6 +266,34 @@ func TestToolArgv_GuardFindsEachShape(t *testing.T) {
 		if v := toolArgvViolations(fset, []*ast.File{f}); len(v) == 0 {
 			t.Errorf("%s: not found", name)
 		}
+	}
+	// CRIU's long flags are its short ones: a builder that uses them right
+	// passes.
+	ok := `func netUnlockCmd(imgs string, work *toollog.Work) []string { return []string{"--images-dir", imgs, "--work-dir", work.Dir(), "--log-file", "x.log"} }`
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, "x.go", "package agent\n"+ok, parser.SkipObjectResolution)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v := toolArgvViolations(fset, []*ast.File{f}); len(v) > 0 {
+		t.Errorf("long flags used right: %v", v)
+	}
+}
+
+// criuLogOf reads CRIU's long flags, and the joined forms, as its short
+// ones.
+func TestCriuLogOf_LongFlags(t *testing.T) {
+	for _, args := range [][]string{
+		{"--images-dir", "/i", "--work-dir", "/w", "--log-file", "l"},
+		{"--images-dir=/i", "--work-dir=/w", "--log-file=l"},
+		{"-D", "/i", "-W", "/w", "-o", "l"},
+	} {
+		if w, l := criuLogOf(args); w != "/w" || l != "/w/l" {
+			t.Errorf("%v: work %s log %s, want /w /w/l", args, w, l)
+		}
+	}
+	if w, l := criuLogOf([]string{"--images-dir", "/i", "--log-file", "l"}); w != "/i" || l != "/i/l" {
+		t.Errorf("no work dir: work %s log %s, want the images", w, l)
 	}
 }
 
