@@ -329,3 +329,26 @@ func TestReviewSeedSurvivesSparseStagingMetadata(t *testing.T) {
 		t.Errorf("not seeded past sparse metadata: %q (%s)", got, out)
 	}
 }
+
+// The marker is read again when the seed reads its source: a marker of
+// another generation there (the node marked another capture after the
+// wait for it ended) is not seeded, even with the manifest of the
+// admitted generation.
+func TestS3SeedRefusesAMarkerOfAnotherGeneration(t *testing.T) {
+	c := newCapture(t, map[string]string{"cache/torchinductor/a.py": "code"}, nil)
+	other := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	if err := os.WriteFile(c.marker, []byte(other), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	dst := t.TempDir()
+	if files, reason := seedGeneration(c.opts(dst)); reason == "" || files != 0 {
+		t.Fatalf("seeded %d files under a marker of another generation (%q)", files, reason)
+	}
+	if _, err := os.ReadFile(filepath.Join(dst, "cache", "torchinductor", "a.py")); err == nil {
+		t.Error("the capture reads in the cachedir under a marker of another generation")
+	}
+	c.mark(t)
+	if files, reason := seedGeneration(c.opts(dst)); reason != "" || files != 1 {
+		t.Fatalf("the marker of the admitted generation: %d files (%q)", files, reason)
+	}
+}
