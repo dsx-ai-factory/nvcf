@@ -532,51 +532,6 @@ func (c *criuAutoRestorer) restore(ctx context.Context, ns, pod string, uid type
 		c.identityRefused(context.WithoutCancel(ctx), groupKey, id, []*corev1.Pod{refusedPod}, err, func() { c.attempted.Delete(uid) }, log)
 		return
 	}
-	if errors.Is(err, errNotPlaceholder) {
-		// Restored already (by this agent before a restart, which kept its
-		// record), or a pod that runs its own workload: leave it be.
-		log.WithError(err).Warn("CRIU auto-restore: the pod already runs its workload; not restoring, not deleting")
-		// Restored by an agent that stopped before it recorded the restore
-		// (its registration is written above): recorded now as the first
-		// try records it, so the restored-pod watch acts on the engine's
-		// death and removes its route (restored_watch.go). A record that
-		// exists is the earlier agent's, kept as it is. The restore's
-		// duration is not known: none is observed.
-		rec, recorded := c.restoredRecordOf(uid)
-		if !recorded {
-			if rerr := c.recordRestore(uid, restoreRecord{Checkpoint: id, Container: container, Namespace: ns, Pod: pod, At: time.Now().UTC()}); rerr != nil {
-				log.WithError(rerr).Warn("CRIU auto-restore: cannot record the restore; its engine is not watched")
-			}
-		}
-		// The group record names the pod whether or not the node's record
-		// exists: an agent that stopped after it wrote that record and
-		// before the group record leaves the capture unverified otherwise
-		// (restored_verify.go). Not for a restore recorded failed: its
-		// engine died, and it does not verify the capture.
-		if !rec.Failed {
-			record(func(d map[string]string) bool { return recordRestored(d, id, string(uid)+"/"+container) })
-		}
-		// The earlier agent's restore finished before its record.
-		at := finished
-		if recorded {
-			at = rec.At
-		}
-		if merr := a.markRestoredConfirmed(context.WithoutCancel(ctx), ns, pod, uid, at, log); merr != nil {
-			if !recorded {
-				c.observeRestore(groupKey, ref, a.nodeGPU(ctx, a.config.NodeName), 1, metrics.RestoreNotRun, merr, 0, log)
-			}
-			if !errors.Is(merr, errRankNotMarked) {
-				a.disposeFailedPlaceholder(context.WithoutCancel(ctx), ns, pod, uid, container, log)
-			}
-			return
-		}
-		if !recorded {
-			// Observed once, by the agent that first records the restore,
-			// and only once marked.
-			c.observeRestore(groupKey, ref, a.nodeGPU(ctx, a.config.NodeName), 1, metrics.RestoreRestored, nil, 0, log)
-		}
-		return
-	}
 	outcome := metrics.RestoreFailed
 	fault := onFaultyGPU(err)
 	switch {
