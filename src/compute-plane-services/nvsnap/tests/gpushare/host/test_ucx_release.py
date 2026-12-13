@@ -791,6 +791,26 @@ int plugin(char c, char *out, size_t n)
     }
     else if (c == '}') s = link_up(&ep, &rkey);                  /* the first endpoint made again */
     else if (c == ':') { uint64_t v; while (read(dupfd, &v, sizeof(v)) == sizeof(v)) {} }  /* drain the dup (nonblocking) */
+    else if (c == ')') {                                            /* ROWFILE: a row from the first address to the untracked worker's */
+        void *u = dlopen("libucp-x.so", RTLD_NOW | RTLD_NOLOAD);
+        ucs_status_t (*q)(ucp_worker_h, ucp_worker_attr_t *) = (ucs_status_t (*)(ucp_worker_h, ucp_worker_attr_t *))dlsym(u, "ucp_worker_query");
+        ucp_worker_attr_t a = { .field_mask = UCP_WORKER_ATTR_FIELD_ADDRESS };
+        FILE *f = fopen(getenv("ROWFILE"), "w");
+        s = !f || q(untracked_w, &a);
+        if (!s) {
+            fprintf(f, "ucxa:");
+            for (size_t i = 0; i < a.address_length; i++) fprintf(f, "%02x", (unsigned char)cached_addr[i]);
+            fprintf(f, " ");
+            for (size_t i = 0; i < a.address_length; i++) fprintf(f, "%02x", ((unsigned char *)a.address)[i]);
+            fprintf(f, "\n");
+            free(a.address);
+        }
+        if (f) fclose(f);
+    } else if (c == '(') {                                          /* an endpoint to the first address, made only */
+        ucp_ep_params_t p = { .field_mask = UCP_EP_PARAM_FIELD_REMOTE_ADDRESS, .address = (ucp_address_t *)cached_addr };
+        ucp_ep_h e;
+        s = ucp_ep_create(w, &p, &e);
+    }
     else if (c == '{') cbx_swap_efd = 1;                          /* the cancel callback puts a pipe at the event fd's number */
     else if (c == '<') cbx_newdup = 1;                            /* the cancel callback makes a new dup (after the release listed them) */
     else if (c == '>') { struct epoll_event ev = { 0 }; s = 100 + epoll_wait(epfd, &ev, 1, 2000); }  /* wait only */
@@ -1357,6 +1377,32 @@ class UcxRelease(unittest.TestCase):
         self.assertTrue(self.ctl("resume").startswith("ok"))
         self.assertEqual(self.do(":"), "0 live=1,1,0,1,0,0 uaf=0")  # no wakeup left from before
         self.assertEqual(self.do("~"), "0 live=1,1,0,1,0,0 uaf=0", "the app's watched dup does not wake")
+
+    def test_an_exchange_that_cannot_be_opened_leaves_no_peer_rows(self):
+        # Review of #4188: a remap whose exchange file could not be opened
+        # kept the previous exchange's rows; an endpoint the app made after
+        # the resume was rebound from them. Here a row maps the first
+        # address to a worker that outlives every cycle (made outside this
+        # library), so a stale row is seen as an endpoint that connects.
+        rows = os.path.join(self.tmp, "rows-%d" % os.getpid())
+        self.start(ROWFILE=rows)
+        self.assertEqual(self.do("i"), "0 live=1,1,1,1,1,0 uaf=0")
+        self.assertEqual(self.do("["), "0 live=2,2,1,1,1,0 uaf=0")
+        self.assertEqual(self.do(")"), "0 live=2,2,1,1,1,0 uaf=0")
+        self.assertEqual(self.ctl("quiesce"), "ok quiesced")
+        self.assertTrue(self.ctl("release").startswith("ok"))
+        self.assertTrue(self.ctl("load").startswith("ok"))
+        rep = self.ctl("remap " + rows)
+        self.assertTrue(self.ctl("resume").startswith("ok"))
+        self.assertTrue(self.do("(").startswith("0 "), "the row was not used (remap: %s)" % rep)
+        self.assertEqual(self.ctl("quiesce"), "ok quiesced")
+        self.assertTrue(self.ctl("release").startswith("ok"))
+        self.assertTrue(self.ctl("load").startswith("ok"))
+        rep = self.ctl("remap " + rows + ".missing")
+        self.assertTrue(rep.startswith("err read "), rep)
+        self.assertTrue(self.ctl("resume").startswith("ok"))
+        rep = self.do("(")
+        self.assertFalse(rep.startswith("0 "), "a row of an earlier exchange rebound the address: " + rep)
 
     def test_a_signal_while_ucx_is_held_is_sent_when_it_runs_again(self):
         # Review of #4188: ucp_worker_signal while UCX work is held answered

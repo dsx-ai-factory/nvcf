@@ -989,8 +989,8 @@ and passes the call on to the caller's UCX copy. No engine code is involved.
   again. The tool exchanges lists between the pids it drives also when
   only UCX is in use (`ucx` verb). Each `remap` with an exchange replaces
   the peers' table: a peer an earlier restore mapped but this exchange
-  leaves out stays dead. An exchange that cannot be read whole (a read
-  error) or has a UCX row that does not parse fails the remap before
+  leaves out stays dead. An exchange that cannot be opened or read whole
+  (a read error) or has a UCX row that does not parse fails the remap before
   anything is revived, and leaves the table empty: no row of it rebinds
   an endpoint the app makes later. Processes restored as
   clones are not in their sources' exchange: their peers outside it keep

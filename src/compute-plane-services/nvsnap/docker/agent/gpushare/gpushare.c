@@ -2377,9 +2377,10 @@ static int read_fabmap(const char *path, char *reply, size_t n)
     FILE *fp = fopen(path, "re");
     char a[2 * sizeof(((CUmemFabricHandle *)0)->data) + 1], b[sizeof(a)], *line = NULL;
     size_t cap = 0;
-    if (!fp) { snprintf(reply, n, "err read %.200s: %s", path, strerror(errno)); return -1; }
+    int oerr = fp ? 0 : errno;
     n_fmap = 0;
-    nvsnap_ucx_rebind_begin();  /* this exchange's peers only */
+    nvsnap_ucx_rebind_begin();  /* this exchange's peers only (none when it cannot be read) */
+    if (!fp) { snprintf(reply, n, "err read %.200s: %s", path, strerror(oerr)); return -1; }
     /* A line each: fabric handles here, UCX's addresses and keys (long)
      * to nvsnap_ucx.c; NCCL's verbs rows are libnvsnap_ibv's. */
     int bad = 0;
