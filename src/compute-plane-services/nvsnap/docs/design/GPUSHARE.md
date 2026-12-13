@@ -1037,22 +1037,30 @@ rollback.
   listed there with their reason. Each
   socket handoff has its own generation (64 bits, never reused), sent with
   its file; the keeper takes only the one its asker waits for, and closes
-  and counts a sender's that came too late for its asker (refused). While
-  4 senders are still closing, a handoff is refused at once instead of
-  waited for: the export has no reference, the process is not checkpointed
-  from then on (`quiesce` and `void` answer `err keeper handoff refused
-  (...)`), the keeper stays `up`, and later handoffs work again once the
-  senders finish. A sender that cannot close its copy keeps its count (its
-  copies may still be open) and refuses the same way. While any sender is
-  still closing, its table holds copies of the app's files (exports
-  included) that a checkpoint would miss: `quiesce` and `void` answer `err
-  keeper busy (...)` until it is done, a transient refusal (retry). A
-  refusal is permanent for the process: `keeper_health` checks it before
-  the senders, so once a handoff was refused the answer is `handoff
-  refused` even while senders are still closing, and their finishing does
-  not clear it; the process restarts (its pod is replaced) to be
-  capturable again. A fork child does not inherit it: it has none of the
-  parent's references. Until a sender has closed
+  and counts a sender's that came too late for its asker (refused). A
+  handoff that fails marks only the export, import or verbs file it was
+  for as unkept, and the keeper stays `up`: while 4 senders are still
+  closing (it is refused at once instead of waited for), no memory or
+  thread for a sender, a sender that did not answer within 2 s, or a
+  sender whose socket or send fails in its copy of the app's table
+  (`EMFILE`, `ENFILE`, `ENOMEM`: the app's table was full at that moment).
+  While that object lives, `quiesce` and the `void 0` probe refuse,
+  naming it (`err unkept export (id N): its fd's handoff to the keeper
+  failed (...)`, `err unkept import of handle N: ...`, `err unkept verbs
+  file N: ...`); once the app releases it (an export's allocation or its
+  id is gone, an import is done with, NCCL closes the device), the
+  refusal goes with it (`test_import_keeper.py`: `fulltable` and `burst`,
+  with `pidfd_getfd` denied). Only a failure of the keeper itself (its
+  thread, its table, its listening socket, an answer it did not give) is
+  `broken`. A sender that cannot close its copy keeps its count (its
+  copies may still be open, in a table a checkpoint would miss) and makes
+  the whole process uncapturable: `quiesce` and `void` answer `err keeper
+  handoff refused (...)` from then on, and the process restarts (its pod
+  is replaced) to be capturable again. While any sender is still closing,
+  its table holds copies of the app's files (exports included) that a
+  checkpoint would miss: `quiesce` and `void` answer `err keeper busy
+  (...)` until it is done, a transient refusal (retry). A fork child
+  inherits none of this: it has none of the parent's references. Until a sender has closed
   its copy, a file the app closed meanwhile stays open there (a pipe's
   reader sees no end of file until then). The keeper checks each queued connection's peer (`SO_PEERCRED`)
   before it reads it, closes other processes' connections unread, and
@@ -1066,8 +1074,9 @@ rollback.
   within 2 s) is `broken`: no reference is kept in the app's table instead
   (a dup there proves nothing: the app can close and reuse its number). A
   keeper that started late finds its start given up and exits. `broken`
-  also: the keeper failed a handoff or a drop, or did not answer within
-  2 s (a reference it takes after its asker gave up is dropped), its thread id has another start time, or it does not answer a ping
+  also: the keeper could not take a reference it was handed (its own
+  failure, not a sender's: see above) or failed a drop, or did not answer
+  within 2 s (a reference it takes after its asker gave up is dropped), its thread id has another start time, or it does not answer a ping
   within 500 ms. `quiesce`, the `void 0` probe and `void` check the keeper
   first and refuse while it is `broken` (`err keeper broken ...`), so
   nothing is released and the capture falls back; it stays `broken` until

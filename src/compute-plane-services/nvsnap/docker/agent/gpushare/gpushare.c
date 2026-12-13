@@ -389,6 +389,7 @@ struct ucopy {
     int kept;      /* 0 = none */
     int slot;      /* the keeper's reference */
     unsigned gen;  /* that keeper's */
+    int uerr;      /* not kept because its handoff failed (see unkept_why); 0: not that */
 };
 static void ucopy_drop(struct ucopy *u);
 
@@ -466,6 +467,7 @@ struct swap { CUmemGenericAllocationHandle app_h, cur_h; int ret; int loaded; };
  * them). */
 struct exp { unsigned long long id; int mc; /* a multicast object */ CUmemGenericAllocationHandle h;
              int slot; unsigned gen;
+             int uerr; /* slot -1: its handoff failed (unkept_why); "quiesce" refuses while it lives */
              int rel; /* id 0, and the app released h while a map of it was in the driver (struct pend) */
              unsigned long long agen; /* id 0: h's allocation (agen_of), as handle values are reused */ };
 /* A fabric handle this process exported (IMEX): importers identify us by
@@ -1611,8 +1613,10 @@ static __thread int ctl_thread;
  * The keeper's state (kstate, set under ksmu at every transition, which is
  * never held across I/O): KS_NONE, none yet (or "void" dropped it); KS_UP;
  * KS_BROKEN: it could not start (no thread, no table of its own, no
- * pidfd_getfd, not up in 2 s), died, hung, or failed a handoff, so the
- * app's copies of its exports cannot be told. No reference is then kept in
+ * pidfd_getfd, not up in 2 s), died, hung, or could not take a reference
+ * it was handed, so the app's copies of its exports cannot be told. (A
+ * sender's failure is not the keeper's: only its object is unkept, see
+ * keep_fd.) No reference is then kept in
  * the app's table instead. quiesce and an unarmed "void" refuse KS_BROKEN,
  * or an UP keeper that fails its health check, before anything is
  * released. */
@@ -2312,7 +2316,7 @@ static int kmu_lock(void)
 static int ksenders;
 static void mark_handoff_refused(const char *why);
 struct ksend {
-    int fd, res, done, refs;
+    int fd, res, done, refs, err;  /* err: res -6, the sender's errno */
     char m[32];
     pthread_mutex_t mu;
     pthread_cond_t cv;  /* CLOCK_MONOTONIC */
@@ -2333,27 +2337,36 @@ static void ksend_unref(struct ksend *k)
 static void *ksend_main(void *arg)
 {
     struct ksend *k = arg;
-    int res = -1, own = ksend_unshare() == 0;
-    if (own && fcntl(k->fd, F_GETFD) < 0) {
+    int res = -1, err = 0, own = ksend_unshare() == 0;
+    if (!own) {
+        res = -6, err = errno;  /* no copy of the table (no memory, or too many fds): this handoff's */
+    } else if (fcntl(k->fd, F_GETFD) < 0) {
         res = -4;  /* the app closed fd: nothing to keep */
-    } else if (own) {
+    } else {
         /* non-blocking: a full backlog (connections nobody else should
-         * make) fails the send at once */
+         * make) fails the send at once. A socket the copy has no room
+         * for, or no memory, fails this handoff only (-6): the app's
+         * table was full at that moment, not the keeper's. */
         int s = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
-        if (s >= 0 && connect(s, (struct sockaddr *)&kaddr, kaddr_len) == 0)
-            res = msg_send(s, k->m, k->fd) == 0 ? 0 : -1;
-        else if (s >= 0 && errno == EAGAIN)
+        if (s < 0) res = -6, err = errno;
+        else if (connect(s, (struct sockaddr *)&kaddr, kaddr_len) == 0) {
+            if (msg_send(s, k->m, k->fd) == 0) res = 0;
+            else if (errno == ENOMEM || errno == ENOBUFS || errno == EMFILE || errno == ENFILE || errno == ETOOMANYREFS)
+                res = -6, err = errno;
+        } else if (errno == EAGAIN)
             res = -3;  /* the backlog is full: connections of others, which the keeper closes */
+        else if (errno == ENOMEM || errno == ENOBUFS)
+            res = -6, err = errno;
         if (s >= 0) close(s);  /* what it sent stays queued for the keeper */
     }
     pthread_mutex_lock(&k->mu);
-    k->res = res, k->done = 1;
+    k->res = res, k->err = err, k->done = 1;
     pthread_cond_signal(&k->cv);
     pthread_mutex_unlock(&k->mu);
     ksend_unref(k);
     GPUSHARE_KSEND_CLOSE_HOOK();
     /* not own: it is the app's table, nothing of it is closed */
-    if (own && own_table_close()) {
+    if (own && own_table_close()) {  /* the one refusal of the whole process: copies of the app's files stay */
         mark_handoff_refused("a handoff's sender could not close its copy of the fd table");
         return NULL;  /* its count stays */
     }
@@ -2361,21 +2374,33 @@ static void *ksend_main(void *arg)
     return NULL;
 }
 
+/* Why a handoff failed for its object only (struct exp, ucopy, rref:
+ * uerr): an errno of its sender, or one of these. */
+#define KU_BUSY (-1)  /* KSEND_MAX earlier senders still closing their copies */
+#define KU_LATE (-2)  /* its sender did not answer within 2 s */
+static void unkept_why(int e, char *b, size_t n)
+{
+    if (e == KU_BUSY) snprintf(b, n, "%d earlier handoffs' senders were still closing their copies of the fd table", KSEND_MAX);
+    else if (e == KU_LATE) snprintf(b, n, "its sender did not answer within 2 s");
+    else snprintf(b, n, "its sender: %s", strerror(e));
+}
+
 /* One sender for fd with message m: its answer within 2 s (the steps
- * before it do not block), or -5 (refused: KSEND_MAX senders still
- * closing, no memory or thread for one, or no answer in time; why says
- * which). */
-static int ksend_run(int fd, const char *m, char *why, size_t wn)
+ * before it do not block), or -5: this handoff failed, *ue says why
+ * (unkept_why: KSEND_MAX senders still closing, no memory or thread for
+ * one, no answer in time, or the sender's own failure in its copy of the
+ * app's table). Nothing of the keeper's failed: it stays up. */
+static int ksend_run(int fd, const char *m, int *ue)
 {
     if (__atomic_add_fetch(&ksenders, 1, __ATOMIC_SEQ_CST) > KSEND_MAX) {
         __atomic_sub_fetch(&ksenders, 1, __ATOMIC_SEQ_CST);
-        snprintf(why, wn, "%d earlier handoffs' senders are still closing their copies of the fd table", KSEND_MAX);
+        *ue = KU_BUSY;
         return -5;
     }
     struct ksend *k = calloc(1, sizeof(*k));
     if (!k) {
         __atomic_sub_fetch(&ksenders, 1, __ATOMIC_SEQ_CST);
-        snprintf(why, wn, "no memory for a sender");
+        *ue = ENOMEM;
         return -5;
     }
     k->fd = fd, k->refs = 2;
@@ -2400,7 +2425,7 @@ static int ksend_run(int fd, const char *m, char *why, size_t wn)
         __atomic_sub_fetch(&ksenders, 1, __ATOMIC_SEQ_CST);
         k->refs = 1;
         ksend_unref(k);
-        snprintf(why, wn, "no thread for a sender: %s", strerror(c));
+        *ue = c;
         return -5;
     }
     struct timespec ts;
@@ -2409,9 +2434,10 @@ static int ksend_run(int fd, const char *m, char *why, size_t wn)
     pthread_mutex_lock(&k->mu);
     while (!k->done && pthread_cond_timedwait(&k->cv, &k->mu, &ts) != ETIMEDOUT) {}
     int res = k->done ? k->res : -5;
+    if (res == -6) res = -5, *ue = k->err;
+    else if (res == -5) *ue = KU_LATE;
     pthread_mutex_unlock(&k->mu);
     ksend_unref(k);  /* a late sender's send is closed by the keeper (keep_drain) */
-    if (res == -5) snprintf(why, wn, "its sender did not answer within 2 s");
     return res;
 }
 
@@ -2420,25 +2446,27 @@ static int ksend_run(int fd, const char *m, char *why, size_t wn)
  * backlog, the request is made anyway (the keeper closes them all, finds
  * nothing of ours) and the send is tried once more. The slot; -1; -2 (no
  * answer in 2 s); -4: fd is not open (the app closed it: nothing to keep);
- * or -5: refused (why; see ksend_run). */
-static int keep_sock(int fd, char kind, char *why, size_t wn)
+ * or -5: this handoff failed (*ue; see ksend_run). */
+static int keep_sock(int fd, char kind, int *ue)
 {
     if (!kaddr_len) return -1;
     for (int tries = 0;; tries++) {
         unsigned long long hid = __atomic_add_fetch(&khand_gen, 1, __ATOMIC_SEQ_CST);
         char m[32];
         snprintf(m, sizeof(m), "k %llu", hid);
-        int res = ksend_run(fd, m, why, wn);
+        int res = ksend_run(fd, m, ue);
         if (res == 0) return kreq(KQ_H, KQ_KEEP_S, fd, kind, hid, 2000);
         if (res != -3 || tries) return res == -3 ? -1 : res;
         if (kreq(KQ_H, KQ_KEEP_S, fd, kind, hid, 2000) == -2) return -2;  /* clears the backlog */
     }
 }
 
-/* A handoff refused (keep_sock -5): its export has no reference the keeper
- * holds, so the app's copies of it cannot be told, and this process is
- * not checkpointed from then on (keeper_health refuses "quiesce" and
- * "void"). The keeper stays up and later handoffs go on. */
+/* A sender that could not close its copy of the app's table: copies of
+ * the app's files stay in a table a checkpoint would miss, for good, so
+ * this process is not checkpointed from then on (keeper_health refuses
+ * "quiesce" and "void"). A handoff that fails (keep_sock -5) is not this:
+ * only its object is unkept (struct exp, ucopy, rref: uerr), refused
+ * while it lives. The keeper stays up and later handoffs go on. */
 static int khand_refused;
 static char khand_why[160];
 static pthread_mutex_t khand_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -2449,35 +2477,43 @@ static void mark_handoff_refused(const char *why)
     if (first) snprintf(khand_why, sizeof(khand_why), "%s", why);
     __atomic_store_n(&khand_refused, 1, __ATOMIC_SEQ_CST);
     pthread_mutex_unlock(&khand_mu);
-    logf_("fd identity: a handoff was refused (%s): the export has no reference, this process cannot be "
-          "checkpointed; the keeper stays up", why);
+    logf_("fd identity: %s: this process cannot be checkpointed; the keeper stays up", why);
 }
 
-/* Hand fd to the keeper: its slot there (gen: the keeper's), or -1 (no
- * reference: KS_BROKEN after, or a refused handoff marked
- * (mark_handoff_refused); nothing is kept in the app's table instead;
- * except for an fd the app has closed, which has nothing to keep). Each
+/* Hand fd to the keeper: its slot there (gen: the keeper's); -1 (no
+ * reference: the keeper failed, KS_BROKEN after; or an fd the app has
+ * closed, which has nothing to keep); or -3: this handoff failed, *ue
+ * says why (unkept_why), and only its object is unkept: the caller
+ * records it so, and "quiesce" refuses while it lives. Nothing is kept in
+ * the app's table instead. A failure of the keeper itself (its thread,
+ * its table, its listening socket, an answer it did not give) is
+ * KS_BROKEN; a sender's (EMFILE, ENFILE, ENOMEM, EAGAIN in its copy of
+ * the app's table, or KSEND_MAX senders still closing) is the object's. Each
  * request to the keeper waits at most 2 s, kqmu included (kreq), and each
  * sender's answer 2 s: 12 s in the worst case, a pidfd_getfd that failed
  * then a socket handoff that met a full backlog and sent again; after kmu,
  * which the control thread waits at most 2 s for. An app thread is here
  * only through an entry point, which is not cancellable (NOCANCEL). */
-static int keep_fd(int fd, char kind, unsigned *gen)
+static int keep_fd(int fd, char kind, unsigned *gen, int *ue)
 {
     int slot = -1;
-    *gen = 0;
+    *gen = 0, *ue = 0;
     if (fd < 0) return -1;
     if (kmu_lock()) return -1;
-    char why[160] = "";
     if (keeper_start(fd) == KS_UP) {
         slot = kmode_p ? kreq(KQ_H, KQ_KEEP, fd, kind, 0, 2000) : KR_SOCKET;
-        if (slot == KR_SOCKET) slot = keep_sock(fd, kind, why, sizeof(why));
+        if (slot == KR_SOCKET) slot = keep_sock(fd, kind, ue);
         *gen = __atomic_load_n(&keep_gen, __ATOMIC_SEQ_CST);
-        if (slot == -5) mark_handoff_refused(why);
-        else if (slot < 0 && slot != -4)
+        if (slot == -5) {
+            char w[120];
+            unkept_why(*ue, w, sizeof(w));
+            logf_("fd identity: a handoff to the keeper failed (%s): that %s is unkept, and \"quiesce\" refuses while "
+                  "it lives; the keeper stays up", w, kind == 'e' ? "export" : kind == 'u' ? "import" : "verbs file");
+            slot = -3;
+        } else if (slot < 0 && slot != -4)
             kset(KS_BROKEN, slot == -2 ? "the keeper did not take a reference within 2 s"
                                        : "the keeper could not take a reference");
-        if (slot < 0) slot = -1;
+        if (slot < 0 && slot != -3) slot = -1;
     }
     pthread_mutex_unlock(&kmu);
     return slot;
@@ -2508,7 +2544,7 @@ static int kref_same(int fd, int slot, unsigned gen)
 }
 
 /* NCCL's verbs files, handed over as libnvsnap_ibv opens them (rmu). */
-struct rref { int fd, slot; unsigned gen; };
+struct rref { int fd, slot; unsigned gen; int uerr; /* as in struct exp */ };
 VEC(struct rref, rrefs);
 static pthread_mutex_t rmu = PTHREAD_MUTEX_INITIALIZER;
 
@@ -2519,12 +2555,12 @@ __attribute__((visibility("default"))) void nvsnap_gpushare_rdma_fd(int fd, int 
     NOCANCEL;
     if (fd < 0) return;
     unsigned gen = 0;
-    int slot = open ? keep_fd(fd, 'r', &gen) : -1, old = -1;
+    int ue = 0, slot = open ? keep_fd(fd, 'r', &gen, &ue) : -1, old = -1;
     unsigned ogen = 0;
     pthread_mutex_lock(&rmu);
     for (int i = 0; i < n_rrefs; i++)
         if (rrefs[i].fd == fd) { old = rrefs[i].slot, ogen = rrefs[i].gen; DEL(rrefs, i); break; }
-    if (open) PUSH(rrefs, ((struct rref){ fd, slot, gen }));
+    if (open) PUSH(rrefs, ((struct rref){ fd, slot < 0 ? -1 : slot, gen, slot == -3 ? ue : 0 }));
     pthread_mutex_unlock(&rmu);
     keep_drop(old, ogen);
 }
@@ -2572,8 +2608,10 @@ static int exp_same(int i, int fd)
  * into u. Before mu: keep_fd takes kmu. */
 static void ucopy_keep(int fd, struct ucopy *u)
 {
-    u->slot = keep_fd(fd, 'u', &u->gen);
+    int ue = 0;
+    u->slot = keep_fd(fd, 'u', &u->gen, &ue);
     u->kept = u->slot >= 0;
+    u->uerr = u->slot == -3 ? ue : 0;  /* its handoff failed: refused while it lives (shared_refusal) */
 }
 
 /* The keeper drops u, if that keeper is still there. Without kmu
@@ -2807,6 +2845,7 @@ static void void_one(const char *name, int dirfd, void *arg)
  * pinned the memory "release" freed, and CRIU cannot dump them. Then the
  * keeper drops every reference and exits. Takes neither mu nor kmu: a
  * frozen app thread may hold them. */
+static void refuse_unkept(char *reply, size_t n);
 static void do_void(char *reply, size_t n, const char *arg)
 {
     char why[96];
@@ -2817,7 +2856,18 @@ static void do_void(char *reply, size_t n, const char *arg)
         snprintf(reply, n, "err keeper %s: the app's copies of its exports cannot be told", why);
         return;
     }
-    if (!__atomic_load_n(&void_armed, __ATOMIC_SEQ_CST)) { snprintf(reply, n, "ok not released"); return; }
+    if (!__atomic_load_n(&void_armed, __ATOMIC_SEQ_CST)) {
+        /* Unarmed: the app is not frozen, so the state lock can be waited
+         * for (2 s); an unkept object refuses as at "quiesce". (Armed,
+         * "release" has refused one already, and nothing is exported or
+         * opened since: the gates are closed.) */
+        if (lock_ctl()) { snprintf(reply, n, "err busy (state lock)"); return; }
+        reply[0] = 0;
+        refuse_unkept(reply, n);
+        pthread_mutex_unlock(&mu);
+        if (!reply[0]) snprintf(reply, n, "ok not released");
+        return;
+    }
     struct frz f = { arg ? atoi(arg) : 0, 0, 0, 0 };
     if (each_entry("/proc/self/task", frozen_one, &f) || f.bad) {
         snprintf(reply, n, f.bad ? "err not frozen (thread %d is in state %c)" : "err not frozen (threads unreadable)",
@@ -3586,9 +3636,54 @@ static int id_live(unsigned long long id)
  * its base shape, the app's one reference to it as it was created, and
  * imports whose exporter is known. Anything else refuses, and the process
  * starts cold: nothing is touched (mu held; the reason in reply). */
+/* Is unkept export i still live (mu held)? An id-less one is removed at
+ * its release; one with an id lives while its id is registered (a
+ * multicast object's: while its creator's object lives). */
+static int unkept_exp_live(int i)
+{
+    if (!exps[i].id) return 1;
+    if (exps[i].mc) {
+        for (int k = 0; k < n_mcs; k++)
+            if (mcs[k].creator && mcs[k].key == exps[i].id) return !mcs[k].dead && mc_live(k);
+        return 0;
+    }
+    for (int x = 0; x < n_xregs; x++) if (xregs[x].id == exps[i].id) return 1;
+    return 0;
+}
+
+/* An object whose handoff to the keeper failed (uerr) and still lives:
+ * the app's copies of it could not be told at "void". Refused, naming it;
+ * the refusal goes with the object (mu held; rmu after it). */
+static void refuse_unkept(char *reply, size_t n)
+{
+    char w[120];
+    for (int i = 0; !reply[0] && i < n_exps; i++)
+        if (exps[i].slot < 0 && exps[i].uerr && unkept_exp_live(i)) {
+            unkept_why(exps[i].uerr, w, sizeof(w));
+            snprintf(reply, n, "err unkept export (%s %llu): its fd's handoff to the keeper failed (%s), so the app's "
+                     "copies of it cannot be told", exps[i].id ? "id" : "handle",
+                     exps[i].id ? exps[i].id : (unsigned long long)exps[i].h, w);
+        }
+    for (int i = 0; !reply[0] && i < n_imps; i++)
+        if (!imps[i].released && imp_live(i) && !imps[i].peer && !imps[i].uc.kept && imps[i].uc.uerr) {
+            unkept_why(imps[i].uc.uerr, w, sizeof(w));
+            snprintf(reply, n, "err unkept import of handle %llu: its fd's handoff to the keeper failed (%s), so its "
+                     "exporter cannot be asked", (unsigned long long)imps[i].app_h, w);
+        }
+    pthread_mutex_lock(&rmu);
+    for (int i = 0; !reply[0] && i < n_rrefs; i++)
+        if (rrefs[i].slot < 0 && rrefs[i].uerr) {
+            unkept_why(rrefs[i].uerr, w, sizeof(w));
+            snprintf(reply, n, "err unkept verbs file %d: its handoff to the keeper failed (%s), so it cannot be "
+                     "told from another file at that number", rrefs[i].fd, w);
+        }
+    pthread_mutex_unlock(&rmu);
+}
+
 static void shared_refusal(char *reply, size_t n)
 {
     int remote_ok = fabric_path();
+    refuse_unkept(reply, n);
     /* Not asked of the driver: a handle the app may have freed is never
      * passed to it (see export_id). */
     /* Unmapped while the app holds it (changed): the driver's checkpoint
@@ -6188,16 +6283,21 @@ static CUresult mem_export(void *sh, CUmemGenericAllocationHandle h, CUmemAlloca
         start_ctl();
         /* Its reference, kept by the keeper (before mu: see kmu). */
         unsigned gen = 0;
-        int slot = keep_fd(*(int *)sh, 'e', &gen);  /* -1: KS_BROKEN, and nothing is kept */
+        int ue = 0, slot = keep_fd(*(int *)sh, 'e', &gen, &ue);  /* -1: KS_BROKEN, and nothing is kept */
+        /* -3: its handoff failed; recorded unkept (slot -1, uerr), and
+         * "quiesce" refuses while it lives (refuse_unkept) */
+        int uk = slot == -3;
+        if (uk) slot = -1;
         CUdeviceptr va = 0;
         pthread_mutex_lock(&mu);
         if (mc >= 0) {
             /* Ids are per creator: a re-export by an importer stays
              * unregistered, so its importers' checkpoint is refused. */
-            int keep = mcs[mc].creator && slot >= 0;
+            int keep = mcs[mc].creator && (slot >= 0 || uk);
             /* No memory: not recorded (untracked: quiesce refuses); its
              * references go below. */
-            if (keep && TRY_PUSH(exps, ((struct exp){ .id = mcs[mc].key, .mc = 1, .slot = slot, .gen = gen })))
+            if (keep && TRY_PUSH(exps, ((struct exp){ .id = mcs[mc].key, .mc = 1, .slot = slot, .gen = gen,
+                                                      .uerr = uk ? ue : 0 })))
                 keep = 0;
             pthread_mutex_unlock(&mu);
             if (!keep) keep_drop(slot, gen);
@@ -6209,11 +6309,11 @@ static CUresult mem_export(void *sh, CUmemGenericAllocationHandle h, CUmemAlloca
          * find no exporter, and checkpoint is refused. */
         /* No id (out of memory): it keeps its handle, so w_release still finds it. */
         unsigned long long id = va ? xreg_id(va, 0) : 0;
-        int keep = slot >= 0;
+        int keep = slot >= 0 || uk;
         /* No memory: not recorded (untracked: quiesce refuses); its
          * references go after mu. */
         if (keep && TRY_PUSH(exps, ((struct exp){ .id = id, .h = id ? 0 : h, .slot = slot, .gen = gen,
-                                                  .agen = id ? 0 : agen_of(h) })))
+                                                  .agen = id ? 0 : agen_of(h), .uerr = uk ? ue : 0 })))
             keep = 0;
         pthread_mutex_unlock(&mu);
         if (!keep) keep_drop(slot, gen);

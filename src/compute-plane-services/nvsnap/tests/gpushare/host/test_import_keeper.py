@@ -69,6 +69,10 @@ PROBE = r'''
 #include <unistd.h>
 static void drop_hook(void);
 #define GPUSHARE_IMPORT_DROP_HOOK() drop_hook()
+/* "burst": a handoff's sender waits here, before it closes its copy of
+ * the app's table, while ksend_hold is set (a slow close: many app fds). */
+static volatile int ksend_hold;
+#define GPUSHARE_KSEND_CLOSE_HOOK() do { while (__atomic_load_n(&ksend_hold, __ATOMIC_SEQ_CST)) usleep(1000); } while (0)
 /* R1': every close, dup2/dup3 target and write the shim makes is checked
  * against the numbers the app owns (app_owned, set by the "appowned"
  * case). The shim is compiled with these in place of the libc calls. */
@@ -132,6 +136,30 @@ static int deny_kcmp(void)
     struct sock_fprog p = { 4, f };
     if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)) return -1;
     return (int)syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_TSYNC, &p);
+}
+/* Deny syscalls nrs (EPERM) for every thread: "nogetfd" denies
+ * pidfd_getfd (the socket handoff), "rtd" also kcmp (containerd's and
+ * Docker's RuntimeDefault without CAP_SYS_PTRACE). */
+static int deny_nrs(int n, const int *nrs)
+{
+    struct sock_filter f[16];
+    int k = 0;
+    f[k++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr));
+    for (int i = 0; i < n; i++) {
+        f[k++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, nrs[i], 0, 1);
+        f[k++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM);
+    }
+    f[k++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
+    struct sock_fprog p = { (unsigned short)k, f };
+    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)) return -1;
+    return (int)syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_TSYNC, &p);
+}
+static int deny_env(const char *env)
+{
+    static const int getfd[] = { SYS_pidfd_getfd }, both[] = { SYS_kcmp, SYS_pidfd_getfd };
+    if (!strcmp(env, "nogetfd")) return deny_nrs(1, getfd);
+    if (!strcmp(env, "rtd")) return deny_nrs(2, both);
+    return 0;
 }
 /* The numbers open in this process's (the app's) table, but the
  * directory's own: in fds[] (1 each), and how many. */
@@ -371,6 +399,7 @@ int main(int argc, char **argv)
     int nokcmp = argc > 2 && !strcmp(argv[2], "nokcmp");
     char rep[512];
     if (nokcmp && deny_kcmp()) return 3;
+    if (argc > 2 && deny_env(argv[2])) return 3;
     if (!strcmp(c, "emfile")) {
         /* The review's probe, at 1000 cycles: 96 fds, then the app's pipe2. */
         limit96();
@@ -703,6 +732,74 @@ int main(int argc, char **argv)
                touched_fd, touched_how[0] ? touched_how : "none", changed, cst, all);
         return 0;
     }
+    if (!strcmp(c, "fulltable") || !strcmp(c, "burst")) {
+        /* argv[2]: none, nogetfd or rtd; argv[3]: import or export.
+         * fulltable: the app's table is full at the moment it imports or
+         * exports (a sender's socket: EMFILE in its copy of the table),
+         * then the app frees its fds. burst: five handoffs while the
+         * earlier senders are still closing their copies (a slow close,
+         * held by the hook): the fifth is refused at once (KSEND_MAX).
+         * Then: the keeper's state; "void 0" and "quiesce" while the
+         * object lives; and both again once it is released and the app
+         * has freed its fds. */
+        int imp = argc > 3 && !strcmp(argv[3], "import"), burst = !strcmp(c, "burst");
+        limit96();
+        start_ctl();
+        CUmemAllocationProp pr = { .type = CU_MEM_ALLOCATION_TYPE_PINNED,
+                                   .requestedHandleTypes = CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR,
+                                   .location = { .type = CU_MEM_LOCATION_TYPE_DEVICE, .id = 0 } };
+        { CUmemGenericAllocationHandle h = 0; int fd = -1;  /* the keeper up first */
+          if (w_mem_create(&h, 2 << 20, &pr, 0) || w_export(&fd, h, CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR, 0)) return 3;
+          close(fd); w_release(h); }
+        for (int i = 0; i < 3000 && __atomic_load_n(&ksenders, __ATOMIC_SEQ_CST); i++) usleep(1000);
+        settled_count();
+        int nobj = burst ? 5 : 1, fds[8], xs[8], fill[128], nf = 0;
+        CUmemGenericAllocationHandle hs[8] = { 0 };
+        CUresult r = CUDA_SUCCESS;
+        for (int i = 0; i < nobj; i++) fds[i] = xs[i] = -1;
+        if (burst) __atomic_store_n(&ksend_hold, 1, __ATOMIC_SEQ_CST);
+        else {
+            if (imp && (xs[0] = memfd_create("peer-export", MFD_CLOEXEC)) < 0) return 3;
+            for (;;) { int f = open("/dev/null", O_RDONLY | O_CLOEXEC); if (f < 0) break; fill[nf++] = f; }
+            if (!imp && nf) close(fill[--nf]);  /* a slot for the driver's fd */
+        }
+        for (int i = 0; i < nobj; i++) {
+            CUresult ri;
+            if (imp) {
+                if (xs[i] < 0 && (xs[i] = memfd_create("peer-export", MFD_CLOEXEC)) < 0) return 3;
+                ri = w_import(&hs[i], (void *)(uintptr_t)xs[i], CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR);
+            } else {
+                if (w_mem_create(&hs[i], 2 << 20, &pr, 0)) return 3;
+                ri = w_export(&fds[i], hs[i], CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR, 0);
+            }
+            if (ri) r = ri;
+        }
+        while (nf) close(fill[--nf]);
+        __atomic_store_n(&ksend_hold, 0, __ATOMIC_SEQ_CST);
+        for (int i = 0; i < 3000 && __atomic_load_n(&ksenders, __ATOMIC_SEQ_CST); i++) usleep(1000);
+        char v1[256] = "", q1[256] = "", v2[256] = "", q2[256] = "", r3[256];
+        int kept = 0;
+        pthread_mutex_lock(&klmu);
+        for (int i = 0; i < n_krefs; i++) kept += krefs[i].kind == (imp ? 'u' : 'e');
+        pthread_mutex_unlock(&klmu);
+        const char *ks = kstate_name[kget()];
+        ctl("void 0", v1, sizeof(v1));
+        ctl("hold", r3, sizeof(r3)), ctl("quiesce", q1, sizeof(q1)), ctl("resume", r3, sizeof(r3));
+        /* the app is done with them, and frees its fds */
+        for (int i = 0; i < nobj; i++) {
+            if (fds[i] >= 0) close(fds[i]);
+            if (hs[i]) w_release(hs[i]);
+            if (xs[i] >= 0) close(xs[i]);
+        }
+        urefs_settle(0);
+        ctl("void 0", v2, sizeof(v2));
+        ctl("hold", r3, sizeof(r3)), ctl("quiesce", q2, sizeof(q2)), ctl("resume", r3, sizeof(r3));
+        sp(v1), sp(q1), sp(v2), sp(q2);
+        printf("call=%d kept=%d kstate=%s kstate_after=%s refused_all=%d void1=%.150s quiesce1=%.150s void2=%.60s "
+               "quiesce2=%.60s\n", r, kept, ks, kstate_name[kget()], __atomic_load_n(&khand_refused, __ATOMIC_SEQ_CST),
+               v1, q1, v2, q2);
+        return 0;
+    }
     if (!strcmp(c, "leasefork")) {
         /* An ordinary app: the control thread ends a lease ("resume" after
          * "hold"); between its close of the lease pidfd and anything after
@@ -932,6 +1029,40 @@ class ImportKeeper(unittest.TestCase):
         closed when the request ends. See docs/design/GPUSHARE.md, Known
         limits, "fd ownership (R1')"."""
         print("peer:", self.probe("peerreuse"))
+
+    # A handoff that fails leaves only its object unkept (review of
+    # 35c526d73, F2 and F3): "void 0" and "quiesce" refuse, naming it, while
+    # it lives, and pass once it is released; the keeper stays up.
+
+    def check_unkept(self, case, env, what, why):
+        out = self.probe(case, env, what)
+        self.assertEqual(out["call"], "0", "the app's call failed: %s" % out)
+        self.assertEqual((out["kstate"], out["kstate_after"], out["refused_all"]), ("up", "up", "0"),
+                         "one object's failed handoff marked the whole process: %s" % out)
+        for k in ("void1", "quiesce1"):
+            self.assertTrue(out[k].startswith("err_unkept_%s_" % what), "%s did not name the unkept %s: %s" % (k, what, out))
+            self.assertIn(why, out[k], out)
+        self.assertEqual(out["void2"], "ok_not_released", "the refusal outlived the %s: %s" % (what, out))
+        self.assertEqual(out["quiesce2"], "ok_quiesced", "the refusal outlived the %s: %s" % (what, out))
+        return out
+
+    def test_a_full_fd_table_at_a_socket_handoff_leaves_only_that_object_unkept(self):
+        for env in ("nogetfd", "rtd"):
+            for what in ("import", "export"):
+                with self.subTest(env=env, what=what):
+                    self.check_unkept("fulltable", env, what, "Too_many_open_files")
+
+    def test_a_handoff_refused_for_busy_senders_leaves_only_that_object_unkept(self):
+        for env in ("nogetfd", "rtd"):
+            for what in ("import", "export"):
+                with self.subTest(env=env, what=what):
+                    out = self.check_unkept("burst", env, what, "4_earlier_handoffs'_senders")
+                    self.assertEqual(out["kept"], "4", out)
+
+    def test_a_full_fd_table_with_pidfd_getfd_keeps_the_object(self):
+        out = self.probe("fulltable", "none", "export")
+        self.assertEqual((out["kept"], out["kstate"]), ("1", "up"), out)
+        self.assertEqual((out["void1"], out["quiesce1"]), ("ok_not_released", "ok_quiesced"), out)
 
     # A shim fd held in a global is swapped to -1 before it is closed
     # (shim_fd_close): a fork at any instant sees the open fd or -1.

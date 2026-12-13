@@ -1201,15 +1201,16 @@ int main(int argc, char **argv)
         if (x < 0) return 3;
         close(x);
         unsigned g = 0;
+        int ue = 0;
         double t0 = secs();
-        int k = keep_fd(x, 'e', &g);
+        int k = keep_fd(x, 'e', &g, &ue);
         double t1 = secs();
         /* and one with a lower number free (the handoff's socket lands
          * there, and the send fails) */
         int lo = dup(0), hi = dup(0);
         if (lo < 0 || hi < 0 || lo > hi) return 3;
         close(hi), close(lo);
-        int k2 = keep_fd(hi, 'e', &g);
+        int k2 = keep_fd(hi, 'e', &g, &ue);
         printf("req=%d req2=%d secs=%.2f kstate=%s\n", k, k2, t1 - t0, kst());
         return 0;
     }
@@ -2171,11 +2172,13 @@ class FdIdentity(unittest.TestCase):
         # blocks (FUSE, NFS) never holds the export. Four senders may be
         # left closing; the next handoffs are refused at once (capture
         # refused, the keeper up); once they finish, handoffs work again.
+        # A refused handoff leaves only its export unkept (review of
+        # 35c526d73, F3): see test_import_keeper.py, "burst".
         out = self.probe("slowflush")
         self.assertLess(float(out["worst"]), 0.5, "an export waited on a sender's close: %s" % out)
         self.assertEqual(out["kept"], "111100", "four kept, then refused: %s" % out)
         self.assertEqual((out["blocked"], out["kstate"]), ("4", "up"), out)
-        self.assertTrue(out["quiesce"].startswith("err_keeper_handoff_refused"), out)
+        self.assertTrue(out["quiesce"].startswith("err_keeper_busy_(4_handoff_senders"), out)
         self.assertEqual((out["after"], out["kstate2"]), ("1", "up"), "handoffs did not recover: %s" % out)
         self.assertLess(float(out["after_secs"]), 0.5, out)
 
@@ -2215,13 +2218,15 @@ class FdIdentity(unittest.TestCase):
         # Review of #4189 (pass 22): a handoff given up after 2 s (refused)
         # whose sender then sends after all: the next handoff keeps its own
         # file, not the late one's, and the late one is counted stale. The
-        # refused one keeps the process from being checkpointed.
+        # refused one is unkept: it keeps the process from being
+        # checkpointed while it lives, naming it.
         out = self.probe("stalehand")
         self.assertEqual((out["a"], out["late"], out["b"], out["kstate"]), ("1", "1", "1", "up"), out)
         self.assertEqual((out["kept"], out["is_b"], out["is_a"]), ("1", "1", "0"),
                          "the next handoff took the late one's file: %s" % out)
         self.assertEqual(out["stale"], "1", out)
-        self.assertTrue(out["quiesce"].startswith("err_keeper_handoff_refused"), out)
+        self.assertTrue(out["quiesce"].startswith("err_unkept_export_(handle_9)"), out)
+        self.assertIn("did_not_answer_within_2_s", out["quiesce"], out)
 
     def test_cancelled_app_thread_in_a_handoff_leaves_nothing_held(self):
         # Review of #4189 (pass 21, N0): an app thread cancelled while it
