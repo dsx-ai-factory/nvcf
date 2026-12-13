@@ -94,3 +94,37 @@ func TestStartupThawsAHoldUnderAPreviousCheckpointDir(t *testing.T) {
 		t.Errorf("the pod an older agent held stays frozen after startup (cgroup.freeze=%q)", got)
 	}
 }
+
+// A private directory that cannot be made private blocks the agent: up,
+// not ready, as for its data on the image filesystem, not a crash loop.
+func TestStartupVerdict_PrivateDirUnsafeBlocks(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "elsewhere")
+	if err := os.Mkdir(target, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "tool-logs")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	cfg := agent.Config{CheckpointDir: filepath.Join(dir, "ckpt"), ToolLogDir: link + "/"}
+	v := startupVerdict(cfg, agent.DataFSCheck{})
+	if v.Ready || v.Result != agent.DataFSPrivateDirUnsafe {
+		t.Fatalf("verdict %+v: want blocked, %s", v, agent.DataFSPrivateDirUnsafe)
+	}
+	served := false
+	serve := func(_ context.Context, _ string, got agent.DataFSVerdict) error {
+		served = got.Result == agent.DataFSPrivateDirUnsafe
+		return nil
+	}
+	if err := runDataFSBlocked(context.Background(), cfg, v, nil, logrus.NewEntry(logrus.New()), serve); err != nil || !served {
+		t.Fatalf("the blocked agent did not serve its probes with the verdict (%v)", err)
+	}
+	if fi, err := os.Stat(target); err != nil || fi.Mode().Perm() != 0o755 {
+		t.Errorf("the symlink's target was changed: %v %v", fi.Mode(), err)
+	}
+	// A tool log it can make private goes on to the data filesystem check.
+	if v := startupVerdict(agent.Config{CheckpointDir: filepath.Join(dir, "ckpt"), ToolLogDir: filepath.Join(dir, "tl")}, agent.DataFSCheck{}); v.Result == agent.DataFSPrivateDirUnsafe {
+		t.Errorf("a private tool log blocked the agent: %+v", v)
+	}
+}

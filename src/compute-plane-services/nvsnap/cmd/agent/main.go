@@ -409,13 +409,10 @@ func main() {
 	if err := config.CheckToolLogDir(); err != nil {
 		logrus.WithError(err).Fatal("invalid tool log directory")
 	}
-	if err := config.SecurePrivateDirs(); err != nil {
-		logrus.WithError(err).Fatal("cannot make the tool log and rails jobs directories private")
-	}
-
-	// Before anything writes data: refuse to run with the data on the
-	// runtime's image filesystem. A blocked agent stays alive and not
-	// ready, so the pod shows why instead of restarting in a loop.
+	// Before anything writes data: refuse to run with a private directory
+	// that cannot be made private, or with the data on the runtime's image
+	// filesystem. A blocked agent stays alive and not ready, so the pod
+	// shows why instead of restarting in a loop.
 	fsCheck := agent.DataFSCheck{
 		DataDirs:     config.DataDirs(),
 		ImageStorage: agent.ImageStorageCandidates(*imageStorageDir),
@@ -423,15 +420,18 @@ func main() {
 		HostRoot:     *hostRootDir,
 		Allow:        *allowDataOnImageFS,
 	}
-	verdict := agent.CheckDataFS(fsCheck)
+	verdict := startupVerdict(config, fsCheck)
 	agent.ReportDataFS(verdict, fsCheck, log.WithField("subsys", "data-fs"))
 	agent.ReportDataFSSizes(fsCheck, log.WithField("subsys", "data-fs"))
 	if !verdict.Ready {
 		ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 		defer cancel()
 		// The verdict's details go to the tool log on the node; its event
-		// and replies name it.
-		agent.ConfigureToolLog(config)
+		// and replies name it. Not when the tool log is what could not be
+		// made private: nothing is written there.
+		if verdict.Result != agent.DataFSPrivateDirUnsafe {
+			agent.ConfigureToolLog(config)
+		}
 		kc := recordDataFSBlocked(ctx, config.NodeName, verdict, log.WithField("subsys", "data-fs"))
 		if err := runDataFSBlocked(ctx, config, verdict, kc, log.WithField("subsys", "data-fs"), agent.ServeDataFSBlocked); err != nil {
 			log.WithError(err).Fatal("data filesystem guard: serving probes failed")
@@ -459,6 +459,16 @@ func main() {
 	if err := a.Run(ctx); err != nil {
 		log.WithError(err).Fatal("Agent failed")
 	}
+}
+
+// startupVerdict is whether the agent may run: its private directories
+// made private (Config.SecurePrivateDirs), then its data off the image
+// filesystem (agent.CheckDataFS).
+func startupVerdict(config agent.Config, fsCheck agent.DataFSCheck) agent.DataFSVerdict {
+	if err := config.SecurePrivateDirs(); err != nil {
+		return agent.PrivateDirsVerdict(err)
+	}
+	return agent.CheckDataFS(fsCheck)
 }
 
 // runDataFSBlocked runs a blocked agent: first it releases what an earlier

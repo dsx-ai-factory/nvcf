@@ -68,11 +68,23 @@ const (
 	DataFSUnknown = "unknown"
 	// DataFSUnknownAllowed: as DataFSUnknown, with the escape hatch set.
 	DataFSUnknownAllowed = "unknown_allowed"
+	// DataFSPrivateDirUnsafe: a private directory (the tool log, the rails
+	// jobs) could not be made private (Config.SecurePrivateDirs); the
+	// agent does not run.
+	DataFSPrivateDirUnsafe = "private_dir_unsafe"
 )
 
 // DataFSResults lists every result, so that each series exists from the
 // first scrape and an alert on one does not misfire as absent.
-var DataFSResults = []string{DataFSOK, DataFSShared, DataFSOnImage, DataFSOnImageAllowed, DataFSUnknown, DataFSUnknownAllowed}
+var DataFSResults = []string{DataFSOK, DataFSShared, DataFSOnImage, DataFSOnImageAllowed, DataFSUnknown, DataFSUnknownAllowed, DataFSPrivateDirUnsafe}
+
+// PrivateDirsVerdict is the blocked verdict of a private directory that
+// could not be made private (err, from Config.SecurePrivateDirs): the
+// agent stays up and not ready, as for its data on the image filesystem,
+// rather than restart in a loop.
+func PrivateDirsVerdict(err error) DataFSVerdict {
+	return DataFSVerdict{Result: DataFSPrivateDirUnsafe, Reason: "a private directory cannot be made private: " + err.Error()}
+}
 
 // DataDir is one nvsnap data directory, as the agent sees it.
 type DataDir struct {

@@ -110,6 +110,8 @@ func dataFSResult(r string) report.Safe {
 		return report.Msg(DataFSUnknown)
 	case DataFSUnknownAllowed:
 		return report.Msg(DataFSUnknownAllowed)
+	case DataFSPrivateDirUnsafe:
+		return report.Msg(DataFSPrivateDirUnsafe)
 	}
 	return report.Msg("other")
 }

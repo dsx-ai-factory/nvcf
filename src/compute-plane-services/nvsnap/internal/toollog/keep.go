@@ -156,6 +156,8 @@ func removeIfEmpty(dir string) {
 // descriptor of the directory itself. An error means dir cannot be made
 // private.
 func SecureDir(dir string) error {
+	// A trailing "/" would make the open follow a symlink.
+	dir = filepath.Clean(dir)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
@@ -173,8 +175,10 @@ func SecureDir(dir string) error {
 			return fmt.Errorf("toollog: %s is owned by uid %d, not %d: %w", dir, st.Uid, uid, err)
 		}
 	}
-	if err := syscall.Fchmod(fd, 0o700); err != nil {
-		return fmt.Errorf("toollog: chmod %s 0700: %w", dir, err)
+	if st.Mode&0o7777 != 0o700 {
+		if err := syscall.Fchmod(fd, 0o700); err != nil {
+			return fmt.Errorf("toollog: chmod %s 0700: %w", dir, err)
+		}
 	}
 	return nil
 }

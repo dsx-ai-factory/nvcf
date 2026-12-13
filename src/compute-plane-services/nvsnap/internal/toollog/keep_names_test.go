@@ -134,6 +134,23 @@ func TestSecureDir(t *testing.T) {
 	if err := SecureDir(link); err == nil {
 		t.Error("a symlink was taken as the directory")
 	}
+	target := filepath.Join(t.TempDir(), "target")
+	if err := os.Mkdir(target, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(target, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	slashLink := filepath.Join(t.TempDir(), "slash")
+	if err := os.Symlink(target, slashLink); err != nil {
+		t.Fatal(err)
+	}
+	if err := SecureDir(slashLink + "/"); err == nil {
+		t.Error("a symlink named with a trailing slash was taken as the directory")
+	}
+	if fi, err := os.Stat(target); err != nil || fi.Mode().Perm() != 0o755 {
+		t.Errorf("the symlink's target was changed: %v %v", fi.Mode(), err)
+	}
 }
 
 // KeepFailed counts every file it could not keep: with no tool log, with
