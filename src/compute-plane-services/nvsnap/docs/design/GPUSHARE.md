@@ -172,7 +172,11 @@ nvsnap-result v1 {"verb":"suspend","outcome":"failed","source":"resumed","class"
 - A holder publishes every pid's marker before it reports success; one it
   cannot write rolls the suspend back under the run locks and removes the
   markers: `failed`/`resumed`/`state`, or `unknown` if a marker cannot be
-  removed (`suspended`/`rollback` if the rollback fails).
+  removed (`suspended`/`rollback` if the rollback fails). So does an
+  identity it cannot verify: the holder records every pid's start time
+  before it asks anything and reads it again for the marker, and its own
+  too; one that cannot be read, or that changed (the pid is gone), writes
+  no marker. A marker never carries a start time of 0.
 - A holder marker is removed only by its holder, after a completed resume
   or stop. A marker still there means neither completed, whether or not
   its holder is alive, so no run clears it. A `suspend` of a group in
@@ -197,6 +201,10 @@ nvsnap-result v1 {"verb":"suspend","outcome":"failed","source":"resumed","class"
   - a holder that resumes or stops the pids but cannot remove a marker
     reports `unknown`, and the tool fails as `unknown`/`holder` (a marker
     still says the pids are held, by a holder that is gone);
+  - a stop whose holder cannot confirm that every pid stopped fails as
+    `unknown`/`holder`: the holder has detached, removed the markers and
+    exited, so nothing holds the pids. A `resume` whose restore fails
+    stays `suspended`/`restore`: the live holder keeps the freeze;
   - a holder whose start time differs (or that is gone) is never
     signalled: `resume` and `stop` fail as `unknown`/`holder`.
 - One run at a time per pid: `suspend`, a `resume` with no holder, and
@@ -226,7 +234,12 @@ nvsnap-result v1 {"verb":"suspend","outcome":"failed","source":"resumed","class"
   answers in `STATE_DIR/req-<id>.reply`, `<ok|fail|unknown> <resume|stop> <id>`,
   published whole (`rename`). The caller takes only a reply with its own
   operation and id, and removes only its own reply file, so concurrent or
-  later requests on the same pids never read or delete each other's.
+  later requests on the same pids never read or delete each other's. A
+  reply published after its caller gave up is never read: each request
+  removes `req-*.reply` (and `.reply.tmp`) files older than an hour
+  (`REPLY_MAX_AGE_S`), far above the longest wait for a reply (600 s for
+  a `resume`, 60 s for a `stop`, counted from the signal the reply
+  follows), so no caller still waiting loses its reply.
 - A pid that answered on its control socket earlier in the run and then
   cannot be reached (any `connect` error) is a failure, never a pid with
   no control socket: a quiesce's rollback that cannot reach it reports
