@@ -59,10 +59,11 @@ var (
 
 // railsPodScript is the rails pod's command: nvstor-peer serve in the
 // background ("$0" "$@"), and the loop that runs the jobs in jobsDir (the
-// pod's path) until it exits.
+// pod's path) until it exits. The jobs directory is 0700 and a job's own
+// files are made 0600 (umask 077 in a subshell) before the fetch writes
+// them; the fetch itself, and what it fetches, keep the pod's umask.
 func railsPodScript(jobsDir string) string {
-	return `umask 077
-J=` + jobsDir + `
+	return `J=` + jobsDir + `
 mkdir -p "$J" || exit 1
 chmod 700 "$J" || exit 1
 ulimit -l unlimited 2>/dev/null
@@ -78,6 +79,7 @@ while kill -0 $S 2>/dev/null; do
       IFS='
 '
       set -f
+      (umask 077; : >"$j.out"; : >"$j.log"; : >"$j.pid"; : >"$j.code")
       "$0" $(cat "$j.run") >"$j.out" 2>"$j.log" &
       echo $! >"$j.pid"
       wait $!

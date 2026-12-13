@@ -33,7 +33,8 @@ fetch)
   shift
   printf '%s\n' "$@" > "$FAKE_ARGS"
   case "$*" in *hang*) exec sleep 600 ;; esac
-  case "$*" in *hold*) echo "stderr RAILSCANARY9" >&2; echo "stdout RAILSCANARY9"
+  case "$*" in *hold*) [ -z "$FAKE_DATA" ] || echo data > "$FAKE_DATA"
+    echo "stderr RAILSCANARY9" >&2; echo "stdout RAILSCANARY9"
     while [ ! -e "$FAKE_RELEASE" ]; do sleep 0.05; done; exit 4 ;; esac
   case "$*" in *fail*) echo "stderr RAILSCANARY9" >&2; echo "stdout RAILSCANARY9"
     echo '{"ok":false,"exit_code":4,"error":"RAILSCANARY9 busy","error_kind":"unavailable"}'; exit 4 ;; esac
@@ -308,7 +309,8 @@ func canaryUnder(t *testing.T, dir, s string) bool {
 // private while the fetch runs: 0700 and 0600, though the kubelet made the
 // directory 0755 and the process umask is 022. The agent makes the
 // directory private at startup (SecurePrivateDirs) and the rails pod's
-// script sets umask 077.
+// script makes a job's files 0600 before the fetch writes them; the data
+// the fetch writes keeps the pod's umask.
 func TestRailsJob_PrivateWhileRunning(t *testing.T) {
 	if _, err := exec.LookPath("sh"); err != nil {
 		t.Skip("no shell")
@@ -341,8 +343,9 @@ func TestRailsJob_PrivateWhileRunning(t *testing.T) {
 	release := filepath.Join(dir, "release")
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
+	data := filepath.Join(dir, "fetched-data")
 	cmd := exec.CommandContext(ctx, "/bin/sh", "-c", railsPodScript(jobs), "nvstor-peer", "serve", "--root", a.config.CheckpointDir)
-	cmd.Env = append(os.Environ(), "PATH="+bin+":"+os.Getenv("PATH"), "FAKE_ARGS="+filepath.Join(dir, "fetch-args"), "FAKE_RELEASE="+release)
+	cmd.Env = append(os.Environ(), "PATH="+bin+":"+os.Getenv("PATH"), "FAKE_ARGS="+filepath.Join(dir, "fetch-args"), "FAKE_RELEASE="+release, "FAKE_DATA="+data)
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -371,6 +374,11 @@ func TestRailsJob_PrivateWhileRunning(t *testing.T) {
 		if fi, err := e.Info(); err == nil && fi.Mode().Perm()&0o077 != 0 {
 			t.Errorf("%s is %v while the fetch runs: want no access but the owner's", e.Name(), fi.Mode())
 		}
+	}
+	// What the fetch writes (its data) keeps the pod's umask: only the
+	// job's own files are private.
+	if fi, err := os.Stat(data); err != nil || fi.Mode().Perm() != 0o644 {
+		t.Errorf("the fetched data is %v (%v): want the pod's umask (0644), not the job files' 0600", fi, err)
 	}
 	if err := os.WriteFile(release, nil, 0o600); err != nil {
 		t.Fatal(err)
