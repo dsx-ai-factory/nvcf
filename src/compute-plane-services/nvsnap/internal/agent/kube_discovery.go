@@ -204,11 +204,9 @@ func (a *Agent) registrationsOf(ctx context.Context, pod *corev1.Pod, group []*c
 	return registrationsInGroup(pod, list.Items, group)
 }
 
-// registrationsIn is registrationsInGroup of pod alone: a group of one.
+// registrationsIn is registrationsInGroup of pod alone.
 func registrationsIn(pod *corev1.Pod, items []unstructured.Unstructured) (rankRegistrations, error) {
-	out, err := registrationsInGroup(pod, items, nil)
-	out.Group = groupOf([]*corev1.Pod{pod})
-	return out, err
+	return registrationsInGroup(pod, items, nil)
 }
 
 // registrationsInGroup is registrationsOf over the DynamoWorkerMetadata
@@ -226,7 +224,12 @@ func registrationsInGroup(pod *corev1.Pod, items []unstructured.Unstructured, gr
 	id := podIdentityOf(pod)
 	out.Hostname, out.Subdomain, out.Namespace, out.Node = id.Hostname, id.Subdomain, id.Namespace, id.Node
 	// Checked as a restore in place would move it: each member to itself.
+	// Pod alone is a group of one, whose map its record keeps (Group);
+	// a group's is kept by its caller, once.
 	check := id
+	if group == nil {
+		out.Group = groupOf([]*corev1.Pod{pod})
+	}
 	if len(group) > 0 {
 		ids := make([]podIdentity, len(group))
 		for i, g := range group {

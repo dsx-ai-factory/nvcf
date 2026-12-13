@@ -42,6 +42,7 @@ func TestNamespaceRestoreWritesRegistrationsInTheNewNamespace(t *testing.T) {
 	rec := nscapture.Record{Key: "ns2-x", State: nscapture.StateComplete, Namespace: "a", ServicesRecorded: true,
 		Slots:         []nscapture.Slot{{Group: "apps", Kind: "StatefulSet", Name: "etcd", Fingerprint: nscapture.FingerprintRule + "-f", Index: "0"}, {Group: "apps", Kind: "StatefulSet", Name: "w", Fingerprint: nscapture.FingerprintRule + "-f", Index: "0"}},
 		Checkpoints:   []string{"ck-etcd", "ck-w"},
+		GPU:           []bool{false, true}, // etcd a companion, as a capture records it
 		Registrations: []string{"", string(b)}}
 	d := map[string]string{}
 	rec.Encode(d)
