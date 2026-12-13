@@ -199,11 +199,19 @@ last), registers it in the catalog as a checkpoint held by its node (only with a
 rank complete. A failed registration is logged and the rank is still recorded complete; other nodes then cannot fetch
 the capture, and a pod there waits for it before starting without it (`captureFallbackRank`). The pod can write
 its cachedir during the copy, so the agent reads it through an `os.Root`; links live only in the manifest, never in
-the directory the peers serve.
+the directory the peers serve. The record keeps each rank's capture generation (`gen.<n>`, the digest of its
+manifest). The cachedir is read only from a pod that mounts the volume whole at the cachedir, with nothing mounted
+under it that is not a view of the same subtree (`rootfsonly.Unshadowed`, the one pod-level rule, also used by the
+election and the webhook's seed). A manifest the seed would refuse (`cachedirlayout.CheckManifest`, the one
+artifact-level rule: a compile cache that is itself a link, an unclean path, an entry under a link) is not recorded,
+published, served or installed.
 
 The capture is served and fetched like any CRIU checkpoint: the node's nvstor-peer serve pods serve it, and
 `EnsureLocal` fetches it (rails for a large one, HTTP peers for a small one), taking the manifest as completion as it
-takes CRIU's `inventory.img`.
+takes CRIU's `inventory.img`. A fetch brings only the generation the record names: it asks peers for that generation
+(a peer holding another answers 409), refuses a manifest of another, and installs the staged copy only if the record
+still names its generation after the download. A held copy of a superseded generation loses its ready marker and is
+fetched again.
 
 Restore, for a rank whose capture is complete:
 
@@ -224,7 +232,12 @@ The pod mounts only its capture and marker directory, never the checkpoint direc
 The checkpoint reaper retires captures no record names.
 
 The seed (`cmd/nvsnap-helper/seed.go`) never changes what the engine reads file by file. It builds a new generation
-in a private directory and switches to it with one rename:
+in a private directory and switches to it with one rename. It writes only through directory descriptors
+(`copy.go`): each path is opened from `/` one name at a time, never following a link (`openat2` with
+`RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS` where the kernel has it); files are made `O_EXCL|O_NOFOLLOW` in a private copy
+directory, owner, mode and times are set through the open descriptor, each entry is moved with `renameat` between
+directory descriptors and checked again after the move, and the whole generation is checked once more before it
+becomes current. A link planted on any of these paths while the seed runs is refused, never followed:
 
 ```text
 <cachedir>/.nvsnap-seed/                      the helper's; refused if a link, another owner's, or writable by others
@@ -249,6 +262,12 @@ the one a power loss could bring back as `current` is never removed first. The c
 the generation, never a link. A manifest the generation cannot hold as it is (another format, an unclean path, a name
 past NAME_MAX, an entry outside the compile caches, a link at or above a compile cache, an entry under a link) is
 refused, and so is a manifest over 64 MiB, read with a cap. A seed the helper refuses leaves `current` as it was.
+
+A captured link keeps the meaning it had in the cachedir (`cachedirlayout.SeedLinkTarget`). An absolute link, and a
+relative one that stays inside the compile caches, is written as it was. A relative link that leaves its cache tree
+(a triton `plugin.py -> ../../runtime/plugin.py` put there by an earlier initializer) would resolve inside the
+generation and dangle there, so it is written as the absolute path it named from its place in the cachedir mount. The
+capture is not refused for it; a target that is not there at run time stays a dangling link, as it was before.
 
 ### 2.8 GPU drivers CRIU cannot serve on
 
@@ -306,7 +325,16 @@ Done (unit tested): 2.1, 2.3, 2.5. Done (unit tested, not yet on a cluster): 2.2
 - Seed (`cmd/nvsnap-helper`): the helper killed (SIGKILL) at each of its twelve steps, from an empty cachedir and over
   an earlier generation, then restarted with the capture withdrawn and with it ready, leaves one whole generation
   current (`seed_kill_test.go`); planted links on every shared path are never followed, oversized and sparse files
-  are refused unread, and bad manifests are refused whole (`seed_gen_test.go`, `seed_review_test.go`).
+  are refused unread, and bad manifests are refused whole (`seed_gen_test.go`, `seed_review_test.go`). A link
+  swapped in by another process at each of the writer's twelve check points (`atWriterCheck`), for each kind of
+  swap, is refused and nothing outside the cachedir changes (`seed_race_test.go`, `seed_s1_test.go`); every write
+  reachable from the seed goes through a descriptor (`seed_guard_test.go`, an AST check); a relative link out of a
+  cache still reads its target after the seed (`s4_repro_test.go`).
+- One rule per level: each pod-level site reaches `rootfsonly.Unshadowed` and each artifact-level site reaches
+  `cachedirlayout.CheckManifest` (`s2_guard_test.go` in `internal/agent`, `internal/webhook`, `internal/rootfsonly`;
+  `internal/siteguard`). A capture whose compile cache is a link is refused (`s2_repro_test.go`).
+- Generation: a fetch brings only the recorded generation, and a peer lists only the one asked for
+  (`internal/agent/s3_repro_test.go`).
 
 - Unit: one attempt per bundle version; a preflight refusal, legacy records included, falls back only in its
   namespace, is retried by another namespace and not by its own, and spends no attempt
