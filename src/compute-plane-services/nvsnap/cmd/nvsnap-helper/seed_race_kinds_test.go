@@ -98,3 +98,46 @@ func TestS1RaceMoreSwapKindsChangeNothingOutside(t *testing.T) {
 	}
 	t.Logf("%d runs: %d points x %d swaps x %d seeds, less the FIFO at the merge index", runs, len(writerPoints), len(moreSwapKinds), len(raceScenarios))
 }
+
+// A copy directory swapped for another empty directory while the copy
+// runs is not removed after it: the cleanup removes the directory it
+// made, by identity, never whatever now has its name.
+func TestS1CopyDirCleanupRemovesOnlyItsOwnDirectory(t *testing.T) {
+	root := t.TempDir()
+	gfd, err := unix.Open(root, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(gfd)
+	var name string
+	err = withCopyDir(gfd, func(int) error {
+		ents, err := os.ReadDir(root)
+		if err != nil || len(ents) != 1 {
+			return fmt.Errorf("the copy directory: %v %v", ents, err)
+		}
+		name = ents[0].Name()
+		if err := os.Rename(filepath.Join(root, name), filepath.Join(root, "moved")); err != nil {
+			return err
+		}
+		return os.Mkdir(filepath.Join(root, name), 0o700)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi, err := os.Lstat(filepath.Join(root, name)); err != nil || !fi.IsDir() {
+		t.Fatalf("the directory swapped in for %s was removed: %v", name, err)
+	}
+	// Without a swap the copy directory is gone after.
+	if err := os.RemoveAll(filepath.Join(root, name)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(filepath.Join(root, "moved")); err != nil {
+		t.Fatal(err)
+	}
+	if err := withCopyDir(gfd, func(int) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if ents, _ := os.ReadDir(root); len(ents) != 0 {
+		t.Fatalf("a copy directory stays after its copy: %v", ents)
+	}
+}
