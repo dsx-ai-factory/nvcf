@@ -331,14 +331,16 @@ const alreadySeeded = "the current generation is of this capture already"
 // generation root; its name and file count, or why not. A generation it
 // does not finish is removed.
 func buildGen(gfd int, o genOpts, before seedSource, m seedManifest, id []byte) (name string, files int, reason string) {
-	name = genPrefix + randomHex()
-	if err := unix.Mkdirat(gfd, name, 0o700); err != nil {
+	made := genPrefix + randomHex()
+	if err := unix.Mkdirat(gfd, made, 0o700); err != nil {
 		return "", 0, fmt.Sprintf("cannot make a generation: %v", err)
 	}
+	name = made
 	done := false
 	defer func() {
 		if !done {
-			_ = removeAllAt(gfd, name)
+			// By its own name: a return clears the result.
+			_ = removeAllAt(gfd, made)
 		}
 	}()
 	atSeedStep("made")

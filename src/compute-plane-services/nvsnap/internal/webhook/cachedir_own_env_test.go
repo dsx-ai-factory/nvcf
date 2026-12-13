@@ -192,6 +192,21 @@ func TestCachedirRestore_NoScratchMountUnlessNamed(t *testing.T) {
 	}
 }
 
+// A scratch place the app's own env names gets its writable mount even
+// when the env set here does not name it; an env set here binds last.
+func TestCachedirRestore_ScratchFollowsTheAppsOwnEnv(t *testing.T) {
+	m := &Mutator{CacheDir: "/opt/nvsnap"}
+	main := &corev1.Container{Env: []corev1.EnvVar{{Name: "HF_MODULES_CACHE", Value: "/opt/nvsnap/hf_modules"}}}
+	defaults := []corev1.EnvVar{{Name: "TORCHINDUCTOR_CACHE_DIR", Value: "/opt/nvsnap/cache/torchinductor"}}
+	if got := m.cacheScratchMounts(main, defaults); len(got) != 1 || got[0].MountPath != "/opt/nvsnap/hf_modules" {
+		t.Errorf("the app's HF_MODULES_CACHE in the cachedir got %v", got)
+	}
+	over := append(defaults, corev1.EnvVar{Name: "HF_MODULES_CACHE", Value: "/elsewhere"})
+	if got := m.cacheScratchMounts(main, over); len(got) != 0 {
+		t.Errorf("an env set here did not bind last: %v", got)
+	}
+}
+
 // A workload that mounts its own volume at a scratch place keeps it: the
 // restore adds no second mount there (a duplicate mountPath is rejected by
 // the API server) and no scratch volume nothing mounts.

@@ -369,9 +369,13 @@ func copyFile(src, dst string, info fs.FileInfo) error {
 // its directories, and execute on files already executable by someone;
 // a file stays writable only by its owner.
 func openToAll(root string) {
+	genRoot := filepath.Join(root, cachedirlayout.GenerationRoot)
 	_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
 		if err != nil || d.Type()&fs.ModeSymlink != 0 {
 			return nil
+		}
+		if d.IsDir() && p == genRoot {
+			return fs.SkipDir // a generation seed's own: its modes are checked, never opened
 		}
 		info, err := d.Info()
 		if err != nil {

@@ -916,6 +916,17 @@ func (m *Mutator) cacheDirRestorePatches(pod *corev1.Pod, roxVol corev1.Volume, 
 // read-only rox. A place main mounts itself keeps the pod's mount, as at
 // capture (cacheDirSubdirMounts): a second mount there is rejected.
 func (m *Mutator) cacheScratchMounts(main *corev1.Container, envs []corev1.EnvVar) []corev1.VolumeMount {
+	// The environment the engine runs with: its own, with the ones set
+	// here binding last (an env var the app sets and nvsnap does not stays
+	// the app's).
+	effective := map[string]corev1.EnvVar{}
+	for _, e := range main.Env {
+		effective[e.Name] = e
+	}
+	for _, e := range envs {
+		effective[e.Name] = e
+	}
+	envs = slices.Collect(maps.Values(effective))
 	var out []corev1.VolumeMount
 	for _, d := range slices.Sorted(maps.Values(CachedirScratchDirs)) {
 		at := path.Join(path.Clean(m.CacheDir), d)

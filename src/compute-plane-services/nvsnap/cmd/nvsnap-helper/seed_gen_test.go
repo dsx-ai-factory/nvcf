@@ -88,6 +88,11 @@ func TestGenSeedRefusesACopyThatDoesNotMatchItsManifest(t *testing.T) {
 		t.Fatal(err)
 	}
 	dst := t.TempDir()
+	// The refused generation is removed by the build itself, not only by
+	// a collection (none runs while the root cannot be synced).
+	orig := syncGenRoot
+	syncGenRoot = func(int) error { return errors.New("injected EIO") }
+	defer func() { syncGenRoot = orig }()
 	seedCmd(c.args(dst))
 	if cur := current(t, dst); cur != "" {
 		t.Errorf("a capture that does not match its manifest is current: %s", cur)
@@ -97,6 +102,26 @@ func TestGenSeedRefusesACopyThatDoesNotMatchItsManifest(t *testing.T) {
 	}
 	if _, err := os.Lstat(filepath.Join(dst, ti)); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("a consumer path was made without a generation: %v", err)
+	}
+}
+
+// A merge seed, which opens what it copies to every user, never opens a
+// generation seed's root or generations: a generation seed refuses a root
+// others can write.
+func TestSeedMergeLeavesTheGenerationRootAsItIs(t *testing.T) {
+	dst := t.TempDir()
+	root := filepath.Join(dst, genRootName)
+	writeTree(t, root, map[string]string{genPrefix + "00000000000000aa/tree/x": "y"})
+	for _, d := range []string{root, filepath.Join(root, genPrefix+"00000000000000aa")} {
+		if err := os.Chmod(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	openToAll(dst)
+	for _, d := range []string{root, filepath.Join(root, genPrefix+"00000000000000aa")} {
+		if fi, err := os.Stat(d); err != nil || fi.Mode().Perm() != 0o755 {
+			t.Errorf("%s: %v %v; want 0755", filepath.Base(d), fi.Mode().Perm(), err)
+		}
 	}
 }
 
