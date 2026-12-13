@@ -134,6 +134,7 @@ cluster's bulk data by itself:
 | Model volume binds (`agent.modelVolume`) | `<dataRoot>/models` | `agent.hostPaths.nvsnapModels` |
 | Node model cache (`agent.nodeModelCache`) | `<dataRoot>/model-cache` | `agent.nodeModelCache.root` |
 | Tool logs: a failed tool's output, on the node only ([Reading a tool log](RUNBOOK.md#reading-a-tool-log)) | `<dataRoot>/tool-logs` | `agent.hostPaths.toolLogs` |
+| Rails jobs (`agent.rails`): what rails fetches print, on the node only | `<dataRoot>/rails-jobs` | `agent.hostPaths.railsJobs` |
 
 When every override is set, `agent.dataRoot` is not needed. A release that
 set every path before the tool log directory existed, and no
@@ -145,7 +146,11 @@ staging, overlays, model volumes, node model cache, kubelet pods directory
 and bundle root. It also refuses a cache, overlays, model volume (when on),
 node model cache (when on) or bundle root path that contains, or lies
 under, `/var/lib/nvsnap/tool-logs`: the agent mounts those at their host
-path, beside its tool logs there, and would refuse to start.
+path, beside its tool logs there, and would refuse to start. With
+`agent.rails.enabled`, the same holds for the rails jobs
+(`agent.hostPaths.railsJobs`, `/var/lib/nvsnap/rails-jobs` in the agent),
+which also must not nest with the tool logs; a release with rails on and no
+`agent.dataRoot` sets `agent.hostPaths.railsJobs` on upgrade.
 
 The data never goes on the container runtime's image filesystem
 (`/var/lib/containerd`, `/var/lib/containers`). Image pulls and nvsnap's

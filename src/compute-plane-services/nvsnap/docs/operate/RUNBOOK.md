@@ -160,7 +160,9 @@ A checkpoint's tool logs go with it; others are kept 7 days. Each file is at mos
 `<checkpoint dir>/.failed-logs` are moved here at startup. The tool logs have a directory of their own
 (`agent.hostPaths.toolLogs`, by default `<dataRoot>/tool-logs`), outside the checkpoints the node serves to other
 nodes; an agent whose `--tool-log-dir` nests with a directory it serves (by its path in the agent container) exits at
-startup with `invalid tool log directory`.
+startup with `invalid tool log directory`. With rails on, the same holds for `--rails-jobs-dir` (host
+`agent.hostPaths.railsJobs`), where the rails pod writes what each fetch prints; the agent moves a failed fetch's
+output into the tool log and removes the job files as each fetch ends.
 
 ### Failure evidence on the record
 

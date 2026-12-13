@@ -173,19 +173,26 @@ and the step with a unique suffix. Its file is, on that node:
 `<tool log dir>` is the agent's `--tool-log-dir`
 (`/var/lib/nvsnap/tool-logs` in the agent container; on the host,
 `agent.hostPaths.toolLogs`, by default `<dataRoot>/tool-logs`). It is a
-directory of its own, mounted by the agent container alone. Paths are
+directory of its own, mounted by the agent container alone. With rails on,
+the rails jobs directory (what the node's fetches print) is another such
+private directory: `--rails-jobs-dir` (`/var/lib/nvsnap/rails-jobs` in the
+agent container; on the host `agent.hostPaths.railsJobs`, by default
+`<dataRoot>/rails-jobs`), mounted by the agent and the rails pod alone,
+beside the root the rails pod serves (`/data`), never under it. Paths are
 compared where they live:
 
-- In the agent container, the agent refuses to start when the tool log
-  directory lies under, or contains, a directory it serves, by its path
+- In the agent container, the agent refuses to start when a private
+  directory lies under, or contains, a directory it serves, or the other
+  private directory, by its path
   there: the checkpoints the node's rails serve exports and L2 copies,
   earlier checkpoint directories, the cache, overlays, shared filesystem,
   model volumes (when on), node model cache, kubelet pods directory,
   bundle root and rails tools (`Config.CheckToolLogDir`). The chart
   refuses the same render first (`nvsnap.agent.servedContainerPaths`).
-- On the host, the chart refuses a tool log path that nests with any
-  served host directory (`nvsnap.agent.servedHostPaths`). The agent does
-  not compare host paths with its in-container one.
+- On the host, the chart refuses a tool log or rails jobs path that nests
+  with any served host directory (`nvsnap.agent.servedHostPaths`) or with
+  the other one. The agent does not compare host paths with its
+  in-container ones.
 
 `cmd/agent/chart_tool_log_test.go` feeds the chart's renders to the
 agent's flag parsing and check: the agent accepts what the chart accepts.
@@ -197,9 +204,9 @@ logs (CRIU's `dump.log`) are copied there by it too, under
 link, the newest 32 per capture and 20 captures. Logs an older agent kept
 under `<checkpoint dir>/.failed-logs` are moved there at startup. A
 failed rails fetch's output is kept there the same way; the job files the
-rails pod writes are read and removed at once from
-`<checkpoint dir>/.nvstor-peer-rails-jobs`, a name nvstor-peer never
-serves. Each file holds the tool's stdout and stderr as written, up to
+rails pod writes in the rails jobs directory are read and removed at once.
+Job files an older agent left under `<checkpoint dir>/.rails-jobs` are
+removed at startup. Each file holds the tool's stdout and stderr as written, up to
 8 MiB in all: past that, the first and last parts, with a line saying how
 much was left out (`toollog.MaxBytes`). The directory as a whole holds at
 most 256 MiB and 1024 files (`toollog.MaxTotalBytes`, `toollog.MaxFiles`):
