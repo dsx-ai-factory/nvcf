@@ -288,6 +288,35 @@ logs (/var/lib/nvsnap/checkpoints, previous-checkpoints/<i>, kubelet-pods,
 {{- join "\n" $out }}
 {{- end }}
 
+{{/*
+The agent's private directories (bytes it did not write, kept on the
+node), one "name=path" per line: in the agent container, as the agent's
+flags (Config.privateDirs in internal/agent/tool_run.go), and on the host,
+as the values keys. The rails jobs only with rails on.
+*/}}
+{{- define "nvsnap.agent.privateContainerPaths" -}}
+{{- $out := list "--tool-log-dir=/var/lib/nvsnap/tool-logs" }}
+{{- if (.Values.agent.rails).enabled }}
+{{- $out = append $out "--rails-jobs-dir=/var/lib/nvsnap/rails-jobs" }}
+{{- end }}
+{{- join "\n" $out }}
+{{- end }}
+
+{{- define "nvsnap.agent.privateHostPaths" -}}
+{{- $out := list }}
+{{- if or .Values.agent.hostPaths.toolLogs .Values.agent.dataRoot }}
+{{- $out = append $out (printf "agent.hostPaths.toolLogs=%s" (include "nvsnap.agent.toolLogsPath" .)) }}
+{{- end }}
+{{- if (.Values.agent.rails).enabled }}
+{{- $out = append $out (printf "agent.hostPaths.railsJobs=%s" (include "nvsnap.agent.railsJobsPath" .)) }}
+{{- end }}
+{{- join "\n" $out }}
+{{- end }}
+
+{{- define "nvsnap.agent.railsJobsPath" -}}
+{{- include "nvsnap.agent.dataPath" (dict "path" .Values.agent.hostPaths.railsJobs "sub" "rails-jobs" "key" "agent.hostPaths.railsJobs" "ctx" .) -}}
+{{- end }}
+
 {{- define "nvsnap.agent.modelsPath" -}}
 {{- include "nvsnap.agent.dataPath" (dict "path" .Values.agent.hostPaths.nvsnapModels "sub" "models" "key" "agent.hostPaths.nvsnapModels" "ctx" .) -}}
 {{- end }}

@@ -63,6 +63,8 @@ var hostServed = map[string]string{
 // logs may sit beside it.
 var notServed = map[string]string{
 	"RootfsCapture.PodCacheDir":     "a path inside the workload pod, not a directory of the agent container",
+	"Rails.JobsDir":                 "the rails jobs (what fetches print): private like the tool logs, kept apart from every served directory and the tool logs (CheckToolLogDir, privateDirs)",
+	"Rails.JobsHostDir":             "the rails jobs' host path, mounted by the agent and the rails pod alone; the chart keeps it apart from every served host directory and the tool logs",
 	"ToolLogDir":                    "the tool log directory itself",
 	"RecordDir":                     "recovery records: the agent's own, mounted by no other pod",
 	"ContainerdSocket":              "a socket, not a directory",
@@ -225,6 +227,36 @@ func TestCheckToolLogDir_Refuses(t *testing.T) {
 	if err := off.CheckToolLogDir(); err != nil {
 		t.Errorf("model volumes off, their root still compared: %v", err)
 	}
+	// The rails jobs directory, with rails on, under the same rule, apart
+	// from the tool logs too, and with a host path for the rails pod.
+	rails := func(jobs string) Config {
+		c := Config{ToolLogDir: "/var/lib/nvsnap/tool-logs"}
+		c.Rails.Image, c.Rails.JobsDir, c.Rails.JobsHostDir = "img", jobs, "/h/rails-jobs"
+		return c
+	}
+	if err := rails("/var/lib/nvsnap/rails-jobs").CheckToolLogDir(); err != nil {
+		t.Errorf("the chart's rails jobs directory was refused: %v", err)
+	}
+	for _, name := range servedFields {
+		for _, jobs := range []string{"/srv/x/jobs", "/srv/x", "/srv"} {
+			c := rails(jobs)
+			c.ModelVolume.Enabled = true
+			setField(t, &c, name, "/srv/x")
+			if err := c.CheckToolLogDir(); err == nil {
+				t.Errorf("Config.%s=/srv/x, Rails.JobsDir=%s accepted", name, jobs)
+			}
+		}
+	}
+	for _, jobs := range []string{"/var/lib/nvsnap/tool-logs/jobs", "/var/lib/nvsnap/tool-logs", "/var/lib/nvsnap", "jobs", ""} {
+		if err := rails(jobs).CheckToolLogDir(); err == nil {
+			t.Errorf("Rails.JobsDir=%q accepted beside the tool logs at /var/lib/nvsnap/tool-logs", jobs)
+		}
+	}
+	noHost := rails("/var/lib/nvsnap/rails-jobs")
+	noHost.Rails.JobsHostDir = ""
+	if err := noHost.CheckToolLogDir(); err == nil {
+		t.Error("rails on without the jobs directory's host path was accepted")
+	}
 	if err := (Config{ToolLogDir: "tool-logs"}).CheckToolLogDir(); err == nil {
 		t.Error("a relative tool log directory was accepted")
 	}
@@ -296,7 +328,7 @@ func TestRailsServe_ExportsNoToolLog(t *testing.T) {
 // never where a file could be made under it.
 func TestToolLogDir_OnlyToollogWrites(t *testing.T) {
 	allowed := map[string]bool{
-		"ConfigureToolLog": true, "toolLogDir": true, "CheckToolLogDir": true, "DataDirs": true,
+		"ConfigureToolLog": true, "toolLogDir": true, "CheckToolLogDir": true, "DataDirs": true, "privateDirs": true,
 		"registerPathFlags": true, // the --tool-log-dir flag
 	}
 	var files []string

@@ -13,9 +13,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -379,21 +381,46 @@ func (c Config) servedDirs() []string {
 	return append(dirs, c.PreviousCheckpointDirs...)
 }
 
-// CheckToolLogDir refuses a tool log directory that is relative, or that
-// contains or lies under a served directory (servedDirs): the logs hold
-// bytes the agent did not write, which stay on the node.
-func (c Config) CheckToolLogDir() error {
-	tl := filepath.Clean(c.toolLogDir())
-	if !filepath.IsAbs(tl) {
-		return fmt.Errorf("--tool-log-dir %q is not an absolute path", c.toolLogDir())
+// privateDirs are the agent's directories of bytes it did not write,
+// which stay on the node, by their path in the agent container: the tool
+// logs, and the rails jobs (what fetches print) when rails is on.
+func (c Config) privateDirs() map[string]string {
+	dirs := map[string]string{"--tool-log-dir": c.toolLogDir()}
+	if c.Rails.Image != "" {
+		dirs["--rails-jobs-dir"] = c.Rails.JobsDir
 	}
-	for _, d := range c.servedDirs() {
-		if d == "" {
-			continue
+	return dirs
+}
+
+// CheckToolLogDir refuses a private directory (privateDirs) that is
+// relative or missing, that contains or lies under a served directory
+// (servedDirs), or that nests with another private one: the files there
+// hold bytes the agent did not write, which stay on the node. With rails
+// on, the rails pod needs the jobs directory's host path too.
+func (c Config) CheckToolLogDir() error {
+	private := c.privateDirs()
+	flags := slices.Sorted(maps.Keys(private))
+	if c.Rails.Image != "" && c.Rails.JobsHostDir == "" {
+		return errors.New("--rails-jobs-host-dir is required with --rails-image: the rails pod mounts the jobs directory from there")
+	}
+	for _, f := range flags {
+		p := filepath.Clean(private[f])
+		if private[f] == "" || !filepath.IsAbs(p) {
+			return fmt.Errorf("%s %q is not an absolute path", f, private[f])
 		}
-		d = filepath.Clean(d)
-		if pathWithin(tl, d) || pathWithin(d, tl) {
-			return fmt.Errorf("--tool-log-dir %s and %s must not contain one another: %s is served or copied off the node, the tool logs never are", tl, d, d)
+		for _, d := range c.servedDirs() {
+			if d == "" {
+				continue
+			}
+			d = filepath.Clean(d)
+			if pathWithin(p, d) || pathWithin(d, p) {
+				return fmt.Errorf("%s %s and %s must not contain one another: %s is served or copied off the node, what is under %s never is", f, p, d, d, f)
+			}
+		}
+		for _, g := range flags {
+			if q := filepath.Clean(private[g]); g != f && private[g] != "" && (pathWithin(p, q) || pathWithin(q, p)) {
+				return fmt.Errorf("%s %s and %s %s must not contain one another: each is a directory of its own", f, p, g, q)
+			}
 		}
 	}
 	return nil

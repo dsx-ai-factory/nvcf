@@ -171,9 +171,10 @@ func (s *canarySinks) all() map[string]string {
 	return out
 }
 
-// check fails on a canary in any sink or in any file under the checkpoint
-// directory (which the rails serve exports and L2 copies off the node),
-// and unless the tool log directory holds it.
+// check fails on a canary in any sink or in any file under a served
+// directory (servedDirs and the checkpoints' host path: what the rails
+// serve exports, L2 copies off the node or pods mount), and unless the
+// tool log directory holds it.
 func (s *canarySinks) check() {
 	t := s.t
 	t.Helper()
@@ -186,8 +187,10 @@ func (s *canarySinks) check() {
 			}
 		}
 	}
-	if canaryInToolLog(t, s.a.config.CheckpointDir) {
-		t.Errorf("a file under the checkpoint directory %s holds the canary: the node's serve and L2 copy it off the node", s.a.config.CheckpointDir)
+	for _, d := range append(s.a.config.servedDirs(), s.a.config.CheckpointHostDir) {
+		if d != "" && canaryInToolLog(t, d) {
+			t.Errorf("a file under the served directory %s holds the canary: it leaves the node or reaches a pod", d)
+		}
 	}
 	if !canaryInToolLog(t, s.a.config.ToolLogDir) {
 		t.Errorf("no tool log under %s holds the canary: the raw output is lost to the operator", s.a.config.ToolLogDir)

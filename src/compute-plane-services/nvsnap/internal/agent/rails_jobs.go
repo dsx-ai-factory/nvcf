@@ -11,18 +11,19 @@ package agent
 // NICs, so each node runs one rails pod: it serves the node's checkpoint
 // directory, and runs the node's fetches beside the server.
 //
-// The agent hands a fetch to the pod through files in the checkpoint
-// directory, which both mount: <dir>/<railsJobsDir>/<job>.args holds the
+// The agent hands a fetch to the pod through files in the jobs directory,
+// which both mount (RailsConfig.JobsDir, JobsHostDir): <job>.args holds the
 // fetch's arguments, one per line. The pod's loop renames it to .run,
 // starts nvstor-peer, writes its pid to .pid, its stdout (the --json line)
 // to .out, its stderr to .log and its exit code to .exit. A .cancel file
 // stops it. No exec into the pod, no permission beyond creating the pod.
 //
 // The fetch's output is tool output, and the pod serves the checkpoint
-// directory to other nodes: the jobs directory is named under
-// nvstor-peer's reserved prefix, which its export never lists or serves
-// (nvstor-peer export.rs, RESERVED_PREFIX), and the agent removes .out and
-// .log as it reads them, keeping a failed fetch's stderr in the tool log.
+// directory to other nodes: the jobs directory is a directory of its own,
+// under and around no served directory (CheckToolLogDir, and the chart's
+// loops), mounted by the agent and the rails pod alone. The agent removes
+// .out and .log as it reads them, keeping a failed fetch's stderr in the
+// tool log.
 
 import (
 	"context"
@@ -44,13 +45,10 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
-// railsJobsDir is the jobs directory under the checkpoint directory, and
-// legacyRailsJobsDir its name before it moved under nvstor-peer's reserved
-// prefix (removed with the stale jobs at startup).
-const (
-	railsJobsDir       = ".nvstor-peer-rails-jobs"
-	legacyRailsJobsDir = ".rails-jobs"
-)
+// legacyRailsJobsDir is where agents before RailsConfig.JobsDir kept the
+// jobs: under the checkpoint directory, which the rails pod serves
+// (removed with the stale jobs at startup).
+const legacyRailsJobsDir = ".rails-jobs"
 
 // railsJobPoll is how often the agent looks for a job's result, and
 // railsJobPodCheck how often it checks the pod running it is still there.
@@ -97,6 +95,9 @@ done
 wait $S`
 }
 
+// railsJobsDir is the agent's path of the jobs directory.
+func (a *Agent) railsJobsDir() string { return a.config.Rails.JobsDir }
+
 // railsJob is one fetch handed to this node's rails pod.
 type railsJob struct {
 	dir string // the agent's path of the jobs directory
@@ -113,7 +114,7 @@ func (a *Agent) submitRailsJob(checkpointID string, args []string) (railsJob, er
 	if _, err := rand.Read(b[:]); err != nil {
 		return railsJob{}, err
 	}
-	j := railsJob{dir: filepath.Join(a.config.CheckpointDir, railsJobsDir), id: checkpointID + "-" + hex.EncodeToString(b[:])}
+	j := railsJob{dir: a.railsJobsDir(), id: checkpointID + "-" + hex.EncodeToString(b[:])}
 	if err := os.MkdirAll(j.dir, 0o700); err != nil {
 		return railsJob{}, err
 	}

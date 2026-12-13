@@ -18,30 +18,47 @@
        now rather than when the feature is turned on. */ -}}
 {{- with .Values.agent.dataRoot }}{{ include "nvsnap.agent.validateDataPath" (dict "key" "agent.dataRoot" "path" (trimSuffix "/" .) "Values" $.Values) }}{{ end }}
 {{- $hp := .Values.agent.hostPaths }}
-{{- range $k := list "checkpoints" "nvsnapCache" "nvsnapStaging" "nvsnapOverlays" "nvsnapModels" "toolLogs" }}
+{{- range $k := list "checkpoints" "nvsnapCache" "nvsnapStaging" "nvsnapOverlays" "nvsnapModels" "toolLogs" "railsJobs" }}
 {{- with index $hp $k }}{{ include "nvsnap.agent.validateDataPath" (dict "key" (printf "agent.hostPaths.%s" $k) "path" . "Values" $.Values) }}{{ end }}
 {{- end }}
 {{- with (.Values.agent.nodeModelCache | default dict).root }}{{ include "nvsnap.agent.validateDataPath" (dict "key" "agent.nodeModelCache.root" "path" . "Values" $.Values) }}{{ end }}
-{{- /* tool-log-nesting-begin. The tool logs stay on the node: in the
-       agent container, never inside, nor around, a directory the agent
-       serves (nvsnap.agent.servedContainerPaths: what the agent itself
-       refuses), and on the host, never inside, nor around, a directory
-       that is served off the node, copied by L2 or mounted into pods
-       (nvsnap.agent.servedHostPaths). */ -}}
-{{- range splitList "\n" (include "nvsnap.agent.servedContainerPaths" .) }}
+{{- /* tool-log-nesting-begin. The agent's private directories (the tool
+       logs, and the rails jobs with rails on: bytes the agent did not
+       write, kept on the node) stay apart: in the agent container, never
+       inside, nor around, a directory the agent serves
+       (nvsnap.agent.servedContainerPaths: what the agent itself refuses);
+       on the host, never inside, nor around, a directory that is served
+       off the node, copied by L2 or mounted into pods
+       (nvsnap.agent.servedHostPaths), nor one another. */ -}}
+{{- range $p := splitList "\n" (include "nvsnap.agent.privateContainerPaths" .) }}
+{{- $pv := splitn "=" 2 $p }}
+{{- $pd := printf "%s/" (trimSuffix "/" (clean $pv._1)) }}
+{{- range splitList "\n" (include "nvsnap.agent.servedContainerPaths" $) }}
 {{- $kv := splitn "=" 2 . }}
 {{- $d := printf "%s/" (trimSuffix "/" (clean $kv._1)) }}
-{{- if or (hasPrefix $d "/var/lib/nvsnap/tool-logs/") (hasPrefix "/var/lib/nvsnap/tool-logs/" $d) }}
-{{- fail (printf "the agent's --tool-log-dir (/var/lib/nvsnap/tool-logs) and its %s (%s) must not contain one another in the agent container: the agent refuses that, that directory is served, the tool logs never are" $kv._0 $d) }}
+{{- if or (hasPrefix $d $pd) (hasPrefix $pd $d) }}
+{{- fail (printf "the agent's %s (%s) and its %s (%s) must not contain one another in the agent container: the agent refuses that, that directory is served, %s never is" $pv._0 $pd $kv._0 $d $pv._0) }}
 {{- end }}
 {{- end }}
-{{- if or .Values.agent.hostPaths.toolLogs .Values.agent.dataRoot }}
-{{- $tl := printf "%s/" (trimSuffix "/" (clean (include "nvsnap.agent.toolLogsPath" .))) }}
-{{- range splitList "\n" (include "nvsnap.agent.servedHostPaths" .) }}
+{{- end }}
+{{- $hosts := splitList "\n" (include "nvsnap.agent.privateHostPaths" .) }}
+{{- range $p := $hosts }}
+{{- if $p }}
+{{- $pv := splitn "=" 2 $p }}
+{{- $pd := printf "%s/" (trimSuffix "/" (clean $pv._1)) }}
+{{- range splitList "\n" (include "nvsnap.agent.servedHostPaths" $) }}
 {{- $kv := splitn "=" 2 . }}
 {{- $d := printf "%s/" (trimSuffix "/" (clean $kv._1)) }}
-{{- if or (hasPrefix $d $tl) (hasPrefix $tl $d) }}
-{{- fail (printf "agent.hostPaths.toolLogs (%s) and %s (%s) must not contain one another: that directory is served off the node or mounted into pods, the tool logs never are" $tl $kv._0 $d) }}
+{{- if or (hasPrefix $d $pd) (hasPrefix $pd $d) }}
+{{- fail (printf "%s (%s) and %s (%s) must not contain one another: that directory is served off the node or mounted into pods, %s never is" $pv._0 $pd $kv._0 $d $pv._0) }}
+{{- end }}
+{{- end }}
+{{- range $q := $hosts }}
+{{- $qv := splitn "=" 2 $q }}
+{{- $qd := printf "%s/" (trimSuffix "/" (clean $qv._1)) }}
+{{- if and $q (ne $qv._0 $pv._0) (or (hasPrefix $qd $pd) (hasPrefix $pd $qd)) }}
+{{- fail (printf "%s (%s) and %s (%s) must not contain one another: each is a directory of its own" $pv._0 $pd $qv._0 $qd) }}
+{{- end }}
 {{- end }}
 {{- end }}
 {{- end }}
@@ -138,6 +155,11 @@ spec:
             {{- if .enabled }}
             # Rails tier of the restore fetch (templates/rails.yaml).
             - --rails-image={{ required "agent.rails.image is required when agent.rails.enabled" .image }}
+            # The rails jobs (what the node's fetches print), on the node
+            # only: the rails-jobs mount below, a directory of its own
+            # apart from the checkpoints the rails pod serves.
+            - --rails-jobs-dir=/var/lib/nvsnap/rails-jobs
+            - --rails-jobs-host-dir={{ include "nvsnap.agent.railsJobsPath" $ }}
             - --rails-namespace={{ $.Release.Namespace }}
             - --rails-claim-template=nvsnap-rails
             - --rails-secret=nvsnap-rails
@@ -497,6 +519,10 @@ spec:
               mountPath: /var/lib/nvsnap/checkpoints
             - name: tool-logs
               mountPath: /var/lib/nvsnap/tool-logs
+            {{- if (.Values.agent.rails).enabled }}
+            - name: rails-jobs
+              mountPath: /var/lib/nvsnap/rails-jobs
+            {{- end }}
             - name: nvsnap-records
               mountPath: /run/nvsnap
             {{- range $i, $d := splitList "," (include "nvsnap.agent.previousCheckpointDirs" .) }}
@@ -664,6 +690,14 @@ spec:
           hostPath:
             path: {{ include "nvsnap.agent.toolLogsPath" . }}
             type: DirectoryOrCreate
+        {{- if (.Values.agent.rails).enabled }}
+        # Rails jobs (--rails-jobs-dir): mounted by the agent and the rails
+        # pod (internal/agent/rails_serve.go) alone, never served.
+        - name: rails-jobs
+          hostPath:
+            path: {{ include "nvsnap.agent.railsJobsPath" . }}
+            type: DirectoryOrCreate
+        {{- end }}
         # Recovery records: tmpfs on the host, so they last exactly as long
         # as what they record can (until reboot), wherever the data root is.
         - name: nvsnap-records

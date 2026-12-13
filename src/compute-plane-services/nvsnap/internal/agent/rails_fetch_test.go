@@ -100,7 +100,9 @@ func TestRailsPods_CommonSpec(t *testing.T) {
 // gets the larger of the serve and fetch budgets.
 func TestRailsServePod(t *testing.T) {
 	until := time.Date(2026, 10, 23, 22, 0, 0, 0, time.UTC)
-	pod := railsServePod(testRailsConfig(), "src-node", "/var/lib/containerd/nvsnap-checkpoints", testOwner, until)
+	cfg := testRailsConfig()
+	cfg.JobsHostDir = "/var/lib/kubelet/nvsnap/rails-jobs"
+	pod := railsServePod(cfg, "src-node", "/var/lib/containerd/nvsnap-checkpoints", testOwner, until)
 	if pod.Name != "nvsnap-rails-serve-src-node" || pod.GenerateName != "" {
 		t.Errorf("name %q generateName %q, want the node's fixed name", pod.Name, pod.GenerateName)
 	}
@@ -120,8 +122,16 @@ func TestRailsServePod(t *testing.T) {
 	if c.VolumeMounts[0].ReadOnly {
 		t.Error("the rails pod mounts the checkpoints read-only; its fetches could not land")
 	}
-	if c.Command[0] != "/bin/sh" || !strings.Contains(c.Command[2], "/data/"+railsJobsDir) || c.Command[3] != "nvstor-peer" {
+	if c.Command[0] != "/bin/sh" || !strings.Contains(c.Command[2], "J="+railsJobsMountPath+"\n") || c.Command[3] != "nvstor-peer" {
 		t.Errorf("command %q, want the jobs loop around nvstor-peer", c.Command)
+	}
+	// The jobs directory is its own volume, mounted apart from the
+	// served root (/data): nothing a fetch prints lies under it.
+	if len(pod.Spec.Volumes) != 2 || pod.Spec.Volumes[1].HostPath == nil || pod.Spec.Volumes[1].HostPath.Path != cfg.JobsHostDir {
+		t.Errorf("volumes %+v, want the checkpoints and the jobs directory %s", pod.Spec.Volumes, cfg.JobsHostDir)
+	}
+	if len(c.VolumeMounts) != 2 || c.VolumeMounts[1].MountPath != railsJobsMountPath || pathWithin(railsJobsMountPath, railsMountPath) || pathWithin(railsMountPath, railsJobsMountPath) {
+		t.Errorf("mounts %+v, want the jobs directory at %s, apart from %s", c.VolumeMounts, railsJobsMountPath, railsMountPath)
 	}
 	if c.ReadinessProbe == nil {
 		t.Error("serve pod has no readiness probe; the fetch would start before it listens")
@@ -282,10 +292,9 @@ type railsCluster struct {
 }
 
 // runJobs plays the rails pod's jobs loop (railsPodScript) over the jobs
-// directory under dir until the test ends.
-func (c *railsCluster) runJobs(t *testing.T, dir string) {
+// directory jd until the test ends.
+func (c *railsCluster) runJobs(t *testing.T, jd string) {
 	t.Helper()
-	jd := filepath.Join(dir, railsJobsDir)
 	stop := make(chan struct{})
 	done := make(chan struct{})
 	t.Cleanup(func() { close(stop); <-done })
@@ -409,12 +418,15 @@ func railsAgent(t *testing.T, catalogURL string, c *railsCluster) (a *Agent, dir
 	t.Helper()
 	a, dir = receiverAgent(t, catalogURL)
 	a.config.Rails = testRailsConfig()
+	// The jobs directory, apart from the checkpoints, as the chart mounts it.
+	a.config.Rails.JobsDir = t.TempDir()
+	a.config.Rails.JobsHostDir = a.config.Rails.JobsDir
 	// A roomy disk, whatever the one the test runs on holds.
 	orig := diskSpace
 	t.Cleanup(func() { diskSpace = orig })
 	diskSpace = func(string) (uint64, uint64, error) { return 900 << 30, 1000 << 30, nil }
 	a.kubeClient = c.kube
-	c.runJobs(t, dir)
+	c.runJobs(t, a.config.Rails.JobsDir)
 	return a, dir
 }
 
@@ -466,7 +478,7 @@ func TestEnsureLocal_RailsSuccess(t *testing.T) {
 	if len(c.deletedNames()) != 0 {
 		t.Errorf("deleted %v; the rails pods are their nodes' agents' to reap", c.deletedNames())
 	}
-	if left, _ := filepath.Glob(filepath.Join(dir, railsJobsDir, "*")); len(left) != 0 {
+	if left, _ := filepath.Glob(filepath.Join(a.config.Rails.JobsDir, "*")); len(left) != 0 {
 		t.Errorf("job files left: %v", left)
 	}
 	if atomic.LoadInt32(peerAdds) != 1 {
@@ -533,7 +545,7 @@ func TestEnsureLocal_RailsFetchFailsFallsThrough(t *testing.T) {
 	if len(c.deletedNames()) != 0 {
 		t.Errorf("deleted %v; a failed fetch leaves the rails pods to their nodes' agents", c.deletedNames())
 	}
-	if left, _ := filepath.Glob(filepath.Join(dir, railsJobsDir, "*")); len(left) != 0 {
+	if left, _ := filepath.Glob(filepath.Join(a.config.Rails.JobsDir, "*")); len(left) != 0 {
 		t.Errorf("job files left: %v", left)
 	}
 }
@@ -594,7 +606,7 @@ func TestFetchOverRails_CleansUpAfterCancel(t *testing.T) {
 	if len(c.jobArgs()) != 1 {
 		t.Errorf("%d fetches handed over, want 1", len(c.jobArgs()))
 	}
-	if left, _ := filepath.Glob(filepath.Join(dir, railsJobsDir, "*")); len(left) != 0 {
+	if left, _ := filepath.Glob(filepath.Join(a.config.Rails.JobsDir, "*")); len(left) != 0 {
 		t.Errorf("job files left after the cancel: %v", left)
 	}
 }
@@ -637,7 +649,7 @@ func TestFetchOverRails_KeepsStagingOfAFetchThatMayRun(t *testing.T) {
 		t.Fatalf("staging removed while the fetch may run: %v", err)
 	}
 	// It ends.
-	jobs, _ := filepath.Glob(filepath.Join(dir, railsJobsDir, "*.run"))
+	jobs, _ := filepath.Glob(filepath.Join(a.config.Rails.JobsDir, "*.run"))
 	for _, j := range jobs {
 		_ = os.WriteFile(strings.TrimSuffix(j, ".run")+".exit", []byte("143\n"), 0o600)
 	}

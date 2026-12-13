@@ -404,7 +404,7 @@ agent:
   hostPaths:
     # nvsnap data directories. Empty = derived from agent.dataRoot
     # (<dataRoot>/checkpoints, /cache, /staging, /overlays, /models,
-    # /tool-logs). Set one
+    # /tool-logs, /rails-jobs). Set one
     # only to keep an existing cluster's path; one under /var/lib/containerd,
     # /var/lib/containers or containerdStorage fails the render, and one on
     # the image filesystem of a node stops the agent becoming ready (see
@@ -423,6 +423,11 @@ agent:
     # log"). A directory of its own: never one under checkpoints, which the
     # node's rails serve exports and the L2 tier copies off the node.
     toolLogs: ""
+    # Rails jobs (agent.rails.enabled): what the node's rails fetches print,
+    # kept on the node; mounted by the agent and the rails pod alone. A
+    # directory of its own: never one under or around the checkpoints, a
+    # served directory, or the tool logs. Empty = <dataRoot>/rails-jobs.
+    railsJobs: ""
     # Container runtime paths, not nvsnap data: the runtime socket, and the
     # runtime's image storage, which the agent reads and which its data must
     # never share a filesystem with (/var/lib/containers/storage on CRI-O).

@@ -618,6 +618,9 @@ func (c Config) DataDirs() []DataDir {
 	if c.NodeModelCache.Enabled {
 		dirs = append(dirs, DataDir{Name: "model-cache", Path: c.NodeModelCache.Root})
 	}
+	if c.Rails.Image != "" && c.Rails.JobsDir != "" {
+		dirs = append(dirs, DataDir{Name: "rails-jobs", Path: c.Rails.JobsDir})
+	}
 	return dirs
 }
 

@@ -88,13 +88,14 @@ func TestChartAndAgentAgreeOnToolLogDir(t *testing.T) {
 }
 
 // Every flag registerPathFlags registers is one the chart test keeps in
-// the fixture (a name ending in -dir, -root or -path, or --model-volume):
+// the fixture (a name ending in -dir, -root or -path, --model-volume or
+// --rails-image):
 // a path flag it dropped would leave the agent's view of a case short.
 func TestRegisterPathFlags_KeptByTheChartTest(t *testing.T) {
 	fs := flag.NewFlagSet("x", flag.ContinueOnError)
 	registerPathFlags(fs, &agent.Config{}, func(string) string { return "" })
 	fs.VisitAll(func(f *flag.Flag) {
-		if f.Name != "model-volume" && !strings.HasSuffix(f.Name, "-dir") && !strings.HasSuffix(f.Name, "-root") && !strings.HasSuffix(f.Name, "-path") {
+		if f.Name != "model-volume" && f.Name != "rails-image" && !strings.HasSuffix(f.Name, "-dir") && !strings.HasSuffix(f.Name, "-root") && !strings.HasSuffix(f.Name, "-path") {
 			t.Errorf("--%s is not kept by scripts/test-helm-chart.sh (TL_CASE_JSON)", f.Name)
 		}
 	})

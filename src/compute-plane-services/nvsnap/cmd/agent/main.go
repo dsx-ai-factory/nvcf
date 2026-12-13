@@ -293,9 +293,8 @@ func main() {
 	flag.StringVar(&config.L2.WriterPullSecret, "l2-writer-pull-secret", os.Getenv("NVSNAP_L2_WRITER_PULL_SECRET"),
 		"imagePullSecret name for the mount-holder pod (created by operators in the workload namespace). Defaults to nvsnap-agent-pull; set to '-' to disable.")
 
-	// Rails tier of the restore fetch (internal/agent/rails_fetch.go).
-	flag.StringVar(&config.Rails.Image, "rails-image", os.Getenv("NVSNAP_RAILS_IMAGE"),
-		"nvstor-peer image, pinned by digest, for checkpoint copies between nodes over their RDMA NICs. Empty disables the rails tier.")
+	// Rails tier of the restore fetch (internal/agent/rails_fetch.go):
+	// --rails-image is in registerPathFlags.
 	flag.StringVar(&config.Rails.Namespace, "rails-namespace", os.Getenv("NVSNAP_RAILS_NAMESPACE"),
 		"Namespace of the rails serve and fetch pods, their ResourceClaimTemplate and Secret. Defaults to nvsnap-system.")
 	flag.StringVar(&config.Rails.ClaimTemplate, "rails-claim-template", "nvsnap-rails",
@@ -537,10 +536,11 @@ func configurePodHolds(cfg *agent.Config, getenv func(string) string, log *logru
 		getenv("NVSNAP_RECORD_DIR"), getenv("NVSNAP_PREVIOUS_CHECKPOINT_DIRS"), log)
 }
 
-// registerPathFlags registers the flags naming the agent's data and tool
-// log directories on fs, into config, and --model-volume, which decides
-// whether the model volume root is served; getenv supplies the defaults
-// some take from the environment. The tool log check reads them
+// registerPathFlags registers the flags naming the agent's data, tool log
+// and rails jobs directories on fs, into config, --model-volume, which
+// decides whether the model volume root is served, and --rails-image,
+// which decides whether the rails jobs directory is used; getenv supplies
+// the defaults some take from the environment. The tool log check reads them
 // (Config.CheckToolLogDir), and the chart's renders are parsed through it
 // in tests (chart_tool_log_test.go).
 func registerPathFlags(fs *flag.FlagSet, config *agent.Config, getenv func(string) string) {
@@ -569,6 +569,12 @@ func registerPathFlags(fs *flag.FlagSet, config *agent.Config, getenv func(strin
 		"The kubelet pods directory, mounted read-write: single flight writes waiting pods' volumes there")
 	fs.StringVar(&config.Webhook.HostBundleRoot, "webhook-host-bundle-root", "",
 		"On-host path the nvsnap-agent DaemonSet stages the restore bundle into (default /var/lib/nvsnap/bundle). Function pods mount {root}/nvsnap + {root}/nvsnap-lib via hostPath.")
+	fs.StringVar(&config.Rails.Image, "rails-image", getenv("NVSNAP_RAILS_IMAGE"),
+		"nvstor-peer image, pinned by digest, for checkpoint copies between nodes over their RDMA NICs. Empty disables the rails tier.")
+	fs.StringVar(&config.Rails.JobsDir, "rails-jobs-dir", "/var/lib/nvsnap/rails-jobs",
+		"The rails jobs directory (what the node's rails fetches print, kept on the node), by its path in the agent container: a directory of its own, under no directory the agent serves")
+	fs.StringVar(&config.Rails.JobsHostDir, "rails-jobs-host-dir", "",
+		"Host path of --rails-jobs-dir, which the rails pod mounts (required with --rails-image)")
 	fs.StringVar(&config.Rails.ToolsDir, "rails-tools-dir", "",
 		"Directory shared with the agent pod's rails-tools container (nvstor-peer image). With --rails-nic-mode=resource, copies run over the NICs pods already hold (the restoring pod's, and a source pod's of the checkpoint's tenant scope) whenever it is set; without it, over the rails pods.")
 }

@@ -288,7 +288,7 @@ import sys, yaml
 root, want = sys.argv[1].rstrip("/") + "/", set(sys.argv[2].split(","))  # root "-": skip the location check
 image_roots = ("/var/lib/containerd", "/var/lib/containers")
 volumes = {"checkpoints", "nvsnap-cache", "nvsnap-staging", "nvsnap-overlays",
-           "nvsnap-models", "nvsnap-model-cache", "tool-logs"}
+           "nvsnap-models", "nvsnap-model-cache", "tool-logs", "rails-jobs"}
 flags = {"--checkpoint-host-dir=": "checkpoints", "--rootfs-cache-dir=": "nvsnap-cache",
          "--overlay-root=": "nvsnap-overlays", "--model-volume-host-root=": "nvsnap-models",
          "--node-model-cache-root=": "nvsnap-model-cache"}
@@ -511,7 +511,9 @@ agent = [c for c in ds["spec"]["template"]["spec"]["containers"] if c["name"] ==
 env = {e["name"]: e.get("value", "") for e in agent.get("env", []) if e["name"] == "NVSNAP_PREVIOUS_CHECKPOINT_DIRS"}
 # Only the flags the tool log check reads (cmd/agent registerPathFlags),
 # so an unrelated arg change leaves the cases alone.
-args = [a for a in agent.get("args", []) if a == "--model-volume" or a.split("=")[0].endswith(("-dir", "-root", "-path"))]
+args = [a for a in agent.get("args", []) if a == "--model-volume" or a.split("=")[0] == "--rails-image" or a.split("=")[0].endswith(("-dir", "-root", "-path"))]
+# The image only turns rails on: a new digest leaves the cases alone.
+args = ["--rails-image=set" if a.startswith("--rails-image=") else a for a in args]
 print(json.dumps({"name": name, "helm": sets, "chart": verdict, "args": args, "env": env}, sort_keys=True))
 '
 TL_CASES=("reviewer-checkpoints-host|--set agent.dataRoot=/d --set agent.hostPaths.checkpoints=/var/lib/nvsnap --set agent.hostPaths.toolLogs=/srv/tl"
@@ -522,7 +524,14 @@ TL_CASES=("reviewer-checkpoints-host|--set agent.dataRoot=/d --set agent.hostPat
           "container-model-cache|-f $EXAMPLES/values-crio.yaml --set agent.nodeModelCache.enabled=true --set agent.nodeModelCache.root=/var/lib/nvsnap"
           "container-bundle|-f $EXAMPLES/values-crio.yaml --set agent.l2.hostBundleRoot=/var/lib/nvsnap/tool-logs/b"
           "defaults|-f $EXAMPLES/values-crio.yaml"
-          "prefix-sibling|-f $EXAMPLES/values-crio.yaml --set agent.hostPaths.toolLogs=/var/lib/kubelet/nvsnap/cache-logs")
+          "prefix-sibling|-f $EXAMPLES/values-crio.yaml --set agent.hostPaths.toolLogs=/var/lib/kubelet/nvsnap/cache-logs"
+          "rails-jobs-default|-f $EXAMPLES/values-crio.yaml --set agent.rails.enabled=true"
+          "rails-jobs-host-under-checkpoints|-f $EXAMPLES/values-crio.yaml --set agent.rails.enabled=true --set agent.hostPaths.railsJobs=/var/lib/kubelet/nvsnap/checkpoints/jobs"
+          "rails-jobs-host-around-checkpoints|-f $EXAMPLES/values-crio.yaml --set agent.rails.enabled=true --set agent.hostPaths.railsJobs=/var/lib/kubelet"
+          "rails-jobs-host-under-tool-logs|-f $EXAMPLES/values-crio.yaml --set agent.rails.enabled=true --set agent.hostPaths.railsJobs=/var/lib/kubelet/nvsnap/tool-logs/jobs"
+          "rails-jobs-host-under-cache|-f $EXAMPLES/values-crio.yaml --set agent.rails.enabled=true --set agent.hostPaths.railsJobs=/var/lib/kubelet/nvsnap/cache/jobs"
+          "rails-jobs-container-cache|-f $EXAMPLES/values-crio.yaml --set agent.rails.enabled=true --set agent.hostPaths.nvsnapCache=/var/lib/nvsnap/rails-jobs/c"
+          "rails-off-jobs-under-checkpoints|-f $EXAMPLES/values-crio.yaml --set agent.hostPaths.railsJobs=/var/lib/kubelet/nvsnap/checkpoints/jobs")
 i=0
 for kv in "${TL_HOST_CASES[@]}"; do
   TL_CASES+=("host-$i|-f $EXAMPLES/values-crio.yaml --set $kv")
@@ -562,7 +571,10 @@ diff <(printf '%s\n' "$TL_RENDERED") "$TL_FIXTURE" \
   || fail "the chart renders the tool log cases differently from $TL_FIXTURE: rerun with UPDATE_FIXTURES=1 and go test ./cmd/agent"
 for want in "reviewer-checkpoints-host ok" "reviewer-model-volume-on container" "reviewer-model-volume-off ok" \
             "container-cache container" "container-overlays container" "container-model-cache container" \
-            "container-bundle container" "defaults ok" "prefix-sibling ok" "host-0 host" "host-10 host"; do
+            "container-bundle container" "defaults ok" "prefix-sibling ok" "host-0 host" "host-10 host" \
+            "rails-jobs-default ok" "rails-jobs-host-under-checkpoints host" "rails-jobs-host-around-checkpoints host" \
+            "rails-jobs-host-under-tool-logs host" "rails-jobs-host-under-cache host" "rails-jobs-container-cache container" \
+            "rails-off-jobs-under-checkpoints ok"; do
   python3 -c 'import json, sys; c = {x["name"]: x["chart"] for x in json.load(open(sys.argv[1]))}; n, v = sys.argv[2].split(); sys.exit(0 if c.get(n) == v else "%s: chart says %s, want %s" % (n, c.get(n), v))' "$TL_FIXTURE" "$want" \
     || fail "tool log case verdict"
 done
