@@ -1690,6 +1690,9 @@ int main(int argc, char **argv)
         pthread_mutex_lock(&klmu);
         int before = n_krefs;
         pthread_mutex_unlock(&klmu);
+        /* the first export's sender has closed its table (3 s at most):
+         * only the next one meets the fault */
+        for (int i = 0; i < 3000 && __atomic_load_n(&ksenders, __ATOMIC_SEQ_CST); i++) usleep(1000);
         __atomic_store_n(&close_fail, 1, __ATOMIC_SEQ_CST);
         int a = exp_fd(9);
         /* its sender has tried both ways to close its table and marked the
