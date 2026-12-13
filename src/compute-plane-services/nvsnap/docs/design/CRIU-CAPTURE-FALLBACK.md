@@ -232,7 +232,7 @@ that finds no slot by its deadline is skipped and logged as `scan skipped: busy`
 through to lines with no restart during the read, is kept 10 minutes by the pod's UID, the container, its live
 restart count and the run, so the evidence and the agent's log of one failure read its log once. A current run's
 scan is not kept (its log grows, and the kubelet picks it by a status the API may not show yet), and a current run
-that ended with no container ID is marked unverified. `redact_guard_test.go` fails the build on any other reader,
+that ended with no container ID is marked unverified. `sink_guard_test.go` fails the build on any other reader,
 on a derived type made outside its constructor, and on a termination's or event's message read outside
 `tenant_text.go`.
 

@@ -18,6 +18,7 @@ assume the chart's default namespace, `nvsnap-system`.
 - [NvsnapRestoreNotRunRepeatedly](#nvsnaprestorenotrunrepeatedly)
 - [NvsnapTeardownKilled](#nvsnapteardownkilled)
 - [NvsnapCaptureFailed](#nvsnapcapturefailed)
+  - [Reading a tool log](#reading-a-tool-log)
   - [Failure evidence on the record](#failure-evidence-on-the-record)
   - [Leave-running capture failures](#leave-running-capture-failures)
 - [NvsnapInventoryStale](#nvsnapinventorystale)
@@ -92,7 +93,8 @@ NvsnapWebhookErrors and the API server's `apiserver_admission_webhook_fail_open_
 **Means:** a restore ran and failed; its pods are replaced and start again. `reason`: `criu`, `gpushare`, `timeout`,
 `rdma`, `mptcp`, `fetch`, `other`.
 
-**Check:** `kubectl get events -A --field-selector reason=NvsnapRestoreFailed` (the message has the error), then
+**Check:** `kubectl get events -A --field-selector reason=NvsnapRestoreFailed` (the message has the failure's codes and,
+for a tool's failure, `log=<node>/<record>/<step>`: read [the tool log](#reading-a-tool-log) for its output), then
 [follow it](#following-one-capture-or-restore). The group record keeps the failed restore's `restoreEvidence` (see
 [Failure evidence on the record](#failure-evidence-on-the-record)); the NvsnapFunction's reason names it.
 
@@ -129,7 +131,7 @@ until its record is retired, 7 days after its last use. Failures of the workload
 **Check:**
 
 1. `kubectl get events -A --field-selector reason=NvsnapCaptureFailed`, then the record's `reason`: every member's
-   error, each led by what failed. `quiesce: err busy (N times)` means GPU work never drained: requests kept reaching
+   failure (`<ns>/<pod> failed:` and its codes). `GPUSHARE_BUSY` means GPU work never drained: requests kept reaching
    the engine during the capture.
 2. The node keeps the failed capture's logs (newest 20), including the GPU tool's whole output:
    `kubectl -n nvsnap-system exec <agent> -c agent -- ls /var/lib/nvsnap/checkpoints/.failed-logs`.
@@ -141,6 +143,19 @@ until its record is retired, 7 days after its last use. Failures of the workload
    `logContainer`, `logRun`, `logSignatures`; "part of it" when no read of 3 was whole: the best part read is
    logged, so a signature can be missing; `logReadEarlier=true` then: the run is the one at `logRestartCount`, which
    may have moved since). Read it while the pod exists: `kubectl logs -n <ns> <pod> -c <container> [--previous]`.
+
+### Reading a tool log
+
+nvsnap keeps a tool's output (CRIU, gpushare, nvidia-smi, tar) on the node it ran on, never in an event, a record or a
+reply. A failure names it as `log=<node>/<record>/<step>`. Read it on that node's agent
+([The tool log](../design/FAILURE-VISIBILITY.md#the-tool-log)):
+
+```sh
+agent=$(kubectl -n nvsnap-system get pods -l app=nvsnap-agent --field-selector spec.nodeName=<node> -o name)
+kubectl -n nvsnap-system exec "$agent" -c agent -- cat /var/lib/nvsnap/checkpoints/.logs/<record>/<step>.log
+```
+
+A checkpoint's tool logs go with it; others are kept 7 days.
 
 ### Failure evidence on the record
 
@@ -180,7 +195,7 @@ and its `error`). A `current` scan of a container that is
 running again is its new run, not the failure; `unverified` marks a container that restarted during the read. A log
 that could not be read leaves its `error`. Read the log itself with kubectl while the pod exists. All of one failure's
 reads run in parallel within 5 s: the failed pods are replaced only after, so a log read that hangs costs a cold start
-at most that (`error: … context deadline exceeded`).
+at most that (`error: … LOG_READ_DEADLINE deadline exceeded`).
 
 ```sh
 kubectl -n nvsnap-system get cm nvsnap-criu-group-<key> -o json \
@@ -345,7 +360,7 @@ thaws pods held for a capture and deletes a pod, for its controller to replace, 
   `on_image_fs_allowed` and `unknown_allowed` mean the agent runs only because of `agent.allowDataOnImageFs`.
 - **Why:** `kubectl -n nvsnap-system logs <agent> | grep data-fs` gives the data directories, the image storage and the
   kubelet root; `kubectl -n nvsnap-system port-forward <agent> 8081`, then `curl -s localhost:8081/health`, gives the
-  reason.
+  verdict (`DATA_FS_BLOCKED`) and the tool log holding its reason and directories ([Reading a tool log](#reading-a-tool-log)).
 - **Fix:** remove the per-path overrides (`agent.hostPaths.checkpoints`, `nvsnapCache`, `nvsnapStaging`,
   `nvsnapOverlays`, `nvsnapModels`, `agent.nodeModelCache.root`) so they derive from `agent.dataRoot`, or point
   `agent.dataRoot` at another local disk, then upgrade and clean the old directories

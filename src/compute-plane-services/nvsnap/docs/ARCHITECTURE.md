@@ -544,11 +544,15 @@ workload's text: of its logs, termination messages, events and probes it keeps
 failure signatures from a fixed catalogue, where each log is (namespace, pod,
 UID, container, run), an event's reason, type, count and container (never its
 message), and a probe's shape (`internal/agent/tenant_text.go`). nvsnap's
-own text (its errors, which can name a signed URL) goes through one redactor
-(`internal/redact`) in every sink: the record, the agent's log, its spans and
-its Kubernetes events. `internal/agent/redact_guard_test.go` fails the build on
-a sink written around it, a log read outside `scanTenantLog`, or a
-termination's or event's message read outside `tenant_text.go`.
+own failures reach the record, its Kubernetes events, its HTTP replies and its
+span statuses as codes, constant text and a reference to the tool log on the node
+(`internal/report`, `internal/toollog`): a tool's output and an error's text never
+do ([What a failure says](design/FAILURE-VISIBILITY.md#what-a-failure-says)). The
+agent's log and span attributes, which take its own text, go through a small
+redactor (`internal/redact`) as defense in depth. `internal/agent/sink_guard_test.go`
+fails the build on a sink written around its type, a tool's output sent anywhere
+but the tool log, a log read outside `scanTenantLog`, or a termination's or
+event's message read outside `tenant_text.go`.
 
 ## 10. Failure modes and recovery
 
