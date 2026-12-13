@@ -28,6 +28,7 @@ where the files column says.
 | Key | Constant | Description |
 |---|---|---|
 | `nvsnap.io/admitted-config` | `AdmittedConfigAnnotation` (internal/webhook/admitted_config.go) | Is the configuration identity (cacheURI) of a pod as admission received it, before the webhook's own patches. |
+| `nvsnap.io/attempt-record` | `attemptRecordLabel` (internal/agent/restore_claim.go) | Marks an attempt record: the attempt entry and lease of a restore whose instance has no group record it may act under. |
 | `nvsnap.io/cache` | `CacheLabel` (internal/modelvolume/modelvolume.go) | Is the identity key of a compile-cache volume (KindCache). |
 | `nvsnap.io/cache-capture` | `CacheCaptureLabel` (internal/webhook/cache_volume.go)<br>`cacheCaptureLabel` (internal/agent/modelvolume_controller.go) | Opts the pod into capture. |
 | `nvsnap.io/cache-delta-fingerprint` | `DeltaFingerprintAnnotation` (internal/modelvolume/modelvolume.go) | Records the delta that produced a generation; the same delta proposed again means the engine rewrites those files every start, and the set is marked stable instead. |
