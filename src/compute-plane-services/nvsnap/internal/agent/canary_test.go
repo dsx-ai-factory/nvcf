@@ -175,6 +175,7 @@ func (s *canarySinks) all() map[string]string {
 func (s *canarySinks) check() {
 	t := s.t
 	t.Helper()
+	s.sweepRoutes()
 	for sink, text := range s.all() {
 		for _, n := range canaryNeedles() {
 			if i := strings.Index(text, n); i >= 0 {

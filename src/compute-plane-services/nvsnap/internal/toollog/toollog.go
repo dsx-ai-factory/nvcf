@@ -53,6 +53,14 @@ func Configure(dataDir, node string) (restore func()) {
 	return func() { cur.Store(prev) }
 }
 
+// Root is the directory the logs are under; "" when none is configured.
+func Root() string {
+	if cfg := cur.Load(); cfg != nil {
+		return cfg.dir
+	}
+	return ""
+}
+
 type recordKey struct{}
 
 // WithRecord is ctx naming the record (a checkpoint ID, a pod's UID) the

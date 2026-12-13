@@ -17,11 +17,11 @@ import (
 	"time"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
-	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/toollog"
 )
 
 func canaryToolLog(t *testing.T, a *Agent) {
-	t.Cleanup(toollog.Configure(a.config.CheckpointDir, "n0"))
+	a.config.NodeName = "n0"
+	t.Cleanup(ConfigureToolLog(a.config))
 }
 
 func canaryRunTool(ctx context.Context, script string, args []string) (string, error) {
