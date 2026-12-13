@@ -142,7 +142,10 @@ asks for `agent.dataRoot` otherwise. The chart refuses a tool log path that
 contains, or lies under, any host directory served off the node or mounted
 into pods: the checkpoints and earlier checkpoint directories, the cache,
 staging, overlays, model volumes, node model cache, kubelet pods directory
-and bundle root.
+and bundle root. It also refuses a cache, overlays, model volume (when on),
+node model cache (when on) or bundle root path that contains, or lies
+under, `/var/lib/nvsnap/tool-logs`: the agent mounts those at their host
+path, beside its tool logs there, and would refuse to start.
 
 The data never goes on the container runtime's image filesystem
 (`/var/lib/containerd`, `/var/lib/containers`). Image pulls and nvsnap's

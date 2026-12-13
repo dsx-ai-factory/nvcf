@@ -155,10 +155,12 @@ agent=$(kubectl -n nvsnap-system get pods -l app=nvsnap-agent --field-selector s
 kubectl -n nvsnap-system exec "$agent" -c agent -- cat /var/lib/nvsnap/tool-logs/<record>/<step>.log
 ```
 
-A checkpoint's tool logs go with it; others are kept 7 days. The tool logs have a directory of their own
+A checkpoint's tool logs go with it; others are kept 7 days. Each file is at most 8 MiB, and the directory at most
+256 MiB and 1024 files: past either, the oldest files are removed first. Logs an older agent kept under
+`<checkpoint dir>/.failed-logs` are moved here at startup. The tool logs have a directory of their own
 (`agent.hostPaths.toolLogs`, by default `<dataRoot>/tool-logs`), outside the checkpoints the node serves to other
-nodes; an agent whose `--tool-log-dir` nests with a served directory exits at startup with
-`invalid tool log directory`.
+nodes; an agent whose `--tool-log-dir` nests with a directory it serves (by its path in the agent container) exits at
+startup with `invalid tool log directory`.
 
 ### Failure evidence on the record
 

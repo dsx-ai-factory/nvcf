@@ -101,7 +101,7 @@ For a GPU pod of a configuration that falls back, the webhook, in place of the C
 
 Each member's error is bounded on its own (768 bytes) and the record's reason holds all of them (up to 16 KiB), so
 the member that failed is not hidden behind the others' aborts. Failed dumps' `dump.log` files stay on each node
-under `<tool log dir>/.failed-logs/`, outside the checkpoint directory the node serves
+under `<tool log dir>/.failed-logs/`, copied there by `internal/toollog` (mode 0600, no link followed), outside the checkpoint directory the node serves
 ([The tool log](FAILURE-VISIBILITY.md#the-tool-log)).
 
 ### 2.4 A failed dump resumes the workload

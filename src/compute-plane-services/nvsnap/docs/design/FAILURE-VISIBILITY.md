@@ -173,19 +173,40 @@ and the step with a unique suffix. Its file is, on that node:
 `<tool log dir>` is the agent's `--tool-log-dir`
 (`/var/lib/nvsnap/tool-logs` in the agent container; on the host,
 `agent.hostPaths.toolLogs`, by default `<dataRoot>/tool-logs`). It is a
-directory of its own, mounted by the agent container alone. The agent
-refuses to start when it lies under, or contains, a directory whose
-contents leave the node or reach a pod, the checkpoint directory above all,
-which the node's rails serve exports and L2 copies
-(`Config.CheckToolLogDir`). The agent sees in-container paths, so the
-chart checks the host side: it refuses to render a tool log path that nests
-with any served host directory (`nvsnap.agent.servedHostPaths`). A failed capture's own logs (CRIU's `dump.log`) are
-kept there too, under `.failed-logs/<capture>`, the newest 20. Each
-file is mode 0600 and holds the tool's stdout and stderr as written, up to
-8 MiB: past that, the first and last 4 MiB, with a line saying how much was
-left out (`toollog.MaxBytes`). A checkpoint's logs are removed with the
-checkpoint. Other logs (a failed capture's, a pod's, unattributed ones)
-are removed 7 days after their last write (`toolLogRetain`).
+directory of its own, mounted by the agent container alone. Paths are
+compared where they live:
+
+- In the agent container, the agent refuses to start when the tool log
+  directory lies under, or contains, a directory it serves, by its path
+  there: the checkpoints the node's rails serve exports and L2 copies,
+  earlier checkpoint directories, the cache, overlays, shared filesystem,
+  model volumes (when on), node model cache, kubelet pods directory,
+  bundle root and rails tools (`Config.CheckToolLogDir`). The chart
+  refuses the same render first (`nvsnap.agent.servedContainerPaths`).
+- On the host, the chart refuses a tool log path that nests with any
+  served host directory (`nvsnap.agent.servedHostPaths`). The agent does
+  not compare host paths with its in-container one.
+
+`cmd/agent/chart_tool_log_test.go` feeds the chart's renders to the
+agent's flag parsing and check: the agent accepts what the chart accepts.
+
+`internal/toollog` is the only writer into the directory: directories
+0700, files 0600, created without following a link. A failed capture's own
+logs (CRIU's `dump.log`) are copied there by it too, under
+`.failed-logs/<capture>`: regular files only, opened without following a
+link, the newest 32 per capture and 20 captures. Logs an older agent kept
+under `<checkpoint dir>/.failed-logs` are moved there at startup. A
+failed rails fetch's output is kept there the same way; the job files the
+rails pod writes are read and removed at once from
+`<checkpoint dir>/.nvstor-peer-rails-jobs`, a name nvstor-peer never
+serves. Each file holds the tool's stdout and stderr as written, up to
+8 MiB in all: past that, the first and last parts, with a line saying how
+much was left out (`toollog.MaxBytes`). The directory as a whole holds at
+most 256 MiB and 1024 files (`toollog.MaxTotalBytes`, `toollog.MaxFiles`):
+a write past either removes the oldest files first. A checkpoint's logs
+are removed with the checkpoint. Other logs (a failed capture's, a pod's,
+unattributed ones) are removed 7 days after their last write
+(`toolLogRetain`).
 
 To read one, on the node the ref names:
 
