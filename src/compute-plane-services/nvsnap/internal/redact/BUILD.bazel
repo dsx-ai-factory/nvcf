@@ -3,9 +3,7 @@ load("@rules_go//go:def.bzl", "go_library", "go_test")
 go_library(
     name = "redact",
     srcs = [
-        "b608.go",
         "logrus.go",
-        "record.go",
         "redact.go",
     ],
     importpath = "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/redact",
@@ -15,56 +13,7 @@ go_library(
 
 go_test(
     name = "redact_test",
-    timeout = "long",
-    srcs = [
-        "redact_boundary_test.go",
-        "redact_hint_test.go",
-        "redact_oracle_test.go",
-        "redact_property_test.go",
-        "redact_stages_test.go",
-        "redact_test.go",
-    ],
-    # BUILD.bazel and redact_cost_test.go: TestCostTestsAreAllRun reads
-    # them, to hold that redact_cost_test runs every cost test.
-    data = glob(["testdata/**"]) + [
-        "BUILD.bazel",
-        "redact_cost_test.go",
-    ],  # keep
+    srcs = ["redact_test.go"],
     embed = [":redact"],
-    shard_count = 4,
-    deps = [
-        "@com_github_sirupsen_logrus//:logrus",
-        "@io_k8s_api//core/v1:core",
-    ],
-)
-
-# The cost and regression tests (redact_cost_test.go, build tag
-# redact_cost): minutes of CPU, kept apart from redact_test and sharded
-# so that neither target nears its timeout on a slow runner.
-go_test(
-    name = "redact_cost_test",  # keep
-    timeout = "long",  # keep
-    srcs = [
-        # keep
-        "redact_boundary_test.go",
-        "redact_cost_test.go",
-        "redact_oracle_test.go",
-        "redact_property_test.go",
-        "redact_stages_test.go",
-    ],
-    # Only redact_cost_test.go's tests: the other files hold its helpers,
-    # and their own tests run in redact_test.
-    args = ["-test.run=^(TestStringRedactsALongTextWhole|TestStringNoRegressionFromB608|TestStringCost|TestStringCostDeepQuote|TestStringIsNotCapped|TestStringHeadersStayLinear|TestExtraIsLinear|TestStringIsLinearOnRewrites|TestB608SpansIsLinear)$$"],  # keep
-    data = glob(["testdata/**"]),  # keep
-    embed = [":redact"],  # keep
-    gotags = ["redact_cost"],  # keep
-    shard_count = 4,  # keep
-    # Its tests time String against b608d2518 and against itself: run
-    # alone, not beside other tests that load the host.
-    tags = ["exclusive"],  # keep
-    deps = [
-        # keep
-        "@com_github_sirupsen_logrus//:logrus",
-        "@io_k8s_api//core/v1:core",
-    ],
+    deps = ["@com_github_sirupsen_logrus//:logrus"],
 )

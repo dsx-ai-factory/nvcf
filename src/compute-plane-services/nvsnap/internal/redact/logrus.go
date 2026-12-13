@@ -65,19 +65,13 @@ func (hook) Fire(e *logrus.Entry) error {
 	return nil
 }
 
-// Value is v, redacted: a string, text or []byte redacted (a []byte as
-// its text); an error always its redacted text, since a formatter given
-// the error would call Error on it (a typed-nil one panics); a Stringer or anything else replaced by its
-// redacted text only when redaction changes it (so a field keeps its type
-// unless it held a secret). Numbers and booleans are as they are. Its text
-// is fmt.Sprint's, which recovers from a typed-nil receiver's panic in
-// Error or String.
+// Value is v, redacted: text (a string, bytes, an error, a Stringer)
+// redacted; numbers, booleans and times as they are; anything else, whose
+// printed form has no key a rule could find, replaced by its type.
 func Value(v any) any {
 	switch x := v.(type) {
-	case nil, bool, int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64, float32, float64:
+	case nil, bool, int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64, float32, float64, time.Time, time.Duration:
 		return v
-	case Text:
-		return x
 	case string:
 		return String(x)
 	case []byte:
@@ -90,65 +84,13 @@ func Value(v any) any {
 			out[i] = String(x[i])
 		}
 		return out
-	case time.Time, time.Duration:
-		return v
+	case fmt.Stringer:
+		return String(fmt.Sprint(x))
 	}
-	// A struct, a map, a pointer or a slice of anything but scalars prints
-	// as Go's %v, whose text has no key a pattern can find
-	// ({admin s3cret}): it is replaced whole, by its type.
-	switch k := reflect.TypeOf(v).Kind(); {
-	case k == reflect.String:
+	if k := reflect.TypeOf(v).Kind(); k == reflect.String {
 		return String(fmt.Sprint(v))
-	case k == reflect.Bool, k >= reflect.Int && k <= reflect.Complex128:
+	} else if k == reflect.Bool || (k >= reflect.Int && k <= reflect.Complex128) {
 		return v
-	case (k == reflect.Slice || k == reflect.Array) && scalarKind(reflect.TypeOf(v).Elem().Kind()):
-		return changed(v, fmt.Sprint(v))
-	case k == reflect.Map && scalarKind(reflect.TypeOf(v).Key().Kind()) && scalarKind(reflect.TypeOf(v).Elem().Kind()):
-		if out, hit := scalarMapOut(reflect.ValueOf(v)); hit {
-			return fmt.Sprint(out)
-		}
-		return v
-	}
-	if s, ok := v.(fmt.Stringer); ok && reflect.TypeOf(v).Kind() != reflect.Struct && reflect.TypeOf(v).Kind() != reflect.Pointer {
-		return String(s.String())
 	}
 	return fmt.Sprintf("[REDACTED: %T]", v)
-}
-
-// secretKeyRE is a map key that names a secret: secretKeys at its end,
-// or a secret word inside it, then more of the name (DB_PASSWORD_ENC,
-// SECRET_KEY_BASE, db.password.file). As in secretKeys, "tokens" is not
-// one: max_tokens_per_s stays.
-var secretKeyRE = regexp.MustCompile(`(?i)^(?:[\w.-]*` + secretKeys + `|(?:[\w.-]*[_.-])?(?:secrets?|passwords?|passwd|token|api_?keys?|private_?keys?|credentials?)[_.-][\w.-]+)$`)
-
-// scalarMapOut is scalar map m as a map of strings, each key and value
-// redacted, and the value of each key that names a secret replaced whole:
-// printed, a map's value has no quotes to end it, so a pattern would cut
-// it at its first space. hit: something was replaced.
-func scalarMapOut(m reflect.Value) (out map[string]string, hit bool) {
-	out = make(map[string]string, m.Len())
-	for it := m.MapRange(); it.Next(); {
-		k, v := fmt.Sprint(it.Key().Interface()), fmt.Sprint(it.Value().Interface())
-		rk, rv := String(k), String(v)
-		if secretKeyRE.MatchString(k) {
-			rv = Mark
-		}
-		hit = hit || rk != k || rv != v
-		out[rk] = rv
-	}
-	return out, hit
-}
-
-// scalarKind is whether a value of kind k prints as itself: a number, a
-// boolean or a string.
-func scalarKind(k reflect.Kind) bool {
-	return k == reflect.String || k == reflect.Bool || (k >= reflect.Int && k <= reflect.Complex128)
-}
-
-// changed is v, or text redacted when redaction changes it.
-func changed(v any, text string) any {
-	if r := String(text); r != text {
-		return r
-	}
-	return v
 }

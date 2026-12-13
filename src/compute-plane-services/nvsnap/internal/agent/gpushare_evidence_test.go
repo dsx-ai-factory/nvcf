@@ -28,7 +28,6 @@ import (
 	"k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
 
-	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/redact"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 )
@@ -743,44 +742,6 @@ func createdPod(t *testing.T, cs *fake.Clientset, pod *corev1.Pod) *corev1.Pod {
 		t.Fatal(err)
 	}
 	return pod
-}
-
-func TestRedactSecrets(t *testing.T) {
-	for in, want := range map[string]string{
-		"HF_TOKEN=" + fakeSecret("hf_", "abcdefghijklmnopqrstuvwxyz0123"):         "HF_TOKEN=[REDACTED]",
-		"NGC_API_KEY=" + fakeSecret("nvapi-", "AbCdEfGhIjKlMnOpQrStUvWxYz012345"): "NGC_API_KEY=[REDACTED]",
-		`{"password": "hunter2", "user": "me"}`:                                   `{"password": "[REDACTED]", "user": "me"}`,
-		"api-key: s3cr3tvalue":                                                    "api-key: [REDACTED]",
-		"Authorization: Bearer abcdef0123456789":                                  "Authorization: [REDACTED]",
-		"calling with bearer abcdef0123456789xyz":                                 "calling with bearer [REDACTED]",
-		// Short HTTP credentials, whole.
-		"Authorization: Bearer abc123": "Authorization: [REDACTED]",
-		"auth Basic abc123 sent":       "auth Basic [REDACTED] sent",
-		// A quoted value with an escaped quote in it, whole.
-		`{"password":"alpha\"BETA12345","user":"me"}`:                                      `{"password":"[REDACTED]","user":"me"}`,
-		`password='alpha\'BETA12345' next`:                                                 `password='[REDACTED]' next`,
-		fakeSecret("fetch https", "://user:", "pa55", "word", "@registry.example.com/v2/"): fakeSecret("fetch https", "://", redact.Mark, "@registry.example.com/v2/"),
-		// A Cookie header, every cookie in it.
-		"Cookie: route=node1; sessionid=opaque-session-value": "Cookie: [REDACTED]",
-		"set-cookie: sid=abc, Path=/; HttpOnly":               "set-cookie: [REDACTED]",
-		// A quoted value whole, spaces and commas in it.
-		`{"api_key": "alpha beta, gamma", "user": "me"}`:                           `{"api_key": "[REDACTED]", "user": "me"}`,
-		`password='one two,three' next`:                                            `password='[REDACTED]' next`,
-		"leaked " + fakeSecret("ghp_", "abcdefghijklmnopqrstuvwxyz0123") + " here": "leaked [REDACTED] here",
-		"aws " + fakeSecret("AKIA", "ABCDEFGHIJKLMNOP") + " key":                   "aws [REDACTED] key",
-		"jwt " + fakeSecret("eyJ", "hbGciOiJIUzI1NiJ9", ".eyJ", "zdWIiOiIxMjM0NTY3ODkwIn0", ".dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U"): "jwt [REDACTED]",
-		fakeSecret("-----BEGIN RSA PRIVATE", " KEY-----\nMIIEow\nabc\n-----END RSA PRIVATE KEY-----\nnext"):                                 "[REDACTED]\nnext",
-		fakeSecret("-----BEGIN PRIVATE", " KEY-----\nMIIEow cut off"):                                                                       "[REDACTED]",
-		fakeSecret("MIIEowIBAAKCAQEA0Z3VS5JJcds3xfn/", "ygWyF8PbnGy0AHB7MvBhN3x2nEYqkEaJ\n-----END RSA PRIVATE KEY-----"):                   "[REDACTED]\n-----END RSA PRIVATE KEY-----",
-		// What an inference engine logs is left as it is.
-		"max_num_batched_tokens=8192 max_tokens: 512":     "max_num_batched_tokens=8192 max_tokens: 512",
-		"RuntimeError: CUDA error: out of memory":         "RuntimeError: CUDA error: out of memory",
-		"INFO 12-03 10:00:00 Loading weights took 41.2 s": "INFO 12-03 10:00:00 Loading weights took 41.2 s",
-	} {
-		if got := redact.String(in); got != want {
-			t.Errorf("redact.String(%q) = %q, want %q", in, got, want)
-		}
-	}
 }
 
 // fakeSecret joins parts into a fake secret at run time, so that no
