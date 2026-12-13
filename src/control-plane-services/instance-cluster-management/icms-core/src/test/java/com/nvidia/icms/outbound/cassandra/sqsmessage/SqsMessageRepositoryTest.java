@@ -90,6 +90,33 @@ class SqsMessageRepositoryTest extends IntegrationTest {
     }
 
     @Test
+    void findClaimByRequestIdAndMessageBatchId_returnsPersistedOwner() {
+        var claim = SqsMessageEntity.builder()
+                .key(new SqsMessageKey(DUMMY_REQUEST_ID, DUMMY_MESSAGE_BATCH_ID))
+                .acknowledgedInstances(2)
+                .zone("zone-a")
+                .status(SpotRequestStatusCode.PENDING_FULFILLMENT)
+                .build();
+        sqsMessageRepository.insert(claim);
+
+        var resolved = sqsMessageRepository.findClaimByRequestIdAndMessageBatchId(
+                DUMMY_REQUEST_ID, DUMMY_MESSAGE_BATCH_ID).orElseThrow();
+
+        assertEquals(claim.getKey(), resolved.getKey());
+        assertEquals("zone-a", resolved.getZone());
+        assertEquals(2, resolved.getAcknowledgedInstances());
+        assertEquals(SpotRequestStatusCode.PENDING_FULFILLMENT, resolved.getStatus());
+        assertTrue(sqsMessageRepository.findClaimByRequestIdAndMessageBatchId(
+                DUMMY_REQUEST_ID, "missing-batch").isEmpty());
+    }
+
+    @Test
+    void findClaimByRequestIdAndMessageBatchId_requestIdNotFound() {
+        assertTrue(sqsMessageRepository.findClaimByRequestIdAndMessageBatchId(
+                "missing-request", "missing-batch").isEmpty());
+    }
+
+    @Test
     void insert_sameRequestAndMessageId_throwsException() {
         SqsMessageEntity sqsMessageEntity =
                 SqsMessageEntity.builder()

@@ -17,6 +17,7 @@
 package com.nvidia.icms.outbound.cassandra.sqsmessage;
 
 
+import com.datastax.oss.driver.api.core.DefaultConsistencyLevel;
 import com.nvidia.icms.outbound.cassandra.IcmsDatabaseRepository;
 import com.nvidia.icms.outbound.cassandra.sqsmessage.entity.SqsMessageEntity;
 import com.nvidia.icms.outbound.cassandra.sqsmessage.entity.SqsMessageKey;
@@ -24,6 +25,7 @@ import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 import org.springframework.data.cassandra.repository.CassandraRepository;
+import org.springframework.data.cassandra.repository.Consistency;
 import org.springframework.stereotype.Repository;
 
 @Repository
@@ -32,6 +34,10 @@ public interface SqsMessageRepo extends
         IcmsDatabaseRepository<SqsMessageEntity> {
 
     Optional<SqsMessageEntity> findByKeyRequestIdAndKeyMessageBatchId(
+            String requestId, String messageBatchId);
+
+    @Consistency(DefaultConsistencyLevel.LOCAL_SERIAL)
+    Optional<SqsMessageEntity> findClaimByKeyRequestIdAndKeyMessageBatchId(
             String requestId, String messageBatchId);
 
     List<SqsMessageEntity> findAllByKeyRequestId(String requestId);

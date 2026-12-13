@@ -995,3 +995,220 @@ async fn reverse_backend_shutdown_drains_in_flight_request_until_drain_timeout()
         Arc::into_inner(stargate).unwrap().shutdown().await;
     }
 }
+
+/// Chat backend whose `/health` answers until `stall` is set. Then the next
+/// probe fails, so Stargate probes inline on its next update, and every later
+/// probe hangs and reports itself on `hung`.
+struct StallingHealthBackend {
+    addr: SocketAddr,
+    answered: Arc<AtomicU64>,
+    stall: Arc<AtomicBool>,
+    hung: tokio::sync::mpsc::UnboundedReceiver<()>,
+}
+
+async fn start_stalling_health_backend(model: &str) -> StallingHealthBackend {
+    let answered = Arc::new(AtomicU64::new(0));
+    let stall = Arc::new(AtomicBool::new(false));
+    let (hung_tx, hung) = tokio::sync::mpsc::unbounded_channel();
+    let health = {
+        let answered = answered.clone();
+        let stall = stall.clone();
+        let failed = Arc::new(AtomicBool::new(false));
+        move || {
+            let answered = answered.clone();
+            let stalled = stall.load(Ordering::SeqCst);
+            let failed = failed.clone();
+            let hung_tx = hung_tx.clone();
+            async move {
+                if !stalled {
+                    answered.fetch_add(1, Ordering::SeqCst);
+                    return StatusCode::OK;
+                }
+                if !failed.swap(true, Ordering::SeqCst) {
+                    return StatusCode::SERVICE_UNAVAILABLE;
+                }
+                let _ = hung_tx.send(());
+                std::future::pending().await
+            }
+        }
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = Router::new()
+        .route("/v1/chat/completions", post(crate::common::dummy_chat))
+        .route("/health", get(health))
+        .with_state(crate::common::DummyState {
+            model: model.to_string(),
+        });
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    StallingHealthBackend {
+        addr,
+        answered,
+        stall,
+        hung,
+    }
+}
+
+/// Issue 3513: a Pylon drains while Stargate's inline `/health` probe of it
+/// hangs. Stargate read the registration stream only after the probe, up to
+/// 30 s later, so it kept routing to the Pylon and requests it sent after
+/// Pylon's 2 s accept window failed.
+#[tokio::test]
+async fn reverse_backend_drain_during_hung_health_probe_fails_no_requests() {
+    const MODEL: &str = "rt-hung-health-model";
+    const INSTANCE_B: &str = "rt-hung-health-b";
+    const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+    let mut tmp_file = tempfile::NamedTempFile::new().expect("failed to create temp file");
+    write!(tmp_file, r#"{{"default": "round-robin", "models": {{}}}}"#)
+        .expect("failed to write config");
+    let config_path = tmp_file.path().to_str().unwrap().to_string();
+    let stargate =
+        Arc::new(ReverseStargate::start_with_lb("test-sg-rt-hung-health", Some(config_path)).await);
+    let backend_addr_a = start_dummy_backend(MODEL).await;
+    let mut backend_b = start_stalling_health_backend(MODEL).await;
+    let mut reg_a = stargate.register_backend("rt-hung-health-a", backend_addr_a, MODEL);
+    // Above the 2 s accept window, so only the drain is shortened.
+    let mut reg_b = stargate.register_backend_with_drain_timeout(
+        INSTANCE_B,
+        backend_b.addr,
+        MODEL,
+        Duration::from_secs(3),
+    );
+    let seen = wait_for_inference_server_ids(
+        stargate.http_addr,
+        MODEL,
+        "req-rt-hung-health-wait",
+        2,
+        Duration::from_secs(20),
+        Duration::from_millis(200),
+    )
+    .await;
+    assert_eq!(
+        seen.len(),
+        2,
+        "expected both instances to register, saw: {seen:?}"
+    );
+
+    // B's tunnel is connected, so the background check, which runs every
+    // second, soon has a ready RTT for B. From then on B's updates do not
+    // probe inline, so that check is the one that sees the failure. Probe
+    // counts cannot tell the two callers apart, so wait it out: at least
+    // 3 s and two more answers.
+    let answered = backend_b.answered.load(Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while backend_b.answered.load(Ordering::SeqCst) < answered + 2 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("Stargate should keep checking B's /health");
+    backend_b.stall.store(true, Ordering::SeqCst);
+    // B's next update probes inline, and the background check probes again.
+    for _ in 0..2 {
+        tokio::time::timeout(Duration::from_secs(10), backend_b.hung.recv())
+            .await
+            .expect("B's /health probes should hang")
+            .expect("backend should be running");
+    }
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let served_by_b = Arc::new(AtomicU64::new(0));
+    let workers: Vec<_> = (0..16)
+        .map(|worker| {
+            let stargate = stargate.clone();
+            let stop = stop.clone();
+            let served_by_b = served_by_b.clone();
+            tokio::spawn(async move {
+                let mut results = Vec::new();
+                let mut sent = 0;
+                while !stop.load(Ordering::Relaxed) {
+                    let request_id = format!("req-rt-hung-health-{worker}-{sent}");
+                    sent += 1;
+                    let started = tokio::time::Instant::now();
+                    let response = tokio::time::timeout(REQUEST_TIMEOUT, async {
+                        let resp = stargate.post_streaming_chat(MODEL, &request_id).await;
+                        let status = resp.status();
+                        let instance = resp
+                            .headers()
+                            .get("x-inference-server-id")
+                            .and_then(|value| value.to_str().ok())
+                            .map(str::to_owned);
+                        (status, instance, resp.text().await.unwrap_or_default())
+                    })
+                    .await;
+                    if let Ok((status, instance, _)) = &response
+                        && *status == StatusCode::OK
+                        && instance.as_deref() == Some(INSTANCE_B)
+                    {
+                        served_by_b.fetch_add(1, Ordering::SeqCst);
+                    }
+                    results.push((request_id, started, response));
+                }
+                results
+            })
+        })
+        .collect();
+
+    // Drain B only once it has served a request while its probe hangs.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while served_by_b.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("B should stay routed while its probe hangs");
+    let shutdown_started = tokio::time::Instant::now();
+    let shutdown = tokio::spawn(async move { reg_b.shutdown().await });
+    // Past Pylon's accept window, and far short of the 30 s probe timeout.
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    stop.store(true, Ordering::Relaxed);
+
+    let mut sent = 0;
+    let mut failures = Vec::new();
+    let mut served_by_b_late = Vec::new();
+    for worker in workers {
+        for (request_id, started, response) in worker.await.unwrap() {
+            sent += 1;
+            let Ok((status, instance, body)) = response else {
+                failures.push(format!(
+                    "{request_id}: no response within {REQUEST_TIMEOUT:?}"
+                ));
+                continue;
+            };
+            let completed = parse_sse_events(&body).is_ok_and(|events| {
+                events
+                    .last()
+                    .is_some_and(|event| event.data.trim() == "[DONE]")
+            });
+            if status != StatusCode::OK || !completed {
+                failures.push(format!("{request_id}: {status} {body}"));
+            }
+            if instance.as_deref() == Some(INSTANCE_B)
+                && started >= shutdown_started + Duration::from_secs(1)
+            {
+                served_by_b_late.push(request_id);
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "{} of {sent} requests failed while B drained: {:?}",
+        failures.len(),
+        &failures[..failures.len().min(5)]
+    );
+    assert!(
+        served_by_b_late.is_empty(),
+        "B should leave routing within 1 s of closing its registration, but served {:?}",
+        &served_by_b_late[..served_by_b_late.len().min(5)]
+    );
+
+    tokio::time::timeout(Duration::from_secs(10), shutdown)
+        .await
+        .expect("B should finish draining")
+        .unwrap();
+    reg_a.stop();
+    Arc::into_inner(stargate).unwrap().shutdown().await;
+}

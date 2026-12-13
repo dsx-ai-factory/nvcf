@@ -37,6 +37,12 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import com.datastax.oss.driver.api.core.AllNodesFailedException;
+import com.datastax.oss.driver.api.core.DefaultConsistencyLevel;
+import com.datastax.oss.driver.api.core.metadata.Node;
+import com.datastax.oss.driver.api.core.servererrors.CASWriteUnknownException;
+import com.datastax.oss.driver.api.core.servererrors.DefaultWriteType;
+import com.datastax.oss.driver.api.core.servererrors.WriteTimeoutException;
 import com.nvidia.icms.configuration.bean.IcmsConfigurationProperties;
 import com.nvidia.icms.errors.IcmsConflictException;
 import com.nvidia.icms.errors.IcmsInternalServerException;
@@ -72,12 +78,15 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.stream.Stream;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.springframework.data.cassandra.CassandraUncategorizedException;
 
 class InternalInstanceServiceConcurrencyTest {
 
@@ -157,6 +166,90 @@ class InternalInstanceServiceConcurrencyTest {
         verify(requestRepository).updateStatusIfPendingEvaluation(any());
         verify(requestRepository, never()).update(any());
         assertThat(claimedBatches).hasSize(1);
+    }
+
+    @ParameterizedTest
+    @MethodSource("uncertainClaimWriteFailures")
+    void uncertainClaimWrite_sameOwnerRecoversAndRepairsRequest(Throwable cause) {
+        when(requestRepository.findRequestById(DUMMY_REQUEST_ID)).thenAnswer(invocation ->
+                Optional.of(requestEntity(PENDING_EVALUATION, false)));
+        stubClaimWriteFailure(cause, "zone-a");
+
+        assertThat(tryClaim(firstService, "batch-1", 2, "zone-a")).isEqualTo(1);
+
+        verify(messageRepository).findClaimByRequestIdAndMessageBatchId(
+                DUMMY_REQUEST_ID, "batch-1");
+        verify(messageRepository, never()).findByRequestIdAndMessageBatchId(any(), any());
+        verify(messageRepository, never()).update(any());
+        verify(requestRepository).updateStatusIfPendingEvaluation(any());
+        assertThat(claimedBatches).hasSize(1);
+        assertThat(claimedBatches.get("batch-1").getZone()).isEqualTo("zone-a");
+        assertThat(claimedBatches.get("batch-1").getAcknowledgedInstances()).isEqualTo(2);
+    }
+
+    @ParameterizedTest
+    @MethodSource("uncertainClaimWriteFailures")
+    void uncertainClaimWrite_otherOwnerRejectsWithoutChangingClaim(Throwable cause) {
+        when(requestRepository.findRequestById(DUMMY_REQUEST_ID)).thenAnswer(invocation ->
+                Optional.of(requestEntity(PENDING_EVALUATION, false)));
+        stubClaimWriteFailure(cause, "zone-a");
+
+        assertThat(tryClaim(secondService, "batch-1", 2, "zone-b")).isZero();
+
+        verify(messageRepository).findClaimByRequestIdAndMessageBatchId(
+                DUMMY_REQUEST_ID, "batch-1");
+        verify(messageRepository, never()).update(any());
+        verify(requestRepository, never()).updateStatusIfPendingEvaluation(any());
+        assertThat(claimedBatches).hasSize(1);
+        assertThat(claimedBatches.get("batch-1").getZone()).isEqualTo("zone-a");
+        assertNoRequestLifecycleEvents();
+    }
+
+    @ParameterizedTest
+    @MethodSource("uncertainClaimWriteFailures")
+    void uncertainClaimWrite_withoutOwnerPreservesOriginalFailure(Throwable cause) {
+        var failure = stubClaimWriteFailure(cause, null);
+
+        var actual = assertThrows(IcmsInternalServerException.class, () ->
+                tryClaim(firstService, "batch-1", 2, "zone-a"));
+
+        assertThat(actual).isSameAs(failure);
+        assertThat(claimedBatches).isEmpty();
+        verify(messageRepository).findClaimByRequestIdAndMessageBatchId(
+                DUMMY_REQUEST_ID, "batch-1");
+        verify(requestRepository, never()).updateStatusIfPendingEvaluation(any());
+        assertNoRequestLifecycleEvents();
+    }
+
+    @Test
+    void uncertainClaimWrite_failedRecoveryPreservesOriginalFailureAndCause() {
+        var failure = stubClaimWriteFailure(unknownCasResult(), "zone-a");
+        var recoveryFailure = new IcmsInternalServerException("Claim recovery read failed");
+        when(messageRepository.findClaimByRequestIdAndMessageBatchId(
+                DUMMY_REQUEST_ID, "batch-1")).thenThrow(recoveryFailure);
+
+        var actual = assertThrows(IcmsInternalServerException.class, () ->
+                tryClaim(firstService, "batch-1", 2, "zone-a"));
+
+        assertThat(actual).isSameAs(failure);
+        assertThat(actual.getSuppressed()).containsExactly(recoveryFailure);
+        verify(requestRepository, never()).updateStatusIfPendingEvaluation(any());
+        assertNoRequestLifecycleEvents();
+    }
+
+    @ParameterizedTest
+    @MethodSource("otherClaimWriteFailures")
+    void unrelatedClaimWriteFailure_isNotTreatedAsContention(Throwable cause) {
+        var failure = stubClaimWriteFailure(cause, "zone-a");
+
+        var actual = assertThrows(IcmsInternalServerException.class, () ->
+                tryClaim(firstService, "batch-1", 2, "zone-a"));
+
+        assertThat(actual).isSameAs(failure);
+        verify(messageRepository, never()).findClaimByRequestIdAndMessageBatchId(any(), any());
+        verify(messageRepository, never()).findByRequestIdAndMessageBatchId(any(), any());
+        verify(requestRepository, never()).updateStatusIfPendingEvaluation(any());
+        assertNoRequestLifecycleEvents();
     }
 
     @Test
@@ -611,6 +704,42 @@ class InternalInstanceServiceConcurrencyTest {
         } catch (PreConditionFailedException expected) {
             return 0;
         }
+    }
+
+    private IcmsInternalServerException stubClaimWriteFailure(Throwable cause, String ownerZone) {
+        var failure = new IcmsInternalServerException("Failed to insert sqsMessageEntity",
+                new CassandraUncategorizedException("Query", cause));
+        doAnswer(invocation -> {
+            SqsMessageEntity entity = invocation.getArgument(0);
+            if (ownerZone != null) {
+                claimedBatches.putIfAbsent(entity.getKey().getMessageBatchId(),
+                        entity.toBuilder().zone(ownerZone).build());
+            }
+            throw failure;
+        }).when(messageRepository).insert(any());
+        when(messageRepository.findClaimByRequestIdAndMessageBatchId(
+                eq(DUMMY_REQUEST_ID), anyString())).thenAnswer(invocation ->
+                Optional.ofNullable(claimedBatches.get(invocation.getArgument(1))));
+        return failure;
+    }
+
+    private static Stream<Throwable> uncertainClaimWriteFailures() {
+        return Stream.of(unknownCasResult(),
+                new WriteTimeoutException(null, DefaultConsistencyLevel.LOCAL_SERIAL,
+                        1, 2, DefaultWriteType.CAS),
+                AllNodesFailedException.fromErrors(
+                        List.of(Map.entry(mock(Node.class), unknownCasResult()))));
+    }
+
+    private static CASWriteUnknownException unknownCasResult() {
+        return new CASWriteUnknownException(null, DefaultConsistencyLevel.LOCAL_SERIAL, 1, 2);
+    }
+
+    private static Stream<Throwable> otherClaimWriteFailures() {
+        return Stream.of(new IllegalStateException("Database unavailable"),
+                new IllegalStateException("CAS operation result is unknown"),
+                new WriteTimeoutException(null, DefaultConsistencyLevel.LOCAL_QUORUM,
+                        1, 2, DefaultWriteType.SIMPLE));
     }
 
     private void prepareRequestAdvancementDuringAcknowledgment(

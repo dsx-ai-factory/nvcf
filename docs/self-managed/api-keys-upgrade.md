@@ -40,15 +40,27 @@ afterwards.
 
 API Keys reads the account ID from the `NVCF_NCA_ID` environment variable. If
 you did not set it, the default is `nvcf-default`. Check what the running
-deployment uses:
+deployment uses. The chart loads the `apikeys.env` values from a ConfigMap, so
+check both the Deployment and that ConfigMap:
 
 ```sh
 kubectl -n api-keys get deploy api-keys \
   -o jsonpath='{.spec.template.spec.containers[0].env[?(@.name=="NVCF_NCA_ID")].value}'
+
+CM=$(kubectl -n api-keys get deploy api-keys \
+  -o jsonpath='{.spec.template.spec.containers[0].envFrom[*].configMapRef.name}')
+kubectl -n api-keys get configmap "$CM" -o jsonpath='{.data.NVCF_NCA_ID}'
 ```
 
-An empty result means the default `nvcf-default` is in use. If you need a
-different value, set it in your environment file before you upgrade:
+A value in the Deployment takes precedence over the ConfigMap. If both are
+empty, `NVCF_NCA_ID` is not set and the default `nvcf-default` is in use. If
+the second command fails because `$CM` is empty, the Deployment has no
+`apikeys.env` ConfigMap.
+
+The upgrade uses the value in your environment file, not the live value. Set
+`NVCF_NCA_ID` there explicitly to the account ID you found above, even if it is
+`nvcf-default`. The value must not be empty, because API Keys does not start
+with an empty account ID:
 
 ```yaml
 apikeys:
