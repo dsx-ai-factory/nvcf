@@ -44,8 +44,9 @@ type Manifest struct {
 // may hold credentials), a path that is not clean and under the cachedir,
 // a name longer than NameMax, a file or link outside the compile caches
 // (consumers), a link at or above a compile cache's own path, two entries
-// of one path, an entry under a link or a file, and a link that does not
-// resolve the same in a seed's generation (LinkStaysInCaches).
+// of one path, and an entry under a link or a file. A relative link that
+// leaves its cache tree is not refused: the seed writes it as the absolute
+// path it named from its place in the cachedir (SeedLinkTarget).
 func CheckManifest(m Manifest, consumers []string) error {
 	if m.Format != ManifestFormat {
 		return errors.New("the capture is not of the compile caches only")
@@ -111,12 +112,23 @@ func CheckManifest(m Manifest, consumers []string) error {
 			}
 		}
 	}
-	for l, target := range m.Links {
-		if !LinkStaysInCaches(l, target, consumers, func(p string) bool { return seen[p] == "link" }) {
-			return fmt.Errorf("link %s -> %s leaves the compile caches; a seed would install it broken", l, target)
-		}
-	}
 	return nil
+}
+
+// SeedLinkTarget is the target a seed writes for the captured link l (a
+// path under the cachedir) with target, in a generation of the cachedir
+// root (the absolute path the engine mounts it at). An absolute target,
+// or a relative one that stays in the tree a generation holds
+// (LinkStaysInCaches), is written as it is. Any other relative target is
+// written as the absolute path it named from l's place in the cachedir:
+// what the link resolved to before the generation moved the compile
+// caches behind a link of their own. A target that is not there at run
+// time stays a dangling link, as it was then.
+func SeedLinkTarget(l, target, root string, m Manifest, consumers []string) string {
+	if strings.HasPrefix(target, "/") || LinkStaysInCaches(l, target, consumers, func(p string) bool { _, ok := m.Links[p]; return ok }) {
+		return target
+	}
+	return path.Join(root, path.Dir(l), target)
 }
 
 // LinkStaysInCaches reports whether the link at l (a path under the
@@ -131,7 +143,8 @@ func CheckManifest(m Manifest, consumers []string) error {
 // target the kernel would follow); it must end inside a compile cache.
 // Anything else (a link to a sibling of the caches, such as
 // ../../runtime/plugin.py supplied by an earlier initializer) would be a
-// broken link in the generation, so the capture is refused.
+// broken link in the generation as it is, so the seed writes it as the
+// absolute path it named (SeedLinkTarget).
 func LinkStaysInCaches(l, target string, consumers []string, isLink func(string) bool) bool {
 	if strings.HasPrefix(target, "/") {
 		return true

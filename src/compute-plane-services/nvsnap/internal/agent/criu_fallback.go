@@ -762,8 +762,7 @@ type cachedirFile struct {
 // checkCachedirManifest is the helper's own check of a manifest
 // (cachedirlayout.CheckManifest): the agent never records or serves as
 // complete a capture that the seed would refuse, such as a compile cache
-// that is a link to another cache or a link whose target leaves the
-// compile caches.
+// that is a link to another cache.
 func checkCachedirManifest(man cachedirManifest) error {
 	m := cachedirlayout.Manifest{Format: man.Format, Dirs: man.Dirs, Links: man.Links}
 	for _, f := range man.Files {

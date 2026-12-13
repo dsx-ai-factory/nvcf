@@ -40,9 +40,9 @@ func TestLinkStaysInCaches(t *testing.T) {
 	}
 }
 
-// The manifest check refuses what a seed cannot install as it is, the
-// capture's escaping link and a compile cache that is itself a link
-// included.
+// The manifest check refuses what a seed cannot install, a compile cache
+// that is itself a link included; a link that leaves the caches is
+// accepted (the seed rewrites it, SeedLinkTarget).
 func TestCheckManifest(t *testing.T) {
 	ok := Manifest{Format: ManifestFormat, Files: []ManifestFile{{Path: "cache/torchinductor/a.py", Size: 1}},
 		Dirs: []string{"cache", "cache/torchinductor"}, Links: map[string]string{"cache/torchinductor/l": "a.py"}}
@@ -54,10 +54,6 @@ func TestCheckManifest(t *testing.T) {
 		want string
 	}{
 		"other format": {func(m Manifest) Manifest { m.Format = "home"; return m }, "not of the compile caches"},
-		"escaping link": {func(m Manifest) Manifest {
-			m.Links = map[string]string{"cache/.triton/cache/x/plugin.py": "../../runtime/plugin.py"}
-			return m
-		}, "leaves the compile caches"},
 		"a compile cache that is a link": {func(m Manifest) Manifest {
 			m.Files, m.Dirs = nil, []string{"cache"}
 			m.Links = map[string]string{"cache/torchinductor": ".triton/cache"}
@@ -86,5 +82,27 @@ func TestCheckManifest(t *testing.T) {
 		if err := CheckManifest(tc.m(m), Consumers()); err == nil || !strings.Contains(err.Error(), tc.want) {
 			t.Errorf("%s: %v; want %q", name, err, tc.want)
 		}
+	}
+}
+
+// A link keeps the meaning it had in the cachedir: one that stays in the
+// tree is written as it is, an absolute one too, and a relative one that
+// leaves it is written as the absolute path it named from its place.
+func TestSeedLinkTarget(t *testing.T) {
+	m := Manifest{Links: map[string]string{"cache/.triton/cache/d": "x"}}
+	for _, tc := range []struct{ link, target, want string }{
+		{"cache/.triton/cache/x/plugin.py", "../y/plugin.py", "../y/plugin.py"},
+		{"cache/.triton/cache/x/plugin.py", "/usr/lib/p.py", "/usr/lib/p.py"},
+		{"cache/.triton/cache/x/plugin.py", "../../runtime/plugin.py", "/opt/nvsnap/cache/.triton/runtime/plugin.py"},
+		{"cache/torchinductor/k.py", "../../model/w.bin", "/opt/nvsnap/model/w.bin"},
+		{"cache/.triton/cache/x/k", "../d/inner.py", "/opt/nvsnap/cache/.triton/cache/d/inner.py"},
+	} {
+		if got := SeedLinkTarget(tc.link, tc.target, "/opt/nvsnap", m, Consumers()); got != tc.want {
+			t.Errorf("%s -> %s: %q, want %q", tc.link, tc.target, got, tc.want)
+		}
+	}
+	if err := CheckManifest(Manifest{Format: ManifestFormat, Dirs: []string{"cache", "cache/.triton", "cache/.triton/cache", "cache/.triton/cache/x"},
+		Links: map[string]string{"cache/.triton/cache/x/plugin.py": "../../runtime/plugin.py"}}, Consumers()); err != nil {
+		t.Errorf("a link that leaves the caches is refused: %v", err)
 	}
 }

@@ -387,7 +387,16 @@ func buildGen(gfd int, o genOpts, before seedSource, m seedManifest, id []byte) 
 		return "", 0, why
 	}
 	atSeedStep("checked")
-	for _, l := range sortedKeys(m.Links) {
+	// Each link keeps the meaning it had in the cachedir (SeedLinkTarget).
+	root, rerr := filepath.Abs(o.to)
+	if rerr != nil {
+		return "", 0, rerr.Error()
+	}
+	links := make(map[string]string, len(m.Links))
+	for l, target := range m.Links {
+		links[l] = cachedirlayout.SeedLinkTarget(l, target, root, m, o.consumers)
+	}
+	for _, l := range sortedKeys(links) {
 		if err := mkdirsOpen(tb, path.Dir(l)); err != nil {
 			return "", 0, fmt.Sprintf("link %s: %v", l, err)
 		}
@@ -396,7 +405,7 @@ func buildGen(gfd int, o genOpts, before seedSource, m seedManifest, id []byte) 
 			return "", 0, fmt.Sprintf("link %s: %v", l, err)
 		}
 		atWriterCheck("gen-link", dir, base)
-		err = unix.Symlinkat(m.Links[l], dir, base)
+		err = unix.Symlinkat(links[l], dir, base)
 		_ = unix.Close(dir)
 		if err != nil {
 			return "", 0, fmt.Sprintf("link %s: %v", l, err)
@@ -416,7 +425,9 @@ func buildGen(gfd int, o genOpts, before seedSource, m seedManifest, id []byte) 
 	}
 	// The tree as it is now, after its last change: every file, directory
 	// and link of the capture as the manifest lists it.
-	if why := genTreeProblem(tree, m); why != "" {
+	written := m
+	written.Links = links
+	if why := genTreeProblem(tree, written); why != "" {
 		return "", 0, why
 	}
 	list := listFiles(tree, "")
