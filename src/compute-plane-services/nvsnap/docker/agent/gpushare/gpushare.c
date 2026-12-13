@@ -59,6 +59,7 @@ SPDX-License-Identifier: Apache-2.0
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/eventfd.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
@@ -208,20 +209,33 @@ static void shim_fd_close(int *v)
 }
 
 /* OS events the shim registered for imports after a restore, by client
- * (see ioctl); closed at "release". */
-static struct { uint32_t h; int fd; } evs[16];
-static int n_evs;
-/* libcuda then waits on, and reads, the event fd it holds, which is -1:
- * this thread's last import event stands in for it (ioctl, poll, ppoll).
- * The thread holds no fd number, only a reference: the slot in evs and
- * the generation it was made in (evs_gen). A use resolves it to the fd
- * with a use counted (ev_use, ev_done); "release" retires the events
- * (evs_retire: no new reference while it runs, every old one stale, and
- * the uses still running waited for, or the release refused) before it
- * closes them. A close and a use never interleave: a stale reference is
- * no stand-in (the call gets -1, as libcuda passed). */
-static unsigned evs_gen = 1;    /* atomics */
-static int evs_users, evs_closing;
+ * (see ioctl). libcuda waits on, and reads, the event fd it holds, which
+ * is -1: this thread's last import event stands in for it (ioctl, poll,
+ * ppoll). The thread holds no fd number, only a reference: the slot and
+ * the generation of the event it was made in (gen, never reused). A use
+ * resolves it to the fd with a use counted in st (ev_use, ev_done).
+ *
+ * "release" never waits for a use and never refuses for one (a thread
+ * frozen or blocked in a poll on its event holds one for as long as it
+ * waits). It retires each event (ev_retire): it puts a signalled eventfd
+ * of its own at the event's number (dup3 over a number the shim owns,
+ * while it holds a use itself, so no close can come between), marks the
+ * event retired, and closes the number only if no use holds it; else the
+ * last use closes it (ev_drop). So no number is closed while a use holds
+ * it, and none is reused under a user. A poll that was waiting, restarted
+ * after a freeze (the kernel reads the number again), or about to start
+ * finds the eventfd readable and returns; the call then answers as
+ * libcuda's own on fd -1 would (ev_stale): a poll or ppoll on only a
+ * negative fd waits out the rest of its timeout and returns 0 (forever,
+ * with none; -1 EINTR on a signal), an ioctl returns -1 EBADF. A thread
+ * already inside the kernel's poll and not frozen keeps waiting on the
+ * device file until its timeout or a signal (release runs with the app's
+ * threads frozen, which restarts such a poll). st: the uses, and
+ * EV_RETIRED; once retired, no use is counted again until import_event
+ * makes a new event in that slot (fd and gen first, then st 0). */
+#define EV_RETIRED 0x40000000
+static struct { uint32_t h; int fd; unsigned gen; int st; } evs[16];
+static unsigned evs_gen;  /* imex_mu: the last event's generation (0: none yet) */
 static __thread struct { int slot; unsigned gen; } import_ref = { -1, 0 };
 
 /* Test hook (the host tests define it before including this file):
@@ -231,52 +245,77 @@ static __thread struct { int slot; unsigned gen; } import_ref = { -1, 0 };
 #define GPUSHARE_EV_USE_HOOK(fd) do {} while (0)
 #endif
 
-/* The fd of this thread's import event, with a use counted (ev_done
- * after the call), or -1: none, or stale. */
-static int ev_use(void)
+/* A use of slot i ends; the last one of a retired event closes it. */
+static void ev_drop(int i)
 {
-    int slot = import_ref.slot;
-    if (slot < 0) return -1;
-    __atomic_add_fetch(&evs_users, 1, __ATOMIC_SEQ_CST);
-    int fd = -1;
-    if (import_ref.gen == __atomic_load_n(&evs_gen, __ATOMIC_SEQ_CST) && slot < __atomic_load_n(&n_evs, __ATOMIC_SEQ_CST))
-        fd = __atomic_load_n(&evs[slot].fd, __ATOMIC_SEQ_CST);
+    if (__atomic_sub_fetch(&evs[i].st, 1, __ATOMIC_SEQ_CST) == EV_RETIRED) shim_fd_close(&evs[i].fd);
+}
+
+/* The fd of this thread's import event, with a use counted in *slot
+ * (ev_done after the call), or -1: none, or stale. */
+static int ev_use(int *slot)
+{
+    int i = import_ref.slot;
+    *slot = -1;
+    if (i < 0) return -1;
+    int st = __atomic_load_n(&evs[i].st, __ATOMIC_SEQ_CST);
+    do {
+        if (st & EV_RETIRED) {
+            import_ref.slot = -1;
+            return -1;
+        }
+    } while (!__atomic_compare_exchange_n(&evs[i].st, &st, st + 1, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST));
+    int fd = __atomic_load_n(&evs[i].gen, __ATOMIC_SEQ_CST) == import_ref.gen ? __atomic_load_n(&evs[i].fd, __ATOMIC_SEQ_CST) : -1;
     if (fd < 0) {
-        __atomic_sub_fetch(&evs_users, 1, __ATOMIC_SEQ_CST);
+        ev_drop(i);
         import_ref.slot = -1;
         return -1;
     }
+    *slot = i;
     GPUSHARE_EV_USE_HOOK(fd);
     return fd;
 }
-static void ev_done(void) { __atomic_sub_fetch(&evs_users, 1, __ATOMIC_SEQ_CST); }
-
-/* "release": no new reference from here (evs_closing), every one made
- * stale (evs_gen), and the uses still running waited for, ms at most.
- * 0, or -1 (a use still running: nothing may be closed; evs_reopen). */
-static int evs_retire(int ms)
+/* Was the event of a use (slot, from ev_use) retired meanwhile? */
+static int ev_stale(int slot)
 {
-    pthread_mutex_lock(&imex_mu);
-    __atomic_store_n(&evs_closing, 1, __ATOMIC_SEQ_CST);
-    __atomic_add_fetch(&evs_gen, 1, __ATOMIC_SEQ_CST);
-    pthread_mutex_unlock(&imex_mu);
-    for (int i = 0; __atomic_load_n(&evs_users, __ATOMIC_SEQ_CST) && i < ms; i++) usleep(1000);
-    return __atomic_load_n(&evs_users, __ATOMIC_SEQ_CST) ? -1 : 0;
+    return (__atomic_load_n(&evs[slot].st, __ATOMIC_SEQ_CST) & EV_RETIRED) ||
+           __atomic_load_n(&evs[slot].gen, __ATOMIC_SEQ_CST) != import_ref.gen;
 }
-/* New references may be made again ("release" is over). */
-static void evs_reopen(void) { __atomic_store_n(&evs_closing, 0, __ATOMIC_SEQ_CST); }
+static void ev_done(int slot) { ev_drop(slot); }
+
+/* "release" (imex_mu): retire event i (see evs); never waits. */
+static void ev_retire(int i)
+{
+    int st = __atomic_load_n(&evs[i].st, __ATOMIC_SEQ_CST);
+    do {
+        if (st & EV_RETIRED) return;
+    } while (!__atomic_compare_exchange_n(&evs[i].st, &st, st + 1, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST));
+    /* Held: the number is the shim's until this use ends. */
+    int fd = __atomic_load_n(&evs[i].fd, __ATOMIC_SEQ_CST), w = eventfd(1, EFD_CLOEXEC | EFD_NONBLOCK);
+    if (w < 0 || dup3(w, fd, O_CLOEXEC) < 0)
+        logf_("import event %d: no wake for its waiters (%s): one blocked in a poll waits out its timeout", fd,
+              strerror(errno));
+    if (w >= 0) close(w);
+    st = __atomic_load_n(&evs[i].st, __ATOMIC_SEQ_CST);
+    while (!__atomic_compare_exchange_n(&evs[i].st, &st, (st - 1) | EV_RETIRED, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {}
+    if (((st - 1) | EV_RETIRED) == EV_RETIRED) shim_fd_close(&evs[i].fd);
+}
 
 #ifndef GPUSHARE_NVIDIA_DEV  /* the host tests name their own */
 #define GPUSHARE_NVIDIA_DEV "/dev/nvidia"
 #endif
 /* An OS event for client h: a GPU device file, like libcuda's (imex_mu).
- * Its slot in evs, or -1. */
+ * Its slot in evs, or -1. A slot is free once its event was retired and
+ * closed (or never made). */
 static int import_event(uint32_t h)
 {
-    if (__atomic_load_n(&evs_closing, __ATOMIC_SEQ_CST)) return -1;
-    for (int i = 0; i < n_evs; i++)
-        if (evs[i].h == h && evs[i].fd >= 0) return i;
-    if (n_evs == (int)(sizeof(evs) / sizeof(evs[0]))) return -1;
+    int k = -1;
+    for (int i = 0; i < (int)(sizeof(evs) / sizeof(evs[0])); i++) {
+        int st = __atomic_load_n(&evs[i].st, __ATOMIC_SEQ_CST);
+        if (evs[i].gen && !(st & EV_RETIRED) && evs[i].h == h) return i;
+        if (k < 0 && (!evs[i].gen || (st == EV_RETIRED && __atomic_load_n(&evs[i].fd, __ATOMIC_SEQ_CST) < 0))) k = i;
+    }
+    if (k < 0) return -1;
     char p[64], t[64] = "";
     DIR *d = opendir("/proc/self/fd");
     struct dirent *e;
@@ -295,10 +334,13 @@ static int import_event(uint32_t h)
         fd = -1;
     }
     if (fd < 0) return -1;
-    evs[n_evs].h = h;
-    __atomic_store_n(&evs[n_evs].fd, fd, __ATOMIC_SEQ_CST);
-    __atomic_add_fetch(&n_evs, 1, __ATOMIC_SEQ_CST);
-    return n_evs - 1;
+    /* A stale reference to slot k counts no use while it is retired; once
+     * st is 0 it finds another generation (gen and fd are set first). */
+    evs[k].h = h;
+    __atomic_store_n(&evs[k].gen, ++evs_gen, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&evs[k].fd, fd, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&evs[k].st, 0, __ATOMIC_SEQ_CST);
+    return k;
 }
 
 /* In libcuda's ioctl on fd, which names client h: if h is a root client
@@ -342,9 +384,16 @@ int ioctl(int fd, unsigned long req, ...)
                                                                 req == NV_IOC(NV_ESC_RM_CONTROL, struct rm_control)))
         imex_due_call(fd, req == NV_IOC(NV_ESC_RM_ALLOC, struct rm_alloc) ? ((struct rm_alloc *)arg)->hRoot
                                                                           : ((struct rm_control *)arg)->hClient);
-    int ev = fd == -1 && ((req >> 8) & 0xff) == 'F' ? ev_use() : -1;
+    int es = -1, ev = fd == -1 && ((req >> 8) & 0xff) == 'F' ? ev_use(&es) : -1;
     int r = real_ioctl(ev >= 0 ? ev : fd, req, arg);
-    if (ev >= 0) ev_done();
+    if (ev >= 0) {
+        int stale = ev_stale(es);
+        ev_done(es);
+        if (stale) {  /* retired under it: as libcuda's own call on -1 */
+            errno = EBADF;
+            return -1;
+        }
+    }
     if (r || !arg) return r;
     if (req == NV_IOC(NV_ESC_RM_ALLOC, struct rm_alloc)) {
         struct rm_alloc *a = arg;
@@ -356,14 +405,14 @@ int ioctl(int fd, unsigned long req, ...)
             struct rm_fabric_import *p = (void *)(uintptr_t)a->pAllocParms;
             pthread_mutex_lock(&imex_mu);
             int slot = import_event(a->hRoot);
-            if (slot >= 0) import_ref.slot = slot, import_ref.gen = __atomic_load_n(&evs_gen, __ATOMIC_SEQ_CST);
+            if (slot >= 0) import_ref.slot = slot, import_ref.gen = evs[slot].gen;
             pthread_mutex_unlock(&imex_mu);
-            int e = slot >= 0 ? ev_use() : -1;
+            int us = -1, e = slot >= 0 ? ev_use(&us) : -1;
             if (e >= 0) {
                 p->pOsEvent = (uint64_t)e;
                 a->status = 0;
                 r = real_ioctl(fd, req, arg);
-                ev_done();
+                ev_done(us);
                 if (r) return r;
             }
         }
@@ -399,16 +448,36 @@ int ioctl(int fd, unsigned long req, ...)
     return r;
 }
 
-/* 1 with a use counted (ev_done after the call) when this thread's
- * import event stands in for libcuda's fd -1. */
-static int stand_in(struct pollfd *fds, nfds_t n)
+/* 1 with a use counted in *slot (ev_done after the call) when this
+ * thread's import event stands in for libcuda's fd -1. */
+static int stand_in(struct pollfd *fds, nfds_t n, int *slot)
 {
     if (n != 1 || fds[0].fd != -1) return 0;
-    int ev = ev_use();
+    int ev = ev_use(slot);
     if (ev < 0) return 0;
     fds[0].fd = ev;
     fds[0].events = POLLIN;
     return 1;
+}
+
+/* After a stand-in's call: its use ends. 1 if the event was retired
+ * under it: the caller then answers as a poll on fd -1 (no event, the rest
+ * of the timeout waited out). */
+static int stand_in_end(struct pollfd *fds, int slot)
+{
+    int e = errno, stale = ev_stale(slot);
+    fds[0].fd = -1;
+    if (stale) fds[0].revents = 0;
+    ev_done(slot);
+    errno = e;
+    return stale;
+}
+
+static long long mono_ms(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec * 1000LL + t.tv_nsec / 1000000;
 }
 
 int poll(struct pollfd *fds, nfds_t n, int timeout)
@@ -417,8 +486,13 @@ int poll(struct pollfd *fds, nfds_t n, int timeout)
     if (!real) {
         real = (int (*)(struct pollfd *, nfds_t, int))real_dlsym()(RTLD_NEXT, "poll");
     }
-    int s = stand_in(fds, n), r = real(fds, n, timeout);
-    if (s) fds[0].fd = -1, ev_done();
+    int slot = -1, s = stand_in(fds, n, &slot);
+    long long t0 = s ? mono_ms() : 0;
+    int r = real(fds, n, timeout);
+    if (s && stand_in_end(fds, slot) && r >= 0) {
+        long long left = timeout < 0 ? -1 : timeout - (mono_ms() - t0);
+        r = real(fds, n, left < 0 && timeout >= 0 ? 0 : (int)left);
+    }
     return r;
 }
 
@@ -428,8 +502,17 @@ int ppoll(struct pollfd *fds, nfds_t n, const struct timespec *ts, const sigset_
     if (!real) {
         real = (int (*)(struct pollfd *, nfds_t, const struct timespec *, const sigset_t *))real_dlsym()(RTLD_NEXT, "ppoll");
     }
-    int s = stand_in(fds, n), r = real(fds, n, ts, mask);
-    if (s) fds[0].fd = -1, ev_done();
+    int slot = -1, s = stand_in(fds, n, &slot);
+    long long t0 = s ? mono_ms() : 0;
+    int r = real(fds, n, ts, mask);
+    if (s && stand_in_end(fds, slot) && r >= 0) {
+        struct timespec left = { 0, 0 };
+        if (ts) {
+            long long l = ts->tv_sec * 1000LL + ts->tv_nsec / 1000000 - (mono_ms() - t0);
+            if (l > 0) left.tv_sec = l / 1000, left.tv_nsec = (l % 1000) * 1000000;
+        }
+        r = real(fds, n, ts ? &left : NULL, mask);
+    }
     return r;
 }
 
@@ -4223,15 +4306,7 @@ static void log_left_to_driver(void)
           nm[0], bm[0] >> 20, nm[1], bm[1] >> 20, nm[2], bm[2] >> 20);
 }
 
-static void do_release_locked(char *reply, size_t n, const char *args);
-/* The events retired in it may be used again after (evs_reopen), whatever
- * it answered. */
 static void do_release(char *reply, size_t n, const char *args)
-{
-    do_release_locked(reply, n, args);
-    evs_reopen();
-}
-static void do_release_locked(char *reply, size_t n, const char *args)
 {
     release_untouched = 1;
     if (lock_ctl()) {
@@ -4280,15 +4355,6 @@ static void do_release_locked(char *reply, size_t n, const char *args)
      * mu (see "Locking"); "hold" closes only the launch gate. */
     if (!gated || !__atomic_load_n(&mgate.closed, __ATOMIC_SEQ_CST)) {
         snprintf(reply, n, "err not quiesced");
-        pthread_mutex_unlock(&mu);
-        return;
-    }
-    /* Our import events (see ioctl) are closed below: no thread may be
-     * using one then. Retired now, before anything changes; a use that
-     * does not end within 2 s refuses (busy, retried). */
-    if (evs_retire(2000)) {
-        evs_reopen();
-        snprintf(reply, n, "err busy (a driver call is waiting on an import event of the shim's)");
         pthread_mutex_unlock(&mu);
         return;
     }
@@ -4452,8 +4518,8 @@ static void do_release_locked(char *reply, size_t n, const char *args)
     for (int i = 0; r == CUDA_SUCCESS && i < n_lmaps; i++) lmaps[i].ckpt = 1;
     if (r == CUDA_SUCCESS) {  /* our import events (see ioctl): CRIU cannot dump them */
         pthread_mutex_lock(&imex_mu);
-        for (int i = 0; i < n_evs; i++) shim_fd_close(&evs[i].fd);
-        n_evs = 0;
+        for (int i = 0; i < (int)(sizeof(evs) / sizeof(evs[0])); i++)
+            if (evs[i].gen) ev_retire(i);  /* closed now, or by the last use (never waited for) */
         pthread_mutex_unlock(&imex_mu);
     }
     if (r == CUDA_SUCCESS) log_left_to_driver();

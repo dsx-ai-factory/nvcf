@@ -946,8 +946,9 @@ rollback.
     `cuIpcOpenMemHandle`), each closed by the shim right after the driver
     call; the dma-buf fd `libnvsnap_ibv` gets from CUDA to register GPU
     memory again at restore (`ibv_reg_dmabuf_mr`); and the IMEX OS event,
-    held from the first cross-node import until `release` closes it (no
-    thread keeps a copy of its number; see IMEX and fabric handles).
+    held from the first cross-node import until `release` retires it
+    (closed then, or by the last call using it; no thread keeps a copy of
+    its number; see IMEX and fabric handles).
 - Exported fds the app keeps: each export's fd is first handed to a keeper
   thread (`nvsnap-gs-keep`) with its own fd table, which the app cannot close
   or reuse. Nothing of the keeper's is ever in the app's fd table: its
@@ -1112,13 +1113,24 @@ rollback.
   for cross-node imports, the shim registers its own and has libcuda wait on
   it (`poll`/`ppoll`/`ioctl` on fd -1), closing it at `release`. A thread
   keeps only a reference to its event (slot and generation), resolved to
-  the fd for each call with a use counted. `release` first makes every
-  reference stale and waits up to 2 s for the uses in progress; if one is
-  still running it refuses (`err busy`) and closes nothing, so a close
-  never overlaps a use and a stale reference is never resolved to a number
-  the app has since reused. `test_import_keeper.py` covers this
-  (`evreuse`, `evbusy`, `imexresub`, and a source check that no fd number
-  is kept outside its owning slot).
+  the fd for each call with a use counted. `release` never waits for a
+  use and never refuses for one: a thread frozen or blocked in a poll on
+  its event can hold one for as long as it waits. While holding a use
+  itself, `release` puts a signalled eventfd of its own at the event's
+  number (`dup3` over a number the shim owns), marks the event retired,
+  and closes the number only if no use holds it; otherwise the last use
+  closes it. So no number is closed while a use holds it, and none is
+  reused under one. A poll that restarts after the freeze (the kernel
+  reads the number again) or starts later finds the eventfd readable and
+  returns, and the call then answers as libcuda's own call on fd -1
+  would: `poll`/`ppoll` wait out the rest of the timeout and return 0
+  (forever with no timeout; -1 `EINTR` on a signal), and an `ioctl`
+  returns -1 `EBADF`. Limit: a thread already inside the kernel's poll
+  that is not frozen keeps waiting on the old device file until its
+  timeout or a signal. `test_import_keeper.py` covers this (`evreuse`,
+  `evheld`, `evfreeze` with a `PTRACE_INTERRUPT` freeze as
+  `nvsnap-gpu-suspend` does, `evcycles`, `imexresub`, and a source check
+  that no fd number is kept outside its owning slot).
   Memory shared as fabric handles is copied into a new allocation at `load`
   before it is exported again. Fabric-capable memory still cannot be exported
   as a POSIX fd after a restore, and with an IMEX channel NCCL, PyTorch and
