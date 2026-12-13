@@ -414,6 +414,13 @@ func (c *railsCluster) deletedNames() []string {
 	return slices.Clone(c.deleted)
 }
 
+// keepJobsDir is cfg with a's rails jobs directory, the one its cluster's
+// jobs loop (runJobs) watches.
+func keepJobsDir(a *Agent, cfg RailsConfig) RailsConfig {
+	cfg.JobsDir, cfg.JobsHostDir = a.config.Rails.JobsDir, a.config.Rails.JobsHostDir
+	return cfg
+}
+
 func railsAgent(t *testing.T, catalogURL string, c *railsCluster) (a *Agent, dir string) {
 	t.Helper()
 	a, dir = receiverAgent(t, catalogURL)

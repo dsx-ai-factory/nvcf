@@ -133,6 +133,7 @@ func TestStopRailsJob(t *testing.T) {
 	newAgent := func(kc *fake.Clientset) *Agent {
 		a := &Agent{log: logrus.New(), kubeClient: kc}
 		a.config.CheckpointDir = t.TempDir()
+		a.config.Rails.JobsDir = t.TempDir()
 		a.config.Rails.Namespace = "nvsnap-system"
 		return a
 	}
