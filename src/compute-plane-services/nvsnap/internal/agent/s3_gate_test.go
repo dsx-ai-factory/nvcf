@@ -352,3 +352,82 @@ func TestS3WriterRecordsOnlyTheGenerationItWrote(t *testing.T) {
 		t.Errorf("a pod given the written generation %.12s reads %q", written, got)
 	}
 }
+
+// At the record write itself (the update that makes the rank complete)
+// no marker of the capture exists on the node: the capturer marks only
+// after its record.
+func TestS3NoMarkerAtTheRecordWrite(t *testing.T) {
+	a, cs := fallbackAgent(t)
+	c := &criuAutoRestorer{a: a}
+	pod := fallbackCapturePod(t)
+	servePod(t, a, pod)
+	key := fnKey(t, a)
+	id := webhook.FallbackCaptureID(key, 1)
+	seen := false
+	cs.PrependReactor("update", "configmaps", func(act k8stesting.Action) (bool, runtime.Object, error) {
+		cm, ok := act.(k8stesting.UpdateAction).GetObject().(*corev1.ConfigMap)
+		if ok && cm.Name == cachedirRecordName(key) && cm.Data["rank.1"] == cachedirComplete {
+			seen = true
+			if got := markedGen(t, a, id); got != "" {
+				t.Errorf("marked %.12s when the rank is recorded complete", got)
+			}
+		}
+		return false, nil, nil
+	})
+	if retry, err := c.captureFallbackRank(context.Background(), pod); err != nil || retry {
+		t.Fatalf("capture: %v retry %v", err, retry)
+	}
+	if !seen {
+		t.Fatal("the rank was never recorded complete")
+	}
+	if got, rec := markedGen(t, a, id), getRecord(t, a, cachedirRecordName(key)); got == "" || got != rec["gen.1"] {
+		t.Errorf("marked %.12s after the record (gen.1 %.12s)", got, rec["gen.1"])
+	}
+}
+
+// A takeover after a fetch installed another generation between the
+// write and the record: the capturer drops only what it wrote, by the
+// generation it carried, so the fetch's installed and marked capture
+// stays.
+func TestS3TakeoverDropsOnlyWhatTheWriterWrote(t *testing.T) {
+	a, _ := fallbackAgent(t)
+	c := &criuAutoRestorer{a: a}
+	pod := fallbackCapturePod(t)
+	servePod(t, a, pod)
+	key := fnKey(t, a)
+	id := webhook.FallbackCaptureID(key, 1)
+	y := newTestAgent(t, t.TempDir())
+	if _, err := y.captureCachedir(genTree(t, "code0", "kernel0"), "/opt/nvsnap", id, nil); err != nil {
+		t.Fatal(err)
+	}
+	staged := filepath.Join(y.config.CheckpointDir, id)
+	g0, err := cachedirGeneration(staged)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func(g func(string) error) { beforeCachedirRecord = g }(beforeCachedirRecord)
+	beforeCachedirRecord = func(string) error {
+		if err := a.installStagedCachedir(id, staged, g0); err != nil {
+			t.Fatalf("install: %v", err)
+		}
+		cms := a.kubeClient.CoreV1().ConfigMaps(a.criuFailedNamespace())
+		rec, err := cms.Get(context.Background(), cachedirRecordName(key), metav1.GetOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		rec.Data["node.1"], rec.Data["startedAt.1"] = "n1", time.Now().UTC().Format(time.RFC3339)
+		if _, err := cms.Update(context.Background(), rec, metav1.UpdateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		return nil
+	}
+	if _, err := c.captureFallbackRank(context.Background(), pod); err != nil {
+		t.Fatalf("capture: %v", err)
+	}
+	if got, err := cachedirGeneration(filepath.Join(a.config.CheckpointDir, id)); err != nil || got != g0 {
+		t.Errorf("the fetch's capture %.12s was dropped: the directory holds %q (%v)", g0, got, err)
+	}
+	if got := markedGen(t, a, id); got != g0 {
+		t.Errorf("the fetch's marker of %.12s was withdrawn: %q", g0, got)
+	}
+}

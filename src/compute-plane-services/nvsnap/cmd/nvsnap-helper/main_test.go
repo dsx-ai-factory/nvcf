@@ -273,6 +273,27 @@ func TestAwaitMarkerOfAnotherGenerationEndsAfterTheGrace(t *testing.T) {
 	}
 }
 
+// A foreign marker withdrawn (a replacement starts) and then written again
+// unchanged restarts the grace: the wait ends a whole grace after it is
+// back, not at the first sighting's grace.
+func TestAwaitMarkerGraceRestartsAfterAWithdrawal(t *testing.T) {
+	defer func(g time.Duration) { otherMarkerGrace = g }(otherMarkerGrace)
+	otherMarkerGrace = 300 * time.Millisecond
+	marker := filepath.Join(t.TempDir(), "ready")
+	_ = os.WriteFile(marker, []byte("old"), 0o644)
+	go func() {
+		time.Sleep(50 * time.Millisecond)
+		_ = os.Remove(marker)
+		time.Sleep(200 * time.Millisecond)
+		_ = os.WriteFile(marker, []byte("old"), 0o644)
+	}()
+	start := time.Now()
+	ok, why := awaitMarkerOf(marker, "new", time.Hour, 5*time.Millisecond)
+	if took := time.Since(start); ok || took < 500*time.Millisecond {
+		t.Errorf("ok %v after %s (%s); want cold no sooner than a grace after the marker came back (~550ms)", ok, took, why)
+	}
+}
+
 // Through the seed command with its own poll: a marker of another
 // generation ends the seed long before the deadline, and nothing is
 // seeded.
