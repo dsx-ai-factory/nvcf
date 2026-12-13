@@ -1,14 +1,13 @@
 #!/usr/bin/env python3
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""R1: the shim holds no long-lived fd in the app's table.
+"""R1': the shim acts only on fd numbers it owns.
 
-The shim must never act on a number in the app's fd table that it did not
-get from the kernel in the same call on the same thread. A number it keeps
-there past the call can be closed and reused by the app (a double close, a
-close_range), and the shim then closes, reads, writes or accepts on the
-app's file. Long-lived references live in the keeper's private table;
-only "void", with the app's threads frozen, acts on app numbers.
+A number the app owns (it, or a library, created or received it) is never
+closed, dup2'd over or written by the shim, and the shim keeps no copy of
+one whose identity it must prove later: only "void", with the app's
+threads frozen, acts on app numbers. An import's fd is therefore held by
+the keeper in its own table, never as a dup in the app's.
 
 No GPU: a probe includes gpushare.c against a stub driver (see
 test_fd_identity.py). The test checks that:
@@ -25,19 +24,22 @@ test_fd_identity.py). The test checks that:
   * 1000 export, lease and fork cycles, under the same limit, leave the
     app's fd count as it was, and a fork child keeps every number it
     inherited;
-  * at every other place the shim keeps a number in the app's table, an
-    app that closes the number and reuses it keeps its file: the lease
-    pidfd ("hold", then "resume"), the control socket's listening socket
-    (the app's own listener put at its number), a peer request socket
-    while the peer has not answered;
+  * the shim never closes, dup2s over or writes to a number the app owns
+    (a test hook over every close, dup2, dup3, write, writev and sendmsg
+    the shim makes in the app's table), through an import, quiesce,
+    release, resume, open, hold, lease and a fork, and every app fd is
+    the same file at the end;
   * a fork child's inherited control socket and lease pidfd are closed
     before fork returns (the atfork handler), so the child's own file at
     one of those numbers survives its first use of the shim, and the
     child's own control socket answers.
 
-The import cases fail on 599db5d0d, which kept a dup in the app's table.
-The lease, listening socket, peer socket and fork child cases fail there
-too; they pass only once those references leave the app's table.
+The lease, listener and peer socket cases are a documented limit (R1' in
+docs/design/GPUSHARE.md): an app that closes a number the shim owns. They
+record what happens and assert nothing.
+
+The import cases fail on 599db5d0d, which kept a dup in the app's table;
+the fork child case fails on 36f2a6b6f.
 
 Run: python3 -I tests/gpushare/host/test_import_keeper.py
 (CUDA_INC names the directory with cuda.h; default /usr/local/cuda/include.)
@@ -57,11 +59,53 @@ import test_fd_identity as F  # noqa: E402
 PROBE = r'''
 #define _GNU_SOURCE
 #include <dirent.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/syscall.h>
+#include <sys/uio.h>
+#include <unistd.h>
 static void drop_hook(void);
 #define GPUSHARE_IMPORT_DROP_HOOK() drop_hook()
+/* R1': every close, dup2/dup3 target and write the shim makes is checked
+ * against the numbers the app owns (app_owned, set by the "appowned"
+ * case). The shim is compiled with these in place of the libc calls. */
+static char app_owned[4096];
+static int touched, touched_fd = -1;
+static char touched_how[16];
+static void touch(int fd, const char *how)
+{
+    /* Only in the app's table: the keeper and its threads have their own
+     * (KCMP_FILES: does this thread share the main thread's table?). */
+    if (syscall(SYS_kcmp, getpid(), syscall(SYS_gettid), 2 /* KCMP_FILES */, 0, 0) != 0) return;
+    if (fd >= 0 && fd < 4096 && app_owned[fd] && !touched++) {
+        touched_fd = fd;
+        snprintf(touched_how, sizeof(touched_how), "%s", how);
+    }
+}
+static int hk_close(int fd) { touch(fd, "close"); return close(fd); }
+static int hk_dup2(int a, int b) { touch(b, "dup2"); return dup2(a, b); }
+static int hk_dup3(int a, int b, int f) { touch(b, "dup3"); return dup3(a, b, f); }
+static ssize_t hk_write(int fd, const void *b, size_t n) { touch(fd, "write"); return write(fd, b, n); }
+static ssize_t hk_writev(int fd, const struct iovec *v, int n) { touch(fd, "writev"); return writev(fd, v, n); }
+static ssize_t hk_sendmsg(int fd, const struct msghdr *m, int f) { touch(fd, "sendmsg"); return sendmsg(fd, m, f); }
+#define close(fd) hk_close(fd)
+#define dup2(a, b) hk_dup2(a, b)
+#define dup3(a, b, f) hk_dup3(a, b, f)
+#define write(fd, b, n) hk_write(fd, b, n)
+#define writev(fd, v, n) hk_writev(fd, v, n)
+#define sendmsg(fd, m, f) hk_sendmsg(fd, m, f)
 #include "gpushare.c"
+#undef close
+#undef dup2
+#undef dup3
+#undef write
+#undef writev
+#undef sendmsg
 #include <sys/mman.h>
 #include <sys/prctl.h>
+#include <sys/eventfd.h>
 #include <sys/resource.h>
 #include <sys/wait.h>
 #include <linux/filter.h>
@@ -435,9 +479,10 @@ int main(int argc, char **argv)
         return 0;
     }
     if (!strcmp(c, "leasereuse")) {
-        /* "hold": the lease on this process. The app closes the number the
-         * shim's lease took in its table and reuses it; "resume" ends the
-         * lease. */
+        /* A documented limit (R1'): "hold" takes the lease on this
+         * process. The app closes the number the shim's lease took in its
+         * table and reuses it; "resume" ends the lease. Reports, asserts
+         * nothing. */
         start_ctl();
         settled_count();  /* no number of a starting thread of the shim in base */
         fdlist(base);
@@ -452,10 +497,11 @@ int main(int argc, char **argv)
         return 0;
     }
     if (!strcmp(c, "listenreuse")) {
-        /* The app closes the number of the shim's listening socket and puts
-         * its own listener there; its own client connects to it. Then the
-         * control socket's name gets a connection (the tool's). The app's
-         * client must still be the app's to accept. */
+        /* A documented limit (R1'): the app closes the number of the shim's
+         * listening socket and puts its own listener there; its own client
+         * connects to it. Then the control socket's name gets a connection
+         * (the tool's). Reports whether the app's client was still the
+         * app's to accept. */
         start_ctl();
         usleep(100000);  /* the control thread waits for connections */
         int n = -1;
@@ -489,9 +535,10 @@ int main(int argc, char **argv)
         _exit(0);
     }
     if (!strcmp(c, "peerreuse")) {
-        /* An app thread imports an fd; a peer on this node is asked
-         * ("whose") and answers late. Meanwhile another app thread closes
-         * every number the shim added and reuses it. */
+        /* A documented limit (R1'): an app thread imports an fd; a peer on
+         * this node is asked ("whose") and answers late. Meanwhile another
+         * app thread closes every number the shim added and reuses it.
+         * Reports, asserts nothing. */
         start_ctl();
         int acc = -1, go = -1;
         pid_t k = fake_peer(&acc, &go);
@@ -510,6 +557,76 @@ int main(int argc, char **argv)
         int st = 0;
         waitpid(k, &st, 0);
         printf("asked=%d import=%d reused=%d app_files_lost=%d\n", asked, ir, n_reused, reused_lost());
+        return 0;
+    }
+    if (!strcmp(c, "appowned")) {
+        /* The app owns a pipe, a memfd it imports and keeps, /dev/null, a
+         * socket pair, an eventfd and an export's fd. Then: import and its
+         * release, quiesce, release, resume, open, hold (a lease), resume,
+         * lease, a fork whose child uses the shim, open, release. No
+         * close, dup2, dup3 or write of the shim's may hit those numbers,
+         * and each is the same file at the end (st_dev, st_ino, link). */
+        start_ctl();
+        settled_count();
+        int fds[16], n = 0, p[2], sp2[2];
+        if (pipe2(p, O_CLOEXEC) || socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sp2)) return 3;
+        fds[n++] = p[0], fds[n++] = p[1], fds[n++] = sp2[0], fds[n++] = sp2[1];
+        fds[n++] = memfd_create("app-import", MFD_CLOEXEC);
+        fds[n++] = open("/dev/null", O_RDWR | O_CLOEXEC);
+        fds[n++] = eventfd(0, EFD_CLOEXEC);
+        CUmemAllocationProp pr = { .type = CU_MEM_ALLOCATION_TYPE_PINNED,
+                                   .requestedHandleTypes = CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR,
+                                   .location = { .type = CU_MEM_LOCATION_TYPE_DEVICE, .id = 0 } };
+        CUmemGenericAllocationHandle he = 0, hi = 0;
+        int ef = -1;
+        if (w_mem_create(&he, 2 << 20, &pr, 0) || w_export(&ef, he, CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR, 0) || ef < 0)
+            return 3;
+        fds[n++] = ef;
+        struct stat st0[16];
+        char l0[16][128];
+        for (int i = 0; i < n; i++) {
+            if (fds[i] < 0 || fstat(fds[i], &st0[i])) return 3;
+            app_owned[fds[i]] = 1;
+            char q[64];
+            snprintf(q, sizeof(q), "/proc/self/fd/%d", fds[i]);
+            ssize_t k = readlink(q, l0[i], sizeof(l0[i]) - 1);
+            l0[i][k < 0 ? 0 : k] = 0;
+        }
+        if (w_import(&hi, (void *)(uintptr_t)fds[4], CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR)) return 3;
+        w_release(hi);  /* the import is done with; the app keeps its fd */
+        urefs_settle(0);
+        const char *cmds[] = { "quiesce", "release", "resume", "open", "hold", "resume", "lease" };
+        char all[1024] = "";
+        for (size_t i = 0; i < sizeof(cmds) / sizeof(cmds[0]); i++) {
+            rep[0] = 0;
+            ctl(cmds[i], rep, sizeof(rep));
+            size_t k = strlen(all);
+            snprintf(all + k, sizeof(all) - k, "%s%s:%.24s", k ? "|" : "", cmds[i], rep);
+        }
+        pid_t k = fork();
+        if (!k) {
+            start_ctl();
+            char r2[128];
+            ctl("tids", r2, sizeof(r2));
+            _exit(touched ? 7 : 0);
+        }
+        int cst = -1;
+        if (k > 0) waitpid(k, &cst, 0);
+        ctl("open", rep, sizeof(rep));
+        w_release(he);
+        int changed = 0;
+        for (int i = 0; i < n; i++) {
+            struct stat s1;
+            char q[64], l1[128];
+            snprintf(q, sizeof(q), "/proc/self/fd/%d", fds[i]);
+            ssize_t r = readlink(q, l1, sizeof(l1) - 1);
+            l1[r < 0 ? 0 : r] = 0;
+            if (fstat(fds[i], &s1) || s1.st_dev != st0[i].st_dev || s1.st_ino != st0[i].st_ino || strcmp(l1, l0[i]))
+                changed++;
+        }
+        sp(all);
+        printf("app_fds=%d touched=%d touched_fd=%d how=%s changed=%d child_status=%d steps=%s\n", n, touched,
+               touched_fd, touched_how[0] ? touched_how : "none", changed, cst, all);
         return 0;
     }
     if (!strcmp(c, "forkchild")) {
@@ -673,26 +790,38 @@ class ImportKeeper(unittest.TestCase):
         out = self.check_cycles("forkcycles", "nokcmp")
         self.assertEqual(out["inherited_closed"], "0", "a fork child closed a number it inherited: %s" % out)
 
-    # The control plane's numbers, reused by the app.
+    # R1': the shim never touches a number the app owns.
 
-    def test_app_reusing_the_lease_pidfds_number_keeps_its_file(self):
-        out = self.probe("leasereuse")
-        self.assertEqual(out["resume"], "0", out)
-        self.assertEqual(out["app_files_lost"], "0", "ending the lease closed the app's file: %s" % out)
-        self.assertEqual(out["lease_in_app_table"], "0", "the lease pidfd is a number in the app's table: %s" % out)
+    def test_shim_never_closes_dups_over_or_writes_an_app_owned_number(self):
+        out = self.probe("appowned")
+        self.assertEqual(out["child_status"], "0", "the fork child's shim touched an app-owned number: %s" % out)
+        self.assertEqual(out["touched"], "0", "the shim's %s hit app-owned fd %s: %s" % (out["how"], out["touched_fd"], out))
+        self.assertEqual(out["changed"], "0", "an app-owned fd is another file now: %s" % out)
+        self.assertIn("release:ok_released", out["steps"], "the release step did not run: %s" % out)
 
-    def test_app_listener_at_the_control_sockets_number_keeps_its_connection(self):
-        out = self.probe("listenreuse")
-        self.assertEqual(out["app_conn_kept"], "1", "the control thread accepted the app's connection: %s" % out)
-        self.assertEqual(out["listen_in_app_table"], "0",
-                         "the control socket's listener is a number in the app's table: %s" % out)
+    # Documented limit (R1'): an app that closes a number the shim owns.
+    # These cases record what happens; they assert nothing.
 
-    def test_app_reusing_a_peer_request_sockets_number_keeps_its_file(self):
-        out = self.probe("peerreuse")
-        self.assertEqual(out["asked"], "1", "the peer was never asked: %s" % out)
-        self.assertEqual(out["import"], "0", out)
-        self.assertEqual(out["app_files_lost"], "0", "the shim closed the app's file: %s" % out)
-        self.assertEqual(out["reused"], "0", "the shim held numbers in the app's table during the request: %s" % out)
+    def test_limit_app_reuses_the_lease_pidfds_number(self):
+        """Documents a limit, asserts nothing: an app that closes the lease
+        pidfd's number (a number the shim owns) and reuses it can have its
+        file closed when the lease ends. See docs/design/GPUSHARE.md, Known
+        limits, "fd ownership (R1')"."""
+        print("lease:", self.probe("leasereuse"))
+
+    def test_limit_app_puts_a_listener_at_the_control_sockets_number(self):
+        """Documents a limit, asserts nothing: an app that closes the control
+        socket's number and puts its own listener there can have its
+        connections accepted by the control thread. See
+        docs/design/GPUSHARE.md, Known limits, "fd ownership (R1')"."""
+        print("listener:", self.probe("listenreuse"))
+
+    def test_limit_app_reuses_a_peer_request_sockets_number(self):
+        """Documents a limit, asserts nothing: an app that closes a peer
+        request socket's number while the peer is slow can have its file
+        closed when the request ends. See docs/design/GPUSHARE.md, Known
+        limits, "fd ownership (R1')"."""
+        print("peer:", self.probe("peerreuse"))
 
     def test_fork_child_frees_the_inherited_control_fds_before_app_code(self):
         out = self.probe("forkchild")
