@@ -504,10 +504,12 @@ is a group record: a ConfigMap naming every member's checkpoint
    namespace or the subdomain; any other label is refused behind `//`,
    before a numeric port in a value (a model name such as `llama3:70` is
    a name's, and a key's `cuda:0` passes), and in a peer field anywhere
-   but after `:` or `=`. Numbers, addresses (an IPv6 address's groups and
-   zone too), an absolute `gateway.`, a label with `_`, a path's segment
-   (`unix:/tmp/worker.etcd`) and a scheme (`tcp:`, `unix:`, `file:`)
-   pass, unless they name a Service.
+   but after `:` or `=`. Numbers and addresses (a whole IPv6 address, its
+   zone included, is blanked first) pass. An absolute name (`gateway.`,
+   `api.example.com.`) searches no namespace and passes unless it is
+   qualified by the capture namespace. A label with `_`, a path's segment
+   (`unix:/tmp/worker.etcd`) and a scheme (`tcp:`, `unix:`, `file:`) pass
+   unless they name a Service.
    `<service>.<another namespace>`, a public name whose last label is no
    Service, a name of five labels or more, and one with a trailing dot
    resolve alike in every namespace and pass; `<service>.<the capture
