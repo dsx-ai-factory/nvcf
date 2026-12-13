@@ -223,7 +223,8 @@ is counted, and the agent logs how many. Logs an older agent kept under
 one, are moved there at startup:
 every regular file (top-level ones under `legacy`), each removed once kept;
 links and other entries are removed without being followed, then the
-directory. A move stopped part way finishes on the next start: a file
+directory. An older agent's `.diagnostics` (restored pods' stacks) is
+moved the same way, under `legacy-diagnostics`. A move stopped part way finishes on the next start: a file
 already kept with the same content is not kept twice. A
 failed rails fetch's output is kept there the same way; the job files the
 rails pod writes in the rails jobs directory are read and removed at once.
@@ -244,7 +245,11 @@ and the 7-day sweep removes one a crash left. An earlier agent's
 beside its images is a successful dump's `dump.log`: the checkpoint is the
 tenant's data, which the serve exports by design for restores within the
 tenant, and `ValidateCheckpoint` reads its `stats-dump` there. A failed
-dump's is kept in the tool log and its checkpoint removed. `tool_workdir_test.go` checks the builders' argv,
+dump's is kept in the tool log and its checkpoint removed. A restored pod's
+stacks (py-spy's output) are a `restored-stacks` log of its record, and a
+capture's kernel GPU fault lines are `kernel-gpu-faults.log` under
+`.failed-logs/<capture>` (`toollog.KeepBytes`, within the capture's
+bound); neither is written under a checkpoint directory. `tool_workdir_test.go` checks the builders' argv,
 their source (an argv with `-D` names `-W` as the `Dir()` of a
 `*toollog.Work` parameter) and, with a fake CRIU, that no served
 directory holds the log while CRIU runs. Each file holds the tool's stdout and stderr as written, up to
