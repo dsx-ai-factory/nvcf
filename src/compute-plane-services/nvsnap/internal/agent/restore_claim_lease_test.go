@@ -41,9 +41,10 @@ func TestRestoreClaim_TheLeaseIsRenewedWhileTheRestoreRunsAndDroppedAfter(t *tes
 	fresh := 0
 	restoreInstance = func(*Agent, context.Context, GroupRestoreRequest, *logrus.Entry) (*GroupRestoreResult, error) {
 		token = attemptToken(groupData(t, f.kc)[groupAttemptKey(f.leader)])
+		remote := &criuAutoRestorer{a: f.c.a} // another node's agent
 		for i := 0; i < 6; i++ {
 			time.Sleep(claimLeaseTTL / 2)
-			if leaseFresh(groupData(t, f.kc)[leaseKey(token)]) {
+			if remote.leaseLive("k1", leaseKey(token), groupData(t, f.kc)[leaseKey(token)]) {
 				fresh++
 			}
 		}
@@ -64,7 +65,7 @@ func TestRestoreClaim_ASupersededAttemptDropsItsLease(t *testing.T) {
 	shortLease(t, 10*time.Millisecond, time.Hour)
 	f := newPublishFixture(t, nil, nil)
 	ok, token, err := f.c.beginAttemptToken(context.Background(), "k1", f.leader)
-	if err != nil || !ok || !leaseFresh(groupData(t, f.kc)[leaseKey(token)]) {
+	if err != nil || !ok || groupData(t, f.kc)[leaseKey(token)] == "" {
 		t.Fatalf("beginAttemptToken = %v, %v; lease %q", ok, err, groupData(t, f.kc)[leaseKey(token)])
 	}
 	recordNewerAttempt(t, f.kc, f.leader, "b-kimi-0")
@@ -88,7 +89,7 @@ func TestRestoreClaim_TakingTheInstanceOverDropsTheOldLease(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	setLease(t, f.kc, "fn/gone@t#x", time.Now().Add(-2*claimLeaseTTL))
+	staleLease(t, f, "fn/gone@t#x")
 	_, head, err := f.c.beginAttemptToken(ctx, "k1", f.leader) // its own, again
 	if err != nil {
 		t.Fatal(err)
@@ -100,8 +101,8 @@ func TestRestoreClaim_TakingTheInstanceOverDropsTheOldLease(t *testing.T) {
 	if _, ok := d[leaseKey("fn/gone@t#x")]; ok {
 		t.Error("an expired lease was kept")
 	}
-	if !leaseFresh(d[leaseKey(head)]) {
-		t.Error("the new attempt has no fresh lease")
+	if d[leaseKey(head)] == "" {
+		t.Error("the new attempt has no lease")
 	}
 }
 

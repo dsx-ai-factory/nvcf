@@ -113,9 +113,15 @@ type criuAutoRestorer struct {
 	// -> when its restoring claim was last checked (restore_claim.go).
 	runningTokens sync.Map
 	claimSweptAt  sync.Map
-	goneSince     sync.Map // restored pod UID -> when its engine was first seen gone
-	verdicts      sync.Map // pod UID, checkpoint, group key -> why its restore is refused ("" admitted); restore_trust.go
-	seenReady     sync.Map // pod UID -> struct{}: seen Ready, so its failures are not a failed start (criu_fallback.go)
+	// leaseSeen: group key and lease key -> leaseSighting, when this agent
+	// first read each lease value (leaseLive); leaseRenewed: leader UID ->
+	// leaseRenewal, the last lease write of the attempt the leader drives
+	// here (attemptStillCurrent). Both on this agent's monotonic clock.
+	leaseSeen    sync.Map
+	leaseRenewed sync.Map
+	goneSince    sync.Map // restored pod UID -> when its engine was first seen gone
+	verdicts     sync.Map // pod UID, checkpoint, group key -> why its restore is refused ("" admitted); restore_trust.go
+	seenReady    sync.Map // pod UID -> struct{}: seen Ready, so its failures are not a failed start (criu_fallback.go)
 	// pendingRefusals: group key -> a structural refusal whose commit
 	// failed, written again by the recovery sweep (retryRefusals).
 	pendingRefusals sync.Map

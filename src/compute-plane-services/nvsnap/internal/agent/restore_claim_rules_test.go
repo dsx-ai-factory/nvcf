@@ -199,7 +199,7 @@ func TestRestoreClaim_ARestartBetweenTheMarksIsEndedByTheLease(t *testing.T) {
 	}
 	setClaim(t, f.kc, "kimi-1", claimRestoring+" "+head)
 	// The new agent on the leader's node, then the follower's agent, many times.
-	setLease(t, f.kc, head, time.Now().Add(-2*claimLeaseTTL)) // no agent renews it
+	staleLease(t, f, head) // no agent renews it
 	sweepAsOwnAgent(t, f, "kimi-0")
 	sweepAsOwnAgent(t, f, "kimi-1")
 	if f.deletes["kimi-1"] == 0 {

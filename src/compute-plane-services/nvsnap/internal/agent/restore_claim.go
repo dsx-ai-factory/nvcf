@@ -22,10 +22,19 @@ package agent
 //
 // Liveness is a lease, not an inference: the running attempt renews
 // lease.<hash of its token> on its group record every claimLeaseRenew
-// (restoreGroup), and drops it when it ends or finds itself superseded. An
-// attempt is live only while this agent runs it or its lease is younger
-// than claimLeaseTTL; no record, or no lease, is not live. The token is the
-// attempt entry's head (beginAttempt), fresh on every attempt.
+// (restoreGroup), and drops it when it ends or finds itself superseded.
+// Each renewal writes a new value. A reader never compares the value
+// with its own clock (no clock skew): as client-go's leader election
+// does, it times how long it has seen the same value, on its own
+// monotonic clock (leaseLive). An attempt is live while this agent runs
+// it, or while its lease value changed less than claimLeaseTTL ago as
+// this agent saw it; no lease is not live. No record is not live for a
+// pod only claimed; for a restoring pod it is live while the attempt's
+// driver pod is (claimLive). The running attempt stops itself once its
+// last successful renewal is older than claimLeaseTTL less
+// claimLeaseMargin (attemptStillCurrent): it stops before any reader can
+// see its lease expire. The token is the attempt entry's head
+// (beginAttempt), fresh on every attempt.
 
 import (
 	"context"
@@ -33,6 +42,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -64,11 +74,35 @@ const (
 )
 
 // claimLeaseRenew and claimLeaseTTL time an attempt's lease: renewed every
-// claimLeaseRenew while the attempt runs, it is live while younger than
-// claimLeaseTTL. The TTL is six renewals, for a record write that fails or
-// a clock that differs between nodes by up to tens of seconds; a restore
-// may take longer than the TTL, as the renewals run beside it.
+// claimLeaseRenew while the attempt runs, it is live while a reader has
+// seen its value change within claimLeaseTTL. The TTL is six renewals, so
+// a few failed record writes do not end a restore; a restore may take
+// longer than the TTL, as the renewals run beside it.
 var claimLeaseRenew, claimLeaseTTL = 10 * time.Second, 60 * time.Second
+
+// claimLeaseMargin: the running attempt stops once its last successful
+// renewal is older than claimLeaseTTL - claimLeaseMargin. A reader first
+// sees a value no earlier than it was written, so the writer stops at
+// least claimLeaseMargin before any reader takes its lease as expired.
+func claimLeaseMargin() time.Duration { return claimLeaseTTL / 4 }
+
+// errLeaseLapsed: the running attempt's lease was not renewed in time;
+// readers may soon take the attempt as not live, so it publishes nothing
+// more and ends.
+var errLeaseLapsed = errors.New("the attempt's lease was not renewed in time")
+
+// leaseSighting is a lease value and when this agent first read it.
+type leaseSighting struct {
+	v  string
+	at time.Time
+}
+
+// leaseRenewal is the token of the attempt a leader drives here and when
+// its lease was last written.
+type leaseRenewal struct {
+	token string
+	at    time.Time
+}
 
 // leaseKey is the group record key of the lease of the attempt whose token
 // is token.
@@ -77,11 +111,51 @@ func leaseKey(token string) string {
 	return claimLeasePrefix + hex.EncodeToString(sum[:8])
 }
 
-// leaseFresh reports whether lease value v (an RFC 3339 time) is younger
-// than claimLeaseTTL.
-func leaseFresh(v string) bool {
-	t, err := time.Parse(time.RFC3339Nano, v)
-	return err == nil && time.Since(t) < claimLeaseTTL
+// leaseValue is a new lease value: unique per write, so a reader sees
+// every renewal as a change. The time in it is for people only.
+func leaseValue() string {
+	var b [4]byte
+	_, _ = rand.Read(b[:])
+	return time.Now().UTC().Format(time.RFC3339Nano) + "#" + hex.EncodeToString(b[:])
+}
+
+// leaseLive reports whether lease lk on group record key, read as v, is
+// live as this agent sees it: v is not empty and this agent first read v
+// less than claimLeaseTTL ago (a value read for the first time is live).
+// Only this agent's monotonic clock is used.
+func (c *criuAutoRestorer) leaseLive(key, lk, v string) bool {
+	id := key + "\x00" + lk
+	if v == "" {
+		c.leaseSeen.Delete(id)
+		return false
+	}
+	now := time.Now()
+	if o, ok := c.leaseSeen.Load(id); ok && o.(leaseSighting).v == v {
+		return now.Sub(o.(leaseSighting).at) < claimLeaseTTL
+	}
+	c.leaseSeen.Store(id, leaseSighting{v: v, at: now})
+	// Sightings of leases long gone go: one read again starts anew, which
+	// only delays its expiry.
+	c.leaseSeen.Range(func(k, o any) bool {
+		if now.Sub(o.(leaseSighting).at) > 10*claimLeaseTTL {
+			c.leaseSeen.Delete(k)
+		}
+		return true
+	})
+	return true
+}
+
+// renewed records that leader's attempt token wrote its lease now.
+func (c *criuAutoRestorer) renewed(leader types.UID, token string) {
+	c.leaseRenewed.Store(leader, leaseRenewal{token: token, at: time.Now()})
+}
+
+// leaseLapsed reports whether the attempt leader drives here last wrote
+// its lease longer than claimLeaseTTL - claimLeaseMargin() ago. An attempt
+// that wrote none (no record) is judged by its driver pod instead.
+func (c *criuAutoRestorer) leaseLapsed(leader types.UID) bool {
+	o, ok := c.leaseRenewed.Load(leader)
+	return ok && time.Since(o.(leaseRenewal).at) > claimLeaseTTL-claimLeaseMargin()
 }
 
 // endedToken is a token of driver ns/leader that no attempt runs under.
@@ -240,8 +314,13 @@ func (c *criuAutoRestorer) releaseClaim(ctx context.Context, p *corev1.Pod, mine
 
 // claimLive reports whether token's attempt is live, for pod p of its
 // instance: this agent runs it now, or its lease on p's group record is
-// fresh. No group key, no record or no lease: not live. An error when the
-// record cannot be read: the caller decides nothing.
+// live as this agent sees it (leaseLive). No group key, an ended token or
+// no lease: not live. No record: a pod only claimed is not live (releasing
+// it fails the attempt safe); a restoring pod is live while the attempt's
+// driver pod is there and not being deleted, as an attempt that wrote no
+// lease, or whose record went, is told by its driver (its own agent by
+// runningTokens). An error when the record or the driver cannot be read:
+// the caller decides nothing.
 func (c *criuAutoRestorer) claimLive(ctx context.Context, p *corev1.Pod, token string) (bool, error) {
 	if _, running := c.runningTokens.Load(token); running {
 		return true, nil
@@ -252,12 +331,15 @@ func (c *criuAutoRestorer) claimLive(ctx context.Context, p *corev1.Pod, token s
 	}
 	cm, err := c.a.kubeClient.CoreV1().ConfigMaps(c.a.criuFailedNamespace()).Get(ctx, criuGroupConfigMapName(key), metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
-		return false, nil
+		if phase, _ := podClaim(p); phase != claimRestoring {
+			return false, nil
+		}
+		return leaderAlive(ctx, c.a.kubeClient, p.Namespace, string(claimDriver(token)))
 	}
 	if err != nil {
 		return false, err
 	}
-	return leaseFresh(cm.Data[leaseKey(token)]), nil
+	return c.leaseLive(key, leaseKey(token), cm.Data[leaseKey(token)]), nil
 }
 
 // renewLease keeps the lease of leader's attempt token on group record key
@@ -283,8 +365,8 @@ func (c *criuAutoRestorer) renewLease(ctx context.Context, key string, leader *c
 				delete(d, lk)
 				return had
 			}
-			pruneLeases(d)
-			d[lk] = time.Now().UTC().Format(time.RFC3339Nano)
+			c.pruneLeases(key, d)
+			d[lk] = leaseValue()
 			return true
 		})
 		if err != nil {
@@ -294,14 +376,16 @@ func (c *criuAutoRestorer) renewLease(ctx context.Context, key string, leader *c
 		if stop {
 			return
 		}
+		c.renewed(leader.UID, token)
 	}
 }
 
-// pruneLeases drops, from record data d, every lease that is no longer
-// fresh: its attempt is not live, whoever reads it.
-func pruneLeases(d map[string]string) {
+// pruneLeases drops, from data d of group record key, every lease this
+// agent has seen unchanged for claimLeaseTTL (leaseLive): its attempt is
+// not live.
+func (c *criuAutoRestorer) pruneLeases(key string, d map[string]string) {
 	for k, v := range d {
-		if strings.HasPrefix(k, claimLeasePrefix) && !leaseFresh(v) {
+		if strings.HasPrefix(k, claimLeasePrefix) && !c.leaseLive(key, k, v) {
 			delete(d, k)
 		}
 	}

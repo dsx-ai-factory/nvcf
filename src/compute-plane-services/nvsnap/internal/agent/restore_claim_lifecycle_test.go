@@ -112,10 +112,30 @@ func setLease(t *testing.T, kc *k8sfake.Clientset, token string, at time.Time) {
 		t.Fatal(err)
 	}
 	cm := o.(*corev1.ConfigMap).DeepCopy()
-	cm.Data[leaseKey(token)] = at.UTC().Format(time.RFC3339Nano)
+	cm.Data[leaseKey(token)] = at.UTC().Format(time.RFC3339Nano) + "#t"
 	if err := kc.Tracker().Update(gvr, cm, "nvsnap-system"); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// staleLease gives token's attempt a lease on record k1 that agent f.c
+// has seen unchanged for two TTLs: expired as f.c sees it (leaseLive),
+// whatever time the value names.
+func staleLease(t *testing.T, f *publishFixture, token string) {
+	t.Helper()
+	setLease(t, f.kc, token, time.Now())
+	seenUnchanged(t, f, token, 2*claimLeaseTTL)
+}
+
+// seenUnchanged has agent f.c have first read token's current lease value
+// on record k1 ago.
+func seenUnchanged(t *testing.T, f *publishFixture, token string, ago time.Duration) {
+	t.Helper()
+	v := groupData(t, f.kc)[leaseKey(token)]
+	if v == "" {
+		t.Fatal("no lease to have seen")
+	}
+	f.c.leaseSeen.Store("k1\x00"+leaseKey(token), leaseSighting{v: v, at: time.Now().Add(-ago)})
 }
 
 // sweep runs the claim sweep on pod name past its throttle.
@@ -452,7 +472,7 @@ func TestRestoreClaim_TheSweepEndsOnlyClaimsWhoseAttemptIsNotLive(t *testing.T) 
 	if f.deletes["kimi-1"] != 0 {
 		t.Fatalf("deletes=%v: a pod of an attempt whose lease is fresh was deleted", f.deletes)
 	}
-	setLease(t, f.kc, head, time.Now().Add(-claimLeaseTTL-time.Second))
+	staleLease(t, f, head)
 	setClaim(t, f.kc, "kimi-1", claimChosen+" "+head)
 	sweep(t, f, "kimi-1")
 	if f.deletes["kimi-1"] != 0 {

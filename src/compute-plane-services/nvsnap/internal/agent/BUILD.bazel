@@ -395,6 +395,7 @@ go_test(
         "restore_attempt_followup_test.go",
         "restore_attempt_lifecycle_test.go",
         "restore_attempt_pass17_test.go",
+        "restore_claim_lease_rules_test.go",
         "restore_claim_lease_test.go",
         "restore_claim_lifecycle_test.go",
         "restore_claim_rules_test.go",

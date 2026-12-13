@@ -68,7 +68,8 @@ func (a *Agent) patchPodUID(ctx context.Context, ns, name string, uid types.UID,
 }
 
 // patchPodUIDFound is patchPodUID that also reports whether the pod was
-// there to patch: false, with no error, when it is gone.
+// there to patch: false, with no error, when it is gone or being deleted
+// (a pod being deleted is never marked restored: markRestoredConfirmed).
 func (a *Agent) patchPodUIDFound(ctx context.Context, ns, name string, uid types.UID, pt types.PatchType, patch map[string]any, subresource string) (bool, error) {
 	pods := a.kubeClient.CoreV1().Pods(ns)
 	if uid != "" {
@@ -81,6 +82,10 @@ func (a *Agent) patchPodUIDFound(ctx context.Context, ns, name string, uid types
 		}
 		if cur.UID != uid {
 			return false, errPlaceholderReplaced
+		}
+		if cur.DeletionTimestamp != nil {
+			// Being deleted: as good as gone, never marked or published.
+			return false, nil
 		}
 		md, _ := patch["metadata"].(map[string]any)
 		if md == nil {
@@ -97,9 +102,12 @@ func (a *Agent) patchPodUIDFound(ctx context.Context, ns, name string, uid types
 	if subresource != "" {
 		subs = []string{subresource}
 	}
-	_, err = pods.Patch(ctx, name, pt, b, metav1.PatchOptions{}, subs...)
+	np, err := pods.Patch(ctx, name, pt, b, metav1.PatchOptions{}, subs...)
 	if apierrors.IsNotFound(err) {
 		return false, nil
+	}
+	if err == nil && uid != "" && np != nil && np.DeletionTimestamp != nil {
+		return false, nil // deleted between the read and the write
 	}
 	return err == nil, err
 }

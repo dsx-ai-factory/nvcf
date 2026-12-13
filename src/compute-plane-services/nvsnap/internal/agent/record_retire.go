@@ -100,17 +100,33 @@ func recordFinal(d map[string]string) bool {
 }
 
 // recordLastUse is when record r was last captured, verified, restored or
-// given up on; its creation when it names no time. Zero when nothing
-// tells: such a record is never taken as idle.
+// given up on, or a restore attempt started on it or renewed its lease
+// (restore_claim.go): a record a restore runs under is in use, never idle
+// while its lease is renewed. Its creation when it names no time. Zero
+// when nothing tells: such a record is never taken as idle.
 func recordLastUse(r *corev1.ConfigMap) time.Time {
 	last := r.CreationTimestamp.Time
 	later := func(s string) {
-		if t, err := time.Parse(time.RFC3339, s); err == nil && t.After(last) {
+		if t, err := time.Parse(time.RFC3339Nano, s); err == nil && t.After(last) {
 			last = t
 		}
 	}
 	for _, k := range []string{"startedAt", "verifiedAt", groupAbandonedKey} {
 		later(r.Data[k])
+	}
+	for k, v := range r.Data {
+		switch {
+		case strings.HasPrefix(k, claimLeasePrefix):
+			// <time>#<nonce>, written by the renewing agent: recency only,
+			// at the scale of idleRecordAge, never liveness.
+			at, _, _ := strings.Cut(v, "#")
+			later(at)
+		case strings.HasPrefix(k, groupAttemptPrefix):
+			// <ns>/<uid>@<start>#<nonce>[;ranks]
+			_, rest, _ := strings.Cut(attemptToken(v), "@")
+			at, _, _ := strings.Cut(rest, "#")
+			later(at)
+		}
 	}
 	for _, e := range strings.Fields(r.Data[groupRestoresKey]) {
 		at, _, _ := strings.Cut(e, "=")
