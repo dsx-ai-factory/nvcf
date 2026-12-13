@@ -899,6 +899,41 @@ rollback.
   an older driver, or more than one, GPU pods fall back to the cachedir
   (`agent.criuMinDriverMajor`,
   [CRIU-CAPTURE-FALLBACK.md](CRIU-CAPTURE-FALLBACK.md#28-gpu-drivers-criu-cannot-serve-on)).
+- fd ownership (R1'). The shim acts only on fd numbers it owns. A
+  shim-owned fd is one the shim created and never handed to the app: its
+  sockets, pidfds and eventfds, and its own dups. One may live in the
+  app's table, and the shim may close it at any time: the control socket
+  (`listen_fd`), the lease pidfd polled with it, an accepted control
+  connection, a peer request socket, the IMEX OS event, NCCL's wake
+  eventfd (`libnvsnap_ibv`). An app-owned fd is one the app or its
+  libraries created or received. The shim never closes, `dup2`s over or
+  writes to an app-owned number, and keeps no copy of one whose identity
+  it must prove later; the one exception is `void`, with every app thread
+  proven frozen. libcuda and glibc follow the same rule for their own
+  long-lived fds. `tests/gpushare/host/test_import_keeper.py` (`appowned`)
+  hooks every close, `dup2`, `dup3`, `write`, `writev` and `sendmsg` the
+  shim makes in the app's table through an import, `release`, `quiesce`,
+  `resume`, `open`, a lease and a fork, and checks that each app fd is the
+  same file at the end. A fork child closes the control socket and the
+  lease pidfd it inherited in the shim's `pthread_atfork` child handler,
+  which runs before any app code in the child, so no app file can be at
+  those numbers yet; the child starts its own control socket on first use
+  (fork-started CUDA workers need it). Limits:
+  - An app that closes a number it does not own (a double close, or a
+    `close_range` without an `exec`) can take a shim-owned slot, and the
+    shim may then act on the app's file there: close it when a lease
+    ends, accept on it, write a wake into it, close it when a peer request
+    ends. Every library with long-lived fds has this exposure, libcuda
+    included. It is not guarded; the lease, listener, peer-socket and wake
+    cases in `test_import_keeper.py` and `test_ibv.py` record what happens
+    and assert nothing.
+  - Driver windows, where a number the driver needs is in the app's table
+    for one call, open to the same exposure: a POSIX-fd export sent to a
+    peer (`send_export`) and one received for an import (`fetch_import`,
+    `cuIpcOpenMemHandle`), each closed by the shim right after the driver
+    call; the dma-buf fd `libnvsnap_ibv` gets from CUDA to register GPU
+    memory again at restore (`ibv_reg_dmabuf_mr`); and the IMEX OS event,
+    held from the first cross-node import until `release` closes it.
 - Exported fds the app keeps: each export's fd is first handed to a keeper
   thread (`nvsnap-gs-keep`) with its own fd table, which the app cannot close
   or reuse. Nothing of the keeper's is ever in the app's fd table: its
@@ -949,9 +984,8 @@ rollback.
   workload, so the capture fails and falls back. An import whose exporter
   is not found when it is made keeps no fd in the app's table: the keeper
   takes the app's fd during the import call into its own table (kind `u`,
-  with the same handoffs as an export). A number in the app's table could
-  be closed and reused by the app between any check and the shim's close,
-  so nothing is ever closed by number there. At `quiesce` the lookup
+  with the same handoffs as an export), never as a copy in the app's table
+  (R1'). At `quiesce` the lookup
   (`whose`) runs in a detached thread the keeper starts, which shares the
   keeper's table, with a copy the keeper makes there; its sockets and
   `/proc` reads are numbers there too, and it writes no log (fd 2 there is
@@ -962,7 +996,7 @@ rollback.
   refuses it (`err import of handle ... has no known exporter (the keeper
   holds no copy of its fd to ask with)`). `kcmp` being denied changes
   none of this, and the app's fd count is the same with or without it. Accepted limits, all needing an app
-  thread that closes a number it does not own: between the number's
+  thread that closes a number it does not own (R1' above): between the number's
   creation in the shim and the keeper's copy, such a thread could close it
   and put its own file there. The keeper then copies that file, and `kcmp`
   compares it with itself: it is kept as the export's, undetected (`kcmp`
