@@ -246,6 +246,10 @@ impl QuicHttpProxy {
                         active_connections = endpoint.open_connections(),
                         "reverse tunnel listener stopped accepting new connections; draining active tunnels"
                     );
+                    #[cfg(test)]
+                    if let Some(checkpoint) = dispatch.proxy.incoming_checkpoint.get() {
+                        checkpoint.draining.notify_one();
+                    }
                     loop {
                         tokio::select! {
                             biased;
@@ -279,6 +283,13 @@ struct ReverseDispatchContext {
     stop: CancellationToken,
 }
 
+#[cfg(test)]
+pub(super) struct IncomingCheckpoint {
+    pub(super) peer: SocketAddr,
+    pub(super) paused: tokio::sync::Notify,
+    pub(super) draining: tokio::sync::Notify,
+}
+
 async fn dispatch_incoming(
     incoming: quinn::Incoming,
     dispatch: ReverseDispatchContext,
@@ -286,6 +297,13 @@ async fn dispatch_incoming(
     if dispatch.stop.is_cancelled() {
         incoming.refuse();
         return Ok(());
+    }
+    #[cfg(test)]
+    if let Some(checkpoint) = dispatch.proxy.incoming_checkpoint.get()
+        && incoming.remote_address() == checkpoint.peer
+    {
+        checkpoint.paused.notify_one();
+        checkpoint.draining.notified().await;
     }
     let connection = incoming.await.context("accept reverse connection")?;
 

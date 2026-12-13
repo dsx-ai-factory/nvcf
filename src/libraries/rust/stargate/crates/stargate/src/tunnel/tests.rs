@@ -2597,17 +2597,35 @@ async fn reverse_listener_shutdown_with_concurrent_incoming_does_not_panic_or_dr
             .expect("first chunk should be present");
     assert_eq!(first_chunk.as_ref(), b"first-");
 
-    // Fire a burst of concurrent client handshakes racing with begin_shutdown().
-    // Previously set_server_config(None) could panic a pending quinn-proto 0.11.15
-    // Incoming::accept() and bring down the shared Endpoint and active tunnel.
-    let mut dialers = Vec::new();
-    for _ in 0..16 {
+    let new_client = || {
         let mut client = Endpoint::client("127.0.0.1:0".parse().expect("client bind address"))
             .expect("client endpoint should start");
         client.set_default_client_config(
             build_client_config(None, true, TunnelTransportProtocol::RawQuic)
                 .expect("client config"),
         );
+        client
+    };
+
+    // Hold one Incoming after the stop check until the listener enters drain.
+    // Clearing the server config in that interval panics in quinn-proto 0.11.15.
+    let pending_client = new_client();
+    let checkpoint = proxy
+        .incoming_checkpoint
+        .get_or_init(|| super::reverse::IncomingCheckpoint {
+            peer: pending_client.local_addr().expect("client address"),
+            paused: tokio::sync::Notify::new(),
+            draining: tokio::sync::Notify::new(),
+        });
+    let pending = pending_client.connect(addr, "stargate").expect("connect");
+    tokio::time::timeout(Duration::from_secs(2), checkpoint.paused.notified())
+        .await
+        .expect("dispatch should pause before accepting the pending Incoming");
+
+    // Other handshakes still race freely with shutdown.
+    let mut dialers = Vec::new();
+    for _ in 0..16 {
+        let client = new_client();
         dialers.push(tokio::spawn(async move {
             if let Ok(connecting) = client.connect(addr, "stargate") {
                 let _ = tokio::time::timeout(Duration::from_millis(500), connecting).await;
@@ -2617,8 +2635,13 @@ async fn reverse_listener_shutdown_with_concurrent_incoming_does_not_panic_or_dr
     }
     tasks.begin_shutdown();
     drop(_tunnel);
+    let connection = tokio::time::timeout(Duration::from_secs(2), pending)
+        .await
+        .expect("pending handshake should resume when the listener enters drain")
+        .expect("already dispatched Incoming should complete its QUIC handshake");
+    connection.close(0u32.into(), b"test complete");
     for dialer in dialers {
-        let _ = dialer.await;
+        dialer.await.expect("dialer should not panic");
     }
 
     release_body.notify_one();
