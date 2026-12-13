@@ -464,16 +464,31 @@ for want in '--checkpoint-host-dir=/var/lib/containerd/nvsnap-checkpoints' \
             '--node-model-cache-root=/var/lib/containers/nvsnap-model-cache'; do
   grep -qF -- "$want" <<<"$OVR" || fail "previous default paths render lacks: $want"
 done
-# The tool logs never go under the checkpoints the node serves, nor the
-# checkpoints under them.
-for kv in agent.hostPaths.toolLogs=/var/lib/kubelet/nvsnap/checkpoints/.logs \
-          agent.hostPaths.toolLogs=/var/lib/kubelet/nvsnap/checkpoints/ \
-          agent.hostPaths.checkpoints=/var/lib/kubelet/nvsnap/tool-logs/checkpoints; do
-  if OUT=$(helm template "$RELEASE" "$CHART" --namespace "$NS" -f "$EXAMPLES/values-crio.yaml" --set "$kv" 2>&1); then
-    fail "$kv rendered; the tool logs must not share a tree with the checkpoints"
+# The tool logs never share a tree with a host directory that is served
+# off the node or mounted into pods: the checkpoints, earlier checkpoint
+# directories, cache, staging, overlays, model volumes, node model cache,
+# kubelet pods directory and bundle root (either one inside the other).
+for kv in "agent.hostPaths.toolLogs=/var/lib/kubelet/nvsnap/checkpoints/.logs" \
+          "agent.hostPaths.toolLogs=/var/lib/kubelet/nvsnap/checkpoints/" \
+          "agent.hostPaths.checkpoints=/var/lib/kubelet/nvsnap/tool-logs/checkpoints" \
+          "agent.hostPaths.toolLogs=/var/lib/kubelet/nvsnap/cache/logs" \
+          "agent.hostPaths.toolLogs=/var/lib/kubelet/nvsnap/overlays/logs" \
+          "agent.hostPaths.toolLogs=/var/lib/kubelet/nvsnap/staging/logs" \
+          "agent.hostPaths.toolLogs=/var/lib/kubelet/nvsnap/model-cache/logs" \
+          "agent.hostPaths.nvsnapModels=/var/lib/kubelet/nvsnap/tool-logs/models" \
+          "agent.hostPaths.toolLogs=/var/lib/kubelet/pods/x/logs" \
+          "agent.hostPaths.toolLogs=/mnt/old-ckpt/logs --set agent.previousCheckpointDirs={/mnt/old-ckpt}" \
+          "agent.hostPaths.toolLogs=/mnt/bundle/logs --set agent.l2.hostBundleRoot=/mnt/bundle"; do
+  # shellcheck disable=SC2086 # a case may carry a second --set
+  if OUT=$(helm template "$RELEASE" "$CHART" --namespace "$NS" -f "$EXAMPLES/values-crio.yaml" --set $kv 2>&1); then
+    fail "$kv rendered; the tool logs must not share a tree with a served directory"
   fi
-  grep -qF "agent.hostPaths.toolLogs" <<<"$OUT" || fail "$kv failed the render for another reason: $OUT"
+  grep -qF "must not contain one another" <<<"$OUT" || fail "$kv failed the render for another reason: $OUT"
 done
+# A tool log directory beside them, sharing only a name prefix, renders.
+helm template "$RELEASE" "$CHART" --namespace "$NS" -f "$EXAMPLES/values-crio.yaml" \
+  --set agent.hostPaths.toolLogs=/var/lib/kubelet/nvsnap/cache-logs >/dev/null \
+  || fail "a tool log directory beside the cache (name prefix only) was refused"
 # One explicit key off the image storage, the rest derived.
 OVR=$(helm template "$RELEASE" "$CHART" --namespace "$NS" -f "$EXAMPLES/values-crio.yaml" \
   --set agent.hostPaths.checkpoints=/mnt/nvme/nvsnap-checkpoints) \

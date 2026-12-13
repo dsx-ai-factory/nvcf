@@ -177,8 +177,9 @@ directory of its own, mounted by the agent container alone. The agent
 refuses to start when it lies under, or contains, a directory whose
 contents leave the node or reach a pod, the checkpoint directory above all,
 which the node's rails serve exports and L2 copies
-(`Config.CheckToolLogDir`), and the chart refuses to render one that nests
-with the checkpoints. A failed capture's own logs (CRIU's `dump.log`) are
+(`Config.CheckToolLogDir`). The agent sees in-container paths, so the
+chart checks the host side: it refuses to render a tool log path that nests
+with any served host directory (`nvsnap.agent.servedHostPaths`). A failed capture's own logs (CRIU's `dump.log`) are
 kept there too, under `.failed-logs/<capture>`, the newest 20. Each
 file is mode 0600 and holds the tool's stdout and stderr as written, up to
 8 MiB: past that, the first and last 4 MiB, with a line saying how much was

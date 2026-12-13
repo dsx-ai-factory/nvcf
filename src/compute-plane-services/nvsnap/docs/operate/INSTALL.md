@@ -139,7 +139,10 @@ When every override is set, `agent.dataRoot` is not needed. A release that
 set every path before the tool log directory existed, and no
 `agent.dataRoot`, sets `agent.hostPaths.toolLogs` on upgrade: the render
 asks for `agent.dataRoot` otherwise. The chart refuses a tool log path that
-contains, or lies under, the checkpoints path.
+contains, or lies under, any host directory served off the node or mounted
+into pods: the checkpoints and earlier checkpoint directories, the cache,
+staging, overlays, model volumes, node model cache, kubelet pods directory
+and bundle root.
 
 The data never goes on the container runtime's image filesystem
 (`/var/lib/containerd`, `/var/lib/containers`). Image pulls and nvsnap's

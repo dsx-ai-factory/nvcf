@@ -22,12 +22,18 @@
 {{- with index $hp $k }}{{ include "nvsnap.agent.validateDataPath" (dict "key" (printf "agent.hostPaths.%s" $k) "path" . "Values" $.Values) }}{{ end }}
 {{- end }}
 {{- with (.Values.agent.nodeModelCache | default dict).root }}{{ include "nvsnap.agent.validateDataPath" (dict "key" "agent.nodeModelCache.root" "path" . "Values" $.Values) }}{{ end }}
-{{- /* The tool logs stay on the node: never under the checkpoints, which
-       the node rails serve exports and the L2 tier copies off it. */ -}}
-{{- $tl := printf "%s/" (trimSuffix "/" (include "nvsnap.agent.toolLogsPath" .)) }}
-{{- $ck := printf "%s/" (trimSuffix "/" (include "nvsnap.agent.checkpointsPath" .)) }}
-{{- if or (hasPrefix $ck $tl) (hasPrefix $tl $ck) }}
-{{- fail (printf "agent.hostPaths.toolLogs (%s) and the checkpoints directory (%s) must not contain one another: the checkpoints are served off the node, the tool logs never are" $tl $ck) }}
+{{- /* The tool logs stay on the node: never inside, nor around, a host
+       directory that is served off the node, copied by L2 or mounted into
+       pods (nvsnap.agent.servedHostPaths). */ -}}
+{{- if or .Values.agent.hostPaths.toolLogs .Values.agent.dataRoot }}
+{{- $tl := printf "%s/" (trimSuffix "/" (clean (include "nvsnap.agent.toolLogsPath" .))) }}
+{{- range splitList "\n" (include "nvsnap.agent.servedHostPaths" .) }}
+{{- $kv := splitn "=" 2 . }}
+{{- $d := printf "%s/" (trimSuffix "/" (clean $kv._1)) }}
+{{- if or (hasPrefix $d $tl) (hasPrefix $tl $d) }}
+{{- fail (printf "agent.hostPaths.toolLogs (%s) and %s (%s) must not contain one another: that directory is served off the node or mounted into pods, the tool logs never are" $tl $kv._0 $d) }}
+{{- end }}
+{{- end }}
 {{- end }}
 apiVersion: apps/v1
 kind: DaemonSet

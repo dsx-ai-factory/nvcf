@@ -238,6 +238,33 @@ imagePullSecrets:
 {{- include "nvsnap.agent.dataPath" (dict "path" .Values.agent.hostPaths.toolLogs "sub" "tool-logs" "key" "agent.hostPaths.toolLogs" "ctx" .) -}}
 {{- end }}
 
+{{- /* The host directories whose contents are served off the node,
+       copied by L2 or mounted into pods (the chart side of the agent's
+       Config.servedDirs), one "<key>=<path>" per line: the checkpoints,
+       the earlier checkpoint directories, the cache, staging, overlays,
+       model volumes, node model cache, kubelet pods directory and bundle
+       root. A data path left to derive is listed only with a dataRoot to
+       derive it from, so a render without one fails where it did before. */ -}}
+{{- define "nvsnap.agent.servedHostPaths" -}}
+{{- $hp := .Values.agent.hostPaths }}
+{{- $mc := .Values.agent.nodeModelCache | default dict }}
+{{- $out := list }}
+{{- range $k := list "checkpoints" "nvsnapCache" "nvsnapStaging" "nvsnapOverlays" "nvsnapModels" }}
+{{- if or (index $hp $k) $.Values.agent.dataRoot }}
+{{- $out = append $out (printf "agent.hostPaths.%s=%s" $k (include (printf "nvsnap.agent.%sPath" (get (dict "checkpoints" "checkpoints" "nvsnapCache" "cache" "nvsnapStaging" "staging" "nvsnapOverlays" "overlays" "nvsnapModels" "models") $k)) $)) }}
+{{- end }}
+{{- end }}
+{{- if or $mc.root .Values.agent.dataRoot }}
+{{- $out = append $out (printf "agent.nodeModelCache.root=%s" (include "nvsnap.agent.modelCachePath" .)) }}
+{{- end }}
+{{- range splitList "," (include "nvsnap.agent.previousCheckpointDirs" .) }}
+{{- if . }}{{ $out = append $out (printf "agent.previousCheckpointDirs=%s" .) }}{{ end }}
+{{- end }}
+{{- $out = append $out (printf "agent.nodeModelCache.kubeletPodsDir=%s" ($mc.kubeletPodsDir | default "/var/lib/kubelet/pods")) }}
+{{- $out = append $out (printf "agent.l2.hostBundleRoot=%s" (.Values.agent.l2.hostBundleRoot | default "/var/lib/containerd/nvsnap-bundle")) }}
+{{- join "\n" $out }}
+{{- end }}
+
 {{- define "nvsnap.agent.modelsPath" -}}
 {{- include "nvsnap.agent.dataPath" (dict "path" .Values.agent.hostPaths.nvsnapModels "sub" "models" "key" "agent.hostPaths.nvsnapModels" "ctx" .) -}}
 {{- end }}
