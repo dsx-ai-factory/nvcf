@@ -13,6 +13,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"testing"
 
 	"github.com/gorilla/mux"
 
@@ -96,4 +97,42 @@ func (s *canarySinks) get(router http.Handler, target string) {
 	}()
 	fmt.Fprintf(&s.replies, "GET %s ", target)
 	s.reply(rec)
+}
+
+// The agent's router refuses a dot-led route variable on every GET route
+// that takes one, before any handler runs: the checkpoint directory holds
+// the agent's own dot directories (.pod-holds, .fetching), which no route
+// serves.
+func TestNewRouter_RefusesDotLedVars(t *testing.T) {
+	a, _ := fallbackAgent(t)
+	a.config.CheckpointDir = t.TempDir()
+	router := a.newRouter()
+	n := 0
+	_ = router.Walk(func(route *mux.Route, _ *mux.Router, _ []*mux.Route) error {
+		tmpl, err := route.GetPathTemplate()
+		if err != nil || slowRoutes[tmpl] || !routeVarRE.MatchString(tmpl) {
+			return nil
+		}
+		if methods, err := route.GetMethods(); err == nil && !slices.Contains(methods, http.MethodGet) {
+			return nil
+		}
+		target := routeVarRE.ReplaceAllLiteralString(tmpl, ".pod-holds")
+		rec := httptest.NewRecorder()
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					t.Errorf("GET %s reached its handler (panic %v)", target, r)
+				}
+			}()
+			router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, target, nil))
+		}()
+		if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "REQUEST_INVALID") {
+			t.Errorf("GET %s = %d %q, want 400 REQUEST_INVALID", target, rec.Code, rec.Body.String())
+		}
+		n++
+		return nil
+	})
+	if n == 0 {
+		t.Fatal("no GET route with a variable: the check went stale")
+	}
 }
