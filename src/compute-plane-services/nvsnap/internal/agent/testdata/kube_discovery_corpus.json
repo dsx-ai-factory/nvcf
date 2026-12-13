@@ -9498,17 +9498,19 @@
   },
   "spec": {
    "data": {
-    "x": {
-     "component": "backend",
-     "device_type": "cpu",
-     "endpoint": "clear_kv_blocks",
-     "instance_id": 7587899158347051796,
-     "namespace": "identity",
-     "request_plane_codec": "msgpack",
-     "transport": {
-      "tcp": "10.20.24.101:37209/694da21504c2f314/clear_kv_blocks"
-     },
-     "type": "Endpoint"
+    "endpoints": {
+     "identity/backend/clear_kv_blocks/694da21504c2f314": {
+      "component": "backend",
+      "device_type": "cpu",
+      "endpoint": "clear_kv_blocks",
+      "instance_id": 7587899158347051796,
+      "namespace": "identity",
+      "request_plane_codec": "msgpack",
+      "transport": {
+       "tcp": "10.20.24.101:37209/694da21504c2f314/clear_kv_blocks"
+      },
+      "type": "Endpoint"
+     }
     }
    }
   },
@@ -9526,17 +9528,19 @@
   },
   "spec": {
    "data": {
-    "x": {
-     "component": "backend",
-     "device_type": "cpu",
-     "endpoint": "clear_kv_blocks",
-     "instance_id": 7587899158347051798,
-     "namespace": "identity",
-     "request_plane_codec": "msgpack",
-     "transport": {
-      "tcp": "10.20.24.133:42657/694da21504c2f316/clear_kv_blocks"
-     },
-     "type": "Endpoint"
+    "endpoints": {
+     "identity/backend/clear_kv_blocks/694da21504c2f316": {
+      "component": "backend",
+      "device_type": "cpu",
+      "endpoint": "clear_kv_blocks",
+      "instance_id": 7587899158347051798,
+      "namespace": "identity",
+      "request_plane_codec": "msgpack",
+      "transport": {
+       "tcp": "10.20.24.133:42657/694da21504c2f316/clear_kv_blocks"
+      },
+      "type": "Endpoint"
+     }
     }
    }
   },
@@ -9554,17 +9558,19 @@
   },
   "spec": {
    "data": {
-    "x": {
-     "component": "backend",
-     "device_type": "cpu",
-     "endpoint": "clear_kv_blocks",
-     "instance_id": 7587899158347051800,
-     "namespace": "identity",
-     "request_plane_codec": "msgpack",
-     "transport": {
-      "tcp": "10.20.24.53:40853/694da21504c2f318/clear_kv_blocks"
-     },
-     "type": "Endpoint"
+    "endpoints": {
+     "identity/backend/clear_kv_blocks/694da21504c2f318": {
+      "component": "backend",
+      "device_type": "cpu",
+      "endpoint": "clear_kv_blocks",
+      "instance_id": 7587899158347051800,
+      "namespace": "identity",
+      "request_plane_codec": "msgpack",
+      "transport": {
+       "tcp": "10.20.24.53:40853/694da21504c2f318/clear_kv_blocks"
+      },
+      "type": "Endpoint"
+     }
     }
    }
   },
@@ -9582,17 +9588,19 @@
   },
   "spec": {
    "data": {
-    "x": {
-     "component": "backend",
-     "device_type": "cpu",
-     "endpoint": "generate",
-     "instance_id": 7587899158347051796,
-     "namespace": "identity",
-     "request_plane_codec": "msgpack",
-     "transport": {
-      "tcp": "10.20.24.101:37209/694da21504c2f314/generate"
-     },
-     "type": "Endpoint"
+    "endpoints": {
+     "identity/backend/generate/694da21504c2f314": {
+      "component": "backend",
+      "device_type": "cpu",
+      "endpoint": "generate",
+      "instance_id": 7587899158347051796,
+      "namespace": "identity",
+      "request_plane_codec": "msgpack",
+      "transport": {
+       "tcp": "10.20.24.101:37209/694da21504c2f314/generate"
+      },
+      "type": "Endpoint"
+     }
     }
    }
   },
@@ -9610,17 +9618,19 @@
   },
   "spec": {
    "data": {
-    "x": {
-     "component": "backend",
-     "device_type": "cpu",
-     "endpoint": "generate",
-     "instance_id": 7587899158347051798,
-     "namespace": "identity",
-     "request_plane_codec": "msgpack",
-     "transport": {
-      "tcp": "10.20.24.133:42657/694da21504c2f316/generate"
-     },
-     "type": "Endpoint"
+    "endpoints": {
+     "identity/backend/generate/694da21504c2f316": {
+      "component": "backend",
+      "device_type": "cpu",
+      "endpoint": "generate",
+      "instance_id": 7587899158347051798,
+      "namespace": "identity",
+      "request_plane_codec": "msgpack",
+      "transport": {
+       "tcp": "10.20.24.133:42657/694da21504c2f316/generate"
+      },
+      "type": "Endpoint"
+     }
     }
    }
   },
@@ -9638,17 +9648,19 @@
   },
   "spec": {
    "data": {
-    "x": {
-     "component": "backend",
-     "device_type": "cpu",
-     "endpoint": "generate",
-     "instance_id": 7587899158347051800,
-     "namespace": "identity",
-     "request_plane_codec": "msgpack",
-     "transport": {
-      "tcp": "10.20.24.53:40853/694da21504c2f318/generate"
-     },
-     "type": "Endpoint"
+    "endpoints": {
+     "identity/backend/generate/694da21504c2f318": {
+      "component": "backend",
+      "device_type": "cpu",
+      "endpoint": "generate",
+      "instance_id": 7587899158347051800,
+      "namespace": "identity",
+      "request_plane_codec": "msgpack",
+      "transport": {
+       "tcp": "10.20.24.53:40853/694da21504c2f318/generate"
+      },
+      "type": "Endpoint"
+     }
     }
    }
   },
@@ -9666,17 +9678,19 @@
   },
   "spec": {
    "data": {
-    "x": {
-     "component": "backend",
-     "device_type": "cpu",
-     "endpoint": "get_perf_metrics",
-     "instance_id": 7587899158347051796,
-     "namespace": "identity",
-     "request_plane_codec": "msgpack",
-     "transport": {
-      "tcp": "10.20.24.101:37209/694da21504c2f314/get_perf_metrics"
-     },
-     "type": "Endpoint"
+    "endpoints": {
+     "identity/backend/get_perf_metrics/694da21504c2f314": {
+      "component": "backend",
+      "device_type": "cpu",
+      "endpoint": "get_perf_metrics",
+      "instance_id": 7587899158347051796,
+      "namespace": "identity",
+      "request_plane_codec": "msgpack",
+      "transport": {
+       "tcp": "10.20.24.101:37209/694da21504c2f314/get_perf_metrics"
+      },
+      "type": "Endpoint"
+     }
     }
    }
   },
@@ -9694,17 +9708,19 @@
   },
   "spec": {
    "data": {
-    "x": {
-     "component": "backend",
-     "device_type": "cpu",
-     "endpoint": "get_perf_metrics",
-     "instance_id": 7587899158347051798,
-     "namespace": "identity",
-     "request_plane_codec": "msgpack",
-     "transport": {
-      "tcp": "10.20.24.133:42657/694da21504c2f316/get_perf_metrics"
-     },
-     "type": "Endpoint"
+    "endpoints": {
+     "identity/backend/get_perf_metrics/694da21504c2f316": {
+      "component": "backend",
+      "device_type": "cpu",
+      "endpoint": "get_perf_metrics",
+      "instance_id": 7587899158347051798,
+      "namespace": "identity",
+      "request_plane_codec": "msgpack",
+      "transport": {
+       "tcp": "10.20.24.133:42657/694da21504c2f316/get_perf_metrics"
+      },
+      "type": "Endpoint"
+     }
     }
    }
   },
@@ -9722,17 +9738,19 @@
   },
   "spec": {
    "data": {
-    "x": {
-     "component": "backend",
-     "device_type": "cpu",
-     "endpoint": "get_perf_metrics",
-     "instance_id": 7587899158347051800,
-     "namespace": "identity",
-     "request_plane_codec": "msgpack",
-     "transport": {
-      "tcp": "10.20.24.53:40853/694da21504c2f318/get_perf_metrics"
-     },
-     "type": "Endpoint"
+    "endpoints": {
+     "identity/backend/get_perf_metrics/694da21504c2f318": {
+      "component": "backend",
+      "device_type": "cpu",
+      "endpoint": "get_perf_metrics",
+      "instance_id": 7587899158347051800,
+      "namespace": "identity",
+      "request_plane_codec": "msgpack",
+      "transport": {
+       "tcp": "10.20.24.53:40853/694da21504c2f318/get_perf_metrics"
+      },
+      "type": "Endpoint"
+     }
     }
    }
   },
@@ -9750,24 +9768,26 @@
   },
   "spec": {
    "data": {
-    "x": {
-     "instance_id": 4668748419827915,
-     "scope": {
-      "endpoint": {
-       "component": "backend",
-       "name": "generate",
-       "namespace": "identity"
+    "event_channels": {
+     "namespace/identity/component/backend/endpoint/generate/topic/kv_metrics/109633b31c08cb": {
+      "instance_id": 4668748419827915,
+      "scope": {
+       "endpoint": {
+        "component": "backend",
+        "name": "generate",
+        "namespace": "identity"
+       },
+       "kind": "endpoint"
       },
-      "kind": "endpoint"
-     },
-     "topic": "kv_metrics",
-     "transport": {
-      "config": {
-       "endpoint": "tcp://10.20.24.101:39097"
+      "topic": "kv_metrics",
+      "transport": {
+       "config": {
+        "endpoint": "tcp://10.20.24.101:39097"
+       },
+       "kind": "Zmq"
       },
-      "kind": "Zmq"
-     },
-     "type": "EventChannel"
+      "type": "EventChannel"
+     }
     }
    }
   },
@@ -9785,17 +9805,19 @@
   },
   "spec": {
    "data": {
-    "x": {
-     "component": "backend",
-     "device_type": "cpu",
-     "endpoint": "clear_kv_blocks",
-     "instance_id": 7587899158347052119,
-     "namespace": "identity",
-     "request_plane_codec": "msgpack",
-     "transport": {
-      "tcp": "10.20.24.40:36173/694da21504c2f457/clear_kv_blocks"
-     },
-     "type": "Endpoint"
+    "endpoints": {
+     "identity/backend/clear_kv_blocks/694da21504c2f457": {
+      "component": "backend",
+      "device_type": "cpu",
+      "endpoint": "clear_kv_blocks",
+      "instance_id": 7587899158347052119,
+      "namespace": "identity",
+      "request_plane_codec": "msgpack",
+      "transport": {
+       "tcp": "10.20.24.40:36173/694da21504c2f457/clear_kv_blocks"
+      },
+      "type": "Endpoint"
+     }
     }
    }
   },
@@ -9813,17 +9835,19 @@
   },
   "spec": {
    "data": {
-    "x": {
-     "component": "backend",
-     "device_type": "cpu",
-     "endpoint": "clear_kv_blocks",
-     "instance_id": 7587899158347052123,
-     "namespace": "identity",
-     "request_plane_codec": "msgpack",
-     "transport": {
-      "tcp": "10.20.24.163:45051/694da21504c2f45b/clear_kv_blocks"
-     },
-     "type": "Endpoint"
+    "endpoints": {
+     "identity/backend/clear_kv_blocks/694da21504c2f45b": {
+      "component": "backend",
+      "device_type": "cpu",
+      "endpoint": "clear_kv_blocks",
+      "instance_id": 7587899158347052123,
+      "namespace": "identity",
+      "request_plane_codec": "msgpack",
+      "transport": {
+       "tcp": "10.20.24.163:45051/694da21504c2f45b/clear_kv_blocks"
+      },
+      "type": "Endpoint"
+     }
     }
    }
   },
@@ -9841,17 +9865,19 @@
   },
   "spec": {
    "data": {
-    "x": {
-     "component": "backend",
-     "device_type": "cpu",
-     "endpoint": "generate",
-     "instance_id": 7587899158347052119,
-     "namespace": "identity",
-     "request_plane_codec": "msgpack",
-     "transport": {
-      "tcp": "10.20.24.40:36173/694da21504c2f457/generate"
-     },
-     "type": "Endpoint"
+    "endpoints": {
+     "identity/backend/generate/694da21504c2f457": {
+      "component": "backend",
+      "device_type": "cpu",
+      "endpoint": "generate",
+      "instance_id": 7587899158347052119,
+      "namespace": "identity",
+      "request_plane_codec": "msgpack",
+      "transport": {
+       "tcp": "10.20.24.40:36173/694da21504c2f457/generate"
+      },
+      "type": "Endpoint"
+     }
     }
    }
   },
@@ -9869,17 +9895,19 @@
   },
   "spec": {
    "data": {
-    "x": {
-     "component": "backend",
-     "device_type": "cpu",
-     "endpoint": "generate",
-     "instance_id": 7587899158347052123,
-     "namespace": "identity",
-     "request_plane_codec": "msgpack",
-     "transport": {
-      "tcp": "10.20.24.163:45051/694da21504c2f45b/generate"
-     },
-     "type": "Endpoint"
+    "endpoints": {
+     "identity/backend/generate/694da21504c2f45b": {
+      "component": "backend",
+      "device_type": "cpu",
+      "endpoint": "generate",
+      "instance_id": 7587899158347052123,
+      "namespace": "identity",
+      "request_plane_codec": "msgpack",
+      "transport": {
+       "tcp": "10.20.24.163:45051/694da21504c2f45b/generate"
+      },
+      "type": "Endpoint"
+     }
     }
    }
   },
@@ -9897,17 +9925,19 @@
   },
   "spec": {
    "data": {
-    "x": {
-     "component": "backend",
-     "device_type": "cpu",
-     "endpoint": "get_perf_metrics",
-     "instance_id": 7587899158347052119,
-     "namespace": "identity",
-     "request_plane_codec": "msgpack",
-     "transport": {
-      "tcp": "10.20.24.40:36173/694da21504c2f457/get_perf_metrics"
-     },
-     "type": "Endpoint"
+    "endpoints": {
+     "identity/backend/get_perf_metrics/694da21504c2f457": {
+      "component": "backend",
+      "device_type": "cpu",
+      "endpoint": "get_perf_metrics",
+      "instance_id": 7587899158347052119,
+      "namespace": "identity",
+      "request_plane_codec": "msgpack",
+      "transport": {
+       "tcp": "10.20.24.40:36173/694da21504c2f457/get_perf_metrics"
+      },
+      "type": "Endpoint"
+     }
     }
    }
   },
@@ -9925,17 +9955,19 @@
   },
   "spec": {
    "data": {
-    "x": {
-     "component": "backend",
-     "device_type": "cpu",
-     "endpoint": "get_perf_metrics",
-     "instance_id": 7587899158347052123,
-     "namespace": "identity",
-     "request_plane_codec": "msgpack",
-     "transport": {
-      "tcp": "10.20.24.163:45051/694da21504c2f45b/get_perf_metrics"
-     },
-     "type": "Endpoint"
+    "endpoints": {
+     "identity/backend/get_perf_metrics/694da21504c2f45b": {
+      "component": "backend",
+      "device_type": "cpu",
+      "endpoint": "get_perf_metrics",
+      "instance_id": 7587899158347052123,
+      "namespace": "identity",
+      "request_plane_codec": "msgpack",
+      "transport": {
+       "tcp": "10.20.24.163:45051/694da21504c2f45b/get_perf_metrics"
+      },
+      "type": "Endpoint"
+     }
     }
    }
   },
@@ -9953,17 +9985,19 @@
   },
   "spec": {
    "data": {
-    "x": {
-     "component": "prefill",
-     "device_type": "cpu",
-     "endpoint": "clear_kv_blocks",
-     "instance_id": 7587899158347052115,
-     "namespace": "identity",
-     "request_plane_codec": "msgpack",
-     "transport": {
-      "tcp": "10.20.24.144:40797/694da21504c2f453/clear_kv_blocks"
-     },
-     "type": "Endpoint"
+    "endpoints": {
+     "identity/prefill/clear_kv_blocks/694da21504c2f453": {
+      "component": "prefill",
+      "device_type": "cpu",
+      "endpoint": "clear_kv_blocks",
+      "instance_id": 7587899158347052115,
+      "namespace": "identity",
+      "request_plane_codec": "msgpack",
+      "transport": {
+       "tcp": "10.20.24.144:40797/694da21504c2f453/clear_kv_blocks"
+      },
+      "type": "Endpoint"
+     }
     }
    }
   },
@@ -9981,17 +10015,19 @@
   },
   "spec": {
    "data": {
-    "x": {
-     "component": "prefill",
-     "device_type": "cpu",
-     "endpoint": "clear_kv_blocks",
-     "instance_id": 7587899158347052121,
-     "namespace": "identity",
-     "request_plane_codec": "msgpack",
-     "transport": {
-      "tcp": "10.20.24.248:43713/694da21504c2f459/clear_kv_blocks"
-     },
-     "type": "Endpoint"
+    "endpoints": {
+     "identity/prefill/clear_kv_blocks/694da21504c2f459": {
+      "component": "prefill",
+      "device_type": "cpu",
+      "endpoint": "clear_kv_blocks",
+      "instance_id": 7587899158347052121,
+      "namespace": "identity",
+      "request_plane_codec": "msgpack",
+      "transport": {
+       "tcp": "10.20.24.248:43713/694da21504c2f459/clear_kv_blocks"
+      },
+      "type": "Endpoint"
+     }
     }
    }
   },
@@ -10009,17 +10045,19 @@
   },
   "spec": {
    "data": {
-    "x": {
-     "component": "prefill",
-     "device_type": "cpu",
-     "endpoint": "generate",
-     "instance_id": 7587899158347052115,
-     "namespace": "identity",
-     "request_plane_codec": "msgpack",
-     "transport": {
-      "tcp": "10.20.24.144:40797/694da21504c2f453/generate"
-     },
-     "type": "Endpoint"
+    "endpoints": {
+     "identity/prefill/generate/694da21504c2f453": {
+      "component": "prefill",
+      "device_type": "cpu",
+      "endpoint": "generate",
+      "instance_id": 7587899158347052115,
+      "namespace": "identity",
+      "request_plane_codec": "msgpack",
+      "transport": {
+       "tcp": "10.20.24.144:40797/694da21504c2f453/generate"
+      },
+      "type": "Endpoint"
+     }
     }
    }
   },
@@ -10037,17 +10075,19 @@
   },
   "spec": {
    "data": {
-    "x": {
-     "component": "prefill",
-     "device_type": "cpu",
-     "endpoint": "generate",
-     "instance_id": 7587899158347052121,
-     "namespace": "identity",
-     "request_plane_codec": "msgpack",
-     "transport": {
-      "tcp": "10.20.24.248:43713/694da21504c2f459/generate"
-     },
-     "type": "Endpoint"
+    "endpoints": {
+     "identity/prefill/generate/694da21504c2f459": {
+      "component": "prefill",
+      "device_type": "cpu",
+      "endpoint": "generate",
+      "instance_id": 7587899158347052121,
+      "namespace": "identity",
+      "request_plane_codec": "msgpack",
+      "transport": {
+       "tcp": "10.20.24.248:43713/694da21504c2f459/generate"
+      },
+      "type": "Endpoint"
+     }
     }
    }
   },
@@ -10065,17 +10105,19 @@
   },
   "spec": {
    "data": {
-    "x": {
-     "component": "prefill",
-     "device_type": "cpu",
-     "endpoint": "get_perf_metrics",
-     "instance_id": 7587899158347052115,
-     "namespace": "identity",
-     "request_plane_codec": "msgpack",
-     "transport": {
-      "tcp": "10.20.24.144:40797/694da21504c2f453/get_perf_metrics"
-     },
-     "type": "Endpoint"
+    "endpoints": {
+     "identity/prefill/get_perf_metrics/694da21504c2f453": {
+      "component": "prefill",
+      "device_type": "cpu",
+      "endpoint": "get_perf_metrics",
+      "instance_id": 7587899158347052115,
+      "namespace": "identity",
+      "request_plane_codec": "msgpack",
+      "transport": {
+       "tcp": "10.20.24.144:40797/694da21504c2f453/get_perf_metrics"
+      },
+      "type": "Endpoint"
+     }
     }
    }
   },
@@ -10093,17 +10135,19 @@
   },
   "spec": {
    "data": {
-    "x": {
-     "component": "prefill",
-     "device_type": "cpu",
-     "endpoint": "get_perf_metrics",
-     "instance_id": 7587899158347052121,
-     "namespace": "identity",
-     "request_plane_codec": "msgpack",
-     "transport": {
-      "tcp": "10.20.24.248:43713/694da21504c2f459/get_perf_metrics"
-     },
-     "type": "Endpoint"
+    "endpoints": {
+     "identity/prefill/get_perf_metrics/694da21504c2f459": {
+      "component": "prefill",
+      "device_type": "cpu",
+      "endpoint": "get_perf_metrics",
+      "instance_id": 7587899158347052121,
+      "namespace": "identity",
+      "request_plane_codec": "msgpack",
+      "transport": {
+       "tcp": "10.20.24.248:43713/694da21504c2f459/get_perf_metrics"
+      },
+      "type": "Endpoint"
+     }
     }
    }
   },

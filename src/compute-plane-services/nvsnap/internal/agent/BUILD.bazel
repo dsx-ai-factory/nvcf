@@ -102,6 +102,7 @@ go_library(
         "record_identity.go",
         "record_retire.go",
         "recovery_records.go",
+        "registration_schema.go",
         "replay_mounts.go",
         "replication.go",
         "replication_poll.go",

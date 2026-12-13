@@ -27,6 +27,7 @@ package webhook
 import (
 	"context"
 	"regexp"
+	"strings"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -199,4 +200,12 @@ func kubeDiscoveryExempt(pod *corev1.Pod, c *corev1.Container, name string) bool
 		return v == "" || v == "1"
 	}
 	return true
+}
+
+// NamesNamespace reports whether v holds Kubernetes namespace ns as a
+// whole name or a part of one (namespaceToken), as NamesOwnInstance judges
+// a pod's env: the agent refuses a restore whose registration's Dynamo
+// namespace does (registration_schema.go).
+func NamesNamespace(v, ns string) bool {
+	return ns != "" && strings.Contains(v, ns) && namespaceToken(ns).MatchString(v)
 }

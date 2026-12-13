@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -25,6 +26,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/nscapture"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 )
 
 // schemaCorpus reads the corpus records.
@@ -137,15 +139,25 @@ func TestRegistrationSchema_CorpusHoldsOnlyDynamoMaps(t *testing.T) {
 	}
 }
 
-// All 75 corpus records restore in their namespace and into another, none
-// refused; every addr leaf of the result names only the restored pod, and
-// every other leaf is the captured one, unchanged.
+// All 75 corpus records restore in their namespace, none refused, and
+// into another, all but those whose Dynamo namespace holds the captured
+// Kubernetes namespace, which checkDynns refuses and only there; every
+// addr leaf of the result names only the restored pod, and every other
+// leaf is the captured one, unchanged.
 func TestRegistrationSchema_CorpusRestoresEverywhere(t *testing.T) {
-	refused := 0
+	refused, byDynns := 0, 0
 	for _, cross := range []bool{false, true} {
 		for _, c := range schemaCorpus(t) {
 			old, nw := corpusIdentity(c), restoredIdentity(c, cross)
 			out, err := movePod(c.Spec, old, nw)
+			named := slices.ContainsFunc(dynnsValues(t, c.Spec), func(v string) bool { return webhook.NamesNamespace(v, old.Namespace) })
+			if cross && named {
+				if err == nil || !strings.Contains(err.Error(), "names the captured pod's namespace") {
+					t.Errorf("cross-namespace %s: its Dynamo namespace names %s; err %v, want refused by checkDynns", c.Src, old.Namespace, err)
+				}
+				byDynns++
+				continue
+			}
 			if err != nil {
 				refused++
 				t.Errorf("cross-namespace=%v %s: refused: %v", cross, c.Src, err)
@@ -184,7 +196,41 @@ func TestRegistrationSchema_CorpusRestoresEverywhere(t *testing.T) {
 			}
 		}
 	}
-	t.Logf("refused %d of %d", refused, 2*75)
+	t.Logf("refused %d of %d otherwise; %d cross-namespace restores refused by the Dynamo namespace rule", refused, 2*75, byDynns)
+}
+
+// dynnsValues are spec's Dynamo namespaces: the registration maps' keys
+// and the leaves registrationSchema marks dynns.
+func dynnsValues(t *testing.T, spec json.RawMessage) []string {
+	t.Helper()
+	var v any
+	if err := json.Unmarshal(spec, &v); err != nil {
+		t.Fatal(err)
+	}
+	var out []string
+	var walk func(v any, path []string)
+	walk = func(v any, path []string) {
+		switch x := v.(type) {
+		case map[string]any:
+			for k, e := range x {
+				p := schemaPath(path, k)
+				if p[len(p)-1] == "*" {
+					out = append(out, k)
+				}
+				walk(e, p)
+			}
+		case []any:
+			for _, e := range x {
+				walk(e, path)
+			}
+		case string:
+			if registrationSchema[strings.Join(path, "/")] == leafDynns {
+				out = append(out, x)
+			}
+		}
+	}
+	walk(v, nil)
+	return out
 }
 
 func containsFold(l []string, s string) bool {
@@ -318,26 +364,48 @@ func TestRegistrationSchema_AnUnknownLeafRefusesWithItsCode(t *testing.T) {
 }
 
 // A Dynamo namespace that holds the captured pod's Kubernetes namespace
-// refuses the restore: the restored process answers under the captured
-// instance's name (capture's ownInstanceBlocks). Nothing in it is
-// rewritten.
+// refuses a restore into another namespace: the restored process answers
+// under the captured instance's name (capture's ownInstanceBlocks). In
+// the capture's own namespace (the identity restore's only target) it is
+// copied unchanged. Nothing in it is ever rewritten.
 func TestRegistrationSchema_ADynamoNamespaceNamingTheSourceNamespaceRefuses(t *testing.T) {
 	old := podIdentity{IPs: []string{"10.0.0.5"}, Hostname: "w-0", Namespace: "fn-a"}
 	nw := podIdentity{IPs: []string{"10.0.1.5"}, Hostname: "w-0", Namespace: "fn-b"}
+	same := nw
+	same.Namespace = old.Namespace
 	for _, dynns := range []string{"fn-a", "fn-a-graph", "dyn.fn-a"} {
 		spec := workerSpec("10.0.0.5")
 		for _, e := range spec["data"].(map[string]any)["endpoints"].(map[string]any) {
 			e.(map[string]any)["namespace"] = dynns
 		}
 		raw, _ := json.Marshal(spec)
-		for _, to := range []podIdentity{nw, func() podIdentity { x := nw; x.Namespace = old.Namespace; return x }()} {
-			if _, err := movePod(raw, old, to); err == nil {
-				t.Errorf("Dynamo namespace %q restored into %s; want refused", dynns, to.Namespace)
+		if _, err := movePod(raw, old, nw); err == nil {
+			t.Errorf("Dynamo namespace %q restored into %s; want refused", dynns, nw.Namespace)
+		}
+		out, err := movePod(raw, old, same)
+		if err != nil {
+			t.Errorf("Dynamo namespace %q refused in its own namespace: %v", dynns, err)
+			continue
+		}
+		for _, e := range out["data"].(map[string]any)["endpoints"].(map[string]any) {
+			if got := e.(map[string]any)["namespace"]; got != dynns {
+				t.Errorf("in place, the Dynamo namespace became %v; want %q, unchanged", got, dynns)
 			}
 		}
 	}
+	// As a registration map's key too.
+	spec := workerSpec("10.0.0.5")
+	eps := spec["data"].(map[string]any)["endpoints"].(map[string]any)
+	for k, e := range eps {
+		delete(eps, k)
+		eps["fn-a/backend/generate/1c4c"] = e
+	}
+	raw, _ := json.Marshal(spec)
+	if _, err := movePod(raw, old, nw); err == nil {
+		t.Errorf("a key naming %s restored into %s; want refused", old.Namespace, nw.Namespace)
+	}
 	// One that does not name it is copied unchanged.
-	raw, _ := json.Marshal(workerSpec("10.0.0.5"))
+	raw, _ = json.Marshal(workerSpec("10.0.0.5"))
 	out, err := movePod(raw, old, nw)
 	if err != nil {
 		t.Fatal(err)

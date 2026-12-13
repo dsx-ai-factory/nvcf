@@ -155,6 +155,11 @@ type rankRegistrations struct {
 	Namespace string               `json:"namespace,omitempty"`
 	Node      string               `json:"node,omitempty"`
 	Objects   []workerRegistration `json:"objects"`
+	// Unrestorable is why no restore may publish these registrations,
+	// "" when one may: the leaf registrationSchema does not list, which
+	// the restore refuses with errRegistrationSchemaUnknown. The capture is kept; its
+	// restore refuses before it runs, and the pod starts cold.
+	Unrestorable string `json:"unrestorable,omitempty"`
 }
 
 // identity is the captured pod's podIdentity.
@@ -245,9 +250,15 @@ func registrationsIn(pod *corev1.Pod, items []unstructured.Unstructured) (rankRe
 		if err != nil {
 			return out, fmt.Errorf("DynamoWorkerMetadata %s: %w", o.GetName(), err)
 		}
-		if other := foreignHost(raw, id); other != "" {
-			// A host the restore would not know to replace.
-			return out, fmt.Errorf("DynamoWorkerMetadata %s serves at %s, not at its pod's addresses %v or names", o.GetName(), other, out.PodIPs)
+		if leaf := unknownLeaf(raw); leaf != "" {
+			// Kept, and no restore publishes it (writeRegistrations).
+			if out.Unrestorable == "" {
+				out.Unrestorable = fmt.Sprintf("DynamoWorkerMetadata %s: %s is not a registration field the restore knows", o.GetName(), leaf)
+			}
+		} else if _, err := moveRegistration(raw, id, id); err != nil {
+			// What no restore could move: an addr that is not the
+			// pod's own, a Dynamo namespace that names its namespace.
+			return out, fmt.Errorf("DynamoWorkerMetadata %s: %w", o.GetName(), err)
 		}
 		out.Objects = append(out.Objects, workerRegistration{Suffix: strings.TrimPrefix(o.GetName(), pod.Name), Controller: controller, Spec: raw})
 	}
@@ -258,15 +269,11 @@ func registrationsIn(pod *corev1.Pod, items []unstructured.Unstructured) (rankRe
 }
 
 // recordRegistrations reads every Kubernetes-discovery rank's
-// registrations into data, a group record's capture outcome, and the
-// Services of their namespaces, once per namespace (kubeServicesKey).
-// The registrations must fit kubeRegistrationBudget; a namespace's
-// Services that do not fit what is left are not kept, and its restore
-// into another namespace is then refused (errServicesUnknown).
+// registrations into data, a group record's capture outcome. They must
+// fit kubeRegistrationBudget.
 func (a *Agent) recordRegistrations(ctx context.Context, ranks []*corev1.Pod) (map[string]string, error) {
 	data := map[string]string{}
 	total := 0
-	var namespaces []string
 	for i, r := range ranks {
 		if !kubeDiscoveryRank(r) {
 			continue
@@ -275,8 +282,8 @@ func (a *Agent) recordRegistrations(ctx context.Context, ranks []*corev1.Pod) (m
 		if err != nil {
 			return nil, err
 		}
-		if !slices.Contains(namespaces, r.Namespace) {
-			namespaces = append(namespaces, r.Namespace)
+		if regs.Unrestorable != "" && a.log != nil {
+			a.log.WithField("pod", r.Namespace+"/"+r.Name).WithField("reason", regs.Unrestorable).Warn("Kubernetes discovery: the registration has a field the restore does not know; its restore will start cold")
 		}
 		b, err := json.Marshal(regs)
 		if err != nil {
@@ -286,24 +293,6 @@ func (a *Agent) recordRegistrations(ctx context.Context, ranks []*corev1.Pod) (m
 			return nil, fmt.Errorf("the ranks' registrations take more than %d bytes", kubeRegistrationBudget)
 		}
 		data[fmt.Sprintf(kubeRegistrationKey, i)] = string(b)
-	}
-	for _, ns := range namespaces {
-		names, _, ok := a.namespaceServices(ctx, ns)
-		if !ok {
-			continue
-		}
-		b, err := json.Marshal(names)
-		if err != nil {
-			return nil, err
-		}
-		if total+len(b) > kubeRegistrationBudget {
-			if a.log != nil {
-				a.log.WithField("namespace", ns).WithField("services", len(names)).Warn("Kubernetes discovery: the namespace's Services do not fit the record; a restore into another namespace is refused (errServicesUnknown)")
-			}
-			continue
-		}
-		total += len(b)
-		data[fmt.Sprintf(kubeServicesKey, ns)] = string(b)
 	}
 	return data, nil
 }
@@ -325,11 +314,6 @@ type pendingRegistration struct {
 // before: a placeholder can look ready while its engine is not restored.
 func (a *Agent) writeRegistrations(ctx context.Context, record map[string]string, ranks []*corev1.Pod) ([]pendingRegistration, error) {
 	var later []pendingRegistration
-	type services struct {
-		names, headless []string
-		ok              bool
-	}
-	targets := map[string]services{} // one list per placeholder namespace
 	for i, p := range ranks {
 		v := record[fmt.Sprintf(kubeRegistrationKey, i)]
 		if w := record[fmt.Sprintf(kubeRegistrationAfterRestoreKey, i)]; w != "" {
@@ -351,37 +335,18 @@ func (a *Agent) writeRegistrations(ctx context.Context, record map[string]string
 		if err := json.Unmarshal([]byte(v), &regs); err != nil {
 			return nil, fmt.Errorf("rank %d: registrations: %w", i, err)
 		}
+		if regs.Unrestorable != "" {
+			return nil, fmt.Errorf("rank %d: %w: %s", i, errRegistrationSchemaUnknown, regs.Unrestorable)
+		}
+		if regs.Namespace == "" {
+			// The Dynamo namespace rule needs the captured namespace.
+			return nil, fmt.Errorf("rank %d: the capture kept no namespace of its pod", i)
+		}
 		ip := p.Status.PodIP
 		if net.ParseIP(ip).To4() == nil {
 			return nil, fmt.Errorf("placeholder %s has no IPv4 address (%q)", p.Name, ip)
 		}
 		old := regs.identity()
-		if v, ok := record[fmt.Sprintf(kubeServicesKey, regs.Namespace)]; ok && json.Unmarshal([]byte(v), &old.Services) == nil {
-			old.ServicesListed = true
-		}
-		if to := p.Namespace; !strings.EqualFold(to, old.Namespace) {
-			// A name whose last label is a Service of the placeholder's
-			// namespace resolves there through that Service
-			// (namespaceLocal): judged as the capture namespace's, and
-			// refused when they are not known. The placeholder's own
-			// <hostname>.<subdomain> needs its subdomain's headless
-			// Service there (TargetHeadless).
-			t, seen := targets[to]
-			if !seen {
-				t.names, t.headless, t.ok = a.namespaceServices(ctx, to)
-				targets[to] = t
-			}
-			old.Services = append(slices.Clip(old.Services), t.names...)
-			old.ServicesListed = old.ServicesListed && t.ok
-			old.TargetHeadless = t.headless
-			if !old.ServicesListed {
-				// Without both namespaces' Services no name can be told
-				// namespace-local or not: the whole restore fails closed
-				// (the pod cold starts), not each name.
-				return nil, fmt.Errorf("rank %d: %w: the Services of namespace %q (captured) or %q (listed now) are not known",
-					i, errServicesUnknown, old.Namespace, to)
-			}
-		}
 		var rank []pendingRegistration
 		for _, o := range regs.Objects {
 			spec, err := movePod(o.Spec, old, podIdentityOf(p))
@@ -581,36 +546,7 @@ func movePodAddresses(spec json.RawMessage, old, new []string) (map[string]any, 
 // result would still name a host that is not the placeholder's, or the
 // pod in a form it does not move (judgeHosts).
 func movePod(spec json.RawMessage, oldID, newID podIdentity) (map[string]any, error) {
-	// Numbers decoded exactly: instance IDs are integers of up to 53 bits.
-	d := json.NewDecoder(bytes.NewReader(spec))
-	d.UseNumber()
-	var v map[string]any
-	if err := d.Decode(&v); err != nil {
-		return nil, fmt.Errorf("registration spec: %w", err)
-	}
-	walkStrings(v, regField{}, func(s string, at regField) string {
-		role := at.role()
-		if role == roleName {
-			return s
-		}
-		hp := fieldHost(s, at, oldID)
-		if !hp.ok || hp.ambiguous || role == roleOther && !hp.url {
-			return s // no host to move; judgeHosts refuses what it must
-		}
-		to, ok := moveHost(s[hp.host.start:hp.host.end], hp.host, oldID, newID)
-		if !ok {
-			return s
-		}
-		return s[:hp.host.start] + to + s[hp.host.end:]
-	})
-	moved, err := json.Marshal(v)
-	if err != nil {
-		return nil, fmt.Errorf("registration spec: %w", err)
-	}
-	if other := judgeHosts(moved, newID, oldID); other != "" {
-		return nil, fmt.Errorf("the registration would name %s, not the placeholder's addresses %v or names", other, newID.IPs)
-	}
-	return v, nil
+	return moveRegistration(spec, oldID, newID)
 }
 
 // moveHost returns host, the text of h (a host hostPosition found), as
