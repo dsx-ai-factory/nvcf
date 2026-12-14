@@ -110,8 +110,20 @@ CKPT_STUB = "\n".join(l for l in CKPT_STUB.splitlines()
 # opening a device lazily would (R2, P2-1 of the #4188 review).
 _LOCK = "CUresult cuCheckpointProcessLock(int pid, void *a)\n{\n    (void)pid; (void)a;\n"
 assert CKPT_STUB.count(_LOCK) == 1
-CKPT_STUB = CKPT_STUB.replace(_LOCK, "int kill(int, int); int usleep(unsigned);\n" + _LOCK +
-                              "    if (getenv(\"LATE_SIG\")) { kill(pid, 10); usleep(300000); }\n")
+CKPT_STUB = CKPT_STUB.replace(_LOCK, r"""
+#include <poll.h>
+#include <signal.h>
+#include <stdlib.h>
+#include <unistd.h>
+""" + _LOCK + r"""
+    const char *ack = getenv("LATE_SIG");
+    if (ack) {
+        struct pollfd p = { .fd = atoi(ack), .events = POLLIN };
+        char byte;
+        if (kill(pid, SIGUSR1) || poll(&p, 1, 5000) != 1 || !(p.revents & POLLIN) ||
+            read(p.fd, &byte, 1) != 1 || byte != '1') return 1;
+    }
+""")
 
 FAKE = r"""
 #include <endian.h>
@@ -3605,12 +3617,15 @@ ROLLBACK = r"""
 
 /* SIGUSR1 (LATE_SIG's lock): open LATE_PATH, an RDMA file made after
  * "release" answered; "closelate" closes it. */
-static volatile int late_fd = -1;
+static volatile sig_atomic_t late_fd = -1;
+static int late_ack = -1;
+static const char *late_path;
 static void late(int s)
 {
     (void)s;
-    const char *p = getenv("LATE_PATH");
-    if (p) late_fd = open(p, O_RDONLY);
+    if (!late_path) return;
+    late_fd = open(late_path, O_RDONLY);
+    if (late_fd >= 0 && late_ack >= 0 && write(late_ack, "1", 1) != 1) _exit(1);
 }
 
 #define S(f) __typeof__(&f) p_##f = dlvsym(h, #f, "IBVERBS_1.1")
@@ -3663,6 +3678,8 @@ int main(int argc, char **argv)
         p_ibv_modify_qp(pair[i][0], &z, IBV_QP_STATE);
     }
     if (!clean) fail_destroy(1);  /* a's */
+    late_path = getenv("LATE_PATH");
+    if (getenv("LATE_ACK")) late_ack = atoi(getenv("LATE_ACK"));
     struct sigaction sa = { .sa_handler = late, .sa_flags = SA_RESTART };
     sigaction(SIGUSR1, &sa, NULL);
     printf("ready\n");
@@ -5311,11 +5328,14 @@ class Ibv(unittest.TestCase):
         # queue pairs and the rank runs again, as on main. It is not
         # condemned: the write goes through, and once the late file is
         # closed, a second capture and resume succeed.
+        ack, notify = os.pipe()
+        self.addCleanup(os.close, ack)
+        self.addCleanup(os.close, notify)
         env = dict(os.environ, LD_LIBRARY_PATH=self.tmp, NVSNAP_IBV_REAL_LIB=self.fake, NVSNAP_GPUSHARE_CTL_ON_CUDA_USE="1",
                    LD_PRELOAD=os.path.join(self.tmp, "rdma", "libnvsnap_gpushare.so"),
-                   LATE_PATH=os.path.join(self.tmp, "rdma", "ib", "uverbs9"))
+                   LATE_PATH=os.path.join(self.tmp, "rdma", "ib", "uverbs9"), LATE_ACK=str(notify))
         w = subprocess.Popen([os.path.join(self.tmp, "rollback"), "clean"], env=env, stdin=subprocess.PIPE,
-                             stdout=subprocess.PIPE, text=True)
+                             stdout=subprocess.PIPE, text=True, pass_fds=(notify,))
         self.addCleanup(w.stdout.close)
         self.addCleanup(w.stdin.close)
         self.addCleanup(w.wait)
@@ -5338,8 +5358,12 @@ class Ibv(unittest.TestCase):
             pass
         tenv = dict(os.environ, LD_LIBRARY_PATH=self.tmp)
         s = subprocess.run([self.tool, "--timeout-ms", "10000", "suspend", str(w.pid)], capture_output=True, text=True,
-                           timeout=120, env=dict(tenv, LATE_SIG="1"))
+                           timeout=120, env=dict(tenv, LATE_SIG=str(ack)), pass_fds=(ack,))
         out = s.stdout + s.stderr
+        if s.returncode == 0:
+            # An unexpected success leaves a holder tracing the worker.
+            # Detach before cleanup kills the worker and waits for it.
+            subprocess.run([self.tool, "resume", str(w.pid)], capture_output=True, timeout=120, env=tenv)
         self.assertNotEqual(s.returncode, 0, out)
         self.assertIn("err rdma-left: 1 RDMA device file(s) open", out)
         self.assertNotIn("cannot run again", out)
