@@ -104,6 +104,14 @@ int cuDeviceGetPCIBusId(char *b, int len, int d)
 """
 CKPT_STUB = "\n".join(l for l in CKPT_STUB.splitlines()
                       if not l.startswith(("CUresult cuInit", "CUresult cuGetErrorName")))
+# LATE_SIG (the tool's env): the driver lock, which the tool takes after
+# "release" answered and before it freezes the process, has the worker open
+# a late RDMA file first (SIGUSR1; ROLLBACK's LATE_PATH), as a library
+# opening a device lazily would (R2, P2-1 of the #4188 review).
+_LOCK = "CUresult cuCheckpointProcessLock(int pid, void *a)\n{\n    (void)pid; (void)a;\n"
+assert CKPT_STUB.count(_LOCK) == 1
+CKPT_STUB = CKPT_STUB.replace(_LOCK, "int kill(int, int); int usleep(unsigned);\n" + _LOCK +
+                              "    if (getenv(\"LATE_SIG\")) { kill(pid, 10); usleep(300000); }\n")
 
 FAKE = r"""
 #include <endian.h>
@@ -3591,6 +3599,19 @@ ROLLBACK = r"""
 #include <string.h>
 #include <sys/prctl.h>
 #include <unistd.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <stdlib.h>
+
+/* SIGUSR1 (LATE_SIG's lock): open LATE_PATH, an RDMA file made after
+ * "release" answered; "closelate" closes it. */
+static volatile int late_fd = -1;
+static void late(int s)
+{
+    (void)s;
+    const char *p = getenv("LATE_PATH");
+    if (p) late_fd = open(p, O_RDONLY);
+}
 
 #define S(f) __typeof__(&f) p_##f = dlvsym(h, #f, "IBVERBS_1.1")
 
@@ -3642,12 +3663,21 @@ int main(int argc, char **argv)
         p_ibv_modify_qp(pair[i][0], &z, IBV_QP_STATE);
     }
     if (!clean) fail_destroy(1);  /* a's */
+    struct sigaction sa = { .sa_handler = late, .sa_flags = SA_RESTART };
+    sigaction(SIGUSR1, &sa, NULL);
     printf("ready\n");
     fflush(stdout);
     char line[16];
     int rounds = 0;
     /* Each line: NCCL writes from a to b with the numbers and keys it had. */
     while (fgets(line, sizeof(line), stdin)) {
+        if (!strcmp(line, "closelate\n")) {
+            if (late_fd >= 0) close(late_fd);
+            late_fd = -1;
+            printf("closed\n");
+            fflush(stdout);
+            continue;
+        }
         if (!strcmp(line, "arm\n")) {  /* the next release fails again */
             fail_destroy(1);
             printf("armed\n");
@@ -3734,6 +3764,15 @@ class Ibv(unittest.TestCase):
         subprocess.run(["gcc", "-O2", "-Wall", "-Wextra", "-Werror", "-fpatchable-function-entry=4", "-fPIC", "-shared",
                         "-I", SRC, "-I", CUDA_INC, "-o", os.path.join(t, "libnvsnap_gpushare.so"),
                         os.path.join(SRC, "gpushare.c"), "-ldl", "-lpthread"], check=True)
+        # The same library with this test's RDMA directory (R2's fence
+        # sees a file opened there as a device file).
+        os.makedirs(os.path.join(t, "rdma", "ib"))
+        with open(os.path.join(t, "rdma", "ib", "uverbs9"), "wb") as f:
+            f.write(b"\0" * 4096)
+        subprocess.run(["gcc", "-O2", "-Wall", "-Wextra", "-Werror", "-fpatchable-function-entry=4", "-fPIC", "-shared",
+                        "-I", SRC, "-I", CUDA_INC, '-DGPUSHARE_RDMA_DIR="%s/"' % os.path.join(t, "rdma", "ib"),
+                        "-o", os.path.join(t, "rdma", "libnvsnap_gpushare.so"), os.path.join(SRC, "gpushare.c"),
+                        "-ldl", "-lpthread"], check=True)
         cls.tool = os.path.join(t, "nvsnap-gpu-suspend")
         subprocess.run(["gcc", "-O2", "-Wall", "-Wextra", "-Werror", "-I", SRC, "-I", CUDA_INC, "-o", cls.tool,
                         os.environ.get("TOOL_SRC", os.path.join(SRC, "nvsnap-gpu-suspend.c")), "-ldl", "-lpthread"],
@@ -5263,6 +5302,57 @@ class Ibv(unittest.TestCase):
         self.assertIn("remap failed; pids left SIGSTOPped", res)
         self.assertRegex(res, r"err the verbs exchange has no queue pair row for the peer of queue pair \d+ "
                               r"\(peer qpn %s\)" % first_q.split()[0].split(":")[2])
+
+    def test_rdma_left_at_void_rolls_an_nccl_rank_back_and_it_runs_again(self):
+        # P2-1 of the #4188 review: an NCCL rank (verbs fenced at quiesce,
+        # released) opens an RDMA file after "release" answered and before
+        # the freeze. "void"'s fence fails the capture (rdma-left), and the
+        # tool rolls back: "release" succeeded, so "load" re-creates NCCL's
+        # queue pairs and the rank runs again, as on main. It is not
+        # condemned: the write goes through, and once the late file is
+        # closed, a second capture and resume succeed.
+        env = dict(os.environ, LD_LIBRARY_PATH=self.tmp, NVSNAP_IBV_REAL_LIB=self.fake, NVSNAP_GPUSHARE_CTL_ON_CUDA_USE="1",
+                   LD_PRELOAD=os.path.join(self.tmp, "rdma", "libnvsnap_gpushare.so"),
+                   LATE_PATH=os.path.join(self.tmp, "rdma", "ib", "uverbs9"))
+        w = subprocess.Popen([os.path.join(self.tmp, "rollback"), "clean"], env=env, stdin=subprocess.PIPE,
+                             stdout=subprocess.PIPE, text=True)
+        self.addCleanup(w.stdout.close)
+        self.addCleanup(w.stdin.close)
+        self.addCleanup(w.wait)
+        self.addCleanup(w.kill)
+        sel = selectors.DefaultSelector()
+        sel.register(w.stdout, selectors.EVENT_READ)
+        self.addCleanup(sel.close)
+
+        def say(line):
+            w.stdin.write(line + "\n")
+            w.stdin.flush()
+            return w.stdout.readline().strip() if sel.select(30) else "<nothing in 30 s>"
+
+        self.assertEqual(w.stdout.readline().strip() if sel.select(30) else "", "ready")
+        try:
+            with open("/proc/sys/kernel/yama/ptrace_scope") as f:
+                if int(f.read()) > 1:
+                    self.skipTest("Yama ptrace_scope above 1: the tool cannot freeze the worker")
+        except FileNotFoundError:
+            pass
+        tenv = dict(os.environ, LD_LIBRARY_PATH=self.tmp)
+        s = subprocess.run([self.tool, "--timeout-ms", "10000", "suspend", str(w.pid)], capture_output=True, text=True,
+                           timeout=120, env=dict(tenv, LATE_SIG="1"))
+        out = s.stdout + s.stderr
+        self.assertNotEqual(s.returncode, 0, out)
+        self.assertIn("err rdma-left: 1 RDMA device file(s) open", out)
+        self.assertNotIn("cannot run again", out)
+        self.assertIn('"outcome":"failed","source":"resumed","class":"release"', out)
+        self.assertEqual(say("go"), "written=1 data=ok", out)
+        self.assertEqual(say("closelate"), "closed")
+        s = subprocess.run([self.tool, "--timeout-ms", "10000", "suspend", str(w.pid)], capture_output=True, text=True,
+                           timeout=120, env=tenv)
+        out = s.stdout + s.stderr
+        self.assertEqual(s.returncode, 0, out)
+        r = subprocess.run([self.tool, "resume", str(w.pid)], capture_output=True, text=True, timeout=120, env=tenv)
+        self.assertEqual(r.returncode, 0, out + r.stdout + r.stderr)
+        self.assertEqual(say("go"), "written=1 data=ok", r.stdout + r.stderr)
 
     def test_device_that_will_not_close_after_release_dooms_the_process(self):
         # Before, the release failed with the objects destroyed and the
