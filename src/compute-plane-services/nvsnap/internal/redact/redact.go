@@ -76,9 +76,10 @@ var (
 	// qheaderRE is a header named by a quoted key (JSON, a dict): its
 	// quoted value whole, or the rest of the line.
 	qheaderRE = regexp.MustCompile(`(?i)(["']` + headerNames + `["']\s*[:=]\s*)("(?:[^"\\]|\\.)*"?|` + singleQuoted + `|[^\r\n]*)`)
-	// Match the header from its first label. A leading dash marks a
-	// flag, whose quoted value can continue across a newline.
-	headerRE = regexp.MustCompile(`(?im)(^|[^\w-])((?:\w+-)*` + headerNames + `\s*[:=]\s*)[^\r\n]*`)
+	// Match the header from its first label. A flag assignment
+	// with "=" can have a quoted value spanning multiple lines. A
+	// colon still introduces a header, even after a leading dash.
+	headerRE = regexp.MustCompile(`(?im)(^|[^\w-])((?:(?:\w+-)*` + headerNames + `\s*[:=]|--?` + headerNames + `\s*:)\s*)[^\r\n]*`)
 	bearerRE = regexp.MustCompile(`\b((?i:bearer)|Basic)\s+[A-Za-z0-9._~+/=-]+`)
 	userRE   = regexp.MustCompile(`(?i)\b([a-z][a-z0-9+.-]*://)[^\s/?#]+@`)
 	queryRE  = regexp.MustCompile(`(?i)(\b[a-z][a-z0-9+.-]*://[^\s?#"'<>]*)[?#][^\s"'<>]*`)
@@ -86,10 +87,10 @@ var (
 	// secretFlagRE is a whole token that is a flag naming a secret, with
 	// its value in the next token (flagValues).
 	secretFlagRE = regexp.MustCompile(`(?i)^--?[\w.-]*` + secretWords + `$`)
-	// secretFlagEqRE is a flag naming a secret with its value after "="
+	// secretFlagEqRE is a flag naming a secret with its value after "=" or ":"
 	// (--password=v), maybe in quotes or a list: the value runs to the
 	// next whitespace, whatever it holds (a,b; a;b; a&b).
-	secretFlagEqRE = regexp.MustCompile(`(?i)^["'\[(]*--?[\w.-]*` + secretWords + `=`)
+	secretFlagEqRE = regexp.MustCompile(`(?i)^["'\[(]*--?[\w.-]*` + secretWords + `[:=]`)
 	// quotedValueRE is a flag's quoted value, from its opening quote.
 	quotedValueRE = regexp.MustCompile(`^(?:"(?:[^"\\]|\\.)*"?|` + singleQuoted + `)`)
 	// blockRE is a YAML block scalar's header under a key that names a
@@ -98,9 +99,11 @@ var (
 	// Commas, spaces and semicolons are part of a plain YAML scalar.
 	// Keep quoted and block values for their respective rules.
 	plainRE = regexp.MustCompile(yamlSecretKey + `[^\s"'|>!&][^\r\n]*`)
-	// A plain value inside a flow mapping ends at the comma or brace.
-	flowPlainRE = regexp.MustCompile(`(?i)([{,][ \t]*["']?[\w.-]*` + secretWords + `["']?[ \t]*:[ \t]+` + yamlProps + `)[^\s"'|>!&\[{}][^,}\r\n]*`)
-	tokenRE     = regexp.MustCompile(`\b(?:hf_[A-Za-z0-9]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_\w{20,}|glpat-[\w-]{20,}|nvapi-[\w-]{20,}|sk-[\w-]{20,}|xox[abprs]-[\w-]{10,}|AKIA[0-9A-Z]{16}|eyJ[\w-]{8,}\.[\w-]{8,}\.[\w-]{8,})`)
+	// A flow mapping's plain value ends at a comma or brace. Also
+	// mask a whole single-line list or map under the secret key.
+	flowValueRE = regexp.MustCompile(`(?i)([{,][ \t]*["']?[\w.-]*` + secretWords + `["']?[ \t]*:[ \t]*` + yamlProps +
+		`)(?:\[[^\[\]\r\n]*\]|\{[^{}\r\n]*\}|[^\s"'|>!&\[{}][^,}\r\n]*)`)
+	tokenRE = regexp.MustCompile(`\b(?:hf_[A-Za-z0-9]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_\w{20,}|glpat-[\w-]{20,}|nvapi-[\w-]{20,}|sk-[\w-]{20,}|xox[abprs]-[\w-]{10,}|AKIA[0-9A-Z]{16}|eyJ[\w-]{8,}\.[\w-]{8,}\.[\w-]{8,})`)
 )
 
 // String is s with what looks like a credential replaced by Mark.
@@ -111,7 +114,7 @@ func String(s string) string {
 	s = pemRE.ReplaceAllString(s, Mark)
 	s = blockScalars(s)
 	s = plainRE.ReplaceAllString(s, "${1}${2}"+Mark)
-	s = flowPlainRE.ReplaceAllString(s, "${1}"+Mark)
+	s = flowValueRE.ReplaceAllString(s, `${1}"`+Mark+`"`)
 	s = qheaderRE.ReplaceAllStringFunc(s, quoted(qheaderRE))
 	s = headerRE.ReplaceAllString(s, "${1}${2}"+Mark)
 	s = bearerRE.ReplaceAllString(s, "${1} "+Mark)
@@ -174,7 +177,7 @@ func flagValues(s string) string {
 			continue
 		}
 		flow := depth > 0
-		if isSpace(s[i]) || s[i] == ',' && (!pending || wrapped || flow) || !pending && (s[i] == '=' || s[i] == ':') {
+		if isSpace(s[i]) || s[i] == ',' && (!pending || wrapped || flow) || s[i] == '=' || s[i] == ':' {
 			b.WriteByte(s[i])
 			i++
 			continue
@@ -185,13 +188,22 @@ func flagValues(s string) string {
 			pending = false
 			b.WriteString(eq)
 			if k := strings.LastIndexAny(eq, `"'`); k >= 0 {
-				q := quotedValueRE.FindString(s[i+k:])
+				_, n := maskedArgument(s[i+k:], flow, false)
 				b.WriteString(Mark)
 				b.WriteByte(eq[k])
-				i += k + len(q)
+				i += k + n
 				continue
 			}
 			i += len(eq)
+			if i < len(s) && isSpace(s[i]) && !flow {
+				// An empty assignment may have a separated value or be
+				// followed by another flag. Mask either form.
+				pending, wrapped = true, false
+				if strings.HasPrefix(strings.TrimLeft(s[i:], " \t\r\n\f"), "-") {
+					b.WriteString(Mark)
+				}
+				continue
+			}
 			value, n := maskedArgument(s[i:], flow, eq[0] != '-')
 			b.WriteString(value)
 			i += n
@@ -227,7 +239,7 @@ func flagValues(s string) string {
 // A plain YAML sequence value can contain spaces. A shell argument can
 // contain commas and adjacent quoted and unquoted fragments. Keep a
 // quote around the marker if the argument started with one.
-func maskedArgument(s string, flow, wrapped bool) (string, int) {
+func maskedArgument(s string, flow, wrapped bool) (value string, consumed int) {
 	i := 0
 	for i < len(s) {
 		c := s[i]
