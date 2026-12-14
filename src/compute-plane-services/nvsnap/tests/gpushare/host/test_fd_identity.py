@@ -1043,6 +1043,10 @@ int main(int argc, char **argv)
     if (!strcmp(c, "nodup")) {
         /* No keeper here, and the dup that stands in for its reference
          * fails (no fd number left): the app's copy cannot be told. */
+        /* Wait until the control thread has finished opening its startup
+         * files before reserving exactly one free fd for the export. */
+        probe_void(rep, sizeof(rep));
+        if (strcmp(rep, "ok_not_released")) return 3;
         struct rlimit old, none = { 0, 0 }, few;
         getrlimit(RLIMIT_NPROC, &old);
         none.rlim_max = old.rlim_max;
@@ -2699,7 +2703,7 @@ class FdIdentity(unittest.TestCase):
         self.assertIn('"source":"unknown","class":"rollback"', out)
         cmds = self.cmds(log)
         after = cmds[[i for i, c in enumerate(cmds) if c.startswith("release")][0]:]
-        self.assertIn("void 0 frozen=0", after, cmds)
+        self.assertIn("void 0 rollback frozen=0", after, cmds)
         self.assertFalse([c for c in after if c.split(" ")[0] in ("load", "remap", "resume")], cmds)
         # Released nothing (its release failed, as the shim says, and its
         # "release" answered an error: CodeRabbit #4189, N15): the void
@@ -2713,9 +2717,10 @@ class FdIdentity(unittest.TestCase):
         self.assertIn("rolled back, the workload runs as before", out)
         self.assertNotIn("suspend failed and so did the rollback", out)
         cmds = self.cmds(log)
-        voids = [i for i, c in enumerate(cmds) if c == "void 0 frozen=0"]
+        self.assertIn("void 0 frozen=0", cmds[:cmds.index("release")], cmds)
+        voids = [i for i, c in enumerate(cmds) if c == "void 0 rollback frozen=0"]
         undo = [i for i, c in enumerate(cmds) if c.split(" ")[0] in ("load", "remap", "resume")]
-        self.assertTrue(len(voids) >= 2 and undo and voids[-1] < undo[0], cmds)
+        self.assertTrue(voids and undo and cmds.index("release") < voids[-1] < undo[0], cmds)
 
 
 if __name__ == "__main__":
