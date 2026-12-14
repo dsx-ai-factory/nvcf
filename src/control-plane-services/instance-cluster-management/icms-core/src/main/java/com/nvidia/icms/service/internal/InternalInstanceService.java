@@ -746,7 +746,7 @@ public class InternalInstanceService {
                     .withCustomer(instanceRequestEntity.getCustomer())
                     .withInstanceCount(instanceRequestEntity.getInstanceCount())
                     .withResourceProvider(instanceRequestEntity.getResourceProvider())
-                    .withRequestState(instanceRequestEntity.getState().toString())
+                    .withRequestState(String.valueOf(instanceRequestEntity.getState()))
                     .withMessageBatchId(updateRequest.getMessageBatchId())
                     .withSqsMessageAcknowledgeInstanceCount(updateRequest.getInstanceCount())
                     .withClusterId(getClusterIdFromRequest(updateRequest))
