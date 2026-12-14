@@ -15,6 +15,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/sirupsen/logrus"
@@ -27,6 +28,7 @@ import (
 	"k8s.io/client-go/kubernetes"
 	k8sfake "k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
+	k8sevents "k8s.io/client-go/tools/record"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 )
@@ -169,18 +171,32 @@ func TestPass17_RestoreEndSparesARankReplacedDuringIt(t *testing.T) {
 		{"address collision", &addressCollision{Pods: []string{"fn/kimi-1"}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			c, kc, leader, dyn := kubeGroupRestoreFixture(t)
-			uidDeleteKube(kc)
-			saved := restoreInstance
-			t.Cleanup(func() { restoreInstance = saved })
-			restoreInstance = func(*Agent, context.Context, GroupRestoreRequest, *logrus.Entry) (*GroupRestoreResult, error) {
-				replaceInTracker(t, kc, dyn, false, "kimi-1")
-				return nil, tc.err
-			}
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			defer cancel()
-			c.restoreGroup(ctx, leader, "k1", 2)
-			assertReplacementsSurvive(t, kc, dyn, false, "kimi-1")
+			synctest.Test(t, func(t *testing.T) {
+				c, kc, leader, dyn := kubeGroupRestoreFixture(t)
+				c.a.events = k8sevents.NewFakeRecorder(16)
+				uidDeleteKube(kc)
+				calls := 0
+				saved := restoreInstance
+				t.Cleanup(func() { restoreInstance = saved })
+				restoreInstance = func(*Agent, context.Context, GroupRestoreRequest, *logrus.Entry) (*GroupRestoreResult, error) {
+					// A collision on the follower immediately starts a fresh
+					// attempt. Only the original attempt races the rollout.
+					calls++
+					if calls > 1 {
+						return &GroupRestoreResult{}, nil
+					}
+					replaceInTracker(t, kc, dyn, false, "kimi-1")
+					return nil, tc.err
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				defer cancel()
+				c.restoreGroup(ctx, leader, "k1", 2)
+				synctest.Wait()
+				assertReplacementsSurvive(t, kc, dyn, false, "kimi-1")
+				if tc.name == "address collision" && calls != 2 {
+					t.Errorf("got %d attempts, want the original and its retry", calls)
+				}
+			})
 		})
 	}
 }

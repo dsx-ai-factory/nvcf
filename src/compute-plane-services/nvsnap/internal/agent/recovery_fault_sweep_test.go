@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -116,6 +117,11 @@ func TestRecoveryFaultSweep(t *testing.T) {
 // events: each event's calls are bounded (the retry budgets), the same
 // on every event, and the committed rank is never deleted.
 func TestRecoveryFaultSweep_APersistentFailureStaysBounded(t *testing.T) {
+	// Wall time spent off CPU used to shorten just one retry window.
+	synctest.Test(t, persistentClaimSweepFailure)
+}
+
+func persistentClaimSweepFailure(t *testing.T) {
 	for _, committed := range []bool{true, false} {
 		shortPublishRetries(t)
 		setDeleteRetry(t, time.Millisecond, time.Millisecond, 20*time.Millisecond)
