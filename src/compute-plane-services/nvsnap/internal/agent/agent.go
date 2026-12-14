@@ -1261,7 +1261,7 @@ func (a *Agent) listCheckpointFilesHandler(w http.ResponseWriter, r *http.Reques
 		if err != nil || !serves(path.Join(relDir, entry.Name()), entry.IsDir()) {
 			continue
 		}
-		if id, ok := idOf(filepath.Join(targetDir, entry.Name())); (ok && private[id]) || legacyPrivateNames[entry.Name()] {
+		if id, ok := idOf(filepath.Join(targetDir, entry.Name())); (ok && private[id]) || a.config.legacyPrivateAt(filepath.Join(targetDir, entry.Name())) {
 			continue
 		}
 		files = append(files, fileEntry{
@@ -1331,7 +1331,7 @@ func (a *Agent) checkpointManifestHandler(w http.ResponseWriter, r *http.Request
 		if err != nil {
 			return err
 		}
-		if err := privateWalkDir(private, path, info); err != nil {
+		if err := a.config.privateWalkDir(private, path, info); err != nil {
 			return err
 		}
 		if info.IsDir() || !info.Mode().IsRegular() {

@@ -17,10 +17,14 @@ import (
 const legacyCanary = "LEGACY-PRIVATE-CANARY-9d3a"
 
 // An earlier agent's private output that startup could not remove (here a
-// .restore-work it may not unlink, as on a read-only mount) is logged, and
-// no peer route lists or serves it, nor any other legacy private
-// directory left under a checkpoint or a capture, whatever the tool log
-// and rails jobs settings. What is not private is still served.
+// .restore-work it may not unlink, as on a read-only mount) is logged,
+// and no peer route lists or serves a legacy private directory where an
+// agent made one: <root>/<name> (all four names, reached as a checkpoint
+// ID) and a checkpoint's top level (.failed-logs, .diagnostics,
+// .restore-work), as written or through a symlink either way. The same
+// names inside a tenant's tree (a capture, a checkpoint's rootfs-diff,
+// below a checkpoint's top level) are the tenant's data: listed and
+// served.
 func TestPeerHandlers_RefuseLegacyPrivateDirsLeftBehind(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("root removes from a 0500 directory")
@@ -38,15 +42,32 @@ func TestPeerHandlers_RefuseLegacyPrivateDirsLeftBehind(t *testing.T) {
 	write(filepath.Join(ck, legacyRestoreWorkDir, "4242", "restore.log"), legacyCanary)
 	write(filepath.Join(ck, "ck1", "pages-1.img"), "image")
 	write(filepath.Join(cache, "h1", "pages-1.img"), "image")
+	// Agent-made places: refused.
 	for name := range legacyPrivateNames {
-		write(filepath.Join(ck, "ck1", name, "r", "dump.log"), legacyCanary)
-		write(filepath.Join(cache, "h1", name, "r", "dump.log"), legacyCanary)
+		if name != legacyRestoreWorkDir {
+			write(filepath.Join(ck, name, "r", "dump.log"), legacyCanary)
+		}
 	}
-	// A name that reads plain but resolves into a legacy dir, and a legacy
-	// name that resolves to plain data: each is refused.
+	for name := range legacyCheckpointNames {
+		write(filepath.Join(ck, "ck1", name, "r", "dump.log"), legacyCanary)
+	}
 	linkTo(t, legacyDiagnosticsDir, filepath.Join(ck, "ck1", "alias"))
-	write(filepath.Join(ck, "ck2", "r", "plain.log"), "plain")
+	write(filepath.Join(ck, "ck2", "r", "dump.log"), "plain")
 	linkTo(t, filepath.Join("..", "ck2"), filepath.Join(ck, "ck3", legacyFailedLogsDir))
+	// The tenant's own files under the same names: served.
+	tenant := map[string]map[string]string{} // handler kind -> rel -> body
+	tenant["ck1"] = map[string]string{filepath.Join(legacyRailsJobsDir, "job.bin"): "tenant-rails"}
+	tenant["h1"] = map[string]string{}
+	for name := range legacyPrivateNames {
+		tenant["ck1"][filepath.Join("rootfs-diff", "home", name, "state")] = "tenant-ck-" + name
+		tenant["h1"][filepath.Join("tree", "app", name, "model.bin")] = "tenant-cap-" + name
+	}
+	for rel, body := range tenant["ck1"] {
+		write(filepath.Join(ck, "ck1", rel), body)
+	}
+	for rel, body := range tenant["h1"] {
+		write(filepath.Join(cache, "h1", rel), body)
+	}
 	locked := filepath.Join(ck, legacyRestoreWorkDir, "4242")
 	if err := os.Chmod(locked, 0o500); err != nil {
 		t.Fatal(err)
@@ -75,45 +96,76 @@ func TestPeerHandlers_RefuseLegacyPrivateDirsLeftBehind(t *testing.T) {
 		path string
 	}
 	reqs := []req{
-		{"the leftover as a checkpoint: manifest", a.checkpointManifestHandler, ckv(legacyRestoreWorkDir), ""},
-		{"the leftover as a checkpoint: listing", a.listCheckpointFilesHandler, ckv(legacyRestoreWorkDir), ""},
 		{"the leftover as a checkpoint: listing of its run", a.listCheckpointFilesHandler, ckv(legacyRestoreWorkDir), "4242"},
 		{"the leftover as a checkpoint: file", a.readCheckpointFileHandler, ckv(legacyRestoreWorkDir), "4242/restore.log"},
-		{"a checkpoint's manifest", a.checkpointManifestHandler, ckv("ck1"), ""},
-		{"a checkpoint's listing", a.listCheckpointFilesHandler, ckv("ck1"), ""},
-		{"the capture's manifest", a.captureManifestHandler, hv, ""},
 		{"a plain name resolving into a legacy dir: listing", a.listCheckpointFilesHandler, ckv("ck1"), "alias/r"},
 		{"a plain name resolving into a legacy dir: file", a.readCheckpointFileHandler, ckv("ck1"), "alias/r/dump.log"},
 		{"a legacy name resolving to plain data: listing", a.listCheckpointFilesHandler, ckv("ck3"), legacyFailedLogsDir + "/r"},
 	}
 	for name := range legacyPrivateNames {
 		reqs = append(reqs,
+			req{"root " + name + " as a checkpoint: manifest", a.checkpointManifestHandler, ckv(name), "-"},
+			req{"root " + name + " as a checkpoint: listing", a.listCheckpointFilesHandler, ckv(name), "-"})
+		if name != legacyRestoreWorkDir {
+			reqs = append(reqs, req{"root " + name + " as a checkpoint: file", a.readCheckpointFileHandler, ckv(name), "r/dump.log"})
+		}
+	}
+	for name := range legacyCheckpointNames {
+		reqs = append(reqs,
 			req{"a checkpoint's " + name + " listing", a.listCheckpointFilesHandler, ckv("ck1"), name + "/r"},
-			req{"a checkpoint's " + name + " file", a.readCheckpointFileHandler, ckv("ck1"), name + "/r/dump.log"},
-			req{"the capture's " + name + " file", a.captureFileHandler, hv, name + "/r/dump.log"})
+			req{"a checkpoint's " + name + " file", a.readCheckpointFileHandler, ckv("ck1"), name + "/r/dump.log"})
 	}
 	for _, q := range reqs {
-		code, body := peerAt(q.h, q.vars, q.path)
+		path := q.path
+		if path == "-" {
+			path = ""
+		}
+		code, body := peerAt(q.h, q.vars, path)
 		if strings.Contains(body, legacyCanary) || strings.Contains(body, "dump.log") || strings.Contains(body, "restore.log") ||
-			strings.Contains(body, "plain.log") {
+			strings.Contains(body, "plain") {
 			t.Errorf("%s: %d serves legacy private output: %s", q.name, code, body)
 		}
-		for name := range legacyPrivateNames {
-			if strings.Contains(body, `"`+name+`"`) || strings.Contains(body, name+"/") {
-				t.Errorf("%s: %d names %s: %s", q.name, code, name, body)
+		if code == http.StatusOK {
+			t.Errorf("%s: 200 for legacy private output: %s", q.name, body)
+		}
+	}
+	// Whole-tree views leave every agent-made place out, and keep the
+	// tenant's files under the same names.
+	for _, q := range []req{
+		{"a checkpoint's manifest", a.checkpointManifestHandler, ckv("ck1"), ""},
+		{"a checkpoint's listing", a.listCheckpointFilesHandler, ckv("ck1"), ""},
+	} {
+		code, body := peerAt(q.h, q.vars, q.path)
+		if code != http.StatusOK || strings.Contains(body, "dump.log") {
+			t.Errorf("%s: %d lists legacy private output: %s", q.name, code, body)
+		}
+		for name := range legacyCheckpointNames {
+			if strings.Contains(body, `"`+name+`"`) || strings.Contains(body, name+"/r") {
+				t.Errorf("%s names %s: %s", q.name, name, body)
 			}
 		}
-		if code == http.StatusOK && q.path != "" {
-			t.Errorf("%s: 200 for legacy private output", q.name)
+	}
+	for kind, files := range tenant {
+		manifest, file := a.checkpointManifestHandler, a.readCheckpointFileHandler
+		vars := ckv("ck1")
+		if kind == "h1" {
+			manifest, file, vars = a.captureManifestHandler, a.captureFileHandler, hv
 		}
+		_, mbody := peerAt(manifest, vars, "")
+		for rel, body := range files {
+			if !strings.Contains(mbody, filepath.ToSlash(rel)) {
+				t.Errorf("%s manifest leaves out the tenant's %s: %s", kind, rel, mbody)
+			}
+			if code, got := peerAt(file, vars, filepath.ToSlash(rel)); code != http.StatusOK || got != body {
+				t.Errorf("%s file %s: %d %q, want the tenant's %q", kind, rel, code, got, body)
+			}
+		}
+	}
+	if code, body := peerAt(a.listCheckpointFilesHandler, ckv("ck1"), "rootfs-diff/home"); code != http.StatusOK ||
+		!strings.Contains(body, `"`+legacyDiagnosticsDir+`"`) {
+		t.Errorf("a checkpoint's rootfs-diff listing leaves out the tenant's %s: %d %s", legacyDiagnosticsDir, code, body)
 	}
 	if code, body := peerAt(a.readCheckpointFileHandler, ckv("ck1"), "pages-1.img"); code != http.StatusOK || body != "image" {
 		t.Errorf("a checkpoint's own file: %d %q", code, body)
-	}
-	if code, body := peerAt(a.captureFileHandler, hv, "pages-1.img"); code != http.StatusOK || body != "image" {
-		t.Errorf("a capture's own file: %d %q", code, body)
-	}
-	if code, body := peerAt(a.checkpointManifestHandler, ckv("ck1"), ""); code != http.StatusOK || !strings.Contains(body, "pages-1.img") {
-		t.Errorf("a checkpoint's manifest without its own file: %d %s", code, body)
 	}
 }

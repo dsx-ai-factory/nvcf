@@ -143,21 +143,43 @@ func (c Config) privateIDs() map[fileID]bool {
 }
 
 // legacyPrivateNames are the directories earlier agents kept private
-// output in under a served tree (failed captures' logs, restored pods'
-// stacks, CRIU restore work, rails jobs). Startup moves or removes them
-// (moveLegacyToolOutput, the rails jobs cleanup), but one can remain (a
-// read-only mount, a failed remove): the serve points refuse them by
-// name, wherever they are.
+// output in under the served checkpoint directory (failed captures'
+// logs, restored pods' stacks, CRIU restore work, rails jobs). Startup
+// moves or removes them (moveLegacyToolOutput, the rails jobs cleanup),
+// but one can remain (a read-only mount, a failed remove): the serve
+// points refuse them, only where an agent made them (legacyPrivateAt),
+// never inside a tenant's tree (a capture, a checkpoint's rootfs-diff).
 var legacyPrivateNames = map[string]bool{
 	legacyFailedLogsDir: true, legacyDiagnosticsDir: true, legacyRestoreWorkDir: true, legacyRailsJobsDir: true,
 }
 
-// hasLegacyPrivateName reports whether an element of p is a legacy
-// private directory's name (legacyPrivateNames).
-func hasLegacyPrivateName(p string) bool {
-	for _, el := range strings.Split(filepath.ToSlash(p), "/") {
-		if legacyPrivateNames[el] {
-			return true
+// legacyCheckpointNames are those of legacyPrivateNames also refused at a
+// checkpoint's top level (<root>/<id>/<name>), which only the agent
+// writes.
+var legacyCheckpointNames = map[string]bool{
+	legacyFailedLogsDir: true, legacyDiagnosticsDir: true, legacyRestoreWorkDir: true,
+}
+
+// legacyPrivateAt reports whether p is at or under a legacy private
+// directory's place: <root>/<name> (where earlier agents made all four)
+// or <root>/<id>/<name> (legacyCheckpointNames), root the checkpoint
+// directory or an earlier one, compared as written and as resolved.
+// Nothing deeper matches: below a checkpoint's top level the names are
+// the tenant's.
+func (c Config) legacyPrivateAt(p string) bool {
+	for _, root := range append([]string{c.CheckpointDir}, c.PreviousCheckpointDirs...) {
+		if root == "" {
+			continue
+		}
+		for _, r := range []string{filepath.Clean(root), resolvePath(root)} {
+			rel, err := filepath.Rel(r, p)
+			if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, "../") {
+				continue
+			}
+			els := strings.Split(filepath.ToSlash(rel), "/")
+			if legacyPrivateNames[els[0]] || (len(els) > 1 && legacyCheckpointNames[els[1]]) {
+				return true
+			}
 		}
 	}
 	return false
@@ -166,11 +188,11 @@ func hasLegacyPrivateName(p string) bool {
 // inPrivateDir reports whether p, or a directory holding it as the kernel
 // resolves it, is a private directory (by device and inode, so a symlink
 // or bind mount that aliases one is caught), or a legacy private
-// directory (by name, as written or resolved): the serve point's check
+// directory's place (legacyPrivateAt, as written or resolved): the serve point's check
 // that nothing it hands a peer is the agent's private output. A path that
 // cannot be resolved is treated as private.
 func (c Config) inPrivateDir(p string) bool {
-	if hasLegacyPrivateName(p) {
+	if c.legacyPrivateAt(p) {
 		return true
 	}
 	ids := c.privateIDs()
@@ -178,7 +200,7 @@ func (c Config) inPrivateDir(p string) bool {
 	if err != nil {
 		return !errors.Is(err, fs.ErrNotExist)
 	}
-	if hasLegacyPrivateName(r) {
+	if c.legacyPrivateAt(r) {
 		return true
 	}
 	if len(ids) == 0 {
@@ -195,13 +217,13 @@ func (c Config) inPrivateDir(p string) bool {
 }
 
 // privateWalkDir is a filepath.Walk step for a served tree: a directory
-// that is a private one (ids, by device and inode) or a legacy private
-// one (by name) is skipped whole.
-func privateWalkDir(ids map[fileID]bool, path string, info fs.FileInfo) error {
+// that is a private one (ids, by device and inode) or at a legacy private
+// directory's place (legacyPrivateAt) is skipped whole.
+func (c Config) privateWalkDir(ids map[fileID]bool, path string, info fs.FileInfo) error {
 	if info == nil || !info.IsDir() {
 		return nil
 	}
-	if legacyPrivateNames[info.Name()] {
+	if c.legacyPrivateAt(path) {
 		return filepath.SkipDir
 	}
 	if len(ids) == 0 {

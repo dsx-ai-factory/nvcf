@@ -79,7 +79,7 @@ func (a *Agent) captureManifestHandler(w http.ResponseWriter, r *http.Request) {
 		if walkErr != nil {
 			return walkErr
 		}
-		if err := privateWalkDir(private, path, info); err != nil {
+		if err := a.config.privateWalkDir(private, path, info); err != nil {
 			return err
 		}
 		if info.IsDir() || !info.Mode().IsRegular() {
