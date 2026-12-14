@@ -136,9 +136,9 @@ func recordLastUse(r *corev1.ConfigMap) time.Time {
 }
 
 // retireRecord deletes record r unless it changed since it was read, or
-// holds a recent commit (holdsRecentCommit).
+// holds a commit entry it must keep (keepsCommit).
 func (a *Agent) retireRecord(ctx context.Context, r *corev1.ConfigMap, reason string, fields map[string]any) bool {
-	if holdsRecentCommit(r.Data, time.Now()) {
+	if a.keepsCommit(ctx, r.Data) {
 		return false // retired once the commit expires
 	}
 	rv := r.ResourceVersion

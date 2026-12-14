@@ -2944,8 +2944,8 @@ func (c *criuAutoRestorer) commitGroupRestore(ctx context.Context, key string, l
 		// group restored, which the sweep reads for a rank whose claim
 		// the attempt could not release (settleAttempt).
 		now := time.Now()
-		pruneCommitted(d, now)
-		d[committedKey(token)] = now.UTC().Format(time.RFC3339)
+		pruneCommitted(d, now, c.a.heldCommits(ctx, d, now))
+		d[committedKey(token)] = commitEntry(now, token)
 		return true
 	})
 	if err != nil {

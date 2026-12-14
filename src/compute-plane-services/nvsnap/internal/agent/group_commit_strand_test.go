@@ -185,7 +185,7 @@ func TestCommitEntries_KeptForTheSweep(t *testing.T) {
 	if !holdsRecentCommit(d, now) {
 		t.Error("a commit a minute old is not recent")
 	}
-	pruneCommitted(d, now)
+	pruneCommitted(d, now, nil)
 	if _, ok := d[committedKey("new")]; !ok || len(d) != 2 {
 		t.Errorf("pruned to %v; want the recent commit and the other entry", d)
 	}

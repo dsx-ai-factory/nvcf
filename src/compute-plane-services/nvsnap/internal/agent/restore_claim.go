@@ -374,13 +374,15 @@ func (c *criuAutoRestorer) claimLive(ctx context.Context, p *corev1.Pod, token s
 }
 
 // committedPrefix starts a record entry naming a group restore that
-// committed: committed.<hash of its attempt token> = when (RFC 3339),
-// written by its commit (commitGroupRestore), in the same
+// committed: committed.<hash of its attempt token> = "<when, RFC 3339>
+// <token>", written by its commit (commitGroupRestore), in the same
 // compare-and-swap. It is what tells a marked rank whose attempt
 // committed, whose claim the attempt could not release, from one of an
 // attempt that did not (considerRestoringClaim). Kept committedKeep:
 // longer than the sweep takes to see every rank (claimSweepEvery, on the
-// pods' events and resyncs).
+// pods' events and resyncs), and past that for as long as a pod still
+// holds the attempt's claim (heldCommits): a rank whose agent was down
+// longer is released, not deleted, when it is back.
 const committedPrefix = "committed."
 
 var committedKeep = time.Hour
@@ -391,12 +393,24 @@ func committedKey(token string) string {
 	return committedPrefix + hex.EncodeToString(sum[:8])
 }
 
+// commitEntry is the commit entry of attempt token, written at now.
+func commitEntry(now time.Time, token string) string {
+	return now.UTC().Format(time.RFC3339) + " " + token
+}
+
+// commitAt splits commit entry v into when it was written and its token.
+func commitAt(v string) (time.Time, string, error) {
+	at, token, _ := strings.Cut(v, " ")
+	t, err := time.Parse(time.RFC3339, at)
+	return t, token, err
+}
+
 // pruneCommitted drops the commit entries of d older than committedKeep,
-// or unreadable.
-func pruneCommitted(d map[string]string, now time.Time) {
+// or unreadable, but those in held (heldCommits).
+func pruneCommitted(d map[string]string, now time.Time, held map[string]bool) {
 	for k, v := range d {
-		if strings.HasPrefix(k, committedPrefix) {
-			if at, err := time.Parse(time.RFC3339, v); err != nil || now.Sub(at) > committedKeep {
+		if strings.HasPrefix(k, committedPrefix) && !held[k] {
+			if at, _, err := commitAt(v); err != nil || now.Sub(at) > committedKeep {
 				delete(d, k)
 			}
 		}
@@ -404,18 +418,62 @@ func pruneCommitted(d map[string]string, now time.Time) {
 }
 
 // holdsRecentCommit reports whether d holds a commit entry younger than
-// committedKeep. No record that holds one is retired, by any path
-// (retireAttemptRecord, retireAttemptRecords, retireRecord): the sweep
-// reads it to release the claims of that commit's ranks.
+// committedKeep. No record that holds one, or one a pod still claims
+// under (keepsCommit), is retired, by any path (retireAttemptRecord,
+// retireAttemptRecords, retireRecord): the sweep reads it to release the
+// claims of that commit's ranks.
 func holdsRecentCommit(d map[string]string, now time.Time) bool {
 	for k, v := range d {
 		if strings.HasPrefix(k, committedPrefix) {
-			if at, err := time.Parse(time.RFC3339, v); err == nil && now.Sub(at) <= committedKeep {
+			if at, _, err := commitAt(v); err == nil && now.Sub(at) <= committedKeep {
 				return true
 			}
 		}
 	}
 	return false
+}
+
+// heldCommits is the set of d's commit entries past committedKeep whose
+// attempt a pod still holds the claim of (a rank whose claim the attempt
+// could not release, its agent down since), or which cannot be told
+// (the pods not listed): those are kept, or the sweep would end a
+// committed rank as one of an attempt that never committed.
+func (a *Agent) heldCommits(ctx context.Context, d map[string]string, now time.Time) map[string]bool {
+	held := map[string]bool{}
+	pods := map[string]map[string]bool{} // namespace -> claim tokens; nil: not listed
+	for k, v := range d {
+		if !strings.HasPrefix(k, committedPrefix) {
+			continue
+		}
+		at, token, err := commitAt(v)
+		if err != nil || token == "" || now.Sub(at) <= committedKeep {
+			continue
+		}
+		ns, _, _ := parseAttempt(token)
+		claims, seen := pods[ns]
+		if !seen {
+			if l, err := a.kubeClient.CoreV1().Pods(ns).List(ctx, metav1.ListOptions{}); err == nil {
+				claims = map[string]bool{}
+				for i := range l.Items {
+					if _, t := podClaim(&l.Items[i]); t != "" {
+						claims[t] = true
+					}
+				}
+			}
+			pods[ns] = claims
+		}
+		if claims == nil || claims[token] {
+			held[k] = true
+		}
+	}
+	return held
+}
+
+// keepsCommit reports whether record data d may not be retired: it holds
+// a recent commit entry, or one a pod still claims under.
+func (a *Agent) keepsCommit(ctx context.Context, d map[string]string) bool {
+	now := time.Now()
+	return holdsRecentCommit(d, now) || len(a.heldCommits(ctx, d, now)) > 0
 }
 
 // attemptCommitted reports whether token's group restore of key
@@ -603,7 +661,7 @@ func (c *criuAutoRestorer) retireAttemptRecord(ctx context.Context, key string, 
 			return // another attempt's lease
 		}
 	}
-	if holdsRecentCommit(cm.Data, time.Now()) {
+	if c.a.keepsCommit(ctx, cm.Data) {
 		return // retired by retireAttemptRecords once it expires
 	}
 	rv := cm.ResourceVersion
@@ -616,7 +674,8 @@ func (c *criuAutoRestorer) retireAttemptRecord(ctx context.Context, key string, 
 // retireAttemptRecords deletes the attempt records none of whose leases is
 // live as this agent sees it: their attempts ended (each record read on
 // two sweeps a TTL apart at least, as a lease is first seen live). A
-// record holding a commit entry younger than committedKeep is kept: the
+// record holding a commit entry younger than committedKeep, or one a pod
+// still claims under (keepsCommit), is kept: the
 // sweep reads it to release the claims of that commit's ranks
 // (settleAttempt).
 func (c *criuAutoRestorer) retireAttemptRecords(ctx context.Context) {
@@ -634,7 +693,7 @@ func (c *criuAutoRestorer) retireAttemptRecords(ctx context.Context) {
 				live = true
 			}
 		}
-		if live || holdsRecentCommit(cm.Data, time.Now()) {
+		if live || c.a.keepsCommit(ctx, cm.Data) {
 			continue
 		}
 		rv := cm.ResourceVersion
