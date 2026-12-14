@@ -184,7 +184,6 @@ func flagValues(s string) string {
 		// A second flag may have its own assignment, even when the
 		// previous flag has no value (--token --password="a b").
 		if eq := secretFlagEqRE.FindString(s[i:]); eq != "" {
-			pending = false
 			b.WriteString(eq)
 			if k := strings.LastIndexAny(eq, `"'`); k >= 0 {
 				_, n := maskedArgument(s[i+k:], flow, false)
