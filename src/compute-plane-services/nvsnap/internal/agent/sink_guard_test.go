@@ -77,14 +77,13 @@ var goneHelpers = []string{"lastLines", "toolFailures", "redactLines", "redactHe
 
 // outputAllowed are the functions that may read a command's output with
 // Output or CombinedOutput: they parse it into values and quote none of
-// it, or (pySpyDump) it goes to the tool log and nowhere else.
+// it.
 var outputAllowed = map[string]bool{
 	"agentCRIUHelp":           true, // the agent's own CRIU's --help, read for its flags
 	"hostNvidiaSMI":           true, // CSV of pids and GPUs, parsed into numbers
 	"dumpedTaskIDs":           true, // crit's JSON of pstree.img, parsed into pids
 	"precreateUnixSocketDirs": true, // crit's JSON of files.img, parsed into socket paths
 	"dumpedMonotonic":         true, // crit's JSON of a timens image, parsed into a clock
-	"pySpyDump":               true, // a hung restore's stacks, to the tool log (restored_stacks.go)
 }
 
 // jsonStatusWriters are the only callers of writeJSONStatus, the one

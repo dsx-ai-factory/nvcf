@@ -74,7 +74,7 @@ func (c *criuAutoRestorer) considerRestoredStacks(ctx context.Context, pod *core
 			log.Warn("CRIU restore: restored pod not Ready after the restore; its engine is already gone, so no stacks are saved")
 			return
 		}
-		logRef, n := saveRestoredStacks(ctx, pod, procBase, pids, func(pid int) ([]byte, error) { return pySpyDump(ctx, pid) })
+		logRef, n := saveRestoredStacks(ctx, pod, procBase, pids, func(pid int, w io.Writer) error { return pySpyDump(ctx, pid, w) })
 		if logRef.IsZero() {
 			log.Warn("CRIU restore: cannot save the stacks of a restored pod that is not Ready (no tool log)")
 			return
@@ -89,8 +89,9 @@ func (c *criuAutoRestorer) considerRestoredStacks(ctx context.Context, pod *core
 // the pod's record, never under a served directory, and returns its ref
 // and how many processes it covers. The dump is collected into a
 // toollog.Capture, so what it holds is bounded (MaxBytes, its head and its
-// end) while it is collected, not only once it is written.
-func saveRestoredStacks(ctx context.Context, pod *corev1.Pod, procBase string, pids []int, pySpy func(pid int) ([]byte, error)) (report.LogRef, int) {
+// end) while it is collected, not only once it is written: py-spy writes
+// into it as it runs.
+func saveRestoredStacks(ctx context.Context, pod *corev1.Pod, procBase string, pids []int, pySpy func(pid int, w io.Writer) error) (report.LogRef, int) {
 	c := toollog.NewCapture(0)
 	n := writeRestoredStacks(c.Err(), procBase, pids, pySpy)
 	return toollog.Write(toollog.WithRecord(ctx, string(pod.UID)), "restored-stacks", c), n
@@ -155,8 +156,9 @@ func stacksDue(pod *corev1.Pod, now time.Time) bool {
 
 // writeRestoredStacks writes, for each of pids (at most restoredStacksMax),
 // its command, its threads' states, wait channels and kernel stacks, and
-// what pySpy returns for it. It returns how many processes it covered.
-func writeRestoredStacks(w io.Writer, procBase string, pids []int, pySpy func(pid int) ([]byte, error)) int {
+// what pySpy writes for it, as it writes it. It returns how many processes
+// it covered.
+func writeRestoredStacks(w io.Writer, procBase string, pids []int, pySpy func(pid int, w io.Writer) error) int {
 	if len(pids) > restoredStacksMax {
 		pids = pids[:restoredStacksMax]
 	}
@@ -180,24 +182,43 @@ func writeRestoredStacks(w io.Writer, procBase string, pids []int, pySpy func(pi
 				}
 			}
 		}
-		out, err := pySpy(pid)
+		// py-spy's output goes to w as it is written, never held whole.
+		out := &pySpyOutput{w: w}
+		err = pySpy(pid, out)
+		if out.started {
+			_, _ = io.WriteString(w, "\n")
+		}
 		if err != nil {
 			_, _ = fmt.Fprintf(w, "  py-spy: %v\n", err)
-		}
-		if len(out) > 0 {
-			// Written as is, not through fmt: no copy of the whole dump.
-			_, _ = io.WriteString(w, "  py-spy:\n")
-			_, _ = w.Write(out)
-			_, _ = io.WriteString(w, "\n")
 		}
 	}
 	return n
 }
 
-func pySpyDump(ctx context.Context, pid int) ([]byte, error) {
+// pySpyOutput passes py-spy's output to w, after a "py-spy:" line once it
+// writes any.
+type pySpyOutput struct {
+	w       io.Writer
+	started bool
+}
+
+func (o *pySpyOutput) Write(p []byte) (int, error) {
+	if !o.started && len(p) > 0 {
+		o.started = true
+		_, _ = io.WriteString(o.w, "  py-spy:\n")
+	}
+	return o.w.Write(p)
+}
+
+// pySpyDump runs py-spy on pid with its stdout and stderr streamed into w
+// (the bounded capture), not buffered: a dump of any size holds no more
+// than w keeps. Past w's bound the rest is drained, within the timeout.
+func pySpyDump(ctx context.Context, pid int, w io.Writer) error {
 	dctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	return exec.CommandContext(dctx, pySpyPath, "dump", "--pid", strconv.Itoa(pid), "--nonblocking").CombinedOutput() //nolint:gosec // fixed binary; the pid comes from the proc tree
+	cmd := exec.CommandContext(dctx, pySpyPath, "dump", "--pid", strconv.Itoa(pid), "--nonblocking") //nolint:gosec // fixed binary; the pid comes from the proc tree
+	cmd.Stdout, cmd.Stderr = w, w                                                                    // one writer: exec copies both through one pipe
+	return cmd.Run()
 }
 
 func readTrim(path string) string {

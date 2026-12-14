@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -87,11 +88,12 @@ func TestWriteRestoredStacks(t *testing.T) {
 	fakeTasks(t, root, 100, "python3 -m engine")
 	fakeTasks(t, root, 101, "VLLM::Worker_TP0")
 	var buf bytes.Buffer
-	n := writeRestoredStacks(&buf, root, []int{100, 101, 999}, func(pid int) ([]byte, error) {
+	n := writeRestoredStacks(&buf, root, []int{100, 101, 999}, func(pid int, w io.Writer) error {
 		if pid == 101 {
-			return nil, errors.New("not a python process")
+			return errors.New("not a python process")
 		}
-		return []byte("Thread 7 (idle): \"MainThread\"\n    dequeue (shm_broadcast.py:889)"), nil
+		_, err := io.WriteString(w, "Thread 7 (idle): \"MainThread\"\n    dequeue (shm_broadcast.py:889)")
+		return err
 	})
 	out := buf.String()
 	if n != 2 {
@@ -123,7 +125,7 @@ func TestWriteRestoredStacksBounded(t *testing.T) {
 		pids = append(pids, 1000+i)
 	}
 	calls := 0
-	n := writeRestoredStacks(&bytes.Buffer{}, root, pids, func(int) ([]byte, error) { calls++; return nil, nil })
+	n := writeRestoredStacks(&bytes.Buffer{}, root, pids, func(int, io.Writer) error { calls++; return nil })
 	if n != restoredStacksMax || calls != restoredStacksMax {
 		t.Errorf("covered %d processes with %d py-spy runs, want %d", n, calls, restoredStacksMax)
 	}
@@ -190,7 +192,10 @@ func TestSaveRestoredStacks_InTheToolLogOnly(t *testing.T) {
 	fakeTasks(t, proc, 7, "python")
 	fakeTasks(t, proc, 8, "python")
 	ref, n := saveRestoredStacks(context.Background(), pod, proc, []int{7, 8},
-		func(int) ([]byte, error) { return []byte("Thread 7: STACKCANARY in train()\n"), nil })
+		func(_ int, w io.Writer) error {
+			_, err := io.WriteString(w, "Thread 7: STACKCANARY in train()\n")
+			return err
+		})
 	if ref.IsZero() || n != 2 || ref.Record() != "uid-1" {
 		t.Fatalf("ref %v, %d processes", ref, n)
 	}
@@ -219,11 +224,13 @@ func TestSaveRestoredStacks_BoundedWhileCollected(t *testing.T) {
 	copy(dump, "FIRSTDUMP")
 	last := bytes.Repeat([]byte("y"), 1<<20)
 	copy(last[len(last)-8:], "LASTDUMP")
-	spy := func(pid int) ([]byte, error) {
+	spy := func(pid int, w io.Writer) error {
 		if pid == pids[len(pids)-1] {
-			return last, nil
+			_, err := w.Write(last)
+			return err
 		}
-		return dump, nil
+		_, err := w.Write(dump)
+		return err
 	}
 	var before, after runtime.MemStats
 	runtime.GC()
@@ -244,5 +251,51 @@ func TestSaveRestoredStacks_BoundedWhileCollected(t *testing.T) {
 	if len(b) > toollog.MaxBytes+4096 || !bytes.Contains(b, []byte("FIRSTDUMP")) || !bytes.Contains(b, []byte("LASTDUMP")) {
 		t.Errorf("the log is %d bytes (cap %d), head kept %v, end kept %v", len(b), toollog.MaxBytes,
 			bytes.Contains(b, []byte("FIRSTDUMP")), bytes.Contains(b, []byte("LASTDUMP")))
+	}
+}
+
+// One py-spy run whose output alone is past the bound (32 MiB, then
+// 64 MiB, against toollog.MaxBytes) is bounded while it is collected too:
+// the production runner (pySpyDump, the real py-spy's place taken by a
+// script) streams the child's stdout and stderr into the capture, never
+// buffering the whole output first. What saving it allocates is the
+// capture's growth to its bound and the log's write, whatever the
+// output's size, and the log keeps its head and its end.
+func TestSaveRestoredStacks_OneLargeDumpBoundedWhileCollected(t *testing.T) {
+	for _, outBytes := range []int{32 << 20, 64 << 20} {
+		t.Cleanup(toollog.Configure(t.TempDir(), "n0"))
+		spy := filepath.Join(t.TempDir(), "py-spy")
+		script := "#!/bin/sh\nprintf FIRSTDUMP\nhead -c " + strconv.Itoa(outBytes) + " /dev/zero | tr '\\000' x\nprintf LASTDUMP\necho STDERRLINE >&2\n"
+		if err := os.WriteFile(spy, []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		was := pySpyPath
+		pySpyPath = spy
+		t.Cleanup(func() { pySpyPath = was })
+		pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "fn", Name: "p", UID: "uid-3"}}
+		proc := t.TempDir()
+		fakeTasks(t, proc, 3000, "python")
+		ctx := context.Background()
+		var before, after runtime.MemStats
+		runtime.GC()
+		runtime.ReadMemStats(&before)
+		ref, n := saveRestoredStacks(ctx, pod, proc, []int{3000}, func(pid int, w io.Writer) error { return pySpyDump(ctx, pid, w) })
+		runtime.ReadMemStats(&after)
+		if ref.IsZero() || n != 1 {
+			t.Fatalf("%d MiB: ref %v, %d processes", outBytes>>20, ref, n)
+		}
+		if got := after.TotalAlloc - before.TotalAlloc; got > 4*toollog.MaxBytes {
+			t.Errorf("saving one %d MiB py-spy output allocated %d MiB (bound %d MiB): not bounded while collected",
+				outBytes>>20, got>>20, 4*toollog.MaxBytes>>20)
+		}
+		b, err := os.ReadFile(toollog.Path(ref))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(b) > toollog.MaxBytes+4096 || !bytes.Contains(b, []byte("FIRSTDUMP")) || !bytes.Contains(b, []byte("LASTDUMP")) ||
+			!bytes.Contains(b, []byte("STDERRLINE")) {
+			t.Errorf("%d MiB: the log is %d bytes (cap %d), head kept %v, end kept %v, stderr kept %v", outBytes>>20, len(b), toollog.MaxBytes,
+				bytes.Contains(b, []byte("FIRSTDUMP")), bytes.Contains(b, []byte("LASTDUMP")), bytes.Contains(b, []byte("STDERRLINE")))
+		}
 	}
 }
