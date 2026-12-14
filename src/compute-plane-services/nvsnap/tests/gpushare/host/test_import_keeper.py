@@ -1795,6 +1795,7 @@ int main(int argc, char **argv)
          * 118d552af, G1). */
         char dir[] = "/tmp/gsevXXXXXX";
         if (ev_setup_as(dir, 1)) return 3;
+        start_ctl();
         struct rm_fabric_import fp = { .pOsEvent = (uint64_t)-1 };
         struct rm_alloc a = { .hRoot = 7, .hClass = NV00F9_MEMORY_FABRIC_IMPORT_V2, .pAllocParms = (uint64_t)(uintptr_t)&fp };
         ioctl(ev_libcuda_fd, NV_IOC(NV_ESC_RM_ALLOC, struct rm_alloc), &a);
@@ -1847,6 +1848,7 @@ int main(int argc, char **argv)
         limit96();
         char dir[] = "/tmp/gsevXXXXXX";
         if (ev_setup_as(dir, 1)) return 3;
+        start_ctl();
         int n0 = settled_count();
         pthread_t u[16], a;
         for (long i = 0; i < nu; i++) pthread_create(&u[i], NULL, es_user, (void *)i);

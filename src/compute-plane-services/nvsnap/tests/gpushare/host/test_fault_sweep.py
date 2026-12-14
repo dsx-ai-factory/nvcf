@@ -250,6 +250,27 @@ CASES = r'''
                fp_num[2], fp_num[3], intact, fp_n, q, rel, r, again, q2, r2, n0, settled_count());
         return 0;
     }
+
+    if (!strcmp(c, "leader")) {
+        fp_evonly = 1;
+        char dir[] = "/tmp/gsevXXXXXX";
+        if (ev_setup(dir)) return 3;
+        start_ctl();
+        int n0 = settled_count();
+        pthread_t t;
+        if (pthread_create(&t, NULL, leader_witness, NULL)) return 3;
+        fp_thread(NULL);
+        if (fp_stage != 2) return 4;
+        char q[256] = "", rel[256] = "", r[256] = "";
+        ctl("quiesce", q, sizeof(q));
+        ctl("release", rel, sizeof(rel));
+        ctl("resume", r, sizeof(r));
+        __atomic_store_n(&fp_stage, 3, __ATOMIC_SEQ_CST);
+        pthread_join(t, NULL);
+        sp(q), sp(rel), sp(r);
+        printf("quiesce=%.40s release=%.40s resume=%.24s leader_before=%d leader_after=%d\n", q, rel, r, n0, settled_count());
+        return 0;
+    }
 '''
 
 HELPERS = r'''
@@ -291,6 +312,29 @@ static void *fp_thread(void *a)
     if (hi) w_release(hi);
     if (he) w_release(he);
     if (ch >= 0) close(ch);
+    return NULL;
+}
+
+/* A sibling keeps the control thread's table when the main thread
+ * unshares. It owns the files at the numbers the importer will get. */
+static void *leader_witness(void *p) {
+    (void)p;
+    int pp[2][2];
+    fp_wait(1);
+    if (fp_stage != 1 || pipe(pp[0]) || pipe(pp[1])) return NULL;
+    for (int i=0; i<4; i++) {
+        struct stat s;
+        fp_num[i] = pp[i / 2][i % 2];
+        fp_ino[i] = !fstat(fp_num[i], &s) ? s.st_ino : 0;
+    }
+    __atomic_store_n(&fp_stage, 2, __ATOMIC_SEQ_CST);
+    fp_wait(3);
+    int intact = 0;
+    for (int i = 0; i < 4; i++) {
+        struct stat s;
+        intact += fstat(fp_num[i], &s) == 0 && s.st_ino == fp_ino[i];
+    }
+    printf("app_files_intact=%d/4 app_nums=%d,%d,%d,%d thread_ev=%d thread_event_fd=%d ",intact,fp_num[0],fp_num[1],fp_num[2],fp_num[3],fp_ev,fp_tnum[2]);
     return NULL;
 }
 '''
@@ -409,6 +453,19 @@ class FaultSweep(unittest.TestCase):
         """As above with pidfd_getfd denied (the keeper's socket handoff:
         the sender's socket and the keeper's accept run)."""
         self.sweep("nogetfd")
+
+    def test_an_import_event_belongs_to_the_control_table(self):
+        for mode in ("none", "nokcmp"):
+            for role in ("leader", "fiprivate"):
+                with self.subTest(role=role, mode=mode):
+                    out = self.probe(role, mode, "evonly")
+                    self.assertEqual(out.get("app_files_intact"), "4/4", out)
+                    self.assertNotIn(out.get("thread_ev"), (None, "-9", "0"), out)
+                    self.assertTrue(out.get("release", "").startswith("ok"), out)
+                    self.assertTrue(out.get("resume", "").startswith("ok"), out)
+            # A denied kcmp alone does not make a shared table private.
+            out = self.probe("evreuse", mode)
+            self.assertEqual((out["import_status"], out["pipe_same"], out["pipe_data"]), ("0", "1", "abc"), out)
 
     def test_a_thread_with_a_private_fd_table(self):
         """An app thread that unshared its fd table imports, exports and
