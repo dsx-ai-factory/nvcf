@@ -80,6 +80,7 @@ type Copier struct {
 	faithful     bool // see faithful.go
 	cachedir     bool
 	beforeCommit func(context.Context) error
+	checkedFiles cachedirlayout.Files
 	log          logrus.FieldLogger
 	// root and base name the destination of the running Copy: base is a
 	// directory beneath root. Every destination entry is reached through
@@ -322,7 +323,7 @@ func (c *Copier) CopyInRoot(ctx context.Context, src string, root *os.Root, dst 
 		if rel == "." {
 			return nil
 		}
-		if c.isExcluded(rel) {
+		if c.isExcluded(rel) || !c.checkedFiles.Unchanged(filepath.ToSlash(rel), info) {
 			if info.IsDir() {
 				return filepath.SkipDir
 			}
@@ -479,11 +480,11 @@ func (c *Copier) isExcluded(rel string) bool {
 // or one of the FDs is a special file type that sendfile can't
 // handle), we drop to io.CopyBuffer with a 1 MiB pooled buffer.
 func (c *Copier) copyRegular(srcPath, dstRel string, info os.FileInfo, directBuf []byte) error {
-	return c.inDst(dstRel, func(dstPath string) error { return c.copyRegularTo(srcPath, dstPath, info, directBuf) })
+	return c.inDst(dstRel, func(dstPath string) error { return c.copyRegularTo(srcPath, dstPath, dstRel, info, directBuf) })
 }
 
 // copyRegularTo copies srcPath to dstPath, a destination path from inDst.
-func (c *Copier) copyRegularTo(srcPath, dstPath string, info os.FileInfo, directBuf []byte) error {
+func (c *Copier) copyRegularTo(srcPath, dstPath, dstRel string, info os.FileInfo, directBuf []byte) error {
 	flags := os.O_RDONLY
 	if c.cachedir {
 		flags |= syscall.O_NOFOLLOW | syscall.O_NONBLOCK
@@ -526,6 +527,16 @@ func (c *Copier) copyRegularTo(srcPath, dstPath string, info os.FileInfo, direct
 		written, err = streamCopy(out, in, info.Size())
 	}
 	closeErr := out.Close()
+	if c.checkedFiles != nil {
+		// A writer can also change the inode in place during sendfile.
+		actual, statErr := in.Stat()
+		if statErr != nil {
+			return statErr
+		}
+		if !c.checkedFiles.Unchanged(filepath.ToSlash(dstRel), actual) {
+			return os.Remove(dstPath)
+		}
+	}
 	if err != nil {
 		return err
 	}

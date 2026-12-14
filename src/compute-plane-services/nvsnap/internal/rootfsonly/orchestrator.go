@@ -32,6 +32,7 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	corev1 "k8s.io/api/core/v1"
 
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/cachedirlayout"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/checkpointstore"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/criu/mountinfo"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/tracing"
@@ -41,6 +42,7 @@ import (
 type CaptureRequest struct {
 	// Recheck the live cachedir after each store stages its copy.
 	beforeCommit func(context.Context) error
+	checkedFiles cachedirlayout.Files
 	// Hash, when set, is the content hash to store the capture under
 	// (stamped on the pod at admission by the election webhook). Empty
 	// means compute it from HashInput.
@@ -468,6 +470,7 @@ func (c *Capturer) buildSources(pid int, req CaptureRequest) (
 				// credential file a login left (cachedirlayout.CredentialFile).
 				SkipCredentials: true,
 				BeforeCommit:    req.beforeCommit,
+				CheckedFiles:    req.checkedFiles,
 			})
 			volumes = append(volumes, checkpointstore.VolumeMeta{
 				Name:      "cachedir",

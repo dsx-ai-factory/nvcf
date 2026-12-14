@@ -1216,6 +1216,10 @@ func (c *criuAutoRestorer) captureFallbackRank(ctx context.Context, pod *corev1.
 		log.Info("CRIU fallback: the cachedir is still changing; capturing on a later event")
 		return true, err
 	}
+	checkedFiles, err := cachedirlayout.BeforeCheck(ctx, src)
+	if err != nil {
+		return !errors.Is(err, cachedirlayout.ErrCredentialAlias), err
+	}
 	if denied, derr := c.a.cachedirDenials(ctx, pod); derr != nil {
 		return true, derr
 	} else if len(denied) > 0 {
@@ -1240,7 +1244,7 @@ func (c *criuAutoRestorer) captureFallbackRank(ctx context.Context, pod *corev1.
 	}
 	// Written, not marked: the generation is recorded first, and only a
 	// generation the record names is ever marked ready (S3).
-	man, err := c.a.writeCachedirCapture(src, at, id, func() error {
+	man, err := c.a.writeCheckedCachedirCapture(src, at, id, checkedFiles, func() error {
 		if err := c.cachedirClaimHeld(ctx, key, ordinal, token); err != nil {
 			return err
 		}
@@ -1393,13 +1397,17 @@ func treeSignature(root string) (string, error) {
 // It holds the capture's directory lock (cachedir_fetch.go) and marks
 // nothing ready: captureCachedir does both.
 func (a *Agent) writeCachedirCapture(src, at, id string, safe func() error) (cachedirManifest, error) {
+	return a.writeCheckedCachedirCapture(src, at, id, nil, safe)
+}
+
+func (a *Agent) writeCheckedCachedirCapture(src, at, id string, files cachedirlayout.Files, safe func() error) (cachedirManifest, error) {
 	defer lockCachedirDir(id)()
-	return a.writeCachedirCaptureLocked(src, at, id, safe)
+	return a.writeCachedirCaptureLocked(src, at, id, files, safe)
 }
 
 // writeCachedirCaptureLocked is writeCachedirCapture under the capture's
 // directory lock, which the caller holds.
-func (a *Agent) writeCachedirCaptureLocked(src, at, id string, safe func() error) (cachedirManifest, error) {
+func (a *Agent) writeCachedirCaptureLocked(src, at, id string, files cachedirlayout.Files, safe func() error) (cachedirManifest, error) {
 	// Judged under the lock before anything is withdrawn: a writer whose
 	// claim was taken over while it waited (another writer's capture may
 	// be in the directory by now) removes nothing.
@@ -1414,7 +1422,7 @@ func (a *Agent) writeCachedirCaptureLocked(src, at, id string, safe func() error
 	if err := a.withdrawCachedirReady(id); err != nil {
 		return cachedirManifest{}, fmt.Errorf("withdraw the ready marker: %w", err)
 	}
-	man, err := a.copyCachedirCapture(src, at, id, safe)
+	man, err := a.copyCachedirCapture(src, at, id, files, safe)
 	if err != nil {
 		// Nothing of a refused or failed capture stays on the node.
 		dir := filepath.Join(a.config.CheckpointDir, id)
@@ -1427,7 +1435,7 @@ func (a *Agent) writeCachedirCaptureLocked(src, at, id string, safe func() error
 // copyCachedirCapture is writeCachedirCapture but for the withdrawal of
 // the ready marker before it and the removal of what it copied when it
 // fails.
-func (a *Agent) copyCachedirCapture(src, at, id string, safe func() error) (cachedirManifest, error) {
+func (a *Agent) copyCachedirCapture(src, at, id string, files cachedirlayout.Files, safe func() error) (cachedirManifest, error) {
 	dir := filepath.Join(a.config.CheckpointDir, id)
 	tree := filepath.Join(dir, webhook.FallbackCaptureTree)
 	_ = os.Remove(filepath.Join(dir, cachedirManifestFile))
@@ -1463,6 +1471,9 @@ func (a *Agent) copyCachedirCapture(src, at, id string, safe func() error) (cach
 		info, err := root.Lstat(rel)
 		if err != nil {
 			return err
+		}
+		if !files.Unchanged(rel, info) {
+			return nil
 		}
 		dst := filepath.Join(tree, filepath.FromSlash(rel))
 		switch {

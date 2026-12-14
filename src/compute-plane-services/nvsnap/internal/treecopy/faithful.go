@@ -21,6 +21,8 @@ import (
 	"os"
 	"syscall"
 	"unsafe"
+
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/cachedirlayout"
 )
 
 const (
@@ -121,6 +123,7 @@ func copyDirect(out io.Writer, srcPath string, buf []byte) (int64, error) {
 
 // SetCachedir filters a live cache capture. Recheck the pod with its
 // bytes staged, while a refusal can still abort the copy.
-func (c *Copier) SetCachedir(beforeCommit func(context.Context) error) {
+func (c *Copier) SetCachedir(files cachedirlayout.Files, beforeCommit func(context.Context) error) {
+	c.checkedFiles = files
 	c.cachedir, c.beforeCommit = true, beforeCommit
 }

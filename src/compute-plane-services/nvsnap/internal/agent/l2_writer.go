@@ -119,7 +119,7 @@ func (c *AgentCopier) Copy(ctx context.Context, destRoot string, sources []check
 			}))
 			tc.SetFaithful(src.Faithful)
 			if src.SkipCredentials {
-				tc.SetCachedir(src.BeforeCommit)
+				tc.SetCachedir(src.CheckedFiles, src.BeforeCommit)
 			}
 			bytes, files, err := tc.CopyInRoot(ctx, fullSrc, root, src.DstSubpath)
 			if err != nil {

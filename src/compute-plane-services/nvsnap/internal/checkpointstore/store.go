@@ -30,6 +30,8 @@ import (
 	"context"
 	"errors"
 	"time"
+
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/cachedirlayout"
 )
 
 // CaptureFormatVersion is bumped whenever the on-disk schema for a capture
@@ -119,6 +121,10 @@ type CaptureSource struct {
 	// wherever it is in SrcPath (cachedirlayout.CredentialFile): a
 	// cachedir captured whole is seeded into other pods.
 	SkipCredentials bool `json:"skip_credentials,omitempty"`
+
+	// CheckedFiles restricts live cache copies to file versions observed
+	// before the first credential check.
+	CheckedFiles cachedirlayout.Files `json:"-"`
 
 	// BeforeCommit rechecks a live cachedir after copying, while its
 	// staged bytes can still be discarded. Each writer checks its own copy.

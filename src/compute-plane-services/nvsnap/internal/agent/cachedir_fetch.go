@@ -219,7 +219,7 @@ func readCachedirMarker(marker string) (string, error) {
 // would be marked is removed: it is the writer's own.
 func (a *Agent) captureCachedir(src, at, id string, safe func() error) (cachedirManifest, error) {
 	defer lockCachedirDir(id)()
-	man, err := a.writeCachedirCaptureLocked(src, at, id, safe)
+	man, err := a.writeCachedirCaptureLocked(src, at, id, nil, safe)
 	if err != nil {
 		return man, err
 	}

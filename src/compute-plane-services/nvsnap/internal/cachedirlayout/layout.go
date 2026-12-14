@@ -87,9 +87,43 @@ func CredentialLink(rel string) bool {
 	return CredentialFile(rel)
 }
 
+// Files records the file versions present before the first process
+// check. A short-lived child can write a file and exit between process
+// scans. Keep stable output, omitting additions and changed files.
+type Files map[string]fileVersion
+
+type fileVersion struct {
+	dev, ino           uint64
+	size, mtime, ctime int64
+}
+
+func version(info fs.FileInfo, st *syscall.Stat_t) fileVersion {
+	return fileVersion{uint64(st.Dev), uint64(st.Ino), info.Size(), info.ModTime().UnixNano(), st.Ctim.Nano()}
+}
+
+// Unchanged accepts all files when there is no live process check.
+func (f Files) Unchanged(rel string, info fs.FileInfo) bool {
+	if f == nil || info.IsDir() {
+		return true
+	}
+	v, ok := f[rel]
+	st, statOK := info.Sys().(*syscall.Stat_t)
+	return ok && statOK && v == version(info, st)
+}
+
+// BeforeCheck records file versions without following links.
+func BeforeCheck(ctx context.Context, src string) (Files, error) {
+	f := Files{}
+	return f, scan(ctx, src, f)
+}
+
 // CheckCredentialLinks examines the whole source, even entries excluded
 // from the copy. Never resolve a pod's symlink through the host.
 func CheckCredentialLinks(ctx context.Context, src string) error {
+	return scan(ctx, src, nil)
+}
+
+func scan(ctx context.Context, src string, files Files) error {
 	root, err := os.OpenRoot(src)
 	if err != nil {
 		return err
@@ -105,13 +139,18 @@ func CheckCredentialLinks(ctx context.Context, src string) error {
 		if d.Type()&fs.ModeSymlink != 0 && CredentialLink(rel) {
 			return ErrCredentialAlias
 		}
-		if d.Type().IsRegular() && CredentialFile(rel) {
+		credential := d.Type().IsRegular() && CredentialFile(rel)
+		if credential || files != nil && !d.IsDir() {
 			info, err := d.Info()
 			if err != nil {
 				return err
 			}
-			if st, ok := info.Sys().(*syscall.Stat_t); !ok || st.Nlink > 1 {
+			st, ok := info.Sys().(*syscall.Stat_t)
+			if !ok || credential && st.Nlink > 1 {
 				return ErrCredentialAlias
+			}
+			if files != nil {
+				files[rel] = version(info, st)
 			}
 		}
 		return nil

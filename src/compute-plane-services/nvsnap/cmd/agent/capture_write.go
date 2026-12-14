@@ -124,7 +124,7 @@ func runCaptureWrite(ctx context.Context, log logrus.FieldLogger) error {
 			fullSrc := filepath.Join(plan.HostRoot, src.SrcPath)
 			copier := treecopy.NewCopier(src.Excludes, log.WithField("source", src.DstSubpath))
 			if src.SkipCredentials {
-				copier.SetCachedir(src.BeforeCommit)
+				copier.SetCachedir(src.CheckedFiles, src.BeforeCommit)
 			}
 			bytes, files, copyErr := copier.Copy(ctx, fullSrc, fullDst)
 			if copyErr != nil {

@@ -345,7 +345,19 @@ func (w *Watcher) runCapture(ctx context.Context, pod *corev1.Pod) {
 	// A process can start between the first check and the copy. Check
 	// again before each backend publishes anything to another pod.
 	var check func(context.Context) error
+	var checkedFiles cachedirlayout.Files
 	if w.Precheck != nil {
+		if cls, ok := CachedirVolume(&pod.Spec, 0, w.Capturer.CacheDir); ok && cls.VolumeType == "emptyDir" {
+			src, err := w.Capturer.resolveUserDataSrc(string(pod.UID), cls)
+			if err == nil {
+				checkedFiles, err = cachedirlayout.BeforeCheck(captureCtx, src)
+			}
+			if err != nil {
+				refused = errors.Is(err, cachedirlayout.ErrCredentialAlias)
+				log.WithError(err).Warn("watcher: cannot check the cachedir files")
+				return
+			}
+		}
 		check = func(ctx context.Context) error {
 			again, err := w.Precheck(ctx, pod)
 			if err != nil {
@@ -369,6 +381,7 @@ func (w *Watcher) runCapture(ctx context.Context, pod *corev1.Pod) {
 		MainContainerID: mainContainerID(pod, 0),
 		HashInput:       hashInput,
 		beforeCommit:    check,
+		checkedFiles:    checkedFiles,
 	}
 	// Resolve GPU metadata from the capture node's labels (best-effort;
 	// empty on lookup failure). GPUType/DriverVersion are display-only;

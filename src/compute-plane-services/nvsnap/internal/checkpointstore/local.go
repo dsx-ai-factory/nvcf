@@ -139,7 +139,7 @@ func (l *Local) Put(ctx context.Context, hash string, sources []CaptureSource, m
 		dst := filepath.Join(treeRoot, src.DstSubpath)
 		copier := treecopy.NewCopier(src.Excludes, nil)
 		if src.SkipCredentials {
-			copier.SetCachedir(src.BeforeCommit)
+			copier.SetCachedir(src.CheckedFiles, src.BeforeCommit)
 		}
 		bytes, files, copyErr := copier.Copy(ctx, src.SrcPath, dst)
 		if copyErr != nil {
