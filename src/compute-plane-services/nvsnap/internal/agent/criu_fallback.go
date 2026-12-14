@@ -858,7 +858,7 @@ func (a *Agent) writeCachedirRecord(ctx context.Context, key string, judge func(
 	cms := a.kubeClient.CoreV1().ConfigMaps(a.criuFailedNamespace())
 	name := cachedirRecordName(key)
 	var last error
-	wrote, conflicts := false, 0
+	wrote, conflicts, absentRead := false, 0, false
 	wait := cachedirWriteBackoff
 	for i := 0; i < cachedirWriteAttempts; i++ {
 		if last != nil {
@@ -871,6 +871,12 @@ func (a *Agent) writeCachedirRecord(ctx context.Context, key string, judge func(
 		}
 		rec, err := cms.Get(ctx, name, metav1.GetOptions{})
 		exists := err == nil
+		if apierrors.IsNotFound(err) && wrote && !absentRead {
+			// Absent after a write of this writer that may have landed:
+			// read once more before it is believed.
+			absentRead, last = true, err
+			continue
+		}
 		if apierrors.IsNotFound(err) {
 			rec = &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: name, Labels: map[string]string{"app.kubernetes.io/managed-by": "nvsnap"}}}
 		} else if err != nil {
@@ -896,8 +902,9 @@ func (a *Agent) writeCachedirRecord(ctx context.Context, key string, judge func(
 		case err == nil:
 			return cachedirLanded, nil
 		case apierrors.IsConflict(err) || apierrors.IsAlreadyExists(err):
-			// Not written: read again soon, on the conflicts' own budget.
-			last = nil
+			// Read again soon, on the conflicts' own budget. Not known to
+			// be unwritten: a retried PUT meets its own commit (wrote).
+			wrote, last = true, nil
 			if conflicts++; conflicts >= cachedirConflictAttempts {
 				// A conflict can be committed (a PUT retried by the client
 				// meets its own first commit): one more read judges it

@@ -240,7 +240,9 @@ the generation the record names. A claim whose write stays unknown captures noth
 record is this one's only when it holds that token, whatever the API answered. A write can be committed and still be
 answered with a conflict (client-go sends a PUT answered 5xx with Retry-After again, and the retry meets the first
 one's commit), so the answers never decide it. A write that runs out of its conflict budget reads the record once more
-first: the last conflict may have been committed (`TestCachedirLastConflictCommittedIsOurs`). A claim whose token is
+first: the last conflict may have been committed (`TestCachedirLastConflictCommittedIsOurs`). A conflict counts as a
+write that may have landed, and a record read as absent right after such a write is read once more before it is
+believed (`TestSweepCachedirRecordWritesUnderFaults`). A claim whose token is
 still not in the record is not there: the pod is asked again on its next event (`cachedirClaimAgain`). The end of a
 capture (complete or released) names the claim's token too: a delayed end of an earlier claim never writes through a
 later claim of the same rank, even one of the same node (`TestCachedirDelayedEndNeverWritesThroughALaterClaim`). `TestCachedirConflictStormEndsWithEveryRankComplete`
