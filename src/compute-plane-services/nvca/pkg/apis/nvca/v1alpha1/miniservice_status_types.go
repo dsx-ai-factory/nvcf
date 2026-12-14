@@ -37,6 +37,9 @@ const (
 	MiniServiceConditionObjectsHealthy    = "ObjectsHealthy"
 	MiniServiceConditionWorkersHealthy    = "WorkersHealthy"
 	MiniServiceConditionCleanupSuccessful = "CleanupSuccessful"
+	// MiniServiceConditionWorkerReadyOnce is True once the worker container has been ready at least once.
+	// It is never set back to False.
+	MiniServiceConditionWorkerReadyOnce = "WorkerReadyOnce"
 )
 
 const (
@@ -56,6 +59,8 @@ const (
 	MiniServiceStatusReasonDegradedWorkload = "DegradedWorkload"
 	// When some worker pods are degraded.
 	MiniServiceStatusReasonDegradedWorker = "DegradedWorker"
+	// When the worker is unhealthy but the instance is kept because RetainFailedInstances is enabled.
+	MiniServiceStatusReasonWorkerUnhealthyRetained = "WorkerUnhealthyRetained"
 	// When some objects were pending for too long.
 	MiniServiceStatusReasonPendingTimeout = "ObjectsTimedOutPending"
 	// Waiting on objects to be ready.
