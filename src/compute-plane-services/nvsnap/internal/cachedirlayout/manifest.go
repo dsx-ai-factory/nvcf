@@ -10,6 +10,7 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+	"unicode/utf8"
 )
 
 // ManifestFormat is the format of a cachedir capture's manifest.
@@ -108,7 +109,7 @@ func CheckManifest(m Manifest, consumers []string) error {
 		if !under(l, true) {
 			return fmt.Errorf("link %s is not inside a compile cache", l)
 		}
-		if target == "" || len(target) > PathMax || strings.ContainsRune(target, 0) {
+		if target == "" || len(target) > PathMax || strings.ContainsRune(target, 0) || !utf8.ValidString(target) {
 			return fmt.Errorf("link %s has no usable target", l)
 		}
 	}
@@ -119,7 +120,7 @@ func CheckManifest(m Manifest, consumers []string) error {
 		if _, ok := m.Links[l]; !ok {
 			return fmt.Errorf("%s resolves, but is not a link of the manifest", l)
 		}
-		if !path.IsAbs(r) || len(r) > PathMax || strings.ContainsRune(r, 0) {
+		if !path.IsAbs(r) || len(r) > PathMax || strings.ContainsRune(r, 0) || !utf8.ValidString(r) {
 			return fmt.Errorf("link %s resolves to %q, not an absolute path", l, r)
 		}
 	}
@@ -276,9 +277,10 @@ func SeedLinkTarget(l string, m Manifest, root string) string {
 }
 
 // ValidPath refuses a manifest path that is not clean, slash-separated and
-// under the cachedir, or with a name past NameMax.
+// under the cachedir, not UTF-8 (encoding/json would record another name),
+// or with a name past NameMax.
 func ValidPath(p string) error {
-	if p == "" || len(p) > PathMax || strings.ContainsRune(p, 0) || !filepath.IsLocal(p) || path.Clean(p) != p || strings.Contains(p, "\\") {
+	if p == "" || len(p) > PathMax || strings.ContainsRune(p, 0) || !utf8.ValidString(p) || !filepath.IsLocal(p) || path.Clean(p) != p || strings.Contains(p, "\\") {
 		return fmt.Errorf("%q is not a path in the cachedir", p)
 	}
 	for _, c := range strings.Split(p, "/") {

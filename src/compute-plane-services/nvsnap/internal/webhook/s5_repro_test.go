@@ -96,8 +96,9 @@ func TestS5ConfigMapHFModulesCacheIsWritableAtRestore(t *testing.T) {
 
 // A scratch path from a Secret cannot be read (no secrets RBAC): the pod is
 // not a cachedir candidate, at capture and at restore alike, and says why.
-// An envFrom secretRef is taken to bind no scratch name (cacheScratchFor):
-// the pod keeps its cachedir, and an explicit binding decides the value.
+// An envFrom secretRef may bind the scratch name (its keys are never
+// read): the scratch place is mounted writable, at capture and at
+// restore, unless a binding after it decides the value (cacheScratchFor).
 func TestS5SecretScratchPathSkipsTheCachedir(t *testing.T) {
 	m, pod := s5Mutator(), s5Pod(corev1.Container{Env: []corev1.EnvVar{{Name: "HF_MODULES_CACHE", ValueFrom: &corev1.EnvVarSource{
 		SecretKeyRef: &corev1.SecretKeySelector{LocalObjectReference: corev1.LocalObjectReference{Name: "engine-secrets"}, Key: "modules"}}}}})
@@ -108,21 +109,34 @@ func TestS5SecretScratchPathSkipsTheCachedir(t *testing.T) {
 		t.Errorf("restore of a pod whose scratch path is in a Secret: %v", err)
 	}
 	secretRef := corev1.EnvFromSource{SecretRef: &corev1.SecretEnvSource{LocalObjectReference: corev1.LocalObjectReference{Name: "engine-secrets"}}}
-	for name, c := range map[string]corev1.Container{
-		"envFrom secretRef alone": {EnvFrom: []corev1.EnvFromSource{secretRef}},
-		"explicit after it":       {EnvFrom: []corev1.EnvFromSource{secretRef}, Env: []corev1.EnvVar{{Name: "HF_MODULES_CACHE", Value: s5Modules}}},
+	prefixed := corev1.EnvFromSource{Prefix: "APP_", SecretRef: &corev1.SecretEnvSource{LocalObjectReference: corev1.LocalObjectReference{Name: "engine-secrets"}}}
+	for name, tc := range map[string]struct {
+		c        corev1.Container
+		skip     bool
+		writable bool
+	}{
+		"envFrom secretRef alone":              {c: corev1.Container{EnvFrom: []corev1.EnvFromSource{secretRef}}, writable: true},
+		"a literal outside after it":           {c: corev1.Container{EnvFrom: []corev1.EnvFromSource{secretRef}, Env: []corev1.EnvVar{{Name: "HF_MODULES_CACHE", Value: "/elsewhere"}}}},
+		"explicit after it":                    {c: corev1.Container{EnvFrom: []corev1.EnvFromSource{secretRef}, Env: []corev1.EnvVar{{Name: "HF_MODULES_CACHE", Value: s5Modules}}}, writable: true},
+		"a prefix no scratch name starts with": {c: corev1.Container{EnvFrom: []corev1.EnvFromSource{prefixed}}},
 	} {
-		m, pod := s5Mutator(), s5Pod(c)
-		if captureDecoration(m, pod) == nil {
-			t.Errorf("%s: not decorated for capture", name)
+		m, pod := s5Mutator(), s5Pod(tc.c)
+		if got := captureDecoration(m, pod) == nil; got != tc.skip {
+			t.Errorf("%s: skipped at capture %v, want %v", name, got, tc.skip)
 		}
 		patches, err := s5Restore(t, m, pod)
+		if tc.skip {
+			if !errors.Is(err, errCachedirNotDecorated) || !strings.Contains(err.Error(), "scratch-path-from-secret") {
+				t.Errorf("%s: restore %v, want skipped with scratch-path-from-secret", name, err)
+			}
+			continue
+		}
 		if err != nil {
 			t.Errorf("%s: %v", name, err)
 			continue
 		}
-		if want := len(c.Env) > 0; writableAt(t, pod, patches, s5Modules) != want {
-			t.Errorf("%s: scratch writable %v, want %v", name, !want, want)
+		if writableAt(t, pod, patches, s5Modules) != tc.writable {
+			t.Errorf("%s: scratch writable %v, want %v", name, !tc.writable, tc.writable)
 		}
 	}
 }

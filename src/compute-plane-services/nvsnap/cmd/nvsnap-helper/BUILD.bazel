@@ -27,6 +27,7 @@ go_binary(
 go_test(
     name = "nvsnap-helper_test",
     srcs = [
+        "cr6cc_owned_link_test.go",
         "ext1213_copy_test.go",
         "ext1213_hardlink_test.go",
         "main_test.go",
@@ -71,6 +72,7 @@ go_test(
         "seed_race_kinds_test.go",
         "ext1213_copy_test.go",
         "ext1213_hardlink_test.go",
+        "cr6cc_owned_link_test.go",
     ],
     deps = [
         "//src/compute-plane-services/nvsnap/internal/cachedirlayout",

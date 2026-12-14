@@ -190,7 +190,7 @@ func TestS3TakeoverBetweenWriteAndRecordIsNeverMarked(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		rec.Data["node.1"], rec.Data["startedAt.1"] = "n1", time.Now().UTC().Format(time.RFC3339)
+		rec.Data["node.1"], rec.Data["startedAt.1"], rec.Data["claim.1"] = "n1", time.Now().UTC().Format(time.RFC3339), "n1-claim"
 		if _, err := cms.Update(context.Background(), rec, metav1.UpdateOptions{}); err != nil {
 			t.Fatal(err)
 		}
@@ -417,7 +417,7 @@ func TestS3TakeoverDropsOnlyWhatTheWriterWrote(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		rec.Data["node.1"], rec.Data["startedAt.1"] = "n1", time.Now().UTC().Format(time.RFC3339)
+		rec.Data["node.1"], rec.Data["startedAt.1"], rec.Data["claim.1"] = "n1", time.Now().UTC().Format(time.RFC3339), "n1-claim"
 		if _, err := cms.Update(context.Background(), rec, metav1.UpdateOptions{}); err != nil {
 			t.Fatal(err)
 		}

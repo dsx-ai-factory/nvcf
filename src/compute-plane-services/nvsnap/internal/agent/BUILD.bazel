@@ -226,6 +226,7 @@ go_test(
         "cold_start_test.go",
         "companion_tools_test.go",
         "confined_fs_test.go",
+        "cr6cc_claim_test.go",
         "criu_auto_restore_test.go",
         "criu_companion_slots_test.go",
         "criu_companion_test.go",
@@ -684,6 +685,7 @@ go_test(
         "ext1213_install_test.go",
         "cachedir_cas_test.go",
         "ext23099_stale_test.go",
+        "cr6cc_claim_test.go",
     ],
     env = {"NVSNAP_HELPER_RLOCATION": "$(rlocationpath //src/compute-plane-services/nvsnap/cmd/nvsnap-helper)"},  # keep
     deps = [

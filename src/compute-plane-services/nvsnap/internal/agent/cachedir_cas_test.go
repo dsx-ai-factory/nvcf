@@ -62,23 +62,23 @@ func TestCachedirConflictStormEndsWithEveryRankComplete(t *testing.T) {
 		go func(i int) {
 			defer wg.Done()
 			c := &criuAutoRestorer{a: agents[i]}
-			ok, err := c.claimCachedirRank(context.Background(), "k", i, now)
+			tok, err := c.claimCachedirRank(context.Background(), "k", i, now)
 			for asked := 0; err != nil && cachedirClaimAgain(err) && asked < 20; asked++ {
 				count("claim:again")
-				ok, err = c.claimCachedirRank(context.Background(), "k", i, now)
+				tok, err = c.claimCachedirRank(context.Background(), "k", i, now)
 			}
 			if err != nil {
 				count("claim:unknown")
 				return
 			}
-			if !ok {
+			if tok == "" {
 				count("claim:other")
 				return
 			}
-			end, _ := c.endCachedirRank(context.Background(), "k", i, 1, "g"+strconv.Itoa(i), true)
+			end, _ := c.endCachedirRank(context.Background(), "k", i, tok, 1, "g"+strconv.Itoa(i), true)
 			for asked := 0; end == cachedirUnknown && asked < 20; asked++ {
 				count("end:again")
-				end, _ = c.endCachedirRank(context.Background(), "k", i, 1, "g"+strconv.Itoa(i), true)
+				end, _ = c.endCachedirRank(context.Background(), "k", i, tok, 1, "g"+strconv.Itoa(i), true)
 			}
 			count("end:" + end.String())
 		}(i)

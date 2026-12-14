@@ -13,12 +13,13 @@ func helper() { x := 1; _ = x; Check() }
 func viaMethod(a *A) { a.m() }
 func (a *A) m() { Check() }
 func shadowed() { Check := func() {}; Check() }
+func qualified() { Check := 1; _ = Check; rootfsonly.Check() }
 func none() { other() }
 func other() {}
 func viaValue() { run(helper) }
 `)
 	files := map[string][]byte{"p.go": src}
-	got, err := Unreached(files, []string{"direct", "viaHelper", "viaMethod", "viaValue", "none", "shadowed", "missing"}, []string{"Unshadowed", "Check"})
+	got, err := Unreached(files, []string{"direct", "viaHelper", "viaMethod", "viaValue", "none", "shadowed", "qualified", "missing"}, []string{"Unshadowed", "Check"})
 	if err != nil {
 		t.Fatal(err)
 	}

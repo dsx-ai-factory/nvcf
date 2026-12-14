@@ -102,6 +102,20 @@ func TestCheckManifest(t *testing.T) {
 			m.Files = append(m.Files, ManifestFile{Path: "cache/torchinductor/l/x", Size: 1})
 			return m
 		}, "under the link"},
+		// encoding/json writes U+FFFD for an invalid byte: the name read
+		// back is another name.
+		"a name that is not UTF-8": {func(m Manifest) Manifest {
+			m.Files = append(m.Files, ManifestFile{Path: "cache/torchinductor/k\xff.so", Size: 1})
+			return m
+		}, "not a path in the cachedir"},
+		"a link target that is not UTF-8": {func(m Manifest) Manifest {
+			m.Links = map[string]string{"cache/torchinductor/l": "k\xff.so"}
+			return m
+		}, "no usable target"},
+		"a resolved place that is not UTF-8": {func(m Manifest) Manifest {
+			m.Root, m.Resolved = "/opt/nvsnap", map[string]string{"cache/torchinductor/l": "/opt/nvsnap/cache/torchinductor/k\xff.so"}
+			return m
+		}, "not an absolute path"},
 		"long name": {func(m Manifest) Manifest {
 			m.Files = append(m.Files, ManifestFile{Path: "cache/torchinductor/" + strings.Repeat("n", NameMax+1), Size: 1})
 			return m

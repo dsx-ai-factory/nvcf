@@ -899,6 +899,12 @@ func (a *Agent) writeCachedirRecord(ctx context.Context, key string, judge func(
 			// Not written: read again soon, on the conflicts' own budget.
 			last = nil
 			if conflicts++; conflicts >= cachedirConflictAttempts {
+				// A conflict can be committed (a PUT retried by the client
+				// meets its own first commit): one more read judges it
+				// before the write is called contended.
+				if out, ok := a.judgeCachedirRecordOnce(ctx, name, judge); ok {
+					return out, nil
+				}
 				i = cachedirWriteAttempts // out of the loop: unknown
 				continue
 			}
@@ -919,6 +925,30 @@ func (a *Agent) writeCachedirRecord(ctx context.Context, key string, judge func(
 	return cachedirUnknown, fmt.Errorf("the write of record %s is not settled after %d attempts: %w", name, cachedirWriteAttempts, last)
 }
 
+// judgeCachedirRecordOnce reads the record once and judges it as a
+// write that may have landed: true with the outcome when the judge
+// settles it (landed or another's), false when the write is still to do
+// or the read failed.
+func (a *Agent) judgeCachedirRecordOnce(ctx context.Context, name string, judge func(d map[string]string, wrote bool) cachedirJudgement) (cachedirWrite, bool) {
+	rec, err := a.kubeClient.CoreV1().ConfigMaps(a.criuFailedNamespace()).Get(ctx, name, metav1.GetOptions{})
+	d := map[string]string{}
+	switch {
+	case err == nil:
+		if rec.Data != nil {
+			d = rec.Data
+		}
+	case !apierrors.IsNotFound(err):
+		return cachedirUnknown, false
+	}
+	switch judge(d, true) {
+	case judgeLanded:
+		return cachedirLanded, true
+	case judgeOther:
+		return cachedirOther, true
+	}
+	return cachedirUnknown, false
+}
+
 // errCachedirContended: a record write ran out of its conflict budget,
 // its last read not holding it. A claim knows its own by its token, so a
 // claim that ends so is not in the record and is asked again
@@ -935,10 +965,12 @@ func cachedirClaimAgain(err error) bool {
 
 // claimCachedirRank makes this node the capturer of rank ordinal of key's
 // cachedir: it creates the record or takes the rank over when nobody
-// captured it or its capture went stale. False when another node holds or
-// completed it. A claim whose write is not settled (writeCachedirRecord)
-// is an error: nothing is captured, and a claim that did land goes stale.
-func (c *criuAutoRestorer) claimCachedirRank(ctx context.Context, key string, ordinal int, now time.Time) (bool, error) {
+// captured it or its capture went stale. It returns the claim's token,
+// which the end of this capture must name (endCachedirRank); "" when
+// another node holds or completed it. A claim whose write is not settled
+// (writeCachedirRecord) is an error: nothing is captured, and a claim
+// that did land goes stale.
+func (c *criuAutoRestorer) claimCachedirRank(ctx context.Context, key string, ordinal int, now time.Time) (string, error) {
 	n := strconv.Itoa(ordinal)
 	node, stamp := c.a.config.NodeName, now.UTC().Format(time.RFC3339)
 	// This claim's own token: a claim in the record carrying it is this
@@ -970,26 +1002,31 @@ func (c *criuAutoRestorer) claimCachedirRank(ctx context.Context, key string, or
 		delete(d, "gen."+n)
 	})
 	if out == cachedirUnknown {
-		return false, fmt.Errorf("claim rank %d: %w", ordinal, err)
+		return "", fmt.Errorf("claim rank %d: %w", ordinal, err)
 	}
-	return out == cachedirLanded, nil
+	if out != cachedirLanded {
+		return "", nil
+	}
+	return nonce, nil
 }
 
-// endCachedirRank records the end of this node's capture of rank ordinal:
-// complete with its bytes and generation (the digest of its manifest,
-// cachedirGeneration), or released for another pod to capture. The write
-// is settled by reading the record back (writeCachedirRecord):
-//   - cachedirLanded: complete, the record names this node and gen; a
-//     release, the rank no longer names this node;
+// endCachedirRank records the end of the capture of rank ordinal that
+// claimed it with token (claimCachedirRank): complete with its bytes and
+// generation (the digest of its manifest, cachedirGeneration), or
+// released for another pod to capture. Only the claim holding token is
+// ended: a later claim of the rank, of this node or another, is not this
+// capture's, and a delayed end never writes through it. The write is
+// settled by reading the record back (writeCachedirRecord):
+//   - cachedirLanded: complete, the record holds this claim with gen; a
+//     release, the rank no longer holds this claim;
 //   - cachedirOther: the rank was taken over; nothing is recorded, and the
 //     capture is not the rank's;
 //   - cachedirUnknown (with err): not known. Asked again, it settles: a
 //     record that already says what this end writes is cachedirLanded.
-func (c *criuAutoRestorer) endCachedirRank(ctx context.Context, key string, ordinal int, bytes int64, gen string, ok bool) (cachedirWrite, error) {
+func (c *criuAutoRestorer) endCachedirRank(ctx context.Context, key string, ordinal int, token string, bytes int64, gen string, ok bool) (cachedirWrite, error) {
 	n := strconv.Itoa(ordinal)
-	node := c.a.config.NodeName
 	return c.a.writeCachedirRecord(ctx, key, func(d map[string]string, wrote bool) cachedirJudgement {
-		mine := d["node."+n] == node
+		mine := token != "" && d["claim."+n] == token
 		switch {
 		case ok && mine && d["rank."+n] == cachedirComplete && d["format."+n] == cachedirFormat && d["gen."+n] == gen:
 			return judgeLanded
@@ -1160,8 +1197,8 @@ func (c *criuAutoRestorer) captureFallbackRank(ctx context.Context, pod *corev1.
 		log.WithField("env", denialNames(denied)).Warn("CRIU fallback: the pod points env into the cachedir where a credential may be kept; not capturing it")
 		return false, nil
 	}
-	ok, err := c.claimCachedirRank(ctx, key, ordinal, time.Now())
-	if err != nil || !ok {
+	token, err := c.claimCachedirRank(ctx, key, ordinal, time.Now())
+	if err != nil || token == "" {
 		// A claim that lost every race on the shared record wrote
 		// nothing: the pod is asked again on a later event.
 		return cachedirClaimAgain(err), err
@@ -1171,7 +1208,7 @@ func (c *criuAutoRestorer) captureFallbackRank(ctx context.Context, pod *corev1.
 	release := func(why string) {
 		// Unknown: a release that did not land leaves the rank capturing
 		// until it goes stale (cachedirCaptureStale) and is claimed again.
-		if out, err := c.endCachedirRank(context.WithoutCancel(ctx), key, ordinal, 0, "", false); out == cachedirUnknown {
+		if out, err := c.endCachedirRank(context.WithoutCancel(ctx), key, ordinal, token, 0, "", false); out == cachedirUnknown {
 			log.WithError(err).Warn("CRIU fallback: cannot release the rank " + why)
 		}
 	}
@@ -1206,7 +1243,7 @@ func (c *criuAutoRestorer) captureFallbackRank(ctx context.Context, pod *corev1.
 	// a pod of this node admitted with gen has it marked by the held path
 	// (publishHeldCachedir), which marks only the generation the record
 	// names.
-	end, err := c.endCachedirRank(context.WithoutCancel(ctx), key, ordinal, man.Bytes, gen, true)
+	end, err := c.endCachedirRank(context.WithoutCancel(ctx), key, ordinal, token, man.Bytes, gen, true)
 	for end == cachedirUnknown {
 		log.WithError(err).WithField("capture", id).Warn("CRIU fallback: not known whether the rank is recorded complete; the capture is kept unmarked and the record asked again")
 		cachedirRecordUnsettled(id, gen)
@@ -1215,7 +1252,7 @@ func (c *criuAutoRestorer) captureFallbackRank(ctx context.Context, pod *corev1.
 		case <-ctx.Done():
 			return false, fmt.Errorf("record the rank complete: %w", errors.Join(err, ctx.Err()))
 		}
-		end, err = c.endCachedirRank(context.WithoutCancel(ctx), key, ordinal, man.Bytes, gen, true)
+		end, err = c.endCachedirRank(context.WithoutCancel(ctx), key, ordinal, token, man.Bytes, gen, true)
 	}
 	if end == cachedirOther {
 		// Not the rank's: never marked, and gone from the node.
@@ -1224,9 +1261,10 @@ func (c *criuAutoRestorer) captureFallbackRank(ctx context.Context, pod *corev1.
 		return false, nil
 	}
 	if err := c.a.publishCachedirOf(id, gen); err != nil {
-		// Recorded but not markable here: released for a recapture.
+		// Recorded but not markable here: released for a recapture, which
+		// a later event of the pod asks for.
 		c.a.invalidateCachedirCapture(id, gen, err)
-		return false, fmt.Errorf("mark the capture ready: %w", err)
+		return true, fmt.Errorf("mark the capture ready: %w", err)
 	}
 	if c.a.config.CatalogURL != "" {
 		rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)

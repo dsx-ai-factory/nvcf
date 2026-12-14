@@ -322,12 +322,13 @@ func recordSites(t *testing.T) map[string]recordSite {
 		}
 		return cachedirOther, nil
 	}
-	mine := map[string]string{"rank.0": cachedirCapturing, "node.0": "n0", "startedAt.0": now.UTC().Format(time.RFC3339)}
+	asToken := func(tok string, err error) (cachedirWrite, error) { return asBool(tok != "", err) }
+	mine := map[string]string{"rank.0": cachedirCapturing, "node.0": "n0", "startedAt.0": now.UTC().Format(time.RFC3339), "claim.0": "tok0"}
 	return map[string]recordSite{
 		"claim, creating the record": {
 			start: nil,
 			write: func(c *criuAutoRestorer) (cachedirWrite, error) {
-				return asBool(c.claimCachedirRank(context.Background(), "k", 0, now))
+				return asToken(c.claimCachedirRank(context.Background(), "k", 0, now))
 			},
 			want:  map[string]string{"rank.0": cachedirCapturing, "node.0": "n0", "startedAt.0": now.UTC().Format(time.RFC3339)},
 			taken: cachedirOther,
@@ -335,7 +336,7 @@ func recordSites(t *testing.T) map[string]recordSite {
 		"claim, taking a stale rank over": {
 			start: map[string]string{"rank.0": cachedirCapturing, "node.0": "n2", "startedAt.0": stale},
 			write: func(c *criuAutoRestorer) (cachedirWrite, error) {
-				return asBool(c.claimCachedirRank(context.Background(), "k", 0, now))
+				return asToken(c.claimCachedirRank(context.Background(), "k", 0, now))
 			},
 			want:  map[string]string{"rank.0": cachedirCapturing, "node.0": "n0", "startedAt.0": now.UTC().Format(time.RFC3339)},
 			taken: cachedirOther,
@@ -343,7 +344,7 @@ func recordSites(t *testing.T) map[string]recordSite {
 		"end, complete": {
 			start: mine,
 			write: func(c *criuAutoRestorer) (cachedirWrite, error) {
-				return c.endCachedirRank(context.Background(), "k", 0, 5, "g1", true)
+				return c.endCachedirRank(context.Background(), "k", 0, "tok0", 5, "g1", true)
 			},
 			want:  map[string]string{"rank.0": cachedirComplete, "node.0": "n0", "gen.0": "g1", "bytes.0": "5", "format.0": cachedirFormat},
 			taken: cachedirOther,
@@ -351,7 +352,7 @@ func recordSites(t *testing.T) map[string]recordSite {
 		"end, released": {
 			start: mine,
 			write: func(c *criuAutoRestorer) (cachedirWrite, error) {
-				return c.endCachedirRank(context.Background(), "k", 0, 0, "", false)
+				return c.endCachedirRank(context.Background(), "k", 0, "tok0", 0, "", false)
 			},
 			want: map[string]string{"rank.0": "", "node.0": ""},
 			// Released, then claimed by another node: the rank no longer
@@ -531,13 +532,13 @@ func TestCachedirRecordWriteBacksOffAndStopsWithItsContext(t *testing.T) {
 	t.Cleanup(func() { cachedirWriteBackoff, cachedirWriteBackoffMax = b, m })
 	cachedirWriteBackoff, cachedirWriteBackoffMax = 10*time.Millisecond, 40*time.Millisecond
 	failing := func(t *testing.T) *criuAutoRestorer {
-		a, cs := fallbackAgent(t, record(cachedirRecordName("k"), map[string]string{"rank.0": cachedirCapturing, "node.0": "n0", "startedAt.0": time.Now().UTC().Format(time.RFC3339)}))
+		a, cs := fallbackAgent(t, record(cachedirRecordName("k"), map[string]string{"rank.0": cachedirCapturing, "node.0": "n0", "claim.0": "tok0", "startedAt.0": time.Now().UTC().Format(time.RFC3339)}))
 		cs.PrependReactor("update", "configmaps", func(k8stesting.Action) (bool, runtime.Object, error) { return true, nil, errLost })
 		return &criuAutoRestorer{a: a}
 	}
 	// 10+20+40+40+40 ms between six attempts.
 	start := time.Now()
-	if out, err := failing(t).endCachedirRank(context.Background(), "k", 0, 5, "g1", true); out != cachedirUnknown || err == nil {
+	if out, err := failing(t).endCachedirRank(context.Background(), "k", 0, "tok0", 5, "g1", true); out != cachedirUnknown || err == nil {
 		t.Fatalf("got %v %v, want unknown", out, err)
 	}
 	if took := time.Since(start); took < 150*time.Millisecond {
@@ -545,7 +546,7 @@ func TestCachedirRecordWriteBacksOffAndStopsWithItsContext(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	out, err := failing(t).endCachedirRank(ctx, "k", 0, 5, "g1", true)
+	out, err := failing(t).endCachedirRank(ctx, "k", 0, "tok0", 5, "g1", true)
 	if out != cachedirUnknown || !errors.Is(err, context.Canceled) || !errors.Is(err, errLost) {
 		t.Errorf("with its context ended: %v %v; want unknown with the write's and the context's errors", out, err)
 	}
@@ -602,7 +603,7 @@ func TestCachedirRecordWriteConflictsHaveTheirOwnBudget(t *testing.T) {
 		conflicts int
 		want      cachedirWrite
 	}{{3 * cachedirWriteAttempts, cachedirLanded}, {1 << 30, cachedirUnknown}} {
-		a, cs := fallbackAgent(t, record(cachedirRecordName("k"), map[string]string{"rank.0": cachedirCapturing, "node.0": "n0", "startedAt.0": time.Now().UTC().Format(time.RFC3339)}))
+		a, cs := fallbackAgent(t, record(cachedirRecordName("k"), map[string]string{"rank.0": cachedirCapturing, "node.0": "n0", "claim.0": "tok0", "startedAt.0": time.Now().UTC().Format(time.RFC3339)}))
 		writes := 0
 		cs.PrependReactor("update", "configmaps", func(k8stesting.Action) (bool, runtime.Object, error) {
 			if writes++; writes <= tc.conflicts {
@@ -610,7 +611,7 @@ func TestCachedirRecordWriteConflictsHaveTheirOwnBudget(t *testing.T) {
 			}
 			return false, nil, nil
 		})
-		out, err := (&criuAutoRestorer{a: a}).endCachedirRank(context.Background(), "k", 0, 5, "g1", true)
+		out, err := (&criuAutoRestorer{a: a}).endCachedirRank(context.Background(), "k", 0, "tok0", 5, "g1", true)
 		if out != tc.want {
 			t.Errorf("%d conflicts: %v %v, want %v", tc.conflicts, out, err, tc.want)
 		}

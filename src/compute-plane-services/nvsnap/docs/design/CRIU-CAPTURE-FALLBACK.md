@@ -238,12 +238,18 @@ the generation the record names. A claim whose write stays unknown captures noth
 (30 min) and is claimed again. A claim carries a token of its own (`claim.N`, random per claim): the claim in the
 record is this one's only when it holds that token, whatever the API answered. A write can be committed and still be
 answered with a conflict (client-go sends a PUT answered 5xx with Retry-After again, and the retry meets the first
-one's commit), so the answers never decide it. A claim that ran out of its conflict budget, its token not in the
-record, is not there: the pod is asked again on its next event (`cachedirClaimAgain`). `TestCachedirConflictStormEndsWithEveryRankComplete`
+one's commit), so the answers never decide it. A write that runs out of its conflict budget reads the record once more
+first: the last conflict may have been committed (`TestCachedirLastConflictCommittedIsOurs`). A claim whose token is
+still not in the record is not there: the pod is asked again on its next event (`cachedirClaimAgain`). The end of a
+capture (complete or released) names the claim's token too: a delayed end of an earlier claim never writes through a
+later claim of the same rank, even one of the same node (`TestCachedirDelayedEndNeverWritesThroughALaterClaim`). `TestCachedirConflictStormEndsWithEveryRankComplete`
 runs 128 ranks against a compare-and-swap fake and ends with every rank complete.
 
 The held path decides on the record as read under the directory lock, as the install does: a record read before the
-lock may be stale. When the directory holds another generation than the one first read, the record is read again under
+lock may be stale. When the directory holds the generation first read, that read decides and the record is not read
+again: if the record moved meanwhile, the node keeps or writes a marker of a generation the record no longer names until
+its next read. That marker never decides what a pod seeds: a pod seeds only the generation it was admitted with
+(`--generation`). When the directory holds another generation than the one first read, the record is read again under
 the lock. If it now names the generation held (this node recaptured and marked it meanwhile), that one is published
 and keeps its marker. If it names another or none, the marker is withdrawn. If it cannot be read, the marker is left as
 it is.
@@ -319,7 +325,9 @@ path in the engine (`root`) and the absolute place each link resolved to (`resol
 (`cachedirlayout.SeedLinkTarget`):
 
 - a place in the cachedir is written under the seed's cachedir path; inside a compile cache that is the consumer path,
-  a link into `current`, so it reaches the seeded copy;
+  a link into `current`, so it reaches the seeded copy; when that consumer is the engine's own (left by a cold
+  start), it reads the engine's file there, never the generation's copy
+  (`TestGenSeedLinkIntoAnOwnedCacheReadsTheEnginesFile`);
 - a place outside the cachedir keeps its absolute path;
 - a walk that fails (a missing entry, a file with more path after it, a loop) is written as the place it failed at
   followed by what was left, so the read fails the same way;
@@ -445,14 +453,9 @@ From the review of b3fc0b64b; none changes what a seed reports before its commit
   names a complete generation, so the engine reads a whole cache either way; only the message is wrong.
 - `mkdirsOpen` and `openToAllAt` ignore `fchmod` errors: a directory the seed created stays owned by the seed's user,
   so a non-root engine fails its own write and recompiles; it never reads a wrong file.
-- A relative link from one compile cache into another reaches this generation's copy, not the engine's own
-  directory, when that consumer path was left by a cold start: the content is the same at seed time and can only
-  drift by the engine's own later writes.
 - A walk that leaves the volume through a link the capture cannot read, comes back into a compile cache and climbs
   out of it with `..`, climbs out of the generation tree after the seed: the agent cannot read outside the volume to
   see the walk (not tested: no such link has been seen in an engine cache).
-- An `envFrom` Secret that binds `HF_MODULES_CACHE` into the scratch place leaves it read-only at restore: accepted
-  and documented; the engine fails its write and does not read wrong code.
 - `siteguard.Unreached` proves a site calls the predicate, not that the decision uses its result: the per-site tests
   check the decision; a data-flow check is out of scope for an AST guard.
 - `cachedirSource` (capture) judges every container and `cachedirMount` (seed) only the main one: a sidecar that

@@ -77,13 +77,14 @@ func reaches(funcs map[string][]*ast.FuncDecl, site string, preds []string) bool
 				switch x := n.(type) {
 				case *ast.CallExpr:
 					var callee string
+					qualified := false // a local name cannot shadow a selector
 					switch f := x.Fun.(type) {
 					case *ast.Ident:
 						callee = f.Name
 					case *ast.SelectorExpr:
-						callee = f.Sel.Name
+						callee, qualified = f.Sel.Name, true
 					}
-					if slices.Contains(preds, callee) && !local[callee] {
+					if slices.Contains(preds, callee) && (qualified || !local[callee]) {
 						found = true
 					}
 				case *ast.Ident:

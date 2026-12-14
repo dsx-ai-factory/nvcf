@@ -44,14 +44,12 @@ func TestCachedirUnusableCaptureReleasesItsRank(t *testing.T) {
 	gens := map[string]string{held: brokenCapture(t, a, held), served: brokenCapture(t, a, served), other: brokenCapture(t, a, other)}
 	c := &criuAutoRestorer{a: a}
 	for i, id := range []string{held, served, other} {
-		if ok, err := c.claimCachedirRank(ctx, "k", i, time.Now()); err != nil || !ok {
-			t.Fatalf("claim %d: %v %v", i, ok, err)
-		}
+		tok := mustClaimRank(t, c, ctx, "k", i, time.Now())
 		gen := gens[id]
 		if id == other {
 			gen = "a-later-recapture"
 		}
-		if _, err := c.endCachedirRank(ctx, "k", i, 5, gen, true); err != nil {
+		if _, err := c.endCachedirRank(ctx, "k", i, tok, 5, gen, true); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -69,9 +67,7 @@ func TestCachedirUnusableCaptureReleasesItsRank(t *testing.T) {
 	if d["rank.2"] != cachedirComplete || d["gen.2"] != "a-later-recapture" {
 		t.Errorf("a rank recorded of another generation was released: %v", d)
 	}
-	if ok, err := c.claimCachedirRank(ctx, "k", 0, time.Now()); err != nil || !ok {
-		t.Errorf("the released rank cannot be claimed: %v %v", ok, err)
-	}
+	mustClaimRank(t, c, ctx, "k", 0, time.Now())
 }
 
 // An unusable capture read before its rank is recorded complete (a peer
@@ -83,16 +79,14 @@ func TestCachedirUnusableCaptureReadEarlyIsReleasedLater(t *testing.T) {
 	id := webhook.FallbackCaptureID("e", 0)
 	gen := brokenCapture(t, a, id)
 	c := &criuAutoRestorer{a: a}
-	if ok, err := c.claimCachedirRank(ctx, "e", 0, time.Now()); err != nil || !ok {
-		t.Fatal(ok, err)
-	}
+	tok := mustClaimRank(t, c, ctx, "e", 0, time.Now())
 	if serves, _ := a.cachedirServed(id, true); serves != nil {
 		t.Fatal("an unusable capture is served")
 	}
 	if d := getRecord(t, a, cachedirRecordName("e")); d["rank.0"] != cachedirCapturing {
 		t.Fatalf("a rank still capturing changed: %v", d)
 	}
-	if _, err := c.endCachedirRank(ctx, "e", 0, 5, gen, true); err != nil {
+	if _, err := c.endCachedirRank(ctx, "e", 0, tok, 5, gen, true); err != nil {
 		t.Fatal(err)
 	}
 	if serves, _ := a.cachedirServed(id, true); serves != nil {
@@ -110,10 +104,8 @@ func TestCachedirInvalidateReleasesOnlyTheJudgedGeneration(t *testing.T) {
 	ctx := context.Background()
 	id := webhook.FallbackCaptureID("j", 0)
 	c := &criuAutoRestorer{a: a}
-	if ok, err := c.claimCachedirRank(ctx, "j", 0, time.Now()); err != nil || !ok {
-		t.Fatal(ok, err)
-	}
-	if _, err := c.endCachedirRank(ctx, "j", 0, 5, "g2", true); err != nil {
+	tok := mustClaimRank(t, c, ctx, "j", 0, time.Now())
+	if _, err := c.endCachedirRank(ctx, "j", 0, tok, 5, "g2", true); err != nil {
 		t.Fatal(err)
 	}
 	a.invalidateCachedirCapture(id, "g1", fmt.Errorf("judged unusable"))
@@ -126,10 +118,8 @@ func TestCachedirInvalidateReleasesOnlyTheJudgedGeneration(t *testing.T) {
 		t.Errorf("the judged generation's rank is kept: %v", d)
 	}
 	// A rank recorded complete with no generation is matched by none.
-	if ok, err := c.claimCachedirRank(ctx, "j", 0, time.Now()); err != nil || !ok {
-		t.Fatal(ok, err)
-	}
-	if _, err := c.endCachedirRank(ctx, "j", 0, 5, "", true); err != nil {
+	tok = mustClaimRank(t, c, ctx, "j", 0, time.Now())
+	if _, err := c.endCachedirRank(ctx, "j", 0, tok, 5, "", true); err != nil {
 		t.Fatal(err)
 	}
 	a.invalidateCachedirCapture(id, "g1", fmt.Errorf("judged unusable"))
@@ -169,10 +159,8 @@ func TestCachedirFetchedUnusableCaptureReleasesItsRank(t *testing.T) {
 	staging := newTestAgent(t, t.TempDir()) // a scratch place to build the staged copy
 	gen := brokenCapture(t, staging, id)
 	c := &criuAutoRestorer{a: a}
-	if ok, err := c.claimCachedirRank(ctx, "f", 0, time.Now()); err != nil || !ok {
-		t.Fatal(ok, err)
-	}
-	if _, err := c.endCachedirRank(ctx, "f", 0, 5, gen, true); err != nil {
+	tok := mustClaimRank(t, c, ctx, "f", 0, time.Now())
+	if _, err := c.endCachedirRank(ctx, "f", 0, tok, 5, gen, true); err != nil {
 		t.Fatal(err)
 	}
 	if err := a.installStagedCachedir(id, filepath.Join(staging.config.CheckpointDir, id), genOf(t, filepath.Join(staging.config.CheckpointDir, id)), recordNames(genOf(t, filepath.Join(staging.config.CheckpointDir, id)))); err == nil {
@@ -219,4 +207,14 @@ func TestCachedirSourceNeedsAWholeMount(t *testing.T) {
 			t.Errorf("%s: %v, want ok %v", tc.name, err, tc.ok)
 		}
 	}
+}
+
+// mustClaimRank claims a rank and returns its claim token.
+func mustClaimRank(t *testing.T, c *criuAutoRestorer, ctx context.Context, key string, ordinal int, now time.Time) string {
+	t.Helper()
+	tok, err := c.claimCachedirRank(ctx, key, ordinal, now)
+	if err != nil || tok == "" {
+		t.Fatalf("claim %s/%d: %q %v", key, ordinal, tok, err)
+	}
+	return tok
 }

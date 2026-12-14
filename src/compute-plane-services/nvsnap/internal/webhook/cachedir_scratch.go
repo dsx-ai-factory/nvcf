@@ -16,7 +16,8 @@ import (
 // Codes a cachedir pod is skipped with when the value a scratch name
 // (CachedirScratchDirs) ends with cannot be read at admission.
 const (
-	// ScratchSkipSecret: the value comes from a Secret (a secretKeyRef).
+	// ScratchSkipSecret: the value comes from a Secret (a secretKeyRef, or
+	// a $(NAME) of a name an envFrom secretRef may bind).
 	// The agent has no secrets RBAC, and none is added.
 	ScratchSkipSecret = "scratch-path-from-secret"
 	// ScratchSkipUnresolved: the value comes from a ConfigMap that cannot
@@ -58,11 +59,18 @@ var errNoKube = errors.New("no kube client")
 // value is not judged, as before: only a value known to point into a
 // scratch place mounts it.
 //
-// An envFrom secretRef binds names admission cannot list. It is taken to
-// bind no scratch name, as CachedirJudge takes it to bind nothing: a
-// Secret would have to hold nvsnap's own scratch path for it to matter,
-// and skipping every pod that takes its keys from a Secret would take the
-// cachedir from most of them.
+// An envFrom source admission cannot read (an envFrom secretRef, whose
+// keys are never read, or a ConfigMap that cannot be read) may bind any
+// name with its prefix, over an earlier binding. Every name already bound
+// with that prefix is then not known: a scratch value expanded from one
+// skips the pod with a code. A scratch name such a ConfigMap may bind
+// skips the pod too. A scratch name an envFrom secretRef may bind gets
+// its scratch place mounted writable instead: the engine may write there,
+// an unused writable place costs nothing, and skipping every pod that
+// takes its keys from a Secret would take the cachedir from most of them.
+// A later binding of the name (main's env, or the env set here) decides
+// it again. A pod never gets a scratch decision from a value the kubelet
+// may not give the engine.
 //
 // A place main mounts itself keeps the pod's mount, as at capture
 // (cacheDirSubdirMounts): a second mount there is rejected. Only a place
@@ -71,7 +79,10 @@ var errNoKube = errors.New("no kube client")
 // rox.
 func (m *Mutator) cacheScratchFor(ctx context.Context, ns string, main *corev1.Container, envs []corev1.EnvVar) cacheScratch {
 	eff, defined := map[string]envBinding{}, map[string]string{}
+	// mayBind: scratch names an envFrom secretRef may have bound last.
+	mayBind := map[string]bool{}
 	set := func(n string, b envBinding) {
+		delete(mayBind, n)
 		eff[n] = b
 		if b.known {
 			defined[n] = b.value
@@ -79,7 +90,17 @@ func (m *Mutator) cacheScratchFor(ctx context.Context, ns string, main *corev1.C
 			delete(defined, n)
 		}
 	}
-	unknownScratch := func(prefix, code string) {
+	// unknownFrom: an envFrom source whose keys cannot be read may bind
+	// any name with its prefix, over an earlier binding: every scratch
+	// name and every name already bound with that prefix is not known
+	// (a $(NAME) of one then expands to an unknown value). A later
+	// binding of the name resolves it again.
+	unknownFrom := func(prefix, code string) {
+		for _, n := range slices.Sorted(maps.Keys(eff)) {
+			if strings.HasPrefix(n, prefix) {
+				set(n, envBinding{code: code})
+			}
+		}
 		for n := range CachedirScratchDirs {
 			if strings.HasPrefix(n, prefix) {
 				set(n, envBinding{code: code})
@@ -108,11 +129,22 @@ func (m *Mutator) cacheScratchFor(ctx context.Context, ns string, main *corev1.C
 				if apierrors.IsNotFound(err) && f.ConfigMapRef.Optional != nil && *f.ConfigMapRef.Optional {
 					continue // the kubelet binds nothing from it
 				}
-				unknownScratch(f.Prefix, ScratchSkipUnresolved)
+				unknownFrom(f.Prefix, ScratchSkipUnresolved)
 				continue
 			}
 			for _, k := range slices.Sorted(maps.Keys(cm.Data)) {
 				set(f.Prefix+k, envBinding{value: cm.Data[k], known: true})
+			}
+		case f.SecretRef != nil:
+			// Its keys are not read (no secrets RBAC, and none is
+			// added): what it binds is not known. A scratch name it may
+			// bind gets its scratch place mounted writable, unless a
+			// later binding decides it.
+			unknownFrom(f.Prefix, ScratchSkipSecret)
+			for n := range CachedirScratchDirs {
+				if strings.HasPrefix(n, f.Prefix) {
+					mayBind[n] = true
+				}
 			}
 		}
 	}
@@ -146,7 +178,7 @@ func (m *Mutator) cacheScratchFor(ctx context.Context, ns string, main *corev1.C
 		}
 	}
 	for _, n := range slices.Sorted(maps.Keys(CachedirScratchDirs)) {
-		if b, ok := eff[n]; ok && !b.known {
+		if b, ok := eff[n]; ok && !b.known && !mayBind[n] {
 			return cacheScratch{skip: b.code, name: n}
 		}
 	}
@@ -157,7 +189,7 @@ func (m *Mutator) cacheScratchFor(ctx context.Context, ns string, main *corev1.C
 			continue // the pod mounts its own volume there
 		}
 		for _, n := range slices.Sorted(maps.Keys(eff)) {
-			if b := eff[n]; b.known && pathUnder(path.Clean(b.value), at) {
+			if b := eff[n]; b.known && pathUnder(path.Clean(b.value), at) || mayBind[n] && CachedirScratchDirs[n] == d {
 				out.mounts = append(out.mounts, corev1.VolumeMount{Name: cacheScratchVolumeName, MountPath: at, SubPath: d})
 				break
 			}
