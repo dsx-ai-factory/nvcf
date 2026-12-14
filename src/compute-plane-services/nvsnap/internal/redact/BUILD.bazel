@@ -13,7 +13,13 @@ go_library(
 
 go_test(
     name = "redact_test",
-    srcs = ["redact_test.go"],
+    srcs = [
+        "redact_gaps_test.go",
+        "redact_test.go",
+    ],
     embed = [":redact"],
-    deps = ["@com_github_sirupsen_logrus//:logrus"],
+    deps = [
+        "@com_github_sirupsen_logrus//:logrus",
+        "@io_k8s_sigs_yaml//:yaml",
+    ],
 )
