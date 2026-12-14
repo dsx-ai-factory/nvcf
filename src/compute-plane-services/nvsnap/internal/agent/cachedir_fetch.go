@@ -253,9 +253,14 @@ func dropCachedirContent(dir string) {
 // (invalidateCachedirCapture), once the lock is let go.
 //
 // A capture of another generation than want (the one the rank record
-// names) is not done either: its marker is withdrawn and the recorded
-// generation fetched in its place.
-func (a *Agent) publishHeldCachedir(id, want string) (done bool, err error) {
+// named when read) is decided on the record read again under the lock
+// (recorded), as installStagedCachedir does: if it now names the
+// generation held, that is published; if it names another, the marker is
+// withdrawn and the recorded generation fetched in its place (none if it
+// names no complete generation); if it cannot be read, the marker is left
+// as it is. A writer that recorded and
+// marked a new generation after want was read keeps its marker.
+func (a *Agent) publishHeldCachedir(id, want string, recorded func() (string, error)) (done bool, err error) {
 	dir := filepath.Join(a.config.CheckpointDir, id)
 	var invalid error
 	var invalidGen string
@@ -276,10 +281,21 @@ func (a *Agent) publishHeldCachedir(id, want string) (done bool, err error) {
 		}
 		return false, a.withdrawCachedirReady(id)
 	}
-	if gen, gerr := cachedirGeneration(dir); gerr != nil || gen != want {
+	gen, gerr := cachedirGeneration(dir)
+	if gerr != nil {
 		return false, a.withdrawCachedirReady(id)
 	}
-	return true, a.publishCachedirLocked(id, want)
+	if gen != want {
+		now, rerr := recorded()
+		cachedirHeldRecordRead(id)
+		switch {
+		case errors.Is(rerr, errNoRecordedGeneration) || rerr == nil && now != gen:
+			return false, a.withdrawCachedirReady(id)
+		case rerr != nil:
+			return false, fmt.Errorf("capture %s: the record cannot be read again: %w", id, rerr)
+		}
+	}
+	return true, a.publishCachedirLocked(id, gen)
 }
 
 // withdrawCachedirMarkerOf withdraws capture id's ready marker if it
@@ -362,7 +378,8 @@ func (a *Agent) ensureCachedirLocal(ctx context.Context, id string) error {
 	ctx = context.WithValue(ctx, cachedirGenKey{}, want)
 	// One fetch of a capture at a time: the next finds it here.
 	defer lockLocalFetch(id)()
-	if done, err := a.publishHeldCachedir(id, want); done || err != nil {
+	recorded := func() (string, error) { return a.recordedCachedirGeneration(ctx, id) }
+	if done, err := a.publishHeldCachedir(id, want, recorded); done || err != nil {
 		if done && err == nil && a.config.CatalogURL != "" {
 			// As EnsureLocal's same-node hit: the catalog may have
 			// forgotten this node since an agent restart.
@@ -390,7 +407,6 @@ func (a *Agent) ensureCachedirLocal(ctx context.Context, id string) error {
 	}
 	// Installed only if the record, read again under the writer's lock,
 	// still names what was downloaded (installStagedCachedir).
-	recorded := func() (string, error) { return a.recordedCachedirGeneration(ctx, id) }
 	if err := a.installStagedCachedir(id, filepath.Join(stage, id), want, recorded); err != nil {
 		return err
 	}
@@ -561,3 +577,7 @@ func forgetCachedirDir(dir string) {
 // cachedirInstallRecordRead runs right after the record read that decides
 // an install, under the capture's directory lock; a test acts there.
 var cachedirInstallRecordRead = func(string) {}
+
+// cachedirHeldRecordRead runs right after publishHeldCachedir reads the
+// record again under the lock; tests set it.
+var cachedirHeldRecordRead = func(string) {}

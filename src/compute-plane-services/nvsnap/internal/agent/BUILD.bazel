@@ -209,6 +209,7 @@ go_test(
         "bundle_tools_test.go",
         "bundle_versions_test.go",
         "cachedir_capture_followups_test.go",
+        "cachedir_cas_test.go",
         "cachedir_fetch_test.go",
         "cachedir_ownership_test.go",
         "cachedir_release_test.go",
@@ -246,6 +247,7 @@ go_test(
         "dump_suspend_test.go",
         "exec_sessions_test.go",
         "ext1213_install_test.go",
+        "ext23099_stale_test.go",
         "failure_logs_test.go",
         "frozen_clock_test.go",
         "fsstore_test.go",
@@ -680,6 +682,8 @@ go_test(
         "s3_gate_test.go",
         "s3_record_write_test.go",
         "ext1213_install_test.go",
+        "cachedir_cas_test.go",
+        "ext23099_stale_test.go",
     ],
     env = {"NVSNAP_HELPER_RLOCATION": "$(rlocationpath //src/compute-plane-services/nvsnap/cmd/nvsnap-helper)"},  # keep
     deps = [

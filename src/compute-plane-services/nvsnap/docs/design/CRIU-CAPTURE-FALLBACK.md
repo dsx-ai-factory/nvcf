@@ -235,7 +235,15 @@ was taken over otherwise. A capturer whose record write is still unknown after t
 and asks again every minute until the write settles: landed, it is marked; taken over, it is dropped. Meanwhile a pod
 on its node admitted with the generation has it marked through the held path (`publishHeldCachedir`), which marks only
 the generation the record names. A claim whose write stays unknown captures nothing; a claim that did land goes stale
-(30 min) and is claimed again.
+(30 min) and is claimed again. A claim that ran out of its conflict budget with every write conflicting wrote nothing:
+the pod is asked again on its next event (`cachedirClaimAgain`). `TestCachedirConflictStormEndsWithEveryRankComplete`
+runs 128 ranks against a compare-and-swap fake and ends with every rank complete.
+
+The held path decides on the record as read under the directory lock, as the install does: a record read before the
+lock may be stale. When the directory holds another generation than the one first read, the record is read again under
+the lock. If it now names the generation held (this node recaptured and marked it meanwhile), that one is published
+and keeps its marker. If it names another or none, the marker is withdrawn. If it cannot be read, the marker is left as
+it is.
 
 Restore, for a rank whose capture is complete:
 

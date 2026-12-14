@@ -468,7 +468,7 @@ func TestCachedirPublishKeepsAMarkerThatIsThere(t *testing.T) {
 		t.Fatal(err)
 	}
 	before, _ := os.Stat(marker)
-	if done, err := a.publishHeldCachedir(id, genOf(t, filepath.Join(a.config.CheckpointDir, id))); !done || err != nil {
+	if done, err := a.publishHeldCachedir(id, genOf(t, filepath.Join(a.config.CheckpointDir, id)), recordNames(genOf(t, filepath.Join(a.config.CheckpointDir, id)))); !done || err != nil {
 		t.Fatalf("publish again: %v, %v", done, err)
 	}
 	after, err := os.Stat(marker)

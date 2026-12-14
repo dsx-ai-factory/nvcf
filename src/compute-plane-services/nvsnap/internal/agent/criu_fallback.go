@@ -912,8 +912,25 @@ func (a *Agent) writeCachedirRecord(ctx context.Context, key string, judge func(
 	}
 	if last == nil {
 		last = fmt.Errorf("the record changed at every write (%d conflicts)", conflicts)
+		if !wrote {
+			// Every write conflicted: none of this node's landed.
+			last = fmt.Errorf("%w (%d conflicts)", errCachedirContended, conflicts)
+		}
 	}
 	return cachedirUnknown, fmt.Errorf("the write of record %s is not settled after %d attempts: %w", name, cachedirWriteAttempts, last)
+}
+
+// errCachedirContended: a record write ran out of its conflict budget
+// with no write of its own that may have landed. Nothing changed, so a
+// claim that ends so is asked again (cachedirClaimAgain).
+var errCachedirContended = errors.New("the record changed at every write, none of these landed")
+
+// cachedirClaimAgain: a claim that failed with err may succeed when the
+// pod is asked again. Only a claim that wrote nothing (every write
+// conflicted) is; a claim whose write may have landed is not, and goes
+// stale if it did.
+func cachedirClaimAgain(err error) bool {
+	return errors.Is(err, errCachedirContended)
 }
 
 // claimCachedirRank makes this node the capturer of rank ordinal of key's
@@ -1140,7 +1157,9 @@ func (c *criuAutoRestorer) captureFallbackRank(ctx context.Context, pod *corev1.
 	}
 	ok, err := c.claimCachedirRank(ctx, key, ordinal, time.Now())
 	if err != nil || !ok {
-		return false, err
+		// A claim that lost every race on the shared record wrote
+		// nothing: the pod is asked again on a later event.
+		return cachedirClaimAgain(err), err
 	}
 	id := webhook.FallbackCaptureID(key, ordinal)
 	start := time.Now()
