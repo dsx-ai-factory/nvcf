@@ -451,6 +451,9 @@ type scanKey struct {
 	container    string
 	restartCount int32
 	run          word
+	// runID is the terminated container's ID: a restart count can reset
+	// (a node restart) and come back to a kept value for another run.
+	runID string
 }
 
 type keptScan struct {
@@ -519,7 +522,8 @@ func (t *tenantScanState) keep(k scanKey, s logScan, now time.Time) {
 // tenantLogScans scans read at once; one that finds no slot free by its
 // deadline is skipped (errScanBusy). A previous run read through to
 // lines is kept tenantScanKeep, by the pod's UID, the container, its
-// restart count and the run: the evidence and the agent's log of one
+// restart count, the run and the terminated container's ID (a previous
+// run with none is not kept): the evidence and the agent's log of one
 // failure read it once.
 func (a *Agent) scanTenantLog(ctx context.Context, pod *corev1.Pod, container string, run word) logScan {
 	restarts, _ := containerRestartCount(pod, container)
@@ -538,8 +542,8 @@ func (a *Agent) scanTenantLog(ctx context.Context, pod *corev1.Pod, container st
 	// The run is named by the live pod's restart count: a run read
 	// through once is not read again (tenantScanKeep).
 	liveRestarts, known := containerRestartCount(live, container)
-	key := scanKey{uid: pod.UID, container: container, restartCount: liveRestarts, run: run}
-	if k, ok := a.tenantScans.get(key, time.Now()); known && ok {
+	key := scanKey{uid: pod.UID, container: container, restartCount: liveRestarts, run: run, runID: lastTerminatedID(live, container)}
+	if k, ok := a.tenantScans.get(key, time.Now()); known && key.runID != "" && ok {
 		s.Signatures, s.Lines, s.LongLines, s.Cut = k.Signatures, k.Lines, k.LongLines, k.Cut
 		return s
 	}
@@ -589,11 +593,24 @@ func (a *Agent) scanTenantLog(ctx context.Context, pod *corev1.Pod, container st
 	// container, which a restart does not change; a current run's log
 	// grows, and the kubelet picks it by its own status, which can change
 	// before the API shows it) when the container did not restart during
-	// the read: the run read is then the one key names.
-	if now, ok := containerRestartCount(after, container); run == runPrevious && known && ok && now == liveRestarts {
+	// the read and the terminated container is named and the same: the
+	// run read is then the one key names.
+	if now, ok := containerRestartCount(after, container); run == runPrevious && known && ok && now == liveRestarts &&
+		key.runID != "" && lastTerminatedID(after, container) == key.runID {
 		a.tenantScans.keep(key, s, time.Now())
 	}
 	return s
+}
+
+// lastTerminatedID is the ID of container's last terminated container in
+// pod (its previous run), or "".
+func lastTerminatedID(pod *corev1.Pod, container string) string {
+	for i := range pod.Status.ContainerStatuses {
+		if cs := &pod.Status.ContainerStatuses[i]; cs.Name == container && cs.LastTerminationState.Terminated != nil {
+			return cs.LastTerminationState.Terminated.ContainerID
+		}
+	}
+	return ""
 }
 
 // currentRunNamed reports whether container's current run in pod is

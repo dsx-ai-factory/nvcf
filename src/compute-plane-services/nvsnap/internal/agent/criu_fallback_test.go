@@ -95,10 +95,13 @@ func withLibrary(p *corev1.Pod) *corev1.Pod {
 	return p
 }
 
+// crashing is p with its engine container in a crash loop: its last run
+// ended with exit, as the kubelet reports it (with the container's ID).
 func crashing(p *corev1.Pod, restarts, exit int32) *corev1.Pod {
 	p.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: "engine", RestartCount: restarts,
-		LastTerminationState: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: exit, Reason: "Error"}},
-		State:                corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "CrashLoopBackOff"}}}}
+		LastTerminationState: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: exit, Reason: "Error",
+			ContainerID: "containerd://engine-" + strconv.Itoa(int(restarts))}},
+		State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "CrashLoopBackOff"}}}}
 	return p
 }
 

@@ -1702,3 +1702,41 @@ func TestRecordLogScanCutStaysPartial(t *testing.T) {
 		t.Errorf("the record's scan %s does not say it was cut", j)
 	}
 }
+
+// A previous run is kept by the terminated container's ID: after a restart
+// count reset (a node restart) the count can come back to a kept value,
+// and that other run is read, not served the earlier one's scan. A
+// previous run with no container ID is read every time.
+func TestScanTenantLog_PreviousRunKeptByContainerID(t *testing.T) {
+	a, cs := fallbackAgent(t)
+	pod := prevScanPod(t, cs)
+	reads := 0
+	body := oomLine + "\n"
+	a.kubeClient = plantedLogs{Interface: cs, read: func(context.Context, string, string, *corev1.PodLogOptions) ([]byte, error) {
+		reads++
+		return []byte(body), nil
+	}}
+	if s := a.scanTenantLog(context.Background(), pod, "engine", runPrevious); s.Lines != 1 || reads != 1 {
+		t.Fatalf("first scan %+v after %d reads", s, reads)
+	}
+	// The same restart count, another terminated container.
+	pod.Status.ContainerStatuses[0].LastTerminationState.Terminated.ContainerID = "containerd://c9"
+	if _, err := cs.CoreV1().Pods("fn").Update(context.Background(), pod, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	body = "line one\nline two\n"
+	if s := a.scanTenantLog(context.Background(), pod, "engine", runPrevious); s.Lines != 2 || len(s.Signatures) != 0 || reads != 2 {
+		t.Errorf("another run at the same restart count: scan %+v after %d reads; want it read", s, reads)
+	}
+	// No container ID: nothing names the run, so it is not kept.
+	pod.Status.ContainerStatuses[0].LastTerminationState.Terminated.ContainerID = ""
+	if _, err := cs.CoreV1().Pods("fn").Update(context.Background(), pod, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		a.scanTenantLog(context.Background(), pod, "engine", runPrevious)
+	}
+	if reads != 4 {
+		t.Errorf("%d reads, want a previous run with no container ID read each time", reads)
+	}
+}
