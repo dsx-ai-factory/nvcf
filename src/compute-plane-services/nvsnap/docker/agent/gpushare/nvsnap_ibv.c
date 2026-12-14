@@ -338,6 +338,14 @@ static void drop(void **arr, int *n, void *x)
 }
 
 
+/* kcmp in this process: 0 not tried yet, 1 it has worked, -1 denied
+ * before it ever worked (a seccomp profile such as RuntimeDefault without
+ * CAP_SYS_PTRACE). Denied from the start keeps main's behaviour (the inv9
+ * decision): NCCL's numbers are taken by number, unproven
+ * (fd-identity-unverified; see by_number). Denied after it worked, a
+ * number stays unproven and counts. */
+static int kcmp_state;
+
 /* 1 when fd is still the file pin holds: the same open file, not only the
  * same number (closed behind the library and reused, it is another); 0
  * when not (or one is closed). A kcmp the process may not make (a seccomp
@@ -348,11 +356,30 @@ static int same_file(int fd, int pin)
     if (fd < 0 || pin < 0) return 0;
     pid_t me = getpid();
     long r = syscall(SYS_kcmp, me, me, KCMP_FILE, fd, pin);
-    if (r >= 0 || errno == EBADF) return r == 0;
-    if (!__atomic_exchange_n(&said, 1, __ATOMIC_SEQ_CST))
-        logf_("fd-identity-unavailable: kcmp: %s: NCCL's RDMA files cannot be told from another user's; "
-              "the capture checks count them", strerror(errno));
+    if (r >= 0 || errno == EBADF) {
+        if (r >= 0) __atomic_store_n(&kcmp_state, 1, __ATOMIC_SEQ_CST);
+        return r == 0;
+    }
+    int e = errno, zero = 0;
+    if (e == EPERM || e == EACCES || e == ENOSYS)
+        __atomic_compare_exchange_n(&kcmp_state, &zero, -1, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+    if (!__atomic_exchange_n(&said, 1, __ATOMIC_SEQ_CST)) {
+        if (__atomic_load_n(&kcmp_state, __ATOMIC_SEQ_CST) == -1)
+            logf_("fd-identity-unverified: kcmp: %s: NCCL's RDMA files are taken by their numbers, unproven, as "
+                  "before the copies", strerror(e));
+        else
+            logf_("fd-identity-unavailable: kcmp: %s: NCCL's RDMA files cannot be told from another user's; "
+                  "the capture checks count them", strerror(e));
+    }
     return -1;
+}
+
+/* 1 when NCCL's number j of c is taken by number, as main did: kcmp was
+ * denied from the start, so no copy was made to prove it by. */
+static int by_number(const struct vctx *c, int j)
+{
+    int fd = c->real ? (j ? c->real->async_fd : c->real->cmd_fd) : -1;
+    return fd >= 0 && c->pin[j] < 0 && __atomic_load_n(&kcmp_state, __ATOMIC_SEQ_CST) == -1;
 }
 
 /* The anonymous-inode kind of fd ("anon_inode:[eventpoll]", say) in
@@ -412,7 +439,7 @@ static void pin_files(struct vctx *c)
         if (c->pin[j] >= 0 && (fstat(c->pin[j], &st) || same_file(fd[j], c->pin[j]) != 1 ||
                                anon_kind(c->pin[j], c->pin_kind[j], sizeof(c->pin_kind[j]))))
             close(c->pin[j]), c->pin[j] = -1;  /* just made: ours */
-        if (fd[j] >= 0 && c->pin[j] < 0)
+        if (fd[j] >= 0 && c->pin[j] < 0 && __atomic_load_n(&kcmp_state, __ATOMIC_SEQ_CST) != -1)
             logf_("%s: no proven copy of file %d (fd table full, or kcmp denied): the capture checks will count it",
                   c->dev.name, fd[j]);
         c->pin_st[j] = st;
@@ -2390,7 +2417,7 @@ static int foreign_files(char *reply, size_t n)
     for (int i = 0; i < n_ctxs; i++) {
         struct vctx *c = ctxs[i];
         int fd[2] = { c->real ? c->real->cmd_fd : -1, c->real ? c->real->async_fd : -1 };
-        for (int j = 0; j < 2; j++) bad += fd[j] >= 0 && !pin_ours(c, j);
+        for (int j = 0; j < 2; j++) bad += fd[j] >= 0 && !pin_ours(c, j) && !by_number(c, j);
     }
     if (bad)
         snprintf(reply, n, "err %d of NCCL's RDMA file number(s) are not NCCL's file any more, or cannot be told "
@@ -3701,7 +3728,9 @@ EXPORT int nvsnap_ibv_doom_if_fenced(void)
  * library made (pin_ours): one closed behind this library and reused by
  * another file (another verbs device, say), or a copy whose number the app
  * got back for its own file, is left out, so the checks count it and
- * refuse. fds may be NULL with max 0, to ask how many. -1 once tainted:
+ * refuse. With kcmp denied from the start (by_number) no copy exists, and
+ * a context's numbers are listed as they are, unproven, as main did. fds
+ * may be NULL with max 0, to ask how many. -1 once tainted:
  * no list may be taken for NCCL's. */
 EXPORT int nvsnap_ibv_fds(int *fds, int max)
 {
@@ -3714,6 +3743,11 @@ EXPORT int nvsnap_ibv_fds(int *fds, int max)
         if (!c->real) continue;
         int fd[2] = { c->real->cmd_fd, c->real->async_fd };
         for (int j = 0; j < 2; j++) {
+            if (by_number(c, j)) {  /* kcmp denied from the start: as main */
+                if (k < max) fds[k] = fd[j];
+                k++;
+                continue;
+            }
             if (!pin_ours(c, j)) continue;
             if (k < max) fds[k] = fd[j];
             k++;
