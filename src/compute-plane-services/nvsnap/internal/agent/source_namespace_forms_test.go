@@ -82,9 +82,33 @@ func TestRegistrationSchema_EverySearchPathFormOfTheSourceNamespace(t *testing.T
 			}
 		}
 	}
-	for _, v := range []string{"mooncake-master", "tcp://mooncake-master:5557", "mooncake-master.ab", "model.a.example.com", "Qwen3.a b", "/models/.a"} {
+	for _, v := range []string{"mooncake-master", "tcp://mooncake-master:5557", "mooncake-master.ab", "model.a.example.com", "Qwen3.ab c", "/models/.a"} {
 		if _, err := moveSpec(t, func(m map[string]any) { runtimeData(m)["grpc_service"] = v }, "b"); err != nil {
 			t.Errorf("data %s, no name of the source namespace, into b: %v", v, err)
+		}
+	}
+	// Review of 2de5a983d, F4: the name ends at any byte that cannot
+	// continue a host (a query, a separator, white space), not only at a
+	// port, a path or a bracket. Data refuses; a service moves or refuses,
+	// and is never copied.
+	for _, v := range []string{"mooncake-master.a?x", "x=mooncake-master.a;y", "mooncake-master.a,b", "mooncake-master.a\tx", "mooncake-master.a b", "mooncake-master.a.svc;x"} {
+		mut := func(m map[string]any) { runtimeData(m)["grpc_service"] = v }
+		if _, err := moveSpec(t, mut, "b"); !errors.Is(err, errRegistrationSourceNamespace) {
+			t.Errorf("data %q into b: %v, want %v", v, err, errRegistrationSourceNamespace)
+		}
+		if _, err := moveSpec(t, mut, "a"); err != nil {
+			t.Errorf("data %q in its own namespace: %v", v, err)
+		}
+	}
+	for _, ep := range []string{"tcp://mooncake-master.a.svc?x", "mooncake-master.a:5557,other:5558", "tcp://mooncake-master.a;x", "mooncake-master.a b"} {
+		out, err := moveSpec(t, mooncake(ep), "b")
+		if err != nil {
+			continue // refused
+		}
+		if got, _ := endpointOf(out).(string); got == ep {
+			t.Errorf("service %q into b: copied", ep)
+		} else if _, names := sourceServiceAt(got, "a"); names {
+			t.Errorf("service %q into b = %q: still names the source namespace", ep, got)
 		}
 	}
 }

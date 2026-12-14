@@ -643,9 +643,10 @@ func checkSourceService(s, at string, from, to podIdentity) error {
 // pod of a headless service) in namespace ns: <name>.<ns>,
 // <name>.<ns>.svc and <name>.<ns>.svc.<domain>, <name> being one or more
 // DNS labels. Found as a whole host: ".<ns>" follows a label, and is the
-// host's end (the end of s, or ":", "/", "]", a final ".") or is followed
-// by ".svc" that is. A bare <name> is relative to the pod's own namespace
-// and names none. Without case.
+// host's end (hostEnds: the end of s, a final ".", or any byte that
+// cannot continue a DNS name) or is followed by ".svc" that is, or by
+// ".svc." and a domain. A bare <name> is relative to the pod's own
+// namespace and names none. Without case.
 func sourceServiceAt(s, ns string) (int, bool) {
 	if ns == "" {
 		return 0, false
@@ -666,11 +667,12 @@ func sourceServiceAt(s, ns string) (int, bool) {
 }
 
 // hostEnds reports whether rest, what follows a DNS label, ends the host:
-// nothing, a port or a path (":", "/") or a bracket's close, after a
-// fully qualified name's final dot or not.
+// nothing, or a byte that cannot continue a DNS name (a port, a path, a
+// query, a separator, white space, a bracket's close), after a fully
+// qualified name's final dot or not.
 func hostEnds(rest string) bool {
 	t := strings.TrimPrefix(rest, ".")
-	return t == "" || strings.ContainsRune(":/]", rune(t[0]))
+	return t == "" || !isLabelByte(t[0]) && t[0] != '.'
 }
 
 func isLabelByte(b byte) bool {
