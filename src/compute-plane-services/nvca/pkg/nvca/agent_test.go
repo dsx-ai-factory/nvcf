@@ -4322,6 +4322,9 @@ func TestPostICMSInstanceRequestStatusUpdates_RequestCompletesWithPurgedInstance
 
 	loop.pass(ctx, t)
 	require.Equal(t, []string{"0-sr"}, icms.posted, "the failing instance is purged and reported terminated")
+	_, err := loop.k8s.CoreV1().Pods(failing.Namespace).Get(ctx, failing.Name, metav1.GetOptions{})
+	require.True(t, errors.IsNotFound(err), "the purge deletes the failing Pod, got %v", err)
+	// The informer sees the delete.
 	require.NoError(t, loop.pods.Delete(failing))
 	loop.syncCache(t)
 	require.NoError(t, loop.ag.backendk8scache.syncICMSRequest(ctx, loop.stored(t)))
