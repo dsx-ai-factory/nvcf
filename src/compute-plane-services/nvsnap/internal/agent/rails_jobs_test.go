@@ -4,11 +4,11 @@
 package agent
 
 import (
-	"context"
 	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -28,7 +28,7 @@ import (
 // source of "hang", waits to be stopped.
 const fakeNvstorPeer = `#!/bin/sh
 case "$1" in
-serve) exec sleep 600 ;;
+serve) [ -z "$FAKE_SERVE_PID" ] || echo $$ >"$FAKE_SERVE_PID"; exec sleep 600 ;;
 fetch)
   shift
   printf '%s\n' "$@" > "$FAKE_ARGS"
@@ -62,14 +62,7 @@ func TestRailsPodScript(t *testing.T) {
 	ckpt := filepath.Join(dir, "ckpt")
 	jobs := filepath.Join(dir, "rails-jobs")
 	argsFile := filepath.Join(dir, "fetch-args")
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	cmd := exec.CommandContext(ctx, "/bin/sh", "-c", railsPodScript(jobs), "nvstor-peer", "serve", "--root", ckpt)
-	cmd.Env = append(os.Environ(), "PATH="+bin+":"+os.Getenv("PATH"), "FAKE_ARGS="+argsFile)
-	if err := cmd.Start(); err != nil {
-		t.Fatal(err)
-	}
-	defer func() { cancel(); _ = cmd.Wait() }()
+	cmd := startRailsPod(t, jobs, ckpt, "PATH="+bin+":"+os.Getenv("PATH"), "FAKE_ARGS="+argsFile)
 
 	kc := fake.NewClientset(&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "rails", Namespace: "nvsnap-system"},
 		Status: corev1.PodStatus{Phase: corev1.PodRunning}})
@@ -232,14 +225,7 @@ func TestRailsJob_OutputLeavesTheServedRoot(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(ConfigureToolLog(a.config))
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	cmd := exec.CommandContext(ctx, "/bin/sh", "-c", railsPodScript(a.railsJobsDir()), "nvstor-peer", "serve", "--root", ckpt)
-	cmd.Env = append(os.Environ(), "PATH="+bin+":"+os.Getenv("PATH"), "FAKE_ARGS="+filepath.Join(dir, "fetch-args"), "FAKE_RELEASE="+release)
-	if err := cmd.Start(); err != nil {
-		t.Fatal(err)
-	}
-	defer func() { cancel(); _ = cmd.Wait() }()
+	startRailsPod(t, a.railsJobsDir(), ckpt, "PATH="+bin+":"+os.Getenv("PATH"), "FAKE_ARGS="+filepath.Join(dir, "fetch-args"), "FAKE_RELEASE="+release)
 	defer func(d time.Duration) { railsJobPoll = d }(railsJobPoll)
 	railsJobPoll = 20 * time.Millisecond
 	served := append(a.config.servedDirs(), a.config.CheckpointHostDir)
@@ -341,15 +327,8 @@ func TestRailsJob_PrivateWhileRunning(t *testing.T) {
 	}
 	t.Cleanup(ConfigureToolLog(a.config))
 	release := filepath.Join(dir, "release")
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
 	data := filepath.Join(dir, "fetched-data")
-	cmd := exec.CommandContext(ctx, "/bin/sh", "-c", railsPodScript(jobs), "nvstor-peer", "serve", "--root", a.config.CheckpointDir)
-	cmd.Env = append(os.Environ(), "PATH="+bin+":"+os.Getenv("PATH"), "FAKE_ARGS="+filepath.Join(dir, "fetch-args"), "FAKE_RELEASE="+release, "FAKE_DATA="+data)
-	if err := cmd.Start(); err != nil {
-		t.Fatal(err)
-	}
-	defer func() { cancel(); _ = cmd.Wait() }()
+	startRailsPod(t, jobs, a.config.CheckpointDir, "PATH="+bin+":"+os.Getenv("PATH"), "FAKE_ARGS="+filepath.Join(dir, "fetch-args"), "FAKE_RELEASE="+release, "FAKE_DATA="+data)
 	defer func(d time.Duration) { railsJobPoll = d }(railsJobPoll)
 	railsJobPoll = 20 * time.Millisecond
 	j, err := a.submitRailsJob("ck", []string{"fetch", "--source", "hold", "--json"})
@@ -385,5 +364,97 @@ func TestRailsJob_PrivateWhileRunning(t *testing.T) {
 	}
 	if _, err := a.waitRailsJob(t.Context(), "rails", j, 20*time.Second); err == nil {
 		t.Fatal("the held fetch reported success")
+	}
+}
+
+// startRailsPod runs the rails pod's script on jobs, serving root, with
+// env added, until the test ends. The script runs in a process group of
+// its own, killed whole at cleanup: killing the shell alone leaves the
+// server and any fetch it started running.
+func startRailsPod(t *testing.T, jobs, root string, env ...string) *exec.Cmd {
+	t.Helper()
+	cmd := exec.Command("/bin/sh", "-c", railsPodScript(jobs), "nvstor-peer", "serve", "--root", root)
+	cmd.Env = append(os.Environ(), env...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		_ = cmd.Wait()
+	})
+	return cmd
+}
+
+// gone reports whether pid has exited (or is a zombie): it waits up to 5 s.
+func gone(pid int) bool {
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		b, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat")
+		if err != nil {
+			return true
+		}
+		if f := strings.Fields(string(b)); len(f) > 2 && f[2] == "Z" {
+			return true
+		}
+		if time.Now().After(deadline) {
+			return false
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// The rails pod's script and what it started end with the test that ran
+// it: the server, and a fetch still held.
+func TestStartRailsPod_LeavesNoProcess(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("no shell")
+	}
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "bin")
+	if err := os.MkdirAll(bin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bin, "nvstor-peer"), []byte(fakeNvstorPeer), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	jobs := filepath.Join(dir, "rails-jobs")
+	servePID := filepath.Join(dir, "serve.pid")
+	var held string
+	t.Run("run", func(t *testing.T) {
+		startRailsPod(t, jobs, dir, "PATH="+bin+":"+os.Getenv("PATH"), "FAKE_ARGS="+filepath.Join(dir, "fetch-args"),
+			"FAKE_RELEASE="+filepath.Join(dir, "never"), "FAKE_SERVE_PID="+servePID)
+		a := &Agent{}
+		a.config.Rails.JobsDir = jobs
+		j, err := a.submitRailsJob("ck", []string{"fetch", "--source", "hold", "--json"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		deadline := time.Now().Add(20 * time.Second)
+		for {
+			b, _ := os.ReadFile(j.path(".pid"))
+			_, serr := os.Stat(servePID)
+			if held = strings.TrimSpace(string(b)); held != "" && serr == nil {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("the server or the held fetch never started")
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	})
+	b, err := os.ReadFile(servePID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, p := range map[string]string{"server": strings.TrimSpace(string(b)), "held fetch": held} {
+		pid, err := strconv.Atoi(p)
+		if err != nil {
+			t.Fatalf("%s pid %q", name, p)
+		}
+		if !gone(pid) {
+			_ = syscall.Kill(pid, syscall.SIGKILL)
+			t.Errorf("the %s (pid %d) outlived the test that started it", name, pid)
+		}
 	}
 }
