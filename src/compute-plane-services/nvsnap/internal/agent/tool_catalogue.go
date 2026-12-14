@@ -33,6 +33,7 @@ var (
 	codeNoReply        = report.NewCode("GPUSHARE_NO_REPLY")
 	codeConnReset      = report.NewCode("GPUSHARE_CONNECTION_RESET")
 	codeAddrExists     = report.NewCode("IP_ADDRESS_EXISTS")
+	codeIPNoSuchEntry  = report.NewCode("IP_NO_SUCH_ENTRY")
 )
 
 // toolRow is a catalogue row: a failure, and the lines that show it.
@@ -81,6 +82,7 @@ var toolCatalogue = []toolRow{
 	{report.NewCode("CRIU_DEVICE_MAPPING"), `Error \(criu/proc_parse\.c:\d+\)`},
 	{report.NewCode("CRIU_SOCKET"), `Error \(criu/sk-[a-z]+\.c:\d+\)`},
 	{codeAddrExists, `RTNETLINK answers: File exists`},
+	{codeIPNoSuchEntry, `RTNETLINK answers: No such file or directory`},
 	{codeIPTablesNoRule, `No chain/target/match by that name|does a matching rule exist in that chain`},
 	// The summaries every failed dump or restore ends with.
 	{report.NewCode("CRIU_DUMP_FAILED"), `Dumping FAILED`},

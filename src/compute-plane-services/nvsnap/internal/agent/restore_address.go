@@ -230,15 +230,15 @@ func holderReturnSteps(p capturedAddressPlan) []nsStep {
 	}
 }
 
-// errNoSuchRule is what ip prints when it deletes a rule that is not there.
-const errNoSuchRule = "No such file or directory"
-
 // applyHolderReturn runs holderReturnSteps in the network namespace of host
 // pid pid.
 func applyHolderReturn(pid int, p capturedAddressPlan, d capturedAddressDeps) error {
 	for _, s := range holderReturnSteps(p) {
 		err := d.ns(pid, s.argv...)
-		if err == nil || (s.tolerant && strings.Contains(err.Error(), errNoSuchRule)) {
+		// A tolerant delete of a rule that is not there: ip printed
+		// "RTNETLINK answers: No such file or directory", read from its
+		// output (the error holds none).
+		if err == nil || (s.tolerant && errorHasToolCode(err, codeIPNoSuchEntry)) {
 			continue
 		}
 		return fmt.Errorf("%s: %w", strings.Join(s.argv, " "), err)
