@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -249,20 +250,21 @@ func TestSweepCachedirUnsettledCompleteIsOneLoopPerPod(t *testing.T) {
 		completes.Add(1)
 		return true, nil, apierrors.NewInternalError(errors.New("injected"))
 	}))
-	ctx, cancel := context.WithCancel(context.Background())
-	for range 50 {
-		c.considerFallbackCapture(ctx, pod)
-		time.Sleep(2 * time.Millisecond)
-	}
-	if !waitForCond(5*time.Second, func() bool { return completes.Load() > 0 }) {
-		t.Fatal("the complete was never written")
-	}
-	cancel()
-	time.Sleep(50 * time.Millisecond) // the loop sees its context end
-	n := completes.Load()
-	time.Sleep(50 * time.Millisecond)
-	if claims.Load() != 1 || completes.Load() != n {
-		t.Errorf("claims %d (want 1), completes still growing after the context ended: %d -> %d", claims.Load(), n, completes.Load())
+	// Join the capture on every exit, including a timeout, before the
+	// deferred cleanup restores the shared timings.
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		for range 50 {
+			c.considerFallbackCapture(ctx, pod)
+			time.Sleep(2 * time.Millisecond)
+		}
+		if !waitForCond(5*time.Second, func() bool { return completes.Load() > 0 }) {
+			t.Fatal("the complete was never written")
+		}
+	})
+	if claims.Load() != 1 {
+		t.Errorf("claims %d (want 1)", claims.Load())
 	}
 	if markedGen(t, a, id) != "" {
 		t.Error("a capture was marked with its complete unwritten")
