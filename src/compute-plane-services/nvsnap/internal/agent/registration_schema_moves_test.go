@@ -471,7 +471,13 @@ func TestCheckPlacement_TheSingleLabelShape(t *testing.T) {
 		"topology_domains": map[string]any{"zone": "us-east-1a"},
 	}}}}}}
 	ann := map[string]string{topologyLabelKeyAnnotation: "topology.kubernetes.io/zone"}
-	if err := checkPlacement(spec, &podLabels{Labels: map[string]string{"topology.kubernetes.io/zone": "us-east-1a"}, Annotations: ann}); err != nil {
+	placement := func(labels map[string]string) *podLabels {
+		p := topologyPod(&corev1.Pod{}, nil, "zone")
+		p.Spec.Volumes[0].DownwardAPI.Items[0].FieldRef.FieldPath = "metadata.labels['topology.kubernetes.io/zone']"
+		p.Labels, p.Annotations = labels, ann
+		return podLabelsOf(p)
+	}
+	if err := checkPlacement(spec, placement(map[string]string{"topology.kubernetes.io/zone": "us-east-1a"})); err != nil {
 		t.Errorf("same zone: %v", err)
 	}
 	for name, labels := range map[string]map[string]string{
@@ -479,7 +485,7 @@ func TestCheckPlacement_TheSingleLabelShape(t *testing.T) {
 		"no label":     {},
 		"prefix label": {"nvidia.com/dynamo-topology.zone": "us-east-1a"},
 	} {
-		if err := checkPlacement(spec, &podLabels{Labels: labels, Annotations: ann}); !errors.Is(err, errRegistrationPlacementChanged) {
+		if err := checkPlacement(spec, placement(labels)); !errors.Is(err, errRegistrationPlacementChanged) {
 			t.Errorf("%s: %v", name, err)
 		}
 	}
@@ -614,6 +620,7 @@ func TestWriteRegistrations_AMemberWithoutARegistrationMoves(t *testing.T) {
 	cfg["xsub_endpoints"] = []any{"tcp://w-1.hl.a.svc.cluster.local:5555"}
 	named := func(p *corev1.Pod, host string) *corev1.Pod {
 		p.Spec.Hostname, p.Spec.Subdomain = host, "hl"
+		p.Labels = map[string]string{"worker": p.Name}
 		return p
 	}
 	r0, r1 := named(kubeRank("a", "w-0", "u0", "10.0.0.1", "kubernetes"), "w-0"), named(kubeRank("a", "w-1", "u1", "10.0.0.2", ""), "w-1")
@@ -633,7 +640,14 @@ func TestWriteRegistrations_AMemberWithoutARegistrationMoves(t *testing.T) {
 	for _, to := range []string{"a", "b"} {
 		ph := []*corev1.Pod{named(kubeRank(to, "w-0x", "n0", "10.0.9.1", "kubernetes"), "w-0x"), named(kubeRank(to, "w-1x", "n1", "10.0.9.2", ""), "w-1x")}
 		want := "[tcp://w-1x.hl." + to + ".svc.cluster.local:5555]"
-		dst := &Agent{dynClient: fakeDyn(), kubeClient: k8sfake.NewSimpleClientset(), log: logrus.New()}
+		// The registration belongs to rank 0 but connects to rank 1.
+		wrong := k8sfake.NewSimpleClientset(ph[0], ph[1], registrationService(ph[0]))
+		a := &Agent{dynClient: fakeDyn(), kubeClient: wrong, log: logrus.New()}
+		rec := nscapture.Record{Namespace: "a", GPU: []bool{true, true}, Registrations: ns}
+		if _, err := a.writeNamespaceRegistrations(ctx, rec, ph); err == nil || len(claimsLeft(t, wrong)) != 0 {
+			t.Errorf("namespace record into %s: Service selects only the publishing rank, got %v", to, err)
+		}
+		dst := &Agent{dynClient: fakeDyn(), kubeClient: k8sfake.NewSimpleClientset(ph[0], ph[1], registrationService(ph[1])), log: logrus.New()}
 		later, err := dst.writeRegistrations(ctx, "attempt-1", record, ph)
 		if err != nil {
 			t.Fatalf("group record into %s: %v", to, err)
@@ -641,7 +655,7 @@ func TestWriteRegistrations_AMemberWithoutARegistrationMoves(t *testing.T) {
 		if got := fmt.Sprint(xsub(later)); got != want {
 			t.Errorf("group record into %s: xsub_endpoints %s, want %s", to, got, want)
 		}
-		dst = &Agent{dynClient: fakeDyn(), kubeClient: k8sfake.NewSimpleClientset(), log: logrus.New()}
+		dst = &Agent{dynClient: fakeDyn(), kubeClient: k8sfake.NewSimpleClientset(ph[0], ph[1], registrationService(ph[1])), log: logrus.New()}
 		later, err = dst.writeNamespaceRegistrations(ctx, nscapture.Record{Namespace: "a", GPU: []bool{true, true}, Registrations: ns}, ph)
 		if err != nil {
 			t.Fatalf("namespace record into %s: %v", to, err)
@@ -769,5 +783,55 @@ func TestRegistrationSchema_OneParseValidatesTheHost(t *testing.T) {
 		if _, err := moveRegistration(raw, from, to); (err != nil) != wantErr {
 			t.Errorf("an ipc path into %s: %v", ns, err)
 		}
+	}
+}
+
+// The operator gives the label its domain through the projected file
+// name. The same label key and value can denote another logical domain.
+func TestWriteRegistrations_SingleDomainProjection(t *testing.T) {
+	ctx := context.Background()
+	spec := workerSpec("10.0.0.1")
+	runtimeConfig(spec)["topology_domains"] = map[string]any{"zone": "east"}
+	src := &Agent{kubeClient: noServices(), dynClient: fakeDyn(workerCR("a", "w-old", "w-old", "old", true, spec))}
+	record, err := src.recordRegistrations(ctx, []*corev1.Pod{kubeRank("a", "w-old", "old", "10.0.0.1", "kubernetes")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const key = "local.example/topology"
+	project := func(name, label string) corev1.DownwardAPIVolumeFile {
+		return corev1.DownwardAPIVolumeFile{Path: name, FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.labels['" + label + "']"}}
+	}
+	for name, items := range map[string][]corev1.DownwardAPIVolumeFile{
+		"matching":         {project("zone", key)},
+		"renamed":          {project("rack", key)},
+		"other label":      {project("zone", "another")},
+		"two projections":  {project("zone", key), project("rack", key)},
+		"unrelated volume": nil,
+		"no field":         {{Path: "zone"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := kubeRank("b", "w-new", "new", "10.0.1.5", "kubernetes")
+			p.Annotations = map[string]string{topologyLabelKeyAnnotation: key}
+			p.Labels = map[string]string{key: "east"}
+			// An unrelated projection of the same label must not be used.
+			volume := func(name string, items ...corev1.DownwardAPIVolumeFile) corev1.Volume {
+				return corev1.Volume{Name: name, VolumeSource: corev1.VolumeSource{DownwardAPI: &corev1.DownwardAPIVolumeSource{Items: items}}}
+			}
+			p.Spec.Volumes = []corev1.Volume{volume("unrelated", project("zone", key))}
+			if len(items) > 0 {
+				p.Spec.Volumes = append(p.Spec.Volumes, volume("topology-labels", items...))
+				p.Spec.Containers[0].VolumeMounts = []corev1.VolumeMount{{Name: "topology-labels", MountPath: "/etc/dynamo/topology", ReadOnly: true}}
+			}
+			kc := k8sfake.NewSimpleClientset(p)
+			dst := &Agent{kubeClient: kc, dynClient: fakeDyn(), log: logrus.New()}
+			later, err := dst.writeRegistrations(ctx, "attempt", record, []*corev1.Pod{p})
+			if name == "matching" {
+				if err != nil || len(later) != 1 {
+					t.Fatalf("matching projection refused: %v", err)
+				}
+			} else if !errors.Is(err, errRegistrationPlacementChanged) || len(later) != 0 || len(claimsLeft(t, kc)) != 0 {
+				t.Fatalf("expected placement refusal before claims, got %v, registrations %d", err, len(later))
+			}
+		})
 	}
 }

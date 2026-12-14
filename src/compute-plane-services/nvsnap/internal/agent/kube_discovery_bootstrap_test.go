@@ -190,9 +190,10 @@ func TestWriteRegistrationsMovesThePodsNames(t *testing.T) {
 		t.Fatal(err)
 	}
 	dyn := fakeDyn()
-	dst := &Agent{dynClient: dyn, kubeClient: k8sfake.NewSimpleClientset(), log: logrus.New()}
 	ph := kubeRank("b", "wkr-new", "u-W", "10.0.1.5", "kubernetes")
-	ph.Spec.Subdomain, ph.Spec.NodeName = "grp", "node-b"
+	ph.Spec.Hostname, ph.Spec.Subdomain, ph.Spec.NodeName = ph.Name, "grp", "node-b"
+	ph.Labels = map[string]string{"worker": ph.Name}
+	dst := &Agent{dynClient: dyn, kubeClient: k8sfake.NewSimpleClientset(ph, registrationService(ph)), log: logrus.New()}
 	later, err := dst.writeRegistrations(ctx, "attempt-1", record, []*corev1.Pod{ph})
 	if err == nil {
 		err = dst.writeRestoredRegistrations(ctx, later)
@@ -243,5 +244,128 @@ func TestMovePodAddressesMovesADashedPodName(t *testing.T) {
 		if _, err := moveRegistration(withTransport("10.0.0.5", in), old, nw); err == nil {
 			t.Errorf("%q: restored; want refused", in)
 		}
+	}
+}
+
+func registrationService(p *corev1.Pod) *corev1.Service {
+	return &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{Namespace: p.Namespace, Name: p.Spec.Subdomain},
+		Spec:       corev1.ServiceSpec{ClusterIP: corev1.ClusterIPNone, Selector: map[string]string{"worker": p.Name}},
+	}
+}
+
+// Exercise the production lone restore, including the check before the
+// engine runs and the registration write after it returns. The source
+// Service exists on every run. Only the destination varies.
+func TestLoneRestore_ARegistrationUnderAHeadlessService(t *testing.T) {
+	ctx := context.Background()
+	shortPublishRetries(t)
+	noServiceAccount(t)
+	worker := func(ns, name, uid, ip string) *corev1.Pod {
+		p := containerModeRank(ns, name, uid, ip)
+		p.Spec.Hostname, p.Spec.Subdomain = name, "grp"
+		p.Labels = map[string]string{"worker": name}
+		p.Status.Phase = corev1.PodRunning
+		return p
+	}
+	old := worker("a", "w-old", "u-old", "10.0.0.5")
+	spec := workerSpec("w-old.grp.a.svc.cluster.local")
+	src := &Agent{kubeClient: k8sfake.NewSimpleClientset(old, registrationService(old)), dynClient: fakeDyn(workerCR("a", old.Name, old.Name, string(old.UID), true, spec))}
+	data, err := src.recordRegistrations(ctx, []*corev1.Pod{old})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const checkpoint = "abc__20261008-101010"
+	data["state"], data["size"], data["checkpoint.0"] = "complete", "1", checkpoint
+	for _, test := range []string{"matching", "missing", "no selector", "different selector", "cluster IP", "terminating", "removed during restore", "relabelled during restore"} {
+		t.Run(test, func(t *testing.T) {
+			p := worker("b", "w-new", "u-new", "10.0.1.5")
+			p.Annotations = map[string]string{webhook.CRIURestoreAnnotation: checkpoint, webhook.CRIURestoreContainerAnnotation: "main", webhook.CRIUGroupAnnotation: "k1"}
+			p.OwnerReferences = []metav1.OwnerReference{ownedBy("ReplicaSet", true)}
+			cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: criuGroupConfigMapName("k1"), Namespace: "nvsnap-system"}, Data: data}
+			kc := k8sfake.NewSimpleClientset(p, cm.DeepCopy())
+			uidDeleteKube(kc)
+			svc := registrationService(p)
+			switch test {
+			case "no selector":
+				svc.Spec.Selector = nil
+			case "different selector":
+				svc.Spec.Selector["worker"] = "peer"
+			case "cluster IP":
+				svc.Spec.ClusterIP = "10.0.2.3"
+			case "terminating":
+				now := metav1.Now()
+				svc.DeletionTimestamp = &now
+			}
+			if test != "missing" {
+				if err := kc.Tracker().Add(svc); err != nil {
+					t.Fatal(err)
+				}
+			}
+			dyn := fakeDyn()
+			a := &Agent{kubeClient: kc, dynClient: dyn, config: Config{CheckpointDir: t.TempDir()}}
+			logs := loggedTo(a)
+			prev := restoreForRequest
+			t.Cleanup(func() { restoreForRequest = prev })
+			ran := false
+			restoreForRequest = func(*Agent, context.Context, RestoreRequest) (*RestoreResult, error) {
+				ran = true
+				switch test {
+				case "removed during restore":
+					if err := kc.CoreV1().Services(p.Namespace).Delete(ctx, svc.Name, metav1.DeleteOptions{}); err != nil {
+						t.Fatal(err)
+					}
+				case "relabelled during restore":
+					p.Labels["worker"] = "different"
+					if _, err := kc.CoreV1().Pods(p.Namespace).Update(ctx, p, metav1.UpdateOptions{}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				return &RestoreResult{}, nil
+			}
+			a.criuRestorer().restore(ctx, p.Namespace, p.Name, p.UID, checkpoint, "main", "k1", true)
+			ok := test == "matching"
+			wantRan := ok || strings.HasSuffix(test, "during restore")
+			routes := routesOwnedBy(t, dyn, p.Namespace, p.UID)
+			_, marked, _ := podState(kc, p.Namespace, p.Name, p.UID)
+			if ran != wantRan || marked != ok || len(routes) > 1 || (len(routes) == 1) != ok || observedRestored(logs.String()) != ok {
+				t.Fatalf("ran %v, marked %v, routes %v, want ran %v, published %v. %s", ran, marked, routes, wantRan, ok, logs.String())
+			}
+			if !ok {
+				if left := claimsLeft(t, kc); len(left) != 0 {
+					t.Errorf("claims left %v", left)
+				}
+				for _, act := range dyn.Actions() {
+					if act.GetVerb() == "create" || act.GetVerb() == "update" {
+						t.Errorf("attempted to publish while the Service did not select this rank")
+					}
+				}
+			}
+		})
+	}
+}
+
+// A subdomain on its own does not make a registration depend on
+// a Service. The worker connects by IP, even when its ID is a name.
+func TestWriteRegistrations_NoDNSLookupForAnIdentity(t *testing.T) {
+	ctx := context.Background()
+	old := kubeRank("a", "w-old", "old", "10.0.0.1", "kubernetes")
+	old.Spec.Hostname, old.Spec.Subdomain = old.Name, "grp"
+	spec := workerSpec(old.Status.PodIP)
+	runtimeConfig(spec)["stable_routing_id"] = "w-old.grp.a.svc.cluster.local"
+	src := &Agent{kubeClient: noServices(), dynClient: fakeDyn(workerCR("a", old.Name, old.Name, "old", true, spec))}
+	data, err := src.recordRegistrations(ctx, []*corev1.Pod{old})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := kubeRank("b", "w-new", "new", "10.0.0.2", "kubernetes")
+	p.Spec.Hostname, p.Spec.Subdomain = p.Name, "grp"
+	dst := &Agent{kubeClient: noServices(), dynClient: fakeDyn(), log: logrus.New()}
+	later, err := dst.writeRegistrations(ctx, "attempt", data, []*corev1.Pod{p})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := dst.writeRestoredRegistrations(ctx, later); err != nil {
+		t.Fatal(err)
 	}
 }
