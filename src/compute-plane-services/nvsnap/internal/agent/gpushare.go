@@ -464,7 +464,12 @@ var gpushareToolRun = gpushareToolEnv
 // the caller a source to resume. A suspend whose outcome is not known is
 // reported as errSourceLeftSuspended, not as suspended: resuming a source
 // in an unknown state could do more harm than replacing it.
-func gpushareSuspend(ctx context.Context, hostPID int, pids []int, fabricDir string, log *logrus.Entry) (gpus string, suspended bool, err error) {
+//
+// syncOpen, with fabricDir, is the --sync-open of the suspend's own
+// rollback (syncOpenFor): rolled back after a release, the source holds
+// its GPU launches until every node has resumed, as its in-place resume
+// would.
+func gpushareSuspend(ctx context.Context, hostPID int, pids []int, fabricDir string, syncOpen time.Duration, log *logrus.Entry) (gpus string, suspended bool, err error) {
 	store := GPUShareStoreInContainer
 	gpus, err = gpushareToolRun(ctx, hostPID, podGPUEnv(hostPID), time.Minute, "gpus")
 	if err != nil {
@@ -474,7 +479,7 @@ func gpushareSuspend(ctx context.Context, hostPID int, pids []int, fabricDir str
 	// exists, while a subdirectory would have to be created inside the
 	// workload's mount namespace, which the agent cannot do through
 	// /proc/<pid>/root (and the tool does not create --ckpt-dir).
-	args := gpushareSuspendArgs(store, fabricDir, pids)
+	args := gpushareSuspendArgs(store, fabricDir, syncOpen, pids)
 	t0 := time.Now()
 	// The suspend runs to its end even when the capture is cancelled (its
 	// client went away, the group's driver timed out): killed half-way, it
@@ -631,11 +636,15 @@ func clockWaited(out string) time.Duration {
 const gpushareQuiesceTimeout = 2 * time.Minute
 
 // gpushareSuspendArgs builds the suspend command line. fabricDir, when set,
-// joins a multi-node session (--fabric-map, see gpushare_fabric.go).
-func gpushareSuspendArgs(store, fabricDir string, pids []int) []string {
+// joins a multi-node session (--fabric-map, see gpushare_fabric.go);
+// syncOpen goes with it only (see gpushareSuspend).
+func gpushareSuspendArgs(store, fabricDir string, syncOpen time.Duration, pids []int) []string {
 	args := []string{"--timeout-ms", strconv.FormatInt(gpushareQuiesceTimeout.Milliseconds(), 10), "--store", store, "--ckpt-dir", store}
 	if fabricDir != "" {
 		args = append(args, "--fabric-map", fabricDir)
+		if syncOpen > 0 {
+			args = append(args, "--sync-open", strconv.FormatInt(syncOpen.Milliseconds(), 10))
+		}
 	}
 	return append(append(args, "suspend"), intsToStrings(pids)...)
 }

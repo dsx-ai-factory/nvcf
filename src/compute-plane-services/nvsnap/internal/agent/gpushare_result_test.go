@@ -302,7 +302,7 @@ func TestGPUShareSuspendReadsTheResultLine(t *testing.T) {
 			}
 			return "", toolErr
 		})
-		_, suspended, err := gpushareSuspend(t.Context(), 1, []int{7}, "", log)
+		_, suspended, err := gpushareSuspend(t.Context(), 1, []int{7}, "", 0, log)
 		if suspended || err == nil || sourceMustBeReplaced(err) != c.replace {
 			t.Errorf("%s: suspended=%v replace=%v (%v), want replace=%v", c.name, suspended, sourceMustBeReplaced(err), err, c.replace)
 		}

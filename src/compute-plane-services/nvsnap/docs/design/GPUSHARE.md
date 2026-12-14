@@ -551,10 +551,18 @@ load before any remaps, so the markers normally come close together.
   that. So does a member whose driver did not ask for the hold (an older
   agent drives the session during a rolling upgrade, and would never
   answer it).
-- A suspend that fails after `release` and rolls back does not wait: its
-  rollback opens at once, as before. It runs while the other nodes may
-  still be suspending or dumping, so a wait could only end at the deadline,
-  and its output reports the failed suspend already.
+- A suspend that fails after `release` rolls back the same way. The agent
+  gives the suspend the same `--sync-open` as the resume, and the rollback
+  (`undo`) loads, exchanges handles, remaps, resumes with `resume hold
+  lease`, writes `DIR/resumed` and opens on the verdict. The other nodes
+  may be rolling back too (each found RDMA left at `void`, say), and the
+  driver hands the merged list to one node at a time: a rollback that
+  opened at once would launch while another node still waited for its
+  list, before it had bound its memory again (`test_sync_open.py`,
+  `test_rollback_across_nodes_opens_only_once_every_node_rebound`). The
+  handle exchange already waits for every node's list, so the wait after
+  it is short. On `abort`, or with no verdict, the rollback opens anyway,
+  as above.
 - Without `--sync-open` (one node, a dump for a move, a group restore,
   which holds with `--hold-gate` and `open` instead), the resume is as
   before.
@@ -1054,7 +1062,8 @@ of them, and any DEVX channel file, fails `void` with the
 that cannot read the fd table. The copies are already voided and the
 keeper gone, so `void` disarms, and the tool does not checkpoint: it voids
 the other pids, thaws, and rolls back as after a failed `release` (`load`,
-`remap`, `resume`; result `failed`/`resumed`/`release`). Any other `void`
+`remap`, `resume`, across nodes held until every node has resumed, see
+the open phase above; result `failed`/`resumed`/`release`). Any other `void`
 failure stays `VOID_FAILED` (no rollback: replace the workload). An NCCL
 rank whose verbs were fenced at `quiesce` is not condemned here:
 `release` succeeded, so its queue pairs were destroyed cleanly and the

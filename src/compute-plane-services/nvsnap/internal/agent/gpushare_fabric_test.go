@@ -378,14 +378,15 @@ func TestFabricSessionNames(t *testing.T) {
 }
 
 func TestGPUShareArgs_FabricMap(t *testing.T) {
-	got := gpushareSuspendArgs("/nvsnap-gpushare", "/nvsnap-gpushare/.fabric-s1", []int{7, 8})
+	got := gpushareSuspendArgs("/nvsnap-gpushare", "/nvsnap-gpushare/.fabric-s1", 0, []int{7, 8})
 	want := []string{"--timeout-ms", "120000", "--store", "/nvsnap-gpushare", "--ckpt-dir", "/nvsnap-gpushare",
 		"--fabric-map", "/nvsnap-gpushare/.fabric-s1", "suspend", "7", "8"}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("suspend args = %v, want %v", got, want)
 	}
-	if single := gpushareSuspendArgs("/s", "", []int{7}); strings.Contains(strings.Join(single, " "), "fabric") {
-		t.Errorf("single-node suspend carries --fabric-map: %v", single)
+	if single := gpushareSuspendArgs("/s", "", gpushareSyncOpenWait, []int{7}); strings.Contains(strings.Join(single, " "), "fabric") ||
+		slices.Contains(single, "--sync-open") {
+		t.Errorf("single-node suspend carries --fabric-map or --sync-open: %v", single)
 	}
 	got = gpushareResumeArgs("/s/gpus", "/f", false, 0, 0, []int{7})
 	want = []string{"--gpu-map", "/s/gpus", "--fabric-map", "/f", "resume", "7"}

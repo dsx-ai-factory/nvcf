@@ -465,7 +465,7 @@ type sourceDump struct {
 	rankNodes     int
 	checkpointDir string
 
-	suspend     func(ctx context.Context, hostPID int, pids []int, fabricDir string, log *logrus.Entry) (string, bool, error)
+	suspend     func(ctx context.Context, hostPID int, pids []int, fabricDir string, syncOpen time.Duration, log *logrus.Entry) (string, bool, error)
 	resume      func(ctx context.Context, hostPID int, pids []int, fabricDir string, syncOpen time.Duration, log *logrus.Entry) error
 	watchFaults func(log *logrus.Entry) *gpuFaultWatch
 	closeFabric func()
@@ -541,7 +541,7 @@ func (a *Agent) dumpAroundSuspend(ctx context.Context, d sourceDump, log *logrus
 			defer faults.close()
 		}
 		syncOpen = syncOpenFor(d.leaveRunning, d.syncOpenAsked, d.fabric, d.toolText, d.bundle, log)
-		gm, suspended, serr := d.suspend(ctx, d.hostPID, d.pids, d.fabricDir, log)
+		gm, suspended, serr := d.suspend(ctx, d.hostPID, d.pids, d.fabricDir, syncOpen, log)
 		if suspended {
 			// The source is stopped with its GPU memory released from
 			// here, even when the suspend's last step failed. The dump
@@ -714,8 +714,9 @@ func settleSource(suspended, leaveRunning, dumpFailed bool, resume func() error)
 	return nil
 }
 
-// syncOpenFor is the --sync-open of the source's resume: in place across
-// nodes, the resume holds the GPU launches until every node has resumed
+// syncOpenFor is the --sync-open of the source's resume, and of its
+// suspend's own rollback: in place across nodes, either resume holds the
+// GPU launches until every node has resumed
 // (gpushare_fabric.go, fabricOpener). It declares that to the driver
 // (holdsOpen) before the suspend, so that the driver waits for this member.
 // Zero (no hold) on one node, for a dump that does not resume in place,

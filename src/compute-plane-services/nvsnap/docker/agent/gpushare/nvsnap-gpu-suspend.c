@@ -80,7 +80,9 @@ SPDX-License-Identifier: Apache-2.0
  * bound its memory yet. It says so too when a process's library has no
  * "resume hold lease", or could not take the lease (it opened at its
  * resume: no hold is left without a lease). Without --sync-open the resume
- * opens at once, as before.
+ * opens at once, as before. With suspend, the same for the rollback of a
+ * suspend that released memory and then failed: the other nodes may be
+ * rolling back too, each resumed once its own handle list came.
  * --clock-at NS (resume after stop + CRIU restore): NS is the CLOCK_MONOTONIC
  * CRIU dumped. Thaw only once the pids' clock (in their time namespace) has
  * reached it, so that no thread sees its clock behind the dump, nor the
@@ -810,7 +812,7 @@ static const char *store_dir, *ckpt_dir, *cache_dir, *fabric_dir;
 static int hold_gate;  /* --hold-gate */
 static unsigned sync_open_ms;  /* --sync-open */
 static unsigned memory_vote_ms;  /* --memory-vote: the rollback's sync-open wait */
-static int sync_gate;  /* resume_unheld, with --sync-open: hold, then open_synced */
+static int sync_gate;  /* resume_unheld, or undo, with --sync-open: hold, then open_synced */
 static int held_fallback;  /* resume_held: processes resumed without the hold (see there) */
 /* A process replied that it must be replaced (its UCX was half made again
  * by a failed load, nvsnap_ucx.c): no resume can bring it back, so the
@@ -2138,7 +2140,12 @@ static int void_before_undo(const int *pids, int n, int shared)
 static void undo(const int *pids, int n, int locked, int shared, const char *outcome, const char *cls)
 {
     int bad = locked ? rollback(pids, n) : 0;
+    /* --sync-open: the other nodes may roll back too, each binding its
+     * share of the multicast memory at its resume after its own handle
+     * list came: hold the launches until every node has (open_synced). */
+    sync_gate = shared && sync_open_ms;
     if (shared && remap_all(pids, n) < 0) bad++;
+    else if (sync_gate && open_synced(pids, n) < 0) bad++;
     if (bad) fprintf(stderr, "suspend failed and so did the rollback: the workload may be stuck (errors above)\n");
     else fprintf(stderr, "suspend failed; rolled back, the workload runs as before\n");
     if (bad) set_result("failed", "suspended", "rollback");
@@ -3948,7 +3955,8 @@ static void usage(const char *prog)
         "         fabric handles to DIR/out and wait for DIR/in, all nodes' out merged\n"
         "--hold-gate: (resume after CRIU restore) thaw with GPU launches held until open\n"
         "--sync-open MS: (resume after stop, with --fabric-map) hold the GPU launches,\n"
-        "         write DIR/resumed and open on DIR/o, or anyway after MS\n"
+        "         write DIR/resumed and open on DIR/o, or anyway after MS; (suspend) the\n"
+        "         same for its rollback after a release\n"
         "--memory-vote MS: (suspend, with --fabric-map) after release and the lock, vote on\n"
         "         host memory in DIR/m (the driver claims it as DIR/mc) and wait for DIR/md; on abort\n"
         "         roll back with the launches held until every node resumed\n"
@@ -4055,8 +4063,8 @@ static int run(int argc, char **argv)
         fprintf(stderr, "--memory-vote goes with --fabric-map and suspend\n");
         return 1;
     }
-    if (sync_open_ms && (argi >= argc || strcmp(argv[argi], "resume"))) {
-        fprintf(stderr, "--sync-open goes with resume\n");
+    if (sync_open_ms && (argi >= argc || (strcmp(argv[argi], "resume") && strcmp(argv[argi], "suspend")))) {
+        fprintf(stderr, "--sync-open goes with resume or suspend\n");
         return 1;
     }
 
