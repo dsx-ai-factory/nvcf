@@ -459,10 +459,13 @@ class RdmaNCCL(unittest.TestCase):
            os.path.join(t, "probe.c"), os.path.join(t, "libcuda.so.1"), "-Wl,-rpath," + t, "-ldl", "-lpthread")
         # A process whose file table lists a file that cannot be looked at
         # (a regular file stands for it: readlink fails), and one whose
-        # table, "." and ".." included, reads cleanly.
+        # table, "." and ".." included, reads cleanly. Each has a task
+        # directory, as /proc does (the fence reads threads' own tables
+        # there); with no thread listed, the process table is all.
         for name, target in (("badproc", None), ("fakeproc", "/dev/null")):
             fd = os.path.join(t, name, "fd")
             os.makedirs(fd)
+            os.makedirs(os.path.join(t, name, "task"))
             if target:
                 os.symlink(target, os.path.join(fd, "3"))
             else:
