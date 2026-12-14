@@ -297,7 +297,8 @@ merge seed's root (the kubelet's directory) keeps its mode, `--keep-owners` incl
 descriptor of the entry made, before it is moved to its name, never to an entry found by name afterwards: a file that
 later takes the name or the inode number of a copy keeps its mode. Without `--keep-owners` the copy is opened to every
 user (the restoring engine's user is not part of the capture's key): directories 0777, files readable by all and
-writable only by their owner. A credential is kept out of a capture by the capture's credential check and by its
+writable only by their owner. A file only its owner may read keeps its mode: the compile caches and the Hugging Face
+cache write theirs readable by all (umask), and a tool writes a secret owner-only. A credential is kept out of a capture by the capture's credential check and by its
 credential-file list (`cachedirlayout.CredentialFile`: the Hugging Face `token` and `stored_tokens` at an HF home,
 `.netrc`, `.git-credentials`, `.docker/config.json`, credentials under `.aws` and `.config/gcloud`), never by modes:
 no capture holds one of these files, a merge seed leaves one out, and a generation or exact seed holding one is

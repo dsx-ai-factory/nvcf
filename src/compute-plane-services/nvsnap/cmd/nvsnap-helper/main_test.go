@@ -91,8 +91,8 @@ func TestSeed(t *testing.T) {
 	_ = os.Symlink("a/k.bin", filepath.Join(src, "link"))
 	seedCmd([]string{"--from", src, "--to", dst, "--label", "rank 0", "--index", ".nvsnap-seed-index"})
 	fi, err := os.Stat(filepath.Join(dst, "a", "k.bin"))
-	if err != nil || fi.Mode().Perm()&0o444 != 0o444 || fi.Mode().Perm()&0o022 != 0 {
-		t.Fatalf("seeded file must be readable by all and writable by no other user: %v %v", fi, err)
+	if err != nil || fi.Mode().Perm() != 0o600 {
+		t.Fatalf("a seeded owner-only file keeps its mode: %v %v", fi, err)
 	}
 	if l, err := os.Readlink(filepath.Join(dst, "link")); err != nil || l != "a/k.bin" {
 		t.Errorf("symlink not kept: %q %v", l, err)

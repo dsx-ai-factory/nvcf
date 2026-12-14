@@ -15,13 +15,15 @@ import (
 // the copy's own descriptor: readable by any user (the restoring engine's
 // user is not part of the capture's key, and the seed gives the file its
 // source's owner), writable only by its owner, executable by all when
-// executable by someone. Credentials are kept out of the capture by its
-// credential check, not by modes.
+// executable by someone; a file only its owner may read keeps its mode
+// (the caches write theirs readable by all; a tool writes a secret
+// owner-only).
 func TestSeedOpensEachFileToEveryUser(t *testing.T) {
-	modes := map[string][2]os.FileMode{"hf/k.bin": {0o600, 0o644}, "triton/k.so": {0o750, 0o755}, "rw.json": {0o666, 0o644}}
+	modes := map[string][2]os.FileMode{"hf/k.bin": {0o600, 0o600}, "triton/k.so": {0o750, 0o755}, "rw.json": {0o666, 0o644},
+		"triton/k.json": {0o644, 0o644}, "triton/x": {0o700, 0o700}}
 	t.Run("merge", func(t *testing.T) {
 		src, dst := t.TempDir(), filepath.Join(t.TempDir(), "cache")
-		writeTree(t, src, map[string]string{"hf/k.bin": "k", "triton/k.so": "kernel", "rw.json": "{}"})
+		writeTree(t, src, map[string]string{"hf/k.bin": "k", "triton/k.so": "kernel", "rw.json": "{}", "triton/k.json": "{}", "triton/x": "x"})
 		for p, m := range modes {
 			if err := os.Chmod(filepath.Join(src, p), m[0]); err != nil {
 				t.Fatal(err)
@@ -45,8 +47,8 @@ func TestSeedOpensEachFileToEveryUser(t *testing.T) {
 		if len(got) != 1 {
 			t.Fatalf("seeded file: %v, want one generation's", got)
 		}
-		if fi, err := os.Stat(got[0]); err != nil || fi.Mode().Perm() != 0o644 {
-			t.Errorf("seeded file (source 0600): %v (%v), want 0644", fi.Mode().Perm(), err)
+		if fi, err := os.Stat(got[0]); err != nil || fi.Mode().Perm() != 0o600 {
+			t.Errorf("seeded file (source 0600): %v (%v), want 0600", fi.Mode().Perm(), err)
 		}
 	})
 }

@@ -388,11 +388,11 @@ func copyFileInto(p string, dst *beneath, rel string, tmp int, name string, info
 		return err
 	}
 	if !exact {
-		// Readable by any user (the restoring engine's user is not part
-		// of the capture's key, and the seed gives the file its source's
-		// owner), never writable by another, executable by all when
-		// executable by someone. Its final mode, through its descriptor,
-		// before the rename: never by name after it.
+		// Readable by any user unless only its owner may read it
+		// (openMode: the restoring engine's user is not part of the
+		// capture's key, and the seed gives the file its source's owner).
+		// Its final mode, through its descriptor, before the rename:
+		// never by name after it.
 		if err := unix.Fchmod(fd, openMode(uint32(info.Mode().Perm()))); err != nil {
 			return err
 		}
@@ -440,8 +440,13 @@ var umaskMu sync.Mutex
 
 // openMode is the mode a seed opened to every user gives a file of mode
 // perm: readable by any user, writable only by its owner, executable by
-// all when executable by someone.
+// all when executable by someone. A file only its owner may read keeps
+// its mode: the compile caches and the Hugging Face cache write theirs
+// readable by all (umask), and a tool writes a secret owner-only.
 func openMode(perm uint32) uint32 {
+	if perm&0o077 == 0 {
+		return perm
+	}
 	m := perm&^0o022 | 0o444
 	if perm&0o111 != 0 {
 		m |= 0o111
