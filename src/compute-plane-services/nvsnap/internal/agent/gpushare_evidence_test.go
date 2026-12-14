@@ -1841,3 +1841,34 @@ func TestScanTenantLog_PreviousRunKeptByContainerID(t *testing.T) {
 		t.Errorf("%d reads, want a previous run with no container ID read each time", reads)
 	}
 }
+
+// A scan for an event names its run by the pod the event came with: when
+// the live pod's run there is another container (a reset restart count
+// brought the count back, c0 replaced by c9), what is read is that other
+// run's, and the scan says unverified, whether read or kept.
+func TestScanTenantLog_StaleEventRunIsUnverified(t *testing.T) {
+	for _, run := range []word{runPrevious, runCurrent} {
+		a, cs := fallbackAgent(t)
+		old := prevScanPod(t, cs)
+		old.Status.ContainerStatuses[0].ContainerID = "containerd://r0"
+		if _, err := cs.CoreV1().Pods("fn").Update(context.Background(), old, metav1.UpdateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		a.kubeClient = plantedLogs{Interface: cs, body: oomLine + "\n", previous: oomLine + "\n"}
+		if s := a.scanTenantLog(context.Background(), old, "engine", run); s.Pointer.Unverified {
+			t.Fatalf("%s: the event's own run is unverified: %+v", run, s)
+		}
+		live := old.DeepCopy()
+		live.Status.ContainerStatuses[0].LastTerminationState.Terminated.ContainerID = "containerd://c9"
+		live.Status.ContainerStatuses[0].ContainerID = "containerd://r9"
+		if _, err := cs.CoreV1().Pods("fn").Update(context.Background(), live, metav1.UpdateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		a.scanTenantLog(context.Background(), live, "engine", run) // kept for the live run
+		for i := range 2 {
+			if s := a.scanTenantLog(context.Background(), old, "engine", run); !s.Pointer.Unverified {
+				t.Errorf("%s, scan %d: the old event's scan of another run is verified: %+v", run, i, s)
+			}
+		}
+	}
+}

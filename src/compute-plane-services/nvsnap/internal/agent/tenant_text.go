@@ -359,8 +359,9 @@ type logPointer struct {
 	Container    kubeName    `json:"container"`
 	RestartCount int32       `json:"restartCount"`
 	Run          word        `json:"run"`
-	// Unverified: the container restarted during the read, so the run read
-	// may be a later one.
+	// Unverified: the run read may not be the one meant: the container
+	// restarted during the read, or the live pod's run is another
+	// container than the event's pod named.
 	Unverified bool `json:"unverified,omitempty"`
 }
 
@@ -411,7 +412,7 @@ func (s logScan) fields() map[string]any {
 		"logSignatures":   formatSignatures(s.Signatures),
 	}
 	if s.Pointer.Unverified {
-		f["logRunUnverified"] = "the container restarted during the read; the run read may be a later one"
+		f["logRunUnverified"] = "the run read may be another than the failure's: the container restarted, or its run changed"
 	}
 	if s.LongLines > 0 {
 		f["logLongLines"] = s.LongLines
@@ -567,6 +568,12 @@ func (a *Agent) scanTenantLog(ctx context.Context, pod *corev1.Pod, container st
 	if known {
 		s.saw(liveRestarts)
 	}
+	// The run pod names (the pod its event came with) is another
+	// container than the live pod's run: what is read is that other run.
+	want := runIDOf(pod, container, run)
+	if want != "" && runIDOf(live, container, run) != want {
+		s.Pointer.Unverified = true
+	}
 	key := scanKey{uid: pod.UID, container: container, restartCount: liveRestarts, run: run, runID: lastTerminatedID(live, container)}
 	if k, ok := a.tenantScans.get(key, time.Now()); known && key.runID != "" && ok {
 		s.Signatures, s.Lines, s.LongLines, s.Cut = k.Signatures, k.Lines, k.LongLines, k.Cut
@@ -617,6 +624,9 @@ func (a *Agent) scanTenantLog(ctx context.Context, pod *corev1.Pod, container st
 	if run == runCurrent && !currentRunNamed(live, container) {
 		s.Pointer.Unverified = true
 	}
+	if want != "" && runIDOf(after, container, run) != want {
+		s.Pointer.Unverified = true
+	}
 	// Kept only for a previous run (the kubelet's last terminated
 	// container, which a restart does not change; a current run's log
 	// grows, and the kubelet picks it by its own status, which can change
@@ -628,6 +638,21 @@ func (a *Agent) scanTenantLog(ctx context.Context, pod *corev1.Pod, container st
 		a.tenantScans.keep(key, s, time.Now())
 	}
 	return s
+}
+
+// runIDOf is the container ID of container's run in pod: its last
+// terminated container for the previous run, its current one otherwise;
+// "" when the status names none.
+func runIDOf(pod *corev1.Pod, container string, run word) string {
+	if run == runPrevious {
+		return lastTerminatedID(pod, container)
+	}
+	for i := range pod.Status.ContainerStatuses {
+		if cs := &pod.Status.ContainerStatuses[i]; cs.Name == container {
+			return cs.ContainerID
+		}
+	}
+	return ""
 }
 
 // lastTerminatedID is the ID of container's last terminated container in
