@@ -1230,6 +1230,13 @@ func (a *Agent) listCheckpointFilesHandler(w http.ResponseWriter, r *http.Reques
 	if !ok {
 		return
 	}
+	// The agent's private output is never listed, whatever aliases it
+	// under a served tree (inPrivateDir).
+	if a.config.inPrivateDir(targetDir) {
+		fail(w, http.StatusNotFound, codeNotFound, report.Msg("failed to read directory"))
+		return
+	}
+	private := a.config.privateIDs()
 	relDir, _ := filepath.Rel(checkpointDir, targetDir)
 	relDir = filepath.ToSlash(relDir)
 	if !serves(relDir, true) {
@@ -1252,6 +1259,9 @@ func (a *Agent) listCheckpointFilesHandler(w http.ResponseWriter, r *http.Reques
 	for _, entry := range entries {
 		info, err := entry.Info()
 		if err != nil || !serves(path.Join(relDir, entry.Name()), entry.IsDir()) {
+			continue
+		}
+		if id, ok := idOf(filepath.Join(targetDir, entry.Name())); ok && private[id] {
 			continue
 		}
 		files = append(files, fileEntry{
@@ -1302,6 +1312,11 @@ func (a *Agent) checkpointManifestHandler(w http.ResponseWriter, r *http.Request
 	if !ok {
 		return
 	}
+	if a.config.inPrivateDir(checkpointDir) {
+		fail(w, http.StatusNotFound, codeNotFound, report.Msg("checkpoint not found"))
+		return
+	}
+	private := a.config.privateIDs()
 
 	type manifestFile struct {
 		Path  string `json:"path"`
@@ -1314,6 +1329,9 @@ func (a *Agent) checkpointManifestHandler(w http.ResponseWriter, r *http.Request
 
 	err := filepath.Walk(checkpointDir, func(path string, info os.FileInfo, err error) error {
 		if err != nil {
+			return err
+		}
+		if err := privateWalkDir(private, path, info); err != nil {
 			return err
 		}
 		if info.IsDir() || !info.Mode().IsRegular() {
@@ -1456,6 +1474,10 @@ func (a *Agent) readCheckpointFileHandler(w http.ResponseWriter, r *http.Request
 		return
 	}
 
+	if a.config.inPrivateDir(targetFile) {
+		fail(w, http.StatusNotFound, codeNotFound, report.Msg("file not found"))
+		return
+	}
 	info, err := os.Stat(targetFile)
 	if err != nil {
 		fail(w, http.StatusNotFound, codeNotFound, report.Msg("file not found"))

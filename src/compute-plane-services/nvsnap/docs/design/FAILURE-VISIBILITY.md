@@ -183,16 +183,28 @@ compared where they live:
 
 - In the agent container, the agent refuses to start when a private
   directory lies under, or contains, a directory it serves, or the other
-  private directory, by its path
-  there: the checkpoints the node's rails serve exports and L2 copies,
-  earlier checkpoint directories, the cache, overlays, shared filesystem,
-  model volumes (when on), node model cache, kubelet pods directory,
-  bundle root and rails tools (`Config.CheckToolLogDir`). The chart
-  refuses the same render first (`nvsnap.agent.servedContainerPaths`).
+  private directory: the checkpoints the node's rails serve exports and L2
+  copies, earlier checkpoint directories, the cache, overlays, shared
+  filesystem, model volumes (when on), node model cache, kubelet pods
+  directory, bundle root and rails tools (`Config.CheckToolLogDir`).
+  Nesting is judged as the kernel resolves the paths, not as written: each
+  path's symlinks are resolved (absolute or relative, at any level), and
+  each is placed on its filesystem through `/proc/self/mountinfo` (device
+  and path within it), so a bind mount of one under the other is refused
+  too. The check runs again once the private directories exist
+  (`Config.SecurePrivateDirs`). The chart refuses the same render first
+  (`nvsnap.agent.servedContainerPaths`), by the paths as written.
 - On the host, the chart refuses a tool log or rails jobs path that nests
   with any served host directory (`nvsnap.agent.servedHostPaths`) or with
-  the other one. The agent does not compare host paths with its
-  in-container ones.
+  the other one, by the paths as written: a template cannot see the
+  host's symlinks or mounts. The kubelet resolves a hostPath's symlinks
+  when it mounts it, so a host alias reaches the agent container as two
+  mounts of one tree, which the agent's mount-table check refuses.
+- At the serve point, the peer handlers (checkpoint manifest, listing and
+  file; capture manifest and file) refuse a path that is, or lies under, a
+  private directory by device and inode, and skip one met in a walk: a
+  defence behind the startup check (`Config.inPrivateDir`,
+  `private_overlap_test.go`).
 
 At startup the agent also makes each private directory private whatever
 made it (the kubelet makes a missing hostPath directory 0755): owned by the

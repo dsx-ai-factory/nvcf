@@ -395,10 +395,13 @@ func (c Config) privateDirs() map[string]string {
 // CheckToolLogDir refuses a private directory (privateDirs) that is
 // relative or missing, that contains or lies under a served directory
 // (servedDirs), or that nests with another private one: the files there
-// hold bytes the agent did not write, which stay on the node. With rails
-// on, the rails pod needs the jobs directory's host path too.
+// hold bytes the agent did not write, which stay on the node. Nesting is
+// judged as the kernel resolves the paths (dirsNest: symlinked ancestors,
+// relative symlinks, bind mounts), not as written. With rails on, the
+// rails pod needs the jobs directory's host path too.
 func (c Config) CheckToolLogDir() error {
 	private := c.privateDirs()
+	mounts := readMounts()
 	flags := slices.Sorted(maps.Keys(private))
 	if c.Rails.Image != "" && c.Rails.JobsHostDir == "" {
 		return errors.New("--rails-jobs-host-dir is required with --rails-image: the rails pod mounts the jobs directory from there")
@@ -413,12 +416,12 @@ func (c Config) CheckToolLogDir() error {
 				continue
 			}
 			d = filepath.Clean(d)
-			if pathWithin(p, d) || pathWithin(d, p) {
+			if dirsNest(p, d, mounts) {
 				return fmt.Errorf("%s %s and %s must not contain one another: %s is served or copied off the node, what is under %s never is", f, p, d, d, f)
 			}
 		}
 		for _, g := range flags {
-			if q := filepath.Clean(private[g]); g != f && private[g] != "" && (pathWithin(p, q) || pathWithin(q, p)) {
+			if q := filepath.Clean(private[g]); g != f && private[g] != "" && dirsNest(p, q, mounts) {
 				return fmt.Errorf("%s %s and %s %s must not contain one another: each is a directory of its own", f, p, g, q)
 			}
 		}
@@ -444,7 +447,9 @@ func (c Config) SecurePrivateDirs() error {
 			return fmt.Errorf("%s: not writable: %w", f, err)
 		}
 	}
-	return nil
+	// Judged again now that every private directory exists: a path made
+	// under a symlink or a mount since the first check is resolved whole.
+	return c.CheckToolLogDir()
 }
 
 // probeDir is toollog.Probe; tests stand in a read-only mount.

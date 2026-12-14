@@ -163,8 +163,8 @@ startup (`.diagnostics` under `.failed-logs/legacy-diagnostics`), and that direc
 are a `restored-stacks` log of its record (the agent's log line names it); a capture's kernel GPU fault lines are
 `.failed-logs/<capture>/kernel-gpu-faults.log`. The tool logs have a directory of their own
 (`agent.hostPaths.toolLogs`, by default `<dataRoot>/tool-logs`), outside the checkpoints the node serves to other
-nodes; an agent whose `--tool-log-dir` nests with a directory it serves (by its path in the agent container) exits at
-startup with `invalid tool log directory`. With rails on, the same holds for `--rails-jobs-dir` (host
+nodes; an agent whose `--tool-log-dir` nests with a directory it serves (in the agent container, as the kernel resolves
+the paths: symlinks and bind mounts included) exits at startup with `invalid tool log directory`. With rails on, the same holds for `--rails-jobs-dir` (host
 `agent.hostPaths.railsJobs`), where the rails pod writes what each fetch prints; the agent moves a failed fetch's
 output into the tool log and removes the job files as each fetch ends. At startup the agent makes both directories
 owned by its user and mode 0700, and writes and removes a probe in each; if it cannot, it stays up and not ready with `nvsnap_agent_data_fs_check{result=

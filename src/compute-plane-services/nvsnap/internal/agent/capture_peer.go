@@ -61,6 +61,12 @@ func (a *Agent) captureManifestHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if a.config.inPrivateDir(captureDir) {
+		fail(w, http.StatusNotFound, codeNotFound, report.Msg("capture not found"))
+		return
+	}
+	private := a.config.privateIDs()
+
 	type manifestFile struct {
 		Path  string `json:"path"`
 		Size  int64  `json:"size"`
@@ -72,6 +78,9 @@ func (a *Agent) captureManifestHandler(w http.ResponseWriter, r *http.Request) {
 	err := filepath.Walk(captureDir, func(path string, info os.FileInfo, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
+		}
+		if err := privateWalkDir(private, path, info); err != nil {
+			return err
 		}
 		if info.IsDir() || !info.Mode().IsRegular() {
 			return nil
@@ -138,6 +147,10 @@ func (a *Agent) captureFileHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if a.config.inPrivateDir(targetFile) {
+		fail(w, http.StatusNotFound, codeNotFound, report.Msg("file not found"))
+		return
+	}
 	info, err := os.Stat(targetFile)
 	if err != nil {
 		if os.IsNotExist(err) {

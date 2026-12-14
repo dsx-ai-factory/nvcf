@@ -246,7 +246,12 @@ imagePullSecrets:
        agent.nodeModelCache on: the agent counts them only then), kubelet
        pods directory and bundle root. A data path left to derive is listed
        only with a dataRoot to derive it from, so a render without one
-       fails where it did before. */ -}}
+       fails where it did before. Paths are compared as written: a
+       template cannot see the host's symlinks or mounts. The kubelet
+       resolves a hostPath's symlinks when it mounts it, so a host alias
+       reaches the agent as two mounts of one tree, which the agent's
+       startup check refuses (Config.CheckToolLogDir reads the mount
+       table). */ -}}
 {{- define "nvsnap.agent.servedHostPaths" -}}
 {{- $hp := .Values.agent.hostPaths }}
 {{- $mc := .Values.agent.nodeModelCache | default dict }}
