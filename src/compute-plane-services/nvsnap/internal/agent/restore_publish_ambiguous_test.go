@@ -7,12 +7,15 @@ import (
 	"bytes"
 	"context"
 	goruntime "runtime"
+	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/sirupsen/logrus"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	k8stesting "k8s.io/client-go/testing"
 )
@@ -25,17 +28,19 @@ func onStack(fn string) bool {
 }
 
 // ambiguousCommitRun is one group restore (homed on the group record)
-// whose commit's update lands but whose reply is lost, the API server
-// then not answering the commit for the rest of its retries. readable
-// lets the commit's read-back through.
+// whose commit's outcome is not known: its update lands (lands) or not,
+// and its reply is lost, the API server then not answering the commit
+// for the rest of its retries. readable lets the commit's settling
+// (settleAttempt) through.
 type ambiguousCommitRun struct {
+	f             *publishFixture
 	logs          string
 	before, after map[string]string
 	routes        []string
 	deletes       int
 }
 
-func runAmbiguousCommit(t *testing.T, readable bool) ambiguousCommitRun {
+func runAmbiguousCommit(t *testing.T, lands, readable bool) ambiguousCommitRun {
 	t.Helper()
 	shortPublishRetries(t)
 	f := newPublishFixture(t, nil, nil)
@@ -44,32 +49,34 @@ func runAmbiguousCommit(t *testing.T, readable bool) ambiguousCommitRun {
 	setRecord(t, f.kc, map[string]string{"stalls": "2", "replacements": "1"})
 	gvr := corev1.SchemeGroupVersion.WithResource("configmaps")
 	var mu sync.Mutex
-	landed := false
+	sent := false
 	unavailable := apierrors.NewServiceUnavailable("reply lost")
 	f.kc.PrependReactor("*", "configmaps", func(a k8stesting.Action) (bool, runtime.Object, error) {
 		mu.Lock()
 		defer mu.Unlock()
-		if !onStack("commitGroupRestore") {
+		if !onStack("commitGroupRestore") || (sent && readable && onStack("settleAttempt")) {
 			return false, nil, nil
 		}
 		switch a.GetVerb() {
 		case "update":
-			if !landed {
-				landed = true
-				o := a.(k8stesting.UpdateAction).GetObject().(*corev1.ConfigMap).DeepCopy()
-				if err := f.kc.Tracker().Update(gvr, o, o.Namespace); err != nil {
-					t.Errorf("land the commit: %v", err)
+			if !sent {
+				sent = true
+				if lands {
+					o := a.(k8stesting.UpdateAction).GetObject().(*corev1.ConfigMap).DeepCopy()
+					if err := f.kc.Tracker().Update(gvr, o, o.Namespace); err != nil {
+						t.Errorf("land the commit: %v", err)
+					}
 				}
 			}
 			return true, nil, unavailable
 		case "get":
-			if landed && !(readable && onStack("writeLanded")) {
+			if sent {
 				return true, nil, unavailable
 			}
 		}
 		return false, nil, nil
 	})
-	var run ambiguousCommitRun
+	run := ambiguousCommitRun{f: f}
 	saved := restoreInstance
 	t.Cleanup(func() { restoreInstance = saved })
 	restoreInstance = func(*Agent, context.Context, GroupRestoreRequest, *logrus.Entry) (*GroupRestoreResult, error) {
@@ -77,7 +84,7 @@ func runAmbiguousCommit(t *testing.T, readable bool) ambiguousCommitRun {
 		return &GroupRestoreResult{}, nil
 	}
 	f.run(t)
-	if !landed {
+	if !sent {
 		t.Fatal("the commit never sent its update")
 	}
 	run.after = recordData(f.kc, criuGroupConfigMapName("k1"))
@@ -87,31 +94,43 @@ func runAmbiguousCommit(t *testing.T, readable bool) ambiguousCommitRun {
 	return run
 }
 
-// rev4187 review R2 (TestReview4187b_AmbiguousCommit). A commit whose
-// update landed but whose reply was lost is decided by reading its write
-// token back. Not readable: the restore is undone, and the group record
-// holds nothing of it (no pods, no history, counters as they were): the
-// commit wrote the fence alone. Readable and there: the restore is
-// committed, not undone, and its bookkeeping names the pods.
-func TestRestorePublish_AnAmbiguousCommitIsDecidedByReadingItBack(t *testing.T) {
-	t.Run("not readable", func(t *testing.T) {
-		r := runAmbiguousCommit(t, false)
-		if observedRestored(r.logs) {
-			t.Fatal("observed restored although its commit could not be confirmed")
+// sweepRanks runs the claim sweep on the fixture's ranks as an agent that
+// runs no attempt, every lease seen to expire; it reports the ranks left
+// and their claims.
+func (r ambiguousCommitRun) sweepRanks(t *testing.T) map[string]string {
+	t.Helper()
+	saved := claimLeaseTTL
+	claimLeaseTTL = time.Millisecond
+	defer func() { claimLeaseTTL = saved }()
+	other := &criuAutoRestorer{a: r.f.c.a}
+	for round := 0; round < 3; round++ {
+		other.claimSweptAt.Range(func(k, _ any) bool { other.claimSweptAt.Delete(k); return true })
+		for _, n := range []string{"kimi-0", "kimi-1"} {
+			if p, err := r.f.kc.CoreV1().Pods("fn").Get(context.Background(), n, metav1.GetOptions{}); err == nil {
+				other.considerRestoringClaim(context.Background(), p)
+			}
 		}
-		if len(r.routes) != 0 || r.deletes == 0 {
-			t.Errorf("not undone: routes left %v, %d rank deletes", r.routes, r.deletes)
+		time.Sleep(5 * time.Millisecond)
+	}
+	left := map[string]string{}
+	for _, n := range []string{"kimi-0", "kimi-1"} {
+		if p, err := r.f.kc.CoreV1().Pods("fn").Get(context.Background(), n, metav1.GetOptions{}); err == nil && p.DeletionTimestamp == nil {
+			left[n] = p.Annotations[restoreClaimAnnotation]
 		}
-		if d := recordChanged(r.before, r.after); len(d) != 0 {
-			t.Errorf("an undone restore left itself on the group record: %v", d)
-		}
-		// The failed restore counts as one more stall; nothing is cleared.
-		if r.after["stalls"] != "3" || r.after["replacements"] != "1" {
-			t.Errorf("an undone restore's counters: stalls=%q replacements=%q, want 3 (2 and its own) and 1", r.after["stalls"], r.after["replacements"])
-		}
-	})
-	t.Run("landed", func(t *testing.T) {
-		r := runAmbiguousCommit(t, true)
+	}
+	return left
+}
+
+// rev4187 review R2, and the review of 2de5a983d (F3). A commit whose
+// outcome is not known is settled on its home record (settleAttempt):
+// its entry there, it is committed; not there, the attempt's entry goes
+// in the same compare-and-swap, so the commit can never land after, and
+// the restore is undone. One that cannot be settled is never undone: its
+// ranks keep their restoring claims, and the sweep settles it the same
+// way once the attempt is not live.
+func TestRestorePublish_AnAmbiguousCommitIsSettledOnItsRecord(t *testing.T) {
+	t.Run("landed, settled", func(t *testing.T) {
+		r := runAmbiguousCommit(t, true, true)
 		if !observedRestored(r.logs) {
 			t.Fatalf("a commit that landed was not observed restored: %s", r.logs)
 		}
@@ -120,6 +139,55 @@ func TestRestorePublish_AnAmbiguousCommitIsDecidedByReadingItBack(t *testing.T) 
 		}
 		if r.after[groupRestoredPodsKey] == "" || r.after[groupRestoresKey] == "" {
 			t.Errorf("a committed restore's bookkeeping did not name its pods and history: %v", r.after)
+		}
+	})
+	t.Run("not landed, settled", func(t *testing.T) {
+		r := runAmbiguousCommit(t, false, true)
+		if observedRestored(r.logs) {
+			t.Fatal("observed restored although its commit did not land")
+		}
+		if len(r.routes) != 0 || r.deletes == 0 {
+			t.Errorf("not undone: routes left %v, %d rank deletes", r.routes, r.deletes)
+		}
+		for k := range r.after {
+			if strings.HasPrefix(k, committedPrefix) {
+				t.Errorf("a commit judged not landed left a commit entry %s: %v", k, r.after)
+			}
+		}
+		// The failed restore counts as one more stall; nothing is cleared.
+		if r.after["stalls"] != "3" || r.after["replacements"] != "1" {
+			t.Errorf("an undone restore's counters: stalls=%q replacements=%q, want 3 (2 and its own) and 1", r.after["stalls"], r.after["replacements"])
+		}
+	})
+	t.Run("landed, not settled", func(t *testing.T) {
+		r := runAmbiguousCommit(t, true, false)
+		if observedRestored(r.logs) {
+			t.Fatal("observed restored although its commit could not be read back")
+		}
+		if len(r.routes) == 0 || r.deletes != 0 {
+			t.Fatalf("an unsettled restore was undone: routes %v, %d rank deletes", r.routes, r.deletes)
+		}
+		left := r.sweepRanks(t)
+		if len(left) != 2 || left["kimi-0"] != "" || left["kimi-1"] != "" {
+			t.Errorf("after the sweep: ranks and claims %v; want both ranks, their claims released (the commit landed)", left)
+		}
+		if routes := r.f.routesLeft(t); len(routes) == 0 {
+			t.Error("a restore whose commit landed lost its routes")
+		}
+	})
+	t.Run("not landed, not settled", func(t *testing.T) {
+		r := runAmbiguousCommit(t, false, false)
+		if observedRestored(r.logs) {
+			t.Fatal("observed restored although its commit did not land")
+		}
+		if r.deletes != 0 {
+			t.Fatalf("an unsettled restore was undone: %d rank deletes", r.deletes)
+		}
+		if left := r.sweepRanks(t); len(left) != 0 {
+			t.Errorf("after the sweep: ranks and claims %v; want every rank ended (the commit did not land)", left)
+		}
+		if routes := r.f.routesLeft(t); len(routes) != 0 {
+			t.Errorf("routes %v left", routes)
 		}
 	})
 }

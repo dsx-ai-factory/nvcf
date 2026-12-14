@@ -399,7 +399,7 @@ func runGroupSweepWith(t *testing.T, at int, kind faultKind, gf groupFaults) gro
 	var landedMu sync.Mutex
 	commitLanded := false
 	f.kc.PrependReactor("update", "configmaps", func(a k8stesting.Action) (bool, runtime.Object, error) {
-		if onStack("commitGroupRestore") && !onStack("writeLanded") {
+		if onStack("commitGroupRestore") && !onStack("settleAttempt") {
 			landedMu.Lock()
 			commitLanded = true
 			landedMu.Unlock()
@@ -493,6 +493,32 @@ func judgeGroup(t *testing.T, r groupSweepRun, kind faultKind) {
 				t.Errorf("restored, but rank %s is there=%v marked=%v deleting=%v deletes=%d", n, there, marked, deleting, r.f.deletes[n])
 			}
 		}
+		return
+	}
+	if strings.Contains(r.logs, errCommitUnsettled.Error()) {
+		// A commit that could not be settled is neither declared nor
+		// undone: its ranks keep their restoring claims, and the sweep
+		// settles it once the API answers (review of 2de5a983d, F3). It
+		// did not land here, so the sweep ends every rank.
+		for n, uid := range r.ranks {
+			if there, _, deleting := podState(r.f.kc, "fn", n, uid); there && !deleting {
+				if phase, tok := podClaim(trackedPod(t, r.f.kc, n)); phase != claimRestoring || tok == "" {
+					t.Errorf("an unsettled restore left rank %s without its restoring claim (%q)", n, phase)
+				}
+			}
+		}
+		recoverAsAFreshAgent(t, r)
+		r.routes = routesOwnedBy(t, r.dyn, "fn", r.ranks["kimi-0"], r.ranks["kimi-1"])
+		for n, uid := range r.ranks {
+			if there, _, deleting := podState(r.f.kc, "fn", n, uid); there && !deleting {
+				t.Errorf("an unsettled restore that did not land: rank %s left running after the sweep (fault at %v)", n, r.hit)
+			}
+		}
+		if len(r.routes) != 0 {
+			t.Errorf("an unsettled restore that did not land: routes %v left after the sweep (fault at %v)", r.routes, r.hit)
+		}
+		// Its instance claims go with their pods (ownerReferences), and a
+		// claim of a pod that is gone is taken over (claimInstanceID).
 		return
 	}
 	if len(r.routes) != 0 {

@@ -20,7 +20,9 @@ package agent
 //
 // Every other outcome undoes everything the restore published: an error,
 // NotFound, a takeover seen, a cancelled context, or a return before the
-// commit. The undo is the one failure path (undoUnlessCommitted): each step
+// commit; except a commit whose outcome cannot be settled
+// (errCommitUnsettled), which is neither declared nor undone and is left
+// to the claim sweep. The undo is the one failure path (undoUnlessCommitted): each step
 // adds what undoes it before it writes, and the restore's own end (given
 // to beginPublish) runs last. Writes after the commit are bookkeeping: a
 // failure there is logged and never changes the routing or the restored
@@ -65,6 +67,13 @@ type restorePublish struct {
 // errNotCommitted is the cause of a publication that returned without
 // committing and without an error of its own.
 var errNotCommitted = errors.New("the restore was not committed")
+
+// errCommitUnsettled is a commit whose outcome could not be settled
+// (settleAttempt): neither committed nor not. Its publication is neither
+// declared nor undone (undoUnlessCommitted): its ranks keep their
+// restoring claims, and the claim sweep settles it on its record once its
+// attempt is not live (considerRestoringClaim).
+var errCommitUnsettled = errors.New("cannot tell whether the commit landed")
 
 // beginPublish starts a restore's publication. The caller defers
 // undoUnlessCommitted at once.
@@ -156,14 +165,7 @@ func (p *restorePublish) mark(pod *corev1.Pod, at time.Time) error {
 // return commits the restore; then end.restored and each of after
 // (bookkeeping, whose failures change nothing) run, in order.
 func (p *restorePublish) commit(write func() error, after ...func()) error {
-	return p.commitWith(write, nil, after...)
-}
-
-// commitWith is commit whose write, should it fail after landing in part
-// or whole (a write whose reply was lost, judged not landed), is taken
-// back by undo, run with the other undos.
-func (p *restorePublish) commitWith(write func() error, undo func(), after ...func()) error {
-	if err := p.step(write, undo); err != nil {
+	if err := p.step(write, nil); err != nil {
 		return err
 	}
 	p.committed = true
@@ -187,6 +189,12 @@ func (p *restorePublish) undoUnlessCommitted() {
 	cause := p.cause
 	if cause == nil {
 		cause = errNotCommitted
+	}
+	if errors.Is(cause, errCommitUnsettled) {
+		// Undone, a commit that landed would lose its pods: left to the
+		// sweep, which settles it on the record.
+		p.log.WithError(cause).Error("CRIU restore: cannot tell whether the commit landed; leaving the restore to the claim sweep, which settles it on its record")
+		return
 	}
 	for i := len(p.undo) - 1; i >= 0; i-- {
 		p.runUndo(p.undo[i])

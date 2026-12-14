@@ -2225,7 +2225,7 @@ func (c *criuAutoRestorer) updateRecord(ctx context.Context, name string, change
 }
 
 // updateRecordToken is updateRecord that also returns its write's token,
-// which a write that landed leaves on the record (writeLanded).
+// which a write that landed leaves on the record.
 func (c *criuAutoRestorer) updateRecordToken(ctx context.Context, name string, change func(map[string]string) bool) (string, error) {
 	token := newGroupWriteToken()
 	once := func(d map[string]string) bool {
@@ -2894,12 +2894,8 @@ func (c *criuAutoRestorer) restoreGroup(ctx context.Context, leader *corev1.Pod,
 		}
 		took = time.Since(t0)
 		pods, now := strings.Join(uids, ","), time.Now()
-		_ = pub.commitWith(func() error {
+		_ = pub.commit(func() error {
 			return c.commitGroupRestore(wctx, key, leader, token)
-		}, func() {
-			// Not committed: a commit entry its write may have left goes,
-			// so the sweep never takes the attempt's ranks as committed.
-			c.dropCommitEntry(wctx, key, token, log)
 		}, func() {
 			// Committed: the ranks' restoring claims, kept through their
 			// marks, are released. One that cannot be is released by the
@@ -2921,33 +2917,46 @@ func (c *criuAutoRestorer) restoreGroup(ctx context.Context, leader *corev1.Pod,
 
 // commitGroupRestore is a group restore's commit: one compare-and-swap,
 // on its attempt's home record (beginAttemptToken), refused when the
-// attempt no longer owns that record (attemptOwns). It writes the fence
-// alone (its write token, updateRecord): the pods the restore made, its
-// history and its cleared counters are bookkeeping after it
-// (recordGroupRestore), on either home. nil only when it landed: any
-// error, the home record gone (NotFound) among them, or a takeover seen in
-// it (errAttemptSuperseded), fails the restore. A write whose outcome is
-// not known (its reply lost, and the API server not answering for the
-// rest of the write's retries) is decided by reading its token back
-// (writeLanded): there, the restore is committed; not there, or not
-// readable, it fails, and the undo finds nothing of it on the record.
+// attempt no longer owns that record (attemptOwns, and its entry there
+// still its token: settleAttempt removes it) or its lease lapsed. It
+// writes the commit entry (committedKey) and the fence alone: the pods
+// the restore made, its history and its cleared counters are bookkeeping
+// after it (recordGroupRestore), on either home. nil only when it
+// landed: any error, the home record gone (NotFound) among them, a
+// takeover seen in it (errAttemptSuperseded) or a lapsed lease
+// (errLeaseLapsed), fails the restore. A write whose outcome is not known
+// (its reply lost, and the API server not answering for the rest of its
+// retries) is settled on the record (settleAttempt): committed, or never
+// to be; one that cannot be settled is errCommitUnsettled, neither.
 func (c *criuAutoRestorer) commitGroupRestore(ctx context.Context, key string, leader *corev1.Pod, token string) error {
 	home := c.attemptHome(key, token)
-	superseded := false
-	wtoken, err := c.updateRecordToken(ctx, home, func(d map[string]string) bool {
-		if superseded = !c.attemptOwns(d, home, leader, token); superseded {
+	superseded, lapsed := false, false
+	err := c.updateRecord(ctx, home, func(d map[string]string) bool {
+		if superseded = !c.attemptOwns(d, home, leader, token) || attemptToken(d[groupAttemptKey(leader)]) != token; superseded {
+			return false
+		}
+		// Lapsed: another agent may take the attempt as not live, and end
+		// its ranks; it settles the attempt here first.
+		if lapsed = c.leaseLapsed(leader.UID); lapsed {
 			return false
 		}
 		// The commit entry, in the fence's write: the one fact that the
 		// group restored, which the sweep reads for a rank whose claim
-		// the attempt could not release (attemptCommitted).
+		// the attempt could not release (settleAttempt).
 		now := time.Now()
 		pruneCommitted(d, now)
 		d[committedKey(token)] = now.UTC().Format(time.RFC3339)
 		return true
 	})
 	if err != nil {
-		if retriableAPIError(err) && c.writeLanded(context.WithoutCancel(ctx), home, wtoken) {
+		if !retriableAPIError(err) {
+			return fmt.Errorf("commit the restore: %w", err)
+		}
+		committed, serr := c.settleAttempt(context.WithoutCancel(ctx), key, token)
+		switch {
+		case serr != nil:
+			return fmt.Errorf("%w: %v (the commit: %v)", errCommitUnsettled, serr, err)
+		case committed:
 			return nil
 		}
 		return fmt.Errorf("commit the restore: %w", err)
@@ -2955,36 +2964,10 @@ func (c *criuAutoRestorer) commitGroupRestore(ctx context.Context, key string, l
 	if superseded {
 		return errAttemptSuperseded
 	}
+	if lapsed {
+		return errLeaseLapsed
+	}
 	return nil
-}
-
-// dropCommitEntry removes attempt token's commit entry (committedKey)
-// from its home record, if there: the undo of a commit whose write was
-// judged not landed. One that cannot be removed is logged; it goes after
-// committedKeep.
-func (c *criuAutoRestorer) dropCommitEntry(ctx context.Context, key, token string, log *logrus.Entry) {
-	err := c.updateRecord(ctx, c.attemptHome(key, token), func(d map[string]string) bool {
-		_, had := d[committedKey(token)]
-		delete(d, committedKey(token))
-		return had
-	})
-	if err != nil && !apierrors.IsNotFound(err) {
-		log.WithError(err).Error("CRIU group restore: cannot remove the commit entry of a restore that did not commit; the sweep may take its marked ranks as committed until it expires")
-	}
-}
-
-// writeLanded reports whether record name holds write token (updateRecord):
-// one read, bounded by groupRecordWriteTimeout. A read that fails is not
-// landed.
-func (c *criuAutoRestorer) writeLanded(ctx context.Context, name, token string) bool {
-	rctx, cancel := context.WithTimeout(ctx, groupRecordWriteTimeout)
-	defer cancel()
-	cm, err := c.a.kubeClient.CoreV1().ConfigMaps(c.a.criuFailedNamespace()).Get(rctx, name, metav1.GetOptions{})
-	if err != nil {
-		return false
-	}
-	_, landed := cm.Data[groupWritePrefix+token]
-	return landed
 }
 
 // attemptHome is the home record of attempt token of group key: the
