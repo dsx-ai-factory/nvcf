@@ -289,6 +289,21 @@ func CachedirMounts(c *corev1.Container) []corev1.VolumeMount {
 	return mounts
 }
 
+// cachedirEnvPath resolves an env path as the engine opens it. An
+// unspecified working directory defaults to / when the image sets none.
+func cachedirEnvPath(p, workingDir string) string {
+	if p == "" {
+		return ""
+	}
+	if filepath.IsAbs(p) {
+		return filepath.Clean(p)
+	}
+	if workingDir == "" {
+		workingDir = "/"
+	}
+	return filepath.Join(workingDir, p)
+}
+
 // CachedirJudge is the one rule, at admission and at capture: the value
 // each env name ends with (a path list, split) and the working directory
 // (one path) of a container, given all of its mounts, that lands in the
@@ -299,6 +314,12 @@ func CachedirMounts(c *corev1.Container) []corev1.VolumeMount {
 // a name whose last binding is not known: ValueFrom, or none) denies. A
 // binding with ValueFrom is a value not known here, and is not judged.
 func CachedirJudge(mounts []corev1.VolumeMount, env []corev1.EnvVar, workingDir string) []CachedirDenial {
+	return cachedirJudge(mounts, env, workingDir, nil)
+}
+
+// Test possible paths too, without using uncertain bindings to expand
+// SubPathExpr. The actual value may name another subtree entirely.
+func cachedirJudge(mounts []corev1.VolumeMount, env []corev1.EnvVar, workingDir string, possible []corev1.EnvVar) []CachedirDenial {
 	final, order := map[string]corev1.EnvVar{}, []string{}
 	for _, e := range env {
 		if _, ok := final[e.Name]; !ok {
@@ -324,17 +345,8 @@ func CachedirJudge(mounts []corev1.VolumeMount, env []corev1.EnvVar, workingDir 
 		}
 	}
 	var out []CachedirDenial
-	cwd := workingDir
-	if cwd == "" {
-		cwd = "/" // the runtime's default when the image sets none
-	}
 	judge := func(name, p string) {
-		// A relative value is a path from the working directory, as the
-		// process opens it.
-		if p != "" && !filepath.IsAbs(p) {
-			p = filepath.Join(cwd, p)
-		}
-		rel, in, known := inCachedirVolume(resolved, p)
+		rel, in, known := inCachedirVolume(resolved, cachedirEnvPath(p, workingDir))
 		switch {
 		case !known:
 			out = append(out, CachedirDenial{Name: name, Path: "(subtree unresolved)"})
@@ -348,6 +360,11 @@ func CachedirJudge(mounts []corev1.VolumeMount, env []corev1.EnvVar, workingDir 
 		}
 		for _, p := range filepath.SplitList(final[n].Value) {
 			judge(n, p)
+		}
+	}
+	for _, e := range possible {
+		for _, p := range filepath.SplitList(e.Value) {
+			judge(e.Name, p)
 		}
 	}
 	judge("workingDir", workingDir)

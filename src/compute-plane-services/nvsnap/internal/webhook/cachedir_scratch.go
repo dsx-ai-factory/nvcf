@@ -5,6 +5,7 @@ import (
 	"errors"
 	"maps"
 	"path"
+	"path/filepath"
 	"slices"
 	"strings"
 
@@ -40,9 +41,19 @@ type cacheScratch struct {
 // envBinding is the value an env name ends with, as far as admission can
 // read it.
 type envBinding struct {
-	value string
-	known bool
-	code  string // why the value is not known
+	value    string
+	known    bool
+	code     string // why the value is not known
+	fallback string // earlier binding if an unread envFrom source omits this name
+}
+
+// A possible path is still relevant for writable mounts and for the
+// launcher's credential check. Never expand references from a fallback.
+func (b envBinding) pathValue() string {
+	if b.known {
+		return b.value
+	}
+	return b.fallback
 }
 
 // errNoKube: the mutator has no client to read a ConfigMap with.
@@ -56,8 +67,8 @@ var errNoKube = errors.New("no kube client")
 // envFrom configMapRef) is read from the cluster. A scratch name whose
 // final binding cannot be read (a secretKeyRef, an unreadable ConfigMap,
 // a field reference) skips the pod with a code. Any other name's unread
-// value is not judged, as before: only a value known to point into a
-// scratch place mounts it.
+// value is not judged, but an earlier path a later source may leave
+// in effect still gets its writable mount.
 //
 // An envFrom source admission cannot read (an envFrom secretRef, whose
 // keys are never read, or a ConfigMap that cannot be read) may bind any
@@ -91,7 +102,10 @@ func (m *Mutator) cacheScratchFor(ctx context.Context, ns string, main *corev1.C
 			continue // the pod mounts its own volume there
 		}
 		for _, n := range slices.Sorted(maps.Keys(eff)) {
-			if b := eff[n]; b.known && pathUnder(path.Clean(b.value), at) || mayBind[n] && CachedirScratchDirs[n] == d {
+			uses := slices.ContainsFunc(filepath.SplitList(eff[n].pathValue()), func(p string) bool {
+				return p != "" && pathUnder(cachedirEnvPath(p, main.WorkingDir), at)
+			})
+			if uses || mayBind[n] && CachedirScratchDirs[n] == d {
 				out.mounts = append(out.mounts, corev1.VolumeMount{Name: cacheScratchVolumeName, MountPath: at, SubPath: d})
 				break
 			}
@@ -105,13 +119,15 @@ func (m *Mutator) cacheScratchFor(ctx context.Context, ns string, main *corev1.C
 // covers image defaults, secrets and values changed since startup.
 func (m *Mutator) CachedirConfigDenials(ctx context.Context, ns string, c *corev1.Container) []CachedirDenial {
 	eff, _ := m.cachedirBindings(ctx, ns, c, nil)
-	var env []corev1.EnvVar
+	var env, possible []corev1.EnvVar
 	for _, n := range slices.Sorted(maps.Keys(eff)) {
 		if b := eff[n]; b.known {
 			env = append(env, corev1.EnvVar{Name: n, Value: b.value})
+		} else if b.fallback != "" {
+			possible = append(possible, corev1.EnvVar{Name: n, Value: b.fallback})
 		}
 	}
-	return CachedirJudge(c.VolumeMounts, env, c.WorkingDir)
+	return cachedirJudge(c.VolumeMounts, env, c.WorkingDir, possible)
 }
 
 func (m *Mutator) cachedirBindings(ctx context.Context, ns string, main *corev1.Container, envs []corev1.EnvVar) (map[string]envBinding, map[string]bool) {
@@ -135,12 +151,12 @@ func (m *Mutator) cachedirBindings(ctx context.Context, ns string, main *corev1.
 	unknownFrom := func(prefix, code string) {
 		for _, n := range slices.Sorted(maps.Keys(eff)) {
 			if strings.HasPrefix(n, prefix) {
-				set(n, envBinding{code: code})
+				set(n, envBinding{code: code, fallback: eff[n].pathValue()})
 			}
 		}
 		for n := range CachedirScratchDirs {
 			if strings.HasPrefix(n, prefix) {
-				set(n, envBinding{code: code})
+				set(n, envBinding{code: code, fallback: eff[n].pathValue()})
 			}
 		}
 	}
@@ -209,7 +225,11 @@ func (m *Mutator) cachedirBindings(ctx context.Context, ns string, main *corev1.
 				set(e.Name, envBinding{code: ScratchSkipUnresolved})
 			}
 		case v.SecretKeyRef != nil:
-			set(e.Name, envBinding{code: ScratchSkipSecret})
+			b := envBinding{code: ScratchSkipSecret}
+			if v.SecretKeyRef.Optional != nil && *v.SecretKeyRef.Optional {
+				b.fallback = eff[e.Name].pathValue()
+			}
+			set(e.Name, b)
 		default:
 			set(e.Name, envBinding{code: ScratchSkipUnresolved})
 		}

@@ -124,3 +124,16 @@ func TestCachedirLauncherCandidateBeforeUnknownOverlay(t *testing.T) {
 		t.Errorf("a later explicit binding should win, got %v", got)
 	}
 }
+
+// A possible earlier value is a path worth checking. It cannot establish
+// where a volume mount points if the Secret also sets APP_AREA.
+func TestCachedirUnknownOverlayNeverResolvesSubPath(t *testing.T) {
+	cm := s5ConfigMap(map[string]string{"APP_AREA": "model", "USE": "/opt/nvsnap/weights"})
+	c := corev1.Container{VolumeMounts: []corev1.VolumeMount{{Name: cacheDirVolumeName, MountPath: "/opt/nvsnap", SubPathExpr: "$(APP_AREA)"}}, EnvFrom: []corev1.EnvFromSource{
+		{ConfigMapRef: &corev1.ConfigMapEnvSource{LocalObjectReference: corev1.LocalObjectReference{Name: cm.Name}}},
+		{Prefix: "APP_", SecretRef: &corev1.SecretEnvSource{LocalObjectReference: corev1.LocalObjectReference{Name: "engine-secrets"}}},
+	}}
+	if got := s5Mutator(cm).CachedirConfigDenials(t.Context(), "ns", &c); len(got) != 1 || got[0].Name != "USE" || got[0].Path != "(subtree unresolved)" {
+		t.Errorf("a fallback must leave APP_AREA unresolved, got %v", got)
+	}
+}
