@@ -3383,11 +3383,14 @@ static void do_void(char *reply, size_t n, const char *arg)
         __atomic_store_n(&kcmp_state, 0, __ATOMIC_SEQ_CST);
     }
     /* Last, frozen: no RDMA file or mapping may be left for the dump (R2).
-     * A failure leaves "void" armed: a "void" sent again fences again, and
-     * never answers "ok not released". */
-    if (rdma_fence_frozen(reply, n)) return;
+     * What "void" is for is done (the copies voided, the keeper gone), so
+     * it disarms either way; RDMA left answers "err rdma-left: ...", on
+     * which the tool rolls the capture back (load, remap, resume), as after
+     * a failed release, instead of checkpointing. */
+    int left = rdma_fence_frozen(reply, n);
     __atomic_store_n(&void_armed, 0, __ATOMIC_SEQ_CST);
     kset(KS_NONE, kt ? "dropped by \"void\"" : NULL);
+    if (left) return;
     int k = snprintf(reply, n, "ok %d fd(s) the app kept of its exports pointed at /dev/null", v.nv);
     if (kt && state == -1 && k > 0 && (size_t)k < n)
         snprintf(reply + k, n - k, "; fd-identity-unverified (kcmp: %s): none voided, as before", strerror(kcmp_errno));
@@ -4289,10 +4292,10 @@ static int rdma_fence_frozen(char *reply, size_t n)
     if (each_entry(GPUSHARE_PROC_SELF "/fd", rdma_frozen_one, &z) < 0 && !z.err) z.err = errno ? errno : EIO;
     if (!z.err && (lm = rdma_frozen_maps()) < 0) z.err = errno ? errno : EIO;
     if (z.err)
-        snprintf(reply, n, "err cannot read this process's open files (errno %d): RDMA left at \"void\" was not "
+        snprintf(reply, n, GPUSHARE_RDMA_LEFT "cannot read this process's open files (errno %d): RDMA left at \"void\" was not "
                  "looked for", z.err);  /* no strerror: its message catalog may lock */
     else if (z.open || lm || z.devx)
-        snprintf(reply, n, "err %d RDMA device file(s) open, %d mapped, %d DEVX channel file(s) at \"void\" (opened "
+        snprintf(reply, n, GPUSHARE_RDMA_LEFT "%d RDMA device file(s) open, %d mapped, %d DEVX channel file(s) at \"void\" (opened "
                  "or mapped after \"release\" answered, or a verbs device first opened between \"quiesce\" and the "
                  "freeze); CRIU cannot dump them", z.open, lm, z.devx);
     else

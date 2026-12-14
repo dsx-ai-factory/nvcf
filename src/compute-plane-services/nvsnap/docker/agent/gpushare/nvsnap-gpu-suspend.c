@@ -2052,10 +2052,13 @@ out:
  * that does not know "void" before any release). */
 static int void_pid(int pid, const struct frozen *f)
 {
-    char cmd[32];
+    char cmd[32], rep[GPUSHARE_REPLY_MAX] = "";
     snprintf(cmd, sizeof(cmd), "void %d", f->keep);
-    int r = ctl_rep(pid, cmd, NULL, 0, 0);
-    return r == 0 || r == 1 ? 0 : -1;
+    int r = ctl_rep(pid, cmd, rep, sizeof(rep), 0);
+    if (r == 0 || r == 1) return 0;
+    /* Voided, keeper gone, but RDMA left that the dump cannot take (R2):
+     * the capture rolls back. */
+    return !strncmp(rep, GPUSHARE_RDMA_LEFT, strlen(GPUSHARE_RDMA_LEFT)) ? -2 : -1;
 }
 
 /* Quiesced, before the memory guard, the vote and any "release": every
@@ -2104,7 +2107,7 @@ static int void_all(const int *pids, int n)
             int c = ctl_rep(pids[i], "void 0", rep, sizeof(rep), 0);
             r = c == 1 || (c == 0 && !strcmp(rep, "ok not released")) ? 0 : -1;
         }
-        if (r < 0) return -1;
+        if (r == -1) return -1;  /* -2, RDMA left (R2): voided all the same, and this is a rollback */
     }
     return 0;
 }
@@ -3186,13 +3189,26 @@ static int holder(const int *pids, int n, unsigned timeout_ms, int report_fd)
             goto out;
         }
     }
+    int rdma_left = 0;
     for (int i = 0; shared && i < n; i++) {
-        if (void_pid(pids[i], &fz[i]) < 0) {
+        int v = void_pid(pids[i], &fz[i]);
+        if (v == -2) {
+            /* Voided, but RDMA the dump cannot take is left (a verbs file
+             * opened after "release", say): the rest are voided too, then
+             * the capture rolls back, as after a failed release. */
+            printf("pid=%d: RDMA left at \"void\" (above): not checkpointed, rolling back\n", pids[i]);
+            rdma_left = 1;
+        } else if (v < 0) {
             thaw_all(fz, n);
             fprintf(stderr, VOID_FAILED);
             set_result("failed", "unknown", "rollback");
             goto out;
         }
+    }
+    if (rdma_left) {
+        thaw_all(fz, n);
+        undo(pids, n, 1, shared, "failed", "release");
+        goto out;
     }
     for (int i = 0; i < n; i++) {
         /* Its references would pin the freed memory in the checkpoint, and

@@ -720,11 +720,13 @@ int main(int argc, char **argv)
     }
     if (!strcmp(c, "r1")) {
         /* R2 (#4188 with #4189): after "release" answered ("void" armed),
-         * before the freeze, an app thread opens a verbs device (R1=open:
-         * the first one, so nothing fenced NCCL's verbs at "quiesce"; nccl:
-         * with NCCL's verbs fenced and released), or maps one and closes
-         * its file (map). "void" must fail, never answer ok; armed still,
-         * so a "void" sent again fails too. none: nothing of RDMA, ok. */
+         * before the freeze, a verbs file is opened (R1=open: by the app,
+         * no keeper copy; handed: by libnvsnap_ibv, handed over with the
+         * memory gate closed, as after "quiesce": unkept (KU_GATED) or
+         * kept, by the keeper's mode; nccl: with NCCL's verbs fenced and
+         * released), or a device is mapped and its file closed (map). "void"
+         * must answer "err rdma-left: ...", never ok, and disarm (its
+         * voiding is done; the tool rolls back). none: nothing of RDMA. */
         const char *how = getenv("R1") ? getenv("R1") : "none";
         char p[512];
         snprintf(p, sizeof(p), "%s/uverbs0", getenv("IBDIR"));
@@ -736,6 +738,11 @@ int main(int argc, char **argv)
             close(fd);
         }
         if (!strcmp(how, "nccl")) __atomic_store_n(&ibv_fenced_here, 1, __ATOMIC_SEQ_CST);
+        if (!strcmp(how, "handed")) {
+            __atomic_store_n(&mgate.closed, 1, __ATOMIC_SEQ_CST);
+            nvsnap_gpushare_rdma_fd(fd, 1);
+            __atomic_store_n(&mgate.closed, 0, __ATOMIC_SEQ_CST);
+        }
         if (!strcmp(how, "devx")) {  /* a DEVX channel left (the probe names timerfds so) */
             close(fd);
             if (timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC) < 0) return 3;
@@ -1913,6 +1920,9 @@ def serve():
                 rep = "ok not released"
             elif frozen:
                 released = False
+                if "rdmaleft" in opts:  # R2: RDMA the dump cannot take is left at the armed "void"
+                    rep = ('err rdma-left: 1 RDMA device file(s) open, 0 mapped, 0 DEVX channel file(s) at "void" '
+                           '(opened or mapped after "release" answered); CRIU cannot dump them')
         elif cmd == "quiesce":
             rep = "ok quiesced"
         elif cmd == "poll":
@@ -1993,11 +2003,12 @@ class FdIdentity(unittest.TestCase):
         os.mkdir(os.path.join(t, "ib"))
         with open(os.path.join(t, "ib", "uverbs0"), "wb") as f:
             f.write(b"\0" * 4096)
-        subprocess.run(["gcc", "-O2", "-rdynamic", "-I", SRC, "-I", CUDA_INC,
-                        '-DGPUSHARE_RDMA_DIR="%s/"' % os.path.join(t, "ib"),
-                        '-DGPUSHARE_DEVX_EVENT="anon_inode:[timerfd]"', "-o", os.path.join(t, "probe"),
-                        os.path.join(t, "probe.c"), os.path.join(t, "libcuda.so.1"), "-Wl,-rpath," + t, "-ldl",
-                        "-lpthread"], check=True)
+        for name, extra in (("probe", []), ("probe-noproc", ['-DGPUSHARE_PROC_SELF="%s/noproc"' % t])):
+            subprocess.run(["gcc", "-O2", "-rdynamic", "-I", SRC, "-I", CUDA_INC,
+                            '-DGPUSHARE_RDMA_DIR="%s/"' % os.path.join(t, "ib"),
+                            '-DGPUSHARE_DEVX_EVENT="anon_inode:[timerfd]"'] + extra + ["-o", os.path.join(t, name),
+                           os.path.join(t, "probe.c"), os.path.join(t, "libcuda.so.1"), "-Wl,-rpath," + t, "-ldl",
+                           "-lpthread"], check=True)
         subprocess.run(["gcc", "-shared", "-fPIC", "-o", os.path.join(t, "libslow.so"), os.path.join(t, "slow.c"),
                         "-ldl"], check=True)
         os.mkdir(os.path.join(t, "tool"))
@@ -2011,8 +2022,8 @@ class FdIdentity(unittest.TestCase):
     def tearDownClass(cls):
         shutil.rmtree(cls.tmp, ignore_errors=True)
 
-    def probe(self, case, **env):
-        p = subprocess.run([os.path.join(self.tmp, "probe"), case], capture_output=True, text=True, timeout=60,
+    def probe(self, case, binary="probe", **env):
+        p = subprocess.run([os.path.join(self.tmp, binary), case], capture_output=True, text=True, timeout=60,
                            env=dict(os.environ, **env))
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         out = dict(kv.split("=", 1) for kv in p.stdout.split() if "=" in kv)
@@ -2065,44 +2076,59 @@ class FdIdentity(unittest.TestCase):
 
     # R2, a merge condition of #4188 with #4189: release's fence runs again
     # as the last step of "void", with the app's threads frozen. A verbs
-    # device first opened between "quiesce" and the freeze (#4189's
-    # residual R1), or any RDMA file or mapping made after "release"
-    # answered, fails "void": never success.
-    def r1(self, how):
-        return self.probe("r1", R1=how, IBDIR=os.path.join(self.tmp, "ib"))
+    # file opened after "release" (with no keeper copy, or handed over with
+    # the gates closed), a verbs device first opened between "quiesce" and
+    # the freeze (#4189's residual R1), or any RDMA file or mapping left,
+    # fails "void" as "err rdma-left: ...": never success. "void" disarms
+    # (its voiding is done), and the tool rolls the capture back
+    # (test_r2_tool_rolls_back_on_rdma_left_at_void).
+    def r1(self, how, binary="probe"):
+        return self.probe("r1", binary=binary, R1=how, IBDIR=os.path.join(self.tmp, "ib"))
 
     def test_r2_void_with_nothing_of_rdma_left_passes(self):
         out = self.r1("none")
         self.assertTrue(out["void"].startswith("ok"), out)
         self.assertEqual(out["armed_after"], "0", out)
 
-    def test_r2_verbs_device_opened_before_the_freeze_fails_void(self):
+    def test_r2_verbs_fd_opened_after_release_with_no_keeper_copy_fails_void(self):
         out = self.r1("open")
-        self.assertTrue(out["void"].startswith("err_1_RDMA_device_file(s)_open,_0_mapped,_0_DEVX_channel_file(s)_at_"
-                                               "\"void\""), out)
-        self.assertEqual(out["armed_after"], "1", out)  # never "ok not released" after this
-        self.assertFalse(out["again"].startswith("ok"), out)
+        self.assertTrue(out["void"].startswith("err_rdma-left:_1_RDMA_device_file(s)_open,_0_mapped,_0_DEVX_channel_"
+                                               "file(s)_at_\"void\""), out)
+        self.assertEqual(out["armed_after"], "0", out)  # voided: the rollback needs no second "void"
         self.assertEqual(out["doomed"], "0", out)  # NCCL's verbs were not fenced: they run again
+
+    def test_r2_verbs_fd_handed_over_with_the_gates_closed_fails_void(self):
+        # #4189's J2 fix: libnvsnap_ibv's handover of a verbs file opened
+        # once "quiesce" closed the gates starts no sender (KU_GATED, unkept)
+        # where pidfd_getfd is denied; with it, the keeper takes a copy.
+        # Either way the file is open at "void": a failure, never ok.
+        out = self.r1("handed")
+        self.assertTrue(out["void"].startswith("err_rdma-left:_1_RDMA_device_file(s)_open"), out)
 
     def test_r2_rdma_mapping_left_after_its_file_closed_fails_void(self):
         out = self.r1("map")
-        self.assertTrue(out["void"].startswith("err_0_RDMA_device_file(s)_open,_1_mapped,_0_DEVX_channel_file(s)_at_"
-                                               "\"void\""), out)
-        self.assertFalse(out["again"].startswith("ok"), out)
+        self.assertTrue(out["void"].startswith("err_rdma-left:_0_RDMA_device_file(s)_open,_1_mapped,_0_DEVX_channel_"
+                                               "file(s)_at_\"void\""), out)
 
     def test_r2_devx_channel_left_fails_void(self):
         # Release's fence counts DEVX channel files but does not refuse on
         # them (UCX drops them with its contexts); none may be left for the
         # dump: "void" fails on one.
         out = self.r1("devx")
-        self.assertTrue(out["void"].startswith("err_0_RDMA_device_file(s)_open,_0_mapped,_1_DEVX_channel_file(s)"), out)
-        self.assertFalse(out["again"].startswith("ok"), out)
+        self.assertTrue(out["void"].startswith("err_rdma-left:_0_RDMA_device_file(s)_open,_0_mapped,_1_DEVX_channel_"
+                                               "file(s)"), out)
 
     def test_r2_late_rdma_with_nccls_verbs_released_dooms_the_process(self):
         out = self.r1("nccl")
-        self.assertTrue(out["void"].startswith("err_1_RDMA_device_file(s)_open"), out)
+        self.assertTrue(out["void"].startswith("err_rdma-left:_1_RDMA_device_file(s)_open"), out)
         self.assertIn("this_process_cannot_run_again", out["void"], out)
         self.assertEqual(out["doomed"], "1", out)
+
+    def test_r2_fence_that_cannot_read_the_fd_table_fails_void(self):
+        # The scan cannot look (no such /proc: probe-noproc): RDMA left is
+        # not known to be none, so never ok.
+        out = self.r1("none", binary="probe-noproc")
+        self.assertTrue(out["void"].startswith("err_rdma-left:_cannot_read_this_process's_open_files"), out)
 
     def test_r2_frozen_fence_takes_no_lock_and_allocates_nothing(self):
         # Frozen app threads may hold the allocator's lock, stdio's or the
@@ -2709,6 +2735,25 @@ class FdIdentity(unittest.TestCase):
         self.assertTrue([c for c in cmds if c.startswith("resume")], cmds)
         self.assertNotIn("suspended; holder pid=", out)
         self.assertNotIn("suspend failed and so did the rollback", out)
+
+    def test_r2_tool_rolls_back_on_rdma_left_at_void(self):
+        # R2: "void" voided the copies and let the keeper go, but RDMA the
+        # dump cannot take is left ("err rdma-left: ..."): the tool does not
+        # checkpoint, and rolls back (load, remap, resume) as after a failed
+        # release: the workload runs on, never "suspended", never a failed
+        # rollback.
+        pid, log = self.rank("rdmaleft")
+        p = self.suspend(pid)
+        out = p.stdout + p.stderr
+        self.assertNotEqual(p.returncode, 0, out)
+        self.assertIn('pid=%d: RDMA left at "void" (above): not checkpointed, rolling back' % pid, out)
+        self.assertNotIn("suspend failed and so did the rollback", out)
+        self.assertNotIn("suspended; holder pid=", out)
+        self.assertIn("suspend failed; rolled back, the workload runs as before", out)
+        self.assertIn('"outcome":"failed","source":"resumed","class":"release"', out)
+        cmds = self.cmds(log)
+        after = cmds[[i for i, c in enumerate(cmds) if c.startswith("void") and "frozen=1" in c][-1]:]
+        self.assertTrue([c for c in after if c.startswith("resume")], cmds)
 
     def test_t10_unfit_keeper_is_refused_before_the_guard_vote_and_release(self):
         # Review of #4181: "void 0" asks the shim whether its keeper is fit;

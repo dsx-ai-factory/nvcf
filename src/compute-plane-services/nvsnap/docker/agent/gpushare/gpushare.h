@@ -116,6 +116,10 @@ SPDX-License-Identifier: Apache-2.0
 /* Largest reply on the control socket, with its NUL. A shorter receive
  * buffer (an older tool) gets the reply cut, never overrun (SOCK_SEQPACKET). */
 #define GPUSHARE_REPLY_MAX 4096
+/* "void"'s reply when its fence (R2) finds RDMA left with the app frozen:
+ * the copies were voided and the keeper is gone, so the tool rolls the
+ * capture back (as after a failed release) instead of checkpointing. */
+#define GPUSHARE_RDMA_LEFT "err rdma-left: "
 /* Control thread name (/proc/<pid>/task/<tid>/comm): must not be frozen. */
 #define GPUSHARE_THREAD "nvsnap-gpushare"
 /* The keeper thread (its own fd table: the references that identify this

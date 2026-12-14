@@ -1035,17 +1035,23 @@ contexts); `void`'s does refuse them (below).
 `void` (sent by the tool after `release`, with the app's threads frozen)
 runs the same scan once more as its last step, after the keeper exits
 (design 4188-4189 R2). What it finds stays as the dump will see it: an
-RDMA file or mapping made after `release` answered, or a verbs device
+RDMA file or mapping made after `release` answered (a verbs file opened
+after `release` has no keeper copy: #4189 records it unkept as
+`KU_GATED`, and the armed `void` voids nothing for it), or a verbs device
 first opened between `quiesce` and the freeze (an NCCL with no device
 open at `quiesce`, so nothing fenced its verbs: #4189's residual R1). Any
-of them, and any DEVX channel file, fails `void`: `err 1 RDMA device
-file(s) open, 0 mapped, 0 DEVX channel file(s) at "void" ...`, never ok.
-`void` stays armed, so a `void` sent again fails too, and the tool does not
-roll back (`VOID_FAILED`: replace the workload). With NCCL's verbs fenced
-at `quiesce`, the process is marked as one that cannot run again, as at
-`release`. Frozen threads may hold the allocator's, stdio's or the shim's
-locks, so this scan uses none of them: `getdents64`, `readlinkat`, and
-`read(2)` of `/proc/self/maps` into a buffer on the stack, and no
+of them, and any DEVX channel file, fails `void` with the
+`GPUSHARE_RDMA_LEFT` prefix: `err rdma-left: 1 RDMA device file(s) open,
+0 mapped, 0 DEVX channel file(s) at "void" ...`, never ok; so does a scan
+that cannot read the fd table. The copies are already voided and the
+keeper gone, so `void` disarms, and the tool does not checkpoint: it voids
+the other pids, thaws, and rolls back as after a failed `release` (`load`,
+`remap`, `resume`; result `failed`/`resumed`/`release`). Any other `void`
+failure stays `VOID_FAILED` (no rollback: replace the workload). With
+NCCL's verbs fenced at `quiesce`, the process is marked as one that cannot
+run again, as at `release`. Frozen threads may hold the allocator's,
+stdio's or the shim's locks, so this scan uses none of them:
+`getdents64`, `readlinkat`, and `read(2)` of `/proc/self/maps` into a buffer on the stack, and no
 `strerror` (`test_fd_identity.py`, `test_r2_*`).
 
 NCCL GIN, RMA and net plugins (`docker/agent/gpushare/nvsnap_rdma_users.c`)
