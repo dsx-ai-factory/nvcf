@@ -60,12 +60,29 @@ func coldBed(t *testing.T) (*nsCapture, *fake.Clientset, *corev1.Pod) {
 }
 
 func TestColdUnregisterFaultSweep(t *testing.T) {
+	t.Run("marked", func(t *testing.T) { coldUnregisterFaults(t, true) })
+	t.Run("unmarked", func(t *testing.T) { coldUnregisterFaults(t, false) })
+}
+
+func coldUnregisterFaults(t *testing.T, marked bool) {
 	setDeleteRetry(t, time.Millisecond, time.Millisecond, 3*time.Millisecond)
 	gvr := schema.GroupVersionResource{Group: dynamoWorkerMetadata.Group, Version: dynamoWorkerMetadata.Version, Resource: dynamoWorkerMetadata.Resource}
 	for _, kind := range []faultKind{faultError, faultLanded401, faultLanded409, faultLandedRead500, faultLandedNotFound} {
 		t.Run(string(kind), func(t *testing.T) {
 			ctx := context.Background()
 			n, kc, ph := coldBed(t)
+			if !marked {
+				delete(ph.Annotations, webhook.CRIURestoredAnnotation)
+				if _, err := kc.CoreV1().Pods(ph.Namespace).Update(ctx, ph, metav1.UpdateOptions{}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			// A registration of another pod with the same name is outside this undo.
+			routes := n.a.dynClient.Resource(dynamoWorkerMetadata).Namespace(ph.Namespace)
+			other := workerCR(ph.Namespace, "other", ph.Name, "other-owner", true, workerSpec("10.0.1.5"))
+			if _, err := routes.Create(ctx, other, metav1.CreateOptions{}); err != nil {
+				t.Fatal(err)
+			}
 			dyn := n.a.dynClient.(interface {
 				PrependReactor(string, string, k8stesting.ReactionFunc)
 				Tracker() k8stesting.ObjectTracker
@@ -117,8 +134,14 @@ func TestColdUnregisterFaultSweep(t *testing.T) {
 			if kind != faultError && !apierrors.IsNotFound(gerr) {
 				t.Fatalf("a removal that landed was undone: %v", gerr)
 			}
+			if _, err := kc.CoreV1().Pods(ph.Namespace).Get(ctx, ph.Name, metav1.GetOptions{}); err != nil {
+				t.Fatalf("the pod should still be present during the outage: %v", err)
+			}
 			down = false
 			n.considerPlaceholder(ctx, ph) // the API is back
+			if _, err := routes.Get(ctx, other.GetName(), metav1.GetOptions{}); err != nil {
+				t.Fatalf("another owner's registration was removed: %v", err)
+			}
 			_, gerr = n.a.dynClient.Resource(dynamoWorkerMetadata).Namespace(ph.Namespace).Get(ctx, "w-0", metav1.GetOptions{})
 			_, perr := kc.CoreV1().Pods(ph.Namespace).Get(ctx, "w-0", metav1.GetOptions{})
 			if !apierrors.IsNotFound(gerr) || !apierrors.IsNotFound(perr) {

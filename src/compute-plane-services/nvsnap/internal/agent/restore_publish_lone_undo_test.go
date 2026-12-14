@@ -185,3 +185,47 @@ func TestProvisionalRestoredPodsInEveryOrder(t *testing.T) {
 		t.Errorf("a stale replaced value was kept: %v", d)
 	}
 }
+
+func TestProvisionalRestoredPodsExpiry(t *testing.T) {
+	const id = "ck"
+	now := time.Now()
+	for _, older := range []bool{false, true} {
+		t.Run(fmt.Sprintf("older_expires=%v", older), func(t *testing.T) {
+			d := map[string]string{"checkpoint.0": id, groupRestoredPodsKey: "committed"}
+			provisionalRestoredPods(d, id, "abandoned", "x", now)
+			if older {
+				// A live write already replaced the abandoned one. Its
+				// own undo must inherit the committed predecessor.
+				provisionalRestoredPods(d, id, "live", "l", now.Add(time.Hour))
+			}
+			provisionalRestoredPods(d, id, "new", "y", now.Add(provisionalPrevTTL+time.Second))
+			if commitProvisionalRestoredPods(d, "x") {
+				t.Fatal("a late commit revived an expired writer")
+			}
+			undoProvisionalRestoredPods(d, "y")
+			if older {
+				if d[groupRestoredPodsKey] != "live" || d[groupRestoredPodsByKey] != "l" {
+					t.Fatalf("a live writer was lost: %v", d)
+				}
+				undoProvisionalRestoredPods(d, "l")
+			}
+			if d[groupRestoredPodsKey] != "committed" || d[groupRestoredPodsByKey] != "" {
+				t.Fatalf("undo restored an abandoned pod: %v", d)
+			}
+		})
+	}
+	// More than one agent may have stopped without completing its undo.
+	d := map[string]string{"checkpoint.0": id}
+	for i := range 50 {
+		w := fmt.Sprint(i)
+		provisionalRestoredPods(d, id, w, w, now)
+		now = now.Add(provisionalPrevTTL + time.Second)
+		if len(d) != 4 {
+			t.Fatalf("writer %d retained expired history: %v", i, d)
+		}
+	}
+	undoProvisionalRestoredPods(d, "49")
+	if len(d) != 1 {
+		t.Fatalf("an undone chain with no committed pod left a pod behind: %v", d)
+	}
+}
