@@ -23,6 +23,8 @@ Run: python3 -I tests/gpushare/host/test_fault_sweep.py
 (CUDA_INC names the directory with cuda.h; default /usr/local/cuda/include.)
 """
 
+import contextlib
+import io
 import os
 import re
 import shutil
@@ -30,6 +32,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -54,6 +57,7 @@ HOOKS = r'''
 static const char *volatile fi_fn;
 static volatile int fi_line, fi_err;
 static int fi_left, fi_hits;
+static int fi_hold_copy;
 static __thread int fi_mute;
 static int fi_hit(const char *fn, const char *file, int line)
 {
@@ -135,6 +139,36 @@ UNHOOK = r'''
 '''
 
 CASES = r'''
+    if (!strcmp(c, "filate")) {
+        alarm(10);
+        struct ucopy u = {0};
+        int fd = memfd_create("late-import", MFD_CLOEXEC);
+        if (fd < 0) return 3;
+        ucopy_keep(fd, &u);
+        close(fd);
+        if (!u.kept) return 3;
+        /* Let the keeper take the request, but delay its dup until after
+         * the caller gives up and queues the health check's ping. */
+        __atomic_store_n(&fi_hold_copy, 1, __ATOMIC_SEQ_CST);
+        pthread_mutex_lock(&klmu);
+        pthread_t t;
+        if (pthread_create(&t, NULL, fi_lookup, &u)) return 3;
+        for (;;) {
+            pthread_mutex_lock(&kqmu);
+            int ping = kqs[KQ_C].op == KQ_PING && kqs[KQ_C].waiting;
+            pthread_mutex_unlock(&kqmu);
+            if (ping) break;
+            usleep(1000);
+        }
+        pthread_mutex_unlock(&klmu);
+        pthread_join(t, NULL);
+        int live = __atomic_load_n(&kwhosers, __ATOMIC_SEQ_CST);
+        __atomic_store_n(&fi_hold_copy, 0, __ATOMIC_SEQ_CST);
+        int retry = keeper_health(rep, sizeof(rep));
+        printf("live=%d health=%d retry=%d\n", live, fi_health, retry);
+        ucopy_drop(&u);
+        return 0;
+    }
     if (!strcmp(c, "fistderr")) {
         /* A single failed accept with a full blocking stderr. No reader
          * frees up the pipe before the queued resume must have run. */
@@ -412,6 +446,17 @@ CASES = r'''
 '''
 
 HELPERS = r'''
+static int fi_health;
+static void *fi_lookup(void *arg)
+{
+    unsigned long long key = 0;
+    int mc = 0;
+    char why[128];
+    ucopy_whose(arg, &key, &mc, NULL);
+    fi_health = keeper_health(why, sizeof(why));
+    return NULL;
+}
+
 static int fi_child_ok;
 static CUresult fi_fork_map(CUdeviceptr va, size_t bytes, size_t off, CUmemGenericAllocationHandle h,
                             unsigned long long flags)
@@ -586,6 +631,11 @@ class FaultSweep(unittest.TestCase):
         with open(os.path.join(src, "gpushare.c")) as f:
             text = f.read()
         assert text.count("ibv.open();") == 1
+        # Keep the lookup's real copy live through the ping, without
+        # shifting line numbers used by the other fault cases.
+        assert text.count("close(w->fd);") == 1
+        text = text.replace("close(w->fd);",
+                            "while (__atomic_load_n(&fi_hold_copy, __ATOMIC_SEQ_CST)) usleep(1000); close(w->fd);")
         with open(os.path.join(src, "gpushare.c"), "w") as f:
             f.write(text.replace("ibv.open();", "(ibv.open)();"))
         for name, text in (("stub.c", F.STUB), ("probe.c", build_probe())):
@@ -612,7 +662,7 @@ class FaultSweep(unittest.TestCase):
     def sweep(self, env):
         base = self.probe("fisweep", env, "none", "none", "0", "1")
         self.assertEqual(base["resume_bad"], "0", base)
-        rows, bad = [], []
+        rows, bad, injected = [], [], set()
         for call, line in sites():
             for e in ERRNOS:
                 mute = "0" if call == "socket" and line == CLIENT_SOCKET_LINE else "1"
@@ -628,16 +678,32 @@ class FaultSweep(unittest.TestCase):
                 flat = out["c25"] == out["c49"] and out["after"] in (base["after"], out["c49"])
                 ok = (out["resume_bad"] == "0" and out["gated_at_end"] == "0" and out["last_hold"].startswith("ok") and
                       out["last_resume"].startswith("ok") and final in ("ok", "refused (keeper broken)") and flat)
+                # Some sites belong to the other handoff mode or to a
+                # different operation. Still enforce recovery on every row.
+                fired = int(out["hits"]) > 0
+                if fired:
+                    injected.add(e)
+                status = "FAIL" if not ok else "pass" if fired else "not-exercised"
                 rows.append("%s:%d %s %s hits=%s resume_bad=%s first_bad=%s final_quiesce=%s fds=%s,%s,%s/%s -> %s" % (
                     call, line, e, env, out["hits"], out["resume_bad"], out["first_bad"], final.replace(" ", "_"),
-                    out["c25"], out["c49"], out["after"], base["after"], "pass" if ok else "FAIL"))
+                    out["c25"], out["c49"], out["after"], base["after"], status))
                 if not ok:
                     bad.append(rows[-1])
         sys.stderr.write("\n".join(["", "sweep (%s):" % env] + rows) + "\n")
         self.assertEqual(bad, [], "\n".join(bad))
+        self.assertEqual(injected, set(ERRNOS), "no injected faults for %s" % sorted(set(ERRNOS) - injected))
+
+    def test_sweep_labels_unreached_sites_and_rejects_an_inactive_hook(self):
+        # Line zero never runs. Recovery alone cannot prove fault coverage.
+        report = io.StringIO()
+        with mock.patch(__name__ + ".sites", return_value=[("open", 0)]), contextlib.redirect_stderr(report):
+            with self.assertRaisesRegex(AssertionError, "no injected faults"):
+                self.sweep("none")
+        self.assertEqual(report.getvalue().count("-> not-exercised"), len(ERRNOS))
+        self.assertNotIn("-> pass", report.getvalue())
 
     def test_sweep_every_fd_call_with_pidfd_getfd(self):
-        """Each hooked call site, each errno, 50 failing calls: every
+        """Each hooked call site, each errno, up to 50 failing calls: every
         resume ok, the last event's hold/quiesce/resume ok, fds flat."""
         self.sweep("none")
 
@@ -673,6 +739,10 @@ class FaultSweep(unittest.TestCase):
 
     def test_a_cancelled_fd_table_check_leaves_no_descriptors(self):
         self.assertEqual(self.probe("ficancel", "nokcmp")["extra"], "0")
+
+    def test_health_rechecks_a_lookup_started_during_ping(self):
+        out = self.probe("filate", "none")
+        self.assertEqual((out["live"], out["health"], out["retry"]), ("1", "-2", "0"), out)
 
     def test_unarmed_rollback_does_not_wait_on_a_frozen_verbs_handoff(self):
         self.assertEqual(self.probe("fifrozen", "none").get("unarmed"), "1")
