@@ -426,6 +426,9 @@ static void ev_drop(int i)
 static pid_t ev_ctl_tid;
 static int ev_control_table(void)
 {
+    /* poll can be cancelled before it counts a use. Close all temporary
+     * descriptors before restoring cancellation for the actual wait. */
+    NOCANCEL;
     pid_t tid = __atomic_load_n(&ev_ctl_tid, __ATOMIC_SEQ_CST);
     for (int i = 0; tid < 0 && i < 100; i++) {
         usleep(1000);
