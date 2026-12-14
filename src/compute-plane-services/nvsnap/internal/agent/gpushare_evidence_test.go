@@ -1283,6 +1283,67 @@ func TestRecordLogScan_MarksARunThatRestartedDuringTheRead(t *testing.T) {
 	}
 }
 
+// The reviewer's case: the event showed restart count 2, the reads of
+// the pod during the scan showed 3 (the same pod: its UID is stable), the
+// log read is the later run's, and the GET after the scan failed. A final
+// read that did not resolve leaves the run unverified, with the counts
+// the scan saw stable too; and a mismatch the scan saw is kept when the
+// final read shows the event's count again (a stale read). Neither
+// attaches the later run's crash to record 2 as verified.
+func TestRecordLogScan_FinalReadFailedKeepsTheRunUnverified(t *testing.T) {
+	for name, c := range map[string]struct {
+		live  int32
+		stale bool // the final GET answers with the event's count, else fails
+	}{
+		"restarted before the scan, final GET failed": {3, false},
+		"no restart seen, final GET failed":           {2, false},
+		"restarted before the scan, final GET stale":  {3, true},
+	} {
+		for _, path := range []string{"recordLogScan", "scanFailedRun"} {
+			a, cs := fallbackAgent(t)
+			pod := createdPod(t, cs, withLibrary(crashing(enginePod(0), 2, 137)))
+			gvr := corev1.SchemeGroupVersion.WithResource("pods")
+			obj, err := cs.Tracker().Get(gvr, pod.Namespace, pod.Name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			p := obj.(*corev1.Pod).DeepCopy()
+			p.Status.ContainerStatuses[0].RestartCount = c.live
+			if err := cs.Tracker().Update(gvr, p, pod.Namespace); err != nil {
+				t.Fatal(err)
+			}
+			var gets int
+			cs.PrependReactor("get", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+				if action.GetSubresource() != "" {
+					return false, nil, nil
+				}
+				if gets++; gets <= 2 { // the scan's two reads
+					return false, nil, nil
+				}
+				if c.stale {
+					return true, pod.DeepCopy(), nil // the same UID, the event's count
+				}
+				return true, nil, errors.New("etcdserver: request timed out")
+			})
+			withLogs(a, func(context.Context, string, string, *corev1.PodLogOptions) ([]byte, error) {
+				return []byte(oomLine + "\n"), nil
+			})
+			var s logScan
+			if path == "recordLogScan" {
+				s = a.recordLogScan(context.Background(), pod, "engine")
+			} else {
+				s = a.scanFailedRun(context.Background(), pod, "engine")
+			}
+			if gets < 3 {
+				t.Fatalf("%s, %s: %d pod reads, want a final one after the scan's", name, path, gets)
+			}
+			if !s.Pointer.Unverified || s.Pointer.RestartCount != 2 || len(s.Signatures) == 0 {
+				t.Errorf("%s, %s: scan %+v, want record 2's run unverified with the read's signatures", name, path, s)
+			}
+		}
+	}
+}
+
 // A failure's evidence is read under one span, so every read of it (the
 // pods' status, their events, their logs) is traced, under the caller's.
 func TestFailureEvidence_OneSpanCoversItsReads(t *testing.T) {

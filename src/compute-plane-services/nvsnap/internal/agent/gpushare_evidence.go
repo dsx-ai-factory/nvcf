@@ -434,8 +434,8 @@ func (a *Agent) failedLogScans(ctx context.Context, targets []logTarget, log *lo
 // chooses, and when that is the previous run and its scan read no lines
 // (an empty log, or a read that failed at once), the current one. A
 // previous run read in part keeps its signatures and its error. A read that fails leaves its error. A
-// container that restarted during the read has its run marked
-// unverified.
+// container that restarted during the read, or whose restart count the
+// last read could not resolve, has its run marked unverified.
 func (a *Agent) recordLogScan(ctx context.Context, pod *corev1.Pod, container string) logScan {
 	before, known := containerRestartCount(pod, container)
 	run := failedRunLog(pod, container)
@@ -462,9 +462,13 @@ func (a *Agent) recordLogScan(ctx context.Context, pod *corev1.Pod, container st
 		}
 	}
 	// A restart since pod was read moves "previous" and "current" to other
-	// runs: the run read may not be the one that failed.
-	if now, ok := a.liveRestartCount(ctx, pod, container); known && ok && now != before {
-		s.Pointer.Unverified = true
+	// runs: the run read may not be the one that failed. So does a count
+	// the scan saw that is not pod's, and a last read that does not
+	// resolve (an API error, another pod) leaves the run unverified too.
+	if known {
+		if now, ok := a.liveRestartCount(ctx, pod, container); !ok || now != before || !s.sawOnly(before) {
+			s.Pointer.Unverified = true
+		}
 	}
 	return s
 }
@@ -560,7 +564,8 @@ func (a *Agent) logFailedRunSignatures(ctx context.Context, pod *corev1.Pod, con
 // previous one when the kubelet serves it; it is of the run the pod showed
 // only if the container has not restarted since. If that run was the
 // current one and the container restarted once, it is now the previous
-// one: it is read again. A run that may be a later one is marked
+// one: it is read again. A run that may be a later one (a count read that
+// is not the run's, or a last read that did not resolve) is marked
 // unverified.
 func (a *Agent) scanFailedRun(ctx context.Context, pod *corev1.Pod, container string) logScan {
 	run := failedRunLog(pod, container)
@@ -577,7 +582,7 @@ func (a *Agent) scanFailedRun(ctx context.Context, pod *corev1.Pod, container st
 			now, ok = a.liveRestartCount(ctx, pod, container)
 		}
 	}
-	if !ok || now != want {
+	if !ok || now != want || !s.sawOnly(want) {
 		s.Pointer.Unverified = true
 	}
 	return s

@@ -375,6 +375,28 @@ type logScan struct {
 	// Cut: the read stopped at tenantLogBytes, before the log's end.
 	Cut bool     `json:"cut,omitempty"`
 	Err ourError `json:"error,omitzero"`
+	// seenLo and seenHi bound the container's restart counts the scan read
+	// from the live pod, before the log read and after it, when seen: a
+	// caller judges its run by them as well as by its own last read. Not
+	// in the JSON (unexported), and scalars, as report.JSON takes.
+	seen           bool
+	seenLo, seenHi int32
+}
+
+// saw notes a restart count the scan read from the live pod.
+func (s *logScan) saw(n int32) {
+	if !s.seen || n < s.seenLo {
+		s.seenLo = n
+	}
+	if !s.seen || n > s.seenHi {
+		s.seenHi = n
+	}
+	s.seen = true
+}
+
+// sawOnly is whether every restart count the scan saw is n.
+func (s logScan) sawOnly(n int32) bool {
+	return !s.seen || (s.seenLo == n && s.seenHi == n)
 }
 
 // fields is s as the agent logs it.
@@ -542,6 +564,9 @@ func (a *Agent) scanTenantLog(ctx context.Context, pod *corev1.Pod, container st
 	// The run is named by the live pod's restart count: a run read
 	// through once is not read again (tenantScanKeep).
 	liveRestarts, known := containerRestartCount(live, container)
+	if known {
+		s.saw(liveRestarts)
+	}
 	key := scanKey{uid: pod.UID, container: container, restartCount: liveRestarts, run: run, runID: lastTerminatedID(live, container)}
 	if k, ok := a.tenantScans.get(key, time.Now()); known && key.runID != "" && ok {
 		s.Signatures, s.Lines, s.LongLines, s.Cut = k.Signatures, k.Lines, k.LongLines, k.Cut
@@ -581,7 +606,10 @@ func (a *Agent) scanTenantLog(ctx context.Context, pod *corev1.Pod, container st
 	_ = r.Close()
 	after, err := a.samePod(ctx, pod)
 	if err != nil {
-		return logScan{Pointer: s.Pointer, Err: ourErr(err)}
+		return logScan{Pointer: s.Pointer, Err: ourErr(err), seen: s.seen, seenLo: s.seenLo, seenHi: s.seenHi}
+	}
+	if now, ok := containerRestartCount(after, container); ok {
+		s.saw(now)
 	}
 	s.Signatures = signaturesOf(counts)
 	// A current run that ended with no container ID: the kubelet can serve
