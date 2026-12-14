@@ -1877,7 +1877,7 @@ static int ux_drain(double deadline)
 
 /* The event fd number a destroyed worker leaves: UCX closes it at
  * destroy, so an eventfd takes the number at once (see close below). */
-static __thread int ux_keep_fd = -1, ux_keep_with = -1;
+static __thread int ux_keep_fd = -1, ux_keep_with = -1, ux_keep_status;
 
 /* The app's epoll entries on a worker's event fd. The number stays across
  * a release and a rebuild (a stand-in eventfd holds it while released),
@@ -1907,26 +1907,82 @@ static int ux_is_epoll(int fd)
     char p[64], l[64];
     snprintf(p, sizeof(p), GPUSHARE_PROC_SELF "/fd/%d", fd);
     ssize_t k = readlink(p, l, sizeof(l) - 1);
-    if (k <= 0) return 0;
+    if (k < 0) return -1;
     l[k] = 0;
     return !strcmp(l, "anon_inode:[eventpoll]");
 }
 
-/* The entries on the file now at fd, in every epoll set of the process,
- * in *out (malloc'ed; *n of them). -1 (errno set) when /proc cannot be
- * read or kcmp is refused (*kcmp set): the entries cannot be known. */
-static int ux_epoll_entries(int fd, struct ux_epreg **out, int *n, int *kcmp)
+/* ux_mu held. The preceding scan and other workers may still hold
+ * epoll sets. Their dups are never candidates for another scan. */
+static int ux_saved_set(int fd)
 {
-    *out = NULL;
+    for (int k = 0; k < ux_n_objs; k++) {
+        struct ux_obj *o = ux_objs[k];
+        if (o->kind != K_WORKER) continue;
+        for (int j = 0; j < o->u.w.n_epr; j++)
+            if (o->u.w.epr[j].own == fd) return 1;
+    }
+    return 0;
+}
+
+/* Collect the candidates before retaining any dups: /proc/self/fd can
+ * return those dups on a later read of the same directory. */
+static int ux_epoll_sets(int **sets, int *n)
+{
+    *sets = NULL;
     *n = 0;
     DIR *d = opendir(GPUSHARE_PROC_SELF "/fd");
     if (!d) return -1;
     int cap = 0, err = 0;
-    pid_t me = getpid();
-    for (struct dirent *e; (e = readdir(d));) {
+    for (;;) {
+        errno = 0;
+        struct dirent *e = readdir(d);
+        if (!e) {
+            err = errno;
+            break;
+        }
         if (e->d_name[0] == '.') continue;
         int epfd = atoi(e->d_name);
-        if (epfd == fd || epfd == dirfd(d) || !ux_is_epoll(epfd)) continue;
+        if (epfd == dirfd(d)) continue;
+        int ep = ux_is_epoll(epfd);
+        if (ep < 0) {
+            if (errno == ENOENT || errno == EBADF) continue;  /* closed meanwhile */
+            err = errno;
+            break;
+        }
+        if (!ep || ux_saved_set(epfd)) continue;
+        if (*n == cap) {
+            cap = cap ? 2 * cap : 4;
+            int *v = realloc(*sets, cap * sizeof(*v));
+            if (!v) {
+                err = ENOMEM;
+                break;
+            }
+            *sets = v;
+        }
+        (*sets)[(*n)++] = epfd;
+    }
+    closedir(d);
+    if (!err) return 0;
+    free(*sets);
+    *sets = NULL;
+    *n = 0;
+    errno = err;
+    return -1;
+}
+
+/* The entries on the file now at fd, in every candidate epoll set,
+ * in *out (malloc'ed; *n of them). -1 (errno set) when /proc cannot be
+ * read or kcmp is refused (*kcmp set): the entries cannot be known. */
+static int ux_epoll_entries(int fd, const int *sets, int ns, struct ux_epreg **out, int *n, int *kcmp)
+{
+    *out = NULL;
+    *n = 0;
+    int cap = 0, err = 0;
+    pid_t me = getpid();
+    for (int i = 0; i < ns; i++) {
+        int epfd = sets[i];
+        if (epfd == fd) continue;
         /* The library's own dup of whatever is at epfd now; everything
          * below reads and acts on the dup, never on the app's number. If
          * the app replaced epfd meanwhile, the dup is the app's new file,
@@ -1942,11 +1998,11 @@ static int ux_epoll_entries(int fd, struct ux_epreg **out, int *n, int *kcmp)
         int listed = 0;
         snprintf(p, sizeof(p), GPUSHARE_PROC_SELF "/fdinfo/%d", own);
         int is_ep = ux_is_epoll(own);
-        FILE *f = is_ep && !fstat(fd, &tst) ? fopen(p, "re") : NULL;
+        FILE *f = is_ep > 0 && !fstat(fd, &tst) ? fopen(p, "re") : NULL;
         if (!f) {
             int fe = errno;
             close(own);
-            if (!is_ep || fe == ENOENT || fe == EBADF) continue;  /* not a set (now), or fd closed */
+            if (!is_ep) continue;  /* not a set now */
             err = fe;
             break;
         }
@@ -1988,11 +2044,11 @@ static int ux_epoll_entries(int fd, struct ux_epreg **out, int *n, int *kcmp)
             listed = 1;
             (*out)[(*n)++] = (struct ux_epreg){ epfd, mine, fd, { .events = events, .data.u64 = data } };
         }
+        if (!err && ferror(f)) err = errno ? errno : EIO;
         fclose(f);
         if (!listed) close(own);
         if (err) break;
     }
-    closedir(d);
     if (err) {
         ux_epreg_free(*out, *n);
         *out = NULL;
@@ -2008,10 +2064,12 @@ static int ux_epoll_entries_of(const int *fds, int nf, struct ux_epreg **out, in
 {
     *out = NULL;
     *n = 0;
+    int *sets, ns, err;
+    if (ux_epoll_sets(&sets, &ns) < 0) return -1;
     for (int i = 0; i < nf; i++) {
         struct ux_epreg *e, *t = NULL;
         int k;
-        if (ux_epoll_entries(fds[i], &e, &k, kcmp) < 0) goto fail;
+        if (ux_epoll_entries(fds[i], sets, ns, &e, &k, kcmp) < 0) goto fail;
         if (k && !(t = realloc(*out, (*n + k) * sizeof(*t)))) {
             ux_epreg_free(e, k);
             errno = ENOMEM;
@@ -2020,40 +2078,42 @@ static int ux_epoll_entries_of(const int *fds, int nf, struct ux_epreg **out, in
         if (k) memcpy((*out = t) + *n, e, k * sizeof(*e)), *n += k;
         free(e);  /* the dups moved to *out */
     }
+    free(sets);
     return 0;
 fail:
+    err = errno;
+    free(sets);
     ux_epreg_free(*out, *n);
     *out = NULL;
     *n = 0;
+    errno = err;
     return -1;
 }
 
-/* The app's other numbers for the file now at fd: dups it made of a
- * worker's event fd (dup, F_DUPFD, or a system call no hook sees). Not fd
- * nor skip (UCX's own number for the file). An epoll entry or a poll made
- * through a dup belongs to the file, not to the number efd, so a rebuild
- * that moved only efd to the new worker's file would leave the dup on the
- * old one, which nothing signals again: each dup is moved with efd. In
- * *out (malloc'ed; *n of them); -1 (errno set) when /proc cannot be read
- * or kcmp is refused (*kcmp set: a seccomp profile without it): the dups
- * cannot be told from other files, and nothing may be moved. */
 /* Whether a thread other than the keeper has a file table of its own
  * (unshare(CLONE_FILES), close_range(CLOSE_RANGE_UNSHARE)): 0 none, 1 one
- * has, -1 (errno set) when /proc or kcmp(KCMP_FILES) cannot tell (*kcmp
- * set when kcmp is refused). Dups and epoll sets in such a table are out
+ * has, -1 (errno set) when /proc or kcmp(KCMP_FILES) cannot tell (*where
+ * names the check). Dups and epoll sets in such a table are out
  * of /proc/self/fd's sight and of dup2's reach. */
-static int ux_private_tables(int *kcmp)
+static int ux_private_tables(const char **where)
 {
+    *where = "/proc/self/task";
     DIR *d = opendir(GPUSHARE_PROC_SELF "/task");
     if (!d) return -1;
     pid_t me = getpid(), kt = __atomic_load_n(&keep_tid, __ATOMIC_SEQ_CST);
     int r = 0;
-    for (struct dirent *e; r == 0 && (e = readdir(d));) {
+    while (!r) {
+        errno = 0;
+        struct dirent *e = readdir(d);
+        if (!e) {
+            if (errno) r = -1;
+            break;
+        }
         pid_t t = (pid_t)atoi(e->d_name);
         if (t <= 0 || t == me || t == kt) continue;
         long same = syscall(SYS_kcmp, me, t, KCMP_FILES, 0, 0);
         if (same < 0 && errno == ESRCH) continue;  /* exited meanwhile */
-        if (same < 0) *kcmp = 1, r = -1;
+        if (same < 0) *where = "kcmp(KCMP_FILES)", r = -1;
         else if (same) r = 1;
     }
     int e = errno;
@@ -2062,22 +2122,31 @@ static int ux_private_tables(int *kcmp)
     return r;
 }
 
-/* As below; -1 with errno EXDEV when a thread has a file table of its own
- * (ux_private_tables): what it holds of the file cannot be listed. */
-static int ux_fd_aliases(int fd, int skip, int **out, int *n, int *kcmp)
+/* The app's other numbers for fd's file, except skip (UCX's own or
+ * the stand-in). An app dup would be left on a file nothing signals.
+ * Refuse a private table (EXDEV) or an incomplete listing rather than
+ * assume there are no dups. On failure *where names the failed check. */
+static int ux_fd_aliases(int fd, int skip, int **out, int *n, const char **where)
 {
     *out = NULL;
     *n = 0;
-    int p = ux_private_tables(kcmp);
+    int p = ux_private_tables(where);
     if (p) {
         if (p > 0) errno = EXDEV;
         return -1;
     }
+    *where = "/proc/self/fd";
     DIR *d = opendir(GPUSHARE_PROC_SELF "/fd");
     if (!d) return -1;
     int cap = 0, err = 0;
     pid_t me = getpid();
-    for (struct dirent *e; (e = readdir(d));) {
+    for (;;) {
+        errno = 0;
+        struct dirent *e = readdir(d);
+        if (!e) {
+            err = errno;
+            break;
+        }
         if (e->d_name[0] == '.') continue;
         int k = atoi(e->d_name);
         if (k == fd || k == skip || k == dirfd(d)) continue;
@@ -2085,7 +2154,7 @@ static int ux_fd_aliases(int fd, int skip, int **out, int *n, int *kcmp)
         if (same < 0 && errno == EBADF) continue;  /* closed meanwhile */
         if (same < 0) {
             err = errno;
-            *kcmp = 1;
+            *where = "kcmp(KCMP_FILE)";
             break;
         }
         if (same) continue;
@@ -2155,13 +2224,31 @@ static void ux_epreg_drop(struct ux_obj *o, int tfd)
  * library's dup of each set (the set the entry was found in, whatever the
  * app did with its own number since). One already there (EEXIST: the file
  * did not change) stays. */
-static void ux_epoll_add(const struct ux_epreg *e, int n)
+static int ux_epoll_add(const struct ux_epreg *e, int n)
 {
     for (int i = 0; i < n; i++) {
         struct epoll_event ev = e[i].ev;
-        if (epoll_ctl(e[i].own, EPOLL_CTL_ADD, e[i].tfd, &ev) && errno != EEXIST)
+        if (epoll_ctl(e[i].own, EPOLL_CTL_ADD, e[i].tfd, &ev) && errno != EEXIST) {
             ux_ulog("epoll set %d: could not watch worker event fd %d again: %s", e[i].epfd, e[i].tfd, strerror(errno));
+            return -1;
+        }
     }
+    return 0;
+}
+
+/* A thread can copy the table between the alias check and the swap.
+ * The app's private copy would still poll the old file. Once the swap
+ * has completed, a new copy can only inherit the new file. */
+static int ux_worker_watches(struct ux_obj *o)
+{
+    const char *where;
+    int p = ux_private_tables(&where);
+    if (p) {
+        ux_ulog("worker event fd %d: %s: %s", o->u.w.efd, where,
+                p > 0 ? "private file table during replacement" : strerror(errno));
+        return -1;
+    }
+    return ux_epoll_add(o->u.w.epr, o->u.w.n_epr);
 }
 
 /* The next close (another preload's, or libc's), resolved once at load
@@ -2180,7 +2267,10 @@ static void ux_close_init(void)
 API int ux_close(int fd) __asm__("close");
 API int ux_close(int fd)
 {
-    if (fd >= 0 && fd == ux_keep_fd) return ux_dup2_keep_flags(ux_keep_with, fd) < 0 ? -1 : 0;
+    if (fd >= 0 && fd == ux_keep_fd) {
+        ux_keep_status = ux_dup2_keep_flags(ux_keep_with, fd);
+        return ux_keep_status;
+    }
     int (*rc)(int) = (int (*)(int))__atomic_load_n((void **)&ux_real_close, __ATOMIC_SEQ_CST);
     return rc ? rc(fd) : (int)syscall(SYS_close, fd);
 }
@@ -2404,15 +2494,15 @@ int nvsnap_ucx_release(char *reply, size_t n)
             pthread_mutex_unlock(&ux_mu);
             return -1;
         }
-        if (ux_fd_aliases(o->u.w.efd, o->u.w.real_efd, &o->u.w.alias, &o->u.w.n_alias, &kcmp) < 0) {
+        const char *where;
+        if (ux_fd_aliases(o->u.w.efd, o->u.w.real_efd, &o->u.w.alias, &o->u.w.n_alias, &where) < 0) {
             if (errno == EXDEV)
                 snprintf(reply, n, "err " UX_ALIASES_CODE ": UCX cannot be released (nothing released): a thread "
                          "has a file table of its own (unshare(CLONE_FILES)): its dups and epoll watches of UCX "
                          "worker event fd %d cannot be seen or moved by this library", o->u.w.efd);
             else
-                snprintf(reply, n, "err UCX cannot be released: %s%s: the app's dups of a UCX worker's event fd "
-                         "cannot be found, and would stop waking after a rebuild",
-                         kcmp ? "kcmp(KCMP_FILE): " : "/proc/self/fd: ", strerror(errno));
+                snprintf(reply, n, "err UCX cannot be released: %s: %s: the app's dups of a UCX worker's event fd "
+                         "cannot be found, and would stop waking after a rebuild", where, strerror(errno));
             ux_epr_drop_all();
             pthread_mutex_unlock(&ux_mu);
             return -1;
@@ -2496,7 +2586,8 @@ int nvsnap_ucx_release(char *reply, size_t n)
          * the app's: a callback may have put a file of its own at the
          * app's number, whose dups are not the worker's. The app's number
          * is left out here and proven again with the dups below. */
-        int r = ux_fd_aliases(o->u.w.real_efd, o->u.w.efd, &alias, &n_alias, &kcmp);
+        const char *where;
+        int r = ux_fd_aliases(o->u.w.real_efd, o->u.w.efd, &alias, &n_alias, &where);
         int *nums = r < 0 ? NULL : ux_efd_numbers(o->u.w.efd, alias, n_alias);
         if (r == 0) r = nums ? ux_epoll_entries_of(nums, 1 + n_alias, &epr, &n_epr, &kcmp) : (errno = ENOMEM, -1);
         free(nums);
@@ -2504,6 +2595,7 @@ int nvsnap_ucx_release(char *reply, size_t n)
             int e = errno;
             free(alias);
             ux_epreg_free(epr, n_epr);
+            ux_epr_drop_all();
             __atomic_store_n(&ux_poisoned, 1, __ATOMIC_SEQ_CST);
             pthread_mutex_unlock(&ux_mu);
             snprintf(reply, n, "err UCX release: the app's dups of a worker's event fd cannot be listed again after "
@@ -2520,6 +2612,7 @@ int nvsnap_ucx_release(char *reply, size_t n)
                                "rebuilt; the process must be replaced", o->u.w.efd, alias, n_alias);
             free(alias);
             ux_epreg_free(epr, n_epr);
+            ux_epr_drop_all();
             __atomic_store_n(&ux_poisoned, 1, __ATOMIC_SEQ_CST);
             pthread_mutex_unlock(&ux_mu);
             return -2;
@@ -2538,7 +2631,10 @@ int nvsnap_ucx_release(char *reply, size_t n)
         struct ux_obj *o = ux_objs[k];
         if (o->kind != K_WORKER || !o->real) continue;
         /* The app's number gets a stand-in eventfd: at once when it is a
-         * dup of UCX's (after a rebuild), else when UCX closes it. */
+         * dup of UCX's (after a rebuild), else when UCX closes it. A
+         * worker_destroy need not check close's result. Require the swap
+         * to have completed before restoring any watch on that number. */
+        ux_keep_status = -1;
         if (o->u.w.efd >= 0) {
             /* No app dup is left (refused above). After a rebuild the
              * app's number is the shim's dup of UCX's file, proven again
@@ -2548,7 +2644,10 @@ int nvsnap_ucx_release(char *reply, size_t n)
              * its number puts the stand-in there (close, below). */
             if (o->u.w.real_efd != o->u.w.efd) {
                 int a = o->u.w.efd;
-                if (ux_same_file(a, o->u.w.real_efd) != 1 || ux_dup2_keep_flags(o->u.w.placeholder, a) < 0) {
+                int same = ux_same_file(a, o->u.w.real_efd);
+                if (same == 1)
+                    ux_keep_status = ux_dup2_keep_flags(o->u.w.placeholder, a);
+                else if (!same || errno == EBADF) {
                     ux_epreg_drop(o, a);
                     ux_ulog("worker event fd %d: not the worker's file any more: left alone", a);
                     o->u.w.efd = -1;  /* the app holds no number of it */
@@ -2562,7 +2661,14 @@ int nvsnap_ucx_release(char *reply, size_t n)
         o->real = NULL;
         /* The stand-in is at efd now: the app's epoll sets watch it (and
          * CRIU saves them so), until the rebuild moves them on. */
-        if (o->u.w.efd >= 0) ux_epoll_add(o->u.w.epr, o->u.w.n_epr);
+        if (o->u.w.efd >= 0 && (ux_keep_status < 0 || ux_worker_watches(o) < 0)) {
+            ux_epr_drop_all();
+            __atomic_store_n(&ux_poisoned, 1, __ATOMIC_SEQ_CST);
+            pthread_mutex_unlock(&ux_mu);
+            snprintf(reply, n, "err UCX release: cannot replace the worker event fd or restore its watches: "
+                     "UCX is half released and never rebuilt: the process must be replaced");
+            return -2;
+        }
         /* The library's dups of the app's sets go at the end of the step:
          * the rebuild finds the entries again on the stand-in. */
         ux_epreg_free(o->u.w.epr, o->u.w.n_epr);
@@ -2626,7 +2732,8 @@ static ucs_status_t ux_rebuild_worker(struct ux_obj *o)
             struct ux_epreg *now = NULL;
             int nn = 0, *nums = NULL;
             int same = o->u.w.placeholder < 0 ? (errno = EBADF, -1) : ux_same_file(o->u.w.efd, o->u.w.placeholder);
-            if (same <= 0 || ux_fd_aliases(o->u.w.placeholder, o->u.w.efd, &al, &nal, &kcmp) < 0 ||
+            const char *where;
+            if (same <= 0 || ux_fd_aliases(o->u.w.placeholder, o->u.w.efd, &al, &nal, &where) < 0 ||
                 !(nums = ux_efd_numbers(o->u.w.efd, al, nal)) ||
                 ux_epoll_entries_of(nums, 1 + nal, &now, &nn, &kcmp) < 0) {
                 int e = errno;
@@ -2664,7 +2771,7 @@ static ucs_status_t ux_rebuild_worker(struct ux_obj *o)
             /* UCX keeps polling fd; the app polls efd and its dups: the same
              * file now. The app's epoll sets watch it again (the signal
              * after the rebuild then wakes them). */
-            if (s == UCS_OK) ux_epoll_add(o->u.w.epr, o->u.w.n_epr);
+            if (s == UCS_OK && ux_worker_watches(o) < 0) s = UCS_ERR_IO_ERROR;
             ux_epreg_free(o->u.w.epr, o->u.w.n_epr);
             o->u.w.epr = NULL;
             o->u.w.n_epr = 0;
