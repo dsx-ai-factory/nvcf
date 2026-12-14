@@ -488,6 +488,7 @@ type groupSweepRun struct {
 // fails every read it matches once the fault hit (the rollback's reads),
 // until apiBack.
 type groupFaults struct {
+	verifying bool // the first restore, whose service verifies the capture
 	failReads func(k8stesting.Action) bool
 	// homed: the attempt is homed on its attempt record
 	// (rehomeOnTheAttemptRecord), as when its instance has no group
@@ -506,6 +507,9 @@ func runGroupSweepWith(t *testing.T, at int, kind faultKind, gf groupFaults) gro
 	f := newPublishFixture(t, nil, nil)
 	uidDeleteKube(f.kc)
 	setRecord(t, f.kc, seededCounters)
+	if gf.verifying {
+		setRecord(t, f.kc, map[string]string{"state": criuGroupStateVerifying, "sourceNamespace": f.leader.Namespace})
+	}
 	logs := loggedTo(f.c.a)
 	dyn := f.c.a.dynClient.(*dynamicfake.FakeDynamicClient)
 	ranks := map[string]types.UID{}

@@ -243,3 +243,107 @@ func TestCommitEntries_TheCommitPrunesExpiredEntries(t *testing.T) {
 		t.Errorf("commit entries after the commit: %d, want the recent one and this attempt's: %v", n, d)
 	}
 }
+
+// The commit can land without an answer, or the write naming the
+// restored ranks can fail. The next agent needs both the decision and
+// the exact ordered watch list. A later capture or restore owns its own
+// verification, even when the previous commit is still on the record.
+func TestRestorePublish_TheSweepRecoversMissingVerification(t *testing.T) {
+	for _, homed := range []bool{false, true} {
+		gf := groupFaults{homed: homed, verifying: true}
+		base := runGroupSweepWith(t, 0, faultError, gf)
+		want := base.after[groupRestoredPodsKey]
+		commit, naming, mark := 0, 0, false
+		for i, w := range base.writes {
+			if base.marks[i+1] {
+				mark = true
+			} else if mark && w.verb == "update" && w.resource == "configmaps" {
+				if commit == 0 {
+					commit = i + 1
+				} else if naming == 0 && isGroupRecordWrite(w) {
+					naming = i + 1
+				}
+			}
+		}
+		if want == "" || commit == 0 || naming == 0 {
+			t.Fatalf("missing reference publication: %v, %v, %s", base.writes, base.after, base.logs)
+		}
+		for _, scenario := range []string{"lost commit reply", "naming failed", "recovery failed", "new capture", "new restore", "taken over", "other namespace"} {
+			t.Run(fmt.Sprintf("separate home=%v/%s", homed, scenario), func(t *testing.T) {
+				fault := gf
+				fault.failReads = func(a k8stesting.Action) bool {
+					return a.GetVerb() == "get" && a.GetResource().Resource == "configmaps"
+				}
+				at, kind := commit, faultLanded401
+				if scenario == "naming failed" {
+					at, kind, fault.failReads = naming, faultError, nil
+				}
+				r := runGroupSweepWith(t, at, kind, fault)
+				if !r.committed || r.hit == nil || r.after[groupRestoredPodsKey] != "" {
+					t.Fatalf("fault did not hide the restored list after committing: %v, %s", r.after, r.logs)
+				}
+				r.apiBack()
+				kc := r.f.kc
+				expected := want
+				switch scenario {
+				case "new capture":
+					setRecord(t, kc, map[string]string{"checkpoint.0": "replacement-0", "checkpoint.1": "replacement-1"})
+					expected = ""
+				case "new restore":
+					expected = "newer/engine"
+					setRecord(t, kc, map[string]string{groupRestoredPodsKey: expected})
+				case "other namespace":
+					setRecord(t, kc, map[string]string{"sourceNamespace": "other"})
+					expected = ""
+				case "taken over":
+					setRecord(t, kc, map[string]string{groupAttemptKey(r.f.leader): "fn/takeover@2026-12-14T12:00:00Z#1"})
+					expected = ""
+				case "recovery failed":
+					fail := true
+					kc.PrependReactor("update", "configmaps", func(a k8stesting.Action) (bool, runtime.Object, error) {
+						cm := a.(k8stesting.UpdateAction).GetObject().(*corev1.ConfigMap)
+						if fail && cm.Data[groupRestoredPodsKey] != "" {
+							return true, nil, apierrors.NewServiceUnavailable("recovery unavailable")
+						}
+						return false, nil, nil
+					})
+					recoverAsAFreshAgent(t, r)
+					if phase, _ := podClaim(trackedPod(t, kc, "kimi-0")); phase != claimRestoring {
+						t.Error("dropped the claim while the verification write was still failing")
+					}
+					fail = false
+				}
+				recoverAsAFreshAgent(t, r)
+				ctx := context.Background()
+				for name := range r.ranks {
+					p := trackedPod(t, kc, name)
+					if phase, _ := podClaim(p); phase != "" {
+						t.Fatalf("claim remained on %s", name)
+					}
+					p.Status.Conditions = restoredPod(name, time.Time{}, time.Now().Add(-2*restoredServedFor)).Status.Conditions
+					if _, err := kc.CoreV1().Pods("fn").Update(ctx, p, metav1.UpdateOptions{}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if len(r.f.routesLeft(t)) != 2 || len(r.f.deletes) != 0 {
+					t.Fatal("the committed restore lost a rank or route")
+				}
+				c := &criuAutoRestorer{a: r.f.c.a}
+				leader := trackedPod(t, kc, "kimi-0")
+				ref, ok, err := c.restoredBy(ctx, leader)
+				if err != nil || !ok || ref.instance != want {
+					t.Fatalf("watch=%+v, %v, %v", ref, ok, err)
+				}
+				c.considerVerify(ctx, leader, ref)
+				d := recordData(kc, criuGroupConfigMapName("k1"))
+				state := criuGroupStateVerifying
+				if expected == want {
+					state = criuGroupStateComplete
+				}
+				if d[groupRestoredPodsKey] != expected || d["state"] != state {
+					t.Errorf("restoredPods=%q state=%s, want %q %s", d[groupRestoredPodsKey], d["state"], expected, state)
+				}
+			})
+		}
+	}
+}
