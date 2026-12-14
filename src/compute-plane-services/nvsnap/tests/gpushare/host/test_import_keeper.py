@@ -620,6 +620,17 @@ static CUresult pq_count(CUmemGenericAllocationHandle *h, void *os, CUmemAllocat
     __atomic_add_fetch(&pq_calls, 1, __ATOMIC_SEQ_CST);
     return pq_orig(h, os, t);
 }
+/* "ctlemfile": a request sent from another thread, its reply and time. */
+static volatile int ce_rc = -9;
+static volatile double ce_secs;
+static char ce_rep[GPUSHARE_REPLY_MAX];
+static void *ce_req(void *a)
+{
+    double t0 = now_s();
+    ce_rc = ctl((const char *)a, ce_rep, sizeof(ce_rep));
+    ce_secs = now_s() - t0;
+    return NULL;
+}
 static void ev_wait_stage(int st) { for (int i = 0; __atomic_load_n(&ev_stage, __ATOMIC_SEQ_CST) < st && i < 10000; i++) usleep(1000); }
 
 /* "atforkorder": an app's atfork child handler, registered before the
@@ -2273,6 +2284,37 @@ int main(int argc, char **argv)
                env, senders, rr, vr, q2, q3);
         return 0;
     }
+    if (!strcmp(c, "ctlemfile")) {
+        /* External review 2026-12-14 (P1): after "hold", the app's table
+         * fills (a restored import's wake eventfd and device file took the
+         * last numbers). "resume" comes: the control thread's accept fails
+         * with EMFILE. Once numbers are free again, "resume" must still be
+         * served (the thread must not have exited), and the launches run. */
+        start_ctl();
+        settled_count();
+        if (ctl("hold", rep, sizeof(rep)) || strcmp(rep, "ok held")) { printf("hold=%s\n", rep); return 3; }
+        struct rlimit rl = { 256, 256 };
+        if (setrlimit(RLIMIT_NOFILE, &rl)) return 5;
+        static int fill[256];
+        int nf = 0;
+        while (nf < 256 && (fill[nf] = open("/dev/null", O_RDONLY | O_CLOEXEC)) >= 0) nf++;
+        if (nf < 2) return 6;
+        close(fill[--nf]);  /* one free: the request's own socket takes it */
+        pthread_t t;
+        pthread_create(&t, NULL, ce_req, "resume");
+        usleep(500000);
+        int held_while_full = __atomic_load_n(&lgate.closed, __ATOMIC_SEQ_CST);
+        for (int i = 0; i < 8 && nf > 0; i++) close(fill[--nf]);
+        pthread_join(t, NULL);
+        while (nf > 0) close(fill[--nf]);
+        char r2[GPUSHARE_REPLY_MAX] = "";
+        int rc2 = ctl("hold", r2, sizeof(r2));
+        ctl("resume", rep, sizeof(rep));
+        sp(ce_rep), sp(r2);
+        printf("held_while_full=%d resume_rc=%d resume=%.80s resume_secs=%.2f launches_open=%d next_rc=%d next=%.40s\n",
+               held_while_full, ce_rc, ce_rep, ce_secs, !__atomic_load_n(&lgate.closed, __ATOMIC_SEQ_CST), rc2, r2);
+        return 0;
+    }
     if (!strcmp(c, "closerace")) {
         /* 1000 times: two shim threads release the same variable at once
          * (shim_fd_close twice, or shim_fd_close and the fork child's
@@ -3009,6 +3051,18 @@ class ImportKeeper(unittest.TestCase):
                 self.assertLess(float(out["void_secs"]), 1.0, out)
                 self.assertTrue(out["resume"].startswith("ok"), out)
                 self.assertIn("err_unkept_verbs_file", out["next_quiesce"], out)
+
+    def test_control_thread_survives_a_full_fd_table_at_accept(self):
+        """External review 2026-12-14 (P1): with the app's table full after
+        "hold", the control thread's accept fails (EMFILE). It must keep
+        serving: once numbers are free, the queued "resume" is answered and
+        the launches run, and later requests are served too."""
+        out = self.probe("ctlemfile")
+        self.assertEqual(out["held_while_full"], "1", out)
+        self.assertEqual(out["resume_rc"], "0", "resume was never answered: %s" % out)
+        self.assertTrue(out["resume"].startswith("ok"), out)
+        self.assertLess(float(out["resume_secs"]), 5.0, out)
+        self.assertEqual((out["next_rc"], out["next"]), ("0", "ok_held"), out)
 
     def test_two_releases_of_one_variable_close_the_shims_file_once_and_never_the_apps(self):
         """Two shim threads release the same variable at once while the app

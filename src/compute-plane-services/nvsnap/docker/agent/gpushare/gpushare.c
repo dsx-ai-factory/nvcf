@@ -6238,15 +6238,31 @@ static void *ctl_main(void *arg)
     wc_thread_init();
     if (__atomic_exchange_n(&fault_handler_due, 0, __ATOMIC_SEQ_CST)) install_fault_handler();
     ctl_thread = 1;
+    /* It never exits: a process has one control thread (ctl_pid), and
+     * without it "resume" is never served and held launches never run. A
+     * poll or accept that fails (no fd free for the connection: EMFILE,
+     * ENFILE; no memory: ENOMEM, ENOBUFS; an aborted connection) is tried
+     * again after 10 ms; the tool's request waits in the queue meanwhile. */
+    int said = 0;
     for (;;) {
         struct pollfd p[2] = { { listen_fd, POLLIN, 0 }, { lease_fd, POLLIN, 0 } };
         int r = poll(p, 2, expiry_pid ? 1000 : -1);
-        if (r < 0) { if (errno == EINTR) continue; break; }
+        if (r < 0) {
+            if (errno != EINTR) usleep(10000);
+            continue;
+        }
         if (p[1].revents) lease_expired();
         else if (expiry_pid && lease_recover() == 0) logf_("hold: the state lock is free again: launches run");
         if (!p[0].revents) continue;
         int s = accept4(listen_fd, NULL, NULL, SOCK_CLOEXEC);
-        if (s < 0) { if (errno == EINTR || errno == ECONNABORTED) continue; break; }
+        if (s < 0) {
+            if (errno != EINTR && errno != ECONNABORTED) {
+                if (!said++) logf_("control socket: accept: %s: tried again every 10 ms", strerror(errno));
+                usleep(10000);
+            }
+            continue;
+        }
+        said = 0;
         if (peer_ok(s, 0)) serve(s);
         close(s);
     }
