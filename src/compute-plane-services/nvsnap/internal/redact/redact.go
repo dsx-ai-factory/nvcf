@@ -109,6 +109,23 @@ func String(s string) string {
 	return tokenRE.ReplaceAllString(s, Mark)
 }
 
+// StringSlice returns a redacted copy of xs. An argument can contain
+// spaces. Mask the entire argument after a secret flag, or all of the
+// value in a --flag=value argument.
+func StringSlice(xs []string) []string {
+	out := make([]string, len(xs))
+	for i, x := range xs {
+		if i > 0 && secretFlagRE.MatchString(strings.Trim(xs[i-1], flagPunct)) {
+			out[i] = Mark
+		} else if flag := secretFlagEqRE.FindString(x); flag != "" {
+			out[i] = flag + Mark
+		} else {
+			out[i] = String(x)
+		}
+	}
+	return out
+}
+
 // flagValues replaces the value after each flag that names a secret
 // (--password v): the next whitespace-separated token, whatever its first
 // character, or its quoted value whole. A next token that is itself a flag

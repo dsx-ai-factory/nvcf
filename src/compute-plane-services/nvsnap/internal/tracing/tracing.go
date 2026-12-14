@@ -219,11 +219,7 @@ func redactAttributes(kvs []attribute.KeyValue) []attribute.KeyValue {
 		case attribute.STRING:
 			kv.Value = attribute.StringValue(redact.String(kv.Value.AsString()))
 		case attribute.STRINGSLICE:
-			ss := slices.Clone(kv.Value.AsStringSlice())
-			for j := range ss {
-				ss[j] = redact.String(ss[j])
-			}
-			kv.Value = attribute.StringSliceValue(ss)
+			kv.Value = attribute.StringSliceValue(redact.StringSlice(kv.Value.AsStringSlice()))
 		}
 		out[i] = kv
 	}

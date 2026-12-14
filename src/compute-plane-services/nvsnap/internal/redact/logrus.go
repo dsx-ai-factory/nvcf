@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"reflect"
 	"regexp"
-	"strings"
 	"time"
 
 	"github.com/sirupsen/logrus"
@@ -81,15 +80,7 @@ func Value(v any) any {
 	case error:
 		return String(fmt.Sprint(x))
 	case []string:
-		out := make([]string, len(x))
-		for i := range x {
-			if i > 0 && secretFlagRE.MatchString(strings.Trim(x[i-1], flagPunct)) {
-				out[i] = Mark // the value of the flag before: argv keeps its boundaries
-				continue
-			}
-			out[i] = String(x[i])
-		}
-		return out
+		return StringSlice(x)
 	case fmt.Stringer:
 		return String(fmt.Sprint(x))
 	}
