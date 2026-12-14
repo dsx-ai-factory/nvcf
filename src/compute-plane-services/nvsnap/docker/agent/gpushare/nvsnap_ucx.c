@@ -1894,19 +1894,11 @@ static __thread int ux_keep_fd = -1, ux_keep_with = -1;
  * at the number from one left for another file that had the number; where
  * the kernel refuses kcmp, the entries cannot be known (a number is not an
  * identity): the release refuses, and a rebuild fails. */
-/* Close a number the library owns, once: the slot is swapped to -1
- * first, so no second path closes the number again after the app got it
- * back for a file of its own. */
-static void ux_own_close(int *slot)
-{
-    int fd = __atomic_exchange_n(slot, -1, __ATOMIC_SEQ_CST);
-    if (fd >= 0) close(fd);
-}
-
-/* Free a list of entries, closing the library's dups of the sets. */
+/* Free a list of entries, closing the library's dups of the sets (each
+ * once: shim_fd_close, gpushare.c). */
 static void ux_epreg_free(struct ux_epreg *e, int n)
 {
-    for (int i = 0; e && i < n; i++) ux_own_close(&e[i].own);
+    for (int i = 0; e && i < n; i++) shim_fd_close(&e[i].own);
     free(e);
 }
 
@@ -2123,7 +2115,7 @@ static void ux_epreg_drop(struct ux_obj *o, int tfd)
     int k = 0;
     for (int i = 0; i < o->u.w.n_epr; i++)
         if (o->u.w.epr[i].tfd != tfd) o->u.w.epr[k++] = o->u.w.epr[i];
-        else ux_own_close(&o->u.w.epr[i].own);
+        else shim_fd_close(&o->u.w.epr[i].own);
     o->u.w.n_epr = k;
 }
 
