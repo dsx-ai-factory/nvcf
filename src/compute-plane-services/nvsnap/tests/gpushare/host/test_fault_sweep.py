@@ -54,6 +54,7 @@ HOOKS = r'''
 static const char *volatile fi_fn;
 static volatile int fi_line, fi_err;
 static int fi_left, fi_hits;
+static int fi_hold_copy;
 static __thread int fi_mute;
 static int fi_hit(const char *fn, const char *file, int line)
 {
@@ -135,6 +136,36 @@ UNHOOK = r'''
 '''
 
 CASES = r'''
+    if (!strcmp(c, "filate")) {
+        alarm(10);
+        struct ucopy u = {0};
+        int fd = memfd_create("late-import", MFD_CLOEXEC);
+        if (fd < 0) return 3;
+        ucopy_keep(fd, &u);
+        close(fd);
+        if (!u.kept) return 3;
+        /* Let the keeper take the request, but delay its dup until after
+         * the caller gives up and queues the health check's ping. */
+        __atomic_store_n(&fi_hold_copy, 1, __ATOMIC_SEQ_CST);
+        pthread_mutex_lock(&klmu);
+        pthread_t t;
+        if (pthread_create(&t, NULL, fi_lookup, &u)) return 3;
+        for (;;) {
+            pthread_mutex_lock(&kqmu);
+            int ping = kqs[KQ_C].op == KQ_PING && kqs[KQ_C].waiting;
+            pthread_mutex_unlock(&kqmu);
+            if (ping) break;
+            usleep(1000);
+        }
+        pthread_mutex_unlock(&klmu);
+        pthread_join(t, NULL);
+        int live = __atomic_load_n(&kwhosers, __ATOMIC_SEQ_CST);
+        __atomic_store_n(&fi_hold_copy, 0, __ATOMIC_SEQ_CST);
+        int retry = keeper_health(rep, sizeof(rep));
+        printf("live=%d health=%d retry=%d\n", live, fi_health, retry);
+        ucopy_drop(&u);
+        return 0;
+    }
     if (!strcmp(c, "fistderr")) {
         /* A single failed accept with a full blocking stderr. No reader
          * frees up the pipe before the queued resume must have run. */
@@ -412,6 +443,17 @@ CASES = r'''
 '''
 
 HELPERS = r'''
+static int fi_health;
+static void *fi_lookup(void *arg)
+{
+    unsigned long long key = 0;
+    int mc = 0;
+    char why[128];
+    ucopy_whose(arg, &key, &mc, NULL);
+    fi_health = keeper_health(why, sizeof(why));
+    return NULL;
+}
+
 static int fi_child_ok;
 static CUresult fi_fork_map(CUdeviceptr va, size_t bytes, size_t off, CUmemGenericAllocationHandle h,
                             unsigned long long flags)
@@ -586,6 +628,11 @@ class FaultSweep(unittest.TestCase):
         with open(os.path.join(src, "gpushare.c")) as f:
             text = f.read()
         assert text.count("ibv.open();") == 1
+        # Keep the lookup's real copy live through the ping, without
+        # shifting line numbers used by the other fault cases.
+        assert text.count("close(w->fd);") == 1
+        text = text.replace("close(w->fd);",
+                            "while (__atomic_load_n(&fi_hold_copy, __ATOMIC_SEQ_CST)) usleep(1000); close(w->fd);")
         with open(os.path.join(src, "gpushare.c"), "w") as f:
             f.write(text.replace("ibv.open();", "(ibv.open)();"))
         for name, text in (("stub.c", F.STUB), ("probe.c", build_probe())):
@@ -673,6 +720,10 @@ class FaultSweep(unittest.TestCase):
 
     def test_a_cancelled_fd_table_check_leaves_no_descriptors(self):
         self.assertEqual(self.probe("ficancel", "nokcmp")["extra"], "0")
+
+    def test_health_rechecks_a_lookup_started_during_ping(self):
+        out = self.probe("filate", "none")
+        self.assertEqual((out["live"], out["health"], out["retry"]), ("1", "-2", "0"), out)
 
     def test_unarmed_rollback_does_not_wait_on_a_frozen_verbs_handoff(self):
         self.assertEqual(self.probe("fifrozen", "none").get("unarmed"), "1")
