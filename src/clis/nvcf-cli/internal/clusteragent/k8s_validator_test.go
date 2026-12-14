@@ -1184,7 +1184,7 @@ func TestK8sValidatorDeploymentAndValueHelperBranches(t *testing.T) {
 		t.Errorf("no Ready condition = %+v", got)
 	}
 	failed := icmsWithInstances(testRequestsNS, "r", "fn", "v", statusFailed, nil)
-	if got = checkQueueHealth(failed.Object, nil); got.Status != CheckFailed {
+	if got = checkQueueHealth(failed.Object, nil, nil); got.Status != CheckFailed {
 		t.Errorf("failed queue phase = %+v", got)
 	}
 
