@@ -406,7 +406,7 @@ func TestLogFailedRunSignatures_FlagsALaterRun(t *testing.T) {
 	if len(*reads) != 1 || !(*reads)[0].Previous {
 		t.Fatalf("reads %+v, want one of the previous run", *reads)
 	}
-	if !strings.Contains(agentLog.String(), "may be a later one") {
+	if !strings.Contains(agentLog.String(), "may be another than the failure") {
 		t.Errorf("a later run's tail not flagged:\n%s", agentLog.String())
 	}
 }
