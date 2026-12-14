@@ -3252,8 +3252,9 @@ static void do_void(char *reply, size_t n, const char *arg)
     if (!__atomic_load_n(&void_armed, __ATOMIC_SEQ_CST)) {
         /* Unarmed: the app is not frozen, so the state lock can be waited
          * for (2 s); an unkept object refuses as at "quiesce". (Armed,
-         * "release" has refused one already, and nothing is exported or
-         * opened since: the gates are closed.) */
+         * "release" has refused one already, and nothing is exported,
+         * opened or handed to the keeper by an import since: the gates
+         * are closed.) */
         if (lock_ctl()) { snprintf(reply, n, "err busy (state lock)"); return; }
         reply[0] = 0;
         refuse_unkept(reply, n);
@@ -6784,7 +6785,15 @@ static CUresult w_import(CUmemGenericAllocationHandle *h, void *os, CUmemAllocat
     /* Not found: looked up again at "quiesce" (see struct imp). */
     struct imp im = { .app_h = *h, .cur_h = *h, .peer = peer, .key = key, .fab = fab, .unsure = busy };
     if (!peer && fab) im.fh = *(CUmemFabricHandle *)os;
-    if (!peer && !fab) ucopy_keep((int)(uintptr_t)os, &im.uc);  /* before mu (kmu); none in the app's table */
+    if (!peer && !fab) {
+        /* In the memory gate, as w_export: no handoff (with pidfd_getfd
+         * denied, a sender thread that closes its copy of the app's table)
+         * starts once "quiesce" closed it, so none is left for the freeze
+         * to stop and the armed "void" to wait on. */
+        gate_enter(&mgate);
+        ucopy_keep((int)(uintptr_t)os, &im.uc);  /* before mu (kmu); none in the app's table */
+        gate_exit(&mgate);
+    }
     slock(&mu);
     rtn_new(im.cur_h);  /* a new import: no retain of an earlier one with this value */
     CUmemGenericAllocationHandle v = app_value(*h);

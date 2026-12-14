@@ -548,6 +548,59 @@ static void *cr_app_thread(void *arg)
     }
     return NULL;
 }
+/* "armvoid": cmd to this process's control thread with every thread
+ * but the shim's own ("tids") frozen, as the tool sends the armed "void"
+ * (the review of 3acc0e46e, H1). */
+static int frozen_request(const char *cmd, char *rep, size_t n)
+{
+    int p[2];
+    if (pipe(p)) return -1;
+    prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY, 0, 0, 0);
+    pid_t parent = getpid(), k = fork();
+    if (k < 0) return -1;
+    if (!k) {
+        int tids[64], nt = 0, own[8], no = 0;
+        char path[64], r[512] = "";
+        if (request(parent, "tids", -1, r, sizeof(r), NULL) == 0 && !strncmp(r, "ok tids", 7)) {
+            char *t = r + 7;
+            int w;
+            for (int x; no < 8 && sscanf(t, " %*c:%d:%*u%n", &x, &w) == 1; t += w) own[no++] = x;
+        }
+        r[0] = 0;
+        snprintf(path, sizeof(path), "/proc/%d/task", parent);
+        DIR *d = opendir(path);
+        for (struct dirent *e; d && (e = readdir(d));) {
+            int tid = atoi(e->d_name), mine = 0;
+            for (int i = 0; i < no; i++) mine |= own[i] == tid;
+            if (tid <= 0 || nt == 64 || mine) continue;
+            if (ptrace(PTRACE_SEIZE, tid, 0, 0) || ptrace(PTRACE_INTERRUPT, tid, 0, 0)) _exit(3);
+            int st;
+            waitpid(tid, &st, __WALL);
+            tids[nt++] = tid;
+        }
+        if (d) closedir(d);
+        request(parent, cmd, -1, r, sizeof(r), NULL);
+        for (int i = 0; i < nt; i++) ptrace(PTRACE_DETACH, tids[i], 0, 0);
+        if (write(p[1], r, strlen(r) + 1) < 0) _exit(4);
+        _exit(0);
+    }
+    close(p[1]);
+    int st;
+    waitpid(k, &st, 0);
+    ssize_t got = read(p[0], rep, n - 1);
+    close(p[0]);
+    rep[got < 0 ? 0 : got] = 0;
+    return WIFEXITED(st) && !WEXITSTATUS(st) ? 0 : -1;
+}
+static volatile int av_done, av_r = -9;
+static void *av_import(void *a)
+{
+    (void)a;
+    CUmemGenericAllocationHandle h = 0;
+    av_r = imp_one(&h);
+    av_done = 1;
+    return NULL;
+}
 static void ev_wait_stage(int st) { for (int i = 0; __atomic_load_n(&ev_stage, __ATOMIC_SEQ_CST) < st && i < 10000; i++) usleep(1000); }
 
 /* "atforkorder": an app's atfork child handler, registered before the
@@ -2067,6 +2120,61 @@ int main(int argc, char **argv)
         printf("event=%d parent_open=%d %s\n", e, fcntl(e, F_GETFD) >= 0, o);
         return 0;
     }
+    if (!strcmp(c, "armvoid")) {
+        /* argv[2] env, argv[3] mode, argv[4] app fds. As the tool: hold,
+         * quiesce, "void 0", release; then an app thread imports a POSIX
+         * fd, and the tool freezes the app and sends the armed "void".
+         * Mode 1: the import's handoff sender (pidfd_getfd denied) is held
+         * in its close (the hook) at the freeze; mode 2: no hook, the
+         * freeze is taken the moment a sender is counted. Then resume. */
+        const char *env = argc > 2 ? argv[2] : "nogetfd";
+        int mode = argc > 3 ? atoi(argv[3]) : 1, fill = argc > 4 ? atoi(argv[4]) : 0;
+        if (deny_env(env)) return 3;
+        if (fill) {
+            struct rlimit rl = { (rlim_t)fill + 1024, (rlim_t)fill + 1024 };
+            if (setrlimit(RLIMIT_NOFILE, &rl)) return 5;
+            int z = open("/dev/null", O_RDONLY);
+            for (int i = 0; i < fill; i++) if (dup(z) < 0) return 6;
+        }
+        start_ctl();
+        CUmemAllocationProp pr = { .type = CU_MEM_ALLOCATION_TYPE_PINNED,
+                                   .requestedHandleTypes = CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR,
+                                   .location = { .type = CU_MEM_LOCATION_TYPE_DEVICE, .id = 0 } };
+        CUmemGenericAllocationHandle h = 0;
+        int fd = -1;
+        if (w_mem_create(&h, 2 << 20, &pr, 0) || w_export(&fd, h, CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR, 0)) return 3;
+        for (int k = 0; k < 3000 && __atomic_load_n(&ksenders, __ATOMIC_SEQ_CST); k++) usleep(1000);
+        char all[1500] = "";
+        const char *seq[] = { "hold", "quiesce", "void 0", "release" };
+        for (int i = 0; i < 4; i++) {
+            rep[0] = 0;
+            ctl(seq[i], rep, sizeof(rep));
+            size_t k = strlen(all);
+            snprintf(all + k, sizeof(all) - k, "%s%s=%.50s", k ? "|" : "", seq[i], rep);
+        }
+        if (mode == 1) __atomic_store_n(&ksend_hold, 1, __ATOMIC_SEQ_CST);
+        pthread_t t;
+        pthread_create(&t, NULL, av_import, NULL);
+        /* Until the import has a sender, is done, or waits at the gate (3 s at most). */
+        for (double t0 = now_s(); now_s() - t0 < 3.0;) {
+            if (av_done || __atomic_load_n(&ksenders, __ATOMIC_SEQ_CST) || __atomic_load_n(&mgate.waiting, __ATOMIC_SEQ_CST)) break;
+            if (mode != 2) usleep(1000);
+        }
+        if (mode == 1) for (int i = 0; i < 300 && !av_done && !__atomic_load_n(&mgate.waiting, __ATOMIC_SEQ_CST); i++) usleep(1000);
+        int ns = __atomic_load_n(&ksenders, __ATOMIC_SEQ_CST), gw = __atomic_load_n(&mgate.waiting, __ATOMIC_SEQ_CST);
+        double t0 = now_s();
+        char vr[GPUSHARE_REPLY_MAX] = "";
+        frozen_request("void", vr, sizeof(vr));
+        double vs = now_s() - t0;
+        __atomic_store_n(&ksend_hold, 0, __ATOMIC_SEQ_CST);
+        char rr[GPUSHARE_REPLY_MAX] = "";
+        ctl("resume", rr, sizeof(rr));
+        pthread_join(t, NULL);
+        sp(all), sp(vr), sp(rr);
+        printf("env=%s mode=%d steps=%s senders_at_freeze=%d waiting_at_gate=%d armed_void=%.140s void_secs=%.2f "
+               "resume=%.60s late_import=%d\n", env, mode, all, ns, gw, vr, vs, rr, av_r);
+        return 0;
+    }
     if (!strcmp(c, "closerace")) {
         /* 1000 times: two shim threads release the same variable at once
          * (shim_fd_close twice, or shim_fd_close and the fork child's
@@ -2733,6 +2841,31 @@ class ImportKeeper(unittest.TestCase):
         for _ in range(20):
             out = self.probe("rawfork4")
             self.assertEqual((out.get("child"), out.get("threads_ok")), ("done", "4"), out)
+
+    def check_armed_void(self, env, mode, fill=0):
+        out = self.probe("armvoid", env, str(mode), str(fill))
+        steps = out["steps"]
+        self.assertIn("release=ok_released", steps, out)
+        self.assertTrue(out["armed_void"].startswith("ok"), "the armed void failed (the tool's VOID_FAILED): %s" % out)
+        self.assertEqual(out["senders_at_freeze"], "0", "a handoff sender ran into the freeze: %s" % out)
+        self.assertLess(float(out["void_secs"]), 1.0, out)
+        self.assertEqual(out["late_import"], "0", "the import did not finish after resume: %s" % out)
+        return out
+
+    def test_an_import_after_quiesce_hands_off_only_after_resume_held_sender(self):
+        """pidfd_getfd denied: an import after the release waits at the
+        memory gate, so the tool's freeze cannot stop its handoff sender
+        in its close and the armed void answers ok (the review of
+        3acc0e46e, H1, with the close hook)."""
+        for env in ("nogetfd", "rtd"):
+            with self.subTest(env=env):
+                out = self.check_armed_void(env, 1)
+                self.assertEqual(out["waiting_at_gate"], "1", out)
+
+    def test_an_import_after_quiesce_hands_off_only_after_resume_no_hook(self):
+        """As above with no hook: the freeze is taken the moment a sender
+        is counted (or the import waits at the gate), at 1000 app fds."""
+        self.check_armed_void("rtd", 2, 1000)
 
     def test_two_releases_of_one_variable_close_the_shims_file_once_and_never_the_apps(self):
         """Two shim threads release the same variable at once while the app

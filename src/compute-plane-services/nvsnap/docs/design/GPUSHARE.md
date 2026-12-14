@@ -1086,7 +1086,10 @@ rollback.
   `test_import_keeper.py`, `qbusy`; a flush that blocks, on FUSE or NFS,
   can take longer). After that they answer `err busy (keeper: ...)`, the
   form the tool retries until its deadline: after `quiesce` as after any
-  busy quiesce, and after the `void 0` probe the same way. A fork child
+  busy quiesce, and after the `void 0` probe the same way. An import's
+  handoff waits in the memory gate, as an export does, so no sender starts
+  after `quiesce`: none is left for the tool's freeze to stop, and the
+  armed `void` never waits on one (`test_import_keeper.py`: `armvoid`). A fork child
   inherits none of this: it has none of the parent's references. Until a sender has closed
   its copy, a file the app closed meanwhile stays open there (a pipe's
   reader sees no end of file until then). The keeper checks each queued connection's peer (`SO_PEERCRED`)
