@@ -3372,6 +3372,14 @@ static void refuse_unkept(char *reply, size_t n);
 static int rdma_fence_frozen(char *reply, size_t n);
 static void do_void(char *reply, size_t n, const char *arg)
 {
+    /* void_all freezes every rank, even one whose release failed. That
+     * rank has nothing to void. Its frozen threads may hold mu or rmu.
+     * Leave the unfrozen preflight ("void 0") and every armed void intact. */
+    const char *mode = arg ? strchr(arg, ' ') : NULL;
+    if (mode && !strcmp(mode, " rollback") && !__atomic_load_n(&void_armed, __ATOMIC_SEQ_CST)) {
+        snprintf(reply, n, "ok not released");
+        return;
+    }
     char why[96];
     /* Unarmed ("void 0", before the vote and the release): the probe that
      * the keeper is fit to be relied on; armed, its state may not have

@@ -202,6 +202,21 @@ CASES = r'''
                first_bad[0] ? first_bad : "none", ev_bad, h, q, r, c25, c49, after, in_gate);
         return 0;
     }
+    if (!strcmp(c, "fifrozen")) {
+        /* void_all stops app threads even if their own release failed.
+         * A late verbs handoff can be stopped while it holds rmu. */
+        start_ctl();
+        char v[256] = "";
+        ctl("void 0", v, sizeof(v));
+        if (strcmp(v, "ok not released")) return 3;
+        pthread_mutex_lock(&rmu);
+        alarm(6);
+        ctl("void 0 rollback", v, sizeof(v));
+        alarm(0);
+        pthread_mutex_unlock(&rmu);
+        printf("unarmed=%d\n", !strcmp(v, "ok not released"));
+        return 0;
+    }
     if (!strcmp(c, "fiprivate")) {
         /* A thread with a table of its own (unshare(CLONE_FILES)) imports,
          * exports and makes an IMEX import; the app's file at each of its
@@ -453,6 +468,9 @@ class FaultSweep(unittest.TestCase):
         """As above with pidfd_getfd denied (the keeper's socket handoff:
         the sender's socket and the keeper's accept run)."""
         self.sweep("nogetfd")
+
+    def test_unarmed_rollback_does_not_wait_on_a_frozen_verbs_handoff(self):
+        self.assertEqual(self.probe("fifrozen", "none").get("unarmed"), "1")
 
     def test_an_import_event_belongs_to_the_control_table(self):
         for mode in ("none", "nokcmp"):

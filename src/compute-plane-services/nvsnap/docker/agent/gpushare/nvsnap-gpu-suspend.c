@@ -2062,7 +2062,7 @@ static int void_unarmed_refusal(const char *rep) { return !strncmp(rep, "err unk
 static int void_pid(int pid, const struct frozen *f, int rollback)
 {
     char cmd[32], rep[GPUSHARE_REPLY_MAX] = "";
-    snprintf(cmd, sizeof(cmd), "void %d", f->keep);
+    snprintf(cmd, sizeof(cmd), "void %d%s", f->keep, rollback ? " rollback" : "");
     int r = ctl_rep(pid, cmd, rep, sizeof(rep), 0);
     if (r == 0 || r == 1 || (rollback && void_unarmed_refusal(rep))) return 0;
     /* Voided, keeper gone, but RDMA left that the dump cannot take (R2):
@@ -2113,7 +2113,7 @@ static int void_all(const int *pids, int n)
              * the shim says without touching anything ("ok not released";
              * it refuses to void unfrozen). */
             char rep[GPUSHARE_REPLY_MAX] = "";
-            int c = ctl_rep(pids[i], "void 0", rep, sizeof(rep), 0);
+            int c = ctl_rep(pids[i], "void 0 rollback", rep, sizeof(rep), 0);
             r = c == 1 || (c == 0 && !strcmp(rep, "ok not released")) || void_unarmed_refusal(rep) ? 0 : -1;
         }
         if (r == -1) return -1;  /* -2, RDMA left (R2): voided all the same, and this is a rollback */

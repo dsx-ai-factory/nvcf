@@ -144,7 +144,9 @@ def serve():
         cmd = c.recv(4096).rstrip(b"\0").decode()
         log.write("%.6f %s\n" % (time.monotonic(), cmd)); log.flush()
         verb = cmd.split(" ")[0]
-        if late_verbs and (late or verb == "release") and verb in ("void", "quiesce", "release"):
+        if late_verbs and late and verb == "void":
+            rep = "ok not released" if cmd.endswith(" rollback") else "err busy (state lock)"
+        elif late_verbs and (late or verb == "release") and verb in ("void", "quiesce", "release"):
             late, rep = True, UNKEPT
         elif doomed and verb == "release":
             refused = True

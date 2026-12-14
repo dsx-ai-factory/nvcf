@@ -2588,36 +2588,52 @@ int main(int argc, char **argv)
         struct stat as;
         fstat(a, &as);
         cr_app_ino = as.st_ino;
-        before_close = cr_before, after_close = cr_after;
+        /* Each round in a fork child, as the shim's forget with closing
+         * runs only there (its kcmp is against the parent, which keeps
+         * the pipe's write end at the same number until the child is
+         * done); the closes race in the child, which writes its counts. */
         for (int i = 0; i < 1000; i++) {
-            int pp[2];
-            if (pipe2(pp, O_CLOEXEC)) return 3;
-            struct stat ss;
-            fstat(pp[1], &ss);
-            cr_shim_ino = ss.st_ino;
-            struct fid id;
-            fid_set(&id, pp[1], FID_INODE, 0);
-            cr_s = pp[1], cr_v = pp[1], cr_got = -1, cr_go = 0;
-            cr_entered = cr_shim_closes = cr_app_closes = 0;
-            cr_app = a;
-            pthread_t t1, t2, t3;
-            pthread_create(&t3, NULL, cr_app_thread, NULL);
-            pthread_create(&t1, NULL, cr_closer, NULL);
-            pthread_create(&t2, NULL, (i & 1) ? cr_forgetter : cr_closer, &id);
-            __atomic_store_n(&cr_go, 1, __ATOMIC_SEQ_CST);
-            pthread_join(t1, NULL), pthread_join(t2, NULL), pthread_join(t3, NULL);
-            char b[4] = "";
-            int eof = read(pp[0], b, 1) == 0;  /* the write end is closed */
-            shim_once += cr_shim_closes == 1 && eof;
-            app_closed += cr_app_closes;
-            if (cr_got >= 0) {
-                struct stat gs;
-                reused++;
-                app_kept += fstat(cr_got, &gs) == 0 && gs.st_ino == cr_app_ino && pread(cr_got, b, 3, 0) == 3 &&
-                            !memcmp(b, "abc", 3);
-                close(cr_got);
+            int pp[2], rp[2];
+            if (pipe2(pp, O_CLOEXEC) || pipe2(rp, O_CLOEXEC)) return 3;
+            pid_t k = fork();
+            if (k < 0) return 3;
+            if (!k) {
+                close(rp[0]);
+                before_close = cr_before, after_close = cr_after;
+                struct stat ss;
+                fstat(pp[1], &ss);
+                cr_shim_ino = ss.st_ino;
+                struct fid id;
+                fid_set(&id, pp[1], FID_INODE, 0);
+                cr_s = pp[1], cr_v = pp[1], cr_got = -1, cr_go = 0;
+                cr_entered = cr_shim_closes = cr_app_closes = 0;
+                cr_app = a;
+                pthread_t t1, t2, t3;
+                pthread_create(&t3, NULL, cr_app_thread, NULL);
+                pthread_create(&t1, NULL, cr_closer, NULL);
+                pthread_create(&t2, NULL, (i & 1) ? cr_forgetter : cr_closer, &id);
+                __atomic_store_n(&cr_go, 1, __ATOMIC_SEQ_CST);
+                pthread_join(t1, NULL), pthread_join(t2, NULL), pthread_join(t3, NULL);
+                before_close = NULL, after_close = NULL;
+                int o[4] = { 0, cr_app_closes, 0, 0 };
+                struct stat ws;  /* the write end, the shim's file: closed in this child */
+                o[0] = cr_shim_closes == 1 && (fstat(pp[1], &ws) != 0 || ws.st_ino != cr_shim_ino);
+                if (cr_got >= 0) {
+                    struct stat gs;
+                    char b[4] = "";
+                    o[2] = 1;
+                    o[3] = fstat(cr_got, &gs) == 0 && gs.st_ino == cr_app_ino && pread(cr_got, b, 3, 0) == 3 &&
+                           !memcmp(b, "abc", 3);
+                }
+                (void)!write(rp[1], o, sizeof(o));
+                _exit(0);
             }
-            close(pp[0]);
+            close(rp[1]);
+            int o[4] = { 0, 1, 0, 0 };
+            if (read(rp[0], o, sizeof(o)) != sizeof(o)) o[0] = 0, o[1] = 1;
+            waitpid(k, NULL, 0);
+            shim_once += o[0], app_closed += o[1], reused += o[2], app_kept += o[3];
+            close(rp[0]), close(pp[0]), close(pp[1]);
         }
         before_close = NULL, after_close = NULL;
         close(a);

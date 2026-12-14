@@ -1673,7 +1673,11 @@ and passes the call on to the caller's UCX copy. No engine code is involved.
   memory gate. When it would need a sender, it is not handed over: it is
   unkept (`opened after "quiesce" closed the gates`), `release` and every
   later `quiesce` refuse while it lives, and the armed `void` has no sender
-  to wait on (`postqrdma`, `armvoid ... rdma`). A fork child
+  to wait on (`postqrdma`, `armvoid ... rdma`). During rollback, the
+  tool sends `void TID rollback` because even a rank whose release failed
+  can have frozen app threads holding locks. An unarmed rank answers
+  `ok not released` without waiting for those locks. An armed rank still
+  checks the keeper and all threads before voiding. A fork child
   inherits none of this: it has none of the parent's references. Until a sender has closed
   its copy, a file the app closed meanwhile stays open there (a pipe's
   reader sees no end of file until then). The keeper checks each queued connection's peer (`SO_PEERCRED`)
