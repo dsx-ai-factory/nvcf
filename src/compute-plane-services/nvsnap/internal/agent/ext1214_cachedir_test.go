@@ -1,0 +1,57 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+package agent
+
+import (
+	"context"
+	"testing"
+	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/runtime"
+)
+
+// External review of 6cc251d25 (P2): a stale retry deleted a new claim.
+// Pod A's release is committed and its answer lost (500); before A reads
+// the record again, pod B on the same node claims the rank with a token
+// of its own. A's retry must leave B's claim: the release judges the
+// claim by A's token, not by the node (fixed by 44bdfbdbf).
+func TestCachedirStaleReleaseRetryLeavesANewClaimOfTheSameNode(t *testing.T) {
+	fastRecordWrites(t)
+	a, cs := fallbackAgent(t)
+	c := &criuAutoRestorer{a: a}
+	ctx := context.Background()
+	tokA := mustClaimRank(t, c, ctx, "k", 0, time.Now())
+	lost := false
+	cs.PrependReactor("*", "configmaps", recordWrites("k", func(cm *corev1.ConfigMap) (bool, runtime.Object, error) {
+		if lost || cm.Data["rank.0"] != "" {
+			return false, nil, nil
+		}
+		lost = true
+		// A's release is committed ...
+		if err := cs.Tracker().Update(configMapsGVR, cm.DeepCopy(), a.criuFailedNamespace()); err != nil {
+			t.Fatalf("commit: %v", err)
+		}
+		// ... B of the same node claims the rank before A reads again ...
+		b := cm.DeepCopy()
+		b.Data["rank.0"], b.Data["node.0"], b.Data["startedAt.0"], b.Data["claim.0"] = cachedirCapturing, a.config.NodeName, time.Now().UTC().Format(time.RFC3339), "b-claim"
+		if err := cs.Tracker().Update(configMapsGVR, b, a.criuFailedNamespace()); err != nil {
+			t.Fatalf("B's claim: %v", err)
+		}
+		// ... and A's answer is lost.
+		return true, nil, apierrors.NewServerTimeout(configMapsGVR.GroupResource(), "update", 2)
+	}))
+	out, err := c.endCachedirRank(ctx, "k", 0, tokA, 0, "", false)
+	if !lost {
+		t.Fatal("the release was never written")
+	}
+	d := getRecord(t, a, cachedirRecordName("k"))
+	if d["claim.0"] != "b-claim" || d["rank.0"] != cachedirCapturing || d["node.0"] != a.config.NodeName {
+		t.Fatalf("A's retry changed B's claim: %v (A's release: %v %v)", d, out, err)
+	}
+	if out == cachedirUnknown {
+		t.Errorf("A's release is not settled: %v", err)
+	}
+}
