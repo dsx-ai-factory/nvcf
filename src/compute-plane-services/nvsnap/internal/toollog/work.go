@@ -22,11 +22,18 @@ const WorkDir = ".work"
 // Work is a private directory (0700) in the tool log for one run of a
 // tool that writes files of its own there: CRIU's work directory (-W),
 // where it writes its log (-o), its stats and its lists. Every log or
-// work directory the agent names to a tool comes from here. Its files
-// count toward the directory's bounds (MaxTotalBytes, MaxFiles); while
-// its run is live (NewWork until Remove, in this process) the bounds pass
-// never prunes them. A work directory no live run owns (a crash left it)
-// is pruned oldest first with the rest, and Sweep removes it by age.
+// work directory the agent names to a tool comes from here.
+//
+// The budgets are split. While its run is live (NewWork until Remove, in
+// this process) a work directory is outside the kept logs' caps
+// (MaxTotalBytes, MaxFiles): it is neither counted nor pruned, so a
+// verbose run never prunes a log a reason already named. Live work is
+// bounded by its runs instead: one per restore or net-unlock in flight,
+// each holding what its tool wrote (CRIU's -v4 log: not capped here, its
+// size for production workloads unmeasured), all of it given back by
+// Remove when the run ends. A work directory no live run owns (a crash
+// left it) is in the kept budget, pruned oldest first with the rest, and
+// Sweep removes it by age.
 type Work struct{ dir string }
 
 // CodeUnwritable: the tool log could not take a work directory (not

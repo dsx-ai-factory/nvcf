@@ -8,7 +8,9 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
@@ -29,9 +31,9 @@ func treeSize(t *testing.T, dir string) (total int64, files int) {
 	return total, files
 }
 
-// Work directories count toward the directory's caps. Those a crash left
-// (no run of this process owns them) are pruned oldest first with the
-// rest; a running tool's files are counted and never pruned.
+// Work directories a crash left (no run of this process owns them) count
+// toward the kept logs' caps and are pruned oldest first with the rest; a
+// running tool's files are neither counted nor pruned.
 func TestWork_CountsTowardTheBounds(t *testing.T) {
 	root := t.TempDir()
 	t.Cleanup(Configure(root, "n0"))
@@ -60,8 +62,11 @@ func TestWork_CountsTowardTheBounds(t *testing.T) {
 	for range 50 {
 		WriteBytes(ctx, "step", chunk)
 	}
-	if total, files := treeSize(t, root); total > MaxTotalBytes || files > MaxFiles {
-		t.Errorf("the directory holds %d bytes in %d files, .work included: over %d bytes or %d files", total, files, MaxTotalBytes, MaxFiles)
+	if total, files := keptTree(t, root); total > MaxTotalBytes || files > MaxFiles {
+		t.Errorf("kept logs hold %d bytes in %d files, crashed work included: over %d bytes or %d files", total, files, MaxTotalBytes, MaxFiles)
+	}
+	if total, _ := treeSize(t, root); total > MaxTotalBytes+10<<20 {
+		t.Errorf("the directory holds %d bytes: over the caps plus the live run's 10 MiB", total)
 	}
 	if fi, err := os.Stat(live.File("restore.log")); err != nil || fi.Size() != 10<<20 {
 		t.Errorf("a running tool's log was pruned: %v %v", fi, err)
@@ -111,5 +116,181 @@ func TestProbe(t *testing.T) {
 	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
 	if err := Probe(dir); err == nil {
 		t.Error("a directory it cannot write passed")
+	}
+}
+
+// sparseLog makes name in w a file of size bytes without writing them: a
+// tool's log as big as a verbose restore's.
+func sparseLog(t *testing.T, w *Work, name string, size int64) {
+	t.Helper()
+	f, err := os.Create(w.File(name))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Truncate(size); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// missingLogs are the refs of refs whose file is gone.
+func missingLogs(refs []report.LogRef) []report.LogRef {
+	var out []report.LogRef
+	for _, r := range refs {
+		if _, err := os.Stat(Path(r)); err != nil {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+// A live run's bytes are not the kept logs' budget: a run that wrote past
+// the caps on its own prunes none of the logs a reason already named.
+func TestBounds_LiveWorkPastTheCapsPrunesNoKeptLog(t *testing.T) {
+	t.Run("bytes", func(t *testing.T) {
+		t.Cleanup(Configure(t.TempDir(), "n0"))
+		ctx := WithRecord(context.Background(), "ck1")
+		var refs []report.LogRef
+		for range 10 {
+			refs = append(refs, WriteBytes(ctx, "step", []byte("failed\n")))
+		}
+		w, err := NewWork(ctx, "restore")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer w.Remove()
+		sparseLog(t, w, "restore.log", 300<<20)
+		for range 2 {
+			refs = append(refs, WriteBytes(ctx, "step", []byte("failed\n")))
+		}
+		if gone := missingLogs(refs); len(gone) != 0 {
+			t.Errorf("%d of %d kept logs pruned on account of a live run's 300 MiB: %v", len(gone), len(refs), gone)
+		}
+	})
+	t.Run("files", func(t *testing.T) {
+		t.Cleanup(Configure(t.TempDir(), "n0"))
+		ctx := WithRecord(context.Background(), "ck1")
+		var refs []report.LogRef
+		for range 5 {
+			refs = append(refs, WriteBytes(ctx, "step", []byte("failed\n")))
+		}
+		w, err := NewWork(ctx, "restore")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer w.Remove()
+		for i := range MaxFiles + 10 {
+			if err := os.WriteFile(w.File("f"+strconv.Itoa(i)), nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for range 5 {
+			refs = append(refs, WriteBytes(ctx, "step", []byte("failed\n")))
+		}
+		if gone := missingLogs(refs); len(gone) != 0 {
+			t.Errorf("%d of %d kept logs pruned on account of a live run's %d files", len(gone), len(refs), MaxFiles+10)
+		}
+	})
+}
+
+// Eight restores at once with a 40 MiB log each (320 MiB live): the one
+// that fails keeps its log and gives its work directory back, and the
+// next failure on the node prunes neither that log nor an earlier one.
+func TestBounds_ConcurrentRestoresKeepTheFailedOnesLog(t *testing.T) {
+	t.Cleanup(Configure(t.TempDir(), "n0"))
+	ctx := WithRecord(context.Background(), "ck1")
+	earlier := WriteBytes(ctx, "earlier", []byte("failed\n"))
+	var works []*Work
+	for range 8 {
+		w, err := NewWork(ctx, "restore")
+		if err != nil {
+			t.Fatal(err)
+		}
+		sparseLog(t, w, "restore.log", 40<<20)
+		works = append(works, w)
+	}
+	defer func() {
+		for _, w := range works {
+			w.Remove()
+		}
+	}()
+	failed := WriteBytes(ctx, "restore", make([]byte, MaxBytes))
+	works[0].Remove()
+	next := WriteBytes(ctx, "restore", []byte("failed\n"))
+	if gone := missingLogs([]report.LogRef{earlier, failed, next}); len(gone) != 0 {
+		t.Errorf("pruned with 280 MiB of live restores: %v", gone)
+	}
+}
+
+// keptTree is the bytes and files under root that are not a live run's.
+func keptTree(t *testing.T, root string) (total int64, files int) {
+	t.Helper()
+	capMu.Lock()
+	defer capMu.Unlock()
+	work := filepath.Join(root, WorkDir)
+	_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+		if err != nil || !d.Type().IsRegular() {
+			return nil
+		}
+		if rel, rerr := filepath.Rel(work, p); rerr == nil && !strings.HasPrefix(rel, "..") {
+			if run, _, _ := strings.Cut(rel, "/"); liveWork[filepath.Join(work, run)] {
+				return nil
+			}
+		}
+		if fi, ierr := d.Info(); ierr == nil {
+			total += fi.Size()
+			files++
+		}
+		return nil
+	})
+	return total, files
+}
+
+// Runs that start, write past the caps and end, at once with failures
+// being kept: a live run's file is never pruned, and what is not live
+// stays within the caps.
+func TestBounds_ConcurrentWorkAndWrites(t *testing.T) {
+	root := t.TempDir()
+	t.Cleanup(Configure(root, "n0"))
+	ctx := WithRecord(context.Background(), "ck1")
+	var wg sync.WaitGroup
+	errs := make(chan string, 64)
+	for g := range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 20 {
+				w, err := NewWork(ctx, "restore")
+				if err != nil {
+					errs <- err.Error()
+					return
+				}
+				sparseLog(t, w, "restore.log", 40<<20)
+				WriteBytes(ctx, "restore", make([]byte, 1<<20))
+				if _, err := os.Stat(w.File("restore.log")); err != nil {
+					errs <- "goroutine " + strconv.Itoa(g) + ": a live run's log was pruned"
+				}
+				w.Remove()
+			}
+		}()
+	}
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 100 {
+				WriteBytes(ctx, "step", make([]byte, 2<<20))
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for e := range errs {
+		t.Error(e)
+	}
+	if total, files := keptTree(t, root); total > MaxTotalBytes || files > MaxFiles {
+		t.Errorf("kept logs hold %d bytes in %d files: over %d bytes or %d files", total, files, MaxTotalBytes, MaxFiles)
 	}
 }

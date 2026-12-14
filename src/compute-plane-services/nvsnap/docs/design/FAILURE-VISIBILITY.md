@@ -262,11 +262,20 @@ their source (an argv with `-D` names `-W` as the `Dir()` of a
 joined `--work-dir=<dir>` is refused) and, with a fake CRIU, that no served
 directory holds the log while CRIU runs. Each file holds the tool's stdout and stderr as written, up to
 8 MiB in all: past that, the first and last parts, with a line saying how
-much was left out (`toollog.MaxBytes`). The directory as a whole holds at
-most 256 MiB and 1024 files (`toollog.MaxTotalBytes`, `toollog.MaxFiles`),
-work directories included: a write past either removes the oldest files
-first. A running tool's files are counted and not removed, so while one
-runs the directory holds more by what it wrote past the caps. A checkpoint's logs
+much was left out (`toollog.MaxBytes`). The budgets are split:
+
+- Kept logs, and work directories a crashed run left, hold at most 256 MiB
+  and 1024 files (`toollog.MaxTotalBytes`, `toollog.MaxFiles`). A write past
+  either removes the oldest of them first.
+- A live run's work directory (`toollog.NewWork` until `Remove`) is outside
+  that budget: it is neither counted nor removed, so a verbose run never
+  prunes a log a reason already named (`TestBounds_*` in `work_bounds_test.go`).
+  Live work is bounded by its runs: one per restore or net-unlock in flight,
+  each holding what its tool wrote, all of it removed when the run ends.
+  CRIU's `-v4` restore log is not capped by the agent; its size for production
+  workloads is unmeasured.
+
+A checkpoint's logs
 are removed with the checkpoint. Other logs (a failed capture's, a pod's,
 unattributed ones) are removed 7 days after their last write
 (`toolLogRetain`).

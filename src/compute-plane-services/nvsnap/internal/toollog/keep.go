@@ -27,9 +27,11 @@ import (
 )
 
 const (
-	// MaxTotalBytes and MaxFiles bound the tool log directory as a whole:
-	// past either, its oldest files are removed, whatever record they
-	// belong to (unattributed and failed runs' files included).
+	// MaxTotalBytes and MaxFiles bound the tool log directory's kept
+	// files: past either, its oldest are removed, whatever record they
+	// belong to (unattributed and failed runs' files, and work directories
+	// a crash left, included). A live run's work directory (Work) is not
+	// in this budget: see Work for its bound.
 	MaxTotalBytes = 256 << 20
 	MaxFiles      = 1024
 	// FailedDir holds the files failed runs left (KeepFailed), one
@@ -428,10 +430,13 @@ func pruneRuns(dir string, keep int) {
 	}
 }
 
-// enforceBounds removes the oldest files under root until it holds at
-// most MaxFiles files and MaxTotalBytes bytes, never one of keep (just
-// written), then the directories that emptied. Work directories (NewWork)
-// are their tools' while they run: neither counted nor touched.
+// enforceBounds removes the oldest files under root until what is not a
+// live run's holds at most MaxFiles files and MaxTotalBytes bytes, never
+// one of keep (just written), then the directories that emptied. A live
+// run's work directory (NewWork until Remove) is its tool's: neither
+// counted nor touched, so a kept log is never pruned on account of a live
+// run's bytes. A work directory no live run owns (a crash left it) is
+// counted and pruned with the kept logs.
 func enforceBounds(root string, keep ...string) {
 	type file struct {
 		path string
@@ -442,15 +447,13 @@ func enforceBounds(root string, keep ...string) {
 	var dirs []string
 	var total int64
 	work := filepath.Join(root, WorkDir)
-	pinned := 0 // files of live work directories: counted, never pruned
 	_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return nil
 		}
 		if d.IsDir() {
-			// Work directories are counted, and a live run's is pinned;
-			// none is removed here, even empty (a tool may still create
-			// files in it): Remove and Sweep do that.
+			// No work directory is removed here, even empty (a tool may
+			// still create files in it): Remove and Sweep do that.
 			if p != root && p != work && filepath.Dir(p) != work && !strings.HasPrefix(p, work+"/") {
 				dirs = append(dirs, p)
 			}
@@ -460,21 +463,20 @@ func enforceBounds(root string, keep ...string) {
 		if ierr != nil {
 			return nil
 		}
-		total += fi.Size()
 		if rel, err := filepath.Rel(work, p); err == nil && !strings.HasPrefix(rel, "..") {
 			if run, _, _ := strings.Cut(rel, "/"); liveWork[filepath.Join(work, run)] {
-				pinned++
-				return nil
+				return nil // a live run's: not the kept logs' budget
 			}
 		}
+		total += fi.Size()
 		files = append(files, file{p, fi.Size(), fi.ModTime()})
 		return nil
 	})
-	if len(files)+pinned <= MaxFiles && total <= MaxTotalBytes {
+	if len(files) <= MaxFiles && total <= MaxTotalBytes {
 		return
 	}
 	sort.SliceStable(files, func(i, j int) bool { return files[i].at.Before(files[j].at) })
-	n := len(files) + pinned
+	n := len(files)
 	for _, f := range files {
 		if n <= MaxFiles && total <= MaxTotalBytes {
 			break

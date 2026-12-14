@@ -156,7 +156,8 @@ kubectl -n nvsnap-system exec "$agent" -c agent -- cat /var/lib/nvsnap/tool-logs
 ```
 
 A checkpoint's tool logs go with it; others are kept 7 days. Each file is at most 8 MiB, and the directory at most
-256 MiB and 1024 files: past either, the oldest files are removed first. Logs an older agent kept under
+256 MiB and 1024 files of kept logs: past either, the oldest are removed first. A running restore's or net-unlock's
+work directory is outside that budget (it is removed when the run ends), so it never prunes a kept log. Logs an older agent kept under
 `.failed-logs` or `.diagnostics` in a checkpoint directory (the current one or an earlier one) are moved here at
 startup (`.diagnostics` under `.failed-logs/legacy-diagnostics`), and that directory removed. A restored pod's stacks
 are a `restored-stacks` log of its record (the agent's log line names it); a capture's kernel GPU fault lines are
