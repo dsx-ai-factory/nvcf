@@ -119,3 +119,22 @@ func TestRecordRegistrations_FailsWhenTheNamespacesPodsCannotBeListed(t *testing
 		t.Error("a capture recorded no pod addresses of its namespace and succeeded")
 	}
 }
+
+// A captured pod's IPv6 address refuses in every form a registration
+// writes it: bracketed with a port, bracketed alone, and bare. The
+// endpoint parser hands moveHost the address without its brackets.
+func TestMoveRegistration_RefusesACapturedPodsIPv6AddressInEveryForm(t *testing.T) {
+	for _, ep := range []string{"tcp://[fd00::5]:5555", "[fd00::5]", "fd00::5"} {
+		spec := workerSpec("10.0.0.5")
+		spec["data"].(map[string]any)["event_channels"].(map[string]any)["kv"].(map[string]any)["transport"].(map[string]any)["config"].(map[string]any)["xpub_endpoints"] = []any{ep}
+		raw, err := json.Marshal(spec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		from := podIdentity{IPs: []string{"10.0.0.5"}, Hostname: "w", Namespace: "a", CapturedIPs: []string{"10.0.0.5", "fd00::5"}}
+		to := podIdentity{IPs: []string{"10.0.1.5"}, Hostname: "w", Namespace: "b"}
+		if _, err := moveRegistration(raw, from, to); err == nil || !strings.Contains(err.Error(), "REGISTRATION_CAPTURED_POD_ADDRESS") {
+			t.Errorf("%s: %v; want REGISTRATION_CAPTURED_POD_ADDRESS", ep, err)
+		}
+	}
+}
