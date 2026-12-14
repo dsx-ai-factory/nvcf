@@ -278,8 +278,9 @@ func TestClaimNSColdRank(t *testing.T) {
 	c := &criuAutoRestorer{a: a}
 	ctx := context.Background()
 	now := time.Now()
-	if ok, err := c.claimNSColdRank(ctx, "k", 0, now); err != nil || !ok {
-		t.Fatal(ok, err)
+	first, err := c.claimNSColdRank(ctx, "k", 0, now)
+	if err != nil || first == "" {
+		t.Fatal(first, err)
 	}
 	d := getRecord(t, a, nsColdRecordName("k"))
 	if d["rank.0"] != "capturing" || d["node.0"] != a.config.NodeName || d["startedAt.0"] == "" {
@@ -288,21 +289,22 @@ func TestClaimNSColdRank(t *testing.T) {
 	oa := bundleAgent(t)
 	oa.kubeClient, oa.config.NodeName, oa.config.RootfsCapture, oa.log = a.kubeClient, "n-other", a.config.RootfsCapture, a.log
 	other := &criuAutoRestorer{a: oa}
-	if ok, _ := other.claimNSColdRank(ctx, "k", 0, now); ok {
+	if token, _ := other.claimNSColdRank(ctx, "k", 0, now); token != "" {
 		t.Fatal("another node took a fresh claim")
 	}
-	if ok, _ := other.claimNSColdRank(ctx, "k", 0, now.Add(cachedirCaptureStale+time.Minute)); !ok {
+	second, err := other.claimNSColdRank(ctx, "k", 0, now.Add(cachedirCaptureStale+time.Minute))
+	if err != nil || second == "" {
 		t.Fatal("a stale claim was not taken")
 	}
 	// The first node's end is not its own any more.
-	if ours, err := c.endNSColdRank(ctx, "k", 0, cachedirComplete, strings.Repeat("a", 32), 1, nil); err != nil || ours {
+	if ours, err := c.endNSColdRank(ctx, "k", 0, first, cachedirComplete, strings.Repeat("a", 32), 1, nil); err != nil || ours {
 		t.Fatalf("an end of a taken-over rank: %v %v", ours, err)
 	}
-	if ok, _ := other.endNSColdRank(ctx, "k", 0, nsColdOversize, "", 99, nil); !ok {
+	if ok, _ := other.endNSColdRank(ctx, "k", 0, second, nsColdOversize, "", 99, nil); !ok {
 		t.Fatal("the new owner's end")
 	}
 	for _, at := range []time.Time{now, now.Add(cachedirCaptureStale + time.Minute), now.Add(6 * 24 * time.Hour)} {
-		if ok, _ := c.claimNSColdRank(ctx, "k", 0, at); ok {
+		if token, _ := c.claimNSColdRank(ctx, "k", 0, at); token != "" {
 			t.Fatalf("an oversize rank was claimed at %v", at)
 		}
 	}
@@ -754,8 +756,8 @@ func TestNSColdFetchOnlyOwnRank(t *testing.T) {
 // writer loses its claim even when no node name changes.
 func TestNSColdCaptureLosesToSameNodeTakeover(t *testing.T) {
 	ctx := context.Background()
-	for _, change := range []bool{false, true} {
-		t.Run(map[bool]string{false: "complete", true: "release"}[change], func(t *testing.T) {
+	for _, end := range []string{"complete", "release"} {
+		t.Run(end, func(t *testing.T) {
 			a, _ := fallbackAgent(t)
 			pods := fastCapture(t, 1<<20)
 			pod, vol := stampedPod(t, pods, "uid-old", webhook.FallbackNSCold, map[string]string{"cache/torchinductor/a.py": "code"})
@@ -768,10 +770,10 @@ func TestNSColdCaptureLosesToSameNodeTakeover(t *testing.T) {
 			t.Cleanup(func() { cachedirBeforeCopy = old })
 			later := time.Now().Add(cachedirCaptureStale + time.Minute).UTC().Truncate(time.Second)
 			cachedirBeforeCopy = func(_ string) {
-				if ok, err := c.claimNSColdRank(ctx, key, ordinal, later); err != nil || !ok {
-					t.Fatalf("takeover: %v %v", ok, err)
+				if token, err := c.claimNSColdRank(ctx, key, ordinal, later); err != nil || token == "" {
+					t.Fatalf("takeover: %v %v", token, err)
 				}
-				if change {
+				if end == "release" {
 					writeFiles(t, vol, map[string]string{"cache/torchinductor/b.py": "changed"})
 				}
 			}
@@ -780,7 +782,7 @@ func TestNSColdCaptureLosesToSameNodeTakeover(t *testing.T) {
 			if getErr != nil || r.state != cachedirCapturing || !r.started.Equal(later) || r.gen != "" {
 				t.Fatalf("stale writer changed the new claim: %+v (%v), capture returned %v, %v", r, getErr, again, err)
 			}
-			if !change && err == nil {
+			if end == "complete" && err == nil {
 				t.Error("stale writer reported a completed capture")
 			}
 		})

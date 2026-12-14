@@ -58,7 +58,7 @@ import (
 
 const (
 	// nsColdRecordPrefix names a configuration's cold namespace record:
-	// per rank, its state (rank.<n>), capturing node, start, and once
+	// per rank, its state (rank.<n>), capturing node, claim, start, and once
 	// complete its generation, bytes and source.
 	nsColdRecordPrefix = "nvsnap-nscold-"
 	// nsColdOversize is a rank whose capture would pass nsColdMaxBytes:
@@ -152,7 +152,7 @@ func rankOf(d map[string]string, n string) nsColdRankInfo {
 
 // clearRank removes rank n from d.
 func clearRank(d map[string]string, n string) {
-	for _, f := range []string{"rank.", "node.", "startedAt.", "gen.", "bytes.", "source."} {
+	for _, f := range []string{"rank.", "node.", "claim.", "startedAt.", "gen.", "bytes.", "source."} {
 		delete(d, f+n)
 	}
 }
@@ -191,13 +191,16 @@ func (a *Agent) cachedirSeedFor(ctx context.Context, ns, uri string, ordinal int
 
 // claimNSColdRank makes this node the capturer of rank ordinal of key: it
 // creates the record, or takes a rank nobody holds or whose capture went
-// stale, by compare-and-swap. False when another node holds it, or it is
-// complete or oversize.
-func (c *criuAutoRestorer) claimNSColdRank(ctx context.Context, key string, ordinal int, now time.Time) (bool, error) {
+// stale, by compare-and-swap. It returns the claim token, or the
+// empty string when another writer holds it or it is complete or oversize.
+func (c *criuAutoRestorer) claimNSColdRank(ctx context.Context, key string, ordinal int, now time.Time) (string, error) {
 	cms := c.a.kubeClient.CoreV1().ConfigMaps(c.a.criuFailedNamespace())
 	n := strconv.Itoa(ordinal)
+	// A later capture on this node can take over a stalled writer.
+	token := rand.Text()
 	claim := func(d map[string]string) {
 		clearRank(d, n)
+		d["claim."+n] = token
 		d["rank."+n], d["node."+n], d["startedAt."+n] = cachedirCapturing, c.a.config.NodeName, now.UTC().Format(time.RFC3339)
 	}
 	d := map[string]string{}
@@ -207,41 +210,41 @@ func (c *criuAutoRestorer) claimNSColdRank(ctx context.Context, key string, ordi
 		Data:       d,
 	}, metav1.CreateOptions{})
 	if err == nil {
-		return true, nil
+		return token, nil
 	}
 	if !apierrors.IsAlreadyExists(err) {
-		return false, err
+		return "", err
 	}
 	rec, err := cms.Get(ctx, nsColdRecordName(key), metav1.GetOptions{})
 	if err != nil {
-		return false, err
+		return "", err
 	}
 	if rec.Data == nil {
 		rec.Data = map[string]string{}
 	}
 	switch r := rankOf(rec.Data, n); r.state {
 	case cachedirComplete, nsColdOversize:
-		return false, nil
+		return "", nil
 	case cachedirCapturing:
 		if !r.started.IsZero() && now.Sub(r.started) < cachedirCaptureStale {
-			return false, nil
+			return "", nil
 		}
 	}
 	claim(rec.Data)
 	if _, err := cms.Update(ctx, rec, metav1.UpdateOptions{}); err != nil {
 		if apierrors.IsConflict(err) {
-			return false, nil
+			return "", nil
 		}
-		return false, err
+		return "", err
 	}
-	return true, nil
+	return token, nil
 }
 
-// endNSColdRank ends this node's capture of rank ordinal: complete with
+// endNSColdRank ends this claim on rank ordinal: complete with
 // its generation, bytes and source; oversize; or, with end "", released
 // for another pod to capture. A rank taken over is left alone, and so
 // reported (false).
-func (c *criuAutoRestorer) endNSColdRank(ctx context.Context, key string, ordinal int, end, gen string, bytes int64, src *webhook.NSColdSource) (bool, error) {
+func (c *criuAutoRestorer) endNSColdRank(ctx context.Context, key string, ordinal int, token, end, gen string, bytes int64, src *webhook.NSColdSource) (bool, error) {
 	cms := c.a.kubeClient.CoreV1().ConfigMaps(c.a.criuFailedNamespace())
 	n := strconv.Itoa(ordinal)
 	ours := false
@@ -251,7 +254,7 @@ func (c *criuAutoRestorer) endNSColdRank(ctx context.Context, key string, ordina
 		if err != nil {
 			return err
 		}
-		if rec.Data["rank."+n] != cachedirCapturing || rec.Data["node."+n] != c.a.config.NodeName {
+		if rec.Data["rank."+n] != cachedirCapturing || rec.Data["node."+n] != c.a.config.NodeName || token == "" || rec.Data["claim."+n] != token {
 			return nil // taken over
 		}
 		ours = true
@@ -259,6 +262,7 @@ func (c *criuAutoRestorer) endNSColdRank(ctx context.Context, key string, ordina
 		case "":
 			clearRank(rec.Data, n)
 		default:
+			delete(rec.Data, "claim."+n)
 			rec.Data["rank."+n], rec.Data["bytes."+n] = end, strconv.FormatInt(bytes, 10)
 			if gen != "" {
 				rec.Data["gen."+n] = gen
@@ -749,20 +753,20 @@ func (c *criuAutoRestorer) captureNSColdRank(ctx context.Context, pod *corev1.Po
 	}
 	s := fsaccess.Principal{UID: engine.UID, Groups: append([]int{engine.GID}, engine.Groups...), Privileged: engine.Privileged}
 	entries, size, skipped := before.plan(s)
-	ok, err := c.claimNSColdRank(ctx, key, ordinal, time.Now())
-	if err != nil || !ok {
+	token, err := c.claimNSColdRank(ctx, key, ordinal, time.Now())
+	if err != nil || token == "" {
 		return false, err
 	}
 	bg := context.WithoutCancel(ctx)
 	release := func() {
-		if _, err := c.endNSColdRank(bg, key, ordinal, "", "", 0, nil); err != nil {
+		if _, err := c.endNSColdRank(bg, key, ordinal, token, "", "", 0, nil); err != nil {
 			log.WithError(err).Warn("CRIU fallback: cannot release the rank")
 		}
 	}
 	if size > nsColdMaxBytes {
 		log.WithFields(logrus.Fields{"bytes": size, "max": nsColdMaxBytes}).Warn("CRIU fallback: the cold namespace cachedir is larger than a capture may be; not capturing the rank")
 		metrics.CountNSColdCaptureSkip("oversize")
-		_, err := c.endNSColdRank(bg, key, ordinal, nsColdOversize, "", size, nil)
+		_, err := c.endNSColdRank(bg, key, ordinal, token, nsColdOversize, "", size, nil)
 		return false, errors.Join(errNSColdOversize, err)
 	}
 	defer lockNSColdRank(key, ordinal)()
@@ -794,7 +798,7 @@ func (c *criuAutoRestorer) captureNSColdRank(ctx context.Context, pod *corev1.Po
 		}
 		cancel()
 	}
-	if ours, err := c.endNSColdRank(bg, key, ordinal, cachedirComplete, nsColdGenOf(id), man.Bytes, &man.Source); err != nil || !ours {
+	if ours, err := c.endNSColdRank(bg, key, ordinal, token, cachedirComplete, nsColdGenOf(id), man.Bytes, &man.Source); err != nil || !ours {
 		// Taken over: the capture is named by no record and is swept.
 		return false, errors.Join(err, errors.New("the rank was taken over before the capture was recorded"))
 	}
