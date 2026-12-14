@@ -97,8 +97,9 @@ var jsonStatusWriters = map[string]bool{"writeFailure": true, "writeResult": tru
 var successStatus = map[string]bool{"StatusOK": true, "StatusNoContent": true, "StatusAccepted": true,
 	"StatusCreated": true, "StatusPartialContent": true, "StatusNotModified": true, "StatusSwitchingProtocols": true}
 
-// captureUses are what a toollog.Capture may be used for.
-var captureUses = map[string]bool{"Out": true, "Err": true, "Stdout": true, "Cut": true, "Len": true}
+// captureUses are what a toollog.Capture may be used for: Dropped, like
+// Len and Cut, says how much was kept, not what.
+var captureUses = map[string]bool{"Out": true, "Err": true, "Stdout": true, "Cut": true, "Len": true, "Dropped": true}
 
 // captureSinks are the functions a Capture may be handed to: the tool log
 // and the catalogue.
