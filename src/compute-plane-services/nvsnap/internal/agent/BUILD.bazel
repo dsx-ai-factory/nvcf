@@ -434,6 +434,7 @@ go_test(
         "rootfsonly_integration_test.go",
         "session_owner_test.go",
         "shared_companions_guard_test.go",
+        "source_namespace_forms_test.go",
         "suspend_outcome_test.go",
         "tail_of_file_test.go",
         "tar_extract_test.go",

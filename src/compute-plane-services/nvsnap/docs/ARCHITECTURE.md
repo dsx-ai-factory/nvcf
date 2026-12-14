@@ -475,9 +475,15 @@ is a group record: a ConfigMap naming every member's checkpoint
    - `service`, another service's address (the Mooncake master's KV
      events endpoint, a ZMQ broker's endpoints): a host that is the pod's
      or a group member's own address or name (its FQDN included) moves as
-     an `addr`'s; any other service of the captured pod's namespace
-     (`<service>.<namespace>.svc[.<domain>]`) is named in the restored
-     pod's namespace; anything else is copied.
+     an `addr`'s; any other name of the captured pod's namespace is
+     named in the restored pod's namespace; anything else (a bare
+     `<service>`, which the pod's resolver looks up in its own
+     namespace, or another namespace's name) is copied. A name of a
+     namespace is every form a pod's resolver expands to it through its
+     search path: `<name>.<namespace>`, `<name>.<namespace>.svc` and
+     `<name>.<namespace>.svc.<domain>`, `<name>` one or more labels (a
+     headless service's pod, `<host>.<subdomain>.<namespace>`, too),
+     as a whole host (`sourceServiceAt`).
    - `placement`, a runtime_config's `topology_domains` and its
      `dynamo.topology/<domain>=<value>` taints: Dynamo builds them from
      the pod's own labels, which the operator's topology label
@@ -505,8 +511,8 @@ is a group record: a ConfigMap naming every member's checkpoint
    never hides a member's name from its move.
    - `data`, everything else (names, numbers, checksums, flags, a card's
      `user_data` as a whole): copied unchanged. In a restore into another
-     namespace, a `data` value naming a service of the captured pod's
-     namespace (`.<namespace>.svc`, alone or in a URL) refuses with
+     namespace, a `data` value naming a name of the captured pod's
+     namespace (any of the forms above, alone or in a URL) refuses with
      `REGISTRATION_SOURCE_NAMESPACE_SERVICE`: copied, it would point the
      target namespace's workers at the source's service.
    A `null` may stand at any listed object or map position, as Kubernetes

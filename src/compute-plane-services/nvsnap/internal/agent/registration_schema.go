@@ -622,8 +622,9 @@ func checkDynns(s, at string, from, to podIdentity) error {
 // checkSourceService refuses s, a leaf no kind rewrote (data, or a value
 // of leafOwnName that is not the pod's name), when the restore moves the
 // pod to another namespace and s names a service in the captured pod's
-// namespace (<name>.<namespace>.svc, alone or in a URL): copied, the
-// restored record would point at the source namespace's service.
+// namespace in any form a pod's resolver expands (sourceServiceAt, alone
+// or in a URL): copied, the restored record would point at the source
+// namespace's service.
 func checkSourceService(s, at string, from, to podIdentity) error {
 	if strings.EqualFold(from.Namespace, to.Namespace) || from.Namespace == "" {
 		return nil
@@ -634,23 +635,41 @@ func checkSourceService(s, at string, from, to podIdentity) error {
 	return nil
 }
 
-// sourceServiceAt returns the index in s of ".<ns>.svc" that ends a DNS
-// label (followed by the end, ".", ":", "/" or "]") and follows one, ok
-// false when s has none. Without case.
+// sourceServiceAt returns the index in s of ".<ns>" where s names a name
+// of namespace ns, ok false when s has none. A pod's resolver expands a
+// name through its search path (<its namespace>.svc.<domain>,
+// svc.<domain>, <domain>), so every one of these names a service (or a
+// pod of a headless service) in namespace ns: <name>.<ns>,
+// <name>.<ns>.svc and <name>.<ns>.svc.<domain>, <name> being one or more
+// DNS labels. Found as a whole host: ".<ns>" follows a label, and is the
+// host's end (the end of s, or ":", "/", "]", a final ".") or is followed
+// by ".svc" that is. A bare <name> is relative to the pod's own namespace
+// and names none. Without case.
 func sourceServiceAt(s, ns string) (int, bool) {
-	l, needle := strings.ToLower(s), "."+strings.ToLower(ns)+".svc"
+	if ns == "" {
+		return 0, false
+	}
+	l, needle := strings.ToLower(s), "."+strings.ToLower(ns)
 	for off := 0; ; {
 		i := strings.Index(l[off:], needle)
 		if i < 0 {
 			return 0, false
 		}
 		i += off
-		end := i + len(needle)
-		if i > 0 && (end == len(l) || strings.ContainsRune(".:/]", rune(l[end]))) && isLabelByte(l[i-1]) {
+		rest := l[i+len(needle):]
+		if i > 0 && isLabelByte(l[i-1]) && (hostEnds(rest) || strings.HasPrefix(rest, ".svc") && (hostEnds(rest[len(".svc"):]) || rest[len(".svc")] == '.')) {
 			return i, true
 		}
 		off = i + 1
 	}
+}
+
+// hostEnds reports whether rest, what follows a DNS label, ends the host:
+// nothing, a port or a path (":", "/") or a bracket's close, after a
+// fully qualified name's final dot or not.
+func hostEnds(rest string) bool {
+	t := strings.TrimPrefix(rest, ".")
+	return t == "" || strings.ContainsRune(":/]", rune(t[0]))
 }
 
 func isLabelByte(b byte) bool {
