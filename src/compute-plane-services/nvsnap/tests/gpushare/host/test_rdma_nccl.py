@@ -340,10 +340,15 @@ int main(int argc, char **argv)
     }
     if (!strcmp(c, "eintr")) {  /* the fences' procfs reads under EINTR_SO */
         int o, m;
+        if (getenv("EINTR_OPEN")) {  /* an RDMA file: the task walk compares it with the process table's */
+            char p[512];
+            snprintf(p, sizeof(p), "%s/uverbs0", getenv("IBDIR"));
+            if (open(p, O_RDWR) < 0) return 4;
+        }
         char rep[GPUSHARE_REPLY_MAX] = "";
         int scanned = rdma_files(&o, &m, NULL, 1) == 0;
         int left = rdma_fence_frozen(rep, sizeof(rep));
-        printf("scanned=%d frozen_left=%d frozen_unread=%d\n", scanned, left,
+        printf("scanned=%d pause_open=%d frozen_left=%d frozen_unread=%d\n", scanned, scanned ? o : -1, left,
                strstr(rep, "cannot read this process's open files") != NULL);
         return 0;
     }
@@ -414,6 +419,12 @@ ssize_t readlinkat(int d, const char *p, char *b, size_t n)
 {
     const char *on = getenv("EINTR_ON");
     if (on && !strcmp(on, "readlinkat")) return eintr();
+    if (on && !strcmp(on, "procfd")) {  /* only names read in the process's table, by a directory fd */
+        char q[64], l[256];
+        snprintf(q, sizeof(q), "/proc/self/fd/%d", d);
+        long k = syscall(SYS_readlinkat, AT_FDCWD, q, l, sizeof(l) - 1);
+        if (k > 3 && !memcmp(l + k - 3, "/fd", 3) && !memmem(l, (size_t)k, "/task/", 6)) return eintr();
+    }
     return syscall(SYS_readlinkat, d, p, b, n);
 }
 ssize_t read(int fd, void *b, size_t n)
@@ -570,6 +581,12 @@ class RdmaNCCL(unittest.TestCase):
         out = self.probe("eintr", LD_PRELOAD=os.path.join(self.tmp, "eintr.so"), EINTR_ON="readlinkat")
         self.assertEqual((out["scanned"], out["frozen_left"], out["frozen_unread"]), ("0", "1", "1"), out)
         out = self.probe("eintr", LD_PRELOAD=os.path.join(self.tmp, "eintr.so"), EINTR_ON="maps")
+        self.assertEqual((out["frozen_left"], out["frozen_unread"]), ("1", "1"), out)
+        # The task walk's second read: the process table's entry at the
+        # same number. Unread, the thread's file is counted (not skipped).
+        out = self.probe("eintr", LD_PRELOAD=os.path.join(self.tmp, "eintr.so"), EINTR_ON="procfd", EINTR_OPEN="1")
+        self.assertEqual(out["scanned"], "1", out)
+        self.assertGreaterEqual(int(out["pause_open"]), 1, out)
         self.assertEqual((out["frozen_left"], out["frozen_unread"]), ("1", "1"), out)
 
     def test_fence_a_residual_mapping_of_nccls_device_refuses(self):
