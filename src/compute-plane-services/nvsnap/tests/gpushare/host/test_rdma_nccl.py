@@ -173,7 +173,36 @@ int nvsnap_ibv_fds(int *fds, int max)
 #   noshim      no libnvsnap_ibv; a file open as in "owned"
 # then prints the pause's count (pause_open, pause_mapped).
 PROBE = r"""
+#define _GNU_SOURCE
+#include <stdlib.h>
+#include <stdio.h>
+#include <sys/wait.h>
+static int fail_line, fail_ref;
+static ssize_t probe_line(char **s, size_t *n, FILE *fp);
+static void *probe_alloc(void *p, size_t n);
+#define getline probe_line
+#define realloc probe_alloc
 #include "gpushare.c"
+#undef getline
+#undef realloc
+
+static ssize_t probe_line(char **s, size_t *n, FILE *fp)
+{
+    if (fail_line && !--fail_line) { errno = ENOMEM; return -1; }  /* no stream error */
+    return getline(s, n, fp);
+}
+static void *probe_alloc(void *p, size_t n)
+{
+    if (fail_ref && n == 16 * sizeof(struct rref) && p == rrefs) { errno = ENOMEM; return NULL; }
+    return realloc(p, n);
+}
+static int ipc_count;
+static CUresult fake_ipc(CUdeviceptr *out, CUipcMemHandle hd, unsigned flags)
+{
+    (void)out; (void)hd; (void)flags;
+    ipc_count = mgate.inflight;
+    return CUDA_ERROR_INVALID_HANDLE;
+}
 #include <linux/filter.h>
 #include <linux/seccomp.h>
 #include <sys/timerfd.h>
@@ -261,8 +290,50 @@ int main(int argc, char **argv)
 {
     const char *c = argc > 2 ? argv[1] : "";
     if (getenv("DENY_KCMP") && !strcmp(getenv("DENY_KCMP"), "start") && deny_kcmp()) return 3;
-    if (strcmp(c, "noshim") && !dlopen(argv[2], RTLD_NOW | RTLD_LOCAL)) { puts(dlerror()); return 3; }
+    if (strcmp(c, "noshim") && strcmp(c, "oom") && !dlopen(argv[2], RTLD_NOW | RTLD_LOCAL)) { puts(dlerror()); return 3; }
     if (getenv("DENY_KCMP") && !strcmp(getenv("DENY_KCMP"), "late") && deny_kcmp()) return 3;
+    if (!strcmp(c, "partial")) {
+        char rep[512] = "";
+        fail_line = 2;
+        int r = read_fabmap(getenv("MAP"), rep, sizeof(rep));
+        printf("failed=%d retained=%d\n", r < 0, n_fmap);
+        return 0;
+    }
+    if (!strcmp(c, "ipc")) {
+        CUipcMemHandle hd = {0};
+        CUdeviceptr va;
+        r_ipc_open = fake_ipc;
+        w_ipc_open(&va, hd, 0);
+        printf("in_driver=%d left=%d\n", ipc_count, mgate.inflight);
+        return 0;
+    }
+    if (!strcmp(c, "child")) {
+        ucx_dev_live = 1;
+        ucx_dev_record(&mu, NULL);
+        pthread_mutex_lock(&ucx_dev_mu);
+        pid_t pid = fork();
+        if (pid == 0) {
+            shim_image();
+            _exit(!!(pthread_mutex_trylock(&ucx_dev_mu) || n_ucx_dev_tab || ucx_dev_live || ucx_dev_made));
+        }
+        pthread_mutex_unlock(&ucx_dev_mu);
+        int status;
+        if (pid < 0 || waitpid(pid, &status, 0) != pid) return 4;
+        printf("clean=%d parent=%d\n", status == 0, ucx_dev_live);
+        return 0;
+    }
+    if (!strcmp(c, "oom")) {
+        int fd = open("/dev/null", O_RDONLY);
+        if (fd < 0) return 5;
+        fail_ref = 1;
+        nvsnap_gpushare_rdma_fd(fd, 1);
+        nvsnap_gpushare_rdma_fd(fd, 0);
+        slock(&klmu);
+        printf("kept=%d marked=%d live=%d\n", n_krefs, untracked, fcntl(fd, F_GETFD) >= 0);
+        pthread_mutex_unlock(&klmu);
+        close(fd);
+        return 0;
+    }
     if (!strcmp(c, "fence")) {
         char rep[GPUSHARE_REPLY_MAX];
         int fo, fm;
@@ -307,6 +378,7 @@ int main(int argc, char **argv)
         } else {
             hold_launches();
         }
+        if (getenv("DEVX")) devx_creating = 1;
         pthread_t locker;
         if (getenv("BUSY")) {
             pthread_mutex_lock(&mu);  /* another thread's: the release cannot take it */
@@ -668,6 +740,26 @@ class RdmaNCCL(unittest.TestCase):
         self.assertEqual(out["quiesce_ok"], "1", out)
         self.assertEqual(out["opens_at_hold"], "1", "a hold after a quiesce left NCCL's verbs calls held")
         self.assertEqual(out["opens_at_open"], "1", "opening the gates after a quiesce left NCCL's verbs calls held")
+
+    def test_release_refused_by_devx_after_the_fence_never_runs_again(self):
+        out = self.probe("refused", DEVX="1")
+        self.assertEqual((out["quiesce_ok"], out["release_ok"], out["doom_calls"], out["refused"]),
+                         ("1", "0", "1", "7"), out)
+
+    def test_a_short_exchange_discards_even_the_first_row(self):
+        with tempfile.NamedTemporaryFile(mode="w") as f:
+            f.write(("0" * 128 + " " + "1" * 128 + "\n") * 2)
+            f.flush()
+            self.assertEqual(self.probe("partial", MAP=f.name), {"failed": "1", "retained": "0"})
+
+    def test_a_fork_clears_the_ucx_list_lock_and_records(self):
+        self.assertEqual(self.probe("child"), {"clean": "1", "parent": "1"})
+
+    def test_a_failed_record_drops_the_keepers_copy(self):
+        self.assertEqual(self.probe("oom"), {"kept": "0", "marked": "1", "live": "1"})
+
+    def test_a_failed_ipc_open_runs_inside_the_memory_gate(self):
+        self.assertEqual(self.probe("ipc"), {"in_driver": "1", "left": "0"})
 
     def test_release_refused_after_the_fence_never_runs_again(self):
         out = self.probe("refused", REFUSE="1")
