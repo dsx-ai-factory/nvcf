@@ -3991,9 +3991,8 @@ func recordRestoredPods(d map[string]string, id, pods string) bool {
 const (
 	groupRestoredPodsByKey      = "restoredPodsBy"
 	groupRestoredPodsPrevPrefix = "restoredPodsPrev."
-	// provisionalPrevTTL drops the replaced value of a provisional write
-	// whose restore neither committed nor was undone (its agent stopped):
-	// far past any restore's publication.
+	// Far past the publication window, undo a write whose agent
+	// stopped before committing or undoing it.
 	provisionalPrevTTL = 6 * time.Hour
 )
 
@@ -4031,8 +4030,13 @@ func provisionalRestoredPods(d map[string]string, id, pods, w string, now time.T
 	}
 	for k := range d {
 		if strings.HasPrefix(k, groupRestoredPodsPrevPrefix) {
-			if p, ok := readProvisionalPrev(d, strings.TrimPrefix(k, groupRestoredPodsPrevPrefix)); !ok || now.Sub(p.At) > provisionalPrevTTL {
+			token := strings.TrimPrefix(k, groupRestoredPodsPrevPrefix)
+			if p, ok := readProvisionalPrev(d, token); !ok {
 				delete(d, k)
+			} else if now.Sub(p.At) > provisionalPrevTTL {
+				// Both the current value and a later writer's saved
+				// predecessor can still name this abandoned pod.
+				undoProvisionalRestoredPods(d, token)
 			}
 		}
 	}
