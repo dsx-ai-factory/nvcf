@@ -1166,9 +1166,12 @@ rollback.
   eventfd already sees the event as stale. Such a call answers as
   libcuda's own call on fd -1 would: `poll`/`ppoll` wait out the rest of
   the timeout and return 0 (forever with no timeout; -1 `EINTR` on a
-  signal), and an `ioctl` returns -1 `EBADF`. A `dup3` that fails (only
-  if the app closed the shim's number) fails the `release`, which the tool
-  then rolls back. The tool sends `release` before it freezes the app's
+  signal), and an `ioctl` returns -1 `EBADF`. A failed `dup3` fails the
+  `release` and the tool rolls back. For example, the application can
+  lower its soft file limit below the number a waiter is using. The slot
+  stays stale. If the waiter is still using it at the next release, the
+  shim retries the replacement. The last user closes the number before
+  the slot becomes available again. The tool sends `release` before it freezes the app's
   threads (`nvsnap-gpu-suspend`: release, lock, the memory guard, then the
   freeze). A libcuda thread can therefore be inside the kernel's poll on
   the device file at `release`. `dup3` replaces the number, not the file
