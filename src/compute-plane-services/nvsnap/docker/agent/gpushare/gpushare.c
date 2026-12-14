@@ -3142,6 +3142,14 @@ static void keeper_settle(void)
         usleep(1000);
 }
 
+static int keeper_lookup_health(char *why, size_t n)
+{
+    int nw = __atomic_load_n(&kwhosers, __ATOMIC_SEQ_CST);
+    if (!nw) return 0;
+    snprintf(why, n, "%d import lookups still hold a copy of an import's fd", nw);
+    return -2;
+}
+
 /* Before anything is released (control thread): 0 if the keeper's state
  * lets the app's copies of its exports be told: KS_NONE, or KS_UP with
  * the keeper the thread it was (tid and start time) and a "ping" answered
@@ -3168,18 +3176,17 @@ static int keeper_health(char *why, size_t n)
         return -2;
     }
     /* The same for a lookup thread's copy of an import's fd (kwhose_main). */
-    int nw = __atomic_load_n(&kwhosers, __ATOMIC_SEQ_CST);
-    if (nw > 0) {
-        snprintf(why, n, "%d import lookups still hold a copy of an import's fd", nw);
-        return -2;
-    }
+    if (keeper_lookup_health(why, n)) return -2;
     int k = kget();
     if (k == KS_BROKEN) { snprintf(why, n, "broken (see the log)"); return -1; }
     if (k != KS_UP) return 0;
     const char *bad = NULL;
     if (!keeper_is_it()) bad = "the keeper thread is gone";
     else if (kreq(KQ_C, KQ_PING, 0, 0, 0, 500) != 0) bad = "no pong within 500 ms";
-    if (!bad) return 0;
+    /* A KQ_WHOSE taken before its caller timed out may have started
+     * its lookup after the first check. The keeper processes that
+     * request before the ping, so its copy is now accounted for. */
+    if (!bad) return keeper_lookup_health(why, n);
     kset(KS_BROKEN, bad);
     snprintf(why, n, "unhealthy (%s)", bad);
     return -1;
