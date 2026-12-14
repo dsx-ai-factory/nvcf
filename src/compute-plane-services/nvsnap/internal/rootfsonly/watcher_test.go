@@ -520,6 +520,8 @@ func (v *stampVerifier) VerifyStamp(_ context.Context, _ *corev1.Pod, _, cc stri
 	return v.err
 }
 
+func (v *stampVerifier) ExpireRefused(context.Context, *corev1.Pod, string) error { return nil }
+
 // captureStamped runs one capture of a pod stamped with stamped and
 // reports whether it landed under the stamp and under the hash composed
 // from what the pod runs.

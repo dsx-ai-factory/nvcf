@@ -108,7 +108,9 @@ func (m *Mutator) electionPatches(ctx context.Context, pod *corev1.Pod) ([]Patch
 	if err != nil {
 		return nil, fmt.Errorf("judge the capture decoration: %w", err)
 	}
-	if _, ok := rootfsonly.CachedirVolume(&probe.Spec, m.MainContainer, m.CacheDir); !ok {
+	// The live credential check recognises only the managed emptyDir.
+	if cls, ok := rootfsonly.CachedirVolume(&probe.Spec, m.MainContainer, m.CacheDir); !ok ||
+		cls.Name != cacheDirVolumeName || cls.VolumeType != "emptyDir" || len(CachedirEnvDenied(probe)) != 0 {
 		log.Info("election: the main container would not mount the cachedir the capture reads; not elected, admitting unchanged")
 		return nil, nil
 	}
