@@ -80,9 +80,11 @@ OWN = {
 }
 
 # Entry points that cannot start with NOCANCEL: each takes no lock itself,
-# and every function it calls that locks starts with NOCANCEL.
+# and every path they take to a lock enters a guarded function first.
 SHELLS = {
     "gpushare.c": {
+        "poll": "a cancellation point; ev_control_table guards the temporary files before the wait",
+        "ppoll": "the same cancellation and cleanup contract as poll",
         "dlsym": "its last lookup is a tail call (glibc resolves RTLD_NEXT from the object that calls it), which "
                  "NOCANCEL's cleanup on return would prevent; what it wraps is in dlsym_cu and dlsym_nccl, "
                  "which start with NOCANCEL",
@@ -208,15 +210,28 @@ def analyse(text, hidden=False):
 
 
 def unguarded(path, extra, own, shells):
-    """The entry points that lock without NOCANCEL (a SHELL: one that locks
-    itself, or calls a locker without it)."""
+    """Entry points without NOCANCEL, including shells with a path to an unguarded lock."""
     text = preprocess(path, extra)
     funcs, calls, locks, roots, guarded = analyse(text, HIDDEN.get(os.path.basename(path), False))
+    # A shell may reach the guarded operation through a helper, as poll
+    # does through stand_in and ev_use. Walk all paths until a guard.
+    def reaches_lock(start):
+        todo, seen = [start], set()
+        while todo:
+            name = todo.pop()
+            if name in seen or name in guarded:
+                continue
+            seen.add(name)
+            if LOCKS.search(funcs[name]):
+                return True
+            todo.extend(calls[name] & locks)
+        return False
+
     bad = set()
     for f in roots & locks:
         if f in guarded or f in own:
             continue
-        if f in shells and not LOCKS.search(funcs[f]) and calls[f] & locks <= guarded:
+        if f in shells and not reaches_lock(f):
             continue
         bad.add(f)
     missing = [f for f in list(own) + list(shells) if f not in funcs]
@@ -333,6 +348,13 @@ class NoCancel(unittest.TestCase):
             return s.replace("static int rref_ok(int fd)\n{\n",
                              "static int rref_ok(int fd)\n{\n    if (fd < -1) nvsnap_gpushare_rdma_fd(fd, 0);\n", 1)
         self.assertIn("nvsnap_gpushare_rdma_fd", scan_edit("gpushare.c", edit))
+
+    def test_both_waits_require_a_guard_before_the_file_table_check(self):
+        def edit(s):
+            return re.sub(r"(static int ev_control_table\(void\)\s*\{[^{}]*?)NOCANCEL;", r"\1", s, count=1)
+        bad = scan_edit("gpushare.c", edit)
+        for name in ("poll", "ppoll"):
+            self.assertIn(name, bad)
 
     def test_a_guard_in_a_nested_block_is_not_a_guard(self):
         def edit(s):
