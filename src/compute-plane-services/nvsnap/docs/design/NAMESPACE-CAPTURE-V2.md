@@ -685,7 +685,12 @@ cannot serve again.
      controller: two revisions of one Deployment share a controller key,
      and each is compared with the capture's count.
      Timeout or a failed restore flips the session to `cold` once; claimed placeholders are deleted and their
-     replacements start cold. The decision is stored on the session, so it
+     replacements start cold. Their registrations are removed first, while
+     the session is cold (`unregisterCold` in the driver, the placeholder
+     sweep for a restored pod): a delete that fails leaves the pod, and its
+     registration must not keep routing traffic to it; every driver and
+     sweep that reads the session cold removes them again before it retries
+     the delete. The decision is stored on the session, so it
      never loops. One failure replaces instead, as in v1
      (`replaceColliding`): a placeholder that got the address another
      member had at capture (`addressCollision`, common in a verify

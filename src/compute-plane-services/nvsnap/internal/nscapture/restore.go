@@ -520,12 +520,25 @@ func (d *RestoreDriver) rollback(ctx context.Context, ns string, done *Session, 
 	}
 	cold := *done
 	cold.State = SessionCold
-	ownsCold := func(ctx context.Context) (bool, error) { return d.Sessions.Owns(ctx, ns, &cold, SessionCold) }
-	if err := d.Engine.Unregister(bg, ph, ownsCold); err != nil {
-		d.warn("cannot remove the registrations of the pods being rolled back; they go with the pods", err)
-	}
+	d.unregisterCold(bg, ns, &cold, ph)
 	d.deleteOwned(bg, ns, &cold, ph)
 	return OutcomeCold, why, nil
+}
+
+// unregisterCold removes the registrations of pods ph of cold, a session
+// that ended cold, while it is still cold's (Engine.Unregister), before
+// they are deleted: a delete that fails leaves the pod, and its
+// registration must not keep routing traffic to it. Every path that
+// deletes a cold session's pods calls it first; the next driver that
+// reads the session cold calls it again with the deletes it retries.
+func (d *RestoreDriver) unregisterCold(ctx context.Context, ns string, cold *Session, ph []*corev1.Pod) {
+	if len(ph) == 0 {
+		return
+	}
+	ownsCold := func(ctx context.Context) (bool, error) { return d.Sessions.Owns(ctx, ns, cold, SessionCold) }
+	if err := d.Engine.Unregister(ctx, ph, ownsCold); err != nil {
+		d.warn("cannot remove the registrations of the pods of a cold session; the next driver that reads it cold removes them again", err)
+	}
 }
 
 // cohort returns the pods of live whose UIDs are uids, by slot: the pod
@@ -709,6 +722,7 @@ func (d *RestoreDriver) coldMine(ctx context.Context, ns string, rec Record, min
 	}
 	decided := *mine
 	decided.State = SessionCold
+	d.unregisterCold(bg, ns, &decided, ph)
 	d.deleteOwned(bg, ns, &decided, ph)
 	return OutcomeCold, why, true, nil
 }
@@ -827,8 +841,9 @@ func (d *RestoreDriver) sessionPods(ctx context.Context, ns string, rec Record, 
 	return out, nil
 }
 
-// deletePlaceholders deletes the live placeholders of decided, a cold
-// session, never one that was restored (deleteOwned).
+// deletePlaceholders removes the registrations of the live placeholders
+// of decided, a cold session (unregisterCold), then deletes them, never
+// one that was restored (deleteOwned).
 func (d *RestoreDriver) deletePlaceholders(ctx context.Context, ns string, rec Record, decided *Session) {
 	pods, err := d.Pods(context.WithoutCancel(ctx), ns)
 	if err != nil {
@@ -842,6 +857,7 @@ func (d *RestoreDriver) deletePlaceholders(ctx context.Context, ns string, rec R
 		}
 		ph = append(ph, p)
 	}
+	d.unregisterCold(context.WithoutCancel(ctx), ns, decided, ph)
 	d.deleteOwned(context.WithoutCancel(ctx), ns, decided, ph)
 }
 

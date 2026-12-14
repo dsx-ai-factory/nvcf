@@ -1325,6 +1325,12 @@ func (n *nsCapture) considerPlaceholder(ctx context.Context, pod *corev1.Pod) {
 		if ours && sess.State == nscapture.SessionCold {
 			n.resolveColdVerify(ctx, key, pod.Namespace, log)
 			n.membersDeleted(ctx, pod.Namespace, nscapture.Deletion{Record: key, Session: nscapture.SessionID(sess)}, logrus.NewEntry(n.a.log))
+			// Its registrations first: a delete that fails leaves the
+			// pod, and they must not keep routing traffic to it. Tried
+			// again with the delete, on every sweep that reads it cold.
+			if err := n.a.deleteRegistrationsOf(ctx, []*corev1.Pod{pod}); err != nil {
+				log.WithError(err).Warn("namespace restore: cannot remove the registrations of a restored pod whose session ended cold; trying again with its delete")
+			}
 			if err := n.a.deletePodRetrying(context.WithoutCancel(ctx), pod.Namespace, pod.Name, pod.UID); err == nil {
 				log.Info("namespace restore: the session of this restored pod ended cold before it was completed; deleting it, its replacement starts cold")
 			}
