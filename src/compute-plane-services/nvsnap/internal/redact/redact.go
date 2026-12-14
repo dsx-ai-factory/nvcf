@@ -78,15 +78,14 @@ var (
 	qheaderRE = regexp.MustCompile(`(?i)(["']` + headerNames + `["']\s*[:=]\s*)("(?:[^"\\]|\\.)*"?|` + singleQuoted + `|[^\r\n]*)`)
 	// Match the header from its first label. A flag assignment
 	// with "=" can have a quoted value spanning multiple lines. A
-	// colon still introduces a header, even after a leading dash.
-	headerRE = regexp.MustCompile(`(?im)(^|[^\w-])((?:(?:\w+-)*` + headerNames + `\s*[:=]|--?` + headerNames + `\s*:)\s*)[^\r\n]*`)
+	// colon introduces a header after an unquoted leading dash.
+	headerRE = regexp.MustCompile(`(?im)((?:^|[^\w-])(?:\w+-)*` + headerNames + `\s*[:=]|(?:^|[^\w"'-])--?` + headerNames + `\s*:)(\s*)[^\r\n]*`)
 	bearerRE = regexp.MustCompile(`\b((?i:bearer)|Basic)\s+[A-Za-z0-9._~+/=-]+`)
 	userRE   = regexp.MustCompile(`(?i)\b([a-z][a-z0-9+.-]*://)[^\s/?#]+@`)
 	queryRE  = regexp.MustCompile(`(?i)(\b[a-z][a-z0-9+.-]*://[^\s?#"'<>]*)[?#][^\s"'<>]*`)
 	keyRE    = regexp.MustCompile(`(?i)([\w.-]*` + secretWords + `["']?\s*[:=]\s*` + yamlProps + `)(\[REDACTED\]|"(?:[^"\\]|\\.)*"?|` + singleQuoted + `|[^\s,;&"'}\]]+)`)
-	// secretFlagRE is a whole token that is a flag naming a secret, with
-	// its value in the next token (flagValues).
-	secretFlagRE = regexp.MustCompile(`(?i)^--?[\w.-]*` + secretWords + `$`)
+	// A bare flag or an empty assignment also masks the next argument.
+	secretFlagRE = regexp.MustCompile(`(?i)^--?[\w.-]*` + secretWords + `[:=]?$`)
 	// secretFlagEqRE is a flag naming a secret with its value after "=" or ":"
 	// (--password=v), maybe in quotes or a list: the value runs to the
 	// next whitespace, whatever it holds (a,b; a;b; a&b).
@@ -192,6 +191,9 @@ func flagValues(s string) string {
 				b.WriteString(Mark)
 				b.WriteByte(eq[k])
 				i += k + n
+				// In ["--token=", "value"] the assignment ends
+				// immediately before the argument's closing quote.
+				pending = flow && k+n == len(eq)+1 && s[i-1] == eq[k]
 				continue
 			}
 			i += len(eq)
@@ -205,6 +207,7 @@ func flagValues(s string) string {
 				continue
 			}
 			value, n := maskedArgument(s[i:], flow, eq[0] != '-')
+			pending = flow && strings.TrimSpace(s[i:i+n]) == ""
 			b.WriteString(value)
 			i += n
 			continue
