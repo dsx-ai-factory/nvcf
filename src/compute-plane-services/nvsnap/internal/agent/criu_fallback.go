@@ -1842,21 +1842,24 @@ func validCachedirCapture(dir string) (cachedirManifest, error) {
 	if man.Format != cachedirFormat {
 		return man, errors.New("a capture from when the cachedir was HOME, which may hold credentials")
 	}
+	// Nor a credential file, which every seed refuses (a capture from
+	// before they were left out): not valid, so it is recaptured.
+	allows := func(p string, dir bool) bool { return cachedirAllows(p, dir) && !cachedirlayout.CredentialFile(p) }
 	sizes := make(map[string]int64, len(man.Files))
 	for _, f := range man.Files {
-		if !cachedirAllows(f.Path, false) {
-			return man, fmt.Errorf("%s is outside the compile caches", f.Path)
+		if !allows(f.Path, false) {
+			return man, fmt.Errorf("%s is outside the compile caches or a credential file", f.Path)
 		}
 		sizes[f.Path] = f.Size
 	}
 	for l := range man.Links {
-		if !cachedirAllows(l, false) {
-			return man, fmt.Errorf("%s is outside the compile caches", l)
+		if !allows(l, false) {
+			return man, fmt.Errorf("%s is outside the compile caches or a credential file", l)
 		}
 	}
 	for _, d := range man.Dirs {
-		if !cachedirAllows(d, true) {
-			return man, fmt.Errorf("%s is outside the compile caches", d)
+		if !allows(d, true) {
+			return man, fmt.Errorf("%s is outside the compile caches or a credential file", d)
 		}
 	}
 	if err := checkCachedirManifest(man); err != nil {
