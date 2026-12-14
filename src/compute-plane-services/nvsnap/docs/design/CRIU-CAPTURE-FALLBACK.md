@@ -230,7 +230,7 @@ Every write of the record (the claim, the record complete, the release of a clai
 unusable) goes through `writeCachedirRecord`, which settles such a write by reading the record back, with bounded
 retries and a backoff (six attempts, 0.5 s doubling to 8 s; unmeasured). A conflict, another rank's write to the
 shared record, is not an error: it is read and written again on its own budget (64, each after up to 20 ms). The write landed when the record holds what
-it wrote (a release: the rank no longer names this node), is written again when the rank is still this writer's, and
+it wrote (a release: the rank no longer holds this claim), is written again when the rank is still this writer's, and
 was taken over otherwise. A capturer whose record write is still unknown after the bound keeps its capture unmarked
 and asks again every minute until the write settles: landed, it is marked; taken over, it is dropped. Meanwhile a pod
 on its node admitted with the generation has it marked through the held path (`publishHeldCachedir`), which marks only
