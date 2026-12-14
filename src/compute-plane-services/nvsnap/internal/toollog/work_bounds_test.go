@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
 )
@@ -344,5 +345,31 @@ func TestBounds_UnownedWorkPastTheCapsPrunesNoKeptLog(t *testing.T) {
 	next := WriteBytes(ctx, "step", []byte("failed\n"))
 	if gone := missingLogs(append(refs, next)); len(gone) != 0 {
 		t.Errorf("%d of %d kept logs pruned on account of an unowned work dir's 300 MiB: %v", len(gone), len(refs)+1, gone)
+	}
+}
+
+// The file just written is never the one pruned for it, even when it is
+// not the newest by mtime (a coarse clock, or files stamped ahead): the
+// log a reason is about to name survives its own write.
+func TestBounds_NeverPrunesTheFileJustWritten(t *testing.T) {
+	root := t.TempDir()
+	t.Cleanup(Configure(root, "n0"))
+	ctx := WithRecord(context.Background(), "ck1")
+	var refs []report.LogRef
+	for range MaxFiles {
+		refs = append(refs, WriteBytes(ctx, "step", []byte("failed\n")))
+	}
+	ahead := time.Now().Add(time.Hour)
+	for _, r := range refs {
+		if err := os.Chtimes(Path(r), ahead, ahead); err != nil {
+			t.Fatal(err)
+		}
+	}
+	last := WriteBytes(ctx, "step", []byte("failed\n"))
+	if gone := missingLogs([]report.LogRef{last}); len(gone) != 0 {
+		t.Errorf("the file just written was pruned for its own write: %v", gone)
+	}
+	if _, files := keptTree(t, root); files > MaxFiles {
+		t.Errorf("%d kept files, cap %d", files, MaxFiles)
 	}
 }
