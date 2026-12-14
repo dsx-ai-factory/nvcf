@@ -1467,6 +1467,9 @@ func (a *Agent) memberRegistrations(ctx context.Context, plan *nscapture.Plan) (
 		}
 		if j == 0 {
 			r.Group = groupOf(group)
+			if r.NamespaceIPs, err = a.namespacePodIPs(lctx, plan.Namespace); err != nil {
+				return nil, &nscapture.Refusal{Reason: nscapture.ReasonMemberChanged, Detail: fmt.Sprintf("the namespace's pod addresses cannot be read now: %v", err)}
+			}
 		}
 		b, err := json.Marshal(r)
 		if err != nil {

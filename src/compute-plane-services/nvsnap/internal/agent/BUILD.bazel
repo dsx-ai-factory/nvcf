@@ -378,6 +378,7 @@ go_test(
         "recovery_records_test.go",
         "refusal_alias_converge_test.go",
         "refusal_bound_test.go",
+        "registration_captured_pod_test.go",
         "registration_schema_moves_test.go",
         "registration_schema_test.go",
         "replay_mounts_test.go",

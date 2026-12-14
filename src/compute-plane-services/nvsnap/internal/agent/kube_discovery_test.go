@@ -237,7 +237,7 @@ func TestRegistrationsOfFailsClosed(t *testing.T) {
 }
 
 func TestRecordRegistrationsSkipsOtherRanks(t *testing.T) {
-	a := &Agent{dynClient: fakeDyn(workerCR("a", "w1", "w1", "u1", true, workerSpec("10.0.0.1")))}
+	a := &Agent{kubeClient: noServices(), dynClient: fakeDyn(workerCR("a", "w1", "w1", "u1", true, workerSpec("10.0.0.1")))}
 	data, err := a.recordRegistrations(context.Background(), []*corev1.Pod{
 		kubeRank("a", "w0", "u0", "10.0.0.0", "etcd"),
 		kubeRank("a", "w1", "u1", "10.0.0.1", "kubernetes"),

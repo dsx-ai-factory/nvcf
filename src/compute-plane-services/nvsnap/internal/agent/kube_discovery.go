@@ -158,6 +158,11 @@ type rankRegistrations struct {
 	// once per capture, in its first registered rank's record, so the
 	// record grows with the group, not with its square.
 	Group []capturedMember `json:"group,omitempty"`
+	// NamespaceIPs are the pod addresses of every pod of the captured
+	// namespace at capture (namespacePodIPs), kept with Group: a
+	// registration naming one that the group's map does not move refuses
+	// its restore (errRegistrationCapturedPod).
+	NamespaceIPs []string `json:"namespaceIPs,omitempty"`
 }
 
 // capturedMember is a captured member's podIdentity, without its group.
@@ -205,7 +210,33 @@ func (a *Agent) registrationsOf(ctx context.Context, pod *corev1.Pod, group []*c
 	if err != nil {
 		return out, fmt.Errorf("list DynamoWorkerMetadata in %s: %w", pod.Namespace, err)
 	}
-	return registrationsInGroup(pod, list.Items, group)
+	out, err = registrationsInGroup(pod, list.Items, group)
+	if err == nil && out.Group != nil {
+		out.NamespaceIPs, err = a.namespacePodIPs(ctx, pod.Namespace)
+	}
+	return out, err
+}
+
+// namespacePodIPs are the addresses of every pod of namespace ns now
+// (rankRegistrations.NamespaceIPs). Not listed, the capture fails: its
+// restore could not tell a captured pod's address from another.
+func (a *Agent) namespacePodIPs(ctx context.Context, ns string) ([]string, error) {
+	if a.kubeClient == nil {
+		return nil, fmt.Errorf("no Kubernetes client to list the pods of %s", ns)
+	}
+	l, err := a.kubeClient.CoreV1().Pods(ns).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return nil, fmt.Errorf("list the pods of %s: %w", ns, err)
+	}
+	var out []string
+	for i := range l.Items {
+		for _, ip := range podIPsOf(&l.Items[i]) {
+			if !slices.Contains(out, ip) {
+				out = append(out, ip)
+			}
+		}
+	}
+	return out, nil
 }
 
 // registrationsIn is registrationsInGroup of pod alone.
@@ -300,6 +331,9 @@ func (a *Agent) recordRegistrations(ctx context.Context, ranks []*corev1.Pod) (m
 		}
 		if first {
 			regs.Group, first = groupOf(ranks), false
+			if regs.NamespaceIPs, err = a.namespacePodIPs(ctx, r.Namespace); err != nil {
+				return nil, err
+			}
 		}
 		if regs.Unrestorable != "" && a.log != nil {
 			a.log.WithField("pod", r.Namespace+"/"+r.Name).WithField("reason", regs.Unrestorable).Warn("Kubernetes discovery: the registration has a field the restore does not know; its restore will start cold")
@@ -344,6 +378,7 @@ func (a *Agent) writeRegistrations(ctx context.Context, attempt string, record m
 	kept := make([]*rankRegistrations, len(ranks))
 	tos := make([]podIdentity, len(ranks))
 	var group []capturedMember
+	var captured []string // the captured namespace's pod addresses, with group
 	var at []int
 	for i, p := range ranks {
 		v := record[fmt.Sprintf(kubeRegistrationKey, i)]
@@ -379,7 +414,7 @@ func (a *Agent) writeRegistrations(ctx context.Context, attempt string, record m
 		}
 		kept[i] = &regs
 		if group == nil {
-			group = regs.Group
+			group, captured = regs.Group, regs.NamespaceIPs
 		}
 		at = append(at, i)
 	}
@@ -402,6 +437,9 @@ func (a *Agent) writeRegistrations(ctx context.Context, attempt string, record m
 		}
 	}
 	olds := groupMoves(froms, tos)
+	for i := range olds {
+		olds[i].CapturedIPs = captured
+	}
 	// Every rank's checks before any claim: a rank that refuses leaves
 	// no other rank's claim behind (#4187 review D2). First the moves,
 	// then the checks against the cluster, then the claims, all or none.

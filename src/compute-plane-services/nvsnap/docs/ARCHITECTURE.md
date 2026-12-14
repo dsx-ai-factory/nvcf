@@ -481,9 +481,14 @@ is a group record: a ConfigMap naming every member's checkpoint
      events endpoint, a ZMQ broker's endpoints): a host that is the pod's
      or a group member's own address or name (its FQDN included) moves as
      an `addr`'s; any other name of the captured pod's namespace is
-     named in the restored pod's namespace; anything else (a bare
+     named in the restored pod's namespace; the address of any other pod
+     of the captured namespace (a companion outside the group, every
+     capture records them: `rankRegistrations.NamespaceIPs`) refuses with
+     `REGISTRATION_CAPTURED_POD_ADDRESS`, in place or not, since that pod
+     is gone or the source namespace's; anything else (a bare
      `<service>`, which the pod's resolver looks up in its own
-     namespace, or another namespace's name) is copied. A name of a
+     namespace, another namespace's name, an address of no pod of the
+     namespace) is copied. A name of a
      namespace is every form a pod's resolver expands to it through its
      search path: `<name>.<namespace>`, `<name>.<namespace>.svc` and
      `<name>.<namespace>.svc.<domain>`, `<name>` one or more labels (a

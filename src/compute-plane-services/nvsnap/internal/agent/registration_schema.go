@@ -121,6 +121,14 @@ var embeddedAddrPrefix = map[string]string{
 // the target namespace's workers at the source's service.
 var errRegistrationSourceNamespace = errors.New("REGISTRATION_SOURCE_NAMESPACE_SERVICE")
 
+// errRegistrationCapturedPod refuses a restore whose registration holds,
+// in a service leaf, the address of a pod of the captured namespace that
+// the group's map does not move (a companion's, outside the restored
+// group): copied, the restored worker would advertise the captured pod,
+// gone in place and the source namespace's across namespaces. The pod
+// starts cold.
+var errRegistrationCapturedPod = errors.New("REGISTRATION_CAPTURED_POD_ADDRESS")
+
 // errRegistrationSchemaUnknown refuses a restore whose registration has a
 // leaf registrationSchema does not list.
 var errRegistrationSchemaUnknown = errors.New("REGISTRATION_SCHEMA_UNKNOWN")
@@ -824,6 +832,9 @@ func moveHost(host string, from, to podIdentity, foreign foreignHost) (string, e
 	if groupOwnsHost(from, host) || foreign == refuseForeign {
 		return moveOwnHost(host, from, to)
 	}
+	if a, err := netip.ParseAddr(host); err == nil && containsAddr(parseAddrs(from.CapturedIPs), a.Unmap()) {
+		return "", fmt.Errorf("%w: %s was a captured pod's address, outside the restored group", errRegistrationCapturedPod, host)
+	}
 	if from.Namespace != "" && !strings.EqualFold(from.Namespace, to.Namespace) {
 		if i, ok := sourceServiceAt(host, from.Namespace); ok {
 			return host[:i+1] + to.Namespace + host[i+1+len(from.Namespace):], nil
@@ -1084,6 +1095,10 @@ type podIdentity struct {
 	// registration may name any of them (moveOwnHost). Built once per
 	// restore (groupMoves); a lone restore's group is the pod alone.
 	Members []podMove
+	// CapturedIPs are the addresses of every pod of the captured
+	// namespace (rankRegistrations.NamespaceIPs), set only on a restore's
+	// captured identity: one that no member owns refuses (moveHost).
+	CapturedIPs []string
 	// Placement is the restored pod's labels and annotations, set only
 	// on a restored identity (checkPlacement); nil, a capture's check,
 	// copies the placement leaves.

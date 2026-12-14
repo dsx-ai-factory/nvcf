@@ -497,7 +497,7 @@ func TestMemberRegistrationsListOnceWithinADeadline(t *testing.T) {
 		lists++
 		return false, nil, nil
 	})
-	regs, r := (&Agent{dynClient: dyn}).memberRegistrations(ctx, plan)
+	regs, r := (&Agent{kubeClient: noServices(), dynClient: dyn}).memberRegistrations(ctx, plan)
 	if r != nil || regs[0] == "" || regs[1] == "" || lists != 1 {
 		t.Fatalf("%q %+v, %d lists", regs, r, lists)
 	}
