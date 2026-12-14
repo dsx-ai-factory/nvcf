@@ -1261,10 +1261,12 @@ func (c *criuAutoRestorer) captureFallbackRank(ctx context.Context, pod *corev1.
 		return false, nil
 	}
 	if err := c.a.publishCachedirOf(id, gen); err != nil {
-		// Recorded but not markable here: released for a recapture, which
-		// a later event of the pod asks for.
+		// Recorded but not markable here: released, for another pod (or
+		// this one once it is forgotten) to capture. Not asked again: a
+		// failure that lasts would rewrite the whole cachedir on every
+		// event of the pod.
 		c.a.invalidateCachedirCapture(id, gen, err)
-		return true, fmt.Errorf("mark the capture ready: %w", err)
+		return false, fmt.Errorf("mark the capture ready: %w", err)
 	}
 	if c.a.config.CatalogURL != "" {
 		rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)

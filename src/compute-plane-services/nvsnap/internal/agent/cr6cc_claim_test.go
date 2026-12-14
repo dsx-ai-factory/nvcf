@@ -7,7 +7,7 @@ import (
 	"context"
 	"errors"
 	"os"
-	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -110,35 +110,63 @@ func TestCachedirLastConflictCommittedIsOurs(t *testing.T) {
 	}
 }
 
-// A capture recorded complete whose ready marker cannot be written is
-// released for a recapture, and the pod is asked again: once the marker
-// can be written, a later event of the same pod captures the rank.
-func TestCachedirUnmarkableCaptureIsAskedAgain(t *testing.T) {
+// A capture recorded complete whose ready marker cannot be written, and
+// never can be (the ready directory is read-only), is released and not
+// asked again: further events of the pod write no capture, and the
+// invalidations kept stay at one. Asked again (again=true), every event
+// released, reclaimed and rewrote the whole cachedir under a new
+// generation, one more invalidation each time. Events are driven as the
+// watcher drives them (considerFallbackCapture): the pod is asked again
+// only when again is true.
+func TestCachedirUnmarkableCaptureIsNotRecapturedOnEveryEvent(t *testing.T) {
 	fastRecordWrites(t)
+	defer func(w, s time.Duration) { cachedirWarmup, cachedirSettle = w, s }(cachedirWarmup, cachedirSettle)
+	cachedirWarmup, cachedirSettle = 0, 0
 	a, _, c, pod, key, id := captureAt(t)
 	ready := a.cachedirReadyDir(id)
-	// Written once the capture is, before its record: the marker's
-	// directory cannot be made.
-	defer func(g func(string) error) { beforeCachedirRecord = g }(beforeCachedirRecord)
-	beforeCachedirRecord = func(string) error {
-		if err := os.MkdirAll(filepath.Dir(ready), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		return os.WriteFile(ready, []byte("in the way"), 0o644)
-	}
-	again, err := c.captureFallbackRank(context.Background(), pod)
-	if err == nil || !again {
-		t.Fatalf("an unmarkable capture: again=%v err=%v, want asked again", again, err)
-	}
-	if d := getRecord(t, a, cachedirRecordName(key)); d["rank.1"] != "" {
-		t.Fatalf("an unmarkable capture kept its rank: %v", d)
-	}
-	beforeCachedirRecord = func(string) error { return nil }
-	if err := os.Remove(ready); err != nil {
+	if err := os.MkdirAll(ready, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if again, err := c.captureFallbackRank(context.Background(), pod); again || err != nil {
-		t.Fatalf("asked again: again=%v err=%v", again, err)
+	if err := os.Chmod(ready, 0o555); err != nil {
+		t.Fatal(err)
 	}
-	assertCaptured(t, a, key, id)
+	t.Cleanup(func() { _ = os.Chmod(ready, 0o755) })
+	if f, err := os.CreateTemp(ready, "probe"); err == nil {
+		_ = f.Close()
+		t.Skip("the ready directory is writable despite its mode (running as root)")
+	}
+	invalidated := func() int {
+		n := 0
+		cachedirInvalidated.Range(func(k, _ any) bool {
+			if strings.HasPrefix(k.(string), id+"@") {
+				n++
+			}
+			return true
+		})
+		return n
+	}
+	before := invalidated()
+	writes := 0
+	defer func(f func(string) error) { beforeCachedirRecord = f }(beforeCachedirRecord)
+	beforeCachedirRecord = func(string) error { writes++; return nil }
+	asked := true
+	for ev := 1; ev <= 8; ev++ {
+		if !asked {
+			continue // the watcher keeps the pod's attempt
+		}
+		again, err := c.captureFallbackRank(context.Background(), pod)
+		if err == nil {
+			t.Fatalf("event %d: an unmarkable capture reported no error", ev)
+		}
+		asked = again
+	}
+	if writes != 1 {
+		t.Errorf("8 events after a lasting mark failure wrote %d captures, want 1", writes)
+	}
+	if got := invalidated() - before; got > 1 {
+		t.Errorf("8 events kept %d invalidations of the capture, want at most 1", got)
+	}
+	if d := getRecord(t, a, cachedirRecordName(key)); d["rank.1"] != "" {
+		t.Errorf("an unmarkable capture kept its rank: %v", d)
+	}
 }
