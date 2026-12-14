@@ -181,3 +181,53 @@ func TestRestorePublish_ACommitRefusesOnceItsLeaseLapsed(t *testing.T) {
 		t.Errorf("a commit refused for its lapsed lease left its entry: %v", d)
 	}
 }
+
+// A sweep settles an attempt (its entry removed), and a new attempt of
+// the same leader then writes its own: the first attempt's commit, still
+// retried, finds an entry of its driver that is not its own, and is
+// refused. Its token, not only its driver, owns the commit.
+func TestRestorePublish_ACommitRefusesAnotherAttemptOfItsLeader(t *testing.T) {
+	c, kc, leader := groupFixture(t)
+	token := newAttemptHead(leader)
+	setRecord(t, kc, map[string]string{groupAttemptKey(leader): newAttemptHead(leader)})
+	c.begun.Store(token, attemptBegun{home: criuGroupConfigMapName("k1")})
+	if err := c.commitGroupRestore(context.Background(), "k1", leader, token); !errors.Is(err, errAttemptSuperseded) {
+		t.Errorf("commit over another attempt of its leader: %v, want %v", err, errAttemptSuperseded)
+	}
+	if d := recordData(kc, criuGroupConfigMapName("k1")); d[committedKey(token)] != "" {
+		t.Errorf("a refused commit left its entry: %v", d)
+	}
+}
+
+// A commit that lands between the settling's read and its
+// compare-and-swap is found in the compare-and-swap: committed, and the
+// attempt's entry kept.
+func TestRestoreClaim_SettlingFindsACommitThatLandsMeanwhile(t *testing.T) {
+	c, kc, leader := groupFixture(t)
+	token := newAttemptHead(leader)
+	setRecord(t, kc, map[string]string{groupAttemptKey(leader): token})
+	apiPreconditions(kc)
+	gvr := corev1.SchemeGroupVersion.WithResource("configmaps")
+	var once sync.Once
+	kc.PrependReactor("update", "configmaps", func(a k8stesting.Action) (bool, runtime.Object, error) {
+		if a.(k8stesting.UpdateAction).GetObject().(*corev1.ConfigMap).Name != criuGroupConfigMapName("k1") {
+			return false, nil, nil
+		}
+		once.Do(func() {
+			o, _ := kc.Tracker().Get(gvr, "nvsnap-system", criuGroupConfigMapName("k1"))
+			x := o.(*corev1.ConfigMap).DeepCopy()
+			x.Data[committedKey(token)] = time.Now().UTC().Format(time.RFC3339)
+			x.ResourceVersion = "committed"
+			_ = kc.Tracker().Update(gvr, x, "nvsnap-system")
+		})
+		return false, nil, nil
+	})
+	apiPreconditions(kc)
+	committed, err := c.settleAttempt(context.Background(), "k1", token)
+	if err != nil || !committed {
+		t.Errorf("settled = %v, %v; want committed", committed, err)
+	}
+	if d := recordData(kc, criuGroupConfigMapName("k1")); attemptToken(d[groupAttemptKey(leader)]) != token {
+		t.Errorf("settling a commit that landed removed its attempt's entry: %v", d)
+	}
+}
