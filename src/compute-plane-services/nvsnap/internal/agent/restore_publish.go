@@ -111,8 +111,10 @@ func (p *restorePublish) watches(c *criuAutoRestorer, key string, pods []*corev1
 }
 
 // claims hands the publication the instance claims taken for regs before
-// the restore (writeRegistrations): its undo, run last, releases them
-// (releaseClaimsOf). It writes nothing, so no fence is checked: a
+// the restore (writeRegistrations): its undo, registered first, runs after
+// the publication's other undos and before the restore's own end
+// (undoUnlessCommitted), and releases those claims this attempt still
+// holds (releaseClaimsOf). It writes nothing, so no fence is checked: a
 // publication that fails at its first step still releases them.
 func (p *restorePublish) claims(regs []pendingRegistration) {
 	if len(regs) > 0 {

@@ -243,7 +243,7 @@ func TestWriteRegistrations_AGroupMovesEveryMembersAddress(t *testing.T) {
 		dyn := fakeDyn()
 		dst := &Agent{dynClient: dyn, kubeClient: k8sfake.NewSimpleClientset(), log: logrus.New()}
 		ph := []*corev1.Pod{kubeRank(ns, "s-0", "n0", "10.0.9.1", "kubernetes"), kubeRank(ns, "s-1", "n1", "10.0.9.2", "kubernetes")}
-		later, err := dst.writeRegistrations(ctx, record, ph)
+		later, err := dst.writeRegistrations(ctx, "attempt-1", record, ph)
 		if err != nil {
 			t.Fatalf("into %s: %v", ns, err)
 		}
@@ -275,7 +275,7 @@ func TestWriteRegistrations_AGroupMovesEveryMembersAddress(t *testing.T) {
 	b, _ := json.Marshal(regs)
 	bad := map[string]string{fmt.Sprintf(kubeRegistrationKey, 0): record[fmt.Sprintf(kubeRegistrationKey, 0)], fmt.Sprintf(kubeRegistrationKey, 1): string(b)}
 	dst := &Agent{dynClient: fakeDyn(), kubeClient: k8sfake.NewSimpleClientset(), log: logrus.New()}
-	if _, err := dst.writeRegistrations(ctx, bad, []*corev1.Pod{kubeRank("b", "s-0", "n0", "10.0.9.1", "kubernetes"), kubeRank("b", "s-1", "n1", "10.0.9.2", "kubernetes")}); err == nil {
+	if _, err := dst.writeRegistrations(ctx, "attempt-1", bad, []*corev1.Pod{kubeRank("b", "s-0", "n0", "10.0.9.1", "kubernetes"), kubeRank("b", "s-1", "n1", "10.0.9.2", "kubernetes")}); err == nil {
 		t.Error("a registration naming no member's address was restored")
 	}
 	// A lone rank (a group of one) naming another pod refuses as before.
@@ -404,7 +404,7 @@ func TestWriteRegistrations_PlacementIsAPrecondition(t *testing.T) {
 	ctx := context.Background()
 	write := func(record map[string]string, ph *corev1.Pod) (map[string]any, error) {
 		t.Helper()
-		later, err := (&Agent{dynClient: fakeDyn(), kubeClient: k8sfake.NewSimpleClientset(), log: logrus.New()}).writeRegistrations(ctx, record, []*corev1.Pod{ph})
+		later, err := (&Agent{dynClient: fakeDyn(), kubeClient: k8sfake.NewSimpleClientset(), log: logrus.New()}).writeRegistrations(ctx, "attempt-1", record, []*corev1.Pod{ph})
 		if err != nil {
 			return nil, err
 		}
@@ -529,7 +529,7 @@ func TestWriteRegistrations_ARefusedRankLeavesNoClaim(t *testing.T) {
 	a := &Agent{dynClient: fakeDyn(), kubeClient: kc, log: logrus.New()}
 	p0, p1 := mk("p-0", "n0", "10.0.9.1", labels), mk("p-1", "n1", "10.0.9.2", map[string]string{"zone": "z9"})
 	live(kc, p0, p1)
-	if _, err := a.writeRegistrations(ctx, record, []*corev1.Pod{p0, p1}); !errors.Is(err, errRegistrationPlacementChanged) {
+	if _, err := a.writeRegistrations(ctx, "attempt-1", record, []*corev1.Pod{p0, p1}); !errors.Is(err, errRegistrationPlacementChanged) {
 		t.Fatalf("rank 1 moved: %v", err)
 	}
 	if c := claims(kc); len(c) != 0 {
@@ -538,7 +538,7 @@ func TestWriteRegistrations_ARefusedRankLeavesNoClaim(t *testing.T) {
 	// p-0 lives on, cold. The same capture restores onto q-0/q-1.
 	q0, q1 := mk("q-0", "m0", "10.0.8.1", labels), mk("q-1", "m1", "10.0.8.2", labels)
 	live(kc, q0, q1)
-	if _, err := a.writeRegistrations(ctx, record, []*corev1.Pod{q0, q1}); err != nil {
+	if _, err := a.writeRegistrations(ctx, "attempt-1", record, []*corev1.Pod{q0, q1}); err != nil {
 		t.Errorf("a later restore of the capture: %v", err)
 	}
 	if c := claims(kc); fmt.Sprint(c) != "[nvsnap-dynamo-instance-111@q-0 nvsnap-dynamo-instance-222@q-1]" {
@@ -556,14 +556,14 @@ func TestWriteRegistrations_ARefusedRankLeavesNoClaim(t *testing.T) {
 	a = &Agent{dynClient: fakeDyn(), kubeClient: kc, log: logrus.New()}
 	p1 = mk("p-1", "n1", "10.0.9.2", labels)
 	live(kc, p0, p1)
-	if _, err := a.writeRegistrations(ctx, record, []*corev1.Pod{p0, p1}); err == nil {
+	if _, err := a.writeRegistrations(ctx, "attempt-1", record, []*corev1.Pod{p0, p1}); err == nil {
 		t.Fatal("rank 1's claim failed and the restore went on")
 	}
 	if c := claims(kc); len(c) != 0 {
 		t.Errorf("a restore whose claim failed left claims %v", c)
 	}
 	live(kc, q0, q1)
-	if _, err := a.writeRegistrations(ctx, record, []*corev1.Pod{q0, q1}); err != nil {
+	if _, err := a.writeRegistrations(ctx, "attempt-1", record, []*corev1.Pod{q0, q1}); err != nil {
 		t.Errorf("a later restore of the capture: %v", err)
 	}
 }
@@ -580,18 +580,25 @@ func TestReleaseClaimsOf(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := a.claimInstanceID(ctx, p, "1"); err != nil {
+	if err := a.claimInstanceID(ctx, "attempt-1", p, "1"); err != nil {
 		t.Fatal(err)
 	}
-	if err := a.claimInstanceID(ctx, o, "2"); err != nil {
+	if err := a.claimInstanceID(ctx, "attempt-1", o, "2"); err != nil {
 		t.Fatal(err)
 	}
-	a.releaseClaimsOf(ctx, []pendingRegistration{{pod: p, claims: []string{"1", "2"}}, {pod: p, claims: []string{"1"}}})
+	// Another attempt on the same pod holds instance 3.
+	if err := a.claimInstanceID(ctx, "attempt-2", p, "3"); err != nil {
+		t.Fatal(err)
+	}
+	a.releaseClaimsOf(ctx, []pendingRegistration{{pod: p, claims: []string{"1", "2", "3"}, attempt: "attempt-1"}, {pod: p, claims: []string{"1"}, attempt: "attempt-1"}})
 	if _, err := kc.CoreV1().ConfigMaps("a").Get(ctx, instanceClaimPrefix+"1", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Errorf("p's claim kept: %v", err)
 	}
 	if _, err := kc.CoreV1().ConfigMaps("a").Get(ctx, instanceClaimPrefix+"2", metav1.GetOptions{}); err != nil {
 		t.Errorf("another pod's claim released: %v", err)
+	}
+	if _, err := kc.CoreV1().ConfigMaps("a").Get(ctx, instanceClaimPrefix+"3", metav1.GetOptions{}); err != nil {
+		t.Errorf("another attempt's claim on the same pod released: %v", err)
 	}
 }
 
@@ -627,7 +634,7 @@ func TestWriteRegistrations_AMemberWithoutARegistrationMoves(t *testing.T) {
 		ph := []*corev1.Pod{named(kubeRank(to, "w-0x", "n0", "10.0.9.1", "kubernetes"), "w-0x"), named(kubeRank(to, "w-1x", "n1", "10.0.9.2", ""), "w-1x")}
 		want := "[tcp://w-1x.hl." + to + ".svc.cluster.local:5555]"
 		dst := &Agent{dynClient: fakeDyn(), kubeClient: k8sfake.NewSimpleClientset(), log: logrus.New()}
-		later, err := dst.writeRegistrations(ctx, record, ph)
+		later, err := dst.writeRegistrations(ctx, "attempt-1", record, ph)
 		if err != nil {
 			t.Fatalf("group record into %s: %v", to, err)
 		}
@@ -662,13 +669,13 @@ func TestWriteRegistrations_AMemberWithoutARegistrationMoves(t *testing.T) {
 		change(&r.Group[0])
 		b, _ := json.Marshal(r)
 		ph := []*corev1.Pod{named(kubeRank("a", "w-0x", "n0", "10.0.9.1", "kubernetes"), "w-0x"), named(kubeRank("a", "w-1x", "n1", "10.0.9.2", ""), "w-1x")}
-		if _, err := (&Agent{dynClient: fakeDyn(), kubeClient: k8sfake.NewSimpleClientset(), log: logrus.New()}).writeRegistrations(ctx, map[string]string{fmt.Sprintf(kubeRegistrationKey, 0): string(b)}, ph); err == nil {
+		if _, err := (&Agent{dynClient: fakeDyn(), kubeClient: k8sfake.NewSimpleClientset(), log: logrus.New()}).writeRegistrations(ctx, "attempt-1", map[string]string{fmt.Sprintf(kubeRegistrationKey, 0): string(b)}, ph); err == nil {
 			t.Errorf("a group member with %s restored", name)
 		}
 	}
 	// A record whose group does not match its ranks refuses.
 	bad := map[string]string{fmt.Sprintf(kubeRegistrationKey, 0): record[fmt.Sprintf(kubeRegistrationKey, 0)]}
-	if _, err := (&Agent{dynClient: fakeDyn(), kubeClient: k8sfake.NewSimpleClientset(), log: logrus.New()}).writeRegistrations(ctx, bad, []*corev1.Pod{named(kubeRank("a", "w-0x", "n0", "10.0.9.1", "kubernetes"), "w-0x")}); err == nil {
+	if _, err := (&Agent{dynClient: fakeDyn(), kubeClient: k8sfake.NewSimpleClientset(), log: logrus.New()}).writeRegistrations(ctx, "attempt-1", bad, []*corev1.Pod{named(kubeRank("a", "w-0x", "n0", "10.0.9.1", "kubernetes"), "w-0x")}); err == nil {
 		t.Error("a group of two restored onto one rank")
 	}
 }

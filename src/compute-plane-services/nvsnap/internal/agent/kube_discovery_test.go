@@ -261,7 +261,7 @@ func TestWriteRegistrations(t *testing.T) {
 	dst := &Agent{dynClient: dyn, kubeClient: k8sfake.NewSimpleClientset(), log: logrus.New()}
 	placeholder := kubeRank("b", "w-new", "u-new", "10.0.0.2", "kubernetes")
 	write := func() error {
-		later, err := dst.writeRegistrations(ctx, record, []*corev1.Pod{placeholder})
+		later, err := dst.writeRegistrations(ctx, "attempt-1", record, []*corev1.Pod{placeholder})
 		if err != nil {
 			return err
 		}
@@ -298,20 +298,20 @@ func TestWriteRegistrationsFailsClosed(t *testing.T) {
 	placeholder := kubeRank("b", "w-new", "u-new", "10.0.0.2", "kubernetes")
 	// Another pod's object of that name.
 	taken := &Agent{dynClient: fakeDyn(workerCR("b", "w-new", "w-new", "u-other", true, workerSpec("10.0.0.3"))), kubeClient: k8sfake.NewSimpleClientset()}
-	if _, err := taken.writeRegistrations(ctx, record, []*corev1.Pod{placeholder}); err == nil {
+	if _, err := taken.writeRegistrations(ctx, "attempt-1", record, []*corev1.Pod{placeholder}); err == nil {
 		t.Error("overwrote another pod's registration")
 	}
 	// A Kubernetes rank whose capture kept nothing.
-	if _, err := (&Agent{kubeClient: noServices(), dynClient: fakeDyn()}).writeRegistrations(ctx, map[string]string{}, []*corev1.Pod{placeholder}); err == nil {
+	if _, err := (&Agent{kubeClient: noServices(), dynClient: fakeDyn()}).writeRegistrations(ctx, "attempt-1", map[string]string{}, []*corev1.Pod{placeholder}); err == nil {
 		t.Error("restored a Kubernetes rank without its registration")
 	}
 	// An etcd rank needs nothing.
-	if _, err := (&Agent{}).writeRegistrations(ctx, map[string]string{}, []*corev1.Pod{kubeRank("b", "e", "u", "10.0.0.4", "etcd")}); err != nil {
+	if _, err := (&Agent{}).writeRegistrations(ctx, "attempt-1", map[string]string{}, []*corev1.Pod{kubeRank("b", "e", "u", "10.0.0.4", "etcd")}); err != nil {
 		t.Errorf("etcd rank: %v", err)
 	}
 	// No address yet.
 	noIP := kubeRank("b", "w-new", "u-new", "", "kubernetes")
-	if _, err := (&Agent{dynClient: fakeDyn(), kubeClient: k8sfake.NewSimpleClientset()}).writeRegistrations(ctx, record, []*corev1.Pod{noIP}); err == nil {
+	if _, err := (&Agent{dynClient: fakeDyn(), kubeClient: k8sfake.NewSimpleClientset()}).writeRegistrations(ctx, "attempt-1", record, []*corev1.Pod{noIP}); err == nil {
 		t.Error("wrote a registration without the placeholder's address")
 	}
 }
@@ -328,26 +328,26 @@ func TestWriteRegistrationsRefusesASecondReplica(t *testing.T) {
 	other := kubeRank("c", "w-3", "u-3", "10.0.0.4", "kubernetes")
 	kc := k8sfake.NewSimpleClientset(first, second, other)
 	a := &Agent{dynClient: fakeDyn(), kubeClient: kc}
-	if _, err := a.writeRegistrations(ctx, record, []*corev1.Pod{first}); err != nil {
+	if _, err := a.writeRegistrations(ctx, "attempt-1", record, []*corev1.Pod{first}); err != nil {
 		t.Fatal(err)
 	}
 	// Its own again: fine.
-	if _, err := a.writeRegistrations(ctx, record, []*corev1.Pod{first}); err != nil {
+	if _, err := a.writeRegistrations(ctx, "attempt-1", record, []*corev1.Pod{first}); err != nil {
 		t.Errorf("rewrite of its own: %v", err)
 	}
 	// Another replica of the same capture in the namespace: refused.
-	if _, err := a.writeRegistrations(ctx, record, []*corev1.Pod{second}); err == nil || !strings.Contains(err.Error(), "7965170713353809") {
+	if _, err := a.writeRegistrations(ctx, "attempt-1", record, []*corev1.Pod{second}); err == nil || !strings.Contains(err.Error(), "7965170713353809") {
 		t.Errorf("err = %v, want the shared instance ID refused", err)
 	}
 	// In another namespace the IDs are free: a frontend lists its own.
-	if _, err := a.writeRegistrations(ctx, record, []*corev1.Pod{other}); err != nil {
+	if _, err := a.writeRegistrations(ctx, "attempt-1", record, []*corev1.Pod{other}); err != nil {
 		t.Errorf("another namespace: %v", err)
 	}
 	// The first replica gone: its claim is taken over.
 	if err := kc.CoreV1().Pods("b").Delete(ctx, "w-1", metav1.DeleteOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := (&Agent{dynClient: fakeDyn(), kubeClient: kc}).writeRegistrations(ctx, record, []*corev1.Pod{second}); err != nil {
+	if _, err := (&Agent{dynClient: fakeDyn(), kubeClient: kc}).writeRegistrations(ctx, "attempt-1", record, []*corev1.Pod{second}); err != nil {
 		t.Errorf("after the holder went: %v", err)
 	}
 }
@@ -360,13 +360,13 @@ func TestClaimInstanceIDIsExclusive(t *testing.T) {
 	p2 := kubeRank("b", "w-2", "u-2", "10.0.0.3", "kubernetes")
 	kc := k8sfake.NewSimpleClientset(p1, p2)
 	a := &Agent{kubeClient: kc}
-	if err := a.claimInstanceID(ctx, p1, "42"); err != nil {
+	if err := a.claimInstanceID(ctx, "attempt-1", p1, "42"); err != nil {
 		t.Fatal(err)
 	}
-	if err := a.claimInstanceID(ctx, p2, "42"); err == nil {
+	if err := a.claimInstanceID(ctx, "attempt-1", p2, "42"); err == nil {
 		t.Error("a second live pod claimed the same instance ID")
 	}
-	if err := a.claimInstanceID(ctx, p1, "42"); err != nil {
+	if err := a.claimInstanceID(ctx, "attempt-1", p1, "42"); err != nil {
 		t.Errorf("its own claim again: %v", err)
 	}
 }
@@ -385,13 +385,13 @@ func TestWriteRegistrationsIgnoresTheTerminatingSource(t *testing.T) {
 	}
 	ph := kubeRank("a", "w-new", "u-new", "10.0.0.2", "kubernetes")
 	a := &Agent{dynClient: fakeDyn(cr), kubeClient: k8sfake.NewSimpleClientset(srcPod, ph)}
-	if _, err := a.writeRegistrations(ctx, record, []*corev1.Pod{ph}); err != nil {
+	if _, err := a.writeRegistrations(ctx, "attempt-1", record, []*corev1.Pod{ph}); err != nil {
 		t.Errorf("refused by the terminating source's registration: %v", err)
 	}
 	// The source still running (not terminating): refused.
 	srcPod.DeletionTimestamp = nil
 	b := &Agent{dynClient: fakeDyn(cr), kubeClient: k8sfake.NewSimpleClientset(srcPod, ph)}
-	if _, err := b.writeRegistrations(ctx, record, []*corev1.Pod{ph}); err == nil {
+	if _, err := b.writeRegistrations(ctx, "attempt-1", record, []*corev1.Pod{ph}); err == nil {
 		t.Error("restored beside the running pod that registers the same IDs")
 	}
 }
@@ -542,7 +542,7 @@ func TestWriteRegistrationsClaimsBeforeWritesAfter(t *testing.T) {
 	newLeader := containerModeRank("b", "lead-new", "u-L", "10.0.1.1")
 	newLeader.Spec.Containers[0].ReadinessProbe = &corev1.Probe{}
 	ph := []*corev1.Pod{newLeader, containerModeRank("b", "wkr-new", "u-W", "10.0.1.5")}
-	later, err := dst.writeRegistrations(ctx, record, ph)
+	later, err := dst.writeRegistrations(ctx, "attempt-1", record, ph)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -617,7 +617,7 @@ func TestWriteRegistrationsDeferredDualStackFollower(t *testing.T) {
 			if tc.dstV6 != "" {
 				dualStack(ph, tc.dstV6)
 			}
-			later, err := dst.writeRegistrations(ctx, record, []*corev1.Pod{ph})
+			later, err := dst.writeRegistrations(ctx, "attempt-1", record, []*corev1.Pod{ph})
 			if err == nil {
 				err = dst.writeRestoredRegistrations(ctx, later)
 			}
@@ -691,7 +691,7 @@ func TestWriteRegistrationsDecidesFromTheDestination(t *testing.T) {
 			}
 			dyn := fakeDyn()
 			dst := &Agent{dynClient: dyn, kubeClient: k8sfake.NewSimpleClientset(), log: logrus.New()}
-			later, err := dst.writeRegistrations(ctx, record, []*corev1.Pod{tc.dst()})
+			later, err := dst.writeRegistrations(ctx, "attempt-1", record, []*corev1.Pod{tc.dst()})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -765,7 +765,7 @@ func TestWriteRegistrationsAlwaysWaitsForTheRestore(t *testing.T) {
 	ph.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: ph.Spec.Containers[0].Name, Ready: true}}
 	dyn := fakeDyn()
 	dst := &Agent{dynClient: dyn, kubeClient: k8sfake.NewSimpleClientset(), log: logrus.New()}
-	later, err := dst.writeRegistrations(ctx, record, []*corev1.Pod{ph})
+	later, err := dst.writeRegistrations(ctx, "attempt-1", record, []*corev1.Pod{ph})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -806,7 +806,7 @@ func TestWriteRegistrationsMovesTheURLHostOnly(t *testing.T) {
 	}
 	dyn := fakeDyn()
 	dst := &Agent{dynClient: dyn, kubeClient: k8sfake.NewSimpleClientset(), log: logrus.New()}
-	later, err := dst.writeRegistrations(ctx, record, []*corev1.Pod{kubeRank("b", "wkr-new", "u-W", "127.0.0.1", "kubernetes")})
+	later, err := dst.writeRegistrations(ctx, "attempt-1", record, []*corev1.Pod{kubeRank("b", "wkr-new", "u-W", "127.0.0.1", "kubernetes")})
 	if err == nil {
 		err = dst.writeRestoredRegistrations(ctx, later)
 	}
@@ -859,7 +859,7 @@ func TestWriteRegistrationsMovesAnIPv4MappedAddress(t *testing.T) {
 	}
 	dyn := fakeDyn()
 	dst := &Agent{dynClient: dyn, kubeClient: k8sfake.NewSimpleClientset(), log: logrus.New()}
-	later, err := dst.writeRegistrations(ctx, record, []*corev1.Pod{kubeRank("b", "wkr-new", "u-W", "10.0.1.5", "kubernetes")})
+	later, err := dst.writeRegistrations(ctx, "attempt-1", record, []*corev1.Pod{kubeRank("b", "wkr-new", "u-W", "10.0.1.5", "kubernetes")})
 	if err == nil {
 		err = dst.writeRestoredRegistrations(ctx, later)
 	}
@@ -905,12 +905,12 @@ func TestWriteRegistrationsAfterRestoreKeyOnly(t *testing.T) {
 		}
 	}
 	ph := containerModeRank("b", "w", "u", "10.0.1.5")
-	if _, err := (&Agent{dynClient: fakeDyn(), kubeClient: k8sfake.NewSimpleClientset()}).writeRegistrations(ctx, legacy, []*corev1.Pod{ph}); err == nil {
+	if _, err := (&Agent{dynClient: fakeDyn(), kubeClient: k8sfake.NewSimpleClientset()}).writeRegistrations(ctx, "attempt-1", legacy, []*corev1.Pod{ph}); err == nil {
 		t.Error("a record read without the after-restore key restores the rank")
 	}
 	// Both keys for one rank: malformed.
 	both := map[string]string{fmt.Sprintf(kubeRegistrationKey, 0): "x", fmt.Sprintf(kubeRegistrationAfterRestoreKey, 0): "y"}
-	if _, err := (&Agent{dynClient: fakeDyn(), kubeClient: k8sfake.NewSimpleClientset()}).writeRegistrations(ctx, both, []*corev1.Pod{ph}); err == nil || !strings.Contains(err.Error(), "twice") {
+	if _, err := (&Agent{dynClient: fakeDyn(), kubeClient: k8sfake.NewSimpleClientset()}).writeRegistrations(ctx, "attempt-1", both, []*corev1.Pod{ph}); err == nil || !strings.Contains(err.Error(), "twice") {
 		t.Errorf("both keys: %v", err)
 	}
 }
@@ -1055,7 +1055,7 @@ func TestWriteRegistrationsBoundsThePreflight(t *testing.T) {
 	dyn := &deadlineDyn{Interface: fakeDyn(), stallGet: "wkr-new"}
 	dst := &Agent{dynClient: dyn, kubeClient: k8sfake.NewSimpleClientset(), log: logrus.New()}
 	start := time.Now()
-	if _, err := dst.writeRegistrations(ctx, record, []*corev1.Pod{kubeRank("b", "wkr-new", "u-W", "10.0.1.5", "kubernetes")}); err == nil {
+	if _, err := dst.writeRegistrations(ctx, "attempt-1", record, []*corev1.Pod{kubeRank("b", "wkr-new", "u-W", "10.0.1.5", "kubernetes")}); err == nil {
 		t.Error("a stalled check before the restore passed")
 	}
 	if d := time.Since(start); d > 5*time.Second {

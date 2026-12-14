@@ -323,6 +323,9 @@ type pendingRegistration struct {
 	// (claimRank), released if the restore is not published
 	// (releaseClaimsOf).
 	claims []string
+	// attempt is the restore attempt that holds claims: a claim is
+	// released only while it is still that attempt's (releaseInstanceID).
+	attempt string
 }
 
 // writeRegistrations prepares, for every rank of a group restore, the
@@ -331,7 +334,9 @@ type pendingRegistration struct {
 // addresses and claims their instance IDs, and returns them for
 // writeRestoredRegistrations once the restore succeeded. None is written
 // before: a placeholder can look ready while its engine is not restored.
-func (a *Agent) writeRegistrations(ctx context.Context, record map[string]string, ranks []*corev1.Pod) ([]pendingRegistration, error) {
+// The claims are attempt's (claimInstanceID): another attempt on the same
+// pods takes them over, and this one's undo then leaves them.
+func (a *Agent) writeRegistrations(ctx context.Context, attempt string, record map[string]string, ranks []*corev1.Pod) ([]pendingRegistration, error) {
 	kept := make([]*rankRegistrations, len(ranks))
 	tos := make([]podIdentity, len(ranks))
 	var group []capturedMember
@@ -404,7 +409,7 @@ func (a *Agent) writeRegistrations(ctx context.Context, record map[string]string
 			if err != nil {
 				return nil, fmt.Errorf("rank %d: %w", i, err)
 			}
-			ranksRegs[j] = append(ranksRegs[j], pendingRegistration{pod: p, name: p.Name + o.Suffix, controller: o.Controller, spec: spec})
+			ranksRegs[j] = append(ranksRegs[j], pendingRegistration{pod: p, name: p.Name + o.Suffix, controller: o.Controller, spec: spec, attempt: attempt})
 		}
 	}
 	for j, i := range at {
@@ -414,7 +419,7 @@ func (a *Agent) writeRegistrations(ctx context.Context, record map[string]string
 	}
 	var later []pendingRegistration
 	for j, i := range at {
-		ids, err := a.claimRank(ctx, ranks[i], *kept[i])
+		ids, err := a.claimRank(ctx, attempt, ranks[i], *kept[i])
 		for k := range ranksRegs[j] {
 			ranksRegs[j][k].claims = ids
 		}
@@ -461,23 +466,23 @@ func (a *Agent) registrationsFree(ctx context.Context, p *corev1.Pod, regs rankR
 // registrationAttemptTimeout, and returns the IDs it claimed, those
 // before a failure included, for the caller to release
 // (releaseClaimsOf).
-func (a *Agent) claimRank(ctx context.Context, p *corev1.Pod, regs rankRegistrations) ([]string, error) {
+func (a *Agent) claimRank(ctx context.Context, attempt string, p *corev1.Pod, regs rankRegistrations) ([]string, error) {
 	ctx, cancel := context.WithTimeout(ctx, registrationAttemptTimeout)
 	defer cancel()
-	return a.instanceIDsFree(ctx, p, regs)
+	return a.instanceIDsFree(ctx, attempt, p, regs)
 }
 
 // releaseClaimsOf takes back the instance claims of regs (claimRank),
-// each only while its pod still holds it: the undo of a restore that is
-// not published. A claim that cannot be removed is logged; it goes with
-// its pod.
+// each only while its attempt still holds it: the undo of a restore that
+// is not published. A claim that cannot be removed is logged; it goes
+// with its pod.
 func (a *Agent) releaseClaimsOf(ctx context.Context, regs []pendingRegistration) {
 	done := map[string]bool{}
 	for _, r := range regs {
 		for _, id := range r.claims {
 			if k := string(r.pod.UID) + "/" + id; !done[k] {
 				done[k] = true
-				if err := a.releaseInstanceID(ctx, r.pod, id); err != nil && a.log != nil {
+				if err := a.releaseInstanceID(ctx, r.attempt, r.pod, id); err != nil && a.log != nil {
 					a.log.WithError(err).WithField("pod", r.pod.Namespace+"/"+r.pod.Name).Warn("Kubernetes discovery: cannot release an instance claim of a restore that was not published; it goes with its pod")
 				}
 			}
@@ -485,10 +490,12 @@ func (a *Agent) releaseClaimsOf(ctx context.Context, regs []pendingRegistration)
 	}
 }
 
-// releaseInstanceID removes p's claim of instance id, if p still holds
-// it: deleted with the UID and version read, so a claim another pod took
-// since is kept.
-func (a *Agent) releaseInstanceID(ctx context.Context, p *corev1.Pod, id string) error {
+// releaseInstanceID removes attempt's claim of instance id for p, if
+// that attempt still holds it: a claim is the attempt's, not the pod's,
+// so one another attempt on the same pod took over (claimInstanceID) is
+// kept, as is one another pod took. It is deleted with the UID and
+// version read, so a takeover between the read and the delete keeps it.
+func (a *Agent) releaseInstanceID(ctx context.Context, attempt string, p *corev1.Pod, id string) error {
 	ctx, cancel := context.WithTimeout(ctx, registrationAttemptTimeout)
 	defer cancel()
 	api := a.kubeClient.CoreV1().ConfigMaps(p.Namespace)
@@ -499,8 +506,11 @@ func (a *Agent) releaseInstanceID(ctx context.Context, p *corev1.Pod, id string)
 	if err != nil {
 		return fmt.Errorf("release instance %s: %w", id, err)
 	}
-	if !slices.ContainsFunc(cur.OwnerReferences, func(r metav1.OwnerReference) bool { return r.UID == p.UID }) {
+	if !claimHeldBy(cur, p, attempt) {
 		return nil
+	}
+	if claimReleaseReadHook != nil {
+		claimReleaseReadHook()
 	}
 	uid, rv := cur.UID, cur.ResourceVersion
 	err = api.Delete(ctx, cur.Name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &uid, ResourceVersion: &rv}})
@@ -650,7 +660,7 @@ func podIPsOf(pod *corev1.Pod) []string {
 }
 
 // writeGroupRegistrations is writeRegistrations for group record key.
-func (c *criuAutoRestorer) writeGroupRegistrations(ctx context.Context, key string, ranks []*corev1.Pod) ([]pendingRegistration, error) {
+func (c *criuAutoRestorer) writeGroupRegistrations(ctx context.Context, attempt, key string, ranks []*corev1.Pod) ([]pendingRegistration, error) {
 	needed := false
 	for _, p := range ranks {
 		needed = needed || kubeDiscoveryRank(p)
@@ -662,7 +672,7 @@ func (c *criuAutoRestorer) writeGroupRegistrations(ctx context.Context, key stri
 		}
 		return nil, fmt.Errorf("group record: %w", err)
 	}
-	return c.a.writeRegistrations(ctx, cm.Data, ranks)
+	return c.a.writeRegistrations(ctx, attempt, cm.Data, ranks)
 }
 
 // instanceIDsFree fails when another live pod of p's namespace answers
@@ -679,14 +689,14 @@ func (c *criuAutoRestorer) writeGroupRegistrations(ctx context.Context, key stri
 // replacement is admitted, and its objects outlive it until the garbage
 // collector removes them. It returns the IDs it claimed, those before a
 // failure included.
-func (a *Agent) instanceIDsFree(ctx context.Context, p *corev1.Pod, regs rankRegistrations) ([]string, error) {
+func (a *Agent) instanceIDsFree(ctx context.Context, attempt string, p *corev1.Pod, regs rankRegistrations) ([]string, error) {
 	ids, err := rankInstanceIDs(regs)
 	if err != nil {
 		return nil, err
 	}
 	var claimed []string
 	for _, id := range ids {
-		if err := a.claimInstanceID(ctx, p, id); err != nil {
+		if err := a.claimInstanceID(ctx, attempt, p, id); err != nil {
 			return claimed, err
 		}
 		claimed = append(claimed, id)
@@ -778,11 +788,30 @@ func (a *Agent) instanceIDsUnregistered(ctx context.Context, p *corev1.Pod, ids 
 // in a namespace for the pod that owns it.
 const instanceClaimPrefix = "nvsnap-dynamo-instance-"
 
-// claimInstanceID makes p the holder of instance ID id in its namespace:
-// a ConfigMap of that name, owned by p, so it goes when p goes. Creating
-// it is atomic; one a pod gone or terminating holds is taken over with a
-// compare-and-swap update. Held by another live pod, it fails.
-func (a *Agent) claimInstanceID(ctx context.Context, p *corev1.Pod, id string) error {
+// instanceClaimAttempt is the claim's data key naming the restore attempt
+// that holds it (claimInstanceID).
+const instanceClaimAttempt = "attempt"
+
+// claimReleaseReadHook, when set (tests), runs in releaseInstanceID between the
+// read of a claim and its delete.
+var claimReleaseReadHook func()
+
+// claimHeldBy reports whether cm is p's claim for attempt: owned by p and
+// naming attempt.
+func claimHeldBy(cm *corev1.ConfigMap, p *corev1.Pod, attempt string) bool {
+	return cm.Data[instanceClaimAttempt] == attempt &&
+		slices.ContainsFunc(cm.OwnerReferences, func(r metav1.OwnerReference) bool { return r.UID == p.UID })
+}
+
+// claimInstanceID makes attempt, restoring p, the holder of instance ID
+// id in p's namespace: a ConfigMap of that name, owned by p, so it goes
+// when p goes, naming attempt. Creating it is atomic. A claim is the
+// attempt's, not the pod's: one an earlier attempt on p holds is taken
+// over, so that attempt's undo (releaseInstanceID) leaves it; one this
+// attempt holds is kept. One a pod gone or terminating holds is taken
+// over too. A takeover is a compare-and-swap update: one that loses a
+// race fails. Held by another live pod, it fails.
+func (a *Agent) claimInstanceID(ctx context.Context, attempt string, p *corev1.Pod, id string) error {
 	if a.kubeClient == nil {
 		return fmt.Errorf("no Kubernetes client")
 	}
@@ -792,7 +821,7 @@ func (a *Agent) claimInstanceID(ctx context.Context, p *corev1.Pod, id string) e
 		Name: name, Namespace: p.Namespace,
 		Labels:          map[string]string{"app.kubernetes.io/managed-by": "nvsnap"},
 		OwnerReferences: []metav1.OwnerReference{{APIVersion: "v1", Kind: "Pod", Name: p.Name, UID: p.UID, BlockOwnerDeletion: &no}},
-	}, Data: map[string]string{"pod": p.Name}}
+	}, Data: map[string]string{"pod": p.Name, instanceClaimAttempt: attempt}}
 	api := a.kubeClient.CoreV1().ConfigMaps(p.Namespace)
 	_, err := api.Create(ctx, cm, metav1.CreateOptions{})
 	if err == nil {
@@ -805,21 +834,24 @@ func (a *Agent) claimInstanceID(ctx context.Context, p *corev1.Pod, id string) e
 	if err != nil {
 		return fmt.Errorf("claim instance %s: %w", id, err)
 	}
-	for _, r := range cur.OwnerReferences {
-		if r.UID == p.UID {
-			return nil // this pod's, from an earlier attempt
+	if claimHeldBy(cur, p, attempt) {
+		return nil // this attempt's already
+	}
+	from := "from a pod that is gone"
+	if slices.ContainsFunc(cur.OwnerReferences, func(r metav1.OwnerReference) bool { return r.UID == p.UID }) {
+		from = "from an earlier attempt on its pod"
+	} else {
+		live, err := a.ownerLive(ctx, p, p.Namespace, cur.OwnerReferences)
+		if err != nil {
+			return err
 		}
-	}
-	live, err := a.ownerLive(ctx, p, p.Namespace, cur.OwnerReferences)
-	if err != nil {
-		return err
-	}
-	if live {
-		return fmt.Errorf("instance %s of the capture is held by pod %s (another replica restored from the same capture)", id, cur.Data["pod"])
+		if live {
+			return fmt.Errorf("instance %s of the capture is held by pod %s (another replica restored from the same capture)", id, cur.Data["pod"])
+		}
 	}
 	cm.ResourceVersion = cur.ResourceVersion
 	if _, err := api.Update(ctx, cm, metav1.UpdateOptions{}); err != nil {
-		return fmt.Errorf("claim instance %s from a pod that is gone: %w", id, err)
+		return fmt.Errorf("claim instance %s %s: %w", id, from, err)
 	}
 	return nil
 }

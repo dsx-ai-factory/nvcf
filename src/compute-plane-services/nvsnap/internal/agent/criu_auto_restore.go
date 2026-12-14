@@ -358,7 +358,10 @@ func (c *criuAutoRestorer) restore(ctx context.Context, ns, pod string, uid type
 			if gerr != nil {
 				return fmt.Errorf("%w: placeholder: %w", errCheckpointUnavailable, gerr)
 			}
-			later, werr := c.writeGroupRegistrations(rctx, groupKey, []*corev1.Pod{p})
+			// A lone restore has no attempt token of its own (a group's is
+			// beginAttemptToken's): this call's nonce names the attempt that
+			// holds the instance claims (claimInstanceID).
+			later, werr := c.writeGroupRegistrations(rctx, newGroupWriteToken(), groupKey, []*corev1.Pod{p})
 			if werr != nil {
 				return fmt.Errorf("%w: registrations: %w", errCheckpointUnavailable, werr)
 			}

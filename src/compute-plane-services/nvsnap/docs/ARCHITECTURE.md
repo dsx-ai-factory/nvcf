@@ -523,8 +523,17 @@ is a group record: a ConfigMap naming every member's checkpoint
    instance IDs are claimed, and the claims are all or none: a claim that
    fails takes back those before it, and a restore that is not published
    (refused, failed, or undone) releases them, the publication's undo
-   among them (`releaseClaimsOf`, `restorePublish.claims`). So a refused
-   restore never leaves a claim that refuses a later one. A write that still fails after 30 s fails the
+   among them (`releaseClaimsOf`, `restorePublish.claims`; that undo runs
+   after the publication's other undos and before the restore's own end).
+   So a refused restore never leaves a claim that refuses a later one. A
+   claim is held by the restore attempt that took it, not by its pod: the
+   claim names the attempt (a group restore's attempt token, a lone
+   restore's own nonce, a namespace restore's record). A later attempt on
+   the same pod takes the claim over with a compare-and-swap update, and
+   an attempt's release deletes a claim only while it still names that
+   attempt, bound to the claim's UID and version, so an earlier attempt
+   that ends unpublished never frees a claim a later one holds
+   (`claimInstanceID`, `releaseInstanceID`). A write that still fails after 30 s fails the
    restore (`internal/agent/kube_discovery.go` `writeRegistrations`,
    `writeRestoredRegistrations`, `unregisterRestored`).
    A restore is restored only once its commit lands

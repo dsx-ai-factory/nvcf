@@ -129,7 +129,7 @@ func (b *crossBed) holdInstance(t *testing.T, ns string) {
 	if _, err := b.kc.CoreV1().Pods(ns).Create(ctx, holder, metav1.CreateOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	if err := b.a.claimInstanceID(ctx, holder, "7965170713353809"); err != nil {
+	if err := b.a.claimInstanceID(ctx, "attempt-1", holder, "7965170713353809"); err != nil {
 		t.Fatal(err)
 	}
 }

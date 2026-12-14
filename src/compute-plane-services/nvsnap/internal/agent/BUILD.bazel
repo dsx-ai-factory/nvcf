@@ -238,6 +238,7 @@ go_test(
         "cgroup_threaded_test.go",
         "checkpoint_reaper_test.go",
         "checkpoint_spread_test.go",
+        "claim_attempt_test.go",
         "client_limits_test.go",
         "cold_start_test.go",
         "companion_tools_test.go",

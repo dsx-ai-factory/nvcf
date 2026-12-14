@@ -2790,7 +2790,7 @@ func (c *criuAutoRestorer) restoreGroup(ctx context.Context, leader *corev1.Pod,
 	// written, the instance starts cold rather than restore unreachable.
 	// A rank whose container is ready while it is a placeholder gets its
 	// registration only after the restore (kube_discovery.go).
-	later, err := c.writeGroupRegistrations(ctx, key, ranks)
+	later, err := c.writeGroupRegistrations(ctx, token, key, ranks)
 	if err != nil {
 		c.failRanks(ctx, leader, key, ranks, false, fmt.Errorf("registrations: %w", err), log)
 		return

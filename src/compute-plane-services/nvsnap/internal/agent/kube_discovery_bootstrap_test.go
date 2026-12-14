@@ -193,7 +193,7 @@ func TestWriteRegistrationsMovesThePodsNames(t *testing.T) {
 	dst := &Agent{dynClient: dyn, kubeClient: k8sfake.NewSimpleClientset(), log: logrus.New()}
 	ph := kubeRank("b", "wkr-new", "u-W", "10.0.1.5", "kubernetes")
 	ph.Spec.Subdomain, ph.Spec.NodeName = "grp", "node-b"
-	later, err := dst.writeRegistrations(ctx, record, []*corev1.Pod{ph})
+	later, err := dst.writeRegistrations(ctx, "attempt-1", record, []*corev1.Pod{ph})
 	if err == nil {
 		err = dst.writeRestoredRegistrations(ctx, later)
 	}

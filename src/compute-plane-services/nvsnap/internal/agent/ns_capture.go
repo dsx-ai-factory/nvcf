@@ -2108,7 +2108,17 @@ func (a *Agent) writeNamespaceRegistrations(ctx context.Context, rec nscapture.R
 		}
 		ranks = append(ranks, p)
 	}
-	return a.writeRegistrations(ctx, data, ranks)
+	// One attempt for the session (nsClaimAttempt): both its calls, and
+	// every driver of it, hold the same claims. It never releases them;
+	// they go with the placeholders a rollback deletes.
+	return a.writeRegistrations(ctx, nsClaimAttempt(rec), data, ranks)
+}
+
+// nsClaimAttempt is the attempt that holds a namespace restore's instance
+// claims (claimInstanceID): the session's record, the same for every
+// driver of it.
+func nsClaimAttempt(rec nscapture.Record) string {
+	return "namespace/" + rec.Key
 }
 
 // nsRestoreRefusal is why pod may not restore checkpoint id from v2

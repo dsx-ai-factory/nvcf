@@ -502,6 +502,9 @@ type loneSweepRun struct {
 	dyn       *dynamicfake.FakeDynamicClient
 	deletes   map[types.UID]int
 	group     map[string]string
+	// claimAttempts is the attempt each instance claim named while the
+	// restore ran (claimAttempts).
+	claimAttempts []string
 	// undoFaulted: the undo of the group record was failed too.
 	undoFaulted bool
 	// localRecorded: the agent's record of the restore is left;
@@ -600,6 +603,7 @@ func runLoneSweepWith(t *testing.T, at int, kind faultKind, lf loneFaults) loneS
 	t.Cleanup(func() { restoreForRequest = prev })
 	restoreForRequest = func(*Agent, context.Context, RestoreRequest) (*RestoreResult, error) {
 		run.before = recordData(kc, criuGroupConfigMapName("k1"))
+		run.claimAttempts = claimAttempts(t, kc)
 		w.arm()
 		if lf.restore != nil {
 			return nil, lf.restore
@@ -963,6 +967,71 @@ func claimsLeft(t *testing.T, kc *k8sfake.Clientset) []string {
 		}
 	}
 	return out
+}
+
+// claimAttempts is the attempt (instanceClaimAttempt) each instance claim
+// in kc names.
+func claimAttempts(t *testing.T, kc *k8sfake.Clientset) []string {
+	t.Helper()
+	cms, err := kc.CoreV1().ConfigMaps("").List(context.Background(), metav1.ListOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []string
+	for _, cm := range cms.Items {
+		if strings.HasPrefix(cm.Name, instanceClaimPrefix) {
+			out = append(out, cm.Data[instanceClaimAttempt])
+		}
+	}
+	return out
+}
+
+// The instance claims a restore takes name its attempt (#4187 review E1):
+// a group restore's, its attempt token, the one its ranks' restore claims
+// name; a lone restore's, a nonce of its own, so two restores of one pod
+// are two attempts.
+func TestRestorePublish_TheClaimsNameTheRestoreAttempt(t *testing.T) {
+	f := newPublishFixture(t, nil, nil)
+	saved := restoreInstance
+	t.Cleanup(func() { restoreInstance = saved })
+	ran := false
+	restoreInstance = func(*Agent, context.Context, GroupRestoreRequest, *logrus.Entry) (*GroupRestoreResult, error) {
+		ran = true
+		pods, err := f.kc.CoreV1().Pods("fn").List(context.Background(), metav1.ListOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		tokens := map[string]bool{}
+		for _, p := range pods.Items {
+			if _, tok, ok := strings.Cut(p.Annotations[restoreClaimAnnotation], " "); ok {
+				tokens[tok] = true
+			}
+		}
+		got := claimAttempts(t, f.kc)
+		if len(tokens) != 1 || len(got) == 0 {
+			t.Fatalf("ranks' attempt tokens %v, instance claims' attempts %v: want one token and claims", tokens, got)
+		}
+		for _, a := range got {
+			if !tokens[a] {
+				t.Errorf("an instance claim names attempt %q, want the group restore's token %v", a, tokens)
+			}
+		}
+		return nil, errors.New("restore failed")
+	}
+	f.run(t)
+	if !ran {
+		t.Fatal("the group restore did not run")
+	}
+	r1 := runLoneSweepWith(t, 0, faultError, loneFaults{restore: errors.New("restore failed")})
+	r2 := runLoneSweepWith(t, 0, faultError, loneFaults{restore: errors.New("restore failed")})
+	if len(r1.claimAttempts) == 0 || len(r2.claimAttempts) == 0 {
+		t.Fatalf("lone restores ran with claims %v, %v: want claims", r1.claimAttempts, r2.claimAttempts)
+	}
+	for _, a := range r1.claimAttempts {
+		if a == "" || slices.Contains(r2.claimAttempts, a) {
+			t.Errorf("two lone restores of one pod name attempts %v and %v: want two attempts", r1.claimAttempts, r2.claimAttempts)
+		}
+	}
 }
 
 // A restore that fails before it publishes, a group's or a lone rank's,

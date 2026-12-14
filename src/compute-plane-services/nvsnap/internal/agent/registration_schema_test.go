@@ -480,7 +480,7 @@ func TestRegistrationSchema_CaptureRecordsAnUnknownLeaf(t *testing.T) {
 	}
 	for _, ns := range []string{"a", "b"} {
 		dst := &Agent{kubeClient: noServices(), dynClient: fakeDyn(), log: logrus.New()}
-		_, err := dst.writeRegistrations(ctx, record, []*corev1.Pod{kubeRank(ns, "w-new", "u-new", "10.0.0.9", "kubernetes")})
+		_, err := dst.writeRegistrations(ctx, "attempt-1", record, []*corev1.Pod{kubeRank(ns, "w-new", "u-new", "10.0.0.9", "kubernetes")})
 		if err == nil || !strings.Contains(err.Error(), "REGISTRATION_SCHEMA_UNKNOWN") {
 			t.Errorf("restore into %s: err %v; want REGISTRATION_SCHEMA_UNKNOWN", ns, err)
 		}
