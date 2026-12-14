@@ -1675,7 +1675,7 @@ static int fabric_exchange(const int *pids, int n, char *remap, size_t len)
 
 /* TOOL_HOOK (defined before finish_result): "locked" in suspend and in a
  * resume with no holder, between the run lock and the markers' check
- * under it; "checked" and "send" in signal_holder, after the caller
+ * under it; "checked" and "send" in signal_holder_locked, after the caller
  * checked the group, and before the signal; "sent" after it, before the
  * reply is read; "mismatch" when the reply read is not this request's;
  * "preflight" in the holder between its state read of a pid and the
@@ -3481,7 +3481,7 @@ static int suspend(const int *pids, int n, unsigned timeout_ms)
     return 0;
 }
 
-static int signal_holder(const int *pids, int sig, unsigned timeout_s, int vh, unsigned long long vhs);
+static int signal_holder(const int *pids, int n, int sig, unsigned timeout_s, int vh, unsigned long long vhs);
 
 /* The one holder of the group pids: 1 with *h, *hs (its pid and start
  * time) if pids[0] has a marker and every pid one of the same holder, and
@@ -3543,7 +3543,7 @@ static int resume(const int *pids, int n, unsigned timeout_s)
         /* The stop failed after the suspend: the holder resumes and opens
          * at once, so the caller learns this node was not held. */
         if (sync_open_ms) printf("sync-open: only after stop; " SYNC_OPEN_UNSYNCED "\n"), res_unsynced = 1;
-        return signal_holder(pids, SIGUSR1, timeout_s, h, hs);
+        return signal_holder(pids, n, SIGUSR1, timeout_s, h, hs);
     }
     /* No holder: no other run may be suspending these pids meanwhile. */
     if (pids_lock(pids, n) < 0) return -1;
@@ -3579,7 +3579,7 @@ static int resume(const int *pids, int n, unsigned timeout_s)
  * holder is not signalled at all. The request carries a random id (the
  * signal's value); its reply, req-<id>.reply, says the operation and the
  * id, and only this caller reads and removes it. */
-static int signal_holder(const int *pids, int sig, unsigned timeout_s, int vh, unsigned long long vhs)
+static int signal_holder_locked(const int *pids, int sig, unsigned timeout_s, int vh, unsigned long long vhs)
 {
     const char *op = sig == SIGUSR2 ? "stop" : "resume";
     char path[256], reply[64], log[256];
@@ -3724,6 +3724,39 @@ static int signal_holder(const int *pids, int sig, unsigned timeout_s, int vh, u
         return -1;
     }
     return 0;
+}
+
+/* Standard signals can coalesce, losing a request id. Allow one caller
+ * from the identity check through the reply. group_holder checked the
+ * whole group, so even callers listing its members in another order lock
+ * the same marker. The next holder writes a new marker. A caller that
+ * exits or times out leaves no lock behind. */
+static int signal_holder(const int *pids, int n, int sig, unsigned timeout_s, int vh, unsigned long long vhs)
+{
+    int first = pids[0];
+    for (int i = 1; i < n; i++)
+        if (pids[i] < first) first = pids[i];
+    char path[64];
+    state_path(path, sizeof(path), first, "holder");
+    int fd = state_open(path, O_RDONLY | O_NONBLOCK);
+    if (fd < 0) {
+        int e = errno;
+        fprintf(stderr, "cannot open holder marker %s: %s\n", path, strerror(e));
+        set_result("refused", "unknown", e == ENOENT ? "holder" : "state");
+        return -1;
+    }
+    int r;
+    while ((r = flock(fd, LOCK_EX | LOCK_NB)) != 0 && errno == EINTR) {}
+    if (r != 0) {
+        int e = errno;
+        close(fd);
+        fprintf(stderr, "cannot lock holder marker %s: %s\n", path, strerror(e));
+        set_result("refused", "unknown", e == EWOULDBLOCK ? "busy" : "internal");
+        return -1;
+    }
+    r = signal_holder_locked(pids, sig, timeout_s, vh, vhs);
+    close(fd);
+    return r;
 }
 
 static int parse_pid(const char *s, int *out)
@@ -4176,7 +4209,7 @@ static int run(int argc, char **argv)
             fprintf(stderr, "pid=%d is not suspended (no holder marker)\n", pids[0]);
             set_result("refused", "unknown", "holder");
         }
-        failures = g <= 0 || signal_holder(pids, SIGUSR2, 60, h, hs) < 0;
+        failures = g <= 0 || signal_holder(pids, n, SIGUSR2, 60, h, hs) < 0;
         free(pids);
         return failures;
     }
