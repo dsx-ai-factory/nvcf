@@ -31,6 +31,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/cachedirlayout"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/treecopy"
 )
 
@@ -138,6 +139,9 @@ func (l *Local) Put(ctx context.Context, hash string, sources []CaptureSource, m
 		}
 		dst := filepath.Join(treeRoot, src.DstSubpath)
 		copier := treecopy.NewCopier(src.Excludes, nil)
+		if src.SkipCredentials {
+			copier.SetSkip(cachedirlayout.CredentialFile)
+		}
 		bytes, files, copyErr := copier.Copy(ctx, src.SrcPath, dst)
 		if copyErr != nil {
 			return Manifest{}, fmt.Errorf("copy %s → %s: %w", src.SrcPath, src.DstSubpath, copyErr)

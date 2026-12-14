@@ -43,6 +43,7 @@ go_test(
         "ext1214_precheck_test.go",
         "orchestrator_test.go",
         "pidresolver_test.go",
+        "r6ad_credentials_test.go",
         "role_test.go",
         "s2_guard_test.go",
         "watcher_test.go",
@@ -69,6 +70,7 @@ go_test(
         "watcher.go",
         "watcher_test.go",
         "ext1214_precheck_test.go",
+        "r6ad_credentials_test.go",
     ],
     deps = [
         "//src/compute-plane-services/nvsnap/internal/checkpointstore",

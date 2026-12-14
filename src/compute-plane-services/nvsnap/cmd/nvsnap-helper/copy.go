@@ -16,6 +16,8 @@ import (
 	"syscall"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/cachedirlayout"
 )
 
 // Every write of both seeds (the merge seed and a generation's tree) goes
@@ -204,6 +206,16 @@ func copyInto(src string, dst *beneath, tmp int, o copyOpts) error {
 		rel, _ := filepath.Rel(src, p)
 		if rel == genRootName && d.IsDir() {
 			return fs.SkipDir // the helper's own place in the destination
+		}
+		if rel != "." && cachedirlayout.CredentialFile(filepath.ToSlash(rel)) {
+			// Never installed, whatever capture holds it: a generation's
+			// seed and an exact one (which must match the dump) are
+			// refused, a merge seed leaves it out.
+			fail(fmt.Errorf("%s is a credential file; not seeded", rel), o.strict || o.exact)
+			if d.IsDir() {
+				return fs.SkipDir
+			}
+			return nil
 		}
 		defer afterCopyEntry(rel)
 		info, err := d.Info()

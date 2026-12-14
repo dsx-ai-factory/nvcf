@@ -167,18 +167,30 @@ func cacheEnvSafe(e corev1.EnvVar, root string) bool {
 	if !filepath.IsAbs(e.Value) || err != nil || rel == ".." || strings.HasPrefix(rel, "../") {
 		return true
 	}
-	return cachedirPathSafe(e.Name, filepath.ToSlash(rel))
+	return cachedirPathSafe(e.Name, filepath.ToSlash(rel), false)
 }
 
 // cachedirPathSafe reports whether env name may point at rel, a path in
-// the cachedir volume: in the model subtree (never captured nor seeded),
-// a compile cache at its own place, or a scratch place of its own (never
-// captured nor seeded).
-func cachedirPathSafe(name, rel string) bool {
+// the cachedir volume: a compile cache at its own place, a scratch place
+// of its own, or the model subtree. The model subtree is safe for any
+// name only to a capture of the compile caches (the CRIU fallback's).
+// A capture of the whole volume (whole: the rootfs watcher's) holds it,
+// and its pods run with HF_HOME there: only a model name at the model
+// place itself (CachedirModelDirs) may point there; a credential file
+// the engine keeps there is not captured (cachedirlayout.CredentialFile).
+func cachedirPathSafe(name, rel string, whole bool) bool {
 	under := func(rel, d string) bool { return rel == d || strings.HasPrefix(rel, d+"/") }
 	d, s := CachedirCompileDirs[name], CachedirScratchDirs[name]
-	return under(rel, "model") || d != "" && under(rel, d) || s != "" && under(rel, s)
+	model := under(rel, "model")
+	if whole {
+		model = CachedirModelDirs[name] != "" && rel == CachedirModelDirs[name]
+	}
+	return model || d != "" && under(rel, d) || s != "" && under(rel, s)
 }
+
+// CachedirModelDirs are the env names the cachedir template points at its
+// model subtree, each at its place (defaultCacheEnvTemplate).
+var CachedirModelDirs = map[string]string{"HF_HOME": "model", "NIM_CACHE_PATH": "model"}
 
 // expandEnvRefs expands s as the kubelet expands a container's env value:
 // $(NAME) of a name in defined is its value, $$ is $, and anything else,
@@ -240,8 +252,9 @@ type CachedirDenial struct{ Name, Path string }
 // A value from a reference (valueFrom, envFrom: a Secret, a ConfigMap, a
 // pod field) is not known here and is not judged, nor what refers to it;
 // the capture judges the values the processes run with
-// (CachedirJudge, agent cachedirDenials).
-func CachedirEnvDenied(pod *corev1.Pod) []CachedirDenial {
+// (CachedirJudge, agent cachedirDenials). whole judges for a capture of
+// the whole volume (cachedirPathSafe).
+func CachedirEnvDenied(pod *corev1.Pod, whole bool) []CachedirDenial {
 	var out []CachedirDenial
 	cs := append(append([]corev1.Container{}, pod.Spec.InitContainers...), pod.Spec.Containers...)
 	for i := range cs {
@@ -262,7 +275,7 @@ func CachedirEnvDenied(pod *corev1.Pod) []CachedirDenial {
 			env = append(env, corev1.EnvVar{Name: e.Name, Value: v})
 		}
 		// The kubelet passes the working directory to the runtime as written.
-		out = append(out, CachedirJudge(c.VolumeMounts, env, c.WorkingDir)...)
+		out = append(out, CachedirJudge(c.VolumeMounts, env, c.WorkingDir, whole)...)
 	}
 	return out
 }
@@ -287,7 +300,7 @@ func CachedirMounts(c *corev1.Container) []corev1.VolumeMount {
 // path on a cachedir mount whose subtree cannot be resolved (it refers to
 // a name whose last binding is not known: ValueFrom, or none) denies. A
 // binding with ValueFrom is a value not known here, and is not judged.
-func CachedirJudge(mounts []corev1.VolumeMount, env []corev1.EnvVar, workingDir string) []CachedirDenial {
+func CachedirJudge(mounts []corev1.VolumeMount, env []corev1.EnvVar, workingDir string, whole bool) []CachedirDenial {
 	final, order := map[string]corev1.EnvVar{}, []string{}
 	for _, e := range env {
 		if _, ok := final[e.Name]; !ok {
@@ -318,7 +331,7 @@ func CachedirJudge(mounts []corev1.VolumeMount, env []corev1.EnvVar, workingDir 
 		switch {
 		case !known:
 			out = append(out, CachedirDenial{Name: name, Path: "(subtree unresolved)"})
-		case in && !cachedirPathSafe(name, rel):
+		case in && !cachedirPathSafe(name, rel, whole):
 			out = append(out, CachedirDenial{Name: name, Path: rel})
 		}
 	}
@@ -650,7 +663,7 @@ func (m *Mutator) cacheDirPatchesKeeping(pod *corev1.Pod, keep map[string]bool) 
 	for _, p := range subdirs {
 		pc.VolumeMounts = append(pc.VolumeMounts, p.Value.(corev1.VolumeMount)) //nolint:forcetypeassert // cacheDirSubdirMounts adds mounts
 	}
-	if denied := CachedirEnvDenied(probe); len(denied) > 0 {
+	if denied := CachedirEnvDenied(probe, false); len(denied) > 0 {
 		names := make([]string, 0, len(denied))
 		for _, d := range denied {
 			names = append(names, d.Name)

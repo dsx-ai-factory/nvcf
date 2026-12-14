@@ -1,0 +1,71 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+package rootfsonly
+
+import (
+	"context"
+	"io/fs"
+	"path/filepath"
+	"slices"
+	"testing"
+
+	corev1 "k8s.io/api/core/v1"
+)
+
+// Re-sweep of 6ad102c28 (P1-1): the cachedir capture takes the whole
+// volume, model subtree and root included, and a follower mounts it with
+// HF_HOME in its model subtree. A login at run time writes the token
+// there with no env to judge. No credential file a tool keeps is
+// captured, wherever it is; everything else is.
+func TestCachedirCaptureLeavesOutCredentialFiles(t *testing.T) {
+	env := newOrchTestEnv(t)
+	env.addProc(t, env.upperdirMountinfo())
+	creds := []string{"model/token", "model/stored_tokens", "token", "cache/.netrc", ".git-credentials",
+		"cache/.cache/huggingface/token", ".docker/config.json", ".aws/credentials",
+		".config/gcloud/application_default_credentials.json"}
+	kept := []string{"cache/torchinductor/k.py", "model/hub/models--x/config.json", "hf_modules/mod.py", "cache/.triton/cache/x/token.json"}
+	files := map[string]string{}
+	for _, p := range append(slices.Clone(creds), kept...) {
+		files[p] = "x"
+	}
+	env.addEmptyDirVolume(t, "nvsnap-cachedir", files)
+	c := env.capturer()
+	c.CacheDir = "/opt/nvsnap"
+	spec := &corev1.PodSpec{
+		Volumes: []corev1.Volume{{Name: "nvsnap-cachedir", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}}},
+		Containers: []corev1.Container{{Name: "main", Image: "vllm/vllm-openai:v0.11.2",
+			VolumeMounts: []corev1.VolumeMount{{Name: "nvsnap-cachedir", MountPath: "/opt/nvsnap"}}}},
+	}
+	if _, err := c.Capture(context.Background(), CaptureRequest{PodUID: env.podUID, Namespace: "ns-a", Name: "leader", Spec: spec, Hash: "credhash"}); err != nil {
+		t.Fatalf("capture: %v", err)
+	}
+	var tree string
+	_ = filepath.WalkDir(env.backendRoot, func(p string, d fs.DirEntry, err error) error {
+		if err == nil && d.IsDir() && d.Name() == "tree" && tree == "" {
+			tree = p
+		}
+		return nil
+	})
+	if tree == "" {
+		t.Fatal("no capture tree")
+	}
+	got := map[string]bool{}
+	_ = filepath.WalkDir(tree, func(p string, d fs.DirEntry, err error) error {
+		if err == nil && !d.IsDir() {
+			rel, _ := filepath.Rel(tree, p)
+			got[filepath.ToSlash(rel)] = true
+		}
+		return nil
+	})
+	for _, p := range creds {
+		if got[p] {
+			t.Errorf("the capture holds the credential file %s", p)
+		}
+	}
+	for _, p := range kept {
+		if !got[p] {
+			t.Errorf("the capture lost %s", p)
+		}
+	}
+}

@@ -89,7 +89,7 @@ func TestCachedir_WebhookOwnEnvNeverDenied(t *testing.T) {
 			if got != "" && !onWritableMount(pod.Spec.Containers[0], got) {
 				t.Errorf("HF_MODULES_CACHE=%s is on the root filesystem, read-only for a pod with readOnlyRootFilesystem (mounts %v)", got, pod.Spec.Containers[0].VolumeMounts)
 			}
-			if denied := CachedirEnvDenied(pod); len(denied) > 0 {
+			if denied := CachedirEnvDenied(pod, false); len(denied) > 0 {
 				t.Errorf("the webhook's own env is refused by the capture: %v", denied)
 			}
 			// Each scratch place exists in the volume (a subPath mount makes
@@ -138,7 +138,7 @@ func TestCachedirJudge_ModulesCacheBesideTheCapture(t *testing.T) {
 		{corev1.EnvVar{Name: "HF_TOKEN_PATH", Value: "/opt/nvsnap/hf_modules/token"}, true},
 		{corev1.EnvVar{Name: "TORCHINDUCTOR_CACHE_DIR", Value: "/opt/nvsnap/hf_modules"}, true},
 	} {
-		if got := CachedirJudge(mounts, []corev1.EnvVar{tc.env}, ""); (len(got) > 0) != tc.denied {
+		if got := CachedirJudge(mounts, []corev1.EnvVar{tc.env}, "", false); (len(got) > 0) != tc.denied {
 			t.Errorf("%s=%s: denials %v, want denied %v", tc.env.Name, tc.env.Value, got, tc.denied)
 		}
 	}

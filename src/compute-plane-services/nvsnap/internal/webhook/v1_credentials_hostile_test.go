@@ -160,7 +160,7 @@ func TestHostile_JudgeResolvesSubPathExpr(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			pod := cacheDirPod() // judged as admission judges a pod: env as written
 			pod.Spec.Containers[0].VolumeMounts, pod.Spec.Containers[0].Env = tc.mounts, tc.env
-			if got := CachedirEnvDenied(pod); (len(got) > 0) != tc.denied {
+			if got := CachedirEnvDenied(pod, false); (len(got) > 0) != tc.denied {
 				t.Errorf("denials %v, want denied %v", got, tc.denied)
 			}
 		})

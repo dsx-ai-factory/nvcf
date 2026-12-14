@@ -12,6 +12,9 @@ go_library(
 
 go_test(
     name = "cachedirlayout_test",
-    srcs = ["manifest_test.go"],
+    srcs = [
+        "layout_test.go",
+        "manifest_test.go",
+    ],
     embed = [":cachedirlayout"],
 )

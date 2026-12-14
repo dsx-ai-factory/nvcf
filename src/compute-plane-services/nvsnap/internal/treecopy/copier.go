@@ -76,6 +76,7 @@ type Copier struct {
 	filesCopied atomic.Int64
 	workers     int
 	faithful    bool // see faithful.go
+	skip        func(rel string) bool
 	log         logrus.FieldLogger
 	// root and base name the destination of the running Copy: base is a
 	// directory beneath root. Every destination entry is reached through
@@ -409,6 +410,9 @@ func (c *Copier) dispatch(ctx context.Context, jobs chan<- fileJob, srcPath, dst
 // "etc/hostname") matches an exact exclude or is a descendant of an
 // excluded directory.
 func (c *Copier) isExcluded(rel string) bool {
+	if c.skip != nil && c.skip(filepath.ToSlash(rel)) {
+		return true
+	}
 	if len(c.excludes) == 0 {
 		return false
 	}

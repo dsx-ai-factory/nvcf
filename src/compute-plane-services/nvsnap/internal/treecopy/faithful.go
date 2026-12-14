@@ -117,3 +117,8 @@ func copyDirect(out io.Writer, srcPath string, buf []byte) (int64, error) {
 		}
 	}
 }
+
+// SetSkip leaves out every entry whose path in the source (relative,
+// slash-separated) skip matches, wherever it is: a directory with all
+// it holds.
+func (c *Copier) SetSkip(skip func(rel string) bool) { c.skip = skip }

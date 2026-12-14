@@ -462,6 +462,9 @@ func (c *Capturer) buildSources(pid int, req CaptureRequest) (
 			sources = append(sources, checkpointstore.CaptureSource{
 				SrcPath:    src,
 				DstSubpath: cacheDirSubpath,
+				// Captured whole and seeded into other pods: never a
+				// credential file a login left (cachedirlayout.CredentialFile).
+				SkipCredentials: true,
 			})
 			volumes = append(volumes, checkpointstore.VolumeMeta{
 				Name:      "cachedir",

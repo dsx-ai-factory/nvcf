@@ -115,6 +115,11 @@ type CaptureSource struct {
 	// absolute as they appear inside SrcPath (e.g. "/etc/hostname").
 	Excludes []string `json:"excludes,omitempty"`
 
+	// SkipCredentials leaves out every credential file a tool keeps,
+	// wherever it is in SrcPath (cachedirlayout.CredentialFile): a
+	// cachedir captured whole is seeded into other pods.
+	SkipCredentials bool `json:"skip_credentials,omitempty"`
+
 	// Faithful copies keep every entry's owner and full mode (treecopy's
 	// faithful mode), for a tree a process reopens after a restore.
 	Faithful bool `json:"faithful,omitempty"`

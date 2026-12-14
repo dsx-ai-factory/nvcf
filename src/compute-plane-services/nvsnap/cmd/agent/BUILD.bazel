@@ -11,6 +11,7 @@ go_library(
     visibility = ["//visibility:private"],
     deps = [
         "//src/compute-plane-services/nvsnap/internal/agent",
+        "//src/compute-plane-services/nvsnap/internal/cachedirlayout",
         "//src/compute-plane-services/nvsnap/internal/checkpointstore",
         "//src/compute-plane-services/nvsnap/internal/treecopy",
         "@com_github_sirupsen_logrus//:logrus",
@@ -34,10 +35,12 @@ go_test(
         "data_fs_env_test.go",
         "describe_exec_test.go",
         "pidns_exec_test.go",
+        "r6ad_credentials_test.go",
     ],
     embed = [":agent_lib"],
     deps = [
         "//src/compute-plane-services/nvsnap/internal/agent",
+        "//src/compute-plane-services/nvsnap/internal/checkpointstore",
         "@com_github_sirupsen_logrus//:logrus",
         "@org_golang_x_sys//unix",
     ],

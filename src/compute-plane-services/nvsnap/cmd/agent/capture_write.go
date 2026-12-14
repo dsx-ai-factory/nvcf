@@ -28,6 +28,7 @@ import (
 
 	"github.com/sirupsen/logrus"
 
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/cachedirlayout"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/checkpointstore"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/treecopy"
 )
@@ -123,6 +124,9 @@ func runCaptureWrite(ctx context.Context, log logrus.FieldLogger) error {
 			}
 			fullSrc := filepath.Join(plan.HostRoot, src.SrcPath)
 			copier := treecopy.NewCopier(src.Excludes, log.WithField("source", src.DstSubpath))
+			if src.SkipCredentials {
+				copier.SetSkip(cachedirlayout.CredentialFile)
+			}
 			bytes, files, copyErr := copier.Copy(ctx, fullSrc, fullDst)
 			if copyErr != nil {
 				return fmt.Errorf("%s copy %s → %s: %w", kind, fullSrc, fullDst, copyErr)
