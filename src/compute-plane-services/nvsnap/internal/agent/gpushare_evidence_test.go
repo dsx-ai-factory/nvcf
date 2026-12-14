@@ -1287,17 +1287,20 @@ func TestRecordLogScan_MarksARunThatRestartedDuringTheRead(t *testing.T) {
 // the pod during the scan showed 3 (the same pod: its UID is stable), the
 // log read is the later run's, and the GET after the scan failed. A final
 // read that did not resolve leaves the run unverified, with the counts
-// the scan saw stable too; and a mismatch the scan saw is kept when the
-// final read shows the event's count again (a stale read). Neither
+// the scan saw stable too; and a mismatch the scan saw, before the log
+// read or after it, is kept when the final read shows the event's count
+// again (a stale read). Neither
 // attaches the later run's crash to record 2 as verified.
 func TestRecordLogScan_FinalReadFailedKeepsTheRunUnverified(t *testing.T) {
 	for name, c := range map[string]struct {
-		live  int32
-		stale bool // the final GET answers with the event's count, else fails
+		live   int32
+		during bool // the container restarts during the log read
+		stale  bool // the final GET answers with the event's count, else fails
 	}{
-		"restarted before the scan, final GET failed": {3, false},
-		"no restart seen, final GET failed":           {2, false},
-		"restarted before the scan, final GET stale":  {3, true},
+		"restarted before the scan, final GET failed": {3, false, false},
+		"no restart seen, final GET failed":           {2, false, false},
+		"restarted before the scan, final GET stale":  {3, false, true},
+		"restarted during the read, final GET stale":  {2, true, true},
 	} {
 		for _, path := range []string{"recordLogScan", "scanFailedRun"} {
 			a, cs := fallbackAgent(t)
@@ -1326,6 +1329,17 @@ func TestRecordLogScan_FinalReadFailedKeepsTheRunUnverified(t *testing.T) {
 				return true, nil, errors.New("etcdserver: request timed out")
 			})
 			withLogs(a, func(context.Context, string, string, *corev1.PodLogOptions) ([]byte, error) {
+				if c.during {
+					obj, err := cs.Tracker().Get(gvr, pod.Namespace, pod.Name)
+					if err != nil {
+						return nil, err
+					}
+					p := obj.(*corev1.Pod).DeepCopy()
+					p.Status.ContainerStatuses[0].RestartCount = 3
+					if err := cs.Tracker().Update(gvr, p, pod.Namespace); err != nil {
+						return nil, err
+					}
+				}
 				return []byte(oomLine + "\n"), nil
 			})
 			var s logScan

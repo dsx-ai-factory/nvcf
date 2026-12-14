@@ -217,7 +217,8 @@ func pySpyDump(ctx context.Context, pid int, w io.Writer) error {
 	dctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(dctx, pySpyPath, "dump", "--pid", strconv.Itoa(pid), "--nonblocking") //nolint:gosec // fixed binary; the pid comes from the proc tree
-	cmd.Stdout, cmd.Stderr = w, w                                                                    // one writer: exec copies both through one pipe
+	// One writer for both: exec copies them through one pipe.
+	cmd.Stdout, cmd.Stderr = w, w
 	return cmd.Run()
 }
 
