@@ -657,7 +657,7 @@ async fn start_pylon_runtime(args: &Args, plan: &PylonStartupPlan) -> Result<Run
     let grpc_tls_ca_cert_pem = load_grpc_tls_ca_cert(args)?;
     let metrics = PylonMetrics::new()?;
     // Bazel release builds stamp the release version and commit; other builds fall back.
-    metrics.observe_build_info(
+    metrics.observe_target_info(
         option_env!("PYLON_BUILD_VERSION").unwrap_or(env!("CARGO_PKG_VERSION")),
         env!("CARGO_PKG_NAME"),
         option_env!("PYLON_BUILD_COMMIT")

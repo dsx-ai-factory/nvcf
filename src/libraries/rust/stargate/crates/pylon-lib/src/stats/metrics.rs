@@ -269,12 +269,12 @@ impl PylonMetrics {
 
     /// Publishes the build identity as `pylon_build_info` and as the OpenTelemetry-style
     /// `target_info` that existing readers query.
-    pub fn observe_build_info(&self, version: &str, service_name: &str, revision: &str) {
+    pub fn observe_target_info(&self, service_version: &str, service_name: &str, commit: &str) {
         self.build_info
-            .with_label_values(&[version, revision])
+            .with_label_values(&[service_version, commit])
             .set(1);
         self.target_info
-            .with_label_values(&[version, service_name, revision])
+            .with_label_values(&[service_version, service_name, commit])
             .set(1);
     }
 
@@ -953,10 +953,10 @@ mod tests {
     }
 
     #[test]
-    fn build_info_and_connectivity_gauges_are_recorded() {
+    fn target_info_and_connectivity_gauges_are_recorded() {
         let metrics = PylonMetrics::new().expect("metrics should initialize");
 
-        metrics.observe_build_info("0.1.0", "pylon", "abc123");
+        metrics.observe_target_info("0.1.0", "pylon", "abc123");
         metrics.observe_registration_stream_connected("router-a", true);
         metrics.observe_reverse_tunnel_connected("router-a", true);
 
