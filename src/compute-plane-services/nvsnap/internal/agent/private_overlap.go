@@ -128,7 +128,8 @@ func idOf(p string) (fileID, bool) {
 	return fileID{uint64(st.Dev), st.Ino}, true //nolint:unconvert // Dev is uint64 on amd64, not on every arch
 }
 
-// privateIDs are the fileIDs of the private directories that exist.
+// privateIDs are the fileIDs of the private directories that exist, and
+// of the legacy private places that remain.
 func (c Config) privateIDs() map[fileID]bool {
 	ids := map[fileID]bool{}
 	for _, d := range c.privateDirs() {
@@ -137,6 +138,22 @@ func (c Config) privateIDs() map[fileID]bool {
 		}
 		if id, ok := idOf(d); ok {
 			ids[id] = true
+		}
+	}
+	// The legacy private places that remain (<root>/<name>, where earlier
+	// agents made them), by their own device and inode, no link followed:
+	// the serve points then refuse them through any alias the path rule
+	// (legacyPrivateAt) cannot see, such as a bind mount of the checkpoint
+	// directory under another served one.
+	for _, root := range append([]string{c.CheckpointDir}, c.PreviousCheckpointDirs...) {
+		if root == "" {
+			continue
+		}
+		for name := range legacyPrivateNames {
+			var st syscall.Stat_t
+			if syscall.Lstat(filepath.Join(root, name), &st) == nil {
+				ids[fileID{uint64(st.Dev), st.Ino}] = true //nolint:unconvert // Dev is uint64 on amd64, not on every arch
+			}
 		}
 	}
 	return ids

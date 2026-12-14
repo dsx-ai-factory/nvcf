@@ -60,7 +60,8 @@ const legacyRestoreWorkDir = ".restore-work"
 
 // removeLegacyRestoreWork removes <checkpointDir>/.restore-work, links
 // not followed. What it cannot remove is logged, and the peer routes
-// refuse it by name all the same (legacyPrivateNames).
+// refuse it all the same: by its place (legacyPrivateAt) and by its
+// device and inode (privateIDs), whatever path reaches it.
 func removeLegacyRestoreWork(checkpointDir string, log *logrus.Entry) {
 	if err := os.RemoveAll(filepath.Join(checkpointDir, legacyRestoreWorkDir)); err != nil {
 		log.WithError(err).Warn("could not remove an earlier agent's restore work directory; peers are refused it")

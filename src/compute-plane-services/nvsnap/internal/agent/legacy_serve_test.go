@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/sirupsen/logrus"
@@ -167,5 +168,54 @@ func TestPeerHandlers_RefuseLegacyPrivateDirsLeftBehind(t *testing.T) {
 	}
 	if code, body := peerAt(a.readCheckpointFileHandler, ckv("ck1"), "pages-1.img"); code != http.StatusOK || body != "image" {
 		t.Errorf("a checkpoint's own file: %d %q", code, body)
+	}
+}
+
+// The checkpoint directory bind-mounted from under the rootfs cache (a
+// layout the chart accepts: checkpoints=/a/c/ck, nvsnapCache=/a/c): the
+// capture route reaches <root>/.failed-logs by a path the path rule
+// cannot relate to the checkpoint directory. Its device and inode
+// (privateIDs) refuse it all the same, and a tenant's .failed-logs in a
+// capture is still served. Needs CAP_SYS_ADMIN for the bind mount.
+func TestPeerHandlers_LegacyPlaceRefusedThroughABindAlias(t *testing.T) {
+	base := t.TempDir()
+	cache := filepath.Join(base, "a", "c")
+	hostCk := filepath.Join(cache, "ck")
+	ck := filepath.Join(base, "ckmount")
+	mkdirs(t, hostCk, ck)
+	if err := syscall.Mount(hostCk, ck, "", syscall.MS_BIND, ""); err != nil {
+		t.Skipf("no bind mount here (%v): run as root or with CAP_SYS_ADMIN", err)
+	}
+	t.Cleanup(func() { _ = syscall.Unmount(ck, syscall.MNT_DETACH) })
+	write := func(p, body string) {
+		t.Helper()
+		mkdirs(t, filepath.Dir(p))
+		if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(filepath.Join(ck, legacyFailedLogsDir, "r", "dump.log"), legacyCanary)
+	write(filepath.Join(ck, "ck1", "pages-1.img"), "image")
+	write(filepath.Join(cache, "h1", "tree", "app", legacyFailedLogsDir, "model.bin"), "tenant-cap")
+	a := &Agent{log: logrus.New()}
+	a.config.CheckpointDir = ck
+	a.config.RootfsCapture.CacheDir = cache
+	a.config.ToolLogDir = filepath.Join(base, "tool-logs")
+	alias := map[string]string{"hash": "ck"}
+	if code, body := peerAt(a.captureManifestHandler, alias, ""); strings.Contains(body, "dump.log") ||
+		!strings.Contains(body, "ck1/pages-1.img") {
+		t.Errorf("the capture manifest of the aliased checkpoint directory: %d %s", code, body)
+	}
+	if code, body := peerAt(a.captureFileHandler, alias, legacyFailedLogsDir+"/r/dump.log"); code != http.StatusNotFound ||
+		strings.Contains(body, legacyCanary) {
+		t.Errorf("the leftover through the capture route: %d %q, want 404 without its bytes", code, body)
+	}
+	if code, body := peerAt(a.readCheckpointFileHandler, map[string]string{"id": legacyFailedLogsDir}, "r/dump.log"); code == http.StatusOK ||
+		strings.Contains(body, legacyCanary) {
+		t.Errorf("the leftover through the checkpoint route: %d %q", code, body)
+	}
+	hv := map[string]string{"hash": "h1"}
+	if code, body := peerAt(a.captureFileHandler, hv, "tree/app/"+legacyFailedLogsDir+"/model.bin"); code != http.StatusOK || body != "tenant-cap" {
+		t.Errorf("a tenant's %s in a capture: %d %q", legacyFailedLogsDir, code, body)
 	}
 }
