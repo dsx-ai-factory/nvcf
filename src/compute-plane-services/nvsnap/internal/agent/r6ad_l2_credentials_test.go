@@ -109,6 +109,7 @@ func TestCachedirFailedWriter(t *testing.T) {
 	host, dst := t.TempDir(), t.TempDir()
 	const rel = "cache/torchinductor/hf_login"
 	seedFile(t, host, "vol/"+rel, hostileToken, 0600)
+	seedFile(t, host, "vol/cache/torchinductor/k.py", "code", 0644)
 	if err := os.Mkdir(filepath.Join(dst, "lost+found"), 0700); err != nil {
 		t.Fatal(err)
 	}
@@ -134,5 +135,26 @@ func TestCachedirFailedWriter(t *testing.T) {
 	}
 	if _, _, err := newTestCopier(t, host).Copy(context.Background(), dst, s); err != nil {
 		t.Errorf("writer could not recover: %v", err)
+	}
+}
+
+func TestCachedirL2RefusesFilteredEmptyAndKeepsZeroByteFiles(t *testing.T) {
+	host, dst := t.TempDir(), t.TempDir()
+	seedFile(t, host, "vol/model/token", hostileToken, 0600)
+	src := []checkpointstore.CaptureSource{{SrcPath: "/vol", SkipCredentials: true}}
+	c := newTestCopier(t, host)
+	if _, _, err := c.Copy(t.Context(), dst, src); err == nil {
+		t.Error("an L2 promotion could publish only empty directories")
+	}
+	if files, err := os.ReadDir(dst); err != nil || len(files) != 0 {
+		t.Fatalf("L2 left unusable staging on disk: %v, %v", files, err)
+	}
+	seedFile(t, host, "vol/model/weights", "data", 0644)
+	seedFile(t, host, "vol/model/empty", "", 0644)
+	if size, _, err := c.Copy(t.Context(), dst, src); size != 4 || err != nil {
+		t.Fatalf("retry got %d bytes, %v", size, err)
+	}
+	if st, err := os.Stat(filepath.Join(dst, "model", "empty")); err != nil || st.Size() != 0 {
+		t.Errorf("lost zero-byte file: %v", err)
 	}
 }

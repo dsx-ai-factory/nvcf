@@ -6,6 +6,7 @@ package rootfsonly
 import (
 	"context"
 	"io/fs"
+	"os"
 	"path/filepath"
 	"slices"
 	"testing"
@@ -66,6 +67,40 @@ func TestCachedirCaptureLeavesOutCredentialFiles(t *testing.T) {
 	for _, p := range kept {
 		if !got[p] {
 			t.Errorf("the capture lost %s", p)
+		}
+	}
+}
+
+// A cache may contain only a login before the first compilation. Publishing
+// that tree consumes the hash. The later copy then sees ErrExists forever.
+func TestCachedirRetryAfterFilteringAllCredentials(t *testing.T) {
+	env := newOrchTestEnv(t)
+	env.addProc(t, env.upperdirMountinfo())
+	const volume = "nvsnap-cachedir"
+	env.addEmptyDirVolume(t, volume, map[string]string{"model/token": "login"})
+	c := env.capturer()
+	c.CacheDir = "/opt/nvsnap"
+	req := CaptureRequest{PodUID: env.podUID, Namespace: "ns-a", Name: "leader", Hash: "same", Spec: &corev1.PodSpec{
+		Volumes:    []corev1.Volume{{Name: volume, VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}}},
+		Containers: []corev1.Container{{Name: "main", VolumeMounts: []corev1.VolumeMount{{Name: volume, MountPath: c.CacheDir}}}},
+	}}
+	if m, err := c.Capture(t.Context(), req); err == nil {
+		t.Errorf("committed the hash before the cache had data: %d files, %d bytes", m.FileCount, m.TotalSizeBytes)
+	}
+	// A marker alone is still unusable (usableCapture requires bytes),
+	// but it must be included once useful content arrives.
+	env.addEmptyDirVolume(t, volume, map[string]string{"model/empty": ""})
+	if _, err := c.Capture(t.Context(), req); err == nil {
+		t.Error("accepted a cache with just a zero-byte marker")
+	}
+	env.addEmptyDirVolume(t, volume, map[string]string{"model/weights": "data"})
+	got, err := c.Capture(t.Context(), req)
+	if err != nil || got.TotalSizeBytes != 4 || got.FileCount != 2 {
+		t.Fatalf("same-hash retry: got %d bytes, %d files, err=%v", got.TotalSizeBytes, got.FileCount, err)
+	}
+	for _, file := range []string{"weights", "empty"} {
+		if _, err := fs.Stat(os.DirFS(env.backendRoot), "same/tree/model/"+file); err != nil {
+			t.Error(err)
 		}
 	}
 }
