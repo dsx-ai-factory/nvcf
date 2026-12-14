@@ -95,7 +95,7 @@ func TestProviderRedactsArgv(t *testing.T) {
 	tp := newProvider(exp, resource.Empty())
 	t.Cleanup(func() { _ = tp.Shutdown(context.Background()) })
 	_, s := tp.Tracer("p").Start(context.Background(), "diagnostic")
-	args := []string{"--password", "QzValue1", "--token=x QzValue2", "--user", "alice"}
+	args := []string{"--password", "QzValue1", "--token=x QzValue2", "--user", "alice", "--api-key=", "QzValue3"}
 	s.SetAttributes(attribute.StringSlice("args", args))
 	s.End()
 	if err := tp.ForceFlush(context.Background()); err != nil {
@@ -106,7 +106,7 @@ func TestProviderRedactsArgv(t *testing.T) {
 		t.Fatalf("unexpected spans: %+v", spans)
 	}
 	got := spans[0].Attributes[0].Value.AsStringSlice()
-	if strings.Join(got, "|") != "--password|[REDACTED]|--token=[REDACTED]|--user|alice" {
+	if strings.Join(got, "|") != "--password|[REDACTED]|--token=[REDACTED]|--user|alice|--api-key=[REDACTED]|[REDACTED]" {
 		t.Errorf("span arguments %+v", got)
 	}
 }

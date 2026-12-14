@@ -210,6 +210,10 @@ func TestLoggerPreservesSecretArgumentBoundaries(t *testing.T) {
 		in   any
 	}{
 		{"argv", []string{"--token=x " + canary, "--user", "alice"}},
+		{"argv empty equals", []string{"--token=", canary}},
+		{"argv empty colon", []string{"--password:", canary}},
+		{"array empty equals", `["--token=", "` + canary + `"]`},
+		{"flow empty equals", "args: [--token=, " + canary + "]"},
 		{"array assignment", `args=["--password","` + canary + `"]`},
 		{"space in quoted equals", `args: ["--token=x ` + canary + `","safe"]`},
 		{"two flags compact", `args: ["--token=x,y","--api-key", "` + canary + `"]`},
@@ -261,8 +265,9 @@ func TestHeaderNamedFlags(t *testing.T) {
 		for _, prefix := range []string{"-", "--"} {
 			flag := prefix + name + "="
 			for in, want := range map[string]string{
-				"tool " + flag + "'x\n" + canary + "' end": "tool " + flag + "'[REDACTED]' end",
-				`["` + flag + canary + `","safe"]`:         `["` + flag + `[REDACTED]","safe"]`,
+				"tool " + flag + "'x\n" + canary + "' end":    "tool " + flag + "'[REDACTED]' end",
+				`["` + flag + canary + `","safe"]`:            `["` + flag + `[REDACTED]","safe"]`,
+				`["` + prefix + name + `:","` + canary + `"]`: `["` + prefix + name + `:[REDACTED]","[REDACTED]"]`,
 			} {
 				if got := String(in); got != want {
 					t.Errorf("String(%q) = %q, want %q", in, got, want)
