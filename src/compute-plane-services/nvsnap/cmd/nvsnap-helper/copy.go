@@ -245,6 +245,9 @@ func copyInto(src string, dst *beneath, tmp int, o copyOpts) error {
 		case info.Mode()&fs.ModeSymlink != 0:
 			n++
 			if err := copyLink(p, dst, rel, tmp, fmt.Sprintf("l%d", n), info, o); err != nil {
+				if errors.Is(err, errForeign) && o.foreign != nil {
+					*o.foreign = append(*o.foreign, rel) // another writer's, as for a file
+				}
 				fail(err, o.strict || o.exact)
 			}
 		case info.Mode().IsRegular():
@@ -343,7 +346,7 @@ func copyLink(p string, dst *beneath, rel string, tmp int, name string, info fs.
 	// What is at the name must be the link made, whoever runs the seed: a
 	// name another writer swapped meanwhile fails the copy, and is left.
 	if err := sameInode(fd, parent, base); err != nil {
-		return fmt.Errorf("%s is no longer the link made (%v)", rel, err)
+		return fmt.Errorf("%s is no longer the link made (%v): %w", rel, err, errForeign)
 	}
 	o.made.add(fd)
 	if os.Geteuid() != 0 {
