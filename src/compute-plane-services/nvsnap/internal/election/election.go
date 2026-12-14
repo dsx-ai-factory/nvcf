@@ -282,7 +282,8 @@ func (e *LeaseElector) bindLeader(ctx context.Context, lease *coordinationv1.Lea
 		}
 		next := lease.DeepCopy()
 		next.Annotations[LeaderUIDAnnotation] = string(leader.UID)
-		if _, err := leases.Update(ctx, next, metav1.UpdateOptions{}); err != nil {
+		updated, err := leases.Update(ctx, next, metav1.UpdateOptions{})
+		if err != nil {
 			if apierrors.IsConflict(err) {
 				// Another check bound it, or the Lease was renewed or
 				// replaced: re-read and decide again.
@@ -293,10 +294,11 @@ func (e *LeaseElector) bindLeader(ctx context.Context, lease *coordinationv1.Lea
 				if cur.UID != lease.UID {
 					return fmt.Errorf("the election was replaced")
 				}
-				lease = cur
+				*lease = *cur
 			}
 			return err
 		}
+		*lease = *updated
 		bound = leader.UID
 		return nil
 	})
