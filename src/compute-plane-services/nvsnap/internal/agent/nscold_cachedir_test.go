@@ -749,3 +749,40 @@ func TestNSColdFetchOnlyOwnRank(t *testing.T) {
 		t.Errorf("fetched another rank's capture %d times", n)
 	}
 }
+
+// The next capture of the rank can run on this node too. A stalled
+// writer loses its claim even when no node name changes.
+func TestNSColdCaptureLosesToSameNodeTakeover(t *testing.T) {
+	ctx := context.Background()
+	for _, change := range []bool{false, true} {
+		t.Run(map[bool]string{false: "complete", true: "release"}[change], func(t *testing.T) {
+			a, _ := fallbackAgent(t)
+			pods := fastCapture(t, 1<<20)
+			pod, vol := stampedPod(t, pods, "uid-old", webhook.FallbackNSCold, map[string]string{"cache/torchinductor/a.py": "code"})
+			key, ordinal, err := a.podFallbackKey(ctx, pod)
+			if err != nil {
+				t.Fatal(err)
+			}
+			c := &criuAutoRestorer{a: a}
+			old := cachedirBeforeCopy
+			t.Cleanup(func() { cachedirBeforeCopy = old })
+			later := time.Now().Add(cachedirCaptureStale + time.Minute).UTC().Truncate(time.Second)
+			cachedirBeforeCopy = func(_ string) {
+				if ok, err := c.claimNSColdRank(ctx, key, ordinal, later); err != nil || !ok {
+					t.Fatalf("takeover: %v %v", ok, err)
+				}
+				if change {
+					writeFiles(t, vol, map[string]string{"cache/torchinductor/b.py": "changed"})
+				}
+			}
+			again, err := c.captureFallbackRank(ctx, pod)
+			r, getErr := a.nsColdRank(ctx, key, ordinal)
+			if getErr != nil || r.state != cachedirCapturing || !r.started.Equal(later) || r.gen != "" {
+				t.Fatalf("stale writer changed the new claim: %+v (%v), capture returned %v, %v", r, getErr, again, err)
+			}
+			if !change && err == nil {
+				t.Error("stale writer reported a completed capture")
+			}
+		})
+	}
+}

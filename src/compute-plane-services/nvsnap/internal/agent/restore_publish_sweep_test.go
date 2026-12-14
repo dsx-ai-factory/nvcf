@@ -1268,3 +1268,43 @@ func TestRestorePublish_AFailedRestoreLeavesNoClaim(t *testing.T) {
 		t.Errorf("a failed lone restore left claims %v", c)
 	}
 }
+
+// Patch and delete actions also implement client-go's GetAction. A read
+// fault must wait for a GET, and a conflict must reach either write.
+func TestRestorePublishSweep_FollowUpUsesTheVerb(t *testing.T) {
+	ctx := context.Background()
+	for _, verb := range []string{"patch", "delete"} {
+		for _, kind := range []faultKind{faultLanded401, faultLanded409} {
+			t.Run(verb+"/"+string(kind), func(t *testing.T) {
+				p := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "fn", Name: "p"}}
+				kc := k8sfake.NewSimpleClientset(p)
+				pods := kc.CoreV1().Pods(p.Namespace)
+				w := newWriteFaults(kc, fakeDyn(), 1, kind)
+				w.arm()
+				write := func() error {
+					if verb == "delete" {
+						return pods.Delete(ctx, p.Name, metav1.DeleteOptions{})
+					}
+					_, err := pods.Patch(ctx, p.Name, types.MergePatchType, []byte(`{"metadata":{"labels":{"k":"v"}}}`), metav1.PatchOptions{})
+					return err
+				}
+				if err := write(); !apierrors.IsServiceUnavailable(err) {
+					t.Fatalf("first write: %v", err)
+				}
+				err := write()
+				if kind == faultLanded409 {
+					if !apierrors.IsConflict(err) {
+						t.Errorf("retry: got %v, want conflict", err)
+					}
+				} else {
+					if verb == "patch" && err != nil || verb == "delete" && !apierrors.IsNotFound(err) {
+						t.Errorf("retry consumed a read fault: %v", err)
+					}
+					if _, err = pods.Get(ctx, p.Name, metav1.GetOptions{}); !apierrors.IsUnauthorized(err) {
+						t.Errorf("read: got %v, want unauthorized", err)
+					}
+				}
+			})
+		}
+	}
+}
