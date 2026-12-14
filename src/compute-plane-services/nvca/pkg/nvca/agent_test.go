@@ -4004,6 +4004,7 @@ func TestPostICMSInstanceRequestStatusUpdates_KeptRequestStatusKeepsItsSpan(t *t
 			assert.ElementsMatch(t, []string{"0-sr", "1-sr"}, icms.posted)
 			assert.Equal(t, nvcav2beta1.ICMSRequestStatusFailed, sr.Status.RequestStatus)
 			failedSpan := sr.Status.RequestStatusTraceContexts[nvcav2beta1.ICMSRequestStatusFailed]
+			assert.Equal(t, "nvca.ICMSRequest.Failed", failedSpan.SpanName, "the Failed span keeps its name")
 			assert.True(t, failedSpan.StartTime.Equal(&failedAt), "the Failed span keeps its start, got %v", failedSpan.StartTime)
 			for _, s := range spans.Ended() {
 				assert.False(t, strings.HasPrefix(s.Name(), "nvca.ICMSRequest."), "the loop's write ended span %s", s.Name())
