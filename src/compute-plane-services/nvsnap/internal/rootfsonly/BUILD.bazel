@@ -40,6 +40,7 @@ go_test(
         "entry_argv_test.go",
         "entry_runtime_dirs_test.go",
         "enumerate_test.go",
+        "ext1214_precheck_test.go",
         "orchestrator_test.go",
         "pidresolver_test.go",
         "role_test.go",
@@ -67,6 +68,7 @@ go_test(
         "s2_guard_test.go",
         "watcher.go",
         "watcher_test.go",
+        "ext1214_precheck_test.go",
     ],
     deps = [
         "//src/compute-plane-services/nvsnap/internal/checkpointstore",

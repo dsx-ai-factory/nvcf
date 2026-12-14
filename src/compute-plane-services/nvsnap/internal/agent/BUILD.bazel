@@ -248,6 +248,9 @@ go_test(
         "dump_suspend_test.go",
         "exec_sessions_test.go",
         "ext1213_install_test.go",
+        "ext1214_cachedir_test.go",
+        "ext1214_precheck_test.go",
+        "ext1214_sweep_test.go",
         "ext23099_stale_test.go",
         "failure_logs_test.go",
         "frozen_clock_test.go",
@@ -686,6 +689,9 @@ go_test(
         "cachedir_cas_test.go",
         "ext23099_stale_test.go",
         "cr6cc_claim_test.go",
+        "ext1214_cachedir_test.go",
+        "ext1214_precheck_test.go",
+        "ext1214_sweep_test.go",
     ],
     env = {"NVSNAP_HELPER_RLOCATION": "$(rlocationpath //src/compute-plane-services/nvsnap/cmd/nvsnap-helper)"},  # keep
     deps = [
