@@ -160,13 +160,32 @@
                   "$ref": "#/definitions/openAIRoutes"
                 },
                 "anthropicMessages": {
-                  "$ref": "#/definitions/openAIStickyEndpointRoutes"
+                  "allOf": [
+                    {
+                      "$ref": "#/definitions/openAIStickyEndpointRoutes"
+                    },
+                    {
+                      "$ref": "#/definitions/routesWithoutOverrideName"
+                    }
+                  ]
                 },
                 "typesafeSystemOne": {
-                  "$ref": "#/definitions/openAIDecisionRoutes"
+                  "allOf": [
+                    {
+                      "$ref": "#/definitions/openAIDecisionRoutes"
+                    },
+                    {
+                      "$ref": "#/definitions/routesWithoutOverrideName"
+                    }
+                  ]
                 },
                 "vanity": {
                   "$ref": "#/definitions/vanityRoutes"
+                }
+              },
+              "patternProperties": {
+                "^(anthropicMessages|typesafeSystemOne)$": {
+                  "$ref": "#/definitions/noOverloadAs429Routes"
                 }
               },
               "additionalProperties": true
@@ -414,6 +433,14 @@
         "host": {
           "$ref": "#/definitions/nonEmptyString"
         },
+        "modelDiscoveryFormat": {
+          "type": "string",
+          "enum": [
+            "",
+            "openai",
+            "minimal"
+          ]
+        },
         "chatCompletions": {
           "$ref": "#/definitions/openAIStickyEndpointRoutes"
         },
@@ -437,6 +464,11 @@
         },
         "imageVariations": {
           "$ref": "#/definitions/openAIMultipartEndpointRoutes"
+        }
+      },
+      "patternProperties": {
+        "^(responses|completions|embeddings|decisions|imageGenerations|imageEdits|imageVariations)$": {
+          "$ref": "#/definitions/noOverloadAs429Routes"
         }
       },
       "additionalProperties": {
@@ -487,6 +519,12 @@
         },
         "tooManyRequestsMessage": {
           "type": "string"
+        },
+        "overrideName": {
+          "type": "string"
+        },
+        "overloadAs429": {
+          "type": "boolean"
         },
         "shadowModelName": {
           "type": "string"
@@ -548,6 +586,30 @@
           }
         }
       },
+      "allOf": [
+        {
+          "$comment": "The gateway replaces the function ID anywhere in the response, so overrideName, in any letter case, needs an LLM model with a UUID functionID.",
+          "if": {
+            "not": {
+              "patternProperties": {
+                "^(?i)overridename$": {
+                  "maxLength": 0
+                }
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "functionID": {
+                "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+              }
+            },
+            "required": [
+              "functionType"
+            ]
+          }
+        }
+      ],
       "additionalProperties": true
     },
     "openAIMultipartModelRoute": {
@@ -786,6 +848,11 @@
         "path",
         "functionID"
       ],
+      "allOf": [
+        {
+          "$ref": "#/definitions/noOverloadAs429"
+        }
+      ],
       "additionalProperties": true
     },
     "openAILLMModelRoute": {
@@ -843,6 +910,9 @@
                 }
               }
             }
+          },
+          "else": {
+            "$ref": "#/definitions/noOverloadAs429"
           }
         }
       ]
@@ -869,6 +939,30 @@
             }
           }
         ]
+      }
+    },
+    "routesWithoutOverrideName": {
+      "description": "Only openai sections hide the function ID in responses, so overrideName, in any letter case, must be empty.",
+      "type": "object",
+      "additionalProperties": {
+        "patternProperties": {
+          "^(?i)overridename$": {
+            "maxLength": 0
+          }
+        }
+      }
+    },
+    "noOverloadAs429Routes": {
+      "$comment": "The gateway takes overloadAs429 only on functionType LLM entries in openai.chatCompletions.",
+      "additionalProperties": {
+        "$ref": "#/definitions/noOverloadAs429"
+      }
+    },
+    "noOverloadAs429": {
+      "patternProperties": {
+        "^(?i)overloadas429$": {
+          "const": false
+        }
       }
     },
     "openAINonStickyLLMModelRoute": {

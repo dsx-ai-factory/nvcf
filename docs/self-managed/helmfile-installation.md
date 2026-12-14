@@ -360,6 +360,14 @@ The self-managed control-plane stack defaults to
 VictoriaMetrics, State Metrics, and the Function Autoscaler. Set the
 VictoriaMetrics storage class for the target cluster.
 
+The `control` and `all` profiles append a collector peer through the
+state-metrics chart's `stateMetrics.networkPolicy.additionalIngressPeers` value. The peer
+combines the collector namespace with the Pod identity from `collector.collectorName`.
+`collector.namespace` overrides `observability.namespace`. Without either value,
+the namespace defaults to `monitoring`. Existing peers, metrics ports, and egress rules
+remain unchanged. Entries in `stateMetrics.networkPolicy.additionalIngressPeers`
+are preserved. Set `stateMetrics.networkPolicy.enabled: false` to omit the policy.
+
 To use a customer-managed backend or change component ownership, see
 [Observability Configuration](../observability/observability.md). For autoscaler health and
 backend checks, see
@@ -1506,7 +1514,7 @@ api_host: "api.<STACK_DOMAIN>"
 icms_host: "sis.<STACK_DOMAIN>"
 invoke_host: "invocation.<STACK_DOMAIN>"
 
-api_keys_service_id: "nvidia-cloud-functions-ncp-service-id-aketm"
+api_keys_service_id: "cloud-functions"
 api_keys_issuer_service: "nvcf-api"
 api_keys_owner_id: "svc@nvcf-api.local"
 client_id: "<nca-id>"

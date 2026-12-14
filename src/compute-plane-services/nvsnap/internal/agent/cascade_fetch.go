@@ -60,7 +60,7 @@ func fetchSource(tier string) string {
 // node before the in-namespace restore runs. Priority tiers:
 //
 //	1. Same-node hostPath — already there, zero transit.
-//	   Then, when configured: the rails (bedrock-peer over the nodes'
+//	   Then, when configured: the rails (nvstor-peer over the nodes'
 //	   RDMA NICs, rails_fetch.go), a shared filesystem, the L2 volume.
 //	2. Peer agent HTTP — any node in the catalog's peer list serves
 //	   it; we try most-recently-seen first. Each successful fetch
@@ -456,6 +456,7 @@ func (a *Agent) fetchCheckpointSources(ctx context.Context, checkpointID string)
 	if err := json.NewDecoder(resp.Body).Decode(&s); err != nil {
 		return nil, fmt.Errorf("decode sources: %w", err)
 	}
+	s.Peers = a.verifiedPeers(ctx, s.Peers)
 	return &s, nil
 }
 

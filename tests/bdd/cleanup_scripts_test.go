@@ -156,10 +156,12 @@ func TestDestroyStackMultiCleansWorkerNamespacesOnControlPlane(t *testing.T) {
 		"helm --kube-context k3d-ncp-local-cp uninstall nats -n nats-system",
 		"helm --kube-context k3d-ncp-local-cp uninstall default-monitors -n monitoring",
 		"helm --kube-context k3d-ncp-local-cp uninstall otel-collector -n monitoring",
+		"helm --kube-context k3d-ncp-local-cp uninstall otel-collector -n collector-system",
 		"helm --kube-context k3d-ncp-local-cp uninstall opentelemetry-operator -n monitoring",
 		"helm --kube-context k3d-ncp-local-cp uninstall victoria-metrics -n monitoring",
 		"helm --kube-context k3d-ncp-local-cp uninstall prometheus-operator-crds -n monitoring",
 		"kubectl --context k3d-ncp-local-cp delete namespace monitoring",
+		"kubectl --context k3d-ncp-local-cp delete namespace collector-system",
 		"kubectl --context k3d-ncp-local-cp -n envoy-gateway-system delete secret llm-request-router-grpc-tls --ignore-not-found --wait --timeout=60s",
 	} {
 		if !strings.Contains(log, want) {
@@ -227,10 +229,12 @@ exit 0
 		"wait --for=delete namespace/nvcf --timeout=60s",
 		"helm --kube-context k3d-ncp-local uninstall default-monitors -n monitoring",
 		"helm --kube-context k3d-ncp-local uninstall otel-collector -n monitoring",
+		"helm --kube-context k3d-ncp-local uninstall otel-collector -n collector-system",
 		"helm --kube-context k3d-ncp-local uninstall opentelemetry-operator -n monitoring",
 		"helm --kube-context k3d-ncp-local uninstall victoria-metrics -n monitoring",
 		"helm --kube-context k3d-ncp-local uninstall prometheus-operator-crds -n monitoring",
 		"kubectl --context k3d-ncp-local delete namespace monitoring",
+		"kubectl --context k3d-ncp-local delete namespace collector-system",
 	} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("cleanup command log missing %q:\n%s", want, got)

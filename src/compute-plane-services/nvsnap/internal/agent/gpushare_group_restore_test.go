@@ -22,6 +22,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
 )
 
@@ -525,5 +526,40 @@ func TestGroupRestore_NIXLRefusalDoesNotMaskAnotherFailure(t *testing.T) {
 	}}, quietFabricLog())
 	if !errors.As(err, new(*groupRestoreFailure)) {
 		t.Fatalf("err = %v (%T), want a restore that ran and failed", err, err)
+	}
+}
+
+// Each member's restore is bound to the placeholder UID the group restore
+// was set up for, so a pod replaced under the same name after the target
+// pods were first seen is refused by the member's own restore
+// (placeholderOfPod); an empty UID (an older driver) binds nothing.
+func TestGroupRestore_ForwardsPlaceholderUID(t *testing.T) {
+	h := newGroupRestoreHarness(t, groupCkpts())
+	kc := groupRestoreCluster(t, h, map[string]string{"new-0": "10.1.0.10", "new-1": "10.1.0.11"})
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	for _, name := range []string{"new-0", "new-1"} {
+		p, err := kc.CoreV1().Pods("llm").Get(ctx, name, metav1.GetOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		p.UID = types.UID("uid-" + name)
+		if _, err := kc.CoreV1().Pods("llm").Update(ctx, p, metav1.UpdateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	req := groupRestoreReq()
+	req.Members[0].PlaceholderUID = "uid-new-1"
+	if _, err := h.a.groupRestore(ctx, req, quietFabricLog()); err != nil {
+		t.Fatalf("group restore: %v", err)
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	got := map[string]string{}
+	for _, r := range h.requests {
+		got[r.PlaceholderPodName] = r.PlaceholderPodUID
+	}
+	if got["new-1"] != "uid-new-1" || got["new-0"] != "" {
+		t.Fatalf("restore requests bound to %v; want new-1 to its UID, new-0 to none", got)
 	}
 }

@@ -206,6 +206,56 @@ write_system_one_values "${ENDPOINT}" "${MESSAGES_LLM}
             X-Priority: \"5\""
 assert_rejected "typesafeSystemOne/a_model/customHeaders" "an X-Priority custom header is rejected on an LLM System One model"
 
+# overrideName needs an LLM model in an openai section with a UUID functionID.
+write_values "${ENDPOINT}" chatCompletions "${LLM}
+            overrideName: acme/public"
+assert_renders "overrideName renders on an LLM model"
+
+write_values "${ENDPOINT}" chatCompletions "            overrideName: \"\""
+assert_renders "an empty overrideName renders on a model without functionType"
+
+write_values "${ENDPOINT}" chatCompletions "            overrideName: acme/public"
+assert_rejected "missing property 'functionType'" "overrideName is rejected without functionType"
+
+# The gateway reads config keys in any letter case.
+write_values "${ENDPOINT}" chatCompletions "            OverrideName: acme/public"
+assert_rejected "missing property 'functionType'" "OverrideName is rejected without functionType"
+
+write_values "${ENDPOINT}" completions "            overrideName: acme/public"
+assert_rejected "openai/completions/a_model" "overrideName is rejected in completions"
+
+cat > "${VALUES}" <<EOF
+vanityGateway:
+  image:
+    registry: example.com
+    repository: foo/bar
+  config:
+    llmGatewayEndpoint: "${ENDPOINT}"
+  mappingConfig:
+    v2config:
+      openai:
+        host: api.example.com
+        chatCompletions:
+          a_model:
+            modelName: acme/a-model
+            functionID: a-function
+            functionType: LLM
+            overrideName: acme/public
+EOF
+assert_rejected "a_model/functionID" "overrideName is rejected with a non-UUID functionID"
+
+write_messages_values "${ENDPOINT}" "${MESSAGES_LLM}
+          overrideName: acme/public"
+assert_rejected "anthropicMessages/a_model/overrideName" "overrideName is rejected on an LLM Messages model"
+
+write_messages_values "${ENDPOINT}" "${MESSAGES_LLM}
+          OverrideName: acme/public"
+assert_rejected "anthropicMessages/a_model/OverrideName" "OverrideName is rejected on an LLM Messages model"
+
+write_system_one_values "${ENDPOINT}" "${MESSAGES_LLM}
+          overrideName: acme/public"
+assert_rejected "typesafeSystemOne/a_model/overrideName" "overrideName is rejected on an LLM System One model"
+
 # The proxy preserves the caller path and the transport only speaks http(s).
 for bad in "ftp://llm-gateway:8080" "http://llm-gateway:8080/v1"; do
   write_values "${bad}" chatCompletions "${LLM}"

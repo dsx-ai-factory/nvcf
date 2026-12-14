@@ -32,6 +32,7 @@ import (
 	"nvcf-cli/internal/client"
 
 	"github.com/spf13/cobra"
+	"github.com/spf13/viper"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gopkg.in/yaml.v3"
@@ -1208,6 +1209,157 @@ func TestGetHTTPString(t *testing.T) {
 			}
 			require.NoError(t, err)
 			assert.Equal(t, tt.want, got)
+		})
+	}
+}
+
+func TestClusterLifecycleCommandsWithLocalFixtures(t *testing.T) {
+	cases := []struct {
+		name, operation, input, wantErr, mode                          string
+		force, ignoreExisting, ignoreMissing, kubeFailure, jwksFailure bool
+	}{
+		{name: "register", operation: "register"},
+		{name: "register existing", operation: "register", mode: "exists", ignoreExisting: true},
+		{name: "register existing missing row", operation: "register", mode: "missing-row", ignoreExisting: true, wantErr: "failed to look up IDs"},
+		{name: "register existing update rejected", operation: "register", mode: "update-failed", ignoreExisting: true, wantErr: "failed to refresh JWKS"},
+		{name: "register rejected", operation: "register", mode: "rejected", wantErr: "failed to register cluster"},
+		{name: "register cluster unavailable", operation: "register", kubeFailure: true, wantErr: "cluster access validation failed"},
+		{name: "register malformed keys", operation: "register", jwksFailure: true, wantErr: "failed to fetch cluster JWKS"},
+		{name: "rotate forced", operation: "rotate", force: true},
+		{name: "rotate confirmed", operation: "rotate", input: "YES\n"},
+		{name: "rotate declined", operation: "rotate", input: "n\n"},
+		{name: "rotate input closed", operation: "rotate", wantErr: "failed to read confirmation"},
+		{name: "rotate rejected", operation: "rotate", force: true, mode: "update-failed", wantErr: "failed to update cluster JWKS"},
+		{name: "rotate cluster unavailable", operation: "rotate", kubeFailure: true, wantErr: "cluster access validation failed"},
+		{name: "rotate malformed keys", operation: "rotate", jwksFailure: true, wantErr: "failed to fetch cluster JWKS"},
+		{name: "delete forced", operation: "delete", force: true},
+		{name: "delete confirmed", operation: "delete", input: "y\n"},
+		{name: "delete declined", operation: "delete", input: "n\n"},
+		{name: "delete input closed", operation: "delete", wantErr: "failed to read confirmation"},
+		{name: "delete missing ignored", operation: "delete", force: true, ignoreMissing: true, mode: "not-found"},
+		{name: "delete missing reported", operation: "delete", force: true, mode: "not-found", wantErr: "failed to delete cluster"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			t.Setenv("HOME", home)
+			bin := filepath.Join(home, "bin")
+			require.NoError(t, os.Mkdir(bin, 0700))
+			script := `#!/bin/sh
+case "$*" in
+ *cluster-info*) [ "$CLI_UT_KUBE_FAILURE" != 1 ] ;;
+ *get\ svc*) exit 0 ;;
+ */.well-known/openid-configuration*) printf '%s' '{"issuer":"https://kubernetes.default.svc.cluster.local"}' ;;
+ */openid/v1/jwks*)
+   if [ "$CLI_UT_JWKS_FAILURE" = 1 ]; then printf 'invalid-json'; else printf '%s' '{"keys":[{"kid":"unit-key"}]}'; fi ;;
+ *) printf 'unexpected kubectl command' >&2; exit 1 ;;
+esac
+`
+			require.NoError(t, os.WriteFile(filepath.Join(bin, "kubectl"), []byte(script), 0700))
+			t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+			t.Setenv("CLI_UT_KUBE_FAILURE", "0")
+			t.Setenv("CLI_UT_JWKS_FAILURE", "0")
+			if tc.kubeFailure {
+				t.Setenv("CLI_UT_KUBE_FAILURE", "1")
+			}
+			if tc.jwksFailure {
+				t.Setenv("CLI_UT_JWKS_FAILURE", "1")
+			}
+			var mutations []string
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				if r.Method == http.MethodPost || r.Method == http.MethodPut || r.Method == http.MethodPatch || r.Method == http.MethodDelete {
+					mutations = append(mutations, r.Method+" "+r.URL.Path)
+				}
+				switch r.Method {
+				case http.MethodPost:
+					if tc.mode == "exists" || tc.mode == "missing-row" || tc.mode == "update-failed" {
+						w.WriteHeader(http.StatusBadRequest)
+						_, _ = w.Write([]byte(`{"message":"already exists"}`))
+						return
+					}
+					if tc.mode == "rejected" {
+						w.WriteHeader(http.StatusForbidden)
+						_, _ = w.Write([]byte(`{"message":"denied"}`))
+						return
+					}
+					w.WriteHeader(http.StatusCreated)
+					_, _ = w.Write([]byte(`{"clusterGroup":{"id":"group-1","clusters":[{"id":"cluster-1"}]}}`))
+				case http.MethodGet:
+					if tc.mode == "missing-row" {
+						_, _ = w.Write([]byte(`[]`))
+						return
+					}
+					_, _ = w.Write([]byte(`[{"clusterId":"cluster-1","clusterGroupId":"group-1","clusterName":"unit-cluster"}]`))
+				case http.MethodPut:
+					if tc.mode == "update-failed" {
+						w.WriteHeader(http.StatusServiceUnavailable)
+						_, _ = w.Write([]byte(`{"message":"fixture unavailable"}`))
+						return
+					}
+					_, _ = w.Write([]byte(`{}`))
+				case http.MethodDelete:
+					if tc.mode == "not-found" {
+						w.WriteHeader(http.StatusNotFound)
+						_, _ = w.Write([]byte(`{"message":"not found"}`))
+						return
+					}
+					w.WriteHeader(http.StatusNoContent)
+				default:
+					t.Errorf("unexpected method %s", r.Method)
+					w.WriteHeader(http.StatusMethodNotAllowed)
+				}
+			}))
+			defer server.Close()
+			isolateViperConfig(t)
+			viper.Set("token", "unit-cluster-token")
+			viper.Set("base_http_url", server.URL)
+			command := &cobra.Command{}
+			for name, value := range map[string]string{"name": "unit-cluster", "nca-id": "account-1", "region": "local", "kubeconfig": filepath.Join(home, "config"), "icms-url": server.URL, "nats-url": "nats://127.0.0.1:4222", "oidc-issuer-url": "", "cluster-id": "cluster-1"} {
+				command.Flags().String(name, value, "")
+			}
+			command.Flags().Bool("force", tc.force, "")
+			command.Flags().Bool("ignore-existing", tc.ignoreExisting, "")
+			command.Flags().Bool("ignore-missing", tc.ignoreMissing, "")
+			reader, writer, err := os.Pipe()
+			require.NoError(t, err)
+			_, err = writer.WriteString(tc.input)
+			require.NoError(t, err)
+			require.NoError(t, writer.Close())
+			oldStdin := os.Stdin
+			os.Stdin = reader
+			t.Cleanup(func() { os.Stdin = oldStdin; _ = reader.Close() })
+			var runErr error
+			output := captureStdout(t, func() {
+				switch tc.operation {
+				case "register":
+					runErr = runClusterRegister(command, nil)
+				case "rotate":
+					runErr = runClusterRotate(command, nil)
+				case "delete":
+					runErr = runClusterDelete(command, nil)
+				}
+			})
+			if tc.operation != "register" {
+				confirmed := strings.EqualFold(strings.TrimSpace(tc.input), "y") || strings.EqualFold(strings.TrimSpace(tc.input), "yes")
+				if !tc.force && !confirmed {
+					assert.Empty(t, mutations, "declined or EOF confirmation must not mutate the cluster")
+				} else if !tc.kubeFailure && !tc.jwksFailure {
+					request := "PUT /v1/nvca/clusters/cluster-1/jwks"
+					if tc.operation == "delete" {
+						request = "DELETE /v1/accounts/account-1/clusters/cluster-1"
+					}
+					assert.Equal(t, []string{request}, mutations)
+				}
+			}
+			if tc.wantErr != "" {
+				require.ErrorContains(t, runErr, tc.wantErr)
+				return
+			}
+			require.NoError(t, runErr)
+			if tc.operation == "register" {
+				assert.Contains(t, output, "Cluster Group ID: group-1")
+			}
 		})
 	}
 }

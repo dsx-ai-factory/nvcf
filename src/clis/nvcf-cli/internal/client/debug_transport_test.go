@@ -125,3 +125,68 @@ func TestDebugTransportRedactsSecretRequestBody(t *testing.T) {
 	assert.False(t, strings.Contains(out, "synthetic-grafana-key"), "debug log leaked the secret:\n%s", out)
 	assert.False(t, strings.Contains(out, `"instanceId":"123"`), "debug log leaked the secret:\n%s", out)
 }
+
+func TestDebugRoundTripHeadersLargeBodiesAndTransportErrors(t *testing.T) {
+	var output bytes.Buffer
+	old := log.Writer()
+	log.SetOutput(&output)
+	t.Cleanup(func() { log.SetOutput(old) })
+	for _, mode := range []string{"empty headers", "sensitive headers", "large body", "transport failure"} {
+		req, err := http.NewRequest(http.MethodGet, "https://api.fixture.invalid", nil)
+		require.NoError(t, err)
+		if mode == "empty headers" {
+			req.Host = ""
+		}
+		if mode == "sensitive headers" {
+			req.Header.Set("Authorization", "dummy-secret")
+			req.Header.Set("X-Fixture", "visible")
+		}
+		base := roundTripFunc(func(*http.Request) (*http.Response, error) {
+			if mode == "transport failure" {
+				return nil, io.ErrUnexpectedEOF
+			}
+			body := "fixture"
+			if mode == "large body" {
+				body = strings.Repeat("x", 10001)
+			}
+			return &http.Response{StatusCode: 200, Status: "200 OK", Header: http.Header{"Set-Cookie": []string{"dummy-cookie"}, "X-Fixture": []string{"visible"}}, Body: io.NopCloser(strings.NewReader(body))}, nil
+		})
+		resp, err := newDebugTransport(base).RoundTrip(req)
+		if mode == "transport failure" {
+			require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+		} else {
+			require.NoError(t, err)
+			require.NoError(t, resp.Body.Close())
+		}
+	}
+	require.Contains(t, output.String(), "too large to display")
+	require.Contains(t, output.String(), "[No headers set]")
+	require.NotContains(t, output.String(), "dummy-cookie")
+	require.NotContains(t, output.String(), "dummy-secret")
+}
+
+func TestHostTransportDebugBypassPreservesCallerHost(t *testing.T) {
+	for _, mode := range []string{"nil url", "different host", "explicit override", "default"} {
+		req, err := http.NewRequest(http.MethodGet, "http://api.fixture.invalid", nil)
+		require.NoError(t, err)
+		want := "api.fixture.invalid"
+		switch mode {
+		case "nil url":
+			req.URL = nil
+		case "different host":
+			req.URL.Host = "sis.fixture.invalid"
+		case "explicit override":
+			req.Host = "invoke.fixture.invalid"
+			want = req.Host
+		case "default":
+			req.Host = ""
+			want = "override.fixture.invalid"
+		}
+		base := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			require.Equal(t, want, r.Host)
+			return &http.Response{StatusCode: 200, Body: http.NoBody}, nil
+		})
+		_, err = newHostHeaderTransport("api.fixture.invalid", "override.fixture.invalid", true, base).RoundTrip(req)
+		require.NoError(t, err)
+	}
+}

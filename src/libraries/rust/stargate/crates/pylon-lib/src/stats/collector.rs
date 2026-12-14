@@ -452,7 +452,7 @@ async fn run_stats_collector(
 ) -> StatsCollectorExit {
     let config = aggregator.config.clone();
     let runtime_state = aggregator.runtime_state.clone();
-    let http_client = reqwest::Client::new();
+    let http_client = crate::upstream_url::upstream_http_client();
     let mut kv_cache_poll = tokio::time::interval(config.kv_cache_poll_interval);
     kv_cache_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut engine_stats_sweep = tokio::time::interval(config.engine_stats_sweep_interval);

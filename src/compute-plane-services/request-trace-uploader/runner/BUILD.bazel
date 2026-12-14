@@ -3,6 +3,7 @@ load("@rules_go//go:def.bzl", "go_library", "go_test")
 go_library(
     name = "runner",
     srcs = [
+        "command.go",
         "logging.go",
         "runner.go",
     ],
@@ -27,6 +28,7 @@ alias(
 go_test(
     name = "runner_test",
     srcs = [
+        "command_test.go",
         "logging_test.go",
         "runner_test.go",
         "startup_metrics_test.go",
@@ -35,6 +37,7 @@ go_test(
     deps = [
         "//src/compute-plane-services/request-trace-uploader/backend/debug",
         "//src/compute-plane-services/request-trace-uploader/config",
+        "//src/compute-plane-services/request-trace-uploader/service",
         "//src/compute-plane-services/request-trace-uploader/telemetry",
         "//src/compute-plane-services/request-trace-uploader/telemetry/otlp",
         "//src/compute-plane-services/request-trace-uploader/uploadertest",

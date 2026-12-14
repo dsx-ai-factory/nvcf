@@ -54,6 +54,14 @@ rules:
     # namespace when a hash is deleted. Without delete the catalog
     # row vanishes but the PVCs leak forever.
     verbs: ["get", "list", "watch", "delete"]
+  # persistentvolumes (cluster-scoped): the L2 storage class keeps
+  # volumes (Retain), so the hash-cascade also deletes the static view
+  # PVs nvsnap minted and sets the provisioned ones to reclaim Delete,
+  # which frees their storage. Without it a deleted checkpoint's L2
+  # volumes stay allocated (Released) for good.
+  - apiGroups: [""]
+    resources: ["persistentvolumes"]
+    verbs: ["get", "list", "patch", "delete"]
   # snapshot.storage.k8s.io VolumeSnapshot — purged alongside the
   # L2 PVCs on hash delete (nvsnap#137). nvsnap-server doesn't watch
   # snapshots, only deletes them at end-of-life.

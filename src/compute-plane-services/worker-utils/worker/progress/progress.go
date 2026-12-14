@@ -20,6 +20,7 @@ package progress
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"io"
 	"net/http"
 	"os"
@@ -47,6 +48,29 @@ type MonitoredWork struct {
 	MeteringEvent *metering.EventDetails
 	RespondToWork chan<- *http.Response
 	LastUpdate    time.Time
+
+	// lastDigest is the SHA-256 of the last delivered progress file. It is
+	// valid only when hasLastDigest is true.
+	lastDigest    [sha256.Size]byte
+	hasLastDigest bool
+}
+
+// isNewUpdate reports whether a progress file with the given modification time
+// and content digest is an update that has not been delivered yet. File
+// timestamps are coarse, so two consecutive updates can share a modification
+// time. In that case the content tells them apart, while an unchanged file is
+// still not treated as progress.
+func (w *MonitoredWork) isNewUpdate(modTime time.Time, digest [sha256.Size]byte) bool {
+	if modTime.After(w.LastUpdate) {
+		return true
+	}
+	return modTime.Equal(w.LastUpdate) && w.hasLastDigest && digest != w.lastDigest
+}
+
+func (w *MonitoredWork) markUpdated(modTime time.Time, digest [sha256.Size]byte) {
+	w.LastUpdate = modTime
+	w.lastDigest = digest
+	w.hasLastDigest = true
 }
 
 type Monitor struct {
@@ -200,7 +224,8 @@ func (m *Monitor) monitorProgress() {
 				continue
 			}
 
-			if !progressFileStat.ModTime().After(monitoredWork.LastUpdate) {
+			progressDigest := sha256.Sum256(progressData)
+			if !monitoredWork.isNewUpdate(progressFileStat.ModTime(), progressDigest) {
 				continue
 			}
 
@@ -224,7 +249,7 @@ func (m *Monitor) monitorProgress() {
 			if err != nil {
 				zap.L().Error("failed to send progress message", zap.String("req id", progress.RequestId), zap.Error(err))
 			}
-			monitoredWork.LastUpdate = progressFileStat.ModTime()
+			monitoredWork.markUpdated(progressFileStat.ModTime(), progressDigest)
 		case err, ok := <-m.watcher.Errors:
 			if !ok {
 				// Errors channel has closed indicating watcher has closed.

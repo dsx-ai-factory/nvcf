@@ -22,6 +22,8 @@ import com.nvidia.icms.outbound.cassandra.request.entity.InstanceRequestV2Entity
 import java.time.Instant;
 import java.util.UUID;
 import java.util.stream.Stream;
+import org.springframework.data.domain.Pageable;
+import org.springframework.data.domain.Slice;
 import org.springframework.data.cassandra.repository.CassandraRepository;
 import org.springframework.data.cassandra.repository.Query;
 import org.springframework.data.repository.query.Param;
@@ -61,4 +63,8 @@ public interface InstanceRequestV2Repo extends
      */
     @Query("SELECT request_id FROM requests WHERE creation_bucket = :creationBucket")
     ResultSet findRequestIdsByCreationBucket(@Param("creationBucket") Instant creationBucket);
+
+    @Query("SELECT * FROM requests WHERE creation_bucket = :creationBucket")
+    Slice<InstanceRequestV2Entity> findRequestsByCreationBucketPaged(
+            @Param("creationBucket") Instant creationBucket, Pageable pageable);
 }

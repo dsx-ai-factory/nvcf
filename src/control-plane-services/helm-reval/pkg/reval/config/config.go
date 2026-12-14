@@ -38,6 +38,12 @@ type RevalConfig struct {
 	PreserveLabels []string `mapstructure:"preserve-labels"`
 	// Configured annotations to preserve
 	PreserveAnnotations []string `mapstructure:"preserve-annotations"`
+	// Largest OCI blob, such as a chart layer, accepted while pulling a chart.
+	MaxOCIChartBlobBytes int64 `mapstructure:"max-oci-chart-blob-bytes" default:"33554432" usage:"Largest OCI chart blob in bytes that is downloaded; larger chart layers are rejected before they are buffered"`
+	// Largest Helm chart config blob accepted while pulling a chart.
+	MaxOCIChartConfigBytes int64 `mapstructure:"max-oci-chart-config-bytes" default:"1048576" usage:"Largest Helm chart config blob in bytes that is downloaded; Helm decodes it as chart metadata before reading the chart layer; capped at max-oci-chart-blob-bytes"`
+	// Largest total of OCI blobs and manifests accepted for one chart pull.
+	MaxOCIChartPullBytes int64 `mapstructure:"max-oci-chart-pull-bytes" default:"0" usage:"Largest total in bytes of the OCI blobs and manifests downloaded for one chart pull; 0 uses max-oci-chart-blob-bytes plus max-oci-chart-config-bytes plus 1 MiB"`
 }
 
 type TracingConfig struct {

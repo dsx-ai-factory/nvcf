@@ -19,8 +19,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
-	"math/rand"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -116,7 +117,9 @@ type ConsumerConfig struct {
 	DeliverGroup   string        `json:"deliver_group,omitempty"`
 	Heartbeat      time.Duration `json:"idle_heartbeat,omitempty"`
 
-	// Ephemeral inactivity threshold.
+	// Inactivity threshold duration for both ephemeral and durable consumers.
+	// Tracks continuous server runtime; reinitializes upon server start or
+	// leadership acquisition to allow disconnected clients time to reconnect.
 	InactiveThreshold time.Duration `json:"inactive_threshold,omitempty"`
 
 	// Generally inherited by parent stream and other markers, now can be configured directly.
@@ -125,7 +128,8 @@ type ConsumerConfig struct {
 	MemoryStorage bool `json:"mem_storage,omitempty"`
 
 	// Don't add to general clients.
-	Direct bool `json:"direct,omitempty"`
+	Direct   bool `json:"direct,omitempty"`
+	Sourcing bool `json:"sourcing,omitempty"`
 
 	// Metadata is additional metadata for the Consumer.
 	Metadata map[string]string `json:"metadata,omitempty"`
@@ -137,6 +141,25 @@ type ConsumerConfig struct {
 	PriorityGroups []string       `json:"priority_groups,omitempty"`
 	PriorityPolicy PriorityPolicy `json:"priority_policy,omitempty"`
 	PinnedTTL      time.Duration  `json:"priority_timeout,omitempty"`
+}
+
+// clone performs a deep copy of the ConsumerConfig struct, returning a new clone with
+// all values copied.
+func (cfg *ConsumerConfig) clone() *ConsumerConfig {
+	clone := *cfg
+	if cfg.BackOff != nil {
+		clone.BackOff = slices.Clone(cfg.BackOff)
+	}
+	if cfg.FilterSubjects != nil {
+		clone.FilterSubjects = slices.Clone(cfg.FilterSubjects)
+	}
+	if cfg.Metadata != nil {
+		clone.Metadata = maps.Clone(cfg.Metadata)
+	}
+	if cfg.PriorityGroups != nil {
+		clone.PriorityGroups = slices.Clone(cfg.PriorityGroups)
+	}
+	return &clone
 }
 
 // SequenceInfo has both the consumer and the stream sequence and last activity.
@@ -336,6 +359,8 @@ const (
 	AckAll
 	// AckExplicit requires ack or nack for all messages.
 	AckExplicit
+	// AckFlowControl functions like AckAll, but acks based on responses to flow control.
+	AckFlowControl
 )
 
 func (a AckPolicy) String() string {
@@ -344,6 +369,8 @@ func (a AckPolicy) String() string {
 		return "none"
 	case AckAll:
 		return "all"
+	case AckFlowControl:
+		return "flow_control"
 	default:
 		return "explicit"
 	}
@@ -394,9 +421,9 @@ const (
 )
 
 // Calculate accurate replicas for the consumer config with the parent stream config.
-func (consCfg ConsumerConfig) replicas(strCfg *StreamConfig) int {
+func (consCfg *ConsumerConfig) replicas(strCfg *StreamConfig) int {
 	if consCfg.Replicas == 0 || consCfg.Replicas > strCfg.Replicas {
-		if !isDurableConsumer(&consCfg) && strCfg.Retention == LimitsPolicy && consCfg.Replicas == 0 {
+		if !isDurableConsumer(consCfg) && strCfg.Retention == LimitsPolicy && consCfg.Replicas == 0 {
 			// Matches old-school ephemerals only, where the replica count is 0.
 			return 1
 		}
@@ -436,17 +463,27 @@ type consumer struct {
 	lss               *lastSeqSkipList
 	rlimit            *rate.Limiter
 	reqSub            *subscription
+	resetSub          *subscription
+	ackSubOld         *subscription
+	ackReplyOldT      string
+	ackSubjOld        string
 	ackSub            *subscription
 	ackReplyT         string
 	ackSubj           string
+	fcPreOld          string
+	fcSubjOld         string
+	fcPre             string
+	fcSubj            string
 	nextMsgSubj       string
 	nextMsgReqs       *ipQueue[*nextMsgReq]
+	resetSubj         string
 	maxp              int
 	pblimit           int
 	maxpb             int
 	pbytes            int
 	fcsz              int
 	fcid              string
+	fcSubOld          *subscription
 	fcSub             *subscription
 	outq              *jsOutQ
 	pending           map[uint64]*Pending
@@ -461,10 +498,13 @@ type consumer struct {
 	maxdc             uint64
 	waiting           *waitQueue
 	cfg               ConsumerConfig
+	direct            bool // Immutable, enforced by checkNewConsumerConfig. Read without o.mu.
+	sourcing          bool // Immutable, enforced by checkNewConsumerConfig. Read without o.mu.
 	ici               *ConsumerInfo
 	store             ConsumerStore
 	active            bool
 	replay            bool
+	useV2Ack          bool
 	dtmr              *time.Timer
 	uptmr             *time.Timer // Unpause timer
 	gwdtmr            *time.Timer
@@ -482,13 +522,19 @@ type consumer struct {
 	lat               time.Time
 	lwqic             time.Time
 	closed            bool
+	restoring         bool
+	restoreLeader     bool
+	restoreTerm       uint64
 
 	// Clustered.
 	ca        *consumerAssignment
 	node      RaftNode
+	term      uint64 // Raft term, used to determine if we are still the leader for the current term (if applicable, 0 otherwise).
+	werr      error  // If a write error was encountered while applying entries, and if so what error.
 	infoSub   *subscription
 	lqsent    time.Time
 	prm       map[string]struct{}
+	rsm       map[string]resetRequest // Reset requests that need to be responded to.
 	prOk      bool
 	uch       chan struct{}
 	retention RetentionPolicy
@@ -498,9 +544,12 @@ type consumer struct {
 	inMonitor bool
 
 	// R>1 proposals
-	pch   chan struct{}
-	phead *proposal
-	ptail *proposal
+	pch        chan struct{}
+	phead      *proposal
+	ptail      *proposal
+	local      bool // Updates go to the store directly, even though we have a node.
+	switching  bool // Proposals stay queued while switching to a local R1, the switch applies them.
+	forwarding int  // Number of forwarders that took proposals from the queue and are proposing them.
 
 	// Ack queue
 	ackMsgs *ipQueue[*jsAckMsg]
@@ -650,7 +699,7 @@ func setConsumerConfigDefaults(config *ConsumerConfig, streamCfg *StreamConfig, 
 		config.InactiveThreshold = streamCfg.ConsumerLimits.InactiveThreshold
 	}
 	// Set proper default for max ack pending if we are ack explicit and none has been set.
-	if (config.AckPolicy == AckExplicit || config.AckPolicy == AckAll) && config.MaxAckPending == 0 {
+	if config.MaxAckPending == 0 && config.AckPolicy != AckNone {
 		ackPending := JsDefaultMaxAckPending
 		if lim.MaxAckPending > 0 && lim.MaxAckPending < ackPending {
 			ackPending = lim.MaxAckPending
@@ -671,6 +720,12 @@ func setConsumerConfigDefaults(config *ConsumerConfig, streamCfg *StreamConfig, 
 	// set the default value only if pinned policy is used.
 	if config.PriorityPolicy == PriorityPinnedClient && config.PinnedTTL == 0 {
 		config.PinnedTTL = JsDefaultPinnedTTL
+	}
+
+	// Set default values for flow control policy.
+	if config.AckPolicy == AckFlowControl && !pedantic {
+		config.FlowControl = true
+		config.Heartbeat = sourceHealthHB
 	}
 	return nil
 }
@@ -728,6 +783,31 @@ func checkConsumerCfg(
 		return NewJSConsumerAckWaitNegativeError()
 	}
 
+	// Ack Flow Control policy requires push-based flow-controlled consumer.
+	if config.AckPolicy == AckFlowControl {
+		if config.DeliverSubject == _EMPTY_ {
+			return NewJSConsumerAckFCRequiresPushError()
+		}
+		if !config.FlowControl {
+			return NewJSConsumerAckFCRequiresFCError()
+		}
+		// We currently limit using heartbeat of 1s, since those are used for ephemeral sourcing consumers as well.
+		// We could decide to relax this in the future, but need to be careful to not allow a heartbeat larger
+		// than the stalled source timeout.
+		if config.Heartbeat != sourceHealthHB {
+			return NewJSStreamInvalidConfigError(fmt.Errorf("flow control ack policy heartbeat needs to be 1s"))
+		}
+		if config.MaxAckPending <= 0 {
+			return NewJSConsumerAckFCRequiresMaxAckPendingError()
+		}
+		if config.AckWait != 0 || len(config.BackOff) > 0 {
+			return NewJSConsumerAckFCRequiresNoAckWaitError()
+		}
+		if config.MaxDeliver > 0 {
+			return NewJSConsumerAckFCRequiresNoMaxDeliverError()
+		}
+	}
+
 	// Check if we have a BackOff defined that MaxDeliver is within range etc.
 	if lbo := len(config.BackOff); lbo > 0 && config.MaxDeliver != -1 && lbo > config.MaxDeliver {
 		return NewJSConsumerMaxDeliverBackoffError()
@@ -742,7 +822,7 @@ func checkConsumerCfg(
 		if !subjectIsLiteral(config.DeliverSubject) {
 			return NewJSConsumerDeliverToWildcardsError()
 		}
-		if !IsValidSubject(config.DeliverSubject) {
+		if !IsValidSubject(config.DeliverSubject) || isReservedDestination(config.DeliverSubject) {
 			return NewJSConsumerInvalidDeliverSubjectError()
 		}
 		if deliveryFormsCycle(cfg, config.DeliverSubject) {
@@ -964,13 +1044,21 @@ func (mset *stream) addConsumer(config *ConsumerConfig) (*consumer, error) {
 }
 
 func (mset *stream) addConsumerWithAssignment(config *ConsumerConfig, oname string, ca *consumerAssignment, isRecovering bool, action ConsumerAction, pedantic bool) (*consumer, error) {
+	return mset.addConsumerWithAssignmentAndMode(config, oname, ca, isRecovering, action, pedantic, false)
+}
+
+func (mset *stream) addConsumerForRestore(config *ConsumerConfig) (*consumer, error) {
+	return mset.addConsumerWithAssignmentAndMode(config, _EMPTY_, nil, false, ActionCreateOrUpdate, false, true)
+}
+
+func (mset *stream) addConsumerWithAssignmentAndMode(config *ConsumerConfig, oname string, ca *consumerAssignment, isRecovering bool, action ConsumerAction, pedantic, restoring bool) (*consumer, error) {
 	// Check if this stream has closed.
 	if mset.closed.Load() {
 		return nil, NewJSStreamInvalidError()
 	}
 
 	mset.mu.RLock()
-	s, js, jsa, cfg, acc := mset.srv, mset.js, mset.jsa, mset.cfg, mset.acc
+	s, js, jsa, cfg, acc, lseq := mset.srv, mset.js, mset.jsa, mset.cfg, mset.acc, mset.lseq
 	mset.mu.RUnlock()
 
 	// If we do not have the consumer currently assigned to us in cluster mode we will proceed but warn.
@@ -1071,7 +1159,7 @@ func (mset *stream) addConsumerWithAssignment(config *ConsumerConfig, oname stri
 	// If we're clustered we've already done this check, only do this if we're a standalone server.
 	// But if we're standalone, only enforce if we're not recovering, since the MaxConsumers could've
 	// been updated while we already had more consumers on disk.
-	if standalone && !isRecovering {
+	if standalone && !isRecovering && !config.Direct && !config.Sourcing {
 		// Check for any limits, if the config for the consumer sets a limit we check against that
 		// but if not we use the value from account limits, if account limits is more restrictive
 		// than stream config we prefer the account limits to handle cases where account limits are
@@ -1080,16 +1168,22 @@ func (mset *stream) addConsumerWithAssignment(config *ConsumerConfig, oname stri
 		if maxc <= 0 || (selectedLimits.MaxConsumers > 0 && selectedLimits.MaxConsumers < maxc) {
 			maxc = selectedLimits.MaxConsumers
 		}
-		if maxc > 0 && mset.numPublicConsumers() >= maxc {
+		// Only apply default limits if the user specified neither stream nor account limit.
+		// An unlimited (-1) stream or account limit counts as not set, since that is also
+		// the default for accounts, so the default can't be opted out of per stream or account.
+		if maxConsumers := srvLim.DefaultMaxConsumers; maxConsumers > 0 && maxc <= 0 {
+			maxc = maxConsumers
+		}
+		if maxc > 0 && mset.numLimitableConsumers() >= maxc {
 			mset.mu.Unlock()
 			return nil, NewJSMaximumConsumersLimitError()
 		}
 	}
 
 	// Check on stream type conflicts with WorkQueues.
-	if cfg.Retention == WorkQueuePolicy && !config.Direct {
+	if cfg.Retention == WorkQueuePolicy && !config.Direct && !config.Sourcing {
 		// Force explicit acks here.
-		if config.AckPolicy != AckExplicit {
+		if config.AckPolicy != AckExplicit && config.AckPolicy != AckFlowControl {
 			mset.mu.Unlock()
 			return nil, NewJSConsumerWQRequiresExplicitAckError()
 		}
@@ -1097,7 +1191,7 @@ func (mset *stream) addConsumerWithAssignment(config *ConsumerConfig, oname stri
 			mset.mu.Unlock()
 			return nil, NewJSConsumerWQConsumerNotDeliverAllError()
 		}
-		if len(mset.consumers) > 0 {
+		if mset.numLimitableConsumers() > 0 {
 			subjects := gatherSubjectFilters(config.FilterSubject, config.FilterSubjects)
 			if len(subjects) == 0 {
 				mset.mu.Unlock()
@@ -1135,6 +1229,8 @@ func (mset *stream) addConsumerWithAssignment(config *ConsumerConfig, oname stri
 		client:    s.createInternalJetStreamClient(),
 		sysc:      s.createInternalJetStreamClient(),
 		cfg:       *config,
+		direct:    config.Direct,
+		sourcing:  config.Sourcing,
 		dsubj:     config.DeliverSubject,
 		outq:      mset.outq,
 		active:    true,
@@ -1147,6 +1243,7 @@ func (mset *stream) addConsumerWithAssignment(config *ConsumerConfig, oname stri
 		maxp:      config.MaxAckPending,
 		retention: cfg.Retention,
 		created:   time.Now().UTC(),
+		restoring: restoring,
 	}
 
 	// Add created timestamp used for the store, must match that of the consumer assignment if it exists.
@@ -1164,7 +1261,8 @@ func (mset *stream) addConsumerWithAssignment(config *ConsumerConfig, oname stri
 	if isDurableConsumer(config) {
 		if len(config.Durable) > JSMaxNameLen {
 			mset.mu.Unlock()
-			o.deleteWithoutAdvisory()
+			// Release the temporary consumer we built; it was never registered.
+			_ = o.stop()
 			return nil, NewJSConsumerNameTooLongError(JSMaxNameLen)
 		}
 		o.name = config.Durable
@@ -1184,16 +1282,6 @@ func (mset *stream) addConsumerWithAssignment(config *ConsumerConfig, oname stri
 			config.Name = o.name
 		}
 	}
-	// Create ackMsgs queue now that we have a consumer name
-	o.ackMsgs = newIPQueue[*jsAckMsg](s, fmt.Sprintf("[ACC:%s] consumer '%s' on stream '%s' ackMsgs", accName, o.name, cfg.Name))
-
-	// Create our request waiting queue.
-	if o.isPullMode() {
-		o.waiting = newWaitQueue(config.MaxWaiting)
-		// Create our internal queue for next msg requests.
-		o.nextMsgReqs = newIPQueue[*nextMsgReq](s, fmt.Sprintf("[ACC:%s] consumer '%s' on stream '%s' pull requests", accName, o.name, cfg.Name))
-	}
-
 	// already under lock, mset.Name() would deadlock
 	o.stream = cfg.Name
 	o.ackEventT = JSMetricConsumerAckPre + "." + o.stream + "." + o.name
@@ -1202,8 +1290,34 @@ func (mset *stream) addConsumerWithAssignment(config *ConsumerConfig, oname stri
 
 	if !isValidAssetName(o.name) {
 		mset.mu.Unlock()
-		o.deleteWithoutAdvisory()
+		// Release the temporary consumer we built; it was never registered.
+		_ = o.stop()
 		return nil, NewJSConsumerBadDurableNameError()
+	}
+
+	// Check if we already have this one registered.
+	if eo, ok := mset.consumers[o.name]; ok {
+		mset.mu.Unlock()
+		if !o.isDurable() || !o.isPushMode() {
+			_ = o.stop()
+			return nil, NewJSConsumerNameExistError()
+		}
+		// If we are here we have already registered this durable. If it is still active that is an error.
+		if eo.isActive() {
+			_ = o.stop()
+			return nil, NewJSConsumerExistingActiveError()
+		}
+		// Since we are here this means we have a potentially new durable so we should update here.
+		// Check that configs are the same.
+		if !configsEqualSansDelivery(o.cfg, eo.cfg) {
+			_ = o.stop()
+			return nil, NewJSConsumerReplacementWithDifferentNameError()
+		}
+		// Once we are here we have a replacement push-based durable.
+		eo.updateDeliverSubject(o.cfg.DeliverSubject)
+		// Release the temporary consumer we built; it was never registered.
+		_ = o.stop()
+		return eo, nil
 	}
 
 	// Setup our storage if not a direct consumer.
@@ -1211,7 +1325,8 @@ func (mset *stream) addConsumerWithAssignment(config *ConsumerConfig, oname stri
 		store, err := mset.store.ConsumerStore(o.name, o.created, config)
 		if err != nil {
 			mset.mu.Unlock()
-			o.deleteWithoutAdvisory()
+			// Store creation failed, so just cleanup.
+			_ = o.stop()
 			return nil, NewJSConsumerStoreFailedError(err)
 		}
 		o.store = store
@@ -1241,38 +1356,75 @@ func (mset *stream) addConsumerWithAssignment(config *ConsumerConfig, oname stri
 		// Restore our saved state.
 		o.mu.Lock()
 		o.readStoredState()
+
+		replicas := o.cfg.replicas(&mset.cfg)
+
+		// Starting sequence represents the next sequence to be delivered, so decrement it
+		// since that's the minimum amount the stream should have as its last sequence.
+		sseq := o.sseq
+		if sseq > 0 {
+			sseq--
+		}
+
 		o.mu.Unlock()
+
+		// A stream observing data loss rolls back in its sequence. Check if we need to reconcile the consumer state
+		// to ensure new messages aren't skipped.
+		// Only performed for non-replicated consumers for now.
+		if replicas == 1 && lseq < sseq && isRecovering {
+			s.Warnf("JetStream consumer '%s > %s > %s' delivered sequence %d past last stream sequence of %d",
+				o.acc.Name, o.stream, o.name, sseq, lseq)
+
+			o.mu.Lock()
+			o.reconcileStateWithStream(lseq)
+
+			// Save the reconciled state
+			state := &ConsumerState{
+				Delivered: SequencePair{
+					Stream:   o.sseq - 1,
+					Consumer: o.dseq - 1,
+				},
+				AckFloor: SequencePair{
+					Stream:   o.asflr,
+					Consumer: o.adflr,
+				},
+				Pending:     o.pending,
+				Redelivered: o.rdc,
+			}
+			err := o.store.ForceUpdate(state)
+			o.mu.Unlock()
+			if err != nil {
+				s.Errorf("JetStream consumer '%s > %s > %s' errored while updating state: %v", o.acc.Name, o.stream, o.name, err)
+				mset.mu.Unlock()
+				// Release the temporary consumer we built; it was never registered.
+				_ = o.stop()
+				return nil, NewJSConsumerStoreFailedError(err)
+			}
+		}
 	} else if config.Direct || standalone {
 		// Clustered non-direct consumers defer this to setLeader so the
 		// expensive store scans don't block the meta apply goroutine.
-		o.selectStartingSeqNo()
+		if err := o.selectStartingSeqNo(); err != nil {
+			// Delete our store while holding the stream lock, so a concurrent create
+			// for the same name cannot have registered and be sharing this on-disk
+			// directory. Then release the rest of the consumer non-destructively.
+			if o.store != nil {
+				_ = o.store.Delete()
+				o.store = nil
+			}
+			mset.mu.Unlock()
+			_ = o.stop()
+			return nil, err
+		}
 	}
 
-	// Now register with mset and create the ack subscription.
-	// Check if we already have this one registered.
-	if eo, ok := mset.consumers[o.name]; ok {
-		mset.mu.Unlock()
-		if !o.isDurable() || !o.isPushMode() {
-			o.name = _EMPTY_ // Prevent removal since same name.
-			o.deleteWithoutAdvisory()
-			return nil, NewJSConsumerNameExistError()
-		}
-		// If we are here we have already registered this durable. If it is still active that is an error.
-		if eo.isActive() {
-			o.name = _EMPTY_ // Prevent removal since same name.
-			o.deleteWithoutAdvisory()
-			return nil, NewJSConsumerExistingActiveError()
-		}
-		// Since we are here this means we have a potentially new durable so we should update here.
-		// Check that configs are the same.
-		if !configsEqualSansDelivery(o.cfg, eo.cfg) {
-			o.name = _EMPTY_ // Prevent removal since same name.
-			o.deleteWithoutAdvisory()
-			return nil, NewJSConsumerReplacementWithDifferentNameError()
-		}
-		// Once we are here we have a replacement push-based durable.
-		eo.updateDeliverSubject(o.cfg.DeliverSubject)
-		return eo, nil
+	// Create ackMsgs queue now that we have a consumer name
+	o.ackMsgs = newIPQueue[*jsAckMsg](s, fmt.Sprintf("[ACC:%s] consumer '%s' on stream '%s' ackMsgs", accName, o.name, cfg.Name))
+
+	// Create our request waiting queue.
+	if o.isPullMode() {
+		o.waiting = newWaitQueue(config.MaxWaiting)
+		o.nextMsgReqs = newIPQueue[*nextMsgReq](s, fmt.Sprintf("[ACC:%s] consumer '%s' on stream '%s' pull requests", accName, o.name, cfg.Name))
 	}
 
 	// Set up the ack subscription for this consumer. Will use wildcard for all acks.
@@ -1282,12 +1434,32 @@ func (mset *stream) addConsumerWithAssignment(config *ConsumerConfig, oname stri
 	// in consumer.ackReply(), resulting in erroneous formatting of the ack subject.
 	mn := strings.ReplaceAll(cfg.Name, "%", "%%")
 	on := strings.ReplaceAll(o.name, "%", "%%")
+	domain := o.srv.getOpts().JetStreamDomain
+	if domain == _EMPTY_ {
+		domain = "_"
+	}
+	dn := strings.ReplaceAll(domain, "%", "%%")
+	accHash := getHash(accName)
 
+	o.useV2Ack = s.getOpts().getFeatureFlag(FeatureFlagJsAckFormatV2)
+
+	// v1 format: $JS.(ACK|FC).<stream>.<consumer>.etc.
+	o.fcPreOld = jsFlowControlPre
+	o.fcSubjOld = fmt.Sprintf(jsFlowControl, cfg.Name, o.name)
 	preOld := fmt.Sprintf(jsAckT, mn, on)
-	o.ackReplyT = fmt.Sprintf("%s.%%d.%%d.%%d.%%d.%%d", preOld)
-	o.ackSubj = fmt.Sprintf(jsAckT+".*.*.*.*.*", cfg.Name, o.name)
+	o.ackReplyOldT = fmt.Sprintf("%s.%%d.%%d.%%d.%%d.%%d", preOld)
+	o.ackSubjOld = fmt.Sprintf(jsAckT+".*.*.*.*.*", cfg.Name, o.name)
+
+	// v2 format: $JS.(ACK|FC).<domain>.<accHash>.<stream>.<consumer>.etc.
+	o.fcPre = fmt.Sprintf("%s%s.%s.", jsFlowControlPre, domain, accHash)
+	o.fcSubj = fmt.Sprintf(jsFlowControlV2, domain, accHash, cfg.Name, o.name)
+	pre := fmt.Sprintf(jsAckTv2, dn, accHash, mn, on)
+	o.ackReplyT = fmt.Sprintf("%s.%%d.%%d.%%d.%%d.%%d", pre)
+	// Subscribe on this ack subject for v2, we require 11 tokens, but allow for more tokens/extension.
+	o.ackSubj = fmt.Sprintf(jsAckTv2+".*.*.*.*.>", domain, accHash, cfg.Name, o.name)
 
 	o.nextMsgSubj = fmt.Sprintf(JSApiRequestNextT, cfg.Name, o.name)
+	o.resetSubj = fmt.Sprintf(JSApiConsumerResetT, cfg.Name, o.name)
 
 	// Check/update the inactive threshold
 	o.updateInactiveThreshold(&o.cfg)
@@ -1317,8 +1489,11 @@ func (mset *stream) addConsumerWithAssignment(config *ConsumerConfig, oname stri
 	mset.setConsumer(o)
 	mset.mu.Unlock()
 
+	if config.Sourcing && standalone {
+		o.resetStartingSeq(0, _EMPTY_, false, false)
+	}
 	if config.Direct || standalone {
-		o.setLeader(true)
+		o.setLeader(true, 0)
 	}
 
 	// This is always true in single server mode.
@@ -1346,13 +1521,13 @@ func (o *consumer) updateInactiveThreshold(cfg *ConsumerConfig) {
 	// Ephemerals will always have inactive thresholds.
 	if !o.isDurable() && cfg.InactiveThreshold <= 0 {
 		// Add in 1 sec of jitter above and beyond the default of 5s.
-		o.dthresh = JsDeleteWaitTimeDefault + 100*time.Millisecond + time.Duration(rand.Int63n(900))*time.Millisecond
+		o.dthresh = JsDeleteWaitTimeDefault + 100*time.Millisecond + time.Duration(rand.Int64N(900))*time.Millisecond
 		// Only stamp config with default sans jitter.
 		cfg.InactiveThreshold = JsDeleteWaitTimeDefault
 	} else if cfg.InactiveThreshold > 0 {
 		// Add in up to 1 sec of jitter if pull mode.
 		if o.isPullMode() {
-			o.dthresh = cfg.InactiveThreshold + 100*time.Millisecond + time.Duration(rand.Int63n(900))*time.Millisecond
+			o.dthresh = cfg.InactiveThreshold + 100*time.Millisecond + time.Duration(rand.Int64N(900))*time.Millisecond
 		} else {
 			o.dthresh = cfg.InactiveThreshold
 		}
@@ -1406,6 +1581,10 @@ func (o *consumer) setConsumerAssignment(ca *consumerAssignment) {
 	}
 	// Set our node.
 	o.node = ca.Group.node
+	// Without a node, updates are always local.
+	if o.node == nil {
+		o.local = false
+	}
 
 	// Trigger update chan.
 	select {
@@ -1465,13 +1644,18 @@ func (o *consumer) checkQueueInterest() {
 	}
 }
 
-// clears our node if we have one. When we scale down to 1.
-func (o *consumer) clearNode() {
+// deleteNode deletes our node and stops monitoring, when we scale down to 1 or our group is remapped.
+// The node stays set until replaced, so updates don't turn local meanwhile.
+// If our leadership is void, we step down and the next election starts us again.
+func (o *consumer) deleteNode(stepDown bool) {
 	o.mu.Lock()
-	defer o.mu.Unlock()
-	if o.node != nil {
-		o.node.Delete()
-		o.node = nil
+	if n := o.node; n != nil && !n.IsDeleted() {
+		n.Delete()
+	}
+	o.mu.Unlock()
+	o.stopMonitoring()
+	if stepDown {
+		o.setLeader(false, 0)
 	}
 }
 
@@ -1485,18 +1669,119 @@ func (o *consumer) isLeader() bool {
 	return o.leader.Load()
 }
 
-func (o *consumer) setLeader(isLeader bool) error {
-	o.mu.RLock()
+func (o *consumer) setLeader(isLeader bool, term uint64) error {
+	o.mu.Lock()
+	if o.restoring {
+		o.restoreLeader, o.restoreTerm = isLeader, term
+		o.mu.Unlock()
+		return nil
+	}
 	mset, closed := o.mset, o.closed
-	movingToClustered := o.node != nil && o.pch == nil
-	movingToNonClustered := o.node == nil && o.pch != nil
 	wasLeader := o.leader.Swap(isLeader)
 
 	// For clustered new consumers, starting seq selection was deferred from
 	// addConsumerWithAssignment so the scan wouldn't block the meta apply
 	// goroutine, run it here on leader-elect instead.
 	needsSelect := isLeader && !wasLeader && o.dseq == 0 && (o.store == nil || !o.store.HasState())
-	o.mu.RUnlock()
+
+	// We can skip the teardown if we were leader before and are still the leader now.
+	// But only at term 1, since that means scale up from or down to an unreplicated config.
+	// R1 assets have no raft node and use the coerced term 1.
+	if term < 1 {
+		term = 1
+	}
+	skipTeardown := wasLeader && isLeader && term == 1
+	o.term = term
+
+	if skipTeardown {
+		movingToClustered := o.isClustered() && o.pch == nil
+		movingToNonClustered := !o.isClustered() && o.pch != nil
+
+		// If we detect we are scaling up, make sure to create clustered routines and channels.
+		if movingToClustered {
+			// We are moving from R1 to clustered.
+			o.pch = make(chan struct{}, 1)
+			go o.loopAndForwardProposals(o.node, o.qch, o.pch, term)
+			if o.phead != nil {
+				select {
+				case o.pch <- struct{}{}:
+				default:
+				}
+			}
+		} else if movingToNonClustered {
+			// We are moving from clustered to non-clustered now.
+			// Set pch to nil so if we scale back up we will recreate the loopAndForward from above.
+			pch := o.pch
+			o.pch = nil
+			select {
+			case pch <- struct{}{}:
+			default:
+			}
+		}
+		o.mu.Unlock()
+		return nil
+	}
+
+	// Shutdown the go routines and the subscriptions.
+	if o.qch != nil {
+		close(o.qch)
+		o.qch = nil
+	}
+	// Stop any inactivity timers. Should only be running on leaders.
+	stopAndClearTimer(&o.dtmr)
+	// Stop any unpause timers. Should only be running on leaders.
+	stopAndClearTimer(&o.uptmr)
+	// Make sure to clear out any re-deliver queues
+	o.stopAndClearPtmr()
+	o.rdc = nil
+	o.rdq = nil
+	o.rdqi.Empty()
+	o.pending = nil
+	o.rsm = nil
+	o.resetPendingDeliveries()
+	// Reset num pending, these are only authoritative on the leader.
+	o.npc, o.npf = 0, 0
+	// Reset flow control accounting.
+	o.pbytes, o.fcsz, o.fcid = 0, 0, _EMPTY_
+	// ok if they are nil, we protect inside unsubscribe()
+	o.unsubscribe(o.ackSubOld)
+	o.unsubscribe(o.ackSub)
+	o.unsubscribe(o.reqSub)
+	o.unsubscribe(o.resetSub)
+	o.unsubscribe(o.fcSubOld)
+	o.unsubscribe(o.fcSub)
+	o.ackSubOld, o.ackSub, o.reqSub, o.resetSub, o.fcSubOld, o.fcSub = nil, nil, nil, nil, nil, nil
+	if o.infoSub != nil {
+		o.srv.sysUnsubscribe(o.infoSub)
+		o.infoSub = nil
+	}
+	// Reset waiting if we are in pull mode.
+	if o.isPullMode() {
+		o.waiting = newWaitQueue(o.cfg.MaxWaiting)
+		o.nextMsgReqs.drain()
+	} else if o.srv.gateway.enabled {
+		stopAndClearTimer(&o.gwdtmr)
+	}
+	o.unassignPinId()
+
+	// Make sure to drain queued up acks.
+	o.ackMsgs.drain()
+	// Reset amount of acks that need to be processed.
+	atomic.StoreInt64(&o.awl, 0)
+	// Also remove any pending replies since we should not be the one to respond at this point.
+	o.replies = nil
+
+	// Set pch to nil, we will recreate the loopAndForwardProposals for the new term.
+	if pch := o.pch; pch != nil {
+		o.pch = nil
+		select {
+		case pch <- struct{}{}:
+		default:
+		}
+	}
+	// Clear proposals, none are valid anymore.
+	o.phead, o.ptail = nil, nil
+	o.mu.Unlock()
 
 	// If we are here we have a change in leader status.
 	if isLeader {
@@ -1506,37 +1791,18 @@ func (o *consumer) setLeader(isLeader bool) error {
 
 		if needsSelect {
 			o.mu.Lock()
-			o.selectStartingSeqNo()
-			o.mu.Unlock()
-		}
-
-		if wasLeader {
-			// If we detect we are scaling up, make sure to create clustered routines and channels.
-			if movingToClustered {
-				o.mu.Lock()
-				// We are moving from R1 to clustered.
-				o.pch = make(chan struct{}, 1)
-				go o.loopAndForwardProposals(o.qch)
-				if o.phead != nil {
-					select {
-					case o.pch <- struct{}{}:
-					default:
-					}
-				}
+			if err := o.selectStartingSeqNo(); err != nil {
+				o.srv.Errorf("JetStream consumer '%s > %s > %s' select starting seq failed: %v",
+					o.acc.Name, o.stream, o.name, err)
+				o.leader.Store(false)
+				node := o.node
 				o.mu.Unlock()
-			} else if movingToNonClustered {
-				// We are moving from clustered to non-clustered now.
-				// Set pch to nil so if we scale back up we will recreate the loopAndForward from above.
-				o.mu.Lock()
-				pch := o.pch
-				o.pch = nil
-				select {
-				case pch <- struct{}{}:
-				default:
+				if node != nil {
+					_ = node.StepDown()
 				}
-				o.mu.Unlock()
+				return err
 			}
-			return nil
+			o.mu.Unlock()
 		}
 
 		mset.mu.RLock()
@@ -1550,18 +1816,23 @@ func (o *consumer) setLeader(isLeader bool) error {
 		// Restore our saved state.
 		// During non-leader status we just update our underlying store when not clustered.
 		// If clustered we need to propose our initial (possibly skipped ahead) o.sseq to the group.
-		if o.node == nil || o.dseq > 1 || (o.store != nil && o.store.HasState()) {
+		if !o.isClustered() || o.dseq > 1 || (o.store != nil && o.store.HasState()) {
 			o.readStoredState()
-		} else if o.node != nil && o.sseq >= 1 {
+		} else if o.isClustered() && o.sseq >= 1 {
 			o.updateSkipped(o.sseq)
 		}
 
 		// Setup initial num pending.
 		o.streamNumPending()
 
-		// Cleanup lss when we take over in clustered mode.
-		if o.hasSkipListPending() && o.sseq >= o.lss.resume {
-			o.lss = nil
+		// Followers don't consume the skip list as deliveries are replicated.
+		if o.hasSkipListPending() {
+			start, _ := slices.BinarySearch(o.lss.seqs, o.sseq)
+			if start == len(o.lss.seqs) {
+				o.lss = nil
+			} else if start > 0 {
+				o.lss.seqs = slices.Clone(o.lss.seqs[start:])
+			}
 		}
 
 		// Do info sub.
@@ -1572,8 +1843,12 @@ func (o *consumer) setLeader(isLeader bool) error {
 		}
 
 		var err error
-		if o.cfg.AckPolicy != AckNone {
-			if o.ackSub, err = o.subscribeInternal(o.ackSubj, o.pushAck); err != nil {
+		if o.cfg.AckPolicy != AckNone && o.cfg.AckPolicy != AckFlowControl {
+			if o.ackSubOld, err = o.subscribeInternal(o.ackSubjOld, jsRequestHandler(o.pushAck)); err != nil {
+				o.mu.Unlock()
+				return nil
+			}
+			if o.ackSub, err = o.subscribeInternal(o.ackSubj, jsRequestHandler(o.pushAck)); err != nil {
 				o.mu.Unlock()
 				return nil
 			}
@@ -1581,7 +1856,11 @@ func (o *consumer) setLeader(isLeader bool) error {
 
 		// Setup the internal sub for next message requests regardless.
 		// Will error if wrong mode to provide feedback to users.
-		if o.reqSub, err = o.subscribeInternal(o.nextMsgSubj, o.processNextMsgReq); err != nil {
+		if o.reqSub, err = o.subscribeInternal(o.nextMsgSubj, jsRequestHandler(o.processNextMsgReq)); err != nil {
+			o.mu.Unlock()
+			return nil
+		}
+		if o.resetSub, err = o.subscribeInternal(o.resetSubj, jsRequestHandler(o.processResetReq)); err != nil {
 			o.mu.Unlock()
 			return nil
 		}
@@ -1589,8 +1868,11 @@ func (o *consumer) setLeader(isLeader bool) error {
 		// Check on flow control settings.
 		if o.cfg.FlowControl {
 			o.setMaxPendingBytes(JsFlowControlMaxPending)
-			fcsubj := fmt.Sprintf(jsFlowControl, stream, o.name)
-			if o.fcSub, err = o.subscribeInternal(fcsubj, o.processFlowControl); err != nil {
+			if o.fcSubOld, err = o.subscribeInternal(o.fcSubjOld, jsRequestHandler(o.processFlowControl)); err != nil {
+				o.mu.Unlock()
+				return nil
+			}
+			if o.fcSub, err = o.subscribeInternal(o.fcSubj, jsRequestHandler(o.processFlowControl)); err != nil {
 				o.mu.Unlock()
 				return nil
 			}
@@ -1632,8 +1914,10 @@ func (o *consumer) setLeader(isLeader bool) error {
 		o.qch = make(chan struct{})
 		qch := o.qch
 		node := o.node
-		if node != nil && o.pch == nil {
+		var pch chan struct{}
+		if o.isClustered() && o.pch == nil {
 			o.pch = make(chan struct{}, 1)
+			pch = o.pch
 		}
 		pullMode := o.isPullMode()
 		o.mu.Unlock()
@@ -1673,63 +1957,32 @@ func (o *consumer) setLeader(isLeader bool) error {
 		}
 
 		// If we are R>1 spin up our proposal loop.
-		if node != nil {
+		if node != nil && pch != nil {
 			// Determine if we can send pending requests info to the group.
 			// They must be on server versions >= 2.7.1
 			o.checkAndSetPendingRequestsOk()
 			o.checkPendingRequests()
 			go func() {
 				setGoRoutineLabels(labels)
-				o.loopAndForwardProposals(qch)
+				o.loopAndForwardProposals(node, qch, pch, term)
 			}()
 		}
+	}
+	return nil
+}
 
-	} else {
-		// Shutdown the go routines and the subscriptions.
-		o.mu.Lock()
-		if o.qch != nil {
-			close(o.qch)
-			o.qch = nil
-		}
-		// Stop any inactivity timers. Should only be running on leaders.
-		stopAndClearTimer(&o.dtmr)
-		// Stop any unpause timers. Should only be running on leaders.
-		stopAndClearTimer(&o.uptmr)
-		// Make sure to clear out any re-deliver queues
-		o.stopAndClearPtmr()
-		o.rdc = nil
-		o.rdq = nil
-		o.rdqi.Empty()
-		o.pending = nil
-		o.resetPendingDeliveries()
-		// Reset num pending, these are only authoritative on the leader.
-		o.npc, o.npf = 0, 0
-		// ok if they are nil, we protect inside unsubscribe()
-		o.unsubscribe(o.ackSub)
-		o.unsubscribe(o.reqSub)
-		o.unsubscribe(o.fcSub)
-		o.ackSub, o.reqSub, o.fcSub = nil, nil, nil
-		if o.infoSub != nil {
-			o.srv.sysUnsubscribe(o.infoSub)
-			o.infoSub = nil
-		}
-		// Reset waiting if we are in pull mode.
-		if o.isPullMode() {
-			o.waiting = newWaitQueue(o.cfg.MaxWaiting)
-			o.nextMsgReqs.drain()
-		} else if o.srv.gateway.enabled {
-			stopAndClearTimer(&o.gwdtmr)
-		}
-		o.unassignPinId()
-		// If we were the leader make sure to drain queued up acks.
-		if wasLeader {
-			o.ackMsgs.drain()
-			// Reset amount of acks that need to be processed.
-			atomic.StoreInt64(&o.awl, 0)
-			// Also remove any pending replies since we should not be the one to respond at this point.
-			o.replies = nil
-		}
+func (o *consumer) completeRestore() error {
+	o.mu.Lock()
+	if !o.restoring {
 		o.mu.Unlock()
+		return nil
+	}
+	o.restoring = false
+	isLeader, term := o.restoreLeader, o.restoreTerm
+	o.restoreLeader, o.restoreTerm = false, 0
+	o.mu.Unlock()
+	if isLeader {
+		return o.setLeader(true, term)
 	}
 	return nil
 }
@@ -1896,8 +2149,11 @@ func (o *consumer) createdTime() time.Time {
 // Internal to allow creation time to be restored.
 func (o *consumer) setCreatedTime(created time.Time) {
 	o.mu.Lock()
+	defer o.mu.Unlock()
 	o.created = created
-	o.mu.Unlock()
+	if fs, ok := o.store.(*consumerFileStore); ok {
+		fs.setCreatedTime(created)
+	}
 }
 
 // This will check for extended interest in a subject. If we have local interest we just return
@@ -2015,6 +2271,17 @@ func (o *consumer) deleteNotActive() {
 		}
 	} else {
 		// Pull mode.
+		// Check if we still have valid requests waiting. This also expires
+		// requests, which updates the last activity, so must be checked first.
+		if o.checkWaitingForInterest() {
+			if o.dtmr != nil {
+				o.dtmr.Reset(o.dthresh)
+			} else {
+				o.dtmr = time.AfterFunc(o.dthresh, o.deleteNotActive)
+			}
+			o.mu.Unlock()
+			return
+		}
 		elapsed := time.Since(o.waiting.last)
 		if elapsed < o.dthresh {
 			// These need to keep firing so reset but use delta.
@@ -2022,16 +2289,6 @@ func (o *consumer) deleteNotActive() {
 				o.dtmr.Reset(o.dthresh - elapsed)
 			} else {
 				o.dtmr = time.AfterFunc(o.dthresh-elapsed, o.deleteNotActive)
-			}
-			o.mu.Unlock()
-			return
-		}
-		// Check if we still have valid requests waiting.
-		if o.checkWaitingForInterest() {
-			if o.dtmr != nil {
-				o.dtmr.Reset(o.dthresh)
-			} else {
-				o.dtmr = time.AfterFunc(o.dthresh, o.deleteNotActive)
 			}
 			o.mu.Unlock()
 			return
@@ -2076,7 +2333,7 @@ func (o *consumer) deleteNotActive() {
 	}
 
 	s, js := o.mset.srv, o.srv.js.Load()
-	acc, stream, name, isDirect := o.acc.Name, o.stream, o.name, o.cfg.Direct
+	acc, stream, name, isDirect := o.acc.Name, o.stream, o.name, o.direct
 	// Capture our own view of the assignment while we still hold the lock.
 	ca := o.ca
 	var qch, cqch chan struct{}
@@ -2097,30 +2354,24 @@ func (o *consumer) deleteNotActive() {
 	})
 
 	// If we are clustered, check if we still have this consumer assigned.
-	// If we do forward a proposal to delete ourselves to the metacontroller leader.
+	// If we do, ask the meta leader to delete us.
 	if !isDirect && s.JetStreamIsClustered() {
 		js.mu.RLock()
-		var (
-			meta        RaftNode
-			removeEntry []byte
-		)
 		nca := js.consumerAssignment(acc, stream, name)
-		// Only propose the delete if the meta-layer assignment still refers to
+		// Only request the delete if the meta-layer assignment still refers to
 		// the consumer we captured, otherwise we'd be racing a recreated
 		// consumer with the same name.
-		if cc := js.cluster; cc != nil && ca != nil && ca.sameIdentity(nca) {
-			meta = cc.meta
-			cca := ca.clone()
-			cca.Reply = _EMPTY_
-			removeEntry = encodeDeleteConsumerAssignment(cca)
-			meta.ForwardProposal(removeEntry)
-		}
+		requested := js.cluster != nil && ca != nil && ca.sameIdentity(nca)
 		js.mu.RUnlock()
 
-		if ca != nil && meta != nil {
+		if requested {
+			// The creation time is part of the consumer's identity, so the meta leader
+			// can equally reject the request if the consumer got recreated meanwhile.
+			s.sendConsumerAssignmentDelete(acc, stream, name, ca.Created)
+
 			// Check to make sure we went away.
 			// Don't think this needs to be a monitored go routine.
-			jitter := time.Duration(rand.Int63n(int64(cnaStart)))
+			jitter := time.Duration(rand.Int64N(int64(cnaStart)))
 			interval := cnaStart + jitter
 			ticker := time.NewTicker(interval)
 			defer ticker.Stop()
@@ -2146,7 +2397,7 @@ func (o *consumer) deleteNotActive() {
 				js.mu.RUnlock()
 				if match {
 					s.Warnf("Consumer assignment for '%s > %s > %s' not cleaned up, retrying", acc, stream, name)
-					meta.ForwardProposal(removeEntry)
+					s.sendConsumerAssignmentDelete(acc, stream, name, ca.Created)
 					if interval < cnaMax {
 						interval *= 2
 						ticker.Reset(interval)
@@ -2202,9 +2453,7 @@ func (o *consumer) hasMaxDeliveries(seq uint64) bool {
 	if dc := o.deliveryCount(seq); dc >= o.maxdc {
 		// We have hit our max deliveries for this sequence.
 		// Only send the advisory once.
-		if dc == o.maxdc {
-			o.notifyDeliveryExceeded(seq, dc)
-		}
+		o.notifyDeliveryExceeded(seq, o.rdc[seq]+1)
 		// Determine if we signal to start flow of messages again.
 		if o.maxp > 0 && len(o.pending) >= o.maxp {
 			o.signalNewMessages()
@@ -2279,8 +2528,13 @@ func (o *consumer) setRateLimit(bps uint64) {
 
 	// TODO(dlc) - Make sane values or error if not sane?
 	// We are configured in bits per sec so adjust to bytes.
-	rl := rate.Limit(bps / 8)
+	// Float division, otherwise below 8 bps the limit is 0 and delivery stalls forever.
+	rl := rate.Limit(float64(bps) / 8)
 	mset := o.mset
+	// The consumer is stopping.
+	if mset == nil {
+		return
+	}
 
 	// Burst should be set to maximum msg size for this account, etc.
 	var burst int
@@ -2299,7 +2553,18 @@ func (o *consumer) setRateLimit(bps uint64) {
 			burst = int(acc.srv.getOpts().MaxPayload)
 		}
 	}
+	// A max_payload of -1 means no limit, but the burst must be positive.
+	if burst <= 0 {
+		burst = MAX_PAYLOAD_SIZE
+	}
 
+	// Update in place to keep the current tokens, so the bucket is not refilled.
+	if o.rlimit != nil {
+		now := time.Now()
+		o.rlimit.SetLimitAt(now, rl)
+		o.rlimit.SetBurstAt(now, burst)
+		return
+	}
 	o.rlimit = rate.NewLimiter(rl, burst)
 }
 
@@ -2311,6 +2576,17 @@ func (acc *Account) checkNewConsumerConfig(cfg, ncfg *ConsumerConfig) error {
 	// Something different, so check since we only allow certain things to be updated.
 	if cfg.DeliverPolicy != ncfg.DeliverPolicy {
 		return errors.New("deliver policy can not be updated")
+	}
+	if cfg.MemoryStorage != ncfg.MemoryStorage {
+		return errors.New("storage type can not be updated")
+	}
+	// Direct and Sourcing classify the consumer for its whole lifetime, which the
+	// stream relies on when walking its consumer list, so they can not change.
+	if cfg.Direct != ncfg.Direct {
+		return errors.New("direct can not be updated")
+	}
+	if cfg.Sourcing != ncfg.Sourcing {
+		return errors.New("sourcing can not be updated")
 	}
 	if cfg.OptStartSeq != ncfg.OptStartSeq {
 		return errors.New("start sequence can not be updated")
@@ -2344,6 +2620,11 @@ func (acc *Account) checkNewConsumerConfig(cfg, ncfg *ConsumerConfig) error {
 		}
 		if ncfg.DeliverSubject == _EMPTY_ {
 			return errors.New("can not update push consumer to pull based")
+		}
+		// Replicas apply updates without checkConsumerCfg.
+		// An older meta leader also wouldn't have checked.
+		if isReservedDestination(ncfg.DeliverSubject) {
+			return NewJSConsumerInvalidDeliverSubjectError()
 		}
 		if acc.sl.HasInterest(cfg.DeliverSubject) {
 			return NewJSConsumerNameExistError()
@@ -2434,22 +2715,6 @@ func (o *consumer) updateConfig(cfg *ConsumerConfig) error {
 			o.dtmr = time.AfterFunc(o.dthresh, o.deleteNotActive)
 		}
 	}
-	// Check whether the pause has changed
-	{
-		var old, new time.Time
-		if o.cfg.PauseUntil != nil {
-			old = *o.cfg.PauseUntil
-		}
-		if cfg.PauseUntil != nil {
-			new = *cfg.PauseUntil
-		}
-		if !old.Equal(new) {
-			o.updatePauseState(cfg)
-			if o.isLeader() {
-				o.sendPauseAdvisoryLocked(cfg)
-			}
-		}
-	}
 
 	// Check for Subject Filters update.
 	newSubjects := gatherSubjectFilters(cfg.FilterSubject, cfg.FilterSubjects)
@@ -2489,10 +2754,34 @@ func (o *consumer) updateConfig(cfg *ConsumerConfig) error {
 		}
 	}
 
+	// Check whether the pause has changed
+	{
+		var old, new time.Time
+		if o.cfg.PauseUntil != nil {
+			old = *o.cfg.PauseUntil
+		}
+		if cfg.PauseUntil != nil {
+			new = *cfg.PauseUntil
+		}
+		if !old.Equal(new) {
+			o.updatePauseState(cfg)
+			// A resume has no timer to wake the delivery loop, unlike a
+			// pause that runs out, so waiting pulls and pending messages
+			// would otherwise wait for the next message or pull.
+			o.signalNewMessages()
+			if o.isLeader() {
+				o.sendPauseAdvisoryLocked(cfg)
+			}
+		}
+	}
+
 	// Record new config for others that do not need special handling.
 	// Allowed but considered no-op, [Description, SampleFrequency, MaxWaiting, HeadersOnly]
 	o.cfg = *cfg
 
+	if cfg.Sourcing && (!o.srv.JetStreamIsClustered() && o.srv.standAloneMode()) {
+		o.resetStartingSeqLocked(0, _EMPTY_, false, false)
+	}
 	if updatedFilters {
 		// Cleanup messages that lost interest.
 		if o.retention == InterestPolicy {
@@ -2602,7 +2891,7 @@ func (o *consumer) processAck(subject, reply string, hdr int, rmsg []byte) {
 		msg = rmsg
 	}
 
-	sseq, dseq, dc := ackReplyInfo(subject)
+	sseq, dseq, dc, _, _ := ackReplyInfo(subject)
 
 	skipAckReply := sseq == 0
 
@@ -2614,7 +2903,12 @@ func (o *consumer) processAck(subject, reply string, hdr int, rmsg []byte) {
 		}
 	case bytes.HasPrefix(msg, AckNext):
 		o.processAckMsg(sseq, dseq, dc, _EMPTY_, true)
-		o.processNextMsgRequest(reply, msg[len(AckNext):])
+		// An _R_ reply's Nats-Request-Info holds the requester's account and reply, parsed only if needed.
+		var rci []byte
+		if strings.HasPrefix(reply, replyPrefix) && hdr > 0 {
+			rci = sliceHeader(ClientInfoHdr, rmsg[:hdr])
+		}
+		o.processNextMsgRequest(reply, msg[len(AckNext):], rci)
 		skipAckReply = true
 	case bytes.HasPrefix(msg, AckNak):
 		o.processNak(sseq, dseq, dc, msg)
@@ -2652,7 +2946,7 @@ func (o *consumer) progressUpdate(seq uint64) {
 // Lock should be held.
 func (o *consumer) updateSkipped(seq uint64) {
 	// Clustered mode and R>1 only.
-	if o.node == nil || !o.isLeader() {
+	if !o.isClustered() || !o.isLeader() {
 		return
 	}
 	var b [1 + 8]byte
@@ -2662,31 +2956,168 @@ func (o *consumer) updateSkipped(seq uint64) {
 	o.propose(b[:])
 }
 
-func (o *consumer) loopAndForwardProposals(qch chan struct{}) {
-	// On exit make sure we nil out pch.
-	defer func() {
-		o.mu.Lock()
-		o.pch = nil
-		o.mu.Unlock()
-	}()
+// resetRequest tracks a reset request that still needs to be responded to
+// once the reset has been applied.
+type resetRequest struct {
+	internal bool // Respond on the internal sys account.
+	identity bool // Include the stream identity header in the response.
+}
 
-	o.mu.RLock()
-	node, pch := o.node, o.pch
-	o.mu.RUnlock()
+func (o *consumer) resetStartingSeq(seq uint64, reply string, internal, identity bool) (uint64, bool, error) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.resetStartingSeqLocked(seq, reply, internal, identity)
+}
 
-	if node == nil || pch == nil {
+// Lock should be held.
+func (o *consumer) resetStartingSeqLocked(seq uint64, reply string, internal, identity bool) (uint64, bool, error) {
+	// Reset to a specific sequence, or back to the ack floor.
+	if seq == 0 {
+		seq = o.asflr + 1
+	} else if o.cfg.DeliverPolicy == DeliverAll {
+		// Always allowed.
+		goto VALID
+	} else if o.cfg.DeliverPolicy == DeliverByStartSequence {
+		// Only allowed if not going below what's configured.
+		if seq < o.cfg.OptStartSeq {
+			return 0, false, errors.New("below start seq")
+		}
+		goto VALID
+	} else if o.cfg.DeliverPolicy == DeliverByStartTime && o.mset != nil {
+		// Only allowed if not going below what's configured.
+		nseq := o.mset.store.GetSeqFromTime(*o.cfg.OptStartTime)
+		if seq < nseq {
+			return 0, false, errors.New("below start time")
+		}
+		goto VALID
+	} else {
+		return 0, false, errors.New("not allowed")
+	}
+
+VALID:
+	// Must be a minimum of 1.
+	if seq <= 0 {
+		seq = 1
+	}
+	// The replicated path requires quorum first before the reset actually takes effect.
+	if o.isClustered() {
+		if !o.isLeader() {
+			return 0, false, nil
+		}
+		b := make([]byte, 1+8+len(reply))
+		b[0] = byte(resetSeqOp)
+		var le = binary.LittleEndian
+		le.PutUint64(b[1:], seq)
+		copy(b[1+8:], reply)
+		o.propose(b[:])
+		if reply != _EMPTY_ {
+			if o.rsm == nil {
+				o.rsm = make(map[string]resetRequest, 1)
+			}
+			o.rsm[reply] = resetRequest{internal: internal, identity: identity}
+		}
+		return seq, false, nil
+	}
+	recalcPending, err := o.resetLocalStartingSeq(seq)
+	if err != nil {
+		if reply == _EMPTY_ {
+			o.srv.Warnf("Consumer '%s > %s > %s' reset failed: %v", o.acc.Name, o.stream, o.name, err)
+		}
+		return 0, false, err
+	}
+	if o.store != nil {
+		o.store.Reset(seq - 1)
+		// Cleanup messages that lost interest.
+		if o.retention == InterestPolicy {
+			if mset := o.mset; mset != nil {
+				o.mu.Unlock()
+				ss := mset.state()
+				o.checkStateForInterestStream(&ss)
+				o.mu.Lock()
+			}
+		}
+	}
+	// Recalculate pending, and re-trigger message delivery.
+	if recalcPending {
+		o.streamNumPending()
+	}
+	o.signalNewMessages()
+	return seq, true, nil
+}
+
+// Lock should be held.
+func (o *consumer) resetLocalStartingSeq(seq uint64) (bool, error) {
+	recalcPending := o.sseq != seq || len(o.pending) > 0
+	if o.cfg.DeliverPolicy == DeliverLastPerSubject && o.mset != nil {
+		// Rebuild the last-per-subject snapshot, excluding subjects below the reset point.
+		filters := o.cfg.FilterSubjects
+		if len(filters) == 0 {
+			filters = []string{o.cfg.FilterSubject}
+		}
+		seqs, err := o.mset.store.MultiLastSeqs(filters, 0, 0)
+		if err != nil {
+			return false, err
+		}
+		start, _ := slices.BinarySearch(seqs, seq)
+		if o.lss = nil; start < len(seqs) {
+			if start > 0 {
+				// Don't hold onto underlying array capacity in seqs since that
+				// could be a pretty big inaccessible range...
+				seqs = slices.Clone(seqs[start:])
+			}
+			o.lss = &lastSeqSkipList{resume: seqs[len(seqs)-1], seqs: seqs}
+		}
+		recalcPending = true
+	} else if recalcPending && seq == o.asflr+1 && o.isLeader() &&
+		(o.cfg.AckPolicy == AckAll || o.cfg.AckPolicy == AckFlowControl) {
+		// A reset back to the ack floor can be optimized since we know how many were pending.
+		// But only for AckAll/AckFlowControl, since those guarantee no out-of-order acks.
+		o.npc += int64(len(o.pending))
+		recalcPending = false
+	}
+	o.pending, o.rdc = nil, nil
+	o.rdq = nil
+	o.rdqi.Empty()
+	o.sseq, o.dseq = seq, 1
+	o.adflr, o.asflr = o.dseq-1, o.sseq-1
+	o.ldt, o.lat = time.Time{}, time.Time{}
+	return recalcPending, nil
+}
+
+func (o *consumer) loopAndForwardProposals(node RaftNode, qch, pch chan struct{}, term uint64) {
+	if node == nil || qch == nil || pch == nil {
 		return
 	}
 
 	forwardProposals := func() error {
 		o.mu.Lock()
-		if o.node == nil || !o.node.Leader() {
+		if node == nil || !node.Leader() || o.term != term {
 			o.mu.Unlock()
 			return errors.New("no longer leader")
 		}
+		// Only the forwarder for the current node and channel may take proposals.
+		// A stale one would propose them to a replaced node or term.
+		if node != o.node || pch != o.pch {
+			o.mu.Unlock()
+			return errors.New("replaced forwarder")
+		}
+		if o.switching {
+			o.mu.Unlock()
+			return nil
+		}
 		proposal := o.phead
+		if proposal == nil {
+			o.mu.Unlock()
+			return nil
+		}
 		o.phead, o.ptail = nil, nil
+		o.forwarding++
 		o.mu.Unlock()
+		defer func() {
+			o.mu.Lock()
+			o.forwarding--
+			o.mu.Unlock()
+		}()
 		// 256k max for now per batch.
 		const maxBatch = 256 * 1024
 		var entries []*Entry
@@ -2694,20 +3125,22 @@ func (o *consumer) loopAndForwardProposals(qch chan struct{}) {
 			entries = append(entries, newEntry(EntryNormal, proposal.data))
 			sz += len(proposal.data)
 			if sz > maxBatch {
-				node.ProposeMulti(entries)
+				node.ProposeMulti(term, entries)
 				// We need to re-create `entries` because there is a reference
 				// to it in the node's pae map.
 				sz, entries = 0, nil
 			}
 		}
 		if len(entries) > 0 {
-			node.ProposeMulti(entries)
+			node.ProposeMulti(term, entries)
 		}
 		return nil
 	}
 
 	// In case we have anything pending on entry.
-	forwardProposals()
+	if err := forwardProposals(); err != nil {
+		return
+	}
 
 	for {
 		select {
@@ -2742,7 +3175,7 @@ func (o *consumer) propose(entry []byte) {
 // Lock should be held.
 func (o *consumer) updateDelivered(dseq, sseq, dc uint64, ts int64) {
 	// Clustered mode and R>1.
-	if o.node != nil {
+	if o.isClustered() {
 		// Inline for now, use variable compression.
 		var b [4*binary.MaxVarintLen64 + 1]byte
 		b[0] = byte(updateDeliveredOp)
@@ -2792,7 +3225,7 @@ func (o *consumer) addReplicatedQueuedMsg(pmsg *jsPubMsg) {
 
 // Lock should be held.
 func (o *consumer) updateAcks(dseq, sseq uint64, reply string) {
-	if o.node != nil {
+	if o.isClustered() {
 		// Inline for now, use variable compression.
 		var b [2*binary.MaxVarintLen64 + 1]byte
 		b[0] = byte(updateAcksOp)
@@ -2817,7 +3250,7 @@ func (o *consumer) updateAcks(dseq, sseq uint64, reply string) {
 // Communicate to the cluster an addition of a pending request.
 // Lock should be held.
 func (o *consumer) addClusterPendingRequest(reply string) {
-	if o.node == nil || !o.pendingRequestsOk() {
+	if !o.isClustered() || !o.pendingRequestsOk() {
 		return
 	}
 	b := make([]byte, len(reply)+1)
@@ -2829,7 +3262,7 @@ func (o *consumer) addClusterPendingRequest(reply string) {
 // Communicate to the cluster a removal of a pending request.
 // Lock should be held.
 func (o *consumer) removeClusterPendingRequest(reply string) {
-	if o.node == nil || !o.pendingRequestsOk() {
+	if !o.isClustered() || !o.pendingRequestsOk() {
 		return
 	}
 	b := make([]byte, len(reply)+1)
@@ -3119,7 +3552,7 @@ func (o *consumer) applyState(state *ConsumerState) {
 	if o.isLeader() && len(o.pending) > 0 {
 		// This is on startup or leader change. We want to check pending
 		// sooner in case there are inconsistencies etc. Pick between 500ms - 1.5s
-		delay := 500*time.Millisecond + time.Duration(rand.Int63n(1000))*time.Millisecond
+		delay := 500*time.Millisecond + time.Duration(rand.Int64N(1000))*time.Millisecond
 
 		// If normal is lower than this just use that.
 		if o.cfg.AckWait < delay {
@@ -3199,6 +3632,18 @@ func (o *consumer) clearInitialInfo() {
 // Info returns our current consumer state.
 func (o *consumer) info() *ConsumerInfo {
 	return o.infoWithSnap(false)
+}
+
+// resetInfo returns the consumer info for a reset to the given starting sequence.
+// Delivery resumes before the info is gathered, so report the reset point itself.
+func (o *consumer) resetInfo(seq uint64) *ConsumerInfo {
+	info := o.info()
+	if info == nil {
+		return nil
+	}
+	info.Delivered.Consumer, info.Delivered.Stream = 0, seq-1
+	info.AckFloor.Consumer, info.AckFloor.Stream = 0, seq-1
+	return info
 }
 
 func (o *consumer) infoWithSnap(snap bool) *ConsumerInfo {
@@ -3358,7 +3803,7 @@ func (o *consumer) shouldSample() bool {
 
 	// TODO(ripienaar) this is a tad slow so we need to rethink here, however this will only
 	// hit for those with sampling enabled and its not the default
-	return rand.Int31n(100) <= o.sfreq
+	return rand.Int32N(100) <= o.sfreq
 }
 
 func (o *consumer) sampleAck(sseq, dseq, dc uint64) {
@@ -3419,7 +3864,9 @@ func (o *consumer) processAckMsgLocked(sseq, dseq, dc uint64, reply string, doSa
 	}
 
 	// Check if this ack is above the current pointer to our next to deliver.
-	if sseq >= o.sseq {
+	// Ignore if it's a flow-controlled consumer, its state could end up further ahead
+	// since its state is not replicated before delivery.
+	if sseq >= o.sseq && !o.cfg.FlowControl {
 		// Let's make sure this is valid.
 		// This is only received on the consumer leader, so should never be higher
 		// than the last stream sequence. But could happen if we've just become
@@ -3439,13 +3886,13 @@ func (o *consumer) processAckMsgLocked(sseq, dseq, dc uint64, reply string, doSa
 	}
 
 	// Let the owning stream know if we are interest or workqueue retention based.
-	// If this consumer is clustered (o.node != nil) this will be handled by
+	// If this consumer is clustered this will be handled by
 	// processReplicatedAck after the ack has propagated.
 	// If we're already holding the lock we can't ack in place, since that will
 	// violate lock ordering with respect to the stream.
-	ackInPlace := o.node == nil && o.retention != LimitsPolicy && needLock
+	ackInPlace := !o.isClustered() && o.retention != LimitsPolicy && needLock
 
-	var sgap, floor uint64
+	var ackAllSeqs []uint64
 	var needSignal bool
 
 	switch o.cfg.AckPolicy {
@@ -3464,7 +3911,7 @@ func (o *consumer) processAckMsgLocked(sseq, dseq, dc uint64, reply string, doSa
 		}
 		delete(o.rdc, sseq)
 		o.removeFromRedeliverQueue(sseq)
-	case AckAll:
+	case AckAll, AckFlowControl:
 		// no-op
 		if dseq <= o.adflr || sseq <= o.asflr {
 			unlock()
@@ -3474,17 +3921,29 @@ func (o *consumer) processAckMsgLocked(sseq, dseq, dc uint64, reply string, doSa
 		if o.maxp > 0 && len(o.pending) >= o.maxp {
 			needSignal = true
 		}
-		sgap = sseq - o.asflr
-		floor = sseq // start at same and set lower as we go.
+		// Use the original deliver sequence from our pending record.
+		if p, ok := o.pending[sseq]; ok {
+			dseq = p.Sequence
+		}
+		sgap := sseq - o.asflr
 		o.adflr, o.asflr = dseq, sseq
 
+		// Only needed if we ack in place, otherwise we'd never collect anything.
+		// At most the pending entries below the ack, don't over-allocate.
+		if ackInPlace {
+			ackAllSeqs = make([]uint64, 0, min(uint64(len(o.pending)), sgap-1))
+		}
+
 		remove := func(seq uint64) {
+			// Only collect what was actually delivered to us.
+			if ackInPlace && seq != sseq {
+				if _, ok := o.pending[seq]; ok {
+					ackAllSeqs = append(ackAllSeqs, seq)
+				}
+			}
 			delete(o.pending, seq)
 			delete(o.rdc, seq)
 			o.removeFromRedeliverQueue(seq)
-			if seq < floor {
-				floor = seq
-			}
 		}
 		// Determine if smarter to walk all of pending vs the sequence range.
 		if sgap > uint64(len(o.pending)) {
@@ -3497,6 +3956,10 @@ func (o *consumer) processAckMsgLocked(sseq, dseq, dc uint64, reply string, doSa
 			for seq := sseq; seq > sseq-sgap && len(o.pending) > 0; seq-- {
 				remove(seq)
 			}
+		}
+		// Nothing pending, so move the floor up to the last delivered message.
+		if len(o.pending) == 0 {
+			o.adflr, o.asflr = o.dseq-1, o.sseq-1
 		}
 	case AckNone:
 		// FIXME(dlc) - This is error but do we care?
@@ -3514,13 +3977,9 @@ func (o *consumer) processAckMsgLocked(sseq, dseq, dc uint64, reply string, doSa
 	unlock()
 
 	if ackInPlace {
-		if sgap > 1 {
-			// FIXME(dlc) - This can very inefficient, will need to fix.
-			for seq := sseq; seq >= floor; seq-- {
-				mset.ackMsg(o, seq)
-			}
-		} else {
-			mset.ackMsg(o, sseq)
+		mset.ackMsg(o, sseq)
+		for _, seq := range ackAllSeqs {
+			mset.ackMsg(o, seq)
 		}
 	}
 
@@ -3643,7 +4102,7 @@ func (o *consumer) needAck(sseq uint64, subj string) bool {
 	}
 
 	switch o.cfg.AckPolicy {
-	case AckNone, AckAll:
+	case AckNone, AckAll, AckFlowControl:
 		needAck = sseq > asflr
 	case AckExplicit:
 		if sseq > asflr {
@@ -3723,6 +4182,8 @@ type waitingRequest struct {
 	next          *waitingRequest
 	acc           *Account
 	interest      string
+	racc          *Account // Requester's account from Nats-Request-Info, until its interest is tracked.
+	rreply        string   // Requester's reply from Nats-Request-Info, until its interest is tracked.
 	reply         string
 	n             int // For batching
 	d             int // num delivered
@@ -3755,6 +4216,7 @@ func (wr *waitingRequest) recycleIfDone() bool {
 func (wr *waitingRequest) recycle() {
 	if wr != nil {
 		wr.next, wr.acc, wr.interest, wr.reply = nil, nil, _EMPTY_, _EMPTY_
+		wr.racc, wr.rreply = nil, _EMPTY_
 		wrPool.Put(wr)
 	}
 }
@@ -4100,7 +4562,7 @@ func (o *consumer) nextWaiting(sz int) *waitingRequest {
 					hdr := fmt.Appendf(nil, "NATS/1.0 423 Nats-Wrong-Pin-Id\r\n%s: %d\r\n%s: %d\r\n\r\n", JSPullRequestPendingMsgs, wr.n, JSPullRequestPendingBytes, wr.b)
 					o.outq.send(newJSPubMsg(wr.reply, _EMPTY_, _EMPTY_, hdr, nil, nil, 0))
 					o.waiting.removeCurrent()
-					if o.node != nil {
+					if o.isClustered() {
 						o.removeClusterPendingRequest(wr.reply)
 					}
 					wr.recycle()
@@ -4122,7 +4584,7 @@ func (o *consumer) nextWaiting(sz int) *waitingRequest {
 					hdr := fmt.Appendf(nil, "NATS/1.0 423 Nats-Wrong-Pin-Id\r\n%s: %d\r\n%s: %d\r\n\r\n", JSPullRequestPendingMsgs, wr.n, JSPullRequestPendingBytes, wr.b)
 					o.outq.send(newJSPubMsg(wr.reply, _EMPTY_, _EMPTY_, hdr, nil, nil, 0))
 					o.waiting.removeCurrent()
-					if o.node != nil {
+					if o.isClustered() {
 						o.removeClusterPendingRequest(wr.reply)
 					}
 					wr.recycle()
@@ -4168,7 +4630,7 @@ func (o *consumer) nextWaiting(sz int) *waitingRequest {
 					}
 					// Remove the current one, no longer valid due to max bytes limit.
 					o.waiting.removeCurrent()
-					if o.node != nil {
+					if o.isClustered() {
 						o.removeClusterPendingRequest(wr.reply)
 					}
 					wr.recycle()
@@ -4176,6 +4638,7 @@ func (o *consumer) nextWaiting(sz int) *waitingRequest {
 				}
 			}
 
+			wr.trackRequesterInterest(o.srv)
 			if wr.acc.sl.HasInterest(wr.interest) {
 				return o.waiting.popOrPopAndRequeue(o.cfg.PriorityPolicy)
 			} else if time.Since(wr.received) < defaultGatewayRecentSubExpiration && (o.srv.leafNodeEnabled || o.srv.gateway.enabled) {
@@ -4198,8 +4661,12 @@ func (o *consumer) nextWaiting(sz int) *waitingRequest {
 				hdr := fmt.Appendf(nil, "NATS/1.0 408 Request Timeout\r\n%s: %d\r\n%s: %d\r\n\r\n", JSPullRequestPendingMsgs, wr.n, JSPullRequestPendingBytes, wr.b)
 				o.outq.send(newJSPubMsg(wr.reply, _EMPTY_, _EMPTY_, hdr, nil, nil, 0))
 			}
+			// Expiring a request counts as activity for the inactive threshold.
+			if wr.expires.After(o.waiting.last) {
+				o.waiting.last = wr.expires
+			}
 			o.waiting.removeCurrent()
-			if o.node != nil {
+			if o.isClustered() {
 				o.removeClusterPendingRequest(wr.reply)
 			}
 			wr.recycle()
@@ -4213,7 +4680,7 @@ func (o *consumer) nextWaiting(sz int) *waitingRequest {
 		}
 		// Remove the current one, no longer valid.
 		o.waiting.removeCurrent()
-		if o.node != nil {
+		if o.isClustered() {
 			o.removeClusterPendingRequest(wr.reply)
 		}
 		wr.recycle()
@@ -4226,11 +4693,12 @@ func (o *consumer) nextWaiting(sz int) *waitingRequest {
 type nextMsgReq struct {
 	reply string
 	msg   []byte
+	rci   []byte // Nats-Request-Info, for an _R_ reply of a service import
 }
 
 var nextMsgReqPool sync.Pool
 
-func newNextMsgReq(reply string, msg []byte) *nextMsgReq {
+func newNextMsgReq(reply string, msg, rci []byte) *nextMsgReq {
 	var nmr *nextMsgReq
 	m := nextMsgReqPool.Get()
 	if m != nil {
@@ -4241,7 +4709,7 @@ func newNextMsgReq(reply string, msg []byte) *nextMsgReq {
 	// When getting something from a pool it is critical that all fields are
 	// initialized. Doing this way guarantees that if someone adds a field to
 	// the structure, the compiler will fail the build if this line is not updated.
-	(*nmr) = nextMsgReq{reply, msg}
+	(*nmr) = nextMsgReq{reply, msg, rci}
 	return nmr
 }
 
@@ -4249,7 +4717,7 @@ func (nmr *nextMsgReq) returnToPool() {
 	if nmr == nil {
 		return
 	}
-	nmr.reply, nmr.msg = _EMPTY_, nil
+	nmr.reply, nmr.msg, nmr.rci = _EMPTY_, nil, nil
 	nextMsgReqPool.Put(nmr)
 }
 
@@ -4274,10 +4742,68 @@ func (o *consumer) processNextMsgReq(_ *subscription, c *client, _ *Account, _, 
 		o.outq.send(newJSPubMsg(reply, _EMPTY_, _EMPTY_, hdr, nil, nil, 0))
 		return
 	}
-	o.nextMsgReqs.push(newNextMsgReq(reply, copyBytes(msg)))
+	// An _R_ reply's Nats-Request-Info holds the requester's account and reply, parsed only if needed.
+	var rci []byte
+	if strings.HasPrefix(reply, replyPrefix) && len(hdr) > 0 {
+		rci = copyBytes(sliceHeader(ClientInfoHdr, hdr))
+	}
+	o.nextMsgReqs.push(newNextMsgReq(reply, copyBytes(msg), rci))
 }
 
-func (o *consumer) processNextMsgRequest(reply string, msg []byte) {
+// processResetReq will reset a consumer to a new starting sequence.
+func (o *consumer) processResetReq(_ *subscription, c *client, a *Account, _, reply string, rmsg []byte) {
+	if reply == _EMPTY_ {
+		return
+	}
+
+	s := o.srv
+	var resp = JSApiConsumerResetResponse{ApiResponse: ApiResponse{Type: JSApiConsumerResetResponseType}}
+
+	hdr, msg := c.msgParts(rmsg)
+	if errorOnRequiredApiLevel(hdr) {
+		resp.Error = NewJSRequiredApiLevelError()
+		s.sendInternalAccountMsg(a, reply, s.jsonResponse(&resp))
+		return
+	}
+
+	// If the user provided an expected stream identity.
+	// We don't reject the request, we only populate the identity in the response.
+	var streamIdentity string
+	if sliceHeader(JSStreamIdentity, hdr) != nil {
+		streamIdentity = o.streamIdentity()
+	}
+
+	// An empty message resets back to the ack floor, otherwise a custom sequence can be used.
+	var req JSApiConsumerResetRequest
+	if len(msg) > 0 {
+		if err := json.Unmarshal(msg, &req); err != nil {
+			resp.Error = NewJSInvalidJSONError(err)
+			s.sendInternalAccountMsg(a, reply, s.jsonResponse(&resp))
+			return
+		}
+	}
+	resetSeq, canRespond, err := o.resetStartingSeq(req.Seq, reply, false, streamIdentity != _EMPTY_)
+	if err != nil {
+		resp.Error = NewJSConsumerInvalidResetError(err)
+		s.sendInternalAccountMsg(a, reply, s.jsonResponse(&resp))
+	} else if canRespond {
+		if resp.ConsumerInfo = setDynamicConsumerInfoMetadata(o.resetInfo(resetSeq)); resp.ConsumerInfo == nil {
+			// The consumer was closed before we could respond.
+			resp.Error = NewJSConsumerInvalidResetError(errConsumerClosed)
+			s.sendInternalAccountMsg(a, reply, s.jsonResponse(&resp))
+			return
+		}
+		resp.ResetSeq = resetSeq
+		if streamIdentity != _EMPTY_ {
+			rhdr := genHeader(nil, JSStreamIdentity, streamIdentity)
+			s.sendInternalAccountMsgWithReply(a, reply, _EMPTY_, rhdr, s.jsonResponse(&resp), false)
+		} else {
+			s.sendInternalAccountMsg(a, reply, s.jsonResponse(&resp))
+		}
+	}
+}
+
+func (o *consumer) processNextMsgRequest(reply string, msg, rci []byte) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 
@@ -4387,12 +4913,21 @@ func (o *consumer) processNextMsgRequest(reply string, msg []byte) {
 
 	// If we receive this request though an account export, we need to track that interest subject and account.
 	acc, interest := trackDownAccountAndInterest(o.acc, reply)
+	// An _R_ reply of an import on another server can't be tracked down here, and always has interest.
+	// Get the requester's account and reply from Nats-Request-Info instead.
+	var racc *Account
+	var rreply string
+	if len(rci) > 0 && strings.HasPrefix(interest, replyPrefix) {
+		racc, rreply = o.srv.requesterFromRequestInfo(rci)
+	}
 
 	// Create a waiting request.
 	wr := wrPool.Get().(*waitingRequest)
 	wr.acc, wr.interest, wr.reply, wr.n, wr.d, wr.noWait, wr.expires, wr.hb, wr.hbt, wr.priorityGroup = acc, interest, reply, batchSize, 0, noWait, expires, hb, hbt, priorityGroup
+	wr.racc, wr.rreply = racc, rreply
 	wr.b = maxBytes
 	wr.received = time.Now()
+	wr.trackRequesterInterest(o.srv)
 
 	if o.cfg.PriorityPolicy == PriorityPrioritized {
 		if err := o.waiting.addPrioritized(wr); err != nil {
@@ -4416,7 +4951,7 @@ func (o *consumer) processNextMsgRequest(reply string, msg []byte) {
 	}
 	o.signalNewMessages()
 	// If we are clustered update our followers about this request.
-	if o.node != nil {
+	if o.isClustered() {
 		o.addClusterPendingRequest(wr.reply)
 	}
 }
@@ -4438,6 +4973,30 @@ func trackDownAccountAndInterest(acc *Account, interest string) (*Account, strin
 		oa.mu.RUnlock()
 	}
 	return acc, interest
+}
+
+// Returns the requester's account and reply from Nats-Request-Info, if known here.
+func (s *Server) requesterFromRequestInfo(rci []byte) (*Account, string) {
+	var ci ClientInfo
+	if json.Unmarshal(rci, &ci) != nil || ci.Reply == _EMPTY_ {
+		return nil, _EMPTY_
+	}
+	if a, ok := s.accounts.Load(ci.Account); ok {
+		return a.(*Account), ci.Reply
+	}
+	return nil, _EMPTY_
+}
+
+// Tracks the requester's reply instead of the _R_ reply, once we see its interest.
+// Until then its interest may not have reached us, or it's behind a leafnode.
+func (wr *waitingRequest) trackRequesterInterest(s *Server) {
+	if wr.racc == nil {
+		return
+	}
+	if wr.racc.sl.HasInterest(wr.rreply) || s.hasGatewayInterest(wr.racc.Name, wr.rreply) {
+		wr.acc, wr.interest = wr.racc, wr.rreply
+		wr.racc, wr.rreply = nil, _EMPTY_
+	}
 }
 
 // Return current delivery count for a given sequence.
@@ -4467,9 +5026,21 @@ func (o *consumer) incDeliveryCount(sseq uint64) uint64 {
 // Lock should be held.
 func (o *consumer) decDeliveryCount(sseq uint64) {
 	if o.rdc == nil {
-		o.rdc = make(map[uint64]uint64)
+		return
 	}
-	o.rdc[sseq] -= 1
+	dc, ok := o.rdc[sseq]
+	if !ok {
+		return
+	}
+	// Mirror incDeliveryCount, which goes from "no entry" to 1 on the first
+	// redelivery. Going back to the initial delivery therefore has to remove
+	// the entry rather than leave a zero behind, since a number of call sites
+	// (needAck, decStreamPending) test for key presence rather than value.
+	if dc > 1 {
+		o.rdc[sseq] = dc - 1
+	} else {
+		delete(o.rdc, sseq)
+	}
 }
 
 // send a delivery exceeded advisory.
@@ -4533,8 +5104,25 @@ func (o *consumer) isEqualOrSubsetMatch(subj string) bool {
 	return false
 }
 
+// Check if all consumer filter subjects are subsets of the candidate subject.
+// Lock should be held.
+func (o *consumer) isFilterSubsetOf(subj string) bool {
+	if len(o.subjf) == 0 {
+		return false
+	}
+	tsa := [32]string{}
+	tts := tokenizeSubjectIntoSlice(tsa[:0], subj)
+	for _, filter := range o.subjf {
+		if !isSubsetMatchTokenized(filter.tokenizedSubject, tts) {
+			return false
+		}
+	}
+	return true
+}
+
 var (
 	errMaxAckPending = errors.New("max ack pending reached")
+	errResetPending  = errors.New("reset pending")
 	errBadConsumer   = errors.New("consumer not valid")
 	errNoInterest    = errors.New("consumer requires interest for delivery subject when ephemeral")
 )
@@ -4546,16 +5134,19 @@ func (o *consumer) getNextMsg() (*jsPubMsg, uint64, error) {
 	if o.mset == nil || o.mset.store == nil {
 		return nil, 0, errBadConsumer
 	}
+	// Deliveries proposed before a reset applies would mix into the delivered state after it.
+	// Only our own resets are tracked, these always have a reply when replicated.
+	if len(o.rsm) > 0 {
+		return nil, 0, errResetPending
+	}
 	// Process redelivered messages before looking at possibly "skip list" (deliver last per subject)
 	if o.hasRedeliveries() {
 		var seq, dc uint64
 		for seq = o.getNextToRedeliver(); seq > 0; seq = o.getNextToRedeliver() {
 			dc = o.incDeliveryCount(seq)
 			if o.maxdc > 0 && dc > o.maxdc {
-				// Only send once
-				if dc == o.maxdc+1 {
-					o.notifyDeliveryExceeded(seq, dc-1)
-				}
+				// Only send the advisory once.
+				o.notifyDeliveryExceeded(seq, dc-1)
 				// Make sure to remove from pending.
 				if p, ok := o.pending[seq]; ok && p != nil {
 					delete(o.pending, seq)
@@ -4667,7 +5258,7 @@ func (o *consumer) processWaiting(eos bool) (int, int, int, time.Time) {
 	wq := o.waiting
 	remove := func(pre, wr *waitingRequest) *waitingRequest {
 		expired++
-		if o.node != nil {
+		if o.isClustered() {
 			o.removeClusterPendingRequest(wr.reply)
 		}
 		next := wr.next
@@ -4699,6 +5290,9 @@ func (o *consumer) processWaiting(eos bool) (int, int, int, time.Time) {
 			if expires {
 				hdr := fmt.Appendf(nil, "NATS/1.0 408 Request Timeout\r\n%s: %d\r\n%s: %d\r\n\r\n", JSPullRequestPendingMsgs, wr.n, JSPullRequestPendingBytes, wr.b)
 				o.outq.send(newJSPubMsg(wr.reply, _EMPTY_, _EMPTY_, hdr, nil, nil, 0))
+				if wr.expires.After(wq.last) {
+					wq.last = wr.expires
+				}
 				wr = remove(pre, wr)
 				continue
 			} else if wr.expires.IsZero() || wr.d > 0 {
@@ -4706,11 +5300,15 @@ func (o *consumer) processWaiting(eos bool) (int, int, int, time.Time) {
 				// Return no messages instead, which is the same as if we'd rejected the pull request initially.
 				hdr := fmt.Appendf(nil, "NATS/1.0 404 No Messages\r\n\r\n")
 				o.outq.send(newJSPubMsg(wr.reply, _EMPTY_, _EMPTY_, hdr, nil, nil, 0))
+				if now.After(wq.last) {
+					wq.last = now
+				}
 				wr = remove(pre, wr)
 				continue
 			}
 		}
 		// Now check interest.
+		wr.trackRequesterInterest(s)
 		interest := wr.acc.sl.HasInterest(wr.interest)
 		if !interest && (s.leafNodeEnabled || s.gateway.enabled) {
 			// If we are here check on gateways and leaf nodes (as they can mask gateways on the other end).
@@ -4879,7 +5477,7 @@ func (o *consumer) processInboundAcks(qch chan struct{}) {
 
 	// How often we will check for ack floor drift.
 	// Spread these out for large numbers on a server restart.
-	delta := time.Duration(rand.Int63n(int64(time.Minute)))
+	delta := time.Duration(rand.Int64N(int64(time.Minute)))
 	ticker := time.NewTicker(time.Minute + delta)
 	defer ticker.Stop()
 
@@ -4921,7 +5519,7 @@ func (o *consumer) processInboundNextMsgReqs(qch chan struct{}) {
 		case <-o.nextMsgReqs.ch:
 			reqs := o.nextMsgReqs.pop()
 			for _, req := range reqs {
-				o.processNextMsgRequest(req.reply, req.msg)
+				o.processNextMsgRequest(req.reply, req.msg, req.rci)
 				req.returnToPool()
 			}
 			o.nextMsgReqs.recycle(&reqs)
@@ -5054,7 +5652,7 @@ func (o *consumer) loopAndGatherMsgs(qch chan struct{}) {
 			if err == ErrStoreEOF {
 				o.checkNumPendingOnEOF()
 			}
-			if err == ErrStoreMsgNotFound || err == errDeletedMsg || err == ErrStoreEOF || err == errMaxAckPending {
+			if err == ErrStoreMsgNotFound || err == errDeletedMsg || err == ErrStoreEOF || err == errMaxAckPending || err == errResetPending {
 				goto waitForMsgs
 			} else {
 				if pmsg != nil {
@@ -5094,7 +5692,7 @@ func (o *consumer) loopAndGatherMsgs(qch chan struct{}) {
 				pmsg.buf = append(pmsg.hdr, pmsg.msg...)
 				sz = len(pmsg.subj) + len(ackReply) + len(pmsg.hdr) + len(pmsg.msg)
 			}
-			if done := wr.recycleIfDone(); done && o.node != nil {
+			if done := wr.recycleIfDone(); done && o.isClustered() {
 				o.removeClusterPendingRequest(dsubj)
 			} else if !done && wr.hb > 0 {
 				wr.hbt = time.Now().Add(wr.hb)
@@ -5139,9 +5737,17 @@ func (o *consumer) loopAndGatherMsgs(qch chan struct{}) {
 		// If we have a rate limit set make sure we check that here.
 		if o.rlimit != nil {
 			now := time.Now()
-			r := o.rlimit.ReserveN(now, sz)
-			delay := r.DelayFrom(now)
-			if delay > 0 {
+			var r *rate.Reservation
+			if burst := o.rlimit.Burst(); sz > burst {
+				// A reservation larger than burst is never allowed, so raise it just for this one.
+				o.rlimit.SetBurstAt(now, sz)
+				r = o.rlimit.ReserveN(now, sz)
+				// The debt carries over after restoring.
+				o.rlimit.SetBurstAt(now, burst)
+			} else {
+				r = o.rlimit.ReserveN(now, sz)
+			}
+			if delay := r.DelayFrom(now); delay > 0 {
 				o.mu.Unlock()
 				select {
 				case <-qch:
@@ -5179,8 +5785,8 @@ func (o *consumer) loopAndGatherMsgs(qch chan struct{}) {
 		// Make sure to process any expired requests that are pending.
 		var wrExp <-chan time.Time
 		if o.isPullMode() {
-			// Dont expire oneshots if we are here because of max ack pending limit.
-			_, _, _, fexp := o.processWaiting(err != errMaxAckPending)
+			// Dont expire oneshots if we are here because of max ack pending limit or a pending reset.
+			_, _, _, fexp := o.processWaiting(err != errMaxAckPending && err != errResetPending)
 			if !fexp.IsZero() {
 				expires := time.Until(fexp)
 				if expires <= 0 {
@@ -5209,9 +5815,13 @@ func (o *consumer) loopAndGatherMsgs(qch chan struct{}) {
 			o.mu.Unlock()
 		case <-hbc:
 			if o.isActive() {
-				o.mu.RLock()
+				o.mu.Lock()
 				o.sendIdleHeartbeat(odsubj)
-				o.mu.RUnlock()
+				// Send flow control on EOS if it's used for acknowledgements.
+				if o.cfg.AckPolicy == AckFlowControl && len(o.pending) > 0 && o.fcid == _EMPTY_ {
+					o.sendFlowControl()
+				}
+				o.mu.Unlock()
 			}
 			// Reset our idle heartbeat timer.
 			hb.Reset(hbd)
@@ -5233,7 +5843,10 @@ func (o *consumer) sendIdleHeartbeat(subj string) {
 }
 
 func (o *consumer) ackReply(sseq, dseq, dc uint64, ts int64, pending uint64) string {
-	return fmt.Sprintf(o.ackReplyT, dc, sseq, dseq, ts, pending)
+	if o.useV2Ack {
+		return fmt.Sprintf(o.ackReplyT, dc, sseq, dseq, ts, pending)
+	}
+	return fmt.Sprintf(o.ackReplyOldT, dc, sseq, dseq, ts, pending)
 }
 
 // Used mostly for testing. Sets max pending bytes for flow control setups.
@@ -5387,11 +6000,11 @@ func (o *consumer) deliverMsg(dsubj, ackReply string, pmsg *jsPubMsg, dc uint64,
 	// Update delivered first.
 	o.updateDelivered(dseq, seq, dc, ts)
 
-	if ap == AckExplicit || ap == AckAll {
-		o.trackPending(seq, dseq)
-	} else if ap == AckNone {
+	if ap == AckNone {
 		o.adflr = dseq
 		o.asflr = seq
+	} else {
+		o.trackPending(seq, dseq)
 	}
 
 	// Send message.
@@ -5413,7 +6026,7 @@ func (o *consumer) deliverMsg(dsubj, ackReply string, pmsg *jsPubMsg, dc uint64,
 
 	// If we are ack none and mset is interest only we should make sure stream removes interest.
 	if ap == AckNone && rp != LimitsPolicy {
-		if mset != nil && mset.ackq != nil && (o.node == nil || o.cfg.Direct) {
+		if mset != nil && mset.ackq != nil && (!o.isClustered() || o.direct) {
 			mset.ackq.push(seq)
 		} else {
 			o.updateAcks(dseq, seq, _EMPTY_)
@@ -5427,7 +6040,19 @@ func (o *consumer) deliverMsg(dsubj, ackReply string, pmsg *jsPubMsg, dc uint64,
 // We can send immediately if not replicated, not using acks, or using flow control (incompatible).
 // Lock should be held.
 func (o *consumer) replicateDeliveries() bool {
-	return o.node != nil && o.cfg.AckPolicy != AckNone && !o.cfg.FlowControl
+	return o.isClustered() && o.cfg.AckPolicy != AckNone && !o.cfg.FlowControl
+}
+
+// IsClustered returns whether updates are proposed to the node.
+func (o *consumer) IsClustered() bool {
+	o.mu.RLock()
+	defer o.mu.RUnlock()
+	return o.isClustered()
+}
+
+// Lock should be held.
+func (o *consumer) isClustered() bool {
+	return o.node != nil && !o.local
 }
 
 func (o *consumer) needFlowControl(sz int) bool {
@@ -5439,6 +6064,10 @@ func (o *consumer) needFlowControl(sz int) bool {
 	if o.fcid == _EMPTY_ && o.pbytes > o.maxpb/2 {
 		return true
 	}
+	// Or, when acking based on flow control, we need to send it if we've hit the max pending limit earlier.
+	if o.fcid == _EMPTY_ && o.cfg.AckPolicy == AckFlowControl && o.maxp > 0 && len(o.pending) >= o.maxp {
+		return true
+	}
 	// If we have an existing outstanding FC, check to see if we need to expand the o.fcsz
 	if o.fcid != _EMPTY_ && (o.pbytes-o.fcsz) >= o.maxpb {
 		o.fcsz += sz
@@ -5446,12 +6075,12 @@ func (o *consumer) needFlowControl(sz int) bool {
 	return false
 }
 
-func (o *consumer) processFlowControl(_ *subscription, c *client, _ *Account, subj, _ string, _ []byte) {
+func (o *consumer) processFlowControl(_ *subscription, c *client, _ *Account, subj, _ string, rmsg []byte) {
 	o.mu.Lock()
-	defer o.mu.Unlock()
 
 	// Ignore if not the latest we have sent out.
 	if subj != o.fcid {
+		o.mu.Unlock()
 		return
 	}
 
@@ -5471,18 +6100,41 @@ func (o *consumer) processFlowControl(_ *subscription, c *client, _ *Account, su
 	o.fcid, o.fcsz = _EMPTY_, 0
 
 	o.signalNewMessages()
+	ackFlowControl := o.cfg.AckPolicy == AckFlowControl
+	o.mu.Unlock()
+
+	if !ackFlowControl {
+		return
+	}
+	hdr, _ := c.msgParts(rmsg)
+	if len(hdr) > 0 {
+		ldseq := parseInt64(sliceHeader(JSLastConsumerSeq, hdr))
+		lsseq := parseInt64(sliceHeader(JSLastStreamSeq, hdr))
+		if lsseq > 0 {
+			// Delivered sequence is allowed to be zero as a response
+			// to flow control without any deliveries.
+			if ldseq <= 0 {
+				ldseq = 0
+			}
+			o.processAckMsg(uint64(lsseq), uint64(ldseq), 1, _EMPTY_, false)
+		}
+	}
 }
 
 // Lock should be held.
 func (o *consumer) fcReply() string {
 	var sb strings.Builder
-	sb.WriteString(jsFlowControlPre)
+	if o.useV2Ack {
+		sb.WriteString(o.fcPre)
+	} else {
+		sb.WriteString(o.fcPreOld)
+	}
 	sb.WriteString(o.stream)
 	sb.WriteByte(btsep)
 	sb.WriteString(o.name)
 	sb.WriteByte(btsep)
 	var b [4]byte
-	rn := rand.Int63()
+	rn := rand.Int64()
 	for i, l := 0, rn; i < len(b); i++ {
 		b[i] = digits[l%base]
 		l /= base
@@ -5614,7 +6266,7 @@ func (o *consumer) getNextToRedeliver() uint64 {
 		o.rdq = nil
 		o.rdqi.Empty()
 	} else {
-		o.rdq = append(o.rdq[:0], o.rdq[1:]...)
+		o.rdq = o.rdq[1:]
 		o.rdqi.Delete(seq)
 	}
 	return seq
@@ -5654,8 +6306,9 @@ func (o *consumer) checkPending() {
 	defer o.mu.Unlock()
 
 	mset := o.mset
+	ttl := int64(o.cfg.AckWait)
 	// On stop, mset and timer will be nil.
-	if o.closed || mset == nil || o.ptmr == nil {
+	if o.closed || mset == nil || o.ptmr == nil || ttl == 0 {
 		o.stopAndClearPtmr()
 		return
 	}
@@ -5666,7 +6319,6 @@ func (o *consumer) checkPending() {
 	fseq := state.FirstSeq
 
 	now := time.Now().UnixNano()
-	ttl := int64(o.cfg.AckWait)
 	next := int64(o.ackWait(0))
 	// However, if there is backoff, initializes with the largest backoff.
 	// It will be adjusted as needed.
@@ -5769,13 +6421,13 @@ func (o *consumer) checkPending() {
 
 // SeqFromReply will extract a sequence number from a reply subject.
 func (o *consumer) seqFromReply(reply string) uint64 {
-	_, dseq, _ := ackReplyInfo(reply)
+	_, dseq, _, _, _ := ackReplyInfo(reply)
 	return dseq
 }
 
 // StreamSeqFromReply will extract the stream sequence from the reply subject.
 func (o *consumer) streamSeqFromReply(reply string) uint64 {
-	sseq, _, _ := ackReplyInfo(reply)
+	sseq, _, _, _, _ := ackReplyInfo(reply)
 	return sseq
 }
 
@@ -5793,11 +6445,14 @@ func parseAckReplyNum(d string) (n int64) {
 	return n
 }
 
-const expectedNumReplyTokens = 9
+const (
+	expectedNumReplyTokensV1 = 9
+	expectedNumReplyTokensV2 = 11
+)
 
 // Grab encoded information in the reply subject for a delivered message.
-func replyInfo(subject string) (sseq, dseq, dc uint64, ts int64, pending uint64) {
-	tsa := [expectedNumReplyTokens]string{}
+func ackReplyInfo(subject string) (sseq, dseq, dc uint64, ts int64, pending uint64) {
+	tsa := [expectedNumReplyTokensV2]string{}
 	start, tokens := 0, tsa[:0]
 	for i := 0; i < len(subject); i++ {
 		if subject[i] == btsep {
@@ -5806,36 +6461,21 @@ func replyInfo(subject string) (sseq, dseq, dc uint64, ts int64, pending uint64)
 		}
 	}
 	tokens = append(tokens, subject[start:])
-	if len(tokens) != expectedNumReplyTokens || tokens[0] != "$JS" || tokens[1] != "ACK" {
+	if (len(tokens) != expectedNumReplyTokensV1 && len(tokens) < expectedNumReplyTokensV2) || tokens[0] != "$JS" || tokens[1] != "ACK" {
 		return 0, 0, 0, 0, 0
 	}
+	offset := 2
+	if len(tokens) >= expectedNumReplyTokensV2 {
+		offset = 4
+	}
 	// TODO(dlc) - Should we error if we do not match consumer name?
-	// stream is tokens[2], consumer is 3.
-	dc = uint64(parseAckReplyNum(tokens[4]))
-	sseq, dseq = uint64(parseAckReplyNum(tokens[5])), uint64(parseAckReplyNum(tokens[6]))
-	ts = parseAckReplyNum(tokens[7])
-	pending = uint64(parseAckReplyNum(tokens[8]))
+	// stream is tokens[offset], consumer is offset+1.
+	dc = uint64(parseAckReplyNum(tokens[offset+2]))
+	sseq, dseq = uint64(parseAckReplyNum(tokens[offset+3])), uint64(parseAckReplyNum(tokens[offset+4]))
+	ts = parseAckReplyNum(tokens[offset+5])
+	pending = uint64(parseAckReplyNum(tokens[offset+6]))
 
 	return sseq, dseq, dc, ts, pending
-}
-
-func ackReplyInfo(subject string) (sseq, dseq, dc uint64) {
-	tsa := [expectedNumReplyTokens]string{}
-	start, tokens := 0, tsa[:0]
-	for i := 0; i < len(subject); i++ {
-		if subject[i] == btsep {
-			tokens = append(tokens, subject[start:i])
-			start = i + 1
-		}
-	}
-	tokens = append(tokens, subject[start:])
-	if len(tokens) != expectedNumReplyTokens || tokens[0] != "$JS" || tokens[1] != "ACK" {
-		return 0, 0, 0
-	}
-	dc = uint64(parseAckReplyNum(tokens[4]))
-	sseq, dseq = uint64(parseAckReplyNum(tokens[5])), uint64(parseAckReplyNum(tokens[6]))
-
-	return sseq, dseq, dc
 }
 
 // NextSeq returns the next delivered sequence number for this consumer.
@@ -5858,8 +6498,69 @@ func (o *consumer) hasSkipListPending() bool {
 	return o.lss != nil && len(o.lss.seqs) > 0
 }
 
+// reconcileStateWithStream reconciles consumer state when the stream has reverted
+// due to data loss (e.g., VM crash). This handles the case where consumer state
+// is ahead of the stream's last sequence.
+// Lock should be held.
+func (o *consumer) reconcileStateWithStream(streamLastSeq uint64) {
+	// If an ack floor is higher than stream last sequence,
+	// reset back down but keep the highest known sequences.
+	if o.asflr > streamLastSeq {
+		o.asflr = streamLastSeq
+		// Delivery floor is one below the delivered sequence,
+		// but if it is zero somehow, ensure we don't underflow.
+		o.adflr = o.dseq
+		if o.adflr > 0 {
+			o.adflr--
+		}
+		o.pending = nil
+		o.rdc = nil
+	}
+
+	// Remove pending entries that are beyond the stream's last sequence
+	if len(o.pending) > 0 {
+		for seq := range o.pending {
+			if seq > streamLastSeq {
+				delete(o.pending, seq)
+			}
+		}
+	}
+
+	// Remove redelivered entries that are beyond the stream's last sequence
+	if len(o.rdc) > 0 {
+		for seq := range o.rdc {
+			if seq > streamLastSeq {
+				delete(o.rdc, seq)
+			}
+		}
+	}
+
+	// Update starting sequence and delivery sequence based on pending state
+	if len(o.pending) == 0 {
+		o.sseq = o.asflr + 1
+		o.dseq = o.adflr + 1
+	} else {
+		// Find highest stream sequence in pending
+		var maxStreamSeq uint64
+		var maxConsumerSeq uint64
+
+		for streamSeq, p := range o.pending {
+			if streamSeq > maxStreamSeq {
+				maxStreamSeq = streamSeq
+			}
+			if p.Sequence > maxConsumerSeq {
+				maxConsumerSeq = p.Sequence
+			}
+		}
+
+		// Set next sequences based on highest pending
+		o.sseq = maxStreamSeq + 1
+		o.dseq = maxConsumerSeq + 1
+	}
+}
+
 // Will select the starting sequence.
-func (o *consumer) selectStartingSeqNo() {
+func (o *consumer) selectStartingSeqNo() error {
 	if o.mset == nil || o.mset.store == nil {
 		o.sseq = 1
 	} else {
@@ -5874,7 +6575,10 @@ func (o *consumer) selectStartingSeqNo() {
 				} else {
 					// If we are partitioned here this will be properly set when we become leader.
 					for _, filter := range o.subjf {
-						ss := o.mset.store.FilteredState(1, filter.subject)
+						ss, err := o.mset.store.FilteredState(1, filter.subject)
+						if err != nil {
+							return err
+						}
 						if ss.Last > o.sseq {
 							o.sseq = ss.Last
 						}
@@ -5920,7 +6624,10 @@ func (o *consumer) selectStartingSeqNo() {
 					nseq := state.LastSeq
 					for _, filter := range o.subjf {
 						// Use first sequence since this is more optimized atm.
-						ss := o.mset.store.FilteredState(state.FirstSeq, filter.subject)
+						ss, err := o.mset.store.FilteredState(state.FirstSeq, filter.subject)
+						if err != nil {
+							return err
+						}
 						if ss.First >= o.sseq && ss.First < nseq {
 							nseq = ss.First
 						}
@@ -5938,13 +6645,11 @@ func (o *consumer) selectStartingSeqNo() {
 			o.sseq = o.cfg.OptStartSeq
 		}
 
-		if state.FirstSeq == 0 && (o.cfg.Direct || o.cfg.OptStartSeq == 0) {
+		if state.FirstSeq == 0 && o.cfg.OptStartSeq == 0 {
 			// If the stream is empty, deliver only new.
-			// But only if mirroring/sourcing, or start seq is unset, otherwise need to respect provided value.
 			o.sseq = 1
-		} else if o.sseq > state.LastSeq && (o.cfg.Direct || o.cfg.OptStartSeq == 0) {
+		} else if o.sseq > state.LastSeq && o.cfg.OptStartSeq == 0 {
 			// If selected sequence is in the future, clamp back down.
-			// But only if mirroring/sourcing, or start seq is unset, otherwise need to respect provided value.
 			o.sseq = state.LastSeq + 1
 		} else if o.sseq < state.FirstSeq {
 			// If the first sequence is further ahead than the starting sequence,
@@ -5965,8 +6670,11 @@ func (o *consumer) selectStartingSeqNo() {
 	isR1 := o.cfg.replicas(&o.mset.cfg) == 1
 	o.mset.cfgMu.RUnlock()
 	if o.store != nil && o.sseq > 0 && isR1 {
-		o.store.SetStarting(o.sseq - 1)
+		if err := o.store.SetStarting(o.sseq - 1); err != nil {
+			return err
+		}
 	}
+	return nil
 }
 
 // Test whether a config represents a durable subscriber.
@@ -5999,6 +6707,41 @@ func createConsumerName() string {
 	return getHash(nuid.Next())
 }
 
+// Lock should be held.
+func (mset *stream) createStableConsumerHash() string {
+	id := fmt.Sprintf("%s %s", mset.cfg.Name, mset.acc.Name)
+	if domain := mset.srv.getOpts().JetStreamDomain; domain != _EMPTY_ {
+		id = fmt.Sprintf("%s %s", id, domain)
+	}
+	return getHash(id)
+}
+
+// Lock should be held.
+func (mset *stream) createSourcingConsumerHash(ssi *StreamSource, sources []*StreamSource) string {
+	id := mset.createStableConsumerHash()
+
+	// If the stream sources contain the same stream at least twice, we use a more strict hash of
+	// an ID that also contains filter subjects etc. If the stream name is only used once, we can
+	// support the stable identifier above.
+	var once bool
+	for _, src := range sources {
+		if src.Name == ssi.Name {
+			if once {
+				if ssi.iname == _EMPTY_ {
+					ssi.setIndexName()
+				}
+				// Append identifying information of the filter subjects, etc. to make it unique
+				id = fmt.Sprintf("%s %s", id, ssi.iname)
+				break
+			} else {
+				once = true
+			}
+		}
+	}
+
+	return getHash(id)
+}
+
 // deleteConsumer will delete the consumer from this stream.
 func (mset *stream) deleteConsumer(o *consumer) error {
 	return o.delete()
@@ -6017,6 +6760,18 @@ func (o *consumer) streamName() string {
 	o.mu.RUnlock()
 	if mset != nil {
 		return mset.name()
+	}
+	return _EMPTY_
+}
+
+// streamIdentity returns the identity of the consumer's stream, which changes
+// if the stream is recreated. Returns empty if the stream is not available.
+func (o *consumer) streamIdentity() string {
+	o.mu.RLock()
+	mset := o.mset
+	o.mu.RUnlock()
+	if mset != nil {
+		return mset.identity()
 	}
 	return _EMPTY_
 }
@@ -6224,11 +6979,17 @@ func (o *consumer) stopWithFlags(dflag, sdflag, doSignal, advisory bool) error {
 	mset := o.mset
 	o.mset = nil
 	o.active = false
+	o.unsubscribe(o.ackSubOld)
 	o.unsubscribe(o.ackSub)
 	o.unsubscribe(o.reqSub)
+	o.unsubscribe(o.resetSub)
+	o.unsubscribe(o.fcSubOld)
 	o.unsubscribe(o.fcSub)
+	o.ackSubOld = nil
 	o.ackSub = nil
 	o.reqSub = nil
+	o.resetSub = nil
+	o.fcSubOld = nil
 	o.fcSub = nil
 	if o.infoSub != nil {
 		o.srv.sysUnsubscribe(o.infoSub)
@@ -6413,18 +7174,28 @@ func deliveryFormsCycle(cfg *StreamConfig, deliverySubject string) bool {
 func (o *consumer) switchToEphemeral() {
 	o.mu.Lock()
 	o.cfg.Durable = _EMPTY_
-	store, ok := o.store.(*consumerFileStore)
+	store := o.store
 	interest := o.acc.sl.HasInterest(o.cfg.DeliverSubject)
 	// Setup dthresh.
 	o.updateInactiveThreshold(&o.cfg)
 	o.updatePauseState(&o.cfg)
+	// Pull consumers always run the delete timer, push consumers are
+	// handled by updateDeliveryInterest below.
+	if o.isLeader() && o.dthresh > 0 && o.isPullMode() {
+		stopAndClearTimer(&o.dtmr)
+		o.dtmr = time.AfterFunc(o.dthresh, o.deleteNotActive)
+	}
+	cfg := o.cfg
 	o.mu.Unlock()
 
 	// Update interest
 	o.updateDeliveryInterest(interest)
 	// Write out new config
-	if ok {
-		store.updateConfig(o.cfg)
+	switch store := store.(type) {
+	case *consumerFileStore:
+		store.updateConfig(cfg)
+	case *consumerMemStore:
+		store.UpdateConfig(&cfg)
 	}
 }
 
@@ -6641,7 +7412,13 @@ func (o *consumer) checkStateForInterestStream(ss *StreamState) error {
 
 	// Check if the underlying stream's last sequence is less than our floor.
 	// This can happen if the stream has been reset and has not caught up yet.
+	// We have no interest in any of the stream's messages, so our check floor is our ack floor+1.
 	if asflr > ss.LastSeq {
+		o.mu.Lock()
+		if asflr+1 > o.chkflr {
+			o.chkflr = asflr + 1
+		}
+		o.mu.Unlock()
 		return errAckFloorHigherThanLastSeq
 	}
 
@@ -6716,6 +7493,12 @@ func (o *consumer) checkStateForInterestStream(ss *StreamState) error {
 }
 
 func (o *consumer) resetPtmr(delay time.Duration) {
+	// A delay of zero means it should be stopped.
+	if delay == 0 {
+		o.stopAndClearPtmr()
+		return
+	}
+
 	if o.ptmr == nil {
 		o.ptmr = time.AfterFunc(delay, o.checkPending)
 	} else {
@@ -6725,6 +7508,10 @@ func (o *consumer) resetPtmr(delay time.Duration) {
 }
 
 func (o *consumer) stopAndClearPtmr() {
+	// If the end time is unset, short-circuit since the timer will already be stopped.
+	if o.ptmrEnd.IsZero() {
+		return
+	}
 	stopAndClearTimer(&o.ptmr)
 	o.ptmrEnd = time.Time{}
 }

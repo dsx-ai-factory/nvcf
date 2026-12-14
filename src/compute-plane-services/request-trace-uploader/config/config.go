@@ -114,9 +114,27 @@ type Config struct {
 	SkipRedaction bool
 	// DrainTimeout bounds the shutdown drain after SIGTERM.
 	DrainTimeout time.Duration
+	// DrainQuiet is how long the spool must stay still during the drain
+	// before it may finish. Zero skips waiting for quiet; pending delivery
+	// still uses the remaining drain budget.
+	DrainQuiet time.Duration
+	// DrainMinWait is how long after SIGTERM the drain keeps taking
+	// segments before a quiet spool may end it.
+	DrainMinWait time.Duration
 	// MaxJobAge is how long a submitted job may stay unfinished before it
 	// is reported stranded.
 	MaxJobAge time.Duration
+	// StrandedAutoReleases allows automatic release while the per-destination
+	// resend count is at most this value. Each release increments the count,
+	// permitting up to N+1 resends. Nil uses the default; zero disables releases.
+	StrandedAutoReleases *int
+	// StrandedAutoReleaseWait runs from the batch's durable strand time.
+	// Zero in a Config built by hand uses the default.
+	StrandedAutoReleaseWait time.Duration
+	// PendingJobLimit is how long a job may stay pending before its work is
+	// sent again once, as for a job that may have landed. Zero turns it off,
+	// and a pending job is then stranded at MaxJobAge.
+	PendingJobLimit time.Duration
 	// StatusInterval is how often every open job is polled.
 	StatusInterval time.Duration
 	// QuarantineTrip is how many segments quarantined in a row stop intake.
@@ -127,6 +145,8 @@ type Config struct {
 	QuarantineResume time.Duration
 	// Batch bounds each upload batch.
 	Batch BatchPolicy
+	// LaneConcurrency bounds concurrent destination uploads. Zero uses one.
+	LaneConcurrency int
 	// Faults tunes fault handling.
 	Faults FaultPolicy
 	// Spool bounds spool use: when data is deleted to keep the spool from
@@ -276,7 +296,27 @@ func Load(lookup LookupFunc) (Config, []string, error) {
 	if err != nil {
 		return Config{}, nil, err
 	}
+	drainQuiet, err := drainQuietValue(lookup, drainTimeout)
+	if err != nil {
+		return Config{}, nil, err
+	}
+	drainMinWait, err := drainMinWaitValue(lookup, drainTimeout, drainQuiet)
+	if err != nil {
+		return Config{}, nil, err
+	}
 	maxJobAge, err := strictDuration(lookup, EnvMaxJobAge, DefaultMaxJobAge, time.Minute, 7*24*time.Hour)
+	if err != nil {
+		return Config{}, nil, err
+	}
+	strandedAutoReleases, err := strictInt(lookup, EnvStrandedAutoReleases, DefaultStrandedAutoReleases, 0, 10)
+	if err != nil {
+		return Config{}, nil, err
+	}
+	strandedAutoReleaseWait, err := strictDuration(lookup, EnvStrandedAutoReleaseWait, DefaultStrandedAutoReleaseWait, time.Minute, 24*time.Hour)
+	if err != nil {
+		return Config{}, nil, err
+	}
+	pendingJobLimit, err := pendingLimit(lookup, maxJobAge)
 	if err != nil {
 		return Config{}, nil, err
 	}
@@ -293,6 +333,10 @@ func Load(lookup LookupFunc) (Config, []string, error) {
 		return Config{}, nil, err
 	}
 	batchPolicy, err := batchPolicyValue(lookup)
+	if err != nil {
+		return Config{}, nil, err
+	}
+	laneConcurrency, err := strictInt(lookup, EnvLaneConcurrency, DefaultLaneConcurrency, 1, MaxLaneConcurrency)
 	if err != nil {
 		return Config{}, nil, err
 	}
@@ -334,14 +378,20 @@ func Load(lookup LookupFunc) (Config, []string, error) {
 			MaximumBackoff:   maximumBackoff,
 			Multiplier:       multiplier,
 		},
-		ObjectStore:    objectStore,
-		DebugVerbosity: debugVerbosity,
-		Suppression:    suppression,
-		AuditPrefix:    auditPrefix,
-		SkipRedaction:  !redactMultimodal,
-		DrainTimeout:   drainTimeout,
-		MaxJobAge:      maxJobAge,
-		StatusInterval: pollInterval,
+		LaneConcurrency:         laneConcurrency,
+		ObjectStore:             objectStore,
+		DebugVerbosity:          debugVerbosity,
+		Suppression:             suppression,
+		AuditPrefix:             auditPrefix,
+		SkipRedaction:           !redactMultimodal,
+		DrainTimeout:            drainTimeout,
+		DrainQuiet:              drainQuiet,
+		DrainMinWait:            drainMinWait,
+		MaxJobAge:               maxJobAge,
+		StrandedAutoReleases:    &strandedAutoReleases,
+		StrandedAutoReleaseWait: strandedAutoReleaseWait,
+		PendingJobLimit:         pendingJobLimit,
+		StatusInterval:          pollInterval,
 
 		QuarantineTrip:   quarantineTrip,
 		QuarantineResume: quarantineResume,

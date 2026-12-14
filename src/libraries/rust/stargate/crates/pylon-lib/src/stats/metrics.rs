@@ -115,6 +115,9 @@ macro_rules! metrics {
                         .with_label_values(&[SERVER_IDENTITY_MATERIAL, outcome.as_str()])
                         .inc_by(0);
                 }
+                metrics.watch_stargates_timeouts_total
+                    .with_label_values::<&str>(&[])
+                    .inc_by(0);
                 Ok(metrics)
             }
         }
@@ -129,6 +132,7 @@ metrics! {
         plain_gauge target_info("target_info", "Target metadata", ["service_version", "service_name", "commit"]);
         gauge registration_stream_connected("registration_stream_connected", "Binary gauge: 1 when a stargate registration stream is connected", ["router"]);
         gauge reverse_tunnel_connected("reverse_tunnel_connected", "Binary gauge: 1 when a reverse QUIC tunnel is connected to a stargate router", ["router"]);
+        counter watch_stargates_timeouts_total("watch_stargates_timeouts_total", "Total stargate discovery watches reconnected because they sent nothing within the watch idle timeout", []);
         counter tls_reloads_total("tls_reloads_total", "TLS material reload attempts by material type and result", ["material_type", "result"]);
         gauge tls_certificate_expiry_seconds("tls_certificate_expiry_seconds", "Unix timestamp when the active TLS certificate expires", ["material_type"]);
     }
@@ -178,6 +182,7 @@ metrics! {
         gauge stats_source("model_stats_source", "Binary gauge for observed stats source labels by model", ["model", "source"]);
         gauge advertised_status("model_advertised_status", "Current model status advertised to each stargate router; the active status label is 1 and other status labels are 0", ["router", "model", "status"]);
         histogram calibration_duration_ms("model_calibration_duration_ms", "Per-generation calibration traffic-ramp duration in milliseconds by model and outcome", ["model", "outcome"], CALIBRATION_BUCKETS);
+        histogram calibration_warmup_duration_ms("model_calibration_warmup_duration_ms", "Calibration warm-up duration in milliseconds per initialization attempt by model and outcome", ["model", "outcome"], CALIBRATION_BUCKETS);
         counter canary_results_total("model_canary_results_total", "Health canary decisions by model, bringup phase, and result", ["model", "phase", "result"]);
     }
     retry {
@@ -218,6 +223,12 @@ macro_rules! metric_observer {
 }
 
 impl PylonMetrics {
+    pub(crate) fn observe_watch_stargates_timeout(&self) {
+        self.watch_stargates_timeouts_total
+            .with_label_values::<&str>(&[])
+            .inc();
+    }
+
     pub fn observe_server_identity_reload(&self, outcome: TlsReloadOutcome) {
         self.tls_reloads_total
             .with_label_values(&[SERVER_IDENTITY_MATERIAL, outcome.as_str()])
@@ -454,6 +465,17 @@ impl PylonMetrics {
         outcome: CalibrationOutcome,
     ) {
         self.calibration_duration_ms
+            .with_label_values(&[model_id, outcome.as_str()])
+            .observe(duration.as_secs_f64() * 1_000.0);
+    }
+
+    pub(crate) fn observe_model_calibration_warmup_duration(
+        &self,
+        model_id: &str,
+        duration: Duration,
+        outcome: CalibrationOutcome,
+    ) {
+        self.calibration_warmup_duration_ms
             .with_label_values(&[model_id, outcome.as_str()])
             .observe(duration.as_secs_f64() * 1_000.0);
     }

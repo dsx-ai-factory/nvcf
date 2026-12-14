@@ -377,6 +377,26 @@ mod test_support {
         DebugConfig, ProxyAppState, ProxyRetryConfig, ProxyTrafficState, ReadinessState, readyz,
     };
 
+    #[derive(Clone, Default)]
+    pub(in crate::http_proxy) struct CapturedLogs(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for CapturedLogs {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl CapturedLogs {
+        pub(in crate::http_proxy) fn contents(&self) -> String {
+            String::from_utf8(self.0.lock().unwrap().clone()).expect("logs should be UTF-8")
+        }
+    }
+
     pub(super) fn test_proxy_app_state() -> ProxyAppState {
         test_proxy_app_state_with_lb_config(LoadBalancerConfig::default())
     }

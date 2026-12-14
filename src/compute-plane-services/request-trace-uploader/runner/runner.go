@@ -48,6 +48,8 @@ type Option func(*options)
 type options struct {
 	defaultBackend config.Backend
 	required       []string
+	extension      func(Setup) (service.Extension, error)
+	settings       []string
 }
 
 // WithRequiredSettings makes Run refuse to start when any of names is absent
@@ -63,15 +65,63 @@ func WithDefaultBackend(backend config.Backend) Option {
 	return func(o *options) { o.defaultBackend = backend }
 }
 
+// Setup is what an extension is built from.
+type Setup struct {
+	// Context lasts for one startup attempt: it ends when that attempt
+	// returns, after its drain when it started, so work the extension
+	// starts with it stops when an attempt fails. A stop request does not
+	// end it; the extension's Spool and Handler are told of shutdown
+	// through their own calls. So the build must not wait on it: a stop
+	// request would not interrupt that wait.
+	Context context.Context
+	// Config is the loaded uploader configuration.
+	Config config.Config
+	// Lookup reads the environment, for the extension's own settings.
+	Lookup config.LookupFunc
+	// Metrics records the extension's observations. It is never nil.
+	Metrics telemetry.Metrics
+}
+
+// WithSettings declares settings that a linked module reads, so strict
+// loading accepts them instead of refusing them as unknown. The module
+// checks their values itself.
+func WithSettings(names ...string) Option {
+	return func(o *options) { o.settings = append(o.settings, names...) }
+}
+
+// WithExtension builds the service extension on each startup attempt,
+// after the configuration loads. The build runs before the uploader starts
+// and must return promptly, as a backend's construction does: it checks
+// settings and creates parts, and leaves waiting on a dependency to the
+// parts it returns. An error is handled as an invalid setting: logged,
+// counted, and tried again. It must name settings, never their values.
+func WithExtension(build func(Setup) (service.Extension, error)) Option {
+	return func(o *options) { o.extension = build }
+}
+
+// discardMetrics records nothing, for an extension when metrics are not
+// exported.
+type discardMetrics struct{}
+
+func (discardMetrics) Add(string, float64, telemetry.Labels)     {}
+func (discardMetrics) Set(string, float64, telemetry.Labels)     {}
+func (discardMetrics) Observe(string, float64, telemetry.Labels) {}
+
 // Run loads configuration, starts the service, and blocks until SIGINT or
 // SIGTERM. It then drains, sends the last telemetry, and returns the process
 // exit code, so a main can pass it to os.Exit. A startup error does not end
 // the process: Run logs it and tries again until it starts or is stopped.
 // Logs are JSON lines on stderr.
 //
+// With release-stranded as its first argument, Run instead asks the
+// uploader running beside it to release stranded batches and returns.
+//
 // distribution names the build in the start log only. Which backends exist
 // is decided by what the calling main linked.
 func Run(distribution string, opts ...Option) int {
+	if code, ok := command(os.Args[1:], os.LookupEnv, os.Environ(), collect(opts), os.Stdout, os.Stderr); ok {
+		return code
+	}
 	slog.SetDefault(newLogger(os.Stderr, os.LookupEnv))
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -206,6 +256,21 @@ func attempt(ctx context.Context, lookup config.LookupFunc, environ []string, di
 		slog.Error("invalid request trace uploader configuration", "error", err)
 		return failed("config")
 	}
+	var extension service.Extension
+	if o.extension != nil {
+		var recorder telemetry.Metrics = discardMetrics{}
+		if m.recorder != nil {
+			recorder = m.recorder
+		}
+		// The extension's context outlives the stop request, through the
+		// drain, and ends with this attempt.
+		extensionCtx, endExtension := context.WithCancel(context.WithoutCancel(ctx))
+		defer endExtension()
+		if extension, err = o.extension(Setup{Context: extensionCtx, Config: cfg, Lookup: lookup, Metrics: recorder}); err != nil {
+			slog.Error("invalid request trace uploader configuration", "error", atomicfile.Pathless(err))
+			return failed("config")
+		}
+	}
 	if logsCfg, on, _ := otlp.LogsConfigFromEnv(lookup); on {
 		logs, err := otlp.NewLogs(context.Background(), logsCfg)
 		if err != nil {
@@ -232,7 +297,7 @@ func attempt(ctx context.Context, lookup config.LookupFunc, environ []string, di
 		slog.Error("create request trace uploader backend", "error", atomicfile.Pathless(err))
 		return failed("backend")
 	}
-	serviceOptions := service.Options{}
+	serviceOptions := service.Options{Extension: extension}
 	if m.recorder != nil {
 		serviceOptions.Metrics = m.recorder
 	}
@@ -321,7 +386,7 @@ func loadConfig(lookup config.LookupFunc, environ []string, o options) (config.C
 			return value, ok
 		}
 	}
-	cfg, err := config.LoadStrict(lookup, environ)
+	cfg, err := config.LoadStrict(lookup, withoutSettings(environ, o.settings))
 	if err != nil {
 		return config.Config{}, err
 	}
@@ -329,4 +394,20 @@ func loadConfig(lookup config.LookupFunc, environ []string, o options) (config.C
 		return config.Config{}, fmt.Errorf("%s names a backend this build does not link (available: %s)", config.EnvBackend, strings.Join(linked, ", "))
 	}
 	return cfg, nil
+}
+
+// withoutSettings returns environ without the entries named in names, so
+// strict loading does not refuse settings a linked module reads.
+func withoutSettings(environ, names []string) []string {
+	if len(names) == 0 {
+		return environ
+	}
+	out := make([]string, 0, len(environ))
+	for _, entry := range environ {
+		name, _, _ := strings.Cut(entry, "=")
+		if !slices.Contains(names, name) {
+			out = append(out, entry)
+		}
+	}
+	return out
 }

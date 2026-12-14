@@ -21,7 +21,7 @@ use anyhow::{Context, Result, anyhow, ensure};
 use bytes::{Buf, BufMut};
 use futures::TryStreamExt;
 use reqwest::header::{
-    CONTENT_LENGTH, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, RETRY_AFTER,
+    CONTENT_LENGTH, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, LOCATION, RETRY_AFTER,
 };
 use reqwest::{Client, Error as ReqwestError, Method, Response, StatusCode};
 use sonic_rs::JsonValueTrait;
@@ -31,7 +31,8 @@ use stargate_protocol::tunnel_contract::{
     HEADER_STARGATE_RETRY_AFTER_MS, HEADER_STARGATE_RETRY_REASON, HEADER_STARGATE_RETRYABLE,
     RETRY_REASON_CHAT_USAGE_REWRITE_SATURATED, RETRY_REASON_QUEUE_ESTIMATE_MISMATCH,
     RETRY_REASON_UPSTREAM_MODEL_UNREGISTERED, RETRY_REASON_UPSTREAM_OVERLOADED,
-    RETRY_REASON_UPSTREAM_UNAVAILABLE, is_internal_control_header,
+    RETRY_REASON_UPSTREAM_REDIRECT_REFUSED, RETRY_REASON_UPSTREAM_UNAVAILABLE,
+    is_internal_control_header,
 };
 use stargate_telemetry::{
     inject_trace_context, parent_context_from_headers, traceparent_from_headers,
@@ -178,7 +179,9 @@ impl TunnelServerApp {
         forwarding: TunnelForwardingConfig,
     ) -> Self {
         Self {
-            http_client: Client::new(),
+            // Follows redirects only within the upstream origin. A redirect
+            // status it returns is refused before relay.
+            http_client: crate::upstream_url::upstream_http_client(),
             inference_server_id,
             upstream_http_base_url,
             max_request_body_bytes: forwarding.max_request_body_bytes,
@@ -896,6 +899,27 @@ pub(super) async fn forward_tunnel_request(
             return Err(anyhow!("tunnel peer stopped the response stream"));
         }
     };
+    let refused_redirect = match &upstream_result {
+        Ok(response) if is_redirect_status(response.status()) => Some(format!(
+            "upstream answered {} and the redirect was not followed",
+            response.status().as_u16()
+        )),
+        Err(UpstreamRequestError::Send(source)) => refused_redirect_cause(source),
+        Err(UpstreamRequestError::Build(_)) | Ok(_) => None,
+    };
+    if let Some(cause) = refused_redirect {
+        if let Some(lifecycle) = lifecycle.as_mut() {
+            lifecycle.fail();
+        }
+        let status = record_upstream_redirect_refused(app, &cause);
+        return send_complete_response(
+            transport,
+            status,
+            upstream_redirect_refused_headers(),
+            problem_details_body(status, "upstream redirect refused"),
+        )
+        .await;
+    }
     let response = match upstream_result {
         Ok(response) => response,
         Err(error) if matches!(&error, UpstreamRequestError::Send(source) if source.is_connect()) =>
@@ -1305,8 +1329,14 @@ pub(super) fn build_response_headers(
         }
     }
     let connection_headers = connection_header_names(response_headers);
+    // Redirect statuses are refused before relay. As defense in depth, no 3xx
+    // carries a Location through the tunnel, where a caller could follow it.
+    let drop_location = status.is_redirection();
     for (name, value) in response_headers {
-        if should_forward_response_header(name) && !connection_headers.contains(name) {
+        if should_forward_response_header(name)
+            && !connection_headers.contains(name)
+            && !(drop_location && name == LOCATION)
+        {
             header_frame.append(name, value.clone());
         }
     }
@@ -1418,6 +1448,65 @@ pub(super) fn model_generation_unavailable_headers(app: &TunnelServerApp) -> Hea
     headers
 }
 
+/// Statuses that HTTP clients follow. The upstream client already follows
+/// every same-origin redirect it can resolve, so one that still reaches Pylon
+/// was refused, had no usable `Location`, or had a body that could not be
+/// replayed. Relaying it would let the caller on the other side of the tunnel
+/// follow it instead.
+fn is_redirect_status(status: StatusCode) -> bool {
+    matches!(
+        status,
+        StatusCode::MOVED_PERMANENTLY
+            | StatusCode::FOUND
+            | StatusCode::SEE_OTHER
+            | StatusCode::TEMPORARY_REDIRECT
+            | StatusCode::PERMANENT_REDIRECT
+    )
+}
+
+/// Why the upstream client refused a redirect, or `None` for any other send
+/// failure. Policy refusals are redirect errors; their message is kept without
+/// the URL that the outer error adds. A `Location` that resolves as a URI
+/// reference but not as a URL fails as a builder error carrying the URL parse
+/// error. The request URL was parsed before sending, so that error can only
+/// come from a redirect.
+fn refused_redirect_cause(error: &ReqwestError) -> Option<String> {
+    let source = std::error::Error::source(error);
+    if error.is_redirect() {
+        return Some(
+            source.map_or_else(|| "redirect policy error".to_string(), ToString::to_string),
+        );
+    }
+    let parse_error = source?.downcast_ref::<url::ParseError>()?;
+    error
+        .is_builder()
+        .then(|| format!("invalid redirect location: {parse_error}"))
+}
+
+pub(super) fn upstream_redirect_refused_headers() -> HeaderMap {
+    let mut headers = problem_response_headers(RETRY_REASON_UPSTREAM_REDIRECT_REFUSED);
+    insert_retry_metadata(&mut headers, false, RETRY_REASON_UPSTREAM_REDIRECT_REFUSED);
+    headers
+}
+
+fn record_upstream_redirect_refused(app: &TunnelServerApp, cause: &str) -> StatusCode {
+    tracing::warn!(
+        inference_server_id = %app.inference_server_id,
+        cause,
+        "refused an upstream redirect"
+    );
+    // Another instance of the same model server would answer the same way.
+    let status = StatusCode::BAD_GATEWAY;
+    record_failure_metric(
+        app.metrics.as_deref(),
+        &app.inference_server_id,
+        status,
+        false,
+        RETRY_REASON_UPSTREAM_REDIRECT_REFUSED,
+    );
+    status
+}
+
 pub(super) fn record_local_connect_failure(
     app: &TunnelServerApp,
     error: &UpstreamRequestError,
@@ -1481,12 +1570,19 @@ pub(super) fn problem_details_body(status: StatusCode, detail: impl Into<String>
 
 pub(super) fn join_base_path(base: &str, path_and_query: &str) -> Result<url::Url> {
     let base = url::Url::parse(base).context("invalid upstream_http_base_url")?;
-    if path_and_query.starts_with('/') {
+    let joined = if path_and_query.starts_with('/') {
         base.join(path_and_query)
     } else {
         base.join(&format!("/{path_and_query}"))
     }
-    .context("join upstream path failed")
+    .context("join upstream path failed")?;
+    // A scheme-relative path such as `//host/x` (or `/\host/x`) is a URL
+    // reference to another authority. Tunnel paths must stay on the upstream.
+    ensure!(
+        joined.origin() == base.origin(),
+        "upstream path must not change the upstream origin"
+    );
+    Ok(joined)
 }
 
 pub(super) fn should_forward_header(name: &HeaderName) -> bool {
@@ -1536,6 +1632,139 @@ mod tests {
             )),
             ResponseRelayError::Upstream(_)
         ));
+    }
+
+    #[test]
+    fn join_base_path_keeps_upstream_origin() {
+        let base = "http://127.0.0.1:8000";
+        for (path, expected) in [
+            (
+                "/v1/chat/completions",
+                "http://127.0.0.1:8000/v1/chat/completions",
+            ),
+            ("v1/models?x=1", "http://127.0.0.1:8000/v1/models?x=1"),
+            ("/v1/../health", "http://127.0.0.1:8000/health"),
+            ("/a//b", "http://127.0.0.1:8000/a//b"),
+        ] {
+            assert_eq!(join_base_path(base, path).unwrap().as_str(), expected);
+        }
+    }
+
+    #[test]
+    fn join_base_path_rejects_paths_that_change_the_upstream_origin() {
+        let base = "http://127.0.0.1:8000";
+        for path in [
+            "//192.0.2.10/v1/models",
+            "//127.0.0.1:9000/v1/chat/completions",
+            "/\\example.com/v1/models",
+            "//user@example.com/",
+        ] {
+            let error = join_base_path(base, path).unwrap_err();
+            assert!(
+                error.to_string().contains("upstream origin"),
+                "path {path:?} produced unexpected error: {error:#}"
+            );
+        }
+    }
+
+    #[test]
+    fn join_base_path_keeps_encoded_and_backslash_inputs_on_the_upstream() {
+        let base = "http://127.0.0.1:8000";
+        for (path, expected) in [
+            (
+                "/%2F%2F192.0.2.10/v1/models",
+                "http://127.0.0.1:8000/%2F%2F192.0.2.10/v1/models",
+            ),
+            (
+                "%2F%2F192.0.2.10/v1/models",
+                "http://127.0.0.1:8000/%2F%2F192.0.2.10/v1/models",
+            ),
+            (
+                "/%5C%5C192.0.2.10/v1/models",
+                "http://127.0.0.1:8000/%5C%5C192.0.2.10/v1/models",
+            ),
+            (
+                "/v1/models?next=//192.0.2.10/x",
+                "http://127.0.0.1:8000/v1/models?next=//192.0.2.10/x",
+            ),
+        ] {
+            let joined = join_base_path(base, path).unwrap();
+            assert_eq!(joined.as_str(), expected, "path {path:?}");
+        }
+        // Backslashes count as slashes in http(s) URLs. Every variant must
+        // either fail or stay on the upstream origin.
+        for path in [
+            "/\\192.0.2.10/v1/models",
+            "\\\\192.0.2.10/v1/models",
+            "\\/192.0.2.10/v1/models",
+            "/\\\\192.0.2.10/v1/models",
+            "\t//192.0.2.10/v1/models",
+            "//%31%39%32.0.2.10/v1/models",
+        ] {
+            if let Ok(joined) = join_base_path(base, path) {
+                assert_eq!(joined.host_str(), Some("127.0.0.1"), "path {path:?}");
+                assert_eq!(joined.port(), Some(8000), "path {path:?}");
+            }
+        }
+        assert!(join_base_path(base, "/\\192.0.2.10/v1/models").is_err());
+    }
+
+    #[tokio::test]
+    async fn upstream_client_does_not_follow_cross_origin_redirects() {
+        let other = TestHttpServer::spawn(
+            Router::new().route("/target", axum::routing::get(|| async { "other origin" })),
+        )
+        .await;
+        let target = format!("{}/target", other.as_str());
+        let upstream = TestHttpServer::spawn(
+            Router::new()
+                .route(
+                    "/cross",
+                    axum::routing::get(move || {
+                        let target = target.clone();
+                        async move { axum::response::Redirect::temporary(&target) }
+                    }),
+                )
+                .route(
+                    "/same",
+                    axum::routing::get(|| async { axum::response::Redirect::temporary("/final") }),
+                )
+                .route("/final", axum::routing::get(|| async { "same origin" })),
+        )
+        .await;
+        let app = TunnelServerApp::new(
+            "redirect-test".to_string(),
+            upstream.as_str().to_string(),
+            TunnelForwardingConfig::default(),
+        );
+        let headers = HeaderMap::new();
+        let send = |path: &'static str| {
+            send_upstream_request(
+                &app,
+                None,
+                UpstreamRequestParts {
+                    method: Method::GET,
+                    path_and_query: path,
+                    headers: &headers,
+                    body: Vec::new(),
+                    health_request: true,
+                    priority: None,
+                },
+            )
+        };
+
+        let cross = send("/cross").await;
+        assert!(
+            cross.is_err(),
+            "a cross-origin redirect must fail the request, not be returned"
+        );
+
+        let same = send("/same").await.expect("same-origin redirect response");
+        assert_eq!(same.status(), StatusCode::OK);
+        assert_eq!(same.text().await.unwrap(), "same origin");
+
+        upstream.shutdown().await;
+        other.shutdown().await;
     }
 
     fn force_chat_usage(body: &[u8]) -> Result<(Vec<u8>, bool), &'static str> {
