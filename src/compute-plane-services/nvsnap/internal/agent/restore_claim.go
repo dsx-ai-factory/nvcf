@@ -909,6 +909,10 @@ func (c *criuAutoRestorer) considerRestoringClaim(ctx context.Context, pod *core
 			return
 		}
 		if committed {
+			if err := c.recoverGroupVerification(ctx, cur, token); err != nil {
+				log.WithError(err).Info("CRIU group restore: cannot name the committed ranks for verification; keeping the claim to retry")
+				return
+			}
 			log.Info("CRIU group restore: releasing the claim of a pod its committed attempt restored")
 			if err := c.releaseClaim(ctx, cur, func(_, t string) bool { return t == token }); err != nil {
 				log.WithError(err).Info("CRIU group restore: cannot release the claim yet; asking again on a later event")
@@ -925,4 +929,37 @@ func (c *criuAutoRestorer) considerRestoringClaim(ctx context.Context, pod *core
 	if deleted {
 		c.a.unregisterRestoredPods(ctx, []*corev1.Pod{cur})
 	}
+}
+
+// recoverGroupVerification runs only after the sweep finds the commit,
+// on either home. A lost commit reply can have left the verifying record
+// without the ranks it needs. Only the first rank verifies, using the
+// ordered list written to its own watch before publication. Never name
+// pods for another capture or overwrite a later restore's list.
+func (c *criuAutoRestorer) recoverGroupVerification(ctx context.Context, p *corev1.Pod, token string) error {
+	key := p.Annotations[webhook.CRIUGroupAnnotation]
+	w, ok, err := c.restoredWatchOf(ctx, p.UID)
+	if err != nil || !ok || w.record != key || w.attempt != token || w.namespace != p.Namespace ||
+		w.checkpoint == "" || w.checkpoint != p.Annotations[webhook.CRIURestoreAnnotation] {
+		return err
+	}
+	if uids := restoredPodUIDs(w.instance); len(uids) == 0 || uids[0] != p.UID {
+		return nil
+	}
+	if why, err := c.groupRecordRefusal(ctx, p, key); err != nil || why != "" {
+		return err
+	}
+	err = c.updateGroupRecord(ctx, key, func(d map[string]string) bool {
+		if verifyNamespace(d) != p.Namespace || d[groupRestoredPodsKey] != "" {
+			return false
+		}
+		if v := d[groupAttemptKey(p)]; v != "" && attemptToken(v) != token {
+			return false
+		}
+		return recordRestoredPods(d, w.checkpoint, w.instance)
+	})
+	if apierrors.IsNotFound(err) {
+		return nil
+	}
+	return err
 }

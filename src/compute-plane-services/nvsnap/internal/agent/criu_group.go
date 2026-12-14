@@ -2922,13 +2922,14 @@ func (c *criuAutoRestorer) restoreGroup(ctx context.Context, leader *corev1.Pod,
 		_ = pub.commit(func() error {
 			return c.commitGroupRestore(wctx, key, leader, token)
 		}, func() {
-			// Committed: the ranks' restoring claims, kept through their
-			// marks, are released. One that cannot be is released by the
-			// sweep, which finds the commit (considerRestoringClaim).
-			c.releaseClaims(wctx, ranks, token, log)
-		}, func() {
-			// Bookkeeping: nothing here can undo the restore.
-			c.recordGroupRestore(wctx, key, leader, token, id, pods, ranks[0].UID, took, now, log)
+			// The restore stands. Until the record names its pods, the
+			// first rank's claim lets the sweep recover verification
+			// after an API failure or an agent restart.
+			release := ranks
+			if err := c.recordGroupRestore(wctx, key, leader, token, id, pods, ranks[0].UID, took, now, log); err != nil {
+				release = ranks[1:]
+			}
+			c.releaseClaims(wctx, release, token, log)
 		})
 		return
 	}
@@ -3016,12 +3017,13 @@ func (c *criuAutoRestorer) attemptHome(key, token string) string {
 // pods), gets its history, and its counters cleared. The commit proved
 // the attempt's ownership; a group record the leader may not act under
 // (groupRecordRefusal: another configuration's), gone, taken over since,
-// or not written is logged, and the restore stands.
-func (c *criuAutoRestorer) recordGroupRestore(ctx context.Context, key string, leader *corev1.Pod, token, id, pods string, first types.UID, took time.Duration, now time.Time, log *logrus.Entry) {
+// or not written is logged, and the restore stands. An API error leaves
+// verification to the claim sweep (recoverGroupVerification).
+func (c *criuAutoRestorer) recordGroupRestore(ctx context.Context, key string, leader *corev1.Pod, token, id, pods string, first types.UID, took time.Duration, now time.Time, log *logrus.Entry) error {
 	group := criuGroupConfigMapName(key)
 	if why, err := c.groupRecordRefusal(ctx, leader, key); err != nil || why != "" {
 		log.WithError(err).WithField("reason", why).Warn("CRIU group restore: restored, but the leader may not act under the capture's record; not naming the pods there")
-		return
+		return err
 	}
 	taken := false
 	err := c.updateGroupRecord(ctx, key, func(d map[string]string) bool {
@@ -3034,9 +3036,11 @@ func (c *criuAutoRestorer) recordGroupRestore(ctx context.Context, key string, l
 	switch {
 	case err != nil && !apierrors.IsNotFound(err):
 		log.WithError(err).Warn("CRIU group restore: restored, but the capture's record does not name the restored pods")
+		return err
 	case taken:
 		log.Warn("CRIU group restore: restored, but another restore of the instance holds the capture's record now; not naming the pods there")
 	}
+	return nil
 }
 
 // placeholderWithoutAgent is why a placeholder of leader's instance (group

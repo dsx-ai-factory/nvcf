@@ -268,7 +268,7 @@ func TestRestorePublish_TheSweepRecoversMissingVerification(t *testing.T) {
 		if want == "" || commit == 0 || naming == 0 {
 			t.Fatalf("missing reference publication: %v, %v, %s", base.writes, base.after, base.logs)
 		}
-		for _, scenario := range []string{"lost commit reply", "naming failed", "recovery failed", "new capture", "new restore", "taken over", "other namespace"} {
+		for _, scenario := range []string{"lost commit reply", "naming failed", "recovery failed", "new capture", "new restore", "taken over", "other namespace", "other attempt's watch", "other checkpoint's watch"} {
 			t.Run(fmt.Sprintf("separate home=%v/%s", homed, scenario), func(t *testing.T) {
 				fault := gf
 				fault.failReads = func(a k8stesting.Action) bool {
@@ -297,6 +297,21 @@ func TestRestorePublish_TheSweepRecoversMissingVerification(t *testing.T) {
 					expected = ""
 				case "taken over":
 					setRecord(t, kc, map[string]string{groupAttemptKey(r.f.leader): "fn/takeover@2026-12-14T12:00:00Z#1"})
+					expected = ""
+				case "other attempt's watch", "other checkpoint's watch":
+					cms := kc.CoreV1().ConfigMaps("nvsnap-system")
+					watch, err := cms.Get(t.Context(), restoredWatchName(r.f.leader.UID), metav1.GetOptions{})
+					if err != nil {
+						t.Fatal(err)
+					}
+					if scenario == "other attempt's watch" {
+						watch.Data["attempt"] = "different"
+					} else {
+						watch.Data["checkpoint"] = "different"
+					}
+					if _, err := cms.Update(t.Context(), watch, metav1.UpdateOptions{}); err != nil {
+						t.Fatal(err)
+					}
 					expected = ""
 				case "recovery failed":
 					fail := true

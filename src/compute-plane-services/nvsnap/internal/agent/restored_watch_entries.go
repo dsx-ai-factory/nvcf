@@ -80,8 +80,11 @@ type restoredWatch struct {
 	// instance is every pod of its restore, "UID/container" in slot
 	// order, comma-separated; the first one's agent decides for all.
 	instance string
-	at       time.Time
-	created  time.Time // the entry's creationTimestamp
+	// A group restore's first rank may need to recover verification
+	// after the commit. Bind its watch to the exact capture and attempt.
+	checkpoint, attempt string
+	at                  time.Time
+	created             time.Time // the entry's creationTimestamp
 }
 
 // restoredWatchName is the entry name of pod uid.
@@ -113,6 +116,10 @@ func (c *criuAutoRestorer) recordRestoredWatches(ctx context.Context, key string
 		data := map[string]string{
 			"uid": string(p.UID), "record": key, "container": p.Annotations[webhook.CRIURestoreContainerAnnotation],
 			"namespace": p.Namespace, "pod": p.Name, "node": p.Spec.NodeName, "instance": instance, "at": at,
+		}
+		if phase, token := podClaim(p); phase == claimRestoring {
+			data["attempt"] = token
+			data["checkpoint"] = p.Annotations[webhook.CRIURestoreAnnotation]
 		}
 		name := restoredWatchName(p.UID)
 		taken := false
@@ -175,7 +182,7 @@ func (c *criuAutoRestorer) restoredWatchOf(ctx context.Context, uid types.UID) (
 func watchFrom(cm *corev1.ConfigMap) restoredWatch {
 	d := cm.Data
 	w := restoredWatch{uid: types.UID(d["uid"]), record: d["record"], container: d["container"], namespace: d["namespace"],
-		pod: d["pod"], node: d["node"], instance: d["instance"]}
+		pod: d["pod"], node: d["node"], instance: d["instance"], checkpoint: d["checkpoint"], attempt: d["attempt"]}
 	w.at, _ = time.Parse(time.RFC3339, d["at"])
 	w.created = cm.CreationTimestamp.Time
 	return w
