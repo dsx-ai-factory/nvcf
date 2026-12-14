@@ -1321,16 +1321,19 @@ func (n *nsCapture) considerPlaceholder(ctx context.Context, pod *corev1.Pod) {
 	log := n.a.log.WithFields(logrus.Fields{"pod": pod.Namespace + "/" + pod.Name, "record": key})
 	ours := sess != nil && nscapture.OfSession(pod, key, nscapture.SessionID(sess))
 	uncompleted := ours && sess.State == nscapture.SessionRestored && sess.CompletedAt.IsZero()
+	// A route can land before the restored mark. Remove this UID's
+	// routes before every delete of an owned cold placeholder, even
+	// when a previous attempt failed to delete the pod.
+	unregisterCold := func() {
+		if err := n.a.deleteRegistrationsOf(ctx, []*corev1.Pod{pod}); err != nil {
+			log.WithError(err).Warn("namespace restore: cannot remove a cold placeholder's registrations, will retry with its deletion")
+		}
+	}
 	if pod.Annotations[webhook.CRIURestoredAnnotation] != "" {
 		if ours && sess.State == nscapture.SessionCold {
 			n.resolveColdVerify(ctx, key, pod.Namespace, log)
 			n.membersDeleted(ctx, pod.Namespace, nscapture.Deletion{Record: key, Session: nscapture.SessionID(sess)}, logrus.NewEntry(n.a.log))
-			// Its registrations first: a delete that fails leaves the
-			// pod, and they must not keep routing traffic to it. Tried
-			// again with the delete, on every sweep that reads it cold.
-			if err := n.a.deleteRegistrationsOf(ctx, []*corev1.Pod{pod}); err != nil {
-				log.WithError(err).Warn("namespace restore: cannot remove the registrations of a restored pod whose session ended cold; trying again with its delete")
-			}
+			unregisterCold()
 			if err := n.a.deletePodRetrying(context.WithoutCancel(ctx), pod.Namespace, pod.Name, pod.UID); err == nil {
 				log.Info("namespace restore: the session of this restored pod ended cold before it was completed; deleting it, its replacement starts cold")
 			}
@@ -1348,6 +1351,9 @@ func (n *nsCapture) considerPlaceholder(ctx context.Context, pod *corev1.Pod) {
 			// one opened since (Deletion.Session).
 			n.membersDeleted(ctx, pod.Namespace, nscapture.Deletion{Record: key, Session: pod.Annotations[nscapture.SessionIDAnnotation],
 				Why: "a placeholder of record " + key + " was found with no restore session for it"}, logrus.NewEntry(n.a.log))
+			if ours {
+				unregisterCold()
+			}
 			if err := n.a.deletePodRetrying(context.WithoutCancel(ctx), pod.Namespace, pod.Name, pod.UID); err == nil {
 				log.Info("namespace restore: the session is cold, or not this placeholder's; deleting the placeholder, whose replacement starts cold")
 			}
