@@ -3691,6 +3691,18 @@ static int mc_live(int i)
     return 0;
 }
 
+/* A multicast import can lose its last use by release, unmap or
+ * unbind. Keep its unresolved exporter's fd for maps and binds still in
+ * the driver, including a map started before imp_to_mc (mu held). */
+static void mc_drop_unused(int m)
+{
+    if (m < 0 || !mcs[m].uc.kept || mc_live(m)) return;
+    for (int k = 0; k < n_pends; k++)
+        if (pends[k].mc == m || (pends[k].imp >= 0 && pends[k].app_h == mcs[m].app_h &&
+                                 pends[k].h == mcs[m].cur_h)) return;
+    ucopy_drop(&mcs[m].uc);
+}
+
 /* Where memh is mapped here, 0 if nowhere (mu held). */
 static CUdeviceptr lmap_va(CUmemGenericAllocationHandle h)
 {
@@ -6997,6 +7009,7 @@ static CUresult w_map(CUdeviceptr va, size_t size, size_t off, CUmemGenericAlloc
          * (w_release kept it for the map), and nothing else uses it now. */
         imps_forget();
     }
+    if (r != CUDA_SUCCESS) mc_drop_unused(m);
     vop_end(va, size);
     pthread_mutex_unlock(&mu);
     for (int j = 0; j < nd; j++) keep_drop(drop[j].slot, drop[j].gen);
@@ -7033,7 +7046,11 @@ static CUresult mem_unmap(CUdeviceptr va, size_t size)
     for (int i = n_maps - 1; i >= 0; i--)
         if (maps[i].va >= va && maps[i].va < va + size) DEL(maps, i);
     for (int i = n_mcmaps - 1; i >= 0; i--)
-        if (mcmaps[i].va >= va && mcmaps[i].va < va + size) DEL(mcmaps, i);
+        if (mcmaps[i].va >= va && mcmaps[i].va < va + size) {
+            int m = mcmaps[i].imp;
+            DEL(mcmaps, i);
+            mc_drop_unused(m);
+        }
     for (int i = n_lmaps - 1; i >= 0; i--)
         if (lmaps[i].va >= va && lmaps[i].va < va + size) {
             if (lmaps[i].ours && rel) rel(lmaps[i].h);
@@ -7098,7 +7115,10 @@ static CUresult mem_release(CUmemGenericAllocationHandle h)
         return r;
     }
     if (i >= 0 && !paired) imps[i].app_released = 1;
-    if (m >= 0) mcs[m].app_released = 1;
+    if (m >= 0) {
+        mcs[m].app_released = 1;
+        mc_drop_unused(m);
+    }
     if (sw >= 0) DEL(swaps, sw);
     if (paired) t->open = 0;
     for (int j = 0; !paired && i < 0 && m < 0 && j < n_mcbinds; j++)
@@ -8509,7 +8529,8 @@ static CUresult mc_bind(CUmemGenericAllocationHandle mch, size_t mcoff, CUmemGen
     mch = m >= 0 ? mcs[m].cur_h : real_h(mch);  /* as in w_mc_add */
     if (memh) memh = own_h(memh);
     unsigned long long id = next_pend++;
-    if (memh) (void)TRY_PUSH(pends, ((struct pend){ id, 0, memh, -1, m, 0, 1, 0 }));  /* see replace_alloc; lost: see pend_take */
+    /* An address bind also keeps the multicast object live. */
+    if (memh || m >= 0) (void)TRY_PUSH(pends, ((struct pend){ id, 0, memh, -1, m, 0, 1, 0 }));
     bindop_begin(m);
     pthread_mutex_unlock(&mu);
     CUresult r = memh ? REAL(r_mc_bind_mem, "cuMulticastBindMem")(mch, mcoff, memh, memoff, size, flags)
@@ -8524,11 +8545,12 @@ static CUresult mc_bind(CUmemGenericAllocationHandle mch, size_t mcoff, CUmemGen
     slock(&mu);
     int released = 0;  /* the app released memh while the bind was in the driver (w_release) */
     unsigned long long bagen;
-    if (memh) pend_take(id, &released, &bagen);
+    if (memh || m >= 0) pend_take(id, &released, &bagen);
     if (r == CUDA_SUCCESS && m >= 0)
         PUSH(mcbinds, ((struct mcbind){ .mc = m, .dev = dev, .mcoff = mcoff, .size = size, .flags = flags,
                                         .memh = memh, .memoff = memoff, .addr = addr,
                                         .memh_released = released }));
+    if (r != CUDA_SUCCESS) mc_drop_unused(m);
     bindop_end(m);
     pthread_mutex_unlock(&mu);
     gate_exit(&mgate);
@@ -8572,6 +8594,7 @@ static CUresult w_mc_unbind(CUmemGenericAllocationHandle mch, CUdevice dev, size
         if (mcbinds[i].mc == k && mcbinds[i].dev == dev && mcbinds[i].mcoff >= mcoff &&
             mcbinds[i].mcoff < mcoff + size)
             DEL(mcbinds, i);
+    mc_drop_unused(m);
     bindop_end(m);
     pthread_mutex_unlock(&mu);
     gate_exit(&mgate);
