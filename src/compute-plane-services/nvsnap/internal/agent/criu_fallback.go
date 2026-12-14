@@ -1030,6 +1030,20 @@ func (c *criuAutoRestorer) claimCachedirRank(ctx context.Context, key string, or
 //     capture is not the rank's;
 //   - cachedirUnknown (with err): not known. Asked again, it settles: a
 //     record that already says what this end writes is cachedirLanded.
+// cachedirClaimHeld is nil while the rank is still capturing under this
+// writer's claim (token): a claim gone stale may have been taken over,
+// and the other writer's capture finished, while this writer waited.
+func (c *criuAutoRestorer) cachedirClaimHeld(ctx context.Context, key string, ordinal int, token string) error {
+	rec, err := c.a.kubeClient.CoreV1().ConfigMaps(c.a.criuFailedNamespace()).Get(ctx, cachedirRecordName(key), metav1.GetOptions{})
+	if err != nil {
+		return fmt.Errorf("%w: read the rank record: %v", errCachedirRetry, err)
+	}
+	if n := strconv.Itoa(ordinal); token == "" || rec.Data["rank."+n] != cachedirCapturing || rec.Data["claim."+n] != token {
+		return errors.New("the rank is no longer this writer's claim; nothing is written")
+	}
+	return nil
+}
+
 func (c *criuAutoRestorer) endCachedirRank(ctx context.Context, key string, ordinal int, token string, bytes int64, gen string, ok bool) (cachedirWrite, error) {
 	n := strconv.Itoa(ordinal)
 	return c.a.writeCachedirRecord(ctx, key, func(d map[string]string, wrote bool) cachedirJudgement {
@@ -1223,6 +1237,9 @@ func (c *criuAutoRestorer) captureFallbackRank(ctx context.Context, pod *corev1.
 	// Written, not marked: the generation is recorded first, and only a
 	// generation the record names is ever marked ready (S3).
 	man, err := c.a.writeCachedirCapture(src, at, id, func() error {
+		if err := c.cachedirClaimHeld(ctx, key, ordinal, token); err != nil {
+			return err
+		}
 		if denied, derr := c.a.cachedirDenials(ctx, pod); derr != nil {
 			return derr
 		} else if len(denied) > 0 {
@@ -1376,6 +1393,14 @@ func (a *Agent) writeCachedirCapture(src, at, id string, safe func() error) (cac
 // writeCachedirCaptureLocked is writeCachedirCapture under the capture's
 // directory lock, which the caller holds.
 func (a *Agent) writeCachedirCaptureLocked(src, at, id string, safe func() error) (cachedirManifest, error) {
+	// Judged under the lock before anything is withdrawn: a writer whose
+	// claim was taken over while it waited (another writer's capture may
+	// be in the directory by now) removes nothing.
+	if safe != nil {
+		if err := safe(); err != nil {
+			return cachedirManifest{}, err
+		}
+	}
 	// The capture it replaces goes, its ready marker first: a marker that
 	// stays keeps the capture it names, and nothing is captured.
 	if err := a.withdrawCachedirReady(id); err != nil {
