@@ -37,7 +37,7 @@ func TestAgentCopierLeavesOutCredentialFilesOfACachedir(t *testing.T) {
 // A login writes through model/token. The symlink itself can be
 // excluded, yet the credential would still be copied as a cached file.
 func TestCachedirCredentialAlias(t *testing.T) {
-	for _, link := range []string{"relative", "absolute", "hard"} {
+	for _, link := range []string{"relative", "absolute", "hard", "directory"} {
 		t.Run(link, func(t *testing.T) {
 			src := cacheTree(t)
 			dir := filepath.Join(src, "model")
@@ -45,6 +45,11 @@ func TestCachedirCredentialAlias(t *testing.T) {
 				t.Fatal(err)
 			}
 			rel := "cache/torchinductor/hf_login"
+			if link == "directory" {
+				// HF_HOME=model/login. The final component is regular,
+				// but following the parent writes it into the compile cache.
+				rel = "cache/torchinductor/token"
+			}
 			file := filepath.Join(src, rel)
 			token := filepath.Join(dir, "token")
 			plant(t, file, hostileToken)
@@ -54,6 +59,8 @@ func TestCachedirCredentialAlias(t *testing.T) {
 				err = os.Symlink("../"+rel, token)
 			case "absolute":
 				err = os.Symlink("/opt/nvsnap/"+rel, token)
+			case "directory":
+				err = os.Symlink("../cache/torchinductor", filepath.Join(dir, "login"))
 			case "hard":
 				err = os.Link(file, token)
 			}
