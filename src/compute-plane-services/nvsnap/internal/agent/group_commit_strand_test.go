@@ -7,9 +7,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/sirupsen/logrus"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -191,5 +193,38 @@ func TestCommitEntries_KeptForTheSweep(t *testing.T) {
 	}
 	if _, err := f.kc.CoreV1().ConfigMaps(f.c.a.criuFailedNamespace()).Get(context.Background(), "nvsnap-criu-attempt-expired", metav1.GetOptions{}); err == nil {
 		t.Error("an attempt record whose commit expired was kept")
+	}
+}
+
+// The commit prunes expired commit entries from its record and keeps
+// recent ones: the entries of a busy group stay bounded.
+func TestCommitEntries_TheCommitPrunesExpiredEntries(t *testing.T) {
+	f := newPublishFixture(t, nil, nil)
+	now := time.Now()
+	setRecord(t, f.kc, map[string]string{
+		committedKey("old"):    now.Add(-2 * committedKeep).UTC().Format(time.RFC3339),
+		committedKey("recent"): now.Add(-time.Minute).UTC().Format(time.RFC3339),
+	})
+	saved := restoreInstance
+	t.Cleanup(func() { restoreInstance = saved })
+	restoreInstance = func(*Agent, context.Context, GroupRestoreRequest, *logrus.Entry) (*GroupRestoreResult, error) {
+		return &GroupRestoreResult{}, nil
+	}
+	f.run(t)
+	d := recordData(f.kc, criuGroupConfigMapName("k1"))
+	if _, ok := d[committedKey("old")]; ok {
+		t.Errorf("the commit kept an expired entry: %v", d)
+	}
+	if _, ok := d[committedKey("recent")]; !ok {
+		t.Errorf("the commit pruned a recent entry: %v", d)
+	}
+	n := 0
+	for k := range d {
+		if strings.HasPrefix(k, committedPrefix) {
+			n++
+		}
+	}
+	if n != 2 {
+		t.Errorf("commit entries after the commit: %d, want the recent one and this attempt's: %v", n, d)
 	}
 }
