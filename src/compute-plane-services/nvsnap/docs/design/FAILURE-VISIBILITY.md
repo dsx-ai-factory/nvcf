@@ -188,11 +188,15 @@ compared where they live:
   filesystem, model volumes (when on), node model cache, kubelet pods
   directory, bundle root and rails tools (`Config.CheckToolLogDir`).
   Nesting is judged as the kernel resolves the paths, not as written: each
-  path's symlinks are resolved (absolute or relative, at any level), and
-  each is placed on its filesystem through `/proc/self/mountinfo` (device
-  and path within it), so a bind mount of one under the other is refused
-  too. The check runs again once the private directories exist
-  (`Config.SecurePrivateDirs`). The chart refuses the same render first
+  path's symlinks are resolved (absolute or relative, at any level, and a
+  `..` after one taken from its target), and each is placed on its
+  filesystem through `/proc/self/mountinfo` (device and path within it),
+  so a bind mount of one under the other is refused too. A mount table
+  that cannot be read refuses the start. Each private directory is
+  resolved once at startup (`Config.ResolvePrivateDirs`), and that one
+  path is what the checks, `SecureDir`, the tool log's bounds and sweep,
+  and the rails jobs use. The check runs again once the private
+  directories exist (`Config.SecurePrivateDirs`). The chart refuses the same render first
   (`nvsnap.agent.servedContainerPaths`), by the paths as written.
 - On the host, the chart refuses a tool log or rails jobs path that nests
   with any served host directory (`nvsnap.agent.servedHostPaths`) or with

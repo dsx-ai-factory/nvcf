@@ -6,12 +6,15 @@ package agent
 import (
 	"bufio"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
+
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/toollog"
 )
 
 // Whether two directories nest is decided on what the kernel resolves,
@@ -25,33 +28,22 @@ import (
 // mountInfoPath is the mount table read; tests replace it.
 var mountInfoPath = "/proc/self/mountinfo"
 
-// resolvePath is p with every symlink of its longest existing prefix
-// resolved, and the rest (not made yet) as written.
-func resolvePath(p string) string {
-	p = filepath.Clean(p)
-	rest := ""
-	for cur := p; ; {
-		if r, err := filepath.EvalSymlinks(cur); err == nil {
-			return filepath.Join(r, rest)
-		}
-		parent := filepath.Dir(cur)
-		if parent == cur {
-			return p
-		}
-		rest = filepath.Join(filepath.Base(cur), rest)
-		cur = parent
-	}
-}
+// resolvePath is p as the kernel resolves it (toollog.ResolvePath): every
+// symlink of its longest existing prefix resolved, a ".." after a symlink
+// taken from its target, and the rest (not made yet) as written.
+func resolvePath(p string) string { return toollog.ResolvePath(p) }
 
 // kernelMount is a mount table line's device, root within it, and mount
 // point.
 type kernelMount struct{ dev, root, point string }
 
-// readMounts reads the mount table (nil when it cannot).
-func readMounts() []kernelMount {
+// readMounts reads the mount table. An error (it cannot be opened, or a
+// line cannot be read whole) fails the check that needs it: without the
+// table a bind-mount alias cannot be seen.
+func readMounts() ([]kernelMount, error) {
 	f, err := os.Open(mountInfoPath)
 	if err != nil {
-		return nil
+		return nil, fmt.Errorf("read the mount table: %w", err)
 	}
 	defer func() { _ = f.Close() }()
 	var out []kernelMount
@@ -65,7 +57,13 @@ func readMounts() []kernelMount {
 		}
 		out = append(out, kernelMount{dev: fl[2], root: unescapeMount(fl[3]), point: unescapeMount(fl[4])})
 	}
-	return out
+	if err := sc.Err(); err != nil {
+		return nil, fmt.Errorf("read the mount table: %w", err)
+	}
+	if len(out) == 0 {
+		return nil, errors.New("read the mount table: no mount in it")
+	}
+	return out, nil
 }
 
 // unescapeMount undoes the mount table's octal escapes (\040 a space).

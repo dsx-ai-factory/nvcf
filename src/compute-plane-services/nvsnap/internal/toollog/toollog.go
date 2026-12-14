@@ -43,12 +43,14 @@ var cur atomic.Pointer[config]
 // Configure puts the logs under root, a directory of their own that
 // nothing serves or copies off the node (the agent's --tool-log-dir),
 // and names them for node. Until it is called, or with an empty root,
-// Write keeps nothing. It returns a func that restores the configuration
-// before it, for tests.
+// Write keeps nothing. root is kept as ResolveDir resolves it, so the
+// writes, the bounds and the sweep all open the directory the checks
+// judged. It returns a func that restores the configuration before it,
+// for tests.
 func Configure(root, node string) (restore func()) {
 	var next *config
 	if root != "" {
-		next = &config{dir: root, node: node}
+		next = &config{dir: ResolveDir(root), node: node}
 	}
 	prev := cur.Swap(next)
 	return func() { cur.Store(prev) }

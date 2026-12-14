@@ -326,12 +326,13 @@ func TestRailsServe_ExportsNoToolLog(t *testing.T) {
 // The tool log is the only writer into its directory. Outside
 // internal/toollog, no production code names it: nothing reads
 // toollog.Root, and the tool log directory setting (ToolLogDir,
-// toolLogDir) is read only where it is configured, checked or measured,
+// toolLogDir) is read only where it is configured, resolved, checked or measured,
 // never where a file could be made under it.
 func TestToolLogDir_OnlyToollogWrites(t *testing.T) {
 	allowed := map[string]bool{
 		"ConfigureToolLog": true, "toolLogDir": true, "CheckToolLogDir": true, "DataDirs": true, "privateDirs": true,
-		"registerPathFlags": true, // the --tool-log-dir flag
+		"registerPathFlags":  true, // the --tool-log-dir flag
+		"ResolvePrivateDirs": true, // resolves the setting; makes nothing
 	}
 	var files []string
 	for _, dir := range []string{".", "../../cmd/agent"} {

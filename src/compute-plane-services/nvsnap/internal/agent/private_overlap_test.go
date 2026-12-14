@@ -14,6 +14,8 @@ import (
 
 	"github.com/gorilla/mux"
 	"github.com/sirupsen/logrus"
+
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/toollog"
 )
 
 // mkdirs makes each directory.
@@ -269,5 +271,91 @@ func TestSecurePrivateDirs_JudgesAgainOnceMade(t *testing.T) {
 	linkTo(t, served, filepath.Join(base, "later"))
 	if err := c.SecurePrivateDirs(); err == nil {
 		t.Error("a tool log directory made under a served one through a symlink made since the first check: accepted")
+	}
+}
+
+// Without the mount table a bind-mount alias cannot be seen: a table that
+// cannot be opened, holds no mount, or has a line it cannot read whole
+// refuses the check instead of passing it.
+func TestCheckToolLogDir_RefusesWithoutTheMountTable(t *testing.T) {
+	dir := t.TempDir()
+	defer func(p string) { mountInfoPath = p }(mountInfoPath)
+	c := Config{CheckpointDir: filepath.Join(dir, "ck"), ToolLogDir: filepath.Join(dir, "tl")}
+	const root = "1 0 0:30 / / rw - overlay overlay rw\n"
+	for name, body := range map[string]*string{
+		"missing":        nil,
+		"empty":          new(string),
+		"a line of 2MiB": ptr(root + "2 1 259:1 /" + strings.Repeat("a", 2<<20) + " /x rw - ext4 /dev/x rw\n"),
+	} {
+		mountInfoPath = filepath.Join(dir, strings.ReplaceAll(name, " ", "-"))
+		if body != nil {
+			if err := os.WriteFile(mountInfoPath, []byte(*body), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := c.CheckToolLogDir(); err == nil || !strings.Contains(err.Error(), "mount table") {
+			t.Errorf("mount table %s: %v, want a refusal naming the mount table", name, err)
+		}
+	}
+	// A table it can read: the same directories are accepted.
+	mountInfoPath = filepath.Join(dir, "ok")
+	if err := os.WriteFile(mountInfoPath, []byte(root), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.CheckToolLogDir(); err != nil {
+		t.Errorf("a readable mount table: %v", err)
+	}
+}
+
+func ptr[T any](v T) *T { return &v }
+
+// A ".." after a symlink is the kernel's: with logs -> checkpoints/ck1,
+// <base>/logs/../private is checkpoints/private, under a served directory.
+// The check refuses it, and the one path every user is given
+// (ResolvePrivateDirs) is the one the kernel opens.
+func TestCheckToolLogDir_DotDotAfterASymlinkIsTheKernels(t *testing.T) {
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	served := filepath.Join(base, "checkpoints")
+	mkdirs(t, filepath.Join(served, "ck1"))
+	linkTo(t, filepath.Join("checkpoints", "ck1"), filepath.Join(base, "logs"))
+	raw := filepath.Join(base, "logs") + "/../private"
+	c := Config{CheckpointDir: served, ToolLogDir: raw}
+	if err := c.CheckToolLogDir(); err == nil {
+		t.Error("--tool-log-dir=<base>/logs/../private, the kernel's checkpoints/private: accepted")
+	}
+	c.Rails.Image, c.Rails.JobsDir, c.Rails.JobsHostDir = "img", filepath.Join(base, "logs")+"/../jobs", "/h/jobs"
+	c.ResolvePrivateDirs()
+	if want := filepath.Join(served, "private"); c.ToolLogDir != want {
+		t.Errorf("resolved tool log dir %s, want %s", c.ToolLogDir, want)
+	}
+	if want := filepath.Join(served, "jobs"); c.Rails.JobsDir != want {
+		t.Errorf("resolved rails jobs dir %s, want %s", c.Rails.JobsDir, want)
+	}
+	if err := c.CheckToolLogDir(); err == nil {
+		t.Error("resolved: accepted")
+	}
+	if err := c.SecurePrivateDirs(); err == nil {
+		t.Error("SecurePrivateDirs: accepted")
+	}
+	// Served elsewhere, the same path is accepted, and the tool log, its
+	// bounds and its sweep are in the directory the kernel opens, never
+	// in the lexical <base>/private.
+	c = Config{CheckpointDir: filepath.Join(base, "served"), ToolLogDir: raw}
+	c.ResolvePrivateDirs()
+	if err := c.CheckToolLogDir(); err != nil {
+		t.Fatalf("served elsewhere: %v", err)
+	}
+	if err := c.SecurePrivateDirs(); err != nil {
+		t.Fatalf("served elsewhere: SecurePrivateDirs: %v", err)
+	}
+	t.Cleanup(ConfigureToolLog(c))
+	if got, want := toollog.Root(), filepath.Join(served, "private"); got != want {
+		t.Errorf("tool log root %s, want %s", got, want)
+	}
+	if _, err := os.Stat(filepath.Join(base, "private")); err == nil {
+		t.Error("the lexical <base>/private was made")
 	}
 }

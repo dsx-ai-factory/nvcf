@@ -189,14 +189,62 @@ func removeIfEmpty(dir string) {
 	}
 }
 
+// ResolvePath is p as the kernel resolves it: every symlink of its
+// longest existing prefix resolved, and a ".." taken after the symlink
+// before it is resolved (logs/.. with logs -> checkpoints/ck1 is
+// checkpoints), never lexically first; the rest (not made yet, so no
+// symlink) joined as written.
+func ResolvePath(p string) string {
+	for end := len(p); end > 0; {
+		if r, err := filepath.EvalSymlinks(p[:end]); err == nil {
+			return filepath.Join(r, p[end:])
+		}
+		i := strings.LastIndexByte(strings.TrimRight(p[:end], "/"), '/')
+		switch {
+		case i < 0:
+			return filepath.Clean(p)
+		case i == 0:
+			end = 1 // "/"
+		default:
+			end = i
+		}
+	}
+	return filepath.Clean(p)
+}
+
+// ResolveDir is dir with every element but the last resolved as the kernel
+// does (ResolvePath), and the last as written, so that a last element that
+// is a symlink stays one (SecureDir refuses it). It is the one path a
+// private directory is known by: its checks, SecureDir, Configure, the
+// bounds and the sweep.
+func ResolveDir(dir string) string {
+	t := strings.TrimRight(dir, "/")
+	if t == "" {
+		return filepath.Clean(dir)
+	}
+	parent, last := ".", t
+	if i := strings.LastIndexByte(t, '/'); i >= 0 {
+		parent, last = t[:i], t[i+1:]
+		if parent == "" {
+			parent = "/"
+		}
+	}
+	if last == "." || last == ".." {
+		return ResolvePath(t) // never a symlink
+	}
+	return filepath.Join(ResolvePath(parent), last)
+}
+
 // SecureDir makes dir private, whatever made it: a directory (created
 // 0700 when missing, the last element never a symlink) owned by the
 // agent's user (root in the chart) and mode 0700, both set through a
 // descriptor of the directory itself. An error means dir cannot be made
 // private.
 func SecureDir(dir string) error {
-	// A trailing "/" would make the open follow a symlink.
-	dir = filepath.Clean(dir)
+	// Resolved before anything is made (ResolveDir): a ".." after a
+	// symlink is the kernel's, and without a trailing "/" the open below
+	// does not follow a last element that is a symlink.
+	dir = ResolveDir(dir)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}

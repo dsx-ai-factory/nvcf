@@ -403,8 +403,24 @@ func (c Config) privateDirs() map[string]string {
 	return dirs
 }
 
+// ResolvePrivateDirs puts each private directory (privateDirs) as
+// toollog.ResolveDir resolves it: every element but the last as the
+// kernel resolves it (a ".." after a symlink taken from its target). It
+// runs once at startup, before CheckToolLogDir, so the checks, SecureDir,
+// the tool log and the rails jobs all use that one path. A relative path
+// is left as written, for CheckToolLogDir to refuse.
+func (c *Config) ResolvePrivateDirs() {
+	if d := c.toolLogDir(); filepath.IsAbs(d) {
+		c.ToolLogDir = toollog.ResolveDir(d)
+	}
+	if d := c.Rails.JobsDir; d != "" && filepath.IsAbs(d) {
+		c.Rails.JobsDir = toollog.ResolveDir(d)
+	}
+}
+
 // CheckToolLogDir refuses a private directory (privateDirs) that is
-// relative or missing, that contains or lies under a served directory
+// relative or missing, or whose nesting cannot be judged (the mount table
+// unreadable), that contains or lies under a served directory
 // (servedDirs), or that nests with another private one: the files there
 // hold bytes the agent did not write, which stay on the node. Nesting is
 // judged as the kernel resolves the paths (dirsNest: symlinked ancestors,
@@ -412,27 +428,32 @@ func (c Config) privateDirs() map[string]string {
 // rails pod needs the jobs directory's host path too.
 func (c Config) CheckToolLogDir() error {
 	private := c.privateDirs()
-	mounts := readMounts()
 	flags := slices.Sorted(maps.Keys(private))
 	if c.Rails.Image != "" && c.Rails.JobsHostDir == "" {
 		return errors.New("--rails-jobs-host-dir is required with --rails-image: the rails pod mounts the jobs directory from there")
 	}
+	mounts, err := readMounts()
+	if err != nil {
+		return fmt.Errorf("cannot judge whether the private directories nest with a served one: %w", err)
+	}
+	// Each path is judged as written: dirsNest resolves it as the kernel
+	// does, and a lexical Clean first would take a ".." before the symlink
+	// it follows.
 	for _, f := range flags {
-		p := filepath.Clean(private[f])
-		if private[f] == "" || !filepath.IsAbs(p) {
-			return fmt.Errorf("%s %q is not an absolute path", f, private[f])
+		p := private[f]
+		if p == "" || !filepath.IsAbs(p) {
+			return fmt.Errorf("%s %q is not an absolute path", f, p)
 		}
 		for _, d := range c.servedDirs() {
 			if d == "" {
 				continue
 			}
-			d = filepath.Clean(d)
 			if dirsNest(p, d, mounts) {
 				return fmt.Errorf("%s %s and %s must not contain one another: %s is served or copied off the node, what is under %s never is", f, p, d, d, f)
 			}
 		}
 		for _, g := range flags {
-			if q := filepath.Clean(private[g]); g != f && private[g] != "" && dirsNest(p, q, mounts) {
+			if q := private[g]; g != f && q != "" && dirsNest(p, q, mounts) {
 				return fmt.Errorf("%s %s and %s %s must not contain one another: each is a directory of its own", f, p, g, q)
 			}
 		}

@@ -405,7 +405,9 @@ func main() {
 	// older image ignores them).
 	configurePodHolds(&config, os.Getenv, log.WithField("subsys", "pod-hold"))
 	// The tool log directory, against every served one the agent sees
-	// (the earlier checkpoint directories included), before any tool runs.
+	// (the earlier checkpoint directories included), before any tool runs,
+	// by the one path every user of it is given (ResolvePrivateDirs).
+	config.ResolvePrivateDirs()
 	if err := config.CheckToolLogDir(); err != nil {
 		logrus.WithError(err).Fatal("invalid tool log directory")
 	}
