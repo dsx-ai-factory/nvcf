@@ -234,3 +234,26 @@ func TestLoggerPreservesSecretArgumentBoundaries(t *testing.T) {
 		})
 	}
 }
+
+// A flag whose name is also a header is still an argument. A header
+// ends at the newline, but a quoted argument can continue on the next
+// line, and a JSON list can have more elements after the argument.
+func TestHeaderNamedFlags(t *testing.T) {
+	for _, name := range []string{"cookie", "set-cookie", "authorization", "proxy-authorization"} {
+		for _, prefix := range []string{"-", "--"} {
+			flag := prefix + name + "="
+			for in, want := range map[string]string{
+				"tool " + flag + "'x\n" + canary + "' end": "tool " + flag + "'[REDACTED]' end",
+				`["` + flag + canary + `","safe"]`:         `["` + flag + `[REDACTED]","safe"]`,
+			} {
+				if got := String(in); got != want {
+					t.Errorf("String(%q) = %q, want %q", in, got, want)
+				}
+			}
+		}
+		in := "X-" + name + ": opaque " + canary + "; suffix=" + canary
+		if got := String(in); strings.Contains(got, canary) {
+			t.Errorf("header %q leaked in %q", name, got)
+		}
+	}
+}
