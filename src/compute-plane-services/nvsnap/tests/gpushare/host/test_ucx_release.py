@@ -1237,6 +1237,88 @@ class AppFds:
         os.close(self.pidfd)
 
 
+# Inject only into the UCX part of the test shim. Calls by the worker
+# and its fake driver still use the real libc and kernel objects.
+UCX_FD_PROBE = r"""
+#include <sys/epoll.h>
+static int ux_test_is(const char *name)
+{
+    const char *fault = getenv("UCX_FD_FAULT");
+    return fault && !strcmp(fault, name);
+}
+static struct dirent *ux_test_read(DIR *d, const char *fn)
+{
+    if ((ux_test_is("task") && !strcmp(fn, "ux_private_tables")) ||
+        (ux_test_is("aliases") && !strcmp(fn, "ux_fd_aliases")) ||
+        (ux_test_is("sets") && !strncmp(fn, "ux_epoll", 8))) {
+        errno = EIO;
+        return NULL;
+    }
+    return readdir(d);
+}
+static ssize_t ux_test_link(const char *path, char *buf, size_t n)
+{
+    if (ux_test_is("links")) return errno = EACCES, -1;
+    return readlink(path, buf, n);
+}
+static ssize_t ux_test_eio(void *c, char *p, size_t n)
+{
+    (void)c; (void)p; (void)n;
+    return errno = EIO, -1;
+}
+static FILE *ux_test_open(const char *path, const char *mode)
+{
+    if (ux_test_is("fdinfo") && strstr(path, "/fdinfo/"))
+        return fopencookie(NULL, "r", (cookie_io_functions_t){ .read = ux_test_eio });
+    return fopen(path, mode);
+}
+static int ux_test_add(int ep, int op, int fd, struct epoll_event *ev)
+{
+    static int adds;
+    adds++;
+    if (ux_test_is("count")) {
+        int f = open(getenv("UCX_ADD_LOG"), O_WRONLY | O_APPEND);
+        if (f < 0 || write(f, "+", 1) != 1 || close(f)) abort();
+    }
+    if (ux_test_is("release") || (ux_test_is("load") && adds == 2))
+        return errno = ENOMEM, -1;
+    return epoll_ctl(ep, op, fd, ev);
+}
+static int ux_test_copied;
+static void *ux_test_unshare(void *arg)
+{
+    if (syscall(436 /* close_range */, 0x7fffffffU, ~0U, 2U /* CLOSE_RANGE_UNSHARE */)) abort();
+    __atomic_store_n(&ux_test_copied, 1, __ATOMIC_SEQ_CST);
+    for (;;) pause();
+    return arg;
+}
+static int ux_test_dup(int from, int to)
+{
+    static int copies;
+    copies++;  /* release, rebuild, then release after the kcmp */
+    if (ux_test_is("first") || (ux_test_is("later") && copies == 3))
+        return errno = EINTR, -1;
+    if (ux_test_is("copy") && copies == 3) {
+        pthread_t t;
+        if (pthread_create(&t, NULL, ux_test_unshare, NULL)) abort();
+        while (!__atomic_load_n(&ux_test_copied, __ATOMIC_SEQ_CST)) sched_yield();
+    }
+    return dup2(from, to);
+}
+#define readdir(d) ux_test_read((d), __func__)
+#define readlink ux_test_link
+#define fopen ux_test_open
+#define epoll_ctl ux_test_add
+#define dup2 ux_test_dup
+#include "nvsnap_ucx.c"
+#undef dup2
+#undef epoll_ctl
+#undef fopen
+#undef readlink
+#undef readdir
+"""
+
+
 class UcxRelease(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -1296,6 +1378,15 @@ class UcxRelease(unittest.TestCase):
         cc("-rdynamic", "-o", os.path.join(t, "worker-race"), os.path.join(t, "worker-race.c"), "-ldl", "-lpthread")
         cc("-fpatchable-function-entry=4", "-shared", "-fPIC", "-DGPUSHARE_RDMA_DIR=\"%s/\"" % ib,
            "-o", os.path.join(t, "libnvsnap_gpushare.so"), os.path.join(SRC, "gpushare.c"), "-ldl", "-lpthread")
+        with open(os.path.join(SRC, "gpushare.c")) as f:
+            shim = f.read()
+        include = '#include "nvsnap_ucx.c"'
+        assert shim.count(include) == 1
+        probe = os.path.join(t, "ucx-fd-probe.c")
+        with open(probe, "w") as f:
+            f.write(shim.replace(include, UCX_FD_PROBE))
+        cc("-fpatchable-function-entry=4", "-shared", "-fPIC", '-DGPUSHARE_RDMA_DIR="%s/"' % ib,
+           "-o", os.path.join(t, "ucx-fd-probe.so"), probe, "-ldl", "-lpthread")
         for f in os.listdir(t):
             os.chmod(os.path.join(t, f), 0o755)
 
@@ -1305,7 +1396,8 @@ class UcxRelease(unittest.TestCase):
 
     def start(self, plugin="plugin.so", worker="worker", extra=None, stderr=None, **more_env):
         env = dict(os.environ, LD_LIBRARY_PATH=self.tmp, STUB_IBDEV=self.dev,
-                   LD_PRELOAD=os.path.join(self.tmp, "libnvsnap_gpushare.so"), **more_env)
+                   LD_PRELOAD=os.path.join(self.tmp, "ucx-fd-probe.so" if "UCX_FD_FAULT" in more_env
+                                           else "libnvsnap_gpushare.so"), **more_env)
         self.w = subprocess.Popen([os.path.join(self.tmp, worker), os.path.join(self.tmp, plugin),
                                    os.path.join(self.tmp, "libucp-x.so")] +
                                   ([os.path.join(self.tmp, extra)] if extra else []), env=env,
@@ -1411,6 +1503,64 @@ class UcxRelease(unittest.TestCase):
         self.assertEqual(self.do("e"), "0 live=1,1,0,1,0,0 uaf=0")  # still, after a second rebuild
         self.assertEqual(self.do("C"), "0 live=1,1,0,1,0,0 uaf=0")  # a dead one closes through the older call too
         self.assertEqual(self.do("n"), "0 live=1,1,1,1,1,0 uaf=0")
+
+    def watched_worker(self, fault, **env):
+        self.start(UCX_FD_FAULT=fault, **env)
+        for cmd in ("i", "E", "W"):
+            self.assertEqual(self.do(cmd), "0 live=1,1,1,1,1,0 uaf=0")
+
+    def test_ucx_one_watch_is_added_once_per_replacement(self):
+        # The second release scan sees the first scan's retained dup.
+        # Adding through both dups would hide the error behind EEXIST.
+        with tempfile.NamedTemporaryFile() as calls:
+            self.watched_worker("count", UCX_ADD_LOG=calls.name)
+            self.cycle()
+            self.assertEqual(calls.read(), b"++", "one add on the stand-in, one on the new worker")
+            self.assertEqual(self.do("W").split()[0], "0")
+
+    def test_ucx_an_incomplete_scan_refuses_before_destroying_anything(self):
+        for fault in ("task", "aliases", "sets", "links", "fdinfo"):
+            with self.subTest(fault=fault):
+                self.watched_worker(fault)
+                self.assertEqual(self.ctl("quiesce"), "ok quiesced")
+                rep = self.ctl("release")
+                self.assertTrue(rep.startswith("err UCX cannot be released"), rep)
+                if fault == "task":
+                    self.assertIn("/proc/self/task", rep)
+                self.assertEqual(self.rdma_open(), 1)
+                self.assertTrue(self.ctl("resume").startswith("ok"))
+                self.assertEqual(self.do("W"), "0 live=1,1,1,1,1,0 uaf=0")
+                self.doCleanups()
+
+    def test_ucx_watch_add_failure_never_reopens_a_broken_worker(self):
+        for fault in ("release", "load"):
+            with self.subTest(fault=fault):
+                self.watched_worker(fault)
+                self.assertEqual(self.ctl("quiesce"), "ok quiesced")
+                if fault == "load":
+                    self.assertTrue(self.ctl("release").startswith("ok"))
+                self.assertIn("process must be replaced", self.ctl(fault))
+                for cmd in ("load", "resume"):
+                    self.assertIn("process must be replaced", self.ctl(cmd))
+                self.doCleanups()
+
+    def test_ucx_a_failed_stand_in_swap_never_loses_a_worker_watch(self):
+        for fault in ("first", "later"):
+            with self.subTest(fault=fault):
+                self.watched_worker(fault)
+                if fault == "later":
+                    self.cycle()
+                self.assertEqual(self.ctl("quiesce"), "ok quiesced")
+                self.assertIn("process must be replaced", self.ctl("release"))
+                self.assertIn("process must be replaced", self.ctl("load"))
+                self.doCleanups()
+
+    def test_ucx_private_copy_during_the_worker_swap_cannot_report_success(self):
+        self.watched_worker("copy")
+        self.cycle()
+        self.assertEqual(self.ctl("quiesce"), "ok quiesced")
+        self.assertIn("process must be replaced", self.ctl("release"))
+        self.assertIn("process must be replaced", self.ctl("load"))
 
     def test_an_epoll_set_watching_the_event_fd_wakes_after_a_rebuild(self):
         # The app put the worker's event fd in its own epoll set before the
