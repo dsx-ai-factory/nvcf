@@ -485,7 +485,10 @@ is a group record: a ConfigMap naming every member's checkpoint
      of the captured namespace (a companion outside the group, every
      capture records them: `rankRegistrations.NamespaceIPs`) refuses with
      `REGISTRATION_CAPTURED_POD_ADDRESS`, in place or not, since that pod
-     is gone or the source namespace's; anything else (a bare
+     is gone or the source namespace's; in a namespace restore into
+     another namespace, a captured Service's cluster address names its
+     counterpart's there (`serviceAddrMoves`), as the restore leads the
+     Services; anything else (a bare
      `<service>`, which the pod's resolver looks up in its own
      namespace, another namespace's name, an address of no pod of the
      namespace) is copied. A name of a

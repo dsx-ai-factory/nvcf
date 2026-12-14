@@ -27,6 +27,7 @@ import (
 	"maps"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"slices"
@@ -2114,7 +2115,53 @@ func (a *Agent) writeNamespaceRegistrations(ctx context.Context, rec nscapture.R
 	// One attempt for the session (nsClaimAttempt): both its calls, and
 	// every driver of it, hold the same claims. It never releases them;
 	// they go with the placeholders a rollback deletes.
-	return a.writeRegistrations(ctx, nsClaimAttempt(rec), data, ranks)
+	// Into another namespace, a captured Service's cluster address names
+	// its counterpart's there, as the restore leads the Services
+	// (crossNamespaceServices); one with none is refused before the
+	// restore (beforeRestore).
+	var serviceIPs map[string]string
+	if len(data) > 0 && rec.Namespace != "" && rec.Namespace != ranks[0].Namespace {
+		if a.kubeClient == nil {
+			return nil, fmt.Errorf("no Kubernetes client to list the Services of %s", ranks[0].Namespace)
+		}
+		svcs, err := a.kubeClient.CoreV1().Services(ranks[0].Namespace).List(ctx, metav1.ListOptions{})
+		if err != nil {
+			return nil, fmt.Errorf("list the Services of %s: %w", ranks[0].Namespace, err)
+		}
+		serviceIPs = serviceAddrMoves(rec.Services, svcs.Items)
+	}
+	return a.writeRegistrationsMoving(ctx, nsClaimAttempt(rec), data, ranks, serviceIPs)
+}
+
+// serviceAddrMoves maps each cluster address of the captured Services
+// (nscapture.Record.Services) to its same-named counterpart's in target
+// of the same family, as crossNamespaceServices pairs them.
+func serviceAddrMoves(captured []string, target []corev1.Service) map[string]string {
+	now := map[string]corev1.Service{}
+	for _, s := range target {
+		now[s.Name] = s
+	}
+	out := map[string]string{}
+	for _, c := range captured {
+		name, olds, _ := strings.Cut(c, "=")
+		nw, ok := now[name]
+		if !ok {
+			continue
+		}
+		for _, old := range strings.Split(olds, "/") {
+			o, err := netip.ParseAddr(old)
+			if err != nil {
+				continue // None or ExternalName: no address
+			}
+			for _, ip := range nscapture.ServiceClusterIPs(nw) {
+				if n, err := netip.ParseAddr(ip); err == nil && n.Is4() == o.Unmap().Is4() {
+					out[o.Unmap().String()] = n.String()
+					break
+				}
+			}
+		}
+	}
+	return out
 }
 
 // nsClaimAttempt is the attempt that holds a namespace restore's instance

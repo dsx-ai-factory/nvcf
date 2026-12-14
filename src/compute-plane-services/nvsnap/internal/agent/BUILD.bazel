@@ -338,6 +338,7 @@ go_test(
         "ns_preflight_v1stamp_test.go",
         "ns_quiesce_racy_test.go",
         "ns_quiesce_refusal_test.go",
+        "ns_registration_service_ip_test.go",
         "ns_registrations_test.go",
         "ns_restore_completed_fence_test.go",
         "ns_restore_drive_test.go",

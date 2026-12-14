@@ -375,6 +375,14 @@ type pendingRegistration struct {
 // The claims are attempt's (claimInstanceID): another attempt on the same
 // pods takes them over, and this one's undo then leaves them.
 func (a *Agent) writeRegistrations(ctx context.Context, attempt string, record map[string]string, ranks []*corev1.Pod) ([]pendingRegistration, error) {
+	return a.writeRegistrationsMoving(ctx, attempt, record, ranks, nil)
+}
+
+// writeRegistrationsMoving is writeRegistrations, a captured Service's
+// cluster address in a registration named as its counterpart's
+// (serviceIPs, podIdentity.ServiceIPs): a namespace restore into another
+// namespace (writeNamespaceRegistrations).
+func (a *Agent) writeRegistrationsMoving(ctx context.Context, attempt string, record map[string]string, ranks []*corev1.Pod, serviceIPs map[string]string) ([]pendingRegistration, error) {
 	kept := make([]*rankRegistrations, len(ranks))
 	tos := make([]podIdentity, len(ranks))
 	var group []capturedMember
@@ -438,7 +446,7 @@ func (a *Agent) writeRegistrations(ctx context.Context, attempt string, record m
 	}
 	olds := groupMoves(froms, tos)
 	for i := range olds {
-		olds[i].CapturedIPs = captured
+		olds[i].CapturedIPs, olds[i].ServiceIPs = captured, serviceIPs
 	}
 	// Every rank's checks before any claim: a rank that refuses leaves
 	// no other rank's claim behind (#4187 review D2). First the moves,

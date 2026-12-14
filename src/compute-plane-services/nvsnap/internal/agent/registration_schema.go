@@ -856,6 +856,9 @@ func moveHost(host string, from, to podIdentity, foreign foreignHost) (string, e
 	if a, err := netip.ParseAddr(host); err == nil && containsAddr(parseAddrs(from.CapturedIPs), a.Unmap()) {
 		return "", fmt.Errorf("%w: %s was a captured pod's address, outside the restored group", errRegistrationCapturedPod, host)
 	}
+	if a, err := netip.ParseAddr(host); err == nil && from.ServiceIPs[a.Unmap().String()] != "" {
+		return from.ServiceIPs[a.Unmap().String()], nil
+	}
 	if from.Namespace != "" && !strings.EqualFold(from.Namespace, to.Namespace) {
 		if i, ok := sourceServiceAt(host, from.Namespace); ok {
 			return host[:i+1] + to.Namespace + host[i+1+len(from.Namespace):], nil
@@ -1120,6 +1123,11 @@ type podIdentity struct {
 	// namespace (rankRegistrations.NamespaceIPs), set only on a restore's
 	// captured identity: one that no member owns refuses (moveHost).
 	CapturedIPs []string
+	// ServiceIPs maps a captured Service's cluster address to its
+	// counterpart's in the restored pod's namespace, set only on a
+	// namespace restore's captured identity into another namespace
+	// (writeNamespaceRegistrations): moveHost names the counterpart.
+	ServiceIPs map[string]string
 	// Placement is the restored pod's labels and annotations, set only
 	// on a restored identity (checkPlacement); nil, a capture's check,
 	// copies the placement leaves.

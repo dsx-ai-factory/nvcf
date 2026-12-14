@@ -892,7 +892,9 @@ cannot serve again.
   captured Kubernetes namespace; a `service` field names a service of
   the captured namespace in the new one, and one holding the address of
   a pod of the captured namespace outside the restored group refuses
-  with `REGISTRATION_CAPTURED_POD_ADDRESS`; everything else is copied, and
+  with `REGISTRATION_CAPTURED_POD_ADDRESS`, and one holding a captured
+  Service's cluster address names its counterpart's in the new
+  namespace; everything else is copied, and
   a value naming a service of the captured namespace refuses a restore
   into another with `REGISTRATION_SOURCE_NAMESPACE_SERVICE`. A
   field the schema does not list refuses the restore with
