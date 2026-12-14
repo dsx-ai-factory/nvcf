@@ -1683,6 +1683,10 @@ int main(int argc, char **argv)
             if (pthread_create(&t, NULL, ev_thread, NULL)) return 3;
             ev_wait_stage(1);
             int e = ev_num;
+            /* The event's file, so a number reused once it is closed (a
+             * connection the control thread accepted) is not counted. */
+            struct stat es;
+            int ev_known = e >= 0 && fstat(e, &es) == 0;
             ev_hold = 1;  /* the wait's use, not the import's */
             __atomic_store_n(&ev_stage, 2, __ATOMIC_SEQ_CST);
             for (int k = 0; !ev_in && k < 5000; k++) usleep(100);
@@ -1695,7 +1699,8 @@ int main(int argc, char **argv)
             ev_hold = 0;
             ev_wait_stage(3);
             pthread_join(t, NULL);
-            left += e >= 0 && fcntl(e, F_GETFD) >= 0;
+            struct stat es2;
+            left += ev_known && fstat(e, &es2) == 0 && es2.st_dev == es.st_dev && es2.st_ino == es.st_ino;
             ctl("resume", r3, sizeof(r3));
         }
         int n1 = settled_count();
@@ -2695,14 +2700,22 @@ class ImportKeeper(unittest.TestCase):
     # 35c526d73, F2 and F3): "void 0" and "quiesce" refuse, naming it, while
     # it lives, and pass once it is released; the keeper stays up.
 
-    def check_unkept(self, case, env, what, why):
+    def check_unkept(self, case, env, what, why, may_keep=False):
+        """may_keep: another process's connection to the control socket,
+        accepted and closed while the table is full, can free the slot
+        the sender needs; the handoff then succeeds (kept=1) and the
+        unarmed "void" answers "ok not released"."""
         out = self.probe(case, env, what)
         self.assertEqual(out["call"], "0", "the app's call failed: %s" % out)
         self.assertEqual((out["kstate"], out["kstate_after"], out["refused_all"]), ("up", "up", "0"),
                          "one object's failed handoff marked the whole process: %s" % out)
-        for k in ("void1", "quiesce1"):
-            self.assertTrue(out[k].startswith("err_unkept_%s_" % what), "%s did not name the unkept %s: %s" % (k, what, out))
-            self.assertIn(why, out[k], out)
+        if may_keep and out["kept"] == "1":
+            self.assertEqual(out["void1"], "ok_not_released", out)
+        else:
+            for k in ("void1", "quiesce1"):
+                self.assertTrue(out[k].startswith("err_unkept_%s_" % what),
+                                "%s did not name the unkept %s: %s" % (k, what, out))
+                self.assertIn(why, out[k], out)
         self.assertEqual(out["void2"], "ok_not_released", "the refusal outlived the %s: %s" % (what, out))
         self.assertEqual(out["quiesce2"], "ok_quiesced", "the refusal outlived the %s: %s" % (what, out))
         return out
@@ -2711,14 +2724,17 @@ class ImportKeeper(unittest.TestCase):
         for env in ("nogetfd", "rtd"):
             for what in ("import", "export"):
                 with self.subTest(env=env, what=what):
-                    self.check_unkept("fulltable", env, what, "Too_many_open_files")
+                    self.check_unkept("fulltable", env, what, "Too_many_open_files", may_keep=True)
         # an export of a mapped allocation: its record has an id, and
         # stays after the release; the refusal goes with the allocation
         for env in ("nogetfd", "rtd"):
             with self.subTest(env=env, what="mapped"):
                 out = self.probe("fulltable", env, "mapped")
-                self.assertEqual(out["unkept_with_id"], "1", out)
-                self.assertTrue(out["quiesce1"].startswith("err_unkept_export_(id_"), out)
+                if out["kept"] == "1":  # a foreign connection's close freed the slot (check_unkept)
+                    self.assertEqual(out["void1"], "ok_not_released", out)
+                else:
+                    self.assertEqual(out["unkept_with_id"], "1", out)
+                    self.assertTrue(out["quiesce1"].startswith("err_unkept_export_(id_"), out)
                 self.assertEqual((out["void2"], out["quiesce2"], out["kstate"]), ("ok_not_released", "ok_quiesced", "up"),
                                  "the refusal outlived the allocation: %s" % out)
 
