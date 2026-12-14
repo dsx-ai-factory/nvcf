@@ -510,9 +510,9 @@ func (c *Copier) copyRegularTo(srcPath, dstPath, dstRel string, info os.FileInfo
 	}
 	defer func() { _ = in.Close() }()
 	if c.cachedir {
-		actual, err := in.Stat()
-		if err != nil {
-			return err
+		actual, statErr := in.Stat()
+		if statErr != nil {
+			return statErr
 		}
 		if !os.SameFile(info, actual) || !actual.Mode().IsRegular() {
 			return errors.New("filtered source changed during copy")

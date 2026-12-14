@@ -135,14 +135,15 @@ func TestAgentRootfsWatcherWiresTheCachedirHooks(t *testing.T) {
 // The remaining process is insufficient to judge the launcher.
 func TestCachedirChecksLauncherConfig(t *testing.T) {
 	defer func(r, p string) { cachedirPodsRoot, cachedirProcRoot = r, p }(cachedirPodsRoot, cachedirProcRoot)
-	pod := hostilePod(t, nil, func(vol string) { plant(t, filepath.Join(vol, "cache/torchinductor/hf_login"), hostileToken) })
+	const loginFile = "cache/torchinductor/hf_login"
+	pod := hostilePod(t, nil, func(vol string) { plant(t, filepath.Join(vol, filepath.FromSlash(loginFile)), hostileToken) })
 	pod.Spec.Containers[0].EnvFrom = []corev1.EnvFromSource{{ConfigMapRef: &corev1.ConfigMapEnvSource{LocalObjectReference: corev1.LocalObjectReference{Name: "hf"}}}}
 	fakeProcs(t, pod, []string{"TORCHINDUCTOR_CACHE_DIR=/opt/nvsnap/cache/torchinductor"})
 	a, cs := fallbackAgent(t)
 	cm := &corev1.ConfigMap{}
 	cm.Name = "hf"
 	cm.Namespace = pod.Namespace
-	cm.Data = map[string]string{"HF_TOKEN_PATH": "/opt/nvsnap/cache/torchinductor/hf_login"}
+	cm.Data = map[string]string{"HF_TOKEN_PATH": "/opt/nvsnap/" + loginFile}
 	ctx := context.Background()
 	if _, err := cs.CoreV1().ConfigMaps(pod.Namespace).Create(ctx, cm, metav1.CreateOptions{}); err != nil {
 		t.Fatal(err)

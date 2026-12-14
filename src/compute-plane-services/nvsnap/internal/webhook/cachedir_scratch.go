@@ -130,10 +130,10 @@ func (m *Mutator) CachedirConfigDenials(ctx context.Context, ns string, c *corev
 	return cachedirJudge(c.VolumeMounts, env, c.WorkingDir, possible)
 }
 
-func (m *Mutator) cachedirBindings(ctx context.Context, ns string, main *corev1.Container, envs []corev1.EnvVar) (map[string]envBinding, map[string]bool) {
+func (m *Mutator) cachedirBindings(ctx context.Context, ns string, main *corev1.Container, envs []corev1.EnvVar) (eff map[string]envBinding, mayBind map[string]bool) {
 	eff, defined := map[string]envBinding{}, map[string]string{}
 	// mayBind: scratch names an envFrom secretRef may have bound last.
-	mayBind := map[string]bool{}
+	mayBind = map[string]bool{}
 	set := func(n string, b envBinding) {
 		delete(mayBind, n)
 		eff[n] = b

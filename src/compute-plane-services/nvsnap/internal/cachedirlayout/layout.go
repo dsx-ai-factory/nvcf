@@ -123,7 +123,7 @@ type fileVersion struct {
 }
 
 func version(info fs.FileInfo, st *syscall.Stat_t) fileVersion {
-	return fileVersion{uint64(st.Dev), uint64(st.Ino), info.Size(), info.ModTime().UnixNano(), st.Ctim.Nano()}
+	return fileVersion{uint64(st.Dev), st.Ino, info.Size(), info.ModTime().UnixNano(), st.Ctim.Nano()} //nolint:unconvert // Stat_t.Dev is uint32 on Linux MIPS.
 }
 
 // Unchanged accepts all files when there is no live process check.
@@ -153,7 +153,7 @@ func scan(ctx context.Context, src string, files Files) error {
 	if err != nil {
 		return err
 	}
-	defer root.Close()
+	defer func() { _ = root.Close() }()
 	return fs.WalkDir(root.FS(), ".", func(rel string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err

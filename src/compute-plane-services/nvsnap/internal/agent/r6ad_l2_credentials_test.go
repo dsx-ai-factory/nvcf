@@ -41,7 +41,7 @@ func TestCachedirCredentialAlias(t *testing.T) {
 		t.Run(link, func(t *testing.T) {
 			src := cacheTree(t)
 			dir := filepath.Join(src, "model")
-			if err := os.MkdirAll(dir, 0755); err != nil {
+			if err := os.MkdirAll(dir, 0o755); err != nil {
 				t.Fatal(err)
 			}
 			rel := "cache/torchinductor/hf_login"
@@ -95,8 +95,8 @@ func TestCachedirCredentialAlias(t *testing.T) {
 // Leftovers from the failed copy must never be promoted on a retry.
 func TestCachedirRetriedWriter(t *testing.T) {
 	host, dst := t.TempDir(), t.TempDir()
-	seedFile(t, host, "vol/cache/torchinductor/k.py", "code", 0644)
-	seedFile(t, dst, "cache/torchinductor/hf_login", hostileToken, 0600)
+	seedFile(t, host, "vol/cache/torchinductor/k.py", "code", 0o644)
+	seedFile(t, dst, "cache/torchinductor/hf_login", hostileToken, 0o600)
 	src := []checkpointstore.CaptureSource{{SrcPath: "/vol", SkipCredentials: true}}
 	if _, _, err := newTestCopier(t, host).Copy(context.Background(), dst, src); err == nil {
 		t.Error("accepted the previous writer's files for publication")
@@ -108,9 +108,9 @@ func TestCachedirRetriedWriter(t *testing.T) {
 func TestCachedirFailedWriter(t *testing.T) {
 	host, dst := t.TempDir(), t.TempDir()
 	const rel = "cache/torchinductor/hf_login"
-	seedFile(t, host, "vol/"+rel, hostileToken, 0600)
-	seedFile(t, host, "vol/cache/torchinductor/k.py", "code", 0644)
-	if err := os.Mkdir(filepath.Join(dst, "lost+found"), 0700); err != nil {
+	seedFile(t, host, "vol/"+rel, hostileToken, 0o600)
+	seedFile(t, host, "vol/cache/torchinductor/k.py", "code", 0o644)
+	if err := os.Mkdir(filepath.Join(dst, "lost+found"), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	refused := errors.New("late credential")
@@ -140,7 +140,7 @@ func TestCachedirFailedWriter(t *testing.T) {
 
 func TestCachedirL2RefusesFilteredEmptyAndKeepsZeroByteFiles(t *testing.T) {
 	host, dst := t.TempDir(), t.TempDir()
-	seedFile(t, host, "vol/model/token", hostileToken, 0600)
+	seedFile(t, host, "vol/model/token", hostileToken, 0o600)
 	src := []checkpointstore.CaptureSource{{SrcPath: "/vol", SkipCredentials: true}}
 	c := newTestCopier(t, host)
 	if _, _, err := c.Copy(t.Context(), dst, src); err == nil {
@@ -149,8 +149,8 @@ func TestCachedirL2RefusesFilteredEmptyAndKeepsZeroByteFiles(t *testing.T) {
 	if files, err := os.ReadDir(dst); err != nil || len(files) != 0 {
 		t.Fatalf("L2 left unusable staging on disk: %v, %v", files, err)
 	}
-	seedFile(t, host, "vol/model/weights", "data", 0644)
-	seedFile(t, host, "vol/model/empty", "", 0644)
+	seedFile(t, host, "vol/model/weights", "data", 0o644)
+	seedFile(t, host, "vol/model/empty", "", 0o644)
 	if size, _, err := c.Copy(t.Context(), dst, src); size != 4 || err != nil {
 		t.Fatalf("retry got %d bytes, %v", size, err)
 	}

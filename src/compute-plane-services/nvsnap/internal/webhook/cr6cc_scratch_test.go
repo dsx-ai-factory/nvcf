@@ -110,7 +110,8 @@ func TestCachedirScratchCandidateBeforeUnknownOverlay(t *testing.T) {
 }
 
 func TestCachedirLauncherCandidateBeforeUnknownOverlay(t *testing.T) {
-	cm := s5ConfigMap(map[string]string{"HF_TOKEN_PATH": "/opt/nvsnap/model/custom"})
+	const loginPath = "/opt/nvsnap/model/custom"
+	cm := s5ConfigMap(map[string]string{"HF_TOKEN_PATH": loginPath})
 	m := s5Mutator(cm)
 	c := corev1.Container{VolumeMounts: []corev1.VolumeMount{{Name: cacheDirVolumeName, MountPath: "/opt/nvsnap"}}, EnvFrom: []corev1.EnvFromSource{
 		{ConfigMapRef: &corev1.ConfigMapEnvSource{LocalObjectReference: corev1.LocalObjectReference{Name: cm.Name}}},
