@@ -202,6 +202,33 @@ CASES = r'''
                first_bad[0] ? first_bad : "none", ev_bad, h, q, r, c25, c49, after, in_gate);
         return 0;
     }
+    if (!strcmp(c, "ficancel")) {
+        char dir[] = "/tmp/gsevXXXXXX";
+        if (ev_setup_as(dir, 1)) return 3;
+        start_ctl();
+        void *waiter(void *arg) {
+            struct rm_fabric_import fp = { .pOsEvent = (uint64_t)-1 };
+            struct rm_alloc a = { .hRoot = 7, .hClass = NV00F9_MEMORY_FABRIC_IMPORT_V2,
+                                  .pAllocParms = (uint64_t)(uintptr_t)&fp };
+            ioctl(ev_libcuda_fd, NV_IOC(NV_ESC_RM_ALLOC, struct rm_alloc), &a);
+            if (a.status || (int)fp.pOsEvent < 0) return NULL;
+            pthread_cancel(pthread_self());
+            struct pollfd q = { -1, POLLIN, 0 };
+            if (arg) ppoll(&q, 1, &(struct timespec){1, 0}, NULL);
+            else poll(&q, 1, 1000);
+            return NULL;
+        }
+        int baseline = -1;
+        for (int i = 0; i < 7; i++) {
+            pthread_t t;
+            void *r = NULL;
+            if (pthread_create(&t, NULL, waiter, (i & 1) ? dir : NULL) ||
+                pthread_join(t, &r) || r != PTHREAD_CANCELED) return 3;
+            if (!i) baseline = settled_count();
+        }
+        printf("extra=%d\n", settled_count() - baseline);
+        return 0;
+    }
     if (!strcmp(c, "fifrozen")) {
         /* void_all stops app threads even if their own release failed.
          * A late verbs handoff can be stopped while it holds rmu. */
@@ -468,6 +495,9 @@ class FaultSweep(unittest.TestCase):
         """As above with pidfd_getfd denied (the keeper's socket handoff:
         the sender's socket and the keeper's accept run)."""
         self.sweep("nogetfd")
+
+    def test_a_cancelled_fd_table_check_leaves_no_descriptors(self):
+        self.assertEqual(self.probe("ficancel", "nokcmp")["extra"], "0")
 
     def test_unarmed_rollback_does_not_wait_on_a_frozen_verbs_handoff(self):
         self.assertEqual(self.probe("fifrozen", "none").get("unarmed"), "1")
