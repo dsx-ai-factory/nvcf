@@ -16,6 +16,7 @@ go_test(
     name = "toollog_test",
     srcs = [
         "bounds_test.go",
+        "capture_join_test.go",
         "keep_names_test.go",
         "toollog_test.go",
         "work_bounds_test.go",
