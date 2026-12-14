@@ -341,6 +341,27 @@ exec %q "$@"
 	return criu, started, release
 }
 
+// startWorker runs work in a goroutine, with a context the test's cleanup
+// cancels. The cleanup is registered before the worker starts: it
+// releases the fake CRIU, cancels, and waits for the worker to end, so a
+// test that stops early (a whileRunning timeout) leaks neither the worker
+// nor the fake process.
+func (s *canarySinks) startWorker(release string, work func(ctx context.Context) error) <-chan error {
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	finished := make(chan struct{})
+	s.t.Cleanup(func() {
+		_ = os.WriteFile(release, nil, 0o600)
+		cancel()
+		<-finished
+	})
+	go func() {
+		defer close(finished)
+		done <- work(ctx)
+	}()
+	return done
+}
+
 // whileRunning waits for the fake CRIU to have written its log, then
 // fails if a served directory holds the canary or no tool log does, then
 // lets CRIU end.
@@ -405,12 +426,12 @@ func TestCanary_CRIURestoreLogWhileRunning(t *testing.T) {
 	defer func() { _ = criuWork.Close() }()
 	args := pidNSRestoreArgs(imgs, tw, PIDNSRestoreRoot, nil, nil, false, false, "", "")
 	nsArgs := append([]string{"-t", "1", "-p", "-n", "--", "/agent", "pidns-restore-exec", "/criu-bundle/criu"}, args...)
-	rctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	done := make(chan error, 1)
-	go func() {
-		done <- s.a.runPIDNSRestoreCRIU(ctx, rctx, cancel, nsArgs, nil, PIDNSFDs{}, criuWork, t.TempDir(), 1, logrus.NewEntry(s.a.log))
-	}()
+	stage := t.TempDir()
+	done := s.startWorker(release, func(wctx context.Context) error {
+		rctx, cancel := context.WithCancel(wctx)
+		defer cancel()
+		return s.a.runPIDNSRestoreCRIU(wctx, rctx, cancel, nsArgs, nil, PIDNSFDs{}, criuWork, stage, 1, logrus.NewEntry(s.a.log))
+	})
 	err = s.whileRunning(started, release, done)
 	if err == nil {
 		t.Fatal("the restore did not fail")
@@ -424,8 +445,7 @@ func TestCanary_NetUnlockLogWhileRunning(t *testing.T) {
 	s := newCanarySinks(t)
 	_, started, release := fakeCRIUTools(t)
 	imgs := canaryImages(t, s)
-	done := make(chan error, 1)
-	go func() { done <- netUnlock(context.Background(), 1, imgs, logrus.NewEntry(s.a.log)) }()
+	done := s.startWorker(release, func(ctx context.Context) error { return netUnlock(ctx, 1, imgs, logrus.NewEntry(s.a.log)) })
 	err := s.whileRunning(started, release, done)
 	if err == nil {
 		t.Fatal("the net-unlock did not fail")
@@ -447,8 +467,9 @@ func TestCanary_NetUnlockSourceLogWhileRunning(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = f.Close() }()
-	done := make(chan error, 1)
-	go func() { done <- runNetUnlock(context.Background(), netns.NsHandle(f.Fd()), criu, imgs) }()
+	done := s.startWorker(release, func(ctx context.Context) error {
+		return runNetUnlock(ctx, netns.NsHandle(f.Fd()), criu, imgs)
+	})
 	err = s.whileRunning(started, release, done)
 	if err == nil {
 		t.Fatal("the net-unlock did not fail")
