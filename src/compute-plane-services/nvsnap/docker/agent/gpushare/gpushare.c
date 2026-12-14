@@ -208,6 +208,138 @@ static void shim_fd_close(int *v)
     if (f >= 0) close(f);
 }
 
+/* The identity of a shim fd kept in a global, recorded from the fd before
+ * the variable is set (a fork in between sees no identity, and forgets
+ * the number). A close by number outside a use the shim holds (the fork
+ * child's, see shim_reset) needs it: an app's atfork child handler may
+ * run before the shim's, close the inherited numbers and open its own
+ * files there. dev and ino tell a socket or a device file; a pidfd or an
+ * eventfd may share its inode with every other anonymous file, so it is
+ * told by what /proc/self/fdinfo says of it as well: the pid (pidfd) or
+ * the count (the IMEX wake eventfd's, a random tag). */
+enum { FID_NONE, FID_INODE, FID_PIDFD, FID_EVENTFD };
+struct fid { dev_t dev; ino_t ino; unsigned long long tag; int kind; };
+static void fid_set(struct fid *id, int fd, int kind, unsigned long long tag)
+{
+    struct stat s;
+    id->kind = FID_NONE;
+    if (fd < 0 || fstat(fd, &s) != 0) return;
+    id->dev = s.st_dev, id->ino = s.st_ino, id->tag = tag;
+    __atomic_store_n(&id->kind, kind, __ATOMIC_SEQ_CST);
+}
+/* key's value in /proc/self/fdinfo/fd (hex: base 16), or -1. open, read
+ * and close only: it runs in a fork child's atfork handler. */
+static long long fdinfo_val(int fd, const char *key, int base)
+{
+    char p[48], b[1024];
+    snprintf(p, sizeof(p), "/proc/self/fdinfo/%d", fd);
+    int d = open(p, O_RDONLY | O_CLOEXEC);
+    if (d < 0) return -1;
+    ssize_t n = read(d, b, sizeof(b) - 1);
+    close(d);
+    if (n <= 0) return -1;
+    b[n] = 0;
+    size_t kl = strlen(key);
+    for (char *l = b; l && *l; l = strchr(l, '\n') ? strchr(l, '\n') + 1 : NULL)
+        if (!strncmp(l, key, kl)) return strtoll(l + kl, NULL, base);
+    return -1;
+}
+/* Is fd still the file id was recorded from? */
+static int fid_is(int fd, const struct fid *id)
+{
+    struct stat s;
+    int k = __atomic_load_n(&id->kind, __ATOMIC_SEQ_CST);
+    if (k == FID_NONE || fd < 0 || fstat(fd, &s) != 0 || s.st_dev != id->dev || s.st_ino != id->ino) return 0;
+    if (k == FID_PIDFD) return fdinfo_val(fd, "Pid:", 10) == (long long)id->tag;
+    if (k == FID_EVENTFD) return (unsigned long long)fdinfo_val(fd, "eventfd-count:", 16) == id->tag;
+    return 1;
+}
+/* The fork child's release of a shim fd kept in a global: the variable is
+ * set to -1, and the number closed only if closing (one thread: nothing
+ * can open a file there between the check and the close) and it is still
+ * one of the shim's files (id, or alt: the wake eventfd a retired event's
+ * number may hold). Else forgotten: at most a file of the parent's stays
+ * open in the child, never one of the child's is closed. */
+static void shim_fd_forget(int *v, const struct fid *id, const struct fid *alt, int closing)
+{
+    int f = __atomic_exchange_n(v, -1, __ATOMIC_SEQ_CST);
+    if (f >= 0 && closing && (fid_is(f, id) || (alt && fid_is(f, alt)))) close(f);
+}
+
+/* Fork contract (docs/design/GPUSHARE.md): the shim's state is for one
+ * process image. img points at a page mapped MADV_WIPEONFORK, which the
+ * kernel zeroes in every child of a fork or a clone without CLONE_VM:
+ * img[0] set means this image's state is valid, img[1] is the claim of
+ * the thread that resets it in a child made without the atfork handlers
+ * (_Fork, a raw clone). Every lock of the shim's is taken through slock
+ * (or lock_ctl, lock_within) and every use of an import event starts
+ * here, so no thread of such a child takes a lock before the reset. Where
+ * MADV_WIPEONFORK is missing (Linux before 4.14), the pid is compared. */
+static int *img;
+static int img_pidmode;
+static pid_t img_pid, img_claim;
+static void shim_reset(int closing);
+static void img_init(void)
+{
+    if (__atomic_load_n(&img, __ATOMIC_SEQ_CST)) return;
+    static int fallback[2];
+    long ps = sysconf(_SC_PAGESIZE);
+    int *p = mmap(NULL, ps > 0 ? (size_t)ps : 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+#ifndef MADV_WIPEONFORK
+#define MADV_WIPEONFORK 18
+#endif
+    if (p != MAP_FAILED && madvise(p, ps > 0 ? (size_t)ps : 4096, MADV_WIPEONFORK) != 0) {
+        munmap(p, ps > 0 ? (size_t)ps : 4096);
+        p = MAP_FAILED;
+    }
+    if (p == MAP_FAILED) {
+        p = fallback;
+        __atomic_store_n(&img_pid, getpid(), __ATOMIC_SEQ_CST);
+        __atomic_store_n(&img_claim, getpid(), __ATOMIC_SEQ_CST);
+        __atomic_store_n(&img_pidmode, 1, __ATOMIC_SEQ_CST);
+    }
+    p[0] = p[1] = 1;
+    int *none = NULL;
+    if (!__atomic_compare_exchange_n(&img, &none, p, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST) && p != fallback)
+        munmap(p, ps > 0 ? (size_t)ps : 4096);
+}
+static void shim_image_slow(void)
+{
+    int *p = __atomic_load_n(&img, __ATOMIC_SEQ_CST);
+    if (!p) {  /* before the constructor (another library's calls the shim): this image's */
+        img_init();
+        return;
+    }
+    if (__atomic_load_n(&img_pidmode, __ATOMIC_SEQ_CST)) {
+        pid_t me = getpid();
+        if (__atomic_load_n(&img_pid, __ATOMIC_SEQ_CST) == me) return;
+        if (__atomic_exchange_n(&img_claim, me, __ATOMIC_SEQ_CST) != me) {
+            shim_reset(0);
+            __atomic_store_n(&img_pid, me, __ATOMIC_SEQ_CST);
+        } else
+            while (__atomic_load_n(&img_pid, __ATOMIC_SEQ_CST) != me) sched_yield();
+        return;
+    }
+    if (__atomic_load_n(&p[0], __ATOMIC_SEQ_CST)) return;
+    if (!__atomic_exchange_n(&p[1], 1, __ATOMIC_SEQ_CST)) {
+        shim_reset(0);
+        __atomic_store_n(&p[0], 1, __ATOMIC_SEQ_CST);
+    } else
+        while (!__atomic_load_n(&p[0], __ATOMIC_SEQ_CST)) sched_yield();
+}
+static inline void shim_image(void)
+{
+    int *p = __atomic_load_n(&img, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(p && !img_pidmode && __atomic_load_n(&p[0], __ATOMIC_ACQUIRE), 1)) return;
+    shim_image_slow();
+}
+/* Every lock of the shim's (global mutexes) is taken here. */
+static inline int slock(pthread_mutex_t *m)
+{
+    shim_image();
+    return pthread_mutex_lock(m);
+}
+
 /* OS events the shim registered for imports after a restore, by client
  * (see ioctl). libcuda waits on, and reads, the event fd it holds, which
  * is -1: this thread's last import event stands in for it (ioctl, poll,
@@ -234,7 +366,7 @@ static void shim_fd_close(int *v)
  * EV_RETIRED; once retired, no use is counted again until import_event
  * makes a new event in that slot (fd and gen first, then st 0). */
 #define EV_RETIRED 0x40000000
-static struct { uint32_t h; int fd; unsigned gen; int st; } evs[16];
+static struct { uint32_t h; int fd; unsigned gen; int st; struct fid id; } evs[16];
 static unsigned evs_gen;  /* imex_mu: the last event's generation (0: none yet) */
 static __thread struct { int slot; unsigned gen; } import_ref = { -1, 0 };
 
@@ -255,6 +387,7 @@ static void ev_drop(int i)
  * (ev_done after the call), or -1: none, or stale. */
 static int ev_use(int *slot)
 {
+    shim_image();
     int i = import_ref.slot;
     *slot = -1;
     if (i < 0) return -1;
@@ -337,6 +470,7 @@ static int import_event(uint32_t h)
     /* A stale reference to slot k counts no use while it is retired; once
      * st is 0 it finds another generation (gen and fd are set first). */
     evs[k].h = h;
+    fid_set(&evs[k].id, fd, FID_INODE, 0);
     __atomic_store_n(&evs[k].gen, ++evs_gen, __ATOMIC_SEQ_CST);
     __atomic_store_n(&evs[k].fd, fd, __ATOMIC_SEQ_CST);
     __atomic_store_n(&evs[k].st, 0, __ATOMIC_SEQ_CST);
@@ -348,7 +482,7 @@ static int import_event(uint32_t h)
  * before the call itself. */
 static void imex_due_call(int fd, uint32_t h)
 {
-    pthread_mutex_lock(&imex_mu);
+    slock(&imex_mu);
     int k = -1, left = 0;
     for (unsigned i = 0; i < N_ROOTS && i < n_roots; i++) {
         if (!roots[i].due) continue;
@@ -403,7 +537,7 @@ int ioctl(int fd, unsigned long req, ...)
          * with OBJECT_NOT_FOUND. Give it one of ours and retry. */
         if (a->hClass == NV00F9_MEMORY_FABRIC_IMPORT_V2 && a->status == NV_ERR_OBJECT_NOT_FOUND && a->pAllocParms) {
             struct rm_fabric_import *p = (void *)(uintptr_t)a->pAllocParms;
-            pthread_mutex_lock(&imex_mu);
+            slock(&imex_mu);
             int slot = import_event(a->hRoot);
             if (slot >= 0) import_ref.slot = slot, import_ref.gen = evs[slot].gen;
             pthread_mutex_unlock(&imex_mu);
@@ -417,7 +551,7 @@ int ioctl(int fd, unsigned long req, ...)
             }
         }
         if (!a->status && a->hClass == NV01_ROOT_CLIENT) {
-            pthread_mutex_lock(&imex_mu);
+            slock(&imex_mu);
             roots[n_roots % N_ROOTS].due = 0;
             roots[n_roots++ % N_ROOTS].h = a->hObjectNew;
             /* A root client libcuda's restore re-creates: subscribe it at
@@ -439,7 +573,7 @@ int ioctl(int fd, unsigned long req, ...)
             struct rm_subscribe *s = (void *)(uintptr_t)c->params;
             char p[64];
             snprintf(p, sizeof(p), "/proc/self/fd/%d", (int)s->devDescriptor);
-            pthread_mutex_lock(&imex_mu);
+            slock(&imex_mu);
             ssize_t k = readlink(p, imex_path, sizeof(imex_path) - 1);
             imex_path[k > 0 ? k : 0] = 0;
             pthread_mutex_unlock(&imex_mu);
@@ -524,7 +658,7 @@ int ppoll(struct pollfd *fds, nfds_t n, const struct timespec *ts, const sigset_
  * libcuda never subscribed. */
 static void imex_resubscribe(void)
 {
-    pthread_mutex_lock(&imex_mu);
+    slock(&imex_mu);
     int due = 0;
     for (unsigned i = 0; imex_path[0] && i < N_ROOTS && i < n_roots; i++) roots[i].due = 1, due++;
     __atomic_store_n(&imex_due, due, __ATOMIC_SEQ_CST);
@@ -685,7 +819,7 @@ static pthread_mutex_t untracked_mu = PTHREAD_MUTEX_INITIALIZER;
 static void start_ctl(void);
 static void mark_untracked(const char *what)
 {
-    pthread_mutex_lock(&untracked_mu);
+    slock(&untracked_mu);
     int first = !untracked_why[0];
     if (first) snprintf(untracked_why, sizeof(untracked_why), "%s", what);
     __atomic_store_n(&untracked, 1, __ATOMIC_SEQ_CST);
@@ -701,7 +835,7 @@ static void mark_untracked(const char *what)
 static int refuse_untracked(char *reply, size_t n)
 {
     if (!__atomic_load_n(&untracked, __ATOMIC_SEQ_CST)) return 0;
-    pthread_mutex_lock(&untracked_mu);
+    slock(&untracked_mu);
     snprintf(reply, n, "err not capturable: shim_oom (out of memory recording %s)", untracked_why);
     pthread_mutex_unlock(&untracked_mu);
     return 1;
@@ -1133,6 +1267,7 @@ static int lock_ctl(void)
     struct timespec ts;
     clock_gettime(CLOCK_REALTIME, &ts);
     ts.tv_sec += 2;
+    shim_image();
     return pthread_mutex_timedlock(&mu, &ts);
 }
 
@@ -1683,7 +1818,7 @@ static void *sync_main(void *arg)
     __atomic_store_n(&sync_tid, (pid_t)syscall(SYS_gettid), __ATOMIC_SEQ_CST);
     CUresult r = sync_all();
     __atomic_store_n(&sync_tid, 0, __ATOMIC_SEQ_CST);  /* before it exits: its tid is not reused before */
-    pthread_mutex_lock(&sync_mu);
+    slock(&sync_mu);
     sync_res = r;
     sync_running = 0;
     sync_done = 1;
@@ -1703,7 +1838,7 @@ static int timed_sync(int ms, CUresult *r, int fresh)
     ts.tv_sec += ms / 1000;
     ts.tv_nsec += (ms % 1000) * 1000000L;
     if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
-    pthread_mutex_lock(&sync_mu);
+    slock(&sync_mu);
     int done;
     if (fresh) __atomic_add_fetch(&launch_gen, 1, __ATOMIC_SEQ_CST);
     for (;;) {
@@ -1828,11 +1963,6 @@ static unsigned keep_gen;          /* bumped at each keeper's start */
 static int kcmp_state;             /* 1: kcmp worked at this keeper's start; -1: denied there */
 static int kcmp_errno;
 static int void_armed;             /* a "release" succeeded since the last "void" */
-/* The process this keeper state is for: set at a keeper's start, 0 after
- * a reset. Another pid's: a child made without the atfork handlers (see
- * keep_image). */
-static pid_t keep_pid;
-static void keep_image(void);
 
 struct ld64 { unsigned long long ino; long long off; unsigned short reclen; unsigned char type; char name[]; };
 
@@ -1843,7 +1973,7 @@ static const char *const kstate_name[] = { "none", "up", "broken" };
  * (KS_NONE); a successful "void" leaves KS_NONE. */
 static void kset(int to, const char *why)
 {
-    pthread_mutex_lock(&ksmu);
+    slock(&ksmu);
     int from = kstate;
     if (from != KS_BROKEN || to == KS_NONE) kstate = to;
     int now = kstate;
@@ -1852,7 +1982,7 @@ static void kset(int to, const char *why)
 }
 static int kget(void)
 {
-    pthread_mutex_lock(&ksmu);
+    slock(&ksmu);
     int k = kstate;
     pthread_mutex_unlock(&ksmu);
     return k;
@@ -1931,7 +2061,7 @@ static int ksend_unshare(void)
 
 static void kref_close_all(void)
 {
-    pthread_mutex_lock(&klmu);
+    slock(&klmu);
     for (int i = 0; i < n_krefs; i++) close(krefs[i].slot);
     n_krefs = 0;
     pthread_mutex_unlock(&klmu);
@@ -1984,7 +2114,7 @@ static pthread_mutex_t kdmu = PTHREAD_MUTEX_INITIALIZER;
 static int kdrops_due;  /* kdrops is not empty: the keeper does them without a request */
 static void kdrop_later(int slot)
 {
-    pthread_mutex_lock(&kdmu);
+    slock(&kdmu);
     (void)TRY_PUSH(kdrops, slot);
     __atomic_store_n(&kdrops_due, n_kdrops > 0, __ATOMIC_SEQ_CST);
     pthread_mutex_unlock(&kdmu);
@@ -2002,6 +2132,7 @@ static int kmode_p;  /* the keeper's pidfd_getfd works (else every handoff is ov
 static int lock_within(pthread_mutex_t *m, int ms)
 {
     struct timespec t0, t;
+    shim_image();
     clock_gettime(CLOCK_MONOTONIC, &t0);
     for (;;) {
         if (pthread_mutex_trylock(m) == 0) return 0;
@@ -2096,7 +2227,7 @@ static int keep_record(int g, int num, pid_t tid, char kind)
         close(g);
         return -1;
     }
-    pthread_mutex_lock(&klmu);
+    slock(&klmu);
     int lost = TRY_PUSH(krefs, ((struct kref){ g, kind }));
     pthread_mutex_unlock(&klmu);
     if (lost) close(g);
@@ -2252,7 +2383,7 @@ static void *kwhose_main(void *arg)
 static int kwhose_start(struct kwhose *w, int slot)
 {
     int d = -1;
-    pthread_mutex_lock(&klmu);
+    slock(&klmu);
     for (int i = 0; i < n_krefs; i++)
         if (krefs[i].slot == slot && krefs[i].kind == 'u') { d = fcntl(slot, F_DUPFD_CLOEXEC, 0); break; }
     pthread_mutex_unlock(&klmu);
@@ -2328,7 +2459,7 @@ static void *keeper_main(void *arg)
      * got one) goes with the thread. */
     if (!go) return NULL;
     for (;;) {
-        pthread_mutex_lock(&kqmu);
+        slock(&kqmu);
         struct kq *k = NULL;
         for (;;) {  /* a request, or drops left without one (ucopy_drop) */
             for (int q = 0; !k && q < 2; q++) if (kqs[q].taken != kqs[q].seq) k = &kqs[q];
@@ -2338,13 +2469,13 @@ static void *keeper_main(void *arg)
         struct kq r = k ? *k : (struct kq){ 0 };
         if (k) k->taken = r.seq;
         pthread_mutex_unlock(&kqmu);
-        pthread_mutex_lock(&kdmu);
+        slock(&kdmu);
         int *dr = kdrops, ndr = n_kdrops;
         kdrops = NULL, n_kdrops = cap_kdrops = 0;
         __atomic_store_n(&kdrops_due, 0, __ATOMIC_SEQ_CST);
         pthread_mutex_unlock(&kdmu);
         if (ndr) {  /* drops their askers gave up on */
-            pthread_mutex_lock(&klmu);
+            slock(&klmu);
             for (int j = 0; j < ndr; j++)
                 for (int i = 0; i < n_krefs; i++)
                     if (krefs[i].slot == dr[j]) { close(krefs[i].slot); DEL(krefs, i); break; }
@@ -2357,7 +2488,7 @@ static void *keeper_main(void *arg)
         if (r.op == KQ_KEEP) res = keep_take(pfd, r.num, r.tid, r.kind);
         else if (r.op == KQ_KEEP_S) res = ls < 0 ? -1 : keep_accept(ls, r.num, r.tid, r.kind, r.hid);
         else if (r.op == KQ_DROP) {
-            pthread_mutex_lock(&klmu);
+            slock(&klmu);
             for (int i = 0; i < n_krefs; i++)
                 if (krefs[i].slot == r.num) { close(krefs[i].slot); DEL(krefs, i); break; }
             pthread_mutex_unlock(&klmu);
@@ -2371,13 +2502,13 @@ static void *keeper_main(void *arg)
             GPUSHARE_KEEPER_DROP_HOOK();
             res = 0;
         }
-        pthread_mutex_lock(&kqmu);
+        slock(&kqmu);
         int gone = k->waiting != r.seq;  /* its asker gave up: no one will drop what it took */
         k->res = res, k->done = r.seq;
         pthread_cond_broadcast(&kq_done);
         pthread_mutex_unlock(&kqmu);
         if (gone && res >= 0 && (r.op == KQ_KEEP || r.op == KQ_KEEP_S)) {
-            pthread_mutex_lock(&klmu);
+            slock(&klmu);
             for (int i = 0; i < n_krefs; i++)
                 if (krefs[i].slot == res) { close(krefs[i].slot); DEL(krefs, i); break; }
             pthread_mutex_unlock(&klmu);
@@ -2386,7 +2517,6 @@ static void *keeper_main(void *arg)
     }
 }
 
-static void keep_atfork_register(void);
 
 /* A keeper, started if there is none (kmu held); probe: see struct
  * kstart. Its state after: KS_UP or KS_BROKEN. Without a thread, an fd
@@ -2396,7 +2526,6 @@ static void keep_atfork_register(void);
  * instead), so this process is not checkpointed. */
 static int keeper_start(int probe)
 {
-    static pthread_once_t atfork = PTHREAD_ONCE_INIT;
     int st0 = kget();
     if (st0 != KS_NONE) return st0;
     pthread_once(&kq_once, kq_init);
@@ -2412,10 +2541,10 @@ static int keeper_start(int probe)
     pthread_condattr_setclock(&ca, CLOCK_MONOTONIC);
     pthread_cond_init(&a->cv, &ca);
     pthread_condattr_destroy(&ca);
-    pthread_mutex_lock(&kqmu);  /* no request is left from a keeper "void" dropped */
+    slock(&kqmu);  /* no request is left from a keeper "void" dropped */
     for (int q = 0; q < 2; q++) kqs[q].taken = kqs[q].done = kqs[q].seq;
     pthread_mutex_unlock(&kqmu);
-    pthread_mutex_lock(&kdmu);  /* a dropped keeper's slots are not this one's */
+    slock(&kdmu);  /* a dropped keeper's slots are not this one's */
     free(kdrops);
     kdrops = NULL, n_kdrops = cap_kdrops = 0;
     __atomic_store_n(&kdrops_due, 0, __ATOMIC_SEQ_CST);
@@ -2464,18 +2593,16 @@ static int keeper_start(int probe)
     if (!pm) logf_("fd identity: no pidfd_getfd here: each fd is handed to the keeper over a socket made by a "
                    "short-lived thread with an fd table of its own");
     __atomic_add_fetch(&keep_gen, 1, __ATOMIC_SEQ_CST);
-    __atomic_store_n(&keep_pid, getpid(), __ATOMIC_SEQ_CST);
     __atomic_store_n(&keep_tid, tid, __ATOMIC_SEQ_CST);
     kset(KS_UP, NULL);
-    pthread_once(&atfork, keep_atfork_register);
     return KS_UP;
 }
 
 /* kmu: app threads wait; the control thread at most 2 s. */
 static int kmu_lock(void)
 {
-    keep_image();
-    if (!ctl_thread) return pthread_mutex_lock(&kmu);
+    shim_image();
+    if (!ctl_thread) return slock(&kmu);
     return lock_within(&kmu, 2000);
 }
 
@@ -2655,7 +2782,7 @@ static char khand_why[160];
 static pthread_mutex_t khand_mu = PTHREAD_MUTEX_INITIALIZER;
 static void mark_handoff_refused(const char *why)
 {
-    pthread_mutex_lock(&khand_mu);
+    slock(&khand_mu);
     int first = !khand_refused;
     if (first) snprintf(khand_why, sizeof(khand_why), "%s", why);
     __atomic_store_n(&khand_refused, 1, __ATOMIC_SEQ_CST);
@@ -2718,7 +2845,7 @@ static void keep_drop(int slot, unsigned gen)
  * -1 unproven (kcmp worked there and errs now). */
 static int kref_same(int fd, int slot, unsigned gen)
 {
-    keep_image();
+    shim_image();
     pid_t kt = __atomic_load_n(&keep_tid, __ATOMIC_SEQ_CST);
     if (slot < 0 || !kt || gen != __atomic_load_n(&keep_gen, __ATOMIC_SEQ_CST)) return 0;
     long r = syscall(SYS_kcmp, ktid(), kt, KCMP_FILE, fd, slot);
@@ -2738,11 +2865,11 @@ __attribute__((visibility("default"))) void nvsnap_gpushare_rdma_fd(int fd, int 
 {
     NOCANCEL;
     if (fd < 0) return;
-    keep_image();
+    shim_image();
     unsigned gen = 0;
     int ue = 0, slot = open ? keep_fd(fd, 'r', &gen, &ue) : -1, old = -1;
     unsigned ogen = 0;
-    pthread_mutex_lock(&rmu);
+    slock(&rmu);
     for (int i = 0; i < n_rrefs; i++)
         if (rrefs[i].fd == fd) { old = rrefs[i].slot, ogen = rrefs[i].gen; DEL(rrefs, i); break; }
     if (open) PUSH(rrefs, ((struct rref){ fd, slot < 0 ? -1 : slot, gen, slot == -3 ? ue : 0 }));
@@ -2754,11 +2881,11 @@ __attribute__((visibility("default"))) void nvsnap_gpushare_rdma_fd(int fd, int 
  * keeper, or kcmp denied at its start: yes (told by number, as before). */
 static int rref_ok(int fd)
 {
-    keep_image();
+    shim_image();
     if (!__atomic_load_n(&keep_tid, __ATOMIC_SEQ_CST) || __atomic_load_n(&kcmp_state, __ATOMIC_SEQ_CST) != 1) return 1;
     int slot = -1;
     unsigned gen = 0;
-    pthread_mutex_lock(&rmu);
+    slock(&rmu);
     for (int i = 0; i < n_rrefs; i++) if (rrefs[i].fd == fd) slot = rrefs[i].slot, gen = rrefs[i].gen;
     pthread_mutex_unlock(&rmu);
     return kref_same(fd, slot, gen) == 1;
@@ -2807,7 +2934,7 @@ static void ucopy_keep(int fd, struct ucopy *u)
 static void ucopy_drop(struct ucopy *u)
 {
     if (!u->kept) return;
-    keep_image();
+    shim_image();
     GPUSHARE_IMPORT_DROP_HOOK();
     if (__atomic_load_n(&keep_tid, __ATOMIC_SEQ_CST) && u->gen == __atomic_load_n(&keep_gen, __ATOMIC_SEQ_CST)) {
         kdrop_later(u->slot);
@@ -2826,7 +2953,7 @@ static void ucopy_drop(struct ucopy *u)
 #define KWHOSE_MS 120000
 static int ucopy_whose(struct ucopy *u, unsigned long long *key, int *mc, int *busy)
 {
-    keep_image();
+    shim_image();
     if (busy) *busy = 0;
     if (!u->kept || !__atomic_load_n(&keep_tid, __ATOMIC_SEQ_CST) ||
         u->gen != __atomic_load_n(&keep_gen, __ATOMIC_SEQ_CST))
@@ -2870,9 +2997,9 @@ static int ucopy_whose(struct ucopy *u, unsigned long long *key, int *mc, int *b
  * after). */
 static int keeper_health(char *why, size_t n)
 {
-    keep_image();
+    shim_image();
     if (__atomic_load_n(&khand_refused, __ATOMIC_SEQ_CST)) {
-        pthread_mutex_lock(&khand_mu);
+        slock(&khand_mu);
         snprintf(why, n, "handoff refused (%.70s)", khand_why);
         pthread_mutex_unlock(&khand_mu);
         return -1;
@@ -2904,27 +3031,20 @@ static int keeper_health(char *why, size_t n)
     return -1;
 }
 
-/* A fork child has no keeper: the parent's slots are not its references.
- * Runs in the child, before any of its threads uses the keeper (the
- * atfork child handler, or keep_image). */
+/* A fork child has no keeper: the parent's slots are not its references
+ * (shim_reset: locks there). */
 static void keep_reset(void)
 {
-    __atomic_store_n(&keep_pid, 0, __ATOMIC_SEQ_CST);
     __atomic_store_n(&keep_tid, 0, __ATOMIC_SEQ_CST);
     keep_st = 0;
     kcmp_state = 0;
     void_armed = 0;
-    pthread_mutex_init(&ksmu, NULL);  /* another thread may have held it */
-    pthread_mutex_init(&kqmu, NULL);
-    kq_init();
     memset(kqs, 0, sizeof(kqs));
     kaddr_len = 0, kmode_p = 0;
     ksenders = 0;  /* the parent's senders are not threads here */
     kwhosers = 0;  /* nor its lookups */
-    pthread_mutex_init(&khand_mu, NULL);
     khand_refused = 0;  /* the parent's refused handoff left a reference missing there, not here */
     khand_why[0] = 0;
-    pthread_mutex_init(&kdmu, NULL);
     kdrops = NULL, n_kdrops = cap_kdrops = 0;
     kdrops_due = 0;
     kstate = KS_NONE;
@@ -2932,34 +3052,6 @@ static void keep_reset(void)
     for (int i = 0; i < n_exps; i++) exps[i].slot = -1;
     for (int i = 0; i < n_imps; i++) imps[i].uc.kept = 0;  /* the parent keeper's */
     for (int i = 0; i < n_mcs; i++) mcs[i].uc.kept = 0;
-    pthread_mutex_init(&kmu, NULL);
-    pthread_mutex_init(&klmu, NULL);
-    pthread_mutex_init(&rmu, NULL);
-}
-static void keep_atfork_child(void) { keep_reset(); }
-static void keep_atfork_register(void) { pthread_atfork(NULL, NULL, keep_atfork_child); }
-
-/* A child made without the atfork handlers (_Fork, a raw clone) has its
- * parent's keeper state and no keeper: KS_UP, the parent keeper's tid
- * and slots, its queue, and locks a parent thread may have held. Its
- * first use of the keeper resets that state here, so it starts a keeper
- * of its own at once, never waits for the parent's (2 s) and breaks.
- * Every way into the keeper's state calls this before it takes any of
- * its locks (kmu_lock, start_ctl, keeper_health, kref_same, rref_ok,
- * nvsnap_gpushare_rdma_fd, ucopy_drop, ucopy_whose): in such a child, no
- * thread holds one of them before the reset. kimu is taken only there. */
-static pthread_mutex_t kimu = PTHREAD_MUTEX_INITIALIZER;
-static void keep_image(void)
-{
-    pid_t me = getpid(), k = __atomic_load_n(&keep_pid, __ATOMIC_SEQ_CST);
-    if (!k || k == me) return;
-    pthread_mutex_lock(&kimu);
-    k = __atomic_load_n(&keep_pid, __ATOMIC_SEQ_CST);
-    if (k && k != me) {
-        keep_reset();
-        logf_("fd identity: a child made without fork's handlers: the parent's keeper state is forgotten");
-    }
-    pthread_mutex_unlock(&kimu);
 }
 
 /* Each entry of directory path (getdents64: no malloc, as threads that
@@ -3099,7 +3191,7 @@ static void do_void(char *reply, size_t n, const char *arg)
      * "quiesce", and the threads that open or close verbs files are frozen;
      * klmu keeps krefs whole against the keeper's own "d" (a drop the app
      * asked for before the freeze, answered late). */
-    pthread_mutex_lock(&klmu);
+    slock(&klmu);
     int saved = n_krefs;
     if (!kt || state != 1) n_krefs = 0;
     int r = each_entry("/proc/thread-self/fd", void_one, &v);
@@ -3145,7 +3237,7 @@ static void gate_enter(struct gate *g)
         /* An app thread waits here only through an entry point, which is
          * not cancellable (NOCANCEL): cancelled in the wait it would leave
          * with gate_mu held and counted as waiting. */
-        pthread_mutex_lock(&gate_mu);
+        slock(&gate_mu);
         g->waiting++;
         while (g->closed && !g->pass) pthread_cond_wait(&gate_cv, &gate_mu);
         g->waiting--;
@@ -3206,7 +3298,7 @@ static int refuse_doomed(char *reply, size_t n)
 static void gate_open(void)
 {
     if (ibv_doomed_here) return;
-    pthread_mutex_lock(&gate_mu);
+    slock(&gate_mu);
     lgate.closed = mgate.closed = 0;
     lgate.pass = mgate.pass = 0;
     __atomic_add_fetch(&launch_gen, 1, __ATOMIC_SEQ_CST);  /* syncs running now miss what launches next */
@@ -3554,7 +3646,7 @@ static void do_touch(char *reply, size_t n, const char *args)
  * once every rank has drained at once, "quiesce" finishes. */
 static void hold_launches(void)
 {
-    pthread_mutex_lock(&gate_mu);
+    slock(&gate_mu);
     __atomic_store_n(&lgate.closed, 1, __ATOMIC_SEQ_CST);
     __atomic_store_n(&mgate.closed, 0, __ATOMIC_SEQ_CST);  /* after a "quiesce": back to holding launches only */
     mgate.pass = 0;
@@ -3584,7 +3676,7 @@ static int drained(int ms, CUresult *r)
      * between two reads is not missed. With the permit gone no launch can
      * pass the closed gate until the next "step", which needs the state
      * lock the caller holds. */
-    pthread_mutex_lock(&gate_mu);
+    slock(&gate_mu);
     int busy = lgate.pass || __atomic_load_n(&lgate.inflight, __ATOMIC_SEQ_CST);
     pthread_mutex_unlock(&gate_mu);
     if (busy) return 0;
@@ -3601,7 +3693,7 @@ static void do_poll(char *reply, size_t n, int step)
     if (refuse_doomed(reply, n)) return;
     CUresult r;
     int d = lgate.closed ? drained(step ? 20 : 2, &r) : -2;
-    pthread_mutex_lock(&gate_mu);
+    slock(&gate_mu);
     int waiting = lgate.waiting;
     if (d == 1 && step && waiting) lgate.pass = 1, pthread_cond_broadcast(&gate_cv);
     pthread_mutex_unlock(&gate_mu);
@@ -3614,7 +3706,7 @@ static void do_poll(char *reply, size_t n, int step)
         /* Wait for the launch to be taken and its call to return (it may
          * block while the launch queue is full: then a poll says busy). */
         for (int i = 0; i < 1000; i++) {
-            pthread_mutex_lock(&gate_mu);
+            slock(&gate_mu);
             int taken = !lgate.pass;
             pthread_mutex_unlock(&gate_mu);
             if (taken && !__atomic_load_n(&lgate.inflight, __ATOMIC_SEQ_CST)) break;
@@ -3885,7 +3977,7 @@ static void refuse_unkept(char *reply, size_t n)
             snprintf(reply, n, "err unkept import of handle %llu: its fd's handoff to the keeper failed (%s), so its "
                      "exporter cannot be asked", (unsigned long long)imps[i].app_h, w);
         }
-    pthread_mutex_lock(&rmu);
+    slock(&rmu);
     for (int i = 0; !reply[0] && i < n_rrefs; i++)
         if (rrefs[i].slot < 0 && rrefs[i].uerr) {
             unkept_why(rrefs[i].uerr, w, sizeof(w));
@@ -4034,7 +4126,7 @@ static void do_quiesce(char *reply, size_t n)
     /* Take back a "step" permit not used yet: no launch may pass the gate
      * once quiesce has drained (one already let through counts as
      * inflight, and gate_close waits for it). */
-    pthread_mutex_lock(&gate_mu);
+    slock(&gate_mu);
     lgate.closed = 1;
     lgate.pass = mgate.pass = 0;
     pthread_mutex_unlock(&gate_mu);
@@ -4517,7 +4609,7 @@ static void do_release(char *reply, size_t n, const char *args)
      * lmap); the saved ones are re-created at "load", new. */
     for (int i = 0; r == CUDA_SUCCESS && i < n_lmaps; i++) lmaps[i].ckpt = 1;
     if (r == CUDA_SUCCESS) {  /* our import events (see ioctl): CRIU cannot dump them */
-        pthread_mutex_lock(&imex_mu);
+        slock(&imex_mu);
         for (int i = 0; i < (int)(sizeof(evs) / sizeof(evs[0])); i++)
             if (evs[i].gen) ev_retire(i);  /* closed now, or by the last use (never waited for) */
         pthread_mutex_unlock(&imex_mu);
@@ -5394,6 +5486,7 @@ static void do_ipcget(unsigned long long base, int s)
 #define GPUSHARE_PIDFD_OPEN(pid) ((int)syscall(SYS_pidfd_open, (pid), 0))
 #endif
 static int lease_fd = -1;
+static struct fid lease_id;  /* lease_fd's (shim_fd_forget) */
 static pid_t lease_pid;
 /* The holder exited while the state lock was busy: the gates are reopened
  * once the lock is free (ctl_main retries about every 3 s: a second's wait,
@@ -5432,6 +5525,7 @@ static int lease_take(int s, char *why, size_t n)
         if (fd < 0 && !gone) snprintf(why, n, "pidfd_open: %s", strerror(errno));
     }
     if (fd >= 0) {
+        fid_set(&lease_id, fd, FID_PIDFD, (unsigned long long)c.pid);
         __atomic_store_n(&lease_fd, fd, __ATOMIC_SEQ_CST);
         lease_pid = c.pid;
         return 0;
@@ -6052,46 +6146,20 @@ static void *ctl_main(void *arg)
     return arg;
 }
 
-/* A fork child inherits the parent's listening socket and lease pidfd:
- * the shim's own fds (R1' in docs/design/GPUSHARE.md), which no code of
- * the child's uses. They are closed in the atfork child handler, before
- * fork returns to any app code, so no app file can be at those numbers
- * yet. A close at the child's first use of the shim instead could close
- * a file the child had put there meanwhile. The child starts its own
- * control thread on first use (start_ctl). A child made without the
- * atfork handlers (_Fork, a raw clone) keeps the inherited fds open:
- * start_ctl sees the pid change and forgets them (-1, never closed: the
- * child may have put its own files at those numbers by then). Only
- * close() and plain stores here: the child has one thread and may be in a
- * signal-handler-like state. */
+/* A fork child's control socket and lease are its parent's: shim_reset
+ * releases them (the fork contract), and the child's first start_ctl makes
+ * its own. */
+static struct fid listen_id;  /* listen_fd's (shim_fd_forget) */
 static pthread_mutex_t smu = PTHREAD_MUTEX_INITIALIZER;
-static void ctl_atfork_child(void)
-{
-    shim_fd_close(&listen_fd);
-    shim_fd_close(&lease_fd);
-    lease_pid = expiry_pid = 0;
-    pthread_mutex_init(&smu, NULL);  /* another thread may have held it */
-}
-static void ctl_atfork_register(void) { pthread_atfork(NULL, NULL, ctl_atfork_child); }
-
 static void start_ctl(void)
 {
-    static pthread_once_t atfork = PTHREAD_ONCE_INIT;
-    pthread_once(&atfork, ctl_atfork_register);  /* before the first fd it guards */
-    pthread_mutex_lock(&smu);
+    slock(&smu);
     if (ctl_pid != getpid()) {
         struct sockaddr_un a;
         socklen_t len = sock_addr(getpid(), &a);
-        /* Another process image's (no atfork handler ran: _Fork, a raw
-         * clone): forgotten, never closed. No control thread runs here yet,
-         * so nothing else reads them. Else ctl_atfork_child closed them. */
-        if (ctl_pid) {
-            keep_image();  /* and the parent's keeper state */
-            __atomic_store_n(&listen_fd, -1, __ATOMIC_SEQ_CST);
-            __atomic_store_n(&lease_fd, -1, __ATOMIC_SEQ_CST);
-            lease_pid = expiry_pid = 0;
-        }
-        __atomic_store_n(&listen_fd, socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0), __ATOMIC_SEQ_CST);
+        int ls = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+        fid_set(&listen_id, ls, FID_INODE, 0);
+        __atomic_store_n(&listen_fd, ls, __ATOMIC_SEQ_CST);
         pthread_t t;
         static int handled;  /* the fault handler: once per process image */
         if (!handled) handled = 1, __atomic_store_n(&fault_handler_due, 1, __ATOMIC_SEQ_CST);
@@ -6499,7 +6567,7 @@ int ucs_netlink_get_local_route_ndev_index(const struct sockaddr *sa_remote)
 static CUresult mem_export(void *sh, CUmemGenericAllocationHandle h, CUmemAllocationHandleType type,
                            unsigned long long flags)
 {
-    pthread_mutex_lock(&mu);
+    slock(&mu);
     int mc = find_mc(h);
     h = real_h(h);
     pthread_mutex_unlock(&mu);
@@ -6514,7 +6582,7 @@ static CUresult mem_export(void *sh, CUmemGenericAllocationHandle h, CUmemAlloca
         int uk = slot == -3;
         if (uk) slot = -1;
         CUdeviceptr va = 0;
-        pthread_mutex_lock(&mu);
+        slock(&mu);
         if (mc >= 0) {
             /* Ids are per creator: a re-export by an importer stays
              * unregistered, so its importers' checkpoint is refused. */
@@ -6550,7 +6618,7 @@ static CUresult mem_export(void *sh, CUmemGenericAllocationHandle h, CUmemAlloca
             hex_encode(e.fh.data, sizeof(e.fh.data), hx);
             logf_("fabric export h=%llu mc=%d %.32s", (unsigned long long)h, mc, hx);
         }
-        pthread_mutex_lock(&mu);
+        slock(&mu);
         if (mc >= 0) {
             e.id = mcs[mc].key;
             e.mc = 1;
@@ -6586,7 +6654,7 @@ static int self_export(void *os, int fab, unsigned long long *key, int *mc)
 {
     pid_t me = getpid();
     int found = 0;
-    pthread_mutex_lock(&mu);
+    slock(&mu);
     for (int i = 0; fab && !found && i < n_fexps; i++)
         if (fexps[i].id && !memcmp(fexps[i].fh.data, ((CUmemFabricHandle *)os)->data, sizeof(fexps[i].fh.data))) {
             *key = fexps[i].id; *mc = fexps[i].mc; found = me;
@@ -6623,7 +6691,7 @@ static CUresult w_import(CUmemGenericAllocationHandle *h, void *os, CUmemAllocat
     struct imp im = { .app_h = *h, .cur_h = *h, .peer = peer, .key = key, .fab = fab, .unsure = busy };
     if (!peer && fab) im.fh = *(CUmemFabricHandle *)os;
     if (!peer && !fab) ucopy_keep((int)(uintptr_t)os, &im.uc);  /* before mu (kmu); none in the app's table */
-    pthread_mutex_lock(&mu);
+    slock(&mu);
     rtn_new(im.cur_h);  /* a new import: no retain of an earlier one with this value */
     CUmemGenericAllocationHandle v = app_value(*h);
     im.app_h = v;
@@ -6664,7 +6732,7 @@ static CUresult w_map(CUdeviceptr va, size_t size, size_t off, CUmemGenericAlloc
     CUmemGenericAllocationHandle app = h;
     gate_enter(&mgate);
     __typeof__(r_map) map = REAL(r_map, "cuMemMap");  /* before mu, as mem_release */
-    pthread_mutex_lock(&mu);
+    slock(&mu);
     vop_begin(va, size);
     int i = find_imp(h), m = i < 0 ? find_mc(h) : -1, local = i < 0 && m < 0;
     if (i >= 0) h = imps[i].cur_h;
@@ -6675,7 +6743,7 @@ static CUresult w_map(CUdeviceptr va, size_t size, size_t off, CUmemGenericAlloc
     (void)TRY_PUSH(pends, ((struct pend){ id, app, h, i, m, 0, 0, agen }));  /* lost: see pend_take */
     pthread_mutex_unlock(&mu);
     CUresult r = map ? map(va, size, off, h, flags) : CUDA_ERROR_NOT_FOUND;
-    pthread_mutex_lock(&mu);
+    slock(&mu);
     int app_rel;
     unsigned long long pagen;
     if (pend_take(id, &app_rel, &pagen)) agen = pagen;
@@ -6746,11 +6814,11 @@ static void imps_trim(void)
 static CUresult mem_unmap(CUdeviceptr va, size_t size)
 {
     __typeof__(r_release) rel = REAL(r_release, "cuMemRelease");  /* before mu, as mem_release */
-    pthread_mutex_lock(&mu);
+    slock(&mu);
     vop_begin(va, size);
     pthread_mutex_unlock(&mu);
     CUresult r = REAL(r_unmap, "cuMemUnmap")(va, size);
-    pthread_mutex_lock(&mu);
+    slock(&mu);
     if (r != CUDA_SUCCESS) {
         vop_end(va, size);
         pthread_mutex_unlock(&mu);
@@ -6801,7 +6869,7 @@ static CUresult mem_release(CUmemGenericAllocationHandle h)
      * lock), and a thread in a constructor holding that lock may wait for
      * mu. */
     __typeof__(r_release) rel = REAL(r_release, "cuMemRelease");
-    pthread_mutex_lock(&mu);
+    slock(&mu);
     /* What the release changes is recorded only once the driver took it: a
      * refused release leaves every record as it was, so a retry is
      * translated and paired the same way (a reserved app value never
@@ -6914,7 +6982,7 @@ static CUresult w_set_access(CUdeviceptr va, size_t size, const CUmemAccessDesc 
     NOCANCEL;
     __typeof__(r_set_access) set = REAL(r_set_access, "cuMemSetAccess");  /* before mu, as mem_retain */
     gate_enter(&mgate);
-    pthread_mutex_lock(&mu);
+    slock(&mu);
     /* After any overlapping map in the driver has recorded itself (vops):
      * otherwise the access lands on a mapping not recorded yet, and a
      * restore maps it without the access the app set. */
@@ -6941,7 +7009,7 @@ static CUresult mem_retain(CUmemGenericAllocationHandle *h, void *addr)
      * driver has accepted is recorded before a release of the same handle
      * or the save check (xd_eligible) can run. */
     __typeof__(r_retain) ret = REAL(r_retain, "cuMemRetainAllocationHandle");  /* before mu, as mem_release */
-    pthread_mutex_lock(&mu);
+    slock(&mu);
     CUresult r = ret ? ret(h, addr) : CUDA_ERROR_NOT_FOUND;
     if (r != CUDA_SUCCESS) {
         pthread_mutex_unlock(&mu);
@@ -6987,7 +7055,7 @@ static __typeof__(&cuMemGetAllocationPropertiesFromHandle) r_props;
 static CUresult w_props(CUmemAllocationProp *p, CUmemGenericAllocationHandle h)
 {
     NOCANCEL;
-    pthread_mutex_lock(&mu);
+    slock(&mu);
     h = real_h(h);
     pthread_mutex_unlock(&mu);
     return REAL(r_props, "cuMemGetAllocationPropertiesFromHandle")(p, h);
@@ -7081,11 +7149,11 @@ static CUresult alloc_sync(CUdeviceptr *dptr, size_t size, void *caller)
     if ((r = CU(cuMemAddressReserve, &va, size, 0, 0, 0)) != CUDA_SUCCESS) goto free_h;
     if ((r = REAL(r_map, "cuMemMap")(va, size, 0, h, 0)) != CUDA_SUCCESS) goto free_va;
     CUmemAccessDesc a[MAX_DEV + 1];
-    pthread_mutex_lock(&mu);
+    slock(&mu);
     int na = valloc_access(dev, a);
     pthread_mutex_unlock(&mu);
     if ((r = REAL(r_set_access, "cuMemSetAccess")(va, size, a, na)) != CUDA_SUCCESS) goto unmap;
-    pthread_mutex_lock(&mu);
+    slock(&mu);
     rtn_new(h);
     int lost = TRY_PUSH(vallocs, ((struct valloc){ va, size, h, dev, 0, NULL, NULL }));
     pthread_mutex_unlock(&mu);
@@ -7812,7 +7880,7 @@ static CUresult w_free(CUdeviceptr va)
 /* A step of mem_free failed: keep what is done for the retry (mu not held). */
 static CUresult vfree_keep(struct vfree f, CUresult r)
 {
-    pthread_mutex_lock(&mu);
+    slock(&mu);
     (void)TRY_PUSH(vfrees, f);  /* lost (no memory): untracked, so "quiesce" refuses too */
     pthread_mutex_unlock(&mu);
     return r;
@@ -7820,7 +7888,7 @@ static CUresult vfree_keep(struct vfree f, CUresult r)
 
 static CUresult mem_free(CUdeviceptr va)
 {
-    pthread_mutex_lock(&mu);
+    slock(&mu);
     for (int k = 0; k < n_vfrees; k++)
         if (vfrees[k].va == va) {  /* a retry: do what is left */
             struct vfree f = vfrees[k];
@@ -7869,7 +7937,7 @@ static CUresult mem_free(CUdeviceptr va)
     if ((rr = REAL(r_release, "cuMemRelease")(v.h)) != CUDA_SUCCESS) return vfree_keep(f, rr);
     f.done = 2;
     if (nid) {
-        pthread_mutex_lock(&mu);
+        slock(&mu);
         for (int k = 0; k < nid; k++)
             if (n_ipc_freed < IPC_FREED_MAX && !ipc_freed_has(ids[k])) ipc_freed[n_ipc_freed++] = ids[k];
         pthread_mutex_unlock(&mu);
@@ -7883,7 +7951,7 @@ static CUresult w_ipc_get(CUipcMemHandle *out, CUdeviceptr p)
 {
     NOCANCEL;
     struct wc_ipc w = { .magic = IPC_MAGIC, .pid = getpid() };
-    pthread_mutex_lock(&mu);
+    slock(&mu);
     for (int i = 0; i < n_vallocs && !w.size; i++)
         if (p >= vallocs[i].va && p < vallocs[i].va + vallocs[i].size) {
             w.base = vallocs[i].va;
@@ -7953,7 +8021,7 @@ static CUresult w_ipc_open(CUdeviceptr *out, CUipcMemHandle hd, unsigned flags)
     CUmemAccessDesc a[MAX_DEV + 1];
     int na;
     if ((r = CU(cuCtxGetDevice, &dev)) != CUDA_SUCCESS) goto release;
-    pthread_mutex_lock(&mu);
+    slock(&mu);
     na = valloc_access(dev, a);  /* opened in this context: its peers have access too */
     pthread_mutex_unlock(&mu);
     if (na > MAX_ACC) na = MAX_ACC;
@@ -7963,7 +8031,7 @@ static CUresult w_ipc_open(CUdeviceptr *out, CUipcMemHandle hd, unsigned flags)
         REAL(r_unmap, "cuMemUnmap")(va, w.size);
         goto free_va;
     }
-    pthread_mutex_lock(&mu);
+    slock(&mu);
     /* Without its record, cuIpcCloseMemHandle would pass our VA to the
      * driver's: undo it, as an out-of-memory driver would have failed. */
     if (RESERVE(imps, 1) || RESERVE(maps, 1)) {
@@ -7993,7 +8061,7 @@ static CUresult w_ipc_close(CUdeviceptr va)
 {
     NOCANCEL;
     size_t size = 0;
-    pthread_mutex_lock(&mu);
+    slock(&mu);
     for (int i = n_maps - 1; i >= 0; i--)
         if (maps[i].ipc && maps[i].va == va) size = maps[i].size;
     pthread_mutex_unlock(&mu);
@@ -8012,7 +8080,7 @@ static CUresult w_ipc_close(CUdeviceptr va)
     __typeof__(&cuMemAddressFree) afree = (__typeof__(&cuMemAddressFree))cuda_sym("cuMemAddressFree");  /* before mu */
     CU(cuCtxSynchronize);
     gate_enter(&mgate);
-    pthread_mutex_lock(&mu);
+    slock(&mu);
     int i = n_maps - 1;
     while (i >= 0 && !(maps[i].ipc && maps[i].va == va)) i--;
     CUresult r;
@@ -8095,7 +8163,7 @@ static CUresult mem_create(CUmemGenericAllocationHandle *h, size_t size, const C
         r = REAL(r_mem_create, "cuMemCreate")(h, size, p, flags);
     }
     if (r != CUDA_SUCCESS) return r;
-    pthread_mutex_lock(&mu);
+    slock(&mu);
     /* A new allocation: the value's old one was freed. */
     rtn_new(*h);
     agen_new(*h);
@@ -8134,7 +8202,7 @@ static CUresult w_mc_create(CUmemGenericAllocationHandle *h, const CUmulticastOb
     CUresult r = REAL(r_mc_create, "cuMulticastCreate")(h, &q);
     if (r != CUDA_SUCCESS && q.handleTypes != p->handleTypes) r = REAL(r_mc_create, "cuMulticastCreate")(h, (q = *p, &q));
     if (r != CUDA_SUCCESS) return r;
-    pthread_mutex_lock(&mu);
+    slock(&mu);
     CUmemGenericAllocationHandle v = app_value(*h);
     int lost = RESERVE(mcs, 1);
     if (lost && v != *h) {  /* as in w_import */
@@ -8181,14 +8249,14 @@ static CUresult w_mc_add(CUmemGenericAllocationHandle h, CUdevice dev)
     NOCANCEL;
     CUmemGenericAllocationHandle app = h;
     gate_enter(&mgate);
-    pthread_mutex_lock(&mu);
+    slock(&mu);
     int m = find_mc(h);
     if (m < 0) m = imp_to_mc(h);
     h = m >= 0 ? mcs[m].cur_h : real_h(h);  /* real_h: an import imp_to_mc could not record */
     pthread_mutex_unlock(&mu);
     CUresult r = REAL(r_mc_add, "cuMulticastAddDevice")(h, dev);
     if (r == CUDA_SUCCESS && m >= 0) {
-        pthread_mutex_lock(&mu);
+        slock(&mu);
         if ((m = mc_at(m, app, h)) < 0) entry_gone("join", app);
         else if (mcs[m].ndev < MAX_DEV) mcs[m].devs[mcs[m].ndev++] = dev;
         pthread_mutex_unlock(&mu);
@@ -8229,7 +8297,7 @@ static CUresult mc_bind(CUmemGenericAllocationHandle mch, size_t mcoff, CUmemGen
                         size_t memoff, CUdeviceptr addr, size_t size, unsigned long long flags)
 {
     gate_enter(&mgate);
-    pthread_mutex_lock(&mu);
+    slock(&mu);
     int m = find_mc(mch);
     if (m < 0) m = imp_to_mc(mch);
     mch = m >= 0 ? mcs[m].cur_h : real_h(mch);  /* as in w_mc_add */
@@ -8247,7 +8315,7 @@ static CUresult mc_bind(CUmemGenericAllocationHandle mch, size_t mcoff, CUmemGen
     } else if (r == CUDA_SUCCESS && m >= 0) {
         CU(cuPointerGetAttribute, &dev, CU_POINTER_ATTRIBUTE_DEVICE_ORDINAL, addr);
     }
-    pthread_mutex_lock(&mu);
+    slock(&mu);
     int released = 0;  /* the app released memh while the bind was in the driver (w_release) */
     unsigned long long bagen;
     if (memh) pend_take(id, &released, &bagen);
@@ -8285,13 +8353,13 @@ static CUresult w_mc_unbind(CUmemGenericAllocationHandle mch, CUdevice dev, size
     NOCANCEL;
     CUmemGenericAllocationHandle app = mch;
     gate_enter(&mgate);
-    pthread_mutex_lock(&mu);
+    slock(&mu);
     int m = find_mc(mch);
     mch = m >= 0 ? mcs[m].cur_h : real_h(mch);  /* an import imp_to_mc could not record: as in w_mc_add */
     bindop_begin(m);
     pthread_mutex_unlock(&mu);
     CUresult r = REAL(r_mc_unbind, "cuMulticastUnbind")(mch, dev, mcoff, size);
-    pthread_mutex_lock(&mu);
+    slock(&mu);
     int k = m;
     if (r == CUDA_SUCCESS && k >= 0 && (k = mc_at(k, app, mch)) < 0) entry_gone("unbind", app);
     for (int i = n_mcbinds - 1; r == CUDA_SUCCESS && k >= 0 && i >= 0; i--)
@@ -8323,7 +8391,7 @@ static CUresult w_host_alloc(void **pp, size_t size, unsigned flags)
     /* WRITECOMBINED has no register equivalent; it only affects speed. */
     unsigned rf = (flags & CU_MEMHOSTALLOC_PORTABLE ? CU_MEMHOSTREGISTER_PORTABLE : 0) |
                   (flags & CU_MEMHOSTALLOC_DEVICEMAP ? CU_MEMHOSTREGISTER_DEVICEMAP : 0);
-    pthread_mutex_lock(&mu);
+    slock(&mu);
     CUresult r = REAL(r_host_reg, "cuMemHostRegister_v2")(p, len ? len : pg, rf);
     int lost = r == CUDA_SUCCESS && TRY_PUSH(hregs, ((struct hreg){ p, len ? len : pg, rf, 1, 0, 0 }));
     if (lost) REAL(r_host_unreg, "cuMemHostUnregister")(p);
@@ -8342,7 +8410,7 @@ static CUresult w_alloc_host(void **pp, size_t size) { return w_host_alloc(pp, s
 static CUresult w_free_host(void *p)
 {
     NOCANCEL;
-    pthread_mutex_lock(&mu);
+    slock(&mu);
     int i = 0;
     while (i < n_hregs && !(hregs[i].owned && hregs[i].p == p)) i++;
     if (i == n_hregs) {
@@ -8360,7 +8428,7 @@ static CUresult w_free_host(void *p)
 static CUresult w_host_reg(void *p, size_t size, unsigned flags)
 {
     NOCANCEL;
-    pthread_mutex_lock(&mu);
+    slock(&mu);
     CUresult r = REAL(r_host_reg, "cuMemHostRegister_v2")(p, size, flags);
     if (r == CUDA_SUCCESS) PUSH(hregs, ((struct hreg){ p, size, flags, 0, 0, 0 }));
     pthread_mutex_unlock(&mu);
@@ -8371,7 +8439,7 @@ static CUresult w_host_reg(void *p, size_t size, unsigned flags)
 static CUresult w_host_unreg(void *p)
 {
     NOCANCEL;
-    pthread_mutex_lock(&mu);
+    slock(&mu);
     CUresult r = REAL(r_host_unreg, "cuMemHostUnregister")(p);
     if (r == CUDA_SUCCESS)
         for (int i = 0; i < n_hregs; i++)
@@ -8403,7 +8471,7 @@ static CUresult peer_access(CUcontext peer, int on)
     }
     CUmemAccessDesc a = rw_on(me);
     if (!on) a.flags = CU_MEM_ACCESS_FLAGS_PROT_NONE;
-    pthread_mutex_lock(&mu);
+    slock(&mu);
     peer_acc[owner][me] = on;
     for (int i = 0; r == CUDA_SUCCESS && i < n_vallocs; i++)
         if (vallocs[i].dev == owner && !vallocs[i].dropped)
@@ -8915,3 +8983,50 @@ void *dlopen(const char *file, int mode)
 /* What holds RDMA outside libnvsnap_ibv, and NCCL's GIN and net plugins
  * (one translation unit with this file). */
 #include "nvsnap_rdma_users.c"
+
+/* The fork contract (docs/design/GPUSHARE.md): a child's shim state, all
+ * of it, unconditionally. closing: the atfork child handler (one thread),
+ * which closes each inherited shim fd that is still the shim's file; else
+ * (shim_image in a child made without the handlers, where another thread
+ * may run) they are forgotten. Only plain stores, the identity checks'
+ * fstat, open, read and close, and lock and condition initialisation. */
+static void shim_reset(int closing)
+{
+    shim_fd_forget(&listen_fd, &listen_id, NULL, closing);
+    shim_fd_forget(&lease_fd, &lease_id, NULL, closing);
+    lease_pid = expiry_pid = 0;
+    ctl_pid = 0;
+    for (int i = 0; i < (int)(sizeof(evs) / sizeof(evs[0])); i++) shim_fd_forget(&evs[i].fd, &evs[i].id, NULL, closing);
+    memset(evs, 0, sizeof(evs));
+    for (int i = 0; i < (int)(sizeof(evs) / sizeof(evs[0])); i++) evs[i].fd = -1;
+    import_ref.slot = -1;  /* the forking thread's (the others are not in the child) */
+    n_roots = 0, imex_due = 0;
+    memset(&lgate, 0, sizeof(lgate));  /* the parent's hold is not the child's */
+    memset(&mgate, 0, sizeof(mgate));
+    sync_running = sync_done = 0;
+    sync_tid = 0;
+    keep_reset();
+    pthread_mutex_t *locks[] = { &imex_mu, &untracked_mu, &mu, &sync_mu, &gate_mu, &kmu, &klmu, &ksmu,
+                                 &kqmu, &kdmu, &khand_mu, &rmu, &smu, &nccl_mu };
+    for (size_t i = 0; i < sizeof(locks) / sizeof(locks[0]); i++) pthread_mutex_init(locks[i], NULL);
+    pthread_cond_t *cvs[] = { &vop_cv, &sync_cv, &gate_cv, &bind_cv };
+    for (size_t i = 0; i < sizeof(cvs) / sizeof(cvs[0]); i++) pthread_cond_init(cvs[i], NULL);
+    kq_init();
+    kq_once = (pthread_once_t)PTHREAD_ONCE_INIT;
+}
+static void shim_atfork_child(void)
+{
+    shim_reset(1);
+    int *p = __atomic_load_n(&img, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&img_pidmode, __ATOMIC_SEQ_CST)) {
+        __atomic_store_n(&img_claim, getpid(), __ATOMIC_SEQ_CST);
+        __atomic_store_n(&img_pid, getpid(), __ATOMIC_SEQ_CST);
+    } else if (p)
+        __atomic_store_n(&p[1], 1, __ATOMIC_SEQ_CST), __atomic_store_n(&p[0], 1, __ATOMIC_SEQ_CST);
+}
+/* At load: the image page, and the shim's one atfork handler. */
+__attribute__((constructor)) static void shim_load(void)
+{
+    img_init();
+    pthread_atfork(NULL, NULL, shim_atfork_child);
+}

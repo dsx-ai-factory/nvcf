@@ -129,7 +129,7 @@ static void gin_create_enter(int s)
         __atomic_add_fetch(&gins[s].creating, 1, __ATOMIC_SEQ_CST);
         if (!__atomic_load_n(&mgate.closed, __ATOMIC_SEQ_CST)) return;
         __atomic_sub_fetch(&gins[s].creating, 1, __ATOMIC_SEQ_CST);
-        pthread_mutex_lock(&gate_mu);
+        slock(&gate_mu);
         while (mgate.closed) pthread_cond_wait(&gate_cv, &gate_mu);
         pthread_mutex_unlock(&gate_mu);
     }
@@ -139,7 +139,7 @@ static void gin_create_enter(int s)
  * for gin_refuse). */
 static void gin_create_exit(int s, nres r, int type)
 {
-    pthread_mutex_lock(&nccl_mu);
+    slock(&nccl_mu);
     if (r == 0) {
         gins[s].live++;
         gins[s].type = type;
@@ -182,7 +182,7 @@ static nres gin_destroy(int s, void *ctx)
     nres r = f(ctx);
     gin_sync(s);
     if (r == 0) {
-        pthread_mutex_lock(&nccl_mu);
+        slock(&nccl_mu);
         if (gins[s].live > 0) gins[s].live--;
         pthread_mutex_unlock(&nccl_mu);
     }
@@ -388,7 +388,7 @@ static void *gin_sym(void *handle, const char *name, void *real, int rma)
         int stale[NCCL_SLOTS] = { 0 };
         unsigned gen[NCCL_SLOTS];
         for (int i = 0; i < NCCL_SLOTS; i++) {
-            pthread_mutex_lock(&nccl_mu);
+            slock(&nccl_mu);
             const void *o = gins[i].used && !gins[i].live && !__atomic_load_n(&gins[i].creating, __ATOMIC_SEQ_CST)
                                 ? gins[i].orig : NULL;
             gen[i] = gins[i].gen;
@@ -396,7 +396,7 @@ static void *gin_sym(void *handle, const char *name, void *real, int rma)
             Dl_info di;
             stale[i] = o && o != real && !dladdr(o, &di);
         }
-        pthread_mutex_lock(&nccl_mu);
+        slock(&nccl_mu);
         int i = 0;
         while (i < NCCL_SLOTS &&
                !(gins[i].used && gins[i].orig == real && gins[i].role == role && gins[i].lay == lay))
@@ -445,7 +445,7 @@ static void net_note(void *real)
     Dl_info di;
     char path[USERS_PATH] = "";
     if (dladdr(real, &di) && di.dli_fname) snprintf(path, sizeof(path), "%s", di.dli_fname);
-    pthread_mutex_lock(&nccl_mu);
+    slock(&nccl_mu);
     int i = 0;
     while (i < n_nets && nets[i].orig != real) i++;
     if (i == n_nets && n_nets < NCCL_SLOTS) {
@@ -496,7 +496,7 @@ static void *devx_create(int s, void *ctx, const void *in, size_t inlen, void *o
         __atomic_add_fetch(&devx_creating, 1, __ATOMIC_SEQ_CST);
         if (!__atomic_load_n(&mgate.closed, __ATOMIC_SEQ_CST)) break;
         __atomic_sub_fetch(&devx_creating, 1, __ATOMIC_SEQ_CST);
-        pthread_mutex_lock(&gate_mu);
+        slock(&gate_mu);
         while (mgate.closed) pthread_cond_wait(&gate_cv, &gate_mu);
         pthread_mutex_unlock(&gate_mu);
     }
@@ -504,7 +504,7 @@ static void *devx_create(int s, void *ctx, const void *in, size_t inlen, void *o
         (void *(*)(void *, const void *, size_t, void *, size_t))devx_create_real[s];
     void *o = f(ctx, in, inlen, out, outlen);
     int e = errno;
-    pthread_mutex_lock(&nccl_mu);
+    slock(&nccl_mu);
     if (o) {
         if (n_devx_objs == cap_devx_objs) {
             int nc = cap_devx_objs ? 2 * cap_devx_objs : 64;
@@ -527,7 +527,7 @@ static void *devx_create(int s, void *ctx, const void *in, size_t inlen, void *o
 static int devx_destroy(int s, void *o)
 {
     NOCANCEL;
-    pthread_mutex_lock(&nccl_mu);
+    slock(&nccl_mu);
     for (int i = 0; i < n_devx_objs; i++)
         if (devx_objs[i].obj == o && !devx_objs[i].dying) {
             devx_objs[i].dying = 1;
@@ -536,7 +536,7 @@ static int devx_destroy(int s, void *o)
     pthread_mutex_unlock(&nccl_mu);
     int r = ((int (*)(void *))devx_destroy_real[s])(o);
     int e = errno;
-    pthread_mutex_lock(&nccl_mu);
+    slock(&nccl_mu);
     for (int i = 0; i < n_devx_objs; i++)
         if (devx_objs[i].obj == o && devx_objs[i].dying) {
             if (r) devx_objs[i].dying = 0;
@@ -567,7 +567,7 @@ static void *const devx_destroys[NCCL_SLOTS] = { devx_destroy_0, devx_destroy_1,
 static void *devx_sym(void **reals, void *const *ours, void *real)
 {
     void *out = real;
-    pthread_mutex_lock(&nccl_mu);
+    slock(&nccl_mu);
     int i = 0;
     while (i < NCCL_SLOTS && reals[i] && reals[i] != real) i++;
     if (i < NCCL_SLOTS) {
@@ -679,7 +679,7 @@ static void gin_count(struct gin_counts *c)
 {
     memset(c, 0, sizeof(*c));
     c->type = -1;
-    pthread_mutex_lock(&nccl_mu);
+    slock(&nccl_mu);
     for (int i = 0; i < NCCL_SLOTS; i++) {
         struct gin_table *g = &gins[i];
         long k = g->live + __atomic_load_n(&g->creating, __ATOMIC_SEQ_CST);
@@ -734,7 +734,7 @@ static int gin_refuse(char *reply, size_t n)
     /* DEVX objects made through dlsym: "quiesce" refused any live at its
      * start, so these were made since. Not told apart by maker here (that
      * resolves addresses, not with the state lock held). */
-    pthread_mutex_lock(&nccl_mu);
+    slock(&nccl_mu);
     long dx = n_devx_objs + __atomic_load_n(&devx_creating, __ATOMIC_SEQ_CST);
     int dxu = devx_uncounted;
     pthread_mutex_unlock(&nccl_mu);
@@ -759,7 +759,7 @@ static int nccl_refuse(char *reply, size_t n)
     struct net_plugin np[NCCL_SLOTS];
     struct devx_obj *dx = NULL;
     gin_count(&gc);
-    pthread_mutex_lock(&nccl_mu);
+    slock(&nccl_mu);
     nn = n_nets;
     memcpy(np, nets, sizeof(np));
     uncounted = devx_uncounted;

@@ -497,6 +497,88 @@ static void *evp_thread(void *arg)
     return NULL;
 }
 static void ev_wait_stage(int st) { for (int i = 0; __atomic_load_n(&ev_stage, __ATOMIC_SEQ_CST) < st && i < 10000; i++) usleep(1000); }
+
+/* "atforkorder": an app's atfork child handler, registered before the
+ * shim's (a constructor that runs first: afo_arm 1) or after it (main:
+ * afo_arm 2). It closes every inherited fd but its result pipe (at 900)
+ * and puts a pipe of its own at each of the shim's numbers (afo_num),
+ * keeping each read end (at 800 + i) so a write to it works. */
+static volatile int afo_arm, afo_num[4], afo_n;
+static ino_t afo_ino[4];
+static void afo_handler(int which)
+{
+    if (afo_arm != which) return;
+    syscall(SYS_close_range, 3U, 799U, 0U);
+    for (int i = 0; i < afo_n; i++) {
+        int p[2];
+        if (pipe(p)) continue;
+        dup2(p[0], 800 + i);
+        dup2(p[1], afo_num[i]);
+        struct stat st;
+        afo_ino[i] = fstat(afo_num[i], &st) == 0 ? st.st_ino : 0;
+        if (p[0] != 800 + i && p[0] != afo_num[i]) close(p[0]);
+        if (p[1] != afo_num[i]) close(p[1]);
+    }
+}
+static void afo_before(void) { afo_handler(1); }
+static void afo_after(void) { afo_handler(2); }
+__attribute__((constructor(101))) static void afo_register_first(void) { pthread_atfork(NULL, NULL, afo_before); }
+
+/* "forklock": a thread that holds one of the shim's locks across a fork. */
+static volatile int fl_held, fl_done;
+static void *fl_holder(void *a)
+{
+    pthread_mutex_lock(a);
+    fl_held = 1;
+    while (!fl_done) usleep(1000);
+    pthread_mutex_unlock(a);
+    return NULL;
+}
+static pthread_mutex_t *lock_named(const char *n)
+{
+    struct { const char *n; pthread_mutex_t *m; } t[] = {
+        { "mu", &mu }, { "imex_mu", &imex_mu }, { "untracked_mu", &untracked_mu }, { "sync_mu", &sync_mu },
+        { "gate_mu", &gate_mu }, { "kmu", &kmu }, { "klmu", &klmu }, { "ksmu", &ksmu }, { "kqmu", &kqmu },
+        { "kdmu", &kdmu }, { "khand_mu", &khand_mu }, { "rmu", &rmu }, { "smu", &smu }, { "nccl_mu", &nccl_mu },
+    };
+    for (size_t i = 0; i < sizeof(t) / sizeof(t[0]); i++) if (!strcmp(t[i].n, n)) return t[i].m;
+    return NULL;
+}
+/* What a fork-started worker does first: an import, an export, and its
+ * control plane (hold, quiesce, resume); "ok" or what failed, in o. */
+static void child_work(char *o, size_t n)
+{
+    CUmemAllocationProp pr = { .type = CU_MEM_ALLOCATION_TYPE_PINNED,
+                               .location = { CU_MEM_LOCATION_TYPE_DEVICE, 0 } };
+    CUmemGenericAllocationHandle h = 0, hi = 0;
+    int fd = -1;
+    int ir = imp_one(&hi);
+    int er = w_mem_create(&h, 2 << 20, &pr, 0) || w_export(&fd, h, CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR, 0);
+    imex_resubscribe();
+    start_ctl();
+    char a[160] = "", b[160] = "", c[160] = "";
+    ctl("hold", a, sizeof(a));
+    ctl("quiesce", b, sizeof(b));
+    ctl("resume", c, sizeof(c));
+    sp(a), sp(b), sp(c);
+    snprintf(o, n, "import=%d export=%d hold=%.30s quiesce=%.30s resume=%.30s", ir, er, a[0] ? a : "none",
+             b[0] ? b : "none", c[0] ? c : "none");
+}
+/* Wait for a child's line on fd r (killed and reported if it takes more
+ * than secs): its exit status in *st, or -1 when it hung. */
+static int child_line(pid_t k, int r, char *o, size_t n, int secs, int *st)
+{
+    struct pollfd pw = { r, POLLIN, 0 };
+    if (poll(&pw, 1, secs * 1000) != 1) {
+        kill(k, SIGKILL);
+        waitpid(k, st, 0);
+        return -1;
+    }
+    ssize_t g = read(r, o, n - 1);
+    o[g < 0 ? 0 : g] = 0;
+    waitpid(k, st, 0);
+    return 0;
+}
 static void *importer(void *arg)
 {
     CUmemGenericAllocationHandle h = 0;
@@ -952,7 +1034,7 @@ int main(int argc, char **argv)
         if (k < 0) return 3;
         if (!k) {
             close(res[0]);
-            const char *inh = kstate_name[kget()];
+            const char *inh = kstate_name[kstate];  /* as inherited: read before any shim entry resets it */
             int fd2 = -1;
             double t0 = now_s();
             int er = w_mem_create(&h2, 2 << 20, &pr, 0) || w_export(&fd2, h2, CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR, 0);
@@ -1430,6 +1512,158 @@ int main(int argc, char **argv)
         printf("%s child_status=%d parent_ctl=%d\n", o, st, r == 0 && !strncmp(rep, "ok", 2));
         return 0;
     }
+    if (!strcmp(c, "atforkorder")) {
+        /* argv[2] before|after: the app's atfork child handler runs
+         * before or after the shim's. The shim's numbers (control socket,
+         * lease pidfd, an import event) hold the app's pipes once the
+         * app's handler ran; each must be the app's pipe when fork returns
+         * in the child, and still work in the program it execs. */
+        int which = argc > 2 && !strcmp(argv[2], "after") ? 2 : 1;
+        if (which == 2) pthread_atfork(NULL, NULL, afo_after);
+        char dir[] = "/tmp/gsevXXXXXX";
+        if (ev_setup(dir)) return 3;
+        start_ctl();
+        if (ctl("hold", rep, sizeof(rep)) || strcmp(rep, "ok held")) { printf("hold=%s\n", rep); return 3; }
+        struct rm_fabric_import fp = { .pOsEvent = (uint64_t)-1 };
+        struct rm_alloc a = { .hRoot = 7, .hClass = NV00F9_MEMORY_FABRIC_IMPORT_V2, .pAllocParms = (uint64_t)(uintptr_t)&fp };
+        ioctl(ev_libcuda_fd, NV_IOC(NV_ESC_RM_ALLOC, struct rm_alloc), &a);
+        afo_num[0] = listen_fd, afo_num[1] = lease_fd, afo_num[2] = (int)(long long)fp.pOsEvent, afo_n = 3;
+        for (int i = 0; i < afo_n; i++) if (afo_num[i] < 3 || afo_num[i] >= 800) { printf("nums=bad\n"); return 3; }
+        int res[2];
+        if (pipe(res) || dup2(res[1], 900) < 0) return 3;
+        close(res[1]);
+        settled_count();
+        afo_arm = which;
+        pid_t k = fork();
+        if (k < 0) return 3;
+        if (!k) {
+            int kept = 0;
+            for (int i = 0; i < afo_n; i++) {
+                struct stat st;
+                kept += fstat(afo_num[i], &st) == 0 && st.st_ino == afo_ino[i] && afo_ino[i];
+            }
+            char o[128], cmd[160];
+            snprintf(o, sizeof(o), "child_pipes_kept=%d/%d", kept, afo_n);
+            (void)!write(900, o, strlen(o) + 1);
+            close(900);
+            snprintf(cmd, sizeof(cmd), "echo x >&%d && echo x >&%d && echo x >&%d", afo_num[0], afo_num[1], afo_num[2]);
+            execl("/bin/sh", "sh", "-c", cmd, (char *)NULL);
+            _exit(127);
+        }
+        afo_arm = 0;
+        close(900);
+        char o[128] = "";
+        int st = 0;
+        if (child_line(k, res[0], o, sizeof(o), 30, &st) < 0) { printf("child=hung\n"); ctl("resume", rep, sizeof(rep)); return 0; }
+        ctl("resume", rep, sizeof(rep));
+        printf("order=%s nums=%d,%d,%d %s exec_status=%d\n", which == 1 ? "before" : "after", afo_num[0], afo_num[1],
+               afo_num[2], o, WIFEXITED(st) ? WEXITSTATUS(st) : 128 + WTERMSIG(st));
+        return 0;
+    }
+    if (!strcmp(c, "forklock")) {
+        /* argv[2] a lock of the shim's, argv[3] fork|rawfork: another
+         * thread holds the lock across the fork, before the first import
+         * (the keeper has not started). The child must import, export and
+         * answer its control plane without waiting for the lock. */
+        pthread_mutex_t *m = argc > 2 ? lock_named(argv[2]) : NULL;
+        int raw = argc > 3 && !strcmp(argv[3], "rawfork");
+        if (!m) return 3;
+        pthread_t t;
+        pthread_create(&t, NULL, fl_holder, m);
+        for (int i = 0; !fl_held && i < 5000; i++) usleep(1000);
+        int res[2];
+        if (pipe(res)) return 3;
+        extern pid_t _Fork(void);
+        pid_t k = raw ? _Fork() : fork();
+        if (k < 0) return 3;
+        if (!k) {
+            close(res[0]);
+            char o[400];
+            child_work(o, sizeof(o));
+            (void)!write(res[1], o, strlen(o) + 1);
+            _exit(0);
+        }
+        close(res[1]);
+        char o[400] = "";
+        int st = 0, hung = child_line(k, res[0], o, sizeof(o), 20, &st) < 0;
+        fl_done = 1;
+        pthread_join(t, NULL);
+        printf("lock=%s how=%s child=%s %s\n", argv[2], raw ? "rawfork" : "fork", hung ? "hung" : "done", o);
+        return 0;
+    }
+    if (!strcmp(c, "rawfork4")) {
+        /* A _Fork child (no atfork handler) whose 4 threads enter the shim
+         * at once, while a parent thread held kmu at the _Fork: one resets
+         * the child's state, the others wait for it, none blocks. */
+        pthread_t t;
+        pthread_create(&t, NULL, fl_holder, &kmu);
+        for (int i = 0; !fl_held && i < 5000; i++) usleep(1000);
+        int res[2];
+        if (pipe(res)) return 3;
+        extern pid_t _Fork(void);
+        pid_t k = _Fork();
+        if (k < 0) return 3;
+        if (!k) {
+            close(res[0]);
+            static volatile int go;
+            static int ok[4];
+            void *w4(void *a) {
+                long i = (long)a;
+                while (!go) {}
+                CUmemAllocationProp pr = { .type = CU_MEM_ALLOCATION_TYPE_PINNED,
+                                           .location = { CU_MEM_LOCATION_TYPE_DEVICE, 0 } };
+                CUmemGenericAllocationHandle h = 0, hi = 0;
+                int fd = -1;
+                ok[i] = !imp_one(&hi) && !w_mem_create(&h, 2 << 20, &pr, 0) &&
+                        !w_export(&fd, h, CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR, 0);
+                return NULL;
+            }
+            pthread_t w[4];
+            for (long i = 0; i < 4; i++) pthread_create(&w[i], NULL, w4, (void *)i);
+            go = 1;
+            for (int i = 0; i < 4; i++) pthread_join(w[i], NULL);
+            char o[128];
+            snprintf(o, sizeof(o), "threads_ok=%d", ok[0] + ok[1] + ok[2] + ok[3]);
+            (void)!write(res[1], o, strlen(o) + 1);
+            _exit(0);
+        }
+        close(res[1]);
+        char o[128] = "";
+        int st = 0, hung = child_line(k, res[0], o, sizeof(o), 20, &st) < 0;
+        fl_done = 1;
+        pthread_join(t, NULL);
+        printf("child=%s %s\n", hung ? "hung" : "done", o);
+        return 0;
+    }
+    if (!strcmp(c, "evfork")) {
+        /* An import event exists; the app forks: the child's inherited
+         * copy is closed before fork returns (review of 118d552af, G3). */
+        char dir[] = "/tmp/gsevXXXXXX";
+        if (ev_setup(dir)) return 3;
+        start_ctl();
+        pthread_t t;
+        pthread_create(&t, NULL, ev_thread, NULL);
+        ev_wait_stage(1);
+        int e = ev_num, res[2];
+        if (pipe(res)) return 3;
+        pid_t k = fork();
+        if (!k) {
+            int dev = 0;
+            for (int f = 3; f < 1024; f++) dev += fcntl(f, F_GETFD) >= 0 && link_is(f, ev_dev);
+            char o[160];
+            snprintf(o, sizeof(o), "child_event_open=%d child_dev_files=%d", fcntl(e, F_GETFD) >= 0, dev);
+            (void)!write(res[1], o, strlen(o) + 1);
+            _exit(0);
+        }
+        char o[160] = "";
+        waitpid(k, NULL, 0);
+        (void)!read(res[0], o, sizeof(o) - 1);
+        __atomic_store_n(&ev_stage, 2, __ATOMIC_SEQ_CST);
+        ev_wait_stage(3);
+        pthread_join(t, NULL);
+        printf("event=%d parent_open=%d %s\n", e, fcntl(e, F_GETFD) >= 0, o);
+        return 0;
+    }
     return 2;
 }
 '''
@@ -1849,9 +2083,10 @@ class ImportKeeper(unittest.TestCase):
             return [n for p, n in funcs if p < pos][-1]
         uses = [(func_at(m.start()), src[src.rfind("\n", 0, m.start()):src.find("\n", m.end())].strip())
                 for m in re.finditer(r"\bevs\[[^]]*\]\.fd\b", src)]
-        self.assertEqual({f for f, _ in uses}, {"ev_use", "ev_drop", "ev_retire", "import_event"},
+        self.assertEqual({f for f, _ in uses}, {"ev_use", "ev_drop", "ev_retire", "import_event", "shim_reset"},
                          "the IMEX event's number is read outside its helpers: %s" % uses)
-        self.assertTrue(all(re.search(r"__atomic_(load|store)_n\(&evs\[|shim_fd_close\(&evs\[", l) for _, l in uses),
+        self.assertTrue(all(re.search(r"__atomic_(load|store)_n\(&evs\[|shim_fd_(close|forget)\(&evs\[|evs\[i\]\.fd = -1;", l)
+                            for _, l in uses),
                         "the IMEX event's number used other than loaded, stored or closed by shim_fd_close: %s" % uses)
         for m in re.finditer(r"\brrefs\[[^]]*\]\.fd\b", src):
             stmt = src[max(src.rfind(c, 0, m.start()) for c in ";{}") + 1:src.find(";", m.end())]
@@ -1860,6 +2095,53 @@ class ImportKeeper(unittest.TestCase):
         ibv = self._c_source("nvsnap_ibv.c")
         self.assertEqual(re.findall(r"c->v\.(?:cmd|async)_fd = ([^;]*);", ibv), ["-1", "-1"])
         self.assertNotRegex(src, r"\bimport_ev\b", "a thread-local copy of the IMEX event's number came back")
+
+    # The fork contract (docs/design/GPUSHARE.md).
+
+    def test_an_app_atfork_handler_before_or_after_the_shims_keeps_its_files(self):
+        """An app's atfork child handler, registered before or after the
+        shim's, closes every inherited fd and puts pipes at the shim's
+        numbers (control socket, lease pidfd, import event). The shim's
+        handler closes only a number that is still its own file: each pipe
+        is the app's when fork returns and works in the exec'd shell
+        (external review of 118d552af, P1)."""
+        for order in ("before", "after"):
+            out = self.probe("atforkorder", order)
+            self.assertEqual(out.get("child_pipes_kept"), "3/3", "%s: %s" % (order, out))
+            self.assertEqual(out.get("exec_status"), "0", "%s: the exec'd shell lost a pipe: %s" % (order, out))
+
+    LOCKS = ("mu", "imex_mu", "untracked_mu", "sync_mu", "gate_mu", "kmu", "klmu", "ksmu", "kqmu", "kdmu", "khand_mu",
+             "rmu", "smu", "nccl_mu")
+
+    def test_a_fork_while_another_thread_holds_any_shim_lock_never_blocks_the_child(self):
+        """fork and _Fork while another thread holds each lock of the
+        shim's, before the first import (the keeper has not started): the
+        child imports, exports, holds, quiesces and resumes within 20 s
+        (external review of 118d552af: kmu at fork; F5; G5)."""
+        bad = []
+        for lock in self.LOCKS:
+            for how in ("fork", "rawfork"):
+                out = self.probe("forklock", lock, how)
+                if out.get("child") != "done" or out.get("import") != "0" or out.get("export") != "0" or \
+                        not out.get("hold", "").startswith("ok") or out.get("quiesce", "none") == "none" or \
+                        not out.get("resume", "").startswith("ok"):
+                    bad.append(out)
+        self.assertEqual(bad, [], "a fork child blocked on, or failed past, an inherited lock")
+
+    def test_threads_of_a_raw_fork_child_enter_the_shim_at_once(self):
+        """Four threads of a _Fork child enter the shim at once, kmu held in
+        the parent at the _Fork: one resets, the others wait, all work
+        (review of 118d552af, G5)."""
+        for _ in range(20):
+            out = self.probe("rawfork4")
+            self.assertEqual((out.get("child"), out.get("threads_ok")), ("done", "4"), out)
+
+    def test_a_fork_child_closes_its_inherited_import_events(self):
+        """The child's copy of an import event is closed before fork
+        returns (review of 118d552af, G3)."""
+        out = self.probe("evfork")
+        # child_dev_files: the device files left, libcuda's own (1) only.
+        self.assertEqual((out["parent_open"], out["child_event_open"], out["child_dev_files"]), ("1", "0", "1"), out)
 
     def test_child_without_atfork_handlers_forgets_the_inherited_lease(self):
         """_Fork runs no atfork handler: the child's first start_ctl sees the
