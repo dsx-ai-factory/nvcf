@@ -342,12 +342,12 @@ func (w *writeFaults) followUp(a k8stesting.Action) error {
 		return nil
 	}
 	name := ""
-	switch t := a.(type) {
-	case k8stesting.GetAction:
+	switch a.GetVerb() {
+	case "get":
 		if w.nextVerb != "get" {
 			return nil
 		}
-		name = t.GetName()
+		name = a.(k8stesting.GetAction).GetName()
 	default:
 		k, write := writeKeyOf(a)
 		if !write || w.nextVerb != "write" {

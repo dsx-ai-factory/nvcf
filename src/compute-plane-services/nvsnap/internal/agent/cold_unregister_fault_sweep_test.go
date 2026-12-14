@@ -15,6 +15,7 @@ import (
 	"context"
 	"fmt"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -131,6 +132,12 @@ func TestColdUnregisterFaultSweep(t *testing.T) {
 // A persistent failure of every write over 50 sweeps: each sweep makes
 // the same bounded number of calls, and nothing is reported removed.
 func TestColdUnregisterFaultSweep_APersistentFailureStaysBounded(t *testing.T) {
+	// Execute the retry timers on a virtual clock. Scheduler delay on
+	// the host must not change the number of attempts in a sweep.
+	synctest.Test(t, persistentColdUnregisterFailure)
+}
+
+func persistentColdUnregisterFailure(t *testing.T) {
 	setDeleteRetry(t, time.Millisecond, time.Millisecond, 3*time.Millisecond)
 	ctx := context.Background()
 	n, kc, ph := coldBed(t)
@@ -156,7 +163,9 @@ func TestColdUnregisterFaultSweep_APersistentFailureStaysBounded(t *testing.T) {
 		per = append(per, calls-before)
 	}
 	for _, c := range per {
-		if c != per[0] || c == 0 {
+		// Registration list and delete, then one pod delete at each
+		// of 0, 1, 2 and 3 ms (the deadline is inclusive).
+		if c != 6 {
 			t.Fatalf("calls per sweep %v: want flat and bounded", per)
 		}
 	}
