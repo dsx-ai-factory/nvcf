@@ -64,10 +64,11 @@ func TestCachedirDelayedEndNeverWritesThroughALaterClaim(t *testing.T) {
 // is this capture's. Asked again instead, the next claim would carry a
 // new token, find the rank capturing under the first, and leave it to
 // go stale. With no write committed, the claim is still contended and
-// asked again.
+// asked again. With another node's claim committed last, the rank is
+// that node's: not this claim's, and not asked again.
 func TestCachedirLastConflictCommittedIsOurs(t *testing.T) {
-	for _, committed := range []bool{true, false} {
-		t.Run(map[bool]string{true: "last committed", false: "none committed"}[committed], func(t *testing.T) {
+	for _, last := range []string{"ours", "none", "another's"} {
+		t.Run(last, func(t *testing.T) {
 			fastRecordWrites(t)
 			cw := cachedirConflictWait
 			t.Cleanup(func() { cachedirConflictWait = cw })
@@ -75,8 +76,12 @@ func TestCachedirLastConflictCommittedIsOurs(t *testing.T) {
 			a, cs := fallbackAgent(t, record(cachedirRecordName("k"), map[string]string{"rank.1": cachedirComplete, "node.1": "n1"}))
 			writes := 0
 			cs.PrependReactor("*", "configmaps", recordWrites("k", func(cm *corev1.ConfigMap) (bool, runtime.Object, error) {
-				if writes++; committed && writes == cachedirConflictAttempts {
-					if err := cs.Tracker().Update(configMapsGVR, cm.DeepCopy(), a.criuFailedNamespace()); err != nil {
+				if writes++; writes == cachedirConflictAttempts && last != "none" {
+					c := cm.DeepCopy()
+					if last == "another's" {
+						c.Data["node.0"], c.Data["claim.0"] = "n1", "n1-claim"
+					}
+					if err := cs.Tracker().Update(configMapsGVR, c, a.criuFailedNamespace()); err != nil {
 						t.Fatalf("commit: %v", err)
 					}
 				}
@@ -87,14 +92,19 @@ func TestCachedirLastConflictCommittedIsOurs(t *testing.T) {
 				t.Fatalf("%d writes, want %d", writes, cachedirConflictAttempts)
 			}
 			d := getRecord(t, a, cachedirRecordName("k"))
-			if !committed {
+			switch last {
+			case "none":
 				if tok != "" || !cachedirClaimAgain(err) || d["rank.0"] != "" {
 					t.Fatalf("no write committed: %q %v, record %v; want contended and asked again", tok, err, d)
 				}
-				return
-			}
-			if err != nil || tok == "" || d["claim.0"] != tok || d["rank.0"] != cachedirCapturing {
-				t.Fatalf("the committed claim: %q %v, record %v; want it this capture's", tok, err, d)
+			case "another's":
+				if tok != "" || err != nil || d["claim.0"] != "n1-claim" {
+					t.Fatalf("another node's claim committed: %q %v, record %v; want not claimed, no error", tok, err, d)
+				}
+			default:
+				if err != nil || tok == "" || d["claim.0"] != tok || d["rank.0"] != cachedirCapturing {
+					t.Fatalf("the committed claim: %q %v, record %v; want it this capture's", tok, err, d)
+				}
 			}
 		})
 	}
