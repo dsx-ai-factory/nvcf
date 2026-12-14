@@ -325,7 +325,7 @@ func TestS3WriterRecordsOnlyTheGenerationItWrote(t *testing.T) {
 	beforeCachedirRecord = func(string) error {
 		written, _ = cachedirGeneration(filepath.Join(a.config.CheckpointDir, id))
 		// The fetch, past its record re-read (G0), takes the lock now.
-		if err := a.installStagedCachedir(id, staged, g0); err != nil {
+		if err := a.installStagedCachedir(id, staged, g0, recordNames(g0)); err != nil {
 			t.Fatalf("install: %v", err)
 		}
 		return nil
@@ -409,7 +409,7 @@ func TestS3TakeoverDropsOnlyWhatTheWriterWrote(t *testing.T) {
 	}
 	defer func(g func(string) error) { beforeCachedirRecord = g }(beforeCachedirRecord)
 	beforeCachedirRecord = func(string) error {
-		if err := a.installStagedCachedir(id, staged, g0); err != nil {
+		if err := a.installStagedCachedir(id, staged, g0, recordNames(g0)); err != nil {
 			t.Fatalf("install: %v", err)
 		}
 		cms := a.kubeClient.CoreV1().ConfigMaps(a.criuFailedNamespace())

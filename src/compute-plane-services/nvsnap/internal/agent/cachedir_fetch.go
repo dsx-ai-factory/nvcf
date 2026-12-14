@@ -388,13 +388,10 @@ func (a *Agent) ensureCachedirLocal(ctx context.Context, id string) error {
 	if err := a.ensureLocalIn(ctx, stage, id, false); err != nil {
 		return err
 	}
-	// The record again, as it is now: a recapture recorded during the
-	// download supersedes what was downloaded.
-	now, err := a.recordedCachedirGeneration(ctx, id)
-	if err != nil {
-		return fmt.Errorf("capture %s is not installed: %w", id, err)
-	}
-	if err := a.installStagedCachedir(id, filepath.Join(stage, id), now); err != nil {
+	// Installed only if the record, read again under the writer's lock,
+	// still names what was downloaded (installStagedCachedir).
+	recorded := func() (string, error) { return a.recordedCachedirGeneration(ctx, id) }
+	if err := a.installStagedCachedir(id, filepath.Join(stage, id), want, recorded); err != nil {
 		return err
 	}
 	// A source only once the capture is published here.
@@ -413,9 +410,15 @@ func (a *Agent) ensureCachedirLocal(ctx context.Context, id string) error {
 // checked before anything in the directory changes, and the directory
 // again before it is marked (publishCachedirLocked).
 //
-// Both are of generation want, the recorded one: a directory holding
-// another is replaced, and a staged capture of another is refused.
-func (a *Agent) installStagedCachedir(id, staged, want string) error {
+// The install is decided under the lock, which the writer holds while it
+// writes, on the record as read there (recorded): it goes on only when the
+// record still names want, the generation downloaded. A download of a
+// generation the record no longer names (released, and recaptured on this
+// node meanwhile) changes nothing: a complete generation the record names
+// is never replaced by one it does not name. A directory holding another
+// generation, not named, is replaced; a staged capture of another than
+// want is refused.
+func (a *Agent) installStagedCachedir(id, staged, want string, recorded func() (string, error)) error {
 	var invalid error
 	var invalidGen string
 	defer func() {
@@ -424,11 +427,21 @@ func (a *Agent) installStagedCachedir(id, staged, want string) error {
 		}
 	}()
 	defer lockCachedirDir(id)()
+	now, err := recorded()
+	cachedirInstallRecordRead(id)
+	if err != nil {
+		return fmt.Errorf("capture %s is not installed: %w", id, err)
+	}
 	dir := filepath.Join(a.config.CheckpointDir, id)
+	// The directory already holds, whole, what the record names (a writer
+	// or another fetch came first): kept, and the download dropped.
 	if _, err := validCachedirCapture(dir); err == nil {
-		if gen, gerr := cachedirGeneration(dir); gerr == nil && gen == want {
-			return a.publishCachedirLocked(id, want)
+		if gen, gerr := cachedirGeneration(dir); gerr == nil && gen == now {
+			return a.publishCachedirLocked(id, now)
 		}
+	}
+	if now != want {
+		return fmt.Errorf("capture %s is not installed: the record names generation %s, the download is of %s", id, now, want)
 	}
 	if gen, err := cachedirGeneration(staged); err != nil || gen != want {
 		return fmt.Errorf("the fetched capture is of generation %q, the record names %q (%v)", gen, want, err)
@@ -544,3 +557,7 @@ func forgetCachedirDir(dir string) {
 		})
 	}
 }
+
+// cachedirInstallRecordRead runs right after the record read that decides
+// an install, under the capture's directory lock; a test acts there.
+var cachedirInstallRecordRead = func(string) {}

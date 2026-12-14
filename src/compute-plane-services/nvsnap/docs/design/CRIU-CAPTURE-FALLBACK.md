@@ -210,8 +210,9 @@ published, served or installed.
 The capture is served and fetched like any CRIU checkpoint: the node's nvstor-peer serve pods serve it, and
 `EnsureLocal` fetches it (rails for a large one, HTTP peers for a small one), taking the manifest as completion as it
 takes CRIU's `inventory.img`. A fetch brings only the generation the record names: it asks peers for that generation
-(a peer holding another answers 409), refuses a manifest of another, and installs the staged copy only if the record
-still names its generation after the download. A held copy of a superseded generation loses its ready marker and is
+(a peer holding another answers 409), refuses a manifest of another, and installs the staged copy only if the record,
+read again under the capture's directory lock (which the writer holds while it writes), still names its generation.
+A complete generation the record names is never replaced by a download of one it no longer names. A held copy of a superseded generation loses its ready marker and is
 fetched again; while the record names no generation (the rank is being captured again), a node withdraws its marker.
 
 The generation the record names, read at admission, is the only gate of a seed. The webhook passes it to the seed

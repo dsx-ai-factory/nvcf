@@ -296,7 +296,7 @@ func TestCachedirInstallKeepsAWholeCapture(t *testing.T) {
 		t.Fatal(err)
 	}
 	// The record names the writer's capture, the one the directory holds.
-	if err := a.installStagedCachedir(id, filepath.Join(other.config.CheckpointDir, id), genOf(t, filepath.Join(a.config.CheckpointDir, id))); err != nil {
+	if err := a.installStagedCachedir(id, filepath.Join(other.config.CheckpointDir, id), genOf(t, filepath.Join(a.config.CheckpointDir, id)), recordNames(genOf(t, filepath.Join(a.config.CheckpointDir, id)))); err != nil {
 		t.Fatal(err)
 	}
 	assertPublishedWhole(t, a, id)
@@ -519,7 +519,7 @@ func TestConcurrentSafeCachedirInstallWaitsForTheDirectoryLock(t *testing.T) {
 	unlock := lockCachedirDir(id)
 	installed := make(chan error, 1)
 	go func() {
-		installed <- a.installStagedCachedir(id, filepath.Join(src.config.CheckpointDir, id), genOf(t, filepath.Join(src.config.CheckpointDir, id)))
+		installed <- a.installStagedCachedir(id, filepath.Join(src.config.CheckpointDir, id), genOf(t, filepath.Join(src.config.CheckpointDir, id)), recordNames(genOf(t, filepath.Join(src.config.CheckpointDir, id))))
 	}()
 	select {
 	case err := <-installed:
