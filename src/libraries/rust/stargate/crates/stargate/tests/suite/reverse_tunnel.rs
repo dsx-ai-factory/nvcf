@@ -1106,10 +1106,9 @@ impl RetiringRouter {
     }
 }
 
-/// A router that leaves Pylon's topology, as in a router rollout, loses the
-/// registration. While a stream on its tunnel drains, Pylon still registers
-/// with a router that joins, and the stream finishes after the 5 s that Pylon
-/// used to allow a retired router.
+/// A router that leaves Pylon's topology, for example when it turns unready,
+/// loses the registration. While a stream on its tunnel drains, Pylon still
+/// registers with a router that joins, and the stream finishes.
 #[tokio::test]
 async fn retired_router_drains_while_pylon_follows_the_topology() {
     let mut fixture = RetiringRouter::start("rt-retire").await;

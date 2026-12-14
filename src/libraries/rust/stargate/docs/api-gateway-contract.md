@@ -298,11 +298,17 @@ timeout from its inference stop pause. To check the timeout, read the
 of `timed_out` with `requests_cut_off` above 0 means requests were still
 running when the timeout expired, so the timeout is too short.
 
-A router that leaves Pylon's discovery topology, for example during a router
-rollout, gets the same drain: Pylon closes that registration, then drains the
-router's tunnel within the same timeout, counted from when the router left.
+A router that leaves Pylon's discovery topology, for example when it turns
+unready, gets the same drain: Pylon closes that registration, then drains the
+router's tunnel for up to the same timeout, counted from when the router left.
 Pylon keeps following topology changes meanwhile, and SIGTERM also waits for
-these drains.
+these drains. Each drain ends with a `retired router drain finished` line that
+names the router's `endpoint` and an `outcome` of `completed` or `timed_out`.
+Over raw QUIC, the timeout bounds only Pylon's wait here: a request still
+running when it expires keeps running until it finishes.
+
+Over HTTP/3 and WebTransport tunnels, both drains close the tunnel when the
+accept window ends, which cuts requests still in flight.
 
 Gateway rules:
 

@@ -89,9 +89,8 @@ async fn run_registration_supervisor(
             .published_routers()
             .cloned()
             .unwrap_or_default();
-        let retired_tasks = per_router_tasks
+        let retired_routers = per_router_tasks
             .extract_if(|router, _| !desired_routers.contains(router))
-            .map(|(_, task)| task)
             .collect::<Vec<_>>();
 
         for router in &desired_routers {
@@ -109,11 +108,8 @@ async fn run_registration_supervisor(
             }
         }
         // Streams to new routers start before the retired ones begin draining.
-        if !retired_tasks.is_empty() {
-            retired_drains.push(OwnedTask::shutdown_all(
-                retired_tasks,
-                config.shutdown_drain_timeout,
-            ));
+        for (router, task) in retired_routers {
+            retired_drains.push(drain_retired_router(router, task, config.clone()));
         }
 
         let finished = tokio::select! {
@@ -132,6 +128,39 @@ async fn run_registration_supervisor(
         config.shutdown_drain_timeout,
     );
     tokio::join!(current_drain, retired_drains.collect::<()>());
+}
+
+/// Stops a retired router's stream, which drains that router's reverse tunnel,
+/// and logs how the drain ended.
+async fn drain_retired_router(
+    router: StargateGrpcEndpoint,
+    task: OwnedTask,
+    config: Arc<RegistrationSessionConfig>,
+) {
+    let started = tokio::time::Instant::now();
+    let drain_timeout = config.shutdown_drain_timeout;
+    let completed = task.shutdown(drain_timeout).await;
+    let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let drain_timeout_ms = u64::try_from(drain_timeout.as_millis()).unwrap_or(u64::MAX);
+    if completed {
+        tracing::info!(
+            endpoint = %router,
+            cluster_id = %config.cluster_id,
+            outcome = "completed",
+            duration_ms,
+            drain_timeout_ms,
+            "retired router drain finished"
+        );
+    } else {
+        tracing::warn!(
+            endpoint = %router,
+            cluster_id = %config.cluster_id,
+            outcome = "timed_out",
+            duration_ms,
+            drain_timeout_ms,
+            "retired router drain finished"
+        );
+    }
 }
 
 #[derive(Default)]
