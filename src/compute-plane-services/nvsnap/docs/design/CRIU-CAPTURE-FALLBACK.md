@@ -268,6 +268,15 @@ becomes current. An entry found not to be the one written after its move (anothe
 the copy before the move) fails the copy and is left as it is, out of the seed's index: a name check cannot prove, at an
 unlink, that the name is the helper's, so the helper never unlinks by name what it cannot prove it owns. A link planted on any of these paths while the seed runs is refused, never followed:
 
+The seed changes the owner or mode only of an inode it made in this run, recorded through the inode's own
+descriptor: a file written in the copy directory and renamed into place, a directory or link made there and moved
+to the name (a directory only to a free name, `RENAME_NOREPLACE`), a directory a generation seed made in its own
+tree. An entry at a name before the seed is not the helper's: a pre-existing directory is merged into and keeps its
+owner and mode, a pre-existing file or link at a copied name is replaced by rename with the seed's new inode, and the
+merge seed's root (the kubelet's directory) keeps its mode, `--keep-owners` included. Opening the copy to every
+user also skips any file with more than one link: a hard link from the cachedir to a file outside it (a sibling's
+0600 file) never inherits the opening.
+
 ```text
 <cachedir>/.nvsnap-seed/                      the helper's; refused if a link, another owner's, or writable by others
 <cachedir>/.nvsnap-seed/gen-<16 hex>/         made with mkdirat 0700; opened 0755 only when whole

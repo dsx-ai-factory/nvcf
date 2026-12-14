@@ -134,6 +134,9 @@ func TestSeed_KeepOwners(t *testing.T) {
 		}
 	}
 	seedCmd([]string{"--from", src, "--to", dst, "--index", ".nvsnap-seed-index", "--keep-owners"})
+	// The root is the kubelet's, not made by the seed: it keeps its mode
+	// (the seed changes only inodes it made in this run).
+	modes["."] = 0o777
 	for rel, want := range modes {
 		var st syscall.Stat_t
 		if err := syscall.Stat(filepath.Join(dst, rel), &st); err != nil {

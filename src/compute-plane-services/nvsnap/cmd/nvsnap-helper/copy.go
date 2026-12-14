@@ -46,6 +46,49 @@ type copyOpts struct {
 	// foreign collects the files whose name holds another writer's file
 	// once copied (errForeign): left as they are, and not the seed's.
 	foreign *[]string
+	// made collects the inodes the copy made in this run (inodes): the
+	// only ones the seed ever changes the owner or mode of. An entry that
+	// was at a name before the copy is not the helper's, and is left.
+	made inodes
+}
+
+// inodes is a set of inodes (device and number) the helper made in this
+// run, each recorded through its own descriptor: a file written in the
+// helper's copy directory and renamed into place, a directory or link
+// made there and moved to a free name, a directory a generation seed made
+// in its own tree. The owner and mode of nothing else are ever changed:
+// an entry at the name before the seed, or a file another name links to,
+// may be anyone's inode (a hard link to a file outside the cachedir).
+// Never global: inode numbers are reused.
+type inodes map[[2]uint64]bool
+
+// add records the inode open at fd; a nil set records nothing.
+func (s inodes) add(fd int) {
+	var st unix.Stat_t
+	if s != nil && unix.Fstat(fd, &st) == nil {
+		s[[2]uint64{uint64(st.Dev), st.Ino}] = true //nolint:unconvert // Dev's type differs by arch
+	}
+}
+
+// has: the inode of st was made in this run.
+func (s inodes) has(st *unix.Stat_t) bool {
+	return s[[2]uint64{uint64(st.Dev), st.Ino}] //nolint:unconvert // Dev's type differs by arch
+}
+
+// sameInode: what is at name in the directory open at dir is the inode
+// open at fd.
+func sameInode(fd, dir int, name string) error {
+	var mine, got unix.Stat_t
+	if err := unix.Fstat(fd, &mine); err != nil {
+		return err
+	}
+	if err := unix.Fstatat(dir, name, &got, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		return err
+	}
+	if got.Dev != mine.Dev || got.Ino != mine.Ino {
+		return errors.New("another inode is at the name")
+	}
+	return nil
 }
 
 // errForeign: what is at a copied file's name is not the file written.
@@ -174,20 +217,27 @@ func copyInto(src string, dst *beneath, tmp int, o copyOpts) error {
 				fail(err, true)
 				return fs.SkipAll
 			}
-			fail(setMeta(fd, info, o.exact, false), o.exact)
+			// The root is the helper's only when it made it in this run
+			// (a generation's tree); a merge seed's cachedir is not.
+			var st unix.Stat_t
+			if unix.Fstat(fd, &st) == nil && o.made.has(&st) {
+				fail(setMeta(fd, info, o.exact, false), o.exact)
+			}
 			_ = unix.Close(fd)
 		case d.IsDir():
-			if err := copyDir(dst, rel, info, o.exact); err != nil {
+			n++
+			if err := copyDir(dst, rel, tmp, fmt.Sprintf("d%d", n), info, o); err != nil {
 				fail(err, o.strict || o.exact)
 				return fs.SkipDir
 			}
 		case info.Mode()&fs.ModeSymlink != 0:
-			if err := copyLink(p, dst, rel, info, o.exact); err != nil {
+			n++
+			if err := copyLink(p, dst, rel, tmp, fmt.Sprintf("l%d", n), info, o); err != nil {
 				fail(err, o.strict || o.exact)
 			}
 		case info.Mode().IsRegular():
 			n++
-			if err := copyFileInto(p, dst, rel, tmp, fmt.Sprintf("f%d", n), info, o.exact); err != nil {
+			if err := copyFileInto(p, dst, rel, tmp, fmt.Sprintf("f%d", n), info, o); err != nil {
 				fmt.Fprintln(os.Stderr, "nvsnap: seed:", err)
 				if errors.Is(err, errForeign) && o.foreign != nil {
 					*o.foreign = append(*o.foreign, rel)
@@ -204,29 +254,50 @@ func copyInto(src string, dst *beneath, tmp int, o copyOpts) error {
 	return first
 }
 
-// copyDir makes directory rel under dst (or finds it there), never
-// through a link, and gives it its source's owner and mode.
-func copyDir(dst *beneath, rel string, info fs.FileInfo, exact bool) error {
+// copyDir makes directory rel under dst, never through a link: made as
+// name in tmp and moved to rel only while no entry is there
+// (RENAME_NOREPLACE), then given its source's owner and mode through its
+// own descriptor. A directory already at rel is merged into and left as
+// it is: it is not the helper's, and its owner and mode are not changed.
+func copyDir(dst *beneath, rel string, tmp int, name string, info fs.FileInfo, o copyOpts) error {
 	parent, base, err := dst.parent(rel)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = unix.Close(parent) }()
-	if err := unix.Mkdirat(parent, base, uint32(info.Mode().Perm()|0o700)); err != nil && !errors.Is(err, unix.EEXIST) {
-		return &fs.PathError{Op: "mkdirat", Path: rel, Err: err}
+	if err := unix.Mkdirat(tmp, name, uint32(info.Mode().Perm()|0o700)); err != nil {
+		return &fs.PathError{Op: "mkdirat", Path: name, Err: err}
 	}
-	atWriterCheck("copy-dir", parent, base)
-	fd, err := noLinkAt(parent, base, unix.O_RDONLY|unix.O_DIRECTORY)
+	fd, err := noLinkAt(tmp, name, unix.O_RDONLY|unix.O_DIRECTORY)
 	if err != nil {
-		return &fs.PathError{Op: "openat", Path: rel, Err: err}
+		_ = unix.Unlinkat(tmp, name, unix.AT_REMOVEDIR)
+		return &fs.PathError{Op: "openat", Path: name, Err: err}
 	}
 	defer func() { _ = unix.Close(fd) }()
-	return setMeta(fd, info, exact, false)
+	if err := unix.Renameat2(tmp, name, parent, base, unix.RENAME_NOREPLACE); err != nil {
+		_ = unix.Unlinkat(tmp, name, unix.AT_REMOVEDIR)
+		if !errors.Is(err, unix.EEXIST) {
+			return &fs.PathError{Op: "renameat2", Path: rel, Err: err}
+		}
+		atWriterCheck("copy-dir", parent, base)
+		there, err := noLinkAt(parent, base, unix.O_PATH|unix.O_DIRECTORY)
+		if err != nil {
+			return &fs.PathError{Op: "openat", Path: rel, Err: err}
+		}
+		return unix.Close(there)
+	}
+	atWriterCheck("copy-dir", parent, base)
+	if err := sameInode(fd, parent, base); err != nil {
+		return fmt.Errorf("%s is not the directory made, left as it is (%v)", rel, err)
+	}
+	o.made.add(fd)
+	return setMeta(fd, info, o.exact, false)
 }
 
-// copyLink makes link rel under dst with the target of the link at p, in
-// place of what is there (a directory there stays, and it fails).
-func copyLink(p string, dst *beneath, rel string, info fs.FileInfo, exact bool) error {
+// copyLink makes link rel under dst with the target of the link at p: made
+// as name in tmp and renamed over what is at rel (a directory there stays,
+// and it fails), then given its owner through its own O_PATH descriptor.
+func copyLink(p string, dst *beneath, rel string, tmp int, name string, info fs.FileInfo, o copyOpts) error {
 	target, err := os.Readlink(p)
 	if err != nil {
 		return err
@@ -236,37 +307,37 @@ func copyLink(p string, dst *beneath, rel string, info fs.FileInfo, exact bool) 
 		return err
 	}
 	defer func() { _ = unix.Close(parent) }()
-	if err := unix.Unlinkat(parent, base, 0); err != nil && !errors.Is(err, unix.ENOENT) {
-		return &fs.PathError{Op: "unlinkat", Path: rel, Err: err}
+	if err := unix.Symlinkat(target, tmp, name); err != nil {
+		return &fs.PathError{Op: "symlinkat", Path: name, Err: err}
 	}
-	if err := unix.Symlinkat(target, parent, base); err != nil {
-		return &fs.PathError{Op: "symlinkat", Path: rel, Err: err}
+	fd, err := unix.Openat(tmp, name, unix.O_PATH|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		_ = unix.Unlinkat(tmp, name, 0)
+		return &fs.PathError{Op: "openat", Path: name, Err: err}
+	}
+	defer func() { _ = unix.Close(fd) }()
+	if err := unix.Renameat(tmp, name, parent, base); err != nil {
+		_ = unix.Unlinkat(tmp, name, 0)
+		return &fs.PathError{Op: "renameat", Path: rel, Err: err}
 	}
 	atWriterCheck("copy-link", parent, base)
 	// What is at the name must be the link made, whoever runs the seed: a
-	// name another writer swapped meanwhile fails the copy.
-	fd, err := unix.Openat(parent, base, unix.O_PATH|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
-	if err != nil {
-		return &fs.PathError{Op: "openat", Path: rel, Err: err}
-	}
-	defer func() { _ = unix.Close(fd) }()
-	var st unix.Stat_t
-	if err := unix.Fstat(fd, &st); err != nil || st.Mode&unix.S_IFMT != unix.S_IFLNK {
+	// name another writer swapped meanwhile fails the copy, and is left.
+	if err := sameInode(fd, parent, base); err != nil {
 		return fmt.Errorf("%s is no longer the link made (%v)", rel, err)
 	}
-	if got, err := readlinkAt(fd, ""); err != nil || got != target {
-		return fmt.Errorf("%s is no longer the link made: %q (%v)", rel, got, err)
-	}
+	o.made.add(fd)
 	if os.Geteuid() != 0 {
 		return nil
 	}
-	return setMeta(fd, info, exact, true)
+	return setMeta(fd, info, o.exact, true)
 }
 
 // copyFileInto copies the regular file at p to rel under dst: written as
 // name in tmp, synced, given its owner, mode and times through its
 // descriptor, then renamed into place. A failure leaves rel as it was.
-func copyFileInto(p string, dst *beneath, rel string, tmp int, name string, info fs.FileInfo, exact bool) error {
+func copyFileInto(p string, dst *beneath, rel string, tmp int, name string, info fs.FileInfo, o copyOpts) error {
+	exact := o.exact
 	in, err := os.OpenFile(p, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return err
@@ -323,13 +394,10 @@ func copyFileInto(p string, dst *beneath, rel string, tmp int, name string, info
 	// (renamed over the name since, or swapped into the copy directory
 	// before the rename) is not provably this copy's at an unlink, and a
 	// check of the name cannot prove it. Never unlinked by name.
-	var mine, got unix.Stat_t
-	if err := unix.Fstat(fd, &mine); err != nil {
-		return err
-	}
-	if err := unix.Fstatat(parent, base, &got, unix.AT_SYMLINK_NOFOLLOW); err != nil || got.Dev != mine.Dev || got.Ino != mine.Ino {
+	if err := sameInode(fd, parent, base); err != nil {
 		return fmt.Errorf("%s is not the file written, left as it is (%v): %w", rel, err, errForeign)
 	}
+	o.made.add(fd)
 	return nil
 }
 
@@ -356,23 +424,30 @@ func setMeta(fd int, info fs.FileInfo, exact, link bool) error {
 
 // openToAll is openToAllAt of the directory root (openRoot: no link on
 // the way).
-func openToAll(root string) {
+func openToAll(root string, made inodes) {
 	fd, err := openRoot(root, false)
 	if err != nil {
 		return
 	}
-	openToAllAt(fd, true)
+	openToAllAt(fd, true, made)
 	_ = unix.Close(fd)
 }
 
 // openToAllAt gives every user read on the tree open at dir (for reading),
 // read, write and search on its directories, and execute on files already
-// executable by someone; a file stays writable only by its owner. The
+// executable by someone; a file stays writable only by its owner. Only
+// the inodes made in this run (made) change, and of files only those no
+// other name links to (one link): an entry that was there before the seed,
+// or a file hard linked from elsewhere, keeps its mode; directories that
+// were there are still walked for what the seed placed in them. The
 // generation root (top: dir is a seed's root) is left as it is. Every
 // change is made through a descriptor of the entry opened without
 // following a link: a link is never changed nor followed.
-func openToAllAt(dir int, top bool) {
-	_ = unix.Fchmod(dir, 0o777)
+func openToAllAt(dir int, top bool, made inodes) {
+	var dst unix.Stat_t
+	if unix.Fstat(dir, &dst) == nil && made.has(&dst) {
+		_ = unix.Fchmod(dir, 0o777)
+	}
 	names, err := dirNames(dir)
 	if err != nil {
 		return
@@ -389,7 +464,7 @@ func openToAllAt(dir int, top bool) {
 		switch st.Mode & unix.S_IFMT {
 		case unix.S_IFDIR:
 			if fd, err := noLinkAt(dir, n, unix.O_RDONLY|unix.O_DIRECTORY); err == nil {
-				openToAllAt(fd, false)
+				openToAllAt(fd, false, made)
 				_ = unix.Close(fd)
 			}
 		case unix.S_IFREG:
@@ -398,7 +473,7 @@ func openToAllAt(dir int, top bool) {
 				continue
 			}
 			var fst unix.Stat_t
-			if unix.Fstat(fd, &fst) == nil && fst.Mode&unix.S_IFMT == unix.S_IFREG {
+			if unix.Fstat(fd, &fst) == nil && fst.Mode&unix.S_IFMT == unix.S_IFREG && fst.Nlink == 1 && made.has(&fst) {
 				// Readable by any user, never writable by others.
 				m := fst.Mode&0o777&^0o022 | 0o444
 				if fst.Mode&0o111 != 0 {

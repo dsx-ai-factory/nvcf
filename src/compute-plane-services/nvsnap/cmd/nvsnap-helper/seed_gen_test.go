@@ -117,7 +117,9 @@ func TestSeedMergeLeavesTheGenerationRootAsItIs(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	openToAll(dst)
+	// Every inode under dst counts as made in this run: what keeps the
+	// root and generations as they are is that they are the root's.
+	openToAll(dst, everyInode(t, dst))
 	for _, d := range []string{root, filepath.Join(root, genPrefix+"00000000000000aa")} {
 		if fi, err := os.Stat(d); err != nil || fi.Mode().Perm() != 0o755 {
 			t.Errorf("%s: %v %v; want 0755", filepath.Base(d), fi.Mode().Perm(), err)

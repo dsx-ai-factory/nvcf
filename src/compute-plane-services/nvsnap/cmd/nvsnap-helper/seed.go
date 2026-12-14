@@ -124,6 +124,7 @@ func seedMerge(from, to, label, index string, exact bool) (copied int) {
 	defer func() { _ = unix.Close(root) }()
 	b := &beneath{fd: root}
 	var foreign []string
+	made := inodes{}
 	if from != "" {
 		if fi, err := os.Stat(from); err == nil && fi.IsDir() {
 			// Only the files copied into place: a copy that fails (the
@@ -132,13 +133,13 @@ func seedMerge(from, to, label, index string, exact bool) (copied int) {
 			// directory and renamed into place (copyTreeAt), so a native
 			// sidecar already running beside this init can neither
 			// redirect a write nor have a file of its taken for a copy.
-			if err := copyTreeAt(from, b, copyOpts{exact: exact, copied: &copied, foreign: &foreign}); err != nil {
+			if err := copyTreeAt(from, b, copyOpts{exact: exact, copied: &copied, foreign: &foreign, made: made}); err != nil {
 				fmt.Fprintln(os.Stderr, "nvsnap: seed:", err)
 			}
 		}
 	}
 	if !exact {
-		openToAllAt(root, true)
+		openToAllAt(root, true, made)
 	}
 	dir, err := fdPath(root)
 	if err != nil {
@@ -396,8 +397,12 @@ func buildGen(gfd int, o genOpts, before seedSource, m seedManifest, id []byte) 
 	}
 	tb := &beneath{fd: tfd}
 	defer tb.close()
+	// The tree is made here: it and what the seed makes in it are the
+	// only inodes the seed changes the mode of.
+	mine := inodes{}
+	mine.add(tfd)
 	cerr := withCopyDir(gfd, func(tmp int) error {
-		return copyInto(o.from, tb, tmp, copyOpts{exact: o.exact, strict: true})
+		return copyInto(o.from, tb, tmp, copyOpts{exact: o.exact, strict: true, made: mine})
 	})
 	atSeedStep("copied")
 	if why := seedProblem(before, o.marker, o.manifest, tree, cerr); why != "" {
@@ -415,7 +420,7 @@ func buildGen(gfd int, o genOpts, before seedSource, m seedManifest, id []byte) 
 		links[l] = cachedirlayout.SeedLinkTarget(l, m, root, o.consumers)
 	}
 	for _, l := range sortedKeys(links) {
-		if err := mkdirsOpen(tb, path.Dir(l)); err != nil {
+		if err := mkdirsOpen(tb, path.Dir(l), mine); err != nil {
 			return "", 0, fmt.Sprintf("link %s: %v", l, err)
 		}
 		dir, base, err := tb.parent(l)
@@ -430,14 +435,14 @@ func buildGen(gfd int, o genOpts, before seedSource, m seedManifest, id []byte) 
 		}
 	}
 	for _, c := range o.consumers {
-		if err := mkdirsOpen(tb, c); err != nil {
+		if err := mkdirsOpen(tb, c, mine); err != nil {
 			return "", 0, fmt.Sprintf("compile cache %s: %v", c, err)
 		}
 	}
 	atSeedStep("linked")
 	if !o.exact {
 		if fd, err := tb.open(".", unix.O_RDONLY|unix.O_DIRECTORY); err == nil {
-			openToAllAt(fd, false)
+			openToAllAt(fd, false, mine)
 			_ = unix.Close(fd)
 		}
 	}
@@ -508,8 +513,9 @@ func fdPath(fd int) (string, error) {
 }
 
 // mkdirsOpen makes rel's directories under the root one by one, no link
-// followed; one it makes is opened to every user (the engine adds to it).
-func mkdirsOpen(b *beneath, rel string) error {
+// followed; one it makes is opened to every user (the engine adds to it)
+// and recorded in made.
+func mkdirsOpen(b *beneath, rel string, made inodes) error {
 	if rel == "." || rel == "" {
 		return nil
 	}
@@ -524,6 +530,7 @@ func mkdirsOpen(b *beneath, rel string) error {
 			atWriterCheck("gen-dir", dir, c)
 			if fd, oerr := noLinkAt(dir, c, unix.O_RDONLY|unix.O_DIRECTORY); oerr == nil {
 				_ = unix.Fchmod(fd, 0o777)
+				made.add(fd)
 				_ = unix.Close(fd)
 			}
 		}
