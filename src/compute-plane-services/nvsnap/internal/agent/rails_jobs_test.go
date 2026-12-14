@@ -16,6 +16,9 @@ import (
 
 	"github.com/sirupsen/logrus"
 
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/toollog"
+
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -456,5 +459,59 @@ func TestStartRailsPod_LeavesNoProcess(t *testing.T) {
 			_ = syscall.Kill(pid, syscall.SIGKILL)
 			t.Errorf("the %s (pid %d) outlived the test that started it", name, pid)
 		}
+	}
+}
+
+// A failed fetch's stdout and stderr are both kept in the tool log before
+// the job's files go, and the error names the log, not the output: a
+// fetch that printed a diagnostic and no result line, one with a JSON
+// error, and an exit file the agent cannot read.
+func TestWaitRailsJob_KeepsAFailedFetchsOutput(t *testing.T) {
+	for name, c := range map[string]struct{ out, exit string }{
+		"no result line": {"stdout RAILSCANARY9 diagnostic\n", "4"},
+		"json error":     {"stdout RAILSCANARY9 progress\n" + `{"ok":false,"exit_code":4,"error":"busy","error_kind":"unavailable"}` + "\n", "4"},
+		"bad exit file":  {"stdout RAILSCANARY9 diagnostic\n", "not-a-number"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			a := &Agent{log: logrus.New()}
+			a.config.CheckpointDir = filepath.Join(dir, "ckpt")
+			a.config.ToolLogDir = filepath.Join(dir, "tool-logs")
+			a.config.NodeName = "n0"
+			a.config.Rails.JobsDir = filepath.Join(dir, "rails-jobs")
+			t.Cleanup(ConfigureToolLog(a.config))
+			if err := os.MkdirAll(a.config.Rails.JobsDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			j := railsJob{dir: a.config.Rails.JobsDir, id: "ck-1"}
+			for ext, body := range map[string]string{".out": c.out, ".log": "stderr RAILSCANARY9\n", ".exit": c.exit + "\n"} {
+				if err := os.WriteFile(j.path(ext), []byte(body), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			_, err := a.waitRailsJob(t.Context(), "rails", j, 5*time.Second)
+			if err == nil {
+				t.Fatal("a failed fetch reported success")
+			}
+			if strings.Contains(err.Error(), "RAILSCANARY9") || !strings.HasPrefix(err.Error(), "RAILS_FETCH_FAILED") {
+				t.Errorf("the error is not a coded failure free of the fetch's output: %v", err)
+			}
+			for _, ext := range []string{".out", ".log"} {
+				if _, serr := os.Stat(j.path(ext)); !os.IsNotExist(serr) {
+					t.Errorf("%s left in the jobs directory (%v)", ext, serr)
+				}
+			}
+			refs := report.RefsOf(err)
+			var kept string
+			for _, r := range refs {
+				b, _ := os.ReadFile(toollog.Path(r))
+				kept += string(b)
+			}
+			for _, want := range []string{strings.TrimSpace(c.out), "stderr RAILSCANARY9"} {
+				if !strings.Contains(kept, strings.SplitN(want, "\n", 2)[0]) {
+					t.Errorf("the logs the error names (%v) do not hold %q:\n%s", refs, want, kept)
+				}
+			}
+		})
 	}
 }

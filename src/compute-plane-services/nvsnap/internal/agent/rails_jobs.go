@@ -22,8 +22,8 @@ package agent
 // directory to other nodes: the jobs directory is a directory of its own,
 // under and around no served directory (CheckToolLogDir, and the chart's
 // loops), mounted by the agent and the rails pod alone. The agent removes
-// .out and .log as it reads them, keeping a failed fetch's stderr in the
-// tool log.
+// .out and .log as it reads them, keeping a failed fetch's stdout and
+// stderr in the tool log.
 
 import (
 	"context"
@@ -158,6 +158,18 @@ func readJobOutput(path string) []byte {
 	return b
 }
 
+// keepJobOutput keeps a failed fetch's stdout and stderr, as read, in one
+// tool log of ctx's record, and returns its ref (zero when both are
+// empty). The log keeps the head and end of what is past MaxBytes.
+func keepJobOutput(ctx context.Context, out, stderr []byte) report.LogRef {
+	if len(out) == 0 && len(stderr) == 0 {
+		return report.LogRef{}
+	}
+	b := make([]byte, 0, len(out)+len(stderr)+32)
+	b = append(append(append(b, "== stdout ==\n"...), out...), "\n== stderr ==\n"...)
+	return toollog.WriteBytes(ctx, "nvstor-peer-fetch.log", append(b, stderr...))
+}
+
 // errRailsPodGone marks a fetch whose rails pod ended or was deleted
 // before it finished.
 var errRailsPodGone = report.Sentinel(report.NewCode("RAILS_POD_GONE"), report.Msg("the rails pod running the fetch is gone"))
@@ -178,11 +190,11 @@ func (a *Agent) waitRailsJob(ctx context.Context, pod string, j railsJob, timeou
 			_ = os.Remove(j.path(".log"))
 			exit, cerr := strconv.Atoi(strings.TrimSpace(string(code)))
 			if cerr != nil {
-				return nil, fmt.Errorf("rails fetch %s: exit code %q", j.id, strings.TrimSpace(string(code)))
+				return nil, &logFileError{err: report.New(codeRailsFetchFailed, report.Msg("exit code unreadable")), ref: keepJobOutput(ctx, out, log)}
 			}
 			res, perr := parseFetchOutput(ctx, exit, string(out), "")
-			if perr != nil && len(log) > 0 {
-				perr = &logFileError{err: perr, ref: toollog.WriteBytes(ctx, "nvstor-peer-fetch.log", log)}
+			if perr != nil {
+				perr = &logFileError{err: perr, ref: keepJobOutput(ctx, out, log)}
 			}
 			return res, perr
 		}
