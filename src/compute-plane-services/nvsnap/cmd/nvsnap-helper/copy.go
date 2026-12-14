@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"syscall"
 
 	"golang.org/x/sys/unix"
@@ -265,7 +266,14 @@ func copyDir(dst *beneath, rel string, tmp int, name string, info fs.FileInfo, o
 		return err
 	}
 	defer func() { _ = unix.Close(parent) }()
-	if err := unix.Mkdirat(tmp, name, uint32(info.Mode().Perm()|0o700)); err != nil {
+	// Its mode at the mkdirat (mkdirFinal): opened to the engine (it adds
+	// to the directory), or the source's with exact (setMeta gives the
+	// rest through the descriptor).
+	mode := uint32(0o777)
+	if o.exact {
+		mode = uint32(info.Mode().Perm() | 0o700)
+	}
+	if err := mkdirFinal(tmp, name, mode); err != nil {
 		return &fs.PathError{Op: "mkdirat", Path: name, Err: err}
 	}
 	fd, err := noLinkAt(tmp, name, unix.O_RDONLY|unix.O_DIRECTORY)
@@ -274,14 +282,6 @@ func copyDir(dst *beneath, rel string, tmp int, name string, info fs.FileInfo, o
 		return &fs.PathError{Op: "openat", Path: name, Err: err}
 	}
 	defer func() { _ = unix.Close(fd) }()
-	if !o.exact {
-		// Open to the engine (it adds to the directory): its final mode,
-		// through its descriptor, before the rename.
-		if err := unix.Fchmod(fd, 0o777); err != nil {
-			_ = unix.Unlinkat(tmp, name, unix.AT_REMOVEDIR)
-			return &fs.PathError{Op: "fchmod", Path: name, Err: err}
-		}
-	}
 	if err := unix.Renameat2(tmp, name, parent, base, unix.RENAME_NOREPLACE); err != nil {
 		_ = unix.Unlinkat(tmp, name, unix.AT_REMOVEDIR)
 		if !errors.Is(err, unix.EEXIST) {
@@ -412,6 +412,20 @@ func copyFileInto(p string, dst *beneath, rel string, tmp int, name string, info
 	return nil
 }
 
+// mkdirFinal makes directory name in dir with mode, past the umask: its
+// final mode, given at the mkdirat. A mode given later by name could
+// reach a directory another writer put there meanwhile.
+func mkdirFinal(dir int, name string, mode uint32) error {
+	umaskMu.Lock()
+	defer umaskMu.Unlock()
+	old := unix.Umask(0)
+	defer unix.Umask(old)
+	return unix.Mkdirat(dir, name, mode)
+}
+
+// umaskMu serializes mkdirFinal's change of the process umask.
+var umaskMu sync.Mutex
+
 // openMode is the mode a seed opened to every user gives a file of mode
 // perm: readable by any user, writable only by its owner, executable by
 // all when executable by someone.
@@ -465,10 +479,14 @@ func openRoot(p string, create bool) (int, error) {
 	}
 	for i, c := range parts {
 		last := i == len(parts)-1
-		made := false
 		if create {
-			if err := unix.Mkdirat(dir, c, 0o777); err == nil {
-				made = true
+			// The root, when made, is opened to every user at its mkdirat;
+			// a directory on the way to it keeps the umask's mode.
+			mk := unix.Mkdirat
+			if last {
+				mk = mkdirFinal
+			}
+			if err := mk(dir, c, 0o777); err == nil {
 				atWriterCheck("root-dir", dir, c)
 			} else if !errors.Is(err, unix.EEXIST) {
 				_ = unix.Close(dir)
@@ -483,9 +501,6 @@ func openRoot(p string, create bool) (int, error) {
 		_ = unix.Close(dir)
 		if err != nil {
 			return -1, &fs.PathError{Op: "open", Path: "/" + strings.Join(parts[:i+1], "/"), Err: err}
-		}
-		if made && last {
-			_ = unix.Fchmod(next, 0o777)
 		}
 		dir = next
 	}

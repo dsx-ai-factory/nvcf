@@ -69,8 +69,9 @@ import (
 // has in the set, as the engine left it: a restored engine reopens these
 // files, and CRIU refuses any whose mode differs from the dump. Without,
 // the copy is opened to any user (it is the pod's scratch, not the shared
-// volume), each mode given through the descriptor of the entry made. With --marker it first waits for the source to be brought to
-// the node, and past --deadline copies nothing. It never fails the pod: a
+// volume), each mode given at the entry's making or through its own
+// descriptor, never by name after. With --marker it first waits for the
+// source to be brought to the node, and past --deadline copies nothing. It never fails the pod: a
 // missing or broken source leaves the cache as it was and the engine
 // compiles as it would have anyway.
 //
@@ -385,20 +386,18 @@ func buildGen(gfd int, o genOpts, before seedSource, m seedManifest, id []byte) 
 	// The tree is a directory of the generation's own, made here and
 	// opened without following; every write into it goes through it
 	// (copyInto), with copies written in a copy directory of the root.
-	if err := unix.Mkdirat(gen, genTree, 0o755); err != nil {
+	// Opened to the engine at its mkdirat (mkdirFinal), as every
+	// directory the seed makes in it is.
+	treeMode := uint32(0o777)
+	if o.exact {
+		treeMode = 0o755
+	}
+	if err := mkdirFinal(gen, genTree, treeMode); err != nil {
 		return "", 0, fmt.Sprintf("cannot make the tree: %v", err)
 	}
 	tfd, terr := noLinkAt(gen, genTree, unix.O_RDONLY|unix.O_DIRECTORY)
 	if terr != nil {
 		return "", 0, fmt.Sprintf("the copied tree is not a directory of the generation: %v", terr)
-	}
-	if !o.exact {
-		// Open to the engine, through its descriptor, as every directory
-		// the seed makes in it is when made.
-		if err := unix.Fchmod(tfd, 0o777); err != nil {
-			_ = unix.Close(tfd)
-			return "", 0, fmt.Sprintf("cannot open the tree: %v", err)
-		}
 	}
 	tb := &beneath{fd: tfd}
 	defer tb.close()
@@ -425,7 +424,7 @@ func buildGen(gfd int, o genOpts, before seedSource, m seedManifest, id []byte) 
 		links[l] = cachedirlayout.SeedLinkTarget(l, m, root)
 	}
 	for _, l := range sortedKeys(links) {
-		if err := mkdirsOpen(tb, path.Dir(l), mine); err != nil {
+		if err := mkdirsOpen(tb, path.Dir(l)); err != nil {
 			return "", 0, fmt.Sprintf("link %s: %v", l, err)
 		}
 		dir, base, err := tb.parent(l)
@@ -440,7 +439,7 @@ func buildGen(gfd int, o genOpts, before seedSource, m seedManifest, id []byte) 
 		}
 	}
 	for _, c := range o.consumers {
-		if err := mkdirsOpen(tb, c, mine); err != nil {
+		if err := mkdirsOpen(tb, c); err != nil {
 			return "", 0, fmt.Sprintf("compile cache %s: %v", c, err)
 		}
 	}
@@ -513,8 +512,8 @@ func fdPath(fd int) (string, error) {
 
 // mkdirsOpen makes rel's directories under the root one by one, no link
 // followed; one it makes is opened to every user (the engine adds to it)
-// and recorded in made.
-func mkdirsOpen(b *beneath, rel string, made inodes) error {
+// at its mkdirat (mkdirFinal).
+func mkdirsOpen(b *beneath, rel string) error {
 	if rel == "." || rel == "" {
 		return nil
 	}
@@ -524,14 +523,9 @@ func mkdirsOpen(b *beneath, rel string, made inodes) error {
 		if err != nil {
 			return err
 		}
-		err = unix.Mkdirat(dir, c, 0o777)
+		err = mkdirFinal(dir, c, 0o777)
 		if err == nil {
 			atWriterCheck("gen-dir", dir, c)
-			if fd, oerr := noLinkAt(dir, c, unix.O_RDONLY|unix.O_DIRECTORY); oerr == nil {
-				_ = unix.Fchmod(fd, 0o777)
-				made.add(fd)
-				_ = unix.Close(fd)
-			}
 		}
 		_ = unix.Close(dir)
 		if err != nil && !errors.Is(err, unix.EEXIST) {
@@ -550,12 +544,8 @@ func mkdirsOpen(b *beneath, rel string, made inodes) error {
 // directory, no link, the helper's, writable by no other user. Anything
 // else is refused.
 func openGenRoot(dfd int) (int, error) {
-	if err := unix.Mkdirat(dfd, genRootName, 0o755); err == nil {
+	if err := mkdirFinal(dfd, genRootName, 0o755); err == nil {
 		atWriterCheck("gen-root", dfd, genRootName)
-		if fd, oerr := noLinkAt(dfd, genRootName, unix.O_RDONLY|unix.O_DIRECTORY); oerr == nil {
-			_ = unix.Fchmod(fd, 0o755)
-			_ = unix.Close(fd)
-		}
 	} else if !errors.Is(err, unix.EEXIST) {
 		return -1, fmt.Errorf("cannot make the generation root: %w", err)
 	}
@@ -686,14 +676,11 @@ func linkConsumer(dfd int, c string) error {
 		}
 	}()
 	for _, p := range parts[:len(parts)-1] {
-		made := unix.Mkdirat(cur, p, 0o777) == nil
+		_ = mkdirFinal(cur, p, 0o777)
 		atWriterCheck("consumer-dir", cur, p)
 		next, err := noLinkAt(cur, p, unix.O_RDONLY|unix.O_DIRECTORY)
 		if err != nil {
 			return fmt.Errorf("%s: %w", p, err)
-		}
-		if made {
-			_ = unix.Fchmod(next, 0o777)
 		}
 		if cur != dfd {
 			_ = unix.Close(cur)
