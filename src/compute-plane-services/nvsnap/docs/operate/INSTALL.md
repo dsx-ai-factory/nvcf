@@ -101,7 +101,7 @@ pod is prepared for capture or restore, and every pod starts cold.
 | Value | Default | What it decides |
 |---|---|---|
 | `agent.captureMethod` | `cachedir` | `cachedir` captures caches and the model, of pods labelled `nvsnap.io/capture: "true"` (or picked by the election); `criu` captures the processes ([ARCHITECTURE.md §2](../ARCHITECTURE.md#2-the-two-capture-methods-and-how-one-is-chosen)) |
-| `agent.image.tag` | `v0.2.70-rminject1` | The agent build. Older than every build in [BENCHMARKS.md](../BENCHMARKS.md) and [SUPPORT.md](../SUPPORT.md), which used pre-release `v0.2.75` to `v0.2.92` builds |
+| `agent.image.tag` | `v0.2.70-rminject1` | The agent build. Older than every build in [BENCHMARKS.md](../BENCHMARKS.md) and [SUPPORT.md](../SUPPORT.md), which used pre-release `v0.2.75` to `v0.2.92` builds. The chart passes `--tool-log-dir` (and `--rails-jobs-dir` with rails on), which the default build does not have: set a build that has them, or the agent exits at start on every node |
 | `agent.criuCaptureOptIn` | `[]` | Under `criu`, which multi-pod instances are captured, by pod label (for example `function-id`); an entry without `values` opts in every pod carrying the label |
 | `webhook.injectScope` | `all` | `all` namespaces not labelled `nvsnap.io/inject=false`, or `optIn`: only namespaces labelled `nvsnap.io/inject=true` |
 | `agent.modelVolume.enabled` | `false` | One model volume per model artifact and tenant |

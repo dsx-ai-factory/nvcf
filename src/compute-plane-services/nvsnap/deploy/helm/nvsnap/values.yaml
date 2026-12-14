@@ -315,6 +315,11 @@ agent:
     # is no AppVersion fallback (see _helpers.tpl) — empty tag fails
     # the chart render with a clear error rather than templating a
     # known-broken image ref.
+    # The chart always passes --tool-log-dir (and --rails-jobs-dir with
+    # rails on): set this to a build from the change that adds them, or
+    # later. The default below predates them, and an agent without a flag
+    # exits at start (crash loop on every node). Releases pin the
+    # qualified tag here.
     tag: "v0.2.70-rminject1"
     pullPolicy: Always
 
