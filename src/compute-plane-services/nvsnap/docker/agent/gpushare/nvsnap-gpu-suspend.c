@@ -2021,12 +2021,19 @@ out:
  * refuses unless the app's threads are frozen. 0 if done or if pid has no
  * control socket; -1 otherwise (printed; void_probe has refused a library
  * that does not know "void" before any release). */
-static int void_pid(int pid, const struct frozen *f)
+/* "err unkept ..." comes only from the shim's unarmed "void" (nothing
+ * released since the last one: it refuses as "quiesce" would, on an object
+ * whose handoff to the keeper failed, such as a verbs file opened after
+ * "quiesce"). In a rollback (rollback set) nothing of that pid needs
+ * voiding, so the rollback goes on, as on "ok not released"; after a
+ * successful release the shim is armed and never answers it. */
+static int void_unarmed_refusal(const char *rep) { return !strncmp(rep, "err unkept ", 11); }
+static int void_pid(int pid, const struct frozen *f, int rollback)
 {
-    char cmd[32];
+    char cmd[32], rep[GPUSHARE_REPLY_MAX] = "";
     snprintf(cmd, sizeof(cmd), "void %d", f->keep);
-    int r = ctl_rep(pid, cmd, NULL, 0, 0);
-    return r == 0 || r == 1 ? 0 : -1;
+    int r = ctl_rep(pid, cmd, rep, sizeof(rep), 0);
+    return r == 0 || r == 1 || (rollback && void_unarmed_refusal(rep)) ? 0 : -1;
 }
 
 /* Quiesced, before the memory guard, the vote and any "release": every
@@ -2065,7 +2072,7 @@ static int void_all(const int *pids, int n)
 {
     for (int i = 0; i < n; i++) {
         struct frozen f = { 0 };
-        int fr = freeze_pid(pids[i], &f, 1), r = fr < 0 ? -1 : void_pid(pids[i], &f);
+        int fr = freeze_pid(pids[i], &f, 1), r = fr < 0 ? -1 : void_pid(pids[i], &f, 1);
         thaw(&f);
         if (fr < 0) {
             /* Cannot freeze it: enough if its own release failed, which
@@ -2073,7 +2080,7 @@ static int void_all(const int *pids, int n)
              * it refuses to void unfrozen). */
             char rep[GPUSHARE_REPLY_MAX] = "";
             int c = ctl_rep(pids[i], "void 0", rep, sizeof(rep), 0);
-            r = c == 1 || (c == 0 && !strcmp(rep, "ok not released")) ? 0 : -1;
+            r = c == 1 || (c == 0 && !strcmp(rep, "ok not released")) || void_unarmed_refusal(rep) ? 0 : -1;
         }
         if (r < 0) return -1;
     }
@@ -3158,7 +3165,7 @@ static int holder(const int *pids, int n, unsigned timeout_ms, int report_fd)
         }
     }
     for (int i = 0; shared && i < n; i++) {
-        if (void_pid(pids[i], &fz[i]) < 0) {
+        if (void_pid(pids[i], &fz[i], 0) < 0) {
             thaw_all(fz, n);
             fprintf(stderr, VOID_FAILED);
             set_result("failed", "unknown", "rollback");

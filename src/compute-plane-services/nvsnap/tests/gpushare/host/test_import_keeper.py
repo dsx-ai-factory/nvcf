@@ -2257,6 +2257,8 @@ int main(int argc, char **argv)
         char rr[GPUSHARE_REPLY_MAX] = "", q2[GPUSHARE_REPLY_MAX] = "", q3[GPUSHARE_REPLY_MAX] = "";
         int senders = __atomic_load_n(&ksenders, __ATOMIC_SEQ_CST);
         ctl("release", rr, sizeof(rr));
+        char vr[GPUSHARE_REPLY_MAX] = "";
+        ctl("void 0", vr, sizeof(vr));  /* the rollback's, nothing released (the tool's void_all) */
         ctl("resume", rep, sizeof(rep));
         ctl("hold", rep, sizeof(rep));
         ctl("quiesce", q2, sizeof(q2));
@@ -2266,9 +2268,9 @@ int main(int argc, char **argv)
         ctl("hold", rep, sizeof(rep));
         ctl("quiesce", q3, sizeof(q3));
         ctl("resume", rep, sizeof(rep));
-        sp(rr), sp(q2), sp(q3);
-        printf("env=%s senders=%d release=%.200s quiesce_while_open=%.200s quiesce_after_close=%.60s\n", env, senders, rr,
-               q2, q3);
+        sp(rr), sp(q2), sp(q3), sp(vr);
+        printf("env=%s senders=%d release=%.200s rollback_void=%.200s quiesce_while_open=%.200s quiesce_after_close=%.60s\n",
+               env, senders, rr, vr, q2, q3);
         return 0;
     }
     if (!strcmp(c, "closerace")) {
@@ -2987,6 +2989,9 @@ class ImportKeeper(unittest.TestCase):
                 self.assertEqual(out["senders"], "0", out)
                 self.assertIn("err_unkept_verbs_file", out["release"], out)
                 self.assertIn("opened_after", out["release"], out)
+                # The rollback's unarmed "void" refuses it too: the tool takes that as
+                # nothing released (test_fd_identity.py, lateverbs).
+                self.assertTrue(out["rollback_void"].startswith("err_unkept_verbs_file"), out)
                 self.assertIn("err_unkept_verbs_file", out["quiesce_while_open"], out)
                 self.assertEqual(out["quiesce_after_close"], "ok_quiesced", out)
 

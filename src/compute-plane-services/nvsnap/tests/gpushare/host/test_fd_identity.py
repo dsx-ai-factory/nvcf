@@ -1847,8 +1847,15 @@ def tstate(t):
     except FileNotFoundError:
         return None
 released = False
+# "lateverbs": NCCL opened its first verbs device after "quiesce" and the
+# "void 0" probe, with pidfd_getfd denied: the shim left it unkept
+# (test_import_keeper.py, postqrdma), so "release" refuses it, and so do the
+# unarmed "void" and every later "quiesce" while it stays open.
+UNKEPT = ('err unkept verbs file 7: its handoff to the keeper failed (opened after "quiesce" closed the gates, '
+          'when a sender could be stopped by the freeze), so it cannot be told from another file at that number')
+late = False
 def serve():
-    global released
+    global released, late
     libc.prctl(15, b"nvsnap-gpushare", 0, 0, 0)
     while True:
         c, _ = s.accept()
@@ -1864,6 +1871,11 @@ def serve():
             if "stalestart" in opts and namesake_tid:
                 t = namesake_tid[0]
                 rep += " k:%d:%d" % (t, int(tids_reply(("k", t)).rsplit(":", 1)[1]) + 1)
+        elif "lateverbs" in opts and late and verb in ("void", "quiesce", "release"):
+            rep = UNKEPT
+        elif "lateverbs" in opts and verb == "release":
+            late = True
+            rep = UNKEPT
         elif verb == "void" and "novoid" in opts:  # a library without "void"
             rep = "err unknown command"
         elif verb == "void" and "brokenkeeper" in opts:  # its keeper cannot be relied on
@@ -2628,6 +2640,34 @@ class FdIdentity(unittest.TestCase):
         self.assertFalse([c for c in cmds if c.startswith("plan") or c.startswith("release")], cmds)
         self.assertTrue([c for c in cmds if c.startswith("resume")], cmds)
         self.assertNotIn("suspend failed and so did the rollback", out)
+
+    def test_late_verbs_file_refused_at_release_rolls_back_and_the_next_capture_refuses(self):
+        # External review 2026-12-14 (P1): with pidfd_getfd denied, NCCL's
+        # first verbs device opened after the "void 0" probe is unkept, so
+        # "release" refuses it, and the rollback's unarmed "void" refuses it
+        # too ("err unkept ..."). Nothing was released: the rollback goes on
+        # through resume ("resumed"), never "unknown". A second capture
+        # then fails at "quiesce" (the file is still open) and resumes,
+        # with no holder left.
+        pid, log = self.rank("lateverbs")
+        p = self.suspend(pid)
+        out = p.stdout + p.stderr
+        self.assertNotEqual(p.returncode, 0, out)
+        self.assertNotIn("suspend failed and so did the rollback", out)
+        self.assertIn('"source":"resumed"', out)
+        cmds = self.cmds(log)
+        voids = self.after_release(cmds)
+        self.assertTrue(voids, cmds)
+        rel = [i for i, c in enumerate(cmds) if c.startswith("release")][0]
+        undo = [c for c in cmds[rel:] if c.split(" ")[0] == "resume"]
+        self.assertTrue(undo, cmds)
+        p2 = self.suspend(pid)
+        out2 = p2.stdout + p2.stderr
+        self.assertNotEqual(p2.returncode, 0, out2)
+        self.assertIn("err unkept verbs file", out2)
+        self.assertIn('"source":"resumed","class":"quiesce"', out2)
+        self.assertNotIn("suspended; holder pid=", out2)
+        self.assertNotIn("suspend failed and so did the rollback", out2)
 
     def test_t10_freeze_failure_there_is_a_failed_rollback(self):
         pid, log = self.rank("noptrace")
