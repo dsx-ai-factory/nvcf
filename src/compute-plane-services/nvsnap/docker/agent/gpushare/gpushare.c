@@ -365,8 +365,9 @@ static inline int slock(pthread_mutex_t *m)
  * (ev_stale): it answers as libcuda's own call on fd -1 would. A poll or
  * ppoll on only a negative fd waits out the rest of its timeout and
  * returns 0 (forever with none; -1 EINTR on a signal); an ioctl returns
- * -1 EBADF. A dup3 that fails (EBADF: the app closed the shim's number)
- * fails the release.
+ * -1 EBADF. A failed dup3 (e.g. the fd limit was lowered below the
+ * event's number) fails release. Until the last use closes the device,
+ * each subsequent release must try the replacement again.
  *
  * The tool sends "release" before it freezes the app's threads
  * (nvsnap-gpu-suspend: release, lock, the memory guard, then the freeze).
@@ -385,6 +386,7 @@ static inline int slock(pthread_mutex_t *m)
  * again until import_event makes a new event in that slot (fd and gen
  * first, then st 0). */
 #define EV_RETIRED 0x40000000
+#define EV_RETRY   0x20000000  /* retired but the device still needs replacing */
 static struct { uint32_t h; int fd; unsigned gen; int st; struct fid id; } evs[16];
 static unsigned evs_gen;  /* imex_mu: the last event's generation (0: none yet) */
 /* The wake eventfd (see evs): made by the first import_event (imex_mu),
@@ -404,7 +406,13 @@ static __thread struct { int slot; unsigned gen; } import_ref = { -1, 0 };
 /* A use of slot i ends; the last one of a retired event closes it. */
 static void ev_drop(int i)
 {
-    if (__atomic_sub_fetch(&evs[i].st, 1, __ATOMIC_SEQ_CST) == EV_RETIRED) shim_fd_close(&evs[i].fd);
+    int st = __atomic_sub_fetch(&evs[i].st, 1, __ATOMIC_SEQ_CST);
+    if (st == EV_RETIRED || st == (EV_RETIRED | EV_RETRY)) {
+        shim_fd_close(&evs[i].fd);
+        /* With a failed wake, keep the slot unavailable to both retry
+         * and reuse until the last user's close has finished. */
+        if (st & EV_RETRY) __atomic_store_n(&evs[i].st, EV_RETIRED, __ATOMIC_SEQ_CST);
+    }
 }
 
 /* The fd of this thread's import event, with a use counted in *slot
@@ -453,7 +461,12 @@ static int ev_retire(int i)
 {
     int st = __atomic_load_n(&evs[i].st, __ATOMIC_SEQ_CST);
     do {
-        if (st & EV_RETIRED) return 0;
+        if (st & EV_RETIRED) {
+            if (!(st & EV_RETRY)) return 0;
+            /* The last user is closing it. Never resurrect a use from
+             * zero or overwrite a number the application could reuse. */
+            if (st == (EV_RETIRED | EV_RETRY)) { errno = EBUSY; return -1; }
+        }
     } while (!__atomic_compare_exchange_n(&evs[i].st, &st, (st + 1) | EV_RETIRED, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST));
     /* Retired, with a use held: the number is the shim's until it ends,
      * and every use that can see the wake sees a stale event. */
@@ -462,6 +475,8 @@ static int ev_retire(int i)
         int fd = __atomic_load_n(&evs[i].fd, __ATOMIC_SEQ_CST), w = __atomic_load_n(&ev_wake_fd, __ATOMIC_SEQ_CST);
         if (w < 0) r = -1, e = EBADF;
         else if (dup3(w, fd, O_CLOEXEC) < 0) r = -1, e = errno;
+        if (r < 0) __atomic_fetch_or(&evs[i].st, EV_RETRY, __ATOMIC_SEQ_CST);
+        else if (st & EV_RETRY) __atomic_fetch_and(&evs[i].st, ~EV_RETRY, __ATOMIC_SEQ_CST);
     }
     GPUSHARE_EV_RETIRE_HOOK();
     ev_drop(i);
