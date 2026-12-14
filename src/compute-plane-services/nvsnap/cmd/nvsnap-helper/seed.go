@@ -405,14 +405,14 @@ func buildGen(gfd int, o genOpts, before seedSource, m seedManifest, id []byte) 
 	}
 	atSeedStep("checked")
 	// Each link resolves to the place the kernel resolved it to at
-	// capture (SeedLinkTarget).
+	// capture, as its own text when that provably does (SeedLinkTarget).
 	root, rerr := filepath.Abs(o.to)
 	if rerr != nil {
 		return "", 0, rerr.Error()
 	}
 	links := make(map[string]string, len(m.Links))
 	for l := range m.Links {
-		links[l] = cachedirlayout.SeedLinkTarget(l, m, root)
+		links[l] = cachedirlayout.SeedLinkTarget(l, m, root, o.consumers)
 	}
 	for _, l := range sortedKeys(links) {
 		if err := mkdirsOpen(tb, path.Dir(l)); err != nil {

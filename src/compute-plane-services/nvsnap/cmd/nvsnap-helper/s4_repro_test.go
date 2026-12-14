@@ -9,8 +9,9 @@ import (
 // A relative link that leaves its compile cache keeps the meaning it had
 // in the cachedir: the generation moves the caches behind a link of their
 // own, so the seed writes the place the kernel resolved it to at capture,
-// as an absolute path. One inside the caches is written as the consumer
-// path it resolved to, which reaches the seeded copy.
+// as an absolute path. One that stays inside its compile cache keeps its
+// own text (cachedirlayout.KeepsText): it walks the seeded copy the same
+// way, and a later switch of a link it goes through is seen.
 func TestS4RelativePluginLinkStillReadsAfterTheSeed(t *testing.T) {
 	const tc = "cache/.triton/cache"
 	live := filepath.Join(t.TempDir(), "cachedir")
@@ -41,7 +42,7 @@ func TestS4RelativePluginLinkStillReadsAfterTheSeed(t *testing.T) {
 	if got := readOr(link); got != "inside" {
 		t.Errorf("a link inside the caches reads %q", got)
 	}
-	if got, _ := os.Readlink(link); got != filepath.Join(live, tc, "y/plugin.py") {
-		t.Errorf("a link inside the caches names %q, want its consumer path", got)
+	if got, _ := os.Readlink(link); got != "../y/plugin.py" {
+		t.Errorf("a link inside its compile cache names %q, want its own text", got)
 	}
 }

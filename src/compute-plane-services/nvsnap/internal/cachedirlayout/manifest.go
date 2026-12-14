@@ -252,16 +252,29 @@ func ResolveLink(fsys LinkFS, root, l string) (string, bool) {
 }
 
 // SeedLinkTarget is the target a seed writes for the captured link l of
-// m in a generation of the cachedir mounted at root: the place the kernel
-// resolved it to at capture (m.Resolved, ResolveLink), as an absolute
-// path, so it resolves to that same place from anywhere. A place in the
-// cachedir (under m.Root) is written under root: inside a compile cache
-// that is the consumer path, a link into the current generation, so it
-// reaches the seeded copy. A place outside the cachedir keeps its path. A
-// link with no such place (a manifest without one) is written as it was.
-func SeedLinkTarget(l string, m Manifest, root string) string {
+// m in a generation of the cachedir mounted at root.
+//
+// A link whose captured text provably means, in the seed, what the kernel
+// resolved it to at capture (KeepsText: a relative walk that stays in the
+// link's own compile cache, over the entries the seed copies) keeps that
+// text: it is a link into the copy, and a chain of such links (loader.so
+// -> current.so -> version1.so) stays a chain, so an engine that later
+// switches current.so switches what loader.so reads, as in the capture
+// pod.
+//
+// Any other link is written as the place the kernel resolved it to at
+// capture (m.Resolved, ResolveLink), as an absolute path, so it resolves
+// to that same place from anywhere. A place in the cachedir (under m.Root)
+// is written under root: inside a compile cache that is the consumer
+// path, a link into the current generation, so it reaches the seeded copy.
+// A place outside the cachedir keeps its path. A link with no such place
+// (a manifest without one) is written as it was.
+func SeedLinkTarget(l string, m Manifest, root string, consumers []string) string {
 	r, ok := m.Resolved[l]
 	if !ok {
+		return m.Links[l]
+	}
+	if KeepsText(l, m, consumers) {
 		return m.Links[l]
 	}
 	if rel, in := strings.CutPrefix(r, m.Root+"/"); in {
@@ -273,6 +286,88 @@ func SeedLinkTarget(l string, m Manifest, root string) string {
 		return root
 	}
 	return r
+}
+
+// KeepsText reports whether the captured text of link l of m means, in a
+// seed, what the kernel resolved l to at capture (S4: a link means what
+// the kernel resolved at capture), so the seed may write that text. It
+// holds only when all of these do:
+//   - the text, and the text of every link the walk follows, is relative;
+//   - the walk, the kernel's (a link on the way followed from where it is,
+//     ".." applied to where the walk has got to), taken over the entries
+//     of the manifest (what the seed copies, at the same relative paths),
+//     stays at or under the compile cache that holds l at every step;
+//   - it ends at a file or directory of the manifest, with nothing left
+//     after a file;
+//   - that end, under m.Root, is m.Resolved[l]: the kernel's own walk on the
+//     live cachedir at capture got there too.
+//
+// The seed's copy of that compile cache holds the same entries at the
+// same relative paths, every link of them written so that it resolves as
+// at capture, so the same walk in the seed reaches the copy of the same
+// place. Anything else (an absolute text, a walk that leaves the compile
+// cache, through ".." or a link, a missing entry, a loop, a manifest that
+// disagrees with the kernel) is not kept, and is written as the place it
+// resolved to (SeedLinkTarget).
+func KeepsText(l string, m Manifest, consumers []string) bool {
+	target, ok := m.Links[l]
+	resolved, rok := m.Resolved[l]
+	if !ok || !rok || target == "" || strings.HasPrefix(target, "/") || m.Root == "" {
+		return false
+	}
+	home := ""
+	for _, c := range consumers {
+		if strings.HasPrefix(l, c+"/") {
+			home = c
+			break
+		}
+	}
+	if home == "" {
+		return false
+	}
+	files := make(map[string]bool, len(m.Files))
+	for _, f := range m.Files {
+		files[f.Path] = true
+	}
+	dirs := make(map[string]bool, len(m.Dirs)+1)
+	for _, d := range m.Dirs {
+		dirs[d] = true
+	}
+	dirs[home] = true
+	cur := path.Dir(l)
+	rest := strings.Split(target, "/")
+	follows := 1
+	for len(rest) > 0 {
+		n := rest[0]
+		rest = rest[1:]
+		switch n {
+		case "", ".":
+			continue // cur is a directory
+		case "..":
+			if cur == home {
+				return false // out of the compile cache
+			}
+			cur = path.Dir(cur)
+			continue
+		}
+		next := path.Join(cur, n)
+		if t, link := m.Links[next]; link {
+			if follows++; follows > maxFollows || t == "" || strings.HasPrefix(t, "/") {
+				return false
+			}
+			rest = append(strings.Split(t, "/"), rest...)
+			continue // its text is walked from its directory, cur
+		}
+		switch {
+		case dirs[next]:
+			cur = next
+		case files[next] && len(rest) == 0:
+			cur = next
+		default:
+			return false // missing, or more of the path after a file
+		}
+	}
+	return (files[cur] || dirs[cur]) && path.Join(m.Root, cur) == resolved
 }
 
 // ValidPath refuses a manifest path that is not clean, slash-separated and

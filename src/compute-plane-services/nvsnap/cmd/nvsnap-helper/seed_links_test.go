@@ -247,6 +247,13 @@ func TestS4LinkMeaningIsTheKernelsAtCapture(t *testing.T) {
 // and loops, inside the caches, beside them in the cachedir and outside
 // it), every entry of the compile caches reads after the seed what it
 // read in the capture pod, or fails the same way.
+//
+// Each graph also holds a library chain inside one compile cache,
+// loader.so -> current.so -> version1.so, at random depths (a ".." that
+// stays in the cache among them). After the seed, the engine rotates
+// current.so atomically to version2.so, as it would in the capture pod;
+// loader.so then reads version 2 (the external review of 63c0ec0e4: a
+// flattened chain left loader.so on version 1).
 func TestS4RandomLinkGraphsReadTheSameAfterTheSeed(t *testing.T) {
 	const graphs = 500
 	rng := rand.New(rand.NewSource(4185)) //nolint:gosec // a reproducible test corpus
@@ -260,6 +267,7 @@ func TestS4RandomLinkGraphsReadTheSameAfterTheSeed(t *testing.T) {
 		for l, target := range places {
 			kinds[linkKind(live, l, target)]++
 		}
+		loader, current := libraryChain(t, rng, live)
 		before, after, reason := seedLiveAgain(t, live)
 		if reason != "" {
 			t.Errorf("graph %d: not seeded: %s", g, reason)
@@ -271,6 +279,16 @@ func TestS4RandomLinkGraphsReadTheSameAfterTheSeed(t *testing.T) {
 				t.Errorf("graph %d: %s read %q in the capture pod, %q after the seed (target written %q; graph %v)", g, e, before[e], after[e], tgt, places)
 				bad++
 			}
+		}
+		if got := readAs(filepath.Join(live, loader)); got != "file v1" {
+			t.Errorf("graph %d: %s reads %q after the seed, before any rotation", g, loader, got)
+			bad++
+		}
+		rotate(t, filepath.Join(live, current), "version2.so")
+		if got := readAs(filepath.Join(live, loader)); got != "file v2" {
+			tgt, _ := os.Readlink(filepath.Join(live, loader))
+			t.Errorf("graph %d: after %s is rotated to version2.so, %s reads %q (its target %q)", g, current, loader, got, tgt)
+			bad++
 		}
 		if bad > 20 {
 			t.Fatal("too many differences")
@@ -432,4 +450,47 @@ func randomLinkGraph(t *testing.T, rng *rand.Rand, live, outside string) map[str
 func relTo(dir, p string) string {
 	r, _ := filepath.Rel(dir, p)
 	return filepath.ToSlash(r)
+}
+
+// libraryChain lays out, in one compile cache of live, version1.so and
+// version2.so in a directory, current.so -> version1.so beside them, and
+// loader.so -> current.so in a random directory of the same cache (a ".."
+// that stays in the cache when it is another). It returns the paths of
+// loader.so and current.so under live.
+func libraryChain(t *testing.T, rng *rand.Rand, live string) (loader, current string) {
+	t.Helper()
+	cons := cachedirlayout.Consumers()
+	c := cons[rng.Intn(len(cons))]
+	at := func() string {
+		if rng.Intn(2) == 0 {
+			return c
+		}
+		return c + "/lib" + fmt.Sprint(rng.Intn(2))
+	}
+	lib, from := at(), at()
+	writeTree(t, live, map[string]string{lib + "/version1.so": "v1", lib + "/version2.so": "v2"})
+	if err := os.MkdirAll(filepath.Join(live, from), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	current, loader = lib+"/current.so", from+"/loader.so"
+	if err := os.Symlink("version1.so", filepath.Join(live, current)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(relTo(from, current), filepath.Join(live, loader)); err != nil {
+		t.Fatal(err)
+	}
+	return loader, current
+}
+
+// rotate switches the link at p to target atomically, as an engine
+// switching a library does: a new link beside it, renamed over it.
+func rotate(t *testing.T, p, target string) {
+	t.Helper()
+	tmp := filepath.Join(filepath.Dir(p), ".rotate-"+filepath.Base(p))
+	if err := os.Symlink(target, tmp); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(tmp, p); err != nil {
+		t.Fatal(err)
+	}
 }
