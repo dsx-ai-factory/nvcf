@@ -3612,26 +3612,50 @@ func (l *instanceStatusLoop) podDeletes() int {
 
 // changeBeforeStatusWrite applies change to the stored request when the status loop reads it back to
 // write its status, like another writer that lands after the loop listed the request. The returned
-// function reports whether the change was applied.
+// function reports whether the change was applied, and fails if a status write reached the API server
+// before the loop read the change, since the fake tracker would accept that stale write.
 func changeBeforeStatusWrite(bart *fakebartclient.Clientset, change func(*nvcav2beta1.ICMSRequest)) func() error {
 	gvr := nvcav2beta1.SchemeGroupVersion.WithResource("icmsrequests")
-	var once sync.Once
-	changeErr := fmt.Errorf("the status loop did not read the request back")
+	var (
+		mu        sync.Mutex
+		applied   bool
+		changeErr = fmt.Errorf("the status loop did not read the request back")
+	)
 	bart.PrependReactor("get", "icmsrequests", func(action ktesting.Action) (bool, runtime.Object, error) {
-		once.Do(func() {
-			get := action.(ktesting.GetAction)
-			obj, err := bart.Tracker().Get(gvr, get.GetNamespace(), get.GetName())
-			if err != nil {
-				changeErr = err
-				return
-			}
-			sr := obj.(*nvcav2beta1.ICMSRequest)
-			change(sr)
-			changeErr = bart.Tracker().Update(gvr, sr, get.GetNamespace())
-		})
+		mu.Lock()
+		defer mu.Unlock()
+		if applied {
+			return false, nil, nil
+		}
+		applied = true
+		get := action.(ktesting.GetAction)
+		obj, err := bart.Tracker().Get(gvr, get.GetNamespace(), get.GetName())
+		if err != nil {
+			changeErr = err
+			return false, nil, nil
+		}
+		sr := obj.(*nvcav2beta1.ICMSRequest)
+		change(sr)
+		changeErr = bart.Tracker().Update(gvr, sr, get.GetNamespace())
 		return false, nil, nil
 	})
-	return func() error { return changeErr }
+	bart.PrependReactor("update", "icmsrequests", func(action ktesting.Action) (bool, runtime.Object, error) {
+		if action.GetSubresource() != "status" {
+			return false, nil, nil
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if !applied {
+			applied = true
+			changeErr = fmt.Errorf("the status loop wrote the request status before reading the change")
+		}
+		return false, nil, nil
+	})
+	return func() error {
+		mu.Lock()
+		defer mu.Unlock()
+		return changeErr
+	}
 }
 
 // conflictOnStatusWrite applies change to the stored request when the status loop first writes the
