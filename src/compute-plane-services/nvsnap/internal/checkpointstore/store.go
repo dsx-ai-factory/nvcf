@@ -120,6 +120,10 @@ type CaptureSource struct {
 	// cachedir captured whole is seeded into other pods.
 	SkipCredentials bool `json:"skip_credentials,omitempty"`
 
+	// BeforeCommit rechecks a live cachedir after copying, while its
+	// staged bytes can still be discarded. Each writer checks its own copy.
+	BeforeCommit func(context.Context) error `json:"-"`
+
 	// Faithful copies keep every entry's owner and full mode (treecopy's
 	// faithful mode), for a tree a process reopens after a restore.
 	Faithful bool `json:"faithful,omitempty"`

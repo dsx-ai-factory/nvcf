@@ -5,6 +5,7 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -92,5 +93,39 @@ func TestCachedirRetriedWriter(t *testing.T) {
 	src := []checkpointstore.CaptureSource{{SrcPath: "/vol", SkipCredentials: true}}
 	if _, _, err := newTestCopier(t, host).Copy(context.Background(), dst, src); err == nil {
 		t.Error("accepted the previous writer's files for publication")
+	}
+}
+
+// A live child appearing after a successful local capture must also
+// stop the L2 copy, while its staged files can still be discarded.
+func TestCachedirFailedWriter(t *testing.T) {
+	host, dst := t.TempDir(), t.TempDir()
+	const rel = "cache/torchinductor/hf_login"
+	seedFile(t, host, "vol/"+rel, hostileToken, 0600)
+	if err := os.Mkdir(filepath.Join(dst, "lost+found"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	refused := errors.New("late credential")
+	s := []checkpointstore.CaptureSource{{SrcPath: "/vol", SkipCredentials: true, BeforeCommit: func(context.Context) error {
+		if b, err := os.ReadFile(filepath.Join(dst, rel)); err != nil || string(b) != hostileToken {
+			t.Errorf("expected staged file, got error %v", err)
+		}
+		return refused
+	}}}
+	if _, _, err := newTestCopier(t, host).Copy(context.Background(), dst, s); !errors.Is(err, refused) {
+		t.Errorf("writer failed to refuse: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(dst, rel)); !os.IsNotExist(err) {
+		t.Errorf("writer left a credential: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dst, "lost+found")); err != nil {
+		t.Fatal(err)
+	}
+	s[0].BeforeCommit = nil
+	if err := os.Remove(filepath.Join(host, "vol", rel)); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := newTestCopier(t, host).Copy(context.Background(), dst, s); err != nil {
+		t.Errorf("writer could not recover: %v", err)
 	}
 }
