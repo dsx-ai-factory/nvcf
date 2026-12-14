@@ -8,9 +8,11 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/sirupsen/logrus"
 	corev1 "k8s.io/api/core/v1"
@@ -151,5 +153,70 @@ func TestRestorePublishSweep_ClientRetryCanHideTheCommit(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// A recapture after the committed PUT carries the commit entry into
+// the new record but leaves the old write tokens and attempt behind.
+// A retry that reads this record must still honor its own commit.
+func TestRestorePublishSweep_RecaptureBetweenCommitAndRetry(t *testing.T) {
+	for _, landed := range []bool{false, true} {
+		t.Run("landed="+strconv.FormatBool(landed), func(t *testing.T) {
+			shortPublishRetries(t)
+			f := newPublishFixture(t, nil, nil)
+			logs := loggedTo(f.c.a)
+			verified := time.Now().Add(-recordReplaceCooldown - time.Minute).UTC().Format(time.RFC3339)
+			setRecord(t, f.kc, map[string]string{"verifiedAt": verified})
+			// The other agent needs its own client while this client's
+			// reactor holds its lock. Give it the record as it stood at takeover.
+			other, kc, leader := groupFixture(t)
+			taken := false
+			f.kc.PrependReactor("update", "configmaps", func(a k8stesting.Action) (bool, runtime.Object, error) {
+				if taken || !onStack("commitGroupRestore") || onStack("settleAttempt") {
+					return false, nil, nil
+				}
+				cm := a.(k8stesting.UpdateAction).GetObject().(*corev1.ConfigMap)
+				if landed {
+					if err := f.kc.Tracker().Update(a.GetResource(), cm, cm.Namespace); err != nil {
+						t.Fatal(err)
+					}
+				}
+				cur, err := f.kc.Tracker().Get(a.GetResource(), cm.Namespace, cm.Name)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := kc.Tracker().Update(a.GetResource(), cur, cm.Namespace); err != nil {
+					t.Fatal(err)
+				}
+				replacement, err := other.claimGroupRecord(t.Context(), "k1", 0, leader, 2, func(map[string]string) bool { return true })
+				if err != nil || replacement == nil {
+					t.Fatalf("recapture failed: %+v %v", replacement, err)
+				}
+				if err := f.kc.Tracker().Update(a.GetResource(), replacement, cm.Namespace); err != nil {
+					t.Fatal(err)
+				}
+				taken = true
+				return true, nil, apierrors.NewServiceUnavailable("reply lost")
+			})
+			f.run(t)
+			data := recordData(f.kc, criuGroupConfigMapName("k1"))
+			var committed bool
+			for k := range data {
+				if strings.HasPrefix(k, committedPrefix) {
+					committed = true
+				}
+			}
+			if !taken || data["state"] != criuGroupStateCapturing || committed != landed {
+				t.Fatalf("replacement record: %v", data)
+			}
+			routes := f.routesLeft(t)
+			if landed {
+				if !observedRestored(logs.String()) || len(routes) != 2 || len(f.deletes) != 0 {
+					t.Fatalf("committed restore lost: routes %v deletes %v", routes, f.deletes)
+				}
+			} else if observedRestored(logs.String()) || len(routes) != 0 || len(f.deletes) != 2 {
+				t.Fatalf("superseded restore left behind: routes %v deletes %v", routes, f.deletes)
+			}
+		})
 	}
 }
