@@ -611,29 +611,35 @@ static int import_event(uint32_t h)
     return k;
 }
 
+/* Subscribe on the fd of libcuda's call. A failed open or subscribe
+ * leaves the root due for one attempt on its next call (imex_mu). */
+static int imex_subscribe(int fd, uint32_t h)
+{
+    int ch = open(imex_path, O_RDONLY | O_CLOEXEC);
+    if (ch < 0) return -1;
+    struct rm_subscribe s = { (uint64_t)ch, (uint32_t)-1, 0 };
+    struct rm_control c = { h, h, CMD_SUBSCRIBE_IMEX, 0, (uint64_t)(uintptr_t)&s, sizeof(s), 0 };
+    int r = real_ioctl(fd, NV_IOC(NV_ESC_RM_CONTROL, struct rm_control), &c);
+    close(ch);
+    return r || c.status ? -1 : 0;
+}
+
 /* In libcuda's ioctl on fd, which names client h: if h is a root client
  * due to be subscribed again (imex_resubscribe), subscribe it on fd now,
  * before the call itself. */
 static void imex_due_call(int fd, uint32_t h)
 {
     slock(&imex_mu);
-    int k = -1, left = 0;
     for (unsigned i = 0; i < N_ROOTS && i < n_roots; i++) {
-        if (!roots[i].due) continue;
-        if (roots[i].h == h && k < 0) k = (int)i;
-        else left++;
-    }
-    if (k >= 0) {
-        roots[k].due = 0;
-        int ch = imex_path[0] ? open(imex_path, O_RDONLY | O_CLOEXEC) : -1;
-        struct rm_subscribe s = { (uint64_t)ch, (uint32_t)-1, 0 };
-        struct rm_control c = { h, h, CMD_SUBSCRIBE_IMEX, 0, (uint64_t)(uintptr_t)&s, sizeof(s), 0 };
-        int r = ch >= 0 ? real_ioctl(fd, NV_IOC(NV_ESC_RM_CONTROL, struct rm_control), &c) : -1;
-        if (ch >= 0) close(ch);
-        if (r || c.status) logf_("IMEX channel %s: subscribing root client %#x again failed (%s, status %#x)", imex_path, h,
-                                 ch < 0 ? "channel not opened" : r ? strerror(errno) : "driver", c.status);
-        else if (getenv("NVSNAP_GPUSHARE_DEBUG")) logf_("IMEX channel '%s': root client %#x subscribed again", imex_path, h);
-        __atomic_store_n(&imex_due, left, __ATOMIC_SEQ_CST);
+        if (!roots[i].due || roots[i].h != h) continue;
+        int r = imex_subscribe(fd, h);
+        if (getenv("NVSNAP_GPUSHARE_DEBUG"))
+            logf_("IMEX channel '%s': root client %#x %s", imex_path, h, r ? "still pending" : "subscribed again");
+        if (!r) {
+            roots[i].due = 0;
+            __atomic_sub_fetch(&imex_due, 1, __ATOMIC_SEQ_CST);
+        }
+        break;
     }
     pthread_mutex_unlock(&imex_mu);
 }
@@ -687,19 +693,13 @@ int ioctl(int fd, unsigned long req, ...)
         }
         if (!a->status && a->hClass == NV01_ROOT_CLIENT) {
             slock(&imex_mu);
-            roots[n_roots % N_ROOTS].due = 0;
-            roots[n_roots++ % N_ROOTS].h = a->hObjectNew;
-            /* A root client libcuda's restore re-creates: subscribe it at
-             * once, before the restore re-creates its memory exports,
-             * which take the client's channel when created. */
-            if (imex_path[0]) {
-                int ch = open(imex_path, O_RDONLY | O_CLOEXEC);
-                struct rm_subscribe s = { (uint64_t)ch, (uint32_t)-1, 0 };
-                struct rm_control c = { a->hObjectNew, a->hObjectNew, CMD_SUBSCRIBE_IMEX, 0,
-                                        (uint64_t)(uintptr_t)&s, sizeof(s), 0 };
-                if (ch >= 0) real_ioctl(fd, NV_IOC(NV_ESC_RM_CONTROL, struct rm_control), &c);
-                if (ch >= 0) close(ch);
-            }
+            /* Subscribe a re-created root before the restore re-creates
+             * its exports. Account for a pending root the slot replaces. */
+            unsigned i = n_roots++ % N_ROOTS;
+            int due = imex_path[0] && imex_subscribe(fd, a->hObjectNew) != 0;
+            __atomic_add_fetch(&imex_due, due - roots[i].due, __ATOMIC_SEQ_CST);
+            roots[i].h = a->hObjectNew;
+            roots[i].due = due;
             pthread_mutex_unlock(&imex_mu);
         }
     } else if (req == NV_IOC(NV_ESC_RM_CONTROL, struct rm_control)) {
@@ -3270,7 +3270,7 @@ static void keep_reset(void)
     n_krefs = n_rrefs = 0;
     for (int i = 0; i < n_exps; i++) exps[i].slot = -1;
     for (int i = 0; i < n_imps; i++) imps[i].uc.kept = 0;  /* the parent keeper's */
-    for (int i = 0; i < n_mcs; i++) mcs[i].uc.kept = 0;
+    for (int i = 0; i < n_mcs; i++) mcs[i].uc.kept = 0, mcs[i].bindop = 0;
 }
 
 /* Each entry of directory path (getdents64: no malloc, as threads that
@@ -3763,6 +3763,18 @@ static int mc_live(int i)
     for (int j = 0; j < n_mcmaps; j++) if (mcmaps[j].imp == i) return 1;
     for (int j = 0; j < n_mcbinds; j++) if (mcbinds[j].mc == i) return 1;
     return 0;
+}
+
+/* A multicast import can lose its last use by release, unmap or
+ * unbind. Keep its unresolved exporter's fd for maps and binds still in
+ * the driver, including a map started before imp_to_mc (mu held). */
+static void mc_drop_unused(int m)
+{
+    if (m < 0 || !mcs[m].uc.kept || mc_live(m)) return;
+    for (int k = 0; k < n_pends; k++)
+        if (pends[k].mc == m || (pends[k].imp >= 0 && pends[k].app_h == mcs[m].app_h &&
+                                 pends[k].h == mcs[m].cur_h)) return;
+    ucopy_drop(&mcs[m].uc);
 }
 
 /* Where memh is mapped here, 0 if nowhere (mu held). */
@@ -6824,7 +6836,6 @@ static void *ctl_main(void *arg)
      * poll or accept that fails (no fd free for the connection: EMFILE,
      * ENFILE; no memory: ENOMEM, ENOBUFS; an aborted connection) is tried
      * again after 10 ms; the tool's request waits in the queue meanwhile. */
-    int said = 0;
     for (;;) {
         struct pollfd p[2] = { { listen_fd, POLLIN, 0 }, { lease_fd, POLLIN, 0 } };
         int r = poll(p, 2, expiry_pid ? 1000 : -1);
@@ -6837,13 +6848,10 @@ static void *ctl_main(void *arg)
         if (!p[0].revents) continue;
         int s = accept4(listen_fd, NULL, NULL, SOCK_CLOEXEC);
         if (s < 0) {
-            if (errno != EINTR && errno != ECONNABORTED) {
-                if (!said++) logf_("control socket: accept: %s: tried again every 10 ms", strerror(errno));
-                usleep(10000);
-            }
+            /* A full stderr pipe must not block a queued resume or lease expiry. */
+            if (errno != EINTR && errno != ECONNABORTED) usleep(10000);
             continue;
         }
-        said = 0;
         if (peer_ok(s, 0)) serve(s);
         close(s);
     }
@@ -7738,6 +7746,7 @@ static CUresult w_map(CUdeviceptr va, size_t size, size_t off, CUmemGenericAlloc
          * (w_release kept it for the map), and nothing else uses it now. */
         imps_forget();
     }
+    if (r != CUDA_SUCCESS) mc_drop_unused(m);
     vop_end(va, size);
     pthread_mutex_unlock(&mu);
     for (int j = 0; j < nd; j++) keep_drop(drop[j].slot, drop[j].gen);
@@ -7775,7 +7784,11 @@ static CUresult mem_unmap(CUdeviceptr va, size_t size)
     for (int i = n_maps - 1; i >= 0; i--)
         if (maps[i].va >= va && maps[i].va < va + size) DEL(maps, i);
     for (int i = n_mcmaps - 1; i >= 0; i--)
-        if (mcmaps[i].va >= va && mcmaps[i].va < va + size) DEL(mcmaps, i);
+        if (mcmaps[i].va >= va && mcmaps[i].va < va + size) {
+            int m = mcmaps[i].imp;
+            DEL(mcmaps, i);
+            mc_drop_unused(m);
+        }
     for (int i = n_lmaps - 1; i >= 0; i--)
         if (lmaps[i].va >= va && lmaps[i].va < va + size) {
             if (lmaps[i].ours && rel) rel(lmaps[i].h);
@@ -7840,7 +7853,10 @@ static CUresult mem_release(CUmemGenericAllocationHandle h)
         return r;
     }
     if (i >= 0 && !paired) imps[i].app_released = 1;
-    if (m >= 0) mcs[m].app_released = 1;
+    if (m >= 0) {
+        mcs[m].app_released = 1;
+        mc_drop_unused(m);
+    }
     if (sw >= 0) DEL(swaps, sw);
     if (paired) t->open = 0;
     for (int j = 0; !paired && i < 0 && m < 0 && j < n_mcbinds; j++)
@@ -9251,7 +9267,8 @@ static CUresult mc_bind(CUmemGenericAllocationHandle mch, size_t mcoff, CUmemGen
     mch = m >= 0 ? mcs[m].cur_h : real_h(mch);  /* as in w_mc_add */
     if (memh) memh = own_h(memh);
     unsigned long long id = next_pend++;
-    if (memh) (void)TRY_PUSH(pends, ((struct pend){ id, 0, memh, -1, m, 0, 1, 0 }));  /* see replace_alloc; lost: see pend_take */
+    /* An address bind also keeps the multicast object live. */
+    if (memh || m >= 0) (void)TRY_PUSH(pends, ((struct pend){ id, 0, memh, -1, m, 0, 1, 0 }));
     bindop_begin(m);
     pthread_mutex_unlock(&mu);
     CUresult r = memh ? REAL(r_mc_bind_mem, "cuMulticastBindMem")(mch, mcoff, memh, memoff, size, flags)
@@ -9266,11 +9283,12 @@ static CUresult mc_bind(CUmemGenericAllocationHandle mch, size_t mcoff, CUmemGen
     slock(&mu);
     int released = 0;  /* the app released memh while the bind was in the driver (w_release) */
     unsigned long long bagen;
-    if (memh) pend_take(id, &released, &bagen);
+    if (memh || m >= 0) pend_take(id, &released, &bagen);
     if (r == CUDA_SUCCESS && m >= 0)
         PUSH(mcbinds, ((struct mcbind){ .mc = m, .dev = dev, .mcoff = mcoff, .size = size, .flags = flags,
                                         .memh = memh, .memoff = memoff, .addr = addr,
                                         .memh_released = released }));
+    if (r != CUDA_SUCCESS) mc_drop_unused(m);
     bindop_end(m);
     pthread_mutex_unlock(&mu);
     gate_exit(&mgate);
@@ -9314,6 +9332,7 @@ static CUresult w_mc_unbind(CUmemGenericAllocationHandle mch, CUdevice dev, size
         if (mcbinds[i].mc == k && mcbinds[i].dev == dev && mcbinds[i].mcoff >= mcoff &&
             mcbinds[i].mcoff < mcoff + size)
             DEL(mcbinds, i);
+    mc_drop_unused(m);
     bindop_end(m);
     pthread_mutex_unlock(&mu);
     gate_exit(&mgate);
@@ -9970,7 +9989,9 @@ static void shim_reset(int closing)
     memset(evs, 0, sizeof(evs));
     for (int i = 0; i < (int)(sizeof(evs) / sizeof(evs[0])); i++) evs[i].fd = -1;
     import_ref.slot = -1;  /* the forking thread's (the others are not in the child) */
+    memset(roots, 0, sizeof(roots));  /* a reused slot has no pending subscription */
     n_roots = 0, imex_due = 0;
+    n_vops = n_pends = 0;  /* no parent map or bind can finish in the child */
     memset(&lgate, 0, sizeof(lgate));  /* the parent's hold is not the child's */
     memset(&mgate, 0, sizeof(mgate));
     sync_running = sync_done = 0;

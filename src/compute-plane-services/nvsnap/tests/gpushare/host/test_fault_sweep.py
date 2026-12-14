@@ -135,6 +135,102 @@ UNHOOK = r'''
 '''
 
 CASES = r'''
+    if (!strcmp(c, "fistderr")) {
+        /* A single failed accept with a full blocking stderr. No reader
+         * frees up the pipe before the queued resume must have run. */
+        alarm(4);
+        int p[2];
+        start_ctl();
+        if (ctl("hold", rep, sizeof(rep)) || strcmp(rep, "ok held") || pipe2(p, O_NONBLOCK)) return 3;
+        if (ctl("poll", rep, sizeof(rep))) return 3;  /* hold finished logging */
+        char page[4096] = {0};
+        while (write(p[1], page, sizeof(page)) > 0) {}
+        if (errno != EAGAIN || fcntl(p[1], F_SETFL, 0) || dup2(p[1], 2) < 0) return 3;
+        fi_err = EMFILE, fi_line = atoi(argv[3]), fi_left = 1, fi_fn = "accept4";
+        if (ctl("resume", rep, sizeof(rep))) return 4;
+        printf("hits=%d resumed=%d open=%d\n", fi_hits, !strncmp(rep, "ok resumed", 10),
+               !__atomic_load_n(&lgate.closed, __ATOMIC_SEQ_CST));
+        return 0;
+    }
+    if (!strcmp(c, "fiforkmap")) {
+        /* The parent is in cuMemMap, with the range reserved. No thread
+         * in the child will ever signal the parent's condition. */
+        extern int stub_map_ok;
+        stub_map_ok = 1;
+        r_map = fi_fork_map;
+        if (w_map(4096, 4096, 0, 7, 0)) return 3;
+        printf("child_ok=%d\n", fi_child_ok);
+        return 0;
+    }
+    if (!strcmp(c, "fisub")) {
+        /* Either the first channel subscription of a re-created root,
+         * or the first call on a restored one, fails once. */
+        int initial = !strcmp(argv[3], "create");
+        real_ioctl = fake_ioctl;
+        strcpy(imex_path, "/dev/null");
+        int fd = ev_libcuda_fd = open(imex_path, O_RDONLY);
+        if (fd < 0) return 3;
+        struct rm_alloc a = { .hClass = NV01_ROOT_CLIENT, .hObjectNew = 0x55 };
+        struct rm_control cc = { .hClient = 0x55, .cmd = 0x1234 };
+        if (!initial) {
+            ioctl(fd, NV_IOC(NV_ESC_RM_ALLOC, struct rm_alloc), &a);
+            if (n_sub != 1) return 3;
+            imex_resubscribe();
+        }
+        fi_sub_fault = argv[4];
+        real_ioctl = fi_sub_ioctl;
+        if (!strcmp(fi_sub_fault, "open")) {
+            fi_err = EMFILE, fi_line = atoi(argv[5]), fi_left = 50, fi_fn = "open";
+        }
+        int fds = fdlist(NULL);
+        for (int i = 0; i < 50; i++) {
+            if (initial && !i) ioctl(fd, NV_IOC(NV_ESC_RM_ALLOC, struct rm_alloc), &a);
+            else ioctl(fd, NV_IOC(NV_ESC_RM_CONTROL, struct rm_control), &cc);
+        }
+        if (fds < 0 || fds != fdlist(NULL)) return 4;
+        int pending = imex_due;
+        real_ioctl = fake_ioctl;
+        int before = n_sub;
+        for (int i = 0; i < 2; i++) ioctl(fd, NV_IOC(NV_ESC_RM_CONTROL, struct rm_control), &cc);
+        printf("hits=%d pending=%d subscribed=%d left=%d\n", fi_hits, pending, n_sub - before, imex_due);
+        return 0;
+    }
+    if (!strcmp(c, "fimc")) {
+        extern int stub_map_ok;
+        stub_map_ok = 1;
+        r_mc_add = fi_mc_add;
+        r_mc_bind_mem = fi_mc_bind;
+        r_mc_unbind = fi_mc_unbind;
+        CUmemGenericAllocationHandle h;
+        if (imp_one(&h) || urefs_settle(1) != 1) return 3;
+        if (!strcmp(argv[3], "mapfail")) {
+            /* The app joins and releases the import while a failing map
+             * is in the driver. Its keeper copy stays until map returns. */
+            r_map = fi_map_fail;
+            if (w_map(4096, 4096, 0, h, 0) != CUDA_ERROR_INVALID_VALUE) return 3;
+            printf("kept=%d\n", urefs_settle(0));
+            return 0;
+        }
+        if (w_mc_add(h, 0)) return 3;
+        if (!strcmp(argv[3], "bindfail") || !strcmp(argv[3], "addrfail")) {
+            r_mc_bind_mem = fi_bind_fail;
+            r_mc_bind_addr = fi_addr_fail;
+            CUresult r = !strcmp(argv[3], "bindfail") ? w_mc_bind_mem(h, 0, 7, 0, 4096, 0)
+                                                      : w_mc_bind_addr(h, 0, 4096, 4096, 0);
+            if (r != CUDA_ERROR_INVALID_VALUE) return 3;
+            printf("kept=%d\n", urefs_settle(0));
+            return 0;
+        }
+        int map = !strcmp(argv[3], "mapped"), bind = !strcmp(argv[3], "bound");
+        if (map && w_map(4096, 4096, 0, h, 0)) return 3;
+        if (bind && w_mc_bind_mem(h, 0, 7, 0, 4096, 0)) return 3;
+        if (!bind && w_release(h)) return 3;
+        if (map && !mcs[0].uc.kept) return 4;
+        if (map && w_unmap(4096, 4096)) return 3;
+        if (bind && w_mc_unbind(h, 0, 0, 4096)) return 3;
+        printf("kept=%d\n", urefs_settle(0));
+        return 0;
+    }
     if (!strcmp(c, "fisweep")) {
         /* argv[2] env, argv[3] call, argv[4] errno, argv[5] line, argv[6]
          * mute 0|1 (the test's own requests fault too: the client socket). */
@@ -316,6 +412,60 @@ CASES = r'''
 '''
 
 HELPERS = r'''
+static int fi_child_ok;
+static CUresult fi_fork_map(CUdeviceptr va, size_t bytes, size_t off, CUmemGenericAllocationHandle h,
+                            unsigned long long flags)
+{
+    pid_t child = fork();
+    if (!child) {
+        alarm(2);
+        _exit(w_unmap(va, bytes) != CUDA_SUCCESS);
+    }
+    int status;
+    fi_child_ok = child > 0 && waitpid(child, &status, 0) == child && WIFEXITED(status) && !WEXITSTATUS(status);
+    return CUDA_SUCCESS;
+}
+
+static const char *fi_sub_fault;
+static int fi_sub_ioctl(int fd, unsigned long req, ...)
+{
+    va_list ap;
+    va_start(ap, req);
+    void *arg = va_arg(ap, void *);
+    va_end(ap);
+    if (req == NV_IOC(NV_ESC_RM_CONTROL, struct rm_control) && ((struct rm_control *)arg)->cmd == CMD_SUBSCRIBE_IMEX) {
+        fi_hits++;
+        if (!strcmp(fi_sub_fault, "ioctl")) { errno = EAGAIN; return -1; }
+        ((struct rm_control *)arg)->status = NV_ERR_OBJECT_NOT_FOUND;
+        return 0;
+    }
+    return fake_ioctl(fd, req, arg);
+}
+
+static CUresult fi_mc_add(CUmemGenericAllocationHandle h, CUdevice d) { return CUDA_SUCCESS; }
+static CUresult fi_mc_bind(CUmemGenericAllocationHandle h, size_t o, CUmemGenericAllocationHandle mem,
+                           size_t off, size_t n, unsigned long long flags) { return CUDA_SUCCESS; }
+static CUresult fi_bind_fail(CUmemGenericAllocationHandle h, size_t o, CUmemGenericAllocationHandle mem,
+                             size_t off, size_t n, unsigned long long flags)
+{
+    return w_release(h) || !mcs[0].uc.kept ? CUDA_ERROR_UNKNOWN : CUDA_ERROR_INVALID_VALUE;
+}
+static CUresult fi_addr_fail(CUmemGenericAllocationHandle h, size_t o, CUdeviceptr va, size_t n, unsigned long long flags)
+{
+    return fi_bind_fail(h, o, 0, 0, n, flags);
+}
+static CUresult fi_mc_unbind(CUmemGenericAllocationHandle h, CUdevice d, size_t off, size_t n)
+{
+    /* Last handle released as the driver completes the last unbind. */
+    return w_release(h) || !mcs[0].uc.kept ? CUDA_ERROR_UNKNOWN : CUDA_SUCCESS;
+}
+static CUresult fi_map_fail(CUdeviceptr va, size_t bytes, size_t off, CUmemGenericAllocationHandle h,
+                            unsigned long long flags)
+{
+    if (w_mc_add(h, 0) || w_release(h) || !mcs[0].uc.kept) return CUDA_ERROR_UNKNOWN;
+    return CUDA_ERROR_INVALID_VALUE;
+}
+
 /* "fiprivate": the thread with a table of its own. Once it unshared, the
  * main thread puts the app's pipes at the lowest free numbers, the ones
  * the thread's import, export and IMEX event then get in its own table. */
@@ -495,6 +645,31 @@ class FaultSweep(unittest.TestCase):
         """As above with pidfd_getfd denied (the keeper's socket handoff:
         the sender's socket and the keeper's accept run)."""
         self.sweep("nogetfd")
+
+    def test_recovery_with_full_stderr_after_accept_failure(self):
+        with open(SHIM) as f:
+            line = next(n for n, s in enumerate(f, 1) if "accept4(listen_fd," in s)
+        out = self.probe("fistderr", "none", str(line))
+        self.assertEqual((out["hits"], out["resumed"], out["open"]), ("1", "1", "1"), out)
+
+    def test_recovery_after_fork_during_mapping(self):
+        self.assertEqual(self.probe("fiforkmap", "none")["child_ok"], "1")
+
+    def test_recovery_after_root_subscription_failure(self):
+        with open(SHIM) as f:
+            lines = [n for n, s in enumerate(f, 1) if "open(imex_path," in s]
+        for when in ("create", "load"):
+            for fault in ("open", "ioctl", "status"):
+                with self.subTest(when=when, fault=fault):
+                    line = lines[-1] if when == "create" else lines[0]
+                    out = self.probe("fisub", "none", when, fault, str(line))
+                    self.assertEqual((out["hits"], out["pending"], out["subscribed"], out["left"]),
+                                     ("50", "1", "1", "0"), out)
+
+    def test_recovery_releases_the_last_multicast_reference(self):
+        for state in ("joined", "mapped", "bound", "mapfail", "bindfail", "addrfail"):
+            with self.subTest(state=state):
+                self.assertEqual(self.probe("fimc", "none", state)["kept"], "0")
 
     def test_a_cancelled_fd_table_check_leaves_no_descriptors(self):
         self.assertEqual(self.probe("ficancel", "nokcmp")["extra"], "0")
