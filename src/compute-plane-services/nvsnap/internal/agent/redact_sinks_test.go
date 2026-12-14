@@ -497,7 +497,7 @@ func TestFirstFailedRunLogRetriedAfterASecondFailure(t *testing.T) {
 	pod := withLibrary(enginePod(0))
 	pod.OwnerReferences = []metav1.OwnerReference{ownedBy("ReplicaSet", true)}
 	pod.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: "engine",
-		State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 1, Reason: "Error"}}}}
+		State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 1, Reason: "Error", ContainerID: "containerd://first"}}}}
 	if _, err := cs.CoreV1().Pods("fn").Create(ctx, pod, metav1.CreateOptions{}); err != nil {
 		t.Fatal(err)
 	}
