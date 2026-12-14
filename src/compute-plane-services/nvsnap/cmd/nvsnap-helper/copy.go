@@ -43,7 +43,13 @@ import (
 type copyOpts struct {
 	exact, strict bool
 	copied        *int
+	// foreign collects the files whose name holds another writer's file
+	// once copied (errForeign): left as they are, and not the seed's.
+	foreign *[]string
 }
+
+// errForeign: what is at a copied file's name is not the file written.
+var errForeign = errors.New("another writer's file is at the name")
 
 // afterCopyEntry runs after copyInto has handled each entry; tests set it
 // to change the source while a copy is under way.
@@ -183,6 +189,9 @@ func copyInto(src string, dst *beneath, tmp int, o copyOpts) error {
 			n++
 			if err := copyFileInto(p, dst, rel, tmp, fmt.Sprintf("f%d", n), info, o.exact); err != nil {
 				fmt.Fprintln(os.Stderr, "nvsnap: seed:", err)
+				if errors.Is(err, errForeign) && o.foreign != nil {
+					*o.foreign = append(*o.foreign, rel)
+				}
 				fail(err, o.exact || o.strict)
 				return nil
 			}
@@ -309,16 +318,17 @@ func copyFileInto(p string, dst *beneath, rel string, tmp int, name string, info
 	}
 	placed = true
 	atWriterCheck("copy-file-placed", parent, base)
-	// What the rename moved must be the file written: a name swapped in
-	// the copy directory meanwhile is removed from the destination, not
-	// installed, and the copy fails.
+	// What is at the name must be the file written, or the copy fails.
+	// What is there otherwise is left as it is: another writer's file
+	// (renamed over the name since, or swapped into the copy directory
+	// before the rename) is not provably this copy's at an unlink, and a
+	// check of the name cannot prove it. Never unlinked by name.
 	var mine, got unix.Stat_t
 	if err := unix.Fstat(fd, &mine); err != nil {
 		return err
 	}
 	if err := unix.Fstatat(parent, base, &got, unix.AT_SYMLINK_NOFOLLOW); err != nil || got.Dev != mine.Dev || got.Ino != mine.Ino {
-		_ = unix.Unlinkat(parent, base, 0)
-		return fmt.Errorf("%s was replaced before its rename; removed (%v)", rel, err)
+		return fmt.Errorf("%s is not the file written, left as it is (%v): %w", rel, err, errForeign)
 	}
 	return nil
 }

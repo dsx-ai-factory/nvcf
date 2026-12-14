@@ -27,6 +27,7 @@ go_binary(
 go_test(
     name = "nvsnap-helper_test",
     srcs = [
+        "ext1213_copy_test.go",
         "main_test.go",
         "modelcache_test.go",
         "pidfloor_test.go",
@@ -67,6 +68,7 @@ go_test(
         "s4_repro_test.go",
         "seed_links_test.go",
         "seed_race_kinds_test.go",
+        "ext1213_copy_test.go",
     ],
     deps = [
         "//src/compute-plane-services/nvsnap/internal/cachedirlayout",

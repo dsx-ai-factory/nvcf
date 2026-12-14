@@ -4,6 +4,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -43,8 +44,11 @@ func assertSentinel(t *testing.T, p string) {
 
 // A writer that swaps the seed's copy for a link to an outside file before
 // the rename changes nothing outside: owner, mode and times were given
-// through the copy's descriptor, the swapped name is removed from the
-// destination, and the copy fails (reported with --keep-owners).
+// through the copy's descriptor, and the copy fails (reported with
+// --keep-owners). What is at the name is the writer's, left as it is: the
+// helper cannot prove at an unlink that a name is its own, so it never
+// unlinks one (the external review of 63c0ec0e4), and a writer that can
+// swap the helper's copy directory can write the cachedir itself.
 func TestSeedMergeKeepOwnersSwappedCopyChangesNothingOutside(t *testing.T) {
 	sentinel := outsideSentinel(t)
 	set := t.TempDir()
@@ -67,8 +71,12 @@ func TestSeedMergeKeepOwnersSwappedCopyChangesNothingOutside(t *testing.T) {
 		t.Error("a copy swapped before its rename was reported copied")
 	}
 	assertSentinel(t, sentinel)
-	if fi, err := os.Lstat(filepath.Join(dst, "triton", "k.so")); err == nil {
-		t.Errorf("the swapped entry was installed: %v", fi.Mode())
+	if l, err := os.Readlink(filepath.Join(dst, "triton", "k.so")); err == nil && l != sentinel {
+		t.Errorf("the name holds a link the writer did not make: %q", l)
+	} else if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		if b := readOr(filepath.Join(dst, "triton", "k.so")); b != "kernel" {
+			t.Errorf("the name holds neither the copy nor the writer's link: %q (%v)", b, err)
+		}
 	}
 	assertNoCopyLeft(t, dst)
 }
@@ -76,7 +84,9 @@ func TestSeedMergeKeepOwnersSwappedCopyChangesNothingOutside(t *testing.T) {
 // The same, raced as a real writer would: a goroutine replaces every copy
 // it sees, in the helper's copy directory or (as an earlier helper wrote
 // them) beside its target, with a link to an outside file, while a merge
-// seed with --keep-owners runs. The outside file's mode never changes.
+// seed with --keep-owners runs. The outside file's mode never changes, and
+// every name holds the seed's file or the writer's link, never anything
+// the helper changed.
 func TestSeedMergeKeepOwnersRacingWriterChangesNothingOutside(t *testing.T) {
 	for round := range 5 {
 		sentinel := outsideSentinel(t)
@@ -118,9 +128,15 @@ func TestSeedMergeKeepOwnersRacingWriterChangesNothingOutside(t *testing.T) {
 		wg.Wait()
 		assertSentinel(t, sentinel)
 		_ = filepath.WalkDir(dst, func(p string, d fs.DirEntry, err error) error {
-			if err == nil && d.Type()&fs.ModeSymlink != 0 {
-				if l, _ := os.Readlink(p); l == sentinel {
-					t.Errorf("round %d: a link to the outside file is installed at %s", round, p)
+			switch {
+			case err != nil || d.IsDir() || strings.Contains(p, "/"+genRootName+"/"):
+			case d.Type()&fs.ModeSymlink != 0:
+				if l, _ := os.Readlink(p); l != sentinel {
+					t.Errorf("round %d: %s is a link the writer did not make: %q", round, p, l)
+				}
+			case d.Type().IsRegular():
+				if b := readOr(p); b != strings.Repeat("x", 256<<10) {
+					t.Errorf("round %d: %s holds %d bytes that are not the seed's", round, p, len(b))
 				}
 			}
 			return nil

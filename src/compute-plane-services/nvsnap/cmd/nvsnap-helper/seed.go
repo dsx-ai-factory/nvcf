@@ -123,6 +123,7 @@ func seedMerge(from, to, label, index string, exact bool) (copied int) {
 	}
 	defer func() { _ = unix.Close(root) }()
 	b := &beneath{fd: root}
+	var foreign []string
 	if from != "" {
 		if fi, err := os.Stat(from); err == nil && fi.IsDir() {
 			// Only the files copied into place: a copy that fails (the
@@ -131,7 +132,7 @@ func seedMerge(from, to, label, index string, exact bool) (copied int) {
 			// directory and renamed into place (copyTreeAt), so a native
 			// sidecar already running beside this init can neither
 			// redirect a write nor have a file of its taken for a copy.
-			if err := copyTreeAt(from, b, copyOpts{exact: exact, copied: &copied}); err != nil {
+			if err := copyTreeAt(from, b, copyOpts{exact: exact, copied: &copied, foreign: &foreign}); err != nil {
 				fmt.Fprintln(os.Stderr, "nvsnap: seed:", err)
 			}
 		}
@@ -145,7 +146,8 @@ func seedMerge(from, to, label, index string, exact bool) (copied int) {
 		return copied
 	}
 	// "/.": the directory the magic link names, walked, not the link.
-	files := listFiles(dir+"/.", index)
+	// A name another writer's file holds (errForeign) is not the seed's.
+	files := slices.DeleteFunc(listFiles(dir+"/.", index), func(f string) bool { return slices.Contains(foreign, f) })
 	if index != "" {
 		if err := writeNewBeneath(b, index, []byte(strings.Join(files, "\n")+"\n")); err != nil {
 			fmt.Fprintln(os.Stderr, "nvsnap: seed index:", err)

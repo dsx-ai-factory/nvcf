@@ -264,7 +264,9 @@ in a private directory and switches to it with one rename. It writes only throug
 `RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS` where the kernel has it); files are made `O_EXCL|O_NOFOLLOW` in a private copy
 directory, owner, mode and times are set through the open descriptor, each entry is moved with `renameat` between
 directory descriptors and checked again after the move, and the whole generation is checked once more before it
-becomes current. A link planted on any of these paths while the seed runs is refused, never followed:
+becomes current. An entry found not to be the one written after its move (another writer renamed over it, or swapped
+the copy before the move) fails the copy and is left as it is, out of the seed's index: a name check cannot prove, at an
+unlink, that the name is the helper's, so the helper never unlinks by name what it cannot prove it owns. A link planted on any of these paths while the seed runs is refused, never followed:
 
 ```text
 <cachedir>/.nvsnap-seed/                      the helper's; refused if a link, another owner's, or writable by others
