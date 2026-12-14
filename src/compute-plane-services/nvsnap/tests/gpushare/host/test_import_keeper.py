@@ -110,11 +110,14 @@ static void touch(int fd, const char *how)
         snprintf(touched_how, sizeof(touched_how), "%s", how);
     }
 }
-/* Race hook: after each close of the shim's (see "leasefork"). */
+/* Race hooks: before and after each close of the shim's (see
+ * "leasefork", "closerace"). */
+static void (*before_close)(int fd);
 static void (*after_close)(int fd);
 static int hk_close(int fd)
 {
     touch(fd, "close");
+    if (before_close) before_close(fd);
     int r = close(fd);
     if (after_close) after_close(fd);
     return r;
@@ -500,6 +503,49 @@ static void *evp_thread(void *arg)
     evp_secs = now_s() - t0;
     evp_revents = q.revents, evp_fd = q.fd;
     __atomic_store_n(&ev_stage, 3, __ATOMIC_SEQ_CST);
+    return NULL;
+}
+/* "closerace": the shim's variable, its number and file, the app's
+ * file and where the app put it; the hooks count the closes of each. */
+static int cr_v = -1, cr_s = -1, cr_app = -1;
+static volatile int cr_got = -1, cr_go, cr_entered, cr_shim_closes, cr_app_closes;
+static ino_t cr_shim_ino, cr_app_ino;
+static void cr_wait_app(void) { for (int i = 0; __atomic_load_n(&cr_got, __ATOMIC_SEQ_CST) < 0 && i < 200; i++) usleep(1000); }
+static void cr_before(int fd)
+{
+    if (fd != cr_s) return;
+    if (__atomic_add_fetch(&cr_entered, 1, __ATOMIC_SEQ_CST) > 1) cr_wait_app();  /* a second close of the number */
+    struct stat st;
+    if (fstat(fd, &st) == 0) {
+        if (st.st_ino == cr_shim_ino) __atomic_add_fetch(&cr_shim_closes, 1, __ATOMIC_SEQ_CST);
+        else if (st.st_ino == cr_app_ino) __atomic_add_fetch(&cr_app_closes, 1, __ATOMIC_SEQ_CST);
+    }
+}
+static void cr_after(int fd) { if (fd == cr_s) cr_wait_app(); }
+static void *cr_closer(void *arg)
+{
+    (void)arg;
+    while (!__atomic_load_n(&cr_go, __ATOMIC_SEQ_CST)) ;
+    shim_fd_close(&cr_v);
+    return NULL;
+}
+static void *cr_forgetter(void *arg)
+{
+    while (!__atomic_load_n(&cr_go, __ATOMIC_SEQ_CST)) ;
+    shim_fd_forget(&cr_v, arg, NULL, 1);
+    return NULL;
+}
+/* The app: its file at the number the moment it is free (up to 1 s). */
+static void *cr_app_thread(void *arg)
+{
+    (void)arg;
+    while (!__atomic_load_n(&cr_go, __ATOMIC_SEQ_CST)) ;
+    for (double t0 = now_s(); now_s() - t0 < 1.0;) {
+        if (fcntl(cr_s, F_GETFD) >= 0) continue;
+        int x = fcntl(cr_app, F_DUPFD_CLOEXEC, cr_s);
+        if (x == cr_s) { __atomic_store_n(&cr_got, x, __ATOMIC_SEQ_CST); return NULL; }
+        if (x >= 0) close(x);
+    }
     return NULL;
 }
 static void ev_wait_stage(int st) { for (int i = 0; __atomic_load_n(&ev_stage, __ATOMIC_SEQ_CST) < st && i < 10000; i++) usleep(1000); }
@@ -2021,6 +2067,115 @@ int main(int argc, char **argv)
         printf("event=%d parent_open=%d %s\n", e, fcntl(e, F_GETFD) >= 0, o);
         return 0;
     }
+    if (!strcmp(c, "closerace")) {
+        /* 1000 times: two shim threads release the same variable at once
+         * (shim_fd_close twice, or shim_fd_close and the fork child's
+         * shim_fd_forget), while an app thread puts a file of its own at
+         * the number as soon as it is free. The hooks force the
+         * interleaving the swap must exclude: the first close waits, once
+         * done, for the app's file to land; a second close of that number
+         * waits for it too. The shim's file must be closed exactly once,
+         * the app's never, and no fd left over. */
+        int n0 = fdlist(NULL), shim_once = 0, app_closed = 0, app_kept = 0, reused = 0;
+        char af[] = "/tmp/gsraceXXXXXX";
+        int a = mkstemp(af);
+        if (a < 0 || pwrite(a, "abc", 3, 0) != 3) return 3;
+        unlink(af);
+        struct stat as;
+        fstat(a, &as);
+        cr_app_ino = as.st_ino;
+        before_close = cr_before, after_close = cr_after;
+        for (int i = 0; i < 1000; i++) {
+            int pp[2];
+            if (pipe2(pp, O_CLOEXEC)) return 3;
+            struct stat ss;
+            fstat(pp[1], &ss);
+            cr_shim_ino = ss.st_ino;
+            struct fid id;
+            fid_set(&id, pp[1], FID_INODE, 0);
+            cr_s = pp[1], cr_v = pp[1], cr_got = -1, cr_go = 0;
+            cr_entered = cr_shim_closes = cr_app_closes = 0;
+            cr_app = a;
+            pthread_t t1, t2, t3;
+            pthread_create(&t3, NULL, cr_app_thread, NULL);
+            pthread_create(&t1, NULL, cr_closer, NULL);
+            pthread_create(&t2, NULL, (i & 1) ? cr_forgetter : cr_closer, &id);
+            __atomic_store_n(&cr_go, 1, __ATOMIC_SEQ_CST);
+            pthread_join(t1, NULL), pthread_join(t2, NULL), pthread_join(t3, NULL);
+            char b[4] = "";
+            int eof = read(pp[0], b, 1) == 0;  /* the write end is closed */
+            shim_once += cr_shim_closes == 1 && eof;
+            app_closed += cr_app_closes;
+            if (cr_got >= 0) {
+                struct stat gs;
+                reused++;
+                app_kept += fstat(cr_got, &gs) == 0 && gs.st_ino == cr_app_ino && pread(cr_got, b, 3, 0) == 3 &&
+                            !memcmp(b, "abc", 3);
+                close(cr_got);
+            }
+            close(pp[0]);
+        }
+        before_close = NULL, after_close = NULL;
+        close(a);
+        printf("shim_closed_once=%d app_closes=%d app_reused=%d app_file_intact=%d before=%d after=%d\n", shim_once,
+               app_closed, reused, app_kept, n0, fdlist(NULL));
+        return 0;
+    }
+    if (!strcmp(c, "evdrain")) {
+        /* 1000 release/import cycles, a use of the event held at each
+         * release (the wake is put at its number), and the app reading
+         * that number (draining the wake eventfd: its count, the identity
+         * tag, is gone). Then a fork child each cycle: its identity check
+         * of the wake fails, so it forgets the wake (left open). Neither
+         * the app's fd count nor the child's may grow per cycle. */
+        char dir[] = "/tmp/gsevXXXXXX";
+        if (ev_setup(dir)) return 3;
+        start_ctl();
+        int n0 = settled_count(), bad = 0, drained = 0, at_wake = 0, cmin = 1 << 30, cmax = -1, cfirst = -1, wake_open = -1;
+        char q[256], r[256], r3[256];
+        for (int i = 0; i < 1000; i++) {
+            __atomic_store_n(&ev_stage, 0, __ATOMIC_SEQ_CST);
+            ev_in = 0;
+            pthread_t t;
+            if (pthread_create(&t, NULL, ev_thread, NULL)) return 3;
+            ev_wait_stage(1);
+            int e = ev_num;
+            ev_hold = 1;
+            __atomic_store_n(&ev_stage, 2, __ATOMIC_SEQ_CST);
+            for (int k = 0; !ev_in && k < 5000; k++) usleep(100);
+            ctl("quiesce", q, sizeof(q));
+            ctl("release", r, sizeof(r));
+            if (strncmp(r, "ok released", 11) || !ev_in) bad++;
+            unsigned long long v;
+            at_wake += e >= 0 && syscall(SYS_kcmp, getpid(), getpid(), 0 /* KCMP_FILE */, e, ev_wake_fd) == 0;
+            if (e >= 0 && read(e, &v, sizeof(v)) == sizeof(v)) drained++;  /* the wake, at the event's number */
+            ev_hold = 0;
+            ev_wait_stage(3);
+            pthread_join(t, NULL);
+            ctl("resume", r3, sizeof(r3));
+            int res[2], w = ev_wake_fd;
+            settled_count();  /* no short-lived fd of a shim thread's in the child */
+            if (pipe(res)) return 3;
+            pid_t k = fork();
+            if (!k) {
+                int o[2] = { fdlist(NULL) - 2, fcntl(w, F_GETFD) >= 0 };
+                (void)!write(res[1], o, sizeof(o));
+                _exit(0);
+            }
+            int o[2] = { -1, -1 };
+            waitpid(k, NULL, 0);
+            (void)!read(res[0], o, sizeof(o));
+            close(res[0]), close(res[1]);
+            if (cfirst < 0) cfirst = o[0];
+            if (o[0] < cmin) cmin = o[0];
+            if (o[0] > cmax) cmax = o[0];
+            wake_open = o[1];
+        }
+        printf("cycles_failed=%d wake_at_number=%d wake_reads=%d child_fds_first=%d child_fds_min=%d child_fds_max=%d "
+               "child_wake_left_open=%d before=%d after=%d\n", bad, at_wake, drained, cfirst, cmin, cmax, wake_open, n0,
+               settled_count());
+        return 0;
+    }
     return 2;
 }
 '''
@@ -2578,6 +2733,32 @@ class ImportKeeper(unittest.TestCase):
         for _ in range(20):
             out = self.probe("rawfork4")
             self.assertEqual((out.get("child"), out.get("threads_ok")), ("done", "4"), out)
+
+    def test_two_releases_of_one_variable_close_the_shims_file_once_and_never_the_apps(self):
+        """Two shim threads release the same variable at once while the app
+        puts its file at the number as soon as it is free: the shim's file
+        is closed once, the app's never (the swap in shim_fd_close)."""
+        out = self.probe("closerace")
+        self.assertEqual(out["app_closes"], "0", "a shim close hit the app's file: %s" % out)
+        self.assertEqual(out["shim_closed_once"], "1000", out)
+        self.assertEqual(out["app_file_intact"], out["app_reused"], out)
+        self.assertGreater(int(out["app_reused"]), 900, "the app rarely reused the number: %s" % out)
+        self.assertEqual(out["after"], out["before"], "fds left over: %s" % out)
+
+    def test_1000_cycles_with_the_wake_drained_leak_no_fd(self):
+        """The app reads the wake at a retired event's number each cycle
+        (the first read takes its count, the identity tag): no fd per cycle, in the
+        app or in a fork child whose identity check then fails."""
+        out = self.probe("evdrain")
+        self.assertEqual(out["cycles_failed"], "0", out)
+        self.assertEqual(out["wake_at_number"], "1000", "the wake was not at the event's number: %s" % out)
+        # Read at every number; the first read drains it (no one signals it again).
+        self.assertEqual(out["wake_reads"], "1", out)
+        # The wake eventfd, made with the first event, kept for the image.
+        self.assertEqual(int(out["after"]), int(out["before"]) + 1, "fds left in the app's table: %s" % out)
+        self.assertEqual(out["child_wake_left_open"], "1", "the drained wake's identity check did not fail: %s" % out)
+        self.assertEqual((out["child_fds_min"], out["child_fds_max"]), (out["child_fds_first"],) * 2,
+                         "the fork child's fd count changed across cycles: %s" % out)
 
     def test_a_fork_child_closes_its_inherited_import_events(self):
         """The child's copy of an import event is closed before fork
