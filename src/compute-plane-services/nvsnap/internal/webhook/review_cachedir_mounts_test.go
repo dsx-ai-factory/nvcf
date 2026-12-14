@@ -223,3 +223,24 @@ func TestElectionSkipsAShadowedCachedir(t *testing.T) {
 		}
 	}
 }
+
+// An elected leader must mount a volume the agent's process checks
+// can identify. A refused leader would strand its followers.
+func TestElectionSkipsUncheckedCachedir(t *testing.T) {
+	for _, vol := range []corev1.Volume{
+		{Name: "existing-cache", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}},
+		{Name: cacheDirVolumeName, VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{Path: "/cache-host"}}},
+	} {
+		el := &fakeElector{role: election.RoleLeader}
+		m := electionMutator(t, el, &pendingStub{pendingOK: true})
+		p := dynamoWorker()
+		p.Spec.Volumes = append(p.Spec.Volumes, vol)
+		p.Spec.Containers[0].VolumeMounts = append(p.Spec.Containers[0].VolumeMounts, corev1.VolumeMount{Name: vol.Name, MountPath: m.CacheDir})
+		if _, err := m.Mutate(context.Background(), p); err != nil {
+			t.Fatal(err)
+		}
+		if el.called != 0 {
+			t.Errorf("elected leader for %s", vol.Name)
+		}
+	}
+}

@@ -10,6 +10,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	k8stesting "k8s.io/client-go/testing"
 
@@ -127,5 +128,27 @@ func TestAgentRootfsWatcherWiresTheCachedirHooks(t *testing.T) {
 	// Whole-rootfs mode (opt-in, no cachedir) has no cachedir to judge.
 	if w := a.rootfsWatcher(nil, a.kubeClient, RootfsCaptureConfig{Enabled: true, AllowWholeRootfs: true}); w.Precheck != nil || w.Capturer.CacheDir != "" {
 		t.Errorf("whole-rootfs mode: precheck set %v, cache dir %q", w.Precheck != nil, w.Capturer.CacheDir)
+	}
+}
+
+// An exec can clear the variable after a launcher writes the token.
+// The remaining process is insufficient to judge the launcher.
+func TestCachedirChecksLauncherConfig(t *testing.T) {
+	defer func(r, p string) { cachedirPodsRoot, cachedirProcRoot = r, p }(cachedirPodsRoot, cachedirProcRoot)
+	pod := hostilePod(t, nil, func(vol string) { plant(t, filepath.Join(vol, "cache/torchinductor/hf_login"), hostileToken) })
+	pod.Spec.Containers[0].EnvFrom = []corev1.EnvFromSource{{ConfigMapRef: &corev1.ConfigMapEnvSource{LocalObjectReference: corev1.LocalObjectReference{Name: "hf"}}}}
+	fakeProcs(t, pod, []string{"TORCHINDUCTOR_CACHE_DIR=/opt/nvsnap/cache/torchinductor"})
+	a, cs := fallbackAgent(t)
+	cm := &corev1.ConfigMap{}
+	cm.Name = "hf"
+	cm.Namespace = pod.Namespace
+	cm.Data = map[string]string{"HF_TOKEN_PATH": "/opt/nvsnap/cache/torchinductor/hf_login"}
+	ctx := context.Background()
+	if _, err := cs.CoreV1().ConfigMaps(pod.Namespace).Create(ctx, cm, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	servePod(t, a, pod)
+	if _, err := a.cachedirCapturePrecheck(ctx, pod); err == nil {
+		t.Error("lost the launcher credential after exec")
 	}
 }

@@ -611,3 +611,42 @@ func TestWatcher_SkipsCRIURestorePlaceholder(t *testing.T) {
 		}
 	}
 }
+
+// The child starts after the initial process scan. Only a second scan
+// between the copy and publication can see its credential path in time.
+func TestCachedirRejectsLateChild(t *testing.T) {
+	for _, again := range []bool{false, true} {
+		env := newWatcherEnv(t)
+		env.addProc(t, env.upperdirMountinfo())
+		env.addEmptyDirVolume(t, "nvsnap-cachedir", map[string]string{"cache/torchinductor/hf_login": "token"})
+		w := env.watcher()
+		w.Capturer.CacheDir = "/opt/nvsnap"
+		w.sem = make(chan struct{}, 1)
+		pod := fakePod(types.UID(env.podUID), "p", map[string]string{DefaultCaptureLabel: "true"}, true)
+		pod.Spec.Volumes = []corev1.Volume{{Name: "nvsnap-cachedir", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}}}
+		pod.Spec.Containers[0].VolumeMounts = []corev1.VolumeMount{{Name: "nvsnap-cachedir", MountPath: "/opt/nvsnap"}}
+		probes := 0
+		w.Precheck = func(context.Context, *corev1.Pod) (bool, error) {
+			probes++
+			if probes == 1 {
+				return false, nil
+			}
+			files, err := filepath.Glob(filepath.Join(env.backendRoot, "*.tmp.*", "tree", "cache", "torchinductor", "hf_login"))
+			if err != nil || len(files) != 1 {
+				t.Errorf("expected a staged copy, got %v, %v", files, err)
+			}
+			return again, errors.New("new credential path or unreadable pod")
+		}
+		w.captured.Store(pod.UID, struct{}{})
+		w.runCapture(context.Background(), pod)
+		if probes != 2 {
+			t.Errorf("ran %d checks, want 2", probes)
+		}
+		if entries, err := os.ReadDir(env.backendRoot); err != nil || len(entries) != 0 {
+			t.Errorf("refused capture left %v, %v", entries, err)
+		}
+		if _, marked := w.captured.Load(pod.UID); marked == again {
+			t.Errorf("again=%v, marked=%v", again, marked)
+		}
+	}
+}
