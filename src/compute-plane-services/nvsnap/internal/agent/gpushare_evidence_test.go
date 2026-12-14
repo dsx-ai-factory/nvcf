@@ -1872,3 +1872,62 @@ func TestScanTenantLog_StaleEventRunIsUnverified(t *testing.T) {
 		}
 	}
 }
+
+// On one restart the failure moves from current to previous. The event's
+// old previous container (if any) must play no part in verifying the reread.
+func TestScanFailedRun_RestartKeepsTheFailedContainerID(t *testing.T) {
+	const failed = "containerd://c1"
+	for _, tc := range []struct {
+		name, earlier, previous string
+		wantUnverified          bool
+	}{
+		{"correct reread", "containerd://c0", failed, false},
+		{"stale previous", "containerd://c0", "containerd://c0", true},
+		{"first failure", "", failed, false},
+		{"another container", "", "containerd://c9", true},
+		{"ID missing after restart", "", "", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, cs := fallbackAgent(t)
+			event := enginePod(0)
+			status := corev1.ContainerStatus{Name: "engine", ContainerID: failed, State: corev1.ContainerState{
+				Terminated: &corev1.ContainerStateTerminated{ExitCode: 1, ContainerID: failed},
+			}}
+			if tc.earlier != "" {
+				status.RestartCount = 1
+				status.LastTerminationState.Terminated = &corev1.ContainerStateTerminated{ContainerID: tc.earlier}
+			}
+			event.Status.ContainerStatuses = []corev1.ContainerStatus{status}
+			live := event.DeepCopy()
+			live.Status.ContainerStatuses[0] = corev1.ContainerStatus{
+				Name: "engine", RestartCount: status.RestartCount + 1, ContainerID: "containerd://c2",
+				State:                corev1.ContainerState{Running: &corev1.ContainerStateRunning{}},
+				LastTerminationState: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 1, ContainerID: tc.previous}},
+			}
+			createdPod(t, cs, live)
+			a.kubeClient = plantedLogs{Interface: cs, body: "Segmentation fault\n", previous: oomLine + "\n"}
+			for range 2 { // read, then use any cached result
+				s := a.scanFailedRun(context.Background(), event, "engine")
+				if s.Pointer.Unverified != tc.wantUnverified || s.Pointer.Run != runPrevious ||
+					s.Pointer.RestartCount != status.RestartCount+1 || !strings.HasPrefix(formatSignatures(s.Signatures), "cuda.oom x1") {
+					t.Errorf("scan %+v, want previous run with unverified=%v", s, tc.wantUnverified)
+				}
+			}
+		})
+	}
+}
+
+func TestRecordLogScan_CurrentTerminatedIDChanged(t *testing.T) {
+	a, cs := fallbackAgent(t)
+	event := enginePod(0)
+	event.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: "engine", State: corev1.ContainerState{
+		Terminated: &corev1.ContainerStateTerminated{ExitCode: 1, ContainerID: "containerd://c1"},
+	}}}
+	live := event.DeepCopy()
+	live.Status.ContainerStatuses[0].State.Terminated.ContainerID = "containerd://c2"
+	createdPod(t, cs, live)
+	a.kubeClient = plantedLogs{Interface: cs, body: oomLine + "\n"}
+	if s := a.recordLogScan(context.Background(), event, "engine"); !s.Pointer.Unverified || s.Lines != 1 {
+		t.Errorf("another terminated container's log should be unverified, got %+v", s)
+	}
+}
