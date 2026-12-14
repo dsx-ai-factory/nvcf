@@ -2118,11 +2118,14 @@ class FdIdentity(unittest.TestCase):
         self.assertTrue(out["void"].startswith("err_rdma-left:_0_RDMA_device_file(s)_open,_0_mapped,_1_DEVX_channel_"
                                                "file(s)"), out)
 
-    def test_r2_late_rdma_with_nccls_verbs_released_dooms_the_process(self):
+    def test_r2_late_rdma_with_nccls_verbs_released_fails_void_without_a_doom(self):
+        # #4188 review P2-1: "release" succeeded, so the tool's rollback
+        # ("load") re-creates NCCL's queue pairs; the fence fails the
+        # capture and condemns nothing (test_ibv.py runs the rank again).
         out = self.r1("nccl")
         self.assertTrue(out["void"].startswith("err_rdma-left:_1_RDMA_device_file(s)_open"), out)
-        self.assertIn("this_process_cannot_run_again", out["void"], out)
-        self.assertEqual(out["doomed"], "1", out)
+        self.assertNotIn("cannot_run_again", out["void"], out)
+        self.assertEqual(out["doomed"], "0", out)
 
     def test_r2_fence_that_cannot_read_the_fd_table_fails_void(self):
         # The scan cannot look (no such /proc: probe-noproc): RDMA left is

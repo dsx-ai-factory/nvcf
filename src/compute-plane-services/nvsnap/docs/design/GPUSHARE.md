@@ -1047,9 +1047,12 @@ that cannot read the fd table. The copies are already voided and the
 keeper gone, so `void` disarms, and the tool does not checkpoint: it voids
 the other pids, thaws, and rolls back as after a failed `release` (`load`,
 `remap`, `resume`; result `failed`/`resumed`/`release`). Any other `void`
-failure stays `VOID_FAILED` (no rollback: replace the workload). With
-NCCL's verbs fenced at `quiesce`, the process is marked as one that cannot
-run again, as at `release`. Frozen threads may hold the allocator's,
+failure stays `VOID_FAILED` (no rollback: replace the workload). An NCCL
+rank whose verbs were fenced at `quiesce` is not condemned here:
+`release` succeeded, so its queue pairs were destroyed cleanly and the
+rollback's `load` re-creates them, and it runs again (`test_ibv.py`,
+`test_rdma_left_at_void_rolls_an_nccl_rank_back_and_it_runs_again`). Only
+a `release` refused after the fence condemns it. Frozen threads may hold the allocator's,
 stdio's or the shim's locks, so this scan uses none of them:
 `getdents64`, `readlinkat`, and `read(2)` of `/proc/self/maps` into a buffer on the stack, and no
 `strerror` (`test_fd_identity.py`, `test_r2_*`).

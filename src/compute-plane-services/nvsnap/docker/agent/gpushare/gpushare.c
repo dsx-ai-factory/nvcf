@@ -4300,11 +4300,10 @@ static int rdma_fence_frozen(char *reply, size_t n)
                  "freeze); CRIU cannot dump them", z.open, lm, z.devx);
     else
         return 0;
-    if (__atomic_load_n(&ibv_fenced_here, __ATOMIC_SEQ_CST)) {
-        __atomic_store_n(&ibv_doomed_here, 1, __ATOMIC_SEQ_CST);
-        size_t k = strlen(reply);
-        snprintf(reply + k, n - k, "; NCCL's verbs are released: this process cannot run again (replace it)");
-    }
+    /* Not a doom, even with NCCL's verbs fenced at quiesce: "release"
+     * succeeded, so NCCL's queue pairs were destroyed cleanly and the
+     * tool's rollback ("load") re-creates them (#4188 review, P2-1). A
+     * release refused after the fence still dooms (do_release). */
     return 1;
 }
 
