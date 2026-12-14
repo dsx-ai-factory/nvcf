@@ -6,6 +6,9 @@ package agent
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -224,5 +227,92 @@ func TestSweepCachedirPersistentReadFailureIsBoundedPerEvent(t *testing.T) {
 	}
 	if _, err := cs.Tracker().Get(configMapsGVR, a.criuFailedNamespace(), cachedirRecordName(key)); !apierrors.IsNotFound(err) {
 		t.Errorf("a record was written: %v", err)
+	}
+}
+
+// Loops: a complete the API never takes (every write of it 500) keeps
+// the capture unmarked and asks again; over 50 more events of the pod
+// that one capture is the only one (one claim, one asking loop), and the
+// loop ends with its context.
+func TestSweepCachedirUnsettledCompleteIsOneLoopPerPod(t *testing.T) {
+	fastRecordWrites(t)
+	defer func(w, s time.Duration) { cachedirWarmup, cachedirSettle = w, s }(cachedirWarmup, cachedirSettle)
+	cachedirWarmup, cachedirSettle = 0, 0
+	cachedirSettleEvery = 5 * time.Millisecond
+	a, cs, c, pod, key, id := captureAt(t)
+	var claims, completes atomic.Int32
+	cs.PrependReactor("*", "configmaps", recordWrites(key, func(cm *corev1.ConfigMap) (bool, runtime.Object, error) {
+		if cm.Data["rank.1"] == cachedirCapturing {
+			claims.Add(1)
+			return false, nil, nil
+		}
+		completes.Add(1)
+		return true, nil, apierrors.NewInternalError(errors.New("injected"))
+	}))
+	ctx, cancel := context.WithCancel(context.Background())
+	for range 50 {
+		c.considerFallbackCapture(ctx, pod)
+		time.Sleep(2 * time.Millisecond)
+	}
+	if !waitForCond(5*time.Second, func() bool { return completes.Load() > 0 }) {
+		t.Fatal("the complete was never written")
+	}
+	cancel()
+	time.Sleep(50 * time.Millisecond) // the loop sees its context end
+	n := completes.Load()
+	time.Sleep(50 * time.Millisecond)
+	if claims.Load() != 1 || completes.Load() != n {
+		t.Errorf("claims %d (want 1), completes still growing after the context ended: %d -> %d", claims.Load(), n, completes.Load())
+	}
+	if markedGen(t, a, id) != "" {
+		t.Error("a capture was marked with its complete unwritten")
+	}
+}
+
+func waitForCond(d time.Duration, f func() bool) bool {
+	for end := time.Now().Add(d); time.Now().Before(end); time.Sleep(5 * time.Millisecond) {
+		if f() {
+			return true
+		}
+	}
+	return f()
+}
+
+// Reads (c): with the record unreadable (every read 500), the fetch a
+// pod's event asks for marks nothing ready, and 50 events of the pod ask
+// once.
+func TestSweepCachedirFetchWithTheRecordUnreadableMarksNothing(t *testing.T) {
+	fastRecordWrites(t)
+	defer func(w, s time.Duration) { cachedirWarmup, cachedirSettle = w, s }(cachedirWarmup, cachedirSettle)
+	cachedirWarmup, cachedirSettle = 0, 0
+	a, cs, c, pod, key, id := captureAt(t)
+	if again, err := c.captureFallbackRank(context.Background(), pod); again || err != nil {
+		t.Fatalf("capture: again=%v err=%v", again, err)
+	}
+	if err := os.WriteFile(filepath.Join(a.cachedirReadyDir(id), webhook.FallbackReadyFile), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var reads atomic.Int32
+	cs.PrependReactor("get", "configmaps", func(act k8stesting.Action) (bool, runtime.Object, error) {
+		if act.(k8stesting.GetAction).GetName() != cachedirRecordName(key) {
+			return false, nil, nil
+		}
+		reads.Add(1)
+		return true, nil, apierrors.NewInternalError(errors.New("injected"))
+	})
+	pod = pod.DeepCopy()
+	pod.UID += "-follower"
+	pod.Annotations[webhook.FallbackCaptureAnnotation] = id
+	for range 50 {
+		c.considerFallbackFetch(context.Background(), pod)
+	}
+	time.Sleep(200 * time.Millisecond)
+	n := reads.Load()
+	time.Sleep(100 * time.Millisecond)
+	if m := markedGen(t, a, id); m != "" {
+		t.Errorf("marked %q with the record unreadable", m)
+	}
+	if n == 0 || reads.Load() != n || int(n) > 2*cachedirWriteAttempts {
+		t.Errorf("record reads over 50 events: %d then %d, want a few, flat", n, reads.Load())
 	}
 }
