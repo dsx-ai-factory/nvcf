@@ -167,30 +167,29 @@ func cacheEnvSafe(e corev1.EnvVar, root string) bool {
 	if !filepath.IsAbs(e.Value) || err != nil || rel == ".." || strings.HasPrefix(rel, "../") {
 		return true
 	}
-	return cachedirPathSafe(e.Name, filepath.ToSlash(rel), false)
+	return cachedirPathSafe(e.Name, filepath.ToSlash(rel))
 }
 
 // cachedirPathSafe reports whether env name may point at rel, a path in
 // the cachedir volume: a compile cache at its own place, a scratch place
-// of its own, or the model subtree. The model subtree is safe for any
-// name only to a capture of the compile caches (the CRIU fallback's).
-// A capture of the whole volume (whole: the rootfs watcher's) holds it,
-// and its pods run with HF_HOME there: only a model name at the model
-// place itself (CachedirModelDirs) may point there; a credential file
-// the engine keeps there is not captured (cachedirlayout.CredentialFile).
-func cachedirPathSafe(name, rel string, whole bool) bool {
+// of its own, or the model subtree for any name but one that names a
+// credential file (CachedirCredentialEnv). Both captures judge alike: the
+// rootfs watcher's captures the model subtree too, and a credential file
+// a tool keeps there under its own name is left out of it
+// (cachedirlayout.CredentialFile).
+func cachedirPathSafe(name, rel string) bool {
 	under := func(rel, d string) bool { return rel == d || strings.HasPrefix(rel, d+"/") }
 	d, s := CachedirCompileDirs[name], CachedirScratchDirs[name]
-	model := under(rel, "model")
-	if whole {
-		model = CachedirModelDirs[name] != "" && rel == CachedirModelDirs[name]
-	}
-	return model || d != "" && under(rel, d) || s != "" && under(rel, s)
+	return under(rel, "model") && !CachedirCredentialEnv[name] || d != "" && under(rel, d) || s != "" && under(rel, s)
 }
 
-// CachedirModelDirs are the env names the cachedir template points at its
-// model subtree, each at its place (defaultCacheEnvTemplate).
-var CachedirModelDirs = map[string]string{"HF_HOME": "model", "NIM_CACHE_PATH": "model"}
+// CachedirCredentialEnv are the env names that name a credential file:
+// pointed into the cachedir, the credential would be captured under a
+// name of the pod's choosing.
+var CachedirCredentialEnv = map[string]bool{
+	"HF_TOKEN_PATH": true, "HF_STORED_TOKENS_PATH": true, "NETRC": true, "DOCKER_CONFIG": true,
+	"AWS_SHARED_CREDENTIALS_FILE": true, "GOOGLE_APPLICATION_CREDENTIALS": true, "CLOUDSDK_CONFIG": true,
+}
 
 // expandEnvRefs expands s as the kubelet expands a container's env value:
 // $(NAME) of a name in defined is its value, $$ is $, and anything else,
@@ -252,9 +251,8 @@ type CachedirDenial struct{ Name, Path string }
 // A value from a reference (valueFrom, envFrom: a Secret, a ConfigMap, a
 // pod field) is not known here and is not judged, nor what refers to it;
 // the capture judges the values the processes run with
-// (CachedirJudge, agent cachedirDenials). whole judges for a capture of
-// the whole volume (cachedirPathSafe).
-func CachedirEnvDenied(pod *corev1.Pod, whole bool) []CachedirDenial {
+// (CachedirJudge, agent cachedirDenials).
+func CachedirEnvDenied(pod *corev1.Pod) []CachedirDenial {
 	var out []CachedirDenial
 	cs := append(append([]corev1.Container{}, pod.Spec.InitContainers...), pod.Spec.Containers...)
 	for i := range cs {
@@ -275,7 +273,7 @@ func CachedirEnvDenied(pod *corev1.Pod, whole bool) []CachedirDenial {
 			env = append(env, corev1.EnvVar{Name: e.Name, Value: v})
 		}
 		// The kubelet passes the working directory to the runtime as written.
-		out = append(out, CachedirJudge(c.VolumeMounts, env, c.WorkingDir, whole)...)
+		out = append(out, CachedirJudge(c.VolumeMounts, env, c.WorkingDir)...)
 	}
 	return out
 }
@@ -300,7 +298,7 @@ func CachedirMounts(c *corev1.Container) []corev1.VolumeMount {
 // path on a cachedir mount whose subtree cannot be resolved (it refers to
 // a name whose last binding is not known: ValueFrom, or none) denies. A
 // binding with ValueFrom is a value not known here, and is not judged.
-func CachedirJudge(mounts []corev1.VolumeMount, env []corev1.EnvVar, workingDir string, whole bool) []CachedirDenial {
+func CachedirJudge(mounts []corev1.VolumeMount, env []corev1.EnvVar, workingDir string) []CachedirDenial {
 	final, order := map[string]corev1.EnvVar{}, []string{}
 	for _, e := range env {
 		if _, ok := final[e.Name]; !ok {
@@ -331,7 +329,7 @@ func CachedirJudge(mounts []corev1.VolumeMount, env []corev1.EnvVar, workingDir 
 		switch {
 		case !known:
 			out = append(out, CachedirDenial{Name: name, Path: "(subtree unresolved)"})
-		case in && !cachedirPathSafe(name, rel, whole):
+		case in && !cachedirPathSafe(name, rel):
 			out = append(out, CachedirDenial{Name: name, Path: rel})
 		}
 	}
@@ -663,7 +661,7 @@ func (m *Mutator) cacheDirPatchesKeeping(pod *corev1.Pod, keep map[string]bool) 
 	for _, p := range subdirs {
 		pc.VolumeMounts = append(pc.VolumeMounts, p.Value.(corev1.VolumeMount)) //nolint:forcetypeassert // cacheDirSubdirMounts adds mounts
 	}
-	if denied := CachedirEnvDenied(probe, false); len(denied) > 0 {
+	if denied := CachedirEnvDenied(probe); len(denied) > 0 {
 		names := make([]string, 0, len(denied))
 		for _, d := range denied {
 			names = append(names, d.Name)

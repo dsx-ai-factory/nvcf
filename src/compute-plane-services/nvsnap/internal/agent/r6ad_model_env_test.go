@@ -6,9 +6,12 @@ package agent
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
@@ -16,48 +19,71 @@ import (
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 )
 
-// Re-sweep of 6ad102c28 (P1-1): the rootfs watcher captures the whole
-// cachedir volume, model subtree included, and a follower runs with
-// HF_HOME in it. So for the watcher no env may point a credential into
-// model/; only the template's own HF_HOME and NIM_CACHE_PATH may name
-// model/ itself. The CRIU fallback, which never copies model/, keeps
-// the old rule.
-func TestWholeVolumeCaptureRefusesEnvIntoTheModelSubtree(t *testing.T) {
+// Re-sweep of 6ad102c28 (P1-1) and of 13c2799fb (P2-1): the rootfs
+// watcher captures the whole cachedir volume, model subtree included. An
+// env that names a credential file may not point into the model subtree
+// (the credential would be captured under a name of the pod's choosing);
+// a cache location may (an HF cache derived from HF_HOME, say): a
+// credential file a tool keeps there is left out by name. Admission, the
+// watcher's precheck and the CRIU fallback judge with the one rule, so a
+// pod admission elects is never one the watcher refuses for its env.
+func TestCachedirEnvIntoTheModelSubtreeIsJudgedAlike(t *testing.T) {
 	defer func(r, p string) { cachedirPodsRoot, cachedirProcRoot = r, p }(cachedirPodsRoot, cachedirProcRoot)
-	injected := []string{"TORCHINDUCTOR_CACHE_DIR=/opt/nvsnap/cache/torchinductor", "HF_HOME=/opt/nvsnap/model", "HF_MODULES_CACHE=/opt/nvsnap/hf_modules"}
+	injected := []string{"TORCHINDUCTOR_CACHE_DIR=/opt/nvsnap/cache/torchinductor", "HF_HOME=/opt/nvsnap/model", "NIM_CACHE_PATH=/opt/nvsnap/model", "HF_MODULES_CACHE=/opt/nvsnap/hf_modules"}
 	cm := []corev1.EnvFromSource{{ConfigMapRef: &corev1.ConfigMapEnvSource{LocalObjectReference: corev1.LocalObjectReference{Name: "hf"}}}}
+	literal := func(kv string) []corev1.EnvVar {
+		k, v, _ := strings.Cut(kv, "=")
+		return []corev1.EnvVar{{Name: k, Value: v}}
+	}
 	cases := []struct {
-		name     string
-		envFrom  []corev1.EnvFromSource
-		env      []corev1.EnvVar
-		proc     []string
-		watcher  bool // the whole-volume precheck refuses
-		fallback bool // the CRIU fallback refuses
+		extra   string
+		envFrom bool // from a ConfigMap (the process shows it) or literal in the spec
+		refused bool
 	}{
-		{name: "envFrom HF_TOKEN_PATH into model/", envFrom: cm, proc: append(injected[:3:3], "HF_TOKEN_PATH=/opt/nvsnap/model/token"), watcher: true},
-		{name: "literal HF_TOKEN_PATH into model/", env: []corev1.EnvVar{{Name: "HF_TOKEN_PATH", Value: "/opt/nvsnap/model/token"}},
-			proc: append(injected[:3:3], "HF_TOKEN_PATH=/opt/nvsnap/model/token"), watcher: true},
-		{name: "envFrom HF_HOME below model/", envFrom: cm, proc: []string{injected[0], "HF_HOME=/opt/nvsnap/model/x"}, watcher: true},
-		{name: "the template's own env", proc: injected},
+		{extra: "HF_TOKEN_PATH=/opt/nvsnap/model/token", envFrom: true, refused: true},
+		{extra: "HF_TOKEN_PATH=/opt/nvsnap/model/token", refused: true},
+		{extra: "HF_TOKEN_PATH=/opt/nvsnap/model/x/mytoken", refused: true},
+		{extra: "NETRC=/opt/nvsnap/model/n", envFrom: true, refused: true},
+		{extra: "HF_HUB_CACHE=/opt/nvsnap/model/hub"},
+		{extra: "HUGGINGFACE_HUB_CACHE=/opt/nvsnap/model/hub", envFrom: true},
+		{extra: "TRANSFORMERS_CACHE=/opt/nvsnap/model/hub"},
+		{extra: "HF_DATASETS_CACHE=/opt/nvsnap/model/datasets", envFrom: true},
+		{extra: "HF_HOME=/opt/nvsnap/model/huggingface", envFrom: true},
+		{extra: ""},
 	}
 	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
+		t.Run(fmt.Sprintf("%s envFrom=%v", tc.extra, tc.envFrom), func(t *testing.T) {
 			a, _ := fallbackAgent(t)
 			a.config.RootfsCapture.PodCacheDir = "/opt/nvsnap"
-			pod := hostilePod(t, tc.env, func(vol string) { plant(t, filepath.Join(vol, "model", "token"), hostileToken) })
-			pod.Spec.Containers[0].EnvFrom = tc.envFrom
-			fakeProcs(t, pod, tc.proc)
-			servePod(t, a, pod)
-			_, err := a.cachedirCapturePrecheck(context.Background(), pod)
-			if refused := err != nil; refused != tc.watcher {
-				t.Errorf("watcher precheck: refused=%v, want %v (err=%v)", refused, tc.watcher, err)
+			var spec []corev1.EnvVar
+			if tc.extra != "" && !tc.envFrom {
+				spec = literal(tc.extra)
 			}
-			denied, err := a.cachedirDenials(context.Background(), pod, false)
+			pod := hostilePod(t, spec, func(vol string) { plant(t, filepath.Join(vol, "model", "hub", "w"), "weights") })
+			if tc.envFrom {
+				pod.Spec.Containers[0].EnvFrom = cm
+			}
+			proc := slices.Clone(injected)
+			if tc.extra != "" {
+				proc = append(proc, tc.extra)
+			}
+			fakeProcs(t, pod, proc)
+			servePod(t, a, pod)
+			if !tc.envFrom {
+				if admitted := len(webhook.CachedirEnvDenied(pod)) == 0; admitted == tc.refused {
+					t.Errorf("admission: admitted=%v, want %v", admitted, !tc.refused)
+				}
+			}
+			_, err := a.cachedirCapturePrecheck(context.Background(), pod)
+			if refused := err != nil; refused != tc.refused {
+				t.Errorf("watcher precheck: refused=%v, want %v (err=%v)", refused, tc.refused, err)
+			}
+			denied, err := a.cachedirDenials(context.Background(), pod)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if refused := len(denied) > 0; refused != tc.fallback {
-				t.Errorf("fallback judge: refused=%v, want %v (%v)", refused, tc.fallback, denied)
+			if refused := len(denied) > 0; refused != tc.refused {
+				t.Errorf("fallback judge: refused=%v, want %v (%v)", refused, tc.refused, denied)
 			}
 		})
 	}

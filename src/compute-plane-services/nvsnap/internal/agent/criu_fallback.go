@@ -1199,7 +1199,7 @@ func (c *criuAutoRestorer) captureFallbackRank(ctx context.Context, pod *corev1.
 		log.Info("CRIU fallback: the cachedir is still changing; capturing on a later event")
 		return true, err
 	}
-	if denied, derr := c.a.cachedirDenials(ctx, pod, false); derr != nil {
+	if denied, derr := c.a.cachedirDenials(ctx, pod); derr != nil {
 		return true, derr
 	} else if len(denied) > 0 {
 		log.WithField("env", denialNames(denied)).Warn("CRIU fallback: the pod points env into the cachedir where a credential may be kept; not capturing it")
@@ -1223,7 +1223,7 @@ func (c *criuAutoRestorer) captureFallbackRank(ctx context.Context, pod *corev1.
 	// Written, not marked: the generation is recorded first, and only a
 	// generation the record names is ever marked ready (S3).
 	man, err := c.a.writeCachedirCapture(src, at, id, func() error {
-		if denied, derr := c.a.cachedirDenials(ctx, pod, false); derr != nil {
+		if denied, derr := c.a.cachedirDenials(ctx, pod); derr != nil {
 			return derr
 		} else if len(denied) > 0 {
 			return fmt.Errorf("a process of the pod now points %v into the cachedir; nothing is captured", denialNames(denied))
@@ -1589,11 +1589,9 @@ func procRootForCachedir() string {
 // cachedir (the sandbox does not), and a container mounting the cachedir
 // with a value the spec does not hold (valueFrom, envFrom) and no process
 // seen, an init container that has run included. A pod the API cannot be
-// asked about now is errCachedirRetry: neither judged nor denied. whole
-// judges for a capture of the whole volume, the model subtree included
-// (the rootfs watcher's; webhook.CachedirJudge).
-func (a *Agent) cachedirDenials(ctx context.Context, pod *corev1.Pod, whole bool) ([]webhook.CachedirDenial, error) {
-	out := webhook.CachedirEnvDenied(pod, whole)
+// asked about now is errCachedirRetry: neither judged nor denied.
+func (a *Agent) cachedirDenials(ctx context.Context, pod *corev1.Pod) ([]webhook.CachedirDenial, error) {
+	out := webhook.CachedirEnvDenied(pod)
 	unseen := map[string]bool{}
 	for _, cs := range [][]corev1.Container{pod.Spec.InitContainers, pod.Spec.Containers} {
 		for i := range cs {
@@ -1675,7 +1673,7 @@ func (a *Agent) cachedirDenials(ctx context.Context, pod *corev1.Pod, whole bool
 			}
 		}
 		unseen[name] = false
-		out = append(out, webhook.CachedirJudge(mounts, env, cwd, whole)...)
+		out = append(out, webhook.CachedirJudge(mounts, env, cwd)...)
 	}
 	for name, u := range unseen {
 		if u {
@@ -1697,7 +1695,7 @@ func (a *Agent) cachedirCapturePrecheck(ctx context.Context, pod *corev1.Pod) (a
 	if cls, ok := rootfsonly.CachedirVolume(&pod.Spec, 0, a.config.RootfsCapture.PodCacheDir); ok && cls.Name != webhook.CacheDirVolumeName {
 		return false, fmt.Errorf("the cachedir is the pod's own volume %q, which the credential check does not judge; not capturing it", cls.Name)
 	}
-	denied, err := a.cachedirDenials(ctx, pod, true)
+	denied, err := a.cachedirDenials(ctx, pod)
 	if err != nil {
 		return errors.Is(err, errCachedirRetry), err
 	}

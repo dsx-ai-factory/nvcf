@@ -302,8 +302,9 @@ cache write theirs readable by all (umask), and a tool writes a secret owner-onl
 credential-file list (`cachedirlayout.CredentialFile`: the Hugging Face `token` and `stored_tokens` at an HF home,
 `.netrc`, `.git-credentials`, `.docker/config.json`, credentials under `.aws` and `.config/gcloud`), never by modes:
 no capture holds one of these files, every seed leaves one out, and a generation whose manifest lists one is
-refused, as for any file its tree lacks. A capture of the whole volume (the rootfs watcher's) refuses env pointing into the model subtree, except
-the template's own `HF_HOME` and `NIM_CACHE_PATH` at the model subtree itself.
+refused, as for any file its tree lacks. An env that names a credential file (`HF_TOKEN_PATH`, `NETRC`, ...:
+`webhook.CachedirCredentialEnv`) may not point into the model subtree, which the rootfs watcher captures; a cache
+location may. Admission, the watcher's check and the fallback's judge with this one rule.
 
 ```text
 <cachedir>/.nvsnap-seed/                      the helper's; refused if a link, another owner's, or writable by others
