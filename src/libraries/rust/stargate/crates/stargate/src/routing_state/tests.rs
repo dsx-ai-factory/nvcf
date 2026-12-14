@@ -893,6 +893,7 @@ async fn registration_model_update_publishes_advertised_generation_and_retains_c
             .state
             .registrations
             .begin_advertised_model_update(&running, first.clone(), Instant::now())
+            .1
             .is_empty()
     );
     scenario.assert_registered_models(&["model-a", "model-b"], &[]);
@@ -907,11 +908,11 @@ async fn registration_model_update_publishes_advertised_generation_and_retains_c
 
     let second = model_set(["model-b", "model-c"]);
     assert_eq!(
-        scenario.state.registrations.begin_advertised_model_update(
-            &running,
-            second.clone(),
-            Instant::now()
-        ),
+        scenario
+            .state
+            .registrations
+            .begin_advertised_model_update(&running, second.clone(), Instant::now())
+            .1,
         model_set(["model-a"])
     );
     scenario.assert_registered_models(&["model-b", "model-c"], &["model-a"]);
@@ -1677,7 +1678,7 @@ async fn removing_retired_cluster_generation_settles_held_reservations() {
 }
 
 #[tokio::test]
-async fn first_registration_of_a_target_creates_its_failure_series_at_zero() {
+async fn first_advertisement_of_a_target_creates_its_failure_series_at_zero() {
     use prometheus::Encoder;
 
     let metrics = crate::metrics::StargateMetrics::new().expect("metrics should initialize");
@@ -1698,7 +1699,8 @@ async fn first_registration_of_a_target_creates_its_failure_series_at_zero() {
             target.model_id.clone(),
             InferenceServerModelRegistration {
                 stats: Some(priority_stats(100.0, [(0, 5)])),
-                status: Active as i32,
+                // An inactive model has no backend yet but can already get requests.
+                status: Inactive as i32,
             },
         )]),
         reverse_tunnel: identity.reverse_tunnel,
@@ -1724,6 +1726,8 @@ async fn first_registration_of_a_target_creates_its_failure_series_at_zero() {
         )
         .await;
 
+    assert!(state.has_registered_model_for_target(&target));
+    assert!(state.candidates_for_target(&target).await.is_empty());
     let body = metrics_text();
     assert!(body.contains(rejection_series), "{body}");
     assert!(
