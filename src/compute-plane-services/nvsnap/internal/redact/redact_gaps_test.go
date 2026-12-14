@@ -1,0 +1,100 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+package redact
+
+import (
+	"bytes"
+	"net/url"
+	"strings"
+	"testing"
+
+	"github.com/sirupsen/logrus"
+	"sigs.k8s.io/yaml"
+)
+
+// canary is the secret each gap case plants: built from parts so that
+// secret scanners do not flag the test.
+var canary = fake("CANARY", "SECRET", "77")
+
+// gaps are text with a secret in a syntax the redactor once missed: a
+// flag's value after a space, a URL password holding "@", and YAML values
+// behind an anchor or a tag, with ” escapes, or in a block scalar.
+var gaps = []struct{ name, in string }{
+	{"flag password, space", "exec: tool login --password " + canary + " --user x"},
+	{"flag token, space", "exec: tool --token " + canary},
+	{"flag password, =", "exec: tool login --password=" + canary + " --user x"},
+	{"flag token, =", "exec: tool --token=" + canary},
+	{"flag api key, space", "exec: tool --api-key " + canary},
+	{"url password with @", "url: https://u:p@ss" + canary + "@host/x"},
+	{"yaml anchor", "api_key: &k " + canary + "\nother: *k\n"},
+	{"yaml tag", "password: !!str " + canary + "\n"},
+	{"yaml anchor and tag", "token: &t !!str " + canary + "\n"},
+	{"yaml '' escape", "password: 'it''s " + canary + "'\n"},
+	{"yaml literal block", "password: |\n  " + canary + "\n  more\nuser: me\n"},
+	{"yaml folded block", "token: >-\n  " + canary + "\nuser: me\n"},
+	{"yaml nested block", "db:\n  password: |+\n    " + canary + "\n\n    x\n  user: me\n"},
+	{"yaml account key", "account_key: " + canary + "\n"},
+	{"yaml cookies", "cookies: " + canary + "\n"},
+}
+
+// The redacted text holds no canary, and neither does what a real
+// parser makes of it (YAML, and a URL's password) nor what logrus writes,
+// in its text and JSON formats, of the text as the message and as a field.
+func TestStringGaps(t *testing.T) {
+	for _, c := range gaps {
+		t.Run(c.name, func(t *testing.T) {
+			out := String(c.in)
+			if strings.Contains(out, canary) {
+				t.Errorf("String(%q) = %q: the secret is still there", c.in, out)
+			}
+			if again := String(out); again != out {
+				t.Errorf("String is not idempotent on %q: %q", out, again)
+			}
+			var parsed map[string]any
+			if err := yaml.Unmarshal([]byte(c.in), &parsed); err == nil {
+				if err := yaml.Unmarshal([]byte(out), &parsed); err != nil {
+					t.Errorf("the redacted YAML %q does not parse: %v", out, err)
+				} else if b, _ := yaml.Marshal(parsed); bytes.Contains(b, []byte(canary)) {
+					t.Errorf("the redacted YAML parses to %s", b)
+				}
+			}
+			if i := strings.Index(out, "https://"); i >= 0 {
+				raw := strings.Fields(out[i:])[0]
+				if u, err := url.Parse(raw); err == nil && u.User != nil {
+					if p, _ := u.User.Password(); strings.Contains(p+u.User.Username()+u.Host, canary) {
+						t.Errorf("url.Parse(%q): user %q, host %q", raw, u.User, u.Host)
+					}
+				}
+			}
+			for _, f := range []logrus.Formatter{&logrus.TextFormatter{DisableColors: true}, &logrus.JSONFormatter{}} {
+				l := NewLogger()
+				var buf bytes.Buffer
+				l.SetOutput(&buf)
+				l.SetFormatter(f)
+				l.WithField("detail", c.in).Info(c.in)
+				if strings.Contains(buf.String(), canary) {
+					t.Errorf("logrus %T wrote the secret: %s", f, buf.String())
+				}
+			}
+		})
+	}
+}
+
+// The key names the redactor takes for a secret are one list, in every
+// syntax: a key's value in text (key: v, key=v), a flag's (--key v), a
+// YAML block scalar's, and a logrus field's.
+func TestSecretNamesOneListInEverySyntax(t *testing.T) {
+	for _, k := range []string{"token", "secret", "secrets", "password", "passwd", "passphrase", "pwd", "credential",
+		"credentials", "auth", "auths", "authorization", "cookie", "cookies", "api_key", "api-key", "apikeys",
+		"access_key", "account_key", "account-key", "private_key", "secret_key", "signature"} {
+		if !SecretName(k) {
+			t.Errorf("field %q is not taken for a secret", k)
+		}
+		for _, in := range []string{k + ": " + canary, k + "=" + canary, "--" + k + " " + canary, k + ": |\n  " + canary + "\n"} {
+			if out := String(in); strings.Contains(out, canary) {
+				t.Errorf("String(%q) = %q", in, out)
+			}
+		}
+	}
+}

@@ -12,11 +12,21 @@
 // and the span exporter, which are untyped.
 //
 // String replaces, in one pass of each rule, every rule linear in the
-// text: a private key block; an Authorization or Cookie header's value
-// (its quoted value whole when the key is quoted);
-// a Bearer or Basic credential; a URL's userinfo, and its query and
-// fragment; the value after a key that names a secret (quoted, with
-// escaped quotes in it, or bare); and tokens of known shapes.
+// text: a private key block; a YAML block scalar (| or >) under a key that
+// names a secret, its lines whole; an Authorization or Cookie header's
+// value (its quoted value whole when the key is quoted); a Bearer or Basic
+// credential; a URL's userinfo (to the last "@" before its host, as
+// net/url splits it), and its query and fragment; the value after a key
+// that names a secret (key: v, key=v, quoted, with escaped quotes in it,
+// ” in single quotes, or bare, after any YAML anchor or tag); the value
+// after a flag that names a secret (--password v); and tokens of known
+// shapes.
+//
+// What it does not cover: a value on a line after its key other than a
+// YAML block scalar's, such as a YAML sequence under a secret key or an
+// indented JSON array or object under one (an HTTP header map logged as
+// indented JSON keeps a Cookie value on the line after its key; a Bearer
+// or Basic credential there is still caught by its own rule).
 package redact
 
 import (
@@ -33,20 +43,33 @@ const Mark = "[REDACTED]"
 const headerNames = `(?:(?:proxy-)?authorization|set-cookie|cookie)`
 
 // secretWords end a key that names a secret (HF_TOKEN, api-key,
-// password). Not "tokens": max_tokens names no secret.
-const secretWords = `(?:token|secrets?|passw(?:or)?ds?|passphrase|pwd|credentials?|auth|api[_-]?keys?|access[_-]?keys?|account[_-]?keys?|private[_-]?keys?|secret[_-]?keys?|signature)`
+// password). Not "tokens": max_tokens names no secret. The one list, in
+// every syntax: a key's value in text, a flag's, a YAML block scalar's,
+// and a logrus field's (secretFieldRE).
+const secretWords = `(?:token|secrets?|passw(?:or)?ds?|passphrase|pwd|credentials?|auths?|authorization|cookies?|api[_-]?keys?|access[_-]?keys?|account[_-]?keys?|private[_-]?keys?|secret[_-]?keys?|signature)`
+
+// yamlProps are a YAML value's anchor (&a) and tag (!!str) before it.
+const yamlProps = `(?:[&!][^\s,]*[ \t]+)*`
+
+// singleQuoted is a single-quoted value: \' and YAML's ” inside it.
+const singleQuoted = `'(?:[^'\\]|\\.|'')*'?`
 
 var (
 	pemRE = regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?s:.*?)(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|\z)`)
 	// qheaderRE is a header named by a quoted key (JSON, a dict): its
 	// quoted value whole, or the rest of the line.
-	qheaderRE = regexp.MustCompile(`(?i)(["']` + headerNames + `["']\s*[:=]\s*)("(?:[^"\\]|\\.)*"?|'(?:[^'\\]|\\.)*'?|[^\r\n]*)`)
+	qheaderRE = regexp.MustCompile(`(?i)(["']` + headerNames + `["']\s*[:=]\s*)("(?:[^"\\]|\\.)*"?|` + singleQuoted + `|[^\r\n]*)`)
 	headerRE  = regexp.MustCompile(`(?im)\b((?:proxy-)?authorization|set-cookie|cookie)(\s*[:=]\s*)[^\r\n]*`)
 	bearerRE  = regexp.MustCompile(`\b((?i:bearer)|Basic)\s+[A-Za-z0-9._~+/=-]+`)
-	userRE    = regexp.MustCompile(`(?i)\b([a-z][a-z0-9+.-]*://)[^\s/@]+@`)
+	userRE    = regexp.MustCompile(`(?i)\b([a-z][a-z0-9+.-]*://)[^\s/?#]+@`)
 	queryRE   = regexp.MustCompile(`(?i)(\b[a-z][a-z0-9+.-]*://[^\s?#"'<>]*)[?#][^\s"'<>]*`)
-	keyRE     = regexp.MustCompile(`(?i)([\w.-]*` + secretWords + `["']?\s*[:=]\s*)(\[REDACTED\]|"(?:[^"\\]|\\.)*"?|'(?:[^'\\]|\\.)*'?|[^\s,;&"'}\]]+)`)
-	tokenRE   = regexp.MustCompile(`\b(?:hf_[A-Za-z0-9]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_\w{20,}|glpat-[\w-]{20,}|nvapi-[\w-]{20,}|sk-[\w-]{20,}|xox[abprs]-[\w-]{10,}|AKIA[0-9A-Z]{16}|eyJ[\w-]{8,}\.[\w-]{8,}\.[\w-]{8,})`)
+	keyRE     = regexp.MustCompile(`(?i)([\w.-]*` + secretWords + `["']?\s*[:=]\s*` + yamlProps + `)(\[REDACTED\]|"(?:[^"\\]|\\.)*"?|` + singleQuoted + `|[^\s,;&"'}\]]+)`)
+	// flagRE is a flag that names a secret and its value after a space.
+	flagRE = regexp.MustCompile(`(?i)((?:^|\s)--?[\w.-]*` + secretWords + `\s+)("(?:[^"\\]|\\.)*"?|` + singleQuoted + `|[^\s-]\S*)`)
+	// blockRE is a YAML block scalar's header under a key that names a
+	// secret: its indent, then the key.
+	blockRE = regexp.MustCompile(`(?im)^([ \t]*)((?:- )?[\w.-]*` + secretWords + `["']?[ \t]*:[ \t]*` + yamlProps + `)[|>][-+0-9]*[ \t]*(?:#[^\n]*)?$`)
+	tokenRE = regexp.MustCompile(`\b(?:hf_[A-Za-z0-9]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_\w{20,}|glpat-[\w-]{20,}|nvapi-[\w-]{20,}|sk-[\w-]{20,}|xox[abprs]-[\w-]{10,}|AKIA[0-9A-Z]{16}|eyJ[\w-]{8,}\.[\w-]{8,}\.[\w-]{8,})`)
 )
 
 // String is s with what looks like a credential replaced by Mark.
@@ -55,13 +78,49 @@ func String(s string) string {
 		return s
 	}
 	s = pemRE.ReplaceAllString(s, Mark)
+	s = blockScalars(s)
 	s = qheaderRE.ReplaceAllStringFunc(s, quoted(qheaderRE))
 	s = headerRE.ReplaceAllString(s, "${1}${2}"+Mark)
 	s = bearerRE.ReplaceAllString(s, "${1} "+Mark)
 	s = userRE.ReplaceAllString(s, "${1}"+Mark+"@")
 	s = queryRE.ReplaceAllString(s, "${1}?"+Mark)
 	s = keyRE.ReplaceAllStringFunc(s, quoted(keyRE))
+	s = flagRE.ReplaceAllStringFunc(s, quoted(flagRE))
 	return tokenRE.ReplaceAllString(s, Mark)
+}
+
+// blockScalars replaces each YAML block scalar under a key that names a
+// secret with Mark: its header's indicator, and every line after it that
+// is blank or indented past the key's line.
+func blockScalars(s string) string {
+	ms := blockRE.FindAllStringSubmatchIndex(s, -1)
+	if ms == nil {
+		return s
+	}
+	var b strings.Builder
+	at := 0
+	for _, m := range ms {
+		if m[0] < at {
+			continue // inside the block before
+		}
+		indent := m[3] - m[2]
+		b.WriteString(s[at:m[5]])
+		b.WriteString(Mark)
+		at = m[1]
+		for at < len(s) && s[at] == '\n' {
+			end := strings.IndexByte(s[at+1:], '\n')
+			if end < 0 {
+				end = len(s) - at - 1
+			}
+			line := s[at+1 : at+1+end]
+			if t := strings.TrimLeft(line, " \t"); t != "" && len(line)-len(t) <= indent {
+				break
+			}
+			at += 1 + end
+		}
+	}
+	b.WriteString(s[at:])
+	return b.String()
 }
 
 // quoted replaces a match of re (a key, then its value) with the key and

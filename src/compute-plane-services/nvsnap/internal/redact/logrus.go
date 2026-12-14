@@ -35,10 +35,11 @@ func Install(l *logrus.Logger) {
 	}
 }
 
-// secretField is a field key that names a secret (password, hfToken,
+// secretFieldRE is a field key that names a secret (password, hfToken,
 // api_key): its value is replaced whatever it is. Not key, overlayKey or
-// max_tokens, which name no secret.
-var secretFieldRE = regexp.MustCompile(`(?i)(?:token|secrets?|passw(?:or)?ds?|passphrase|pwd|credentials?|auths?|authorization|cookies?|signature|api_?keys?|access_?keys?|private_?keys?|secret_?keys?)$`)
+// max_tokens, which name no secret. Its words are secretWords, the list
+// the text rules use.
+var secretFieldRE = regexp.MustCompile(`(?i)` + secretWords + `$`)
 
 // SecretName is whether a field's or an attribute's name names a secret:
 // its value is replaced whatever it is.
