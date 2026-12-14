@@ -378,28 +378,32 @@ func TestDumpAroundSuspend_RefusesNIXLPauseWithModelExpress(t *testing.T) {
 	}
 }
 
-// In place across nodes, the suspend gets the same --sync-open as the
+// Across nodes, the suspend gets the same --sync-open as the
 // resume: a suspend that released and then failed rolls back with its GPU
 // launches held until every node has resumed (review of #4188, pass 22: a
-// rollback resumed before the other nodes had rebound). Elsewhere neither
-// holds.
+// rollback resumed before the other nodes had rebound). A successful move needs no resume.
 func TestDumpAroundSuspend_SuspendRollbackHoldsAsTheResume(t *testing.T) {
 	for _, tc := range []struct {
 		name         string
 		leaveRunning bool
 		fabric       bool
 		want         time.Duration
+		resumeOnly   bool
 	}{
-		{"in place across nodes", true, true, gpushareSyncOpenWait},
-		{"dump for a move across nodes", false, true, 0},
-		{"in place, one node", true, false, 0},
+		{"in place across nodes", true, true, gpushareSyncOpenWait, false},
+		{"dump for a move across nodes", false, true, gpushareSyncOpenWait, false},
+		{"in place, one node", true, false, 0, false},
+		{"resume-only tool", true, true, gpushareSyncOpenWait, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			base, pids := fakeDumpSource(t)
 			s := &dumpSteps{fail: map[string]bool{"dump": true}}
 			s.install(t)
 			d := s.source(base, pids, tc.leaveRunning, true)
-			d.toolText += "  --sync-open MS ...\n"
+			d.toolText += "  --sync-open MS ...\n--sync-open goes with resume or suspend\n"
+			if tc.resumeOnly {
+				d.toolText = "--sync-open goes with resume\n"
+			}
 			d.syncOpenAsked = true
 			if tc.fabric {
 				d.fabric, d.fabricDir = &fabricSessionDir{}, "/f"
@@ -415,8 +419,12 @@ func TestDumpAroundSuspend_SuspendRollbackHoldsAsTheResume(t *testing.T) {
 			}
 			a := &Agent{config: Config{Webhook: WebhookConfig{NIXLPause: true}}}
 			_, _ = a.dumpAroundSuspend(context.Background(), d, testLog())
-			if suspendSync != tc.want || resumeSync != tc.want {
-				t.Errorf("suspend --sync-open %s, resume %s; want %s for both", suspendSync, resumeSync, tc.want)
+			wantSuspend := tc.want
+			if tc.resumeOnly {
+				wantSuspend = 0
+			}
+			if suspendSync != wantSuspend || resumeSync != tc.want {
+				t.Errorf("suspend --sync-open %s, resume %s; want %s and %s", suspendSync, resumeSync, wantSuspend, tc.want)
 			}
 		})
 	}

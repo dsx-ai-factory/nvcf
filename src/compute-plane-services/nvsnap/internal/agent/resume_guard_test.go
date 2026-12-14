@@ -402,13 +402,13 @@ func TestGroupCheckpoint_ReleasedMembersAreNotWaitedFor(t *testing.T) {
 	}
 }
 
-// groupOpenFixture runs a leave-running group checkpoint of pods a and b
+// groupOpenFixture runs a group checkpoint of pods a and b
 // against a fake peer agent that plays both members' tools on the fabric
 // routes: each holds its launches and reports resumed as its checkpoint
 // runs, and its checkpoint returns once the driver answered it (or after
 // 10 s). failB: b's checkpoint fails after a moment without resuming.
 // Returns the verdict each member got.
-func groupOpenFixture(t *testing.T, failB bool) (map[string]string, error) {
+func groupOpenFixture(t *testing.T, failB, leaveRunning bool) (map[string]string, error) {
 	t.Helper()
 	old := postResumeWatch
 	postResumeWatch = resumeWatchOpts{ReadyWait: 300 * time.Millisecond, Steady: 100 * time.Millisecond, Poll: 20 * time.Millisecond}
@@ -476,7 +476,7 @@ func groupOpenFixture(t *testing.T, failB bool) (map[string]string, error) {
 	ag := &Agent{kubeClient: fake.NewClientset(node, a, b), config: Config{ListenAddr: ":" + u.Port()}}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	_, err = ag.groupCheckpoint(ctx, GroupCheckpointRequest{LeaveRunning: true,
+	_, err = ag.groupCheckpoint(ctx, GroupCheckpointRequest{LeaveRunning: leaveRunning,
 		Members: []CheckpointRequest{{Namespace: "ns", PodName: "a"}, {Namespace: "ns", PodName: "b"}}}, guardLog())
 	mu.Lock()
 	defer mu.Unlock()
@@ -488,14 +488,14 @@ func groupOpenFixture(t *testing.T, failB bool) (map[string]string, error) {
 // gets the others "abort" (they open anyway), and the capture fails as
 // stalled, naming it.
 func TestGroupCheckpoint_LeaveRunningOpensOnceEveryMemberResumed(t *testing.T) {
-	got, err := groupOpenFixture(t, false)
+	got, err := groupOpenFixture(t, false, true)
 	if err != nil {
 		t.Fatalf("healthy instance: %v", err)
 	}
 	if want := map[string]string{"a": "11-0 open", "b": "22-0 open"}; !maps.Equal(got, want) {
 		t.Errorf("verdicts = %v, want %v", got, want)
 	}
-	got, err = groupOpenFixture(t, true)
+	got, err = groupOpenFixture(t, true, true)
 	if want := map[string]string{"a": "11-0 abort"}; !maps.Equal(got, want) {
 		t.Errorf("verdicts = %v, want %v", got, want)
 	}
@@ -611,5 +611,18 @@ func TestGroupCheckpoint_SendsTheFabricMembers(t *testing.T) {
 				t.Errorf("GPU member a was sent %d fabric members, want %d (all sent: %v)", got["a"], tc.want, got)
 			}
 		})
+	}
+}
+
+// A checkpoint for a move can roll back before stopping the source.
+// The driver must coordinate that resume even though a successful move
+// leaves the source stopped.
+func TestGroupCheckpoint_MoveRollbackOpensEveryMember(t *testing.T) {
+	got, err := groupOpenFixture(t, false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := map[string]string{"a": "11-0 open", "b": "22-0 open"}; !maps.Equal(got, want) {
+		t.Fatalf("rollback verdicts %v, want %v", got, want)
 	}
 }

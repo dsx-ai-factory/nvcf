@@ -1287,3 +1287,20 @@ func TestWriteFabricMembers(t *testing.T) {
 		}
 	}
 }
+
+// A successful move leaves the sources stopped. The first member to
+// finish has no resumed marker and must not cause an abort.
+func TestDriveFabric_MoveNeedsNoVerdictWithoutResume(t *testing.T) {
+	a, b := &fakeFabricMember{name: "a"}, &fakeFabricMember{name: "b"}
+	a.holds()
+	b.holds()
+	ds, res, cancel := openDrive([]fabricMember{a, b}, time.Minute)
+	defer cancel()
+	time.Sleep(3 * fabricPollInterval)
+	ds.set(1)
+	time.Sleep(3 * fabricPollInterval)
+	ds.set(0)
+	if out := <-res; out.Opened || out.OpenAborted != "" {
+		t.Fatalf("unexpected open verdict %+v", out)
+	}
+}
