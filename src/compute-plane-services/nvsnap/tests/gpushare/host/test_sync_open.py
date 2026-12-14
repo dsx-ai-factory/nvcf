@@ -557,11 +557,11 @@ class SyncOpen(unittest.TestCase):
                 outs = [read(d, "out") for d in (a_fabric, b_fabric)]
                 if None not in outs and "a_in" not in seen:
                     merged = "".join(outs)
-                    write_atomic(os.path.join(a_fabric, "in"), merged)
                     seen["a_in"] = time.monotonic()
+                    write_atomic(os.path.join(a_fabric, "in"), merged)
                     stop.wait(stagger)
-                    write_atomic(os.path.join(b_fabric, "in"), merged)
                     seen["b_in"] = time.monotonic()
+                    write_atomic(os.path.join(b_fabric, "in"), merged)
                 toks = [read(d, "resumed") for d in (a_fabric, b_fabric)]
                 if None not in toks and not opened:
                     for d, t in zip((a_fabric, b_fabric), toks):
