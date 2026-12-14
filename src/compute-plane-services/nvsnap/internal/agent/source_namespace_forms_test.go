@@ -40,6 +40,8 @@ func TestRegistrationSchema_EverySearchPathFormOfTheSourceNamespace(t *testing.T
 		"tcp://mooncake-master.a.example.com:5557":         "tcp://mooncake-master.a.example.com:5557",
 		"tcp://mooncake-master.a.svcx:5557":                "tcp://mooncake-master.a.svcx:5557",
 		"tcp://mooncake-master.a.svc.cluster.local:5557/x": "tcp://mooncake-master.b.svc.cluster.local:5557/x",
+		// Review of 2de5a983d, F5: a bracketed host keeps its brackets.
+		"tcp://[mooncake-master.a]:5557": "tcp://[mooncake-master.b]:5557",
 	} {
 		out, err := moveSpec(t, mooncake(ep), "b")
 		if err != nil {

@@ -696,7 +696,7 @@ const (
 type endpoint struct {
 	shape                    endpointShape
 	scheme, host, port, path string
-	// bracketed: a bare IPv6 host written in brackets.
+	// bracketed: a host written in brackets, kept so (String).
 	bracketed bool
 }
 
@@ -752,6 +752,7 @@ func parseEndpoint(s string, shape endpointShape) (endpoint, error) {
 		return e, fmt.Errorf("address %q: more than [scheme://]host:port[/path]: %w", s, errNotThisShape)
 	}
 	var err error
+	e.bracketed = strings.HasPrefix(auth, "[")
 	if e.host, e.port, err = net.SplitHostPort(auth); err != nil {
 		return e, fmt.Errorf("address %q: %v: %w", s, err, errNotThisShape)
 	}
@@ -773,13 +774,17 @@ func parseEndpoint(s string, shape endpointShape) (endpoint, error) {
 }
 
 // String reassembles e in its shape; an IPv6 host is bracketed where a
-// port or tag follows it, or where it was.
+// port or tag follows it, or where it was, and any host written in
+// brackets before a port or tag keeps them.
 func (e endpoint) String() string {
 	if e.shape == shapeBareHost {
 		if e.bracketed && strings.Contains(e.host, ":") {
 			return "[" + e.host + "]"
 		}
 		return e.host
+	}
+	if e.bracketed && !strings.Contains(e.host, ":") {
+		return e.scheme + "[" + e.host + "]:" + e.port + e.path
 	}
 	return e.scheme + net.JoinHostPort(e.host, e.port) + e.path
 }
