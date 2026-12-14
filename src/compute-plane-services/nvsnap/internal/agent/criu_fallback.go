@@ -1229,6 +1229,7 @@ func (c *criuAutoRestorer) captureFallbackRank(ctx context.Context, pod *corev1.
 		return cachedirClaimAgain(err), err
 	}
 	id := webhook.FallbackCaptureID(key, ordinal)
+	afterCachedirClaim(key)
 	start := time.Now()
 	release := func(why string) {
 		// Unknown: a release that did not land leaves the rank capturing
@@ -1339,6 +1340,9 @@ func (a *Agent) dropUnmarkedCachedir(id, gen string) {
 // beforeCachedirRecord runs between a capture's write and its record; a
 // test makes it fail, takes the rank over, or installs a fetch there.
 var beforeCachedirRecord = func(string) error { return nil }
+
+// afterCachedirClaim is a test hook: the claim of key's rank has landed.
+var afterCachedirClaim = func(string) {}
 
 // cachedirRecordUnsettled runs each time a capturer's record write of
 // generation gen of capture id is unknown, before it asks again; a test
