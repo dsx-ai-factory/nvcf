@@ -75,16 +75,41 @@ var ErrCredentialAlias = errors.New("credential path in the cachedir is a link")
 
 // CredentialLink includes links to a directory under which a tool can
 // write a credential. A non-following walk would never see the file.
-func CredentialLink(rel string) bool {
+func CredentialLink(rel, target string) bool {
+	if rel == "model" || CredentialFile(rel) {
+		return true
+	}
 	switch path.Base(rel) {
-	case "model":
-		return rel == "model"
 	case ".aws", ".config", ".ngc", ".docker", "huggingface", ".huggingface":
 		return true
-	case "gcloud":
-		return path.Base(path.Dir(rel)) == ".config"
 	}
-	return CredentialFile(rel)
+	if strings.Contains("/"+rel+"/", "/.aws/") || strings.Contains("/"+rel+"/", "/.config/gcloud/") {
+		return true
+	}
+	if !strings.HasPrefix(rel, "model/") {
+		return false
+	}
+	// HF_HOME may be any directory below model. Relative Hub links
+	// such as ../../blobs/id stay inside that protected tree. An
+	// absolute target depends on the pod's mounts, and a ".." after
+	// another link could escape even when path.Clean stays inside.
+	if path.IsAbs(target) {
+		return true
+	}
+	depth := strings.Count(rel, "/") - 1
+	for _, part := range strings.Split(target, "/") {
+		switch part {
+		case "", ".":
+		case "..":
+			if depth == 0 {
+				return true
+			}
+			depth--
+		default:
+			depth = 0 // no parent steps are safe after another component
+		}
+	}
+	return false
 }
 
 // Files records the file versions present before the first process
@@ -136,8 +161,14 @@ func scan(ctx context.Context, src string, files Files) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if d.Type()&fs.ModeSymlink != 0 && CredentialLink(rel) {
-			return ErrCredentialAlias
+		if d.Type()&fs.ModeSymlink != 0 {
+			target, err := root.Readlink(rel)
+			if err != nil {
+				return err
+			}
+			if CredentialLink(rel, target) {
+				return ErrCredentialAlias
+			}
 		}
 		credential := d.Type().IsRegular() && CredentialFile(rel)
 		if credential || files != nil && !d.IsDir() {

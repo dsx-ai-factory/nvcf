@@ -24,3 +24,22 @@ func TestCredentialFile(t *testing.T) {
 		}
 	}
 }
+
+func TestCredentialDirectoryLinks(t *testing.T) {
+	for _, tc := range []struct {
+		rel, target string
+		unsafe      bool
+	}{
+		{"model/login", "../cache/torchinductor", true},
+		{"model/public/model", "/opt/nvsnap/cache", true},
+		{"model/home/config", "next/../token-dir", true},
+		{"model/hub/snapshots/sha/weights", "../../blobs/sha", false},
+		{"cache/torchinductor/link", "../other", false},
+		{"app/.aws/configdir", "../../cache", true},
+		{"app/.config/gcloud/settings", "../../../cache", true},
+	} {
+		if CredentialLink(tc.rel, tc.target) != tc.unsafe {
+			t.Errorf("%s -> %s: unsafe should be %t", tc.rel, tc.target, tc.unsafe)
+		}
+	}
+}

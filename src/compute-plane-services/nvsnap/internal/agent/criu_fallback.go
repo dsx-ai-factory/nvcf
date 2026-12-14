@@ -1577,11 +1577,11 @@ func treeState(root string) (map[string]entryState, error) {
 			if err != nil {
 				return err
 			}
-			if cachedirlayout.CredentialLink(filepath.ToSlash(rel)) {
-				return cachedirlayout.ErrCredentialAlias
-			}
 			if e.target, err = os.Readlink(p); err != nil {
 				return err
+			}
+			if cachedirlayout.CredentialLink(filepath.ToSlash(rel), e.target) {
+				return cachedirlayout.ErrCredentialAlias
 			}
 		}
 		out[p] = e
