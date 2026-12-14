@@ -1778,6 +1778,53 @@ int main(int argc, char **argv)
                wake, evp_r, evp_revents, evp_fd, evp_secs, fcntl(e, F_GETFD) < 0);
         return 0;
     }
+    if (!strcmp(c, "evcancel")) {
+        /* 100 times: libcuda's thread waits in ppoll on its import event
+         * (a new client each time) and is cancelled there and joined; then
+         * quiesce, release, resume. Every use ends with its thread: no
+         * slot stays pinned, and a new import gets an event at the end
+         * (external review of 118d552af: cancellation leaked a slot). */
+        char dir[] = "/tmp/gsevXXXXXX";
+        if (ev_setup_as(dir, 1)) return 3;
+        start_ctl();
+        static volatile int cn_stage;
+        static uint32_t cn_h;
+        void *waiter(void *arg) {
+            (void)arg;
+            struct rm_fabric_import fp = { .pOsEvent = (uint64_t)-1 };
+            struct rm_alloc a = { .hRoot = cn_h, .hClass = NV00F9_MEMORY_FABRIC_IMPORT_V2, .pAllocParms = (uint64_t)(uintptr_t)&fp };
+            ioctl(ev_libcuda_fd, NV_IOC(NV_ESC_RM_ALLOC, struct rm_alloc), &a);
+            cn_stage = 1;
+            struct pollfd q = { -1, POLLIN, 0 };
+            struct timespec ts = { 10, 0 };
+            ppoll(&q, 1, &ts, NULL);
+            cn_stage = 2;
+            return NULL;
+        }
+        int bad = 0;
+        char q[256], r[256], r3[256];
+        for (int i = 0; i < 100; i++) {
+            cn_stage = 0, cn_h = 1000 + (uint32_t)i;
+            pthread_t t;
+            pthread_create(&t, NULL, waiter, NULL);
+            for (int k = 0; cn_stage < 1 && k < 5000; k++) usleep(1000);
+            usleep(20000);  /* in ppoll */
+            pthread_cancel(t);
+            pthread_join(t, NULL);
+            ctl("quiesce", q, sizeof(q));
+            ctl("release", r, sizeof(r));
+            if (strncmp(r, "ok released", 11)) bad++;
+            ctl("resume", r3, sizeof(r3));
+        }
+        int pinned = 0;
+        for (int i = 0; i < 16; i++) pinned += evs[i].gen && __atomic_load_n(&evs[i].fd, __ATOMIC_SEQ_CST) >= 0;
+        struct rm_fabric_import fp = { .pOsEvent = (uint64_t)-1 };
+        struct rm_alloc a = { .hRoot = 5000, .hClass = NV00F9_MEMORY_FABRIC_IMPORT_V2, .pAllocParms = (uint64_t)(uintptr_t)&fp };
+        ioctl(ev_libcuda_fd, NV_IOC(NV_ESC_RM_ALLOC, struct rm_alloc), &a);
+        printf("cycles=100 release_failed=%d slots_pinned=%d last_import_status=%u last_event=%d\n", bad, pinned, a.status,
+               (int)(long long)fp.pOsEvent);
+        return 0;
+    }
     if (!strcmp(c, "atforkorder")) {
         /* argv[2] before|after: the app's atfork child handler runs
          * before or after the shim's. The shim's numbers (control socket,
@@ -2258,6 +2305,7 @@ class ImportKeeper(unittest.TestCase):
         ("nvsnap_ibv.c", "kfile", "f"): "handoff: the context's numbers, handed over in the same call",
         ("gpushare.c", "rref", "fd"): "identity",
         ("gpushare.c", "import_ref", "slot"): "index: into evs, with its generation",
+        ("gpushare.c", "stand_in_c", "slot"): "index: into evs, the use a cancelled stand-in ends",
         ("nvsnap_ibv.c", "vqp", "slot"): "index: into qslots",
         ("nvsnap_ibv.c", "vctx", "v"): "none: the context NCCL sees carries -1 for both numbers",
     }
@@ -2417,6 +2465,15 @@ class ImportKeeper(unittest.TestCase):
             self.assertEqual((out["thread_r"], out["thread_revents"], out["thread_fd"], out["closed_after"]),
                              ("0", "0", "-1", "1"), "%s: %s" % (mode, out))
             self.assertGreaterEqual(float(out["thread_secs"]), 3.8, out)
+
+    def test_a_waiter_cancelled_in_its_wait_100_times_pins_no_import_slot(self):
+        """pthread_cancel of a thread in the intercepted ppoll ends its use
+        of the import event: after 100 cancel + release cycles no slot is
+        pinned and a new import gets an event (external review of
+        118d552af: 16 cycles pinned all 16 slots)."""
+        out = self.probe("evcancel")
+        self.assertEqual((out["release_failed"], out["slots_pinned"], out["last_import_status"]), ("0", "0", "0"), out)
+        self.assertNotEqual(out["last_event"], "-1", out)
 
     # The fork contract (docs/design/GPUSHARE.md).
 

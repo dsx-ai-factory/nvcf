@@ -655,6 +655,17 @@ static int stand_in_end(struct pollfd *fds, int slot)
     return stale;
 }
 
+/* A stand-in's thread cancelled in its wait (poll and ppoll are
+ * cancellation points): its use ends, as stand_in_end would end it. */
+struct stand_in_c { struct pollfd *fds; int slot; };
+static void stand_in_cancel(void *arg)
+{
+    struct stand_in_c *c = arg;
+    if (c->slot < 0) return;
+    c->fds[0].fd = -1;
+    ev_done(c->slot);
+}
+
 static long long mono_ms(void)
 {
     struct timespec t;
@@ -670,7 +681,11 @@ int poll(struct pollfd *fds, nfds_t n, int timeout)
     }
     int slot = -1, s = stand_in(fds, n, &slot);
     long long t0 = s ? mono_ms() : 0;
-    int r = real(fds, n, timeout);
+    struct stand_in_c c = { fds, s ? slot : -1 };
+    int r;
+    pthread_cleanup_push(stand_in_cancel, &c);
+    r = real(fds, n, timeout);
+    pthread_cleanup_pop(0);
     if (s && stand_in_end(fds, slot) && r >= 0) {
         long long left = timeout < 0 ? -1 : timeout - (mono_ms() - t0);
         r = real(fds, n, left < 0 && timeout >= 0 ? 0 : (int)left);
@@ -686,7 +701,11 @@ int ppoll(struct pollfd *fds, nfds_t n, const struct timespec *ts, const sigset_
     }
     int slot = -1, s = stand_in(fds, n, &slot);
     long long t0 = s ? mono_ms() : 0;
-    int r = real(fds, n, ts, mask);
+    struct stand_in_c c = { fds, s ? slot : -1 };
+    int r;
+    pthread_cleanup_push(stand_in_cancel, &c);
+    r = real(fds, n, ts, mask);
+    pthread_cleanup_pop(0);
     if (s && stand_in_end(fds, slot) && r >= 0) {
         struct timespec left = { 0, 0 };
         if (ts) {
