@@ -985,9 +985,9 @@ func (c *criuAutoRestorer) claimCachedirRank(ctx context.Context, key string, or
 		}
 		switch d["rank."+n] {
 		case cachedirComplete:
-			if d["format."+n] == cachedirFormat {
+			if d["format."+n] == cachedirFormat && d["gen."+n] != "" {
 				return judgeOther
-			} // else captured when the cachedir was HOME: captured again
+			} // else captured when the cachedir was HOME, or with no generation (never seeded): captured again
 		case cachedirCapturing:
 			started, err := time.Parse(time.RFC3339, d["startedAt."+n])
 			if err == nil && now.Sub(started) < cachedirCaptureStale {
@@ -1162,8 +1162,9 @@ func (c *criuAutoRestorer) captureFallbackRank(ctx context.Context, pod *corev1.
 	}
 	log := c.a.log.WithFields(logrus.Fields{"pod": pod.Namespace + "/" + pod.Name, "criuGroup": key, "rank": ordinal})
 	rec, err := c.a.kubeClient.CoreV1().ConfigMaps(c.a.criuFailedNamespace()).Get(ctx, cachedirRecordName(key), metav1.GetOptions{})
-	if n := strconv.Itoa(ordinal); err == nil && rec.Data["rank."+n] == cachedirComplete && rec.Data["format."+n] == cachedirFormat {
-		// Another pod of the rank was captured. Asked again on the pod's
+	if n := strconv.Itoa(ordinal); err == nil && rec.Data["rank."+n] == cachedirComplete && rec.Data["format."+n] == cachedirFormat && rec.Data["gen."+n] != "" {
+		// Another pod of the rank was captured (a rank complete with no
+		// generation is never seeded, so it is captured again). Asked again on the pod's
 		// next event: a capture found unusable on read is released
 		// (invalidateCachedirCapture), and this pod may then capture it.
 		return true, nil

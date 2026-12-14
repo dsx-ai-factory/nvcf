@@ -216,7 +216,8 @@ A complete generation the record names is never replaced by a download of one it
 fetched again; while the record names no generation (the rank is being captured again), a node withdraws its marker.
 
 The generation the record names, read at admission, is the only gate of a seed. The webhook passes it to the seed
-(`--generation`); with no generation recorded, or a record it cannot read, the pod gets no seed and starts cold. The
+(`--generation`); with no generation recorded, or a record it cannot read, the pod gets no seed and starts cold. A rank
+recorded complete with no generation is captured again by its next pod. The
 ready marker holds the generation it marks, and the helper seeds only when the marker and the manifest's digest are
 both that generation; a marker alone never decides. The capturer records the generation before it marks the capture
 ready, and a capture whose rank was taken over meanwhile is never marked and leaves the node. What it records and marks

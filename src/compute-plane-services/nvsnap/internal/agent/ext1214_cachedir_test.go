@@ -55,3 +55,22 @@ func TestCachedirStaleReleaseRetryLeavesANewClaimOfTheSameNode(t *testing.T) {
 		t.Errorf("A's release is not settled: %v", err)
 	}
 }
+
+// External review of 6cc251d25 (P2): a rank recorded complete with no
+// generation (a record written before generations) was neither seeded
+// nor ever captured again. It is recapturable: the capture claims it,
+// records its generation and marks it.
+func TestCachedirGenerationlessCompleteRankIsRecaptured(t *testing.T) {
+	fastRecordWrites(t)
+	defer func(w, s time.Duration) { cachedirWarmup, cachedirSettle = w, s }(cachedirWarmup, cachedirSettle)
+	cachedirWarmup, cachedirSettle = 0, 0
+	a, cs, c, pod, key, id := captureAt(t)
+	old := record(cachedirRecordName(key), map[string]string{"rank.1": cachedirComplete, "node.1": "n1", "format.1": cachedirFormat, "bytes.1": "5"})
+	if err := cs.Tracker().Create(configMapsGVR, &old, a.criuFailedNamespace()); err != nil {
+		t.Fatal(err)
+	}
+	if again, err := c.captureFallbackRank(context.Background(), pod); again || err != nil {
+		t.Fatalf("capture of a generationless complete rank: again=%v err=%v", again, err)
+	}
+	assertCaptured(t, a, key, id)
+}
