@@ -40,7 +40,7 @@ use axum::routing::{get, post};
 use pylon_lib::{
     InferenceServerRegistrationClient, InferenceServerRegistrationConfig, PylonMetrics,
     PylonRuntimeState, ReverseQuicTunnelConfig, ReverseQuicTunnelHandle, TunnelError,
-    start_reverse_quic_tunnel,
+    TunnelTransportProtocol, start_reverse_quic_tunnel,
 };
 use stargate::runtime::StargateHandle;
 use stargate_proto::pb::InferenceServerRegistration;
@@ -90,6 +90,14 @@ impl ReverseStargate {
     /// Starts a router whose WatchStargates snapshots list every router in
     /// `peers`, so a test can drop a router from a Pylon's topology.
     async fn start_shared(id: &str, peers: Arc<Mutex<Vec<StargateInfo>>>) -> Self {
+        Self::start_shared_with_protocol(id, peers, TunnelTransportProtocol::RawQuic).await
+    }
+
+    async fn start_shared_with_protocol(
+        id: &str,
+        peers: Arc<Mutex<Vec<StargateInfo>>>,
+        tunnel_protocol: TunnelTransportProtocol,
+    ) -> Self {
         init_crypto();
         let (reverse_addr, reverse_socket) = bind_ephemeral_udp();
         let (grpc_addr, http_addr, runtime) =
@@ -98,6 +106,7 @@ impl ReverseStargate {
                 peers,
                 reverse_addr,
                 Some(reverse_socket),
+                tunnel_protocol,
             );
         let handle = runtime.start().await.expect("stargate failed to start");
         Self {
@@ -1072,14 +1081,37 @@ struct RetiringRouter {
 
 impl RetiringRouter {
     async fn start(name: &str) -> Self {
+        Self::start_with_protocol(name, TunnelTransportProtocol::RawQuic).await
+    }
+
+    async fn start_with_protocol(name: &str, tunnel_protocol: TunnelTransportProtocol) -> Self {
         let peers = Arc::new(Mutex::new(Vec::new()));
         let leaving_id = format!("test-sg-{name}-leaving");
-        let leaving = ReverseStargate::start_shared(&leaving_id, peers.clone()).await;
-        let staying =
-            ReverseStargate::start_shared(&format!("test-sg-{name}-staying"), peers.clone()).await;
+        let leaving = ReverseStargate::start_shared_with_protocol(
+            &leaving_id,
+            peers.clone(),
+            tunnel_protocol,
+        )
+        .await;
+        let staying = ReverseStargate::start_shared_with_protocol(
+            &format!("test-sg-{name}-staying"),
+            peers.clone(),
+            tunnel_protocol,
+        )
+        .await;
         let backend = start_mid_stream_held_backend(RETIRE_MODEL).await;
-        let reg_client =
-            staying.register_backend(&format!("{name}-inst"), backend.addr, RETIRE_MODEL);
+        let mut reg_client = InferenceServerRegistrationClient::default();
+        reg_client
+            .start(InferenceServerRegistrationConfig {
+                tunnel_protocol,
+                ..reverse_backend_registration(
+                    staying.grpc_addr,
+                    &format!("{name}-inst"),
+                    backend.addr,
+                    RETIRE_MODEL,
+                )
+            })
+            .expect("registration client should start");
         leaving.wait_for_routing(RETIRE_MODEL).await;
         staying.wait_for_routing(RETIRE_MODEL).await;
         let live = HeldStream::open(&leaving, RETIRE_MODEL, &format!("req-{name}-live")).await;
@@ -1167,6 +1199,51 @@ async fn pylon_shutdown_waits_for_retired_router_drain() {
         .expect("shutdown task should not panic");
     leaving.shutdown().await;
     staying.shutdown().await;
+}
+
+/// Over HTTP/3 and WebTransport, both drains keep a stream that runs past the
+/// 2 s accept window: the drain of a router that leaves the topology, and
+/// Pylon's own shutdown. HTTP/3 used to close the tunnel when the accept window
+/// ended, and WebTransport as soon as its last stream finished, which cut the
+/// end of that stream.
+#[tokio::test]
+async fn http3_and_webtransport_drains_keep_streams_past_the_accept_window() {
+    const PAST_ACCEPT_WINDOW: Duration = Duration::from_secs(4);
+    for protocol in [
+        TunnelTransportProtocol::Http3,
+        TunnelTransportProtocol::WebTransport,
+    ] {
+        let name = format!("rt-drain-{protocol:?}").to_lowercase();
+        let fixture = RetiringRouter::start_with_protocol(&name, protocol).await;
+        let retired_at = fixture.retire_leaving().await;
+        tokio::time::sleep_until(retired_at + PAST_ACCEPT_WINDOW).await;
+        let RetiringRouter {
+            leaving,
+            staying,
+            backend,
+            mut reg_client,
+            live,
+            ..
+        } = fixture;
+        live.finish(&backend).await;
+
+        let live = HeldStream::open(&staying, RETIRE_MODEL, &format!("req-{name}-stop")).await;
+        let shutdown = tokio::spawn(async move {
+            reg_client.shutdown().await;
+        });
+        tokio::time::sleep(PAST_ACCEPT_WINDOW).await;
+        assert!(
+            !shutdown.is_finished(),
+            "{protocol:?}: Pylon's shutdown should wait for the stream"
+        );
+        live.finish(&backend).await;
+        tokio::time::timeout(ROUTING_TIMEOUT, shutdown)
+            .await
+            .expect("Pylon should shut down once the stream finishes")
+            .expect("shutdown task should not panic");
+        leaving.shutdown().await;
+        staying.shutdown().await;
+    }
 }
 
 /// Chat backend that, once `hold` is set, reports each request on `entered`

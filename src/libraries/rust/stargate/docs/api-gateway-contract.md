@@ -286,8 +286,8 @@ The two waits run one after the other, so a single attempt can wait for their
 sum before its first output, and each retry can wait that long again.
 
 When a reverse-tunnel Pylon gets SIGTERM, it closes its registrations, accepts
-new tunnel streams for up to 2 s more, waits for in-flight requests, and keeps a raw
-QUIC tunnel open up to 1 s after its last request.
+new tunnel streams for up to 2 s more, waits for in-flight requests, and keeps
+the tunnel open up to 1 s after its last request.
 `--pylon-shutdown-drain-timeout-ms` (default 90000) bounds all of these,
 counted from the signal. Pylon then needs up to 5 s more to stop, so set the
 timeout at least 5 s below the pod's termination grace period. With the
@@ -304,11 +304,8 @@ router's tunnel for up to the same timeout, counted from when the router left.
 Pylon keeps following topology changes meanwhile, and SIGTERM also waits for
 these drains. Each drain ends with a `retired router drain finished` line that
 names the router's `endpoint` and an `outcome` of `completed` or `timed_out`.
-Over raw QUIC, the timeout bounds only Pylon's wait here: a request still
-running when it expires keeps running until it finishes.
-
-Over HTTP/3 and WebTransport tunnels, both drains close the tunnel when the
-accept window ends, which cuts requests still in flight.
+The timeout bounds only Pylon's wait here: a request still running when it
+expires keeps running until it finishes.
 
 Gateway rules:
 
