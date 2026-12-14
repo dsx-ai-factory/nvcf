@@ -53,9 +53,11 @@ func TestPeerHandlers_RefuseLegacyPrivateDirsLeftBehind(t *testing.T) {
 	// is a link to plain data (refused as written).
 	linkTo(t, filepath.Join("..", legacyFailedLogsDir), filepath.Join(ck, "ck1", "alias"))
 	write(filepath.Join(ck, "ck2", "r", "dump.log"), "plain")
-	prev := filepath.Join(base, "prev")
+	// The earlier checkpoint directory nested in the current one, so it is
+	// also served as checkpoint "old".
+	prev := filepath.Join(ck, "old")
 	mkdirs(t, prev)
-	linkTo(t, filepath.Join("..", "checkpoints", "ck2"), filepath.Join(prev, legacyDiagnosticsDir))
+	linkTo(t, filepath.Join("..", "ck2"), filepath.Join(prev, legacyDiagnosticsDir))
 	// The tenant's own files under the same names: served.
 	tenant := map[string]map[string]string{} // handler kind -> rel -> body
 	tenant["ck1"] = map[string]string{}
@@ -130,6 +132,11 @@ func TestPeerHandlers_RefuseLegacyPrivateDirsLeftBehind(t *testing.T) {
 	// plain data: refused as written, though it resolves to no legacy place.
 	if p := filepath.Join(prev, legacyDiagnosticsDir, "r", "dump.log"); !a.config.legacyPrivateAt(p) || !a.config.inPrivateDir(p) {
 		t.Error("a legacy place that links to plain data is not refused as written")
+	}
+	// The earlier directory's listing does not name its legacy place,
+	// though the link leads to plain data (no device and inode to match).
+	if code, body := peerAt(a.listCheckpointFilesHandler, ckv("old"), ""); strings.Contains(body, legacyDiagnosticsDir) {
+		t.Errorf("the earlier checkpoint directory's listing names its legacy place: %d %s", code, body)
 	}
 	// A checkpoint's manifest leaves no legacy place out of it (there is
 	// none in it), and lists its own top-level directories of those names.
