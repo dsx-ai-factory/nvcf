@@ -76,6 +76,7 @@ type Copier struct {
 	inodeMu      sync.Mutex          // guards inodeMap (called once per regular file — cheap contention)
 	bytesCopied  atomic.Int64
 	filesCopied  atomic.Int64
+	regularKept  atomic.Int64
 	workers      int
 	faithful     bool // see faithful.go
 	cachedir     bool
@@ -89,6 +90,10 @@ type Copier struct {
 	root *os.Root
 	base string
 }
+
+// CachedirFileCount returns the regular files kept in a filtered
+// cachedir. Copy also counts directories and symlinks in its result.
+func (c *Copier) CachedirFileCount() int64 { return c.regularKept.Load() }
 
 // TrustedOverlayXattrPrefix is the prefix tar's spike uses with
 // `--xattrs-exclude=trusted.overlay.*`. These overlayfs metadata xattrs
@@ -546,6 +551,9 @@ func (c *Copier) copyRegularTo(srcPath, dstPath, dstRel string, info os.FileInfo
 
 	c.bytesCopied.Add(written)
 	c.filesCopied.Add(1)
+	if c.cachedir {
+		c.regularKept.Add(1)
+	}
 	if err := c.copyXattrs(srcPath, dstPath); err != nil {
 		return err
 	}
