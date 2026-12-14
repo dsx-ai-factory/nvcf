@@ -111,6 +111,9 @@ DOOMED = "err this process refused its RDMA release after its peers were fenced;
 # answers "err busy (state lock)". N:H: also H MiB of host allocations
 # release saves (plan's second number).
 plans = sys.argv[2][5:].split(",") if len(sys.argv) > 2 and sys.argv[2].startswith("plan=") else None
+# A library whose final fence at "void" finds RDMA left (a verbs file
+# opened after "release"): the capture rolls back (gpushare.c, rdma_fence_frozen).
+rdma_left = len(sys.argv) > 2 and sys.argv[2] == "rdmaleft"
 # argv[3] "resumefails": every resume fails (the rank stays held).
 resume_fails = len(sys.argv) > 3 and sys.argv[3] == "resumefails"
 plan = plans[0] if plans else None
@@ -128,7 +131,7 @@ s.listen(16)
 def serve():
     global plan
     libc.prctl(15, b"nvsnap-gpushare", 0, 0, 0)  # PR_SET_NAME: the library's control thread
-    held = refused = False
+    held = refused = released = False
     while True:
         c, _ = s.accept()
         cmd = c.recv(4096).rstrip(b"\0").decode()
@@ -174,12 +177,15 @@ def serve():
         elif cmd == "open":
             rep = "ok opened" if held else "ok not held"
             held = False
+        elif rdma_left and released and verb == "void":
+            rep = "err rdma-left: 1 RDMA device file(s) open after the release (stub)"
         elif cmd == "void 0":
             rep = "ok not released"  # the shim's probe answer: unarmed, keeper fit
         elif verb in ("release", "load", "fabmap", "remap", "void"):
             if plan is not None and verb in ("release", "load"):  # what a GPU stub reports now (test_memory_guard)
                 with open(sys.argv[1] + ".freed", "w") as f:
                     f.write(plan if verb == "release" else "0")
+            released = released or verb == "release"
             rep = "ok"
         else:
             rep = "err unknown command"
@@ -505,10 +511,97 @@ class SyncOpen(unittest.TestCase):
                       "above): replace the workload, do not re-run resume", out)
         self.assertNotIn("re-run resume)", out)
 
+    def test_rollback_across_nodes_opens_only_once_every_node_rebound(self):
+        # Review of #4188 (pass 22): both ranks find RDMA left at "void"
+        # and roll back. The agent hands the merged handle list to one
+        # node, then the other (sequential delivery). The node served first
+        # must not let its GPU launches through before the other has
+        # resumed (bound its share of the multicast memory again): its
+        # rollback holds them and opens on the driver's verdict, as an
+        # in-place resume with --sync-open does.
+        self.start_rank("rdmaleft")
+        b_log, b_fabric, b_pid = self.log, self.fabric, self.pid
+        self.start_rank("rdmaleft")
+        a_log, a_fabric, a_pid = self.log, self.fabric, self.pid
+        stagger = 3.0
+        stop = threading.Event()
+        self.addCleanup(stop.set)
+        seen = {}
+
+        def read(d, name):
+            try:
+                with open(os.path.join(d, name)) as f:
+                    return f.read()
+            except OSError:
+                return None
+
+        def driver():  # two nodes: vote go, merge the lists, deliver A then B, open once both resumed
+            voted, opened = set(), False
+            while not stop.is_set():
+                for d in (a_fabric, b_fabric):
+                    q = read(d, "q")
+                    if q and (d, q) not in voted:
+                        write_atomic(os.path.join(d, "d"), "%s go\n" % q.split()[0])
+                        voted.add((d, q))
+                outs = [read(d, "out") for d in (a_fabric, b_fabric)]
+                if None not in outs and "a_in" not in seen:
+                    merged = "".join(outs)
+                    write_atomic(os.path.join(a_fabric, "in"), merged)
+                    seen["a_in"] = time.monotonic()
+                    stop.wait(stagger)
+                    write_atomic(os.path.join(b_fabric, "in"), merged)
+                    seen["b_in"] = time.monotonic()
+                toks = [read(d, "resumed") for d in (a_fabric, b_fabric)]
+                if None not in toks and not opened:
+                    for d, t in zip((a_fabric, b_fabric), toks):
+                        write_atomic(os.path.join(d, "o"), "%s open\n" % t.strip())
+                    seen["open"] = time.monotonic()
+                    opened = True
+                time.sleep(0.02)
+
+        threading.Thread(target=driver, daemon=True).start()
+        res = {}
+
+        def suspend(name, fabric, pid):
+            res[name] = self.tool_run("--timeout-ms", "10000", "--fabric-map", fabric, "--sync-open", "30000",
+                                      "suspend", str(pid), timeout=120)
+
+        ts = [threading.Thread(target=suspend, args=a) for a in (("a", a_fabric, a_pid), ("b", b_fabric, b_pid))]
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join()
+
+        def cmds(log):
+            with open(log) as f:
+                return [(float(t), c) for t, c in (l.rstrip("\n").split(" ", 1) for l in f)]
+
+        a, b = cmds(a_log), cmds(b_log)
+        out = "A:\n%s%s\nB:\n%s%s\nA: %s\nB: %s" % (res["a"].stdout, res["a"].stderr, res["b"].stdout, res["b"].stderr,
+                                                 [c for _, c in a], [c for _, c in b])
+        for r in res.values():
+            self.assertIn("RDMA left at \"void\"", r.stdout, out)
+            self.assertIn("rolled back, the workload runs as before", r.stdout + r.stderr, out)
+            self.assertIn('"outcome":"failed","source":"resumed","class":"release"}', r.stderr.splitlines()[-1], out)
+        self.assertIn("b_in", seen, out)
+        # B binds its share again at its resume, after its handles came.
+        b_resume = [t for t, c in b if c.startswith("resume")]
+        self.assertTrue(b_resume, out)
+        self.assertGreaterEqual(b_resume[0], seen["b_in"], out)
+        # A lets its launches through ("open", or a plain "resume", which
+        # opens at once) only after B's resume.
+        a_go = [t for t, c in a if c in ("resume", "open")]
+        self.assertTrue(a_go, "A's launches were never let through:\n" + out)
+        self.assertGreaterEqual(a_go[0], b_resume[0],
+                                "A's launches were let through %.1f s before B rebound:\n%s" % (b_resume[0] - a_go[0], out))
+        for r in res.values():
+            self.assertIn("sync-open: every node resumed", r.stdout, out)
+            self.assertNotIn(UNSYNCED, r.stdout, out)
+
     def test_sync_open_usage_is_checked(self):
         for args, want in ((["--sync-open", "1000", "resume"], "--sync-open goes with --fabric-map"),
-                           (["--fabric-map", self.fabric, "--sync-open", "1000", "suspend"],
-                            "--sync-open goes with resume"),
+                           (["--fabric-map", self.fabric, "--sync-open", "1000", "stop"],
+                            "--sync-open goes with resume or suspend"),
                            (["--fabric-map", self.fabric, "--sync-open", "1000", "--hold-gate", "resume"],
                             "--sync-open does not go with --hold-gate"),
                            (["--fabric-map", self.fabric, "--sync-open", "12x", "resume"],
@@ -521,7 +614,7 @@ class SyncOpen(unittest.TestCase):
             # suspended, a suspend's is not known.
             self.assertEqual(r.returncode, 10, "%s: %s" % (args, r.stdout + r.stderr))
             self.assertIn(want, r.stderr, args)
-            src = "suspended" if args[-1] == "resume" else "unknown"
+            src = "suspended" if args[-1] in ("resume", "stop") else "unknown"
             self.assertIn('"outcome":"refused","source":"%s","class":"usage"}' % src, r.stderr.splitlines()[-1], args)
 
 
