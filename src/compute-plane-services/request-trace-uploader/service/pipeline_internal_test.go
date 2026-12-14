@@ -6,9 +6,12 @@ package service
 import (
 	"context"
 	"errors"
+	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/request-trace-uploader/backend"
@@ -28,6 +31,9 @@ func newInternalUploader(t *testing.T, spool *uploadertest.Spool, client backend
 		t.Fatal(err)
 	}
 	env := map[string]string{config.EnvSourceDir: spool.Dir, config.EnvBackend: string(config.BackendDebug), config.EnvSecretsFile: secrets}
+	if value := os.Getenv("RTU_TEST_LANE_CONCURRENCY"); value != "" {
+		env[config.EnvLaneConcurrency] = value
+	}
 	cfg, err := config.LoadStrict(func(name string) (string, bool) {
 		value, ok := env[name]
 		return value, ok
@@ -49,13 +55,214 @@ func newInternalUploader(t *testing.T, spool *uploadertest.Spool, client backend
 	return u
 }
 
+type drainContextBackend struct {
+	*backendtest.Fake
+	submitting chan context.Context
+}
+
+func (b *drainContextBackend) Submit(ctx context.Context, _ backend.SubmitRequest) (string, error) {
+	b.submitting <- ctx
+	<-ctx.Done()
+	return "", ctx.Err()
+}
+
+type drainContextTask struct {
+	hookTask
+	flushing chan context.Context
+}
+
+func (s *drainContextTask) Flush(ctx context.Context) error {
+	s.flushing <- ctx
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func TestRunArmsDrainDeadlinesBeforeWaitingForRelease(t *testing.T) {
+	spool := uploadertest.NewSpool(t, config.DefaultSegmentPrefix)
+	spool.Roll(uploadertest.NewSegment().Member(uploadertest.RequestEnd("closed", 1)).Bytes())
+	spool.Roll(uploadertest.NewSegment().Member(uploadertest.RequestEnd("active", 2)).Bytes())
+	fake := &drainContextBackend{Fake: backendtest.NewFake(), submitting: make(chan context.Context, 1)}
+	task := &drainContextTask{flushing: make(chan context.Context, 1)}
+	u := newInternalUploader(t, spool, fake)
+	u.cfg.HealthAddr = "127.0.0.1:0"
+	u.cfg.DrainTimeout = 200 * time.Millisecond
+	u.cfg.DrainQuiet = 100 * time.Millisecond
+	u.ext.Spool = task
+	attempted := make(chan struct{}, 1)
+	u.point = func(name string) {
+		if name == pointDrainLockAttempt {
+			attempted <- struct{}{}
+		}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- u.Run(ctx) }()
+	// Join Run before the fixture closes its journal, including on failure.
+	defer func() {
+		cancel()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Errorf("Run: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Error("Run did not finish after releasing the drain lock")
+		}
+	}()
+	waitContext := func(ch <-chan context.Context) context.Context {
+		t.Helper()
+		select {
+		case ctx := <-ch:
+			return ctx
+		case <-time.After(5 * time.Second):
+			t.Fatal("background work did not start")
+			return nil
+		}
+	}
+	scanning := waitContext(fake.submitting)
+	periodic := waitContext(task.flushing)
+	// Model ReleaseStranded holding the boundary across a journal write.
+	u.drainMu.Lock()
+	defer u.drainMu.Unlock()
+	cancel()
+	select {
+	case <-attempted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("shutdown did not attempt the drain lock")
+	}
+	for _, work := range []struct {
+		name string
+		ctx  context.Context
+	}{{"scan cutoff", scanning}, {"drain timeout", periodic}} {
+		select {
+		case <-work.ctx.Done():
+		case <-time.After(5 * time.Second):
+			t.Errorf("%s was not armed while shutdown waited for the drain lock", work.name)
+		}
+	}
+}
+
+func TestRunCutsOffExtensionBeforeWaitingForRelease(t *testing.T) {
+	for _, mode := range []struct {
+		name    string
+		ungated []string
+	}{{"gated only", nil}, {"with ungated paths", []string{"/callback"}}} {
+		t.Run(mode.name, func(t *testing.T) {
+			spool := uploadertest.NewSpool(t, config.DefaultSegmentPrefix)
+			task := &drainContextTask{flushing: make(chan context.Context, 1)}
+			u := newInternalUploader(t, spool, backendtest.NewFake())
+			u.cfg.HealthAddr = "127.0.0.1:0"
+			u.cfg.DrainTimeout = 200 * time.Millisecond
+			u.cfg.DrainQuiet = 100 * time.Millisecond
+			listener, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = listener.Close() })
+			requestStarted := make(chan context.Context, 1)
+			u.extraLn = listener
+			u.ext = Extension{Addr: listener.Addr().String(), Spool: task, UngatedPaths: mode.ungated, Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/callback" {
+					w.WriteHeader(http.StatusNoContent)
+					return
+				}
+				requestStarted <- r.Context()
+				<-r.Context().Done()
+			})}
+			attempted := make(chan struct{}, 1)
+			u.point = func(name string) {
+				if name == pointDrainLockAttempt {
+					attempted <- struct{}{}
+				}
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			done := make(chan error, 1)
+			go func() { done <- u.Run(ctx) }()
+			defer func() {
+				cancel()
+				select {
+				case err := <-done:
+					if err != nil {
+						t.Errorf("Run: %v", err)
+					}
+				case <-time.After(5 * time.Second):
+					t.Error("Run did not finish after releasing the drain lock")
+				}
+			}()
+			// The periodic flush starts after readiness and admission are set.
+			select {
+			case <-task.flushing:
+			case <-time.After(5 * time.Second):
+				t.Fatal("periodic flush did not start")
+			}
+			requestCtx, cancelRequest := context.WithCancel(context.Background())
+			request, err := http.NewRequestWithContext(requestCtx, http.MethodPost, "http://"+listener.Addr().String()+"/hook", nil)
+			if err != nil {
+				cancelRequest()
+				t.Fatal(err)
+			}
+			client := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}}
+			posted := make(chan struct{})
+			go func() {
+				defer close(posted)
+				if resp, err := client.Do(request); err == nil {
+					_ = resp.Body.Close()
+				}
+			}()
+			defer func() {
+				cancelRequest()
+				select {
+				case <-posted:
+				case <-time.After(5 * time.Second):
+					t.Error("extension client did not finish")
+				}
+			}()
+			var handlerCtx context.Context
+			select {
+			case handlerCtx = <-requestStarted:
+			case <-time.After(5 * time.Second):
+				t.Fatal("gated request did not start")
+			}
+			u.drainMu.Lock()
+			defer u.drainMu.Unlock()
+			cancel()
+			select {
+			case <-attempted:
+			case <-time.After(5 * time.Second):
+				t.Fatal("shutdown did not attempt the drain lock")
+			}
+			// No client timeout or cancellation can satisfy this assertion.
+			// The watchdog allows scheduling slack around the 100 ms listener
+			// deadline, but the release lock remains held throughout the wait.
+			select {
+			case <-handlerCtx.Done():
+			case <-time.After(5 * time.Second):
+				t.Error("gated request was not cut off while shutdown waited for the drain lock")
+			}
+			if len(mode.ungated) > 0 {
+				callbackClient := &http.Client{Timeout: 5 * time.Second}
+				resp, err := callbackClient.Get("http://" + listener.Addr().String() + "/callback")
+				if err != nil {
+					t.Fatalf("ungated request: %v", err)
+				}
+				_ = resp.Body.Close()
+				callbackClient.CloseIdleConnections()
+				if resp.StatusCode != http.StatusNoContent {
+					t.Errorf("ungated status = %d, want 204 while Run holds the spool", resp.StatusCode)
+				}
+			}
+		})
+	}
+}
+
 func TestDrainTakesClosedWorkBeyondThePrepareAheadBound(t *testing.T) {
 	spool := uploadertest.NewSpool(t, config.DefaultSegmentPrefix)
 	for range 21 {
 		spool.Roll(uploadertest.NewSegment().Member(uploadertest.RequestEnd("backlog", 1)).Bytes())
 	}
 	fake := backendtest.NewFake()
-	fake.SetCapabilities(backend.Capabilities{AcceptedFormats: []backend.Format{backend.FormatGzipJSONL}, Exports: true, MaxBatchFiles: 16})
+	fake.SetCapabilities(backend.Capabilities{ConcurrentDestinations: true, AcceptedFormats: []backend.Format{backend.FormatGzipJSONL}, Exports: true, MaxBatchFiles: 16})
 	u := newInternalUploader(t, spool, fake)
 	u.cfg.DrainQuiet = 0
 	u.cfg.StatusInterval = 100 * time.Millisecond
@@ -410,24 +617,31 @@ func TestDrainRecognizesATerminalFileWithAReloadedTimestamp(t *testing.T) {
 }
 
 func TestDrainPollsAtTheStatusIntervalAndBeforeTheDeadline(t *testing.T) {
-	spool := uploadertest.NewSpool(t, config.DefaultSegmentPrefix)
-	spool.Roll(uploadertest.NewSegment().Member(uploadertest.RequestEnd("pending", 1)).Bytes())
-	spool.Roll(uploadertest.NewSegment().Member(uploadertest.RequestEnd("active", 2)).Bytes())
-	fake := backendtest.NewFake()
-	fake.Script(backendtest.SubmitStep{Statuses: []backendtest.StatusStep{{Status: backend.StatusPending}}})
-	u := newInternalUploader(t, spool, fake)
-	u.cfg.DrainQuiet = 0
-	u.cfg.DrainTimeout = 1200 * time.Millisecond
-	u.cfg.StatusInterval = 700 * time.Millisecond
-	if err := u.start(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), u.cfg.DrainTimeout)
-	defer cancel()
-	_ = u.drain(ctx, time.Now(), nil, func() {})
-	if got := fake.Jobs()[0].StatusCalls; got != 3 {
-		t.Fatalf("status calls = %d, want initial, interval and final polls", got)
-	}
+	// Keep filesystem latency out of the drain timer assertions.
+	synctest.Test(t, func(t *testing.T) {
+		spool := uploadertest.NewSpool(t, config.DefaultSegmentPrefix)
+		spool.Roll(uploadertest.NewSegment().Member(uploadertest.RequestEnd("pending", 1)).Bytes())
+		spool.Roll(uploadertest.NewSegment().Member(uploadertest.RequestEnd("active", 2)).Bytes())
+		fake := backendtest.NewFake()
+		fake.Script(backendtest.SubmitStep{Statuses: []backendtest.StatusStep{{Status: backend.StatusPending}}})
+		u := newInternalUploader(t, spool, fake)
+		u.cfg.DrainQuiet = 0
+		u.cfg.DrainTimeout = 1200 * time.Millisecond
+		u.cfg.StatusInterval = 700 * time.Millisecond
+		if err := u.start(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), u.cfg.DrainTimeout)
+		defer cancel()
+		_ = u.drain(ctx, time.Now(), nil, func() {})
+		jobs := fake.Jobs()
+		if len(jobs) != 1 {
+			t.Fatalf("jobs = %d, want one pending job to poll", len(jobs))
+		}
+		if got := jobs[0].StatusCalls; got != 3 {
+			t.Fatalf("status calls = %d, want initial, interval and final polls", got)
+		}
+	})
 }
 
 func TestDrainIgnoresReceiptsForAnotherBackend(t *testing.T) {
@@ -556,34 +770,40 @@ func TestDrainCountsBlockedIntakeOnlyWhenItCanProgress(t *testing.T) {
 }
 
 func TestDrainResubmitsWorkReleasedByTheFinalPoll(t *testing.T) {
-	spool := uploadertest.NewSpool(t, config.DefaultSegmentPrefix)
-	closed := spool.Roll(uploadertest.NewSegment().Member(uploadertest.RequestEnd("retry", 1)).Bytes())
-	spool.Roll(uploadertest.NewSegment().Member(uploadertest.RequestEnd("active", 2)).Bytes())
-	fake := backendtest.NewFake()
-	fake.Script(backendtest.SubmitStep{Statuses: []backendtest.StatusStep{
-		{Status: backend.StatusPending},
-		{Status: backend.StatusFailed, Err: &backend.Fault{Class: backend.ClassRetryable, Scope: backend.ScopeSegment, Reason: backend.ReasonRejected}},
-	}})
-	u := newInternalUploader(t, spool, fake)
-	u.cfg.DrainQuiet = 0
-	u.cfg.DrainTimeout = time.Second
-	u.cfg.StatusInterval = time.Hour
-	if err := u.start(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), u.cfg.DrainTimeout)
-	defer cancel()
-	_ = u.drain(ctx, time.Now(), nil, func() {})
-	if got := fake.SubmitCalls(); got != 2 {
-		t.Fatalf("submits = %d, want initial submit and immediate resend after final poll", got)
-	}
-	jobs := fake.Jobs()
-	if jobs[0].StatusCalls != 2 || jobs[1].StatusCalls != 0 {
-		t.Fatalf("status calls = %d, %d; want 2, 0 without accelerating the status interval", jobs[0].StatusCalls, jobs[1].StatusCalls)
-	}
-	if _, err := os.Stat(closed); err != nil {
-		t.Fatalf("unconfirmed source must remain: %v", err)
-	}
+	// Keep filesystem latency out of the drain timer assertions.
+	synctest.Test(t, func(t *testing.T) {
+		spool := uploadertest.NewSpool(t, config.DefaultSegmentPrefix)
+		closed := spool.Roll(uploadertest.NewSegment().Member(uploadertest.RequestEnd("retry", 1)).Bytes())
+		spool.Roll(uploadertest.NewSegment().Member(uploadertest.RequestEnd("active", 2)).Bytes())
+		fake := backendtest.NewFake()
+		fake.Script(backendtest.SubmitStep{Statuses: []backendtest.StatusStep{
+			{Status: backend.StatusPending},
+			{Status: backend.StatusFailed, Err: &backend.Fault{Class: backend.ClassRetryable, Scope: backend.ScopeSegment, Reason: backend.ReasonRejected}},
+		}})
+		u := newInternalUploader(t, spool, fake)
+		u.cfg.DrainQuiet = 0
+		u.cfg.DrainTimeout = time.Second
+		u.cfg.StatusInterval = time.Hour
+		if err := u.start(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), u.cfg.DrainTimeout)
+		defer cancel()
+		_ = u.drain(ctx, time.Now(), nil, func() {})
+		if got := fake.SubmitCalls(); got != 2 {
+			t.Fatalf("submits = %d, want initial submit and immediate resend after final poll", got)
+		}
+		jobs := fake.Jobs()
+		if len(jobs) != 2 {
+			t.Fatalf("jobs = %d, want initial job and accepted resend after final poll", len(jobs))
+		}
+		if jobs[0].StatusCalls != 2 || jobs[1].StatusCalls != 0 {
+			t.Fatalf("status calls = %d, %d; want 2, 0 without accelerating the status interval", jobs[0].StatusCalls, jobs[1].StatusCalls)
+		}
+		if _, err := os.Stat(closed); err != nil {
+			t.Fatalf("unconfirmed source must remain: %v", err)
+		}
+	})
 }
 
 func TestDrainWakesForBreakerResume(t *testing.T) {
@@ -709,130 +929,137 @@ func TestDrainRepreparesStaleWorkAfterItsSiblingConfirms(t *testing.T) {
 			name = "final poll"
 		}
 		t.Run(name, func(t *testing.T) {
-			spool := uploadertest.NewSpool(t, config.DefaultSegmentPrefix)
-			closed := spool.Roll(uploadertest.NewSegment().Member(uploadertest.RequestEnd("stale", 1)).Bytes())
-			spool.Roll(uploadertest.NewSegment().Member(uploadertest.RequestEnd("active", 2)).Bytes())
-			fake := &pollHookBackend{Fake: backendtest.NewFake()}
-			u := newInternalUploader(t, spool, fake)
-			u.cfg.DrainQuiet = 0
-			u.cfg.DrainTimeout = time.Second
-			u.cfg.StatusInterval = time.Hour
-			ctx := context.Background()
-			if err := u.start(ctx); err != nil {
-				t.Fatal(err)
-			}
-			if err := u.intake(ctx, true); err != nil {
-				t.Fatal(err)
-			}
-			seg := u.store.Segments()[0]
-			transport := seg.Destinations[defaultLane].Transport
-			if err := u.store.Reprepare(seg.ID); err != nil {
-				t.Fatal(err)
-			}
-			if err := u.store.BeginPrepare(seg.ID); err != nil {
-				t.Fatal(err)
-			}
-			stale := transport
-			stale.Policy = "previous-policy"
-			if err := u.store.MarkPrepared(seg.ID, u.name, map[string]journal.Transport{defaultLane: stale, "sibling": transport}); err != nil {
-				t.Fatal(err)
-			}
-			b := journal.Batch{ID: "saved-sibling", Backend: u.name, Destination: "sibling", Members: []journal.Member{{SegmentID: seg.ID, Path: transport.Path}}}
-			if err := u.store.CreateBatch(b); err != nil {
-				t.Fatal(err)
-			}
-			if err := u.store.SetReceipt(b.ID, journal.Receipt{Backend: u.name, ID: "saved-job", Exported: true}); err != nil {
-				t.Fatal(err)
-			}
-			polls := 0
-			fake.status = func(ctx context.Context, id string) (backend.Status, error) {
-				if id != "saved-job" {
-					return fake.Fake.Status(ctx, id)
-				}
-				polls++
-				current, _ := u.store.Segment(seg.ID)
-				if current.Destinations[defaultLane].Transport.Policy != stale.Policy || current.Destinations["sibling"].BatchID != b.ID || fake.SubmitCalls() != 0 {
-					t.Fatal("stale segment was reprepared or submitted while its sibling was still batched")
-				}
-				if finalPoll && polls == 1 {
-					return backend.StatusPending, nil
-				}
-				return backend.StatusSucceeded, nil
-			}
-			drainCtx, cancel := context.WithTimeout(ctx, u.cfg.DrainTimeout)
-			defer cancel()
-			err := u.drain(drainCtx, time.Now(), nil, func() {})
-			if got := fake.SubmitCalls(); got != 1 {
-				t.Fatalf("submits = %d, want the stale record prepared and delivered after sibling confirmation", got)
-			}
-			current, _ := u.store.Segment(seg.ID)
-			if current.Destinations[defaultLane].Transport.Policy != u.prepPolicy {
-				t.Fatal("submitted transport did not use the current policy")
-			}
-			if finalPoll {
-				if !errors.Is(err, context.DeadlineExceeded) {
-					t.Fatalf("drain error = %v, want deadline with the new job awaiting confirmation", err)
-				}
-				if _, err := os.Stat(closed); err != nil {
-					t.Fatalf("unconfirmed source must remain: %v", err)
-				}
-			} else {
-				if err != nil {
+			// Keep filesystem latency out of the final poll's delivery budget.
+			// The fake clock advances only while the drain waits on timers.
+			synctest.Test(t, func(t *testing.T) {
+				spool := uploadertest.NewSpool(t, config.DefaultSegmentPrefix)
+				closed := spool.Roll(uploadertest.NewSegment().Member(uploadertest.RequestEnd("stale", 1)).Bytes())
+				spool.Roll(uploadertest.NewSegment().Member(uploadertest.RequestEnd("active", 2)).Bytes())
+				fake := &pollHookBackend{Fake: backendtest.NewFake()}
+				u := newInternalUploader(t, spool, fake)
+				u.cfg.DrainQuiet = 0
+				u.cfg.DrainTimeout = time.Second
+				u.cfg.StatusInterval = time.Hour
+				ctx := context.Background()
+				if err := u.start(ctx); err != nil {
 					t.Fatal(err)
 				}
-				if _, err := os.Stat(closed); !os.IsNotExist(err) {
-					t.Fatalf("confirmed source still exists: %v", err)
+				if err := u.intake(ctx, true); err != nil {
+					t.Fatal(err)
 				}
-			}
+				seg := u.store.Segments()[0]
+				transport := seg.Destinations[defaultLane].Transport
+				if err := u.store.Reprepare(seg.ID); err != nil {
+					t.Fatal(err)
+				}
+				if err := u.store.BeginPrepare(seg.ID); err != nil {
+					t.Fatal(err)
+				}
+				stale := transport
+				stale.Policy = "previous-policy"
+				if err := u.store.MarkPrepared(seg.ID, u.name, map[string]journal.Transport{defaultLane: stale, "sibling": transport}); err != nil {
+					t.Fatal(err)
+				}
+				b := journal.Batch{ID: "saved-sibling", Backend: u.name, Destination: "sibling", Members: []journal.Member{{SegmentID: seg.ID, Path: transport.Path}}}
+				if err := u.store.CreateBatch(b); err != nil {
+					t.Fatal(err)
+				}
+				if err := u.store.SetReceipt(b.ID, journal.Receipt{Backend: u.name, ID: "saved-job", Exported: true}); err != nil {
+					t.Fatal(err)
+				}
+				polls := 0
+				fake.status = func(ctx context.Context, id string) (backend.Status, error) {
+					if id != "saved-job" {
+						return fake.Fake.Status(ctx, id)
+					}
+					polls++
+					current, _ := u.store.Segment(seg.ID)
+					if current.Destinations[defaultLane].Transport.Policy != stale.Policy || current.Destinations["sibling"].BatchID != b.ID || fake.SubmitCalls() != 0 {
+						t.Fatal("stale segment was reprepared or submitted while its sibling was still batched")
+					}
+					if finalPoll && polls == 1 {
+						return backend.StatusPending, nil
+					}
+					return backend.StatusSucceeded, nil
+				}
+				drainCtx, cancel := context.WithTimeout(ctx, u.cfg.DrainTimeout)
+				defer cancel()
+				err := u.drain(drainCtx, time.Now(), nil, func() {})
+				if got := fake.SubmitCalls(); got != 1 {
+					t.Fatalf("submits = %d, want the stale record prepared and delivered after sibling confirmation", got)
+				}
+				current, _ := u.store.Segment(seg.ID)
+				if current.Destinations[defaultLane].Transport.Policy != u.prepPolicy {
+					t.Fatal("submitted transport did not use the current policy")
+				}
+				if finalPoll {
+					if !errors.Is(err, context.DeadlineExceeded) {
+						t.Fatalf("drain error = %v, want deadline with the new job awaiting confirmation", err)
+					}
+					if _, err := os.Stat(closed); err != nil {
+						t.Fatalf("unconfirmed source must remain: %v", err)
+					}
+				} else {
+					if err != nil {
+						t.Fatal(err)
+					}
+					if _, err := os.Stat(closed); !os.IsNotExist(err) {
+						t.Fatalf("confirmed source still exists: %v", err)
+					}
+				}
+			})
 		})
 	}
 }
 
 func TestDrainTakesWorkWhenTheBreakerExpiresDuringTheFinalPoll(t *testing.T) {
-	spool := uploadertest.NewSpool(t, config.DefaultSegmentPrefix)
-	spool.Roll(uploadertest.NewSegment().Member(uploadertest.RequestEnd("pending", 1)).Bytes())
-	spool.Roll(uploadertest.NewSegment().Member(uploadertest.RequestEnd("blocked", 2)).Bytes())
-	fake := &pollHookBackend{Fake: backendtest.NewFake()}
-	fake.Script(backendtest.SubmitStep{Statuses: []backendtest.StatusStep{{Status: backend.StatusPending}}})
-	u := newInternalUploader(t, spool, fake)
-	u.cfg.DrainQuiet = 0
-	u.cfg.DrainTimeout = time.Second
-	u.cfg.StatusInterval = time.Hour
-	ctx := context.Background()
-	if err := u.start(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if err := u.takeClosed(ctx); err != nil {
-		t.Fatal(err)
-	}
-	spool.Roll(uploadertest.NewSegment().Member(uploadertest.RequestEnd("active", 3)).Bytes())
-	policyNow := time.Now()
-	u.now = func() time.Time { return policyNow }
-	// Keep intake blocked through the final poll, then advance just the
-	// policy clock during that call. The drain still has its final margin.
-	for range u.faults.QuarantineTrip {
-		u.policy.Breaker().QuarantinedAt(policyNow.Add(-u.faults.QuarantineResume + time.Second))
-	}
-	polls := 0
-	fake.status = func(ctx context.Context, id string) (backend.Status, error) {
-		polls++
-		if polls == 2 {
-			policyNow = policyNow.Add(2 * time.Second)
+	// Keep filesystem latency out of the drain timer assertions.
+	synctest.Test(t, func(t *testing.T) {
+		spool := uploadertest.NewSpool(t, config.DefaultSegmentPrefix)
+		spool.Roll(uploadertest.NewSegment().Member(uploadertest.RequestEnd("pending", 1)).Bytes())
+		spool.Roll(uploadertest.NewSegment().Member(uploadertest.RequestEnd("blocked", 2)).Bytes())
+		fake := &pollHookBackend{Fake: backendtest.NewFake()}
+		fake.Script(backendtest.SubmitStep{Statuses: []backendtest.StatusStep{{Status: backend.StatusPending}}})
+		u := newInternalUploader(t, spool, fake)
+		u.cfg.DrainQuiet = 0
+		u.cfg.DrainTimeout = time.Second
+		u.cfg.StatusInterval = time.Hour
+		ctx := context.Background()
+		if err := u.start(ctx); err != nil {
+			t.Fatal(err)
 		}
-		return fake.Fake.Status(ctx, id)
-	}
-	drainCtx, cancel := context.WithTimeout(ctx, u.cfg.DrainTimeout)
-	defer cancel()
-	_ = u.drain(drainCtx, time.Now(), nil, func() {})
-	if got := fake.SubmitCalls(); got != 2 {
-		t.Fatalf("submits = %d, want the file blocked until the final poll to be delivered", got)
-	}
-	if polls != 2 {
-		t.Fatalf("polls = %d, want unchanged initial and final polls", polls)
-	}
-	if !u.policy.Breaker().ResumeAt().IsZero() {
-		t.Fatal("intake did not consume the breaker resume")
-	}
+		if err := u.takeClosed(ctx); err != nil {
+			t.Fatal(err)
+		}
+		spool.Roll(uploadertest.NewSegment().Member(uploadertest.RequestEnd("active", 3)).Bytes())
+		policyNow := time.Now()
+		u.now = func() time.Time { return policyNow }
+		// Keep intake blocked through the final poll, then advance just the
+		// policy clock during that call. The drain still has its final margin.
+		for range u.faults.QuarantineTrip {
+			u.policy.Breaker().QuarantinedAt(policyNow.Add(-u.faults.QuarantineResume + time.Second))
+		}
+		polls := 0
+		fake.status = func(ctx context.Context, id string) (backend.Status, error) {
+			polls++
+			if polls == 2 {
+				policyNow = policyNow.Add(2 * time.Second)
+			}
+			return fake.Fake.Status(ctx, id)
+		}
+		drainCtx, cancel := context.WithTimeout(ctx, u.cfg.DrainTimeout)
+		defer cancel()
+		_ = u.drain(drainCtx, time.Now(), nil, func() {})
+		if got := fake.SubmitCalls(); got != 2 {
+			t.Fatalf("submits = %d, want the file blocked until the final poll to be delivered", got)
+		}
+		if polls != 2 {
+			t.Fatalf("polls = %d, want unchanged initial and final polls", polls)
+		}
+		if !u.policy.Breaker().ResumeAt().IsZero() {
+			t.Fatal("intake did not consume the breaker resume")
+		}
+	})
 }
 
 func TestDrainConsumesAnElapsedBreakerWakeOnlyOnce(t *testing.T) {
@@ -1008,107 +1235,114 @@ func TestDrainWakesOnceForTimersThatElapsedDuringTheRound(t *testing.T) {
 }
 
 func TestDrainResendsARetryThatBecomesDueDuringTheFinalPoll(t *testing.T) {
-	spool := uploadertest.NewSpool(t, config.DefaultSegmentPrefix)
-	spool.Roll(uploadertest.NewSegment().Member(uploadertest.RequestEnd("pending", 1)).Bytes())
-	spool.Roll(uploadertest.NewSegment().Member(uploadertest.RequestEnd("retry", 2)).Bytes())
-	fake := &pollHookBackend{Fake: backendtest.NewFake()}
-	fake.Script(backendtest.SubmitStep{Statuses: []backendtest.StatusStep{{Status: backend.StatusPending}}})
-	u := newInternalUploader(t, spool, fake)
-	u.cfg.DrainQuiet = 0
-	u.cfg.DrainTimeout = time.Second
-	u.cfg.StatusInterval = time.Hour
-	ctx := context.Background()
-	if err := u.start(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if err := u.takeClosed(ctx); err != nil {
-		t.Fatal(err)
-	}
-	spool.Roll(uploadertest.NewSegment().Member(uploadertest.RequestEnd("active", 3)).Bytes())
-	if err := u.intake(ctx, true); err != nil {
-		t.Fatal(err)
-	}
-	for _, seg := range u.store.Segments() {
-		if seg.Index != 1 {
-			continue
-		}
-		b := journal.Batch{ID: "retry", Backend: u.name, Destination: defaultLane, Members: []journal.Member{{SegmentID: seg.ID, Path: seg.Destinations[defaultLane].Transport.Path}}}
-		if err := u.store.CreateBatch(b); err != nil {
+	// Keep filesystem latency out of the drain timer assertions.
+	synctest.Test(t, func(t *testing.T) {
+		spool := uploadertest.NewSpool(t, config.DefaultSegmentPrefix)
+		spool.Roll(uploadertest.NewSegment().Member(uploadertest.RequestEnd("pending", 1)).Bytes())
+		spool.Roll(uploadertest.NewSegment().Member(uploadertest.RequestEnd("retry", 2)).Bytes())
+		fake := &pollHookBackend{Fake: backendtest.NewFake()}
+		fake.Script(backendtest.SubmitStep{Statuses: []backendtest.StatusStep{{Status: backend.StatusPending}}})
+		u := newInternalUploader(t, spool, fake)
+		u.cfg.DrainQuiet = 0
+		u.cfg.DrainTimeout = time.Second
+		u.cfg.StatusInterval = time.Hour
+		ctx := context.Background()
+		if err := u.start(ctx); err != nil {
 			t.Fatal(err)
 		}
-		if err := u.store.RetryBatch(b.ID, time.Now().Add(time.Hour), "retryable"); err != nil {
+		if err := u.takeClosed(ctx); err != nil {
 			t.Fatal(err)
 		}
-	}
-	polls := 0
-	fake.status = func(ctx context.Context, id string) (backend.Status, error) {
-		polls++
-		if polls == 2 {
-			// Make the saved retry due inside the forced final poll without
-			// relying on a sleep to hit its short remaining budget.
-			if err := u.store.ResumeBatch("retry"); err != nil {
+		spool.Roll(uploadertest.NewSegment().Member(uploadertest.RequestEnd("active", 3)).Bytes())
+		if err := u.intake(ctx, true); err != nil {
+			t.Fatal(err)
+		}
+		for _, seg := range u.store.Segments() {
+			if seg.Index != 1 {
+				continue
+			}
+			b := journal.Batch{ID: "retry", Backend: u.name, Destination: defaultLane, Members: []journal.Member{{SegmentID: seg.ID, Path: seg.Destinations[defaultLane].Transport.Path}}}
+			if err := u.store.CreateBatch(b); err != nil {
 				t.Fatal(err)
 			}
-			if err := u.store.RetryBatch("retry", time.Now(), "retryable"); err != nil {
+			if err := u.store.RetryBatch(b.ID, time.Now().Add(time.Hour), "retryable"); err != nil {
 				t.Fatal(err)
 			}
 		}
-		return fake.Fake.Status(ctx, id)
-	}
-	drainCtx, cancel := context.WithTimeout(ctx, u.cfg.DrainTimeout)
-	defer cancel()
-	_ = u.drain(drainCtx, time.Now(), nil, func() {})
-	if got := fake.SubmitCalls(); got != 2 {
-		t.Fatalf("submits = %d, want the retry delivered after the final poll", got)
-	}
-	if polls != 2 {
-		t.Fatalf("polls = %d, want unchanged initial and final status polls", polls)
-	}
-	if b, _ := u.store.Batch("retry"); b.Receipt == nil {
-		t.Fatal("retry did not persist its new receipt")
-	}
+		polls := 0
+		fake.status = func(ctx context.Context, id string) (backend.Status, error) {
+			polls++
+			if polls == 2 {
+				// Advance fake time so the retry becomes due strictly after
+				// this round began, as the drain wake-up check requires.
+				time.Sleep(time.Nanosecond)
+				if err := u.store.ResumeBatch("retry"); err != nil {
+					t.Fatal(err)
+				}
+				if err := u.store.RetryBatch("retry", time.Now(), "retryable"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			return fake.Fake.Status(ctx, id)
+		}
+		drainCtx, cancel := context.WithTimeout(ctx, u.cfg.DrainTimeout)
+		defer cancel()
+		_ = u.drain(drainCtx, time.Now(), nil, func() {})
+		if got := fake.SubmitCalls(); got != 2 {
+			t.Fatalf("submits = %d, want the retry delivered after the final poll", got)
+		}
+		if polls != 2 {
+			t.Fatalf("polls = %d, want unchanged initial and final status polls", polls)
+		}
+		if b, _ := u.store.Batch("retry"); b.Receipt == nil {
+			t.Fatal("retry did not persist its new receipt")
+		}
+	})
 }
 
 func TestDrainTakesClosedWorkImmediatelyAfterTheQuietWaitCutoff(t *testing.T) {
-	spool := uploadertest.NewSpool(t, config.DefaultSegmentPrefix)
-	spool.Roll(uploadertest.NewSegment().Member(uploadertest.RequestEnd("initial", 1)).Bytes())
-	late := spool.Roll(uploadertest.NewSegment().Member(uploadertest.RequestEnd("late", 2)).Bytes())
-	fake := backendtest.NewFake()
-	u := newInternalUploader(t, spool, fake)
-	u.cfg.DrainTimeout = time.Second
-	u.cfg.DrainQuiet = 700 * time.Millisecond
-	u.cfg.StatusInterval = time.Hour
-	ctx := context.Background()
-	if err := u.start(ctx); err != nil {
-		t.Fatal(err)
-	}
-	began := time.Now()
-	cutoff := began.Add(u.cfg.DrainTimeout - u.cfg.DrainQuiet)
-	closed := false
-	u.point = func(name string) {
-		if name == PointReceiptSaved && !closed {
-			// Intake already scanned. Close the next segment, then keep
-			// this round running until its quiet-wait context expires.
-			spool.Roll(uploadertest.NewSegment().Member(uploadertest.RequestEnd("active", 3)).Bytes())
-			closed = true
-			time.Sleep(time.Until(cutoff) + 20*time.Millisecond)
+	// Keep filesystem latency out of the drain timer assertions.
+	synctest.Test(t, func(t *testing.T) {
+		spool := uploadertest.NewSpool(t, config.DefaultSegmentPrefix)
+		spool.Roll(uploadertest.NewSegment().Member(uploadertest.RequestEnd("initial", 1)).Bytes())
+		late := spool.Roll(uploadertest.NewSegment().Member(uploadertest.RequestEnd("late", 2)).Bytes())
+		fake := backendtest.NewFake()
+		u := newInternalUploader(t, spool, fake)
+		u.cfg.DrainTimeout = time.Second
+		u.cfg.DrainQuiet = 700 * time.Millisecond
+		u.cfg.StatusInterval = time.Hour
+		ctx := context.Background()
+		if err := u.start(ctx); err != nil {
+			t.Fatal(err)
 		}
-		if name == PointPrepared && closed {
-			// Prepare completion takes longer than the final poll's
-			// 100 ms margin, but fits easily after the quiet-wait cutoff.
-			time.Sleep(200 * time.Millisecond)
+		began := time.Now()
+		cutoff := began.Add(u.cfg.DrainTimeout - u.cfg.DrainQuiet)
+		closed := false
+		u.point = func(name string) {
+			if name == PointReceiptSaved && !closed {
+				// Intake already scanned. Close the next segment, then keep
+				// this round running until its quiet-wait context expires.
+				spool.Roll(uploadertest.NewSegment().Member(uploadertest.RequestEnd("active", 3)).Bytes())
+				closed = true
+				time.Sleep(time.Until(cutoff) + 20*time.Millisecond)
+			}
+			if name == PointPrepared && closed {
+				// Prepare completion takes longer than the final poll's
+				// 100 ms margin, but fits easily after the quiet-wait cutoff.
+				time.Sleep(200 * time.Millisecond)
+			}
 		}
-	}
-	drainCtx, cancel := context.WithDeadline(ctx, began.Add(u.cfg.DrainTimeout))
-	defer cancel()
-	err := u.drain(drainCtx, began, nil, func() {})
-	if got := fake.SubmitCalls(); got != 2 {
-		t.Fatalf("submits = %d, want the segment closed after the scan delivered before the drain deadline", got)
-	}
-	if err != nil {
-		t.Fatalf("drain = %v, want delivery and confirmation before the deadline", err)
-	}
-	if _, err := os.Stat(late); !os.IsNotExist(err) {
-		t.Fatalf("late source after drain: %v, want removed after confirmation", err)
-	}
+		drainCtx, cancel := context.WithDeadline(ctx, began.Add(u.cfg.DrainTimeout))
+		defer cancel()
+		err := u.drain(drainCtx, began, nil, func() {})
+		if got := fake.SubmitCalls(); got != 2 {
+			t.Fatalf("submits = %d, want the segment closed after the scan delivered before the drain deadline", got)
+		}
+		if err != nil {
+			t.Fatalf("drain = %v, want delivery and confirmation before the deadline", err)
+		}
+		if _, err := os.Stat(late); !os.IsNotExist(err) {
+			t.Fatalf("late source after drain: %v, want removed after confirmation", err)
+		}
+	})
 }

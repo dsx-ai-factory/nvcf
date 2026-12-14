@@ -55,7 +55,15 @@ func newUploader(t *testing.T, spool *uploadertest.Spool, client backend.Client,
 	if opts.Faults == nil {
 		opts.Faults = fastFaults()
 	}
-	cfg := loadEnv(t, spoolEnv(t, spool.Dir, env))
+	values := spoolEnv(t, spool.Dir, env)
+	// The suite can exercise shared fixtures with two lanes while explicit
+	// concurrency contract cases retain their chosen setting.
+	if _, explicit := values[config.EnvLaneConcurrency]; !explicit {
+		if value := os.Getenv("RTU_TEST_LANE_CONCURRENCY"); value != "" {
+			values[config.EnvLaneConcurrency] = value
+		}
+	}
+	cfg := loadEnv(t, values)
 	// Tests may shorten runtime intervals below the environment's operator
 	// minimums; assertions about configuration still use LoadStrict.
 	for _, apply := range tune {
@@ -103,9 +111,10 @@ func TestPipelineBatchesExportsAndCleansUpThroughTheJournal(t *testing.T) {
 	)
 	fake := backendtest.NewFake()
 	fake.SetCapabilities(backend.Capabilities{
-		AcceptedFormats: []backend.Format{backend.FormatGzipJSONL},
-		Exports:         true,
-		MaxBatchFiles:   16,
+		ConcurrentDestinations: true,
+		AcceptedFormats:        []backend.Format{backend.FormatGzipJSONL},
+		Exports:                true,
+		MaxBatchFiles:          16,
 	})
 	exporter := newCapture(t, fake)
 	metrics, err := telemetry.NewMemory("fake")
@@ -211,7 +220,7 @@ func TestUnknownJobStatusIsCountedAndPolledAgain(t *testing.T) {
 func TestANonExportingBackendNeverDeletesASource(t *testing.T) {
 	spool, closed := spoolWith(t, []string{uploadertest.RequestEnd("a", 1)})
 	fake := backendtest.NewFake()
-	fake.SetCapabilities(backend.Capabilities{AcceptedFormats: []backend.Format{backend.FormatGzipJSONL}})
+	fake.SetCapabilities(backend.Capabilities{ConcurrentDestinations: true, AcceptedFormats: []backend.Format{backend.FormatGzipJSONL}})
 	uploader := newUploader(t, spool, fake, service.Options{}, nil)
 	for range 2 {
 		if err := uploader.Pass(context.Background()); err != nil {
@@ -683,8 +692,9 @@ func TestRecordsUploadedSumsConfirmedMembers(t *testing.T) {
 	spool, _ := spoolWith(t, first, second)
 	fake := backendtest.NewFake()
 	fake.SetCapabilities(backend.Capabilities{
-		AcceptedFormats: []backend.Format{backend.FormatGzipJSONL},
-		Exports:         true, MaxBatchFiles: 16,
+		ConcurrentDestinations: true,
+		AcceptedFormats:        []backend.Format{backend.FormatGzipJSONL},
+		Exports:                true, MaxBatchFiles: 16,
 	})
 	fake.Script(backendtest.SubmitStep{Statuses: []backendtest.StatusStep{
 		{Status: backend.StatusPending}, {Status: backend.StatusSucceeded},

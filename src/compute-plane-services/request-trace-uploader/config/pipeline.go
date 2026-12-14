@@ -36,6 +36,15 @@ const (
 	// EnvMaxJobAge is how long a submitted job may stay unfinished before it
 	// is reported stranded, as a duration such as "6h".
 	EnvMaxJobAge = "REQUEST_TRACE_UPLOADER_MAX_JOB_AGE"
+	// EnvStrandedAutoReleases allows release while the per-destination resend
+	// count is at most N, for up to N+1 resends in total. With N=3, a job
+	// resent once before stranding gets three releases; a direct strand gets
+	// four. Zero disables automatic releases.
+	EnvStrandedAutoReleases = "REQUEST_TRACE_UPLOADER_STRANDED_AUTO_RELEASES"
+	// EnvStrandedAutoReleaseWait is the wait from the durable strand time.
+	EnvStrandedAutoReleaseWait     = "REQUEST_TRACE_UPLOADER_STRANDED_AUTO_RELEASE_WAIT"
+	DefaultStrandedAutoReleases    = 3
+	DefaultStrandedAutoReleaseWait = time.Hour
 	// EnvPendingJobLimit is how long a job may stay pending before it is
 	// treated as one that may have landed and its work is sent again once,
 	// as a duration such as "30m". "0s" turns it off.
