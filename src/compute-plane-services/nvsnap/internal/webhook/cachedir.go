@@ -324,7 +324,16 @@ func CachedirJudge(mounts []corev1.VolumeMount, env []corev1.EnvVar, workingDir 
 		}
 	}
 	var out []CachedirDenial
+	cwd := workingDir
+	if cwd == "" {
+		cwd = "/" // the runtime's default when the image sets none
+	}
 	judge := func(name, p string) {
+		// A relative value is a path from the working directory, as the
+		// process opens it.
+		if p != "" && !filepath.IsAbs(p) {
+			p = filepath.Join(cwd, p)
+		}
 		rel, in, known := inCachedirVolume(resolved, p)
 		switch {
 		case !known:

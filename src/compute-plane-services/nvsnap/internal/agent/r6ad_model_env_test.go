@@ -44,6 +44,10 @@ func TestCachedirEnvIntoTheModelSubtreeIsJudgedAlike(t *testing.T) {
 		{extra: "HF_TOKEN_PATH=/opt/nvsnap/model/token", refused: true},
 		{extra: "HF_TOKEN_PATH=/opt/nvsnap/model/x/mytoken", refused: true},
 		{extra: "NETRC=/opt/nvsnap/model/n", envFrom: true, refused: true},
+		// External review of 13c2799fb (P1): a relative value is a path
+		// from the working directory (/ here), as the process opens it.
+		{extra: "HF_TOKEN_PATH=opt/nvsnap/cache/torchinductor/hf_login", envFrom: true, refused: true},
+		{extra: "HF_TOKEN_PATH=opt/nvsnap/cache/torchinductor/hf_login", refused: true},
 		{extra: "HF_HUB_CACHE=/opt/nvsnap/model/hub"},
 		{extra: "HUGGINGFACE_HUB_CACHE=/opt/nvsnap/model/hub", envFrom: true},
 		{extra: "TRANSFORMERS_CACHE=/opt/nvsnap/model/hub"},
