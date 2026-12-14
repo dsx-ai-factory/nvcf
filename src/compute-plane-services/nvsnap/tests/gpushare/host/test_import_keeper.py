@@ -655,7 +655,24 @@ static void afo_handler(int which)
         if (p[1] != afo_num[i]) close(p[1]);
     }
 }
-static void afo_before(void) { afo_handler(1); }
+/* "afoopen" (afo_arm 3): the app's handler, run before the shim's,
+ * opens files of its own at the shim's numbers that are the same files
+ * as the shim's: a pidfd of the lease holder at the lease's number and
+ * the GPU device file at an import event's. Each is dup'd at 800 + i so
+ * the child can tell (kcmp) that its number still holds the app's open. */
+static volatile pid_t afo_lpid;
+static void afo_reopen(void)
+{
+    for (int i = 0; i < afo_n; i++) {
+        char f[96];
+        snprintf(f, sizeof(f), "%s0", ev_dev);
+        int d = i == 0 ? (int)syscall(SYS_pidfd_open, afo_lpid, 0) : open(f, O_RDWR | O_CLOEXEC);
+        if (d < 0) continue;
+        if (d != afo_num[i]) dup2(d, afo_num[i]), close(d);
+        dup2(afo_num[i], 800 + i);
+    }
+}
+static void afo_before(void) { if (afo_arm == 3) afo_reopen(); else afo_handler(1); }
 static void afo_after(void) { afo_handler(2); }
 __attribute__((constructor(101))) static void afo_register_first(void) { pthread_atfork(NULL, NULL, afo_before); }
 
@@ -2046,6 +2063,46 @@ int main(int argc, char **argv)
                afo_num[2], o, WIFEXITED(st) ? WEXITSTATUS(st) : 128 + WTERMSIG(st));
         return 0;
     }
+    if (!strcmp(c, "afoopen")) {
+        /* The app's atfork child handler, run before the shim's, opens
+         * the lease holder's pidfd at the lease's number and the GPU
+         * device file at an import event's (afo_reopen). Each must still
+         * be the app's open when fork returns in the child. */
+        char dir[] = "/tmp/gsevXXXXXX";
+        if (ev_setup(dir)) return 3;
+        start_ctl();
+        if (ctl("hold", rep, sizeof(rep)) || strcmp(rep, "ok held")) { printf("hold=%s\n", rep); return 3; }
+        struct rm_fabric_import fp = { .pOsEvent = (uint64_t)-1 };
+        struct rm_alloc a = { .hRoot = 7, .hClass = NV00F9_MEMORY_FABRIC_IMPORT_V2, .pAllocParms = (uint64_t)(uintptr_t)&fp };
+        ioctl(ev_libcuda_fd, NV_IOC(NV_ESC_RM_ALLOC, struct rm_alloc), &a);
+        afo_num[0] = lease_fd, afo_num[1] = (int)(long long)fp.pOsEvent, afo_n = 2;
+        for (int i = 0; i < afo_n; i++) if (afo_num[i] < 3 || afo_num[i] >= 800) { printf("nums=bad\n"); return 3; }
+        afo_lpid = lease_pid;
+        int res[2];
+        if (pipe(res)) return 3;
+        settled_count();
+        afo_arm = 3;
+        pid_t k = fork();
+        if (k < 0) return 3;
+        if (!k) {
+            close(res[0]);
+            int kept = 0;
+            for (int i = 0; i < afo_n; i++)
+                kept += fcntl(800 + i, F_GETFD) >= 0 && syscall(SYS_kcmp, getpid(), getpid(), 0 /* KCMP_FILE */, afo_num[i], 800 + i) == 0;
+            char o[128];
+            snprintf(o, sizeof(o), "child_app_files_kept=%d/%d", kept, afo_n);
+            (void)!write(res[1], o, strlen(o) + 1);
+            _exit(0);
+        }
+        afo_arm = 0;
+        close(res[1]);
+        char o[128] = "";
+        int st = 0;
+        if (child_line(k, res[0], o, sizeof(o), 30, &st) < 0) { printf("child=hung\n"); ctl("resume", rep, sizeof(rep)); return 0; }
+        ctl("resume", rep, sizeof(rep));
+        printf("lease_pid=%s %s\n", afo_lpid > 0 ? "set" : "unset", o);
+        return 0;
+    }
     if (!strcmp(c, "forklock")) {
         /* argv[2] a lock of the shim's, argv[3] fork|rawfork: another
          * thread holds the lock across the fork, before the first import
@@ -2955,6 +3012,17 @@ class ImportKeeper(unittest.TestCase):
             out = self.probe("atforkorder", order)
             self.assertEqual(out.get("child_pipes_kept"), "3/3", "%s: %s" % (order, out))
             self.assertEqual(out.get("exec_status"), "0", "%s: the exec'd shell lost a pipe: %s" % (order, out))
+
+    def test_an_app_atfork_handler_that_reopens_the_shims_files_keeps_its_own(self):
+        """An app's atfork child handler, run before the shim's, opens a
+        pidfd of the lease holder at the lease's number and the GPU device
+        file at an import event's: the same pid and inode the shim
+        recorded. The shim's handler closes only its inherited open (kcmp
+        against the parent), so both are the app's when fork returns
+        (external review of 7afd585fe, P2)."""
+        out = self.probe("afoopen")
+        self.assertEqual(out.get("lease_pid"), "set", out)
+        self.assertEqual(out.get("child_app_files_kept"), "2/2", out)
 
     LOCKS = ("mu", "imex_mu", "untracked_mu", "sync_mu", "gate_mu", "kmu", "klmu", "ksmu", "kqmu", "kdmu", "khand_mu",
              "rmu", "smu", "nccl_mu")

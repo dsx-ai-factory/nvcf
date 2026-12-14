@@ -256,14 +256,19 @@ static int fid_is(int fd, const struct fid *id)
 }
 /* The fork child's release of a shim fd kept in a global: the variable is
  * set to -1, and the number closed only if closing (one thread: nothing
- * can open a file there between the check and the close) and it is still
- * one of the shim's files (id, or alt: the wake eventfd a retired event's
- * number may hold). Else forgotten: at most a file of the parent's stays
- * open in the child, never one of the child's is closed. */
+ * can open a file there between the check and the close), it is still one
+ * of the shim's files (id, or alt: the wake eventfd a retired event's
+ * number may hold), and it is the open the parent holds at that number
+ * (kcmp): an earlier atfork handler may have opened the same pid or
+ * device file there, which id cannot tell apart. Else (kcmp denied too)
+ * forgotten: at most a file of the parent's stays open in the child,
+ * never one of the child's is closed. */
 static void shim_fd_forget(int *v, const struct fid *id, const struct fid *alt, int closing)
 {
     int f = __atomic_exchange_n(v, -1, __ATOMIC_SEQ_CST);
-    if (f >= 0 && closing && (fid_is(f, id) || (alt && fid_is(f, alt)))) close(f);
+    if (f >= 0 && closing && (fid_is(f, id) || (alt && fid_is(f, alt))) &&
+        syscall(SYS_kcmp, getpid(), getppid(), KCMP_FILE, f, f) == 0)
+        close(f);
 }
 
 /* Fork contract (docs/design/GPUSHARE.md): the shim's state is for one

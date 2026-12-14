@@ -946,8 +946,10 @@ rollback.
     shim fd kept in a global is recorded with its device and inode (for a
     pidfd, also the pid it names; for the IMEX wake eventfd, its count) at
     creation. A fork child closes an inherited number only if it is still
-    that file. Otherwise it forgets the number, because an app's atfork
-    handler may run first and put its own file there.
+    that file and `kcmp` shows it is the open the parent holds at that
+    number. Otherwise (and where `kcmp` is denied) it forgets the number,
+    because an app's atfork handler may run first and put its own file
+    there, even a new open of the same pid or device file.
   - The child resets all shim state unconditionally: every lock and
     condition variable, the keeper, the control socket and lease, the
     gates, and the IMEX events. One atfork child handler, registered at
@@ -961,8 +963,8 @@ rollback.
   The shim guarantees only that a child never blocks on a lock the parent
   held and never closes a file of its own. `libnvsnap_ibv`'s locks are
   outside this (a follow-up). Tests (`test_import_keeper.py`):
-  `atforkorder`, `forklock` (each lock, fork and `_Fork`), `rawfork4`,
-  `evfork`, `evcancel`.
+  `atforkorder`, `afoopen`, `forklock` (each lock, fork and `_Fork`),
+  `rawfork4`, `evfork`, `evcancel`.
 - Exported fds the app keeps: each export's fd is first handed to a keeper
   thread (`nvsnap-gs-keep`) with its own fd table, which the app cannot close
   or reuse. Nothing of the keeper's is ever in the app's fd table: its
