@@ -134,7 +134,7 @@ while True:
     c, _ = s.accept()
     cmd = c.recv(4096).rstrip(b"\0").decode()
     log.write(cmd + "\n"); log.flush()
-    idle = role in ("behind", "ibvbroken") or stepped() >= steps
+    idle = role in ("behind", "ibvbroken", "voidbusy") or stepped() >= steps
     if role == "silent" and cmd in ("poll", "step"):
         unanswered.append(c)  # held, and stopped answering
         continue
@@ -163,6 +163,9 @@ while True:
         rep = "ok quiesced" if idle else "err busy (GPU work did not drain)"
     elif cmd.startswith("resume"):
         rep = "ok resumed"
+    elif cmd == "void 0" and role == "voidbusy" and "voidbusy" not in unanswered:
+        unanswered.append("voidbusy")  # the first probe finds a keeper handoff still closing
+        rep = "err busy (keeper: 1 handoff senders still closing their copies of the fd table)"
     elif cmd == "void 0":
         rep = "ok not released"  # the shim's probe answer: unarmed, keeper fit
     elif cmd.split(" ")[0] in ("release", "load", "remap", "void"):
@@ -373,6 +376,29 @@ class FailedVerbsExchange(CatchUp):
         self.assertNotEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertTrue(any(c.startswith("fabmap ") for c in self.commands("ibvbroken")), p.stdout + p.stderr)
         self.assertEqual(set(glob.glob("/tmp/nvsnap-ibv-*")) - before, set(), p.stdout + p.stderr)
+
+    test_drained_rank_catches_up_then_both_quiesce = None
+
+
+class VoidProbeBusy(CatchUp):
+    """The keeper answers the "void 0" probe busy once (a handoff sender
+    still closing): the tool tries again, as after a busy quiesce, and
+    does not refuse the capture."""
+
+    def setUp(self):
+        self.state = os.path.join(tempfile.mkdtemp(dir=self.tmp), "stepped")
+        w = rank("voidbusy", self.state, 0)
+        self.addCleanup(w.stdout.close)
+        self.addCleanup(w.wait)
+        self.addCleanup(w.kill)
+        self.ranks = [w.pid]
+
+    def test_busy_probe_is_tried_again(self):
+        p, _ = self.run_tool("--timeout-ms", "10000", "suspend", *map(str, self.ranks))
+        out = p.stdout + p.stderr
+        self.assertNotIn("void\" probe", out)
+        self.assertNotIn('"class":"memory"', out)
+        self.assertGreaterEqual(self.commands("voidbusy").count("void 0"), 2, out)
 
     test_drained_rank_catches_up_then_both_quiesce = None
 
