@@ -66,4 +66,12 @@ func TestRegistrationSchema_ACustomHostnameKeepsThePodNameMoving(t *testing.T) {
 			t.Errorf("moveOwnName(%s) = %q, own=%v, %v; want %q", n, got, own, err, want)
 		}
 	}
+	// A capture's member and a registration naming the same addresses
+	// and hostname but another pod are not one member: the name is part
+	// of the identity the group map moves.
+	renamed := from
+	renamed.Name = "worker-other"
+	if sameMember(from, renamed) {
+		t.Error("two pods of one address and hostname but other names are one member")
+	}
 }
