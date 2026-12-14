@@ -362,6 +362,12 @@ func (c *Copier) CopyInRoot(ctx context.Context, src string, root *os.Root, dst 
 		if retErr == nil && c.beforeCommit != nil {
 			retErr = c.beforeCommit(ctx)
 		}
+		// A cachedir with no retained data cannot satisfy usableCapture.
+		// Publishing it would occupy the hash and block a later warm
+		// capture. Leave both local and L2 staging available for retry.
+		if retErr == nil && c.bytesCopied.Load() == 0 {
+			retErr = errors.New("no reusable data in the filtered cachedir")
+		}
 	}
 	return c.bytesCopied.Load(), c.filesCopied.Load(), retErr
 }
