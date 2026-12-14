@@ -5,14 +5,21 @@ package agent
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/sirupsen/logrus"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/rest"
 	k8stesting "k8s.io/client-go/testing"
 )
 
@@ -90,5 +97,59 @@ func checkLostCommit(t *testing.T, gr schema.GroupResource, reply error) {
 				t.Errorf("a commit that landed and was read back was not observed restored: %s", logs.String())
 			}
 		})
+	}
+}
+
+// An Update can send two PUTs. The real client retries a 503 with
+// Retry-After internally, returning only the second response. The same
+// refusal on the first PUT must still undo a genuinely failed commit.
+func TestRestorePublishSweep_ClientRetryCanHideTheCommit(t *testing.T) {
+	for _, status := range []int{http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound} {
+		for _, landed := range []bool{false, true} {
+			t.Run(strconv.Itoa(status)+"/landed="+strconv.FormatBool(landed), func(t *testing.T) {
+				shortPublishRetries(t)
+				f := newPublishFixture(t, nil, nil)
+				uidDeleteKube(f.kc)
+				logs := loggedTo(f.c.a)
+				setRecord(t, f.kc, map[string]string{})
+				var puts atomic.Int32
+				f.kc.PrependReactor("update", "configmaps", func(a k8stesting.Action) (bool, runtime.Object, error) {
+					if !onStack("commitGroupRestore") || onStack("settleAttempt") {
+						return false, nil, nil
+					}
+					cm := a.(k8stesting.UpdateAction).GetObject().(*corev1.ConfigMap).DeepCopy()
+					srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+						if r.Method != http.MethodPut {
+							t.Errorf("unexpected request %s", r.Method)
+						}
+						if puts.Add(1) == 1 && landed {
+							if err := f.kc.Tracker().Update(a.GetResource(), cm, cm.Namespace); err != nil {
+								t.Errorf("commit: %v", err)
+							}
+							w.Header().Set("Retry-After", "0")
+							w.WriteHeader(http.StatusServiceUnavailable)
+							return
+						}
+						w.WriteHeader(status)
+					}))
+					defer srv.Close()
+					cl, err := kubernetes.NewForConfig(&rest.Config{Host: srv.URL})
+					if err != nil {
+						t.Fatal(err)
+					}
+					_, err = cl.CoreV1().ConfigMaps(cm.Namespace).Update(t.Context(), cm, metav1.UpdateOptions{})
+					return true, nil, err
+				})
+				f.run(t)
+				routes := f.routesLeft(t)
+				if landed {
+					if puts.Load() != 2 || len(routes) != 2 || len(f.deletes) != 0 || !observedRestored(logs.String()) {
+						t.Fatalf("lost a committed restore after %d PUTs: routes %v, deletes %v", puts.Load(), routes, f.deletes)
+					}
+				} else if puts.Load() != 1 || len(routes) != 0 || len(f.deletes) != 2 || observedRestored(logs.String()) {
+					t.Fatalf("a refused commit was not undone after %d PUTs: routes %v, deletes %v", puts.Load(), routes, f.deletes)
+				}
+			})
+		}
 	}
 }
