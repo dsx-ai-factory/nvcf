@@ -25,6 +25,7 @@ use crate::common::sse::{
 };
 use crate::common::{
     bind_ephemeral_udp, init_crypto, make_stargate_runtime_with_reverse_and_lb,
+    make_stargate_runtime_with_reverse_and_registration_idle_timeout,
     make_stargate_runtime_with_reverse_registration_relay, reverse_registration_config,
     start_dummy_backend, wait_for_inference_server_ids, wait_for_routing, wait_for_unroutable,
     wait_until, with_proxy_headers,
@@ -36,15 +37,18 @@ use axum::response::IntoResponse;
 use axum::response::Response;
 use axum::response::sse::{Event, Sse};
 use axum::routing::{get, post};
+use prometheus::{Encoder, TextEncoder};
 use pylon_lib::{
     InferenceServerRegistrationClient, InferenceServerRegistrationConfig, PylonMetrics,
     PylonRuntimeState, ReverseQuicTunnelConfig, ReverseQuicTunnelHandle, TunnelError,
     start_reverse_quic_tunnel,
 };
-use stargate::runtime::StargateHandle;
-use stargate_proto::pb::InferenceServerRegistration;
+use stargate::runtime::{StargateHandle, StargateRuntime};
 use stargate_proto::pb::InferenceServerStatus;
 use stargate_proto::pb::stargate_control_plane_client::StargateControlPlaneClient;
+use stargate_proto::pb::{
+    InferenceServerAck, InferenceServerModelRegistration, InferenceServerRegistration, ModelStats,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
@@ -69,12 +73,31 @@ impl ReverseStargate {
     async fn start_with_lb(id: &str, lb_config_path: Option<String>) -> Self {
         init_crypto();
         let (reverse_addr, reverse_socket) = bind_ephemeral_udp();
-        let (grpc_addr, http_addr, runtime) = make_stargate_runtime_with_reverse_and_lb(
+        let runtime = make_stargate_runtime_with_reverse_and_lb(
             id,
             reverse_addr,
             Some(reverse_socket),
             lb_config_path,
         );
+        Self::run(reverse_addr, runtime).await
+    }
+
+    async fn start_with_registration_idle_timeout(id: &str, idle_timeout: Duration) -> Self {
+        init_crypto();
+        let (reverse_addr, reverse_socket) = bind_ephemeral_udp();
+        let runtime = make_stargate_runtime_with_reverse_and_registration_idle_timeout(
+            id,
+            reverse_addr,
+            Some(reverse_socket),
+            idle_timeout,
+        );
+        Self::run(reverse_addr, runtime).await
+    }
+
+    async fn run(
+        reverse_addr: SocketAddr,
+        (grpc_addr, http_addr, runtime): (SocketAddr, SocketAddr, StargateRuntime),
+    ) -> Self {
         let handle = runtime.start().await.expect("stargate failed to start");
         Self {
             reverse_addr,
@@ -215,6 +238,7 @@ fn assert_backend_headers(response: &reqwest::Response, inference_server_id: &st
 async fn connect_reverse_tunnel(
     target: &str,
     inference_server_id: &str,
+    upstream_http_base_url: &str,
     retry_interval: Duration,
     failure_context: &str,
 ) -> ReverseQuicTunnelHandle {
@@ -224,7 +248,7 @@ async fn connect_reverse_tunnel(
         let mut config = ReverseQuicTunnelConfig::new(
             target.to_string(),
             inference_server_id.to_string(),
-            "http://127.0.0.1:9999".to_string(),
+            upstream_http_base_url.to_string(),
         );
         config.quic_insecure = true;
         match start_reverse_quic_tunnel(config).await {
@@ -578,6 +602,273 @@ async fn reverse_tunnel_reconnection_restores_routing() {
     stargate.shutdown().await;
 }
 
+/// A reverse instance whose registration stream and tunnel the test drives
+/// separately, so the tunnel can close while the registration stays open.
+struct SplitReverseInstance {
+    inference_server_id: String,
+    update: InferenceServerRegistration,
+    updates: flume::Sender<InferenceServerRegistration>,
+    acks: tonic::Streaming<InferenceServerAck>,
+    tunnel_target: String,
+    tunnel: Option<ReverseQuicTunnelHandle>,
+}
+
+impl SplitReverseInstance {
+    /// Registers without heartbeat metadata, so only an update or the
+    /// registration idle timeout can change routing from the stream side.
+    async fn connect(
+        stargate: &ReverseStargate,
+        inference_server_id: &str,
+        backend_addr: SocketAddr,
+        model: &str,
+    ) -> Self {
+        let channel = Channel::from_shared(format!("http://{}", stargate.grpc_addr))
+            .unwrap()
+            .connect()
+            .await
+            .expect("grpc connect failed");
+        let update = InferenceServerRegistration {
+            inference_server_id: inference_server_id.to_string(),
+            cluster_id: inference_server_id.to_string(),
+            inference_server_url: format!("http://{backend_addr}"),
+            models: [(
+                model.to_string(),
+                InferenceServerModelRegistration {
+                    stats: Some(ModelStats {
+                        last_mean_input_tps: 100.0,
+                        max_output_tps: 100.0,
+                        ..ModelStats::default()
+                    }),
+                    status: InferenceServerStatus::Active.into(),
+                },
+            )]
+            .into(),
+            reverse_tunnel: true,
+        };
+        let (updates, rx) = flume::bounded(8);
+        updates.send_async(update.clone()).await.unwrap();
+        let acks = StargateControlPlaneClient::new(channel)
+            .register_inference_server(rx.into_stream())
+            .await
+            .expect("registration rpc failed")
+            .into_inner();
+        let mut instance = Self {
+            inference_server_id: inference_server_id.to_string(),
+            update,
+            updates,
+            acks,
+            tunnel_target: format!("localhost:{}", stargate.reverse_addr.port()),
+            tunnel: None,
+        };
+        instance.next_ack().await;
+        instance.connect_tunnel().await;
+        instance
+    }
+
+    /// Connects the tunnel, then reports it the way Pylon does after a tunnel change.
+    async fn connect_tunnel(&mut self) {
+        self.tunnel = Some(
+            connect_reverse_tunnel(
+                &self.tunnel_target,
+                &self.inference_server_id,
+                &self.update.inference_server_url,
+                Duration::from_millis(50),
+                "split reverse instance tunnel failed",
+            )
+            .await,
+        );
+        self.queue_update().await;
+        self.next_ack().await;
+    }
+
+    async fn close_tunnel(&mut self) {
+        self.tunnel
+            .take()
+            .expect("tunnel must be connected before it closes")
+            .shutdown()
+            .await;
+    }
+
+    async fn queue_update(&self) {
+        self.updates.send_async(self.update.clone()).await.unwrap();
+    }
+
+    async fn next_ack(&mut self) {
+        tokio::time::timeout(ROUTING_TIMEOUT, self.acks.message())
+            .await
+            .expect("registration ack timed out")
+            .expect("registration ack stream failed")
+            .expect("registration ack stream ended");
+    }
+}
+
+fn gathered_metrics(handle: &StargateHandle) -> String {
+    let mut buffer = Vec::new();
+    TextEncoder::new()
+        .encode(&handle.metrics().registry().gather(), &mut buffer)
+        .expect("encode metrics");
+    String::from_utf8(buffer).expect("metrics must be utf8")
+}
+
+async fn wait_for_metric_line(
+    label: &str,
+    handle: &StargateHandle,
+    expected: &str,
+    timeout: Duration,
+) {
+    wait_until(
+        &format!("{label}: metrics containing {expected:?}"),
+        timeout,
+        Duration::from_millis(20),
+        || async {
+            let metrics = gathered_metrics(handle);
+            metrics
+                .lines()
+                .any(|line| line == expected)
+                .then_some(())
+                .ok_or(metrics)
+        },
+    )
+    .await;
+}
+
+fn active_count_line(model: &str, count: usize) -> String {
+    format!(r#"stargate_active_inference_servers{{model="{model}",routing_key=""}} {count}"#)
+}
+
+/// The instance must leave routing when its tunnel closes, even while its
+/// registration stream stays open, and come back when the tunnel reconnects.
+#[tokio::test]
+async fn reverse_tunnel_close_removes_instance_until_tunnel_reconnects() {
+    // Removal must not wait for the next update or the registration idle timeout;
+    // without the removal at close, the route stays for the reverse connect
+    // timeout (10 s here) or longer.
+    const REMOVAL_TIMEOUT: Duration = Duration::from_secs(5);
+    // (label, update queued right after the close)
+    for (label, update_at_close) in [("silent registration", false), ("update at close", true)] {
+        let model = "rt-close-model";
+        let mut lb_config = tempfile::NamedTempFile::new().expect("failed to create temp file");
+        write!(lb_config, r#"{{"default": "round-robin", "models": {{}}}}"#)
+            .expect("failed to write config");
+        let stargate = ReverseStargate::start_with_lb(
+            "test-sg-rt-close",
+            Some(lb_config.path().to_str().unwrap().to_string()),
+        )
+        .await;
+        let mut kept =
+            stargate.register_backend("rt-close-kept", start_dummy_backend(model).await, model);
+        let mut closing = SplitReverseInstance::connect(
+            &stargate,
+            "rt-close-closing",
+            start_dummy_backend(model).await,
+            model,
+        )
+        .await;
+        wait_for_metric_line(
+            label,
+            &stargate.handle,
+            &active_count_line(model, 2),
+            ROUTING_TIMEOUT,
+        )
+        .await;
+
+        closing.close_tunnel().await;
+        if update_at_close {
+            closing.queue_update().await;
+        }
+        wait_for_metric_line(
+            label,
+            &stargate.handle,
+            &active_count_line(model, 1),
+            REMOVAL_TIMEOUT,
+        )
+        .await;
+        wait_for_metric_line(
+            label,
+            &stargate.handle,
+            "stargate_reverse_tunnel_closes_total 1",
+            REMOVAL_TIMEOUT,
+        )
+        .await;
+        for request in 0..4 {
+            let response = stargate
+                .post_streaming_chat(model, &format!("req-rt-close-{request}"))
+                .await;
+            assert_eq!(response.status(), 200, "{label}: request {request}");
+            assert_eq!(
+                response.headers()["x-inference-server-id"],
+                "rt-close-kept",
+                "{label}: request {request} must avoid the closed instance"
+            );
+        }
+        // A request that picked the closed instance would also end as 200 after a failover.
+        let metrics = gathered_metrics(&stargate.handle);
+        assert!(
+            !metrics.contains(r#"reason="connect_failover""#),
+            "{label}: no request may try the closed instance:\n{metrics}"
+        );
+
+        closing.connect_tunnel().await;
+        let seen = wait_for_inference_server_ids(
+            stargate.http_addr,
+            model,
+            "req-rt-close-restored",
+            2,
+            ROUTING_TIMEOUT,
+            Duration::from_millis(50),
+        )
+        .await;
+        assert!(
+            seen.contains("rt-close-closing"),
+            "{label}: the reconnected instance must serve again, saw: {seen:?}"
+        );
+
+        closing.close_tunnel().await;
+        drop(closing);
+        kept.stop();
+        stargate.shutdown().await;
+    }
+}
+
+/// A tunnel close must not restart the registration idle timeout.
+#[tokio::test]
+async fn reverse_tunnel_close_keeps_registration_idle_deadline() {
+    const IDLE_TIMEOUT: Duration = Duration::from_secs(3);
+    let stargate = ReverseStargate::start_with_registration_idle_timeout(
+        "test-sg-rt-close-idle",
+        IDLE_TIMEOUT,
+    )
+    .await;
+    let model = "rt-close-idle-model";
+    let mut instance = SplitReverseInstance::connect(
+        &stargate,
+        "rt-close-idle",
+        start_dummy_backend(model).await,
+        model,
+    )
+    .await;
+    // The idle deadline runs from the receipt of the last update, just before its ack.
+    let last_ack = tokio::time::Instant::now();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    instance.close_tunnel().await;
+
+    let ended = tokio::time::timeout(Duration::from_secs(10), instance.acks.message())
+        .await
+        .expect("registration must end by its idle timeout");
+    let elapsed = last_ack.elapsed();
+    assert!(
+        !matches!(ended, Ok(Some(_))),
+        "a silent registration must not be acknowledged again: {ended:?}"
+    );
+    assert!(
+        elapsed >= IDLE_TIMEOUT - Duration::from_millis(500)
+            && elapsed < IDLE_TIMEOUT + Duration::from_secs(1),
+        "registration ended {elapsed:?} after its last update; idle timeout is {IDLE_TIMEOUT:?}"
+    );
+    drop(instance);
+    stargate.shutdown().await;
+}
+
 #[tokio::test]
 async fn reverse_tunnel_unregistered_id_rejected() {
     let stargate = ReverseStargate::start("test-sg-rt-unreg").await;
@@ -775,6 +1066,7 @@ async fn dropped_handle_does_not_block_reconnection() {
     let handle1 = connect_reverse_tunnel(
         &target,
         "drop-leak-inst",
+        "http://127.0.0.1:9999",
         Duration::from_millis(50),
         "first reverse tunnel failed",
     )
@@ -784,6 +1076,7 @@ async fn dropped_handle_does_not_block_reconnection() {
     let handle2 = connect_reverse_tunnel(
         &target,
         "drop-leak-inst",
+        "http://127.0.0.1:9999",
         Duration::from_millis(100),
         "second reverse tunnel should succeed after first handle was dropped",
     )
@@ -1245,4 +1538,221 @@ async fn reverse_backend_shutdown_drains_in_flight_request_until_drain_timeout()
         }
         Arc::into_inner(stargate).unwrap().shutdown().await;
     }
+}
+
+/// Chat backend whose `/health` answers until `stall` is set. Then the next
+/// probe fails, so Stargate probes inline on its next update, and every later
+/// probe hangs and reports itself on `hung`.
+struct StallingHealthBackend {
+    addr: SocketAddr,
+    answered: Arc<AtomicU64>,
+    stall: Arc<AtomicBool>,
+    hung: tokio::sync::mpsc::UnboundedReceiver<()>,
+}
+
+async fn start_stalling_health_backend(model: &str) -> StallingHealthBackend {
+    let answered = Arc::new(AtomicU64::new(0));
+    let stall = Arc::new(AtomicBool::new(false));
+    let (hung_tx, hung) = tokio::sync::mpsc::unbounded_channel();
+    let health = {
+        let answered = answered.clone();
+        let stall = stall.clone();
+        let failed = Arc::new(AtomicBool::new(false));
+        move || {
+            let answered = answered.clone();
+            let stalled = stall.load(Ordering::SeqCst);
+            let failed = failed.clone();
+            let hung_tx = hung_tx.clone();
+            async move {
+                if !stalled {
+                    answered.fetch_add(1, Ordering::SeqCst);
+                    return StatusCode::OK;
+                }
+                if !failed.swap(true, Ordering::SeqCst) {
+                    return StatusCode::SERVICE_UNAVAILABLE;
+                }
+                let _ = hung_tx.send(());
+                std::future::pending().await
+            }
+        }
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = Router::new()
+        .route("/v1/chat/completions", post(crate::common::dummy_chat))
+        .route("/health", get(health))
+        .with_state(crate::common::DummyState {
+            model: model.to_string(),
+        });
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    StallingHealthBackend {
+        addr,
+        answered,
+        stall,
+        hung,
+    }
+}
+
+/// Issue 3513: a Pylon drains while Stargate's inline `/health` probe of it
+/// hangs. Stargate read the registration stream only after the probe, up to
+/// 30 s later, so it kept routing to the Pylon and requests it sent after
+/// Pylon's 2 s accept window failed.
+#[tokio::test]
+async fn reverse_backend_drain_during_hung_health_probe_fails_no_requests() {
+    const MODEL: &str = "rt-hung-health-model";
+    const INSTANCE_B: &str = "rt-hung-health-b";
+    const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+    let mut tmp_file = tempfile::NamedTempFile::new().expect("failed to create temp file");
+    write!(tmp_file, r#"{{"default": "round-robin", "models": {{}}}}"#)
+        .expect("failed to write config");
+    let config_path = tmp_file.path().to_str().unwrap().to_string();
+    let stargate =
+        Arc::new(ReverseStargate::start_with_lb("test-sg-rt-hung-health", Some(config_path)).await);
+    let backend_addr_a = start_dummy_backend(MODEL).await;
+    let mut backend_b = start_stalling_health_backend(MODEL).await;
+    let mut reg_a = stargate.register_backend("rt-hung-health-a", backend_addr_a, MODEL);
+    // Above the 2 s accept window, so only the drain is shortened.
+    let mut reg_b = stargate.register_backend_with_drain_timeout(
+        INSTANCE_B,
+        backend_b.addr,
+        MODEL,
+        Duration::from_secs(3),
+    );
+    let seen = wait_for_inference_server_ids(
+        stargate.http_addr,
+        MODEL,
+        "req-rt-hung-health-wait",
+        2,
+        Duration::from_secs(20),
+        Duration::from_millis(200),
+    )
+    .await;
+    assert_eq!(
+        seen.len(),
+        2,
+        "expected both instances to register, saw: {seen:?}"
+    );
+
+    // B's tunnel is connected, so the background check, which runs every
+    // second, soon has a ready RTT for B. From then on B's updates do not
+    // probe inline, so that check is the one that sees the failure. Probe
+    // counts cannot tell the two callers apart, so wait it out: at least
+    // 3 s and two more answers.
+    let answered = backend_b.answered.load(Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while backend_b.answered.load(Ordering::SeqCst) < answered + 2 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("Stargate should keep checking B's /health");
+    backend_b.stall.store(true, Ordering::SeqCst);
+    // B's next update probes inline, and the background check probes again.
+    for _ in 0..2 {
+        tokio::time::timeout(Duration::from_secs(10), backend_b.hung.recv())
+            .await
+            .expect("B's /health probes should hang")
+            .expect("backend should be running");
+    }
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let served_by_b = Arc::new(AtomicU64::new(0));
+    let workers: Vec<_> = (0..16)
+        .map(|worker| {
+            let stargate = stargate.clone();
+            let stop = stop.clone();
+            let served_by_b = served_by_b.clone();
+            tokio::spawn(async move {
+                let mut results = Vec::new();
+                let mut sent = 0;
+                while !stop.load(Ordering::Relaxed) {
+                    let request_id = format!("req-rt-hung-health-{worker}-{sent}");
+                    sent += 1;
+                    let started = tokio::time::Instant::now();
+                    let response = tokio::time::timeout(REQUEST_TIMEOUT, async {
+                        let resp = stargate.post_streaming_chat(MODEL, &request_id).await;
+                        let status = resp.status();
+                        let instance = resp
+                            .headers()
+                            .get("x-inference-server-id")
+                            .and_then(|value| value.to_str().ok())
+                            .map(str::to_owned);
+                        (status, instance, resp.text().await.unwrap_or_default())
+                    })
+                    .await;
+                    if let Ok((status, instance, _)) = &response
+                        && *status == StatusCode::OK
+                        && instance.as_deref() == Some(INSTANCE_B)
+                    {
+                        served_by_b.fetch_add(1, Ordering::SeqCst);
+                    }
+                    results.push((request_id, started, response));
+                }
+                results
+            })
+        })
+        .collect();
+
+    // Drain B only once it has served a request while its probe hangs.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while served_by_b.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("B should stay routed while its probe hangs");
+    let shutdown_started = tokio::time::Instant::now();
+    let shutdown = tokio::spawn(async move { reg_b.shutdown().await });
+    // Past Pylon's accept window, and far short of the 30 s probe timeout.
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    stop.store(true, Ordering::Relaxed);
+
+    let mut sent = 0;
+    let mut failures = Vec::new();
+    let mut served_by_b_late = Vec::new();
+    for worker in workers {
+        for (request_id, started, response) in worker.await.unwrap() {
+            sent += 1;
+            let Ok((status, instance, body)) = response else {
+                failures.push(format!(
+                    "{request_id}: no response within {REQUEST_TIMEOUT:?}"
+                ));
+                continue;
+            };
+            let completed = parse_sse_events(&body).is_ok_and(|events| {
+                events
+                    .last()
+                    .is_some_and(|event| event.data.trim() == "[DONE]")
+            });
+            if status != StatusCode::OK || !completed {
+                failures.push(format!("{request_id}: {status} {body}"));
+            }
+            if instance.as_deref() == Some(INSTANCE_B)
+                && started >= shutdown_started + Duration::from_secs(1)
+            {
+                served_by_b_late.push(request_id);
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "{} of {sent} requests failed while B drained: {:?}",
+        failures.len(),
+        &failures[..failures.len().min(5)]
+    );
+    assert!(
+        served_by_b_late.is_empty(),
+        "B should leave routing within 1 s of closing its registration, but served {:?}",
+        &served_by_b_late[..served_by_b_late.len().min(5)]
+    );
+
+    tokio::time::timeout(Duration::from_secs(10), shutdown)
+        .await
+        .expect("B should finish draining")
+        .unwrap();
+    reg_a.stop();
+    Arc::into_inner(stargate).unwrap().shutdown().await;
 }

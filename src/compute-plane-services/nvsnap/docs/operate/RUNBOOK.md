@@ -30,6 +30,8 @@ assume the chart's default namespace, `nvsnap-system`.
 - [NCCL over RDMA (`webhook.gpushareIBV`)](#nccl-over-rdma-webhookgpushareibv)
 - [Checkpoint disk (`agent.captureDiskKeepPercent`)](#checkpoint-disk-agentcapturediskkeeppercent)
   - [Record retirement](#record-retirement)
+- [Agent not ready: data on the image filesystem](#agent-not-ready-data-on-the-image-filesystem)
+- [Old data directories after a move](#old-data-directories-after-a-move)
 - [Rails fetch on device-plugin NICs (`agent.rails.nicMode: resource`)](#rails-fetch-on-device-plugin-nics-agentrailsnicmode-resource)
 - [Node model cache](#node-model-cache)
 <!-- /toc -->
@@ -250,14 +252,14 @@ A checkpoint cannot save RDMA state, so a pod whose NCCL uses InfiniBand or RoCE
 ## Checkpoint disk (`agent.captureDiskKeepPercent`)
 
 A capture writes each rank's host memory, tmpfs and the GPU memory its processes use to the node's checkpoint directory
-(`internal/agent/capture_disk.go`). On the kubelet's image filesystem, filling it past the eviction threshold evicts
-every pod on the node.
+(`internal/agent/capture_disk.go`), under `agent.dataRoot` on the kubelet volume. Filling that filesystem past the
+kubelet's eviction threshold evicts every pod on the node.
 
 - **Before a capture:** each member's node estimates what the capture writes (memory, tmpfs, GPU memory, archives). It
   is refused (finding `disk`) when that would leave less than `agent.captureDiskKeepPercent` (20) free, or when the
   estimate cannot be made.
 - **When short:** the reaper retires unnamed checkpoints after 15 min instead of 3 h, and records are retired (below).
-- **Check:** `kubectl -n nvsnap-system exec <agent> -c agent -- nsenter -t 1 -m -- df -h /var/lib/containers`, and the
+- **Check:** `kubectl -n nvsnap-system exec <agent> -c agent -- df -h /var/lib/nvsnap/checkpoints`, and the
   `disk` findings of `GET /v1/capture-preflight/<namespace>/<rank 0 pod>` on any agent (changes nothing).
 - **Free space now:** delete the record; the reaper removes its checkpoints on every node, their L2 copies and catalog
   rows.
@@ -274,6 +276,86 @@ Each node sweep (10 min) retires records, logging `record retirement: retired th
 
 Never retired: a record being captured or verified, or, for `disk`, one used in the last hour or restored from on the
 node. `record retirement: the checkpoint disk is still short` means everything left is in use.
+
+## Agent not ready: data on the image filesystem
+
+Not an alert. **Means:** `nvsnap_agent_data_fs_check{result="on_image_fs"}` (or `unknown`) is 1 on an agent, and its
+pod is running but not ready. The agent found an nvsnap data directory on the container runtime's image filesystem, a
+filesystem separate from the kubelet's. It starts no capture or restore: its node's pods are not captured or restored,
+and the webhook Service does not route to it. It still recovers what an earlier run left, when records of it exist: it
+thaws pods held for a capture and deletes a pod, for its controller to replace, only when a capture record left by an earlier run in this boot says capturing on every copy and the pod's containers read not ready, or the record says dispose. A record from an earlier boot, or one with a copy it cannot read, leaves the pod: check that pod serves (the agent logs it) ([Node data paths](INSTALL.md#node-data-paths)).
+
+- **Seen without a running agent:** a blocked agent starts no capture or restore, but it logs the refusal at error at startup, serves
+  `nvsnap_agent_data_fs_check` on its `/metrics`, and records a Warning event `NvsnapDataOnImageFS` on its node
+  (`kubectl get events -n default --field-selector reason=NvsnapDataOnImageFS`, or `kubectl describe node <node>`).
+  `on_image_fs_allowed` and `unknown_allowed` mean the agent runs only because of `agent.allowDataOnImageFs`.
+- **Why:** `kubectl -n nvsnap-system logs <agent> | grep data-fs` gives the data directories, the image storage and the
+  kubelet root; `kubectl -n nvsnap-system port-forward <agent> 8081`, then `curl -s localhost:8081/health`, gives the
+  reason.
+- **Fix:** remove the per-path overrides (`agent.hostPaths.checkpoints`, `nvsnapCache`, `nvsnapStaging`,
+  `nvsnapOverlays`, `nvsnapModels`, `agent.nodeModelCache.root`) so they derive from `agent.dataRoot`, or point
+  `agent.dataRoot` at another local disk, then upgrade and clean the old directories
+  ([Moving data](INSTALL.md#moving-data)).
+- **Data on a small disk:** `nvsnap_agent_data_fs_smaller_than_image` 1 means the data sits on a smaller filesystem than
+  a separate image filesystem; check the layout ([Before choosing agent.dataRoot](INSTALL.md#before-choosing-agentdataroot-required-per-cluster)).
+- **`unknown`:** a data directory or the image storage could not be read; the log names it.
+- **Dev setup only:** `agent.allowDataOnImageFs=true` lets the agent run anyway.
+- **After the checkpoint directory changes:** every existing capture record restores cold once, because its checkpoint
+  is at the old path. Moving `agent.dataRoot` changes it, unless `agent.hostPaths.checkpoints` is set; then only a
+  change of that key does, and the other data directories move without this cost. The old directories are left behind, not migrated, and hold their full
+  size on the old filesystem until removed by hand ([Old data directories after a move](#old-data-directories-after-a-move)).
+
+## Old data directories after a move
+
+`scripts/nvsnap-data-cleanup.sh` lists each entry of the old directories with its size, and removes nothing: no
+nvsnap record shows an entry there unused. Remove an entry by hand only after these checks.
+
+1. **Confirm the node's agent runs at the new paths.** `kubectl -n nvsnap-system rollout status ds/nvsnap-agent` must
+   report the rollout complete, and the node's agent pod (`kubectl -n nvsnap-system get pod -o wide`) must mount the
+   checkpoint directory the chart now configures (`<dataRoot>/checkpoints`, or `agent.hostPaths.checkpoints` when that
+   is set and so stayed where it was):
+   `kubectl -n nvsnap-system get pod <agent pod> -o jsonpath='{.spec.volumes[?(@.name=="checkpoints")].hostPath.path}'`
+   prints that path. Then compare every data path of that pod with the old directories:
+   `kubectl -n nvsnap-system get pod <agent pod> -o jsonpath='{range .spec.volumes[*]}{.name} {.hostPath.path}{"\n"}{end}'`.
+   The directories it uses are the volumes `checkpoints`, `nvsnap-cache`, `nvsnap-staging`, `nvsnap-overlays`,
+   `nvsnap-models`, `nvsnap-model-cache` and `host-bundle` (`agent.l2.hostBundleRoot`, which does not move); the
+   others (the host's `/`, the runtime storage and socket, recovery records, earlier checkpoint directories) are not
+   nvsnap data. Keep any old directory that is one of those seven, contains one, or lies inside one (a per-path key such as `agent.hostPaths.nvsnapCache` can still name an old directory). The
+   agent also mounts each earlier checkpoint directory (the previous chart default and
+   `agent.previousCheckpointDirs`) for its recovery records: keep that directory itself and its `.pod-holds`,
+   `.capturing` and `.restored`, and remove only other entries.
+2. **Reject symlinked paths.** In a node shell
+   (`kubectl debug node/<node> -it --profile=sysadmin --image=<registry>/nvsnap-agent:<tag> -- sh`, the agent image
+   from your registry as in INSTALL; host at `/host`), run `readlink -f /host<path>`. It must print `/host<path>`
+   unchanged. If any component of the path is a symlink, keep the entry. The cleanup script does not check this for
+   you: it marks only entries that are themselves symlinks.
+3. **Hold new users of the old paths, then confirm no pod names or uses the entry.** Until step 4 finishes, nothing may
+   start with a hostPath on the old directory or on a symlink that resolves into it: scale to zero, or do not apply,
+   every such workload, including restore placeholders written for the old default (the examples under
+   `deploy/k8s/workloads` mount `/var/lib/containerd/nvsnap-checkpoints`). Checks that pass once do not cover a pod
+   that starts before the `rm`: repeat the symlink search below immediately before step 4.
+   - Pod specs, Pending pods included:
+     `kubectl get pods -A -o jsonpath='{range .items[*]}{.metadata.namespace}/{.metadata.name} {.status.phase} {.spec.volumes[*].hostPath.path}{"\n"}{end}'`.
+     Read the whole list; do not filter it by the entry's path, which hides a hostPath on a parent such as
+     `/var/lib/containerd`. Keep the entry while any pod, running or Pending, has a hostPath equal to the entry, a
+     parent of it, or a path inside it. Also search for any symlink that points into the old directory. The nvsnap
+     agent's own pods (namespace `nvsnap-system`) do not count: they mount the host's `/` and each earlier checkpoint
+     directory for their own use, and step 1 covers what they keep there.
+   - Mounts held now, by filesystem rather than by name (a bind mount of the entry, or of a parent, under another
+     name does not show the old path). Find the filesystem holding the entry and the entry's path inside it:
+     `findmnt -n -o MAJ:MIN,FSROOT,TARGET -T /host<path>`; the path inside it is FSROOT joined with the part of
+     `/host<path>` below TARGET. List every mount of that filesystem on the node:
+     `awk -v d=<MAJ:MIN> '$3 == d {print FILENAME, $4, $5}' /host/proc/[0-9]*/mountinfo | sort -u`. The second
+     column is the path inside the filesystem each mount shows. Keep the entry while any of them is that path, a
+     parent of it other than the filesystem's root `/`, or inside it. Mounts of the whole filesystem (`/`, as the
+     nvsnap agent and node monitoring agents mount the host) and the agent's mounts of the earlier checkpoint
+     directories do not by themselves show use; the pod checks above cover pods that reach the entry through them.
+     If you cannot tell, keep it.
+   - Pods on the node that started before the move: wait until they are gone.
+4. **Measure, then remove it.** Run `du -sh /host<path>`, then `rm -rf --one-file-system /host<path>`. Never remove an
+   old directory whose agent has not moved, or the runtime storage around it.
+
+Any doubt: keep it. A kept entry costs only disk space.
 
 ## Rails fetch on device-plugin NICs (`agent.rails.nicMode: resource`)
 
