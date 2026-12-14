@@ -64,6 +64,10 @@ const secretWords = `(?:token|secrets?|passw(?:or)?ds?|passphrase|pwd|credential
 // yamlProps are a YAML value's anchor (&a) and tag (!!str) before it.
 const yamlProps = `(?:[&!][^\s,]*[ \t]+)*`
 
+// A key on its own line or in a sequence can precede a block scalar
+// or a plain value. YAML allows more than one space after each "-".
+const yamlSecretKey = `(?im)^([ \t]*)((?:-[ \t]+)*["']?[\w.-]*` + secretWords + `["']?[ \t]*:[ \t]+` + yamlProps + `)`
+
 // singleQuoted is a single-quoted value: \' and YAML's ” inside it.
 const singleQuoted = `'(?:[^'\\]|\\.|'')*'?`
 
@@ -88,7 +92,10 @@ var (
 	quotedValueRE = regexp.MustCompile(`^(?:"(?:[^"\\]|\\.)*"?|` + singleQuoted + `)`)
 	// blockRE is a YAML block scalar's header under a key that names a
 	// secret: its indent, then the key.
-	blockRE = regexp.MustCompile(`(?im)^([ \t]*)((?:- )?["']?[\w.-]*` + secretWords + `["']?[ \t]*:[ \t]*` + yamlProps + `)[|>][-+0-9]*[ \t]*(?:#[^\r\n]*)?\r?$`)
+	blockRE = regexp.MustCompile(yamlSecretKey + `[|>][-+0-9]*[ \t]*(?:#[^\r\n]*)?\r?$`)
+	// Commas, spaces and semicolons are part of a plain YAML scalar.
+	// Keep quoted, block and flow values for their respective rules.
+	plainRE = regexp.MustCompile(yamlSecretKey + `[^\s"'\[{|>!&][^\r\n]*`)
 	tokenRE = regexp.MustCompile(`\b(?:hf_[A-Za-z0-9]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_\w{20,}|glpat-[\w-]{20,}|nvapi-[\w-]{20,}|sk-[\w-]{20,}|xox[abprs]-[\w-]{10,}|AKIA[0-9A-Z]{16}|eyJ[\w-]{8,}\.[\w-]{8,}\.[\w-]{8,})`)
 )
 
@@ -99,6 +106,7 @@ func String(s string) string {
 	}
 	s = pemRE.ReplaceAllString(s, Mark)
 	s = blockScalars(s)
+	s = plainRE.ReplaceAllString(s, "${1}${2}"+Mark)
 	s = qheaderRE.ReplaceAllStringFunc(s, quoted(qheaderRE))
 	s = headerRE.ReplaceAllString(s, "${1}${2}"+Mark)
 	s = bearerRE.ReplaceAllString(s, "${1} "+Mark)
