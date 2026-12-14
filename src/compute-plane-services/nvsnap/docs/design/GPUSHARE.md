@@ -1021,7 +1021,9 @@ thread can have a table of its own (`unshare(CLONE_FILES)`,
 `close_range(CLOSE_RANGE_UNSHARE)`), and CRIU dumps it too. An entry the
 process's table holds the same at that number is counted there; the
 keeper's own table (its references) is left out. `quiesce`, the pauses and
-`void`'s final scan read them the same way (`rdma_task_tables`). It runs once UCX and
+`void`'s final scan read them the same way (`rdma_task_tables`). A read
+that keeps answering EINTR is retried 64 times (`RDMA_EINTR_TRIES`), then
+taken as unreadable: the scan refuses, never waits on it for good. It runs once UCX and
 NCCL have released theirs, before any GPU memory goes, and again as the
 last step before the reply. The first one refuses only on what it finds:
 one that cannot read the file table (a full table: the scan needs a file)
