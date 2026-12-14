@@ -36,13 +36,27 @@ var gaps = []struct{ name, in string }{
 	{"yaml nested block", "db:\n  password: |+\n    " + canary + "\n\n    x\n  user: me\n"},
 	{"yaml account key", "account_key: " + canary + "\n"},
 	{"yaml cookies", "cookies: " + canary + "\n"},
+	{"flag value starting with -", "tool --password -" + canary + " --user bob"},
+	{"flag value starting with --", "tool --token --" + canary},
+}
+
+// crlf is each gap case with CRLF line ends, as Windows-made or
+// HTTP-carried YAML has them: every rule treats "\r\n" as "\n".
+func crlf() []struct{ name, in string } {
+	var out []struct{ name, in string }
+	for _, c := range gaps {
+		if strings.Contains(c.in, "\n") {
+			out = append(out, struct{ name, in string }{c.name + ", CRLF", strings.ReplaceAll(c.in, "\n", "\r\n")})
+		}
+	}
+	return out
 }
 
 // The redacted text holds no canary, and neither does what a real
 // parser makes of it (YAML, and a URL's password) nor what logrus writes,
 // in its text and JSON formats, of the text as the message and as a field.
 func TestStringGaps(t *testing.T) {
-	for _, c := range gaps {
+	for _, c := range append(gaps, crlf()...) {
 		t.Run(c.name, func(t *testing.T) {
 			out := String(c.in)
 			if strings.Contains(out, canary) {
@@ -91,10 +105,42 @@ func TestSecretNamesOneListInEverySyntax(t *testing.T) {
 		if !SecretName(k) {
 			t.Errorf("field %q is not taken for a secret", k)
 		}
-		for _, in := range []string{k + ": " + canary, k + "=" + canary, "--" + k + " " + canary, k + ": |\n  " + canary + "\n"} {
+		for _, in := range []string{k + ": " + canary, k + "=" + canary, "--" + k + " " + canary, "--" + k + " -" + canary,
+			k + ": |\n  " + canary + "\n", k + ": |\r\n  " + canary + "\r\n"} {
 			if out := String(in); strings.Contains(out, canary) {
 				t.Errorf("String(%q) = %q", in, out)
 			}
 		}
+	}
+}
+
+// Every rule treats a CRLF line end as LF: each case of the table with a
+// line break redacts the same with "\r\n", and a header, a key and a flag
+// at a CRLF line's end stop at its "\r".
+func TestStringCRLFLikeLF(t *testing.T) {
+	n := 0
+	for _, c := range redacted {
+		if !strings.Contains(c.in, "\n") {
+			continue
+		}
+		n++
+		in, want := strings.ReplaceAll(c.in, "\n", "\r\n"), strings.ReplaceAll(c.want, "\n", "\r\n")
+		if got := String(in); got != want {
+			t.Errorf("%s: String(%q) = %q, want %q", c.name, in, got, want)
+		}
+	}
+	for in, want := range map[string]string{
+		"Cookie: sid=" + canary + "\r\nnext: 1\r\n":                   "Cookie: [REDACTED]\r\nnext: 1\r\n",
+		"password: " + canary + "\r\nuser: bob\r\n":                   "password: [REDACTED]\r\nuser: bob\r\n",
+		"tool --token " + canary + "\r\nnext line\r\n":                "tool --token [REDACTED]\r\nnext line\r\n",
+		"password: |\r\n  " + canary + "\r\n\r\n  x\r\nuser: bob\r\n": "password: [REDACTED]\r\nuser: bob\r\n",
+	} {
+		n++
+		if got := String(in); got != want {
+			t.Errorf("String(%q) = %q, want %q", in, got, want)
+		}
+	}
+	if n < 5 {
+		t.Fatalf("only %d CRLF cases", n)
 	}
 }

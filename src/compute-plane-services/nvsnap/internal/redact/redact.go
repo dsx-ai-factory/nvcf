@@ -20,13 +20,25 @@
 // that names a secret (key: v, key=v, quoted, with escaped quotes in it,
 // ” in single quotes, or bare, after any YAML anchor or tag); the value
 // after a flag that names a secret (--password v); and tokens of known
-// shapes.
+// shapes. A line may end in "\n" or "\r\n".
 //
-// What it does not cover: a value on a line after its key other than a
-// YAML block scalar's, such as a YAML sequence under a secret key or an
-// indented JSON array or object under one (an HTTP header map logged as
-// indented JSON keeps a Cookie value on the line after its key; a Bearer
-// or Basic credential there is still caught by its own rule).
+// What it does not cover:
+//   - a value on a line after its key other than a YAML block scalar's,
+//     such as a YAML sequence under a secret key or an indented JSON array
+//     or object under one (an HTTP header map logged as indented JSON
+//     keeps a Cookie value on the line after its key; a Bearer or Basic
+//     credential there is still caught by its own rule);
+//   - a short flag's value (-p v): only a flag whose name ends in a
+//     secret word is taken.
+//
+// What it masks that is not a secret:
+//   - after a flag that names a secret, the next token, whatever it is:
+//     the next flag when the value is missing (--password --user), or a
+//     positional argument after a boolean flag (--no-auth /path);
+//   - after a key with an empty value (--token= x, "password:" then a
+//     line), the next token;
+//   - after "- key: |" in a YAML list item, the item's sibling keys (the
+//     block runs to the next line indented no further than the "-").
 package redact
 
 import (
@@ -64,11 +76,13 @@ var (
 	userRE    = regexp.MustCompile(`(?i)\b([a-z][a-z0-9+.-]*://)[^\s/?#]+@`)
 	queryRE   = regexp.MustCompile(`(?i)(\b[a-z][a-z0-9+.-]*://[^\s?#"'<>]*)[?#][^\s"'<>]*`)
 	keyRE     = regexp.MustCompile(`(?i)([\w.-]*` + secretWords + `["']?\s*[:=]\s*` + yamlProps + `)(\[REDACTED\]|"(?:[^"\\]|\\.)*"?|` + singleQuoted + `|[^\s,;&"'}\]]+)`)
-	// flagRE is a flag that names a secret and its value after a space.
-	flagRE = regexp.MustCompile(`(?i)((?:^|\s)--?[\w.-]*` + secretWords + `\s+)("(?:[^"\\]|\\.)*"?|` + singleQuoted + `|[^\s-]\S*)`)
+	// flagRE is a flag that names a secret and its value after a space:
+	// the next token, whatever its first character (a value may start
+	// with "-").
+	flagRE = regexp.MustCompile(`(?i)((?:^|\s)--?[\w.-]*` + secretWords + `\s+)("(?:[^"\\]|\\.)*"?|` + singleQuoted + `|\S+)`)
 	// blockRE is a YAML block scalar's header under a key that names a
 	// secret: its indent, then the key.
-	blockRE = regexp.MustCompile(`(?im)^([ \t]*)((?:- )?[\w.-]*` + secretWords + `["']?[ \t]*:[ \t]*` + yamlProps + `)[|>][-+0-9]*[ \t]*(?:#[^\n]*)?$`)
+	blockRE = regexp.MustCompile(`(?im)^([ \t]*)((?:- )?[\w.-]*` + secretWords + `["']?[ \t]*:[ \t]*` + yamlProps + `)[|>][-+0-9]*[ \t]*(?:#[^\r\n]*)?\r?$`)
 	tokenRE = regexp.MustCompile(`\b(?:hf_[A-Za-z0-9]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_\w{20,}|glpat-[\w-]{20,}|nvapi-[\w-]{20,}|sk-[\w-]{20,}|xox[abprs]-[\w-]{10,}|AKIA[0-9A-Z]{16}|eyJ[\w-]{8,}\.[\w-]{8,}\.[\w-]{8,})`)
 )
 
@@ -106,13 +120,16 @@ func blockScalars(s string) string {
 		indent := m[3] - m[2]
 		b.WriteString(s[at:m[5]])
 		b.WriteString(Mark)
+		if s[m[1]-1] == '\r' {
+			b.WriteByte('\r') // the header's CRLF line end, kept
+		}
 		at = m[1]
 		for at < len(s) && s[at] == '\n' {
 			end := strings.IndexByte(s[at+1:], '\n')
 			if end < 0 {
 				end = len(s) - at - 1
 			}
-			line := s[at+1 : at+1+end]
+			line := strings.TrimSuffix(s[at+1:at+1+end], "\r") // CRLF line ends as LF
 			if t := strings.TrimLeft(line, " \t"); t != "" && len(line)-len(t) <= indent {
 				break
 			}
