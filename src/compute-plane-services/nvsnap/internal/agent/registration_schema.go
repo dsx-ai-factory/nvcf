@@ -654,7 +654,9 @@ func checkSourceService(s, at string, from, to podIdentity) error {
 // host's end (hostEnds: the end of s, a final ".", or any byte that
 // cannot continue a DNS name) or is followed by ".svc" that is, or by
 // ".svc." and a domain. A bare <name> is relative to the pod's own
-// namespace and names none. Without case.
+// namespace and names none. ".<ns>" is the host's namespace label only
+// (namespaceLabelAt): never inside an IP address, nor a label of the
+// domain after another name's "svc". Without case.
 func sourceServiceAt(s, ns string) (int, bool) {
 	if ns == "" {
 		return 0, false
@@ -667,11 +669,30 @@ func sourceServiceAt(s, ns string) (int, bool) {
 		}
 		i += off
 		rest := l[i+len(needle):]
-		if i > 0 && isLabelByte(l[i-1]) && (hostEnds(rest) || strings.HasPrefix(rest, ".svc") && (hostEnds(rest[len(".svc"):]) || rest[len(".svc")] == '.')) {
+		if i > 0 && isLabelByte(l[i-1]) && (hostEnds(rest) || strings.HasPrefix(rest, ".svc") && (hostEnds(rest[len(".svc"):]) || rest[len(".svc")] == '.')) && namespaceLabelAt(l, i) {
 			return i, true
 		}
 		off = i + 1
 	}
+}
+
+// namespaceLabelAt reports whether the label after the "." at i of l is
+// the namespace label of its host: the host (the run of label bytes and
+// dots around it) is no IP address, and no label before it is "svc" (in
+// <name>.<other>.svc.<domain>, a label of the domain names no
+// namespace).
+func namespaceLabelAt(l string, i int) bool {
+	j, e := i, i+1
+	for j > 0 && (isLabelByte(l[j-1]) || l[j-1] == '.') {
+		j--
+	}
+	for e < len(l) && (isLabelByte(l[e]) || l[e] == '.') {
+		e++
+	}
+	if _, err := netip.ParseAddr(strings.TrimSuffix(l[j:e], ".")); err == nil {
+		return false
+	}
+	return !slices.Contains(strings.Split(l[j:i], "."), "svc")
 }
 
 // hostEnds reports whether rest, what follows a DNS label, ends the host:

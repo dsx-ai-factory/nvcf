@@ -493,7 +493,9 @@ is a group record: a ConfigMap naming every member's checkpoint
      search path: `<name>.<namespace>`, `<name>.<namespace>.svc` and
      `<name>.<namespace>.svc.<domain>`, `<name>` one or more labels (a
      headless service's pod, `<host>.<subdomain>.<namespace>`, too),
-     as a whole host (`sourceServiceAt`).
+     as a whole host (`sourceServiceAt`), and only at the host's
+     namespace label: never inside an IP address, nor in the domain
+     after another namespace's `svc` (`namespaceLabelAt`).
    - `placement`, a runtime_config's `topology_domains` and its
      `dynamo.topology/<domain>=<value>` taints: Dynamo builds them from
      the pod's own labels, which the operator's topology label
