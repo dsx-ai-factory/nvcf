@@ -18,7 +18,14 @@ package agent
 //     claims. From then on the pod may hold the attempt's engine: it is
 //     never a restore target (criuRestoreTarget), and once the attempt is
 //     not live it is deleted by its UID (endGroup, considerRestoringClaim).
-//   - the restored mark replaces the claim on success (markRestoredConfirmed).
+//   - a group restore's ranks keep their restoring claim through their
+//     restored marks (markRankRestored) until the group commit lands
+//     (commitGroupRestore); only then is it released. The claim is the
+//     sweep's handle on a rank the attempt restored into: one an undo
+//     could not end (its reads failing) is deleted once the attempt is
+//     not live, marked or not, unless its attempt committed
+//     (attemptCommitted), when only its claim is released. A rank's mark
+//     alone is never a restore that stands: the group's commit is.
 //
 // Liveness is a lease, not an inference: the running attempt renews
 // lease.<hash of its token> on its group record every claimLeaseRenew
@@ -365,6 +372,75 @@ func (c *criuAutoRestorer) claimLive(ctx context.Context, p *corev1.Pod, token s
 	return c.leaseLive(rec, leaseKey(token), d[leaseKey(token)]), nil
 }
 
+// committedPrefix starts a record entry naming a group restore that
+// committed: committed.<hash of its attempt token> = when (RFC 3339),
+// written by its commit (commitGroupRestore), in the same
+// compare-and-swap. It is what tells a marked rank whose attempt
+// committed, whose claim the attempt could not release, from one of an
+// attempt that did not (considerRestoringClaim). Kept committedKeep:
+// longer than the sweep takes to see every rank (claimSweepEvery, on the
+// pods' events and resyncs).
+const committedPrefix = "committed."
+
+var committedKeep = time.Hour
+
+// committedKey is the commit entry of attempt token (committedPrefix).
+func committedKey(token string) string {
+	sum := sha256.Sum256([]byte(token))
+	return committedPrefix + hex.EncodeToString(sum[:8])
+}
+
+// pruneCommitted drops the commit entries of d older than committedKeep,
+// or unreadable.
+func pruneCommitted(d map[string]string, now time.Time) {
+	for k, v := range d {
+		if strings.HasPrefix(k, committedPrefix) {
+			if at, err := time.Parse(time.RFC3339, v); err != nil || now.Sub(at) > committedKeep {
+				delete(d, k)
+			}
+		}
+	}
+}
+
+// holdsRecentCommit reports whether d holds a commit entry younger than
+// committedKeep.
+func holdsRecentCommit(d map[string]string, now time.Time) bool {
+	for k, v := range d {
+		if strings.HasPrefix(k, committedPrefix) {
+			if at, err := time.Parse(time.RFC3339, v); err == nil && now.Sub(at) <= committedKeep {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// attemptCommitted reports whether token's group restore committed: its
+// commit entry (committedKey) is on the group record of p's key or on the
+// key's attempt record, its two homes (attemptHome). No key, no record,
+// or no entry: not committed. An error when a record cannot be read: the
+// caller decides nothing.
+func (c *criuAutoRestorer) attemptCommitted(ctx context.Context, p *corev1.Pod, token string) (bool, error) {
+	key := p.Annotations[webhook.CRIUGroupAnnotation]
+	if key == "" {
+		return false, nil
+	}
+	cms := c.a.kubeClient.CoreV1().ConfigMaps(c.a.criuFailedNamespace())
+	for _, name := range []string{criuGroupConfigMapName(key), attemptRecordName(key)} {
+		cm, err := cms.Get(ctx, name, metav1.GetOptions{})
+		if apierrors.IsNotFound(err) {
+			continue
+		}
+		if err != nil {
+			return false, err
+		}
+		if _, ok := cm.Data[committedKey(token)]; ok {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 // attemptRecordName is the ConfigMap of key's attempt record: the attempt
 // entry and lease of a restore whose instance has no group record of key
 // (beginAttemptToken), so that every attempt has a lease. It is not a
@@ -486,7 +562,10 @@ func (c *criuAutoRestorer) retireAttemptRecord(ctx context.Context, key string, 
 
 // retireAttemptRecords deletes the attempt records none of whose leases is
 // live as this agent sees it: their attempts ended (each record read on
-// two sweeps a TTL apart at least, as a lease is first seen live).
+// two sweeps a TTL apart at least, as a lease is first seen live). A
+// record holding a commit entry younger than committedKeep is kept: the
+// sweep reads it to release the claims of that commit's ranks
+// (attemptCommitted).
 func (c *criuAutoRestorer) retireAttemptRecords(ctx context.Context) {
 	cms := c.a.kubeClient.CoreV1().ConfigMaps(c.a.criuFailedNamespace())
 	l, err := cms.List(ctx, metav1.ListOptions{LabelSelector: attemptRecordLabel + "=true"})
@@ -502,7 +581,7 @@ func (c *criuAutoRestorer) retireAttemptRecords(ctx context.Context) {
 				live = true
 			}
 		}
-		if live {
+		if live || holdsRecentCommit(cm.Data, time.Now()) {
 			continue
 		}
 		rv := cm.ResourceVersion
@@ -660,7 +739,10 @@ func (a *Agent) deletePodAt(ctx context.Context, p *corev1.Pod) (bool, error) {
 
 // considerRestoringClaim ends pod's claim when its attempt is not live: a
 // restoring pod may hold that attempt's engine and is deleted by its UID
-// and resourceVersion, then its routes go; a pod only claimed is released.
+// and resourceVersion, then its routes go, unless it is marked restored
+// and its attempt committed (attemptCommitted), when only its claim,
+// which the attempt could not release, is; a pod only claimed is
+// released.
 // It acts on the pod as read now, never on the event's object, and never
 // deletes a pod started cold (its claim is released). It runs on the
 // pod's events, the informer's start and resync included, at most once
@@ -704,7 +786,24 @@ func (c *criuAutoRestorer) considerRestoringClaim(ctx context.Context, pod *core
 		}
 		return
 	}
-	log.Warn("CRIU group restore: a pod restored into by an attempt that is no longer live; deleting it, its replacement restores again")
+	if cur.Annotations[webhook.CRIURestoredAnnotation] != "" {
+		// Marked: restored only if its attempt's group commit landed, and
+		// then only its claim, which the attempt could not release, is
+		// left to end.
+		committed, err := c.attemptCommitted(ctx, cur, token)
+		if err != nil {
+			log.WithError(err).Info("CRIU group restore: cannot tell whether a marked pod's attempt committed; asking again on a later event")
+			return
+		}
+		if committed {
+			log.Info("CRIU group restore: releasing the claim of a pod its committed attempt restored")
+			if err := c.releaseClaim(ctx, cur, func(_, t string) bool { return t == token }); err != nil {
+				log.WithError(err).Info("CRIU group restore: cannot release the claim yet; asking again on a later event")
+			}
+			return
+		}
+	}
+	log.Warn("CRIU group restore: a pod restored into by an attempt that is no longer live and did not commit; deleting it, its replacement restores again")
 	deleted, err := c.a.deletePodAt(ctx, cur)
 	if err != nil {
 		log.WithError(err).Error("CRIU group restore: could not delete a restoring pod of an attempt that is no longer live; asking again on a later event")

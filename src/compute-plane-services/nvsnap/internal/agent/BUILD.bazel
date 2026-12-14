@@ -282,6 +282,7 @@ go_test(
         "gpushare_store_reaper_test.go",
         "gpushare_test.go",
         "gpushare_tool_error_test.go",
+        "group_commit_strand_test.go",
         "group_freeze_test.go",
         "group_restore_fetch_failure_test.go",
         "group_setup_test.go",

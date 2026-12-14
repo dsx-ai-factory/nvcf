@@ -786,12 +786,32 @@ var errRankNotMarked = errors.New("the pod restored into was replaced or is gone
 // gone as errRankNotMarked: nil only when the pod of UID uid carries the
 // mark. A group restore is restored only when every rank is.
 func (a *Agent) markRestoredConfirmed(ctx context.Context, ns, pod string, uid types.UID, at time.Time, log *logrus.Entry) error {
+	return a.markRestoredWith(ctx, ns, pod, uid, at, false, log)
+}
+
+// markRankRestored is markRestoredConfirmed for a rank of a group restore:
+// the mark keeps the rank's restoring claim, which only the group's
+// commit releases (restoreGroup). A mark is a step of the publication,
+// not its commit: until the commit lands, the claim is what lets the
+// sweep end the rank when the undo cannot (considerRestoringClaim).
+func (a *Agent) markRankRestored(ctx context.Context, ns, pod string, uid types.UID, at time.Time, log *logrus.Entry) error {
+	return a.markRestoredWith(ctx, ns, pod, uid, at, true, log)
+}
+
+// markRestoredWith is markRestoredConfirmed; keepClaim keeps the pod's
+// restore claim, which the mark otherwise replaces.
+func (a *Agent) markRestoredWith(ctx context.Context, ns, pod string, uid types.UID, at time.Time, keepClaim bool, log *logrus.Entry) error {
 	stamp := at.UTC().Format(time.RFC3339)
 	var err error
 	found := false
 	rerr := retryUntil(ctx, markRestoredRetry.first, markRestoredRetry.most, markRestoredRetry.total, func() (bool, error) {
-		// The mark replaces the restore claim (restore_claim.go).
-		patch := map[string]any{"metadata": map[string]any{"annotations": map[string]any{webhook.CRIURestoredAnnotation: stamp, restoreClaimAnnotation: nil}}}
+		// The mark replaces the restore claim (restore_claim.go), but a
+		// group rank's, which only its group's commit releases.
+		ann := map[string]any{webhook.CRIURestoredAnnotation: stamp}
+		if !keepClaim {
+			ann[restoreClaimAnnotation] = nil
+		}
+		patch := map[string]any{"metadata": map[string]any{"annotations": ann}}
 		found, err = a.patchPodUIDFound(ctx, ns, pod, uid, types.MergePatchType, patch, "")
 		if err != nil && retriableAPIError(err) && !errors.Is(err, errPlaceholderReplaced) && !apierrors.IsConflict(err) {
 			log.WithError(err).Info("CRIU restore: cannot mark the pod restored yet; trying again")

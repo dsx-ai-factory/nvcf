@@ -19,10 +19,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -89,6 +91,11 @@ type writeFaults struct {
 	// failAlso, when set, fails every write it matches after the fault
 	// hit: an undo that fails too.
 	failAlso func(writeKey) bool
+	// marks are the counted writes (by number, from 1) that mark a pod
+	// restored.
+	marks map[int]bool
+	// off: the API answers again; nothing is faulted or counted.
+	off bool
 }
 
 // apiPreconditions makes the fake API server refuse, as the real one
@@ -130,7 +137,7 @@ func apiPreconditions(kc *k8sfake.Clientset) {
 }
 
 func newWriteFaults(kc *k8sfake.Clientset, dyn *dynamicfake.FakeDynamicClient, at int, kind faultKind) *writeFaults {
-	w := &writeFaults{at: at, kind: kind, kc: kc, dyn: dyn, gone: map[string]bool{}}
+	w := &writeFaults{at: at, kind: kind, kc: kc, dyn: dyn, gone: map[string]bool{}, marks: map[int]bool{}}
 	apiPreconditions(kc)
 	kc.PrependReactor("*", "*", w.react)
 	dyn.PrependReactor("*", "*", w.react)
@@ -179,7 +186,7 @@ func (w *writeFaults) react(a k8stesting.Action) (bool, runtime.Object, error) {
 		return false, nil, nil
 	}
 	w.mu.Lock()
-	if !w.armed {
+	if !w.armed || w.off {
 		w.mu.Unlock()
 		return false, nil, nil
 	}
@@ -194,6 +201,9 @@ func (w *writeFaults) react(a k8stesting.Action) (bool, runtime.Object, error) {
 	}
 	w.seen = append(w.seen, k)
 	n := len(w.seen)
+	if pa, ok := a.(k8stesting.PatchAction); ok && k.resource == "pods" && strings.Contains(string(pa.GetPatch()), webhook.CRIURestoredAnnotation) {
+		w.marks[n] = true
+	}
 	w.mu.Unlock()
 	if n != w.at {
 		return false, nil, nil
@@ -342,9 +352,26 @@ type groupSweepRun struct {
 	// before and after are the group record (the attempt's home) at the
 	// fence and at the end.
 	before, after map[string]string
+	// marks are the writes (by number) that marked a rank restored.
+	marks map[int]bool
+	dyn   *dynamicfake.FakeDynamicClient
+	// apiBack makes the API answer again: no write or read is faulted.
+	apiBack func()
+}
+
+// groupFaults adds to a group sweep run's fault: failReads, when set,
+// fails every read it matches once the fault hit (the rollback's reads),
+// until apiBack.
+type groupFaults struct {
+	failReads func(k8stesting.Action) bool
 }
 
 func runGroupSweep(t *testing.T, at int, kind faultKind) groupSweepRun {
+	t.Helper()
+	return runGroupSweepWith(t, at, kind, groupFaults{})
+}
+
+func runGroupSweepWith(t *testing.T, at int, kind faultKind, gf groupFaults) groupSweepRun {
 	t.Helper()
 	shortPublishRetries(t)
 	f := newPublishFixture(t, nil, nil)
@@ -381,7 +408,20 @@ func runGroupSweep(t *testing.T, at int, kind faultKind) groupSweepRun {
 		return commitLanded
 	}
 	w := newWriteFaults(f.kc, dyn, at, kind)
-	run := groupSweepRun{f: f, ranks: ranks}
+	run := groupSweepRun{f: f, ranks: ranks, dyn: dyn}
+	var readsBack atomic.Bool
+	if gf.failReads != nil {
+		f.kc.PrependReactor("*", "*", failingReads(gf.failReads, func() bool {
+			hit, _, _ := w.result()
+			return hit != nil && !readsBack.Load()
+		}))
+	}
+	run.apiBack = func() {
+		readsBack.Store(true)
+		w.mu.Lock()
+		w.off = true
+		w.mu.Unlock()
+	}
 	w.before = restoredNow
 	w.takeover = func() {
 		// A newer attempt of the instance: a new leader pod and its entry,
@@ -412,6 +452,9 @@ func runGroupSweep(t *testing.T, at int, kind faultKind) groupSweepRun {
 	run.after = recordData(f.kc, criuGroupConfigMapName("k1"))
 	run.writes, run.logs = w.writes(), logs.String()
 	run.hit, run.atFault, run.gone = w.result()
+	w.mu.Lock()
+	run.marks = maps.Clone(w.marks)
+	w.mu.Unlock()
 	run.committed = run.atFault || restoredNow()
 	run.routes = routesOwnedBy(t, dyn, "fn", ranks["kimi-0"], ranks["kimi-1"])
 	return run

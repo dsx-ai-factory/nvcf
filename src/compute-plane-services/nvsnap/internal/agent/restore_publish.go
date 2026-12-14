@@ -148,7 +148,7 @@ func (p *restorePublish) routes(regs []pendingRegistration) error {
 // mark marks pod restored (markRestoredConfirmed), bound to its UID.
 func (p *restorePublish) mark(pod *corev1.Pod, at time.Time) error {
 	return p.step(func() error {
-		return p.a.markRestoredConfirmed(p.ctx, pod.Namespace, pod.Name, pod.UID, at, p.log)
+		return p.a.markRankRestored(p.ctx, pod.Namespace, pod.Name, pod.UID, at, p.log)
 	}, nil)
 }
 
@@ -156,7 +156,14 @@ func (p *restorePublish) mark(pod *corev1.Pod, at time.Time) error {
 // return commits the restore; then end.restored and each of after
 // (bookkeeping, whose failures change nothing) run, in order.
 func (p *restorePublish) commit(write func() error, after ...func()) error {
-	if err := p.step(write, nil); err != nil {
+	return p.commitWith(write, nil, after...)
+}
+
+// commitWith is commit whose write, should it fail after landing in part
+// or whole (a write whose reply was lost, judged not landed), is taken
+// back by undo, run with the other undos.
+func (p *restorePublish) commitWith(write func() error, undo func(), after ...func()) error {
+	if err := p.step(write, undo); err != nil {
 		return err
 	}
 	p.committed = true

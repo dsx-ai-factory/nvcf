@@ -2894,8 +2894,17 @@ func (c *criuAutoRestorer) restoreGroup(ctx context.Context, leader *corev1.Pod,
 		}
 		took = time.Since(t0)
 		pods, now := strings.Join(uids, ","), time.Now()
-		_ = pub.commit(func() error {
+		_ = pub.commitWith(func() error {
 			return c.commitGroupRestore(wctx, key, leader, token)
+		}, func() {
+			// Not committed: a commit entry its write may have left goes,
+			// so the sweep never takes the attempt's ranks as committed.
+			c.dropCommitEntry(wctx, key, token, log)
+		}, func() {
+			// Committed: the ranks' restoring claims, kept through their
+			// marks, are released. One that cannot be is released by the
+			// sweep, which finds the commit (considerRestoringClaim).
+			c.releaseClaims(wctx, ranks, token, log)
 		}, func() {
 			// Bookkeeping: nothing here can undo the restore.
 			c.recordGroupRestore(wctx, key, leader, token, id, pods, ranks[0].UID, took, now, log)
@@ -2929,8 +2938,12 @@ func (c *criuAutoRestorer) commitGroupRestore(ctx context.Context, key string, l
 		if superseded = !c.attemptOwns(d, home, leader, token); superseded {
 			return false
 		}
-		// Written even when nothing else changed: the write itself, at
-		// the version read, is the fence.
+		// The commit entry, in the fence's write: the one fact that the
+		// group restored, which the sweep reads for a rank whose claim
+		// the attempt could not release (attemptCommitted).
+		now := time.Now()
+		pruneCommitted(d, now)
+		d[committedKey(token)] = now.UTC().Format(time.RFC3339)
 		return true
 	})
 	if err != nil {
@@ -2943,6 +2956,21 @@ func (c *criuAutoRestorer) commitGroupRestore(ctx context.Context, key string, l
 		return errAttemptSuperseded
 	}
 	return nil
+}
+
+// dropCommitEntry removes attempt token's commit entry (committedKey)
+// from its home record, if there: the undo of a commit whose write was
+// judged not landed. One that cannot be removed is logged; it goes after
+// committedKeep.
+func (c *criuAutoRestorer) dropCommitEntry(ctx context.Context, key, token string, log *logrus.Entry) {
+	err := c.updateRecord(ctx, c.attemptHome(key, token), func(d map[string]string) bool {
+		_, had := d[committedKey(token)]
+		delete(d, committedKey(token))
+		return had
+	})
+	if err != nil && !apierrors.IsNotFound(err) {
+		log.WithError(err).Error("CRIU group restore: cannot remove the commit entry of a restore that did not commit; the sweep may take its marked ranks as committed until it expires")
+	}
 }
 
 // writeLanded reports whether record name holds write token (updateRecord):
@@ -3748,10 +3776,12 @@ func (c *criuAutoRestorer) endClaims(ctx context.Context, pods []corev1.Pod, lea
 				routed = append(routed, p)
 			}
 			if p.DeletionTimestamp == nil {
-				if phase != claimRestoring {
-					// Marked: no claim. A restoring claim no attempt runs
-					// under keeps an exit if the delete below fails (the
-					// sweep deletes it).
+				if phase != claimRestoring || p.Annotations[webhook.CRIURestoredAnnotation] != "" {
+					// Marked: a committed restore's rank has no claim, and
+					// this attempt's marked rank keeps its own until the
+					// commit (markRankRestored). A restoring claim no
+					// attempt runs under keeps an exit if the delete below
+					// fails (the sweep deletes it).
 					if np := c.endedClaim(ctx, p, leader, log); np != nil {
 						p = np
 					}
@@ -3776,6 +3806,9 @@ func (c *criuAutoRestorer) endClaims(ctx context.Context, pods []corev1.Pod, lea
 // or the write failed: logged).
 func (c *criuAutoRestorer) endedClaim(ctx context.Context, p *corev1.Pod, leader types.UID, log *logrus.Entry) *corev1.Pod {
 	v := claimRestoring + " " + endedToken(p.Namespace, leader)
+	// The claim it replaces: none, or this attempt's own, kept through
+	// the rank's mark.
+	_, was := podClaim(p)
 	cur := p
 	var out *corev1.Pod
 	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
@@ -3790,7 +3823,7 @@ func (c *criuAutoRestorer) endedClaim(ctx context.Context, p *corev1.Pod, leader
 			if np.UID != p.UID || np.DeletionTimestamp != nil {
 				return nil
 			}
-			if phase, _ := podClaim(np); phase != "" {
+			if phase, t := podClaim(np); phase != "" && t != was {
 				return nil // claimed since: that claim has its own exit
 			}
 			cur = np
