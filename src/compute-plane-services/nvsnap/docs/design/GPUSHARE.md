@@ -1056,7 +1056,7 @@ rollback.
   keeper's table, with a copy the keeper makes there; its sockets and
   `/proc` reads are numbers there too, and it writes no log (fd 2 there is
   not the app's stderr). It is waited for 2 min at most; `quiesce` and
-  `void` answer busy while one still holds its copy. Releasing the import drops the
+  `void` wait for it as for a sender (below), then answer busy. Releasing the import drops the
   keeper's reference. With no keeper (broken, a refused handoff, a fork
   child), nothing is kept: the import has no known exporter and `quiesce`
   refuses it (`err import of handle ... has no known exporter (the keeper
@@ -1118,8 +1118,12 @@ rollback.
   handoff refused (...)` from then on, and the process restarts (its pod
   is replaced) to be capturable again. While any sender is still closing,
   its table holds copies of the app's files (exports included) that a
-  checkpoint would miss: `quiesce` and `void` answer `err keeper busy
-  (...)` until it is done, a transient refusal (retry). A fork child
+  checkpoint would miss. `quiesce` and `void` wait up to 2 s for it
+  (closing a copy of a 20000-fd table took at most 40 ms in
+  `test_import_keeper.py`, `qbusy`; a flush that blocks, on FUSE or NFS,
+  can take longer). After that they answer `err busy (keeper: ...)`, the
+  form the tool retries until its deadline: after `quiesce` as after any
+  busy quiesce, and after the `void 0` probe the same way. A fork child
   inherits none of this: it has none of the parent's references. Until a sender has closed
   its copy, a file the app closed meanwhile stays open there (a pipe's
   reader sees no end of file until then). The keeper checks each queued connection's peer (`SO_PEERCRED`)

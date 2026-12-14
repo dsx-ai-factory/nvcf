@@ -1287,11 +1287,6 @@ int main(int argc, char **argv)
             CUmemGenericAllocationHandle h = 0;
             if (imp_one(&h)) { bad = i + 1; break; }
             w_release(h);
-            /* A socket handoff's sender closes its copy of the fd table after
-             * its answer; until it is done "quiesce" answers busy, by
-             * design. Wait for it, 3 s at most: one that never ends still
-             * fails. */
-            for (int k = 0; k < 3000 && __atomic_load_n(&ksenders, __ATOMIC_SEQ_CST); k++) usleep(1000);
             if (ctl("hold", rep, sizeof(rep)) || ctl("quiesce", rep, sizeof(rep)) || strncmp(rep, "ok", 2))
                 bad = i + 1, snprintf(why, sizeof(why), "%s", rep);
             ctl("resume", rep, sizeof(rep));
@@ -1823,6 +1818,55 @@ int main(int argc, char **argv)
         ioctl(ev_libcuda_fd, NV_IOC(NV_ESC_RM_ALLOC, struct rm_alloc), &a);
         printf("cycles=100 release_failed=%d slots_pinned=%d last_import_status=%u last_event=%d\n", bad, pinned, a.status,
                (int)(long long)fp.pOsEvent);
+        return 0;
+    }
+    if (!strcmp(c, "qbusy")) {
+        /* argv[2] env, argv[3] imp|exp, argv[4] n, argv[5] hold-sender
+         * 0/1, argv[6] app fds: a handoff, then at once hold + quiesce, as
+         * the tool may. The tool retries only a reply starting "err busy"
+         * (ctl_rep_ms); any other err fails the suspend (review of
+         * 118d552af, G2). */
+        const char *env = argc > 2 ? argv[2] : "none";
+        int exp = argc > 3 && !strcmp(argv[3], "exp"), n = argc > 4 ? atoi(argv[4]) : 100,
+            hold = argc > 5 && atoi(argv[5]), fill = argc > 6 ? atoi(argv[6]) : 0;
+        if (deny_env(env)) return 3;
+        if (fill) {
+            struct rlimit rl = { (rlim_t)fill + 1024, (rlim_t)fill + 1024 };
+            if (setrlimit(RLIMIT_NOFILE, &rl)) return 5;
+            int z = open("/dev/null", O_RDONLY);
+            for (int i = 0; i < fill; i++) if (dup(z) < 0) return 6;
+        }
+        start_ctl();
+        settled_count();
+        CUmemAllocationProp pr = { .type = CU_MEM_ALLOCATION_TYPE_PINNED,
+                                   .requestedHandleTypes = CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR,
+                                   .location = { .type = CU_MEM_LOCATION_TYPE_DEVICE, .id = 0 } };
+        int ok = 0, retryable = 0, fails = 0;
+        double worst = 0;
+        char first_fail[200] = "";
+        for (int i = 0; i < n; i++) {
+            if (hold) __atomic_store_n(&ksend_hold, 1, __ATOMIC_SEQ_CST);
+            CUmemGenericAllocationHandle h = 0;
+            if (exp) {
+                int fd = -1;
+                if (w_mem_create(&h, 2 << 20, &pr, 0) || w_export(&fd, h, CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR, 0)) return 3;
+                close(fd);
+            } else if (imp_one(&h)) return 3;
+            w_release(h);
+            ctl("hold", rep, sizeof(rep));
+            double t0 = now_s();
+            ctl("quiesce", rep, sizeof(rep));
+            double dt = now_s() - t0;
+            if (dt > worst) worst = dt;
+            if (!strncmp(rep, "ok", 2)) ok++;
+            else if (!strncmp(rep, "err busy", 8)) retryable++;
+            else if (!fails++) snprintf(first_fail, sizeof(first_fail), "%s", rep);
+            __atomic_store_n(&ksend_hold, 0, __ATOMIC_SEQ_CST);
+            ctl("resume", rep, sizeof(rep));
+        }
+        sp(first_fail);
+        printf("env=%s what=%s n=%d app_fds=%d ok=%d tool_retries=%d tool_fails=%d worst_quiesce_secs=%.3f first_fail=%.120s\n",
+               env, exp ? "exp" : "imp", n, fill, ok, retryable, fails, worst, first_fail[0] ? first_fail : "none");
         return 0;
     }
     if (!strcmp(c, "atforkorder")) {
@@ -2474,6 +2518,26 @@ class ImportKeeper(unittest.TestCase):
         out = self.probe("evcancel")
         self.assertEqual((out["release_failed"], out["slots_pinned"], out["last_import_status"]), ("0", "0", "0"), out)
         self.assertNotEqual(out["last_event"], "-1", out)
+
+    # "quiesce" right after a socket handoff (review of 118d552af, G2).
+
+    def test_quiesce_right_after_a_handoff_with_many_app_fds_never_fails_the_capture(self):
+        """Where pidfd_getfd is denied, a handoff's sender closes its copy
+        of the app's table after its answer. A quiesce right after waits
+        for it (a bounded time) and answers ok: at 5000 and 20000 app fds,
+        imports and exports, 0 replies the tool would not retry."""
+        for env in ("nogetfd", "rtd"):
+            for what in ("imp", "exp"):
+                for fds in ("5000", "20000"):
+                    out = self.probe("qbusy", env, what, "100", "0", fds)
+                    self.assertEqual((out["tool_fails"], out["tool_retries"], out["ok"]), ("0", "0", "100"),
+                                     "%s %s %s: %s" % (env, what, fds, out))
+
+    def test_quiesce_with_a_sender_that_does_not_finish_answers_busy_the_tool_retries(self):
+        """A sender held before its close: quiesce waits its bound, then
+        answers "err busy (keeper: ...)", the form the tool retries."""
+        out = self.probe("qbusy", "nogetfd", "imp", "2", "1")
+        self.assertEqual((out["tool_fails"], out["tool_retries"]), ("0", "2"), out)
 
     # The fork contract (docs/design/GPUSHARE.md).
 

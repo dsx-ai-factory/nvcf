@@ -3057,14 +3057,31 @@ static int ucopy_whose(struct ucopy *u, unsigned long long *key, int *mc, int *b
     return peer;
 }
 
+/* How long "quiesce" and "void" wait for handoff senders and import
+ * lookups still holding a copy of the app's fds (keeper_health): a
+ * sender's wait is its close of a copy of the app's fd table, which grows
+ * with the app's fd count (KEEPER_SETTLE_MS covers 20000 fds many times
+ * over: tests/gpushare/host/test_import_keeper.py, qbusy), or a flush
+ * that blocks (FUSE, NFS). After it, the answer is "err busy (keeper:
+ * ...)", which the tool retries until its deadline. */
+#define KEEPER_SETTLE_MS 2000
+static void keeper_settle(void)
+{
+    for (int i = 0; i < KEEPER_SETTLE_MS && (__atomic_load_n(&ksenders, __ATOMIC_SEQ_CST) ||
+                                             __atomic_load_n(&kwhosers, __ATOMIC_SEQ_CST)); i++)
+        usleep(1000);
+}
+
 /* Before anything is released (control thread): 0 if the keeper's state
  * lets the app's copies of its exports be told: KS_NONE, or KS_UP with
  * the keeper the thread it was (tid and start time) and a "ping" answered
  * within 500 ms. Else -1 with why (an UP keeper that fails is KS_BROKEN
- * after). */
+ * after), or -2 with why: busy, senders or lookups still hold copies
+ * (transient: the caller answers "err busy", which the tool retries). */
 static int keeper_health(char *why, size_t n)
 {
     shim_image();
+    keeper_settle();
     if (__atomic_load_n(&khand_refused, __ATOMIC_SEQ_CST)) {
         slock(&khand_mu);
         snprintf(why, n, "handoff refused (%.70s)", khand_why);
@@ -3073,18 +3090,18 @@ static int keeper_health(char *why, size_t n)
     }
     /* A sender still closing its copy of the app's table holds the app's
      * files there, exports included, in a table of its own that a
-     * checkpoint would miss: refused until it is done (none is waited
-     * for). */
+     * checkpoint would miss: busy until it is done (waited for
+     * KEEPER_SETTLE_MS above). */
     int ns = __atomic_load_n(&ksenders, __ATOMIC_SEQ_CST);
     if (ns > 0) {
-        snprintf(why, n, "busy (%d handoff senders still closing their copies of the fd table)", ns);
-        return -1;
+        snprintf(why, n, "%d handoff senders still closing their copies of the fd table", ns);
+        return -2;
     }
     /* The same for a lookup thread's copy of an import's fd (kwhose_main). */
     int nw = __atomic_load_n(&kwhosers, __ATOMIC_SEQ_CST);
     if (nw > 0) {
-        snprintf(why, n, "busy (%d import lookups still hold a copy of an import's fd)", nw);
-        return -1;
+        snprintf(why, n, "%d import lookups still hold a copy of an import's fd", nw);
+        return -2;
     }
     int k = kget();
     if (k == KS_BROKEN) { snprintf(why, n, "broken (see the log)"); return -1; }
@@ -3226,8 +3243,10 @@ static void do_void(char *reply, size_t n, const char *arg)
     /* Unarmed ("void 0", before the vote and the release): the probe that
      * the keeper is fit to be relied on; armed, its state may not have
      * changed since (a handoff that failed meanwhile). */
-    if (keeper_health(why, sizeof(why))) {
-        snprintf(reply, n, "err keeper %s: the app's copies of its exports cannot be told", why);
+    int kh = keeper_health(why, sizeof(why));
+    if (kh) {
+        snprintf(reply, n, kh == -2 ? "err busy (keeper: %s)" : "err keeper %s: the app's copies of its exports cannot be told",
+                 why);
         return;
     }
     if (!__atomic_load_n(&void_armed, __ATOMIC_SEQ_CST)) {
@@ -4149,8 +4168,10 @@ static void do_quiesce(char *reply, size_t n)
     char gin[GPUSHARE_REPLY_MAX], who[1024], kw[96];
     /* A keeper that cannot tell the app's copies of its exports: "void"
      * could not run after the release, so nothing is released. */
-    if (keeper_health(kw, sizeof(kw))) {
-        snprintf(reply, n, "err keeper %s: the app's copies of its exports cannot be told", kw);
+    int kh = keeper_health(kw, sizeof(kw));
+    if (kh) {
+        snprintf(reply, n, kh == -2 ? "err busy (keeper: %s)" : "err keeper %s: the app's copies of its exports cannot be told",
+                 kw);
         return;
     }
     int gin_refused = nccl_refuse(gin, sizeof(gin));

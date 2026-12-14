@@ -2178,7 +2178,7 @@ class FdIdentity(unittest.TestCase):
         self.assertLess(float(out["worst"]), 0.5, "an export waited on a sender's close: %s" % out)
         self.assertEqual(out["kept"], "111100", "four kept, then refused: %s" % out)
         self.assertEqual((out["blocked"], out["kstate"]), ("4", "up"), out)
-        self.assertTrue(out["quiesce"].startswith("err_keeper_busy_(4_handoff_senders"), out)
+        self.assertTrue(out["quiesce"].startswith("err_busy_(keeper:_4_handoff_senders"), out)
         self.assertEqual((out["after"], out["kstate2"]), ("1", "up"), "handoffs did not recover: %s" % out)
         self.assertLess(float(out["after_secs"]), 0.5, out)
 
@@ -2198,10 +2198,12 @@ class FdIdentity(unittest.TestCase):
     def test_senders_still_closing_hold_off_the_checkpoint_until_done(self):
         # Review of #4189 (pass 21): a sender still closing its copy of the
         # app's table holds the app's files in a table a checkpoint would
-        # miss: quiesce is refused (busy) while it is, and answers after.
+        # miss: quiesce waits for it (2 s at most), then answers busy in
+        # the form the tool retries ("err busy (keeper: ...)"; review of
+        # 118d552af, G2), and answers ok after.
         out = self.probe("slowq")
         self.assertEqual((out["exports"], out["blocked"], out["kstate"]), ("1", "2", "up"), out)
-        self.assertTrue(out["quiesce1"].startswith("err_keeper_busy_(2_handoff_senders"), out)
+        self.assertTrue(out["quiesce1"].startswith("err_busy_(keeper:_2_handoff_senders"), out)
         self.assertTrue(out["quiesce2"].startswith("ok"), out)
 
     def test_a_sender_that_cannot_close_its_table_keeps_its_slot_and_refuses_capture(self):

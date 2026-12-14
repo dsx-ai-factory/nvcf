@@ -2034,7 +2034,8 @@ static int void_pid(int pid, const struct frozen *f)
  * checks it: none needed, none possible here, or up and answering), or
  * the app's copies of its exported fds could not be made safe after the
  * release. Unarmed (nothing released since the last "void"), the shim
- * answers "ok not released" and changes nothing. -1 on any other answer
+ * answers "ok not released" and changes nothing. -2 on a busy answer (the
+ * caller tries again, as after a busy quiesce); -1 on any other answer
  * (printed: refused, so the caller falls back to the cache directory). */
 static int void_probe(const int *pids, int n)
 {
@@ -2042,6 +2043,7 @@ static int void_probe(const int *pids, int n)
         char rep[GPUSHARE_REPLY_MAX] = "";
         int c = ctl_rep(pids[i], "void 0", rep, sizeof(rep), 1);
         if (c > 0 || (c == 0 && !strcmp(rep, "ok not released"))) continue;  /* no library, or fit */
+        if (c == -2) return -2;  /* busy ("err busy (keeper: ...)"): as a busy quiesce, tried again */
         if (c == -3)
             printf("refused: pid=%d's libnvsnap_gpushare does not know \"void\", so the app's copies of its "
                    "exported fds cannot be made safe for a checkpoint; resumed, not captured (replace the pod to "
@@ -3025,7 +3027,8 @@ static int holder(const int *pids, int n, unsigned timeout_ms, int report_fd)
          * session). */
         /* The "void" probe first: a library that could not void after a
          * release refuses before the guard measures or this node votes. */
-        int plan = r > 0 && void_probe(pids, n) < 0 ? -1 : r >= 0 ? plan_guard(pids, n) : 0;
+        int vp = r > 0 ? void_probe(pids, n) : 0;
+        int plan = vp < 0 ? vp : r >= 0 ? plan_guard(pids, n) : 0;
         if (plan == -2) r = -2;  /* as a busy quiesce: resumed or held, voted "busy", tried again */
         if (plan == -1) {
             if (fabric_dir) {
