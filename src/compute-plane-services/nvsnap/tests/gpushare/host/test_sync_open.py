@@ -104,6 +104,13 @@ release_fails = len(sys.argv) > 2 and sys.argv[2] == "releasefails"
 ucx_poisoned = len(sys.argv) > 2 and sys.argv[2] == "ucxpoisoned"
 UCX_POISONED = ("err UCX could not be made again (memory map: status -4): it is half made again and never rebuilt: "
                 "the process must be replaced")
+# A library whose NCCL opened its first verbs device after the quiesce
+# vote, with pidfd_getfd denied: the file is unkept (its handoff is not
+# started with the gates closed), so "release" refuses it and so do
+# "void", "quiesce" and "release" from then on (gpushare.c, KU_GATED).
+late_verbs = len(sys.argv) > 2 and sys.argv[2] == "lateverbs"
+UNKEPT = ("err unkept verbs file 7: its handoff to the keeper failed (opened after \"quiesce\" closed the gates, "
+          "when a sender could be stopped by the freeze), so it cannot be told from another file at that number")
 DOOMED = "err this process refused its RDMA release after its peers were fenced; it cannot run again (replace it)"
 # A library with "plan": "release" would save this many MiB (plan=N); without it, "plan" is unknown.
 # plan=N,M,...: the first "plan" answers N, the next M, and so on (the last
@@ -131,13 +138,15 @@ s.listen(16)
 def serve():
     global plan
     libc.prctl(15, b"nvsnap-gpushare", 0, 0, 0)  # PR_SET_NAME: the library's control thread
-    held = refused = released = False
+    held = refused = released = late = False
     while True:
         c, _ = s.accept()
         cmd = c.recv(4096).rstrip(b"\0").decode()
         log.write("%.6f %s\n" % (time.monotonic(), cmd)); log.flush()
         verb = cmd.split(" ")[0]
-        if doomed and verb == "release":
+        if late_verbs and (late or verb == "release") and verb in ("void", "quiesce", "release"):
+            late, rep = True, UNKEPT
+        elif doomed and verb == "release":
             refused = True
             rep = "err NCCL has not acknowledged 1 async event(s) of a queue pair or completion queue"
         elif ucx_poisoned and verb == "load":

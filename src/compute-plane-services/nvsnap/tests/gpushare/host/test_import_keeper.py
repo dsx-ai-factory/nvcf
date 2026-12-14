@@ -620,6 +620,17 @@ static CUresult pq_count(CUmemGenericAllocationHandle *h, void *os, CUmemAllocat
     __atomic_add_fetch(&pq_calls, 1, __ATOMIC_SEQ_CST);
     return pq_orig(h, os, t);
 }
+/* "ctlemfile": a request sent from another thread, its reply and time. */
+static volatile int ce_rc = -9;
+static volatile double ce_secs;
+static char ce_rep[GPUSHARE_REPLY_MAX];
+static void *ce_req(void *a)
+{
+    double t0 = now_s();
+    ce_rc = ctl((const char *)a, ce_rep, sizeof(ce_rep));
+    ce_secs = now_s() - t0;
+    return NULL;
+}
 static void ev_wait_stage(int st) { for (int i = 0; __atomic_load_n(&ev_stage, __ATOMIC_SEQ_CST) < st && i < 10000; i++) usleep(1000); }
 
 /* "atforkorder": an app's atfork child handler, registered before the
@@ -644,7 +655,38 @@ static void afo_handler(int which)
         if (p[1] != afo_num[i]) close(p[1]);
     }
 }
-static void afo_before(void) { afo_handler(1); }
+/* "afoopen" (afo_arm 3): the app's handler, run before the shim's,
+ * opens files of its own at the shim's numbers that are the same files
+ * as the shim's: a pidfd of the lease holder at the lease's number, the
+ * GPU device file at an import event's, and an eventfd with the wake's
+ * count at the wake's. Each is dup'd at 800 + i so
+ * the child can tell (kcmp) that its number still holds the app's open. */
+static volatile pid_t afo_lpid;
+static void afo_reopen(void)
+{
+    for (int i = 0; i < afo_n; i++) {
+        char f[96];
+        snprintf(f, sizeof(f), "%s0", ev_dev);
+        int d = -1;
+        if (i == 0) d = (int)syscall(SYS_pidfd_open, afo_lpid, 0);
+        else if (i == 1) d = open(f, O_RDWR | O_CLOEXEC);
+        else {  /* an eventfd with the wake's count (the shim's identity tag) */
+            char p[48], b[512];
+            snprintf(p, sizeof(p), "/proc/self/fdinfo/%d", afo_num[i]);
+            int q = open(p, O_RDONLY | O_CLOEXEC);
+            ssize_t n = q < 0 ? -1 : read(q, b, sizeof(b) - 1);
+            if (q >= 0) close(q);
+            char *c = n > 0 ? (b[n] = 0, strstr(b, "eventfd-count:")) : NULL;
+            if (c) d = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+            unsigned long long v = c ? strtoull(c + 14, NULL, 16) : 0;
+            if (d >= 0 && write(d, &v, sizeof(v)) != sizeof(v)) close(d), d = -1;
+        }
+        if (d < 0) continue;
+        if (d != afo_num[i]) dup2(d, afo_num[i]), close(d);
+        dup2(afo_num[i], 800 + i);
+    }
+}
+static void afo_before(void) { if (afo_arm == 3) afo_reopen(); else afo_handler(1); }
 static void afo_after(void) { afo_handler(2); }
 __attribute__((constructor(101))) static void afo_register_first(void) { pthread_atfork(NULL, NULL, afo_before); }
 
@@ -1641,6 +1683,10 @@ int main(int argc, char **argv)
             if (pthread_create(&t, NULL, ev_thread, NULL)) return 3;
             ev_wait_stage(1);
             int e = ev_num;
+            /* The event's file, so a number reused once it is closed (a
+             * connection the control thread accepted) is not counted. */
+            struct stat es;
+            int ev_known = e >= 0 && fstat(e, &es) == 0;
             ev_hold = 1;  /* the wait's use, not the import's */
             __atomic_store_n(&ev_stage, 2, __ATOMIC_SEQ_CST);
             for (int k = 0; !ev_in && k < 5000; k++) usleep(100);
@@ -1653,7 +1699,8 @@ int main(int argc, char **argv)
             ev_hold = 0;
             ev_wait_stage(3);
             pthread_join(t, NULL);
-            left += e >= 0 && fcntl(e, F_GETFD) >= 0;
+            struct stat es2;
+            left += ev_known && fstat(e, &es2) == 0 && es2.st_dev == es.st_dev && es2.st_ino == es.st_ino;
             ctl("resume", r3, sizeof(r3));
         }
         int n1 = settled_count();
@@ -2035,6 +2082,84 @@ int main(int argc, char **argv)
                afo_num[2], o, WIFEXITED(st) ? WEXITSTATUS(st) : 128 + WTERMSIG(st));
         return 0;
     }
+    if (!strcmp(c, "afoopen")) {
+        /* The app's atfork child handler, run before the shim's, opens
+         * the lease holder's pidfd at the lease's number, the GPU device
+         * file at an import event's and an eventfd with the wake's count at
+         * the wake's (afo_reopen). Each must still
+         * be the app's open when fork returns in the child. */
+        char dir[] = "/tmp/gsevXXXXXX";
+        if (ev_setup(dir)) return 3;
+        start_ctl();
+        if (ctl("hold", rep, sizeof(rep)) || strcmp(rep, "ok held")) { printf("hold=%s\n", rep); return 3; }
+        struct rm_fabric_import fp = { .pOsEvent = (uint64_t)-1 };
+        struct rm_alloc a = { .hRoot = 7, .hClass = NV00F9_MEMORY_FABRIC_IMPORT_V2, .pAllocParms = (uint64_t)(uintptr_t)&fp };
+        ioctl(ev_libcuda_fd, NV_IOC(NV_ESC_RM_ALLOC, struct rm_alloc), &a);
+        afo_num[0] = lease_fd, afo_num[1] = (int)(long long)fp.pOsEvent, afo_num[2] = ev_wake_fd, afo_n = 3;
+        for (int i = 0; i < afo_n; i++) if (afo_num[i] < 3 || afo_num[i] >= 800) { printf("nums=bad\n"); return 3; }
+        afo_lpid = lease_pid;
+        int res[2];
+        if (pipe(res)) return 3;
+        settled_count();
+        afo_arm = 3;
+        pid_t k = fork();
+        if (k < 0) return 3;
+        if (!k) {
+            close(res[0]);
+            int kept = 0;
+            for (int i = 0; i < afo_n; i++)
+                kept += fcntl(800 + i, F_GETFD) >= 0 && syscall(SYS_kcmp, getpid(), getpid(), 0 /* KCMP_FILE */, afo_num[i], 800 + i) == 0;
+            char o[128];
+            snprintf(o, sizeof(o), "child_app_files_kept=%d/%d", kept, afo_n);
+            (void)!write(res[1], o, strlen(o) + 1);
+            _exit(0);
+        }
+        afo_arm = 0;
+        close(res[1]);
+        char o[128] = "";
+        int st = 0;
+        if (child_line(k, res[0], o, sizeof(o), 30, &st) < 0) { printf("child=hung\n"); ctl("resume", rep, sizeof(rep)); return 0; }
+        ctl("resume", rep, sizeof(rep));
+        printf("lease_pid=%s %s\n", afo_lpid > 0 ? "set" : "unset", o);
+        return 0;
+    }
+    if (!strcmp(c, "forkq")) {
+        /* argv[2] fork|rawfork: the child's first call into the shim is an
+         * import (no lock of the shim's taken before), released, then two rounds of
+         * hold, quiesce and resume. Each quiesce must find the memory
+         * gate empty. */
+        int raw = argc > 2 && !strcmp(argv[2], "rawfork");
+        int res[2];
+        if (pipe(res)) return 3;
+        extern pid_t _Fork(void);
+        pid_t k = raw ? _Fork() : fork();
+        if (k < 0) return 3;
+        if (!k) {
+            close(res[0]);
+            CUmemGenericAllocationHandle hi = 0;
+            int ir = imp_one(&hi);
+            if (!ir) ir = (int)w_release(hi);  /* (an import with no known exporter refuses quiesce) */
+            start_ctl();
+            char q[2][160], o[400];
+            for (int i = 0; i < 2; i++) {
+                char a[160] = "", b[160] = "";
+                ctl("hold", a, sizeof(a));
+                q[i][0] = 0;
+                ctl("quiesce", q[i], sizeof(q[i]));
+                ctl("resume", b, sizeof(b));
+                sp(q[i]);
+            }
+            snprintf(o, sizeof(o), "import=%d quiesce1=%.40s quiesce2=%.40s inflight=%d", ir, q[0], q[1], mgate.inflight);
+            (void)!write(res[1], o, strlen(o) + 1);
+            _exit(0);
+        }
+        close(res[1]);
+        char o[400] = "";
+        int st = 0;
+        if (child_line(k, res[0], o, sizeof(o), 60, &st) < 0) { printf("child=hung\n"); return 0; }
+        printf("child=done %s\n", o);
+        return 0;
+    }
     if (!strcmp(c, "forklock")) {
         /* argv[2] a lock of the shim's, argv[3] fork|rawfork: another
          * thread holds the lock across the fork, before the first import
@@ -2257,6 +2382,8 @@ int main(int argc, char **argv)
         char rr[GPUSHARE_REPLY_MAX] = "", q2[GPUSHARE_REPLY_MAX] = "", q3[GPUSHARE_REPLY_MAX] = "";
         int senders = __atomic_load_n(&ksenders, __ATOMIC_SEQ_CST);
         ctl("release", rr, sizeof(rr));
+        char vr[GPUSHARE_REPLY_MAX] = "";
+        ctl("void 0", vr, sizeof(vr));  /* the rollback's, nothing released (the tool's void_all) */
         ctl("resume", rep, sizeof(rep));
         ctl("hold", rep, sizeof(rep));
         ctl("quiesce", q2, sizeof(q2));
@@ -2266,9 +2393,180 @@ int main(int argc, char **argv)
         ctl("hold", rep, sizeof(rep));
         ctl("quiesce", q3, sizeof(q3));
         ctl("resume", rep, sizeof(rep));
-        sp(rr), sp(q2), sp(q3);
-        printf("env=%s senders=%d release=%.200s quiesce_while_open=%.200s quiesce_after_close=%.60s\n", env, senders, rr,
-               q2, q3);
+        sp(rr), sp(q2), sp(q3), sp(vr);
+        printf("env=%s senders=%d release=%.200s rollback_void=%.200s quiesce_while_open=%.200s quiesce_after_close=%.60s\n",
+               env, senders, rr, vr, q2, q3);
+        return 0;
+    }
+    if (!strcmp(c, "ctlemfile")) {
+        /* External review 2026-12-14 (P1): after "hold", the app's table
+         * fills (a restored import's wake eventfd and device file took the
+         * last numbers). "resume" comes: the control thread's accept fails
+         * with EMFILE. Once numbers are free again, "resume" must still be
+         * served (the thread must not have exited), and the launches run. */
+        start_ctl();
+        settled_count();
+        if (ctl("hold", rep, sizeof(rep)) || strcmp(rep, "ok held")) { printf("hold=%s\n", rep); return 3; }
+        struct rlimit rl = { 256, 256 };
+        if (setrlimit(RLIMIT_NOFILE, &rl)) return 5;
+        static int fill[256];
+        int nf = 0;
+        while (nf < 256 && (fill[nf] = open("/dev/null", O_RDONLY | O_CLOEXEC)) >= 0) nf++;
+        if (nf < 2) return 6;
+        close(fill[--nf]);  /* one free: the request's own socket takes it */
+        pthread_t t;
+        pthread_create(&t, NULL, ce_req, "resume");
+        usleep(500000);
+        int held_while_full = __atomic_load_n(&lgate.closed, __ATOMIC_SEQ_CST);
+        for (int i = 0; i < 8 && nf > 0; i++) close(fill[--nf]);
+        pthread_join(t, NULL);
+        while (nf > 0) close(fill[--nf]);
+        char r2[GPUSHARE_REPLY_MAX] = "";
+        int rc2 = ctl("hold", r2, sizeof(r2));
+        ctl("resume", rep, sizeof(rep));
+        sp(ce_rep), sp(r2);
+        printf("held_while_full=%d resume_rc=%d resume=%.80s resume_secs=%.2f launches_open=%d next_rc=%d next=%.40s\n",
+               held_while_full, ce_rc, ce_rep, ce_secs, !__atomic_load_n(&lgate.closed, __ATOMIC_SEQ_CST), rc2, r2);
+        return 0;
+    }
+    if (!strcmp(c, "imexfull")) {
+        /* After "hold", two
+         * numbers are left; the first restored IMEX import takes both (its
+         * wake eventfd and its device file), so a request arriving then
+         * finds accept failing with EMFILE. argv[2] "resume": another
+         * process sends "resume" while the table is full; "holderdeath":
+         * the hold comes from another process, which dies while the table
+         * is full, and another request ("void 0") arrives meanwhile. Then
+         * the numbers are freed: the request is answered, the launches
+         * run, and later requests are answered. */
+        int death = argc > 2 && !strcmp(argv[2], "holderdeath");
+        char dir[] = "/tmp/gsevXXXXXX";
+        if (ev_setup(dir)) return 3;
+        start_ctl();
+        settled_count();
+        pid_t me = getpid(), holder = -1;
+        int hp[2] = { -1, -1 };
+        if (death) {  /* the holder: "hold", then it waits to be told to die */
+            if (pipe(hp)) return 3;
+            holder = fork();
+            if (holder < 0) return 3;
+            if (!holder) {
+                close(hp[1]);
+                char r[256] = "";
+                request(me, "hold", -1, r, sizeof(r), NULL);
+                char b;
+                (void)!read(hp[0], &b, 1);
+                _exit(strncmp(r, "ok held", 7) ? 1 : 0);
+            }
+            close(hp[0]);
+            for (int i = 0; i < 5000 && !__atomic_load_n(&lgate.closed, __ATOMIC_SEQ_CST); i++) usleep(1000);
+        } else if (ctl("hold", rep, sizeof(rep)) || strcmp(rep, "ok held")) { printf("hold=%s\n", rep); return 3; }
+        int held = __atomic_load_n(&lgate.closed, __ATOMIC_SEQ_CST);
+        int cp[2];  /* the requesting process's answer */
+        if (pipe2(cp, 0)) return 3;
+        struct rlimit rl = { 256, 256 };
+        if (setrlimit(RLIMIT_NOFILE, &rl)) return 5;
+        static int fill[256];
+        int nf = 0;
+        while (nf < 256 && (fill[nf] = open("/dev/null", O_RDONLY | O_CLOEXEC)) >= 0) nf++;
+        if (nf < 2) return 6;
+        close(fill[--nf]), close(fill[--nf]);  /* two left */
+        __atomic_store_n(&ev_stage, 0, __ATOMIC_SEQ_CST);
+        pthread_t t;
+        if (pthread_create(&t, NULL, ev_thread, NULL)) return 3;
+        ev_wait_stage(1);
+        int full = open("/dev/null", O_RDONLY | O_CLOEXEC) < 0 && errno == EMFILE;
+        /* The other process's request, sent while the table is full. */
+        pid_t cl = fork();
+        if (cl < 0) return 3;
+        if (!cl) {
+            for (int i = 0; i < 16 && nf > 0; i++) close(fill[--nf]);  /* this child's copies: room for its socket */
+            char r[GPUSHARE_REPLY_MAX] = "";
+            double t0 = now_s();
+            int rc = request(me, death ? "void 0" : "resume", -1, r, sizeof(r), NULL);
+            char o[GPUSHARE_REPLY_MAX + 64];
+            sp(r);
+            snprintf(o, sizeof(o), "req_rc=%d req=%.60s req_secs=%.2f", rc, r[0] ? r : "none", now_s() - t0);
+            (void)!write(cp[1], o, strlen(o) + 1);
+            _exit(0);
+        }
+        usleep(500000);  /* cp[1] stays open here: closing it would free a number */
+        int still_full = open("/dev/null", O_RDONLY | O_CLOEXEC) < 0 && errno == EMFILE;
+        int hs = -1;
+        if (death) {
+            close(hp[1]);  /* the holder exits */
+            waitpid(holder, &hs, 0);
+            usleep(300000);
+        }
+        for (int i = 0; i < 8 && nf > 0; i++) close(fill[--nf]);
+        close(cp[1]);
+        char o[GPUSHARE_REPLY_MAX + 64] = "";
+        int st = 0;
+        if (child_line(cl, cp[0], o, sizeof(o), 40, &st) < 0) snprintf(o, sizeof(o), "req=hung");
+        __atomic_store_n(&ev_stage, 2, __ATOMIC_SEQ_CST);
+        pthread_join(t, NULL);
+        while (nf > 0) close(fill[--nf]);
+        int open_wait = 0;
+        for (; open_wait < 5000 && __atomic_load_n(&lgate.closed, __ATOMIC_SEQ_CST); open_wait++) usleep(1000);
+        int reopened = !__atomic_load_n(&lgate.closed, __ATOMIC_SEQ_CST);
+        char r2[GPUSHARE_REPLY_MAX] = "", r3[GPUSHARE_REPLY_MAX] = "";
+        int rc2 = ctl("hold", r2, sizeof(r2));
+        ctl("resume", r3, sizeof(r3));
+        sp(r2), sp(r3);
+        printf("held=%d full=%d still_full=%d ev_import=%d holder_status=%d %s launches_open=%d next_rc=%d next=%.30s "
+               "next_resume=%.30s\n", held, full, still_full, ev_import_status, death ? (WIFEXITED(hs) ? WEXITSTATUS(hs) : 99) : 0,
+               o, reopened, rc2, r2, r3);
+        return 0;
+    }
+    if (!strcmp(c, "evretry")) {
+        /* An import event at a
+         * number above the fd limit (134, limit lowered to 96) is in use
+         * when "release" comes: the wake cannot be put there (dup3:
+         * EBADF), so release fails. The limit is restored and the tool
+         * rolls back (resume). The next release, with the use still held,
+         * must retire the event then (the wake at its number), not take it
+         * as retired already with the GPU device file left open there. */
+        char dir[] = "/tmp/gsevXXXXXX";
+        if (ev_setup(dir)) return 3;
+        start_ctl();
+        settled_count();
+        static int pad[200];
+        int np = 0;
+        do {
+            int f = open("/dev/null", O_RDONLY | O_CLOEXEC);
+            if (f < 0) return 5;
+            pad[np++] = f;
+        } while (pad[np - 1] < 132);
+        __atomic_store_n(&ev_stage, 0, __ATOMIC_SEQ_CST);
+        ev_in = 0;
+        pthread_t t;
+        if (pthread_create(&t, NULL, ev_thread, NULL)) return 3;
+        ev_wait_stage(1);
+        int e = ev_num;
+        while (np > 0) close(pad[--np]);
+        ev_hold = 1;
+        __atomic_store_n(&ev_stage, 2, __ATOMIC_SEQ_CST);
+        for (int k = 0; !ev_in && k < 5000; k++) usleep(100);
+        struct rlimit old, low;
+        if (!ev_in || getrlimit(RLIMIT_NOFILE, &old)) return 5;
+        low = old, low.rlim_cur = 96;
+        char q1[256] = "", r1[256] = "", res[256] = "", q2[256] = "", r2[256] = "";
+        ctl("quiesce", q1, sizeof(q1));
+        if (setrlimit(RLIMIT_NOFILE, &low)) return 5;
+        ctl("release", r1, sizeof(r1));
+        if (setrlimit(RLIMIT_NOFILE, &old)) return 5;
+        ctl("resume", res, sizeof(res));
+        ctl("quiesce", q2, sizeof(q2));
+        ctl("release", r2, sizeof(r2));
+        int dev_at_e = link_is(e, ev_dev), wake_at_e = link_is(e, "anon_inode:[eventfd]");
+        ev_hold = 0;
+        ev_wait_stage(3);
+        pthread_join(t, NULL);
+        char r3[256] = "";
+        ctl("resume", r3, sizeof(r3));
+        sp(q1), sp(r1), sp(res), sp(q2), sp(r2);
+        printf("event=%d release1=%.60s rollback=%.20s quiesce2=%.20s release2=%.40s device_at_event_after_release2=%d "
+               "wake_at_event=%d dev_open_after_use=%d\n", e, r1, res, q2, r2, dev_at_e, wake_at_e, link_is(e, ev_dev));
         return 0;
     }
     if (!strcmp(c, "closerace")) {
@@ -2542,14 +2840,22 @@ class ImportKeeper(unittest.TestCase):
     # 35c526d73, F2 and F3): "void 0" and "quiesce" refuse, naming it, while
     # it lives, and pass once it is released; the keeper stays up.
 
-    def check_unkept(self, case, env, what, why):
+    def check_unkept(self, case, env, what, why, may_keep=False):
+        """may_keep: another process's connection to the control socket,
+        accepted and closed while the table is full, can free the slot
+        the sender needs; the handoff then succeeds (kept=1) and the
+        unarmed "void" answers "ok not released"."""
         out = self.probe(case, env, what)
         self.assertEqual(out["call"], "0", "the app's call failed: %s" % out)
         self.assertEqual((out["kstate"], out["kstate_after"], out["refused_all"]), ("up", "up", "0"),
                          "one object's failed handoff marked the whole process: %s" % out)
-        for k in ("void1", "quiesce1"):
-            self.assertTrue(out[k].startswith("err_unkept_%s_" % what), "%s did not name the unkept %s: %s" % (k, what, out))
-            self.assertIn(why, out[k], out)
+        if may_keep and out["kept"] == "1":
+            self.assertEqual(out["void1"], "ok_not_released", out)
+        else:
+            for k in ("void1", "quiesce1"):
+                self.assertTrue(out[k].startswith("err_unkept_%s_" % what),
+                                "%s did not name the unkept %s: %s" % (k, what, out))
+                self.assertIn(why, out[k], out)
         self.assertEqual(out["void2"], "ok_not_released", "the refusal outlived the %s: %s" % (what, out))
         self.assertEqual(out["quiesce2"], "ok_quiesced", "the refusal outlived the %s: %s" % (what, out))
         return out
@@ -2558,14 +2864,17 @@ class ImportKeeper(unittest.TestCase):
         for env in ("nogetfd", "rtd"):
             for what in ("import", "export"):
                 with self.subTest(env=env, what=what):
-                    self.check_unkept("fulltable", env, what, "Too_many_open_files")
+                    self.check_unkept("fulltable", env, what, "Too_many_open_files", may_keep=True)
         # an export of a mapped allocation: its record has an id, and
         # stays after the release; the refusal goes with the allocation
         for env in ("nogetfd", "rtd"):
             with self.subTest(env=env, what="mapped"):
                 out = self.probe("fulltable", env, "mapped")
-                self.assertEqual(out["unkept_with_id"], "1", out)
-                self.assertTrue(out["quiesce1"].startswith("err_unkept_export_(id_"), out)
+                if out["kept"] == "1":  # a foreign connection's close freed the slot (check_unkept)
+                    self.assertEqual(out["void1"], "ok_not_released", out)
+                else:
+                    self.assertEqual(out["unkept_with_id"], "1", out)
+                    self.assertTrue(out["quiesce1"].startswith("err_unkept_export_(id_"), out)
                 self.assertEqual((out["void2"], out["quiesce2"], out["kstate"]), ("ok_not_released", "ok_quiesced", "up"),
                                  "the refusal outlived the allocation: %s" % out)
 
@@ -2912,6 +3221,30 @@ class ImportKeeper(unittest.TestCase):
             self.assertEqual(out.get("child_pipes_kept"), "3/3", "%s: %s" % (order, out))
             self.assertEqual(out.get("exec_status"), "0", "%s: the exec'd shell lost a pipe: %s" % (order, out))
 
+    def test_an_app_atfork_handler_that_reopens_the_shims_files_keeps_its_own(self):
+        """An app's atfork child handler, run before the shim's, opens a
+        pidfd of the lease holder at the lease's number and the GPU device
+        file at an import event's, and an eventfd with the wake's count at
+        the wake's: the same pid, inode and count the shim recorded. The shim's handler closes only its inherited open (kcmp
+        against the parent), so both are the app's when fork returns
+        (external review of 7afd585fe, P2)."""
+        out = self.probe("afoopen")
+        self.assertEqual(out.get("lease_pid"), "set", out)
+        self.assertEqual(out.get("child_app_files_kept"), "3/3", out)
+
+    def test_quiesce_after_fork_or_raw_fork_whose_first_call_is_an_import(self):
+        """fork and _Fork, the child's first shim call an import (it is
+        counted in the memory gate before the lazy reset of a _Fork child
+        runs): both quiesces in the child answer ok and the gate's count
+        ends at 0 (external review of 7afd585fe, P2)."""
+        for how in ("fork", "rawfork"):
+            out = self.probe("forkq", how)
+            self.assertEqual(out.get("child"), "done", "%s: %s" % (how, out))
+            self.assertEqual(out.get("import"), "0", "%s: %s" % (how, out))
+            for q in ("quiesce1", "quiesce2"):
+                self.assertTrue(out.get(q, "").startswith("ok"), "%s %s: %s" % (how, q, out))
+            self.assertEqual(out.get("inflight"), "0", "%s: %s" % (how, out))
+
     LOCKS = ("mu", "imex_mu", "untracked_mu", "sync_mu", "gate_mu", "kmu", "klmu", "ksmu", "kqmu", "kdmu", "khand_mu",
              "rmu", "smu", "nccl_mu")
 
@@ -2987,6 +3320,9 @@ class ImportKeeper(unittest.TestCase):
                 self.assertEqual(out["senders"], "0", out)
                 self.assertIn("err_unkept_verbs_file", out["release"], out)
                 self.assertIn("opened_after", out["release"], out)
+                # The rollback's unarmed "void" refuses it too: the tool takes that as
+                # nothing released (test_fd_identity.py, lateverbs).
+                self.assertTrue(out["rollback_void"].startswith("err_unkept_verbs_file"), out)
                 self.assertIn("err_unkept_verbs_file", out["quiesce_while_open"], out)
                 self.assertEqual(out["quiesce_after_close"], "ok_quiesced", out)
 
@@ -3004,6 +3340,53 @@ class ImportKeeper(unittest.TestCase):
                 self.assertLess(float(out["void_secs"]), 1.0, out)
                 self.assertTrue(out["resume"].startswith("ok"), out)
                 self.assertIn("err_unkept_verbs_file", out["next_quiesce"], out)
+
+    def test_control_thread_survives_a_full_fd_table_at_accept(self):
+        """External review 2026-12-14 (P1): with the app's table full after
+        "hold", the control thread's accept fails (EMFILE). It must keep
+        serving: once numbers are free, the queued "resume" is answered and
+        the launches run, and later requests are served too."""
+        out = self.probe("ctlemfile")
+        self.assertEqual(out["held_while_full"], "1", out)
+        self.assertEqual(out["resume_rc"], "0", "resume was never answered: %s" % out)
+        self.assertTrue(out["resume"].startswith("ok"), out)
+        self.assertLess(float(out["resume_secs"]), 5.0, out)
+        self.assertEqual((out["next_rc"], out["next"]), ("0", "ok_held"), out)
+
+    def test_a_restored_imex_import_taking_the_last_two_numbers_leaves_resume_served(self):
+        """After "hold" two numbers are left and the first restored IMEX
+        import takes both (wake and device file). A request from another
+        process then meets accept's EMFILE; once numbers are free it is
+        answered, the launches run, and later requests are answered. Also
+        with the holder dying while the table is full (external review
+        2026-12-14 pass 22, P1-3)."""
+        for how in ("resume", "holderdeath"):
+            out = self.probe("imexfull", how)
+            self.assertEqual((out["held"], out["full"], out["still_full"], out["ev_import"]), ("1", "1", "1", "0"),
+                             "%s: the setup did not fill the table: %s" % (how, out))
+            self.assertEqual(out.get("req_rc"), "0", "%s: the request was not answered: %s" % (how, out))
+            self.assertTrue(out["req"].startswith("ok"), "%s: %s" % (how, out))
+            self.assertEqual(out["launches_open"], "1", "%s: launches stay held: %s" % (how, out))
+            self.assertEqual((out["next_rc"], out["next"]), ("0", "ok_held"), "%s: %s" % (how, out))
+            self.assertTrue(out["next_resume"].startswith("ok"), "%s: %s" % (how, out))
+            if how == "holderdeath":
+                self.assertEqual(out["holder_status"], "0", out)
+
+    def test_a_release_whose_wake_could_not_be_placed_retires_the_event_on_the_next(self):
+        """The wake cannot be put at an in-use event's number (above a
+        lowered fd limit): release fails, the tool rolls back. The next
+        release must put the wake there (ok released, no GPU device file at
+        the number), not skip an event marked retired by the failed one
+        during the rollback."""
+        out = self.probe("evretry")
+        self.assertGreaterEqual(int(out["event"]), 96, out)
+        self.assertTrue(out["release1"].startswith("err_release:_import_event"), out)
+        self.assertTrue(out["rollback"].startswith("ok"), out)
+        self.assertTrue(out["release2"].startswith("ok_released"), out)
+        self.assertEqual(out["wake_at_event"], "1", out)
+        self.assertEqual(out["device_at_event_after_release2"], "0",
+                         "release answered ok with the GPU device file at the event's number: %s" % out)
+        self.assertEqual(out["dev_open_after_use"], "0", out)
 
     def test_two_releases_of_one_variable_close_the_shims_file_once_and_never_the_apps(self):
         """Two shim threads release the same variable at once while the app

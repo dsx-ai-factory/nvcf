@@ -286,14 +286,19 @@ static int fid_is(int fd, const struct fid *id)
 }
 /* The fork child's release of a shim fd kept in a global: the variable is
  * set to -1, and the number closed only if closing (one thread: nothing
- * can open a file there between the check and the close) and it is still
- * one of the shim's files (id, or alt: the wake eventfd a retired event's
- * number may hold). Else forgotten: at most a file of the parent's stays
- * open in the child, never one of the child's is closed. */
+ * can open a file there between the check and the close), it is still one
+ * of the shim's files (id, or alt: the wake eventfd a retired event's
+ * number may hold), and it is the open the parent holds at that number
+ * (kcmp): an earlier atfork handler may have opened the same pid or
+ * device file there, which id cannot tell apart. Else (kcmp denied too)
+ * forgotten: at most a file of the parent's stays open in the child,
+ * never one of the child's is closed. */
 static void shim_fd_forget(int *v, const struct fid *id, const struct fid *alt, int closing)
 {
     int f = __atomic_exchange_n(v, -1, __ATOMIC_SEQ_CST);
-    if (f >= 0 && closing && (fid_is(f, id) || (alt && fid_is(f, alt)))) close(f);
+    if (f >= 0 && closing && (fid_is(f, id) || (alt && fid_is(f, alt))) &&
+        syscall(SYS_kcmp, getpid(), getppid(), KCMP_FILE, f, f) == 0)
+        close(f);
 }
 
 /* Fork contract (docs/design/GPUSHARE.md): the shim's state is for one
@@ -302,7 +307,7 @@ static void shim_fd_forget(int *v, const struct fid *id, const struct fid *alt, 
  * img[0] set means this image's state is valid, img[1] is the claim of
  * the thread that resets it in a child made without the atfork handlers
  * (_Fork, a raw clone). Every lock of the shim's is taken through slock
- * (or lock_ctl, lock_within) and every use of an import event starts
+ * (or lock_ctl, lock_within), and every gate entry and every use of an import event starts
  * here, so no thread of such a child takes a lock before the reset. Where
  * MADV_WIPEONFORK is missing (Linux before 4.14), the pid is compared. */
 static int *img;
@@ -390,8 +395,9 @@ static inline int slock(pthread_mutex_t *m)
  * (ev_stale): it answers as libcuda's own call on fd -1 would. A poll or
  * ppoll on only a negative fd waits out the rest of its timeout and
  * returns 0 (forever with none; -1 EINTR on a signal); an ioctl returns
- * -1 EBADF. A dup3 that fails (EBADF: the app closed the shim's number)
- * fails the release.
+ * -1 EBADF. A failed dup3 (e.g. the fd limit was lowered below the
+ * event's number) fails release. Until the last use closes the device,
+ * each subsequent release must try the replacement again.
  *
  * The tool sends "release" before it freezes the app's threads
  * (nvsnap-gpu-suspend: release, lock, the memory guard, then the freeze).
@@ -410,6 +416,7 @@ static inline int slock(pthread_mutex_t *m)
  * again until import_event makes a new event in that slot (fd and gen
  * first, then st 0). */
 #define EV_RETIRED 0x40000000
+#define EV_RETRY   0x20000000  /* retired but the device still needs replacing */
 static struct { uint32_t h; int fd; unsigned gen; int st; struct fid id; } evs[16];
 static unsigned evs_gen;  /* imex_mu: the last event's generation (0: none yet) */
 /* The wake eventfd (see evs): made by the first import_event (imex_mu),
@@ -429,7 +436,13 @@ static __thread struct { int slot; unsigned gen; } import_ref = { -1, 0 };
 /* A use of slot i ends; the last one of a retired event closes it. */
 static void ev_drop(int i)
 {
-    if (__atomic_sub_fetch(&evs[i].st, 1, __ATOMIC_SEQ_CST) == EV_RETIRED) shim_fd_close(&evs[i].fd);
+    int st = __atomic_sub_fetch(&evs[i].st, 1, __ATOMIC_SEQ_CST);
+    if (st == EV_RETIRED || st == (EV_RETIRED | EV_RETRY)) {
+        shim_fd_close(&evs[i].fd);
+        /* With a failed wake, keep the slot unavailable to both retry
+         * and reuse until the last user's close has finished. */
+        if (st & EV_RETRY) __atomic_store_n(&evs[i].st, EV_RETIRED, __ATOMIC_SEQ_CST);
+    }
 }
 
 /* The fd of this thread's import event, with a use counted in *slot
@@ -478,7 +491,12 @@ static int ev_retire(int i)
 {
     int st = __atomic_load_n(&evs[i].st, __ATOMIC_SEQ_CST);
     do {
-        if (st & EV_RETIRED) return 0;
+        if (st & EV_RETIRED) {
+            if (!(st & EV_RETRY)) return 0;
+            /* The last user is closing it. Never resurrect a use from
+             * zero or overwrite a number the application could reuse. */
+            if (st == (EV_RETIRED | EV_RETRY)) { errno = EBUSY; return -1; }
+        }
     } while (!__atomic_compare_exchange_n(&evs[i].st, &st, (st + 1) | EV_RETIRED, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST));
     /* Retired, with a use held: the number is the shim's until it ends,
      * and every use that can see the wake sees a stale event. */
@@ -487,6 +505,8 @@ static int ev_retire(int i)
         int fd = __atomic_load_n(&evs[i].fd, __ATOMIC_SEQ_CST), w = __atomic_load_n(&ev_wake_fd, __ATOMIC_SEQ_CST);
         if (w < 0) r = -1, e = EBADF;
         else if (dup3(w, fd, O_CLOEXEC) < 0) r = -1, e = errno;
+        if (r < 0) __atomic_fetch_or(&evs[i].st, EV_RETRY, __ATOMIC_SEQ_CST);
+        else if (st & EV_RETRY) __atomic_fetch_and(&evs[i].st, ~EV_RETRY, __ATOMIC_SEQ_CST);
     }
     GPUSHARE_EV_RETIRE_HOOK();
     ev_drop(i);
@@ -502,6 +522,10 @@ static int ev_retire(int i)
  * closed (or never made). */
 static int import_event(uint32_t h)
 {
+    /* A thread with a table of its own (unshare(CLONE_FILES)): the event's
+     * number would be in its table, and "release" acts on that number in
+     * the process's. No event; the import fails as it would without one. */
+    if (syscall(SYS_kcmp, getpid(), (pid_t)syscall(SYS_gettid), KCMP_FILES, 0, 0) > 0) return -1;
     int k = -1;
     for (int i = 0; i < (int)(sizeof(evs) / sizeof(evs[0])); i++) {
         int st = __atomic_load_n(&evs[i].st, __ATOMIC_SEQ_CST);
@@ -650,7 +674,7 @@ int ioctl(int fd, unsigned long req, ...)
         if (!c->status && c->cmd == CMD_SUBSCRIBE_IMEX && !imex_path[0]) {
             struct rm_subscribe *s = (void *)(uintptr_t)c->params;
             char p[64];
-            snprintf(p, sizeof(p), "/proc/self/fd/%d", (int)s->devDescriptor);
+            snprintf(p, sizeof(p), "/proc/thread-self/fd/%d", (int)s->devDescriptor);  /* the caller's table */
             slock(&imex_mu);
             ssize_t k = readlink(p, imex_path, sizeof(imex_path) - 1);
             imex_path[k > 0 ? k : 0] = 0;
@@ -3398,6 +3422,10 @@ static void do_void(char *reply, size_t n, const char *arg)
 
 static void gate_enter(struct gate *g)
 {
+    /* A child made without the atfork handlers resets its state (the
+     * gates' counts too) at its first use of the shim: before this count,
+     * so the gate_exit that follows does not take it below 0. */
+    shim_image();
     if (ctl_thread) {  /* counted, so gate_exit stays paired */
         __atomic_add_fetch(&g->inflight, 1, __ATOMIC_SEQ_CST);
         return;
@@ -6749,15 +6777,31 @@ static void *ctl_main(void *arg)
     wc_thread_init();
     if (__atomic_exchange_n(&fault_handler_due, 0, __ATOMIC_SEQ_CST)) install_fault_handler();
     ctl_thread = 1;
+    /* It never exits: a process has one control thread (ctl_pid), and
+     * without it "resume" is never served and held launches never run. A
+     * poll or accept that fails (no fd free for the connection: EMFILE,
+     * ENFILE; no memory: ENOMEM, ENOBUFS; an aborted connection) is tried
+     * again after 10 ms; the tool's request waits in the queue meanwhile. */
+    int said = 0;
     for (;;) {
         struct pollfd p[2] = { { listen_fd, POLLIN, 0 }, { lease_fd, POLLIN, 0 } };
         int r = poll(p, 2, expiry_pid ? 1000 : -1);
-        if (r < 0) { if (errno == EINTR) continue; break; }
+        if (r < 0) {
+            if (errno != EINTR) usleep(10000);
+            continue;
+        }
         if (p[1].revents) lease_expired();
         else if (expiry_pid && lease_recover() == 0) logf_("hold: the state lock is free again: launches run");
         if (!p[0].revents) continue;
         int s = accept4(listen_fd, NULL, NULL, SOCK_CLOEXEC);
-        if (s < 0) { if (errno == EINTR || errno == ECONNABORTED) continue; break; }
+        if (s < 0) {
+            if (errno != EINTR && errno != ECONNABORTED) {
+                if (!said++) logf_("control socket: accept: %s: tried again every 10 ms", strerror(errno));
+                usleep(10000);
+            }
+            continue;
+        }
+        said = 0;
         if (peer_ok(s, 0)) serve(s);
         close(s);
     }

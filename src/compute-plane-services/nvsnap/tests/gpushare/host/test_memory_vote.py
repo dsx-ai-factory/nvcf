@@ -427,6 +427,36 @@ class MemoryVote(unittest.TestCase):
         self.assertIsNotNone(driver.opened_at)
         self.assertLess(took, 30, "the peer must follow the failed node's \"refuse\", not its own deadline")
 
+    def test_a_verbs_file_opened_after_the_vote_rolls_back_every_node_and_both_launch(self):
+        """With pidfd_getfd
+        denied, B's NCCL opens its first verbs device after a quiesce vote
+        that went. B's "release" refuses the unkept file, and so does the
+        unarmed "void" of its rollback. Both tools must roll back through
+        resume and the open (a launch on each rank), not exit 30 with B
+        released; B's next capture is refused while the file lives."""
+        a, b = self.node(), self.node(mode="lateverbs")
+        driver = self.drive([a, b])
+        (ra, oa, ea), (rb, ob, eb) = self.finish([self.suspend(a, 1024), self.suspend(b, 1024)], timeout=90)
+        self.assert_result(ra, ea, "refused", "resumed", "memory")
+        self.assert_result(rb, eb, "failed", "resumed", "release")
+        for node, out in ((a, oa), (b, ob)):
+            self.assertNotIn("suspend failed and so did the rollback", out)
+            self.assert_unlocked(out)
+            self.assertIn("sync-open: every node resumed: launches let through", out)
+            after = self.after_release(node)
+            self.assertIn("remap", after)
+            self.assertEqual(after[-1], "open", "%s: no launch after the rollback: %s" % (node[1], after))
+        self.assertIn("void", self.after_release(b))
+        self.assertIsNotNone(driver.opened_at)
+        # B's next capture: refused at quiesce while the file lives, and resumed.
+        driver.stop.set()
+        p = subprocess.Popen([self.tool, "--timeout-ms", "3000", "suspend", str(b[0])],
+                             env=dict(os.environ, LD_LIBRARY_PATH=self.tmp), stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE, text=True)
+        (r2, o2, e2), = self.finish([p])
+        self.assertIn("err unkept verbs file", o2 + e2)
+        self.assertIn('"source":"resumed"', e2, o2 + e2)
+
     def test_a_claimed_vote_goes_on_on_a_late_go(self):
         a = self.node()
         self.drive([a], delay=3.5)  # claims at once, decides after the node's 2 s deadline

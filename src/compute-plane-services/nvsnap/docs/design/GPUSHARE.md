@@ -1500,20 +1500,25 @@ and passes the call on to the caller's UCX copy. No engine code is involved.
     memory again at restore (`ibv_reg_dmabuf_mr`); and the IMEX OS event,
     held from the first cross-node import until `release` retires it
     (closed then, or by the last call using it; no thread keeps a copy of
-    its number; see IMEX and fabric handles).
+    its number; see IMEX and fabric handles). A thread with a table of its
+    own (`unshare(CLONE_FILES)`) gets no event, since `release` acts on the
+    number in the process's table, and the channel libcuda subscribes is
+    read from the calling thread's table (`test_fault_sweep.py`).
 - Fork contract. These two rules replace the earlier per-case fork fixes
   (F4, F5, G3, G5, and two from the 2026-12-13 review):
   - The shim acts on a kept fd number only after an identity proof. Each
     shim fd kept in a global is recorded with its device and inode (for a
     pidfd, also the pid it names; for the IMEX wake eventfd, its count) at
     creation. A fork child closes an inherited number only if it is still
-    that file. Otherwise it forgets the number, because an app's atfork
-    handler may run first and put its own file there.
+    that file and `kcmp` shows it is the open the parent holds at that
+    number. Otherwise (and where `kcmp` is denied) it forgets the number,
+    because an app's atfork handler may run first and put its own file
+    there, even a new open of the same pid or device file.
   - The child resets all shim state unconditionally: every lock and
     condition variable, the keeper, the control socket and lease, the
     gates, and the IMEX events. One atfork child handler, registered at
     library load, does this. A child made without the handlers (`_Fork`)
-    is detected at its first shim lock or event use (a `MADV_WIPEONFORK`
+    is detected at its first shim lock, gate entry or event use (a `MADV_WIPEONFORK`
     page; the pid where that is missing). Its first thread there does the
     same reset, forgetting rather than closing the fds, and the other
     threads wait for it.
@@ -1522,8 +1527,8 @@ and passes the call on to the caller's UCX copy. No engine code is involved.
   The shim guarantees only that a child never blocks on a lock the parent
   held and never closes a file of its own. `libnvsnap_ibv`'s locks are
   outside this (a follow-up). Tests (`test_import_keeper.py`):
-  `atforkorder`, `forklock` (each lock, fork and `_Fork`), `rawfork4`,
-  `evfork`, `evcancel`.
+  `atforkorder`, `afoopen`, `forklock` (each lock, fork and `_Fork`),
+  `forkq`, `rawfork4`, `evfork`, `evcancel`.
 - Exported fds the app keeps: each export's fd is first handed to a keeper
   thread (`nvsnap-gs-keep`) with its own fd table, which the app cannot close
   or reuse. Nothing of the keeper's is ever in the app's fd table: its
