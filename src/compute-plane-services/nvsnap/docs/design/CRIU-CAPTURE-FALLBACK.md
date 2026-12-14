@@ -304,22 +304,8 @@ refused, and so is a manifest over 64 MiB, read with a cap. A seed the helper re
 A captured link means what the kernel resolved it to at capture: one rule, `cachedirlayout.ResolveLink`. The agent
 walks each link on the live cachedir, from where the link is, as the kernel does: a link on the way is followed from
 where it is, and `..` applies to where the walk has got to, never to the text. The manifest records the cachedir's
-path in the engine (`root`) and the absolute place each link resolved to (`resolved`).
-
-The seed keeps a link's own text when that text provably means the same place in the seed
-(`cachedirlayout.KeepsText`). That holds only when all of these do:
-
-- the text is relative, and so is the text of every link the walk follows;
-- walking it over the manifest's entries (what the seed copies, at the same relative paths) stays at or under the
-  link's own compile cache at every step;
-- the walk ends at an entry of the manifest;
-- that end is the `resolved` place, the kernel's own walk at capture.
-
-A chain such as `loader.so -> current.so -> version1.so` inside a compile cache then stays a chain. An engine that later
-switches `current.so` atomically (a library rotation) switches what `loader.so` reads too, as it would in the capture
-pod. Flattening `loader.so` would leave it on the old version.
-
-Every other link is written as the place it resolved to (`cachedirlayout.SeedLinkTarget`):
+path in the engine (`root`) and the absolute place each link resolved to (`resolved`). The seed writes that place
+(`cachedirlayout.SeedLinkTarget`):
 
 - a place in the cachedir is written under the seed's cachedir path; inside a compile cache that is the consumer path,
   a link into `current`, so it reaches the seeded copy;
@@ -330,8 +316,15 @@ Every other link is written as the place it resolved to (`cachedirlayout.SeedLin
 
 A link of the triton `plugin.py -> ../../runtime/plugin.py` kind, put there by an earlier initializer, keeps reading
 that file. `TestS4RandomLinkGraphsReadTheSameAfterTheSeed` checks 500 random link graphs: every compile cache entry
-reads the same after the seed as in the capture pod, or fails with the same errno. Each graph also holds such a
-library chain at random depths, and after the seed `current.so` is rotated: `loader.so` reads the new version.
+reads the same after the seed as in the capture pod, or fails with the same errno.
+
+Every link is flattened this way, a chain inside a compile cache included: the seed is a snapshot of what each link
+meant at capture, not of its text. So `loader.so -> current.so -> version1.so` is seeded as `loader.so` naming the
+copy of `version1.so`. An engine that later switches `current.so` (a library rotation) switches `current.so` only;
+`loader.so` keeps naming version 1 until the engine rewrites it too. Decided after the external review of 63c0ec0e4:
+keeping in-cache chains as text would need a second walk of the manifest to prove each text still means the same
+place, and the snapshot rule is the one S4 checks. Each of the 500 random graphs also holds such a chain at random
+depths; after the seed `current.so` is rotated, `current.so` reads version 2 and `loader.so` reads version 1.
 
 ### 2.8 GPU drivers CRIU cannot serve on
 

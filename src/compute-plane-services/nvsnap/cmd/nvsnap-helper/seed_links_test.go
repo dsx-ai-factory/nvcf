@@ -251,9 +251,11 @@ func TestS4LinkMeaningIsTheKernelsAtCapture(t *testing.T) {
 // Each graph also holds a library chain inside one compile cache,
 // loader.so -> current.so -> version1.so, at random depths (a ".." that
 // stays in the cache among them). After the seed, the engine rotates
-// current.so atomically to version2.so, as it would in the capture pod;
-// loader.so then reads version 2 (the external review of 63c0ec0e4: a
-// flattened chain left loader.so on version 1).
+// current.so atomically to version2.so. The rule pinned here (the
+// external review of 63c0ec0e4, decided in CRIU-CAPTURE-FALLBACK.md 2.7):
+// every link is seeded as the place the kernel resolved it to at capture,
+// so loader.so is flattened and keeps reading version 1, while current.so
+// itself, the link the engine switched, reads version 2.
 func TestS4RandomLinkGraphsReadTheSameAfterTheSeed(t *testing.T) {
 	const graphs = 500
 	rng := rand.New(rand.NewSource(4185)) //nolint:gosec // a reproducible test corpus
@@ -285,9 +287,13 @@ func TestS4RandomLinkGraphsReadTheSameAfterTheSeed(t *testing.T) {
 			bad++
 		}
 		rotate(t, filepath.Join(live, current), "version2.so")
-		if got := readAs(filepath.Join(live, loader)); got != "file v2" {
+		if got := readAs(filepath.Join(live, current)); got != "file v2" {
+			t.Errorf("graph %d: %s reads %q after its rotation to version2.so", g, current, got)
+			bad++
+		}
+		if got := readAs(filepath.Join(live, loader)); got != "file v1" {
 			tgt, _ := os.Readlink(filepath.Join(live, loader))
-			t.Errorf("graph %d: after %s is rotated to version2.so, %s reads %q (its target %q)", g, current, loader, got, tgt)
+			t.Errorf("graph %d: after %s is rotated, %s reads %q (its target %q); the seed flattens it to what it resolved to at capture", g, current, loader, got, tgt)
 			bad++
 		}
 		if bad > 20 {

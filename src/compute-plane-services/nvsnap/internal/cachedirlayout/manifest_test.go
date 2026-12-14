@@ -127,7 +127,7 @@ func TestSeedLinkTarget(t *testing.T) {
 		"c": "/seed",
 		"d": "w",
 	} {
-		if got := SeedLinkTarget(l, m, "/seed", Consumers()); got != want {
+		if got := SeedLinkTarget(l, m, "/seed"); got != want {
 			t.Errorf("%s: %q, want %q", l, got, want)
 		}
 	}
@@ -146,94 +146,5 @@ func TestSeedLinkTarget(t *testing.T) {
 		if err := CheckManifest(m, Consumers()); err == nil {
 			t.Errorf("%s: accepted", name)
 		}
-	}
-}
-
-// KeepsText (the external review of 63c0ec0e4, a rotated library): a link
-// keeps its captured text only when walking that text over the manifest
-// stays in its own compile cache and ends where the kernel resolved it at
-// capture. Then a chain of links stays a chain in the seed.
-func TestKeepsText(t *testing.T) {
-	const ti = "cache/torchinductor"
-	base := func() Manifest {
-		return Manifest{Format: ManifestFormat, Root: "/opt/nvsnap",
-			Dirs:  []string{"cache", ti, ti + "/lib", ti + "/sub", "cache/.triton", "cache/.triton/cache"},
-			Files: []ManifestFile{{Path: ti + "/lib/version1.so"}, {Path: ti + "/lib/version2.so"}, {Path: "cache/.triton/cache/k.so"}},
-			Links: map[string]string{
-				ti + "/lib/current.so": "version1.so",
-				ti + "/loader.so":      "lib/current.so",
-				ti + "/sub/up.so":      "../lib/current.so",
-				ti + "/sub/dir":        "../lib",
-				ti + "/viadir.so":      "sub/dir/version2.so",
-				ti + "/out.so":         "../.triton/cache/k.so",
-				ti + "/abs.so":         "/opt/nvsnap/" + ti + "/lib/version1.so",
-				ti + "/viaabs.so":      "abs.so",
-				ti + "/missing.so":     "lib/nothere.so",
-				ti + "/afterfile.so":   "lib/version1.so/x",
-				ti + "/loop.so":        "loop2.so",
-				ti + "/loop2.so":       "loop.so",
-				ti + "/updown.so":      "sub/dir/../version1.so",
-			},
-			Resolved: map[string]string{
-				ti + "/lib/current.so": "/opt/nvsnap/" + ti + "/lib/version1.so",
-				ti + "/loader.so":      "/opt/nvsnap/" + ti + "/lib/version1.so",
-				ti + "/sub/up.so":      "/opt/nvsnap/" + ti + "/lib/version1.so",
-				ti + "/sub/dir":        "/opt/nvsnap/" + ti + "/lib",
-				ti + "/viadir.so":      "/opt/nvsnap/" + ti + "/lib/version2.so",
-				ti + "/out.so":         "/opt/nvsnap/cache/.triton/cache/k.so",
-				ti + "/abs.so":         "/opt/nvsnap/" + ti + "/lib/version1.so",
-				ti + "/viaabs.so":      "/opt/nvsnap/" + ti + "/lib/version1.so",
-				ti + "/missing.so":     "/opt/nvsnap/" + ti + "/lib/nothere.so",
-				ti + "/afterfile.so":   "/opt/nvsnap/" + ti + "/lib/version1.so/x",
-				ti + "/loop.so":        "/opt/nvsnap/" + ti + "/loop.so",
-				ti + "/loop2.so":       "/opt/nvsnap/" + ti + "/loop2.so",
-				// sub/dir is a link to lib: ".." after it is ti, not sub.
-				ti + "/updown.so": "/opt/nvsnap/" + ti + "/version1.so",
-			},
-		}
-	}
-	m := base()
-	for l, want := range map[string]bool{
-		ti + "/lib/current.so": true,
-		ti + "/loader.so":      true,
-		ti + "/sub/up.so":      true,  // ".." that stays in the cache
-		ti + "/sub/dir":        true,  // to a directory
-		ti + "/viadir.so":      true,  // through a link to a directory
-		ti + "/out.so":         false, // leaves its compile cache
-		ti + "/abs.so":         false, // absolute
-		ti + "/viaabs.so":      false, // through an absolute link
-		ti + "/missing.so":     false, // dangling
-		ti + "/afterfile.so":   false, // more after a file
-		ti + "/loop.so":        false, // a loop
-		ti + "/updown.so":      false, // ".." after a link is the link target's parent: not in the manifest
-	} {
-		if got := KeepsText(l, m, Consumers()); got != want {
-			t.Errorf("%s: KeepsText %v, want %v", l, got, want)
-		}
-		seeded := SeedLinkTarget(l, m, "/seed", Consumers())
-		if want && seeded != m.Links[l] {
-			t.Errorf("%s: written %q, want its text %q", l, seeded, m.Links[l])
-		}
-		if !want && seeded == m.Links[l] {
-			t.Errorf("%s: written as its text %q, which does not keep its meaning", l, seeded)
-		}
-	}
-	// The manifest disagrees with the kernel's resolution at capture: not
-	// kept, written as the kernel's place.
-	m = base()
-	m.Resolved[ti+"/loader.so"] = "/opt/nvsnap/" + ti + "/lib/version2.so"
-	if KeepsText(ti+"/loader.so", m, Consumers()) {
-		t.Error("a link kept its text though the kernel resolved it elsewhere at capture")
-	}
-	// No resolution recorded, or no root: not kept.
-	m = base()
-	delete(m.Resolved, ti+"/loader.so")
-	if KeepsText(ti+"/loader.so", m, Consumers()) {
-		t.Error("a link with no recorded resolution kept its text")
-	}
-	m = base()
-	m.Root = ""
-	if KeepsText(ti+"/loader.so", m, Consumers()) {
-		t.Error("a link of a manifest with no root kept its text")
 	}
 }
