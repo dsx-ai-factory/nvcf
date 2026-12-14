@@ -29,6 +29,8 @@ go_test(
         "reaper_test.go",
         "record_guard_test.go",
     ],
+    # record_guard_test.go reads the package's sources.
+    data = [":go_srcs"],
     embed = [":modelvolume"],
     deps = [
         "//src/compute-plane-services/nvsnap/internal/report",

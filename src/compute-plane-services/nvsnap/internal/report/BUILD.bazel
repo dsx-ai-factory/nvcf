@@ -14,5 +14,7 @@ go_test(
         "msg_compile_test.go",
         "report_test.go",
     ],
+    # msg_compile_test.go type-checks its snippets against report.go.
+    data = ["report.go"],
     embed = [":report"],
 )

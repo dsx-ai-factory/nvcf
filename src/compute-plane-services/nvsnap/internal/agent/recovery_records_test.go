@@ -65,6 +65,9 @@ func TestRecoveryRecordsOutliveARootChange(t *testing.T) {
 	fset := token.NewFileSet()
 	var files []*ast.File
 	srcs, _ := filepath.Glob("*.go")
+	if len(srcs) < 50 {
+		t.Fatalf("%d agent source files found: this check needs the package's sources (data :go_srcs under bazel)", len(srcs))
+	}
 	for _, f := range srcs {
 		if strings.HasSuffix(f, "_test.go") {
 			continue

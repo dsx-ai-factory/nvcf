@@ -135,6 +135,11 @@ func agentFiles(t *testing.T, fset *token.FileSet) []*ast.File {
 		}
 		files = append(files, f)
 	}
+	// Under bazel the sources are the test's data (:go_srcs): with none,
+	// every guard on them would pass on nothing.
+	if len(files) < 50 {
+		t.Fatalf("%d agent source files found: the guards need the package's sources (data :go_srcs under bazel)", len(files))
+	}
 	return files
 }
 

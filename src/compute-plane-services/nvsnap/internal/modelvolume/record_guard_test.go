@@ -36,6 +36,19 @@ func TestFailureRecord_TakesOnlySafe(t *testing.T) {
 		}
 		files = append(files, f)
 	}
+	// Under bazel the sources are the test's data (:go_srcs); without them,
+	// or without RecordFailure, the guard would pass on nothing.
+	found := false
+	for _, f := range files {
+		for _, d := range f.Decls {
+			if fd, ok := d.(*ast.FuncDecl); ok && fd.Name.Name == "RecordFailure" {
+				found = true
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("RecordFailure not found in %d source files (data :go_srcs under bazel)", len(files))
+	}
 	if v := recordGuardViolations(fset, files); len(v) > 0 {
 		t.Errorf("%d violations:\n%s", len(v), strings.Join(v, "\n"))
 	}
