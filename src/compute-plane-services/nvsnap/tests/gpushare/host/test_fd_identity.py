@@ -40,6 +40,7 @@ Run: python3 -I tests/gpushare/host/test_fd_identity.py
 """
 
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -222,6 +223,7 @@ static long probe_syscall(long nr, ...)
 #include <linux/seccomp.h>
 #include <sys/ptrace.h>
 #include <sys/resource.h>
+#include <sys/timerfd.h>
 #include <sys/wait.h>
 
 #ifndef GPUSHARE_KEEPER_THREAD
@@ -714,6 +716,36 @@ int main(int argc, char **argv)
         void_now(rep, sizeof(rep));
         sp(rep); sp(r2);
         printf("copy_voided=%d whose=%s key=%llu void=%s\n", is(a, "/dev/null"), r2, key, rep);
+        return 0;
+    }
+    if (!strcmp(c, "r1")) {
+        /* R2 (#4188 with #4189): after "release" answered ("void" armed),
+         * before the freeze, an app thread opens a verbs device (R1=open:
+         * the first one, so nothing fenced NCCL's verbs at "quiesce"; nccl:
+         * with NCCL's verbs fenced and released), or maps one and closes
+         * its file (map). "void" must fail, never answer ok; armed still,
+         * so a "void" sent again fails too. none: nothing of RDMA, ok. */
+        const char *how = getenv("R1") ? getenv("R1") : "none";
+        char p[512];
+        snprintf(p, sizeof(p), "%s/uverbs0", getenv("IBDIR"));
+        if (exp_fd(7) < 0) return 3;
+        int fd = strcmp(how, "none") ? open(p, O_RDWR | O_CLOEXEC) : -2;
+        if (fd == -1) return 3;
+        if (!strcmp(how, "map")) {
+            if (mmap(NULL, 4096, PROT_READ, MAP_SHARED, fd, 0) == MAP_FAILED) return 3;
+            close(fd);
+        }
+        if (!strcmp(how, "nccl")) __atomic_store_n(&ibv_fenced_here, 1, __ATOMIC_SEQ_CST);
+        if (!strcmp(how, "devx")) {  /* a DEVX channel left (the probe names timerfds so) */
+            close(fd);
+            if (timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC) < 0) return 3;
+        }
+        void_now(rep, sizeof(rep));
+        sp(rep);
+        int armed = __atomic_load_n(&void_armed, __ATOMIC_SEQ_CST);
+        if (frozen_request("void 0", r2, sizeof(r2))) snprintf(r2, sizeof(r2), "err frozen request failed");
+        sp(r2);
+        printf("void=%s armed_after=%d again=%s doomed=%d\n", rep, armed, r2, ibv_doomed_here);
         return 0;
     }
     if (!strcmp(c, "t8")) {
@@ -1957,7 +1989,13 @@ class FdIdentity(unittest.TestCase):
                 f.write(text)
         subprocess.run(["gcc", "-shared", "-fPIC", "-o", os.path.join(t, "libcuda.so.1"), os.path.join(t, "stub.c")],
                        check=True)
-        subprocess.run(["gcc", "-O2", "-rdynamic", "-I", SRC, "-I", CUDA_INC, "-o", os.path.join(t, "probe"),
+        # R2: the fence in "void" counts files under ib/ as RDMA devices.
+        os.mkdir(os.path.join(t, "ib"))
+        with open(os.path.join(t, "ib", "uverbs0"), "wb") as f:
+            f.write(b"\0" * 4096)
+        subprocess.run(["gcc", "-O2", "-rdynamic", "-I", SRC, "-I", CUDA_INC,
+                        '-DGPUSHARE_RDMA_DIR="%s/"' % os.path.join(t, "ib"),
+                        '-DGPUSHARE_DEVX_EVENT="anon_inode:[timerfd]"', "-o", os.path.join(t, "probe"),
                         os.path.join(t, "probe.c"), os.path.join(t, "libcuda.so.1"), "-Wl,-rpath," + t, "-ldl",
                         "-lpthread"], check=True)
         subprocess.run(["gcc", "-shared", "-fPIC", "-o", os.path.join(t, "libslow.so"), os.path.join(t, "slow.c"),
@@ -2024,6 +2062,64 @@ class FdIdentity(unittest.TestCase):
                         out["void"].startswith("err_keeper_broken"), out)
         self.assertEqual(out["whose"], "err_unproven", out)
         self.assertEqual(out["key"], "0", out)
+
+    # R2, a merge condition of #4188 with #4189: release's fence runs again
+    # as the last step of "void", with the app's threads frozen. A verbs
+    # device first opened between "quiesce" and the freeze (#4189's
+    # residual R1), or any RDMA file or mapping made after "release"
+    # answered, fails "void": never success.
+    def r1(self, how):
+        return self.probe("r1", R1=how, IBDIR=os.path.join(self.tmp, "ib"))
+
+    def test_r2_void_with_nothing_of_rdma_left_passes(self):
+        out = self.r1("none")
+        self.assertTrue(out["void"].startswith("ok"), out)
+        self.assertEqual(out["armed_after"], "0", out)
+
+    def test_r2_verbs_device_opened_before_the_freeze_fails_void(self):
+        out = self.r1("open")
+        self.assertTrue(out["void"].startswith("err_1_RDMA_device_file(s)_open,_0_mapped,_0_DEVX_channel_file(s)_at_"
+                                               "\"void\""), out)
+        self.assertEqual(out["armed_after"], "1", out)  # never "ok not released" after this
+        self.assertFalse(out["again"].startswith("ok"), out)
+        self.assertEqual(out["doomed"], "0", out)  # NCCL's verbs were not fenced: they run again
+
+    def test_r2_rdma_mapping_left_after_its_file_closed_fails_void(self):
+        out = self.r1("map")
+        self.assertTrue(out["void"].startswith("err_0_RDMA_device_file(s)_open,_1_mapped,_0_DEVX_channel_file(s)_at_"
+                                               "\"void\""), out)
+        self.assertFalse(out["again"].startswith("ok"), out)
+
+    def test_r2_devx_channel_left_fails_void(self):
+        # Release's fence counts DEVX channel files but does not refuse on
+        # them (UCX drops them with its contexts); none may be left for the
+        # dump: "void" fails on one.
+        out = self.r1("devx")
+        self.assertTrue(out["void"].startswith("err_0_RDMA_device_file(s)_open,_0_mapped,_1_DEVX_channel_file(s)"), out)
+        self.assertFalse(out["again"].startswith("ok"), out)
+
+    def test_r2_late_rdma_with_nccls_verbs_released_dooms_the_process(self):
+        out = self.r1("nccl")
+        self.assertTrue(out["void"].startswith("err_1_RDMA_device_file(s)_open"), out)
+        self.assertIn("this_process_cannot_run_again", out["void"], out)
+        self.assertEqual(out["doomed"], "1", out)
+
+    def test_r2_frozen_fence_takes_no_lock_and_allocates_nothing(self):
+        # Frozen app threads may hold the allocator's lock, stdio's or the
+        # shim's: the fence in "void" and what it calls use none of them.
+        with open(os.path.join(SRC, "gpushare.c")) as f:
+            src = f.read()
+        bad = re.compile(r"\b(malloc|calloc|realloc|free|fopen|fclose|fgets|opendir|readdir|closedir|strerror|logf_|"
+                         r"slock|lock_ctl|pthread_mutex_lock|pthread_cond_wait|PUSH|RESERVE|rdma_all|rdma_scan)\s*\(")
+        for fn in ("rdma_frozen_one", "rdma_frozen_maps", "rdma_fence_frozen", "each_entry"):
+            m = re.search(r"\n(?:static )?[^\n;]*\b%s\([^\n]*\)\n\{\n(.*?)\n\}\n" % fn, src, re.S)
+            self.assertIsNotNone(m, fn)
+            self.assertIsNone(bad.search(m.group(1)), "%s: %s" % (fn, bad.search(m.group(1))))
+        # and it is the last step of the armed "void", after the keeper exits
+        body = re.search(r"\nstatic void do_void\(char \*reply, size_t n, const char \*arg\)\n\{\n(.*?)\n\}\n", src,
+                         re.S).group(1)
+        i, k, d = body.find("rdma_fence_frozen("), body.find("KQ_EXIT"), body.find("void_armed, 0")
+        self.assertTrue(0 <= k < i < d, (k, i, d))
 
     def test_t8_void_with_app_threads_running_is_refused(self):
         out = self.probe("t8")

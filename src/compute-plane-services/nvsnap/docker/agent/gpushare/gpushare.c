@@ -3302,6 +3302,7 @@ static void void_one(const char *name, int dirfd, void *arg)
  * keeper drops every reference and exits. Takes neither mu nor kmu: a
  * frozen app thread may hold them. */
 static void refuse_unkept(char *reply, size_t n);
+static int rdma_fence_frozen(char *reply, size_t n);
 static void do_void(char *reply, size_t n, const char *arg)
 {
     char why[96];
@@ -3369,6 +3370,10 @@ static void do_void(char *reply, size_t n, const char *arg)
         __atomic_store_n(&keep_tid, 0, __ATOMIC_SEQ_CST);
         __atomic_store_n(&kcmp_state, 0, __ATOMIC_SEQ_CST);
     }
+    /* Last, frozen: no RDMA file or mapping may be left for the dump (R2).
+     * A failure leaves "void" armed: a "void" sent again fences again, and
+     * never answers "ok not released". */
+    if (rdma_fence_frozen(reply, n)) return;
     __atomic_store_n(&void_armed, 0, __ATOMIC_SEQ_CST);
     kset(KS_NONE, kt ? "dropped by \"void\"" : NULL);
     int k = snprintf(reply, n, "ok %d fd(s) the app kept of its exports pointed at /dev/null", v.nv);
@@ -4194,6 +4199,100 @@ static int rdma_fence(char *reply, size_t n, int early)
     return 1;
 }
 
+/* The fence once more, as the last step of "void" (R2, a merge condition
+ * of #4188 with #4189): the app's threads are frozen, so what it finds
+ * stays as the dump will see it. It closes the gap release's fence leaves
+ * open: a verbs device first opened between "quiesce" and the freeze (an
+ * NCCL that had none open at "quiesce", so nothing fenced its verbs; the
+ * #4189 residual R1), or any RDMA file or mapping made after "release"
+ * answered. Such a file is never success: "void" fails, and the capture
+ * with it. Frozen threads may hold the allocator's lock, stdio's or the
+ * shim's: no malloc, no stdio, no lock, no log. The directory is walked
+ * with getdents (each_entry), links read with readlinkat, and the mappings
+ * read with read(2) into a buffer on the stack. What the release's fence
+ * counts (rdma_all) is counted the same way: device files under
+ * GPUSHARE_RDMA_DIR and verbs event files open, mappings of the devices;
+ * and DEVX channel files, which release's fence leaves (UCX drops them with
+ * its contexts): none may be left for the dump either. */
+struct rfz { int open, devx, err; };
+static void rdma_frozen_one(const char *name, int dirfd, void *arg)
+{
+    struct rfz *z = arg;
+    char l[256];
+    ssize_t k;
+    while ((k = readlinkat(dirfd, name, l, sizeof(l) - 1)) < 0 && errno == EINTR) {}
+    if (k < 0 && errno == ENOENT) return;  /* closed since it was listed (the control thread's own) */
+    if (k <= 0) {
+        if (!z->err) z->err = k < 0 ? errno : EIO;
+        return;
+    }
+    l[k] = 0;
+    if (!strcmp(l, GPUSHARE_DEVX_EVENT) || !strcmp(l, GPUSHARE_DEVX_CMD)) z->devx++;
+    else if (!strncmp(l, GPUSHARE_RDMA_DIR, sizeof(GPUSHARE_RDMA_DIR) - 1) || !strcmp(l, GPUSHARE_RDMA_EVENT)) z->open++;
+}
+
+/* Mappings of RDMA devices in GPUSHARE_PROC_SELF/maps: their count, or -1
+ * (errno set). A line longer than the buffer cannot be told: -1. */
+static int rdma_frozen_maps(void)
+{
+    int fd = open(GPUSHARE_PROC_SELF "/maps", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    char b[8192];
+    size_t have = 0;
+    int mapped = 0, err = 0;
+    for (;;) {
+        ssize_t k = read(fd, b + have, sizeof(b) - 1 - have);
+        if (k < 0 && errno == EINTR) continue;
+        if (k < 0) { err = errno; break; }
+        have += (size_t)k;
+        b[have] = 0;
+        char *s = b, *nl;
+        while ((nl = memchr(s, '\n', (size_t)(b + have - s)))) {
+            *nl = 0;
+            mapped += strstr(s, " " GPUSHARE_RDMA_DIR) != NULL;
+            s = nl + 1;
+        }
+        size_t rest = (size_t)(b + have - s);
+        if (k == 0) {  /* the end: a last line without a newline counts too */
+            if (rest) mapped += strstr(s, " " GPUSHARE_RDMA_DIR) != NULL;
+            break;
+        }
+        if (rest == sizeof(b) - 1) { err = EIO; break; }
+        memmove(b, s, rest);
+        have = rest;
+    }
+    close(fd);
+    if (err) { errno = err; return -1; }
+    return mapped;
+}
+
+/* Reply set, 1: an RDMA file or mapping is left, or the scan could not
+ * finish. With NCCL's verbs fenced at "quiesce" and released, this process
+ * never runs again (see release_fenced_out; set without its log). */
+static int rdma_fence_frozen(char *reply, size_t n)
+{
+    struct rfz z = { 0, 0, 0 };
+    int lm = 0;
+    errno = 0;
+    if (each_entry(GPUSHARE_PROC_SELF "/fd", rdma_frozen_one, &z) < 0 && !z.err) z.err = errno ? errno : EIO;
+    if (!z.err && (lm = rdma_frozen_maps()) < 0) z.err = errno ? errno : EIO;
+    if (z.err)
+        snprintf(reply, n, "err cannot read this process's open files (errno %d): RDMA left at \"void\" was not "
+                 "looked for", z.err);  /* no strerror: its message catalog may lock */
+    else if (z.open || lm || z.devx)
+        snprintf(reply, n, "err %d RDMA device file(s) open, %d mapped, %d DEVX channel file(s) at \"void\" (opened "
+                 "or mapped after \"release\" answered, or a verbs device first opened between \"quiesce\" and the "
+                 "freeze); CRIU cannot dump them", z.open, lm, z.devx);
+    else
+        return 0;
+    if (__atomic_load_n(&ibv_fenced_here, __ATOMIC_SEQ_CST)) {
+        __atomic_store_n(&ibv_doomed_here, 1, __ATOMIC_SEQ_CST);
+        size_t k = strlen(reply);
+        snprintf(reply + k, n - k, "; NCCL's verbs are released: this process cannot run again (replace it)");
+    }
+    return 1;
+}
+
 /* nvsnap_rdma_users.c: the objects that link libibverbs; NCCL GIN or RMA
  * in use, or a net plugin holding RDMA (outside the state lock: they
  * resolve addresses); NIC doorbells registered for GPU access (the state
@@ -4993,7 +5092,8 @@ static void do_release(char *reply, size_t n, const char *args)
         snprintf(reply, n, "err release: import event (slot %d) is in use and its number could not be given the wake (%s): "
                  "the GPU device file stays open there until the call using it returns", ev_bad, strerror(ev_err));
     /* The fence again, last: what was opened or mapped while the memory
-     * went. "ok" only with nothing left that CRIU cannot dump. */
+     * went. "ok" only with nothing left that CRIU cannot dump. "void"
+     * runs it once more with the app's threads frozen (R2). */
     else if (r == CUDA_SUCCESS && rdma_fence(reply, n, 0))
         release_fenced_out(nccl, reply, n);
     else if (r == CUDA_SUCCESS)
