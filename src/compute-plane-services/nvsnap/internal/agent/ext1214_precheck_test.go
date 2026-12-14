@@ -97,3 +97,35 @@ func TestOrdinaryCachedirCapturePrecheckAsksAgainWhenThePodCannotBeRead(t *testi
 		t.Errorf("again=%v err=%v, want asked again with an error", again, err)
 	}
 }
+
+// The P1 fix holds only if the agent wires it: the watcher the agent
+// builds in cachedir mode captures only the cachedir and judges the pod
+// with the live check first. Every cachedir-mode hook of the agent's
+// watcher is checked here: Capturer.CacheDir and Precheck.
+func TestAgentRootfsWatcherWiresTheCachedirHooks(t *testing.T) {
+	defer func(r, p string) { cachedirPodsRoot, cachedirProcRoot = r, p }(cachedirPodsRoot, cachedirProcRoot)
+	a, _ := fallbackAgent(t)
+	cfg := RootfsCaptureConfig{Enabled: true, PodCacheDir: "/opt/nvsnap"}
+	a.config.RootfsCapture = cfg
+	w := a.rootfsWatcher(nil, a.kubeClient, cfg)
+	if w.Capturer == nil || w.Capturer.CacheDir != "/opt/nvsnap" {
+		t.Fatalf("the capturer does not take only the cachedir: %+v", w.Capturer)
+	}
+	if w.Precheck == nil {
+		t.Fatal("the cachedir-mode watcher runs no precheck")
+	}
+	// The real check: the reviewer's envFrom ConfigMap pod is refused.
+	pod := hostilePod(t, nil, func(vol string) {
+		plant(t, filepath.Join(vol, filepath.FromSlash("cache/torchinductor/token")), hostileToken)
+	})
+	pod.Spec.Containers[0].EnvFrom = []corev1.EnvFromSource{{ConfigMapRef: &corev1.ConfigMapEnvSource{LocalObjectReference: corev1.LocalObjectReference{Name: "hf"}}}}
+	fakeProcs(t, pod, []string{"TORCHINDUCTOR_CACHE_DIR=/opt/nvsnap/cache/torchinductor", "HF_TOKEN_PATH=/opt/nvsnap/cache/torchinductor/token"})
+	servePod(t, a, pod)
+	if again, err := w.Precheck(context.Background(), pod); err == nil || again {
+		t.Errorf("the watcher's precheck: again=%v err=%v, want refused", again, err)
+	}
+	// Whole-rootfs mode (opt-in, no cachedir) has no cachedir to judge.
+	if w := a.rootfsWatcher(nil, a.kubeClient, RootfsCaptureConfig{Enabled: true, AllowWholeRootfs: true}); w.Precheck != nil || w.Capturer.CacheDir != "" {
+		t.Errorf("whole-rootfs mode: precheck set %v, cache dir %q", w.Precheck != nil, w.Capturer.CacheDir)
+	}
+}
