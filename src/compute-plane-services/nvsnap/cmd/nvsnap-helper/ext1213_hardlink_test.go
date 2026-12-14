@@ -70,6 +70,30 @@ func TestSeedMergeLeavesInodesItDidNotCreate(t *testing.T) {
 	}
 }
 
+// Opening to every user skips a file with more than one link even when
+// it counts as made in this run: another name links to it, possibly from
+// outside the cachedir.
+func TestOpenToAllLeavesAFileWithMoreThanOneLink(t *testing.T) {
+	base := t.TempDir()
+	dst := filepath.Join(base, "cachedir")
+	writeTree(t, dst, map[string]string{"f": "f", "one": "one"})
+	if err := os.Link(filepath.Join(dst, "f"), filepath.Join(base, "outside")); err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range []string{"f", "one"} {
+		if err := os.Chmod(filepath.Join(dst, f), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	openToAll(dst, everyInode(t, dst))
+	if fi, err := os.Stat(filepath.Join(base, "outside")); err != nil || fi.Mode().Perm() != 0o600 {
+		t.Errorf("the file linked from outside: %v (%v), want 0600", fi.Mode().Perm(), err)
+	}
+	if fi, err := os.Stat(filepath.Join(dst, "one")); err != nil || fi.Mode().Perm() != 0o644 {
+		t.Errorf("a made file of one link: %v (%v), want 0644", fi.Mode().Perm(), err)
+	}
+}
+
 // everyInode is the set of every inode under root, root included: as if
 // the helper had made them all in this run.
 func everyInode(t *testing.T, root string) inodes {

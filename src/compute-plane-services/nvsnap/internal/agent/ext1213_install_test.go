@@ -108,3 +108,32 @@ func TestCachedirOlderDownloadNeverReplacesACompletedRecapture(t *testing.T) {
 func recordNames(gen string) func() (string, error) {
 	return func() (string, error) { return gen, nil }
 }
+
+// An install whose record, read under the lock, no longer names the
+// download (released, or another node's newer capture this node does not
+// hold) installs nothing: the directory does not get the download and
+// nothing is marked.
+func TestCachedirInstallRefusesADownloadTheRecordNoLongerNames(t *testing.T) {
+	for name, now := range map[string]string{"released": "", "another generation": "0123456789abcdef"} {
+		t.Run(name, func(t *testing.T) {
+			a := bundleAgent(t)
+			id := webhook.FallbackCaptureID("k", 0)
+			other := bundleAgent(t)
+			other.config.NodeName = "other"
+			src := cacheTree(t)
+			if _, err := other.writeCachedirCapture(src, src, id, nil); err != nil {
+				t.Fatal(err)
+			}
+			staged := filepath.Join(other.config.CheckpointDir, id)
+			if err := a.installStagedCachedir(id, staged, genOf(t, staged), recordNames(now)); err == nil {
+				t.Fatal("installed a download the record no longer names")
+			}
+			if gen, err := cachedirGeneration(filepath.Join(a.config.CheckpointDir, id)); err == nil {
+				t.Errorf("the directory holds generation %.12s, the record names %q", gen, now)
+			}
+			if m := markedGen(t, a, id); m != "" {
+				t.Errorf("marked %.12s, a download the record no longer names", m)
+			}
+		})
+	}
+}
