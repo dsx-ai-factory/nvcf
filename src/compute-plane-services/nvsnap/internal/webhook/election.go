@@ -99,7 +99,12 @@ func (m *Mutator) electionPatches(ctx context.Context, pod *corev1.Pod) ([]Patch
 	// volume the capturer reads (rootfsonly.CachedirVolume, the capturer's
 	// own rule). One whose cachedir volume is a sidecar's, or that mounts
 	// one of its own elsewhere, would hold the lease and never capture.
-	probe, err := applyPatchOps(pod, m.cacheDirCapturePatchesFor(ctx, pod, true))
+	// The decoration judged here is the one the leader gets: nothing it
+	// reads (a ConfigMap of the pod's env) is read again after the
+	// election, where a failed read would leave a leader that cannot be
+	// captured.
+	capture := m.cacheDirCapturePatchesFor(ctx, pod, true)
+	probe, err := applyPatchOps(pod, capture)
 	if err != nil {
 		return nil, fmt.Errorf("judge the capture decoration: %w", err)
 	}
@@ -117,7 +122,7 @@ func (m *Mutator) electionPatches(ctx context.Context, pod *corev1.Pod) ([]Patch
 		patches := mp.stamp(hash, election.RoleLeader, cc)
 		patches = append(patches, mp.annotation(election.ElectionIDAnnotation, id)...)
 		patches = append(patches, mp.label(CaptureLabel, "true")...)
-		patches = append(patches, m.cacheDirCapturePatchesFor(ctx, pod, true)...)
+		patches = append(patches, capture...)
 		log.WithField("election_id", id).Info("election: leader; capture decoration applied")
 		return patches, nil
 	case election.RoleFollower:
