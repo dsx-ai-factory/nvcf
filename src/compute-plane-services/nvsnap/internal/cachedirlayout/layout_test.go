@@ -7,7 +7,7 @@ import "testing"
 
 func TestCredentialFile(t *testing.T) {
 	for rel, want := range map[string]bool{
-		"token": true, "stored_tokens": true, "model/token": true, "model/stored_tokens": true,
+		"token": true, "stored_tokens": true, "model/token": true, "model/stored_tokens": true, "model/x/token": true, "model/huggingface/stored_tokens": true,
 		"cache/.cache/huggingface/token": true, "home/.huggingface/token": true,
 		"cache/.netrc": true, ".netrc": true, "a/b/.git-credentials": true,
 		".docker/config.json": true, "cache/.docker/config.json": true, "cache/.ngc/config": true, ".ngc/config": true,

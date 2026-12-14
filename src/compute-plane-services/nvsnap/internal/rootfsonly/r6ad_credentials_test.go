@@ -21,7 +21,7 @@ import (
 func TestCachedirCaptureLeavesOutCredentialFiles(t *testing.T) {
 	env := newOrchTestEnv(t)
 	env.addProc(t, env.upperdirMountinfo())
-	creds := []string{"model/token", "model/stored_tokens", "token", "cache/.netrc", ".git-credentials",
+	creds := []string{"model/token", "model/stored_tokens", "model/hf/token", "token", "cache/.netrc", ".git-credentials",
 		"cache/.cache/huggingface/token", ".docker/config.json", ".aws/credentials",
 		".config/gcloud/application_default_credentials.json"}
 	kept := []string{"cache/torchinductor/k.py", "model/hub/models--x/config.json", "hf_modules/mod.py", "cache/.triton/cache/x/token.json"}
