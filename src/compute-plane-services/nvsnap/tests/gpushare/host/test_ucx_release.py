@@ -25,6 +25,9 @@ worker's control socket. It checks that
     "quiesce" and "release" each refuse the release, untouched, and a rank
     without NCCL runs on after the rollback; regular files opened at those
     times refuse nothing. Every "ok" release is checked against procfs;
+  * an mx pause with UCX contexts held passes with the app's RDMA file
+    beside UCX's (they cannot be told apart), and the fence then refuses
+    that file; with no UCX context held, the pause refuses it;
   * "load" makes the context, worker, active-message handler and memory
     registration again, and UCX work runs at "remap" or "resume"; the
     event fd number the app polls stays valid and is the new worker's;
@@ -895,6 +898,12 @@ int plugin(char c, char *out, size_t n)
         if (fd >= 0) close(fd);
     }
     else if (c == '+') s = open(getenv("PLAIN"), O_RDONLY | O_CLOEXEC) < 0;  /* a regular file, no device */
+    else if (c == ',') {                                            /* a context made and cleaned up: none held after */
+        ucp_params_t up = { .field_mask = UCP_PARAM_FIELD_FEATURES, .features = UCP_FEATURE_WAKEUP };
+        ucp_context_h t;
+        s = ucp_init(&up, NULL, &t);
+        if (!s) ucp_cleanup(t);
+    }
     else if (c == 'J') cbx_recycle = 1;                           /* the cancel callback recycles the dup's number */
     else if (c == 'N') {                                            /* does the pipe at the dup's number carry data? */
         char x = 'p', y = 0;
@@ -2618,6 +2627,33 @@ class UcxRelease(unittest.TestCase):
         self.assertTrue(self.ctl("load").startswith("ok"))
         self.assertTrue(self.ctl("remap").startswith("ok"))
         self.assertTrue(self.ctl("resume").startswith("ok"))
+
+    def probe_pause_then_fence(self, kind):
+        # An mx pause (no Python here: "ok no Python", then the RDMA count)
+        # with UCX contexts held passes: UCX's file cannot be told from the
+        # app's, so the count refuses nothing. The app's file is then
+        # refused by release's fence.
+        self.start_rank(kind)
+        self.assertTrue(self.do("|").startswith("0 "))  # the app's RDMA file, beside UCX's
+        rep = self.ctl("mx pause")
+        self.assertEqual(rep, "ok no Python; 2 RDMA device file(s) open, 0 mapped, with UCX contexts held "
+                              "(release's fence decides)", rep)
+        self.refused_and_left(kind, (1, 0))
+
+    def test_fence_ucx_only_a_pause_with_ucx_held_passes_and_the_fence_refuses(self):
+        self.probe_pause_then_fence("ucx")
+
+    def test_fence_nccl_ucx_a_pause_with_ucx_held_passes_and_the_fence_refuses(self):
+        self.probe_pause_then_fence("nccl+ucx")
+
+    def test_fence_without_ucx_contexts_a_pause_refuses_the_apps_rdma(self):
+        # The same file with no UCX context: nothing to wait for, the pause
+        # refuses it (the skip is only for held UCX contexts).
+        self.start()
+        self.assertEqual(self.do(","), "0 live=0,0,0,0,0,0 uaf=0")  # UCX was used (the control socket is up)
+        self.assertTrue(self.do("|").startswith("0 "))
+        rep = self.ctl("mx pause")
+        self.assertEqual(rep, "err 1 RDMA device file(s) still open, 0 mapped (no Python): CRIU cannot dump them", rep)
 
     def test_fence_ucx_only_a_file_opened_during_ucx_init_refuses(self):
         self.probe_init_open("ucx")
