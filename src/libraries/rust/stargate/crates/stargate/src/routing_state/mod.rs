@@ -177,8 +177,8 @@ impl StargateState {
             current_models,
             Instant::now(),
         );
-        // A model can get requests from its first advertisement, before it has
-        // a backend, so its failure series start at 0 here.
+        // An advertised target reads 0, not absent, on its failure series even
+        // before it has a backend that could count a failure.
         self.routing.init_target_series(routing_key, &added_models);
         let removed_targets: HashSet<RoutingTargetKey> = removed_models
             .iter()
