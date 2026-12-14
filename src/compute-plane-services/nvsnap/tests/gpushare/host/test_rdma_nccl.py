@@ -438,6 +438,13 @@ ssize_t read(int fd, void *b, size_t n)
     }
     return syscall(SYS_read, fd, b, n);
 }
+/* A fortified build (_FORTIFY_SOURCE) calls this for a read whose length
+ * is not a constant, as rdma_frozen_maps' is. */
+ssize_t __read_chk(int fd, void *b, size_t n, size_t buflen)
+{
+    if (n > buflen) abort();
+    return read(fd, b, n);
+}
 """
 
 # A worker for the end-to-end cases: the library preloaded, the fake
