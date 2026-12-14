@@ -577,7 +577,8 @@ func (a *Agent) scanFailedRun(ctx context.Context, pod *corev1.Pod, container st
 	}
 	now, ok := a.liveRestartCount(ctx, pod, container)
 	if ok && now == want+1 && run == runCurrent {
-		if again := a.scanTenantLog(ctx, pod, container, runPrevious); again.Err.IsZero() {
+		id := runIDOf(pod, container, runCurrent)
+		if again := a.scanTenantLogForID(ctx, pod, container, runPrevious, id); again.Err.IsZero() {
 			s, want = again, want+1
 			s.Pointer.RestartCount = want
 			now, ok = a.liveRestartCount(ctx, pod, container)

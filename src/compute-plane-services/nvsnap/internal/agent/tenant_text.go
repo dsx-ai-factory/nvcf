@@ -549,6 +549,12 @@ func (t *tenantScanState) keep(k scanKey, s logScan, now time.Time) {
 // run with none is not kept): the evidence and the agent's log of one
 // failure read it once.
 func (a *Agent) scanTenantLog(ctx context.Context, pod *corev1.Pod, container string, run word) logScan {
+	return a.scanTenantLogForID(ctx, pod, container, run, runIDOf(pod, container, run))
+}
+
+// A reread after a restart fetches the previous log for the container
+// that was current in the event. Its ID stays the same as the log moves.
+func (a *Agent) scanTenantLogForID(ctx context.Context, pod *corev1.Pod, container string, run word, want string) logScan {
 	restarts, _ := containerRestartCount(pod, container)
 	s := logScan{Pointer: logPointer{Namespace: kubeNameOf(pod.Namespace), Pod: kubeNameOf(pod.Name), UID: report.UID(string(pod.UID)),
 		Container: kubeNameOf(container), RestartCount: restarts, Run: run}}
@@ -568,9 +574,6 @@ func (a *Agent) scanTenantLog(ctx context.Context, pod *corev1.Pod, container st
 	if known {
 		s.saw(liveRestarts)
 	}
-	// The run pod names (the pod its event came with) is another
-	// container than the live pod's run: what is read is that other run.
-	want := runIDOf(pod, container, run)
 	if want != "" && runIDOf(live, container, run) != want {
 		s.Pointer.Unverified = true
 	}
@@ -649,6 +652,9 @@ func runIDOf(pod *corev1.Pod, container string, run word) string {
 	}
 	for i := range pod.Status.ContainerStatuses {
 		if cs := &pod.Status.ContainerStatuses[i]; cs.Name == container {
+			if ended := cs.State.Terminated; ended != nil && ended.ContainerID != "" {
+				return ended.ContainerID
+			}
 			return cs.ContainerID
 		}
 	}
