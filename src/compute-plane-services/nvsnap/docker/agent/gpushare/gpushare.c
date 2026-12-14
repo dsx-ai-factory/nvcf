@@ -6313,7 +6313,6 @@ static void *ctl_main(void *arg)
      * poll or accept that fails (no fd free for the connection: EMFILE,
      * ENFILE; no memory: ENOMEM, ENOBUFS; an aborted connection) is tried
      * again after 10 ms; the tool's request waits in the queue meanwhile. */
-    int said = 0;
     for (;;) {
         struct pollfd p[2] = { { listen_fd, POLLIN, 0 }, { lease_fd, POLLIN, 0 } };
         int r = poll(p, 2, expiry_pid ? 1000 : -1);
@@ -6326,13 +6325,10 @@ static void *ctl_main(void *arg)
         if (!p[0].revents) continue;
         int s = accept4(listen_fd, NULL, NULL, SOCK_CLOEXEC);
         if (s < 0) {
-            if (errno != EINTR && errno != ECONNABORTED) {
-                if (!said++) logf_("control socket: accept: %s: tried again every 10 ms", strerror(errno));
-                usleep(10000);
-            }
+            /* A full stderr pipe must not block a queued resume or lease expiry. */
+            if (errno != EINTR && errno != ECONNABORTED) usleep(10000);
             continue;
         }
-        said = 0;
         if (peer_ok(s, 0)) serve(s);
         close(s);
     }
