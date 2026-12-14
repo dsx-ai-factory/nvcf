@@ -18,7 +18,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
-use quinn::{Connection, Endpoint, EndpointConfig};
+use quinn::{Connection, ConnectionError, Endpoint, EndpointConfig};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use tracing::{Instrument, info, info_span, warn};
@@ -53,7 +53,9 @@ pub(super) fn spawn_reverse_connection_cleanup(
     registration: Arc<RegistrationGeneration>,
     connection: Connection,
     kind: ReverseConnectionCleanupKind,
+    metrics: &StargateMetrics,
 ) {
+    let closes = metrics.reverse_tunnel_closes_total();
     let inference_server_id = registration.inference_server_id().to_string();
     let closed_id = connection.stable_id();
     let (cleanup_span, closed_message) = match kind {
@@ -76,12 +78,17 @@ pub(super) fn spawn_reverse_connection_cleanup(
     };
     task_tracker.spawn(
         async move {
-            connection.closed().await;
+            let reason = connection.closed().await;
             if registration
                 .tunnel_connections()
                 .remove_connection(closed_id)
             {
-                warn!(inference_server_id = %inference_server_id, "{closed_message}");
+                // Count only closes by the peer or by timeout: shutdown and an h3 close
+                // after a peer protocol error report LocallyClosed.
+                if !matches!(reason, ConnectionError::LocallyClosed) {
+                    closes.inc();
+                }
+                warn!(inference_server_id = %inference_server_id, reason = %reason, "{closed_message}");
             }
         }
         .instrument(cleanup_span),
@@ -182,6 +189,7 @@ impl QuicHttpProxy {
             .context("build relay endpoints")?,
         );
 
+        let dispatch_metrics = metrics.clone();
         if let Some(reloader) = self.config.server_identity_reloader.clone() {
             let status = metrics.tls_identity();
             status.set_validity(reloader.current_validity());
@@ -215,6 +223,7 @@ impl QuicHttpProxy {
             relay_endpoints,
             listen_port: bound_addr.port(),
             task_tracker: tasks.task_tracker(),
+            metrics: dispatch_metrics,
             stop: tasks.shutdown_signal(),
         };
         let listener_tasks = dispatch.task_tracker.clone();
@@ -280,6 +289,7 @@ struct ReverseDispatchContext {
     relay_endpoints: Arc<forwarding::RelayEndpoints>,
     listen_port: u16,
     task_tracker: TaskTracker,
+    metrics: Arc<StargateMetrics>,
     stop: CancellationToken,
 }
 
@@ -340,6 +350,7 @@ async fn dispatch_incoming(
                 &dispatch.proxy,
                 &dispatch.state,
                 &dispatch.task_tracker,
+                &dispatch.metrics,
             )
             .await
         }
@@ -349,6 +360,7 @@ async fn dispatch_incoming(
                 &dispatch.proxy,
                 &dispatch.state,
                 &dispatch.task_tracker,
+                &dispatch.metrics,
             )
             .await
         }
