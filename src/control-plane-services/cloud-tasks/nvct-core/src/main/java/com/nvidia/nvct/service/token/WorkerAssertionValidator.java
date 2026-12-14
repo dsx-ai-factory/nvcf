@@ -73,7 +73,7 @@ public class WorkerAssertionValidator {
             @Value("${nvct.notary.jwt.issuer-uri}") String issuer,
             @Value("${spring.security.oauth2.client.registration.notary.client-id}")
             String subject,
-            // Refresh-scoped; worker assertions are requested with its NVCT audience.
+            // Refresh-scoped; holds the NVCT audience that worker assertions are requested with.
             NotaryAudiencesConfiguration audiences) {
         this.jwtDecoder = jwtDecoder;
         this.jsonMapper = jsonMapper;
