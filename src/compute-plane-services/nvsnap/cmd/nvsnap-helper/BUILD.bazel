@@ -34,6 +34,7 @@ go_test(
         "main_test.go",
         "modelcache_test.go",
         "pidfloor_test.go",
+        "r13c_swapped_link_test.go",
         "r6ad_credentials_test.go",
         "r6ad_dirmode_test.go",
         "s4_repro_test.go",
@@ -79,6 +80,7 @@ go_test(
         "ext1214_mode_test.go",
         "r6ad_credentials_test.go",
         "r6ad_dirmode_test.go",
+        "r13c_swapped_link_test.go",
     ],
     deps = [
         "//src/compute-plane-services/nvsnap/internal/cachedirlayout",

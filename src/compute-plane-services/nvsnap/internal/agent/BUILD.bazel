@@ -318,6 +318,8 @@ go_test(
         "preflight_refusal_identity_test.go",
         "preflight_refusal_test.go",
         "prewarm_test.go",
+        "r13c_old_capture_test.go",
+        "r13c_stale_writer_test.go",
         "r6ad_l2_credentials_test.go",
         "r6ad_model_env_test.go",
         "rails_fetch_test.go",
@@ -696,6 +698,8 @@ go_test(
         "ext1214_sweep_test.go",
         "r6ad_model_env_test.go",
         "r6ad_l2_credentials_test.go",
+        "r13c_old_capture_test.go",
+        "r13c_stale_writer_test.go",
     ],
     env = {"NVSNAP_HELPER_RLOCATION": "$(rlocationpath //src/compute-plane-services/nvsnap/cmd/nvsnap-helper)"},  # keep
     deps = [
