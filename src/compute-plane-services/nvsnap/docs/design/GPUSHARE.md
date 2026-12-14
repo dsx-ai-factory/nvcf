@@ -1010,7 +1010,9 @@ transport keeps one).
 Which RDMA files are NCCL's (the list `quiesce`, the `mx` and `nixl`
 pauses and the net-plugin check leave out) is advisory only, and comes
 from identity: libnvsnap_ibv lists the numbers of the files its contexts
-hold, checked with kcmp, never which files appeared while it ran. A wrong
+hold, checked with kcmp (with kcmp denied from the start: by number, while
+the number still holds a file like the one opened there, as below), never
+which files appeared while it ran. A wrong
 list can only make one of those steps refuse, or let it pass to a later
 check. It never decides that `release` succeeded, and it never picks a
 file to close. UCX's files have no such list: a file that appears while
@@ -1205,7 +1207,8 @@ while it still holds a file like the one opened there: the same `fstat`
 record (`st_dev`, `st_ino`, type and `st_rdev`, so the same verbs device)
 and, for the event file, the same anonymous-inode kind. A file of another
 type or device at the number (a pipe, a socket, an epoll) is not NCCL's:
-`quiesce` and "release" refuse and leave it open (`foreign_files`;
+`quiesce` and "release" refuse, leave it open and taint the process, as
+any number found not NCCL's file does (`foreign_files`;
 `test_rdma_fd_reuse.py`
 `test_kcmp_denied_number_of_another_file_type_refuses_and_stays_open`).
 Another open of the same device, or another event file, at the number
@@ -1557,7 +1560,9 @@ and passes the call on to the caller's UCX copy. No engine code is involved.
   (`fd-identity-unproven`). Where `kcmp` is denied when the keeper starts
   (a seccomp profile), the shim keeps its earlier behaviour: no fd is proven
   the same (as when `kcmp` failed before), NCCL's RDMA files are told by
-  number, nothing is voided, and `void` says `fd-identity-unverified`. If `void` fails, the tool does not roll back (the
+  number (only while the number holds a file of the same `fstat` record
+  and kind: libnvsnap_ibv's `by_number` above; anything else at it is
+  refused, never closed), nothing is voided, and `void` says `fd-identity-unverified`. If `void` fails, the tool does not roll back (the
   copies may be half voided) and reports a failed rollback. Every rollback
   after a successful `release` (a failed lock, a memory refusal, a memory
   vote's abort, a freeze that fails), and a failed `release`, is voided the
