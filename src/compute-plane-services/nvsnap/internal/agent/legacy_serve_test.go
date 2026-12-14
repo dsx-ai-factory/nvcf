@@ -42,6 +42,11 @@ func TestPeerHandlers_RefuseLegacyPrivateDirsLeftBehind(t *testing.T) {
 		write(filepath.Join(ck, "ck1", name, "r", "dump.log"), legacyCanary)
 		write(filepath.Join(cache, "h1", name, "r", "dump.log"), legacyCanary)
 	}
+	// A name that reads plain but resolves into a legacy dir, and a legacy
+	// name that resolves to plain data: each is refused.
+	linkTo(t, legacyDiagnosticsDir, filepath.Join(ck, "ck1", "alias"))
+	write(filepath.Join(ck, "ck2", "r", "plain.log"), "plain")
+	linkTo(t, filepath.Join("..", "ck2"), filepath.Join(ck, "ck3", legacyFailedLogsDir))
 	locked := filepath.Join(ck, legacyRestoreWorkDir, "4242")
 	if err := os.Chmod(locked, 0o500); err != nil {
 		t.Fatal(err)
@@ -77,6 +82,9 @@ func TestPeerHandlers_RefuseLegacyPrivateDirsLeftBehind(t *testing.T) {
 		{"a checkpoint's manifest", a.checkpointManifestHandler, ckv("ck1"), ""},
 		{"a checkpoint's listing", a.listCheckpointFilesHandler, ckv("ck1"), ""},
 		{"the capture's manifest", a.captureManifestHandler, hv, ""},
+		{"a plain name resolving into a legacy dir: listing", a.listCheckpointFilesHandler, ckv("ck1"), "alias/r"},
+		{"a plain name resolving into a legacy dir: file", a.readCheckpointFileHandler, ckv("ck1"), "alias/r/dump.log"},
+		{"a legacy name resolving to plain data: listing", a.listCheckpointFilesHandler, ckv("ck3"), legacyFailedLogsDir + "/r"},
 	}
 	for name := range legacyPrivateNames {
 		reqs = append(reqs,
@@ -86,7 +94,8 @@ func TestPeerHandlers_RefuseLegacyPrivateDirsLeftBehind(t *testing.T) {
 	}
 	for _, q := range reqs {
 		code, body := peerAt(q.h, q.vars, q.path)
-		if strings.Contains(body, legacyCanary) || strings.Contains(body, "dump.log") || strings.Contains(body, "restore.log") {
+		if strings.Contains(body, legacyCanary) || strings.Contains(body, "dump.log") || strings.Contains(body, "restore.log") ||
+			strings.Contains(body, "plain.log") {
 			t.Errorf("%s: %d serves legacy private output: %s", q.name, code, body)
 		}
 		for name := range legacyPrivateNames {
