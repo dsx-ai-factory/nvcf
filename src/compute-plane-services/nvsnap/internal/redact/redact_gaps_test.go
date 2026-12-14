@@ -38,6 +38,11 @@ var gaps = []struct{ name, in string }{
 	{"yaml cookies", "cookies: " + canary + "\n"},
 	{"flag value starting with -", "tool --password -" + canary + " --user bob"},
 	{"flag value starting with --", "tool --token --" + canary},
+	{"secret flag after a secret flag", "tool --password --token " + canary},
+	{"two secret flags, then the value", "tool --a-token --b-password " + canary + " --user bob"},
+	{"secret flag after a secret flag, quoted", "tool --password --token \"two " + canary + "\""},
+	{"secret flag after a secret flag, single quoted", "tool --password --token 'it''s " + canary + "'"},
+	{"secret flag after a secret flag, across lines", "tool --password\n--token\n" + canary + "\n"},
 }
 
 // crlf is each gap case with CRLF line ends, as Windows-made or
@@ -142,5 +147,28 @@ func TestStringCRLFLikeLF(t *testing.T) {
 	}
 	if n < 5 {
 		t.Fatalf("only %d CRLF cases", n)
+	}
+}
+
+// A flag that names a secret masks the next token, unless that token is
+// itself a flag that names a secret: that flag keeps its name and masks
+// its own value. A value starting with "-" is masked; a following flag
+// that names no secret is masked too (--password --user), as accepted.
+func TestFlagValues(t *testing.T) {
+	for in, want := range map[string]string{
+		"tool --password --token " + canary:                     "tool --password --token [REDACTED]",
+		"tool --a-token --b-password " + canary + " --user bob": "tool --a-token --b-password [REDACTED] --user bob",
+		"tool --password -" + canary + " --user bob":            "tool --password [REDACTED] --user bob",
+		"tool --password --user bob":                            "tool --password [REDACTED] bob",
+		"tool --password \"a " + canary + "\" next":             "tool --password \"[REDACTED]\" next",
+		"tool --token 'it''s " + canary + "' next":              "tool --token '[REDACTED]' next",
+		"tool --password\r\n--token\r\n" + canary + "\r\n":      "tool --password\r\n--token\r\n[REDACTED]\r\n",
+		"tool --password x --token y":                           "tool --password [REDACTED] --token [REDACTED]",
+		"tool --password":                                       "tool --password",
+		"--max-tokens 4096 --tokenizer meta/llama":              "--max-tokens 4096 --tokenizer meta/llama",
+	} {
+		if got := String(in); got != want {
+			t.Errorf("String(%q) = %q, want %q", in, got, want)
+		}
 	}
 }

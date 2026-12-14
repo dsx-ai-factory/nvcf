@@ -32,8 +32,9 @@
 //     secret word is taken.
 //
 // What it masks that is not a secret:
-//   - after a flag that names a secret, the next token, whatever it is:
-//     the next flag when the value is missing (--password --user), or a
+//   - after a flag that names a secret, the next token, whatever it is
+//     unless it is itself a flag that names a secret: a flag naming no
+//     secret when the value is missing (--password --user), or a
 //     positional argument after a boolean flag (--no-auth /path);
 //   - after a key with an empty value (--token= x, "password:" then a
 //     line), the next token;
@@ -76,10 +77,11 @@ var (
 	userRE    = regexp.MustCompile(`(?i)\b([a-z][a-z0-9+.-]*://)[^\s/?#]+@`)
 	queryRE   = regexp.MustCompile(`(?i)(\b[a-z][a-z0-9+.-]*://[^\s?#"'<>]*)[?#][^\s"'<>]*`)
 	keyRE     = regexp.MustCompile(`(?i)([\w.-]*` + secretWords + `["']?\s*[:=]\s*` + yamlProps + `)(\[REDACTED\]|"(?:[^"\\]|\\.)*"?|` + singleQuoted + `|[^\s,;&"'}\]]+)`)
-	// flagRE is a flag that names a secret and its value after a space:
-	// the next token, whatever its first character (a value may start
-	// with "-").
-	flagRE = regexp.MustCompile(`(?i)((?:^|\s)--?[\w.-]*` + secretWords + `\s+)("(?:[^"\\]|\\.)*"?|` + singleQuoted + `|\S+)`)
+	// secretFlagRE is a whole token that is a flag naming a secret, with
+	// its value in the next token (flagValues).
+	secretFlagRE = regexp.MustCompile(`(?i)^--?[\w.-]*` + secretWords + `$`)
+	// quotedValueRE is a flag's quoted value, from its opening quote.
+	quotedValueRE = regexp.MustCompile(`^(?:"(?:[^"\\]|\\.)*"?|` + singleQuoted + `)`)
 	// blockRE is a YAML block scalar's header under a key that names a
 	// secret: its indent, then the key.
 	blockRE = regexp.MustCompile(`(?im)^([ \t]*)((?:- )?[\w.-]*` + secretWords + `["']?[ \t]*:[ \t]*` + yamlProps + `)[|>][-+0-9]*[ \t]*(?:#[^\r\n]*)?\r?$`)
@@ -99,8 +101,52 @@ func String(s string) string {
 	s = userRE.ReplaceAllString(s, "${1}"+Mark+"@")
 	s = queryRE.ReplaceAllString(s, "${1}?"+Mark)
 	s = keyRE.ReplaceAllStringFunc(s, quoted(keyRE))
-	s = flagRE.ReplaceAllStringFunc(s, quoted(flagRE))
+	s = flagValues(s)
 	return tokenRE.ReplaceAllString(s, Mark)
+}
+
+// flagValues replaces the value after each flag that names a secret
+// (--password v): the next whitespace-separated token, whatever its first
+// character, or its quoted value whole. A next token that is itself a flag
+// naming a secret is not a value: it keeps its name and its own value is
+// replaced in turn (--password --token v). One pass over s.
+func flagValues(s string) string {
+	var b strings.Builder
+	pending := false // the token before was a flag naming a secret
+	for i := 0; i < len(s); {
+		if isSpace(s[i]) {
+			b.WriteByte(s[i])
+			i++
+			continue
+		}
+		j := i
+		for j < len(s) && !isSpace(s[j]) {
+			j++
+		}
+		tok := s[i:j]
+		switch {
+		case secretFlagRE.MatchString(tok):
+			b.WriteString(tok)
+			pending = true
+		case pending:
+			if q := quotedValueRE.FindString(s[i:]); q != "" {
+				b.WriteString(q[:1] + Mark + q[:1])
+				j = i + len(q)
+			} else {
+				b.WriteString(Mark)
+			}
+			pending = false
+		default:
+			b.WriteString(tok)
+		}
+		i = j
+	}
+	return b.String()
+}
+
+// isSpace is whether c is whitespace as RE2's \s has it.
+func isSpace(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f'
 }
 
 // blockScalars replaces each YAML block scalar under a key that names a
