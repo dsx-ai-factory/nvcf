@@ -81,4 +81,21 @@ func TestColdCohortIsUnregisteredBeforeItsDeletes(t *testing.T) {
 		}
 		check(t, b, eng, events, at, len(*pods))
 	})
+	t.Run("a newer session took the namespace before the removal", func(t *testing.T) {
+		b, d, eng, pods := driverBed(t)
+		admitAll(t, b, ns, pods)
+		eng.err = errors.New("the restore died halfway")
+		eng.onUnregister = func() {
+			if err := b.s.Reset(ctx, ns, b.rec.Key, "claim-newer"); err != nil {
+				t.Errorf("reset: %v", err)
+			}
+		}
+		out, detail, err := d.Drive(ctx, ns, b.rec)
+		if err != nil || out != OutcomeCold {
+			t.Fatalf("%s %q %v", out, detail, err)
+		}
+		if _, deletes := eng.counts(); len(eng.unregistered) != 0 || deletes != 0 {
+			t.Fatalf("unregistered %v, %d deletes; want nothing removed once a newer session has the namespace", eng.unregistered, deletes)
+		}
+	})
 }
