@@ -2957,6 +2957,12 @@ func (c *criuAutoRestorer) commitGroupRestore(ctx context.Context, key string, l
 	home := c.attemptHome(key, token)
 	superseded, lapsed := false, false
 	err := c.updateRecord(ctx, home, func(d map[string]string) bool {
+		// A recapture can replace the record between a lost reply and
+		// this retry. It carries the commit entry, but neither the
+		// attempt nor the per-write token (takeGroupRecord).
+		if _, committed := d[committedKey(token)]; committed {
+			return false
+		}
 		if superseded = !c.attemptOwns(d, home, leader, token) || attemptToken(d[groupAttemptKey(leader)]) != token; superseded {
 			return false
 		}
