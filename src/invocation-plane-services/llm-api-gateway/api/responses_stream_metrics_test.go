@@ -21,6 +21,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -184,5 +185,39 @@ func TestRecordNativeResponsesStreamTimes_FirstTokenIsTimeToFirstOutput(t *testi
 	}
 	if got := sums["llm_api_gateway_stream_duration_seconds"]; got < 1 {
 		t.Fatalf("stream duration = %v s, want at least 1 s (sums %v)", got, sums)
+	}
+}
+
+// flushTimingWriter records when Flush starts and returns only after the clock
+// has moved, so a time read after the relay is later than flushStarted.
+type flushTimingWriter struct {
+	strings.Builder
+	flushStarted time.Time
+}
+
+func (w *flushTimingWriter) Flush() {
+	if !w.flushStarted.IsZero() {
+		return
+	}
+	w.flushStarted = time.Now()
+	for !time.Now().After(w.flushStarted) {
+		runtime.Gosched()
+	}
+}
+
+func TestConsumeNativeResponsesSSE_FirstOutputIsReadBeforeClientFlush(t *testing.T) {
+	upstream := "event: response.output_text.delta\n" +
+		`data: {"type":"response.output_text.delta","sequence_number":1,"delta":"Hi"}` + "\n\n"
+	writer := &flushTimingWriter{}
+
+	stream, err := consumeNativeResponsesSSE(strings.NewReader(upstream), writer)
+	if err != nil {
+		t.Fatalf("consumeNativeResponsesSSE() error = %v", err)
+	}
+	if writer.flushStarted.IsZero() || stream.firstOutput.IsZero() {
+		t.Fatalf("flushStarted = %v, firstOutput = %v; want both set", writer.flushStarted, stream.firstOutput)
+	}
+	if stream.firstOutput.After(writer.flushStarted) {
+		t.Fatalf("firstOutput %v is after the client flush started at %v", stream.firstOutput, writer.flushStarted)
 	}
 }

@@ -507,7 +507,7 @@ func (s *nativeResponsesStream) failureCause(readErr error) error {
 func (s *nativeResponsesStream) observe(block []byte) {
 	eventType, event, ok := decodeNativeResponsesSSEBlock(block)
 	if ok {
-		s.observeEvent(eventType, event)
+		s.observeEvent(eventType, event, time.Now())
 	}
 }
 
@@ -526,7 +526,7 @@ func (s *nativeResponsesStream) captureUpstreamError(eventType string, block []b
 	return true
 }
 
-func (s *nativeResponsesStream) observeEvent(eventType string, event nativeResponsesEvent) {
+func (s *nativeResponsesStream) observeEvent(eventType string, event nativeResponsesEvent, decodedAt time.Time) {
 	if sequenceNumber, err := strconv.Atoi(string(event.SequenceNumber)); err == nil {
 		s.sequenceNumber = &sequenceNumber
 	}
@@ -534,7 +534,7 @@ func (s *nativeResponsesStream) observeEvent(eventType string, event nativeRespo
 		s.createdResponse = event.Response
 	}
 	if s.firstOutput.IsZero() && strings.HasSuffix(eventType, ".delta") {
-		s.firstOutput = time.Now()
+		s.firstOutput = decodedAt
 	}
 	if terminal := nativeResponsesTerminalFromEvent(eventType, event); terminal != nil {
 		s.terminal = terminal
@@ -560,6 +560,9 @@ func consumeNativeResponsesSSE(
 		eventBlock.Write(line)
 		if len(line) > 0 && isSSEBlankLine(line) {
 			eventType, event, ok := decodeNativeResponsesSSEBlock(eventBlock.Bytes())
+			// Read the clock before the relay, so a slow client flush is not
+			// part of first-token latency, as for chat and messages.
+			decodedAt := time.Now()
 			// An upstream error event ends the stream unrelayed: the caller reports
 			// its message in the gateway's response.failed.
 			if stream.captureUpstreamError(eventType, eventBlock.Bytes()) {
@@ -569,7 +572,7 @@ func consumeNativeResponsesSSE(
 				return stream, writeErr
 			}
 			if ok {
-				stream.observeEvent(eventType, event)
+				stream.observeEvent(eventType, event, decodedAt)
 			}
 			eventBlock.Reset()
 		}
