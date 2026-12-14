@@ -26,6 +26,20 @@ import (
 // the record, and a commit that landed stands.
 func TestRestorePublish_ALandedCommitIsNotUndoneByATerminalErrorOnItsRetry(t *testing.T) {
 	gr := schema.GroupResource{Resource: "configmaps"}
+	// A repeated PUT after a lost reply can return 409. In this case
+	// the failing GET is inside RetryOnConflict, before the outer retry.
+	for name, reply := range map[string]error{
+		"503": apierrors.NewServiceUnavailable("reply lost"),
+		"409": apierrors.NewConflict(gr, "k1", nil),
+	} {
+		t.Run(name, func(t *testing.T) {
+			checkLostCommit(t, gr, reply)
+		})
+	}
+}
+
+func checkLostCommit(t *testing.T, gr schema.GroupResource, reply error) {
+	t.Helper()
 	for name, refusal := range map[string]error{
 		"401": apierrors.NewUnauthorized("token expired"),
 		"403": apierrors.NewForbidden(gr, "k1", nil),
@@ -53,7 +67,7 @@ func TestRestorePublish_ALandedCommitIsNotUndoneByATerminalErrorOnItsRetry(t *te
 					if err := f.kc.Tracker().Update(gvr, o, o.Namespace); err != nil {
 						t.Errorf("land the commit: %v", err)
 					}
-					return true, nil, apierrors.NewServiceUnavailable("reply lost")
+					return true, nil, reply
 				case a.GetVerb() == "get" && sent && !refused:
 					refused = true
 					return true, nil, refusal
@@ -69,7 +83,7 @@ func TestRestorePublish_ALandedCommitIsNotUndoneByATerminalErrorOnItsRetry(t *te
 			if !sent || !refused {
 				t.Fatalf("the faults did not run: sent %v refused %v", sent, refused)
 			}
-			if routes := f.routesLeft(t); len(routes) == 0 || len(f.deletes) != 0 {
+			if routes := f.routesLeft(t); len(routes) != 2 || len(f.deletes) != 0 {
 				t.Errorf("a commit that landed was undone: routes %v, %d rank deletes", routes, len(f.deletes))
 			}
 			if !observedRestored(logs.String()) {

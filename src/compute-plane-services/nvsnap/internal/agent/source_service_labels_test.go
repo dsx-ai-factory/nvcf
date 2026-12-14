@@ -20,6 +20,12 @@ func TestSourceServiceAt_OnlyTheNamespaceLabelOfAServiceName(t *testing.T) {
 		{"cluster", "tcp://broker.shared.svc.cluster.local:5555", "tcp://broker.shared.svc.cluster.local:5555"},
 		{"42", "tcp://10.28.99.42:5555", "tcp://10.28.99.42:5555"},
 		{"42", "10.28.99.42", "10.28.99.42"},
+		// The DNS suffix begins after a service and a namespace.
+		{"local", "svc.local", "svc.target"},
+		{"local", "pod.svc.local.svc.cluster.local", "pod.svc.target.svc.cluster.local"},
+		{"local", "svc.shared.svc.cluster.local", "svc.shared.svc.cluster.local"},
+		{"svc", "broker.shared.svc", "broker.shared.svc"},
+		{"svc", "broker.svc.svc", "broker.target.svc"},
 		// The namespace label itself still moves, in every form.
 		{"local", "tcp://broker.local.svc.cluster.local:5555", "tcp://broker.target.svc.cluster.local:5555"},
 		{"local", "tcp://broker.local:5555", "tcp://broker.target:5555"},
@@ -41,6 +47,8 @@ func TestSourceServiceAt_OnlyTheNamespaceLabelOfAServiceName(t *testing.T) {
 		{"local", "broker.shared.svc.cluster.local", false},
 		{"42", "10.28.99.42", false},
 		{"local", "broker.local.svc.cluster.local", true},
+		{"local", "tcp://svc.local.svc.cluster.local:5555", true},
+		{"svc", "broker.shared.svc", false},
 	} {
 		from := podIdentity{Namespace: tc.from}
 		to := podIdentity{Namespace: "target"}

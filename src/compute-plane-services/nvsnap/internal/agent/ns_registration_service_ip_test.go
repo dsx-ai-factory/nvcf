@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"testing"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -53,5 +54,77 @@ func TestNamespaceRestore_ARegistrationNamesTheCounterpartServicesAddress(t *tes
 		if got != want {
 			t.Errorf("into %s: the published Mooncake endpoint %v, want %s", ns, got, want)
 		}
+	}
+}
+
+// Complete can run on a different driver long after beforeRestore. A
+// vanished Service or family must not turn a mapped address back into
+// the source VIP in the worker registration.
+func TestNamespaceRestore_RechecksServiceWhenPublishing(t *testing.T) {
+	for _, tc := range []struct {
+		name, host, replacement, want string
+	}{
+		{"gone", "10.96.0.10", "", ""},
+		{"family gone", "10.96.0.10", "2001:db8::1", ""},
+		{"recreated", "10.96.0.10", "10.96.1.11", "10.96.1.11"},
+		{"service named svc", "svc.a.svc.cluster.local", "10.96.1.10", "svc.b.svc.cluster.local"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			b := newCrossBed(t)
+			spec := workerSpec("10.0.0.1")
+			runtimeData(spec)["sglang_hicache_mooncake"] = map[string]any{"backend": "mooncake", "kv_events_endpoint": "tcp://" + tc.host + ":5557"}
+			p := kubeRank("a", "w-old", "u-old", "10.0.0.1", "kubernetes")
+			src := &Agent{dynClient: fakeDyn(workerCR("a", p.Name, p.Name, string(p.UID), true, spec)), kubeClient: b.kc}
+			services := b.kc.CoreV1().Services("b")
+			create := func(ip string) {
+				t.Helper()
+				svc := &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: "svc", Namespace: "b"}, Spec: corev1.ServiceSpec{ClusterIP: ip}}
+				if _, err := services.Create(ctx, svc, metav1.CreateOptions{}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			create("10.96.1.10")
+			reg, err := src.registrationsOf(ctx, p, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			data, err := json.Marshal(reg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rec := b.rec
+			rec.Registrations[2] = string(data)
+			rec.Services = []string{"svc=10.96.0.10"}
+			view, ph, _ := b.groupBed(t, rec, "b", "10.1.0.6")
+			e := &nsRestoreEngine{n: &nsCapture{a: b.a, c: b.c, cfg: nscapture.DefaultConfig()}, log: quietEntry()}
+			if moves, _, err := e.beforeRestore(ctx, view, ph); err != nil || moves != "10.96.0.10=10.96.1.10" {
+				t.Fatalf("beforeRestore moves %q: %v", moves, err)
+			}
+			if err := services.Delete(ctx, "svc", metav1.DeleteOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			if tc.replacement != "" {
+				create(tc.replacement)
+			}
+			err = e.Complete(ctx, view, ph, time.Now(), func(context.Context) (bool, error) { return true, nil })
+			list, lerr := b.a.dynClient.Resource(dynamoWorkerMetadata).Namespace("b").List(ctx, metav1.ListOptions{})
+			if lerr != nil {
+				t.Fatal(lerr)
+			}
+			if tc.want == "" {
+				if err == nil || len(list.Items) != 0 {
+					t.Fatalf("Complete: %v, %d registrations without a counterpart", err, len(list.Items))
+				}
+				return
+			}
+			if err != nil || len(list.Items) != 1 {
+				t.Fatalf("Complete: %v, %d registrations", err, len(list.Items))
+			}
+			got := runtimeData(list.Items[0].Object["spec"].(map[string]any))["sglang_hicache_mooncake"].(map[string]any)["kv_events_endpoint"]
+			if want := "tcp://" + tc.want + ":5557"; got != want {
+				t.Errorf("published %s, want %s", got, want)
+			}
+		})
 	}
 }
