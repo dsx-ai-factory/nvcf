@@ -38,7 +38,7 @@ const GenerationRoot = ".nvsnap-seed"
 //   - the Hugging Face token and stored tokens at an HF home (the
 //     volume's root, its model subtree: HF_HOME, or a huggingface
 //     directory);
-//   - .netrc, .git-credentials, .docker/config.json;
+//   - .netrc, .git-credentials, .docker/config.json, .ngc/config;
 //   - credentials under .aws, and under .config/gcloud.
 func CredentialFile(rel string) bool {
 	rel = path.Clean(strings.TrimPrefix(rel, "/"))
@@ -50,7 +50,7 @@ func CredentialFile(rel string) bool {
 	case base == "token" || base == "stored_tokens":
 		p := path.Base(dir)
 		return dir == "." || dir == "model" || p == "huggingface" || p == ".huggingface"
-	case base == "config.json" && path.Base(dir) == ".docker":
+	case base == "config.json" && path.Base(dir) == ".docker", base == "config" && path.Base(dir) == ".ngc":
 		return true
 	case slices.Contains(segs, ".aws") && strings.Contains(base, "credentials"):
 		return true

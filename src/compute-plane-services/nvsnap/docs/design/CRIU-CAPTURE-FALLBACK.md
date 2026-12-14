@@ -300,7 +300,7 @@ user (the restoring engine's user is not part of the capture's key): directories
 writable only by their owner. A file only its owner may read keeps its mode: the compile caches and the Hugging Face
 cache write theirs readable by all (umask), and a tool writes a secret owner-only. A credential is kept out of a capture by the capture's credential check and by its
 credential-file list (`cachedirlayout.CredentialFile`: the Hugging Face `token` and `stored_tokens` at an HF home,
-`.netrc`, `.git-credentials`, `.docker/config.json`, credentials under `.aws` and `.config/gcloud`), never by modes:
+`.netrc`, `.git-credentials`, `.docker/config.json`, `.ngc/config`, credentials under `.aws` and `.config/gcloud`), never by modes:
 no capture holds one of these files, every seed leaves one out, and a generation whose manifest lists one is
 refused, as for any file its tree lacks. An env that names a credential file (`HF_TOKEN_PATH`, `NETRC`, ...:
 `webhook.CachedirCredentialEnv`) may not point into the model subtree, which the rootfs watcher captures; a cache
