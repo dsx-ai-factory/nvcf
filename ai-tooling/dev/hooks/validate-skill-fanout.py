@@ -27,6 +27,16 @@ SKIPPED_DIRS = {"vendor", "node_modules", ".git"}
 # The exact bytes written by: printf '@AGENTS.md\n' > CLAUDE.md
 COMPANION_CONTENT = b"@AGENTS.md\n"
 GUIDANCE_NAMES = {"AGENTS.md", "CLAUDE.md"}
+# Variables that point git at a repository, worktree, or index. A caller may
+# export them for another repository, and `git -C` does not override them.
+GIT_LOCATION_VARIABLES = (
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_PREFIX",
+)
 FANOUTS = {
     "skills": {
         "required_file": "SKILL.md",
@@ -52,6 +62,7 @@ def guidance_files(repo: Path) -> set[Path]:
     Both sides of every pair check use this one set, so a file that exists
     only in a local checkout cannot satisfy a file that CI sees.
     """
+    env = {key: value for key, value in os.environ.items() if key not in GIT_LOCATION_VARIABLES}
     # Explicit glob magic, so a GIT_LITERAL_PATHSPECS or GIT_NOGLOB_PATHSPECS
     # setting inherited from the caller cannot hide nested files.
     listing = subprocess.run(
@@ -62,6 +73,7 @@ def guidance_files(repo: Path) -> set[Path]:
         ],
         check=True,
         capture_output=True,
+        env=env,
     ).stdout
     # Bytes, not text: text mode rewrites a carriage return inside a path and
     # raises on a name that is not valid UTF-8.

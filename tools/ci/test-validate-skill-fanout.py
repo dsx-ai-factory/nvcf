@@ -283,6 +283,22 @@ class EligibilityTests(ValidatorTestCase):
             with self.subTest(variable=variable), mock.patch.dict(os.environ, {variable: "1"}):
                 self.assert_one_problem("`a/b/CLAUDE.md` is missing")
 
+    def test_inherited_repository_location_does_not_redirect_the_check(self):
+        self.write("svc/AGENTS.md", b"# Guide\n")
+        foreign = self.tmp / "foreign"
+        (foreign / "other").mkdir(parents=True)
+        (foreign / "other/AGENTS.md").write_bytes(b"# Guide\n")
+        subprocess.run(["git", "-C", str(foreign), "init", "--quiet"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(foreign), "add", "-A"], check=True, capture_output=True)
+        overrides = {
+            "GIT_DIR": str(foreign / ".git"),
+            "GIT_WORK_TREE": str(foreign),
+            "GIT_INDEX_FILE": str(foreign / ".git/index"),
+            "GIT_COMMON_DIR": str(foreign / ".git"),
+        }
+        with mock.patch.dict(os.environ, overrides):
+            self.assert_one_problem("`svc/CLAUDE.md` is missing")
+
     def test_non_ascii_directory_name(self):
         self.pair("docs/caf\u00e9")
         self.assertEqual(self.problems(), [])

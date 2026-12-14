@@ -251,9 +251,10 @@ make lint-go
 make codegen-update
 make openapigen-update
 
-# 5. After staging, verify nothing is left uncommitted. Generated and
-#    vendored files are committed.
+# 5. After staging, verify nothing is left unstaged or untracked. Generated
+#    and vendored files are committed.
 git diff --exit-code
+git status --short   # no "??" lines for files that belong in the commit
 ```
 
 IMPORTANT: Never modify vendor files
