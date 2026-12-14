@@ -16,7 +16,7 @@ import (
 // writerPoints are the places the writer has checked or made an entry and
 // is about to use it (atWriterCheck).
 var writerPoints = []string{"root-dir", "gen-root", "copy-dir", "copy-link", "copy-file-temp", "copy-file-placed",
-	"open-to-all", "gen-dir", "gen-link", "consumer-dir", "consumer-link", "index"}
+	"gen-dir", "gen-link", "consumer-dir", "consumer-link", "index"}
 
 // swapKinds are what another process puts in place of the entry: a link
 // to the outside file, a link to the outside directory, a file or a

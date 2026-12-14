@@ -274,6 +274,14 @@ func copyDir(dst *beneath, rel string, tmp int, name string, info fs.FileInfo, o
 		return &fs.PathError{Op: "openat", Path: name, Err: err}
 	}
 	defer func() { _ = unix.Close(fd) }()
+	if !o.exact {
+		// Open to the engine (it adds to the directory): its final mode,
+		// through its descriptor, before the rename.
+		if err := unix.Fchmod(fd, 0o777); err != nil {
+			_ = unix.Unlinkat(tmp, name, unix.AT_REMOVEDIR)
+			return &fs.PathError{Op: "fchmod", Path: name, Err: err}
+		}
+	}
 	if err := unix.Renameat2(tmp, name, parent, base, unix.RENAME_NOREPLACE); err != nil {
 		_ = unix.Unlinkat(tmp, name, unix.AT_REMOVEDIR)
 		if !errors.Is(err, unix.EEXIST) {
@@ -368,9 +376,10 @@ func copyFileInto(p string, dst *beneath, rel string, tmp int, name string, info
 		return err
 	}
 	if !exact {
-		// The mode without the umask: openToAll, or the generation's
-		// own opening, settles it.
-		if err := unix.Fchmod(fd, uint32(info.Mode().Perm())); err != nil {
+		// The source's mode without the umask, never writable by another
+		// user, and never widened: a 0600 file stays 0600. Its final
+		// mode, through its descriptor, before the rename.
+		if err := unix.Fchmod(fd, uint32(info.Mode().Perm()&^0o022)); err != nil {
 			return err
 		}
 	}
@@ -420,78 +429,6 @@ func setMeta(fd int, info fs.FileInfo, exact, link bool) error {
 	}
 	// After the chown, which clears setuid and setgid.
 	return unix.Fchmod(fd, st.Mode&0o7777)
-}
-
-// openToAll is openToAllAt of the directory root (openRoot: no link on
-// the way).
-func openToAll(root string, made inodes) {
-	fd, err := openRoot(root, false)
-	if err != nil {
-		return
-	}
-	openToAllAt(fd, true, made)
-	_ = unix.Close(fd)
-}
-
-// openToAllAt gives every user read on the tree open at dir (for reading),
-// read, write and search on its directories, and execute on files already
-// executable by someone; a file stays writable only by its owner. Only
-// the inodes made in this run (made) change, and of files only those no
-// other name links to (one link): an entry that was there before the seed,
-// or a file hard linked from elsewhere, keeps its mode; directories that
-// were there are still walked for what the seed placed in them. The
-// generation root (top: dir is a seed's root) is left as it is. Every
-// change is made through a descriptor of the entry opened without
-// following a link: a link is never changed nor followed.
-func openToAllAt(dir int, top bool, made inodes) {
-	var dst unix.Stat_t
-	if unix.Fstat(dir, &dst) == nil && made.has(&dst) {
-		_ = unix.Fchmod(dir, 0o777)
-	}
-	names, err := dirNames(dir)
-	if err != nil {
-		return
-	}
-	for _, n := range names {
-		if top && n == genRootName {
-			continue // a generation seed's own: its modes are checked, never opened
-		}
-		var st unix.Stat_t
-		if unix.Fstatat(dir, n, &st, unix.AT_SYMLINK_NOFOLLOW) != nil {
-			continue
-		}
-		atWriterCheck("open-to-all", dir, n)
-		switch st.Mode & unix.S_IFMT {
-		case unix.S_IFDIR:
-			if fd, err := noLinkAt(dir, n, unix.O_RDONLY|unix.O_DIRECTORY); err == nil {
-				openToAllAt(fd, false, made)
-				_ = unix.Close(fd)
-			}
-		case unix.S_IFREG:
-			fd, err := noLinkAt(dir, n, unix.O_PATH)
-			if err != nil {
-				continue
-			}
-			var fst unix.Stat_t
-			if unix.Fstat(fd, &fst) == nil && fst.Mode&unix.S_IFMT == unix.S_IFREG && fst.Nlink == 1 && made.has(&fst) {
-				// Readable by any user, never writable by others.
-				m := fst.Mode&0o777&^0o022 | 0o444
-				if fst.Mode&0o111 != 0 {
-					m |= 0o111
-				}
-				_ = chmodFd(fd, m)
-			}
-			_ = unix.Close(fd)
-		}
-	}
-}
-
-// chmodFd changes the mode of the file open at fd, an O_PATH descriptor
-// (fchmod needs one opened for reading or writing, which a file of mode
-// 0200 would refuse), through its /proc/self/fd link: the file the
-// descriptor holds, whatever its name now is.
-func chmodFd(fd int, mode uint32) error {
-	return unix.Fchmodat(unix.AT_FDCWD, fmt.Sprintf("/proc/self/fd/%d", fd), mode, 0)
 }
 
 // openRoot opens the directory at path p for reading, every component of

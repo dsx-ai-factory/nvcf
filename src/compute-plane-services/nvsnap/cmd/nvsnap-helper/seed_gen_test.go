@@ -105,9 +105,8 @@ func TestGenSeedRefusesACopyThatDoesNotMatchItsManifest(t *testing.T) {
 	}
 }
 
-// A merge seed, which opens what it copies to every user, never opens a
-// generation seed's root or generations: a generation seed refuses a root
-// others can write.
+// A merge seed never opens a generation seed's root or generations: a
+// generation seed refuses a root others can write.
 func TestSeedMergeLeavesTheGenerationRootAsItIs(t *testing.T) {
 	dst := t.TempDir()
 	root := filepath.Join(dst, genRootName)
@@ -117,9 +116,7 @@ func TestSeedMergeLeavesTheGenerationRootAsItIs(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	// Every inode under dst counts as made in this run: what keeps the
-	// root and generations as they are is that they are the root's.
-	openToAll(dst, everyInode(t, dst))
+	quiet(t, func() { seedMerge(raceSet(t), dst, "rank 0", ".nvsnap-seeded", false) })
 	for _, d := range []string{root, filepath.Join(root, genPrefix+"00000000000000aa")} {
 		if fi, err := os.Stat(d); err != nil || fi.Mode().Perm() != 0o755 {
 			t.Errorf("%s: %v %v; want 0755", filepath.Base(d), fi.Mode().Perm(), err)

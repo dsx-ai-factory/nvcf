@@ -891,8 +891,8 @@ func (m *Mutator) cacheDirRestorePatches(ctx context.Context, pod *corev1.Pod, r
 	// the engine. The model is never copied; it stays read-only from the rox.
 	// Both run as root: the rox files are root-owned (the engine wrote them at
 	// capture), so a non-root image user cannot even stat them; cp -a keeps
-	// that ownership and the chmod opens the per-pod scratch copy to whatever
-	// UID the engine runs as. Whether the sweep runs is a property of the
+	// that ownership and each file's mode (never widened), and the copy's
+	// directories are opened to whatever UID the engine runs as. Whether the sweep runs is a property of the
 	// volume (70B A/B in docs/results/PREWARM-2026-09.md): the storage profile decides, and
 	// the pod's own NVSNAP_PREWARM=0/1 wins.
 	rox := volumeAt{Volume: cacheDirVolumeName, Path: cacheSeedSrcPath}

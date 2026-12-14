@@ -68,8 +68,9 @@ import (
 // placed. With --keep-owners every entry gets the owner and full mode it
 // has in the set, as the engine left it: a restored engine reopens these
 // files, and CRIU refuses any whose mode differs from the dump. Without,
-// the copy is opened to any user (it is the pod's scratch, not the shared
-// volume). With --marker it first waits for the source to be brought to
+// its directories are opened to any user (it is the pod's scratch, not
+// the shared volume) and each file keeps its mode in the set, never
+// writable by another user and never widened: a 0600 file stays 0600. With --marker it first waits for the source to be brought to
 // the node, and past --deadline copies nothing. It never fails the pod: a
 // missing or broken source leaves the cache as it was and the engine
 // compiles as it would have anyway.
@@ -82,7 +83,7 @@ func seedCmd(args []string) {
 	to := fs.String("to", "", "destination directory")
 	label := fs.String("label", "", "what is seeded, for the log")
 	index := fs.String("index", "", "file listing the seeded paths: under --to, or in the generation")
-	keepOwners := fs.Bool("keep-owners", false, "give every entry its owner and full mode in --from instead of opening the copy to any user")
+	keepOwners := fs.Bool("keep-owners", false, "give every entry its owner and full mode in --from instead of opening the copy's directories to any user")
 	marker := fs.String("marker", "", "wait for this file before copying: --from is being brought to the node")
 	links := fs.String("links", "", "JSON manifest of the capture: its files, directories and links")
 	deadline := fs.Int("deadline", 900, "seconds to wait for --marker; past them nothing is copied")
@@ -137,9 +138,6 @@ func seedMerge(from, to, label, index string, exact bool) (copied int) {
 				fmt.Fprintln(os.Stderr, "nvsnap: seed:", err)
 			}
 		}
-	}
-	if !exact {
-		openToAllAt(root, true, made)
 	}
 	dir, err := fdPath(root)
 	if err != nil {
@@ -391,9 +389,17 @@ func buildGen(gfd int, o genOpts, before seedSource, m seedManifest, id []byte) 
 	if err := unix.Mkdirat(gen, genTree, 0o755); err != nil {
 		return "", 0, fmt.Sprintf("cannot make the tree: %v", err)
 	}
-	tfd, terr := noLinkAt(gen, genTree, unix.O_PATH|unix.O_DIRECTORY)
+	tfd, terr := noLinkAt(gen, genTree, unix.O_RDONLY|unix.O_DIRECTORY)
 	if terr != nil {
 		return "", 0, fmt.Sprintf("the copied tree is not a directory of the generation: %v", terr)
+	}
+	if !o.exact {
+		// Open to the engine, through its descriptor, as every directory
+		// the seed makes in it is when made.
+		if err := unix.Fchmod(tfd, 0o777); err != nil {
+			_ = unix.Close(tfd)
+			return "", 0, fmt.Sprintf("cannot open the tree: %v", err)
+		}
 	}
 	tb := &beneath{fd: tfd}
 	defer tb.close()
@@ -440,12 +446,6 @@ func buildGen(gfd int, o genOpts, before seedSource, m seedManifest, id []byte) 
 		}
 	}
 	atSeedStep("linked")
-	if !o.exact {
-		if fd, err := tb.open(".", unix.O_RDONLY|unix.O_DIRECTORY); err == nil {
-			openToAllAt(fd, false, mine)
-			_ = unix.Close(fd)
-		}
-	}
 	// The tree as it is now, after its last change: every file, directory
 	// and link of the capture as the manifest lists it.
 	written := m

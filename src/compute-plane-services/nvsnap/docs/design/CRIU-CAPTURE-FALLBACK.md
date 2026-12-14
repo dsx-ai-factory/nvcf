@@ -291,9 +291,10 @@ descriptor: a file written in the copy directory and renamed into place, a direc
 to the name (a directory only to a free name, `RENAME_NOREPLACE`), a directory a generation seed made in its own
 tree. An entry at a name before the seed is not the helper's: a pre-existing directory is merged into and keeps its
 owner and mode, a pre-existing file or link at a copied name is replaced by rename with the seed's new inode, and the
-merge seed's root (the kubelet's directory) keeps its mode, `--keep-owners` included. Opening the copy to every
-user also skips any file with more than one link: a hard link from the cachedir to a file outside it (a sibling's
-0600 file) never inherits the opening.
+merge seed's root (the kubelet's directory) keeps its mode, `--keep-owners` included. Every mode is given through the
+descriptor of the entry made, before it is moved to its name, never to an entry found by name afterwards: a file that
+later takes the name or the inode number of a copy keeps its mode. Without `--keep-owners` directories are opened to
+every user and a file keeps its mode in the capture, never widened (a 0600 file stays 0600).
 
 ```text
 <cachedir>/.nvsnap-seed/                      the helper's; refused if a link, another owner's, or writable by others
@@ -452,7 +453,7 @@ From the review of b3fc0b64b; none changes what a seed reports before its commit
   until a sync succeeds.
 - A failed fsync of `current` after the consumer link is made prints "starts cold" while the link exists: the link
   names a complete generation, so the engine reads a whole cache either way; only the message is wrong.
-- `mkdirsOpen` and `openToAllAt` ignore `fchmod` errors: a directory the seed created stays owned by the seed's user,
+- `mkdirsOpen` ignores `fchmod` errors: a directory the seed created stays owned by the seed's user,
   so a non-root engine fails its own write and recompiles; it never reads a wrong file.
 - A walk that leaves the volume through a link the capture cannot read, comes back into a compile cache and climbs
   out of it with `..`, climbs out of the generation tree after the seed: the agent cannot read outside the volume to
