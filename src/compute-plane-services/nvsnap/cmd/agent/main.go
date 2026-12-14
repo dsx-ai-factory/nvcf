@@ -405,10 +405,8 @@ func main() {
 	// older image ignores them).
 	configurePodHolds(&config, os.Getenv, log.WithField("subsys", "pod-hold"))
 	// The tool log directory, against every served one the agent sees
-	// (the earlier checkpoint directories included), before any tool runs,
-	// by the one path every user of it is given (ResolvePrivateDirs).
-	config.ResolvePrivateDirs()
-	if err := config.CheckToolLogDir(); err != nil {
+	// (the earlier checkpoint directories included), before any tool runs.
+	if err := checkPrivateDirs(&config); err != nil {
 		logrus.WithError(err).Fatal("invalid tool log directory")
 	}
 	// Before anything writes data: refuse to run with a private directory
@@ -461,6 +459,14 @@ func main() {
 	if err := a.Run(ctx); err != nil {
 		log.WithError(err).Fatal("Agent failed")
 	}
+}
+
+// checkPrivateDirs resolves each private directory once
+// (Config.ResolvePrivateDirs), the one path every user of it is given from
+// then on, and checks that path (Config.CheckToolLogDir).
+func checkPrivateDirs(config *agent.Config) error {
+	config.ResolvePrivateDirs()
+	return config.CheckToolLogDir()
 }
 
 // startupVerdict is whether the agent may run: its private directories
