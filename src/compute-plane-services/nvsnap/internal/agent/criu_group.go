@@ -1737,6 +1737,15 @@ func (c *criuAutoRestorer) takeGroupRecord(ctx context.Context, key string, drv 
 	if r := prev.Data[nsRacyRefusalKey]; r != "" && !replace {
 		data[nsRacyRefusalKey] = r
 	}
+	// The commit entries go to the new record: a rank of a restore that
+	// committed under the old one may still hold its claim, which the
+	// sweep releases, not ends, only by its entry (settleAttempt); the
+	// next commit prunes them once none does (heldCommits).
+	for k, v := range prev.Data {
+		if strings.HasPrefix(k, committedPrefix) {
+			data[k] = v
+		}
+	}
 	old := prev.Data
 	prev.Data = data
 	finish(prev.Data, old)

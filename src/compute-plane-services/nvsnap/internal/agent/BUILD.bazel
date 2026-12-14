@@ -373,6 +373,7 @@ go_test(
         "range_fetch_test.go",
         "rbac_test.go",
         "rdma_devices_test.go",
+        "recapture_keeps_commit_test.go",
         "record_identity_test.go",
         "record_retire_session_test.go",
         "record_retire_test.go",
