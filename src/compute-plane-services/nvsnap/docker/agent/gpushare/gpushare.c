@@ -3205,7 +3205,7 @@ static void keep_reset(void)
     n_krefs = n_rrefs = 0;
     for (int i = 0; i < n_exps; i++) exps[i].slot = -1;
     for (int i = 0; i < n_imps; i++) imps[i].uc.kept = 0;  /* the parent keeper's */
-    for (int i = 0; i < n_mcs; i++) mcs[i].uc.kept = 0;
+    for (int i = 0; i < n_mcs; i++) mcs[i].uc.kept = 0, mcs[i].bindop = 0;
 }
 
 /* Each entry of directory path (getdents64: no malloc, as threads that
@@ -9209,7 +9209,9 @@ static void shim_reset(int closing)
     memset(evs, 0, sizeof(evs));
     for (int i = 0; i < (int)(sizeof(evs) / sizeof(evs[0])); i++) evs[i].fd = -1;
     import_ref.slot = -1;  /* the forking thread's (the others are not in the child) */
+    memset(roots, 0, sizeof(roots));  /* a reused slot has no pending subscription */
     n_roots = 0, imex_due = 0;
+    n_vops = n_pends = 0;  /* no parent map or bind can finish in the child */
     memset(&lgate, 0, sizeof(lgate));  /* the parent's hold is not the child's */
     memset(&mgate, 0, sizeof(mgate));
     sync_running = sync_done = 0;
