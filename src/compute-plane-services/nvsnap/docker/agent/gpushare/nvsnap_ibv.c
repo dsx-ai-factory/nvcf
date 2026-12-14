@@ -314,11 +314,17 @@ static int unsupported;  /* an object this library cannot re-create */
  * without its record fails as the real verbs fail out of memory (NULL,
  * ENOMEM); a suspend, restore or connect step fails with a reply. */
 static int oom;
+static int mark_lost(void)
+{
+    int first = !__atomic_exchange_n(&oom, 1, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&unsupported, 1, __ATOMIC_SEQ_CST);
+    return first;
+}
+
 static void lost(const char *what)
 {
-    if (!__atomic_exchange_n(&oom, 1, __ATOMIC_SEQ_CST))
+    if (mark_lost())
         logf_("out of memory recording %s: NCCL goes on, but this process cannot be checkpointed", what);
-    __atomic_store_n(&unsupported, 1, __ATOMIC_SEQ_CST);
 }
 
 /* A provider object the library made for itself (a number it could not
@@ -828,18 +834,20 @@ static void read_guid(struct vctx *c)
  * NCCL opens, in a thread with its own fd table, so that quiesce can tell
  * the number from another file put at it (invariant 9). open 1 after the
  * context opens, 0 before it closes. Without the library: nothing. */
+static void (*keeper_hook)(int, int);
+static void find_keeper(void)
+{
+    *(void **)&keeper_hook = dlsym(RTLD_DEFAULT, "nvsnap_gpushare_rdma_fd");
+}
+
 static void keep_files(struct ibv_context *r, int open)
 {
-    static void (*hook)(int, int);
-    static int looked;
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
     if (!r) return;
-    if (!__atomic_load_n(&looked, __ATOMIC_ACQUIRE)) {
-        *(void **)&hook = dlsym(RTLD_DEFAULT, "nvsnap_gpushare_rdma_fd");
-        __atomic_store_n(&looked, 1, __ATOMIC_RELEASE);
-    }
-    if (!hook) return;
-    hook(r->cmd_fd, open);
-    hook(r->async_fd, open);
+    pthread_once(&once, find_keeper);
+    if (!keeper_hook) return;
+    keeper_hook(r->cmd_fd, open);
+    keeper_hook(r->async_fd, open);
 }
 
 /* keep_files under omu (suspend, restore): the hook waits for the keeper
@@ -1812,7 +1820,12 @@ static int async_take(struct vctx *c, unsigned gen, struct ibv_async_event *ev)
              * waiting); the process is marked, and the fence refuses. */
             if (PUSHP(unacked, n_unacked, u)) {
                 if (n_spare_unacked < SPARE_UNACKED) spare_unacked[n_spare_unacked++] = u;
-                else *obj = real, lost("async events");
+                else {
+                    *obj = real;
+                    /* Report shim_oom in the fence reply. Even after dropping
+                     * amu a full stderr could hold the event in the gate. */
+                    mark_lost();
+                }
             }
             pthread_mutex_unlock(&amu);
         }
@@ -3446,16 +3459,16 @@ static struct avoid_set *avoid_get(struct avoid_set **t, int *nt, const union ib
 {
     for (int i = 0; i < *nt; i++) if (!memcmp((*t)[i].old.raw, g->raw, 16)) return &(*t)[i];
     struct avoid_set x = { .old = *g };
-    PUSHP(*t, *nt, x);
+    if (PUSHP(*t, *nt, x)) return NULL;
     return &(*t)[*nt - 1];
 }
 
 /* omu held. g, a new GID of a's old one, kept beside those it had. */
-static void avoid_alias(struct avoid_set *a, const union ibv_gid *g)
+static int avoid_alias(struct avoid_set *a, const union ibv_gid *g)
 {
-    if (!memcmp(a->old.raw, g->raw, 16)) return;
-    for (int i = 0; i < a->n_cur; i++) if (!memcmp(a->cur[i].raw, g->raw, 16)) return;
-    PUSHP(a->cur, a->n_cur, *g);
+    if (!memcmp(a->old.raw, g->raw, 16)) return 0;
+    for (int i = 0; i < a->n_cur; i++) if (!memcmp(a->cur[i].raw, g->raw, 16)) return 0;
+    return PUSHP(a->cur, a->n_cur, *g);
 }
 
 static void avoid_free(struct avoid_set *t, int nt)
@@ -3469,7 +3482,7 @@ static void avoid_free(struct avoid_set *t, int nt)
  * connect reads them, also one with nothing to reconnect (another process
  * on the same port may have had numbers the provider now hands this one).
  * -1 (*t freed) when the exchange cannot be read whole, or a verbs row
- * does not parse: the connect keeps what it had (avoid_take). */
+ * does not parse. -ENOMEM when a reservation could not be recorded. */
 static int avoid_read(const char *path, struct avoid_set **t, int *nt)
 {
     FILE *fp = path ? fopen(path, "re") : NULL;
@@ -3487,40 +3500,42 @@ static int avoid_read(const char *path, struct avoid_set **t, int *nt)
         union ibv_gid g, ng;
         uint32_t x = 0, y = 0, tok = 0;
         if (!whole || row_parse(row, w1, w2, &g, &x, &tok, &ng, &y)) bad = 1;
-        else if (row[3] == 'p') avoid_alias(avoid_get(t, nt, &g), &ng);
         else {
             struct avoid_set *a = avoid_get(t, nt, &g);
-            map_put_staged(row[3] == 'k' ? &a->k : &a->q, x, 1);
+            if (!a || (row[3] == 'p' ? avoid_alias(a, &ng) :
+                       map_put_staged(row[3] == 'k' ? &a->k : &a->q, x, 1)))
+                bad = ENOMEM;
         }
     }
-    if (fp && ferror(fp)) bad = 1;
+    if (fp && !bad && ferror(fp)) bad = 1;
     if (fp) fclose(fp);
     if (bad) avoid_free(*t, *nt), *t = NULL, *nt = 0;
-    return bad ? -1 : 0;
+    return -bad;
 }
 
-/* omu held. The sets read (avoid_read; ok 0 when it could) become avoid:
- * in place of the last ones when this connect published a new peer table
- * (peers translate from this exchange), else added to them, as a peer may
- * still translate from an earlier one. An unreadable exchange changes
- * nothing. t is freed. */
-static void avoid_take(int ok, int published, struct avoid_set *t, int nt)
+/* omu held. When publishing a new table the new reservations replace
+ * the old ones. Otherwise peers may still translate through either set.
+ * Merge the old into the private copy so an allocation failure leaves
+ * the last complete set and every device's cached GID scan intact. */
+static int avoid_take(int published, struct avoid_set *t, int nt)
 {
-    if (ok) avoid_epoch++;  /* every device's GIDs are read again for these */
-    if (ok && published) {
-        avoid_free(avoid, n_avoid);
-        avoid = t, n_avoid = nt;
-        return;
-    }
-    for (int i = 0; ok && i < nt; i++) {
-        struct avoid_set *a = avoid_get(&avoid, &n_avoid, &t[i].old);
-        for (int j = 0; j < t[i].n_cur; j++) avoid_alias(a, &t[i].cur[j]);  /* the earlier ones stay */
-        struct u32map *from[2] = { &t[i].q, &t[i].k }, *to[2] = { &a->q, &a->k };
+    for (int i = 0; !published && i < n_avoid; i++) {
+        struct avoid_set *a = avoid_get(&t, &nt, &avoid[i].old);
+        if (!a) goto fail;
+        for (int j = 0; j < avoid[i].n_cur; j++)
+            if (avoid_alias(a, &avoid[i].cur[j])) goto fail;
+        struct u32map *from[2] = { &avoid[i].q, &avoid[i].k }, *to[2] = { &a->q, &a->k };
         for (int m = 0; m < 2; m++)
             for (int j = 0; from[m]->t && j < from[m]->t->cap; j++)
-                if (from[m]->t->k[j] != 0xffffffff) map_put_staged(to[m], from[m]->t->k[j], 1);
+                if (from[m]->t->k[j] != 0xffffffff && map_put_staged(to[m], from[m]->t->k[j], 1)) goto fail;
     }
+    avoid_free(avoid, n_avoid);
+    avoid = t, n_avoid = nt;
+    avoid_epoch++;
+    return 0;
+fail:
     avoid_free(t, nt);
+    return -1;
 }
 
 /* Read every process's lines, then bring each queue pair to RTR and RTS
@@ -3539,7 +3554,7 @@ EXPORT int nvsnap_ibv_connect(const char *path, char *reply, size_t n)
     omu_lock();
     struct avoid_set *n_av = NULL;
     int nn_av = 0;
-    int avoid_ok = !avoid_read(path, &n_av, &nn_av);
+    int av = avoid_read(path, &n_av, &nn_av);
     int want = 0;
     int held = __atomic_load_n(&suspended, __ATOMIC_SEQ_CST) && !__atomic_load_n(&inflight, __ATOMIC_SEQ_CST);
     int reading = 0;  /* live queue pairs that translate through the current peer table */
@@ -3548,21 +3563,14 @@ EXPORT int nvsnap_ibv_connect(const char *path, char *reply, size_t n)
      * the peer table, it is still taken from this exchange (connections
      * NCCL makes after the restore translate through it); otherwise the
      * mapping is left alone. */
-    if (!want && (!held || reading)) {
-        avoid_take(avoid_ok, 0, n_av, nn_av);
+    if (av == -ENOMEM || !held || (!want && reading)) {
+        int failed = av == -ENOMEM || (!av && avoid_take(0, n_av, nn_av));
         omu_unlock_log();
-        snprintf(reply, n, "ok reconnected 0 queue pair(s)");
-        return 0;
-    }
-    /* The data path reads the tables without a lock: NCCL's calls must be
-     * held, with none in progress (nvsnap_ibv_open keeps them held while a
-     * queue pair waits here). */
-    if (!__atomic_load_n(&suspended, __ATOMIC_SEQ_CST) || __atomic_load_n(&inflight, __ATOMIC_SEQ_CST)) {
-        avoid_take(avoid_ok, 0, n_av, nn_av);
-        omu_unlock_log();
-        snprintf(reply, n, "err NCCL's verbs calls are not held (or one is in progress): cannot reconnect %d queue pair(s)",
-                 want);
-        return -1;
+        if (failed) snprintf(reply, n, "err out of memory reserving verbs numbers");
+        else if (want) snprintf(reply, n, "err NCCL's verbs calls are not held (or one is in progress): "
+                                "cannot reconnect %d queue pair(s)", want);
+        else snprintf(reply, n, "ok reconnected 0 queue pair(s)");
+        return failed || want ? -1 : 0;
     }
     /* This exchange goes into a table of its own, which replaces the last
      * validated one only once every queue pair checks out: a refused remap
@@ -3650,7 +3658,15 @@ EXPORT int nvsnap_ibv_connect(const char *path, char *reply, size_t n)
             bad = 1;
         }
     }
-    avoid_take(avoid_ok, !bad, n_av, nn_av);
+    /* A transient read failure on the first pass must not publish a
+     * peer table without reservations, even if the second pass succeeded. */
+    if (av && !bad) {
+        snprintf(reply, n, "err could not read the verbs reservations");
+        bad = 1;
+    } else if (!av && avoid_take(!bad, n_av, nn_av)) {
+        snprintf(reply, n, "err out of memory reserving verbs numbers");
+        bad = 1;
+    }
     struct rport *gone = bad ? rports : keep;  /* the table that loses: this one if refused */
     int n_gone = bad ? n_rports : n_keep;
     if (bad) rports = keep, n_rports = n_keep;
