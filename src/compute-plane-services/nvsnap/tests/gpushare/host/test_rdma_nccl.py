@@ -338,6 +338,15 @@ int main(int argc, char **argv)
                q, rel, refused, closed_gate(&lgate), closed_gate(&mgate), *opens - o0, dooms ? *dooms : -1);
         return 0;
     }
+    if (!strcmp(c, "eintr")) {  /* the fences' procfs reads under EINTR_SO */
+        int o, m;
+        char rep[GPUSHARE_REPLY_MAX] = "";
+        int scanned = rdma_files(&o, &m, NULL, 1) == 0;
+        int left = rdma_fence_frozen(rep, sizeof(rep));
+        printf("scanned=%d frozen_left=%d frozen_unread=%d\n", scanned, left,
+               strstr(rep, "cannot read this process's open files") != NULL);
+        return 0;
+    }
     if (!strcmp(c, "noshim")) {
         char p[512];
         snprintf(p, sizeof(p), "%s/uverbs0", getenv("IBDIR"));
@@ -374,6 +383,49 @@ int main(int argc, char **argv)
         printf("opens_at_hold=%d opens_at_open=%d\n", o1 - o0, *opens - o1);
     }
     return 0;
+}
+"""
+
+# Preloaded into the probe: readlinkat (EINTR_ON=readlinkat), or a read
+# of a maps file (EINTR_ON=maps), fails with EINTR every time, as a signal
+# storm would. Past 100000 such calls it aborts: a retry loop without a
+# bound fails the test instead of hanging it.
+EINTR_SO = r"""
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+static int eintr_calls;
+static ssize_t eintr(void)
+{
+    if (++eintr_calls > 100000) {
+        static const char m[] = "eintr.so: unbounded EINTR retry\n";
+        syscall(SYS_write, 2, m, sizeof(m) - 1);
+        abort();
+    }
+    errno = EINTR;
+    return -1;
+}
+ssize_t readlinkat(int d, const char *p, char *b, size_t n)
+{
+    const char *on = getenv("EINTR_ON");
+    if (on && !strcmp(on, "readlinkat")) return eintr();
+    return syscall(SYS_readlinkat, d, p, b, n);
+}
+ssize_t read(int fd, void *b, size_t n)
+{
+    const char *on = getenv("EINTR_ON");
+    if (on && !strcmp(on, "maps")) {
+        char p[64], l[256];
+        snprintf(p, sizeof(p), "/proc/self/fd/%d", fd);
+        long k = syscall(SYS_readlinkat, AT_FDCWD, p, l, sizeof(l) - 1);
+        if (k > 5 && !memcmp(l + k - 5, "/maps", 5)) return eintr();
+    }
+    return syscall(SYS_read, fd, b, n);
 }
 """
 
@@ -443,10 +495,11 @@ class RdmaNCCL(unittest.TestCase):
         def cc(*args):
             subprocess.run(["gcc", "-O2", "-Wall", "-Wextra", "-Werror", "-I", SRC, "-I", CUDA_INC,
                             *rdma_defines(cls.ib), *args], check=True)
-        for name, text in (("stub.c", STUB), ("shim.c", SHIM), ("probe.c", PROBE)):
+        for name, text in (("stub.c", STUB), ("shim.c", SHIM), ("probe.c", PROBE), ("eintr.c", EINTR_SO)):
             with open(os.path.join(t, name), "w") as f:
                 f.write(text)
         cc("-shared", "-fPIC", "-o", os.path.join(t, "libcuda.so.1"), os.path.join(t, "stub.c"))
+        cc("-shared", "-fPIC", "-o", os.path.join(t, "eintr.so"), os.path.join(t, "eintr.c"))
         for out, extra in (("libnvsnap_ibv.so", []), ("old/libnvsnap_ibv.so", ["-DOLD"]),
                            ("nodoom/libnvsnap_ibv.so", ["-DNODOOM"])):
             os.makedirs(os.path.dirname(os.path.join(t, out)), exist_ok=True)
@@ -507,6 +560,17 @@ class RdmaNCCL(unittest.TestCase):
         self.assertEqual(out["quiesce_ok"], "0", out)
         out = self.fence("lateprivate")  # opened between quiesce and release: release's fence
         self.assertEqual((out["quiesce_ok"], out["release_ok"], out["release_rdma"]), ("1", "0", "1"), out)
+
+    def test_eintr_forever_ends_the_fences_procfs_reads_with_a_refusal(self):
+        # Sweep of the 2026-12-14 external review (bounded retries): the
+        # fences retried readlinkat, and the frozen fence a read of maps,
+        # for as long as EINTR came back. Under a persistent EINTR the
+        # control thread never answered. A bounded retry refuses instead:
+        # the files were not looked at.
+        out = self.probe("eintr", LD_PRELOAD=os.path.join(self.tmp, "eintr.so"), EINTR_ON="readlinkat")
+        self.assertEqual((out["scanned"], out["frozen_left"], out["frozen_unread"]), ("0", "1", "1"), out)
+        out = self.probe("eintr", LD_PRELOAD=os.path.join(self.tmp, "eintr.so"), EINTR_ON="maps")
+        self.assertEqual((out["frozen_left"], out["frozen_unread"]), ("1", "1"), out)
 
     def test_fence_a_residual_mapping_of_nccls_device_refuses(self):
         out = self.fence("map")
