@@ -662,7 +662,7 @@ class FaultSweep(unittest.TestCase):
     def sweep(self, env):
         base = self.probe("fisweep", env, "none", "none", "0", "1")
         self.assertEqual(base["resume_bad"], "0", base)
-        rows, bad = [], []
+        rows, bad, injected = [], [], set()
         for call, line in sites():
             for e in ERRNOS:
                 mute = "0" if call == "socket" and line == CLIENT_SOCKET_LINE else "1"
@@ -678,13 +678,20 @@ class FaultSweep(unittest.TestCase):
                 flat = out["c25"] == out["c49"] and out["after"] in (base["after"], out["c49"])
                 ok = (out["resume_bad"] == "0" and out["gated_at_end"] == "0" and out["last_hold"].startswith("ok") and
                       out["last_resume"].startswith("ok") and final in ("ok", "refused (keeper broken)") and flat)
+                # Some sites belong to the other handoff mode or to a
+                # different operation. Still enforce recovery on every row.
+                fired = int(out["hits"]) > 0
+                if fired:
+                    injected.add(e)
+                status = "FAIL" if not ok else "pass" if fired else "not-exercised"
                 rows.append("%s:%d %s %s hits=%s resume_bad=%s first_bad=%s final_quiesce=%s fds=%s,%s,%s/%s -> %s" % (
                     call, line, e, env, out["hits"], out["resume_bad"], out["first_bad"], final.replace(" ", "_"),
-                    out["c25"], out["c49"], out["after"], base["after"], "pass" if ok else "FAIL"))
+                    out["c25"], out["c49"], out["after"], base["after"], status))
                 if not ok:
                     bad.append(rows[-1])
         sys.stderr.write("\n".join(["", "sweep (%s):" % env] + rows) + "\n")
         self.assertEqual(bad, [], "\n".join(bad))
+        self.assertEqual(injected, set(ERRNOS), "no injected faults for %s" % sorted(set(ERRNOS) - injected))
 
     def test_sweep_labels_unreached_sites_and_rejects_an_inactive_hook(self):
         # Line zero never runs. Recovery alone cannot prove fault coverage.
@@ -696,7 +703,7 @@ class FaultSweep(unittest.TestCase):
         self.assertNotIn("-> pass", report.getvalue())
 
     def test_sweep_every_fd_call_with_pidfd_getfd(self):
-        """Each hooked call site, each errno, 50 failing calls: every
+        """Each hooked call site, each errno, up to 50 failing calls: every
         resume ok, the last event's hold/quiesce/resume ok, fds flat."""
         self.sweep("none")
 
