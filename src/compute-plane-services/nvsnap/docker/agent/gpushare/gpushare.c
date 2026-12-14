@@ -229,10 +229,11 @@ static void fid_set(struct fid *id, int fd, int kind, unsigned long long tag)
 }
 /* key's value in /proc/self/fdinfo/fd (hex: base 16), or -1. open, read
  * and close only: it runs in a fork child's atfork handler. */
-static long long fdinfo_val(int fd, const char *key, int base)
+static long long fdinfo_task_val(pid_t tid, int fd, const char *key, int base)
 {
-    char p[48], b[1024];
-    snprintf(p, sizeof(p), "/proc/self/fdinfo/%d", fd);
+    char p[80], b[1024];
+    if (tid) snprintf(p, sizeof(p), "/proc/self/task/%d/fdinfo/%d", tid, fd);
+    else snprintf(p, sizeof(p), "/proc/self/fdinfo/%d", fd);
     int d = open(p, O_RDONLY | O_CLOEXEC);
     if (d < 0) return -1;
     ssize_t n = read(d, b, sizeof(b) - 1);
@@ -243,6 +244,10 @@ static long long fdinfo_val(int fd, const char *key, int base)
     for (char *l = b; l && *l; l = strchr(l, '\n') ? strchr(l, '\n') + 1 : NULL)
         if (!strncmp(l, key, kl)) return strtoll(l + kl, NULL, base);
     return -1;
+}
+static long long fdinfo_val(int fd, const char *key, int base)
+{
+    return fdinfo_task_val(0, fd, key, base);
 }
 /* Is fd still the file id was recorded from? */
 static int fid_is(int fd, const struct fid *id)
@@ -415,6 +420,34 @@ static void ev_drop(int i)
     }
 }
 
+/* Only the control thread's table can own an event. The thread group
+ * leader can unshare its table just like a worker. The control thread
+ * publishes its tid first, before taking any lock. */
+static pid_t ev_ctl_tid;
+static int ev_control_table(void)
+{
+    pid_t tid = __atomic_load_n(&ev_ctl_tid, __ATOMIC_SEQ_CST);
+    for (int i = 0; tid < 0 && i < 100; i++) {
+        usleep(1000);
+        tid = __atomic_load_n(&ev_ctl_tid, __ATOMIC_SEQ_CST);
+    }
+    if (tid <= 0) return 0;
+    pid_t self = (pid_t)syscall(SYS_gettid);
+    if (tid == self) return 1;
+    long r = syscall(SYS_kcmp, tid, self, KCMP_FILES, 0, 0);
+    if (r >= 0) return r == 0;
+    /* Where kcmp is denied, a fresh eventfd is visible in both tables
+     * at the same number only if they are shared. Compare eventfd-id,
+     * unique while open. A preexisting wake could have been inherited
+     * before the split. Never publish or use a number on missing proof. */
+    int fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    if (fd < 0) return 0;
+    long long id = fdinfo_task_val(self, fd, "eventfd-id:", 10);
+    int ok = id >= 0 && id == fdinfo_task_val(tid, fd, "eventfd-id:", 10);
+    close(fd);
+    return ok;
+}
+
 /* The fd of this thread's import event, with a use counted in *slot
  * (ev_done after the call), or -1: none, or stale. */
 static int ev_use(int *slot)
@@ -422,7 +455,7 @@ static int ev_use(int *slot)
     shim_image();
     int i = import_ref.slot;
     *slot = -1;
-    if (i < 0) return -1;
+    if (i < 0 || !ev_control_table()) return -1;
     int st = __atomic_load_n(&evs[i].st, __ATOMIC_SEQ_CST);
     do {
         if (st & EV_RETIRED) {
@@ -492,10 +525,6 @@ static int ev_retire(int i)
  * closed (or never made). */
 static int import_event(uint32_t h)
 {
-    /* A thread with a table of its own (unshare(CLONE_FILES)): the event's
-     * number would be in its table, and "release" acts on that number in
-     * the process's. No event; the import fails as it would without one. */
-    if (syscall(SYS_kcmp, getpid(), (pid_t)syscall(SYS_gettid), KCMP_FILES, 0, 0) > 0) return -1;
     int k = -1;
     for (int i = 0; i < (int)(sizeof(evs) / sizeof(evs[0])); i++) {
         int st = __atomic_load_n(&evs[i].st, __ATOMIC_SEQ_CST);
@@ -607,7 +636,8 @@ int ioctl(int fd, unsigned long req, ...)
          * event, a GPU device file libcuda opens once. A driver restore
          * closes it, and libcuda then passes none (-1): the import fails
          * with OBJECT_NOT_FOUND. Give it one of ours and retry. */
-        if (a->hClass == NV00F9_MEMORY_FABRIC_IMPORT_V2 && a->status == NV_ERR_OBJECT_NOT_FOUND && a->pAllocParms) {
+        if (a->hClass == NV00F9_MEMORY_FABRIC_IMPORT_V2 && a->status == NV_ERR_OBJECT_NOT_FOUND &&
+            a->pAllocParms && ev_control_table()) {
             struct rm_fabric_import *p = (void *)(uintptr_t)a->pAllocParms;
             slock(&imex_mu);
             int slot = import_event(a->hRoot);
@@ -6263,6 +6293,7 @@ static pid_t ctl_pid;  /* pid the control thread was started for */
 static int fault_handler_due;
 static void *ctl_main(void *arg)
 {
+    __atomic_store_n(&ev_ctl_tid, (pid_t)syscall(SYS_gettid), __ATOMIC_SEQ_CST);
     wc_thread_init();
     if (__atomic_exchange_n(&fault_handler_due, 0, __ATOMIC_SEQ_CST)) install_fault_handler();
     ctl_thread = 1;
@@ -6319,12 +6350,14 @@ static void start_ctl(void)
         if (proc_start(getpid(), &st, &me) != 0) me = 0;
         __atomic_store_n(&self_start, me, __ATOMIC_SEQ_CST);
         __atomic_store_n(&self_start_unread, !me, __ATOMIC_SEQ_CST);  /* before the control thread can serve a "load" */
+        __atomic_store_n(&ev_ctl_tid, -1, __ATOMIC_SEQ_CST);
         if (listen_fd >= 0 && bind(listen_fd, (struct sockaddr *)&a, len) == 0 &&
             listen(listen_fd, 16) == 0 && pthread_create(&t, NULL, ctl_main, NULL) == 0) {
             pthread_detach(t);
             ctl_pid = getpid();
         } else {
             int e = errno;
+            __atomic_store_n(&ev_ctl_tid, 0, __ATOMIC_SEQ_CST);
             shim_fd_close(&listen_fd);  /* its own, made above: the next use tries again */
             logf_("control socket: %s", strerror(e));
         }
@@ -9162,6 +9195,7 @@ static void shim_reset(int closing)
     shim_fd_forget(&lease_fd, &lease_id, NULL, closing);
     lease_pid = expiry_pid = 0;
     ctl_pid = 0;
+    __atomic_store_n(&ev_ctl_tid, 0, __ATOMIC_SEQ_CST);
     for (int i = 0; i < (int)(sizeof(evs) / sizeof(evs[0])); i++)
         shim_fd_forget(&evs[i].fd, &evs[i].id, &ev_wake_id, closing);  /* a retired one's may hold the wake */
     shim_fd_forget(&ev_wake_fd, &ev_wake_id, NULL, closing);
