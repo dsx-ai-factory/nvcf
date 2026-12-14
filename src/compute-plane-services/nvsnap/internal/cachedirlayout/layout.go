@@ -170,7 +170,10 @@ func scan(ctx context.Context, src string, files Files) error {
 				return ErrCredentialAlias
 			}
 		}
-		credential := d.Type().IsRegular() && CredentialFile(rel)
+		// The version scan serves both writers. The fallback omits all
+		// hardlinks when opening files. Only the whole-volume writer
+		// (CheckCredentialLinks) needs to refuse the copy for one.
+		credential := files == nil && d.Type().IsRegular() && CredentialFile(rel)
 		if credential || files != nil && !d.IsDir() {
 			info, err := d.Info()
 			if err != nil {
