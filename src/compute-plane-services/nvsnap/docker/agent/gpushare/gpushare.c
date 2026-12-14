@@ -3074,8 +3074,9 @@ __attribute__((visibility("default"))) void nvsnap_gpushare_rdma_fd(int fd, int 
     slock(&rmu);
     for (int i = 0; i < n_rrefs; i++)
         if (rrefs[i].fd == fd) { old = rrefs[i].slot, ogen = rrefs[i].gen; DEL(rrefs, i); break; }
-    if (open) PUSH(rrefs, ((struct rref){ fd, slot < 0 ? -1 : slot, gen, slot == -3 ? ue : 0 }));
+    int lost = open && TRY_PUSH(rrefs, ((struct rref){ fd, slot < 0 ? -1 : slot, gen, slot == -3 ? ue : 0 }));
     pthread_mutex_unlock(&rmu);
+    if (lost) keep_drop(slot, gen);
     keep_drop(old, ogen);
 }
 
@@ -5008,16 +5009,12 @@ static void do_release(char *reply, size_t n, const char *args)
      * process is quiesced, and one under way refused the "quiesce"; checked
      * again before anything goes. First: it names what no release can take
      * back, also after a "hold", which closes the launch gate only. */
-    if (gin_refuse(reply, n)) {
-        pthread_mutex_unlock(&mu);
-        return;
-    }
     /* As at "quiesce", on the layout this release would save: nothing is
      * changed yet, and the tool's rollback runs "load" (see do_load). It
      * only reads, as "quiesce" does before any gate closes, so it goes
      * before the gate check: its reason says more than "not quiesced". */
     reply[0] = 0;
-    shared_refusal(reply, n);
+    if (!gin_refuse(reply, n)) shared_refusal(reply, n);
     if (reply[0]) {
         /* After the fence, as for a busy state lock above. */
         if (ibv_fenced_here && !ibv_doomed_here) {
@@ -5497,7 +5494,8 @@ static int read_fabmap(const char *path, char *reply, size_t n)
         if (RESERVE(fmap, 1)) { bad = 2; continue; }  /* a handle left out would fail its import later, less clearly */
         fmap[n_fmap++] = m;
     }
-    int rerr = ferror(fp) ? errno : 0;  /* getline stops on a read error as at the end: not a whole exchange */
+    /* getline may fail to grow its buffer without setting the stream error. */
+    int rerr = !bad && (ferror(fp) || !feof(fp)) ? (errno ? errno : EIO) : 0;
     free(line);
     fclose(fp);
     if (rerr || bad) {
@@ -7210,6 +7208,7 @@ static void *ucx_dev_owner_release(void *fn)
 struct ucx_dev_list { void *h; void (*release)(void *); };
 VEC(struct ucx_dev_list, ucx_dev_tab);
 static pthread_mutex_t ucx_dev_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t ucx_slot_mu = PTHREAD_MUTEX_INITIALIZER;
 
 /* A create counts as live from its start (a "quiesce" that runs meanwhile
  * refuses), and waits while launches are held: a list made after a
@@ -7253,6 +7252,7 @@ static int8_t ucx_dev_create(int8_t (*real)(const void *, void *), const void *p
 {
     NOCANCEL;
     if (!real) return -12;
+    shim_image();
     if (nvsnap_ucx_generation()) return -22; /* UNSUPPORTED: its params hold unmapped handles */
     start_ctl(); /* "quiesce" must reach it to refuse */
     ucx_dev_enter();
@@ -7284,6 +7284,7 @@ UCX_DEV_CREATE(ucp_device_remote_mem_list_create)
 static void ucx_dev_release(void (*dflt)(void *), void *mem_list_h)
 {
     NOCANCEL;
+    shim_image();
     void (*owner)(void *) = NULL;
     int counted = 0;
     pthread_mutex_lock(&ucx_dev_mu);
@@ -7307,6 +7308,7 @@ void ucp_device_mem_list_release(void *mem_list_h) __attribute__((visibility("de
 void ucp_device_mem_list_release(void *mem_list_h)
 {
     NOCANCEL;
+    shim_image();
     pthread_mutex_lock(&ucx_dev_mu);
     int known = 0;
     for (int i = 0; mem_list_h && !known && i < n_ucx_dev_tab; i++) known = ucx_dev_tab[i].h == mem_list_h;
@@ -7348,8 +7350,8 @@ static void *ucx_dev_sym(const char *name, void *real)
         real == (void *)ucp_device_mem_list_release)
         return real;
     void *base = dladdr(real, &di) ? di.dli_fbase : real;
-    static pthread_mutex_t slot_mu = PTHREAD_MUTEX_INITIALIZER;
-    pthread_mutex_lock(&slot_mu);
+    shim_image();
+    pthread_mutex_lock(&ucx_slot_mu);
     int n = 0;
     while (n < UCX_DEV_SLOTS && ucx_dev_slot[n].base && ucx_dev_slot[n].base != base) n++;
     if (n < UCX_DEV_SLOTS) {
@@ -7358,7 +7360,7 @@ static void *ucx_dev_sym(const char *name, void *real)
         else if (k == 1) ucx_dev_slot[n].rc = (int8_t (*)(const void *, void *))real;
         else ucx_dev_slot[n].rel = (void (*)(void *))real;
     }
-    pthread_mutex_unlock(&slot_mu);
+    pthread_mutex_unlock(&ucx_slot_mu);
     if (n < UCX_DEV_SLOTS) return ucx_dev_fns[n][k];
     logf_("%s: more than %d UCX copies: %s", name, UCX_DEV_SLOTS, k < 2 ? "its lists are refused" : "not counted");
     return k < 2 ? (void *)ucx_dev_no_slot : real;
@@ -8945,9 +8947,8 @@ static CUresult w_ipc_get(CUipcMemHandle *out, CUdeviceptr p)
     return CUDA_SUCCESS;
 }
 
-static CUresult w_ipc_open(CUdeviceptr *out, CUipcMemHandle hd, unsigned flags)
+static CUresult ipc_open(CUdeviceptr *out, CUipcMemHandle hd, unsigned flags)
 {
-    NOCANCEL;
     struct wc_ipc w;
     memcpy(&w, &hd, sizeof(w));
     if (w.magic != IPC_MAGIC) {
@@ -9018,6 +9019,17 @@ free_va:
     CU(cuMemAddressFree, va, w.size);
 release:
     REAL(r_release, "cuMemRelease")(h);
+    return r;
+}
+
+/* Cover the import through publication, including the legacy path's
+ * count. Quiesce must see the whole open or wait for it to finish. */
+static CUresult w_ipc_open(CUdeviceptr *out, CUipcMemHandle hd, unsigned flags)
+{
+    NOCANCEL;
+    gate_enter(&mgate);
+    CUresult r = ipc_open(out, hd, flags);
+    gate_exit(&mgate);
     return r;
 }
 
@@ -9997,8 +10009,12 @@ static void shim_reset(int closing)
     sync_running = sync_done = 0;
     sync_tid = 0;
     keep_reset();
+    /* A parent could be growing the vector at fork. Keep the loaded
+     * copies' function slots, discard the parent's device lists. */
+    ucx_dev_tab = NULL;
+    cap_ucx_dev_tab = n_ucx_dev_tab = ucx_dev_live = ucx_dev_made = 0;
     pthread_mutex_t *locks[] = { &imex_mu, &untracked_mu, &mu, &sync_mu, &gate_mu, &kmu, &klmu, &ksmu,
-                                 &kqmu, &kdmu, &khand_mu, &rmu, &smu, &nccl_mu };
+                                 &kqmu, &kdmu, &khand_mu, &rmu, &smu, &nccl_mu, &ucx_dev_mu, &ucx_slot_mu };
     for (size_t i = 0; i < sizeof(locks) / sizeof(locks[0]); i++) pthread_mutex_init(locks[i], NULL);
     pthread_cond_t *cvs[] = { &vop_cv, &sync_cv, &gate_cv, &bind_cv };
     for (size_t i = 0; i < sizeof(cvs) / sizeof(cvs[0]); i++) pthread_cond_init(cvs[i], NULL);
