@@ -5,12 +5,16 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	k8stesting "k8s.io/client-go/testing"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 )
@@ -96,6 +100,42 @@ func TestCachedirFallbackCaptureChecksItsClaimBeforeItWithdraws(t *testing.T) {
 	}
 	if _, err := (&criuAutoRestorer{a: a}).captureFallbackRank(ctx, pod); err == nil {
 		t.Error("A captured under a claim taken over")
+	}
+	assertPublishedWhole(t, a, id)
+}
+
+// Sweep, fault c on the claim check's read: a record that cannot be read
+// (500) is errCachedirRetry, and the writer withdraws nothing.
+func TestCachedirClaimCheckUnreadableWithdrawsNothing(t *testing.T) {
+	a, cs := fallbackAgent(t)
+	c := &criuAutoRestorer{a: a}
+	ctx := context.Background()
+	token := mustClaimRank(t, c, ctx, "k", 0, time.Now())
+	id := webhook.FallbackCaptureID("k", 0)
+	src := cacheTree(t)
+	man, err := a.writeCachedirCapture(src, src, id, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := a.publishCachedirOf(id, man.Gen); err != nil {
+		t.Fatal(err)
+	}
+	reads := 0
+	cs.PrependReactor("get", "configmaps", func(act k8stesting.Action) (bool, runtime.Object, error) {
+		if act.(k8stesting.GetAction).GetName() != cachedirRecordName("k") {
+			return false, nil, nil
+		}
+		reads++
+		return true, nil, apierrors.NewInternalError(errors.New("injected"))
+	})
+	for range 50 {
+		_, err := a.writeCachedirCapture(src, src, id, func() error { return c.cachedirClaimHeld(ctx, "k", 0, token) })
+		if !errors.Is(err, errCachedirRetry) {
+			t.Fatalf("an unreadable record: %v, want errCachedirRetry", err)
+		}
+	}
+	if reads != 50 {
+		t.Errorf("50 writes read the record %d times, want 50 (one each)", reads)
 	}
 	assertPublishedWhole(t, a, id)
 }
