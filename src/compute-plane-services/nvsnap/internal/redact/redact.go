@@ -80,11 +80,15 @@ var (
 	// secretFlagRE is a whole token that is a flag naming a secret, with
 	// its value in the next token (flagValues).
 	secretFlagRE = regexp.MustCompile(`(?i)^--?[\w.-]*` + secretWords + `$`)
+	// secretFlagEqRE is a flag naming a secret with its value after "="
+	// (--password=v), maybe in quotes or a list: the value runs to the
+	// next whitespace, whatever it holds (a,b; a;b; a&b).
+	secretFlagEqRE = regexp.MustCompile(`(?i)^["'\[(]*--?[\w.-]*` + secretWords + `=`)
 	// quotedValueRE is a flag's quoted value, from its opening quote.
 	quotedValueRE = regexp.MustCompile(`^(?:"(?:[^"\\]|\\.)*"?|` + singleQuoted + `)`)
 	// blockRE is a YAML block scalar's header under a key that names a
 	// secret: its indent, then the key.
-	blockRE = regexp.MustCompile(`(?im)^([ \t]*)((?:- )?[\w.-]*` + secretWords + `["']?[ \t]*:[ \t]*` + yamlProps + `)[|>][-+0-9]*[ \t]*(?:#[^\r\n]*)?\r?$`)
+	blockRE = regexp.MustCompile(`(?im)^([ \t]*)((?:- )?["']?[\w.-]*` + secretWords + `["']?[ \t]*:[ \t]*` + yamlProps + `)[|>][-+0-9]*[ \t]*(?:#[^\r\n]*)?\r?$`)
 	tokenRE = regexp.MustCompile(`\b(?:hf_[A-Za-z0-9]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_\w{20,}|glpat-[\w-]{20,}|nvapi-[\w-]{20,}|sk-[\w-]{20,}|xox[abprs]-[\w-]{10,}|AKIA[0-9A-Z]{16}|eyJ[\w-]{8,}\.[\w-]{8,}\.[\w-]{8,})`)
 )
 
@@ -124,6 +128,29 @@ func flagValues(s string) string {
 			b.WriteByte(s[i])
 			i++
 			continue
+		}
+		if !pending {
+			if eq := secretFlagEqRE.FindString(s[i:]); eq != "" {
+				b.WriteString(eq)
+				i += len(eq)
+				if q := quotedValueRE.FindString(s[i:]); q != "" {
+					b.WriteString(q[:1] + Mark + q[:1])
+					i += len(q)
+					continue
+				}
+				j := i
+				for j < len(s) && !isSpace(s[j]) {
+					j++
+				}
+				tok := s[i:j]
+				if eq[0] == '-' || strings.HasPrefix(tok, Mark) {
+					b.WriteString(Mark)
+				} else {
+					b.WriteString(Mark + tok[len(strings.TrimRight(tok, flagPunct)):])
+				}
+				i = j
+				continue
+			}
 		}
 		j := i
 		for j < len(s) && !isSpace(s[j]) && (pending || s[j] != ',') {

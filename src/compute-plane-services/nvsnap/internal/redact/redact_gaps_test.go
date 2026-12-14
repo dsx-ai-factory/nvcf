@@ -49,6 +49,11 @@ var gaps = []struct{ name, in string }{
 	{"secret flag in a flow sequence", "args: [--password, " + canary + "]"},
 	{"secret flag in compact JSON", `args: ["--password","` + canary + `"]`},
 	{"secret flag in a compact flow sequence", "args: [--token," + canary + "]"},
+	{"double-quoted key, literal block", "\"api_key\": |-\n  " + canary + "\nuser: me\n"},
+	{"single-quoted key, folded block", "'password': >\n  " + canary + "\nuser: me\n"},
+	{"flag =, comma in the value", "exec: tool --password=a," + canary + " --user x"},
+	{"flag =, semicolon in the value", "exec: tool --token=a;" + canary + " --user x"},
+	{"flag =, ampersand in the value", "exec: tool --token=a&" + canary + " --user x"},
 	{"secret flag in parentheses", "(--token " + canary + ")"},
 }
 
@@ -177,11 +182,24 @@ func TestFlagValues(t *testing.T) {
 		"tool --token \"--password abc\" next":                  "tool --token \"[REDACTED]\" next",
 		`["--password","` + canary + `"]`:                       `["--password","[REDACTED]"]`,
 		"tool --password a,b next":                              "tool --password [REDACTED] next",
+		"tool --password=a," + canary + " next":                 "tool --password=[REDACTED] next",
+		"tool --token=\"a," + canary + "\" next":                "tool --token=\"[REDACTED]\" next",
 		"tool --token '--password abc' next":                    "tool --token '[REDACTED]' next",
 		"--max-tokens 4096 --tokenizer meta/llama":              "--max-tokens 4096 --tokenizer meta/llama",
 	} {
 		if got := String(in); got != want {
 			t.Errorf("String(%q) = %q, want %q", in, got, want)
 		}
+	}
+}
+
+// A []string field keeps argument boundaries: the element after a secret
+// flag is that flag's value, whatever it holds.
+func TestValueSliceFlagValue(t *testing.T) {
+	in := []string{"tool", "--password", "a," + canary, "--user", "bob", `"--token"`, canary}
+	got := Value(in).([]string)
+	want := []string{"tool", "--password", Mark, "--user", "bob", `"--token"`, Mark}
+	if strings.Join(got, "|") != strings.Join(want, "|") {
+		t.Fatalf("Value(%q) = %q, want %q", in, got, want)
 	}
 }
