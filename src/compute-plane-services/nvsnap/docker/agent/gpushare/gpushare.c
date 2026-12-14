@@ -4179,7 +4179,7 @@ static int rdma_scan(int *open, int *mapped, int *devx, const int *own, int n_ow
 {
     static const size_t dl = sizeof(GPUSHARE_RDMA_DIR) - 1;
     int n_devs = 0, dx = 0;
-    char (*devs)[128] = NULL, p[300], l[256];
+    char (*devs)[128] = NULL, p[sizeof(GPUSHARE_PROC_SELF "/fd/") + NAME_MAX], l[256];
     *open = *mapped = 0;
     if (devx) *devx = 0;
     /* NCCL's devices: no more than its files. */
@@ -4358,7 +4358,7 @@ static void rdma_frozen_one(const char *name, int dirfd, void *arg)
 static void rdma_task_one(const char *name, int dirfd, void *arg)
 {
     struct rfz *z = arg;
-    char p[64];
+    char p[sizeof(GPUSHARE_PROC_SELF "/task//fd") + 20];
     (void)dirfd;
     if (z->err || atoi(name) <= 0 || atoi(name) == (int)z->skip) return;
     snprintf(p, sizeof(p), GPUSHARE_PROC_SELF "/task/%.20s/fd", name);

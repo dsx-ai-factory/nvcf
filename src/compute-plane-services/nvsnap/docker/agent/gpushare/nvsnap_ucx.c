@@ -1904,7 +1904,7 @@ static void ux_epreg_free(struct ux_epreg *e, int n)
 
 static int ux_is_epoll(int fd)
 {
-    char p[64], l[64];
+    char p[sizeof(GPUSHARE_PROC_SELF "/fd/-2147483648")], l[64];
     snprintf(p, sizeof(p), GPUSHARE_PROC_SELF "/fd/%d", fd);
     ssize_t k = readlink(p, l, sizeof(l) - 1);
     if (k < 0) return -1;
@@ -1993,7 +1993,7 @@ static int ux_epoll_entries(int fd, const int *sets, int ns, struct ux_epreg **o
             err = errno;
             break;
         }
-        char p[64], line[256];
+        char p[sizeof(GPUSHARE_PROC_SELF "/fdinfo/-2147483648")], line[256];
         struct stat tst;
         int listed = 0;
         snprintf(p, sizeof(p), GPUSHARE_PROC_SELF "/fdinfo/%d", own);
