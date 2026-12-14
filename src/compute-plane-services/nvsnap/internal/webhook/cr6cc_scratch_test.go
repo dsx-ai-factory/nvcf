@@ -67,3 +67,60 @@ func TestCachedirScratchUnreadSourceOverridesAnEarlierBinding(t *testing.T) {
 		})
 	}
 }
+
+func TestCachedirScratchRelativeToEngineWorkingDir(t *testing.T) {
+	for _, tc := range []struct {
+		cwd   string
+		value string
+		want  bool
+	}{
+		{"/opt/nvsnap/model", "../hf_modules", true},
+		{"/opt/nvsnap", "hf_modules/subdir", true},
+		{"/elsewhere", "hf_modules", false},
+		{"/opt/nvsnap/model", "../hf_modules_other", false},
+	} {
+		pod := s5Pod(corev1.Container{WorkingDir: tc.cwd, Env: []corev1.EnvVar{{Name: "HF_MODULES_CACHE", Value: tc.value}}})
+		patches, err := s5Restore(t, s5Mutator(), pod)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := writableAt(t, pod, patches, s5Modules); got != tc.want {
+			t.Errorf("WorkingDir %q value %q: writable=%v, want %v", tc.cwd, tc.value, got, tc.want)
+		}
+	}
+}
+
+func TestCachedirScratchCandidateBeforeUnknownOverlay(t *testing.T) {
+	cm := s5ConfigMap(map[string]string{"APP_MODULES": s5Modules + "/subdir"})
+	c := corev1.Container{EnvFrom: []corev1.EnvFromSource{
+		{ConfigMapRef: &corev1.ConfigMapEnvSource{LocalObjectReference: corev1.LocalObjectReference{Name: cm.Name}}},
+		{Prefix: "APP_", SecretRef: &corev1.SecretEnvSource{LocalObjectReference: corev1.LocalObjectReference{Name: "engine-secrets"}}},
+	}}
+	for _, want := range []bool{true, false} {
+		pod := s5Pod(c)
+		patches, err := s5Restore(t, s5Mutator(cm), pod)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := writableAt(t, pod, patches, s5Modules); got != want {
+			t.Errorf("after overlay with explicit env %v: writable=%v, want %v", c.Env, got, want)
+		}
+		c.Env = []corev1.EnvVar{{Name: "APP_MODULES", Value: "/outside"}}
+	}
+}
+
+func TestCachedirLauncherCandidateBeforeUnknownOverlay(t *testing.T) {
+	cm := s5ConfigMap(map[string]string{"HF_TOKEN_PATH": "/opt/nvsnap/model/custom"})
+	m := s5Mutator(cm)
+	c := corev1.Container{VolumeMounts: []corev1.VolumeMount{{Name: cacheDirVolumeName, MountPath: "/opt/nvsnap"}}, EnvFrom: []corev1.EnvFromSource{
+		{ConfigMapRef: &corev1.ConfigMapEnvSource{LocalObjectReference: corev1.LocalObjectReference{Name: cm.Name}}},
+		{Prefix: "HF_", SecretRef: &corev1.SecretEnvSource{LocalObjectReference: corev1.LocalObjectReference{Name: "engine-secrets"}}},
+	}}
+	if got := m.CachedirConfigDenials(t.Context(), "ns", &c); len(got) != 1 || got[0].Name != "HF_TOKEN_PATH" {
+		t.Errorf("a Secret without TOKEN_PATH leaves the launcher using the ConfigMap, got %v", got)
+	}
+	c.Env = []corev1.EnvVar{{Name: "HF_TOKEN_PATH", Value: "/outside"}}
+	if got := m.CachedirConfigDenials(t.Context(), "ns", &c); len(got) != 0 {
+		t.Errorf("a later explicit binding should win, got %v", got)
+	}
+}
