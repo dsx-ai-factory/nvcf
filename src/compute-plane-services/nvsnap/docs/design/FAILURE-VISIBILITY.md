@@ -274,7 +274,13 @@ their source (an argv with `-D` names `-W` as the `Dir()` of a
 joined `--work-dir=<dir>` is refused) and, with a fake CRIU, that no served
 directory holds the log while CRIU runs. Each file holds the tool's stdout and stderr as written, up to
 8 MiB in all: past that, the first and last parts, with a line saying how
-much was left out (`toollog.MaxBytes`). The budgets are split:
+much was left out (`toollog.MaxBytes`). A decision read from a run's
+output reads the kept bytes as one stream when nothing was left out (a
+line across the 4 MiB join is one line), and never joins across a gap. A
+decision safe only when a line is absent fails safe when the middle was
+left out: a failed suspend whose output lost its middle is taken as one
+whose rollback failed, and its source is replaced (`rollbackFailed`,
+`capture_join_test.go`, `rollback_join_test.go`). The budgets are split:
 
 - Kept logs, and work directories a crashed run left, hold at most 256 MiB
   and 1024 files (`toollog.MaxTotalBytes`, `toollog.MaxFiles`). A write past

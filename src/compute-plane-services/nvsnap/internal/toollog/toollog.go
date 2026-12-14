@@ -151,6 +151,14 @@ func (c *Capture) Cut() bool {
 	return c.stdout.dropped()
 }
 
+// Dropped is whether bytes were dropped from the middle (more than
+// MaxBytes was written): what is kept is the head and the end, apart.
+func (c *Capture) Dropped() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.droppedLocked()
+}
+
 // Len is how many bytes were written in all.
 func (c *Capture) Len() int64 {
 	c.mu.Lock()
@@ -158,32 +166,70 @@ func (c *Capture) Len() int64 {
 	return c.total
 }
 
-// Contains is whether what was kept holds key, in the head or the end: a
-// whole-output test before a scan of its lines.
+// Contains is whether what was kept holds key: a whole-output test before
+// a scan of its lines. When nothing was dropped the head and the end are
+// one stream, and a key across their join is found; when the middle was
+// dropped (Dropped) they are not joined, so a key the gap cut is not.
 func (c *Capture) Contains(key []byte) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return bytes.Contains(c.head, key) || bytes.Contains(c.tail.bytes(), key)
+	tail := c.tail.bytes()
+	if bytes.Contains(c.head, key) || bytes.Contains(tail, key) {
+		return true
+	}
+	if c.droppedLocked() || len(key) < 2 {
+		return false
+	}
+	// Only the bytes a match across the join could use.
+	h := c.head[max(0, len(c.head)-len(key)+1):]
+	e := tail[:min(len(tail), len(key)-1)]
+	return bytes.Contains(append(append(make([]byte, 0, len(h)+len(e)), h...), e...), key)
 }
 
-// Lines calls f on each line kept, the head's then the end's. f must not
+// Lines calls f on each line kept, the head's then the end's. When
+// nothing was dropped they are one stream: the line across their join is
+// given whole. When the middle was dropped (Dropped) the head's last
+// line and the end's first are fragments, each given as it is. f must not
 // keep the line.
 func (c *Capture) Lines(f func(line []byte)) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	for _, part := range [][]byte{c.head, c.tail.bytes()} {
-		for len(part) > 0 {
-			i := 0
-			for i < len(part) && part[i] != '\n' {
-				i++
-			}
-			f(part[:i])
-			if i == len(part) {
-				break
-			}
-			part = part[i+1:]
+	head, tail := c.head, c.tail.bytes()
+	if !c.droppedLocked() && len(head) > 0 && len(tail) > 0 && head[len(head)-1] != '\n' {
+		// The head's last line runs on into the end: give it whole.
+		i := bytes.LastIndexByte(head, '\n') + 1
+		j := bytes.IndexByte(tail, '\n')
+		if j < 0 {
+			j = len(tail)
 		}
+		eachLine(head[:i], f)
+		f(append(append(make([]byte, 0, len(head)-i+j), head[i:]...), tail[:j]...))
+		if j < len(tail) {
+			eachLine(tail[j+1:], f)
+		}
+		return
 	}
+	eachLine(head, f)
+	eachLine(tail, f)
+}
+
+// eachLine calls f on each line of part ("" after a final newline is no
+// line).
+func eachLine(part []byte, f func(line []byte)) {
+	for len(part) > 0 {
+		i := bytes.IndexByte(part, '\n')
+		if i < 0 {
+			f(part)
+			return
+		}
+		f(part[:i])
+		part = part[i+1:]
+	}
+}
+
+// droppedLocked is Dropped with c.mu held.
+func (c *Capture) droppedLocked() bool {
+	return c.total > int64(len(c.head)+len(c.tail.bytes()))
 }
 
 // kept is what was collected, with the gap marked, in parts: the head,

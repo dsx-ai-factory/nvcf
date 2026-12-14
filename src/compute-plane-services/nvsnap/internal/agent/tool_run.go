@@ -40,7 +40,10 @@ type toolError struct {
 	// first (Code is codes[0] when there is one): a decision reads them
 	// (hasCode), not the output.
 	codes []report.Code
-	err   error
+	// dropped: the output was longer than the capture keeps and its
+	// middle is lost; a line there was not read (toollog.Capture.Dropped).
+	dropped bool
+	err     error
 }
 
 func (e *toolError) Error() string { return e.Safe().String() }
@@ -77,6 +80,14 @@ func (e *toolError) hasCode(code report.Code) bool {
 	return e.Code == code
 }
 
+// toolOutputDropped is whether a toolError in err's chain lost the middle
+// of its output: a decision that is safe only on a line's absence must
+// not take it as absent.
+func toolOutputDropped(err error) bool {
+	var te *toolError
+	return errors.As(err, &te) && te.dropped
+}
+
 // errorHasToolCode is whether a toolError in err's chain, or a Coded
 // error, is or showed code.
 func errorHasToolCode(err error, code report.Code) bool {
@@ -99,7 +110,7 @@ func toolFailed(ctx context.Context, tool, step string, err error, c *toollog.Ca
 	if c.Len() > 0 {
 		ref = toollog.Write(ctx, step, c)
 	}
-	return &toolError{Tool: tool, Step: step, Code: code, Exit: runExit(err), LogRef: ref, codes: codes, err: err}
+	return &toolError{Tool: tool, Step: step, Code: code, Exit: runExit(err), LogRef: ref, codes: codes, dropped: c.Dropped(), err: err}
 }
 
 // errToolStdoutCut is a run that exited 0 with a stdout longer than

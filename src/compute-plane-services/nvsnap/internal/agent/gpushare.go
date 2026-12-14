@@ -330,9 +330,12 @@ func suspendFailure(err error) error {
 }
 
 // rollbackFailed is whether a failed suspend's output says its rollback
-// failed (the catalogue's GPUSHARE_ROLLBACK_FAILED).
+// failed (the catalogue's GPUSHARE_ROLLBACK_FAILED), or could have: an
+// output whose middle was dropped may have held the warning there, and a
+// source taken as rolled back when it was not stays stuck, so it is
+// replaced (fail safe).
 func rollbackFailed(err error) bool {
-	return errorHasToolCode(err, codeRollbackFailed)
+	return errorHasToolCode(err, codeRollbackFailed) || toolOutputDropped(err)
 }
 
 // gpushareResume restores the driver state of pids, loads their saved GPU
