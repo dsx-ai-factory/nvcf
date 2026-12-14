@@ -34,7 +34,14 @@ var redacted = []struct{ name, in, want string }{
 	{"set-cookie", fake("set-cookie: sid=", "abc, Path=/; HttpOnly"), "set-cookie: [REDACTED]"},
 	{"bare bearer", fake("calling with bearer ", "abcdef0123456789xyz"), "calling with bearer [REDACTED]"},
 	{"basic", fake("auth Basic ", "abc123 sent"), "auth Basic [REDACTED] sent"},
-	{"quoted bearer", fake(`{"Authorization": "Bearer `, `abc", "level": "info"}`), `{"Authorization": "Bearer [REDACTED]", "level": "info"}`},
+	{"quoted bearer", fake(`{"Authorization": "Bearer `, `abc", "level": "info"}`), `{"Authorization": "[REDACTED]", "level": "info"}`},
+	// Quoted header keys (JSON, a Python dict): the whole quoted value, and
+	// not the next field.
+	{"quoted authorization", fake(`{"Authorization":"`, `Token abc123","level":"info"}`), `{"Authorization":"[REDACTED]","level":"info"}`},
+	{"quoted cookie", fake(`{"Cookie": "route=n1; sid=`, `opaque", "level": "info"}`), `{"Cookie": "[REDACTED]", "level": "info"}`},
+	{"single quoted set-cookie", fake(`{'set-cookie': 'sid=`, `abc; Path=/', 'x': 1}`), `{'set-cookie': '[REDACTED]', 'x': 1}`},
+	{"quoted escaped quote", fake(`{"proxy-authorization":"a\"`, `BETA","n":2}`), `{"proxy-authorization":"[REDACTED]","n":2}`},
+	{"quoted key bare value", fake(`"Authorization": `, `abc def`), `"Authorization": [REDACTED]`},
 	// Keys that name a secret: bare, quoted, with escaped quotes.
 	{"env token", fake("HF_TOKEN=", "hfsecret"), "HF_TOKEN=[REDACTED]"},
 	{"env api key", fake("NGC_API_KEY=", "k123"), "NGC_API_KEY=[REDACTED]"},
