@@ -678,9 +678,10 @@ func sourceServiceAt(s, ns string) (int, bool) {
 
 // namespaceLabelAt reports whether the label after the "." at i of l is
 // the namespace label of its host: the host (the run of label bytes and
-// dots around it) is no IP address, and no label before it is "svc" (in
-// <name>.<other>.svc.<domain>, a label of the domain names no
-// namespace).
+// dots around it) is no IP address and the label precedes its DNS
+// suffix. The "svc" of that suffix follows at least two labels, the
+// service and namespace. Either name can itself be "svc", as can the
+// service of a headless pod (<pod>.svc.<namespace>.svc).
 func namespaceLabelAt(l string, i int) bool {
 	j, e := i, i+1
 	for j > 0 && (isLabelByte(l[j-1]) || l[j-1] == '.') {
@@ -692,7 +693,11 @@ func namespaceLabelAt(l string, i int) bool {
 	if _, err := netip.ParseAddr(strings.TrimSuffix(l[j:e], ".")); err == nil {
 		return false
 	}
-	return !slices.Contains(strings.Split(l[j:i], "."), "svc")
+	before := strings.Split(l[j:i], ".")
+	if len(before) < 2 {
+		return true
+	}
+	return !slices.Contains(before[2:], "svc") && strings.TrimSuffix(l[i+1:e], ".") != "svc"
 }
 
 // hostEnds reports whether rest, what follows a DNS label, ends the host:

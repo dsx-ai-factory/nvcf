@@ -2134,15 +2134,20 @@ func (a *Agent) writeNamespaceRegistrations(ctx context.Context, rec nscapture.R
 		if err != nil {
 			return nil, fmt.Errorf("list the Services of %s: %w", ranks[0].Namespace, err)
 		}
-		serviceIPs = serviceAddrMoves(rec.Services, svcs.Items)
+		serviceIPs, err = serviceAddrMoves(rec.Services, svcs.Items)
+		if err != nil {
+			return nil, fmt.Errorf("registrations in %s: %w", ranks[0].Namespace, err)
+		}
 	}
 	return a.writeRegistrationsMoving(ctx, nsClaimAttempt(rec), data, ranks, serviceIPs)
 }
 
 // serviceAddrMoves maps each cluster address of the captured Services
 // (nscapture.Record.Services) to its same-named counterpart's in target
-// of the same family, as crossNamespaceServices pairs them.
-func serviceAddrMoves(captured []string, target []corev1.Service) map[string]string {
+// of the same family, as crossNamespaceServices pairs them. Check again
+// at publication: a Service can disappear between beforeRestore and
+// Complete. A missing mapping would publish the captured address.
+func serviceAddrMoves(captured []string, target []corev1.Service) (map[string]string, error) {
 	now := map[string]corev1.Service{}
 	for _, s := range target {
 		now[s.Name] = s
@@ -2151,23 +2156,30 @@ func serviceAddrMoves(captured []string, target []corev1.Service) map[string]str
 	for _, c := range captured {
 		name, olds, _ := strings.Cut(c, "=")
 		nw, ok := now[name]
-		if !ok {
+		if !ok || nw.DeletionTimestamp != nil {
+			return nil, fmt.Errorf("captured Service %s has no live counterpart", name)
+		}
+		if olds == corev1.ClusterIPNone && nw.Spec.ClusterIP == corev1.ClusterIPNone {
 			continue
 		}
 		for _, old := range strings.Split(olds, "/") {
 			o, err := netip.ParseAddr(old)
 			if err != nil {
-				continue // None or ExternalName: no address
+				return nil, fmt.Errorf("cannot map captured Service %q", c)
 			}
+			o = o.Unmap()
 			for _, ip := range nscapture.ServiceClusterIPs(nw) {
-				if n, err := netip.ParseAddr(ip); err == nil && n.Is4() == o.Unmap().Is4() {
-					out[o.Unmap().String()] = n.String()
+				if n, err := netip.ParseAddr(ip); err == nil && n.Unmap().Is4() == o.Is4() {
+					out[o.String()] = n.Unmap().String()
 					break
 				}
 			}
+			if out[o.String()] == "" {
+				return nil, fmt.Errorf("Service %s has no counterpart address for %s", name, old)
+			}
 		}
 	}
-	return out
+	return out, nil
 }
 
 // nsClaimAttempt is the attempt that holds a namespace restore's instance
