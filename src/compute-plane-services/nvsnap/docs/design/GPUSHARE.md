@@ -1134,8 +1134,8 @@ timerfd on the host shares, and every open of a device has the same inode.
 
 - The library makes a copy (`F_DUPFD_CLOEXEC` of NCCL's file, never at 0,
   1 or 2) only when `kcmp` proves it at once. With `kcmp` denied it makes
-  none, so none can be left unproven and leak; NCCL's files are then not
-  listed, and every capture refuses (below). Each copy is listed with
+  none, so none can be left unproven and leak. Denied from the start,
+  NCCL's numbers are then taken by number, as main does (below). Each copy is listed with
   NCCL's numbers, so it is handed to the keeper as they are (`pins_of`),
   and dropped before it closes: `quiesce` leaves a listed number out only
   while the keeper's reference proves it (`rref_ok`).
@@ -1187,10 +1187,18 @@ below). Where a seccomp profile denies it (RuntimeDefault without
 `CAP_SYS_PTRACE`) when the keeper starts, the approved fd-identity design
 keeps main's behaviour: nothing is refused for it, and the result says
 `fd-identity-unverified` (`gpushare.c` `fd_identity_refusal` returns at
-once). NCCL's ranks still refuse at `quiesce` there, on the count: the
-library makes no copies without `kcmp`, so NCCL's files are not listed
-and are counted as others' (an open point between this design and the
-keeper's, which would tell them by number). `kcmp` that worked at the
+once). libnvsnap_ibv does the same for NCCL's files (`by_number`): with
+`kcmp` denied before it ever worked, it lists NCCL's numbers with no copy,
+as main does, and logs `fd-identity-unverified`. A number is listed only
+while it still holds a file like the one opened there: the same `fstat`
+record (`st_dev`, `st_ino`, type and `st_rdev`, so the same verbs device)
+and, for the event file, the same anonymous-inode kind. A file of another
+type or device at the number (a pipe, a socket, an epoll) is not NCCL's:
+`quiesce` and "release" refuse and leave it open (`foreign_files`;
+`test_rdma_fd_reuse.py`
+`test_kcmp_denied_number_of_another_file_type_refuses_and_stays_open`).
+Another open of the same device, or another event file, at the number
+cannot be told without `kcmp`, as on main. `kcmp` that worked at the
 keeper's start and is denied later refuses, named
 `fd-identity-unavailable` (the agent's `fd_identity` reason): a pause
 (`do_py`) when NCCL has RDMA devices open, and `quiesce` (`do_quiesce`)

@@ -375,11 +375,20 @@ static int same_file(int fd, int pin)
 }
 
 /* 1 when NCCL's number j of c is taken by number, as main did: kcmp was
- * denied from the start, so no copy was made to prove it by. */
+ * denied from the start, so no copy was made to prove it by. The number
+ * must still hold a file like the one opened there (pin_files recorded
+ * it: st_dev, st_ino, type and st_rdev, so the same verbs device; and the
+ * anonymous-inode kind of the event file): a file of another type or
+ * device at the number (a pipe, an epoll, a socket) is not NCCL's.
+ * Another open of the same device, or another event file, cannot be told
+ * without kcmp (as on main). */
+static int same_record(int fd, const struct stat *st);
+static int same_kind(int fd, const char *k);
 static int by_number(const struct vctx *c, int j)
 {
     int fd = c->real ? (j ? c->real->async_fd : c->real->cmd_fd) : -1;
-    return fd >= 0 && c->pin[j] < 0 && __atomic_load_n(&kcmp_state, __ATOMIC_SEQ_CST) == -1;
+    return fd >= 0 && c->pin[j] < 0 && __atomic_load_n(&kcmp_state, __ATOMIC_SEQ_CST) == -1 &&
+           same_record(fd, &c->pin_st[j]) && same_kind(fd, c->pin_kind[j]);
 }
 
 /* The anonymous-inode kind of fd ("anon_inode:[eventpoll]", say) in
@@ -442,6 +451,8 @@ static void pin_files(struct vctx *c)
         if (fd[j] >= 0 && c->pin[j] < 0 && __atomic_load_n(&kcmp_state, __ATOMIC_SEQ_CST) != -1)
             logf_("%s: no proven copy of file %d (fd table full, or kcmp denied): the capture checks will count it",
                   c->dev.name, fd[j]);
+        if (fd[j] >= 0 && c->pin[j] < 0 && anon_kind(fd[j], c->pin_kind[j], sizeof(c->pin_kind[j])))
+            st = (struct stat){ 0 };  /* its kind cannot be read: by_number never takes it */
         c->pin_st[j] = st;
     }
 }
