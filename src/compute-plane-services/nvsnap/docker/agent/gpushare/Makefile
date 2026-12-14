@@ -32,12 +32,12 @@ GPUSHARE_ENTRY ?= -fpatchable-function-entry=4
 
 # nvsnap_rdma_users.c and nvsnap_ucx.c are #included by gpushare.c (one
 # translation unit).
-libnvsnap_gpushare.so: gpushare.c gpushare.h nvsnap_rdma_users.c nvsnap_ucx.c nvsnap_ucx.h
+libnvsnap_gpushare.so: gpushare.c gpushare.h nocancel.h nvsnap_rdma_users.c nvsnap_ucx.c nvsnap_ucx.h
 	$(CC) $(CFLAGS) $(GPUSHARE_ENTRY) -fPIC -shared -I. -I$(CUDA_INC) -I$(UCX_INC) -o $@ gpushare.c -ldl -lpthread
 
 # Only NCCL loads it (dlopen, local): its verbs symbols, at the versions
 # NCCL asks for, never reach the process's other users of verbs.
-libnvsnap_ibv.so: nvsnap_ibv.c nvsnap_ibv.map
+libnvsnap_ibv.so: nvsnap_ibv.c nocancel.h nvsnap_ibv.map
 	$(CC) $(CFLAGS) $(GPUSHARE_ENTRY) -fPIC -shared -fvisibility=hidden -I$(IBV_INC) -I$(CUDA_INC) \
 		-Wl,--version-script=nvsnap_ibv.map -Wl,-soname,libnvsnap_ibv.so -o $@ nvsnap_ibv.c -ldl -lpthread
 

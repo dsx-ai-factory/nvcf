@@ -118,6 +118,10 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 from test_rdma_nccl import CUDA_INC, SHIM, SRC, STUB  # noqa: E402
 
+# The fake verbs library's fence and connect, as test_rdma_nccl.py writes them.
+FENCE_HEAD = "int nvsnap_ibv_fence(char *r, size_t n)\n{"
+CONNECT_OK = 'int nvsnap_ibv_connect(const char *p, char *r, size_t n) { (void)p; snprintf(r, n, "ok"); return 0; }'
+
 # Where the worker's thread waits at the gate: the futex system call
 # (/proc/<pid>/syscall), not the read of its next command.
 FUTEX = {"x86_64": 202, "aarch64": 98}.get(os.uname().machine)
@@ -1256,12 +1260,14 @@ class UcxRelease(unittest.TestCase):
         # (the last step of a quiesce) is busy while the file FENCE_FAIL
         # names exists.
         with open(os.path.join(t, "shim.c"), "w") as f:
+            # Each replace must apply (an edit of SHIM in test_rdma_nccl.py
+            # once left the fence unchanged here, and the refusal unseen).
+            assert SHIM.count(FENCE_HEAD) == 1 and SHIM.count(CONNECT_OK) == 1
             f.write(SHIM.replace(
-                'int nvsnap_ibv_fence(char *r, size_t n) { snprintf(r, n, "ok"); return 0; }',
-                'int nvsnap_ibv_fence(char *r, size_t n)\n{\n'
-                '    if (getenv("FENCE_FAIL") && !access(getenv("FENCE_FAIL"), F_OK)) { snprintf(r, n, "err busy"); return -1; }\n'
-                '    snprintf(r, n, "ok");\n    return 0;\n}').replace(
-                'int nvsnap_ibv_connect(const char *p, char *r, size_t n) { (void)p; snprintf(r, n, "ok"); return 0; }',
+                FENCE_HEAD,
+                FENCE_HEAD + '\n    if (getenv("FENCE_FAIL") && !access(getenv("FENCE_FAIL"), F_OK)) { snprintf(r, n, "err busy"); '
+                'return -1; }').replace(
+                CONNECT_OK,
                 'int nvsnap_ibv_connect(const char *p, char *r, size_t n)\n{\n    (void)p;\n'
                 '    if (getenv("CONNECT_FAIL")) { snprintf(r, n, "err connect refused"); return -1; }\n'
                 '    snprintf(r, n, "ok");\n    return 0;\n}'))

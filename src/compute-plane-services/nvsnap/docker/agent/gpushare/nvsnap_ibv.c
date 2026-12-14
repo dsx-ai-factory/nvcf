@@ -56,6 +56,8 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "nocancel.h"
+
 #define V11 "IBVERBS_1.1"
 
 /* Write a log line to stderr. A dead stderr (a pipe whose reader has gone)
@@ -259,12 +261,12 @@ struct vqp {
     struct { int set; uint32_t qpn; uint16_t lid; union ibv_gid gid; } rtr;
 };
 
-#define PUSHP(arr, n, x) do { \
+/* Append x: 0, or -1 if out of memory (arr and n unchanged). */
+#define PUSHP(arr, n, x) ({ \
         void *t_ = realloc(arr, ((n) + 1) * sizeof(*(arr))); \
-        if (!t_) abort(); \
-        (arr) = t_; \
-        (arr)[(n)++] = (x); \
-    } while (0)
+        if (t_) (arr) = t_, (arr)[(n)++] = (x); \
+        t_ ? 0 : -1; \
+    })
 
 static pthread_mutex_t omu = PTHREAD_MUTEX_INITIALIZER;  /* object lists */
 
@@ -298,12 +300,26 @@ static void omu_unlock_log(void)
     if (dropped) logf_("%d log line(s) dropped (logged while the object lock was held; no room)", dropped);
     errno = e;
 }
+
 static struct vctx **ctxs; static int n_ctxs;
 static struct vpd **pds; static int n_pds;
 static struct vmr **mrs; static int n_mrs;
 static struct vcq **cqs; static int n_cqs;
 static struct vqp **qps; static int n_qps;
 static int unsupported;  /* an object this library cannot re-create */
+/* Out of memory for this library's own records. It must never end the
+ * process (do no harm): NCCL's call goes through, as it would without the
+ * library, and the process cannot be checkpointed from then on (the
+ * fence refuses: "not capturable: shim_oom"). A call that cannot work
+ * without its record fails as the real verbs fail out of memory (NULL,
+ * ENOMEM); a suspend, restore or connect step fails with a reply. */
+static int oom;
+static void lost(const char *what)
+{
+    if (!__atomic_exchange_n(&oom, 1, __ATOMIC_SEQ_CST))
+        logf_("out of memory recording %s: NCCL goes on, but this process cannot be checkpointed", what);
+    __atomic_store_n(&unsupported, 1, __ATOMIC_SEQ_CST);
+}
 
 /* A provider object the library made for itself (a number it could not
  * use) and could not destroy: no handle to it is kept, so no suspend can
@@ -486,7 +502,10 @@ static uint32_t hash32(uint32_t x) { x ^= x >> 16; x *= 0x7feb352d; x ^= x >> 15
 static struct u32tab *tab_new(int cap)
 {
     struct u32tab *t = calloc(1, sizeof(*t));
-    if (!t || !(t->k = malloc(cap * 4)) || !(t->v = calloc(cap, 4))) abort();
+    if (!t || !(t->k = malloc(cap * 4)) || !(t->v = calloc(cap, 4))) {
+        if (t) free(t->k), free(t);
+        return NULL;
+    }
     memset(t->k, 0xff, cap * 4);
     t->cap = cap;
     return t;
@@ -505,25 +524,32 @@ static void tab_put(struct u32tab *t, uint32_t k, uint32_t v)
     }
 }
 
-static void map_put(struct u32map *m, uint32_t k, uint32_t v)
+/* 0, or -1 if out of memory (the map unchanged). */
+static int map_put(struct u32map *m, uint32_t k, uint32_t v)
 {
     struct u32tab *t = m->t;
     if (!t || 2 * (t->used + 1) > t->cap) {
         struct u32tab *b = tab_new(t ? t->cap * 2 : 64);
-        for (int i = 0; t && i < t->cap; i++) if (t->k[i] != 0xffffffff) tab_put(b, t->k[i], t->v[i]);
-        __atomic_store_n(&m->t, b, __ATOMIC_SEQ_CST);
-        t = b;
+        if (b) {
+            for (int i = 0; t && i < t->cap; i++) if (t->k[i] != 0xffffffff) tab_put(b, t->k[i], t->v[i]);
+            __atomic_store_n(&m->t, b, __ATOMIC_SEQ_CST);
+            t = b;
+        } else if (!t || t->used + 1 >= t->cap) {
+            return -1;  /* tab_put needs a free slot to end its probe */
+        }  /* else the old table, fuller than usual, takes it */
     }
     tab_put(t, k, v);
+    return 0;
 }
 
 /* map_put for a map no reader can reach (a peer table being built while
  * NCCL's calls are held): the table it outgrows is freed, not kept. */
-static void map_put_staged(struct u32map *m, uint32_t k, uint32_t v)
+static int map_put_staged(struct u32map *m, uint32_t k, uint32_t v)
 {
     struct u32tab *t = m->t;
-    map_put(m, k, v);
+    if (map_put(m, k, v)) return -1;
     if (t && m->t != t) free(t->k), free(t->v), free(t);
+    return 0;
 }
 
 static void map_clear(struct u32map *m)
@@ -565,7 +591,10 @@ static struct vqp **qslots[64]; static int n_qslots;
 static int qslot_add(struct vqp *q)
 {
     if (n_qslots >= 64 * QCHUNK) return -1;
-    if (!qslots[n_qslots / QCHUNK] && !(qslots[n_qslots / QCHUNK] = calloc(QCHUNK, sizeof(struct vqp *)))) abort();
+    if (!qslots[n_qslots / QCHUNK] && !(qslots[n_qslots / QCHUNK] = calloc(QCHUNK, sizeof(struct vqp *)))) {
+        lost("queue pair slots");  /* as with no slot left: its receives are not tracked */
+        return -1;
+    }
     qslots[n_qslots / QCHUNK][n_qslots % QCHUNK] = q;
     return n_qslots++;
 }
@@ -757,8 +786,75 @@ static void read_guid(struct vctx *c)
     c->guid_err = e;
 }
 
+/* libnvsnap_gpushare keeps a reference to each verbs file of a context
+ * NCCL opens, in a thread with its own fd table, so that quiesce can tell
+ * the number from another file put at it (invariant 9). open 1 after the
+ * context opens, 0 before it closes. Without the library: nothing. */
+static void keep_files(struct ibv_context *r, int open)
+{
+    static void (*hook)(int, int);
+    static int looked;
+    if (!r) return;
+    if (!__atomic_load_n(&looked, __ATOMIC_ACQUIRE)) {
+        *(void **)&hook = dlsym(RTLD_DEFAULT, "nvsnap_gpushare_rdma_fd");
+        __atomic_store_n(&looked, 1, __ATOMIC_RELEASE);
+    }
+    if (!hook) return;
+    hook(r->cmd_fd, open);
+    hook(r->async_fd, open);
+}
+
+/* keep_files under omu (suspend, restore): the hook waits for the keeper
+ * (up to 2 s) and may log, so it never runs under omu (invariant 12).
+ * Queued here (omu), run by keep_files_run after omu is released, in the
+ * same call, with the verbs gate still closed. A restore queues a device
+ * only once it passed its checks (one that failed is closed, never queued).
+ * A queue that could not grow is logged after omu too. */
+struct kfile { struct ibv_context f; int open; };
+
+/* The pins of c (its proven copies, vctx.pin), as a context for the
+ * handover: listed as NCCL's (nvsnap_ibv_fds), they are told by the
+ * keeper's references as NCCL's numbers are (rref_ok). */
+static struct ibv_context pins_of(const struct vctx *c)
+{
+    struct ibv_context p = { .cmd_fd = c->pin[0], .async_fd = c->pin[1] };
+    return p;
+}
+static struct kfile *kfq; static int n_kfq, kfq_lost;  /* omu */
+static int keep_files_later(struct ibv_context *r, int open)
+{
+    struct kfile k = { .open = open };
+    if (!r) return 0;
+    k.f.cmd_fd = r->cmd_fd, k.f.async_fd = r->async_fd;
+    if (!PUSHP(kfq, n_kfq, k)) return 0;
+    kfq_lost = 1;
+    return -1;
+}
+static void keep_files_run(void)
+{
+    omu_lock();
+    struct kfile *q = kfq;
+    int n = n_kfq, gone = kfq_lost;
+    kfq = NULL, n_kfq = 0, kfq_lost = 0;
+    omu_unlock_log();
+    if (gone) lost("verbs files to hand over");
+    /* One queue is one call's: the release queues only closes, the restore
+     * only opens (once each device passed), so nothing in it cancels. */
+    for (int i = 0; i < n; i++) keep_files(&q[i].f, q[i].open);
+    free(q);
+}
+
+/* omu held: forget what this call queued (a restore that failed after
+ * queueing; the undo closes those devices, so none is handed over). */
+static void keep_files_drop(void)
+{
+    free(kfq);
+    kfq = NULL, n_kfq = 0, kfq_lost = 0;
+}
+
 EXPORT struct ibv_context *ibv_open_device(struct ibv_device *dev)
 {
+    NOCANCEL;
     if (!real_ok()) { errno = ENOSYS; return NULL; }
     /* Without its wake, a suspend could not stop a thread waiting for its
      * async events before closing the real context. */
@@ -776,10 +872,13 @@ EXPORT struct ibv_context *ibv_open_device(struct ibv_device *dev)
         return NULL;
     }
     c->real = r;
+    keep_files(r, 1);
     c->dev = *dev;
     snprintf(c->cur, sizeof(c->cur), "%s", dev->name);
     read_guid(c);
     pin_files(c);
+    struct ibv_context pc = pins_of(c);
+    keep_files(&pc, 1);
     c->v.device = &c->dev;
     c->v.cmd_fd = -1;
     c->v.async_fd = -1;
@@ -792,7 +891,7 @@ EXPORT struct ibv_context *ibv_open_device(struct ibv_device *dev)
     c->v.ops.post_srq_recv = w_post_srq_recv;
     c->wake = wake;
     omu_lock();
-    PUSHP(ctxs, n_ctxs, c);
+    if (PUSHP(ctxs, n_ctxs, c)) lost("device contexts");
     omu_unlock_log();
     leave();
     return &c->v;
@@ -802,13 +901,21 @@ EXPORT struct ibv_context *ibv_open_device(struct ibv_device *dev)
  * included (see suspended). */
 EXPORT int ibv_close_device(struct ibv_context *ctx)
 {
+    NOCANCEL;
     struct vctx *c = (struct vctx *)ctx;
     enter();
     omu_lock();
     drop((void **)ctxs, &n_ctxs, c);
     omu_unlock_log();
+    struct ibv_context pc = pins_of(c);
+    keep_files(&pc, 0);  /* before unpin_files closes them */
     unpin_files(c);
+    /* Before the close: after it, another thread's context may get the
+     * same numbers. A close that fails leaves the files open: handed over
+     * again, so the keeper's references and the open files stay in step. */
+    keep_files(c->real, 0);
     int r = c->real ? R.close_device(c->real) : 0;
+    if (r && c->real) keep_files(c->real, 1);
     leave();
     if (c->wake >= 0) close(c->wake);
     free(c->gids); free(c->ports); free(c->devg); free(c);
@@ -817,6 +924,7 @@ EXPORT int ibv_close_device(struct ibv_context *ctx)
 
 EXPORT int ibv_query_device(struct ibv_context *ctx, struct ibv_device_attr *a)
 {
+    NOCANCEL;
     enter(); int r = query_dev(((struct vctx *)ctx)->real, a); leave(); return r;
 }
 
@@ -824,7 +932,7 @@ static struct vport *port_of(struct vctx *c, uint8_t port)
 {
     for (int i = 0; i < c->n_ports; i++) if (c->ports[i].port == port) return &c->ports[i];
     struct vport p = { .port = port };
-    PUSHP(c->ports, c->n_ports, p);
+    if (PUSHP(c->ports, c->n_ports, p)) { lost("ports"); return NULL; }
     return &c->ports[c->n_ports - 1];
 }
 
@@ -837,8 +945,8 @@ static int port_read(struct vctx *c, uint8_t port, struct _compat_ibv_port_attr 
         struct ibv_port_attr *a = (struct ibv_port_attr *)attr;
         omu_lock();
         struct vport *p = port_of(c, port);
-        if (!p->queried) p->queried = 1, p->old_lid = p->cur_lid = a->lid, p->link_layer = a->link_layer;
-        a->lid = p->old_lid;
+        if (p && !p->queried) p->queried = 1, p->old_lid = p->cur_lid = a->lid, p->link_layer = a->link_layer;
+        if (p) a->lid = p->old_lid;  /* else the real one, as without this library */
         omu_unlock_log();
     }
     return r;
@@ -846,6 +954,7 @@ static int port_read(struct vctx *c, uint8_t port, struct _compat_ibv_port_attr 
 
 EXPORT int (ibv_query_port)(struct ibv_context *ctx, uint8_t port, struct _compat_ibv_port_attr *attr)
 {
+    NOCANCEL;
     enter();
     int r = port_read((struct vctx *)ctx, port, attr);
     leave();
@@ -944,6 +1053,7 @@ static int n_gpu_bus, gpus_told;
 
 EXPORT void nvsnap_ibv_gpus(int n, const char (*ids)[32])
 {
+    NOCANCEL;
     char l[400] = "";
     size_t o = 0;
     omu_lock();
@@ -1060,13 +1170,15 @@ static int gid_read(struct vctx *c, uint8_t port, int index, union ibv_gid *gid)
     omu_lock();
     for (int i = 0; i < c->n_gids; i++)  /* another thread recorded it meanwhile */
         if (c->gids[i].port == port && c->gids[i].index == index) { *gid = c->gids[i].old; omu_unlock_log(); return 0; }
-    PUSHP(c->gids, c->n_gids, g);
+    /* Inside the call: a suspend waits for it, so a loss here refuses that suspend. */
+    if (PUSHP(c->gids, c->n_gids, g)) lost("GIDs");
     omu_unlock_log();
     return 0;
 }
 
 EXPORT int ibv_query_gid(struct ibv_context *ctx, uint8_t port, int index, union ibv_gid *gid)
 {
+    NOCANCEL;
     struct vctx *c = (struct vctx *)ctx;
     if (gid_cached(c, port, index, gid)) return 0;
     enter();
@@ -1077,18 +1189,21 @@ EXPORT int ibv_query_gid(struct ibv_context *ctx, uint8_t port, int index, union
 
 EXPORT int ibv_query_pkey(struct ibv_context *ctx, uint8_t port, int index, __be16 *pkey)
 {
+    NOCANCEL;
     enter(); int r = R.query_pkey(((struct vctx *)ctx)->real, port, index, pkey); leave(); return r;
 }
 
 int ibv_query_port_speed(struct ibv_context *ctx, uint8_t port, uint64_t *speed);
 EXPORT int ibv_query_port_speed(struct ibv_context *ctx, uint8_t port, uint64_t *speed)
 {
+    NOCANCEL;
     if (!R.query_port_speed) return EOPNOTSUPP;
     enter(); int r = R.query_port_speed(((struct vctx *)ctx)->real, port, speed); leave(); return r;
 }
 
 EXPORT struct ibv_pd *ibv_alloc_pd(struct ibv_context *ctx)
 {
+    NOCANCEL;
     struct vctx *c = (struct vctx *)ctx;
     enter();
     struct ibv_pd *r = R.alloc_pd(c->real);
@@ -1096,7 +1211,7 @@ EXPORT struct ibv_pd *ibv_alloc_pd(struct ibv_context *ctx)
     if (p) {
         p->c = c; p->real = r; p->v.context = ctx; p->v.handle = r->handle;
         omu_lock();
-        PUSHP(pds, n_pds, p);
+        if (PUSHP(pds, n_pds, p)) lost("protection domains");
         omu_unlock_log();
     } else if (r) {
         R.dealloc_pd(r), errno = ENOMEM;
@@ -1111,6 +1226,7 @@ EXPORT struct ibv_pd *ibv_alloc_pd(struct ibv_context *ctx)
  * suspend still sees it. Inside the gate, so no suspend runs in between. */
 EXPORT int ibv_dealloc_pd(struct ibv_pd *pd)
 {
+    NOCANCEL;
     struct vpd *p = (struct vpd *)pd;
     enter();
     int r = p->real ? R.dealloc_pd(p->real) : 0;
@@ -1185,9 +1301,17 @@ static struct ibv_mr *new_mr(struct vpd *p, struct ibv_mr *r, int kind, int acce
         static uint32_t next = 0x80000000u;
         if (key_used(lk, m->v.lkey) && __atomic_load_n(&translated, __ATOMIC_SEQ_CST))
             do m->v.lkey = next++; while (m->v.lkey == 0xffffffff || key_used(lk, m->v.lkey));
-        map_put(lk, m->v.lkey, r->lkey);
+        if (map_put(lk, m->v.lkey, r->lkey)) {
+            /* Without its entry the data path would post another
+             * registration's real key: fail as the real verbs do. */
+            omu_unlock_log();
+            if (R.dereg_mr(r)) stranded("registration");
+            free(m);
+            errno = ENOMEM;
+            return NULL;
+        }
     }
-    PUSHP(mrs, n_mrs, m);
+    if (PUSHP(mrs, n_mrs, m)) lost("memory registrations");
     omu_unlock_log();
     return &m->v;
 }
@@ -1202,6 +1326,7 @@ static struct ibv_mr *new_mr(struct vpd *p, struct ibv_mr *r, int kind, int acce
 
 EXPORT struct ibv_mr *(ibv_reg_mr)(struct ibv_pd *pd, void *addr, size_t len, int access)
 {
+    NOCANCEL;
     struct vpd *p = (struct vpd *)pd;
     enter();
     struct ibv_mr *r = REG(p, R.reg_mr(p->real, addr, len, access), MR_PLAIN, access, (uintptr_t)addr, 0, 0, addr, len);
@@ -1211,6 +1336,7 @@ EXPORT struct ibv_mr *(ibv_reg_mr)(struct ibv_pd *pd, void *addr, size_t len, in
 
 EXPORT struct ibv_mr *ibv_reg_mr_iova2(struct ibv_pd *pd, void *addr, size_t len, uint64_t iova, unsigned access)
 {
+    NOCANCEL;
     struct vpd *p = (struct vpd *)pd;
     if (!R.reg_mr_iova2) { errno = EOPNOTSUPP; return NULL; }
     enter();
@@ -1224,6 +1350,7 @@ EXPORT struct ibv_mr *ibv_reg_mr_iova2(struct ibv_pd *pd, void *addr, size_t len
  * restore gets a new dma-buf of the same range from CUDA. */
 EXPORT struct ibv_mr *ibv_reg_dmabuf_mr(struct ibv_pd *pd, uint64_t off, size_t len, uint64_t iova, int fd, int access)
 {
+    NOCANCEL;
     struct vpd *p = (struct vpd *)pd;
     if (!R.reg_dmabuf_mr) { errno = EOPNOTSUPP; return NULL; }
     off_t size = lseek(fd, 0, SEEK_END);
@@ -1236,6 +1363,7 @@ EXPORT struct ibv_mr *ibv_reg_dmabuf_mr(struct ibv_pd *pd, uint64_t off, size_t 
 
 EXPORT int ibv_dereg_mr(struct ibv_mr *mr)
 {
+    NOCANCEL;
     struct vmr *m = (struct vmr *)mr;
     enter();
     int r = m->real ? R.dereg_mr(m->real) : 0;
@@ -1252,18 +1380,20 @@ EXPORT int ibv_dereg_mr(struct ibv_mr *mr)
 EXPORT struct ibv_cq *ibv_create_cq(struct ibv_context *ctx, int cqe, void *cq_context,
                                     struct ibv_comp_channel *ch, int vec)
 {
+    NOCANCEL;
     struct vctx *c = (struct vctx *)ctx;
     if (ch) { errno = EOPNOTSUPP; return NULL; }  /* not re-creatable here: NCCL polls */
     enter();
     struct ibv_cq *r = R.create_cq(c->real, cqe, cq_context, NULL, vec);
     struct vcq *q = r ? calloc(1, sizeof(*q)) : NULL;
     if (q) {
+        r->cq_context = &q->v;  /* an async event names its shadow through it (see event_obj) */
         q->c = c; q->real = r; q->comp_vector = vec;
         q->v.context = ctx; q->v.cq_context = cq_context; q->v.cqe = r->cqe; q->v.handle = r->handle;
         pthread_mutex_init(&q->v.mutex, NULL);
         pthread_cond_init(&q->v.cond, NULL);
         omu_lock();
-        PUSHP(cqs, n_cqs, q);
+        if (PUSHP(cqs, n_cqs, q)) lost("completion queues");
         omu_unlock_log();
     } else if (r) {
         R.destroy_cq(r), errno = ENOMEM;
@@ -1274,6 +1404,7 @@ EXPORT struct ibv_cq *ibv_create_cq(struct ibv_context *ctx, int cqe, void *cq_c
 
 EXPORT int ibv_destroy_cq(struct ibv_cq *cq)
 {
+    NOCANCEL;
     struct vcq *q = (struct vcq *)cq;
     enter();
     int r = q->real ? R.destroy_cq(q->real) : 0;
@@ -1289,6 +1420,7 @@ EXPORT int ibv_destroy_cq(struct ibv_cq *cq)
 
 EXPORT struct ibv_qp *ibv_create_qp(struct ibv_pd *pd, struct ibv_qp_init_attr *ia)
 {
+    NOCANCEL;
     struct vpd *p = (struct vpd *)pd;
     if (ia->srq || ia->qp_type != IBV_QPT_RC) {
         __atomic_store_n(&unsupported, 1, __ATOMIC_SEQ_CST);
@@ -1329,6 +1461,7 @@ again:;
         return NULL;
     }
     ia->cap = a.cap;
+    r->qp_context = &q->v;  /* an async event names its shadow through it (see event_obj) */
     q->pd = p; q->real = r; q->init = *ia; q->remote = -1;
     pthread_mutex_init(&q->rmu, NULL);
     q->v = *r;
@@ -1348,11 +1481,27 @@ again:;
         leave();
         return NULL;
     }
-    PUSHP(qps, n_qps, q);
+    /* Completions are named through this map. Before any restore every
+     * entry maps a number to itself, so a missing one reads the same; after
+     * one, it may still hold a destroyed queue pair's number for another:
+     * without the entry, fail as the real verbs do out of memory. */
+    int e = map_put(&q->pd->c->qpn_v, r->qp_num, r->qp_num);
+    if (e && !__atomic_load_n(&translated, __ATOMIC_SEQ_CST)) lost("queue pair numbers"), e = 0;
+    if (e) {
+        omu_unlock_log();
+        if (R.destroy_qp(r)) stranded("queue pair");
+        pthread_mutex_destroy(&q->rmu);
+        pthread_mutex_destroy(&q->v.mutex);
+        pthread_cond_destroy(&q->v.cond);
+        free(q);
+        leave();
+        errno = ENOMEM;
+        return NULL;
+    }
+    if (PUSHP(qps, n_qps, q)) lost("queue pairs");
     q->slot = qslot_add(q);
     if (q->slot < 0) logf_("queue pair %u: no slot left to track its receives: this process cannot be checkpointed", r->qp_num);
-    map_put(&q->pd->c->qpn_v, r->qp_num, r->qp_num);
-    if (q->slot >= 0) map_put(&q->pd->c->qpn_slot, r->qp_num, q->slot);
+    if (q->slot >= 0 && map_put(&q->pd->c->qpn_slot, r->qp_num, q->slot)) lost("queue pair slots");
     omu_unlock_log();
     leave();
     return &q->v;
@@ -1363,6 +1512,7 @@ static const char *gid_type_name(int t);
 
 EXPORT int ibv_modify_qp(struct ibv_qp *qp, struct ibv_qp_attr *a, int mask)
 {
+    NOCANCEL;
     struct vqp *q = (struct vqp *)qp;
     int k = !(mask & IBV_QP_STATE) ? -1 : a->qp_state == IBV_QPS_INIT ? 0 : a->qp_state == IBV_QPS_RTR ? 1
             : a->qp_state == IBV_QPS_RTS ? 2 : -1;
@@ -1489,6 +1639,7 @@ EXPORT int ibv_modify_qp(struct ibv_qp *qp, struct ibv_qp_attr *a, int mask)
 
 EXPORT int ibv_query_qp(struct ibv_qp *qp, struct ibv_qp_attr *a, int mask, struct ibv_qp_init_attr *ia)
 {
+    NOCANCEL;
     struct vqp *q = (struct vqp *)qp;
     enter(); int r = R.query_qp(q->real, a, mask, ia); leave();
     if (!r && ia) ia->send_cq = q->v.send_cq, ia->recv_cq = q->v.recv_cq, ia->srq = NULL;
@@ -1498,6 +1649,7 @@ EXPORT int ibv_query_qp(struct ibv_qp *qp, struct ibv_qp_attr *a, int mask, stru
 
 EXPORT int ibv_destroy_qp(struct ibv_qp *qp)
 {
+    NOCANCEL;
     struct vqp *q = (struct vqp *)qp;
     enter();
     int r = q->real ? R.destroy_qp(q->real) : 0;
@@ -1518,12 +1670,14 @@ EXPORT int ibv_destroy_qp(struct ibv_qp *qp)
 
 EXPORT int ibv_query_ece(struct ibv_qp *qp, struct ibv_ece *ece)
 {
+    NOCANCEL;
     if (!R.query_ece) return EOPNOTSUPP;
     enter(); int r = R.query_ece(((struct vqp *)qp)->real, ece); leave(); return r;
 }
 
 EXPORT int ibv_set_ece(struct ibv_qp *qp, struct ibv_ece *ece)
 {
+    NOCANCEL;
     struct vqp *q = (struct vqp *)qp;
     if (!R.set_ece) return EOPNOTSUPP;
     enter();
@@ -1540,6 +1694,11 @@ EXPORT int ibv_set_ece(struct ibv_qp *qp, struct ibv_ece *ece)
  * omu (which a suspend holds while it destroys). */
 struct unacked { void *shadow, *real; };
 static struct unacked *unacked; static int n_unacked;
+/* Records for when the list cannot grow (out of memory): an event handed
+ * out as a shadow must find its real object at the ack. They run out only
+ * with 64 events outstanding at once, none acknowledged. */
+#define SPARE_UNACKED 64
+static struct unacked spare_unacked[SPARE_UNACKED]; static int n_spare_unacked;
 static pthread_mutex_t amu = PTHREAD_MUTEX_INITIALIZER;
 
 static void **event_obj(struct ibv_async_event *e, int *cq)
@@ -1561,7 +1720,7 @@ static void **event_obj(struct ibv_async_event *e, int *cq)
 static int unacked_count(void)
 {
     pthread_mutex_lock(&amu);
-    int n = n_unacked;
+    int n = n_unacked + n_spare_unacked;
     pthread_mutex_unlock(&amu);
     return n;
 }
@@ -1571,53 +1730,90 @@ static int unacked_count(void)
  * context's generation, taken with the descriptor, tells a wait that
  * outlived a whole suspend and restore (the descriptor it saw ready is
  * gone, and the new context may have no event: its read would block while
- * holding the gate) from one that can read. */
+ * holding the gate) from one that can read.
+ *
+ * The wait itself stays a cancellation point, as the real call's read is:
+ * it holds nothing. What is done in the gate (async_arm, async_take) is not
+ * cancellable (NOCANCEL), as every other entry point. */
+static unsigned async_arm(struct vctx *c, struct pollfd *p)
+{
+    NOCANCEL;
+    enter();
+    unsigned gen = __atomic_load_n(&c->gen, __ATOMIC_SEQ_CST);
+    p[0] = (struct pollfd){ c->real->async_fd, POLLIN, 0 };
+    p[1] = (struct pollfd){ c->wake, POLLIN, 0 };
+    leave();
+    return gen;
+}
+
+#define ASYNC_AGAIN INT_MIN  /* the wait outlived a suspend: wait again */
+
+static int async_take(struct vctx *c, unsigned gen, struct ibv_async_event *ev)
+{
+    NOCANCEL;
+    enter();
+    if (__atomic_load_n(&suspended, __ATOMIC_SEQ_CST) || __atomic_load_n(&c->gen, __ATOMIC_SEQ_CST) != gen) {
+        leave();
+        return ASYNC_AGAIN;
+    }
+    int r = R.get_async_event(c->real, ev);
+    int cq;
+    void **obj = r ? NULL : event_obj(ev, &cq);
+    if (obj) {
+        /* Through the real object's own context field, which holds its
+         * shadow: also one whose record failed (out of memory), which
+         * no list has. NCCL never gets the provider's object. */
+        void *real = *obj;
+        *obj = cq ? ((struct ibv_cq *)real)->cq_context : ((struct ibv_qp *)real)->qp_context;
+        if (*obj != real) {
+            struct unacked u = { *obj, real };
+            pthread_mutex_lock(&amu);
+            /* Out of memory: a spare record. With none left, NCCL gets
+             * the real object, whose ack then reaches it as it is (a
+             * shadow would leave it unacknowledged, and its destroy
+             * waiting); the process is marked, and the fence refuses. */
+            if (PUSHP(unacked, n_unacked, u)) {
+                if (n_spare_unacked < SPARE_UNACKED) spare_unacked[n_spare_unacked++] = u;
+                else *obj = real, lost("async events");
+            }
+            pthread_mutex_unlock(&amu);
+        }
+    }
+    leave();
+    return r;
+}
+
 EXPORT int ibv_get_async_event(struct ibv_context *ctx, struct ibv_async_event *ev)
 {
     struct vctx *c = (struct vctx *)ctx;
     for (;;) {
-        enter();
-        unsigned gen = __atomic_load_n(&c->gen, __ATOMIC_SEQ_CST);
-        struct pollfd p[2] = { { c->real->async_fd, POLLIN, 0 }, { c->wake, POLLIN, 0 } };
-        leave();
+        struct pollfd p[2];
+        unsigned gen = async_arm(c, p);
         if (poll(p, 2, -1) < 0 && errno != EINTR) return -1;
         if (p[1].revents) { uint64_t x; ssize_t __attribute__((unused)) n = read(c->wake, &x, sizeof(x)); continue; }
         if (!(p[0].revents & POLLIN)) continue;  /* also a descriptor a suspend closed */
-        enter();
-        if (__atomic_load_n(&suspended, __ATOMIC_SEQ_CST) || __atomic_load_n(&c->gen, __ATOMIC_SEQ_CST) != gen) {
-            leave();
-            continue;
-        }
-        int r = R.get_async_event(c->real, ev);
-        int cq;
-        void **obj = r ? NULL : event_obj(ev, &cq);
-        if (obj) {
-            void *real = *obj;
-            omu_lock();
-            for (int i = 0; cq && i < n_cqs; i++) if (cqs[i]->real == real) { *obj = &cqs[i]->v; break; }
-            for (int i = 0; !cq && i < n_qps; i++) if (qps[i]->real == real) { *obj = &qps[i]->v; break; }
-            omu_unlock_log();
-            if (*obj != real) {
-                struct unacked u = { *obj, real };
-                pthread_mutex_lock(&amu);
-                PUSHP(unacked, n_unacked, u);
-                pthread_mutex_unlock(&amu);
-            }
-        }
-        leave();
-        return r;
+        int r = async_take(c, gen, ev);
+        if (r != ASYNC_AGAIN) return r;
     }
 }
 
 EXPORT void ibv_ack_async_event(struct ibv_async_event *ev)
 {
+    NOCANCEL;
     struct ibv_async_event e = *ev;
     int cq;
     void **obj = event_obj(&e, &cq);
     if (obj) {
         pthread_mutex_lock(&amu);
-        for (int i = 0; i < n_unacked; i++)
-            if (unacked[i].shadow == *obj) { *obj = unacked[i].real; unacked[i] = unacked[--n_unacked]; break; }
+        int found = 0;
+        for (int i = 0; !found && i < n_unacked; i++)
+            if (unacked[i].shadow == *obj) { *obj = unacked[i].real; unacked[i] = unacked[--n_unacked]; found = 1; }
+        for (int i = 0; !found && i < n_spare_unacked; i++)
+            if (spare_unacked[i].shadow == *obj) {
+                *obj = spare_unacked[i].real;
+                spare_unacked[i] = spare_unacked[--n_spare_unacked];
+                found = 1;
+            }
         pthread_mutex_unlock(&amu);
     }
     R.ack_async_event(&e);
@@ -1735,6 +1931,7 @@ static void *post_buf(void *stack, size_t fits, size_t n, size_t size)
 
 static int w_post_send(struct ibv_qp *qp, struct ibv_send_wr *wr, struct ibv_send_wr **bad)
 {
+    NOCANCEL;
     struct vqp *q = (struct vqp *)qp;
     enter();
     int r;
@@ -1787,6 +1984,7 @@ static int w_post_send(struct ibv_qp *qp, struct ibv_send_wr *wr, struct ibv_sen
 
 static int w_post_recv(struct ibv_qp *qp, struct ibv_recv_wr *wr, struct ibv_recv_wr **bad)
 {
+    NOCANCEL;
     struct vqp *q = (struct vqp *)qp;
     enter();
     int tr = __atomic_load_n(&translated, __ATOMIC_RELAXED);
@@ -1881,6 +2079,7 @@ static int seen_wc(struct vcq *cq, const struct ibv_wc *w)
  * with NCCL's queue pair numbers, less the fence writes. */
 static int w_poll_cq(struct ibv_cq *cq, int n, struct ibv_wc *wc)
 {
+    NOCANCEL;
     struct vcq *q = (struct vcq *)cq;
     enter();
     int got = 0;
@@ -1917,13 +2116,22 @@ static double now_s(void)
     return t.tv_sec + t.tv_nsec / 1e9;
 }
 
+/* Room for k more completions kept for NCCL: 0, or -1 if out of memory.
+ * Made before they are polled: one polled and not kept is lost for good. */
+static int held_room(struct vcq *q, int k)
+{
+    if (q->n_held + k <= q->cap_held) return 0;
+    int cap = q->cap_held ? q->cap_held : 16;
+    while (cap < q->n_held + k) cap *= 2;
+    struct ibv_wc *t = realloc(q->held, cap * sizeof(*q->held));
+    if (!t) return -1;
+    q->held = t, q->cap_held = cap;
+    return 0;
+}
+
 static void hold_wc(struct vcq *q, const struct ibv_wc *w)
 {
-    if (q->n_held == q->cap_held) {
-        q->cap_held = q->cap_held ? 2 * q->cap_held : 16;
-        q->held = realloc(q->held, q->cap_held * sizeof(*q->held));
-    }
-    q->held[q->n_held++] = *w;
+    q->held[q->n_held++] = *w;  /* held_room made room */
 }
 
 /* Every send posted before the suspend completes before the queue pair is
@@ -1970,6 +2178,10 @@ static int fence(char *reply, size_t n, int mark)
         last = want == 0;  /* the fences are in: passes until one finds nothing */
         for (int i = 0; i < n_cqs; i++) {
             struct ibv_wc wc[16];
+            if (held_room(cqs[i], 16)) {
+                snprintf(reply, n, "err out of memory keeping NCCL's completions");
+                return -1;
+            }
             int r = cqs[i]->real->context->ops.poll_cq(cqs[i]->real, 16, wc);
             if (r != 0) last = 0;
             for (int j = 0; j < r; j++) {
@@ -2071,12 +2283,20 @@ static void release_refused(void)
 #define NVSNAP_IBV_WAITING_HOOK() do {} while (0)
 #endif
 
+static void refuse_unsupported(char *reply, size_t n)
+{
+    if (__atomic_load_n(&oom, __ATOMIC_SEQ_CST))
+        snprintf(reply, n, "err not capturable: shim_oom (out of memory recording NCCL's verbs objects)");
+    else
+        snprintf(reply, n, "err NCCL uses a verbs object this library cannot re-create (see the log)");
+}
+
 /* Stop NCCL's verbs calls and wait for those in progress, without omu: a
  * call in progress may need it to finish (see suspended). */
 static int stop_calls(char *reply, size_t n)
 {
     if (__atomic_load_n(&unsupported, __ATOMIC_SEQ_CST)) {
-        snprintf(reply, n, "err NCCL uses a verbs object this library cannot re-create (see the log)");
+        refuse_unsupported(reply, n);
         return -1;
     }
     __atomic_fetch_or(&suspended, G_HELD, __ATOMIC_SEQ_CST);
@@ -2106,7 +2326,7 @@ static int stop_calls(char *reply, size_t n)
 static int untracked(char *reply, size_t n)
 {
     if (__atomic_load_n(&unsupported, __ATOMIC_SEQ_CST)) {
-        snprintf(reply, n, "err NCCL uses a verbs object this library cannot re-create (see the log)");
+        refuse_unsupported(reply, n);
         return -1;
     }
     for (int i = 0; i < n_qps; i++) {
@@ -2140,6 +2360,7 @@ static int untracked(char *reply, size_t n)
 static int foreign_files(char *reply, size_t n);
 EXPORT int nvsnap_ibv_fence(char *reply, size_t n)
 {
+    NOCANCEL;
     if (doomed()) {
         snprintf(reply, n, "err a release refused after the fence: NCCL's verbs calls stay held");
         return -1;
@@ -2187,6 +2408,7 @@ static int foreign_files(char *reply, size_t n)
  * NCCL has posted nothing since (its calls stayed held). */
 EXPORT int nvsnap_ibv_suspend(char *reply, size_t n)
 {
+    NOCANCEL;
     if (stop_calls(reply, n) < 0) {
         release_refused();
         return -1;
@@ -2226,9 +2448,19 @@ EXPORT int nvsnap_ibv_suspend(char *reply, size_t n)
         memcpy(ctxs[i]->cap, ctxs[i]->cur, sizeof(ctxs[i]->cap));
         ctxs[i]->cap_nports = query_dev(ctxs[i]->real, &da) ? -1 : da.phys_port_cnt;
     }
-    for (int i = 0; i < n_ctxs; i++)
+    for (int i = 0; i < n_ctxs; i++) {
+        /* the keeper drops its references only to files that closed (a
+         * device still open keeps them, so they are still told as NCCL's) */
+        struct ibv_context was = { .cmd_fd = -1, .async_fd = -1 };
+        if (ctxs[i]->real) was.cmd_fd = ctxs[i]->real->cmd_fd, was.async_fd = ctxs[i]->real->async_fd;
+        struct ibv_context pw = pins_of(ctxs[i]);
+        if (pw.cmd_fd >= 0 || pw.async_fd >= 0) keep_files_later(&pw, 0);  /* unpin_files closes them */
         if (unpin_files(ctxs[i]), R.close_device(ctxs[i]->real)) bad++, unclosed++;
-        else ctxs[i]->real = NULL, __atomic_add_fetch(&ctxs[i]->gen, 1, __ATOMIC_SEQ_CST);
+        else {
+            if (ctxs[i]->real) keep_files_later(&was, 0);
+            ctxs[i]->real = NULL, __atomic_add_fetch(&ctxs[i]->gen, 1, __ATOMIC_SEQ_CST);
+        }
+    }
     /* An object whose destroy failed went with its device when the device
      * closed (the kernel destroys what is left of a closed device): its
      * handle is stale. Forget it, so the restore creates it again with the
@@ -2241,6 +2473,7 @@ EXPORT int nvsnap_ibv_suspend(char *reply, size_t n)
     for (int i = 0; bad && i < n_pds; i++) if (pds[i]->real && !pds[i]->c->real) pds[i]->real = NULL;
     int nq = n_qps, nm = n_mrs, nc = n_ctxs;
     omu_unlock_log();
+    keep_files_run();
     /* A device that would not close keeps its handle (a restore skips it)
      * after its objects went: NCCL's verbs cannot run on it again, nor
      * can it be released again. Fail closed: held for good, the process
@@ -2577,6 +2810,7 @@ static void undo_attempt(const unsigned char *mine)
  * sets everything up from the start instead of taking any of it for done. */
 EXPORT int nvsnap_ibv_restore(char *reply, size_t n)
 {
+    NOCANCEL;
     topo_syms();  /* before omu: a lookup takes the loader lock */
     omu_lock();
     /* An earlier attempt left objects it could not destroy (undo_attempt).
@@ -2719,11 +2953,14 @@ EXPORT int nvsnap_ibv_restore(char *reply, size_t n)
                 break;
             }
         }
-        map_put(&m->pd->c->lkeys, m->v.lkey, m->real->lkey);
+        if (map_put(&m->pd->c->lkeys, m->v.lkey, m->real->lkey)) {
+            snprintf(reply, n, "err register %p+%zu again: out of memory for its key", m->v.addr, m->v.length);
+            bad = 1;
+        }
     }
     for (int i = 0; i < n_cqs && !bad; i++) {
         struct vcq *q = cqs[i];
-        if (!q->real && !(q->real = R.create_cq(q->c->real, q->v.cqe, q->v.cq_context, NULL, q->comp_vector))) {
+        if (!q->real && !(q->real = R.create_cq(q->c->real, q->v.cqe, &q->v, NULL, q->comp_vector))) {
             snprintf(reply, n, "err create_cq: %s", strerror(errno));
             bad = 1;
         }
@@ -2735,6 +2972,7 @@ EXPORT int nvsnap_ibv_restore(char *reply, size_t n)
             struct ibv_qp_init_attr a = q->init;
             a.send_cq = ((struct vcq *)q->init.send_cq)->real;
             a.recv_cq = ((struct vcq *)q->init.recv_cq)->real;
+            a.qp_context = &q->v;  /* as at ibv_create_qp */
             q->fresh = 1, q->rtr.set = 0;
             if (!(q->real = R.create_qp(q->pd->real, &a))) {
                 snprintf(reply, n, "err create_qp: %s", strerror(errno));
@@ -2762,10 +3000,24 @@ EXPORT int nvsnap_ibv_restore(char *reply, size_t n)
                 break;
             }
         }
-        map_put(&q->pd->c->qpn_v, q->real->qp_num, q->v.qp_num);
-        if (q->slot >= 0) map_put(&q->pd->c->qpn_slot, q->real->qp_num, q->slot);
+        if (map_put(&q->pd->c->qpn_v, q->real->qp_num, q->v.qp_num) ||
+            (q->slot >= 0 && map_put(&q->pd->c->qpn_slot, q->real->qp_num, q->slot))) {
+            snprintf(reply, n, "err queue pair %u: out of memory for its number", q->v.qp_num);
+            bad = 1;
+        }
     }
     int nq = n_qps;
+    struct ibv_context pc;
+    /* The keeper takes the files of the devices this attempt opened only
+     * once the attempt passed (a device the undo closes was never the
+     * keeper's), and only if that can be queued. */
+    for (int i = 0; i < n_ctxs && !bad; i++)
+        if (mine[i] && ctxs[i]->real &&
+            (keep_files_later(ctxs[i]->real, 1) || (pc = pins_of(ctxs[i]), keep_files_later(&pc, 1)))) {
+            snprintf(reply, n, "err %s: out of memory for the handover of its files", ctxs[i]->dev.name);
+            bad = 1;
+        }
+    if (bad) keep_files_drop();
     if (bad) undo_attempt(mine);
     else __atomic_store_n(&released, 0, __ATOMIC_SEQ_CST);
     free(mine);
@@ -2785,6 +3037,7 @@ EXPORT int nvsnap_ibv_restore(char *reply, size_t n)
         moved++;
     }
     omu_unlock_log();
+    keep_files_run();
     if (bad) return -1;
     snprintf(reply, n, "ok re-created %d queue pair(s)%s%s", nq, moved ? "; " : "", moves);
     return 0;
@@ -2870,6 +3123,7 @@ static int pending_gid(struct vctx *c, struct vgid *e)
 static uint32_t map_token; static pid_t map_token_pid;  /* this process's token in ibvn lines */
 EXPORT int nvsnap_ibv_map(FILE *fp)
 {
+    NOCANCEL;
     char a[33], b[33];
     int lines = 0;
     omu_lock();
@@ -2978,7 +3232,7 @@ static struct rport *rport_get(const union ibv_gid *old)
     int i = rport_find(old, 0);
     if (i >= 0) return &rports[i];
     struct rport r = { .old = *old };
-    PUSHP(rports, n_rports, r);
+    if (PUSHP(rports, n_rports, r)) return NULL;  /* out of memory: the connect fails */
     return &rports[n_rports - 1];
 }
 
@@ -3055,7 +3309,11 @@ static int row_parse(const char *row, char *w1, char *w2, union ibv_gid *g, uint
 static int put_once(struct u32map *m, uint32_t k, uint32_t v, const char *row, char *reply, size_t n)
 {
     uint32_t had;
-    if (map_get(m, k, &had)) { map_put_staged(m, k, v); return 0; }
+    if (map_get(m, k, &had)) {
+        if (!map_put_staged(m, k, v)) return 0;
+        snprintf(reply, n, "err out of memory reading the verbs exchange (%s)", row);
+        return -1;
+    }
     if (had == v) return 0;
     snprintf(reply, n, "err the verbs exchange has two different rows for %s (%u and %u)", row, had, v);
     return -1;
@@ -3233,6 +3491,7 @@ static void avoid_take(int ok, int published, struct avoid_set *t, int nt)
  * every queue pair is checked against it before any is changed. */
 EXPORT int nvsnap_ibv_connect(const char *path, char *reply, size_t n)
 {
+    NOCANCEL;
     char w1[160], w2[160];
     /* A call that reaches the gate while NCCL's calls are held counts in
      * inflight for a moment before it waits: let it pass (as stop_calls). */
@@ -3305,6 +3564,9 @@ EXPORT int nvsnap_ibv_connect(const char *path, char *reply, size_t n)
         if (!whole || row_parse(row, w1, w2, &g, &x, &tok, &ng, &y)) {
             snprintf(reply, n, "err the verbs exchange has a malformed row: %.100s", row);
             bad = 1;
+        } else if (!rport_get(&g)) {
+            snprintf(reply, n, "err out of memory reading the verbs exchange (%s)", w1);
+            bad = 1;
         } else if (row[3] == 'p') {
             struct rport *r = rport_get(&g);
             if (r->port && (memcmp(r->cur.raw, ng.raw, 16) || r->old_lid != x || r->cur_lid != y)) {
@@ -3315,7 +3577,10 @@ EXPORT int nvsnap_ibv_connect(const char *path, char *reply, size_t n)
         } else if (row[3] == 'q' || row[3] == 'i') {
             struct rport *r = rport_get(&g);
             bad = put_once(row[3] == 'q' ? &r->qpns : &r->iqpns, x, y, w1, reply, n) < 0;
-            if (!bad) map_put_staged(&r->qsend, tok, 1);
+            if (!bad && map_put_staged(&r->qsend, tok, 1)) {
+                snprintf(reply, n, "err out of memory reading the verbs exchange (%s)", w1);
+                bad = 1;
+            }
         } else if (row[3] == 'k') {
             bad = put_once(&rport_get(&g)->keys, x, y, w1, reply, n) < 0;
         } else {
@@ -3391,6 +3656,7 @@ EXPORT int nvsnap_ibv_connect(const char *path, char *reply, size_t n)
  * the real objects are gone: a call would use a destroyed one. */
 EXPORT void nvsnap_ibv_open(void)
 {
+    NOCANCEL;
     if (doomed()) {
         static int said;
         if (!__atomic_exchange_n(&said, 1, __ATOMIC_SEQ_CST))
@@ -3439,6 +3705,7 @@ EXPORT int nvsnap_ibv_doom_if_fenced(void)
  * no list may be taken for NCCL's. */
 EXPORT int nvsnap_ibv_fds(int *fds, int max)
 {
+    NOCANCEL;
     int k = 0;
     if (__atomic_load_n(&tainted, __ATOMIC_SEQ_CST)) return -1;
     omu_lock();
@@ -3462,8 +3729,12 @@ EXPORT int nvsnap_ibv_fds(int *fds, int max)
  * connects no queue pair: one node, NVLink only). */
 EXPORT int nvsnap_ibv_count(void)
 {
+    NOCANCEL;
     omu_lock();
     int r = n_ctxs;
     omu_unlock_log();
+    /* A context it could not record (out of memory) is open too: gpushare
+     * then fences, and the fence refuses (shim_oom). */
+    if (!r && __atomic_load_n(&oom, __ATOMIC_SEQ_CST)) r = 1;
     return r;
 }

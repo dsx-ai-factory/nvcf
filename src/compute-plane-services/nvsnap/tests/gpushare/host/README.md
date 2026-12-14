@@ -25,7 +25,11 @@ control-socket timeouts, the verbs library or NIXL pause and resume.
 ## Key files
 
 Each `test_*.py` runs on its own; its docstring states the behaviour it
-checks. `test_ibv.py`, `test_ibverbs_dlopen.py`, `test_net_plugin.py`,
-`test_nixl_host.py`, `test_rdma_fd_reuse.py`, `test_rdma_nccl.py`,
-`test_ucx_fds.py` and `test_ucx_routes.py` import helpers from sibling
-tests in this directory, so they do not run if copied out alone.
+checks. `test_fd_identity.py`, `test_ibv.py`, `test_ibverbs_dlopen.py`,
+`test_import_keeper.py`, `test_memory_guard.py`, `test_net_plugin.py`, `test_nixl_host.py`,
+`test_rdma_fd_reuse.py`, `test_rdma_nccl.py`, `test_result_line.py`, `test_ucx_fds.py` and
+`test_ucx_routes.py` import helpers from sibling tests in this directory, so they do not run
+if copied out alone.
+`test_result_line.py` checks the tool's result line and exit status for
+every outcome
+([GPUSHARE.md, "Result line"](../../../docs/design/GPUSHARE.md#result-line)).
