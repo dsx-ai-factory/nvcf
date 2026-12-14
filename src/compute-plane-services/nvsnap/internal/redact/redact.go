@@ -109,33 +109,47 @@ func String(s string) string {
 // (--password v): the next whitespace-separated token, whatever its first
 // character, or its quoted value whole. A next token that is itself a flag
 // naming a secret is not a value: it keeps its name and its own value is
-// replaced in turn (--password --token v). One pass over s.
+// replaced in turn (--password --token v). A flag wrapped in quotes or
+// list punctuation counts too ("--password v", ["--token", "v"]), except
+// as a value: --token "--password v" masks the whole quoted value. One
+// pass over s.
 func flagValues(s string) string {
 	var b strings.Builder
 	pending := false // the token before was a flag naming a secret
+	wrapped := false // that flag was in quotes or a list
 	for i := 0; i < len(s); {
-		if isSpace(s[i]) {
+		// A comma separates tokens too (["--token","v"]), but not inside
+		// a flag's value (--password a,b masks a,b).
+		if isSpace(s[i]) || (s[i] == ',' && (!pending || wrapped)) {
 			b.WriteByte(s[i])
 			i++
 			continue
 		}
 		j := i
-		for j < len(s) && !isSpace(s[j]) {
+		for j < len(s) && !isSpace(s[j]) && (pending || s[j] != ',') {
 			j++
 		}
 		tok := s[i:j]
 		switch {
 		case secretFlagRE.MatchString(tok):
 			b.WriteString(tok)
-			pending = true
+			pending, wrapped = true, false
 		case pending:
 			if q := quotedValueRE.FindString(s[i:]); q != "" {
 				b.WriteString(q[:1] + Mark + q[:1])
 				j = i + len(q)
+			} else if strings.HasPrefix(tok, Mark) {
+				b.WriteString(tok) // already masked
+			} else if wrapped {
+				// the closing quote or bracket of the flag's wrapping, kept
+				b.WriteString(Mark + tok[len(strings.TrimRight(tok, flagPunct)):])
 			} else {
 				b.WriteString(Mark)
 			}
 			pending = false
+		case secretFlagRE.MatchString(strings.Trim(tok, flagPunct)):
+			b.WriteString(tok) // a flag in quotes or a list: "--password v", ["--token", "v"]
+			pending, wrapped = true, true
 		default:
 			b.WriteString(tok)
 		}
@@ -143,6 +157,10 @@ func flagValues(s string) string {
 	}
 	return b.String()
 }
+
+// flagPunct is what may wrap a flag token in a quoted command line or a
+// JSON or YAML list: quotes, brackets, parentheses, and a list's comma.
+const flagPunct = `"'[](),`
 
 // isSpace is whether c is whitespace as RE2's \s has it.
 func isSpace(c byte) bool {

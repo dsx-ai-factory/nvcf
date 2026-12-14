@@ -43,6 +43,13 @@ var gaps = []struct{ name, in string }{
 	{"secret flag after a secret flag, quoted", "tool --password --token \"two " + canary + "\""},
 	{"secret flag after a secret flag, single quoted", "tool --password --token 'it''s " + canary + "'"},
 	{"secret flag after a secret flag, across lines", "tool --password\n--token\n" + canary + "\n"},
+	{"quoted secret flag", "exec: \"--password " + canary + "\""},
+	{"single-quoted secret flag", "exec: '--token " + canary + "'"},
+	{"secret flag in a JSON array", `args: ["--api-key", "` + canary + `"]`},
+	{"secret flag in a flow sequence", "args: [--password, " + canary + "]"},
+	{"secret flag in compact JSON", `args: ["--password","` + canary + `"]`},
+	{"secret flag in a compact flow sequence", "args: [--token," + canary + "]"},
+	{"secret flag in parentheses", "(--token " + canary + ")"},
 }
 
 // crlf is each gap case with CRLF line ends, as Windows-made or
@@ -165,6 +172,12 @@ func TestFlagValues(t *testing.T) {
 		"tool --password\r\n--token\r\n" + canary + "\r\n":      "tool --password\r\n--token\r\n[REDACTED]\r\n",
 		"tool --password x --token y":                           "tool --password [REDACTED] --token [REDACTED]",
 		"tool --password":                                       "tool --password",
+		"exec: \"--password " + canary + "\"":                   "exec: \"--password [REDACTED]\"",
+		`args: ["--api-key", "` + canary + `"]`:                 `args: ["--api-key", "[REDACTED]"]`,
+		"tool --token \"--password abc\" next":                  "tool --token \"[REDACTED]\" next",
+		`["--password","` + canary + `"]`:                       `["--password","[REDACTED]"]`,
+		"tool --password a,b next":                              "tool --password [REDACTED] next",
+		"tool --token '--password abc' next":                    "tool --token '[REDACTED]' next",
 		"--max-tokens 4096 --tokenizer meta/llama":              "--max-tokens 4096 --tokenizer meta/llama",
 	} {
 		if got := String(in); got != want {
