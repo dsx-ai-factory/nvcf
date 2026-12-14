@@ -2103,6 +2103,43 @@ int main(int argc, char **argv)
         printf("lease_pid=%s %s\n", afo_lpid > 0 ? "set" : "unset", o);
         return 0;
     }
+    if (!strcmp(c, "forkq")) {
+        /* argv[2] fork|rawfork: the child's first call into the shim is an
+         * import (no lock of the shim's taken before), released, then two rounds of
+         * hold, quiesce and resume. Each quiesce must find the memory
+         * gate empty. */
+        int raw = argc > 2 && !strcmp(argv[2], "rawfork");
+        int res[2];
+        if (pipe(res)) return 3;
+        extern pid_t _Fork(void);
+        pid_t k = raw ? _Fork() : fork();
+        if (k < 0) return 3;
+        if (!k) {
+            close(res[0]);
+            CUmemGenericAllocationHandle hi = 0;
+            int ir = imp_one(&hi);
+            if (!ir) ir = (int)w_release(hi);  /* (an import with no known exporter refuses quiesce) */
+            start_ctl();
+            char q[2][160], o[400];
+            for (int i = 0; i < 2; i++) {
+                char a[160] = "", b[160] = "";
+                ctl("hold", a, sizeof(a));
+                q[i][0] = 0;
+                ctl("quiesce", q[i], sizeof(q[i]));
+                ctl("resume", b, sizeof(b));
+                sp(q[i]);
+            }
+            snprintf(o, sizeof(o), "import=%d quiesce1=%.40s quiesce2=%.40s inflight=%d", ir, q[0], q[1], mgate.inflight);
+            (void)!write(res[1], o, strlen(o) + 1);
+            _exit(0);
+        }
+        close(res[1]);
+        char o[400] = "";
+        int st = 0;
+        if (child_line(k, res[0], o, sizeof(o), 60, &st) < 0) { printf("child=hung\n"); return 0; }
+        printf("child=done %s\n", o);
+        return 0;
+    }
     if (!strcmp(c, "forklock")) {
         /* argv[2] a lock of the shim's, argv[3] fork|rawfork: another
          * thread holds the lock across the fork, before the first import
@@ -3023,6 +3060,19 @@ class ImportKeeper(unittest.TestCase):
         out = self.probe("afoopen")
         self.assertEqual(out.get("lease_pid"), "set", out)
         self.assertEqual(out.get("child_app_files_kept"), "2/2", out)
+
+    def test_quiesce_after_fork_or_raw_fork_whose_first_call_is_an_import(self):
+        """fork and _Fork, the child's first shim call an import (it is
+        counted in the memory gate before the lazy reset of a _Fork child
+        runs): both quiesces in the child answer ok and the gate's count
+        ends at 0 (external review of 7afd585fe, P2)."""
+        for how in ("fork", "rawfork"):
+            out = self.probe("forkq", how)
+            self.assertEqual(out.get("child"), "done", "%s: %s" % (how, out))
+            self.assertEqual(out.get("import"), "0", "%s: %s" % (how, out))
+            for q in ("quiesce1", "quiesce2"):
+                self.assertTrue(out.get(q, "").startswith("ok"), "%s %s: %s" % (how, q, out))
+            self.assertEqual(out.get("inflight"), "0", "%s: %s" % (how, out))
 
     LOCKS = ("mu", "imex_mu", "untracked_mu", "sync_mu", "gate_mu", "kmu", "klmu", "ksmu", "kqmu", "kdmu", "khand_mu",
              "rmu", "smu", "nccl_mu")

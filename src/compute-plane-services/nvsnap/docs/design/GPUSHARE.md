@@ -954,7 +954,7 @@ rollback.
     condition variable, the keeper, the control socket and lease, the
     gates, and the IMEX events. One atfork child handler, registered at
     library load, does this. A child made without the handlers (`_Fork`)
-    is detected at its first shim lock or event use (a `MADV_WIPEONFORK`
+    is detected at its first shim lock, gate entry or event use (a `MADV_WIPEONFORK`
     page; the pid where that is missing). Its first thread there does the
     same reset, forgetting rather than closing the fds, and the other
     threads wait for it.
@@ -964,7 +964,7 @@ rollback.
   held and never closes a file of its own. `libnvsnap_ibv`'s locks are
   outside this (a follow-up). Tests (`test_import_keeper.py`):
   `atforkorder`, `afoopen`, `forklock` (each lock, fork and `_Fork`),
-  `rawfork4`, `evfork`, `evcancel`.
+  `forkq`, `rawfork4`, `evfork`, `evcancel`.
 - Exported fds the app keeps: each export's fd is first handed to a keeper
   thread (`nvsnap-gs-keep`) with its own fd table, which the app cannot close
   or reuse. Nothing of the keeper's is ever in the app's fd table: its

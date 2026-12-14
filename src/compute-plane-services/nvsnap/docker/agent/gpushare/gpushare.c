@@ -277,7 +277,7 @@ static void shim_fd_forget(int *v, const struct fid *id, const struct fid *alt, 
  * img[0] set means this image's state is valid, img[1] is the claim of
  * the thread that resets it in a child made without the atfork handlers
  * (_Fork, a raw clone). Every lock of the shim's is taken through slock
- * (or lock_ctl, lock_within) and every use of an import event starts
+ * (or lock_ctl, lock_within), and every gate entry and every use of an import event starts
  * here, so no thread of such a child takes a lock before the reset. Where
  * MADV_WIPEONFORK is missing (Linux before 4.14), the pid is compared. */
 static int *img;
@@ -3330,6 +3330,10 @@ static void do_void(char *reply, size_t n, const char *arg)
 
 static void gate_enter(struct gate *g)
 {
+    /* A child made without the atfork handlers resets its state (the
+     * gates' counts too) at its first use of the shim: before this count,
+     * so the gate_exit that follows does not take it below 0. */
+    shim_image();
     if (ctl_thread) {  /* counted, so gate_exit stays paired */
         __atomic_add_fetch(&g->inflight, 1, __ATOMIC_SEQ_CST);
         return;
