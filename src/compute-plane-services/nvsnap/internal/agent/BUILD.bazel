@@ -431,6 +431,7 @@ go_test(
         "restored_root_test.go",
         "restored_stacks_test.go",
         "restored_tree_exited_test.go",
+        "restored_verify_session_test.go",
         "restored_verify_test.go",
         "restored_watch_instances_test.go",
         "restored_watch_review_test.go",

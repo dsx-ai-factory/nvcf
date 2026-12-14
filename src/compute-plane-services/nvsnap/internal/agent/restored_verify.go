@@ -85,6 +85,12 @@ func (c *criuAutoRestorer) considerVerify(ctx context.Context, pod *corev1.Pod, 
 		return
 	}
 	served, why := restoreServed(pods.Items, uids, time.Now())
+	if served && nsRestore && !c.sessionCompleted(ctx, key, pod) {
+		// Its pods are Ready, but their session's completion has not
+		// landed: not a served restore (it may yet expire cold and its
+		// pods be deleted). Its deadline still holds it.
+		served = false
+	}
 	switch {
 	case served && !verifying && cm.Data[groupRestoreFailuresKey] != "" && slices.Equal(uids, last):
 		pinned := cm.Data[groupRestoredPodsKey]
@@ -127,6 +133,21 @@ func (c *criuAutoRestorer) considerVerify(ctx context.Context, pod *corev1.Pod, 
 		c.observeVerify(ctx, key, pod, cm.Data, false, why, log)
 		c.failRestored(ctx, pod, ref, fmt.Errorf("the restored engine never served: %s", why))
 	}
+}
+
+// sessionCompleted reports whether pod's own namespace restore session,
+// of record key, is completed (restored and its completion landed): only
+// then are the pods of a namespace restore served. Read once; a session
+// completed is never ended cold (Sessions.EndRestored refuses it). A
+// failed read is not completed: the next event reads it again.
+func (c *criuAutoRestorer) sessionCompleted(ctx context.Context, key string, pod *corev1.Pod) bool {
+	n := c.a.namespaceCapture()
+	if n == nil {
+		return false
+	}
+	sess, err := n.sessions.Get(ctx, pod.Namespace)
+	return err == nil && sess != nil && sess.Record == key && sess.State == nscapture.SessionRestored &&
+		!sess.CompletedAt.IsZero() && nscapture.OfSession(pod, key, nscapture.SessionID(sess))
 }
 
 // restoreServed reports whether every pod of uids among pods has been

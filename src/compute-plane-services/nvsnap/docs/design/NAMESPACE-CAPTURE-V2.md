@@ -369,7 +369,7 @@ member:
 | Dump | all members; post-dump barrier keeps every member stopped until all are dumped | `group_freeze.go` |
 | Session | the restore session of the captured namespace is written | `internal/nscapture/session.go` |
 | Delete | every member, bound to its UID, only when the record says the namespace restores from it and its session is open ([No harm after the dump](#no-harm-after-the-dump)) | `deletePodRetrying` |
-| Verify | the namespace restores from its own capture; `verifying` becomes `complete` once the restored pods have served 6 minutes | `restored_verify.go` |
+| Verify | the namespace restores from its own capture; `verifying` becomes `complete` once the restored pods have served 6 minutes in their own session, completed (a session whose completion never landed serves nothing) | `restored_verify.go` |
 
 Member addresses are every member's pod IPs plus the cluster IPs of every
 Service whose selected pods are all members, so a worker's connection to

@@ -233,22 +233,29 @@ func TestRev3989p16_SkewedWriterClockDeletesFreshEntry(t *testing.T) {
 }
 
 // H8: single-namespace regression check. A verified capture with failed
-// restores, restored into one namespace whose pods served: the count is
-// cleared (instance == last).
+// restores, restored into one namespace whose pods served in a completed
+// session: the count is cleared (instance == last).
 func TestRev3989p16_SingleNamespaceServedClearsFailures(t *testing.T) {
 	key := nscapture.RecordKeyPrefix + "single"
+	rec := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: criuGroupConfigMapName(key), Namespace: "nvsnap-system"},
+		Data: map[string]string{"state": nscapture.StateComplete, groupRestoredPodsKey: "u-a0/main,u-a1/main", groupRestoreFailuresKey: "1"}}
+	kc := fake.NewSimpleClientset(rec)
+	a := &Agent{kubeClient: kc, log: quietLog()}
+	a.config.CheckpointDir = t.TempDir()
+	sess := restoredSession(t, a.namespaceCapture(), "a", key, true)
 	r := restoredPod("a0", time.Now().Add(-time.Hour), time.Now().Add(-30*time.Minute))
 	r.Namespace, r.UID = "a", "u-a0"
 	r.Annotations[nscapture.SessionAnnotation] = key
+	r.Annotations[nscapture.SessionIDAnnotation] = nscapture.SessionID(sess)
 	r.Status.Phase = corev1.PodRunning
 	r1 := restoredPod("a1", time.Now().Add(-time.Hour), time.Now().Add(-30*time.Minute))
 	r1.Namespace, r1.UID = "a", "u-a1"
 	r1.Status.Phase = corev1.PodRunning
-	rec := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: criuGroupConfigMapName(key), Namespace: "nvsnap-system"},
-		Data: map[string]string{"state": nscapture.StateComplete, groupRestoredPodsKey: "u-a0/main,u-a1/main", groupRestoreFailuresKey: "1"}}
-	kc := fake.NewSimpleClientset(&r, &r1, rec)
-	a := &Agent{kubeClient: kc, log: quietLog()}
-	a.config.CheckpointDir = t.TempDir()
+	for _, p := range []*corev1.Pod{&r, &r1} {
+		if _, err := kc.CoreV1().Pods("a").Create(context.Background(), p, metav1.CreateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+	}
 	c := a.criuRestorer()
 	c.considerVerify(context.Background(), &r, restoredRef{container: "main", group: key, instance: "u-a0/main,u-a1/main"})
 	got, _ := kc.CoreV1().ConfigMaps("nvsnap-system").Get(context.Background(), rec.Name, metav1.GetOptions{})

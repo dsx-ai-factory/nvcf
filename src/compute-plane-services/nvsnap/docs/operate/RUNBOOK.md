@@ -166,7 +166,8 @@ panels are affected.
 ## NvsnapCaptureStuckVerifying
 
 **Means:** a capture has been verifying for over 3 h while its namespace exists. A capture is verified when a restore
-of it has had every pod stay Ready for 6 min (`restoredServedFor`, `internal/agent/restored_verify.go`); until then
+of it has had every pod stay Ready for 6 min (`restoredServedFor`, `internal/agent/restored_verify.go`) and, for a
+namespace restore, its restore session is completed; until then
 only its own namespace restores from it.
 
 **Check:**
