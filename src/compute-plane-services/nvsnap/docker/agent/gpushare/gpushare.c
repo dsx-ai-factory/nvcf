@@ -4092,6 +4092,7 @@ static int nccl_rdma_fds(int **own)
  * the file table or the mappings could not be read through, or a listed
  * file could not be looked at (other than one closed meanwhile): the
  * counts then prove nothing. */
+static int rdma_task_tables(int *n_open, int *n_devx, pid_t skip);
 static int rdma_scan(int *open, int *mapped, int *devx, const int *own, int n_own)
 {
     static const size_t dl = sizeof(GPUSHARE_RDMA_DIR) - 1;
@@ -4133,6 +4134,12 @@ static int rdma_scan(int *open, int *mapped, int *devx, const int *own, int n_ow
     int e = errno;
     closedir(d);
     if (e) { free(devs); errno = e; return -1; }
+    /* And each thread's own file table, if one has one (the keeper's
+     * holds its references by design: left out). */
+    int to, tx;
+    if (rdma_task_tables(&to, &tx, __atomic_load_n(&keep_tid, __ATOMIC_SEQ_CST)) < 0) { free(devs); return -1; }
+    *open += to;
+    dx += tx;
     FILE *f = fopen(GPUSHARE_PROC_SELF "/maps", "re");
     if (!f) { free(devs); return -1; }
     while (fgets(p, sizeof(p), f)) {
@@ -4229,11 +4236,11 @@ static int rdma_fence(char *reply, size_t n, int early)
  * GPUSHARE_RDMA_DIR and verbs event files open, mappings of the devices;
  * and DEVX channel files, which release's fence leaves (UCX drops them with
  * its contexts): none may be left for the dump either. */
-struct rfz { int open, devx, err; };
+struct rfz { int open, devx, err, base; pid_t skip; };
 static void rdma_frozen_one(const char *name, int dirfd, void *arg)
 {
     struct rfz *z = arg;
-    char l[256];
+    char l[256], b[256];
     ssize_t k;
     while ((k = readlinkat(dirfd, name, l, sizeof(l) - 1)) < 0 && errno == EINTR) {}
     if (k < 0 && errno == ENOENT) return;  /* closed since it was listed (the control thread's own) */
@@ -4242,8 +4249,49 @@ static void rdma_frozen_one(const char *name, int dirfd, void *arg)
         return;
     }
     l[k] = 0;
-    if (!strcmp(l, GPUSHARE_DEVX_EVENT) || !strcmp(l, GPUSHARE_DEVX_CMD)) z->devx++;
-    else if (!strncmp(l, GPUSHARE_RDMA_DIR, sizeof(GPUSHARE_RDMA_DIR) - 1) || !strcmp(l, GPUSHARE_RDMA_EVENT)) z->open++;
+    int dx = !strcmp(l, GPUSHARE_DEVX_EVENT) || !strcmp(l, GPUSHARE_DEVX_CMD);
+    if (!dx && strncmp(l, GPUSHARE_RDMA_DIR, sizeof(GPUSHARE_RDMA_DIR) - 1) && strcmp(l, GPUSHARE_RDMA_EVENT)) return;
+    if (z->base >= 0) {
+        /* A thread's own table (rdma_task_tables): what the process table
+         * holds at the same number, the same, is counted there (or left
+         * out there, as NCCL's). */
+        ssize_t m;
+        while ((m = readlinkat(z->base, name, b, sizeof(b) - 1)) < 0 && errno == EINTR) {}
+        if (m == k && !memcmp(b, l, (size_t)k)) return;
+    }
+    if (dx) z->devx++;
+    else z->open++;
+}
+
+/* A thread may have a file table of its own (unshare(CLONE_FILES),
+ * close_range(CLOSE_RANGE_UNSHARE)): GPUSHARE_PROC_SELF/fd is only the
+ * process's (its first thread's). Each other thread's table, by
+ * GPUSHARE_PROC_SELF/task/<tid>/fd, counted as rdma_frozen_one does into
+ * z (base: the process table, open; skip: a tid left out, the keeper,
+ * whose references are its own and accounted). Frozen-safe: getdents,
+ * readlinkat, a path on the stack. A thread gone meanwhile is skipped. */
+static void rdma_task_one(const char *name, int dirfd, void *arg)
+{
+    struct rfz *z = arg;
+    char p[64];
+    (void)dirfd;
+    if (z->err || atoi(name) <= 0 || atoi(name) == (int)z->skip) return;
+    snprintf(p, sizeof(p), GPUSHARE_PROC_SELF "/task/%.20s/fd", name);
+    errno = 0;
+    if (each_entry(p, rdma_frozen_one, z) < 0 && errno != ENOENT && errno != ESRCH && !z->err)
+        z->err = errno ? errno : EIO;
+}
+static int rdma_task_tables(int *n_open, int *n_devx, pid_t skip)
+{
+    struct rfz z = { 0, 0, 0, open(GPUSHARE_PROC_SELF "/fd", O_RDONLY | O_DIRECTORY | O_CLOEXEC), skip };
+    if (z.base < 0) return -1;
+    errno = 0;
+    if (each_entry(GPUSHARE_PROC_SELF "/task", rdma_task_one, &z) < 0 && !z.err) z.err = errno ? errno : EIO;
+    close(z.base);
+    *n_open = z.open;
+    *n_devx = z.devx;
+    if (z.err) { errno = z.err; return -1; }
+    return 0;
 }
 
 /* Mappings of RDMA devices in GPUSHARE_PROC_SELF/maps: their count, or -1
@@ -4286,10 +4334,12 @@ static int rdma_frozen_maps(void)
  * never runs again (see release_fenced_out; set without its log). */
 static int rdma_fence_frozen(char *reply, size_t n)
 {
-    struct rfz z = { 0, 0, 0 };
-    int lm = 0;
+    struct rfz z = { 0, 0, 0, -1, 0 };
+    int lm = 0, to, tx;
     errno = 0;
     if (each_entry(GPUSHARE_PROC_SELF "/fd", rdma_frozen_one, &z) < 0 && !z.err) z.err = errno ? errno : EIO;
+    if (!z.err && rdma_task_tables(&to, &tx, 0) < 0) z.err = errno ? errno : EIO;
+    else if (!z.err) z.open += to, z.devx += tx;
     if (!z.err && (lm = rdma_frozen_maps()) < 0) z.err = errno ? errno : EIO;
     if (z.err)
         snprintf(reply, n, GPUSHARE_RDMA_LEFT "cannot read this process's open files (errno %d): RDMA left at \"void\" was not "
