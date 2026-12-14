@@ -164,25 +164,19 @@ func (c Config) privateIDs() map[fileID]bool {
 // logs, restored pods' stacks, CRIU restore work, rails jobs). Startup
 // moves or removes them (moveLegacyToolOutput, the rails jobs cleanup),
 // but one can remain (a read-only mount, a failed remove): the serve
-// points refuse them, only where an agent made them (legacyPrivateAt),
-// never inside a tenant's tree (a capture, a checkpoint's rootfs-diff).
+// points refuse them only where an agent made them, <root>/<name>
+// (legacyPrivateAt, privateIDs), never inside a checkpoint or a capture.
 var legacyPrivateNames = map[string]bool{
 	legacyFailedLogsDir: true, legacyDiagnosticsDir: true, legacyRestoreWorkDir: true, legacyRailsJobsDir: true,
 }
 
-// legacyCheckpointNames are those of legacyPrivateNames also refused at a
-// checkpoint's top level (<root>/<id>/<name>), which only the agent
-// writes.
-var legacyCheckpointNames = map[string]bool{
-	legacyFailedLogsDir: true, legacyDiagnosticsDir: true, legacyRestoreWorkDir: true,
-}
-
 // legacyPrivateAt reports whether p is at or under a legacy private
-// directory's place: <root>/<name> (where earlier agents made all four)
-// or <root>/<id>/<name> (legacyCheckpointNames), root the checkpoint
-// directory or an earlier one, compared as written and as resolved.
-// Nothing deeper matches: below a checkpoint's top level the names are
-// the tenant's.
+// directory's place, <root>/<name>, root the checkpoint directory or an
+// earlier one, compared as written and as resolved. That is the only
+// place earlier agents made them (each joined the name onto the
+// checkpoint directory itself), and the places privateIDs holds by device
+// and inode, so the path rule and the identity rule agree. Nothing below
+// <root>/<id> matches: there the names are a checkpoint's own content.
 func (c Config) legacyPrivateAt(p string) bool {
 	for _, root := range append([]string{c.CheckpointDir}, c.PreviousCheckpointDirs...) {
 		if root == "" {
@@ -194,7 +188,7 @@ func (c Config) legacyPrivateAt(p string) bool {
 				continue
 			}
 			els := strings.Split(filepath.ToSlash(rel), "/")
-			if legacyPrivateNames[els[0]] || (len(els) > 1 && legacyCheckpointNames[els[1]]) {
+			if legacyPrivateNames[els[0]] {
 				return true
 			}
 		}

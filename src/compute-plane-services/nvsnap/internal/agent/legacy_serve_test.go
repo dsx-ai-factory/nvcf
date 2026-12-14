@@ -20,12 +20,12 @@ const legacyCanary = "LEGACY-PRIVATE-CANARY-9d3a"
 // An earlier agent's private output that startup could not remove (here a
 // .restore-work it may not unlink, as on a read-only mount) is logged,
 // and no peer route lists or serves a legacy private directory where an
-// agent made one: <root>/<name> (all four names, reached as a checkpoint
-// ID) and a checkpoint's top level (.failed-logs, .diagnostics,
-// .restore-work), as written or through a symlink either way. The same
-// names inside a tenant's tree (a capture, a checkpoint's rootfs-diff,
-// below a checkpoint's top level) are the tenant's data: listed and
-// served.
+// agent made one, <root>/<name> (reached as a checkpoint ID), as written
+// or through a symlink either way. Every earlier agent joined these names
+// onto the checkpoint directory itself and none ever wrote one inside a
+// checkpoint, so the same names under <root>/<id> (a checkpoint's top
+// level, its rootfs-diff) and in a capture are that checkpoint's or
+// capture's own content: listed and served.
 func TestPeerHandlers_RefuseLegacyPrivateDirsLeftBehind(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("root removes from a 0500 directory")
@@ -49,17 +49,19 @@ func TestPeerHandlers_RefuseLegacyPrivateDirsLeftBehind(t *testing.T) {
 			write(filepath.Join(ck, name, "r", "dump.log"), legacyCanary)
 		}
 	}
-	for name := range legacyCheckpointNames {
-		write(filepath.Join(ck, "ck1", name, "r", "dump.log"), legacyCanary)
-	}
-	linkTo(t, legacyDiagnosticsDir, filepath.Join(ck, "ck1", "alias"))
+	// A plain name resolving into a legacy place, and a legacy place that
+	// is a link to plain data (refused as written).
+	linkTo(t, filepath.Join("..", legacyFailedLogsDir), filepath.Join(ck, "ck1", "alias"))
 	write(filepath.Join(ck, "ck2", "r", "dump.log"), "plain")
-	linkTo(t, filepath.Join("..", "ck2"), filepath.Join(ck, "ck3", legacyFailedLogsDir))
+	prev := filepath.Join(base, "prev")
+	mkdirs(t, prev)
+	linkTo(t, filepath.Join("..", "checkpoints", "ck2"), filepath.Join(prev, legacyDiagnosticsDir))
 	// The tenant's own files under the same names: served.
 	tenant := map[string]map[string]string{} // handler kind -> rel -> body
-	tenant["ck1"] = map[string]string{filepath.Join(legacyRailsJobsDir, "job.bin"): "tenant-rails"}
+	tenant["ck1"] = map[string]string{}
 	tenant["h1"] = map[string]string{}
 	for name := range legacyPrivateNames {
+		tenant["ck1"][filepath.Join(name, "r", "data.bin")] = "own-ck1-" + name
 		tenant["ck1"][filepath.Join("rootfs-diff", "home", name, "state")] = "tenant-ck-" + name
 		tenant["h1"][filepath.Join("tree", "app", name, "model.bin")] = "tenant-cap-" + name
 	}
@@ -86,6 +88,7 @@ func TestPeerHandlers_RefuseLegacyPrivateDirsLeftBehind(t *testing.T) {
 
 	a := &Agent{log: logrus.New()}
 	a.config.CheckpointDir = ck
+	a.config.PreviousCheckpointDirs = []string{prev}
 	a.config.RootfsCapture.CacheDir = cache
 	a.config.ToolLogDir = filepath.Join(base, "tool-logs")
 	ckv := func(id string) map[string]string { return map[string]string{"id": id} }
@@ -99,9 +102,7 @@ func TestPeerHandlers_RefuseLegacyPrivateDirsLeftBehind(t *testing.T) {
 	reqs := []req{
 		{"the leftover as a checkpoint: listing of its run", a.listCheckpointFilesHandler, ckv(legacyRestoreWorkDir), "4242"},
 		{"the leftover as a checkpoint: file", a.readCheckpointFileHandler, ckv(legacyRestoreWorkDir), "4242/restore.log"},
-		{"a plain name resolving into a legacy dir: listing", a.listCheckpointFilesHandler, ckv("ck1"), "alias/r"},
-		{"a plain name resolving into a legacy dir: file", a.readCheckpointFileHandler, ckv("ck1"), "alias/r/dump.log"},
-		{"a legacy name resolving to plain data: listing", a.listCheckpointFilesHandler, ckv("ck3"), legacyFailedLogsDir + "/r"},
+		{"a plain name resolving into a legacy place: listing", a.listCheckpointFilesHandler, ckv("ck1"), "alias/r"},
 	}
 	for name := range legacyPrivateNames {
 		reqs = append(reqs,
@@ -110,11 +111,6 @@ func TestPeerHandlers_RefuseLegacyPrivateDirsLeftBehind(t *testing.T) {
 		if name != legacyRestoreWorkDir {
 			reqs = append(reqs, req{"root " + name + " as a checkpoint: file", a.readCheckpointFileHandler, ckv(name), "r/dump.log"})
 		}
-	}
-	for name := range legacyCheckpointNames {
-		reqs = append(reqs,
-			req{"a checkpoint's " + name + " listing", a.listCheckpointFilesHandler, ckv("ck1"), name + "/r"},
-			req{"a checkpoint's " + name + " file", a.readCheckpointFileHandler, ckv("ck1"), name + "/r/dump.log"})
 	}
 	for _, q := range reqs {
 		path := q.path
@@ -130,21 +126,15 @@ func TestPeerHandlers_RefuseLegacyPrivateDirsLeftBehind(t *testing.T) {
 			t.Errorf("%s: 200 for legacy private output: %s", q.name, body)
 		}
 	}
-	// Whole-tree views leave every agent-made place out, and keep the
-	// tenant's files under the same names.
-	for _, q := range []req{
-		{"a checkpoint's manifest", a.checkpointManifestHandler, ckv("ck1"), ""},
-		{"a checkpoint's listing", a.listCheckpointFilesHandler, ckv("ck1"), ""},
-	} {
-		code, body := peerAt(q.h, q.vars, q.path)
-		if code != http.StatusOK || strings.Contains(body, "dump.log") {
-			t.Errorf("%s: %d lists legacy private output: %s", q.name, code, body)
-		}
-		for name := range legacyCheckpointNames {
-			if strings.Contains(body, `"`+name+`"`) || strings.Contains(body, name+"/r") {
-				t.Errorf("%s names %s: %s", q.name, name, body)
-			}
-		}
+	// A legacy place in an earlier checkpoint directory that is a link to
+	// plain data: refused as written, though it resolves to no legacy place.
+	if p := filepath.Join(prev, legacyDiagnosticsDir, "r", "dump.log"); !a.config.legacyPrivateAt(p) || !a.config.inPrivateDir(p) {
+		t.Error("a legacy place that links to plain data is not refused as written")
+	}
+	// A checkpoint's manifest leaves no legacy place out of it (there is
+	// none in it), and lists its own top-level directories of those names.
+	if code, body := peerAt(a.checkpointManifestHandler, ckv("ck1"), ""); code != http.StatusOK || strings.Contains(body, "dump.log") {
+		t.Errorf("a checkpoint's manifest: %d %s", code, body)
 	}
 	for kind, files := range tenant {
 		manifest, file := a.checkpointManifestHandler, a.readCheckpointFileHandler
