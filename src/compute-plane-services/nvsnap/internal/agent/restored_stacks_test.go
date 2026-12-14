@@ -299,3 +299,35 @@ func TestSaveRestoredStacks_OneLargeDumpBoundedWhileCollected(t *testing.T) {
 		}
 	}
 }
+
+// A py-spy that leaves a child holding its stdout (the pipe outlives
+// py-spy) does not hold the dump past its deadline: once py-spy is killed,
+// the wait for its output is cut short (cmd.WaitDelay).
+func TestPySpyDump_PipeHeldByAChildDoesNotHoldTheDump(t *testing.T) {
+	spy := filepath.Join(t.TempDir(), "py-spy")
+	// The child keeps stdout and stderr open for 20 s; py-spy itself
+	// waits forever, until it is killed.
+	if err := os.WriteFile(spy, []byte("#!/bin/sh\necho started\nsleep 20 &\nexec sleep 3600\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	was := pySpyPath
+	pySpyPath = spy
+	t.Cleanup(func() { pySpyPath = was })
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	c := toollog.NewCapture(0)
+	start := time.Now()
+	done := make(chan error, 1)
+	go func() { done <- pySpyDump(ctx, 1, c.Err()) }()
+	select {
+	case err := <-done:
+		if took := time.Since(start); took > 12*time.Second || err == nil {
+			t.Errorf("pySpyDump returned %v after %v, want an error within the deadline and WaitDelay", err, took)
+		}
+	case <-time.After(15 * time.Second):
+		t.Fatal("pySpyDump still waits for a pipe a child holds, 15 s after a 1 s deadline")
+	}
+	if !c.Contains([]byte("started")) {
+		t.Error("the output before the kill was not kept")
+	}
+}

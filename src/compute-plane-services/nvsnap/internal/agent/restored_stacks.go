@@ -219,6 +219,7 @@ func pySpyDump(ctx context.Context, pid int, w io.Writer) error {
 	cmd := exec.CommandContext(dctx, pySpyPath, "dump", "--pid", strconv.Itoa(pid), "--nonblocking") //nolint:gosec // fixed binary; the pid comes from the proc tree
 	// One writer for both: exec copies them through one pipe.
 	cmd.Stdout, cmd.Stderr = w, w
+	cmd.WaitDelay = 5 * time.Second // a child left holding the pipe does not hold the dump past its deadline
 	return cmd.Run()
 }
 
