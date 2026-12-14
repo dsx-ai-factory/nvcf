@@ -1,0 +1,217 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+package agent
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"testing"
+	"time"
+
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
+	dynamicfake "k8s.io/client-go/dynamic/fake"
+	k8stesting "k8s.io/client-go/testing"
+)
+
+// The required fault sweep of the external review of dcc8af711, over the
+// claim sweep's writes (considerRestoringClaim: the settling compare-
+// and-swap on each record, the claim release, the delete of a rank and of
+// its route). A marked rank whose attempt committed, or did not, meets
+// each fault at its N-th write, every kind (restore_publish_sweep_test.go
+// faultKinds); then the API answers again and the sweep runs once more.
+// Judged on the final state: a committed rank is never deleted, keeps its
+// route, and ends with its claim released; a rank of an attempt that did
+// not commit ends deleted with its route.
+func TestRecoveryFaultSweep(t *testing.T) {
+	type world struct {
+		c    *criuAutoRestorer
+		w    *writeFaults
+		uid  string
+		name string
+	}
+	setup := func(t *testing.T, committed bool, at int, kind faultKind) world {
+		t.Helper()
+		shortPublishRetries(t)
+		setDeleteRetry(t, time.Millisecond, time.Millisecond, 20*time.Millisecond)
+		c, kc, leader := groupFixture(t)
+		dyn := fakeDyn(workerCR("fn", "kimi-0", "kimi-0", string(leader.UID), true, workerSpec("10.0.0.5")))
+		c.a.dynClient = dyn
+		token := newAttemptHead(leader)
+		markedWithClaim(t, kc, leader, token)
+		d := map[string]string{groupAttemptKey(leader): token}
+		if committed {
+			d = map[string]string{committedKey(token): commitEntry(time.Now(), token)}
+		}
+		setRecord(t, kc, d)
+		w := newWriteFaults(kc, dyn, at, kind)
+		w.arm()
+		return world{c: c, w: w, uid: string(leader.UID), name: leader.Name}
+	}
+	sweep := func(t *testing.T, wd world) {
+		t.Helper()
+		kc := wd.w.kc
+		p, err := kc.CoreV1().Pods("fn").Get(context.Background(), wd.name, metav1.GetOptions{})
+		if err != nil {
+			return
+		}
+		sweepAsAnotherAgent(t, wd.c, kc, p)
+	}
+	judge := func(t *testing.T, wd world, committed bool) {
+		t.Helper()
+		kc, dyn := wd.w.kc, wd.w.dyn
+		hit, _, gone := wd.w.result()
+		if gone["pods/fn/"+wd.name] {
+			return // the fault itself deleted the pod
+		}
+		there, marked, deleting := podState(kc, "fn", wd.name, types.UID(wd.uid))
+		_, rerr := dyn.Resource(dynamoWorkerMetadata).Namespace("fn").Get(context.Background(), wd.name, metav1.GetOptions{})
+		if committed {
+			if !there || deleting || !marked {
+				t.Errorf("a committed rank: there=%v marked=%v deleting=%v (fault at %v)", there, marked, deleting, hit)
+				return
+			}
+			if rerr != nil {
+				t.Errorf("a committed rank lost its route: %v (fault at %v)", rerr, hit)
+			}
+			if phase, _ := podClaim(trackedPod(t, kc, wd.name)); phase != "" {
+				t.Errorf("a committed rank kept its claim %q once the API answered (fault at %v)", phase, hit)
+			}
+			return
+		}
+		if there && !deleting {
+			t.Errorf("a rank of an attempt that did not commit is left running (fault at %v)", hit)
+		}
+	}
+	for _, committed := range []bool{true, false} {
+		base := setup(t, committed, 0, faultError)
+		sweep(t, base)
+		judge(t, base, committed)
+		writes := base.w.writes()
+		t.Logf("committed=%v: %d writes: %v", committed, len(writes), writes)
+		for _, kind := range faultKinds {
+			if kind == faultTakeover {
+				continue // no attempt runs to take over in a sweep
+			}
+			for n := 1; n <= len(writes); n++ {
+				t.Run(fmt.Sprintf("committed=%v/%s/%02d", committed, kind, n), func(t *testing.T) {
+					wd := setup(t, committed, n, kind)
+					sweep(t, wd)
+					wd.w.mu.Lock()
+					wd.w.off = true
+					wd.w.mu.Unlock()
+					sweep(t, wd)
+					judge(t, wd, committed)
+				})
+			}
+		}
+	}
+}
+
+// A persistent failure of every write the claim sweep makes, over 50
+// events: each event's calls are bounded (the retry budgets), the same
+// on every event, and the committed rank is never deleted.
+func TestRecoveryFaultSweep_APersistentFailureStaysBounded(t *testing.T) {
+	for _, committed := range []bool{true, false} {
+		shortPublishRetries(t)
+		setDeleteRetry(t, time.Millisecond, time.Millisecond, 20*time.Millisecond)
+		c, kc, leader := groupFixture(t)
+		token := newAttemptHead(leader)
+		markedWithClaim(t, kc, leader, token)
+		d := map[string]string{groupAttemptKey(leader): token}
+		if committed {
+			d = map[string]string{committedKey(token): commitEntry(time.Now(), token)}
+		}
+		setRecord(t, kc, d)
+		kc.PrependReactor("*", "*", func(a k8stesting.Action) (bool, runtime.Object, error) {
+			switch a.GetVerb() {
+			case "update", "patch", "delete", "create":
+				return true, nil, apierrors.NewInternalError(errors.New("injected: down"))
+			}
+			return false, nil, nil
+		})
+		saved := claimLeaseTTL
+		claimLeaseTTL = time.Millisecond
+		other := &criuAutoRestorer{a: c.a}
+		var counts []int
+		for i := 0; i < 50; i++ {
+			other.claimSweptAt.Range(func(k, _ any) bool { other.claimSweptAt.Delete(k); return true })
+			p, err := kc.CoreV1().Pods("fn").Get(context.Background(), leader.Name, metav1.GetOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			before := len(kc.Actions())
+			other.considerRestoringClaim(context.Background(), p)
+			counts = append(counts, len(kc.Actions())-before)
+			time.Sleep(2 * time.Millisecond)
+		}
+		claimLeaseTTL = saved
+		lo, hi := counts[1], counts[1]
+		for _, n := range counts[1:] {
+			lo, hi = min(lo, n), max(hi, n)
+		}
+		// Retries within a budget vary with timing; the bound is flat.
+		if hi > 2*lo+10 || hi > 200 {
+			t.Errorf("committed=%v: calls per event over 50 events range %d..%d: %v", committed, lo, hi, counts)
+		}
+		if there, _, deleting := podState(kc, "fn", leader.Name, leader.UID); !there || deleting {
+			t.Errorf("committed=%v: the rank is gone after 50 failed events", committed)
+		}
+		t.Logf("committed=%v: calls per event %d..%d", committed, lo, hi)
+	}
+}
+
+// The capture takeover's writes (takeGroupRecord), each fault kind at its
+// N-th write: whether the new record landed or not, the commit of a rank
+// that still holds its claim is on the record, and the sweep releases
+// that rank rather than delete it.
+func TestTakeoverFaultSweep(t *testing.T) {
+	run := func(t *testing.T, at int, kind faultKind) (*writeFaults, bool) {
+		t.Helper()
+		shortPublishRetries(t)
+		setDeleteRetry(t, time.Millisecond, time.Millisecond, 20*time.Millisecond)
+		c, kc, leader := groupFixture(t)
+		c.a.dynClient = fakeDyn()
+		token := newAttemptHead(leader)
+		p := markedWithClaim(t, kc, leader, token)
+		verified := time.Now().Add(-31 * time.Minute).UTC().Format(time.RFC3339)
+		setRecord(t, kc, map[string]string{"state": "complete", "captures": "1", "verifiedAt": verified, committedKey(token): commitEntry(time.Now(), token)})
+		w := newWriteFaults(kc, c.a.dynClient.(*dynamicfake.FakeDynamicClient), at, kind)
+		w.arm()
+		_, _ = c.claimGroupRecord(context.Background(), "k1", 0, leader, 2, func(map[string]string) bool { return true })
+		w.mu.Lock()
+		w.off = true
+		w.mu.Unlock()
+		if _, _, gone := w.result(); gone["configmaps/nvsnap-system/"+criuGroupConfigMapName("k1")] {
+			return w, true // the fault itself deleted the record
+		}
+		if _, ok := recordData(kc, criuGroupConfigMapName("k1"))[committedKey(token)]; !ok {
+			t.Errorf("the record lost the commit of a claimed rank (fault at %v)", w.hit)
+		}
+		sweepAsAnotherAgent(t, c, kc, p)
+		there, marked, deleting := podState(kc, "fn", leader.Name, leader.UID)
+		return w, there && marked && !deleting
+	}
+	base, ok := run(t, 0, faultError)
+	if !ok {
+		t.Fatal("the unfaulted takeover lost the committed leader")
+	}
+	writes := base.writes()
+	t.Logf("%d writes: %v", len(writes), writes)
+	for _, kind := range faultKinds {
+		if kind == faultTakeover {
+			continue
+		}
+		for n := 1; n <= len(writes); n++ {
+			t.Run(fmt.Sprintf("%s/%02d", kind, n), func(t *testing.T) {
+				if w, ok := run(t, n, kind); !ok {
+					t.Errorf("the committed leader was deleted (fault at %v)", w.hit)
+				}
+			})
+		}
+	}
+}
