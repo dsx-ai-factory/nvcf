@@ -12,7 +12,8 @@ import (
 
 // Re-sweep of 6ad102c28 (P1-1): a capture taken before credential files
 // were left out may hold one. No seed installs it where a follower can
-// read it: a merge seed leaves it out, a generation seed is refused.
+// read it: a merge seed leaves it out, and a generation whose manifest
+// lists one is refused (its tree lacks the file).
 func TestSeedNeverInstallsACredentialFile(t *testing.T) {
 	creds := []string{"model/token", "cache/.netrc", ".git-credentials", ".docker/config.json", ".aws/credentials"}
 	readable := func(t *testing.T, dst string) map[string]bool {
@@ -29,18 +30,20 @@ func TestSeedNeverInstallsACredentialFile(t *testing.T) {
 		})
 		return got
 	}
-	t.Run("merge", func(t *testing.T) {
-		src, dst := t.TempDir(), filepath.Join(t.TempDir(), "cache")
-		files := map[string]string{"cache/torchinductor/k.py": "code"}
-		for _, c := range creds {
-			files[c] = "SECRET"
-		}
-		writeTree(t, src, files)
-		quiet(t, func() { seedMerge(src, dst, "rank 0", ".nvsnap-seeded", false) })
-		if !readable(t, dst)["k.py"] {
-			t.Error("the compile cache was not seeded")
-		}
-	})
+	for _, exact := range []bool{false, true} {
+		t.Run(map[bool]string{false: "merge", true: "merge-keep-owners"}[exact], func(t *testing.T) {
+			src, dst := t.TempDir(), filepath.Join(t.TempDir(), "cache")
+			files := map[string]string{"cache/torchinductor/k.py": "code"}
+			for _, c := range creds {
+				files[c] = "SECRET"
+			}
+			writeTree(t, src, files)
+			quiet(t, func() { seedMerge(src, dst, "rank 0", ".nvsnap-seeded", exact) })
+			if !readable(t, dst)["k.py"] {
+				t.Error("the compile cache was not seeded")
+			}
+		})
+	}
 	t.Run("generation", func(t *testing.T) {
 		c := newCapture(t, map[string]string{ti + "/k.py": "code", ti + "/.netrc": "SECRET"}, nil)
 		dst := t.TempDir()

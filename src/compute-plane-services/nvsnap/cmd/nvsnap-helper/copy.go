@@ -208,10 +208,9 @@ func copyInto(src string, dst *beneath, tmp int, o copyOpts) error {
 			return fs.SkipDir // the helper's own place in the destination
 		}
 		if rel != "." && cachedirlayout.CredentialFile(filepath.ToSlash(rel)) {
-			// Never installed, whatever capture holds it: a generation's
-			// seed and an exact one (which must match the dump) are
-			// refused, a merge seed leaves it out.
-			fail(fmt.Errorf("%s is a credential file; not seeded", rel), o.strict || o.exact)
+			// Never installed, whatever capture holds it: left out. A
+			// generation whose manifest lists one is then refused, as
+			// for any file its tree lacks.
 			if d.IsDir() {
 				return fs.SkipDir
 			}

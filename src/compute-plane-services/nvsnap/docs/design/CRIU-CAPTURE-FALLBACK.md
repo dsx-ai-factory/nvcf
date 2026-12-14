@@ -301,8 +301,8 @@ writable only by their owner. A file only its owner may read keeps its mode: the
 cache write theirs readable by all (umask), and a tool writes a secret owner-only. A credential is kept out of a capture by the capture's credential check and by its
 credential-file list (`cachedirlayout.CredentialFile`: the Hugging Face `token` and `stored_tokens` at an HF home,
 `.netrc`, `.git-credentials`, `.docker/config.json`, credentials under `.aws` and `.config/gcloud`), never by modes:
-no capture holds one of these files, a merge seed leaves one out, and a generation or exact seed holding one is
-refused. A capture of the whole volume (the rootfs watcher's) refuses env pointing into the model subtree, except
+no capture holds one of these files, every seed leaves one out, and a generation whose manifest lists one is
+refused, as for any file its tree lacks. A capture of the whole volume (the rootfs watcher's) refuses env pointing into the model subtree, except
 the template's own `HF_HOME` and `NIM_CACHE_PATH` at the model subtree itself.
 
 ```text
