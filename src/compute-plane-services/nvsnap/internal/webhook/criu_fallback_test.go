@@ -89,8 +89,8 @@ func TestCRIUFallbackGPUShareFailedReader(t *testing.T) {
 	if v := volumeNamed(got, cacheDirVolumeName); v == nil || v.EmptyDir == nil {
 		t.Fatalf("no cachedir: %v", got.Spec.Volumes)
 	}
-	if env := fbEnv(main); env["HOME"] != "/opt/nvsnap/cache" {
-		t.Errorf("caches not in the cachedir: HOME=%q", env["HOME"])
+	if env := fbEnv(main); env["TRITON_CACHE_DIR"] != "/opt/nvsnap/cache/.triton/cache" || env["HOME"] != "" {
+		t.Errorf("want the compile caches in the cachedir and HOME untouched: %v", env)
 	}
 	a := got.Annotations
 	if a[CaptureMethodAnnotation] != "cachedir" || a[FallbackReasonAnnotation] != FallbackGPUShareFailed || a[FallbackCaptureAnnotation] != id {
@@ -183,7 +183,7 @@ func TestCRIUFallbackWithoutModelVolume(t *testing.T) {
 	pod := gpuRank("engine-0", metav1.OwnerReference{Kind: "StatefulSet", Name: "engine"})
 	got := admit(t, m, pod)
 	env := fbEnv(got.Spec.Containers[0])
-	if env["HOME"] != "/opt/nvsnap/cache" || !strings.HasPrefix(env["HF_HOME"], "/opt/nvsnap/model") {
+	if env["HOME"] != "" || env["TORCHINDUCTOR_CACHE_DIR"] != "/opt/nvsnap/cache/torchinductor" || !strings.HasPrefix(env["HF_HOME"], "/opt/nvsnap/model") {
 		t.Errorf("env %v", env)
 	}
 	if volumeNamed(got, cacheDirVolumeName) == nil || initNamed(got, fallbackSeedInit) == nil || got.Annotations[FallbackCaptureAnnotation] != id {
@@ -193,7 +193,7 @@ func TestCRIUFallbackWithoutModelVolume(t *testing.T) {
 
 // A fallback pod keeps a model path its chart points at storage of its own
 // (#3836): it reads and downloads the model where it would without nvsnap.
-// Its other caches still go to the cachedir, and a model path nvsnap's
+// Its compile caches still go to the cachedir, and a model path nvsnap's
 // cachedir can hold better (the image's filesystem, an emptyDir, a value
 // admission cannot read) is moved there as before.
 func TestCRIUFallbackKeepsTheWorkloadsModelPath(t *testing.T) {
@@ -258,8 +258,11 @@ func TestCRIUFallbackKeepsTheWorkloadsModelPath(t *testing.T) {
 			t.Errorf("%s: HF_HOME %q (%d entries) NIM_CACHE_PATH %q, want %q (%d) %q", c.name, env["HF_HOME"], sets,
 				env["NIM_CACHE_PATH"], c.hf, c.hfSets, c.nim)
 		}
-		if env["HOME"] != "/opt/nvsnap/cache" || volumeNamed(got, cacheDirVolumeName) == nil || initNamed(got, fallbackSeedInit) == nil {
-			t.Errorf("%s: the other caches left the cachedir: %v", c.name, env)
+		// The compile caches go to the cachedir; HOME does not (it holds
+		// credentials such as .netrc, which a capture must never carry).
+		if env["TORCHINDUCTOR_CACHE_DIR"] != "/opt/nvsnap/cache/torchinductor" || env["HOME"] != "" ||
+			volumeNamed(got, cacheDirVolumeName) == nil || initNamed(got, fallbackSeedInit) == nil {
+			t.Errorf("%s: the compile caches left the cachedir, or HOME moved into it: %v", c.name, env)
 		}
 	}
 }
