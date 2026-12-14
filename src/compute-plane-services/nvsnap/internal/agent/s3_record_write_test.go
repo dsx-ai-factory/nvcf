@@ -125,7 +125,8 @@ func takeOver(t *testing.T, cs *fake.Clientset, ns, name, n string) {
 	for _, f := range []string{"bytes.", "format.", "gen."} {
 		delete(cm.Data, f+n)
 	}
-	cm.Data["rank."+n], cm.Data["node."+n], cm.Data["startedAt."+n] = cachedirCapturing, "n1", time.Now().UTC().Format(time.RFC3339)
+	// As node n1's claim writes it, its own claim token included.
+	cm.Data["rank."+n], cm.Data["node."+n], cm.Data["startedAt."+n], cm.Data["claim."+n] = cachedirCapturing, "n1", time.Now().UTC().Format(time.RFC3339), "n1-claim"
 	if err := cs.Tracker().Update(configMapsGVR, cm, ns); err != nil {
 		t.Fatalf("takeover: %v", err)
 	}

@@ -235,8 +235,11 @@ was taken over otherwise. A capturer whose record write is still unknown after t
 and asks again every minute until the write settles: landed, it is marked; taken over, it is dropped. Meanwhile a pod
 on its node admitted with the generation has it marked through the held path (`publishHeldCachedir`), which marks only
 the generation the record names. A claim whose write stays unknown captures nothing; a claim that did land goes stale
-(30 min) and is claimed again. A claim that ran out of its conflict budget with every write conflicting wrote nothing:
-the pod is asked again on its next event (`cachedirClaimAgain`). `TestCachedirConflictStormEndsWithEveryRankComplete`
+(30 min) and is claimed again. A claim carries a token of its own (`claim.N`, random per claim): the claim in the
+record is this one's only when it holds that token, whatever the API answered. A write can be committed and still be
+answered with a conflict (client-go sends a PUT answered 5xx with Retry-After again, and the retry meets the first
+one's commit), so the answers never decide it. A claim that ran out of its conflict budget, its token not in the
+record, is not there: the pod is asked again on its next event (`cachedirClaimAgain`). `TestCachedirConflictStormEndsWithEveryRankComplete`
 runs 128 ranks against a compare-and-swap fake and ends with every rank complete.
 
 The held path decides on the record as read under the directory lock, as the install does: a record read before the

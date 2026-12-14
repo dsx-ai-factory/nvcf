@@ -911,24 +911,24 @@ func (a *Agent) writeCachedirRecord(ctx context.Context, key string, judge func(
 		}
 	}
 	if last == nil {
-		last = fmt.Errorf("the record changed at every write (%d conflicts)", conflicts)
-		if !wrote {
-			// Every write conflicted: none of this node's landed.
-			last = fmt.Errorf("%w (%d conflicts)", errCachedirContended, conflicts)
-		}
+		// Out of the conflict budget, and the last read did not hold this
+		// write: a judge that knows its own write by what it carries (the
+		// claim's token, the complete's generation) would have settled it.
+		last = fmt.Errorf("%w (%d conflicts)", errCachedirContended, conflicts)
 	}
 	return cachedirUnknown, fmt.Errorf("the write of record %s is not settled after %d attempts: %w", name, cachedirWriteAttempts, last)
 }
 
-// errCachedirContended: a record write ran out of its conflict budget
-// with no write of its own that may have landed. Nothing changed, so a
-// claim that ends so is asked again (cachedirClaimAgain).
+// errCachedirContended: a record write ran out of its conflict budget,
+// its last read not holding it. A claim knows its own by its token, so a
+// claim that ends so is not in the record and is asked again
+// (cachedirClaimAgain).
 var errCachedirContended = errors.New("the record changed at every write, none of these landed")
 
 // cachedirClaimAgain: a claim that failed with err may succeed when the
-// pod is asked again. Only a claim that wrote nothing (every write
-// conflicted) is; a claim whose write may have landed is not, and goes
-// stale if it did.
+// pod is asked again: one that ran out of its conflict budget, its token
+// not in the record. A claim not settled otherwise is not, and goes
+// stale if it landed.
 func cachedirClaimAgain(err error) bool {
 	return errors.Is(err, errCachedirContended)
 }
@@ -941,10 +941,14 @@ func cachedirClaimAgain(err error) bool {
 func (c *criuAutoRestorer) claimCachedirRank(ctx context.Context, key string, ordinal int, now time.Time) (bool, error) {
 	n := strconv.Itoa(ordinal)
 	node, stamp := c.a.config.NodeName, now.UTC().Format(time.RFC3339)
-	out, err := c.a.writeCachedirRecord(ctx, key, func(d map[string]string, wrote bool) cachedirJudgement {
-		// Only a write of this claim may have put this claim there: an
-		// equal claim read before any write is another pod's of this node.
-		if wrote && d["rank."+n] == cachedirCapturing && d["node."+n] == node && d["startedAt."+n] == stamp {
+	// This claim's own token: a claim in the record carrying it is this
+	// claim's, whatever the API answered. A write can be committed and
+	// still come back as a conflict (client-go retries a PUT answered
+	// 5xx with Retry-After, and the retry meets the first one's commit),
+	// so whether this claim wrote is never judged by the answers.
+	nonce := strconv.FormatUint(rand.Uint64(), 16)
+	out, err := c.a.writeCachedirRecord(ctx, key, func(d map[string]string, _ bool) cachedirJudgement {
+		if d["rank."+n] == cachedirCapturing && d["claim."+n] == nonce {
 			return judgeLanded
 		}
 		switch d["rank."+n] {
@@ -960,7 +964,7 @@ func (c *criuAutoRestorer) claimCachedirRank(ctx context.Context, key string, or
 		}
 		return judgeWrite
 	}, func(d map[string]string) {
-		d["rank."+n], d["node."+n], d["startedAt."+n] = cachedirCapturing, node, stamp
+		d["rank."+n], d["node."+n], d["startedAt."+n], d["claim."+n] = cachedirCapturing, node, stamp, nonce
 		delete(d, "bytes."+n)
 		delete(d, "format."+n)
 		delete(d, "gen."+n)
@@ -1009,6 +1013,7 @@ func (c *criuAutoRestorer) endCachedirRank(ctx context.Context, key string, ordi
 		delete(d, "rank."+n)
 		delete(d, "node."+n)
 		delete(d, "startedAt."+n)
+		delete(d, "claim."+n)
 		delete(d, "gen."+n)
 	})
 }
@@ -2033,7 +2038,7 @@ func (a *Agent) releaseCachedirRank(ctx context.Context, id, gen string) (bool, 
 		}
 		return judgeOther
 	}, func(d map[string]string) {
-		for _, f := range []string{"rank.", "node.", "startedAt.", "bytes.", "format.", "gen."} {
+		for _, f := range []string{"rank.", "node.", "startedAt.", "claim.", "bytes.", "format.", "gen."} {
 			delete(d, f+n)
 		}
 	})

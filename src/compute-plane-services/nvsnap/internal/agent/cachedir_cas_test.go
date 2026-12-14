@@ -6,6 +6,7 @@ package agent
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strconv"
 	"sync"
 	"testing"
@@ -97,51 +98,126 @@ func TestCachedirConflictStormEndsWithEveryRankComplete(t *testing.T) {
 	}
 }
 
-// A pod whose claim ran out of its conflict budget, every write
-// conflicting, is asked again (again=true), and on the next event claims
-// and captures. A claim whose write may have landed (an error that is not
-// a conflict, then conflicts to the budget) is a real unknown: not asked
-// again, the claim going stale if it landed.
+// A pod whose claim ran out of its conflict budget, its token never in
+// the record, is asked again (again=true), and on the next event claims
+// and captures: whether a write of it failed first (an error that is not
+// a conflict, not committed) or not.
 func TestCachedirContendedClaimIsAskedAgain(t *testing.T) {
-	for _, ambiguous := range []bool{false, true} {
-		t.Run(map[bool]string{false: "conflicts only", true: "after a write that may have landed"}[ambiguous], func(t *testing.T) {
+	for _, failedFirst := range []bool{false, true} {
+		t.Run(map[bool]string{false: "conflicts only", true: "after a write that failed"}[failedFirst], func(t *testing.T) {
 			fastRecordWrites(t)
 			cw := cachedirConflictWait
 			t.Cleanup(func() { cachedirConflictWait = cw })
 			cachedirConflictWait = 0
 			a, cs, c, pod, key, id := captureAt(t)
 			storm, writes := true, 0
-			cs.PrependReactor("*", "configmaps", func(act k8stesting.Action) (bool, runtime.Object, error) {
-				if v := act.GetVerb(); !storm || (v != "create" && v != "update") {
+			cs.PrependReactor("*", "configmaps", recordWrites(key, func(*corev1.ConfigMap) (bool, runtime.Object, error) {
+				if !storm {
 					return false, nil, nil
 				}
-				o, ok := act.(interface{ GetObject() runtime.Object })
-				if !ok {
-					return false, nil, nil
-				}
-				if cm, ok := o.GetObject().(*corev1.ConfigMap); !ok || cm.Name != cachedirRecordName(key) {
-					return false, nil, nil
-				}
-				if writes++; ambiguous && writes == 1 {
+				if writes++; failedFirst && writes == 1 {
 					return true, nil, errLost
 				}
 				return true, nil, apierrors.NewConflict(configMapsGVR.GroupResource(), cachedirRecordName(key), errors.New("another rank wrote"))
-			})
+			}))
 			again, err := c.captureFallbackRank(context.Background(), pod)
-			if again == ambiguous || err == nil {
-				t.Fatalf("claim in a storm: again=%v err=%v, want again=%v and the error", again, err, !ambiguous)
-			}
-			if ambiguous {
-				return
+			if !again || !cachedirClaimAgain(err) {
+				t.Fatalf("claim in a storm: again=%v err=%v, want asked again", again, err)
 			}
 			storm = false
 			if again, err := c.captureFallbackRank(context.Background(), pod); again || err != nil {
 				t.Fatalf("asked again: again=%v err=%v", again, err)
 			}
-			rec := getRecord(t, a, cachedirRecordName(key))
-			if rec["rank.1"] != cachedirComplete || rec["gen.1"] == "" || markedGen(t, a, id) != rec["gen.1"] {
-				t.Errorf("after the pod is asked again the record is %v, marked %.12q", rec, markedGen(t, a, id))
-			}
+			assertCaptured(t, a, key, id)
 		})
+	}
+}
+
+// The review of 9c982e5be (P2-3). The claim's write is committed, and the
+// answer the agent gets is a conflict: the API server answered the
+// commit 500 ServerTimeout with Retry-After, client-go sent the same PUT
+// again, and that retry met the first one's commit. The claim is known by
+// its token in the record: it is this pod's, and the capture runs to the
+// end. Also a commit answered 500 to the agent itself, and a claim's
+// create answered AlreadyExists after its commit.
+func TestCachedirCommittedClaimAnsweredWithAnErrorIsOurs(t *testing.T) {
+	for name, answer := range map[string]func(key string) error{
+		"409 after the commit (client-go's retry)": func(key string) error {
+			return apierrors.NewConflict(configMapsGVR.GroupResource(), cachedirRecordName(key), errors.New("the object has been modified"))
+		},
+		"500 after the commit": func(string) error {
+			return apierrors.NewServerTimeout(configMapsGVR.GroupResource(), "update", 2)
+		},
+	} {
+		for _, create := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/create=%v", name, create), func(t *testing.T) {
+				fastRecordWrites(t)
+				a, cs, c, pod, key, id := captureAt(t)
+				if !create {
+					// A stale claim of another node: the claim takes it over.
+					stale := record(cachedirRecordName(key), map[string]string{"rank.1": cachedirCapturing, "node.1": "n1",
+						"startedAt.1": time.Now().Add(-2 * cachedirCaptureStale).UTC().Format(time.RFC3339)})
+					if err := cs.Tracker().Create(configMapsGVR, &stale, a.criuFailedNamespace()); err != nil {
+						t.Fatal(err)
+					}
+				}
+				casConfigMaps(cs)
+				first := true
+				cs.PrependReactor("*", "configmaps", recordWrites(key, func(cm *corev1.ConfigMap) (bool, runtime.Object, error) {
+					if !first || cm.Data["rank.1"] != cachedirCapturing {
+						return false, nil, nil
+					}
+					first = false
+					// Committed, as casConfigMaps would, then answered with an error.
+					var err error
+					if create {
+						err = cs.Tracker().Create(configMapsGVR, cm.DeepCopy(), a.criuFailedNamespace())
+					} else {
+						err = cs.Tracker().Update(configMapsGVR, cm.DeepCopy(), a.criuFailedNamespace())
+					}
+					if err != nil {
+						t.Fatalf("commit: %v", err)
+					}
+					e := answer(key)
+					if create && apierrors.IsConflict(e) {
+						e = apierrors.NewAlreadyExists(configMapsGVR.GroupResource(), cachedirRecordName(key))
+					}
+					return true, nil, e
+				}))
+				again, err := c.captureFallbackRank(context.Background(), pod)
+				if again || err != nil || first {
+					t.Fatalf("capture: again=%v err=%v (committed %v)", again, err, !first)
+				}
+				assertCaptured(t, a, key, id)
+			})
+		}
+	}
+}
+
+// recordWrites runs f on every create and update of key's rank record.
+func recordWrites(key string, f func(*corev1.ConfigMap) (bool, runtime.Object, error)) k8stesting.ReactionFunc {
+	return func(act k8stesting.Action) (bool, runtime.Object, error) {
+		if v := act.GetVerb(); v != "create" && v != "update" {
+			return false, nil, nil
+		}
+		o, ok := act.(interface{ GetObject() runtime.Object })
+		if !ok {
+			return false, nil, nil
+		}
+		cm, ok := o.GetObject().(*corev1.ConfigMap)
+		if !ok || cm.Name != cachedirRecordName(key) {
+			return false, nil, nil
+		}
+		return f(cm)
+	}
+}
+
+// assertCaptured: rank 1 of key is recorded complete by this node, with a
+// generation, and marked ready here.
+func assertCaptured(t *testing.T, a *Agent, key, id string) {
+	t.Helper()
+	rec := getRecord(t, a, cachedirRecordName(key))
+	if rec["rank.1"] != cachedirComplete || rec["node.1"] != a.config.NodeName || rec["gen.1"] == "" || markedGen(t, a, id) != rec["gen.1"] {
+		t.Errorf("the rank is not captured here: record %v, marked %.12q", rec, markedGen(t, a, id))
 	}
 }
