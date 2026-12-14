@@ -293,6 +293,7 @@ go_test(
         "l2_profile_prewarm_test.go",
         "l2_promote_async_test.go",
         "l2_writer_test.go",
+        "legacy_serve_test.go",
         "lifecycle_metrics_test.go",
         "local_fetch_test.go",
         "main_test.go",
