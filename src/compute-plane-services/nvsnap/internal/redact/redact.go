@@ -112,8 +112,10 @@ func String(s string) string {
 	s = bearerRE.ReplaceAllString(s, "${1} "+Mark)
 	s = userRE.ReplaceAllString(s, "${1}"+Mark+"@")
 	s = queryRE.ReplaceAllString(s, "${1}?"+Mark)
-	s = keyRE.ReplaceAllStringFunc(s, quoted(keyRE))
+	// An empty --flag= must not consume the name of the next flag
+	// before we have masked its value.
 	s = flagValues(s)
+	s = keyRE.ReplaceAllStringFunc(s, quoted(keyRE))
 	return tokenRE.ReplaceAllString(s, Mark)
 }
 
@@ -149,7 +151,7 @@ func flagValues(s string) string {
 	for i := 0; i < len(s); {
 		// A comma separates tokens too (["--token","v"]), but not inside
 		// a flag's value (--password a,b masks a,b).
-		if isSpace(s[i]) || (s[i] == ',' && (!pending || wrapped)) {
+		if isSpace(s[i]) || s[i] == ',' && (!pending || wrapped) || !pending && (s[i] == '=' || s[i] == ':') {
 			b.WriteByte(s[i])
 			i++
 			continue
@@ -157,6 +159,15 @@ func flagValues(s string) string {
 		if !pending {
 			if eq := secretFlagEqRE.FindString(s[i:]); eq != "" {
 				b.WriteString(eq)
+				if k := strings.LastIndexAny(eq, `"'`); k >= 0 {
+					// A quoted argument ends at its quote, even when it
+					// contains whitespace or another flag follows a comma.
+					q := quotedValueRE.FindString(s[i+k:])
+					b.WriteString(Mark)
+					b.WriteByte(eq[k])
+					i += k + len(q)
+					continue
+				}
 				i += len(eq)
 				if q := quotedValueRE.FindString(s[i:]); q != "" {
 					b.WriteString(q[:1] + Mark + q[:1])
@@ -168,33 +179,36 @@ func flagValues(s string) string {
 					j++
 				}
 				tok := s[i:j]
-				if eq[0] == '-' || strings.HasPrefix(tok, Mark) {
+				if eq[0] == '-' {
 					b.WriteString(Mark)
 				} else {
-					b.WriteString(Mark + tok[len(strings.TrimRight(tok, flagPunct)):])
+					b.WriteString(maskWrapped(tok))
 				}
 				i = j
 				continue
 			}
 		}
 		j := i
-		for j < len(s) && !isSpace(s[j]) && (pending || s[j] != ',') {
+		for j < len(s) && !isSpace(s[j]) && (pending || s[j] != ',' && s[j] != ':' && s[j] != '=') {
 			j++
 		}
 		tok := s[i:j]
 		switch {
 		case secretFlagRE.MatchString(tok):
 			b.WriteString(tok)
-			pending, wrapped = true, false
+			pending, wrapped = true, j < len(s) && s[j] == ','
 		case pending:
 			if q := quotedValueRE.FindString(s[i:]); q != "" {
+				if secretFlagRE.MatchString(strings.Trim(q, flagPunct)) {
+					b.WriteString(q)
+					i += len(q)
+					wrapped = true
+					continue
+				}
 				b.WriteString(q[:1] + Mark + q[:1])
 				j = i + len(q)
-			} else if strings.HasPrefix(tok, Mark) {
-				b.WriteString(tok) // already masked
 			} else if wrapped {
-				// the closing quote or bracket of the flag's wrapping, kept
-				b.WriteString(Mark + tok[len(strings.TrimRight(tok, flagPunct)):])
+				b.WriteString(maskWrapped(tok))
 			} else {
 				b.WriteString(Mark)
 			}
@@ -213,6 +227,12 @@ func flagValues(s string) string {
 // flagPunct is what may wrap a flag token in a quoted command line or a
 // JSON or YAML list: quotes, brackets, parentheses, and a list's comma.
 const flagPunct = `"'[](),`
+
+// Keep the closing quote or bracket, excluding the marker's own "]".
+func maskWrapped(tok string) string {
+	tok = strings.TrimPrefix(tok, Mark)
+	return Mark + tok[len(strings.TrimRight(tok, flagPunct)):]
+}
 
 // isSpace is whether c is whitespace as RE2's \s has it.
 func isSpace(c byte) bool {
