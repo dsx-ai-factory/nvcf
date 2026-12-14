@@ -96,9 +96,11 @@ var (
 	// secret: its indent, then the key.
 	blockRE = regexp.MustCompile(yamlSecretKey + `[|>][-+0-9]*[ \t]*(?:#[^\r\n]*)?\r?$`)
 	// Commas, spaces and semicolons are part of a plain YAML scalar.
-	// Keep quoted, block and flow values for their respective rules.
-	plainRE = regexp.MustCompile(yamlSecretKey + `[^\s"'\[{|>!&][^\r\n]*`)
-	tokenRE = regexp.MustCompile(`\b(?:hf_[A-Za-z0-9]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_\w{20,}|glpat-[\w-]{20,}|nvapi-[\w-]{20,}|sk-[\w-]{20,}|xox[abprs]-[\w-]{10,}|AKIA[0-9A-Z]{16}|eyJ[\w-]{8,}\.[\w-]{8,}\.[\w-]{8,})`)
+	// Keep quoted and block values for their respective rules.
+	plainRE = regexp.MustCompile(yamlSecretKey + `[^\s"'|>!&][^\r\n]*`)
+	// A plain value inside a flow mapping ends at the comma or brace.
+	flowPlainRE = regexp.MustCompile(`(?i)([{,][ \t]*["']?[\w.-]*` + secretWords + `["']?[ \t]*:[ \t]+` + yamlProps + `)[^\s"'|>!&\[{}][^,}\r\n]*`)
+	tokenRE     = regexp.MustCompile(`\b(?:hf_[A-Za-z0-9]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_\w{20,}|glpat-[\w-]{20,}|nvapi-[\w-]{20,}|sk-[\w-]{20,}|xox[abprs]-[\w-]{10,}|AKIA[0-9A-Z]{16}|eyJ[\w-]{8,}\.[\w-]{8,}\.[\w-]{8,})`)
 )
 
 // String is s with what looks like a credential replaced by Mark.
@@ -109,6 +111,7 @@ func String(s string) string {
 	s = pemRE.ReplaceAllString(s, Mark)
 	s = blockScalars(s)
 	s = plainRE.ReplaceAllString(s, "${1}${2}"+Mark)
+	s = flowPlainRE.ReplaceAllString(s, "${1}"+Mark)
 	s = qheaderRE.ReplaceAllStringFunc(s, quoted(qheaderRE))
 	s = headerRE.ReplaceAllString(s, "${1}${2}"+Mark)
 	s = bearerRE.ReplaceAllString(s, "${1} "+Mark)
@@ -150,80 +153,105 @@ func flagValues(s string) string {
 	var b strings.Builder
 	pending := false // the token before was a flag naming a secret
 	wrapped := false // that flag was in quotes or a list
+	depth := 0       // YAML and JSON sequences separate arguments with commas
 	for i := 0; i < len(s); {
-		// A comma separates tokens too (["--token","v"]), but not inside
-		// a flag's value (--password a,b masks a,b).
-		if isSpace(s[i]) || s[i] == ',' && (!pending || wrapped) || !pending && (s[i] == '=' || s[i] == ':') {
+		if strings.HasPrefix(s[i:], Mark) && !pending {
+			b.WriteString(Mark)
+			i += len(Mark)
+			continue
+		}
+		if s[i] == '[' && !pending {
+			depth++
 			b.WriteByte(s[i])
 			i++
 			continue
 		}
-		if !pending {
-			if eq := secretFlagEqRE.FindString(s[i:]); eq != "" {
-				b.WriteString(eq)
-				if k := strings.LastIndexAny(eq, `"'`); k >= 0 {
-					// A quoted argument ends at its quote, even when it
-					// contains whitespace or another flag follows a comma.
-					q := quotedValueRE.FindString(s[i+k:])
-					b.WriteString(Mark)
-					b.WriteByte(eq[k])
-					i += k + len(q)
-					continue
-				}
-				i += len(eq)
-				if q := quotedValueRE.FindString(s[i:]); q != "" {
-					b.WriteString(q[:1] + Mark + q[:1])
-					i += len(q)
-					continue
-				}
-				j := i
-				for j < len(s) && !isSpace(s[j]) {
-					j++
-				}
-				tok := s[i:j]
-				if eq[0] == '-' {
-					b.WriteString(Mark)
-				} else {
-					b.WriteString(maskWrapped(tok))
-				}
-				i = j
+		if s[i] == ']' && depth > 0 {
+			depth--
+			pending = false
+			b.WriteByte(s[i])
+			i++
+			continue
+		}
+		flow := depth > 0
+		if isSpace(s[i]) || s[i] == ',' && (!pending || wrapped || flow) || !pending && (s[i] == '=' || s[i] == ':') {
+			b.WriteByte(s[i])
+			i++
+			continue
+		}
+		// A second flag may have its own assignment, even when the
+		// previous flag has no value (--token --password="a b").
+		if eq := secretFlagEqRE.FindString(s[i:]); eq != "" {
+			pending = false
+			b.WriteString(eq)
+			if k := strings.LastIndexAny(eq, `"'`); k >= 0 {
+				q := quotedValueRE.FindString(s[i+k:])
+				b.WriteString(Mark)
+				b.WriteByte(eq[k])
+				i += k + len(q)
 				continue
 			}
+			i += len(eq)
+			value, n := maskedArgument(s[i:], flow, eq[0] != '-')
+			b.WriteString(value)
+			i += n
+			continue
 		}
 		j := i
-		for j < len(s) && !isSpace(s[j]) && (pending || s[j] != ',' && s[j] != ':' && s[j] != '=') {
+		for j < len(s) && !isSpace(s[j]) && (!flow || s[j] != ',' && s[j] != ']') &&
+			(pending || s[j] != ',' && s[j] != ':' && s[j] != '=' && s[j] != '[') {
 			j++
 		}
 		tok := s[i:j]
+		name := strings.Trim(tok, flagPunct)
+		if pending && (s[i] == '"' || s[i] == '\'') {
+			name = strings.Trim(quotedValueRE.FindString(s[i:]), flagPunct)
+		}
 		switch {
-		case secretFlagRE.MatchString(tok):
+		case secretFlagRE.MatchString(name):
 			b.WriteString(tok)
-			pending, wrapped = true, j < len(s) && s[j] == ','
+			pending, wrapped = true, tok[0] != '-' || j < len(s) && s[j] == ','
 		case pending:
-			if q := quotedValueRE.FindString(s[i:]); q != "" {
-				if secretFlagRE.MatchString(strings.Trim(q, flagPunct)) {
-					b.WriteString(q)
-					i += len(q)
-					wrapped = true
-					continue
-				}
-				b.WriteString(q[:1] + Mark + q[:1])
-				j = i + len(q)
-			} else if wrapped {
-				b.WriteString(maskWrapped(tok))
-			} else {
-				b.WriteString(Mark)
-			}
+			value, n := maskedArgument(s[i:], flow, wrapped)
+			b.WriteString(value)
+			j = i + n
 			pending = false
-		case secretFlagRE.MatchString(strings.Trim(tok, flagPunct)):
-			b.WriteString(tok) // a flag in quotes or a list: "--password v", ["--token", "v"]
-			pending, wrapped = true, true
 		default:
 			b.WriteString(tok)
 		}
 		i = j
 	}
 	return b.String()
+}
+
+// A plain YAML sequence value can contain spaces. A shell argument can
+// contain commas and adjacent quoted and unquoted fragments. Keep a
+// quote around the marker if the argument started with one.
+func maskedArgument(s string, flow, wrapped bool) (string, int) {
+	i := 0
+	for i < len(s) {
+		c := s[i]
+		if flow && (c == ',' || c == ']') || !flow && isSpace(c) {
+			break
+		}
+		switch {
+		case strings.HasPrefix(s[i:], Mark):
+			i += len(Mark)
+		case c == '\\' && i+1 < len(s):
+			i += 2
+		case (c == '"' || c == '\'') && (i == 0 || !wrapped || flow):
+			i += len(quotedValueRE.FindString(s[i:]))
+		default:
+			i++
+		}
+	}
+	if i > 0 && (s[0] == '"' || s[0] == '\'') {
+		return s[:1] + Mark + s[:1], i
+	}
+	if wrapped && !flow {
+		return maskWrapped(s[:i]), i
+	}
+	return Mark, i
 }
 
 // flagPunct is what may wrap a flag token in a quoted command line or a
