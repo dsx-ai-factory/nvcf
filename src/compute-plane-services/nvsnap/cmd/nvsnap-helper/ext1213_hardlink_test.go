@@ -115,3 +115,37 @@ func everyInode(t *testing.T, root string) inodes {
 	}
 	return made
 }
+
+// A generation's tree is made by the seed in this run: it is still given
+// its source's mode (--keep-owners) or opened to every user, as before
+// the seed changed only inodes it made.
+func TestGenSeedTreeIsTheSeedsOwn(t *testing.T) {
+	for _, exact := range []bool{false, true} {
+		t.Run(fmt.Sprintf("keep-owners=%v", exact), func(t *testing.T) {
+			c := newCapture(t, map[string]string{ti + "/a.py": "a"}, nil)
+			if err := os.Chmod(c.tree, 0o750); err != nil {
+				t.Fatal(err)
+			}
+			c.mark(t)
+			dst := filepath.Join(t.TempDir(), "cachedir")
+			o := c.opts(dst)
+			o.exact = exact
+			var reason string
+			quiet(t, func() { _, reason = seedGeneration(o) })
+			if reason != "" {
+				t.Fatalf("not seeded: %s", reason)
+			}
+			trees, _ := filepath.Glob(filepath.Join(dst, genRootName, genPrefix+"*", genTree))
+			if len(trees) != 1 {
+				t.Fatalf("trees %v", trees)
+			}
+			want := os.FileMode(0o777)
+			if exact {
+				want = 0o750
+			}
+			if fi, err := os.Stat(trees[0]); err != nil || fi.Mode().Perm() != want {
+				t.Errorf("the tree: %v (%v), want %v", fi.Mode().Perm(), err, want)
+			}
+		})
+	}
+}
