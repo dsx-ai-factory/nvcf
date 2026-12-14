@@ -495,14 +495,20 @@ func recordDataFSBlocked(ctx context.Context, node string, v agent.DataFSVerdict
 		log.WithError(err).Warn("data filesystem guard: no Kubernetes client; node event not recorded")
 		return nil
 	}
+	recordDataFSEvent(ctx, kc, node, v, log)
+	return kc
+}
+
+// recordDataFSEvent records verdict v's Warning event on node through kc,
+// and logs it by its reason.
+func recordDataFSEvent(ctx context.Context, kc kubernetes.Interface, node string, v agent.DataFSVerdict, log logrus.FieldLogger) {
 	ectx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	if err := agent.RecordDataFSBlockedEvent(ectx, kc, node, v); err != nil {
 		log.WithError(err).Warn("data filesystem guard: node event not recorded")
-		return kc
+		return
 	}
-	log.Info("data filesystem guard: recorded Warning event NvsnapDataOnImageFS on the node")
-	return kc
+	log.Info("data filesystem guard: recorded Warning event " + agent.DataFSEventReason(v) + " on the node")
 }
 
 // dataFSEnv is the data filesystem guard's settings from the environment,

@@ -26,6 +26,16 @@ func (v DataFSVerdict) Allowed() bool {
 	return v.Result == DataFSOnImageAllowed || v.Result == DataFSUnknownAllowed
 }
 
+// DataFSEventReason is the reason of the node event a blocked verdict v
+// records: NvsnapPrivateDirUnsafe for a private directory the agent cannot
+// use, NvsnapDataOnImageFS otherwise.
+func DataFSEventReason(v DataFSVerdict) string {
+	if v.Result == DataFSPrivateDirUnsafe {
+		return eventPrivateDirUnsafe.String()
+	}
+	return eventDataFSBlocked.String()
+}
+
 // RecordDataFSBlockedEvent records a Warning Event on the node when the
 // guard blocks the agent. A blocked agent runs nothing, so its refusal must
 // reach the cluster without it: the startup log, nvsnap_agent_data_fs_check
@@ -40,17 +50,13 @@ func RecordDataFSBlockedEvent(ctx context.Context, kc kubernetes.Interface, node
 	// options held: it is kept in the tool log on the node, and the event
 	// names it.
 	msg := dataFSFailure(v).Safe().Cut(eventMessageMax)
-	reason := eventDataFSBlocked
-	if v.Result == DataFSPrivateDirUnsafe {
-		reason = eventPrivateDirUnsafe
-	}
 	now := metav1.NewTime(time.Now())
 	ev := &corev1.Event{
 		ObjectMeta: metav1.ObjectMeta{GenerateName: node + ".nvsnap-data-fs.", Namespace: metav1.NamespaceDefault},
 		// Nodes are cluster-scoped; the kubelet records their events in
 		// "default" with the node's name as UID, and so does this.
 		InvolvedObject: corev1.ObjectReference{Kind: "Node", Name: node, UID: types.UID(node)},
-		Reason:         reason.String(),
+		Reason:         DataFSEventReason(v),
 		Message:        msg.String(),
 		Type:           corev1.EventTypeWarning,
 		Source:         corev1.EventSource{Component: "nvsnap-agent", Host: node},

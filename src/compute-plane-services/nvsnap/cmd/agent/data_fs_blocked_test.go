@@ -4,13 +4,17 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/sirupsen/logrus"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/kubernetes/fake"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/agent"
 )
@@ -126,5 +130,28 @@ func TestStartupVerdict_PrivateDirUnsafeBlocks(t *testing.T) {
 	// A tool log it can make private goes on to the data filesystem check.
 	if v := startupVerdict(agent.Config{CheckpointDir: filepath.Join(dir, "ckpt"), ToolLogDir: filepath.Join(dir, "tl")}, agent.DataFSCheck{}); v.Result == agent.DataFSPrivateDirUnsafe {
 		t.Errorf("a private tool log blocked the agent: %+v", v)
+	}
+}
+
+// The startup log names the event the verdict recorded, by its reason.
+func TestRecordDataFSEvent_LogsTheReasonRecorded(t *testing.T) {
+	for _, res := range []string{agent.DataFSOnImage, agent.DataFSPrivateDirUnsafe} {
+		v := agent.DataFSVerdict{Result: res}
+		kc := fake.NewSimpleClientset()
+		var out bytes.Buffer
+		l := logrus.New()
+		l.SetOutput(&out)
+		recordDataFSEvent(context.Background(), kc, "node-a", v, l)
+		evs, err := kc.CoreV1().Events("default").List(context.Background(), metav1.ListOptions{})
+		if err != nil || len(evs.Items) != 1 {
+			t.Fatalf("%s: events %v, %v", res, evs, err)
+		}
+		want := agent.DataFSEventReason(v)
+		if got := evs.Items[0].Reason; got != want {
+			t.Errorf("%s: event reason %s, want %s", res, got, want)
+		}
+		if !strings.Contains(out.String(), "recorded Warning event "+want+" on the node") {
+			t.Errorf("%s: the log does not name %s:\n%s", res, want, out.String())
+		}
 	}
 }
