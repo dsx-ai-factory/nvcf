@@ -23,6 +23,8 @@ Run: python3 -I tests/gpushare/host/test_fault_sweep.py
 (CUDA_INC names the directory with cuda.h; default /usr/local/cuda/include.)
 """
 
+import contextlib
+import io
 import os
 import re
 import shutil
@@ -30,6 +32,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -682,6 +685,15 @@ class FaultSweep(unittest.TestCase):
                     bad.append(rows[-1])
         sys.stderr.write("\n".join(["", "sweep (%s):" % env] + rows) + "\n")
         self.assertEqual(bad, [], "\n".join(bad))
+
+    def test_sweep_labels_unreached_sites_and_rejects_an_inactive_hook(self):
+        # Line zero never runs. Recovery alone cannot prove fault coverage.
+        report = io.StringIO()
+        with mock.patch(__name__ + ".sites", return_value=[("open", 0)]), contextlib.redirect_stderr(report):
+            with self.assertRaisesRegex(AssertionError, "no injected faults"):
+                self.sweep("none")
+        self.assertEqual(report.getvalue().count("-> not-exercised"), len(ERRNOS))
+        self.assertNotIn("-> pass", report.getvalue())
 
     def test_sweep_every_fd_call_with_pidfd_getfd(self):
         """Each hooked call site, each errno, 50 failing calls: every
