@@ -917,7 +917,7 @@ class RdmaFdReuse(unittest.TestCase):
         # the files received MSG_CMSG_CLOEXEC: the number and the copy hold
         # one open file, close-on-exec, of NCCL's device, and nothing in the
         # process can tell it from NCCL's own. Quiesce passes and "release"
-        # closes both received files. Its check after NCCL's verbs closed
+        # closes both received files. Its fence, after NCCL's verbs closed,
         # finds RDMA left (the mapping) and dooms the process instead of
         # letting it run on, or be dumped, with it. Before, "release"
         # passed and the process ran on.

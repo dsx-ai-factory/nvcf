@@ -58,6 +58,23 @@ CUresult cuDevicePrimaryCtxRelease(int d) { (void)d; return 0; }
 CUresult cuCtxPushCurrent(void *c) { (void)c; return 0; }
 CUresult cuCtxPopCurrent(void **c) { *c = (void *)1; return 0; }
 CUresult cuCtxSynchronize(void) { return 0; }
+/* Called by "release" only, once the memory is gone (log_left_to_driver):
+ * with OPEN_IN_RELEASE set, an RDMA file is opened then, once. */
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+CUresult cuDeviceGetDefaultMemPool(void **p, int d)
+{
+    static int done;
+    char f[512];
+    (void)d;
+    *p = 0;
+    if (getenv("OPEN_IN_RELEASE") && !done++) {
+        snprintf(f, sizeof(f), "%s/uverbs0", getenv("IBDIR"));
+        if (open(f, O_RDONLY) < 0) abort();
+    }
+    return 1;
+}
 """
 
 # A fake libnvsnap_ibv: at load it opens IBDIR/uverbs0 and maps it, and
@@ -151,10 +168,63 @@ static void open_map(const char *dev, int keep)
     if (!keep) close(fd);
 }
 
+/* What CRIU cannot dump, counted from procfs apart from the library's own
+ * scan: files under IBDIR, and mappings of them. */
+static void procfs_blockers(int *fds, int *maps)
+{
+    char p[600], l[512], d[512];
+    snprintf(d, sizeof(d), "%s/", getenv("IBDIR"));
+    *fds = *maps = 0;
+    DIR *dir = opendir("/proc/self/fd");
+    for (struct dirent *e; dir && (e = readdir(dir));) {
+        snprintf(p, sizeof(p), "/proc/self/fd/%s", e->d_name);
+        ssize_t k = readlink(p, l, sizeof(l) - 1);
+        if (k > 0 && (l[k] = 0, !strncmp(l, d, strlen(d)))) (*fds)++;
+    }
+    if (dir) closedir(dir);
+    FILE *f = fopen("/proc/self/maps", "r");
+    while (f && fgets(p, sizeof(p), f)) *maps += strstr(p, d) != NULL;
+    if (f) fclose(f);
+}
+
+/* FENCE: an RDMA file of the app's open (open), a mapping of NCCL's
+ * device left with its file closed (map), either made between quiesce and
+ * release (lateopen, latemap), or a regular file opened before and between
+ * them (plain). */
+static void fence_step(const char *s, int late)
+{
+    char p[512];
+    if (!strcmp(s, late ? "lateopen" : "open")) {
+        snprintf(p, sizeof(p), "%s/uverbs0", getenv("IBDIR"));
+        if (open(p, O_RDWR) < 0) exit(8);
+    }
+    if (!strcmp(s, late ? "latemap" : "map")) open_map("uverbs0", 0);
+    if (!strcmp(s, "plain") && open(getenv("PLAIN"), O_RDONLY) < 0) exit(9);
+}
+
 int main(int argc, char **argv)
 {
     const char *c = argc > 2 ? argv[1] : "";
     if (strcmp(c, "noshim") && !dlopen(argv[2], RTLD_NOW | RTLD_LOCAL)) { puts(dlerror()); return 3; }
+    if (!strcmp(c, "fence")) {
+        char rep[GPUSHARE_REPLY_MAX];
+        int fo, fm;
+        fence_step(getenv("FENCE"), 0);
+        do_quiesce(rep, sizeof(rep));
+        int q = !strcmp(rep, "ok quiesced");
+        if (!q) fprintf(stderr, "quiesce: %s\n", rep);
+        int rel = -1;
+        if (q) {
+            fence_step(getenv("FENCE"), 1);
+            do_release(rep, sizeof(rep), NULL);
+            rel = !strncmp(rep, "ok", 2);
+            fprintf(stderr, "release: %s\n", rep);
+        }
+        procfs_blockers(&fo, &fm);
+        printf("quiesce_ok=%d release_ok=%d release_rdma=%d doomed=%d procfs_open=%d procfs_mapped=%d\n", q, rel,
+               rel == 0 && !!strstr(rep, " RDMA device file(s) open, "), ibv_doomed_here, fo, fm);
+        return 0;
+    }
     if (!strcmp(c, "refused")) {
         /* Quiesce (unless UNFENCED), then a release whose NCCL verbs
          * refuse (REFUSE), or that finds the state lock busy (BUSY), then
@@ -346,6 +416,50 @@ class RdmaNCCL(unittest.TestCase):
                            capture_output=True, text=True, timeout=60, env=dict(self.env, **env))
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         return dict(kv.split("=", 1) for kv in p.stdout.split())
+
+    def fence(self, step):
+        return self.probe("fence", FENCE=step, PLAIN=os.path.join(self.tmp, "stub.c"))
+
+    # External review 2026-12-13 pm: release's last step is one procfs
+    # fence for every rank; checked here on an NCCL-only rank (the UCX and
+    # NCCL+UCX ranks: test_ucx_release.py, test_fence_*).
+    def test_fence_an_rdma_file_beside_nccls_refuses(self):
+        out = self.fence("open")
+        self.assertEqual((out["quiesce_ok"], out["procfs_open"]), ("0", "2"), out)  # its own and NCCL's
+
+    def test_fence_a_residual_mapping_of_nccls_device_refuses(self):
+        out = self.fence("map")
+        # NCCL's verbs are released: the process never runs again.
+        self.assertEqual((out["quiesce_ok"], out["release_ok"], out["release_rdma"], out["doomed"]),
+                         ("1", "0", "1", "1"), out)
+        self.assertEqual((out["procfs_open"], out["procfs_mapped"]), ("0", "1"), out)
+
+    def test_fence_a_residual_mapping_made_after_quiesce_refuses(self):
+        out = self.fence("latemap")
+        # NCCL's verbs are released: the process never runs again.
+        self.assertEqual((out["quiesce_ok"], out["release_ok"], out["release_rdma"], out["doomed"]),
+                         ("1", "0", "1", "1"), out)
+        self.assertEqual((out["procfs_open"], out["procfs_mapped"]), ("0", "1"), out)
+
+    def test_fence_a_late_open_refuses(self):
+        out = self.fence("lateopen")
+        # NCCL's verbs are released: the process never runs again.
+        self.assertEqual((out["quiesce_ok"], out["release_ok"], out["release_rdma"], out["doomed"]),
+                         ("1", "0", "1", "1"), out)
+        self.assertEqual((out["procfs_open"], out["procfs_mapped"]), ("1", "0"), out)
+
+    def test_fence_a_file_opened_while_the_memory_goes_refuses(self):
+        # The fence runs again as the release's last step.
+        out = self.probe("fence", FENCE="none", OPEN_IN_RELEASE="1")
+        # NCCL's verbs are released: the process never runs again.
+        self.assertEqual((out["quiesce_ok"], out["release_ok"], out["release_rdma"], out["doomed"]),
+                         ("1", "0", "1", "1"), out)
+        self.assertEqual((out["procfs_open"], out["procfs_mapped"]), ("1", "0"), out)
+
+    def test_fence_regular_files_do_not_refuse(self):
+        out = self.fence("plain")
+        self.assertEqual((out["quiesce_ok"], out["release_ok"], out["doomed"]), ("1", "1", "0"), out)
+        self.assertEqual((out["procfs_open"], out["procfs_mapped"]), ("0", "0"), out)
 
     def test_nccls_own_are_left_to_release(self):
         out = self.probe("owned")

@@ -14,9 +14,17 @@ A plugin linked against it is dlopen'ed RTLD_LOCAL by a worker with the
 library preloaded, as NIXL loads its UCX plugin, and the test talks to the
 worker's control socket. It checks that
 
-  * "quiesce" holds UCX work and passes the RDMA check, leaving UCX's own
-    RDMA file out of it; a "resume" then leaves UCX as it was;
+  * "quiesce" holds UCX work and passes (with UCX contexts held, the RDMA
+    count refuses nothing: UCX's files cannot be told from others'); a
+    "resume" then leaves UCX as it was;
   * "release" destroys every UCX object, closing the RDMA file;
+  * "release"'s last step, the fence, finds every RDMA file and mapping
+    left in procfs, for a UCX-only rank and an NCCL+UCX one: an RDMA file
+    another thread opened during UCX's init, a mapping left after its file
+    closed (before "quiesce" or after it), and a file opened between
+    "quiesce" and "release" each refuse the release, untouched, and a rank
+    without NCCL runs on after the rollback; regular files opened at those
+    times refuse nothing. Every "ok" release is checked against procfs;
   * "load" makes the context, worker, active-message handler and memory
     registration again, and UCX work runs at "remap" or "resume"; the
     event fd number the app polls stays valid and is the new worker's;
@@ -35,6 +43,8 @@ worker's control socket. It checks that
   * the rebuild's memory registration, which calls CUDA functions gpushare
     wraps (as UCX's memory detection does), completes: it does not wait on
     gpushare's state lock, which the rebuild holds;
+  * a quiesce refused after it held UCX work (NCCL's fence busy) lets UCX
+    work run again as found, or keeps it held for its remap;
   * a request the app has not freed refuses "quiesce" as busy, with nothing
     destroyed;
   * memory mapped with ALLOCATE, or a ucp_* import the library does not
@@ -121,9 +131,16 @@ UCP = r"""
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <pthread.h>
+#include <stdint.h>
 #include <sys/eventfd.h>
 #include <unistd.h>
 #include <ucp/api/ucp.h>
+
+/* INIT_FOREIGN=<path>: each ucp_init, while UCX opens its device, another
+ * thread of the app opens <path> (and keeps it): a file opened "during"
+ * UCX's init that is not UCX's. */
+static void *open_foreign(void *p) { return (void *)(intptr_t)open((const char *)p, O_RDONLY | O_CLOEXEC); }
 
 enum { LIVE = 0x11ce, DEAD = 0xdead };
 struct o { int magic, kind, fd; unsigned serial; ucp_am_recv_callback_t am; void *am_arg; struct o *next; };
@@ -233,6 +250,11 @@ ucs_status_t ucp_init_version(unsigned a, unsigned b, const ucp_params_t *p, con
     stub_inits++;
     struct o *o = mk(1);
     o->fd = open(getenv("STUB_IBDEV"), O_RDONLY | O_CLOEXEC);
+    pthread_t t;
+    void *ffd = (void *)(intptr_t)-1;
+    if (getenv("INIT_FOREIGN") &&
+        (pthread_create(&t, NULL, open_foreign, getenv("INIT_FOREIGN")) || pthread_join(t, &ffd) || (intptr_t)ffd < 0))
+        abort();
     *x = (ucp_context_h)o;
     return o->fd < 0 ? UCS_ERR_IO_ERROR : UCS_OK;
 }
@@ -425,6 +447,7 @@ PLUGIN = r"""
 #include <linux/kcmp.h>
 #include <linux/seccomp.h>
 #include <sys/epoll.h>
+#include <sys/mman.h>
 #include <sys/prctl.h>
 #include <dirent.h>
 #include <sys/resource.h>
@@ -866,6 +889,12 @@ int plugin(char c, char *out, size_t n)
         s = k == 1 ? (read(dupfd, &v, sizeof(v)) == sizeof(v) ? 0 : 3) : 100 + k;
     }
     else if (c == '|') s = open(getenv("STUB_IBDEV"), O_RDONLY | O_CLOEXEC) < 0;  /* an RDMA file outside UCX */
+    else if (c == '*') {                                            /* a mapping of the device, its file closed */
+        int fd = open(getenv("STUB_IBDEV"), O_RDONLY | O_CLOEXEC);
+        s = fd < 0 || mmap(NULL, 4096, PROT_READ, MAP_SHARED, fd, 0) == MAP_FAILED;
+        if (fd >= 0) close(fd);
+    }
+    else if (c == '+') s = open(getenv("PLAIN"), O_RDONLY | O_CLOEXEC) < 0;  /* a regular file, no device */
     else if (c == 'J') cbx_recycle = 1;                           /* the cancel callback recycles the dup's number */
     else if (c == 'N') {                                            /* does the pipe at the dup's number carry data? */
         char x = 'p', y = 0;
@@ -1188,6 +1217,9 @@ class UcxRelease(unittest.TestCase):
         os.mkdir(ib)
         cls.dev = os.path.join(ib, "uverbs0")
         open(cls.dev, "w").close()
+        cls.plain = os.path.join(t, "plain.txt")  # a regular file: no device class CRIU refuses
+        with open(cls.plain, "w") as f:
+            f.write("x")
 
         def cc(*args):
             subprocess.run(["gcc", "-O2", "-Wall", "-Wextra", "-Werror", "-I", SRC, "-I", CUDA_INC, *args], check=True)
@@ -1211,9 +1243,15 @@ class UcxRelease(unittest.TestCase):
         cc("-shared", "-fPIC", "-o", os.path.join(t, "plugin-mid.so"), os.path.join(t, "plugin.c"), "-L" + t,
            "-Wl,--no-as-needed", "-l:libmid-x.so", "-l:libucp-x.so", "-Wl,-rpath," + t, "-lpthread")
         # NCCL's verbs library (gpushare's fake of it), whose "connect", the
-        # last step of a remap, fails with CONNECT_FAIL set.
+        # last step of a remap, fails with CONNECT_FAIL set, and whose fence
+        # (the last step of a quiesce) is busy while the file FENCE_FAIL
+        # names exists.
         with open(os.path.join(t, "shim.c"), "w") as f:
             f.write(SHIM.replace(
+                'int nvsnap_ibv_fence(char *r, size_t n) { snprintf(r, n, "ok"); return 0; }',
+                'int nvsnap_ibv_fence(char *r, size_t n)\n{\n'
+                '    if (getenv("FENCE_FAIL") && !access(getenv("FENCE_FAIL"), F_OK)) { snprintf(r, n, "err busy"); return -1; }\n'
+                '    snprintf(r, n, "ok");\n    return 0;\n}').replace(
                 'int nvsnap_ibv_connect(const char *p, char *r, size_t n) { (void)p; snprintf(r, n, "ok"); return 0; }',
                 'int nvsnap_ibv_connect(const char *p, char *r, size_t n)\n{\n    (void)p;\n'
                 '    if (getenv("CONNECT_FAIL")) { snprintf(r, n, "err connect refused"); return -1; }\n'
@@ -1281,6 +1319,27 @@ class UcxRelease(unittest.TestCase):
             except OSError:
                 pass
         return n
+
+    def blockers(self):
+        """What CRIU cannot dump, from the worker's procfs: its open files
+        under the RDMA device directory, and its mappings of them."""
+        d = os.path.dirname(self.dev) + "/"
+        n = 0
+        for fd in os.listdir("/proc/%d/fd" % self.w.pid):
+            try:
+                n += os.readlink("/proc/%d/fd/%s" % (self.w.pid, fd)).startswith(d)
+            except OSError:
+                pass
+        with open("/proc/%d/maps" % self.w.pid) as f:
+            m = sum(" " + d in line for line in f)
+        return n, m
+
+    def release_checked(self):
+        """ "release", and procfs after it: an "ok" leaves nothing CRIU cannot dump."""
+        rep = self.ctl("release")
+        if rep.startswith("ok"):
+            self.assertEqual(self.blockers(), (0, 0), "release answered ok with a CRIU blocker in procfs: " + rep)
+        return rep
 
     def cycle(self, rebind=True):
         """A suspend in place, as the tool drives it: UCX goes at "release",
@@ -1633,21 +1692,33 @@ class UcxRelease(unittest.TestCase):
         self._held_put = (th, box)
         return True
 
+    def start_fence_fail(self):
+        """A UCX rank whose NCCL verbs library (the fake) is busy at the
+        quiesce's last step once refuse_quiesce() is called: a quiesce that
+        refuses after it held UCX work. (An RDMA file outside UCX refused
+        here before; with UCX contexts held it cannot be told from UCX's,
+        and only the release's fence refuses it.)"""
+        flag = os.path.join(self.tmp, "fence-fail-%d" % threading.get_ident())
+        self.addCleanup(lambda: os.path.exists(flag) and os.unlink(flag))
+        self.start(extra=os.path.join("shim", "libnvsnap_ibv.so"), IBDIR=os.path.dirname(self.dev), FENCE_FAIL=flag)
+        self.refuse_quiesce = lambda: open(flag, "w").close()
+
     def test_a_quiesce_refused_under_hold_lets_ucx_run_again(self):
         # Review of #4188 (6f913fbe2): a quiesce under "hold" refused after
-        # it held UCX work (an RDMA file outside UCX) held the launches
-        # again, as found, but left UCX work held too: NIXL's transfers
-        # waited until the hold ended. UCX ran before; it runs after.
+        # it held UCX work (then: an RDMA file outside UCX; now: NCCL's
+        # fence busy) held the launches again, as found, but left UCX work
+        # held too: NIXL's transfers waited until the hold ended. UCX ran
+        # before; it runs after.
         if FUTEX is None:
             self.skipTest("no futex syscall number for " + os.uname().machine)
-        self.start()
+        self.start_fence_fail()
         self.assertEqual(self.do("i"), "0 live=1,1,1,1,1,0 uaf=0")
         self.assertEqual(self.do("O"), "0 live=1,1,2,1,2,0 uaf=0")
         self.assertEqual(self.ctl("hold"), "ok held")
         self.assertEqual(self.do("Q"), "0 live=1,1,2,1,2,0 uaf=0")  # UCX runs under hold
-        self.assertEqual(self.do("|"), "0 live=1,1,2,1,2,0 uaf=0")
+        self.refuse_quiesce()
         rep = self.ctl("quiesce")
-        self.assertRegex(rep, r"^err 1 RDMA device file\(s\) open", rep)
+        self.assertEqual(rep, "err busy (NCCL verbs: busy)", rep)
         self.assertEqual(self.ctl("poll").split()[:2], ["ok", "idle"])  # launches still held
         self.assertEqual(self.put_waits(), "0 live=1,1,2,1,2,0 uaf=0", "UCX work stays held after the refusal")
 
@@ -1671,15 +1742,15 @@ class UcxRelease(unittest.TestCase):
     def test_a_quiesce_refused_in_a_later_hold_round_lets_ucx_run(self):
         if FUTEX is None:
             self.skipTest("no futex syscall number for " + os.uname().machine)
-        self.start()
+        self.start_fence_fail()
         self.assertEqual(self.do("i"), "0 live=1,1,1,1,1,0 uaf=0")
         self.assertEqual(self.do("O"), "0 live=1,1,2,1,2,0 uaf=0")
         self.assertEqual(self.ctl("hold"), "ok held")
         self.assertEqual(self.ctl("quiesce"), "ok quiesced")
         self.assertEqual(self.ctl("hold"), "ok held")
-        self.assertEqual(self.do("|"), "0 live=1,1,2,1,2,0 uaf=0")  # an RDMA file outside UCX
+        self.refuse_quiesce()
         rep = self.ctl("quiesce")
-        self.assertRegex(rep, r"^err 1 RDMA device file\(s\) open", rep)
+        self.assertEqual(rep, "err busy (NCCL verbs: busy)", rep)
         self.assertEqual(self.put_waits(), "0 live=1,1,2,1,2,0 uaf=0",
                          "UCX work stays held after a refused quiesce in a later hold round")
 
@@ -1688,12 +1759,12 @@ class UcxRelease(unittest.TestCase):
         # maps ("load", no "remap" yet) must not let UCX run before them.
         if FUTEX is None:
             self.skipTest("no futex syscall number for " + os.uname().machine)
-        self.start()
+        self.start_fence_fail()
         self.assertEqual(self.do("i"), "0 live=1,1,1,1,1,0 uaf=0")
         self.assertEqual(self.ctl("quiesce"), "ok quiesced")
         self.assertTrue(self.ctl("release").startswith("ok"))
         self.assertTrue(self.ctl("load").startswith("ok"))
-        self.assertEqual(self.do("|"), "0 live=1,1,0,1,0,0 uaf=0")
+        self.refuse_quiesce()
         rep = self.ctl("quiesce")
         self.assertTrue(rep.startswith("err"), rep)
         self.assertIs(self.put_waits(), True, "UCX ran before its remap")
@@ -2476,6 +2547,112 @@ class UcxRelease(unittest.TestCase):
                               "this library did not see read, so it cannot read it again", rep)
         self.assertEqual(self.rdma_open(), 1)
         self.assertEqual(self.do("p"), "0 live=1,1,1,1,1,0 uaf=0")
+
+    # External review 2026-12-13 pm: "release" answered ok while procfs
+    # showed what CRIU cannot dump. Its last step is one procfs fence for
+    # every rank (NCCL, UCX-only, both): every file under the RDMA device
+    # directory and every mapping of one, nothing left out. Which files are
+    # UCX's is never told by when they were opened. (NCCL-only ranks:
+    # test_rdma_nccl.py, test_fence_*.)
+
+    def start_rank(self, kind, **env):
+        """kind: "ucx" (NIXL's UCX only) or "nccl+ucx" (NCCL's verbs too)."""
+        extra = os.path.join("shim", "libnvsnap_ibv.so") if "nccl" in kind else None
+        self.start(extra=extra, IBDIR=os.path.dirname(self.dev), PLAIN=self.plain, **env)
+        self.assertEqual(self.do("i"), "0 live=1,1,1,1,1,0 uaf=0")
+
+    def refused_and_left(self, kind, left, late=None):
+        """A capture of a rank holding the app's own RDMA (late: made by
+        this plugin command between "quiesce" and "release"). "quiesce" may
+        refuse it (only before anything stops), else "release" must; either
+        way the app's RDMA (left: files, mappings) is still there, and a
+        rank without NCCL runs on after the tool's rollback."""
+        q = self.ctl("quiesce")
+        if late:
+            self.assertEqual(q, "ok quiesced")
+            self.assertTrue(self.do(late).startswith("0 "), late)
+        if q.startswith("ok"):
+            rep = self.release_checked()
+            self.assertRegex(rep, r"^err %d RDMA device file\(s\) open, %d mapped" % left, rep)
+            self.assertEqual(self.blockers(), left, "the app's RDMA was touched")
+            if "nccl" in kind:  # NCCL's verbs are released: never runs again
+                self.assertIn("cannot run again", rep)
+                self.assertIn("cannot run again", self.ctl("resume"))
+                return
+            self.assertTrue(self.ctl("load").startswith("ok"))
+            self.assertTrue(self.ctl("remap").startswith("ok"))
+        else:
+            self.assertRegex(q, r"^err \d+ RDMA device file\(s\) open", q)
+        self.assertTrue(self.ctl("resume").startswith("ok"))
+        n, m = self.blockers()  # the app's RDMA (beside UCX's and NCCL's, open again)
+        self.assertTrue(n >= left[0] and m >= left[1], (n, m, left))
+        self.assertRegex(self.do("s"), r"^0 live=1,1,\d,1,\d,0 uaf=0$")
+
+    def probe_init_open(self, kind):
+        # An app thread opens an RDMA file while UCX's init opens its own.
+        self.start_rank(kind, INIT_FOREIGN=self.dev)
+        self.refused_and_left(kind, (1, 0))
+
+    def probe_residual_map(self, kind, late):
+        # A mapping of the device whose file was closed: before "quiesce",
+        # or between it and "release".
+        self.start_rank(kind)
+        if not late:
+            self.assertTrue(self.do("*").startswith("0 "))
+        self.refused_and_left(kind, (0, 1), late="*" if late else None)
+
+    def probe_late_open(self, kind):
+        self.start_rank(kind)
+        self.refused_and_left(kind, (1, 0), late="|")
+
+    def probe_plain_files(self, kind):
+        # Regular files, opened during UCX's init, before "quiesce" and
+        # between it and "release": nothing CRIU refuses; the capture goes
+        # through, and procfs shows no RDMA after it.
+        self.start_rank(kind, INIT_FOREIGN=self.plain)
+        self.assertTrue(self.do("+").startswith("0 "))
+        self.assertEqual(self.ctl("quiesce"), "ok quiesced")
+        self.assertTrue(self.do("+").startswith("0 "))
+        rep = self.release_checked()
+        self.assertTrue(rep.startswith("ok"), rep)
+        self.assertTrue(self.ctl("load").startswith("ok"))
+        self.assertTrue(self.ctl("remap").startswith("ok"))
+        self.assertTrue(self.ctl("resume").startswith("ok"))
+
+    def test_fence_ucx_only_a_file_opened_during_ucx_init_refuses(self):
+        self.probe_init_open("ucx")
+
+    def test_fence_ucx_only_a_residual_mapping_refuses(self):
+        self.probe_residual_map("ucx", late=False)
+
+    def test_fence_ucx_only_a_residual_mapping_made_after_quiesce_refuses(self):
+        self.probe_residual_map("ucx", late=True)
+
+    def test_fence_ucx_only_a_late_open_refuses(self):
+        self.probe_late_open("ucx")
+
+    def test_fence_ucx_only_regular_files_do_not_refuse(self):
+        self.probe_plain_files("ucx")
+
+
+
+
+
+
+    def test_fence_nccl_ucx_a_file_opened_during_ucx_init_refuses(self):
+        self.probe_init_open("nccl+ucx")
+
+    def test_fence_nccl_ucx_a_residual_mapping_refuses(self):
+        self.probe_residual_map("nccl+ucx", late=False)
+
+    def test_fence_nccl_ucx_a_residual_mapping_made_after_quiesce_refuses(self):
+        self.probe_residual_map("nccl+ucx", late=True)
+
+    def test_fence_nccl_ucx_a_late_open_refuses(self):
+        self.probe_late_open("nccl+ucx")
+
+    def test_fence_nccl_ucx_regular_files_do_not_refuse(self):
+        self.probe_plain_files("nccl+ucx")
 
 
 if __name__ == "__main__":

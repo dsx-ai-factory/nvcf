@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Which RDMA files are NCCL's or UCX's is advisory only (design 4188-4189,
-R3): it may make "quiesce" or a pause refuse early. It never decides that a
-"release" succeeded, and it never picks what to close.
+"""Which RDMA files are NCCL's is advisory only (design 4188-4189, R3): it
+may make "quiesce" or a pause refuse early. It never decides that a
+"release" succeeded, and it never picks what to close. UCX's files are not
+attributed at all (external review 2026-12-13 pm: a list made from which
+files appeared during UCX's calls took another thread's file for UCX's).
 
 A source guard, no build. The gpushare sources are tokenized (comments,
 strings and preprocessor lines told apart), split into top-level functions,
@@ -14,7 +16,8 @@ function the library binds to it. "Attribution" is:
     ucx_rdma_fds;
   * rdma_files or rdma_scan with its last argument (leave NCCL's and UCX's
     files out) anything but a literal 0;
-  * a read of ux_own or ux_n_own (UCX's file list).
+  * a read of ux_own or ux_n_own (UCX's file list, removed: kept here so
+    that one coming back is caught).
 
 The test checks that
 
@@ -28,7 +31,10 @@ The test checks that
     its then-branch;
   * the parse sees what it must (do_release reaches nvsnap_ucx_release and
     nvsnap_ibv_suspend; each consumer uses attribution), so a refactor that
-    hides a use from the scan fails it instead of passing it.
+    hides a use from the scan fails it instead of passing it;
+  * no list of UCX's files is defined (nvsnap_ucx_fds, ucx_rdma_fds,
+    ux_own, ux_rdma_list: when a file was opened says nothing about whose
+    it is).
 
 Run: python3 -I tests/gpushare/host/test_attribution_advisory.py
 """
@@ -42,15 +48,14 @@ SRC = os.path.normpath(os.path.join(HERE, "../../../docker/agent/gpushare"))
 FILES = ("gpushare.c", "nvsnap_ucx.c", "nvsnap_rdma_users.c", "nvsnap_ibv.c")
 
 # Functions that make the lists.
-PROVIDERS = {
-    "nccl_rdma_fds", "ucx_rdma_fds", "rdma_files", "rdma_scan", "nvsnap_ucx_fds", "ux_own_after",
-    "ux_own_prune", "nvsnap_ibv_fds",
-}
+PROVIDERS = {"nccl_rdma_fds", "rdma_files", "rdma_scan", "nvsnap_ibv_fds"}
+# UCX's file list by timing, removed (see the docstring).
+TIMING = {"nvsnap_ucx_fds", "ucx_rdma_fds", "ux_own_after", "ux_own_prune", "ux_rdma_list"}
 # Functions that may use them, and why: each only refuses (or, for a pause,
 # reports the counts it refuses on).
 CONSUMERS = {
-    "do_quiesce": "refuses quiesce on RDMA left outside NCCL's and UCX's lists",
-    "do_py": "refuses an mx/nixl pause on RDMA left outside the lists; reports the counts",
+    "do_quiesce": "refuses quiesce on RDMA left outside NCCL's list (none while UCX contexts are held)",
+    "do_py": "refuses an mx/nixl pause on RDMA left outside NCCL's list; reports the counts",
     "ibv_tainted": "refuses when NCCL's list cannot be taken (fd_identity_refusal)",
     "nccl_refuse": "refuses when a net plugin holds RDMA outside the lists",
 }
@@ -231,6 +236,13 @@ class AttributionAdvisory(unittest.TestCase):
             self.assertIn(f, self.src.fns, "%s is gone: update the lists here with why" % f)
         for f in CONSUMERS:
             self.assertTrue(self.src.uses(f), "%s no longer uses attribution: drop it from CONSUMERS" % f)
+
+    def test_no_list_of_ucx_files_by_timing(self):
+        back = sorted(TIMING & set(self.src.fns))
+        self.assertEqual(back, [], "a list of UCX's files made from when they were opened is back")
+        for f, body in self.src.fns.items():
+            for i in range(len(body)):
+                self.assertNotIn(body[i][1], ("ux_own", "ux_n_own"), "%s:%d" % (f, body[i][2]))
 
     def test_attribution_is_used_only_where_it_may_refuse(self):
         bad = {f: self.src.uses(f) for f in self.src.fns

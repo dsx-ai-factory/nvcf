@@ -765,14 +765,39 @@ bundles its own), and each user must reach its own. DEVX (mlx5dv) channel
 files are counted in that message, but alone they refuse nothing (UCX's IB
 transport keeps one).
 
-Which RDMA files are NCCL's or UCX's (the lists `quiesce`, the `mx` and
-`nixl` pauses and the net-plugin check leave out) is advisory only. A
-wrong list can only make one of those steps refuse, or let it pass to a
-later check. It never decides that `release` succeeded, and it never picks
-a file to close. `release` counts RDMA with nothing left out (after NCCL's
-verbs close). A host test (`test_attribution_advisory.py`) reads the
-sources and fails when anything `release` can reach uses the lists, or
-when a value from them is closed.
+Which RDMA files are NCCL's (the list `quiesce`, the `mx` and `nixl`
+pauses and the net-plugin check leave out) is advisory only, and comes
+from identity: libnvsnap_ibv lists the numbers of the files its contexts
+hold, checked with kcmp, never which files appeared while it ran. A wrong
+list can only make one of those steps refuse, or let it pass to a later
+check. It never decides that `release` succeeded, and it never picks a
+file to close. UCX's files have no such list: a file that appears while
+UCX opens devices may be another thread's. So while UCX contexts are held,
+`quiesce` and the pauses refuse nothing on the RDMA count (they log it).
+A host test (`test_attribution_advisory.py`) reads the sources and fails
+when anything `release` can reach uses the list, when a value from it is
+closed, or when a list of UCX's files comes back.
+
+`release` ends with a fence, on every rank, whatever transports it uses
+(NCCL, UCX, both or neither). The fence is a procfs scan with nothing left
+out: every open file under `/dev/infiniband` (uverbs, rdma_cm), every
+verbs event file, and every mapping of such a device. It runs once UCX and
+NCCL have released theirs, before any GPU memory goes, and again as the
+last step before the reply. Anything it finds was not gpushare's to
+release (an app file opened at any time, by any thread, a mapping left
+after its file closed, or a file taken for NCCL's that was not), and the
+release fails: `err 1 RDMA device file(s) open, 0 mapped after the release:
+...`. Without NCCL the tool rolls back (`load` makes UCX again). With NCCL,
+its verbs are already released, so the process never runs again (see
+below). The fence counts only those device classes: a regular file, a
+socket, a pipe or `/dev/null` never refuses. GPU device files are not
+counted: the driver's checkpoint takes them, and the shim's own import
+events and export fds are closed before the fence. DEVX channel files do
+not refuse the fence yet: whether they should is decided with R2. On this
+lineage the fence runs with
+the process still running: a file opened between the reply and the dump
+fails the dump, which rolls back. The no-exclusion scan at the frozen step
+(design 4188-4189 R2) comes with #4189.
 
 NCCL GIN, RMA and net plugins (`docker/agent/gpushare/nvsnap_rdma_users.c`)
 are refused at the start of `quiesce`, before any gate closes, so the
@@ -923,12 +948,11 @@ and passes the call on to the caller's UCX copy. No engine code is involved.
   after the drain, as such a callback may make what cannot be released
   (memory UCX allocates), and `release` checks once more before it
   destroys anything. A worker is progressed only once no other thread is
-  inside UCX, so none can be destroying it. Nothing is destroyed: the RDMA
-  check leaves UCX's own device files out (those opened while UCX made a
-  context or worker, and not closed since by `ucp_cleanup` or
-  `ucp_worker_destroy`), as it does NCCL's, and a quiesce that goes no
-  further (refused later, given up, `resume`, or the launch lease running
-  out) lets UCX work run on as it was.
+  inside UCX, so none can be destroying it. Nothing is destroyed. With UCX
+  contexts held, the RDMA count refuses nothing, because UCX's device
+  files cannot be told from another user's; `release`'s fence decides.
+  A quiesce that goes no further (refused later, given up, `resume`, or the
+  launch lease running out) lets UCX work run on as it was.
 - **`release`**: every rkey, endpoint, memory registration and worker,
   then the context, is destroyed, before any GPU memory goes. Endpoints are
   force-closed as the drain progresses: without the record lock, with the

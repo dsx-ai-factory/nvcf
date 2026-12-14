@@ -1697,38 +1697,16 @@ static int rdma_scan(int *open, int *mapped, int *devx, const int *own, int n_ow
     return bad ? (errno = EIO, -1) : 0;
 }
 
-/* UCX's files (nvsnap_ucx_fds) in *fds (malloc'd; the caller frees it),
- * however many; their count. -1 (errno set) when no list could be made. */
-static int ucx_rdma_fds(int **fds)
-{
-    *fds = NULL;
-    for (int cap = 64, tries = 0; tries < 8; tries++) {
-        int *a = malloc(cap * sizeof(int));
-        if (!a) return errno = ENOMEM, -1;
-        int n = nvsnap_ucx_fds(a, cap);
-        if (n <= cap) { *fds = a; return n; }
-        free(a);
-        cap = n + 64;  /* UCX may open more meanwhile */
-    }
-    return errno = EAGAIN, -1;
-}
-
-/* -1 (errno set) when the scan could not finish: see rdma_scan. */
+/* Advisory (design 4188-4189 R3): NCCL's own files are left out by
+ * identity (libnvsnap_ibv lists the numbers of the files its contexts hold,
+ * checked with kcmp), never by when they were opened. UCX's cannot be told
+ * that way and are counted: see rdma_ucx_unknown. -1 (errno set) when the
+ * scan could not finish: see rdma_scan. */
 static int rdma_files(int *open, int *mapped, int *devx, int nccl)
 {
-    int *own = NULL, *again = NULL, *ucx = NULL, nu = 0;
+    int *own = NULL, *again = NULL;
     int n = nccl ? nccl_rdma_fds(&own) : 0;
-    if (nccl) {  /* UCX's, after NCCL's: "release" closes them */
-        if ((nu = ucx_rdma_fds(&ucx)) < 0) { free(own); return -1; }
-        if (nu) {
-            int *all = realloc(own, (n + nu) * sizeof(int));
-            if (!all) { free(own); free(ucx); errno = ENOMEM; return -1; }
-            memcpy(all + n, ucx, nu * sizeof(int));
-            own = all;
-        }
-        free(ucx);
-    }
-    int r = rdma_scan(open, mapped, devx, own, n + nu);
+    int r = rdma_scan(open, mapped, devx, own, n);
     /* NCCL opened or closed a device meanwhile: a number in the list may
      * have gone to another user. Count them all. */
     if (!r && n && (nccl_rdma_fds(&again) != n || memcmp(own, again, n * sizeof(int))))
@@ -1740,9 +1718,40 @@ static int rdma_files(int *open, int *mapped, int *devx, int nccl)
 
 /* Every RDMA device file open and every mapping of a device, with nothing
  * left out: the only scan whose result may let a step go on (design
- * 4188-4189 R3). NCCL's and UCX's lists (rdma_files with nccl set) are
- * advisory: they may only refuse early. -1 (errno set) as rdma_scan. */
+ * 4188-4189 R3). NCCL's list (rdma_files with nccl set) is advisory: it may
+ * only refuse early. -1 (errno set) as rdma_scan. */
 static int rdma_all(int *open, int *mapped, int *devx) { return rdma_scan(open, mapped, devx, NULL, 0); }
+
+/* UCX contexts are held: their RDMA files cannot be told from another
+ * user's before "release" destroys them (nvsnap_ucx.c keeps no list), so
+ * an RDMA count taken now proves nothing either way and refuses nothing:
+ * the release's fence decides. */
+static int rdma_ucx_unknown(void) { return nvsnap_ucx_in_use() > 0; }
+
+/* The fence: release's check of what CRIU cannot dump, for every rank,
+ * whatever it uses (NCCL, UCX, both or neither), once the transports have
+ * released theirs (external review 2026-12-13 pm). Every open file whose
+ * device is an RDMA one (under GPUSHARE_RDMA_DIR, uverbs and rdma_cm; a
+ * verbs event file) and every mapping of one, nothing left out (rdma_all):
+ * any left was not gpushare's to release, and the release fails. Only
+ * those device classes count: any other file (a regular file, a socket, a
+ * pipe, /dev/null) is no reason to refuse. GPU device files are not
+ * counted: the driver's checkpoint takes them (log_left_to_driver), and
+ * the shim's own (import events, exports) are closed above it. Reply set,
+ * 1. */
+static int rdma_fence(char *reply, size_t n)
+{
+    int lo = 0, lm = 0;
+    if (rdma_all(&lo, &lm, NULL) < 0)
+        snprintf(reply, n, "err cannot read this process's open files (%s): RDMA left after the release was not "
+                 "looked for", strerror(errno));
+    else if (lo || lm)
+        snprintf(reply, n, "err %d RDMA device file(s) open, %d mapped after the release: not gpushare's to "
+                 "release (the app's, or a file taken for NCCL's that was not); CRIU cannot dump them", lo, lm);
+    else
+        return 0;
+    return 1;
+}
 
 /* nvsnap_rdma_users.c: the objects that link libibverbs; NCCL GIN or RMA
  * in use, or a net plugin holding RDMA (outside the state lock: they
@@ -1855,18 +1864,22 @@ static void do_quiesce(char *reply, size_t n)
                       ibv_tainted()))
         fd_identity_refusal(reply, n);
     /* UCX (NIXL's KV transfers): refuse here what could not be released,
-     * hold new UCX work and drain it. Its RDMA files stay until "release"
-     * (the check below leaves them out), so a quiesce that goes no further
-     * leaves UCX as it was. */
+     * hold new UCX work and drain it. Its RDMA files stay until "release",
+     * so a quiesce that goes no further leaves UCX as it was. */
     char uq[320] = "";
     if (!reply[0] && nvsnap_ucx_quiesce(uq, sizeof(uq), 2000) < 0) snprintf(reply, n, "%s", uq);
     /* RDMA left in the process but NCCL's (which "release" closes) fails
      * the dump after the workload has stopped: refuse here instead, while
-     * it can still run on. The pauses (mx, nixl) have dropped theirs. */
+     * it can still run on. The pauses (mx, nixl) have dropped theirs. With
+     * UCX contexts held, UCX's cannot be told from others' (rdma_ucx_unknown):
+     * nothing is refused on the count, and release's fence decides. */
     int ro, rm, rx;
     if (!reply[0] && rdma_files(&ro, &rm, &rx, 1) < 0)
         snprintf(reply, n, "err cannot read this process's open files (%s): RDMA a dump cannot save was not "
                  "looked for", strerror(errno));
+    else if (!reply[0] && (ro || rm) && rdma_ucx_unknown())
+        logf_("quiesce: %d RDMA device file(s) open, %d mapped, outside NCCL's verbs library, with UCX contexts "
+              "held: UCX's cannot be told from others' before it is released; release's fence decides", ro, rm);
     else if (!reply[0] && (ro || rm)) {
         char dx[48] = "";
         if (rx) snprintf(dx, sizeof(dx), ", %d DEVX event file(s)", rx);
@@ -1928,6 +1941,18 @@ static int void_export_copies(void)
 /* The last "release" refused before it changed anything, as "err not
  * quiesced" does: its lease stands. */
 static int release_untouched;
+
+/* rdma_fence refused a release (reply set): logged; with NCCL's verbs
+ * released, this process never runs again (see ibv_doomed_here). */
+static void release_fenced_out(int nccl, char *reply, size_t n)
+{
+    if (nccl) {
+        ibv_doomed_here = 1;
+        size_t k = strlen(reply);
+        snprintf(reply + k, n - k, "; NCCL's verbs are released: this process cannot run again (replace it)");
+    }
+    logf_("release: %s", reply + 4);
+}
 
 /* args "<store> <ckpt-dir> [cache]": save the cuMemAlloc allocations to a
  * chunk store (see valloc_drop), with a copy in the node cache; NULL: to
@@ -2014,7 +2039,7 @@ static void do_release(char *reply, size_t n, const char *args)
         return;
     }
     /* Before any memory goes: NCCL's registrations of it come first. */
-    int nccl = ibv_devices() > 0, lo = 0, lm = 0;
+    int nccl = ibv_devices() > 0;
     /* UCX's registrations of memory come first too; UCX drained at
      * "quiesce": its release cannot be refused. */
     char uq[320] = "";
@@ -2036,16 +2061,16 @@ static void do_release(char *reply, size_t n, const char *args)
         pthread_mutex_unlock(&mu);
         return;
     }
-    /* rdma-core closed NCCL's numbers. RDMA left now was not NCCL's: a
-     * file the library took for NCCL's (another's open file at both its
-     * number and the library's copy, received close-on-exec) was closed in
-     * its place. NCCL's verbs are gone and cannot run again: fail closed,
-     * for good, before any memory goes (invariant 5; see ibv_doomed_here). */
-    if (nccl && (rdma_all(&lo, &lm, NULL) < 0 || lo || lm)) {
-        ibv_doomed_here = 1;
-        snprintf(reply, n, "err %d RDMA file(s) open, %d mapped after NCCL's verbs closed: a file taken for "
-                 "NCCL's was not; this process cannot run again (replace it)", lo, lm);
-        logf_("release: %s", reply + 4);
+    /* UCX and NCCL closed theirs. The fence, early, before any memory
+     * goes: RDMA left now is the app's (opened at any time, by any thread,
+     * a mapping left after its file closed), or a file the library took for
+     * NCCL's (another's open file at both its number and the library's
+     * copy, received close-on-exec) was closed in its place. Without NCCL
+     * the tool rolls back ("load" makes UCX again). With NCCL, its verbs
+     * are gone and cannot run again: fail closed, for good (invariant 5;
+     * see ibv_doomed_here). */
+    if (rdma_fence(reply, n)) {
+        release_fenced_out(nccl, reply, n);
         pthread_mutex_unlock(&mu);
         return;
     }
@@ -2187,7 +2212,11 @@ static void do_release(char *reply, size_t n, const char *args)
     }
     if (r == CUDA_SUCCESS) log_left_to_driver();
     pop_ctx(dev);
-    if (r == CUDA_SUCCESS)
+    /* The fence again, last: what was opened or mapped while the memory
+     * went. "ok" only with nothing left that CRIU cannot dump. */
+    if (r == CUDA_SUCCESS && rdma_fence(reply, n))
+        release_fenced_out(nccl, reply, n);
+    else if (r == CUDA_SUCCESS)
         snprintf(reply, n, "ok released %d mapping(s), %d multicast object(s), %d host buffer(s), "
                  "saved %d allocation(s) (%zu MiB) to %s in %.1fs: %zu MiB written, %zu MiB already stored, "
                  "%zu MiB zero", nm, nmc, n_hregs, n_vallocs, nb >> 20, args ? "store" : "memory", ts,
@@ -3103,8 +3132,15 @@ static void do_py(char *reply, size_t n, const char *src, size_t srclen, const c
     }
     int scanned = rdma_files(&fds, &maps, NULL, 1) == 0;
     /* RDMA left after a pause (UCX outside ModelExpress, say) fails the
-     * dump: fail the pause instead. NCCL's is left to "release". A scan
-     * that could not finish proves nothing: that fails it too. */
+     * dump: fail the pause instead. NCCL's is left to "release"; so is
+     * all of it while UCX contexts are held (rdma_ucx_unknown: release's
+     * fence decides). A scan that could not finish proves nothing: that
+     * fails it too. */
+    if (*op == 'p' && scanned && (fds || maps) && rdma_ucx_unknown()) {
+        snprintf(reply, n, "%s; %d RDMA device file(s) open, %d mapped, with UCX contexts held (release's fence decides)", out,
+                 fds, maps);
+        return;
+    }
     if (*op == 'p' && !scanned && !strncmp(out, "ok ", 3))
         snprintf(reply, n, "err cannot read this process's open files (%s): RDMA device files were not looked "
                  "for (%s)", strerror(errno), out + 3);
