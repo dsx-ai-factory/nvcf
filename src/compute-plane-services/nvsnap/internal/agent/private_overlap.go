@@ -142,19 +142,47 @@ func (c Config) privateIDs() map[fileID]bool {
 	return ids
 }
 
+// legacyPrivateNames are the directories earlier agents kept private
+// output in under a served tree (failed captures' logs, restored pods'
+// stacks, CRIU restore work, rails jobs). Startup moves or removes them
+// (moveLegacyToolOutput, the rails jobs cleanup), but one can remain (a
+// read-only mount, a failed remove): the serve points refuse them by
+// name, wherever they are.
+var legacyPrivateNames = map[string]bool{
+	legacyFailedLogsDir: true, legacyDiagnosticsDir: true, legacyRestoreWorkDir: true, legacyRailsJobsDir: true,
+}
+
+// hasLegacyPrivateName reports whether an element of p is a legacy
+// private directory's name (legacyPrivateNames).
+func hasLegacyPrivateName(p string) bool {
+	for _, el := range strings.Split(filepath.ToSlash(p), "/") {
+		if legacyPrivateNames[el] {
+			return true
+		}
+	}
+	return false
+}
+
 // inPrivateDir reports whether p, or a directory holding it as the kernel
 // resolves it, is a private directory (by device and inode, so a symlink
-// or bind mount that aliases one is caught): the serve point's check that
-// nothing it hands a peer is the agent's private output. A path that
+// or bind mount that aliases one is caught), or a legacy private
+// directory (by name, as written or resolved): the serve point's check
+// that nothing it hands a peer is the agent's private output. A path that
 // cannot be resolved is treated as private.
 func (c Config) inPrivateDir(p string) bool {
-	ids := c.privateIDs()
-	if len(ids) == 0 {
-		return false
+	if hasLegacyPrivateName(p) {
+		return true
 	}
+	ids := c.privateIDs()
 	r, err := filepath.EvalSymlinks(p)
 	if err != nil {
 		return !errors.Is(err, fs.ErrNotExist)
+	}
+	if hasLegacyPrivateName(r) {
+		return true
+	}
+	if len(ids) == 0 {
+		return false
 	}
 	for cur := r; ; cur = filepath.Dir(cur) {
 		if id, ok := idOf(cur); !ok || ids[id] {
@@ -167,9 +195,16 @@ func (c Config) inPrivateDir(p string) bool {
 }
 
 // privateWalkDir is a filepath.Walk step for a served tree: a directory
-// that is a private one (ids, by device and inode) is skipped whole.
+// that is a private one (ids, by device and inode) or a legacy private
+// one (by name) is skipped whole.
 func privateWalkDir(ids map[fileID]bool, path string, info fs.FileInfo) error {
-	if info == nil || !info.IsDir() || len(ids) == 0 {
+	if info == nil || !info.IsDir() {
+		return nil
+	}
+	if legacyPrivateNames[info.Name()] {
+		return filepath.SkipDir
+	}
+	if len(ids) == 0 {
 		return nil
 	}
 	if id, ok := idOf(path); ok && ids[id] {

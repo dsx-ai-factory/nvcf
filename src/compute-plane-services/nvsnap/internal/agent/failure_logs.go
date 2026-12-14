@@ -49,7 +49,7 @@ func (a *Agent) moveLegacyToolOutput() {
 	for _, d := range append([]string{a.config.CheckpointDir}, a.config.PreviousCheckpointDirs...) {
 		migrateLegacyFailedLogs(d, logrus.NewEntry(a.log))
 		migrateLegacyDir(d, legacyDiagnosticsDir, "legacy-diagnostics", logrus.NewEntry(a.log))
-		removeLegacyRestoreWork(d)
+		removeLegacyRestoreWork(d, logrus.NewEntry(a.log))
 	}
 }
 
@@ -59,9 +59,12 @@ func (a *Agent) moveLegacyToolOutput() {
 const legacyRestoreWorkDir = ".restore-work"
 
 // removeLegacyRestoreWork removes <checkpointDir>/.restore-work, links
-// not followed.
-func removeLegacyRestoreWork(checkpointDir string) {
-	_ = os.RemoveAll(filepath.Join(checkpointDir, legacyRestoreWorkDir))
+// not followed. What it cannot remove is logged, and the peer routes
+// refuse it by name all the same (legacyPrivateNames).
+func removeLegacyRestoreWork(checkpointDir string, log *logrus.Entry) {
+	if err := os.RemoveAll(filepath.Join(checkpointDir, legacyRestoreWorkDir)); err != nil {
+		log.WithError(err).Warn("could not remove an earlier agent's restore work directory; peers are refused it")
+	}
 }
 
 // legacyMoveStep runs after each step of migrateLegacyFailedLogs (a file

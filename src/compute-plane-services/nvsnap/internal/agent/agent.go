@@ -1261,7 +1261,7 @@ func (a *Agent) listCheckpointFilesHandler(w http.ResponseWriter, r *http.Reques
 		if err != nil || !serves(path.Join(relDir, entry.Name()), entry.IsDir()) {
 			continue
 		}
-		if id, ok := idOf(filepath.Join(targetDir, entry.Name())); ok && private[id] {
+		if id, ok := idOf(filepath.Join(targetDir, entry.Name())); (ok && private[id]) || legacyPrivateNames[entry.Name()] {
 			continue
 		}
 		files = append(files, fileEntry{
