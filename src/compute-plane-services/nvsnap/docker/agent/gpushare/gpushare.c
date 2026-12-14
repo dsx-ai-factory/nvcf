@@ -2820,10 +2820,13 @@ static void *ksend_main(void *arg)
  * uerr): an errno of its sender, or one of these. */
 #define KU_BUSY (-1)  /* KSEND_MAX earlier senders still closing their copies */
 #define KU_LATE (-2)  /* its sender did not answer within 2 s */
+#define KU_GATED (-3) /* a verbs file opened with the gates closed: no sender started */
 static void unkept_why(int e, char *b, size_t n)
 {
     if (e == KU_BUSY) snprintf(b, n, "%d earlier handoffs' senders were still closing their copies of the fd table", KSEND_MAX);
     else if (e == KU_LATE) snprintf(b, n, "its sender did not answer within 2 s");
+    else if (e == KU_GATED)
+        snprintf(b, n, "opened after \"quiesce\" closed the gates, when a sender could be stopped by the freeze");
     else snprintf(b, n, "its sender: %s", strerror(e));
 }
 
@@ -2944,7 +2947,17 @@ static int keep_fd(int fd, char kind, unsigned *gen, int *ue)
     if (kmu_lock()) return -1;
     if (keeper_start(fd) == KS_UP) {
         slot = kmode_p ? kreq(KQ_H, KQ_KEEP, fd, kind, 0, 2000) : KR_SOCKET;
-        if (slot == KR_SOCKET) slot = keep_sock(fd, kind, ue);
+        /* A verbs file NCCL opens with the gates closed (no device open at
+         * "quiesce", so no fence held its open): its caller is inside the
+         * verbs gate, which "quiesce" waits for after the memory gate, so it
+         * cannot wait in the memory gate as exports and imports do. No
+         * sender is started (one could still be closing when the tool
+         * freezes the app, and the armed "void" would wait on it): the
+         * file is unkept, and "release" and every "quiesce" refuse while it
+         * lives. The control thread's own (a restore's) are handed over. */
+        if (slot == KR_SOCKET && kind == 'r' && !ctl_thread && __atomic_load_n(&mgate.closed, __ATOMIC_SEQ_CST))
+            slot = -5, *ue = KU_GATED;
+        else if (slot == KR_SOCKET) slot = keep_sock(fd, kind, ue);
         *gen = __atomic_load_n(&keep_gen, __ATOMIC_SEQ_CST);
         if (slot == -5) {
             char w[120];
@@ -3319,8 +3332,7 @@ static void do_void(char *reply, size_t n, const char *arg)
         /* Unarmed: the app is not frozen, so the state lock can be waited
          * for (2 s); an unkept object refuses as at "quiesce". (Armed,
          * "release" has refused one already, and nothing is exported,
-         * opened or handed to the keeper by an import since: the gates
-         * are closed.) */
+         * imported or opened since: the gates are closed.) */
         if (lock_ctl()) { snprintf(reply, n, "err busy (state lock)"); return; }
         reply[0] = 0;
         refuse_unkept(reply, n);
@@ -7445,9 +7457,8 @@ static int self_export(void *os, int fab, unsigned long long *key, int *mc)
     return found;
 }
 
-static CUresult w_import(CUmemGenericAllocationHandle *h, void *os, CUmemAllocationHandleType type)
+static CUresult import_rec(CUmemGenericAllocationHandle *h, void *os, CUmemAllocationHandleType type)
 {
-    NOCANCEL;
     CUresult r = REAL(r_import, "cuMemImportFromShareableHandle")(h, os, type);
     int fab = type == CU_MEM_HANDLE_TYPE_FABRIC;
     if (r != CUDA_SUCCESS || (type != CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR && !fab)) return r;
@@ -7467,15 +7478,7 @@ static CUresult w_import(CUmemGenericAllocationHandle *h, void *os, CUmemAllocat
     /* Not found: looked up again at "quiesce" (see struct imp). */
     struct imp im = { .app_h = *h, .cur_h = *h, .peer = peer, .key = key, .fab = fab, .unsure = busy };
     if (!peer && fab) im.fh = *(CUmemFabricHandle *)os;
-    if (!peer && !fab) {
-        /* In the memory gate, as w_export: no handoff (with pidfd_getfd
-         * denied, a sender thread that closes its copy of the app's table)
-         * starts once "quiesce" closed it, so none is left for the freeze
-         * to stop and the armed "void" to wait on. */
-        gate_enter(&mgate);
-        ucopy_keep((int)(uintptr_t)os, &im.uc);  /* before mu (kmu); none in the app's table */
-        gate_exit(&mgate);
-    }
+    if (!peer && !fab) ucopy_keep((int)(uintptr_t)os, &im.uc);  /* before mu (kmu); none in the app's table */
     slock(&mu);
     rtn_new(im.cur_h);  /* a new import: no retain of an earlier one with this value */
     CUmemGenericAllocationHandle v = app_value(*h);
@@ -7493,6 +7496,22 @@ static CUresult w_import(CUmemGenericAllocationHandle *h, void *os, CUmemAllocat
     }
     *h = v;  /* the driver's own handle when not recorded */
     pthread_mutex_unlock(&mu);
+    return r;
+}
+
+/* In the memory gate, as w_export, the driver's import and its record
+ * both: an import reaches the driver only with the gate open, and is
+ * recorded before the gate can close behind it, so "release" sees every
+ * import there is. No keeper handoff (with pidfd_getfd denied, a sender
+ * thread that closes its copy of the app's table) starts once "quiesce"
+ * closed it: none is left for the freeze to stop and the armed "void" to
+ * wait on. The control thread's own imports pass (gate_enter). */
+static CUresult w_import(CUmemGenericAllocationHandle *h, void *os, CUmemAllocationHandleType type)
+{
+    NOCANCEL;
+    gate_enter(&mgate);
+    CUresult r = import_rec(h, os, type);
+    gate_exit(&mgate);
     return r;
 }
 
