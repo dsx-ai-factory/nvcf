@@ -657,8 +657,9 @@ static void afo_handler(int which)
 }
 /* "afoopen" (afo_arm 3): the app's handler, run before the shim's,
  * opens files of its own at the shim's numbers that are the same files
- * as the shim's: a pidfd of the lease holder at the lease's number and
- * the GPU device file at an import event's. Each is dup'd at 800 + i so
+ * as the shim's: a pidfd of the lease holder at the lease's number, the
+ * GPU device file at an import event's, and an eventfd with the wake's
+ * count at the wake's. Each is dup'd at 800 + i so
  * the child can tell (kcmp) that its number still holds the app's open. */
 static volatile pid_t afo_lpid;
 static void afo_reopen(void)
@@ -666,7 +667,20 @@ static void afo_reopen(void)
     for (int i = 0; i < afo_n; i++) {
         char f[96];
         snprintf(f, sizeof(f), "%s0", ev_dev);
-        int d = i == 0 ? (int)syscall(SYS_pidfd_open, afo_lpid, 0) : open(f, O_RDWR | O_CLOEXEC);
+        int d = -1;
+        if (i == 0) d = (int)syscall(SYS_pidfd_open, afo_lpid, 0);
+        else if (i == 1) d = open(f, O_RDWR | O_CLOEXEC);
+        else {  /* an eventfd with the wake's count (the shim's identity tag) */
+            char p[48], b[512];
+            snprintf(p, sizeof(p), "/proc/self/fdinfo/%d", afo_num[i]);
+            int q = open(p, O_RDONLY | O_CLOEXEC);
+            ssize_t n = q < 0 ? -1 : read(q, b, sizeof(b) - 1);
+            if (q >= 0) close(q);
+            char *c = n > 0 ? (b[n] = 0, strstr(b, "eventfd-count:")) : NULL;
+            if (c) d = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+            unsigned long long v = c ? strtoull(c + 14, NULL, 16) : 0;
+            if (d >= 0 && write(d, &v, sizeof(v)) != sizeof(v)) close(d), d = -1;
+        }
         if (d < 0) continue;
         if (d != afo_num[i]) dup2(d, afo_num[i]), close(d);
         dup2(afo_num[i], 800 + i);
@@ -2065,8 +2079,9 @@ int main(int argc, char **argv)
     }
     if (!strcmp(c, "afoopen")) {
         /* The app's atfork child handler, run before the shim's, opens
-         * the lease holder's pidfd at the lease's number and the GPU
-         * device file at an import event's (afo_reopen). Each must still
+         * the lease holder's pidfd at the lease's number, the GPU device
+         * file at an import event's and an eventfd with the wake's count at
+         * the wake's (afo_reopen). Each must still
          * be the app's open when fork returns in the child. */
         char dir[] = "/tmp/gsevXXXXXX";
         if (ev_setup(dir)) return 3;
@@ -2075,7 +2090,7 @@ int main(int argc, char **argv)
         struct rm_fabric_import fp = { .pOsEvent = (uint64_t)-1 };
         struct rm_alloc a = { .hRoot = 7, .hClass = NV00F9_MEMORY_FABRIC_IMPORT_V2, .pAllocParms = (uint64_t)(uintptr_t)&fp };
         ioctl(ev_libcuda_fd, NV_IOC(NV_ESC_RM_ALLOC, struct rm_alloc), &a);
-        afo_num[0] = lease_fd, afo_num[1] = (int)(long long)fp.pOsEvent, afo_n = 2;
+        afo_num[0] = lease_fd, afo_num[1] = (int)(long long)fp.pOsEvent, afo_num[2] = ev_wake_fd, afo_n = 3;
         for (int i = 0; i < afo_n; i++) if (afo_num[i] < 3 || afo_num[i] >= 800) { printf("nums=bad\n"); return 3; }
         afo_lpid = lease_pid;
         int res[2];
@@ -3053,13 +3068,13 @@ class ImportKeeper(unittest.TestCase):
     def test_an_app_atfork_handler_that_reopens_the_shims_files_keeps_its_own(self):
         """An app's atfork child handler, run before the shim's, opens a
         pidfd of the lease holder at the lease's number and the GPU device
-        file at an import event's: the same pid and inode the shim
-        recorded. The shim's handler closes only its inherited open (kcmp
+        file at an import event's, and an eventfd with the wake's count at
+        the wake's: the same pid, inode and count the shim recorded. The shim's handler closes only its inherited open (kcmp
         against the parent), so both are the app's when fork returns
         (external review of 7afd585fe, P2)."""
         out = self.probe("afoopen")
         self.assertEqual(out.get("lease_pid"), "set", out)
-        self.assertEqual(out.get("child_app_files_kept"), "2/2", out)
+        self.assertEqual(out.get("child_app_files_kept"), "3/3", out)
 
     def test_quiesce_after_fork_or_raw_fork_whose_first_call_is_an_import(self):
         """fork and _Fork, the child's first shim call an import (it is
