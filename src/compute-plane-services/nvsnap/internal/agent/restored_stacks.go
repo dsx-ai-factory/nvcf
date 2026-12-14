@@ -13,7 +13,6 @@ package agent
 // stopping it, so the dump never changes what it records.
 
 import (
-	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -88,11 +87,13 @@ func (c *criuAutoRestorer) considerRestoredStacks(ctx context.Context, pod *core
 // saveRestoredStacks keeps the stacks of pids (py-spy's output: the
 // workload's own words) in the tool log, as the restored-stacks log of
 // the pod's record, never under a served directory, and returns its ref
-// and how many processes it covers.
+// and how many processes it covers. The dump is collected into a
+// toollog.Capture, so what it holds is bounded (MaxBytes, its head and its
+// end) while it is collected, not only once it is written.
 func saveRestoredStacks(ctx context.Context, pod *corev1.Pod, procBase string, pids []int, pySpy func(pid int) ([]byte, error)) (report.LogRef, int) {
-	var buf bytes.Buffer
-	n := writeRestoredStacks(&buf, procBase, pids, pySpy)
-	return toollog.WriteBytes(toollog.WithRecord(ctx, string(pod.UID)), "restored-stacks", buf.Bytes()), n
+	c := toollog.NewCapture(0)
+	n := writeRestoredStacks(c.Err(), procBase, pids, pySpy)
+	return toollog.Write(toollog.WithRecord(ctx, string(pod.UID)), "restored-stacks", c), n
 }
 
 // restoredProcesses returns the processes of the restored container whose
@@ -184,7 +185,10 @@ func writeRestoredStacks(w io.Writer, procBase string, pids []int, pySpy func(pi
 			_, _ = fmt.Fprintf(w, "  py-spy: %v\n", err)
 		}
 		if len(out) > 0 {
-			_, _ = fmt.Fprintf(w, "  py-spy:\n%s\n", out)
+			// Written as is, not through fmt: no copy of the whole dump.
+			_, _ = io.WriteString(w, "  py-spy:\n")
+			_, _ = w.Write(out)
+			_, _ = io.WriteString(w, "\n")
 		}
 	}
 	return n

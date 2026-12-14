@@ -9,6 +9,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -198,5 +199,50 @@ func TestSaveRestoredStacks_InTheToolLogOnly(t *testing.T) {
 	}
 	if canaryUnder(t, ckpt, "STACKCANARY") {
 		t.Error("a file under the checkpoint directory holds the stacks")
+	}
+}
+
+// A dump of restoredStacksMax processes with 1 MiB of py-spy output each
+// (128 MiB) is bounded while it is collected, not only once it is
+// written: what saving it allocates stays far below the dump's size, and
+// the log keeps its head and its end within toollog.MaxBytes.
+func TestSaveRestoredStacks_BoundedWhileCollected(t *testing.T) {
+	t.Cleanup(toollog.Configure(t.TempDir(), "n0"))
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "fn", Name: "p", UID: "uid-2"}}
+	proc := t.TempDir()
+	pids := make([]int, 0, restoredStacksMax)
+	for i := range restoredStacksMax {
+		fakeTasks(t, proc, 2000+i, "python")
+		pids = append(pids, 2000+i)
+	}
+	dump := bytes.Repeat([]byte("x"), 1<<20)
+	copy(dump, "FIRSTDUMP")
+	last := bytes.Repeat([]byte("y"), 1<<20)
+	copy(last[len(last)-8:], "LASTDUMP")
+	spy := func(pid int) ([]byte, error) {
+		if pid == pids[len(pids)-1] {
+			return last, nil
+		}
+		return dump, nil
+	}
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	ref, n := saveRestoredStacks(context.Background(), pod, proc, pids, spy)
+	runtime.ReadMemStats(&after)
+	if ref.IsZero() || n != restoredStacksMax {
+		t.Fatalf("ref %v, %d processes", ref, n)
+	}
+	const dumpBytes = restoredStacksMax << 20
+	if got := after.TotalAlloc - before.TotalAlloc; got > dumpBytes/4 {
+		t.Errorf("saving a %d MiB dump allocated %d MiB: not bounded while collected", dumpBytes>>20, got>>20)
+	}
+	b, err := os.ReadFile(toollog.Path(ref))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(b) > toollog.MaxBytes+4096 || !bytes.Contains(b, []byte("FIRSTDUMP")) || !bytes.Contains(b, []byte("LASTDUMP")) {
+		t.Errorf("the log is %d bytes (cap %d), head kept %v, end kept %v", len(b), toollog.MaxBytes,
+			bytes.Contains(b, []byte("FIRSTDUMP")), bytes.Contains(b, []byte("LASTDUMP")))
 	}
 }
