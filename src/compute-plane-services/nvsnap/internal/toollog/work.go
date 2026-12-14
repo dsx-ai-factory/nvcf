@@ -31,9 +31,11 @@ const WorkDir = ".work"
 // bounded by its runs instead: one per restore or net-unlock in flight,
 // each holding what its tool wrote (CRIU's -v4 log: not capped here, its
 // size for production workloads unmeasured), all of it given back by
-// Remove when the run ends. A work directory no live run owns (a crash
-// left it) is in the kept budget, pruned oldest first with the rest, and
-// Sweep removes it by age.
+// Remove when the run ends. A work directory no live run of this process
+// owns (an earlier agent process opened it: a crash, or a restore that
+// outlived a rollout) is in a budget of its own, with the kept logs' caps
+// applied to it apart: pruned oldest first within it, never by removing a
+// kept log, and Sweep removes it by age.
 type Work struct{ dir string }
 
 // CodeUnwritable: the tool log could not take a work directory (not

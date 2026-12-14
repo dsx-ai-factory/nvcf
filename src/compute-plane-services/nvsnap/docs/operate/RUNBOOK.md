@@ -170,8 +170,9 @@ output into the tool log and removes the job files as each fetch ends. At startu
 owned by its user and mode 0700, and writes and removes a probe in each; if it cannot, it stays up and not ready with `nvsnap_agent_data_fs_check{result=
 "private_dir_unsafe"}` (see [Agent not ready](#agent-not-ready-data-on-the-image-filesystem); the reason is in the
 agent's log, not the tool log). CRIU's restore and net-unlock logs are in work directories under
-`/var/lib/nvsnap/tool-logs/.work` while CRIU runs, removed when it ends; a failed run's log is kept as a tool log. They
-count toward the caps; one a crash left is removed oldest first with the rest.
+`/var/lib/nvsnap/tool-logs/.work` while CRIU runs, removed when it ends; a failed run's log is kept as a tool log. One
+an earlier agent process opened (a crash, or a restore that outlived a rollout) is held to the same caps in a budget of
+its own, removed oldest first within it, and never removes a kept log.
 
 ### Failure evidence on the record
 

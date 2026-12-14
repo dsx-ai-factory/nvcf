@@ -255,9 +255,11 @@ runs get it as `-W`, with `-o` a plain name in it: CRIU changes to its
 work directory before it opens its log (`criu/crtools.c`), so its log,
 stats and lists land there. The work directory is removed when the run
 ends; a failed run's log is kept in the tool log first, within `MaxBytes`.
-Work directories count toward the directory's caps. A live run's (from
-`NewWork` to `Remove`, in this process) is never pruned; one a crash left
-is pruned oldest first with the rest, and the 7-day sweep removes it. A
+A live run's work directory (from `NewWork` to `Remove`, in this process)
+is never pruned. One no live run of this process owns (an earlier agent
+process opened it: a crash, or a restore that outlived a rollout) is held
+to the caps in a budget of its own, pruned oldest first within it, and the
+7-day sweep removes it. A
 work directory that cannot be made fails its restore or net-unlock with
 `TOOL_LOG_UNWRITABLE`. An earlier agent's
 `<checkpoint dir>/.restore-work` is removed at startup. The one CRIU log
@@ -282,9 +284,12 @@ left out: a failed suspend whose output lost its middle is taken as one
 whose rollback failed, and its source is replaced (`rollbackFailed`,
 `capture_join_test.go`, `rollback_join_test.go`). The budgets are split:
 
-- Kept logs, and work directories a crashed run left, hold at most 256 MiB
-  and 1024 files (`toollog.MaxTotalBytes`, `toollog.MaxFiles`). A write past
-  either removes the oldest of them first.
+- Kept logs hold at most 256 MiB and 1024 files (`toollog.MaxTotalBytes`,
+  `toollog.MaxFiles`). A write past either removes the oldest of them first.
+- Work directories no live run of this process owns (an earlier agent
+  process opened them) have a budget of their own, with the same caps, and
+  are pruned oldest first within it. They never remove a kept log
+  (`TestBounds_UnownedWorkPastTheCapsPrunesNoKeptLog`).
 - A live run's work directory (`toollog.NewWork` until `Remove`) is outside
   that budget: it is neither counted nor removed, so a verbose run never
   prunes a log a reason already named (`TestBounds_*` in `work_bounds_test.go`).

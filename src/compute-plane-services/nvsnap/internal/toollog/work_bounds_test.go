@@ -31,9 +31,9 @@ func treeSize(t *testing.T, dir string) (total int64, files int) {
 	return total, files
 }
 
-// Work directories a crash left (no run of this process owns them) count
-// toward the kept logs' caps and are pruned oldest first with the rest; a
-// running tool's files are neither counted nor pruned.
+// Work directories a crash left (no run of this process owns them) are
+// held to the caps in a budget of their own, and the kept logs to theirs;
+// a running tool's files are neither counted nor pruned.
 func TestWork_CountsTowardTheBounds(t *testing.T) {
 	root := t.TempDir()
 	t.Cleanup(Configure(root, "n0"))
@@ -63,10 +63,15 @@ func TestWork_CountsTowardTheBounds(t *testing.T) {
 		WriteBytes(ctx, "step", chunk)
 	}
 	if total, files := keptTree(t, root); total > MaxTotalBytes || files > MaxFiles {
-		t.Errorf("kept logs hold %d bytes in %d files, crashed work included: over %d bytes or %d files", total, files, MaxTotalBytes, MaxFiles)
+		t.Errorf("kept logs hold %d bytes in %d files: over %d bytes or %d files", total, files, MaxTotalBytes, MaxFiles)
 	}
-	if total, _ := treeSize(t, root); total > MaxTotalBytes+10<<20 {
-		t.Errorf("the directory holds %d bytes: over the caps plus the live run's 10 MiB", total)
+	if total, files := unownedTree(t, root); total > MaxTotalBytes || files > MaxFiles {
+		t.Errorf("crashed work holds %d bytes in %d files: over %d bytes or %d files", total, files, MaxTotalBytes, MaxFiles)
+	} else if total == 0 {
+		t.Error("every crashed work file was pruned: the budget is to hold up to the caps")
+	}
+	if total, _ := treeSize(t, root); total > 2*MaxTotalBytes+10<<20 {
+		t.Errorf("the directory holds %d bytes: over the two budgets plus the live run's 10 MiB", total)
 	}
 	if fi, err := os.Stat(live.File("restore.log")); err != nil || fi.Size() != 10<<20 {
 		t.Errorf("a running tool's log was pruned: %v %v", fi, err)
@@ -224,8 +229,19 @@ func TestBounds_ConcurrentRestoresKeepTheFailedOnesLog(t *testing.T) {
 	}
 }
 
-// keptTree is the bytes and files under root that are not a live run's.
+// keptTree is the bytes and files of the kept logs: everything under
+// root outside WorkDir.
 func keptTree(t *testing.T, root string) (total int64, files int) {
+	return budgetTree(t, root, false)
+}
+
+// unownedTree is the bytes and files of the work directories no live run
+// owns.
+func unownedTree(t *testing.T, root string) (total int64, files int) {
+	return budgetTree(t, root, true)
+}
+
+func budgetTree(t *testing.T, root string, unowned bool) (total int64, files int) {
 	t.Helper()
 	capMu.Lock()
 	defer capMu.Unlock()
@@ -234,10 +250,15 @@ func keptTree(t *testing.T, root string) (total int64, files int) {
 		if err != nil || !d.Type().IsRegular() {
 			return nil
 		}
+		inWork := false
 		if rel, rerr := filepath.Rel(work, p); rerr == nil && !strings.HasPrefix(rel, "..") {
 			if run, _, _ := strings.Cut(rel, "/"); liveWork[filepath.Join(work, run)] {
 				return nil
 			}
+			inWork = true
+		}
+		if inWork != unowned {
+			return nil
 		}
 		if fi, ierr := d.Info(); ierr == nil {
 			total += fi.Size()
@@ -292,5 +313,36 @@ func TestBounds_ConcurrentWorkAndWrites(t *testing.T) {
 	}
 	if total, files := keptTree(t, root); total > MaxTotalBytes || files > MaxFiles {
 		t.Errorf("kept logs hold %d bytes in %d files: over %d bytes or %d files", total, files, MaxTotalBytes, MaxFiles)
+	}
+}
+
+// A work directory an earlier agent process opened (a restore that
+// outlived a rollout, or a crash) has its own budget: past the caps on
+// its own, it prunes none of the logs a reason already named.
+func TestBounds_UnownedWorkPastTheCapsPrunesNoKeptLog(t *testing.T) {
+	root := t.TempDir()
+	t.Cleanup(Configure(root, "n0"))
+	ctx := WithRecord(context.Background(), "ck1")
+	var refs []report.LogRef
+	for range 10 {
+		refs = append(refs, WriteBytes(ctx, "step", []byte("failed\n")))
+	}
+	d := filepath.Join(root, WorkDir, "ck1.restore.x.1")
+	if err := os.MkdirAll(d, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.Create(filepath.Join(d, "restore.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Truncate(300 << 20); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	next := WriteBytes(ctx, "step", []byte("failed\n"))
+	if gone := missingLogs(append(refs, next)); len(gone) != 0 {
+		t.Errorf("%d of %d kept logs pruned on account of an unowned work dir's 300 MiB: %v", len(gone), len(refs)+1, gone)
 	}
 }

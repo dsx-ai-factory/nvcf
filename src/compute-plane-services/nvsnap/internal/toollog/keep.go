@@ -6,8 +6,9 @@ package toollog
 // The tool log is the only writer into its directory: a tool's output
 // (Write, WriteBytes) and the files a failed run left (KeepFailed) both go
 // through here, so every file is 0600 in a 0700 directory whatever the
-// umask, no symlink is followed, and the directory as a whole stays within
-// MaxTotalBytes and MaxFiles (oldest files pruned first).
+// umask, no symlink is followed, and its kept files, and apart from them
+// the work directories no live run owns, each stay within MaxTotalBytes
+// and MaxFiles (oldest files pruned first).
 
 import (
 	"bytes"
@@ -29,9 +30,11 @@ import (
 const (
 	// MaxTotalBytes and MaxFiles bound the tool log directory's kept
 	// files: past either, its oldest are removed, whatever record they
-	// belong to (unattributed and failed runs' files, and work directories
-	// a crash left, included). A live run's work directory (Work) is not
-	// in this budget: see Work for its bound.
+	// belong to (unattributed and failed runs' files included). Work
+	// directories no live run of this process owns (an earlier agent
+	// process opened them) have a budget of their own, with the same
+	// caps, so they never prune a kept log. A live run's work directory
+	// (Work) is in neither: see Work for its bound.
 	MaxTotalBytes = 256 << 20
 	MaxFiles      = 1024
 	// FailedDir holds the files failed runs left (KeepFailed), one
@@ -430,22 +433,20 @@ func pruneRuns(dir string, keep int) {
 	}
 }
 
-// enforceBounds removes the oldest files under root until what is not a
-// live run's holds at most MaxFiles files and MaxTotalBytes bytes, never
-// one of keep (just written), then the directories that emptied. A live
-// run's work directory (NewWork until Remove) is its tool's: neither
-// counted nor touched, so a kept log is never pruned on account of a live
-// run's bytes. A work directory no live run owns (a crash left it) is
-// counted and pruned with the kept logs.
+// enforceBounds holds two budgets under root, each to MaxFiles files and
+// MaxTotalBytes bytes, oldest files removed first, never one of keep
+// (just written), then removes the directories that emptied:
+//   - the kept logs: every file outside WorkDir;
+//   - unowned work: the files of work directories no live run of this
+//     process owns (an earlier agent process opened them: a crash, or a
+//     restore that outlived a rollout).
+//
+// Each is pruned only on account of its own files, so a kept log is
+// never removed for a work directory's bytes. A live run's work directory
+// (NewWork until Remove) is its tool's: neither counted nor touched.
 func enforceBounds(root string, keep ...string) {
-	type file struct {
-		path string
-		size int64
-		at   time.Time
-	}
-	var files []file
+	var kept, unowned budget
 	var dirs []string
-	var total int64
 	work := filepath.Join(root, WorkDir)
 	_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
@@ -463,22 +464,50 @@ func enforceBounds(root string, keep ...string) {
 		if ierr != nil {
 			return nil
 		}
+		into := &kept
 		if rel, err := filepath.Rel(work, p); err == nil && !strings.HasPrefix(rel, "..") {
 			if run, _, _ := strings.Cut(rel, "/"); liveWork[filepath.Join(work, run)] {
-				return nil // a live run's: not the kept logs' budget
+				return nil // a live run's: in neither budget
 			}
+			into = &unowned
 		}
-		total += fi.Size()
-		files = append(files, file{p, fi.Size(), fi.ModTime()})
+		into.add(p, fi.Size(), fi.ModTime())
 		return nil
 	})
-	if len(files) <= MaxFiles && total <= MaxTotalBytes {
+	kept.prune(keep)
+	unowned.prune(keep)
+	for i := len(dirs) - 1; i >= 0; i-- {
+		_ = os.Remove(dirs[i]) // only an empty one goes
+	}
+}
+
+// budget is one set of files held to MaxFiles and MaxTotalBytes.
+type budget struct {
+	files []budgetFile
+	total int64
+}
+
+type budgetFile struct {
+	path string
+	size int64
+	at   time.Time
+}
+
+func (b *budget) add(p string, size int64, at time.Time) {
+	b.files = append(b.files, budgetFile{p, size, at})
+	b.total += size
+}
+
+// prune removes b's oldest files, never one of keep, until b is within
+// the caps.
+func (b *budget) prune(keep []string) {
+	n := len(b.files)
+	if n <= MaxFiles && b.total <= MaxTotalBytes {
 		return
 	}
-	sort.SliceStable(files, func(i, j int) bool { return files[i].at.Before(files[j].at) })
-	n := len(files)
-	for _, f := range files {
-		if n <= MaxFiles && total <= MaxTotalBytes {
+	sort.SliceStable(b.files, func(i, j int) bool { return b.files[i].at.Before(b.files[j].at) })
+	for _, f := range b.files {
+		if n <= MaxFiles && b.total <= MaxTotalBytes {
 			break
 		}
 		if contains(keep, f.path) {
@@ -486,11 +515,8 @@ func enforceBounds(root string, keep ...string) {
 		}
 		if os.Remove(f.path) == nil {
 			n--
-			total -= f.size
+			b.total -= f.size
 		}
-	}
-	for i := len(dirs) - 1; i >= 0; i-- {
-		_ = os.Remove(dirs[i]) // only an empty one goes
 	}
 }
 
