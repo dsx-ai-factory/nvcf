@@ -291,7 +291,7 @@ int main(int argc, char **argv)
     if (!list || !opendev || !closedev || !fds) return 4;
     char before[MAX_FDS], made[MAX_FDS];
     /* As a seccomp profile does from the start (deniedcycle, deniedemfile). */
-    if (!strcmp(c, "deniedcycle") || !strcmp(c, "deniedemfile")) deny_kcmp();
+    if (!strcmp(c, "deniedcycle") || !strcmp(c, "deniedemfile") || !strncmp(c, "deniedswap", 10)) deny_kcmp();
     int base_fds = count_fds();  /* before any context (deniedcycle) */
     fd_kinds(before);
     int many = !strncmp(c, "many:", 5) ? atoi(c + 5) : 1;
@@ -393,6 +393,30 @@ int main(int argc, char **argv)
         if (pin < 0) return 5;
         close(pin);
         if (dup(nccl) != pin || closedev(ctx) || close(pin) || !(ctx = opendev(l[0]))) return 5;
+    } else if (!strcmp(c, "deniedswappipe") || !strcmp(c, "deniedswapepoll")) {
+        /* kcmp denied from the start, so NCCL's numbers are taken by
+         * number (as main). The app puts a file of another type at one of
+         * them behind the library: a pipe at NCCL's device file's number,
+         * or an epoll at its event file's (the second number listed). The
+         * library's fence and "release" must refuse, and leave it open. */
+        int (*fence)(char *, size_t) = (int (*)(char *, size_t))dlsym(h, "nvsnap_ibv_fence");
+        int (*suspend)(char *, size_t) = (int (*)(char *, size_t))dlsym(h, "nvsnap_ibv_suspend");
+        int v[MAX_FDS], k = fds(v, MAX_FDS), at, pf[2], f;
+        char r[512];
+        if (!fence || !suspend || k != 2 || v[0] != nccl) return 5;
+        at = c[10] == 'p' ? v[0] : v[1];
+        close(at);  /* behind the library's back */
+        if (c[10] == 'p') {
+            if (pipe(pf)) return 6;
+            f = pf[0];
+            close(pf[1]);
+        } else if ((f = epoll_create1(0)) < 0) return 6;
+        if (f != at && (dup2(f, at) != at || close(f))) return 6;
+        int fo = fence(r, sizeof(r)) == 0;
+        printf("fence_ok=%d fence_named=%d ", fo, !!strstr(r, "not NCCL's file any more"));
+        int so = suspend(r, sizeof(r)) == 0;
+        printf("suspend_ok=%d app_file_live=%d\n", so, fcntl(at, F_GETFD) >= 0);
+        return 0;
     } else if (!strcmp(c, "reuse")) {
         close(nccl);  /* behind the library's back */
         open_at(nccl);
@@ -736,6 +760,20 @@ class RdmaFdReuse(unittest.TestCase):
         self.assertEqual((out["mx_pause_ok"], out["quiesce_ok"], out["devices_open"]), ("0", "0", "1"), out)
         self.assertEqual((out["suspend_ok"], out["suspend_reused"], out["devices_after"]), ("0", "1", "1"), out)
         self.assertEqual(out["sock_live"], "1", "release closed the app's socket: %s" % out)
+
+    def test_kcmp_denied_number_of_another_file_type_refuses_and_stays_open(self):
+        # External review (2026-12-14): with kcmp denied from the start,
+        # NCCL's numbers are taken by number (main's behaviour), but a
+        # number that now holds a file of another type (a pipe at the
+        # device file's, an epoll at the event file's) is not NCCL's: the
+        # library's fence and "release" refuse, and the app's file stays
+        # open. A file of the same device and kind cannot be told (as
+        # main): see GPUSHARE.md.
+        for case in ("deniedswappipe", "deniedswapepoll"):
+            with self.subTest(case=case):
+                out = self.probe(case)
+                self.assertEqual((out["fence_ok"], out["fence_named"]), ("0", "1"), out)
+                self.assertEqual((out["suspend_ok"], out["app_file_live"]), ("0", "1"), out)
 
     def test_kcmp_denied_close_device_leaves_the_apps_reopened_file(self):
         # Hostile app: with kcmp denied, it closes the library's copy of
