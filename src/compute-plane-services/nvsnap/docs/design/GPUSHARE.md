@@ -1164,24 +1164,47 @@ rollback.
   for cross-node imports, the shim registers its own and has libcuda wait on
   it (`poll`/`ppoll`/`ioctl` on fd -1), closing it at `release`. A thread
   keeps only a reference to its event (slot and generation), resolved to
-  the fd for each call with a use counted. `release` never waits for a
-  use and never refuses for one: a thread frozen or blocked in a poll on
-  its event can hold one for as long as it waits. While holding a use
-  itself, `release` puts a signalled eventfd of its own at the event's
-  number (`dup3` over a number the shim owns), marks the event retired,
-  and closes the number only if no use holds it; otherwise the last use
-  closes it. So no number is closed while a use holds it, and none is
-  reused under one. A poll that restarts after the freeze (the kernel
-  reads the number again) or starts later finds the eventfd readable and
-  returns, and the call then answers as libcuda's own call on fd -1
-  would: `poll`/`ppoll` wait out the rest of the timeout and return 0
-  (forever with no timeout; -1 `EINTR` on a signal), and an `ioctl`
-  returns -1 `EBADF`. Limit: a thread already inside the kernel's poll
-  that is not frozen keeps waiting on the old device file until its
-  timeout or a signal. `test_import_keeper.py` covers this (`evreuse`,
-  `evheld`, `evfreeze` with a `PTRACE_INTERRUPT` freeze as
-  `nvsnap-gpu-suspend` does, `evcycles`, `imexresub`, and a source check
-  that no fd number is kept outside its owning slot).
+  the fd for each call with a use counted. Every exit from the call ends
+  the use, cancellation included (the fork contract above). `release`
+  never waits for a use and never refuses for one: a thread frozen or
+  blocked in a poll on its event can hold one for as long as it waits.
+  `release` also needs no new fd. The wake eventfd it uses is made with
+  the first event (its count is a random tag, which tells it apart from
+  any other eventfd), so a full app fd table at `release` cannot leave a
+  device file in place. While holding a use itself, `release` does three
+  things in this order:
+  1. It marks the event retired.
+  2. If another use holds the event, it puts the wake eventfd at the
+     event's number (`dup3` over a number the shim owns).
+  3. It ends its own use.
+
+  The last use closes the number. So no number is closed while a use
+  holds it, none is reused under one, and every call that can see the
+  eventfd already sees the event as stale. Such a call answers as
+  libcuda's own call on fd -1 would: `poll`/`ppoll` wait out the rest of
+  the timeout and return 0 (forever with no timeout; -1 `EINTR` on a
+  signal), and an `ioctl` returns -1 `EBADF`. A `dup3` that fails (only
+  if the app closed the shim's number) fails the `release`, which the tool
+  then rolls back. The tool sends `release` before it freezes the app's
+  threads (`nvsnap-gpu-suspend`: release, lock, the memory guard, then the
+  freeze). A libcuda thread can therefore be inside the kernel's poll on
+  the device file at `release`. `dup3` replaces the number, not the file
+  that poll waits on, so that thread keeps waiting until one of these:
+  - its timeout: 0;
+  - a real event on that file: the event is discarded as stale and the
+    rest of the timeout is waited on fd -1 (follow-up G6, unverified);
+  - a signal: -1 `EINTR`;
+  - the tool's freeze: `PTRACE_INTERRUPT` ends the kernel's wait and its
+    reference to the device file before the dump. At the thaw the call
+    restarts, reads the number again, finds the wake readable, and
+    answers as on fd -1 (0 after the rest of its timeout).
+
+  `test_import_keeper.py` covers this: `evreuse`, `evheld`, `evfreeze`
+  (freeze before `release`), `evrelfreeze` (`release` before the freeze,
+  and with no freeze), `evwindow` (a poll paused in the retire window),
+  `evstress` (1000 retire rounds against libcuda-like threads),
+  `evfull` (the full table), `evcycles`, `evcancel`, `imexresub`, and a
+  source check that no fd number is kept outside its owning slot.
   Memory shared as fabric handles is copied into a new allocation at `load`
   before it is exported again. Fabric-capable memory still cannot be exported
   as a POSIX fd after a restore, and with an IMEX channel NCCL, PyTorch and

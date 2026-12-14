@@ -345,29 +345,48 @@ static inline int slock(pthread_mutex_t *m)
  * is -1: this thread's last import event stands in for it (ioctl, poll,
  * ppoll). The thread holds no fd number, only a reference: the slot and
  * the generation of the event it was made in (gen, never reused). A use
- * resolves it to the fd with a use counted in st (ev_use, ev_done).
+ * resolves it to the fd with a use counted in st (ev_use, ev_done); every
+ * exit from the call ends it, cancellation included (stand_in_cancel; the
+ * ioctl is not cancellable).
  *
- * "release" never waits for a use and never refuses for one (a thread
- * frozen or blocked in a poll on its event holds one for as long as it
- * waits). It retires each event (ev_retire): it puts a signalled eventfd
- * of its own at the event's number (dup3 over a number the shim owns,
- * while it holds a use itself, so no close can come between), marks the
- * event retired, and closes the number only if no use holds it; else the
- * last use closes it (ev_drop). So no number is closed while a use holds
- * it, and none is reused under a user. A poll that was waiting, restarted
- * after a freeze (the kernel reads the number again), or about to start
- * finds the eventfd readable and returns; the call then answers as
- * libcuda's own on fd -1 would (ev_stale): a poll or ppoll on only a
- * negative fd waits out the rest of its timeout and returns 0 (forever,
- * with none; -1 EINTR on a signal), an ioctl returns -1 EBADF. A thread
- * already inside the kernel's poll and not frozen keeps waiting on the
- * device file until its timeout or a signal (release runs with the app's
- * threads frozen, which restarts such a poll). st: the uses, and
- * EV_RETIRED; once retired, no use is counted again until import_event
- * makes a new event in that slot (fd and gen first, then st 0). */
+ * "release" never waits for a use and never refuses for one, and it needs
+ * no new fd: the wake eventfd (ev_wake_fd, signalled, made with the first
+ * event) exists already. It retires each event (ev_retire): while holding
+ * a use, it marks the event retired, then, if another use holds it, puts
+ * the wake eventfd at the event's number (dup3 over a number the shim
+ * owns), then ends its use; the last use closes the number (ev_drop). So
+ * no number is closed while a use holds it, none is reused under one, and
+ * any call that can see the eventfd sees the event as stale already
+ * (ev_stale): it answers as libcuda's own call on fd -1 would. A poll or
+ * ppoll on only a negative fd waits out the rest of its timeout and
+ * returns 0 (forever with none; -1 EINTR on a signal); an ioctl returns
+ * -1 EBADF. A dup3 that fails (EBADF: the app closed the shim's number)
+ * fails the release.
+ *
+ * The tool sends "release" before it freezes the app's threads
+ * (nvsnap-gpu-suspend: release, lock, the memory guard, then the freeze).
+ * A libcuda thread may therefore be inside the kernel's poll on the
+ * device file at release. dup3 replaces the number, not the file that
+ * poll waits on, so the thread keeps waiting on the device file until:
+ * its timeout (0, answered as on fd -1: 0); a real event on that file (1:
+ * stale, so revents are cleared and the rest of the timeout is waited on
+ * fd -1; follow-up G6); a signal (-1 EINTR); or the tool's freeze, whose
+ * PTRACE_INTERRUPT ends the kernel's wait and its reference to the device
+ * file before the dump. At the thaw the call restarts, reads the number
+ * again, finds the wake eventfd readable, and answers as on fd -1 (0 after
+ * the rest of its timeout). A poll that took its use before the retire
+ * and enters the kernel after it finds the eventfd readable: the same
+ * answer. st: the uses, and EV_RETIRED; once retired, no use is counted
+ * again until import_event makes a new event in that slot (fd and gen
+ * first, then st 0). */
 #define EV_RETIRED 0x40000000
 static struct { uint32_t h; int fd; unsigned gen; int st; struct fid id; } evs[16];
 static unsigned evs_gen;  /* imex_mu: the last event's generation (0: none yet) */
+/* The wake eventfd (see evs): made by the first import_event (imex_mu),
+ * kept for the process image; its count, a random tag, tells it from any
+ * other eventfd (ev_wake_id). Closed only by a fork child's reset. */
+static int ev_wake_fd = -1;
+static struct fid ev_wake_id;
 static __thread struct { int slot; unsigned gen; } import_ref = { -1, 0 };
 
 /* Test hook (the host tests define it before including this file):
@@ -416,22 +435,33 @@ static int ev_stale(int slot)
 }
 static void ev_done(int slot) { ev_drop(slot); }
 
-/* "release" (imex_mu): retire event i (see evs); never waits. */
-static void ev_retire(int i)
+/* Test hook (the host tests define it before including this file):
+ * nothing in a build of the library. In ev_retire, after the wake is in
+ * place, before its use ends. */
+#ifndef GPUSHARE_EV_RETIRE_HOOK
+#define GPUSHARE_EV_RETIRE_HOOK() do {} while (0)
+#endif
+/* "release" (imex_mu): retire event i (see evs); never waits. 0, or -1
+ * with errno: a use holds it and its number could not be given the wake
+ * (the device file stays there until that use ends). */
+static int ev_retire(int i)
 {
     int st = __atomic_load_n(&evs[i].st, __ATOMIC_SEQ_CST);
     do {
-        if (st & EV_RETIRED) return;
-    } while (!__atomic_compare_exchange_n(&evs[i].st, &st, st + 1, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST));
-    /* Held: the number is the shim's until this use ends. */
-    int fd = __atomic_load_n(&evs[i].fd, __ATOMIC_SEQ_CST), w = eventfd(1, EFD_CLOEXEC | EFD_NONBLOCK);
-    if (w < 0 || dup3(w, fd, O_CLOEXEC) < 0)
-        logf_("import event %d: no wake for its waiters (%s): one blocked in a poll waits out its timeout", fd,
-              strerror(errno));
-    if (w >= 0) close(w);
-    st = __atomic_load_n(&evs[i].st, __ATOMIC_SEQ_CST);
-    while (!__atomic_compare_exchange_n(&evs[i].st, &st, (st - 1) | EV_RETIRED, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {}
-    if (((st - 1) | EV_RETIRED) == EV_RETIRED) shim_fd_close(&evs[i].fd);
+        if (st & EV_RETIRED) return 0;
+    } while (!__atomic_compare_exchange_n(&evs[i].st, &st, (st + 1) | EV_RETIRED, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST));
+    /* Retired, with a use held: the number is the shim's until it ends,
+     * and every use that can see the wake sees a stale event. */
+    int r = 0, e = 0;
+    if (st) {  /* uses: a call may be waiting on it */
+        int fd = __atomic_load_n(&evs[i].fd, __ATOMIC_SEQ_CST), w = __atomic_load_n(&ev_wake_fd, __ATOMIC_SEQ_CST);
+        if (w < 0) r = -1, e = EBADF;
+        else if (dup3(w, fd, O_CLOEXEC) < 0) r = -1, e = errno;
+    }
+    GPUSHARE_EV_RETIRE_HOOK();
+    ev_drop(i);
+    errno = e;
+    return r;
 }
 
 #ifndef GPUSHARE_NVIDIA_DEV  /* the host tests name their own */
@@ -449,6 +479,24 @@ static int import_event(uint32_t h)
         if (k < 0 && (!evs[i].gen || (st == EV_RETIRED && __atomic_load_n(&evs[i].fd, __ATOMIC_SEQ_CST) < 0))) k = i;
     }
     if (k < 0) return -1;
+    if (__atomic_load_n(&ev_wake_fd, __ATOMIC_SEQ_CST) < 0) {
+        /* The wake first: "release" then needs no new fd (an app's full
+         * table there would leave the device file at the number). */
+        int w = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+        unsigned long long tag = 0;
+        struct timespec ts;
+        clock_gettime(CLOCK_REALTIME, &ts);
+        tag = ((unsigned long long)ts.tv_nsec << 32 ^ (unsigned long long)ts.tv_sec * 2654435761u ^
+               (unsigned long long)(uintptr_t)&tag ^ (unsigned long long)getpid() << 16);
+        tag = (tag & 0x7fffffffffffffffULL) | 1;
+        if (w >= 0 && write(w, &tag, sizeof(tag)) != sizeof(tag)) {
+            close(w);
+            w = -1;
+        }
+        if (w < 0) return -1;
+        fid_set(&ev_wake_id, w, FID_EVENTFD, tag);
+        __atomic_store_n(&ev_wake_fd, w, __ATOMIC_SEQ_CST);
+    }
     char p[64], t[64] = "";
     DIR *d = opendir("/proc/self/fd");
     struct dirent *e;
@@ -4608,15 +4656,21 @@ static void do_release(char *reply, size_t n, const char *args)
     /* Only now does the checkpoint take what was not saved (see struct
      * lmap); the saved ones are re-created at "load", new. */
     for (int i = 0; r == CUDA_SUCCESS && i < n_lmaps; i++) lmaps[i].ckpt = 1;
+    int ev_bad = -1, ev_err = 0;
     if (r == CUDA_SUCCESS) {  /* our import events (see ioctl): CRIU cannot dump them */
         slock(&imex_mu);
-        for (int i = 0; i < (int)(sizeof(evs) / sizeof(evs[0])); i++)
-            if (evs[i].gen) ev_retire(i);  /* closed now, or by the last use (never waited for) */
+        for (int i = 0; i < (int)(sizeof(evs) / sizeof(evs[0])); i++)  /* closed now, or by the last use */
+            if (evs[i].gen && ev_retire(i) < 0 && ev_bad < 0) ev_bad = i, ev_err = errno;
         pthread_mutex_unlock(&imex_mu);
     }
     if (r == CUDA_SUCCESS) log_left_to_driver();
     pop_ctx(dev);
-    if (r == CUDA_SUCCESS)
+    /* After the last fence every error fails the release (the tool rolls
+     * back): never ok with a GPU device file left where the dump sees it. */
+    if (r == CUDA_SUCCESS && ev_bad != -1)
+        snprintf(reply, n, "err release: import event (slot %d) is in use and its number could not be given the wake (%s): "
+                 "the GPU device file stays open there until the call using it returns", ev_bad, strerror(ev_err));
+    else if (r == CUDA_SUCCESS)
         snprintf(reply, n, "ok released %d mapping(s), %d multicast object(s), %d host buffer(s), "
                  "saved %d allocation(s) (%zu MiB) to %s in %.1fs: %zu MiB written, %zu MiB already stored, "
                  "%zu MiB zero", nm, nmc, n_hregs, n_vallocs, nb >> 20, args ? "store" : "memory", ts,
@@ -8996,7 +9050,9 @@ static void shim_reset(int closing)
     shim_fd_forget(&lease_fd, &lease_id, NULL, closing);
     lease_pid = expiry_pid = 0;
     ctl_pid = 0;
-    for (int i = 0; i < (int)(sizeof(evs) / sizeof(evs[0])); i++) shim_fd_forget(&evs[i].fd, &evs[i].id, NULL, closing);
+    for (int i = 0; i < (int)(sizeof(evs) / sizeof(evs[0])); i++)
+        shim_fd_forget(&evs[i].fd, &evs[i].id, &ev_wake_id, closing);  /* a retired one's may hold the wake */
+    shim_fd_forget(&ev_wake_fd, &ev_wake_id, NULL, closing);
     memset(evs, 0, sizeof(evs));
     for (int i = 0; i < (int)(sizeof(evs) / sizeof(evs[0])); i++) evs[i].fd = -1;
     import_ref.slot = -1;  /* the forking thread's (the others are not in the child) */

@@ -86,7 +86,13 @@ static volatile int ksend_hold;
 static char ev_dev[64];
 #define GPUSHARE_NVIDIA_DEV ev_dev
 static volatile int ev_hold, ev_in;
-#define GPUSHARE_EV_USE_HOOK(fd) do { if (ev_hold) { ev_in = 1; for (int i_ = 0; ev_hold && i_ < 5000; i_++) usleep(1000); } } while (0)
+static __thread int ev_nohold;  /* this thread's uses are never held */
+#define GPUSHARE_EV_USE_HOOK(fd) do { if (ev_hold && !ev_nohold) { ev_in = 1; for (int i_ = 0; ev_hold && i_ < 5000; i_++) usleep(1000); } } while (0)
+/* "evwindow": "release" pauses in ev_retire, after the wake is in place
+ * and before its use ends, while win_armed. */
+static volatile int win_armed, win_go, win_done;
+#define GPUSHARE_EV_RETIRE_HOOK() do { if (win_armed) { win_armed = 0; win_go = 1; \
+    for (int i_ = 0; !win_done && i_ < 3000; i_++) usleep(1000); } } while (0)
 #define GPUSHARE_KSEND_CLOSE_HOOK() do { while (__atomic_load_n(&ksend_hold, __ATOMIC_SEQ_CST)) usleep(1000); } while (0)
 /* R1': every close, dup2/dup3 target and write the shim makes is checked
  * against the numbers the app owns (app_owned, set by the "appowned"
@@ -578,6 +584,113 @@ static int child_line(pid_t k, int r, char *o, size_t n, int secs, int *st)
     o[g < 0 ? 0 : g] = 0;
     waitpid(k, st, 0);
     return 0;
+}
+
+/* Retire every import event, as "release" does. */
+static void retire_all(void)
+{
+    pthread_mutex_lock(&imex_mu);
+    for (int i = 0; i < (int)(sizeof(evs) / sizeof(evs[0])); i++)
+        if (evs[i].gen) ev_retire(i);
+    pthread_mutex_unlock(&imex_mu);
+}
+/* Numbers holding one of the test's GPU device files, but libcuda's own. */
+static int dev_files(void)
+{
+    int k = 0;
+    for (int f = 3; f < 4096; f++) k += f != ev_libcuda_fd && fcntl(f, F_GETFD) >= 0 && link_is(f, ev_dev);
+    return k;
+}
+/* Freeze thread tid as nvsnap-gpu-suspend does (PTRACE_SEIZE, INTERRUPT)
+ * from a helper process for ms, then let it go. -1: ptrace denied. */
+static int freeze_for(int tid, int ms)
+{
+    prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY, 0, 0, 0);
+    int back[2];
+    if (pipe2(back, O_CLOEXEC)) return -1;
+    pid_t h = fork();
+    if (h < 0) return -1;
+    if (!h) {
+        char b = 'D';
+        int st;
+        if (ptrace(PTRACE_SEIZE, tid, 0, 0) || ptrace(PTRACE_INTERRUPT, tid, 0, 0) || waitpid(tid, &st, __WALL) != tid) {
+            (void)!write(back[1], &b, 1);
+            _exit(0);
+        }
+        usleep(ms * 1000);
+        ptrace(PTRACE_DETACH, tid, 0, 0);
+        b = 'S';
+        (void)!write(back[1], &b, 1);
+        _exit(0);
+    }
+    close(back[1]);
+    char b = 0;
+    (void)!read(back[0], &b, 1);
+    close(back[0]);
+    waitpid(h, NULL, 0);
+    return b == 'S' ? 0 : -1;
+}
+/* "evstress": libcuda-like threads (poll, ppoll, ioctl on -1, fresh
+ * imports) against retire rounds; an app thread churns its own pipes. */
+static volatile int es_stop, es_bad, es_app_lost;
+static void *es_user(void *arg)
+{
+    long id = (long)arg;
+    unsigned seed = (unsigned)id * 7919u, hc = 0;
+    while (!__atomic_load_n(&es_stop, __ATOMIC_SEQ_CST)) {
+        unsigned r = rand_r(&seed);
+        if (import_ref.slot < 0 || r % 8 == 0) {
+            struct rm_fabric_import fp = { .pOsEvent = (uint64_t)-1 };
+            struct rm_alloc a = { .hRoot = 100 + (uint32_t)((id * 31 + hc++) % 40), .hClass = NV00F9_MEMORY_FABRIC_IMPORT_V2,
+                                  .pAllocParms = (uint64_t)(uintptr_t)&fp };
+            ioctl(ev_libcuda_fd, NV_IOC(NV_ESC_RM_ALLOC, struct rm_alloc), &a);
+            continue;
+        }
+        struct pollfd q = { -1, POLLIN, 0 };
+        int k = r % 3, res;
+        if (k == 0) res = poll(&q, 1, (int)(r % 3));
+        else if (k == 1) {
+            struct timespec ts = { 0, (long)(r % 2000) * 1000 };
+            res = ppoll(&q, 1, &ts, NULL);
+        } else {
+            int x = 0;
+            res = ioctl(-1, NV_IOC(1, int), &x);
+            res = res == 0 ? 0 : 0;
+        }
+        /* The device is a FIFO nobody writes: no stand-in poll has an event. */
+        if (res != 0 && !(res < 0 && errno == EINTR)) __atomic_add_fetch(&es_bad, 1, __ATOMIC_SEQ_CST);
+        if (q.fd != -1) __atomic_add_fetch(&es_bad, 1000000, __ATOMIC_SEQ_CST);
+    }
+    return NULL;
+}
+static void *es_app(void *arg)
+{
+    (void)arg;
+    int fds[16], n = 0;
+    ino_t ino[16];
+    unsigned seed = 4242;
+    while (!__atomic_load_n(&es_stop, __ATOMIC_SEQ_CST)) {
+        for (int i = 0; i < n; i++) {
+            struct stat st;
+            if (fstat(fds[i], &st) || st.st_ino != ino[i]) __atomic_add_fetch(&es_app_lost, 1, __ATOMIC_SEQ_CST);
+        }
+        if (n < 16 && rand_r(&seed) % 2) {
+            int p[2];
+            if (pipe2(p, O_CLOEXEC) == 0) {
+                struct stat st;
+                fstat(p[0], &st);
+                close(p[1]);
+                fds[n] = p[0], ino[n++] = st.st_ino;
+            }
+        } else if (n) {
+            int j = rand_r(&seed) % n;
+            close(fds[j]);
+            fds[j] = fds[--n], ino[j] = ino[n];
+        }
+        usleep(rand_r(&seed) % 200);
+    }
+    for (int i = 0; i < n; i++) close(fds[i]);
+    return NULL;
 }
 static void *importer(void *arg)
 {
@@ -1512,6 +1625,159 @@ int main(int argc, char **argv)
         printf("%s child_status=%d parent_ctl=%d\n", o, st, r == 0 && !strncmp(rep, "ok", 2));
         return 0;
     }
+    if (!strcmp(c, "evwindow")) {
+        /* "release" retires an event while a libcuda thread holds a use
+         * (in ev_use, about to poll: the wake goes to its number), and
+         * pauses after the wake is in place, before its own use ends.
+         * Then a second thread of that event starts poll(-1, 1000 ms), as
+         * a running app's may (release comes before the freeze). Each
+         * answers as on fd -1: 0 after its timeout, no POLLIN (review of
+         * 118d552af, G1). */
+        char dir[] = "/tmp/gsevXXXXXX";
+        if (ev_setup_as(dir, 1)) return 3;
+        struct rm_fabric_import fp = { .pOsEvent = (uint64_t)-1 };
+        struct rm_alloc a = { .hRoot = 7, .hClass = NV00F9_MEMORY_FABRIC_IMPORT_V2, .pAllocParms = (uint64_t)(uintptr_t)&fp };
+        ioctl(ev_libcuda_fd, NV_IOC(NV_ESC_RM_ALLOC, struct rm_alloc), &a);
+        static struct { int slot; unsigned gen; } w;
+        static volatile int p_r = -9, p_rev = -9, h_r = -9, h_rev = -9, wake_seen = -1;
+        static volatile double p_secs;
+        static int e;
+        e = (int)(long long)fp.pOsEvent;
+        w.slot = import_ref.slot, w.gen = import_ref.gen;
+        void *holder(void *arg) {
+            (void)arg;
+            import_ref.slot = w.slot, import_ref.gen = w.gen;
+            struct pollfd q = { -1, POLLIN, 0 };
+            h_r = poll(&q, 1, 1000);  /* held in ev_use (ev_hold) until the window is done */
+            h_rev = q.revents;
+            return NULL;
+        }
+        void *poller(void *arg) {
+            (void)arg;
+            import_ref.slot = w.slot, import_ref.gen = w.gen;
+            ev_nohold = 1;
+            for (int i = 0; !win_go && i < 5000; i++) usleep(1000);
+            wake_seen = link_is(e, "anon_inode:[eventfd]");
+            struct pollfd q = { -1, POLLIN, 0 };
+            double t0 = now_s();
+            p_r = poll(&q, 1, 1000);
+            p_secs = now_s() - t0;
+            p_rev = q.revents;
+            win_done = 1;
+            return NULL;
+        }
+        pthread_t th, tp;
+        ev_hold = 1;
+        pthread_create(&th, NULL, holder, NULL);
+        for (int i = 0; !ev_in && i < 5000; i++) usleep(1000);
+        pthread_create(&tp, NULL, poller, NULL);
+        win_armed = 1;
+        retire_all();
+        pthread_join(tp, NULL);
+        ev_hold = 0;
+        pthread_join(th, NULL);
+        printf("event=%d wake_at_number=%d poll=%d revents=%#x secs=%.2f holder_poll=%d holder_revents=%#x closed_after=%d\n",
+               e, wake_seen, p_r, p_rev, p_secs, h_r, h_rev, fcntl(e, F_GETFD) < 0);
+        return 0;
+    }
+    if (!strcmp(c, "evstress")) {
+        /* argv[2] rounds, argv[3] users: retire rounds against
+         * libcuda-like threads and an app thread, under 96 fds. */
+        int rounds = argc > 2 ? atoi(argv[2]) : 1000, nu = argc > 3 ? atoi(argv[3]) : 4;
+        limit96();
+        char dir[] = "/tmp/gsevXXXXXX";
+        if (ev_setup_as(dir, 1)) return 3;
+        int n0 = settled_count();
+        pthread_t u[16], a;
+        for (long i = 0; i < nu; i++) pthread_create(&u[i], NULL, es_user, (void *)i);
+        pthread_create(&a, NULL, es_app, NULL);
+        unsigned seed = 99;
+        for (int i = 0; i < rounds; i++) {
+            usleep(rand_r(&seed) % 1000);
+            retire_all();
+        }
+        __atomic_store_n(&es_stop, 1, __ATOMIC_SEQ_CST);
+        for (int i = 0; i < nu; i++) pthread_join(u[i], NULL);
+        pthread_join(a, NULL);
+        retire_all();
+        int left = 0;
+        for (int i = 0; i < 16; i++) left += evs[i].gen && evs[i].fd >= 0;
+        int n1 = settled_count(), wake = 0;
+        for (int f = 3; f < 96; f++) wake += fcntl(f, F_GETFD) >= 0 && link_is(f, "anon_inode:[eventfd]");
+        int p[2], ok = pipe2(p, O_CLOEXEC) == 0;
+        printf("rounds=%d false_results=%d app_lost=%d events_left_open=%d before=%d after=%d wake_fds=%d pipe2=%d\n",
+               rounds, es_bad, es_app_lost, left, n0, n1, wake, ok);
+        return 0;
+    }
+    if (!strcmp(c, "evfull")) {
+        /* The external review's shape (P1): one waiter in ppoll on its
+         * event, two idle events, and an app table with room for only the
+         * control connection when "release" comes. The release must not
+         * answer ok with a GPU device file left at an event's number. */
+        limit96();
+        char dir[] = "/tmp/gsevXXXXXX";
+        if (ev_setup_as(dir, 1)) return 3;
+        start_ctl();
+        pthread_t t;
+        pthread_create(&t, NULL, evp_thread, NULL);  /* the waiter's event first: slot 0, retired first */
+        ev_wait_stage(1);
+        int e = ev_num;
+        for (uint32_t h = 8; h <= 9; h++) {  /* two idle events: this thread's, no use held */
+            struct rm_fabric_import fp = { .pOsEvent = (uint64_t)-1 };
+            struct rm_alloc a = { .hRoot = h, .hClass = NV00F9_MEMORY_FABRIC_IMPORT_V2, .pAllocParms = (uint64_t)(uintptr_t)&fp };
+            ioctl(ev_libcuda_fd, NV_IOC(NV_ESC_RM_ALLOC, struct rm_alloc), &a);
+        }
+        __atomic_store_n(&ev_stage, 2, __ATOMIC_SEQ_CST);
+        usleep(300000);  /* in ppoll */
+        char q[256] = "", r[256] = "", r3[256];
+        ctl("quiesce", q, sizeof(q));
+        int fill[128], nf = 0;
+        while (nf < 128 && (fill[nf] = open("/dev/null", O_RDONLY | O_CLOEXEC)) >= 0) nf++;
+        close(fill[--nf]), close(fill[--nf]);  /* room for the request's socket and its accept */
+        ctl("release", r, sizeof(r));
+        int at_release = dev_files(), wake = link_is(e, "anon_inode:[eventfd]");
+        for (int i = 0; i < nf; i++) close(fill[i]);
+        ev_wait_stage(3);
+        pthread_join(t, NULL);
+        ctl("resume", r3, sizeof(r3));
+        sp(r), sp(q);
+        printf("event=%d quiesce=%.20s release=%.90s dev_files_at_release=%d wake_at_waiters_number=%d thread_r=%d "
+               "thread_revents=%d dev_files_after=%d\n", e, q, r, at_release, wake, evp_r, evp_revents, dev_files());
+        return 0;
+    }
+    if (!strcmp(c, "evrelfreeze")) {
+        /* argv[2] freeze|nofreeze. libcuda's thread is inside the kernel's
+         * ppoll (4 s) on its event, not frozen, when "release" comes (the
+         * tool's order: release, then the freeze). The release answers ok
+         * at once and the wake is at the number. With "freeze", the tool's
+         * freeze (PTRACE_INTERRUPT) and thaw follow; either way the call
+         * answers as on fd -1: 0 after its 4 s, no POLLIN, fd -1, and the
+         * number is closed when it returns. */
+        int fz = argc > 2 && !strcmp(argv[2], "freeze");
+        char dir[] = "/tmp/gsevXXXXXX";
+        if (ev_setup_as(dir, 1)) return 3;
+        start_ctl();
+        pthread_t t;
+        pthread_create(&t, NULL, evp_thread, NULL);
+        ev_wait_stage(1);
+        int e = ev_num;
+        __atomic_store_n(&ev_stage, 2, __ATOMIC_SEQ_CST);
+        usleep(300000);  /* in ppoll */
+        char q[256] = "", r[256] = "", r3[256];
+        ctl("quiesce", q, sizeof(q));
+        double t0 = now_s();
+        ctl("release", r, sizeof(r));
+        double dt = now_s() - t0;
+        int wake = link_is(e, "anon_inode:[eventfd]"), froze = fz ? freeze_for(evp_tid, 300) : 1;
+        ev_wait_stage(3);
+        pthread_join(t, NULL);
+        ctl("resume", r3, sizeof(r3));
+        sp(r);
+        printf("mode=%s froze=%d release=%.40s release_secs=%.2f wake_at_number=%d thread_r=%d thread_revents=%d "
+               "thread_fd=%d thread_secs=%.1f closed_after=%d\n", fz ? "freeze" : "nofreeze", froze == 0 || !fz, r, dt,
+               wake, evp_r, evp_revents, evp_fd, evp_secs, fcntl(e, F_GETFD) < 0);
+        return 0;
+    }
     if (!strcmp(c, "atforkorder")) {
         /* argv[2] before|after: the app's atfork child handler runs
          * before or after the shim's. The shim's numbers (control socket,
@@ -1957,7 +2223,8 @@ class ImportKeeper(unittest.TestCase):
         out = self.probe("evcycles")
         self.assertEqual((out["cycles_failed"], out["events_left_open"]), ("0", "0"), out)
         self.assertLess(float(out["worst_release_secs"]), 1.0, out)
-        self.assertEqual(out["after"], out["before"], "fds left in the app's table: %s" % out)
+        # One more: the wake eventfd, made with the first event, kept for the image.
+        self.assertEqual(int(out["after"]), int(out["before"]) + 1, "fds left in the app's table: %s" % out)
 
     def test_load_subscribes_root_clients_on_libcudas_next_call_not_a_stored_number(self):
         out = self.probe("imexresub")
@@ -1976,6 +2243,7 @@ class ImportKeeper(unittest.TestCase):
     FD_FIELDS = {
         ("gpushare.c", "evs", "fd"): "owner: the IMEX OS event; used only under a counted use (ev_use, ev_retire)",
         ("gpushare.c", "", "lease_fd"): "owner",
+        ("gpushare.c", "", "ev_wake_fd"): "owner: the IMEX wake eventfd, kept for the image, closed only by a fork child's reset",
         ("gpushare.c", "", "listen_fd"): "owner",
         ("nvsnap_ibv.c", "vctx", "wake"): "owner: the context's eventfd, closed with it",
         ("gpushare.c", "ucopy", "slot"): "keeper",
@@ -2095,6 +2363,60 @@ class ImportKeeper(unittest.TestCase):
         ibv = self._c_source("nvsnap_ibv.c")
         self.assertEqual(re.findall(r"c->v\.(?:cmd|async)_fd = ([^;]*);", ibv), ["-1", "-1"])
         self.assertNotRegex(src, r"\bimport_ev\b", "a thread-local copy of the IMEX event's number came back")
+
+    # Import events at "release" (review of 118d552af: G1, external P1 = G4).
+
+    def test_a_poll_in_the_retire_window_answers_as_on_fd_minus_1(self):
+        """release pauses after the wake is at the event's number, before
+        its use ends; a thread that starts poll(-1, 1000 ms) then, and the
+        one whose use the wake was for, answer as on fd -1: 0, no POLLIN
+        (review of 118d552af, G1)."""
+        for _ in range(5):
+            out = self.probe("evwindow")
+            self.assertEqual(out["wake_at_number"], "1", out)
+            self.assertEqual((out["poll"], out["revents"]), ("0", "0"), "a false import event: %s" % out)
+            self.assertGreaterEqual(float(out["secs"]), 0.9, out)
+            self.assertEqual((out["holder_poll"], out["holder_revents"], out["closed_after"]), ("0", "0", "1"), out)
+
+    def test_retire_rounds_against_libcuda_like_threads_give_no_false_event(self):
+        """1000 retire rounds against 4 libcuda-like threads and an app
+        thread, under 96 fds, 3 runs: no stand-in call returns an event
+        (the device is a FIFO nobody writes), no app pipe changes, no event
+        is left open; the shim keeps one fd more (its wake eventfd)."""
+        for _ in range(3):
+            out = self.probe("evstress", "1000", "4")
+            self.assertEqual((out["false_results"], out["app_lost"], out["events_left_open"], out["pipe2"]),
+                             ("0", "0", "0", "1"), out)
+            self.assertEqual(int(out["after"]), int(out["before"]) + 1, "fds left beyond the wake eventfd: %s" % out)
+
+    def test_release_with_a_full_fd_table_never_answers_ok_with_a_device_file_left(self):
+        """The external review's shape: one waiter, two idle events, room
+        for the control connection only. release needs no new fd (the wake
+        exists since the first event): ok, no device file left at any
+        event's number, the waiter's number holds the wake."""
+        out = self.probe("evfull")
+        self.assertEqual(out["quiesce"][:2], "ok", out)
+        self.assertTrue(out["release"].startswith("ok_released") or out["release"].startswith("err"), out)
+        if out["release"].startswith("ok"):
+            self.assertEqual((out["dev_files_at_release"], out["wake_at_waiters_number"]), ("0", "1"), out)
+        self.assertEqual((out["thread_r"], out["thread_revents"], out["dev_files_after"]), ("0", "0", "0"), out)
+
+    def test_a_waiter_inside_the_kernels_poll_at_release_answers_as_on_fd_minus_1(self):
+        """release comes before the freeze: a thread inside the kernel's
+        ppoll on its event is not frozen. Without a freeze it waits out its
+        timeout on the device file (0); with the tool's freeze and thaw its
+        ppoll restarts on the wake and answers as on fd -1 (0 after its
+        4 s). Never POLLIN; the number is closed when it returns."""
+        for mode in ("nofreeze", "freeze"):
+            out = self.probe("evrelfreeze", mode)
+            if out["froze"] != "1":
+                self.skipTest("ptrace denied here")
+            self.assertTrue(out["release"].startswith("ok"), out)
+            self.assertLess(float(out["release_secs"]), 1.0, out)
+            self.assertEqual(out["wake_at_number"], "1", out)
+            self.assertEqual((out["thread_r"], out["thread_revents"], out["thread_fd"], out["closed_after"]),
+                             ("0", "0", "-1", "1"), "%s: %s" % (mode, out))
+            self.assertGreaterEqual(float(out["thread_secs"]), 3.8, out)
 
     # The fork contract (docs/design/GPUSHARE.md).
 
