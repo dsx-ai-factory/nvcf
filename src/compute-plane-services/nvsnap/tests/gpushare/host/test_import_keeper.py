@@ -592,7 +592,7 @@ static int frozen_request(const char *cmd, char *rep, size_t n)
     rep[got < 0 ? 0 : got] = 0;
     return WIFEXITED(st) && !WEXITSTATUS(st) ? 0 : -1;
 }
-static volatile int av_done, av_r = -9;
+static volatile int av_done, av_r = -9, av_rdma_fd = -1;
 static void *av_import(void *a)
 {
     (void)a;
@@ -600,6 +600,25 @@ static void *av_import(void *a)
     av_r = imp_one(&h);
     av_done = 1;
     return NULL;
+}
+/* NCCL's verbs library opening its first device: the shim is told of
+ * the device's file (as ibv_open_device does with no fence held). */
+static void *av_rdma(void *a)
+{
+    (void)a;
+    av_rdma_fd = memfd_create("verbs", MFD_CLOEXEC);
+    nvsnap_gpushare_rdma_fd(av_rdma_fd, 1);
+    av_r = av_rdma_fd < 0;
+    av_done = 1;
+    return NULL;
+}
+/* "postqimp": libcuda's own import calls, counted. */
+static __typeof__(r_import) pq_orig;
+static volatile int pq_calls;
+static CUresult pq_count(CUmemGenericAllocationHandle *h, void *os, CUmemAllocationHandleType t)
+{
+    __atomic_add_fetch(&pq_calls, 1, __ATOMIC_SEQ_CST);
+    return pq_orig(h, os, t);
 }
 static void ev_wait_stage(int st) { for (int i = 0; __atomic_load_n(&ev_stage, __ATOMIC_SEQ_CST) < st && i < 10000; i++) usleep(1000); }
 
@@ -2129,6 +2148,7 @@ int main(int argc, char **argv)
          * freeze is taken the moment a sender is counted. Then resume. */
         const char *env = argc > 2 ? argv[2] : "nogetfd";
         int mode = argc > 3 ? atoi(argv[3]) : 1, fill = argc > 4 ? atoi(argv[4]) : 0;
+        int rdma = argc > 5 && !strcmp(argv[5], "rdma");  /* a verbs file, not an import */
         if (deny_env(env)) return 3;
         if (fill) {
             struct rlimit rl = { (rlim_t)fill + 1024, (rlim_t)fill + 1024 };
@@ -2154,7 +2174,7 @@ int main(int argc, char **argv)
         }
         if (mode == 1) __atomic_store_n(&ksend_hold, 1, __ATOMIC_SEQ_CST);
         pthread_t t;
-        pthread_create(&t, NULL, av_import, NULL);
+        pthread_create(&t, NULL, rdma ? av_rdma : av_import, NULL);
         /* Until the import has a sender, is done, or waits at the gate (3 s at most). */
         for (double t0 = now_s(); now_s() - t0 < 3.0;) {
             if (av_done || __atomic_load_n(&ksenders, __ATOMIC_SEQ_CST) || __atomic_load_n(&mgate.waiting, __ATOMIC_SEQ_CST)) break;
@@ -2167,12 +2187,88 @@ int main(int argc, char **argv)
         frozen_request("void", vr, sizeof(vr));
         double vs = now_s() - t0;
         __atomic_store_n(&ksend_hold, 0, __ATOMIC_SEQ_CST);
-        char rr[GPUSHARE_REPLY_MAX] = "";
+        char rr[GPUSHARE_REPLY_MAX] = "", q2[GPUSHARE_REPLY_MAX] = "";
         ctl("resume", rr, sizeof(rr));
         pthread_join(t, NULL);
-        sp(all), sp(vr), sp(rr);
+        /* The next capture: a verbs file opened with the gates closed is
+         * unkept, and refused while it lives. */
+        if (rdma) {
+            ctl("hold", q2, sizeof(q2));
+            ctl("quiesce", q2, sizeof(q2));
+            char r3[GPUSHARE_REPLY_MAX];
+            ctl("resume", r3, sizeof(r3));
+        }
+        sp(all), sp(vr), sp(rr), sp(q2);
         printf("env=%s mode=%d steps=%s senders_at_freeze=%d waiting_at_gate=%d armed_void=%.140s void_secs=%.2f "
-               "resume=%.60s late_import=%d\n", env, mode, all, ns, gw, vr, vs, rr, av_r);
+               "resume=%.60s late_import=%d next_quiesce=%.200s\n", env, mode, all, ns, gw, vr, vs, rr, av_r,
+               q2[0] ? q2 : "none");
+        return 0;
+    }
+    if (!strcmp(c, "postqimp")) {
+        /* argv[2] env: hold, quiesce, "void 0"; then an app thread imports
+         * a POSIX fd no shim on this node exported; then release, as the
+         * tool sends it (the review of 71f3f4df9, J1). The import must not
+         * reach the driver unrecorded: either it waits before libcuda's
+         * call, or release refuses it (no known exporter). */
+        const char *env = argc > 2 ? argv[2] : "none";
+        if (deny_env(env)) return 3;
+        start_ctl();
+        pq_orig = REAL(r_import, "cuMemImportFromShareableHandle");
+        r_import = pq_count;
+        char all[1200] = "";
+        const char *seq[] = { "hold", "quiesce", "void 0" };
+        for (int i = 0; i < 3; i++) {
+            rep[0] = 0;
+            ctl(seq[i], rep, sizeof(rep));
+            size_t k = strlen(all);
+            snprintf(all + k, sizeof(all) - k, "%s%s=%.40s", k ? "|" : "", seq[i], rep);
+        }
+        pthread_t t;
+        pthread_create(&t, NULL, av_import, NULL);
+        usleep(300000);
+        int calls = __atomic_load_n(&pq_calls, __ATOMIC_SEQ_CST), recorded;
+        slock(&mu);
+        recorded = n_imps;
+        pthread_mutex_unlock(&mu);
+        char rr[GPUSHARE_REPLY_MAX] = "";
+        ctl("release", rr, sizeof(rr));
+        int done_at_release = av_done;
+        ctl("resume", rep, sizeof(rep));
+        pthread_join(t, NULL);
+        sp(all), sp(rr);
+        printf("env=%s steps=%s driver_import_before_release=%d import_returned_before_release=%d "
+               "imps_recorded_at_release=%d release=%.160s late_import=%d driver_imports=%d\n", env, all, calls,
+               done_at_release, recorded, rr, av_r, pq_calls);
+        return 0;
+    }
+    if (!strcmp(c, "postqrdma")) {
+        /* argv[2] env: hold, quiesce, "void 0"; then NCCL opens its first
+         * verbs device (no fence: none was open at quiesce); then release.
+         * Refused, naming the file; after resume, every quiesce refuses
+         * while it lives; once NCCL closes it, quiesce answers ok. */
+        const char *env = argc > 2 ? argv[2] : "none";
+        if (deny_env(env)) return 3;
+        start_ctl();
+        const char *seq[] = { "hold", "quiesce", "void 0" };
+        for (int i = 0; i < 3; i++) ctl(seq[i], rep, sizeof(rep));
+        pthread_t t;
+        pthread_create(&t, NULL, av_rdma, NULL);
+        pthread_join(t, NULL);
+        char rr[GPUSHARE_REPLY_MAX] = "", q2[GPUSHARE_REPLY_MAX] = "", q3[GPUSHARE_REPLY_MAX] = "";
+        int senders = __atomic_load_n(&ksenders, __ATOMIC_SEQ_CST);
+        ctl("release", rr, sizeof(rr));
+        ctl("resume", rep, sizeof(rep));
+        ctl("hold", rep, sizeof(rep));
+        ctl("quiesce", q2, sizeof(q2));
+        ctl("resume", rep, sizeof(rep));
+        nvsnap_gpushare_rdma_fd(av_rdma_fd, 0);  /* NCCL closes the device */
+        close(av_rdma_fd);
+        ctl("hold", rep, sizeof(rep));
+        ctl("quiesce", q3, sizeof(q3));
+        ctl("resume", rep, sizeof(rep));
+        sp(rr), sp(q2), sp(q3);
+        printf("env=%s senders=%d release=%.200s quiesce_while_open=%.200s quiesce_after_close=%.60s\n", env, senders, rr,
+               q2, q3);
         return 0;
     }
     if (!strcmp(c, "closerace")) {
@@ -2866,6 +2962,48 @@ class ImportKeeper(unittest.TestCase):
         """As above with no hook: the freeze is taken the moment a sender
         is counted (or the import waits at the gate), at 1000 app fds."""
         self.check_armed_void("rtd", 2, 1000)
+
+    def test_an_import_after_quiesce_does_not_reach_the_driver_unrecorded(self):
+        """An app import after "quiesce" and "void 0", then "release": the
+        import waits before libcuda's call (the gate is around the whole
+        entry point), or release refuses it; never a driver import that
+        release does not see (the review of 71f3f4df9, J1)."""
+        for env in ("none", "rtd"):
+            with self.subTest(env=env):
+                out = self.probe("postqimp", env)
+                refused = "no_known_exporter" in out["release"]
+                waited = (out["driver_import_before_release"], out["import_returned_before_release"]) == ("0", "0")
+                self.assertTrue(refused or waited, "an import reached the driver after quiesce, unseen by release: %s" % out)
+                self.assertEqual((out["late_import"], out["driver_imports"]), ("0", "1"), out)
+
+    def test_a_verbs_file_opened_after_quiesce_starts_no_sender_and_is_refused(self):
+        """pidfd_getfd denied, no verbs device open at quiesce: NCCL's
+        first device opened after "void 0" starts no handoff sender, and
+        "release" refuses it, naming the file; after resume every quiesce
+        refuses while it lives, and not once NCCL closes it (J2)."""
+        for env in ("nogetfd", "rtd"):
+            with self.subTest(env=env):
+                out = self.probe("postqrdma", env)
+                self.assertEqual(out["senders"], "0", out)
+                self.assertIn("err_unkept_verbs_file", out["release"], out)
+                self.assertIn("opened_after", out["release"], out)
+                self.assertIn("err_unkept_verbs_file", out["quiesce_while_open"], out)
+                self.assertEqual(out["quiesce_after_close"], "ok_quiesced", out)
+
+    def test_a_verbs_file_opened_after_release_leaves_the_armed_void_ok(self):
+        """As armvoid, the late open a verbs file (J2): with the sender
+        held in its close (or none, the freeze the moment one is counted),
+        the armed void answers ok, so the tool's rollback runs; the next
+        quiesce refuses the unkept file."""
+        for env, mode, fill in (("nogetfd", 1, 0), ("rtd", 1, 0), ("nogetfd", 2, 1000), ("rtd", 2, 1000)):
+            with self.subTest(env=env, mode=mode):
+                out = self.probe("armvoid", env, str(mode), str(fill), "rdma")
+                self.assertIn("release=ok_released", out["steps"], out)
+                self.assertTrue(out["armed_void"].startswith("ok"), "the armed void failed (VOID_FAILED): %s" % out)
+                self.assertEqual(out["senders_at_freeze"], "0", out)
+                self.assertLess(float(out["void_secs"]), 1.0, out)
+                self.assertTrue(out["resume"].startswith("ok"), out)
+                self.assertIn("err_unkept_verbs_file", out["next_quiesce"], out)
 
     def test_two_releases_of_one_variable_close_the_shims_file_once_and_never_the_apps(self):
         """Two shim threads release the same variable at once while the app
