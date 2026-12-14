@@ -89,3 +89,24 @@ func TestProviderRedactsEverySpanText(t *testing.T) {
 		}
 	}
 }
+
+func TestProviderRedactsArgv(t *testing.T) {
+	exp := tracetest.NewInMemoryExporter()
+	tp := newProvider(exp, resource.Empty())
+	t.Cleanup(func() { _ = tp.Shutdown(context.Background()) })
+	_, s := tp.Tracer("p").Start(context.Background(), "diagnostic")
+	args := []string{"--password", "QzValue1", "--token=x QzValue2", "--user", "alice"}
+	s.SetAttributes(attribute.StringSlice("args", args))
+	s.End()
+	if err := tp.ForceFlush(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	spans := exp.GetSpans()
+	if len(spans) != 1 || len(spans[0].Attributes) != 1 {
+		t.Fatalf("unexpected spans: %+v", spans)
+	}
+	got := spans[0].Attributes[0].Value.AsStringSlice()
+	if strings.Join(got, "|") != "--password|[REDACTED]|--token=[REDACTED]|--user|alice" {
+		t.Errorf("span arguments %+v", got)
+	}
+}

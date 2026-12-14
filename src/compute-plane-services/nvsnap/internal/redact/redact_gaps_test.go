@@ -203,3 +203,34 @@ func TestValueSliceFlagValue(t *testing.T) {
 		t.Fatalf("Value(%q) = %q, want %q", in, got, want)
 	}
 }
+
+func TestLoggerPreservesSecretArgumentBoundaries(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		in   any
+	}{
+		{"argv", []string{"--token=x " + canary, "--user", "alice"}},
+		{"array assignment", `args=["--password","` + canary + `"]`},
+		{"space in quoted equals", `args: ["--token=x ` + canary + `","safe"]`},
+		{"two flags compact", `args: ["--token=x,y","--api-key", "` + canary + `"]`},
+		{"quoted flags adjacent", `args: ["--password","--token","` + canary + `"]`},
+		{"empty equals before flag", "tool --password= --token " + canary},
+		{"marker prefix", "tool --password " + Mark + canary},
+		{"flow sequence", "args: [--password=a, --api-key, " + canary + "]"},
+		{"quoted key in list", "items:\n-   \"api_key\": |-\n      " + canary + "\n"},
+		{"plain scalar", "password: x," + canary + "\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, f := range []logrus.Formatter{&logrus.TextFormatter{DisableColors: true}, &logrus.JSONFormatter{}} {
+				l := NewLogger()
+				var buf bytes.Buffer
+				l.SetOutput(&buf)
+				l.SetFormatter(f)
+				l.WithField("detail", tc.in).Info("diagnostic")
+				if strings.Contains(buf.String(), canary) || !strings.Contains(buf.String(), Mark) {
+					t.Errorf("logrus %T wrote %s", f, buf.String())
+				}
+			}
+		})
+	}
+}
