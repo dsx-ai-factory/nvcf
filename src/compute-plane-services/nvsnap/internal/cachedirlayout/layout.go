@@ -8,10 +8,15 @@
 package cachedirlayout
 
 import (
+	"context"
+	"errors"
+	"io/fs"
 	"maps"
+	"os"
 	"path"
 	"slices"
 	"strings"
+	"syscall"
 )
 
 // CompileDirs are the compile caches by env name, each at its place under
@@ -61,4 +66,54 @@ func CredentialFile(rel string) bool {
 		}
 	}
 	return false
+}
+
+// ErrCredentialAlias refuses a capture when omitting the name would still
+// copy a credential under a different name. A link's target need not even
+// have the same meaning in the agent's and the pod's mount namespaces.
+var ErrCredentialAlias = errors.New("credential path in the cachedir is a link")
+
+// CredentialLink includes links to a directory under which a tool can
+// write a credential. A non-following walk would never see the file.
+func CredentialLink(rel string) bool {
+	switch path.Base(rel) {
+	case "model":
+		return rel == "model"
+	case ".aws", ".config", ".ngc", ".docker", "huggingface", ".huggingface":
+		return true
+	case "gcloud":
+		return path.Base(path.Dir(rel)) == ".config"
+	}
+	return CredentialFile(rel)
+}
+
+// CheckCredentialLinks examines the whole source, even entries excluded
+// from the copy. Never resolve a pod's symlink through the host.
+func CheckCredentialLinks(ctx context.Context, src string) error {
+	root, err := os.OpenRoot(src)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	return fs.WalkDir(root.FS(), ".", func(rel string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if d.Type()&fs.ModeSymlink != 0 && CredentialLink(rel) {
+			return ErrCredentialAlias
+		}
+		if d.Type().IsRegular() && CredentialFile(rel) {
+			info, err := d.Info()
+			if err != nil {
+				return err
+			}
+			if st, ok := info.Sys().(*syscall.Stat_t); !ok || st.Nlink > 1 {
+				return ErrCredentialAlias
+			}
+		}
+		return nil
+	})
 }

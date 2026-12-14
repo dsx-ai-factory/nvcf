@@ -39,6 +39,8 @@ import (
 
 // CaptureRequest describes a pod the agent should capture.
 type CaptureRequest struct {
+	// Recheck the live cachedir after each store stages its copy.
+	beforeCommit func(context.Context) error
 	// Hash, when set, is the content hash to store the capture under
 	// (stamped on the pod at admission by the election webhook). Empty
 	// means compute it from HashInput.
@@ -465,6 +467,7 @@ func (c *Capturer) buildSources(pid int, req CaptureRequest) (
 				// Captured whole and seeded into other pods: never a
 				// credential file a login left (cachedirlayout.CredentialFile).
 				SkipCredentials: true,
+				BeforeCommit:    req.beforeCommit,
 			})
 			volumes = append(volumes, checkpointstore.VolumeMeta{
 				Name:      "cachedir",

@@ -36,6 +36,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -49,6 +50,7 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	"golang.org/x/sys/unix"
 
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/cachedirlayout"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/tracing"
 )
 
@@ -69,15 +71,16 @@ import (
 // Copy calls on the same Copier would race on inodeMap and are not
 // supported (the orchestrator instantiates one Copier per source tree).
 type Copier struct {
-	excludes    map[string]struct{} // absolute paths (e.g. "/etc/hostname")
-	inodeMap    map[uint64]string   // dev<<32|ino → first dst path; second occurrence becomes hardlink
-	inodeMu     sync.Mutex          // guards inodeMap (called once per regular file — cheap contention)
-	bytesCopied atomic.Int64
-	filesCopied atomic.Int64
-	workers     int
-	faithful    bool // see faithful.go
-	skip        func(rel string) bool
-	log         logrus.FieldLogger
+	excludes     map[string]struct{} // absolute paths (e.g. "/etc/hostname")
+	inodeMap     map[uint64]string   // dev<<32|ino → first dst path; second occurrence becomes hardlink
+	inodeMu      sync.Mutex          // guards inodeMap (called once per regular file — cheap contention)
+	bytesCopied  atomic.Int64
+	filesCopied  atomic.Int64
+	workers      int
+	faithful     bool // see faithful.go
+	cachedir     bool
+	beforeCommit func(context.Context) error
+	log          logrus.FieldLogger
 	// root and base name the destination of the running Copy: base is a
 	// directory beneath root. Every destination entry is reached through
 	// root (destination.go), so nothing at the destination, a symlink
@@ -203,6 +206,39 @@ func (c *Copier) CopyInRoot(ctx context.Context, src string, root *os.Root, dst 
 	if !srcInfo.IsDir() {
 		return 0, 0, fmt.Errorf("src is not a directory: %s", src)
 	}
+	if c.cachedir {
+		// A failed writer may have left files on a reattached volume.
+		// A fresh filtered copy must not publish those files on retry.
+		entries, err := fs.ReadDir(root.FS(), filepath.ToSlash(c.base))
+		if err != nil {
+			return 0, 0, err
+		}
+		for _, d := range entries {
+			if d.IsDir() && d.Name() == "lost+found" {
+				if files, err := fs.ReadDir(root.FS(), filepath.ToSlash(filepath.Join(c.base, d.Name()))); err == nil && len(files) == 0 {
+					continue
+				}
+			}
+			return 0, 0, errors.New("filtered capture requires an empty destination")
+		}
+		if err := cachedirlayout.CheckCredentialLinks(ctx, src); err != nil {
+			return 0, 0, err
+		}
+		// The exclusive writer has an empty destination. Discard failed
+		// staging while the volume is mounted. A failed cleanup still
+		// leaves the next writer subject to the empty check above.
+		defer func() {
+			if retErr != nil {
+				entries, err := fs.ReadDir(root.FS(), filepath.ToSlash(c.base))
+				retErr = errors.Join(retErr, err)
+				for _, e := range entries {
+					if e.Name() != "lost+found" {
+						retErr = errors.Join(retErr, root.RemoveAll(filepath.Join(c.base, e.Name())))
+					}
+				}
+			}
+		}()
+	}
 	// Apply src's mode to the dst root (best effort; ignore if dst
 	// already exists with different perms), and in faithful mode its
 	// owner and full mode as for every other entry.
@@ -315,7 +351,13 @@ func (c *Copier) CopyInRoot(ctx context.Context, src string, root *os.Root, dst 
 	if e := firstErr.Load(); e != nil {
 		return c.bytesCopied.Load(), c.filesCopied.Load(), e.(error)
 	}
-	return c.bytesCopied.Load(), c.filesCopied.Load(), nil
+	if c.cachedir {
+		retErr = cachedirlayout.CheckCredentialLinks(ctx, src)
+		if retErr == nil && c.beforeCommit != nil {
+			retErr = c.beforeCommit(ctx)
+		}
+	}
+	return c.bytesCopied.Load(), c.filesCopied.Load(), retErr
 }
 
 // dispatch handles one walk entry. Directories, symlinks, devices,
@@ -410,7 +452,7 @@ func (c *Copier) dispatch(ctx context.Context, jobs chan<- fileJob, srcPath, dst
 // "etc/hostname") matches an exact exclude or is a descendant of an
 // excluded directory.
 func (c *Copier) isExcluded(rel string) bool {
-	if c.skip != nil && c.skip(filepath.ToSlash(rel)) {
+	if c.cachedir && (rel == "lost+found" || cachedirlayout.CredentialFile(filepath.ToSlash(rel))) {
 		return true
 	}
 	if len(c.excludes) == 0 {
@@ -442,7 +484,11 @@ func (c *Copier) copyRegular(srcPath, dstRel string, info os.FileInfo, directBuf
 
 // copyRegularTo copies srcPath to dstPath, a destination path from inDst.
 func (c *Copier) copyRegularTo(srcPath, dstPath string, info os.FileInfo, directBuf []byte) error {
-	in, err := os.Open(srcPath)
+	flags := os.O_RDONLY
+	if c.cachedir {
+		flags |= syscall.O_NOFOLLOW | syscall.O_NONBLOCK
+	}
+	in, err := os.OpenFile(srcPath, flags, 0)
 	if err != nil {
 		if IsTransientErr(err) {
 			c.log.WithError(err).WithField("path", srcPath).Debug("source removed mid-walk; skipping")
@@ -451,6 +497,17 @@ func (c *Copier) copyRegularTo(srcPath, dstPath string, info os.FileInfo, direct
 		return err
 	}
 	defer func() { _ = in.Close() }()
+	if c.cachedir {
+		actual, err := in.Stat()
+		if err != nil {
+			return err
+		}
+		if !os.SameFile(info, actual) || !actual.Mode().IsRegular() {
+			return errors.New("filtered source changed during copy")
+		}
+		// Direct I/O would re-open the path after this check.
+		directBuf = nil
+	}
 	// Never write into an inode already at the destination: it may be a
 	// hard link to a file outside it. Unlink the name and create a new
 	// file in its place.

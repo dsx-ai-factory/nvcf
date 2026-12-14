@@ -78,6 +78,43 @@ var errNoKube = errors.New("no kube client")
 // capture (cachedirSubdirs) has no mount point for it in the read-only
 // rox.
 func (m *Mutator) cacheScratchFor(ctx context.Context, ns string, main *corev1.Container, envs []corev1.EnvVar) cacheScratch {
+	eff, mayBind := m.cachedirBindings(ctx, ns, main, envs)
+	for _, n := range slices.Sorted(maps.Keys(CachedirScratchDirs)) {
+		if b, ok := eff[n]; ok && !b.known && !mayBind[n] {
+			return cacheScratch{skip: b.code, name: n}
+		}
+	}
+	var out cacheScratch
+	for _, d := range slices.Sorted(maps.Values(CachedirScratchDirs)) {
+		at := path.Join(path.Clean(m.CacheDir), d)
+		if slices.ContainsFunc(main.VolumeMounts, func(vm corev1.VolumeMount) bool { return path.Clean(vm.MountPath) == at }) {
+			continue // the pod mounts its own volume there
+		}
+		for _, n := range slices.Sorted(maps.Keys(eff)) {
+			if b := eff[n]; b.known && pathUnder(path.Clean(b.value), at) || mayBind[n] && CachedirScratchDirs[n] == d {
+				out.mounts = append(out.mounts, corev1.VolumeMount{Name: cacheScratchVolumeName, MountPath: at, SubPath: d})
+				break
+			}
+		}
+	}
+	return out
+}
+
+// CachedirConfigDenials checks paths that a launcher could have used
+// before exec replaced its environment. The live process check still
+// covers image defaults, secrets and values changed since startup.
+func (m *Mutator) CachedirConfigDenials(ctx context.Context, ns string, c *corev1.Container) []CachedirDenial {
+	eff, _ := m.cachedirBindings(ctx, ns, c, nil)
+	var env []corev1.EnvVar
+	for _, n := range slices.Sorted(maps.Keys(eff)) {
+		if b := eff[n]; b.known {
+			env = append(env, corev1.EnvVar{Name: n, Value: b.value})
+		}
+	}
+	return CachedirJudge(c.VolumeMounts, env, c.WorkingDir)
+}
+
+func (m *Mutator) cachedirBindings(ctx context.Context, ns string, main *corev1.Container, envs []corev1.EnvVar) (map[string]envBinding, map[string]bool) {
 	eff, defined := map[string]envBinding{}, map[string]string{}
 	// mayBind: scratch names an envFrom secretRef may have bound last.
 	mayBind := map[string]bool{}
@@ -177,23 +214,6 @@ func (m *Mutator) cacheScratchFor(ctx context.Context, ns string, main *corev1.C
 			set(e.Name, envBinding{code: ScratchSkipUnresolved})
 		}
 	}
-	for _, n := range slices.Sorted(maps.Keys(CachedirScratchDirs)) {
-		if b, ok := eff[n]; ok && !b.known && !mayBind[n] {
-			return cacheScratch{skip: b.code, name: n}
-		}
-	}
-	var out cacheScratch
-	for _, d := range slices.Sorted(maps.Values(CachedirScratchDirs)) {
-		at := path.Join(path.Clean(m.CacheDir), d)
-		if slices.ContainsFunc(main.VolumeMounts, func(vm corev1.VolumeMount) bool { return path.Clean(vm.MountPath) == at }) {
-			continue // the pod mounts its own volume there
-		}
-		for _, n := range slices.Sorted(maps.Keys(eff)) {
-			if b := eff[n]; b.known && pathUnder(path.Clean(b.value), at) || mayBind[n] && CachedirScratchDirs[n] == d {
-				out.mounts = append(out.mounts, corev1.VolumeMount{Name: cacheScratchVolumeName, MountPath: at, SubPath: d})
-				break
-			}
-		}
-	}
-	return out
+
+	return eff, mayBind
 }

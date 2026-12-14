@@ -15,6 +15,7 @@ package treecopy
 // page cache, where whoever reads the copy next finds it.
 
 import (
+	"context"
 	"errors"
 	"io"
 	"os"
@@ -118,7 +119,8 @@ func copyDirect(out io.Writer, srcPath string, buf []byte) (int64, error) {
 	}
 }
 
-// SetSkip leaves out every entry whose path in the source (relative,
-// slash-separated) skip matches, wherever it is: a directory with all
-// it holds.
-func (c *Copier) SetSkip(skip func(rel string) bool) { c.skip = skip }
+// SetCachedir filters a live cache capture. Recheck the pod with its
+// bytes staged, while a refusal can still abort the copy.
+func (c *Copier) SetCachedir(beforeCommit func(context.Context) error) {
+	c.cachedir, c.beforeCommit = true, beforeCommit
+}

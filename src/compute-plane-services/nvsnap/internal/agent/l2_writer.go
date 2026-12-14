@@ -42,7 +42,6 @@ import (
 
 	"github.com/sirupsen/logrus"
 
-	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/cachedirlayout"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/checkpointstore"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/treecopy"
 )
@@ -120,7 +119,7 @@ func (c *AgentCopier) Copy(ctx context.Context, destRoot string, sources []check
 			}))
 			tc.SetFaithful(src.Faithful)
 			if src.SkipCredentials {
-				tc.SetSkip(cachedirlayout.CredentialFile)
+				tc.SetCachedir(src.BeforeCommit)
 			}
 			bytes, files, err := tc.CopyInRoot(ctx, fullSrc, root, src.DstSubpath)
 			if err != nil {

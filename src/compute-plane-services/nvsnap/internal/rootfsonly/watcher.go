@@ -34,6 +34,7 @@ import (
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/tools/cache"
 
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/cachedirlayout"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/capturehold"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/checkpointstore"
 )
@@ -59,6 +60,7 @@ const stampedHashAnnotation = "nvsnap.io/hash"
 // elected for, and an error naming why not otherwise.
 type StampVerifier interface {
 	VerifyStamp(ctx context.Context, pod *corev1.Pod, hash, nodeComputeCapability string) error
+	ExpireRefused(ctx context.Context, pod *corev1.Pod, hash string) error
 }
 
 // Watcher subscribes to Pod events on the local node, detects warm pods
@@ -109,7 +111,7 @@ type Watcher struct {
 	// Log is the structured logger; nil disables logging.
 	Log logrus.FieldLogger
 
-	// Precheck, when set, judges the pod just before its capture; an
+	// Precheck judges the pod before capture and before each store commits. An
 	// error means it is not captured. With again the pod is asked again
 	// on a later event; without, a refusal holds for the pod and it is
 	// not asked again.
@@ -329,9 +331,29 @@ func (w *Watcher) runCapture(ctx context.Context, pod *corev1.Pod) {
 	if !ok {
 		return
 	}
+	// A permanently refused leader will never promote a capture.
+	// Let the existing deadline reconciler recover its followers.
+	if hash := pod.Annotations[stampedHashAnnotation]; w.Stamps != nil && checkpointstore.IsHash(hash) {
+		defer func() {
+			if refused {
+				if err := w.Stamps.ExpireRefused(captureCtx, pod, hash); err != nil {
+					log.WithError(err).Warn("watcher: cannot advance the refused leader's deadline")
+				}
+			}
+		}()
+	}
+	// A process can start between the first check and the copy. Check
+	// again before each backend publishes anything to another pod.
+	var check func(context.Context) error
 	if w.Precheck != nil {
-		if again, err := w.Precheck(captureCtx, pod); err != nil {
-			refused = !again
+		check = func(ctx context.Context) error {
+			again, err := w.Precheck(ctx, pod)
+			if err != nil {
+				refused = !again
+			}
+			return err
+		}
+		if err := check(captureCtx); err != nil {
 			log.WithError(err).Warn("watcher: the pod is not captured")
 			return
 		}
@@ -346,6 +368,7 @@ func (w *Watcher) runCapture(ctx context.Context, pod *corev1.Pod) {
 		MainContainer:   0,
 		MainContainerID: mainContainerID(pod, 0),
 		HashInput:       hashInput,
+		beforeCommit:    check,
 	}
 	// Resolve GPU metadata from the capture node's labels (best-effort;
 	// empty on lookup failure). GPUType/DriverVersion are display-only;
@@ -363,6 +386,11 @@ func (w *Watcher) runCapture(ctx context.Context, pod *corev1.Pod) {
 	req.Hash = w.verifiedStamp(captureCtx, pod, req.HashInput.GPUComputeCapability, log)
 	m, err := w.Capturer.Capture(captureCtx, req)
 	if err != nil {
+		if refused || errors.Is(err, cachedirlayout.ErrCredentialAlias) {
+			refused = true
+			log.WithError(err).Warn("watcher: the pod is not captured")
+			return
+		}
 		log.WithError(err).Warn("capture failed; will retry on next Update event")
 		// The deferred release above re-arms the pod; no explicit Delete.
 		return

@@ -1562,6 +1562,13 @@ func treeState(root string) (map[string]entryState, error) {
 			e.ctime = st.Ctim.Nano()
 		}
 		if info.Mode()&fs.ModeSymlink != 0 {
+			rel, err := filepath.Rel(root, p)
+			if err != nil {
+				return err
+			}
+			if cachedirlayout.CredentialLink(filepath.ToSlash(rel)) {
+				return cachedirlayout.ErrCredentialAlias
+			}
 			if e.target, err = os.Readlink(p); err != nil {
 				return err
 			}
@@ -1631,6 +1638,10 @@ func (a *Agent) cachedirDenials(ctx context.Context, pod *corev1.Pod) ([]webhook
 			c := &cs[i]
 			if len(webhook.CachedirMounts(c)) > 0 {
 				unseen[c.Name] = len(c.EnvFrom) > 0 || slices.ContainsFunc(c.Env, func(e corev1.EnvVar) bool { return e.ValueFrom != nil })
+				if unseen[c.Name] {
+					m := webhook.Mutator{Kube: a.kubeClient}
+					out = append(out, m.CachedirConfigDenials(ctx, pod.Namespace, c)...)
+				}
 			}
 		}
 	}
