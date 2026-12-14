@@ -2181,7 +2181,7 @@ func serviceAddrMoves(captured []string, target []corev1.Service) (map[string]st
 				}
 			}
 			if out[o.String()] == "" {
-				return nil, fmt.Errorf("Service %s has no counterpart address for %s", name, old)
+				return nil, fmt.Errorf("captured Service %s has no counterpart address for %s", name, old)
 			}
 		}
 	}

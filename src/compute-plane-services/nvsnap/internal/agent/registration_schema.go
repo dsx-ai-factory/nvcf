@@ -1357,7 +1357,8 @@ func podLabelsOf(pod *corev1.Pod) *podLabels {
 	if key == "" {
 		return pl
 	}
-	for _, v := range pod.Spec.Volumes {
+	for i := range pod.Spec.Volumes {
+		v := &pod.Spec.Volumes[i]
 		if v.Name != "topology-labels" {
 			continue
 		}

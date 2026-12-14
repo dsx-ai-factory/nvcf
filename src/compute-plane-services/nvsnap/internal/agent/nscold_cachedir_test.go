@@ -770,8 +770,8 @@ func TestNSColdCaptureLosesToSameNodeTakeover(t *testing.T) {
 			t.Cleanup(func() { cachedirBeforeCopy = old })
 			later := time.Now().Add(cachedirCaptureStale + time.Minute).UTC().Truncate(time.Second)
 			cachedirBeforeCopy = func(_ string) {
-				if token, err := c.claimNSColdRank(ctx, key, ordinal, later); err != nil || token == "" {
-					t.Fatalf("takeover: %v %v", token, err)
+				if token, claimErr := c.claimNSColdRank(ctx, key, ordinal, later); claimErr != nil || token == "" {
+					t.Fatalf("takeover: %v %v", token, claimErr)
 				}
 				if end == "release" {
 					writeFiles(t, vol, map[string]string{"cache/torchinductor/b.py": "changed"})

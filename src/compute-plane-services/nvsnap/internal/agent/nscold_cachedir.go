@@ -759,15 +759,15 @@ func (c *criuAutoRestorer) captureNSColdRank(ctx context.Context, pod *corev1.Po
 	}
 	bg := context.WithoutCancel(ctx)
 	release := func() {
-		if _, err := c.endNSColdRank(bg, key, ordinal, token, "", "", 0, nil); err != nil {
-			log.WithError(err).Warn("CRIU fallback: cannot release the rank")
+		if _, releaseErr := c.endNSColdRank(bg, key, ordinal, token, "", "", 0, nil); releaseErr != nil {
+			log.WithError(releaseErr).Warn("CRIU fallback: cannot release the rank")
 		}
 	}
 	if size > nsColdMaxBytes {
 		log.WithFields(logrus.Fields{"bytes": size, "max": nsColdMaxBytes}).Warn("CRIU fallback: the cold namespace cachedir is larger than a capture may be; not capturing the rank")
 		metrics.CountNSColdCaptureSkip("oversize")
-		_, err := c.endNSColdRank(bg, key, ordinal, token, nsColdOversize, "", size, nil)
-		return false, errors.Join(errNSColdOversize, err)
+		_, endErr := c.endNSColdRank(bg, key, ordinal, token, nsColdOversize, "", size, nil)
+		return false, errors.Join(errNSColdOversize, endErr)
 	}
 	defer lockNSColdRank(key, ordinal)()
 	start := time.Now()

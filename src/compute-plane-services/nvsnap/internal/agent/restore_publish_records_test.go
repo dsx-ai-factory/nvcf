@@ -94,7 +94,9 @@ func TestRestorePublish_TheGroupRecordIsBookkeepingAfterACommitOnTheAttemptRecor
 		if d := recordData(kc, criuGroupConfigMapName("k1")); d[groupRestoredPodsKey] != "" || d["stalls"] != "2" {
 			t.Fatalf("the commit wrote the group record: %v", d)
 		}
-		c.recordGroupRestore(ctx, "k1", leader, token, "c0", "uid-r0/engine", leader.UID, time.Second, now, logrus.NewEntry(logrus.New()))
+		if recordErr := c.recordGroupRestore(ctx, "k1", leader, token, "c0", "uid-r0/engine", leader.UID, time.Second, now, logrus.NewEntry(logrus.New())); recordErr != nil {
+			t.Fatal(recordErr)
+		}
 		d := recordData(kc, criuGroupConfigMapName("k1"))
 		if d[groupRestoredPodsKey] != "uid-r0/engine" || d[groupRestoresKey] == "" || d["stalls"] != "" {
 			t.Errorf("after the commit the group record holds restoredPods=%q restores=%q stalls=%q; want the pods, a history entry, no stalls",
@@ -112,7 +114,9 @@ func TestRestorePublish_TheGroupRecordIsBookkeepingAfterACommitOnTheAttemptRecor
 		lg := logrus.New()
 		buf := &syncBuffer{}
 		lg.SetOutput(buf)
-		c.recordGroupRestore(ctx, "k1", leader, token, "c0", "uid-r0/engine", leader.UID, time.Second, now, logrus.NewEntry(lg))
+		if recordErr := c.recordGroupRestore(ctx, "k1", leader, token, "c0", "uid-r0/engine", leader.UID, time.Second, now, logrus.NewEntry(lg)); recordErr != nil {
+			t.Fatal(recordErr)
+		}
 		if d := recordChanged(before, recordData(kc, criuGroupConfigMapName("k1"))); len(d) != 0 {
 			t.Errorf("a group record taken over since was written: %v", d)
 		}
@@ -135,7 +139,9 @@ func TestRestorePublish_TheGroupRecordIsBookkeepingAfterACommitOnTheAttemptRecor
 		lg := logrus.New()
 		buf := &syncBuffer{}
 		lg.SetOutput(buf)
-		c.recordGroupRestore(ctx, "k1", other, token, "c0", "uid-r0/engine", other.UID, time.Second, now, logrus.NewEntry(lg))
+		if recordErr := c.recordGroupRestore(ctx, "k1", other, token, "c0", "uid-r0/engine", other.UID, time.Second, now, logrus.NewEntry(lg)); recordErr != nil {
+			t.Fatal(recordErr)
+		}
 		after := recordData(kc, criuGroupConfigMapName("k1"))
 		if d := recordChanged(before, after); len(d) != 0 || after["stalls"] != "2" {
 			t.Errorf("another configuration's group record was written: %v stalls=%q", d, after["stalls"])
@@ -163,7 +169,9 @@ func TestRestorePublish_TheGroupRecordIsBookkeepingAfterACommitOnTheAttemptRecor
 		if d := recordData(kc, criuGroupConfigMapName("k1")); d[groupRestoredPodsKey] != "" || d[groupRestoresKey] != "" || d["stalls"] != "2" || d["replacements"] != "1" {
 			t.Fatalf("the commit wrote more than its fence: %v", d)
 		}
-		c.recordGroupRestore(ctx, "k1", leader, token, "c0", "uid-r0/engine", leader.UID, time.Second, now, logrus.NewEntry(logrus.New()))
+		if recordErr := c.recordGroupRestore(ctx, "k1", leader, token, "c0", "uid-r0/engine", leader.UID, time.Second, now, logrus.NewEntry(logrus.New())); recordErr != nil {
+			t.Fatal(recordErr)
+		}
 		d := recordData(kc, criuGroupConfigMapName("k1"))
 		if d[groupRestoredPodsKey] != "uid-r0/engine" || d[groupRestoresKey] == "" || d["stalls"] != "" {
 			t.Errorf("after the commit the group record holds restoredPods=%q restores=%q stalls=%q; want the pods, a history entry, no stalls",

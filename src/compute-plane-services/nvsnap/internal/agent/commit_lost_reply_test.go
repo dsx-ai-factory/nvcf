@@ -185,8 +185,8 @@ func TestRestorePublishSweep_RecaptureBetweenCommitAndRetry(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if err := kc.Tracker().Update(a.GetResource(), cur, cm.Namespace); err != nil {
-					t.Fatal(err)
+				if updateErr := kc.Tracker().Update(a.GetResource(), cur, cm.Namespace); updateErr != nil {
+					t.Fatal(updateErr)
 				}
 				replacement, err := other.claimGroupRecord(t.Context(), "k1", 0, leader, 2, func(map[string]string) bool { return true })
 				if err != nil || replacement == nil {

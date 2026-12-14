@@ -2926,7 +2926,7 @@ func (c *criuAutoRestorer) restoreGroup(ctx context.Context, leader *corev1.Pod,
 			// first rank's claim lets the sweep recover verification
 			// after an API failure or an agent restart.
 			release := ranks
-			if err := c.recordGroupRestore(wctx, key, leader, token, id, pods, ranks[0].UID, took, now, log); err != nil {
+			if recordErr := c.recordGroupRestore(wctx, key, leader, token, id, pods, ranks[0].UID, took, now, log); recordErr != nil {
 				release = ranks[1:]
 			}
 			c.releaseClaims(wctx, release, token, log)

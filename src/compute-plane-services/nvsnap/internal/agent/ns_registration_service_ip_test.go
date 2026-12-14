@@ -98,11 +98,11 @@ func TestNamespaceRestore_RechecksServiceWhenPublishing(t *testing.T) {
 			rec.Services = []string{"svc=10.96.0.10"}
 			view, ph, _ := b.groupBed(t, rec, "b", "10.1.0.6")
 			e := &nsRestoreEngine{n: &nsCapture{a: b.a, c: b.c, cfg: nscapture.DefaultConfig()}, log: quietEntry()}
-			if moves, _, err := e.beforeRestore(ctx, view, ph); err != nil || moves != "10.96.0.10=10.96.1.10" {
-				t.Fatalf("beforeRestore moves %q: %v", moves, err)
+			if moves, _, moveErr := e.beforeRestore(ctx, view, ph); moveErr != nil || moves != "10.96.0.10=10.96.1.10" {
+				t.Fatalf("beforeRestore moves %q: %v", moves, moveErr)
 			}
-			if err := services.Delete(ctx, "svc", metav1.DeleteOptions{}); err != nil {
-				t.Fatal(err)
+			if deleteErr := services.Delete(ctx, "svc", metav1.DeleteOptions{}); deleteErr != nil {
+				t.Fatal(deleteErr)
 			}
 			if tc.replacement != "" {
 				create(tc.replacement)

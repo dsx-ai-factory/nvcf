@@ -946,8 +946,8 @@ func (c *criuAutoRestorer) recoverGroupVerification(ctx context.Context, p *core
 	if uids := restoredPodUIDs(w.instance); len(uids) == 0 || uids[0] != p.UID {
 		return nil
 	}
-	if why, err := c.groupRecordRefusal(ctx, p, key); err != nil || why != "" {
-		return err
+	if why, checkErr := c.groupRecordRefusal(ctx, p, key); checkErr != nil || why != "" {
+		return checkErr
 	}
 	err = c.updateGroupRecord(ctx, key, func(d map[string]string) bool {
 		if verifyNamespace(d) != p.Namespace || d[groupRestoredPodsKey] != "" {
