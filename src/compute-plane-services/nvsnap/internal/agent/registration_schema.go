@@ -996,12 +996,16 @@ func moveOwnHost(host string, from, to podIdentity) (string, error) {
 		}
 		return dst.String(), nil
 	}
-	if !dnsName(host) || !from.ownName(host) {
+	kind, own := from.nameKind(host)
+	if !dnsName(host) || !own {
 		return "", fmt.Errorf("%s is not one of the captured pod's addresses %v or names", host, from.IPs)
 	}
 	n, ok := moveName(host, from, to)
 	if !ok {
 		return "", fmt.Errorf("the restored pod has no name matching %s", host)
+	}
+	if to.needsHeadless != nil && kind == 'h' && !strings.EqualFold(strings.TrimSuffix(host, "."), from.Hostname) {
+		*to.needsHeadless = true
 	}
 	return n, nil
 }
@@ -1137,6 +1141,10 @@ type podIdentity struct {
 	// on a restored identity (checkPlacement); nil, a capture's check,
 	// copies the placement leaves.
 	Placement *podLabels
+	// needsHeadless is set by moveOwnHost when a network address
+	// uses this restored member's subdomain. A stable ID that looks
+	// like a DNS name needs no Service.
+	needsHeadless *bool
 }
 
 // podMove is a member of a group as captured (From) and as restored (To).
@@ -1335,29 +1343,47 @@ const (
 	topologyLabelKeyAnnotation = "nvidia.com/topology-label-key"
 )
 
-// podLabels is a restored pod's labels and annotations.
-type podLabels struct{ Labels, Annotations map[string]string }
-
-// podLabelsOf is pod's podLabels.
-func podLabelsOf(pod *corev1.Pod) *podLabels {
-	return &podLabels{Labels: pod.Labels, Annotations: pod.Annotations}
+// podLabels is a restored pod's placement data. For a single label
+// the operator projects its value to a file named for the domain
+// (component_worker.go:152-160). The domain is independent of the key.
+type podLabels struct {
+	Labels, Annotations map[string]string
+	SingleDomain        string
 }
 
-// topologyDomainsOf is the topology domains a Dynamo worker started on a
-// pod with labels pl would read, given captured, the captured domains:
-// in the single-domain shape (topologyLabelKeyAnnotation set) the one
-// captured domain's value from that label; otherwise every
-// topologyLabelPrefix label's. Values are stripped and an empty one is
-// no domain, as the worker reads them (topology.py:81-89). Read from the
-// pod's labels, not from any container's mount: the operator projects
-// those labels whatever container runs the runtime.
-func topologyDomainsOf(pl *podLabels, captured map[string]any) map[string]string {
+func podLabelsOf(pod *corev1.Pod) *podLabels {
+	pl := &podLabels{Labels: pod.Labels, Annotations: pod.Annotations}
+	key := pod.Annotations[topologyLabelKeyAnnotation]
+	if key == "" {
+		return pl
+	}
+	for _, v := range pod.Spec.Volumes {
+		if v.Name != "topology-labels" {
+			continue
+		}
+		if pl.SingleDomain != "" || v.DownwardAPI == nil || len(v.DownwardAPI.Items) != 1 {
+			pl.SingleDomain = ""
+			return pl
+		}
+		item := v.DownwardAPI.Items[0]
+		if item.FieldRef == nil || item.FieldRef.FieldPath != "metadata.labels['"+key+"']" ||
+			item.Path == "" || strings.HasPrefix(item.Path, ".") || strings.Contains(item.Path, "/") {
+			return pl
+		}
+		pl.SingleDomain = item.Path
+	}
+	return pl
+}
+
+// topologyDomainsOf returns the domains of the restored pod. The
+// worker reads a nonempty file's stripped value under its file name
+// (topology.py:62-89). An absent or ambiguous single-label projection
+// supplies no domain, even if the captured value matches the label.
+func topologyDomainsOf(pl *podLabels) map[string]string {
 	got := map[string]string{}
-	if key := pl.Annotations[topologyLabelKeyAnnotation]; key != "" && len(captured) == 1 {
-		for d := range captured {
-			if v := strings.TrimSpace(pl.Labels[key]); v != "" {
-				got[d] = v
-			}
+	if key := pl.Annotations[topologyLabelKeyAnnotation]; key != "" {
+		if v := strings.TrimSpace(pl.Labels[key]); pl.SingleDomain != "" && v != "" {
+			got[pl.SingleDomain] = v
 		}
 		return got
 	}
@@ -1395,7 +1421,7 @@ func checkPlacement(spec map[string]any, pl *podLabels) error {
 		if len(captured) == 0 {
 			continue
 		}
-		got := topologyDomainsOf(pl, captured)
+		got := topologyDomainsOf(pl)
 		want := map[string]string{}
 		for d, v := range captured {
 			s, _ := v.(string)

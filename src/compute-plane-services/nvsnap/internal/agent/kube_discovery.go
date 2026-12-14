@@ -59,6 +59,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 
@@ -357,6 +358,9 @@ type pendingRegistration struct {
 	name       string
 	controller bool
 	spec       map[string]any
+	// headless lists the pods this registration connects to under
+	// a headless Service. A rank can connect to another member.
+	headless []*corev1.Pod
 	// claims are the instance IDs the restore claimed for pod
 	// (claimRank), released if the restore is not published
 	// (releaseClaimsOf).
@@ -437,9 +441,11 @@ func (a *Agent) writeRegistrationsMoving(ctx context.Context, attempt string, re
 		return nil, fmt.Errorf("the capture kept a group of %d members for %d ranks", len(group), len(ranks))
 	}
 	froms := make([]podIdentity, len(ranks))
+	needsHeadless := make([]bool, len(ranks))
 	for i, p := range ranks {
 		froms[i], tos[i] = group[i].identity(), podIdentityOf(p)
 		tos[i].Placement = podLabelsOf(p)
+		tos[i].needsHeadless = &needsHeadless[i]
 		if kept[i] != nil && !sameMember(froms[i], kept[i].identity()) {
 			return nil, fmt.Errorf("rank %d: the capture's group names %v, its registration %v", i, froms[i].IPs, kept[i].identity().IPs)
 		}
@@ -459,7 +465,14 @@ func (a *Agent) writeRegistrationsMoving(ctx context.Context, attempt string, re
 			if err != nil {
 				return nil, fmt.Errorf("rank %d: %w", i, err)
 			}
-			ranksRegs[j] = append(ranksRegs[j], pendingRegistration{pod: p, name: p.Name + o.Suffix, controller: o.Controller, spec: spec, attempt: attempt})
+			r := pendingRegistration{pod: p, name: p.Name + o.Suffix, controller: o.Controller, spec: spec, attempt: attempt}
+			for k, used := range needsHeadless {
+				if used {
+					r.headless = append(r.headless, ranks[k])
+					needsHeadless[k] = false
+				}
+			}
+			ranksRegs[j] = append(ranksRegs[j], r)
 		}
 	}
 	for j, i := range at {
@@ -505,8 +518,42 @@ func (a *Agent) registrationsFree(ctx context.Context, p *corev1.Pod, regs rankR
 		return err
 	}
 	for _, r := range rank {
+		if err := a.checkHeadlessPods(ctx, r.headless); err != nil {
+			return err
+		}
 		if err := a.registrationNameFree(ctx, p, r.name); err != nil {
 			return err
+		}
+	}
+	return nil
+}
+
+// checkHeadlessPods checks only network names that use a pod's
+// subdomain. Check before taking claims and again at publication:
+// Services and pod labels can change while the engine restores.
+func (a *Agent) checkHeadlessPods(ctx context.Context, pods []*corev1.Pod) error {
+	if len(pods) == 0 {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, registrationAttemptTimeout)
+	defer cancel()
+	for _, p := range pods {
+		if a.kubeClient == nil {
+			return fmt.Errorf("no client to check the headless Service for pod %s/%s", p.Namespace, p.Name)
+		}
+		api := a.kubeClient.CoreV1()
+		svc, err := api.Services(p.Namespace).Get(ctx, p.Spec.Subdomain, metav1.GetOptions{})
+		if err != nil {
+			return fmt.Errorf("headless Service for pod %s/%s: %w", p.Namespace, p.Name, err)
+		}
+		cur, err := api.Pods(p.Namespace).Get(ctx, p.Name, metav1.GetOptions{})
+		if err != nil {
+			return fmt.Errorf("check pod %s/%s for its headless Service: %w", p.Namespace, p.Name, err)
+		}
+		if cur.UID != p.UID || cur.DeletionTimestamp != nil || svc.DeletionTimestamp != nil ||
+			svc.Spec.ClusterIP != corev1.ClusterIPNone || len(svc.Spec.Selector) == 0 ||
+			!labels.SelectorFromSet(svc.Spec.Selector).Matches(labels.Set(cur.Labels)) {
+			return fmt.Errorf("no live headless Service %s/%s selects restored pod %s", p.Namespace, svc.Name, p.Name)
 		}
 	}
 	return nil
@@ -600,6 +647,9 @@ func (a *Agent) writeRestoredRegistrationsWhile(ctx context.Context, regs []pend
 	for _, r := range regs {
 		var lost error
 		err := retryUntil(octx, registrationRetry.first, registrationRetry.most, registrationRetry.total, func() (bool, error) {
+			if err := a.checkHeadlessPods(octx, r.headless); err != nil {
+				return false, err
+			}
 			if still != nil {
 				if lost = still(); lost != nil {
 					return true, nil // no attempt, and no retry
