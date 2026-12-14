@@ -228,9 +228,27 @@ static void procfs_blockers(int *fds, int *maps)
  * device left with its file closed (map), either made between quiesce and
  * release (lateopen, latemap), or a regular file opened before and between
  * them (plain). */
+/* privateopen, lateprivate: a thread with a file table of its own
+ * (unshare(CLONE_FILES)) opens uverbs0 there and stays. */
+static volatile int private_up;
+static void *private_main(void *x)
+{
+    char p[512];
+    snprintf(p, sizeof(p), "%s/uverbs0", getenv("IBDIR"));
+    __atomic_store_n(&private_up, !unshare(CLONE_FILES) && open(p, O_RDWR) >= 0 ? 1 : -1, __ATOMIC_SEQ_CST);
+    for (;;) pause();
+    return x;
+}
+
 static void fence_step(const char *s, int late)
 {
     char p[512];
+    if (!strcmp(s, late ? "lateprivate" : "privateopen")) {
+        pthread_t t;
+        if (pthread_create(&t, NULL, private_main, NULL)) exit(8);
+        while (!__atomic_load_n(&private_up, __ATOMIC_SEQ_CST)) usleep(1000);
+        if (private_up < 0) exit(8);
+    }
     if (!strcmp(s, late ? "lateopen" : "open")) {
         snprintf(p, sizeof(p), "%s/uverbs0", getenv("IBDIR"));
         if (open(p, O_RDWR) < 0) exit(8);
@@ -477,6 +495,15 @@ class RdmaNCCL(unittest.TestCase):
     def test_fence_an_rdma_file_beside_nccls_refuses(self):
         out = self.fence("open")
         self.assertEqual((out["quiesce_ok"], out["procfs_open"]), ("0", "2"), out)  # its own and NCCL's
+
+    def test_fence_an_rdma_file_in_a_threads_own_file_table_refuses(self):
+        # External review 2026-12-14 (P2): quiesce's and release's fence
+        # read only the process's table; a thread with a table of its own
+        # (unshare(CLONE_FILES)) holding a verbs file passed them.
+        out = self.fence("privateopen")
+        self.assertEqual(out["quiesce_ok"], "0", out)
+        out = self.fence("lateprivate")  # opened between quiesce and release: release's fence
+        self.assertEqual((out["quiesce_ok"], out["release_ok"], out["release_rdma"]), ("1", "0", "1"), out)
 
     def test_fence_a_residual_mapping_of_nccls_device_refuses(self):
         out = self.fence("map")

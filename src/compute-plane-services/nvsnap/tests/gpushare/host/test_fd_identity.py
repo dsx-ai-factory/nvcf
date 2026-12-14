@@ -421,6 +421,23 @@ static void void_now(char *rep, size_t n)
 }
 static void sp(char *s) { for (; *s; s++) if (*s == ' ') *s = '_'; }
 
+/* An app thread with a file table of its own ("private": unshare;
+ * "closerange": close_range(CLOSE_RANGE_UNSHARE) over no open number),
+ * that opens IBDIR/uverbs0 there and stays. private_up: 1 once open, -1
+ * on failure. */
+static int private_up, private_fd = -1;
+static void *private_main(void *x)
+{
+    char p[512];
+    snprintf(p, sizeof(p), "%s/uverbs0", getenv("IBDIR"));
+    int r = !strcmp((const char *)x, "private") ? unshare(CLONE_FILES)
+            : (int)syscall(SYS_close_range, 1000000U, 1000000U, 2U /* CLOSE_RANGE_UNSHARE */);
+    private_fd = r ? -1 : open(p, O_RDWR | O_CLOEXEC);
+    __atomic_store_n(&private_up, private_fd >= 0 ? 1 : -1, __ATOMIC_SEQ_CST);
+    for (;;) usleep(1000);
+    return x;
+}
+
 /* An app thread, running (skip_tid: its tid). */
 static void *plain_main(void *x)
 {
@@ -716,6 +733,26 @@ int main(int argc, char **argv)
         void_now(rep, sizeof(rep));
         sp(rep); sp(r2);
         printf("copy_voided=%d whose=%s key=%llu void=%s\n", is(a, "/dev/null"), r2, key, rep);
+        return 0;
+    }
+    if (!strcmp(c, "r1") && (!strcmp(getenv("R1"), "private") || !strcmp(getenv("R1"), "closerange"))) {
+        /* External review 2026-12-14: a thread with a file table of its
+         * own (unshare(CLONE_FILES), or close_range(CLOSE_RANGE_UNSHARE)
+         * closing nothing) opens a verbs file after "release" answered,
+         * and stays (frozen with the others). "void" must fail on it. */
+        if (exp_fd(7) < 0) return 3;
+        pthread_t pt;
+        if (pthread_create(&pt, NULL, private_main, (void *)getenv("R1"))) return 3;
+        while (!__atomic_load_n(&private_up, __ATOMIC_SEQ_CST)) usleep(1000);
+        if (private_up < 0) return 3;
+        void_now(rep, sizeof(rep));
+        sp(rep);
+        char lp[64], l[512], want[512];
+        snprintf(lp, sizeof(lp), "/proc/self/fd/%d", private_fd);
+        snprintf(want, sizeof(want), "%s/uverbs0", getenv("IBDIR"));
+        ssize_t k = readlink(lp, l, sizeof(l) - 1);
+        printf("void=%s armed_after=%d doomed=%d main_sees=%d\n", rep, __atomic_load_n(&void_armed, __ATOMIC_SEQ_CST),
+               ibv_doomed_here, k > 0 && (l[k] = 0, !strcmp(l, want)));
         return 0;
     }
     if (!strcmp(c, "r1")) {
@@ -2096,6 +2133,17 @@ class FdIdentity(unittest.TestCase):
                                                "file(s)_at_\"void\""), out)
         self.assertEqual(out["armed_after"], "0", out)  # voided: the rollback needs no second "void"
         self.assertEqual(out["doomed"], "0", out)  # NCCL's verbs were not fenced: they run again
+
+    def test_r2_verbs_fd_in_a_threads_own_file_table_fails_void(self):
+        # External review 2026-12-14 (P2): the fence read only the
+        # process's table (/proc/self/fd); a thread's own table
+        # (/proc/self/task/<tid>/fd) holding a verbs file passed "void".
+        for how in ("private", "closerange"):
+            with self.subTest(how=how):
+                out = self.r1(how)
+                self.assertEqual(out["main_sees"], "0", out)  # only the thread's table holds it
+                self.assertTrue(out["void"].startswith("err_rdma-left:_1_RDMA_device_file(s)_open"), out)
+                self.assertEqual(out["armed_after"], "0", out)
 
     def test_r2_verbs_fd_handed_over_with_the_gates_closed_fails_void(self):
         # #4189's J2 fix: libnvsnap_ibv's handover of a verbs file opened
