@@ -82,3 +82,15 @@ func TestCachedirCredentialAlias(t *testing.T) {
 		})
 	}
 }
+
+// The mount-holder may reattach a writer after a failed capture.
+// Leftovers from the failed copy must never be promoted on a retry.
+func TestCachedirRetriedWriter(t *testing.T) {
+	host, dst := t.TempDir(), t.TempDir()
+	seedFile(t, host, "vol/cache/torchinductor/k.py", "code", 0644)
+	seedFile(t, dst, "cache/torchinductor/hf_login", hostileToken, 0600)
+	src := []checkpointstore.CaptureSource{{SrcPath: "/vol", SkipCredentials: true}}
+	if _, _, err := newTestCopier(t, host).Copy(context.Background(), dst, src); err == nil {
+		t.Error("accepted the previous writer's files for publication")
+	}
+}

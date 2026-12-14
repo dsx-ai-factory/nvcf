@@ -34,6 +34,7 @@ import (
 	"k8s.io/client-go/kubernetes/fake"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/checkpointstore"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/election"
 )
 
 // fakePod builds a minimal Pod object suitable for HandlePodEvent.
@@ -648,5 +649,52 @@ func TestCachedirRejectsLateChild(t *testing.T) {
 		if _, marked := w.captured.Load(pod.UID); marked == again {
 			t.Errorf("again=%v, marked=%v", again, marked)
 		}
+	}
+}
+
+// Only a permanent refusal by the elected leader should send the
+// reconciler down its expired-election path. A copied stamp cannot.
+func TestCachedirExpiredElection(t *testing.T) {
+	for _, which := range []string{"leader", "copy", "retry"} {
+		t.Run(which, func(t *testing.T) {
+			ctx := context.Background()
+			w := newWatcherEnv(t).watcher()
+			w.sem = make(chan struct{}, 1)
+			p := fakePod("u1", "leader", map[string]string{DefaultCaptureLabel: "true"}, true)
+			p.Spec.NodeSelector = election.ArchPin("9.0")
+			p.CreationTimestamp = metav1.Now()
+			hash := checkpointstore.ComputeHash(w.Composer.Compose(p, 0))
+			p.Labels[election.HashLabel] = checkpointstore.ShortHash(hash)
+			e := &election.LeaseElector{KubeClient: w.KubeClient, Namespace: "elections"}
+			_, id, err := e.Elect(ctx, hash, p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			p.Annotations = map[string]string{election.HashAnnotation: hash, election.ElectionIDAnnotation: id}
+			w.Stamps = e
+			if _, err = w.KubeClient.CoreV1().Pods(p.Namespace).Create(ctx, p, metav1.CreateOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			if which == "copy" {
+				p = p.DeepCopy()
+				p.UID, p.Name = "u2", "copy"
+				p.CreationTimestamp = metav1.NewTime(time.Now().Add(5 * time.Second))
+				if _, err = w.KubeClient.CoreV1().Pods(p.Namespace).Create(ctx, p, metav1.CreateOptions{}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			w.Precheck = func(context.Context, *corev1.Pod) (bool, error) {
+				return which == "retry", errors.New("refused")
+			}
+			w.runCapture(ctx, p)
+			l, err := w.KubeClient.CoordinationV1().Leases(e.Namespace).Get(ctx, election.LeaseName(hash), metav1.GetOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			deadline, err := time.Parse(time.RFC3339, l.Annotations[election.DeadlineAnnotation])
+			if err != nil || time.Now().After(deadline) != (which == "leader") {
+				t.Fatalf("unexpected lease deadline %v, %v", deadline, err)
+			}
+		})
 	}
 }
