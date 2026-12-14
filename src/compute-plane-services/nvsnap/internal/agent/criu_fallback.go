@@ -1944,11 +1944,13 @@ func (c *criuAutoRestorer) considerFallbackFetch(ctx context.Context, pod *corev
 		log.WithError(err).Warn("CRIU fallback: the pod names a capture that is not its own rank's; not fetching it")
 		return
 	}
-	if _, err := os.Stat(filepath.Join(c.a.cachedirReadyDir(id), webhook.FallbackReadyFile)); err == nil {
+	// Ready only when the marker names the generation (the helper seeds
+	// nothing else): an empty legacy marker is repaired by the fetch.
+	if marked, err := os.ReadFile(filepath.Join(c.a.cachedirReadyDir(id), webhook.FallbackReadyFile)); err == nil { //nolint:gosec // the agent's own ready directory
 		dir := filepath.Join(c.a.config.CheckpointDir, id)
 		if _, err := validCachedirCapture(dir); err == nil {
 			gen, gerr := cachedirGeneration(dir)
-			if want, werr := c.a.recordedCachedirGeneration(ctx, id); gerr == nil && werr == nil && gen == want {
+			if want, werr := c.a.recordedCachedirGeneration(ctx, id); gerr == nil && werr == nil && gen == want && string(marked) == gen {
 				return
 			}
 		}

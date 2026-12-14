@@ -5,12 +5,16 @@ package agent
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/runtime"
+
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 )
 
 // External review of 6cc251d25 (P2): a stale retry deleted a new claim.
@@ -73,4 +77,35 @@ func TestCachedirGenerationlessCompleteRankIsRecaptured(t *testing.T) {
 		t.Fatalf("capture of a generationless complete rank: again=%v err=%v", again, err)
 	}
 	assertCaptured(t, a, key, id)
+}
+
+// External review of 6cc251d25 (regression test): the ready marker of a
+// whole capture, the generation the record names, is replaced by an
+// empty legacy file. The helper seeds only a marker naming the
+// generation, so the fetch a pod's event asks for repairs the marker,
+// rather than taking the capture for ready.
+func TestCachedirEmptyLegacyMarkerIsRepaired(t *testing.T) {
+	fastRecordWrites(t)
+	defer func(w, s time.Duration) { cachedirWarmup, cachedirSettle = w, s }(cachedirWarmup, cachedirSettle)
+	cachedirWarmup, cachedirSettle = 0, 0
+	a, _, c, pod, key, id := captureAt(t)
+	if again, err := c.captureFallbackRank(context.Background(), pod); again || err != nil {
+		t.Fatalf("capture: again=%v err=%v", again, err)
+	}
+	assertCaptured(t, a, key, id)
+	gen := getRecord(t, a, cachedirRecordName(key))["gen.1"]
+	if err := os.WriteFile(filepath.Join(a.cachedirReadyDir(id), webhook.FallbackReadyFile), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	pod = pod.DeepCopy()
+	pod.UID += "-follower"
+	pod.Annotations[webhook.FallbackCaptureAnnotation] = id
+	c.considerFallbackFetch(context.Background(), pod)
+	deadline := time.Now().Add(10 * time.Second)
+	for markedGen(t, a, id) != gen && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if m := markedGen(t, a, id); m != gen {
+		t.Errorf("the marker reads %q, want the recorded generation %.12q", m, gen)
+	}
 }
