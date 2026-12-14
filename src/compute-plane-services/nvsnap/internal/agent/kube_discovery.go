@@ -138,6 +138,9 @@ type rankRegistrations struct {
 	// by one of them names the restored pod by its own. Empty in a
 	// record from before they were kept: names are then neither moved
 	// nor judged by them.
+	// Name is the pod's own name (metadata.name), which a custom
+	// hostname (spec.hostname) does not change.
+	Name      string               `json:"name,omitempty"`
 	Hostname  string               `json:"hostname,omitempty"`
 	Subdomain string               `json:"subdomain,omitempty"`
 	Namespace string               `json:"namespace,omitempty"`
@@ -160,6 +163,7 @@ type rankRegistrations struct {
 // capturedMember is a captured member's podIdentity, without its group.
 type capturedMember struct {
 	PodIPs    []string `json:"podIPs,omitempty"`
+	Name      string   `json:"name,omitempty"`
 	Hostname  string   `json:"hostname,omitempty"`
 	Subdomain string   `json:"subdomain,omitempty"`
 	Namespace string   `json:"namespace,omitempty"`
@@ -171,19 +175,19 @@ func groupOf(pods []*corev1.Pod) []capturedMember {
 	out := make([]capturedMember, len(pods))
 	for i, p := range pods {
 		id := podIdentityOf(p)
-		out[i] = capturedMember{PodIPs: id.IPs, Hostname: id.Hostname, Subdomain: id.Subdomain, Namespace: id.Namespace, Node: id.Node}
+		out[i] = capturedMember{PodIPs: id.IPs, Name: id.Name, Hostname: id.Hostname, Subdomain: id.Subdomain, Namespace: id.Namespace, Node: id.Node}
 	}
 	return out
 }
 
 // identity is m's podIdentity.
 func (m capturedMember) identity() podIdentity {
-	return podIdentity{IPs: m.PodIPs, Hostname: m.Hostname, Subdomain: m.Subdomain, Namespace: m.Namespace, Node: m.Node}
+	return podIdentity{IPs: m.PodIPs, Name: m.Name, Hostname: m.Hostname, Subdomain: m.Subdomain, Namespace: m.Namespace, Node: m.Node}
 }
 
 // identity is the captured pod's podIdentity.
 func (r rankRegistrations) identity() podIdentity {
-	return podIdentity{IPs: append([]string{r.PodIP}, r.PodIPs...), Hostname: r.Hostname, Subdomain: r.Subdomain, Namespace: r.Namespace, Node: r.Node}
+	return podIdentity{IPs: append([]string{r.PodIP}, r.PodIPs...), Name: r.Name, Hostname: r.Hostname, Subdomain: r.Subdomain, Namespace: r.Namespace, Node: r.Node}
 }
 
 // registrationsOf reads the DynamoWorkerMetadata objects pod owns, to
@@ -222,7 +226,7 @@ func registrationsInGroup(pod *corev1.Pod, items []unstructured.Unstructured, gr
 	}
 	out.PodIP, out.PodIPs = ip, podIPsOf(pod)
 	id := podIdentityOf(pod)
-	out.Hostname, out.Subdomain, out.Namespace, out.Node = id.Hostname, id.Subdomain, id.Namespace, id.Node
+	out.Name, out.Hostname, out.Subdomain, out.Namespace, out.Node = id.Name, id.Hostname, id.Subdomain, id.Namespace, id.Node
 	// Checked as a restore in place would move it: each member to itself.
 	// Pod alone is a group of one, whose map its record keeps (Group);
 	// a group's is kept by its caller, once.
@@ -1026,5 +1030,5 @@ func (a *Agent) coldInPlaceAllowed(ctx context.Context, ns string, uid types.UID
 // addresses and names.
 func sameMember(a, b podIdentity) bool {
 	set := func(ips []string) []string { return slices.Compact(slices.Sorted(slices.Values(ips))) }
-	return slices.Equal(set(a.IPs), set(b.IPs)) && a.Hostname == b.Hostname && a.Subdomain == b.Subdomain && a.Namespace == b.Namespace
+	return slices.Equal(set(a.IPs), set(b.IPs)) && a.Name == b.Name && a.Hostname == b.Hostname && a.Subdomain == b.Subdomain && a.Namespace == b.Namespace
 }

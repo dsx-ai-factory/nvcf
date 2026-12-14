@@ -463,8 +463,13 @@ is a group record: a ConfigMap naming every member's checkpoint
      `<hostname>:<pid>` (`runtime_data/dynamo.sglang.gateway_engine`);
      the host moves as an `addr`'s, the number is kept.
    - `own_name`, the stable routing ID (`runtime_config/stable_routing_id`,
-     the pod's name by Dynamo's recipe): the pod's own name moves as its
-     hostname does; any other value is the deployment's and is copied.
+     the pod's name, `metadata.name`, by Dynamo's recipe): the pod's
+     name becomes the restored pod's name, and one of its hostname's
+     names (a custom `spec.hostname` differs from the name) moves as an
+     `addr`'s name does; a group member's name or hostname becomes that
+     member's restored pod's. The capture keeps both the pod's name and
+     its hostname, for each member of the group. Any other value is the
+     deployment's and is copied.
    - `dynns`, the Dynamo namespace (an instance's `namespace`, the keys
      of the registration maps, and the NATS subjects that hold it): copied
      unchanged. A value that holds the

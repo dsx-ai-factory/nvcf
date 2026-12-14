@@ -563,12 +563,13 @@ func moveLeaves(v any, path []string, from, to podIdentity) (any, error) {
 		}
 		return e.String(), nil
 	case leafOwnName:
-		if n, isString := v.(string); isString && from.ownName(n) {
-			moved, ok := moveName(n, from, to)
-			if !ok {
-				return nil, fmt.Errorf("%s: the restored pod has no name matching %s", at, n)
+		if n, isString := v.(string); isString {
+			if moved, own, err := moveOwnName(n, from, to); own {
+				if err != nil {
+					return nil, fmt.Errorf("%s: %w", at, err)
+				}
+				return moved, nil
 			}
-			return moved, nil
 		}
 	case leafPlacement:
 		if _, isString := v.(string); !isString {
@@ -958,6 +959,40 @@ func moveOwnHost(host string, from, to podIdentity) (string, error) {
 	return n, nil
 }
 
+// moveOwnName returns n, a leafOwnName value, as the restored pod's when
+// it is one of the captured pod's own names, own true: its pod name
+// (metadata.name, as Dynamo's recipe sets stable_routing_id) as the
+// restored pod's name, else one of its hostname's names (ownName) as
+// moveName moves it. A name of another member of the group (from.Members)
+// moves to that member's restored pod the same way. The pod name is
+// matched first: with a custom hostname, the name and the hostname
+// differ, and each moves as itself. own false: no member's name, the
+// value is data.
+func moveOwnName(n string, from, to podIdentity) (string, bool, error) {
+	moves := []podMove{{From: from.alone(), To: to.alone()}}
+	for _, m := range from.Members {
+		moves = append(moves, m)
+	}
+	for _, m := range moves {
+		if m.From.Name != "" && n == m.From.Name {
+			if m.To.Name == "" {
+				return "", true, fmt.Errorf("the restored pod has no name for %s", n)
+			}
+			return m.To.Name, true, nil
+		}
+	}
+	for _, m := range moves {
+		if m.From.ownName(n) {
+			moved, ok := moveName(n, m.From, m.To)
+			if !ok {
+				return "", true, fmt.Errorf("the restored pod has no name matching %s", n)
+			}
+			return moved, true, nil
+		}
+	}
+	return "", false, nil
+}
+
 // ownsHost reports whether host is one of id's own addresses or names.
 func ownsHost(id podIdentity, host string) bool {
 	if a, err := netip.ParseAddr(host); err == nil {
@@ -1031,8 +1066,12 @@ func unknownLeaf(spec json.RawMessage) string {
 // <address with dashes>.<namespace>.pod.<domain>), with the node it runs
 // on. The names follow the pod across a restore, as its addresses do.
 type podIdentity struct {
-	IPs                                  []string
-	Hostname, Subdomain, Namespace, Node string
+	IPs []string
+	// Name is the pod's own name (metadata.name); Hostname is its
+	// hostname (spec.hostname, the name when unset). Both are kept: a
+	// custom hostname leaves the name, which Dynamo's recipes publish
+	// (stable_routing_id), as the pod's.
+	Name, Hostname, Subdomain, Namespace, Node string
 	// Members are the members of the captured pod's group, each as
 	// captured and as restored (the pod itself among them): a
 	// registration may name any of them (moveOwnHost). Built once per
@@ -1075,7 +1114,7 @@ func podIdentityOf(pod *corev1.Pod) podIdentity {
 	if h == "" {
 		h = pod.Name
 	}
-	return podIdentity{IPs: podIPsOf(pod), Hostname: h, Subdomain: pod.Spec.Subdomain, Namespace: pod.Namespace, Node: pod.Spec.NodeName}
+	return podIdentity{IPs: podIPsOf(pod), Name: pod.Name, Hostname: h, Subdomain: pod.Spec.Subdomain, Namespace: pod.Namespace, Node: pod.Spec.NodeName}
 }
 
 // ownName reports whether name is one of the pod's own names: its
