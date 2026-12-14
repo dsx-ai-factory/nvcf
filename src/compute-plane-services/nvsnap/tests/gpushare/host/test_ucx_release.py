@@ -580,6 +580,18 @@ static int cancel_started;
 int8_t ucp_device_local_mem_list_create(const void *params, void **h);
 static pthread_t dev_th;
 static int dev_started, dev_status = 99;
+/* '"': close_range(CLOSE_RANGE_UNSHARE) above every number: a copy of
+ * the table, the worker's event fd included, then waits. */
+static pthread_t private_th;
+static int private_up;
+static void *private_main(void *a)
+{
+    int r = (int)syscall(436 /* close_range */, 0x7fffffffU, ~0U, 2U /* CLOSE_RANGE_UNSHARE */);
+    __atomic_store_n(&private_up, r ? -1 : 1, __ATOMIC_SEQ_CST);
+    for (;;) pause();
+    return a;
+}
+
 static void *dev_main(void *a)
 {
     void *h = NULL;
@@ -758,6 +770,12 @@ int plugin(char c, char *out, size_t n)
         usleep(200000);
     }
     else if (c == '^') { pthread_join(dev_th, NULL); s = dev_status; }  /* its status */
+    else if (c == '"') {                                            /* a thread with a file table of its own */
+        __atomic_store_n(&private_up, 0, __ATOMIC_SEQ_CST);        /* (a copy: the event fd's file too) */
+        s = pthread_create(&private_th, NULL, private_main, NULL);
+        while (!s && !__atomic_load_n(&private_up, __ATOMIC_SEQ_CST)) sched_yield();
+        if (!s) s = private_up < 0;
+    }
     else if (c == '&') { extern int stub_dev_creates; s = stub_dev_creates; }  /* creates that reached UCX */
     else if (c == 'T') s = ucp_request_check_status(app_req);       /* a request in the app's storage: its status */
     else if (c == 'G') ucp_request_free(app_req);                  /* (misused) freed */
@@ -1419,6 +1437,24 @@ class UcxRelease(unittest.TestCase):
         ids = AppFds(self.w.pid, fds)
         self.addCleanup(ids.close)
         return ids
+
+    def test_a_thread_with_its_own_file_table_refuses_the_release_untouched(self):
+        # Sweep of the 2026-12-14 external review (private fd tables): a
+        # thread's own table (here a copy, so it holds the worker's event
+        # fd's file) is out of the library's reach: what it holds of the
+        # event fd (a dup, an epoll set watching it) could not be moved to
+        # a rebuilt worker and would stop waking. "release" refuses with
+        # nothing destroyed, and the workload runs on.
+        self.start()
+        self.assertEqual(self.do("i"), "0 live=1,1,1,1,1,0 uaf=0")
+        self.assertEqual(self.do('"'), "0 live=1,1,1,1,1,0 uaf=0")
+        self.assertEqual(self.ctl("quiesce"), "ok quiesced")
+        rep = self.ctl("release")
+        self.assertTrue(rep.startswith("err ucx-efd-aliases:"), rep)
+        self.assertIn("a file table of its own", rep)
+        self.assertEqual(self.rdma_open(), 1)  # nothing was destroyed
+        self.assertTrue(self.ctl("resume").startswith("ok"))
+        self.assertEqual(self.do("s"), "0 live=1,1,1,1,1,0 uaf=0")
 
     def test_a_dup_of_the_event_fd_refuses_the_release_and_no_app_number_is_touched(self):
         self.start()
