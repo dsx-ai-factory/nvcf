@@ -71,7 +71,7 @@ func TestRegistrationSchema_EverySearchPathFormOfTheSourceNamespace(t *testing.T
 		}
 	}
 	// data: refused into another namespace, copied in its own.
-	for _, h := range append(forms, "mooncake-master.a.svc.cluster.local.") {
+	for _, h := range append(forms, "mooncake-master.a.", "mooncake-master.a.svc.", "mooncake-master.a.svc.cluster.local.") {
 		for _, v := range []string{h, "tcp://" + h + ":5557", "http://" + h + "/x"} {
 			mut := func(m map[string]any) { runtimeData(m)["grpc_service"] = v }
 			if _, err := moveSpec(t, mut, "b"); !errors.Is(err, errRegistrationSourceNamespace) {
@@ -82,7 +82,7 @@ func TestRegistrationSchema_EverySearchPathFormOfTheSourceNamespace(t *testing.T
 			}
 		}
 	}
-	for _, v := range []string{"mooncake-master", "tcp://mooncake-master:5557", "mooncake-master.ab", "model.a.example.com", "Qwen3.a b"} {
+	for _, v := range []string{"mooncake-master", "tcp://mooncake-master:5557", "mooncake-master.ab", "model.a.example.com", "Qwen3.a b", "/models/.a"} {
 		if _, err := moveSpec(t, func(m map[string]any) { runtimeData(m)["grpc_service"] = v }, "b"); err != nil {
 			t.Errorf("data %s, no name of the source namespace, into b: %v", v, err)
 		}
