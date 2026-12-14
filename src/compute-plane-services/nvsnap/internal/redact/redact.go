@@ -76,11 +76,13 @@ var (
 	// qheaderRE is a header named by a quoted key (JSON, a dict): its
 	// quoted value whole, or the rest of the line.
 	qheaderRE = regexp.MustCompile(`(?i)(["']` + headerNames + `["']\s*[:=]\s*)("(?:[^"\\]|\\.)*"?|` + singleQuoted + `|[^\r\n]*)`)
-	headerRE  = regexp.MustCompile(`(?im)\b((?:proxy-)?authorization|set-cookie|cookie)(\s*[:=]\s*)[^\r\n]*`)
-	bearerRE  = regexp.MustCompile(`\b((?i:bearer)|Basic)\s+[A-Za-z0-9._~+/=-]+`)
-	userRE    = regexp.MustCompile(`(?i)\b([a-z][a-z0-9+.-]*://)[^\s/?#]+@`)
-	queryRE   = regexp.MustCompile(`(?i)(\b[a-z][a-z0-9+.-]*://[^\s?#"'<>]*)[?#][^\s"'<>]*`)
-	keyRE     = regexp.MustCompile(`(?i)([\w.-]*` + secretWords + `["']?\s*[:=]\s*` + yamlProps + `)(\[REDACTED\]|"(?:[^"\\]|\\.)*"?|` + singleQuoted + `|[^\s,;&"'}\]]+)`)
+	// Match the header from its first label. A leading dash marks a
+	// flag, whose quoted value can continue across a newline.
+	headerRE = regexp.MustCompile(`(?im)(^|[^\w-])((?:\w+-)*` + headerNames + `\s*[:=]\s*)[^\r\n]*`)
+	bearerRE = regexp.MustCompile(`\b((?i:bearer)|Basic)\s+[A-Za-z0-9._~+/=-]+`)
+	userRE   = regexp.MustCompile(`(?i)\b([a-z][a-z0-9+.-]*://)[^\s/?#]+@`)
+	queryRE  = regexp.MustCompile(`(?i)(\b[a-z][a-z0-9+.-]*://[^\s?#"'<>]*)[?#][^\s"'<>]*`)
+	keyRE    = regexp.MustCompile(`(?i)([\w.-]*` + secretWords + `["']?\s*[:=]\s*` + yamlProps + `)(\[REDACTED\]|"(?:[^"\\]|\\.)*"?|` + singleQuoted + `|[^\s,;&"'}\]]+)`)
 	// secretFlagRE is a whole token that is a flag naming a secret, with
 	// its value in the next token (flagValues).
 	secretFlagRE = regexp.MustCompile(`(?i)^--?[\w.-]*` + secretWords + `$`)
