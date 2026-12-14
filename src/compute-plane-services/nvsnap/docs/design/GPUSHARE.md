@@ -914,19 +914,10 @@ rollback.
   hooks every close, `dup2`, `dup3`, `write`, `writev` and `sendmsg` the
   shim makes in the app's table through an import, `release`, `quiesce`,
   `resume`, `open`, a lease and a fork, and checks that each app fd is the
-  same file at the end. A fork child closes the control socket and the
-  lease pidfd it inherited in the shim's `pthread_atfork` child handler,
-  which runs before any app code in the child, so no app file can be at
-  those numbers yet; the child starts its own control socket on first use
-  (fork-started CUDA workers need it). A child made without the atfork
-  handlers (`_Fork`, a raw clone) is told by its pid at that first use: it
-  forgets the inherited numbers (sets them to -1, never closes them, as
-  the child may have put its own files there). Its first use of the keeper
-  also resets the keeper state it inherited (the parent keeper's tid,
-  slots, queue and locks), so it starts a keeper of its own at once
-  instead of waiting 2 s for the parent's and marking it broken
-  (`test_import_keeper.py`: `rawkeeper`). A shim fd kept in a global (the
-  control socket, the lease pidfd, the IMEX OS events) is released only
+  same file at the end. A fork child keeps none of the shim's state or
+  fds: see the fork contract below. A shim fd kept in a global (the
+  control socket, the lease pidfd, the IMEX OS events and their wake
+  eventfd) is released only
   through `shim_fd_close`, which sets the variable to -1 before it closes
   the number: a fork at any instant sees the open fd or -1, never a number
   already freed that an app thread may have just opened a file at
@@ -949,6 +940,66 @@ rollback.
     held from the first cross-node import until `release` retires it
     (closed then, or by the last call using it; no thread keeps a copy of
     its number; see IMEX and fabric handles).
+- Fork contract. Five fork bugs came from fixing one case at a time (a
+  lease closed under a fork, F4; locks held at a fork, F5; import events
+  left open in the child, G3; a `_Fork` child's reset racing its own
+  threads, G5; and the 2026-12-13 review's two: an app's file closed by
+  the shim's child handler, and `kmu` left held by a fork during the first
+  import). The rules below replace the per-case handling; each is enforced
+  in one place.
+  1. Identity before any close by number. Every shim fd kept beyond a call
+     (the control socket, the lease pidfd, each IMEX OS event and the
+     IMEX wake eventfd) is recorded with its device and inode when the shim
+     makes it. A close of such a number outside a use the shim holds
+     (the fork child's) first `fstat`s the number and closes it only if
+     it is still that file; otherwise it forgets the number (sets -1). The
+     child handlers run in registration order, so an app's handler can run
+     before the shim's (its library's constructor registered first). That
+     handler may already have closed the inherited numbers and opened its
+     own files at them.
+  2. One child handler resets everything, unconditionally. It is
+     registered once, at library load (a constructor), and is the shim's
+     only `pthread_atfork` handler. It re-initialises every lock and
+     condition variable of the shim's, sets the keeper to `none`, clears
+     the control socket and the lease (the child makes its own at first
+     use), opens the gates (the parent's hold is not the child's), forgets
+     the sync thread, and clears the IMEX events and root clients. Nothing
+     in it depends on a field the parent may not have published yet: the
+     old reset depended on the keeper's pid, which a fork during the first
+     import found unset while the parent held `kmu`.
+  3. A child made without the handlers (`_Fork`, a raw clone) is told by a
+     page mapped `MADV_WIPEONFORK`: the kernel zeroes it in every child of
+     a fork or a clone without `CLONE_VM`. Every lock of the shim's is
+     taken through `slock` (and its timed and try forms), and every use of
+     an import event starts with `shim_image`. Both check the page first.
+     In a child, the first thread to get there does the reset of rule 2,
+     except that it forgets the inherited fds instead of closing them
+     (another thread of the child may already have put a file at one of
+     those numbers between a check and a close). Any other thread waits
+     until the reset is done, so none takes a lock before it. Without
+     `MADV_WIPEONFORK` (Linux before 4.14) the check compares the pid
+     instead.
+  4. Every use of an import event ends on every exit from the call,
+     cancellation included: the `poll` and `ppoll` stand-ins end it in a
+     cancellation cleanup handler, and the `ioctl` path is not cancellable
+     (`NOCANCEL`).
+
+  A fork child gets a copy of the parent's tracked CUDA state. CUDA does
+  not support a child that uses the parent's context, and the shim does
+  not make that work. What the shim guarantees is that a child, made by
+  any kind of fork, never blocks on a lock the parent held and never
+  closes or writes a file of the child's. `libnvsnap_ibv`'s locks are its
+  own library's and are outside this contract (a follow-up).
+  `test_import_keeper.py` covers this:
+  - `atforkorder`: an app handler registered before the shim's and one
+    registered after. Each closes every inherited fd, puts pipes at the
+    shim's numbers, and checks each pipe through an `exec`.
+  - `forklock`: a fork and a `_Fork` while another thread holds each lock
+    of the shim's, before the first import. The child imports, exports,
+    holds, quiesces and resumes within a time limit.
+  - `rawfork4`: four threads of a `_Fork` child enter the shim at once.
+  - `evfork`: the child's inherited import events are closed.
+  - `evcancel`: a cancelled waiter, 100 times.
 - Exported fds the app keeps: each export's fd is first handed to a keeper
   thread (`nvsnap-gs-keep`) with its own fd table, which the app cannot close
   or reuse. Nothing of the keeper's is ever in the app's fd table: its
