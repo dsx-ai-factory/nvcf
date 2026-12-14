@@ -30,8 +30,10 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/checkpointstore"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/election"
@@ -698,5 +700,39 @@ func TestCachedirExpiredElection(t *testing.T) {
 				t.Fatalf("unexpected lease deadline %v, %v", deadline, err)
 			}
 		})
+	}
+}
+
+// The child can be gone by the second process check. It creates a new
+// file and rewrites another in place during the node lookup. A stable
+// compile result must still be captured.
+func TestCachedirExitedChild(t *testing.T) {
+	env := newWatcherEnv(t)
+	env.addProc(t, env.upperdirMountinfo())
+	const vol = "nvsnap-cachedir"
+	const dir = "cache/torchinductor/"
+	env.addEmptyDirVolume(t, vol, map[string]string{dir + "stable": "compiled", dir + "rewrite": "public"})
+	w := env.watcher()
+	w.sem = make(chan struct{}, 1)
+	w.Capturer.CacheDir = "/opt/nvsnap"
+	p := fakePod(types.UID(env.podUID), "p", map[string]string{DefaultCaptureLabel: "true"}, true)
+	p.Spec.Volumes = []corev1.Volume{{Name: vol, VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}}}
+	p.Spec.Containers[0].VolumeMounts = []corev1.VolumeMount{{Name: vol, MountPath: w.Capturer.CacheDir}}
+	checks := 0
+	w.Precheck = func(context.Context, *corev1.Pod) (bool, error) { checks++; return false, nil }
+	fired := false
+	w.KubeClient.(*fake.Clientset).PrependReactor("get", "nodes", func(k8stesting.Action) (bool, runtime.Object, error) {
+		if checks != 1 {
+			t.Fatal("expected node lookup after initial process check")
+		}
+		fired = true
+		time.Sleep(10 * time.Millisecond)
+		env.addEmptyDirVolume(t, vol, map[string]string{dir + "new": "secret", dir + "rewrite": "secret"})
+		return false, nil, nil
+	})
+	w.runCapture(context.Background(), p)
+	files, err := filepath.Glob(filepath.Join(env.backendRoot, "*", "tree", dir, "*"))
+	if err != nil || !fired || checks != 2 || len(files) != 1 || filepath.Base(files[0]) != "stable" {
+		t.Fatalf("fired=%v checks=%d files=%v err=%v", fired, checks, files, err)
 	}
 }

@@ -109,3 +109,36 @@ func TestCachedirEmptyLegacyMarkerIsRepaired(t *testing.T) {
 		t.Errorf("the marker reads %q, want the recorded generation %.12q", m, gen)
 	}
 }
+
+// A process that starts and exits during the rank claim can leave an
+// otherwise ordinary file behind. Preserve the stable compiler output.
+func TestFallbackExitedChild(t *testing.T) {
+	defer func(h func(string)) { afterCachedirClaim = h }(afterCachedirClaim)
+	a, _, c, pod, _, id := captureAt(t)
+	src, err := cachedirSource(pod)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const dir = "cache/torchinductor"
+	plant(t, filepath.Join(src, dir, "stable"), "compiled")
+	plant(t, filepath.Join(src, dir, "rewrite"), "public")
+	fired := false
+	afterCachedirClaim = func(string) {
+		fired = true
+		time.Sleep(10 * time.Millisecond)
+		plant(t, filepath.Join(src, dir, "new"), "secret")
+		plant(t, filepath.Join(src, dir, "rewrite"), "secret")
+	}
+	if again, err := c.captureFallbackRank(context.Background(), pod); err != nil || again || !fired {
+		t.Fatalf("fired=%v again=%v err=%v", fired, again, err)
+	}
+	staged := filepath.Join(a.config.CheckpointDir, id, "tree", dir)
+	if b, err := os.ReadFile(filepath.Join(staged, "stable")); err != nil || string(b) != "compiled" {
+		t.Errorf("lost stable compile output: %v", err)
+	}
+	for _, rel := range []string{"new", "rewrite"} {
+		if _, err := os.Lstat(filepath.Join(staged, rel)); !os.IsNotExist(err) {
+			t.Errorf("published %s, err=%v", rel, err)
+		}
+	}
+}
