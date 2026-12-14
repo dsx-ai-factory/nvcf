@@ -191,7 +191,8 @@ func (m *Mutator) fallbackPatches(pod *corev1.Pod, main *corev1.Container, fb CR
 	}
 	// Root reads the capture whatever owners the fetch left; the copy is
 	// the pod's scratch and is opened to the engine's user: readable by
-	// all, files writable only by their owner (openToAll).
+	// all, files writable only by their owner, each mode given through
+	// the descriptor of the entry made.
 	seed := seedStep(fallbackSeedInit, main, volumeAt{Volume: captureVol, Path: fallbackCaptureMount}, FallbackCaptureTree,
 		dst, "", "fallback cache "+fb.Capture, rootPosture, false)
 	seed.Command = append(seed.Command, "--marker", path.Join(fallbackReadyMount, FallbackReadyFile),

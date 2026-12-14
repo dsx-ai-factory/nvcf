@@ -295,8 +295,9 @@ tree. An entry at a name before the seed is not the helper's: a pre-existing dir
 owner and mode, a pre-existing file or link at a copied name is replaced by rename with the seed's new inode, and the
 merge seed's root (the kubelet's directory) keeps its mode, `--keep-owners` included. Every mode is given through the
 descriptor of the entry made, before it is moved to its name, never to an entry found by name afterwards: a file that
-later takes the name or the inode number of a copy keeps its mode. Without `--keep-owners` directories are opened to
-every user and a file keeps its mode in the capture, never widened (a 0600 file stays 0600).
+later takes the name or the inode number of a copy keeps its mode. Without `--keep-owners` the copy is opened to every
+user (the restoring engine's user is not part of the capture's key): directories 0777, files readable by all and
+writable only by their owner. A credential is kept out of a capture by the capture's credential check, not by modes.
 
 ```text
 <cachedir>/.nvsnap-seed/                      the helper's; refused if a link, another owner's, or writable by others

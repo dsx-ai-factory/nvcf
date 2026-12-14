@@ -208,9 +208,9 @@ func (m *Mutator) sweepStep(name string, main *corev1.Container, src volumeAt, p
 
 // seedStep copies src.Path/srcSubdir into dst.Path/dstSubdir. With
 // keepOwners every entry keeps its owner and full mode, as the engine that
-// wrote it left it, which needs rootPosture; otherwise its directories are
-// opened to any user the engine runs as (the copy is a per-pod scratch,
-// not the shared volume) and each file keeps its mode, never widened. A missing or failed source leaves the cache empty and
+// wrote it left it, which needs rootPosture; otherwise the copy is opened
+// to any user the engine runs as: the copy is a per-pod scratch, not the
+// shared volume. A missing or failed source leaves the cache empty and
 // the engine compiles as it would have anyway; the step always exits 0
 // and logs how many files it placed.
 func seedStep(name string, main *corev1.Container, src volumeAt, srcSubdir string, dst volumeAt, dstSubdir, label string, posture readerPosture, keepOwners bool) corev1.Container {

@@ -376,10 +376,12 @@ func copyFileInto(p string, dst *beneath, rel string, tmp int, name string, info
 		return err
 	}
 	if !exact {
-		// The source's mode without the umask, never writable by another
-		// user, and never widened: a 0600 file stays 0600. Its final
-		// mode, through its descriptor, before the rename.
-		if err := unix.Fchmod(fd, uint32(info.Mode().Perm()&^0o022)); err != nil {
+		// Readable by any user (the restoring engine's user is not part
+		// of the capture's key, and the seed gives the file its source's
+		// owner), never writable by another, executable by all when
+		// executable by someone. Its final mode, through its descriptor,
+		// before the rename: never by name after it.
+		if err := unix.Fchmod(fd, openMode(uint32(info.Mode().Perm()))); err != nil {
 			return err
 		}
 	}
@@ -408,6 +410,17 @@ func copyFileInto(p string, dst *beneath, rel string, tmp int, name string, info
 	}
 	o.made.add(fd)
 	return nil
+}
+
+// openMode is the mode a seed opened to every user gives a file of mode
+// perm: readable by any user, writable only by its owner, executable by
+// all when executable by someone.
+func openMode(perm uint32) uint32 {
+	m := perm&^0o022 | 0o444
+	if perm&0o111 != 0 {
+		m |= 0o111
+	}
+	return m
 }
 
 // setMeta gives the entry open at fd (a link through O_PATH) its source's

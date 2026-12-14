@@ -11,39 +11,42 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// External review of 6cc251d25 (P1, the mode part): a seed keeps the
-// mode the file had in the capture. A 0600 credential the leader's engine
-// wrote into its compile cache was seeded 0644, readable by every user
-// of the follower.
-func TestSeedKeepsTheSourceModeOfAFile(t *testing.T) {
+// A seed opened to every user gives each file it copies its mode through
+// the copy's own descriptor: readable by any user (the restoring engine's
+// user is not part of the capture's key, and the seed gives the file its
+// source's owner), writable only by its owner, executable by all when
+// executable by someone. Credentials are kept out of the capture by its
+// credential check, not by modes.
+func TestSeedOpensEachFileToEveryUser(t *testing.T) {
+	modes := map[string][2]os.FileMode{"hf/k.bin": {0o600, 0o644}, "triton/k.so": {0o750, 0o755}, "rw.json": {0o666, 0o644}}
 	t.Run("merge", func(t *testing.T) {
 		src, dst := t.TempDir(), filepath.Join(t.TempDir(), "cache")
-		writeTree(t, src, map[string]string{"hf/token": "secret", "triton/k.so": "kernel"})
-		for p, m := range map[string]os.FileMode{"hf/token": 0o600, "triton/k.so": 0o755} {
-			if err := os.Chmod(filepath.Join(src, p), m); err != nil {
+		writeTree(t, src, map[string]string{"hf/k.bin": "k", "triton/k.so": "kernel", "rw.json": "{}"})
+		for p, m := range modes {
+			if err := os.Chmod(filepath.Join(src, p), m[0]); err != nil {
 				t.Fatal(err)
 			}
 		}
 		quiet(t, func() { seedMerge(src, dst, "rank 0", ".nvsnap-seeded", false) })
-		for p, want := range map[string]os.FileMode{"hf/token": 0o600, "triton/k.so": 0o755} {
-			if fi, err := os.Stat(filepath.Join(dst, p)); err != nil || fi.Mode().Perm() != want {
-				t.Errorf("seeded %s: %v (%v), want %v", p, fi.Mode().Perm(), err, want)
+		for p, m := range modes {
+			if fi, err := os.Stat(filepath.Join(dst, p)); err != nil || fi.Mode().Perm() != m[1] {
+				t.Errorf("seeded %s (source %v): %v (%v), want %v", p, m[0], fi.Mode().Perm(), err, m[1])
 			}
 		}
 	})
 	t.Run("generation", func(t *testing.T) {
-		c := newCapture(t, map[string]string{ti + "/hf/token": "secret"}, nil)
-		if err := os.Chmod(filepath.Join(c.tree, ti, "hf", "token"), 0o600); err != nil {
+		c := newCapture(t, map[string]string{ti + "/hf/k.bin": "k"}, nil)
+		if err := os.Chmod(filepath.Join(c.tree, ti, "hf", "k.bin"), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		dst := t.TempDir()
 		quiet(t, func() { seedCmd(c.args(dst)) })
-		got, _ := filepath.Glob(filepath.Join(dst, genRootName, genPrefix+"*", genTree, ti, "hf", "token"))
+		got, _ := filepath.Glob(filepath.Join(dst, genRootName, genPrefix+"*", genTree, ti, "hf", "k.bin"))
 		if len(got) != 1 {
-			t.Fatalf("seeded token: %v, want one generation's", got)
+			t.Fatalf("seeded file: %v, want one generation's", got)
 		}
-		if fi, err := os.Stat(got[0]); err != nil || fi.Mode().Perm() != 0o600 {
-			t.Errorf("seeded token: %v (%v), want 0600", fi.Mode().Perm(), err)
+		if fi, err := os.Stat(got[0]); err != nil || fi.Mode().Perm() != 0o644 {
+			t.Errorf("seeded file (source 0600): %v (%v), want 0644", fi.Mode().Perm(), err)
 		}
 	})
 }

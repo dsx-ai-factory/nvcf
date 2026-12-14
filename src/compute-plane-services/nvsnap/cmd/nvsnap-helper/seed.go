@@ -68,9 +68,8 @@ import (
 // placed. With --keep-owners every entry gets the owner and full mode it
 // has in the set, as the engine left it: a restored engine reopens these
 // files, and CRIU refuses any whose mode differs from the dump. Without,
-// its directories are opened to any user (it is the pod's scratch, not
-// the shared volume) and each file keeps its mode in the set, never
-// writable by another user and never widened: a 0600 file stays 0600. With --marker it first waits for the source to be brought to
+// the copy is opened to any user (it is the pod's scratch, not the shared
+// volume), each mode given through the descriptor of the entry made. With --marker it first waits for the source to be brought to
 // the node, and past --deadline copies nothing. It never fails the pod: a
 // missing or broken source leaves the cache as it was and the engine
 // compiles as it would have anyway.
@@ -83,7 +82,7 @@ func seedCmd(args []string) {
 	to := fs.String("to", "", "destination directory")
 	label := fs.String("label", "", "what is seeded, for the log")
 	index := fs.String("index", "", "file listing the seeded paths: under --to, or in the generation")
-	keepOwners := fs.Bool("keep-owners", false, "give every entry its owner and full mode in --from instead of opening the copy's directories to any user")
+	keepOwners := fs.Bool("keep-owners", false, "give every entry its owner and full mode in --from instead of opening the copy to any user")
 	marker := fs.String("marker", "", "wait for this file before copying: --from is being brought to the node")
 	links := fs.String("links", "", "JSON manifest of the capture: its files, directories and links")
 	deadline := fs.Int("deadline", 900, "seconds to wait for --marker; past them nothing is copied")
