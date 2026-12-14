@@ -2237,6 +2237,11 @@ func (c *criuAutoRestorer) updateRecord(ctx context.Context, name string, change
 // which a write that landed leaves on the record.
 func (c *criuAutoRestorer) updateRecordToken(ctx context.Context, name string, change func(map[string]string) bool) (string, error) {
 	token := newGroupWriteToken()
+	// Even a terminal Update error may be from a second PUT within
+	// client-go after a lost response with Retry-After. Remember any PUT
+	// across client-go, RetryOnConflict and our outer retries. A refusal
+	// on the initial GET still means nothing was sent.
+	sent := false
 	once := func(d map[string]string) bool {
 		if _, written := d[groupWritePrefix+token]; written {
 			return false
@@ -2245,6 +2250,7 @@ func (c *criuAutoRestorer) updateRecordToken(ctx context.Context, name string, c
 			return false
 		}
 		noteGroupWrite(d, token, time.Now())
+		sent = true
 		return true
 	}
 	// One budget for every attempt, the last included: an attempt that
@@ -2253,12 +2259,10 @@ func (c *criuAutoRestorer) updateRecordToken(ctx context.Context, name string, c
 	octx, ocancel := context.WithTimeout(ctx, groupRecordRetry.total)
 	defer ocancel()
 	var final error
-	uncertain := false
 	err := retryUntil(octx, groupRecordRetry.first, groupRecordRetry.most, groupRecordRetry.total, func() (bool, error) {
 		actx, cancel := context.WithTimeout(octx, groupRecordWriteTimeout)
 		defer cancel()
-		lost, err := c.updateRecordOnce(actx, name, once)
-		uncertain = uncertain || lost
+		err := c.updateRecordOnce(actx, name, once)
 		if err == nil || !retriableAPIError(err) {
 			final = err
 			return true, nil
@@ -2268,10 +2272,8 @@ func (c *criuAutoRestorer) updateRecordToken(ctx context.Context, name string, c
 	if err == nil {
 		err = final
 	}
-	if err != nil && uncertain {
-		// Not the last error alone: an earlier write may have landed, and
-		// a caller must read the record back before it takes the write as
-		// not done (errRecordWriteUnknown).
+	if err != nil && sent {
+		// Settle on the record before undoing any publication.
 		return token, fmt.Errorf("%w: %v", errRecordWriteUnknown, err)
 	}
 	return token, err
@@ -2283,17 +2285,13 @@ func (c *criuAutoRestorer) updateRecordToken(ctx context.Context, name string, c
 // that would undo on a failed write settles it on the record first.
 var errRecordWriteUnknown = errors.New("the record write may have landed")
 
-// updateRecordOnce reports whether a failed attempt may have landed.
-// A PUT retried by the client after a lost reply can return a conflict.
-// Remember the uncertainty here, before RetryOnConflict can replace it
-// with the error from its next GET.
-func (c *criuAutoRestorer) updateRecordOnce(ctx context.Context, name string, change func(map[string]string) bool) (bool, error) {
+// updateRecordOnce is one attempt of updateRecord.
+func (c *criuAutoRestorer) updateRecordOnce(ctx context.Context, name string, change func(map[string]string) bool) error {
 	cms := c.a.kubeClient.CoreV1().ConfigMaps(c.a.criuFailedNamespace())
 	// The attempt's own error: retry.RetryOnConflict returns nil for a
 	// first try that ends with its context (wait.Interrupted), which would
 	// report a write that timed out as done.
 	var last error
-	uncertain := false
 	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		last = func() error {
 			cm, err := cms.Get(ctx, name, metav1.GetOptions{})
@@ -2307,9 +2305,6 @@ func (c *criuAutoRestorer) updateRecordOnce(ctx context.Context, name string, ch
 				return nil
 			}
 			_, err = cms.Update(ctx, cm, metav1.UpdateOptions{})
-			if err != nil && retriableAPIError(err) {
-				uncertain = true
-			}
 			return err
 		}()
 		return last
@@ -2317,7 +2312,7 @@ func (c *criuAutoRestorer) updateRecordOnce(ctx context.Context, name string, ch
 	if err == nil {
 		err = last
 	}
-	return uncertain, err
+	return err
 }
 
 // retriableAPIError reports whether an API call that failed with err may
