@@ -1,0 +1,441 @@
+#!/usr/bin/env python3
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""Fault sweep of the shim's fd calls (external review 2026-12-14).
+
+The test_import_keeper probe, built with every accept4, socket, eventfd,
+open, opendir, dup2/dup3, F_DUPFD, pidfd_open and pidfd_getfd call of
+gpushare.c going through a fault hook. One site (its line in gpushare.c)
+is made to fail with EMFILE, ENFILE, EINTR or EAGAIN for its next 50
+calls while the probe runs 50 events. Each event is an import and its
+release, an export and its release, an IMEX import whose event is held
+in use across "quiesce" and "release" (so release puts the wake at its
+number), and hold, quiesce, resume. Then the fault is cleared and one
+more event runs. Every "resume" must answer ok, the last event's hold,
+quiesce and resume must answer ok, the app's fd count must end where a
+run without a fault ends, and the probe must finish within its bound.
+
+A thread with a private fd table (unshare(CLONE_FILES)) makes the same
+import, export and IMEX import: the shim must not keep or act on a file
+of another table at that number.
+
+Run: python3 -I tests/gpushare/host/test_fault_sweep.py
+(CUDA_INC names the directory with cuda.h; default /usr/local/cuda/include.)
+"""
+
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import test_fd_identity as F  # noqa: E402
+import test_import_keeper as K  # noqa: E402
+
+SHIM = os.path.join(F.SRC, "gpushare.c")
+
+HOOKS = r'''
+#include <dirent.h>
+#include <errno.h>
+#include <stdarg.h>
+#include <stdlib.h>
+#include <sys/eventfd.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <fcntl.h>
+/* The fault: fi_fn's call at line fi_line of gpushare.c fails with fi_err
+ * for its next fi_left calls (fi_hits counts them). fi_mute: the test's
+ * own requests (ctl) on this thread. */
+static const char *volatile fi_fn;
+static volatile int fi_line, fi_err;
+static int fi_left, fi_hits;
+static __thread int fi_mute;
+static int fi_hit(const char *fn, const char *file, int line)
+{
+    const char *f = fi_fn;
+    if (fi_mute || !f || strcmp(f, fn) || line != fi_line || !strstr(file, "gpushare.c")) return 0;
+    for (int l = __atomic_load_n(&fi_left, __ATOMIC_SEQ_CST); l > 0;)
+        if (__atomic_compare_exchange_n(&fi_left, &l, l - 1, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
+            __atomic_add_fetch(&fi_hits, 1, __ATOMIC_SEQ_CST);
+            errno = fi_err;
+            return 1;
+        }
+    return 0;
+}
+static int fi_accept4(int s, struct sockaddr *a, socklen_t *l, int fl, const char *file, int line)
+{
+    return fi_hit("accept4", file, line) ? -1 : accept4(s, a, l, fl);
+}
+static int fi_socket(int d, int t, int p, const char *file, int line)
+{
+    return fi_hit("socket", file, line) ? -1 : socket(d, t, p);
+}
+static int fi_eventfd(unsigned v, int fl, const char *file, int line)
+{
+    return fi_hit("eventfd", file, line) ? -1 : eventfd(v, fl);
+}
+static int fi_open(const char *file, int line, const char *p, int fl, ...)
+{
+    va_list ap;
+    va_start(ap, fl);
+    int m = va_arg(ap, int);
+    va_end(ap);
+    return fi_hit("open", file, line) ? -1 : open(p, fl, m);
+}
+static DIR *fi_opendir(const char *p, const char *file, int line)
+{
+    return fi_hit("opendir", file, line) ? NULL : opendir(p);
+}
+static int fi_fcntl(const char *file, int line, int fd, int cmd, ...)
+{
+    va_list ap;
+    va_start(ap, cmd);
+    long a = va_arg(ap, long);
+    va_end(ap);
+    if ((cmd == F_DUPFD || cmd == F_DUPFD_CLOEXEC) && fi_hit("dupfd", file, line)) return -1;
+    return fcntl(fd, cmd, a);
+}
+static long fi_syscall(const char *file, int line, long nr, ...)
+{
+    va_list ap;
+    va_start(ap, nr);
+    long a = va_arg(ap, long), b = va_arg(ap, long), c = va_arg(ap, long), d = va_arg(ap, long),
+         e = va_arg(ap, long);
+    va_end(ap);
+    if (nr == SYS_pidfd_open && fi_hit("pidfd_open", file, line)) return -1;
+    if (nr == SYS_pidfd_getfd && fi_hit("pidfd_getfd", file, line)) return -1;
+    return syscall(nr, a, b, c, d, e);
+}
+static int fi_dup(const char *fn, const char *file, int line) { return fi_hit(fn, file, line); }
+#define accept4(s, a, l, f) fi_accept4(s, a, l, f, __FILE__, __LINE__)
+#define socket(d, t, p) fi_socket(d, t, p, __FILE__, __LINE__)
+#define eventfd(v, f) fi_eventfd(v, f, __FILE__, __LINE__)
+#define open(...) fi_open(__FILE__, __LINE__, __VA_ARGS__)
+#define opendir(p) fi_opendir(p, __FILE__, __LINE__)
+#define fcntl(...) fi_fcntl(__FILE__, __LINE__, __VA_ARGS__)
+#define syscall(...) fi_syscall(__FILE__, __LINE__, __VA_ARGS__)
+#undef dup3
+#define dup3(a, b, f) (fi_dup("dup3", __FILE__, __LINE__) ? -1 : hk_dup3(a, b, f))
+'''
+
+UNHOOK = r'''
+#undef accept4
+#undef socket
+#undef eventfd
+#undef open
+#undef opendir
+#undef fcntl
+#undef syscall
+#undef dup3
+'''
+
+CASES = r'''
+    if (!strcmp(c, "fisweep")) {
+        /* argv[2] env, argv[3] call, argv[4] errno, argv[5] line, argv[6]
+         * mute 0|1 (the test's own requests fault too: the client socket). */
+        const char *fn = argv[3];
+        int er = !strcmp(argv[4], "EMFILE") ? EMFILE : !strcmp(argv[4], "ENFILE") ? ENFILE
+               : !strcmp(argv[4], "EINTR") ? EINTR : !strcmp(argv[4], "EAGAIN") ? EAGAIN : 0;
+        int line = atoi(argv[5]), mute = atoi(argv[6]);
+        char dir[] = "/tmp/gsevXXXXXX";
+        if (ev_setup(dir)) return 3;
+        CUmemAllocationProp pr = { .type = CU_MEM_ALLOCATION_TYPE_PINNED, .location = { CU_MEM_LOCATION_TYPE_DEVICE, 0 } };
+        if (er) fi_err = er, fi_line = line, fi_left = 50, fi_fn = fn;
+        start_ctl();
+        /* in_gate: a hold, quiesce or release answered ok since the last
+         * resume that did; a resume then must answer ok. */
+        int resume_bad = 0, ev_bad = 0, in_gate = 0, c25 = -1, c49 = -1;
+        char h[256] = "", q[256] = "", r[256] = "", rel[256] = "", first_bad[256] = "";
+#define FI_CTL(cmd, b) do { fi_mute = mute; b[0] = 0; ctl(cmd, b, sizeof(b)); fi_mute = 0; } while (0)
+        for (int i = 0; i <= 50; i++) {
+            if (i == 50) fi_fn = NULL;  /* the last event: no fault */
+            CUmemGenericAllocationHandle hi = 0, he = 0;
+            if (!imp_one(&hi)) w_release(hi);
+            int fd = -1;
+            if (!w_mem_create(&he, 2 << 20, &pr, 0)) {
+                w_export(&fd, he, CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR, 0);
+                if (fd >= 0) close(fd);
+                w_release(he);
+            }
+            __atomic_store_n(&ev_stage, 0, __ATOMIC_SEQ_CST);
+            ev_in = 0;
+            pthread_t t;
+            if (pthread_create(&t, NULL, ev_thread, NULL)) return 3;
+            ev_wait_stage(1);
+            ev_hold = 1;
+            __atomic_store_n(&ev_stage, 2, __ATOMIC_SEQ_CST);
+            for (int k = 0; !ev_in && k < 2000; k++) usleep(100);
+            FI_CTL("quiesce", q);
+            in_gate |= !strncmp(q, "ok", 2);
+            FI_CTL("release", rel);
+            in_gate |= !strncmp(rel, "ok", 2);
+            ev_hold = 0;
+            ev_wait_stage(3);
+            pthread_join(t, NULL);
+            FI_CTL("resume", r);
+            if (in_gate && strncmp(r, "ok", 2)) {
+                if (!resume_bad++) snprintf(first_bad, sizeof(first_bad), "ev%d:%s", i, r);
+            }
+            if (!strncmp(r, "ok", 2)) in_gate = 0;
+            if (ev_import_status) ev_bad++;
+            FI_CTL("hold", h);
+            in_gate |= !strncmp(h, "ok", 2);
+            FI_CTL("quiesce", q);
+            in_gate |= !strncmp(q, "ok", 2);
+            FI_CTL("resume", r);
+            if (in_gate && strncmp(r, "ok", 2)) {
+                if (!resume_bad++) snprintf(first_bad, sizeof(first_bad), "%d:%s", i, r);
+            }
+            if (!strncmp(r, "ok", 2)) in_gate = 0;
+            if (i == 25) c25 = settled_count();
+            if (i == 49) c49 = settled_count();
+        }
+        int after = settled_count();
+        sp(h), sp(q), sp(r), sp(first_bad);
+        printf("hits=%d resume_bad=%d first_bad=%s ev_import_bad=%d last_hold=%.24s last_quiesce=%.24s "
+               "last_resume=%.24s c25=%d c49=%d after=%d gated_at_end=%d\n", fi_hits, resume_bad,
+               first_bad[0] ? first_bad : "none", ev_bad, h, q, r, c25, c49, after, in_gate);
+        return 0;
+    }
+    if (!strcmp(c, "fiprivate")) {
+        /* A thread with a table of its own (unshare(CLONE_FILES)) imports,
+         * exports and makes an IMEX import; the app's file at each of its
+         * numbers in the main table must be untouched, and release,
+         * resume and a further cycle must still work. */
+        /* argv[3] "evonly": the thread makes only the IMEX import. */
+        fp_evonly = argc > 3 && !strcmp(argv[3], "evonly");
+        char dir[] = "/tmp/gsevXXXXXX";
+        if (ev_setup(dir)) return 3;
+        start_ctl();
+        int n0 = settled_count();
+        pthread_t t;
+        if (pthread_create(&t, NULL, fp_thread, NULL)) return 3;
+        fp_wait(1);
+        if (fp_stage != 1) { printf("unshare=refused\n"); return 0; }
+        int pp[2][2];
+        if (pipe(pp[0]) || pipe(pp[1])) return 3;
+        fp_n = 4;
+        for (int i = 0; i < 4; i++) {
+            struct stat s;
+            fp_num[i] = pp[i / 2][i % 2];
+            fp_ino[i] = fstat(fp_num[i], &s) == 0 ? s.st_ino : 0;
+        }
+        __atomic_store_n(&fp_stage, 2, __ATOMIC_SEQ_CST);
+        pthread_join(t, NULL);
+        char q[256] = "", rel[256] = "", r[256] = "", h2[256] = "", q2[256] = "", r2[256] = "";
+        ctl("quiesce", q, sizeof(q));
+        ctl("release", rel, sizeof(rel));
+        ctl("resume", r, sizeof(r));
+        int intact = 0;
+        for (int i = 0; i < fp_n; i++) {
+            struct stat s;
+            intact += fstat(fp_num[i], &s) == 0 && s.st_ino == fp_ino[i];
+        }
+        CUmemGenericAllocationHandle hi = 0;
+        int again = imp_one(&hi);
+        if (!again) w_release(hi);
+        ctl("hold", h2, sizeof(h2));
+        ctl("quiesce", q2, sizeof(q2));
+        ctl("resume", r2, sizeof(r2));
+        for (int i = 0; i < fp_n; i++) close(fp_num[i]);
+        sp(q), sp(rel), sp(r), sp(q2), sp(r2);
+        printf("imex_channel_named=%d thread_import=%d thread_export=%d thread_ev=%d thread_nums=%d,%d,%d app_nums=%d,%d,%d,%d "
+               "app_files_intact=%d/%d quiesce=%.40s release=%.40s resume=%.24s again=%d quiesce2=%.40s resume2=%.24s "
+               "before=%d after=%d\n", fp_sub_ok, fp_imp, fp_exp, fp_ev, fp_tnum[0], fp_tnum[1], fp_tnum[2], fp_num[0], fp_num[1],
+               fp_num[2], fp_num[3], intact, fp_n, q, rel, r, again, q2, r2, n0, settled_count());
+        return 0;
+    }
+'''
+
+HELPERS = r'''
+/* "fiprivate": the thread with a table of its own. Once it unshared, the
+ * main thread puts the app's pipes at the lowest free numbers, the ones
+ * the thread's import, export and IMEX event then get in its own table. */
+static volatile int fp_sub_ok = -1, fp_evonly, fp_stage, fp_imp = -9, fp_exp = -9, fp_ev = -9, fp_n, fp_num[4], fp_tnum[3];
+static ino_t fp_ino[4];
+static void fp_wait(int st) { for (int i = 0; __atomic_load_n(&fp_stage, __ATOMIC_SEQ_CST) < st && i < 10000; i++) usleep(1000); }
+static void *fp_thread(void *a)
+{
+    (void)a;
+    int u = unshare(CLONE_FILES);
+    __atomic_store_n(&fp_stage, u ? 9 : 1, __ATOMIC_SEQ_CST);
+    if (u) return NULL;
+    fp_wait(2);
+    /* libcuda's IMEX subscription, on a channel file of this table's. */
+    char chf[96];
+    snprintf(chf, sizeof(chf), "%s0", ev_dev);
+    int ch = open(chf, O_RDONLY | O_CLOEXEC);
+    struct rm_subscribe sub = { (uint64_t)ch, 0, 0 };
+    struct rm_control rc = { 7, 7, CMD_SUBSCRIBE_IMEX, 0, (uint64_t)(uintptr_t)&sub, sizeof(sub), 0 };
+    ioctl(ev_libcuda_fd, NV_IOC(NV_ESC_RM_CONTROL, struct rm_control), &rc);
+    fp_sub_ok = imex_path[0] && !strcmp(imex_path, chf);
+    CUmemAllocationProp pr = { .type = CU_MEM_ALLOCATION_TYPE_PINNED, .location = { CU_MEM_LOCATION_TYPE_DEVICE, 0 } };
+    CUmemGenericAllocationHandle hi = 0, he = 0;
+    int x = fp_evonly ? -1 : memfd_create("peer-export", MFD_CLOEXEC), fd = -1;
+    if (!fp_evonly) {
+        fp_imp = x < 0 ? -1 : (int)w_import(&hi, (void *)(uintptr_t)x, CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR);
+        fp_exp = w_mem_create(&he, 2 << 20, &pr, 0) || w_export(&fd, he, CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR, 0);
+    }
+    struct rm_fabric_import fpi = { .pOsEvent = (uint64_t)-1 };
+    struct rm_alloc al = { .hRoot = 7, .hClass = NV00F9_MEMORY_FABRIC_IMPORT_V2, .pAllocParms = (uint64_t)(uintptr_t)&fpi };
+    ioctl(ev_libcuda_fd, NV_IOC(NV_ESC_RM_ALLOC, struct rm_alloc), &al);
+    fp_ev = (int)al.status;
+    fp_tnum[0] = x, fp_tnum[1] = fd, fp_tnum[2] = (int)(long long)fpi.pOsEvent;
+    if (fd >= 0) close(fd);
+    if (x >= 0) close(x);
+    if (hi) w_release(hi);
+    if (he) w_release(he);
+    if (ch >= 0) close(ch);
+    return NULL;
+}
+'''
+
+
+def build_probe():
+    p = K.PROBE
+    p = p.replace('#include "gpushare.c"', HOOKS + '#include "gpushare.c"' + UNHOOK, 1)
+    # The fiprivate helpers after the probe's own (ev_thread, imp_one).
+    anchor = "int main(int argc, char **argv)\n{"
+    p = p.replace(anchor, HELPERS + anchor, 1)
+    tail = "    return 2;\n}\n"
+    i = p.rindex(tail)
+    return p[:i] + CASES + p[i:]
+
+
+def sites():
+    """(call, line) of every hooked call in gpushare.c."""
+    pat = re.compile(r'\b(accept4|socket|eventfd|opendir|open|dup3)\s*\(|F_DUPFD(?:_CLOEXEC)?\b|SYS_pidfd_(open|getfd)\b|'
+                     r'GPUSHARE_PIDFD_OPEN\(c')
+    out = []
+    with open(SHIM) as f:
+        for n, l in enumerate(f, 1):
+            s = l.split("//")[0]
+            if s.lstrip().startswith(("*", "/*", "#")):
+                continue
+            for m in pat.finditer(s):
+                g = m.group(0)
+                if g.startswith("F_DUPFD"):
+                    call = "dupfd"
+                elif g.startswith("GPUSHARE_PIDFD_OPEN"):
+                    call = "pidfd_open"
+                elif g.startswith("SYS_pidfd_"):
+                    call = "pidfd_" + m.group(2)
+                else:
+                    call = m.group(1)
+                if s[max(0, m.start() - 1):m.start()] in ("_", ".", ">"):
+                    continue
+                out.append((call, n))
+    return sorted(set(out), key=lambda x: x[1])
+
+
+ERRNOS = ("EMFILE", "ENFILE", "EINTR", "EAGAIN")
+
+
+class FaultSweep(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        if not shutil.which("gcc") or not os.path.exists(os.path.join(F.CUDA_INC, "cuda.h")):
+            raise unittest.SkipTest("needs gcc and cuda.h (CUDA_INC)")
+        cls.tmp = tempfile.mkdtemp()
+        t = cls.tmp
+        # The shim's sources, with its one member call named like a hooked
+        # call parenthesised (no macro expansion; the lines stay the same).
+        src = os.path.join(t, "src")
+        shutil.copytree(F.SRC, src)
+        with open(os.path.join(src, "gpushare.c")) as f:
+            text = f.read()
+        assert text.count("ibv.open();") == 1
+        with open(os.path.join(src, "gpushare.c"), "w") as f:
+            f.write(text.replace("ibv.open();", "(ibv.open)();"))
+        for name, text in (("stub.c", F.STUB), ("probe.c", build_probe())):
+            with open(os.path.join(t, name), "w") as f:
+                f.write(text)
+        subprocess.run(["gcc", "-shared", "-fPIC", "-o", os.path.join(t, "libcuda.so.1"), os.path.join(t, "stub.c")],
+                       check=True)
+        subprocess.run(["gcc", "-O2", "-rdynamic", "-I", src, "-I", F.CUDA_INC, "-o", os.path.join(t, "probe"),
+                        os.path.join(t, "probe.c"), os.path.join(t, "libcuda.so.1"), "-Wl,-rpath," + t, "-ldl",
+                        "-lpthread"], check=True)
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def probe(self, *args):
+        p = subprocess.run([os.path.join(self.tmp, "probe")] + list(args), capture_output=True, text=True,
+                           timeout=600)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr[-2000:])
+        out = dict(kv.split("=", 1) for kv in p.stdout.split() if "=" in kv)
+        out["stderr"] = p.stderr
+        return out
+
+    def sweep(self, env):
+        base = self.probe("fisweep", env, "none", "none", "0", "1")
+        self.assertEqual(base["resume_bad"], "0", base)
+        rows, bad = [], []
+        for call, line in sites():
+            for e in ERRNOS:
+                mute = "0" if call == "socket" and line == CLIENT_SOCKET_LINE else "1"
+                out = self.probe("fisweep", env, call, e, str(line), mute)
+                # Pass: never left gated (every resume after an ok hold,
+                # quiesce or release answered ok, the last one too), the
+                # last hold ok, the last quiesce ok or refused fail-closed
+                # (the keeper broken: no checkpoint, the app runs), the fd
+                # count flat over events 25..49 and after the fault ends
+                # back at the run without a fault or at that count.
+                q = out["last_quiesce"]
+                final = "ok" if q.startswith("ok") else "refused (keeper broken)" if "keeper_broken" in q else q
+                flat = out["c25"] == out["c49"] and out["after"] in (base["after"], out["c49"])
+                ok = (out["resume_bad"] == "0" and out["gated_at_end"] == "0" and out["last_hold"].startswith("ok") and
+                      out["last_resume"].startswith("ok") and final in ("ok", "refused (keeper broken)") and flat)
+                rows.append("%s:%d %s %s hits=%s resume_bad=%s first_bad=%s final_quiesce=%s fds=%s,%s,%s/%s -> %s" % (
+                    call, line, e, env, out["hits"], out["resume_bad"], out["first_bad"], final.replace(" ", "_"),
+                    out["c25"], out["c49"], out["after"], base["after"], "pass" if ok else "FAIL"))
+                if not ok:
+                    bad.append(rows[-1])
+        sys.stderr.write("\n".join(["", "sweep (%s):" % env] + rows) + "\n")
+        self.assertEqual(bad, [], "\n".join(bad))
+
+    def test_sweep_every_fd_call_with_pidfd_getfd(self):
+        """Each hooked call site, each errno, 50 failing calls: every
+        resume ok, the last event's hold/quiesce/resume ok, fds flat."""
+        self.sweep("none")
+
+    def test_sweep_every_fd_call_in_socket_mode(self):
+        """As above with pidfd_getfd denied (the keeper's socket handoff:
+        the sender's socket and the keeper's accept run)."""
+        self.sweep("nogetfd")
+
+    def test_a_thread_with_a_private_fd_table(self):
+        """An app thread that unshared its fd table imports, exports and
+        makes an IMEX import: the main table's files at those numbers are
+        untouched, and release, resume and a later cycle work."""
+        for what in ("all", "evonly"):
+            out = self.probe("fiprivate", "none", what)
+            self.assertEqual(out.get("app_files_intact"), "4/4", "%s: %s" % (what, out))
+            self.assertEqual(out.get("imex_channel_named"), "1", "%s: %s" % (what, out))
+            self.assertTrue(out.get("resume", "").startswith("ok"), "%s: %s" % (what, out))
+            self.assertEqual(out.get("again"), "0", "%s: %s" % (what, out))
+            self.assertTrue(out.get("resume2", "").startswith("ok"), "%s: %s" % (what, out))
+            self.assertEqual(out.get("after"), out.get("before"), "%s: %s" % (what, out))
+
+
+def _client_socket_line():
+    with open(SHIM) as f:
+        lines = f.readlines()
+    for n, l in enumerate(lines, 1):
+        if l.startswith("static int request_owned("):
+            for k in range(n, n + 10):
+                if "socket(" in lines[k - 1]:
+                    return k
+    return -1
+
+
+CLIENT_SOCKET_LINE = _client_socket_line()
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

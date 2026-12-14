@@ -939,7 +939,10 @@ rollback.
     memory again at restore (`ibv_reg_dmabuf_mr`); and the IMEX OS event,
     held from the first cross-node import until `release` retires it
     (closed then, or by the last call using it; no thread keeps a copy of
-    its number; see IMEX and fabric handles).
+    its number; see IMEX and fabric handles). A thread with a table of its
+    own (`unshare(CLONE_FILES)`) gets no event, since `release` acts on the
+    number in the process's table, and the channel libcuda subscribes is
+    read from the calling thread's table (`test_fault_sweep.py`).
 - Fork contract. These two rules replace the earlier per-case fork fixes
   (F4, F5, G3, G5, and two from the 2026-12-13 review):
   - The shim acts on a kept fd number only after an identity proof. Each

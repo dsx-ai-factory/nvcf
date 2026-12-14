@@ -477,6 +477,10 @@ static int ev_retire(int i)
  * closed (or never made). */
 static int import_event(uint32_t h)
 {
+    /* A thread with a table of its own (unshare(CLONE_FILES)): the event's
+     * number would be in its table, and "release" acts on that number in
+     * the process's. No event; the import fails as it would without one. */
+    if (syscall(SYS_kcmp, getpid(), (pid_t)syscall(SYS_gettid), KCMP_FILES, 0, 0) > 0) return -1;
     int k = -1;
     for (int i = 0; i < (int)(sizeof(evs) / sizeof(evs[0])); i++) {
         int st = __atomic_load_n(&evs[i].st, __ATOMIC_SEQ_CST);
@@ -625,7 +629,7 @@ int ioctl(int fd, unsigned long req, ...)
         if (!c->status && c->cmd == CMD_SUBSCRIBE_IMEX && !imex_path[0]) {
             struct rm_subscribe *s = (void *)(uintptr_t)c->params;
             char p[64];
-            snprintf(p, sizeof(p), "/proc/self/fd/%d", (int)s->devDescriptor);
+            snprintf(p, sizeof(p), "/proc/thread-self/fd/%d", (int)s->devDescriptor);  /* the caller's table */
             slock(&imex_mu);
             ssize_t k = readlink(p, imex_path, sizeof(imex_path) - 1);
             imex_path[k > 0 ? k : 0] = 0;
