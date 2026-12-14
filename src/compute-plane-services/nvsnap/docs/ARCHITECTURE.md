@@ -562,7 +562,9 @@ is a group record: a ConfigMap naming every member's checkpoint
    history and its cleared counters are bookkeeping after it, on either
    home, and never on a group record the leader may not act under. A
    commit whose reply is lost is settled on the record
-   (`settleAttempt`): its entry there, the restore is committed; not
+   (`settleAttempt`), whatever its later attempts answer (a write that
+   may have landed is reported as such, `errRecordWriteUnknown`, never
+   as the last attempt's refusal): its entry there, the restore is committed; not
    there, the attempt's entry is removed in the same compare-and-swap,
    so the commit can never land after, and the restore is undone. One
    that cannot be settled (the record not readable or writable for the

@@ -2228,6 +2228,7 @@ func (c *criuAutoRestorer) updateRecord(ctx context.Context, name string, change
 // which a write that landed leaves on the record.
 func (c *criuAutoRestorer) updateRecordToken(ctx context.Context, name string, change func(map[string]string) bool) (string, error) {
 	token := newGroupWriteToken()
+	wrote := false // this attempt sent the write
 	once := func(d map[string]string) bool {
 		if _, written := d[groupWritePrefix+token]; written {
 			return false
@@ -2236,6 +2237,7 @@ func (c *criuAutoRestorer) updateRecordToken(ctx context.Context, name string, c
 			return false
 		}
 		noteGroupWrite(d, token, time.Now())
+		wrote = true
 		return true
 	}
 	// One budget for every attempt, the last included: an attempt that
@@ -2244,21 +2246,36 @@ func (c *criuAutoRestorer) updateRecordToken(ctx context.Context, name string, c
 	octx, ocancel := context.WithTimeout(ctx, groupRecordRetry.total)
 	defer ocancel()
 	var final error
+	landed := false // a write whose reply was lost may have landed
 	err := retryUntil(octx, groupRecordRetry.first, groupRecordRetry.most, groupRecordRetry.total, func() (bool, error) {
 		actx, cancel := context.WithTimeout(octx, groupRecordWriteTimeout)
 		defer cancel()
+		wrote = false
 		err := c.updateRecordOnce(actx, name, once)
 		if err == nil || !retriableAPIError(err) {
 			final = err
 			return true, nil
 		}
+		landed = landed || wrote
 		return false, err
 	})
-	if err != nil {
-		return token, err
+	if err == nil {
+		err = final
 	}
-	return token, final
+	if err != nil && landed {
+		// Not the last error alone: an earlier write may have landed, and
+		// a caller must read the record back before it takes the write as
+		// not done (errRecordWriteUnknown).
+		return token, fmt.Errorf("%w: %v", errRecordWriteUnknown, err)
+	}
+	return token, err
 }
+
+// errRecordWriteUnknown is a record write whose outcome is not known: an
+// attempt's reply was lost after it sent the write, and the attempts after
+// it did not read it back. It is retriable (retriableAPIError): a caller
+// that would undo on a failed write settles it on the record first.
+var errRecordWriteUnknown = errors.New("the record write may have landed")
 
 // updateRecordOnce is one attempt of updateRecord.
 func (c *criuAutoRestorer) updateRecordOnce(ctx context.Context, name string, change func(map[string]string) bool) error {

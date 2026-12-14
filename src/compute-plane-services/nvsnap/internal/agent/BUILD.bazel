@@ -242,6 +242,7 @@ go_test(
         "client_limits_test.go",
         "cold_start_test.go",
         "commit_keep_test.go",
+        "commit_lost_reply_test.go",
         "commit_settle_test.go",
         "companion_tools_test.go",
         "confined_fs_test.go",

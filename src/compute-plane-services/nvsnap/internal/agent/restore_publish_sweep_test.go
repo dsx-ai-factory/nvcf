@@ -57,7 +57,27 @@ const (
 	faultTakeover faultKind = "takeover"
 )
 
-var faultKinds = []faultKind{faultError, faultNotFound, faultTakeover}
+// The faults of a write that lands (external review of dcc8af711, the
+// required sweep): its outcome is known only to a read of it.
+const (
+	// faultLanded401: the write lands, its reply is a 503, and the next
+	// read of the object is refused once (401).
+	faultLanded401 faultKind = "landed-503-then-401"
+	// faultLanded409: the write lands, its reply is a 503, and the next
+	// write of the object conflicts once (409).
+	faultLanded409 faultKind = "landed-503-then-409"
+	// faultLandedRead500: the write lands, and the next read of the
+	// object fails once (500).
+	faultLandedRead500 faultKind = "landed-then-read-500"
+	// faultLandedNotFound: the write lands, its reply is a 503, and the
+	// next read of the object answers NotFound once.
+	faultLandedNotFound faultKind = "landed-503-then-notfound"
+)
+
+var faultKinds = []faultKind{faultError, faultNotFound, faultTakeover, faultLanded401, faultLanded409, faultLandedRead500, faultLandedNotFound}
+
+// landedFaults are the kinds whose write lands.
+var landedFaults = map[faultKind]bool{faultLanded401: true, faultLanded409: true, faultLandedRead500: true, faultLandedNotFound: true}
 
 // writeKey names one write: verb, resource, subresource and object.
 type writeKey struct{ verb, resource, sub, ns, name string }
@@ -96,6 +116,41 @@ type writeFaults struct {
 	marks map[int]bool
 	// off: the API answers again; nothing is faulted or counted.
 	off bool
+	// next fails, once, the next action of verb nextVerb ("get", or any
+	// write: "write") on the object a landed fault wrote, with nextErr.
+	next     *writeKey
+	nextVerb string
+	nextErr  error
+	// onLand runs for the write a landed fault applied.
+	onLand func(k8stesting.Action)
+}
+
+// precondition is the API server's check apiPreconditions adds, for a
+// write a landed fault applies itself.
+func precondition(kc *k8sfake.Clientset, a k8stesting.Action) error {
+	switch {
+	case a.GetVerb() == "update" && a.GetResource().Resource == "configmaps":
+		cm := a.(k8stesting.UpdateAction).GetObject().(*corev1.ConfigMap)
+		o, err := kc.Tracker().Get(corev1.SchemeGroupVersion.WithResource("configmaps"), a.GetNamespace(), cm.Name)
+		if err == nil && o.(*corev1.ConfigMap).ResourceVersion != cm.ResourceVersion {
+			return apierrors.NewConflict(corev1.Resource("configmaps"), cm.Name, errors.New("resourceVersion"))
+		}
+	case a.GetVerb() == "patch" && a.GetResource().Resource == "pods":
+		p := a.(k8stesting.PatchAction)
+		var body struct {
+			Metadata struct {
+				UID types.UID `json:"uid"`
+			} `json:"metadata"`
+		}
+		if json.Unmarshal(p.GetPatch(), &body) != nil || body.Metadata.UID == "" {
+			return nil
+		}
+		o, err := kc.Tracker().Get(corev1.SchemeGroupVersion.WithResource("pods"), p.GetNamespace(), p.GetName())
+		if err == nil && o.(*corev1.Pod).UID != body.Metadata.UID {
+			return apierrors.NewConflict(corev1.Resource("pods"), p.GetName(), errors.New("Precondition failed: UID in precondition"))
+		}
+	}
+	return nil
 }
 
 // apiPreconditions makes the fake API server refuse, as the real one
@@ -181,6 +236,9 @@ func writeKeyOf(a k8stesting.Action) (writeKey, bool) {
 }
 
 func (w *writeFaults) react(a k8stesting.Action) (bool, runtime.Object, error) {
+	if err := w.followUp(a); err != nil {
+		return true, nil, err
+	}
 	k, write := writeKeyOf(a)
 	if !write {
 		return false, nil, nil
@@ -235,7 +293,74 @@ func (w *writeFaults) react(a k8stesting.Action) (bool, runtime.Object, error) {
 			w.takeover()
 		}
 	}
+	if landedFaults[w.kind] {
+		return w.land(a, k)
+	}
 	return false, nil, nil
+}
+
+// land applies write a (k) as the API server would, then answers as the
+// landed fault kind says, arming its follow-up.
+func (w *writeFaults) land(a k8stesting.Action, k writeKey) (bool, runtime.Object, error) {
+	if err := precondition(w.kc, a); err != nil {
+		return true, nil, err // refused: it does not land
+	}
+	tracker := w.kc.Tracker()
+	if k.resource == "dynamoworkermetadatas" {
+		tracker = w.dyn.Tracker()
+	}
+	if handled, _, err := k8stesting.ObjectReaction(tracker)(a); !handled || err != nil {
+		return handled, nil, err // did not land: answered as it is
+	}
+	w.mu.Lock()
+	if w.onLand != nil {
+		w.onLand(a)
+	}
+	gr := corev1.SchemeGroupVersion.WithResource(k.resource).GroupResource()
+	unavailable := apierrors.NewServiceUnavailable("injected: the write landed, its reply lost")
+	defer w.mu.Unlock()
+	switch w.kind {
+	case faultLanded401:
+		w.next, w.nextVerb, w.nextErr = &k, "get", apierrors.NewUnauthorized("injected: refused once")
+		return true, nil, unavailable
+	case faultLanded409:
+		w.next, w.nextVerb, w.nextErr = &k, "write", apierrors.NewConflict(gr, k.name, errors.New("injected: conflict once"))
+		return true, nil, unavailable
+	case faultLandedRead500:
+		w.next, w.nextVerb, w.nextErr = &k, "get", apierrors.NewInternalError(errors.New("injected: the read fails once"))
+		return true, nil, nil
+	}
+	w.next, w.nextVerb, w.nextErr = &k, "get", apierrors.NewNotFound(gr, k.name) // faultLandedNotFound
+	return true, nil, unavailable
+}
+
+// followUp is the armed follow-up's error for action a, once.
+func (w *writeFaults) followUp(a k8stesting.Action) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.next == nil || w.off || a.GetResource().Resource != w.next.resource || a.GetNamespace() != w.next.ns {
+		return nil
+	}
+	name := ""
+	switch t := a.(type) {
+	case k8stesting.GetAction:
+		if w.nextVerb != "get" {
+			return nil
+		}
+		name = t.GetName()
+	default:
+		k, write := writeKeyOf(a)
+		if !write || w.nextVerb != "write" {
+			return nil
+		}
+		name = k.name
+	}
+	if name != w.next.name {
+		return nil
+	}
+	err := w.nextErr
+	w.next = nil
+	return err
 }
 
 // result is what the run saw, read under w.mu: the write faulted, whether
@@ -412,6 +537,13 @@ func runGroupSweepWith(t *testing.T, at int, kind faultKind, gf groupFaults) gro
 		return commitLanded
 	}
 	w := newWriteFaults(f.kc, dyn, at, kind)
+	w.onLand = func(a k8stesting.Action) {
+		if a.GetVerb() == "update" && a.GetResource().Resource == "configmaps" && onStack("commitGroupRestore") && !onStack("settleAttempt") {
+			landedMu.Lock()
+			commitLanded = true
+			landedMu.Unlock()
+		}
+	}
 	run := groupSweepRun{f: f, ranks: ranks, dyn: dyn}
 	var readsBack atomic.Bool
 	if gf.failReads != nil {
