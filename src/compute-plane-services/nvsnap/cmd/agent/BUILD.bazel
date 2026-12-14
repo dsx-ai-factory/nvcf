@@ -36,6 +36,7 @@ go_test(
         "data_fs_env_test.go",
         "describe_exec_test.go",
         "pidns_exec_test.go",
+        "private_dirs_test.go",
     ],
     data = ["testdata/chart-tool-log-cases.json"],
     embed = [":agent_lib"],
