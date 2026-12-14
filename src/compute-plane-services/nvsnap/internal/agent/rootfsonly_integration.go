@@ -199,6 +199,12 @@ func (a *Agent) startRootfsCapture(ctx context.Context, cfg RootfsCaptureConfig)
 		Concurrency: cfg.Concurrency,
 		Log:         a.log.WithField("subsys", "rootfsonly.watcher"),
 	}
+	if a.config.RootfsCapture.PodCacheDir != "" {
+		// The cachedir capture is shared with pods of other namespaces:
+		// the live credential check of the CRIU fallback's capture
+		// judges it too (cachedirCapturePrecheck).
+		watcher.Precheck = a.cachedirCapturePrecheck
+	}
 	// A pod's stamped hash is honoured only when its election vouches
 	// for it; with the election off, none is.
 	if v, ok := a.elector.(rootfsonly.StampVerifier); ok {

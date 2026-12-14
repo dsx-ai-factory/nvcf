@@ -109,6 +109,12 @@ type Watcher struct {
 	// Log is the structured logger; nil disables logging.
 	Log logrus.FieldLogger
 
+	// Precheck, when set, judges the pod just before its capture; an
+	// error means it is not captured. With again the pod is asked again
+	// on a later event; without, a refusal holds for the pod and it is
+	// not asked again.
+	Precheck func(ctx context.Context, pod *corev1.Pod) (again bool, err error)
+
 	// internal state
 	sem      chan struct{}
 	captured sync.Map // map[types.UID]struct{} — pods already scheduled this lifetime
@@ -285,9 +291,9 @@ func (w *Watcher) runCapture(ctx context.Context, pod *corev1.Pod) {
 	// below may replace pod (or nil it when the pod was recreated), so the
 	// defer must not read pod.UID.
 	scheduledUID := pod.UID
-	committed := false
+	committed, refused := false, false
 	defer func() {
-		if !committed {
+		if !committed && !refused {
 			w.captured.Delete(scheduledUID)
 		}
 		if w.captureDone != nil {
@@ -322,6 +328,13 @@ func (w *Watcher) runCapture(ctx context.Context, pod *corev1.Pod) {
 	pod, ok := w.refreshPodForCapture(captureCtx, pod, log)
 	if !ok {
 		return
+	}
+	if w.Precheck != nil {
+		if again, err := w.Precheck(captureCtx, pod); err != nil {
+			refused = !again
+			log.WithError(err).Warn("watcher: the pod is not captured")
+			return
+		}
 	}
 
 	hashInput := w.Composer.Compose(pod, 0)

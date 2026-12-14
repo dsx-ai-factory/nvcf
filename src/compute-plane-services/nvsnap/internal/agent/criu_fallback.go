@@ -1674,6 +1674,28 @@ func (a *Agent) cachedirDenials(ctx context.Context, pod *corev1.Pod) ([]webhook
 	return out, nil
 }
 
+// cachedirCapturePrecheck is the rootfs capture watcher's judgement of a
+// pod's cachedir before its capture (rootfsonly.Watcher.Precheck), the
+// fallback capture's own (cachedirDenials): a pod pointing env into the
+// cachedir where a credential may be kept, as the spec sets it or as its
+// processes run with it (a Secret, a ConfigMap through envFrom), is not
+// captured, and not asked again; one that cannot be judged now is asked
+// again on a later event. So is a cachedir the workload pre-wired as a
+// volume of another name: the check judges the cachedir volume by name.
+func (a *Agent) cachedirCapturePrecheck(ctx context.Context, pod *corev1.Pod) (again bool, err error) {
+	if cls, ok := rootfsonly.CachedirVolume(&pod.Spec, 0, a.config.RootfsCapture.PodCacheDir); ok && cls.Name != webhook.CacheDirVolumeName {
+		return false, fmt.Errorf("the cachedir is the pod's own volume %q, which the credential check does not judge; not capturing it", cls.Name)
+	}
+	denied, err := a.cachedirDenials(ctx, pod)
+	if err != nil {
+		return errors.Is(err, errCachedirRetry), err
+	}
+	if len(denied) > 0 {
+		return false, fmt.Errorf("the pod points %v into the cachedir where a credential may be kept; not capturing it", denialNames(denied))
+	}
+	return false, nil
+}
+
 // errCachedirRetry is a judgment that could not be made now (the API did
 // not answer): the capture is not kept, and is tried on a later event.
 var errCachedirRetry = errors.New("cannot judge the cachedir now")
