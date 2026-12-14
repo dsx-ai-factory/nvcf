@@ -112,9 +112,20 @@ func failingReads(fail func(k8stesting.Action) bool, on func() bool) k8stesting.
 // A committed restore whose claim release fails (after the commit, so
 // bookkeeping) stays restored: once its attempt is not live, the sweep
 // finds its commit entry (attemptCommitted) and releases the claim; it
-// never deletes a rank of a restore that committed.
+// never deletes a rank of a restore that committed. On either home: the
+// group record, or the attempt record, which the attempt's own end
+// retires (retireAttemptRecord) unless it holds a recent commit (review
+// of 2de5a983d, F1).
 func TestRestorePublish_ACommittedRankWhoseClaimReleaseFailedIsReleasedNotDeleted(t *testing.T) {
-	base := runGroupSweep(t, 0, faultError)
+	for _, homed := range []bool{false, true} {
+		t.Run(map[bool]string{false: "homed on the group record", true: "homed on the attempt record"}[homed], func(t *testing.T) {
+			committedRankReleaseFails(t, homed)
+		})
+	}
+}
+
+func committedRankReleaseFails(t *testing.T, homed bool) {
+	base := runGroupSweepWith(t, 0, faultError, groupFaults{homed: homed})
 	// The first rank write after the commit (the record's update after
 	// the last mark): its claim's release.
 	release, lastMark, commit := 0, 0, 0
@@ -131,7 +142,7 @@ func TestRestorePublish_ACommittedRankWhoseClaimReleaseFailedIsReleasedNotDelete
 	if release == 0 {
 		t.Fatalf("the unfaulted run released no claim after its marks: %v", base.writes)
 	}
-	r := runGroupSweep(t, release, faultError)
+	r := runGroupSweepWith(t, release, faultError, groupFaults{homed: homed})
 	if !observedRestored(r.logs) {
 		t.Fatalf("a failed claim release (%v) after the commit undid the restore", r.hit)
 	}
@@ -147,9 +158,13 @@ func TestRestorePublish_ACommittedRankWhoseClaimReleaseFailedIsReleasedNotDelete
 	recoverAsAFreshAgent(t, r)
 	for n, uid := range r.ranks {
 		there, marked, deleting := podState(r.f.kc, "fn", n, uid)
+		if !there {
+			t.Errorf("committed rank %s was deleted by the sweep", n)
+			continue
+		}
 		p := trackedPod(t, r.f.kc, n)
-		if !there || !marked || deleting || r.f.deletes[n] != 0 || p.Annotations[restoreClaimAnnotation] != "" {
-			t.Errorf("committed rank %s after the sweep: there=%v marked=%v deleting=%v deletes=%d claim %q; want restored, its claim released", n, there, marked, deleting, r.f.deletes[n], p.Annotations[restoreClaimAnnotation])
+		if !marked || deleting || r.f.deletes[n] != 0 || p.Annotations[restoreClaimAnnotation] != "" {
+			t.Errorf("committed rank %s after the sweep: marked=%v deleting=%v deletes=%d claim %q; want restored, its claim released", n, marked, deleting, r.f.deletes[n], p.Annotations[restoreClaimAnnotation])
 		}
 	}
 	if routes := routesOwnedBy(t, r.dyn, "fn", r.ranks["kimi-0"], r.ranks["kimi-1"]); len(routes) < 2 {

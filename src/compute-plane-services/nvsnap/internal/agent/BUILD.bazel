@@ -241,6 +241,7 @@ go_test(
         "claim_attempt_test.go",
         "client_limits_test.go",
         "cold_start_test.go",
+        "commit_settle_test.go",
         "companion_tools_test.go",
         "confined_fs_test.go",
         "criu_auto_restore_test.go",

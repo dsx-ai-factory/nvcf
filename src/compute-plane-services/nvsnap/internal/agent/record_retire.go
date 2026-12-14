@@ -135,8 +135,12 @@ func recordLastUse(r *corev1.ConfigMap) time.Time {
 	return last
 }
 
-// retireRecord deletes record r unless it changed since it was read.
+// retireRecord deletes record r unless it changed since it was read, or
+// holds a recent commit (holdsRecentCommit).
 func (a *Agent) retireRecord(ctx context.Context, r *corev1.ConfigMap, reason string, fields map[string]any) bool {
+	if holdsRecentCommit(r.Data, time.Now()) {
+		return false // retired once the commit expires
+	}
 	rv := r.ResourceVersion
 	err := a.kubeClient.CoreV1().ConfigMaps(a.criuFailedNamespace()).Delete(ctx, r.Name,
 		metav1.DeleteOptions{Preconditions: &metav1.Preconditions{ResourceVersion: &rv}})

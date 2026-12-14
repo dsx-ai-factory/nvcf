@@ -364,6 +364,10 @@ type groupSweepRun struct {
 // until apiBack.
 type groupFaults struct {
 	failReads func(k8stesting.Action) bool
+	// homed: the attempt is homed on its attempt record
+	// (rehomeOnTheAttemptRecord), as when its instance has no group
+	// record it may act under.
+	homed bool
 }
 
 func runGroupSweep(t *testing.T, at int, kind faultKind) groupSweepRun {
@@ -444,6 +448,9 @@ func runGroupSweepWith(t *testing.T, at int, kind faultKind, gf groupFaults) gro
 	saved := restoreInstance
 	t.Cleanup(func() { restoreInstance = saved })
 	restoreInstance = func(*Agent, context.Context, GroupRestoreRequest, *logrus.Entry) (*GroupRestoreResult, error) {
+		if gf.homed {
+			rehomeOnTheAttemptRecord(t, f)
+		}
 		run.before = recordData(f.kc, criuGroupConfigMapName("k1"))
 		w.arm()
 		return &GroupRestoreResult{}, nil

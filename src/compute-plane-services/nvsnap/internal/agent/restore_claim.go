@@ -403,7 +403,9 @@ func pruneCommitted(d map[string]string, now time.Time) {
 }
 
 // holdsRecentCommit reports whether d holds a commit entry younger than
-// committedKeep.
+// committedKeep. No record that holds one is retired, by any path
+// (retireAttemptRecord, retireAttemptRecords, retireRecord): the sweep
+// reads it to release the claims of that commit's ranks.
 func holdsRecentCommit(d map[string]string, now time.Time) bool {
 	for k, v := range d {
 		if strings.HasPrefix(k, committedPrefix) {
@@ -541,7 +543,8 @@ func (c *criuAutoRestorer) createAttemptRecord(ctx context.Context, key string, 
 
 // retireAttemptRecord deletes key's attempt record once an attempt that
 // used it has ended (its lease dropped), unless another attempt's lease
-// in it is live; bound to the record as read.
+// in it is live or it holds a recent commit (holdsRecentCommit, the rule
+// of every retirement of a record); bound to the record as read.
 func (c *criuAutoRestorer) retireAttemptRecord(ctx context.Context, key string, log *logrus.Entry) {
 	cms := c.a.kubeClient.CoreV1().ConfigMaps(c.a.criuFailedNamespace())
 	cm, err := cms.Get(ctx, attemptRecordName(key), metav1.GetOptions{})
@@ -552,6 +555,9 @@ func (c *criuAutoRestorer) retireAttemptRecord(ctx context.Context, key string, 
 		if strings.HasPrefix(k, claimLeasePrefix) && c.leaseLive(cm.Name, k, v) {
 			return // another attempt's lease
 		}
+	}
+	if holdsRecentCommit(cm.Data, time.Now()) {
+		return // retired by retireAttemptRecords once it expires
 	}
 	rv := cm.ResourceVersion
 	err = cms.Delete(ctx, cm.Name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{ResourceVersion: &rv}})
