@@ -241,6 +241,7 @@ go_test(
         "claim_attempt_test.go",
         "client_limits_test.go",
         "cold_start_test.go",
+        "cold_unregister_fault_sweep_test.go",
         "commit_keep_delayed_sweep_test.go",
         "commit_keep_test.go",
         "commit_lost_reply_test.go",
