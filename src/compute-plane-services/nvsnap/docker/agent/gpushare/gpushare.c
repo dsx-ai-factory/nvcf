@@ -581,29 +581,35 @@ static int import_event(uint32_t h)
     return k;
 }
 
+/* Subscribe on the fd of libcuda's call. A failed open or subscribe
+ * leaves the root due for one attempt on its next call (imex_mu). */
+static int imex_subscribe(int fd, uint32_t h)
+{
+    int ch = open(imex_path, O_RDONLY | O_CLOEXEC);
+    if (ch < 0) return -1;
+    struct rm_subscribe s = { (uint64_t)ch, (uint32_t)-1, 0 };
+    struct rm_control c = { h, h, CMD_SUBSCRIBE_IMEX, 0, (uint64_t)(uintptr_t)&s, sizeof(s), 0 };
+    int r = real_ioctl(fd, NV_IOC(NV_ESC_RM_CONTROL, struct rm_control), &c);
+    close(ch);
+    return r || c.status ? -1 : 0;
+}
+
 /* In libcuda's ioctl on fd, which names client h: if h is a root client
  * due to be subscribed again (imex_resubscribe), subscribe it on fd now,
  * before the call itself. */
 static void imex_due_call(int fd, uint32_t h)
 {
     slock(&imex_mu);
-    int k = -1, left = 0;
     for (unsigned i = 0; i < N_ROOTS && i < n_roots; i++) {
-        if (!roots[i].due) continue;
-        if (roots[i].h == h && k < 0) k = (int)i;
-        else left++;
-    }
-    if (k >= 0) {
-        roots[k].due = 0;
-        int ch = imex_path[0] ? open(imex_path, O_RDONLY | O_CLOEXEC) : -1;
-        struct rm_subscribe s = { (uint64_t)ch, (uint32_t)-1, 0 };
-        struct rm_control c = { h, h, CMD_SUBSCRIBE_IMEX, 0, (uint64_t)(uintptr_t)&s, sizeof(s), 0 };
-        int r = ch >= 0 ? real_ioctl(fd, NV_IOC(NV_ESC_RM_CONTROL, struct rm_control), &c) : -1;
-        if (ch >= 0) close(ch);
-        if (r || c.status) logf_("IMEX channel %s: subscribing root client %#x again failed (%s, status %#x)", imex_path, h,
-                                 ch < 0 ? "channel not opened" : r ? strerror(errno) : "driver", c.status);
-        else if (getenv("NVSNAP_GPUSHARE_DEBUG")) logf_("IMEX channel '%s': root client %#x subscribed again", imex_path, h);
-        __atomic_store_n(&imex_due, left, __ATOMIC_SEQ_CST);
+        if (!roots[i].due || roots[i].h != h) continue;
+        int r = imex_subscribe(fd, h);
+        if (getenv("NVSNAP_GPUSHARE_DEBUG"))
+            logf_("IMEX channel '%s': root client %#x %s", imex_path, h, r ? "still pending" : "subscribed again");
+        if (!r) {
+            roots[i].due = 0;
+            __atomic_sub_fetch(&imex_due, 1, __ATOMIC_SEQ_CST);
+        }
+        break;
     }
     pthread_mutex_unlock(&imex_mu);
 }
@@ -657,19 +663,13 @@ int ioctl(int fd, unsigned long req, ...)
         }
         if (!a->status && a->hClass == NV01_ROOT_CLIENT) {
             slock(&imex_mu);
-            roots[n_roots % N_ROOTS].due = 0;
-            roots[n_roots++ % N_ROOTS].h = a->hObjectNew;
-            /* A root client libcuda's restore re-creates: subscribe it at
-             * once, before the restore re-creates its memory exports,
-             * which take the client's channel when created. */
-            if (imex_path[0]) {
-                int ch = open(imex_path, O_RDONLY | O_CLOEXEC);
-                struct rm_subscribe s = { (uint64_t)ch, (uint32_t)-1, 0 };
-                struct rm_control c = { a->hObjectNew, a->hObjectNew, CMD_SUBSCRIBE_IMEX, 0,
-                                        (uint64_t)(uintptr_t)&s, sizeof(s), 0 };
-                if (ch >= 0) real_ioctl(fd, NV_IOC(NV_ESC_RM_CONTROL, struct rm_control), &c);
-                if (ch >= 0) close(ch);
-            }
+            /* Subscribe a re-created root before the restore re-creates
+             * its exports. Account for a pending root the slot replaces. */
+            unsigned i = n_roots++ % N_ROOTS;
+            int due = imex_path[0] && imex_subscribe(fd, a->hObjectNew) != 0;
+            __atomic_add_fetch(&imex_due, due - roots[i].due, __ATOMIC_SEQ_CST);
+            roots[i].h = a->hObjectNew;
+            roots[i].due = due;
             pthread_mutex_unlock(&imex_mu);
         }
     } else if (req == NV_IOC(NV_ESC_RM_CONTROL, struct rm_control)) {
