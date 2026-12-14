@@ -349,6 +349,7 @@ func logReads(t *testing.T, cs *fake.Clientset, restartTo int32) *[]corev1.PodLo
 			}
 			p := obj.(*corev1.Pod).DeepCopy()
 			p.Status.ContainerStatuses[0].RestartCount = restartTo
+			p.Status.ContainerStatuses[0].LastTerminationState = p.Status.ContainerStatuses[0].State
 			p.Status.ContainerStatuses[0].State = corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}
 			if err := cs.Tracker().Update(gvr, p, "fn"); err != nil {
 				t.Fatal(err)
@@ -371,7 +372,7 @@ func TestLogFailedRunSignatures_RereadsAfterARestart(t *testing.T) {
 	ctx := context.Background()
 	pod := enginePod(0)
 	pod.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: "engine",
-		State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 1, Reason: "Error"}}}}
+		State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 1, Reason: "Error", ContainerID: "containerd://failed"}}}}
 	if _, err := cs.CoreV1().Pods("fn").Create(ctx, pod, metav1.CreateOptions{}); err != nil {
 		t.Fatal(err)
 	}
@@ -1878,20 +1879,22 @@ func TestScanTenantLog_StaleEventRunIsUnverified(t *testing.T) {
 func TestScanFailedRun_RestartKeepsTheFailedContainerID(t *testing.T) {
 	const failed = "containerd://c1"
 	for _, tc := range []struct {
-		name, earlier, previous string
-		wantUnverified          bool
+		name, earlier, current, previous string
+		wantUnverified                   bool
 	}{
-		{"correct reread", "containerd://c0", failed, false},
-		{"stale previous", "containerd://c0", "containerd://c0", true},
-		{"first failure", "", failed, false},
-		{"another container", "", "containerd://c9", true},
-		{"ID missing after restart", "", "", true},
+		{"correct reread", "containerd://c0", failed, failed, false},
+		{"stale previous", "containerd://c0", failed, "containerd://c0", true},
+		{"first failure", "", failed, failed, false},
+		{"another container", "", failed, "containerd://c9", true},
+		{"ID missing after restart", "", failed, "", true},
+		{"ID missing before restart", "containerd://c0", "", "containerd://c0", true},
+		{"neither ID named", "", "", "", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			a, cs := fallbackAgent(t)
 			event := enginePod(0)
-			status := corev1.ContainerStatus{Name: "engine", ContainerID: failed, State: corev1.ContainerState{
-				Terminated: &corev1.ContainerStateTerminated{ExitCode: 1, ContainerID: failed},
+			status := corev1.ContainerStatus{Name: "engine", ContainerID: tc.current, State: corev1.ContainerState{
+				Terminated: &corev1.ContainerStateTerminated{ExitCode: 1, ContainerID: tc.current},
 			}}
 			if tc.earlier != "" {
 				status.RestartCount = 1
