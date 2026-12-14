@@ -160,3 +160,63 @@ func TestJSONShape_OnlyFromPackageVars(t *testing.T) {
 		t.Error("JSON took a shape registered at run time")
 	}
 }
+
+// shapeViaMethod and its kin register shapes from methods named init,
+// called at run time: not the package's initialisation.
+type (
+	shapeViaMethod         struct{}
+	shapeViaPointer        struct{}
+	shapeViaGeneric[T any] struct{}
+	bypassValue            struct{ C int32 }
+	bypassPointer          struct{ C int32 }
+	bypassGeneric          struct{ C int32 }
+)
+
+func (shapeViaMethod) init()     { _ = JSONShape[bypassValue]() }
+func (*shapeViaPointer) init()   { _ = JSONShape[bypassPointer]() }
+func (shapeViaGeneric[T]) init() { _ = JSONShape[bypassGeneric]() }
+
+// A method named init is not the package's init: called at run time, its
+// registration panics and JSON still refuses the shape.
+func TestJSONShape_RefusesAMethodNamedInit(t *testing.T) {
+	for name, c := range map[string]struct {
+		call func()
+		v    any
+	}{
+		"value receiver":   {shapeViaMethod{}.init, bypassValue{C: 1}},
+		"pointer receiver": {(&shapeViaPointer{}).init, bypassPointer{C: 1}},
+		"generic receiver": {shapeViaGeneric[int32]{}.init, bypassGeneric{C: 1}},
+	} {
+		func() {
+			defer func() {
+				if recover() == nil {
+					t.Errorf("%s: a method named init registered a shape at run time", name)
+				}
+			}()
+			c.call()
+		}()
+		if _, err := JSON(c.v); err == nil {
+			t.Errorf("%s: JSON took a shape a method named init registered", name)
+		}
+	}
+}
+
+// isPackageInit takes a package's own init and nothing else.
+func TestIsPackageInit(t *testing.T) {
+	for name, want := range map[string]bool{
+		"github.com/x/nvsnap/internal/agent.init": true,
+		"main.init":               true,
+		"gopkg.in/yaml%2ev3.init": true,
+		"github.com/x/nvsnap/internal/agent.init.0":                 false,
+		"github.com/x/nvsnap/internal/agent.T.init":                 false,
+		"github.com/x/nvsnap/internal/agent.(*T).init":              false,
+		"github.com/x/nvsnap/internal/agent.G[go.shape.int32].init": false,
+		"github.com/x/nvsnap/internal/agent.F.func1":                false,
+		"github.com/x/nvsnap/internal/agent.myinit":                 false,
+		".init": false,
+	} {
+		if got := isPackageInit(name); got != want {
+			t.Errorf("isPackageInit(%q) = %v, want %v", name, got, want)
+		}
+	}
+}

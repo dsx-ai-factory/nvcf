@@ -596,14 +596,26 @@ func JSONShape[T any]() struct{} {
 
 // fromPackageVar reports whether JSONShape's caller initialises a
 // package's vars: the function <package>.init, not an init func
-// (<package>.init.N) or any other.
+// (<package>.init.N), a method named init or any other.
 func fromPackageVar() bool {
 	pc, _, _, ok := runtime.Caller(2)
 	if !ok {
 		return false
 	}
 	f := runtime.FuncForPC(pc)
-	return f != nil && strings.HasSuffix(f.Name(), ".init")
+	return f != nil && isPackageInit(f.Name())
+}
+
+// isPackageInit reports whether name, a runtime function name, is a
+// package's own init: <path>/<pkg>.init, with no receiver (pkg.T.init,
+// pkg.(*T).init), no type arguments and no suffix (pkg.init.0). The
+// runtime escapes dots in the last path element, so <pkg> holds none.
+func isPackageInit(name string) bool {
+	if strings.ContainsAny(name, "[(") {
+		return false
+	}
+	pkg, ok := strings.CutSuffix(name[strings.LastIndexByte(name, '/')+1:], ".init")
+	return ok && pkg != "" && !strings.Contains(pkg, ".")
 }
 
 // JSONShapes are the registered shapes' names (package.Type), sorted.
