@@ -464,11 +464,12 @@ func (a *Agent) recordLogScan(ctx context.Context, pod *corev1.Pod, container st
 	// A restart since pod was read moves "previous" and "current" to other
 	// runs: the run read may not be the one that failed. So does a count
 	// the scan saw that is not pod's, and a last read that does not
-	// resolve (an API error, another pod) leaves the run unverified too.
-	if known {
-		if now, ok := a.liveRestartCount(ctx, pod, container); !ok || now != before || !s.sawOnly(before) {
-			s.Pointer.Unverified = true
-		}
+	// resolve (an API error, another pod) leaves the run unverified too,
+	// as does a pod read with no count to check the run against.
+	if !known {
+		s.Pointer.Unverified = true
+	} else if now, ok := a.liveRestartCount(ctx, pod, container); !ok || now != before || !s.sawOnly(before) {
+		s.Pointer.Unverified = true
 	}
 	return s
 }
@@ -565,11 +566,11 @@ func (a *Agent) logFailedRunSignatures(ctx context.Context, pod *corev1.Pod, con
 // only if the container has not restarted since. If that run was the
 // current one and the container restarted once, it is now the previous
 // one: it is read again. A run that may be a later one (a count read that
-// is not the run's, or a last read that did not resolve) is marked
-// unverified.
+// is not the run's, a last read that did not resolve, or a pod read with
+// no count for the container) is marked unverified.
 func (a *Agent) scanFailedRun(ctx context.Context, pod *corev1.Pod, container string) logScan {
 	run := failedRunLog(pod, container)
-	want, _ := containerRestartCount(pod, container)
+	want, known := containerRestartCount(pod, container)
 	s := a.scanTenantLog(ctx, pod, container, run)
 	if !s.Err.IsZero() && s.Lines == 0 {
 		return s
@@ -582,7 +583,7 @@ func (a *Agent) scanFailedRun(ctx context.Context, pod *corev1.Pod, container st
 			now, ok = a.liveRestartCount(ctx, pod, container)
 		}
 	}
-	if !ok || now != want || !s.sawOnly(want) {
+	if !known || !ok || now != want || !s.sawOnly(want) {
 		s.Pointer.Unverified = true
 	}
 	return s

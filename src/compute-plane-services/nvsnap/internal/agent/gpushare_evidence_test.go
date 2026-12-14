@@ -1358,6 +1358,32 @@ func TestRecordLogScan_FinalReadFailedKeepsTheRunUnverified(t *testing.T) {
 	}
 }
 
+// A pod read with no status for the container gives no restart count to
+// check the run read against: the live pod may show any count by the
+// scan (here 3, or 0), so the run is unverified, in recordLogScan and in
+// scanFailedRun alike.
+func TestRecordLogScan_UnknownInitialCountUnverified(t *testing.T) {
+	for _, live := range []int32{3, 0} {
+		for _, path := range []string{"recordLogScan", "scanFailedRun"} {
+			a, cs := fallbackAgent(t)
+			createdPod(t, cs, withLibrary(crashing(enginePod(0), live, 137)))
+			event := withLibrary(enginePod(0)) // the same pod (UID), read before it had a status
+			withLogs(a, func(context.Context, string, string, *corev1.PodLogOptions) ([]byte, error) {
+				return []byte(oomLine + "\n"), nil
+			})
+			var s logScan
+			if path == "recordLogScan" {
+				s = a.recordLogScan(context.Background(), event, "engine")
+			} else {
+				s = a.scanFailedRun(context.Background(), event, "engine")
+			}
+			if len(s.Signatures) == 0 || !s.Pointer.Unverified {
+				t.Errorf("live count %d, %s: scan %+v, want its signatures unverified", live, path, s)
+			}
+		}
+	}
+}
+
 // A failure's evidence is read under one span, so every read of it (the
 // pods' status, their events, their logs) is traced, under the caller's.
 func TestFailureEvidence_OneSpanCoversItsReads(t *testing.T) {
