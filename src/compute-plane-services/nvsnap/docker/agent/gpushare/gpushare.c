@@ -4237,12 +4237,14 @@ static int rdma_fence(char *reply, size_t n, int early)
  * and DEVX channel files, which release's fence leaves (UCX drops them with
  * its contexts): none may be left for the dump either. */
 struct rfz { int open, devx, err, base; pid_t skip; };
+#define RDMA_EINTR_TRIES 64
 static void rdma_frozen_one(const char *name, int dirfd, void *arg)
 {
     struct rfz *z = arg;
     char l[256], b[256];
     ssize_t k;
-    while ((k = readlinkat(dirfd, name, l, sizeof(l) - 1)) < 0 && errno == EINTR) {}
+    int t = 0;  /* EINTR retries, bounded: past RDMA_EINTR_TRIES the file was not looked at */
+    while ((k = readlinkat(dirfd, name, l, sizeof(l) - 1)) < 0 && errno == EINTR && ++t < RDMA_EINTR_TRIES) {}
     if (k < 0 && errno == ENOENT) return;  /* closed since it was listed (the control thread's own) */
     if (k <= 0) {
         if (!z->err) z->err = k < 0 ? errno : EIO;
@@ -4256,7 +4258,8 @@ static void rdma_frozen_one(const char *name, int dirfd, void *arg)
          * holds at the same number, the same, is counted there (or left
          * out there, as NCCL's). */
         ssize_t m;
-        while ((m = readlinkat(z->base, name, b, sizeof(b) - 1)) < 0 && errno == EINTR) {}
+        t = 0;  /* unread, it is counted here */
+        while ((m = readlinkat(z->base, name, b, sizeof(b) - 1)) < 0 && errno == EINTR && ++t < RDMA_EINTR_TRIES) {}
         if (m == k && !memcmp(b, l, (size_t)k)) return;
     }
     if (dx) z->devx++;
@@ -4302,10 +4305,10 @@ static int rdma_frozen_maps(void)
     if (fd < 0) return -1;
     char b[8192];
     size_t have = 0;
-    int mapped = 0, err = 0;
+    int mapped = 0, err = 0, t = 0;
     for (;;) {
         ssize_t k = read(fd, b + have, sizeof(b) - 1 - have);
-        if (k < 0 && errno == EINTR) continue;
+        if (k < 0 && errno == EINTR && ++t < RDMA_EINTR_TRIES) continue;
         if (k < 0) { err = errno; break; }
         have += (size_t)k;
         b[have] = 0;
