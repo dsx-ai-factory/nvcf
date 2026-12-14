@@ -1017,6 +1017,23 @@ func (c *criuAutoRestorer) claimCachedirRank(ctx context.Context, key string, or
 	return nonce, nil
 }
 
+// cachedirClaimHeld is nil while the rank is still capturing under this
+// writer's claim (token): a claim gone stale may have been taken over,
+// and the other writer's capture finished, while this writer waited.
+func (c *criuAutoRestorer) cachedirClaimHeld(ctx context.Context, key string, ordinal int, token string) error {
+	rec, err := c.a.kubeClient.CoreV1().ConfigMaps(c.a.criuFailedNamespace()).Get(ctx, cachedirRecordName(key), metav1.GetOptions{})
+	if err != nil {
+		return fmt.Errorf("%w: read the rank record: %v", errCachedirRetry, err)
+	}
+	if n := strconv.Itoa(ordinal); token == "" || rec.Data["rank."+n] != cachedirCapturing || rec.Data["claim."+n] != token {
+		return errCachedirNotOwner
+	}
+	return nil
+}
+
+// errCachedirNotOwner: the rank is no longer this writer's claim.
+var errCachedirNotOwner = errors.New("the rank is no longer this writer's claim; nothing is written")
+
 // endCachedirRank records the end of the capture of rank ordinal that
 // claimed it with token (claimCachedirRank): complete with its bytes and
 // generation (the digest of its manifest, cachedirGeneration), or
@@ -1030,20 +1047,6 @@ func (c *criuAutoRestorer) claimCachedirRank(ctx context.Context, key string, or
 //     capture is not the rank's;
 //   - cachedirUnknown (with err): not known. Asked again, it settles: a
 //     record that already says what this end writes is cachedirLanded.
-// cachedirClaimHeld is nil while the rank is still capturing under this
-// writer's claim (token): a claim gone stale may have been taken over,
-// and the other writer's capture finished, while this writer waited.
-func (c *criuAutoRestorer) cachedirClaimHeld(ctx context.Context, key string, ordinal int, token string) error {
-	rec, err := c.a.kubeClient.CoreV1().ConfigMaps(c.a.criuFailedNamespace()).Get(ctx, cachedirRecordName(key), metav1.GetOptions{})
-	if err != nil {
-		return fmt.Errorf("%w: read the rank record: %v", errCachedirRetry, err)
-	}
-	if n := strconv.Itoa(ordinal); token == "" || rec.Data["rank."+n] != cachedirCapturing || rec.Data["claim."+n] != token {
-		return errors.New("the rank is no longer this writer's claim; nothing is written")
-	}
-	return nil
-}
-
 func (c *criuAutoRestorer) endCachedirRank(ctx context.Context, key string, ordinal int, token string, bytes int64, gen string, ok bool) (cachedirWrite, error) {
 	n := strconv.Itoa(ordinal)
 	return c.a.writeCachedirRecord(ctx, key, func(d map[string]string, wrote bool) cachedirJudgement {
@@ -1396,8 +1399,9 @@ func (a *Agent) writeCachedirCaptureLocked(src, at, id string, safe func() error
 	// Judged under the lock before anything is withdrawn: a writer whose
 	// claim was taken over while it waited (another writer's capture may
 	// be in the directory by now) removes nothing.
+	// (A refusal of another kind is judged after the copy, as before.)
 	if safe != nil {
-		if err := safe(); err != nil {
+		if err := safe(); errors.Is(err, errCachedirNotOwner) || errors.Is(err, errCachedirRetry) {
 			return cachedirManifest{}, err
 		}
 	}
