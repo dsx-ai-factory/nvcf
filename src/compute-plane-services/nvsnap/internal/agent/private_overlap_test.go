@@ -255,3 +255,19 @@ func TestPeerHandlers_RefuseThePrivateDirsWhateverAliasesThem(t *testing.T) {
 		})
 	}
 }
+
+// A symlink made after the startup check, where the private directory
+// was still to be made, is caught when SecurePrivateDirs has made it.
+func TestSecurePrivateDirs_JudgesAgainOnceMade(t *testing.T) {
+	base := t.TempDir()
+	served := filepath.Join(base, "checkpoints")
+	mkdirs(t, served)
+	c := Config{CheckpointDir: served, ToolLogDir: filepath.Join(base, "later", "tool-logs")}
+	if err := c.CheckToolLogDir(); err != nil {
+		t.Fatalf("apart at the first check: %v", err)
+	}
+	linkTo(t, served, filepath.Join(base, "later"))
+	if err := c.SecurePrivateDirs(); err == nil {
+		t.Error("a tool log directory made under a served one through a symlink made since the first check: accepted")
+	}
+}
