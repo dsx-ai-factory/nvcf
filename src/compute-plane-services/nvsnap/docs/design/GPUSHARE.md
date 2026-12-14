@@ -551,7 +551,10 @@ load before any remaps, so the markers normally come close together.
   that. So does a member whose driver did not ask for the hold (an older
   agent drives the session during a rolling upgrade, and would never
   answer it).
-- A suspend that fails after `release` rolls back the same way. The agent
+- A suspend that fails after `release` rolls back the same way, including
+  a failed move. A successful move leaves the source stopped and requires
+  no open verdict. Older tools that accept the option only on resume keep
+  that behavior until the node bundle is upgraded. With a current tool the agent
   gives the suspend the same `--sync-open` as the resume, and the rollback
   (`undo`) loads, exchanges handles, remaps, resumes with `resume hold
   lease`, writes `DIR/resumed` and opens on the verdict. The other nodes
@@ -563,7 +566,7 @@ load before any remaps, so the markers normally come close together.
   handle exchange already waits for every node's list, so the wait after
   it is short. On `abort`, or with no verdict, the rollback opens anyway,
   as above.
-- Without `--sync-open` (one node, a dump for a move, a group restore,
+- Without `--sync-open` (one node, a group restore,
   which holds with `--hold-gate` and `open` instead), the resume is as
   before.
 

@@ -541,7 +541,15 @@ func (a *Agent) dumpAroundSuspend(ctx context.Context, d sourceDump, log *logrus
 			defer faults.close()
 		}
 		syncOpen = syncOpenFor(d.leaveRunning, d.syncOpenAsked, d.fabric, d.toolText, d.bundle, log)
-		gm, suspended, serr := d.suspend(ctx, d.hostPID, d.pids, d.fabricDir, syncOpen, log)
+		// Older tools accept --sync-open only on resume and reject the
+		// entire suspend command if given the option. Keep the resume
+		// hold when the tool lacks the extended command syntax.
+		suspendSync := syncOpen
+		if suspendSync > 0 && !strings.Contains(d.toolText, "--sync-open goes with resume or suspend") {
+			log.Warn("gpushare: this GPU tool cannot hold launches during suspend rollback")
+			suspendSync = 0
+		}
+		gm, suspended, serr := d.suspend(ctx, d.hostPID, d.pids, d.fabricDir, suspendSync, log)
 		if suspended {
 			// The source is stopped with its GPU memory released from
 			// here, even when the suspend's last step failed. The dump
@@ -715,17 +723,17 @@ func settleSource(suspended, leaveRunning, dumpFailed bool, resume func() error)
 }
 
 // syncOpenFor is the --sync-open of the source's resume, and of its
-// suspend's own rollback: in place across nodes, either resume holds the
+// suspend's own rollback. Across nodes, even a failed move holds the
 // GPU launches until every node has resumed
 // (gpushare_fabric.go, fabricOpener). It declares that to the driver
 // (holdsOpen) before the suspend, so that the driver waits for this member.
-// Zero (no hold) on one node, for a dump that does not resume in place,
+// Zero (no hold) on one node,
 // when the driver did not ask for it (driverOpens: a driver from before the
 // open phase never answers, and the hold would only delay the engine by
 // gpushareSyncOpenWait and fail the capture), and with a tool from before
 // --sync-open; the last two are logged.
 func syncOpenFor(leaveRunning, driverOpens bool, fabric *fabricSessionDir, toolText, bundle string, log *logrus.Entry) time.Duration {
-	if !leaveRunning || fabric == nil {
+	if fabric == nil || (!leaveRunning && !driverOpens) {
 		return 0
 	}
 	if !driverOpens {

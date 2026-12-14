@@ -818,6 +818,11 @@ func (o *fabricOpener) drive(ctx context.Context, members []fabricMember, runnin
 			}
 		}
 	}
+	// A successful move leaves the source stopped. Only a resume or
+	// rollback starts the open phase, even if every member supports it.
+	if len(o.tokens) == 0 {
+		return
+	}
 	if o.verdict == "" {
 		var ended, missing []string
 		waiting := 0
@@ -1190,9 +1195,9 @@ func (a *Agent) groupCheckpoint(ctx context.Context, req GroupCheckpointRequest,
 			m.GroupSession = session
 		} else {
 			m.GPUShareFabricSession = session
-			// In place, this driver answers the members' held resumes
-			// (driveFabric's open phase, Open below).
-			m.GPUShareSyncOpen = req.LeaveRunning
+			// A failed move may also resume the source. Answer any
+			// held resume in driveFabric's open phase.
+			m.GPUShareSyncOpen = true
 		}
 		m.GPUShareGroupIndex, m.GPUShareGroupSize = i, len(req.Members)
 		m.GPUShareRankNodes = rankNodes(rankPods)
@@ -1261,7 +1266,7 @@ func (a *Agent) groupCheckpoint(ctx context.Context, req GroupCheckpointRequest,
 	// In place, the members open their GPU launch gates only once every
 	// one has resumed (fabricOpener).
 	res.Fabric = driveFabric(ctx, fabric, done, fabricDriveOpts{Vote: true, LostOther: lostCompanion, OnGo: hold.steps().onGo,
-		VoteDeadline: gpushareQuiesceTimeout, Open: req.LeaveRunning, OpenDeadline: fabricOpenDeadline}, log)
+		VoteDeadline: gpushareQuiesceTimeout, Open: true, OpenDeadline: fabricOpenDeadline}, log)
 	wg.Wait()
 	<-freezeDone
 
