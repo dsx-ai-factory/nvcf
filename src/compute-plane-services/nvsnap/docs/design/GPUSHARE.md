@@ -1336,7 +1336,15 @@ and passes the call on to the caller's UCX copy. No engine code is involved.
   `ucp_worker_get_efd` returns; the files read (ai-dynamo/nixl
   `src/plugins/ucx`, 2026-12-13) make no dup of it. Dups are
   found with `kcmp(KCMP_FILE)`. Where a seccomp profile refuses `kcmp`,
-  `release` refuses too.
+  `release` refuses too. A thread other than gpushare's keeper with a
+  file table of its own (`unshare(CLONE_FILES)`,
+  `close_range(CLOSE_RANGE_UNSHARE)`, found with `kcmp(KCMP_FILES)` over
+  `/proc/self/task`) may hold dups and epoll sets that `/proc/self/fd`
+  does not list and `dup2` cannot reach: `release` refuses the same way,
+  nothing destroyed (`err ucx-efd-aliases: ... a thread has a file table
+  of its own ...`); after its endpoints close it marks UCX broken, and a
+  rebuild fails (test `test_ucx_release.py`
+  `test_a_thread_with_its_own_file_table_refuses_the_release_untouched`).
 - **Release reserves, then destroys:** the stand-in eventfd for every
   worker is made before anything is destroyed. With too few fds free,
   `release` refuses (`err UCX cannot be released: no stand-in eventfd for

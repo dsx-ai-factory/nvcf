@@ -2037,10 +2037,42 @@ fail:
  * *out (malloc'ed; *n of them); -1 (errno set) when /proc cannot be read
  * or kcmp is refused (*kcmp set: a seccomp profile without it): the dups
  * cannot be told from other files, and nothing may be moved. */
+/* Whether a thread other than the keeper has a file table of its own
+ * (unshare(CLONE_FILES), close_range(CLOSE_RANGE_UNSHARE)): 0 none, 1 one
+ * has, -1 (errno set) when /proc or kcmp(KCMP_FILES) cannot tell (*kcmp
+ * set when kcmp is refused). Dups and epoll sets in such a table are out
+ * of /proc/self/fd's sight and of dup2's reach. */
+static int ux_private_tables(int *kcmp)
+{
+    DIR *d = opendir(GPUSHARE_PROC_SELF "/task");
+    if (!d) return -1;
+    pid_t me = getpid(), kt = __atomic_load_n(&keep_tid, __ATOMIC_SEQ_CST);
+    int r = 0;
+    for (struct dirent *e; r == 0 && (e = readdir(d));) {
+        pid_t t = (pid_t)atoi(e->d_name);
+        if (t <= 0 || t == me || t == kt) continue;
+        long same = syscall(SYS_kcmp, me, t, KCMP_FILES, 0, 0);
+        if (same < 0 && errno == ESRCH) continue;  /* exited meanwhile */
+        if (same < 0) *kcmp = 1, r = -1;
+        else if (same) r = 1;
+    }
+    int e = errno;
+    closedir(d);
+    errno = e;
+    return r;
+}
+
+/* As below; -1 with errno EXDEV when a thread has a file table of its own
+ * (ux_private_tables): what it holds of the file cannot be listed. */
 static int ux_fd_aliases(int fd, int skip, int **out, int *n, int *kcmp)
 {
     *out = NULL;
     *n = 0;
+    int p = ux_private_tables(kcmp);
+    if (p) {
+        if (p > 0) errno = EXDEV;
+        return -1;
+    }
     DIR *d = opendir(GPUSHARE_PROC_SELF "/fd");
     if (!d) return -1;
     int cap = 0, err = 0;
@@ -2373,9 +2405,14 @@ int nvsnap_ucx_release(char *reply, size_t n)
             return -1;
         }
         if (ux_fd_aliases(o->u.w.efd, o->u.w.real_efd, &o->u.w.alias, &o->u.w.n_alias, &kcmp) < 0) {
-            snprintf(reply, n, "err UCX cannot be released: %s%s: the app's dups of a UCX worker's event fd cannot "
-                     "be found, and would stop waking after a rebuild", kcmp ? "kcmp(KCMP_FILE): " : "/proc/self/fd: ",
-                     strerror(errno));
+            if (errno == EXDEV)
+                snprintf(reply, n, "err " UX_ALIASES_CODE ": UCX cannot be released (nothing released): a thread "
+                         "has a file table of its own (unshare(CLONE_FILES)): its dups and epoll watches of UCX "
+                         "worker event fd %d cannot be seen or moved by this library", o->u.w.efd);
+            else
+                snprintf(reply, n, "err UCX cannot be released: %s%s: the app's dups of a UCX worker's event fd "
+                         "cannot be found, and would stop waking after a rebuild",
+                         kcmp ? "kcmp(KCMP_FILE): " : "/proc/self/fd: ", strerror(errno));
             ux_epr_drop_all();
             pthread_mutex_unlock(&ux_mu);
             return -1;
