@@ -548,13 +548,14 @@ func (t *tenantScanState) keep(k scanKey, s logScan, now time.Time) {
 // restart count, the run and the terminated container's ID (a previous
 // run with none is not kept): the evidence and the agent's log of one
 // failure read it once.
-func (a *Agent) scanTenantLog(ctx context.Context, pod *corev1.Pod, container string, run word) logScan {
-	return a.scanTenantLogForID(ctx, pod, container, run, runIDOf(pod, container, run))
-}
-
-// A reread after a restart fetches the previous log for the container
-// that was current in the event. Its ID stays the same as the log moves.
-func (a *Agent) scanTenantLogForID(ctx context.Context, pod *corev1.Pod, container string, run word, want string) logScan {
+// When a restart moves a failed run to the previous log, eventRun
+// identifies the original run to verify against the event's pod.
+func (a *Agent) scanTenantLog(ctx context.Context, pod *corev1.Pod, container string, run word, eventRun ...word) logScan {
+	expected := run
+	if len(eventRun) > 0 {
+		expected = eventRun[0]
+	}
+	want := runIDOf(pod, container, expected)
 	restarts, _ := containerRestartCount(pod, container)
 	s := logScan{Pointer: logPointer{Namespace: kubeNameOf(pod.Namespace), Pod: kubeNameOf(pod.Name), UID: report.UID(string(pod.UID)),
 		Container: kubeNameOf(container), RestartCount: restarts, Run: run}}
