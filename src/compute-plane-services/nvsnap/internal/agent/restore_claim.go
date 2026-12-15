@@ -849,12 +849,10 @@ func (a *Agent) deletePodAt(ctx context.Context, p *corev1.Pod) (bool, error) {
 	return deleted, err
 }
 
-// considerRestoringClaim ends pod's claim when its attempt is not live: a
-// restoring pod may hold that attempt's engine and is deleted by its UID
-// and resourceVersion, then its routes go, unless it is marked restored
-// and its attempt committed (settleAttempt), when only its claim,
-// which the attempt could not release, is; a pod only claimed is
-// released.
+// considerRestoringClaim ends a claim when its attempt is no longer
+// live. Release the claim of a chosen pod or a committed rank. For an
+// uncommitted restoring pod, withdraw its routes before deleting it
+// by UID and resourceVersion.
 // It acts on the pod as read now, never on the event's object, and never
 // deletes a pod started cold (its claim is released). It runs on the
 // pod's events, the informer's start and resync included, at most once
@@ -898,14 +896,14 @@ func (c *criuAutoRestorer) considerRestoringClaim(ctx context.Context, pod *core
 		}
 		return
 	}
-	if cur.Annotations[webhook.CRIURestoredAnnotation] != "" {
-		// Marked: restored only if its attempt's group commit landed, and
-		// then only its claim, which the attempt could not release, is
-		// left to end. Settled on the attempt's record first, so that its
-		// commit cannot land once the pod is deleted (settleAttempt).
+	routed := kubeDiscoveryRank(cur)
+	if routed || cur.Annotations[webhook.CRIURestoredAnnotation] != "" {
+		// Routes precede marks. Settle even an unmarked rank before
+		// withdrawing its routes so a concurrent commit cannot land
+		// after we remove them.
 		committed, err := c.settleAttempt(ctx, cur.Annotations[webhook.CRIUGroupAnnotation], token)
 		if err != nil {
-			log.WithError(err).Info("CRIU group restore: cannot settle whether a marked pod's attempt committed; asking again on a later event")
+			log.WithError(err).Info("CRIU group restore: cannot settle whether the pod's attempt committed; asking again on a later event")
 			return
 		}
 		if committed {
@@ -920,14 +918,18 @@ func (c *criuAutoRestorer) considerRestoringClaim(ctx context.Context, pod *core
 			return
 		}
 	}
+	// Keep the pod and claim until its registration is gone. A lost
+	// pod delete reply can leave no pod for the next event to retry.
+	if routed {
+		if err := c.a.deleteRegistrations(ctx, cur.Namespace, cur.UID); err != nil {
+			log.WithError(err).Warn("CRIU group restore: cannot withdraw an uncommitted rank's routes, will retry on a later event")
+			return
+		}
+	}
 	log.Warn("CRIU group restore: a pod restored into by an attempt that is no longer live and did not commit; deleting it, its replacement restores again")
-	deleted, err := c.a.deletePodAt(ctx, cur)
+	_, err = c.a.deletePodAt(ctx, cur)
 	if err != nil {
 		log.WithError(err).Error("CRIU group restore: could not delete a restoring pod of an attempt that is no longer live; asking again on a later event")
-		return
-	}
-	if deleted {
-		c.a.unregisterRestoredPods(ctx, []*corev1.Pod{cur})
 	}
 }
 
