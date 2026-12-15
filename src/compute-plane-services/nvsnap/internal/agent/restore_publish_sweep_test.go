@@ -1402,12 +1402,20 @@ func TestRestorePublish_LoneMarkReadOutage(t *testing.T) {
 func TestMarkRestored_SettleTerminalPatch(t *testing.T) {
 	shortPublishRetries(t)
 	for _, rank := range []bool{false, true} {
-		for _, outcome := range []string{"landed", "refused", "replaced", "different mark"} {
+		for _, outcome := range []string{"landed", "landed then absent", "refused", "replaced", "different mark"} {
 			t.Run(fmt.Sprintf("rank=%v/%s", rank, outcome), func(t *testing.T) {
 				p := kubeRank("fn", "worker", "old", "10.0.0.1", "kubernetes")
 				p.Annotations = map[string]string{restoreClaimAnnotation: claimRestoring + " token"}
 				kc := k8sfake.NewSimpleClientset(p)
 				a := &Agent{kubeClient: kc}
+				var transientAbsence bool
+				kc.PrependReactor("get", "pods", func(act k8stesting.Action) (bool, runtime.Object, error) {
+					if transientAbsence {
+						transientAbsence = false
+						return true, nil, apierrors.NewNotFound(corev1.Resource("pods"), p.Name)
+					}
+					return false, nil, nil
+				})
 				kc.PrependReactor("patch", "pods", func(act k8stesting.Action) (bool, runtime.Object, error) {
 					if act.GetSubresource() != "" {
 						return false, nil, nil
@@ -1416,7 +1424,8 @@ func TestMarkRestored_SettleTerminalPatch(t *testing.T) {
 						if handled, _, err := k8stesting.ObjectReaction(kc.Tracker())(act); !handled || err != nil {
 							t.Fatalf("patch: %v", err)
 						}
-						if outcome != "landed" {
+						transientAbsence = outcome == "landed then absent"
+						if outcome == "replaced" || outcome == "different mark" {
 							gvr := act.GetResource()
 							o, err := kc.Tracker().Get(gvr, p.Namespace, p.Name)
 							if err != nil {
@@ -1440,7 +1449,7 @@ func TestMarkRestored_SettleTerminalPatch(t *testing.T) {
 				if getErr != nil {
 					t.Fatal(getErr)
 				}
-				ok := outcome == "landed"
+				ok := outcome == "landed" || outcome == "landed then absent"
 				if (err == nil) != ok || restoredByCondition(got) != ok || errors.Is(err, errRankNotMarked) != (outcome == "replaced") {
 					t.Fatalf("mark error=%v restored condition=%v", err, restoredByCondition(got))
 				}
