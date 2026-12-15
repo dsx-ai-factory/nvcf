@@ -13,6 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod lingering_close;
 mod server_tasks;
 
 use std::net::{SocketAddr, TcpListener, UdpSocket};
@@ -23,7 +24,7 @@ use anyhow::{Context, Result, ensure};
 use tracing::info;
 
 use stargate_forwarding::ForwardingResolver;
-use stargate_protocol::BackendConnectivity;
+use stargate_protocol::{BackendConnectivity, parse_explicit_http_uri};
 pub use stargate_runtime::CriticalTaskFailure;
 use stargate_runtime::CriticalTaskGroup;
 
@@ -45,6 +46,8 @@ use server_tasks::{
     spawn_model_discovery_grpc_server,
 };
 
+pub use crate::http_proxy::ReadinessState;
+
 pub struct StargateRuntimeConfig {
     /// Stable process/pod identity used in logs, metrics, and routing snapshots.
     pub stargate_id: String,
@@ -58,7 +61,7 @@ pub struct StargateRuntimeConfig {
     pub metrics_listen_addr: Option<SocketAddr>,
     /// Discovery address before hostname rendering; outside Kubernetes this is usually `WatchStargates.stargates[*].advertise_addr`.
     pub advertise_addr: SocketAddr,
-    /// Peer-discovery DNS name; in Kubernetes this must be the headless Service controlling ready endpoint visibility.
+    /// Peer-discovery DNS name; in Kubernetes this must be the headless Service publishing warming and ready peers.
     pub stargate_discovery_dns_name: String,
     /// Remote-region recursive watch seeds; pylons register to returned Stargates, not these URLs.
     pub remote_watch_stargate_urls: Vec<String>,
@@ -72,16 +75,38 @@ pub struct StargateRuntimeConfig {
     pub registration_update_idle_timeout: Duration,
     /// Registration idle-time hard cap and fallback without heartbeat hints; zero disables enforcement.
     pub registration_update_max_idle_timeout: Duration,
+    /// Lower and upper bounds for backend RTT-based routing reservation expiry.
+    pub routing_reservation_ttl_min: Duration,
+    pub routing_reservation_ttl_max: Duration,
+    /// How long a model stays known (`503`, not `404`) after its last backend leaves; zero disables.
+    pub deregistered_model_grace: Duration,
     /// QUIC, TLS, tunnel-protocol, and retry configuration for backend request forwarding.
     pub proxy_transport: ProxyTransportConfig,
     /// Optional JSON load-balancer config path.
     pub lb_config_path: Option<String>,
     /// Prefix prepended to Prometheus metric names.
     pub metrics_prefix: String,
+    /// Release version of the binary, exported as the `version` label of the build info series.
+    pub build_version: String,
+    /// Commit of the binary, exported as the `revision` label of the build info series.
+    pub build_revision: String,
     /// Optional resolver for the development-only peer relay.
     pub forwarding: Option<Arc<dyn ForwardingResolver>>,
     /// Authenticates worker registrations and tunneled requests.
     pub authenticator: Arc<dyn WorkerAuthenticator>,
+    /// Startup readiness warmup configuration.
+    pub warmup: WarmupConfig,
+}
+
+/// Startup readiness warmup and stabilization configuration.
+#[derive(Clone, Debug)]
+pub struct WarmupConfig {
+    /// Maximum warmup duration. Zero disables warmup entirely.
+    pub warmup_duration: Duration,
+    /// How often the stabilization sampler polls the active backend count.
+    pub sample_interval: Duration,
+    /// Number of consecutive stable nonzero samples required to promote readiness.
+    pub stabilization_window: u32,
 }
 
 pub struct ReverseTunnelConfig {
@@ -240,6 +265,22 @@ impl StargateRuntime {
     }
 
     pub async fn start(self) -> Result<StargateHandle> {
+        ensure!(
+            self.config.routing_reservation_ttl_min <= self.config.routing_reservation_ttl_max,
+            "routing reservation TTL minimum must not exceed maximum"
+        );
+        if let Some(grpc_pylon_dial_addr) = self
+            .config
+            .grpc_pylon_dial_addr
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            ensure!(
+                parse_explicit_http_uri(grpc_pylon_dial_addr).is_ok(),
+                "Pylon gRPC dial address must be an explicit http:// or https:// URI"
+            );
+        }
         let grpc_listen_addr = self.listeners.grpc_addr();
         let model_discovery_listen_addr = self.listeners.model_discovery_addr();
         let http_listen_addr = self.listeners.http_addr();
@@ -253,6 +294,7 @@ impl StargateRuntime {
 
         let metrics = StargateMetrics::new_with_prefix(&self.config.metrics_prefix)
             .context("failed to create prometheus metrics registry")?;
+        metrics.set_build_info(&self.config.build_version, &self.config.build_revision);
         let metrics_listener = metrics_listener
             .map(|listener| into_tokio_tcp_listener(listener, "metrics"))
             .transpose()?;
@@ -267,7 +309,10 @@ impl StargateRuntime {
         )
         .context("failed to initialize quic proxy")?;
         let quic_proxy = Arc::new(quic_proxy);
-        let shared_state = Arc::new(StargateState::new_with_metrics(metrics.clone()));
+        let shared_state = Arc::new(
+            StargateState::new_with_metrics(metrics.clone())
+                .with_deregistered_model_grace(self.config.deregistered_model_grace),
+        );
 
         let lb_config = match &self.config.lb_config_path {
             Some(path) => {
@@ -330,14 +375,42 @@ impl StargateRuntime {
             authenticator: self.config.authenticator,
         });
 
+        let (readiness, ready_token) = if self.config.warmup.warmup_duration.is_zero() {
+            (ReadinessState::already_ready(), None)
+        } else {
+            let token = tokio_util::sync::CancellationToken::new();
+            (ReadinessState::warming_up(token.clone()), Some(token))
+        };
+
+        let dynamic_config = Arc::new(
+            crate::load_balancer::dynamic_config::DynamicConfigCache::new(
+                service.state(),
+                crate::load_balancer::dynamic_config::DYNAMIC_CONFIG_IDLE_EXPIRY,
+                crate::load_balancer::dynamic_config::DYNAMIC_CONFIG_MAX_ENTRIES,
+            ),
+        );
+        dynamic_config
+            .register_entry_gauge(&metrics)
+            .context("failed to register routing expression cache metrics")?;
+        tasks
+            .task_tracker()
+            .spawn(Arc::clone(&dynamic_config).run_maintenance(
+                crate::load_balancer::dynamic_config::DYNAMIC_CONFIG_MAINTENANCE_INTERVAL,
+                tasks.shutdown_signal(),
+            ));
+
         let proxy_router = make_router(ProxyAppState {
+            dynamic_config,
             state: service.state(),
             traffic: ProxyTrafficState {
                 shutdown: tasks.shutdown_signal(),
             },
+            readiness: readiness.clone(),
             quic_proxy,
             lb_router,
             metrics: metrics.clone(),
+            routing_reservation_ttl_min: self.config.routing_reservation_ttl_min,
+            routing_reservation_ttl_max: self.config.routing_reservation_ttl_max,
             retry: self.config.proxy_transport.retry.clone(),
             debug_config: DebugConfig {
                 stargate_id: self.config.stargate_id.clone(),
@@ -352,6 +425,16 @@ impl StargateRuntime {
                 direct_quic_connections: self.config.proxy_transport.quic.direct_quic_connections,
             },
         });
+
+        // Spawn the warmup stabilization sampler when a nonzero warmup window is configured.
+        if let Some(ready_token) = ready_token {
+            let warmup_state = shared_state.clone();
+            let warmup_config = self.config.warmup.clone();
+            let shutdown = tasks.shutdown_signal();
+            tasks.task_tracker().spawn(async move {
+                run_warmup_stabilization(warmup_state, warmup_config, ready_token, shutdown).await;
+            });
+        }
 
         if let Some(metrics_listener) = metrics_listener {
             let metrics_registry = metrics.registry();
@@ -371,6 +454,17 @@ impl StargateRuntime {
             metrics,
             state: shared_state,
         })
+    }
+}
+
+/// Warmup disabled by default; `warmup_duration` of zero means the replica is ready immediately.
+impl Default for WarmupConfig {
+    fn default() -> Self {
+        Self {
+            warmup_duration: Duration::ZERO,
+            sample_interval: Duration::from_secs(1),
+            stabilization_window: 5,
+        }
     }
 }
 
@@ -474,6 +568,65 @@ impl ReverseTunnelConfig {
     }
 }
 
+/// Runs the warmup stabilization sampler; cancels `ready_token` on stabilization or timeout.
+async fn run_warmup_stabilization(
+    state: Arc<StargateState>,
+    config: WarmupConfig,
+    ready_token: tokio_util::sync::CancellationToken,
+    shutdown: tokio_util::sync::CancellationToken,
+) {
+    let deadline = tokio::time::sleep(config.warmup_duration);
+    tokio::pin!(deadline);
+
+    let mut stable_count: u32 = 0;
+    let mut last_backend_count: Option<usize> = None;
+    let mut sample_interval = tokio::time::interval(config.sample_interval);
+    sample_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // Skip the first tick which fires immediately.
+    sample_interval.tick().await;
+
+    loop {
+        tokio::select! {
+            biased;
+            // Fixed-window upper bound: promote unconditionally when time runs out.
+            () = &mut deadline => {
+                tracing::info!(
+                    warmup_ms = config.warmup_duration.as_millis(),
+                    "readiness warmup window elapsed; promoting replica to ready"
+                );
+                ready_token.cancel();
+                return;
+            }
+            // Shutdown: cancel the token so the pod does not get stuck not-ready during teardown.
+            () = shutdown.cancelled() => {
+                ready_token.cancel();
+                return;
+            }
+            // Stabilization sample.
+            _ = sample_interval.tick() => {
+                let count = state.total_active_backend_count().await;
+                let stable = last_backend_count == Some(count) && count > 0;
+                if stable {
+                    stable_count = stable_count.saturating_add(1);
+                } else {
+                    stable_count = 0;
+                }
+                last_backend_count = Some(count);
+
+                if stable_count >= config.stabilization_window {
+                    tracing::info!(
+                        active_backends = count,
+                        stable_samples = stable_count,
+                        "backend count stabilized; promoting replica to ready before warmup window elapses"
+                    );
+                    ready_token.cancel();
+                    return;
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -500,6 +653,9 @@ mod tests {
                 crate::control_plane::DEFAULT_REGISTRATION_UPDATE_IDLE_TIMEOUT,
             registration_update_max_idle_timeout:
                 crate::control_plane::DEFAULT_REGISTRATION_UPDATE_MAX_IDLE_TIMEOUT,
+            routing_reservation_ttl_min: Duration::from_millis(1),
+            routing_reservation_ttl_max: Duration::from_millis(1000),
+            deregistered_model_grace: crate::routing_state::DEFAULT_DEREGISTERED_MODEL_GRACE,
             proxy_transport: ProxyTransportConfig {
                 quic: crate::tunnel::QuicTunnelConfig {
                     connect_timeout: Duration::from_secs(5),
@@ -510,14 +666,18 @@ mod tests {
                     tls_reload_interval: stargate_tls::DEFAULT_TLS_RELOAD_INTERVAL,
                     quic_insecure: true,
                     tunnel_protocol: Default::default(),
+                    reverse_tunnel_liveness: Default::default(),
                     direct_quic_connections: 1,
                 },
                 retry: Default::default(),
             },
             lb_config_path: None,
             metrics_prefix: crate::metrics::DEFAULT_PREFIX.to_string(),
+            build_version: "test".to_string(),
+            build_revision: String::new(),
             forwarding: None,
             authenticator: Arc::new(crate::auth::OpenAuthenticator),
+            warmup: WarmupConfig::default(),
         }
     }
 
@@ -671,6 +831,76 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn runtime_rejects_a_scheme_less_pylon_grpc_dial_override() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+
+        let active_calls = Arc::new(AtomicUsize::new(0));
+        let mut config = test_runtime_config("test-invalid-pylon-grpc-dial");
+        config.grpc_pylon_dial_addr = Some("stargate-router.example:443".to_string());
+        let listeners =
+            BoundStargateListeners::bind(&mut config).expect("test listeners should bind");
+        let runtime = StargateRuntime::new(
+            config,
+            Box::new(BlockingDiscovery {
+                active_calls,
+                self_info: StargateInfo::default(),
+            }),
+            listeners,
+            None,
+        );
+
+        let error = match runtime.start().await {
+            Ok(handle) => {
+                handle.begin_shutdown();
+                let _ = handle.wait_for_shutdown(Duration::from_secs(2)).await;
+                panic!("scheme-less Pylon gRPC dial override should fail startup")
+            }
+            Err(error) => error,
+        };
+        assert!(
+            error
+                .to_string()
+                .contains("Pylon gRPC dial address must be an explicit http:// or https:// URI"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn runtime_rejects_routing_reservation_ttl_minimum_above_maximum() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+
+        let mut config = test_runtime_config("test-invalid-reservation-ttl");
+        config.routing_reservation_ttl_min = Duration::from_millis(20);
+        config.routing_reservation_ttl_max = Duration::from_millis(10);
+        let listeners =
+            BoundStargateListeners::bind(&mut config).expect("test listeners should bind");
+        let runtime = StargateRuntime::new(
+            config,
+            Box::new(BlockingDiscovery {
+                active_calls: Arc::new(AtomicUsize::new(0)),
+                self_info: StargateInfo::default(),
+            }),
+            listeners,
+            None,
+        );
+
+        let error = match runtime.start().await {
+            Ok(handle) => {
+                handle.begin_shutdown();
+                let _ = handle.wait_for_shutdown(Duration::from_secs(2)).await;
+                panic!("reservation TTL minimum above maximum should fail startup")
+            }
+            Err(error) => error,
+        };
+        assert!(
+            error
+                .to_string()
+                .contains("routing reservation TTL minimum must not exceed maximum"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[tokio::test]
     async fn shutdown_cancels_in_flight_discovery_poll() {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
@@ -760,5 +990,63 @@ mod tests {
             );
             interval.tick().await;
         }
+    }
+
+    #[tokio::test]
+    async fn warmup_stabilization_promotes_after_fixed_window_with_no_backends() {
+        let state = Arc::new(StargateState::new());
+        let ready_token = tokio_util::sync::CancellationToken::new();
+        let shutdown = tokio_util::sync::CancellationToken::new();
+
+        let config = WarmupConfig {
+            warmup_duration: Duration::from_millis(50),
+            sample_interval: Duration::from_millis(10),
+            stabilization_window: 100, // very high: timeout fires first
+        };
+
+        assert!(
+            !ready_token.is_cancelled(),
+            "ready token should start uncancelled"
+        );
+
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            run_warmup_stabilization(state, config, ready_token.clone(), shutdown),
+        )
+        .await
+        .expect("warmup task should complete within timeout");
+
+        assert!(
+            ready_token.is_cancelled(),
+            "ready token should be cancelled after warmup window"
+        );
+    }
+
+    #[tokio::test]
+    async fn warmup_stabilization_cancels_ready_token_on_shutdown() {
+        let state = Arc::new(StargateState::new());
+        let ready_token = tokio_util::sync::CancellationToken::new();
+        let shutdown = tokio_util::sync::CancellationToken::new();
+
+        // Trigger shutdown immediately; ready_token must still be cancelled.
+        shutdown.cancel();
+
+        let config = WarmupConfig {
+            warmup_duration: Duration::from_secs(60), // long window: shutdown fires first
+            sample_interval: Duration::from_millis(10),
+            stabilization_window: 5,
+        };
+
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            run_warmup_stabilization(state, config, ready_token.clone(), shutdown),
+        )
+        .await
+        .expect("warmup task should complete on shutdown");
+
+        assert!(
+            ready_token.is_cancelled(),
+            "ready token should be cancelled when shutdown fires during warmup"
+        );
     }
 }

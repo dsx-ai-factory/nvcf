@@ -23,7 +23,7 @@ import (
 	"fmt"
 	"testing"
 
-	translatecommon "github.com/NVIDIA/nvcf/src/libraries/go/lib/pkg/icms-translate/translate/common"
+	translatecommon "github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/icms-translate/translate/common"
 	"github.com/prometheus/client_golang/prometheus"
 	promdto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/assert"
@@ -31,11 +31,11 @@ import (
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/internal/clustervalidator"
-	metricsgctypes "github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/internal/metrics/gctypes"
-	modelcachetypes "github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/internal/metrics/modelcachetypes"
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/internal/metrics/workloadtypes"
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/types"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/clustervalidator"
+	metricsgctypes "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/metrics/gctypes"
+	modelcachetypes "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/metrics/modelcachetypes"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/metrics/workloadtypes"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/types"
 )
 
 func TestMetricsLifecycle(t *testing.T) {
@@ -286,8 +286,54 @@ func TestMetricsNilSafety(t *testing.T) {
 		metrics.TrackK8sAPICall("pod", nil)
 	})
 
+	assert.NotPanics(t, func() {
+		metrics.RecordInstancePodRead(InstancePodReadSourceCache, nil)
+	})
+
 	// Note: We don't test with &Metrics{} (uninitialized fields) because that's a code bug.
 	// Metrics should always be created via NewDefaultMetrics which initializes all fields.
+}
+
+func TestRecordInstancePodRead(t *testing.T) {
+	reg := prometheus.NewRegistry()
+	metrics := NewDefaultMetrics("nca-123", "test-cluster", "test-group", "v1.0.0", WithRegisterer(reg))
+	t.Cleanup(metrics.Destroy)
+	value := func(source, result string) float64 {
+		var m promdto.Metric
+		require.NoError(t, metrics.InstancePodReadsTotal.WithLabelValues(metrics.WithDefaultLabelValues(source, result)...).Write(&m))
+		return m.GetCounter().GetValue()
+	}
+
+	metrics.RecordInstancePodRead(InstancePodReadSourceCache, nil)
+	metrics.RecordInstancePodRead(InstancePodReadSourceCache, nil)
+	metrics.RecordInstancePodRead(InstancePodReadSourceMiss, k8serrors.NewNotFound(schema.GroupResource{Resource: "pods"}, "p"))
+	metrics.RecordInstancePodRead(InstancePodReadSourceConfirm, errors.New("connection refused"))
+	metrics.RecordInstancePodRead(InstancePodReadSourceHeartbeat, nil)
+	metrics.RecordInstancePodRead(InstancePodReadSourceRefresh, nil)
+	metrics.RecordInstancePodRead(InstancePodReadSourcePurge, k8serrors.NewNotFound(schema.GroupResource{Resource: "pods"}, "p"))
+	metrics.RecordInstancePodRead("unknown", nil)
+
+	assert.Equal(t, float64(2), value(InstancePodReadSourceCache, InstancePodReadResultFound))
+	assert.Equal(t, float64(1), value(InstancePodReadSourceMiss, InstancePodReadResultNotFound))
+	assert.Equal(t, float64(1), value(InstancePodReadSourceConfirm, InstancePodReadResultError))
+	assert.Equal(t, float64(1), value(InstancePodReadSourceHeartbeat, InstancePodReadResultFound))
+	assert.Equal(t, float64(1), value(InstancePodReadSourceRefresh, InstancePodReadResultFound))
+	assert.Equal(t, float64(1), value(InstancePodReadSourcePurge, InstancePodReadResultNotFound))
+	assert.Equal(t, float64(0), value(InstancePodReadSourceMiss, InstancePodReadResultFound))
+
+	families, err := reg.Gather()
+	require.NoError(t, err)
+	for _, mf := range families {
+		if *mf.Name == InstancePodReadsTotalMetricName {
+			assert.Len(t, mf.Metric, len(AllInstancePodReadSources)*len(AllInstancePodReadResults),
+				"an unknown source must not add a series")
+		}
+	}
+
+	// The status loop records a read per Pod instance per pass.
+	assert.Zero(t, testing.AllocsPerRun(100, func() {
+		metrics.RecordInstancePodRead(InstancePodReadSourceCache, nil)
+	}))
 }
 
 // TestK8sAPIMetricsResourceTypes tests all the different resource types we've instrumented
@@ -1211,6 +1257,62 @@ func TestMaintenanceModeStateMetric(t *testing.T) {
 	})
 }
 
+// TestBYOOPlatformMetricsFederationStateMetric tests the federation check
+// gauge: every state series exists from startup, starting at not_checked, and
+// exactly one state is 1 (one-hot encoding).
+func TestBYOOPlatformMetricsFederationStateMetric(t *testing.T) {
+	reg := prometheus.NewRegistry()
+	ctx := WithDefaultMetrics(context.Background(), "nca-123", "test-cluster", "test-group", "v1.0.0",
+		WithRegisterer(reg))
+	metrics := FromContext(ctx)
+	t.Cleanup(func() { metrics.Destroy() })
+	require.NotNil(t, metrics)
+
+	stateValues := func() map[string]float64 {
+		metricFamilies, err := reg.Gather()
+		require.NoError(t, err)
+		out := map[string]float64{}
+		for _, mf := range metricFamilies {
+			if *mf.Name != BYOOPlatformMetricsFederationStateMetricName {
+				continue
+			}
+			for _, metric := range mf.Metric {
+				for _, lp := range metric.Label {
+					if *lp.Name == BYOOPlatformMetricsFederationStateLabel {
+						out[*lp.Value] = *metric.Gauge.Value
+					}
+				}
+			}
+		}
+		return out
+	}
+
+	assert.Equal(t, map[string]float64{
+		string(BYOOPlatformMetricsFederationNotChecked):  1,
+		string(BYOOPlatformMetricsFederationReachable):   0,
+		string(BYOOPlatformMetricsFederationUnreachable): 0,
+	}, stateValues(), "every state series should exist on the first scrape, starting at not_checked")
+
+	metrics.SetBYOOPlatformMetricsFederationState(BYOOPlatformMetricsFederationUnreachable)
+	assert.Equal(t, map[string]float64{
+		string(BYOOPlatformMetricsFederationNotChecked):  0,
+		string(BYOOPlatformMetricsFederationReachable):   0,
+		string(BYOOPlatformMetricsFederationUnreachable): 1,
+	}, stateValues())
+
+	metrics.SetBYOOPlatformMetricsFederationState(BYOOPlatformMetricsFederationReachable)
+	assert.Equal(t, map[string]float64{
+		string(BYOOPlatformMetricsFederationNotChecked):  0,
+		string(BYOOPlatformMetricsFederationReachable):   1,
+		string(BYOOPlatformMetricsFederationUnreachable): 0,
+	}, stateValues())
+
+	var nilMetrics *Metrics
+	assert.NotPanics(t, func() {
+		nilMetrics.SetBYOOPlatformMetricsFederationState(BYOOPlatformMetricsFederationReachable)
+	})
+}
+
 // TestMaintenanceModeStateMetricNilSafety tests nil-safety.
 func TestMaintenanceModeStateMetricNilSafety(t *testing.T) {
 	var metrics *Metrics
@@ -1808,6 +1910,35 @@ func TestMetricsInitializedToZero(t *testing.T) {
 				}
 				assert.True(t, found, "SchedulerWorkloadCount should be initialized for scheduler=%s, workload_kind=%s", scheduler, wk)
 				assert.Equal(t, float64(0), value, "SchedulerWorkloadCount should be zero for scheduler=%s, workload_kind=%s", scheduler, wk)
+			}
+		}
+	})
+
+	t.Run("InstancePodReadsTotal initialized to zero", func(t *testing.T) {
+		values := map[[2]string]float64{}
+		for _, mf := range metricFamilies {
+			if *mf.Name != InstancePodReadsTotalMetricName {
+				continue
+			}
+			for _, metric := range mf.Metric {
+				var key [2]string
+				for _, label := range metric.Label {
+					switch *label.Name {
+					case InstancePodReadSourceLabel:
+						key[0] = *label.Value
+					case InstancePodReadResultLabel:
+						key[1] = *label.Value
+					}
+				}
+				values[key] = *metric.Counter.Value
+			}
+		}
+		assert.Len(t, values, len(AllInstancePodReadSources)*len(AllInstancePodReadResults))
+		for _, source := range AllInstancePodReadSources {
+			for _, result := range AllInstancePodReadResults {
+				value, found := values[[2]string{source, result}]
+				assert.True(t, found, "InstancePodReadsTotal should be initialized for source=%s, result=%s", source, result)
+				assert.Equal(t, float64(0), value, "InstancePodReadsTotal should be zero for source=%s, result=%s", source, result)
 			}
 		}
 	})
@@ -2433,7 +2564,8 @@ func hasLabel(m *promdto.Metric, key string) bool {
 // per-run series churn.
 func TestClusterValidatorMetrics_BaselineThenUpdateInPlace(t *testing.T) {
 	reg := prometheus.NewRegistry()
-	ctx := WithDefaultMetrics(context.Background(), "nca-1", "c1", "g1", "v1", WithRegisterer(reg))
+	ctx := WithDefaultMetrics(context.Background(), "nca-1", "c1", "g1", "v1", WithRegisterer(reg),
+		WithClusterValidatorEnabled(true))
 	m := FromContext(ctx)
 	require.NotNil(t, m)
 	t.Cleanup(func() { m.Destroy() })
@@ -2469,6 +2601,29 @@ func TestClusterValidatorMetrics_BaselineThenUpdateInPlace(t *testing.T) {
 	assert.Equal(t, float64(1781175999), lrt[0].GetGauge().GetValue())
 }
 
+// Where the validator does not run, no baseline is published: last_run at 0
+// would read as a validator that never ran, and a "never ran" alert would
+// fire forever. A summary still publishes the series, enabled or not.
+func TestClusterValidatorMetrics_NoBaselineUnlessEnabled(t *testing.T) {
+	reg := prometheus.NewRegistry()
+	ctx := WithDefaultMetrics(context.Background(), "nca-1", "c1", "g1", "v1", WithRegisterer(reg))
+	m := FromContext(ctx)
+	require.NotNil(t, m)
+	t.Cleanup(func() { m.Destroy() })
+
+	for _, name := range []string{ClusterValidatorReadyMetricName, ClusterValidatorLastRunTimestampMetricName,
+		ClusterValidatorCheckStatusMetricName} {
+		assert.Empty(t, gatherClusterValidatorSeries(t, reg, name), name)
+	}
+
+	m.SetClusterValidatorSummary(&ClusterValidatorSummary{
+		RanAtUnixSec: 1781175999, VerdictReady: true, Checks: map[string]bool{"control_plane": true},
+	})
+	lrt := gatherClusterValidatorSeries(t, reg, ClusterValidatorLastRunTimestampMetricName)
+	require.Len(t, lrt, 1)
+	assert.Equal(t, float64(1781175999), lrt[0].GetGauge().GetValue())
+}
+
 // TestClusterValidatorMetrics_RunUpdatesInPlaceAndPrunes confirms a new run
 // overwrites the fixed gauges in place (no accumulation) and prunes
 // config-driven series the new run no longer reports.
@@ -2499,31 +2654,74 @@ func TestClusterValidatorMetrics_RunUpdatesInPlaceAndPrunes(t *testing.T) {
 		"an endpoint removed from config must be pruned")
 }
 
-// TestClusterValidatorMetrics_ResetRestoresBaseline confirms the explicit
-// reset returns the gauges to the init-to-zero baseline.
-func TestClusterValidatorMetrics_ResetRestoresBaseline(t *testing.T) {
+// A reset always drops every series the last summary published, and restores
+// the init-to-zero baseline only where the validator is enabled. Elsewhere a
+// baseline last_run of 0 would fire the "never ran" alert forever.
+func TestClusterValidatorMetrics_Reset(t *testing.T) {
+	for _, enabled := range []bool{true, false} {
+		t.Run(fmt.Sprintf("enabled=%t", enabled), func(t *testing.T) {
+			reg := prometheus.NewRegistry()
+			ctx := WithDefaultMetrics(context.Background(), "nca-1", "c1", "g1", "v1", WithRegisterer(reg),
+				WithClusterValidatorEnabled(enabled))
+			m := FromContext(ctx)
+			require.NotNil(t, m)
+			t.Cleanup(func() { m.Destroy() })
+
+			m.SetClusterValidatorSummary(&ClusterValidatorSummary{
+				RanAtUnixSec: 1, VerdictReady: true,
+				Checks:    map[string]bool{"control_plane": true},
+				Endpoints: map[string]ClusterValidatorEndpoint{"NGC API": {Reachable: true, Critical: true}},
+			})
+			m.ResetClusterValidatorMetrics()
+
+			assert.Empty(t, gatherClusterValidatorSeries(t, reg, ClusterValidatorEndpointReachableMetricName))
+			ready := gatherClusterValidatorSeries(t, reg, ClusterValidatorReadyMetricName)
+			lastRun := gatherClusterValidatorSeries(t, reg, ClusterValidatorLastRunTimestampMetricName)
+			checks := gatherClusterValidatorSeries(t, reg, ClusterValidatorCheckStatusMetricName)
+			if !enabled {
+				assert.Empty(t, ready)
+				assert.Empty(t, lastRun)
+				assert.Empty(t, checks)
+				return
+			}
+			require.Len(t, ready, 1, "reset must restore a single baseline series")
+			assert.Equal(t, 0.0, ready[0].GetGauge().GetValue())
+			require.Len(t, lastRun, 1)
+			assert.Equal(t, 0.0, lastRun[0].GetGauge().GetValue())
+			assert.Len(t, checks, len(clusterValidatorCheckKeys()))
+			for _, c := range checks {
+				assert.Equal(t, 0.0, c.GetGauge().GetValue())
+			}
+		})
+	}
+}
+
+// Without the validator a reset leaves nothing behind, so a second reset is a
+// no-op and a later summary publishes only its own checks.
+func TestClusterValidatorMetrics_SummaryAfterResetWithoutBaseline(t *testing.T) {
 	reg := prometheus.NewRegistry()
 	ctx := WithDefaultMetrics(context.Background(), "nca-1", "c1", "g1", "v1", WithRegisterer(reg))
 	m := FromContext(ctx)
 	require.NotNil(t, m)
 	t.Cleanup(func() { m.Destroy() })
 
-	m.SetClusterValidatorSummary(&ClusterValidatorSummary{
-		RanAtUnixSec: 1, VerdictReady: true,
-		Checks: map[string]bool{"control_plane": true},
-	})
 	m.ResetClusterValidatorMetrics()
+	m.ResetClusterValidatorMetrics()
+	assert.Empty(t, gatherClusterValidatorSeries(t, reg, ClusterValidatorReadyMetricName))
 
-	ready := gatherClusterValidatorSeries(t, reg, ClusterValidatorReadyMetricName)
-	require.Len(t, ready, 1, "reset must restore a single baseline series")
-	assert.Equal(t, 0.0, ready[0].GetGauge().GetValue())
+	m.SetClusterValidatorSummary(&ClusterValidatorSummary{
+		RanAtUnixSec: 2, VerdictReady: true, Checks: map[string]bool{"control_plane": true},
+	})
+	checks := gatherClusterValidatorSeries(t, reg, ClusterValidatorCheckStatusMetricName)
+	require.Len(t, checks, 1)
+	assert.Equal(t, 1.0, checks[0].GetGauge().GetValue())
 }
 
 // TestClusterValidatorCheckKeysSync guards the two hand-maintained check-key
 // lists against drift: the init-to-zero baseline in metrics
 // (clusterValidatorCheckKeys) must expose exactly the same checks the validator
 // emits (clustervalidator.AllCheckKeys). If they diverge, the baseline would
-// initialize a different set than real runs produce — a silent metric gap.
+// initialize a different set than real runs produce, a silent metric gap.
 func TestClusterValidatorCheckKeysSync(t *testing.T) {
 	assert.ElementsMatch(t, clustervalidator.AllCheckKeys, clusterValidatorCheckKeys(),
 		"clusterValidatorCheckKeys() must match clustervalidator.AllCheckKeys; "+

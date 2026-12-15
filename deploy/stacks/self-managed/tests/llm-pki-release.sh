@@ -29,10 +29,44 @@ render_debug() {
     --state-values-set addons.llm.enabled=true \
     --state-values-set addons.llm.pki.enabled=true \
     --state-values-set-string addons.llm.pki.allowedDomains=cluster.local \
-    --state-values-set-string addons.llm.pki.image.tag=test \
     --state-values-set-string 'addons.llm.pki.dnsNames[0]=llm-request-router.nvcf.svc.cluster.local' \
     list --skip-charts --output json 2>&1
 }
+
+# The openbao-server migration is the only writer of the service PKI role in a
+# stack install. The router chart's hook runs the same addon from its own
+# values, so the stack must keep it off.
+render_router_values() {
+  HELMFILE_ENV=base HELMFILE_CACHE_HOME="$work_dir/helmfile-cache" helmfile \
+    --file "$stack_dir/helmfile.d" \
+    --environment default \
+    --output-file-template "$work_dir/{{ .Release.Name }}.yaml" \
+    --state-values-set ingress.gatewayApi.controllerNamespace=envoy-gateway-system \
+    --state-values-set ingress.gatewayApi.gateways.shared.name=shared-gw \
+    --state-values-set ingress.gatewayApi.gateways.shared.namespace=envoy-gateway-system \
+    --state-values-set ingress.gatewayApi.gateways.grpc.name=grpc-gw \
+    --state-values-set ingress.gatewayApi.gateways.grpc.namespace=envoy-gateway-system \
+    --state-values-set addons.llm.enabled=true \
+    --state-values-set addons.llm.pki.enabled=true \
+    --state-values-set-string addons.llm.pki.allowedDomains=cluster.local \
+    --state-values-set-string 'addons.llm.pki.dnsNames[0]=llm-request-router.nvcf.svc.cluster.local' \
+    --state-values-set-string 'addons.llm.pki.dnsNames[1]=*.llm-request-router-headless.nvcf.svc.cluster.local' \
+    write-values --selector name=llm-request-router 2>&1
+}
+
+if ! render_router_values >"$work_dir/router-values.log"; then
+  cat "$work_dir/router-values.log" >&2
+  fail "managed LLM PKI must render"
+fi
+values_file="$work_dir/llm-request-router.yaml"
+test "$(yq -r '.llmRequestRouter.pki.enabled' "$values_file")" = "false" ||
+  fail "the stack must disable the llm-request-router PKI hook"
+helm template llm-request-router "$stack_dir/../../helm/llm-request-router/llm-request-router" \
+  --namespace nvcf \
+  --values "$values_file" \
+  >"$work_dir/router-manifests.yaml"
+test -z "$(yq ea -r 'select(.kind == "Job" and .metadata.name == "addons-llm-migrations") | .metadata.name' "$work_dir/router-manifests.yaml")" ||
+  fail "the stack rendered the llm-request-router PKI hook"
 
 # The rendered state is the only place that carries both the release
 # declarations and their needs edges. `list` reports enablement but drops

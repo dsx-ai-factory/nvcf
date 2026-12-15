@@ -3,9 +3,10 @@ load("@rules_go//go:def.bzl", "go_library")
 go_library(
     name = "internal",
     srcs = [
+        "gen.go",
         "reuse_slice.go",
     ],
-    importmap = "github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/vendor/go.opentelemetry.io/otel/sdk/metric/internal",
+    importmap = "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/vendor/go.opentelemetry.io/otel/sdk/metric/internal",
     importpath = "go.opentelemetry.io/otel/sdk/metric/internal",
     visibility = ["//visibility:public"],
 )

@@ -13,6 +13,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::num::NonZeroU64;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use indexmap::IndexMap;
@@ -50,6 +53,8 @@ pub struct StatsCollectorConfig {
     pub engine_stats_request_ttl: Duration,
     pub engine_stats_model_ttl: Duration,
     pub engine_stats_sweep_interval: Duration,
+    /// Per-model concurrency used when the engine has not reported a limit.
+    pub fallback_max_engine_concurrency: Option<NonZeroU64>,
     pub openai_fallback_stats_enabled: bool,
 }
 
@@ -67,6 +72,7 @@ impl Default for StatsCollectorConfig {
             engine_stats_request_ttl: DEFAULT_ENGINE_STATS_REQUEST_TTL,
             engine_stats_model_ttl: DEFAULT_ENGINE_STATS_MODEL_TTL,
             engine_stats_sweep_interval: DEFAULT_ENGINE_STATS_SWEEP_INTERVAL,
+            fallback_max_engine_concurrency: None,
             openai_fallback_stats_enabled: true,
         }
     }
@@ -84,11 +90,35 @@ pub fn stats_aggregator_update_channel(
 #[derive(Clone)]
 pub(crate) struct StatsCollectorControl {
     tx: flume::Sender<StatsCollectorCommand>,
+    /// Cancelled when the collector task ends, however it ends.
+    exited: CancellationToken,
+    shutdown_started: CancellationToken,
+    ended_by_shutdown: Arc<AtomicBool>,
 }
 
 pub struct StatsCollectorHandle {
     task: OwnedTask,
     control: StatsCollectorControl,
+    /// Keeps the engine stats stream from mistaking a collector exit for its own.
+    _stats_updates: Option<flume::Receiver<StatsAggregatorUpdate>>,
+}
+
+struct StatsCollectorExitGuard {
+    exited: CancellationToken,
+    shutdown_started: CancellationToken,
+    ended_by_shutdown: Arc<AtomicBool>,
+    /// Set only when the collector returns from its stop path. A panic, an
+    /// abort or a closed input leaves it false.
+    stopped: bool,
+}
+
+impl Drop for StatsCollectorExitGuard {
+    fn drop(&mut self) {
+        let ended_by_shutdown = self.shutdown_started.is_cancelled() && self.stopped;
+        self.ended_by_shutdown
+            .store(ended_by_shutdown, Ordering::Release);
+        self.exited.cancel();
+    }
 }
 
 impl StatsCollectorHandle {
@@ -101,16 +131,43 @@ impl StatsCollectorHandle {
     }
 
     pub async fn shutdown(self) {
+        self.control.shutdown_started.cancel();
         self.task
             .shutdown(stargate_runtime::TASK_SHUTDOWN_TIMEOUT)
             .await;
     }
+
+    /// Stops the collector and reports an abnormal exit without resuming a panic.
+    pub async fn shutdown_reporting_panic(self) -> anyhow::Result<()> {
+        let control = self.control.clone();
+        let shutdown =
+            futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(self.shutdown())).await;
+        match shutdown {
+            Err(panic) => Err(match panic_message(&*panic) {
+                Some(message) => {
+                    anyhow::anyhow!(
+                        "stats collector failed: task panicked with message {message:?}"
+                    )
+                }
+                None => anyhow::anyhow!("stats collector failed: task panicked"),
+            }),
+            Ok(()) if control.ended_by_shutdown().await => Ok(()),
+            Ok(()) => Err(anyhow::anyhow!("stats collector exited unexpectedly")),
+        }
+    }
+}
+
+fn panic_message(payload: &(dyn std::any::Any + Send)) -> Option<&str> {
+    payload
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| payload.downcast_ref::<&'static str>().copied())
 }
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum ModelStatsInitialization {
     Empty,
-    ConfiguredInputTps { input_tps: f64, pin: bool },
+    ConfiguredInputTps { input_tps: f64 },
 }
 
 enum StatsCollectorCommand {
@@ -140,13 +197,15 @@ impl StatsCollectorControl {
         initialization: ModelStatsInitialization,
     ) -> Result<bool, StatsCollectorStopped> {
         let (reply, acknowledged) = oneshot::channel();
-        self.send(StatsCollectorCommand::Begin {
-            generation,
-            initialization,
-            reply,
-        })
-        .await?;
-        acknowledged.await.map_err(|_| StatsCollectorStopped)
+        self.request(
+            StatsCollectorCommand::Begin {
+                generation,
+                initialization,
+                reply,
+            },
+            acknowledged,
+        )
+        .await
     }
 
     /// Flushes queued observation and engine-stats events into the aggregator,
@@ -157,12 +216,14 @@ impl StatsCollectorControl {
         generation: &ModelGeneration,
     ) -> Result<Option<CurrentModelStats>, StatsCollectorStopped> {
         let (reply, acknowledged) = oneshot::channel();
-        self.send(StatsCollectorCommand::Snapshot {
-            generation: generation.clone(),
-            reply,
-        })
-        .await?;
-        acknowledged.await.map_err(|_| StatsCollectorStopped)
+        self.request(
+            StatsCollectorCommand::Snapshot {
+                generation: generation.clone(),
+                reply,
+            },
+            acknowledged,
+        )
+        .await
     }
 
     pub(crate) async fn retire_generation(
@@ -170,19 +231,49 @@ impl StatsCollectorControl {
         generation: &ModelGeneration,
     ) -> Result<bool, StatsCollectorStopped> {
         let (reply, acknowledged) = oneshot::channel();
-        self.send(StatsCollectorCommand::Retire {
-            generation: generation.clone(),
-            reply,
-        })
-        .await?;
-        acknowledged.await.map_err(|_| StatsCollectorStopped)
+        self.request(
+            StatsCollectorCommand::Retire {
+                generation: generation.clone(),
+                reply,
+            },
+            acknowledged,
+        )
+        .await
     }
 
-    async fn send(&self, command: StatsCollectorCommand) -> Result<(), StatsCollectorStopped> {
-        self.tx
-            .send_async(command)
-            .await
-            .map_err(|_| StatsCollectorStopped)
+    /// Sends `command` and waits for its reply, or until the collector exits.
+    /// The collector checks its stop before its queue, so it can exit with a
+    /// command unread. The channel keeps that command, and with it the reply
+    /// sender, while any sender lives, so the reply alone could wait forever.
+    async fn request<T>(
+        &self,
+        command: StatsCollectorCommand,
+        mut acknowledged: oneshot::Receiver<T>,
+    ) -> Result<T, StatsCollectorStopped> {
+        let exchange = async {
+            self.tx
+                .send_async(command)
+                .await
+                .map_err(|_| StatsCollectorStopped)?;
+            (&mut acknowledged).await.map_err(|_| StatsCollectorStopped)
+        };
+        // A reply sent before the collector exited wins over the exit.
+        // `biased` polls the exchange first, but the collector can reply and
+        // exit between the polls of the two branches, so the exit branch
+        // still returns a reply that is already there.
+        tokio::select! {
+            biased;
+            result = exchange => result,
+            () = self.exited.cancelled() => {
+                acknowledged.try_recv().map_err(|_| StatsCollectorStopped)
+            }
+        }
+    }
+
+    /// Waits for the exit record because reply senders can drop before it is written.
+    pub(crate) async fn ended_by_shutdown(&self) -> bool {
+        self.exited.cancelled().await;
+        self.ended_by_shutdown.load(Ordering::Acquire)
     }
 }
 
@@ -195,8 +286,16 @@ pub enum StatsUpdateSource {
 #[derive(Debug, Clone)]
 pub enum StatsAggregatorUpdate {
     RequestCounters(RequestCounterUpdate),
+    EngineConcurrency(EngineConcurrencyUpdate),
     FinalizeRequest(FinalizeRequestUpdate),
     EnableOpenAiFallback,
+}
+
+#[derive(Debug, Clone)]
+pub struct EngineConcurrencyUpdate {
+    pub(crate) model_id: String,
+    pub(crate) generation: Option<ModelGeneration>,
+    pub(crate) max_engine_concurrency: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -287,8 +386,19 @@ pub fn start_stats_collector_with_engine_stats(
             .expect("distinct runtime models should initialize once");
     }
     let (control_tx, control_rx) = flume::bounded(aggregator.config.observation_channel_capacity);
+    let exited = CancellationToken::new();
+    let shutdown_started = CancellationToken::new();
+    let ended_by_shutdown = Arc::new(AtomicBool::new(false));
+    let exit_guard = StatsCollectorExitGuard {
+        exited: exited.clone(),
+        shutdown_started: shutdown_started.clone(),
+        ended_by_shutdown: ended_by_shutdown.clone(),
+        stopped: false,
+    };
+    let stats_updates = stats_update_rx.clone();
     let task = OwnedTask::spawn("stats collector", move |stop| async move {
-        run_stats_collector(
+        let mut exit_guard = exit_guard;
+        let exit = run_stats_collector(
             aggregator,
             observation_rx,
             stats_update_rx,
@@ -296,10 +406,17 @@ pub fn start_stats_collector_with_engine_stats(
             stop,
         )
         .await;
+        exit_guard.stopped = exit == StatsCollectorExit::Stopped;
     });
     StatsCollectorHandle {
         task,
-        control: StatsCollectorControl { tx: control_tx },
+        control: StatsCollectorControl {
+            tx: control_tx,
+            exited,
+            shutdown_started,
+            ended_by_shutdown,
+        },
+        _stats_updates: stats_updates,
     }
 }
 
@@ -320,16 +437,22 @@ fn publish_model_stats_updates(
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum StatsCollectorExit {
+    Stopped,
+    InputClosed,
+}
+
 async fn run_stats_collector(
     mut aggregator: StatsAggregator,
     observation_rx: flume::Receiver<RequestObservationEvent>,
     mut stats_update_rx: Option<flume::Receiver<StatsAggregatorUpdate>>,
     control_rx: flume::Receiver<StatsCollectorCommand>,
     stop: CancellationToken,
-) {
+) -> StatsCollectorExit {
     let config = aggregator.config.clone();
     let runtime_state = aggregator.runtime_state.clone();
-    let http_client = reqwest::Client::new();
+    let http_client = crate::upstream_url::upstream_http_client();
     let mut kv_cache_poll = tokio::time::interval(config.kv_cache_poll_interval);
     kv_cache_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut engine_stats_sweep = tokio::time::interval(config.engine_stats_sweep_interval);
@@ -340,10 +463,10 @@ async fn run_stats_collector(
     'collector: loop {
         tokio::select! {
             biased;
-            _ = stop.cancelled() => break 'collector,
+            _ = stop.cancelled() => break 'collector StatsCollectorExit::Stopped,
             command = control_rx.recv_async() => {
                 let Ok(command) = command else {
-                    break 'collector;
+                    break 'collector StatsCollectorExit::InputClosed;
                 };
                 if matches!(command, StatsCollectorCommand::Snapshot { .. }) {
                     if let Some(rx) = &stats_update_rx {
@@ -366,7 +489,7 @@ async fn run_stats_collector(
             }
             event = observation_rx.recv_async() => {
                 let Ok(event) = event else {
-                    break 'collector;
+                    break 'collector StatsCollectorExit::InputClosed;
                 };
                 publish_observation_event(&mut aggregator, &runtime_state, event);
             }
@@ -423,7 +546,7 @@ async fn run_stats_collector(
                     .run_until_cancelled(poll_kv_cache_stats(&config, &http_client))
                     .await
                 else {
-                    break 'collector;
+                    break 'collector StatsCollectorExit::Stopped;
                 };
                 let Some(kv_cache) = kv_cache else {
                     continue;
@@ -564,10 +687,10 @@ fn retain_latest_model_updates(
 mod tests {
     use std::collections::HashMap;
     use std::sync::Arc;
+    use std::task::{Context, Poll, Wake, Waker};
 
     use super::super::aggregator::{KvCacheStatsSnapshot, StatsAggregator};
     use super::super::metrics::PylonMetrics;
-    use super::super::projection::fallback_update_from_observation;
     use super::*;
     use crate::RequestObservation;
     use crate::generated_request_id::{GeneratedRequestKind, next_generated_request_id};
@@ -577,6 +700,14 @@ mod tests {
     use tokio::net::TcpListener;
 
     const MODEL_STATS_TEST_TIMEOUT: Duration = milliseconds(500);
+
+    #[test]
+    fn default_observation_channel_capacity_remains_bounded() {
+        assert_eq!(
+            StatsCollectorConfig::default().observation_channel_capacity,
+            1024
+        );
+    }
 
     struct RunningCollector {
         runtime_state: PylonRuntimeState,
@@ -637,7 +768,7 @@ mod tests {
             }
         }
 
-        async fn begin_configured_model(&self, model_id: &str, input_tps: f64, pin: bool) {
+        async fn begin_configured_model(&self, model_id: &str, input_tps: f64) {
             let generation = ModelGeneration::new(model_id, 0);
             assert!(self.runtime_state.begin_generation(generation.clone()));
             assert!(
@@ -645,7 +776,7 @@ mod tests {
                     .control()
                     .begin_generation(
                         generation,
-                        ModelStatsInitialization::ConfiguredInputTps { input_tps, pin }
+                        ModelStatsInitialization::ConfiguredInputTps { input_tps }
                     )
                     .await
                     .expect("collector should acknowledge configured generation")
@@ -691,7 +822,7 @@ mod tests {
             context: &str,
             predicate: impl Fn(&CurrentModelStats) -> bool,
         ) -> CurrentModelStats {
-            self.runtime_state.observe_request(observation);
+            observe_request_with_test_metadata(&self.runtime_state, observation);
             self.wait_for_stats(context, predicate).await
         }
         async fn seed_stream_output(&self, request_id: &str) {
@@ -735,6 +866,115 @@ mod tests {
         let event = aggregator
             .runtime_state
             .transition_request_observation(observation.clone());
+        let event = event_with_test_metadata(event);
+        aggregator.apply_fallback_observation(&event)
+    }
+
+    fn event_with_test_metadata(mut event: RequestObservationEvent) -> RequestObservationEvent {
+        if matches!(
+            event.observation.endpoint,
+            RequestObservationEndpoint::ChatCompletions | RequestObservationEndpoint::Responses
+        ) && let Some(duration) = event.observation.time_to_first_output
+        {
+            let submitted_at = std::time::Instant::now();
+            event.input_interval = Some(crate::runtime_state::RequestInputInterval {
+                submitted_at,
+                first_generated_output_at: submitted_at + duration,
+            });
+            event.output_calibration.raw_output_units = if event.observation.output_tokens_explicit
+            {
+                0
+            } else {
+                event.observation.output_tokens
+            };
+        }
+        event
+    }
+
+    fn observe_request_with_test_metadata(
+        runtime_state: &PylonRuntimeState,
+        observation: RequestObservation,
+    ) {
+        let generation = runtime_state.current_generation(&observation.model_id);
+        let input_interval = observation.time_to_first_output.map(|duration| {
+            let submitted_at = std::time::Instant::now();
+            crate::runtime_state::RequestInputInterval {
+                submitted_at,
+                first_generated_output_at: submitted_at + duration,
+            }
+        });
+        let output_calibration = crate::runtime_state::OutputCalibrationFacts {
+            raw_output_units: if observation.output_tokens_explicit {
+                0
+            } else {
+                observation.output_tokens
+            },
+            ..crate::runtime_state::OutputCalibrationFacts::default()
+        };
+        let request_input_tokens = observation.input_tokens;
+        runtime_state.observe_request_for_generation(
+            crate::runtime_state::RequestObservationEvent {
+                observation,
+                generation,
+                changed_generations: Vec::new(),
+                input_interval,
+                input_tokens_explicit: false,
+                cached_input_tokens: None,
+                input_usage_expected: false,
+                output_calibration,
+                upstream_duration: None,
+            },
+            request_input_tokens,
+        );
+    }
+
+    fn apply_fallback_observation_with_input_processing_duration(
+        aggregator: &mut StatsAggregator,
+        observation: &RequestObservation,
+        duration: Duration,
+    ) -> Vec<super::super::aggregator::ModelStatsUpdate> {
+        let submitted_at = std::time::Instant::now();
+        apply_fallback_observation_with_interval(
+            aggregator,
+            observation,
+            crate::runtime_state::RequestInputInterval {
+                submitted_at,
+                first_generated_output_at: submitted_at + duration,
+            },
+            false,
+        )
+    }
+
+    fn apply_fallback_observation_with_interval(
+        aggregator: &mut StatsAggregator,
+        observation: &RequestObservation,
+        input_interval: crate::runtime_state::RequestInputInterval,
+        input_tokens_explicit: bool,
+    ) -> Vec<super::super::aggregator::ModelStatsUpdate> {
+        let mut event = aggregator
+            .runtime_state
+            .transition_request_observation(observation.clone());
+        event.input_interval = Some(input_interval);
+        event.input_tokens_explicit = input_tokens_explicit;
+        event.output_calibration.raw_output_units = if observation.output_tokens_explicit {
+            0
+        } else {
+            observation.output_tokens
+        };
+        aggregator.apply_fallback_observation(&event)
+    }
+
+    fn apply_fallback_observation_with_output_facts(
+        aggregator: &mut StatsAggregator,
+        observation: &RequestObservation,
+        input_interval: crate::runtime_state::RequestInputInterval,
+        output_calibration: crate::runtime_state::OutputCalibrationFacts,
+    ) -> Vec<super::super::aggregator::ModelStatsUpdate> {
+        let mut event = aggregator
+            .runtime_state
+            .transition_request_observation(observation.clone());
+        event.input_interval = Some(input_interval);
+        event.output_calibration = output_calibration;
         aggregator.apply_fallback_observation(&event)
     }
 
@@ -745,6 +985,7 @@ mod tests {
         let event = aggregator
             .runtime_state
             .transition_request_observation(observation.clone());
+        let event = event_with_test_metadata(event);
         aggregator.apply_stream_observation(&event)
     }
 
@@ -1021,6 +1262,18 @@ mod tests {
         test_aggregator_with_initialization(config, ModelStatsInitialization::Empty)
     }
 
+    fn test_aggregator_with_output_token_calibration(
+        config: StatsCollectorConfig,
+    ) -> TestAggregator {
+        let mut aggregator = test_aggregator(config);
+        aggregator.inner.runtime_state = aggregator
+            .inner
+            .runtime_state
+            .clone()
+            .with_single_pylon_output_token_calibration();
+        aggregator
+    }
+
     fn kv_cache_stats(model: &str) -> KvCacheStatsSnapshot {
         KvCacheStatsSnapshot {
             model: model.to_string(),
@@ -1038,6 +1291,78 @@ mod tests {
             .find(|(generation, _)| generation.model_id() == "model-a")
             .expect("model-a stats should publish")
             .1
+    }
+
+    #[test]
+    fn engine_concurrency_is_published_cleared_and_scoped_to_its_generation() {
+        for fallback in [None, NonZeroU64::new(3)] {
+            let mut aggregator = test_aggregator(StatsCollectorConfig {
+                fallback_max_engine_concurrency: fallback,
+                ..Default::default()
+            });
+            assert_eq!(
+                aggregator.snapshot("model-a").max_engine_concurrency,
+                fallback.map(NonZeroU64::get)
+            );
+            let generation = aggregator.current_generation("model-a").unwrap().clone();
+            let update = |generation, max_engine_concurrency| {
+                StatsAggregatorUpdate::EngineConcurrency(EngineConcurrencyUpdate {
+                    model_id: "model-a".to_string(),
+                    generation: Some(generation),
+                    max_engine_concurrency,
+                })
+            };
+            let stats =
+                published_stats(aggregator.apply_update(update(generation.clone(), Some(25))));
+            assert_eq!(stats.max_engine_concurrency, Some(25));
+            assert!(
+                aggregator
+                    .apply_update(update(generation.clone(), Some(25)))
+                    .is_empty()
+            );
+            assert!(
+                aggregator
+                    .apply_update(update(ModelGeneration::new("model-a", u64::MAX), Some(1)))
+                    .is_empty()
+            );
+            let stats = aggregator.stream_stats("req-a", (100, 10), true, seconds(1));
+            assert_eq!(stats.max_engine_concurrency, Some(25));
+            let stats = published_stats(aggregator.apply_update(update(generation, None)));
+            assert_eq!(stats.max_engine_concurrency, fallback.map(NonZeroU64::get));
+            let stats = aggregator.stream_stats("req-b", (200, 20), true, seconds(2));
+            assert_eq!(stats.max_engine_concurrency, fallback.map(NonZeroU64::get));
+        }
+    }
+
+    #[test]
+    fn new_model_generations_use_the_concurrency_fallback() {
+        let mut aggregator = test_aggregator(StatsCollectorConfig {
+            fallback_max_engine_concurrency: NonZeroU64::new(3),
+            ..Default::default()
+        });
+        let retired = aggregator.current_generation("model-a").unwrap().clone();
+        let update = StatsAggregatorUpdate::EngineConcurrency(EngineConcurrencyUpdate {
+            model_id: "model-a".to_string(),
+            generation: Some(retired.clone()),
+            max_engine_concurrency: Some(25),
+        });
+        aggregator.apply_update(update.clone());
+        assert!(aggregator.retire_generation(&retired));
+
+        for model_id in ["model-a", "model-b"] {
+            let (_, stats) = aggregator
+                .begin_generation(
+                    ModelGeneration::new(model_id, 1),
+                    ModelStatsInitialization::Empty,
+                )
+                .expect("new model generation should initialize");
+            assert_eq!(stats.max_engine_concurrency, Some(3));
+        }
+        assert!(aggregator.apply_update(update).is_empty());
+        assert_eq!(
+            aggregator.snapshot("model-a").max_engine_concurrency,
+            Some(3)
+        );
     }
 
     fn single_fallback_stats(
@@ -1117,6 +1442,266 @@ mod tests {
                 assert_stats!(stats; $($field: $expected),+);
             }
         };
+    }
+
+    #[test]
+    fn fallback_input_tps_merges_overlapping_backend_intervals() {
+        let mut aggregator = test_aggregator(StatsCollectorConfig::default());
+        let submitted_at = std::time::Instant::now();
+        for index in 0..2 {
+            apply_fallback_observation_with_interval(
+                &mut aggregator,
+                &identified(
+                    completed_observation(1_000, 1, 10, seconds(1), seconds(2)),
+                    format!("req-overlap-{index}"),
+                ),
+                crate::runtime_state::RequestInputInterval {
+                    submitted_at,
+                    first_generated_output_at: submitted_at + seconds(1),
+                },
+                false,
+            );
+        }
+
+        assert_eq!(aggregator.snapshot("model-a").last_mean_input_tps, 2_000.0);
+    }
+
+    #[test]
+    fn non_terminal_usage_resolves_a_slot_whose_terminal_is_lost() {
+        let mut aggregator = test_aggregator(config!(smoothing_window_size: 2));
+        let start = std::time::Instant::now();
+        let a = prefill_interval(start, Duration::ZERO, seconds(1));
+        let b = prefill_interval(start, milliseconds(100), seconds(1));
+        for (request_id, interval) in [("a", a), ("b", b)] {
+            let observation = input_usage_observation(
+                request_id,
+                1_000,
+                RequestObservationState::OutputGeneration,
+            );
+            let stats = apply_input_usage_observation(
+                &mut aggregator,
+                &observation,
+                interval,
+                TestInputUsage::Absent,
+                true,
+            );
+            assert_eq!(stats.last_mean_input_tps, 0.0, "{request_id} is pending");
+        }
+        // A's usage arrives on a non-terminal event and its terminal event is lost.
+        let stats = apply_input_usage_observation(
+            &mut aggregator,
+            &input_usage_observation("a", 1_000, RequestObservationState::OutputGeneration),
+            a,
+            TestInputUsage::Cached(600),
+            true,
+        );
+        assert_tps_near(stats.last_mean_input_tps, 400.0, "usage resolves A");
+
+        let stats = apply_input_usage_observation(
+            &mut aggregator,
+            &input_usage_observation("b", 1_000, RequestObservationState::Complete),
+            b,
+            TestInputUsage::Cached(200),
+            true,
+        );
+        assert_tps_near(stats.last_mean_input_tps, 1_200.0 / 1.1, "A and B");
+    }
+
+    /// Prompt usage carried by one fallback chat observation.
+    #[derive(Clone, Copy, Debug)]
+    enum TestInputUsage {
+        /// No usage payload; the request-side prompt estimate is used.
+        Absent,
+        /// Usage reports prompt tokens without a cached-token breakdown.
+        TotalOnly,
+        /// Usage reports this many cached prompt tokens.
+        Cached(u64),
+    }
+
+    fn input_usage_observation(
+        request_id: &str,
+        input_tokens: u64,
+        state: RequestObservationState,
+    ) -> RequestObservation {
+        RequestObservation {
+            state,
+            ..identified(
+                completed_observation(input_tokens, 1, 10, seconds(1), seconds(2)),
+                request_id,
+            )
+        }
+    }
+
+    fn prefill_interval(
+        start: std::time::Instant,
+        submitted_after: Duration,
+        prefill: Duration,
+    ) -> crate::runtime_state::RequestInputInterval {
+        let submitted_at = start + submitted_after;
+        crate::runtime_state::RequestInputInterval {
+            submitted_at,
+            first_generated_output_at: submitted_at + prefill,
+        }
+    }
+
+    fn apply_input_usage_observation(
+        aggregator: &mut StatsAggregator,
+        observation: &RequestObservation,
+        interval: crate::runtime_state::RequestInputInterval,
+        usage: TestInputUsage,
+        input_usage_expected: bool,
+    ) -> CurrentModelStats {
+        let mut event = aggregator
+            .runtime_state
+            .transition_request_observation(observation.clone());
+        event.input_interval = Some(interval);
+        event.input_usage_expected = input_usage_expected;
+        (event.input_tokens_explicit, event.cached_input_tokens) = match usage {
+            TestInputUsage::Absent => (false, None),
+            TestInputUsage::TotalOnly => (true, None),
+            TestInputUsage::Cached(cached) => (true, Some(cached)),
+        };
+        aggregator.apply_fallback_observation(&event);
+        aggregator.snapshot("model-a")
+    }
+
+    #[test]
+    fn chat_usage_without_details_is_a_miss_after_the_first_details_report() {
+        use RequestObservationEndpoint::{ChatCompletions as Chat, Responses};
+        use TestInputUsage::{Absent, Cached, TotalOnly};
+        let mut aggregator = test_aggregator(config!(smoothing_window_size: 1));
+        let start = std::time::Instant::now();
+        // One-entry window with disjoint one-second prefills: each mean is the
+        // request's own uncached token count.
+        for (index, (endpoint, input_tokens, usage, maximum, context)) in [
+            (Chat, 1_000, TotalOnly, None, "miss before details"),
+            (Responses, 1_500, Cached(0), Some(1_500.0), "responses"),
+            (Chat, 1_800, TotalOnly, Some(1_500.0), "after responses"),
+            (Chat, 2_000, Cached(400), Some(1_600.0), "chat details"),
+            (Chat, 3_000, TotalOnly, Some(3_000.0), "miss after chat"),
+            (Chat, 5_000, Cached(6_000), Some(3_000.0), "over total"),
+            (Chat, 7_000, Absent, Some(3_000.0), "request estimate"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let observation = RequestObservation {
+                endpoint,
+                ..input_usage_observation(
+                    &format!("details-{index}"),
+                    input_tokens,
+                    RequestObservationState::Complete,
+                )
+            };
+            let stats = apply_input_usage_observation(
+                &mut aggregator,
+                &observation,
+                prefill_interval(start, seconds(2 * index as u64), seconds(1)),
+                usage,
+                true,
+            );
+            let uncached = match usage {
+                Cached(cached) => input_tokens.checked_sub(cached).unwrap_or(input_tokens),
+                _ => input_tokens,
+            };
+            assert_tps_near(stats.last_mean_input_tps, uncached as f64, context);
+            assert_eq!(stats.max_input_tps, maximum, "{context}");
+        }
+    }
+
+    #[track_caller]
+    fn assert_tps_near(actual: f64, expected: f64, context: &str) {
+        assert!(
+            (actual - expected).abs() <= expected.abs().max(1.0) * 1e-9,
+            "{context}: expected {expected} TPS, got {actual} TPS"
+        );
+    }
+
+    #[test]
+    fn fallback_max_input_tps_waits_for_total_token_entries_to_leave_the_window() {
+        use TestInputUsage::{Absent, Cached};
+        let mut aggregator = test_aggregator(config!(smoothing_window_size: 2));
+        let start = std::time::Instant::now();
+        // Disjoint one-second prefills make each window mean the average of
+        // the retained entries' token counts.
+        for (index, (input_tokens, usage, mean, maximum, context)) in [
+            (400, Cached(0), 400.0, 400.0, "sets max"),
+            (100, Absent, 250.0, 400.0, "estimate lowers mean"),
+            (900, Cached(0), 500.0, 400.0, "max waits for estimate"),
+            (700, Cached(0), 800.0, 800.0, "estimate left window"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let stats = apply_input_usage_observation(
+                &mut aggregator,
+                &input_usage_observation(
+                    &format!("mixed-window-{index}"),
+                    input_tokens,
+                    RequestObservationState::Complete,
+                ),
+                prefill_interval(start, seconds(3 * index as u64), seconds(1)),
+                usage,
+                false,
+            );
+            assert_tps_near(stats.last_mean_input_tps, mean, context);
+            assert_eq!(stats.max_input_tps, Some(maximum), "{context}");
+        }
+    }
+
+    #[test]
+    fn calibration_windows_raise_max_input_tps_without_cached_details() {
+        // Stream mode routes calibration observations through the fallback window.
+        for stream in [false, true] {
+            let mut aggregator = test_aggregator(StatsCollectorConfig::default());
+            let generation = aggregator
+                .current_generation("model-a")
+                .cloned()
+                .expect("test model generation should exist");
+            let request_id =
+                next_generated_request_id(GeneratedRequestKind::Calibration, &generation);
+            let mut event =
+                aggregator
+                    .runtime_state
+                    .transition_request_observation(input_usage_observation(
+                        &request_id,
+                        100,
+                        RequestObservationState::Complete,
+                    ));
+            event.input_interval = Some(prefill_interval(
+                std::time::Instant::now(),
+                Duration::ZERO,
+                seconds(1),
+            ));
+            if stream {
+                aggregator.apply_stream_observation(&event);
+            } else {
+                aggregator.apply_fallback_observation(&event);
+            }
+            let stats = aggregator.snapshot("model-a");
+            assert_tps_near(stats.last_mean_input_tps, 100.0, "calibration mean");
+            assert_eq!(stats.max_input_tps, Some(100.0), "stream: {stream}");
+        }
+    }
+
+    #[test]
+    fn chat_observation_without_backend_interval_does_not_record_throughput() {
+        let mut aggregator = test_aggregator(StatsCollectorConfig::default());
+        let event = aggregator
+            .runtime_state
+            .transition_request_observation(completed_observation(
+                100,
+                1,
+                10,
+                seconds(1),
+                seconds(2),
+            ));
+
+        aggregator.apply_fallback_observation(&event);
+
+        let stats = aggregator.snapshot("model-a");
+        assert_eq!(stats.last_mean_input_tps, 0.0);
+        assert_eq!(stats.output_tps, 0.0);
     }
 
     #[test]
@@ -1252,37 +1837,45 @@ mod tests {
     }
 
     #[test]
-    fn pinned_configured_input_tps_is_preserved_across_engine_stats_updates() {
+    fn configured_input_tps_moves_with_engine_samples() {
         let mut aggregator = test_aggregator_with_initialization(
             StatsCollectorConfig::default(),
-            ModelStatsInitialization::ConfiguredInputTps {
-                input_tps: 2_200.0,
-                pin: true,
-            },
+            ModelStatsInitialization::ConfiguredInputTps { input_tps: 100.0 },
         );
-        let stats = aggregator.stream_stats("req-a", (0, 0), false, Duration::ZERO);
-        assert_eq!(stats.last_mean_input_tps, 2_200.0);
-        for tick in 1..=5 {
-            aggregator.stream("req-a", (tick * 10, 0), false, milliseconds(tick * 100));
-        }
-        assert_eq!(aggregator.snapshot("model-a").last_mean_input_tps, 2_200.0);
-    }
-
-    #[test]
-    fn unpinned_configured_input_tps_moves_with_the_first_real_sample() {
-        let mut aggregator = test_aggregator_with_initialization(
-            StatsCollectorConfig::default(),
-            ModelStatsInitialization::ConfiguredInputTps {
-                input_tps: 100.0,
-                pin: false,
-            },
-        );
-        assert_eq!(aggregator.snapshot("model-a").last_mean_input_tps, 100.0);
+        let bootstrapped = aggregator.snapshot("model-a");
+        assert_eq!(bootstrapped.last_mean_input_tps, 100.0);
+        assert_eq!(bootstrapped.max_input_tps, Some(100.0));
+        assert!(bootstrapped.input_tps_from_seed);
         aggregator.stream("req-a", (0, 0), false, Duration::ZERO);
 
         let stats = published_stats(aggregator.stream("req-a", (20, 0), false, milliseconds(100)));
 
         assert!((stats.last_mean_input_tps - (700.0 / 6.0)).abs() < f64::EPSILON);
+        assert_eq!(stats.max_input_tps, Some(stats.last_mean_input_tps));
+        assert!(!stats.input_tps_from_seed);
+    }
+
+    #[test]
+    fn engine_max_input_tps_follows_the_mean_and_persists_for_the_generation() {
+        let mut aggregator = test_aggregator(StatsCollectorConfig::default());
+        aggregator.stream("req-a", (0, 0), false, Duration::ZERO);
+        // Four 100 TPS ticks, one 1,100 TPS outlier, then three 100 TPS ticks.
+        let mut tokens = 0;
+        for (tick, delta) in [10, 10, 10, 10, 110, 10, 10, 10].into_iter().enumerate() {
+            tokens += delta;
+            aggregator.stream(
+                "req-a",
+                (tokens, 0),
+                false,
+                milliseconds(100 * (tick as u64 + 1)),
+            );
+        }
+
+        let stats = aggregator.snapshot("model-a");
+        assert_eq!(stats.last_mean_input_tps, 225.0);
+        assert_eq!(stats.max_input_tps, Some(300.0));
+        aggregator.sweep(seconds(24 * 60 * 60));
+        assert_eq!(aggregator.snapshot("model-a").max_input_tps, Some(300.0));
     }
 
     #[test]
@@ -1707,10 +2300,13 @@ mod tests {
         collector
             .send_stream("req-helper-stream", 0, 0, false, Duration::ZERO)
             .await;
-        collector.runtime_state.observe_request(identified(
-            completed_observation(32, 0, 0, milliseconds(50), seconds(1)),
-            "req-helper-stream",
-        ));
+        observe_request_with_test_metadata(
+            &collector.runtime_state,
+            identified(
+                completed_observation(32, 0, 0, milliseconds(50), seconds(1)),
+                "req-helper-stream",
+            ),
+        );
         collector
             .send_stream("req-helper-stream", 0, 10, true, seconds(1))
             .await;
@@ -1805,10 +2401,13 @@ mod tests {
         let collector = RunningCollector::spawn(config, None, true);
         collector.seed_stream_output("req-stream").await;
         for index in 0..5 {
-            collector.runtime_state.observe_request(identified(
-                completed_embeddings_observation(20, 2, seconds(1), seconds(2)),
-                format!("req-embedding-{index}"),
-            ));
+            observe_request_with_test_metadata(
+                &collector.runtime_state,
+                identified(
+                    completed_embeddings_observation(20, 2, seconds(1), seconds(2)),
+                    format!("req-embedding-{index}"),
+                ),
+            );
         }
         let stats = collector
             .wait_for_stats(
@@ -1849,30 +2448,6 @@ mod tests {
         assert_eq!(
             aggregator.snapshot("model-b").stats_sources,
             Vec::<String>::new()
-        );
-    }
-
-    #[test]
-    fn fallback_terminal_observation_without_trusted_counters_finalizes_stream_request() {
-        let mut observation =
-            completed_observation(11, 12, 10, milliseconds(100), milliseconds(1_000));
-        observation.request_id = "req-stream-race".to_string();
-        let mut aggregator = test_aggregator(StatsCollectorConfig::default());
-        aggregator.stream("req-stream-race", (5, 3), false, Duration::ZERO);
-        assert_eq!(aggregator.live_request_count(), 1);
-        let fallback_update = fallback_update_from_observation(&observation, None)
-            .expect("terminal update should exist");
-        let stats = aggregator
-            .apply_update(fallback_update)
-            .pop()
-            .expect("terminal request observation should publish the finalized stream snapshot")
-            .1;
-        assert_eq!(stats.stats_sources, ["engine_stats_stream"]);
-        assert_eq!(aggregator.live_request_count(), 0);
-        let updates = aggregator.stream("req-stream-race", (11, 10), true, milliseconds(100));
-        assert!(
-            updates.is_empty(),
-            "post-finalization stream stats must not double-count"
         );
     }
 
@@ -2006,12 +2581,10 @@ mod tests {
     #[test]
     fn last_mean_input_tps_stays_sticky_without_new_samples() {
         let mut aggregator = test_aggregator(StatsCollectorConfig::default());
-        sample_observations(
+        apply_fallback_observation_with_input_processing_duration(
             &mut aggregator,
             &completed_observation(20, 1, 1, seconds(2), seconds(2)),
-            "req-sticky",
-            5,
-            apply_fallback_observation,
+            seconds(2),
         );
         let stats = aggregator.snapshot("model-a");
         assert_eq!(stats.last_mean_input_tps, 10.0);
@@ -2022,27 +2595,21 @@ mod tests {
         let config = StatsCollectorConfig::default();
         let mut aggregator = test_aggregator(config);
         let runtime_state = aggregator.runtime_state.clone();
-        for request_index in 0..5 {
-            let updates = apply_fallback_observation(
-                &mut aggregator,
-                &identified(
-                    completed_observation(50, 1, 8, milliseconds(500), seconds(1)),
-                    format!("req-openai-stream-{request_index}"),
-                ),
-            );
-            assert_eq!(updates.len(), 1, "each observation should publish once");
-            publish_model_stats_updates(&runtime_state, updates.clone());
-            let stats = published_stats(updates);
-            assert_eq!(
-                stats.last_mean_input_tps,
-                if request_index < 4 { 0.0 } else { 100.0 }
-            );
-        }
-        let distribution = &aggregator.per_model["model-a"]
-            .metrics
-            .input_tps_distribution;
-        assert_eq!(distribution.count, 5);
-        assert_eq!(distribution.mean, 100.0);
+        let updates = apply_fallback_observation_with_input_processing_duration(
+            &mut aggregator,
+            &completed_observation(50, 1, 8, milliseconds(500), seconds(1)),
+            milliseconds(500),
+        );
+        assert_eq!(updates.len(), 1);
+        publish_model_stats_updates(&runtime_state, updates.clone());
+        assert_eq!(published_stats(updates).last_mean_input_tps, 100.0);
+        assert_eq!(
+            aggregator.per_model["model-a"]
+                .metrics
+                .request_input_intervals
+                .len(),
+            1
+        );
         let _queued =
             runtime_state.track_request(&crate::request_observer::RequiredTunnelHeaders {
                 request_id: "req-queued-after-fallback-samples".to_string(),
@@ -2065,59 +2632,1090 @@ mod tests {
     }
 
     #[test]
-    fn fallback_input_throughput_ignores_non_terminal_observations() {
+    fn fallback_input_throughput_starts_at_output_and_survives_failure() {
         let mut aggregator = test_aggregator(StatsCollectorConfig::default());
-        for state in [
-            RequestObservationState::InputProcessing,
-            RequestObservationState::OutputGeneration,
-        ] {
-            let updates = apply_fallback_observation(
+        let failed_before_output = RequestObservation {
+            state: RequestObservationState::Failed,
+            time_to_first_output: None,
+            time_to_first_token: None,
+            ..completed_observation(50, 0, 0, milliseconds(500), seconds(1))
+        };
+        let stats = single_fallback_stats(&mut aggregator, &failed_before_output);
+        assert_eq!(stats.last_mean_input_tps, 0.0);
+
+        let failed_after_output = RequestObservation {
+            request_id: "req-failed-after-output".to_string(),
+            state: RequestObservationState::Failed,
+            ..completed_observation(50, 1, 8, milliseconds(500), seconds(1))
+        };
+        let stats = single_fallback_stats(&mut aggregator, &failed_after_output);
+        assert_eq!(stats.last_mean_input_tps, 100.0);
+        assert_eq!(stats.output_tps, 0.0);
+        assert!(
+            aggregator.per_model["model-a"]
+                .metrics
+                .completed_request_keys
+                .is_empty(),
+            "failed requests must not add completed output history"
+        );
+        assert!(
+            aggregator.per_model["model-a"]
+                .metrics
+                .chat_output_tps_samples
+                .is_empty()
+        );
+        assert_eq!(
+            aggregator.per_model["model-a"]
+                .metrics
+                .request_input_intervals
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn fallback_input_tps_sums_sequential_active_time_and_excludes_idle_gaps() {
+        let mut aggregator = test_aggregator(StatsCollectorConfig::default());
+        let start = std::time::Instant::now();
+        for (index, submitted_at) in [start, start + seconds(10)].into_iter().enumerate() {
+            apply_fallback_observation_with_interval(
                 &mut aggregator,
                 &identified(
-                    RequestObservation {
-                        state,
-                        ..completed_observation(50, 1, 8, milliseconds(500), seconds(1))
-                    },
-                    format!("req-live-{state:?}"),
+                    completed_observation(1_000, 1, 1, seconds(1), seconds(2)),
+                    format!("req-sequential-{index}"),
+                ),
+                crate::runtime_state::RequestInputInterval {
+                    submitted_at,
+                    first_generated_output_at: submitted_at + seconds(1),
+                },
+                false,
+            );
+        }
+
+        assert_eq!(aggregator.snapshot("model-a").last_mean_input_tps, 1_000.0);
+    }
+
+    #[test]
+    fn fallback_max_input_tps_retains_the_peak_when_the_window_mean_falls() {
+        let mut aggregator = test_aggregator(config!(smoothing_window_size: 1));
+        let start = std::time::Instant::now();
+        for (index, (input_tokens, maximum)) in [(200, 200.0), (50, 200.0), (300, 300.0)]
+            .into_iter()
+            .enumerate()
+        {
+            let stats = apply_input_usage_observation(
+                &mut aggregator,
+                &input_usage_observation(
+                    &format!("max-input-{index}"),
+                    input_tokens,
+                    RequestObservationState::OutputGeneration,
+                ),
+                prefill_interval(start, seconds(index as u64 * 3), seconds(1)),
+                TestInputUsage::Cached(0),
+                false,
+            );
+            assert_eq!(stats.last_mean_input_tps, input_tokens as f64);
+            assert_eq!(stats.max_input_tps, Some(maximum));
+        }
+        aggregator.sweep(seconds(600));
+        assert_eq!(aggregator.snapshot("model-a").max_input_tps, Some(300.0));
+    }
+
+    #[test]
+    fn reused_request_id_retains_distinct_submission_intervals() {
+        let mut aggregator = test_aggregator(StatsCollectorConfig::default());
+        let start = std::time::Instant::now();
+        for (submitted_at, input_tokens) in [(start, 100), (start + seconds(2), 300)] {
+            apply_fallback_observation_with_interval(
+                &mut aggregator,
+                &RequestObservation {
+                    input_tokens,
+                    time_to_first_output: Some(seconds(1)),
+                    time_to_first_token: Some(seconds(1)),
+                    total_duration: seconds(1),
+                    ..observation(
+                        RequestObservationEndpoint::ChatCompletions,
+                        "req-reused",
+                        RequestObservationState::OutputGeneration,
+                    )
+                },
+                crate::runtime_state::RequestInputInterval {
+                    submitted_at,
+                    first_generated_output_at: submitted_at + seconds(1),
+                },
+                false,
+            );
+        }
+
+        let intervals = &aggregator.per_model["model-a"]
+            .metrics
+            .request_input_intervals;
+        assert_eq!(intervals.len(), 2);
+        assert_eq!(aggregator.snapshot("model-a").last_mean_input_tps, 200.0);
+    }
+
+    #[test]
+    fn later_cumulative_observation_repairs_dropped_first_output_once() {
+        let mut aggregator = test_aggregator(StatsCollectorConfig::default());
+        let submitted_at = std::time::Instant::now();
+        let interval = crate::runtime_state::RequestInputInterval {
+            submitted_at,
+            first_generated_output_at: submitted_at + seconds(2),
+        };
+        let later_cumulative = RequestObservation {
+            input_tokens: 120,
+            output_messages: 2,
+            output_tokens: 4,
+            time_to_first_output: Some(seconds(2)),
+            time_to_first_token: Some(seconds(2)),
+            total_duration: seconds(3),
+            ..observation(
+                RequestObservationEndpoint::ChatCompletions,
+                "req-repaired",
+                RequestObservationState::OutputGeneration,
+            )
+        };
+
+        apply_fallback_observation_with_interval(
+            &mut aggregator,
+            &later_cumulative,
+            interval,
+            false,
+        );
+        let config = aggregator.config.clone();
+        let repeated_rate = aggregator
+            .per_model
+            .get_mut("model-a")
+            .expect("test model should exist")
+            .metrics
+            .request_input_intervals
+            .observe(
+                super::super::aggregator::InputIntervalSample {
+                    request_id: &later_cumulative.request_id,
+                    interval,
+                    prompt_tokens: later_cumulative.input_tokens,
+                    input_tokens: later_cumulative.input_tokens,
+                    input_tokens_explicit: false,
+                    max_input_tps_eligible: false,
+                    pending: false,
+                },
+                &config,
+            );
+
+        assert_eq!(repeated_rate, None);
+        assert_eq!(
+            aggregator.per_model["model-a"]
+                .metrics
+                .request_input_intervals
+                .len(),
+            1
+        );
+        assert_eq!(aggregator.snapshot("model-a").last_mean_input_tps, 60.0);
+    }
+
+    #[test]
+    fn invalid_input_intervals_leave_the_last_valid_rate_sticky() {
+        let mut aggregator = test_aggregator(StatsCollectorConfig::default());
+        let start = std::time::Instant::now();
+        apply_fallback_observation_with_interval(
+            &mut aggregator,
+            &RequestObservation {
+                input_tokens: 100,
+                ..observation(
+                    RequestObservationEndpoint::ChatCompletions,
+                    "req-valid",
+                    RequestObservationState::OutputGeneration,
+                )
+            },
+            crate::runtime_state::RequestInputInterval {
+                submitted_at: start,
+                first_generated_output_at: start + seconds(1),
+            },
+            false,
+        );
+        for (request_id, input_tokens, first_generated_output_at) in [
+            ("req-zero-tokens", 0, start + seconds(2)),
+            ("req-empty", 100, start + seconds(3)),
+        ] {
+            let submitted_at = if request_id == "req-empty" {
+                first_generated_output_at
+            } else {
+                start + seconds(1)
+            };
+            apply_fallback_observation_with_interval(
+                &mut aggregator,
+                &RequestObservation {
+                    input_tokens,
+                    ..observation(
+                        RequestObservationEndpoint::ChatCompletions,
+                        request_id,
+                        RequestObservationState::OutputGeneration,
+                    )
+                },
+                crate::runtime_state::RequestInputInterval {
+                    submitted_at,
+                    first_generated_output_at,
+                },
+                false,
+            );
+        }
+
+        assert_eq!(
+            aggregator.per_model["model-a"]
+                .metrics
+                .request_input_intervals
+                .len(),
+            1
+        );
+        assert_eq!(aggregator.snapshot("model-a").last_mean_input_tps, 100.0);
+        assert!(
+            aggregator
+                .snapshot("model-a")
+                .last_mean_input_tps
+                .is_finite()
+        );
+    }
+
+    #[test]
+    fn exact_input_usage_corrects_or_removes_one_retained_interval() {
+        let mut aggregator = test_aggregator(StatsCollectorConfig::default());
+        let submitted_at = std::time::Instant::now();
+        let interval = crate::runtime_state::RequestInputInterval {
+            submitted_at,
+            first_generated_output_at: submitted_at + seconds(1),
+        };
+        let estimated = RequestObservation {
+            input_tokens: 100,
+            state: RequestObservationState::OutputGeneration,
+            time_to_first_output: Some(seconds(1)),
+            time_to_first_token: Some(seconds(1)),
+            total_duration: seconds(1),
+            ..observation(
+                RequestObservationEndpoint::ChatCompletions,
+                "req-corrected",
+                RequestObservationState::OutputGeneration,
+            )
+        };
+        apply_fallback_observation_with_interval(&mut aggregator, &estimated, interval, false);
+        assert_eq!(aggregator.snapshot("model-a").last_mean_input_tps, 100.0);
+
+        let exact = RequestObservation {
+            input_tokens: 250,
+            state: RequestObservationState::Complete,
+            ..estimated.clone()
+        };
+        apply_fallback_observation_with_interval(&mut aggregator, &exact, interval, true);
+        assert_eq!(aggregator.snapshot("model-a").last_mean_input_tps, 250.0);
+        assert_eq!(
+            aggregator.per_model["model-a"]
+                .metrics
+                .request_input_intervals
+                .len(),
+            1,
+            "an exact correction must replace the numerator in place"
+        );
+
+        let ineligible = RequestObservation {
+            input_tokens: 0,
+            ..exact
+        };
+        apply_fallback_observation_with_interval(&mut aggregator, &ineligible, interval, true);
+        assert_eq!(
+            aggregator.per_model["model-a"]
+                .metrics
+                .request_input_intervals
+                .len(),
+            0
+        );
+        assert_eq!(
+            aggregator.snapshot("model-a").last_mean_input_tps,
+            250.0,
+            "the last valid rate stays sticky when correction empties the window"
+        );
+    }
+
+    #[test]
+    fn input_interval_window_is_bounded_and_ignores_evicted_corrections() {
+        let mut aggregator = test_aggregator(config!(smoothing_window_size: 2));
+        let start = std::time::Instant::now();
+        for (index, input_tokens) in [100, 200, 300].into_iter().enumerate() {
+            let submitted_at = start + seconds(index as u64 * 2);
+            apply_fallback_observation_with_interval(
+                &mut aggregator,
+                &RequestObservation {
+                    input_tokens,
+                    time_to_first_output: Some(seconds(1)),
+                    time_to_first_token: Some(seconds(1)),
+                    total_duration: seconds(1),
+                    ..observation(
+                        RequestObservationEndpoint::ChatCompletions,
+                        &format!("req-bounded-{index}"),
+                        RequestObservationState::OutputGeneration,
+                    )
+                },
+                crate::runtime_state::RequestInputInterval {
+                    submitted_at,
+                    first_generated_output_at: submitted_at + seconds(1),
+                },
+                false,
+            );
+        }
+        assert_eq!(aggregator.snapshot("model-a").last_mean_input_tps, 250.0);
+        assert_eq!(
+            aggregator.per_model["model-a"]
+                .metrics
+                .request_input_intervals
+                .len(),
+            2
+        );
+
+        let first_interval = crate::runtime_state::RequestInputInterval {
+            submitted_at: start,
+            first_generated_output_at: start + seconds(1),
+        };
+        apply_fallback_observation_with_interval(
+            &mut aggregator,
+            &RequestObservation {
+                input_tokens: 1_000,
+                ..observation(
+                    RequestObservationEndpoint::ChatCompletions,
+                    "req-bounded-0",
+                    RequestObservationState::Complete,
+                )
+            },
+            first_interval,
+            true,
+        );
+        assert_eq!(aggregator.snapshot("model-a").last_mean_input_tps, 250.0);
+    }
+
+    #[test]
+    fn default_input_interval_window_retains_eight_recent_requests() {
+        let mut aggregator = test_aggregator(StatsCollectorConfig::default());
+        let start = std::time::Instant::now();
+        for index in 0..=DEFAULT_SMOOTHING_WINDOW_SIZE {
+            let submitted_at = start + seconds(index as u64 * 2);
+            apply_fallback_observation_with_interval(
+                &mut aggregator,
+                &RequestObservation {
+                    input_tokens: if index == 0 { 900 } else { 100 },
+                    ..observation(
+                        RequestObservationEndpoint::ChatCompletions,
+                        &format!("req-default-window-{index}"),
+                        RequestObservationState::OutputGeneration,
+                    )
+                },
+                crate::runtime_state::RequestInputInterval {
+                    submitted_at,
+                    first_generated_output_at: submitted_at + seconds(1),
+                },
+                false,
+            );
+        }
+
+        assert_eq!(
+            aggregator.per_model["model-a"]
+                .metrics
+                .request_input_intervals
+                .len(),
+            DEFAULT_SMOOTHING_WINDOW_SIZE
+        );
+        assert_eq!(aggregator.snapshot("model-a").last_mean_input_tps, 100.0);
+    }
+
+    #[test]
+    fn generation_replacement_clears_intervals_and_rejects_late_correction() {
+        let mut aggregator = test_aggregator(StatsCollectorConfig::default());
+        let start = std::time::Instant::now();
+        let old_interval = crate::runtime_state::RequestInputInterval {
+            submitted_at: start,
+            first_generated_output_at: start + seconds(1),
+        };
+        let estimated = RequestObservation {
+            input_tokens: 100,
+            ..observation(
+                RequestObservationEndpoint::ChatCompletions,
+                "req-generation-reuse",
+                RequestObservationState::OutputGeneration,
+            )
+        };
+        apply_fallback_observation_with_interval(&mut aggregator, &estimated, old_interval, false);
+        assert_eq!(aggregator.snapshot("model-a").max_input_tps, None);
+        let mut late_exact =
+            aggregator
+                .runtime_state
+                .transition_request_observation(RequestObservation {
+                    input_tokens: 500,
+                    state: RequestObservationState::Complete,
+                    ..estimated
+                });
+        late_exact.input_interval = Some(old_interval);
+        late_exact.input_tokens_explicit = true;
+
+        let retired = aggregator
+            .current_generation("model-a")
+            .expect("initial generation should exist")
+            .clone();
+        assert!(aggregator.retire_generation(&retired));
+        assert!(
+            aggregator
+                .runtime_state
+                .retire_generation(&retired)
+                .is_some()
+        );
+        let replacement = ModelGeneration::new("model-a", retired.sequence() + 1);
+        assert!(
+            aggregator
+                .runtime_state
+                .begin_generation(replacement.clone())
+        );
+        assert!(
+            aggregator
+                .begin_generation(replacement, ModelStatsInitialization::Empty)
+                .is_some()
+        );
+        assert_eq!(aggregator.snapshot("model-a").max_input_tps, None);
+        assert_eq!(
+            aggregator.per_model["model-a"]
+                .metrics
+                .request_input_intervals
+                .len(),
+            0
+        );
+
+        let new_interval = crate::runtime_state::RequestInputInterval {
+            submitted_at: start + seconds(2),
+            first_generated_output_at: start + seconds(3),
+        };
+        apply_fallback_observation_with_interval(
+            &mut aggregator,
+            &RequestObservation {
+                input_tokens: 50,
+                ..observation(
+                    RequestObservationEndpoint::ChatCompletions,
+                    "req-generation-reuse",
+                    RequestObservationState::OutputGeneration,
+                )
+            },
+            new_interval,
+            false,
+        );
+        assert!(
+            aggregator
+                .apply_fallback_observation(&late_exact)
+                .is_empty()
+        );
+        assert_eq!(aggregator.snapshot("model-a").last_mean_input_tps, 50.0);
+        assert_eq!(aggregator.snapshot("model-a").max_input_tps, None);
+        assert_eq!(
+            aggregator.per_model["model-a"]
+                .metrics
+                .request_input_intervals
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn first_request_interval_replaces_configured_input_tps_bootstrap() {
+        let mut aggregator = test_aggregator_with_initialization(
+            StatsCollectorConfig::default(),
+            ModelStatsInitialization::ConfiguredInputTps { input_tps: 2_200.0 },
+        );
+        apply_fallback_observation_with_input_processing_duration(
+            &mut aggregator,
+            &RequestObservation {
+                input_tokens: 100,
+                time_to_first_output: Some(seconds(2)),
+                time_to_first_token: Some(seconds(2)),
+                total_duration: seconds(2),
+                ..observation(
+                    RequestObservationEndpoint::ChatCompletions,
+                    "req-bootstrap-yields",
+                    RequestObservationState::OutputGeneration,
+                )
+            },
+            seconds(2),
+        );
+
+        let stats = aggregator.snapshot("model-a");
+        assert_eq!(stats.last_mean_input_tps, 50.0);
+        assert!(!stats.input_tps_from_seed);
+    }
+
+    #[test]
+    fn request_interval_rate_remains_authoritative_after_exact_removal() {
+        let mut aggregator = test_aggregator(StatsCollectorConfig::default());
+        let submitted_at = std::time::Instant::now();
+        let interval = crate::runtime_state::RequestInputInterval {
+            submitted_at,
+            first_generated_output_at: submitted_at + seconds(2),
+        };
+        let estimated = RequestObservation {
+            input_tokens: 100,
+            ..observation(
+                RequestObservationEndpoint::ChatCompletions,
+                "req-authoritative-input",
+                RequestObservationState::OutputGeneration,
+            )
+        };
+        apply_fallback_observation_with_interval(&mut aggregator, &estimated, interval, false);
+        assert_eq!(aggregator.snapshot("model-a").last_mean_input_tps, 50.0);
+
+        apply_fallback_observation_with_interval(
+            &mut aggregator,
+            &RequestObservation {
+                input_tokens: 0,
+                state: RequestObservationState::Complete,
+                ..estimated
+            },
+            interval,
+            true,
+        );
+        assert_eq!(
+            aggregator.per_model["model-a"]
+                .metrics
+                .request_input_intervals
+                .len(),
+            0
+        );
+
+        let embedding = completed_embeddings_observation(1_000, 4, seconds(1), seconds(1));
+        for request_index in 0..5 {
+            single_fallback_stats(
+                &mut aggregator,
+                &identified(
+                    embedding.clone(),
+                    format!("req-authoritative-embedding-{request_index}"),
                 ),
             );
-            assert_eq!(updates[0].1.last_mean_input_tps, 0.0);
+        }
+        assert_eq!(aggregator.snapshot("model-a").last_mean_input_tps, 50.0);
+    }
+
+    #[test]
+    fn fallback_output_history_records_one_successful_terminal_sample() {
+        let mut aggregator = test_aggregator(StatsCollectorConfig::default());
+        let submitted_at = std::time::Instant::now();
+        let interval = crate::runtime_state::RequestInputInterval {
+            submitted_at,
+            first_generated_output_at: submitted_at + seconds(1),
+        };
+        let live_exact = RequestObservation {
+            output_tokens: 4,
+            output_tokens_explicit: true,
+            output_tokens_from_chunk_usage: true,
+            time_to_first_output: Some(seconds(1)),
+            time_to_first_token: Some(seconds(1)),
+            total_duration: seconds(2),
+            ..observation(
+                RequestObservationEndpoint::ChatCompletions,
+                "req-one-terminal-sample",
+                RequestObservationState::OutputGeneration,
+            )
+        };
+        apply_fallback_observation_with_interval(&mut aggregator, &live_exact, interval, false);
+        let later_live = RequestObservation {
+            output_tokens: 7,
+            total_duration: seconds(3),
+            ..live_exact.clone()
+        };
+        apply_fallback_observation_with_interval(&mut aggregator, &later_live, interval, false);
+        assert!(
+            aggregator.per_model["model-a"]
+                .metrics
+                .chat_output_tps_samples
+                .is_empty(),
+            "continuous usage must update live state without weighting history"
+        );
+
+        let complete = RequestObservation {
+            output_tokens: 10,
+            state: RequestObservationState::Complete,
+            total_duration: seconds(3),
+            ..later_live
+        };
+        apply_fallback_observation_with_interval(&mut aggregator, &complete, interval, false);
+        apply_fallback_observation_with_interval(&mut aggregator, &complete, interval, false);
+        let model = &aggregator.per_model["model-a"].metrics;
+        assert_eq!(model.chat_output_tps_samples.len(), 1);
+        assert_eq!(model.completed_request_keys.len(), 1);
+        assert_eq!(aggregator.snapshot("model-a").output_tps, 5.0);
+    }
+
+    fn record_output_calibration_sample(
+        aggregator: &mut StatsAggregator,
+        request_id: &str,
+        exact_output_tokens: u64,
+        raw_output_units: u64,
+        calibration_ineligible: bool,
+        reasoning: (bool, bool, Option<u64>),
+    ) {
+        let (reasoning_output_observed, reasoning_text_observed, reasoning_tokens) = reasoning;
+        let submitted_at = std::time::Instant::now();
+        let interval = crate::runtime_state::RequestInputInterval {
+            submitted_at,
+            first_generated_output_at: submitted_at + seconds(1),
+        };
+        let observation = identified(
+            RequestObservation {
+                output_tokens_explicit: true,
+                output_tokens_from_chunk_usage: true,
+                ..completed_observation(20, 1, exact_output_tokens, seconds(1), seconds(2))
+            },
+            request_id,
+        );
+        apply_fallback_observation_with_output_facts(
+            aggregator,
+            &observation,
+            interval,
+            crate::runtime_state::OutputCalibrationFacts {
+                raw_output_units,
+                exact_output_tokens_baseline: Some(exact_output_tokens),
+                calibration_ineligible,
+                reasoning_output_observed,
+                reasoning_text_observed,
+                reasoning_tokens,
+            },
+        );
+    }
+
+    #[test]
+    fn output_token_calibration_defaults_off() {
+        let mut aggregator = test_aggregator(config!(smoothing_window_size: 3));
+        for (index, (exact, raw)) in [(2, 1), (8, 2), (30, 3)].into_iter().enumerate() {
+            record_output_calibration_sample(
+                &mut aggregator,
+                &format!("req-calibration-off-{index}"),
+                exact,
+                raw,
+                false,
+                (false, false, None),
+            );
+        }
+
+        let calibration = &aggregator.per_model["model-a"]
+            .metrics
+            .output_token_calibration;
+        assert_eq!(calibration.len(), 0);
+        assert_eq!(calibration.scale(5), 5);
+    }
+
+    #[test]
+    fn duplicate_completion_records_output_rate_and_calibration_once() {
+        let mut aggregator =
+            test_aggregator_with_output_token_calibration(config!(smoothing_window_size: 3));
+        let submitted_at = std::time::Instant::now();
+        let interval = crate::runtime_state::RequestInputInterval {
+            submitted_at,
+            first_generated_output_at: submitted_at + seconds(1),
+        };
+        let observation = RequestObservation {
+            output_tokens: 10,
+            output_tokens_explicit: true,
+            output_tokens_from_chunk_usage: true,
+            time_to_first_output: Some(seconds(1)),
+            time_to_first_token: Some(seconds(1)),
+            total_duration: seconds(3),
+            ..observation(
+                RequestObservationEndpoint::ChatCompletions,
+                "req-duplicate-calibration",
+                RequestObservationState::Complete,
+            )
+        };
+        let facts = crate::runtime_state::OutputCalibrationFacts {
+            raw_output_units: 2,
+            exact_output_tokens_baseline: Some(10),
+            ..crate::runtime_state::OutputCalibrationFacts::default()
+        };
+
+        apply_fallback_observation_with_output_facts(
+            &mut aggregator,
+            &observation,
+            interval,
+            facts,
+        );
+        apply_fallback_observation_with_output_facts(
+            &mut aggregator,
+            &observation,
+            interval,
+            facts,
+        );
+
+        let model = &aggregator.per_model["model-a"].metrics;
+        assert_eq!(model.chat_output_tps_samples.len(), 1);
+        assert_eq!(model.output_token_calibration.len(), 1);
+        assert_eq!(model.completed_request_keys.len(), 1);
+    }
+
+    #[test]
+    fn output_token_calibration_warms_up_then_scales_only_estimates() {
+        let mut aggregator =
+            test_aggregator_with_output_token_calibration(config!(smoothing_window_size: 3));
+        for (index, (exact, raw)) in [(2, 1), (8, 2)].into_iter().enumerate() {
+            record_output_calibration_sample(
+                &mut aggregator,
+                &format!("req-calibration-warmup-{index}"),
+                exact,
+                raw,
+                false,
+                (false, false, None),
+            );
         }
         assert_eq!(
             aggregator.per_model["model-a"]
                 .metrics
-                .input_tps_distribution
-                .count,
-            0
+                .output_token_calibration
+                .scale(5),
+            5
+        );
+
+        record_output_calibration_sample(
+            &mut aggregator,
+            "req-calibration-warmup-2",
+            30,
+            3,
+            false,
+            (false, false, None),
+        );
+        assert_eq!(
+            aggregator.per_model["model-a"]
+                .metrics
+                .output_token_calibration
+                .scale(5),
+            20
+        );
+        let model_state = &mut aggregator
+            .per_model
+            .get_mut("model-a")
+            .expect("test model should exist")
+            .metrics;
+        model_state.chat_output_tps_samples.clear();
+        model_state.chat_output_tps_sum = 0.0;
+
+        let interval = crate::runtime_state::RequestInputInterval {
+            submitted_at: std::time::Instant::now(),
+            first_generated_output_at: std::time::Instant::now() + seconds(1),
+        };
+        let estimated = RequestObservation {
+            input_tokens: 20,
+            output_messages: 1,
+            output_tokens: 5,
+            time_to_first_output: Some(seconds(1)),
+            time_to_first_token: Some(seconds(1)),
+            total_duration: seconds(2),
+            ..observation(
+                RequestObservationEndpoint::ChatCompletions,
+                "req-calibrated-live",
+                RequestObservationState::OutputGeneration,
+            )
+        };
+        let calibrated = published_stats(apply_fallback_observation_with_interval(
+            &mut aggregator,
+            &estimated,
+            interval,
+            false,
+        ));
+        assert_eq!(calibrated.output_tps, 20.0);
+
+        let exact_baseline = RequestObservation {
+            output_tokens: 3,
+            output_tokens_explicit: true,
+            output_tokens_from_chunk_usage: true,
+            ..estimated.clone()
+        };
+        let exact_baseline_stats = published_stats(apply_fallback_observation_with_output_facts(
+            &mut aggregator,
+            &exact_baseline,
+            interval,
+            crate::runtime_state::OutputCalibrationFacts {
+                raw_output_units: 5,
+                exact_output_tokens_baseline: Some(3),
+                ..crate::runtime_state::OutputCalibrationFacts::default()
+            },
+        ));
+        assert_eq!(exact_baseline_stats.output_tps, 3.0);
+
+        let estimated_tail = RequestObservation {
+            output_tokens: 7,
+            output_tokens_explicit: false,
+            ..exact_baseline
+        };
+        let estimated_tail_stats = published_stats(apply_fallback_observation_with_output_facts(
+            &mut aggregator,
+            &estimated_tail,
+            interval,
+            crate::runtime_state::OutputCalibrationFacts {
+                raw_output_units: 9,
+                exact_output_tokens_baseline: Some(3),
+                ..crate::runtime_state::OutputCalibrationFacts::default()
+            },
+        ));
+        assert_eq!(estimated_tail_stats.output_tps, 19.0);
+
+        let final_exact = RequestObservation {
+            output_tokens_explicit: true,
+            ..estimated_tail
+        };
+        let final_exact_stats = published_stats(apply_fallback_observation_with_output_facts(
+            &mut aggregator,
+            &final_exact,
+            interval,
+            crate::runtime_state::OutputCalibrationFacts {
+                raw_output_units: 9,
+                exact_output_tokens_baseline: Some(7),
+                ..crate::runtime_state::OutputCalibrationFacts::default()
+            },
+        ));
+        assert_eq!(final_exact_stats.output_tps, 7.0);
+    }
+
+    #[test]
+    fn output_token_calibration_keeps_positive_estimates_publishable() {
+        let mut aggregator =
+            test_aggregator_with_output_token_calibration(config!(smoothing_window_size: 3));
+        for index in 0..3 {
+            record_output_calibration_sample(
+                &mut aggregator,
+                &format!("req-low-factor-{index}"),
+                1,
+                4,
+                false,
+                (false, false, None),
+            );
+        }
+        let model_state = &mut aggregator
+            .per_model
+            .get_mut("model-a")
+            .expect("test model should exist")
+            .metrics;
+        model_state.chat_output_tps_samples.clear();
+        model_state.chat_output_tps_sum = 0.0;
+
+        let submitted_at = std::time::Instant::now();
+        let interval = crate::runtime_state::RequestInputInterval {
+            submitted_at,
+            first_generated_output_at: submitted_at + seconds(1),
+        };
+        let estimated = RequestObservation {
+            input_tokens: 20,
+            output_messages: 1,
+            output_tokens: 1,
+            time_to_first_output: Some(seconds(1)),
+            time_to_first_token: Some(seconds(1)),
+            total_duration: seconds(2),
+            ..observation(
+                RequestObservationEndpoint::ChatCompletions,
+                "req-low-factor-estimate",
+                RequestObservationState::Complete,
+            )
+        };
+
+        let calibrated = published_stats(apply_fallback_observation_with_interval(
+            &mut aggregator,
+            &estimated,
+            interval,
+            false,
+        ));
+        assert_eq!(calibrated.output_tps, 1.0);
+        assert_eq!(
+            aggregator.per_model["model-a"]
+                .metrics
+                .chat_output_tps_samples
+                .len(),
+            1
         );
     }
 
-    fallback_distribution_test!(
-        terminal_only_samples_use_request_duration_instead_of_tick_window,
-        completed_observation(100, 1, 1, seconds(2), seconds(2)),
-        "req-final-only",
-        50.0
-    );
+    #[test]
+    fn output_token_calibration_rejects_unsafe_samples() {
+        let mut aggregator = test_aggregator_with_output_token_calibration(config!(
+            smoothing_window_size: 3,
+            min_output_tokens: 5,
+        ));
+        for (request_id, exact, raw, ineligible, reasoning) in [
+            ("undersized", 4, 1, false, (false, false, None)),
+            ("empty", 10, 0, false, (false, false, None)),
+            ("modal", 10, 2, true, (false, false, None)),
+            (
+                "hidden-reasoning-with-details",
+                10,
+                2,
+                false,
+                (true, false, Some(1)),
+            ),
+            (
+                "hidden-reasoning-without-details",
+                10,
+                2,
+                false,
+                (true, false, None),
+            ),
+            (
+                "reasoning-exceeds-output",
+                5,
+                2,
+                false,
+                (true, true, Some(6)),
+            ),
+        ] {
+            record_output_calibration_sample(
+                &mut aggregator,
+                request_id,
+                exact,
+                raw,
+                ineligible,
+                reasoning,
+            );
+        }
+        assert_eq!(
+            aggregator.per_model["model-a"]
+                .metrics
+                .output_token_calibration
+                .len(),
+            0
+        );
 
-    fallback_distribution_test!(
-        terminal_only_samples_do_not_sum_same_tick_request_rates,
-        completed_observation(100, 1, 1, milliseconds(10), milliseconds(10)),
-        "req-final-only-sequential",
-        10_000.0
-    );
+        for (request_id, reasoning) in [
+            ("visible-reasoning", (true, true, Some(1))),
+            ("no-reasoning", (false, false, None)),
+            ("visible-reasoning-without-details", (true, true, None)),
+        ] {
+            record_output_calibration_sample(&mut aggregator, request_id, 10, 2, false, reasoning);
+        }
+        assert_eq!(
+            aggregator.per_model["model-a"]
+                .metrics
+                .output_token_calibration
+                .scale(2),
+            10
+        );
+    }
+
+    #[test]
+    fn output_token_calibration_resets_with_model_generation() {
+        let mut aggregator =
+            test_aggregator_with_output_token_calibration(config!(smoothing_window_size: 3));
+        for index in 0..3 {
+            record_output_calibration_sample(
+                &mut aggregator,
+                &format!("req-calibration-reset-{index}"),
+                10,
+                2,
+                false,
+                (false, false, None),
+            );
+        }
+        let retired = aggregator.current_generation("model-a").unwrap().clone();
+        assert!(aggregator.retire_generation(&retired));
+        let replacement = ModelGeneration::new("model-a", retired.sequence() + 1);
+        aggregator
+            .begin_generation(replacement, ModelStatsInitialization::Empty)
+            .expect("replacement generation should initialize");
+
+        let calibration = &aggregator.per_model["model-a"]
+            .metrics
+            .output_token_calibration;
+        assert_eq!(calibration.len(), 0);
+        assert_eq!(calibration.scale(5), 5);
+    }
+
+    #[test]
+    fn final_exact_usage_replaces_estimate_in_one_completed_sample() {
+        let mut aggregator = test_aggregator(StatsCollectorConfig::default());
+        let submitted_at = std::time::Instant::now();
+        let interval = crate::runtime_state::RequestInputInterval {
+            submitted_at,
+            first_generated_output_at: submitted_at + seconds(1),
+        };
+        let estimated = RequestObservation {
+            output_tokens: 12,
+            time_to_first_output: Some(seconds(1)),
+            time_to_first_token: Some(seconds(1)),
+            total_duration: seconds(2),
+            ..observation(
+                RequestObservationEndpoint::ChatCompletions,
+                "req-final-exact",
+                RequestObservationState::OutputGeneration,
+            )
+        };
+        apply_fallback_observation_with_interval(&mut aggregator, &estimated, interval, false);
+        let exact = RequestObservation {
+            output_tokens: 8,
+            output_tokens_explicit: true,
+            output_tokens_from_chunk_usage: true,
+            state: RequestObservationState::Complete,
+            total_duration: seconds(3),
+            ..estimated
+        };
+        apply_fallback_observation_with_interval(&mut aggregator, &exact, interval, false);
+
+        let model = &aggregator.per_model["model-a"].metrics;
+        assert_eq!(model.chat_output_tps_samples.len(), 1);
+        assert_eq!(model.completed_request_keys.len(), 1);
+        assert_eq!(aggregator.snapshot("model-a").output_tps, 4.0);
+    }
+
+    #[test]
+    fn final_only_exact_usage_records_one_completed_sample() {
+        let mut aggregator = test_aggregator(StatsCollectorConfig::default());
+        let mut completed = trusted_completed_observation("req-final-only-exact");
+        completed.output_tokens = 6;
+        single_fallback_stats(&mut aggregator, &completed);
+
+        let model = &aggregator.per_model["model-a"].metrics;
+        assert_eq!(model.chat_output_tps_samples.len(), 1);
+        assert_eq!(model.completed_request_keys.len(), 1);
+        assert_eq!(aggregator.snapshot("model-a").output_tps, 3.0);
+    }
+
+    #[test]
+    fn estimated_terminal_output_records_one_sample_and_dedup_key() {
+        let mut aggregator = test_aggregator(StatsCollectorConfig::default());
+        single_fallback_stats(
+            &mut aggregator,
+            &completed_observation(20, 1, 8, seconds(1), seconds(3)),
+        );
+
+        let model = &aggregator.per_model["model-a"].metrics;
+        assert_eq!(model.completed_request_keys.len(), 1);
+        assert_eq!(
+            model
+                .chat_output_tps_samples
+                .iter()
+                .copied()
+                .collect::<Vec<_>>(),
+            vec![4.0]
+        );
+    }
 
     fallback_snapshot_test!(
         completed_request_stats_keep_exact_output_rate_formula,
         StatsCollectorConfig::default(),
         completed_observation(120, 6, 30, seconds(3), seconds(9));
-        last_mean_input_tps: 0.0, output_tps: 5.0, max_output_tps: 5.0
+        last_mean_input_tps: 40.0, output_tps: 5.0, max_output_tps: 5.0
     );
+
+    #[test]
+    fn fallback_output_tps_excludes_downstream_delivery_delay() {
+        let mut aggregator = test_aggregator(StatsCollectorConfig::default());
+        let observation = completed_observation(120, 6, 100, seconds(1), seconds(11));
+        let event = aggregator
+            .runtime_state
+            .transition_request_observation(observation);
+        let mut event = event_with_test_metadata(event);
+        event.upstream_duration = Some(seconds(2));
+
+        let stats = published_stats(aggregator.apply_fallback_observation(&event));
+
+        assert_stats!(stats; output_tps: 100.0, max_output_tps: 100.0);
+    }
 
     fallback_snapshot_test!(
         ignores_observations_below_duration_floor,
         config!(duration_floor: milliseconds(50)),
         completed_observation(20, 4, 8, milliseconds(10), milliseconds(20));
-        last_mean_input_tps: 0.0, output_tps: 0.0
+        last_mean_input_tps: 400.0, output_tps: 0.0
     );
 
     fallback_snapshot_test!(
@@ -2218,13 +3816,13 @@ mod tests {
     }
 
     fallback_snapshot_test!(
-        ignores_non_complete_observations,
+        failed_request_after_output_retains_input_work,
         StatsCollectorConfig::default(),
         RequestObservation {
             state: RequestObservationState::Failed,
             ..completed_observation(20, 4, 8, seconds(2), seconds(6))
         };
-        last_mean_input_tps: 0.0, output_tps: 0.0
+        last_mean_input_tps: 10.0, output_tps: 0.0
     );
 
     #[test]
@@ -2260,7 +3858,7 @@ mod tests {
             ..queued
         };
         let active_stats = single_fallback_stats(&mut aggregator, &generating);
-        assert_stats!(active_stats; queue_size: 0, queued_input_size: 0, num_running_queries: 1, total_query_input_size: 24, input_processing_queries: 0, output_generation_queries: 1, last_mean_input_tps: 0.0, output_tps: 8.0);
+        assert_stats!(active_stats; queue_size: 0, queued_input_size: 0, num_running_queries: 1, total_query_input_size: 24, input_processing_queries: 0, output_generation_queries: 1, last_mean_input_tps: 12.0, output_tps: 8.0);
     }
 
     #[test]
@@ -2292,7 +3890,7 @@ mod tests {
         };
         apply_fallback_observation(&mut aggregator, &queued);
         let stats = published_stats(apply_fallback_observation(&mut aggregator, &generating));
-        assert_stats!(stats; queue_size: 1, queued_input_size: 30, num_running_queries: 2, total_query_input_size: 50, last_mean_input_tps: 0.0, output_tps: 2.0);
+        assert_stats!(stats; queue_size: 1, queued_input_size: 30, num_running_queries: 2, total_query_input_size: 50, last_mean_input_tps: 10.0, output_tps: 2.0);
     }
 
     #[test]
@@ -2440,19 +4038,17 @@ mod tests {
     async fn stats_collector_publishes_mean_input_tps_from_completed_observations() {
         let config = config!(observation_channel_capacity: 16);
         let collector = RunningCollector::spawn(config, None, false);
-        for request_index in 0..5 {
-            collector.runtime_state.observe_request(identified(
-                RequestObservation {
-                    output_messages: 1,
-                    output_tokens: 2,
-                    time_to_first_output: Some(milliseconds(500)),
-                    time_to_first_token: Some(milliseconds(600)),
-                    total_duration: seconds(1),
-                    ..completed_observation(50, 1, 2, milliseconds(500), seconds(1))
-                },
-                format!("req-stats-openai-{request_index}"),
-            ));
-        }
+        observe_request_with_test_metadata(
+            &collector.runtime_state,
+            RequestObservation {
+                output_messages: 1,
+                output_tokens: 2,
+                time_to_first_output: Some(milliseconds(500)),
+                time_to_first_token: Some(milliseconds(600)),
+                total_duration: seconds(1),
+                ..completed_observation(50, 1, 2, milliseconds(500), seconds(1))
+            },
+        );
         tokio::task::yield_now().await;
         let stats = collector
             .wait_for_stats("mean input TPS should be published", |stats| {
@@ -2465,9 +4061,7 @@ mod tests {
     #[tokio::test]
     async fn stats_collector_bootstraps_input_tps_for_queue_admission() {
         let collector = RunningCollector::spawn_empty(StatsCollectorConfig::default(), None, false);
-        collector
-            .begin_configured_model("model-a", 2_200.0, false)
-            .await;
+        collector.begin_configured_model("model-a", 2_200.0).await;
         let stats = collector
             .wait_for_stats("bootstrap TPS stats should be published", |stats| {
                 stats.last_mean_input_tps == 2_200.0
@@ -2500,6 +4094,155 @@ mod tests {
         collector.handle.shutdown().await;
     }
 
+    #[tokio::test]
+    async fn queue_admission_skips_the_mismatch_check_while_the_input_tps_is_the_seed() {
+        let collector = RunningCollector::spawn_empty(StatsCollectorConfig::default(), None, false);
+        collector.begin_configured_model("model-a", 100.0).await;
+        let runtime = &collector.runtime_state;
+        let generation = runtime.current_generation("model-a").unwrap();
+        let required =
+            |request_id: &str, input_tokens| crate::request_observer::RequiredTunnelHeaders {
+                request_id: request_id.to_string(),
+                routing_key: None,
+                model_id: "model-a".to_string(),
+                priority: None,
+                input_tokens,
+                accepted_at: std::time::Instant::now(),
+            };
+        // Over the 10 s allowance at any rate this test reaches: 300 s at the
+        // seed, under 20 s once a 2,000 tok/s sample is in.
+        let _burst = runtime.track_request(&required("burst", 30_000));
+        let incoming = required("incoming", 144);
+        let _incoming = runtime.track_request(&incoming);
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(
+            stargate_protocol::tunnel_contract::HEADER_STARGATE_EXPECTED_QUEUE_MS,
+            "0".parse().unwrap(),
+        );
+        let evaluate = || {
+            runtime.evaluate_generation_queue_admission(
+                &crate::PylonQueueMismatchRetryConfig::default(),
+                &incoming,
+                Some(&generation),
+                &headers,
+            )
+        };
+        let seeded = evaluate();
+        assert_eq!(seeded.result_label(), "unmeasured_rate", "{seeded:?}");
+        assert_eq!(seeded.actual_ms(), Some(300_000));
+
+        observe_request_with_test_metadata(
+            runtime,
+            RequestObservation {
+                input_tokens: 1_000,
+                time_to_response_headers: Some(milliseconds(500)),
+                total_duration: milliseconds(500),
+                ..observation(
+                    RequestObservationEndpoint::Decisions,
+                    "completed-decision",
+                    RequestObservationState::Complete,
+                )
+            },
+        );
+        collector
+            .wait_for_stats("a completed request should measure input TPS", |stats| {
+                stats.last_mean_input_tps > 100.0
+            })
+            .await;
+        let measured = evaluate();
+        assert_eq!(measured.result_label(), "rejected", "{measured:?}");
+
+        // A calibration fallback replaces the generation with one at the seed.
+        assert!(runtime.retire_generation(&generation).is_some());
+        assert!(
+            collector
+                .handle
+                .control()
+                .retire_generation(&generation)
+                .await
+                .expect("collector should acknowledge retirement")
+        );
+        let fallback = ModelGeneration::new("model-a", 1);
+        assert!(runtime.begin_generation(fallback.clone()));
+        assert!(
+            collector
+                .handle
+                .control()
+                .begin_generation(
+                    fallback.clone(),
+                    ModelStatsInitialization::ConfiguredInputTps { input_tps: 100.0 }
+                )
+                .await
+                .expect("collector should acknowledge the fallback generation")
+        );
+        let _fallback_burst = runtime.track_request(&required("fallback-burst", 30_000));
+        let fallback_incoming = required("fallback-incoming", 144);
+        let _fallback_incoming = runtime.track_request(&fallback_incoming);
+        let reopened = runtime.evaluate_generation_queue_admission(
+            &crate::PylonQueueMismatchRetryConfig::default(),
+            &fallback_incoming,
+            Some(&fallback),
+            &headers,
+        );
+        assert_eq!(reopened.result_label(), "unmeasured_rate", "{reopened:?}");
+        collector.handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn concurrency_fallback_is_advertised_and_used_for_queue_admission() {
+        let collector = RunningCollector::spawn_empty(
+            StatsCollectorConfig {
+                fallback_max_engine_concurrency: NonZeroU64::new(2),
+                ..Default::default()
+            },
+            None,
+            false,
+        );
+        collector.begin_configured_model("model-a", 100.0).await;
+        let runtime = &collector.runtime_state;
+        let generation = runtime.current_generation("model-a").unwrap();
+        assert!(runtime.publish_generation(&generation));
+        assert_eq!(
+            runtime.advertised_models()["model-a"]
+                .stats
+                .as_ref()
+                .unwrap()
+                .max_engine_concurrency,
+            2
+        );
+        let required = |request_id: &str| crate::request_observer::RequiredTunnelHeaders {
+            request_id: request_id.to_string(),
+            routing_key: None,
+            model_id: "model-a".to_string(),
+            priority: None,
+            input_tokens: 100,
+            accepted_at: std::time::Instant::now(),
+        };
+        let mut prefill = runtime.track_request(&required("prefill"));
+        prefill.on_backend_submission();
+        let incoming = required("incoming");
+        let _incoming = runtime.track_request(&incoming);
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(
+            stargate_protocol::tunnel_contract::HEADER_STARGATE_EXPECTED_QUEUE_MS,
+            "0".parse().unwrap(),
+        );
+        let evaluate = || {
+            runtime.evaluate_generation_queue_admission(
+                &crate::PylonQueueMismatchRetryConfig::default(),
+                &incoming,
+                Some(&generation),
+                &headers,
+            )
+        };
+        assert_eq!(evaluate().actual_ms(), Some(0));
+        let pending = runtime.track_request(&required("pending"));
+        assert_eq!(evaluate().actual_ms(), Some(2_000));
+        drop(pending);
+        assert_eq!(evaluate().actual_ms(), Some(0));
+        collector.handle.shutdown().await;
+    }
+
     #[test]
     fn records_metrics_when_configured() {
         let metrics = PylonMetrics::new().expect("metrics should initialize");
@@ -2520,17 +4263,22 @@ mod tests {
             )
             .expect("test model stats should initialize");
         let observation = completed_observation(20, 2, 10, seconds(2), seconds(4));
-        for _ in 0..5 {
-            let updated_stats = apply_fallback_observation(&mut aggregator, &observation);
-            for (model_id, stats) in updated_stats {
-                publish_model_stats_update(&runtime_state, model_id, stats);
-            }
+        let mut event = aggregator
+            .runtime_state
+            .transition_request_observation(observation);
+        event = event_with_test_metadata(event);
+        event.input_tokens_explicit = true;
+        event.cached_input_tokens = Some(0);
+        let updated_stats = aggregator.apply_fallback_observation(&event);
+        for (model_id, stats) in updated_stats {
+            publish_model_stats_update(&runtime_state, model_id, stats);
         }
         let body = metrics.gather_text().expect("metrics should encode");
         assert!(body.contains(
-            r#"pylon_requests_total{model="model-a",routing_key="rk-1",status="complete"} 5"#
+            r#"pylon_requests_total{model="model-a",routing_key="rk-1",status="complete"} 1"#
         ));
         assert!(body.contains(r#"pylon_model_last_mean_input_tps{model="model-a"} 10"#));
+        assert!(body.contains(r#"pylon_model_max_input_tps{model="model-a"} 10"#));
         assert!(body.contains(r#"pylon_model_output_tps{model="model-a"} 5"#));
     }
 
@@ -2544,6 +4292,39 @@ mod tests {
             StatsAggregator::new(StatsCollectorConfig::default(), runtime_state)
                 .apply_kv_cache_stats(kv_cache_stats("model-b"))
                 .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn request_queued_as_the_collector_stops_returns_instead_of_hanging() {
+        let config = config!(observation_channel_capacity: 16);
+        let (runtime_state, observation_rx) = PylonRuntimeState::observed(
+            stargate_proto::pb::InferenceServerStatus::Active,
+            &[],
+            config.observation_channel_capacity,
+            None,
+        );
+        let collector = start_stats_collector(config, observation_rx, runtime_state);
+        let control = collector.control();
+        let generation = crate::runtime_state::ModelGeneration::new("model-a", 1);
+
+        // Stop the collector, then queue a command before it runs again. It
+        // checks its stop first, so it exits without answering the command.
+        let shutdown = collector.shutdown();
+        tokio::pin!(shutdown);
+        assert!(futures::poll!(&mut shutdown).is_pending());
+        let retire = control.retire_generation(&generation);
+        tokio::pin!(retire);
+        assert!(futures::poll!(&mut retire).is_pending());
+
+        let (retired, ()) = tokio::join!(
+            tokio::time::timeout(Duration::from_secs(1), retire),
+            shutdown
+        );
+        assert!(
+            retired
+                .expect("a request queued as the collector stops should not hang")
+                .is_err()
         );
     }
 
@@ -2566,10 +4347,7 @@ mod tests {
             control
                 .begin_generation(
                     first.clone(),
-                    ModelStatsInitialization::ConfiguredInputTps {
-                        input_tps: 100.0,
-                        pin: false,
-                    },
+                    ModelStatsInitialization::ConfiguredInputTps { input_tps: 100.0 },
                 )
                 .await
                 .expect("stats collector should acknowledge initialization")
@@ -2632,10 +4410,13 @@ mod tests {
             .current_generation("model-a")
             .expect("test generation should exist");
         for index in 0..5 {
-            runtime_state.observe_request(identified(
-                completed_observation(100, 1, 1, seconds(1), seconds(2)),
-                format!("calibration-{index}"),
-            ));
+            observe_request_with_test_metadata(
+                &runtime_state,
+                identified(
+                    completed_observation(100, 1, 1, seconds(1), seconds(2)),
+                    format!("calibration-{index}"),
+                ),
+            );
         }
         let collector = start_stats_collector(config, observation_rx, runtime_state);
 
@@ -2670,8 +4451,8 @@ mod tests {
         assert_eq!(
             aggregator.per_model["model-a"]
                 .metrics
-                .input_tps_distribution
-                .count,
+                .request_input_intervals
+                .len(),
             1,
             "the calibration observer must record the request before duplicate engine events arrive"
         );
@@ -2683,15 +4464,15 @@ mod tests {
         assert_eq!(
             aggregator.per_model["model-a"]
                 .metrics
-                .input_tps_distribution
-                .count,
+                .request_input_intervals
+                .len(),
             1,
             "repeated cumulative engine events must not double-count calibration traffic"
         );
 
         aggregator.stream("finished-calibration", (0, 0), false, Duration::ZERO);
         aggregator.stream("finished-calibration", (100, 0), true, seconds(1));
-        assert_eq!(aggregator.inner.request_counter_identity_count(), 2);
+        assert_eq!(aggregator.inner.request_counter_identity_count(), 1);
         assert_eq!(aggregator.inner.live_request_count(), 0);
 
         assert!(
@@ -2813,5 +4594,379 @@ mod tests {
         let body = metrics.gather_text().expect("metrics should encode");
         assert!(body.contains(r#"pylon_model_last_mean_input_tps{model="model-a"} 10"#));
         assert!(!body.contains(r#"pylon_model_last_mean_input_tps{model="model-a"} 999"#));
+    }
+
+    /// Bound for each step of the tests below that waits on the collector.
+    const COLLECTOR_STEP_TIMEOUT: Duration = seconds(5);
+
+    async fn bounded<F: Future>(step: &str, future: F) -> F::Output {
+        tokio::time::timeout(COLLECTOR_STEP_TIMEOUT, future)
+            .await
+            .unwrap_or_else(|_| panic!("{step} did not finish within {COLLECTOR_STEP_TIMEOUT:?}"))
+    }
+
+    /// How the collector ends after it has answered every command sent to it.
+    #[derive(Clone, Copy, Debug)]
+    enum CollectorEnding {
+        /// The collector sees its stop and returns.
+        Stop,
+        /// Dropping the handle aborts the collector task.
+        Abort,
+    }
+
+    #[tokio::test]
+    async fn replies_sent_before_the_collector_ends_are_returned() {
+        // Each reply and the collector's end are both ready when the request
+        // polls again. Repeat, so a request that picks between them at random
+        // fails: 8 rounds, 2 endings and 3 requests make 48 picks.
+        for round in 0..8 {
+            for ending in [CollectorEnding::Stop, CollectorEnding::Abort] {
+                // Room for one queued command, so the begin is queued and the
+                // snapshot and the retire wait to send.
+                let RunningCollector {
+                    runtime_state,
+                    handle: collector,
+                    ..
+                } = RunningCollector::spawn_empty(
+                    config!(observation_channel_capacity: 1),
+                    None,
+                    false,
+                );
+                let control = collector.control();
+                let generation = ModelGeneration::new("model-a", 1);
+                assert!(runtime_state.begin_generation(generation.clone()));
+
+                let begin = control.begin_generation(
+                    generation.clone(),
+                    ModelStatsInitialization::ConfiguredInputTps { input_tps: 100.0 },
+                );
+                let snapshot = control.flush_and_snapshot(&generation);
+                let retire = control.retire_generation(&generation);
+                tokio::pin!(begin, snapshot, retire);
+                assert!(futures::poll!(&mut begin).is_pending());
+                assert!(futures::poll!(&mut snapshot).is_pending());
+                assert!(futures::poll!(&mut retire).is_pending());
+
+                // The collector reads commands in order, so it has answered
+                // all three once this later request returns.
+                let later = bounded(
+                    "a later request",
+                    control.flush_and_snapshot(&ModelGeneration::new("model-b", 1)),
+                )
+                .await;
+                assert!(
+                    matches!(later, Ok(None)),
+                    "the collector should be running: {later:?}"
+                );
+                // flume hands a waiting sender's message to the receiver
+                // without polling that sender again. The snapshot and the
+                // retire rely on this, and flume does not document it.
+                assert!(
+                    control.tx.is_empty(),
+                    "flume no longer hands a waiting sender's command to the collector, \
+                     so the snapshot and the retire were not answered"
+                );
+
+                match ending {
+                    CollectorEnding::Stop => bounded("the stop", collector.shutdown()).await,
+                    CollectorEnding::Abort => drop(collector),
+                }
+                bounded("the collector's end", control.exited.cancelled()).await;
+
+                let begun = futures::poll!(&mut begin);
+                assert!(
+                    matches!(begun, Poll::Ready(Ok(true))),
+                    "round {round}, {ending:?}: answered begin: {begun:?}"
+                );
+                let snapshotted = futures::poll!(&mut snapshot);
+                assert!(
+                    matches!(
+                        &snapshotted,
+                        Poll::Ready(Ok(Some(stats))) if stats.last_mean_input_tps == 100.0
+                    ),
+                    "round {round}, {ending:?}: answered snapshot: {snapshotted:?}"
+                );
+                let retired = futures::poll!(&mut retire);
+                assert!(
+                    matches!(retired, Poll::Ready(Ok(true))),
+                    "round {round}, {ending:?}: answered retire: {retired:?}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn replies_sent_as_the_collector_exits_on_its_own_are_returned() {
+        // 12 rounds and 3 requests, so a request that picks between its reply
+        // and the collector's exit at random fails.
+        for round in 0..12 {
+            let (observation_tx, observation_rx) = flume::bounded::<RequestObservationEvent>(1);
+            let runtime_state =
+                PylonRuntimeState::new(stargate_proto::pb::InferenceServerStatus::Active, &[]);
+            let mut collector = start_stats_collector(
+                config!(observation_channel_capacity: 16),
+                observation_rx,
+                runtime_state.clone(),
+            );
+            let control = collector.control();
+            let generation = ModelGeneration::new("model-a", 1);
+            assert!(runtime_state.begin_generation(generation.clone()));
+
+            let begin = control.begin_generation(
+                generation.clone(),
+                ModelStatsInitialization::ConfiguredInputTps { input_tps: 100.0 },
+            );
+            let snapshot = control.flush_and_snapshot(&generation);
+            let retire = control.retire_generation(&generation);
+            tokio::pin!(begin, snapshot, retire);
+            assert!(futures::poll!(&mut begin).is_pending());
+            assert!(futures::poll!(&mut snapshot).is_pending());
+            assert!(futures::poll!(&mut retire).is_pending());
+
+            // With its only observation sender gone, the collector answers the
+            // queued commands, which it reads first, and then exits on its own.
+            drop(observation_tx);
+            bounded("the collector's exit", collector.wait_for_exit())
+                .await
+                .expect("the collector should exit without a panic");
+            assert!(
+                control.exited.is_cancelled(),
+                "the exit token should be cancelled once the collector task ends"
+            );
+            // The channel keeps a command the collector never read.
+            assert!(
+                control.tx.is_empty(),
+                "the collector exited before it read every queued command"
+            );
+
+            let begun = futures::poll!(&mut begin);
+            assert!(
+                matches!(begun, Poll::Ready(Ok(true))),
+                "round {round}: answered begin: {begun:?}"
+            );
+            let snapshotted = futures::poll!(&mut snapshot);
+            assert!(
+                matches!(
+                    &snapshotted,
+                    Poll::Ready(Ok(Some(stats))) if stats.last_mean_input_tps == 100.0
+                ),
+                "round {round}: answered snapshot: {snapshotted:?}"
+            );
+            let retired = futures::poll!(&mut retire);
+            assert!(
+                matches!(retired, Poll::Ready(Ok(true))),
+                "round {round}: answered retire: {retired:?}"
+            );
+        }
+    }
+
+    /// How long the collector's exit token stays locked while the reply lands.
+    const EXIT_LOCK_HOLD: Duration = milliseconds(100);
+
+    /// Bound for each handoff between the threads of the test below.
+    const HANDOFF_TIMEOUT: Duration = seconds(5);
+
+    const REQUEST_NOT_POLLED: u8 = 0;
+    const REQUEST_IN_POLL: u8 = 1;
+    const REQUEST_POLLED: u8 = 2;
+
+    /// Waker for a child of the collector's exit token.
+    ///
+    /// tokio-util 0.7 wakes a child token's waiters from the parent's `cancel`
+    /// while it holds the parent's lock, and the parent's `is_cancelled` takes
+    /// that lock. `CancellationToken` does not document either. The test below
+    /// records whether the request was still in its poll when the reply
+    /// landed, and fails with a message naming this dependency if it never is.
+    struct ReplyWhileExitLocked {
+        poll_again: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>>,
+        reply: std::sync::Mutex<Option<oneshot::Sender<bool>>>,
+        request: Arc<std::sync::atomic::AtomicU8>,
+        replied_during_poll: std::sync::atomic::AtomicBool,
+    }
+
+    impl Wake for ReplyWhileExitLocked {
+        fn wake(self: Arc<Self>) {
+            self.wake_by_ref();
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            // This runs inside the token's cancel. It must not panic: the
+            // test's own assertions report failures.
+            let Some(poll_again) = self.poll_again.lock().ok().and_then(|mut slot| slot.take())
+            else {
+                return;
+            };
+            let _ = poll_again.send(());
+            // The requester finds no reply yet, then waits on the token's lock.
+            std::thread::sleep(EXIT_LOCK_HOLD);
+            let in_poll =
+                || self.request.load(std::sync::atomic::Ordering::SeqCst) == REQUEST_IN_POLL;
+            let started_before = in_poll();
+            if let Some(reply) = self.reply.lock().ok().and_then(|mut slot| slot.take()) {
+                let _ = reply.send(true);
+            }
+            self.replied_during_poll.store(
+                started_before && in_poll(),
+                std::sync::atomic::Ordering::SeqCst,
+            );
+        }
+    }
+
+    #[test]
+    fn reply_sent_while_the_request_checks_the_collector_exit_is_returned() {
+        // A collector on another worker can reply and exit after a request has
+        // looked for its reply but before it checks whether the collector
+        // exited. Hold the exit token's lock across that window, then reply.
+        let mut skipped = Vec::new();
+        for _ in 0..5 {
+            let (tx, rx) = flume::bounded(1);
+            let exited = CancellationToken::new();
+            let control = StatsCollectorControl {
+                tx,
+                exited: exited.clone(),
+                shutdown_started: CancellationToken::new(),
+                ended_by_shutdown: Arc::new(AtomicBool::new(false)),
+            };
+            let request_state = Arc::new(std::sync::atomic::AtomicU8::new(REQUEST_NOT_POLLED));
+            let (polled_tx, polled_rx) = std::sync::mpsc::channel();
+            let (poll_again_tx, poll_again_rx) = std::sync::mpsc::channel();
+            let requester = std::thread::spawn({
+                let request_state = Arc::clone(&request_state);
+                move || {
+                    let generation = ModelGeneration::new("model-a", 1);
+                    let mut request = std::pin::pin!(control.retire_generation(&generation));
+                    let mut context = Context::from_waker(Waker::noop());
+                    let first = request.as_mut().poll(&mut context);
+                    let _ = polled_tx.send(first.is_pending());
+                    poll_again_rx.recv_timeout(HANDOFF_TIMEOUT).ok()?;
+                    request_state.store(REQUEST_IN_POLL, std::sync::atomic::Ordering::SeqCst);
+                    let result = request.as_mut().poll(&mut context);
+                    request_state.store(REQUEST_POLLED, std::sync::atomic::Ordering::SeqCst);
+                    Some(result)
+                }
+            });
+            assert!(
+                polled_rx
+                    .recv_timeout(HANDOFF_TIMEOUT)
+                    .expect("the requester should poll once"),
+                "the first poll should wait for the reply"
+            );
+            let Ok(StatsCollectorCommand::Retire { reply, .. }) = rx.try_recv() else {
+                panic!("the retire command should be queued");
+            };
+            let child = exited.child_token();
+            let lock_holder = Arc::new(ReplyWhileExitLocked {
+                poll_again: std::sync::Mutex::new(Some(poll_again_tx)),
+                reply: std::sync::Mutex::new(Some(reply)),
+                request: Arc::clone(&request_state),
+                replied_during_poll: std::sync::atomic::AtomicBool::new(false),
+            });
+            let waker = Waker::from(Arc::clone(&lock_holder));
+            let mut child_cancelled = std::pin::pin!(child.cancelled());
+            assert!(
+                child_cancelled
+                    .as_mut()
+                    .poll(&mut Context::from_waker(&waker))
+                    .is_pending()
+            );
+
+            exited.cancel();
+            let result = requester
+                .join()
+                .expect("the requester should not panic")
+                .expect(
+                    "cancelling the exit token did not wake its child, so the request was \
+                     never polled again: tokio-util's CancellationToken changed",
+                );
+            if !lock_holder
+                .replied_during_poll
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                // The request was not in its poll when the reply landed, so
+                // this run did not open the window. Try again.
+                skipped.push(result);
+                continue;
+            }
+            assert!(
+                matches!(result, Poll::Ready(Ok(true))),
+                "the request should return the reply sent before the exit: {result:?}"
+            );
+            return;
+        }
+        panic!(
+            "the reply never landed while the request was in its poll, so the window \
+             was never opened. tokio-util's CancellationToken may no longer hold the \
+             parent's lock while it wakes a child. Results: {skipped:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn stats_collector_stop_panic_during_shutdown_is_not_a_clean_shutdown() {
+        let (_observation_tx, observation_rx) = flume::bounded(1);
+        let collector = start_stats_collector(
+            StatsCollectorConfig {
+                kv_cache_poll_interval: Duration::ZERO,
+                ..StatsCollectorConfig::default()
+            },
+            observation_rx,
+            PylonRuntimeState::default(),
+        );
+        let control = collector.control();
+
+        let error = collector
+            .shutdown_reporting_panic()
+            .await
+            .expect_err("the collector panic should be returned");
+        assert!(error.to_string().contains("period"));
+        assert!(
+            !control.ended_by_shutdown().await,
+            "a panic during shutdown must remain an abnormal collector exit"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn stats_collector_stop_abort_during_shutdown_is_not_a_clean_shutdown() {
+        let (_observation_tx, observation_rx) = flume::bounded(1);
+        let collector = start_stats_collector(
+            StatsCollectorConfig::default(),
+            observation_rx,
+            PylonRuntimeState::default(),
+        );
+        let control = collector.control();
+        tokio::task::yield_now().await;
+        // A shutdown timeout aborts the task. On this runtime the abort lands
+        // before the collector can take its stop path.
+        collector.task.abort();
+
+        collector
+            .shutdown_reporting_panic()
+            .await
+            .expect_err("an aborted collector must not report a clean shutdown");
+        assert!(
+            !control.ended_by_shutdown().await,
+            "an abort during shutdown must remain an abnormal collector exit"
+        );
+    }
+
+    #[tokio::test]
+    async fn stats_collector_stop_keeps_engine_stats_channel_open_while_handle_exists() {
+        let config = StatsCollectorConfig {
+            kv_cache_poll_interval: Duration::ZERO,
+            ..StatsCollectorConfig::default()
+        };
+        let (stats_update_tx, stats_update_rx) = stats_aggregator_update_channel(&config);
+        let (_observation_tx, observation_rx) = flume::bounded(1);
+        let mut collector = start_stats_collector_with_engine_stats(
+            config,
+            observation_rx,
+            Some(stats_update_rx),
+            PylonRuntimeState::default(),
+        );
+
+        let exit = collector.wait_for_exit().await;
+        assert!(matches!(exit, Err(error) if error.is_panic()));
+        stats_update_tx
+            .try_send(StatsAggregatorUpdate::EnableOpenAiFallback)
+            .expect("the collector handle should keep the engine stats channel open");
     }
 }

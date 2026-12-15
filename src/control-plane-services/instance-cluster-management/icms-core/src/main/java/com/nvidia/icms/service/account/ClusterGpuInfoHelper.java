@@ -16,6 +16,7 @@
  */
 package com.nvidia.icms.service.account;
 
+import com.nvidia.icms.configuration.bean.CapacityGatingProperties;
 import com.nvidia.icms.configuration.bean.IcmsConfigurationProperties;
 import com.nvidia.icms.inbound.rest.model.CloudHealthStatus;
 import com.nvidia.icms.inbound.rest.model.InstanceTypeDetails;
@@ -23,7 +24,7 @@ import com.nvidia.icms.inbound.rest.model.account.InstanceTypeAvailabilityRespon
 import com.nvidia.icms.inbound.rest.model.account.InstanceTypeAvailabilityResponse.NodeType;
 import com.nvidia.icms.inbound.rest.model.byoc.NodeTypeEnum;
 import com.nvidia.icms.outbound.cassandra.byoc.ClusterRepository;
-import com.nvidia.icms.outbound.cassandra.byoc.entity.ClusterByGroupIdAndIdEntity;
+import com.nvidia.icms.outbound.cassandra.byoc.entity.ClusterEntity;
 import com.nvidia.icms.outbound.cassandra.byoc.entity.InstanceTypeV5Udt;
 import com.nvidia.icms.outbound.cassandra.cloudhealth.entity.CloudHealthEntity;
 import com.nvidia.icms.outbound.cassandra.cloudhealth.entity.GpuCapacity;
@@ -56,6 +57,7 @@ import static com.nvidia.icms.service.byoc.ClustersService.toReadyClusterInfo;
 public class ClusterGpuInfoHelper {
 
     private final IcmsConfigurationProperties icmsConfigurationProperties;
+    private final CapacityGatingProperties capacityGatingProperties;
     private final ClusterTargetingHelper clusterTargetingHelper;
     private final ReservationProcessor reservationProcessor;
     private final InstanceLifecycleHelper instanceLifecycleHelper;
@@ -257,7 +259,7 @@ public class ClusterGpuInfoHelper {
 
     public Set<ReadyClusterInfo> getReadyClusterInfo(@NotNull String ncaId) {
 
-        Set<ClusterByGroupIdAndIdEntity> allClusters = new HashSet<>(
+        Set<ClusterEntity> allClusters = new HashSet<>(
                 clusterTargetingHelper.getWildCardAllowedClusterCachedInfo());
 
         if (!ncaId.equals(ClusterRepository.WILDCARD)) {
@@ -274,7 +276,7 @@ public class ClusterGpuInfoHelper {
         // No-op when icms.gpu-allowed-nca-ids is empty or the GPU is not listed (existing behavior);
         readyClusterInfoSet.removeIf(rci ->
                 computePlatformService.isComputePlatformProvider(rci.getClusterProvider())
-                        && !icmsConfigurationProperties.isNcaAllowedForGpu(rci.getGpu(), ncaId));
+                        && !capacityGatingProperties.isNcaAllowedForGpu(rci.getGpu(), ncaId));
 
         return readyClusterInfoSet;
     }

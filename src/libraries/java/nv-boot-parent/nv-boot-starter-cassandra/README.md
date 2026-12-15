@@ -33,9 +33,9 @@ Add to your application's `pom.xml`:
 ## Configuration
 
 Set `spring.cassandra.ssl.bundle` to the **same name** as the PEM bundle under
-`spring.ssl.bundle.pem` (examples below use `cassandra-ssl`). 
+`spring.ssl.bundle.pem` (examples below use `cassandra-ssl`).
 
-For a **local plaintext** cluster, either do not set `spring.cassandra.ssl.enabled` or 
+For a **local plaintext** cluster, either do not set `spring.cassandra.ssl.enabled` or
 set it to `spring.cassandra.ssl.enabled=false`. In such a scenario, the starter still registers the
 refreshable `cassandraSession` without requiring `spring.cassandra.ssl.bundle` to be configured.
 
@@ -157,7 +157,7 @@ spans:
 
 ### Opt-out: expose a `RefreshingCqlSessionObservabilityProperties` bean
 
-The library follows the "app-owned properties bean" convention - 
+The library follows the "app-owned properties bean" convention -
 `com.nvidia.boot.cassandra.configuration.RefreshingCqlSessionObservabilityProperties`:
 
 - **Bean absent** (default): treated as if `enabled=true`. `cqlSession` is wrapped with observability.
@@ -206,6 +206,7 @@ This opt-out is a **short-term** fix.
 The longer-term goal is to make the reactive and sync observation layers coexist on the same `CqlSession` without producing duplicate observations.
 
 This requires:
+
 1. Remove `ObservationRegistry` from `RefreshingCqlSession` -> internal `delegate` is always the raw driver session
 2. Make `RefreshingCqlSession` a non-primary bean under a qualified name (e.g. `refreshingCassandraSession`)
 3. Keep `cassandraSession` as the `@Primary @Bean` name (preserving today's by-type and by-name injection behavior), but explicitly wrap `@Qualifier("refreshingCassandraSession")` `ObservableCqlSessionFactory.wrap(refreshingCassandraSession, registry)`
@@ -222,9 +223,9 @@ This requires:
 
 `CassandraAutoConfiguration` imports the following `@Configuration` classes (this order):
 
-`CassandraConverterConfiguration` → `CassandraAdvancedConfiguration` →
-`CassandraHealthConfiguration` → `CassandraMetricsConfiguration` →
-`CassandraSslBundleConfiguration`.
+`CassandraConverterConfiguration` -> `CassandraAdvancedConfiguration` ->
+`CassandraHealthConfiguration` -> `CassandraMetricsConfiguration` ->
+`CassandraSessionLivenessConfiguration` -> `CassandraSslBundleConfiguration`.
 
 ### CassandraConverterConfiguration
 
@@ -238,6 +239,20 @@ This requires:
 |------|------|-------------|
 | `advancedProperties` | `DriverConfigLoaderBuilderCustomizer` (`@Primary`) | Binds `spring.cassandra.advanced.*` properties to the DataStax Java Driver. |
 
+#### Retry policies
+
+Select a retry policy with `spring.cassandra.advanced.retry-policy.class`
+(env var `SPRING_CASSANDRA_ADVANCED_RETRY_POLICY_CLASS`).
+
+| Class | Behavior |
+|-------|----------|
+| `com.nvidia.boot.cassandra.retry.NextHostRetryPolicy` (default in the services) | Retries once on the next host: read timeout without data, write timeout, unavailable, aborted request, error response. |
+| `com.nvidia.boot.cassandra.retry.RangeReadRetryPolicy` (selected by the nvcf-service and api-keys ncp profiles) | Extends `NextHostRetryPolicy` and also retries once on the next host a read timeout that has data but fewer responses than required (range reads / index lookups). |
+
+Other services keep `NextHostRetryPolicy`. Select `RangeReadRetryPolicy` in a
+service when you need additional Cassandra resilience, for example to ride out
+the loss of a replica.
+
 ### CassandraHealthConfiguration
 
 | Bean | Type | Description |
@@ -249,6 +264,65 @@ This requires:
 | Bean | Type | Description |
 |------|------|-------------|
 | `configLoaderBuilderCustomizer` | `DriverConfigLoaderBuilderCustomizer` | Registers Micrometer as the driver metrics factory, `TaggingMetricIdGenerator`, and the enabled session/node metric lists from `spring.cassandra.session-metrics` and `spring.cassandra.node-metrics`. **Only created when at least one of those lists is non-empty** (see [Driver metrics](#driver-metrics)). |
+
+### CassandraSessionLivenessConfiguration
+
+| Bean | Type | Description |
+|------|------|-------------|
+| `cassandraSessionHealthIndicator` | `CassandraSessionLivenessIndicator` | Registers the `cassandraSession` health contributor, a liveness check for a session that stays broken after Cassandra recovers. |
+
+The `cassandra` contributor fails whenever Cassandra is unavailable. Every
+replica shares Cassandra, so listing it in liveness restarts all replicas
+during an outage. Keep `cassandra` in readiness and use `cassandraSession` for
+liveness.
+
+A background thread runs `SELECT release_version FROM system.local` on the
+application session every `check-interval`. When that query fails, the check
+reads the session's connection pools, and if none of them has a connection,
+opens a new session with the application's driver settings and runs the same
+query:
+
+| Application query | Application pools | New session | Result |
+|-------------------|-------------------|-------------|--------|
+| Succeeds | Not read | Not run | UP |
+| Fails | A pool has a connection | Not run | UP. The session is congested or slow, not stuck. |
+| Fails | Cannot be read | Not run | UP. Unknown never counts toward a restart. |
+| Fails | No pool has a connection | Fails | UP. Cassandra is unavailable, so a restart cannot help. |
+| Fails | No pool has a connection | Succeeds | UP until this has lasted `grace-period`, then DOWN. |
+
+Only the last row continues the grace period; every other result resets it.
+The pool count excludes the driver's control connection. The check detects the
+known stuck mode, a session with no pool connections, and not every way a
+session can fail. A session whose pool connections keep opening and failing
+resets the grace period each time one opens, so the check does not restart
+it. The health endpoint reads the last result and does not wait on Cassandra. The new session turns off schema metadata and driver
+metrics, so the check adds little load and leaves the application's driver
+metrics unchanged. If the application has no unique `CqlSession`, the check
+always reports UP.
+
+The check runs in every service that uses this starter. It affects restarts
+only when the service lists it in the liveness group:
+
+```yaml
+management:
+  endpoint:
+    health:
+      group:
+        liveness:
+          include:
+            - livenessState
+            - cassandraSession
+```
+
+| Property | Default | Description |
+|----------|---------|-------------|
+| `app.cassandra.session-liveness.enabled` | `true` | `false` stops the checks. `cassandraSession` stays registered and always reports UP, so health groups that list it stay valid. |
+| `app.cassandra.session-liveness.grace-period` | `3m` | How long the application session must keep failing while a new session succeeds before the check reports DOWN. |
+| `app.cassandra.session-liveness.check-interval` | `30s` | Time between checks. |
+
+Setting `enabled=false` removes Cassandra from liveness decisions. It does not
+restore the earlier behavior of listing `cassandra` in liveness. Other
+contributors in the liveness group still apply.
 
 ### CassandraSslBundleConfiguration
 

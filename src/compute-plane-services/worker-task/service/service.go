@@ -33,15 +33,15 @@ import (
 	"github.com/spf13/viper"
 	"go.uber.org/zap"
 
-	"github.com/NVIDIA/nvcf/src/libraries/go/lib/pkg/nvkit/config"
-	"github.com/NVIDIA/nvcf/src/libraries/go/lib/pkg/nvkit/logs"
-	"github.com/NVIDIA/nvcf/src/libraries/go/lib/pkg/nvkit/tracing"
-	sharedTypes "github.com/NVIDIA/nvcf/src/libraries/go/worker/types"
-	"github.com/NVIDIA/nvcf/src/libraries/go/worker/utils"
+	"github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/nvkit/config"
+	"github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/nvkit/logs"
+	"github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/nvkit/tracing"
+	sharedTypes "github.com/dsx-ai-factory/nvcf/src/libraries/go/worker/types"
+	"github.com/dsx-ai-factory/nvcf/src/libraries/go/worker/utils"
 
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/worker-task/configs"
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/worker-task/internal/types"
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/worker-task/internal/worker"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/worker-task/configs"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/worker-task/internal/types"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/worker-task/internal/worker"
 )
 
 // ------------------------------------------------------------------------
@@ -50,6 +50,13 @@ const (
 	withHttpServer    = true
 	withoutHttpServer = false
 )
+
+var workerEnvAliases = map[string][]string{
+	"TASK_ID":     {"NVCT_TASK_ID"},
+	"TASK_NAME":   {"NVCT_TASK_NAME"},
+	"NCA_ID":      {"NVCT_NCA_ID"},
+	"INSTANCE_ID": {"NVCT_INSTANCE_ID"},
+}
 
 // ------------------------------------------------------------------------
 
@@ -87,9 +94,9 @@ func NewRootCommand(ctx context.Context, logger *logs.ZapLogger, startupTime tim
 			if err != nil {
 				return sharedTypes.NewInternalError(err)
 			}
-			cmd.Flags().VisitAll(func(flag *pflag.Flag) {
-				v.MustBindEnv(flag.Name)
-			})
+			if err := bindWorkerConfigEnvs(v, cmd.Flags()); err != nil {
+				return sharedTypes.NewInternalError(err)
+			}
 
 			v.SetDefault("NVCT_RESULT_HANDLING_STRATEGY", "NONE")
 
@@ -149,6 +156,20 @@ func NewRootCommand(ctx context.Context, logger *logs.ZapLogger, startupTime tim
 	}
 
 	return rootCmd
+}
+
+func bindWorkerConfigEnvs(v *viper.Viper, flags *pflag.FlagSet) error {
+	var bindErr error
+	flags.VisitAll(func(flag *pflag.Flag) {
+		if bindErr != nil {
+			return
+		}
+
+		envNames := append([]string{flag.Name}, workerEnvAliases[flag.Name]...)
+		bindArgs := append([]string{flag.Name}, envNames...)
+		bindErr = v.BindEnv(bindArgs...)
+	})
+	return bindErr
 }
 
 func viperDecoderConfig() viper.DecoderConfigOption {

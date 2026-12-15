@@ -145,6 +145,7 @@ public class FunctionDeploymentService {
     private final JsonMapper jsonMapper;
     private final WorkerNatsService workerNatsService;
     private final RegistryArtifactService artifactService;
+    private final FunctionStatusTransitionService functionStatusTransitionService;
 
     // Function deployment is created by the admin.
     @SneakyThrows
@@ -200,6 +201,7 @@ public class FunctionDeploymentService {
         FunctionDeploymentEntity deployment;
         List<GpuSpecificationEntity> gpuSpecEntities;
 
+        Optional<FunctionStatusTransitionService.Transition> transition;
         try {
             var gpuSpecDtoMap = buildUuidGpuSpecificationDtoMap(deploymentRequest);
             deployment = functionMapperService.toFunctionDeploymentEntity(
@@ -228,13 +230,12 @@ public class FunctionDeploymentService {
             // functions_deployment_v2 and gpu_specifications in one batch.
             deploymentBatchWriter.createDeployment(
                     new FunctionDeploymentContext(deployment, gpuSpecEntities));
+            var newStatus = DEPLOYING;
             if (isZeroScaling) {
                 log.info(MESG_ZERO_SCALE, functionId, functionVersionId);
-                function.setFunctionStatus(ACTIVE);
-            } else {
-                function.setFunctionStatus(DEPLOYING);
+                newStatus = ACTIVE;
             }
-            functionsRepository.insert(function);
+            transition = functionStatusTransitionService.persist(function, deploymentId, newStatus);
         } catch (Exception ex) {
             var mesg = format(MESG_FAILED_CREATE_DEPLOYMENT,
                               functionId, functionVersionId, status, ex.getMessage());
@@ -265,11 +266,13 @@ public class FunctionDeploymentService {
         log.info(MESG_FUNCTION_DEPLOYMENT_OPERATION,
                  functionId, functionVersionId, deploymentId, "Created deployment");
 
-        return functionMapperService.toFunctionDeploymentDto(
+        var result = functionMapperService.toFunctionDeploymentDto(
                 new FunctionDeploymentContext(deployment, gpuSpecEntities),
                 function.getFunctionStatus(), function.getFunctionName(),
                 gpuSpecificationService.getInstanceTypesQuietly(
                         ncaId, getFunctionContainerType(function)));
+        functionStatusTransitionService.publish(transition);
+        return result;
     }
 
     // When a deployment is deleted, the status of the function changes to INACTIVE. Also,
@@ -293,14 +296,36 @@ public class FunctionDeploymentService {
                 functionDeploymentLookupService.getDeploymentContextByVersionIdOrThrow(
                         functionVersionId)
                 .deployment();
+        return deleteFunctionDeployment(function, deployment, payloadBuilder, graceful);
+    }
+
+    // Deletes a function deployment when one exists. This is used by function deletion,
+    // which must also support deployments that were already deleted or never deployed.
+    public void deleteFunctionDeploymentIfPresent(
+            FunctionEntity function,
+            AuditEventPayload.Builder payloadBuilder) {
+        var versionId = function.getFunctionVersionId();
+        functionDeploymentLookupService.getDeploymentContextByVersionId(versionId)
+                .map(FunctionDeploymentContext::deployment)
+                .ifPresent(deployment -> deleteFunctionDeployment(function, deployment,
+                                                                   payloadBuilder, false));
+    }
+
+    private FunctionDto deleteFunctionDeployment(
+            FunctionEntity function,
+            FunctionDeploymentEntity deployment,
+            AuditEventPayload.Builder payloadBuilder,
+            boolean graceful) {
         var functionJsonBefore = jsonMapper.valueToTree(function);
+        var functionId = function.getFunctionId();
+        var functionVersionId = function.getFunctionVersionId();
 
         log.info(MESG_FUNCTION_OPERATION, functionId, functionVersionId, "Deleting deployment");
 
         try {
             // Mark function as INACTIVE to stop accepting new jobs/tasks for this version.
-            function.setFunctionStatus(INACTIVE);
-            functionsRepository.insert(function);
+            var transition = functionStatusTransitionService.persist(
+                    function, deployment.getDeploymentId(), INACTIVE);
 
             // The current default behavior for deleting a deployment is ungraceful as we whack the
             // queue and the workers. In the future, when we get the opportunity to break backward
@@ -317,11 +342,12 @@ public class FunctionDeploymentService {
                                                                    function, deployment);
             } else {
                 // Only audit Function status update. The deployment will be deleted in the
-                // async GracefulCleanDeploymentTask and the corresponding audit log will be
+                // GracefulDeploymentCleanupService and the corresponding audit log will be
                 // created from there.
                 functionAuditService.auditFunctionUpdate(payloadBuilder, functionJsonBefore,
                                                          function);
             }
+            functionStatusTransitionService.publish(transition);
         } catch (Exception ex) {
             var mesg = format(MESG_FAILED_DELETE_DEPLOYMENT,
                               functionId, functionVersionId, ex.getMessage());
@@ -333,13 +359,9 @@ public class FunctionDeploymentService {
         return functionMapperService.toFunctionDto(function, Optional.empty(), Optional.empty());
     }
 
-    /**
-     * Forcefully deletes function's deployment which includes corresponding NATS queues,
-     * the Workers, and the entry from the functions_deployment_v2 table.
-     *
-     * @param functionVersionId Version id of the function whose deployment is to be deleted
-     */
-    public void forceDeleteFunctionDeployment(UUID functionVersionId) {
+    // Forcefully deletes function's deployment which includes corresponding NATS queues,
+    // the Workers, and the entry from the functions_deployment_v2 table.
+    private void forceDeleteFunctionDeployment(UUID functionVersionId) {
         deleteFunctionRequestQueue(functionVersionId);
         var deploymentOpt = functionDeploymentLookupService
                 .getDeploymentContextByVersionId(functionVersionId)
@@ -458,17 +480,17 @@ public class FunctionDeploymentService {
                                 func -> BUSY_STATUSES.contains(func.getFunctionStatus()))
                         .orElseThrow(() -> {
                             var mesg = format(MESG_FUNCTION_NOT_BUSY_TO_ACTIVATE, functionId,
-                                    functionVersionId);
+                                              functionVersionId);
                             log.error(mesg);
                             return new IllegalArgumentException(mesg);
                         });
         var jsonBefore = jsonMapper.valueToTree(function);
 
-        function.setFunctionStatus(ACTIVE);
-        functionsRepository.insert(function);
+        var transition = functionStatusTransitionService.persist(function, deploymentId, ACTIVE);
 
         var summary = SUMMARY_ACTIVATE_FUNCTION.formatted(functionId, functionVersionId);
         functionAuditService.auditFunctionUpdate(summary, STATE_ACTIVATED, jsonBefore, function);
+        functionStatusTransitionService.publish(transition);
         log.info(MESG_FUNCTION_DEPLOYMENT_OPERATION, functionId, functionVersionId,
                  deploymentId, "Activating");
         return function;
@@ -484,11 +506,12 @@ public class FunctionDeploymentService {
         // Once we set the function status to ERROR we'll no longer attempt to
         // clean its deployment. Org Admin should delete the deployment to reset
         // the function's status to ACTIVE.
-        function.setFunctionStatus(FunctionStatus.ERROR);
-        functionsRepository.insert(function);
+        var transition = functionStatusTransitionService.persist(
+                function, deploymentId, FunctionStatus.ERROR);
 
         var summary = SUMMARY_ERROR_FUNCTION.formatted(functionId, functionVersionId);
         functionAuditService.auditFunctionUpdate(summary, STATE_ERROR, jsonBefore, function);
+        functionStatusTransitionService.publish(transition);
         log.info(MESG_FUNCTION_DEPLOYMENT_OPERATION, functionId, functionVersionId,
                  deploymentId, "Error");
         return function;
@@ -505,17 +528,17 @@ public class FunctionDeploymentService {
                                 func -> BUSY_STATUSES.contains(func.getFunctionStatus()))
                         .orElseThrow(() -> {
                             var mesg = format(MESG_FUNCTION_NOT_BUSY_TO_DEGRADING, functionId,
-                                    functionVersionId);
+                                              functionVersionId);
                             log.error(mesg);
                             return new IllegalArgumentException(mesg);
                         });
         var jsonBefore = jsonMapper.valueToTree(function);
 
-        function.setFunctionStatus(DEGRADING);
-        functionsRepository.insert(function);
+        var transition = functionStatusTransitionService.persist(function, deploymentId, DEGRADING);
 
         var summary = SUMMARY_DEGRADING_FUNCTION.formatted(functionId, functionVersionId);
         functionAuditService.auditFunctionUpdate(summary, STATE_DEGRADING, jsonBefore, function);
+        functionStatusTransitionService.publish(transition);
         log.info(MESG_FUNCTION_DEPLOYMENT_OPERATION, functionId, functionVersionId,
                  deploymentId, "Degrading");
         return function;
@@ -532,17 +555,17 @@ public class FunctionDeploymentService {
                                 func -> BUSY_STATUSES.contains(func.getFunctionStatus()))
                         .orElseThrow(() -> {
                             var mesg = format(MESG_FUNCTION_NOT_BUSY_TO_DEGRADED, functionId,
-                                    functionVersionId);
+                                              functionVersionId);
                             log.error(mesg);
                             return new IllegalArgumentException(mesg);
                         });
         var jsonBefore = jsonMapper.valueToTree(function);
 
-        function.setFunctionStatus(DEGRADED);
-        functionsRepository.insert(function);
+        var transition = functionStatusTransitionService.persist(function, deploymentId, DEGRADED);
 
         var summary = SUMMARY_DEGRADED_FUNCTION.formatted(functionId, functionVersionId);
         functionAuditService.auditFunctionUpdate(summary, STATE_DEGRADED, jsonBefore, function);
+        functionStatusTransitionService.publish(transition);
         log.info(MESG_FUNCTION_DEPLOYMENT_OPERATION, functionId, functionVersionId,
                  deploymentId, "Degraded");
         return function;
@@ -564,11 +587,11 @@ public class FunctionDeploymentService {
                         });
         var jsonBefore = jsonMapper.valueToTree(function);
 
-        function.setFunctionStatus(INACTIVE);
-        functionsRepository.insert(function);
+        var transition = functionStatusTransitionService.persist(function, deploymentId, INACTIVE);
 
         var summary = SUMMARY_INACTIVATE_FUNCTION.formatted(functionId, functionVersionId);
         functionAuditService.auditFunctionUpdate(summary, STATE_INACTIVE, jsonBefore, function);
+        functionStatusTransitionService.publish(transition);
         log.info(MESG_FUNCTION_DEPLOYMENT_OPERATION, functionId, functionVersionId,
                  deploymentId, "Inactivating");
         return function;

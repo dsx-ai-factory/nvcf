@@ -292,7 +292,7 @@ icms:
 
   api-keys:
     url: http://localhost:9097
-    namespace: nvcfsis
+    namespace: icms
     package-name: apikey
     policy-name: allow
 
@@ -315,8 +315,6 @@ icms:
   async-wild-card-cache-update-task-schedule-duration: PT20S
   wild-card-stale-cached-data-valid-duration-in-sec: 60
   cluster-group-instance-type-usage-filtering-enabled: true
-  gpu-v5-population-task-enabled: false
-  gpus-v-5-population-task-lock-ttl-in-seconds: 14400
   include-custom-public-clusters-in-account-info-apis: true
   # This should not be more than 10, code will override it to 10 is set higher than 10
   sqs-batch-size: 5
@@ -419,15 +417,15 @@ icms:
   spot-post-reserved-exhaustion-for-function-enabled: false # Feature flag to enable spot usage after reservation is exhausted for functions
 
   nats:
-    nats-enabled: false
+    enabled: false
     nats-url: nats://localhost:4222
+    max-pool-size: 8
     create-nats-streams: true
-    create-nats-consumers: false
     connection-timeout: 10s
     ping-interval: 5s
     reconnect-wait: 1s # Increasing it to avoid slow down
     reconnect-jitter: 1s
-    reconnect-allowed: true
+    unlimited-reconnects: true
     force-reconnect-flush: 5s
     delay-between-messages: 100ms
     message-ttl: 96h
@@ -449,7 +447,6 @@ icms:
 
   byoc:
     env: default
-    queue-name-format: "q_gdn_spot_byoc_%s.fifo"
     # todo: update batch account as per requirement, setting initial value as 10
     instance-batch-count: 10
     cloud-health-ttl-for-byoc-in-sec: 900
@@ -468,7 +465,6 @@ icms:
       - dummy-static-zone-nca-id: STATIC-ZONE
       - static-on-prem-cluster-nca-id: dummy-on-prem-cluster-id
     model-caching-enabled: false
-    authorized-nca-id-update-enabled: false
     # 1000 * 1000 * 1000
     cache-byte-division-factor: 1000000000
     # 1Gi

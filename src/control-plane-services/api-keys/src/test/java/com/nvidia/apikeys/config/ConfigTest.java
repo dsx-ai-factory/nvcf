@@ -17,7 +17,7 @@
 
 package com.nvidia.apikeys.config;
 
-import static org.assertj.core.api.AssertionsForClassTypes.assertThat;
+import static org.assertj.core.api.Assertions.assertThat;
 
 import com.nvidia.apikeys.App;
 import com.nvidia.apikeys.config.IntegrationTestConfiguration.TestCleanerExtension;
@@ -56,6 +56,24 @@ class ConfigTest extends BaseIntegrationTest {
                 .isEqualTo("92f5fb39-0b6b-4472-9b88-0575870294c0");
 
         assertThat(environment.getProperty("kv.private-key-jwks.keys")).isNotEmpty();
+    }
+
+    @Test
+    void serviceIdMapShouldContainRegisteredServices() {
+        assertThat(environment.getProperty("apikeys.service-id-map.nvcf"))
+                .isEqualTo("nvidia-cloud-functions-ncp-service-id-aketm");
+        assertThat(environment.getProperty("apikeys.service-id-map.nvct"))
+                .isEqualTo("nvidia-cloud-tasks-ncp-service-id-nvcttasks");
+        assertThat(environment.getProperty("apikeys.service-id-map.event-ledger"))
+                .isEqualTo("event-ledger");
+    }
+
+    @Test
+    void legacyServiceIdsShouldBindForEachCanonicalServiceId() {
+        assertThat(nakProperties.getLegacyServiceIds())
+                .containsEntry("cloud-functions", "nvidia-cloud-functions-ncp-service-id-aketm")
+                .containsEntry("cloud-tasks", "nvidia-cloud-tasks-ncp-service-id-nvcttasks")
+                .containsEntry("event-ledger", "nvidia-event-ledger-ncp-service-id-ckozoh6f");
     }
 
     @Test

@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # Pull base image (public nvcr.io image)
-FROM nvcr.io/nvidia/distroless/java:25-jdk-v4.0.8
+FROM nvcr.io/nvidia/distroless/java:25-jdk-v4.2.4@sha256:0e764e30328b21bfb1b5ef035fb8e36cb440c70e1c6b50b61180e12063042b1b
 
 # Add the service jar
 ARG APP_JAR=target/app.jar
@@ -25,4 +25,5 @@ ENV ULIMIT_FLAG=1
 ENV JAVA_TOOL_OPTIONS="-XX:+PrintFlagsFinal -XX:InitialRAMPercentage=60 -XX:MaxRAMPercentage=60 -XX:+EnableDynamicAgentLoading"
 
 WORKDIR /home/app
+USER 1000:1000
 CMD ["java", "-jar", "/usr/share/app.jar"]

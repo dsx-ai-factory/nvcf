@@ -21,19 +21,20 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"os"
 	"strings"
 	"sync/atomic"
 	"time"
 
-	"github.com/NVIDIA/nvcf/src/libraries/go/lib/pkg/core"
-	nvcffndsclient "github.com/NVIDIA/nvcf/src/libraries/go/lib/pkg/fnds/client"
-	cmnhttp "github.com/NVIDIA/nvcf/src/libraries/go/lib/pkg/http"
-	"github.com/NVIDIA/nvcf/src/libraries/go/lib/pkg/icms-translate/translate/common"
-	"github.com/NVIDIA/nvcf/src/libraries/go/lib/pkg/nvkit/tracing"
-	nvcaconfig "github.com/NVIDIA/nvcf/src/libraries/go/lib/pkg/types/nvca/config"
-	"github.com/NVIDIA/nvcf/src/libraries/go/lib/pkg/version"
+	"github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/core"
+	nvcffndsclient "github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/fnds/client"
+	cmnhttp "github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/http"
+	"github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/icms-translate/translate/common"
+	"github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/nvkit/tracing"
+	nvcaconfig "github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/types/nvca/config"
+	"github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/version"
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
 	"github.com/prometheus/client_golang/prometheus"
@@ -46,6 +47,7 @@ import (
 	oteltrace "go.opentelemetry.io/otel/trace"
 	"go.opentelemetry.io/otel/trace/noop"
 	v1 "k8s.io/api/core/v1"
+	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -53,32 +55,34 @@ import (
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/util/workqueue"
 
-	nvcaauth "github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/internal/auth"
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/internal/kubeclients"
-	nvcalogging "github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/internal/logging"
-	nvcametrics "github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/internal/metrics"
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/internal/metrics/clientmetrics"
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/internal/metrics/semconv/msgsemconv"
-	mscontroller "github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/internal/miniservice"
-	nvcaotel "github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/internal/otel"
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/internal/util/k8sutil"
-	nvcainternaltranslate "github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/internal/util/translate"
-	nvcav2beta1 "github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/apis/nvca/v2beta1"
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/client/clientset/versioned/scheme"
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/featureflag"
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/nodefeatures"
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/nvca/enforce"
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/nvca/enforce/hostisolation"
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/nvca/enforce/kaischeduler"
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/nvca/enforce/kata"
-	nvcaerrors "github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/nvca/errors"
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/nvca/fnds"
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/nvca/health"
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/queue"
-	natsqueue "github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/queue/nats"
-	queuesqs "github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/queue/sqs"
-	nvcastorage "github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/storage"
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/types"
+	nvcaauth "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/auth"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/clustervalidator"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/kubeclients"
+	nvcalogging "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/logging"
+	nvcametrics "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/metrics"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/metrics/clientmetrics"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/metrics/semconv/msgsemconv"
+	mscontroller "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/miniservice"
+	nvcaotel "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/otel"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/util/k8sutil"
+	nvcainternaltranslate "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/util/translate"
+	nvcav2beta1 "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/apis/nvca/v2beta1"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/client/clientset/versioned/scheme"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/featureflag"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/nodefeatures"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/nvca/byoofederation"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/nvca/enforce"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/nvca/enforce/hostisolation"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/nvca/enforce/kaischeduler"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/nvca/enforce/kata"
+	nvcaerrors "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/nvca/errors"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/nvca/fnds"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/nvca/health"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/queue"
+	natsqueue "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/queue/nats"
+	queuesqs "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/queue/sqs"
+	nvcastorage "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/storage"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/types"
 )
 
 const (
@@ -86,6 +90,8 @@ const (
 
 	ICMSRequestAckMaxGoroutines                   = 20
 	ICMSInstanceRequestStatusUpdatesMaxGoroutines = 20
+
+	heartbeatCapacityCheckKey = "capacity-check"
 )
 
 // Controller tick types.
@@ -364,8 +370,9 @@ type ICMSClientInterface interface {
 type Agent struct {
 	*AgentOptions
 
-	metricsName    string
-	newKubeClients func(ctx context.Context, path string) (*kubeclients.KubeClients, error)
+	metricsName               string
+	newKubeClients            func(ctx context.Context, path string) (*kubeclients.KubeClients, error)
+	newBackendK8sCacheBuilder func() *BackendK8sCacheBuilder
 
 	// clientMetricsShutdown releases the OTel MeterProvider that backs outbound
 	// client metrics. It is a no-op when client metrics are disabled.
@@ -381,9 +388,13 @@ type Agent struct {
 	backendk8scache    *BackendK8sCache
 	backendHealthCache health.StatusCache
 
-	// gpuMonitor monitors GPU availability and controls queue processing
-	// when GracefulNoGPU feature flag is enabled.
-	gpuMonitor *GPUMonitor
+	// Accessed only by the heartbeat worker. Failed requests must not advance this snapshot.
+	lastReportedGPUUsage map[types.GPUName]types.GPUResource
+
+	// gpuRegistration coordinates GPU availability, ICMS registration, and
+	// queue readiness when GracefulNoGPU is enabled. It also serializes all
+	// registration and credential-refresh operations.
+	gpuRegistration gpuRegistrationManager
 
 	startControllerManager func(context.Context, *kubeclients.KubeClients) error
 
@@ -408,6 +419,8 @@ type Agent struct {
 	// selfDestruct tracks if self-destruct has been triggered by ICMS.
 	// When true, the agent stops all ICMS communication.
 	selfDestruct *atomic.Bool
+	// Claim teardown before starting its goroutine, while status reporting remains enabled.
+	selfDestructStarted atomic.Bool
 }
 
 func (o *AgentOptions) sanitizedString() string {
@@ -563,11 +576,13 @@ func NewAgent(ctx context.Context, opts *AgentOptions) (*Agent, error) {
 	nvcaotel.SetDefaultAttributes(opts.GetOTelAttributes())
 
 	// Initialize the default metrics
+	clusterValidatorEnabled, _ := clustervalidator.Enabled()
 	metricsOpts := []nvcametrics.DefaultMetricsOption{
 		nvcametrics.WithEventErrorTotalDefaultEvents(append(getAgentEvents(), getNVCAMetricEvents()...)),
 		nvcametrics.WithContainerCrashAndRestartTotalDefaultContainerNames(GetDefaultWorkloadContainerNamesToWatch()),
 		nvcametrics.WithKataRuntimeIsolationEnabled(opts.FeatureFlagFetcher.IsAttributeEnabled(featureflag.AttrKataRuntimeIsolation)),
 		nvcametrics.WithMaintenanceMode(opts.MaintenanceMode),
+		nvcametrics.WithClusterValidatorEnabled(clusterValidatorEnabled),
 	}
 	if opts.MetricsRegisterer != nil {
 		metricsOpts = append(metricsOpts, nvcametrics.WithRegisterer(opts.MetricsRegisterer))
@@ -598,6 +613,7 @@ func NewAgent(ctx context.Context, opts *AgentOptions) (*Agent, error) {
 	}
 
 	a.newKubeClients = defaultNewKubeClients
+	a.newBackendK8sCacheBuilder = NewBackendk8sCacheBuilder
 	a.icmsClient = NewICMSClientWithHostHeaderOverride(ctx, opts.ClusterID, opts.EffectiveICMSURL(), opts.ICMSHostHeaderOverride, tokenFetcher, a.tracer, icmsHTTPOpts...)
 	a.instStatusThreadPool = pool.New().WithMaxGoroutines(ICMSInstanceRequestStatusUpdatesMaxGoroutines)
 	a.ackThreadPool = pool.New().WithMaxGoroutines(ICMSRequestAckMaxGoroutines)
@@ -787,7 +803,17 @@ func (a *Agent) startEventProcessDispatchers(ctx context.Context, events <-chan 
 		for {
 			select {
 			// Pull from the ticker queue and push to the event-specific queue.
-			case ev := <-events:
+			case ev, open := <-events:
+				// A closed channel yields a nil event immediately and forever.
+				// Without this the dispatcher dereferences that nil, panicking
+				// the agent, and spins on the closed channel until it does.
+				if !open {
+					log.Info("Event channel closed, stopping event dispatcher")
+					return
+				}
+				if ev == nil {
+					continue
+				}
 				if queue, ok := a.resourceEventWorkerQueues[ev.Kind]; ok {
 					if ev.ObjectMetaKey != "" {
 						queue.Add(ev.ObjectMetaKey)
@@ -915,6 +941,57 @@ func (a *Agent) RegisterWithICMS(ctx context.Context) (*types.ICMSRegistrationRe
 	return res, nil
 }
 
+// Delays between attempts of the initial ICMS registration. The cap matches the 60s
+// registration sync.
+var (
+	initialICMSRegistrationRetryInterval = 10 * time.Second
+	maxICMSRegistrationRetryInterval     = time.Minute
+)
+
+// registerWithICMSRetrying calls RegisterWithICMS until it succeeds, fails with an
+// error that retrying cannot fix, or ctx is done. A failed initial registration, such
+// as an ICMS 409 for an instance type that still has active instances, fails the same
+// way after a restart, so exiting would only crash-loop. Start arms readiness after
+// registration, so the replica stays NotReady while it retries. With the Recreate
+// strategy (GracefulNoGPU) no previous replica keeps serving meanwhile; the operator
+// rejects configuration changes that would cause the 409 before the rollout.
+func (a *Agent) registerWithICMSRetrying(ctx context.Context) (*types.ICMSRegistrationResponse, error) {
+	return retryICMSRegistration(ctx, a.RegisterWithICMS)
+}
+
+func retryICMSRegistration(
+	ctx context.Context,
+	register func(context.Context) (*types.ICMSRegistrationResponse, error),
+) (*types.ICMSRegistrationResponse, error) {
+	log := core.GetLogger(ctx)
+	backoff := newGPURegistrationRetryBackoff(initialICMSRegistrationRetryInterval, maxICMSRegistrationRetryInterval)
+	for {
+		res, err := register(ctx)
+		if err == nil {
+			return res, nil
+		}
+		// An attempt cut short by shutdown is not worth a retry warning.
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		// Other client errors, such as bad credentials or a malformed request,
+		// fail the same way on every attempt.
+		if code := nvcaerrors.GetHTTPStatusCode(err); code >= 400 && code < 500 &&
+			code != http.StatusConflict && code != http.StatusTooManyRequests {
+			return nil, err
+		}
+		delay := backoff.next()
+		log.WithError(err).Warnf("Failed to register with ICMS, retrying in %s", delay)
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, ctx.Err()
+		case <-timer.C:
+		}
+	}
+}
+
 func (a *Agent) registerWithICMS(ctx context.Context, regBackendGPUs []types.RegistrationGPU) (*types.ICMSRegistrationResponse, error) {
 	log := core.GetLogger(ctx)
 	k8sVersion := a.K8sVersion
@@ -940,7 +1017,12 @@ func (a *Agent) registerWithICMS(ctx context.Context, regBackendGPUs []types.Reg
 	nvcametrics.FromContext(ctx).RecordUpstreamRequest(nvcametrics.UpstreamOperationRegister, err)
 	if err != nil {
 		log.WithError(err).WithField("req", rreq).Error("Register with ICMS")
-		return nil, fmt.Errorf("register with ICMS: %v", err)
+		if nvcaerrors.GetHTTPStatusCode(err) == http.StatusConflict {
+			if hint := a.backendk8scache.overheadRemovedInstanceTypesHint(ctx); hint != "" {
+				return nil, fmt.Errorf("register with ICMS: %w; %s", err, hint)
+			}
+		}
+		return nil, fmt.Errorf("register with ICMS: %w", err)
 	}
 
 	if err := a.backendk8scache.StoreICMSRegistrationResponse(ctx, res); err != nil {
@@ -1069,6 +1151,8 @@ func (a *Agent) Start(ctx context.Context) error {
 	health.HTTPAddReadinessRoute(server.Router, a.readinessCheckGetter)
 	// Provides /version
 	server.AddVersionRoute(ctx)
+	// Provides /info
+	server.AddInfoRoute(ctx)
 	// Provides /metrics
 	nvcametrics.AddMetricsRoute(server.Router, log, nvcametrics.FromContext(ctx).GetDefaultLabelPairs(), "nvca")
 	// Provides /livez
@@ -1111,23 +1195,12 @@ func (a *Agent) Start(ctx context.Context) error {
 		return err
 	}
 
-	// Start the cluster-validator summary reconciler. This watches the
-	// well-known summary ConfigMap in the operator/validator namespace
-	// and republishes its content as Prometheus metrics on the agent's
-	// /metrics endpoint. Failures here are non-fatal — metrics are an
-	// SLI, not a gate.
-	if a.metrics != nil {
-		validatorNS := resolveValidatorSummaryNamespace()
-		validatorReconciler := NewValidatorSummaryReconciler(k8sclients.K8s, validatorNS, a.metrics)
-		if startErr := validatorReconciler.Start(ctx); startErr != nil {
-			log.WithError(startErr).Warn("cluster-validator summary reconciler failed to start; metrics will be unavailable")
-		}
-	}
+	a.startValidatorSummaryReconciler(ctx, k8sclients.K8s)
 
 	infraOverheadGetter := enforce.NewInfraOverheadGetter(a.FeatureFlagFetcher, a.Config, enforce.GetRuntimeClassK8sClient(k8sclients.K8s))
 
 	log.Info("Configuring backendk8scache")
-	backendk8scache, _, err := NewBackendk8sCacheBuilder().
+	backendk8scache, _, err := a.newBackendK8sCacheBuilder().
 		WithConfig(a.Config).
 		WithClusterProvider(a.CloudProvider).
 		WithClusterRegion(a.ClusterRegion).
@@ -1161,6 +1234,9 @@ func (a *Agent) Start(ctx context.Context) error {
 		WithInfraOverheadGetter(infraOverheadGetter).
 		WithSecretMirrorConfig(a.SecretMirrorSourceNamespace, a.SecretMirrorLabelSelector).
 		WithEnvOverrides(a.FunctionEnvOverrides, a.TaskEnvOverrides).
+		WithNotFoundInstanceStatusReporter(func(ctx context.Context, reqID, instanceID string) error {
+			return a.handleNotFoundInstanceStatusSyncAction(ctx, reqID, instanceID, ICMSInstanceReconcileTerminateAndUpdate)
+		}).
 		Start(ctx)
 	if err != nil {
 		log.WithError(err).Error("Failed to configure the Backend K8s Cache")
@@ -1189,11 +1265,20 @@ func (a *Agent) Start(ctx context.Context) error {
 			if nodeInformer := a.backendk8scache.GetNodeInformer(); nodeInformer != nil {
 				gpuMonitorOpts = append(gpuMonitorOpts, WithNodeInformer(nodeInformer))
 			}
-			a.gpuMonitor = NewGPUMonitor(nfClient, gpuMonitorOpts...)
+			gpuMonitor := NewGPUMonitor(nfClient, gpuMonitorOpts...)
 			// Check initial GPU availability
 			gpus, gpuErr := nfClient.GetAllBackendGPUs(ctx)
 			hasGPUs := gpuErr == nil && len(gpus) > 0
-			a.gpuMonitor.SetHasGPUs(hasGPUs)
+			gpuMonitor.SetHasGPUs(hasGPUs)
+			a.gpuRegistration.configureGracefulNoGPU(
+				gpuMonitor,
+				hasGPUs,
+				a.GPUPollInterval,
+				func(registrationCtx context.Context) error {
+					_, registrationErr := a.RegisterWithICMS(registrationCtx)
+					return registrationErr
+				},
+			)
 			if hasGPUs {
 				log.Info("GPUs found during startup, proceeding normally")
 			} else {
@@ -1206,8 +1291,10 @@ func (a *Agent) Start(ctx context.Context) error {
 	statusUpdaters := []health.ComponentStatusGetter{a.backendk8scache}
 
 	// Add GPU monitor to status updaters for readiness checks when GracefulNoGPU is enabled
-	if a.gpuMonitor != nil {
-		statusUpdaters = append(statusUpdaters, a.gpuMonitor)
+	if a.gpuRegistration.enabled() {
+		statusUpdaters = append(statusUpdaters, a.gpuRegistration.monitor)
+		statusUpdaters = append(statusUpdaters,
+			health.GetComponentStatusFunc(a.gpuRegistration.getRegistrationStatus))
 	}
 	if a.FeatureFlagFetcher.IsAttributeEnabled(featureflag.AttrHostIsolation) {
 		statusUpdaters = append(statusUpdaters, hostisolation.NewStatusGetter(
@@ -1225,6 +1312,10 @@ func (a *Agent) Start(ctx context.Context) error {
 	if a.FeatureFlagFetcher.IsFeatureFlagEnabled(&featureflag.HelmSharedStorage.FeatureFlag) {
 		statusUpdaters = append(statusUpdaters, nvcastorage.NewSMBCSIDriverHealthCheck(k8sclients.K8s.StorageV1().CSIDrivers()))
 	}
+	if checker := a.newBYOOFederationChecker(); checker != nil {
+		statusUpdaters = append(statusUpdaters, checker)
+		go checker.Run(ctx)
+	}
 	a.backendHealthCache = health.NewBackendStatusCache(a.MinHealthcheckRefreshWait, statusUpdaters...)
 
 	// Pause until NVCA is initially healthy
@@ -1235,10 +1326,13 @@ func (a *Agent) Start(ctx context.Context) error {
 
 	// Skip waiting for healthy status when GracefulNoGPU is enabled with no GPUs.
 	// In this case, readiness will report not-ready until GPUs appear, but liveness will pass.
-	skipHealthWait := a.gpuMonitor != nil && !a.gpuMonitor.HasGPUs()
+	skipHealthWait := a.gpuRegistration.enabled() && !a.gpuRegistration.hasGPUs()
 
 	if skipHealthWait {
 		log.Warn("GracefulNoGPU enabled with no GPUs - skipping health wait, readiness will report not-ready")
+		if _, refreshErr := a.backendHealthCache.RefreshStatus(ctx); refreshErr != nil {
+			log.WithError(refreshErr).Warn("Failed to prime health status while waiting for GPUs; continuing startup")
+		}
 	} else {
 		log.WithFields(logrus.Fields{
 			"interval": healthInterval,
@@ -1251,7 +1345,7 @@ func (a *Agent) Start(ctx context.Context) error {
 	}
 
 	// Check if we should defer ICMS registration (no GPUs with GracefulNoGPU enabled).
-	skipInitialRegistration := a.gpuMonitor != nil && !a.gpuMonitor.HasGPUs()
+	skipInitialRegistration := a.gpuRegistration.enabled() && !a.gpuRegistration.hasGPUs()
 	var res *types.ICMSRegistrationResponse
 	if skipInitialRegistration {
 		log.Warn("No GPUs available - deferring ICMS registration until GPUs are detected")
@@ -1265,10 +1359,13 @@ func (a *Agent) Start(ctx context.Context) error {
 			},
 		}
 	} else {
-		// Register with ICMS after health.
+		// Register with ICMS after health. This blocks until registration
+		// succeeds, fails with an error retrying cannot fix, or ctx is done;
+		// readiness is armed only afterwards, so a rolling update does not cut
+		// over to this replica while it retries.
 		log.Info("Registering with ICMS")
 		var regErr error
-		res, regErr = a.RegisterWithICMS(ctx)
+		res, regErr = a.registerWithICMSRetrying(ctx)
 		if regErr != nil {
 			log.WithError(regErr).Error("Failed to register with ICMS")
 			return regErr
@@ -1397,35 +1494,15 @@ func (a *Agent) Start(ctx context.Context) error {
 
 	// If GracefulNoGPU is enabled and we started without GPUs, pause the queue manager
 	// and set up callbacks to handle GPU availability changes
-	if a.gpuMonitor != nil {
-		if !a.gpuMonitor.HasGPUs() {
+	if a.gpuRegistration.enabled() {
+		a.gpuRegistration.setQueueManager(a.queueManager)
+		if !a.gpuRegistration.hasGPUs() {
 			log.Warn("Starting with queue manager paused due to no GPUs")
 			a.queueManager.Pause()
 		}
 
-		// Set up GPU state change callback
-		a.gpuMonitor.SetOnGPUStateChange(func(callbackCtx context.Context, hasGPUs bool) {
-			callbackLog := core.GetLogger(callbackCtx)
-			if hasGPUs {
-				callbackLog.Info("GPUs detected - resuming queue manager and registering with ICMS")
-				// Resume queue processing
-				a.queueManager.Resume()
-				// Register/re-register with ICMS to update GPU inventory.
-				if _, regErr := a.RegisterWithICMS(callbackCtx); regErr != nil {
-					callbackLog.WithError(regErr).Error("Failed to register with ICMS after GPUs became available")
-				} else {
-					callbackLog.Info("Successfully registered with ICMS after GPUs became available")
-				}
-			} else {
-				callbackLog.Warn("GPUs no longer available - pausing queue manager")
-				// Pause queue processing (allows termination messages, blocks creation)
-				a.queueManager.Pause()
-			}
-		})
-
-		// Start the GPU monitor polling loop
 		log.Info("Starting GPU monitor")
-		a.gpuMonitor.Start(ctx)
+		a.gpuRegistration.start(ctx)
 	}
 
 	// Evict all workloads once during startup if in CordonAndDrainMaintenance mode
@@ -1501,11 +1578,16 @@ func (a *Agent) apply(ctx context.Context, ev *core.Event) {
 		case EventTickRenewICMSCredentials:
 			err = a.RenewICMSQueueCreds(ctx)
 		case EventTickUpdateHeartbeat:
-			err = a.PutNVCAStatusUpdate(ctx)
+			err = a.putNVCAStatusUpdate(ctx, ev.ObjectMetaKey == heartbeatCapacityCheckKey)
 		case EventTickSyncSQSQueue:
 			err = a.queueManager.SyncQueues(ctx)
 		case EventTickSyncICMSRequestStatus:
 			err = a.PostICMSInstanceRequestStatusUpdates(ctx)
+			// Status posts run asynchronously. Recheck on each tick so either ordering of
+			// pod deletion and termination reporting eventually publishes released capacity.
+			if q := a.resourceEventWorkerQueues[EventTickUpdateHeartbeat]; q != nil {
+				q.Add(heartbeatCapacityCheckKey)
+			}
 		case EventTickSyncICMSRequests:
 			err = a.backendk8scache.SyncAllICMSRequests(ctx)
 		case EventTickAcknowledgeRequest:
@@ -1534,17 +1616,74 @@ func (a *Agent) apply(ctx context.Context, ev *core.Event) {
 	}
 }
 
+// newBYOOFederationChecker returns a checker for the configured BYOO platform
+// metrics federation target, or nil when there is nothing to check: BYOO is
+// off, federation is disabled, or the collector uses its default target.
+func (a *Agent) newBYOOFederationChecker() *byoofederation.Checker {
+	if !a.FeatureFlagFetcher.IsFeatureFlagEnabled(featureflag.BYOObservability) {
+		return nil
+	}
+	target := byoofederation.Target(a.Config.Agent.BYOOOTelCollector.PlatformMetricsFederation)
+	if target == "" {
+		return nil
+	}
+	return byoofederation.NewChecker(target, a.metrics)
+}
+
 func (a *Agent) PutNVCAStatusUpdate(ctx context.Context) error {
+	return a.putNVCAStatusUpdate(ctx, false)
+}
+
+func (a *Agent) putNVCAStatusUpdate(ctx context.Context, capacityOnly bool) error {
+	trigger := "periodic"
+	if capacityOnly {
+		trigger = "capacity"
+		usage, err := a.backendk8scache.getGPUUsageStats(ctx)
+		if nvcaerrors.IsNotExist(err) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if !a.gpuAvailabilityIncreased(usage) {
+			return nil
+		}
+	}
+	log := core.GetLogger(ctx).WithField("heartbeat_trigger", trigger)
+
 	a.backendk8scache.UpdateSchedulerWorkloadMetrics(ctx)
 
 	agentHealth, err := a.backendHealthCache.RefreshStatus(ctx)
 	if err != nil {
 		return err
 	}
+	// Health checks can observe new allocations. Take the outgoing snapshot after
+	// they finish, including when RefreshStatus returned a cached health result.
+	gpuUsage, err := a.backendk8scache.getGPUUsageStats(ctx)
+	switch {
+	case nvcaerrors.IsNotExist(err):
+		if capacityOnly {
+			return nil
+		}
+		gpuUsage = map[types.GPUName]types.GPUResource{}
+		agentHealth.Status = types.HealthStatusUnhealthy
+	case err != nil:
+		if capacityOnly {
+			return err
+		}
+		// Keep publishing, but do not advertise cached free capacity as healthy
+		// when the current allocation could not be determined.
+		log.WithError(err).Warn("Reporting unhealthy heartbeat with cached GPU usage")
+		gpuUsage = agentHealth.GPUUsage
+		agentHealth.Status = types.HealthStatusUnhealthy
+	}
+	if capacityOnly && !a.gpuAvailabilityIncreased(gpuUsage) {
+		return nil
+	}
 	req := &types.HealthStatusRequest{
 		UpgradeStatus:       a.backendk8scache.getNVCAUpgradeStatus(ctx),
 		Status:              agentHealth.Status,
-		GPUUsage:            agentHealth.GPUUsage,
+		GPUUsage:            gpuUsage,
 		ClusterOwnerNCAID:   a.NCAId,
 		NVCAAgentVersion:    a.NVCAAgentVersion,
 		NVCAOperatorVersion: a.NVCAOperatorVersion,
@@ -1558,12 +1697,14 @@ func (a *Agent) PutNVCAStatusUpdate(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	a.lastReportedGPUUsage = maps.Clone(gpuUsage)
 
 	// Handle response action from ICMS with CLI flag overrides.
-	log := core.GetLogger(ctx).WithFields(logrus.Fields{
+	log = log.WithFields(logrus.Fields{
 		"rpc":    "Agent.PutNVCAStatusUpdate",
 		"action": response.Action,
 	})
+	log.Info("Published NVCA heartbeat")
 
 	shouldTriggerSelfDestruct := false
 
@@ -1581,7 +1722,7 @@ func (a *Agent) PutNVCAStatusUpdate(ctx context.Context) error {
 		}
 	}
 
-	if shouldTriggerSelfDestruct {
+	if shouldTriggerSelfDestruct && a.selfDestructStarted.CompareAndSwap(false, true) {
 		// Trigger self-destruct in a separate goroutine to avoid blocking the heartbeat
 		go func() {
 			// Use a new context to avoid cancellation issues
@@ -1595,6 +1736,15 @@ func (a *Agent) PutNVCAStatusUpdate(ctx context.Context) error {
 	}
 
 	return nil
+}
+
+func (a *Agent) gpuAvailabilityIncreased(usage map[types.GPUName]types.GPUResource) bool {
+	for name, resource := range usage {
+		if resource.Available() > a.lastReportedGPUUsage[name].Available() {
+			return true
+		}
+	}
+	return false
 }
 
 func (a *Agent) SyncPeriodicInstanceStatuses(ctx context.Context) error {
@@ -1670,8 +1820,8 @@ func (a *Agent) PutICMSRequestAcknowledgement(ctx context.Context) error {
 			req.Spec.CreationMsgInfo.InstanceCount,
 			req.Spec.GetTraceContext())
 		if err != nil {
-			a.backendk8scache.eventRecorder.Eventf(req, v1.EventTypeWarning,
-				string(types.EventCategoryInstanceStatusUpdate), "Acknowledgement failed: %v", err)
+			a.backendk8scache.EmitICMSEventf(req, v1.EventTypeWarning,
+				string(types.EventCategoryInstanceStatusUpdate), "Acknowledgement failed: %v", nil, err)
 			log.WithError(err).Error("Failed to acknowledge request")
 
 			// If it has only been five minutes since the request was created, and a 404 is return, retry
@@ -1735,8 +1885,8 @@ func (a *Agent) PutICMSRequestAcknowledgement(ctx context.Context) error {
 				if !ackSR(ctx, req) {
 					return
 				}
-				a.backendk8scache.eventRecorder.Event(req, v1.EventTypeNormal, string(types.EventCategoryInstanceStatusUpdate),
-					"Request accepted for processing")
+				a.backendk8scache.EmitICMSEvent(req, v1.EventTypeNormal, string(types.EventCategoryInstanceStatusUpdate),
+					"Request accepted for processing", nil)
 
 				// If ACK is successful, purge the message now
 				err = a.queueManager.DeleteCreationMessageV2(ctx, req.Spec.MessageReceipt, req.Spec.CreationMsgInfo.QueueURL)
@@ -1796,8 +1946,8 @@ func (a *Agent) putTaskICMSRequestAcknowledgementAfterScheduled(
 			if !ackSR(ctx, req) {
 				return
 			}
-			a.backendk8scache.eventRecorder.Event(req, v1.EventTypeNormal, string(types.EventCategoryInstanceStatusUpdate),
-				"Request accepted for processing")
+			a.backendk8scache.EmitICMSEvent(req, v1.EventTypeNormal, string(types.EventCategoryInstanceStatusUpdate),
+				"Request accepted for processing", nil)
 
 			modify := func(ctx context.Context, sr *nvcav2beta1.ICMSRequest) {
 				sr.Status.LastACKTimestamp = &metav1.Time{Time: core.GetCurrentTime(ctx)}
@@ -1845,8 +1995,8 @@ func (a *Agent) putTaskICMSRequestAcknowledgementAfterScheduled(
 				}
 				return
 			}
-			a.backendk8scache.eventRecorder.Event(req, v1.EventTypeNormal, string(types.EventCategoryInstanceCreation),
-				"Message visibility extended")
+			a.backendk8scache.EmitICMSEvent(req, v1.EventTypeNormal, string(types.EventCategoryInstanceCreation),
+				"Message visibility extended", nil)
 
 			modify := func(ctx context.Context, sr *nvcav2beta1.ICMSRequest) {
 				sr.Status.LastStatusUpdated = &metav1.Time{Time: core.GetCurrentTime(ctx)}
@@ -2003,17 +2153,48 @@ func getPostedInstanceStatus(ctx context.Context, isu types.ICMSRequestUpdateInf
 	}
 }
 
-func getUpdatedInstanceStatusMap(currentStatus, postedStatus map[string]nvcav2beta1.InstanceStatus) map[string]nvcav2beta1.InstanceStatus {
-	updatedStatus := make(map[string]nvcav2beta1.InstanceStatus)
-	for id, cis := range currentStatus {
-		if _, ok := postedStatus[id]; ok {
-			cis.Status = postedStatus[id].LastReportedStatus
-			cis.LastReportedStatus = postedStatus[id].LastReportedStatus
-			cis.LastReportedTimestamp = postedStatus[id].LastReportedTimestamp
-			updatedStatus[id] = cis
+// getUpdatedInstanceStatusMap returns a copy of currentStatus in which each instance posted to ICMS
+// records the posted state. A posted state is recorded only on an instance that is still as in
+// listedStatus, from which the status loop decided the post: an instance another writer changed
+// since then keeps the newer entry, for the next pass to decide from. Instances that were not
+// posted are kept as they are, and posted instances that are no longer in currentStatus are not
+// added back.
+func getUpdatedInstanceStatusMap(ctx context.Context,
+	currentStatus, listedStatus, postedStatus map[string]nvcav2beta1.InstanceStatus,
+) map[string]nvcav2beta1.InstanceStatus {
+	updatedStatus := maps.Clone(currentStatus)
+	for id, pis := range postedStatus {
+		cis, ok := updatedStatus[id]
+		if !ok {
+			continue
 		}
+		if lis := listedStatus[id]; !apiequality.Semantic.DeepEqual(cis, lis) {
+			core.GetLogger(ctx).WithFields(logrus.Fields{
+				"instanceID":           id,
+				"postedStatus":         pis.LastReportedStatus,
+				"listedStatus":         lis.Status,
+				"latestStatus":         cis.Status,
+				"latestReportedStatus": cis.LastReportedStatus,
+			}).Debug("Instance changed since the status loop listed it, keeping the newer entry")
+			continue
+		}
+		cis.Status = pis.LastReportedStatus
+		cis.LastReportedStatus = pis.LastReportedStatus
+		cis.LastReportedTimestamp = pis.LastReportedTimestamp
+		updatedStatus[id] = cis
 	}
 	return updatedStatus
+}
+
+// isRepeatedTerminatedReport reports whether a report of state for the instance st repeats a
+// terminated report that the status loop has already recorded. Only the loop records a report,
+// which sets the status, the last reported status and its time. A purge by a termination request
+// or by maintenance eviction sets only the status, and a kill by nvcf-cli only the last reported
+// status, so the loop's first terminated report after either is not a repeat.
+func isRepeatedTerminatedReport(st nvcav2beta1.InstanceStatus, state types.ICMSInstanceState) bool {
+	terminated := string(types.ICMSInstanceTerminated)
+	return state == types.ICMSInstanceTerminated && st.LastReportedTimestamp != nil &&
+		strings.EqualFold(st.Status, terminated) && strings.EqualFold(st.LastReportedStatus, terminated)
 }
 
 func (a *Agent) PostICMSInstanceRequestStatusUpdates(ctx context.Context) error {
@@ -2102,19 +2283,17 @@ func (a *Agent) PostICMSInstanceRequestStatusUpdates(ctx context.Context) error 
 					}
 					continue
 				}
-				a.backendk8scache.eventRecorder.Eventf(req, v1.EventTypeNormal,
-					string(types.EventCategoryInstanceStatusUpdate), "%v is %v", ru.InstanceID, ruPayload.InstanceState)
+				// A repeated terminated report only corrects ICMS. Its event, which carries the cause of the
+				// repeat, would replace the one recorded for the first report.
+				if !isRepeatedTerminatedReport(req.Status.Instances[ru.InstanceID], ruPayload.InstanceState) {
+					a.backendk8scache.EmitICMSEventf(req, v1.EventTypeNormal,
+						string(types.EventCategoryInstanceStatusUpdate), "%v is %v", &ru, ru.InstanceID, ruPayload.InstanceState)
+				}
 				// successfully posted this update so this has to be updated to Status
 				postedInstanceStatus[ru.InstanceID] = getPostedInstanceStatus(ctx, ru)
 			}
-			var instanceStatusMap map[string]nvcav2beta1.InstanceStatus
 			var nrs nvcav2beta1.RequestStatus
 			crs := req.Status.RequestStatus
-			if len(postedInstanceStatus) != 0 {
-				instanceStatusMap = getUpdatedInstanceStatusMap(req.Status.Instances, postedInstanceStatus)
-			} else {
-				instanceStatusMap = req.Status.Instances
-			}
 			switch crs {
 			case nvcav2beta1.ICMSRequestStatusCompleted:
 				nrs = nvcav2beta1.ICMSRequestStatusCompletionAcknowledged
@@ -2124,9 +2303,15 @@ func (a *Agent) PostICMSInstanceRequestStatusUpdates(ctx context.Context) error 
 				nrs = crs
 			}
 			if crs != nrs || len(postedInstanceStatus) != 0 {
-				modify := func(_ context.Context, sr *nvcav2beta1.ICMSRequest) {
-					sr.Status.Instances = instanceStatusMap
-					sr.Status.RequestStatus = nrs
+				// Apply the posted statuses to the latest instances, which may have changed since req was listed.
+				// Change the request status only while it is still the listed one: a status another writer
+				// stored since then, such as Failed, is kept for the next pass to list and handle.
+				modify := func(ctx context.Context, sr *nvcav2beta1.ICMSRequest) {
+					sr.Status.Instances = getUpdatedInstanceStatusMap(ctx, sr.Status.Instances, req.Status.Instances,
+						postedInstanceStatus)
+					if sr.Status.RequestStatus == crs {
+						sr.Status.RequestStatus = nrs
+					}
 				}
 				if !a.backendk8scache.applyICMSRequestStatusChange(ctx, req, modify) {
 					log.Errorf("Error updating Status for ICMSRequest '%s' from %v to %v status", req.Name, crs, nrs)
@@ -2156,24 +2341,51 @@ func (a *Agent) RenewICMSQueueCreds(ctx context.Context) error {
 		return nil
 	}
 
-	credRes, err := a.icmsClient.GetCreds(ctx)
-	nvcametrics.FromContext(ctx).RecordUpstreamRequest(nvcametrics.UpstreamOperationCredentials, err)
+	return a.gpuRegistration.withRegistrationOperation(ctx, func() error {
+		credRes, err := a.icmsClient.GetCreds(ctx)
+		nvcametrics.FromContext(ctx).RecordUpstreamRequest(nvcametrics.UpstreamOperationCredentials, err)
+		if err != nil {
+			return fmt.Errorf("failed to GetCreds from ICMS, err: %v", err)
+		}
+
+		// TODO: this is a hack remove this once ICMS properly sends back the queue credentials
+		queueCreds := a.postProcessQueueCredentials(ctx, credRes.QueueCredentials)
+
+		err = a.backendk8scache.StoreUpdatedCredentials(ctx, queueCreds)
+		if err != nil {
+			return fmt.Errorf("failed to store renewed Queue Credentials, err: %v", err)
+		}
+
+		a.queueManager.updateQueues(queueCreds)
+
+		log.Debugf("refreshed queueManager with new Creds")
+		return nil
+	})
+}
+
+// allWorkloadsConfirmedTerminated reports whether every active ICMSRequest's instances have
+// been confirmed terminated (backing Pod/MiniService actually gone, not just deletion
+// requested) and reported. It mirrors evictAllWorkloads' request filtering so the two stay
+// in sync on what counts as "still needs eviction".
+func (a *Agent) allWorkloadsConfirmedTerminated(ctx context.Context) bool {
+	allReqs, err := a.backendk8scache.icmsRequestLister.List(labels.Everything())
 	if err != nil {
-		return fmt.Errorf("failed to GetCreds from ICMS, err: %v", err)
+		return false
 	}
 
-	// TODO: this is a hack remove this once ICMS properly sends back the queue credentials
-	queueCreds := a.postProcessQueueCredentials(ctx, credRes.QueueCredentials)
-
-	err = a.backendk8scache.StoreUpdatedCredentials(ctx, queueCreds)
-	if err != nil {
-		return fmt.Errorf("failed to store renewed Queue Credentials, err: %v", err)
+	for _, req := range allReqs {
+		if req.Status.RequestStatus == nvcav2beta1.ICMSRequestStatusFailed ||
+			req.Status.RequestStatus == nvcav2beta1.ICMSRequestStatusFailureAcknowledged {
+			continue
+		}
+		if len(req.Status.Instances) == 0 {
+			continue
+		}
+		if !a.backendk8scache.icmsRequestHelper.AllInstancesTerminatedAndReported(ctx, req) {
+			return false
+		}
 	}
-
-	a.queueManager.updateQueues(queueCreds)
-
-	log.Debugf("refreshed queueManager with new Creds")
-	return nil
+	return true
 }
 
 // evictAllWorkloads directly purges all workload instances and sends termination status updates to ICMS.
@@ -2216,17 +2428,21 @@ func (a *Agent) evictAllWorkloads(ctx context.Context) error {
 			instanceIDs = append(instanceIDs, instanceID)
 		}
 
-		// Initialize terminatedInstances map with existing instances
+		// terminatedInstances tracks instances PurgeInstanceID confirms terminated in this
+		// pass. It must start empty: PurgeInstanceID treats any pre-existing entry for an
+		// instance ID as "already handled" and skips it, so seeding this from
+		// req.Status.Instances (which holds each instance's current, non-terminated status)
+		// would make every instance look already-terminated and PurgeInstanceID would never
+		// report success for any of them.
 		terminatedInstances := make(map[string]nvcav2beta1.InstanceStatus)
-		if len(req.Status.Instances) != 0 {
-			terminatedInstances = req.Status.Instances
-		}
 
 		// Use PurgeInstanceID to directly terminate each instance
 		var terminatedCount int
+		var purgedInstanceIDs []string
 		for _, instanceID := range instanceIDs {
 			if a.backendk8scache.icmsRequestHelper.PurgeInstanceID(ctx, req, terminatedInstances, instanceID) {
 				terminatedCount++
+				purgedInstanceIDs = append(purgedInstanceIDs, instanceID)
 			}
 		}
 
@@ -2237,8 +2453,13 @@ func (a *Agent) evictAllWorkloads(ctx context.Context) error {
 				"totalInstances":  len(instanceIDs),
 			}).Info("Successfully terminated instances during maintenance eviction")
 
-			// Update the request status with the terminated instances
-			req.Status.Instances = terminatedInstances
+			// Update the request status: overlay the newly terminated instances onto the
+			// existing set so instances not yet confirmed terminated in this pass (e.g.
+			// still blocked by a finalizer) are preserved rather than dropped.
+			updatedInstances := make(map[string]nvcav2beta1.InstanceStatus, len(req.Status.Instances))
+			maps.Copy(updatedInstances, req.Status.Instances)
+			maps.Copy(updatedInstances, terminatedInstances)
+			req.Status.Instances = updatedInstances
 			req.Status.RequestStatus = nvcav2beta1.ICMSRequestStatusInProgress
 			req.Status.LastStatusUpdated = &metav1.Time{Time: core.GetCurrentTime(ctx)}
 
@@ -2255,8 +2476,10 @@ func (a *Agent) evictAllWorkloads(ctx context.Context) error {
 			}
 		}
 
-		// Send termination status updates to ICMS for each terminated instance.
-		for _, instanceID := range instanceIDs {
+		// Send termination status updates to ICMS only for instances PurgeInstanceID
+		// actually confirmed terminated; an instance whose backing Pod/MiniService is
+		// still present must not be reported as terminated.
+		for _, instanceID := range purgedInstanceIDs {
 			updateRequest := &types.ICMSInstanceStatusUpdateRequest{
 				Status:           types.ICMSRequestInstanceTerminatedByService,
 				InstanceState:    types.ICMSInstanceTerminated,
@@ -2288,6 +2511,14 @@ func (a *Agent) evictAllWorkloads(ctx context.Context) error {
 	return nil
 }
 
+const (
+	// selfDestructEvictionRetries bounds how many times handleSelfDestruct retries
+	// evictAllWorkloads before giving up on confirming every instance terminated.
+	selfDestructEvictionRetries = 3
+	// selfDestructEvictionRetryInterval is the delay between eviction retry attempts.
+	selfDestructEvictionRetryInterval = 2 * time.Second
+)
+
 // handleSelfDestruct implements the self-destruct sequence when instructed by ICMS.
 // It evicts all workloads and stops ICMS communication (except termination updates during eviction).
 func (a *Agent) handleSelfDestruct(ctx context.Context) error {
@@ -2298,12 +2529,34 @@ func (a *Agent) handleSelfDestruct(ctx context.Context) error {
 	log.Warn("Starting self-destruct sequence - evicting workloads and stopping ICMS communication")
 
 	// Step 1: Evict all existing workloads (termination updates will still be sent to ICMS).
+	// evictAllWorkloads only reports an instance terminated once its backing Pod/MiniService
+	// is confirmed gone, so a single pass can leave instances unconfirmed if deletion hasn't
+	// converged yet (e.g. still blocked by a finalizer). Retry a bounded number of times,
+	// stopping as soon as everything is confirmed, so those instances get more chances to be
+	// reported while ICMS communication is still active below. This is a best-effort bound,
+	// not a guarantee: self-destruct proceeds regardless once retries are exhausted, since it
+	// was explicitly instructed by ICMS and must not hang indefinitely.
 	log.Info("Evicting all existing workloads")
-	if err := a.evictAllWorkloads(ctx); err != nil {
-		log.WithError(err).Error("Failed to evict workloads during self-destruct")
-		// Continue with self-destruct even if eviction fails partially
-	} else {
-		log.Info("Successfully evicted all workloads")
+	for attempt := 1; attempt <= selfDestructEvictionRetries; attempt++ {
+		if err := a.evictAllWorkloads(ctx); err != nil {
+			log.WithError(err).WithField("attempt", attempt).Warn("Failed to evict workloads during self-destruct")
+		}
+
+		if a.allWorkloadsConfirmedTerminated(ctx) {
+			log.Info("Successfully evicted all workloads")
+			break
+		}
+
+		if attempt == selfDestructEvictionRetries {
+			log.Warn("Exhausted eviction retries during self-destruct; some instances may not be confirmed terminated")
+			break
+		}
+
+		select {
+		case <-ctx.Done():
+			log.WithError(ctx.Err()).Warn("Context canceled while retrying eviction during self-destruct")
+		case <-time.After(selfDestructEvictionRetryInterval):
+		}
 	}
 
 	// Step 2: Mark agent as self-destructed (this will stop further ICMS communication).

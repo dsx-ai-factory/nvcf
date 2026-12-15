@@ -23,6 +23,7 @@ use crate::common::{
     make_stargate_runtime_with_shared_discovery_and_reverse, start_and_register_backend,
     wait_for_routing,
 };
+use pylon_lib::TunnelTransportProtocol;
 use stargate::runtime::StargateHandle;
 
 const ROUTES: &[(&str, &str)] = &[
@@ -48,7 +49,10 @@ impl GlobalWatchNode {
             make_stargate_runtime_with_shared_discovery_and_remote_watch_urls(
                 id,
                 peers,
-                remote.into_iter().map(|addr| addr.to_string()).collect(),
+                remote
+                    .into_iter()
+                    .map(|addr| format!("http://{addr}"))
+                    .collect(),
             );
         Self {
             grpc_addr,
@@ -115,6 +119,7 @@ async fn run_two_model_case(node_ids: &[&str], tunnel: TunnelDirection, timeout_
                     peers.clone(),
                     addr,
                     Some(socket),
+                    TunnelTransportProtocol::RawQuic,
                 )
             }
         };

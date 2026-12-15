@@ -32,8 +32,8 @@ spec:
         {{- with .Values.invocation.podAnnotations }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
-        {{- if .Values.invocation.env }}
-        checksum/config-env: {{ dict "env" .Values.invocation.env "tracing" .Values.invocation.tracing | toYaml | sha256sum }}
+        {{- if include "nvcf-invocation-service.hasEnvConfig" . }}
+        checksum/config-env: {{ include "nvcf-invocation-service.configEnvChecksum" . }}
         {{- end }}
       labels:
         {{- include "nvcf-invocation-service.selectorLabels" . | nindent 8 }}
@@ -49,12 +49,25 @@ spec:
         {{- with .Values.invocation.volumes }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
+        {{- if .Values.invocation.metrics.enabled }}
+        - name: app-config
+          configMap:
+            name: {{ include "nvcf-invocation-service.fullname" . }}-env
+            items:
+              - key: APP_CONFIG_YAML
+                path: settings.yaml
+        {{- end }}
         - name: vault-config-templates
           configMap:
             name: {{ include "nvcf-invocation-service.fullname" . }}-vault-agent-tpl
             items:
               - key: secrets.json.tmpl
                 path: secrets.json.tmpl
+        {{- if .Values.invocation.workerTls.enabled }}
+        - name: worker-tls
+          secret:
+            secretName: {{ include "nvcf-invocation-service.workerTlsSecretName" . | quote }}
+        {{- end }}
       containers:
         - name: {{ .Chart.Name }}
           securityContext:
@@ -65,15 +78,25 @@ spec:
             {{- with .Values.invocation.volumeMounts }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
+            {{- if .Values.invocation.metrics.enabled }}
+            - name: app-config
+              mountPath: /etc/nvcf-invocation
+              readOnly: true
+            {{- end }}
             - name: vault-config-templates
               mountPath: /vault/config/templates
               readOnly: true
+            {{- if .Values.invocation.workerTls.enabled }}
+            - name: worker-tls
+              mountPath: /etc/invocation-service/worker-tls
+              readOnly: true
+            {{- end }}
           env:
             - name: POD_IP
               valueFrom:
                 fieldRef:
                   fieldPath: status.podIP
-          {{- if .Values.invocation.env }}
+          {{- if include "nvcf-invocation-service.hasEnvConfig" . }}
           envFrom:
             - configMapRef:
                 name: {{ include "nvcf-invocation-service.fullname" . }}-env
@@ -84,6 +107,28 @@ spec:
               containerPort: {{ .containerPort }}
               protocol: {{ .protocol }}
             {{- end }}
+            {{- if .Values.invocation.metrics.enabled }}
+            - name: metrics
+              containerPort: {{ .Values.invocation.metrics.port }}
+              protocol: TCP
+            {{- end }}
+            {{- if .Values.invocation.workerTls.enabled }}
+            - name: worker-tls
+              containerPort: {{ .Values.invocation.workerTls.port }}
+              protocol: TCP
+            {{- end }}
+          {{- with .Values.invocation.startupProbe }}
+          startupProbe:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with .Values.invocation.livenessProbe }}
+          livenessProbe:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with .Values.invocation.readinessProbe }}
+          readinessProbe:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
           resources:
             {{- toYaml .Values.invocation.resources | nindent 12 }}
       {{- with .Values.invocation.nodeSelector }}
@@ -92,6 +137,10 @@ spec:
       {{- end }}
       {{- with .Values.invocation.affinity }}
       affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.invocation.topologySpreadConstraints }}
+      topologySpreadConstraints:
         {{- toYaml . | nindent 8 }}
       {{- end }}
       {{- with .Values.invocation.tolerations }}

@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-// SPDX-License-Identifier: Apache-2.0
-
 package assert
 
 // Allowable numeric types of comparison parameters
@@ -11,10 +8,6 @@ type Number interface {
 // Internally, numeric guidanceFn Operands only use these
 type operandConstraint interface {
 	int32 | int64 | uint64 | float64
-}
-
-type numConstraint interface {
-	uint64 | float64
 }
 
 // Used for boolean assertions

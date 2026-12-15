@@ -22,8 +22,6 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import com.nvidia.icms.configuration.bean.IcmsConfigurationProperties;
 import com.nvidia.icms.integration.IntegrationTest;
 import com.nvidia.icms.outbound.sqs.QueueManager;
-import java.util.List;
-import java.util.Map;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -123,30 +121,6 @@ public class IcmsConfigurationPropertiesTest extends IntegrationTest {
     }
 
     @Test
-    void test_isNcaAllowedForGpu() {
-        // Uses a fresh instance so the shared Spring bean's config is not mutated.
-        IcmsConfigurationProperties props = new IcmsConfigurationProperties();
-
-        // Empty map -> unrestricted (existing behavior).
-        assertTrue(props.isNcaAllowedForGpu("dummy-restricted-gpu", "any-nca"));
-
-        // GPU listed with a specific allowlist.
-        props.setGpuAllowedNcaIds(Map.of("dummy-restricted-gpu", List.of("allowed-nca")));
-        assertTrue(props.isNcaAllowedForGpu("dummy-restricted-gpu", "allowed-nca"));
-        assertFalse(props.isNcaAllowedForGpu("dummy-restricted-gpu", "other-nca"));
-        // GPU not present in the map -> unrestricted.
-        assertTrue(props.isNcaAllowedForGpu("dummy-gpu", "other-nca"));
-
-        // Wildcard -> everyone allowed.
-        props.setGpuAllowedNcaIds(Map.of("dummy-restricted-gpu", List.of("*")));
-        assertTrue(props.isNcaAllowedForGpu("dummy-restricted-gpu", "other-nca"));
-
-        // Empty list for the GPU -> treated as unrestricted.
-        props.setGpuAllowedNcaIds(Map.of("dummy-restricted-gpu", List.of()));
-        assertTrue(props.isNcaAllowedForGpu("dummy-restricted-gpu", "other-nca"));
-    }
-
-    @Test
     void test_getGpuNameForQueues() {
         Assertions.assertEquals("dgpu4", icmsConfigurationProperties.getGpuNameForQueues("DUMMY_GPU_4"));
         Assertions.assertEquals("dgpu2", icmsConfigurationProperties.getGpuNameForQueues("DUMMY_GPU_2"));
@@ -155,24 +129,31 @@ public class IcmsConfigurationPropertiesTest extends IntegrationTest {
         Assertions.assertEquals("dgpu5", icmsConfigurationProperties.getGpuNameForQueues("DUMMY_GPU_5"));
     }
 
+    /**
+     * Queue URLs are not asserted verbatim: AWS specifies a queue URL as the SQS endpoint
+     * followed by "/{account-id}/{queue-name}", so the host part depends on the endpoint in
+     * use and only the queue name is a stable identifier. See
+     * https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/sqs-queue-message-identifiers.html
+     */
+    private static void assertQueueUrlFor(String expectedQueueName, String actualQueueUrl) {
+        Assertions.assertNotNull(actualQueueUrl);
+        Assertions.assertEquals(expectedQueueName,
+                                actualQueueUrl.substring(actualQueueUrl.lastIndexOf('/') + 1));
+    }
+
     @Test
     void test_getCreationQueueUrlForGpu_withTaskEnabled() {
         // Valid GPUs
-        Assertions.assertEquals(
-                "http://sqs.us-east-1.localhost.localstack.cloud:4566/000000000000/gdn-spot-instance-requests-tasks-dgpu4.fifo",
-                icmsConfigurationProperties.getCreationQueueUrlForGpu("DUMMY_GPU_4", true));
-        Assertions.assertEquals(
-                "http://sqs.us-east-1.localhost.localstack.cloud:4566/000000000000/gdn-spot-instance-requests-tasks-dgpu2.fifo",
-                icmsConfigurationProperties.getCreationQueueUrlForGpu("DUMMY_GPU_2", true));
-        Assertions.assertEquals(
-                "http://sqs.us-east-1.localhost.localstack.cloud:4566/000000000000/gdn-spot-instance-requests-tasks-dgpu3.fifo",
-                icmsConfigurationProperties.getCreationQueueUrlForGpu("DUMMY_GPU_3", true));
-        Assertions.assertEquals(
-                "http://sqs.us-east-1.localhost.localstack.cloud:4566/000000000000/gdn-spot-instance-requests-tasks-dgpu1.fifo",
-                icmsConfigurationProperties.getCreationQueueUrlForGpu("DUMMY_GPU_1", true));
-        Assertions.assertEquals(
-                "http://sqs.us-east-1.localhost.localstack.cloud:4566/000000000000/gdn-spot-instance-requests-tasks-dgpu5.fifo",
-                icmsConfigurationProperties.getCreationQueueUrlForGpu("DUMMY_GPU_5", true));
+        assertQueueUrlFor("gdn-spot-instance-requests-tasks-dgpu4.fifo",
+                          icmsConfigurationProperties.getCreationQueueUrlForGpu("DUMMY_GPU_4", true));
+        assertQueueUrlFor("gdn-spot-instance-requests-tasks-dgpu2.fifo",
+                          icmsConfigurationProperties.getCreationQueueUrlForGpu("DUMMY_GPU_2", true));
+        assertQueueUrlFor("gdn-spot-instance-requests-tasks-dgpu3.fifo",
+                          icmsConfigurationProperties.getCreationQueueUrlForGpu("DUMMY_GPU_3", true));
+        assertQueueUrlFor("gdn-spot-instance-requests-tasks-dgpu1.fifo",
+                          icmsConfigurationProperties.getCreationQueueUrlForGpu("DUMMY_GPU_1", true));
+        assertQueueUrlFor("gdn-spot-instance-requests-tasks-dgpu5.fifo",
+                          icmsConfigurationProperties.getCreationQueueUrlForGpu("DUMMY_GPU_5", true));
 
         // Invalid GPU
         Assertions.assertNull(
@@ -181,21 +162,16 @@ public class IcmsConfigurationPropertiesTest extends IntegrationTest {
 
     @Test
     void test_getCreationQueueUrlForGpu_withoutTaskEnabled() {
-        Assertions.assertEquals(
-                "http://sqs.us-east-1.localhost.localstack.cloud:4566/000000000000/gdn-spot-instance-requests-dgpu4.fifo",
-                icmsConfigurationProperties.getCreationQueueUrlForGpu("DUMMY_GPU_4", false));
-        Assertions.assertEquals(
-                "http://sqs.us-east-1.localhost.localstack.cloud:4566/000000000000/gdn-spot-instance-requests-dgpu2.fifo",
-                icmsConfigurationProperties.getCreationQueueUrlForGpu("DUMMY_GPU_2", false));
-        Assertions.assertEquals(
-                "http://sqs.us-east-1.localhost.localstack.cloud:4566/000000000000/gdn-spot-instance-requests-dgpu3.fifo",
-                icmsConfigurationProperties.getCreationQueueUrlForGpu("DUMMY_GPU_3", false));
-        Assertions.assertEquals(
-                "http://sqs.us-east-1.localhost.localstack.cloud:4566/000000000000/gdn-spot-instance-requests-dgpu1.fifo",
-                icmsConfigurationProperties.getCreationQueueUrlForGpu("DUMMY_GPU_1", false));
-        Assertions.assertEquals(
-                "http://sqs.us-east-1.localhost.localstack.cloud:4566/000000000000/gdn-spot-instance-requests-dgpu5.fifo",
-                icmsConfigurationProperties.getCreationQueueUrlForGpu("DUMMY_GPU_5", false));
+        assertQueueUrlFor("gdn-spot-instance-requests-dgpu4.fifo",
+                          icmsConfigurationProperties.getCreationQueueUrlForGpu("DUMMY_GPU_4", false));
+        assertQueueUrlFor("gdn-spot-instance-requests-dgpu2.fifo",
+                          icmsConfigurationProperties.getCreationQueueUrlForGpu("DUMMY_GPU_2", false));
+        assertQueueUrlFor("gdn-spot-instance-requests-dgpu3.fifo",
+                          icmsConfigurationProperties.getCreationQueueUrlForGpu("DUMMY_GPU_3", false));
+        assertQueueUrlFor("gdn-spot-instance-requests-dgpu1.fifo",
+                          icmsConfigurationProperties.getCreationQueueUrlForGpu("DUMMY_GPU_1", false));
+        assertQueueUrlFor("gdn-spot-instance-requests-dgpu5.fifo",
+                          icmsConfigurationProperties.getCreationQueueUrlForGpu("DUMMY_GPU_5", false));
 
         // Invalid GPU
         Assertions.assertNull(

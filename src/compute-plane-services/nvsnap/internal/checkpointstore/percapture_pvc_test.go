@@ -42,6 +42,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 	kubefake "k8s.io/client-go/kubernetes/fake"
 )
@@ -102,8 +103,11 @@ func newTestBackend(t *testing.T, opts ...func(*PerCapturePVCBackend)) *PerCaptu
 	t.Helper()
 	scheme := runtime.NewScheme()
 	b := &PerCapturePVCBackend{
-		KubeClient:    kubefake.NewSimpleClientset(),
-		DynClient:     dynamicfake.NewSimpleDynamicClient(scheme),
+		KubeClient: kubefake.NewSimpleClientset(),
+		DynClient: dynamicfake.NewSimpleDynamicClientWithCustomListKinds(scheme, map[schema.GroupVersionResource]string{
+			volumeSnapshotGVR:        "VolumeSnapshotList",
+			volumeSnapshotContentGVR: "VolumeSnapshotContentList",
+		}),
 		Catalog:       &stubCatalog{},
 		Namespace:     "nvsnap-system",
 		StorageClass:  "hyperdisk-ml",
@@ -398,7 +402,7 @@ func TestPerCapturePVCBackend_ReleaseLease_OnlyOwnerCanDelete(t *testing.T) {
 
 func TestPerCapturePVCBackend_CreateRWXPVC_Spec(t *testing.T) {
 	b := newTestBackend(t)
-	pvc, err := b.createRWXPVC(context.Background(), b.Namespace, "rwx-abc", 96*1024*1024*1024)
+	pvc, err := b.createRWXPVC(context.Background(), b.Namespace, "rwx-abc", "abc", 96*1024*1024*1024)
 	if err != nil {
 		t.Fatalf("create: %v", err)
 	}
@@ -430,17 +434,59 @@ func TestPerCapturePVCBackend_CreateRWXPVC_Spec(t *testing.T) {
 func TestPerCapturePVCBackend_CreateRWXPVC_Idempotent(t *testing.T) {
 	b := newTestBackend(t)
 	ctx := context.Background()
-	if _, err := b.createRWXPVC(ctx, b.Namespace, "rwx-abc", 96*1024*1024*1024); err != nil {
+	if _, err := b.createRWXPVC(ctx, b.Namespace, "rwx-abc", "abc", 96*1024*1024*1024); err != nil {
 		t.Fatalf("create: %v", err)
 	}
 	// Second call must succeed AND return the existing PVC so callers
 	// can use its UID for OwnerReference on retried Puts.
-	pvc, err := b.createRWXPVC(ctx, b.Namespace, "rwx-abc", 96*1024*1024*1024)
+	pvc, err := b.createRWXPVC(ctx, b.Namespace, "rwx-abc", "abc", 96*1024*1024*1024)
 	if err != nil {
 		t.Errorf("second create should be idempotent, got %v", err)
 	}
 	if pvc == nil {
 		t.Errorf("idempotent re-create must return the existing PVC, not nil")
+	}
+}
+
+// A PVC under the writer name that this backend did not make for the
+// capture is not copied into.
+func TestPerCapturePVCBackend_CreateRWXPVC_RefusesAForeignPVC(t *testing.T) {
+	for name, pvc := range map[string]*corev1.PersistentVolumeClaim{
+		"unlabelled": {ObjectMeta: metav1.ObjectMeta{Name: "rwx-abc"}},
+		"other capture": {ObjectMeta: metav1.ObjectMeta{Name: "rwx-abc",
+			Labels:      map[string]string{"app.kubernetes.io/managed-by": "nvsnap", "nvsnap.io/role": "writer"},
+			Annotations: map[string]string{writerHashAnnotation: "other"}}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			b := newTestBackend(t)
+			ctx := context.Background()
+			pvc.Namespace = b.Namespace
+			if _, err := b.KubeClient.CoreV1().PersistentVolumeClaims(b.Namespace).Create(ctx, pvc, metav1.CreateOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := b.createRWXPVC(ctx, b.Namespace, "rwx-abc", "abc", 1<<30); err == nil {
+				t.Fatal("createRWXPVC must refuse a PVC it did not make for this capture")
+			}
+		})
+	}
+}
+
+// A writer left by an agent from before the hash annotation is refused
+// too, and the error says how to clear it (docs/operate/INSTALL.md).
+func TestPerCapturePVCBackend_CreateRWXPVC_NamesALegacyWriter(t *testing.T) {
+	b := newTestBackend(t)
+	ctx := context.Background()
+	legacy := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: "rwx-abc", Namespace: b.Namespace,
+		Labels: map[string]string{"app.kubernetes.io/managed-by": "nvsnap", "nvsnap.io/per-capture": "true", "nvsnap.io/role": "writer"}}}
+	if _, err := b.KubeClient.CoreV1().PersistentVolumeClaims(b.Namespace).Create(ctx, legacy, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	_, err := b.createRWXPVC(ctx, b.Namespace, "rwx-abc", "abc", 1<<30)
+	if err == nil {
+		t.Fatal("createRWXPVC must refuse a writer without the capture-hash annotation")
+	}
+	if !contains(err.Error(), "no "+writerHashAnnotation+" annotation") {
+		t.Errorf("error does not name the missing annotation: %v", err)
 	}
 }
 

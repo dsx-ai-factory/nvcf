@@ -19,8 +19,8 @@ package progress
 
 import (
 	"context"
+	"crypto/sha256"
 	"fmt"
-	"github.com/NVIDIA/nvcf/src/libraries/go/worker/metering"
 	"io"
 	"net/http"
 	"os"
@@ -30,21 +30,36 @@ import (
 	"testing"
 	"time"
 
-	"github.com/NVIDIA/nvcf/src/libraries/go/lib/pkg/nvkit/logs"
+	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
+
+	"github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/nvkit/logs"
+	"github.com/dsx-ai-factory/nvcf/src/libraries/go/worker/metering"
 )
 
+// TestMonitor waits for each progress update before overwriting the file.
 func TestMonitor(t *testing.T) {
 	zapLogger := logs.NewZapLogger(zap.NewAtomicLevelAt(zap.DebugLevel))
-	zap.ReplaceGlobals(zapLogger.GetZapLogger())
-	zap.RedirectStdLog(zapLogger.GetZapLogger())
+	t.Cleanup(zap.ReplaceGlobals(zapLogger.GetZapLogger()))
+	t.Cleanup(zap.RedirectStdLog(zapLogger.GetZapLogger()))
 
 	testDir := t.TempDir()
 	monitor := New(testDir)
-	err := monitor.Start()
-	if err != nil {
-		t.Fatalf("failed to start progress monitor")
-	}
+	require.NoError(t, monitor.Start())
+	responseChan := make(chan *http.Response, 3)
+	t.Cleanup(func() {
+		// Close without holding monitor.lock so an in-flight event can finish.
+		// Stop's lifecycle behavior is covered separately.
+		require.NoError(t, monitor.watcher.Close())
+		select {
+		case <-monitor.monitorClosed:
+			if extra := len(responseChan); extra != 0 {
+				t.Errorf("received %d unexpected extra progress messages", extra)
+			}
+		case <-time.After(5 * time.Second):
+			t.Error("progress monitor did not stop after closing its watcher")
+		}
+	})
 
 	requestId := "reqid-abc-123"
 	meteringConfig := metering.Config{
@@ -57,7 +72,6 @@ func TestMonitor(t *testing.T) {
 	}
 	meteringEvent := metering.New(&meteringConfig, requestId, "sub-abc-123", "invoker-nca-id", nil)
 
-	responseChan := make(chan *http.Response, 100)
 	monitoredWork := &MonitoredWork{
 		Context:       context.Background(),
 		MeteringEvent: meteringEvent,
@@ -67,34 +81,23 @@ func TestMonitor(t *testing.T) {
 	monitor.Monitor(requestId, monitoredWork)
 
 	requestDir := filepath.Join(testDir, requestId)
-	err = os.Mkdir(requestDir, 0777)
-	if err != nil {
-		t.Fatalf("failed to create request directory: %v", err)
-	}
-
-	// Small breather for the watcher to catch up.
-	time.Sleep(10 * time.Millisecond)
+	require.NoError(t, os.Mkdir(requestDir, 0777))
+	require.Eventually(t, func() bool {
+		return slices.Contains(monitor.watcher.WatchList(), requestDir)
+	}, 5*time.Second, time.Millisecond, "request directory was not watched")
 
 	progressFile := filepath.Join(requestDir, "progress")
 	progressToSend := []uint32{15, 45, 75}
 	for _, p := range progressToSend {
 		t.Logf("writing file for %d", p)
-		err := writeProgressMessage(progressFile, requestId, p)
-		if err != nil {
-			t.Error(err)
+		require.NoError(t, writeProgressMessage(progressFile, requestId, p))
+		var progressMessage *http.Response
+		select {
+		case progressMessage = <-responseChan:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out waiting for progress update %d", p)
 		}
-		time.Sleep(50 * time.Millisecond)
-	}
 
-	err = monitor.Stop()
-	if err != nil {
-		t.Fatalf("failed to stop progress monitor")
-	}
-
-	close(responseChan)
-
-	progressMessagesCount := 0
-	for progressMessage := range responseChan {
 		// Use direct map access for the custom header
 		percentCompleteHeader := progressMessage.Header.Get("Nvcf-Percent-Complete")
 		// Parse the percent complete from header
@@ -102,8 +105,8 @@ func TestMonitor(t *testing.T) {
 		if err != nil {
 			t.Fatalf("failed to parse percent complete from header: %v", err)
 		}
-		if !slices.Contains(progressToSend, uint32(percentComplete)) {
-			t.Fatalf("unexpected percent complete = %d", percentComplete)
+		if percentComplete != int(p) {
+			t.Fatalf("percent complete = %d, want = %d", percentComplete, p)
 		}
 		if progressMessage.StatusCode != http.StatusAccepted {
 			t.Fatalf("message status code = %d, want = %d", progressMessage.StatusCode, http.StatusAccepted)
@@ -119,14 +122,149 @@ func TestMonitor(t *testing.T) {
 		if receivedMessage != expectedMessage {
 			t.Fatalf("received message = %s, want = %s", receivedMessage, expectedMessage)
 		}
-		progressMessagesCount++
 	}
-	if progressMessagesCount != len(progressToSend) {
-		t.Fatalf("num received messages = %d, want = %d", progressMessagesCount, len(progressToSend))
+}
+
+// TestMonitorSameModTime publishes updates that share one file modification
+// time, as happens when updates land within one filesystem timestamp tick.
+// Each distinct update must be delivered, and rewriting unchanged content must
+// not be delivered again.
+func TestMonitorSameModTime(t *testing.T) {
+	testDir := t.TempDir()
+	monitor := New(testDir)
+	require.NoError(t, monitor.Start())
+	responseChan := make(chan *http.Response, 4)
+	t.Cleanup(func() {
+		require.NoError(t, monitor.watcher.Close())
+		select {
+		case <-monitor.monitorClosed:
+			if extra := len(responseChan); extra != 0 {
+				t.Errorf("received %d unexpected extra progress messages", extra)
+			}
+		case <-time.After(5 * time.Second):
+			t.Error("progress monitor did not stop after closing its watcher")
+		}
+	})
+
+	requestId := "reqid-same-mtime"
+	monitor.Monitor(requestId, &MonitoredWork{
+		Context:       context.Background(),
+		MeteringEvent: newMeteringEvent(requestId),
+		RespondToWork: responseChan,
+	})
+
+	// A second request in its own directory acts as a barrier. The monitor
+	// handles events from one watcher in order, so once a barrier update is
+	// delivered, every earlier event for the main request has been handled.
+	barrierId := "reqid-same-mtime-barrier"
+	barrierChan := make(chan *http.Response, 1)
+	monitor.Monitor(barrierId, &MonitoredWork{
+		Context:       context.Background(),
+		MeteringEvent: newMeteringEvent(barrierId),
+		RespondToWork: barrierChan,
+	})
+
+	requestDir := filepath.Join(testDir, requestId)
+	barrierDir := filepath.Join(testDir, barrierId)
+	require.NoError(t, os.Mkdir(requestDir, 0777))
+	require.NoError(t, os.Mkdir(barrierDir, 0777))
+	require.Eventually(t, func() bool {
+		watched := monitor.watcher.WatchList()
+		return slices.Contains(watched, requestDir) && slices.Contains(watched, barrierDir)
+	}, 5*time.Second, time.Millisecond, "request directories were not watched")
+
+	progressFile := filepath.Join(requestDir, "progress")
+	barrierFile := filepath.Join(barrierDir, "progress")
+	modTime := time.Unix(1_700_000_000, 0)
+	receive := func(want uint32) {
+		t.Helper()
+		select {
+		case resp := <-responseChan:
+			require.Equal(t, strconv.Itoa(int(want)), resp.Header.Get("Nvcf-Percent-Complete"))
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out waiting for progress update %d", want)
+		}
+	}
+
+	require.NoError(t, writeProgressMessageAt(progressFile, requestId, 15, modTime))
+	receive(15)
+	require.NoError(t, writeProgressMessageAt(progressFile, requestId, 45, modTime))
+	receive(45)
+
+	// Republish the same content with the same mtime, then wait for the
+	// barrier so the duplicate event is handled while the file still holds 45.
+	// No message for the main request may have been sent.
+	require.NoError(t, writeProgressMessageAt(progressFile, requestId, 45, modTime))
+	require.NoError(t, writeProgressMessageAt(barrierFile, barrierId, 1, modTime))
+	select {
+	case resp := <-barrierChan:
+		require.Equal(t, "1", resp.Header.Get("Nvcf-Percent-Complete"))
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for barrier progress update")
+	}
+	select {
+	case resp := <-responseChan:
+		t.Fatalf("unchanged progress file was delivered again with progress %s",
+			resp.Header.Get("Nvcf-Percent-Complete"))
+	default:
+	}
+
+	require.NoError(t, writeProgressMessageAt(progressFile, requestId, 75, modTime))
+	receive(75)
+}
+
+func TestIsNewUpdate(t *testing.T) {
+	lastUpdate := time.Unix(1_700_000_000, 0)
+	digestA := sha256.Sum256([]byte("a"))
+	digestB := sha256.Sum256([]byte("b"))
+
+	delivered := &MonitoredWork{}
+	delivered.markUpdated(lastUpdate, digestA)
+	seeded := &MonitoredWork{LastUpdate: lastUpdate}
+
+	tests := []struct {
+		name    string
+		work    *MonitoredWork
+		modTime time.Time
+		digest  [sha256.Size]byte
+		want    bool
+	}{
+		{"first update", &MonitoredWork{}, lastUpdate, digestA, true},
+		{"later mtime", delivered, lastUpdate.Add(time.Nanosecond), digestA, true},
+		{"earlier mtime", delivered, lastUpdate.Add(-time.Nanosecond), digestB, false},
+		{"same mtime same content", delivered, lastUpdate, digestA, false},
+		{"same mtime new content", delivered, lastUpdate, digestB, true},
+		{"same mtime as seeded LastUpdate", seeded, lastUpdate, digestB, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			require.Equal(t, tt.want, tt.work.isNewUpdate(tt.modTime, tt.digest))
+		})
 	}
 }
 
 func writeProgressMessage(progressFile string, requestId string, progress uint32) error {
+	return publishProgressMessage(progressFile, requestId, progress, nil)
+}
+
+// writeProgressMessageAt publishes a progress message whose file modification
+// time is modTime.
+func writeProgressMessageAt(progressFile string, requestId string, progress uint32, modTime time.Time) error {
+	return publishProgressMessage(progressFile, requestId, progress, &modTime)
+}
+
+func publishProgressMessage(progressFile string, requestId string, progress uint32, modTime *time.Time) error {
 	progressMessage := fmt.Sprintf("{\"id\": \"%s\", \"progress\": %d, \"partialResponse\": {\"message\": \"i'm %d complete\"}}", requestId, progress, progress)
-	return os.WriteFile(progressFile, []byte(progressMessage), 0644)
+	// Publish a complete update atomically so the watcher never reads a
+	// truncated file while the next message is being written.
+	temporaryFile := progressFile + ".tmp"
+	if err := os.WriteFile(temporaryFile, []byte(progressMessage), 0644); err != nil {
+		return err
+	}
+	if modTime != nil {
+		if err := os.Chtimes(temporaryFile, *modTime, *modTime); err != nil {
+			return err
+		}
+	}
+	return os.Rename(temporaryFile, progressFile)
 }

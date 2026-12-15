@@ -82,7 +82,6 @@ RUN --mount=type=bind,source=.,target=/build-context,readonly \
     cargo build -p stargate -p stargate-k8s-router -p mock-dynamo -p pylon \
       --profile "${CARGO_PROFILE}" --target "${rust_target}"; \
     cp "target/${rust_target}/${CARGO_PROFILE}/stargate" \
-       "target/${rust_target}/${CARGO_PROFILE}/stargate-worker-auth-gateway" \
        "target/${rust_target}/${CARGO_PROFILE}/stargate-k8s-router" \
        "target/${rust_target}/${CARGO_PROFILE}/mock-dynamo" \
        "target/${rust_target}/${CARGO_PROFILE}/pylon" \
@@ -107,7 +106,8 @@ RUN curl -sSfL -o /usr/local/bin/grpc_health_probe \
 #########################
 ### BASE RUNTIME STAGE ##
 #########################
-FROM nvcr.io/nvidia/distroless/cc:v4.0.8 AS runtime-base
+FROM nvcr.io/nvidia/distroless/cc:v4.1.8@sha256:6578cff0c733f579a3d3dcc9134b7d65fb414dd0b13490d56e2546291222b203 AS runtime-base
+USER 1000:1000
 
 ################################
 ### TILT INTEGRATION RUNTIME ###
@@ -129,6 +129,7 @@ ARG TARGETARCH
 # Health probe changes less often than the binary, so copy it first for layer caching.
 COPY --from=health-probe-downloader /usr/local/bin/grpc_health_probe /usr/local/bin/grpc_health_probe
 COPY --from=binary-builder /out/stargate /usr/local/bin/stargate
+COPY --from=binary-builder /out/stargate-k8s-router /usr/local/bin/stargate-k8s-router
 
 ENTRYPOINT ["stargate"]
 CMD []

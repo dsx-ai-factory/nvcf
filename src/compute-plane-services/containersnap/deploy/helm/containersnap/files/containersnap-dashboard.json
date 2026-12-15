@@ -1,0 +1,324 @@
+{
+  "annotations": {
+    "list": [
+      {
+        "builtIn": 1,
+        "datasource": {
+          "type": "grafana",
+          "uid": "-- Grafana --"
+        },
+        "enable": true,
+        "hide": true,
+        "iconColor": "rgba(0, 211, 255, 1)",
+        "name": "Annotations & Alerts",
+        "type": "dashboard"
+      }
+    ]
+  },
+  "description": "Operator dashboard for containersnap. Mirrors the metric groups documented in docs/operate/observe.md.",
+  "editable": true,
+  "fiscalYearStartMonth": 0,
+  "graphTooltip": 1,
+  "id": null,
+  "links": [
+    {
+      "icon": "external link",
+      "tags": [],
+      "targetBlank": true,
+      "title": "docs/operate/observe.md",
+      "type": "link",
+      "url": "https://github.com/dsx-ai-factory/nvcf/blob/main/src/compute-plane-services/containersnap/docs/operate/observe.md"
+    }
+  ],
+  "panels": [
+    {
+      "type": "row",
+      "id": 100,
+      "title": "P2P efficacy",
+      "gridPos": {"h": 1, "w": 24, "x": 0, "y": 0},
+      "collapsed": false,
+      "panels": []
+    },
+    {
+      "id": 1,
+      "type": "stat",
+      "title": "P2P adoption rate (5m)",
+      "description": "sum(rate(containersnap_p2p_adopted_total[5m])) / sum(rate(containersnap_p2p_attempts_total[5m])). Healthy: > 0.95.",
+      "gridPos": {"h": 6, "w": 6, "x": 0, "y": 1},
+      "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
+      "targets": [
+        {
+          "expr": "sum(rate(containersnap_p2p_adopted_total[5m])) / clamp_min(sum(rate(containersnap_p2p_attempts_total[5m])), 1e-9)",
+          "refId": "A",
+          "instant": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "min": 0,
+          "max": 1,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {"color": "red", "value": null},
+              {"color": "orange", "value": 0.7},
+              {"color": "yellow", "value": 0.85},
+              {"color": "green", "value": 0.95}
+            ]
+          }
+        }
+      },
+      "options": {
+        "colorMode": "background",
+        "graphMode": "area",
+        "reduceOptions": {"calcs": ["lastNotNull"]}
+      }
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "Cluster-aggregate unpack work (lifetime)",
+      "description": "sum(containersnap_erofs_builds_total). Total number of erofs builds across the fleet since containersnapd start. Compare against (layers × nodes) baseline.",
+      "gridPos": {"h": 6, "w": 6, "x": 6, "y": 1},
+      "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
+      "targets": [
+        {"expr": "sum(containersnap_erofs_builds_total)", "refId": "A"}
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [{"color": "blue", "value": null}]
+          }
+        }
+      },
+      "options": {
+        "colorMode": "value",
+        "graphMode": "area",
+        "reduceOptions": {"calcs": ["lastNotNull"]}
+      }
+    },
+    {
+      "id": 3,
+      "type": "timeseries",
+      "title": "P2P attempts vs adopted vs failed",
+      "gridPos": {"h": 6, "w": 12, "x": 12, "y": 1},
+      "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
+      "targets": [
+        {"expr": "sum(rate(containersnap_p2p_attempts_total[1m]))", "refId": "A", "legendFormat": "attempts"},
+        {"expr": "sum(rate(containersnap_p2p_adopted_total[1m]))", "refId": "B", "legendFormat": "adopted"},
+        {"expr": "sum(rate(containersnap_p2p_failed_total[1m]))", "refId": "C", "legendFormat": "failed"}
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "custom": {"drawStyle": "line", "lineInterpolation": "smooth", "fillOpacity": 10}
+        }
+      }
+    },
+    {
+      "id": 4,
+      "type": "timeseries",
+      "title": "Bytes received from peers (rate)",
+      "description": "Per-node bandwidth into the P2P transfer layer. Sum across nodes ≈ saved registry egress.",
+      "gridPos": {"h": 6, "w": 12, "x": 0, "y": 7},
+      "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
+      "targets": [
+        {"expr": "sum by (instance) (rate(containersnap_p2p_bytes_in_total[1m]))", "refId": "A", "legendFormat": "{{instance}}"}
+      ],
+      "fieldConfig": {
+        "defaults": {"unit": "Bps"}
+      }
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "Erofs builds (cluster-aggregate, rate)",
+      "description": "Builds-per-second across all nodes. One build = one chain unpack. Spikes correspond to fleet-wide image rollouts.",
+      "gridPos": {"h": 6, "w": 12, "x": 12, "y": 7},
+      "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
+      "targets": [
+        {"expr": "sum(rate(containersnap_erofs_builds_total[1m]))", "refId": "A", "legendFormat": "builds/s (cluster)"}
+      ],
+      "fieldConfig": {"defaults": {"unit": "ops"}}
+    },
+    {
+      "type": "row",
+      "id": 101,
+      "title": "containerd pulls",
+      "gridPos": {"h": 1, "w": 24, "x": 0, "y": 13},
+      "collapsed": false,
+      "panels": []
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "Pulls the trigger saw, by result",
+      "description": "Each pull containerd sent to the trigger: local (layers here), peer (fetched from a peer), miss (no erofs anywhere: the registry serves it), error (failed inside containersnapd; the registry serves it).",
+      "gridPos": {"h": 6, "w": 12, "x": 0, "y": 14},
+      "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
+      "targets": [
+        {
+          "expr": "sum by (result) (rate(containersnap_containerd_lookups_total[5m]))",
+          "refId": "A",
+          "legendFormat": "{{result}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "custom": {"drawStyle": "bars", "fillOpacity": 70, "stacking": {"mode": "normal"}}
+        }
+      }
+    },
+    {
+      "id": 7,
+      "type": "timeseries",
+      "title": "Injected and missing layers (per node)",
+      "description": "Layers injected into containerd as erofs mounts, and those whose erofs image is missing (containers on them fail to start).",
+      "gridPos": {"h": 6, "w": 12, "x": 12, "y": 14},
+      "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
+      "targets": [
+        {"expr": "containersnap_containerd_injected_layers", "refId": "A", "legendFormat": "injected {{instance}}"},
+        {"expr": "containersnap_containerd_missing_layers", "refId": "B", "legendFormat": "missing {{instance}}"}
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "custom": {"drawStyle": "bars", "fillOpacity": 70, "stacking": {"mode": "normal"}}
+        }
+      }
+    },
+    {
+      "id": 8,
+      "type": "stat",
+      "title": "Pulls served without the registry (1h)",
+      "description": "Of the pulls the trigger saw, the fraction whose layers came from this node or a peer.",
+      "gridPos": {"h": 4, "w": 8, "x": 0, "y": 20},
+      "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
+      "targets": [
+        {
+          "expr": "sum(rate(containersnap_containerd_lookups_total{result=~\"local|peer\"}[1h])) / clamp_min(sum(rate(containersnap_containerd_lookups_total[1h])), 1e-9)",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": {"defaults": {"unit": "percentunit", "min": 0, "max": 1}},
+      "options": {"reduceOptions": {"calcs": ["lastNotNull"]}}
+    },
+    {
+      "id": 9,
+      "type": "stat",
+      "title": "Nodes missing the trigger",
+      "description": "Nodes where some allowRefs registry's hosts.toml lacks the pull trigger: their pulls skip containersnap.",
+      "gridPos": {"h": 4, "w": 8, "x": 8, "y": 20},
+      "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
+      "targets": [
+        {
+          "expr": "count(containersnap_containerd_trigger_registries < containersnap_containerd_trigger_registries_wanted) or vector(0)",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": {"defaults": {"unit": "percentunit", "min": 0, "max": 1}},
+      "options": {"reduceOptions": {"calcs": ["lastNotNull"]}}
+    },
+    {
+      "id": 10,
+      "type": "stat",
+      "title": "Injected layers without their erofs image",
+      "description": "Across the cluster. Containers on these layers fail to start; see docs/operate/troubleshoot.md#an-injected-layer-is-missing.",
+      "gridPos": {"h": 4, "w": 8, "x": 16, "y": 20},
+      "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
+      "targets": [{"expr": "sum(containersnap_containerd_missing_layers) or vector(0)", "refId": "A"}],
+      "fieldConfig": {"defaults": {"unit": "percentunit", "min": 0, "max": 1}},
+      "options": {"reduceOptions": {"calcs": ["lastNotNull"]}}
+    },
+    {
+      "type": "row",
+      "id": 102,
+      "title": "Mesh discovery",
+      "gridPos": {"h": 1, "w": 24, "x": 0, "y": 24},
+      "collapsed": false,
+      "panels": []
+    },
+    {
+      "id": 11,
+      "type": "timeseries",
+      "title": "Mesh membership state (per node)",
+      "description": "Each node's view of the mesh. members_dead > 0 sustained = a real outage or a stuck SelfIdentity row.",
+      "gridPos": {"h": 7, "w": 12, "x": 0, "y": 25},
+      "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
+      "targets": [
+        {"expr": "containersnap_mesh_members_alive", "refId": "A", "legendFormat": "alive {{instance}}"},
+        {"expr": "containersnap_mesh_members_suspect", "refId": "B", "legendFormat": "suspect {{instance}}"},
+        {"expr": "containersnap_mesh_members_dead", "refId": "C", "legendFormat": "dead {{instance}}"}
+      ],
+      "fieldConfig": {"defaults": {"unit": "short"}}
+    },
+    {
+      "id": 12,
+      "type": "timeseries",
+      "title": "Gossip activity",
+      "description": "Sync RPCs per second + supervisor restarts. Restart spikes are bugs — see docs/operate/observe.md.",
+      "gridPos": {"h": 7, "w": 12, "x": 12, "y": 25},
+      "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
+      "targets": [
+        {"expr": "sum(rate(containersnap_mesh_gossip_ticks_total[1m]))", "refId": "A", "legendFormat": "gossip ticks/s"},
+        {"expr": "sum(rate(containersnap_mesh_sync_rpc_in_total[1m]))", "refId": "B", "legendFormat": "sync rpc in/s"},
+        {"expr": "sum(rate(containersnap_mesh_gossip_errors_total[1m]))", "refId": "C", "legendFormat": "errors/s"},
+        {"expr": "sum(rate(containersnap_mesh_gossip_restarts_total[1m]))", "refId": "D", "legendFormat": "supervisor restarts/s"}
+      ],
+      "fieldConfig": {"defaults": {"unit": "ops"}}
+    },
+    {
+      "type": "row",
+      "id": 103,
+      "title": "Resilience",
+      "gridPos": {"h": 1, "w": 24, "x": 0, "y": 32},
+      "collapsed": false,
+      "panels": []
+    },
+    {
+      "id": 14,
+      "type": "timeseries",
+      "title": "Erofs files + bytes on disk (per node)",
+      "description": "Current count of cached erofs images and their total size on /var/lib/containersnap/overlay/erofs/. Hard cap is erofsCacheCapBytes.",
+      "gridPos": {"h": 6, "w": 24, "x": 0, "y": 33},
+      "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
+      "targets": [
+        {"expr": "containersnap_erofs_files", "refId": "A", "legendFormat": "files {{instance}}"},
+        {"expr": "containersnap_erofs_bytes", "refId": "B", "legendFormat": "bytes {{instance}}"}
+      ],
+      "fieldConfig": {"defaults": {"unit": "short"}}
+    }
+  ],
+  "refresh": "30s",
+  "schemaVersion": 39,
+  "tags": ["containersnap", "p2p"],
+  "templating": {
+    "list": [
+      {
+        "current": {"selected": false, "text": "Prometheus", "value": "Prometheus"},
+        "hide": 0,
+        "includeAll": false,
+        "label": "Datasource",
+        "multi": false,
+        "name": "DS_PROMETHEUS",
+        "options": [],
+        "query": "prometheus",
+        "refresh": 1,
+        "regex": "",
+        "skipUrlSync": false,
+        "type": "datasource"
+      }
+    ]
+  },
+  "time": {"from": "now-1h", "to": "now"},
+  "timepicker": {},
+  "timezone": "",
+  "title": "Containersnap",
+  "uid": "containersnap-p2p",
+  "version": 1,
+  "weekStart": ""
+}

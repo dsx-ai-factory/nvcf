@@ -241,6 +241,24 @@ processors:
     attributes:
       - action: delete
         key: service.instance.id
+      - action: insert
+        key: instance_id
+        value: ${env:NVCF_INSTANCE_ID:-unknown}
+  transform/drop_empty_labels:
+    error_mode: ignore
+    metric_statements:
+      - context: resource
+        statements:
+          - set(resource.attributes, Filter(resource.attributes, (_, v) => v != ""))
+      - context: scope
+        statements:
+          - set(scope.attributes, Filter(scope.attributes, (_, v) => v != ""))
+  transform/set_observed_time:
+    error_mode: ignore
+    log_statements:
+      - context: log
+        statements:
+          - set(log.observed_time, Now()) where log.observed_time_unix_nano == 0
 extensions:
   basicauth/GRAFANA_CLOUD-Grafana_prd-metrics:
     client_auth:
@@ -294,7 +312,7 @@ service:
         - batch:
             exporter:
               otlp:
-                endpoint: ${env:OTEL_EXPORTER_OTLP_ENDPOINT:-http://localhost:4317}
+                endpoint: ${env:OTEL_EXPORTER_OTLP_ENDPOINT}
                 headers:
                   - name: lightstep-access-token
                     value: ${env:OTEL_TRACING_ACCESS_TOKEN}
@@ -307,6 +325,7 @@ service:
         - splunk_hec/SPLUNK-splunk-prd-logs
       processors:
         - memory_limiter
+        - transform/set_observed_time
         - attributes/add-metadata
         - batch
     metrics:
@@ -319,6 +338,7 @@ service:
         - memory_limiter
         - filter/metrics
         - resource
+        - transform/drop_empty_labels
         - metrics_transform
         - batch
     traces:

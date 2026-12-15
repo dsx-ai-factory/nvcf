@@ -21,6 +21,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -31,10 +32,12 @@ import (
 
 const defaultConnectTimeout = 10 * time.Second
 
+// inClusterCAPath is the standard mount path for the API server's CA bundle
+// inside any pod with automountServiceAccountToken: true. Declared as a var
+// (not const) so tests can point it at a fixture file.
+var inClusterCAPath = "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
+
 const (
-	// inClusterCAPath is the standard mount path for the API server's CA bundle
-	// inside any pod with automountServiceAccountToken: true.
-	inClusterCAPath = "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
 	// inClusterAPIURL is the in-cluster ClusterIP DNS name of the Kubernetes
 	// API service. Probing this proves the service-routing layer (kube-proxy,
 	// Cilium eBPF, OVN-Kubernetes, etc.) is working, regardless of which
@@ -74,15 +77,16 @@ func (e Endpoint) DisplayAddr() string {
 	return fmt.Sprintf("%s:%d", e.Host, e.Port)
 }
 
-// TestEndpoint checks connectivity to the endpoint based on its protocol.
-func TestEndpoint(ep Endpoint) bool {
+// TestEndpoint checks connectivity to the endpoint based on its protocol. Every
+// probe is bounded by defaultConnectTimeout and by ctx.
+func TestEndpoint(ctx context.Context, ep Endpoint) bool {
 	switch ep.Protocol {
 	case protocolHTTPS:
-		return testHTTPS(ep.URL)
+		return testHTTPS(ctx, ep.URL)
 	case protocolTCP:
-		return testTCP(ep.Host, ep.Port, false)
+		return testTCP(ctx, ep.Host, ep.Port, false)
 	case protocolTCPTLS:
-		return testTCP(ep.Host, ep.Port, true)
+		return testTCP(ctx, ep.Host, ep.Port, true)
 	default:
 		return false
 	}
@@ -91,7 +95,7 @@ func TestEndpoint(ep Endpoint) bool {
 // testHTTPS performs an HTTP HEAD request. Any response (including HTTP errors,
 // TLS handshake errors, or non-HTTP responses like gRPC) indicates the server
 // is reachable.
-func testHTTPS(url string) bool {
+func testHTTPS(ctx context.Context, url string) bool {
 	client := &http.Client{
 		Timeout: defaultConnectTimeout,
 		Transport: &http.Transport{
@@ -104,7 +108,7 @@ func testHTTPS(url string) bool {
 		},
 	}
 
-	req, err := http.NewRequest(http.MethodHead, url, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodHead, url, nil)
 	if err != nil {
 		return false
 	}
@@ -152,10 +156,14 @@ func isTLSOrProtocolError(err error) bool {
 }
 
 // testTCP dials a TCP connection (optionally wrapping with TLS). An SSL
-// handshake error still counts as reachable.
-func testTCP(host string, port int, useTLS bool) bool {
+// handshake error still counts as reachable, but a handshake that gets no
+// answer does not: a wedged server can complete TCP from its listen backlog
+// and never reply to the ClientHello.
+func testTCP(ctx context.Context, host string, port int, useTLS bool) bool {
+	ctx, cancel := context.WithTimeout(ctx, defaultConnectTimeout)
+	defer cancel()
 	addr := net.JoinHostPort(host, fmt.Sprintf("%d", port))
-	conn, err := net.DialTimeout("tcp", addr, defaultConnectTimeout)
+	conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", addr)
 	if err != nil {
 		return false
 	}
@@ -166,7 +174,11 @@ func testTCP(host string, port int, useTLS bool) bool {
 			ServerName: host,
 			MinVersion: tls.VersionTLS12,
 		})
-		if err := tlsConn.Handshake(); err != nil {
+		if err := tlsConn.HandshakeContext(ctx); err != nil {
+			var netErr net.Error
+			if ctx.Err() != nil || (errors.As(err, &netErr) && netErr.Timeout()) {
+				return false
+			}
 			// TLS error means the server responded, so it is reachable.
 			return true
 		}
@@ -220,15 +232,18 @@ func probeInClusterDNS(ctx context.Context) bool {
 // care about the response status; only that the cluster's
 // kube-proxy / eBPF / OVN-Kubernetes / etc. did its job.
 //
-// Uses the standard in-cluster CA bundle when present; falls back to
-// InsecureSkipVerify only when the CA is unreadable (e.g., running outside
-// a pod for dev/testing) — TLS verification of a remote API server is
-// not the goal of this probe, the routing capability is.
+// Requires the standard in-cluster CA bundle to build a verified TLS
+// config; fails closed (reports routing as unproven) when the CA is
+// unreadable rather than skipping certificate/hostname verification.
 func probeKubernetesAPIServiceIP(ctx context.Context) bool {
+	tlsConfig, ok := inClusterTLSConfig()
+	if !ok {
+		return false
+	}
 	client := &http.Client{
 		Timeout: defaultConnectTimeout,
 		Transport: &http.Transport{
-			TLSClientConfig: inClusterTLSConfig(),
+			TLSClientConfig: tlsConfig,
 		},
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, inClusterAPIURL, nil)
@@ -247,14 +262,16 @@ func probeKubernetesAPIServiceIP(ctx context.Context) bool {
 	return false
 }
 
-// inClusterTLSConfig returns a *tls.Config that trusts the cluster's CA
-// when the standard SA-mount is present, or skips verification otherwise.
-// Skipping verify is acceptable here because the probe is solely a
-// "routing reaches a TLS-speaking endpoint" capability check.
-func inClusterTLSConfig() *tls.Config {
+// inClusterTLSConfig returns a verified *tls.Config trusting the cluster's
+// CA when the standard SA-mount is present. The second return value is
+// false when the CA bundle can't be read or parsed, signaling the caller
+// to fail closed instead of connecting without certificate/hostname
+// verification.
+func inClusterTLSConfig() (*tls.Config, bool) {
 	pool := x509.NewCertPool()
-	if caBytes, err := os.ReadFile(inClusterCAPath); err == nil && pool.AppendCertsFromPEM(caBytes) {
-		return &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}
+	caBytes, err := os.ReadFile(inClusterCAPath)
+	if err != nil || !pool.AppendCertsFromPEM(caBytes) {
+		return nil, false
 	}
-	return &tls.Config{InsecureSkipVerify: true, MinVersion: tls.VersionTLS12} // #nosec G402 — routing-only probe
+	return &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}, true
 }

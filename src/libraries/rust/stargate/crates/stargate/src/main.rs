@@ -18,8 +18,10 @@ use std::net::SocketAddr;
 
 use anyhow::{Context, Result};
 use stargate::registration::{
-    DEFAULT_REGISTRATION_UPDATE_IDLE_TIMEOUT, DEFAULT_REGISTRATION_UPDATE_MAX_IDLE_TIMEOUT,
+    DEFAULT_DEREGISTERED_MODEL_GRACE, DEFAULT_REGISTRATION_UPDATE_IDLE_TIMEOUT,
+    DEFAULT_REGISTRATION_UPDATE_MAX_IDLE_TIMEOUT,
 };
+use stargate_protocol::parse_explicit_http_uri;
 use stargate_protocol::{BackendConnectivity, TunnelTransportProtocol};
 use stargate_runtime::wait_for_termination_signal;
 use tracing::{error, info, warn};
@@ -29,10 +31,27 @@ mod startup;
 
 use startup::runtime_from_args;
 
+const MAX_DEREGISTERED_MODEL_GRACE_MS: u64 = 7 * 24 * 60 * 60 * 1000;
+
 mod built_info {
     include!(concat!(env!("OUT_DIR"), "/built.rs"));
 }
 
+const BUILD_VERSION: &str = match option_env!("STARGATE_BUILD_VERSION") {
+    Some(version) => version,
+    None => match built_info::GIT_COMMIT_HASH {
+        Some(commit) => commit,
+        None => "unknown",
+    },
+};
+// Bazel stamps the commit; a cargo build takes it from the checkout.
+const BUILD_REVISION: &str = match option_env!("STARGATE_BUILD_COMMIT") {
+    Some(commit) => commit,
+    None => match built_info::GIT_COMMIT_HASH_SHORT {
+        Some(commit) => commit,
+        None => "",
+    },
+};
 const DEFAULT_PROXY_MAX_REPLAY_BODY_BYTES: usize = 64 * 1024 * 1024;
 
 fn parse_nonzero_millis(value: &str) -> std::result::Result<u64, String> {
@@ -53,8 +72,28 @@ fn parse_nonzero_usize(value: &str) -> std::result::Result<usize, String> {
         .ok_or_else(|| "value must be greater than 0".to_string())
 }
 
+fn parse_nonzero_u32(value: &str) -> std::result::Result<u32, String> {
+    let count = value
+        .parse::<u32>()
+        .map_err(|err| format!("invalid count: {err}"))?;
+    (count > 0)
+        .then_some(count)
+        .ok_or_else(|| "value must be greater than 0".to_string())
+}
+
+fn parse_remote_watch_url(value: &str) -> std::result::Result<String, String> {
+    parse_explicit_http_uri(value)
+        .map_err(|_| "remote Watch URL must be an explicit http:// or https:// URI".to_string())
+}
+
+fn parse_grpc_pylon_dial_uri(value: &str) -> std::result::Result<String, String> {
+    parse_explicit_http_uri(value).map_err(|_| {
+        "Pylon gRPC dial address must be an explicit http:// or https:// URI".to_string()
+    })
+}
+
 #[derive(clap::Parser, Debug)]
-#[command(name = "stargate")]
+#[command(name = "stargate", version = BUILD_VERSION)]
 struct Args {
     /// Stable Stargate process or pod identity.
     #[arg(long, value_name = "ID")]
@@ -71,7 +110,7 @@ struct Args {
     /// Self gRPC address published by non-Kubernetes discovery and used as the port source for Kubernetes advertised hostnames.
     #[arg(long, value_name = "ADDR")]
     advertise_addr: SocketAddr,
-    /// DNS name used for Stargate peer discovery. In Kubernetes this should be the headless Service so EndpointSlice readiness controls peer visibility and development-only relay targets.
+    /// DNS name used for Stargate peer discovery. In Kubernetes this should be the headless Service so warming and ready peers remain discoverable.
     #[arg(long, value_name = "DNS_NAME")]
     stargate_discovery_dns_name: String,
     /// Additional recursive WatchStargates seeds for remote regions. Pylons register only to concrete `stargates` entries returned by watch snapshots. Repeatable.
@@ -79,11 +118,19 @@ struct Args {
         long,
         env = "STARGATE_REMOTE_WATCH_URLS",
         value_delimiter = ',',
+        value_parser = parse_remote_watch_url,
         value_name = "URL"
     )]
     remote_stargate_url: Vec<String>,
+    /// Permit explicit plaintext HTTP remote Watch endpoints for development only.
+    #[arg(
+        long,
+        default_value_t = false,
+        env = "STARGATE_ALLOW_INSECURE_REMOTE_WATCH_HTTP"
+    )]
+    allow_insecure_remote_watch_http: bool,
     /// Optional TCP load-balancer dial address for pylons; per-pod addresses remain the advertised gRPC authority/SNI identity.
-    #[arg(long, value_name = "ADDR")]
+    #[arg(long, value_parser = parse_grpc_pylon_dial_uri, value_name = "URI")]
     grpc_pylon_dial_addr: Option<String>,
     /// Backend hostname template supporting `{pod_name}` and `{namespace}`; its rendered host is the pylon gRPC authority and reverse QUIC SNI.
     #[arg(long, value_name = "TEMPLATE")]
@@ -125,14 +172,40 @@ struct Args {
         value_name = "MS"
     )]
     registration_update_max_idle_timeout_ms: u64,
+    /// Minimum soft TTL for a routing reservation. The soft TTL is the
+    /// selected backend's RTT clamped to the min and max; after it, the
+    /// backend's next registration update ends the reservation. Settlement
+    /// already waits for that update, so a larger floor only adds time in
+    /// which the request is counted twice.
+    #[arg(long, default_value_t = 1, value_name = "MS")]
+    routing_reservation_ttl_min_ms: u64,
+    /// Maximum soft TTL for a routing reservation. It bounds the effect of a
+    /// bad RTT sample and never ends a reservation on its own; a backend that
+    /// stops reporting keeps its reservations until it reports or is removed.
+    #[arg(long, default_value_t = 1000, value_name = "MS")]
+    routing_reservation_ttl_max_ms: u64,
+    /// How long a model stays known after its last backend deregisters.
+    /// Requests in this window get a retryable `503` with `Retry-After`
+    /// instead of `404`, covering backend replacement. 0 disables; at most
+    /// 7 days.
+    #[arg(
+        long,
+        default_value_t = DEFAULT_DEREGISTERED_MODEL_GRACE.as_millis() as u64,
+        env = "STARGATE_DEREGISTERED_MODEL_GRACE_MS",
+        value_name = "MS",
+        value_parser = clap::value_parser!(u64).range(..=MAX_DEREGISTERED_MODEL_GRACE_MS)
+    )]
+    deregistered_model_grace_ms: u64,
     /// Grace period for shutdown tasks after Stargate starts draining.
     #[arg(long, default_value_t = 30000, value_name = "MS")]
     shutdown_drain_timeout_ms: u64,
     /// Timeout for establishing outbound direct QUIC connections and development-only peer relays.
     #[arg(long, default_value_t = 2000, value_name = "MS")]
     quic_connect_timeout_ms: u64,
-    /// Timeout for each proxied request over an established QUIC tunnel.
-    #[arg(long, default_value_t = 30000, value_name = "MS")]
+    /// Timeout for response headers on each proxied request over an
+    /// established QUIC tunnel. Engines may hold headers while a request is
+    /// queued, so this must exceed the longest queue wait callers tolerate.
+    #[arg(long, default_value_t = 300000, value_name = "MS")]
     quic_request_timeout_ms: u64,
     /// Number of direct QUIC connections opened per backend.
     #[arg(
@@ -220,6 +293,12 @@ struct Args {
     /// Timeout waiting for a reverse tunnel connection after registration.
     #[arg(long, default_value_t = 10000, value_name = "MS")]
     reverse_tunnel_connect_timeout_ms: u64,
+    /// QUIC keep-alive interval Stargate sends on reverse tunnels; must be below the max idle timeout.
+    #[arg(long, default_value_t = 5000, value_parser = parse_nonzero_millis, value_name = "MS")]
+    reverse_tunnel_keep_alive_interval_ms: u64,
+    /// QUIC max idle timeout for reverse tunnels; bounds how long a Pylon that vanished without closing its tunnel keeps receiving requests.
+    #[arg(long, default_value_t = 15000, value_parser = parse_nonzero_millis, value_name = "MS")]
+    reverse_tunnel_max_idle_timeout_ms: u64,
     /// Tunnel protocol used for proxied request streams; must match pylon.
     #[arg(long, default_value_t = TunnelTransportProtocol::RawQuic, value_name = "PROTOCOL")]
     tunnel_protocol: TunnelTransportProtocol,
@@ -235,6 +314,38 @@ struct Args {
     /// OAuth2 host for minting worker-auth tokens at `<host>/token` with the secrets-file id/secret instead of a static bearer token.
     #[arg(long, env = "OAUTH2_PROVIDER_HOST", value_name = "URL")]
     oauth2_provider_host: Option<String>,
+    /// Startup warmup window: `/readyz` returns `503` for this many milliseconds after startup.
+    /// Zero disables the warmup and the replica is ready immediately.
+    /// During the warmup the stabilization sampler may promote the replica to ready earlier
+    /// once backends are detected; the fixed window is the upper bound.
+    #[arg(
+        long,
+        default_value_t = 0,
+        env = "STARGATE_READINESS_WARMUP_MS",
+        value_name = "MS"
+    )]
+    readiness_warmup_ms: u64,
+    /// How often the warmup stabilization sampler reads the total active backend count.
+    /// Only used when `--readiness-warmup-ms` is nonzero.
+    #[arg(
+        long,
+        default_value_t = 1000,
+        value_parser = parse_nonzero_millis,
+        env = "STARGATE_READINESS_STABILIZATION_SAMPLE_INTERVAL_MS",
+        value_name = "MS"
+    )]
+    readiness_stabilization_sample_interval_ms: u64,
+    /// Number of consecutive stable non-zero backend samples required to promote the replica
+    /// to ready before the fixed warmup window elapses.
+    /// Only used when `--readiness-warmup-ms` is nonzero.
+    #[arg(
+        long,
+        default_value_t = 5,
+        value_parser = parse_nonzero_u32,
+        env = "STARGATE_READINESS_STABILIZATION_WINDOW",
+        value_name = "N"
+    )]
+    readiness_stabilization_window: u32,
 }
 
 #[tokio::main]
@@ -351,8 +462,8 @@ async fn run(args: Args) -> Result<()> {
 
 fn log_startup(args: &Args) {
     info!(
-        version = built_info::PKG_VERSION,
-        commit_short_sha = built_info::GIT_COMMIT_HASH_SHORT.unwrap_or("unknown"),
+        version = BUILD_VERSION,
+        commit_short_sha = BUILD_REVISION,
         config = ?args,
         "starting stargate"
     );
@@ -382,7 +493,7 @@ mod tests {
     use std::time::Duration;
 
     use parking_lot::Mutex;
-    use stargate::proxy::{ProxyRetryConfig, ProxyTransportConfig};
+    use stargate::proxy::{ProxyRetryConfig, ProxyTransportConfig, ReverseTunnelLiveness};
     use stargate_tls::ServerTlsIdentity;
 
     use super::startup::{
@@ -391,6 +502,120 @@ mod tests {
         proxy_transport_config_from_args, runtime_config_from_args, worker_auth_startup_from_args,
     };
     use super::*;
+
+    // Long options and environment variables listed by `stargate --help` in
+    // v0.19.2 (d12dd96dfbefb63c7c405baa0d1feba4e14f397b), the oldest supported
+    // release. Released launch specifications may pass any of them. Do not
+    // regenerate from the candidate; retire entries only after the release
+    // leaves the support window and no retained release needs them.
+    const V0_19_2_LONG_OPTIONS: &[&str] = &[
+        "advertise-addr",
+        "advertised-hostname-template",
+        "allow-insecure-remote-watch-http",
+        "backend-connectivity",
+        "direct-quic-connections",
+        "disable-dns-discovery",
+        "dns-poll-ms",
+        "dns-resolver-ttl-ms",
+        "enable-dev-peer-forwarding",
+        "grpc-pylon-dial-addr",
+        "http-listen-addr",
+        "lb-config-path",
+        "listen-addr",
+        "metrics-port",
+        "metrics-prefix",
+        "model-discovery-listen-addr",
+        "oauth2-provider-host",
+        "otel-endpoint",
+        "otel-service-name",
+        "pod-name",
+        "pod-namespace",
+        "proxy-max-connect-retries",
+        "proxy-max-replay-body-bytes",
+        "proxy-max-request-retries",
+        "proxy-require-pylon-retry-signal",
+        "proxy-retry-budget-header",
+        "quic-connect-timeout-ms",
+        "quic-insecure",
+        "quic-request-timeout-ms",
+        "readiness-stabilization-sample-interval-ms",
+        "readiness-stabilization-window",
+        "readiness-warmup-ms",
+        "registration-update-idle-timeout-ms",
+        "registration-update-max-idle-timeout-ms",
+        "remote-stargate-url",
+        "reverse-tunnel-connect-timeout-ms",
+        "reverse-tunnel-listen-addr",
+        "reverse-tunnel-pylon-dial-addr",
+        "secrets-json-path",
+        "secrets-path",
+        "shutdown-drain-timeout-ms",
+        "stargate-discovery-dns-name",
+        "stargate-id",
+        "tls-cert-path",
+        "tls-key-path",
+        "tunnel-protocol",
+        "version",
+        "watch-heartbeat-ms",
+        "worker-auth-endpoint",
+    ];
+    const V0_19_2_ENV_VARS: &[&str] = &[
+        "OAUTH2_PROVIDER_HOST",
+        "OTEL_EXPORTER_OTLP_ENDPOINT",
+        "POD_NAME",
+        "POD_NAMESPACE",
+        "SECRETS_JSON_PATH",
+        "SECRETS_PATH",
+        "STARGATE_ALLOW_INSECURE_REMOTE_WATCH_HTTP",
+        "STARGATE_DIRECT_QUIC_CONNECTIONS",
+        "STARGATE_PROXY_MAX_CONNECT_RETRIES",
+        "STARGATE_PROXY_MAX_REPLAY_BODY_BYTES",
+        "STARGATE_PROXY_MAX_REQUEST_RETRIES",
+        "STARGATE_PROXY_REQUIRE_PYLON_RETRY_SIGNAL",
+        "STARGATE_PROXY_RETRY_BUDGET_HEADER",
+        "STARGATE_QUIC_INSECURE",
+        "STARGATE_READINESS_STABILIZATION_SAMPLE_INTERVAL_MS",
+        "STARGATE_READINESS_STABILIZATION_WINDOW",
+        "STARGATE_READINESS_WARMUP_MS",
+        "STARGATE_REGISTRATION_UPDATE_IDLE_TIMEOUT_MS",
+        "STARGATE_REGISTRATION_UPDATE_MAX_IDLE_TIMEOUT_MS",
+        "STARGATE_REMOTE_WATCH_URLS",
+        "STARGATE_TLS_CERT_PATH",
+        "STARGATE_TLS_KEY_PATH",
+    ];
+
+    #[test]
+    fn released_cli_options_remain_accepted() {
+        let mut command = <Args as clap::CommandFactory>::command();
+        // Building adds the generated --help and --version options.
+        command.build();
+        let mut options = std::collections::BTreeSet::new();
+        let mut env_vars = std::collections::BTreeSet::new();
+        for arg in command.get_arguments() {
+            options.extend(arg.get_long());
+            options.extend(arg.get_all_aliases().into_iter().flatten());
+            if let Some(name) = arg.get_env() {
+                env_vars.insert(name.to_string_lossy().into_owned());
+            }
+        }
+        let missing_options: Vec<_> = V0_19_2_LONG_OPTIONS
+            .iter()
+            .filter(|option| !options.contains(**option))
+            .collect();
+        assert!(
+            missing_options.is_empty(),
+            "released stargate options are no longer accepted: {missing_options:?}; \
+             keep them as hidden deprecated options"
+        );
+        let missing_env_vars: Vec<_> = V0_19_2_ENV_VARS
+            .iter()
+            .filter(|name| !env_vars.contains(**name))
+            .collect();
+        assert!(
+            missing_env_vars.is_empty(),
+            "released stargate environment variables are no longer read: {missing_env_vars:?}"
+        );
+    }
 
     #[derive(Clone)]
     struct TestLogWriter(Arc<Mutex<Vec<u8>>>);
@@ -480,6 +705,7 @@ mod tests {
         let args = parse_args("");
         let config = runtime_config_from_args(&args, proxy_transport(&args))
             .expect("runtime config should parse");
+        assert_eq!(config.warmup.warmup_duration, Duration::ZERO);
         assert!(config.forwarding.is_none());
         assert_eq!(
             config
@@ -504,6 +730,46 @@ mod tests {
         assert_eq!(config.quic.direct_quic_connections, 3);
         assert_eq!(config.quic.tunnel_protocol, TunnelTransportProtocol::Http3);
         assert!(config.quic.quic_insecure);
+    }
+
+    #[test]
+    fn reverse_tunnel_liveness_defaults_and_overrides_parse() {
+        assert_eq!(
+            proxy_transport(&parse_args(""))
+                .quic
+                .reverse_tunnel_liveness,
+            ReverseTunnelLiveness {
+                keep_alive_interval: Duration::from_secs(5),
+                max_idle_timeout: Duration::from_secs(15),
+            }
+        );
+        let args = parse_args(
+            "--reverse-tunnel-keep-alive-interval-ms 250 \
+             --reverse-tunnel-max-idle-timeout-ms 1000",
+        );
+        assert_eq!(
+            proxy_transport(&args).quic.reverse_tunnel_liveness,
+            ReverseTunnelLiveness {
+                keep_alive_interval: Duration::from_millis(250),
+                max_idle_timeout: Duration::from_millis(1000),
+            }
+        );
+    }
+
+    #[test]
+    fn reverse_tunnel_liveness_rejects_zero_and_late_keep_alive() {
+        assert_parse_error(
+            "--reverse-tunnel-keep-alive-interval-ms 0",
+            "greater than 0",
+        );
+        assert_parse_error("--reverse-tunnel-max-idle-timeout-ms 0", "greater than 0");
+        let args = parse_args(
+            "--reverse-tunnel-keep-alive-interval-ms 1000 \
+             --reverse-tunnel-max-idle-timeout-ms 1000",
+        );
+        let err = proxy_transport_config_from_args(&args)
+            .expect_err("keep-alive at the idle timeout cannot keep the tunnel open");
+        assert_error_contains(&err, "must be less than");
     }
 
     fn make_discovery_with_resolver(
@@ -549,9 +815,9 @@ mod tests {
              --secrets-json-path auth.token",
         );
         let (_, output) = capture_logs(tracing::Level::INFO, || log_startup(&args));
-        let expected_commit = built_info::GIT_COMMIT_HASH_SHORT.unwrap_or("unknown");
+        let expected_commit = BUILD_REVISION;
         for expected in [
-            format!("version=\"{}\"", built_info::PKG_VERSION),
+            format!("version=\"{BUILD_VERSION}\""),
             format!("commit_short_sha=\"{expected_commit}\""),
             format!("config={args:?}"),
         ] {
@@ -585,6 +851,18 @@ mod tests {
     }
 
     #[test]
+    fn readiness_warmup_override_reaches_runtime_config() {
+        let args = parse_args("--readiness-warmup-ms 1234");
+        let config = runtime_config_from_args(&args, proxy_transport(&args))
+            .expect("runtime config should parse");
+
+        assert_eq!(config.warmup.warmup_duration, Duration::from_millis(1234));
+
+        let disabled = parse_args("--readiness-warmup-ms 0");
+        assert_eq!(disabled.readiness_warmup_ms, 0);
+    }
+
+    #[test]
     fn registration_update_idle_timeout_default_matches_runtime_default() {
         let args = parse_args("");
         assert_eq!(
@@ -594,6 +872,68 @@ mod tests {
         assert_eq!(
             Duration::from_millis(args.registration_update_max_idle_timeout_ms),
             DEFAULT_REGISTRATION_UPDATE_MAX_IDLE_TIMEOUT
+        );
+    }
+
+    #[test]
+    fn routing_reservation_ttl_defaults_and_bounds_are_validated() {
+        let args = parse_args("");
+        assert_eq!(args.routing_reservation_ttl_min_ms, 1);
+        assert_eq!(args.routing_reservation_ttl_max_ms, 1000);
+        let args = parse_args("--routing-reservation-ttl-max-ms 5");
+        let config = runtime_config_from_args(&args, proxy_transport(&args))
+            .expect("a maximum above the default minimum should reach runtime config");
+        assert_eq!(config.routing_reservation_ttl_min, Duration::from_millis(1));
+        assert_eq!(config.routing_reservation_ttl_max, Duration::from_millis(5));
+        let args =
+            parse_args("--routing-reservation-ttl-min-ms 20 --routing-reservation-ttl-max-ms 200");
+        let config = runtime_config_from_args(&args, proxy_transport(&args))
+            .expect("valid TTL bounds should reach runtime config");
+        assert_eq!(
+            config.routing_reservation_ttl_min,
+            Duration::from_millis(20)
+        );
+        assert_eq!(
+            config.routing_reservation_ttl_max,
+            Duration::from_millis(200)
+        );
+
+        let args =
+            parse_args("--routing-reservation-ttl-min-ms 20 --routing-reservation-ttl-max-ms 10");
+        let error = runtime_config_from_args(&args, proxy_transport(&args))
+            .err()
+            .expect("minimum TTL above maximum should fail startup config");
+        assert!(
+            error
+                .to_string()
+                .contains("minimum must not exceed maximum")
+        );
+    }
+
+    #[test]
+    fn deregistered_model_grace_default_and_override_reach_runtime_config() {
+        let args = parse_args("");
+        let config = runtime_config_from_args(&args, proxy_transport(&args))
+            .expect("runtime config should parse");
+        assert_eq!(
+            config.deregistered_model_grace,
+            DEFAULT_DEREGISTERED_MODEL_GRACE
+        );
+
+        let args = parse_args("--deregistered-model-grace-ms 0");
+        let config = runtime_config_from_args(&args, proxy_transport(&args))
+            .expect("runtime config should parse");
+        assert_eq!(config.deregistered_model_grace, Duration::ZERO);
+
+        let args = parse_args("--deregistered-model-grace-ms 604800000");
+        assert_eq!(
+            args.deregistered_model_grace_ms,
+            MAX_DEREGISTERED_MODEL_GRACE_MS
+        );
+        assert_parse_error("--deregistered-model-grace-ms 604800001", "604800001");
+        assert_parse_error(
+            "--deregistered-model-grace-ms 18446744073709551615",
+            "18446744073709551615",
         );
     }
 
@@ -717,7 +1057,7 @@ mod tests {
         assert_eq!(defaults.reverse_tunnel_pylon_dial_addr, None);
         assert_eq!(defaults.grpc_pylon_dial_addr, None);
         let args = parse_args(
-            "--grpc-pylon-dial-addr stargate-grpc-lb.stargate.svc.cluster.local:443 \
+            "--grpc-pylon-dial-addr https://stargate-grpc-lb.stargate.svc.cluster.local:443 \
              --reverse-tunnel-listen-addr 0.0.0.0:50072 \
              --reverse-tunnel-pylon-dial-addr stargate-quic-lb.stargate.svc.cluster.local:50072",
         );
@@ -727,8 +1067,49 @@ mod tests {
         );
         assert_eq!(
             args.grpc_pylon_dial_addr.as_deref(),
-            Some("stargate-grpc-lb.stargate.svc.cluster.local:443")
+            Some("https://stargate-grpc-lb.stargate.svc.cluster.local:443")
         );
+
+        assert_parse_error(
+            "--grpc-pylon-dial-addr stargate-grpc-lb.stargate.svc.cluster.local:443",
+            "Pylon gRPC dial address must be an explicit http:// or https:// URI",
+        );
+    }
+
+    #[tokio::test]
+    async fn remote_watch_url_cli_requires_an_explicit_permitted_http_uri() {
+        let args = parse_args("--remote-stargate-url https://region-b.example.test:50071");
+        assert_eq!(
+            args.remote_stargate_url,
+            ["https://region-b.example.test:50071"]
+        );
+
+        let plaintext =
+            parse_args("--remote-stargate-url http://127.0.0.1:50071 --disable-dns-discovery");
+        let error = startup::validate_discovery_args(&plaintext)
+            .expect_err("plaintext Watch URI should require a development opt-in");
+        assert_error_contains(
+            &error,
+            "http:// remote Watch URLs require --allow-insecure-remote-watch-http",
+        );
+
+        let development = parse_args(
+            "--allow-insecure-remote-watch-http \
+             --remote-stargate-url http://127.0.0.1:50071",
+        );
+        startup::validate_discovery_args(&development)
+            .expect("development HTTP opt-in should permit plaintext Watch URIs");
+
+        for invalid in [
+            "region-b.example.test:50071",
+            "ftp://region-b.example.test:50071",
+            "https://",
+        ] {
+            assert_parse_error(
+                &format!("--remote-stargate-url {invalid}"),
+                "remote Watch URL must be an explicit http:// or https:// URI",
+            );
+        }
     }
     fn test_resolver(_: Duration) -> Result<hickory_resolver::TokioAsyncResolver> {
         Ok(hickory_resolver::TokioAsyncResolver::tokio(
@@ -1040,5 +1421,58 @@ mod tests {
             .await
             .expect_err("unreadable secrets file must fail");
         assert!(error.to_string().contains("failed to read"), "{error:#}");
+    }
+
+    #[test]
+    fn readiness_warmup_defaults_and_overrides_parse() {
+        let defaults = parse_args("");
+        assert_eq!(
+            defaults.readiness_warmup_ms, 0,
+            "warmup defaults to disabled"
+        );
+        assert_eq!(defaults.readiness_stabilization_sample_interval_ms, 1000);
+        assert_eq!(defaults.readiness_stabilization_window, 5);
+
+        let overridden = parse_args(
+            "--readiness-warmup-ms 60000 \
+             --readiness-stabilization-sample-interval-ms 500 \
+             --readiness-stabilization-window 3",
+        );
+        assert_eq!(overridden.readiness_warmup_ms, 60000);
+        assert_eq!(overridden.readiness_stabilization_sample_interval_ms, 500);
+        assert_eq!(overridden.readiness_stabilization_window, 3);
+    }
+
+    #[test]
+    fn readiness_stabilization_sample_interval_zero_is_rejected() {
+        assert_parse_error(
+            "--readiness-stabilization-sample-interval-ms 0",
+            "greater than 0",
+        );
+    }
+
+    #[test]
+    fn readiness_stabilization_window_zero_is_rejected() {
+        assert_parse_error("--readiness-stabilization-window 0", "greater than 0");
+    }
+
+    #[test]
+    fn runtime_startup_wires_warmup_config_from_args() {
+        let args = parse_args(
+            "--readiness-warmup-ms 12345 \
+             --readiness-stabilization-sample-interval-ms 250 \
+             --readiness-stabilization-window 7",
+        );
+        let config = runtime_config_from_args(&args, proxy_transport(&args))
+            .expect("runtime config should parse");
+        assert_eq!(
+            config.warmup.warmup_duration,
+            std::time::Duration::from_millis(12345)
+        );
+        assert_eq!(
+            config.warmup.sample_interval,
+            std::time::Duration::from_millis(250)
+        );
+        assert_eq!(config.warmup.stabilization_window, 7);
     }
 }

@@ -22,7 +22,10 @@ use tonic::Status;
 use tracing::warn;
 
 use crate::metrics::StargateMetrics;
-use stargate_proto::pb::{InferenceServerRegistration, InferenceServerStatus, ModelStats};
+use stargate_proto::pb::{
+    InferenceServerModelRegistration, InferenceServerRegistration, InferenceServerStatus,
+    ModelStats,
+};
 
 mod cluster_snapshots;
 mod clusters;
@@ -36,13 +39,40 @@ pub use snapshots::{RoutedClusterSnapshot, RoutedInferenceServerSnapshot};
 pub(crate) use snapshots::{RoutingTargetSnapshot, SelectedRoutedCluster};
 
 pub(crate) use keys::RegistrationIdentity;
+pub use registration::DEFAULT_DEREGISTERED_MODEL_GRACE;
 #[cfg(test)]
 pub(crate) use registration::test_registration_generation;
 pub(crate) use registration::{RegistrationGeneration, RunningRegistration};
 pub(crate) use reservations::RoutingReservation;
+pub use reservations::apply_reservation;
 
 #[cfg(test)]
 use snapshots::RoutingTargetState;
+
+/// Whether applying `update` uses the connection RTT, which only models that
+/// route as `ACTIVE` need.
+pub(crate) fn update_uses_connection_rtt(
+    identity: &RegistrationIdentity,
+    update: &InferenceServerRegistration,
+    reverse_connected: bool,
+) -> bool {
+    let reverse_tunnel_pending = identity.reverse_tunnel && !reverse_connected;
+    update.models.values().any(|model| {
+        effective_model_status(reverse_tunnel_pending, model) == InferenceServerStatus::Active
+    })
+}
+
+/// The status a model routes with: inactive while its reverse tunnel is not
+/// connected or when it reports no stats.
+fn effective_model_status(
+    reverse_tunnel_pending: bool,
+    model: &InferenceServerModelRegistration,
+) -> InferenceServerStatus {
+    if reverse_tunnel_pending || model.stats.is_none() {
+        return InferenceServerStatus::Inactive;
+    }
+    InferenceServerStatus::try_from(model.status).unwrap_or(InferenceServerStatus::Unknown)
+}
 
 #[derive(Debug, Default)]
 pub struct StargateState {
@@ -51,6 +81,15 @@ pub struct StargateState {
 }
 
 impl StargateState {
+    pub(crate) fn forget_load_balancer_instance(
+        &self,
+        target: &RoutingTargetKey,
+        definition: &crate::load_balancer::LoadBalancerDefinition,
+    ) {
+        self.routing
+            .forget_load_balancer_instance(target, definition);
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -62,6 +101,12 @@ impl StargateState {
         }
     }
 
+    /// How long a model stays known (`503`, not `404`) after its last backend leaves; zero disables.
+    pub fn with_deregistered_model_grace(mut self, grace: Duration) -> Self {
+        self.registrations = registration::RegistrationRegistry::new(grace);
+        self
+    }
+
     pub(crate) fn begin_registration(
         &self,
         identity: &RegistrationIdentity,
@@ -69,15 +114,17 @@ impl StargateState {
         self.registrations.begin_registration(identity)
     }
 
-    pub(crate) async fn end_registration(&self, running: RunningRegistration) {
-        let Some(ended) = self.registrations.end_registration(running) else {
-            return;
+    /// Ends `running` and removes its routes. Returns the model ids that were
+    /// routable through this registration so callers can report routing impact.
+    pub(crate) async fn end_registration(&self, running: RunningRegistration) -> BTreeSet<String> {
+        let Some(ended) = self.registrations.end_registration(running, Instant::now()) else {
+            return BTreeSet::new();
         };
 
         let registration = ended.registration;
         let model_ids = ended.cleanup_model_ids;
         let targets: HashSet<RoutingTargetKey> = model_ids
-            .into_iter()
+            .iter()
             .map(|model_id| {
                 RoutingTargetKey::new(registration.identity.routing_key.clone(), model_id)
             })
@@ -85,14 +132,38 @@ impl StargateState {
         self.routing
             .remove_inference_server_targets(&registration, &targets)
             .await;
+        model_ids
     }
 
+    /// Applies an update as if it had just been received.
+    #[cfg(test)]
     pub(crate) async fn apply_registration_update(
         &self,
         running: &RunningRegistration,
         update: &InferenceServerRegistration,
         reverse_connected: bool,
         rtt: Option<Duration>,
+    ) {
+        self.apply_received_registration_update(
+            running,
+            update,
+            reverse_connected,
+            rtt,
+            Instant::now(),
+        )
+        .await;
+    }
+
+    /// Applies an update received from the registration stream at
+    /// `received_at`. Reservations compare that receipt time, not the later
+    /// apply time, with their soft expiry.
+    pub(crate) async fn apply_received_registration_update(
+        &self,
+        running: &RunningRegistration,
+        update: &InferenceServerRegistration,
+        reverse_connected: bool,
+        rtt: Option<Duration>,
+        received_at: Instant,
     ) {
         let registration = running.generation();
         let identity = &registration.identity;
@@ -101,9 +172,14 @@ impl StargateState {
         // Publish the full heartbeat membership before per-target awaits while
         // retaining the cleanup union until every routing mutation commits.
         let current_models: BTreeSet<String> = update.models.keys().cloned().collect();
-        let removed_models = self
-            .registrations
-            .begin_advertised_model_update(running, current_models);
+        let (added_models, removed_models) = self.registrations.begin_advertised_model_update(
+            running,
+            current_models,
+            Instant::now(),
+        );
+        // An advertised target reads 0, not absent, on its failure series even
+        // before it has a backend that could count a failure.
+        self.routing.init_target_series(routing_key, &added_models);
         let removed_targets: HashSet<RoutingTargetKey> = removed_models
             .iter()
             .map(|model_id| RoutingTargetKey::new(routing_key.clone(), model_id))
@@ -112,25 +188,20 @@ impl StargateState {
             .remove_inference_server_targets(&registration, &removed_targets)
             .await;
 
+        let reverse_tunnel_pending = identity.reverse_tunnel && !reverse_connected;
         for (model_id, model) in &update.models {
             // Identical stats across consecutive updates are expected because
             // heartbeat sends carry full registration snapshots.
             let target = RoutingTargetKey::new(routing_key.clone(), model_id);
             let stats = model.stats.clone().unwrap_or_default();
-            let model_status = InferenceServerStatus::try_from(model.status)
-                .unwrap_or(InferenceServerStatus::Unknown);
-            let effective_status = if identity.reverse_tunnel && !reverse_connected {
-                InferenceServerStatus::Inactive
-            } else if model.stats.is_none() {
+            if !reverse_tunnel_pending && model.stats.is_none() {
                 warn!(
                     inference_server_id = %identity.inference_server_id,
                     model_id = %model_id,
                     "missing model stats in registration; setting model status to inactive"
                 );
-                InferenceServerStatus::Inactive
-            } else {
-                model_status
-            };
+            }
+            let effective_status = effective_model_status(reverse_tunnel_pending, model);
 
             if effective_status == InferenceServerStatus::Active {
                 let Some(current_rtt) = rtt else {
@@ -153,7 +224,8 @@ impl StargateState {
                             current_rtt,
                             Instant::now(),
                             effective_status,
-                        ),
+                        )
+                        .with_update_received_at(received_at),
                     )
                     .await;
             } else {
@@ -189,7 +261,8 @@ impl StargateState {
     }
 
     pub fn has_registered_model_for_target(&self, target: &RoutingTargetKey) -> bool {
-        self.registrations.has_registered_model_for_target(target)
+        self.registrations
+            .has_registered_model_for_target(target, Instant::now())
     }
 
     pub async fn list_active_models(
@@ -204,6 +277,12 @@ impl StargateState {
 
     pub(crate) async fn list_active_models_for_debug(&self) -> Vec<String> {
         self.routing.list_active_models_for_debug().await
+    }
+
+    /// Returns the total number of active backends across all routing targets.
+    /// Called by the startup warmup stabilization sampler once per sample interval.
+    pub async fn total_active_backend_count(&self) -> usize {
+        self.routing.total_active_backend_count().await
     }
 
     /// Looks up a registered reverse-tunnel server during QUIC handshake validation, returning its auth-derived routing key for comparison with handshake auth; returns `None` for missing or direct registrations.

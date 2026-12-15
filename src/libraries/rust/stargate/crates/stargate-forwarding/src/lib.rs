@@ -23,8 +23,12 @@ use futures::{Stream, StreamExt};
 use quinn::{ClientConfig, Endpoint, TransportConfig};
 use tracing::{info, warn};
 
-pub const DEFAULT_RELAY_MAX_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
-pub const DEFAULT_RELAY_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(10);
+/// Silence after which a relayed tunnel leg closes. QUIC uses the lower idle
+/// timeout of the two peers, so this bounds Pylons and Stargates that keep
+/// the longer quinn default.
+pub const DEFAULT_RELAY_MAX_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
+/// Keep-alive that holds a quiet but healthy relayed tunnel leg open.
+pub const DEFAULT_RELAY_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RelayEndpointConfig {
@@ -137,7 +141,7 @@ impl ForwardingResolver for HeadlessDnsResolver {
             None => PeerResolution::NotPeer,
             Some(pod_name) if pod_name == self.self_pod_name => PeerResolution::Local,
             Some(pod_name) => PeerResolution::Peer(PeerTarget {
-                // Headless Service DNS is backed by ready EndpointSlices. Keep the
+                // Headless Service DNS provides stable per-pod addresses. Keep the
                 // original advertised hostname as the QUIC server name so verified
                 // relays still validate the client-facing certificate identity.
                 dial_addr: format!("{pod_name}.{}:{port}", self.headless_dns_suffix),
@@ -153,19 +157,7 @@ pub async fn forward_quic_connection(
     endpoints: &RelayEndpoints,
     peer_connect_timeout: Duration,
 ) -> Result<()> {
-    let peer_connect_timeout_ms = peer_connect_timeout.as_millis();
-    let mut resolved_addrs = tokio::time::timeout(
-        peer_connect_timeout,
-        tokio::net::lookup_host(&peer.dial_addr),
-    )
-    .await
-    .with_context(|| format!("DNS resolve peer timed out after {peer_connect_timeout_ms}ms"))?
-    .context("DNS resolve peer")?;
-    let (resolved, endpoint) = endpoints.endpoint_for_resolved_addrs(&mut resolved_addrs)?;
-    let connecting = endpoint
-        .connect(resolved, &peer.server_name)
-        .context("initiate peer QUIC connect")?;
-    let peer_connection = await_peer_connect(connecting, peer_connect_timeout).await?;
+    let peer_connection = connect_quic_peer(peer, endpoints, peer_connect_timeout).await?;
 
     info!(
         peer = %peer.dial_addr,
@@ -181,6 +173,63 @@ pub async fn forward_quic_connection(
         "QUIC connection relay finished"
     );
     Ok(())
+}
+
+pub async fn forward_quic_connection_until_shutdown<S>(
+    client_connection: quinn::Connection,
+    peer: &PeerTarget,
+    endpoints: &RelayEndpoints,
+    peer_connect_timeout: Duration,
+    shutdown: S,
+) -> Result<()>
+where
+    S: Future<Output = ()> + Send,
+{
+    tokio::pin!(shutdown);
+    let peer_connection = tokio::select! {
+        biased;
+        _ = &mut shutdown => {
+            client_connection.close(0u32.into(), b"router shutdown before relay connected");
+            return Ok(());
+        }
+        result = connect_quic_peer(peer, endpoints, peer_connect_timeout) => result?,
+    };
+
+    info!(
+        peer = %peer.dial_addr,
+        server_name = %peer.server_name,
+        "QUIC connection relay started"
+    );
+
+    relay_connections_until_shutdown(client_connection, peer_connection, shutdown).await;
+
+    info!(
+        peer = %peer.dial_addr,
+        server_name = %peer.server_name,
+        "QUIC connection relay finished"
+    );
+    Ok(())
+}
+
+async fn connect_quic_peer(
+    peer: &PeerTarget,
+    endpoints: &RelayEndpoints,
+    peer_connect_timeout: Duration,
+) -> Result<quinn::Connection> {
+    let peer_connect_timeout_ms = peer_connect_timeout.as_millis();
+    let mut resolved_addrs = tokio::time::timeout(
+        peer_connect_timeout,
+        tokio::net::lookup_host(&peer.dial_addr),
+    )
+    .await
+    .with_context(|| format!("DNS resolve peer timed out after {peer_connect_timeout_ms}ms"))?
+    .context("DNS resolve peer")?;
+    let (resolved, endpoint) = endpoints.endpoint_for_resolved_addrs(&mut resolved_addrs)?;
+    let connecting = endpoint
+        .connect(resolved, &peer.server_name)
+        .context("initiate peer QUIC connect")?;
+    let peer_connection = await_peer_connect(connecting, peer_connect_timeout).await?;
+    Ok(peer_connection)
 }
 
 async fn await_peer_connect<F, T, E>(connect: F, peer_connect_timeout: Duration) -> Result<T>
@@ -202,6 +251,32 @@ async fn relay_connections(client: quinn::Connection, peer: quinn::Connection) {
     tokio::select! {
         _ = client_to_peer => {}
         _ = peer_to_client => {}
+        _ = client.closed() => {}
+        _ = peer.closed() => {}
+    }
+}
+
+async fn relay_connections_until_shutdown<S>(
+    client: quinn::Connection,
+    peer: quinn::Connection,
+    shutdown: S,
+) where
+    S: Future<Output = ()>,
+{
+    let (drain_tx, drain_rx) = tokio::sync::watch::channel(());
+    let client_to_peer =
+        relay_direction_until_shutdown(client.clone(), peer.clone(), drain_rx.clone());
+    let peer_to_client = relay_direction_until_shutdown(peer.clone(), client.clone(), drain_rx);
+    tokio::pin!(client_to_peer, peer_to_client, shutdown);
+
+    tokio::select! {
+        biased;
+        _ = &mut shutdown => {
+            let _ = drain_tx.send(());
+            tokio::join!(&mut client_to_peer, &mut peer_to_client);
+        }
+        _ = &mut client_to_peer => {}
+        _ = &mut peer_to_client => {}
         _ = client.closed() => {}
         _ = peer.closed() => {}
     }
@@ -229,6 +304,11 @@ async fn relay_direction(acceptor: quinn::Connection, initiator: quinn::Connecti
     let mut tasks = tokio::task::JoinSet::new();
     loop {
         tokio::select! {
+            result = tasks.join_next(), if !tasks.is_empty() => {
+                if let Some(Err(error)) = result {
+                    warn!(%error, "stream relay task failed");
+                }
+            }
             bi = acceptor.accept_bi() => {
                 spawn_stream_relay!(tasks, bi, initiator, relay_bi_stream,
                     "accept_bi failed in relay", "bi-stream relay error");
@@ -242,6 +322,38 @@ async fn relay_direction(acceptor: quinn::Connection, initiator: quinn::Connecti
     tasks.shutdown().await;
 }
 
+async fn relay_direction_until_shutdown(
+    acceptor: quinn::Connection,
+    initiator: quinn::Connection,
+    mut drain: tokio::sync::watch::Receiver<()>,
+) {
+    let mut tasks = tokio::task::JoinSet::new();
+    loop {
+        tokio::select! {
+            biased;
+            _ = drain.changed() => break,
+            result = tasks.join_next(), if !tasks.is_empty() => {
+                if let Some(Err(error)) = result {
+                    warn!(%error, "draining stream relay task failed");
+                }
+            }
+            bi = acceptor.accept_bi() => {
+                spawn_stream_relay!(tasks, bi, initiator, relay_bi_stream_until_delivered,
+                    "accept_bi failed in draining relay", "draining bi-stream relay error");
+            }
+            uni = acceptor.accept_uni() => {
+                spawn_stream_relay!(tasks, uni, initiator, relay_uni_stream_until_delivered,
+                    "accept_uni failed in draining relay", "draining uni-stream relay error");
+            }
+        }
+    }
+    while let Some(result) = tasks.join_next().await {
+        if let Err(error) = result {
+            warn!(%error, "draining stream relay task failed");
+        }
+    }
+}
+
 async fn relay_bi_stream(
     (a_send, a_recv): (quinn::SendStream, quinn::RecvStream),
     initiator: &quinn::Connection,
@@ -251,7 +363,10 @@ async fn relay_bi_stream(
         .await
         .context("open bi-stream on peer")?;
 
-    let (r1, r2) = tokio::join!(relay_stream(a_recv, b_send), relay_stream(b_recv, a_send));
+    let (r1, r2) = tokio::join!(
+        relay_stream::<false>(a_recv, b_send),
+        relay_stream::<false>(b_recv, a_send)
+    );
     r1.and(r2)
 }
 
@@ -261,16 +376,85 @@ async fn relay_uni_stream(a_recv: quinn::RecvStream, initiator: &quinn::Connecti
         .await
         .context("open uni-stream on peer")?;
 
-    relay_stream(a_recv, b_send).await
+    relay_stream::<false>(a_recv, b_send).await
 }
 
-async fn relay_stream(mut recv: quinn::RecvStream, mut send: quinn::SendStream) -> Result<()> {
-    tokio::io::copy(&mut recv, &mut send).await?;
+async fn relay_bi_stream_until_delivered(
+    (a_send, a_recv): (quinn::SendStream, quinn::RecvStream),
+    initiator: &quinn::Connection,
+) -> Result<()> {
+    let (b_send, b_recv) = initiator
+        .open_bi()
+        .await
+        .context("open bi-stream on peer")?;
+
+    let (r1, r2) = tokio::join!(
+        relay_stream::<true>(a_recv, b_send),
+        relay_stream::<true>(b_recv, a_send)
+    );
+    r1.and(r2)
+}
+
+async fn relay_uni_stream_until_delivered(
+    a_recv: quinn::RecvStream,
+    initiator: &quinn::Connection,
+) -> Result<()> {
+    let b_send = initiator
+        .open_uni()
+        .await
+        .context("open uni-stream on peer")?;
+
+    relay_stream::<true>(a_recv, b_send).await
+}
+
+async fn relay_stream<const CONFIRM_DELIVERY: bool>(
+    mut recv: quinn::RecvStream,
+    mut send: quinn::SendStream,
+) -> Result<()> {
+    // Pass a stop or reset on explicitly: the copy sees a stop only on its next
+    // write, and quinn finishes a dropped SendStream, which turns a reset into a clean end.
+    let stopped = send.stopped();
+    let copied = tokio::select! {
+        biased;
+        copied = tokio::io::copy(&mut recv, &mut send) => copied,
+        Ok(Some(code)) = stopped => {
+            // Fails only if the sender already finished or reset; nothing is left to stop.
+            let _ = recv.stop(code);
+            return Err(anyhow!("receiver stopped the stream with code {code}"));
+        }
+    };
+    if let Err(error) = copied {
+        if let Some(quinn::ReadError::Reset(code)) = error
+            .get_ref()
+            .and_then(|inner| inner.downcast_ref::<quinn::ReadError>())
+        {
+            // Fails only if the stream already closed; the receiver then sees that instead.
+            let _ = send.reset(*code);
+        }
+        return Err(error.into());
+    }
     send.finish()?;
+    if CONFIRM_DELIVERY {
+        send.stopped().await?;
+    }
     Ok(())
 }
 
 pub fn build_relay_transport_config(config: RelayEndpointConfig) -> Result<Arc<TransportConfig>> {
+    Ok(Arc::new(relay_transport(config)?))
+}
+
+/// Transport for the relay's upstream connection, where Stargate opens one
+/// stream per proxied request. Listeners keep quinn's default stream limit.
+pub fn build_relay_client_transport_config(
+    config: RelayEndpointConfig,
+) -> Result<Arc<TransportConfig>> {
+    let mut transport = relay_transport(config)?;
+    transport.max_concurrent_bidi_streams(stargate_tls::MAX_CONCURRENT_TUNNEL_STREAMS.into());
+    Ok(Arc::new(transport))
+}
+
+fn relay_transport(config: RelayEndpointConfig) -> Result<TransportConfig> {
     let mut transport = TransportConfig::default();
     let idle_timeout = config
         .max_idle_timeout
@@ -278,7 +462,7 @@ pub fn build_relay_transport_config(config: RelayEndpointConfig) -> Result<Arc<T
         .context("relay max idle timeout must fit QUIC transport parameters")?;
     transport.max_idle_timeout(Some(idle_timeout));
     transport.keep_alive_interval(config.keep_alive_interval);
-    Ok(Arc::new(transport))
+    Ok(transport)
 }
 
 pub fn build_relay_endpoints(
@@ -294,7 +478,7 @@ fn build_relay_endpoints_with_factory(
     mut build_client_endpoint: impl FnMut(SocketAddr) -> std::io::Result<Endpoint>,
 ) -> Result<RelayEndpoints> {
     let mut client_config = client_config;
-    client_config.transport_config(build_relay_transport_config(config)?);
+    client_config.transport_config(build_relay_client_transport_config(config)?);
 
     let mut endpoint_v4 = build_client_endpoint((Ipv4Addr::UNSPECIFIED, 0).into())
         .context("bind IPv4 relay endpoint")?;
@@ -552,14 +736,34 @@ mod tests {
     }
 
     #[test]
-    fn default_relay_endpoint_config_keeps_idle_tunnels_alive() {
+    fn default_relay_endpoint_config_bounds_silent_tunnels() {
         assert_eq!(
             RelayEndpointConfig::default(),
             RelayEndpointConfig {
-                max_idle_timeout: Duration::from_secs(300),
-                keep_alive_interval: Some(Duration::from_secs(10)),
+                max_idle_timeout: Duration::from_secs(15),
+                keep_alive_interval: Some(Duration::from_secs(5)),
             }
         );
+    }
+
+    #[test]
+    fn default_relay_transports_apply_bounded_idle_to_both_legs() {
+        let listener = build_relay_transport_config(RelayEndpointConfig::default())
+            .expect("listener transport config should build");
+        let upstream = build_relay_client_transport_config(RelayEndpointConfig::default())
+            .expect("upstream transport config should build");
+
+        for (leg, transport) in [("listener", listener), ("upstream", upstream)] {
+            let debug = format!("{transport:?}");
+            assert!(
+                debug.contains("max_idle_timeout: Some(15000)"),
+                "{leg} idle timeout: {debug}"
+            );
+            assert!(
+                debug.contains("keep_alive_interval: Some(5s)"),
+                "{leg} keep-alive: {debug}"
+            );
+        }
     }
 
     #[test]
@@ -689,5 +893,272 @@ mod tests {
         client_connection.close(0u32.into(), b"test complete");
         peer_task.await.unwrap();
         relay_task.abort();
+    }
+
+    // Reverse tunnel shape: pylon (client) sends part of the response, then resets
+    // the stream, as it does when its output timeout fires.
+    #[tokio::test]
+    async fn quic_relay_propagates_response_stream_reset() {
+        let peer_server =
+            Endpoint::server(test_server_config(), "127.0.0.1:0".parse().unwrap()).unwrap();
+        let peer_addr = peer_server.local_addr().unwrap();
+        let relay_server =
+            Endpoint::server(test_server_config(), "127.0.0.1:0".parse().unwrap()).unwrap();
+        let relay_addr = relay_server.local_addr().unwrap();
+        let relay_endpoints = build_relay_endpoints(
+            RelayEndpointConfig::default(),
+            stargate_tls::build_insecure_quic_client_config().unwrap(),
+        )
+        .expect("relay endpoints");
+
+        let (partial_seen_tx, partial_seen_rx) = tokio::sync::oneshot::channel::<()>();
+        let peer_task = tokio::spawn(async move {
+            let incoming = peer_server.accept().await.expect("peer should accept");
+            let connection = incoming.await.expect("peer connection should complete");
+            let (mut send, mut recv) = connection.open_bi().await.expect("open request stream");
+            send.write_all(b"request").await.expect("write request");
+            send.finish().expect("finish request");
+            let mut partial = [0u8; 15];
+            recv.read_exact(&mut partial)
+                .await
+                .expect("read partial body");
+            assert_eq!(&partial, b"data: partial\n\n");
+            partial_seen_tx.send(()).expect("report partial body");
+            let rest = recv.read_to_end(1024).await;
+            connection.close(0u32.into(), b"test complete");
+            rest
+        });
+
+        let peer = PeerTarget {
+            dial_addr: peer_addr.to_string(),
+            server_name: "stargate".to_string(),
+        };
+        let relay_task = tokio::spawn(async move {
+            let incoming = relay_server.accept().await.expect("relay should accept");
+            let connection = incoming.await.expect("relay connection should complete");
+            let _ = forward_quic_connection(
+                connection,
+                &peer,
+                &relay_endpoints,
+                Duration::from_secs(5),
+            )
+            .await;
+        });
+
+        let mut client_endpoint = Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+        client_endpoint
+            .set_default_client_config(stargate_tls::build_insecure_quic_client_config().unwrap());
+        let client_connection = client_endpoint
+            .connect(relay_addr, "stargate")
+            .unwrap()
+            .await
+            .unwrap();
+        let (mut send, mut recv) = client_connection
+            .accept_bi()
+            .await
+            .expect("pylon should accept the relayed request stream");
+        assert_eq!(recv.read_to_end(1024).await.unwrap(), b"request");
+        send.write_all(b"data: partial\n\n").await.unwrap();
+        partial_seen_rx
+            .await
+            .expect("peer should see the partial body");
+        send.reset(0u32.into()).unwrap();
+
+        let rest = tokio::time::timeout(Duration::from_secs(5), peer_task)
+            .await
+            .expect("peer should observe the end of the response stream")
+            .expect("peer task should not panic");
+        assert!(
+            matches!(
+                rest,
+                Err(quinn::ReadToEndError::Read(quinn::ReadError::Reset(_)))
+            ),
+            "a pylon reset must reach Stargate as a reset, not a clean end: {rest:?}"
+        );
+        client_connection.close(0u32.into(), b"test complete");
+        relay_task.abort();
+    }
+
+    #[tokio::test]
+    async fn quic_relay_shutdown_drains_admitted_stream_and_stops_accepting_new_streams() {
+        let peer_server =
+            Endpoint::server(test_server_config(), "127.0.0.1:0".parse().unwrap()).unwrap();
+        let peer_addr = peer_server.local_addr().unwrap();
+        let relay_server =
+            Endpoint::server(test_server_config(), "127.0.0.1:0".parse().unwrap()).unwrap();
+        let relay_addr = relay_server.local_addr().unwrap();
+        let relay_endpoints = build_relay_endpoints(
+            RelayEndpointConfig::default(),
+            stargate_tls::build_insecure_quic_client_config().unwrap(),
+        )
+        .expect("relay endpoints");
+
+        let (request_received_tx, request_received_rx) = tokio::sync::oneshot::channel();
+        let (send_response_tx, send_response_rx) = tokio::sync::oneshot::channel();
+        let peer_task = tokio::spawn(async move {
+            let incoming = peer_server.accept().await.expect("peer should accept");
+            let connection = incoming.await.expect("peer connection should complete");
+            let (mut send, mut recv) = connection
+                .accept_bi()
+                .await
+                .expect("peer should accept the admitted stream");
+            let body = recv.read_to_end(1024).await.expect("read request");
+            drop(recv);
+            request_received_tx
+                .send(body)
+                .expect("report admitted request");
+            send_response_rx.await.expect("release response");
+            send.write_all(b"drained response")
+                .await
+                .expect("write response");
+            send.finish().expect("finish response");
+
+            if connection.accept_bi().await.is_ok() {
+                panic!("a stream opened after shutdown must not reach the peer");
+            }
+        });
+
+        let peer = PeerTarget {
+            dial_addr: peer_addr.to_string(),
+            server_name: "stargate".to_string(),
+        };
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+        let mut relay_task = tokio::spawn(async move {
+            let incoming = relay_server.accept().await.expect("relay should accept");
+            let connection = incoming.await.expect("relay connection should complete");
+            forward_quic_connection_until_shutdown(
+                connection,
+                &peer,
+                &relay_endpoints,
+                Duration::from_secs(5),
+                async move {
+                    let _ = shutdown_rx.await;
+                },
+            )
+            .await
+            .expect("relay should drain cleanly");
+        });
+
+        let mut client_endpoint = Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+        client_endpoint
+            .set_default_client_config(stargate_tls::build_insecure_quic_client_config().unwrap());
+        let client_connection = client_endpoint
+            .connect(relay_addr, "stargate")
+            .unwrap()
+            .await
+            .unwrap();
+        let (mut send, mut recv) = client_connection.open_bi().await.unwrap();
+        send.write_all(b"admitted request").await.unwrap();
+        send.finish().unwrap();
+        drop(send);
+
+        assert_eq!(
+            request_received_rx
+                .await
+                .expect("peer should receive request"),
+            b"admitted request"
+        );
+        shutdown_tx.send(()).expect("start relay shutdown");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), &mut relay_task)
+                .await
+                .is_err(),
+            "shutdown must wait for the admitted stream"
+        );
+
+        let (mut rejected_send, _rejected_recv) = client_connection.open_bi().await.unwrap();
+        rejected_send.write_all(b"late request").await.unwrap();
+        rejected_send.finish().unwrap();
+        send_response_tx.send(()).expect("allow response");
+
+        assert_eq!(
+            recv.read_to_end(1024).await.expect("read drained response"),
+            b"drained response"
+        );
+        drop(recv);
+        tokio::time::timeout(Duration::from_secs(2), relay_task)
+            .await
+            .expect("relay should finish after its admitted stream")
+            .expect("relay task should not panic");
+        tokio::time::timeout(Duration::from_secs(2), peer_task)
+            .await
+            .expect("peer should observe the drained connection close")
+            .expect("peer task should not panic");
+    }
+
+    // Reverse tunnel shape: Stargate (peer) drops a request that pylon (client) has
+    // not answered yet; pylon must see STOP_SENDING while it is still silent.
+    #[tokio::test]
+    async fn quic_relay_propagates_stop_sending_to_silent_responder() {
+        let peer_server =
+            Endpoint::server(test_server_config(), "127.0.0.1:0".parse().unwrap()).unwrap();
+        let peer_addr = peer_server.local_addr().unwrap();
+        let relay_server =
+            Endpoint::server(test_server_config(), "127.0.0.1:0".parse().unwrap()).unwrap();
+        let relay_addr = relay_server.local_addr().unwrap();
+        let relay_endpoints = build_relay_endpoints(
+            RelayEndpointConfig::default(),
+            stargate_tls::build_insecure_quic_client_config().unwrap(),
+        )
+        .expect("relay endpoints");
+
+        let (request_read_tx, request_read_rx) = tokio::sync::oneshot::channel::<()>();
+        let peer_task = tokio::spawn(async move {
+            let incoming = peer_server.accept().await.expect("peer should accept");
+            let connection = incoming.await.expect("peer connection should complete");
+            let (mut send, mut recv) = connection.open_bi().await.expect("open request stream");
+            send.write_all(b"request").await.expect("write request");
+            send.finish().expect("finish request");
+            request_read_rx
+                .await
+                .expect("pylon should read the request");
+            // A non-zero code shows the relay forwards the code, not its own drop's 0.
+            recv.stop(7u32.into()).expect("stop the response stream");
+            // Keep the connection open: only the stream is abandoned.
+            std::future::pending::<()>().await;
+        });
+
+        let peer = PeerTarget {
+            dial_addr: peer_addr.to_string(),
+            server_name: "stargate".to_string(),
+        };
+        let relay_task = tokio::spawn(async move {
+            let incoming = relay_server.accept().await.expect("relay should accept");
+            let connection = incoming.await.expect("relay connection should complete");
+            let _ = forward_quic_connection(
+                connection,
+                &peer,
+                &relay_endpoints,
+                Duration::from_secs(5),
+            )
+            .await;
+        });
+
+        let mut client_endpoint = Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+        client_endpoint
+            .set_default_client_config(stargate_tls::build_insecure_quic_client_config().unwrap());
+        let client_connection = client_endpoint
+            .connect(relay_addr, "stargate")
+            .unwrap()
+            .await
+            .unwrap();
+        let (send, mut recv) = client_connection
+            .accept_bi()
+            .await
+            .expect("pylon should accept the relayed request stream");
+        assert_eq!(recv.read_to_end(1024).await.unwrap(), b"request");
+        request_read_tx.send(()).expect("report request read");
+
+        let stopped = tokio::time::timeout(Duration::from_secs(5), send.stopped())
+            .await
+            .expect("a silent pylon stream must see STOP_SENDING through the relay");
+        assert_eq!(
+            stopped,
+            Ok(Some(7u32.into())),
+            "pylon must see the peer's STOP_SENDING code"
+        );
+        client_connection.close(0u32.into(), b"test complete");
+        relay_task.abort();
+        peer_task.abort();
     }
 }

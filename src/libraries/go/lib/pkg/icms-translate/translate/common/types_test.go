@@ -149,6 +149,16 @@ func TestMessageAction_Normalize(t *testing.T) {
 			expected: TaskCreationAction,
 		},
 		{
+			name:     "legacy SPOT function action normalizes",
+			input:    MessageAction("RequestSpotInstances"),
+			expected: FunctionCreationAction,
+		},
+		{
+			name:     "legacy SPOT task action normalizes",
+			input:    MessageAction("RequestSpotInstancesForTask"),
+			expected: TaskCreationAction,
+		},
+		{
 			name:     "legacy RequestInstances action normalizes",
 			input:    MessageAction("RequestInstances"),
 			expected: FunctionCreationAction,
@@ -234,6 +244,16 @@ func TestMessageAction_UnmarshalJSON(t *testing.T) {
 		{
 			name:     "legacy RequestSparInstancesForTask normalizes to RequestICMSInstancesForTask",
 			json:     `"RequestSparInstancesForTask"`,
+			expected: RequestICMSInstancesForTask,
+		},
+		{
+			name:     "legacy RequestSpotInstances normalizes to RequestICMSInstances",
+			json:     `"RequestSpotInstances"`,
+			expected: RequestICMSInstances,
+		},
+		{
+			name:     "legacy RequestSpotInstancesForTask normalizes to RequestICMSInstancesForTask",
+			json:     `"RequestSpotInstancesForTask"`,
 			expected: RequestICMSInstancesForTask,
 		},
 		{
@@ -370,4 +390,11 @@ func TestMessageAction_UnmarshalJSON_Errors(t *testing.T) {
 			assert.Error(t, err)
 		})
 	}
+}
+
+func TestHelmChartLaunchSpecificationDefined(t *testing.T) {
+	var nilSpec *HelmChartLaunchSpecification
+	assert.False(t, nilSpec.Defined(), "nil spec is not a Helm workload")
+	assert.False(t, (&HelmChartLaunchSpecification{}).Defined(), "allocated spec without a URL is not a Helm workload")
+	assert.True(t, (&HelmChartLaunchSpecification{HelmChartURL: "https://example.invalid/chart.tgz"}).Defined())
 }

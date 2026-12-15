@@ -28,7 +28,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/featureflag"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/featureflag"
 )
 
 type EnvType string
@@ -560,6 +560,12 @@ type NVCFWorkerConfig struct {
 	CacheMountOptionsEnabled bool          `json:"cacheMountOptionsEnabled"`
 	CacheMountOptions        string        `json:"cacheMountOptions,omitempty"`
 	WorkerDegradationPeriod  time.Duration `json:"workerDegradationPeriod,omitempty"`
+	// WorkerContainerRestartCountToFailInstance overrides the NVCA worker (utils) container restart count at
+	// which NVCA marks an instance failed. Other containers always use 3. Zero uses the NVCA default.
+	WorkerContainerRestartCountToFailInstance int32 `json:"workerContainerRestartCountToFailInstance,omitempty"`
+	// WorkerContainerRestartScoreDecayPeriod overrides how long it takes the NVCA worker (utils) container restart
+	// score to drop by 1. Zero uses the NVCA default.
+	WorkerContainerRestartScoreDecayPeriod time.Duration `json:"workerContainerRestartScoreDecayPeriod,omitempty"`
 }
 
 type AgentConfig struct {

@@ -60,6 +60,15 @@ fn parse_function_status(status: &str) -> Option<FunctionStatus> {
     }
 }
 
+/// The gRPC status code an AutoscaleFunction call completed with, before any interpretation of
+/// the response body.
+fn rpc_outcome_code<T>(result: &Result<T, tonic::Status>) -> tonic::Code {
+    match result {
+        Ok(_) => tonic::Code::Ok,
+        Err(status) => status.code(),
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NvcfApiSettings {
     /// Base URL for the OAuth2 client API used for authentication
@@ -162,6 +171,18 @@ struct ProcessRequestCtx<'a> {
     oauth2_client: Option<&'a oauth2_client::OAuth2Client>,
     function_state_cache: Option<&'a FunctionStateCache>,
     dry_run: bool,
+}
+
+fn cached_state_after_request(
+    required_number_of_instances: i32,
+    error_code: Option<String>,
+) -> FunctionCachedState {
+    FunctionCachedState {
+        last_predicted_desired_instance_count: error_code
+            .is_none()
+            .then_some(required_number_of_instances),
+        last_predicted_error_code: error_code,
+    }
 }
 
 pub struct NvcfApiService {
@@ -498,7 +519,10 @@ impl NvcfApiService {
             required_number_of_instances: deployment_info.required_number_of_instances,
         });
 
-        let response = match client.autoscale_function(request).await {
+        let rpc_result = client.autoscale_function(request).await;
+        metrics::record_nvcf_api_rpc("scale_function", rpc_outcome_code(&rpc_result));
+
+        let response = match rpc_result {
             Ok(response) => response.into_inner(),
             Err(status) => {
                 let duration = start_time.elapsed().as_secs_f64() * 1000.0;
@@ -526,10 +550,9 @@ impl NvcfApiService {
             Some(status) => status,
             None => {
                 let duration = start_time.elapsed().as_secs_f64() * 1000.0;
-                let error = NvcfApiError::UnknownError;
                 metrics::record_nvcf_api_request(
                     "scale_function",
-                    &error.to_short_string(),
+                    "unrecognized_function_status",
                     duration,
                 );
                 tracing::error!(
@@ -538,7 +561,7 @@ impl NvcfApiService {
                     deployment_info.function_version_id,
                     response.function_status
                 );
-                return Err(error);
+                return Err(NvcfApiError::UnknownError);
             }
         };
 
@@ -639,16 +662,12 @@ impl NvcfApiService {
                 }
             }
 
-            // Update in-memory cache with the latest prediction result
+            // Only successful requests become the last applied prediction. Retain failures so
+            // permanent errors can still be suppressed explicitly by the scaling loop.
             if let Some(cache) = function_state_cache {
                 cache.insert(
                     (info.function_id, info.function_version_id),
-                    FunctionCachedState {
-                        last_predicted_desired_instance_count: Some(
-                            info.required_number_of_instances,
-                        ),
-                        last_predicted_error_code: error_code,
-                    },
+                    cached_state_after_request(info.required_number_of_instances, error_code),
                 );
             }
         }
@@ -701,6 +720,49 @@ mod tests {
         assert_eq!(parse_function_status(""), None);
         assert_eq!(parse_function_status("SOME_NEW_STATUS"), None);
         assert_eq!(parse_function_status("active"), None);
+    }
+
+    #[test]
+    fn rpc_outcome_code_reports_ok_regardless_of_function_status() {
+        for function_status in ["ACTIVE", "DEGRADING", "DEPLOYING", ""] {
+            let result: Result<_, tonic::Status> = Ok(nvcf_proto::AutoscalerResponse {
+                function_status: function_status.to_string(),
+                ..Default::default()
+            });
+            assert_eq!(rpc_outcome_code(&result), tonic::Code::Ok);
+        }
+    }
+
+    #[test]
+    fn rpc_outcome_code_preserves_failed_status_code() {
+        for code in [
+            tonic::Code::NotFound,
+            tonic::Code::InvalidArgument,
+            tonic::Code::Unauthenticated,
+            tonic::Code::Unavailable,
+            tonic::Code::DeadlineExceeded,
+            tonic::Code::Unknown,
+        ] {
+            let result: Result<(), _> = Err(tonic::Status::new(code, "failed"));
+            assert_eq!(rpc_outcome_code(&result), code);
+        }
+    }
+
+    #[test]
+    fn successful_request_caches_desired_instance_count() {
+        let state = cached_state_after_request(5, None);
+
+        assert_eq!(state.last_predicted_desired_instance_count, Some(5));
+        assert_eq!(state.last_predicted_error_code, None);
+    }
+
+    #[test]
+    fn failed_request_does_not_cache_desired_instance_count() {
+        let error_code = NvcfApiError::UnknownError.to_string();
+        let state = cached_state_after_request(5, Some(error_code.clone()));
+
+        assert_eq!(state.last_predicted_desired_instance_count, None);
+        assert_eq!(state.last_predicted_error_code, Some(error_code));
     }
 
     #[test]

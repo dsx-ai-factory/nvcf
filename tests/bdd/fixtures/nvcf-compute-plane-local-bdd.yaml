@@ -12,28 +12,30 @@
 # does not resolve, which is the intended failure mode.
 
 global:
-  nodeSelectors:
-    enabled: false
-
   helm:
     sources:
-      registry: "nvcr.io"
       repository: "REPLACE_WITH_SAMPLE_NGC_ORG/REPLACE_WITH_SAMPLE_NGC_TEAM"
 
   image:
-    registry: nvcr.io
     repository: REPLACE_WITH_SAMPLE_NGC_ORG/REPLACE_WITH_SAMPLE_NGC_TEAM
 
   nvcaOperator:
+    # NVCA subtracts the utils reservation plus small sidecars from every
+    # instance type. The default Helm resource limit gates keep that
+    # accounting on. This smaller local reservation keeps NCP.GPU.H100_1x
+    # registered on hosts with about 8 CPUs.
+    utils:
+      resources:
+        cpu: "1"
+        memory: 2Gi
     selfManaged:
+      featureGateValues:
+        - -EnforceContainerFunctionResourceLimits
+        - -EnforceContainerTaskResourceLimits
       icmsServiceURL: http://api.sis.svc.cluster.local:8080
       revalServiceURL: http://reval.nvcf.svc.cluster.local:8080
       natsURL: nats://nats.nats-system.svc.cluster.local:4222
 
-agentConfig:
-  mergeConfig: |
-    cluster:
-      validationPolicy:
-        name: Unrestricted
-    workload:
-      stargateQUICInsecure: true
+# Local BDD does not install the optional observability stack.
+observability:
+  profile: disabled

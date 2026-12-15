@@ -30,14 +30,14 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/NVIDIA/nvcf/src/libraries/go/lib/pkg/core"
-	"github.com/NVIDIA/nvcf/src/libraries/go/lib/pkg/icms-translate/translate"
-	"github.com/NVIDIA/nvcf/src/libraries/go/lib/pkg/icms-translate/translate/common"
-	"github.com/NVIDIA/nvcf/src/libraries/go/lib/pkg/icms-translate/translate/function"
-	"github.com/NVIDIA/nvcf/src/libraries/go/lib/pkg/icms-translate/translate/task"
-	"github.com/NVIDIA/nvcf/src/libraries/go/lib/pkg/imagecredential"
-	cmnotel "github.com/NVIDIA/nvcf/src/libraries/go/lib/pkg/otel"
-	nvcaconfig "github.com/NVIDIA/nvcf/src/libraries/go/lib/pkg/types/nvca/config"
+	"github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/core"
+	"github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/icms-translate/translate"
+	"github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/icms-translate/translate/common"
+	"github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/icms-translate/translate/function"
+	"github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/icms-translate/translate/task"
+	"github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/imagecredential"
+	cmnotel "github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/otel"
+	nvcaconfig "github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/types/nvca/config"
 	"github.com/google/uuid"
 	"github.com/sirupsen/logrus"
 	otelattr "go.opentelemetry.io/otel/attribute"
@@ -61,31 +61,31 @@ import (
 	"k8s.io/client-go/util/workqueue"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/internal/icms"
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/internal/kubeclients"
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/internal/logging"
-	nvcametrics "github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/internal/metrics"
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/internal/metrics/workloadtypes"
-	nvcaotel "github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/internal/otel"
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/internal/util/envutil"
-	helmutil "github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/internal/util/helm"
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/internal/util/k8sutil"
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/apis/nvca/v1alpha1"
-	nvcav2beta1new "github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/apis/nvca/v2beta1"
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/client/clientset/versioned/scheme"
-	nvcainformers "github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/client/informers/externalversions"
-	nvcav2beta1listers "github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/client/listers/nvca/v2beta1"
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/featureflag"
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/nodefeatures"
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/nodefeatures/sharedcluster"
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/nvca/enforce"
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/nvca/enforce/kaischeduler"
-	nvcaerrors "github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/nvca/errors"
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/nvca/fnds"
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/profiling"
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/storage"
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/types"
-	nvcatypes "github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/types"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/icms"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/kubeclients"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/logging"
+	nvcametrics "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/metrics"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/metrics/workloadtypes"
+	nvcaotel "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/otel"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/util/envutil"
+	helmutil "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/util/helm"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/util/k8sutil"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/apis/nvca/v1alpha1"
+	nvcav2beta1new "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/apis/nvca/v2beta1"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/client/clientset/versioned/scheme"
+	nvcainformers "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/client/informers/externalversions"
+	nvcav2beta1listers "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/client/listers/nvca/v2beta1"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/featureflag"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/nodefeatures"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/nodefeatures/sharedcluster"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/nvca/enforce"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/nvca/enforce/kaischeduler"
+	nvcaerrors "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/nvca/errors"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/nvca/fnds"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/profiling"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/storage"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/types"
+	nvcatypes "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/types"
 )
 
 const (
@@ -101,6 +101,11 @@ const (
 	NVCAFinalizer               = "nvca.finalizers.nvidia.io"
 	NVCADeploymentName          = "nvca"
 	SecretMirroredFromLabelKey  = "nvca.nvcf.nvidia.io/mirrored-from-namespace"
+
+	// ICMSRequestCreationRejectedAnnotation records why NVCA rejected a creation
+	// message because of cluster configuration. A rejected request is never
+	// applied: it is reported to ICMS as failed with this reason.
+	ICMSRequestCreationRejectedAnnotation = "nvca.nvcf.nvidia.io/creation-rejected-reason"
 )
 
 var (
@@ -159,11 +164,14 @@ type BackendK8sCache struct {
 	lowLatencyStreamingEnabled bool
 	clients                    *kubeclients.KubeClients
 	modelCacheMtx              sync.Mutex
-	logPostingEnabled          bool
-	computeBackend             BackendType
-	clusterRegion              string
-	clusterName                string
-	cloudProvider              string
+	// modelCachingFallbacks holds requests whose model caching fallback this agent recorded, until the
+	// request is deleted. Keyed by modelCachingFallbackKey.
+	modelCachingFallbacks sync.Map
+	logPostingEnabled     bool
+	computeBackend        BackendType
+	clusterRegion         string
+	clusterName           string
+	cloudProvider         string
 
 	// Helm config flags
 	helmRBACEnforcementEnabled           bool
@@ -187,8 +195,16 @@ type BackendK8sCache struct {
 	// Use Function Deployment Stages to log state transition events.
 	fndsClient fnds.Client
 
-	icmsRequestWQ workqueue.RateLimitingInterface
-	nodeUpdateWQ  workqueue.RateLimitingInterface
+	icmsRequestWQ      workqueue.RateLimitingInterface
+	nodeUpdateWQ       workqueue.RateLimitingInterface
+	notFoundInstanceWQ workqueue.RateLimitingInterface
+	// notFoundInstanceReporter posts a terminated status to ICMS for an
+	// instance whose ICMSRequest CR was deleted locally before ICMS itself
+	// was ever told the instance is gone. Wired by Agent, which owns the
+	// ICMS HTTP client; nil in builds/tests that don't need it.
+	notFoundInstanceReporter func(ctx context.Context, reqID, instanceID string) error
+	// workerRestartScoreRecorder is nil when CountAllWorkerRestarts is on.
+	workerRestartScoreRecorder *workerRestartScoreRecorder
 
 	podLister                            listersv1.PodLister
 	podSpecLister                        listersv1.PodNamespaceLister
@@ -206,6 +222,10 @@ type BackendK8sCache struct {
 	enablePeriodicInstanceStatusUpdate   bool
 	periodicInstanceStatusUpdateInterval time.Duration
 	csiVolumeMountOptions                []string
+
+	// Live reads of Pod instances by the instance status loop, which bound how long an instance is
+	// served from the informer cache.
+	instancePodLiveReads instancePodLiveReads
 
 	// Node features client, for retrieving instance type data.
 	nfClient nodefeatures.Client
@@ -454,6 +474,17 @@ func (b *BackendK8sCacheBuilder) WithFNDSClient(client fnds.Client) *BackendK8sC
 	return &next
 }
 
+// WithNotFoundInstanceStatusReporter wires the callback used to tell ICMS an
+// instance is terminated immediately when its ICMSRequest CR is deleted
+// locally, instead of waiting for the next periodic instance status sync.
+func (b *BackendK8sCacheBuilder) WithNotFoundInstanceStatusReporter(
+	reporter func(ctx context.Context, reqID, instanceID string) error,
+) *BackendK8sCacheBuilder {
+	next := *b
+	next.notFoundInstanceReporter = reporter
+	return &next
+}
+
 func (b *BackendK8sCacheBuilder) WithPVCRebind(on bool) *BackendK8sCacheBuilder {
 	next := *b
 	next.pvcRebindEnabled = on
@@ -498,7 +529,11 @@ func (b *BackendK8sCacheBuilder) Start(ctx context.Context) (*BackendK8sCache, <
 		return nil, nil, fmt.Errorf("addSharedClusterNodePublisher is required")
 	}
 
-	eventBroadcaster := record.NewBroadcaster()
+	// Per-instance spam/aggregation keys so multi-instance heartbeats on one
+	// ICMSRequest keep ledger annotations (see NewLedgerEventCorrelatorOptions).
+	eventBroadcaster := record.NewBroadcasterWithCorrelatorOptions(
+		NewLedgerEventCorrelatorOptions(b.periodicInstanceStatusUpdateInterval),
+	)
 	// Certain features must be turned on for security in OVC environments.
 	ovcSecEnforcementsEnabled := b.enabledAttrs.Enabled(featureflag.AttrOVCSecurityEnforcements)
 
@@ -530,6 +565,8 @@ func (b *BackendK8sCacheBuilder) Start(ctx context.Context) (*BackendK8sCache, <
 		autoPurgeDegradedWorkers:             b.autoPurgeDegradedWorkers,
 		icmsRequestWQ:                        workqueue.NewRateLimitingQueue(workqueue.DefaultControllerRateLimiter()),
 		nodeUpdateWQ:                         workqueue.NewRateLimitingQueue(workqueue.DefaultControllerRateLimiter()),
+		notFoundInstanceWQ:                   workqueue.NewRateLimitingQueue(workqueue.DefaultControllerRateLimiter()),
+		notFoundInstanceReporter:             b.notFoundInstanceReporter,
 		featureFlagFetcher:                   b.featureFlagFetcher,
 		nsightProfilingAllowlist:             profiling.New(),
 		lowLatencyStreamingEnabled:           b.lowLatencyStreamingEnabled,
@@ -552,6 +589,10 @@ func (b *BackendK8sCacheBuilder) Start(ctx context.Context) (*BackendK8sCache, <
 	go func() {
 		<-ctx.Done()
 		c.nodeUpdateWQ.ShutDown()
+	}()
+	go func() {
+		<-ctx.Done()
+		c.notFoundInstanceWQ.ShutDown()
 	}()
 
 	if c.systemNamespace == "" {
@@ -586,6 +627,7 @@ func (b *BackendK8sCacheBuilder) Start(ctx context.Context) (*BackendK8sCache, <
 	nvcaInformerFactory := nvcainformers.NewSharedInformerFactoryWithOptions(
 		b.clients.BART,
 		ResyncInterval,
+		nvcainformers.WithTransform(k8sutil.StripManagedFields),
 	)
 	icmsReqGenInf, err := nvcaInformerFactory.ForResource(nvcav2beta1new.SchemeGroupVersion.WithResource("icmsrequests"))
 	if err != nil {
@@ -601,7 +643,8 @@ func (b *BackendK8sCacheBuilder) Start(ctx context.Context) (*BackendK8sCache, <
 	nodeInfFactory := k8sinformers.NewSharedInformerFactoryWithOptions(
 		c.clients.K8s,
 		c.resyncPeriod,
-		nodefeatures.NewNodeInformerOptions(c.featureFlagFetcher)...,
+		append(nodefeatures.NewNodeInformerOptions(c.featureFlagFetcher),
+			k8sinformers.WithTransform(k8sutil.StripManagedFields))...,
 	)
 	nodeInf := nodeInfFactory.Core().V1().Nodes()
 	sharedNodeIInf := nodeInf.Informer()
@@ -641,8 +684,14 @@ func (b *BackendK8sCacheBuilder) Start(ctx context.Context) (*BackendK8sCache, <
 			podInfFactory := k8sinformers.NewSharedInformerFactoryWithOptions(
 				k8sClient,
 				resyncPeriod,
+				k8sinformers.WithTransform(k8sutil.StripManagedFields),
 			)
 			podInf := podInfFactory.Core().V1().Pods()
+			podWatchers := []workloadWatcher{watchForPodCrashesRestarts, onNVCFPodUpdateFunc}
+			if c.k8sTimeConfig != nil && !c.k8sTimeConfig.CountAllWorkerRestarts {
+				c.workerRestartScoreRecorder = newWorkerRestartScoreRecorder(k8sClient, podInf.Lister(), c.k8sTimeConfig)
+				podWatchers = append(podWatchers, c.workerRestartScoreRecorder.onPodUpdate)
+			}
 			_, err := podInf.Informer().AddEventHandler(&cache.ResourceEventHandlerFuncs{
 				UpdateFunc: func(oldObj, newObj any) {
 					oldPod, ok := oldObj.(*corev1.Pod)
@@ -656,7 +705,7 @@ func (b *BackendK8sCacheBuilder) Start(ctx context.Context) (*BackendK8sCache, <
 						return
 					}
 					// Iterate through the pod workload watchers
-					for _, ww := range []workloadWatcher{watchForPodCrashesRestarts, onNVCFPodUpdateFunc} {
+					for _, ww := range podWatchers {
 						ww(ctx, oldPod, newPod)
 					}
 				},
@@ -693,6 +742,7 @@ func (b *BackendK8sCacheBuilder) Start(ctx context.Context) (*BackendK8sCache, <
 			eventInfFactory := k8sinformers.NewSharedInformerFactoryWithOptions(
 				k8sClient,
 				resyncPeriod,
+				k8sinformers.WithTransform(k8sutil.StripManagedFields),
 			)
 			eventInf := eventInfFactory.Core().V1().Events()
 			_, err := eventInf.Informer().AddEventHandler(&cache.ResourceEventHandlerFuncs{
@@ -718,8 +768,8 @@ func (b *BackendK8sCacheBuilder) Start(ctx context.Context) (*BackendK8sCache, <
 		// Labels must be added for podInstanceNamespace if gxcache is enabled
 		if c.featureFlagFetcher.IsFeatureFlagEnabled(featureflag.GXCache) {
 			if err := ensureGXCacheNamespaceLabels(ctx, c.clients.K8s.CoreV1().Namespaces(), c.podInstanceNamespace); err != nil {
-				log.WithError(err).Error("failed to apply label to nvcf-backend namespace for GXCache enablement")
-				return nil, nil, err
+				return nil, nil, fmt.Errorf("apply GXCache label to requests namespace %q (worker.requestsNamespace): %w",
+					c.podInstanceNamespace, err)
 			}
 		}
 
@@ -730,6 +780,13 @@ func (b *BackendK8sCacheBuilder) Start(ctx context.Context) (*BackendK8sCache, <
 		if err != nil && !k8serrors.IsAlreadyExists(err) {
 			return nil, nil, fmt.Errorf("failed to create model cache init namespace: %w", err)
 		}
+		// Patch WorkloadInstanceTypeLabel onto the namespace so the Kyverno
+		// add-unbound-dns policy injects nvcf-unbound nameservers into writer
+		// job pods. Done here (not only in Create) so pre-existing namespaces
+		// on upgraded clusters receive the label immediately at startup.
+		if err := ensureModelCacheNamespaceLabel(ctx, c.clients.K8s.CoreV1().Namespaces(), mcInitNamespace.Name); err != nil {
+			return nil, nil, fmt.Errorf("failed to patch model cache init namespace labels: %w", err)
+		}
 
 		// Network policies must exist in all workload namespaces;
 		// the Helm handler methods will do this for each new namespace.
@@ -739,6 +796,15 @@ func (b *BackendK8sCacheBuilder) Start(ctx context.Context) (*BackendK8sCache, <
 				return nil, nil, fmt.Errorf("create NetworkPolicies in namespace %s: %v",
 					namespace, err)
 			}
+		}
+
+		// One-time migration for clusters that already had the intra-namespace
+		// egress policy in the shared pod-instance namespace before it was scoped
+		// out; ensureNetworkPolicies above does not remove it on its own. Best
+		// effort: failing to remove a leftover policy should not block agent
+		// startup, since it does not affect the agent's ability to operate.
+		if err := k8sutil.RemoveLegacyIntraNamespaceEgressPolicy(ctx, c.podInstanceNamespace, c.clients.K8s); err != nil {
+			log.WithError(err).Warnf("failed to remove legacy NetworkPolicy in namespace %s", c.podInstanceNamespace)
 		}
 
 		// add configMapInformers for Network Policy for k8s backend only
@@ -807,6 +873,10 @@ func (b *BackendK8sCacheBuilder) Start(ctx context.Context) (*BackendK8sCache, <
 					return
 				}
 				c.icmsRequestWQ.Add(makeNamespacedName(req))
+			},
+			DeleteFunc: func(obj interface{}) {
+				c.forgetModelCachingFallback(obj)
+				c.enqueueNotFoundInstancesOnDelete(ctx, obj)
 			},
 		})
 		if err != nil {
@@ -885,7 +955,69 @@ func (b *BackendK8sCacheBuilder) Start(ctx context.Context) (*BackendK8sCache, <
 		}()
 	}
 
+	if c.notFoundInstanceReporter != nil {
+		log.Info("Starting not-found instance status worker")
+		go func() {
+			for c.processNotFoundInstanceWork(ctx) {
+			}
+		}()
+	}
+
+	if c.workerRestartScoreRecorder != nil {
+		log.Info("Starting worker restart score recorder")
+		go c.workerRestartScoreRecorder.run(ctx)
+	}
+
 	return c, out, nil
+}
+
+// notFoundInstanceKey identifies one instance to report to ICMS as
+// terminated because its ICMSRequest CR was deleted locally without ICMS
+// ever being told the instance is gone.
+type notFoundInstanceKey struct {
+	RequestID  string
+	InstanceID string
+}
+
+// enqueueNotFoundInstancesOnDelete handles an ICMSRequest informer delete
+// event. Once the CR is gone, nothing will ever enumerate its instances
+// again to tell ICMS they're terminated (see PostICMSInstanceRequestStatusUpdates,
+// which only walks currently-existing CRs), so this reports them now instead
+// of waiting for the periodic instance status sync to notice the CR is
+// missing.
+func (c *BackendK8sCache) enqueueNotFoundInstancesOnDelete(ctx context.Context, obj interface{}) {
+	log := core.GetLogger(ctx)
+
+	// No worker drains notFoundInstanceWQ without a reporter (see the guard
+	// on the worker startup in Start()), so enqueueing here would just leak
+	// entries for the process lifetime. The periodic instance status sync
+	// remains the fallback in builds that don't wire a reporter.
+	if c.notFoundInstanceReporter == nil {
+		return
+	}
+
+	req, ok := obj.(*nvcav2beta1new.ICMSRequest)
+	if !ok {
+		tombstone, isTombstone := obj.(cache.DeletedFinalStateUnknown)
+		if !isTombstone {
+			log.Errorf("Wrong object type in ICMS request delete event handler: %T", obj)
+			return
+		}
+		req, ok = tombstone.Obj.(*nvcav2beta1new.ICMSRequest)
+		if !ok {
+			// The informer lost the object before delivering its delete
+			// event, and the tombstone's last-known object isn't an
+			// ICMSRequest either, so status.instances isn't available here.
+			// The periodic instance status sync remains the fallback.
+			log.Warn("ICMS request delete tombstone: last known instance status unavailable, " +
+				"deferring to periodic instance status sync")
+			return
+		}
+	}
+
+	for instanceID := range req.Status.Instances {
+		c.notFoundInstanceWQ.Add(notFoundInstanceKey{RequestID: req.Spec.RequestID, InstanceID: instanceID})
+	}
 }
 
 type eventWatcher func(ctx context.Context, event *corev1.Event)
@@ -906,6 +1038,7 @@ func (c *BackendK8sCache) startSecretMirroringInformer(ctx context.Context) erro
 		k8sinformers.WithTweakListOptions(func(lo *metav1.ListOptions) {
 			lo.LabelSelector = labelSelector.String()
 		}),
+		k8sinformers.WithTransform(k8sutil.StripManagedFields),
 	)
 	secretInf := secretInfFactory.Core().V1().Secrets()
 	c.secretLister = secretInf.Lister()
@@ -1153,6 +1286,52 @@ func (c *BackendK8sCache) processICMSRequestWork(ctx context.Context) bool {
 	return true
 }
 
+// processNotFoundInstanceWork drains notFoundInstanceWQ, reporting each
+// queued instance to ICMS as terminated via notFoundInstanceReporter. This
+// is the same corrective action the periodic instance status sync takes for
+// an instance ICMS still thinks is live but that has no local ICMSRequest CR
+// (see ReconcileInstanceStatus), just triggered immediately by the CR's
+// deletion instead of waiting for the next periodic pass.
+func (c *BackendK8sCache) processNotFoundInstanceWork(ctx context.Context) bool {
+	log := core.GetLogger(ctx)
+
+	obj, shutdown := c.notFoundInstanceWQ.Get()
+	if shutdown {
+		log.Info("Not-found instance worker shutting down")
+		return false
+	}
+	defer c.notFoundInstanceWQ.Done(obj)
+
+	key, ok := obj.(notFoundInstanceKey)
+	if !ok {
+		c.notFoundInstanceWQ.Forget(obj)
+		log.Errorf("Unexpected dequeued object type: %T", obj)
+		return true
+	}
+
+	log = log.WithFields(logrus.Fields{
+		"requestID":  key.RequestID,
+		"instanceID": key.InstanceID,
+	})
+	err := nvcaotel.InvokeWithSpan(ctx, c.tracer, "nvca.BackendK8sCache.ReportNotFoundInstance",
+		func(ctx context.Context) error {
+			return c.notFoundInstanceReporter(ctx, key.RequestID, key.InstanceID)
+		},
+		oteltrace.WithSpanKind(oteltrace.SpanKindClient),
+		oteltrace.WithAttributes(
+			otelattr.String(nvcaotel.ICMSRequestIDAttributeKey, key.RequestID),
+			otelattr.String("nvcf.instance.id", key.InstanceID)))
+	if err != nil {
+		log.WithError(err).Error("Failed to report not-found instance as terminated, requeuing")
+		c.notFoundInstanceWQ.AddRateLimited(obj)
+		return true
+	}
+
+	c.notFoundInstanceWQ.Forget(obj)
+	log.Debug("Reported not-found instance as terminated")
+	return true
+}
+
 func (c *BackendK8sCache) onNVCFPodUpdate(ctx context.Context, oldPod, newPod *corev1.Pod) error {
 	log := core.GetLogger(ctx)
 
@@ -1352,7 +1531,8 @@ func addConfigMapInformers(ctx context.Context, c *BackendK8sCache) error {
 	f := k8sinformers.NewSharedInformerFactoryWithOptions(
 		c.clients.K8s,
 		c.resyncPeriod,
-		k8sinformers.WithNamespace(c.systemNamespace))
+		k8sinformers.WithNamespace(c.systemNamespace),
+		k8sinformers.WithTransform(k8sutil.StripManagedFields))
 
 	cmi := f.Core().V1().ConfigMaps()
 	c.syncedFuncs = append(c.syncedFuncs, cmi.Informer().HasSynced)
@@ -1487,6 +1667,7 @@ func (c *BackendK8sCache) initInstanceNamespaceInformer(ctx context.Context) err
 		k8sinformers.WithTweakListOptions(func(lo *metav1.ListOptions) {
 			lo.LabelSelector = namespaceLabelSel.String()
 		}),
+		k8sinformers.WithTransform(k8sutil.StripManagedFields),
 	)
 	namespaceInf := infFactory.Core().V1().Namespaces()
 	c.instanceNamespaceLister = namespaceInf.Lister()
@@ -1526,6 +1707,9 @@ func (c *BackendK8sCache) GetNodeInformer() cache.SharedIndexInformer {
 
 func (c *BackendK8sCache) GetComponentStatus(ctx context.Context) (hs types.AgentHealth, err error) {
 	hs.GPUUsage, err = c.getGPUUsageStats(ctx)
+	if hs.GPUUsage == nil {
+		hs.GPUUsage = map[nvcatypes.GPUName]nvcatypes.GPUResource{}
+	}
 	hs.Status = types.HealthStatusHealthy
 	ch := types.ComponentHealth{
 		Status:      types.HealthStatusHealthy,
@@ -1550,6 +1734,17 @@ func getCurrentK8sVersion(ctx context.Context, serverVersionClient discovery.Ser
 		return "", fmt.Errorf("failed to query the running k8s version, error: %w", err)
 	}
 	return ver.GitVersion, nil
+}
+
+func resolveK8sVersion(
+	ctx context.Context,
+	override string,
+	serverVersionClient discovery.ServerVersionInterface,
+) (string, error) {
+	if override != "" {
+		return override, nil
+	}
+	return getCurrentK8sVersion(ctx, serverVersionClient)
 }
 
 // TODO: Revisit to include this info in a new API from NVCA Operator to ICMS (via NGC API)
@@ -1721,13 +1916,14 @@ func (c *BackendK8sCache) getGPUUsageStats(ctx context.Context) (map[nvcatypes.G
 			continue
 		}
 		for _, it := range regGPU.InstanceTypes {
-			if strings.HasSuffix(it.Name, "_1x") {
-				res := gpuUtil[nvcatypes.GPUName(regGPU.Name)]
-				res.Capacity += it.MaxInstances * it.GPUCount
-				res.Allocated += allocatedGPUs[it.Value]
-				gpuUtil[nvcatypes.GPUName(regGPU.Name)] = res
-				break
+			if it.NodeType != nvcatypes.RegistrationInstanceTypeNodeTypeSingle {
+				continue
 			}
+			res := gpuUtil[nvcatypes.GPUName(regGPU.Name)]
+			res.Capacity += it.MaxInstances * it.GPUCount
+			res.Allocated += allocatedGPUs[it.Value]
+			gpuUtil[nvcatypes.GPUName(regGPU.Name)] = res
+			break
 		}
 	}
 	return gpuUtil, nil
@@ -1779,6 +1975,34 @@ func (c *BackendK8sCache) GetRegisteredBackendGPUs(ctx context.Context,
 		return nil, err
 	}
 	return regBackendGPUs, nil
+}
+
+// overheadRemovedInstanceTypesHint explains, for a registration that ICMS
+// rejected, which instance types the infrastructure resource overhead leaves out
+// of the registration. It returns "" when the overhead leaves none out.
+func (c *BackendK8sCache) overheadRemovedInstanceTypesHint(ctx context.Context) string {
+	overhead, err := c.infraOverheadGetter.GetInfraOverhead(ctx)
+	if err != nil || len(overhead) == 0 {
+		return ""
+	}
+	backendGPUs, err := c.GetAllBackendGPUs(ctx)
+	if err != nil {
+		return ""
+	}
+	removed := types.BackendGPUs(backendGPUs).InstanceTypesRemovedByOverhead(
+		c.featureFlagFetcher.IsFeatureFlagEnabled(featureflag.MultiNodeWorkloads), overhead)
+	if len(removed) == 0 {
+		return ""
+	}
+	names := make([]string, len(removed))
+	for i, it := range removed {
+		names[i] = it.Name
+	}
+	return fmt.Sprintf("the infrastructure resource overhead of %s leaves no room in instance types %s, so NVCA "+
+		"left them out of the registration; if they have active instances, ICMS rejects the registration for that "+
+		"reason: lower byoo.additionalResourceOverhead or another infrastructure container resource (utils.resources, "+
+		"byoo.resources, byoo.fluentbit.resources, storage.sharedStorage.server.resources), or remove those instances",
+		k8sutil.FormatResourceList(overhead), strings.Join(names, ", "))
 }
 
 func (c *BackendK8sCache) UpdateInstanceTypeMetrics(
@@ -2000,6 +2224,66 @@ func getICMSRequestObjectMeta(depInfo types.DeploymentInfo) metav1.ObjectMeta {
 	return om
 }
 
+// modelCachingFallbackKey identifies a request across informer copies. The UID keeps a recreated request
+// with the same name from inheriting an old fallback.
+func modelCachingFallbackKey(req *nvcav2beta1new.ICMSRequest) string {
+	return req.Namespace + "/" + req.Name + "/" + string(req.UID)
+}
+
+// markModelCachingFailed records on the ICMSRequest that model caching failed, so later passes
+// over the request skip caching. The merge patch avoids conflicts with concurrent status writes.
+func (c *BackendK8sCache) markModelCachingFailed(ctx context.Context, req *nvcav2beta1new.ICMSRequest) error {
+	if req.Annotations[types.ModelCachingFailedAnnotationKey] == "true" {
+		return nil
+	}
+	patch, err := json.Marshal(map[string]any{
+		"metadata": map[string]any{
+			"annotations": map[string]string{types.ModelCachingFailedAnnotationKey: "true"},
+		},
+	})
+	if err != nil {
+		return err
+	}
+	_, err = c.clients.BART.NvcaV2beta1().ICMSRequests(req.Namespace).Patch(
+		ctx, req.Name, apitypes.MergePatchType, patch, metav1.PatchOptions{})
+	if metrics := nvcametrics.FromContext(ctx); metrics != nil {
+		metrics.TrackK8sAPICall("icmsrequest", err)
+	}
+	if err != nil {
+		return err
+	}
+	if req.Annotations == nil {
+		req.Annotations = map[string]string{}
+	}
+	req.Annotations[types.ModelCachingFailedAnnotationKey] = "true"
+	// The informer copy may not show the annotation for a while. Remember the fallback so a pass that
+	// starts from that older copy does not start a new writer after cleanup removed the failed one.
+	c.modelCachingFallbacks.Store(modelCachingFallbackKey(req), struct{}{})
+	return nil
+}
+
+// modelCachingFailed reports whether the request has recorded its model caching fallback: the annotation
+// is on this copy, or this agent recorded it. The record is kept even after an annotated copy is seen,
+// because a pass that started from an older copy may still run afterwards.
+func (c *BackendK8sCache) modelCachingFailed(req *nvcav2beta1new.ICMSRequest) bool {
+	if req.Annotations[types.ModelCachingFailedAnnotationKey] == "true" {
+		return true
+	}
+	_, recorded := c.modelCachingFallbacks.Load(modelCachingFallbackKey(req))
+	return recorded
+}
+
+// forgetModelCachingFallback drops the in-memory fallback record of a deleted request, the only point at
+// which no older copy of the request can start another pass.
+func (c *BackendK8sCache) forgetModelCachingFallback(obj any) {
+	if tombstone, ok := obj.(cache.DeletedFinalStateUnknown); ok {
+		obj = tombstone.Obj
+	}
+	if req, ok := obj.(*nvcav2beta1new.ICMSRequest); ok {
+		c.modelCachingFallbacks.Delete(modelCachingFallbackKey(req))
+	}
+}
+
 func (c *BackendK8sCache) applyICMSRequestStatusChange(ctx context.Context,
 	sr *nvcav2beta1new.ICMSRequest, modify func(context.Context, *nvcav2beta1new.ICMSRequest),
 ) bool {
@@ -2025,8 +2309,14 @@ func (c *BackendK8sCache) applyICMSRequestStatusChange(ctx context.Context,
 		}
 
 		// Update ICMS request
+		storedReqStatus := srLat.Status.RequestStatus
 		modify(ctx, srLat)
 		newReqStatus = srLat.Status.RequestStatus
+		if newReqStatus == storedReqStatus {
+			// This write leaves the request status as stored, so it records no span transition and leaves
+			// the span bookkeeping to the write that changed the status.
+			newReqStatus = prevReqStatus
+		}
 
 		// set the lastUpdatedTimeStamp
 		lastUpdatedTime = metav1.Time{Time: core.GetCurrentTime(ctx)}
@@ -2120,7 +2410,7 @@ func getICMSLabelSelectorString(msgID string) string {
 	return fmt.Sprintf("%s=%s", SQSMessageIDKey, msgID)
 }
 
-func (c *BackendK8sCache) checkICMSRequestExists(ctx context.Context, msgID string) (bool, error) {
+func (c *BackendK8sCache) checkICMSRequestExists(ctx context.Context, msgID, requestID string) (bool, error) {
 	log := core.GetLogger(ctx)
 	selectorStr := getICMSLabelSelectorString(msgID)
 	icmsRequests, err := c.clients.BART.NvcaV2beta1().ICMSRequests(c.requestsNamespace).List(ctx, metav1.ListOptions{LabelSelector: selectorStr})
@@ -2128,9 +2418,13 @@ func (c *BackendK8sCache) checkICMSRequestExists(ctx context.Context, msgID stri
 		return true, fmt.Errorf("failed to list ICMS request in %v namespace: err: %v", c.requestsNamespace, err)
 	}
 
-	if icmsRequests != nil && len(icmsRequests.Items) > 0 {
-		log.Debugf("ICMS request for %v already in progress, skipping", msgID)
-		return true, nil
+	if icmsRequests != nil {
+		for _, request := range icmsRequests.Items {
+			if requestID == "" || request.Spec.RequestID == "" || request.Spec.RequestID == requestID {
+				log.WithField("requestId", requestID).Debugf("ICMS request for %v already in progress, skipping", msgID)
+				return true, nil
+			}
+		}
 	}
 	return false, nil
 }
@@ -2141,15 +2435,14 @@ func (c *BackendK8sCache) CreateICMSCreationMessageRequest(ctx context.Context,
 ) (*nvcav2beta1new.ICMSRequest, error) {
 	log := core.GetLogger(ctx)
 
-	exists, err := c.checkICMSRequestExists(ctx, msgID)
+	msgMeta := msg.GetCreationQueueMessageMetadata()
+	exists, err := c.checkICMSRequestExists(ctx, msgID, msgMeta.RequestID)
 	if err != nil {
 		return nil, fmt.Errorf("failed precheck %v, err: %v", msgID, err)
 	}
 	if exists {
 		return nil, nil
 	}
-
-	msgMeta := msg.GetCreationQueueMessageMetadata()
 
 	o := nvcav2beta1new.ICMSRequest{
 		Spec: nvcav2beta1new.ICMSRequestSpec{
@@ -2175,7 +2468,10 @@ func (c *BackendK8sCache) CreateICMSCreationMessageRequest(ctx context.Context,
 	metrics.QueueMessageProcessedTotal.
 		WithLabelValues(metrics.WithDefaultLabelValues(string(msg.GetCreationQueueMessageMetadata().Action))...).Inc()
 
-	isBYOOEnabled := c.featureFlagFetcher.IsFeatureFlagEnabled(featureflag.BYOObservability)
+	// rejectReason is set for configuration rejections that will fail the same
+	// way on every retry. Such requests are persisted and reported as failed
+	// instead of being requeued.
+	var rejectReason string
 
 	switch mt := msg.(type) {
 	case function.CreationQueueMessage:
@@ -2186,22 +2482,22 @@ func (c *BackendK8sCache) CreateICMSCreationMessageRequest(ctx context.Context,
 			mt.LaunchSpecification == nil || mt.LaunchSpecification.EnvironmentB64 == "" {
 			o.Spec.CreationMsgInfo.LaunchArtifacts = mt.LaunchArtifacts
 		}
-		if mt.LaunchSpecification != nil && mt.LaunchSpecification.Telemetries != nil &&
-			!(isBYOOEnabled && c.featureFlagFetcher.IsFeatureFlagEnabled(featureflag.UseFunctionTranslator)) {
-			return nil, fmt.Errorf("telemetries is set but required features are disabled: %s, %s",
-				featureflag.BYOObservability.Key, featureflag.UseFunctionTranslator.Key)
+		if mt.LaunchSpecification != nil && mt.LaunchSpecification.Telemetries != nil {
+			rejectReason = c.byooDisabledReason("function",
+				featureflag.BYOObservability, featureflag.UseFunctionTranslator)
 		}
 		o.Spec.CreationMsgInfo.FunctionLaunchSpecification = mt.LaunchSpecification
 		// Apply environment variable overrides if configured
-		if len(c.functionEnvOverrides) > 0 && mt.LaunchSpecification != nil {
+		if rejectReason == "" && len(c.functionEnvOverrides) > 0 && mt.LaunchSpecification != nil {
 			modified, err := envutil.ApplyEnvOverrides(
 				mt.LaunchSpecification.EnvironmentB64,
 				c.functionEnvOverrides,
 			)
 			if err != nil {
-				return nil, fmt.Errorf("apply function env overrides: %w", err)
+				rejectReason = fmt.Sprintf("NVCA could not apply the cluster's function environment overrides: %v", err)
+			} else {
+				o.Spec.CreationMsgInfo.FunctionLaunchSpecification.EnvironmentB64 = modified
 			}
-			o.Spec.CreationMsgInfo.FunctionLaunchSpecification.EnvironmentB64 = modified
 		}
 		// TODO: remove these fields when migration is in place.
 		o.Spec.FunctionID = mt.Details.FunctionID
@@ -2218,22 +2514,22 @@ func (c *BackendK8sCache) CreateICMSCreationMessageRequest(ctx context.Context,
 	case task.CreationQueueMessage:
 		o.Spec.TaskDetails = mt.Details
 
-		if mt.LaunchSpecification.Telemetries != nil && !isBYOOEnabled {
-			return nil, fmt.Errorf("telemetries is set but required features are disabled: %s",
-				featureflag.BYOObservability.Key)
+		if mt.LaunchSpecification.Telemetries != nil {
+			rejectReason = c.byooDisabledReason("task", featureflag.BYOObservability)
 		}
 
 		o.Spec.CreationMsgInfo.TaskLaunchSpecification = &mt.LaunchSpecification
 		// Apply environment variable overrides if configured
-		if len(c.taskEnvOverrides) > 0 {
+		if rejectReason == "" && len(c.taskEnvOverrides) > 0 {
 			modified, err := envutil.ApplyEnvOverrides(
 				mt.LaunchSpecification.EnvironmentB64,
 				c.taskEnvOverrides,
 			)
 			if err != nil {
-				return nil, fmt.Errorf("apply task env overrides: %w", err)
+				rejectReason = fmt.Sprintf("NVCA could not apply the cluster's task environment overrides: %v", err)
+			} else {
+				o.Spec.CreationMsgInfo.TaskLaunchSpecification.EnvironmentB64 = modified
 			}
-			o.Spec.CreationMsgInfo.TaskLaunchSpecification.EnvironmentB64 = modified
 		}
 		o.ObjectMeta = getICMSRequestObjectMeta(types.DeploymentInfo{
 			RequestID:      msgMeta.RequestID,
@@ -2243,6 +2539,14 @@ func (c *BackendK8sCache) CreateICMSCreationMessageRequest(ctx context.Context,
 			GPUType:        msgMeta.GPUType,
 			TaskID:         mt.Details.TaskID,
 		})
+	}
+	if rejectReason != "" {
+		if o.Annotations == nil {
+			o.Annotations = map[string]string{}
+		}
+		o.Annotations[ICMSRequestCreationRejectedAnnotation] = rejectReason
+	} else if err := c.persistModelCacheStorageSelection(ctx, &o); err != nil {
+		return nil, err
 	}
 	obj, err := c.clients.BART.NvcaV2beta1().ICMSRequests(c.requestsNamespace).Create(ctx, &o, metav1.CreateOptions{})
 	if err != nil {
@@ -2254,10 +2558,38 @@ func (c *BackendK8sCache) CreateICMSCreationMessageRequest(ctx context.Context,
 	return obj, nil
 }
 
+// byooDisabledReason returns an actionable rejection reason when any of the
+// feature flags BYOO needs for this workload kind are disabled, or "" when all
+// of them are enabled.
+func (c *BackendK8sCache) byooDisabledReason(workload string, required ...*featureflag.FeatureFlag) string {
+	var disabled []string
+	for _, ff := range required {
+		if !c.featureFlagFetcher.IsFeatureFlagEnabled(ff) {
+			disabled = append(disabled, ff.Key)
+		}
+	}
+	if len(disabled) == 0 {
+		return ""
+	}
+	return fmt.Sprintf("Bring Your Own Observability (BYOO) is disabled on this cluster: "+
+		"the %s requests telemetries, but these NVCA feature flags are not enabled: %s. "+
+		"Enable them on the cluster, or deploy without telemetries.",
+		workload, strings.Join(disabled, ", "))
+}
+
+// GetCreationRejectionReason returns why NVCA rejected the creation message
+// for req, or "" if it was accepted.
+func GetCreationRejectionReason(req *nvcav2beta1new.ICMSRequest) string {
+	if req == nil {
+		return ""
+	}
+	return req.Annotations[ICMSRequestCreationRejectedAnnotation]
+}
+
 func (c *BackendK8sCache) CreateICMSTerminationMessageRequest(ctx context.Context, tm types.ICMSTerminationMessage, msgReceipt, msgID string) error {
 	log := core.GetLogger(ctx)
 
-	exists, err := c.checkICMSRequestExists(ctx, msgID)
+	exists, err := c.checkICMSRequestExists(ctx, msgID, tm.RequestID)
 	if err != nil {
 		return fmt.Errorf("failed precheck %v, err: %v", msgID, err)
 	}
@@ -2621,6 +2953,10 @@ func (c *BackendK8sCache) syncICMSRequest(ctx context.Context, req *nvcav2beta1n
 	case nvcav2beta1new.ICMSRequestStatusInProgress, nvcav2beta1new.ICMSRequestStatusCachingInProgress:
 		switch requestAction {
 		case common.FunctionCreationAction, common.TaskCreationAction:
+			if reason := GetCreationRejectionReason(req); reason != "" {
+				// Fail through the terminal error path so ICMS is told why.
+				return nvcaerrors.TerminalError(errors.New(reason))
+			}
 			if c.icmsRequestHelper.AllInstancesTerminatedAndReported(ctx, req) {
 				// this occurs when the backend goes unhealthy
 				// ICMS sends a termination for all instances
@@ -2640,6 +2976,18 @@ func (c *BackendK8sCache) syncICMSRequest(ctx context.Context, req *nvcav2beta1n
 			if err := c.ApplyICMSRequestStatusChange(ctx, req); err != nil {
 				log.WithError(err).Debug("Failed to apply the ICMS request")
 				return fmt.Errorf("failed to sync ICMS request %s, will be requeued, err: %w", req.Name, err)
+			}
+		}
+		// Retry before the request can be removed, including after completion is acknowledged.
+		switch requestAction {
+		case common.FunctionCreationAction, common.TaskCreationAction:
+			if err := c.icmsRequestHelper.RetryFailedModelCacheCleanup(ctx, req); err != nil {
+				// Keep the request for another attempt only when the error can clear. A permanent error
+				// would otherwise keep the request, and requeue it, forever.
+				if k8sutil.IsTransientK8sError(err) {
+					return fmt.Errorf("retry model cache cleanup for request %s: %w", req.Name, err)
+				}
+				log.WithError(err).Errorf("model cache cleanup for request %s failed, needs manual cleanup", req.Name)
 			}
 		}
 		err = c.CleanupCreationRequestResources(ctx, req)
@@ -2868,7 +3216,7 @@ func (c *BackendK8sCache) shouldReportInstanceStatusHeartbeat(
 		return false
 	}
 
-	if time.Since(lastReportedTimeStamp.Time) >= c.periodicInstanceStatusUpdateInterval {
+	if c.instanceStatusHeartbeatDue(lastReportedTimeStamp, core.GetCurrentTime(ctx)) {
 		return true
 	}
 
@@ -2877,13 +3225,51 @@ func (c *BackendK8sCache) shouldReportInstanceStatusHeartbeat(
 	return false
 }
 
+// instanceStatusHeartbeatDue reports whether the periodic report of an instance's unchanged state,
+// last reported at lastReported, is due at now.
+func (c *BackendK8sCache) instanceStatusHeartbeatDue(lastReported *metav1.Time, now time.Time) bool {
+	return c.enablePeriodicInstanceStatusUpdate && lastReported != nil &&
+		now.Sub(lastReported.Time) >= c.periodicInstanceStatusUpdateInterval
+}
+
+// awaitsTaskAcknowledgement reports whether req is a task request in progress that has not been
+// acknowledged, while tasks are acknowledged only after their Pods are scheduled. The
+// acknowledgement worker acknowledges such a request only while it is InstancesInProgress, and the
+// status loop holds back its fulfillment until then, so it must not complete before.
+func (c *BackendK8sCache) awaitsTaskAcknowledgement(req *nvcav2beta1new.ICMSRequest) bool {
+	if req.Spec.Action != common.RequestICMSInstancesForTask && req.Spec.Action != common.TaskCreationAction {
+		return false
+	}
+	switch req.Status.RequestStatus {
+	case nvcav2beta1new.ICMSRequestStatusCachingInProgress, nvcav2beta1new.ICMSRequestStatusPending,
+		nvcav2beta1new.ICMSRequestStatusInProgress, nvcav2beta1new.ICMSRequestStatusInstancesInProgress:
+	default:
+		return false
+	}
+	return req.Status.LastACKTimestamp == nil &&
+		c.featureFlagFetcher.IsFeatureFlagEnabled(featureflag.AckTaskRequestAfterPodsScheduled)
+}
+
 func (c *BackendK8sCache) ApplyICMSRequestStatusChange(ctx context.Context, req *nvcav2beta1new.ICMSRequest) error {
 	log := core.GetLogger(ctx)
 
 	var newReqStatus *nvcav2beta1new.RequestStatus
+	// awaitingAck is set when the request is held in InstancesInProgress until it is acknowledged.
+	awaitingAck := false
 
 	switch c.icmsRequestHelper.AggregateInstanceStatuses(ctx, req) {
 	case AggregatedInstanceStatusSucceeded:
+		if c.awaitsTaskAcknowledgement(req) {
+			// Completes once acknowledged, which the acknowledgement worker does only in InstancesInProgress.
+			if req.Status.RequestStatus == nvcav2beta1new.ICMSRequestStatusInstancesInProgress {
+				// Already held. Writing it again would queue another reconcile of the unchanged request;
+				// the acknowledgement's own status write queues the one that completes it.
+				return nil
+			}
+			newReqStatus = reqStatusPtr(nvcav2beta1new.ICMSRequestStatusInstancesInProgress)
+			awaitingAck = true
+			break
+		}
 		newReqStatus = reqStatusPtr(nvcav2beta1new.ICMSRequestStatusCompleted)
 	case AggregatedInstanceStatusFailed:
 		newReqStatus = reqStatusPtr(nvcav2beta1new.ICMSRequestStatusFailed)
@@ -2920,6 +3306,12 @@ func (c *BackendK8sCache) ApplyICMSRequestStatusChange(ctx context.Context, req 
 		ss.LastStatusUpdated = &metav1.Time{Time: core.GetCurrentTime(ctx)}
 
 		modify := func(_ context.Context, sr *nvcav2beta1new.ICMSRequest) {
+			if awaitingAck && !c.awaitsTaskAcknowledgement(sr) {
+				// Since req was listed, the request was acknowledged or another writer moved it on, for
+				// example to a failure. Holding it would undo that, and a failed task in InstancesInProgress
+				// would be acknowledged. The next reconcile decides from the stored state.
+				return
+			}
 			sr.Status.RequestStatus = ss.RequestStatus
 			sr.Status.LastStatusUpdated = ss.LastStatusUpdated
 		}

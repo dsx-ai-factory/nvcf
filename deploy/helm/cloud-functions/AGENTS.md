@@ -15,14 +15,14 @@ Run these from this directory.
 make lint       # helm lint with the shared CI values
 make template   # render to bin/manifest.yaml
 make validate   # template, then kubeconform
-make test       # tests/sidecar_release_artifacts_test.sh
+make test       # focused shell tests under tests/
 ```
 
 `lint`, `template`, and `validate` read
 `tools/ci/helm-validate-values/cloud-functions.yaml`. The chart leaves
-`api.image.registry`, `api.image.repository`, and the matching
-`api.accountBootstrap.image` fields empty on purpose, so it does not render
-without those values.
+`api.image.registry` and `api.image.repository` empty on purpose, so it does
+not render without those values. The account-bootstrap image defaults to its
+public upstream image and can be overridden independently.
 
 `make install`, `make uninstall`, and `make status` default to release `api` in
 namespace `nvcf`.
@@ -46,6 +46,10 @@ A `chore` commit skips tag creation entirely.
 
 - `src/control-plane-services/cloud-functions` builds the image this chart deploys.
 - Sidecar image references in `api.remoteConfig.configData.nvcf.sidecars` use
-  Spring placeholders resolved at runtime. `tests/sidecar_release_artifacts_test.sh`
-  guards the `release-artifact-*-image` annotations that surface them to stack
-  release tooling, so run it after changing any sidecar entry.
+  Spring placeholders resolved at runtime. The worker references are composed
+  from `api.remoteConfig.workerImageTags`, which the `deploys` entries in
+  `tools/ci/github-release-subprojects.json` let `tools/chart-version-bumper`
+  move on each worker release. `tests/sidecar_release_artifacts_test.sh`
+  guards the composed references and the `release-artifact-*-image`
+  annotations that surface them to stack release tooling, so run it after
+  changing any sidecar entry or worker tag.

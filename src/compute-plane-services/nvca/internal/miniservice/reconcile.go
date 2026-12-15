@@ -33,12 +33,12 @@ import (
 	"sync"
 	"time"
 
-	"github.com/NVIDIA/nvcf/src/libraries/go/lib/pkg/icms-translate/translate/common"
-	"github.com/NVIDIA/nvcf/src/libraries/go/lib/pkg/icms-translate/translate/function"
-	"github.com/NVIDIA/nvcf/src/libraries/go/lib/pkg/icms-translate/translate/task"
-	translateutil "github.com/NVIDIA/nvcf/src/libraries/go/lib/pkg/icms-translate/translate/util"
-	cmnotel "github.com/NVIDIA/nvcf/src/libraries/go/lib/pkg/otel"
-	nvcaconfig "github.com/NVIDIA/nvcf/src/libraries/go/lib/pkg/types/nvca/config"
+	"github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/icms-translate/translate/common"
+	"github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/icms-translate/translate/function"
+	"github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/icms-translate/translate/task"
+	translateutil "github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/icms-translate/translate/util"
+	cmnotel "github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/otel"
+	nvcaconfig "github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/types/nvca/config"
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
 	"github.com/google/go-containerregistry/pkg/name"
@@ -58,26 +58,27 @@ import (
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/record"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/apiutil"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
-	nvcalogging "github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/internal/logging"
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/internal/metrics"
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/internal/miniservice/chartcache"
-	nvcaotel "github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/internal/otel"
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/internal/util/k8sutil"
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/apis/nvca/v1alpha1"
-	nvcav2beta1 "github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/apis/nvca/v2beta1"
-	nvcfdra "github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/dra"
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/featureflag"
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/nodefeatures"
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/nvca/enforce"
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/nvca/enforce/kaischeduler"
-	nvcastorage "github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/storage"
-	nvcatypes "github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/types"
+	nvcalogging "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/logging"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/metrics"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/miniservice/chartcache"
+	nvcaotel "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/otel"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/util/k8sutil"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/apis/nvca/v1alpha1"
+	nvcav2beta1 "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/apis/nvca/v2beta1"
+	nvcfdra "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/dra"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/featureflag"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/nodefeatures"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/nvca/enforce"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/nvca/enforce/kaischeduler"
+	nvcastorage "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/storage"
+	nvcatypes "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/types"
 )
 
 type Reconciler struct {
@@ -289,6 +290,8 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 			return reconcile.Result{}, err
 		}
 	}
+	r.emitConditionEvents(ms, ms.Status.Conditions, msCopy.Status.Conditions)
+
 	if phaseChanged {
 		fromPhase := normalizeMiniServicePhase(ms.Status.Phase)
 		toPhase := normalizeMiniServicePhase(msCopy.Status.Phase)
@@ -298,12 +301,12 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 
 		if ms.Status.Phase == "" {
 			log.Info("MiniService changed phase", "new_status", msCopy.Status.Phase)
-			r.eventRecorder.Eventf(ms, "Normal", "PhaseChange", "phase changed to %s",
+			r.recordEvent(ms, corev1.EventTypeNormal, "PhaseChange", "phase changed to %s",
 				msCopy.Status.Phase)
 		} else {
 			log.Info("MiniService changed phase", "prev_status", ms.Status.Phase,
 				"new_status", msCopy.Status.Phase)
-			r.eventRecorder.Eventf(ms, "Normal", "PhaseChange", "phase changed from %s to %s",
+			r.recordEvent(ms, corev1.EventTypeNormal, "PhaseChange", "phase changed from %s to %s",
 				ms.Status.Phase, msCopy.Status.Phase)
 		}
 	}
@@ -629,6 +632,12 @@ func (r *Reconciler) doInstall(ctx context.Context,
 	if err := r.saveWorkloadConfig(ctx, ms, workloadConfig); err != nil {
 		return reconcile.Result{}, err
 	}
+	// Carry the decoded workload feature flags through to the admission webhook via the
+	// miniservice metadata ConfigMap, so it can read them at Pod admission time. Only the
+	// feature flags are carried, not the rest of WorkloadConfig, which the webhook has no use for.
+	if workloadConfig != nil {
+		metaInput.WorkloadFeatureFlags = workloadConfig.FeatureFlags
+	}
 	// Update the resources status in the MiniService status.
 	updateResourcesStatus(ms, resources)
 	// ReVal may render filtered workload pull secrets, which should be used if possible.
@@ -744,14 +753,16 @@ func (r *Reconciler) doInstall(ctx context.Context,
 	// transient error (timeout, rate-limit) must be retried.
 	cacheBackend := nvcastorage.HelmCacheBackendNone
 	if cacheLaunchRequested(icmsReq) {
-		cacheBackend, err = nvcastorage.SelectHelmCacheBackend(ctx, r.Client, r.FeatureFlagFetcher)
+		// Same config value the storage controller provisions cache volumes
+		// with, so the class checked here is the class they land on.
+		cacheBackend, err = r.selectHelmCacheBackend(ctx, icmsReq, ms.Spec.Namespace)
 		if err != nil {
 			return reconcile.Result{}, fmt.Errorf("select helm cache backend: %w", err)
 		}
 	}
 
 	// Create storage requests if configured for the cluster.
-	stDone, err := r.doStorageRequests(ctx,
+	stDone, readyStorageRequests, err := r.doStorageRequests(ctx,
 		ms, icmsReq, infraObjectMutators,
 		workerPullSecrets, cacheInitJob, cacheInitPVC, cacheBackend,
 	)
@@ -759,11 +770,7 @@ func (r *Reconciler) doInstall(ctx context.Context,
 		return reconcile.Result{}, err
 	}
 
-	stList := &nvcav2beta1.StorageRequestList{}
-	if err := r.Client.List(ctx, stList, client.InNamespace(ms.Spec.Namespace)); err != nil {
-		return reconcile.Result{}, (err)
-	}
-	instanceStorageAnnos, utilsStorageAnnos := getAnnotationsForReadyStorageRequests(stList)
+	instanceStorageAnnos, utilsStorageAnnos := getAnnotationsForReadyStorageRequests(readyStorageRequests)
 	if len(instanceStorageAnnos) != 0 {
 		maps.Copy(metaInput.PodAnnotations, instanceStorageAnnos)
 	}
@@ -847,7 +854,8 @@ func (r *Reconciler) doInstall(ctx context.Context,
 
 	infraObjs = append(infraObjs, utilsPod)
 
-	if r.FeatureFlagFetcher.IsAttributeEnabled(featureflag.AttrNVLinkOptimized) {
+	if r.FeatureFlagFetcher.IsAttributeEnabled(featureflag.AttrNVLinkOptimized) &&
+		!workloadConfig.IsFeatureFlagEnabled(featureflag.DisableNVLinkComputeDomain) {
 		infraObjs = append(infraObjs, nvcfdra.NewSingleChannelComputeDomain())
 	}
 
@@ -1290,10 +1298,96 @@ func findWellKnownObjects(objs []client.Object) (
 	return
 }
 
+// utilsPodStopSlack is how long cleanup waits past a deleted utils pod's
+// deletion deadline before it removes the chart anyway. It covers the
+// kubelet's final update, so only a pod on an unresponsive node uses it all.
+const utilsPodStopSlack = 15 * time.Second
+
+// stopUtilsPodBeforeChart deletes a function's utils pod and reports whether
+// cleanup must wait before it removes the chart. The utils pod runs the worker
+// that sends requests to the chart: Pylon for an LLM function, worker-utils
+// otherwise. On SIGTERM the worker stops taking requests and drains the ones in
+// flight, which only completes while the chart still serves. The wait ends
+// when the pod is gone or the kubelet deletes it with a zero grace period, which
+// it does once every container has exited. It also ends utilsPodStopSlack after
+// the pod's deletion timestamp, which Kubernetes sets to the end of the pod's
+// grace period. A non-transient error ends the wait too: the namespace deletion
+// still removes the pod, and the order must never block cleanup.
+func (r *Reconciler) stopUtilsPodBeforeChart(ctx context.Context,
+	ms *v1alpha1.MiniService,
+) (res reconcile.Result, stopping bool) {
+	log := logf.FromContext(ctx)
+
+	utilsPod := &corev1.Pod{}
+	utilsPodKey := client.ObjectKey{Namespace: ms.Spec.Namespace, Name: common.UtilsPodName}
+	switch err := r.Client.Get(ctx, utilsPodKey, utilsPod); {
+	case err == nil:
+	case apierrors.IsNotFound(err):
+		return reconcile.Result{}, false
+	case k8sutil.IsTransientK8sError(err):
+		log.V(1).Info("Transient error getting utils pod for cleanup, will retry", "error", err)
+		return reconcile.Result{Requeue: true}, true
+	default:
+		log.Error(err, "Failed to get utils pod for cleanup, removing the chart without waiting")
+		return reconcile.Result{}, false
+	}
+
+	requeueAfter := utilsPodStopSlack
+	if utilsPod.DeletionTimestamp == nil {
+		switch err := r.Client.Delete(ctx, utilsPod); {
+		case err == nil:
+		case apierrors.IsNotFound(err):
+			return reconcile.Result{}, false
+		case k8sutil.IsTransientK8sError(err):
+			log.V(1).Info("Transient error deleting utils pod for cleanup, will retry", "error", err)
+			return reconcile.Result{Requeue: true}, true
+		default:
+			log.Error(err, "Failed to delete utils pod for cleanup, removing the chart without waiting")
+			return reconcile.Result{}, false
+		}
+		log.Info("Stopping the utils pod before removing the chart", "pod", utilsPod.Name)
+		gracePeriod := int64(corev1.DefaultTerminationGracePeriodSeconds)
+		if utilsPod.Spec.TerminationGracePeriodSeconds != nil {
+			gracePeriod = *utilsPod.Spec.TerminationGracePeriodSeconds
+		}
+		// The pod's update event normally starts the next reconcile sooner.
+		requeueAfter += time.Duration(gracePeriod) * time.Second
+	} else if ptr.Deref(utilsPod.DeletionGracePeriodSeconds, -1) == 0 {
+		log.V(1).Info("Utils pod stopped, removing the chart", "pod", utilsPod.Name)
+		return reconcile.Result{}, false
+	} else {
+		deadline := utilsPod.DeletionTimestamp.Add(utilsPodStopSlack)
+		if requeueAfter = deadline.Sub(r.now()); requeueAfter <= 0 {
+			log.Info("Utils pod did not stop by its deadline, removing the chart",
+				"pod", utilsPod.Name, "deadline", deadline)
+			return reconcile.Result{}, false
+		}
+		log.V(1).Info("Waiting for the utils pod to stop before removing the chart",
+			"pod", utilsPod.Name, "deadline", deadline)
+	}
+
+	meta.SetStatusCondition(&ms.Status.Conditions, metav1.Condition{
+		Type:   v1alpha1.MiniServiceConditionCleanupSuccessful,
+		Status: metav1.ConditionFalse,
+		Reason: "SomeObjectsPendingDeletion",
+		Message: fmt.Sprintf("Objects: %q",
+			fmt.Sprintf("%s, %s;", r.getObjectGVKOrUnknown(ctx, utilsPod).String(), utilsPod.Name)),
+	})
+	return reconcile.Result{RequeueAfter: requeueAfter}, true
+}
+
 func (r *Reconciler) doCleanup(ctx context.Context, //nolint:gocyclo
 	ms *v1alpha1.MiniService,
 ) (reconcile.Result, error) {
 	log := logf.FromContext(ctx)
+
+	// A function's utils pod runs the worker that sends requests to the chart,
+	// so it stops and drains before the chart is removed.
+	if !isTaskObject(ms) {
+		if res, stopping := r.stopUtilsPodBeforeChart(ctx, ms); stopping {
+			return res, nil
+		}
+	}
 
 	// Task pods may need to be deleted forcefully if the utils pod is not found or has exited non-zero.
 	var taskPodsToDelete []*corev1.Pod

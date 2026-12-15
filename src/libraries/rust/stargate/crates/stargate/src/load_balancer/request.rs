@@ -16,6 +16,7 @@
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
+use super::LastClusterHint;
 use crate::routing_state::RoutingTargetKey;
 
 #[derive(Clone, Debug)]
@@ -27,6 +28,8 @@ pub struct LoadBalancerRequest<'a> {
     pub received_at: Instant,
     pub request_slo: Option<Duration>,
     pub excluded_cluster_ids: Option<&'a HashSet<String>>,
+    /// Last-cluster hint for session-aware affinity. `None` outside the proxy.
+    pub last_cluster: Option<&'a LastClusterHint>,
 }
 
 impl LoadBalancerRequest<'_> {
@@ -57,5 +60,29 @@ impl LoadBalancerCandidateChoice {
             rank_depth: 1,
             selected_after_kv_free_tokens_skip: false,
         }
+    }
+}
+
+/// A routing decision distinguishes a timed wait from unavailable capacity.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LoadBalancerDecision {
+    Selected(LoadBalancerCandidateChoice),
+    Wait(Duration),
+    Unavailable,
+}
+
+impl LoadBalancerDecision {
+    /// Extract an immediate choice; timed waits and unavailable capacity return None.
+    pub fn selected(self) -> Option<LoadBalancerCandidateChoice> {
+        match self {
+            Self::Selected(choice) => Some(choice),
+            Self::Wait(_) | Self::Unavailable => None,
+        }
+    }
+}
+
+impl From<Option<LoadBalancerCandidateChoice>> for LoadBalancerDecision {
+    fn from(choice: Option<LoadBalancerCandidateChoice>) -> Self {
+        choice.map_or(Self::Unavailable, Self::Selected)
     }
 }

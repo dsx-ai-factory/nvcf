@@ -18,7 +18,7 @@ package com.nvidia.icms.service;
 
 import tools.jackson.core.JacksonException;
 import tools.jackson.databind.ObjectMapper;
-import com.nvidia.icms.configuration.bean.NatsConfigurationProperties;
+import com.nvidia.icms.configuration.nats.NatsConfigurationProperties;
 import com.nvidia.icms.configuration.bean.IcmsConfigurationProperties;
 import com.nvidia.icms.configuration.byoc.ByocConfigurationProperties;
 import com.nvidia.icms.configuration.nvca.NvcaConfigurationProperties;
@@ -267,7 +267,7 @@ public class InstanceServiceHelper {
     }
 
     public boolean isNatsEnabled() {
-        return natsConfigurationProperties.isNatsEnabled();
+        return natsConfigurationProperties.isEnabled();
     }
 
     /**
@@ -450,7 +450,7 @@ public class InstanceServiceHelper {
             @Nullable List<ByocSqsMessageModel> messages,
             @NotNull String messageBodyPrefix,
             @NotNull String clusterId) {
-        if (natsConfigurationProperties.isNatsEnabled()) {
+        if (natsConfigurationProperties.isEnabled()) {
             natsMessageSenderClient.sendTaskMessages(messages, clusterId);
         } else {
             sendMessageToSqsQueue(queueUrl, messages, messageBodyPrefix);
@@ -463,7 +463,7 @@ public class InstanceServiceHelper {
             @Nullable List<ByocSqsMessageModel> messages,
             @NotNull String messageBodyPrefix,
             @NotNull String clusterId) {
-        if (natsConfigurationProperties.isNatsEnabled()) {
+        if (natsConfigurationProperties.isEnabled()) {
             natsMessageSenderClient.sendFunctionMessages(messages, clusterId);
         } else {
             sendMessageToSqsQueue(queueUrl, messages, messageBodyPrefix);
@@ -477,7 +477,7 @@ public class InstanceServiceHelper {
             @Nullable List<ByocTerminatePodMessageModel> messages,
             @NotNull String messageBodyPrefix,
             @NotNull String clusterId) {
-        if (natsConfigurationProperties.isNatsEnabled()) {
+        if (natsConfigurationProperties.isEnabled()) {
             natsMessageSenderClient.sendTerminateInstanceMessages(messages, clusterId);
         } else {
             sendMessageToSqsQueue(queueUrl, messages, messageBodyPrefix);
@@ -517,6 +517,23 @@ public class InstanceServiceHelper {
                 .filter(instance -> instanceTypes.contains(instance.getInstanceType()))
                 .map(InstanceByZoneEntity::getInstanceId)
                 .collect(Collectors.toSet());
+    }
+
+    /**
+     * Returns the IDs of the active instances in the zone on the given instance types,
+     * grouped by instance type. Instance types without active instances are left out.
+     */
+    @Observed
+    public Map<String, Set<String>> getActiveInstancesFromZoneByInstanceType(
+            String zoneName,
+            Set<String> instanceTypes) {
+
+        return instancePerZoneRepository.findAllActiveInstancesByZone(zoneName).stream()
+                .filter(instance -> instanceTypes.contains(instance.getInstanceType()))
+                .collect(Collectors.groupingBy(
+                        InstanceByZoneEntity::getInstanceType,
+                        Collectors.mapping(InstanceByZoneEntity::getInstanceId,
+                                           Collectors.toSet())));
     }
 
     @Observed

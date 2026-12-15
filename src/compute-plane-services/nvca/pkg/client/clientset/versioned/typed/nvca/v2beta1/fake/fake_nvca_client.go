@@ -20,7 +20,7 @@ limitations under the License.
 package fake
 
 import (
-	v2beta1 "github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/client/clientset/versioned/typed/nvca/v2beta1"
+	v2beta1 "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/client/clientset/versioned/typed/nvca/v2beta1"
 	rest "k8s.io/client-go/rest"
 	testing "k8s.io/client-go/testing"
 )
@@ -31,6 +31,10 @@ type FakeNvcaV2beta1 struct {
 
 func (c *FakeNvcaV2beta1) ICMSRequests(namespace string) v2beta1.ICMSRequestInterface {
 	return newFakeICMSRequests(c, namespace)
+}
+
+func (c *FakeNvcaV2beta1) ModelCacheBindings(namespace string) v2beta1.ModelCacheBindingInterface {
+	return newFakeModelCacheBindings(c, namespace)
 }
 
 func (c *FakeNvcaV2beta1) StorageRequests(namespace string) v2beta1.StorageRequestInterface {

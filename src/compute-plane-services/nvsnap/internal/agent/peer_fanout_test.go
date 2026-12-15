@@ -41,6 +41,8 @@ func newTestAgent(t *testing.T, dir string) *Agent {
 	log.SetOutput(io.Discard)
 	a := &Agent{log: log}
 	a.config.CheckpointDir = dir
+	// Peers in these tests are local test servers, not agents on nodes.
+	a.peerURLCheck = func(context.Context, string, string) string { return "" }
 	return a
 }
 

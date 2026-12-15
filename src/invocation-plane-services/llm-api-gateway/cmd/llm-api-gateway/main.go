@@ -26,13 +26,14 @@ import (
 	"syscall"
 	"time"
 
+	_ "github.com/KimMachineGun/automemlimit"
 	zlog "github.com/rs/zerolog/log"
 
-	"github.com/NVIDIA/nvcf/src/invocation-plane-services/llm-gateway/config"
-	"github.com/NVIDIA/nvcf/src/invocation-plane-services/llm-gateway/nvcf"
-	"github.com/NVIDIA/nvcf/src/invocation-plane-services/llm-gateway/provider"
-	"github.com/NVIDIA/nvcf/src/invocation-plane-services/llm-gateway/server"
-	"github.com/NVIDIA/nvcf/src/invocation-plane-services/llm-gateway/telemetry"
+	"github.com/dsx-ai-factory/nvcf/src/invocation-plane-services/llm-gateway/config"
+	"github.com/dsx-ai-factory/nvcf/src/invocation-plane-services/llm-gateway/nvcf"
+	"github.com/dsx-ai-factory/nvcf/src/invocation-plane-services/llm-gateway/provider"
+	"github.com/dsx-ai-factory/nvcf/src/invocation-plane-services/llm-gateway/server"
+	"github.com/dsx-ai-factory/nvcf/src/invocation-plane-services/llm-gateway/telemetry"
 )
 
 const defaultGatewayShutdownTimeout = 5 * time.Second
@@ -62,9 +63,9 @@ func main() {
 		zlog.Fatal().Err(err).Msg("failed to initialize inference provider")
 	}
 
-	var authClient *nvcf.GRPCClient
+	var authClient nvcf.Client
 	if cfg.NVCF.GRPCAddr != "" {
-		authClient, err = nvcf.NewClient(nvcf.Config{
+		grpcAuthClient, err := nvcf.NewClient(nvcf.Config{
 			Addr:               cfg.NVCF.GRPCAddr,
 			SecretsPath:        cfg.NVCF.SecretsPath,
 			OAuth2ProviderHost: cfg.NVCF.OAuth2ProviderHost,
@@ -74,6 +75,7 @@ func main() {
 		if err != nil {
 			zlog.Fatal().Err(err).Msg("failed to initialize nvcf grpc auth client")
 		}
+		authClient = nvcf.NewCachedClient(grpcAuthClient)
 	}
 
 	e, err := server.New(cfg, inferenceProvider, authClient)
@@ -88,7 +90,7 @@ func main() {
 		ctx,
 		cfg.Server.Addr,
 		shutdownTimeout(cfg.Server.WriteTimeout),
-		e.Start,
+		func(addr string) error { return server.Start(e.Echo, addr) },
 		e.Shutdown,
 	); err != nil {
 		zlog.Fatal().Err(err).Msg("gateway exited unexpectedly")

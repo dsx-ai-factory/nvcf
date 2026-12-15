@@ -36,17 +36,36 @@ import (
 
 	sq "github.com/Masterminds/squirrel"
 
-	"github.com/NVIDIA/nvcf/src/control-plane-services/event-ledger/internal/observability/logging"
+	"github.com/dsx-ai-factory/nvcf/src/control-plane-services/event-ledger/internal/observability/logging"
 
-	"github.com/NVIDIA/nvcf/src/control-plane-services/event-ledger/common/core/types"
-	"github.com/NVIDIA/nvcf/src/control-plane-services/event-ledger/internal/data_access"
-	"github.com/NVIDIA/nvcf/src/control-plane-services/event-ledger/pkg/codex"
+	"github.com/dsx-ai-factory/nvcf/src/control-plane-services/event-ledger/common/core/types"
+	"github.com/dsx-ai-factory/nvcf/src/control-plane-services/event-ledger/internal/data_access"
+	"github.com/dsx-ai-factory/nvcf/src/control-plane-services/event-ledger/pkg/codex"
 )
 
 const (
 	statsV3Table         = "stats_v3"
 	filteredStatsV3Table = "stats_v3_ngc"
+	grpcProxySource      = "grpc-proxy"
 )
+
+func (c *CassandraHandler) grpcProxyTTL(source string, stats bool) int {
+	if source != grpcProxySource {
+		return 0
+	}
+	retention := c.v3Retention.WithDefaults()
+	if stats {
+		return retention.GrpcProxyStatsTTLSeconds
+	}
+	return retention.GrpcProxyEventTTLSeconds
+}
+
+func withTTL(query string, args []any, ttl int) (string, []any) {
+	if ttl > 0 {
+		return query + " USING TTL ?", append(args, ttl)
+	}
+	return query, args
+}
 
 // --- V2 Methods ---
 
@@ -1065,40 +1084,14 @@ func (c *CassandraHandler) UpsertEventV3(traceCtx context.Context, namespace, ev
 
 	err := c.executeWithSessionRecreation(traceCtx, func() error {
 		// Use LWT (Lightweight Transaction) to atomically insert if not exists
-		insertQuery := `INSERT INTO events_v3 (namespace, context, event_name, source, details, timestamp, created_at, updated_at) 
+		insertQuery := `INSERT INTO events_v3 (namespace, context, event_name, source, details, timestamp, created_at, updated_at)
 						VALUES (?, ?, ?, ?, ?, ?, ?, ?) IF NOT EXISTS`
+		insertQuery, insertArgs := withTTL(insertQuery, []any{
+			namespace, eventContext, eventName, source, details, timestamp, timestamp, timestamp,
+		}, c.grpcProxyTTL(source, false))
 
-		var applied bool
-		// Variables to scan existing row if IF NOT EXISTS fails
-		// When CAS fails, Cassandra returns all columns in this order:
-		// PK: namespace, context
-		// Clustering: event_name
-		// Other (alphabetical): created_at, details, source, timestamp, updated_at
-		var existingNamespace, existingContext, existingEventName, existingSource string
-		var existingDetails []byte
-		var existingCreatedAt, existingTimestamp, existingUpdatedAt time.Time
-
-		// Try to insert as new record
-		casApplied, err := c.session.Query(insertQuery,
-			namespace,
-			eventContext,
-			eventName,
-			source,
-			details,
-			timestamp,
-			timestamp, // created_at
-			timestamp, // updated_at
-		).WithContext(traceCtx).ScanCAS(
-			&existingNamespace,
-			&existingContext,
-			&existingEventName,
-			&existingCreatedAt,
-			&existingDetails,
-			&existingSource,
-			&existingTimestamp,
-			&existingUpdatedAt,
-		)
-		applied = casApplied
+		previous := make(map[string]any)
+		applied, err := c.session.Query(insertQuery, insertArgs...).WithContext(traceCtx).MapScanCAS(previous)
 
 		if err != nil {
 			logger.ErrorContext(traceCtx, "Failed to insert event into events_v3 table",
@@ -1119,19 +1112,20 @@ func (c *CassandraHandler) UpsertEventV3(traceCtx context.Context, namespace, ev
 				zap.String("source", source))
 		} else {
 			// Record exists - update it preserving created_at
-			updateQuery := `INSERT INTO events_v3 (namespace, context, event_name, source, details, timestamp, created_at, updated_at) 
-							VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
-
-			if err := c.session.Query(updateQuery,
-				namespace,
-				eventContext,
-				eventName,
-				source,
-				details,
-				timestamp,         // event timestamp
-				existingCreatedAt, // preserve original created_at
-				time.Now(),        // updated_at = current time
-			).WithContext(traceCtx).Exec(); err != nil {
+			createdAt, ok := previous["created_at"].(time.Time)
+			if !ok {
+				createdAt = timestamp
+			}
+			ev := data_access.EventV3UpsertRecord{
+				Namespace: namespace, Context: eventContext, EventName: eventName,
+				Source: source, Details: details, Timestamp: timestamp,
+			}
+			if c.grpcProxyTTL(source, false) > 0 {
+				ev.NcaID, _ = previous["nca_id"].(string)
+				ev.FunctionID, _ = previous["function_id"].(string)
+			}
+			updateQuery, updateArgs := eventsV3InsertStatement(ev, createdAt, time.Now(), c.grpcProxyTTL(source, false))
+			if err := c.session.Query(updateQuery, updateArgs...).WithContext(traceCtx).Exec(); err != nil {
 				logger.ErrorContext(traceCtx, "Failed to update event in events_v3 table",
 					zap.Error(err),
 					zap.String("namespace", namespace),
@@ -1152,6 +1146,79 @@ func (c *CassandraHandler) UpsertEventV3(traceCtx context.Context, namespace, ev
 	}, "upsertEventV3")
 
 	return err
+}
+
+// accountColumns appends the optional nca_id and function_id columns to an
+// insert. Empty values are omitted rather than written as NULL, so a producer
+// that does not send them cannot clear values already stored on the row.
+func accountColumns(ev data_access.EventV3UpsertRecord, columns string, placeholders string, args []any) (string, string, []any) {
+	if ev.NcaID != "" {
+		columns += ", nca_id"
+		placeholders += ", ?"
+		args = append(args, ev.NcaID)
+	}
+	if ev.FunctionID != "" {
+		columns += ", function_id"
+		placeholders += ", ?"
+		args = append(args, ev.FunctionID)
+	}
+	return columns, placeholders, args
+}
+
+func eventsV3InsertStatement(ev data_access.EventV3UpsertRecord, createdAt, updatedAt time.Time, ttl int) (string, []any) {
+	columns, placeholders, args := accountColumns(ev,
+		"namespace, context, event_name, source, details, timestamp, created_at, updated_at",
+		"?, ?, ?, ?, ?, ?, ?, ?",
+		[]any{ev.Namespace, ev.Context, ev.EventName, ev.Source, ev.Details, ev.Timestamp, createdAt, updatedAt})
+	return withTTL("INSERT INTO events_v3 ("+columns+") VALUES ("+placeholders+")", args, ttl)
+}
+
+func statsV3InsertStatement(ev data_access.EventV3UpsertRecord, createdAt, updatedAt time.Time, ttl int) (string, []any) {
+	columns, placeholders, args := accountColumns(ev,
+		"namespace, context, event_name, timestamp, created_at, updated_at",
+		"?, ?, ?, ?, ?, ?",
+		[]any{ev.Namespace, ev.Context, ev.EventName, ev.Timestamp, createdAt, updatedAt})
+	return withTTL("INSERT INTO "+statsV3Table+" ("+columns+") VALUES ("+placeholders+")", args, ttl)
+}
+
+func hasGrpcProxyEvents(events []data_access.EventV3UpsertRecord) bool {
+	for _, ev := range events {
+		if ev.Source == grpcProxySource {
+			return true
+		}
+	}
+	return false
+}
+
+func statsV3BatchSelect(namespace string, contexts []string, accountColumnsEnabled, readAccountColumns bool) (string, []any) {
+	columns := "context, created_at, timestamp"
+	if accountColumnsEnabled {
+		columns += ", nca_id, function_id"
+	} else if readAccountColumns {
+		// SELECT * also works against keyspaces that predate the account columns.
+		columns = "*"
+	}
+	args := make([]any, 0, len(contexts)+1)
+	args = append(args, namespace)
+	for _, eventContext := range contexts {
+		args = append(args, eventContext)
+	}
+	return "SELECT " + columns + " FROM stats_v3 WHERE namespace = ? AND context IN (" +
+		strings.TrimSuffix(strings.Repeat("?, ", len(contexts)), ", ") + ")", args
+}
+
+// A conditional batch can refresh both the stats columns and the INSERT row
+// marker, which a conditional UPDATE alone cannot replace.
+func statsV3UpdateStatement(table, setClause, namespace, eventContext string, args []any, ttl int) (string, []any) {
+	if ttl == 0 {
+		return fmt.Sprintf(`UPDATE %s SET %s WHERE namespace = ? AND context = ? IF timestamp < ?`, table, setClause), args
+	}
+	query := fmt.Sprintf(`BEGIN BATCH
+		UPDATE %s USING TTL ? SET %s WHERE namespace = ? AND context = ? IF timestamp < ?;
+		INSERT INTO %s (namespace, context) VALUES (?, ?) USING TTL ?;
+		APPLY BATCH`, table, setClause, table)
+	args = append([]any{ttl}, args...)
+	return query, append(args, namespace, eventContext, ttl)
 }
 
 // BulkUpsertEventsV3 inserts or updates multiple events in the events_v3 table.
@@ -1197,12 +1264,41 @@ func (c *CassandraHandler) upsertPartitionEventsV3(traceCtx context.Context, nam
 
 	return c.executeWithSessionRecreation(traceCtx, func() error {
 		selectQuery := `SELECT event_name, created_at FROM events_v3 WHERE namespace = ? AND context = ?`
+		readAccountColumns := c.v3Retention.AccountColumnsEnabled || hasGrpcProxyEvents(events)
+		if c.v3Retention.AccountColumnsEnabled {
+			selectQuery = `SELECT event_name, created_at, nca_id, function_id FROM events_v3 WHERE namespace = ? AND context = ?`
+		} else if readAccountColumns {
+			// SELECT * also works against keyspaces that predate the account columns.
+			selectQuery = `SELECT * FROM events_v3 WHERE namespace = ? AND context = ?`
+		}
 		iter := c.session.Query(selectQuery, namespace, eventContext).WithContext(traceCtx).Iter()
-		existingCreatedAt := make(map[string]time.Time)
+		type existingEvent struct {
+			createdAt  time.Time
+			ncaID      string
+			functionID string
+		}
+		existing := make(map[string]existingEvent)
 		var scannedEventName string
 		var scannedCreatedAt time.Time
-		for iter.Scan(&scannedEventName, &scannedCreatedAt) {
-			existingCreatedAt[scannedEventName] = scannedCreatedAt
+		var scannedNcaID, scannedFunctionID string
+		for {
+			var scanned bool
+			if readAccountColumns && !c.v3Retention.AccountColumnsEnabled {
+				row := make(map[string]any)
+				scanned = iter.MapScan(row)
+				scannedEventName, _ = row["event_name"].(string)
+				scannedCreatedAt, _ = row["created_at"].(time.Time)
+				scannedNcaID, _ = row["nca_id"].(string)
+				scannedFunctionID, _ = row["function_id"].(string)
+			} else if readAccountColumns {
+				scanned = iter.Scan(&scannedEventName, &scannedCreatedAt, &scannedNcaID, &scannedFunctionID)
+			} else {
+				scanned = iter.Scan(&scannedEventName, &scannedCreatedAt)
+			}
+			if !scanned {
+				break
+			}
+			existing[scannedEventName] = existingEvent{scannedCreatedAt, scannedNcaID, scannedFunctionID}
 		}
 		if err := iter.Close(); err != nil {
 			logger.ErrorContext(traceCtx, "Failed to fetch existing events for partition",
@@ -1212,15 +1308,23 @@ func (c *CassandraHandler) upsertPartitionEventsV3(traceCtx context.Context, nam
 			return fmt.Errorf("failed to fetch existing events for partition (%s, %s): %w", namespace, eventContext, err)
 		}
 
-		insertQuery := `INSERT INTO events_v3 (namespace, context, event_name, source, details, timestamp, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
 		batch := c.session.NewBatch(gocql.UnloggedBatch).WithContext(traceCtx)
 		now := time.Now()
 		for _, ev := range events {
 			createdAt := ev.Timestamp
-			if ca, exists := existingCreatedAt[ev.EventName]; exists {
-				createdAt = ca
+			if old, ok := existing[ev.EventName]; ok {
+				createdAt = old.createdAt
+				if c.grpcProxyTTL(ev.Source, false) > 0 {
+					if ev.NcaID == "" {
+						ev.NcaID = old.ncaID
+					}
+					if ev.FunctionID == "" {
+						ev.FunctionID = old.functionID
+					}
+				}
 			}
-			batch.Query(insertQuery, ev.Namespace, ev.Context, ev.EventName, ev.Source, ev.Details, ev.Timestamp, createdAt, now)
+			insertQuery, args := eventsV3InsertStatement(ev, createdAt, now, c.grpcProxyTTL(ev.Source, false))
+			batch.Query(insertQuery, args...)
 		}
 
 		if err := c.session.ExecuteBatch(batch); err != nil {
@@ -1248,7 +1352,7 @@ func (c *CassandraHandler) BulkUpsertStatsV3(traceCtx context.Context, events []
 		return nil
 	}
 
-	// Dedup to latest event per (namespace, context) — stats_v3 holds only one row per pair.
+	// Dedup to latest event per (namespace, context); stats_v3 holds only one row per pair.
 	type statsKey struct{ namespace, context string }
 	latest := make(map[statsKey]data_access.EventV3UpsertRecord)
 	for _, ev := range events {
@@ -1282,35 +1386,115 @@ func (c *CassandraHandler) BulkUpsertStatsV3(traceCtx context.Context, events []
 	return g.Wait()
 }
 
+// statsSelectChunkSize bounds the IN list of the pre-write stats_v3 read.
+const statsSelectChunkSize = 100
+
+// statsContextChunks returns the events' contexts in chunks of at most size.
+// BulkUpsertStatsV3 deduplicates events per context before calling, so the
+// contexts are already unique.
+func statsContextChunks(events []data_access.EventV3UpsertRecord, size int) [][]string {
+	contexts := make([]string, len(events))
+	for i, ev := range events {
+		contexts[i] = ev.Context
+	}
+	chunks := make([][]string, 0, (len(contexts)+size-1)/size)
+	for start := 0; start < len(contexts); start += size {
+		chunks = append(chunks, contexts[start:min(start+size, len(contexts))])
+	}
+	return chunks
+}
+
 // upsertPartitionStatsV3 writes stats rows that share the same namespace partition.
 func (c *CassandraHandler) upsertPartitionStatsV3(traceCtx context.Context, namespace string, events []data_access.EventV3UpsertRecord) error {
 	logger := logging.GetLogger(traceCtx)
 
 	return c.executeWithSessionRecreation(traceCtx, func() error {
-		selectQuery := `SELECT context, created_at FROM stats_v3 WHERE namespace = ?`
-		iter := c.session.Query(selectQuery, namespace).WithContext(traceCtx).Iter()
+		// Read only the rows for this batch's contexts. Reading the whole
+		// namespace partition made every write cost grow with partition size.
+		readAccountColumns := c.v3Retention.AccountColumnsEnabled || hasGrpcProxyEvents(events)
 		existingCreatedAt := make(map[string]time.Time)
+		existingTimestamp := make(map[string]time.Time)
+		existingNcaID := make(map[string]string)
+		existingFunctionID := make(map[string]string)
 		var scannedContext string
-		var scannedCreatedAt time.Time
-		for iter.Scan(&scannedContext, &scannedCreatedAt) {
-			existingCreatedAt[scannedContext] = scannedCreatedAt
-		}
-		if err := iter.Close(); err != nil {
-			logger.ErrorContext(traceCtx, "Failed to fetch existing stats for namespace",
-				zap.String("namespace", namespace),
-				zap.Error(err))
-			return fmt.Errorf("failed to fetch existing stats for namespace %s: %w", namespace, err)
+		var scannedCreatedAt, scannedTimestamp time.Time
+		var scannedNcaID, scannedFunctionID string
+		for _, contexts := range statsContextChunks(events, statsSelectChunkSize) {
+			selectQuery, selectArgs := statsV3BatchSelect(namespace, contexts, c.v3Retention.AccountColumnsEnabled, readAccountColumns)
+			iter := c.session.Query(selectQuery, selectArgs...).WithContext(traceCtx).Iter()
+			for {
+				var scanned bool
+				if readAccountColumns && !c.v3Retention.AccountColumnsEnabled {
+					row := make(map[string]any)
+					scanned = iter.MapScan(row)
+					scannedContext, _ = row["context"].(string)
+					scannedCreatedAt, _ = row["created_at"].(time.Time)
+					scannedTimestamp, _ = row["timestamp"].(time.Time)
+					scannedNcaID, _ = row["nca_id"].(string)
+					scannedFunctionID, _ = row["function_id"].(string)
+				} else if readAccountColumns {
+					scanned = iter.Scan(&scannedContext, &scannedCreatedAt, &scannedTimestamp, &scannedNcaID, &scannedFunctionID)
+				} else {
+					scanned = iter.Scan(&scannedContext, &scannedCreatedAt, &scannedTimestamp)
+				}
+				if !scanned {
+					break
+				}
+				existingCreatedAt[scannedContext] = scannedCreatedAt
+				existingTimestamp[scannedContext] = scannedTimestamp
+				existingNcaID[scannedContext] = scannedNcaID
+				existingFunctionID[scannedContext] = scannedFunctionID
+			}
+			if err := iter.Close(); err != nil {
+				logger.ErrorContext(traceCtx, "Failed to fetch existing stats for namespace",
+					zap.String("namespace", namespace),
+					zap.Error(err))
+				return fmt.Errorf("failed to fetch existing stats for namespace %s: %w", namespace, err)
+			}
 		}
 
-		insertQuery := `INSERT INTO stats_v3 (namespace, context, event_name, timestamp, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)`
 		batch := c.session.NewBatch(gocql.UnloggedBatch).WithContext(traceCtx)
 		now := time.Now()
+		skipped := 0
 		for _, ev := range events {
+			// A stats row holds the latest event per context; skip events that are
+			// older than the row already stored so out-of-order delivery cannot
+			// overwrite a newer event. This read-then-write guard is best-effort:
+			// concurrent writers to the same (namespace, context) can still race.
+			// Full atomicity (conditional LWT) is tracked as a follow-up.
+			if ts, exists := existingTimestamp[ev.Context]; exists && ev.Timestamp.Before(ts) {
+				skipped++
+				// Context carries the identifying fields (cluster_id, instance_id,
+				// resource_id, ...), so log it to keep skipped rows traceable.
+				logger.DebugContext(traceCtx, "Skipping out-of-order stats event",
+					zap.String("namespace", ev.Namespace),
+					zap.String("context", ev.Context),
+					zap.String("event_name", ev.EventName),
+					zap.Time("event_timestamp", ev.Timestamp),
+					zap.Time("existing_timestamp", ts))
+				continue
+			}
 			createdAt := ev.Timestamp
 			if ca, exists := existingCreatedAt[ev.Context]; exists {
 				createdAt = ca
 			}
-			batch.Query(insertQuery, ev.Namespace, ev.Context, ev.EventName, ev.Timestamp, createdAt, now)
+			if c.grpcProxyTTL(ev.Source, true) > 0 {
+				if ev.NcaID == "" {
+					ev.NcaID = existingNcaID[ev.Context]
+				}
+				if ev.FunctionID == "" {
+					ev.FunctionID = existingFunctionID[ev.Context]
+				}
+			}
+			insertQuery, args := statsV3InsertStatement(ev, createdAt, now, c.grpcProxyTTL(ev.Source, true))
+			batch.Query(insertQuery, args...)
+		}
+
+		if batch.Size() == 0 {
+			logger.InfoContext(traceCtx, "No stats to insert after out-of-order filtering",
+				zap.String("namespace", namespace),
+				zap.Int("skipped", skipped))
+			return nil
 		}
 
 		if err := c.session.ExecuteBatch(batch); err != nil {
@@ -1322,56 +1506,43 @@ func (c *CassandraHandler) upsertPartitionStatsV3(traceCtx context.Context, name
 
 		logger.InfoContext(traceCtx, "Batch inserted stats",
 			zap.String("namespace", namespace),
-			zap.Int("count", len(events)))
+			zap.Int("count", batch.Size()),
+			zap.Int("skipped", skipped))
 		return nil
 	}, "upsertPartitionStatsV3")
 }
 
 // UpsertStatsV3 inserts or updates latest event stats in the stats_v3 table
 // Replaces the previous event for this (namespace, context) regardless of event_name
-func (c *CassandraHandler) UpsertStatsV3(traceCtx context.Context, namespace, eventContext, eventName string, timestamp time.Time) error {
-	return c.upsertStatsRow(traceCtx, statsV3Table, namespace, eventContext, eventName, timestamp)
+func (c *CassandraHandler) UpsertStatsV3(traceCtx context.Context, namespace, eventContext, eventName, source string, timestamp time.Time) error {
+	return c.upsertStatsRow(traceCtx, statsV3Table, namespace, eventContext, eventName, source, timestamp, "", "")
 }
 
 // UpsertFilteredStatsV3 inserts or updates latest event stats in the filtered stats table.
 // Callers must apply the filtered event-name allowlist before invoking this method.
-func (c *CassandraHandler) UpsertFilteredStatsV3(traceCtx context.Context, namespace, eventContext, eventName string, timestamp time.Time) error {
-	return c.upsertStatsRow(traceCtx, filteredStatsV3Table, namespace, eventContext, eventName, timestamp)
+// ncaID and functionID are optional; empty values are not written.
+func (c *CassandraHandler) UpsertFilteredStatsV3(traceCtx context.Context, namespace, eventContext, eventName, source string, timestamp time.Time, ncaID, functionID string) error {
+	return c.upsertStatsRow(traceCtx, filteredStatsV3Table, namespace, eventContext, eventName, source, timestamp, ncaID, functionID)
 }
 
-// upsertStatsRow is the shared LWT upsert for stats_v3-shaped tables.
+// upsertStatsRow is the shared latest-wins LWT upsert for stats_v3-shaped tables.
 // table must be a trusted, code-controlled identifier (not user input).
-func (c *CassandraHandler) upsertStatsRow(traceCtx context.Context, table, namespace, eventContext, eventName string, timestamp time.Time) error {
+// Empty ncaID and functionID are not written, so they cannot clear stored values.
+func (c *CassandraHandler) upsertStatsRow(traceCtx context.Context, table, namespace, eventContext, eventName, source string, timestamp time.Time, ncaID, functionID string) error {
 	logger := logging.GetLogger(traceCtx)
+	ttl := c.grpcProxyTTL(source, true)
 
 	err := c.executeWithSessionRecreation(traceCtx, func() error {
-		// Use LWT to atomically insert if not exists
-		insertQuery := fmt.Sprintf(`INSERT INTO %s (namespace, context, event_name, timestamp, created_at, updated_at)
-						VALUES (?, ?, ?, ?, ?, ?) IF NOT EXISTS`, table)
+		columns, placeholders, insertArgs := accountColumns(
+			data_access.EventV3UpsertRecord{NcaID: ncaID, FunctionID: functionID},
+			"namespace, context, event_name, timestamp, created_at, updated_at",
+			"?, ?, ?, ?, ?, ?",
+			[]any{namespace, eventContext, eventName, timestamp, timestamp /* created_at */, timestamp /* updated_at */})
+		insertQuery := fmt.Sprintf(`INSERT INTO %s (%s) VALUES (%s) IF NOT EXISTS`, table, columns, placeholders)
+		insertQuery, insertArgs = withTTL(insertQuery, insertArgs, ttl)
 
-		// Variables to scan existing row if IF NOT EXISTS fails.
-		// When CAS fails, Cassandra returns all columns in this order:
-		// PK: namespace, context
-		// Other (alphabetical): created_at, event_name, timestamp, updated_at
-		var existingNamespace, existingContext, existingEventName string
-		var existingCreatedAt, existingTimestamp, existingUpdatedAt time.Time
-
-		applied, err := c.session.Query(insertQuery,
-			namespace,
-			eventContext,
-			eventName,
-			timestamp,
-			timestamp, // created_at
-			timestamp, // updated_at
-		).WithContext(traceCtx).ScanCAS(
-			&existingNamespace,
-			&existingContext,
-			&existingCreatedAt,
-			&existingEventName,
-			&existingTimestamp,
-			&existingUpdatedAt,
-		)
-
+		previous := make(map[string]any)
+		applied, err := c.session.Query(insertQuery, insertArgs...).WithContext(traceCtx).MapScanCAS(previous)
 		if err != nil {
 			logger.ErrorContext(traceCtx, "Failed to insert stats",
 				zap.Error(err),
@@ -1379,33 +1550,65 @@ func (c *CassandraHandler) upsertStatsRow(traceCtx context.Context, table, names
 				zap.String("namespace", namespace),
 				zap.String("context", eventContext),
 				zap.String("event_name", eventName))
-			return err
+			return fmt.Errorf("failed to insert stats into %s: %w", table, err)
+		}
+
+		if applied {
+			return nil
+		}
+
+		setClause := "event_name = ?, timestamp = ?, updated_at = ?"
+		updateArgs := []any{eventName, timestamp, time.Now()}
+		createdAt, hasCreatedAt := previous["created_at"].(time.Time)
+		if ttl > 0 || hasCreatedAt {
+			if !hasCreatedAt {
+				createdAt = timestamp
+			}
+			setClause += ", created_at = ?"
+			updateArgs = append(updateArgs, createdAt)
+		}
+		if ttl > 0 {
+			if ncaID == "" {
+				ncaID, _ = previous["nca_id"].(string)
+			}
+			if functionID == "" {
+				functionID, _ = previous["function_id"].(string)
+			}
+		}
+		if ncaID != "" {
+			setClause += ", nca_id = ?"
+			updateArgs = append(updateArgs, ncaID)
+		}
+		if functionID != "" {
+			setClause += ", function_id = ?"
+			updateArgs = append(updateArgs, functionID)
+		}
+		updateArgs = append(updateArgs, namespace, eventContext, timestamp)
+		updateQuery, updateArgs := statsV3UpdateStatement(table, setClause, namespace, eventContext, updateArgs, ttl)
+
+		previous = make(map[string]any)
+		applied, err = c.session.Query(updateQuery, updateArgs...).WithContext(traceCtx).MapScanCAS(previous)
+		if err != nil {
+			logger.ErrorContext(traceCtx, "Failed to conditionally update stats",
+				zap.Error(err),
+				zap.String("table", table),
+				zap.String("namespace", namespace),
+				zap.String("context", eventContext),
+				zap.String("event_name", eventName))
+			return fmt.Errorf("failed to conditionally update stats in %s: %w", table, err)
 		}
 
 		if !applied {
-			// Record exists - update it preserving created_at, replacing event_name
-			updateQuery := fmt.Sprintf(`INSERT INTO %s (namespace, context, event_name, timestamp, created_at, updated_at)
-							VALUES (?, ?, ?, ?, ?, ?)`, table)
-
-			if err := c.session.Query(updateQuery,
-				namespace,
-				eventContext,
-				eventName,
-				timestamp,         // event timestamp
-				existingCreatedAt, // preserve original created_at
-				time.Now(),        // updated_at = current time
-			).WithContext(traceCtx).Exec(); err != nil {
-				logger.ErrorContext(traceCtx, "Failed to update stats",
-					zap.Error(err),
-					zap.String("table", table),
-					zap.String("namespace", namespace),
-					zap.String("context", eventContext),
-					zap.String("event_name", eventName))
-				return err
-			}
+			logger.DebugContext(traceCtx, "Skipped stale stats update",
+				zap.String("table", table),
+				zap.String("namespace", namespace),
+				zap.String("context", eventContext),
+				zap.String("event_name", eventName),
+				zap.Time("timestamp", timestamp))
+			return nil
 		}
 
-		logger.DebugContext(traceCtx, "Upserted stats",
+		logger.DebugContext(traceCtx, "Updated stats",
 			zap.String("table", table),
 			zap.String("namespace", namespace),
 			zap.String("context", eventContext),

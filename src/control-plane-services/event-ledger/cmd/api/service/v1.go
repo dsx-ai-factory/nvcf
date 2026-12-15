@@ -24,18 +24,18 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/NVIDIA/nvcf/src/control-plane-services/event-ledger/internal/observability/logging"
+	"github.com/dsx-ai-factory/nvcf/src/control-plane-services/event-ledger/internal/observability/logging"
 	"github.com/google/uuid"
 	"github.com/gorilla/mux"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
 
-	api_error "github.com/NVIDIA/nvcf/src/control-plane-services/event-ledger/cmd/api/error"
-	"github.com/NVIDIA/nvcf/src/control-plane-services/event-ledger/common/core/types"
-	"github.com/NVIDIA/nvcf/src/control-plane-services/event-ledger/common/core/utils"
-	"github.com/NVIDIA/nvcf/src/control-plane-services/event-ledger/internal/middleware"
-	"github.com/NVIDIA/nvcf/src/control-plane-services/event-ledger/pkg/codex"
-	"github.com/NVIDIA/nvcf/src/control-plane-services/event-ledger/pkg/constants"
+	api_error "github.com/dsx-ai-factory/nvcf/src/control-plane-services/event-ledger/cmd/api/error"
+	"github.com/dsx-ai-factory/nvcf/src/control-plane-services/event-ledger/common/core/types"
+	"github.com/dsx-ai-factory/nvcf/src/control-plane-services/event-ledger/common/core/utils"
+	"github.com/dsx-ai-factory/nvcf/src/control-plane-services/event-ledger/internal/middleware"
+	"github.com/dsx-ai-factory/nvcf/src/control-plane-services/event-ledger/pkg/codex"
+	"github.com/dsx-ai-factory/nvcf/src/control-plane-services/event-ledger/pkg/constants"
 )
 
 func (s *Server) PostStageTransitionEvent(w http.ResponseWriter, r *http.Request) {
@@ -61,6 +61,13 @@ func (s *Server) PostStageTransitionEvent(w http.ResponseWriter, r *http.Request
 		title := "event has empty values"
 		status := http.StatusBadRequest
 		api_error.GenerateErrorResponse(traceCtx, errType, title, r.URL.Path, status, errors.New(title), w)
+		logging.LogHTTPResponse(traceCtx, logger, status, w.Header())
+		return
+	}
+
+	if err = matchRouteIdentity(mux.Vars(r), ste.FunctionVersionId, ste.InstanceId); err != nil {
+		status := http.StatusBadRequest
+		api_error.GenerateErrorResponse(traceCtx, errType, err.Error(), r.URL.Path, status, err, w)
 		logging.LogHTTPResponse(traceCtx, logger, status, w.Header())
 		return
 	}

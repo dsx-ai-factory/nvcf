@@ -64,12 +64,16 @@ func TestCacheEnvVars_FileOverrideAndFallback(t *testing.T) {
 	}
 
 	f := filepath.Join(t.TempDir(), "env")
-	if err := os.WriteFile(f, []byte("HOME={cache}\nONLY_ME={model}/x\n"), 0o644); err != nil {
+	if err := os.WriteFile(f, []byte("HOME={cache}\nONLY_ME={model}/x\nNETRC={cache}/.netrc\nTRITON_CACHE_DIR={cache}/t\n"+
+		"CUDA_CACHE_PATH={cache}/.nv/ComputeCache\nHF_HOME={model}/../cache/torchinductor/hf\nHF_TOKEN_PATH=/opt/nvsnap/cache/hf/token\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	m.CacheEnvFile = f
 	ov := envToMap(m.cacheEnvVars("/opt/nvsnap"))
-	if len(ov) != 2 || ov["ONLY_ME"] != "/opt/nvsnap/model/x" || ov["HOME"] != "/opt/nvsnap/cache" {
+	// HOME, any other name resolving into the cache, and a compile cache
+	// away from its place (it would not be captured) are dropped even from
+	// an operator's template: the cache is seeded into other namespaces.
+	if len(ov) != 2 || ov["ONLY_ME"] != "/opt/nvsnap/model/x" || ov["CUDA_CACHE_PATH"] != "/opt/nvsnap/cache/.nv/ComputeCache" {
 		t.Fatalf("file override = %v", ov)
 	}
 
@@ -107,13 +111,13 @@ func cacheDirPod() *corev1.Pod {
 // side re-emits (path consistency is the whole mechanism).
 func TestCacheDirEnvVars(t *testing.T) {
 	want := map[string]string{
-		"HOME":                    "/opt/nvsnap/cache",
-		"TORCHINDUCTOR_CACHE_DIR": "/opt/nvsnap/cache/torchinductor",
-		"NIM_CACHE_PATH":          "/opt/nvsnap/model",
-		"TRITON_CACHE_DIR":        "/opt/nvsnap/cache/.triton/cache",
-		"VLLM_CACHE_ROOT":         "/opt/nvsnap/cache/.cache/vllm",
-		"CUDA_CACHE_PATH":         "/opt/nvsnap/cache/.nv/ComputeCache",
-		"HF_HOME":                 "/opt/nvsnap/model",
+		"TORCHINDUCTOR_CACHE_DIR":  "/opt/nvsnap/cache/torchinductor",
+		"NIM_CACHE_PATH":           "/opt/nvsnap/model",
+		"TRITON_CACHE_DIR":         "/opt/nvsnap/cache/.triton/cache",
+		"VLLM_CACHE_ROOT":          "/opt/nvsnap/cache/.cache/vllm",
+		"VLLM_ENABLE_STARTUP_PLAN": "1",
+		"CUDA_CACHE_PATH":          "/opt/nvsnap/cache/.nv/ComputeCache",
+		"HF_HOME":                  "/opt/nvsnap/model",
 	}
 	got := map[string]string{}
 	for _, e := range cacheDirEnvVars("/opt/nvsnap") {
@@ -124,11 +128,9 @@ func TestCacheDirEnvVars(t *testing.T) {
 			t.Errorf("%s = %q, want %q", k, got[k], v)
 		}
 	}
-	// Mandatory three (ember) must be present.
-	for _, k := range []string{"HOME", "TORCHINDUCTOR_CACHE_DIR", "NIM_CACHE_PATH"} {
-		if _, ok := got[k]; !ok {
-			t.Errorf("mandatory env %s missing", k)
-		}
+	// HOME is never the cachedir: a pod's credentials live under it.
+	if _, ok := got["HOME"]; ok {
+		t.Errorf("HOME set to %q: the cachedir would capture the pod's credentials", got["HOME"])
 	}
 }
 
@@ -140,7 +142,7 @@ func TestCacheDirCapturePatches(t *testing.T) {
 	if len(patches) == 0 {
 		t.Fatal("expected capture patches in cachedir mode")
 	}
-	var sawVol, sawMount, sawHome bool
+	var sawVol, sawMount, sawHome, sawTriton bool
 	for _, p := range patches {
 		switch {
 		case p.Path == "/spec/volumes/-":
@@ -152,8 +154,11 @@ func TestCacheDirCapturePatches(t *testing.T) {
 				sawMount = true
 			}
 		case strings.HasSuffix(p.Path, "/env/-"):
-			if e, ok := p.Value.(corev1.EnvVar); ok && e.Name == "HOME" && e.Value == "/opt/nvsnap/cache" {
+			if e, ok := p.Value.(corev1.EnvVar); ok && e.Name == "HOME" {
 				sawHome = true
+			}
+			if e, ok := p.Value.(corev1.EnvVar); ok && e.Name == "TRITON_CACHE_DIR" && e.Value == "/opt/nvsnap/cache/.triton/cache" {
+				sawTriton = true
 			}
 		}
 	}
@@ -163,8 +168,32 @@ func TestCacheDirCapturePatches(t *testing.T) {
 	if !sawMount {
 		t.Error("missing volumeMount at /opt/nvsnap")
 	}
-	if !sawHome {
-		t.Error("missing HOME=/opt/nvsnap/cache env")
+	if sawHome || !sawTriton {
+		t.Errorf("want the compile caches in the cachedir and HOME untouched: HOME set %v, triton %v", sawHome, sawTriton)
+	}
+	// The emptyDir starts empty; NIM refuses to start when NIM_CACHE_PATH
+	// does not exist. The kubelet creates both subtrees as subPath mounts,
+	// world-writable, before the engine starts: nothing runs in the
+	// workload's image.
+	subs := map[string]string{}
+	for _, p := range patches {
+		if c, ok := p.Value.(corev1.Container); ok {
+			t.Errorf("no init container is injected, got %s", c.Name)
+		}
+		if vm, ok := p.Value.(corev1.VolumeMount); ok && vm.SubPath != "" {
+			subs[vm.MountPath] = vm.SubPath
+		}
+	}
+	if subs["/opt/nvsnap/cache"] != "cache" || subs["/opt/nvsnap/model"] != "model" {
+		t.Errorf("cache and model must be subPath mounts of the cachedir: %v", subs)
+	}
+	// A path the pod already mounts is left to it.
+	pod := cacheDirPod()
+	pod.Spec.Containers[0].VolumeMounts = append(pod.Spec.Containers[0].VolumeMounts, corev1.VolumeMount{Name: "own", MountPath: "/opt/nvsnap/model"})
+	for _, p := range m.cacheDirSubdirMounts(&pod.Spec.Containers[0]) {
+		if vm := p.Value.(corev1.VolumeMount); vm.MountPath == "/opt/nvsnap/model" {
+			t.Error("mounted over the pod's own volume at /opt/nvsnap/model")
+		}
 	}
 }
 
@@ -203,5 +232,27 @@ func TestCacheDirCapturePatches_Idempotent(t *testing.T) {
 	}
 	if p := m.cacheDirCapturePatches(pod); p != nil {
 		t.Errorf("expected no re-inject when cache mount present, got %d patches", len(p))
+	}
+}
+
+// A container function whose model is already on the NVCA model cache
+// claim keeps its pod untouched even when labelled for capture: the
+// cachedir env would make the engine download the model again and the
+// capture would duplicate it next to the cache claim.
+func TestCacheDir_ModelFromClusterCacheNotInjected(t *testing.T) {
+	m := &Mutator{Backend: newBackend(t), CacheDir: "/opt/nvsnap"}
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "fn", Name: "w-0", Labels: map[string]string{CaptureLabel: "true"}},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{{Name: "nim", Image: "nvcr.io/nim/x:1", VolumeMounts: []corev1.VolumeMount{{Name: "model-data", MountPath: "/model-store", ReadOnly: true}}}},
+			Volumes:    []corev1.Volume{{Name: "model-data", VolumeSource: corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "abc-ro", ReadOnly: true}}}},
+		},
+	}
+	if patches := m.cacheDirCapturePatches(pod); len(patches) != 0 {
+		t.Errorf("no cachedir injection for a cluster-cached model, got %d patches", len(patches))
+	}
+	pod.Spec.Volumes[0].VolumeSource = corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}
+	if patches := m.cacheDirCapturePatches(pod); len(patches) == 0 {
+		t.Error("an emptyDir model volume is still captured")
 	}
 }

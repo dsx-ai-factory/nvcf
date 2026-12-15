@@ -1,0 +1,22 @@
+# SHA-256 and Maven Central URL for Cassandra migrations dependency overlays.
+# Jackson annotations follows the upstream family's major.minor versioning.
+53ca085f4a150f703f49e1aabd935bd03b43e1ea3d55d135438292af22cef56b  https://repo.maven.apache.org/maven2/com/fasterxml/jackson/core/jackson-annotations/2.21/jackson-annotations-2.21.jar
+8c5623b98f32d5f7e1287ff61ed50e08ab7b11381e991fff89327faabba42261  https://repo.maven.apache.org/maven2/com/fasterxml/jackson/core/jackson-core/2.21.7/jackson-core-2.21.7.jar
+1290c2795e93e8a6861a6c4d9ff0d844d32f5ea178362cb2721edf5561e828b1  https://repo.maven.apache.org/maven2/com/fasterxml/jackson/core/jackson-databind/2.21.7/jackson-databind-2.21.7.jar
+5989b937f0aa5b6407e7a061077c9bfcac0590dc0a32e54b2fac6a3e2d49e812  https://repo.maven.apache.org/maven2/com/fasterxml/jackson/datatype/jackson-datatype-jsr310/2.21.7/jackson-datatype-jsr310-2.21.7.jar
+f8422fcc2df168ca690ec6ef50e1f63abc54b9f0be0bf6e105f00259b4a7dc2f  https://repo.maven.apache.org/maven2/io/netty/netty-all/4.1.141.Final/netty-all-4.1.141.Final.jar
+1d9fbe43dd93c5a447ec13a9f877cfdaac17dc1da947b87439cb7d8ffbd731e3  https://repo.maven.apache.org/maven2/io/netty/netty-buffer/4.1.141.Final/netty-buffer-4.1.141.Final.jar
+a4e8bcd07e74ce3300ec18af52d1c4aa46b5a33ae25a6fe9ae281f812cb131b0  https://repo.maven.apache.org/maven2/io/netty/netty-codec/4.1.141.Final/netty-codec-4.1.141.Final.jar
+27ea9204a986e08cec79ba7bedb7e9c486efdd524323d519f6ed32f7a556e3aa  https://repo.maven.apache.org/maven2/io/netty/netty-common/4.1.141.Final/netty-common-4.1.141.Final.jar
+7074ebb3e72dad0ed9fecb6ebb3f85537d263429d7812dabf5bc9bfecfe38b1b  https://repo.maven.apache.org/maven2/io/netty/netty-handler/4.1.141.Final/netty-handler-4.1.141.Final.jar
+4881971e3fdd3217af69e7bf7fa087bf3248e83ab6f10d27e96935f0687cb16b  https://repo.maven.apache.org/maven2/io/netty/netty-handler-proxy/4.1.141.Final/netty-handler-proxy-4.1.141.Final.jar
+99d95d116c026b2c98ec8deb2a260f7a5542331f8d9596f4dfdf35c944639d8e  https://repo.maven.apache.org/maven2/io/netty/netty-handler-ssl-ocsp/4.1.141.Final/netty-handler-ssl-ocsp-4.1.141.Final.jar
+22b830f044f9c3431d18eae317036cab097ccc75f8f498673d9dc32e84226b86  https://repo.maven.apache.org/maven2/io/netty/netty-resolver/4.1.141.Final/netty-resolver-4.1.141.Final.jar
+f25fec715e9d3a423df9086f5813b4b86aba53798031cb7ebac80d09188ea5cd  https://repo.maven.apache.org/maven2/io/netty/netty-transport/4.1.141.Final/netty-transport-4.1.141.Final.jar
+4a179cb26c6bdd0b6daacea3fdfcbfb9fd4b23ef2da57b2cccbd65f7b76e3188  https://repo.maven.apache.org/maven2/io/netty/netty-transport-classes-epoll/4.1.141.Final/netty-transport-classes-epoll-4.1.141.Final.jar
+12b1dbb652157a77c0059c4120cc6ed0c7bd113d6a254bf17914710767fcc67c  https://repo.maven.apache.org/maven2/io/netty/netty-transport-classes-kqueue/4.1.141.Final/netty-transport-classes-kqueue-4.1.141.Final.jar
+18b931b6ac7f6d2d7d46f90ec32ef52cb57007cc261a92b31a4401ad11ea04de  https://repo.maven.apache.org/maven2/io/netty/netty-transport-native-epoll/4.1.141.Final/netty-transport-native-epoll-4.1.141.Final.jar
+68d265be8f10b6c07d8ea18002810a0e3792e7076846b89e778b2e55cd3413ce  https://repo.maven.apache.org/maven2/io/netty/netty-transport-native-epoll/4.1.141.Final/netty-transport-native-epoll-4.1.141.Final-linux-aarch_64.jar
+cc15ad235cebbeb80bf0f318463cd1076dbca7421499e04170974da46a37093d  https://repo.maven.apache.org/maven2/io/netty/netty-transport-native-epoll/4.1.141.Final/netty-transport-native-epoll-4.1.141.Final-linux-x86_64.jar
+eb0c6fd8134ab04d4abfe9aced91ded318473322ffcefe415b76680c4e8bee02  https://repo.maven.apache.org/maven2/io/netty/netty-transport-native-unix-common/4.1.141.Final/netty-transport-native-unix-common-4.1.141.Final.jar
+58c8e0b813960d2a248e050c353baea73139b48a2ffc55382d42c69707e17325  https://repo.maven.apache.org/maven2/at/yawk/lz4/lz4-java/1.11.4/lz4-java-1.11.4.jar

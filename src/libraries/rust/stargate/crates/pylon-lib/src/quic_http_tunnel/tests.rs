@@ -28,7 +28,6 @@ use super::reverse::{
     reverse_quic_dial_candidates, reverse_quic_sni,
 };
 use super::*;
-use std::collections::BTreeMap;
 use std::error::Error as _;
 use std::fs;
 use std::net::SocketAddr;
@@ -62,101 +61,11 @@ use crate::request_observer::{
 use crate::request_quality_monitor::RequestQualityMonitorConfig;
 use crate::runtime_state::ModelGeneration;
 use crate::stats::PylonMetrics;
+use crate::test_support::{
+    RecordingTracingSubscriber, assert_tracing_event_field, tracing_event_by_message,
+};
 use crate::upstream_health::UpstreamHealthPaths;
 use crate::{PylonRuntimeState, StatsCollectorConfig, start_stats_collector};
-
-#[derive(Clone, Default)]
-struct RecordingDebugSubscriber {
-    events: Arc<std::sync::Mutex<Vec<BTreeMap<String, String>>>>,
-}
-
-impl RecordingDebugSubscriber {
-    fn take_events(&self) -> Vec<BTreeMap<String, String>> {
-        std::mem::take(
-            &mut *self
-                .events
-                .lock()
-                .expect("recorded tracing events should not be poisoned"),
-        )
-    }
-}
-
-fn event_by_message<'a>(
-    events: &'a [BTreeMap<String, String>],
-    message: &str,
-) -> &'a BTreeMap<String, String> {
-    events
-        .iter()
-        .find(|event| event.get("message").map(String::as_str) == Some(message))
-        .unwrap_or_else(|| panic!("missing tracing event {message:?}"))
-}
-
-fn assert_event_field(event: &BTreeMap<String, String>, field: &str, expected: &str) {
-    assert_eq!(
-        event.get(field).map(String::as_str),
-        Some(expected),
-        "unexpected {field} field in {event:?}"
-    );
-}
-
-impl tracing::Subscriber for RecordingDebugSubscriber {
-    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
-        metadata.level() <= &tracing::Level::DEBUG
-    }
-
-    fn new_span(&self, _attrs: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-        tracing::span::Id::from_u64(1)
-    }
-
-    fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
-
-    fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
-
-    fn event(&self, event: &tracing::Event<'_>) {
-        let mut visitor = RecordingFieldVisitor::default();
-        event.record(&mut visitor);
-        self.events
-            .lock()
-            .expect("recorded tracing events should not be poisoned")
-            .push(visitor.fields);
-    }
-
-    fn enter(&self, _span: &tracing::span::Id) {}
-
-    fn exit(&self, _span: &tracing::span::Id) {}
-}
-
-#[derive(Default)]
-struct RecordingFieldVisitor {
-    fields: BTreeMap<String, String>,
-}
-
-impl tracing::field::Visit for RecordingFieldVisitor {
-    fn record_bool(&mut self, field: &tracing::field::Field, value: bool) {
-        self.fields
-            .insert(field.name().to_string(), value.to_string());
-    }
-
-    fn record_i64(&mut self, field: &tracing::field::Field, value: i64) {
-        self.fields
-            .insert(field.name().to_string(), value.to_string());
-    }
-
-    fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
-        self.fields
-            .insert(field.name().to_string(), value.to_string());
-    }
-
-    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
-        self.fields
-            .insert(field.name().to_string(), value.to_string());
-    }
-
-    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-        self.fields
-            .insert(field.name().to_string(), format!("{value:?}"));
-    }
-}
 
 type TestWebTransportConnectStream = h3::client::RequestStream<
     <h3_quinn::OpenStreams as h3::quic::OpenStreams<Bytes>>::BidiStream,
@@ -236,11 +145,17 @@ fn observed_runtime(
 async fn recv_terminal_observation(
     rx: &flume::Receiver<crate::RequestObservationEvent>,
 ) -> crate::RequestObservation {
+    recv_terminal_event(rx).await.into_observation()
+}
+
+async fn recv_terminal_event(
+    rx: &flume::Receiver<crate::RequestObservationEvent>,
+) -> crate::RequestObservationEvent {
     tokio::time::timeout(Duration::from_secs(1), async {
         loop {
-            let observation = rx.recv_async().await.unwrap().into_observation();
-            if observation.is_terminal() {
-                break observation;
+            let event = rx.recv_async().await.unwrap();
+            if event.observation().is_terminal() {
+                break event;
             }
         }
     })
@@ -262,12 +177,11 @@ struct TunnelResponse {
     body: Vec<u8>,
 }
 
-const RETRY_CONTROL_REQUEST_HEADERS: [&str; 5] = [
+const RETRY_CONTROL_REQUEST_HEADERS: [&str; 4] = [
     "x-stargate-upstream-retryable",
     "x-stargate-retryable",
     "x-stargate-retry-reason",
     "x-stargate-retry-after-ms",
-    "x-vendor-retryable",
 ];
 const TEST_ADMITTED_MODELS: [&str; 11] = [
     "model-a",
@@ -345,10 +259,61 @@ async fn observed_tunnel_for(
     RawTunnelTest,
     flume::Receiver<crate::RequestObservationEvent>,
 ) {
+    observed_tunnel_for_mode(app, false).await
+}
+
+async fn calibrating_tunnel_for(
+    app: Router,
+) -> (
+    RawTunnelTest,
+    flume::Receiver<crate::RequestObservationEvent>,
+) {
+    observed_tunnel_for_mode(app, true).await
+}
+
+async fn observed_tunnel_for_mode(
+    app: Router,
+    output_token_calibration_enabled: bool,
+) -> (
+    RawTunnelTest,
+    flume::Receiver<crate::RequestObservationEvent>,
+) {
     let (runtime_state, observations) = observed_runtime(16);
+    let runtime_state = if output_token_calibration_enabled {
+        runtime_state.with_single_pylon_output_token_calibration()
+    } else {
+        runtime_state
+    };
     let mut config = test_tunnel_config_for(app).await;
     config.forwarding.runtime_state = runtime_state;
     (RawTunnelTest::start(config).await, observations)
+}
+
+async fn observe_calibration_stream(
+    app: Router,
+    path: &'static str,
+    request_id: &str,
+) -> crate::RequestObservationEvent {
+    let (model, request_body) = match path {
+        "/v1/chat/completions" => (
+            "model-stream",
+            br#"{"messages":[],"stream":true}"#.as_slice(),
+        ),
+        "/v1/responses" => (
+            "model-responses",
+            br#"{"input":"hello","stream":true}"#.as_slice(),
+        ),
+        _ => panic!("unsupported calibration test path: {path}"),
+    };
+    let (mut tunnel, rx) = calibrating_tunnel_for(app).await;
+    tunnel
+        .send_json(path, model, request_id, request_body)
+        .await;
+    tunnel.response_head(StatusCode::OK).await;
+    tunnel.drain().await;
+    let event = recv_terminal_event(&rx).await;
+    tunnel.shutdown().await;
+    event
 }
 
 fn assert_error_source(error: &TunnelError, expected: &str) {
@@ -448,6 +413,7 @@ fn reverse_tunnel_app_from_config_preserves_forwarding_settings() {
     config.forwarding.runtime_state = runtime_state.clone();
     config.forwarding.retry.local_connect_failures_retryable = true;
     config.forwarding.queue_mismatch_retry.enabled = false;
+    config.forwarding.force_chat_completions_include_usage = true;
     config.forwarding.metrics = Some(metrics.clone());
 
     let app = TunnelServerApp::from_reverse_config(config);
@@ -460,6 +426,7 @@ fn reverse_tunnel_app_from_config_preserves_forwarding_settings() {
     assert_eq!(app.output_chunk_timeout, Duration::from_millis(77));
     assert!(app.retry.local_connect_failures_retryable);
     assert!(!app.queue_mismatch_retry.enabled);
+    assert!(app.force_chat_completions_include_usage);
     assert!(Arc::ptr_eq(
         app.metrics.as_ref().expect("metrics should be retained"),
         &metrics
@@ -469,10 +436,6 @@ fn reverse_tunnel_app_from_config_preserves_forwarding_settings() {
 #[test]
 fn pylon_request_header_filter_strips_tunnel_headers_case_insensitively()
 -> std::result::Result<(), reqwest::header::InvalidHeaderName> {
-    let retry = PylonRetryConfig {
-        upstream_retry_header: HeaderName::from_static("x-vendor-retryable"),
-        ..PylonRetryConfig::default()
-    };
     for name in [
         "Connection",
         "Proxy-Connection",
@@ -486,15 +449,20 @@ fn pylon_request_header_filter_strips_tunnel_headers_case_insensitively()
     .into_iter()
     .chain(RETRY_CONTROL_REQUEST_HEADERS)
     {
-        assert!(!should_forward_header(
-            &HeaderName::from_bytes(name.as_bytes())?,
-            &retry
-        ));
+        assert!(!should_forward_header(&HeaderName::from_bytes(
+            name.as_bytes()
+        )?));
     }
-    assert!(should_forward_header(
-        &HeaderName::from_bytes(b"X-Request-Id")?,
-        &retry
-    ));
+    for name in [
+        "X-Request-Id",
+        "TypeSafe-Danger-Zone-Images",
+        "X-Vendor-Test",
+    ] {
+        assert!(
+            should_forward_header(&HeaderName::from_bytes(name.as_bytes())?),
+            "{name} must reach the backend"
+        );
+    }
     Ok(())
 }
 
@@ -581,18 +549,14 @@ fn pylon_otel_parent_attribute_uses_traceparent_header() {
 #[test]
 fn pylon_response_header_filter_strips_internal_headers_case_insensitively()
 -> std::result::Result<(), reqwest::header::InvalidHeaderName> {
-    let retry = PylonRetryConfig::default();
-
     for name in [b"Connection".as_slice(), b"X-Stargate-Retryable"] {
-        assert!(!should_forward_response_header(
-            &HeaderName::from_bytes(name)?,
-            &retry,
-        ));
+        assert!(!should_forward_response_header(&HeaderName::from_bytes(
+            name
+        )?));
     }
-    assert!(should_forward_response_header(
-        &HeaderName::from_bytes(b"X-Kv-Cache-Hit")?,
-        &retry,
-    ));
+    assert!(should_forward_response_header(&HeaderName::from_bytes(
+        b"X-Kv-Cache-Hit"
+    )?));
     Ok(())
 }
 
@@ -784,6 +748,7 @@ async fn start_queue_mismatch_test_tunnel(
     config.tunnel_protocol = tunnel_protocol;
     config.inference_server_id = Some("inst-a".to_string());
     config.forwarding.metrics = Some(metrics.clone());
+    config.forwarding.queue_mismatch_retry = crate::PylonQueueMismatchRetryConfig::strict();
     config.forwarding.queue_mismatch_retry.enabled = enabled;
     config.forwarding.queue_mismatch_retry.retry_after_ms = Some(125);
     assert!(
@@ -1649,8 +1614,7 @@ async fn quic_tunnel_forwards_to_http_backend() {
                 sse
             }),
         );
-    let (mut config, _metrics) = metered_test_tunnel_config_for(app).await;
-    config.forwarding.retry.upstream_retry_header = HeaderName::from_static("x-vendor-retryable");
+    let (config, _metrics) = metered_test_tunnel_config_for(app).await;
     let mut tunnel = RawTunnelTest::start(config).await;
 
     let mut headers =
@@ -1899,16 +1863,12 @@ async fn quic_tunnel_rejects_pending_generation_before_upstream() {
 }
 
 #[tokio::test]
-async fn quic_tunnel_marks_explicit_retryable_upstream_rejection() {
+async fn quic_tunnel_marks_listed_upstream_status_retryable() {
     let app = Router::new().route(
         "/v1/chat/completions",
         post(|_req: Request| async move {
             let mut response = Response::new(Body::from(r#"{"error":"queue full"}"#));
-            *response.status_mut() = StatusCode::TOO_MANY_REQUESTS;
-            response.headers_mut().insert(
-                HeaderName::from_static("x-stargate-upstream-retryable"),
-                HeaderValue::from_static("true"),
-            );
+            *response.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
             response
                 .headers_mut()
                 .insert(reqwest::header::RETRY_AFTER, HeaderValue::from_static("2"));
@@ -1926,18 +1886,18 @@ async fn quic_tunnel_marks_explicit_retryable_upstream_rejection() {
             br#"{"messages":[],"stream":true}"#,
         )
         .await;
-    let response = tunnel.response(StatusCode::TOO_MANY_REQUESTS).await;
+    let response = tunnel.response(StatusCode::SERVICE_UNAVAILABLE).await;
     assert_retry_metadata(
         &response.headers,
         true,
-        "upstream_admission_rejected",
+        "upstream_unavailable",
         Some("2000"),
     );
 
     let metrics = metrics_text(&metrics);
     assert_metric(
         &metrics,
-        r#"pylon_retryable_responses_total{inference_server_id="inst-a",reason="upstream_admission_rejected",status="429"} 1"#,
+        r#"pylon_retryable_responses_total{inference_server_id="inst-a",reason="upstream_unavailable",status="503"} 1"#,
     );
 }
 
@@ -2034,7 +1994,7 @@ async fn webtransport_tunnel_rejects_queue_estimate_mismatch_before_upstream() {
 }
 
 #[tokio::test]
-async fn quic_tunnel_strips_spoofed_retry_headers_without_upstream_signal() {
+async fn quic_tunnel_strips_spoofed_retry_headers_from_unlisted_status() {
     let app = Router::new().route(
         "/v1/chat/completions",
         post(|_req: Request| async move {
@@ -2074,7 +2034,7 @@ async fn quic_tunnel_strips_spoofed_retry_headers_without_upstream_signal() {
     let metrics = metrics_text(&metrics);
     assert_metric(
         &metrics,
-        r#"pylon_nonretryable_failures_total{inference_server_id="inst-a",reason="missing_upstream_retry_header"} 1"#,
+        r#"pylon_nonretryable_failures_total{inference_server_id="inst-a",reason="upstream_nonretryable_status"} 1"#,
     );
 }
 
@@ -2098,6 +2058,208 @@ async fn quic_tunnel_marks_local_connect_failure_nonretryable_by_default() {
         r#"pylon_nonretryable_failures_total{inference_server_id="inst-a",reason="local_connect_failure"} 1"#,
     )
     .await;
+}
+
+fn chat_redirect_app(status: StatusCode, location: Option<&str>) -> Router {
+    let location = location.map(|value| HeaderValue::from_str(value).unwrap());
+    Router::new().route(
+        "/v1/chat/completions",
+        post(move || async move {
+            let mut response = Response::new(Body::empty());
+            *response.status_mut() = status;
+            if let Some(location) = location {
+                response.headers_mut().insert("location", location);
+            }
+            response
+        }),
+    )
+}
+
+async fn assert_upstream_redirect_refused(app: Router, request_id: &str) {
+    let (config, metrics) = metered_test_tunnel_config_for(app).await;
+    let mut tunnel = RawTunnelTest::start(config).await;
+    tunnel
+        .send_json(
+            "/v1/chat/completions",
+            "model-a",
+            request_id,
+            br#"{"messages":[],"stream":true}"#,
+        )
+        .await;
+    let response = tunnel.response(StatusCode::BAD_GATEWAY).await;
+    assert!(
+        response.headers.get("location").is_none(),
+        "a refused redirect must not relay its Location"
+    );
+    assert_eq!(
+        response.headers["x-stargate-error-code"],
+        "upstream_redirect_refused"
+    );
+    assert_retry_metadata(&response.headers, false, "upstream_redirect_refused", None);
+    assert_problem_response(&response, 502, "Bad Gateway", "upstream redirect refused");
+    assert_metric(
+        &metrics_text(&metrics),
+        r#"pylon_nonretryable_failures_total{inference_server_id="inst-a",reason="upstream_redirect_refused"} 1"#,
+    );
+}
+
+#[tokio::test]
+async fn quic_tunnel_refuses_redirect_with_unparseable_location() {
+    // reqwest cannot resolve this Location, so it returns the 302 unchanged.
+    // A Go client would still follow it.
+    assert_upstream_redirect_refused(
+        chat_redirect_app(StatusCode::FOUND, Some("http://127.0.0.1:9000/a b")),
+        "req-redirect-unparseable",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn quic_tunnel_refuses_redirect_with_invalid_location_url() {
+    // This Location resolves as a URI reference but is not a valid URL, so
+    // reqwest fails the request with a builder error instead of a redirect error.
+    assert_upstream_redirect_refused(
+        chat_redirect_app(StatusCode::FOUND, Some("http://127.0.0.1:99999/a")),
+        "req-redirect-invalid-url",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn quic_tunnel_refuses_redirect_without_location() {
+    assert_upstream_redirect_refused(
+        chat_redirect_app(StatusCode::MOVED_PERMANENTLY, None),
+        "req-redirect-no-location",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn quic_tunnel_refuses_cross_origin_redirect() {
+    let other = crate::test_support::TestHttpServer::spawn(
+        Router::new().route("/v1/chat/completions", post(|| async { "other origin" })),
+    )
+    .await;
+    let target = format!("{}/v1/chat/completions", other.as_str());
+    assert_upstream_redirect_refused(
+        chat_redirect_app(StatusCode::TEMPORARY_REDIRECT, Some(&target)),
+        "req-redirect-cross-origin",
+    )
+    .await;
+    other.shutdown().await;
+}
+
+#[tokio::test]
+async fn quic_tunnel_refuses_redirects_past_the_limit() {
+    let app = Router::new()
+        .route(
+            "/v1/chat/completions",
+            post(|| async { axum::response::Redirect::temporary("/loop/0") }),
+        )
+        .route(
+            "/loop/{hop}",
+            post(
+                |axum::extract::Path(hop): axum::extract::Path<u32>| async move {
+                    axum::response::Redirect::temporary(&format!("/loop/{}", hop + 1))
+                },
+            ),
+        );
+    assert_upstream_redirect_refused(app, "req-redirect-loop").await;
+}
+
+#[tokio::test]
+async fn quic_tunnel_follows_same_origin_redirects_with_the_request_body() {
+    let app = Router::new()
+        .route(
+            "/v1/chat/completions",
+            post(|| async { axum::response::Redirect::temporary("/hop") }),
+        )
+        .route(
+            "/hop",
+            post(|| async { axum::response::Redirect::permanent("/final") }),
+        )
+        .route(
+            "/final",
+            post(|body: Bytes| async move {
+                if !body.windows(7).any(|window| window == b"keep-me") {
+                    return StatusCode::BAD_REQUEST.into_response();
+                }
+                axum::response::Sse::new(futures::stream::iter([
+                    Ok::<_, std::convert::Infallible>(Event::default().data(
+                        r#"{"object":"chat.completion.chunk","choices":[{"delta":{"content":"ok"}}]}"#,
+                    )),
+                    Ok(Event::default().data("[DONE]")),
+                ]))
+                .into_response()
+            }),
+        );
+    let (config, metrics) = metered_test_tunnel_config_for(app).await;
+    let mut tunnel = RawTunnelTest::start(config).await;
+    tunnel
+        .send_json(
+            "/v1/chat/completions",
+            "model-a",
+            "req-redirect-same-origin",
+            br#"{"messages":[],"stream":true,"marker":"keep-me"}"#,
+        )
+        .await;
+    let response = tunnel.response(StatusCode::OK).await;
+    let body = String::from_utf8(response.body).unwrap();
+    assert!(body.contains(r#""content":"ok""#), "body: {body}");
+    assert_no_metric(
+        &metrics_text(&metrics),
+        r#"reason="upstream_redirect_refused""#,
+    );
+}
+
+async fn relayed_location(status: StatusCode, request_id: &str) -> Option<HeaderValue> {
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(move || async move {
+            let mut response = Response::new(Body::from(r#"{"id":"created"}"#));
+            *response.status_mut() = status;
+            response
+                .headers_mut()
+                .insert("location", HeaderValue::from_static("/v1/items/created"));
+            response
+        }),
+    );
+    let mut tunnel = RawTunnelTest::start(test_tunnel_config_for(app).await).await;
+    tunnel
+        .send_json(
+            "/v1/chat/completions",
+            "model-a",
+            request_id,
+            br#"{"messages":[],"stream":true}"#,
+        )
+        .await;
+    let response = tunnel.response(status).await;
+    assert_eq!(response.body, br#"{"id":"created"}"#);
+    response.headers.get("location").cloned()
+}
+
+#[tokio::test]
+async fn quic_tunnel_relays_location_on_non_redirect_responses() {
+    for (status, request_id) in [
+        (StatusCode::CREATED, "req-location-201"),
+        (StatusCode::ACCEPTED, "req-location-202"),
+    ] {
+        assert_eq!(
+            relayed_location(status, request_id).await,
+            Some(HeaderValue::from_static("/v1/items/created")),
+            "{status}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn quic_tunnel_strips_location_from_relayed_3xx_responses() {
+    // 300 is not followed by clients or refused as a redirect, but a 3xx
+    // never carries a Location through the tunnel.
+    assert_eq!(
+        relayed_location(StatusCode::MULTIPLE_CHOICES, "req-location-300").await,
+        None
+    );
 }
 
 #[tokio::test]
@@ -2195,7 +2357,7 @@ async fn quic_tunnel_emits_request_observation_for_streaming_responses() {
     assert_eq!(observation.request_id, "req-responses-observed");
     assert_eq!(observation.model_id, "model-responses");
     assert_eq!(observation.input_tokens, 11);
-    assert_eq!(observation.output_messages, 2);
+    assert_eq!(observation.output_messages, 1);
     assert_eq!(observation.output_tokens, 2);
     assert!(observation.output_tokens_explicit);
     assert!(observation.output_tokens_from_chunk_usage);
@@ -2344,17 +2506,407 @@ async fn quic_tunnel_counts_terminal_only_usage_tokens() {
     tunnel.response_head(StatusCode::OK).await;
     tunnel.drain().await;
 
-    let observation = recv_terminal_observation(&rx).await;
+    let event = recv_terminal_event(&rx).await;
+    let observation = event.observation();
     assert_eq!(observation.request_id, "req-terminal-usage");
     assert_eq!(observation.model_id, "model-terminal-usage");
     assert_eq!(observation.input_tokens, 13);
-    assert_eq!(observation.output_messages, 3);
+    assert_eq!(observation.output_messages, 2);
     assert_eq!(observation.output_tokens, 7);
     assert!(observation.output_tokens_explicit);
     assert!(observation.output_tokens_from_chunk_usage);
     assert_eq!(observation.state, RequestObservationState::Complete);
+    let facts = event.output_calibration();
+    assert!(facts.raw_output_units > 0);
+    assert_eq!(facts.exact_output_tokens_baseline, Some(7));
+    assert!(!facts.calibration_ineligible);
+    assert_eq!(facts.reasoning_tokens, None);
 
     tunnel.shutdown().await;
+}
+
+#[tokio::test]
+async fn quic_tunnel_preserves_cached_prompt_usage_for_fallback_stats() {
+    let app = sse_app(
+        "/v1/chat/completions",
+        &[
+            r#"{"object":"chat.completion.chunk","choices":[{"delta":{"content":"Hello"}}],"usage":null}"#,
+            r#"{"object":"chat.completion.chunk","choices":[],"usage":{"prompt_tokens":13,"completion_tokens":1,"prompt_tokens_details":{"cached_tokens":8}}}"#,
+            "[DONE]",
+        ],
+    );
+    let (mut tunnel, rx) = observed_tunnel_for(app).await;
+    let headers = tunnel_request_headers(
+        "/v1/chat/completions",
+        "model-terminal-usage",
+        "req-cached-usage",
+        "13",
+    );
+    let body = br#"{"messages":[],"stream":true,"stream_options":{"include_usage":true}}"#;
+    tunnel.send(headers, body).await;
+    tunnel.response_head(StatusCode::OK).await;
+    tunnel.drain().await;
+
+    let event = recv_terminal_event(&rx).await;
+    assert_eq!(event.observation().input_tokens, 13);
+    assert_eq!(event.cached_input_tokens(), Some(8));
+    assert!(event.input_usage_expected());
+
+    tunnel.shutdown().await;
+}
+
+#[tokio::test]
+async fn quic_tunnel_retains_split_usage_safety_details_for_calibration() {
+    let app = sse_app(
+        "/v1/chat/completions",
+        &[
+            r#"{"object":"chat.completion.chunk","choices":[{"delta":{"content":"Hello world"}}],"usage":{"prompt_tokens":13,"completion_tokens_details":{"reasoning_tokens":2,"rejected_prediction_tokens":1}}}"#,
+            r#"{"object":"chat.completion.chunk","choices":[],"usage":{"completion_tokens":7}}"#,
+            "[DONE]",
+        ],
+    );
+    let event = observe_calibration_stream(app, "/v1/chat/completions", "req-split-usage").await;
+    let facts = event.output_calibration();
+    assert_eq!(event.observation().output_tokens, 7);
+    assert_eq!(facts.exact_output_tokens_baseline, Some(7));
+    assert_eq!(facts.reasoning_tokens, Some(2));
+    assert!(facts.calibration_ineligible);
+    assert!(facts.raw_output_units > 0);
+}
+
+#[tokio::test]
+async fn quic_tunnel_marks_reasoning_summaries_calibration_ineligible() {
+    let app = sse_app(
+        "/v1/responses",
+        &[
+            r#"{"type":"response.reasoning_summary_text.delta","delta":"Reasoning summary"}"#,
+            r#"{"type":"response.completed","response":{"usage":{"output_tokens":4,"output_tokens_details":{"reasoning_tokens":3}}}}"#,
+        ],
+    );
+    let event = observe_calibration_stream(app, "/v1/responses", "req-reasoning-summary").await;
+    let facts = event.output_calibration();
+    assert_eq!(event.observation().output_tokens, 4);
+    assert_eq!(facts.exact_output_tokens_baseline, Some(4));
+    assert_eq!(facts.reasoning_tokens, Some(3));
+    assert!(!facts.reasoning_text_observed);
+    assert!(facts.calibration_ineligible);
+    assert!(facts.raw_output_units > 0);
+}
+
+#[tokio::test]
+async fn quic_tunnel_accepts_emitted_reasoning_text_for_calibration() {
+    let app = sse_app(
+        "/v1/responses",
+        &[
+            r#"{"type":"response.reasoning_text.delta","delta":"Visible reasoning"}"#,
+            r#"{"type":"response.output_item.done","item":{"type":"reasoning"}}"#,
+            r#"{"type":"response.completed","response":{"output":[{"type":"reasoning"}],"usage":{"output_tokens":5,"output_tokens_details":{"reasoning_tokens":3}}}}"#,
+        ],
+    );
+    let event = observe_calibration_stream(app, "/v1/responses", "req-visible-reasoning").await;
+    let facts = event.output_calibration();
+
+    assert_eq!(event.observation().output_tokens, 5);
+    assert_eq!(facts.exact_output_tokens_baseline, Some(5));
+    assert_eq!(facts.reasoning_tokens, Some(3));
+    assert!(facts.reasoning_output_observed);
+    assert!(facts.reasoning_text_observed);
+    assert!(!facts.calibration_ineligible);
+    assert!(facts.raw_output_units > 0);
+}
+
+#[tokio::test]
+async fn quic_tunnel_marks_mixed_text_and_tool_lifecycle_calibration_ineligible() {
+    let app = sse_app(
+        "/v1/responses",
+        &[
+            r#"{"type":"response.output_text.delta","delta":"Visible answer"}"#,
+            r#"{"type":"response.output_item.added","item":{"type":"function_call","id":"call-1","call_id":"call-1","name":"lookup","arguments":""}}"#,
+            r#"{"type":"response.completed","response":{"usage":{"output_tokens":5}}}"#,
+        ],
+    );
+    let event = observe_calibration_stream(app, "/v1/responses", "req-mixed-tool-output").await;
+    let facts = event.output_calibration();
+    assert_eq!(event.observation().output_tokens, 5);
+    assert_eq!(facts.exact_output_tokens_baseline, Some(5));
+    assert!(facts.calibration_ineligible);
+    assert!(facts.raw_output_units > 0);
+}
+
+#[tokio::test]
+async fn quic_tunnel_retains_hidden_reasoning_evidence_without_usage_details() {
+    let app = sse_app(
+        "/v1/responses",
+        &[
+            r#"{"type":"response.output_item.added","item":{"type":"reasoning","id":"reasoning-1","summary":[]}}"#,
+            r#"{"type":"response.output_text.delta","delta":"Visible answer"}"#,
+            r#"{"type":"response.completed","response":{"output":[{"type":"reasoning"},{"type":"message"}],"usage":{"output_tokens":5}}}"#,
+        ],
+    );
+    let event = observe_calibration_stream(app, "/v1/responses", "req-hidden-reasoning-item").await;
+    let facts = event.output_calibration();
+    assert_eq!(event.observation().output_tokens, 5);
+    assert_eq!(facts.exact_output_tokens_baseline, Some(5));
+    assert_eq!(facts.reasoning_tokens, None);
+    assert!(facts.reasoning_output_observed);
+    assert!(!facts.reasoning_text_observed);
+    assert!(!facts.calibration_ineligible);
+    assert!(facts.raw_output_units > 0);
+}
+
+#[tokio::test]
+async fn quic_tunnel_keeps_terminal_message_output_calibration_eligible() {
+    let app = sse_app(
+        "/v1/responses",
+        &[
+            r#"{"type":"response.created","response":{"output":[]}}"#,
+            r#"{"type":"response.in_progress","response":{"output":[]}}"#,
+            r#"{"type":"response.output_item.added","item":{"type":"message"}}"#,
+            r#"{"type":"response.content_part.added","part":{"type":"output_text","text":"","annotations":[]}}"#,
+            r#"{"type":"response.output_text.delta","delta":"Visible answer"}"#,
+            r#"{"type":"response.output_text.done","text":"Visible answer"}"#,
+            r#"{"type":"response.content_part.done","part":{"type":"output_text","text":"Visible answer","annotations":[]}}"#,
+            r#"{"type":"response.output_item.done","item":{"type":"message"}}"#,
+            r#"{"type":"response.completed","response":{"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Visible answer","annotations":[]}]}],"usage":{"output_tokens":5,"output_tokens_details":{"reasoning_tokens":0}}}}"#,
+        ],
+    );
+    let event =
+        observe_calibration_stream(app, "/v1/responses", "req-terminal-message-output").await;
+    let facts = event.output_calibration();
+    assert_eq!(event.observation().output_tokens, 5);
+    assert_eq!(facts.exact_output_tokens_baseline, Some(5));
+    assert!(!facts.calibration_ineligible);
+    assert!(facts.raw_output_units > 0);
+}
+
+#[tokio::test]
+async fn quic_tunnel_marks_conflicting_event_identifiers_calibration_ineligible() {
+    for (case, body) in [
+        (
+            "json-output",
+            r#"event: response.content_part.done
+data: {"type":"response.output_text.delta","delta":"Visible answer"}
+
+data: {"type":"response.completed","response":{"output":[{"type":"message"}],"usage":{"output_tokens":5}}}
+
+"#,
+        ),
+        (
+            "sse-output",
+            r#"data: {"type":"response.output_text.delta","delta":"Visible answer"}
+
+event: response.output_text.delta
+data: {"type":"response.content_part.done","delta":"ignored"}
+
+data: {"type":"response.completed","response":{"output":[{"type":"message"}],"usage":{"output_tokens":5}}}
+
+"#,
+        ),
+    ] {
+        let app = raw_sse_app("/v1/responses", body);
+        let request_id = format!("req-conflicting-event-identifiers-{case}");
+        let event = observe_calibration_stream(app, "/v1/responses", &request_id).await;
+        let facts = event.output_calibration();
+        assert_eq!(event.observation().output_tokens, 5, "case: {case}");
+        assert_eq!(facts.exact_output_tokens_baseline, Some(5), "case: {case}");
+        assert!(facts.calibration_ineligible, "case: {case}");
+        assert!(facts.raw_output_units > 0, "case: {case}");
+    }
+}
+
+#[tokio::test]
+async fn quic_tunnel_requires_safe_finish_reason_for_every_chat_choice() {
+    for (case, body, expected_ineligible) in [
+        (
+            "safe",
+            r#"data: {"object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"Visible answer"},"finish_reason":null}]}
+
+data: {"object":"chat.completion.chunk","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"completion_tokens":5}}
+
+data: [DONE]
+
+"#,
+            false,
+        ),
+        (
+            "missing",
+            r#"data: {"object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"Visible answer"},"finish_reason":null}]}
+
+data: {"object":"chat.completion.chunk","choices":[],"usage":{"completion_tokens":5}}
+
+data: [DONE]
+
+"#,
+            true,
+        ),
+        (
+            "partial-multi-choice",
+            r#"data: {"object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"Visible"},"finish_reason":null},{"index":1,"delta":{"content":" answer"},"finish_reason":null}]}
+
+data: {"object":"chat.completion.chunk","choices":[{"index":0,"delta":{},"finish_reason":"length"}],"usage":{"completion_tokens":5}}
+
+data: [DONE]
+
+"#,
+            true,
+        ),
+        (
+            "post-finish-output",
+            r#"data: {"object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"Visible"},"finish_reason":null}]}
+
+data: {"object":"chat.completion.chunk","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}
+
+data: {"object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":" answer"},"finish_reason":null}]}
+
+data: {"object":"chat.completion.chunk","choices":[],"usage":{"completion_tokens":5}}
+
+data: [DONE]
+
+"#,
+            true,
+        ),
+        (
+            "duplicate-finish",
+            r#"data: {"object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"Visible answer"},"finish_reason":null}]}
+
+data: {"object":"chat.completion.chunk","choices":[{"index":0,"delta":{},"finish_reason":"length"}]}
+
+data: {"object":"chat.completion.chunk","choices":[{"index":0,"delta":{},"finish_reason":"length"}],"usage":{"completion_tokens":5}}
+
+data: [DONE]
+
+"#,
+            true,
+        ),
+    ] {
+        let app = raw_sse_app("/v1/chat/completions", body);
+        let request_id = format!("req-finish-evidence-{case}");
+        let event = observe_calibration_stream(app, "/v1/chat/completions", &request_id).await;
+        let facts = event.output_calibration();
+        assert_eq!(event.observation().output_tokens, 5, "case: {case}");
+        assert_eq!(facts.exact_output_tokens_baseline, Some(5), "case: {case}");
+        assert_eq!(
+            facts.calibration_ineligible, expected_ineligible,
+            "case: {case}"
+        );
+        assert!(facts.raw_output_units > 0, "case: {case}");
+    }
+}
+
+#[tokio::test]
+async fn quic_tunnel_binds_calibration_evidence_to_stream_protocol() {
+    for (case, path, body) in [
+        (
+            "chat-on-responses",
+            "/v1/responses",
+            r#"data: {"object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"Visible answer"},"finish_reason":"stop"}],"usage":{"completion_tokens":5}}
+
+data: [DONE]
+
+"#,
+        ),
+        (
+            "responses-on-chat",
+            "/v1/chat/completions",
+            r#"data: {"type":"response.output_text.delta","delta":"Visible answer"}
+
+data: {"type":"response.completed","response":{"output":[{"type":"message"}],"usage":{"output_tokens":5,"output_tokens_details":{"reasoning_tokens":0}}}}
+
+"#,
+        ),
+        (
+            "chat-usage-on-response-event",
+            "/v1/responses",
+            r#"data: {"type":"response.output_text.delta","delta":"Visible answer"}
+
+data: {"type":"response.completed","usage":{"completion_tokens":5},"response":{"output":[{"type":"message"}]}}
+
+"#,
+        ),
+        (
+            "chat-done-on-responses",
+            "/v1/responses",
+            r#"data: {"type":"response.output_text.delta","delta":"Visible answer"}
+
+data: {"type":"response.in_progress","response":{"output":[{"type":"message"}],"usage":{"output_tokens":5,"output_tokens_details":{"reasoning_tokens":0}}}}
+
+data: [DONE]
+
+"#,
+        ),
+    ] {
+        let app = raw_sse_app(path, body);
+        let request_id = format!("req-protocol-{case}");
+        let event = observe_calibration_stream(app, path, &request_id).await;
+        let facts = event.output_calibration();
+        assert_eq!(event.observation().output_tokens, 5, "case: {case}");
+        assert_eq!(facts.exact_output_tokens_baseline, Some(5), "case: {case}");
+        assert!(facts.calibration_ineligible, "case: {case}");
+        assert!(facts.raw_output_units > 0, "case: {case}");
+    }
+}
+
+#[tokio::test]
+async fn quic_tunnel_marks_regressing_exact_usage_calibration_ineligible() {
+    let app = raw_sse_app(
+        "/v1/chat/completions",
+        r#"data: {"object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"Visible answer"},"finish_reason":null}],"output_tokens_so_far":10}
+
+data: {"object":"chat.completion.chunk","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"completion_tokens":8}}
+
+data: [DONE]
+
+"#,
+    );
+    let event =
+        observe_calibration_stream(app, "/v1/chat/completions", "req-regressing-exact-usage").await;
+    let facts = event.output_calibration();
+    assert_eq!(event.observation().output_tokens, 10);
+    assert_eq!(facts.exact_output_tokens_baseline, Some(10));
+    assert!(facts.calibration_ineligible);
+    assert!(facts.raw_output_units > 0);
+}
+
+#[tokio::test]
+async fn quic_tunnel_marks_unknown_response_events_calibration_ineligible() {
+    let app = raw_sse_app(
+        "/v1/responses",
+        r#"data: {"type":"response.output_text.delta","delta":"Visible answer"}
+
+data: {"type":"response.future.delta","delta":"unrecognized output"}
+
+data: {"type":"response.completed","response":{"output":[{"type":"message"}],"usage":{"output_tokens":5}}}
+
+"#,
+    );
+    let event =
+        observe_calibration_stream(app, "/v1/responses", "req-unknown-response-event").await;
+    let facts = event.output_calibration();
+    assert_eq!(event.observation().output_tokens, 5);
+    assert_eq!(facts.exact_output_tokens_baseline, Some(5));
+    assert!(facts.calibration_ineligible);
+    assert!(facts.raw_output_units > 0);
+}
+
+#[tokio::test]
+async fn quic_tunnel_marks_responses_named_done_calibration_ineligible() {
+    let app = raw_sse_app(
+        "/v1/responses",
+        r#"data: {"type":"response.output_text.delta","delta":"Visible answer"}
+
+data: {"type":"response.in_progress","response":{"usage":{"output_tokens":5}}}
+
+event: response.completed
+data: [DONE]
+
+"#,
+    );
+    let event = observe_calibration_stream(app, "/v1/responses", "req-responses-named-done").await;
+    let facts = event.output_calibration();
+    assert_eq!(event.observation().output_tokens, 5);
+    assert_eq!(facts.exact_output_tokens_baseline, Some(5));
+    assert!(facts.calibration_ineligible);
+    assert!(facts.raw_output_units > 0);
 }
 
 #[tokio::test]
@@ -3270,7 +3822,7 @@ async fn reverse_quic_endpoint_connect_logs_attempt_resolution_and_connection_me
     );
     config.quic_insecure = true;
     config.tunnel_protocol = TunnelTransportProtocol::Http3;
-    let subscriber = RecordingDebugSubscriber::default();
+    let subscriber = RecordingTracingSubscriber::default();
     let reverse_connection = {
         let dispatch = tracing::Dispatch::new(subscriber.clone());
         let _default_guard = tracing::dispatcher::set_default(&dispatch);
@@ -3281,28 +3833,30 @@ async fn reverse_quic_endpoint_connect_logs_attempt_resolution_and_connection_me
 
     let events = subscriber.take_events();
     let server_addr = server_addr.to_string();
-    let attempt_event = event_by_message(&events, "attempting Stargate reverse QUIC connection");
-    assert_event_field(attempt_event, "target_addr", &server_addr);
-    assert_event_field(attempt_event, "tunnel_protocol", "http3");
-    assert_event_field(attempt_event, "alpn_protocols", "[\"h3\"]");
-    assert_event_field(attempt_event, "quic_insecure", "true");
-    let resolved_event = event_by_message(&events, "resolved Stargate reverse QUIC target");
+    let attempt_event =
+        tracing_event_by_message(&events, "attempting Stargate reverse QUIC connection");
+    assert_tracing_event_field(attempt_event, "target_addr", &server_addr);
+    assert_tracing_event_field(attempt_event, "tunnel_protocol", "http3");
+    assert_tracing_event_field(attempt_event, "alpn_protocols", "[\"h3\"]");
+    assert_tracing_event_field(attempt_event, "quic_insecure", "true");
+    let resolved_event = tracing_event_by_message(&events, "resolved Stargate reverse QUIC target");
     let expected_candidates = format!("[{server_addr}]");
-    assert_event_field(resolved_event, "dial_candidates", &expected_candidates);
-    assert_event_field(resolved_event, "tunnel_protocol", "http3");
-    assert_event_field(resolved_event, "alpn_protocols", "[\"h3\"]");
-    assert_event_field(resolved_event, "quic_insecure", "true");
-    let connected_event = event_by_message(&events, "Stargate reverse QUIC connection established");
-    assert_event_field(connected_event, "transport", "quic");
+    assert_tracing_event_field(resolved_event, "dial_candidates", &expected_candidates);
+    assert_tracing_event_field(resolved_event, "tunnel_protocol", "http3");
+    assert_tracing_event_field(resolved_event, "alpn_protocols", "[\"h3\"]");
+    assert_tracing_event_field(resolved_event, "quic_insecure", "true");
+    let connected_event =
+        tracing_event_by_message(&events, "Stargate reverse QUIC connection established");
+    assert_tracing_event_field(connected_event, "transport", "quic");
     for field in ["target_addr", "dial_target", "remote_addr"] {
-        assert_event_field(connected_event, field, &server_addr);
+        assert_tracing_event_field(connected_event, field, &server_addr);
     }
     assert!(
-        connected_event.contains_key("stable_id"),
+        connected_event.fields.contains_key("stable_id"),
         "connected event should include the Quinn stable connection id"
     );
     assert!(
-        connected_event.contains_key("stats"),
+        connected_event.fields.contains_key("stats"),
         "connected event should include Quinn connection stats"
     );
 
@@ -3411,4 +3965,182 @@ async fn direct_tunnel_reloads_server_identity_for_new_connections() -> Result<(
     tunnel.shutdown().await;
     fs::remove_dir_all(root)?;
     Ok(())
+}
+
+#[derive(Clone, Copy, Debug)]
+enum AbandonedEngineState {
+    // Queued: the engine holds the response headers.
+    QueuedNoHeaders,
+    // Headers and one SSE event, then silence, as during hidden reasoning.
+    SilentSse,
+    // Headers of a plain (non-SSE) response, then silence until the body is ready.
+    SilentBody,
+    // An SSE event every 100 ms: a failed write also cancels.
+    StreamingSse,
+}
+
+struct NotifyOnDrop(Option<tokio::sync::oneshot::Sender<()>>);
+
+impl Drop for NotifyOnDrop {
+    fn drop(&mut self) {
+        if let Some(tx) = self.0.take() {
+            let _ = tx.send(());
+        }
+    }
+}
+
+fn abandoned_engine(
+    state: AbandonedEngineState,
+    engine_dropped_tx: tokio::sync::oneshot::Sender<()>,
+) -> Router {
+    let engine_dropped_tx = Arc::new(std::sync::Mutex::new(Some(engine_dropped_tx)));
+    let handler = post(move || {
+        let guard = NotifyOnDrop(engine_dropped_tx.lock().unwrap().take());
+        async move {
+            match state {
+                    AbandonedEngineState::QueuedNoHeaders => {
+                        let _guard = guard;
+                        future::pending::<Response>().await
+                    }
+                    AbandonedEngineState::SilentBody => {
+                        let body = async_stream::stream! {
+                            let _guard = guard;
+                            future::pending::<()>().await;
+                            yield Ok::<_, std::convert::Infallible>(Bytes::new());
+                        };
+                        Response::builder()
+                            .header(axum::http::header::CONTENT_TYPE, "application/json")
+                            .body(Body::from_stream(body))
+                            .unwrap()
+                    }
+                    AbandonedEngineState::SilentSse | AbandonedEngineState::StreamingSse => {
+                        axum::response::Sse::new(async_stream::stream! {
+                            let _guard = guard;
+                            yield Ok::<_, std::convert::Infallible>(Event::default()
+                                .event("response.created")
+                                .data(r#"{"type":"response.created","sequence_number":0,"response":{"id":"r","status":"in_progress","output":[]}}"#));
+                            if matches!(state, AbandonedEngineState::SilentSse) {
+                                future::pending::<()>().await;
+                            }
+                            for sequence_number in 1u64.. {
+                                tokio::time::sleep(Duration::from_millis(100)).await;
+                                yield Ok(Event::default()
+                                    .event("response.reasoning_text.delta")
+                                    .data(format!(r#"{{"type":"response.reasoning_text.delta","sequence_number":{sequence_number},"item_id":"rs","output_index":0,"content_index":0,"delta":"t"}}"#)));
+                            }
+                        })
+                        .into_response()
+                    }
+                }
+        }
+    });
+    Router::new()
+        .route("/v1/responses", handler.clone())
+        .route("/v1/messages", handler)
+}
+
+// Opens a request on a fresh tunnel, then abandons it the way the router does
+// (client gone, or its header timeout): drop both stream halves, keep the connection.
+// Returns whether the engine request was dropped within 3 s.
+async fn router_abandons_request(
+    protocol: TunnelTransportProtocol,
+    state: AbandonedEngineState,
+) -> bool {
+    let (engine_dropped_tx, engine_dropped_rx) = tokio::sync::oneshot::channel();
+    let mut config = test_tunnel_config_for(abandoned_engine(state, engine_dropped_tx)).await;
+    config.tunnel_protocol = protocol;
+    // Pylon relays Responses as SSE; /v1/messages is relayed as a plain body.
+    let (path, body): (&str, &'static [u8]) = match state {
+        AbandonedEngineState::SilentBody => ("/v1/messages", br#"{"stream":false}"#),
+        _ => ("/v1/responses", br#"{"input":"hi","stream":true}"#),
+    };
+    let headers = tunnel_request_headers(path, "model-responses", "req-abandoned", "11");
+    let wait_for_head = !matches!(state, AbandonedEngineState::QueuedNoHeaders);
+    let engine_dropped = match protocol {
+        TunnelTransportProtocol::RawQuic => {
+            let mut tunnel = RawTunnelTest::start(config).await;
+            tunnel.send(headers, body).await;
+            if wait_for_head {
+                tunnel.response_head(StatusCode::OK).await;
+            } else {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            let RawTunnelTest {
+                tunnel: handle,
+                _endpoint: endpoint,
+                send,
+                recv,
+            } = tunnel;
+            drop(recv);
+            drop(send);
+            let engine_dropped =
+                tokio::time::timeout(Duration::from_secs(3), engine_dropped_rx).await;
+            drop(endpoint);
+            let _ = tokio::time::timeout(Duration::from_secs(1), handle.shutdown()).await;
+            engine_dropped
+        }
+        TunnelTransportProtocol::WebTransport => {
+            let tunnel = start_quic_http_tunnel(config).await.unwrap();
+            let session = open_direct_webtransport_session(tunnel.listen_addr()).await;
+            let (mut send, mut recv) = session.connection.open_bi().await.unwrap();
+            let request_head = stargate_protocol::WebTransportHttpRequestHead {
+                method: reqwest::Method::POST,
+                path_and_query: path.to_string(),
+                headers,
+            };
+            let bidi_header = stargate_protocol::WebTransportBidiHeader::new(session.session_id)
+                .unwrap()
+                .to_bytes();
+            stargate_protocol::write_webtransport_http_request_head_after_prefix(
+                &mut send,
+                bidi_header,
+                &request_head,
+            )
+            .await
+            .unwrap();
+            write_direct_webtransport_request_body(&mut send, Bytes::from_static(body)).await;
+            if wait_for_head {
+                let head = stargate_protocol::read_webtransport_http_response_head(&mut recv)
+                    .await
+                    .unwrap();
+                assert_eq!(head.status, StatusCode::OK);
+            } else {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            drop(recv);
+            drop(send);
+            let engine_dropped =
+                tokio::time::timeout(Duration::from_secs(3), engine_dropped_rx).await;
+            session.connection.close(0u32.into(), b"test complete");
+            drop(session);
+            let _ = tokio::time::timeout(Duration::from_secs(1), tunnel.shutdown()).await;
+            engine_dropped
+        }
+        TunnelTransportProtocol::Http3 => panic!("HTTP/3 tunnels cancel only on a failed write"),
+    };
+    engine_dropped.is_ok()
+}
+
+#[tokio::test]
+async fn tunnel_drops_engine_request_when_router_abandons_stream() {
+    let mut still_running = Vec::new();
+    for protocol in [
+        TunnelTransportProtocol::RawQuic,
+        TunnelTransportProtocol::WebTransport,
+    ] {
+        for state in [
+            AbandonedEngineState::QueuedNoHeaders,
+            AbandonedEngineState::SilentSse,
+            AbandonedEngineState::SilentBody,
+            AbandonedEngineState::StreamingSse,
+        ] {
+            if !router_abandons_request(protocol, state).await {
+                still_running.push((protocol, state));
+            }
+        }
+    }
+    assert!(
+        still_running.is_empty(),
+        "engine requests still running 3 s after the router abandoned the stream: {still_running:?}"
+    );
 }

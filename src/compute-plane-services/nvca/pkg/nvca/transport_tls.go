@@ -20,13 +20,13 @@ package nvca
 import (
 	"context"
 
-	nvcaconfig "github.com/NVIDIA/nvcf/src/libraries/go/lib/pkg/types/nvca/config"
+	nvcaconfig "github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/types/nvca/config"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/internal/transporttls"
-	nvcaerrors "github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/nvca/errors"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/transporttls"
+	nvcaerrors "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/nvca/errors"
 )
 
 func (c K8sComputeBackend) prepareTransportTLSForPod(ctx context.Context, pod *corev1.Pod) error {
@@ -37,11 +37,11 @@ func (c K8sComputeBackend) prepareTransportTLSForPod(ctx context.Context, pod *c
 		return nil
 	}
 	cfg := transporttls.NormalizeConfig(*c.bk8s.cfg.Workload.TransportTLS)
-	if cfg.TrustMode != transporttls.TrustModeBundle || !transporttls.PodSpecHasLLMWorker(&pod.Spec) {
-		return nil
-	}
 	if err := transporttls.ValidateConfig(cfg); err != nil {
 		return nvcaerrors.TerminalError(err)
+	}
+	if cfg.TrustMode != transporttls.TrustModeBundle || !transporttls.PodSpecHasLLMWorker(&pod.Spec) {
+		return nil
 	}
 	if err := c.ensureTransportTLSConfigMap(ctx, pod.Namespace, cfg); err != nil {
 		return err

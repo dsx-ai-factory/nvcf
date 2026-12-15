@@ -17,8 +17,6 @@
 package com.nvidia.icms.service.byoc.nvca;
 
 import static com.nvidia.icms.inbound.rest.model.byoc.ClusterCapabilitiesEnum.DYNAMIC_GPU_DISCOVERY;
-import static com.nvidia.icms.outbound.cassandra.byoc.NvcaConverter.getGpusV5;
-import static com.nvidia.icms.outbound.cassandra.byoc.NvcaConverter.toGpusV4;
 import static com.nvidia.icms.service.byoc.nvca.clustermanagement.ClusterCreationService.defaultGpuValidation;
 import static com.nvidia.icms.service.byoc.nvca.clustermanagement.ClusterCreationService.getMetadataForCluster;
 import static com.nvidia.icms.service.telemetry.TelemetryEventClient.EventMetaData.TERMINATION_QUEUE;
@@ -31,6 +29,7 @@ import com.amazonaws.services.sqs.model.QueueAttributeName;
 import com.nvidia.icms.configuration.byoc.ByocConfigurationProperties;
 import com.nvidia.icms.configuration.nvca.NvcaConfigurationProperties;
 import com.nvidia.icms.errors.PreConditionFailedException;
+import com.nvidia.icms.errors.IcmsActiveInstancesConflictException;
 import com.nvidia.icms.errors.IcmsBadRequestException;
 import com.nvidia.icms.errors.IcmsConflictException;
 import com.nvidia.icms.errors.IcmsNotFoundException;
@@ -42,7 +41,6 @@ import com.nvidia.icms.inbound.rest.model.nvca.NvcaRegistrationRequest;
 import com.nvidia.icms.inbound.rest.model.nvca.NvcaRegistrationResponse;
 import com.nvidia.icms.outbound.cassandra.byoc.ClusterRepository;
 import com.nvidia.icms.outbound.cassandra.byoc.NvcaClusterRepository;
-import com.nvidia.icms.outbound.cassandra.byoc.entity.ClusterByGroupIdAndIdEntity;
 import com.nvidia.icms.outbound.cassandra.byoc.entity.ClusterEntity;
 import com.nvidia.icms.outbound.cassandra.byoc.entity.CreationQueueUdt;
 import com.nvidia.icms.outbound.cassandra.byoc.entity.GpuV5Udt;
@@ -51,7 +49,7 @@ import com.nvidia.icms.service.AppAuditService;
 import com.nvidia.icms.service.InstanceServiceHelper;
 import com.nvidia.icms.service.byoc.ByocServiceHelper;
 import com.nvidia.icms.service.byoc.ClusterQueueAccessCredsService;
-import com.nvidia.icms.service.byoc.ClusterRegistrationService;
+import com.nvidia.icms.service.byoc.ClusterValidation;
 import com.nvidia.icms.service.telemetry.TelemetryEventClient;
 import com.nvidia.icms.service.telemetry.model.GenericMetric;
 import com.nimbusds.jose.jwk.JWKSet;
@@ -112,7 +110,7 @@ public class NvcaClusterRegistrationService {
 
     private final ByocServiceHelper byocServiceHelper;
 
-    public static final String SSA_CLUSTER_ID_PREFIX = "nvssa";
+    public static final String OAUTH_CLIENT_ID_PREFIX = "nvssa";
 
     /**
      * Enum representing the different types of creation queues that can be created/deleted.
@@ -237,16 +235,138 @@ public class NvcaClusterRegistrationService {
                 StringUtils.isNotBlank(nvcaRegistrationRequest.getOidcIssuer()),
                 StringUtils.isNotBlank(nvcaRegistrationRequest.getJwks()));
 
+        ValidatedRegistration validated = validateRegistration(nvcaRegistrationRequest, clusterId);
+        ClusterEntity clusterInfo = validated.clusterInfo();
+        // Validation only reads clusterInfo, so this copy is still the stored state.
+        ClusterEntity entityBefore = CopyUtil.deepCopy(clusterInfo);
+        Set<GpuV5Udt> existingGpus = validated.existingGpus();
+        Set<GpuV5Udt> providedGpus = validated.providedGpus();
+        Set<String> removedGpuNames = validated.removedGpuNames();
+
+        // Setting up clusterTargeting in clusterInfo
+        setAllowTargetingField(clusterInfo, nvcaRegistrationRequest);
+
+        // Setting up task creation queue flag in clusterInfo
+        setAllowTaskClusterCreationQueues(clusterInfo, nvcaRegistrationRequest);
+
+        // Generating creation queue for missing GPUs
+        // Currently Air gapped == nats enabled
+        // If nats is enabled then don't create creation queues
+        // TODO: When we want to add NATS in AWS SIS at that time we need one more property from NVCA to know what NVCA is using
+        if (!instanceServiceHelper.isNatsEnabled()) {
+
+            // Generating creation queue for newly added GPUs
+            createCreationQueues(clusterInfo, existingGpus, providedGpus);
+
+            // Generating termination queue if not already generated
+            createTerminationQueue(clusterInfo);
+
+        }
+
+        // Delete queues for removed GPUs
+        // We should delete queue for removed GPUs after queue creation of newly added GPUs
+        // this will make sure if there is any error in queue creation then we don't delete queue before returning the error
+        if (!isSetEmptyOrNull(removedGpuNames)) {
+            deleteQueueForRemovedGpus(removedGpuNames, validated.clusterByGroupIdList(),
+                                      clusterInfo);
+        }
+
+        // Updating GPUs from NVCA
+        if (!isSetEmptyOrNull(providedGpus)) {
+            clusterInfo.setGpusV5(providedGpus);
+        }
+
+        clusterInfo.setClusterStatus(nvcaRegistrationRequest.getStatus());
+        clusterInfo.setK8sVersion(nvcaRegistrationRequest.getK8sVersion());
+        clusterInfo.setNvcaLastConnected(instanceServiceHelper.getCurrentTimestamp());
+        // If NVCA version is provided then update it in clusterInfo
+        if (StringUtils.isNotBlank(nvcaRegistrationRequest.getNvcaVersion())) {
+            clusterInfo.setNvcaVersion(nvcaRegistrationRequest.getNvcaVersion());
+        }
+        // If clusterSource is not set then set it to ngc-managed in registration
+        if (StringUtils.isBlank(clusterInfo.getClusterSource())) {
+            clusterInfo.setClusterSource(ClusterSource.NGC_MANAGED.toString());
+        }
+
+        applyOidcIdentityIfPresent(nvcaRegistrationRequest, clusterInfo,
+                                   validated.jwksFingerprint());
+
+        // Generating response
+        NvcaAccessCreds nvcaQueueAccessCreds =
+                clusterQueueAccessCredsService.generateCredsForNvcaQueues(clusterInfo);
+
+        updateEntityInDb(clusterInfo, entityBefore, auditProps);
+
+        return NvcaRegistrationResponse.builder()
+                .credentials(nvcaQueueAccessCreds)
+                .clusterId(clusterId)
+                .clusterGroupId(clusterInfo.getClusterGroupId())
+                .build();
+    }
+
+    /**
+     * Runs the checks of {@link #nvcaClusterRegistration} without applying the
+     * registration: no queues are created or deleted, no credentials are issued, and the
+     * cluster is not updated. It throws what those checks would throw for the same request,
+     * so NVCA can find out whether ICMS accepts a configuration before applying it. A
+     * registration that passes validation can still fail: its checks run again against
+     * state that may have changed, for example when an instance lands in between, and its
+     * queue management, credentials, and cluster update can fail on their own.
+     *
+     * @param nvcaRegistrationRequest NVCA registration request
+     * @param clusterId               clusterId from authentication token
+     */
+    @Observed
+    public void validateNvcaClusterRegistration(
+            NvcaRegistrationRequest nvcaRegistrationRequest,
+            String clusterId) {
+
+        log.info(
+                "Received cluster registration validation request from {} cluster: status {}, "
+                        + "gpuCount {}",
+                clusterId,
+                nvcaRegistrationRequest.getStatus(),
+                nvcaRegistrationRequest.getGpus() == null
+                        ? 0
+                        : nvcaRegistrationRequest.getGpus().size());
+
+        validateRegistration(nvcaRegistrationRequest, clusterId);
+    }
+
+    /**
+     * Result of {@link #validateRegistration}: the cluster as read, and what the
+     * registration needs to apply the request.
+     *
+     * @param jwksFingerprint fingerprint of the validated JWKS, or null when the request
+     *                        carries no cluster OIDC identity to apply
+     */
+    private record ValidatedRegistration(
+            ClusterEntity clusterInfo,
+            Set<GpuV5Udt> existingGpus,
+            Set<GpuV5Udt> providedGpus,
+            Set<String> removedGpuNames,
+            List<ClusterEntity> clusterByGroupIdList,
+            @Nullable String jwksFingerprint) {
+    }
+
+    /**
+     * Runs every registration check: cluster, status, GPUs, instance types with active
+     * instances, and JWKS. It only reads, so validation stops here, and registration
+     * applies the returned result.
+     */
+    private ValidatedRegistration validateRegistration(
+            NvcaRegistrationRequest nvcaRegistrationRequest,
+            String clusterId) {
+
         // 1. Check if valid cluster-id provided
         ClusterEntity clusterInfo = validateClusterId(clusterId);
-        ClusterEntity entityBefore = CopyUtil.deepCopy(clusterInfo);
 
         validateStatus(nvcaRegistrationRequest.getStatus());
 
         // If DynamicGpuDiscovery is disabled then providedGpus = existing GPUs
         Set<GpuV5Udt> providedGpus = getGpusFromRequest(nvcaRegistrationRequest, clusterInfo);
         Set<GpuV5Udt> existingGpus = getGpuFromEntity(clusterInfo);
-        List<ClusterByGroupIdAndIdEntity> clusterByGroupIdList = new ArrayList<>();
+        List<ClusterEntity> clusterByGroupIdList = new ArrayList<>();
 
         Set<GpuV5Udt> newlyAddedGpus = getNewlyAddedGpus(existingGpus, providedGpus);
         Set<String> removedGpuNames = getRemovedGpuNames(existingGpus, providedGpus);
@@ -277,64 +397,10 @@ public class NvcaClusterRegistrationService {
             validateRemovedInstanceTypes(removedInstanceTypes, clusterId);
         }
 
-        // Setting up clusterTargeting in clusterInfo
-        setAllowTargetingField(clusterInfo, nvcaRegistrationRequest);
+        String jwksFingerprint = validateOidcIdentityIfPresent(nvcaRegistrationRequest, clusterId);
 
-        // Setting up task creation queue flag in clusterInfo
-        setAllowTaskClusterCreationQueues(clusterInfo, nvcaRegistrationRequest);
-
-        // Generating creation queue for missing GPUs
-        // Currently Air gapped == nats enabled
-        // If nats is enabled then don't create creation queues
-        // TODO: When we want to add NATS in AWS SIS at that time we need one more property from NVCA to know what NVCA is using
-        if (!instanceServiceHelper.isNatsEnabled()) {
-
-            // Generating creation queue for newly added GPUs
-            createCreationQueues(clusterInfo, existingGpus, providedGpus);
-
-            // Generating termination queue if not already generated
-            createTerminationQueue(clusterInfo);
-
-        }
-
-        // Delete queues for removed GPUs
-        // We should delete queue for removed GPUs after queue creation of newly added GPUs
-        // this will make sure if there is any error in queue creation then we don't delete queue before returning the error
-        if (!isSetEmptyOrNull(removedGpuNames)) {
-            deleteQueueForRemovedGpus(removedGpuNames, clusterByGroupIdList, clusterInfo);
-        }
-
-        // Updating GPUs from NVCA
-        if (!isSetEmptyOrNull(providedGpus)) {
-            clusterInfo.setGpusV4(toGpusV4(providedGpus));
-            clusterInfo.setGpusV5(providedGpus);
-        }
-
-        clusterInfo.setClusterStatus(nvcaRegistrationRequest.getStatus());
-        clusterInfo.setK8sVersion(nvcaRegistrationRequest.getK8sVersion());
-        clusterInfo.setNvcaLastConnected(instanceServiceHelper.getCurrentTimestamp());
-        // If NVCA version is provided then update it in clusterInfo
-        if (StringUtils.isNotBlank(nvcaRegistrationRequest.getNvcaVersion())) {
-            clusterInfo.setNvcaVersion(nvcaRegistrationRequest.getNvcaVersion());
-        }
-        // If clusterSource is not set then set it to ngc-managed in registration
-        if (StringUtils.isBlank(clusterInfo.getClusterSource())) {
-            clusterInfo.setClusterSource(ClusterSource.NGC_MANAGED.toString());
-        }
-
-        applyOidcIdentityIfPresent(nvcaRegistrationRequest, clusterInfo, clusterId);
-
-        // Generating response
-        NvcaAccessCreds nvcaQueueAccessCreds =
-                clusterQueueAccessCredsService.generateCredsForNvcaQueues(clusterInfo);
-
-        updateEntityInDb(clusterInfo, entityBefore, auditProps);
-
-        return NvcaRegistrationResponse.builder()
-                .credentials(nvcaQueueAccessCreds)
-                .clusterId(clusterId)
-                .clusterGroupId(clusterInfo.getClusterGroupId())
-                .build();
+        return new ValidatedRegistration(clusterInfo, existingGpus, providedGpus,
+                                         removedGpuNames, clusterByGroupIdList, jwksFingerprint);
     }
 
     /**
@@ -346,13 +412,17 @@ public class NvcaClusterRegistrationService {
         return nvcaConfigurationProperties.isOidcClusterIdentityEnabled();
     }
 
-    private void applyOidcIdentityIfPresent(
+    /**
+     * Validates the JWKS in the request and returns its fingerprint, or null when the
+     * request carries no cluster OIDC identity to apply.
+     */
+    @Nullable
+    private String validateOidcIdentityIfPresent(
             NvcaRegistrationRequest nvcaRegistrationRequest,
-            ClusterEntity clusterInfo,
             String clusterId) {
         if (!isOidcClusterIdentityEnabled()
                 || StringUtils.isBlank(nvcaRegistrationRequest.getJwks())) {
-            return;
+            return null;
         }
 
         String jwks = nvcaRegistrationRequest.getJwks();
@@ -378,9 +448,19 @@ public class NvcaClusterRegistrationService {
         }
 
         clusterOidcIdentityService.validateFingerprintAvailable(jwksFingerprint, clusterId);
+        return jwksFingerprint;
+    }
+
+    private void applyOidcIdentityIfPresent(
+            NvcaRegistrationRequest nvcaRegistrationRequest,
+            ClusterEntity clusterInfo,
+            @Nullable String jwksFingerprint) {
+        if (jwksFingerprint == null) {
+            return;
+        }
         clusterOidcIdentityService.applyOidcIdentity(
                 clusterInfo,
-                jwks,
+                nvcaRegistrationRequest.getJwks(),
                 StringUtils.isNotBlank(nvcaRegistrationRequest.getOidcIssuer())
                         ? nvcaRegistrationRequest.getOidcIssuer()
                         : null,
@@ -647,20 +727,20 @@ public class NvcaClusterRegistrationService {
     public void validateNewlyAddedGpusWithClusterGroup(
             ClusterEntity clusterInfo,
             Set<GpuV5Udt> newlyAddedGpus,
-            List<ClusterByGroupIdAndIdEntity> clusterByGroupIdList) {
+            List<ClusterEntity> clusterByGroupIdList) {
         /*
          1. Find all cluster from clusterGroup
          2. Check if any cluster has same GPUs as that of new registred cluster
          3. Validate if authorizedNcaId are same
          */
-        for (ClusterByGroupIdAndIdEntity existingClusterInfo : clusterByGroupIdList) {
+        for (ClusterEntity existingClusterInfo : clusterByGroupIdList) {
 
             // Same cluster will be ignored to compare authorized nca-id as it is being updated by NVCA
-            if (!existingClusterInfo.getKey().getClusterId().equals(clusterInfo.getClusterId())) {
+            if (!existingClusterInfo.getClusterId().equals(clusterInfo.getClusterId())) {
 
                 Set<String> existingAuthorizedNcaId = existingClusterInfo.getAuthorizedNcaIds();
                 String existingClusterName = existingClusterInfo.getClusterName();
-                Set<GpuV5Udt> existingGpuV5 = getGpusV5(existingClusterInfo);
+                Set<GpuV5Udt> existingGpuV5 = existingClusterInfo.getGpusV5();
                 String clusterGroupName = existingClusterInfo.getClusterGroupName();
                 Set<String> registeredClusterAuthorizedNcaId = clusterInfo.getAuthorizedNcaIds();
 
@@ -697,7 +777,7 @@ public class NvcaClusterRegistrationService {
     // TODO: Discuss with team about creating a separate class for queue management needed in NVCA cluster registration
     public void deleteQueueForRemovedGpus(
             @Nullable Set<String> removedGpuNames,
-            @NotNull List<ClusterByGroupIdAndIdEntity> clusterByGroupIdList,
+            @NotNull List<ClusterEntity> clusterByGroupIdList,
             @NotNull ClusterEntity clusterInfo) {
 
         /*
@@ -716,12 +796,12 @@ public class NvcaClusterRegistrationService {
 
         // 1. Find active GPUs from all clusters in the same cluster group (excluding current cluster)
         Set<String> activeGpuName = new HashSet<>();
-        for (ClusterByGroupIdAndIdEntity existingClusterInfo : clusterByGroupIdList) {
+        for (ClusterEntity existingClusterInfo : clusterByGroupIdList) {
 
             // Same cluster will be ignored to find active GPUs as it is being updated by NVCA
-            if (!existingClusterInfo.getKey().getClusterId().equals(clusterInfo.getClusterId())) {
+            if (!existingClusterInfo.getClusterId().equals(clusterInfo.getClusterId())) {
 
-                for (GpuV5Udt gpu : getGpusV5(existingClusterInfo)) {
+                for (GpuV5Udt gpu : existingClusterInfo.getGpusV5()) {
                     activeGpuName.add(gpu.getName());
                 }
             }
@@ -757,9 +837,11 @@ public class NvcaClusterRegistrationService {
         if (removedInstanceTypeNames.isEmpty()) {
             return;
         }
-        Set<String> activeInstanceIds = instanceServiceHelper.getActiveInstancesFromZoneForInstanceType(
-                clusterId, removedInstanceTypeNames);
-        if (!activeInstanceIds.isEmpty()) {
+        Map<String, Set<String>> activeInstancesByInstanceType = instanceServiceHelper
+                .getActiveInstancesFromZoneByInstanceType(clusterId, removedInstanceTypeNames);
+        if (!activeInstancesByInstanceType.isEmpty()) {
+            Set<String> activeInstanceIds = new HashSet<>();
+            activeInstancesByInstanceType.values().forEach(activeInstanceIds::addAll);
             String errMsg =
                     String.format(
                             "cluster registration failed, active instances exists for removed %s instanceTypes, active instances %s",
@@ -767,7 +849,10 @@ public class NvcaClusterRegistrationService {
             log.error(
                     "Active instances exists for cluster-id {} with {} instanceTypes hence avoiding GPUs reconfiguration, active instances - {}",
                     clusterId, removedInstanceTypeNames, activeInstanceIds);
-            throw new IcmsConflictException(errMsg);
+            // Only the removed instance types that still have active instances block the
+            // registration, so only those are named.
+            throw new IcmsActiveInstancesConflictException(
+                    errMsg, activeInstancesByInstanceType.keySet(), activeInstanceIds);
         }
     }
 
@@ -796,7 +881,7 @@ public class NvcaClusterRegistrationService {
                     }
 
                     // Validate instance types present inside the GPUs
-                    ClusterRegistrationService.validateInstanceTypesV5(existingGpu.getInstanceTypes(),
+                    ClusterValidation.validateInstanceTypesV5(existingGpu.getInstanceTypes(),
                                                                        newlyAddedGpu.getInstanceTypes(),
                                                                        true, existingGpu.getName());
 
@@ -806,10 +891,10 @@ public class NvcaClusterRegistrationService {
     }
 
     private Set<GpuV5Udt> getGpuFromEntity(ClusterEntity clusterEntity) {
-        if (isSetEmptyOrNull(getGpusV5(clusterEntity))) {
+        if (isSetEmptyOrNull(clusterEntity.getGpusV5())) {
             return new HashSet<>();
         }
-        return getGpusV5(clusterEntity);
+        return clusterEntity.getGpusV5();
     }
 
     /*
@@ -829,7 +914,7 @@ public class NvcaClusterRegistrationService {
         }
 
         // If DynamicGpuDiscovery is disabled then providedGpus = existing GPUs
-        return getGpusV5(clusterEntity);
+        return clusterEntity.getGpusV5();
     }
 
     private ClusterEntity validateClusterId(@NotNull String clusterId) {
@@ -849,7 +934,7 @@ public class NvcaClusterRegistrationService {
 
     private String getTerminationQueueUrl(String clusterId) {
         String trimmedClusterId = clusterId;
-        if (clusterId.startsWith(SSA_CLUSTER_ID_PREFIX)) {
+        if (clusterId.startsWith(OAUTH_CLIENT_ID_PREFIX)) {
             trimmedClusterId = clusterId.substring(10);
         }
 
@@ -867,7 +952,7 @@ public class NvcaClusterRegistrationService {
     private String getNvcaTasksCreationQueueUrl(String clusterId, String gpuName) {
         String truncatedClusterId = clusterId;
         // If clusterId is OAuth clientId then truncate it to match UUID length
-        if (truncatedClusterId.startsWith(SSA_CLUSTER_ID_PREFIX)) {
+        if (truncatedClusterId.startsWith(OAUTH_CLIENT_ID_PREFIX)) {
             // Begin from where we will get 36 chars which is the UUID length
             truncatedClusterId = clusterId.substring(clusterId.length() - 36);
         }

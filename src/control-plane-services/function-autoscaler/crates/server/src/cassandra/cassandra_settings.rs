@@ -29,6 +29,7 @@ const DEFAULT_SERIAL_CONSISTENCY: &str = "LOCAL_SERIAL";
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_millis(10000); // 10 seconds
 const DEFAULT_MAX_RETRY_COUNT: u32 = 3;
 const DEFAULT_RETRY_INTERVAL: Duration = Duration::from_millis(1000); // 1 second
+
 #[serde_as]
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
@@ -82,9 +83,24 @@ impl Default for CassandraSettings {
     }
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
 pub struct SslSettings {
     pub enabled: bool,
+    /// Verify the Cassandra server certificate chain against the configured CA.
+    /// The server's host name and IP address are not checked, so the CA must
+    /// issue certificates only to the Cassandra cluster. Disable only for test
+    /// clusters whose server certificates are not issued by that CA.
+    pub verify_peer: bool,
+}
+
+impl Default for SslSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            verify_peer: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]

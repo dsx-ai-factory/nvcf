@@ -23,11 +23,11 @@ import (
 	"os"
 	"strings"
 
-	"github.com/NVIDIA/nvcf/src/libraries/go/lib/pkg/auth"
-	"github.com/NVIDIA/nvcf/src/libraries/go/lib/pkg/core"
-	nvcaconfig "github.com/NVIDIA/nvcf/src/libraries/go/lib/pkg/types/nvca/config"
-	"github.com/NVIDIA/nvcf/src/libraries/go/lib/pkg/version"
 	"github.com/bombsimon/logrusr/v4"
+	"github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/auth"
+	"github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/core"
+	nvcaconfig "github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/types/nvca/config"
+	"github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/version"
 	"github.com/go-logr/logr"
 	"github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
@@ -36,12 +36,12 @@ import (
 	"k8s.io/klog/v2"
 	ctrllog "sigs.k8s.io/controller-runtime/pkg/log"
 
-	nvcaauth "github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/internal/auth"
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/internal/util/cmdutil"
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/internal/util/k8sutil"
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/featureflag"
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/storage"
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/types"
+	nvcaauth "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/auth"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/util/cmdutil"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/util/k8sutil"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/featureflag"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/storage"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/types"
 )
 
 func NewCommand() *cobra.Command {
@@ -139,6 +139,9 @@ func newCobraCommand(
 			if err := setFlag(&featureflag.CLIFlag{}, strings.Join(cfg.Agent.FeatureFlags, ",")); err != nil {
 				return fmt.Errorf("set featureflag CLI flag for config: %v", err)
 			}
+			if err := featureflag.ConfigureHelmInternalPersistentStorage(ctx, cfg.Agent.InternalPersistentStorage); err != nil {
+				return fmt.Errorf("configure internal persistent storage: %w", err)
+			}
 			// Cluster attributes shim
 			if err := setFlag(&featureflag.AttrCLIFlag{}, strings.Join(cfg.Cluster.Attributes, ",")); err != nil {
 				return fmt.Errorf("set attribute CLI flag for config: %v", err)
@@ -181,6 +184,7 @@ func newCobraCommand(
 				NVCAAdminAddr:                           cfg.Agent.AdminAddr,
 				NVCADebugAddr:                           cfg.Agent.DebugAddr,
 				HeartbeatInterval:                       cfg.Agent.HeartbeatInterval,
+				MinHealthcheckRefreshWait:               cfg.Agent.MinHealthcheckRefreshWait,
 				CredRenewInterval:                       cfg.Agent.CredRenewInterval,
 				SyncQueueInterval:                       cfg.Agent.SyncQueueInterval,
 				SyncRequestStatusInterval:               cfg.Agent.SyncRequestStatusInterval,
@@ -246,9 +250,12 @@ func newCobraCommand(
 					NamespaceStuckTimeout:                     cfg.Workload.NamespaceStuckTimeout,
 					FailingObjectsBackoffTimeout:              cfg.Workload.FailingObjectsBackoffTimeout,
 					FailingObjectsBackoffRequeueInterval:      cfg.Workload.FailingObjectsBackoffRequeueInterval,
+					WorkerContainerRestartCountToFailInstance: cfg.Workload.WorkerContainerRestartCountToFailInstance,
+					WorkerContainerRestartScoreDecayPeriod:    cfg.Workload.WorkerContainerRestartScoreDecayPeriod,
+					CountAllWorkerRestarts:                    featureflag.CountAllWorkerRestarts.Enabled(),
 				},
-				FunctionEnvOverrides: cfg.Workload.FunctionEnvOverrides,
-				TaskEnvOverrides:     cfg.Workload.TaskEnvOverrides,
+				FunctionEnvOverrides: cfg.Workload.EffectiveFunctionEnvOverrides(),
+				TaskEnvOverrides:     cfg.Workload.EffectiveTaskEnvOverrides(),
 			}
 
 			// The operator injects OTEL_EXPORTER via the otel-nvca-config secret, but Viper

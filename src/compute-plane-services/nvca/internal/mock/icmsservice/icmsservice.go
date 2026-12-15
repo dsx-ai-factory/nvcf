@@ -29,7 +29,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/NVIDIA/nvcf/src/libraries/go/lib/pkg/core"
+	"github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/core"
 	"github.com/go-jose/go-jose/v4"
 	"github.com/go-jose/go-jose/v4/jwt"
 	"github.com/google/uuid"
@@ -37,15 +37,14 @@ import (
 	"github.com/gorilla/mux"
 	"github.com/sirupsen/logrus"
 
-	mocktokencache "github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/internal/mock/tokencache"
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/internal/mock/utils"
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/queue"
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/types"
+	mocktokencache "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/mock/tokencache"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/mock/utils"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/queue"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/types"
 )
 
 const (
 	clusterIsNotRegisteredMsg = "cluster is not registered: "
-	verPrefixV1Bart           = "/v1/bart"
 	verPrefixV1NVCA           = "/v1/nvca"
 )
 
@@ -80,7 +79,6 @@ func newService(ctx context.Context, addr, queueEndpoint string, priv *rsa.Priva
 		ServiceState: ServiceState{
 			BartClusters:        map[string]ClusterInfo{},
 			QueueMetadata:       map[string]ICMSCredentialResponse{},
-			QueueMetadataV1Bart: map[string]ICMSCredentialResponseV1Bart{},
 			ICMSRequestStatuses: map[string]types.ICMSAcknowledgeRequest{},
 			InstanceStatuses:    map[string]map[string]types.ICMSInstanceStatusUpdateRequest{},
 		},
@@ -171,24 +169,8 @@ type ServiceState struct {
 	BartClusters map[string]ClusterInfo `json:"bart_clusters"`
 	// Map of OAuth client ID to a registered cluster's queues.
 	QueueMetadata       map[string]ICMSCredentialResponse                           `json:"queue_metadata"`
-	QueueMetadataV1Bart map[string]ICMSCredentialResponseV1Bart                     `json:"queue_metadata_v1_bart"`
 	ICMSRequestStatuses map[string]types.ICMSAcknowledgeRequest                     `json:"icms_request_status"`
 	InstanceStatuses    map[string]map[string]types.ICMSInstanceStatusUpdateRequest `json:"instance_status"`
-}
-
-type ICMSRegistrationResponseV1 struct {
-	ClusterID      string                 `json:"clusterId,omitempty"`
-	ClusterGroupID string                 `json:"clusterGroupId,omitempty"`
-	Credentials    QueueCredentialsV1Bart `json:"credentials,omitempty"`
-}
-
-type ICMSCredentialResponseV1Bart struct {
-	Credentials QueueCredentialsV1Bart `json:"credentials,omitempty"`
-}
-
-type QueueCredentialsV1Bart struct {
-	CreationQueue    queue.MessageQueueInfo `json:"creationQueue,omitempty"`
-	TerminationQueue queue.MessageQueueInfo `json:"terminationQueue,omitempty"`
 }
 
 type ICMSRegistrationResponse struct {

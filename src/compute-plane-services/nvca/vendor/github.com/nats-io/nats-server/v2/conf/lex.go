@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-// SPDX-License-Identifier: Apache-2.0
-
 // Copyright 2013-2024 The NATS Authors
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -1113,11 +1110,13 @@ func lexConvenientNumber(lx *lexer) stateFn {
 		return lexConvenientNumber
 	}
 	lx.backup()
-	if isNL(r) || r == eof || r == mapEnd || r == optValTerm || r == mapValTerm || isWhitespace(r) || unicode.IsDigit(r) {
+	if isNL(r) || r == eof || r == mapEnd || r == optValTerm || r == mapValTerm || isWhitespace(r) {
 		lx.emit(itemInteger)
 		return lx.pop()
 	}
-	// This is not a number, so treat it as a string.
+	// Anything else following the suffix (including a digit, e.g. "0K1abc"
+	// or "5e7bcd") means this isn't a convenient number after all, so treat
+	// the whole token as a string.
 	lx.stringStateFn = lexString
 	return lexString
 }

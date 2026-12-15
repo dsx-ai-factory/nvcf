@@ -97,6 +97,7 @@ class CreateInstanceApiModelConverterTest {
         launchSpec.setResultHandlingStrategy(ResultHandlingStrategy.UPLOAD);
         launchSpec.setDeploymentId(UUID.randomUUID());
         launchSpec.setGpuSpecificationId(UUID.randomUUID());
+        launchSpec.setMaxRequestConcurrency(37);
         launchSpec.setCacheArtifacts(true);
         launchSpec.setCacheSize(100L);
         launchSpec.setCacheHandle("test-cache-handle");
@@ -127,6 +128,7 @@ class CreateInstanceApiModelConverterTest {
         assertEquals(ResultHandlingStrategy.UPLOAD, result.getResultHandlingStrategy());
         assertEquals(launchSpec.getDeploymentId(), result.getDeploymentId());
         assertEquals(launchSpec.getGpuSpecificationId(), result.getGpuSpecificationId());
+        assertEquals(37, result.getMaxRequestConcurrency());
         assertTrue(result.isCacheArtifacts());
         assertEquals(100L, result.getCacheSize());
         assertEquals("test-cache-handle", result.getCacheHandle());
@@ -159,6 +161,30 @@ class CreateInstanceApiModelConverterTest {
         assertEquals(functionDetails.getFunctionVersionId(), result.getFunctionVersionId());
         assertEquals("test-owner-nca", result.getOwnerNcaId());
         assertEquals(functionType, result.getFunctionType());
+        assertNull(result.getTerminationGracePeriodDurationForFunction());
+    }
+
+    @Test
+    void testConvertWithFunctionTerminationGracePeriod() {
+        // Given
+        CreateSpotInstanceRequestApiModel request = new CreateSpotInstanceRequestApiModel();
+        request.setAction("RequestInstances");
+        request.setInstanceCount(1);
+
+        CreateSpotInstanceFunctionDetailsApiModel functionDetails = new CreateSpotInstanceFunctionDetailsApiModel();
+        functionDetails.setFunctionId(UUID.randomUUID());
+        functionDetails.setFunctionVersionId(UUID.randomUUID());
+        functionDetails.setFunctionType(FunctionType.LLM);
+        functionDetails.setTerminationGracePeriodDuration(Duration.ofMinutes(10));
+
+        request.setFunctionDetails(functionDetails);
+
+        // When
+        SpotInstanceRequestSchema result = converter.toSpotInstanceRequestSchema(request);
+
+        // Then
+        assertEquals(Duration.ofMinutes(10), result.getTerminationGracePeriodDurationForFunction());
+        assertNull(result.getTerminationGracePeriodDuration());
     }
 
     @Test

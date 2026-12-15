@@ -5,3 +5,34 @@ vanityGateway:
     repository: foo/bar/baz
   serviceMonitor:
     enabled: true
+  # An LLM-routed model, so schema regressions surface on every lint.
+  mappingConfig:
+    v2config:
+      openai:
+        host: api.example.com
+        # A non-route key under openai, so the schema keeps accepting it.
+        modelDiscoveryFormat: minimal
+        chatCompletions:
+          meta_llama-3_3-70b:
+            modelName: meta/llama-3.3-70b
+            functionID: 00000000-0000-0000-0000-000000000001
+            functionType: LLM
+            overrideName: meta/llama-3.3-70b
+            customHeaders:
+              X-Provider-Feature: enabled
+        decisions:
+          example_decision-model:
+            modelName: example/decision-model
+            functionID: 00000000-0000-0000-0000-000000000003
+            functionType: LLM
+      anthropicMessages:
+        example_native-model:
+          modelName: example/native-model
+          functionID: 00000000-0000-0000-0000-000000000002
+          functionType: LLM
+      typesafeSystemOne:
+        example_decision-model:
+          modelName: example/decision-model
+          functionID: 00000000-0000-0000-0000-000000000003
+          functionType: LLM
+      vanity: {}

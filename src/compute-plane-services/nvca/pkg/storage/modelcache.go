@@ -43,13 +43,13 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
-	modelcachetypes "github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/internal/metrics/modelcachetypes"
-	nvcaotel "github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/internal/otel"
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/internal/util/k8sutil"
-	nvcav1new "github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/apis/nvca/v1"
-	nvcav2beta1 "github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/apis/nvca/v2beta1"
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/storage/cacheprobe"
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/types"
+	modelcachetypes "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/metrics/modelcachetypes"
+	nvcaotel "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/otel"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/util/k8sutil"
+	nvcav1new "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/apis/nvca/v1"
+	nvcav2beta1 "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/apis/nvca/v2beta1"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/featureflag"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/types"
 )
 
 const (
@@ -96,6 +96,16 @@ const (
 	// lease. It is the PVC analogue of the primaryPVLabelKey marker.
 	cachePopulatedLabelKey   = fqdnPrefix + "/modelcache-populated"
 	cachePopulatedLabelValue = "true"
+	// ModelCachePopulatedLabelKey and ModelCachePopulatedLabelValue expose the
+	// populated marker to the agent, whose regular-workflow shared claim uses
+	// the same label so one definition of "populated" serves both workflows.
+	ModelCachePopulatedLabelKey   = cachePopulatedLabelKey
+	ModelCachePopulatedLabelValue = cachePopulatedLabelValue
+	// ModelCacheWriterPVCUIDAnnotationKey, on a writer Job's pod template,
+	// records the UID of the claim the Job populated. A completed Job only
+	// proves the claim it wrote to is populated, not a later claim of the same
+	// name.
+	ModelCacheWriterPVCUIDAnnotationKey = fqdnPrefix + "/model-cache-writer-pvc-uid"
 
 	// The annotation applied to primary PV's that denotes the last time
 	// a function or task referenced it.
@@ -145,7 +155,7 @@ func mapPodIssuesToFailureReason(podIssues sets.Set[string]) string {
 
 // modelCacheTracer traces model cache reconciliation.
 var modelCacheTracer = nvcaotel.NewTracer(nvcaotel.WithName(
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/storage/modelcache"))
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/storage/modelcache"))
 
 // doModelCache wraps the model cache reconcile in an inbound span (nesting under
 // the per-request parent span established from the ICMS trace context in
@@ -227,42 +237,6 @@ func (r *Reconciler) doModelCacheRouted(ctx context.Context,
 	return res, err
 }
 
-// sharedFSProbeTTLSeconds is how long a cached CSI ROX/RWX probe result for
-// nvcf-miniservice-sc is reused before re-probing.
-const sharedFSProbeTTLSeconds = 3600
-
-// resolveSharedFSStrategy returns the cached probe strategy for nvcf-miniservice-sc,
-// re-probing (and persisting the result) when no valid cached strategy exists.
-func (r *Reconciler) resolveSharedFSStrategy(ctx context.Context) (cacheprobe.AccessModeStrategy, error) {
-	log := logf.FromContext(ctx)
-	store := cacheprobe.NewStateStore(r.Client, ModelCacheInitNamespace)
-	strategy, err := store.GetStrategy(ctx, HelmCacheSharedStorageClassName)
-	if err != nil {
-		return cacheprobe.StrategyFallback, err
-	}
-	if strategy != cacheprobe.StrategyFallback {
-		return strategy, nil
-	}
-	// GetStrategy returns Fallback both when results are missing/expired and
-	// when a fresh probe found the class unsupported. Honour the TTL of a fresh
-	// negative result: if the class was recently probed and found unusable, do
-	// not re-probe (which would create a PVC+pod) on every reconcile.
-	fresh, err := store.HasFreshResult(ctx, HelmCacheSharedStorageClassName)
-	if err != nil {
-		return cacheprobe.StrategyFallback, err
-	}
-	if fresh {
-		return cacheprobe.StrategyFallback, nil
-	}
-	// No valid cached result: probe ROX then RWX and persist.
-	prober := cacheprobe.NewProber(r.Client, ModelCacheInitNamespace, HelmCacheSharedStorageClassName, sharedFSProbeTTLSeconds)
-	strategy, results := prober.DetermineStrategy(ctx)
-	if err := store.Save(ctx, results); err != nil {
-		log.Error(err, "Failed to persist shared-FS probe results")
-	}
-	return strategy, nil
-}
-
 // doModelCacheSharedFS populates and exposes the model cache on a shared
 // filesystem storage class (nvcf-miniservice-sc), used when NVMesh is not present. The
 // cache is populated once (single-writer via the init lease/job, writing to the
@@ -296,8 +270,21 @@ func (r *Reconciler) doModelCacheSharedFS(ctx context.Context,
 	if err != nil {
 		return reconcile.Result{}, r.terminalErrorWithMetricErr(modelcachetypes.ReasonCacheSpecInvalid, fmt.Errorf("find and decode artifacts: %w", err))
 	}
-	sharedSC := HelmCacheSharedStorageClassName
-	rwPVC.Spec.StorageClassName = &sharedSC
+	// A shared filesystem whose CSI driver skips fsGroup on ReadWriteMany
+	// claims (OCI FSS, a default NetApp Trident install) leaves a fresh
+	// export owned by root, so the writer the agent selected for this request
+	// may have to run as root. The agent recorded that decision on the
+	// request; apply it here exactly as the regular workflow does.
+	writerIdentity, err := sharedClaimWriterIdentityFromRequest(icmsReq.Annotations)
+	if err != nil {
+		return reconcile.Result{}, r.terminalErrorWithMetricErr(modelcachetypes.ReasonCacheSpecInvalid, fmt.Errorf("read writer identity: %w", err))
+	}
+	ApplySharedClaimWriterIdentity(initJob, writerIdentity)
+	// The writer lands on the model cache class like every other backend. The
+	// class that selected this path, nvcf-miniservice-sc, is only how legacy
+	// selection detects an operator-provided shared filesystem; provisioning on
+	// it would strand the cache when a cluster has only the model cache class.
+	r.applyModelCacheStorageClass(ctx, rwPVC)
 
 	// Gate on the durable populated marker, mirroring the NVMesh/Samba
 	// getPrimaryPV gate. Shared storage shares data across namespaces natively
@@ -336,52 +323,45 @@ func (r *Reconciler) doModelCacheSharedFS(ctx context.Context,
 		}
 	}
 
-	// Reader RO PVC in the workload namespace on the shared class. With a
-	// shared-capable class all consumers see the same published cache data.
+	// Reader in the workload namespace, derived from the volume the writer
+	// populated. A claim that names only the shared StorageClass is not enough:
+	// a dynamic provisioner gives each claim its own volume, so the reader
+	// would mount an empty directory and the workload would find no model.
 	roPVCName := "ro-pvc-" + cacheHandle
 	roPVC := &corev1.PersistentVolumeClaim{}
 	if err := r.Client.Get(ctx, client.ObjectKey{Name: roPVCName, Namespace: stCopy.Namespace}, roPVC); err != nil {
 		if !apierrors.IsNotFound(err) {
 			return reconcile.Result{}, err
 		}
-		// The reader PVC does not exist yet: probe the shared class once to
-		// choose its access mode. The probe is intentionally scoped to reader
-		// creation; once the reader exists we never re-probe, so a transient
-		// probe failure after the TTL expires can never mark an already-healthy
-		// cache as failed.
-		strategy, err := r.resolveSharedFSStrategy(ctx)
+		writerPV, err := r.sharedFSWriterPV(ctx, writerPVC)
 		if err != nil {
 			return reconcile.Result{}, err
 		}
-		if strategy == cacheprobe.StrategyFallback {
-			return reconcile.Result{}, r.terminalErrorWithMetric("shared_fs_unusable",
-				fmt.Sprintf("%s supports neither ROX nor RWX; shared caching disabled", HelmCacheSharedStorageClassName))
+		if writerPV == nil {
+			log.V(1).Info("Shared-FS writer volume not bound yet, waiting", "pvc", rwPVC.Name)
+			return reconcile.Result{}, nil
 		}
-		accessMode := corev1.ReadWriteMany
-		if strategy == cacheprobe.StrategyROX {
-			accessMode = corev1.ReadOnlyMany
+		roPV, err := r.newSharedFSReaderPV(ctx, stCopy, icmsReq, writerPV, roPVCName)
+		if err != nil {
+			if k8sutil.IsTransientK8sError(err) {
+				log.V(1).Info("Transient error building the shared-FS reader PV, will retry", "pvc", roPVCName)
+				return reconcile.Result{Requeue: true}, nil
+			}
+			return reconcile.Result{}, err
 		}
-		roPVC = &corev1.PersistentVolumeClaim{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:        roPVCName,
-				Namespace:   stCopy.Namespace,
-				Labels:      types.GetLabelsForRequest(icmsReq, r.fff),
-				Annotations: types.GetAnnotationsForRequest(icmsReq),
-			},
-			Spec: corev1.PersistentVolumeClaimSpec{
-				AccessModes:      []corev1.PersistentVolumeAccessMode{accessMode},
-				StorageClassName: &sharedSC,
-				Resources:        rwPVC.Spec.Resources,
-			},
+		if err := r.Client.Create(ctx, roPV); err != nil && !apierrors.IsAlreadyExists(err) {
+			return reconcile.Result{}, err
 		}
+		roPVC = newDerivedModelCacheReaderPVC(roPVCName, stCopy.Namespace, roPV, icmsReq, r.fff)
 		maps.Copy(roPVC.Labels, getClusterWideResourceLabels(stCopy))
 		if err := r.setControlledObjectMeta(ctx, stCopy, roPVC); err != nil {
 			return reconcile.Result{}, err
 		}
-		if err := r.Client.Create(ctx, roPVC); err != nil {
+		if err := r.Client.Create(ctx, roPVC); err != nil && !apierrors.IsAlreadyExists(err) {
 			return reconcile.Result{}, err
 		}
-		log.Info("Shared-FS reader RO PVC created", "pvc", roPVCName, "accessMode", accessMode)
+		log.Info("Shared-FS reader created from the writer volume",
+			"pvc", roPVCName, "pv", roPV.Name, "volumeHandle", roPV.Spec.CSI.VolumeHandle)
 	}
 
 	switch r.getPVCState(roPVC) {
@@ -444,18 +424,20 @@ func (r *Reconciler) doModelCacheSamba(ctx context.Context,
 	// is sized to it, not a global guess.
 	capacity := rwPVC.Spec.Resources.Requests[corev1.ResourceStorage]
 
-	// Ensure the per-handle Samba server + nvcf-sc backing PVC (samba-<handle>,
-	// sized to cacheSize). Idempotent: an existing backing PVC is reused.
+	// Ensure the per-handle Samba server + backing PVC (samba-<handle>, sized to
+	// cacheSize) on the model cache storage class. Idempotent: an existing
+	// backing PVC is reused.
 	smbResources := corev1.ResourceRequirements{
 		Limits:   corev1.ResourceList(r.cfg.Agent.SharedStorage.Server.ContainerResources.Limits),
 		Requests: corev1.ResourceList(r.cfg.Agent.SharedStorage.Server.ContainerResources.Requests),
 		Claims:   r.cfg.Agent.SharedStorage.Server.ContainerResources.Claims,
 	}
-	var ready bool
+	var infraState SambaModelCacheInfraState
 	err = nvcaotel.InvokeWithSpan(ctx, modelCacheTracer, "nvca.modelcache.samba.ensure_infra",
 		func(ctx context.Context) error {
 			var e error
-			ready, e = EnsureSambaModelCacheInfra(ctx, r.Client, cacheHandle, r.cfg.Agent.SharedStorage.Server.Image, smbResources, capacity)
+			infraState, e = EnsureSambaModelCacheInfra(ctx, r.Client, cacheHandle,
+				r.cfg.Agent.SharedStorage.Server.Image, r.modelCacheStorageClass, smbResources, capacity)
 			return e
 		},
 		oteltrace.WithAttributes(otelattr.String("nvcf.modelcache.handle", cacheHandle)),
@@ -470,10 +452,25 @@ func (r *Reconciler) doModelCacheSamba(ctx context.Context,
 			log.V(1).Info("Transient error ensuring Samba model cache infra, requeuing", "error", err.Error())
 			return reconcile.Result{Requeue: true}, nil
 		}
-		return reconcile.Result{}, r.terminalErrorWithMetricErr("samba_infra_failed", fmt.Errorf("ensure samba model cache infra: %w", err))
+		return reconcile.Result{}, r.terminalErrorWithMetricErr(modelcachetypes.ReasonSambaInfraFailed,
+			fmt.Errorf("ensure samba model cache infra: %w", err))
 	}
-	if !ready {
-		log.V(1).Info("Samba model cache server not ready, requeuing")
+	if !infraState.Ready {
+		// Bound the bootstrap. The backing PVC can stay Pending for good (no
+		// capacity, provisioner down), and nothing downstream fails that wait:
+		// the request would requeue forever and hold the install in
+		// CacheInProgress. Failing the request lets the miniservice reconciler
+		// continue the install without a cache. This bounds server start-up
+		// only; the model download that follows is bounded separately by
+		// InitCacheJobFailureThreshold.
+		waited := r.nowFunc().Sub(infraState.CreatedAt)
+		if !infraState.CreatedAt.IsZero() && waited > r.k8sTimeConfig.SambaModelCacheReadyThreshold {
+			return reconcile.Result{}, r.terminalErrorWithMetricErr(modelcachetypes.ReasonSambaInfraTimeout,
+				fmt.Errorf("samba model cache server for handle %s still unavailable after %s, "+
+					"its backing PVC on storage class %s may be unbindable",
+					cacheHandle, waited.Round(time.Second), r.modelCacheStorageClass))
+		}
+		log.V(1).Info("Samba model cache server not ready, requeuing", "waited", waited.Round(time.Second))
 		return reconcile.Result{RequeueAfter: defaultRequeueDelay}, nil
 	}
 
@@ -583,30 +580,26 @@ func (r *Reconciler) doModelCacheSamba(ctx context.Context,
 
 var accessModesRO = []corev1.PersistentVolumeAccessMode{corev1.ReadOnlyMany}
 
-// provisionerDefaultMountOptions returns the mount options required by the
-// provisioner of the model cache storage class, taken from the mount option
-// ConfigMap. It reports false when the provisioner has no entry, in which case
-// the configured mount options are used as-is.
+// provisionerDefaultMountOptions returns the mount options the mount option
+// ConfigMap records for provisioner, the CSI driver of a read-only model cache
+// volume. It reports false when the provisioner is unknown or has no entry.
 //
-// The decision cannot be taken from the reconcile path: doModelCacheNVMesh also
-// serves requests with an empty backend, whose storage class need not be
-// provisioned by NVMesh at all. It is instead resolved from the storage class
-// named by DefaultModelCacheStorageClassName, or the override.
-//
-// The provisioner is resolved once, as a one time init: a StorageClass
-// provisioner is immutable, so it cannot change while the class exists. The
-// ConfigMap is read on each call so that an operator editing it takes effect
+// The ConfigMap is read on each call so that an operator editing it takes effect
 // without restarting the agent.
 //
-// A failed lookup is deliberately not remembered, so a storage class created
-// after the agent starts is picked up on a later reconcile rather than being
-// written off forever.
-func (r *Reconciler) provisionerDefaultMountOptions(ctx context.Context) ([]string, bool) {
+// A read error other than NotFound is returned, unless the provisioner has
+// built-in defaults to fall back to. Treating it as "no entry" would give the
+// reader PV an incomplete set of options (for example without an NFS sec=), and
+// a shared-filesystem reader PV is never patched once its claim exists, so the
+// incomplete set would outlive the error. Returning it makes the reconcile retry
+// before the PV is written.
+func (r *Reconciler) provisionerDefaultMountOptions(
+	ctx context.Context, provisioner string,
+) ([]string, bool, error) {
 	log := logf.FromContext(ctx)
 
-	provisioner, ok := r.modelCacheProvisionerName(ctx)
-	if !ok {
-		return nil, false
+	if provisioner == "" {
+		return nil, false, nil
 	}
 
 	cmName := r.cacheMountOptionsConfigMap
@@ -625,19 +618,23 @@ func (r *Reconciler) provisionerDefaultMountOptions(ctx context.Context) ([]stri
 			log.Info("Cache mount option defaults unreadable, falling back to the built-in defaults",
 				"configmap", cmName, "namespace", ModelCacheInitNamespace,
 				"provisioner", provisioner, "reason", err.Error())
-			return defaults, true
+			return defaults, true, nil
 		}
-		log.V(1).Info("Could not read the cache mount option defaults, using configured mount options",
+		if !apierrors.IsNotFound(err) {
+			return nil, false, fmt.Errorf("read cache mount option defaults %s/%s: %w",
+				ModelCacheInitNamespace, cmName, err)
+		}
+		log.V(1).Info("Cache mount option defaults not found, using configured mount options",
 			"configmap", cmName, "namespace", ModelCacheInitNamespace, "reason", err.Error())
-		return nil, false
+		return nil, false, nil
 	}
 
 	raw, found := cm.Data[provisioner]
 	if !found {
-		return nil, false
+		return nil, false, nil
 	}
 
-	return splitMountOptions(raw), true
+	return splitMountOptions(raw), true, nil
 }
 
 // splitMountOptions parses a comma separated mount option list, dropping empty
@@ -669,19 +666,6 @@ func builtinProvisionerMountOptions(provisioner string) ([]string, bool) {
 	return splitMountOptions(NVMeshCacheMountOptions), true
 }
 
-// modelCacheStorageClassName returns the storage class NVCA uses for model cache
-// volumes: the configured override when set, otherwise the default. NVCA owns
-// this choice rather than taking it from the request spec, so every model cache
-// volume in a cluster lands on the same class and its provisioner is the one
-// the mount option defaults were resolved from.
-func (r *Reconciler) modelCacheStorageClassName() string {
-	if r.modelCacheStorageClass != "" {
-		return r.modelCacheStorageClass
-	}
-
-	return DefaultModelCacheStorageClassName
-}
-
 // applyModelCacheStorageClass puts the configured storage class on a model cache
 // PVC, replacing whatever the request spec carried. NVCA owns this choice so
 // every model cache volume lands on the class whose provisioner the mount option
@@ -690,7 +674,7 @@ func (r *Reconciler) modelCacheStorageClassName() string {
 // Encryption overrides the result afterwards with its own per-NCA class, which
 // is created for that request.
 func (r *Reconciler) applyModelCacheStorageClass(ctx context.Context, pvc *corev1.PersistentVolumeClaim) {
-	scName := r.modelCacheStorageClassName()
+	scName := r.modelCacheStorageClass
 	if pvc.Spec.StorageClassName != nil && *pvc.Spec.StorageClassName == scName {
 		return
 	}
@@ -711,7 +695,7 @@ func (r *Reconciler) modelCacheProvisionerName(ctx context.Context) (string, boo
 	}
 
 	log := logf.FromContext(ctx)
-	scName := r.modelCacheStorageClassName()
+	scName := r.modelCacheStorageClass
 
 	sc := &storagev1.StorageClass{}
 	if err := r.Client.Get(ctx, client.ObjectKey{Name: scName}, sc); err != nil {
@@ -731,6 +715,12 @@ func (r *Reconciler) modelCacheProvisionerName(ctx context.Context) (string, boo
 // keeping the key, so a log line stays useful for debugging without echoing
 // operator supplied values. Mount options are free form and can carry
 // credentials, a CIFS password being the obvious case.
+// RedactMountOptionValues masks the value part of key=value mount options so
+// they can be logged without leaking credentials a driver may carry there.
+func RedactMountOptionValues(opts []string) []string {
+	return redactMountOptionValues(opts)
+}
+
 func redactMountOptionValues(opts []string) []string {
 	redacted := make([]string, 0, len(opts))
 	for _, opt := range opts {
@@ -763,30 +753,194 @@ func negatesMountOption(required, configured string) bool {
 	return false
 }
 
-// resolveCacheMountOptions returns the mount options for a read-only model cache
-// PV. When the storage class provisioner has defaults, the volume always
-// receives them, with configured options appended except where they would negate
-// a default. Otherwise the configured options are used unchanged.
-func (r *Reconciler) resolveCacheMountOptions(ctx context.Context, pv *corev1.PersistentVolume) []string {
-	defaults, found := r.provisionerDefaultMountOptions(ctx)
-	if !found {
-		return r.csiVolumeMountOptions
+// ConfiguredReaderMountOptions returns the part of the configured cache mount
+// options (the agent's cacheMountOptions) that applies to a read-only model
+// cache volume on the given CSI driver.
+//
+// The configured options are one cluster-wide list with no driver attached.
+// They exist for NVMesh, the driver whose readers attach the same XFS
+// filesystem as the writer, and their default is the NVMesh XFS set
+// ro,norecovery,nouuid, which NFS and other filesystems reject outright. So they
+// apply to NVMesh readers only. Every other driver takes its reader options from
+// its own source: the storage capability catalog's readerMountOptions for a
+// durable selection, or its entry in the mount option ConfigMap. An empty driver
+// means it could not be determined; the configured options are then kept, as
+// they were before drivers were told apart.
+func ConfiguredReaderMountOptions(driver string, configured []string) []string {
+	if driver == "" || driver == NVMeshStorageClassProvisioner {
+		return configured
 	}
+	return nil
+}
 
-	log := logf.FromContext(ctx)
-	configured := make([]string, 0, len(r.csiVolumeMountOptions))
-	for _, opt := range r.csiVolumeMountOptions {
-		if i := slices.IndexFunc(defaults, func(d string) bool { return negatesMountOption(d, opt) }); i >= 0 {
-			log.Info("Ignoring configured cache mount option that conflicts with a provisioner default",
-				"pv", pv.Name,
-				"ignored", redactMountOptionValues([]string{opt}),
-				"required", redactMountOptionValues([]string{defaults[i]}))
+// nvmeshOnlyMountOptions are the XFS options in the NVMesh default
+// (ro,norecovery,nouuid) that NFS and other filesystems reject.
+var nvmeshOnlyMountOptions = []string{"norecovery", "nouuid"}
+
+// LegacyReaderMountOptions returns the configured cache mount options for a
+// reader with no durable selection on the agent's regular-workflow path, which
+// has no per-driver ConfigMap to fall back to. The configured list is still the
+// documented override for those readers (for example ro,sec=krb5p on an NFS
+// driver), so on a non-NVMesh driver it is kept except for the NVMesh-only
+// options, which are returned in dropped. NVMesh and an unknown driver keep the
+// list unchanged.
+func LegacyReaderMountOptions(driver string, configured []string) (kept, dropped []string) {
+	if driver == "" || driver == NVMeshStorageClassProvisioner {
+		return configured, nil
+	}
+	for _, opt := range configured {
+		if slices.Contains(nvmeshOnlyMountOptions, strings.TrimSpace(opt)) {
+			dropped = append(dropped, opt)
 			continue
 		}
-		configured = append(configured, opt)
+		kept = append(kept, opt)
 	}
+	return kept, dropped
+}
 
-	return mergeMountOptions(defaults, configured)
+// readerVolumeDriver returns the CSI driver of a read-only model cache PV. The
+// PV's own CSI source is authoritative; fallback, then the model cache storage
+// class provisioner, are used only when the PV does not name one. It returns an
+// empty string when none of them is known.
+func (r *Reconciler) readerVolumeDriver(ctx context.Context, pv *corev1.PersistentVolume, fallback string) string {
+	if pv != nil && pv.Spec.CSI != nil && pv.Spec.CSI.Driver != "" {
+		return pv.Spec.CSI.Driver
+	}
+	if fallback != "" {
+		return fallback
+	}
+	if provisioner, ok := r.modelCacheProvisionerName(ctx); ok {
+		return provisioner
+	}
+	return ""
+}
+
+// configuredMountOptionsFor returns the configured cache mount options that
+// apply to a reader PV on driver, logging when they are withheld.
+func (r *Reconciler) configuredMountOptionsFor(
+	ctx context.Context, pv *corev1.PersistentVolume, driver string,
+) []string {
+	configured := ConfiguredReaderMountOptions(driver, r.csiVolumeMountOptions)
+	if len(configured) == 0 && len(r.csiVolumeMountOptions) != 0 {
+		logf.FromContext(ctx).V(1).Info("Not applying configured cache mount options to a reader on another driver",
+			"pv", pv.Name, "driver", driver,
+			"ignored", redactMountOptionValues(r.csiVolumeMountOptions))
+	}
+	return configured
+}
+
+// resolveCacheMountOptions returns the mount options for a read-only model cache
+// PV. When the PV's driver has an entry in the mount option ConfigMap, the
+// volume always receives it, with configured options appended (NVMesh only)
+// except where they would negate a default. Otherwise the configured options
+// are used, again only on NVMesh or when the driver is unknown.
+func (r *Reconciler) resolveCacheMountOptions(ctx context.Context, pv *corev1.PersistentVolume) ([]string, error) {
+	driver := r.readerVolumeDriver(ctx, pv, "")
+	configured := r.configuredMountOptionsFor(ctx, pv, driver)
+	defaults, found, err := r.provisionerDefaultMountOptions(ctx, driver)
+	if err != nil {
+		return nil, err
+	}
+	if !found {
+		return configured, nil
+	}
+	return r.mergeRequiredMountOptions(ctx, pv, defaults, configured), nil
+}
+
+// resolveReaderMountOptions returns the mount options for the read-only PV that
+// serves the given StorageRequest. A durable request carries the catalog's
+// readerMountOptions in its persisted selection, so those are the required set;
+// the configured options are appended, except where they would negate one, only
+// when the reader is on the driver they are written for (see
+// ConfiguredReaderMountOptions). Requests without a durable selection,
+// including in-flight legacy requests, keep the per-provisioner ConfigMap path.
+func (r *Reconciler) resolveReaderMountOptions(ctx context.Context,
+	st *nvcav1new.StorageRequest, pv *corev1.PersistentVolume,
+) ([]string, error) {
+	selection, ok := durableReaderSelection(ctx, st)
+	if !ok {
+		return r.resolveCacheMountOptions(ctx, pv)
+	}
+	driver := r.readerVolumeDriver(ctx, pv, selection.Provisioner)
+	extra := r.configuredMountOptionsFor(ctx, pv, driver)
+	// A durable shared-filesystem selection (rwxReadOnly) carries no required
+	// reader options, and the catalog cannot supply them, so a non-NVMesh
+	// driver's entry in the mount option ConfigMap is still honored here. That
+	// entry is where an installation keeps options such as NFS sec= that its
+	// readers need. A roxReadOnly selection already has the catalog's complete
+	// list, so the ConfigMap is not consulted for it. On a non-NVMesh driver
+	// extra is empty here, so the entry is the whole of it.
+	if selection.Transition == ModelCacheTransitionRWXReadOnly &&
+		driver != "" && driver != NVMeshStorageClassProvisioner {
+		entry, found, err := r.provisionerDefaultMountOptions(ctx, driver)
+		if err != nil {
+			return nil, err
+		}
+		if found {
+			extra = entry
+		}
+	}
+	return r.mergeRequiredMountOptions(ctx, pv, selection.RequiredMountOptions, extra), nil
+}
+
+// durableReaderSelection returns the StorageRequest's persisted selection when
+// it is durable. ok is false when the request has no selection, the selection
+// is not durable, or it cannot be parsed; the caller then falls back to the
+// ConfigMap path so a bad annotation never strips the options a driver needs.
+func durableReaderSelection(
+	ctx context.Context, st *nvcav1new.StorageRequest,
+) (*PersistedModelCacheStorageSelection, bool) {
+	if st == nil {
+		return nil, false
+	}
+	raw := st.Annotations[ModelCacheStorageSelectionAnnotationKey]
+	if raw == "" {
+		return nil, false
+	}
+	selection, err := ParsePersistedModelCacheStorageSelection(raw)
+	if err != nil {
+		logf.FromContext(ctx).Error(err, "Ignoring invalid model cache selection for reader mount options",
+			"storageRequest", client.ObjectKeyFromObject(st))
+		return nil, false
+	}
+	if selection.Mode != ModelCacheSelectionDurable {
+		return nil, false
+	}
+	return selection, true
+}
+
+// mergeRequiredMountOptions appends the configured options to the required
+// set, logging and dropping any configured option that would negate a required
+// one.
+func (r *Reconciler) mergeRequiredMountOptions(ctx context.Context,
+	pv *corev1.PersistentVolume, required, configured []string,
+) []string {
+	merged, dropped := MergeReaderMountOptions(required, configured)
+	if len(dropped) != 0 {
+		logf.FromContext(ctx).Info("Ignoring configured cache mount options that conflict with required ones",
+			"pv", pv.Name,
+			"ignored", redactMountOptionValues(dropped),
+			"required", redactMountOptionValues(required))
+	}
+	return merged
+}
+
+// MergeReaderMountOptions combines the options a read-only cache volume must
+// have with the operator-configured extras. Required options come first and are
+// never removed; a configured option that would negate a required one (rw
+// against ro, uuid against nouuid) is returned in dropped instead of merged.
+// The agent and the storage controller both use it so a reader PV gets the
+// same options whichever component creates it.
+func MergeReaderMountOptions(required, configured []string) (merged, dropped []string) {
+	kept := make([]string, 0, len(configured))
+	for _, opt := range configured {
+		if slices.ContainsFunc(required, func(req string) bool { return negatesMountOption(req, opt) }) {
+			dropped = append(dropped, opt)
+			continue
+		}
+		kept = append(kept, opt)
+	}
+	return mergeMountOptions(required, kept), dropped
 }
 
 // mergeMountOptions concatenates the given option lists, preserving order and
@@ -811,11 +965,14 @@ func mergeMountOptions(lists ...[]string) []string {
 // options when the volume is mounted, so a patch applies to the next mount and
 // leaves volumes that are already mounted untouched.
 func (r *Reconciler) reconcileSecondaryPVMountOptions(ctx context.Context,
-	secondaryPV *corev1.PersistentVolume,
+	st *nvcav1new.StorageRequest, secondaryPV *corev1.PersistentVolume,
 ) error {
 	log := logf.FromContext(ctx)
 
-	want := r.resolveCacheMountOptions(ctx, secondaryPV)
+	want, err := r.resolveReaderMountOptions(ctx, st, secondaryPV)
+	if err != nil {
+		return fmt.Errorf("resolve secondary PV mount options: %w", err)
+	}
 	if slices.Equal(secondaryPV.Spec.MountOptions, want) {
 		return nil
 	}
@@ -892,7 +1049,7 @@ func (r *Reconciler) doModelCacheNVMesh(ctx context.Context, //nolint:gocyclo
 			// If the primary PV data is not found at this point, something went wrong during initialization
 			// or state is outside of the storage controller's control.
 			if apierrors.IsNotFound(ppvErr) {
-				return reconcile.Result{}, r.terminalErrorWithMetricErr(modelcachetypes.ReasonPVCSetupFailed, fmt.Errorf("primary PV not found after init: %w", ppvErr))
+				return reconcile.Result{}, r.primaryMissing(ctx, &st, stCopy, ppvErr)
 			}
 			return reconcile.Result{}, ppvErr
 		}
@@ -960,17 +1117,26 @@ func (r *Reconciler) doModelCacheNVMesh(ctx context.Context, //nolint:gocyclo
 		}
 		maps.Copy(secondaryPV.Labels, getClusterWideResourceLabels(stCopy))
 		secondaryPV.Spec.AccessModes = accessModesRO
-		secondaryPV.Spec.MountOptions = r.resolveCacheMountOptions(ctx, secondaryPV)
+		secondaryPV.Spec.MountOptions, err = r.resolveReaderMountOptions(ctx, stCopy, secondaryPV)
+		if err != nil {
+			if k8sutil.IsTransientK8sError(err) {
+				log.V(1).Info("Transient error resolving secondary PV mount options, will retry",
+					"pv", secondaryPV.Name)
+				return reconcile.Result{Requeue: true}, nil
+			}
+			return reconcile.Result{}, fmt.Errorf("resolve secondary PV mount options: %w", err)
+		}
 		secondaryPV.Spec.ClaimRef = &corev1.ObjectReference{
 			APIVersion: "v1",
 			Kind:       "PersistentVolumeClaim",
 			Name:       roPVCName,
 			Namespace:  stCopy.Namespace,
 		}
-		secondaryPV.Spec.CSI.VolumeHandle, err = updateSecondaryPVVolumeHandle(secondaryPV.Spec.CSI.VolumeHandle, st.Namespace)
+		secondaryPV.Spec.CSI.VolumeHandle, err = deriveReaderVolumeHandle(
+			secondaryPV.Spec.CSI.Driver, secondaryPV.Spec.CSI.VolumeHandle, st.Namespace)
 		if err != nil {
 			return reconcile.Result{}, r.terminalErrorWithMetricErr("pvc_setup_failed",
-				fmt.Errorf("update secondary PV volume handle: %w", err))
+				fmt.Errorf("derive reader PV volume handle: %w", err))
 		}
 		secondaryPV.Status = corev1.PersistentVolumeStatus{}
 
@@ -985,7 +1151,7 @@ func (r *Reconciler) doModelCacheNVMesh(ctx context.Context, //nolint:gocyclo
 		log.V(1).Info("Secondary PV already exists, checking status", "pv", secondaryPV.Name)
 		// Mount options are mutable via NGC/NVCFBackend, so an existing PV can be
 		// left behind when the configuration changes.
-		if err := r.reconcileSecondaryPVMountOptions(ctx, secondaryPV); err != nil {
+		if err := r.reconcileSecondaryPVMountOptions(ctx, stCopy, secondaryPV); err != nil {
 			if k8sutil.IsTransientK8sError(err) {
 				log.V(1).Info("Transient error reconciling secondary PV mount options, will retry",
 					"pv", secondaryPV.Name)
@@ -1135,9 +1301,12 @@ func (r *Reconciler) doInitModelCacheNVMesh(ctx context.Context,
 		r.initStatuses.put(cacheHandle, stCopy.Status)
 	}
 
-	// Consolidate result.
+	// Consolidate result. The lease result's RequeueAfter is the renewal
+	// deadline, an upper bound on how long the holder may wait; a shorter
+	// explicit requeue from the init path (such as the writer detach poll)
+	// must win, or it would be stretched to half the lease duration.
 	res.Requeue = res.Requeue || lres.Requeue //nolint:staticcheck
-	if lres.RequeueAfter > res.RequeueAfter {
+	if lres.RequeueAfter > 0 && (res.RequeueAfter == 0 || lres.RequeueAfter < res.RequeueAfter) {
 		res.RequeueAfter = lres.RequeueAfter
 	}
 	return res, err
@@ -1238,7 +1407,41 @@ func (r *Reconciler) reconcileInitModelCacheNVMesh(ctx context.Context,
 				// NVMesh: retain the bound dynamic PV as the cross-namespace
 				// "primary" PV (it carries the data volume handle that secondary
 				// PVs copy) and tear down the writer job/RW PVC.
-				log.Info("Cache init RW PVC bound, finalizing primary PV")
+				//
+				// The primary label is what every namespace's reconcile keys on to
+				// publish its read-only reader, so it must not be set while the
+				// writer still holds the volume read-write. The completed writer
+				// Pod unmounts and detaches asynchronously after the Job reports
+				// success; a reader staged before that sees the on-disk state
+				// without the writer's unflushed metadata (mounted ro,norecovery)
+				// and so a cache missing its last files. Wait for the detach here,
+				// never blocking the reconcile worker, and publish afterwards.
+				detached, err := r.isVolumeDetached(ctx, rwPVC.Spec.VolumeName)
+				if err != nil {
+					if k8sutil.IsTransientK8sError(err) {
+						// An explicit interval, not a bare Requeue: the lease
+						// wrapper would otherwise fall back to its renewal
+						// deadline and delay this retry by half the lease duration.
+						log.V(1).Info("Transient error checking writer volume attachment, requeuing", "error", err)
+						return reconcile.Result{RequeueAfter: volumeDetachRequeueInterval}, nil
+					}
+					return reconcile.Result{}, err
+				}
+				if !detached {
+					if initJob.Status.CompletionTime != nil {
+						if waited := r.nowFunc().Sub(initJob.Status.CompletionTime.Time); waited > volumeDetachStuckAfter {
+							log.Error(errors.New("writer volume still attached"),
+								"Writer volume has not detached; primary PV stays unpublished, still waiting",
+								"pv", rwPVC.Spec.VolumeName, "waited", waited.Round(time.Second).String(),
+								"detachError", r.volumeDetachError(ctx, rwPVC.Spec.VolumeName))
+							return reconcile.Result{RequeueAfter: volumeDetachStuckRequeueInterval}, nil
+						}
+					}
+					log.V(1).Info("Cache init RW PVC bound, waiting for the writer volume to detach before publishing the primary PV",
+						"pv", rwPVC.Spec.VolumeName)
+					return reconcile.Result{RequeueAfter: volumeDetachRequeueInterval}, nil
+				}
+				log.Info("Cache init RW PVC bound and writer volume detached, finalizing primary PV")
 				if err := r.finalizePrimaryPVOnSuccessfulInit(ctx, stCopy, rwPVC); err != nil {
 					log.Error(err, "Failed to finalize primary PV")
 					return reconcile.Result{}, err
@@ -1409,6 +1612,49 @@ func (r *Reconciler) handleLease(ctx context.Context,
 	}
 
 	return res, holdsLease, nil
+}
+
+// primaryMissing handles a Creating or Ready request whose primary PV has
+// disappeared. Failing the request runs the cleanup, which deletes the
+// request's secondary PV and claim; for a Ready request with a bound
+// secondary that is a running function losing its model volume, so that one
+// case is left as it is and the loss is reported instead. A Creating request
+// has not published its reader status yet, so preserving it would stall the
+// transition forever (the MiniService keeps waiting for storage); it fails
+// terminally as before and the caller handles the failure.
+func (r *Reconciler) primaryMissing(ctx context.Context, st, stCopy *nvcav1new.StorageRequest, ppvErr error) error {
+	log := logf.FromContext(ctx)
+	if st.Status.Phase == nvcav1new.StorageReady {
+		inUse, err := r.secondaryInUse(ctx, stCopy)
+		if err != nil {
+			return err
+		}
+		if inUse {
+			log.Error(ppvErr, "Primary PV is gone while the secondary is bound; leaving the storage request as is",
+				"cacheHandle", stCopy.Spec.ModelCache.CacheHandle)
+			r.eventRecorder.Eventf(stCopy, "Warning", "ModelCachePrimaryMissing",
+				"primary PV for cache handle %s not found; secondary kept while in use", stCopy.Spec.ModelCache.CacheHandle)
+			return nil
+		}
+	}
+	return r.terminalErrorWithMetricErr(modelcachetypes.ReasonPVCSetupFailed, fmt.Errorf("primary PV not found after init: %w", ppvErr))
+}
+
+// secondaryInUse reports whether the request's read-only claim exists, is
+// bound and is not being deleted: a workload may be serving from it.
+func (r *Reconciler) secondaryInUse(ctx context.Context, st *nvcav1new.StorageRequest) (bool, error) {
+	if st.Spec.ModelCache == nil || st.Spec.ModelCache.CacheHandle == "" {
+		return false, nil
+	}
+	roPVC := &corev1.PersistentVolumeClaim{}
+	err := r.Client.Get(ctx, client.ObjectKey{Name: "ro-pvc-" + st.Spec.ModelCache.CacheHandle, Namespace: st.Namespace}, roPVC)
+	if apierrors.IsNotFound(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return roPVC.DeletionTimestamp == nil && roPVC.Status.Phase == corev1.ClaimBound, nil
 }
 
 func (r *Reconciler) getPrimaryPV(ctx context.Context, st *nvcav1new.StorageRequest) (*corev1.PersistentVolume, error) {
@@ -1789,9 +2035,174 @@ func (r *Reconciler) isVolumeDetached(ctx context.Context, volumeName string) (b
 	return true, nil
 }
 
+// volumeDetachError returns the CSI detach error reported on volumeName's
+// VolumeAttachment, or a note that none was reported. Diagnostic only.
+func (r *Reconciler) volumeDetachError(ctx context.Context, volumeName string) string {
+	vaList := &storagev1.VolumeAttachmentList{}
+	if err := r.Client.List(ctx, vaList); err != nil {
+		return fmt.Sprintf("volume attachments unavailable: %v", err)
+	}
+	for _, va := range vaList.Items {
+		if va.Spec.Source.PersistentVolumeName == nil || *va.Spec.Source.PersistentVolumeName != volumeName {
+			continue
+		}
+		if va.Status.DetachError != nil && va.Status.DetachError.Message != "" {
+			return va.Status.DetachError.Message
+		}
+	}
+	return "no detach error reported"
+}
+
 // Cross-namespace NVMesh volumes (in NVMesh 3.2) are a required feature for this controller's
 // model caching implementation. This feature requires that the volumeHandle's 4-element encoding
 // contains the target PVC's namespace as the last element.
+// deriveReaderVolumeHandle returns the CSI volume handle a read-only reader PV
+// in namespace should use to address the volume the writer populated.
+//
+// NVMesh encodes the consuming namespace in the handle, so the reader needs
+// its own namespace substituted in. Every other driver addresses one volume by
+// one handle regardless of who mounts it, so the writer's handle is reused
+// unchanged. Both were measured on real clusters: Weka handles look like
+// weka/v2/csivol-<id> and OCI FSS handles like
+// <filesystem-ocid>:<mount-target-ip>:<export-path>, neither carrying a
+// namespace.
+func deriveReaderVolumeHandle(provisioner, volumeHandle, namespace string) (string, error) {
+	if provisioner != NVMeshStorageClassProvisioner {
+		return volumeHandle, nil
+	}
+	return updateSecondaryPVVolumeHandle(volumeHandle, namespace)
+}
+
+// sharedFSWriterPV returns the PV the writer claim is bound to, or nil when the
+// claim is not bound yet. That volume is the cache: readers are derived from it
+// rather than provisioned separately.
+func (r *Reconciler) sharedFSWriterPV(
+	ctx context.Context, writerPVC *corev1.PersistentVolumeClaim,
+) (*corev1.PersistentVolume, error) {
+	if writerPVC == nil || writerPVC.Spec.VolumeName == "" {
+		return nil, nil
+	}
+	pv := &corev1.PersistentVolume{}
+	if err := r.Client.Get(ctx, client.ObjectKey{Name: writerPVC.Spec.VolumeName}, pv); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	if pv.Spec.CSI == nil || pv.Spec.CSI.VolumeHandle == "" {
+		return nil, r.terminalErrorWithMetric(modelcachetypes.ReasonCacheSpecInvalid,
+			fmt.Sprintf("shared-FS writer PV %s has no CSI volume handle", pv.Name))
+	}
+	return pv, nil
+}
+
+// newSharedFSReaderPV builds the read-only PV that exposes the writer's volume
+// in the request namespace. It is the shared-filesystem counterpart of the
+// NVMesh secondary PV and differs only in the volume handle, which
+// deriveReaderVolumeHandle leaves unchanged for drivers that do not encode the
+// namespace in it.
+func (r *Reconciler) newSharedFSReaderPV(
+	ctx context.Context,
+	stCopy *nvcav1new.StorageRequest,
+	icmsReq *nvcav2beta1.ICMSRequest,
+	writerPV *corev1.PersistentVolume,
+	roPVCName string,
+) (*corev1.PersistentVolume, error) {
+	roPV := writerPV.DeepCopy()
+	roPV.ObjectMeta = metav1.ObjectMeta{
+		Name:        "secondary-pv-" + stCopy.Spec.ICMSRequestName,
+		Labels:      types.GetLabelsForRequest(icmsReq, r.fff),
+		Annotations: types.GetAnnotationsForRequest(icmsReq),
+	}
+	maps.Copy(roPV.Labels, getClusterWideResourceLabels(stCopy))
+	roPV.Spec.AccessModes = []corev1.PersistentVolumeAccessMode{corev1.ReadOnlyMany}
+	// The reader PV is created statically and pre-bound by claimRef, so no
+	// provisioner is involved and it must carry no class. The claim asks for
+	// no class too; Kubernetes refuses to bind a pre-bound pair whose classes
+	// disagree, so inheriting the writer's class here would leave every reader
+	// claim Pending.
+	roPV.Spec.StorageClassName = ""
+	// Retain so removing one namespace's reader never destroys the cache the
+	// writer populated and other namespaces are still reading.
+	roPV.Spec.PersistentVolumeReclaimPolicy = corev1.PersistentVolumeReclaimRetain
+	roPV.Spec.ClaimRef = &corev1.ObjectReference{
+		APIVersion: "v1",
+		Kind:       "PersistentVolumeClaim",
+		Name:       roPVCName,
+		Namespace:  stCopy.Namespace,
+	}
+	handle, err := deriveReaderVolumeHandle(
+		roPV.Spec.CSI.Driver, roPV.Spec.CSI.VolumeHandle, stCopy.Namespace)
+	if err != nil {
+		return nil, r.terminalErrorWithMetricErr("pvc_setup_failed",
+			fmt.Errorf("derive reader PV volume handle: %w", err))
+	}
+	roPV.Spec.CSI.VolumeHandle = handle
+	// Access modes are only used for binding; the kubelet does not enforce
+	// them. Without this the reader inherits the writer's read-write CSI
+	// source, and the only thing left standing between a consumer and the
+	// shared cache is mount options, which are empty for a provisioner that
+	// declares none. A reader could then mount the cache read-write and
+	// corrupt it for every other namespace reading the same volume.
+	roPV.Spec.CSI.ReadOnly = true
+	// A derived reader is a read-only model cache PV like any other, so it
+	// takes the provisioner's required reader options rather than inheriting
+	// whatever the writer was provisioned with. This matters for NVMesh, whose
+	// reader attaches the same XFS filesystem as the writer and needs nouuid
+	// and norecovery or the mount fails outright. deriveReaderVolumeHandle
+	// above already handles the NVMesh driver reaching this path.
+	mountOptions, err := r.resolveReaderMountOptions(ctx, stCopy, roPV)
+	if err != nil {
+		return nil, fmt.Errorf("resolve reader PV mount options: %w", err)
+	}
+	roPV.Spec.MountOptions = mountOptions
+	roPV.Status = corev1.PersistentVolumeStatus{}
+	if err := r.setControlledObjectMeta(ctx, stCopy, roPV); err != nil {
+		return nil, err
+	}
+	return roPV, nil
+}
+
+// newDerivedModelCacheReaderPVC builds the claim bound by name to a derived
+// reader PV. StorageClassName is empty so no provisioner is involved: the
+// claim can only bind to the PV that names it.
+func newDerivedModelCacheReaderPVC(
+	pvcName, namespace string,
+	roPV *corev1.PersistentVolume,
+	icmsReq *nvcav2beta1.ICMSRequest,
+	fff featureflag.Fetcher,
+) *corev1.PersistentVolumeClaim {
+	emptySC := ""
+	return &corev1.PersistentVolumeClaim{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        pvcName,
+			Namespace:   namespace,
+			Labels:      types.GetLabelsForRequest(icmsReq, fff),
+			Annotations: types.GetAnnotationsForRequest(icmsReq),
+		},
+		Spec: corev1.PersistentVolumeClaimSpec{
+			AccessModes:      []corev1.PersistentVolumeAccessMode{corev1.ReadOnlyMany},
+			StorageClassName: &emptySC,
+			VolumeName:       roPV.Name,
+			Resources: corev1.VolumeResourceRequirements{
+				Requests: corev1.ResourceList{
+					corev1.ResourceStorage: roPV.Spec.Capacity[corev1.ResourceStorage],
+				},
+			},
+		},
+	}
+}
+
+// volumeHandleKey identifies the NVMesh volume behind a handle regardless of
+// which namespace the handle was issued for: the primary's handle ends in the
+// init namespace, each secondary's in its function namespace.
+func volumeHandleKey(volumeHandle string) string {
+	if i := strings.LastIndex(volumeHandle, ":"); i != -1 {
+		return volumeHandle[:i]
+	}
+	return volumeHandle
+}
+
 func updateSecondaryPVVolumeHandle(volumeHandle, namespace string) (string, error) {
 	lastColonIdx := strings.LastIndex(volumeHandle, ":")
 	if lastColonIdx == -1 {

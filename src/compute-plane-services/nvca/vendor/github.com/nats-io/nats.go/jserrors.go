@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-// SPDX-License-Identifier: Apache-2.0
-
 // Copyright 2020-2025 The NATS Authors
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -206,6 +203,11 @@ const (
 	JSStreamInvalidConfig ErrorCode = 10052
 
 	JSErrCodeStreamWrongLastSequence ErrorCode = 10071
+
+	// JSErrCodeStreamWrongLastSequenceConstant is returned instead of
+	// JSErrCodeStreamWrongLastSequence for CAS conflicts on replicated (R>1)
+	// streams. The two are equivalent "wrong last sequence" responses.
+	JSErrCodeStreamWrongLastSequenceConstant ErrorCode = 10164
 )
 
 // APIError is included in all API responses if there was an error.

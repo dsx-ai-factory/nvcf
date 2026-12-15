@@ -20,9 +20,9 @@ package webhook
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"net/http"
 	"os"
@@ -32,12 +32,10 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/NVIDIA/nvcf/src/libraries/go/lib/pkg/core"
-	nvcaconfig "github.com/NVIDIA/nvcf/src/libraries/go/lib/pkg/types/nvca/config"
-	"github.com/NVIDIA/nvcf/src/libraries/go/lib/pkg/version"
 	"github.com/bombsimon/logrusr/v4"
-	"github.com/google/go-cmp/cmp"
-	"github.com/google/go-cmp/cmp/cmpopts"
+	"github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/core"
+	nvcaconfig "github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/types/nvca/config"
+	"github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/version"
 	"github.com/gorilla/mux"
 	"github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
@@ -45,21 +43,21 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/fields"
-	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/klog/v2"
+	"sigs.k8s.io/controller-runtime/pkg/certwatcher"
 	ctrllog "sigs.k8s.io/controller-runtime/pkg/log"
 
-	nvcametrics "github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/internal/metrics"
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/internal/util/cmdutil"
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/internal/util/k8sutil"
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/featureflag"
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/nodefeatures"
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/nodefeatures/sharedcluster"
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/nvca/enforce/kata"
-	whmetrics "github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/webhook/metrics"
+	nvcametrics "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/metrics"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/util/cmdutil"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/util/k8sutil"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/featureflag"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/nodefeatures"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/nodefeatures/sharedcluster"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/nvca/enforce/kata"
+	whmetrics "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/webhook/metrics"
 )
 
 const (
@@ -86,6 +84,12 @@ func NewCommand() *cobra.Command {
 
 			cfg = setDefaults(cfg.Complete())
 
+			// The system namespace defaults to the pod's namespace so the TLS
+			// secret informer watches the namespace the webhook runs in.
+			if cfg.Agent.SystemNamespace == "" {
+				cfg.Agent.SystemNamespace = os.Getenv("POD_NAMESPACE")
+			}
+
 			log := core.GetLogger(ctx)
 			if log.Logger.Level, err = logrus.ParseLevel(cfg.Agent.LogLevel); err != nil {
 				return err
@@ -101,6 +105,9 @@ func NewCommand() *cobra.Command {
 			// Feature flag shim
 			if err := (&featureflag.CLIFlag{}).Set(strings.Join(cfg.Agent.FeatureFlags, ",")); err != nil {
 				return fmt.Errorf("set featureflag CLI flag for config: %v", err)
+			}
+			if err := featureflag.ConfigureHelmInternalPersistentStorage(ctx, cfg.Agent.InternalPersistentStorage); err != nil {
+				return fmt.Errorf("configure internal persistent storage: %w", err)
 			}
 			// Cluster attributes shim
 			if err := (&featureflag.AttrCLIFlag{}).Set(strings.Join(cfg.Cluster.Attributes, ",")); err != nil {
@@ -132,15 +139,21 @@ func NewCommand() *cobra.Command {
 				return err
 			}
 
+			cw, err := newCertWatcher(ctx, cfg, k8sClient)
+			if err != nil {
+				return err
+			}
+
 			m := &webhookManager{
 				cfg:              cfg,
-				namespace:        os.Getenv("POD_NAMESPACE"),
 				k8sClient:        k8sClient,
 				dcgmMetrics:      dcgmMetricsCfg,
 				readTimeout:      5 * time.Second,
-				writeTimeout:     10 * time.Second,
+				writeTimeout:     defaultAdmissionHandlerTimeout + routerTimeoutBackstop + 5*time.Second,
+				handlerTimeout:   defaultAdmissionHandlerTimeout,
 				attrFetcher:      featureflag.DefaultFetcher,
 				addNodePublisher: sharedcluster.AddNodePublisher,
+				cw:               cw,
 			}
 
 			// Start shared cluster only once since the pod affinity webhook is a subscriber
@@ -165,6 +178,18 @@ func NewCommand() *cobra.Command {
 	return cmd
 }
 
+// defaultAdmissionHandlerTimeout matches the default admission webhook timeoutSeconds
+// the API server applies when a MutatingWebhookConfiguration does not set one.
+const defaultAdmissionHandlerTimeout = 10 * time.Second
+
+// routerTimeoutBackstop is added to the admission deadline for the router-level timeout
+// installed by the shared middleware. The per-webhook deadline in handleWebhook is the one
+// meant to fire; the router-level one only catches handlers that are not webhooks.
+const routerTimeoutBackstop = 5 * time.Second
+
+// admissionTimeoutBody is the plain-text body returned when a webhook overruns its deadline.
+const admissionTimeoutBody = "admission request timed out\n"
+
 func setDefaults(cfg nvcaconfig.Config) nvcaconfig.Config {
 	cmdutil.SetEmptyValue(&cfg.Webhook.SvcAddress, "127.0.0.1:8443")
 	return cfg
@@ -175,15 +200,16 @@ type webhookManager struct {
 
 	readTimeout  time.Duration
 	writeTimeout time.Duration
-	dcgmMetrics  DCGMMetricsConfig
+	// handlerTimeout bounds a single admission request. It must not be shorter than
+	// the API server's webhook timeout (10s by default), otherwise the server answers
+	// a slow but still valid request with an HTTP 503 before the API server would have
+	// given up, and the API server reports that 503 as a failed pod create.
+	handlerTimeout time.Duration
+	dcgmMetrics    DCGMMetricsConfig
 
 	attrFetcher featureflag.AttributeFetcher
 
 	k8sClient kubernetes.Interface
-	namespace string
-
-	// certMu ensures only one goroutine updates a TLS cert file at a given time.
-	certMu sync.Mutex
 
 	// sharedClusterOn is true when at least one node in the cluster has the "schedule" label,
 	// and false in all other cases.
@@ -197,83 +223,73 @@ type webhookManager struct {
 	kataNonGPURTClassExists *atomic.Bool
 	// Mocked in tests.
 	addNodePublisher func(ctx context.Context, inf cache.SharedIndexInformer) (*atomic.Bool, cache.InformerSynced, error)
+
+	// Watch TLS certs for updates and update stored certificate when it changes.
+	cw certWatcher
 }
 
 func (m *webhookManager) run(ctx context.Context) error {
-	if m.cfg.Webhook.TLSSecretName != "" {
-		return m.runWithReload(ctx)
-	}
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+
 	shutdownCompleted := make(chan struct{})
-	if err := m.startWebhooks(ctx, shutdownCompleted); err != nil {
+	if err := m.startWebhooks(ctx, cancel, shutdownCompleted); err != nil {
 		return err
 	}
 	<-ctx.Done()
 	<-shutdownCompleted
+	// Surface a certificate-watcher failure (for example the TLS secret is missing
+	// at startup) so the process exits non-zero and the container is restarted until
+	// it recovers, instead of serving admission requests with no certificate.
+	if cause := context.Cause(ctx); cause != nil && !errors.Is(cause, context.Canceled) {
+		return cause
+	}
 	return nil
 }
 
-// runWithReload runs the webhook server, restarting it when TLS files are updated.
-func (m *webhookManager) runWithReload(parentCtx context.Context) error {
-	// reloadSignal will ony receive values if a secret is configured.
-	// If not, the webhook server is only shut down when parentCtx is canceled/times out.
-	reloadSignal := make(chan struct{})
-	if err := m.startSecretInformer(parentCtx, resync, reloadSignal); err != nil {
-		return err
-	}
+type certWatcher interface {
+	// Start starts the watch on the certificate and key data. It must block.
+	Start(ctx context.Context) error
+	// GetCertificate fetches the currently loaded certificate, which may be nil.
+	GetCertificate(chi *tls.ClientHelloInfo) (*tls.Certificate, error)
+}
 
-	// Consume the first reload signal from initial informer list.
-	<-reloadSignal
-
-	shutdownCompleted := make(chan struct{})
-	ctx, cancel := context.WithCancel(parentCtx)
-
-	if err := m.startWebhooks(ctx, shutdownCompleted); err != nil {
-		cancel()
-		return err
-	}
-
-	for {
-		select {
-		case <-parentCtx.Done():
-			cancel()
-			<-shutdownCompleted
-			return nil
-		case <-reloadSignal:
-			cancel()
-			<-shutdownCompleted
-			// The port may not be released until a few seconds after shutdown completes.
-			if err := wait.PollUntilContextTimeout(parentCtx,
-				100*time.Millisecond, 10*time.Second, true,
-				func(ctx context.Context) (bool, error) {
-					return isPortFree(ctx, m.cfg.Webhook.SvcAddress), nil
-				}); err != nil {
-				return err
-			}
-			// Start the server with the new cert/key.
-			ctx, cancel = context.WithCancel(parentCtx)
-			if err := m.startWebhooks(ctx, shutdownCompleted); err != nil {
-				cancel()
-				return err
-			}
+func newCertWatcher(ctx context.Context, cfg nvcaconfig.Config, k8sClient kubernetes.Interface) (cw certWatcher, err error) {
+	log := core.GetLogger(ctx)
+	// If a TLS secret is configured, use the secret cert watcher's GetCertificate method
+	// to get the TLS certificate without restarting the server.
+	// Otherwise certificate files are watched by certwatcher and reloaded via GetCertificate.
+	if cfg.Webhook.TLSSecretName != "" {
+		if cfg.Agent.SystemNamespace == "" {
+			return nil, fmt.Errorf("agent system namespace is required to watch TLS secret %s", cfg.Webhook.TLSSecretName)
+		}
+		log.WithField("secretName", cfg.Webhook.TLSSecretName).Info("Configuring Secret certificate watcher")
+		cw = newSecretCertWatcher(cfg, k8sClient)
+	} else if cfg.Webhook.TLSCertFile != "" || cfg.Webhook.TLSKeyFile != "" {
+		log.WithFields(logrus.Fields{
+			"certFile": cfg.Webhook.TLSCertFile,
+			"keyFile":  cfg.Webhook.TLSKeyFile,
+		}).Info("Configuring file certificate watcher")
+		if cw, err = certwatcher.New(cfg.Webhook.TLSCertFile, cfg.Webhook.TLSKeyFile); err != nil {
+			return nil, err
 		}
 	}
+	return cw, nil
 }
 
-func isPortFree(ctx context.Context, addr string) bool {
-	conn, err := (&net.Dialer{Timeout: time.Second}).DialContext(ctx, "tcp", addr)
-	if err == nil {
-		_ = conn.Close()
-		return false
+// effectiveHandlerTimeout returns the per-request admission deadline, falling back to the
+// API server's default admission timeout when none was configured.
+func (m *webhookManager) effectiveHandlerTimeout() time.Duration {
+	if m.handlerTimeout <= 0 {
+		return defaultAdmissionHandlerTimeout
 	}
-	return true
+	return m.handlerTimeout
 }
 
-func (m *webhookManager) startWebhooks(ctx context.Context, shutdownSignal chan struct{}) error {
+// newRouter builds the webhook router with the metrics route and the shared HTTP
+// middleware applied. Webhook handlers are registered on it with handleWebhook.
+func (m *webhookManager) newRouter(ctx context.Context) *mux.Router {
 	log := core.GetLogger(ctx)
-
-	m.certMu.Lock()
-	defer m.certMu.Unlock()
-
 	r := mux.NewRouter()
 
 	nvcametrics.AddMetricsRoute(r, log, nil, "")
@@ -284,8 +300,20 @@ func (m *webhookManager) startWebhooks(ctx context.Context, shutdownSignal chan 
 	const maxRequestSize = int64(7 * 1024 * 1024)
 	httpOpts := []core.HTTPMiddlewareOption{
 		core.WithRequestBodyLimit(maxRequestSize),
+		// The shared middleware defaults to a 5s http.TimeoutHandler, which replies with a
+		// plain-text HTTP 503 that the API server surfaces as a failed pod create, and it does
+		// so outside the webhook metrics wrapper. Webhooks apply the admission deadline inside
+		// the wrapper (handleWebhook); this router-level deadline is only a longer backstop.
+		core.WithHandlerTimeout(m.effectiveHandlerTimeout() + routerTimeoutBackstop),
 	}
 	r.Use(core.NewHTTPMiddleware(ctx, httpOpts...)...)
+	return r
+}
+
+func (m *webhookManager) startWebhooks(ctx context.Context, cancel context.CancelCauseFunc, shutdownSignal chan struct{}) error {
+	log := core.GetLogger(ctx)
+
+	r := m.newRouter(ctx)
 
 	if featureflag.AttrHostIsolation.Enabled() && featureflag.AttrAccountIsolation.Enabled() {
 		log.Error("account and workload isolation are mutually exclusive")
@@ -299,7 +327,7 @@ func (m *webhookManager) startWebhooks(ctx context.Context, shutdownSignal chan 
 		log.WithError(err).Error("Error creating validating webhook")
 		return err
 	}
-	handleWebhook(ctx, r, "/validate", valWH)
+	handleWebhook(ctx, r, "/validate", valWH, m.effectiveHandlerTimeout())
 
 	genNodeAffValWH, err := newStandaloneWebhook(ctx,
 		"validate-instance-type-nodeaffinity.nvca.nvcf.nvidia.io",
@@ -308,7 +336,7 @@ func (m *webhookManager) startWebhooks(ctx context.Context, shutdownSignal chan 
 		log.WithError(err).Error("Error creating instance type node affinity validating webhook")
 		return err
 	}
-	handleWebhook(ctx, r, "/validate-instance-type-nodeaffinity", genNodeAffValWH)
+	handleWebhook(ctx, r, "/validate-instance-type-nodeaffinity", genNodeAffValWH, m.effectiveHandlerTimeout())
 
 	podAffinityMuWH, err := NewPodAffinityMutatingWebhook(ctx,
 		"mutate-pod-nodeaffinity.nvca.nvcf.nvidia.io",
@@ -322,7 +350,7 @@ func (m *webhookManager) startWebhooks(ctx context.Context, shutdownSignal chan 
 		log.WithError(err).Error("Error creating pod node affinity mutating webhook")
 		return err
 	}
-	handleWebhook(ctx, r, "/mutate-pod-nodeaffinity", podAffinityMuWH)
+	handleWebhook(ctx, r, "/mutate-pod-nodeaffinity", podAffinityMuWH, m.effectiveHandlerTimeout())
 
 	enfMuWH, err := NewPodEnforcementMutatingWebhook(ctx,
 		"mutate-pod-enforcement.nvca.nvcf.nvidia.io",
@@ -335,7 +363,7 @@ func (m *webhookManager) startWebhooks(ctx context.Context, shutdownSignal chan 
 		log.WithError(err).Error("Error creating pod enforcement mutating webhook")
 		return err
 	}
-	handleWebhook(ctx, r, "/mutate-pod-enforcement", enfMuWH)
+	handleWebhook(ctx, r, "/mutate-pod-enforcement", enfMuWH, m.effectiveHandlerTimeout())
 
 	// Note: the helm storage mutating webhook is now just a stub for backwards-compatibility.
 	// The MiniService mutating webhook now handles all storage mutations.
@@ -345,7 +373,7 @@ func (m *webhookManager) startWebhooks(ctx context.Context, shutdownSignal chan 
 		log.WithError(err).Error("Error creating Helm storage mutating webhook")
 		return err
 	}
-	handleWebhook(ctx, r, "/mutate-helm-storage", helmStorageMuWebhook)
+	handleWebhook(ctx, r, "/mutate-helm-storage", helmStorageMuWebhook, m.effectiveHandlerTimeout())
 
 	helmPersistentStorageMuWebhook, err := newStandaloneWebhook(ctx,
 		"mutate-helm-storage.nvca.nvcf.nvidia.io",
@@ -356,7 +384,7 @@ func (m *webhookManager) startWebhooks(ctx context.Context, shutdownSignal chan 
 		log.WithError(err).Error("Error creating Helm persistent storage mutating webhook")
 		return err
 	}
-	handleWebhook(ctx, r, "/mutate-helm-persistent-storage", helmPersistentStorageMuWebhook)
+	handleWebhook(ctx, r, "/mutate-helm-persistent-storage", helmPersistentStorageMuWebhook, m.effectiveHandlerTimeout())
 
 	nvcaMutatingWebhook, err := newStandaloneWebhook(ctx,
 		"nvca-mutating-webhook.nvca.nvcf.nvidia.io",
@@ -365,7 +393,7 @@ func (m *webhookManager) startWebhooks(ctx context.Context, shutdownSignal chan 
 		log.WithError(err).Error("Error creating NVCA mutating webhook")
 		return err
 	}
-	handleWebhook(ctx, r, "/nvca-mutating-webhook", nvcaMutatingWebhook)
+	handleWebhook(ctx, r, "/nvca-mutating-webhook", nvcaMutatingWebhook, m.effectiveHandlerTimeout())
 
 	miniserviceMuWH, err := NewMiniserviceMutatingWebhook(ctx,
 		"mutate-miniservice",
@@ -374,7 +402,7 @@ func (m *webhookManager) startWebhooks(ctx context.Context, shutdownSignal chan 
 		log.WithError(err).Error("Error creating miniservice mutating webhook")
 		return err
 	}
-	handleWebhook(ctx, r, "/mutate-miniservice", miniserviceMuWH)
+	handleWebhook(ctx, r, "/mutate-miniservice", miniserviceMuWH, m.effectiveHandlerTimeout())
 
 	server := &http.Server{
 		Handler:      r,
@@ -383,23 +411,32 @@ func (m *webhookManager) startWebhooks(ctx context.Context, shutdownSignal chan 
 		IdleTimeout:  120 * time.Second,
 	}
 
-	listener, err := net.Listen("tcp", m.cfg.Webhook.SvcAddress)
+	var listener net.Listener
+	if m.cw != nil {
+		go func() {
+			if err := m.cw.Start(ctx); err != nil {
+				core.GetLogger(ctx).WithError(err).Error("certificate watcher error")
+				cancel(fmt.Errorf("certificate watcher failed: %w", err))
+			}
+		}()
+		server.TLSConfig = &tls.Config{
+			NextProtos:     []string{"h2"},
+			MinVersion:     tls.VersionTLS12,
+			GetCertificate: m.cw.GetCertificate,
+		}
+		listener, err = tls.Listen("tcp", m.cfg.Webhook.SvcAddress, server.TLSConfig)
+	} else {
+		listener, err = net.Listen("tcp", m.cfg.Webhook.SvcAddress)
+	}
 	if err != nil {
 		return err
 	}
 
 	go func() {
-		logErr := func(err error) {
-			if err != nil && !errors.Is(err, http.ErrServerClosed) {
-				log.Error(err)
-			}
-		}
-		if m.cfg.Webhook.TLSCertFile != "" || m.cfg.Webhook.TLSKeyFile != "" {
-			log.Infof("Serving HTTPS at: %v", listener.Addr())
-			logErr(server.ServeTLS(listener, m.cfg.Webhook.TLSCertFile, m.cfg.Webhook.TLSKeyFile))
-		} else {
-			log.Infof("Serving HTTP at: %v", listener.Addr())
-			logErr(server.Serve(listener))
+		log.Infof("Serving webhooks at: %v", listener.Addr())
+		if err := server.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Error(err)
+			cancel(fmt.Errorf("webhook server failed: %w", err))
 		}
 	}()
 
@@ -421,99 +458,121 @@ func (m *webhookManager) startWebhooks(ctx context.Context, shutdownSignal chan 
 	return nil
 }
 
-func handleWebhook(ctx context.Context, r *mux.Router, path string, wh http.Handler) {
+// handleWebhook registers wh at path with the admission deadline applied inside the metrics
+// wrapper, so a request that overruns is recorded on nvca_webhook_requests_total as a 503
+// rather than disappearing into the router-level timeout.
+func handleWebhook(ctx context.Context, r *mux.Router, path string, wh http.Handler, timeout time.Duration) {
+	wh = http.TimeoutHandler(wh, timeout, admissionTimeoutBody)
 	wh = whmetrics.FromContext(ctx).InstrumentedHook(path, wh)
 	r.Path(path).Handler(wh).Methods("POST")
 }
 
-func (m *webhookManager) startSecretInformer(ctx context.Context,
-	resyncPeriod time.Duration,
-	reloadSignal chan struct{},
-) error {
+type secretCertWatcher struct {
+	cfg          nvcaconfig.Config
+	k8sClient    kubernetes.Interface
+	resyncPeriod time.Duration
+
+	certMu            sync.RWMutex
+	currentCert       *tls.Certificate
+	cachedKeyPEMBlock []byte
+}
+
+func newSecretCertWatcher(cfg nvcaconfig.Config, k8sClient kubernetes.Interface) *secretCertWatcher {
+	return &secretCertWatcher{
+		cfg:          cfg,
+		k8sClient:    k8sClient,
+		resyncPeriod: resync,
+	}
+}
+
+// GetCertificate fetches the currently loaded certificate, which may be nil.
+func (w *secretCertWatcher) GetCertificate(_ *tls.ClientHelloInfo) (*tls.Certificate, error) {
+	w.certMu.RLock()
+	defer w.certMu.RUnlock()
+	return w.currentCert, nil
+}
+
+func (w *secretCertWatcher) Start(ctx context.Context) error {
 	log := core.GetLogger(ctx)
 
 	f := informers.NewSharedInformerFactoryWithOptions(
-		m.k8sClient,
-		resyncPeriod,
-		informers.WithNamespace(m.namespace),
+		w.k8sClient,
+		w.resyncPeriod,
+		informers.WithNamespace(w.cfg.Agent.SystemNamespace),
 		informers.WithTweakListOptions(func(lo *metav1.ListOptions) {
-			lo.FieldSelector = fields.OneTermEqualSelector(metav1.ObjectNameField, m.cfg.Webhook.TLSSecretName).String()
+			lo.FieldSelector = fields.OneTermEqualSelector(metav1.ObjectNameField, w.cfg.Webhook.TLSSecretName).String()
 		}),
 	)
 
+	whmetrics := whmetrics.FromContext(ctx)
+
 	handleSecret := func(sec *v1.Secret) error {
-		m.certMu.Lock()
-		defer m.certMu.Unlock()
-
-		for _, filePath := range []string{m.cfg.Webhook.TLSCertFile, m.cfg.Webhook.TLSKeyFile} {
+		for _, filePath := range []string{w.cfg.Webhook.TLSCertFile, w.cfg.Webhook.TLSKeyFile} {
 			fileName := filepath.Base(filePath)
-
-			log.WithField("file", fileName).Info("Updating TLS file")
 
 			fileData, ok := sec.Data[fileName]
 			if !ok {
+				whmetrics.ReadCertificateErrors.Inc()
 				return fmt.Errorf("key %s not found", fileName)
 			}
 			if len(fileData) == 0 {
+				whmetrics.ReadCertificateErrors.Inc()
 				return fmt.Errorf("key %s has empty data", fileName)
-			}
-
-			tmpFile, err := os.CreateTemp(filepath.Dir(filePath), "*."+fileName)
-			if err != nil {
-				return err
-			}
-			defer tmpFile.Close()
-
-			if _, err := io.Copy(tmpFile, bytes.NewReader(fileData)); err != nil {
-				return err
-			}
-
-			if err := os.Rename(tmpFile.Name(), filePath); err != nil {
-				return err
 			}
 		}
 
-		reloadSignal <- struct{}{}
+		whmetrics.ReadCertificateTotal.Inc()
+		certPEMBlock := sec.Data[filepath.Base(w.cfg.Webhook.TLSCertFile)]
+		keyPEMBlock := sec.Data[filepath.Base(w.cfg.Webhook.TLSKeyFile)]
+
+		cert, err := tls.X509KeyPair(certPEMBlock, keyPEMBlock)
+		if err != nil {
+			whmetrics.ReadCertificateErrors.Inc()
+			return err
+		}
+
+		w.certMu.Lock()
+		if w.currentCert != nil &&
+			bytes.Equal(w.currentCert.Certificate[0], cert.Certificate[0]) &&
+			bytes.Equal(w.cachedKeyPEMBlock, keyPEMBlock) {
+			log.Debug("TLS certificate already cached")
+			w.certMu.Unlock()
+			return nil
+		}
+		w.currentCert = &cert
+		w.cachedKeyPEMBlock = keyPEMBlock
+		log.Info("Updated current TLS certificate")
+		w.certMu.Unlock()
 
 		return nil
 	}
 
 	inf := f.Core().V1().Secrets().Informer()
 	_, err := inf.AddEventHandler(&cache.ResourceEventHandlerFuncs{
-		AddFunc: func(obj interface{}) {
+		AddFunc: func(obj any) {
 			sec, ok := obj.(*v1.Secret)
 			if !ok {
-				log.Errorf("Wrong object in Secret informer Add handler: %v", obj)
+				log.Errorf("Wrong object type in Secret informer Add handler: %T", obj)
 				return
 			}
 
 			log.Infof("Got new TLS Secret %s", sec.Name)
 
 			if err := handleSecret(sec); err != nil {
-				log.WithError(err).Error("Update TLS files")
+				log.WithError(err).Error("Update TLS data")
 			}
 		},
-		UpdateFunc: func(oldObj, newObj interface{}) {
-			oldSec, ok := oldObj.(*v1.Secret)
-			if !ok {
-				log.Errorf("Wrong old object in Secret informer Update handler: %v", oldObj)
-				return
-			}
+		UpdateFunc: func(_, newObj any) {
 			newSec, ok := newObj.(*v1.Secret)
 			if !ok {
-				log.Errorf("Wrong new object in Secret informer Update handler: %v", newObj)
-				return
-			}
-
-			// Ignore non-data-related changes to the Secret.
-			if cmp.Equal(oldSec.Data, newSec.Data, cmpopts.EquateEmpty()) {
+				log.Errorf("Wrong new object type in Secret informer Update handler: %T", newObj)
 				return
 			}
 
 			log.Infof("Got TLS Secret %s update", newSec.Name)
 
 			if err := handleSecret(newSec); err != nil {
-				log.WithError(err).Error("Update TLS files")
+				log.WithError(err).Error("Update TLS data")
 			}
 		},
 	})
@@ -521,8 +580,6 @@ func (m *webhookManager) startSecretInformer(ctx context.Context,
 		log.WithError(err).Error("failed to add event handler for Secrets")
 		return err
 	}
-
-	log.Infof("Starting TLS Secret %s informer", m.cfg.Webhook.TLSSecretName)
 
 	f.Start(ctx.Done())
 
@@ -532,6 +589,16 @@ func (m *webhookManager) startSecretInformer(ctx context.Context,
 		log.Error("Informer cache sync timed out")
 		return fmt.Errorf("timeout while waiting for secret informer sync")
 	}
+
+	// After cache sync, the certificate must be available.
+	// Returning an error will cause the webhook container to restart until the TLS secret is present.
+	if currentCert, _ := w.GetCertificate(nil); currentCert == nil {
+		return fmt.Errorf("TLS certificate not found")
+	}
+
+	log.Info("TLS Secret watcher initialized")
+
+	<-ctx.Done()
 
 	return nil
 }

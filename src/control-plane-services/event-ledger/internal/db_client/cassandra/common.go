@@ -24,8 +24,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/NVIDIA/nvcf/src/control-plane-services/event-ledger/internal/observability/common"
-	"github.com/NVIDIA/nvcf/src/control-plane-services/event-ledger/internal/observability/logging"
+	"github.com/dsx-ai-factory/nvcf/src/control-plane-services/event-ledger/internal/observability/common"
+	"github.com/dsx-ai-factory/nvcf/src/control-plane-services/event-ledger/internal/observability/logging"
 	"github.com/gocql/gocql"
 	"github.com/uptrace/opentelemetry-go-extra/otelzap"
 	"go.opentelemetry.io/otel"
@@ -35,11 +35,11 @@ import (
 
 	sq "github.com/Masterminds/squirrel"
 
-	"github.com/NVIDIA/nvcf/src/control-plane-services/event-ledger/common/core/types"
-	"github.com/NVIDIA/nvcf/src/control-plane-services/event-ledger/internal/config"
-	"github.com/NVIDIA/nvcf/src/control-plane-services/event-ledger/internal/configutil"
-	"github.com/NVIDIA/nvcf/src/control-plane-services/event-ledger/internal/data_access"
-	"github.com/NVIDIA/nvcf/src/control-plane-services/event-ledger/pkg/constants"
+	"github.com/dsx-ai-factory/nvcf/src/control-plane-services/event-ledger/common/core/types"
+	"github.com/dsx-ai-factory/nvcf/src/control-plane-services/event-ledger/internal/config"
+	"github.com/dsx-ai-factory/nvcf/src/control-plane-services/event-ledger/internal/configutil"
+	"github.com/dsx-ai-factory/nvcf/src/control-plane-services/event-ledger/internal/data_access"
+	"github.com/dsx-ai-factory/nvcf/src/control-plane-services/event-ledger/pkg/constants"
 )
 
 // isConnectionError checks if the error is related to connection issues
@@ -435,10 +435,15 @@ var _ data_access.DBHandler = (*CassandraHandler)(nil)
 var _ data_access.DBHandlerV2 = (*CassandraHandler)(nil)
 
 type CassandraHandler struct {
-	session *gocql.Session
-	logger  *otelzap.Logger
-	cluster *gocql.ClusterConfig // Store cluster config for session recreation
-	mutex   sync.RWMutex         // Protect session recreation
+	session     *gocql.Session
+	logger      *otelzap.Logger
+	cluster     *gocql.ClusterConfig // Store cluster config for session recreation
+	mutex       sync.RWMutex         // Protect session recreation
+	v3Retention config.V3Config
+}
+
+func (c *CassandraHandler) ConfigureV3Retention(cfg config.V3Config) {
+	c.v3Retention = cfg.WithDefaults()
 }
 
 // OTelQueryObserver Custom Query Observer for OpenTelemetry
@@ -481,7 +486,32 @@ func NewCassandraProvider(logger *otelzap.Logger) *CassandraProvider {
 	return &CassandraProvider{logger: logger}
 }
 
+func validateCassandraTLSConfig(cassandraConfig config.CassandraConfig) error {
+	pathConfigured := cassandraConfig.PubKeyPath != "" ||
+		cassandraConfig.PrivKeyPath != "" ||
+		cassandraConfig.CACertPath != ""
+	base64Configured := cassandraConfig.PubKeyB64 != "" ||
+		cassandraConfig.PrivKeyB64 != "" ||
+		cassandraConfig.CACertB64 != ""
+
+	if pathConfigured && base64Configured {
+		return fmt.Errorf("cassandra TLS configuration cannot mix file paths and base64 values")
+	}
+	if pathConfigured && (cassandraConfig.PubKeyPath == "" || cassandraConfig.PrivKeyPath == "") {
+		return fmt.Errorf("cassandra TLS file configuration requires both pub-key-path and priv-key-path")
+	}
+	if base64Configured && (cassandraConfig.PubKeyB64 == "" || cassandraConfig.PrivKeyB64 == "") {
+		return fmt.Errorf("cassandra TLS base64 configuration requires both pub-key-b64 and priv-key-b64")
+	}
+
+	return nil
+}
+
 func (p *CassandraProvider) NewConnection(config config.DBConfig) (data_access.DBHandler, error) {
+	if err := validateCassandraTLSConfig(config.CassandraConfig); err != nil {
+		return nil, err
+	}
+
 	cluster := gocql.NewCluster()
 	cluster.Hosts = config.CassandraConfig.Hosts
 	cluster.Port = config.CassandraConfig.Port
@@ -501,6 +531,10 @@ func (p *CassandraProvider) NewConnection(config config.DBConfig) (data_access.D
 	default:
 		cluster.Consistency = gocql.LocalQuorum
 	}
+	// LWT (IF NOT EXISTS) uses serial consistency for Paxos coordination.
+	// LOCAL_SERIAL keeps Paxos within the local datacenter, avoiding
+	// cross-region round-trips that make LWT writes expensive in non-US regions.
+	cluster.SerialConsistency = gocql.LocalSerial
 
 	if config.CassandraConfig.Username != "" && config.CassandraConfig.Password != "" {
 		cluster.Authenticator = gocql.PasswordAuthenticator{
@@ -510,17 +544,24 @@ func (p *CassandraProvider) NewConnection(config config.DBConfig) (data_access.D
 	}
 	if config.CassandraConfig.PubKeyPath != "" && config.CassandraConfig.PrivKeyPath != "" {
 		cluster.SslOpts = &gocql.SslOptions{
-			CertPath: config.CassandraConfig.PubKeyPath,
-			KeyPath:  config.CassandraConfig.PrivKeyPath,
+			CertPath:               config.CassandraConfig.PubKeyPath,
+			KeyPath:                config.CassandraConfig.PrivKeyPath,
+			CaPath:                 config.CassandraConfig.CACertPath,
+			EnableHostVerification: !config.CassandraConfig.InsecureSkipVerify,
 		}
 	} else if config.CassandraConfig.PubKeyB64 != "" && config.CassandraConfig.PrivKeyB64 != "" {
-		sslOpts, err := configutil.GetTLSConfigFromBase64(config.CassandraConfig.PubKeyB64, config.CassandraConfig.PrivKeyB64, config.CassandraConfig.InsecureSkipVerify)
+		sslOpts, err := configutil.GetTLSConfigFromBase64(
+			config.CassandraConfig.PubKeyB64,
+			config.CassandraConfig.PrivKeyB64,
+			config.CassandraConfig.CACertB64,
+			config.CassandraConfig.InsecureSkipVerify,
+		)
 		if err != nil {
-			p.logger.Warn("failed to create tls config", zap.Error(err))
-			return nil, err
+			return nil, fmt.Errorf("create Cassandra TLS config: %w", err)
 		}
 		cluster.SslOpts = &gocql.SslOptions{
-			Config: sslOpts,
+			Config:                 sslOpts,
+			EnableHostVerification: !config.CassandraConfig.InsecureSkipVerify,
 		}
 	}
 

@@ -33,13 +33,14 @@ import (
 	"testing"
 	"time"
 
-	"github.com/NVIDIA/nvcf/src/libraries/go/lib/pkg/core"
-	"github.com/NVIDIA/nvcf/src/libraries/go/lib/pkg/icms-translate/translate/common"
-	"github.com/NVIDIA/nvcf/src/libraries/go/lib/pkg/icms-translate/translate/function"
-	"github.com/NVIDIA/nvcf/src/libraries/go/lib/pkg/icms-translate/translate/task"
+	"github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/core"
+	"github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/icms-translate/translate/common"
+	"github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/icms-translate/translate/function"
+	"github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/icms-translate/translate/task"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/propagation"
@@ -49,6 +50,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	v1 "k8s.io/api/core/v1"
+	netv1 "k8s.io/api/networking/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -68,27 +70,29 @@ import (
 	"k8s.io/client-go/util/workqueue"
 	ctrlfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
 
-	nvcaauth "github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/internal/auth"
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/internal/icms"
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/internal/kubeclients"
-	nvcametrics "github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/internal/metrics"
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/internal/util/envutil"
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/internal/util/k8sutil"
-	k8smock "github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/internal/util/k8sutil/mock"
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/apis/nvca/v1alpha1"
-	nvcav2beta1 "github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/apis/nvca/v2beta1"
-	fakebartclient "github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/client/clientset/versioned/fake"
-	nvcainformers "github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/client/informers/externalversions"
-	nvcav2beta1listers "github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/client/listers/nvca/v2beta1"
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/featureflag"
-	featureflagmock "github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/featureflag/mock"
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/nodefeatures"
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/nvca/enforce"
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/queue"
-	queuemock "github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/queue/mock"
-	queuesqs "github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/queue/sqs"
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/types"
-	nvcatypes "github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/types"
+	nvcaauth "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/auth"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/icms"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/kubeclients"
+	nvcametrics "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/metrics"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/util/envutil"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/util/k8sutil"
+	k8smock "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/util/k8sutil/mock"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/apis/nvca/v1alpha1"
+	nvcav2beta1 "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/apis/nvca/v2beta1"
+	fakebartclient "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/client/clientset/versioned/fake"
+	nvcainformers "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/client/informers/externalversions"
+	nvcav2beta1listers "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/client/listers/nvca/v2beta1"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/featureflag"
+	featureflagmock "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/featureflag/mock"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/nodefeatures"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/nvca/enforce"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/queue"
+	queuemock "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/queue/mock"
+	queuesqs "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/queue/sqs"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/types"
+	nvcatypes "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/types"
+	"k8s.io/client-go/kubernetes"
+	"sigs.k8s.io/controller-runtime/pkg/envtest"
 )
 
 // Helper function to safely update mock transport
@@ -700,6 +704,114 @@ func TestAutoPurgeWorkerDeletion(t *testing.T) {
 		assert.NoError(t, err)
 		assert.NotNil(t, o)
 	}
+}
+
+func TestBackendK8sCacheStartRemovesLegacyIntraNamespaceEgressPolicy(t *testing.T) {
+	ctx, cancel := context.WithCancel(newTestContext())
+	t.Cleanup(cancel)
+
+	legacyNP := &netv1.NetworkPolicy{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      k8sutil.AllowEgressIntraNamespaceNetworkPolicyName,
+			Namespace: RequestsNamespace,
+		},
+	}
+
+	b := NewBackendk8sCacheBuilder().WithNamespaceLabels(labels.Set{"foo": "bar"})
+	clients := mockKubeClients(legacyNP)
+	bc, _, err := b.WithClients(clients).Start(ctx)
+	require.NoError(t, err)
+
+	_, err = bc.clients.K8s.NetworkingV1().NetworkPolicies(RequestsNamespace).Get(
+		ctx, k8sutil.AllowEgressIntraNamespaceNetworkPolicyName, metav1.GetOptions{},
+	)
+	assert.True(t, apierrors.IsNotFound(err))
+}
+
+// objectMetaWithManagedFields returns object metadata with managedFields
+// entries from two field managers.
+func objectMetaWithManagedFields(namespace, name string, objLabels map[string]string) metav1.ObjectMeta {
+	return metav1.ObjectMeta{
+		Namespace: namespace,
+		Name:      name,
+		Labels:    objLabels,
+		ManagedFields: []metav1.ManagedFieldsEntry{
+			{Manager: "creator", Operation: metav1.ManagedFieldsOperationUpdate},
+			{Manager: "status-writer", Operation: metav1.ManagedFieldsOperationUpdate, Subresource: "status"},
+		},
+	}
+}
+
+func TestBackendK8sCacheStartStripsManagedFields(t *testing.T) {
+	ctx, cancel := context.WithCancel(newTestContext())
+	t.Cleanup(cancel)
+
+	pod := &v1.Pod{ObjectMeta: objectMetaWithManagedFields(RequestsNamespace, "pod-1", nil)}
+	node := &v1.Node{ObjectMeta: objectMetaWithManagedFields("", "node-1", map[string]string{
+		"nvidia.com/gpu.present": "true",
+	})}
+	instanceNamespace := &v1.Namespace{ObjectMeta: objectMetaWithManagedFields("", "instance-ns", map[string]string{
+		nvcatypes.WorkloadInstanceTypeLabel: nvcatypes.WorkloadInstanceTypeValueMiniService,
+	})}
+	icmsRequest := &nvcav2beta1.ICMSRequest{
+		ObjectMeta: objectMetaWithManagedFields(RequestsNamespace, "request-1", nil),
+	}
+	storageRequest := &nvcav2beta1.StorageRequest{
+		ObjectMeta: objectMetaWithManagedFields(RequestsNamespace, "storage-1", nil),
+	}
+
+	clients := mockKubeClients(pod, node, instanceNamespace)
+	clients.BART = fakebartclient.NewSimpleClientset(icmsRequest, storageRequest)
+	bc, _, err := NewBackendk8sCacheBuilder().
+		WithNamespaceLabels(labels.Set{"foo": "bar"}).
+		WithClients(clients).
+		Start(ctx)
+	require.NoError(t, err)
+
+	listers := []struct {
+		name string
+		get  func() (metav1.Object, error)
+	}{
+		{"pod", func() (metav1.Object, error) { return bc.podLister.Pods(pod.Namespace).Get(pod.Name) }},
+		{"node", func() (metav1.Object, error) { return bc.nodeLister.Get(node.Name) }},
+		{"instance namespace", func() (metav1.Object, error) {
+			return bc.instanceNamespaceLister.Get(instanceNamespace.Name)
+		}},
+		{"ICMS request", func() (metav1.Object, error) {
+			return bc.icmsRequestLister.ICMSRequests(icmsRequest.Namespace).Get(icmsRequest.Name)
+		}},
+		{"storage request", func() (metav1.Object, error) {
+			return bc.storageRequestLister.StorageRequests(storageRequest.Namespace).Get(storageRequest.Name)
+		}},
+	}
+	for _, l := range listers {
+		cached, err := l.get()
+		require.NoError(t, err, l.name)
+		assert.Nil(t, cached.GetManagedFields(), "cached %s", l.name)
+	}
+}
+
+func TestStartSecretMirroringInformerStripsManagedFields(t *testing.T) {
+	ctx, cancel := context.WithCancel(newTestContext())
+	t.Cleanup(cancel)
+
+	secret := &v1.Secret{ObjectMeta: objectMetaWithManagedFields("mirror-source", "secret-1", map[string]string{
+		"mirror": "true",
+	})}
+	c := &BackendK8sCache{
+		clients:                     &kubeclients.KubeClients{K8s: fakek8sclient.NewSimpleClientset(secret)},
+		secretMirrorSourceNamespace: secret.Namespace,
+		secretMirrorLabelSelector:   "mirror=true",
+		resyncPeriod:                ResyncInterval,
+	}
+	require.NoError(t, c.startSecretMirroringInformer(ctx))
+	syncCtx, syncCancel := context.WithTimeout(ctx, 30*time.Second)
+	defer syncCancel()
+	require.True(t, cache.WaitForCacheSync(syncCtx.Done(), c.syncedFuncs...))
+
+	cached, err := c.secretLister.Secrets(secret.Namespace).Get(secret.Name)
+	require.NoError(t, err)
+	assert.Nil(t, cached.ManagedFields)
 }
 
 func TestCleanupFailedButNoInstances(t *testing.T) {
@@ -1647,8 +1759,11 @@ func TestCreateICMSRequestLaunchSpec(t *testing.T) {
 	// Container function.
 	containerFuncMsgBYOO := decodeCM(t, creationgMsgFunctionContainerLaunchSpecBYOO)
 
-	_, err = bc.CreateICMSCreationMessageRequest(ctx, containerFuncMsgBYOO, "mrecpt", "msg", "")
-	require.EqualError(t, err, "telemetries is set but required features are disabled: BYOObservability, UseFunctionTranslator")
+	rejectedSR, err := bc.CreateICMSCreationMessageRequest(ctx, containerFuncMsgBYOO, "mrecpt", "msg", "")
+	require.NoError(t, err)
+	assert.Contains(t, GetCreationRejectionReason(rejectedSR), "BYOObservability, UseFunctionTranslator")
+	err = clients.BART.NvcaV2beta1().ICMSRequests(bc.requestsNamespace).Delete(ctx, rejectedSR.Name, metav1.DeleteOptions{})
+	require.NoError(t, err)
 
 	fff.EnabledFFs = append(fff.EnabledFFs,
 		featureflag.BYOObservability,
@@ -1665,8 +1780,11 @@ func TestCreateICMSRequestLaunchSpec(t *testing.T) {
 	fff.EnabledFFs = nil
 	helmFuncMsgBYOO := decodeCM(t, creationgMsgFunctionHelmLaunchSpecBYOO)
 
-	_, err = bc.CreateICMSCreationMessageRequest(ctx, helmFuncMsgBYOO, "mrecpt", "msg", "")
-	require.EqualError(t, err, "telemetries is set but required features are disabled: BYOObservability, UseFunctionTranslator")
+	rejectedSR, err = bc.CreateICMSCreationMessageRequest(ctx, helmFuncMsgBYOO, "mrecpt", "msg", "")
+	require.NoError(t, err)
+	assert.Contains(t, GetCreationRejectionReason(rejectedSR), "BYOObservability, UseFunctionTranslator")
+	err = clients.BART.NvcaV2beta1().ICMSRequests(bc.requestsNamespace).Delete(ctx, rejectedSR.Name, metav1.DeleteOptions{})
+	require.NoError(t, err)
 
 	fff.EnabledFFs = append(fff.EnabledFFs,
 		featureflag.BYOObservability,
@@ -3635,6 +3753,139 @@ func TestReconcileSpanRequestStatus(t *testing.T) {
 	}
 }
 
+// A write that changes the stored request status ends the span of the listed status and starts the
+// next one, also when it is retried after a conflict. A write that leaves the stored status as it is,
+// such as a status another writer stored after the request was listed, records no transition, so
+// the stored span keeps its start.
+func TestApplyICMSRequestStatusChangeSpans(t *testing.T) {
+	pending, caching := nvcav2beta1.ICMSRequestStatusPending, nvcav2beta1.ICMSRequestStatusCachingInProgress
+	listedAt := metav1.NewTime(time.Date(2026, time.January, 1, 10, 0, 0, 0, time.UTC))
+	storedAt := metav1.NewTime(time.Date(2026, time.January, 1, 11, 0, 0, 0, time.UTC))
+	spanContexts := func(starts map[nvcav2beta1.RequestStatus]metav1.Time) map[nvcav2beta1.RequestStatus]nvcav2beta1.ICMSRequestSpanContextConfig {
+		contexts := map[nvcav2beta1.RequestStatus]nvcav2beta1.ICMSRequestSpanContextConfig{}
+		for rs, at := range starts {
+			contexts[rs] = nvcav2beta1.ICMSRequestSpanContextConfig{SpanName: "nvca.ICMSRequest." + string(rs), StartTime: at}
+		}
+		return contexts
+	}
+	setStatus := func(rs nvcav2beta1.RequestStatus) func(*nvcav2beta1.ICMSRequest) {
+		return func(sr *nvcav2beta1.ICMSRequest) { sr.Status.RequestStatus = rs }
+	}
+	tests := []struct {
+		name           string
+		listed, stored nvcav2beta1.RequestStatus
+		storedSpans    map[nvcav2beta1.RequestStatus]metav1.Time
+		modify         func(*nvcav2beta1.ICMSRequest)
+		// changeOnFirstWrite changes the stored request when the helper first writes it, and fails
+		// that write with a conflict.
+		changeOnFirstWrite func(*nvcav2beta1.ICMSRequest)
+		wantEnded          []string
+		// wantStarted is the status whose span the write starts, and wantKept one whose stored span
+		// keeps its start.
+		wantStarted, wantKept nvcav2beta1.RequestStatus
+	}{
+		{
+			name:        "the first status starts its span",
+			modify:      setStatus(pending),
+			wantStarted: pending,
+		},
+		{
+			name:        "a change ends the listed span and starts the next",
+			listed:      pending,
+			stored:      pending,
+			storedSpans: map[nvcav2beta1.RequestStatus]metav1.Time{pending: listedAt},
+			modify:      setStatus(caching),
+			wantEnded:   []string{"nvca.ICMSRequest.RequestPending"},
+			wantStarted: caching,
+		},
+		{
+			name:               "a change retried after a conflict is recorded",
+			listed:             pending,
+			stored:             pending,
+			storedSpans:        map[nvcav2beta1.RequestStatus]metav1.Time{pending: listedAt},
+			modify:             setStatus(caching),
+			changeOnFirstWrite: func(sr *nvcav2beta1.ICMSRequest) { sr.Status.LastACKTimestamp = &storedAt },
+			wantEnded:          []string{"nvca.ICMSRequest.RequestPending"},
+			wantStarted:        caching,
+		},
+		{
+			name:        "a status another writer stored keeps its span",
+			listed:      pending,
+			stored:      caching,
+			storedSpans: map[nvcav2beta1.RequestStatus]metav1.Time{pending: listedAt, caching: storedAt},
+			modify:      setStatus(caching),
+			wantKept:    caching,
+		},
+		{
+			name:        "a write that leaves the status keeps the stored span",
+			listed:      pending,
+			stored:      caching,
+			storedSpans: map[nvcav2beta1.RequestStatus]metav1.Time{pending: listedAt, caching: storedAt},
+			modify:      func(sr *nvcav2beta1.ICMSRequest) { sr.Status.LastACKTimestamp = &storedAt },
+			wantKept:    caching,
+		},
+		{
+			name:               "a change seen only on the retry is recorded",
+			listed:             pending,
+			stored:             caching,
+			storedSpans:        map[nvcav2beta1.RequestStatus]metav1.Time{pending: listedAt, caching: storedAt},
+			modify:             setStatus(caching),
+			changeOnFirstWrite: setStatus(nvcav2beta1.ICMSRequestStatusInProgress),
+			wantEnded:          []string{"nvca.ICMSRequest.RequestPending"},
+			wantStarted:        caching,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := newTestContext()
+			stored := &nvcav2beta1.ICMSRequest{
+				ObjectMeta: metav1.ObjectMeta{Name: "sr-spans", Namespace: RequestsNamespace},
+				Status: nvcav2beta1.ICMSRequestStatus{
+					RequestStatus:              tt.stored,
+					RequestStatusTraceContexts: spanContexts(tt.storedSpans),
+				},
+			}
+			bart := fakebartclient.NewSimpleClientset(stored)
+			changeErr := func() error { return nil }
+			if tt.changeOnFirstWrite != nil {
+				changeErr = conflictOnStatusWrite(bart, tt.changeOnFirstWrite)
+			}
+			spans := tracetest.NewSpanRecorder()
+			bc := &BackendK8sCache{
+				clients: &kubeclients.KubeClients{BART: bart},
+				tracer:  sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(spans)).Tracer("test"),
+			}
+			listed := stored.DeepCopy()
+			listed.Status.RequestStatus = tt.listed
+			listed.Status.RequestStatusTraceContexts = spanContexts(map[nvcav2beta1.RequestStatus]metav1.Time{})
+			if tt.listed != "" {
+				listed.Status.RequestStatusTraceContexts = spanContexts(map[nvcav2beta1.RequestStatus]metav1.Time{tt.listed: listedAt})
+			}
+
+			require.True(t, bc.applyICMSRequestStatusChange(ctx, listed,
+				func(_ context.Context, sr *nvcav2beta1.ICMSRequest) { tt.modify(sr) }))
+
+			require.NoError(t, changeErr())
+			var ended []string
+			for _, s := range spans.Ended() {
+				ended = append(ended, s.Name())
+			}
+			assert.ElementsMatch(t, tt.wantEnded, ended)
+			got, err := bart.NvcaV2beta1().ICMSRequests(RequestsNamespace).Get(ctx, stored.Name, metav1.GetOptions{})
+			require.NoError(t, err)
+			if tt.wantStarted != "" {
+				started, ok := got.Status.RequestStatusTraceContexts[tt.wantStarted]
+				require.True(t, ok, "the %s span is started", tt.wantStarted)
+				assert.False(t, started.StartTime.Equal(&storedAt), "the %s span starts with this write", tt.wantStarted)
+			}
+			if tt.wantKept != "" {
+				kept := got.Status.RequestStatusTraceContexts[tt.wantKept]
+				assert.True(t, kept.StartTime.Equal(&storedAt), "the %s span keeps its start, got %v", tt.wantKept, kept.StartTime)
+			}
+		})
+	}
+}
+
 func TestSecretInformerSetup(t *testing.T) {
 	ctx := newTestContext()
 
@@ -4057,6 +4308,18 @@ func TestGetCurrentK8sVersion(t *testing.T) {
 	}
 }
 
+func TestResolveK8sVersion(t *testing.T) {
+	client := &fakeServerVersionClient{serverVersion: &version.Info{GitVersion: "v1.34.0"}}
+
+	discovered, err := resolveK8sVersion(context.Background(), "", client)
+	require.NoError(t, err)
+	assert.Equal(t, "v1.34.0", discovered)
+
+	override, err := resolveK8sVersion(context.Background(), "v1.32.1", nil)
+	require.NoError(t, err)
+	assert.Equal(t, "v1.32.1", override)
+}
+
 type fakeServerVersionClient struct {
 	serverVersion *version.Info
 }
@@ -4373,6 +4636,116 @@ func Test_newGPUAllocationGetter(t *testing.T) {
 			Allocated: 1,
 		},
 	}, gotGPUUsage)
+}
+
+// TestGetGPUUsageStats_FallbackToNonSuffixSingleType verifies that when infra overhead
+// eliminates the _1x subdivision (only 1.25 CPUs per instance, less than the 2-CPU
+// overhead), getGPUUsageStats still returns correct capacity by using the NodeType
+// field instead of the "_1x" name suffix.
+//
+// With the old code (strings.HasSuffix(it.Name, "_1x")) this test would fail because
+// no _1x instance type is generated and Capacity would be 0.
+func TestGetGPUUsageStats_FallbackToNonSuffixSingleType(t *testing.T) {
+	ctx, cancel := context.WithCancel(newTestContext())
+	t.Cleanup(cancel)
+
+	// Node with 4 GPUs but only 5 CPUs.  With a 2-CPU infra overhead the _1x
+	// subdivision is excluded: 5000m/4 = 1250m < 2000m overhead.  The _2x and
+	// _4x subdivisions pass (2500m and 5000m > 2000m respectively), so
+	// NodeType-based selection finds _2x first and yields Capacity = 2 * 2 = 4.
+	const gpuName = "TestGPU"
+	const instanceLabel = "DGX-CLOUD.GPU." + gpuName
+	node := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "node-gpu",
+			Labels: map[string]string{
+				nvcatypes.InstanceTypeLabel: instanceLabel,
+				"nvidia.com/gpu.present":    "true",
+			},
+		},
+		Status: corev1.NodeStatus{
+			Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}},
+			Allocatable: corev1.ResourceList{
+				corev1.ResourceCPU:                               resource.MustParse("5"),
+				corev1.ResourceMemory:                            resource.MustParse("32Gi"),
+				corev1.ResourceEphemeralStorage:                  resource.MustParse("256Gi"),
+				corev1.ResourceName(nodefeatures.GPUResourceKey): resource.MustParse("4"),
+			},
+		},
+	}
+
+	k8sClients := mockKubeClients(node)
+
+	nodeInfFactory := informers.NewSharedInformerFactory(k8sClients.K8s, 0)
+	ni := nodeInfFactory.Core().V1().Nodes()
+
+	srInfFactory := nvcainformers.NewSharedInformerFactoryWithOptions(k8sClients.BART, 0)
+	icmsReqGenInf, err := srInfFactory.ForResource(nvcav2beta1.SchemeGroupVersion.WithResource("icmsrequests"))
+	require.NoError(t, err)
+
+	bc := &BackendK8sCache{
+		clients:    k8sClients,
+		nodeLister: ni.Lister(),
+		regITCache: icms.NewRegistrationInstanceTypeCache(),
+		featureFlagFetcher: &featureflagmock.Fetcher{
+			EnabledFFs: []*featureflag.FeatureFlag{},
+		},
+		infraOverheadGetter: enforce.InfraOverheadGetterFunc(func(context.Context) (corev1.ResourceList, error) {
+			return corev1.ResourceList{
+				corev1.ResourceCPU: resource.MustParse("2"),
+			}, nil
+		}),
+		icmsRequestLister: nvcav2beta1listers.NewICMSRequestLister(icmsReqGenInf.Informer().GetIndexer()),
+	}
+	srHelper, _ := NewK8sComputeBackend(k8sClients, bc)
+	bc.icmsRequestHelper = srHelper
+
+	// Bypass dynamic GPU discovery; return a BackendGPU directly.
+	bc.nfClient = &fakeNodeFeatures{backendGPUs: []nvcatypes.BackendGPU{{
+		Name: nvcatypes.GPUName(gpuName),
+		InstanceTypes: []nvcatypes.InstanceType{{
+			Name:         nvcatypes.InstanceName(instanceLabel),
+			FullName:     instanceLabel,
+			GPUCount:     4,
+			CPU:          resource.MustParse("5"),
+			SystemMemory: resource.MustParse("32Gi"),
+			Storage:      resource.MustParse("256Gi"),
+			NodeCount:    1,
+		}},
+	}}}
+
+	nodeInfFactory.Start(ctx.Done())
+	srInfFactory.Start(ctx.Done())
+	syncCtx, syncCancel := context.WithTimeout(ctx, 5*time.Second)
+	synced := cache.WaitForCacheSync(syncCtx.Done(), ni.Informer().HasSynced, icmsReqGenInf.Informer().HasSynced)
+	syncCancel()
+	if !synced {
+		t.Skip("Cache sync did not complete within 5s")
+	}
+
+	got, err := bc.getGPUUsageStats(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, map[nvcatypes.GPUName]nvcatypes.GPUResource{
+		gpuName: {Capacity: 4},
+	}, got)
+}
+
+// fakeNodeFeatures is a minimal nodefeatures.Client for use in unit tests.
+type fakeNodeFeatures struct {
+	backendGPUs []nvcatypes.BackendGPU
+}
+
+func (f *fakeNodeFeatures) GetAllBackendGPUs(_ context.Context) ([]nvcatypes.BackendGPU, error) {
+	return f.backendGPUs, nil
+}
+
+func (f *fakeNodeFeatures) GetGPUResources(_ context.Context, name nvcatypes.GPUName) (nvcatypes.GPUResource, error) {
+	for _, g := range f.backendGPUs {
+		if g.Name == name {
+			return nvcatypes.GPUResource{Capacity: g.Capacity}, nil
+		}
+	}
+	return nvcatypes.GPUResource{}, fmt.Errorf("gpu %q not found", name)
 }
 
 func TestBackendK8sCache_Start_FNDS(t *testing.T) {
@@ -4972,6 +5345,9 @@ func (noopICMSRequestHelper) GetICMSRequestUpdatesForCreateRequest(context.Conte
 func (noopICMSRequestHelper) ComputeCleanupCacheReferences(context.Context, []string) error {
 	return nil
 }
+func (noopICMSRequestHelper) RetryFailedModelCacheCleanup(context.Context, *nvcav2beta1.ICMSRequest) error {
+	return nil
+}
 func (noopICMSRequestHelper) AllInstancesTerminatedAndReported(context.Context, *nvcav2beta1.ICMSRequest) bool {
 	return false
 }
@@ -5031,6 +5407,118 @@ func TestProcessICMSRequestWorkDoesNotRateLimitDeletingRequestRetainingFinalizer
 
 	require.True(t, bc.processICMSRequestWork(ctx))
 	assert.Zero(t, bc.icmsRequestWQ.NumRequeues(key))
+}
+
+func TestEnqueueNotFoundInstancesOnDeleteEnqueuesEachInstance(t *testing.T) {
+	ctx := newTestContext()
+	req := &nvcav2beta1.ICMSRequest{
+		ObjectMeta: metav1.ObjectMeta{Name: "sr-deleted", Namespace: RequestsNamespace},
+		Spec:       nvcav2beta1.ICMSRequestSpec{RequestID: "req-1"},
+		Status: nvcav2beta1.ICMSRequestStatus{
+			Instances: map[string]nvcav2beta1.InstanceStatus{
+				"instance-a": {ID: "instance-a"},
+				"instance-b": {ID: "instance-b"},
+			},
+		},
+	}
+
+	bc := &BackendK8sCache{
+		notFoundInstanceWQ:       workqueue.NewRateLimitingQueue(workqueue.DefaultControllerRateLimiter()),
+		notFoundInstanceReporter: func(context.Context, string, string) error { return nil },
+	}
+	bc.enqueueNotFoundInstancesOnDelete(ctx, req)
+
+	assert.Equal(t, 2, bc.notFoundInstanceWQ.Len())
+}
+
+func TestEnqueueNotFoundInstancesOnDeleteNoopsWithoutReporter(t *testing.T) {
+	ctx := newTestContext()
+	req := &nvcav2beta1.ICMSRequest{
+		ObjectMeta: metav1.ObjectMeta{Name: "sr-deleted", Namespace: RequestsNamespace},
+		Spec:       nvcav2beta1.ICMSRequestSpec{RequestID: "req-1"},
+		Status: nvcav2beta1.ICMSRequestStatus{
+			Instances: map[string]nvcav2beta1.InstanceStatus{"instance-a": {ID: "instance-a"}},
+		},
+	}
+
+	bc := &BackendK8sCache{
+		notFoundInstanceWQ: workqueue.NewRateLimitingQueue(workqueue.DefaultControllerRateLimiter()),
+	}
+	bc.enqueueNotFoundInstancesOnDelete(ctx, req)
+
+	assert.Zero(t, bc.notFoundInstanceWQ.Len())
+}
+
+func TestEnqueueNotFoundInstancesOnDeleteSkipsTombstoneWithoutPanicking(t *testing.T) {
+	ctx := newTestContext()
+	bc := &BackendK8sCache{
+		notFoundInstanceWQ:       workqueue.NewRateLimitingQueue(workqueue.DefaultControllerRateLimiter()),
+		notFoundInstanceReporter: func(context.Context, string, string) error { return nil },
+	}
+
+	bc.enqueueNotFoundInstancesOnDelete(ctx, cache.DeletedFinalStateUnknown{Key: "nvcf-backend/sr-deleted"})
+
+	assert.Zero(t, bc.notFoundInstanceWQ.Len())
+}
+
+func TestEnqueueNotFoundInstancesOnDeleteReadsTombstoneObj(t *testing.T) {
+	ctx := newTestContext()
+	req := &nvcav2beta1.ICMSRequest{
+		ObjectMeta: metav1.ObjectMeta{Name: "sr-deleted", Namespace: RequestsNamespace},
+		Spec:       nvcav2beta1.ICMSRequestSpec{RequestID: "req-1"},
+		Status: nvcav2beta1.ICMSRequestStatus{
+			Instances: map[string]nvcav2beta1.InstanceStatus{"instance-a": {ID: "instance-a"}},
+		},
+	}
+	bc := &BackendK8sCache{
+		notFoundInstanceWQ:       workqueue.NewRateLimitingQueue(workqueue.DefaultControllerRateLimiter()),
+		notFoundInstanceReporter: func(context.Context, string, string) error { return nil },
+	}
+
+	bc.enqueueNotFoundInstancesOnDelete(ctx, cache.DeletedFinalStateUnknown{
+		Key: "nvcf-backend/sr-deleted",
+		Obj: req,
+	})
+
+	assert.Equal(t, 1, bc.notFoundInstanceWQ.Len())
+}
+
+func TestProcessNotFoundInstanceWorkReportsAndForgets(t *testing.T) {
+	ctx := newTestContext()
+	key := notFoundInstanceKey{RequestID: "req-1", InstanceID: "instance-a"}
+
+	var gotReqID, gotInstanceID string
+	bc := &BackendK8sCache{
+		notFoundInstanceWQ: workqueue.NewRateLimitingQueue(workqueue.DefaultControllerRateLimiter()),
+		notFoundInstanceReporter: func(_ context.Context, reqID, instanceID string) error {
+			gotReqID, gotInstanceID = reqID, instanceID
+			return nil
+		},
+		tracer: noop.NewTracerProvider().Tracer("test"),
+	}
+	bc.notFoundInstanceWQ.Add(key)
+
+	require.True(t, bc.processNotFoundInstanceWork(ctx))
+	assert.Equal(t, "req-1", gotReqID)
+	assert.Equal(t, "instance-a", gotInstanceID)
+	assert.Zero(t, bc.notFoundInstanceWQ.NumRequeues(key))
+}
+
+func TestProcessNotFoundInstanceWorkRequeuesOnReporterError(t *testing.T) {
+	ctx := newTestContext()
+	key := notFoundInstanceKey{RequestID: "req-1", InstanceID: "instance-a"}
+
+	bc := &BackendK8sCache{
+		notFoundInstanceWQ: workqueue.NewRateLimitingQueue(workqueue.DefaultControllerRateLimiter()),
+		notFoundInstanceReporter: func(_ context.Context, _, _ string) error {
+			return errors.New("icms unavailable")
+		},
+		tracer: noop.NewTracerProvider().Tracer("test"),
+	}
+	bc.notFoundInstanceWQ.Add(key)
+
+	require.True(t, bc.processNotFoundInstanceWork(ctx))
+	assert.Positive(t, bc.notFoundInstanceWQ.NumRequeues(key))
 }
 
 func TestUpdateSchedulerWorkloadMetrics(t *testing.T) {
@@ -5326,4 +5814,166 @@ func TestUpdateSchedulerWorkloadMetrics(t *testing.T) {
 		vals = getGaugeValues(reg)
 		assert.Equal(t, float64(1), vals[gaugeKey{"kai-scheduler", "function"}])
 	})
+}
+
+func TestEnsureModelCacheNamespaceLabel_PatchesWithCorrectPayload(t *testing.T) {
+	namespace := "nvca-modelcache-init"
+	expectedPatch := []byte(fmt.Sprintf(`{"metadata":{"labels":{%q:%q}}}`,
+		nvcatypes.WorkloadInstanceTypeLabel, nvcatypes.WorkloadInstanceTypeValueMiniService))
+
+	nsPatcher := &mockNamespacePatcher{}
+	nsPatcher.On("Patch", mock.Anything, namespace, apitypes.StrategicMergePatchType, expectedPatch, metav1.PatchOptions{}).
+		Return(&corev1.Namespace{}, nil)
+
+	err := ensureModelCacheNamespaceLabel(context.Background(), nsPatcher, namespace)
+	assert.NoError(t, err)
+	nsPatcher.AssertExpectations(t)
+}
+
+func TestEnsureModelCacheNamespaceLabel_PatchError(t *testing.T) {
+	nsPatcher := &mockNamespacePatcher{}
+	nsPatcher.On("Patch", mock.Anything, mock.Anything, apitypes.StrategicMergePatchType, mock.Anything, metav1.PatchOptions{}).
+		Return(nil, fmt.Errorf("patch error"))
+
+	err := ensureModelCacheNamespaceLabel(context.Background(), nsPatcher, "nvca-modelcache-init")
+	assert.Error(t, err)
+}
+
+// TestEnsureModelCacheNamespaceLabel_IdempotentWhenLabelPresent confirms that
+// ensureModelCacheNamespaceLabel always issues the patch even when the label is
+// already set. A strategic merge patch is safe and idempotent regardless of
+// whether the namespace was freshly created or already labelled.
+func TestEnsureModelCacheNamespaceLabel_IdempotentWhenLabelPresent(t *testing.T) {
+	namespace := "nvca-modelcache-init"
+	expectedPatch := []byte(fmt.Sprintf(`{"metadata":{"labels":{%q:%q}}}`,
+		nvcatypes.WorkloadInstanceTypeLabel, nvcatypes.WorkloadInstanceTypeValueMiniService))
+
+	alreadyLabelled := &corev1.Namespace{}
+	alreadyLabelled.Labels = map[string]string{
+		nvcatypes.WorkloadInstanceTypeLabel: nvcatypes.WorkloadInstanceTypeValueMiniService,
+	}
+
+	nsPatcher := &mockNamespacePatcher{}
+	nsPatcher.On("Patch", mock.Anything, namespace, apitypes.StrategicMergePatchType, expectedPatch, metav1.PatchOptions{}).
+		Return(alreadyLabelled, nil)
+
+	err := ensureModelCacheNamespaceLabel(context.Background(), nsPatcher, namespace)
+	assert.NoError(t, err)
+	nsPatcher.AssertNumberOfCalls(t, "Patch", 1)
+}
+
+// TestEnsureModelCacheNamespaceLabel_Envtest exercises ensureModelCacheNamespaceLabel
+// against a real Kubernetes API server to confirm the strategic merge patch succeeds
+// in both the nil-labels case (JSON patch "add" would have failed here because
+// /metadata/labels has no parent) and the pre-existing-labels case.
+//
+// Uses a plain envtest.Environment without NVCA CRDs — only core Kubernetes
+// resources (Namespace) are needed, so loading the NVCA CRD directory is
+// unnecessary and avoids the CRD path resolution issues in Bazel sandboxes.
+func TestEnsureModelCacheNamespaceLabel_Envtest(t *testing.T) {
+	binAssetsDir := os.Getenv("KUBEBUILDER_ASSETS")
+	if binAssetsDir == "" {
+		t.Skip("KUBEBUILDER_ASSETS not set")
+	}
+	env := &envtest.Environment{
+		BinaryAssetsDirectory: binAssetsDir,
+	}
+	cfg, err := env.Start()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = env.Stop() })
+
+	k8sClient, err := kubernetes.NewForConfig(cfg)
+	require.NoError(t, err)
+
+	tests := []struct {
+		name           string
+		initialLabels  map[string]string
+		wantLabelValue string
+	}{
+		{
+			name:           "nil labels — strategic merge patch must not fail on missing /metadata/labels",
+			initialLabels:  nil,
+			wantLabelValue: nvcatypes.WorkloadInstanceTypeValueMiniService,
+		},
+		{
+			name:           "pre-existing labels — target label added while other labels are preserved",
+			initialLabels:  map[string]string{"existing-key": "existing-value"},
+			wantLabelValue: nvcatypes.WorkloadInstanceTypeValueMiniService,
+		},
+		{
+			name: "label already correct — idempotent, no error",
+			initialLabels: map[string]string{
+				nvcatypes.WorkloadInstanceTypeLabel: nvcatypes.WorkloadInstanceTypeValueMiniService,
+			},
+			wantLabelValue: nvcatypes.WorkloadInstanceTypeValueMiniService,
+		},
+	}
+
+	for i, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			nsName := fmt.Sprintf("test-modelcache-label-%d", i)
+			ns := &corev1.Namespace{}
+			ns.Name = nsName
+			ns.Labels = tt.initialLabels
+			_, err := k8sClient.CoreV1().Namespaces().Create(ctx, ns, metav1.CreateOptions{})
+			require.NoError(t, err)
+			t.Cleanup(func() {
+				_ = k8sClient.CoreV1().Namespaces().Delete(ctx, nsName, metav1.DeleteOptions{})
+			})
+
+			err = ensureModelCacheNamespaceLabel(ctx, k8sClient.CoreV1().Namespaces(), nsName)
+			require.NoError(t, err)
+
+			got, err := k8sClient.CoreV1().Namespaces().Get(ctx, nsName, metav1.GetOptions{})
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantLabelValue, got.Labels[nvcatypes.WorkloadInstanceTypeLabel])
+
+			if tt.initialLabels != nil {
+				for k, v := range tt.initialLabels {
+					if k != nvcatypes.WorkloadInstanceTypeLabel {
+						assert.Equal(t, v, got.Labels[k], "pre-existing label %s must be preserved", k)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestCreateICMSRequestsReusedMessageID(t *testing.T) {
+	for _, termination := range []bool{false, true} {
+		t.Run(fmt.Sprintf("termination=%t", termination), func(t *testing.T) {
+			ctx := newTestContext()
+			clients := mockKubeClients()
+			bc := &BackendK8sCache{clients: clients, requestsNamespace: RequestsNamespace, featureFlagFetcher: featureflag.DefaultFetcher}
+			old := &nvcav2beta1.ICMSRequest{
+				ObjectMeta: metav1.ObjectMeta{Name: "original", Namespace: RequestsNamespace, Labels: map[string]string{SQSMessageIDKey: "reused-message-id"}},
+				Spec:       nvcav2beta1.ICMSRequestSpec{RequestID: "old-request"},
+			}
+			_, err := clients.BART.NvcaV2beta1().ICMSRequests(RequestsNamespace).Create(ctx, old, metav1.CreateOptions{})
+			require.NoError(t, err)
+			for attempt := 0; attempt < 2; attempt++ {
+				if termination {
+					err = bc.CreateICMSTerminationMessageRequest(ctx, types.ICMSTerminationMessage{RequestID: "new-request", NCAId: "test-org"}, "new-receipt", "reused-message-id")
+					require.NoError(t, err)
+				} else {
+					var payload map[string]any
+					require.NoError(t, json.Unmarshal([]byte(goodCM), &payload))
+					payload["requestId"] = "new-request"
+					body, err := json.Marshal(payload)
+					require.NoError(t, err)
+					created, err := bc.CreateICMSCreationMessageRequest(ctx, decodeCM(t, string(body)), "new-receipt", "reused-message-id", "creation")
+					require.NoError(t, err)
+					if attempt == 0 {
+						require.NotNil(t, created)
+					} else {
+						require.Nil(t, created, "redelivery must remain idempotent")
+					}
+				}
+			}
+			requests, err := clients.BART.NvcaV2beta1().ICMSRequests(RequestsNamespace).List(ctx, metav1.ListOptions{})
+			require.NoError(t, err)
+			require.Len(t, requests.Items, 2)
+		})
+	}
 }

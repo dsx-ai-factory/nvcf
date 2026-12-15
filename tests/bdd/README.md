@@ -9,7 +9,7 @@ in `AGENTS.md`.
 
 ## Directory layout
 
-```
+```text
 features/   Gherkin feature files: single-cluster CLI, multi-cluster CLI,
             single/multi-cluster Helmfile (k3d), and single/multi-cluster
             EKS Helmfile (non-local).
@@ -24,8 +24,11 @@ steps/      Godog step handlers. Every handler is a thin wrapper around a
             dsl helper or CommandRunner.Run; no domain validation.
 godog_test.go
             Live entry points (TestSingleClusterUp, TestSingleClusterUpOneClick,
-            TestMultiClusterUp, TestSingleClusterHelmfile, TestMultiClusterHelmfile,
-            TestSingleClusterEKSHelmfile, TestMultiClusterEKSHelmfile) and
+            TestMultiClusterUp, TestSingleClusterHelmfile, TestSingleClusterHA,
+            TestMultiClusterHelmfile,
+            TestMultiClusterHelmfileLLMLastClusterAffinity,
+            TestSingleClusterEKSHelmfile, TestMultiClusterEKSHelmfile,
+            TestBYOORender, TestBYOO, TestBYOOExistingInstall) and
             wiring tests with a fake CommandRunner.
 .golangci.yml
 .goheader.tmpl
@@ -35,6 +38,54 @@ AGENTS.md   Rules for working in this directory.
 ```
 
 ## Running
+
+`TestUpgradeReadOnlyChecks` exercises the downloadable upgrade scripts against
+an existing installation. Export the dedicated kubeconfig/context variables and
+the selected control-plane stack version from the
+[upgrade guide](../../docs/overview/release-notes/1.0.2-to-1.0.4-upgrade.md).
+
+```sh
+unset BDD_CLEANUP_MODE
+cd tests/bdd
+go test -count=1 -run '^TestUpgradeReadOnlyChecks$' -timeout 40m -v
+```
+
+It checks rolling workloads and the upgrade receipt. It does not apply an
+upgrade, replace OnDelete pods, or qualify data preservation across an
+upgrade. Run it alongside the live upgrade rehearsal.
+
+TestAPIKeysUpgrade needs an installation that runs the release before
+multi-tenant API Keys Milestone 0 (M0). On an installation that is already
+upgraded it fails at its first check. The test upgrades the installation to M0
+itself, then checks that a key created before the upgrade still works and that
+new keys carry the account ID. Each run changes the installation, so reinstall
+the release before M0 before running it again.
+
+The upgrade runs `make -C deploy/stacks/self-managed install
+HELMFILE_ENV=$UPGRADE_ENV KUBECONFIG_FILE=$UPGRADE_KUBECONFIG`. The make target
+takes no kube context, so the test first checks that the kubeconfig's current
+context is `UPGRADE_CONTEXT`. Set `UPGRADE_APPLY_COMMAND` to replace the default
+command, for example while the M0 images are not published.
+
+Export these before the run. The harness exports `NVCF_CLI` and `REPO_ROOT`.
+
+| Variable | Meaning |
+|----------|---------|
+| `UPGRADE_CLI_CONFIG` | nvcf-cli config for the installation. |
+| `UPGRADE_KUBECONFIG`, `UPGRADE_CONTEXT` | Kubeconfig and context of the control-plane cluster. |
+| `UPGRADE_NCA_ID` | Account ID API Keys is configured with (`NVCF_NCA_ID`, default `nvcf-default`). |
+| `UPGRADE_ENV` | Helmfile environment, for the default upgrade. |
+| `UPGRADE_APPLY_COMMAND` | Optional. Replaces the default upgrade command. |
+
+The key migration waits 30 minutes by default and the test waits up to 45. On a
+test cluster, lower `APIKEYS_ACCOUNT_INDEX_MIGRATION_INITIAL_DELAY` for the
+upgrade. `helm`, `jq` and `kubectl` must be on the PATH.
+
+```sh
+unset BDD_CLEANUP_MODE
+cd tests/bdd
+go test -count=1 -run '^TestAPIKeysUpgrade$' -timeout 90m -v
+```
 
 Wiring tests use a fake CommandRunner and do not touch a cluster. Safe in
 CI; fast.
@@ -46,7 +97,51 @@ go test -short ./...
 
 Live runs build nvcf-cli, bring up a real k3d cluster, and exercise the
 feature end to end. They require an NGC API key and sample registry
-coordinates.
+coordinates. The single-cluster and multi-cluster Helmfile runs also require
+public task and function chart references. `SAMPLE_HELM_TASK_CHART` and
+`SAMPLE_HELM_FUNCTION_CHART` must declare CPU and memory resources. Their
+`_WITHOUT_RESOURCES` counterparts must omit them. The function charts must
+expose an `entrypoint` Service on port 8000, answer `/health`, and echo the
+request message from `/echo`. The Helm function scenario undeploys through
+`scripts/check_helm_removal_order.py`, which fails if a chart pod is asked to
+stop while the instance's `utils` pod still runs. Its order check also runs
+without a cluster:
+`python3 -m unittest discover -s scripts -p 'test_helm_removal_order.py'`.
+The single-cluster LLM field-fidelity scenario
+deploys the in-repo `examples/function-samples/openai-compatible-sample`, which
+supports the `x_load_tester_echo` body control, and reads the forwarded request
+from its reply. It defaults to the released
+`nvcr.io/${SAMPLE_NGC_ORG}/${SAMPLE_NGC_TEAM}/nvcf-openai-compatible-sample:5.4.0`;
+set `SAMPLE_LLM_ECHO_IMAGE` to override it.
+The Vanity Gateway shadow sampling scenario deploys two LLM functions from the
+same image, so it must also honor the `LOAD_TESTER_DEFAULT_*` container
+settings, and the cluster needs two free 1x GPU instances. It serves OpenAI
+routes on `vanity-openai.localhost`.
+The decision route scenarios (`@llm-decision-routes`) cover `POST /v1/decisions`
+and `POST /v1/systemone` through the LLM gateway and through the Vanity Gateway.
+They are opt-in. `TestSingleClusterHelmfile` skips them unless
+`SAMPLE_LLM_DECISIONS_IMAGE` is set, because they also need LLM gateway,
+Stargate, Pylon and Vanity Gateway builds that serve the routes, which the
+pinned stack may not include yet. Set it to an image of the in-repo sample that
+serves both routes. If the latest released sample does not serve them yet,
+build the image from this checkout and make the cluster able to pull it:
+
+```sh
+docker build --platform linux/amd64 \
+  -t nvcr.io/${SAMPLE_NGC_ORG}/${SAMPLE_NGC_TEAM}/nvcf-openai-compatible-sample:local \
+  examples/function-samples/openai-compatible-sample
+k3d image import -c ncp-local \
+  nvcr.io/${SAMPLE_NGC_ORG}/${SAMPLE_NGC_TEAM}/nvcf-openai-compatible-sample:local
+export SAMPLE_LLM_DECISIONS_IMAGE=nvcr.io/${SAMPLE_NGC_ORG}/${SAMPLE_NGC_TEAM}/nvcf-openai-compatible-sample:local
+```
+
+Or push a tag and set `SAMPLE_LLM_DECISIONS_IMAGE` to it. The Vanity scenario
+needs two free 1x GPU instances.
+
+The Vanity Gateway streamed limit scenario runs the gateway image tag in
+`VANITY_GATEWAY_IMAGE_TAG`, because the pinned chart's default image predates
+the streamed limit. It defaults to a released gateway that has the limit. Set
+it to test a branch build imported into the cluster.
 
 Each `-run` argument is anchored with `^...$` so the live entry point
 runs without also matching its `...FeatureFileWiresToSteps` wiring
@@ -67,10 +162,34 @@ go test -run '^TestSingleClusterUpOneClick$' -timeout 30m -v
 # Multi-cluster CLI feature
 go test -run '^TestMultiClusterUp$' -timeout 60m -v
 
-# Single-cluster Helmfile feature (requires NGC_API_KEY, SAMPLE_NGC_ORG,
-# SAMPLE_NGC_TEAM)
+# Single-cluster Helmfile feature (also requires public function and task charts)
 NGC_API_KEY=<key> SAMPLE_NGC_ORG=<org> SAMPLE_NGC_TEAM=<team> \
+  SAMPLE_HELM_FUNCTION_CHART=<chart-url-or-oci-reference> \
+  SAMPLE_HELM_FUNCTION_CHART_WITHOUT_RESOURCES=<chart-url-or-oci-reference> \
+  SAMPLE_HELM_TASK_CHART=<chart-url-or-oci-reference> \
+  SAMPLE_HELM_TASK_CHART_WITHOUT_RESOURCES=<chart-url-or-oci-reference> \
+  SAMPLE_LLM_ECHO_IMAGE=<optional-image-reference> \
+  SAMPLE_LLM_DECISIONS_IMAGE=<optional-image-reference-enables-decision-routes> \
+  VANITY_GATEWAY_IMAGE_TAG=<optional-tag> \
   go test -run '^TestSingleClusterHelmfile$' -timeout 90m -v
+
+# Full local installation, upgrade to an explicit candidate agent, and saturated
+# capacity recovery in dynamic and static discovery modes. Build the candidate
+# in the selected sample repository and import it into each local k3d node (or
+# publish it to a registry you control). The released pin does not test a patch.
+# Requires the NGC variables above; Helm sample charts are not needed.
+# For local import, prepare a fresh ncp-local topology using the documented local
+# development workflow, then load the tagged candidate before running this test:
+# k3d image import nvcr.io/<org>/<team>/nvca:<candidate-image-tag> --cluster ncp-local
+NGC_API_KEY=<key> SAMPLE_NGC_ORG=<org> SAMPLE_NGC_TEAM=<team> \
+  CAPACITY_NVCA_AGENT_VERSION=<candidate-image-tag> \
+  go test -run '^TestSingleClusterCapacityRecovery$' -timeout 90m -v
+
+# Single-cluster HA Helmfile feature: installs the control plane with
+# highAvailability.mode preferred and checks that nvcf-api runs 2 Ready
+# replicas on distinct nodes with a PDB and a surge-first rollout strategy.
+NGC_API_KEY=<key> SAMPLE_NGC_ORG=<org> SAMPLE_NGC_TEAM=<team> \
+  go test -run '^TestSingleClusterHA$' -timeout 90m -v
 
 # Focused single-cluster Helmfile feature for the documented public Docker Hub
 # NATS reloader and API bootstrap Alpine Kubernetes utility image. The feature
@@ -83,11 +202,243 @@ BDD_CLEANUP_MODE=topology-multi \
 
 # Multi-cluster Helmfile feature: control-plane install on
 # k3d-ncp-local-cp followed by compute-plane register-cluster + install
-# on k3d-ncp-local-compute-1. Same secrets as the single-cluster
+# on k3d-ncp-local-compute-1. Same secrets and charts as the single-cluster
 # Helmfile feature.
 NGC_API_KEY=<key> SAMPLE_NGC_ORG=<org> SAMPLE_NGC_TEAM=<team> \
+  SAMPLE_HELM_FUNCTION_CHART=<chart-url-or-oci-reference> \
+  SAMPLE_HELM_FUNCTION_CHART_WITHOUT_RESOURCES=<chart-url-or-oci-reference> \
+  SAMPLE_HELM_TASK_CHART=<chart-url-or-oci-reference> \
+  SAMPLE_HELM_TASK_CHART_WITHOUT_RESOURCES=<chart-url-or-oci-reference> \
+  BDD_GRPC_ACQUISITION_WAIT=<optional-set-to-run-grpc-acquisition-wait> \
   go test -run '^TestMultiClusterHelmfile$' -timeout 90m -v
+
+# Multi-cluster last-cluster affinity feature: control plane on
+# k3d-ncp-local-cp plus two compute clusters, k3d-ncp-local-compute-1 and
+# k3d-ncp-local-compute-2. One LLM function runs a version on each compute
+# cluster; returning sessions, a new session, and failover are checked through
+# router and gateway metrics. The image tag variables are optional. Set them
+# when the stack-pinned LLM API gateway or request router images predate
+# last-cluster affinity. LAST_CLUSTER_INSTANCE_TYPE overrides the instance
+# type the feature deploys, NCP.GPU.H100_1x by default.
+NGC_API_KEY=<key> SAMPLE_NGC_ORG=<org> SAMPLE_NGC_TEAM=<team> \
+  LLM_API_GATEWAY_IMAGE_TAG=<optional-tag> \
+  LLM_REQUEST_ROUTER_IMAGE_TAG=<optional-tag> \
+  LAST_CLUSTER_INSTANCE_TYPE=<optional-type> \
+  go test -run '^TestMultiClusterHelmfileLLMLastClusterAffinity$' -timeout 120m -v
 ```
+
+The capacity checks fill all four simulated GPUs with independent one-worker
+functions using minInstances=maxInstances=1. Each verifies the candidate image and
+its occupied heartbeat after a complete agent restart, removes one worker, and
+requires released capacity within 60 seconds and a replacement Ready within
+180 seconds. Both checks must also finish before the next periodic heartbeat,
+measured from the occupied heartbeat's receive time, even if allocation release
+is slow. Blocking observations use the remaining deadline budget, and late
+responses cannot pass. The check also requires a successful heartbeat log with
+`heartbeat_trigger=capacity`, so an immediate or randomly offset startup
+heartbeat cannot satisfy publication.
+The successful publication log remains valid if replacement placement consumes
+the free capacity before the next availability read; readiness is checked separately.
+Run evidence is written under
+`out/capacity-recovery-*`; the check deletes only its own function definitions
+and deployments on completion or
+failure. Static discovery explicitly disables the dynamic discovery gate and
+uses `fixtures/capacity-gpus.json`. The probe waits for the generated discovery
+configuration and restarts the agent if its startup settings are stale.
+It also waits for all test capacity to be available before creating functions,
+including when workers from the preceding example are still terminating.
+The general Helmfile suite excludes this candidate-only scenario. This validates
+real Kubernetes and control-plane behavior with simulated GPUs and a CPU sample, and does not
+validate physical GPU or application-specific shutdown behavior.
+
+After a full installation, use `TestExistingClusterCapacityRecovery` with the
+same environment to rerun only the two recovery cases on that local stack. Keep
+the generated compute-plane registration values from the full installation.
+
+The capacity probe's pure checks can also run without a cluster:
+
+```bash
+python3 -m unittest discover -s scripts -p 'test_capacity_recovery.py'
+```
+
+### Fake Kit session lifecycle on an existing local stack
+
+`TestExistingClusterFakeKitSessions` exercises real NVCA agents, NVCF services,
+the kubelet, and the normal utils HTTP readiness probe. A small Python fixture
+implements Resume and End. End returns a successful response and then exits
+the inference process with code zero or one. Use a published image with Python
+and no fixed entrypoint; the existing load tester sample supports the explicit
+container arguments used by this fixture. The filler image must serve `/echo`
+and `/health` on port 8000.
+
+Build a red-control agent in a separate checkout by applying
+`fixtures/legacy-restart-control.patch`, then load that image into every local
+node. It restores only the cumulative-restart predicate and is not a released
+older stack. The green image must match the currently installed candidate and
+contain both the clean-exit handling and prompt capacity publication fixes.
+
+From `tests/bdd`, with the installed `ncp-local` stack idle:
+
+```bash
+FAKE_KIT_RED_AGENT_VERSION=<control-tag> \
+CAPACITY_NVCA_AGENT_VERSION=<installed-candidate-tag> \
+FAKE_KIT_RUNTIME_IMAGE=<published-python-capable-image> \
+FAKE_KIT_FILLER_IMAGE=<published-http-echo-image> \
+  go test -run '^TestExistingClusterFakeKitSessions$' -timeout 90m -v
+```
+
+Leave `BDD_CLEANUP_MODE` unset. The scenario occupies all four GPU slots,
+waits for actual Pod age above 600 seconds in each red/green phase, and performs
+four clean session ends. The red control must purge the original worker; the
+green agent must preserve it. After each restart, the fixture warms up for
+30 seconds and the driver requires utils readiness to fall and recover before
+the next session, preventing stale Ready status from completing a cycle.
+The function stays deployed for ten minutes of
+unattended observation. A final nonzero exit must cause a purge and an automatic
+replacement, with capacity publication within 60 seconds and readiness within
+180 seconds of allocation release, both before the next periodic heartbeat.
+The periodic heartbeat remains 300 seconds. Function status reconciliation is
+separate: after the replacement Pod is Ready, the function must become ACTIVE
+within another 90 seconds and serve a status invocation. The local API defaults
+to a one-minute deployment reconciliation delay. Evidence records Pod readiness
+and function status convergence as separate measurements.
+
+Evidence under `out/fake-kit-*` includes container status watches, exit codes,
+readiness transitions, reported instance states, function state, GPU usage,
+filtered heartbeat and
+placement logs, and agent image IDs. Each invocation uses a unique CLI context,
+deletes its own function definitions, revokes its invocation key, and restores
+the original agent configuration. This simulates the application lifecycle;
+actual Kit, WebRTC, physical GPUs, and older operator compatibility require
+separate qualification.
+
+```bash
+python3 -m unittest discover -s scripts -p 'test_fake_kit_sessions.py'
+```
+
+### OpenBao JWT plugin lifecycle
+
+`TestOpenBaoJWTPluginLifecycle` exercises real file-backed OpenBao restarts,
+declarative registration, version tuning, plugin reload, rollback, and gated
+cleanup. The test verifies JWT signatures, retained public keys, and recovery
+when migrations have not created their first JWT mount. It uses new disposable
+Docker containers without installing a Kubernetes stack. It starts the
+published legacy server binary, upgrades to the bridge server binary, and tests
+legacy, bridge, and target-only plugin layouts with retained storage. A
+separate container starts the previous published release with a mount on the
+previous target, upgrades it, rolls back to the previous target, and retires
+that entry with the target-only layout. The test does not qualify Helm hooks,
+HA failover, or multi-architecture release images.
+
+Follow the root local QA rules before running. Use a fresh worktree containing
+the candidate changes, inventory existing Docker and cluster state, and choose
+an isolated environment with the operator. Use unique image tags and container
+names. Do not reuse a container from a previous run. The test leaves its
+container and artifacts in place for inspection; removal needs operator approval.
+
+From the repository root, build the bridge and test images. The verifier uses
+the same pinned Go image as the production Dockerfile:
+
+```bash
+OPENBAO_JWT_TEST_ID=<unique-run-id>
+OPENBAO_JWT_BRIDGE_IMAGE="nvcf-openbao:jwt-bridge-$OPENBAO_JWT_TEST_ID"
+OPENBAO_JWT_TEST_IMAGE="nvcf-openbao:jwt-test-$OPENBAO_JWT_TEST_ID"
+export OPENBAO_JWT_TEST_CONTAINER="nvcf-jwt-test-$OPENBAO_JWT_TEST_ID"
+export OPENBAO_JWT_RECOVERY_CONTAINER="nvcf-jwt-recovery-$OPENBAO_JWT_TEST_ID"
+export OPENBAO_JWT_PREVIOUS_CONTAINER="nvcf-jwt-previous-$OPENBAO_JWT_TEST_ID"
+GO_IMAGE=$(sed -n 's/^ARG GO_IMAGE=//p' infra/openbao/Dockerfile)
+JWT_LEGACY_IMAGE=$(sed -n 's/^ARG JWT_LEGACY_IMAGE=//p' infra/openbao/Dockerfile)
+JWT_PREVIOUS_IMAGE=$(sed -n 's/^ARG JWT_PREVIOUS_IMAGE=//p' infra/openbao/Dockerfile)
+docker buildx build --load -t "$OPENBAO_JWT_BRIDGE_IMAGE" infra/openbao
+docker buildx build --load -f infra/openbao/tests/Dockerfile \
+  --build-arg "OPENBAO_IMAGE=$OPENBAO_JWT_BRIDGE_IMAGE" \
+  --build-arg "GO_IMAGE=$GO_IMAGE" \
+  --build-arg "JWT_LEGACY_IMAGE=$JWT_LEGACY_IMAGE" \
+  --build-arg "JWT_PREVIOUS_IMAGE=$JWT_PREVIOUS_IMAGE" \
+  -t "$OPENBAO_JWT_TEST_IMAGE" infra/openbao
+docker run -d --name "$OPENBAO_JWT_TEST_CONTAINER" \
+  --network none "$OPENBAO_JWT_TEST_IMAGE"
+docker run -d --name "$OPENBAO_JWT_RECOVERY_CONTAINER" \
+  --network none "$OPENBAO_JWT_TEST_IMAGE"
+docker run -d --name "$OPENBAO_JWT_PREVIOUS_CONTAINER" \
+  --network none "$OPENBAO_JWT_TEST_IMAGE"
+cd tests/bdd
+go test -run '^TestOpenBaoJWTPluginLifecycle$' -timeout 15m -v
+```
+
+The `-short` suite runs a separate fake-runner wiring check. It does not
+validate an OpenBao deployment.
+
+### BYOO features
+
+`byoo-render.feature` renders the compute-plane stack for each observability
+profile and checks that only `compute` and `all` enable the `BYOObservability`
+NVCA gate. It needs no cluster.
+
+```sh
+cd tests/bdd
+NGC_API_KEY=<key> SAMPLE_NGC_ORG=<org> SAMPLE_NGC_TEAM=<team> \
+  go test -run '^TestBYOORender$' -timeout 30m -v
+```
+
+`byoo.feature` registers a telemetry endpoint that points at an in-cluster
+OpenTelemetry Collector Contrib sink, runs a task, a container function, and
+the BYOO sample function with telemetries, and checks the sink's counters. The
+BYOO collector also forwards its own metrics, so the task metrics check and
+all three sample-function signal checks read `otelcol_exporter_sent_*`
+counters from sink pipelines that keep only that sample's `service.name`. The
+task span and log checks read the sink's receiver counters. The last scenario
+reinstalls NVCA with the gate off and checks that a function with telemetries
+moves to `ERROR` with a reason that names the missing NVCA feature flags. It
+has two entry points:
+
+- `TestBYOO` brings up the single-cluster topology, installs the stack with
+  the `compute` observability profile, runs the workload scenarios, then runs
+  the gate-off scenario. Use `BDD_CLEANUP_MODE=stack-single` to switch from
+  another install. Rerun the install to turn the gate back on.
+- `TestBYOOExistingInstall` skips the `@stack-change` scenarios and runs only
+  the workload scenarios against the current `ncp-local` install. It does not
+  bring up the cluster or install, upgrade, or remove the stack. It runs
+  `nvcf-cli init` for an admin token. The install must use the local endpoints in
+  `fixtures/nvcf-cli-local.yaml` and have the `BYOObservability` gate on, for
+  example a `nvcf-cli self-hosted up` install with the default compute-plane
+  observability profile.
+
+Preconditions:
+
+- `SAMPLE_BYOO_TASK_IMAGE` names `examples/task-samples/task-byoo-sample` and
+  `SAMPLE_BYOO_FUNCTION_IMAGE` names
+  `examples/function-samples/byoo-telemetry-sample`, each in a registry the
+  cluster can pull. The tasks and functions APIs check that the image exists
+  in its registry, so a locally imported image is not enough on a default
+  install. Publish them the same way as `task-simple-sample:local`.
+- The cluster can pull the BYOO collector sidecar image. The compute-plane
+  stack resolves it as `byoo-otel-collector` under `global.image.registry` and
+  `global.image.repository`, with the tag pinned in its base values. Mirror
+  that image to the sample NGC repository, or override
+  `global.nvcaOperator.byooOtelCollector.imageRepository`.
+- The cluster can pull `otel/opentelemetry-collector-contrib` from Docker Hub
+  for the reference sink.
+
+```sh
+cd tests/bdd
+
+# Fresh install
+NGC_API_KEY=<key> SAMPLE_NGC_ORG=<org> SAMPLE_NGC_TEAM=<team> \
+  SAMPLE_BYOO_TASK_IMAGE=<image-reference> \
+  SAMPLE_BYOO_FUNCTION_IMAGE=<image-reference> \
+  go test -run '^TestBYOO$' -timeout 120m -v
+
+# Existing local install
+SAMPLE_NGC_ORG=<org> SAMPLE_NGC_TEAM=<team> \
+  SAMPLE_BYOO_TASK_IMAGE=<image-reference> \
+  SAMPLE_BYOO_FUNCTION_IMAGE=<image-reference> \
+  go test -run '^TestBYOOExistingInstall$' -timeout 60m -v
+```
+
+The workload scenarios leave the `bdd-byoo-sink` namespace in place and
+restart its sinks at the start of each scenario so counters start at zero.
+Remove it with `kubectl --context k3d-ncp-local delete namespace bdd-byoo-sink`.
 
 ### EKS Helmfile features (non-local)
 
@@ -108,9 +459,8 @@ EKS_CONTEXT=<ctx> EKS_CLUSTER_NAME=<name> EKS_REGION=<region> \
 # register + NVCA + function and task execution on a separate compute EKS
 # cluster (EKS_COMPUTE_CONTEXT). The feature derives a nip.io wildcard domain
 # from the provisioned NLB so worker-facing Gateway hostnames resolve without
-# requiring a preconfigured DNS zone. The task smoke expects
-# task-simple-sample:local in the sample NGC repository unless
-# NVCT_BDD_TASK_IMAGE names another published image.
+# requiring a preconfigured DNS zone. The task scenario expects
+# task-simple-sample:local in the sample NGC repository.
 EKS_CONTEXT=<cp-ctx> EKS_COMPUTE_CONTEXT=<compute-ctx> \
   EKS_COMPUTE_CLUSTER_NAME=<compute-name> EKS_REGION=<region> \
   NGC_API_KEY=<key> SAMPLE_NGC_ORG=<org> SAMPLE_NGC_TEAM=<team> \
@@ -159,11 +509,18 @@ If a new step is genuinely needed:
 
 - Docker + k3d on `PATH`. The Make target the suite invokes does the
   cluster create.
+- 8 CPUs visible to Docker. The local compute-plane fixtures reserve about
+  1.75 CPU per function instance, so 8 CPUs are enough for the
+  `NCP.GPU.H100_1x` instance type the features deploy.
 - `kubectl` and `helm` on `PATH` for the assertion-side commands.
 - `make` in the repo root so the `make -C deploy/stacks/self-managed`
   invocations resolve.
 - For the Helmfile feature: `NGC_API_KEY`, `SAMPLE_NGC_ORG`,
   `SAMPLE_NGC_TEAM` env vars set.
+- For the multi-cluster gRPC acquisition wait scenario: set
+  `BDD_GRPC_ACQUISITION_WAIT=1` to opt in, and install a gRPC proxy that reads
+  `nvcf-poll-seconds`. The scenario needs `grpcurl` and `python3` on `PATH` and
+  holds a worker with `scripts/grpc-echo-delay-call.sh`.
 - For the upstream-image feature: outbound cluster access to
   `docker.io/natsio` and `docker.io/alpine`.
 
@@ -206,8 +563,8 @@ the suite immediately.
 | Mode | What it destroys | Command equivalent |
 |------|------------------|--------------------|
 | unset (default) | Nothing | (no cleanup) |
-| `stack-single` | Stack-owned helm releases + namespaces on `k3d-ncp-local`; `out/*.yaml` artifacts | `tests/bdd/scripts/destroy-stack.sh single` |
-| `stack-multi` | Stack-owned releases on every `ncp-local-compute-*` then `ncp-local-cp`; `out/*.yaml` artifacts | `tests/bdd/scripts/destroy-stack.sh multi` |
+| `stack-single` | Stack-owned helm releases + namespaces on `k3d-ncp-local`; stack `out/` handoff yaml, Helmfile render trees, and compute registration values | `tests/bdd/scripts/destroy-stack.sh single` |
+| `stack-multi` | Stack-owned releases and namespaces on every `ncp-local-compute-*` then `ncp-local-cp` (including worker namespaces such as `nvca-operator` created on the control-plane cluster); same generated artifacts | `tests/bdd/scripts/destroy-stack.sh multi` |
 | `topology-single` | The `ncp-local` k3d cluster (and everything in it) | `make -C tools/ncp-local-cluster destroy CLUSTER_NAME=ncp-local` |
 | `topology-multi` | Every `ncp-local*` k3d cluster on the host | `make -C tools/ncp-local-cluster destroy-all-ncp-local` |
 
@@ -246,9 +603,13 @@ Governing rule:
   `envoy-gateway-system` installed by
   `tools/ncp-local-cluster/scripts/setup-gateway-api.sh`,
   `cert-manager`, the local fake GPU operator) are intentionally
-  off-limits and survive every stack cleanup. `out/*.yaml` handoff
-  files are removed so later `file ... should exist` assertions
-  cannot pass against stale artifacts.
+  off-limits and survive every stack cleanup. Generated stack
+  artifacts are removed so later `file ... should exist` assertions
+  cannot pass against stale files: root-level `out/*.yaml` handoff
+  files, Helmfile `--output-dir` render trees under each stack
+  `out/` directory, and compute registration values under
+  `deploy/stacks/nvcf-compute-plane/registration/`. Ad-hoc non-yaml
+  notes at the `out/` root are left in place.
 - For the nonlocal (EKS) cleanup script
   `tests/bdd/scripts/destroy-nonlocal-stack.sh`, the gateway
   ownership boundary is different: the EKS Helmfile feature
@@ -278,7 +639,7 @@ tests/bdd/scripts/destroy-nonlocal-stack.sh \
 
 Operator notes:
 
-- `stack-multi` and `topology-multi` require `jq` on `PATH`.
+- `stack-multi`, `topology-single`, and `topology-multi` require `jq` on `PATH`.
 - CRDs survive every mode. If a future install schema-incompatibly
   changes a CRD, run `kubectl --context <ctx> delete crd <name>`
   manually before the next install.

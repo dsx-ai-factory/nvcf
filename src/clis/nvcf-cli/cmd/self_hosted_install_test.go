@@ -20,6 +20,9 @@ package cmd
 import (
 	"bytes"
 	"context"
+	"errors"
+	"fmt"
+	"github.com/spf13/cobra"
 	"os"
 	"path/filepath"
 	"testing"
@@ -35,6 +38,49 @@ import (
 	"nvcf-cli/internal/state"
 )
 
+func TestInstallRejectsAmbiguousOrIncompletePlaneSelection(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		control, compute bool
+		want             string
+	}{
+		{name: "neither plane", want: "exactly one"},
+		{name: "both planes", control: true, compute: true, want: "mutually exclusive"},
+		{name: "compute without name", compute: true, want: "requires --cluster-name"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resetInstallFlags(t)
+			installControlPlane, installComputePlane, installClusterName = tc.control, tc.compute, ""
+			require.ErrorContains(t, runSelfHostedInstall(&cobra.Command{}, nil), tc.want)
+		})
+	}
+}
+
+func TestStackDescriptorPrefersOCIReference(t *testing.T) {
+	assert.Equal(t, "oci://registry.example.invalid/stack:1.0.0", stackDescriptor(&selfhosted.ResolvedStack{OCIRef: "oci://registry.example.invalid/stack:1.0.0", Path: "/fixture/extracted"}))
+	assert.Equal(t, "/fixture/local", stackDescriptor(&selfhosted.ResolvedStack{Path: "/fixture/local"}))
+	require.NoError(t, (discardProgressSink{}).Close())
+}
+
+func TestComputeInstallUsesEnvironmentOverridesAndDefaultIdentity(t *testing.T) {
+	r := newIsolatedUpRun(t)
+	resetInstallFlags(t)
+	installControlPlane, installComputePlane, installClusterName = false, true, "fixture"
+	selfHostedNoApply = true
+	t.Setenv("NCA_ID", "fixture-environment-account")
+	t.Setenv("CLUSTER_REGION", "fixture-environment-region")
+	cc := &fakeClusterClient{resp: &selfhosted.RegisterResponse{ClusterID: "fixture-id", ClusterGroupID: "fixture-group"}}
+	newClusterClientForSelfHosted = func(string) (selfhosted.ClusterClient, error) { return cc, nil }
+	fetchClusterIdentity = func(context.Context, string) (string, string, string, error) {
+		return "https://issuer.example.invalid", `{"keys":[]}`, "", nil
+	}
+	require.NoError(t, runSelfHostedInstall(r.c, nil))
+	assert.Equal(t, 1, cc.registerCalls)
+	assert.Equal(t, "fixture-environment-account", cc.lastRegisterRequest.NCAID)
+	assert.Equal(t, "fixture-environment-region", cc.lastRegisterRequest.Region)
+	assert.Equal(t, "psat", cc.lastRegisterRequest.IdentitySource)
+}
+
 // resetInstallFlags restores the install command flag vars to their zero
 // values between tests that share rootCmd. Cobra parses flags into package-
 // level vars which persist across sequential test executions.
@@ -45,6 +91,10 @@ func resetInstallFlags(t *testing.T) {
 	selfHostedToken = ""
 	selfHostedControlPlaneContext = ""
 	selfHostedComputePlaneContext = ""
+	prevRuntimeResolver := resolveSelfHostedHelmRuntimeMode
+	resolveSelfHostedHelmRuntimeMode = func(context.Context) (selfhosted.HelmRuntimeMode, error) {
+		return selfhosted.HelmRuntimeHelm3Legacy, nil
+	}
 	prevFetchRootCA := fetchControlPlaneRootCAPEM
 	fetchControlPlaneRootCAPEM = func(context.Context, string) (string, error) {
 		return "", nil
@@ -60,6 +110,7 @@ func resetInstallFlags(t *testing.T) {
 		selfHostedToken = ""
 		selfHostedControlPlaneContext = ""
 		selfHostedComputePlaneContext = ""
+		resolveSelfHostedHelmRuntimeMode = prevRuntimeResolver
 		fetchControlPlaneRootCAPEM = prevFetchRootCA
 	})
 }
@@ -89,7 +140,7 @@ func TestSelfHostedInstall_ControlPlane_NoApply(t *testing.T) {
 	assert.Contains(t, stdout.String(), "kind: ConfigMap")
 }
 
-func TestSelfHostedInstall_ControlPlane_AppliesByDefault(t *testing.T) {
+func TestSelfHostedInstall_ControlPlane_Helm4AppliesStateFilesSequentially(t *testing.T) {
 	resetInstallFlags(t)
 	stackDir := t.TempDir()
 	require.NoError(t, os.MkdirAll(filepath.Join(stackDir, "helmfile.d"), 0o755))
@@ -97,7 +148,7 @@ func TestSelfHostedInstall_ControlPlane_AppliesByDefault(t *testing.T) {
 
 	fakeBin := filepath.Join(t.TempDir(), "helmfile")
 	require.NoError(t, os.WriteFile(fakeBin,
-		[]byte("#!/bin/sh\nlast=\nfor arg in \"$@\"; do last=\"$arg\"; done\nprintf 'verb=%s\\n' \"$last\"\n"),
+		[]byte("#!/bin/sh\nprintf '%s\\n' \"$@\"\n"),
 		0o755))
 	t.Setenv("PATH", filepath.Dir(fakeBin)+":"+os.Getenv("PATH"))
 	t.Setenv("HOME", t.TempDir())
@@ -119,12 +170,17 @@ func TestSelfHostedInstall_ControlPlane_AppliesByDefault(t *testing.T) {
 	}
 	require.NoError(t, sm.Save())
 
+	prevRuntimeResolver := resolveSelfHostedHelmRuntimeMode
 	prevAuthProbe := authProbe
 	prevInit := runSelfHostedInit
 	t.Cleanup(func() {
+		resolveSelfHostedHelmRuntimeMode = prevRuntimeResolver
 		authProbe = prevAuthProbe
 		runSelfHostedInit = prevInit
 	})
+	resolveSelfHostedHelmRuntimeMode = func(context.Context) (selfhosted.HelmRuntimeMode, error) {
+		return selfhosted.HelmRuntimeHelm4Compat, nil
+	}
 	authProbe = func(context.Context, string) (*auth.Fingerprint, error) {
 		return &auth.Fingerprint{IssuerURL: "http://api.localhost:8080", JWKSKid: "kid", APIKeysEndpoint: "http://api-keys.localhost:8080"}, nil
 	}
@@ -141,7 +197,9 @@ func TestSelfHostedInstall_ControlPlane_AppliesByDefault(t *testing.T) {
 	})
 	require.NoError(t, rootCmd.Execute())
 
-	assert.Contains(t, stdout.String(), "verb=apply")
+	assert.Contains(t, stdout.String(), "--sequential-helmfiles")
+	assert.Contains(t, stdout.String(), "apply")
+	assert.Contains(t, stdout.String(), "--skip-diff-on-install")
 	assert.Equal(t, 1, initCalls)
 }
 
@@ -295,11 +353,11 @@ func TestSelfHostedInstall_ComputePlane_AppliesByDefault(t *testing.T) {
 
 	stackDir := t.TempDir()
 	require.NoError(t, os.MkdirAll(filepath.Join(stackDir, "helmfile.d"), 0o755))
-	// Fake helmfile echoes the verb passed as its last arg so the test can assert
-	// that 'apply' (not 'template') ran when --no-apply is omitted.
+	// Fake helmfile echoes every argument so the test can assert that apply runs
+	// with the first-install diff guard when --no-apply is omitted.
 	fakeBin := filepath.Join(t.TempDir(), "helmfile")
 	require.NoError(t, os.WriteFile(fakeBin,
-		[]byte("#!/bin/sh\nlast=\nfor arg in \"$@\"; do last=\"$arg\"; done\nprintf 'verb=%s\\n' \"$last\"\n"),
+		[]byte("#!/bin/sh\nprintf '%s\\n' \"$@\"\n"),
 		0o755))
 	t.Setenv("PATH", filepath.Dir(fakeBin)+":"+os.Getenv("PATH"))
 
@@ -314,7 +372,8 @@ func TestSelfHostedInstall_ComputePlane_AppliesByDefault(t *testing.T) {
 	require.NoError(t, rootCmd.Execute())
 
 	assert.Equal(t, 1, fakeCC.registerCalls)
-	assert.Contains(t, stdout.String(), "verb=apply")
+	assert.Contains(t, stdout.String(), "apply")
+	assert.Contains(t, stdout.String(), "--skip-diff-on-install")
 }
 
 func TestSelfHostedInstall_ComputePlane_LocalSplitWritesExternalControlPlaneEndpoints(t *testing.T) {
@@ -411,3 +470,96 @@ func (f *fakeClusterClient) DeleteCluster(_ context.Context, clusterID string) e
 }
 
 func (f *fakeClusterClient) Close() error { return nil }
+
+func TestInstallCommandPhaseFailuresUseLocalFixtures(t *testing.T) {
+	cases := []struct{ plane, mode string }{
+		{"control", "missing stack"}, {"control", "runtime"}, {"control", "render"}, {"control", "output"},
+		{"compute", "missing stack"}, {"compute", "runtime"}, {"compute", "render"}, {"compute", "output"},
+		{"compute", "factory"}, {"compute", "identity"}, {"compute", "register"},
+	}
+	for _, row := range cases {
+		t.Run(row.plane+"/"+row.mode, func(t *testing.T) {
+			resetInstallFlags(t)
+			cause := errors.New("fixture " + row.mode + " failed")
+			previousCP, previousCompute := selfHostedControlPlaneStack, selfHostedComputePlaneStack
+			previousFactory, previousIdentity := newClusterClientForSelfHosted, fetchClusterIdentity
+			t.Cleanup(func() {
+				selfHostedControlPlaneStack, selfHostedComputePlaneStack = previousCP, previousCompute
+				newClusterClientForSelfHosted, fetchClusterIdentity = previousFactory, previousIdentity
+			})
+			stack := t.TempDir()
+			if row.mode != "missing stack" {
+				require.NoError(t, os.Mkdir(filepath.Join(stack, "helmfile.d"), 0o700))
+			}
+			require.NoError(t, os.WriteFile(filepath.Join(stack, "global.yaml.gotmpl"), []byte("# fixture\n"), 0o600))
+			if row.mode == "output" {
+				require.NoError(t, os.WriteFile(filepath.Join(stack, "out"), nil, 0o600))
+			}
+			selfHostedControlPlaneStack, selfHostedComputePlaneStack = stack, stack
+			selfHostedNoApply = true
+			selfHostedICMSURL = "http://sis.fixture.localhost:8080"
+			installClusterName = "fixture"
+			installControlPlane, installComputePlane = row.plane == "control", row.plane == "compute"
+			if row.mode == "runtime" {
+				resolveSelfHostedHelmRuntimeMode = func(context.Context) (selfhosted.HelmRuntimeMode, error) {
+					return "", cause
+				}
+			}
+			newClusterClientForSelfHosted = func(string) (selfhosted.ClusterClient, error) {
+				if row.mode == "factory" {
+					return nil, cause
+				}
+				result := sequencedRegisterResult{resp: &selfhosted.RegisterResponse{ClusterID: "cluster", ClusterGroupID: "group"}}
+				if row.mode == "register" {
+					result = sequencedRegisterResult{err: cause}
+				}
+				return &sequencedClusterClient{registerResults: []sequencedRegisterResult{result}}, nil
+			}
+			fetchClusterIdentity = func(context.Context, string) (string, string, string, error) {
+				if row.mode == "identity" {
+					return "", "", "", cause
+				}
+				return "https://issuer.example.test", `{"keys":[]}`, "psat", nil
+			}
+			bin := t.TempDir()
+			script := "#!/bin/sh\necho 'apiVersion: v1'\n"
+			if row.mode == "render" {
+				script = "#!/bin/sh\necho fixture-render-failed >&2\nexit 7\n"
+			}
+			require.NoError(t, os.WriteFile(filepath.Join(bin, "helmfile"), []byte(script), 0o755))
+			t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+			command := &cobra.Command{}
+			command.SetContext(context.Background())
+			var output bytes.Buffer
+			command.SetOut(&output)
+			command.SetErr(&output)
+			err := runSelfHostedInstall(command, nil)
+			want := map[string]string{"missing stack": "missing helmfile.d", "runtime": "resolving helm runtime", "render": "exit status 7", "factory": "constructing cluster client", "identity": "fetching cluster JWKS", "register": "cluster register"}[row.mode]
+			if row.mode == "output" {
+				want = "writing register-values"
+				if row.plane == "control" {
+					want = "writing control-plane profile"
+				}
+				var pathError *os.PathError
+				require.ErrorAs(t, err, &pathError)
+				require.Equal(t, filepath.Join(stack, "out"), pathError.Path)
+			}
+			require.NotEmpty(t, want)
+			require.ErrorContains(t, err, want)
+			if row.mode == "runtime" || row.mode == "factory" || row.mode == "identity" || row.mode == "register" {
+				require.ErrorIs(t, err, cause)
+			}
+		})
+	}
+}
+
+func TestClusterIdentityConfigWrapsLoaderFailure(t *testing.T) {
+	previous := loadClusterIdentityConfig
+	t.Cleanup(func() { loadClusterIdentityConfig = previous })
+	cause := fmt.Errorf("fixture identity configuration unavailable")
+	loadClusterIdentityConfig = func() (*client.Config, error) { return nil, cause }
+	got, err := clusterIdentityConfig("fixture-context")
+	require.ErrorIs(t, err, cause)
+	require.ErrorContains(t, err, "loading config for JWKS fetch")
+	assert.Nil(t, got)
+}

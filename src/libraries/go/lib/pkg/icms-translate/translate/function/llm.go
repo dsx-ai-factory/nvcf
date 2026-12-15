@@ -19,17 +19,23 @@ package function
 
 import (
 	"fmt"
+	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
+	"github.com/Masterminds/semver/v3"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
+	"k8s.io/apimachinery/pkg/util/intstr"
 
-	"github.com/NVIDIA/nvcf/src/libraries/go/lib/pkg/icms-translate/translate/common"
+	"github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/icms-translate/translate/common"
 )
 
 const (
 	LLMWorkerContainerName = "llm-worker"
+	// llmMetricsPort is the TCP port exposed by Pylon for Prometheus metrics.
+	llmMetricsPort int32 = 9089
 
 	//nolint:gosec
 	llmCredentialManagerImageEnv = "LLM_CREDENTIAL_MANAGER_IMAGE"
@@ -42,7 +48,100 @@ const (
 
 	llmDirMountPath    = "/var/run/llm"
 	llmWorkerTokenPath = llmDirMountPath + "/worker-token"
+
+	essAssertionTokenPathEnv = "ESS_ASSERTION_TOKEN_PATH"
+	essAssertionTokenPath    = common.EssConfigDir + "/jwt.token"
+
+	// Kubernetes signals the inference server and Pylon at the same time on
+	// pod deletion. The inference server's preStop pause keeps it serving
+	// while Pylon stops. A Pylon that reads llmWorkerDrainTimeoutEnv drains
+	// for up to that timeout and then shuts down within
+	// llmWorkerShutdownAllowance, so it is done before the pause ends. The
+	// pod's grace period then leaves the inference server
+	// llmInferenceExitAllowance to exit. A Helm function runs Pylon in the
+	// utils pod, which NVCA stops before it removes the chart, so Pylon gets
+	// the same drain timeout and the utils pod the same minimum grace period.
+	llmWorkerDrainTimeoutEnv     = "PYLON_SHUTDOWN_DRAIN_TIMEOUT_MS"
+	defaultLLMInferenceStopPause = 60 * time.Second
+	llmWorkerShutdownAllowance   = 5 * time.Second
+	llmInferenceExitAllowance    = 60 * time.Second
+
+	// setPylonReadinessGateDefault fills this when the cluster environment
+	// leaves it unset; functionEnvOverrides wins.
+	llmReadinessGateEnv = "PYLON_READINESS_GATE"
+	llmReadinessPath    = "/ready"
 )
+
+// The first Pylon release that gets the readiness gate by default, including
+// its prereleases. Pylon serves /ready from 0.33.0, but the default was
+// validated with 0.34.0; an explicit PYLON_READINESS_GATE=true still works from
+// 0.33.0. An older Pylon answers 404 on /ready and rejects --readiness-gate.
+var pylonReadinessGateMinVersion = semver.MustParse("0.34.0-0")
+
+// The time-based ISO-8601 durations Pylon accepts for INFERENCE_HEALTH_TIMEOUT,
+// such as PT10S, PT1M30S, or PT0.5S. Keep in step with Pylon's
+// parse_iso8601_duration and its test cases.
+var pylonHealthTimeoutPattern = regexp.MustCompile(`^PT(?:(\d+)H)?(?:(\d+)M)?(?:([0-9.]+)S)?$`)
+
+// Pylon converts the total with Duration::try_from_secs_f64, which rejects
+// 2^64 seconds or more.
+const pylonMaxHealthTimeoutSeconds = 18446744073709551616.0
+
+// llmShutdown is the shutdown timing of an LLM function, all derived from the
+// inference stop pause.
+type llmShutdown struct {
+	pause time.Duration
+	drain time.Duration
+}
+
+func newLLMShutdown(configuredPause time.Duration) llmShutdown {
+	pause := configuredPause.Truncate(time.Second)
+	if pause <= 0 {
+		pause = defaultLLMInferenceStopPause
+	}
+	return llmShutdown{
+		pause: pause,
+		drain: max(pause-llmWorkerShutdownAllowance, 0),
+	}
+}
+
+// minGraceSeconds is the shortest grace period for a pod that has to outlast
+// the pause: it leaves llmInferenceExitAllowance after the pause. It adds
+// whole seconds, which cannot overflow for any pause a time.Duration can hold.
+func (s llmShutdown) minGraceSeconds() int64 {
+	return int64(s.pause/time.Second) + int64(llmInferenceExitAllowance/time.Second)
+}
+
+// inferenceLifecycle delays the inference server's stop signal so it keeps
+// serving requests that Pylon is still draining.
+func (s llmShutdown) inferenceLifecycle() *corev1.Lifecycle {
+	return &corev1.Lifecycle{
+		PreStop: &corev1.LifecycleHandler{
+			Exec: &corev1.ExecAction{
+				Command: []string{"sleep", strconv.Itoa(int(s.pause / time.Second))},
+			},
+		},
+	}
+}
+
+// holdTelemetrySidecars delays the stop signal of the BYOO collector and
+// fluent-bit by the same pause, so they keep shipping the inference server's
+// logs and telemetry while it serves the requests Pylon drains. A Helm
+// function's chart sends its telemetry to the utils pod's sidecars, so they
+// are held there too. Their images have no sleep binary, so this uses the
+// kubelet's sleep action (stable since Kubernetes 1.34).
+func (s llmShutdown) holdTelemetrySidecars(pod *corev1.Pod) {
+	for i := range pod.Spec.Containers {
+		switch pod.Spec.Containers[i].Name {
+		case common.ByooOTelCollectorPodNameBase, common.FluentbitContainerName:
+			pod.Spec.Containers[i].Lifecycle = &corev1.Lifecycle{
+				PreStop: &corev1.LifecycleHandler{
+					Sleep: &corev1.SleepAction{Seconds: int64(s.pause / time.Second)},
+				},
+			}
+		}
+	}
+}
 
 func normalizeLLMRequestRouterAddressEnvAliases(envSet map[string]string) {
 	llmRequestRouterAddress := envSet[llmRequestRouterAddressEnv]
@@ -78,6 +177,106 @@ func upstreamHealthPath(allEnvSet map[string]string) string {
 	return path
 }
 
+// setPylonReadinessGateDefault turns on the readiness gate for a Pylon with
+// /ready and an HTTP health check, unless the cluster environment sets it.
+// Pylon has no gRPC prober, so a gRPC check gets no gate.
+func setPylonReadinessGateDefault(envSet map[string]string, pylonImage string) {
+	isGRPCHealthCheck := strings.EqualFold(strings.TrimSpace(envSet["INFERENCE_HEALTH_PROTOCOL"]), "grpc")
+	if _, set := envSet[llmReadinessGateEnv]; !set && !isGRPCHealthCheck &&
+		canPylonImageServeReady(pylonImage) && canPylonParseHealthCheck(envSet) {
+		envSet[llmReadinessGateEnv] = "true"
+	}
+}
+
+// canPylonParseHealthCheck reports whether Pylon accepts the health check
+// values that only the gate reads. Pylon exits at startup on a value it
+// rejects, so the default stays off instead of stopping every new worker.
+func canPylonParseHealthCheck(envSet map[string]string) bool {
+	// Pylon builds the gate URL from the path only, so a query string is sent
+	// as %3F and the check never passes.
+	if strings.Contains(envSet["INFERENCE_HEALTH_ENDPOINT"], "?") {
+		return false
+	}
+	if port := strings.TrimSpace(envSet["INFERENCE_HEALTH_PORT"]); port != "" {
+		if _, err := strconv.ParseUint(port, 10, 16); err != nil {
+			return false
+		}
+	}
+	if status := strings.TrimSpace(envSet["INFERENCE_HEALTH_EXPECTED_RESPONSE_CODE"]); status != "" {
+		code, err := strconv.ParseUint(status, 10, 16)
+		// Pylon treats 0 as unset.
+		if err != nil || (code != 0 && (code < 100 || code > 999)) {
+			return false
+		}
+	}
+	if timeout := strings.TrimSpace(envSet["INFERENCE_HEALTH_TIMEOUT"]); timeout != "" {
+		match := pylonHealthTimeoutPattern.FindStringSubmatch(timeout)
+		if timeout == "PT" || match == nil {
+			return false
+		}
+		total := 0.0
+		for i, unitSeconds := range []float64{3600, 60, 1} {
+			if part := match[i+1]; part != "" {
+				value, err := strconv.ParseFloat(part, 64)
+				if err != nil {
+					return false
+				}
+				total += value * unitSeconds
+			}
+		}
+		if total >= pylonMaxHealthTimeoutSeconds {
+			return false
+		}
+	}
+	return true
+}
+
+// canPylonImageServeReady reports whether the image tag, with any digest
+// removed, is a semver version at or above pylonReadinessGateMinVersion. Other
+// tags, such as a git SHA, latest, or v0.34.0, report false. With a digest the
+// kubelet runs the digest, so the tag must name the same build.
+func canPylonImageServeReady(image string) bool {
+	reference, _, _ := strings.Cut(image, "@")
+	// The repository path can hold a registry port, so the tag follows the
+	// last "/".
+	name := reference[strings.LastIndex(reference, "/")+1:]
+	_, tag, _ := strings.Cut(name, ":")
+	version, err := semver.StrictNewVersion(tag)
+	if err != nil {
+		return false
+	}
+	return !version.LessThan(pylonReadinessGateMinVersion)
+}
+
+// llmWorkerReadinessProbe gates the llm-worker container, and so the function
+// status, on Pylon's /ready. Pylon has no gRPC prober, so a gRPC health check
+// gets no probe.
+func llmWorkerReadinessProbe(allEnvSet map[string]string) *corev1.Probe {
+	// Pylon accepts only "true" or "false" and exits on any other value, so
+	// only the exact value Pylon reads as on adds the probe.
+	if allEnvSet[llmReadinessGateEnv] != "true" {
+		return nil
+	}
+	if strings.EqualFold(strings.TrimSpace(allEnvSet["INFERENCE_HEALTH_PROTOCOL"]), "grpc") {
+		return nil
+	}
+	// Same timings as the utils container probe.
+	return &corev1.Probe{
+		ProbeHandler: corev1.ProbeHandler{
+			HTTPGet: &corev1.HTTPGetAction{
+				Path: llmReadinessPath,
+				Port: intstr.FromString(common.WorkerMetricsPortName),
+			},
+		},
+		InitialDelaySeconds: 0,
+		PeriodSeconds:       10,
+		FailureThreshold:    2,
+		SuccessThreshold:    1,
+		TimeoutSeconds:      6,
+	}
+}
+
+// newLLMRouterClientContainer builds the Pylon sidecar for an LLM worker.
 func newLLMRouterClientContainer(
 	ls *LaunchSpecification,
 	allEnvSet map[string]string,
@@ -110,6 +309,14 @@ func newLLMRouterClientContainer(
 		llmEnvSet[llmRequestRouterAddressEnv] = llmRequestRouterAddress
 	}
 	normalizeLLMRequestRouterAddressEnvAliases(llmEnvSet)
+	// The drain must end while the inference server still serves: before the
+	// inference preStop pause ends for a container function, and before the
+	// utils pod's grace period ends for a Helm function, whose chart NVCA
+	// removes after the utils pod. So the platform value replaces any value
+	// from the function's environment.
+	drain := newLLMShutdown(tcfg.LLMInferenceStopPause.Duration).drain
+	llmEnvSet[llmWorkerDrainTimeoutEnv] = strconv.FormatInt(drain.Milliseconds(), 10)
+	setPylonReadinessGateDefault(llmEnvSet, llmRouterClientImage)
 
 	envs := common.MapToEnv(llmEnvSet)
 	envs = append(envs,
@@ -148,11 +355,23 @@ func newLLMRouterClientContainer(
 		"--backend-connectivity=reverse",
 		"--initial-input-tps=100",
 	}
+	// NVCF stores 1 when a deployment leaves maxRequestConcurrency unset, so a
+	// value of 1 cannot be told apart from the default. As an engine limit it
+	// would admit one request at a time, so only a larger value is passed.
+	if ls.MaxRequestConcurrency > 1 {
+		args = append(args, fmt.Sprintf("--max-engine-concurrency=%d", ls.MaxRequestConcurrency))
+	}
 	if healthPath := upstreamHealthPath(allEnvSet); healthPath != "" {
 		args = append(args, fmt.Sprintf("--upstream-health-path=%s", healthPath))
 	}
 	if tcfg.StargateQUICInsecure {
 		args = append(args, "--quic-insecure")
+	}
+	readinessProbe := llmWorkerReadinessProbe(llmEnvSet)
+	if readinessProbe != nil {
+		// A Pylon without /ready rejects the flag and exits at startup, instead
+		// of staying NotReady until INFERENCE_READY_TIMEOUT.
+		args = append(args, "--readiness-gate")
 	}
 
 	for _, model := range ls.Models {
@@ -166,8 +385,14 @@ func newLLMRouterClientContainer(
 		Name:            LLMWorkerContainerName,
 		Image:           llmRouterClientImage,
 		ImagePullPolicy: corev1.PullIfNotPresent,
-		Args:            args,
-		Env:             common.SortEnvs(envs),
+		Ports: []corev1.ContainerPort{{
+			Name:          common.WorkerMetricsPortName,
+			ContainerPort: llmMetricsPort,
+			Protocol:      corev1.ProtocolTCP,
+		}},
+		Args:           args,
+		Env:            common.SortEnvs(envs),
+		ReadinessProbe: readinessProbe,
 		Resources: corev1.ResourceRequirements{
 			Requests: corev1.ResourceList{
 				corev1.ResourceCPU:    *resource.NewMilliQuantity(500, resource.DecimalSI),
@@ -178,7 +403,6 @@ func newLLMRouterClientContainer(
 				corev1.ResourceMemory: *resource.NewQuantity(1024*1<<20, resource.BinarySI),
 			},
 		},
-		// TODO: add probes once /health and /ready are implemented
 		VolumeMounts: []corev1.VolumeMount{
 			{
 				Name:      "llm",
@@ -235,6 +459,28 @@ func newLLMCredentialManagerContainer(allEnvSet map[string]string, _ TranslateCo
 			Value: llmWorkerTokenPath,
 		},
 	)
+	volumeMounts := []corev1.VolumeMount{
+		{
+			Name:      "llm",
+			MountPath: llmDirMountPath,
+		},
+		// config-data backs SHARED_CONFIG_DIR. The credential manager
+		// creates and caches the worker token here, so it must be mounted.
+		{
+			Name:      "config-data",
+			MountPath: ConfigDirPath,
+		},
+	}
+	if allEnvSet[common.SecretsAssertionTokenEnv] != "" {
+		envs = append(envs, corev1.EnvVar{
+			Name:  essAssertionTokenPathEnv,
+			Value: essAssertionTokenPath,
+		})
+		volumeMounts = append(volumeMounts, corev1.VolumeMount{
+			Name:      common.EssDataVolumeName,
+			MountPath: common.EssConfigDir,
+		})
+	}
 
 	c := corev1.Container{
 		Name:            "llm-credential-manager",
@@ -251,18 +497,7 @@ func newLLMCredentialManagerContainer(allEnvSet map[string]string, _ TranslateCo
 				corev1.ResourceMemory: *resource.NewQuantity(128*1<<20, resource.BinarySI),
 			},
 		},
-		VolumeMounts: []corev1.VolumeMount{
-			{
-				Name:      "llm",
-				MountPath: llmDirMountPath,
-			},
-			// config-data backs SHARED_CONFIG_DIR. The credential manager
-			// creates and caches the worker token here, so it must be mounted.
-			{
-				Name:      "config-data",
-				MountPath: ConfigDirPath,
-			},
-		},
+		VolumeMounts: volumeMounts,
 	}
 	return c, nil
 }

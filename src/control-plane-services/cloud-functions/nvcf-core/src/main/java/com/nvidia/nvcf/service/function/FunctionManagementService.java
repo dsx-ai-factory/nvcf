@@ -42,7 +42,10 @@ import com.nvidia.nvcf.service.azp.AuthorizedPartiesService;
 import com.nvidia.nvcf.service.ess.EssService;
 import com.nvidia.nvcf.service.instance.InstanceService;
 import com.nvidia.nvcf.service.registry.RegistryArtifactService;
+import com.nvidia.nvcf.service.telemetry.TelemetryAvailability;
 import com.nvidia.nvcf.service.telemetry.TelemetryLookupService;
+import com.nvidia.nvcf.service.telemetry.TelemetryMapperService;
+import com.nvidia.nvcf.service.telemetry.TelemetryProviderValidator;
 import java.util.Collection;
 import java.util.Comparator;
 import java.util.HashMap;
@@ -115,7 +118,9 @@ public class FunctionManagementService {
     private final InstanceService instanceService;
     private final FunctionDeploymentService deploymentService;
     private final EssService essService;
+    private final TelemetryAvailability telemetryAvailability;
     private final TelemetryLookupService telemetryLookupService;
+    private final TelemetryMapperService telemetryMapperService;
     private final FunctionsRepository functionsRepository;
     private final RegistryArtifactService registryArtifactService;
 
@@ -392,21 +397,20 @@ public class FunctionManagementService {
             throw new ForbiddenException(mesg);
         }
 
-        log.info(MESG_FUNCTION_OPERATION, functionId, functionVersionId, "Deleting");
+        log.info(MESG_FUNCTION_OPERATION, functionId, functionVersionId, "Deleting function");
 
-        // Delete vestiges of the function from various tables.
+        // If the function is currently deployed, then force delete -- the queue, the workers
+        // associated with the function, and the deployment. Also, audit the operation.
+        deploymentService.deleteFunctionDeploymentIfPresent(function, payloadBuilder);
+
+        // Delete the function.
         functionsRepository.delete(function);
 
-        // If the function is currently deployed, delete the queue, the Workers associated
-        // with the function, and the deployment.
-        deploymentService.forceDeleteFunctionDeployment(functionVersionId);
-
-        // Delete any secrets associated with the function
+        // Then, delete any secrets associated with the function.
         essService.deleteFunctionVersionSecrets(functionId, functionVersionId);
 
         // If there are no more versions of a function, we should delete the function-specific
-        // secrets path in ESS and also delete any remaining vestiges such as authorized parties
-        // for wildcard version from azps tables.
+        // secrets path in ESS.
         try {
             functionLookupService.lookupUsingFunctionIdOrThrow(functionId);
         } catch (NotFoundException ex) {
@@ -414,7 +418,7 @@ public class FunctionManagementService {
             essService.deleteFunctionSecrets(functionId);
         }
         functionAuditService.auditFunctionDelete(payloadBuilder, function);
-        log.info(MESG_FUNCTION_OPERATION, functionId, functionVersionId, "Deleted");
+        log.info(MESG_FUNCTION_OPERATION, functionId, functionVersionId, "Deleted function");
     }
 
     public FunctionDto updateFunction(
@@ -495,6 +499,8 @@ public class FunctionManagementService {
             return;
         }
 
+        telemetryAvailability.requireEnabled();
+
         if (telemetry.logsTelemetryId() != null) {
             validateTelemetryType(ncaId, telemetry.logsTelemetryId(), LOGS);
         }
@@ -519,6 +525,10 @@ public class FunctionManagementService {
             log.error(MESG_TELEMETRY_INVALID_TYPE);
             throw new BadRequestException(MESG_TELEMETRY_INVALID_TYPE);
         }
+        TelemetryProviderValidator.validateReference(
+                telemetryId,
+                telemetryMapperService.toTelemetryTypeEnum(expectedType),
+                telemetryMapperService.toTelemetryProviderEnum(telemetryEntity.getProvider()));
     }
 
     private void preRegistrationValidation(

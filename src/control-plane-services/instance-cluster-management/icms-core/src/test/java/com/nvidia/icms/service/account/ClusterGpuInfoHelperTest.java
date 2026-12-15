@@ -16,6 +16,7 @@
  */
 package com.nvidia.icms.service.account;
 
+import com.nvidia.icms.configuration.bean.CapacityGatingProperties;
 import com.nvidia.icms.configuration.bean.IcmsConfigurationProperties;
 import com.nvidia.icms.inbound.rest.model.CloudHealthStatus;
 import com.nvidia.icms.inbound.rest.model.InstanceTypeDetails;
@@ -25,8 +26,7 @@ import com.nvidia.icms.inbound.rest.model.byoc.ClusterStatusEnum;
 import com.nvidia.icms.inbound.rest.model.byoc.InstanceTypeUsageEnum;
 import com.nvidia.icms.inbound.rest.model.byoc.NodeTypeEnum;
 import com.nvidia.icms.outbound.cassandra.byoc.ClusterRepository;
-import com.nvidia.icms.outbound.cassandra.byoc.entity.ClusterByGroupIdAndIdEntity;
-import com.nvidia.icms.outbound.cassandra.byoc.entity.ClusterByGroupIdAndIdKey;
+import com.nvidia.icms.outbound.cassandra.byoc.entity.ClusterEntity;
 import com.nvidia.icms.outbound.cassandra.byoc.entity.GpuV5Udt;
 import com.nvidia.icms.outbound.cassandra.byoc.entity.InstanceTypeUdt;
 import com.nvidia.icms.outbound.cassandra.byoc.entity.InstanceTypeV5Udt;
@@ -112,7 +112,7 @@ class ClusterGpuInfoHelperTest {
 
     @BeforeEach
     void setUp() {
-        clusterGpuInfoHelper = new ClusterGpuInfoHelper(null, null, null, null, COMPUTE_PLATFORM_SERVICE_NON_BYOC, NON_BYOC_AUTHZ_NOOP);
+        clusterGpuInfoHelper = new ClusterGpuInfoHelper(null, null, null, null, null, COMPUTE_PLATFORM_SERVICE_NON_BYOC, NON_BYOC_AUTHZ_NOOP);
         gpuUsage = new HashMap<>();
         cloudHealth = new CloudHealthEntity();
         cloudHealth.setStatus(CloudHealthStatus.HEALTHY);
@@ -776,8 +776,8 @@ class ClusterGpuInfoHelperTest {
     void getReadyClusterInfo_CombinesWildcardAndNcaSpecificClusters() {
         // Given
         String ncaId = "test-nca-id";
-        ClusterByGroupIdAndIdEntity wildcardCluster = createClusterEntity("wildcard-cluster", ClusterRepository.WILDCARD);
-        ClusterByGroupIdAndIdEntity ncaSpecificCluster = createClusterEntity("nca-specific-cluster", ncaId);
+        ClusterEntity wildcardCluster = createClusterEntity("wildcard-cluster", ClusterRepository.WILDCARD);
+        ClusterEntity ncaSpecificCluster = createClusterEntity("nca-specific-cluster", ncaId);
 
         // Mock clusterTargetingHelper to return test clusters
         ClusterTargetingHelper mockClusterTargetingHelper = mock(ClusterTargetingHelper.class);
@@ -786,11 +786,11 @@ class ClusterGpuInfoHelperTest {
         when(mockClusterTargetingHelper.getReadyClusterEntitiesForNcaId(ncaId))
             .thenReturn(Set.of(ncaSpecificCluster));
 
-        IcmsConfigurationProperties mockNonByocConfig = mock(IcmsConfigurationProperties.class);
+        CapacityGatingProperties mockGatingConfig = mock(CapacityGatingProperties.class);
         // Default (unrestricted) GPU-to-NCA behavior so the new compute-platform filter is a no-op here.
-        when(mockNonByocConfig.isNcaAllowedForGpu(anyString(), anyString())).thenReturn(true);
+        when(mockGatingConfig.isNcaAllowedForGpu(anyString(), anyString())).thenReturn(true);
 
-        clusterGpuInfoHelper = new ClusterGpuInfoHelper(mockNonByocConfig, mockClusterTargetingHelper, null, null, COMPUTE_PLATFORM_SERVICE_NON_BYOC, NON_BYOC_AUTHZ_NOOP);
+        clusterGpuInfoHelper = new ClusterGpuInfoHelper(null, mockGatingConfig, mockClusterTargetingHelper, null, null, COMPUTE_PLATFORM_SERVICE_NON_BYOC, NON_BYOC_AUTHZ_NOOP);
 
         // When
         Set<ReadyClusterInfo> result = clusterGpuInfoHelper.getReadyClusterInfo(ncaId);
@@ -833,18 +833,18 @@ class ClusterGpuInfoHelperTest {
     @Test
     void getReadyClusterInfo_WithWildcardNcaId_ReturnsOnlyWildcardClusters() {
         // Given
-        ClusterByGroupIdAndIdEntity wildcardCluster = createClusterEntity("wildcard-cluster", ClusterRepository.WILDCARD);
+        ClusterEntity wildcardCluster = createClusterEntity("wildcard-cluster", ClusterRepository.WILDCARD);
 
         // Mock clusterTargetingHelper to return test cluster
         ClusterTargetingHelper mockClusterTargetingHelper = mock(ClusterTargetingHelper.class);
         when(mockClusterTargetingHelper.getWildCardAllowedClusterCachedInfo())
             .thenReturn(Set.of(wildcardCluster));
 
-        IcmsConfigurationProperties mockNonByocConfig = mock(IcmsConfigurationProperties.class);
+        CapacityGatingProperties mockGatingConfig = mock(CapacityGatingProperties.class);
         // Default (unrestricted) GPU-to-NCA behavior so the new compute-platform filter is a no-op here.
-        when(mockNonByocConfig.isNcaAllowedForGpu(anyString(), anyString())).thenReturn(true);
+        when(mockGatingConfig.isNcaAllowedForGpu(anyString(), anyString())).thenReturn(true);
 
-        clusterGpuInfoHelper = new ClusterGpuInfoHelper(mockNonByocConfig, mockClusterTargetingHelper, null, null, COMPUTE_PLATFORM_SERVICE_NON_BYOC, NON_BYOC_AUTHZ_NOOP);
+        clusterGpuInfoHelper = new ClusterGpuInfoHelper(null, mockGatingConfig, mockClusterTargetingHelper, null, null, COMPUTE_PLATFORM_SERVICE_NON_BYOC, NON_BYOC_AUTHZ_NOOP);
 
         // When
         Set<ReadyClusterInfo> result = clusterGpuInfoHelper.getReadyClusterInfo(ClusterRepository.WILDCARD);
@@ -866,17 +866,17 @@ class ClusterGpuInfoHelperTest {
         String ncaId = "disallowed-nca";
         // createClusterEntity uses ClusterProviderEnum.OCI (a compute platform in the fixture)
         // and gpu == TEST_GPU_NAME.
-        ClusterByGroupIdAndIdEntity platformCluster = createClusterEntity("platform-cluster", ncaId);
+        ClusterEntity platformCluster = createClusterEntity("platform-cluster", ncaId);
 
         ClusterTargetingHelper mockClusterTargetingHelper = mock(ClusterTargetingHelper.class);
         when(mockClusterTargetingHelper.getWildCardAllowedClusterCachedInfo()).thenReturn(Set.of());
         when(mockClusterTargetingHelper.getReadyClusterEntitiesForNcaId(ncaId))
                 .thenReturn(Set.of(platformCluster));
 
-        IcmsConfigurationProperties props = new IcmsConfigurationProperties();
+        CapacityGatingProperties props = new CapacityGatingProperties();
         props.setGpuAllowedNcaIds(Map.of(TEST_GPU_NAME, List.of("allowed-nca")));
 
-        clusterGpuInfoHelper = new ClusterGpuInfoHelper(props, mockClusterTargetingHelper, null, null,
+        clusterGpuInfoHelper = new ClusterGpuInfoHelper(null, props, mockClusterTargetingHelper, null, null,
                 COMPUTE_PLATFORM_SERVICE_NON_BYOC, NON_BYOC_AUTHZ_NOOP);
 
         Set<ReadyClusterInfo> result = clusterGpuInfoHelper.getReadyClusterInfo(ncaId);
@@ -891,17 +891,17 @@ class ClusterGpuInfoHelperTest {
     @Test
     void getReadyClusterInfo_showsRestrictedGpuOnComputePlatform_forAllowedNca() {
         String ncaId = "allowed-nca";
-        ClusterByGroupIdAndIdEntity platformCluster = createClusterEntity("platform-cluster", ncaId);
+        ClusterEntity platformCluster = createClusterEntity("platform-cluster", ncaId);
 
         ClusterTargetingHelper mockClusterTargetingHelper = mock(ClusterTargetingHelper.class);
         when(mockClusterTargetingHelper.getWildCardAllowedClusterCachedInfo()).thenReturn(Set.of());
         when(mockClusterTargetingHelper.getReadyClusterEntitiesForNcaId(ncaId))
                 .thenReturn(Set.of(platformCluster));
 
-        IcmsConfigurationProperties props = new IcmsConfigurationProperties();
+        CapacityGatingProperties props = new CapacityGatingProperties();
         props.setGpuAllowedNcaIds(Map.of(TEST_GPU_NAME, List.of("allowed-nca")));
 
-        clusterGpuInfoHelper = new ClusterGpuInfoHelper(props, mockClusterTargetingHelper, null, null,
+        clusterGpuInfoHelper = new ClusterGpuInfoHelper(null, props, mockClusterTargetingHelper, null, null,
                 COMPUTE_PLATFORM_SERVICE_NON_BYOC, NON_BYOC_AUTHZ_NOOP);
 
         Set<ReadyClusterInfo> result = clusterGpuInfoHelper.getReadyClusterInfo(ncaId);
@@ -916,7 +916,7 @@ class ClusterGpuInfoHelperTest {
     @Test
     void getReadyClusterInfo_keepsRestrictedGpuOnByocCluster_forDisallowedNca() {
         String ncaId = "disallowed-nca";
-        ClusterByGroupIdAndIdEntity byocCluster = createClusterEntity(
+        ClusterEntity byocCluster = createClusterEntity(
                 "byoc-cluster", ncaId, TEST_CLUSTER_GROUP, ClusterProviderEnum.AWS, null);
 
         ClusterTargetingHelper mockClusterTargetingHelper = mock(ClusterTargetingHelper.class);
@@ -924,10 +924,10 @@ class ClusterGpuInfoHelperTest {
         when(mockClusterTargetingHelper.getReadyClusterEntitiesForNcaId(ncaId))
                 .thenReturn(Set.of(byocCluster));
 
-        IcmsConfigurationProperties props = new IcmsConfigurationProperties();
+        CapacityGatingProperties props = new CapacityGatingProperties();
         props.setGpuAllowedNcaIds(Map.of(TEST_GPU_NAME, List.of("allowed-nca")));
 
-        clusterGpuInfoHelper = new ClusterGpuInfoHelper(props, mockClusterTargetingHelper, null, null,
+        clusterGpuInfoHelper = new ClusterGpuInfoHelper(null, props, mockClusterTargetingHelper, null, null,
                 COMPUTE_PLATFORM_SERVICE_NON_BYOC, NON_BYOC_AUTHZ_NOOP);
 
         Set<ReadyClusterInfo> result = clusterGpuInfoHelper.getReadyClusterInfo(ncaId);
@@ -936,20 +936,20 @@ class ClusterGpuInfoHelperTest {
     }
 
     /**
-     * Creates a ClusterByGroupIdAndIdEntity object with test data.
+     * Creates a ClusterEntity object with test data.
      * 
      * @param clusterName The name of the cluster
      * @param ncaId The NVIDIA Cloud Account ID this cluster belongs to
-     * @return A ClusterByGroupIdAndIdEntity object with the specified properties
+     * @return A ClusterEntity object with the specified properties
      */
-    private ClusterByGroupIdAndIdEntity createClusterEntity(String clusterName, String ncaId) {
+    private ClusterEntity createClusterEntity(String clusterName, String ncaId) {
         return createClusterEntity(clusterName, ncaId, TEST_CLUSTER_GROUP, ClusterProviderEnum.OCI, null);
     }
 
-    private ClusterByGroupIdAndIdEntity createClusterEntity(
+    private ClusterEntity createClusterEntity(
             String clusterId, String ncaId, String clusterGroupName,
             ClusterProviderEnum provider, Set<String> authorizedNcaIds) {
-        ClusterByGroupIdAndIdEntity entity = new ClusterByGroupIdAndIdEntity();
+        ClusterEntity entity = new ClusterEntity();
         entity.setClusterName(clusterId);
         entity.setNcaId(ncaId);
         entity.setClusterGroupName(clusterGroupName);
@@ -960,11 +960,8 @@ class ClusterGpuInfoHelperTest {
             entity.setAuthorizedNcaIds(authorizedNcaIds);
         }
 
-        ClusterByGroupIdAndIdKey key = ClusterByGroupIdAndIdKey.builder()
-            .clusterId(clusterId)
-            .clusterGroupId(clusterGroupName)
-            .build();
-        entity.setKey(key);
+        entity.setClusterId(clusterId);
+        entity.setClusterGroupId(clusterGroupName);
 
         GpuV5Udt gpu = GpuV5Udt.builder()
             .name(TEST_GPU_NAME)
@@ -993,7 +990,7 @@ class ClusterGpuInfoHelperTest {
         List<ReservationEntity> expected = new ArrayList<>(List.of(activeReservation));
         when(mockProcessor.getActiveReservationsForNcaId(ncaId)).thenReturn(expected);
 
-        clusterGpuInfoHelper = new ClusterGpuInfoHelper(null, null, mockProcessor, null, COMPUTE_PLATFORM_SERVICE_NON_BYOC, NON_BYOC_AUTHZ_NOOP);
+        clusterGpuInfoHelper = new ClusterGpuInfoHelper(null, null, null, mockProcessor, null, COMPUTE_PLATFORM_SERVICE_NON_BYOC, NON_BYOC_AUTHZ_NOOP);
 
         // When
         List<ReservationEntity> result = clusterGpuInfoHelper.getActiveReservationsPerNcaId(ncaId);
@@ -1120,7 +1117,7 @@ class ClusterGpuInfoHelperTest {
         ReservationProcessor reservationProcessor = mock(ReservationProcessor.class);
         when(reservationProcessor.calculateAvailableCapacityForHealthyZone(reservation))
             .thenReturn((double) TEST_RESERVED_CAPACITY);
-        clusterGpuInfoHelper = new ClusterGpuInfoHelper(null, null, reservationProcessor, instanceLifecycleHelper, COMPUTE_PLATFORM_SERVICE_NON_BYOC, NON_BYOC_AUTHZ_NOOP);
+        clusterGpuInfoHelper = new ClusterGpuInfoHelper(null, null, null, reservationProcessor, instanceLifecycleHelper, COMPUTE_PLATFORM_SERVICE_NON_BYOC, NON_BYOC_AUTHZ_NOOP);
 
         // When
         int result = clusterGpuInfoHelper.getAvailableCapacity(TEST_NCA_ID, readyClusterInfo, reservationByGpuByClusterId, cloudHealthByClusterId);
@@ -1155,7 +1152,7 @@ class ClusterGpuInfoHelperTest {
         // Mock configuration - no need to check flag since there's no reservation
         IcmsConfigurationProperties nonByocConfigurationProperties = mock(IcmsConfigurationProperties.class);
 
-        clusterGpuInfoHelper = new ClusterGpuInfoHelper(nonByocConfigurationProperties, null, null, null, COMPUTE_PLATFORM_SERVICE_NON_BYOC, NON_BYOC_AUTHZ_NOOP);
+        clusterGpuInfoHelper = new ClusterGpuInfoHelper(nonByocConfigurationProperties, null, null, null, null, COMPUTE_PLATFORM_SERVICE_NON_BYOC, NON_BYOC_AUTHZ_NOOP);
 
         // When
         int result = clusterGpuInfoHelper.getAvailableCapacity(TEST_NCA_ID, readyClusterInfo, reservationByGpuByClusterId, cloudHealthByClusterId);
@@ -1231,7 +1228,7 @@ class ClusterGpuInfoHelperTest {
         ReservationProcessor reservationProcessor = mock(ReservationProcessor.class);
         when(reservationProcessor.calculateAvailableCapacityForHealthyZone(reservation))
             .thenReturn(0.0);
-        clusterGpuInfoHelper = new ClusterGpuInfoHelper(nonByocConfigurationProperties, null, reservationProcessor, instanceLifecycleHelper, COMPUTE_PLATFORM_SERVICE_NON_BYOC, NON_BYOC_AUTHZ_NOOP);
+        clusterGpuInfoHelper = new ClusterGpuInfoHelper(nonByocConfigurationProperties, null, null, reservationProcessor, instanceLifecycleHelper, COMPUTE_PLATFORM_SERVICE_NON_BYOC, NON_BYOC_AUTHZ_NOOP);
 
         // When
         int result = clusterGpuInfoHelper.getAvailableCapacity(TEST_NCA_ID, readyClusterInfo, reservationByGpuByClusterId, cloudHealthByClusterId);
@@ -1278,7 +1275,7 @@ class ClusterGpuInfoHelperTest {
             .thenReturn((double) TEST_CAPACITY_1);
         when(reservationProcessor.calculateAvailableCapacityForHealthyZone(reservation2))
             .thenReturn((double) TEST_CAPACITY_2);
-        clusterGpuInfoHelper = new ClusterGpuInfoHelper(nonByocConfigurationProperties, null, reservationProcessor, instanceLifecycleHelper, COMPUTE_PLATFORM_SERVICE_NON_BYOC, NON_BYOC_AUTHZ_NOOP);
+        clusterGpuInfoHelper = new ClusterGpuInfoHelper(nonByocConfigurationProperties, null, null, reservationProcessor, instanceLifecycleHelper, COMPUTE_PLATFORM_SERVICE_NON_BYOC, NON_BYOC_AUTHZ_NOOP);
 
         // When
         int result = clusterGpuInfoHelper.getAvailableCapacity(TEST_NCA_ID, readyClusterInfo, reservationByGpuByClusterId, cloudHealthByClusterId);
@@ -1322,7 +1319,7 @@ class ClusterGpuInfoHelperTest {
         when(instanceLifecycleHelper.useSpotCapacityPostReservedExhausted(TEST_NCA_ID)).thenReturn(true);
 
         // When
-        clusterGpuInfoHelper = new ClusterGpuInfoHelper(nonByocConfigurationProperties, null, reservationProcessor, instanceLifecycleHelper, COMPUTE_PLATFORM_SERVICE_NON_BYOC, NON_BYOC_AUTHZ_NOOP);
+        clusterGpuInfoHelper = new ClusterGpuInfoHelper(nonByocConfigurationProperties, null, null, reservationProcessor, instanceLifecycleHelper, COMPUTE_PLATFORM_SERVICE_NON_BYOC, NON_BYOC_AUTHZ_NOOP);
         int result = clusterGpuInfoHelper.getAvailableCapacity(TEST_NCA_ID, readyClusterInfo, reservationByGpuByClusterId, cloudHealthByClusterId);
 
         // Then
@@ -1360,7 +1357,7 @@ class ClusterGpuInfoHelperTest {
         when(instanceLifecycleHelper.useSpotCapacityPostReservedExhausted(TEST_NCA_ID)).thenReturn(false);
 
         // When
-        clusterGpuInfoHelper = new ClusterGpuInfoHelper(nonByocConfigurationProperties, null, null, instanceLifecycleHelper, COMPUTE_PLATFORM_SERVICE_NON_BYOC, NON_BYOC_AUTHZ_NOOP);
+        clusterGpuInfoHelper = new ClusterGpuInfoHelper(nonByocConfigurationProperties, null, null, null, instanceLifecycleHelper, COMPUTE_PLATFORM_SERVICE_NON_BYOC, NON_BYOC_AUTHZ_NOOP);
         int result = clusterGpuInfoHelper.getAvailableCapacity(TEST_NCA_ID, readyClusterInfo, reservationByGpuByClusterId, cloudHealthByClusterId);
 
         // Then
@@ -1379,7 +1376,7 @@ class ClusterGpuInfoHelperTest {
         IcmsConfigurationProperties mockProperties = mock(IcmsConfigurationProperties.class);
         when(mockProperties.isIncludeCustomPublicClustersInAccountInfoApis()).thenReturn(true);
 
-        clusterGpuInfoHelper = new ClusterGpuInfoHelper(mockProperties, null, null, null, COMPUTE_PLATFORM_SERVICE_NON_BYOC, NON_BYOC_AUTHZ_NOOP);
+        clusterGpuInfoHelper = new ClusterGpuInfoHelper(mockProperties, null, null, null, null, COMPUTE_PLATFORM_SERVICE_NON_BYOC, NON_BYOC_AUTHZ_NOOP);
 
         InstanceTypeAvailabilityResponse.Cluster cluster = new InstanceTypeAvailabilityResponse.Cluster();
         cluster.setClusterGroup("test-group");
@@ -1403,7 +1400,7 @@ class ClusterGpuInfoHelperTest {
         IcmsConfigurationProperties mockProperties = mock(IcmsConfigurationProperties.class);
         when(mockProperties.isIncludeCustomPublicClustersInAccountInfoApis()).thenReturn(false);
 
-        clusterGpuInfoHelper = new ClusterGpuInfoHelper(mockProperties, null, null, null, COMPUTE_PLATFORM_SERVICE_NON_BYOC, NON_BYOC_AUTHZ_NOOP);
+        clusterGpuInfoHelper = new ClusterGpuInfoHelper(mockProperties, null, null, null, null, COMPUTE_PLATFORM_SERVICE_NON_BYOC, NON_BYOC_AUTHZ_NOOP);
 
         InstanceTypeAvailabilityResponse.Cluster cluster = new InstanceTypeAvailabilityResponse.Cluster();
         cluster.setClusterGroup("test-group");
@@ -1576,7 +1573,7 @@ class ClusterGpuInfoHelperTest {
         ReservationProcessor reservationProcessor = mock(ReservationProcessor.class);
         when(reservationProcessor.calculateAvailableCapacityForHealthyZone(reservation)).thenReturn(5.0);
         
-        clusterGpuInfoHelper = new ClusterGpuInfoHelper(nonByocConfigurationProperties, null, reservationProcessor, instanceLifecycleHelper, COMPUTE_PLATFORM_SERVICE_NON_BYOC, NON_BYOC_AUTHZ_NOOP);
+        clusterGpuInfoHelper = new ClusterGpuInfoHelper(nonByocConfigurationProperties, null, null, reservationProcessor, instanceLifecycleHelper, COMPUTE_PLATFORM_SERVICE_NON_BYOC, NON_BYOC_AUTHZ_NOOP);
         
         // Act
         int result = clusterGpuInfoHelper.getAvailableCapacity(TEST_NCA_ID, readyClusterInfo, reservationByGpuByClusterId, cloudHealthByClusterId);
@@ -1623,7 +1620,7 @@ class ClusterGpuInfoHelperTest {
         ReservationProcessor reservationProcessor = mock(ReservationProcessor.class);
         when(reservationProcessor.calculateAvailableCapacityForHealthyZone(reservation)).thenReturn(5.0);
         
-        clusterGpuInfoHelper = new ClusterGpuInfoHelper(nonByocConfigurationProperties, null, reservationProcessor, instanceLifecycleHelper, COMPUTE_PLATFORM_SERVICE_NON_BYOC, NON_BYOC_AUTHZ_NOOP);
+        clusterGpuInfoHelper = new ClusterGpuInfoHelper(nonByocConfigurationProperties, null, null, reservationProcessor, instanceLifecycleHelper, COMPUTE_PLATFORM_SERVICE_NON_BYOC, NON_BYOC_AUTHZ_NOOP);
         
         // Act
         int result = clusterGpuInfoHelper.getAvailableCapacity(TEST_NCA_ID, readyClusterInfo, reservationByGpuByClusterId, cloudHealthByClusterId);
@@ -1670,7 +1667,7 @@ class ClusterGpuInfoHelperTest {
         ReservationProcessor reservationProcessor = mock(ReservationProcessor.class);
         when(reservationProcessor.calculateAvailableCapacityForHealthyZone(reservation)).thenReturn(0.0);
         
-        clusterGpuInfoHelper = new ClusterGpuInfoHelper(nonByocConfigurationProperties, null, reservationProcessor, instanceLifecycleHelper, COMPUTE_PLATFORM_SERVICE_NON_BYOC, NON_BYOC_AUTHZ_NOOP);
+        clusterGpuInfoHelper = new ClusterGpuInfoHelper(nonByocConfigurationProperties, null, null, reservationProcessor, instanceLifecycleHelper, COMPUTE_PLATFORM_SERVICE_NON_BYOC, NON_BYOC_AUTHZ_NOOP);
         
         // Act
         int result = clusterGpuInfoHelper.getAvailableCapacity(TEST_NCA_ID, readyClusterInfo, reservationByGpuByClusterId, cloudHealthByClusterId);
@@ -1717,7 +1714,7 @@ class ClusterGpuInfoHelperTest {
         ReservationProcessor reservationProcessor = mock(ReservationProcessor.class);
         when(reservationProcessor.calculateAvailableCapacityForHealthyZone(reservation)).thenReturn(0.0);
         
-        clusterGpuInfoHelper = new ClusterGpuInfoHelper(nonByocConfigurationProperties, null, reservationProcessor, instanceLifecycleHelper, COMPUTE_PLATFORM_SERVICE_NON_BYOC, NON_BYOC_AUTHZ_NOOP);
+        clusterGpuInfoHelper = new ClusterGpuInfoHelper(nonByocConfigurationProperties, null, null, reservationProcessor, instanceLifecycleHelper, COMPUTE_PLATFORM_SERVICE_NON_BYOC, NON_BYOC_AUTHZ_NOOP);
         
         // Act
         int result = clusterGpuInfoHelper.getAvailableCapacity(TEST_NCA_ID, readyClusterInfo, reservationByGpuByClusterId, cloudHealthByClusterId);
@@ -1762,7 +1759,7 @@ class ClusterGpuInfoHelperTest {
         // because calculateAvailableCapacityForHealthyZone is never called for unhealthy clusters
         ReservationProcessor reservationProcessor = mock(ReservationProcessor.class);
         
-        clusterGpuInfoHelper = new ClusterGpuInfoHelper(nonByocConfigurationProperties, null, reservationProcessor, instanceLifecycleHelper, COMPUTE_PLATFORM_SERVICE_NON_BYOC, NON_BYOC_AUTHZ_NOOP);
+        clusterGpuInfoHelper = new ClusterGpuInfoHelper(nonByocConfigurationProperties, null, null, reservationProcessor, instanceLifecycleHelper, COMPUTE_PLATFORM_SERVICE_NON_BYOC, NON_BYOC_AUTHZ_NOOP);
         
         // Act
         int result = clusterGpuInfoHelper.getAvailableCapacity(TEST_NCA_ID, readyClusterInfo, reservationByGpuByClusterId, cloudHealthByClusterId);
@@ -1809,7 +1806,7 @@ class ClusterGpuInfoHelperTest {
         ReservationProcessor reservationProcessor = mock(ReservationProcessor.class);
         when(reservationProcessor.calculateAvailableCapacityForHealthyZone(reservation)).thenReturn(0.0);
         
-        clusterGpuInfoHelper = new ClusterGpuInfoHelper(nonByocConfigurationProperties, null, reservationProcessor, instanceLifecycleHelper, COMPUTE_PLATFORM_SERVICE_NON_BYOC, NON_BYOC_AUTHZ_NOOP);
+        clusterGpuInfoHelper = new ClusterGpuInfoHelper(nonByocConfigurationProperties, null, null, reservationProcessor, instanceLifecycleHelper, COMPUTE_PLATFORM_SERVICE_NON_BYOC, NON_BYOC_AUTHZ_NOOP);
         
         // Act
         int result = clusterGpuInfoHelper.getAvailableCapacity(TEST_NCA_ID, readyClusterInfo, reservationByGpuByClusterId, cloudHealthByClusterId);
@@ -1859,7 +1856,7 @@ class ClusterGpuInfoHelperTest {
         when(reservationProcessor.calculateAvailableCapacityForHealthyZone(reservation1)).thenReturn(3.0);
         when(reservationProcessor.calculateAvailableCapacityForHealthyZone(reservation2)).thenReturn(2.0);
         
-        clusterGpuInfoHelper = new ClusterGpuInfoHelper(nonByocConfigurationProperties, null, reservationProcessor, instanceLifecycleHelper, COMPUTE_PLATFORM_SERVICE_NON_BYOC, NON_BYOC_AUTHZ_NOOP);
+        clusterGpuInfoHelper = new ClusterGpuInfoHelper(nonByocConfigurationProperties, null, null, reservationProcessor, instanceLifecycleHelper, COMPUTE_PLATFORM_SERVICE_NON_BYOC, NON_BYOC_AUTHZ_NOOP);
         
         // Act
         int result = clusterGpuInfoHelper.getAvailableCapacity(TEST_NCA_ID, readyClusterInfo, reservationByGpuByClusterId, cloudHealthByClusterId);
@@ -1909,7 +1906,7 @@ class ClusterGpuInfoHelperTest {
         when(reservationProcessor.calculateAvailableCapacityForHealthyZone(reservation1)).thenReturn(0.0);
         when(reservationProcessor.calculateAvailableCapacityForHealthyZone(reservation2)).thenReturn(0.0);
         
-        clusterGpuInfoHelper = new ClusterGpuInfoHelper(nonByocConfigurationProperties, null, reservationProcessor, instanceLifecycleHelper, COMPUTE_PLATFORM_SERVICE_NON_BYOC, NON_BYOC_AUTHZ_NOOP);
+        clusterGpuInfoHelper = new ClusterGpuInfoHelper(nonByocConfigurationProperties, null, null, reservationProcessor, instanceLifecycleHelper, COMPUTE_PLATFORM_SERVICE_NON_BYOC, NON_BYOC_AUTHZ_NOOP);
         
         // Act
         int result = clusterGpuInfoHelper.getAvailableCapacity(TEST_NCA_ID, readyClusterInfo, reservationByGpuByClusterId, cloudHealthByClusterId);
@@ -1917,4 +1914,4 @@ class ClusterGpuInfoHelperTest {
         // Assert
         assertEquals(10, result, "Should return reserved + spot capacity (0 + 10 = 10) when flag is enabled");
     }
-} 
+}

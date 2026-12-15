@@ -17,6 +17,7 @@
 
 package com.nvidia.apikeys.services;
 
+import java.util.Set;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -29,6 +30,8 @@ import com.nvidia.apikeys.dto.introspection.IntrospectionResponse;
 import com.nvidia.apikeys.dto.authz.AuthzResponse;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import static com.nvidia.apikeys.TestData.SERVICE_VO_1;
+import static com.nvidia.apikeys.TestData.servicesService;
 import org.mockito.InjectMocks;
 import org.mockito.Spy;
 import org.mockito.junit.jupiter.MockitoExtension;
@@ -38,16 +41,55 @@ class AuthzServiceTest {
 
     private static final String NVCF_SERVICE_ID = "nvidia-cloud-functions-ncp-service-id-aketm";
     private static final String NVCT_SERVICE_ID = "nvidia-cloud-tasks-ncp-service-id-nvcttasks";
+    private static final String ICMS_SERVICE_ID = "icms-api";
 
     @Spy
     private NakProperties nakPropertiesSpy = NakProperties.builder()
             .ncaId("test-nca-id")
             .build();
 
+    @Spy
+    private ServicesService servicesService = servicesService(SERVICE_VO_1);
+
     @InjectMocks
     private AuthzService authzService;
 
     private final JsonMapper jsonMapper = JsonUtils.getRequestResponseJsonMapper();
+
+    @Test
+    void evaluatePolicy_selectsIcmsAudienceAndPreservesPermissions() throws Exception {
+        var response = jsonMapper.readValue("""
+                {"owner_id":"owner-1","authorizations":{"policies":[
+                  {"aud":"nvidia-cloud-functions-ncp-service-id-aketm","scopes":["list_functions"]},
+                   {"aud":"icms-api",
+                   "scopes":["cluster_listing"],
+                   "resources":[{"type":"account-clusters","id":"*"}]}
+                ]}}
+                """, IntrospectionResponse.class);
+
+        var result = authzService.evaluatePolicy(ICMS_SERVICE_ID, response, "apikey.allow");
+
+        assertTrue(result.isAllowed());
+        assertEquals("test-nca-id", result.getNcaId());
+        assertEquals("owner-1", result.getOwnerId());
+        assertEquals(ICMS_SERVICE_ID, result.getPolicy().get("aud").asString());
+        assertEquals("cluster_listing", result.getPolicy().get("scopes").get(0).asString());
+        assertEquals("account-clusters", result.getPolicy().get("resources").get(0)
+                .get("type").asString());
+    }
+
+    @Test
+    void evaluatePolicy_rejectsKeyWithoutIcmsAudience() throws Exception {
+        var response = jsonMapper.readValue("""
+                {"authorizations":{"policies":[
+                  {"aud":"nvidia-cloud-functions-ncp-service-id-aketm",
+                   "scopes":["list_functions"]}
+                ]}}
+                """, IntrospectionResponse.class);
+
+        assertThrows(RuntimeException.class,
+                () -> authzService.evaluatePolicy(ICMS_SERVICE_ID, response, "apikey.allow"));
+    }
 
     @Test
     void evaluatePolicy_shouldReturnValidResponse() throws Exception {
@@ -68,11 +110,12 @@ class AuthzServiceTest {
         var introspectionResponse = jsonMapper.readValue(json,IntrospectionResponse.class);
 
         // Act
-        AuthzResponse.Result response = authzService.evaluatePolicy(NVCF_SERVICE_ID, introspectionResponse);
+        AuthzResponse.Result response = authzService.evaluatePolicy(NVCF_SERVICE_ID, introspectionResponse, "apikey.allow");
 
         // Assert
         assertNotNull(response);
         assertEquals("test-nca-id", response.getNcaId());
+        assertEquals("test-nca-id", response.getOwnerNcaId());
         assertTrue(response.isAllowed());
         assertNotNull(response.getPolicy());
         assertEquals("test-policy", response.getPolicy().get("policy").asString());
@@ -98,11 +141,12 @@ class AuthzServiceTest {
 
         // Act
         AuthzResponse.Result response =
-                authzService.evaluatePolicy(NVCT_SERVICE_ID, introspectionResponse);
+                authzService.evaluatePolicy(NVCT_SERVICE_ID, introspectionResponse, "apikey.allow");
 
         // Assert
         assertNotNull(response);
         assertEquals("test-nca-id", response.getNcaId());
+        assertEquals("test-nca-id", response.getOwnerNcaId());
         assertTrue(response.isAllowed());
         assertNotNull(response.getPolicy());
         assertEquals("nvct-test-policy", response.getPolicy().get("policy").asString());
@@ -135,7 +179,7 @@ class AuthzServiceTest {
         var introspectionResponse = jsonMapper.readValue(json, IntrospectionResponse.class);
 
         // Act
-        AuthzResponse.Result response = authzService.evaluatePolicy(NVCF_SERVICE_ID, introspectionResponse);
+        AuthzResponse.Result response = authzService.evaluatePolicy(NVCF_SERVICE_ID, introspectionResponse, "apikey.allow");
 
         // Assert
         assertNotNull(response);
@@ -156,7 +200,7 @@ class AuthzServiceTest {
 
         // Act & Assert
         RuntimeException exception = assertThrows(RuntimeException.class,
-                () -> authzService.evaluatePolicy(NVCF_SERVICE_ID, introspectionResponse));
+                () -> authzService.evaluatePolicy(NVCF_SERVICE_ID, introspectionResponse, "apikey.allow"));
         assertEquals("Found no policies in api keys authorizations", exception.getMessage());
     }
 
@@ -175,7 +219,7 @@ class AuthzServiceTest {
 
         // Act & Assert
         RuntimeException exception = assertThrows(RuntimeException.class,
-                () -> authzService.evaluatePolicy(NVCF_SERVICE_ID, introspectionResponse));
+                () -> authzService.evaluatePolicy(NVCF_SERVICE_ID, introspectionResponse, "apikey.allow"));
         assertEquals("Policies field is not an array", exception.getMessage());
     }
 
@@ -203,7 +247,7 @@ class AuthzServiceTest {
 
         // Act & Assert
         RuntimeException exception = assertThrows(RuntimeException.class,
-                () -> authzService.evaluatePolicy(NVCF_SERVICE_ID, introspectionResponse));
+                () -> authzService.evaluatePolicy(NVCF_SERVICE_ID, introspectionResponse, "apikey.allow"));
         assertEquals(
                 "Found no matching policy in api keys authorizations for audience: " + NVCF_SERVICE_ID,
                 exception.getMessage());
@@ -232,13 +276,99 @@ class AuthzServiceTest {
 
         // Act — evaluate twice with different audience ids against the same key.
         AuthzResponse.Result nvcfResult =
-                authzService.evaluatePolicy(NVCF_SERVICE_ID, introspectionResponse);
+                authzService.evaluatePolicy(NVCF_SERVICE_ID, introspectionResponse, "apikey.allow");
         AuthzResponse.Result nvctResult =
-                authzService.evaluatePolicy(NVCT_SERVICE_ID, introspectionResponse);
+                authzService.evaluatePolicy(NVCT_SERVICE_ID, introspectionResponse, "apikey.allow");
 
         // Assert — each audience picks its own policy.
         assertEquals("nvcf-policy", nvcfResult.getPolicy().get("policy").asString());
         assertEquals("nvct-policy", nvctResult.getPolicy().get("policy").asString());
     }
 
+    @Test
+    void evaluatePolicy_omitsAccountTokenRateLimitForGenericRule() throws Exception {
+        var introspectionResponse = jsonMapper.readValue("""
+                {"authorizations": {"policies": [
+                    {"aud": "nvidia-cloud-functions-ncp-service-id-aketm", "policy": "test-policy"}
+                ]}}
+                """, IntrospectionResponse.class);
+
+        var response = authzService.evaluatePolicy(NVCF_SERVICE_ID, introspectionResponse, "apikey.allow");
+
+        assertEquals(null, response.getAccountTokenRateLimit());
+    }
+
+    @Test
+    void evaluatePolicy_setsAccountTokenRateLimitForLlmAllowRule() throws Exception {
+        var introspectionResponse = jsonMapper.readValue("""
+                {"authorizations": {"policies": [
+                    {"aud": "nvidia-cloud-functions-ncp-service-id-aketm", "policy": "test-policy"}
+                ]}}
+                """, IntrospectionResponse.class);
+
+        var response = authzService.evaluatePolicy(NVCF_SERVICE_ID, introspectionResponse, "apikey.llm_allow");
+
+        assertNotNull(response.getAccountTokenRateLimit());
+    }
+
+    @Test
+    void resolveTieredRateLimit_shouldReturnPlaceholderRateLimit() {
+        var response = authzService.resolveTieredRateLimit("test-nca-id");
+
+        assertNotNull(response);
+    }
+
+
+    @Test
+    void evaluatePolicy_usesNcaIdFromIntrospection() throws Exception {
+        var introspectionResponse = jsonMapper.readValue("""
+                {"nca_id": "stored-nca-id", "authorizations": {"policies": [{"aud": "%s"}]}}
+                """.formatted(NVCF_SERVICE_ID), IntrospectionResponse.class);
+
+        AuthzResponse.Result response =
+                authzService.evaluatePolicy(NVCF_SERVICE_ID, introspectionResponse, "apikey.allow");
+
+        assertEquals("stored-nca-id", response.getNcaId());
+        assertEquals("stored-nca-id", response.getOwnerNcaId());
+    }
+
+    @Test
+    void evaluatePolicy_matchesLegacyPolicyAudienceToCanonicalRequest() throws Exception {
+        String json = """
+                {"authorizations": {"policies": [
+                    {"aud": "nvidia-cloud-functions-ncp-service-id-aketm", "policy": "legacy-policy"}
+                ]}}
+                """;
+        var introspectionResponse = jsonMapper.readValue(json, IntrospectionResponse.class);
+        var aliased = servicesService(SERVICE_VO_1.toBuilder()
+                .serviceId("cloud-functions")
+                .legacyServiceIds(Set.of(NVCF_SERVICE_ID))
+                .build());
+        var aliasedAuthz = new AuthzService(nakPropertiesSpy, aliased);
+
+        AuthzResponse.Result response = aliasedAuthz.evaluatePolicy(
+                "cloud-functions", introspectionResponse, "apikey.allow");
+
+        assertEquals("legacy-policy", response.getPolicy().get("policy").asString());
+    }
+
+    @Test
+    void evaluatePolicy_matchesCanonicalPolicyAudienceToLegacyRequest() throws Exception {
+        String json = """
+                {"authorizations": {"policies": [
+                    {"aud": "cloud-functions", "policy": "canonical-policy"}
+                ]}}
+                """;
+        var introspectionResponse = jsonMapper.readValue(json, IntrospectionResponse.class);
+        var aliased = servicesService(SERVICE_VO_1.toBuilder()
+                .serviceId("cloud-functions")
+                .legacyServiceIds(Set.of(NVCF_SERVICE_ID))
+                .build());
+        var aliasedAuthz = new AuthzService(nakPropertiesSpy, aliased);
+
+        AuthzResponse.Result response = aliasedAuthz.evaluatePolicy(
+                NVCF_SERVICE_ID, introspectionResponse, "apikey.allow");
+
+        assertEquals("canonical-policy", response.getPolicy().get("policy").asString());
+    }
 }

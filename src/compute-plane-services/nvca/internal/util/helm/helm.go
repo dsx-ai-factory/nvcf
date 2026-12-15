@@ -18,10 +18,10 @@ limitations under the License.
 package helm
 
 import (
-	"github.com/NVIDIA/nvcf/src/libraries/go/lib/pkg/icms-translate/translate/common"
-	"github.com/NVIDIA/nvcf/src/libraries/go/lib/pkg/icms-translate/translate/function"
+	"github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/icms-translate/translate/common"
+	"github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/icms-translate/translate/function"
 
-	nvcav2beta1 "github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/apis/nvca/v2beta1"
+	nvcav2beta1 "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/apis/nvca/v2beta1"
 )
 
 const (
@@ -42,7 +42,7 @@ func isMiniServiceType(req *nvcav2beta1.ICMSRequest) bool {
 	}
 	// TODO(mcamp): move this detection to the translate library
 	return (req.Spec.CreationMsgInfo.FunctionLaunchSpecification != nil &&
-		req.Spec.CreationMsgInfo.FunctionLaunchSpecification.HelmChartLaunchSpecification != nil) ||
+		req.Spec.CreationMsgInfo.FunctionLaunchSpecification.HelmChartLaunchSpecification.Defined()) ||
 		(req.Spec.CreationMsgInfo.TaskLaunchSpecification != nil &&
-			req.Spec.CreationMsgInfo.TaskLaunchSpecification.HelmChartLaunchSpecification != nil)
+			req.Spec.CreationMsgInfo.TaskLaunchSpecification.HelmChartLaunchSpecification.Defined())
 }

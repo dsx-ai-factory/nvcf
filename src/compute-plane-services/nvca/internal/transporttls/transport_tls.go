@@ -23,14 +23,15 @@ import (
 	"regexp"
 	"strings"
 
-	"github.com/NVIDIA/nvcf/src/libraries/go/lib/pkg/icms-translate/translate/function"
-	"github.com/NVIDIA/nvcf/src/libraries/go/lib/pkg/trustbundle"
-	nvcaconfig "github.com/NVIDIA/nvcf/src/libraries/go/lib/pkg/types/nvca/config"
+	"github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/icms-translate/translate/common"
+	"github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/icms-translate/translate/function"
+	"github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/trustbundle"
+	nvcaconfig "github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/types/nvca/config"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/utils/ptr"
 
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/internal/util/k8sutil"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/util/k8sutil"
 )
 
 const (
@@ -54,6 +55,7 @@ const (
 	SystemCertDir        = "/etc/ssl/certs"
 	SystemCertFile       = "/etc/ssl/certs/" + InstalledBundleFile
 	CertPathEnv          = "STARGATE_TLS_CERT_PATH"
+	GrpcTLSCACertPathEnv = "STARGATE_GRPC_TLS_CA_CERT_PATH"
 )
 
 var fingerprintPattern = regexp.MustCompile(`^sha256:[a-f0-9]{64}$`)
@@ -166,11 +168,27 @@ func InjectIntoPodSpec(podSpec *corev1.PodSpec, cfg nvcaconfig.TransportTLSConfi
 		MountPath: cfg.InstalledBundleMountPath,
 		ReadOnly:  true,
 	})
-	k8sutil.AddEnvsToContainer(llmWorker, corev1.EnvVar{
-		Name:  CertPathEnv,
-		Value: cfg.InstalledBundleMountPath + "/" + InstalledBundleFile,
-	})
+	installedBundleFile := cfg.InstalledBundleMountPath + "/" + InstalledBundleFile
+	envs := []corev1.EnvVar{{Name: CertPathEnv, Value: installedBundleFile}}
+	if llmWorkerUsesHTTPSRegistration(llmWorker) {
+		envs = append(envs, corev1.EnvVar{Name: GrpcTLSCACertPathEnv, Value: installedBundleFile})
+	}
+	k8sutil.AddEnvsToContainer(llmWorker, envs...)
 	return nil
+}
+
+func llmWorkerUsesHTTPSRegistration(container *corev1.Container) bool {
+	for _, arg := range container.Args {
+		if address, found := strings.CutPrefix(strings.TrimSpace(arg), "--stargate-address="); found {
+			return strings.HasPrefix(strings.TrimSpace(address), "https://")
+		}
+	}
+	for _, env := range container.Env {
+		if env.Name == "LLM_REQUEST_ROUTER_ADDRESS" || env.Name == "STARGATE_ADDRESS" {
+			return strings.HasPrefix(strings.TrimSpace(env.Value), "https://")
+		}
+	}
+	return false
 }
 
 func validateInstalledBundleMountConflict(container *corev1.Container, mountPath string) error {
@@ -238,6 +256,7 @@ func upsertInstallContainer(
 	resources corev1.ResourceRequirements,
 	cfg nvcaconfig.TransportTLSConfig,
 ) {
+	common.EnsureWorkerInitFSGroup(podSpec)
 	upsertContainer(&podSpec.InitContainers, corev1.Container{
 		Name:            InstallContainerName,
 		Image:           image,
@@ -254,10 +273,7 @@ func upsertInstallContainer(
 			{Name: TrustBundleVolumeName, MountPath: TrustBundleMountPath, ReadOnly: true},
 			{Name: MergedCertsVolumeName, MountPath: MergedCertsMountPath},
 		},
-		SecurityContext: &corev1.SecurityContext{
-			RunAsUser:    ptr.To[int64](0),
-			RunAsNonRoot: ptr.To(false),
-		},
+		SecurityContext: common.NewWorkerInitContainerSecurityContext(),
 	})
 }
 

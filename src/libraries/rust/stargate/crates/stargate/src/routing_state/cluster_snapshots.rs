@@ -13,16 +13,21 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
+#[cfg(test)]
+use std::time::Instant;
 
 use parking_lot::Mutex;
 use stargate_proto::pb::ModelStats;
 use stargate_protocol::common::valid_last_mean_input_tps;
 
-use super::registration::{RegistrationClusterGeneration, RegistrationGeneration};
+use crate::metrics::StargateMetrics;
+
+use super::keys::RoutingTargetKey;
+use super::registration::{CapacityDomain, RegistrationClusterGeneration, RegistrationGeneration};
 use super::reservations::{
     PendingClusterReservation, RoutingReservation, apply_pending_cluster_reservations,
 };
@@ -31,15 +36,87 @@ use super::snapshots::{
     RoutedClusterSnapshot, RoutedClusterState, RoutedInferenceServerSnapshot,
 };
 
-fn set_cluster_scoped_stats(stats: &mut ModelStats, src: &ModelStats) {
-    stats.max_output_tps = src.max_output_tps;
+fn set_shared_engine_stats(stats: &mut ModelStats, src: &ModelStats) {
     stats.kv_cache_capacity_tokens = src.kv_cache_capacity_tokens;
     stats.kv_cache_used_tokens = src.kv_cache_used_tokens;
     stats.kv_cache_free_tokens = src.kv_cache_free_tokens;
-    stats.num_running_queries = src.num_running_queries;
     stats.max_engine_concurrency = src.max_engine_concurrency;
-    stats.total_query_input_size = src.total_query_input_size;
-    stats.queue_time_estimate_ms_by_priority = src.queue_time_estimate_ms_by_priority.clone();
+}
+
+fn valid_output_tps(output_tps: f64) -> bool {
+    output_tps >= 0.0 && output_tps.is_finite()
+}
+
+fn has_queued_work(stats: &ModelStats) -> bool {
+    stats.queue_size > 0 || stats.queued_input_size > 0
+}
+
+fn backend_wait_ms(stats: &ModelStats, priority: u32) -> u64 {
+    if has_queued_work(stats) {
+        crate::queue_estimate::priority_map_estimate_ms_for_priority(stats, priority)
+            .unwrap_or_default()
+    } else {
+        0
+    }
+}
+
+fn aggregate_priority_map(backends: &[Arc<RoutedInferenceServerSnapshot>]) -> HashMap<u32, u64> {
+    if backends.len() == 1 {
+        return backends[0].stats.queue_time_estimate_ms_by_priority.clone();
+    }
+
+    if backends.iter().any(|backend| {
+        has_queued_work(&backend.stats)
+            && (!valid_last_mean_input_tps(backend.stats.last_mean_input_tps)
+                || backend.stats.queue_time_estimate_ms_by_priority.is_empty())
+    }) {
+        return HashMap::new();
+    }
+
+    let priorities: BTreeSet<u32> = backends
+        .iter()
+        .flat_map(|backend| {
+            backend
+                .stats
+                .queue_time_estimate_ms_by_priority
+                .keys()
+                .copied()
+        })
+        .collect();
+    let input_tps_sum: f64 = backends
+        .iter()
+        .map(|backend| backend.stats.last_mean_input_tps)
+        .filter(|input_tps| valid_last_mean_input_tps(*input_tps))
+        .sum();
+    if priorities.is_empty() || !valid_last_mean_input_tps(input_tps_sum) {
+        return HashMap::new();
+    }
+
+    let mut aggregate = HashMap::with_capacity(priorities.len());
+    for priority in priorities {
+        let mut min_wait_ms = u64::MAX;
+        let mut max_wait_ms = 0;
+        let weighted_wait_sum: f64 = backends
+            .iter()
+            .filter_map(|backend| {
+                let input_tps = backend.stats.last_mean_input_tps;
+                if !valid_last_mean_input_tps(input_tps) {
+                    return None;
+                }
+                let wait_ms = backend_wait_ms(&backend.stats, priority);
+                min_wait_ms = min_wait_ms.min(wait_ms);
+                max_wait_ms = max_wait_ms.max(wait_ms);
+                Some(input_tps * wait_ms as f64)
+            })
+            .sum();
+        if !weighted_wait_sum.is_finite() {
+            return HashMap::new();
+        }
+        let weighted_wait_ms =
+            ((weighted_wait_sum / input_tps_sum).ceil() as u64).clamp(min_wait_ms, max_wait_ms);
+        aggregate.insert(priority, weighted_wait_ms);
+    }
+    aggregate
 }
 
 fn append_unique_strings(target: &mut Vec<String>, values: &[String]) {
@@ -91,9 +168,14 @@ impl ClusterRoutingGeneration {
         true
     }
 
-    fn contains_registration(&self, registration: &Arc<RegistrationGeneration>) -> bool {
+    fn registered_backend(
+        &self,
+        registration: &Arc<RegistrationGeneration>,
+    ) -> Option<&Arc<RoutedInferenceServerSnapshot>> {
         backend_index(&self.backends, registration.inference_server_id())
-            .is_ok_and(|index| Arc::ptr_eq(&self.backends[index].registration, registration))
+            .ok()
+            .map(|index| &self.backends[index])
+            .filter(|backend| Arc::ptr_eq(&backend.registration, registration))
     }
 
     fn backend_aggregate(&self) -> Option<(ModelStats, Duration, usize)> {
@@ -103,18 +185,46 @@ impl ClusterRoutingGeneration {
         }
         let backend_count = active_backend_count as u128;
         let mut backend_stats = ModelStats::default();
+        let mut max_input_tps = Some(0.0_f64);
         let mut rtt_mean_nanos = 0_u128;
         let mut rtt_remainder_nanos = 0_u128;
 
         for backend in &self.backends {
-            backend_stats.output_tps += backend.stats.output_tps;
             if valid_last_mean_input_tps(backend.stats.last_mean_input_tps) {
                 backend_stats.last_mean_input_tps += backend.stats.last_mean_input_tps;
             }
-            backend_stats.queue_size += backend.stats.queue_size;
-            backend_stats.queued_input_size += backend.stats.queued_input_size;
-            backend_stats.input_processing_queries += backend.stats.input_processing_queries;
-            backend_stats.output_generation_queries += backend.stats.output_generation_queries;
+            max_input_tps = match (max_input_tps, backend.stats.max_input_tps) {
+                (Some(maximum), Some(value)) if value > 0.0 && value.is_finite() => {
+                    Some(maximum.max(value))
+                }
+                _ => None,
+            };
+            if valid_output_tps(backend.stats.output_tps) {
+                backend_stats.output_tps += backend.stats.output_tps;
+            }
+            if valid_output_tps(backend.stats.max_output_tps) {
+                backend_stats.max_output_tps = backend_stats
+                    .max_output_tps
+                    .max(backend.stats.max_output_tps);
+            }
+            backend_stats.queue_size = backend_stats
+                .queue_size
+                .saturating_add(backend.stats.queue_size);
+            backend_stats.queued_input_size = backend_stats
+                .queued_input_size
+                .saturating_add(backend.stats.queued_input_size);
+            backend_stats.num_running_queries = backend_stats
+                .num_running_queries
+                .saturating_add(backend.stats.num_running_queries);
+            backend_stats.total_query_input_size = backend_stats
+                .total_query_input_size
+                .saturating_add(backend.stats.total_query_input_size);
+            backend_stats.input_processing_queries = backend_stats
+                .input_processing_queries
+                .saturating_add(backend.stats.input_processing_queries);
+            backend_stats.output_generation_queries = backend_stats
+                .output_generation_queries
+                .saturating_add(backend.stats.output_generation_queries);
             backend_stats.stats_observed_at_unix_ms = backend_stats
                 .stats_observed_at_unix_ms
                 .max(backend.stats.stats_observed_at_unix_ms);
@@ -136,6 +246,14 @@ impl ClusterRoutingGeneration {
             rtt_remainder_nanos %= backend_count;
         }
 
+        if !backend_stats.last_mean_input_tps.is_finite() {
+            backend_stats.last_mean_input_tps = 0.0;
+        }
+        if !backend_stats.output_tps.is_finite() {
+            backend_stats.output_tps = 0.0;
+        }
+        backend_stats.queue_time_estimate_ms_by_priority = aggregate_priority_map(&self.backends);
+
         // The loop maintains backend_count * mean + remainder = processed sum,
         // so the final mean is floor(total / backend_count). It cannot exceed
         // the largest input or Duration::MAX, and both casts are lossless.
@@ -143,20 +261,28 @@ impl ClusterRoutingGeneration {
             (rtt_mean_nanos / 1_000_000_000) as u64,
             (rtt_mean_nanos % 1_000_000_000) as u32,
         );
+        backend_stats.max_input_tps = max_input_tps;
 
         Some((backend_stats, rtt, active_backend_count))
     }
 
-    fn refresh_snapshot(&mut self, updated_backend_id: Option<&str>) {
+    fn refresh_snapshot(&mut self, updated_backend_id: Option<&str>, capacity: &CapacityDomain) {
         let Some((backend_stats, rtt, active_backend_count)) = self.backend_aggregate() else {
+            capacity.replace_reported_running(&mut self.capacity_share, 0);
+            if let Some(state) = self.snapshot_state.take() {
+                for pending in state.pending_cluster_reservations {
+                    pending.deactivate();
+                }
+            }
             self.snapshot_state = None;
             return;
         };
         if self.snapshot_state.is_none() && updated_backend_id.is_none() {
             return;
         }
-        let source_backend_index = updated_backend_id
-            .and_then(|backend_id| backend_index(&self.backends, backend_id).ok())
+        let updated_backend_index = updated_backend_id
+            .and_then(|backend_id| backend_index(&self.backends, backend_id).ok());
+        let source_backend_index = updated_backend_index
             .or_else(|| {
                 self.snapshot_state.as_ref().and_then(|state| {
                     backend_index(&self.backends, &state.cluster_stats_source_backend_id).ok()
@@ -170,6 +296,10 @@ impl ClusterRoutingGeneration {
                     .map(|(index, _)| index)
             })
             .expect("non-empty cluster generation should have a source backend");
+        // Publish the new report before settling reservations it may include,
+        // so other model names never see the domain count too low.
+        capacity
+            .replace_reported_running(&mut self.capacity_share, backend_stats.num_running_queries);
         let source_backend = &self.backends[source_backend_index];
         let source_backend_id = source_backend.inference_server_id.clone();
         let mut pending_cluster_reservations = self
@@ -178,15 +308,28 @@ impl ClusterRoutingGeneration {
             .map(|state| state.pending_cluster_reservations)
             .unwrap_or_default();
         pending_cluster_reservations.retain(|pending| {
+            let Some(index) = backend_index(&self.backends, &pending.inference_server_id)
+                .ok()
+                .filter(|&index| {
+                    pending.registration.as_ref().is_none_or(|registration| {
+                        Arc::ptr_eq(&self.backends[index].registration, registration)
+                    })
+                })
+            else {
+                pending.deactivate();
+                return false;
+            };
+            // Only the reserved backend's own update can include the request.
+            // Updates from other backends in the cluster leave it counting.
+            // The update's receipt time, not when it was applied here, bounds
+            // what the backend could have reported.
+            if updated_backend_index == Some(index) {
+                pending.settle_on_backend_update(self.backends[index].update_received_at);
+            }
             pending.is_active()
-                && backend_index(&self.backends, &pending.inference_server_id).is_ok()
         });
-        if let Some(updated_backend_id) = updated_backend_id {
-            pending_cluster_reservations
-                .retain(|pending| pending.inference_server_id != updated_backend_id);
-        }
         let mut stats = backend_stats;
-        set_cluster_scoped_stats(&mut stats, &source_backend.stats);
+        set_shared_engine_stats(&mut stats, &source_backend.stats);
         let base_snapshot = RoutedClusterSnapshot {
             cluster_id: source_backend.cluster_id.clone(),
             stats,
@@ -205,6 +348,8 @@ impl ClusterRoutingGeneration {
 
     fn routing_snapshot(&mut self) -> Option<RoutedClusterSnapshot> {
         let snapshot_state = self.snapshot_state.as_mut()?;
+        // Reservations end only by backend update, release, or removal, so a
+        // read just drops ones that were released since the last refresh.
         snapshot_state
             .pending_cluster_reservations
             .retain(|pending| pending.is_active());
@@ -221,15 +366,47 @@ impl ClusterRoutingGeneration {
         registration: &Arc<RegistrationGeneration>,
         input_tokens: u64,
         priority: u32,
+        ttl_for_rtt: impl FnOnce(Duration) -> Duration,
+        metrics: Option<Arc<StargateMetrics>>,
+        target: &RoutingTargetKey,
     ) -> Option<RoutingReservation> {
-        if !self.contains_registration(registration) {
-            return None;
-        }
+        // Read the RTT from the stored backend so a caller holding an older
+        // backend snapshot, such as a same-backend retry, gets the current RTT.
+        let ttl = ttl_for_rtt(self.registered_backend(registration)?.rtt);
         let snapshot_state = self.snapshot_state.as_mut()?;
-        let pending = PendingClusterReservation::new(
-            registration.inference_server_id().to_string(),
+        let pending = PendingClusterReservation::new_unarmed(
+            Some(registration.clone()),
             input_tokens,
             priority,
+            ttl,
+            metrics,
+            target,
+        );
+        snapshot_state
+            .pending_cluster_reservations
+            .push(pending.clone());
+        Some(RoutingReservation(pending))
+    }
+
+    #[cfg(test)]
+    fn reserve_backend_at(
+        &mut self,
+        registration: &Arc<RegistrationGeneration>,
+        dispatched_at: Instant,
+        ttl: Duration,
+        metrics: Arc<StargateMetrics>,
+        target: &RoutingTargetKey,
+    ) -> Option<RoutingReservation> {
+        self.registered_backend(registration)?;
+        let snapshot_state = self.snapshot_state.as_mut()?;
+        let pending = PendingClusterReservation::new_at(
+            Some(registration.clone()),
+            1,
+            0,
+            dispatched_at,
+            ttl,
+            Some(metrics),
+            target,
         );
         snapshot_state
             .pending_cluster_reservations
@@ -262,7 +439,7 @@ impl RoutedClusterState {
         let updated_backend_id = backend.inference_server_id.clone();
         let mut generation = self.generation.lock();
         let upsert = generation.upsert_backend(backend);
-        generation.refresh_snapshot(Some(&updated_backend_id));
+        generation.refresh_snapshot(Some(&updated_backend_id), &self.cluster_generation.capacity);
         upsert
     }
 
@@ -274,7 +451,7 @@ impl RoutedClusterState {
         if !generation.remove_backend(registration) {
             return ClusterBackendRemoval::Missing;
         }
-        generation.refresh_snapshot(None);
+        generation.refresh_snapshot(None, &self.cluster_generation.capacity);
         if generation.backends.is_empty() {
             ClusterBackendRemoval::Emptied
         } else {
@@ -283,7 +460,43 @@ impl RoutedClusterState {
     }
 
     pub(super) fn routing_snapshot(&self) -> Option<RoutedClusterSnapshot> {
-        self.generation.lock().routing_snapshot()
+        let mut snapshot = self.generation.lock().routing_snapshot()?;
+        // All model names in the capacity domain share one engine. This name's
+        // own count is the floor, so a saturated report stays saturated.
+        snapshot.stats.num_running_queries = snapshot
+            .stats
+            .num_running_queries
+            .max(self.cluster_generation.capacity.running_queries());
+        Some(snapshot)
+    }
+
+    /// Settles pending reservations when a retired generation leaves its
+    /// routing target. In-flight selections can keep this state alive past
+    /// the TTL, so clearing the snapshot also refuses new reservations.
+    pub(super) fn detach(&self) {
+        let snapshot_state = {
+            let mut generation = self.generation.lock();
+            let generation = &mut *generation;
+            self.cluster_generation
+                .capacity
+                .replace_reported_running(&mut generation.capacity_share, 0);
+            generation.snapshot_state.take()
+        };
+        for pending in snapshot_state
+            .into_iter()
+            .flat_map(|state| state.pending_cluster_reservations)
+        {
+            pending.deactivate();
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn pending_reservation_count(&self) -> usize {
+        self.generation
+            .lock()
+            .snapshot_state
+            .as_ref()
+            .map_or(0, |state| state.pending_cluster_reservations.len())
     }
 
     pub(super) fn backend_snapshot_values(&self) -> Vec<RoutedInferenceServerSnapshot> {
@@ -320,19 +533,75 @@ impl RoutedClusterState {
         eligible.nth(index).map(Arc::clone)
     }
 
+    #[cfg(test)]
     pub(super) fn reserve_backend(
         &self,
         registration: &Arc<RegistrationGeneration>,
         input_tokens: u64,
         priority: u32,
     ) -> Option<RoutingReservation> {
+        let reservation = self.generation.lock().reserve_backend(
+            registration,
+            input_tokens,
+            priority,
+            |_rtt| super::reservations::UNEXPIRING_TEST_RESERVATION_TTL,
+            None,
+            &RoutingTargetKey::new(None, ""),
+        );
+        reservation.inspect(RoutingReservation::arm)
+    }
+
+    /// Reserves one request on `registration` dispatched at `dispatched_at`,
+    /// so tests can place the soft expiry on an explicit timeline.
+    #[cfg(test)]
+    pub(super) fn reserve_backend_at(
+        &self,
+        registration: &Arc<RegistrationGeneration>,
+        dispatched_at: Instant,
+        ttl: Duration,
+        metrics: Arc<StargateMetrics>,
+        target: &RoutingTargetKey,
+    ) -> Option<RoutingReservation> {
         self.generation
             .lock()
-            .reserve_backend(registration, input_tokens, priority)
+            .reserve_backend_at(registration, dispatched_at, ttl, metrics, target)
+    }
+
+    /// Reserves the exact stored registration with a TTL derived from that
+    /// backend's current RTT. The caller arms the returned reservation when
+    /// it hands the request to the tunnel.
+    pub(super) fn reserve_backend_with_rtt_ttl(
+        &self,
+        registration: &Arc<RegistrationGeneration>,
+        input_tokens: u64,
+        priority: u32,
+        ttl_for_rtt: impl FnOnce(Duration) -> Duration,
+        metrics: Arc<StargateMetrics>,
+        target: &RoutingTargetKey,
+    ) -> Option<RoutingReservation> {
+        self.generation.lock().reserve_backend(
+            registration,
+            input_tokens,
+            priority,
+            ttl_for_rtt,
+            Some(metrics),
+            target,
+        )
     }
 
     #[cfg(test)]
     pub(super) fn backend_aggregate(&self) -> Option<(ModelStats, Duration, usize)> {
         self.generation.lock().backend_aggregate()
+    }
+}
+
+impl Drop for RoutedClusterState {
+    // A target state can leave its routing target without a detach, so its
+    // share of the domain's running count leaves with it.
+    fn drop(&mut self) {
+        let generation = self.generation.get_mut();
+        self.cluster_generation
+            .capacity
+            .replace_reported_running(&mut generation.capacity_share, 0);
     }
 }

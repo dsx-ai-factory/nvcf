@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # Pull base image.
-FROM nvcr.io/nvidia/distroless/java:25-jdk-v4.0.9
+FROM nvcr.io/nvidia/distroless/java:25-jdk-v4.2.4@sha256:0e764e30328b21bfb1b5ef035fb8e36cb440c70e1c6b50b61180e12063042b1b
 
 # Add the Bazel-built service jar from the Bazel output directory.
 ARG APP_JAR=app.jar
@@ -29,5 +29,6 @@ ENV JDK_JAVA_OPTIONS="-XX:+UseG1GC -XX:InitialRAMPercentage=70.0 -XX:+EnableDyna
 EXPOSE 8080
 
 WORKDIR /home/app
+USER 1000:1000
 
 CMD ["java", "-jar", "/usr/share/app.jar"]

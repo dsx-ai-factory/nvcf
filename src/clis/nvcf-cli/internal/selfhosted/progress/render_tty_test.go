@@ -31,6 +31,8 @@ import (
 	"github.com/muesli/termenv"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"nvcf-cli/internal/selfhosted/severity"
 )
 
 // ansiRE matches CSI/OSC ANSI escape sequences so tests can verify the
@@ -453,6 +455,49 @@ func TestTTY_StatusDegraded(t *testing.T) {
 	assertGolden(t, "testdata/tty_status_degraded.golden", final.View())
 }
 
+func TestTTY_StatusFailedAndUnrecognizedEvents(t *testing.T) {
+	t.Setenv("NO_COLOR", "1")
+	now := ts("2026-04-29T03:45:12Z")
+	m := NewModel(ModelOpts{
+		Mode:      ModeStatus,
+		AsciiOnly: true,
+		NowFunc:   func() time.Time { return now },
+	})
+	m.SetSize(120, 40)
+
+	events := []Event{
+		Snapshot{Verdict: "failed"},
+		ComponentHealth{Name: "cassandra", Ready: 0, Total: 1, Healthy: false},
+		ComponentHealth{Name: "mystery-service", Ready: 1, Total: 2, Healthy: false},
+		ClusterRow{Name: "broken-cluster", GPU: "H100", GPUCount: 4, ActiveDeployments: 2, LastSeenAgeSec: 9, Healthy: false},
+		RecentEvent{AgeSec: -1, Kind: "cluster-deregistered", Name: "gone-cluster"},
+		RecentEvent{AgeSec: 12, Kind: "custom-warning-kind", Status: "Needs-Attention", Name: "worker-0"},
+	}
+	var model tea.Model = m
+	for _, event := range events {
+		model, _ = model.(Model).applyStatusEvent(event)
+	}
+	out := model.(Model).View()
+
+	assert.Contains(t, out, "✘ failed")
+	assert.Contains(t, out, "0/1 not ready")
+	assert.Contains(t, out, "1/2 not ready")
+	assert.Contains(t, out, "Cassandra")
+	assert.Contains(t, out, "Mystery-service")
+	assert.Contains(t, out, "broken-cluster")
+	assert.Contains(t, out, "cluster deregistered")
+	assert.Contains(t, out, "worker-0 custom warning kind   Needs-Attention")
+	assert.Contains(t, out, "NVCF self-hosted: ")
+	assert.Contains(t, out, "Target: ")
+	assert.Contains(t, out, "Stack:  ")
+	assert.Contains(t, out, "00m00s ago")
+
+	unknown := m
+	model = unknown
+	model, _ = model.(Model).applyStatusEvent(Snapshot{Verdict: "future-verdict"})
+	assert.Contains(t, model.(Model).View(), "? unknown")
+}
+
 // ─── ModeCheck tests ──────────────────────────────────────────────────────────
 
 func TestTTY_CheckInflight(t *testing.T) {
@@ -489,6 +534,34 @@ func TestTTY_CheckInflight(t *testing.T) {
 	}
 	final := model.(Model)
 	assertGolden(t, "testdata/tty_check_inflight.golden", final.View())
+}
+
+func TestTTY_CheckPendingRowAndEmptyCategory(t *testing.T) {
+	t.Setenv("NO_COLOR", "1")
+	m := NewModel(ModelOpts{
+		Mode:      ModeCheck,
+		AsciiOnly: true,
+		NowFunc:   func() time.Time { return ts("2026-04-29T03:45:12Z") },
+	})
+	m.checkCategories = []checkCategoryState{
+		{
+			name: "local-host-tools",
+			checks: []checkRow{{
+				id: "kubectl-on-path",
+			}},
+		},
+		{name: "pre-kubernetes-setup"},
+	}
+
+	out := m.View()
+
+	assert.Contains(t, out, "Local host")
+	assert.Contains(t, out, "[ ]")
+	assert.Contains(t, out, "kubectl-on-path")
+	assert.Contains(t, out, "Cluster setup")
+	assert.Contains(t, out, "   ...")
+	assert.NotContains(t, out, "PASS")
+	assert.NotContains(t, out, "FAIL")
 }
 
 func TestTTY_CheckComplete(t *testing.T) {
@@ -566,6 +639,106 @@ func TestCheckOneShotRenderer_FlushesFailedSummaryOnFinal(t *testing.T) {
 	assert.Contains(t, out, "[✓] kubectl 1.30.2 on PATH (1.30.2)")
 	assert.Contains(t, out, "[✘] Gateway API CRDs not installed")
 	assert.Contains(t, out, "Status: ✘ failed  (1/2 passed, 1 failed)")
+}
+
+// An interrupted check ends on a cancelled final event, which must not read
+// as a pass.
+func TestCheckOneShotRenderer_CancelledIsNotOK(t *testing.T) {
+	t.Setenv("NO_COLOR", "1")
+	var buf bytes.Buffer
+	r := NewCheckOneShotRenderer(&buf, ModelOpts{Mode: ModeCheck, Output: &buf})
+	ctx := context.Background()
+	require.NoError(t, r.Emit(ctx, CheckStarted{Category: "local-host-tools", ID: "kubectl-on-path"}))
+	require.NoError(t, r.Emit(ctx, CheckCompleted{
+		Category: "local-host-tools", ID: "kubectl-on-path", Passed: true, Severity: "info", Message: "kubectl on PATH",
+	}))
+	require.NoError(t, r.Emit(ctx, Final{Cancelled: true}))
+	require.NoError(t, r.Close())
+
+	out := buf.String()
+	assert.Contains(t, out, "Status: cancelled")
+	assert.NotContains(t, out, "Status: \u2713 ok")
+}
+
+// The dashboard's glyph and tally grade a row as the final event does. A miss
+// at a severity other than info or warning, a misspelled or empty one
+// included, is a failure.
+func TestCheckGlyphAndTally_GradeLikeTheFinalEvent(t *testing.T) {
+	for _, tc := range []struct {
+		passed bool
+		sev    severity.Severity
+		glyph  string
+		tally  [3]int // passed, failed, warned
+	}{
+		{true, "info", "[\u2713]", [3]int{1, 0, 0}},
+		{true, "error", "[\u2713]", [3]int{1, 0, 0}},
+		{false, "info", "[!]", [3]int{0, 0, 1}},
+		{false, "warning", "[!]", [3]int{0, 0, 1}},
+		{false, "error", "[\u2718]", [3]int{0, 1, 0}},
+		{false, "Error", "[\u2718]", [3]int{0, 1, 0}},
+		{false, "", "[\u2718]", [3]int{0, 1, 0}},
+	} {
+		row := checkRow{id: "x", started: true, finished: true, passed: tc.passed, severity: tc.sev}
+		assert.Equal(t, tc.glyph, checkGlyph(row), "%v %q", tc.passed, tc.sev)
+		m := Model{checkCategories: []checkCategoryState{{checks: []checkRow{row}}}}
+		p, f, w, total := m.checkTally()
+		assert.Equal(t, tc.tally, [3]int{p, f, w}, "%v %q", tc.passed, tc.sev)
+		assert.Equal(t, 1, total)
+	}
+}
+
+// A row the budget stopped before it started arrives with no CheckStarted, and
+// can be the first of its category. It is still shown, so the rows that
+// explain a timeout are on the dashboard.
+func TestTTY_CheckRowOfAnUnseenCategoryIsShown(t *testing.T) {
+	t.Setenv("NO_COLOR", "1")
+	var buf bytes.Buffer
+	r := NewCheckOneShotRenderer(&buf, ModelOpts{Mode: ModeCheck, Output: &buf, AsciiOnly: true})
+	ctx := context.Background()
+	require.NoError(t, r.Emit(ctx, CheckCompleted{
+		Category: "compute-plane-cluster", ID: "cluster-validator", Severity: "error",
+		Message: "not run: the check's time budget ran out before it started",
+	}))
+	require.NoError(t, r.Emit(ctx, CategoryCompleted{Category: "compute-plane-cluster", FailedCount: 1}))
+	require.NoError(t, r.Emit(ctx, Final{Verdict: "timeout", TotalChecks: 1, FailedCount: 1}))
+	out := buf.String()
+	assert.Contains(t, out, "[\u2718] not run: the check's time budget ran out before it started")
+	assert.Contains(t, out, "Status: \u2718 timed out  (0/1 passed, 1 failed)")
+}
+
+// Once finished, the status line follows the final event's verdict, as the
+// exit code does: a timeout or an unsuccessful run never reads as ok.
+func TestTTY_CheckStatusFollowsTheFinalVerdict(t *testing.T) {
+	t.Setenv("NO_COLOR", "1")
+	for name, tc := range map[string]struct {
+		final Final
+		want  string
+	}{
+		"timeout with only warnings": {
+			final: Final{Verdict: "timeout", TotalChecks: 2, PassedCount: 1, WarningCount: 1},
+			want:  "Status: \u2718 timed out  (1/2 passed, 0 failed, 1 warning(s))",
+		},
+		"unsuccessful with nothing failed": {
+			final: Final{Verdict: "failed", TotalChecks: 2, PassedCount: 1, WarningCount: 1},
+			want:  "Status: \u2718 failed  (1/2 passed, 0 failed, 1 warning(s))",
+		},
+		"warnings": {
+			final: Final{Success: true, Verdict: "warnings", TotalChecks: 2, PassedCount: 1, WarningCount: 1},
+			want:  "Status: \u2713 ok with warnings  (1/2 passed, 0 failed, 1 warning(s))",
+		},
+		"ok": {
+			final: Final{Success: true, Verdict: "ok", TotalChecks: 2, PassedCount: 2},
+			want:  "Status: \u2713 ok  (2/2 passed, 0 failed)",
+		},
+	} {
+		var buf bytes.Buffer
+		r := NewCheckOneShotRenderer(&buf, ModelOpts{Mode: ModeCheck, Output: &buf, AsciiOnly: true})
+		ctx := context.Background()
+		require.NoError(t, r.Emit(ctx, CheckCompleted{Category: "c", ID: "a", Passed: true, Severity: "info"}))
+		require.NoError(t, r.Emit(ctx, CheckCompleted{Category: "c", ID: "b", Severity: "warning", Transient: true}))
+		require.NoError(t, r.Emit(ctx, tc.final))
+		assert.Contains(t, buf.String(), tc.want, name)
+	}
 }
 
 func TestCheckOneShotRenderer_UsesFinalTallyForStatus(t *testing.T) {
@@ -710,6 +883,47 @@ func TestTTY_DownComplete(t *testing.T) {
 	require.Contains(t, out, "Teardown complete", "ModeDown success must say Teardown complete")
 
 	assertGolden(t, "testdata/tty_down_complete.golden", out)
+}
+
+func TestTTY_DownPlanOnlyRemovalSummary(t *testing.T) {
+	now := ts("2026-04-29T01:24:52Z")
+	m := NewModel(ModelOpts{
+		Mode:        ModeDown,
+		Cluster:     "ncp-local",
+		Target:      "https://nvcf.nvidia.com",
+		Stack:       "v1.14.2@sha256:deadbeef",
+		TotalPhases: 3,
+		AsciiOnly:   true,
+		Started:     ts("2026-04-29T01:23:43Z"),
+		NowFunc:     func() time.Time { return now },
+	})
+	m.SetSize(130, 36)
+	m.now = now
+
+	final := applyAll(t, m, []tea.Msg{
+		eventMsg{Planned{
+			Cluster:     "ncp-local",
+			Target:      "https://nvcf.nvidia.com",
+			Stack:       "v1.14.2@sha256:deadbeef",
+			Phases:      []PlannedPhase{{Num: 1, Name: "Pre-flight checks", ETASec: 12}, {Num: 2, Name: "Uninstall compute plane", ETASec: 34}, {Num: 3, Name: "Uninstall control plane", ETASec: 56}},
+			TotalETASec: 102,
+			WillUninstall: []ReleaseDescriptor{{
+				Kind: "helm", Name: "nvcf-compute", Namespace: "nvcf", Command: "helm uninstall nvcf-compute -n nvcf",
+			}},
+		}},
+		eventMsg{Final{PlanOnly: true}},
+	})
+	final.now = now
+	out := stripSpinner(final.View())
+
+	require.Contains(t, out, "Plan (dry run")
+	assert.Contains(t, out, "cluster=ncp-local")
+	assert.Contains(t, out, "[01/3]")
+	assert.Contains(t, out, "Pre-flight checks")
+	assert.Contains(t, out, "~12s")
+	assert.Contains(t, out, "helm/nvcf-compute")
+	assert.Contains(t, out, "helm uninstall nvcf-compute -n nvcf")
+	assert.Contains(t, out, "Total estimated time: ~102s")
 }
 
 // TestTTY_UninstallRunning verifies ModeDown with TotalPhases=3 (uninstall)
@@ -880,4 +1094,273 @@ func TestTTY_StatusWatchTickResetsBetweenSnapshots(t *testing.T) {
 	sisCount := strings.Count(view, "SIS")
 	assert.Equal(t, 1, sisCount,
 		"rendered View should show SIS exactly once after 5 watch ticks, not %d times", sisCount)
+}
+
+// A finished run with a warning says so and accounts for it, rather than
+// printing "ok (2/3 passed, 0 failed)" with one check unexplained.
+func TestTTY_CheckCompleteWithWarning(t *testing.T) {
+	t.Setenv("NO_COLOR", "1")
+	m := NewModel(ModelOpts{Mode: ModeCheck, AsciiOnly: true, TotalChecks: 3,
+		NowFunc: func() time.Time { return ts("2026-04-29T03:45:12Z") }})
+	m.SetSize(120, 40)
+	events := []Event{
+		CheckStarted{Category: "local-host-tools", ID: "a"},
+		CheckCompleted{Category: "local-host-tools", ID: "a", Passed: true, Severity: "info", Message: "a"},
+		CheckStarted{Category: "local-host-tools", ID: "b"},
+		CheckCompleted{Category: "local-host-tools", ID: "b", Passed: true, Severity: "info", Message: "b"},
+		CheckStarted{Category: "registry-credentials", ID: "c"},
+		CheckCompleted{Category: "registry-credentials", ID: "c", Passed: false, Severity: "warning", Message: "c"},
+		Final{Success: true, Verdict: "warnings", TotalChecks: 3, PassedCount: 2, FailedCount: 0, WarningCount: 1},
+	}
+	var model tea.Model = m
+	for _, e := range events {
+		model, _ = model.(Model).applyCheckEvent(e)
+	}
+	assert.Contains(t, model.(Model).View(), "ok with warnings  (2/3 passed, 0 failed, 1 warning(s))")
+}
+
+// Bubbletea reads the terminal in raw mode, so Ctrl-C is a key press, not a
+// signal. Each quit key must reach the run, or quitting closes the dashboard
+// while the command keeps running behind it.
+func TestModel_QuitKeysCallOnQuit(t *testing.T) {
+	for _, key := range []tea.KeyMsg{{Type: tea.KeyCtrlC}, {Type: tea.KeyEsc}, {Type: tea.KeyRunes, Runes: []rune("q")}} {
+		called := 0
+		m := NewModel(ModelOpts{Mode: ModeCheck, OnQuit: func() { called++ }})
+		_, cmd := m.Update(key)
+		require.NotNil(t, cmd, key.String())
+		assert.Equal(t, 1, called, key.String())
+	}
+	_, cmd := NewModel(ModelOpts{Mode: ModeCheck}).Update(tea.KeyMsg{Type: tea.KeyCtrlC})
+	assert.NotNil(t, cmd, "without a hook the dashboard still quits")
+}
+
+// Close can run twice: the check command closes a dashboard early to print
+// the interrupt note on the restored screen, then again as it exits.
+// tea.Program.Wait returns only once, so a second Close through it hung.
+func TestTTYRenderer_CloseTwice(t *testing.T) {
+	var buf bytes.Buffer
+	r := newTTYRendererFor(tea.NewProgram(NewModel(ModelOpts{Mode: ModeCheck, Output: &buf}),
+		tea.WithInput(nil), tea.WithOutput(&buf), tea.WithoutSignalHandler()))
+	assert.True(t, r.OwnsTerminal())
+	r.Start()
+	done := make(chan error, 2)
+	go func() {
+		done <- r.Close()
+		done <- r.Close()
+	}()
+	for i := 0; i < 2; i++ {
+		select {
+		case err := <-done:
+			require.NoError(t, err)
+		case <-time.After(5 * time.Second):
+			t.Fatalf("Close call %d did not return", i+1)
+		}
+	}
+}
+
+func TestTTY_DownCompactFinalSummaries(t *testing.T) {
+	const now = "2026-04-29T01:31:25Z"
+	tests := []struct {
+		name       string
+		event      Event
+		want       []string
+		omit       []string
+	}{
+		{
+			name:  "success",
+			event: Final{Success: true, Duration: 2*time.Minute + 5*time.Second},
+			want:  []string{"NVCF self-hosted teardown:", "my-cluster teardown complete in 02m05s", "press q to quit"},
+		},
+		{
+			name: "failure with remediation",
+			event: PhaseFailed{
+				Num: 3, Name: "Uninstall compute plane", ErrCategory: "helm_destroy",
+				ErrMessage: "release still has resources", Remediation: []string{"inspect resources", "retry teardown"},
+			},
+			want: []string{"NVCF self-hosted teardown:", "Phase 3 Uninstall compute plane failed", "helm_destroy", "release still has resources", "Remediation: inspect resources; retry teardown", "press q to quit"},
+		},
+		{
+			name: "failure without remediation",
+			event: PhaseFailed{
+				Num: 3, Name: "Uninstall compute plane", ErrCategory: "helm_destroy",
+				ErrMessage: "release still has resources",
+			},
+			want: []string{"NVCF self-hosted teardown:", "Phase 3 Uninstall compute plane failed", "helm_destroy", "release still has resources", "press q to quit"},
+			omit: []string{"Remediation:"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			fixed := ts(now)
+			m := NewModel(ModelOpts{
+				Mode: ModeDown, TotalPhases: 7, Cluster: "my-cluster",
+				NowFunc: func() time.Time { return fixed },
+				Started: fixed.Add(-time.Minute),
+			})
+			m.SetSize(80, 24)
+			final := applyAll(t, m, []tea.Msg{eventMsg{tt.event}})
+			out := stripSpinner(final.View())
+			for _, text := range tt.want {
+				assert.Contains(t, out, text)
+			}
+			for _, text := range tt.omit {
+				assert.NotContains(t, out, text)
+			}
+		})
+	}
+}
+
+func TestTTY_UpdateInstallEventStateTransitions(t *testing.T) {
+	fixed := ts("2026-04-29T01:30:00Z")
+	m := NewModel(ModelOpts{NowFunc: func() time.Time { return fixed }})
+	update := func(event Event) (Model, tea.Cmd) {
+		t.Helper()
+		model, cmd := m.Update(eventMsg{event})
+		var ok bool
+		m, ok = model.(Model)
+		require.True(t, ok)
+		return m, cmd
+	}
+
+	startedAt := ts("2026-04-29T01:00:00Z")
+	state, cmd := update(PhaseStarted{Num: 1, Name: "Prepare", StartedAt: startedAt, Context: "control"})
+	require.Nil(t, cmd)
+	assert.Equal(t, startedAt, state.started)
+	assert.Equal(t, phaseRunning, state.phases[0].state)
+	assert.Equal(t, "Prepare", state.phases[0].name)
+	assert.Equal(t, startedAt, state.phases[0].startedAt)
+	assert.Equal(t, "control", state.phases[0].ctx)
+
+	for _, progressEvent := range []PhaseProgress{
+		{Num: 1, Resource: "Deployments", Done: 1, Total: 4},
+		{Num: 1, Resource: "Deployments", Done: 3, Total: 4},
+		{Num: 1, Resource: "Empty", Done: 0, Total: 0},
+	} {
+		state, cmd = update(progressEvent)
+		require.Nil(t, cmd)
+	}
+	require.Len(t, state.phases[0].subs, 2)
+	assert.Equal(t, 3, state.phases[0].subs[0].done)
+	assert.Equal(t, .75, state.phases[0].subs[0].pct)
+	assert.Equal(t, float64(0), state.phases[0].subs[1].pct)
+
+	state, _ = update(Waiting{Num: 1, Reason: "waiting for pod"})
+	assert.Equal(t, "waiting for pod", state.phases[0].waiting)
+	state, _ = update(LastProgress{Num: 1, Detail: "pod scheduled"})
+	assert.Empty(t, state.phases[0].waiting)
+	assert.Equal(t, "pod scheduled", state.phases[0].lastProg)
+	assert.Equal(t, fixed, state.phases[0].lastProgAt)
+	state, _ = update(Waiting{Num: 1, Reason: "waiting again"})
+
+	state, cmd = update(PhaseCompleted{Num: 1, Duration: 5 * time.Second})
+	require.Nil(t, cmd)
+	assert.Equal(t, phaseCompleted, state.phases[0].state)
+	assert.Equal(t, 5*time.Second, state.phases[0].duration)
+	assert.Equal(t, fixed, state.phases[0].completedAt)
+	assert.Empty(t, state.phases[0].waiting)
+	assert.Empty(t, state.phases[0].lastProg)
+
+	planned := Planned{Cluster: "cluster", Target: "target", Stack: "stack"}
+	state, cmd = update(planned)
+	assert.Equal(t, planned, *state.planned)
+	assert.True(t, state.finished)
+	require.NotNil(t, cmd)
+	assert.IsType(t, tea.QuitMsg{}, cmd())
+
+	fresh := NewModel(ModelOpts{NowFunc: func() time.Time { return fixed }})
+	model, cmd := fresh.Update(eventMsg{Final{ClusterID: "id", ClusterGroupID: "group", NVCFBackendHealth: "healthy", Duration: time.Minute, PlanOnly: true}})
+	final := model.(Model)
+	assert.True(t, final.finished)
+	assert.Equal(t, "id", final.clusterID)
+	assert.Equal(t, "group", final.clusterGroupID)
+	assert.Equal(t, "healthy", final.nvcfBackendHealth)
+	assert.Equal(t, time.Minute, final.finalDuration)
+	assert.True(t, final.planOnly)
+	require.NotNil(t, cmd)
+	assert.IsType(t, tea.QuitMsg{}, cmd())
+}
+
+func TestTTYInstallPlanSummaryIncludesPhaseEstimates(t *testing.T) {
+	model := NewModel(ModelOpts{Mode: ModeInstall, Cluster: "fixture", AsciiOnly: true})
+	model.planned = &Planned{Cluster: "fixture", Target: "https://example.test", Stack: "stack-v1", Phases: []PlannedPhase{{Num: 1, Name: "preflight", ETASec: 12}, {Num: 2, Name: "install", ETASec: 34}}, TotalETASec: 46}
+	output := model.renderPlanOnly()
+	for _, value := range []string{"Plan (dry run)", "cluster=fixture", "preflight", "install", "~12s", "~34s", "~46s"} {
+		assert.Contains(t, output, value)
+	}
+}
+
+func TestTTYRendererLifecycleBeforeStart(t *testing.T) {
+	r := NewTTYRenderer(&bytes.Buffer{}, ModelOpts{})
+
+	err := r.Emit(context.Background(), PhaseStarted{Num: 1, Name: "Preflight checks"})
+	require.EqualError(t, err, "progress.TTYRenderer: Emit called before Start")
+	require.NoError(t, r.Close())
+}
+
+func TestTTY_ModelUpdateAndRenderBoundaries(t *testing.T) {
+	now := ts("2026-04-29T01:31:25Z")
+	nowCalls := 0
+	nowFunc := func() time.Time { nowCalls++; return now }
+	updateModel := func(m *Model, e Event) { t.Helper(); next, _ := m.Update(eventMsg{e}); *m = next.(Model) }
+	down := NewModel(ModelOpts{Mode: ModeDown, TotalPhases: 3, AsciiOnly: true, NowFunc: nowFunc})
+	for i := 0; i < 3; i++ {
+		updateModel(&down, PhaseStarted{Num: i + 1})
+		require.Equal(t, phaseRunning, down.phases[i].state)
+	}
+	model, cmd := down.Update(tea.WindowSizeMsg{Width: 91, Height: 27})
+	down = model.(Model)
+	assert.Equal(t, 91, down.width)
+	assert.Equal(t, 27, down.height)
+	assert.Nil(t, cmd)
+	for _, msg := range []tea.Msg{
+		tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'x'}},
+		struct{ value string }{value: "unknown"},
+	} {
+		_, cmd = down.Update(msg)
+		assert.Nil(t, cmd)
+	}
+	down.finished = true
+	_, cmd = down.Update(tickMsg(now.Add(time.Second)))
+	assert.Nil(t, cmd)
+
+	install := NewModel(ModelOpts{AsciiOnly: true, NowFunc: nowFunc})
+	before := install.phases[0]
+	invalidEvents := []Event{
+		PhaseStarted{Num: 0}, PhaseProgress{Num: totalPhases + 1, Resource: "invalid"},
+		PhaseCompleted{Num: -1}, PhaseFailed{Num: totalPhases + 1},
+		PhaseCancelled{Num: 0}, Waiting{Num: totalPhases + 1},
+		LastProgress{Num: 0, Detail: "invalid"},
+	}
+	for _, event := range invalidEvents {
+		updateModel(&install, event)
+	}
+	assert.Equal(t, before.state, install.phases[0].state)
+	assert.Empty(t, install.phases[0].subs)
+	assert.False(t, install.finished)
+	assert.False(t, install.failed)
+
+	install.phases[0].subKeys = nil
+	updateModel(&install, PhaseProgress{Num: 1, Resource: "pods", Done: 2, Total: 5})
+	updateModel(&install, PhaseProgress{Num: 1, Resource: "pods", Done: 4, Total: 5})
+	require.Len(t, install.phases[0].subs, 1)
+	assert.Equal(t, 4, install.phases[0].subs[0].done)
+	assert.Equal(t, 5, install.phases[0].subs[0].total)
+	updateModel(&install, LastProgress{Num: 1, Detail: "scheduled"})
+	assert.Equal(t, now, install.phases[0].lastProgAt)
+	assert.Equal(t, 1, nowCalls)
+
+	for _, width := range []int{0, 25} {
+		panelModel := NewModel(ModelOpts{AsciiOnly: true, NowFunc: nowFunc})
+		panelModel.width = width
+		longLine := strings.Repeat("x", 240)
+		updateModel(&panelModel, LogLine{Line: longLine})
+		panel := panelModel.renderRecentPanel()
+		assert.Contains(t, panel, "Recent:")
+		assert.Contains(t, panel, "…")
+		assert.NotContains(t, panel, longLine)
+	}
+	emptyPanel := NewModel(ModelOpts{AsciiOnly: true, NowFunc: nowFunc})
+	assert.Empty(t, emptyPanel.renderRecentPanel())
+	assert.False(t, emptyPanel.compact(), "unset dimensions use the full layout")
 }

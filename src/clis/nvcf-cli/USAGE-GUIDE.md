@@ -38,6 +38,7 @@ Complete guide for using the NVIDIA Cloud Functions CLI with direct HTTPS API ca
 ## Prerequisites
 
 ### Required Tools
+
 - Network access to NVCF API endpoints
 - Configuration file (`.nvcf-cli.yaml`) - optional but recommended
 
@@ -60,6 +61,7 @@ vi .nvcf-cli.yaml
 Admin tokens are required for privileged operations like function registration and registry management.
 
 #### Generate Token via API
+
 ```bash
 # Generate admin token automatically (saves to state file)
 ./nvcf-cli init --debug
@@ -80,6 +82,7 @@ Admin tokens are required for privileged operations like function registration a
 ```
 
 #### Token for Different Environments
+
 ```bash
 # Production (default)
 ./nvcf-cli init
@@ -108,44 +111,52 @@ API keys are used for general user operations.
 | `delete_function` | Function deletion | Delete functions (requires JWT token) |
 | `update_function` | Function updates | Modify function metadata (requires JWT token) |
 | `manage_registry_credentials` | Registry management | Manage container registry credentials (requires JWT token) |
-| `manage_telemetries` | Telemetry management | Configure telemetry settings (requires JWT token) |
+| `manage_telemetries` | Telemetry management | Create, list, get, and delete telemetry endpoints |
 | `authorize_clients` | Authorization management | Manage function access authorizations (requires JWT token) |
 
 #### Default Scopes
 
 When no `--scopes` flag is provided, API keys are generated with these **default scopes**:
+
 - `invoke_function`
 - `list_functions`
 - `queue_details`
 - `list_functions_details`
+- `manage_telemetries`
 
-These default scopes are sufficient for most read-only user operations (invoking functions, monitoring queues, and viewing function information). For write operations, you need to use JWT tokens (NVCF_TOKEN).
+These default scopes cover invoking functions, monitoring queues, viewing function information, and managing telemetry endpoints. For other write operations, use JWT tokens (NVCF_TOKEN).
 
 #### Custom Scopes Use Cases
 
 **Minimal Access (invoke-only):**
+
 ```bash
 --scopes "invoke_function"
 ```
+
 For applications that only need to invoke functions.
 
 **Read-Only Access:**
+
 ```bash
 --scopes "list_functions,list_functions_details,queue_details"
 ```
+
 For monitoring and discovery without invocation privileges.
 
 **Extended User Access:**
+
 ```bash
---scopes "invoke_function,list_functions,queue_details,list_functions_details"
+--scopes "invoke_function,list_functions,queue_details,list_functions_details,manage_telemetries"
 ```
+
 Default scopes for extended access.
 
 #### Important Notes on Custom Scopes
 
-**Scope Limitations**: API keys are intended for read-only operations. Write operations (create, deploy, update, delete functions) require JWT tokens (NVCF_TOKEN) with appropriate scopes.
+Scope limitations: default API keys cover read, invoke, and telemetry endpoint operations. Function write operations (create, deploy, update, delete) require JWT tokens (NVCF_TOKEN) with appropriate scopes.
 
-**Principle of Least Privilege**: Always use the minimum scopes necessary for your use case. The default read-only scopes are sufficient for most applications.
+Principle of least privilege: always use the minimum scopes necessary for your use case. The default scopes are sufficient for most applications.
 
 **Default Recommendation**: For most applications, the default scopes are sufficient and provide a good balance of functionality and security. Use JWT tokens for function management operations.
 
@@ -159,6 +170,7 @@ Default scopes for extended access.
 | `--validate` | Test the key after generation | `--validate` |
 
 #### CLI Usage
+
 ```bash
 # Generate API key with default scopes (requires admin token in config)
 ./nvcf-cli api-key generate \
@@ -184,7 +196,7 @@ Default scopes for extended access.
 ./nvcf-cli api-key show
 
 # Delete specific API key
-./nvcf-cli api-key delete --key-id <KEY_ID>
+./nvcf-cli api-key delete <KEY_ID>
 
 # Clear current API key from state
 ./nvcf-cli api-key clear
@@ -213,6 +225,7 @@ For customers building their own tools, the NVCF platform provides two distinct 
 **HTTP Method:** `POST`
 
 **Request:**
+
 ```bash
 curl -X POST https://api-keys.shqa.stg.nvcf.nvidia.com/v1/admin/keys \
   -H "Content-Type: application/json" \
@@ -220,6 +233,7 @@ curl -X POST https://api-keys.shqa.stg.nvcf.nvidia.com/v1/admin/keys \
 ```
 
 **Response:**
+
 ```json
 {
   "id": "6059b36c-b977-0d6a-b128-7c09458f2a57",
@@ -258,6 +272,7 @@ curl -X POST https://api-keys.shqa.stg.nvcf.nvidia.com/v1/admin/keys \
 ```
 
 **Token Scopes:**
+
 - `register_function` - Create new functions
 - `deploy_function` - Deploy and undeploy functions
 - `update_function` - Update function metadata
@@ -269,6 +284,7 @@ curl -X POST https://api-keys.shqa.stg.nvcf.nvidia.com/v1/admin/keys \
 - `manage_telemetries` - Manage telemetry settings
 
 **Usage:** The JWT token (`value` field) should be used as a Bearer token in the `Authorization` header for NVCF API operations:
+
 ```bash
 Authorization: Bearer eyJhbGciOiJFUzI1NiIsImtpZCI6IkFSTF9vdG1BSV9FeWEyVWUzRno0ek9lcm9hUSIsInR5cCI6IkpXVCJ9...
 ```
@@ -284,6 +300,7 @@ Authorization: Bearer eyJhbGciOiJFUzI1NiIsImtpZCI6IkFSTF9vdG1BSV9FeWEyVWUzRno0ek
 **Authentication Required:** Must provide a valid JWT token from `/v1/admin/keys` in the Authorization header.
 
 **Request:**
+
 ```bash
 curl -X POST https://api-keys.shqa.stg.nvcf.nvidia.com/v1/keys \
   -H "Content-Type: application/json" \
@@ -316,6 +333,7 @@ curl -X POST https://api-keys.shqa.stg.nvcf.nvidia.com/v1/keys \
 ```
 
 **Response:**
+
 ```json
 {
   "id": "fb63fee3-0321-4a67-b77a-102c2b5aea49",
@@ -349,12 +367,14 @@ curl -X POST https://api-keys.shqa.stg.nvcf.nvidia.com/v1/keys \
 ```
 
 **API Key Scopes:**
+
 - `invoke_function` - Invoke deployed functions
 - `list_functions` - List functions
 - `list_functions_details` - Get detailed function information
 - `queue_details` - Query function queue status
 
 **Usage:** The API key (`value` field) should be used directly as a Bearer token in the `Authorization` header for NVCF API operations:
+
 ```bash
 Authorization: Bearer nvapi-nvcf-stg-121e78JIqKdjzxiJvGHtYhYuNAj8EshCuzxSQLYX-AUMbBgIQO_SepmViUvuBGuk
 ```
@@ -362,6 +382,7 @@ Authorization: Bearer nvapi-nvcf-stg-121e78JIqKdjzxiJvGHtYhYuNAj8EshCuzxSQLYX-AU
 ### Workflow: Which Endpoint to Use?
 
 **For Function Management Operations:**
+
 1. Call `/v1/admin/keys` to generate a JWT token
 2. Use the JWT token for:
    - Creating functions (`POST /v2/nvcf/functions`)
@@ -371,6 +392,7 @@ Authorization: Bearer nvapi-nvcf-stg-121e78JIqKdjzxiJvGHtYhYuNAj8EshCuzxSQLYX-AU
    - Managing registry credentials (`POST /v2/nvcf/registry-credentials`)
 
 **For User Operations:**
+
 1. Call `/v1/admin/keys` to get a JWT token
 2. Call `/v1/keys` with the JWT token to generate an API key
 3. Use the API key for:
@@ -437,6 +459,7 @@ demo: false
 ### Smart Configuration Integration
 
 The NVCF CLI uses a **unified configuration system** that seamlessly integrates two files:
+
 - **`.nvcf-cli.yaml`**: User configuration and manual overrides
 - **`.nvcf-cli.state`**: Runtime state and auto-generated tokens
 
@@ -444,7 +467,7 @@ The NVCF CLI uses a **unified configuration system** that seamlessly integrates 
 
 The CLI loads tokens and configuration using this priority order:
 
-```
+```text
 Priority 1: Environment variables (NVCF_TOKEN, NVCF_API_KEY) - Highest
 Priority 2: State file (.nvcf-cli.state) - Auto-generated, fresh tokens
 Priority 3: Config file (.nvcf-cli.yaml) - Static configuration
@@ -452,6 +475,7 @@ Priority 4: Defaults - Lowest
 ```
 
 **Why this order?**
+
 - **Environment variables** allow immediate overrides without file changes
 - **State file** contains freshly generated tokens from `init` and `api-key generate`
 - **Config file** provides static configuration and fallback values
@@ -471,12 +495,12 @@ When you run any CLI command, the system:
 Enable debug mode to see exactly where tokens are loaded from:
 
 ```bash
-./nvcf-cli list functions --debug
+./nvcf-cli function list --debug
 ```
 
 **Example outputs:**
 
-```
+```text
 # Both tokens from config file
 DEBUG: NVCF_API_KEY loaded from: config_file
 DEBUG: NVCF_TOKEN loaded from: config_file
@@ -498,42 +522,46 @@ DEBUG: State function token expires: 2025-10-15 14:03:08
 #### User Workflows
 
 **Fresh Setup (Recommended)**
+
 ```bash
 # 1. User gets CLI and runs init
 #  Token generated and saved to state file
 # DEBUG: Successfully generated admin token, expires: 2025-10-15 14:16:21
 
 # 2. User runs commands - tokens work automatically
-./nvcf-cli list functions --debug
+./nvcf-cli function list --debug
 #  DEBUG: NVCF_TOKEN loaded from: state
 #  Uses token from state file seamlessly
 ```
 
 **Advanced User Configuration**
+
 ```bash
 # User has custom tokens in config file
 echo "NVCF_TOKEN: my-custom-admin-token" >> ~/.nvcf-cli.yaml
 echo "NVCF_API_KEY: my-custom-api-key" >> ~/.nvcf-cli.yaml
 
 # User runs command
-./nvcf-cli list functions --debug
+./nvcf-cli function list --debug
 #  DEBUG: NVCF_API_KEY loaded from: config_file
 #  DEBUG: NVCF_TOKEN loaded from: config_file
 ```
 
 **Temporary Override for Testing**
+
 ```bash
 # User needs to test with different token temporarily
 export NVCF_TOKEN="test-admin-token"
-./nvcf-cli list functions --debug
+./nvcf-cli function list --debug
 #  DEBUG: NVCF_TOKEN loaded from: environment
 #  DEBUG: NVCF_API_KEY loaded from: config_file
 ```
 
 **Token Expiration Handling**
+
 ```bash
 # State token expires, CLI automatically falls back
-./nvcf-cli list functions --debug
+./nvcf-cli function list --debug
 #   DEBUG: NVCF_TOKEN loaded from: config_file
 # (State token was expired and ignored)
 
@@ -575,11 +603,11 @@ You can specify different configuration files using the `--config` flag:
 ```bash
 # Use development configuration
 ./nvcf-cli --config dev.yaml init
-./nvcf-cli --config dev.yaml create --input-file function.json
+./nvcf-cli --config dev.yaml function create --input-file function.json
 
 # Use production configuration
-./nvcf-cli --config prod.yaml list functions
-./nvcf-cli --config prod.yaml deploy --input-file deploy.json
+./nvcf-cli --config prod.yaml function list
+./nvcf-cli --config prod.yaml function deploy create --input-file deploy.json
 
 # Use staging configuration
 ./nvcf-cli --config staging.yaml status
@@ -634,13 +662,13 @@ EOF
 
 ```bash
 # Development workflow
-./nvcf-cli --config dev.yaml create --input-file test-function.json
-./nvcf-cli --config dev.yaml deploy --input-file dev-deploy.json
-./nvcf-cli --config dev.yaml invoke --input-file test-request.json
+./nvcf-cli --config dev.yaml function create --input-file test-function.json
+./nvcf-cli --config dev.yaml function deploy create --input-file dev-deploy.json
+./nvcf-cli --config dev.yaml function invoke --input-file test-request.json
 
 # Production workflow
-./nvcf-cli --config prod.yaml list functions
-./nvcf-cli --config prod.yaml deploy --input-file prod-deploy.json
+./nvcf-cli --config prod.yaml function list
+./nvcf-cli --config prod.yaml function deploy create --input-file prod-deploy.json
 ```
 
 #### Environment Isolation Benefits
@@ -684,16 +712,24 @@ Registry credentials allow NVCF to pull container images from private registries
 ### 3. Add Registry Credentials
 
 #### CLI Usage
+
 ```bash
 # Add registry credentials (requires admin token)
 ./nvcf-cli registry-credential add \
-  --name "dockerhub-creds" \
-  --registry "docker.io" \
+  --hostname "docker.io" \
   --username "myusername" \
-  --password "mypassword"
+  --password "mypassword" \
+  --artifact-type CONTAINER
+
+# Add registry credentials securely using a secret file (or '-' for standard input)
+./nvcf-cli registry-credential add \
+  --hostname "docker.io" \
+  --secret-file "/path/to/secret.b64" \
+  --artifact-type CONTAINER
 ```
 
 #### Method C: Using curl directly
+
 ```bash
 # Add registry credentials
 curl -X POST https://api.nvcf.nvidia.com/v2/nvcf/accounts/nvcf-default/registry-credentials \
@@ -710,6 +746,7 @@ curl -X POST https://api.nvcf.nvidia.com/v2/nvcf/accounts/nvcf-default/registry-
 ### List Registry Credentials
 
 #### CLI Usage
+
 ```bash
 ./nvcf-cli registry-credential list
 ```
@@ -717,6 +754,7 @@ curl -X POST https://api.nvcf.nvidia.com/v2/nvcf/accounts/nvcf-default/registry-
 ### List Recognized Registries
 
 #### CLI Usage
+
 ```bash
 ./nvcf-cli registry-credential list-recognized
 ```
@@ -726,9 +764,13 @@ curl -X POST https://api.nvcf.nvidia.com/v2/nvcf/accounts/nvcf-default/registry-
 ### 4. Create a Function
 
 #### CLI Usage
+
 ```bash
 # Create function (requires admin token)
-./nvcf-cli create --file examples/create-function.json
+./nvcf-cli function create --input-file examples/create-function.json
+
+# Return the create response as structured JSON
+./nvcf-cli --json function create --input-file examples/create-function.json
 
 # Create function with secrets using command-line flags
 ./nvcf-cli function create \
@@ -742,7 +784,7 @@ curl -X POST https://api.nvcf.nvidia.com/v2/nvcf/accounts/nvcf-default/registry-
 
 # Create function with multiple secrets
 ./nvcf-cli function create \
-  --file examples/create-function.json \
+  --input-file examples/create-function.json \
   --secrets DB_HOST=db.example.com,DB_USER=admin,DB_PASS=secret123
 
 # Create an LLM function model with routing metadata
@@ -753,15 +795,28 @@ curl -X POST https://api.nvcf.nvidia.com/v2/nvcf/accounts/nvcf-default/registry-
   --inference-url / \
   --function-type LLM \
   --llm-model "name=dummy-model,uris=/v1/chat/completions|/v1/responses|/v1/embeddings,routingMethod=round_robin,tokenRateLimit=1000-S"
+
+# Create an LLM function with request priority
+./nvcf-cli function create \
+  --name my-priority-llm-function \
+  --image nvcr.io/example/openai-compatible:latest \
+  --inference-port 8000 \
+  --inference-url / \
+  --function-type LLM \
+  --llm-model "name=dummy-model,uris=/v1/chat/completions" \
+  --llm-default-priority 7 \
+  --llm-per-account-priority "nca-id:3"
 ```
 
 **Secrets Format:**
+
 - Use `name=value` format: `--secrets KEY1=value1,KEY2=value2`
 - Comma-separated for multiple secrets
 - Values can be strings, and will be passed to your function container
 - Secret values are encrypted at rest and masked in logs
 
 #### Sample Function JSON (`examples/create-function.json`)
+
 ```json
 {
   "name": "sample-pytorch-function",
@@ -792,6 +847,7 @@ curl -X POST https://api.nvcf.nvidia.com/v2/nvcf/accounts/nvcf-default/registry-
 ```
 
 #### LLM Function JSON
+
 ```json
 {
   "name": "sample-llm-function",
@@ -812,30 +868,41 @@ curl -X POST https://api.nvcf.nvidia.com/v2/nvcf/accounts/nvcf-default/registry-
 }
 ```
 
-For LLM models, `llmConfig.routingMethod` accepts the API/auth spellings
-`round_robin`, `power_of_two`, `groq_multiregion`, `pulsar`, or `random`. The
-CLI validates these values before sending the create request.
-Supported LLM paths are `/v1/chat/completions`, `/v1/responses`, and `/v1/embeddings`.
+For LLM models, `llmConfig.routingMethod` is a routing algorithm name,
+optionally followed by `;name=value` tuning parameters, such as
+`pulsar;seed=stable-a`. The CLI sends the value unchanged; the API checks it
+and the CLI prints the API error.
+Supported LLM paths are `/v1/chat/completions`, `/v1/responses`, `/v1/embeddings`,
+native Anthropic `/v1/messages`, and the beta decision model paths
+`/v1/decisions` and `/v1/systemone`. Messages and the decision paths require a
+compatible gateway, Stargate, and Pylon build and a backend that serves that
+protocol. Published stack releases must qualify and include those builds before
+use. Declare a decision path in `uris` when you create the function, because
+`uris` cannot change afterward.
 
 ### 5. List Functions
 
 #### CLI Usage
+
 ```bash
 # List functions (API key sufficient for user's functions, admin token for all)
-./nvcf-cli list functions
+./nvcf-cli function list
 
-./nvcf-cli list functions --details
+# Show the full details of one function version
+./nvcf-cli function get --function-id <FUNCTION_ID> --version-id <VERSION_ID>
 ```
 
 ### 6. Deploy a Function
 
 #### CLI Usage
+
 ```bash
 # Deploy function (requires admin token)
-./nvcf-cli deploy --file examples/deploy-function.json
+./nvcf-cli function deploy create --input-file examples/deploy-function.json
 ```
 
 #### Sample Deployment JSON (`examples/deploy-function.json`)
+
 ```json
 {
   "functionId": "550e8400-e29b-41d4-a716-446655440000",
@@ -859,84 +926,46 @@ Supported LLM paths are `/v1/chat/completions`, `/v1/responses`, and `/v1/embedd
 
 ### 7. Manage Function Secrets
 
-Functions often need access to sensitive configuration like API keys, database passwords, or credentials. The NVCF CLI provides commands to manage secrets for your deployed functions.
+Functions often need access to sensitive configuration like API keys, database passwords, or credentials.
 
-#### View Current Function Secrets
-
-Display the secrets configured for the current function in state:
+Set secrets when you create the function, with `--secrets` (see [Create a Function](#4-create-a-function)) or a `secrets` array in the `--input-file` JSON:
 
 ```bash
-# Show secrets for current function (from create/deploy operations)
-./nvcf-cli secrets show
+# Secrets as flags
+./nvcf-cli function create \
+  --name my-function \
+  --image nvcr.io/nvidia/pytorch:23.12-py3 \
+  --inference-port 8000 \
+  --inference-url /predict \
+  --secrets API_KEY=secret123,DB_PASSWORD=mypass
 
-# Show secrets
+# Secrets in the function JSON
+./nvcf-cli function create --input-file examples/create-function-with-secrets.json
 ```
 
-**Sample Output:**
-```
-Secrets configured for function 550e8400-e29b-41d4-a716-446655440000 version 660e8400-e29b-41d4-a716-446655440001:
-
-1. API_KEY
-2. DATABASE_PASSWORD
-3. MODEL_CONFIG
-
-Note: Secret values are not displayed for security reasons
-To update secrets, use: nvcf-cli secrets update <name=value> [name=value...]
-```
-
-#### Update Function Secrets
-
-Add or update secrets for the current function using NAME=VALUE pairs:
+To change the secrets of an existing function version, operators with an admin token that has the `admin:update_secrets` scope can use the admin command group. It is hidden unless `NVCF_CLI_ENABLE_ADMIN` is set; see [Admin Commands](README.md#admin-commands).
 
 ```bash
-# Update a single secret
-./nvcf-cli secrets update API_KEY=secret123
+export NVCF_CLI_ENABLE_ADMIN=1
 
-# Update multiple secrets at once
-./nvcf-cli secrets update API_KEY=secret123 DB_PASSWORD=mypass ENV=production
-
-# Update complex JSON values
-./nvcf-cli secrets update CONFIG='{"timeout":30,"retries":3}'
-
-# Update secrets
-```
-
-#### Prerequisites for Secret Management
-
-- **Current Function Context**: Function must be created first (`nvcf-cli create`)
-- **Admin Token**: Required for secret updates (`NVCF_TOKEN` from `nvcf-cli init`)
-- **Function State**: The CLI uses the current function from state (Function ID and Version ID)
-
-#### Important Notes
-
-- **Security**: Secret values are masked in logs and never displayed in full
-- **Admin Only**: Secret updates require admin privileges (not available with API keys alone)
-- **State-Based**: Commands work with the function currently saved in CLI state
-- **Immediate Effect**: Updated secrets are available to the function immediately
-- **Cross-Account**: Uses admin token to work across NVIDIA Cloud Accounts
-
-#### Error Cases
-
-```bash
-# No function in state
-Error: no function found in state - run 'nvcf-cli create' first to set function context
-
-# Missing admin token
-Error: function secrets update requires admin token (NVCF_TOKEN) - run 'nvcf-cli init' first
-
-# Invalid secret format
-Error: invalid secret format 'invalid' - expected NAME=VALUE
+# Prefer --input-file: a --secrets JSON string is visible in process listings
+./nvcf-cli admin secrets update-function \
+  --nca-id <NCA_ID> \
+  --function-id <FUNCTION_ID> \
+  --version-id <VERSION_ID> \
+  --input-file secrets.json
 ```
 
 ### 8. Invoke a Function
 
 #### CLI Usage
+
 ```bash
 # HTTP invocation (API key required)
-./nvcf-cli invoke --file examples/invoke-function.json
+./nvcf-cli function invoke --input-file examples/invoke-function.json
 
 # gRPC invocation
-./nvcf-cli invoke --grpc --file examples/invoke-function.json
+./nvcf-cli function invoke --grpc --input-file examples/invoke-function.json
 ```
 
 Direct HTTP invocation routes through the function-specific invocation host, not function routing headers:
@@ -967,9 +996,10 @@ curl -sS -X POST "https://llm.invocation.${INVOCATION_DOMAIN}/v1/embeddings" \
   -d "{\"model\":\"${FUNCTION_ID}/${MODEL_NAME}\",\"input\":\"NVCF embeddings check\"}"
 ```
 
-For LLM Gateway endpoint behavior, routing, and session stickiness details, see [LLM Gateway](../../../docs/user/llm-gateway.md).
+For LLM Gateway endpoint behavior, routing, and session stickiness details, see [LLM Gateway](../../../docs/overview/llm-gateway.md).
 
 #### Sample Invocation JSON (`examples/invoke-function.json`)
+
 ```json
 {
   "functionId": "550e8400-e29b-41d4-a716-446655440000",
@@ -1016,26 +1046,40 @@ These are interactive or local-only commands where JSON adds little value:
 ### Suggested JSON shape
 
 When `--json` is set:
+
 - Emit a single JSON object to stdout
 - Include `result` or `data` for the primary payload
 - Include `warnings` or `errors` arrays if relevant
 - Avoid mixed human text + JSON in the same output (logs go to stderr when `--json` is set)
 
 ### Get Queue Details
-```bash
-# Using
 
-# Using direct API calls
-./nvcf-cli queue --function-id "550e8400-e29b-41d4-a716-446655440000"
+```bash
+# Queue details for every version of a function
+./nvcf-cli function queue status "550e8400-e29b-41d4-a716-446655440000"
+
+# Queue details for one function version
+./nvcf-cli function queue status "550e8400-e29b-41d4-a716-446655440000" "660e8400-e29b-41d4-a716-446655440001"
+
+# Position of a request in the queue
+./nvcf-cli function queue position <REQUEST_ID>
 ```
 
 ### Update Function
+
 ```bash
 ./nvcf-cli function update --input-file examples/update-metadata.json
 ./nvcf-cli function update \
   --function-id "550e8400-e29b-41d4-a716-446655440000" \
   --version-id "01234567-89ab-cdef-0123-456789abcdef" \
   --llm-model-update "name=dummy-model,routingMethod=round_robin,tokenRateLimit=1000-S"
+
+# Replace the function-level request priority configuration
+./nvcf-cli function update \
+  --function-id "550e8400-e29b-41d4-a716-446655440000" \
+  --version-id "01234567-89ab-cdef-0123-456789abcdef" \
+  --llm-default-priority 7 \
+  --llm-per-account-priority "nca-id:3"
 ```
 
 ### Delete Function or Deployment
@@ -1046,31 +1090,31 @@ The delete command offers flexible ways to specify which function to delete, wit
 
 The delete command resolves Function ID and Version ID in the following priority order:
 
-1. **Explicit arguments**: `delete <function-id> <version-id>`
+1. **Explicit arguments**: `function delete <function-id> <version-id>`
 2. **CLI flags**: `--function-id` and `--version-id`
 3. **JSON file**: `--input-file` with `functionId` and `versionId`
-4. **Current state**: Uses function from `nvcf-cli create` (automatic)
+4. **Current state**: Uses function from `nvcf-cli function create` (automatic)
 
 #### Examples
 
 ```bash
 # Method 1: Delete current function from state (easiest)
-./nvcf-cli delete
+./nvcf-cli function delete
 
 # Method 2: Delete specific function by arguments
-./nvcf-cli delete func-123 ver-456
+./nvcf-cli function delete func-123 ver-456
 
 # Method 3: Delete specific function by flags
-./nvcf-cli delete --function-id func-123 --version-id ver-456
+./nvcf-cli function delete --function-id func-123 --version-id ver-456
 
 # Method 4: Delete using JSON file
-./nvcf-cli delete --input-file examples/delete-function.json
+./nvcf-cli function delete --input-file examples/delete-function.json
 
 # Delete only deployment (keep function)
-./nvcf-cli delete --deployment-only
+./nvcf-cli function delete --deployment-only
 
 # Graceful deployment deletion (let current tasks complete)
-./nvcf-cli delete --deployment-only --graceful
+./nvcf-cli function delete --deployment-only --graceful
 ```
 
 #### Smart State Management
@@ -1084,7 +1128,7 @@ When you delete the current function (the one saved in CLI state), the CLI autom
 
 #### Benefits of State-Based Delete
 
-- **Zero Configuration**: Just run `nvcf-cli delete` after creating/deploying a function
+- **Zero Configuration**: Just run `nvcf-cli function delete` after creating/deploying a function
 - **No Copy/Paste**: No need to remember or look up Function IDs
 - **Safe Defaults**: Only deletes what you're currently working with
 - **Flexible Override**: You can still specify different functions when needed
@@ -1093,7 +1137,7 @@ When you delete the current function (the one saved in CLI state), the CLI autom
 
 ```bash
 # No function specified and no state
-Error: no function specified and no current function in state - provide function ID and version ID, or run 'nvcf-cli create' first
+Error: no function specified and no current function in state - provide function ID and version ID, or run 'nvcf-cli function create' first
 
 # Missing admin token
 Error: NVCF_TOKEN is required for delete operations (set in environment variable or config file)
@@ -1104,6 +1148,7 @@ Error: NVCF_TOKEN is required for delete operations (set in environment variable
 ### Common Issues
 
 #### 1. Authentication Errors
+
 ```bash
 # Check what tokens are loaded and their sources
 # Look for: "DEBUG: NVCF_TOKEN loaded from: state/config_file/environment"
@@ -1114,6 +1159,7 @@ Error: NVCF_TOKEN is required for delete operations (set in environment variable
 ```
 
 #### 2. Connection Issues
+
 ```bash
 # Test connectivity (direct API calls)
 curl -H "Authorization: Bearer $NVCF_API_KEY" https://api.nvcf.nvidia.com/v2/nvcf/functions
@@ -1122,6 +1168,7 @@ curl -H "Authorization: Bearer $NVCF_API_KEY" https://api.nvcf.nvidia.com/v2/nvc
 ```
 
 #### 3. Registry Issues
+
 ```bash
 # Test registry credentials
 
@@ -1129,7 +1176,9 @@ curl -H "Authorization: Bearer $NVCF_API_KEY" https://api.nvcf.nvidia.com/v2/nvc
 ```
 
 #### 4. Debug Mode
+
 Enable debug mode for detailed logging:
+
 ```bash
 # Add --debug flag to any command
 
@@ -1142,9 +1191,10 @@ echo "debug: true" >> ~/.nvcf-cli.yaml
 The CLI uses the following priority order for configuration values:
 
 #### Authentication Tokens and Configuration Values
+
 1. **Environment variables** (`NVCF_TOKEN`, `NVCF_API_KEY`, etc.) - **Highest priority**
    - Explicit user override for any specific run
-   - Example: `NVCF_TOKEN=xyz ./nvcf-cli list functions`
+   - Example: `NVCF_TOKEN=xyz ./nvcf-cli function list`
 
 2. **State file** (`~/.nvcf-cli.state`) - **Dynamic values**
    - Auto-generated by `init` and `api-key generate` commands
@@ -1166,6 +1216,7 @@ The CLI uses the following priority order for configuration values:
 #### How It Works
 
 **Example workflow:**
+
 ```bash
 # 1. Set static config (lowest priority for tokens)
 echo "NVCF_TOKEN: old-token-123" > ~/.nvcf-cli.yaml
@@ -1174,19 +1225,20 @@ echo "NVCF_TOKEN: old-token-123" > ~/.nvcf-cli.yaml
 # Creates ~/.nvcf-cli.state with fresh token
 
 # 3. CLI automatically uses state file token (higher priority than config file)
-./nvcf-cli list functions
+./nvcf-cli function list
 # Uses token from state file, not config file
 
 # 4. Environment variable overrides everything
-NVCF_TOKEN=special-token ./nvcf-cli list functions
+NVCF_TOKEN=special-token ./nvcf-cli function list
 # Uses special-token from environment
 ```
 
 #### Debug Output
 
 Enable `--debug` to see which source is being used:
+
 ```bash
-./nvcf-cli list functions --debug
+./nvcf-cli function list --debug
 # Output:
 # DEBUG: NVCF_TOKEN loaded from: state
 # DEBUG: State function token expires: 2025-10-16 12:08:16
@@ -1194,6 +1246,7 @@ Enable `--debug` to see which source is being used:
 ```
 
 **Token source indicators:**
+
 - `environment` - From environment variable (highest priority)
 - `state` - From state file (auto-generated, fresh tokens)
 - `config_file` - From ~/.nvcf-cli.yaml (static configuration)
@@ -1226,18 +1279,21 @@ Enable `--debug` to see which source is being used:
 #### Recommended Workflow
 
 1. **Start with `init`**: Generate admin token automatically
+
    ```bash
    #  Admin token saved to state file, ready to use
    ```
 
 2. **Generate API key for applications**: Create scoped API keys for specific use cases
+
    ```bash
    #  API key created with appropriate scopes
    ```
 
 3. **Use debug mode**: See which token source is being used
+
    ```bash
-   ./nvcf-cli list functions --debug
+   ./nvcf-cli function list --debug
    #  Shows: "DEBUG: NVCF_TOKEN loaded from: state"
    ```
 
@@ -1313,6 +1369,19 @@ nvcf-cli task create \
 `get`/`events`/`results`/`cancel`/`delete`/`update-secrets` commands can omit
 the positional task ID and reuse the saved context.
 
+Bound an individual task status request when it is part of a larger workflow:
+
+```bash
+nvcf-cli task get --timeout 30
+```
+
+The same optional timeout bounds an individual event or result request:
+
+```bash
+nvcf-cli task events --timeout 30
+nvcf-cli task results --timeout 30
+```
+
 ### Required vs Optional Fields
 
 `name`, `gpuSpecification.gpu`, and `gpuSpecification.instanceType` are
@@ -1348,8 +1417,8 @@ nvcf-cli task bulk --input-file examples/bulk-tasks.json
 ### Watching Events and Results
 
 ```bash
-nvcf-cli task events --limit 100       # latest events for current task
-nvcf-cli task results                  # results emitted (UPLOAD strategy)
+nvcf-cli task events --limit 100 --timeout 30  # bounded latest events request
+nvcf-cli task results --timeout 30     # bounded results request (UPLOAD strategy)
 nvcf-cli --json task events > events.json   # automation-friendly output
 ```
 
@@ -1373,4 +1442,3 @@ nvcf-cli task delete    # DELETE - permanent
 ```
 
 `task delete` clears the saved task from state when it matches.
-

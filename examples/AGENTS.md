@@ -8,11 +8,12 @@ Runnable NVCF sample containers, Helm charts, and load tests.
 
 Top-level groups:
 
-- `function-samples/`: long-running services (FastAPI echo, streaming, multi-endpoint, gRPC echo, secrets, vLLM with OTLP, load tester).
+- `function-samples/`: long-running services (FastAPI echo, streaming, multi-endpoint, gRPC echo, secrets, vLLM with OTLP, BYOO telemetry with a reference sink, load tester).
 - `function-samples/helmchart-samples/`: Helm charts that wrap the FastAPI and multi-node samples.
 - `task-samples/`: one-shot NVCT task containers and Helm charts (simple, BYOO, Helm, multi-node).
 - `load-tests/`: k6 scripts for `functions/` (HTTP, gRPC, SSE, streaming) and `tasks/` (health, create, list tasks/events/results).
 - `cluster-monitoring-sample/`: Prometheus ServiceMonitor and OTEL collector configs for NVCA.
+- `tests/`: checks shared by several samples, such as the multi-node SSH test.
 
 Local development tooling for self-hosted NVCF lives in `tools/ncp-local-cluster/`, not under `examples/`.
 
@@ -24,7 +25,7 @@ Each example is self-contained. Common flows:
 
 ### Python / FastAPI / gRPC containers
 
-```
+```bash
 cd examples/function-samples/<sample>
 docker build -t <sample> .
 docker run --rm -p 8000:8000 <sample>
@@ -34,7 +35,7 @@ Smoke-test with `curl`. See each sample's `README.md` for endpoint paths and pay
 
 ### Python task containers
 
-```
+```bash
 cd examples/task-samples/<sample>
 docker build -t <sample> .
 docker run --rm -v ${PWD}:/tmp/output -e NVCT_RESULTS_DIR=/tmp/output <sample>
@@ -46,7 +47,7 @@ environment variables.
 
 ### Helm charts
 
-```
+```bash
 cd examples/function-samples/helmchart-samples/<chart>
 helm lint <chart-subdir>
 helm install <release> <chart-subdir> -f <override>.yaml
@@ -56,16 +57,28 @@ Multi-node helm charts use `override.yaml` for cluster-specific tuning; keep exa
 
 ### Go binaries (load tester)
 
-```
+```bash
 cd examples/function-samples/load-tester-supreme/http-server
 go build ./...
 ```
 
 Stay on Go versions listed in each `go.mod`. Do not tie load-tester build configuration to the monorepo-wide Go toolchain; these run out-of-tree.
 
+`function-samples/openai-compatible-sample` and
+`function-samples/byoo-telemetry-sample` are the exceptions: each has a
+hand-written `http-server/BUILD.bazel`, and the OpenAI-compatible sample is a
+registered release subproject whose release image is built from it. `examples/`
+is excluded from Gazelle, so update that file's `srcs` when you add or rename a
+Go file, then run:
+
+```bash
+bazel build //examples/function-samples/<sample>/http-server:image_index
+bazel test //examples/function-samples/<sample>/http-server:http-server_test
+```
+
 ### k6 load tests
 
-```
+```bash
 cd examples/load-tests
 k6 run functions/<test>.js
 k6 run tasks/<test>.js
@@ -75,7 +88,7 @@ k6 scripts accept endpoint URLs and keys through environment variables. Do not h
 
 ### NVCT task samples
 
-```
+```bash
 cd examples/task-samples/<sample>
 docker build -t <sample> .
 ```
@@ -95,8 +108,21 @@ Each task sample README documents the self-hosted NVCT launch flow (registry cre
 Each sample is its own unit. There is no shared test runner for `examples/`. When changing a sample:
 
 - Rebuild its container or chart.
-- Run its documented smoke test.
-- Note the verification you ran in the MR `## Testing` section.
+- Run its documented smoke test and its `test_*.py` unit tests.
+- Note the verification you ran in the Pull Request `## Testing` section.
+
+`.github/workflows/sample-checks.yml` runs only when the echo or multi-node
+samples change. It runs their unit tests on Python 3.10 and
+`tests/multi_node_ssh_test.sh`, which checks key-only SSH between multi-node
+pods with Docker and Helm:
+
+```bash
+examples/tests/multi_node_ssh_test.sh <container-dir> <chart-dir> [base-image]
+```
+
+Add a new sample test directory to that workflow's matrix and path filters.
+The two multi-node containers share `sshd_config` and `nvcf_ssh_setup`; keep
+the copies identical.
 
 If a change does not lend itself to an automated test (docs only, configuration-only tuning), say so in the MR.
 

@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-// SPDX-License-Identifier: Apache-2.0
-
 // Copyright 2016 The Snappy-Go Authors. All rights reserved.
 // Copyright (c) 2019 Klaus Post. All rights reserved.
 // Use of this source code is governed by a BSD-style
@@ -984,7 +981,7 @@ searchDict:
 				cv = load64(src, s)
 				continue
 			}
-		} else if uint32(cv>>(checkRep*8)) == load32(src, s-repeat+checkRep) {
+		} else if repeat > 0 && uint32(cv>>(checkRep*8)) == load32(src, s-repeat+checkRep) {
 			base := s + checkRep
 			// Extend back
 			for i := base - repeat; base > nextEmit && i > 0 && src[i-1] == src[base-1]; {

@@ -21,10 +21,10 @@ import (
 	"encoding/json"
 	"fmt"
 
-	"github.com/NVIDIA/nvcf/src/libraries/go/lib/pkg/icms-translate/translate/common"
-	"github.com/NVIDIA/nvcf/src/libraries/go/lib/pkg/icms-translate/translate/function"
+	"github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/icms-translate/translate/common"
+	"github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/icms-translate/translate/function"
 
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/queue"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/queue"
 )
 
 const (
@@ -263,6 +263,9 @@ type ICMSInstanceStatusUpdateRequest struct {
 	SystemFailure    string                   `json:"systemFailure,omitempty"`
 	MessageBatchID   string                   `json:"messageBatchId,omitempty"`
 	InstanceIPs      []string                 `json:"instanceIps,omitempty"`
+	// FailureCategory is NVCA-only (not sent to ICMS). Same value as
+	// nvca_workload_result_total's failure_category; stamped on K8s Event annotations for FnDs.
+	FailureCategory string `json:"-"`
 }
 
 type ICMSRequestUpdateInfo struct {
@@ -308,7 +311,7 @@ var AllMaintenanceModes = []MaintenanceMode{
 type HealthStatusRequest struct {
 	Status              HealthStatus            `json:"status,omitempty"`
 	UpgradeStatus       NVCAUpgradeStatus       `json:"upgradeStatus,omitempty"`
-	GPUUsage            map[GPUName]GPUResource `json:"gpuUsage,omitempty"`
+	GPUUsage            map[GPUName]GPUResource `json:"gpuUsage"`
 	ClusterOwnerNCAID   string                  `json:"clusterOwnerNcaID,omitempty"`
 	NVCAAgentVersion    string                  `json:"nvcaAgentVersion,omitempty"`
 	NVCAOperatorVersion string                  `json:"nvcaOperatorVersion,omitempty"`

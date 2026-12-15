@@ -13,9 +13,14 @@ lives under `tools/` and `tests/`.
 Use `python3`, not `python`, when Python is needed. Use the nearest nested `AGENTS.md` for subtree-specific guidance.
 
 Useful pointers:
+
 - `BAZEL.md` for the contributor-facing Bazel build path
 - `docs/AGENTS.md` for in-repo user and developer documentation
 - `tools/AGENTS.md` for repo tooling
+- `tests/bdd/AGENTS.md` for behavior-driven development (BDD) scenarios and
+  suite rules
+- `src/libraries/rust/stargate/AGENTS.md` for mandatory Stargate mock and performance
+  validation, including related chart, deployment, benchmark, and CI changes
 - `imports.yaml` for subtree ownership and commit pins
 - `.cursor/skills/documentation-style/SKILL.md` for docs style
 - `.cursor/skills/` for root dev-skill symlink fanout
@@ -38,6 +43,7 @@ update.
 
 For self-managed stack ownership, deployment order, chart/image-source mapping,
 or "which subtree owns this" questions, use:
+
 - `.cursor/skills/nvcf-explore-stack/SKILL.md` for the in-repo Helmfile,
   dependency, chart, hook, and image-source map
 
@@ -71,16 +77,15 @@ secrets, or artifact directories without explicit user confirmation.
 If creating a net-new environment, use unique cluster names, ports, Helmfile
 environments, secrets files, CLI configs, and artifact directories.
 
-Use separate control-plane and compute-plane clusters for validation that
-affects worker registration, callbacks, request routing, reverse tunnels,
-transport PKI, DNS, or cross-cluster endpoints. A single-cluster result is
-supplemental and does not prove cross-cluster behavior.
-
-Light split-cluster validation is sufficient unless broader coverage is
-requested. Launch a real worker on the compute cluster and complete at least
-one end-to-end invocation through the control plane. If the invocation fails,
-capture evidence from both clusters and identify the first broken hop. Use
-`.cursor/skills/nvcf-self-hosted-local-dev/SKILL.md` for the reusable workflow.
+For changes that affect cross-cluster worker registration, callbacks, request
+routing, reverse tunnels, transport PKI, DNS, or endpoints, validate with
+separate control-plane and compute-plane clusters. Launch a real worker on
+the compute cluster and validate at least one invocation through the affected
+control-plane path. Installation, registration, readiness, and single-cluster
+results alone do not prove cross-cluster behavior. Broaden coverage when the
+change affects multiple paths. If blocked or failing, report validation as
+incomplete and include the first broken hop and evidence from both clusters.
+Use `.cursor/skills/nvcf-self-hosted-local-dev/SKILL.md` for the workflow.
 
 ## GitLab CI Manual Actions
 
@@ -135,7 +140,7 @@ on the ticket, or temporary runbooks instead.
 
 Each skill is a directory named to match its `name` frontmatter field, containing at minimum a `SKILL.md`. Names must be lowercase with hyphens only, no leading/trailing/consecutive hyphens.
 
-```
+```text
 skill-name/
     SKILL.md              # Required (under 500 lines)
     README.md             # Optional: overview and usage
@@ -190,6 +195,7 @@ agent finishes. If it reports a fanout error, fix the symlinks or source
 placement before responding.
 
 When adding a skill:
+
 1. Decide visibility (public or private) and audience (`user/skills` or `dev/skills`).
 2. Create the `SKILL.md` with valid frontmatter.
 3. For root-wide dev skills, create matching `.cursor/skills/<name>`, `.codex/skills/<name>`, and `.claude/skills/<name>` symlinks to the same source directory.
@@ -225,41 +231,38 @@ public snapshot; still follow OSS Snapshot Hygiene manually before finishing.
 |-------|----------|---------|
 | `documentation-style` | `ai-tooling/dev/skills/` | Public docs, AGENTS, and skill-writing style |
 | `nvcf-explore-stack` | `ai-tooling/dev/skills/` | Navigate the self-hosted stack topology and dependency graph |
-| `nvcf-self-hosted-local-dev` | `ai-tooling/dev/skills/` | Select and validate local single-cluster or split-cluster self-hosted topology |
-| `nvca-chart-release` | `ai-tooling/dev/skills/` | Release NVCA Operator chart changes from monorepo source to the vendored Helm chart |
+| `nvcf-self-hosted-local-dev` | `ai-tooling/dev/skills/` | Validate changes to cross-cluster worker connectivity with real invocations |
 | `nvca-self-managed-install` | `ai-tooling/dev/skills/` | Install or validate the NVCA Operator chart against a self-managed control plane |
 | `nvca-values-customization` | `ai-tooling/dev/skills/` | Customize NVCA Operator Helm chart values in the monorepo |
 | `nvcf-self-managed-cli` | `ai-tooling/user/skills/` | Install, operate, and manage self-managed NVCF through `nvcf-cli` |
 | `nvcf-self-managed-installation` | `ai-tooling/user/skills/` | Install and deploy the self-managed NVCF stack |
 | `nvcf-self-managed-prerequisite` | `ai-tooling/user/skills/` | Install cluster-level prerequisites such as KAI Scheduler and SMB CSI driver |
 
-## GitLab CI for native subprojects
+## CI and release routing for native subprojects
 
-The umbrella parent pipeline (`.gitlab-ci.yml`) is not where native service
-build, test, helm-lint, or release validation jobs go. `.gitlab-ci.yml` and
-`tools/ci/generated-release-jobs.yml` are internal GitLab CI config not
-present in this public snapshot.
+Public validation and source release automation live in `.github/workflows/`.
+Read `RELEASE.md` and `docs/dev/github-release-process.md` for current component
+versioning and maintenance behavior. Read `docs/dev/umbrella-releases.md` for
+candidate assembly and product publication.
 
-| Job kind | Where to declare it |
-|---|---|
-| `<id>-bazel`, Go checks, custom `checks:` | `tools/ci/subproject-validations.yaml` (runs in `subproject-validations` child pipeline) |
-| Image push, semantic-release, helm publish | `release:` in same YAML, output in `tools/ci/generated-release-jobs.yml` |
-| License scan, bazel-smoke, docs, OSS snapshot | root `.gitlab-ci.yml` only |
-
-Before adding or moving any CI job for a path under `src/`, `deploy/helm/`, or
-`migrations/`, read this section in full.
-Do not add per-service jobs to root `.gitlab-ci.yml` and do not recreate
-`src/**/.gitlab-ci.yml`, `deploy/helm/**/.gitlab-ci.yml`, or
-`migrations/**/.gitlab-ci.yml` for native subprojects. Helm CI-only values
-belong in `tools/ci/helm-validate-values/`, not under chart `ci/` dirs.
+The former generated GitLab umbrella release jobs are retired for native
+public components. Do not recreate `src/**/.gitlab-ci.yml`,
+`deploy/helm/**/.gitlab-ci.yml` or `migrations/**/.gitlab-ci.yml` to add a lane.
+Keep private credentials, destinations and publication instructions outside
+this public source tree. Inspect the affected workflow and owning build
+configuration before adding validation.
 
 ## Commit Messages
 
-Use Conventional Commits v1.0.0. Include issue references in the footer when required by the change type. For GitHub PR work, use a public `NVIDIA/nvcf` issue reference.
+Use Conventional Commits v1.0.0. Include issue references in the footer when required by the change type. For GitHub PR work, use a public `dsx-ai-factory/nvcf` issue reference.
+
+Sign off every commit with `git commit -s` (Developer Certificate of Origin,
+see `CONTRIBUTING.md`). The DCO check rejects pull requests with unsigned
+commits, including commits made by agents.
 
 Format:
 
-```
+```text
 <type>(<scope>): <short description>
 
 [optional body]
@@ -276,8 +279,8 @@ Use Conventional Commit format for Pull Request titles, as described in the
 Commit Messages section. Release automation depends on this format. Examples:
 `feat:`, `fix:`, `chore:`, `docs:`.
 
-For GitHub PRs, agents must create or link a public `NVIDIA/nvcf` issue in
-`## Issues` using `Closes #123`, `Fixes #123`, `Resolves NVIDIA/nvcf#123`, or
+For GitHub PRs, agents must create or link a public `dsx-ai-factory/nvcf` issue in
+`## Issues` using `Closes #123`, `Fixes #123`, `Resolves dsx-ai-factory/nvcf#123`, or
 `Relates to #123`. If context is private, create a generic public issue. Do not
 use `NO-REF`, Jira keys, private tracker or bug IDs, private URLs, title-only
 refs, other-repo issues, or invented issue numbers for agent-authored PRs.
@@ -289,6 +292,7 @@ not include a test plan checklist unless explicitly requested.
 Every Pull Request description must explain why the change is needed, not only
 what changed. Include enough context that a reviewer can understand the
 motivation without doing detective work. Always include:
+
 - the problem, requirement, review comment, or CI blocker driving the change
 - what changed and how the changed pieces connect
 - links to upstream Pull Requests, tickets, bugs, or related reviews when
@@ -296,7 +300,7 @@ motivation without doing detective work. Always include:
 - tests run, skipped tests, and whether QA is needed
 - dependency changes, license review status, and NOTICE impact
 
-```
+```text
 ## Why
 <context and motivation for the change>
 
@@ -357,6 +361,39 @@ whether `src/clis/nvcf-cli` needs a matching change, and list affected clients
 in the Pull Request "Related Pull Requests" section. If the CLI needs an
 update, file a follow-up issue.
 
+## LLM stack compatibility
+
+For independently deployed LLM stack components, maintain compatibility with
+stable releases published within the previous 60 days, measured from their
+UTC publication timestamps. Keep supporting older
+versions still deployed or needed for rollback. Retire a version only after
+its support window ends and deployment inventory confirms migration and the
+rollback window has closed. CI must exercise the oldest supported release.
+
+Preserve existing API, protobuf, transport, configuration, and telemetry
+contracts during rolling upgrades and rollback. Add fields and capabilities;
+do not remove, renumber, repurpose, or change the meaning of existing ones.
+New optional data must not become mandatory for an existing routing policy or
+default. Use an explicit opt-in or capability negotiation with a working
+legacy path. New public endpoints do not justify breaking internal protocols.
+
+Test old/new producer and consumer combinations, absent optional fields, and
+rollback before enabling a new default. Schema checks alone do not establish
+behavioral compatibility. Keep compatibility fixtures from released versions;
+do not regenerate them from the candidate to make a failing check pass.
+
+On the default branch, path-selected CI checks Stargate schemas against every
+supported Stargate release. All branches check against their target base.
+Frozen fixtures from the oldest supported release cover Stargate and Pylon
+registration, discovery, tunnel frames, tunnel headers, and command-line
+options. A weekly and path-selected workflow runs released Stargate and Pylon
+binaries with the candidate in both directions, including Stargate rollback,
+and reports releases about to leave the window. Gateway server and client
+schema copies are checked against the target base only. Historical gateway
+releases, other components, and relay combinations need separate
+qualification. Extend the owning component's release matrix when changing one
+of those contracts.
+
 ## Tests
 
 Code changes must include tests. If a change does not include tests, explain why
@@ -364,6 +401,55 @@ in the Pull Request description (for example: pure documentation, CI-only
 change, or refactor with full existing coverage).
 
 Prefer the repo-native test runner (`make test`, `go test`, `cargo test`, etc.). Run tests before committing. Check coverage requirements in the subtree `AGENTS.md` or CI config.
+
+### BDD scenarios
+
+When changing self-managed installation, CLI workflows, or function/task
+lifecycle behavior, add or update the relevant Gherkin scenarios in
+`tests/bdd/features/`. Read `tests/bdd/AGENTS.md` and the step catalog in
+`tests/bdd/PLAN.md` first. Reuse existing steps to express operator actions
+and observable results.
+
+Run the non-live checks from the BDD module:
+
+```sh
+cd tests/bdd
+go test -short ./...
+golangci-lint run --config .golangci.yml ./...
+```
+
+Before pushing changes to behavior covered by BDD, run the relevant live
+suites. Use `tests/bdd/README.md` to select suites and prerequisites, and
+follow the local QA safety rules before running them. If a required run fails
+or is blocked, stop before pushing and report the failure or blocker and
+unvalidated behavior. Anchor live test names with `^...$` to exclude similarly
+named wiring tests. Report fake-runner wiring checks separately from live
+results; wiring checks do not validate a deployment.
+
+### Version-pin assertions
+
+Do not assert an exact image tag or chart version unless that literal is the
+behavior under test. Exact literals break on every unrelated pin bump, and
+repeated updates make the test diff easy to overlook.
+If the surrounding wiring (override precedence, cross-chart consistency) is
+worth testing, read the expected value from its source of truth at test
+time. Use `Chart.yaml` `appVersion`, the `.gotmpl`'s `default "..."`, or the
+release's `version:` instead of copying it into the test (see
+`deploy/stacks/self-managed/tests/observability-autoscaler.sh` and
+`llm-pki-release.sh`). Otherwise, delete the assertion.
+
+### Verification commands
+
+Run these from the repo root before opening a PR. They are the general
+default; see `BAZEL.md` for the full command and flag reference, and use the
+nearest nested `AGENTS.md` for subtree-scoped commands.
+
+```bash
+bazel test //src/clis/nvcf-cli/... --test_output=streamed    # scoped: the package(s) you changed, streamed output
+bazel test //...                                              # full suite: broad or cross-cutting changes
+git diff --check HEAD                                         # docs-only: whitespace errors, conflict markers
+fern check                                                     # docs-only: validate Fern nav, links, and config
+```
 
 ### Java Bazel test target contract
 
@@ -381,6 +467,7 @@ Write self-documenting code. Add comments only when the logic is non-obvious. Ma
 Follow the documentation style rules in `.codex/skills/documentation-style/SKILL.md`
 (same source as `.cursor/skills/documentation-style/SKILL.md` and
 `.claude/skills/documentation-style/SKILL.md`):
+
 - No markdown bold for emphasis.
 - No emojis.
 - No em-dash (U+2014).
@@ -390,6 +477,7 @@ Follow the documentation style rules in `.codex/skills/documentation-style/SKILL
 ## Third-Party Dependencies
 
 Before adding a third-party dependency:
+
 1. Verify the license is compatible (check `.allowed-licenses.txt` at the root).
 2. Warn the user if the license is not in the allow list.
 3. Update `NOTICE` and any license attribution files required by the subtree.
@@ -405,12 +493,14 @@ Priority order for contributions: logs, then tracing, then metrics. This is the 
 Every service must produce structured logs. Use the logging library established in the subtree (`logrus` for Go, `zap` for invocation-plan services, `tracing` for Rust). Do not introduce a new logging library without a strong reason.
 
 Required context fields on every log line where available:
+
 - Request ID
 - Function ID
 - Cluster ID
 - Org/NCA ID (when auth context is present)
 
 Log level contract:
+
 - `error`: something failed and needs operator attention. Include the error message, the operation that failed, and enough context to start debugging without grepping other sources.
 - `warn`: degraded but recoverable. Rate-limited retries, fallback paths taken, near-quota conditions.
 - `info`: normal state transitions. Service startup/shutdown, config reloads, successful deployments, completed queue batches.
@@ -427,12 +517,14 @@ Add OpenTelemetry spans for cross-service calls, queue processing, and any opera
 Span naming: use `service.operation` format (for example `nvca.reconcile`, `ratelimiter.check`, `grpc-proxy.forward`). Keep names stable across releases so dashboards and alerts do not break.
 
 Required span attributes:
+
 - `nvcf.function.id` when operating on a function
 - `nvcf.cluster.id` when operating on a cluster
 - `nvcf.org.id` when auth context is available
 - `error` attribute set to `true` on failure, with `otel.status_code` = `ERROR`
 
 When to create spans:
+
 - New span for each inbound request (HTTP handler, gRPC method, queue message).
 - New child span for each outbound call (HTTP client, gRPC client, database query, queue publish).
 - Do not create spans for pure in-memory computation unless it is a known bottleneck.
@@ -442,6 +534,7 @@ Propagate trace context on all outbound HTTP and gRPC calls. Use `W3C Trace Cont
 ### Metrics (required for request-handling paths)
 
 Use the RED method as the baseline for every request-handling service:
+
 - Rate: request count by endpoint and status.
 - Errors: error count by endpoint and error category.
 - Duration: latency histogram by endpoint.
@@ -457,6 +550,7 @@ Histogram buckets: use default Prometheus buckets unless the operation has a kno
 ### Before merging
 
 When a change affects observability, verify:
+
 - New log lines include the required context fields.
 - New spans propagate context and set error attributes on failure.
 - New metrics follow the naming convention and are pre-initialized.

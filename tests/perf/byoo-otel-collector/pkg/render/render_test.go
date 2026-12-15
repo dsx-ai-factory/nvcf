@@ -20,9 +20,11 @@ package render
 import (
 	"testing"
 
-	"github.com/NVIDIA/nvcf/src/libraries/go/lib/pkg/icms-translate/translate/common"
+	corev1 "k8s.io/api/core/v1"
 
-	"github.com/NVIDIA/nvcf/tests/perf/byoo-otel-collector/pkg/spec"
+	"github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/icms-translate/translate/common"
+
+	"github.com/dsx-ai-factory/nvcf/tests/perf/byoo-otel-collector/pkg/spec"
 )
 
 func TestRenderContainerExtractsSidecar(t *testing.T) {
@@ -139,5 +141,89 @@ func TestBenchPodPropagatesOwnerMetadata(t *testing.T) {
 		if _, leaked := res.OwnerAnnotations["mutation-probe"]; leaked {
 			t.Error("mutating pod.Annotations mutated Result.OwnerAnnotations (maps are aliased)")
 		}
+	}
+}
+
+func envValue(env []corev1.EnvVar, key string) (corev1.EnvVar, bool) {
+	for _, e := range env {
+		if e.Name == key {
+			return e, true
+		}
+	}
+	return corev1.EnvVar{}, false
+}
+
+func TestEnsureNonEmptyEnv(t *testing.T) {
+	const key = "OTEL_EXPORTER_OTLP_ENDPOINT"
+	const fallback = "http://localhost:4317"
+
+	t.Run("empty literal is filled", func(t *testing.T) {
+		c := &corev1.Container{Env: []corev1.EnvVar{{Name: key, Value: ""}}}
+		ensureNonEmptyEnv(c, key, fallback)
+		got, ok := envValue(c.Env, key)
+		if !ok || got.Value != fallback {
+			t.Fatalf("empty literal not filled: %+v", c.Env)
+		}
+		if len(c.Env) != 1 {
+			t.Errorf("env should not grow, got %d entries", len(c.Env))
+		}
+	})
+
+	t.Run("non-empty literal is preserved", func(t *testing.T) {
+		c := &corev1.Container{Env: []corev1.EnvVar{{Name: key, Value: "http://real:4317"}}}
+		ensureNonEmptyEnv(c, key, fallback)
+		got, _ := envValue(c.Env, key)
+		if got.Value != "http://real:4317" {
+			t.Errorf("existing value overwritten: %q", got.Value)
+		}
+	})
+
+	t.Run("valueFrom is left untouched", func(t *testing.T) {
+		ref := &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.name"}}
+		c := &corev1.Container{Env: []corev1.EnvVar{{Name: key, ValueFrom: ref}}}
+		ensureNonEmptyEnv(c, key, fallback)
+		got, _ := envValue(c.Env, key)
+		if got.Value != "" {
+			t.Errorf("valueFrom var got a literal value %q", got.Value)
+		}
+		if got.ValueFrom != ref {
+			t.Errorf("valueFrom source was modified")
+		}
+	})
+
+	t.Run("missing var is appended", func(t *testing.T) {
+		c := &corev1.Container{Env: []corev1.EnvVar{{Name: "OTHER", Value: "x"}}}
+		ensureNonEmptyEnv(c, key, fallback)
+		got, ok := envValue(c.Env, key)
+		if !ok || got.Value != fallback {
+			t.Fatalf("missing var not appended: %+v", c.Env)
+		}
+		if len(c.Env) != 2 {
+			t.Errorf("expected 2 env entries, got %d", len(c.Env))
+		}
+	})
+}
+
+func TestBenchPodSuppliesOptionalTracingEndpoint(t *testing.T) {
+	for _, shape := range []spec.Shape{spec.ShapeContainer, spec.ShapeHelm} {
+		t.Run(string(shape), func(t *testing.T) {
+			res, err := Render(shape, spec.DefaultOptions())
+			if err != nil {
+				t.Fatalf("Render: %v", err)
+			}
+			const endpoint = common.OTelExporterEndpointEnv
+			if _, ok := envValue(res.Collector.Env, endpoint); ok {
+				t.Fatal("translated collector should omit an unconfigured tracing endpoint")
+			}
+
+			pod := res.BenchPod("byoo-perf")
+			got, ok := envValue(pod.Spec.Containers[0].Env, endpoint)
+			if !ok || got.Value == "" {
+				t.Fatal("benchmark pod must supply a non-empty tracing fallback")
+			}
+			if _, ok := envValue(res.Collector.Env, endpoint); ok {
+				t.Fatal("benchmark fallback mutated the translated collector")
+			}
+		})
 	}
 }

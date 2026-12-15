@@ -29,15 +29,15 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvsnap/internal/checkpointstore"
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvsnap/internal/rootfsonly"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/checkpointstore"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/rootfsonly"
 )
 
 // putHash is a helper: makes a small tree, Puts it under hash, returns
 // the hash and the populated Manifest.
 func putHash(t *testing.T, b *checkpointstore.Local, hash string, vols []checkpointstore.VolumeMeta) checkpointstore.Manifest {
 	t.Helper()
-	m := checkpointstore.Manifest{Volumes: vols}
+	m := checkpointstore.Manifest{Volumes: vols, SourcePodMeta: map[string]string{checkpointstore.SourceNamespaceMetaKey: "default"}}
 	stored, err := b.Put(context.Background(), hash, []checkpointstore.CaptureSource{{SrcPath: srcForManifest(t, m)}}, m)
 	if err != nil {
 		t.Fatal(err)
@@ -164,6 +164,41 @@ func TestMutate_InjectsVolumesAndMounts(t *testing.T) {
 	}
 }
 
+// TestMutate_OptOutLabel: nvsnap.io/inject=false on the pod admits it
+// unchanged even when a restore would otherwise apply. This is the
+// in-agent half of the opt-out; the registration's selectors are the
+// other half and are checked by the chart render test.
+func TestMutate_OptOutLabel(t *testing.T) {
+	b := newBackend(t)
+	hash := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	vols := []checkpointstore.VolumeMeta{
+		{Name: "nim-cache", MountPath: "/opt/nim/.cache", Type: "emptyDir", SizeBytes: 1, FileCount: 1},
+	}
+	putHash(t, b, hash, vols)
+	mut := &Mutator{Backend: b, MainContainer: 0, CacheDir: "/opt/nvsnap"}
+
+	pod := podWithAnnotation(hash)
+	pod.Labels = map[string]string{InjectLabel: InjectDisabled}
+	patches, err := mut.Mutate(context.Background(), pod)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(patches) != 0 {
+		t.Fatalf("opted-out pod got %d patches: %+v", len(patches), patches)
+	}
+
+	// Any other value keeps the pod eligible.
+	pod = podWithAnnotation(hash)
+	pod.Labels = map[string]string{InjectLabel: "true"}
+	patches, err = mut.Mutate(context.Background(), pod)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(patches) == 0 {
+		t.Fatalf("nvsnap.io/inject=true must not opt out")
+	}
+}
+
 // TestMutate_RootfsIsSkipped — manifest with a whole-rootfs entry (the
 // Type="rootfs" upperdir record) must NOT generate patches for it. The
 // webhook can't inject a whole rootfs without rewriting the customer's
@@ -208,6 +243,7 @@ func TestMutate_RootfsExtractPaths_Injected(t *testing.T) {
 	b := newBackend(t)
 	hash := "1111111111111111111111111111111111111111111111111111111111111111"
 	if _, err := b.Put(context.Background(), hash, []checkpointstore.CaptureSource{{SrcPath: srcWith(t, "rootfs")}}, checkpointstore.Manifest{
+		SourcePodMeta: map[string]string{checkpointstore.SourceNamespaceMetaKey: "default"},
 		Volumes: []checkpointstore.VolumeMeta{
 			{Name: "rootfs", MountPath: "/", Type: "rootfs", FileCount: 1, SizeBytes: 1},
 		},
@@ -265,6 +301,7 @@ func TestMutate_Rootfs_InjectsRunAsRootNotPrivileged(t *testing.T) {
 	b := newBackend(t)
 	hash := "2222222222222222222222222222222222222222222222222222222222222222"
 	if _, err := b.Put(context.Background(), hash, []checkpointstore.CaptureSource{{SrcPath: srcWith(t, "rootfs")}}, checkpointstore.Manifest{
+		SourcePodMeta: map[string]string{checkpointstore.SourceNamespaceMetaKey: "default"},
 		CaptureMethod: "rootfs",
 		Volumes: []checkpointstore.VolumeMeta{
 			{Name: "rootfs", MountPath: "/", Type: "rootfs", FileCount: 1, SizeBytes: 1},
@@ -320,6 +357,7 @@ func TestMutate_RootfsExtractPath_CustomerConflictWins(t *testing.T) {
 	b := newBackend(t)
 	hash := "2222222222222222222222222222222222222222222222222222222222222222"
 	if _, err := b.Put(context.Background(), hash, []checkpointstore.CaptureSource{{SrcPath: t.TempDir()}}, checkpointstore.Manifest{
+		SourcePodMeta: map[string]string{checkpointstore.SourceNamespaceMetaKey: "default"},
 		RootfsExtractPaths: []checkpointstore.ExtractPath{
 			{Path: "/root/.cache/huggingface", Category: "hf-cache",
 				SizeBytes: 16 * 1 << 30, FileCount: 4},
@@ -526,6 +564,7 @@ func TestMutate_OverlayCoversAllVolumes(t *testing.T) {
 	b := newBackend(t)
 	hash := "3333333333333333333333333333333333333333333333333333333333333333"
 	if _, err := b.Put(context.Background(), hash, []checkpointstore.CaptureSource{{SrcPath: srcWith(t, "volumes/hf-cache")}}, checkpointstore.Manifest{
+		SourcePodMeta: map[string]string{checkpointstore.SourceNamespaceMetaKey: "default"},
 		// Section 1 entries: hostPath user-data volume captured into
 		// tree/volumes/<name>/. This is what DeepSeek-V4-Flash's
 		// hf-cache hostPath looked like on GCP-H100-a 2026-06-05.
@@ -592,6 +631,7 @@ func TestMutate_OverlayFailureFallsBackToROBind(t *testing.T) {
 	b := newBackend(t)
 	hash := "4444444444444444444444444444444444444444444444444444444444444444"
 	if _, err := b.Put(context.Background(), hash, []checkpointstore.CaptureSource{{SrcPath: srcWith(t, "volumes/hf-cache")}}, checkpointstore.Manifest{
+		SourcePodMeta: map[string]string{checkpointstore.SourceNamespaceMetaKey: "default"},
 		Volumes: []checkpointstore.VolumeMeta{
 			{Name: "hf-cache", MountPath: "/var/lib/hf-cache", Type: "hostPath", FileCount: 1, SizeBytes: 1},
 		},
@@ -625,6 +665,7 @@ func TestMutate_InitContainerStrategy_DoesNotMountInline(t *testing.T) {
 	b := newBackend(t)
 	hash := "5555555555555555555555555555555555555555555555555555555555555555"
 	if _, err := b.Put(context.Background(), hash, []checkpointstore.CaptureSource{{SrcPath: srcWith(t, "volumes/hf-cache")}}, checkpointstore.Manifest{
+		SourcePodMeta: map[string]string{checkpointstore.SourceNamespaceMetaKey: "default"},
 		Volumes: []checkpointstore.VolumeMeta{
 			{Name: "hf-cache", MountPath: "/var/lib/hf-cache", Type: "hostPath", FileCount: 1, SizeBytes: 1},
 		},
@@ -710,6 +751,7 @@ func TestMutate_InitContainerStrategy_NeedsImage(t *testing.T) {
 	b := newBackend(t)
 	hash := "6666666666666666666666666666666666666666666666666666666666666666"
 	if _, err := b.Put(context.Background(), hash, []checkpointstore.CaptureSource{{SrcPath: srcWith(t, "volumes/hf-cache")}}, checkpointstore.Manifest{
+		SourcePodMeta: map[string]string{checkpointstore.SourceNamespaceMetaKey: "default"},
 		Volumes: []checkpointstore.VolumeMeta{
 			{Name: "hf-cache", MountPath: "/var/lib/hf-cache", Type: "hostPath", FileCount: 1, SizeBytes: 1},
 		},
@@ -765,4 +807,28 @@ func srcForManifest(t *testing.T, m checkpointstore.Manifest) string {
 		subs = append(subs, sub)
 	}
 	return srcWith(t, subs...)
+}
+
+// A pod stamped with restore-from before any capture of its hash exists
+// (the platform stamps every pod of a function, the first included) is a
+// cold start that the first capture is taken from: it keeps the gpushare
+// placement every cold GPU pod gets instead of being admitted bare.
+func TestMutate_RestoreFromWithoutCaptureKeepsColdPlacement(t *testing.T) {
+	m := &Mutator{Backend: newBackend(t), GPUShareByDefault: true}
+	pod := gpushareTestPod(false, nil)
+	if pod.Annotations == nil {
+		pod.Annotations = map[string]string{}
+	}
+	pod.Annotations[RestoreFromAnnotation] = "d23465e81347dda19b2069dde2deef96ca6a4f6d1c8fb8191f1a6eecfae8b98c"
+	patches, err := m.Mutate(context.Background(), pod)
+	if err != nil {
+		t.Fatalf("Mutate: %v", err)
+	}
+	got := applyPatches(t, pod, patches)
+	if envOf(got.Spec.Containers[1], "LD_PRELOAD") == nil {
+		t.Error("cold pod with restore-from and no capture lost the gpushare library")
+	}
+	if got.Annotations[CRIURestoreAnnotation] != "" {
+		t.Error("no capture exists, yet the pod was made a restore placeholder")
+	}
 }

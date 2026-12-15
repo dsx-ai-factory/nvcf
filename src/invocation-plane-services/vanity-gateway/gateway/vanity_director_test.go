@@ -193,6 +193,62 @@ func TestDeprecationHeaderWithPathOverride(t *testing.T) {
 	assert.Equal(t, eolDate.Format(time.RFC3339), deprecationHeader, "Deprecation header value should match")
 }
 
+func TestProxyStripsClientForwardedHostHeaders(t *testing.T) {
+	received := make(chan http.Header, 1)
+	upstreamServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		received <- r.Header.Clone()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstreamServer.Close()
+
+	director, err := NewVanityDirector(upstreamServer.URL, http.DefaultTransport)
+	require.NoError(t, err)
+
+	tests := []struct {
+		name  string
+		serve func(http.ResponseWriter, *http.Request)
+	}{
+		{
+			name: "exec",
+			serve: func(w http.ResponseWriter, r *http.Request) {
+				director.ServeExec(newVanityExecRequest("func-123", "version-456", nil, false, time.Time{}, ""), w, r)
+			},
+		},
+		{
+			name: "pexec",
+			serve: func(w http.ResponseWriter, r *http.Request) {
+				director.ServeExec(newVanityExecRequest("func-123", "version-456", nil, true, time.Time{}, ""), w, r)
+			},
+		},
+		{
+			name:  "polling",
+			serve: director.ServePolling,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest("POST", "/test", nil)
+			req.RemoteAddr = "192.0.2.1:1234"
+			req.Header.Set("X-Forwarded-Host", "11111111-1111-1111-1111-111111111111.invocation.example.com")
+			req.Header.Set("Forwarded", "host=11111111-1111-1111-1111-111111111111.invocation.example.com")
+			req.Header.Set("X-Forwarded-For", "203.0.113.7")
+			recorder := httptest.NewRecorder()
+
+			tc.serve(recorder, req)
+
+			result := recorder.Result()
+			defer result.Body.Close()
+			require.Equal(t, http.StatusOK, result.StatusCode)
+
+			headers := <-received
+			assert.Empty(t, headers.Values("X-Forwarded-Host"))
+			assert.Empty(t, headers.Values("Forwarded"))
+			assert.Equal(t, "203.0.113.7, 192.0.2.1", headers.Get("X-Forwarded-For"))
+		})
+	}
+}
+
 func TestModifyTooManyRequestsResponse(t *testing.T) {
 	tests := []struct {
 		name            string
@@ -249,6 +305,27 @@ func TestModifyTooManyRequestsResponse(t *testing.T) {
 			name:           "429 with RFC 7807 format appends to existing detail",
 			statusCode:     http.StatusTooManyRequests,
 			responseBody:   `{"status":429,"title":"Too Many Requests","detail":"Rate limit exceeded."}`,
+			message:        "Check out this model at a partner!",
+			expectedDetail: "Rate limit exceeded. Check out this model at a partner!",
+		},
+		{
+			name:         "429 with a bare message appends to it",
+			statusCode:   http.StatusTooManyRequests,
+			responseBody: `{"message":"rate limit exceeded"}`,
+			message:      "Check out this model at a partner!",
+			expectedBody: `{"message":"rate limit exceeded Check out this model at a partner!"}`,
+		},
+		{
+			name:         "429 with a non-string message passes through unchanged",
+			statusCode:   http.StatusTooManyRequests,
+			responseBody: `{"message":42}`,
+			message:      "Check out this model at a partner!",
+			expectedBody: `{"message":42}`,
+		},
+		{
+			name:           "429 prefers problem details over a bare message",
+			statusCode:     http.StatusTooManyRequests,
+			responseBody:   `{"title":"Too Many Requests","detail":"Rate limit exceeded.","message":"ignored"}`,
 			message:        "Check out this model at a partner!",
 			expectedDetail: "Rate limit exceeded. Check out this model at a partner!",
 		},
@@ -496,10 +573,12 @@ func TestServeExecPassesThroughUpstreamBadGateway(t *testing.T) {
 	require.Equal(t, upstreamBody, string(body))
 
 	metrics := collectGatewayMetrics(t, reader)
-	require.True(t, gatewayMetricHasAttributeAbsent(metrics, map[attribute.Key]attribute.Value{
-		"http.request.method":       attribute.StringValue(http.MethodPost),
-		"http.response.status_code": attribute.Int64Value(http.StatusBadGateway),
-	}, middleware.GatewayProxyOutcomeMetricAttribute))
+	require.True(t, gatewayMetricHasAttributes(metrics, map[attribute.Key]attribute.Value{
+		"http.request.method":                         attribute.StringValue(http.MethodPost),
+		"http.response.status_code":                   attribute.Int64Value(http.StatusBadGateway),
+		middleware.GatewayProxyOutcomeMetricAttribute: attribute.StringValue(string(middleware.GatewayProxyOutcomeUpstreamStatus)),
+	}))
+	require.Equal(t, string(middleware.GatewayProxyOutcomeUpstreamStatus), result.Header.Get(middleware.ErrorSourceHeader))
 }
 
 func TestServeExecRecordsGatewayProxyOutcomeOnParentSpan(t *testing.T) {

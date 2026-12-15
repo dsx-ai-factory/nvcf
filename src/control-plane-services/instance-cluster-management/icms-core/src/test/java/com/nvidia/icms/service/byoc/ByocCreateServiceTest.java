@@ -53,8 +53,6 @@ import com.nvidia.icms.inbound.rest.model.nvct.ResultHandlingStrategy;
 import com.nvidia.icms.inbound.rest.model.swagger.schema.SpotInstanceRequestSchema;
 import com.nvidia.icms.outbound.cassandra.byoc.ClusterRepository;
 import com.nvidia.icms.outbound.cassandra.byoc.NvcaClusterRepository;
-import com.nvidia.icms.outbound.cassandra.byoc.entity.ClusterByGroupIdAndIdEntity;
-import com.nvidia.icms.outbound.cassandra.byoc.entity.ClusterByGroupIdAndIdKey;
 import com.nvidia.icms.outbound.cassandra.byoc.entity.ClusterEntity;
 import com.nvidia.icms.outbound.cassandra.byoc.entity.CreationQueueUdt;
 import com.nvidia.icms.outbound.cassandra.byoc.entity.GpuV5Udt;
@@ -398,17 +396,6 @@ public class ByocCreateServiceTest {
         doNothing().when(telemetryEventClient).triggerEvent(anyList());
         doNothing().when(instanceRequestV2Repository).insert(Mockito.any(InstanceRequestV2Entity.class));
 
-        when(clusterRepository.getClusterGroupsByAccountAndNameInAuthorizedAccounts(
-                DUMMY_BYOC_NCA_ID, clusterGroupName))
-                .thenReturn(List.of(getDummyClusterGroupResponse(clusterGroupName,
-                                                                 DUMMY_BYOC_NCA_ID,
-                                                                 DUMMY_BYOC_INSTANCE_TYPE,
-                                                                 DUMMY_BYOC_INSTANCE_TYPE_VALUE,
-                                                                 DUMMY_GPU_NAME, 8)));
-        when(clusterRepository.getClusterGroupsByAccountAndNameInAuthorizedAccounts(
-                ClusterRepository.WILDCARD, clusterGroupName))
-                .thenReturn(List.of());
-
         when(clusterRepository.getAllClustersInAGroup(DUMMY_CLUSTER_GROUP_ID)).thenReturn(
                 Set.of(getDummyClusterEntity(clusterGroupName)));
 
@@ -474,11 +461,7 @@ public class ByocCreateServiceTest {
         verify(kubernetesResourceProvider).injectPodNameAndGenerateBase64EncodedSecretList(
                 Mockito.any(), eq("dummy-embedded-secret-template"));
         verify(telemetryEventClient).triggerEvent(anyList());
-        verify(clusterRepository).getClusterGroupsByAccountAndNameInAuthorizedAccounts(
-                DUMMY_BYOC_NCA_ID, clusterGroupName);
         verify(clusterRepository).getAllClustersInAGroup(DUMMY_CLUSTER_GROUP_ID);
-        verify(clusterRepository).getClusterGroupsByAccountAndNameInAuthorizedAccounts(
-                ClusterRepository.WILDCARD, clusterGroupName);
         verify(instanceServiceHelper).generateRequestInfo(eq(instanceRequest), eq(DUMMY_CUSTOMER_ID),
                                                       anyString(), eq(null));
     }
@@ -498,17 +481,6 @@ public class ByocCreateServiceTest {
         when(byocConfigurationProperties.getInstanceBatchCount()).thenReturn(1);
         doNothing().when(telemetryEventClient).triggerEvent(anyList());
         doNothing().when(instanceRequestV2Repository).insert(Mockito.any(InstanceRequestV2Entity.class));
-
-        when(clusterRepository.getClusterGroupsByAccountAndNameInAuthorizedAccounts(
-                DUMMY_BYOC_NCA_ID, clusterGroupName))
-                .thenReturn(List.of(getDummyClusterGroupResponse(clusterGroupName,
-                                                                 DUMMY_BYOC_NCA_ID,
-                                                                 DUMMY_BYOC_INSTANCE_TYPE,
-                                                                 DUMMY_BYOC_INSTANCE_TYPE_VALUE,
-                                                                 DUMMY_GPU_NAME, -1)));
-        when(clusterRepository.getClusterGroupsByAccountAndNameInAuthorizedAccounts(
-                ClusterRepository.WILDCARD, clusterGroupName))
-                .thenReturn(List.of());
 
         when(clusterRepository.getAllClustersInAGroup(DUMMY_CLUSTER_GROUP_ID)).thenReturn(
                 Set.of(getDummyClusterEntity(clusterGroupName)));
@@ -579,11 +551,7 @@ public class ByocCreateServiceTest {
         verify(kubernetesResourceProvider).injectPodNameAndGenerateBase64EncodedSecretList(
                 Mockito.any(), eq("dummy-embedded-secret-template"));
         verify(telemetryEventClient).triggerEvent(anyList());
-        verify(clusterRepository).getClusterGroupsByAccountAndNameInAuthorizedAccounts(
-                DUMMY_BYOC_NCA_ID, clusterGroupName);
         verify(clusterRepository).getAllClustersInAGroup(DUMMY_CLUSTER_GROUP_ID);
-        verify(clusterRepository).getClusterGroupsByAccountAndNameInAuthorizedAccounts(
-                ClusterRepository.WILDCARD, clusterGroupName);
         verify(instanceServiceHelper).generateRequestInfo(eq(instanceRequest), eq(DUMMY_CUSTOMER_ID),
                                                       Mockito.anyString(), eq(null));
     }
@@ -602,17 +570,6 @@ public class ByocCreateServiceTest {
         when(byocConfigurationProperties.getInstanceBatchCount()).thenReturn(1);
         doNothing().when(telemetryEventClient).triggerEvent(anyList());
         doNothing().when(instanceRequestV2Repository).insert(Mockito.any(InstanceRequestV2Entity.class));
-
-        when(clusterRepository.getClusterGroupsByAccountAndNameInAuthorizedAccounts(
-                DUMMY_BYOC_NCA_ID, clusterGroupName))
-                .thenReturn(List.of(getDummyClusterGroupResponse(clusterGroupName,
-                                                                 DUMMY_BYOC_NCA_ID,
-                                                                 DUMMY_BYOC_INSTANCE_TYPE,
-                                                                 DUMMY_BYOC_INSTANCE_TYPE_VALUE,
-                                                                 DUMMY_GPU_NAME, 0)));
-        when(clusterRepository.getClusterGroupsByAccountAndNameInAuthorizedAccounts(
-                ClusterRepository.WILDCARD, clusterGroupName))
-                .thenReturn(List.of());
 
         when(clusterRepository.getAllClustersInAGroup(DUMMY_CLUSTER_GROUP_ID)).thenReturn(
                 Set.of(getDummyClusterEntity(clusterGroupName)));
@@ -679,11 +636,7 @@ public class ByocCreateServiceTest {
         verify(kubernetesResourceProvider).injectPodNameAndGenerateBase64EncodedSecretList(
                 Mockito.any(), eq("dummy-embedded-secret-template"));
         verify(telemetryEventClient).triggerEvent(anyList());
-        verify(clusterRepository).getClusterGroupsByAccountAndNameInAuthorizedAccounts(
-                DUMMY_BYOC_NCA_ID, clusterGroupName);
         verify(clusterRepository).getAllClustersInAGroup(DUMMY_CLUSTER_GROUP_ID);
-        verify(clusterRepository).getClusterGroupsByAccountAndNameInAuthorizedAccounts(
-                ClusterRepository.WILDCARD, clusterGroupName);
         verify(instanceServiceHelper).generateRequestInfo(eq(instanceRequest), eq(DUMMY_CUSTOMER_ID),
                                                       anyString(), eq(null));
     }
@@ -699,17 +652,6 @@ public class ByocCreateServiceTest {
                 DUMMY_BYOC_NCA_ID);
 
         when(byocConfigurationProperties.getInstanceBatchCount()).thenReturn(1);
-
-        when(clusterRepository.getClusterGroupsByAccountAndNameInAuthorizedAccounts(
-                DUMMY_BYOC_NCA_ID, clusterGroupName))
-                .thenReturn(List.of(getDummyClusterGroupResponse(clusterGroupName,
-                                                                 DUMMY_BYOC_NCA_ID,
-                                                                 DUMMY_BYOC_INSTANCE_TYPE,
-                                                                 DUMMY_BYOC_INSTANCE_TYPE_VALUE,
-                                                                 DUMMY_GPU_NAME, 8)));
-        when(clusterRepository.getClusterGroupsByAccountAndNameInAuthorizedAccounts(
-                ClusterRepository.WILDCARD, clusterGroupName))
-                .thenReturn(List.of());
 
         when(clusterRepository.getAllClustersInAGroup(DUMMY_CLUSTER_GROUP_ID)).thenReturn(
                 Set.of(getDummyClusterEntity(clusterGroupName)));
@@ -776,11 +718,7 @@ public class ByocCreateServiceTest {
         verify(kubernetesResourceProvider).getEmbeddedSecretTemplate(Mockito.any());
         verify(kubernetesResourceProvider).injectPodNameAndGenerateBase64EncodedSecretList(
                 Mockito.any(), eq("dummy-embedded-secret-template"));
-        verify(clusterRepository).getClusterGroupsByAccountAndNameInAuthorizedAccounts(
-                DUMMY_BYOC_NCA_ID, clusterGroupName);
         verify(clusterRepository).getAllClustersInAGroup(DUMMY_CLUSTER_GROUP_ID);
-        verify(clusterRepository).getClusterGroupsByAccountAndNameInAuthorizedAccounts(
-                ClusterRepository.WILDCARD, clusterGroupName);
     }
 
     @Test
@@ -802,17 +740,6 @@ public class ByocCreateServiceTest {
         when(byocServiceHelper.isModelCachingEnabled(Mockito.any())).thenReturn(true);
         doNothing().when(telemetryEventClient).triggerEvent(anyList());
         doNothing().when(instanceRequestV2Repository).insert(Mockito.any(InstanceRequestV2Entity.class));
-
-        when(clusterRepository.getClusterGroupsByAccountAndNameInAuthorizedAccounts(
-                DUMMY_BYOC_NCA_ID, clusterGroupName))
-                .thenReturn(List.of(getDummyClusterGroupResponse(clusterGroupName,
-                                                                 DUMMY_BYOC_NCA_ID,
-                                                                 DUMMY_BYOC_INSTANCE_TYPE,
-                                                                 DUMMY_BYOC_INSTANCE_TYPE_VALUE,
-                                                                 DUMMY_GPU_NAME, 8)));
-        when(clusterRepository.getClusterGroupsByAccountAndNameInAuthorizedAccounts(
-                ClusterRepository.WILDCARD, clusterGroupName))
-                .thenReturn(List.of());
 
         when(clusterRepository.getAllClustersInAGroup(DUMMY_CLUSTER_GROUP_ID)).thenReturn(
                 Set.of(clusterEntity));
@@ -888,11 +815,7 @@ public class ByocCreateServiceTest {
         verify(kubernetesResourceProvider).injectPodNameAndGenerateBase64EncodedSecretList(
                 Mockito.any(), eq("dummy-embedded-secret-template"));
         verify(telemetryEventClient).triggerEvent(anyList());
-        verify(clusterRepository).getClusterGroupsByAccountAndNameInAuthorizedAccounts(
-                DUMMY_BYOC_NCA_ID, clusterGroupName);
         verify(clusterRepository).getAllClustersInAGroup(DUMMY_CLUSTER_GROUP_ID);
-        verify(clusterRepository).getClusterGroupsByAccountAndNameInAuthorizedAccounts(
-                ClusterRepository.WILDCARD, clusterGroupName);
         verify(instanceServiceHelper).generateRequestInfo(eq(instanceRequest), eq(DUMMY_CUSTOMER_ID),
                                                       anyString(), eq(null));
         verify(kubernetesResourceProvider).generateBase64EncodedInitContainerJobSpec(Mockito.any(),
@@ -1400,7 +1323,7 @@ public class ByocCreateServiceTest {
                 .build();
     }
 
-    private ClusterByGroupIdAndIdEntity getDummyClusterGroup(
+    private ClusterEntity getDummyClusterGroup(
             String clusterGroupName,
             ClusterStatusEnum clusterStatusEnum,
             String clusterId,
@@ -1426,12 +1349,10 @@ public class ByocCreateServiceTest {
                                          .url("dummy_task_url")
                                          .build()));
 
-        return ClusterByGroupIdAndIdEntity.builder()
+        return ClusterEntity.builder()
                 .clusterGroupName(clusterGroupName)
-                .key(ClusterByGroupIdAndIdKey.builder()
-                             .clusterGroupId(DUMMY_CLUSTER_GROUP_ID)
-                             .clusterId(clusterId)
-                             .build())
+                .clusterGroupId(DUMMY_CLUSTER_GROUP_ID)
+                .clusterId(clusterId)
                 .clusterDescription("dummy_cluster_description")
                 .k8sVersion("v1.25.9")
                 .clusterStatus(clusterStatusEnum)

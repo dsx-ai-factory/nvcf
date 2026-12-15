@@ -22,6 +22,8 @@ if [[ -n "${_FUNCTIONS_SH_SOURCED:-}" ]]; then
 fi
 readonly _FUNCTIONS_SH_SOURCED=1
 
+source "$(dirname "${BASH_SOURCE[0]}")/jwt_plugin_version.sh"
+
 # Define standard Kubernetes paths as constants for clarity and maintainability.
 readonly K8S_SA_TOKEN_PATH="/var/run/secrets/kubernetes.io/serviceaccount/token"
 
@@ -123,6 +125,72 @@ function configure_auth_jwt() {
 }
 
 ##
+# Check whether a bao command failed because a kv-v2 mount is still running
+# its storage upgrade (opened on every backend setup, cleared
+# asynchronously). The second message is the read-enabled standby variant.
+# The API carries no structured code for this, so the match is on message
+# text; a missed match fails hard, and the integration test revalidates
+# the strings against the pinned server version.
+#
+# @param output The captured output of the failed command
+#
+function is_kv_upgrade_window_error() {
+    local output=$1
+
+    case "$output" in
+        *"Upgrading from non-versioned to versioned data"*) return 0 ;;
+        *"Waiting for the primary to upgrade from non-versioned to versioned data"*) return 0 ;;
+    esac
+    return 1
+}
+
+##
+# Block until a kv-v2 mount's data path serves requests, or
+# BAO_KV_UPGRADE_RETRY_BUDGET_SECONDS (default 60) expires. The single
+# place the migrations wait out the upgrade window; delete this function
+# and its call sites in enable_secrets_mount if OpenBao ports the upstream
+# synchronous-upgrade fix (vault-plugin-secrets-kv v0.26.0).
+#
+# Probes the mount's config path, not the data path; both are gated by
+# the same upgrade check, so a successful config read implies the data
+# path is serving. Backs off 1s up to 10s. Non-window errors are left
+# for the caller's next operation to surface.
+#
+# @param mount_path The mount path of the kv-v2 secrets engine
+#
+function wait_kv_v2_mount_data_path_ready() {
+    local mount_path=$1
+
+    local budget=${BAO_KV_UPGRADE_RETRY_BUDGET_SECONDS:-60}
+    if ! [[ "$budget" =~ ^[0-9]+$ ]]; then
+        log_warn "Invalid BAO_KV_UPGRADE_RETRY_BUDGET_SECONDS '${budget}'; using 60"
+        budget=60
+    fi
+    local delay=1
+    local start=$SECONDS
+    local output
+
+    while true; do
+        if output=$(bao read "${mount_path}/config" 2>&1); then
+            return 0
+        fi
+        if ! is_kv_upgrade_window_error "$output"; then
+            return 0
+        fi
+        if (( SECONDS - start + delay > budget )); then
+            log_error "kv-v2 mount '${mount_path}' is still running its storage upgrade after ${budget}s: $output"
+            return 1
+        fi
+        log_info "kv-v2 upgrade in progress on '${mount_path}'; retrying in ${delay}s..."
+        sleep "$delay"
+        delay=$((delay * 2))
+        if (( delay > 10 )); then
+            delay=10
+        fi
+    done
+}
+
+##
 # Enable a secrets engine
 #
 # @param mount_path The mount path of the secrets engine
@@ -136,13 +204,32 @@ function enable_secrets_mount() {
     secrets_mounts=$(bao secrets list -format=json 2>/dev/null) || true
     if [[ "$secrets_mounts" == *"\"${mount_path}/\""* ]]; then
         log_info "$mount_type secrets engine already mounted at path '$mount_path'"
+        # A rerun can find a kv-v2 mount already registered while its
+        # initial storage upgrade is still in progress or incomplete, so
+        # wait here too.
+        if [[ "$mount_type" == "kv-v2" ]]; then
+            wait_kv_v2_mount_data_path_ready "$mount_path" || return 1
+        fi
         return 0
     fi
 
     log_step "Enabling $mount_type secrets engine at mount path '$mount_path'"
-    if ! output=$(bao secrets enable -path=$mount_path $mount_type 2>&1); then
+    local enable_args=(secrets enable "-path=$mount_path")
+    if [[ "$mount_type" == "vault-plugin-secrets-jwt" ]]; then
+        local plugin_version
+        plugin_version=$(jwt_plugin_version) || return 1
+        if [[ -n $plugin_version ]]; then
+            enable_args+=("-plugin-version=$plugin_version")
+        fi
+    fi
+    if ! output=$(bao "${enable_args[@]}" "$mount_type" 2>&1); then
         log_error "Error enabling $mount_type secrets engine: $output"
         return 1
+    fi
+
+    # The enable call returns before the backend's storage upgrade finishes.
+    if [[ "$mount_type" == "kv-v2" ]]; then
+        wait_kv_v2_mount_data_path_ready "$mount_path" || return 1
     fi
 
     log_success "$mount_type secrets engine enabled at path '$mount_path'"
@@ -254,15 +341,30 @@ EOF
 # create the role with them.
 #
 # Usage:
-#   merged=$(merge_jwt_role_policies <role_name> <policies_csv>)
+#   merged=$(merge_jwt_role_policies <role_name> <policies_csv> [require_existing])
 #
 function merge_jwt_role_policies() {
     local role_name=$1
     local new_policies_csv=$2
+    local require_existing=${3:-false}
 
-    local existing
-    existing=$(bao read -format=json "auth/jwt/role/${role_name}" 2>/dev/null \
-        | jq -r '.data.token_policies // [] | join(",")' 2>/dev/null) || existing=""
+    local role_json existing
+    if ! role_json=$(bao read -format=json "auth/jwt/role/${role_name}" 2>&1); then
+        if [[ "${role_json}" == *"No value found"* ]]; then
+            if [[ "${require_existing}" == true ]]; then
+                log_error "JWT auth role '${role_name}' must exist before policies are added" >&2
+                return 1
+            fi
+            echo "${new_policies_csv}"
+            return 0
+        fi
+        log_error "Cannot read JWT auth role '${role_name}': ${role_json}" >&2
+        return 1
+    fi
+    if ! existing=$(jq -er '.data.token_policies | if type == "array" then join(",") else error("missing token_policies") end' <<<"${role_json}"); then
+        log_error "Cannot parse policies for JWT auth role '${role_name}'" >&2
+        return 1
+    fi
 
     if [ -z "${existing}" ]; then
         echo "${new_policies_csv}"
@@ -297,15 +399,26 @@ function write_secrets_kv() {
 
     log_step "Writing secrets KV to '$mount_path/$secret'"
 
-    if ! output=$(bao kv get $mount_path/$secret > /dev/null 2>&1) || [ "$overwrite" == "true" ]; then
-      if ! output=$(bao kv put $mount_path/$secret $value 2>&1); then
-          log_error "Error writing secrets KV to '$mount_path/$secret': $output"
-          return 1
-      fi
-      log_success "Secrets KV '$secret' written successfully to '$mount_path'"
-    else
-      log_info "Secrets KV '$secret' already exists in '$mount_path', skipping..."
+    # Skip the existence check when overwriting; its result would be ignored.
+    if [ "$overwrite" != "true" ]; then
+        local get_output
+        if get_output=$(bao kv get "$mount_path/$secret" 2>&1); then
+            log_info "Secrets KV '$secret' already exists in '$mount_path', skipping..."
+            return 0
+        fi
+        if [[ "$get_output" != *"No value found"* ]]; then
+            # Not a plain "secret does not exist" (includes the upgrade
+            # window): never write over a secret that could not be read.
+            log_error "Error checking secrets KV '$mount_path/$secret': $get_output"
+            return 1
+        fi
     fi
+
+    if ! output=$(bao kv put $mount_path/$secret $value 2>&1); then
+        log_error "Error writing secrets KV to '$mount_path/$secret': $output"
+        return 1
+    fi
+    log_success "Secrets KV '$secret' written successfully to '$mount_path'"
 }
 
 ##
@@ -480,8 +593,6 @@ function generate_jwt_secret_role() {
   local scopes=$4
   local issuer_override=${5:-""}
 
-  local quoted_scopes=$(sed 's/\([^,]*\)/"\1"/g' <<< "$scopes")
-
   local issuer="http://${target_service_name}.${target_service_account_namespace}.svc.cluster.local"
   if [[ -n "${issuer_override}" ]]; then
     issuer="${issuer_override}"
@@ -495,7 +606,7 @@ function generate_jwt_secret_role() {
     --arg issuer     "${issuer}" \
     --arg client     "${client_service_name}" \
     --arg target     "${target_service_name}" \
-    --argjson scopes "[${quoted_scopes}]" \
-    '{issuer: $issuer, claims: {azp: $client, aud: [$client, ("s:" + $target)], scopes: $scopes, sub: $client}}')
+    --arg scopes "${scopes}" \
+    '{issuer: $issuer, claims: {azp: $client, aud: [$client, ("s:" + $target)], scopes: (if $scopes == "" then [] else ($scopes | split(",") | map(select(length > 0))) end), sub: $client}}')
   echo "$role_json"
 }

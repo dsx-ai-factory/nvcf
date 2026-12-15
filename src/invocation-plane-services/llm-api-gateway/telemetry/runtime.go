@@ -42,7 +42,7 @@ import (
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	semconv "go.opentelemetry.io/otel/semconv/v1.41.0"
 
-	nvtracing "github.com/NVIDIA/nvcf/src/libraries/go/lib/pkg/nvkit/tracing"
+	nvtracing "github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/nvkit/tracing"
 )
 
 type RuntimeConfig struct {
@@ -160,10 +160,11 @@ func (r *Runtime) Shutdown(ctx context.Context) error {
 	return errors.Join(errs...)
 }
 
+// newResource leaves the schema URL to the SDK detectors. Pinning a semconv
+// schema here fails with a conflict whenever the SDK moves to a newer one.
 func newResource() (*resource.Resource, error) {
 	return resource.New(
 		context.Background(),
-		resource.WithSchemaURL(semconv.SchemaURL),
 		resource.WithAttributes(semconv.ServiceName(ServiceName())),
 		resource.WithTelemetrySDK(),
 		resource.WithContainerID(),

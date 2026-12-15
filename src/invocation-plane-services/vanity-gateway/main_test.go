@@ -28,7 +28,9 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -38,9 +40,13 @@ import (
 	"ai-api-gateway-service/gateway"
 	gatewayConfig "ai-api-gateway-service/gateway_config"
 
+	"github.com/NVIDIA/nvcf-go/pkg/nvkit/config"
 	"github.com/go-logr/zapr"
 	"github.com/goccy/go-json"
 	"github.com/magiconair/properties/assert"
+	"github.com/spf13/cobra"
+	"github.com/spf13/pflag"
+	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 	"golang.org/x/net/http2"
@@ -263,6 +269,7 @@ func startNvcfServer() *http.Server {
 }
 
 func TestGatewayService(t *testing.T) {
+	startedAt := time.Now()
 	// set up gateway to watch a temporary test config file
 	tempDir := t.TempDir()
 	setUpTempConfigFile(t, tempDir)
@@ -298,6 +305,8 @@ func TestGatewayService(t *testing.T) {
 	client := http.Client{
 		Timeout: 3 * time.Second,
 	}
+
+	testConfigReloadMetricsExposed(t, client, startedAt)
 
 	testVanityNonExistFunction(t, client)
 
@@ -421,6 +430,26 @@ func stagedConfigPath(t *testing.T, tempDir string) string {
 		t.Fatal(err)
 	}
 	return filepath.Join(stagingDir, tempTestConfigName)
+}
+
+func testConfigReloadMetricsExposed(t *testing.T, client http.Client, startedAt time.Time) {
+	t.Run("Testing config reload metrics are exposed", func(t *testing.T) {
+		res, err := client.Get("http://localhost:10083/metrics")
+		require.NoError(t, err)
+		defer res.Body.Close()
+		body, err := io.ReadAll(res.Body)
+		require.NoError(t, err)
+
+		for _, stage := range []string{"load", "router_build"} {
+			require.Regexp(t, `(?m)^nvcf_vanity_gateway_config_reload_failures_total\{[^}]*stage="`+stage+`"[^}]*\} \d+(\.\d+)?$`, string(body))
+		}
+		match := regexp.MustCompile(`(?m)^nvcf_vanity_gateway_last_successful_config_reload_timestamp_seconds(?:\{[^}]*\})? (\S+)$`).FindStringSubmatch(string(body))
+		require.NotNil(t, match, "the gauge must be set once the initial router is built")
+		lastReload, err := strconv.ParseFloat(match[1], 64)
+		require.NoError(t, err)
+		require.GreaterOrEqual(t, lastReload, float64(startedAt.Unix()))
+		require.LessOrEqual(t, lastReload, float64(time.Now().Unix()))
+	})
 }
 
 func testVanityNonExistFunction(t *testing.T, client http.Client) {
@@ -1338,6 +1367,26 @@ func testOpenAiAddingNewModel(t *testing.T, client http.Client, logger *CustomLo
 		tempTestConfigPath = setUpTempConfigFile(t, tempDir)
 		moveConfigAndWaitForReload(t, logger, tempDir)
 	})
+}
+
+func TestModelFunctionDetailsYAMLOmitsUnsetShadowFields(t *testing.T) {
+	data, err := yaml.Marshal(gatewayConfig.ModelFunctionDetails{
+		ModelName:  "primary",
+		FunctionID: "primary-function-id",
+		Shadows: []gatewayConfig.ShadowConfig{{
+			ModelName: "shadow",
+		}},
+	})
+	require.NoError(t, err)
+
+	config := string(data)
+	require.Contains(t, config, "shadows:")
+	require.Contains(t, config, "modelName: shadow")
+	require.NotContains(t, config, "shadowModelName:")
+	require.NotContains(t, config, "shadowModelNames:")
+	require.NotContains(t, config, "shadowPercentage:")
+	require.NotContains(t, config, "shadowSamplingMethod:")
+	require.NotContains(t, config, "shadowCancelOnClientDisconnect:")
 }
 
 func testCorsPreflightRequest(t *testing.T, client http.Client) {
@@ -2287,4 +2336,139 @@ func testShadowCancelledOnClientDisconnect(t *testing.T, _ http.Client) {
 		// Shadow should be cancelled because the client disconnected
 		waitForSlowShadowSignal(t, &slowShadowCanceledSignal, "shadow was not cancelled after client disconnect")
 	})
+}
+
+func TestConfigDecodesMappingLoadTimeout(t *testing.T) {
+	decode := func(t *testing.T) (gateway.Config, error) {
+		cmd := &cobra.Command{Use: "gateway"}
+		registerConfigFlags(cmd)
+		v, err := config.InitConfig(cmd, "", "", "")
+		if err != nil {
+			return gateway.Config{}, err
+		}
+		cmd.Flags().VisitAll(func(f *pflag.Flag) { v.MustBindEnv(f.Name) })
+		c := gateway.Config{}
+		return c, v.Unmarshal(&c)
+	}
+
+	t.Run("unset falls through to the service default", func(t *testing.T) {
+		c, err := decode(t)
+		require.NoError(t, err)
+		require.Equal(t, time.Duration(0), c.MappingLoadTimeout)
+	})
+
+	t.Run("duration string is converted", func(t *testing.T) {
+		t.Setenv("MAPPING_LOAD_TIMEOUT", "2m")
+		c, err := decode(t)
+		require.NoError(t, err)
+		require.Equal(t, 2*time.Minute, c.MappingLoadTimeout)
+	})
+
+	t.Run("value without a unit is rejected", func(t *testing.T) {
+		t.Setenv("MAPPING_LOAD_TIMEOUT", "120")
+		_, err := decode(t)
+		require.ErrorContains(t, err, "MAPPING_LOAD_TIMEOUT")
+		require.ErrorContains(t, err, "missing unit in duration")
+	})
+}
+
+func TestConfigDecodesRequestSizeLimit(t *testing.T) {
+	for _, value := range []string{"omitted", "26214400", "67108864", "1"} {
+		t.Run(value, func(t *testing.T) {
+			if value != "omitted" {
+				t.Setenv("MAX_REQUEST_SIZE_BYTES", value)
+			}
+			cmd := &cobra.Command{Use: "gateway"}
+			registerConfigFlags(cmd)
+			v, err := config.InitConfig(cmd, "", "", "")
+			require.NoError(t, err)
+			cmd.Flags().VisitAll(func(f *pflag.Flag) { v.MustBindEnv(f.Name) })
+			var cfg gateway.Config
+			require.NoError(t, v.Unmarshal(&cfg))
+			if value == "omitted" {
+				require.Nil(t, cfg.MaxRequestSizeBytes)
+			} else {
+				expected, err := strconv.ParseInt(value, 10, 64)
+				require.NoError(t, err)
+				require.NotNil(t, cfg.MaxRequestSizeBytes)
+				require.Equal(t, expected, *cfg.MaxRequestSizeBytes)
+			}
+		})
+	}
+}
+
+func TestStartupReadsRequestSizeLimitAsDecimal(t *testing.T) {
+	for value, expected := range map[string]int64{"010": 10, "08": 8, "067108864": 67108864} {
+		t.Run(value, func(t *testing.T) {
+			t.Setenv("MAX_REQUEST_SIZE_BYTES", value)
+			cmd := &cobra.Command{Use: "gateway"}
+			registerConfigFlags(cmd)
+			cfg, err := loadConfig(cmd, "")
+			require.NoError(t, err)
+			require.NotNil(t, cfg.MaxRequestSizeBytes)
+			require.Equal(t, expected, *cfg.MaxRequestSizeBytes)
+		})
+	}
+}
+
+func TestStartupRejectsInvalidRequestSizeLimit(t *testing.T) {
+	for _, value := range []string{"", "0", "-1", "1.5", "64MiB", "nope", "9223372036854775808"} {
+		t.Run(value, func(t *testing.T) {
+			t.Setenv("MAX_REQUEST_SIZE_BYTES", value)
+			cmd := NewRootCommand(nil)
+			cmd.SetArgs(nil)
+			require.ErrorContains(t, cmd.Execute(), "MAX_REQUEST_SIZE_BYTES")
+		})
+	}
+}
+
+func TestStartupRejectsInvalidRequestSizeConfigFile(t *testing.T) {
+	for _, value := range []string{"0", "-1", "1.5", "true", `""`, "9223372036854775808"} {
+		t.Run(value, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "config.yaml")
+			require.NoError(t, os.WriteFile(path, []byte("MAX_REQUEST_SIZE_BYTES: "+value+"\n"), 0600))
+			cmd := NewRootCommand(nil)
+			cmd.SetArgs([]string{"--config", path})
+			require.ErrorContains(t, cmd.Execute(), "MAX_REQUEST_SIZE_BYTES")
+		})
+	}
+}
+
+func TestStartupReadsStreamedRequestSizeLimitAsDecimal(t *testing.T) {
+	t.Setenv("MAX_STREAMED_REQUEST_SIZE_BYTES", "067108864")
+	cmd := &cobra.Command{Use: "gateway"}
+	registerConfigFlags(cmd)
+	cfg, err := loadConfig(cmd, "")
+	require.NoError(t, err)
+	require.NotNil(t, cfg.MaxStreamedRequestSizeBytes)
+	require.Equal(t, int64(67108864), *cfg.MaxStreamedRequestSizeBytes)
+}
+
+func TestStartupRejectsInvalidStreamedRequestSizeLimit(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		buffered string
+		streamed string
+	}{
+		{"empty", "", ""},
+		{"zero", "", "0"},
+		{"negative", "", "-1"},
+		{"fraction", "", "1.5"},
+		{"unit suffix", "", "64MiB"},
+		{"not a number", "", "nope"},
+		{"int64 overflow", "", "9223372036854775808"},
+		{"below the default buffered limit", "", "26214399"},
+		{"below a set buffered limit", "67108864", "67108863"},
+		{"above a buffered limit under the prefix size", "1024", "2048"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.buffered != "" {
+				t.Setenv("MAX_REQUEST_SIZE_BYTES", tc.buffered)
+			}
+			t.Setenv("MAX_STREAMED_REQUEST_SIZE_BYTES", tc.streamed)
+			cmd := NewRootCommand(nil)
+			cmd.SetArgs(nil)
+			require.ErrorContains(t, cmd.Execute(), "MAX_STREAMED_REQUEST_SIZE_BYTES")
+		})
+	}
 }

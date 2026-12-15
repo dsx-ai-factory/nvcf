@@ -1,6 +1,9 @@
 # SPDX-FileCopyrightText: Copyright (c) NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+load("@aspect_bazel_lib//lib:expand_template.bzl", "expand_template")
+load("@rules_go//go:def.bzl", "go_test")
+load("@rules_python//python:defs.bzl", "py_test")
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
 load("@stargate_crates//:defs.bzl", "aliases", "all_crate_deps")
 load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_test")
@@ -10,14 +13,37 @@ load("//rules/oci:defs.bzl", "rust_oci_image")
 # workspace-local crate references (those declared via `workspace = true`
 # against members of this Cargo workspace) have to be added explicitly as
 # Bazel labels.
-_WORKSPACE_DEPS = [
+_WORKSPACE_DEPS_WITHOUT_PYLON_LIB = [
     "//src/libraries/rust/stargate/crates/proto:stargate-proto",
     "//src/libraries/rust/stargate/crates/protocol:stargate-protocol",
-    "//src/libraries/rust/stargate/crates/pylon-lib:pylon-lib",
     "//src/libraries/rust/stargate/crates/stargate-runtime:stargate-runtime",
     "//src/libraries/rust/stargate/crates/stargate-telemetry:stargate-telemetry",
     "//src/libraries/rust/stargate/crates/stargate-tls:stargate-tls",
 ]
+
+_WORKSPACE_DEPS = _WORKSPACE_DEPS_WITHOUT_PYLON_LIB + [
+    "//src/libraries/rust/stargate/crates/pylon-lib:pylon-lib",
+]
+
+_TEST_WORKSPACE_DEPS = _WORKSPACE_DEPS_WITHOUT_PYLON_LIB + [
+    "//src/libraries/rust/stargate/crates/pylon-lib:pylon-lib-test-support",
+]
+
+# Stamp the release version and commit into the binary, even when Bazel is
+# invoked with --nostamp, as for Stargate.
+expand_template(
+    name = "version_env",
+    out = "version.env",
+    stamp = 1,
+    stamp_substitutions = {
+        "{COMMIT}": "{{STABLE_GIT_COMMIT}}",
+        "{VERSION}": "{{STABLE_VERSION}}",
+    },
+    template = [
+        "PYLON_BUILD_VERSION={VERSION}",
+        "PYLON_BUILD_COMMIT={COMMIT}",
+    ],
+)
 
 rust_binary(
     name = "pylon",
@@ -25,14 +51,43 @@ rust_binary(
     aliases = aliases(),
     edition = "2024",
     proc_macro_deps = all_crate_deps(proc_macro = True),
+    rustc_env_files = [":version_env"],
     visibility = ["//visibility:public"],
     deps = _WORKSPACE_DEPS + all_crate_deps(normal = True),
 )
 
+# rust_test inherits the wrapped crate's dependency graph, so wrap an otherwise
+# identical crate that links only the feature-enabled test library.
+rust_binary(
+    name = "pylon_test_crate",
+    testonly = True,
+    srcs = glob(["src/**/*.rs"]),
+    aliases = aliases(),
+    crate_name = "pylon",
+    edition = "2024",
+    proc_macro_deps = all_crate_deps(proc_macro = True),
+    deps = _TEST_WORKSPACE_DEPS + all_crate_deps(normal = True),
+)
+
 rust_test(
     name = "pylon_test",
-    crate = ":pylon",
-    deps = _WORKSPACE_DEPS + all_crate_deps(normal_dev = True),
+    crate = ":pylon_test_crate",
+    deps = _TEST_WORKSPACE_DEPS + all_crate_deps(normal_dev = True),
+)
+
+py_test(
+    name = "version_test",
+    size = "small",
+    srcs = ["version_test.py"],
+    args = [
+        "$(location :pylon)",
+        "$(location :version_env)",
+    ],
+    data = [
+        ":pylon",
+        ":version_env",
+    ],
+    python_version = "3.11",
 )
 
 # Multi-arch OCI image. distroless/cc base, binary at /usr/local/bin/pylon.
@@ -42,6 +97,7 @@ rust_oci_image(
     binary = ":pylon",
     binary_path = "/usr/local/bin/pylon",
     tags = ["pylon"],
+    user = "1000:1000",
     visibility = ["//visibility:public"],
 )
 
@@ -56,4 +112,14 @@ sh_test(
         "/usr/local/bin/pylon",
     ],
     data = [":image_layer"],
+)
+
+go_test(
+    name = "image_numeric_user_test",
+    srcs = ["//rules/oci/private:numeric_user_test.go"],
+    args = [
+        "-image_index=$(location :image_index)",
+        "-expected_user=1000:1000",
+    ],
+    data = [":image_index"],
 )

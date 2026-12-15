@@ -20,7 +20,7 @@ package spec
 import (
 	"testing"
 
-	"github.com/NVIDIA/nvcf/src/libraries/go/lib/pkg/icms-translate/translate/common"
+	"github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/icms-translate/translate/common"
 )
 
 func TestContainerMessageEnvironment(t *testing.T) {
@@ -81,6 +81,29 @@ func TestHelmMessageEnvironment(t *testing.T) {
 	}
 	if v, _ := common.GetEncodedVarByKey(env, common.BYOOOTelCollectorImageEnv); v == "" {
 		t.Error("helm message missing collector image env")
+	}
+}
+
+func TestCollectorImageAltOverride(t *testing.T) {
+	// The alternate collector image must flow through the CollectorImage
+	// override into the launch spec for both workload shapes.
+	for _, shape := range []Shape{ShapeContainer, ShapeHelm} {
+		t.Run(string(shape), func(t *testing.T) {
+			o := DefaultOptions()
+			o.CollectorImage = CollectorImageAlt
+
+			msg, err := Message(shape, o)
+			if err != nil {
+				t.Fatalf("Message: %v", err)
+			}
+			got, err := common.GetEncodedVarByKey(msg.LaunchSpecification.EnvironmentB64, common.BYOOOTelCollectorImageEnv)
+			if err != nil {
+				t.Fatalf("decode collector image env: %v", err)
+			}
+			if got != CollectorImageAlt {
+				t.Errorf("collector image env = %q, want %q", got, CollectorImageAlt)
+			}
+		})
 	}
 }
 

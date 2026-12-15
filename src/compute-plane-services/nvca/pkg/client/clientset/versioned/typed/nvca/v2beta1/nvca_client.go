@@ -22,14 +22,15 @@ package v2beta1
 import (
 	http "net/http"
 
-	nvcav2beta1 "github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/apis/nvca/v2beta1"
-	scheme "github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/client/clientset/versioned/scheme"
+	nvcav2beta1 "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/apis/nvca/v2beta1"
+	scheme "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/client/clientset/versioned/scheme"
 	rest "k8s.io/client-go/rest"
 )
 
 type NvcaV2beta1Interface interface {
 	RESTClient() rest.Interface
 	ICMSRequestsGetter
+	ModelCacheBindingsGetter
 	StorageRequestsGetter
 }
 
@@ -40,6 +41,10 @@ type NvcaV2beta1Client struct {
 
 func (c *NvcaV2beta1Client) ICMSRequests(namespace string) ICMSRequestInterface {
 	return newICMSRequests(c, namespace)
+}
+
+func (c *NvcaV2beta1Client) ModelCacheBindings(namespace string) ModelCacheBindingInterface {
+	return newModelCacheBindings(c, namespace)
 }
 
 func (c *NvcaV2beta1Client) StorageRequests(namespace string) StorageRequestInterface {

@@ -22,15 +22,18 @@ use stargate::auth::OpenAuthenticator;
 use stargate::discovery::{
     Discovery, DnsDiscovery, HeadlessDnsDiscovery, HeadlessDnsDiscoveryConfig, SelfOnlyDiscovery,
 };
-use stargate::proxy::{ProxyRetryConfig, ProxyTransportConfig, QuicTunnelConfig};
+use stargate::proxy::{
+    ProxyRetryConfig, ProxyTransportConfig, QuicTunnelConfig, ReverseTunnelLiveness,
+};
 use stargate::runtime::{
     BoundStargateListeners, ReverseTunnelConfig, StargateRuntime, StargateRuntimeConfig,
+    WarmupConfig,
 };
 use stargate_forwarding::{ForwardingResolver, HeadlessDnsResolver, render_hostname};
 use stargate_protocol::BackendConnectivity;
 use stargate_tls::{ServerIdentityReloader, ServerTlsIdentity};
 
-use super::Args;
+use super::{Args, BUILD_REVISION, BUILD_VERSION};
 
 pub(super) struct RuntimeStartup {
     pub(super) runtime: StargateRuntime,
@@ -145,9 +148,26 @@ pub(super) fn proxy_transport_config_from_args(args: &Args) -> Result<ProxyTrans
             quic_insecure: args.quic_insecure,
             tunnel_protocol: args.tunnel_protocol,
             direct_quic_connections: args.direct_quic_connections,
+            reverse_tunnel_liveness: reverse_tunnel_liveness_from_args(args)?,
         },
         retry,
     })
+}
+
+/// Reads the reverse tunnel QUIC keep-alive and idle timeout, rejecting a
+/// keep-alive that would not fire before the idle timeout closes the tunnel.
+fn reverse_tunnel_liveness_from_args(args: &Args) -> Result<ReverseTunnelLiveness> {
+    let liveness = ReverseTunnelLiveness {
+        keep_alive_interval: Duration::from_millis(args.reverse_tunnel_keep_alive_interval_ms),
+        max_idle_timeout: Duration::from_millis(args.reverse_tunnel_max_idle_timeout_ms),
+    };
+    if liveness.keep_alive_interval >= liveness.max_idle_timeout {
+        bail!(
+            "--reverse-tunnel-keep-alive-interval-ms must be less than \
+             --reverse-tunnel-max-idle-timeout-ms"
+        );
+    }
+    Ok(liveness)
 }
 
 pub(super) fn bind_reverse_tunnel_from_args(args: &Args) -> Result<Option<ReverseTunnelConfig>> {
@@ -172,6 +192,10 @@ pub(super) fn runtime_config_from_args(
     args: &Args,
     proxy_transport: ProxyTransportConfig,
 ) -> Result<StargateRuntimeConfig> {
+    ensure!(
+        args.routing_reservation_ttl_min_ms <= args.routing_reservation_ttl_max_ms,
+        "routing reservation TTL minimum must not exceed maximum"
+    );
     let millis = Duration::from_millis;
     Ok(StargateRuntimeConfig {
         stargate_id: args.stargate_id.clone(),
@@ -187,11 +211,21 @@ pub(super) fn runtime_config_from_args(
         watch_heartbeat_interval: millis(args.watch_heartbeat_ms),
         registration_update_idle_timeout: millis(args.registration_update_idle_timeout_ms),
         registration_update_max_idle_timeout: millis(args.registration_update_max_idle_timeout_ms),
+        routing_reservation_ttl_min: millis(args.routing_reservation_ttl_min_ms),
+        routing_reservation_ttl_max: millis(args.routing_reservation_ttl_max_ms),
+        deregistered_model_grace: millis(args.deregistered_model_grace_ms),
         proxy_transport,
         lb_config_path: args.lb_config_path.clone(),
         metrics_prefix: args.metrics_prefix.clone(),
+        build_version: BUILD_VERSION.to_string(),
+        build_revision: BUILD_REVISION.to_string(),
         forwarding: None,
         authenticator: Arc::new(OpenAuthenticator),
+        warmup: WarmupConfig {
+            warmup_duration: millis(args.readiness_warmup_ms),
+            sample_interval: millis(args.readiness_stabilization_sample_interval_ms),
+            stabilization_window: args.readiness_stabilization_window,
+        },
     })
 }
 
@@ -259,6 +293,14 @@ pub(super) fn make_discovery_with_resolver_and_addresses(
 }
 
 pub(super) fn validate_discovery_args(args: &Args) -> Result<()> {
+    ensure!(
+        args.allow_insecure_remote_watch_http
+            || !args
+                .remote_stargate_url
+                .iter()
+                .any(|url| url.starts_with("http://")),
+        "http:// remote Watch URLs require --allow-insecure-remote-watch-http"
+    );
     ensure!(
         !(args.disable_dns_discovery && args.enable_dev_peer_forwarding),
         "--enable-dev-peer-forwarding cannot be combined with --disable-dns-discovery"

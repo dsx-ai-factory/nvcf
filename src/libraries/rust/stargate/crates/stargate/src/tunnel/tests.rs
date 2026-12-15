@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use anyhow::Result;
 use axum::extract::Request;
-use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::routing::{get, post};
 use axum::{Router, body::Body};
 use futures::{StreamExt, future};
@@ -33,9 +33,7 @@ use stargate_protocol::{
 use super::body::RequestBodySendTask;
 use super::connection::TunnelConnection;
 use super::endpoint::{build_client_config, build_server_config};
-use super::http3::{
-    H3ServerConnection, H3ServerRequestStream, should_forward_h3_tunnel_request_header,
-};
+use super::http3::{H3ServerConnection, H3ServerRequestStream};
 use super::{
     EnsureConnectedResult, QuicHttpProxy, QuicTunnelConfig, RegistrationTunnel, StreamingResponse,
 };
@@ -99,6 +97,7 @@ fn test_server_endpoint(
     let mut config = build_server_config(
         &stargate_tls::ServerTlsIdentity::SelfSigned,
         tunnel_protocol,
+        super::ReverseTunnelLiveness::default(),
     )
     .expect("test server config should build");
     configure(&mut config);
@@ -180,6 +179,7 @@ fn test_quic_proxy_with(
         tls_reload_interval: stargate_tls::DEFAULT_TLS_RELOAD_INTERVAL,
         quic_insecure: true,
         tunnel_protocol,
+        reverse_tunnel_liveness: Default::default(),
     };
     configure(&mut config);
     Arc::new(
@@ -470,6 +470,237 @@ async fn reverse_listener_shutdown_waits_for_stalled_dispatch_task() {
     client_endpoint.close(0u32.into(), b"test complete");
 }
 
+/// Forwards UDP datagrams between one client and `server_addr` until `cut` is
+/// cancelled, then drops everything, like a host that vanished from the network.
+async fn spawn_cuttable_udp_relay(
+    server_addr: SocketAddr,
+    cut: tokio_util::sync::CancellationToken,
+) -> SocketAddr {
+    let socket = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let relay_addr = socket.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut client_addr = None;
+        let mut buf = vec![0_u8; 65_535];
+        loop {
+            let Ok((len, from)) = socket.recv_from(&mut buf).await else {
+                return;
+            };
+            if cut.is_cancelled() {
+                continue;
+            }
+            let to = if from == server_addr {
+                let Some(client) = client_addr else { continue };
+                client
+            } else {
+                client_addr = Some(from);
+                server_addr
+            };
+            let _ = socket.send_to(&buf[..len], to).await;
+        }
+    });
+    relay_addr
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reverse_tunnel_liveness_keeps_quiet_tunnel_and_detects_vanished_peer() {
+    install_crypto_provider();
+    let liveness = super::ReverseTunnelLiveness {
+        keep_alive_interval: Duration::from_millis(100),
+        max_idle_timeout: Duration::from_millis(500),
+    };
+    let server = server_endpoint(
+        build_server_config(
+            &stargate_tls::ServerTlsIdentity::SelfSigned,
+            TunnelTransportProtocol::RawQuic,
+            liveness,
+        )
+        .expect("server config"),
+    );
+    let cut = tokio_util::sync::CancellationToken::new();
+    let relay_addr = spawn_cuttable_udp_relay(server.local_addr().unwrap(), cut.clone()).await;
+
+    // The client keeps the quinn defaults, like a Pylon without its own settings.
+    let mut client = Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    client.set_default_client_config(
+        build_client_config(None, true, TunnelTransportProtocol::RawQuic).expect("client config"),
+    );
+    // quinn starts the server handshake only once the server accepts it, so
+    // drive both sides together.
+    let connecting = client.connect(relay_addr, "stargate").unwrap();
+    let (client_connection, server_connection) = tokio::join!(
+        async {
+            connecting
+                .await
+                .expect("client should connect through the relay")
+        },
+        async {
+            server
+                .accept()
+                .await
+                .expect("server should accept")
+                .await
+                .expect("server connection should complete")
+        },
+    );
+
+    // A quiet but healthy tunnel outlives several idle timeouts.
+    tokio::time::sleep(liveness.max_idle_timeout * 3).await;
+    assert!(
+        server_connection.close_reason().is_none(),
+        "keep-alive should hold a quiet tunnel open: {:?}",
+        server_connection.close_reason()
+    );
+
+    cut.cancel();
+    let reason = tokio::time::timeout(Duration::from_secs(3), server_connection.closed())
+        .await
+        .expect("Stargate should notice the vanished peer within the idle timeout");
+    assert!(
+        matches!(reason, quinn::ConnectionError::TimedOut),
+        "tunnel should close on idle timeout, got {reason:?}"
+    );
+    drop(client_connection);
+    client.close(0u32.into(), b"test complete");
+}
+
+/// Short liveness for listener tests. The client keeps quinn's 30 s idle
+/// timeout, so a close well inside that bound can only come from the idle
+/// timeout the listener advertised.
+const LISTENER_TEST_LIVENESS: super::ReverseTunnelLiveness = super::ReverseTunnelLiveness {
+    keep_alive_interval: Duration::from_millis(100),
+    max_idle_timeout: Duration::from_millis(500),
+};
+
+/// Connects a quinn-default client, like a Pylon without its own liveness
+/// settings, to a running reverse listener through a cuttable relay. A quiet
+/// tunnel must outlive several idle timeouts, and once the path is cut it must
+/// time out on the listener's short idle timeout.
+async fn assert_listener_applies_liveness(
+    listener_addr: SocketAddr,
+    client_config: ClientConfig,
+    server_name: &str,
+) {
+    let liveness = LISTENER_TEST_LIVENESS;
+    let cut = tokio_util::sync::CancellationToken::new();
+    let relay_addr = spawn_cuttable_udp_relay(listener_addr, cut.clone()).await;
+    let mut client = Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    client.set_default_client_config(client_config);
+    // The listener waits for a handshake stream that never comes, so the
+    // connection stays open until liveness closes it.
+    let connection = client
+        .connect(relay_addr, server_name)
+        .unwrap()
+        .await
+        .expect("client should connect to the reverse listener through the relay");
+
+    tokio::time::sleep(liveness.max_idle_timeout * 3).await;
+    assert!(
+        connection.close_reason().is_none(),
+        "listener keep-alive should hold a quiet tunnel open: {:?}",
+        connection.close_reason()
+    );
+
+    cut.cancel();
+    let reason = tokio::time::timeout(Duration::from_secs(5), connection.closed())
+        .await
+        .expect("tunnel should time out on the listener's idle timeout, not the 30 s default");
+    assert!(
+        matches!(reason, quinn::ConnectionError::TimedOut),
+        "tunnel should close on idle timeout, got {reason:?}"
+    );
+    client.close(0u32.into(), b"test complete");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reverse_listener_applies_liveness_to_accepted_tunnels() {
+    install_crypto_provider();
+    let proxy = test_quic_proxy_with(TunnelTransportProtocol::RawQuic, |config| {
+        config.reverse_tunnel_liveness = LISTENER_TEST_LIVENESS;
+    });
+    let (tasks, _failures) = CriticalTaskGroup::new("stargate test");
+    let addr = proxy
+        .start_reverse_listener(
+            Arc::new(StargateState::new()),
+            tasks.clone(),
+            None,
+            std::net::UdpSocket::bind("127.0.0.1:0").expect("reverse listener socket should bind"),
+            crate::metrics::StargateMetrics::new().expect("metrics should initialize"),
+        )
+        .await
+        .expect("reverse listener should start");
+
+    assert_listener_applies_liveness(
+        addr,
+        build_client_config(None, true, TunnelTransportProtocol::RawQuic).expect("client config"),
+        "stargate",
+    )
+    .await;
+
+    tasks.begin_shutdown();
+}
+
+/// The TLS reload task rebuilds the listener's server config, so a rotated
+/// identity must keep serving the configured liveness settings.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reverse_listener_keeps_liveness_after_tls_reload() {
+    install_crypto_provider();
+    let root = tempfile::TempDir::new().expect("create TLS test directory");
+    let (first_cert, first_key) =
+        stargate_tls::generate_self_signed_cert().expect("first identity should generate");
+    let (second_cert, second_key) =
+        stargate_tls::generate_self_signed_cert().expect("second identity should generate");
+    install_projected_identity(root.path(), "..2026_01", &first_cert, &first_key);
+
+    let reloader = stargate_tls::ServerIdentityReloader::load(
+        root.path().join("tls.crt"),
+        root.path().join("tls.key"),
+    )
+    .expect("initial identity should load");
+    let proxy = test_quic_proxy_with(TunnelTransportProtocol::RawQuic, |config| {
+        config.server_tls_identity = reloader.current_identity().clone();
+        config.tls_cert_pem = Some(first_cert.clone());
+        config.server_identity_reloader = Some(reloader.clone());
+        config.tls_reload_interval = Duration::from_millis(20);
+        config.quic_insecure = false;
+        config.reverse_tunnel_liveness = LISTENER_TEST_LIVENESS;
+    });
+    let (tasks, _failures) = CriticalTaskGroup::new("stargate test");
+    let addr = proxy
+        .start_reverse_listener(
+            Arc::new(StargateState::new()),
+            tasks.clone(),
+            None,
+            std::net::UdpSocket::bind("127.0.0.1:0").expect("reverse listener socket should bind"),
+            crate::metrics::StargateMetrics::new().expect("metrics should initialize"),
+        )
+        .await
+        .expect("reverse listener should start");
+
+    install_projected_identity(root.path(), "..2026_02", &second_cert, &second_key);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while reverse_handshake_trusting(addr, &second_cert)
+        .await
+        .is_err()
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "rotated identity was never served"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    assert_listener_applies_liveness(
+        addr,
+        build_client_config(Some(&second_cert), false, TunnelTransportProtocol::RawQuic)
+            .expect("client config"),
+        "localhost",
+    )
+    .await;
+
+    tasks.begin_shutdown();
+}
+
 async fn negotiate_alpn(
     client_config: ClientConfig,
     server_config: quinn::ServerConfig,
@@ -504,6 +735,7 @@ async fn assert_tunnel_alpn(tunnel_protocol: TunnelTransportProtocol, expected: 
     let server_config = build_server_config(
         &stargate_tls::ServerTlsIdentity::SelfSigned,
         tunnel_protocol,
+        super::ReverseTunnelLiveness::default(),
     )
     .expect("server config");
     assert_eq!(negotiate_alpn(client_config, server_config).await, expected);
@@ -546,27 +778,96 @@ fn reverse_tunnel_config(
     )
 }
 
+/// Stands in for stargate-k8s-router: accepts pylon's reverse tunnel and relays
+/// each stream to the Stargate reverse listener over the production relay transport.
+fn start_tunnel_relay(
+    stargate_addr: SocketAddr,
+    tunnel_protocol: TunnelTransportProtocol,
+) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    install_crypto_provider();
+    let server_config = build_server_config(
+        &stargate_tls::ServerTlsIdentity::SelfSigned,
+        tunnel_protocol,
+        super::ReverseTunnelLiveness::default(),
+    )
+    .expect("relay server config");
+    let endpoint = Endpoint::server(server_config, "127.0.0.1:0".parse().unwrap())
+        .expect("relay endpoint should bind");
+    let relay_addr = endpoint.local_addr().expect("relay local addr");
+    let relay_endpoints = Arc::new(
+        stargate_forwarding::build_relay_endpoints(
+            stargate_forwarding::RelayEndpointConfig::default(),
+            build_client_config(None, true, tunnel_protocol).expect("relay client config"),
+        )
+        .expect("relay endpoints"),
+    );
+    let peer = Arc::new(stargate_forwarding::PeerTarget {
+        dial_addr: stargate_addr.to_string(),
+        server_name: "localhost".to_string(),
+    });
+    let task = tokio::spawn(async move {
+        while let Some(incoming) = endpoint.accept().await {
+            let relay_endpoints = Arc::clone(&relay_endpoints);
+            let peer = Arc::clone(&peer);
+            tokio::spawn(async move {
+                // A failed handshake or relay surfaces as a failed request in the test.
+                let Ok(connection) = incoming.await else {
+                    return;
+                };
+                let _ = stargate_forwarding::forward_quic_connection_until_shutdown(
+                    connection,
+                    &peer,
+                    &relay_endpoints,
+                    Duration::from_secs(2),
+                    std::future::pending(),
+                )
+                .await;
+            });
+        }
+    });
+    (relay_addr, task)
+}
+
 struct ReverseTunnelFixture {
     proxy: Arc<QuicHttpProxy>,
     generation: Arc<RegistrationGeneration>,
     addr: SocketAddr,
     handle: pylon_lib::ReverseQuicTunnelHandle,
     runtime: CriticalTaskGroup,
+    relay: Option<tokio::task::JoinHandle<()>>,
     _owner: RegistrationTunnel,
 }
 
 impl ReverseTunnelFixture {
     async fn start(app: Router, tunnel_protocol: TunnelTransportProtocol) -> Self {
+        Self::start_with_relay(app, tunnel_protocol, false).await
+    }
+
+    async fn start_through_relay(app: Router, tunnel_protocol: TunnelTransportProtocol) -> Self {
+        Self::start_with_relay(app, tunnel_protocol, true).await
+    }
+
+    async fn start_with_relay(
+        app: Router,
+        tunnel_protocol: TunnelTransportProtocol,
+        through_relay: bool,
+    ) -> Self {
         let backend_url = spawn_mock_backend(app).await;
         let state = Arc::new(StargateState::new());
         let registration = register_backend(&state, INFERENCE_SERVER_ID, true);
         let generation = registration.generation();
         let (proxy, addr, runtime) = start_tunnel_server(state, tunnel_protocol).await;
         let owner = own_reverse_registration(proxy.clone(), &registration);
+        let (dial_addr, relay) = if through_relay {
+            let (relay_addr, relay) = start_tunnel_relay(addr, tunnel_protocol);
+            (relay_addr, Some(relay))
+        } else {
+            (addr, None)
+        };
         let handle = tokio::time::timeout(
             Duration::from_secs(3),
             connect_reverse_tunnel_insecure_with_protocol(
-                addr,
+                dial_addr,
                 &backend_url,
                 INFERENCE_SERVER_ID,
                 tunnel_protocol,
@@ -585,12 +886,16 @@ impl ReverseTunnelFixture {
             addr,
             handle,
             runtime,
+            relay,
             _owner: owner,
         }
     }
 
     async fn shutdown(self) {
         self.handle.shutdown().await;
+        if let Some(relay) = self.relay {
+            relay.abort();
+        }
         self.runtime.begin_shutdown();
     }
 }
@@ -837,6 +1142,65 @@ async fn assert_direct_tunnel_preserves_request_head(tunnel_protocol: TunnelTran
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http3_tunnel_strips_connection_nominated_headers_before_sending() {
+    let server = test_server_endpoint(TunnelTransportProtocol::Http3, |_| {});
+    let addr = server.local_addr().unwrap();
+    let peer = tokio::spawn(async move {
+        let connection = server.accept().await.unwrap().await.unwrap();
+        let mut h3_connection: H3ServerConnection = h3::server::builder()
+            .build(h3_quinn::Connection::new(connection))
+            .await
+            .unwrap();
+        let resolver = h3_connection.accept().await.unwrap().unwrap();
+        let (request, _stream) = resolver.resolve_request().await.unwrap();
+        let headers = request.headers();
+        assert!(!headers.contains_key("connection"));
+        assert!(!headers.contains_key("x-hop-one"));
+        assert!(!headers.contains_key("x-hop-two"));
+        assert!(!headers.contains_key("host"));
+        assert_eq!(
+            headers.get_all("x-kept").iter().collect::<Vec<_>>(),
+            ["one", "two"]
+        );
+    });
+    let proxy = test_quic_proxy(TunnelTransportProtocol::Http3);
+    let registration = connect_direct_registration(&proxy, &format!("quic://{addr}")).await;
+    let connection = registration
+        .tunnel_connections()
+        .connection_set()
+        .unwrap()
+        .choose_healthy()
+        .unwrap();
+    let TunnelConnection::Http3(handle) = connection else {
+        panic!("expected HTTP/3 connection");
+    };
+    let mut headers = HeaderMap::new();
+    headers.append("connection", HeaderValue::from_static("X-Hop-One"));
+    headers.append(
+        "connection",
+        HeaderValue::from_static(" x-HOP-two , X-Hop-One"),
+    );
+    headers.insert("x-hop-one", HeaderValue::from_static("private"));
+    headers.insert("x-hop-two", HeaderValue::from_static("private"));
+    headers.insert("host", HeaderValue::from_static("previous.test"));
+    headers.append("x-kept", HeaderValue::from_static("one"));
+    headers.append("x-kept", HeaderValue::from_static("two"));
+    let _request = handle
+        .open_streaming_request(super::request::OpenTunnelRequest::new(
+            Method::GET,
+            "/health",
+            headers,
+            Duration::from_secs(3),
+        ))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), peer)
+        .await
+        .expect("HTTP/3 peer should receive request headers")
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn direct_connect_installs_configured_connection_set() {
     let fixture = DirectTunnelFixture::start_with_connections(
         health_backend("ok"),
@@ -1029,20 +1393,6 @@ async fn registration_tunnel_replenishes_partial_direct_connection_set() {
 
     fixture.assert_connection_state(2, false);
     fixture.shutdown().await;
-}
-
-#[test]
-fn h3_tunnel_request_filter_strips_hop_headers_case_insensitively()
--> std::result::Result<(), axum::http::header::InvalidHeaderName> {
-    for name in [b"Connection".as_slice(), b"Proxy-Connection", b"Host"] {
-        assert!(!should_forward_h3_tunnel_request_header(
-            &HeaderName::from_bytes(name)?
-        ));
-    }
-    assert!(should_forward_h3_tunnel_request_header(
-        &HeaderName::from_bytes(b"X-Request-Id")?
-    ));
-    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1638,6 +1988,31 @@ async fn health_check_succeeds_through_reverse_tunnel() {
 }
 
 #[tokio::test]
+async fn health_check_deadline_does_not_wait_for_the_request_timeout() {
+    // Answers well after the probe deadline, then lets fixture shutdown finish.
+    let slow_health = Router::new().route(
+        "/health",
+        get(|| async {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            "ok"
+        }),
+    );
+    let fixture = ReverseTunnelFixture::start(slow_health, TunnelTransportProtocol::RawQuic).await;
+    let started_at = std::time::Instant::now();
+    let error = fixture
+        .proxy
+        .health_check_rtt_within(&fixture.generation, Duration::from_millis(200))
+        .await
+        .expect_err("a hung health probe must fail at its own deadline");
+    assert!(
+        format!("{error:#}").contains("health check timed out"),
+        "unexpected error: {error:#}"
+    );
+    assert!(started_at.elapsed() < Duration::from_secs(2));
+    fixture.shutdown().await;
+}
+
+#[tokio::test]
 async fn handshake_nack_for_unregistered_server() {
     let state = Arc::new(StargateState::new());
     let (_proxy, addr, runtime) =
@@ -1763,6 +2138,51 @@ async fn await_reverse_connection_ignores_closed_generation_connection() {
     );
 }
 
+// Shutdown can close a tunnel before its registration retires, so the
+// LocallyClosed skip is what keeps restarts out of the close counter.
+#[tokio::test]
+async fn reverse_tunnel_close_started_by_stargate_is_not_counted() {
+    install_crypto_provider();
+    let backend_url =
+        spawn_mock_backend(Router::new().route("/health", get(|| async { "ok" }))).await;
+    let state = Arc::new(StargateState::new());
+    let registration = register_backend(&state, INFERENCE_SERVER_ID, true);
+    let generation = registration.generation();
+    let proxy = test_quic_proxy(TunnelTransportProtocol::RawQuic);
+    let (runtime, _failures) = CriticalTaskGroup::new("stargate test");
+    let metrics = crate::metrics::StargateMetrics::new().expect("metrics should initialize");
+    let addr = proxy
+        .start_reverse_listener(
+            state,
+            runtime.clone(),
+            None,
+            std::net::UdpSocket::bind("127.0.0.1:0").expect("reverse listener socket should bind"),
+            metrics.clone(),
+        )
+        .await
+        .expect("reverse listener should start");
+    let _owner = own_reverse_registration(proxy.clone(), &registration);
+    let handle = connect_reverse_tunnel(addr, &backend_url).await;
+    assert!(
+        proxy
+            .await_reverse_connection(generation.clone(), Duration::from_secs(2))
+            .await
+    );
+
+    raw_connection(&generation, 0).close(0u32.into(), b"local close");
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while generation.tunnel_connections().connection_set().is_some() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("cleanup should remove the closed connection");
+    assert_eq!(metrics.reverse_tunnel_closes_total().get(), 0);
+
+    handle.shutdown().await;
+    runtime.begin_shutdown();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reverse_tunnel_works_with_secure_client_and_provided_cert() {
     let app = Router::new().route("/health", get(|| async { (StatusCode::OK, "ok") }));
@@ -1838,4 +2258,83 @@ async fn reverse_tunnel_secure_client_rejects_unknown_server_cert() {
     );
 
     runtime.begin_shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reverse_tunnel_through_relay_carries_more_requests_than_default_stream_limit() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // Above quinn's default of 100 concurrent streams per connection; each
+    // request holds one stream on both relay hops until it finishes.
+    const HELD_REQUESTS: usize = 150;
+    const STREAMING_CHAT_BODY: &str =
+        r#"{"model":"model","stream":true,"messages":[{"role":"user","content":"hi"}]}"#;
+    let arrived = Arc::new(AtomicUsize::new(0));
+    let release = Arc::new(tokio::sync::Notify::new());
+    let app = {
+        let arrived = Arc::clone(&arrived);
+        let release = Arc::clone(&release);
+        Router::new()
+            .route("/health", get(|| async { "ok" }))
+            .route(
+                "/v1/chat/completions",
+                post(move || {
+                    let arrived = Arc::clone(&arrived);
+                    let release = Arc::clone(&release);
+                    async move {
+                        let released = release.notified();
+                        arrived.fetch_add(1, Ordering::SeqCst);
+                        released.await;
+                        "done"
+                    }
+                }),
+            )
+    };
+    let fixture =
+        ReverseTunnelFixture::start_through_relay(app, TunnelTransportProtocol::RawQuic).await;
+
+    let requests: Vec<_> = (0..HELD_REQUESTS)
+        .map(|index| {
+            let proxy = Arc::clone(&fixture.proxy);
+            let generation = Arc::clone(&fixture.generation);
+            tokio::spawn(async move {
+                let headers = test_request_headers(&format!("req-held-{index}"), "model", "1");
+                post_chat(
+                    &proxy,
+                    &generation,
+                    headers,
+                    Body::from(STREAMING_CHAT_BODY),
+                )
+                .await
+            })
+        })
+        .collect();
+    // Well under the fixture's 5 s request timeout, which would free held streams.
+    let all_arrived = tokio::time::timeout(Duration::from_secs(2), async {
+        while arrived.load(Ordering::SeqCst) < HELD_REQUESTS {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .is_ok();
+    let reached = arrived.load(Ordering::SeqCst);
+    let health = fixture
+        .proxy
+        .health_check_rtt_within(&fixture.generation, Duration::from_secs(2))
+        .await;
+
+    release.notify_waiters();
+    for request in requests {
+        request.abort();
+    }
+    fixture.shutdown().await;
+
+    assert!(
+        all_arrived,
+        "only {reached} of {HELD_REQUESTS} dispatched requests reached the backend"
+    );
+    assert!(
+        health.is_ok(),
+        "health probe should get a stream while requests are held: {health:?}"
+    );
 }

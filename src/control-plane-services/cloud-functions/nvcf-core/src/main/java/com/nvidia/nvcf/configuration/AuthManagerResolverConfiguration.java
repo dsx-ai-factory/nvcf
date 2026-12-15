@@ -25,7 +25,9 @@ import jakarta.servlet.http.HttpServletRequest;
 import java.time.Instant;
 import java.util.List;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 import lombok.RequiredArgsConstructor;
+import org.springframework.cloud.context.config.annotation.RefreshScope;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.http.HttpHeaders;
@@ -37,6 +39,7 @@ import org.springframework.security.oauth2.server.resource.authentication.JwtIss
 import org.springframework.security.oauth2.server.resource.authentication.OpaqueTokenAuthenticationProvider;
 import org.springframework.security.oauth2.server.resource.introspection.OpaqueTokenAuthenticationConverter;
 import org.springframework.security.oauth2.server.resource.introspection.OpaqueTokenIntrospector;
+import org.springframework.util.StringUtils;
 
 @RequiredArgsConstructor
 @Configuration(proxyBeanMethods = false)
@@ -44,8 +47,12 @@ public class AuthManagerResolverConfiguration {
 
     private final List<IssuerAuthenticationManagerEntry> jwtAuthManagers;
     private final ApiKeysService apiKeysService;
+    private final JwtAuthManagerConfiguration jwtAuthManagerConfiguration;
+    private final TrustedJwtIssuerProperties trustedIssuerProperties;
 
+    // Refresh-scoped so trusted-issuers[] and audience changes take effect without a restart.
     @Bean
+    @RefreshScope
     AuthenticationManagerResolver<HttpServletRequest> authenticationManagerResolver() {
         var jwtResolver = jwtResolver();
         return request -> {
@@ -79,12 +86,25 @@ public class AuthManagerResolverConfiguration {
         };
     }
 
+    // Built-in issuers win: a trusted-issuers[] entry naming one of them is ignored.
     private JwtIssuerAuthenticationManagerResolver jwtResolver() {
-        var managers = jwtAuthManagers
-                .stream()
+        var primary = jwtAuthManagerConfiguration.primaryAuthManager(
+                trustedIssuerProperties.getAudiences());
+        var managers = Stream.concat(Stream.of(primary), jwtAuthManagers.stream())
                 .collect(Collectors.toMap(
                         IssuerAuthenticationManagerEntry::issuer,
                         IssuerAuthenticationManagerEntry::authenticationManager));
+        for (TrustedJwtIssuerProperties.TrustedIssuer entry
+                : trustedIssuerProperties.getTrustedIssuers()) {
+            if (!StringUtils.hasText(entry.getIssuerUri())
+                    || !StringUtils.hasText(entry.getJwkSetUri())) {
+                continue;
+            }
+            managers.putIfAbsent(
+                    entry.getIssuerUri(),
+                    jwtAuthManagerConfiguration.jwtAuthenticationManager(
+                            entry.getIssuerUri(), entry.getJwkSetUri(), entry.getAudiences()));
+        }
         return new JwtIssuerAuthenticationManagerResolver(managers::get);
     }
 }

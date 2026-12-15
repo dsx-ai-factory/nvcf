@@ -72,7 +72,8 @@ impl RoutingTargetState {
         replacement.upsert_backend(backend);
         clusters
             .insert(cluster_id, replacement)
-            .expect("existing routed cluster generation should be replaced");
+            .expect("existing routed cluster generation should be replaced")
+            .detach();
         update_active_backend_count(active_backend_count, stale_backend_count, 1);
         Ok(())
     }
@@ -103,9 +104,12 @@ impl RoutingTargetState {
                 return;
             }
             let backend_count = cluster_state.generation.lock().backends.len();
-            clusters.remove(cluster_id).expect(
-                "retired routed cluster generation should remain target-owned until removal",
-            );
+            clusters
+                .remove(cluster_id)
+                .expect(
+                    "retired routed cluster generation should remain target-owned until removal",
+                )
+                .detach();
             backend_count
         } else {
             match cluster_state.remove_backend(registration) {
@@ -167,6 +171,29 @@ impl RoutingLifecycle {
         Self {
             metrics,
             ..Self::default()
+        }
+    }
+
+    pub(super) fn forget_load_balancer_instance(
+        &self,
+        target: &RoutingTargetKey,
+        definition: &crate::load_balancer::LoadBalancerDefinition,
+    ) {
+        self.targets.read_sync(target, |_key, state| {
+            state.load_balancers.forget(definition);
+        });
+    }
+
+    pub(super) fn init_target_series(
+        &self,
+        routing_key: &Option<String>,
+        model_ids: &BTreeSet<String>,
+    ) {
+        let Some(metrics) = &self.metrics else {
+            return;
+        };
+        for model_id in model_ids {
+            metrics.init_routing_target_series(routing_key.as_deref(), model_id);
         }
     }
 
@@ -375,6 +402,20 @@ impl RoutingLifecycle {
 
     pub(super) async fn list_active_models_for_debug(&self) -> Vec<String> {
         active_model_ids(self.targets().await)
+    }
+
+    /// Returns the total number of active backends across all routing targets.
+    /// Used by the startup warmup stabilization sampler.
+    pub(super) async fn total_active_backend_count(&self) -> usize {
+        let mut total = 0usize;
+        let _ = self
+            .targets
+            .iter_async(|_key, state| {
+                total = total.saturating_add(state.active_backend_count());
+                true
+            })
+            .await;
+        total
     }
 }
 

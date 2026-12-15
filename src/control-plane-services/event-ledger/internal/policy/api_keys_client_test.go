@@ -23,7 +23,7 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	pdpv1 "github.com/NVIDIA/nvcf/src/libraries/go/lib/pkg/nvkit/clients/pdp_types"
+	pdpv1 "github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/nvkit/clients/pdp_types"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -35,8 +35,9 @@ func TestAPIKeysClient_PolicyConfig(t *testing.T) {
 }
 
 func TestAPIKeysClient_Evaluate(t *testing.T) {
+	// api-keys-api returns result.allowed, not result.allow.
 	allowResponse := map[string]any{
-		"result": map[string]any{"allow": true},
+		"result": map[string]any{"allowed": true, "ncaId": "nca-1", "ownerId": "owner-1"},
 	}
 
 	tests := []struct {

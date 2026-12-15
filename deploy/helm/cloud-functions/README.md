@@ -6,7 +6,10 @@ This directory contains the Helm chart for deploying the NVCF API service on Kub
 
 The chart packages the NVCF API deployment together with a post-install account bootstrap hook.
 
-The default chart values do not set the required image registries and repositories for the API or the account bootstrap job. They must be supplied through an additional values file at install time, and access to those images must be arranged separately.
+The default chart values do not set the required image registry and repository
+for the API. Supply them through an additional values file at install time.
+The account bootstrap job defaults to the public
+`docker.io/alpine/k8s:1.37.0` image and can be redirected to a mirror.
 
 Example:
 
@@ -18,9 +21,9 @@ api:
     tag: <appVersion>
   accountBootstrap:
     image:
-      registry: <your-registry>
-      repository: <your-org>/nvcf-account-bootstrap
-      tag: <version>
+      registry: <your-mirror-registry>
+      repository: <your-org>/alpine-k8s
+      tag: "1.37.0"
 ```
 
 ## Prerequisites
@@ -77,7 +80,7 @@ The default chart configuration lives in `nvcf-api/values.yaml`.
 Important settings to review before deployment:
 
 - `api.image.*` for the API container image
-- `api.accountBootstrap.image.*` for the post-install bootstrap job image
+- `api.accountBootstrap.image.*` to override the public post-install bootstrap job image
 - `api.imagePullSecrets` for private registry access
 - `api.replicaCount`, resource requests, and HPA settings for your environment
 - `api.accountBootstrap.accountName`, `api.accountBootstrap.adminClientId`, and `api.accountBootstrap.registryCredentials` for initial account configuration. Use `registryCredentials: []` to create the account without system-provisioned registry credentials.
@@ -90,6 +93,28 @@ The default values include development-oriented placeholders. Override them befo
 `spring-cloud-kubernetes` (v3.3.0, shipped in nvcf-service `1.3.x`) calls `listNamespacedConfigMap` without a `fieldSelector=metadata.name` filter and matches the target name in memory. Because the API request is unfiltered, the Role must grant `list`/`watch` on the configmaps collection itself, with no `resourceNames` scoping for those verbs, so the `nvcf-api` SA can read every ConfigMap in the namespace. Chart assumes none are sensitive; clusters that block broad namespace reads need a policy exception.
 
 Set `api.remoteConfig.enabled: false` to opt out: the chart no longer renders the broad RBAC, and the service runs on JAR sidecar defaults in `application-ncp.yaml`. The SA keeps default-token automount on (the K8s default) so the vault-k8s injector's fallback service-account discovery continues to find a mount. Hot reload is unavailable.
+
+## Worker sidecar image tags
+
+The chart composes the function worker references in
+`api.remoteConfig.configData.nvcf.sidecars` from one tag per worker:
+
+| Key | Sidecar entry | Image |
+|-----|---------------|-------|
+| `api.remoteConfig.workerImageTags.init` | `init-container` | `nvcf-worker-init-oss` |
+| `api.remoteConfig.workerImageTags.utils` | `utils-container-image.go` | `nvcf-worker-utils-oss` |
+| `api.remoteConfig.workerImageTags.llmCredentials` | `llm-credential-manager-image` | `nvcf-worker-llm-credentials-oss` |
+
+Each reference renders as
+`${nvcf.sidecars.hostname}/${nvcf.sidecars.repository}/<image>:<tag>`, and the
+API resolves the placeholders at runtime. A worker release moves its key through
+`tools/chart-version-bumper`, which reads the `deploys` entries in
+`tools/ci/github-release-subprojects.json`. To replace a whole reference, for
+example to use another image name, set the matching
+`api.remoteConfig.configData.nvcf.sidecars` entry. It takes precedence over the
+composed value, and the matching tag is then optional. That keeps
+`helm upgrade --reuse-values` working for a release whose stored values predate
+`workerImageTags`.
 
 ## Sidecar release-artifact annotations
 
@@ -122,4 +147,5 @@ Key points to be noted:
 
 ## Notes
 
-- If you publish or mirror the required images into another registry, set the image registry, repository, tag, and pull secret values explicitly in your override file.
+- If you mirror an image into another registry, set its registry, repository,
+  tag, and pull secret values explicitly in your override file.

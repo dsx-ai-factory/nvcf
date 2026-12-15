@@ -39,6 +39,10 @@ var (
 	icmsRequestGVR = schema.GroupVersionResource{
 		Group: "nvca.nvcf.nvidia.io", Version: "v2beta1", Resource: "icmsrequests",
 	}
+	// miniServiceGVR is cluster-scoped, unlike NVCFBackend/ICMSRequest.
+	miniServiceGVR = schema.GroupVersionResource{
+		Group: "nvca.nvcf.nvidia.io", Version: "v1alpha1", Resource: "miniservices",
+	}
 )
 
 // k8sInspector reads NVCA state from a compute-plane cluster's Kubernetes API
@@ -85,9 +89,14 @@ func (k *k8sInspector) ListFunctions(ctx context.Context, opts ListOptions) ([]S
 		return nil, err
 	}
 
+	terminating := terminationListedIDs(items)
 	result := make([]ScheduledFunction, 0, len(items))
 	for i := range items {
-		fn := scheduledFunctionFromObj(items[i].Object, items[i].GetNamespace())
+		fid, vid, ok := resolveFunctionIdentity(items[i].Object, items[i].GetNamespace(), items)
+		if !ok {
+			continue
+		}
+		fn := scheduledFunctionFromObj(items[i].Object, items[i].GetNamespace(), fid, vid, terminating[items[i].GetNamespace()])
 		if opts.PhaseFilter != "" && fn.Phase != opts.PhaseFilter {
 			continue
 		}
@@ -120,14 +129,15 @@ func (k *k8sInspector) GetFunction(ctx context.Context, functionID, versionID st
 	sortICMSRequests(items)
 	for i := range items {
 		obj := items[i].Object
-		fid, vid := functionIdentity(obj)
-		if fid != functionID {
+		fid, vid, ok := resolveFunctionIdentity(obj, items[i].GetNamespace(), items)
+		if !ok || fid != functionID {
 			continue
 		}
 		if versionID != "" && vid != versionID {
 			continue
 		}
-		return functionDetailFromObj(obj, items[i].GetNamespace()), nil
+		return functionDetailFromObj(obj, items[i].GetNamespace(), fid, vid,
+			terminationListedIDs(items)[items[i].GetNamespace()]), nil
 	}
 
 	if versionID != "" {
@@ -182,26 +192,45 @@ func sortICMSRequests(items []unstructured.Unstructured) {
 }
 
 // scheduledFunctionFromObj builds the list-level summary for one ICMSRequest.
-func scheduledFunctionFromObj(obj map[string]interface{}, namespace string) ScheduledFunction {
-	fid, vid := functionIdentity(obj)
+// functionID/versionID are resolved by the caller via resolveFunctionIdentity,
+// since a termination request's own spec never carries them. terminating holds
+// the instance IDs that termination requests in the same namespace list.
+func scheduledFunctionFromObj(obj map[string]interface{}, namespace, functionID, versionID string,
+	terminating map[string]bool,
+) ScheduledFunction {
 	action := nestedString(obj, "spec", "action")
 	requestStatus := nestedString(obj, "status", "requestStatus")
 	instances := extractInstances(obj)
 
 	return ScheduledFunction{
-		FunctionID:        fid,
-		FunctionVersionID: vid,
+		FunctionID:        functionID,
+		FunctionVersionID: versionID,
 		Namespace:         namespace,
 		Action:            action,
 		RequestStatus:     requestStatus,
-		Phase:             DerivePhase(requestStatus, action, false, instancesTerminating(instances)),
-		InstanceCount:     len(instances),
+		Phase:             DerivePhase(requestStatus, action, false, instancesTerminating(instances, terminating)),
+		InstanceCount:     activeInstanceCount(instances),
 	}
 }
 
-func functionDetailFromObj(obj map[string]interface{}, namespace string) *FunctionDetail {
+// activeInstanceCount returns how many of instances NVCA has not reported
+// terminated. NVCA keeps an instance it has reported terminated listed while the
+// rest of its request runs, so those entries are history, not instances.
+func activeInstanceCount(instances []Instance) int {
+	n := 0
+	for _, in := range instances {
+		if !instanceReportedTerminated(in) {
+			n++
+		}
+	}
+	return n
+}
+
+func functionDetailFromObj(obj map[string]interface{}, namespace, functionID, versionID string,
+	terminating map[string]bool,
+) *FunctionDetail {
 	return &FunctionDetail{
-		ScheduledFunction:  scheduledFunctionFromObj(obj, namespace),
+		ScheduledFunction:  scheduledFunctionFromObj(obj, namespace, functionID, versionID, terminating),
 		Instances:          extractInstances(obj),
 		LastStatusUpdated:  nestedString(obj, "status", "lastStatusUpdated"),
 		LastACKTimestamp:   nestedString(obj, "status", "lastACKTimestamp"),
@@ -210,9 +239,12 @@ func functionDetailFromObj(obj map[string]interface{}, namespace string) *Functi
 	}
 }
 
-// functionIdentity reads functionId/functionVersionId, preferring the modern
-// spec.functionDetails fields and falling back to the deprecated top-level
-// spec fields.
+// functionIdentity reads functionId/functionVersionId directly off obj,
+// preferring the modern spec.functionDetails fields and falling back to the
+// deprecated top-level spec fields. A termination-action ICMSRequest CR never
+// carries spec.functionDetails (NVCA only relays it verbatim from the
+// upstream termination message, which does not include it), so this returns
+// empty for those; use resolveFunctionIdentity to recover it.
 func functionIdentity(obj map[string]interface{}) (functionID, versionID string) {
 	functionID = firstNonEmpty(
 		nestedString(obj, "spec", "functionDetails", "functionId"),
@@ -223,6 +255,43 @@ func functionIdentity(obj map[string]interface{}) (functionID, versionID string)
 		nestedString(obj, "spec", "functionVersionId"),
 	)
 	return functionID, versionID
+}
+
+// resolveFunctionIdentity returns obj's function identity, falling back to
+// correlation when obj's own spec carries none (always true for termination
+// requests). The fallback matches obj's spec.terminationMsgInfo.instanceIds
+// against another CR's status.instances keys, restricted to candidates in
+// namespace, and borrows that CR's identity: a termination request's
+// instances are also tracked, by the same instance IDs, on the creation
+// request's status.instances map. Restricting to namespace prevents an
+// instance ID collision in another namespace from mislabeling the request.
+// ok is false when no identity can be established either way, so the caller
+// can omit the record instead of returning one with empty IDs.
+func resolveFunctionIdentity(obj map[string]interface{}, namespace string, allItems []unstructured.Unstructured) (functionID, versionID string, ok bool) {
+	if fid, vid := functionIdentity(obj); fid != "" || vid != "" {
+		return fid, vid, true
+	}
+
+	instanceIDs, _, _ := unstructured.NestedStringSlice(obj, "spec", "terminationMsgInfo", "instanceIds")
+	if len(instanceIDs) == 0 {
+		return "", "", false
+	}
+
+	for _, other := range allItems {
+		if other.GetNamespace() != namespace {
+			continue
+		}
+		fid, vid := functionIdentity(other.Object)
+		if fid == "" && vid == "" {
+			continue
+		}
+		for _, id := range instanceIDs {
+			if _, found, _ := unstructured.NestedMap(other.Object, "status", "instances", id); found {
+				return fid, vid, true
+			}
+		}
+	}
+	return "", "", false
 }
 
 func extractInstances(obj map[string]interface{}) []Instance {
@@ -271,18 +340,60 @@ func extractGPUUsage(obj map[string]interface{}) []GPUUsage {
 	return gpus
 }
 
-// instancesTerminating reports whether any instance is mid-termination, used as
-// a DRAINING signal. Note: cluster-wide CordonAndDrain maintenance mode is a
-// stronger signal but is not carried on the ICMSRequest CR; wiring that from
+// instancesTerminating reports whether an instance is mid-termination, or listed
+// in terminating by a termination request, or every instance is reported
+// terminated, used as a DRAINING signal. NVCA keeps an instance it has reported
+// terminated listed while the rest of its request runs, so on its own that
+// instance is not a drain. Note: cluster-wide CordonAndDrain maintenance mode is
+// a stronger signal but is not carried on the ICMSRequest CR; wiring that from
 // the NVCFBackend CR is a follow-up once the field is confirmed.
-func instancesTerminating(instances []Instance) bool {
+func instancesTerminating(instances []Instance, terminating map[string]bool) bool {
+	reportedTerminated := 0
 	for _, in := range instances {
-		if strings.Contains(strings.ToLower(in.Status), "terminat") ||
+		if instanceReportedTerminated(in) {
+			reportedTerminated++
+			continue
+		}
+		if terminating[in.ID] || strings.Contains(strings.ToLower(in.Status), "terminat") ||
 			strings.Contains(strings.ToLower(in.LastReportedStatus), "terminat") {
 			return true
 		}
 	}
-	return false
+	return len(instances) > 0 && reportedTerminated == len(instances)
+}
+
+// terminationListedIDs returns, by namespace, the instance IDs that termination
+// requests list. NVCA records a termination on the termination request, so
+// until it reports them terminated, the instances it is removing look running on
+// their creation request. A failed termination request is not removing the
+// instances it lists, so they are left out.
+func terminationListedIDs(items []unstructured.Unstructured) map[string]map[string]bool {
+	ids := map[string]map[string]bool{}
+	for i := range items {
+		if nestedString(items[i].Object, "spec", "action") != actionTermination {
+			continue
+		}
+		switch nestedString(items[i].Object, "status", "requestStatus") {
+		case statusFailed, statusFailureAcknowledged:
+			continue
+		}
+		listed, _, _ := unstructured.NestedStringSlice(items[i].Object, "spec", "terminationMsgInfo", "instanceIds")
+		namespace := items[i].GetNamespace()
+		for _, id := range listed {
+			if ids[namespace] == nil {
+				ids[namespace] = map[string]bool{}
+			}
+			ids[namespace][id] = true
+		}
+	}
+	return ids
+}
+
+// instanceReportedTerminated reports whether NVCA has reported the instance
+// terminated, after which the Pod or MiniService backing it is expected to be
+// gone.
+func instanceReportedTerminated(in Instance) bool {
+	return strings.EqualFold(in.LastReportedStatus, "terminated")
 }
 
 // wrapCRDError turns common dynamic-client failures into actionable messages.

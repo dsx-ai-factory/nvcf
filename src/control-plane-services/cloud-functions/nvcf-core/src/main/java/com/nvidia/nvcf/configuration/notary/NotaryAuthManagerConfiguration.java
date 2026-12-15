@@ -57,9 +57,6 @@ public class NotaryAuthManagerConfiguration {
 
     private final NotaryConfigurationProperties notaryConfiguration;
 
-    @Value("${nvcf.notary.base-url}")
-    private String notaryBaseUrl;
-
     @Value("${nvcf.notary.audiences.nvcf}")
     private String nvcfAudience;
 
@@ -75,10 +72,14 @@ public class NotaryAuthManagerConfiguration {
                 .withJwkSetUri(notaryConfiguration.getJwkSetUri())
                 .jwsAlgorithm(notaryConfiguration.getJwsAlgorithms())
                 .build();
-        jwtDecoder.setJwtValidator(new CustomJwtValidator());
+        jwtDecoder.setJwtValidator(notaryTokenValidator());
         var provider = new JwtAuthenticationProvider(jwtDecoder);
         provider.setJwtAuthenticationConverter(notaryJwtAuthConverter());
         return new ProviderManager(provider);
+    }
+
+    OAuth2TokenValidator<Jwt> notaryTokenValidator() {
+        return new CustomJwtValidator();
     }
 
     private static Converter<Jwt, AbstractAuthenticationToken> notaryJwtAuthConverter() {
@@ -98,7 +99,7 @@ public class NotaryAuthManagerConfiguration {
         @Override
         public OAuth2TokenValidatorResult validate(Jwt token) {
             var issuer = token.getIssuer();
-            if (issuer == null || !issuer.toString().equals(notaryBaseUrl)) {
+            if (issuer == null || !issuer.toString().equals(notaryConfiguration.getIssuerUri())) {
                 log.debug("Invalid iss found in the token '{}'", token);
                 return OAuth2TokenValidatorResult.failure(new OAuth2Error(INVALID_TOKEN));
             }
@@ -112,9 +113,9 @@ public class NotaryAuthManagerConfiguration {
                 log.debug("More than {} have passed since the token was issued", validityPlusSkew);
                 return OAuth2TokenValidatorResult.failure(new OAuth2Error(INVALID_TOKEN));
             }
-            // verify aud is correct
-            var aud = token.getAudience().getFirst();
-            if (aud == null || !aud.equals(nvcfAudience)) {
+            // verify aud is correct; the claim may hold several values
+            var aud = token.getAudience();
+            if (aud == null || !aud.contains(nvcfAudience)) {
                 log.debug("Notary Service token has invalid audience '{}'", aud);
                 return OAuth2TokenValidatorResult.failure(new OAuth2Error(INVALID_TOKEN));
             }

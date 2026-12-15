@@ -25,13 +25,14 @@ kubectl describe pod -n <namespace> <pod-name>
 
 ### Symptoms
 
-```
+```text
 NAME           READY   STATUS             RESTARTS   AGE
 cassandra-0    0/1     ImagePullBackOff   0          5m
 ```
 
 Events show:
-```
+
+```text
 Failed to pull image "nvcr.io/.../image:tag": 401 Unauthorized
 ```
 
@@ -53,14 +54,19 @@ kubectl get sa <sa-name> -n <namespace> -o jsonpath='{.imagePullSecrets}'
 
 ### Fixes
 
-1. **Secret missing in namespace**: Create it
+1. **Secret missing in namespace**: Create it with `REGISTRY`, `REGISTRY_USER`, and `REGISTRY_PASSWORD` set as in [pull-secrets.md](pull-secrets.md)
+
    ```bash
-   kubectl create secret docker-registry nvcr-creds \
-     --docker-server=nvcr.io \
-     --docker-username='$oauthtoken' \
-     --docker-password="$NGC_API_KEY" \
-     --namespace=<namespace> \
-     --dry-run=client -o yaml | kubectl apply -f -
+   if [ -z "$REGISTRY_PASSWORD" ] || [ -z "$REGISTRY" ] || [ -z "$REGISTRY_USER" ]; then
+     echo "Set REGISTRY, REGISTRY_USER and REGISTRY_PASSWORD first. Secret not changed." >&2
+   else
+     printf '{"auths":{"%s":{"auth":"%s"}}}' "$REGISTRY" \
+       "$(printf '%s:%s' "$REGISTRY_USER" "$REGISTRY_PASSWORD" | base64 | tr -d '\n')" |
+       kubectl create secret generic nvcr-creds \
+         --type=kubernetes.io/dockerconfigjson --from-file=.dockerconfigjson=/dev/stdin \
+         --namespace=<namespace> \
+         --dry-run=client -o yaml | kubectl apply -f -
+   fi
    ```
 
 2. **Secret exists but pod doesn't reference it**: The chart needs `imagePullSecrets` configured via helmfile values. See [pull-secrets.md](pull-secrets.md).
@@ -68,6 +74,7 @@ kubectl get sa <sa-name> -n <namespace> -o jsonpath='{.imagePullSecrets}'
 3. **Chart doesn't support imagePullSecrets** (openbao, invocation-service, ess-api, notary-service): Patch ServiceAccounts and restart pods. See [pull-secrets.md](pull-secrets.md).
 
 4. **Wrong credentials in secret**: Delete and recreate
+
    ```bash
    kubectl delete secret nvcr-creds -n <namespace>
    # Recreate with correct credentials
@@ -78,7 +85,8 @@ kubectl get sa <sa-name> -n <namespace> -o jsonpath='{.imagePullSecrets}'
 ### Symptoms
 
 Service pods stuck in `Init:0/1` for minutes:
-```
+
+```bash
 NAME                        READY   STATUS     RESTARTS   AGE
 nvcf-api-7f4c76f788-44vlt  0/2     Init:0/1   0          10m
 ```
@@ -106,6 +114,7 @@ kubectl logs -n <namespace> <pod-name> -c vault-agent-init
 1. **OpenBao pods not running**: Check their events for image pull issues, resource issues, etc.
 
 2. **OpenBao migration job didn't run**: This happens when `helmfile sync` was interrupted. Destroy and re-sync openbao:
+
    ```bash
    HELMFILE_ENV=<env> helmfile --selector name=openbao-server destroy
    kubectl delete namespace vault-system
@@ -115,6 +124,7 @@ kubectl logs -n <namespace> <pod-name> -c vault-agent-init
    ```
 
 3. **OpenBao pods running but not initialized**: Check unseal status:
+
    ```bash
    kubectl exec -n vault-system openbao-server-0 -c openbao -- bao status
    ```
@@ -129,6 +139,7 @@ kubectl logs -n <namespace> <pod-name> -c vault-agent-init
    migration log shows `OIDC issuer discovery is disabled. Using ServiceAccount issuer and
    mounted public key fallback`. Enable issuer discovery so the migration uses the live JWKS,
    then re-run it:
+
    ```bash
    # In your env values (e.g. environments/<env>.yaml), set:
    #   openbao:
@@ -138,6 +149,7 @@ kubectl logs -n <namespace> <pod-name> -c vault-agent-init
    kubectl delete job -n vault-system openbao-server-migrations
    HELMFILE_ENV=<env> helmfile --selector name=openbao-server sync
    ```
+
    The migration log should then show `Received discovery document from
    .../.well-known/openid-configuration` and `Final OpenBao JWT JWKS URL set to:
    .../openid/v1/jwks`, and the service pods authenticate and reach Ready within ~1 min.
@@ -148,7 +160,7 @@ kubectl logs -n <namespace> <pod-name> -c vault-agent-init
 
 ### Symptoms
 
-```
+```text
 NAME          READY   STATUS    RESTARTS   AGE
 cassandra-0   0/1     OOMKilled  3         10m
 ```
@@ -181,7 +193,7 @@ Note: `resourcePreset` is not available in the NVCF cassandra wrapper chart. Use
 
 ### Symptoms
 
-```
+```text
 NAME          READY   STATUS    RESTARTS   AGE
 cassandra-0   0/1     Pending   0          10m
 ```
@@ -201,16 +213,19 @@ kubectl describe pod -n <namespace> <pod-name>
 ### Fixes
 
 1. **Node selector mismatch**: Check `nodeSelectors` in environment file
+
    ```bash
    kubectl get nodes --show-labels | grep nvcf
    ```
 
 2. **Storage class not found**: Check storage class exists
+
    ```bash
    kubectl get storageclass
    ```
 
 3. **Insufficient resources**: Check node capacity
+
    ```bash
    kubectl describe node <node-name> | grep -A5 "Allocated resources"
    ```
@@ -267,6 +282,7 @@ kubectl logs -n nvcf -l app.kubernetes.io/name=nvcf-api --tail=100
 ### Common Causes
 
 1. **Wrong base64 credentials**: Credentials in `secrets/<env>-secrets.yaml` must be `$oauthtoken:API_KEY` base64-encoded, not just the API key
+
    ```bash
    # Verify your encoded credential
    echo 'YOUR_BASE64_STRING' | base64 -d
@@ -358,6 +374,34 @@ For private registry failures, verify that the pull secret exists in
 `nvca-operator`. The chart and operator mirror it to `nvca-system`; do not use a
 broader manual namespace loop. See
 [pull-secrets.md](pull-secrets.md#compute-plane-secret).
+
+## Failure: API Keys After an Upgrade
+
+### Symptoms
+
+- A request fails during the rollout and succeeds when repeated.
+- A key is missing from key lists.
+
+### Diagnosis
+
+```bash
+kubectl -n api-keys rollout status deploy/api-keys
+kubectl -n api-keys get pods \
+  -o custom-columns=NAME:.metadata.name,IMAGE:.spec.containers[0].image
+helm get values cassandra -n cassandra-system -a -o json \
+  | jq -r .cassandra.dbUser.password \
+  | kubectl -n cassandra-system exec -i cassandra-0 -c cassandra -- \
+    sh -c '/opt/cassandra/bin/cqlsh -u cassandra -p "$(cat)" localhost -e "$0"' \
+    "SELECT record_key FROM api_keys_api.row_update_lock WHERE table_name = 'keys_by_account_index_copy' AND record_key = 'completed';"
+```
+
+### Fix
+
+- Failures during the rollout: wait until `rollout status` completes and every
+  pod shows the new image, then repeat the request.
+- Missing keys: a pod from the old version created them. Replace every old pod,
+  then wait for the next migration run (every 5 minutes by default) and list
+  the keys again.
 
 ## Failure: Gateway Endpoint Changed
 

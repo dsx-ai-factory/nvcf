@@ -23,6 +23,7 @@ package server
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -49,9 +50,9 @@ import (
 	"k8s.io/client-go/kubernetes"
 	sigsyaml "sigs.k8s.io/yaml"
 
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvsnap/internal/checkpointstore"
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvsnap/internal/db"
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvsnap/internal/metrics"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/checkpointstore"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/db"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/metrics"
 )
 
 var (
@@ -67,9 +68,8 @@ var (
 
 // Config holds server configuration.
 type Config struct {
-	Address      string
-	AgentPort    int    // Port of nvsnap-agent on nodes (default: 8081)
-	BlobstoreURL string // Base URL of nvsnap-blobstore (default: in-cluster service)
+	Address   string
+	AgentPort int // Port of nvsnap-agent on nodes (default: 8081)
 	// ManifestNamespace is where the agent's ConfigMapBackend writes
 	// rootfs capture manifest CMs. The agent writes them in its own
 	// namespace (nvsnap-system), NOT the source pod's namespace, so
@@ -85,6 +85,9 @@ type Config struct {
 	// unchanged. Read from NVSNAP_AGENT_TOKEN, which the chart projects
 	// from the nvsnap-agent-token Secret.
 	AgentToken string
+	// AgentNamespace is the namespace the agent DaemonSet runs in, where a
+	// peer URL's agent pod is looked up. Empty: ManifestNamespace.
+	AgentNamespace string
 }
 
 // Server is the K8s-aware NVSNAP API server.
@@ -108,9 +111,6 @@ type Server struct {
 func New(cfg Config, kubeClient kubernetes.Interface, dynClient dynamic.Interface, catalog *db.DB) *Server {
 	if cfg.AgentPort == 0 {
 		cfg.AgentPort = 8081
-	}
-	if cfg.BlobstoreURL == "" {
-		cfg.BlobstoreURL = "http://nvsnap-blobstore.nvsnap-system.svc.cluster.local:9000"
 	}
 	if cfg.ManifestNamespace == "" {
 		cfg.ManifestNamespace = "nvsnap-system"
@@ -221,7 +221,7 @@ func (s *Server) setupRoutes() {
 	api.HandleFunc("/checkpoints/{id}/peers", s.listPeersCheckpoint).Methods("GET")
 	// Phase 5d.2: agent registers a checkpoint in the catalog after
 	// a direct API-driven capture. Anchors all later catalog ops
-	// (peer-add, blob-uploaded, sources routing).
+	// (peer-add, sources routing).
 	api.HandleFunc("/checkpoints/register", s.registerCheckpoint).Methods("POST")
 	// nvsnap#59: content-addressed lookup. NVCA's Hook A POSTs the
 	// canonical workload identity (imageRef + modelID + flags +
@@ -229,10 +229,6 @@ func (s *Server) setupRoutes() {
 	// Returns matches sorted freshest-first. Indexed by hash + image_ref
 	// in the catalog DB.
 	api.HandleFunc("/checkpoints/lookup", s.lookupCheckpoint).Methods("POST")
-	// Phase 5d.2: agent uploader reports successful blob-store upload.
-	// Sets the s3_uri column so /sources can return it as the tier-3
-	// fallback for cross-node restore.
-	api.HandleFunc("/checkpoints/{id}/blob-uploaded", s.blobUploadedCheckpoint).Methods("POST")
 	// nvsnap#63 / nvsnap#76: agent-driven L2 PVC state machine. The
 	// PerCapturePVCBackend on the agent walks pending → writing →
 	// snapshotting → ready (or → failed) and POSTs each transition
@@ -297,11 +293,6 @@ func (s *Server) setupRoutes() {
 	api.HandleFunc("/demo/manifest", s.demoManifest).Methods("GET")
 	api.HandleFunc("/demo/test-pods", s.demoCleanTestPods).Methods("DELETE")
 
-	// Blobstore: proxy aggregation endpoints from nvsnap-blobstore for
-	// the UI. Read-only; raw blob/manifest endpoints are not exposed.
-	api.HandleFunc("/blobstore/stats", s.blobstoreStats).Methods("GET")
-	api.HandleFunc("/blobstore/captures", s.blobstoreListCaptures).Methods("GET")
-
 	// Middleware (applied to matched routes)
 	s.router.Use(metrics.InstrumentRoute())
 	s.router.Use(s.loggingMiddleware)
@@ -352,8 +343,22 @@ func (s *Server) Run(ctx context.Context) error {
 		Namespace:  captureManifestNamespace,
 		Interval:   30 * time.Second,
 		Log:        s.log.WithField("subsys", "reconciler"),
+		Elections:  s.electionReleaser(),
 	}
 	go rec.Run(ctx)
+
+	// One NvsnapFunction per function version the capture records name:
+	// which functions are cached, readable by kubectl.
+	if s.kubeClient != nil && s.dynClient != nil {
+		functions := &FunctionStatus{
+			KubeClient: s.kubeClient,
+			DynClient:  s.dynClient,
+			Namespace:  captureManifestNamespace,
+			Log:        s.log.WithField("subsys", "function-status"),
+			Restores:   newRestoreTracker(),
+		}
+		go functions.Run(ctx)
+	}
 
 	go func() {
 		<-ctx.Done()
@@ -1007,7 +1012,7 @@ func (s *Server) deleteCheckpoint(w http.ResponseWriter, r *http.Request) {
 	// checkpoint still exists -- answering 404 would claim it is gone.
 	// CatalogRetained separates the two.
 	if !result.AnySuccess && !result.CatalogRetained {
-		s.writeError(w, http.StatusNotFound, "checkpoint not found in any tier (agent, peers, blobstore, catalog)")
+		s.writeError(w, http.StatusNotFound, "checkpoint not found in any tier (agent, peers, catalog)")
 		return
 	}
 
@@ -1083,7 +1088,6 @@ func (s *Server) deleteCheckpointByHash(w http.ResponseWriter, r *http.Request) 
 type cascadeDeleteResult struct {
 	OriginAgents int // count of agent host paths DELETE-d successfully (origin + peers merged)
 	PeerAgents   int // back-compat audit detail — peers subset of OriginAgents
-	Blobstores   int // count of blobstore captures DELETE-d (per row)
 	CRDsDeleted  int // count of GPUCheckpoint CRDs deleted (per row)
 	CatalogRows  int // count of catalog rows deleted (one per sibling sharing the hash)
 	L2PVCs       int // count of L2 PVCs deleted (rox + rwx, per hash)
@@ -1115,9 +1119,6 @@ func (r *cascadeDeleteResult) Summary() string {
 	parts := []string{}
 	if r.OriginAgents > 0 {
 		parts = append(parts, fmt.Sprintf("%d agent path(s)", r.OriginAgents))
-	}
-	if r.Blobstores > 0 {
-		parts = append(parts, fmt.Sprintf("%d blobstore capture(s)", r.Blobstores))
 	}
 	if r.CRDsDeleted > 0 {
 		parts = append(parts, fmt.Sprintf("%d GPUCheckpoint CRD(s)", r.CRDsDeleted))
@@ -1314,28 +1315,7 @@ func (s *Server) cascadeDeletePerRow(
 		}
 	}
 
-	// 2. Blobstore capture for this row's agentID. CAS refcount on
-	//    shared blobs drops to zero only when every sibling row's
-	//    capture has been deleted; that's why this runs per row.
-	if s.config.BlobstoreURL != "" {
-		url := fmt.Sprintf("%s/v1/capture/%s", s.config.BlobstoreURL, urlPathEscape(agentID))
-		req, _ := http.NewRequestWithContext(ctx, http.MethodDelete, url, http.NoBody)
-		if resp, err := client.Do(req); err == nil {
-			_ = resp.Body.Close()
-			if resp.StatusCode == http.StatusNoContent {
-				result.Blobstores++
-				result.AnySuccess = true
-			} else if resp.StatusCode != http.StatusNotFound {
-				result.Errors = append(result.Errors,
-					fmt.Sprintf("blobstore DELETE %s returned %d", agentID, resp.StatusCode))
-			}
-		} else {
-			result.Errors = append(result.Errors,
-				"blobstore DELETE "+agentID+" failed: "+err.Error())
-		}
-	}
-
-	// 3. GPUCheckpoint CRD — per row. NotFound is fine (CRD already
+	// 2. GPUCheckpoint CRD — per row. NotFound is fine (CRD already
 	//    evicted, or never created — agent-register rows have no CRD).
 	if row.Namespace != "" {
 		err := s.dynClient.Resource(checkpointGVR).Namespace(row.Namespace).
@@ -1394,22 +1374,81 @@ func (s *Server) deleteL2Artifacts(ctx context.Context, namespace, hash string, 
 	snapName := "snap-" + short
 	leaseName := "nvsnap-promote-" + short
 
-	for _, name := range []string{roxName, rwxName} {
-		err := s.kubeClient.CoreV1().PersistentVolumeClaims(namespace).
-			Delete(ctx, name, metav1.DeleteOptions{})
-		switch {
-		case err == nil:
-			result.L2PVCs++
-			result.AnySuccess = true
-		case apierrors.IsNotFound(err):
-			// already gone
-		default:
-			result.Errors = append(result.Errors,
-				fmt.Sprintf("L2 PVC %s/%s DELETE: %v", namespace, name, err))
-		}
+	// The L2 storage class keeps volumes (reclaim Retain), so a deleted
+	// claim leaves its PV Released with the storage still allocated. Find
+	// the volumes provisioned for the two claims (a rox restored from a
+	// snapshot, an unpromoted writer's) while the claims still name them:
+	// once a claim is gone a retry could not find its volume. On any
+	// failure the claims stay, and the catalog row with them (the cascade
+	// keeps rows when a tier fails), so the delete can be retried.
+	roxVolumes, err := s.l2ProvisionedVolumes(ctx, namespace, roxName)
+	if err != nil {
+		result.Errors = append(result.Errors, fmt.Sprintf("L2 volumes of %s: %v; claims kept for a retry", short, err))
+		return
+	}
+	rwxVolumes, err := s.l2ProvisionedVolumes(ctx, namespace, rwxName)
+	if err != nil {
+		result.Errors = append(result.Errors, fmt.Sprintf("L2 volumes of %s: %v; claims kept for a retry", short, err))
+		return
+	}
+	// A rox bound to a provisioned volume is a snapshot clone, never a
+	// shared primary (a shared rox binds to a view): hand it back now.
+	if !s.reclaimAndDeleteL2Claim(ctx, namespace, short, roxName, roxVolumes, result) {
+		return
 	}
 
-	err := s.dynClient.Resource(volumeSnapshotGVR).Namespace(namespace).
+	// A shared-volume promote leaves more than the two claims: rox claims
+	// minted in other namespaces (labelled by hash), the static view PVs
+	// over the writer's volume, and that volume's primary PV, kept Retain
+	// so the views outlive the writer claim. The promoter's own delete
+	// removes the claims and views and hands the primary back once none is
+	// left; it does nothing for a hash that was never promoted this way.
+	//
+	// It runs before the writer's volume is handed back: the writer claim
+	// may still be bound to the primary (the promote could not delete it)
+	// while a view in another namespace still mounts that volume. Until
+	// the promoter reports every view gone, nothing more is set to Delete
+	// and the writer claim stays, so the error keeps the row for a retry.
+	//
+	// The promoter's delete also removes the rox claims EnsureClaim cloned
+	// from the snapshot in other namespaces; each holds a provisioned
+	// volume under the same Retain class. Hand those back first, while
+	// the claims still name them; on a failure keep every claim.
+	//
+	// Another namespace can hold its own promote of the hash (a capture of
+	// the same content there). Its claims, views and volumes are not this
+	// record's: the promoter leaves them, and the clones too, since a
+	// clone does not say which promote's snapshot it came from.
+	promoter := &checkpointstore.SharedVolumePromoter{KubeClient: s.kubeClient}
+	elsewhere, err := promoter.PromotedElsewhere(ctx, hash, namespace)
+	if err != nil {
+		result.Errors = append(result.Errors, fmt.Sprintf("L2 promotes of %s: %v; claims kept for a retry", short, err))
+		return
+	}
+	if len(elsewhere) == 0 {
+		if err := s.reclaimL2ClonesElsewhere(ctx, namespace, hash); err != nil {
+			result.Errors = append(result.Errors, fmt.Sprintf("L2 clones of %s: %v; claims kept for a retry", short, err))
+			return
+		}
+	}
+	if err := promoter.Delete(ctx, hash, namespace); err != nil {
+		result.Errors = append(result.Errors, fmt.Sprintf("L2 shared volume %s: %v; writer volume kept for a retry", short, err))
+		return
+	}
+	if !s.reclaimAndDeleteL2Claim(ctx, namespace, short, rwxName, rwxVolumes, result) {
+		return
+	}
+
+	// The promoter finds a primary through a view or its reclaim-pending
+	// label. A primary of a delete interrupted before either was in place
+	// still names, once Released, the claim it was bound to: hand it back
+	// by that too. Safe only here, after the promoter found no view of the
+	// hash left.
+	if err := s.reclaimReleasedL2Volumes(ctx, namespace, short, rwxName, roxName); err != nil {
+		result.Errors = append(result.Errors, fmt.Sprintf("L2 released volumes of %s: %v", short, err))
+	}
+
+	err = s.dynClient.Resource(volumeSnapshotGVR).Namespace(namespace).
 		Delete(ctx, snapName, metav1.DeleteOptions{})
 	switch {
 	case err == nil:
@@ -1432,6 +1471,32 @@ func (s *Server) deleteL2Artifacts(ctx context.Context, namespace, hash string, 
 		result.Errors = append(result.Errors,
 			fmt.Sprintf("L2 Lease %s/%s DELETE: %v", namespace, leaseName, err))
 	}
+}
+
+// reclaimAndDeleteL2Claim hands the claim's provisioned volumes back to
+// their provisioner (reclaim Delete, marked reclaim-pending with the
+// checkpoint's short hash: see checkpointstore.ReclaimVolume) and then
+// deletes the claim. A failed reclaim keeps the claim, the only pointer to
+// its volume, and reports false so the caller stops and the delete is
+// retried.
+func (s *Server) reclaimAndDeleteL2Claim(ctx context.Context, namespace, short, claim string, volumes []string, result *cascadeDeleteResult) bool {
+	for _, pv := range volumes {
+		if err := reclaimL2Volume(ctx, s.kubeClient, pv, types.NamespacedName{Namespace: namespace, Name: claim}, short, s.log); err != nil {
+			result.Errors = append(result.Errors, fmt.Sprintf("L2 PV %s reclaim: %v; claim %s kept for a retry", pv, err, claim))
+			return false
+		}
+	}
+	err := s.kubeClient.CoreV1().PersistentVolumeClaims(namespace).Delete(ctx, claim, metav1.DeleteOptions{})
+	switch {
+	case err == nil:
+		result.L2PVCs++
+		result.AnySuccess = true
+	case apierrors.IsNotFound(err):
+		// already gone
+	default:
+		result.Errors = append(result.Errors, fmt.Sprintf("L2 PVC %s/%s DELETE: %v", namespace, claim, err))
+	}
+	return true
 }
 
 func (s *Server) deleteOnAgentNode(ctx context.Context, client *http.Client, nodeName, ckptID string) bool {
@@ -1796,40 +1861,35 @@ func (s *Server) runRestore(name, namespace, nodeName, checkpointID, newPodName 
 		_ = s.catalog.UpdateRestoreStatus(name, "Failed", newPodName, err.Error())
 		return
 	}
-	containerID := ""
-	if len(placeholderPod.Status.ContainerStatuses) > 0 {
-		cid := placeholderPod.Status.ContainerStatuses[0].ContainerID
-		containerID = strings.TrimPrefix(cid, "containerd://")
-	}
-
-	// Step 5: Trigger restore
-	log.Info("Triggering restore in placeholder pod")
-	triggerReq, _ := json.Marshal(map[string]interface{}{
-		"checkpointId":           checkpointID,
-		"placeholderContainerId": containerID,
+	log.Info("Restoring into placeholder pod")
+	restoreReq, _ := json.Marshal(map[string]interface{}{
+		"checkpointId":         checkpointID,
+		"newPodName":           newPodName,
+		"placeholderPodName":   placeholderPod.Name,
+		"placeholderNamespace": placeholderPod.Namespace,
 	})
-	triggerHTTPReq, err := http.NewRequestWithContext(ctx, http.MethodPost,
-		fmt.Sprintf("http://%s:%d/v1/restore/trigger", ip, s.config.AgentPort),
-		bytes.NewReader(triggerReq))
+	restoreHTTPReq, err := http.NewRequestWithContext(ctx, http.MethodPost,
+		fmt.Sprintf("http://%s:%d/v1/restore", ip, s.config.AgentPort),
+		bytes.NewReader(restoreReq))
 	if err != nil {
-		log.WithError(err).Error("Trigger restore build failed")
+		log.WithError(err).Error("Restore request build failed")
 		s.updateRestoreCRD(ctx, name, namespace, "Failed", newPodName, err.Error())
 		_ = s.catalog.UpdateRestoreStatus(name, "Failed", newPodName, err.Error())
 		return
 	}
-	triggerHTTPReq.Header.Set("Content-Type", "application/json")
-	resp2, err := s.httpClient.Do(triggerHTTPReq)
+	restoreHTTPReq.Header.Set("Content-Type", "application/json")
+	resp2, err := s.httpClient.Do(restoreHTTPReq)
 	if err != nil {
-		log.WithError(err).Error("Trigger restore failed")
+		log.WithError(err).Error("Restore request failed")
 		s.updateRestoreCRD(ctx, name, namespace, "Failed", newPodName, err.Error())
 		_ = s.catalog.UpdateRestoreStatus(name, "Failed", newPodName, err.Error())
 		return
 	}
 	defer func() { _ = resp2.Body.Close() }()
-	triggerBody, _ := io.ReadAll(resp2.Body)
+	restoreBody, _ := io.ReadAll(resp2.Body)
 	if resp2.StatusCode != http.StatusOK {
-		s.updateRestoreCRD(ctx, name, namespace, "Failed", newPodName, string(triggerBody))
-		_ = s.catalog.UpdateRestoreStatus(name, "Failed", newPodName, string(triggerBody))
+		s.updateRestoreCRD(ctx, name, namespace, "Failed", newPodName, string(restoreBody))
+		_ = s.catalog.UpdateRestoreStatus(name, "Failed", newPodName, string(restoreBody))
 		return
 	}
 
@@ -2425,36 +2485,6 @@ func (s *Server) listAuditLog(w http.ResponseWriter, r *http.Request) {
 	s.writeJSON(w, http.StatusOK, map[string]any{"entries": entries, "count": len(entries)})
 }
 
-// --- Blobstore proxy ---
-
-func (s *Server) blobstoreStats(w http.ResponseWriter, r *http.Request) {
-	s.proxyBlobstore(w, r, "/v1/stats")
-}
-
-func (s *Server) blobstoreListCaptures(w http.ResponseWriter, r *http.Request) {
-	s.proxyBlobstore(w, r, "/v1/captures")
-}
-
-// proxyBlobstore forwards a GET to nvsnap-blobstore and streams the
-// response body back. Read-only — UI only consumes aggregation
-// endpoints, not raw blob/manifest reads.
-func (s *Server) proxyBlobstore(w http.ResponseWriter, r *http.Request, path string) {
-	req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, s.config.BlobstoreURL+path, http.NoBody)
-	if err != nil {
-		s.writeError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	resp, err := s.httpClient.Do(req)
-	if err != nil {
-		s.writeError(w, http.StatusBadGateway, "blobstore unreachable: "+err.Error())
-		return
-	}
-	defer func() { _ = resp.Body.Close() }()
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(resp.StatusCode)
-	_, _ = io.Copy(w, resp.Body)
-}
-
 // --- HTTP helpers ---
 
 func (s *Server) writeJSON(w http.ResponseWriter, status int, data interface{}) {
@@ -2495,4 +2525,25 @@ func (s *Server) corsMiddleware(next http.Handler) http.Handler {
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+// electionReleaser is the follower release/evict helper for the
+// one-downloader election. nil kube client (tests, offline) yields a
+// releaser whose methods are no-ops.
+func (s *Server) electionReleaser() *electionReleaser {
+	r := &electionReleaser{
+		kube:    s.kubeClient,
+		leaseNS: captureManifestNamespace,
+		log:     s.log.WithField("subsys", "election"),
+	}
+	if s.catalog != nil {
+		r.promoteState = func(hash string) (string, error) {
+			state, _, err := s.catalog.GetPVCPromoteStateByHash(hash)
+			if errors.Is(err, sql.ErrNoRows) {
+				return "", nil
+			}
+			return state, err
+		}
+	}
+	return r
 }

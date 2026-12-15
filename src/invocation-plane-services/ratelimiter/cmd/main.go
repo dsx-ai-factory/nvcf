@@ -28,25 +28,51 @@ import (
 	"os/signal"
 	"reflect"
 	"syscall"
+	"time"
 
+	_ "github.com/KimMachineGun/automemlimit"
 	"github.com/grpc-ecosystem/go-grpc-middleware/v2/interceptors/logging"
 	olricConfig "github.com/olric-data/olric/config"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
 	"go.uber.org/zap"
+	"google.golang.org/grpc"
 
-	"github.com/NVIDIA/nvcf/src/libraries/go/lib/pkg/nvkit/config"
-	"github.com/NVIDIA/nvcf/src/libraries/go/lib/pkg/nvkit/logs"
-	"github.com/NVIDIA/nvcf/src/libraries/go/lib/pkg/nvkit/tracing"
-	golibversion "github.com/NVIDIA/nvcf/src/libraries/go/lib/pkg/version"
+	"github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/nvkit/config"
+	"github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/nvkit/logs"
+	"github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/nvkit/tracing"
+	golibversion "github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/version"
 
 	"ratelimiter"
 )
 
+// Bounded so the deferred Olric leave in RateLimiter.Close still runs before the
+// termination grace period expires.
+const grpcDrainTimeout = 10 * time.Second
+
+func stopGrpcServer(server *grpc.Server, drainTimeout time.Duration) {
+	drained := make(chan struct{})
+	go func() {
+		server.GracefulStop()
+		close(drained)
+	}()
+
+	select {
+	case <-drained:
+		zap.L().Info("grpc server drained", zap.String("operation", "grpc_drain"))
+	case <-time.After(drainTimeout):
+		// Not waiting on drained: a handler that ignores context cancellation
+		// keeps GracefulStop blocked even after Stop.
+		server.Stop()
+		zap.L().Warn("grpc drain timed out, forced shutdown to preserve the olric leave",
+			zap.String("operation", "grpc_drain"), zap.Duration("timeout", drainTimeout))
+	}
+}
+
 func main() {
 	setupLogger()
-	setupMetrics()
+	setupMetrics(metricsAddr)
 	setupPprof()
 	rootCmd := NewRootCommand()
 	err := rootCmd.Execute()
@@ -62,13 +88,24 @@ func setupLogger() *logs.ZapLogger {
 	return zapLogger
 }
 
-func setupMetrics() {
+const metricsAddr = "0.0.0.0:7776"
+
+// olricStatsAddr serves the on-demand DMap scan. It binds to loopback so the
+// scan is reachable only from inside the pod, for example via
+// kubectl port-forward.
+const olricStatsAddr = "127.0.0.1:6061"
+
+// pprofAddr serves the unauthenticated profiling endpoints. It binds to
+// loopback for the same reason as olricStatsAddr.
+const pprofAddr = "127.0.0.1:6060"
+
+func setupMetrics(addr string) {
 	mux := http.NewServeMux()
 	mux.Handle("/metrics", promhttp.Handler())
 	go func() {
-		err := http.ListenAndServe("0.0.0.0:7776", mux)
+		err := http.ListenAndServe(addr, mux)
 		if err != nil {
-
+			zap.L().Error("metrics server failed", zap.Error(err))
 		}
 	}()
 }
@@ -77,8 +114,8 @@ func setupPprof() {
 	pprofMux := http.NewServeMux()
 	pprofMux.HandleFunc("/debug/pprof/", http.DefaultServeMux.ServeHTTP)
 	go func() {
-		zap.L().Info("Starting pprof server on :6060")
-		err := http.ListenAndServe("0.0.0.0:6060", pprofMux)
+		zap.L().Info("Starting pprof server", zap.String("addr", pprofAddr))
+		err := http.ListenAndServe(pprofAddr, pprofMux)
 		if err != nil {
 			zap.L().Error("pprof server failed", zap.Error(err))
 		}
@@ -97,8 +134,8 @@ func setupOlricStats(rateLimiter *ratelimiter.RateLimiter) {
 	olricMux.HandleFunc("/debug/olric/keys", ratelimiter.OlricStatsHandler(store.GetDMap(), "limiter"))
 
 	go func() {
-		zap.L().Info("Starting Olric stats server on :6061")
-		err := http.ListenAndServe("0.0.0.0:6061", olricMux)
+		zap.L().Info("Starting Olric stats server", zap.String("addr", olricStatsAddr))
+		err := http.ListenAndServe(olricStatsAddr, olricMux)
 		if err != nil {
 			zap.L().Error("Olric stats server failed", zap.Error(err))
 		}
@@ -244,7 +281,7 @@ func NewRootCommand() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			defer baseServer.GracefulStop()
+			defer stopGrpcServer(baseServer, grpcDrainTimeout)
 			grpcErrChan := make(chan error, 1)
 			go func() {
 				if err := baseServer.Serve(grpcListener); err != nil {

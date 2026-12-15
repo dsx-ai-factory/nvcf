@@ -195,6 +195,29 @@ render_router() {
     >"$manifests_file"
 }
 
+render_default_router() {
+  local case_name="$1"
+  local values_file="$work_dir/$case_name.router-values.yaml"
+  local manifests_file="$work_dir/$case_name.router-manifests.yaml"
+  local router_chart="$stack_dir/../../helm/llm-request-router/llm-request-router"
+
+  HELMFILE_ENV=base HELMFILE_CACHE_HOME="$work_dir/helmfile-cache" helmfile \
+    --file "$stack_dir/helmfile.d/02-core.yaml.gotmpl" \
+    --environment default \
+    --selector name=llm-request-router \
+    --chart "$router_chart" \
+    --skip-deps \
+    "${core_state_values[@]}" \
+    --state-values-set addons.llm.enabled=true \
+    write-values \
+    --output-file-template "$values_file" >/dev/null
+
+  helm template llm-request-router "$router_chart" \
+    --namespace nvcf \
+    --values "$values_file" \
+    >"$manifests_file"
+}
+
 expect_external_router() {
   local case_name="$1"
   local issuer_kind="$2"
@@ -241,7 +264,10 @@ expect_external_router() {
 }
 
 # existingSecret mode cannot reuse render_router: that helper always passes
-# dnsNames, which this mode rejects as a mixed-ownership conflict.
+# managed issuance values, which this mode rejects as a mixed-ownership
+# conflict. This helper models the stable base profile, whose unchanged managed
+# defaults are tolerated because Helmfile cannot reliably clear inherited
+# values to empty values.
 render_existing_secret_router() {
   local case_name="$1"
   shift
@@ -302,7 +328,7 @@ expect_existing_secret_router() {
   fi
 
   local mounted_secret
-  mounted_secret="$(yq -rN 'select(.kind == "StatefulSet") | .spec.template.spec.volumes[] | select(.name == "stargate-tls") | .secret.secretName' "$manifests_file" | head -1)"
+  mounted_secret="$(yq -rN 'select((.kind == "Deployment" or .kind == "StatefulSet") and .metadata.name == "llm-request-router") | .spec.template.spec.volumes[] | select(.name == "stargate-tls") | .secret.secretName' "$manifests_file" | head -1)"
   test "$mounted_secret" = "$secret_name" ||
     fail "$case_name mounted secret $mounted_secret, expected $secret_name"
 
@@ -323,7 +349,6 @@ expect_managed_router() {
   local certificate_file="$work_dir/$case_name.certificate.yaml"
   local router_overrides=(
     --state-values-set-string addons.llm.pki.allowedDomains=nvcf.svc.cluster.local
-    --state-values-set-string addons.llm.pki.image.tag=test
   )
 
   if test "$manage_mode" = "explicit"; then
@@ -343,8 +368,10 @@ expect_managed_router() {
     fail "$case_name did not render the managed ClusterIssuer kind"
   grep -Fq "name: \"$issuer_name\"" "$certificate_file" ||
     fail "$case_name did not render ClusterIssuer name $issuer_name"
-  grep -Fq 'name: addons-llm-migrations' "$manifests_file" ||
-    fail "$case_name did not render the managed OpenBao provisioning hook"
+  # The openbao-server migration is the only writer of the signing role.
+  if grep -Fq 'name: addons-llm-migrations' "$manifests_file"; then
+    fail "$case_name rendered the router's OpenBao provisioning hook"
+  fi
   grep -Fq -- '--tls-cert-path=/etc/stargate/tls/tls.crt' "$manifests_file" ||
     fail "$case_name did not enable the request-router TLS certificate"
   if grep -Fq -- '--quic-insecure' "$manifests_file"; then
@@ -361,22 +388,67 @@ expect_enabled llm-disabled false
 # Case 2: LLM enabled, PKI disabled.
 render_list pki-disabled \
   --state-values-set addons.llm.enabled=true \
+  --state-values-set addons.llm.pki.enabled=false \
   --state-values-set addons.llm.pki.clusterIssuer.enabled=true
 expect_enabled pki-disabled false
 
-# Case 3: LLM and PKI enabled with the default managed ClusterIssuer.
+# Case 3: enabling LLM with no PKI overrides must select the managed issuer and
+# render an identity that covers both the stable and per-pod router names.
+render_list secure-defaults \
+  --state-values-set addons.llm.enabled=true
+expect_enabled secure-defaults true
+render_default_router secure-defaults
+secure_defaults_manifests="$work_dir/secure-defaults.router-manifests.yaml"
+secure_defaults_issuer_kind="$(
+  yq ea -r 'select(.kind == "Certificate") | .spec.issuerRef.kind' \
+    "$secure_defaults_manifests"
+)"
+secure_defaults_issuer_name="$(
+  yq ea -r 'select(.kind == "Certificate") | .spec.issuerRef.name' \
+    "$secure_defaults_manifests"
+)"
+test "$secure_defaults_issuer_kind" = "ClusterIssuer" ||
+  fail "secure defaults did not render Certificate issuer kind ClusterIssuer"
+test "$secure_defaults_issuer_name" = "nvcf-openbao-pki" ||
+  fail "secure defaults did not render Certificate issuer name nvcf-openbao-pki"
+secure_defaults_dns_names="$(
+  yq ea -r 'select(.kind == "Certificate") | .spec.dnsNames[]' \
+    "$secure_defaults_manifests"
+)"
+test "$secure_defaults_dns_names" = "$(printf '%s\n%s' \
+  'llm-request-router.nvcf.svc.cluster.local' \
+  '*.llm-request-router-headless.nvcf.svc.cluster.local')" ||
+  fail "secure defaults did not render the stable and per-pod request-router DNS names"
+if grep -Fq 'name: addons-llm-migrations' "$secure_defaults_manifests"; then
+  fail "secure defaults rendered the router's OpenBao provisioning hook"
+fi
+if grep -Fq -- '--quic-insecure' "$secure_defaults_manifests"; then
+  fail "secure defaults enabled insecure request-router transport"
+fi
+
+# Case 4: LLM and PKI explicitly enabled with the default managed ClusterIssuer.
 managed_defaults=(
   --state-values-set addons.llm.enabled=true
   --state-values-set addons.llm.pki.enabled=true
 )
 render_list managed-defaults "${managed_defaults[@]}"
 expect_enabled managed-defaults true
-jq -e '
+# Read the pinned chart version from its release declaration rather than
+# hardcoding it, so this check does not need updating every time the pin
+# is bumped.
+nvcf_pki_chart_version="$(
+  awk '/^  - name: nvcf-pki$/ { found = 1 }
+       found && /^    version:/ { sub(/^    version: */, ""); print; exit }' \
+    "$stack_dir/helmfile.d/01-dependencies.yaml.gotmpl"
+)"
+test -n "$nvcf_pki_chart_version" ||
+  fail "could not read the pinned nvcf-pki chart version from 01-dependencies.yaml.gotmpl"
+jq -e --arg version "$nvcf_pki_chart_version" '
   any(.[];
     .name == "nvcf-pki" and
     .namespace == "cert-manager" and
     .chart == "nvcf/helm-nvcf-pki" and
-    .version == "0.1.0" and
+    .version == $version and
     .enabled == true and
     .installed == true
   )
@@ -587,7 +659,6 @@ render_list cluster-issuer-bool-true \
 expect_enabled cluster-issuer-bool-true true
 render_router cluster-issuer-bool-true \
   --state-values-set-string addons.llm.pki.allowedDomains=nvcf.svc.cluster.local \
-  --state-values-set-string addons.llm.pki.image.tag=test \
   --state-values-file "$explicit_true_file"
 expect_no_dangling_issuer cluster-issuer-bool-true false
 
@@ -609,8 +680,7 @@ expect_no_dangling_issuer cluster-issuer-bool-false true
 render_list omitted-cluster-issuer "${managed_defaults[@]}"
 expect_enabled omitted-cluster-issuer true
 render_router omitted-cluster-issuer \
-  --state-values-set-string addons.llm.pki.allowedDomains=nvcf.svc.cluster.local \
-  --state-values-set-string addons.llm.pki.image.tag=test
+  --state-values-set-string addons.llm.pki.allowedDomains=nvcf.svc.cluster.local
 expect_no_dangling_issuer omitted-cluster-issuer false
 
 # A valid custom external issuer must remain supported end to end.
@@ -640,7 +710,6 @@ expect_enabled managed-external-cert-manager true
 render_router managed-external-cert-manager \
   --state-values-set certManager.enabled=false \
   --state-values-set-string addons.llm.pki.allowedDomains=nvcf.svc.cluster.local \
-  --state-values-set-string addons.llm.pki.image.tag=test \
   --state-values-file "$explicit_true_file"
 expect_no_dangling_issuer managed-external-cert-manager false
 
@@ -661,7 +730,6 @@ render_list_all managed-defaults-all \
   --state-values-set addons.llm.enabled=true \
   --state-values-set addons.llm.pki.enabled=true \
   --state-values-set-string addons.llm.pki.allowedDomains=nvcf.svc.cluster.local \
-  --state-values-set-string addons.llm.pki.image.tag=test \
   "${router_dns_names[@]}"
 expect_declared_all managed-defaults-all 1
 
@@ -707,9 +775,9 @@ expect_router_failure existing-secret-managed-issuer \
   --state-values-set addons.llm.pki.clusterIssuer.enabled=true
 
 expect_router_failure existing-secret-dns-names \
-  'addons.llm.pki.dnsNames applies only to a stack-issued Certificate and must be empty when addons.llm.pki.mode is existingSecret' \
+  'addons.llm.pki.dnsNames applies only to a stack-issued Certificate; only the unchanged stable-base defaults are allowed when addons.llm.pki.mode is existingSecret' \
   --state-values-set-string addons.llm.pki.secretName=operator-quic-tls \
-  --state-values-set-string 'addons.llm.pki.dnsNames[0]=llm-request-router.nvcf.svc.cluster.local'
+  --state-values-set-string 'addons.llm.pki.dnsNames[0]=custom-router.example.invalid'
 
 expect_router_failure existing-secret-scalar-dns-names \
   'addons.llm.pki.dnsNames must be a list when addons.llm.pki.mode is existingSecret' \
@@ -717,9 +785,47 @@ expect_router_failure existing-secret-scalar-dns-names \
   --state-values-set-string addons.llm.pki.dnsNames=llm-request-router.nvcf.svc.cluster.local
 
 expect_router_failure existing-secret-allowed-domains \
-  'addons.llm.pki.allowedDomains constrains the managed OpenBao signing role only and must be empty when addons.llm.pki.mode is existingSecret' \
+  'addons.llm.pki.allowedDomains constrains the managed OpenBao signing role; only the unchanged stable-base default is allowed when addons.llm.pki.mode is existingSecret' \
   --state-values-set-string addons.llm.pki.secretName=operator-quic-tls \
   --state-values-set-string addons.llm.pki.allowedDomains=nvcf.svc.cluster.local
+
+# allowedDomains is optional in existingSecret mode, but any supplied value
+# other than the inherited stable-base string must fail rather than being
+# silently treated as absent by template truthiness.
+existing_secret_allowed_domains_error='addons.llm.pki.allowedDomains constrains the managed OpenBao signing role; only the unchanged stable-base default is allowed when addons.llm.pki.mode is existingSecret'
+expect_router_failure existing-secret-allowed-domains-false \
+  "$existing_secret_allowed_domains_error" \
+  --state-values-set-string addons.llm.pki.secretName=operator-quic-tls \
+  --state-values-file "$(pki_override existing-secret-allowed-domains-false <<'YAML'
+allowedDomains: false
+YAML
+)"
+
+expect_router_failure existing-secret-allowed-domains-zero \
+  "$existing_secret_allowed_domains_error" \
+  --state-values-set-string addons.llm.pki.secretName=operator-quic-tls \
+  --state-values-file "$(pki_override existing-secret-allowed-domains-zero <<'YAML'
+allowedDomains: 0
+YAML
+)"
+
+render_existing_secret_router existing-secret-allowed-domains-null \
+  --state-values-set openbao.enabled=false \
+  --state-values-set-string addons.llm.pki.secretName=operator-quic-tls \
+  --state-values-file "$(pki_override existing-secret-allowed-domains-null <<'YAML'
+allowedDomains: null
+YAML
+)" || fail "existing-secret allowedDomains null router render failed"
+expect_existing_secret_router existing-secret-allowed-domains-null operator-quic-tls
+
+render_existing_secret_router existing-secret-allowed-domains-default \
+  --state-values-set openbao.enabled=false \
+  --state-values-set-string addons.llm.pki.secretName=operator-quic-tls \
+  --state-values-file "$(pki_override existing-secret-allowed-domains-default <<'YAML'
+allowedDomains: cluster.local
+YAML
+)" || fail "existing-secret allowedDomains stable-base router render failed"
+expect_existing_secret_router existing-secret-allowed-domains-default operator-quic-tls
 
 # Without a Secret name the chart would silently leave the router on plaintext
 # QUIC, so the stack must fail at render instead.
@@ -733,5 +839,26 @@ expect_failure existing-secret-unknown-mode \
   --state-values-set addons.llm.enabled=true \
   --state-values-set addons.llm.pki.enabled=true \
   --state-values-set-string addons.llm.pki.mode=existingsecret
+
+# With the router hook off, the stack must reject certificate names the
+# signing role would refuse: names outside the allowed domains, and bare
+# allowed domains.
+expect_uncovered_dns_name() {
+  local case_name="$1"
+  local allowed_domains="$2"
+  local dns_name="$3"
+
+  if render_router "$case_name" \
+    --state-values-set-string "addons.llm.pki.allowedDomains=$allowed_domains" \
+    2>"$work_dir/$case_name.err"; then
+    fail "$case_name rendered successfully"
+  fi
+  grep -Fq "addons.llm.pki.dnsNames entry \"$dns_name\" is not covered by addons.llm.pki.allowedDomains \"$allowed_domains\"" "$work_dir/$case_name.err" ||
+    fail "$case_name did not reject $dns_name: $(tail -3 "$work_dir/$case_name.err")"
+}
+expect_uncovered_dns_name uncovered-dns-name example.com \
+  llm-request-router.nvcf.svc.cluster.local
+expect_uncovered_dns_name bare-dns-name llm-request-router.nvcf.svc.cluster.local \
+  llm-request-router.nvcf.svc.cluster.local
 
 echo "check-llm-pki-issuer: all checks passed"

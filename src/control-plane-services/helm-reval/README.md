@@ -2,7 +2,7 @@
 
 Helm ReVal HTTP service — render/validate API, `pkg/authorizers`, and related libraries.
 
-**Module:** `github.com/NVIDIA/nvcf/src/control-plane-services/helm-reval`
+**Module:** `github.com/dsx-ai-factory/nvcf/src/control-plane-services/helm-reval`
 
 ## Local Setup
 
@@ -104,8 +104,8 @@ Same as `/v1/validate` but also returns the rendered Kubernetes manifests.
 
 ### Authentication
 
-* **Header:** `Authorization: Bearer <token>`
-* **Required scopes:** `helmreval:validate` / `helmreval:render` (when using the `Local` authorizer)
+- **Header:** `Authorization: Bearer <token>`
+- **Required scopes:** `helmreval:validate` / `helmreval:render` (when using the `Local` authorizer)
 
 ## Authorization
 
@@ -143,6 +143,7 @@ make test-server
 ```
 
 This runs `test/test_server.sh`, which:
+
 1. Generates an ephemeral RSA keypair, starts a mock JWKS server on port `8888`, and signs a short-lived JWT carrying the required scopes
 2. Starts local helm (`:8282`) and image (`:8383`) registries via `make run-test-regs`
 3. Starts the reval server via `make run`
@@ -182,6 +183,33 @@ curl -X POST http://localhost:8080/v1/render \
     "validationPolicy": {"name":"Unrestricted","allowedExtraKubernetesTypes":[]}
   }'
 ```
+
+## OCI chart size limits
+
+Helm copies every chart blob and manifest of an OCI pull into memory, following
+nested manifests, and then reads the chart layer a second time. Each copy can
+use up to twice the content size. Helm also decodes the chart config, the
+Chart.yaml metadata as JSON, before it reads the chart layer, and decoding a
+crafted config can allocate about 60 times its size. To keep a pull from
+exhausting the pod memory limit, reval stops it before Helm buffers or decodes
+the excess and returns a validation error:
+
+| Setting | Environment variable | Default | Limit |
+|---|---|---|---|
+| `max-oci-chart-blob-bytes` | `REVAL_MAX_OCI_CHART_BLOB_BYTES` | 33554432 (32 MiB) | One blob, such as the chart layer |
+| `max-oci-chart-config-bytes` | `REVAL_MAX_OCI_CHART_CONFIG_BYTES` | 1048576 (1 MiB) | One Helm chart config blob, capped at the blob limit |
+| `max-oci-chart-pull-bytes` | `REVAL_MAX_OCI_CHART_PULL_BYTES` | 0 (blob limit plus config limit plus 1 MiB) | All blobs and manifests of one chart pull |
+
+A blob is a chart config when a manifest of the same pull lists its digest with
+the media type `application/vnd.cncf.helm.config.v1+json`. Response headers do
+not change this. Each manifest is also limited to 4 MiB, the ORAS default.
+
+The defaults keep the copies of one pull at or below about 136 MiB and the
+config decode below about 70 MiB. A rejection is logged once at warn level with
+the registry host, the limit and the size. The validation error and the logged
+fields never include the download URL, which can carry presigned credentials
+after a registry redirect. Other chart download errors have URL query strings
+removed before they are traced, logged or returned.
 
 ## Kubernetes
 

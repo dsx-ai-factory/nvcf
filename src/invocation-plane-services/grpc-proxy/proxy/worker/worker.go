@@ -6,7 +6,7 @@ Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
 You may obtain a copy of the License at
 
-	http://www.apache.org/licenses/LICENSE-2.0
+    http://www.apache.org/licenses/LICENSE-2.0
 
 Unless required by applicable law or agreed to in writing, software
 distributed under the License is distributed on an "AS IS" BASIS,
@@ -19,6 +19,7 @@ package worker
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -28,6 +29,7 @@ import (
 	"nvcf-grpc-proxy/proxy/metrics"
 	"nvcf-grpc-proxy/proxy/pool"
 	"nvcf-grpc-proxy/proxy/rp"
+	"os"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -38,15 +40,24 @@ import (
 )
 
 func NewWorkerConnection(requestId uuid.UUID, functionId, functionVersionId string, onActive, onInactive func()) *WorkerConnection {
+	tunnelCtx, endTunnel := context.WithCancel(context.Background())
 	return &WorkerConnection{
 		RequestId:         requestId,
 		FunctionId:        functionId,
 		FunctionVersionId: functionVersionId,
+		AttachmentId:      uuid.New(),
 		CreatedAt:         time.Now(),
 		connPopulated:     make(chan struct{}),
+		tunnelCtx:         tunnelCtx,
+		endTunnel:         endTunnel,
 		onActive:          onActive,
 		onInactive:        onInactive,
 	}
+}
+
+// TunnelContext is done once this tunnel has closed, from either side.
+func (w *WorkerConnection) TunnelContext() context.Context {
+	return w.tunnelCtx
 }
 
 // SetCloseOrigin records why this tunnel is being torn down. First writer
@@ -67,6 +78,19 @@ type WorkerConnection struct {
 	RequestId         uuid.UUID
 	FunctionId        string
 	FunctionVersionId string
+	// AttachmentId identifies this tunnel. A request ID can have several over a
+	// session's life, one per rejoin.
+	AttachmentId uuid.UUID
+	// CallerNcaId is set before the connection enters the cache and never after.
+	CallerNcaId string
+	// AcquisitionWait is how long the RPC that opened this connection asked
+	// to wait for a worker, when that is longer than consts.Timeout. Zero
+	// means consts.Timeout. Reported in logs and spans; the cache TTL enforces
+	// it. Set before the connection enters the cache and never after.
+	AcquisitionWait time.Duration
+	// attachment is decided once: established when the attachment is reported,
+	// or ended when the connection leaves the cache, whichever happens first.
+	attachment atomic.Int32
 	// CreatedAt is when this connection entered the worker connection cache.
 	// Used to report how long a tunnel stayed open when it is closed.
 	CreatedAt time.Time
@@ -88,13 +112,105 @@ type WorkerConnection struct {
 	// exists to remove. First writer wins for the same reason: the moment the
 	// tunnel stopped being useful is what matters, not the last step of the
 	// cascade that follows it.
-	closedAt        atomic.Pointer[time.Time]
-	connSetOnce     sync.Once
-	connPopulated   chan struct{}
+	closedAt      atomic.Pointer[time.Time]
+	connSetOnce   sync.Once
+	connPopulated chan struct{}
+	// Ended when the tunnel closes. See TunnelContext.
+	tunnelCtx context.Context
+	endTunnel context.CancelFunc
+	// Set by the first RPC forwarded over this attachment. See ClaimFirstRpc.
+	rpcClaimed atomic.Bool
+	// Set only where a worker actually attaches. See EverConnected.
+	everConnected   atomic.Bool
 	handler         atomic.Pointer[httputil.ReverseProxy]
 	closeWorkerConn io.Closer
 	onActive        func() // call this function to indicate the connection is active
 	onInactive      func() // call this function to indicate the connection is idle
+	// waiters counts RPCs blocked in WaitForConnection, and abandoned
+	// records that it reached zero before a worker attached. See
+	// RemoveWaiter. The hooks run holding waitersMu, so they apply in the
+	// order the count changed.
+	waitersMu   sync.Mutex
+	waiters     int
+	abandoned   bool
+	onAbandoned func()
+	onRejoined  func()
+	// expirePending ends the acquisition wait now if no worker has
+	// attached. See ExpirePending.
+	expirePending func()
+	// evicted is set the first time this connection leaves the cache. See
+	// MarkEvicted.
+	evicted atomic.Bool
+}
+
+// SetWaiterHooks sets what runs when every RPC waiting on this connection has
+// left before a worker attached, and when an RPC waits on it again after
+// that. Call it before the connection is shared.
+func (w *WorkerConnection) SetWaiterHooks(onAbandoned, onRejoined func()) {
+	w.onAbandoned = onAbandoned
+	w.onRejoined = onRejoined
+}
+
+// SetExpireHook sets what ExpirePending runs. Call it before the connection
+// is shared.
+func (w *WorkerConnection) SetExpireHook(expirePending func()) {
+	w.expirePending = expirePending
+}
+
+// ExpirePending ends the acquisition wait now, unless a worker has already
+// attached. A connection without a hook is left as it is.
+func (w *WorkerConnection) ExpirePending() {
+	if w.expirePending != nil {
+		w.expirePending()
+	}
+}
+
+// MarkEvicted reports whether this is the first time the connection has left
+// the cache. A connection re-inserted by a deadline change that raced its
+// eviction leaves the cache a second time, and that departure must not be
+// counted, closed or reported again.
+func (w *WorkerConnection) MarkEvicted() bool {
+	return w.evicted.CompareAndSwap(false, true)
+}
+
+// Evicted reports whether the connection has left the cache.
+func (w *WorkerConnection) Evicted() bool {
+	return w.evicted.Load()
+}
+
+// AddWaiter records an RPC about to block in WaitForConnection. Pair it with
+// RemoveWaiter. An RPC that joins an abandoned connection runs onRejoined, so
+// one that found the connection just before the last waiter left is not cut
+// short.
+func (w *WorkerConnection) AddWaiter() {
+	w.waitersMu.Lock()
+	defer w.waitersMu.Unlock()
+	w.waiters++
+	if w.waiters == 1 && w.abandoned {
+		w.abandoned = false
+		if w.onRejoined != nil {
+			w.onRejoined()
+		}
+	}
+}
+
+// RemoveWaiter records an RPC that stopped waiting, whether or not a worker
+// attached. When it was the last waiter and no worker ever attached, nobody
+// on the client connection is waiting any more, so onAbandoned runs.
+//
+// A session is shared by every RPC on one client connection with the same
+// function routing, so no single RPC ending says the session is abandoned;
+// only the count reaching zero does.
+func (w *WorkerConnection) RemoveWaiter() {
+	w.waitersMu.Lock()
+	defer w.waitersMu.Unlock()
+	w.waiters--
+	if w.waiters == 0 && !w.EverConnected() {
+		w.abandoned = true
+		if w.onAbandoned != nil {
+			w.onAbandoned()
+		}
+	}
 }
 
 // SetCloseError records the transport error that ended this tunnel. First
@@ -143,6 +259,45 @@ func (w *WorkerConnection) WaitForConnection(ctx context.Context) (http.Handler,
 	return handler, handler != nil
 }
 
+// EverConnected reports whether a worker ever attached to this connection.
+//
+// Distinct from WorkerClosed, which answers whether an attached worker has
+// since gone away. Callers deciding whether queued work was ever delivered
+// need "did anyone take it", not "is it still here".
+//
+// Deliberately not derived from connPopulated. Close also closes that channel,
+// so a tunnel nobody ever took would report as connected once closed, and any
+// caller running after Close, or a reordering of one running before it, would
+// silently stop treating that work as undelivered.
+func (w *WorkerConnection) EverConnected() bool {
+	return w.everConnected.Load()
+}
+
+const (
+	attachmentPending int32 = iota
+	attachmentEstablished
+	attachmentEnded
+)
+
+// MarkEstablished reports whether the attachment may be reported established.
+// It is false once the connection has left the cache, so a close is never missed.
+func (w *WorkerConnection) MarkEstablished() bool {
+	return w.attachment.CompareAndSwap(attachmentPending, attachmentEstablished)
+}
+
+// MarkEnded reports whether the attachment was reported established before the
+// connection left the cache, which is when its close must be reported too.
+func (w *WorkerConnection) MarkEnded() bool {
+	return w.attachment.Swap(attachmentEnded) == attachmentEstablished
+}
+
+// ClaimFirstRpc reports whether the caller is the first RPC forwarded over
+// this attachment. Only that RPC is reported to the event ledger, which keeps
+// the event volume at one pair per attachment.
+func (w *WorkerConnection) ClaimFirstRpc() bool {
+	return w.rpcClaimed.CompareAndSwap(false, true)
+}
+
 func (w *WorkerConnection) WorkerClosed() bool {
 	select {
 	case <-w.connPopulated:
@@ -155,13 +310,27 @@ func (w *WorkerConnection) WorkerClosed() bool {
 func (w *WorkerConnection) SetConnection(conn net.Conn) error {
 	var err error
 	set := false
+	w.everConnected.Store(true)
 	w.connSetOnce.Do(func() {
 		wrapped := &CloseFuncConn{Conn: conn}
 		wrapped.onClose = func() {
 			w.SetCloseOrigin(metrics.CloseReasonWorkerClosed)
 			w.SetCloseError(wrapped.FirstError())
 			w.MarkClosed(time.Now())
+			w.endTunnel()
 			w.onInactive()
+		}
+		// After an upgrade, ReverseProxy closes the client side as soon as the
+		// worker goes, which would record client_closed. Record the worker as
+		// the cause first, when a read or write shows it is gone.
+		wrapped.onPeerGone = func() {
+			// Copy the error before signalling the tunnel: client cleanup can
+			// evict this connection before onClose runs, and the eviction log
+			// would otherwise report no close error.
+			w.SetCloseError(wrapped.FirstError())
+			w.SetCloseOrigin(metrics.CloseReasonWorkerClosed)
+			w.MarkClosed(time.Now())
+			w.endTunnel()
 		}
 		dialOnce := atomic.Bool{}
 		dialContext := func(ctx context.Context, network, addr string) (net.Conn, error) {
@@ -238,6 +407,7 @@ func (w *WorkerConnection) Close() error {
 	w.connSetOnce.Do(func() {
 		close(w.connPopulated)
 	})
+	w.endTunnel()
 	w.handler.Store(nil)
 	var err error
 	if w.closeWorkerConn != nil {
@@ -271,6 +441,10 @@ type errBox struct{ err error }
 type CloseFuncConn struct {
 	net.Conn
 	onClose func()
+	// onPeerGone runs when a read or write fails on a connection the proxy has
+	// not closed itself: the worker ended it or stopped answering.
+	onPeerGone func()
+	closing    atomic.Bool
 	// firstErr is the first transport error seen on this connection. Recorded
 	// on Read and Write rather than in Close, because by the time Close runs
 	// the underlying cause has usually been discarded. First writer wins: the
@@ -286,6 +460,13 @@ func (c *CloseFuncConn) Read(b []byte) (int, error) {
 
 func (c *CloseFuncConn) Write(b []byte) (int, error) {
 	n, err := c.Conn.Write(b)
+	// A write deadline hit after partial progress is not worker loss: the
+	// HTTP/2 transport (writeWithByteTimeout) keeps writing the remainder with
+	// a fresh deadline. Only a timeout with no progress, or any other error,
+	// is terminal.
+	if n > 0 && errors.Is(err, os.ErrDeadlineExceeded) {
+		return n, err
+	}
 	c.recordErr(err)
 	return n, err
 }
@@ -295,6 +476,9 @@ func (c *CloseFuncConn) recordErr(err error) {
 		return
 	}
 	c.firstErr.CompareAndSwap(nil, &errBox{err: err})
+	if c.onPeerGone != nil && !c.closing.Load() {
+		c.onPeerGone()
+	}
 }
 
 // FirstError returns the first transport error seen, or nil if the connection
@@ -307,6 +491,7 @@ func (c *CloseFuncConn) FirstError() error {
 }
 
 func (c *CloseFuncConn) Close() error {
+	c.closing.Store(true)
 	c.onClose()
 	return c.Conn.Close()
 }

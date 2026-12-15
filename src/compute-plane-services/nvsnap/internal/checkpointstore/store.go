@@ -23,7 +23,7 @@ limitations under the License.
 // to the store, every other pod reads from the store.
 //
 // Phase 1 ships Local (file-tree on a node-local NVMe path) and GCS
-// backends. See docs/MULTI-GPU-ROOTFS-FANOUT-DESIGN.md §3.
+// backends. See docs/ARCHITECTURE.md §6.
 package checkpointstore
 
 import (
@@ -35,7 +35,19 @@ import (
 // CaptureFormatVersion is bumped whenever the on-disk schema for a capture
 // changes (manifest format, layout, included metadata). Hashes are recomputed
 // across versions, so old captures stop matching.
-const CaptureFormatVersion = 1
+//
+// 2: added EntryRuntimeDirs. A capture taken before this has no recorded
+// runtime directories, so restoring it cannot recreate them and workloads that
+// need one still fail. Without the bump those captures hash identically to new
+// ones and would be reused forever after an upgrade -- silently, since the
+// agent reports the reuse as a successful capture.
+//
+// 3: dumps target the pid namespace root, so the image set now contains a
+// pidns image. A capture without one keeps the restore on the old
+// recreate-PIDs-in-place path that fails with clone3 EEXIST. The bump is what
+// makes the fix take effect: without it the agent reuses the stale capture by
+// hash and the fix looks like it did nothing.
+const CaptureFormatVersion = 3
 
 // ErrNotFound is returned by Stat / Get when no capture is stored under the
 // given hash.
@@ -65,7 +77,7 @@ const (
 	// filtering. Used by the PerCapturePVCBackend to promote a
 	// just-finished CRIU dump into the per-capture RWX PVC so multi-
 	// node restore can mount it ReadOnly in parallel (see
-	// docs/L2-PVC-CRIU-DESIGN.md).
+	// docs/ARCHITECTURE.md §6).
 	SourceKindCRIU SourceKind = "criu"
 )
 
@@ -102,6 +114,10 @@ type CaptureSource struct {
 	// for rootfs captures (mountinfo bind-mount paths). Paths are
 	// absolute as they appear inside SrcPath (e.g. "/etc/hostname").
 	Excludes []string `json:"excludes,omitempty"`
+
+	// Faithful copies keep every entry's owner and full mode (treecopy's
+	// faithful mode), for a tree a process reopens after a restore.
+	Faithful bool `json:"faithful,omitempty"`
 }
 
 // Store is the abstract content-addressed capture store.
@@ -180,7 +196,7 @@ type Manifest struct {
 	// manifest shape. Empty on pre-v0.0.56 manifests — callers fall
 	// back to the shape heuristic (RootfsExtractPaths / Volume Type)
 	// in that case. Prevents "crossing paths" (a rootfs capture sent
-	// to the CRIU restore-entrypoint, or vice versa).
+	// to the CRIU restore path, or vice versa).
 	CaptureMethod string `json:"capture_method,omitempty"`
 
 	// CacheDir is set only for CaptureMethod=="cachedir": the in-pod
@@ -258,6 +274,34 @@ type Manifest struct {
 	// time. The shim chdir()s here before exec so relative paths in the
 	// entrypoint resolve as they did pre-capture. Empty → "/".
 	EntryCwd string `json:"entry_cwd,omitempty"`
+
+	// EntryRuntimeDirs are directories that existed under the source
+	// container's ephemeral runtime roots (/run, /var/run) at capture time.
+	//
+	// EntryArgv is /proc/<pid>/cmdline, which is the process image AFTER any
+	// exec. A container started as `bash -c 'mkdir -p /var/run/vllm; vllm
+	// serve ...'` runs the mkdir as a child and then, via bash's last-command
+	// exec optimization, REPLACES itself with vllm -- so by capture time the
+	// mkdir is no longer anywhere in the process image and cannot be
+	// recovered from argv. Restore then execs into a pristine container where
+	// the directory does not exist, and anything binding a unix socket there
+	// fails with ENOENT (vLLM's ZMQ IPC socket, observed).
+	//
+	// We cannot replay the setup commands (they are gone), and we cannot
+	// prefer the Pod's command/args instead -- ENTRYPOINT-only images carry
+	// only args, or nothing, in the Pod spec. So we record the directories
+	// themselves and recreate them before exec.
+	EntryRuntimeDirs []EntryRuntimeDir `json:"entry_runtime_dirs,omitempty"`
+}
+
+// EntryRuntimeDir is one directory to recreate in the restored container
+// before the entrypoint is exec'd. Mode and ownership are carried so a
+// workload running as a non-root UID can still write inside it.
+type EntryRuntimeDir struct {
+	Path string `json:"path"`
+	Mode uint32 `json:"mode"`
+	UID  uint32 `json:"uid"`
+	GID  uint32 `json:"gid"`
 }
 
 // VolumeMeta is a single captured volume's metadata. Volume.Name == "rootfs"

@@ -48,6 +48,7 @@ import com.amazonaws.services.sqs.model.SendMessageBatchResultEntry;
 import tools.jackson.databind.ObjectMapper;
 import tools.jackson.databind.node.ObjectNode;
 import com.nvidia.icms.util.GsonCompatMapper;
+import com.nvidia.icms.configuration.nvca.NvcaConfigurationProperties;
 import com.nvidia.icms.inbound.rest.model.CreateSpotInstancesResponse;
 import com.nvidia.icms.inbound.rest.model.GetSpotInstanceRequests;
 import com.nvidia.icms.inbound.rest.model.SpotInstanceInternalState;
@@ -62,6 +63,7 @@ import com.nvidia.icms.inbound.rest.model.byoc.AwsQueueAccessInfo;
 import com.nvidia.icms.inbound.rest.model.nvca.NvcaRegistrationResponse;
 import com.nvidia.icms.outbound.cassandra.byoc.ClusterRepository;
 import com.nvidia.icms.outbound.cassandra.byoc.entity.ClusterEntity;
+import com.nvidia.icms.outbound.sqs.QueueManager;
 import com.nvidia.icms.util.JwtKeyUtils;
 import com.nvidia.icms.util.TestUtil;
 import java.nio.charset.StandardCharsets;
@@ -94,6 +96,8 @@ import org.springframework.util.MultiValueMap;
 public class IcmsTest extends IntegrationTest {
     private static final String ClUSTER_CREATION_URL = "/v1/accounts/{ncaId}/clusters";
     private static final String NVCA_REGISTRATION_URL = "/v1/nvca/clusters/{clusterId}/register";
+    private static final String NVCA_REGISTRATION_VALIDATION_URL =
+            "/v1/nvca/clusters/{clusterId}/register/validate";
     private static final String GPU_API_URL = "/v1/si/accounts/{ncaId}/gpus";
     private static final String REGIONS_API_URL = "/v1/si/accounts/{ncaId}/regions";
     private static final String CLUSTER_NAMES_API_URL = "/v1/si/accounts/{ncaId}/clusterNames";
@@ -106,8 +110,8 @@ public class IcmsTest extends IntegrationTest {
     public static final String CLUSTER_CREATE_REQUEST_PATH = "requests/cluster_create_request.json";
     public static final String REGISTER_CLUSTER_REQUEST_PATH =
             "requests/register_cluster_request.json";
-    public static final String SSA_CLIENT_ID_1 = "nvssa-stg-dummy_1";
-    public static final String SSA_CLIENT_ID_2 = "nvssa-stg-dummy_2";
+    public static final String OAUTH_CLIENT_ID_1 = "nvssa-stg-dummy_1";
+    public static final String OAUTH_CLIENT_ID_2 = "nvssa-stg-dummy_2";
 
     @Autowired
     private MockMvc mockMvc;
@@ -121,6 +125,12 @@ public class IcmsTest extends IntegrationTest {
     @Autowired
     private ObjectMapper objectMapper;
 
+    @Autowired
+    private QueueManager queueManager;
+
+    @Autowired
+    private NvcaConfigurationProperties nvcaConfigurationProperties;
+
     @BeforeEach
     void beforeEach() {
 
@@ -131,7 +141,7 @@ public class IcmsTest extends IntegrationTest {
 
     @Test
     void testMultipleTerminationQueue() throws Exception {
-        String clusterId1 = createCluster("cluster1", "dummy_nca_id_1", SSA_CLIENT_ID_1);
+        String clusterId1 = createCluster("cluster1", "dummy_nca_id_1", OAUTH_CLIENT_ID_1);
         NvcaRegistrationResponse registrationResponse1 = registerCluster(clusterId1);
         validateRegistrationResonse(registrationResponse1);
         var clusterCreationQueues1 =
@@ -139,7 +149,7 @@ public class IcmsTest extends IntegrationTest {
         var terminationQueue1 = registrationResponse1.getCredentials().getTerminationQueue();
         sendClusterHeartbeat("requests/cluster_heartbeat.json", clusterId1);
 
-        String clusterId2 = createCluster("cluster2", "dummy_nca_id_2", SSA_CLIENT_ID_2);
+        String clusterId2 = createCluster("cluster2", "dummy_nca_id_2", OAUTH_CLIENT_ID_2);
         NvcaRegistrationResponse registrationResponse2 = registerCluster(clusterId2);
         validateRegistrationResonse(registrationResponse2);
         var clusterCreationQueues2 =
@@ -174,8 +184,29 @@ public class IcmsTest extends IntegrationTest {
     }
 
     @Test
+    void testValidateRegistrationAppliesNothing() throws Exception {
+        // A client ID of its own: the cluster ID derives from it, and queues that other
+        // tests create stay in LocalStack.
+        String clusterId = createCluster("cluster5", "dummy_nca_id_1",
+                                         "nvssa-stg-dummy_" + UUID.randomUUID());
+        ClusterEntity created =
+                clusterRepository.getClusterInfoByClusterId(clusterId, true).orElseThrow();
+        String terminationQueueName = String.format(
+                nvcaConfigurationProperties.getTerminationQueueNameFormat(), clusterId);
+        assertThat(queueManager.queueExists(terminationQueueName)).isFalse();
+
+        validateClusterRegistration(clusterId);
+
+        assertThat(clusterRepository.getClusterInfoByClusterId(clusterId, true)).contains(created);
+        assertThat(queueManager.queueExists(terminationQueueName)).isFalse();
+
+        validateRegistrationResonse(registerCluster(clusterId));
+        assertThat(queueManager.queueExists(terminationQueueName)).isTrue();
+    }
+
+    @Test
     void testRequestInstances() throws Exception {
-        String clusterId = createCluster("cluster4", "dummy_nca_id_1", SSA_CLIENT_ID_1);
+        String clusterId = createCluster("cluster4", "dummy_nca_id_1", OAUTH_CLIENT_ID_1);
         NvcaRegistrationResponse registrationResponse = registerCluster(clusterId);
         validateRegistrationResonse(registrationResponse);
         sendClusterHeartbeat("requests/cluster_heartbeat.json", clusterId);
@@ -424,17 +455,26 @@ public class IcmsTest extends IntegrationTest {
                                       NvcaRegistrationResponse.class);
     }
 
+    private void validateClusterRegistration(String clusterId) throws Exception {
+        String request = readClasspathResource(REGISTER_CLUSTER_REQUEST_PATH);
+        mockMvc.perform(MockMvcRequestBuilders.post(NVCA_REGISTRATION_VALIDATION_URL, clusterId)
+                                .contentType(MediaType.APPLICATION_JSON).content(request)
+                                .header(HttpHeaders.AUTHORIZATION, JwtKeyUtils.getAuthHeader(
+                                        clusterId, TestUtil.NVCA_CLUSTER_REGISTRATION_SCOPE)))
+                .andExpect(MockMvcResultMatchers.status().isNoContent());
+    }
+
     private String createCluster(String clusterName, String ncaId, String oAuthClientId)
             throws Exception {
         String request = readClasspathResource(CLUSTER_CREATE_REQUEST_PATH).replace(
                 "${clusterName}", clusterName).replace("${ncaId}", ncaId)
                 .replace("${oAuthClientId}", oAuthClientId);
 
-        String ssaAuthHeader = getAuthHeader(ncaId, TestUtil.NGC_CLUSTER_MANAGEMENT_SCOPE);
+        String authHeader = getAuthHeader(ncaId, TestUtil.NGC_CLUSTER_MANAGEMENT_SCOPE);
         MvcResult mvcResult = mockMvc.perform(
                         MockMvcRequestBuilders.post(ClUSTER_CREATION_URL, ncaId)
                                 .contentType(MediaType.APPLICATION_JSON).content(request)
-                                .header(HttpHeaders.AUTHORIZATION, ssaAuthHeader))
+                                .header(HttpHeaders.AUTHORIZATION, authHeader))
                 .andExpect(MockMvcResultMatchers.status().isOk()).andReturn();
         return objectMapper.readValue(mvcResult.getResponse().getContentAsString(),
                                       ObjectNode.class).get("clusterId").stringValue();

@@ -29,5 +29,17 @@ spec:
       protocol: {{ .protocol }}
       name: {{ .name }}
     {{- end }}
+    {{- if .Values.invocation.metrics.enabled }}
+    - name: metrics
+      port: {{ .Values.invocation.metrics.port }}
+      targetPort: metrics
+      protocol: TCP
+    {{- end }}
+    {{- if .Values.invocation.workerTls.enabled }}
+    - name: worker-tls
+      port: {{ .Values.invocation.workerTls.port }}
+      targetPort: worker-tls
+      protocol: TCP
+    {{- end }}
   selector:
     {{- include "nvcf-invocation-service.selectorLabels" . | nindent 4 }}

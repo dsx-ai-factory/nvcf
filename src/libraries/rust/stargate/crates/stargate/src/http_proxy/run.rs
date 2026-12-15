@@ -23,7 +23,8 @@ use axum::response::Response;
 use tracing::Span;
 
 use crate::load_balancer::{
-    LoadBalancerAlgorithmResolution, LoadBalancerCandidateSelection, LoadBalancerRequest,
+    LoadBalancerAlgorithmResolution, LoadBalancerCandidateSelection, LoadBalancerDecision,
+    LoadBalancerRequest,
 };
 use crate::metrics::StargateMetrics;
 use crate::routing_state::{
@@ -38,7 +39,8 @@ use super::routing::{
     NoRoutingChoiceAction, NoRoutingChoiceInputs, NoRoutingFinalizationContext,
     classify_no_routing_choice, eligible_cluster_candidate_count, finalize_no_routing_choice,
     input_work_admission_rejection_reason, input_work_admission_rejection_response,
-    routing_retry_deadline, should_retry_routing, sleep_before_routing_retry,
+    routing_retry_deadline, routing_wait_deadline, routing_wait_delay, should_retry_routing,
+    sleep_before_routing_retry,
 };
 use super::trace::{RoutingTraceFields, record_routing_to_span};
 
@@ -59,25 +61,33 @@ pub(super) struct ProxyRequestRun<'a> {
     pub(super) request: PreparedProxyRequest,
     routing_started_at: Option<Instant>,
     routing_retry_deadline: Option<Instant>,
+    routing_wait_deadline: Instant,
     routing_retry_attempts: u64,
     pub(super) failed_backend_ids: HashSet<String>,
     failed_cluster_ids: HashSet<String>,
     pub(super) attempt_counters: ProxyAttemptCounters,
+    pub(super) last_attempt_capacity_rejected: bool,
+    routing_capacity_rejected: bool,
 }
 
 impl<'a> ProxyRequestRun<'a> {
     pub(super) fn new(app: &'a ProxyAppState, request: PreparedProxyRequest) -> Self {
         let routing_retry_deadline =
             routing_retry_deadline(request.request_start, request.request_inputs.max_wait_ms);
+        let routing_wait_deadline =
+            routing_wait_deadline(request.request_start, request.request_inputs.max_wait_ms);
         Self {
             app,
             request,
             routing_started_at: Some(Instant::now()),
             routing_retry_deadline,
+            routing_wait_deadline,
             routing_retry_attempts: 0,
             failed_backend_ids: HashSet::new(),
             failed_cluster_ids: HashSet::new(),
             attempt_counters: ProxyAttemptCounters::default(),
+            last_attempt_capacity_rejected: false,
+            routing_capacity_rejected: false,
         }
     }
 
@@ -93,6 +103,20 @@ impl<'a> ProxyRequestRun<'a> {
         (!self.failed_cluster_ids.is_empty()).then_some(&self.failed_cluster_ids)
     }
 
+    // `&mut self` keeps the request future `Send`: the run state is not `Sync`.
+    pub(super) async fn has_untried_cluster(&mut self, current_cluster_id: &str) -> bool {
+        self.app
+            .state
+            .routing_target_snapshot(&self.request.request_inputs.target)
+            .await
+            .is_some_and(|snapshot| {
+                snapshot.clusters().iter().any(|candidate| {
+                    candidate.cluster_id != current_cluster_id
+                        && !self.failed_cluster_ids.contains(&candidate.cluster_id)
+                })
+            })
+    }
+
     fn load_balancer_request(&self) -> LoadBalancerRequest<'_> {
         let request_inputs = &self.request.request_inputs;
         LoadBalancerRequest {
@@ -103,10 +127,12 @@ impl<'a> ProxyRequestRun<'a> {
             received_at: self.request.request_start,
             request_slo: request_inputs.request_slo_ms.map(Duration::from_millis),
             excluded_cluster_ids: self.excluded_cluster_ids(),
+            last_cluster: Some(&request_inputs.last_cluster),
         }
     }
 
     async fn run_routing_attempt(&mut self) -> Option<Result<Response<Body>, StatusCode>> {
+        self.routing_capacity_rejected = false;
         let target_snapshot = self
             .app
             .state
@@ -119,11 +145,13 @@ impl<'a> ProxyRequestRun<'a> {
         let num_candidates = candidates.len();
         let eligible_candidate_count =
             eligible_cluster_candidate_count(candidates, self.excluded_cluster_ids());
-        let selection = {
+        if eligible_candidate_count == 0 {
+            return self.resolve_no_routing_choice(num_candidates, 0).await;
+        }
+        let decision = {
             let lb_request = self.load_balancer_request();
             let lb_config = self.request.lb_resolution.config();
-            if eligible_candidate_count > 0
-                && let Some(limit_seconds) = lb_config.max_input_work_seconds
+            if let Some(limit_seconds) = lb_config.max_input_work_seconds
                 && let Some(reason) = input_work_admission_rejection_reason(
                     lb_config,
                     &lb_request,
@@ -137,26 +165,43 @@ impl<'a> ProxyRequestRun<'a> {
                     reason,
                 )));
             }
-            target_snapshot.as_ref().and_then(|snapshot| {
-                self.app
-                    .lb_router
-                    .choose_candidate_with_algorithm_resolution(
+            target_snapshot
+                .as_ref()
+                .map_or(LoadBalancerDecision::Unavailable, |snapshot| {
+                    self.app.lb_router.decide_with_algorithm_resolution(
                         snapshot.load_balancers(),
                         &lb_request,
                         candidates,
                         &self.request.lb_resolution,
                     )
-            })
+                })
         };
+        // Before any wait or rejection, so a request that times out or is
+        // rejected still carries its session state.
+        crate::load_balancer::record_session_state(&self.request.request_inputs.last_cluster);
 
-        let Some(selection) = selection else {
+        if let LoadBalancerDecision::Wait(remaining) = decision
+            && let Some(delay) =
+                routing_wait_delay(remaining, Some(self.routing_wait_deadline), Instant::now())
+        {
+            self.routing_retry_attempts += 1;
+            Span::current().record("routing.retry_attempts", self.routing_retry_attempts);
+            tracing::debug!(
+                remaining_ms = remaining.as_millis() as u64,
+                "waiting for routing bucket eligibility"
+            );
+            tokio::time::sleep(delay).await;
+            return None;
+        }
+        let Some(choice) = decision.selected() else {
+            self.routing_capacity_rejected = true;
             return self
                 .resolve_no_routing_choice(num_candidates, eligible_candidate_count)
                 .await;
         };
         let selected_cluster = SelectedClusterRun::new(
             target_snapshot.expect("a selected candidate must come from a routing target snapshot"),
-            selection,
+            self.request.lb_resolution.selection(choice),
             self.request.request_inputs.priority,
         );
         self.run_selected_cluster(&selected_cluster).await
@@ -170,6 +215,16 @@ impl<'a> ProxyRequestRun<'a> {
         selected_cluster.record_selection_metrics(
             self.app.metrics.as_ref(),
             &self.request.request_inputs.target,
+        );
+        crate::load_balancer::record_session_selection(
+            self.app.metrics.as_ref(),
+            self.request.lb_resolution.config(),
+            &selected_cluster.routing_algorithm,
+            &self.request.request_inputs.request_id,
+            &self.request.request_inputs.target,
+            &self.request.request_inputs.last_cluster,
+            &selected_cluster.cluster.snapshot().cluster_id,
+            selected_cluster.selection.choice.rank_depth,
         );
         let comparator = self.request.lb_resolution.config().comparator();
 
@@ -252,6 +307,8 @@ impl<'a> ProxyRequestRun<'a> {
                     failed_backend_count: self.failed_backend_ids.len(),
                     failed_cluster_count: self.failed_cluster_ids.len(),
                     routing_retry_attempts: self.routing_retry_attempts,
+                    capacity_rejected: self.last_attempt_capacity_rejected,
+                    routing_capacity_rejected: self.routing_capacity_rejected,
                 }))
             }
         }
@@ -260,7 +317,7 @@ impl<'a> ProxyRequestRun<'a> {
     fn record_routing_selection(&mut self, routing: RoutingTraceFields<'_>) {
         let span = Span::current();
         span.record("routing.retry_attempts", self.routing_retry_attempts);
-        record_routing_to_span(&span, routing);
+        record_routing_to_span(&span, routing, self.request.lb_resolution.config());
         let Some(routing_started_at) = self.routing_started_at.take() else {
             return;
         };
@@ -284,7 +341,7 @@ pub(super) struct SelectedClusterRun {
 }
 
 impl SelectedClusterRun {
-    fn new(
+    pub(super) fn new(
         target_snapshot: RoutingTargetSnapshot,
         selection: LoadBalancerCandidateSelection,
         priority: u32,
@@ -335,6 +392,7 @@ mod tests {
     use prometheus::Encoder;
     use stargate_proto::pb::{InferenceServerStatus, ModelStats};
 
+    use super::super::upstream::headers_for_upstream_attempt;
     use super::*;
     use crate::load_balancer::{
         LoadBalancerAlgorithm, LoadBalancerCandidateChoice, LoadBalancerCandidateSelection,
@@ -361,6 +419,7 @@ mod tests {
 
     fn request_inputs() -> ProxyRequestInputs {
         ProxyRequestInputs {
+            request_id: "req-1".to_string(),
             target: target(),
             input_tokens: 128,
             priority: 0,
@@ -368,6 +427,8 @@ mod tests {
             request_slo_ms: None,
             cache_affinity_key: None,
             routing_algorithm_override: None,
+            routing_expression: None,
+            last_cluster: Default::default(),
         }
     }
 
@@ -390,6 +451,7 @@ mod tests {
             stats: ModelStats::default(),
             rtt: Duration::from_millis(1),
             snapshot_updated_at: Instant::now(),
+            update_received_at: Instant::now(),
             status: InferenceServerStatus::Active,
             reverse_tunnel: false,
         }
@@ -489,6 +551,89 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn upstream_expected_queue_header_includes_an_active_reservation() {
+        let app = super::super::test_support::test_proxy_app_state();
+        let target = target();
+        let identity = RegistrationIdentity {
+            inference_server_id: "inst-a".to_string(),
+            cluster_id: "cluster-a".to_string(),
+            inference_server_url: "quic://127.0.0.1:5000".to_string(),
+            routing_key: target.routing_key.clone(),
+            reverse_tunnel: false,
+        };
+        let registration = app.state.begin_registration(&identity).unwrap();
+        let update = stargate_proto::pb::InferenceServerRegistration {
+            inference_server_id: identity.inference_server_id.clone(),
+            cluster_id: identity.cluster_id.clone(),
+            inference_server_url: identity.inference_server_url.clone(),
+            models: std::collections::HashMap::from([(
+                target.model_id.clone(),
+                stargate_proto::pb::InferenceServerModelRegistration {
+                    stats: Some(ModelStats {
+                        last_mean_input_tps: 100.0,
+                        max_engine_concurrency: 1,
+                        queue_time_estimate_ms_by_priority: std::collections::HashMap::from([(
+                            0, 0,
+                        )]),
+                        ..ModelStats::default()
+                    }),
+                    status: InferenceServerStatus::Active.into(),
+                },
+            )]),
+            reverse_tunnel: false,
+        };
+        app.state
+            .apply_registration_update(
+                &registration,
+                &update,
+                true,
+                Some(Duration::from_millis(10)),
+            )
+            .await;
+
+        let before = app
+            .state
+            .routing_target_snapshot(&target)
+            .await
+            .expect("registered backend should be routable")
+            .into_selected_cluster(0);
+        let _reservation = before
+            .reserve_backend(&registration.generation(), 10, 0)
+            .expect("active backend should accept reservation");
+        let resolution = app
+            .lb_router
+            .resolve_algorithm_override(&target.model_id, None)
+            .unwrap();
+        let selected = SelectedClusterRun::new(
+            app.state
+                .routing_target_snapshot(&target)
+                .await
+                .expect("target should remain routable"),
+            resolution.selection(LoadBalancerCandidateChoice::with_rank_depth_1(0)),
+            0,
+        );
+        let expected_queue_ms = selected
+            .expected_queue_ms
+            .expect("reservation should contribute a queue estimate");
+        assert!(expected_queue_ms > 0);
+        let headers = headers_for_upstream_attempt(
+            &HeaderMap::new(),
+            &tracing::info_span!("reservation_queue_header_test"),
+            Some(expected_queue_ms),
+        );
+
+        assert_eq!(
+            headers
+                .get(stargate_protocol::tunnel_contract::HEADER_STARGATE_EXPECTED_QUEUE_MS)
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            expected_queue_ms.to_string()
+        );
+        app.state.end_registration(registration).await;
+    }
+
+    #[tokio::test]
     async fn load_balancer_request_excludes_failed_clusters() {
         let app = super::super::test_support::test_proxy_app_state();
         let mut proxy_run = ProxyRequestRun::new(&app, prepared_request(&app, request_inputs()));
@@ -501,5 +646,71 @@ mod tests {
 
         assert_eq!(excluded.len(), 1);
         assert!(excluded.contains("cluster-a"));
+    }
+
+    #[tokio::test]
+    async fn permanent_exclusions_finalize_without_affinity_wait() {
+        let config: crate::load_balancer::LoadBalancerConfig = serde_json::from_str(
+            r#"{"models":{"model-a":{"algorithm":"wait-and-widen","cache_affinity_backend_selection_count":1,"cache_affinity_wait_ms":60000}}}"#,
+        ).unwrap();
+        let app = super::super::test_support::test_proxy_app_state_with_lb_config(config);
+        let registration = app
+            .state
+            .begin_registration(&RegistrationIdentity {
+                inference_server_id: "inst-a".to_string(),
+                cluster_id: "cluster-a".to_string(),
+                inference_server_url: "quic://127.0.0.1:5000".to_string(),
+                routing_key: target().routing_key,
+                reverse_tunnel: false,
+            })
+            .unwrap();
+        let update = stargate_proto::pb::InferenceServerRegistration {
+            models: std::collections::HashMap::from([(
+                "model-a".to_string(),
+                stargate_proto::pb::InferenceServerModelRegistration {
+                    status: InferenceServerStatus::Active.into(),
+                    stats: Some(ModelStats {
+                        last_mean_input_tps: 1_000.0,
+                        max_engine_concurrency: 1,
+                        ..Default::default()
+                    }),
+                },
+            )]),
+            ..Default::default()
+        };
+        app.state
+            .apply_registration_update(
+                &registration,
+                &update,
+                false,
+                Some(Duration::from_millis(1)),
+            )
+            .await;
+        assert_eq!(
+            app.state
+                .routing_target_snapshot(&target())
+                .await
+                .unwrap()
+                .clusters()
+                .len(),
+            1
+        );
+        for affinity_key in [None, Some("prefix".to_string())] {
+            let mut inputs = request_inputs();
+            inputs.cache_affinity_key = affinity_key;
+            let mut run = ProxyRequestRun::new(&app, prepared_request(&app, inputs));
+            run.failed_cluster_ids.insert("cluster-a".to_string());
+            let response = run
+                .run_routing_attempt()
+                .await
+                .expect("permanent exclusions should finalize")
+                .expect("permanent exclusions should return a response");
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(
+                response.headers()[super::super::HEADER_STARGATE_ERROR_CODE],
+                "no_ready_backends"
+            );
+        }
+        app.state.end_registration(registration).await;
     }
 }

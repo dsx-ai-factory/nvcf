@@ -28,6 +28,7 @@ postgres:
 ```
 
 **Validation Rules:**
+
 - If `database.provider` is `postgres` or `postgresql`, either:
   - `postgres.existingSecret` must be set, OR
   - Both `postgres.username` AND `postgres.password` must be provided
@@ -131,7 +132,7 @@ healthChecks:
   readinessProbe:
     enabled: true
     httpGet:
-      path: "/healthz"
+      path: "/readyz"
       port: "http"
       scheme: "HTTP"
     initialDelaySeconds: 5
@@ -154,9 +155,11 @@ healthChecks:
     successThreshold: 1
 ```
 
-**Available Health Endpoints:**
-- `/healthz` - Primary health check endpoint (recommended)
-- `/health` - Alternative health check endpoint
+Available health endpoints:
+
+- `/readyz` - Readiness probe. Passes when NATS is connected or no NATS dependency is configured.
+- `/healthz` - Liveness probe. Remains healthy during reconnects and fails if the NATS connection closes permanently.
+- `/health` - Alias for `/healthz`.
 - `/v1/ping` - Basic connectivity test
 
 ### Tracing Configuration Validation
@@ -202,11 +205,13 @@ helm template test-release ./deploy \
 ## Installation Examples
 
 ### SQLite (Default)
+
 ```bash
 helm install my-release ./deploy
 ```
 
 ### PostgreSQL with credentials
+
 ```bash
 helm install my-release ./deploy \
   --set serviceConfig.database.provider=postgres \
@@ -215,6 +220,7 @@ helm install my-release ./deploy \
 ```
 
 ### PostgreSQL with existing secret
+
 ```bash
 # Create secret first
 kubectl create secret generic my-postgres-secret \
@@ -228,6 +234,7 @@ helm install my-release ./deploy \
 ```
 
 ### With metrics enabled
+
 ```bash
 helm install my-release ./deploy \
   --set metrics.enabled=true \
@@ -235,6 +242,7 @@ helm install my-release ./deploy \
 ```
 
 ### With metrics and Grafana dashboard enabled
+
 ```bash
 helm install my-release ./deploy \
   --set metrics.enabled=true \
@@ -243,6 +251,7 @@ helm install my-release ./deploy \
 ```
 
 ### With custom health check configuration
+
 ```bash
 helm install my-release ./deploy \
   --set healthChecks.livenessProbe.initialDelaySeconds=15 \
@@ -251,6 +260,7 @@ helm install my-release ./deploy \
 ```
 
 ### With health checks disabled
+
 ```bash
 helm install my-release ./deploy \
   --set healthChecks.livenessProbe.enabled=false \
@@ -261,7 +271,7 @@ helm install my-release ./deploy \
 
 The chart will fail with helpful error messages for invalid configurations:
 
-```
+```text
 Error: When database.provider is 'postgres', either postgres.existingSecret must be set OR both postgres.username and postgres.password must be provided
 
 Error: Unsupported database provider 'mysql'. Supported providers are: postgres, postgresql, sqlite, sqlite3
@@ -275,4 +285,4 @@ Error: When metrics.enabled is false, dashboard.enabled cannot be true. Dashboar
 
 ## Values File Structure
 
-See `values.yaml` for the complete configuration structure and all available options. 
+See `values.yaml` for the complete configuration structure and all available options.

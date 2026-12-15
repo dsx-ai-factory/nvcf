@@ -63,11 +63,11 @@ Create an image pull secret so that pods can pull container images from your reg
 </details>
 
 ```bash
- kubectl create secret docker-registry nvcr-creds \
-   --docker-server=nvcr.io \
-   --docker-username='$oauthtoken' \
-   --docker-password="${NGC_API_KEY}" \
-   --namespace=container-caching
+ printf '{"auths":{"nvcr.io":{"auth":"%s"}}}' \
+   "$(printf '%s:%s' '$oauthtoken' "$NGC_API_KEY" | base64 | tr -d '\n')" |
+   kubectl create secret generic nvcr-creds \
+     --type=kubernetes.io/dockerconfigjson --from-file=.dockerconfigjson=/dev/stdin \
+     --namespace=container-caching
 ```
 
 <details>
@@ -456,19 +456,22 @@ Container Cache logs include:
 ### Common Issues
 
 **Cache Not Working**
-   - Verify containerd configuration on worker nodes
-   - Check network connectivity to Container Cache service
-   - Ensure proper DNS resolution
+
+- Verify containerd configuration on worker nodes
+- Check network connectivity to Container Cache service
+- Ensure proper DNS resolution
 
 **Low Cache Hit Ratio**
-   - Review cache size configuration
-   - Check cache eviction policies
-   - Monitor storage performance
+
+- Review cache size configuration
+- Check cache eviction policies
+- Monitor storage performance
 
 **Storage Issues**
-   - Verify storage class availability
-   - Check persistent volume claims
-   - Monitor disk space usage
+
+- Verify storage class availability
+- Check persistent volume claims
+- Monitor disk space usage
 
 ## Best Practices
 

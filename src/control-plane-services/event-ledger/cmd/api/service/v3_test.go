@@ -22,6 +22,7 @@ package service
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -40,25 +41,31 @@ import (
 	commonv1 "go.opentelemetry.io/proto/otlp/common/v1"
 	logsv1 "go.opentelemetry.io/proto/otlp/logs/v1"
 
-	"github.com/NVIDIA/nvcf/src/control-plane-services/event-ledger/internal/observability/logging"
+	"github.com/dsx-ai-factory/nvcf/src/control-plane-services/event-ledger/internal/middleware"
 
-	"github.com/NVIDIA/nvcf/src/control-plane-services/event-ledger/common/core/types"
-	"github.com/NVIDIA/nvcf/src/control-plane-services/event-ledger/internal/config"
-	"github.com/NVIDIA/nvcf/src/control-plane-services/event-ledger/internal/data_access"
-	"github.com/NVIDIA/nvcf/src/control-plane-services/event-ledger/pkg/codex"
-	"github.com/NVIDIA/nvcf/src/control-plane-services/event-ledger/pkg/testutils"
+	"github.com/dsx-ai-factory/nvcf/src/control-plane-services/event-ledger/internal/observability/logging"
+
+	"github.com/dsx-ai-factory/nvcf/src/control-plane-services/event-ledger/common/core/types"
+	"github.com/dsx-ai-factory/nvcf/src/control-plane-services/event-ledger/internal/config"
+	"github.com/dsx-ai-factory/nvcf/src/control-plane-services/event-ledger/internal/data_access"
+	"github.com/dsx-ai-factory/nvcf/src/control-plane-services/event-ledger/pkg/codex"
+	"github.com/dsx-ai-factory/nvcf/src/control-plane-services/event-ledger/pkg/testutils"
 )
 
 // statsUpsertCall records an UpsertStatsV3 / UpsertFilteredStatsV3 invocation for assertions.
 type statsUpsertCall struct {
-	namespace string
-	context   string
-	eventName string
-	timestamp time.Time
+	namespace  string
+	context    string
+	eventName  string
+	source     string
+	timestamp  time.Time
+	ncaID      string
+	functionID string
 }
 
 // Mock DBHandlerV2 for V3 tests
 type mockDBHandlerV3 struct {
+	eventRecords []data_access.EventV3Record
 	storedEvents []struct {
 		namespace string
 		context   string
@@ -72,12 +79,17 @@ type mockDBHandlerV3 struct {
 	getStatsCalls            int
 	getFilteredStatsCalls    int
 	storedStatsEvents        []data_access.EventV3UpsertRecord
+	storedBulkRecords        []data_access.EventV3UpsertRecord
+	upsertEventCalls         int
+	bulkUpsertEventsCalls    int
+	bulkUpsertStatsCalls     int
 	bulkUpsertEventsErr      error
 	bulkUpsertStatsErr       error
 }
 
 // V3 methods
 func (m *mockDBHandlerV3) UpsertEventV3(ctx context.Context, namespace, eventContext, eventName, source string, details json.RawMessage, timestamp time.Time) error {
+	m.upsertEventCalls++
 	m.storedEvents = append(m.storedEvents, struct {
 		namespace string
 		context   string
@@ -89,20 +101,22 @@ func (m *mockDBHandlerV3) UpsertEventV3(ctx context.Context, namespace, eventCon
 	return nil
 }
 
-func (m *mockDBHandlerV3) UpsertStatsV3(ctx context.Context, namespace, eventContext, eventName string, timestamp time.Time) error {
-	m.upsertStatsCalls = append(m.upsertStatsCalls, statsUpsertCall{namespace, eventContext, eventName, timestamp})
+func (m *mockDBHandlerV3) UpsertStatsV3(ctx context.Context, namespace, eventContext, eventName, source string, timestamp time.Time) error {
+	m.upsertStatsCalls = append(m.upsertStatsCalls, statsUpsertCall{namespace, eventContext, eventName, source, timestamp, "", ""})
 	return nil
 }
 
-func (m *mockDBHandlerV3) UpsertFilteredStatsV3(ctx context.Context, namespace, eventContext, eventName string, timestamp time.Time) error {
-	m.upsertFilteredStatsCalls = append(m.upsertFilteredStatsCalls, statsUpsertCall{namespace, eventContext, eventName, timestamp})
+func (m *mockDBHandlerV3) UpsertFilteredStatsV3(ctx context.Context, namespace, eventContext, eventName, source string, timestamp time.Time, ncaID, functionID string) error {
+	m.upsertFilteredStatsCalls = append(m.upsertFilteredStatsCalls, statsUpsertCall{namespace, eventContext, eventName, source, timestamp, ncaID, functionID})
 	return nil
 }
 
 func (m *mockDBHandlerV3) BulkUpsertEventsV3(ctx context.Context, events []data_access.EventV3UpsertRecord) error {
+	m.bulkUpsertEventsCalls++
 	if m.bulkUpsertEventsErr != nil {
 		return m.bulkUpsertEventsErr
 	}
+	m.storedBulkRecords = append(m.storedBulkRecords, events...)
 	for _, e := range events {
 		m.storedEvents = append(m.storedEvents, struct {
 			namespace string
@@ -117,6 +131,7 @@ func (m *mockDBHandlerV3) BulkUpsertEventsV3(ctx context.Context, events []data_
 }
 
 func (m *mockDBHandlerV3) BulkUpsertStatsV3(ctx context.Context, events []data_access.EventV3UpsertRecord) error {
+	m.bulkUpsertStatsCalls++
 	if m.bulkUpsertStatsErr != nil {
 		return m.bulkUpsertStatsErr
 	}
@@ -157,6 +172,9 @@ func (m *mockDBHandlerV3) GetFilteredStatsV3(ctx context.Context, namespace stri
 }
 
 func (m *mockDBHandlerV3) GetEventsV3(ctx context.Context, namespace, eventContext string) ([]data_access.EventV3Record, error) {
+	if m.eventRecords != nil {
+		return m.eventRecords, nil
+	}
 	// Return mock data based on namespace and context (canonical format)
 	if namespace == "test-namespace" && eventContext == "instance_id=pod-1" {
 		now := time.Now()
@@ -209,6 +227,14 @@ func (m *mockDBHandlerV3) ReadDeploymentDeploymentStats(context.Context, uuid.UU
 func (m *mockDBHandlerV3) ListDeploymentInstancesPaginated(ctx context.Context, functionVersionId, deploymentId uuid.UUID, paginationParams data_access.PaginationParams) (data_access.PaginatedInstancesResponse, error) {
 	return data_access.PaginatedInstancesResponse{}, nil
 }
+func (m *mockDBHandlerV3) GetAccountEventsV3(ctx context.Context, namespace, eventContext, ncaID, functionID string) ([]data_access.EventV3Record, error) {
+	return []data_access.EventV3Record{}, nil
+}
+
+func (m *mockDBHandlerV3) GetAccountStatsV3(ctx context.Context, namespace, ncaID, functionID string) ([]data_access.StatsV3Record, error) {
+	return []data_access.StatsV3Record{}, nil
+}
+
 func (m *mockDBHandlerV3) Close() error {
 	return nil
 }
@@ -243,6 +269,36 @@ func createOTLPLogRecord(eventName, namespace, source, instanceID string, extraA
 		Body:           &commonv1.AnyValue{Value: &commonv1.AnyValue_StringValue{StringValue: "Test event"}},
 		Attributes:     attrs,
 	}
+}
+
+func makeCloudEvent(t *testing.T, id, eventType, instanceID string, timestamp time.Time) *cloudevents.Event {
+	t.Helper()
+	event := cloudevents.NewEvent()
+	event.SetSpecVersion(cloudevents.VersionV1)
+	event.SetID(id)
+	event.SetType(eventType)
+	event.SetSource("/test")
+	event.SetTime(timestamp)
+	event.SetExtension("namespace", "test-namespace")
+	event.SetExtension("instanceId", instanceID)
+	require.NoError(t, event.SetData(cloudevents.ApplicationJSON, map[string]string{"status": "ok"}))
+	return &event
+}
+
+func TestEventContextToCanonical_DotSeparatedInstanceID(t *testing.T) {
+	instanceID := "00000000-0000-4000-8000-000000000001.synthetic-instance"
+
+	canonical, err := eventContextToCanonical(ContextV3{InstanceID: instanceID})
+
+	require.NoError(t, err)
+	assert.Equal(t, "instance_id="+instanceID, canonical)
+}
+
+func TestEventContextToCanonical_DotsRemainInvalidForOtherContextFields(t *testing.T) {
+	_, err := eventContextToCanonical(ContextV3{DeploymentID: "deployment.invalid"})
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "invalid deployment_id")
 }
 
 // Test that namespace is required
@@ -569,13 +625,41 @@ func TestPostK8sEventV3_StatsFailureAllFail(t *testing.T) {
 	assert.Contains(t, w.Body.String(), "stats down")
 }
 
+func TestPostK8sEventV3_ClusterAuthorizationMismatchAbortsBatch(t *testing.T) {
+	mockDB := &mockDBHandlerV3{}
+	server := newServerWithMock(t, mockDB)
+
+	req := newOTLPRequest(
+		createOTLPLogRecord("pod.ready", "ns", "src", "pod-1", nil),
+		createOTLPLogRecord("pod.ready", "ns", "src", "pod-2", map[string]string{"cluster_id": "cluster-b"}),
+	)
+	body, err := proto.Marshal(req)
+	require.NoError(t, err)
+
+	logger := testutils.InitTestLogger(t)
+	httpReq := httptest.NewRequest("POST", "/v3/ledger/k8s-events", bytes.NewReader(body))
+	httpReq.Header.Set("Content-Type", "application/x-protobuf")
+	ctx := context.WithValue(httpReq.Context(), logging.LoggerKey, logging.NewTraceLogger(httpReq.Context(), logger))
+	ctx = middleware.WithNVCAIdentity(ctx, middleware.NVCAIdentity{
+		Subject:   "system:serviceaccount:customer-ns:nvca",
+		ClusterID: "cluster-a",
+	})
+	httpReq = httpReq.WithContext(ctx)
+
+	w := httptest.NewRecorder()
+	server.PostK8sEventV3(w, httpReq)
+
+	assert.Equal(t, http.StatusForbidden, w.Code)
+	assert.Empty(t, mockDB.storedEvents, "a cluster-authorization failure must abort the batch before any DB write")
+}
+
 // Test extractK8sEvent
 func TestExtractK8sEvent(t *testing.T) {
 	lr := createOTLPLogRecord("pod.ready", "tenant-123", "kubernetes", "pod-456", map[string]string{
 		"extra_field": "extra_value",
 	})
 
-	event, err := extractK8sEvent(lr)
+	event, err := extractK8sEvent(context.Background(), lr)
 	require.NoError(t, err)
 
 	// Check struct fields
@@ -603,6 +687,136 @@ func TestExtractK8sEvent(t *testing.T) {
 	assert.Equal(t, "extra_value", attrs["extra_field"])
 }
 
+// TestEventContextToCanonical_Ordering verifies the canonical string uses the
+// fixed field order and omits empty fields.
+func TestEventContextToCanonical_Ordering(t *testing.T) {
+	tests := []struct {
+		name   string
+		ctx    ContextV3
+		expect string
+	}{
+		{
+			name:   "pod shape omits empty resource_id",
+			ctx:    ContextV3{ClusterID: "clus-1", DeploymentID: "dep-1", InstanceID: "inst-1"},
+			expect: "cluster_id=clus-1,deployment_id=dep-1,instance_id=inst-1",
+		},
+		{
+			name:   "resource_id participates and sorts last",
+			ctx:    ContextV3{ClusterID: "clus-1", ResourceID: "icms-1"},
+			expect: "cluster_id=clus-1,resource_id=icms-1",
+		},
+		{
+			name:   "resource_id alone",
+			ctx:    ContextV3{ResourceID: "icms-1"},
+			expect: "resource_id=icms-1",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := eventContextToCanonical(tc.ctx)
+			require.NoError(t, err)
+			assert.Equal(t, tc.expect, got)
+		})
+	}
+}
+
+// TestExtractK8sEvent_ResourceID verifies that resource_id participates in the
+// canonical context so resources without other unique fields stay distinct.
+func TestExtractK8sEvent_ResourceID(t *testing.T) {
+	lr := createOTLPLogRecord("instance.creation", "tenant-123", "nvca", "", map[string]string{
+		"cluster_id":  "clus-1",
+		"resource_id": "icms-abc",
+	})
+
+	event, err := extractK8sEvent(context.Background(), lr)
+	require.NoError(t, err)
+
+	// resource_id participates in the context (sorted last), keeping the row unique.
+	assert.Equal(t, "cluster_id=clus-1,resource_id=icms-abc", event.Context)
+}
+
+// TestExtractK8sEvent_NVCAClusterBinding verifies that an SIS-verified NVCA
+// cluster identity is authoritative over the payload: a matching cluster_id
+// is accepted, a missing one is populated, and a mismatched one is rejected
+// so a PSAT valid for one cluster cannot write events for another.
+func TestExtractK8sEvent_NVCAClusterBinding(t *testing.T) {
+	nvcaCtx := middleware.WithNVCAIdentity(context.Background(), middleware.NVCAIdentity{
+		Subject:   "system:serviceaccount:customer-ns:nvca",
+		ClusterID: "cluster-a",
+	})
+
+	t.Run("matching payload cluster_id is accepted", func(t *testing.T) {
+		lr := createOTLPLogRecord("pod.ready", "tenant-123", "nvca", "pod-1", map[string]string{
+			"cluster_id": "cluster-a",
+		})
+		event, err := extractK8sEvent(nvcaCtx, lr)
+		require.NoError(t, err)
+		assert.Contains(t, event.Context, "cluster_id=cluster-a")
+	})
+
+	t.Run("missing payload cluster_id is populated from the verified identity", func(t *testing.T) {
+		lr := createOTLPLogRecord("pod.ready", "tenant-123", "nvca", "pod-1", nil)
+		event, err := extractK8sEvent(nvcaCtx, lr)
+		require.NoError(t, err)
+		assert.Contains(t, event.Context, "cluster_id=cluster-a")
+	})
+
+	t.Run("mismatched payload cluster_id is rejected", func(t *testing.T) {
+		lr := createOTLPLogRecord("pod.ready", "tenant-123", "nvca", "pod-1", map[string]string{
+			"cluster_id": "cluster-b",
+		})
+		_, err := extractK8sEvent(nvcaCtx, lr)
+		assert.Error(t, err)
+	})
+
+	t.Run("no NVCA identity leaves the payload cluster_id untouched", func(t *testing.T) {
+		lr := createOTLPLogRecord("pod.ready", "tenant-123", "sis", "pod-1", map[string]string{
+			"cluster_id": "cluster-a",
+		})
+		event, err := extractK8sEvent(context.Background(), lr)
+		require.NoError(t, err)
+		assert.Contains(t, event.Context, "cluster_id=cluster-a")
+	})
+}
+
+// TestExtractK8sEvent_DistinctResourceIDsDoNotCollide verifies two resources with
+// the same non-resource context but different resource_id produce distinct contexts.
+func TestExtractK8sEvent_DistinctResourceIDsDoNotCollide(t *testing.T) {
+	makeCtx := func(resourceID string) string {
+		lr := createOTLPLogRecord("instance.creation", "tenant-123", "nvca", "", map[string]string{
+			"cluster_id":  "clus-1",
+			"resource_id": resourceID,
+		})
+		event, err := extractK8sEvent(context.Background(), lr)
+		require.NoError(t, err)
+		return event.Context
+	}
+
+	assert.NotEqual(t, makeCtx("icms-1"), makeCtx("icms-2"))
+}
+
+// TestExtractK8sEvent_PodKeepsUnmappedAttrsInDetails verifies that a Pod event
+// carrying an unmapped attribute (e.g. icms_request_id) keeps it in details and
+// excludes it from the context.
+func TestExtractK8sEvent_PodKeepsUnmappedAttrsInDetails(t *testing.T) {
+	lr := createOTLPLogRecord("pod.ready", "tenant-123", "kubernetes", "pod-1", map[string]string{
+		"cluster_id":      "clus-1",
+		"icms_request_id": "icms-xyz",
+	})
+
+	event, err := extractK8sEvent(context.Background(), lr)
+	require.NoError(t, err)
+
+	// Pod context stays the original shape and excludes the unmapped attribute.
+	assert.Equal(t, "cluster_id=clus-1,instance_id=pod-1", event.Context)
+	assert.NotContains(t, event.Context, "icms_request_id")
+
+	var details map[string]any
+	require.NoError(t, json.Unmarshal(event.DetailsJSON, &details))
+	attrs := details["attributes"].(map[string]any)
+	assert.Equal(t, "icms-xyz", attrs["icms_request_id"])
+}
+
 // Test extractCloudEvent validates source is required
 func TestExtractCloudEvent_SourceRequired(t *testing.T) {
 	ce := cloudevents.NewEvent()
@@ -611,7 +825,7 @@ func TestExtractCloudEvent_SourceRequired(t *testing.T) {
 	ce.SetSource("") // Empty source
 	ce.SetExtension("namespace", "test-namespace")
 
-	_, err := extractCloudEvent(&ce)
+	_, err := extractCloudEvent(context.Background(), &ce)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "missing required field: source")
 }
@@ -624,7 +838,7 @@ func TestExtractCloudEvent_TypeRequired(t *testing.T) {
 	ce.SetSource("/test")
 	ce.SetExtension("namespace", "test-namespace")
 
-	_, err := extractCloudEvent(&ce)
+	_, err := extractCloudEvent(context.Background(), &ce)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "missing required field: type")
 }
@@ -637,9 +851,117 @@ func TestExtractCloudEvent_IdRequired(t *testing.T) {
 	ce.SetSource("/test")
 	ce.SetExtension("namespace", "test-namespace")
 
-	_, err := extractCloudEvent(&ce)
+	_, err := extractCloudEvent(context.Background(), &ce)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "missing required field: id")
+}
+
+// TestExtractCloudEvent_ResourceID verifies the resourceId extension maps into
+// the canonical context, mirroring OTLP ingestion so rows stay queryable.
+func TestExtractCloudEvent_ResourceID(t *testing.T) {
+	ce := cloudevents.NewEvent()
+	ce.SetID("test-id")
+	ce.SetType("test.event")
+	ce.SetSource("/test")
+	ce.SetExtension("namespace", "tenant-1")
+	ce.SetExtension("clusterId", "clus-1")
+	ce.SetExtension("resourceId", "icms-1")
+
+	event, err := extractCloudEvent(context.Background(), &ce)
+	require.NoError(t, err)
+	assert.Equal(t, "cluster_id=clus-1,resource_id=icms-1", event.Context)
+}
+
+// TestExtractCloudEvent_FunctionVersionIDNamespace verifies functionVersionId
+// is accepted in place of namespace and stored as the namespace.
+func TestExtractCloudEvent_FunctionVersionIDNamespace(t *testing.T) {
+	const versionID = "0f230d58-275f-444e-b30e-9c363a076702"
+	tests := []struct {
+		name       string
+		extensions map[string]string
+		want       string
+		wantErr    string
+	}{
+		{name: "namespace only", extensions: map[string]string{"namespace": versionID}, want: versionID},
+		{name: "functionVersionId only", extensions: map[string]string{"functionversionid": versionID}, want: versionID},
+		{name: "both matching", extensions: map[string]string{"namespace": versionID, "functionversionid": versionID}, want: versionID},
+		{name: "both differing", extensions: map[string]string{"namespace": "other", "functionversionid": versionID}, wantErr: "must match"},
+		{name: "neither", extensions: map[string]string{}, wantErr: ErrMissingNamespace.Error()},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ce := cloudevents.NewEvent()
+			ce.SetID("test-id")
+			ce.SetType("test.event")
+			ce.SetSource("/test")
+			for name, value := range tc.extensions {
+				ce.SetExtension(name, value)
+			}
+
+			event, err := extractCloudEvent(context.Background(), &ce)
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, event.Namespace)
+
+			var details map[string]any
+			require.NoError(t, json.Unmarshal(event.DetailsJSON, &details))
+			attrs, _ := details["attributes"].(map[string]any)
+			assert.NotContains(t, attrs, "functionversionid")
+		})
+	}
+}
+
+// TestExtractCloudEvent_NVCAClusterBinding mirrors
+// TestExtractK8sEvent_NVCAClusterBinding: bindNVCAClusterID is wired into
+// both extractK8sEvent and extractCloudEvent, so both need the same
+// match/populate/reject/no-identity coverage.
+func TestExtractCloudEvent_NVCAClusterBinding(t *testing.T) {
+	nvcaCtx := middleware.WithNVCAIdentity(context.Background(), middleware.NVCAIdentity{
+		Subject:   "system:serviceaccount:customer-ns:nvca",
+		ClusterID: "cluster-a",
+	})
+
+	newEvent := func(clusterID string) cloudevents.Event {
+		ce := cloudevents.NewEvent()
+		ce.SetID("test-id")
+		ce.SetType("test.event")
+		ce.SetSource("/test")
+		ce.SetExtension("namespace", "tenant-123")
+		if clusterID != "" {
+			ce.SetExtension("clusterId", clusterID)
+		}
+		return ce
+	}
+
+	t.Run("matching payload cluster_id is accepted", func(t *testing.T) {
+		ce := newEvent("cluster-a")
+		event, err := extractCloudEvent(nvcaCtx, &ce)
+		require.NoError(t, err)
+		assert.Contains(t, event.Context, "cluster_id=cluster-a")
+	})
+
+	t.Run("missing payload cluster_id is populated from the verified identity", func(t *testing.T) {
+		ce := newEvent("")
+		event, err := extractCloudEvent(nvcaCtx, &ce)
+		require.NoError(t, err)
+		assert.Contains(t, event.Context, "cluster_id=cluster-a")
+	})
+
+	t.Run("mismatched payload cluster_id is rejected", func(t *testing.T) {
+		ce := newEvent("cluster-b")
+		_, err := extractCloudEvent(nvcaCtx, &ce)
+		assert.Error(t, err)
+	})
+
+	t.Run("no NVCA identity leaves the payload cluster_id untouched", func(t *testing.T) {
+		ce := newEvent("cluster-a")
+		event, err := extractCloudEvent(context.Background(), &ce)
+		require.NoError(t, err)
+		assert.Contains(t, event.Context, "cluster_id=cluster-a")
+	})
 }
 
 // ======================
@@ -703,6 +1025,118 @@ func TestPostCloudEventV3_BatchMissingSpecversion(t *testing.T) {
 
 	assert.Equal(t, http.StatusBadRequest, w.Code)
 	assert.Contains(t, w.Body.String(), "specversion")
+}
+
+func TestPostCloudEventV3_ClusterAuthorizationMismatchAbortsBatch(t *testing.T) {
+	body := []byte(`[
+		{
+			"specversion": "1.0",
+			"type": "pod.ready",
+			"source": "/test",
+			"id": "event-1",
+			"namespace": "ns"
+		},
+		{
+			"specversion": "1.0",
+			"type": "pod.ready",
+			"source": "/test",
+			"id": "event-2",
+			"namespace": "ns",
+			"clusterid": "cluster-b"
+		}
+	]`)
+
+	mockDB := &mockDBHandlerV3{}
+	logger := testutils.InitTestLogger(t)
+	server := NewServer(
+		Connections{DbHandlerV2: mockDB},
+		logger,
+		nil,
+		"test",
+		&config.HTTPClientConfig{},
+		config.PaginationConfig{},
+		config.StatsConfig{},
+	)
+
+	req := httptest.NewRequest("POST", "/v3/ledger/cloudevents", bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/cloudevents-batch+json")
+	ctx := context.WithValue(req.Context(), logging.LoggerKey, logging.NewTraceLogger(req.Context(), logger))
+	ctx = middleware.WithNVCAIdentity(ctx, middleware.NVCAIdentity{
+		Subject:   "system:serviceaccount:customer-ns:nvca",
+		ClusterID: "cluster-a",
+	})
+	req = req.WithContext(ctx)
+
+	w := httptest.NewRecorder()
+	server.PostCloudEventV3(w, req)
+
+	assert.Equal(t, http.StatusForbidden, w.Code)
+	assert.Empty(t, mockDB.storedEvents, "a cluster-authorization failure must abort the batch before any DB write")
+}
+
+func TestPostCloudEventV3_BatchRejectsNullEvent(t *testing.T) {
+	w, _ := executeCloudEventsRequest(t, []byte(`[null]`), "application/cloudevents-batch+json")
+
+	assert.Equal(t, http.StatusBadRequest, w.Code)
+	assert.Contains(t, w.Body.String(), "CloudEvent must not be null")
+}
+
+func TestProcessCloudEvents_UsesBulkPersistence(t *testing.T) {
+	mockDB := &mockDBHandlerV3{}
+	server := newServerWithMock(t, mockDB)
+	ctx := makeStoreCtx(server)
+	now := time.Now()
+
+	result := server.processCloudEvents(ctx, []*cloudevents.Event{
+		makeCloudEvent(t, "event-1", "pod.ready", "00000000-0000-4000-8000-000000000001.synthetic-instance", now),
+		makeCloudEvent(t, "event-2", "pod.pending", "pod-2", now),
+	})
+
+	assert.Equal(t, 2, result.SuccessCount)
+	assert.Equal(t, 0, result.FailureCount)
+	assert.Equal(t, 0, mockDB.upsertEventCalls, "per-event LWT path must not be used")
+	assert.Equal(t, 1, mockDB.bulkUpsertEventsCalls)
+	assert.Equal(t, 1, mockDB.bulkUpsertStatsCalls)
+	require.Len(t, mockDB.storedEvents, 2)
+	contexts := []string{mockDB.storedEvents[0].context, mockDB.storedEvents[1].context}
+	assert.Contains(t, contexts,
+		"instance_id=00000000-0000-4000-8000-000000000001.synthetic-instance",
+	)
+}
+
+func TestProcessCloudEvents_DeduplicatesStorageWithoutChangingResultCounts(t *testing.T) {
+	mockDB := &mockDBHandlerV3{}
+	server := newServerWithMock(t, mockDB)
+	ctx := makeStoreCtx(server)
+	latestTimestamp := time.Now()
+
+	result := server.processCloudEvents(ctx, []*cloudevents.Event{
+		makeCloudEvent(t, "event-1", "pod.ready", "pod-1", latestTimestamp.Add(-time.Minute)),
+		makeCloudEvent(t, "event-2", "pod.ready", "pod-1", latestTimestamp),
+	})
+
+	assert.Equal(t, 2, result.SuccessCount)
+	assert.Equal(t, 0, result.FailureCount)
+	assert.Len(t, result.ProcessedEvents, 2)
+	require.Len(t, mockDB.storedEvents, 1)
+	assert.Equal(t, latestTimestamp, mockDB.storedEvents[0].timestamp)
+}
+
+func TestProcessCloudEvents_StatsFailureCountsAcceptedEvents(t *testing.T) {
+	mockDB := &mockDBHandlerV3{bulkUpsertStatsErr: fmt.Errorf("stats unavailable")}
+	server := newServerWithMock(t, mockDB)
+	ctx := makeStoreCtx(server)
+	latestTimestamp := time.Now()
+
+	result := server.processCloudEvents(ctx, []*cloudevents.Event{
+		makeCloudEvent(t, "event-1", "pod.ready", "pod-1", latestTimestamp.Add(-time.Minute)),
+		makeCloudEvent(t, "event-2", "pod.ready", "pod-1", latestTimestamp),
+	})
+
+	assert.Equal(t, 0, result.SuccessCount)
+	assert.Equal(t, 2, result.FailureCount)
+	assert.ErrorContains(t, result.LastError, "stats unavailable")
+	require.Len(t, mockDB.storedEvents, 1)
 }
 
 // Test GetStatsV3 success
@@ -932,6 +1366,132 @@ func TestGetEventsV3_Success(t *testing.T) {
 	assert.NotZero(t, response.Events[0].Timestamp)
 	assert.NotZero(t, response.Events[0].CreatedAt)
 	assert.NotZero(t, response.Events[0].UpdatedAt)
+}
+
+func TestGetEventsV3_DecodesStoredCloudEventBody(t *testing.T) {
+	const payload = `{"instanceType":"GPU","logMessage":"container in restart loop\nretrying","sequence":9007199254740993}`
+	ce := makeCloudEvent(t, "event-1", "InstanceDestroyed", "pod-1", time.Now())
+	require.NoError(t, ce.SetData(cloudevents.ApplicationJSON, json.RawMessage(payload)))
+	event, err := extractCloudEvent(context.Background(), ce)
+	require.NoError(t, err)
+
+	// This is also the representation of existing Cassandra records.
+	var stored EventDetails
+	require.NoError(t, json.Unmarshal(event.DetailsJSON, &stored))
+	assert.Equal(t, base64.StdEncoding.EncodeToString([]byte(payload)), stored.Body)
+	db := &mockDBHandlerV3{eventRecords: []data_access.EventV3Record{{
+		EventName: event.EventName, Source: event.Source,
+		Details: event.DetailsJSON, Timestamp: event.Timestamp,
+	}}}
+	logger := testutils.InitTestLogger(t)
+	server := NewServer(Connections{DbHandlerV2: db}, logger, nil, "test",
+		&config.HTTPClientConfig{}, config.PaginationConfig{}, config.StatsConfig{})
+	req := httptest.NewRequest(http.MethodGet, "/v3/ledger/namespace/test-namespace/events?instance_id=pod-1", nil)
+	ctx := context.WithValue(req.Context(), logging.LoggerKey, logging.NewTraceLogger(req.Context(), logger))
+	req = mux.SetURLVars(req.WithContext(ctx), map[string]string{"namespace": "test-namespace"})
+	w := httptest.NewRecorder()
+	server.GetEventsV3(w, req)
+	require.Equal(t, http.StatusOK, w.Code)
+	var response struct {
+		Events []struct {
+			Details struct {
+				Body json.RawMessage `json:"body"`
+			} `json:"details"`
+		} `json:"events"`
+	}
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &response))
+	require.Len(t, response.Events, 1)
+	assert.JSONEq(t, payload, string(response.Events[0].Details.Body))
+	assert.Contains(t, w.Body.String(), "9007199254740993")
+	assert.NotContains(t, w.Body.String(), base64.StdEncoding.EncodeToString([]byte(payload)))
+}
+
+func TestDecodeEventBodyPreservesOtherPayloads(t *testing.T) {
+	for _, body := range []any{
+		nil,
+		"plain message",
+		`{"already":"json text"}`,
+		base64.StdEncoding.EncodeToString([]byte("plain message")),
+		base64.StdEncoding.EncodeToString([]byte{0xff, 0x00, 0xfe}),
+		base64.StdEncoding.EncodeToString([]byte(`{"invalid":`)),
+		base64.StdEncoding.EncodeToString([]byte(`123`)),
+		base64.StdEncoding.EncodeToString([]byte(`null`)),
+		base64.StdEncoding.EncodeToString([]byte(`"text"`)),
+		map[string]any{"reason": "BackOff"},
+		[]any{"already", "structured"},
+	} {
+		t.Run(fmt.Sprintf("%v", body), func(t *testing.T) {
+			assert.Equal(t, body, decodeEventBody(body))
+		})
+	}
+}
+
+func TestDecodeEventBodyAcceptsJSONArray(t *testing.T) {
+	const payload = ` [{"message":"ready"}] `
+	body := decodeEventBody(base64.StdEncoding.EncodeToString([]byte(payload)))
+	raw, ok := body.(json.RawMessage)
+	require.True(t, ok)
+	assert.JSONEq(t, payload, string(raw))
+}
+
+// TestGetEventsV3_AttributeFilter verifies the optional generic attribute filter
+// narrows the result to events whose details attribute matches, reusing the
+// existing EventsV3Response type (no resource-specific model or namespace scan).
+func TestGetEventsV3_AttributeFilter(t *testing.T) {
+	logger := testutils.InitTestLogger(t)
+	server := NewServer(
+		Connections{DbHandlerV2: &mockDBHandlerV3{}},
+		logger, nil, "test", &config.HTTPClientConfig{}, config.PaginationConfig{}, config.StatsConfig{},
+	)
+
+	newReq := func(query string) *http.Request {
+		req := httptest.NewRequest("GET", "/v3/ledger/namespace/test-namespace/events"+query, nil)
+		ctx := req.Context()
+		ctx = context.WithValue(ctx, logging.LoggerKey, logging.NewTraceLogger(ctx, logger))
+		req = req.WithContext(ctx)
+		return mux.SetURLVars(req, map[string]string{"namespace": "test-namespace"})
+	}
+
+	// pod-1 has two events: "ready" (key2=value2) and "pending" (key1=value1).
+	// Filtering by key2=value2 returns only the "ready" event.
+	w := httptest.NewRecorder()
+	server.GetEventsV3(w, newReq("?instance_id=pod-1&attribute_key=key2&attribute_value=value2"))
+	require.Equal(t, http.StatusOK, w.Code)
+
+	var filtered EventsV3Response
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &filtered))
+	require.Len(t, filtered.Events, 1)
+	assert.Equal(t, "ready", filtered.Events[0].EventName)
+	assert.Equal(t, "value2", filtered.Events[0].Details.Attributes["key2"])
+
+	// A non-matching value excludes all events.
+	w = httptest.NewRecorder()
+	server.GetEventsV3(w, newReq("?instance_id=pod-1&attribute_key=key2&attribute_value=nope"))
+	require.Equal(t, http.StatusOK, w.Code)
+
+	var none EventsV3Response
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &none))
+	assert.Empty(t, none.Events)
+
+	// Omitting the filter returns both events (filter disabled).
+	w = httptest.NewRecorder()
+	server.GetEventsV3(w, newReq("?instance_id=pod-1"))
+	require.Equal(t, http.StatusOK, w.Code)
+
+	var all EventsV3Response
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &all))
+	assert.Len(t, all.Events, 2)
+
+	// attribute_key and attribute_value must be provided together. Supplying
+	// only one is rejected so a value-only request cannot silently disable the
+	// filter and return every event.
+	w = httptest.NewRecorder()
+	server.GetEventsV3(w, newReq("?instance_id=pod-1&attribute_value=value2"))
+	assert.Equal(t, http.StatusBadRequest, w.Code)
+
+	w = httptest.NewRecorder()
+	server.GetEventsV3(w, newReq("?instance_id=pod-1&attribute_key=key2"))
+	assert.Equal(t, http.StatusBadRequest, w.Code)
 }
 
 // Test GetEventsV3 with empty result
@@ -1186,6 +1746,17 @@ func TestStoreK8sEvent_FilteredStats_MatchingEvent_Upserts(t *testing.T) {
 	assert.Equal(t, "ns-1", call.namespace)
 	assert.Equal(t, "instance_id=pod-1", call.context)
 	assert.Equal(t, "ready", call.eventName)
+	assert.Equal(t, "kubernetes", call.source)
+}
+
+func TestStoreEventPassesSourceToStatsWrites(t *testing.T) {
+	db := &mockDBHandlerV3{}
+	server := newTestServerWithStatsConfig(t, db, config.StatsConfig{FilteredStatsEnabledEventNames: []string{"ready"}})
+	event := makeEvent("ready")
+	event.Source = "grpc-proxy"
+	require.NoError(t, server.storeK8sEvent(makeStoreCtx(server), event))
+	require.Equal(t, "grpc-proxy", db.upsertStatsCalls[0].source)
+	require.Equal(t, "grpc-proxy", db.upsertFilteredStatsCalls[0].source)
 }
 
 // Non-empty filtered-view allowlist + non-matching event -> filtered stats table NOT written.

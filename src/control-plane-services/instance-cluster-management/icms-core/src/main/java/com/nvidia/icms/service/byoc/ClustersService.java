@@ -16,6 +16,7 @@
  */
 package com.nvidia.icms.service.byoc;
 
+import com.nvidia.icms.configuration.bean.CapacityGatingProperties;
 import com.nvidia.icms.configuration.bean.IcmsConfigurationProperties;
 import com.nvidia.icms.configuration.nvca.NvcaConfigurationProperties;
 import com.nvidia.icms.inbound.rest.model.byoc.ClusterGroupResponse;
@@ -30,15 +31,12 @@ import com.nvidia.icms.inbound.rest.model.byoc.NodeTypeEnum;
 import com.nvidia.icms.outbound.cassandra.byoc.ClusterRepository;
 import com.nvidia.icms.outbound.cassandra.byoc.NvcaClusterRepository;
 import com.nvidia.icms.outbound.cassandra.byoc.NvcaConverter;
-import com.nvidia.icms.outbound.cassandra.byoc.entity.ClusterByGroupIdAndIdEntity;
-import com.nvidia.icms.outbound.cassandra.byoc.entity.ClusterGroupsByAuthorizedAccountsEntity;
-import com.nvidia.icms.outbound.cassandra.byoc.entity.ClustersByAuthorizedAccountsEntity;
-import com.nvidia.icms.outbound.cassandra.byoc.entity.GpuUdt;
+import com.nvidia.icms.outbound.cassandra.byoc.entity.ClusterEntity;
 import com.nvidia.icms.outbound.cassandra.byoc.entity.GpuV5Udt;
-import com.nvidia.icms.outbound.cassandra.byoc.entity.InstanceTypeUdt;
 import com.nvidia.icms.outbound.cassandra.byoc.entity.InstanceTypeV5Udt;
 import com.nvidia.icms.service.InstanceServiceHelper;
 import com.nvidia.icms.service.extensions.api.ClusterAuthorizationService;
+import com.nvidia.icms.service.gating.CapacityGatingService;
 import com.nvidia.icms.service.platform.ComputePlatformService;
 import com.nvidia.icms.util.GsonCompatMapper;
 import io.micrometer.observation.annotation.Observed;
@@ -79,12 +77,15 @@ public class ClustersService {
     private final InstanceServiceHelper instanceServiceHelper;
 
     private final IcmsConfigurationProperties icmsConfigurationProperties;
+    private final CapacityGatingProperties capacityGatingProperties;
 
     private final ClusterTargetingHelper clusterTargetingHelper;
 
     private final ComputePlatformService computePlatformService;
 
     private final ClusterAuthorizationService clusterAuthorizationService;
+
+    private final CapacityGatingService capacityGatingService;
 
     /**
      * This is a static class to store READY cluster information per GPU from a cluster
@@ -124,60 +125,25 @@ public class ClustersService {
 
         clusterGroupsSet.addAll(fetchClusterGroupsForNvca(ncaId, instanceTypeUsageEnum));
 
-        if (clusterAuthorizationService.isDetailedTargetingFlowEnabled()) {
-            // NEW: non-BYOC with authorization filtering using hardcoded cluster group ID.
+        capacityGatingService.removeGatedClusterGroups(clusterGroupsSet, ncaId);
+
+        if (!capacityGatingProperties.isOrgDenied(ncaId)) {
             ClusterGroups nonByocClusterGroup = clusterAuthorizationService
                     .fetchAuthorizedClusterGroup(ncaId, instanceTypeUsageEnum);
             if (nonByocClusterGroup != null) {
-                clusterGroupsSet.add(nonByocClusterGroup);
+                Set<ClusterGroups> nonByocGroups = new HashSet<>(Set.of(nonByocClusterGroup));
+                // Opted-in providers gate real clusters before aggregation and may return
+                // compatibility IDs. Preserve the existing final filter for older providers.
+                if (!clusterAuthorizationService.appliesCapacityGatingBeforeAggregation()) {
+                    capacityGatingService.removeGatedClusterGroups(nonByocGroups, ncaId);
+                }
+                clusterGroupsSet.addAll(nonByocGroups);
             }
-        } else {
-            log.info("Using BART flow to fetch clusterGroup details for non-BYOC, ncaId: {}", ncaId);
-            // OLD: non-BYOC from BART tables
-            clusterGroupsSet.addAll(fetchClusterGroupsForBart(ncaId));
         }
 
         return ClusterGroupResponse.builder()
                 .clusterGroup(clusterGroupsSet)
                 .build();
-    }
-
-    /**
-     *  All BYOC clusters are migrated to NVCA flow
-     *  Only non-BYOC manually registered clusters are present with BART flow and added by this function in response
-     *  For non-BYOC manually registered clusters all the instance types will have nodeType as "SINGLE"
-     *  We won't need to do instanceTypeUsage filtering for non-BYOC manually registered clusters as SINGLE nodeType will always be included in response
-     */
-    private Set<ClusterGroups> fetchClusterGroupsForBart(String ncaId) {
-        // Adding cluster groups from WILDCARD(*)
-        Set<ClusterGroups> clusterGroupsSet = getClusterGroupsForBart(WILDCARD);
-
-        // Fetching info of all the clusters available for given ncaId
-        if (ncaId != null && !ncaId.equals(WILDCARD)) {
-            clusterGroupsSet.addAll(getClusterGroupsForBart(ncaId));
-        }
-
-        filterRestrictedGpusForComputePlatformGroups(clusterGroupsSet, ncaId);
-        return clusterGroupsSet;
-    }
-
-    /**
-     * Restricts limited GPUs to dedicated NGC orgs on compute-platform cluster
-     * groups. No-op when {@code icms.gpu-allowed-nca-ids} is empty or the GPU is not listed
-     * (existing behavior); BYOC groups are never gated.
-     */
-    private void filterRestrictedGpusForComputePlatformGroups(Set<ClusterGroups> clusterGroupsSet,
-                                                              String ncaId) {
-        clusterGroupsSet.removeIf(clusterGroup -> {
-            if (!computePlatformService.isPlatformCluster(clusterGroup.getName())) {
-                return false;
-            }
-            if (clusterGroup.getGpus() != null) {
-                clusterGroup.getGpus().removeIf(gpu ->
-                        !icmsConfigurationProperties.isNcaAllowedForGpu(gpu.getName(), ncaId));
-            }
-            return clusterGroup.getGpus() == null || clusterGroup.getGpus().isEmpty();
-        });
     }
 
     private Set<ClusterGroups> fetchClusterGroupsForNvca(String ncaId,
@@ -194,71 +160,6 @@ public class ClustersService {
         }
 
         return new HashSet<>(groupIdToClusterGroupRespMap.values());
-    }
-
-    private Set<ClusterGroups> getClusterGroupsForBart(String ncaId) {
-
-        Set<ClusterGroups> clusterGroupsSet = new HashSet<>();
-
-        List<ClusterGroupsByAuthorizedAccountsEntity>
-                clusterGroupsByAuthorizedAccountsEntities =
-                clusterRepository.getAllClusterGroupsInAuthorizedAccount(ncaId);
-
-        for (ClusterGroupsByAuthorizedAccountsEntity entity : clusterGroupsByAuthorizedAccountsEntities) {
-            Set<ClustersResponse> clustersResponses =
-                    getClustersFromClusterGroupForBart(entity.getKey().getClusterGroupId())
-                            .stream()
-                            .map(ClustersService::toClustersResponse)
-                            .collect(Collectors.toSet());
-
-            // Don't include cluster group if no cluster is Ready
-            if (clustersResponses.isEmpty()) {
-                continue;
-            }
-            ClusterGroups clusterGroups = ClusterGroups.builder()
-                    .id(entity.getKey().getClusterGroupId())
-                    .name(entity.getKey().getClusterGroupName())
-                    .gpus(toGpuResponse(entity.getGpus()))
-                    .authorizedNcaIds(entity.getAuthorizedNcaIds())
-                    .ncaId(entity.getNcaId())
-                    .clusters(clustersResponses)
-                    .build();
-            clusterGroupsSet.add(clusterGroups);
-        }
-
-        return clusterGroupsSet;
-    }
-
-    public Set<ClusterByGroupIdAndIdEntity> getClustersFromClusterGroupForBart(
-            String clusterGroupId) {
-        Set<ClusterByGroupIdAndIdEntity> entities = new HashSet<>();
-
-        List<ClusterByGroupIdAndIdEntity>
-                clustersFromDb = clusterRepository.getClustersFromClusterGroup(clusterGroupId);
-
-        for (ClusterByGroupIdAndIdEntity entity : clustersFromDb) {
-            // Don't include cluster either if it is not Ready or it is not Healthy
-            if (entity.getClusterStatus() != ClusterStatusEnum.READY) {
-                log.info(
-                        "Cluster with id {} name {} from cluster group id {} name {} is not READY hence avoiding populating in response for BART",
-                        entity.getKey().getClusterId(), entity.getClusterName(),
-                        entity.getClusterGroupName(), entity.getKey().getClusterGroupId());
-                continue;
-            }
-
-            // Don't include NVCA migrated clusters
-            if (entity.getNvcaVersion() != null) {
-                log.info(
-                        "Cluster with id {} name {} from cluster group id {} name {} is migrated to NVCA hence avoiding populating in response for BART",
-                        entity.getKey().getClusterId(), entity.getClusterName(),
-                        entity.getClusterGroupName(), entity.getKey().getClusterGroupId());
-                continue;
-            }
-
-            entities.add(entity);
-        }
-
-        return entities;
     }
 
     private void getClusterGroupsForNvca(
@@ -280,7 +181,7 @@ public class ClustersService {
          */
 
         // 1. Fetch allClusters available for given ncaId
-        List<ClustersByAuthorizedAccountsEntity> clustersInAuthorizedAccount = nvcaClusterRepository.getAllClustersInAuthorizedAccount(
+        List<ClusterEntity> clustersInAuthorizedAccount = nvcaClusterRepository.getAllClustersInAuthorizedAccount(
                 ncaId);
 
         // Replacing WILDCARD with * for comparison
@@ -288,7 +189,7 @@ public class ClustersService {
 
         Map<String, Set<ReadyClusterInfo>> groupIdToReadyClustersInfoCache = new HashMap<>();
 
-        for (ClustersByAuthorizedAccountsEntity entity : clustersInAuthorizedAccount) {
+        for (ClusterEntity entity : clustersInAuthorizedAccount) {
             // If cluster belongs to a first-party compute platform cluster group then skip it
             if (computePlatformService.isPlatformCluster(entity.getClusterGroupName())) {
                 continue;
@@ -298,7 +199,7 @@ public class ClustersService {
                                              groupIdToReadyClustersInfoCache);
             Set<ReadyClusterInfo> readyClusterSet = groupIdToReadyClustersInfoCache.get(
                     entity.getClusterGroupId());
-            ReadyClusterInfo readyClusterInfo = getClusterInfo(entity.getKey().getClusterId(),
+            ReadyClusterInfo readyClusterInfo = getClusterInfo(entity.getClusterId(),
                                                                readyClusterSet);
 
             // 3. Validate clusterHealthStatus if not READY then ignore
@@ -308,7 +209,7 @@ public class ClustersService {
 
             // 4. Find allowed GPUs for given ncaId
             Set<GpuV5Udt> allowedGpusFromEntityForNcaId = getAllowedGpus(
-                    NvcaConverter.getGpusV5(entity), ncaId, readyClusterSet);
+                    entity.getGpusV5(), ncaId, readyClusterSet);
 
             // 5. Filter allowed GPUs against instanceTypeUsage filter
             Set<GpuResponse> filteredGpuResposneSet = applyInstanceTypeUsageFilter(
@@ -318,7 +219,7 @@ public class ClustersService {
             if (filteredGpuResposneSet.isEmpty()) {
                 log.info(
                         "cluster with id {} don't have any GPUs for instanceTypeUsageFilter {}, ignoring cluster from response",
-                        entity.getKey().getClusterId(), instanceTypeUsageEnum);
+                        entity.getClusterId(), instanceTypeUsageEnum);
 
                 continue;
             }
@@ -500,16 +401,16 @@ public class ClustersService {
         });
     }
 
-    public Set<ClusterByGroupIdAndIdEntity> getAllReadyClusters(String clusterGroupId) {
+    public Set<ClusterEntity> getAllReadyClusters(String clusterGroupId) {
         return clusterRepository.getClustersFromClusterGroup(clusterGroupId)
                 .stream()
                 .filter(entity -> ClusterStatusEnum.READY.equals(entity.getClusterStatus())
-                        && !isSetEmptyOrNull(NvcaConverter.getGpusV5(entity)))
+                        && !isSetEmptyOrNull(entity.getGpusV5()))
                 .collect(Collectors.toSet());
     }
 
     public static Set<ClustersService.ReadyClusterInfo> toReadyClusterInfo(
-            Set<ClusterByGroupIdAndIdEntity> clusterByGroupIdAndIdEntities) {
+            Set<ClusterEntity> clusterByGroupIdAndIdEntities) {
         return clusterByGroupIdAndIdEntities
                 .stream()
                 .flatMap(entity -> toReadyClusterInfo(entity).stream())
@@ -517,9 +418,9 @@ public class ClustersService {
     }
 
     public static Set<ClustersService.ReadyClusterInfo> toReadyClusterInfo(
-            ClusterByGroupIdAndIdEntity entity) {
+            ClusterEntity entity) {
         Set<ClustersService.ReadyClusterInfo> clusterInfo = new HashSet<>();
-        for (GpuV5Udt gpuV5 : NvcaConverter.getGpusV5(entity)) {
+        for (GpuV5Udt gpuV5 : entity.getGpusV5()) {
             ReadyClusterInfo readyClusterInfo = toReadyClusterInfo(gpuV5, entity);
             clusterInfo.add(readyClusterInfo);
         }
@@ -527,17 +428,17 @@ public class ClustersService {
     }
 
     public static ReadyClusterInfo toReadyClusterInfo(
-            GpuV5Udt gpuV5, ClusterByGroupIdAndIdEntity entity) {
+            GpuV5Udt gpuV5, ClusterEntity entity) {
         return ReadyClusterInfo.builder()
                 .gpu(gpuV5.getName())
                 .instanceTypes(gpuV5.getInstanceTypes())
                 .supportedNodeTypes(getNodeTypesForInstanceType(gpuV5.getInstanceTypes()))
-                .clusterId(entity.getKey().getClusterId())
+                .clusterId(entity.getClusterId())
                 .clusterName(entity.getClusterName())
                 .name(entity.getClusterName())
                 .clusterStatus(entity.getClusterStatus())
                 .k8sVersion(entity.getK8sVersion())
-                .clusterGroupId(entity.getKey().getClusterGroupId())
+                .clusterGroupId(entity.getClusterGroupId())
                 .clusterGroupName(entity.getClusterGroupName())
                 .primaryNcaId(entity.getNcaId())
                 .authorizedNcaIds(entity.getAuthorizedNcaIds())
@@ -564,16 +465,6 @@ public class ClustersService {
         allAttributes.addAll(Optional.ofNullable(customAttributes).orElse(new HashSet<>()));
         return allAttributes;
     }
-
-    private static ClusterGroups.ClustersResponse toClustersResponse(
-            ClusterByGroupIdAndIdEntity entity) {
-        return ClusterGroups.ClustersResponse.builder()
-                .id(entity.getKey().getClusterId())
-                .k8sVersion(entity.getK8sVersion())
-                .name(entity.getClusterName())
-                .build();
-    }
-
 
     /**
      * Apply {@link InstanceTypeUsageEnum}-based filtering to the supplied GPU set and
@@ -683,46 +574,6 @@ public class ClustersService {
                 .build();
     }
 
-    private Set<GpuResponse> toGpuResponse(Set<GpuUdt> gpusStoredInDb) {
-
-        Set<GpuResponse> gpuResponses = new HashSet<>();
-        for (GpuUdt entity : gpusStoredInDb) {
-            GpuResponse gpuResponse = GpuResponse.builder()
-                    .name(entity.getName())
-                    .instanceTypes(toInstanceTypeResponse(entity.getInstanceTypes()))
-                    .build();
-
-            gpuResponses.add(gpuResponse);
-        }
-
-        return gpuResponses;
-    }
-
-    private Set<InstanceTypeResponse> toInstanceTypeResponse(
-            Set<InstanceTypeUdt> instanceTypeStoredInDb) {
-
-        Set<InstanceTypeResponse> instanceTypeResponses = new HashSet<>();
-
-        for (InstanceTypeUdt entity : instanceTypeStoredInDb) {
-            InstanceTypeResponse instanceTypeResponse =
-                    InstanceTypeResponse.builder()
-                            .value(entity.getValue())
-                            .name(entity.getName())
-                            .isDefault(Boolean.TRUE.equals(entity.getIsDefault()) ? true : null)
-                            .description(entity.getDescription())
-
-                            /*
-                             *  All BYOC clusters are migrated to NVCA flow
-                             *  Only non-BYOC manually registered clusters are present with BART flow and added by this function in response
-                             *  For non-BYOC manually registered clusters all the instance types will have nodeType as "SINGLE"
-                             */
-                            .nodeType(NodeTypeEnum.SINGLE)
-                            .build();
-            instanceTypeResponses.add(instanceTypeResponse);
-        }
-        return instanceTypeResponses;
-    }
-
     private static Set<InstanceTypeResponse> toInstanceTypeV5Response(
             Set<InstanceTypeV5Udt> instanceTypeStoredInDb) {
 
@@ -815,4 +666,3 @@ public class ClustersService {
     }
 
 }
-

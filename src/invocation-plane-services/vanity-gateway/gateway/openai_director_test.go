@@ -28,8 +28,10 @@ import (
 	"net/http/httptest"
 	"regexp"
 	"runtime"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/goccy/go-json"
@@ -43,6 +45,36 @@ type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
 	return f(req)
+}
+
+func testShadowConfigs(modelNames []string, percentage int) []shadowConfig {
+	return testShadowConfigsWithPolicy(modelNames, percentage, config.ShadowSamplingMethodRandom, false)
+}
+
+func testShadowSamplingMethods(methods ...config.ShadowSamplingMethod) config.ShadowSamplingMethods {
+	result := append(config.ShadowSamplingMethods(nil), methods...)
+	if len(result) == 0 || result[len(result)-1] != config.ShadowSamplingMethodRandom {
+		result = append(result, config.ShadowSamplingMethodRandom)
+	}
+	return result
+}
+
+func testShadowConfigsWithPolicy(
+	modelNames []string,
+	percentage int,
+	samplingMethod config.ShadowSamplingMethod,
+	cancelOnClientDisconnect bool,
+) []shadowConfig {
+	shadows := make([]shadowConfig, 0, len(modelNames))
+	for _, modelName := range modelNames {
+		shadows = append(shadows, shadowConfig{
+			modelName:                modelName,
+			percentage:               percentage,
+			samplingMethods:          testShadowSamplingMethods(samplingMethod),
+			cancelOnClientDisconnect: cancelOnClientDisconnect,
+		})
+	}
+	return shadows
 }
 
 type failingResponseWriter struct {
@@ -95,6 +127,18 @@ func TestExtractOpenAIJSONBody(t *testing.T) {
 			expectedStream: false,
 		},
 		{
+			name:           "Duplicate fields use the first value",
+			requestBody:    `{"model":"first","model":"second","stream":false,"stream":true}`,
+			expectedModel:  "first",
+			expectedStream: false,
+		},
+		{
+			name:           "Null stream defaults to false",
+			requestBody:    `{"model":"gpt-4","stream":null}`,
+			expectedModel:  "gpt-4",
+			expectedStream: false,
+		},
+		{
 			name:        "Invalid JSON",
 			requestBody: `{invalid json}`,
 			expectError: true,
@@ -141,6 +185,14 @@ func TestExtractOpenAIJSONBody(t *testing.T) {
 
 	t.Run("JSON without model field returns errModelFieldMissing", func(t *testing.T) {
 		req, err := http.NewRequest("POST", "/v1/chat/completions", bytes.NewBufferString(`{"stream":true}`))
+		require.NoError(t, err)
+
+		_, err = extractOpenAIJSONBody(req)
+		require.ErrorIs(t, err, errModelFieldMissing)
+	})
+
+	t.Run("Null model returns errModelFieldMissing", func(t *testing.T) {
+		req, err := http.NewRequest("POST", "/v1/chat/completions", bytes.NewBufferString(`{"model":null}`))
 		require.NoError(t, err)
 
 		_, err = extractOpenAIJSONBody(req)
@@ -275,10 +327,10 @@ func TestExtractOpenAIMultipartBody(t *testing.T) {
 	})
 }
 
-func TestRewriteShadowRequestModel(t *testing.T) {
+func TestReplaceTopLevelModelKeepsOriginalBody(t *testing.T) {
 	original := []byte(`{"model":"facebook/opt-125m","messages":[{"role":"user","content":"hello"}],"stream":true}`)
 
-	rewritten, err := rewriteShadowRequestModel(bytes.Clone(original), "private/facebook/opt-125m-shadow")
+	rewritten, err := replaceTopLevelModel(bytes.Clone(original), "private/facebook/opt-125m-shadow")
 	require.NoError(t, err)
 
 	var body map[string]any
@@ -302,8 +354,7 @@ func TestBuildModelMapping(t *testing.T) {
 			OutgoingPathOverride:   "/custom/path",
 			UsePexec:               true,
 			TooManyRequestsMessage: "Try a partner API!",
-			ShadowModelNames:       []string{"private/facebook/opt-125m-shadow"},
-			ShadowPercentage:       &shadowPct,
+			Shadows:                testShadowConfigs([]string{"private/facebook/opt-125m-shadow"}, shadowPct),
 		},
 		"private/facebook/opt-125m-shadow": {
 			FunctionId:        "shadow-func",
@@ -319,8 +370,7 @@ func TestBuildModelMapping(t *testing.T) {
 	assert.Equal(t, "/custom/path", *functionInfo.pathOverride)
 	assert.True(t, functionInfo.usePexec)
 	assert.Equal(t, "Try a partner API!", functionInfo.tooManyRequestsMessage)
-	assert.Equal(t, []string{"private/facebook/opt-125m-shadow"}, functionInfo.shadowModelNames)
-	assert.Equal(t, shadowPct, functionInfo.shadowPercentage)
+	assert.Equal(t, testShadowConfigs([]string{"private/facebook/opt-125m-shadow"}, shadowPct), functionInfo.shadows)
 
 	_, shadowIsPublic := mapping.modelNameToModelInfo["private/facebook/opt-125m-shadow"]
 	assert.False(t, shadowIsPublic)
@@ -331,13 +381,17 @@ func TestBuildModelMappingPreservesAndDefaultsShadowSamplingMethod(t *testing.T)
 
 	mapping, err := buildModelMapping(map[string]ModelNameToFunctionIdVersionId{
 		"facebook/opt-125m": {
-			FunctionId:           "func-123",
-			ShadowModelNames:     []string{"private/facebook/opt-125m-shadow"},
-			ShadowSamplingMethod: config.ShadowSamplingMethodPerBearerKey,
+			FunctionId: "func-123",
+			Shadows: testShadowConfigsWithPolicy(
+				[]string{"private/facebook/opt-125m-shadow"},
+				100,
+				config.ShadowSamplingMethodPerBearerKey,
+				false,
+			),
 		},
 		"meta/llama-3.1-8b": {
-			FunctionId:       "func-456",
-			ShadowModelNames: []string{"private/meta/llama-3.1-8b-shadow"},
+			FunctionId: "func-456",
+			Shadows:    testShadowConfigs([]string{"private/meta/llama-3.1-8b-shadow"}, 100),
 		},
 		"private/facebook/opt-125m-shadow": {
 			FunctionId: "shadow-func",
@@ -348,8 +402,10 @@ func TestBuildModelMappingPreservesAndDefaultsShadowSamplingMethod(t *testing.T)
 	}, privateModelMatcher)
 	require.NoError(t, err)
 
-	assert.Equal(t, config.ShadowSamplingMethodPerBearerKey, mapping.modelNameToNVCFUrl["facebook/opt-125m"].shadowSamplingMethod)
-	assert.Equal(t, config.ShadowSamplingMethodRandom, mapping.modelNameToNVCFUrl["meta/llama-3.1-8b"].shadowSamplingMethod)
+	optShadows := mapping.modelNameToNVCFUrl["facebook/opt-125m"].shadows
+	llamaShadows := mapping.modelNameToNVCFUrl["meta/llama-3.1-8b"].shadows
+	assert.Equal(t, testShadowSamplingMethods(config.ShadowSamplingMethodPerBearerKey), optShadows[0].samplingMethods)
+	assert.Equal(t, testShadowSamplingMethods(config.ShadowSamplingMethodRandom), llamaShadows[0].samplingMethods)
 }
 
 func TestResolveModelMappedRequestAddsMetricAttributes(t *testing.T) {
@@ -395,11 +451,11 @@ func TestBuildModelMappingPreservesMultipleShadowTargets(t *testing.T) {
 	mapping, err := buildModelMapping(map[string]ModelNameToFunctionIdVersionId{
 		"facebook/opt-125m": {
 			FunctionId: "func-123",
-			ShadowModelNames: []string{
+			Shadows: testShadowConfigs([]string{
 				"private/facebook/opt-125m-shadow-a",
 				"private/facebook/opt-125m-shadow-b",
 				"private/facebook/opt-125m-shadow-c",
-			},
+			}, 100),
 		},
 		"private/facebook/opt-125m-shadow-a": {FunctionId: "shadow-a-func"},
 		"private/facebook/opt-125m-shadow-b": {FunctionId: "shadow-b-func"},
@@ -409,11 +465,11 @@ func TestBuildModelMappingPreservesMultipleShadowTargets(t *testing.T) {
 
 	functionInfo, ok := mapping.modelNameToNVCFUrl["facebook/opt-125m"]
 	require.True(t, ok)
-	assert.Equal(t, []string{
+	assert.Equal(t, testShadowConfigs([]string{
 		"private/facebook/opt-125m-shadow-a",
 		"private/facebook/opt-125m-shadow-b",
 		"private/facebook/opt-125m-shadow-c",
-	}, functionInfo.shadowModelNames)
+	}, 100), functionInfo.shadows)
 }
 
 func TestConvertIntoModelNameToFunctionIdAndVersionIdMappingV2(t *testing.T) {
@@ -433,10 +489,10 @@ func TestConvertIntoModelNameToFunctionIdAndVersionIdMappingV2(t *testing.T) {
 			ShadowModelName:                "private/facebook/opt-125m-shadow",
 			ShadowModelNames:               []string{"private/facebook/opt-125m-shadow-b"},
 			ShadowPercentage:               &shadowPct,
-			ShadowSamplingMethod:           config.ShadowSamplingMethodPerBearerKey,
+			ShadowSamplingMethod:           config.ShadowSamplingMethods{config.ShadowSamplingMethodPerBearerKey},
 			ShadowCancelOnClientDisconnect: true,
 		},
-	})
+	}, "openai.chatCompletions")
 
 	expected, ok := result["facebook/opt-125m"]
 	require.True(t, ok)
@@ -447,13 +503,51 @@ func TestConvertIntoModelNameToFunctionIdAndVersionIdMappingV2(t *testing.T) {
 	assert.Equal(t, config.SessionTimeoutSeconds(900), expected.SessionTimeout)
 	assert.Equal(t, eolDate, expected.EOL)
 	assert.Equal(t, "Try a partner API!", expected.TooManyRequestsMessage)
-	assert.Equal(t, []string{
-		"private/facebook/opt-125m-shadow",
-		"private/facebook/opt-125m-shadow-b",
-	}, expected.ShadowModelNames)
-	assert.Equal(t, &shadowPct, expected.ShadowPercentage)
-	assert.Equal(t, config.ShadowSamplingMethodPerBearerKey, expected.ShadowSamplingMethod)
-	assert.True(t, expected.ShadowCancelOnClientDisconnect)
+	assert.Equal(t, []string{config.DefaultPromptCacheKeyHeader}, expected.PromptCacheKeyHeaders)
+	assert.Equal(t, testShadowConfigsWithPolicy(
+		[]string{
+			"private/facebook/opt-125m-shadow",
+			"private/facebook/opt-125m-shadow-b",
+		},
+		shadowPct,
+		config.ShadowSamplingMethodPerBearerKey,
+		true,
+	), expected.Shadows)
+}
+
+func TestConvertIntoModelNameToFunctionIdAndVersionIdMappingV2PreservesPerShadowPolicies(t *testing.T) {
+	percentage := 25
+	result := convertIntoModelNameToFunctionIdAndVersionIdMappingV2(map[string]config.ModelFunctionDetails{
+		"model-key": {
+			ModelName:  "facebook/opt-125m",
+			FunctionID: "func-123",
+			Shadows: []config.ShadowConfig{
+				{
+					ModelName:                "private/facebook/opt-125m-shadow-a",
+					Percentage:               &percentage,
+					SamplingMethod:           config.ShadowSamplingMethods{config.ShadowSamplingMethodPerBearerKey},
+					CancelOnClientDisconnect: true,
+				},
+				{ModelName: "private/facebook/opt-125m-shadow-b"},
+			},
+		},
+	}, "openai.chatCompletions")
+
+	expected, ok := result["facebook/opt-125m"]
+	require.True(t, ok)
+	assert.Equal(t, []shadowConfig{
+		{
+			modelName:                "private/facebook/opt-125m-shadow-a",
+			percentage:               percentage,
+			samplingMethods:          testShadowSamplingMethods(config.ShadowSamplingMethodPerBearerKey),
+			cancelOnClientDisconnect: true,
+		},
+		{
+			modelName:       "private/facebook/opt-125m-shadow-b",
+			percentage:      100,
+			samplingMethods: testShadowSamplingMethods(config.ShadowSamplingMethodRandom),
+		},
+	}, expected.Shadows)
 }
 
 func TestDefaultShadowPercentage(t *testing.T) {
@@ -463,6 +557,54 @@ func TestDefaultShadowPercentage(t *testing.T) {
 	assert.Equal(t, custom, defaultShadowPercentage(&custom))
 }
 
+func TestDefaultShadowSamplingMethodsAppendsRandomFallback(t *testing.T) {
+	tests := []struct {
+		name string
+		in   config.ShadowSamplingMethods
+		want config.ShadowSamplingMethods
+	}{
+		{name: "omitted", want: testShadowSamplingMethods()},
+		{
+			name: "deterministic scalar",
+			in:   config.ShadowSamplingMethods{config.ShadowSamplingMethodPerBearerKey},
+			want: testShadowSamplingMethods(config.ShadowSamplingMethodPerBearerKey),
+		},
+		{
+			name: "ordered list",
+			in: config.ShadowSamplingMethods{
+				config.ShadowSamplingMethodPromptCacheKey,
+				config.ShadowSamplingMethodFirstMessageHash,
+			},
+			want: testShadowSamplingMethods(
+				config.ShadowSamplingMethodPromptCacheKey,
+				config.ShadowSamplingMethodFirstMessageHash,
+			),
+		},
+		{
+			name: "explicit random",
+			in: config.ShadowSamplingMethods{
+				config.ShadowSamplingMethodPromptCacheKey,
+				config.ShadowSamplingMethodRandom,
+			},
+			want: config.ShadowSamplingMethods{
+				config.ShadowSamplingMethodPromptCacheKey,
+				config.ShadowSamplingMethodRandom,
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := defaultShadowSamplingMethods(tc.in)
+			assert.Equal(t, tc.want, got)
+			if len(tc.in) > 0 {
+				got[0] = config.ShadowSamplingMethodRandom
+				assert.NotEqual(t, got[0], tc.in[0])
+			}
+		})
+	}
+}
+
 func TestResolveModelMappedRequestPreservesShadowConfig(t *testing.T) {
 	director := &OpenAIDirector{}
 	writer := httptest.NewRecorder()
@@ -470,9 +612,8 @@ func TestResolveModelMappedRequestPreservesShadowConfig(t *testing.T) {
 
 	modelMapping := map[string]FunctionInfo{
 		"facebook/opt-125m": {
-			functionId:       "primary-func",
-			shadowModelNames: []string{"private/facebook/opt-125m-shadow"},
-			shadowPercentage: 100,
+			functionId: "primary-func",
+			shadows:    testShadowConfigs([]string{"private/facebook/opt-125m-shadow"}, 100),
 		},
 		"private/facebook/opt-125m-shadow": {
 			functionId: "shadow-func",
@@ -481,8 +622,7 @@ func TestResolveModelMappedRequestPreservesShadowConfig(t *testing.T) {
 
 	resolved, handled := director.resolveModelMappedRequest(writer, req, modelMapping)
 	require.False(t, handled)
-	assert.Equal(t, []string{"private/facebook/opt-125m-shadow"}, resolved.functionInfo.shadowModelNames)
-	assert.Equal(t, 100, resolved.functionInfo.shadowPercentage)
+	assert.Equal(t, testShadowConfigs([]string{"private/facebook/opt-125m-shadow"}, 100), resolved.functionInfo.shadows)
 
 	body, err := io.ReadAll(resolved.request.Body)
 	require.NoError(t, err)
@@ -506,9 +646,8 @@ func TestDispatchShadowIfNeededReplaysHandlerAndRewritesBody(t *testing.T) {
 
 	modelMapping := map[string]FunctionInfo{
 		"facebook/opt-125m": {
-			functionId:       "primary-func",
-			shadowModelNames: []string{"private/facebook/opt-125m-shadow"},
-			shadowPercentage: 100,
+			functionId: "primary-func",
+			shadows:    testShadowConfigs([]string{"private/facebook/opt-125m-shadow"}, 100),
 		},
 		"private/facebook/opt-125m-shadow": {
 			functionId: "shadow-func",
@@ -526,11 +665,10 @@ func TestDispatchShadowIfNeededReplaysHandlerAndRewritesBody(t *testing.T) {
 	resolved := resolvedOpenAIRequest{
 		request: req,
 		functionInfo: FunctionInfo{
-			shadowModelNames: []string{"private/facebook/opt-125m-shadow"},
-			shadowPercentage: 100,
+			shadows: testShadowConfigs([]string{"private/facebook/opt-125m-shadow"}, 100),
 		},
 	}
-	director.dispatchShadowIfNeeded(resolved, modelMapping)
+	director.dispatchShadowIfNeeded(resolved, modelMapping, shadowSamplingEndpointNone)
 
 	assert.Eventually(t, func() bool { return received.Load() }, 5*time.Second, 10*time.Millisecond)
 
@@ -538,6 +676,67 @@ func TestDispatchShadowIfNeededReplaysHandlerAndRewritesBody(t *testing.T) {
 	require.NoError(t, json.Unmarshal([]byte(receivedBody), &shadowBody))
 	assert.Equal(t, "private/facebook/opt-125m-shadow", shadowBody["model"])
 	assert.Equal(t, true, shadowBody["stream"])
+}
+
+func TestDispatchShadowIfNeededIsolatesRewriteFailure(t *testing.T) {
+	var receivedModels sync.Map
+	var receivedCount atomic.Int32
+
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		var payload map[string]any
+		if err := json.Unmarshal(body, &payload); err == nil {
+			receivedModels.Store(payload["model"], true)
+		}
+		receivedCount.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer backend.Close()
+
+	vanity, err := NewVanityDirector(backend.URL, backend.Client().Transport)
+	require.NoError(t, err)
+
+	failingTarget := "private/facebook/opt-125m-broken"
+	healthyTarget := "private/facebook/opt-125m-shadow"
+	shadows := testShadowConfigs([]string{failingTarget, healthyTarget}, 100)
+	modelMapping := map[string]FunctionInfo{
+		"facebook/opt-125m": {functionId: "primary-func", shadows: shadows},
+		failingTarget:       {functionId: "broken-func"},
+		healthyTarget:       {functionId: "shadow-func"},
+	}
+
+	director := &OpenAIDirector{
+		shadower:       NewTrafficShadower(10, 30*time.Second),
+		vanityDirector: vanity,
+		shadowBodyRewriter: func(body []byte, modelName string) ([]byte, error) {
+			if modelName == failingTarget {
+				return nil, errors.New("injected rewrite failure")
+			}
+			return replaceTopLevelModel(body, modelName)
+		},
+	}
+	primaryBody := `{"model":"facebook/opt-125m","stream":true}`
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewBufferString(primaryBody))
+	req.Header.Set("Authorization", "Bearer test-key")
+	req.Header.Set("Content-Type", "application/json")
+
+	resolved := resolvedOpenAIRequest{
+		request:      req,
+		functionInfo: FunctionInfo{functionId: "primary-func", shadows: shadows},
+	}
+	finish := director.dispatchShadowIfNeeded(resolved, modelMapping, shadowSamplingEndpointNone)
+
+	assert.Eventually(t, func() bool { return receivedCount.Load() == 1 }, 5*time.Second, 10*time.Millisecond)
+	_, healthyReceived := receivedModels.Load(healthyTarget)
+	_, failingReceived := receivedModels.Load(failingTarget)
+	assert.True(t, healthyReceived, "healthy target must still be dispatched")
+	assert.False(t, failingReceived, "failing target must be dropped")
+
+	// The primary request body is untouched by the failed rewrite.
+	body, err := io.ReadAll(resolved.request.Body)
+	require.NoError(t, err)
+	assert.JSONEq(t, primaryBody, string(body))
+	finish(nil)
 }
 
 func TestDispatchShadowIfNeededPerBearerKeyUsesBearerBucket(t *testing.T) {
@@ -557,10 +756,13 @@ func TestDispatchShadowIfNeededPerBearerKeyUsesBearerBucket(t *testing.T) {
 
 	modelMapping := map[string]FunctionInfo{
 		"facebook/opt-125m": {
-			functionId:           "primary-func",
-			shadowModelNames:     []string{"private/facebook/opt-125m-shadow"},
-			shadowPercentage:     47,
-			shadowSamplingMethod: config.ShadowSamplingMethodPerBearerKey,
+			functionId: "primary-func",
+			shadows: testShadowConfigsWithPolicy(
+				[]string{"private/facebook/opt-125m-shadow"},
+				47,
+				config.ShadowSamplingMethodPerBearerKey,
+				false,
+			),
 		},
 		"private/facebook/opt-125m-shadow": {
 			functionId: "shadow-func",
@@ -579,7 +781,7 @@ func TestDispatchShadowIfNeededPerBearerKeyUsesBearerBucket(t *testing.T) {
 	director.dispatchShadowIfNeeded(resolvedOpenAIRequest{
 		request:      req,
 		functionInfo: modelMapping["facebook/opt-125m"],
-	}, modelMapping)
+	}, modelMapping, shadowSamplingEndpointNone)
 
 	assert.Eventually(t, func() bool { return received.Load() }, 5*time.Second, 10*time.Millisecond)
 
@@ -587,6 +789,117 @@ func TestDispatchShadowIfNeededPerBearerKeyUsesBearerBucket(t *testing.T) {
 	require.NoError(t, json.Unmarshal([]byte(receivedBody), &shadowBody))
 	assert.Equal(t, "private/facebook/opt-125m-shadow", shadowBody["model"])
 	assert.Equal(t, true, shadowBody["stream"])
+}
+
+func TestDispatchShadowIfNeededAppliesCancellationPerShadow(t *testing.T) {
+	attachedStarted := make(chan struct{})
+	attachedCanceled := make(chan struct{})
+	detachedStarted := make(chan struct{})
+	detachedCanceled := make(chan struct{})
+	detachedDone := make(chan struct{})
+	releaseDetached := make(chan struct{}, 1)
+	release := func() {
+		select {
+		case releaseDetached <- struct{}{}:
+		default:
+		}
+	}
+	t.Cleanup(release)
+
+	transport := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		switch req.Header.Get("function-id") {
+		case "attached-func":
+			close(attachedStarted)
+			<-req.Context().Done()
+			close(attachedCanceled)
+			return nil, req.Context().Err()
+		case "detached-func":
+			close(detachedStarted)
+			select {
+			case <-req.Context().Done():
+				close(detachedCanceled)
+				return nil, req.Context().Err()
+			case <-releaseDetached:
+				close(detachedDone)
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Status:     "200 OK",
+					Header:     make(http.Header),
+					Body:       io.NopCloser(bytes.NewReader(nil)),
+					Request:    req,
+				}, nil
+			}
+		default:
+			t.Fatalf("unexpected function-id %q", req.Header.Get("function-id"))
+			return nil, nil
+		}
+	})
+
+	vanity, err := NewVanityDirector("https://nvcf.example.test", transport)
+	require.NoError(t, err)
+	director := &OpenAIDirector{
+		shadower:       NewTrafficShadower(2, 30*time.Second),
+		vanityDirector: vanity,
+	}
+	modelMapping := map[string]FunctionInfo{
+		"attached-shadow": {functionId: "attached-func"},
+		"detached-shadow": {functionId: "detached-func"},
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	request := httptest.NewRequest(
+		http.MethodPost,
+		"/v1/chat/completions",
+		bytes.NewBufferString(`{"model":"primary"}`),
+	).WithContext(ctx)
+	request.Header.Set("Content-Type", "application/json")
+
+	finishPrimary := director.dispatchShadowIfNeeded(resolvedOpenAIRequest{
+		request: request,
+		functionInfo: FunctionInfo{shadows: []shadowConfig{
+			{
+				modelName:                "attached-shadow",
+				percentage:               100,
+				samplingMethods:          testShadowSamplingMethods(config.ShadowSamplingMethodRandom),
+				cancelOnClientDisconnect: true,
+			},
+			{
+				modelName:       "detached-shadow",
+				percentage:      100,
+				samplingMethods: testShadowSamplingMethods(config.ShadowSamplingMethodRandom),
+			},
+		}},
+	}, modelMapping, shadowSamplingEndpointNone)
+
+	for name, started := range map[string]<-chan struct{}{
+		"attached": attachedStarted,
+		"detached": detachedStarted,
+	} {
+		select {
+		case <-started:
+		case <-time.After(time.Second):
+			t.Fatalf("%s shadow did not start", name)
+		}
+	}
+
+	cancel()
+	finishPrimary(context.Canceled)
+	select {
+	case <-attachedCanceled:
+	case <-time.After(time.Second):
+		t.Fatal("attached shadow was not canceled")
+	}
+	select {
+	case <-detachedCanceled:
+		t.Fatal("detached shadow was canceled")
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	release()
+	select {
+	case <-detachedDone:
+	case <-time.After(time.Second):
+		t.Fatal("detached shadow did not finish")
+	}
 }
 
 func TestShadowCancelledWhenPrimaryProxyErrorsBeforeRequestContextCancels(t *testing.T) {
@@ -618,10 +931,13 @@ func TestShadowCancelledWhenPrimaryProxyErrorsBeforeRequestContextCancels(t *tes
 	}
 	modelMapping := map[string]FunctionInfo{
 		"facebook/opt-125m": {
-			functionId:                     "primary-func",
-			shadowModelNames:               []string{"private/facebook/opt-125m-shadow"},
-			shadowPercentage:               100,
-			shadowCancelOnClientDisconnect: true,
+			functionId: "primary-func",
+			shadows: testShadowConfigsWithPolicy(
+				[]string{"private/facebook/opt-125m-shadow"},
+				100,
+				config.ShadowSamplingMethodRandom,
+				true,
+			),
 		},
 		"private/facebook/opt-125m-shadow": {
 			functionId: "shadow-func",
@@ -632,7 +948,7 @@ func TestShadowCancelledWhenPrimaryProxyErrorsBeforeRequestContextCancels(t *tes
 	req.Header.Set("Content-Type", "application/json")
 
 	require.NoError(t, req.Context().Err())
-	director.proxyModelMappedRequest(httptest.NewRecorder(), req, modelMapping)
+	director.proxyModelMappedRequest(httptest.NewRecorder(), req, modelMapping, shadowSamplingEndpointNone)
 
 	select {
 	case <-shadowStarted:
@@ -703,10 +1019,13 @@ func TestShadowCancelledWhenPrimaryResponseWriteFails(t *testing.T) {
 			}
 			modelMapping := map[string]FunctionInfo{
 				"facebook/opt-125m": {
-					functionId:                     "primary-func",
-					shadowModelNames:               []string{"private/facebook/opt-125m-shadow"},
-					shadowPercentage:               100,
-					shadowCancelOnClientDisconnect: true,
+					functionId: "primary-func",
+					shadows: testShadowConfigsWithPolicy(
+						[]string{"private/facebook/opt-125m-shadow"},
+						100,
+						config.ShadowSamplingMethodRandom,
+						true,
+					),
 				},
 				"private/facebook/opt-125m-shadow": {
 					functionId: "shadow-func",
@@ -716,7 +1035,7 @@ func TestShadowCancelledWhenPrimaryResponseWriteFails(t *testing.T) {
 			req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewBufferString(tc.requestBody))
 			req.Header.Set("Content-Type", "application/json")
 
-			director.proxyModelMappedRequest(newFailingResponseWriter(), req, modelMapping)
+			director.proxyModelMappedRequest(newFailingResponseWriter(), req, modelMapping, shadowSamplingEndpointNone)
 
 			select {
 			case <-shadowStarted:
@@ -761,10 +1080,13 @@ func TestShadowCancelledWhenPrimaryProxyPanics(t *testing.T) {
 	}
 	modelMapping := map[string]FunctionInfo{
 		"facebook/opt-125m": {
-			functionId:                     "primary-func",
-			shadowModelNames:               []string{"private/facebook/opt-125m-shadow"},
-			shadowPercentage:               100,
-			shadowCancelOnClientDisconnect: true,
+			functionId: "primary-func",
+			shadows: testShadowConfigsWithPolicy(
+				[]string{"private/facebook/opt-125m-shadow"},
+				100,
+				config.ShadowSamplingMethodRandom,
+				true,
+			),
 		},
 		"private/facebook/opt-125m-shadow": {
 			functionId: "shadow-func",
@@ -780,7 +1102,7 @@ func TestShadowCancelledWhenPrimaryProxyPanics(t *testing.T) {
 				t.Fatal("expected primary proxy panic")
 			}
 		}()
-		director.proxyModelMappedRequest(httptest.NewRecorder(), req, modelMapping)
+		director.proxyModelMappedRequest(httptest.NewRecorder(), req, modelMapping, shadowSamplingEndpointNone)
 	}()
 
 	select {
@@ -806,14 +1128,13 @@ func TestDispatchShadowIfNeededSkipsShadowRequests(t *testing.T) {
 	director.dispatchShadowIfNeeded(resolvedOpenAIRequest{
 		request: req,
 		functionInfo: FunctionInfo{
-			shadowModelNames: []string{"private/facebook/opt-125m-shadow"},
-			shadowPercentage: 100,
+			shadows: testShadowConfigs([]string{"private/facebook/opt-125m-shadow"}, 100),
 		},
 	}, map[string]FunctionInfo{
 		"private/facebook/opt-125m-shadow": {
 			functionId: "shadow-func",
 		},
-	})
+	}, shadowSamplingEndpointNone)
 
 	// Shadow should not be dispatched since NVCF-Shadow header is already set.
 	// If it were dispatched, the shadower's goroutine would eventually call
@@ -906,7 +1227,7 @@ func TestNewOpenAIDirectorV2DeduplicatesModels(t *testing.T) {
 			cfg.OpenAI.Embeddings = tc.embeddings
 			cfg.OpenAI.Responses = tc.responses
 
-			director, err := NewOpenAIDirectorV2(cfg, privateModelMatcher, nil, nil)
+			director, err := NewOpenAIDirectorV2(cfg, privateModelMatcher, nil, nil, nil)
 			require.NoError(t, err)
 
 			var modelIDs []string
@@ -944,4 +1265,117 @@ func TestIsModelExpired(t *testing.T) {
 			assert.Equal(t, tc.expected, isModelExpired(tc.eolDate))
 		})
 	}
+}
+
+func TestOpenAIRoutesRejectInvalidJSONAsClientError(t *testing.T) {
+	routes := []string{
+		"/v1/chat/completions",
+		"/v1/completions",
+		"/v1/embeddings",
+		"/v1/responses",
+		"/v1/images/generations",
+		"/v1/images/edits",
+		"/v1/images/variations",
+	}
+	bodies := []struct{ name, body string }{
+		{"malformed", `{not json`},
+		{"malformed array value", `{"model":[1,]}`},
+		{"truncated", `{"model":`},
+		{"type mismatch before malformed tail", `{"model":1,`},
+		{"array", `[{"model":"m"}]`},
+		{"empty", ``},
+		{"null", `null`},
+		{"null with whitespace", " null\n"},
+	}
+	mux := openAIMux(t, llmMappings(llmModelEntry()), "http://nvcf.invalid", "http://llm.invalid")
+	for _, route := range routes {
+		for _, tc := range bodies {
+			t.Run(route+"/"+tc.name, func(t *testing.T) {
+				req := openAIRequest(t, route, tc.body)
+				req.Header.Set("Content-Type", "application/json")
+				rec := httptest.NewRecorder()
+				mux.ServeHTTP(rec, req)
+
+				require.Equal(t, http.StatusBadRequest, rec.Code)
+				require.Equal(t, "application/json", rec.Header().Get("Content-Type"))
+				require.Equal(t, "gateway_rejected", rec.Header().Get("NVCF-Error-Source"))
+				var payload OpenAIError
+				require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &payload))
+				require.Equal(t, "invalid_request_error", payload.Error.Type)
+				require.Equal(t, "invalid_json", payload.Error.Code)
+				require.NotEmpty(t, payload.Error.Message)
+			})
+		}
+	}
+}
+
+func TestOpenAIRoutesReportInvalidFieldTypes(t *testing.T) {
+	routes := []string{
+		"/v1/chat/completions",
+		"/v1/completions",
+		"/v1/embeddings",
+		"/v1/responses",
+		"/v1/images/generations",
+		"/v1/images/edits",
+		"/v1/images/variations",
+	}
+	bodies := []struct {
+		name, body, param, expectedType string
+	}{
+		{"model must be a string", `{"model":1}`, "model", "string"},
+		{"model array is a valid JSON value but not a string", `{"model":[]}`, "model", "string"},
+		{"stream must be a boolean", `{"model":"llm","stream":"true"}`, "stream", "boolean"},
+	}
+	mux := openAIMux(t, llmMappings(llmModelEntry()), "http://nvcf.invalid", "http://llm.invalid")
+	for _, route := range routes {
+		for _, tc := range bodies {
+			t.Run(route+"/"+tc.name, func(t *testing.T) {
+				req := openAIRequest(t, route, tc.body)
+				req.Header.Set("Content-Type", "application/json")
+				rec := httptest.NewRecorder()
+				mux.ServeHTTP(rec, req)
+
+				require.Equal(t, http.StatusBadRequest, rec.Code)
+				require.Equal(t, "application/json", rec.Header().Get("Content-Type"))
+				require.Equal(t, "gateway_rejected", rec.Header().Get("NVCF-Error-Source"))
+				var payload OpenAIError
+				require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &payload))
+				require.Equal(t, "invalid_request_error", payload.Error.Type)
+				require.Equal(t, "invalid_type", payload.Error.Code)
+				assert.Contains(t, payload.Error.Message, tc.expectedType)
+				assert.Equal(t, tc.param, payload.Error.Param)
+			})
+		}
+	}
+}
+
+func TestOpenAIRouteReportsInvalidFieldTypeAfterPrefixFallback(t *testing.T) {
+	const paddingSize = 70 << 10
+	body := `{"model":1,"padding":"` + string(bytes.Repeat([]byte{'x'}, paddingSize)) + `"}`
+	mux := openAIMux(t, llmMappings(llmModelEntry()), "http://nvcf.invalid", "http://llm.invalid")
+	req := openAIRequest(t, "/v1/chat/completions", body)
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+
+	require.Equal(t, http.StatusBadRequest, rec.Code)
+	var payload OpenAIError
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &payload))
+	require.Equal(t, "invalid_type", payload.Error.Code)
+	require.Equal(t, "model", payload.Error.Param)
+}
+
+func TestOpenAIRouteBodyReadFailureStaysServerError(t *testing.T) {
+	director := &OpenAIDirector{}
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", io.MultiReader(
+		bytes.NewBufferString(`{"model":`),
+		iotest.ErrReader(errors.New("connection reset")),
+	))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+
+	_, handled := director.resolveModelMappedRequest(rec, req, map[string]FunctionInfo{})
+
+	require.True(t, handled)
+	require.Equal(t, http.StatusInternalServerError, rec.Code)
 }

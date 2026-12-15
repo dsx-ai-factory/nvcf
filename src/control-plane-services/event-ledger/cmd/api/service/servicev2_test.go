@@ -35,11 +35,11 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/NVIDIA/nvcf/src/control-plane-services/event-ledger/common/core/types"
-	"github.com/NVIDIA/nvcf/src/control-plane-services/event-ledger/internal/config"
-	"github.com/NVIDIA/nvcf/src/control-plane-services/event-ledger/internal/data_access" // Import for DBHandler interface
-	"github.com/NVIDIA/nvcf/src/control-plane-services/event-ledger/pkg/codex"
-	"github.com/NVIDIA/nvcf/src/control-plane-services/event-ledger/pkg/testutils"
+	"github.com/dsx-ai-factory/nvcf/src/control-plane-services/event-ledger/common/core/types"
+	"github.com/dsx-ai-factory/nvcf/src/control-plane-services/event-ledger/internal/config"
+	"github.com/dsx-ai-factory/nvcf/src/control-plane-services/event-ledger/internal/data_access" // Import for DBHandler interface
+	"github.com/dsx-ai-factory/nvcf/src/control-plane-services/event-ledger/pkg/codex"
+	"github.com/dsx-ai-factory/nvcf/src/control-plane-services/event-ledger/pkg/testutils"
 )
 
 // --- Mocks (Duplicated/Adapted from service_test.go for V2) ---
@@ -100,11 +100,11 @@ func (p *passDBHandlerV2) UpsertEventV3(ctx context.Context, namespace, eventCon
 	return nil
 }
 
-func (p *passDBHandlerV2) UpsertStatsV3(ctx context.Context, namespace, eventContext, eventName string, timestamp time.Time) error {
+func (p *passDBHandlerV2) UpsertStatsV3(ctx context.Context, namespace, eventContext, eventName, source string, timestamp time.Time) error {
 	return nil
 }
 
-func (p *passDBHandlerV2) UpsertFilteredStatsV3(ctx context.Context, namespace, eventContext, eventName string, timestamp time.Time) error {
+func (p *passDBHandlerV2) UpsertFilteredStatsV3(ctx context.Context, namespace, eventContext, eventName, source string, timestamp time.Time, ncaID, functionID string) error {
 	return nil
 }
 
@@ -126,6 +126,14 @@ func (p *passDBHandlerV2) GetFilteredStatsV3(ctx context.Context, namespace stri
 
 func (p *passDBHandlerV2) GetEventsV3(ctx context.Context, namespace, eventContext string) ([]data_access.EventV3Record, error) {
 	return []data_access.EventV3Record{}, nil
+}
+
+func (p *passDBHandlerV2) GetAccountEventsV3(ctx context.Context, namespace, eventContext, ncaID, functionID string) ([]data_access.EventV3Record, error) {
+	return []data_access.EventV3Record{}, nil
+}
+
+func (p *passDBHandlerV2) GetAccountStatsV3(ctx context.Context, namespace, ncaID, functionID string) ([]data_access.StatsV3Record, error) {
+	return []data_access.StatsV3Record{}, nil
 }
 
 func (p *passDBHandlerV2) Close() error { return nil }
@@ -174,11 +182,11 @@ func (p *failDBHandlerV2) UpsertEventV3(ctx context.Context, namespace, eventCon
 	return fmt.Errorf("v2 upsert event fail")
 }
 
-func (p *failDBHandlerV2) UpsertStatsV3(ctx context.Context, namespace, eventContext, eventName string, timestamp time.Time) error {
+func (p *failDBHandlerV2) UpsertStatsV3(ctx context.Context, namespace, eventContext, eventName, source string, timestamp time.Time) error {
 	return fmt.Errorf("v2 upsert stats fail")
 }
 
-func (p *failDBHandlerV2) UpsertFilteredStatsV3(ctx context.Context, namespace, eventContext, eventName string, timestamp time.Time) error {
+func (p *failDBHandlerV2) UpsertFilteredStatsV3(ctx context.Context, namespace, eventContext, eventName, source string, timestamp time.Time, ncaID, functionID string) error {
 	return fmt.Errorf("v2 upsert filtered stats fail")
 }
 
@@ -200,6 +208,14 @@ func (p *failDBHandlerV2) GetFilteredStatsV3(ctx context.Context, namespace stri
 
 func (p *failDBHandlerV2) GetEventsV3(ctx context.Context, namespace, eventContext string) ([]data_access.EventV3Record, error) {
 	return nil, fmt.Errorf("v2 get events fail")
+}
+
+func (p *failDBHandlerV2) GetAccountEventsV3(ctx context.Context, namespace, eventContext, ncaID, functionID string) ([]data_access.EventV3Record, error) {
+	return nil, fmt.Errorf("v2 get account events fail")
+}
+
+func (p *failDBHandlerV2) GetAccountStatsV3(ctx context.Context, namespace, ncaID, functionID string) ([]data_access.StatsV3Record, error) {
+	return nil, fmt.Errorf("v2 get account stats fail")
 }
 
 func (p *failDBHandlerV2) Close() error { return fmt.Errorf("v2 close fail") } // Add Close method
@@ -361,6 +377,55 @@ func TestPostDeploymentStageTransitionEventV2(t *testing.T) {
 					assert.Equal(t, tt.urlVars["deploymentId"], eventsV2[0].DeploymentId.String(), "DeploymentId mismatch")
 				}
 			}
+		})
+	}
+}
+
+func TestPostDeploymentStageTransitionEventV2RejectsBodyOutsideRoute(t *testing.T) {
+	routeVersionID := uuid.New()
+	routeInstanceID := uuid.New().String()
+	deploymentID := uuid.New()
+	body := func(versionID uuid.UUID, instanceID string) string {
+		return fmt.Sprintf(`{
+		  "ncaId": "NCA_V2_POST",
+		  "functionId": "%s",
+		  "functionVersionId": "%s",
+		  "deploymentId": "%s",
+		  "instanceId": "%s",
+		  "event": "pending",
+		  "eventType": "route_binding",
+		  "timestamp": "2025-01-09T18:34:37.810129+00:00",
+		  "details": {"instanceId": "route_binding"}
+		}`, uuid.New(), versionID, deploymentID, instanceID)
+	}
+	tests := []struct {
+		name     string
+		postData string
+	}{
+		{name: "function version differs", postData: body(uuid.New(), routeInstanceID)},
+		{name: "instance differs", postData: body(routeVersionID, uuid.New().String())},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dbHandlerV2, err := (&PassFixtureV2{}).InitConns()
+			require.NoError(t, err)
+			logger := testutils.InitTestLogger(t)
+			publisher := testutils.NewTestPublisher()
+			server := NewServer(Connections{DbHandlerV2: dbHandlerV2}, logger, publisher, testutils.InitTestVersion(t), &config.HTTPClientConfig{}, config.GetDefaultPaginationConfig(), config.StatsConfig{})
+
+			url := fmt.Sprintf("/v2/ledger/versions/%s/deployments/%s/instances/%s", routeVersionID, deploymentID, routeInstanceID)
+			req := NewRequestWithLogger("POST", url, strings.NewReader(tt.postData), logger)
+			req = mux.SetURLVars(req, map[string]string{
+				"functionVersionId": routeVersionID.String(),
+				"deploymentId":      deploymentID.String(),
+				"instanceId":        routeInstanceID,
+			})
+			rr := httptest.NewRecorder()
+
+			server.PostDeploymentStageTransitionEvent(rr, req)
+
+			assert.Equal(t, http.StatusBadRequest, rr.Code)
+			assert.Empty(t, publisher.GetEventsV2())
 		})
 	}
 }

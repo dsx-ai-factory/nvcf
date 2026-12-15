@@ -16,17 +16,16 @@
 
 set -eu
 
-script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-repo_root=$(CDPATH= cd -- "$script_dir/.." && pwd)
+script_dir=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+repo_root=$(CDPATH='' cd -- "$script_dir/.." && pwd)
 
 # The plugin source lives in this repository, at ../plugins. It used to be
 # cloned from a fork hosted elsewhere at a pinned revision, which meant a
 # public build could not reproduce the image without access to that fork.
 plugin_src=${PLUGIN_SRC:-"$repo_root/plugins/vault-plugin-secrets-jwt"}
-vault_api_version=${VAULT_API_VERSION:-v1.15.0}
-vault_sdk_version=${VAULT_SDK_VERSION:-v0.15.2}
-x_net_version=${X_NET_VERSION:-v0.55.0}
 output_dir=${OUTPUT_DIR:-"$repo_root/files/plugins"}
+GOTOOLCHAIN=${GO_TOOLCHAIN:-go1.27.3}
+export GOTOOLCHAIN
 
 # Only a work dir this script created is ours to remove. Deleting a
 # caller-supplied WORK_DIR would destroy a directory the caller still owns.
@@ -51,24 +50,23 @@ trap cleanup EXIT INT TERM
 
 mkdir -p "$build_dir" "$output_dir"
 
-# Copy rather than build in place: the steps below run `go get` and
-# `go mod tidy`, which would otherwise rewrite the committed go.mod and go.sum
-# of a source tree under version control.
+# Build from a copy of the committed module graph, as the image build does.
+# Dependency versions come only from go.mod and go.sum; -mod=readonly fails
+# the build instead of rewriting them. verify-jwt-plugin.sh then checks the
+# security floors against the built binaries.
 mkdir -p "$src_dir"
 cp -R "$plugin_src/." "$src_dir/"
 
 (
   cd "$src_dir"
-  go get \
-    "github.com/hashicorp/vault/api@${vault_api_version}" \
-    "github.com/hashicorp/vault/sdk@${vault_sdk_version}" \
-    "golang.org/x/net@${x_net_version}"
-  go mod tidy
+  GOFLAGS=-mod=readonly
+  export GOFLAGS
+  go mod verify
   go test ./...
 
   for arch in amd64 arm64; do
     binary="vault-plugin-secrets-jwt-linux-${arch}"
-    GOOS=linux GOARCH="$arch" CGO_ENABLED=0 go build \
+    GOOS=linux GOARCH="$arch" CGO_ENABLED=0 go build -trimpath \
       -o "$build_dir/$binary" \
       ./cmd/vault-plugin-secrets-jwt
     chmod 775 "$build_dir/$binary"

@@ -71,6 +71,10 @@ type Config struct {
 	Token      string // Function creation specific token (NVCF_TOKEN)
 	NVCTAPIKey string // NVCT-scoped API key for task operations (NVCF_NVCT_API_KEY)
 
+	EventLedgerAPIKey string // Event Ledger read API key (EVENT_LEDGER_API_KEY)
+
+	ICMSAPIKey string // ICMS-audience API key for cluster-group listing (NVCF_ICMS_API_KEY)
+
 	// Account configuration
 	ClientID string // NVIDIA Cloud Account client ID (NVCF_CLIENT_ID)
 
@@ -202,9 +206,11 @@ func LoadConfig() (*Config, error) {
 		OAuth2TokenEndpoint: getConfigValue("oauth2_token_endpoint"),
 
 		// Authentication tokens with state fallback (Viper maps: api_key → NVCF_API_KEY, token → NVCF_TOKEN)
-		APIKey:     getTokenWithFallback("api_key", currentState.APIKey, currentState.APIKeyExpiration),
-		Token:      getTokenWithFallback("token", currentState.Token, currentState.TokenExpiration),
-		NVCTAPIKey: getTokenWithFallback("nvct_api_key", currentState.NVCTAPIKey, currentState.NVCTAPIKeyExpiration),
+		APIKey:            getTokenWithFallback("api_key", currentState.APIKey, currentState.APIKeyExpiration),
+		Token:             getTokenWithFallback("token", currentState.Token, currentState.TokenExpiration),
+		NVCTAPIKey:        getTokenWithFallback("nvct_api_key", currentState.NVCTAPIKey, currentState.NVCTAPIKeyExpiration),
+		EventLedgerAPIKey: getTokenWithFallback("event_ledger_api_key", currentState.EventLedgerAPIKey, currentState.EventLedgerAPIKeyExpiration),
+		ICMSAPIKey:        getTokenWithFallback("icms_api_key", currentState.ICMSAPIKey, currentState.ICMSAPIKeyExpiration),
 
 		// Account configuration (Viper maps: client_id → NVCF_CLIENT_ID)
 		ClientID: getConfigValueWithDefault("client_id", "nvcf-default"),
@@ -361,9 +367,11 @@ func LoadConfigWithoutAuth() (*Config, error) {
 		OAuth2TokenEndpoint: getConfigValue("oauth2_token_endpoint"),
 
 		// Authentication tokens with state fallback (Viper maps: api_key → NVCF_API_KEY, token → NVCF_TOKEN)
-		APIKey:     getTokenWithFallback("api_key", currentState.APIKey, currentState.APIKeyExpiration),
-		Token:      getTokenWithFallback("token", currentState.Token, currentState.TokenExpiration),
-		NVCTAPIKey: getTokenWithFallback("nvct_api_key", currentState.NVCTAPIKey, currentState.NVCTAPIKeyExpiration),
+		APIKey:            getTokenWithFallback("api_key", currentState.APIKey, currentState.APIKeyExpiration),
+		Token:             getTokenWithFallback("token", currentState.Token, currentState.TokenExpiration),
+		NVCTAPIKey:        getTokenWithFallback("nvct_api_key", currentState.NVCTAPIKey, currentState.NVCTAPIKeyExpiration),
+		EventLedgerAPIKey: getTokenWithFallback("event_ledger_api_key", currentState.EventLedgerAPIKey, currentState.EventLedgerAPIKeyExpiration),
+		ICMSAPIKey:        getTokenWithFallback("icms_api_key", currentState.ICMSAPIKey, currentState.ICMSAPIKeyExpiration),
 
 		// Account configuration (Viper maps: client_id → NVCF_CLIENT_ID)
 		ClientID: getConfigValueWithDefault("client_id", "nvcf-default"),
@@ -536,6 +544,9 @@ type BearerTokenTransport struct {
 }
 
 func (t *BearerTokenTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.Header.Get("Authorization") != "" {
+		return t.base().RoundTrip(req)
+	}
 	req = req.Clone(req.Context())
 	req.Header.Set("Authorization", "Bearer "+t.Token)
 	return t.base().RoundTrip(req)
@@ -629,7 +640,6 @@ func NewClient(config *Config) (*Client, error) {
 				"register_function",
 				"delete_function",
 				"update_instance",
-				"list_cluster_groups",
 			},
 		}
 
@@ -827,6 +837,17 @@ type LLMConfigDto struct {
 	RoutingMethod  *string  `json:"routingMethod,omitempty"`
 }
 
+// LLMInvocationConfigDto represents function-level LLM invocation configuration.
+type LLMInvocationConfigDto struct {
+	Priority *PriorityDto `json:"priority,omitempty"`
+}
+
+// PriorityDto represents the default and per-account request priorities for an LLM function.
+type PriorityDto struct {
+	DefaultPriority    *uint32           `json:"defaultPriority,omitempty"`
+	PerAccountPriority map[string]uint32 `json:"perAccountPriority,omitempty"`
+}
+
 // SecretDto represents a secret configuration
 type SecretDto struct {
 	Name  string      `json:"name"`            // Secret name (required, max 48 chars, pattern: ^[a-z0-9A-Z][a-z0-9A-Z\\_\\.\\-]*$)
@@ -864,6 +885,7 @@ type CreateFunctionRequest struct {
 	APIBodyFormat        string                      `json:"apiBodyFormat,omitempty"`        // Invocation request body format
 	ContainerArgs        string                      `json:"containerArgs,omitempty"`        // Args to be passed when launching container
 	ContainerEnvironment []ContainerEnvironmentEntry `json:"containerEnvironment,omitempty"` // Environment settings for container
+	LLMInvocationConfig  *LLMInvocationConfigDto     `json:"llmInvocationConfig,omitempty"`  // Function-level LLM invocation configuration
 
 	// Helm configuration
 	HelmChart            string `json:"helmChart,omitempty"`            // Optional Helm Chart
@@ -892,14 +914,16 @@ type CreateFunctionResponse struct {
 
 // FunctionData represents function data
 type FunctionData struct {
-	ID             string `json:"id"`
-	VersionID      string `json:"versionId"`
-	Name           string `json:"name"`
-	Status         string `json:"status"`
-	InferenceURL   string `json:"inferenceUrl"`
-	InferencePort  int    `json:"inferencePort"`
-	ContainerImage string `json:"containerImage"`
-	CreationTime   string `json:"creationTime"`
+	ID                  string                  `json:"id"`
+	VersionID           string                  `json:"versionId"`
+	Name                string                  `json:"name"`
+	Status              string                  `json:"status"`
+	InferenceURL        string                  `json:"inferenceUrl"`
+	InferencePort       int                     `json:"inferencePort"`
+	ContainerImage      string                  `json:"containerImage"`
+	CreationTime        string                  `json:"creationTime"`
+	LLMInvocationConfig *LLMInvocationConfigDto `json:"llmInvocationConfig,omitempty"`
+	Telemetries         *TelemetriesDto         `json:"telemetries,omitempty"`
 }
 
 // CreateFunction creates a new function
@@ -1006,16 +1030,17 @@ type GetFunctionResponse struct {
 
 // FunctionDetails represents detailed function information
 type FunctionDetails struct {
-	ID              string     `json:"id"`
-	VersionID       string     `json:"versionId"`
-	Name            string     `json:"name"`
-	Status          string     `json:"status"`
-	InferenceURL    string     `json:"inferenceUrl"`
-	InferencePort   int        `json:"inferencePort"`
-	ContainerImage  string     `json:"containerImage"`
-	CreationTime    string     `json:"creationTime"`
-	ActiveInstances []Instance `json:"activeInstances"`
-	Health          HealthInfo `json:"health"`
+	ID                  string                  `json:"id"`
+	VersionID           string                  `json:"versionId"`
+	Name                string                  `json:"name"`
+	Status              string                  `json:"status"`
+	InferenceURL        string                  `json:"inferenceUrl"`
+	InferencePort       int                     `json:"inferencePort"`
+	ContainerImage      string                  `json:"containerImage"`
+	CreationTime        string                  `json:"creationTime"`
+	ActiveInstances     []Instance              `json:"activeInstances"`
+	Health              HealthInfo              `json:"health"`
+	LLMInvocationConfig *LLMInvocationConfigDto `json:"llmInvocationConfig,omitempty"`
 }
 
 // Instance represents a function instance
@@ -1192,9 +1217,10 @@ func (c *Client) DeployFunction(ctx context.Context, functionID, versionID strin
 
 // UpdateFunctionMetadataRequest represents a function update request
 type UpdateFunctionMetadataRequest struct {
-	Description  string           `json:"description,omitempty"`  // Function description
-	Tags         []string         `json:"tags,omitempty"`         // Function tags
-	ModelUpdates []ModelUpdateDto `json:"modelUpdates,omitempty"` // Model-specific updates
+	Description         string                  `json:"description,omitempty"`         // Function description
+	Tags                []string                `json:"tags,omitempty"`                // Function tags
+	ModelUpdates        []ModelUpdateDto        `json:"modelUpdates,omitempty"`        // Model-specific updates
+	LLMInvocationConfig *LLMInvocationConfigDto `json:"llmInvocationConfig,omitempty"` // Function-level LLM invocation configuration
 }
 
 // ModelUpdateDto represents updates for one model.
@@ -1416,6 +1442,8 @@ type InvokeFunctionResponse struct {
 // InvokeFunctionOptions represents options for function invocation
 type InvokeFunctionOptions struct {
 	InferenceURL        string // Function inference endpoint, or OpenAI path for LLM functions.
+	Path                string // Mapped request path for Vanity Gateway invocation.
+	VanityHost          string // Exact Vanity Gateway host header (preserves host without prefixing function ID).
 	ModelName           string // OpenAI model name for LLM functions.
 	PollDurationSeconds int    // Optional invocation hold-open duration in seconds
 }
@@ -1462,6 +1490,18 @@ func (c *Client) InvokeFunctionWithOptions(ctx context.Context, functionID, vers
 }
 
 func (c *Client) invokeURL(ctx context.Context, functionID, versionID string, options *InvokeFunctionOptions) (string, bool, error) {
+	if options != nil && options.VanityHost != "" {
+		reqPath := options.Path
+		if reqPath == "" {
+			reqPath = options.InferenceURL
+		}
+		if reqPath == "" {
+			return "", false, fmt.Errorf("path (or inference-url) is required for Vanity Gateway invocation")
+		}
+		fullURL, err := gatewayInvocationURL(c.invokeBaseURL(), reqPath)
+		return fullURL, false, err
+	}
+
 	funcDetails, err := c.GetFunctionDetails(ctx, functionID, versionID)
 	if err != nil {
 		if options != nil && options.InferenceURL != "" {
@@ -1599,7 +1639,7 @@ func (c *Client) newInvokeRequest(ctx context.Context, fullURL, functionID strin
 	}
 	req.Header.Set(headerContentType, contentTypeJSON)
 	req.Header.Set("Accept", "*/*")
-	c.applyInvokeRouting(req, functionID, isLLM)
+	c.applyInvokeRouting(req, functionID, isLLM, options)
 	applyInvokeOptions(req, options)
 	return req, nil
 }
@@ -1625,7 +1665,15 @@ func invokeRequestBody(functionID string, isLLM bool, requestBody map[string]int
 	return body, nil
 }
 
-func (c *Client) applyInvokeRouting(req *http.Request, functionID string, isLLM bool) {
+func (c *Client) applyInvokeRouting(req *http.Request, functionID string, isLLM bool, options *InvokeFunctionOptions) {
+	if options != nil && options.VanityHost != "" {
+		req.Host = options.VanityHost
+		if c.config.Debug {
+			log.Printf("DEBUG: Using Vanity Host header override: %s", req.Host)
+		}
+		return
+	}
+
 	if c.config.InvokeHost == "" {
 		return
 	}
@@ -1751,6 +1799,8 @@ type FunctionDto struct {
 	Secrets                 []string                    `json:"secrets,omitempty"`
 	RateLimit               *RateLimitDto               `json:"rateLimit,omitempty"`
 	Models                  []ArtifactDto               `json:"models,omitempty"`
+	LLMInvocationConfig     *LLMInvocationConfigDto     `json:"llmInvocationConfig,omitempty"`
+	Telemetries             *TelemetriesDto             `json:"telemetries,omitempty"`
 }
 
 // ClusterGroupsResponse represents the response from listing cluster groups
@@ -1897,29 +1947,6 @@ func (c *Client) GetFunctionDetails(ctx context.Context, functionID, versionID s
 	}
 
 	return &wrapper.Function, nil
-}
-
-// === Cluster Groups ===
-
-// ListClusterGroups retrieves available cluster groups
-func (c *Client) ListClusterGroups(ctx context.Context) (*ClusterGroupsResponse, error) {
-	resp, err := c.makeRequest(ctx, "GET", "/v2/nvcf/clusterGroups", nil)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
-		return nil, fmt.Errorf(apiErrorFormat, resp.StatusCode, string(body))
-	}
-
-	var result ClusterGroupsResponse
-	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
-		return nil, fmt.Errorf("failed to decode response: %w", err)
-	}
-
-	return &result, nil
 }
 
 // === Queue Management ===

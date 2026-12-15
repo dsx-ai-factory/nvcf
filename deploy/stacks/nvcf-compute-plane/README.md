@@ -15,36 +15,54 @@ ML-framework operators (Grove, Dynamo) onto GPU clusters registered with an NVCF
 ## Quickstart
 
 ```sh
-# 1. Register the cluster with ICMS (idempotent)
+# 1. Export the control-plane profile from the self-managed control-plane stack.
+nvcf-cli self-hosted \
+  --control-plane-stack ../self-managed \
+  control-plane profile export
+
+# 2. Initialize the CLI config used for registration.
+nvcf-cli --config <path-to-config> init
+
+# 3. Register the cluster with the generated profile.
 make register-cluster \
   CLUSTER_NAME=gpu-east \
-  NCA_ID=nvcf-default \
   CLUSTER_REGION=us-west-1 \
-  ICMS_URL=https://sis.your-nvcf.example.com
+  NVCF_CLI_CONFIG=<path-to-config>
 
-# 2. Deploy the compute plane
+# 4. Deploy the compute plane.
 make install \
   CLUSTER_NAME=gpu-east \
   HELMFILE_ENV=<env>
 ```
 
-Repeat steps 1-2 for each GPU cluster (see [this example](#multi-cluster-example)).
+Repeat steps 1 and 3 for each GPU cluster (see [this example](#multi-cluster-example)).
 The `CLUSTER_NAME` variable scopes all state to
 that cluster so multiple clusters can be managed from a single checkout.
 `register-cluster` writes `registration/<cluster>-register-values.yaml`.
 `install`, `apply`, and `template` copy that file into `out/` before running
 Helmfile.
 
-`HELMFILE_ENV` maps to `environments/<env>.yaml`. Source checkouts include a
-`local` environment for development. Release archives ship `base.yaml`; create
-an environment file for your registry and service endpoints, then pass its name
-without the `.yaml` suffix.
+By default, `register-cluster` reads
+`../self-managed/out/control-plane-profile.yaml`. Set
+`CONTROL_PLANE_PROFILE=/path/to/control-plane-profile.yaml` when the control
+and compute stacks are not sibling directories. The profile is the canonical
+handoff for account identity, service endpoints, Host overrides, and transport
+trust. Set `NVCF_CLI_CONFIG` when registration must use a non-default CLI
+config. The Makefile forwards the path to `nvcf-cli` but does not run `init`.
+
+`HELMFILE_ENV` maps to `environments/<env>.yaml`. Create that environment file
+with the artifact registry and any deployment-specific overrides before
+installing. Local-development guides provide canonical fixtures rather than an
+implicit `local.yaml`. Release archives ship `base.yaml`; pass the environment
+name without the `.yaml` suffix.
 
 ## Observability
 
 The stack defaults `observability.profile` to `compute`. The `compute` and
-`all` profiles enable the NVCA collector and `BYOObservability` feature gate.
-The `control` and `disabled` profiles leave both off.
+`all` profiles enable the `BYOObservability` feature gate. The optional NVCA
+collector stays disabled for every profile until the operator opts in. This
+prevents a self-hosted install from depending on an image that was not mirrored
+into its registry.
 
 One value selects the normal behavior:
 
@@ -53,32 +71,77 @@ observability:
   profile: compute
 ```
 
-Explicit NVCA values override the profile defaults:
+Enable the collector after publishing it under `global.image`. Its repository
+defaults to `${global.image.registry}/${global.image.repository}/nvcf-otel-collector`:
 
 ```yaml
 global:
   nvcaOperator:
     selfManaged:
       otelCollector:
-        enabled: false
-      featureGateValues:
-        - "-BYOObservability"
+        enabled: true
+```
+
+If the collector is published outside that global image path, set its explicit
+repository override while opting in:
+
+```yaml
+global:
+  nvcaOperator:
+    selfManaged:
+      otelCollector:
+        enabled: true
+        imageRepository: nvcr.io/example/collectors/nvcf-otel-collector
+```
+
+### BYOO Sidecar Images
+
+With `BYOObservability` on, NVCA adds a BYOO OpenTelemetry Collector sidecar
+to workloads that export telemetry. The stack pins its tag in
+`global.nvcaOperator.byooOtelCollector.imageTag`. Its repository defaults to
+`${global.image.registry}/${global.image.repository}/byoo-otel-collector`, so
+mirror the collector with the other stack images. If the collector is
+published outside that global image path, set its repository explicitly:
+
+```yaml
+global:
+  nvcaOperator:
+    byooOtelCollector:
+      imageRepository: registry.example.com/nvcf/byoo-otel-collector
+```
+
+Fluent Bit log collection is off by default. Set
+`global.nvcaOperator.byooFluentBit.enabled` to turn on the `BYOOFluentBit`
+feature gate. It requires `BYOObservability`, so the render fails on the
+`disabled` and `control` profiles unless that gate is set explicitly. The
+Fluent Bit image defaults to the upstream `docker.io/fluent/fluent-bit` image.
+Override it for a private or disconnected registry:
+
+```yaml
+global:
+  nvcaOperator:
+    byooFluentBit:
+      enabled: true
+      image:
+        registry: registry.example.com
+        repository: mirror/fluent-bit
+        tag: "3.2"
 ```
 
 ## Chart and Image Sources
 
 The stack pins the NVCA operator chart in
 `helmfile.d/02-nvca.yaml.gotmpl`. Compute-plane base values supply the tested
-NVCA, NVCA operator, and OTel collector image tags. The chart supplies the
-image credential helper and shared storage image tags.
+NVCA, NVCA operator, OTel collector, image credential helper, and shared
+storage image tags.
 
 Use `global.helm.sources` for chart repository location and `global.image` for
 container image repository location. The stack rewrites repositories through
 those global values. Chart defaults provide fallback versions for values the
 compute-plane stack does not override.
 
-Only set `global.nvcaOperator.selfManaged.imageCredHelper.imageTag` when
-pinning a tested replacement helper image.
+Base values pin `global.nvcaOperator.selfManaged.imageCredHelper.imageTag` to
+a tested helper release. Override it only with another tested helper image.
 
 ## Helmfile Version Note
 
@@ -118,6 +181,13 @@ Override KAI component resources under `addons.kaiScheduler.<component>.resource
 (for example `addons.kaiScheduler.scheduler.resources.requests.memory`). Defaults
 are set in `helmfile.d/01-dependencies.yaml.gotmpl`.
 
+KAI runs two replicas of each control-plane component, with leader election and
+spread across nodes where possible. On a single-node cluster, set
+`addons.kaiScheduler.replicaCount: 1`: with two replicas, the KAI
+PodDisruptionBudgets can block a node drain. The stack disables KAI's preempt,
+consolidation, and reclaim actions, so KAI never evicts running workloads to
+place new ones. A pending workload waits for free capacity.
+
 `addons.topologyAwareScheduling` installs cluster-scoped KAI `Topology`
 resources from `topologyAwareScheduling.topologies` when KAI is enabled.
 When Grove is also enabled, the same toggle sets Grove
@@ -129,12 +199,52 @@ Enabling `addons.kaiScheduler.enabled` or `addons.dynamoOperator.enabled` also
 adds the matching NVCA feature gate. Enabling KAI, Grove, or Dynamo permits
 their workload resource types in the NVCA validation policy.
 
-See [Gang Scheduling](../../../docs/user/cluster-management/gang-scheduling.md)
+See [Gang Scheduling](../../../docs/compute-plane/cluster-management/gang-scheduling.md)
 for atomic workload placement and
-[Topology-Aware Scheduling](../../../docs/user/cluster-management/topology-aware-scheduling.md)
+[Topology-Aware Scheduling](../../../docs/compute-plane/cluster-management/topology-aware-scheduling.md)
 for GPU clique placement. See
-[KAI Scheduler](../../../docs/user/cluster-management/kai-scheduler.md) for
+[KAI Scheduler](../../../docs/compute-plane/cluster-management/kai-scheduler.md) for
 queue configuration and standalone installation.
+
+### Add-on Image Sources
+
+`environments/base.yaml` declares the registry and repository of every add-on
+image. Override them in `environments/<env>.yaml` to pull from a private or
+disconnected registry:
+
+| Key | Image |
+| --- | --- |
+| `addons.kaiScheduler.image` | KAI operator, Helm hooks and operator-created components |
+| `addons.groveOperator.image` | Grove operator |
+| `addons.groveOperator.crdInstallerImage` | Grove CRD installer init container |
+| `addons.dynamoOperator.image` | Dynamo operator |
+| `addons.dynamoOperator.grovePreflightImage` | Dynamo Grove preflight check |
+| `addons.dynamoOperator.nats.image` | Dynamo bundled NATS server |
+| `addons.dynamoOperator.nats.reloaderImage` | Dynamo bundled NATS config reloader |
+
+`registry` holds the host and `repository` the path, without the host. The
+KAI `repository` is a path prefix: KAI appends a fixed name per component, such
+as `operator` or `scheduler`, so mirror every KAI image under that prefix.
+
+Images without a `tag` in `base.yaml` use the tag their chart pins for the
+release version. Set `tag` only to run a different image version. The Grove
+preflight, NATS and reloader images declare their tag in `base.yaml`. An empty
+`registry`, `repository`, or declared `tag` fails the render with an error that
+names the key.
+
+```yaml
+addons:
+  kaiScheduler:
+    image:
+      registry: registry.example.com
+      repository: mirror/kai-scheduler
+  dynamoOperator:
+    nats:
+      image:
+        registry: registry.example.com
+        repository: mirror/nats
+        tag: 2.10.21-alpine
+```
 
 ## Multi-Cluster Example
 

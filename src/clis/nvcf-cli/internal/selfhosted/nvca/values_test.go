@@ -26,6 +26,21 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
+func TestWriteFileReportsBlockedParentAndDestination(t *testing.T) {
+	for _, mode := range []string{"parent is file", "destination is directory"} {
+		t.Run(mode, func(t *testing.T) {
+			path := t.TempDir()
+			if mode == "parent is file" {
+				path = filepath.Join(path, "blocker")
+				require.NoError(t, os.WriteFile(path, nil, 0o600))
+				path = filepath.Join(path, "values.yaml")
+			}
+			var pathErr *os.PathError
+			require.ErrorAs(t, WriteFile(path, Values{}), &pathErr)
+		})
+	}
+}
+
 func marshalValues(t *testing.T, values Values) string {
 	t.Helper()
 	body, err := yaml.Marshal(values)
@@ -84,6 +99,7 @@ func TestWriteFileRoundTrip(t *testing.T) {
 		ClusterGroupID: "g-1",
 		SelfManaged: SelfManagedValues{
 			IdentitySource: "psat",
+			Region:         "eu-west-1",
 		},
 		AgentConfig: &AgentConfigValues{MergeConfig: "workload:\n  transportTLS:\n    trustMode: system\n"},
 	}))
@@ -91,6 +107,8 @@ func TestWriteFileRoundTrip(t *testing.T) {
 	require.NoError(t, err)
 	var got Values
 	require.NoError(t, yaml.Unmarshal(body, &got))
+	require.NotContains(t, string(body), "\nregion: eu-west-1")
+	require.Contains(t, string(body), "\n    region: eu-west-1")
 	require.NotNil(t, got.AgentConfig)
 	require.Contains(t, got.AgentConfig.MergeConfig, "trustMode: system")
 }

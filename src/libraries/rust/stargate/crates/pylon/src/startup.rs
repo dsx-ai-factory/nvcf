@@ -16,32 +16,51 @@
 use std::collections::BTreeSet;
 use std::future::Future;
 use std::net::SocketAddr;
-use std::str::FromStr;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use pylon_lib::{
-    AuthTokenProvider, BringupConfig, CalibrationConfig, EngineStatsStreamConfig,
+    AuthTokenProvider, BringupConfig, CalibrationConfig, DrainSummary, EngineStatsStreamConfig,
     EngineStatsStreamHandle, EngineStatsStreamMode, InferenceServerRegistrationClient,
     InferenceServerRegistrationConfig, MetricsServerHandle, ModelDiscoveryConfig,
     ModelInitialization, ModelLifecycleConfig, ModelLifecycleHandle, ModelSource, PylonMetrics,
     PylonQueueMismatchRetryConfig, PylonRetryConfig, PylonRuntimeState, QuicHttpTunnelConfig,
-    QuicHttpTunnelHandle, RequestQualityMonitorConfig, StatsCollectorConfig, StatsCollectorHandle,
-    TunnelForwardingConfig, UpstreamBackend, UpstreamHealthPaths, start_engine_stats_stream,
-    start_metrics_server, start_model_lifecycle, start_quic_http_tunnel,
-    start_stats_collector_with_engine_stats, stats_aggregator_update_channel,
+    QuicHttpTunnelHandle, ReadinessGate, RequestQualityMonitorConfig, StartupReadiness,
+    StatsCollectorConfig, StatsCollectorHandle, TunnelForwardingConfig, UpstreamBackend,
+    UpstreamHealthPaths, start_engine_stats_stream, start_metrics_server, start_model_lifecycle,
+    start_quic_http_tunnel, start_stats_collector_with_engine_stats,
+    stats_aggregator_update_channel,
 };
-use reqwest::header::HeaderName;
 use stargate_proto::pb::InferenceServerStatus;
 use stargate_protocol::BackendConnectivity;
 use stargate_runtime::wait_for_termination_signal;
 use tokio::task::JoinError;
 use tracing::{error, info, warn};
 
-use super::Args;
+use super::{Args, OutputTokenCalibrationMode};
 
 type TaskExit = std::result::Result<(), JoinError>;
+
+const DEFAULT_STARTUP_HEALTH_WAIT: Duration = Duration::from_secs(60);
+const DEFAULT_CALIBRATION_TIMEOUT_MS: u64 = 30_000;
+const DEFAULT_FALLBACK_CALIBRATION_TIMEOUT_MS: u64 = 5_000;
+const INFERENCE_READY_TIMEOUT_ENV: &str = "INFERENCE_READY_TIMEOUT";
+const DEFAULT_READINESS_HEALTH_STATUS: u16 = 200;
+
+/// Options that released Pylons accepted and current Pylons ignore. They stay
+/// accepted so existing launch specifications keep starting.
+pub(crate) fn deprecated_options(args: &Args) -> Vec<&'static str> {
+    let mut options = Vec::new();
+    if args.pylon_require_upstream_retry_header.is_some() {
+        options.push("--pylon-require-upstream-retry-header");
+    }
+    if args.pylon_upstream_retry_header.is_some() {
+        options.push("--pylon-upstream-retry-header");
+    }
+    options
+}
 
 pub(super) async fn run(args: Args) -> Result<()> {
     let plan = PylonStartupPlan::from_args(&args)?;
@@ -51,7 +70,32 @@ pub(super) async fn run(args: Args) -> Result<()> {
         "pylon_upstream_http_request",
         None,
     )?;
-    let runtime = start_pylon_runtime(&args, &plan).await?;
+    if let Some(value) = &plan.ignored_inference_ready_timeout {
+        warn!(
+            value = %value,
+            default = ?DEFAULT_STARTUP_HEALTH_WAIT,
+            "ignoring invalid {INFERENCE_READY_TIMEOUT_ENV}; using the default upstream health wait"
+        );
+    }
+    for option in deprecated_options(&args) {
+        warn!(
+            option,
+            "ignoring deprecated Pylon option kept for released launch specifications"
+        );
+    }
+    if let Some(protocol) = &plan.unchecked_readiness_protocol {
+        warn!(
+            protocol = %protocol,
+            "--readiness-gate checks only HTTP health checks; using the upstream health paths"
+        );
+    }
+    let signal = wait_for_termination_signal();
+    tokio::pin!(signal);
+    let Some(runtime) =
+        start_unless_signalled(start_pylon_runtime(&args, &plan), signal.as_mut()).await?
+    else {
+        return Ok(());
+    };
 
     log_startup_complete(
         &args.stargate_address,
@@ -61,9 +105,24 @@ pub(super) async fn run(args: Args) -> Result<()> {
         &runtime.initial_model_ids,
     );
     info!("pylon running");
-    runtime
-        .run_until_shutdown(wait_for_termination_signal())
-        .await
+    runtime.run_until_shutdown(signal).await
+}
+
+async fn start_unless_signalled<T, S>(
+    startup: impl Future<Output = Result<T>>,
+    signal: Pin<&mut S>,
+) -> Result<Option<T>>
+where
+    S: Future<Output = std::io::Result<&'static str>>,
+{
+    tokio::select! {
+        result = startup => result.map(Some),
+        result = signal => {
+            let signal = result.context("failed to receive pylon termination signal")?;
+            info!(signal, "received shutdown signal during startup");
+            Ok(None)
+        }
+    }
 }
 
 fn log_startup_complete(
@@ -107,11 +166,18 @@ pub(crate) struct PylonStartupPlan {
     queue_mismatch_retry: PylonQueueMismatchRetryConfig,
     upstream_backend: UpstreamBackend,
     priority_ceiling: u32,
+    first_output_timeout: Duration,
+    output_chunk_timeout: Duration,
     model_initialization: ModelInitialization,
     bringup: BringupConfig,
     request_quality_monitor: RequestQualityMonitorConfig,
+    force_chat_completions_include_usage: bool,
+    output_token_calibration: OutputTokenCalibrationMode,
     health_paths: UpstreamHealthPaths,
+    readiness_gate: Option<ReadinessGate>,
+    unchecked_readiness_protocol: Option<String>,
     startup_health_wait: Duration,
+    ignored_inference_ready_timeout: Option<String>,
     metrics_addr: SocketAddr,
     auth_token_provider: Option<Arc<AuthTokenProvider>>,
     backend_tunnel: BackendTunnelStartup,
@@ -147,8 +213,19 @@ impl BackendTunnelStartup {
 
 impl PylonStartupPlan {
     pub(crate) fn from_args(args: &Args) -> Result<Self> {
+        let inference_ready_timeout = std::env::var(INFERENCE_READY_TIMEOUT_ENV).ok();
+        Self::from_args_and_inference_ready_timeout(args, inference_ready_timeout.as_deref())
+    }
+
+    fn from_args_and_inference_ready_timeout(
+        args: &Args,
+        inference_ready_timeout: Option<&str>,
+    ) -> Result<Self> {
         let model_initialization = model_initialization_from_args(args)?;
         let model_source = model_source_from_args(args)?;
+        let (startup_health_wait, ignored_inference_ready_timeout) =
+            resolve_startup_health_wait(args.upstream_health_wait_ms, inference_ready_timeout);
+        let (readiness_gate, unchecked_readiness_protocol) = readiness_gate_from_args(args)?;
         Ok(Self {
             upstream: normalize_base_url(&args.upstream_http_base_url),
             cluster_id: effective_cluster_id(args),
@@ -157,6 +234,8 @@ impl PylonStartupPlan {
             queue_mismatch_retry: pylon_queue_mismatch_retry_config_from_args(args)?,
             upstream_backend: args.pylon_upstream_backend,
             priority_ceiling: args.pylon_priority_ceiling,
+            first_output_timeout: Duration::from_millis(args.pylon_first_output_timeout_ms),
+            output_chunk_timeout: Duration::from_millis(args.pylon_output_chunk_timeout_ms),
             model_initialization,
             bringup: BringupConfig {
                 enabled: !args.disable_bringup,
@@ -165,8 +244,13 @@ impl PylonStartupPlan {
                 canary_max_generation_threshold: args.canary_max_generation_threshold,
             },
             request_quality_monitor: request_quality_monitor_config_from_args(args),
+            force_chat_completions_include_usage: args.force_chat_completions_include_usage,
+            output_token_calibration: args.output_token_calibration,
             health_paths: UpstreamHealthPaths::new(args.upstream_health_paths.clone()),
-            startup_health_wait: Duration::from_millis(args.upstream_health_wait_ms),
+            readiness_gate,
+            unchecked_readiness_protocol,
+            startup_health_wait,
+            ignored_inference_ready_timeout,
             metrics_addr: format!("{}:{}", args.metrics_host, args.metrics_port).parse()?,
             auth_token_provider: auth_token_provider_from_args(args),
             backend_tunnel: BackendTunnelStartup::from_args(args)?,
@@ -185,6 +269,151 @@ impl PylonStartupPlan {
             ModelSource::Discovered(_) => None,
         }
     }
+}
+
+/// Returns the gate, or the declared protocol when it is not HTTP and the gate
+/// stays off. Values are only parsed when the gate is on, so a malformed
+/// health setting cannot stop a Pylon that does not use it.
+fn readiness_gate_from_args(args: &Args) -> Result<(Option<ReadinessGate>, Option<String>)> {
+    if !args.readiness_gate {
+        return Ok((None, None));
+    }
+    let protocol = non_empty(&args.readiness_health_protocol).unwrap_or("http");
+    if !protocol.eq_ignore_ascii_case("http") {
+        return Ok((None, Some(protocol.to_string())));
+    }
+    let path = non_empty(&args.readiness_health_path).unwrap_or_default();
+    let port = non_empty(&args.readiness_health_port)
+        .map(|port| {
+            port.parse::<u16>()
+                .with_context(|| format!("invalid readiness health port {port:?}"))
+        })
+        .transpose()?
+        .filter(|port| *port != 0);
+    let expected_status = non_empty(&args.readiness_health_expected_status)
+        .map(|status| {
+            status
+                .parse::<u16>()
+                .with_context(|| format!("invalid readiness health status {status:?}"))
+        })
+        .transpose()?
+        .filter(|status| *status != 0)
+        .unwrap_or(DEFAULT_READINESS_HEALTH_STATUS);
+    let timeout = non_empty(&args.readiness_health_timeout)
+        .map(|timeout| {
+            parse_iso8601_duration(timeout)
+                .with_context(|| format!("invalid readiness health timeout {timeout:?}"))
+        })
+        .transpose()?
+        .filter(|timeout| !timeout.is_zero());
+    let mut gate = ReadinessGate::new(
+        &normalize_base_url(&args.upstream_http_base_url),
+        path,
+        port,
+        expected_status,
+    )?;
+    if let Some(timeout) = timeout {
+        gate = gate.with_timeout(timeout);
+    }
+    Ok((Some(gate), None))
+}
+
+/// Parses the time-based ISO-8601 durations that the control plane sends, such
+/// as `PT10S`, `PT1M30S`, or `PT0.5S`.
+fn parse_iso8601_duration(value: &str) -> Option<Duration> {
+    let mut rest = value.strip_prefix("PT").filter(|rest| !rest.is_empty())?;
+    let mut seconds = 0.0;
+    for (unit, unit_seconds) in [('H', 3600.0), ('M', 60.0), ('S', 1.0)] {
+        if let Some((number, tail)) = rest.split_once(unit) {
+            let is_number = !number.is_empty()
+                && number
+                    .chars()
+                    .all(|c| c.is_ascii_digit() || (unit == 'S' && c == '.'));
+            if !is_number {
+                return None;
+            }
+            seconds += number.parse::<f64>().ok()? * unit_seconds;
+            rest = tail;
+        }
+    }
+    if !rest.is_empty() {
+        return None;
+    }
+    Duration::try_from_secs_f64(seconds).ok()
+}
+
+fn non_empty(value: &Option<String>) -> Option<&str> {
+    value
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+}
+
+fn resolve_startup_health_wait(
+    flag_ms: Option<u64>,
+    inference_ready_timeout: Option<&str>,
+) -> (Duration, Option<String>) {
+    if let Some(ms) = flag_ms {
+        return (Duration::from_millis(ms), None);
+    }
+    match inference_ready_timeout.filter(|value| !value.is_empty()) {
+        None => (DEFAULT_STARTUP_HEALTH_WAIT, None),
+        Some(value) => match parse_go_duration(value) {
+            Some(wait) if !wait.is_zero() => (wait, None),
+            // NVCA renders an unset WorkerStartupTimeout as "0s".
+            Some(_) => (DEFAULT_STARTUP_HEALTH_WAIT, None),
+            None => (DEFAULT_STARTUP_HEALTH_WAIT, Some(value.to_string())),
+        },
+    }
+}
+
+fn parse_go_duration(value: &str) -> Option<Duration> {
+    let value = value.strip_prefix('+').unwrap_or(value);
+    if value.is_empty() {
+        return None;
+    }
+    if value == "0" {
+        return Some(Duration::ZERO);
+    }
+    let mut rest = value;
+    let mut total_nanos: u128 = 0;
+    while !rest.is_empty() {
+        let number_len = rest
+            .find(|c: char| !c.is_ascii_digit() && c != '.')
+            .unwrap_or(rest.len());
+        let (number, tail) = rest.split_at(number_len);
+        let unit_len = tail
+            .find(|c: char| c.is_ascii_digit() || c == '.')
+            .unwrap_or(tail.len());
+        let (unit, tail) = tail.split_at(unit_len);
+        let unit_nanos: u128 = match unit {
+            "ns" => 1,
+            "us" | "\u{b5}s" | "\u{3bc}s" => 1_000,
+            "ms" => 1_000_000,
+            "s" => 1_000_000_000,
+            "m" => 60_000_000_000,
+            "h" => 3_600_000_000_000,
+            _ => return None,
+        };
+        let (whole, fraction) = number.split_once('.').unwrap_or((number, ""));
+        if whole.is_empty() && fraction.is_empty() {
+            return None;
+        }
+        let whole: u128 = if whole.is_empty() {
+            0
+        } else {
+            whole.parse().ok()?
+        };
+        let mut nanos = whole.checked_mul(unit_nanos)?;
+        let mut scale = unit_nanos;
+        for digit in fraction.chars() {
+            scale /= 10;
+            nanos = nanos.checked_add(u128::from(digit.to_digit(10)?) * scale)?;
+        }
+        total_nanos = total_nanos.checked_add(nanos)?;
+        rest = tail;
+    }
+    u64::try_from(total_nanos).ok().map(Duration::from_nanos)
 }
 
 fn auth_token_provider_from_args(args: &Args) -> Option<Arc<AuthTokenProvider>> {
@@ -223,6 +452,7 @@ fn model_source_from_args(args: &Args) -> Result<ModelSource> {
 }
 
 struct RunningPylon {
+    inference_server_id: String,
     registration_client: InferenceServerRegistrationClient,
     engine_stats_stream: Option<RunningEngineStatsStream>,
     stats_collector: StatsCollectorHandle,
@@ -245,13 +475,20 @@ impl RunningPylon {
     {
         tokio::pin!(signal);
         loop {
+            let mut collector_was_critical = false;
             let error = tokio::select! {
                 result = signal.as_mut() => {
                     let result = result.context("failed to receive pylon termination signal");
                     if let Ok(signal) = &result {
                         info!(signal, "received shutdown signal");
                     }
-                    self.shutdown().await;
+                    if let Some(error) = self
+                        .shutdown_reporting_collector_panic(ShutdownCause::Signal)
+                        .await
+                    {
+                        error!(error = %error, "critical pylon task exited");
+                        return Err(error);
+                    }
                     return result.map(|_| ());
                 }
                 result = self.registration_client.wait_for_exit() => critical_task_exit_error("registration session", result),
@@ -271,7 +508,10 @@ impl RunningPylon {
                     }
                     critical_task_exit_error("engine stats stream", result)
                 }
-                result = self.stats_collector.wait_for_exit() => critical_task_exit_error("stats collector", result),
+                result = self.stats_collector.wait_for_exit() => {
+                    collector_was_critical = true;
+                    critical_task_exit_error("stats collector", result)
+                }
                 result = async {
                     self.model_lifecycle.wait_for_exit().await
                 } => critical_task_exit_error("model lifecycle supervisor", result),
@@ -286,13 +526,29 @@ impl RunningPylon {
                 }
             };
             error!(error = %error, "critical pylon task exited");
-            self.shutdown().await;
-            return Err(error);
+            let collector_error = self
+                .shutdown_reporting_collector_panic(ShutdownCause::CriticalTaskExit)
+                .await;
+            return Err(finish_critical_task_shutdown(
+                error,
+                collector_error,
+                collector_was_critical,
+            ));
         }
     }
 
-    async fn shutdown(self) {
+    #[cfg(test)]
+    async fn shutdown(self, cause: ShutdownCause) {
+        let _ = self.shutdown_reporting_collector_panic(cause).await;
+    }
+
+    /// Stops every task and returns a collector panic that was not already reported.
+    async fn shutdown_reporting_collector_panic(
+        self,
+        cause: ShutdownCause,
+    ) -> Option<anyhow::Error> {
         let Self {
+            inference_server_id,
             mut registration_client,
             engine_stats_stream,
             stats_collector,
@@ -301,14 +557,18 @@ impl RunningPylon {
             tunnel,
             ..
         } = self;
-        tokio::join!(
-            registration_client.shutdown(),
+        // Requests that arrive during the registration drain need admitted
+        // model generations, so the model lifecycle stops only after it.
+        if let Some(summary) = registration_client.shutdown().await {
+            log_drain_summary(&inference_server_id, cause, &summary);
+        }
+        let (_, stats_collector, ..) = tokio::join!(
             async move {
                 if let Some(stream) = engine_stats_stream {
                     stream.handle.shutdown().await;
                 }
             },
-            stats_collector.shutdown(),
+            stats_collector.shutdown_reporting_panic(),
             model_lifecycle.shutdown(),
             metrics_server.shutdown(),
             async move {
@@ -316,6 +576,68 @@ impl RunningPylon {
                     tunnel.shutdown().await;
                 }
             },
+        );
+        stats_collector.err()
+    }
+}
+
+fn finish_critical_task_shutdown(
+    error: anyhow::Error,
+    collector_error: Option<anyhow::Error>,
+    collector_was_critical: bool,
+) -> anyhow::Error {
+    if !collector_was_critical && let Some(collector_error) = collector_error {
+        error!(error = %collector_error, "critical pylon task exited during shutdown");
+    }
+    error
+}
+
+/// What started Pylon's shutdown, for the drain summary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShutdownCause {
+    Signal,
+    CriticalTaskExit,
+}
+
+impl ShutdownCause {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Signal => "signal",
+            Self::CriticalTaskExit => "critical_task_exit",
+        }
+    }
+}
+
+/// Logs one line per drain: `info` when every request finished, `warn` when
+/// the drain timeout cut some off.
+fn log_drain_summary(inference_server_id: &str, cause: ShutdownCause, summary: &DrainSummary) {
+    let duration_ms = u64::try_from(summary.duration.as_millis()).unwrap_or(u64::MAX);
+    let drain_timeout_ms = u64::try_from(summary.drain_timeout.as_millis()).unwrap_or(u64::MAX);
+    if summary.cut_off == 0 {
+        info!(
+            inference_server_id,
+            cause = cause.as_str(),
+            outcome = summary.outcome(),
+            requests_in_flight_at_start = summary.in_flight_at_start,
+            requests_accepted = summary.accepted,
+            requests_completed = summary.completed,
+            requests_cut_off = summary.cut_off,
+            duration_ms,
+            drain_timeout_ms,
+            "pylon drain finished"
+        );
+    } else {
+        warn!(
+            inference_server_id,
+            cause = cause.as_str(),
+            outcome = summary.outcome(),
+            requests_in_flight_at_start = summary.in_flight_at_start,
+            requests_accepted = summary.accepted,
+            requests_completed = summary.completed,
+            requests_cut_off = summary.cut_off,
+            duration_ms,
+            drain_timeout_ms,
+            "pylon drain finished"
         );
     }
 }
@@ -332,15 +654,20 @@ fn engine_stats_exit_is_expected(mode: Option<EngineStatsStreamMode>, result: &T
 }
 
 async fn start_pylon_runtime(args: &Args, plan: &PylonStartupPlan) -> Result<RunningPylon> {
+    let grpc_tls_ca_cert_pem = load_grpc_tls_ca_cert(args)?;
     let metrics = PylonMetrics::new()?;
+    // Bazel release builds stamp the release version and commit; other builds fall back.
     metrics.observe_target_info(
-        env!("CARGO_PKG_VERSION"),
+        option_env!("PYLON_BUILD_VERSION").unwrap_or(env!("CARGO_PKG_VERSION")),
         env!("CARGO_PKG_NAME"),
-        option_env!("GIT_COMMIT_HASH")
+        option_env!("PYLON_BUILD_COMMIT")
+            .or(option_env!("GIT_COMMIT_HASH"))
             .or(option_env!("GIT_COMMIT_SHA"))
             .unwrap_or(""),
     );
-    let metrics_server = start_metrics_server(plan.metrics_addr, metrics.registry()).await?;
+    let readiness = StartupReadiness::default();
+    let metrics_server =
+        start_metrics_server(plan.metrics_addr, metrics.registry(), readiness.clone()).await?;
     let stats_config = stats_collector_config_from_args(args, &plan.upstream);
     let (runtime_state, request_observation_rx) = PylonRuntimeState::observed(
         InferenceServerStatus::Active,
@@ -348,6 +675,16 @@ async fn start_pylon_runtime(args: &Args, plan: &PylonStartupPlan) -> Result<Run
         stats_config.observation_channel_capacity,
         Some(metrics.clone()),
     );
+    let runtime_state = if plan.output_token_calibration == OutputTokenCalibrationMode::SinglePylon
+    {
+        info!(
+            cluster_id = %plan.cluster_id,
+            "enabling output-token calibration under the single-Pylon deployment assertion"
+        );
+        runtime_state.with_single_pylon_output_token_calibration()
+    } else {
+        runtime_state
+    };
     let (engine_stats_stream, stats_update_rx) = start_engine_stats_runtime(
         args,
         plan,
@@ -405,10 +742,14 @@ async fn start_pylon_runtime(args: &Args, plan: &PylonStartupPlan) -> Result<Run
         server_identity_reloader,
     )
     .await?;
-    if matches!(
-        &plan.model_initialization,
-        ModelInitialization::Calibration(_)
-    ) {
+    // Without --cluster-id the cluster is this Pylon's own inference server ID,
+    // so it is the cluster's only Pylon.
+    if args.cluster_id.is_some()
+        && matches!(
+            &plan.model_initialization,
+            ModelInitialization::Calibration(_)
+        )
+    {
         warn!(
             cluster_id = %plan.cluster_id,
             "running local calibration; --do-calibration is valid only for a cluster with one pylon"
@@ -421,6 +762,7 @@ async fn start_pylon_runtime(args: &Args, plan: &PylonStartupPlan) -> Result<Run
             initialization: plan.model_initialization.clone(),
             bringup: plan.bringup.clone(),
             health_paths: plan.health_paths.clone(),
+            readiness_gate: plan.readiness_gate.clone(),
             startup_health_wait: plan.startup_health_wait,
         },
         runtime_state.clone(),
@@ -437,11 +779,13 @@ async fn start_pylon_runtime(args: &Args, plan: &PylonStartupPlan) -> Result<Run
         forwarding,
         registration_inference_server_url.clone(),
         tls_cert_pem,
+        grpc_tls_ca_cert_pem,
     );
-    let mut registration_client = InferenceServerRegistrationClient::default();
+    let mut registration_client = InferenceServerRegistrationClient::with_readiness(readiness);
     registration_client.start(registration_config)?;
 
     Ok(RunningPylon {
+        inference_server_id: args.inference_server_id.clone(),
         registration_client,
         engine_stats_stream,
         stats_collector,
@@ -528,6 +872,7 @@ fn registration_config_from_plan(
     forwarding: TunnelForwardingConfig,
     inference_server_url: String,
     tls_cert_pem: Option<Vec<u8>>,
+    grpc_tls_ca_cert_pem: Option<Vec<u8>>,
 ) -> InferenceServerRegistrationConfig {
     InferenceServerRegistrationConfig {
         seeds: vec![args.stargate_address.clone()],
@@ -535,13 +880,53 @@ fn registration_config_from_plan(
         cluster_id: plan.cluster_id.clone(),
         inference_server_url,
         min_update_interval: Duration::from_millis(args.min_update_interval_ms),
+        stats_update_coalesce: Duration::from_millis(args.stats_update_coalesce_ms),
+        watch_idle_timeout: (args.watch_idle_timeout_ms > 0)
+            .then(|| Duration::from_millis(args.watch_idle_timeout_ms)),
         reverse_tunnel: plan.backend_tunnel.is_reverse(),
         tls_cert_pem,
+        grpc_tls_ca_cert_pem,
         quic_insecure: args.quic_insecure,
         tunnel_protocol: args.tunnel_protocol,
         forwarding,
         auth_token_provider: plan.auth_token_provider.clone(),
+        shutdown_drain_timeout: Duration::from_millis(args.pylon_shutdown_drain_timeout_ms),
     }
+}
+
+fn load_grpc_tls_ca_cert(args: &Args) -> Result<Option<Vec<u8>>> {
+    // Reverse QUIC always uses tls_cert_path as its trust anchor. Reuse that
+    // bundle for gRPC only when the registration seed explicitly uses HTTPS;
+    // treating it as a gRPC CA for an HTTP seed prevents Pylon from connecting.
+    let reuse_reverse_quic_trust =
+        matches!(args.backend_connectivity, BackendConnectivity::Reverse)
+            && args.stargate_address.trim().starts_with("https://");
+    args.grpc_tls_ca_cert_path
+        .as_ref()
+        .or_else(|| {
+            reuse_reverse_quic_trust
+                .then_some(args.tls_cert_path.as_ref())
+                .flatten()
+        })
+        .map(|path| {
+            let pem = std::fs::read(path)
+                .with_context(|| format!("load gRPC TLS CA certificate from {path}"))?;
+            let certificates = rustls_pemfile::certs(&mut pem.as_slice())
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .with_context(|| format!("parse gRPC TLS CA certificate from {path}"))?;
+            let mut root_store = rustls::RootCertStore::empty();
+            let (valid, invalid) = root_store.add_parsable_certificates(certificates);
+            ensure!(
+                valid > 0,
+                "gRPC TLS CA certificate file {path} contains no valid certificates"
+            );
+            ensure!(
+                invalid == 0,
+                "gRPC TLS CA certificate file {path} contains {invalid} invalid certificate(s)"
+            );
+            Ok(pem)
+        })
+        .transpose()
 }
 
 fn tunnel_forwarding_config_from_plan(
@@ -550,6 +935,7 @@ fn tunnel_forwarding_config_from_plan(
     metrics: Arc<PylonMetrics>,
 ) -> TunnelForwardingConfig {
     TunnelForwardingConfig {
+        force_chat_completions_include_usage: plan.force_chat_completions_include_usage,
         runtime_state,
         request_quality_monitor: plan.request_quality_monitor.clone(),
         metrics: Some(metrics),
@@ -557,6 +943,8 @@ fn tunnel_forwarding_config_from_plan(
         queue_mismatch_retry: plan.queue_mismatch_retry.clone(),
         upstream_backend: plan.upstream_backend,
         priority_ceiling: plan.priority_ceiling,
+        first_output_timeout: plan.first_output_timeout,
+        output_chunk_timeout: plan.output_chunk_timeout,
         upstream_health_paths: plan.health_paths.clone(),
         ..Default::default()
     }
@@ -568,6 +956,7 @@ pub(crate) fn stats_collector_config_from_args(
 ) -> StatsCollectorConfig {
     StatsCollectorConfig {
         openai_fallback_stats_enabled: args.engine_stats_stream == EngineStatsStreamMode::Off,
+        fallback_max_engine_concurrency: args.max_engine_concurrency,
         // Mock benchmark backends can expose live KV-cache occupancy over HTTP;
         // real upstreams usually do not, so polling is explicit.
         kv_cache_stats_url: args.kv_cache_stats_path.as_deref().map(|path| {
@@ -596,14 +985,6 @@ pub(crate) fn pylon_retry_config_from_args(args: &Args) -> Result<PylonRetryConf
         retryable_upstream_status_codes: parse_retryable_status_codes(
             &args.pylon_retryable_upstream_status_codes,
         )?,
-        require_upstream_retry_header: args.pylon_require_upstream_retry_header,
-        upstream_retry_header: HeaderName::from_str(args.pylon_upstream_retry_header.trim())
-            .with_context(|| {
-                format!(
-                    "invalid pylon upstream retry header: {}",
-                    args.pylon_upstream_retry_header
-                )
-            })?,
         propagate_retry_after: args.pylon_propagate_retry_after,
         local_connect_failures_retryable: args.pylon_local_connect_failures_retryable,
     })
@@ -627,37 +1008,37 @@ pub(crate) fn pylon_queue_mismatch_retry_config_from_args(
 
 fn model_initialization_from_args(args: &Args) -> Result<ModelInitialization> {
     ensure!(
-        !(args.do_calibration && args.initial_input_tps.is_some()),
-        "--do-calibration and --initial-input-tps cannot be used together"
-    );
-    ensure!(
         args.initial_input_tps
             .is_none_or(|input_tps| input_tps.is_finite() && input_tps > 0.0),
         "initial input TPS must be finite and positive"
-    );
-    ensure!(
-        !args.benchmark_pin_input_tps || args.initial_input_tps.is_some(),
-        "--benchmark-pin-input-tps requires --initial-input-tps"
     );
     if args.do_calibration {
         ensure!(
             args.calibration_requests > 0,
             "--do-calibration requires --calibration-requests greater than zero"
         );
+        // Without a seed, a ramp that measures nothing stops Pylon, so a slow
+        // first step gets the longer limit.
+        let calibration_timeout_ms =
+            args.bringup_calibration_timeout_ms
+                .unwrap_or(if args.initial_input_tps.is_some() {
+                    DEFAULT_FALLBACK_CALIBRATION_TIMEOUT_MS
+                } else {
+                    DEFAULT_CALIBRATION_TIMEOUT_MS
+                });
         return Ok(ModelInitialization::Calibration(CalibrationConfig {
             health_timeout: Duration::from_millis(args.bringup_canary_timeout_ms),
             calibration_requests: args.calibration_requests,
             calibration_prompt_units: args.calibration_prompt_units,
             calibration_max_concurrency: args.calibration_max_concurrency,
-            calibration_timeout: Duration::from_millis(args.bringup_calibration_timeout_ms),
+            calibration_timeout: Duration::from_millis(calibration_timeout_ms),
+            warmup_timeout: Duration::from_millis(args.bringup_warmup_timeout_ms),
+            fallback_input_tps: args.initial_input_tps,
         }));
     }
 
     Ok(match args.initial_input_tps {
-        Some(input_tps) => ModelInitialization::ConfiguredInputTps {
-            input_tps,
-            pin: args.benchmark_pin_input_tps,
-        },
+        Some(input_tps) => ModelInitialization::ConfiguredInputTps { input_tps },
         None => ModelInitialization::Uncalibrated,
     })
 }
@@ -740,8 +1121,211 @@ mod tests {
         ];
         args.extend_from_slice(extra);
         let args = <Args as Parser>::try_parse_from(args).expect("args should parse");
-        let plan = PylonStartupPlan::from_args(&args).expect("startup plan should build");
+        let plan = PylonStartupPlan::from_args_and_inference_ready_timeout(&args, None)
+            .expect("startup plan should build");
         (args, plan)
+    }
+
+    #[test]
+    fn readiness_gate_targets_the_declared_check_only_when_switched_on() {
+        for (label, extra, expected_url, unchecked_protocol) in [
+            (
+                "off, malformed settings ignored",
+                &[
+                    "--readiness-health-port",
+                    "x",
+                    "--readiness-health-path",
+                    "/ready",
+                ][..],
+                None,
+                None,
+            ),
+            (
+                "sidecar port",
+                &[
+                    "--readiness-gate",
+                    "--readiness-health-path",
+                    "/ready",
+                    "--readiness-health-port",
+                    "8001",
+                    "--readiness-health-protocol",
+                    "HTTP",
+                ][..],
+                Some("http://127.0.0.1:8001/ready"),
+                None,
+            ),
+            (
+                "port 0 uses the upstream port",
+                &[
+                    "--readiness-gate",
+                    "--readiness-health-path",
+                    "/v2/health/ready",
+                    "--readiness-health-port",
+                    "0",
+                ][..],
+                Some("http://127.0.0.1:8090/v2/health/ready"),
+                None,
+            ),
+            (
+                "no path and status 0 use the NVCF defaults",
+                &[
+                    "--readiness-gate",
+                    "--readiness-health-expected-status",
+                    "0",
+                ][..],
+                Some("http://127.0.0.1:8090/v2/health/ready"),
+                None,
+            ),
+            (
+                "gRPC keeps the upstream health paths",
+                &[
+                    "--readiness-gate",
+                    "--readiness-health-path",
+                    "/grpc.health.v1.Health/Check",
+                    "--readiness-health-protocol",
+                    "GRPC",
+                ][..],
+                None,
+                Some("GRPC"),
+            ),
+        ] {
+            let (_, plan) = startup(extra);
+
+            assert_eq!(
+                plan.readiness_gate.as_ref().map(ReadinessGate::url),
+                expected_url,
+                "{label}"
+            );
+            assert_eq!(
+                plan.unchecked_readiness_protocol.as_deref(),
+                unchecked_protocol,
+                "{label}"
+            );
+        }
+    }
+
+    #[test]
+    fn readiness_gate_rejects_malformed_settings_when_switched_on() {
+        for (label, extra) in [
+            (
+                "bad port",
+                &[
+                    "--readiness-gate",
+                    "--readiness-health-path",
+                    "/ready",
+                    "--readiness-health-port",
+                    "x",
+                ][..],
+            ),
+            (
+                "bad status",
+                &[
+                    "--readiness-gate",
+                    "--readiness-health-path",
+                    "/ready",
+                    "--readiness-health-expected-status",
+                    "1000",
+                ][..],
+            ),
+            (
+                "bad timeout",
+                &["--readiness-gate", "--readiness-health-timeout", "10s"][..],
+            ),
+        ] {
+            let mut argv = vec![
+                "pylon",
+                "--upstream-http-base-url",
+                "http://127.0.0.1:8090/",
+            ];
+            argv.extend_from_slice(extra);
+            let args = <Args as Parser>::try_parse_from(argv).expect(label);
+
+            assert!(
+                PylonStartupPlan::from_args_and_inference_ready_timeout(&args, None).is_err(),
+                "{label}"
+            );
+        }
+    }
+
+    #[test]
+    fn iso8601_duration_parses_the_control_plane_timeout_format() {
+        for (value, expected) in [
+            ("PT10S", Some(Duration::from_secs(10))),
+            ("PT1M30S", Some(Duration::from_secs(90))),
+            ("PT2H", Some(Duration::from_secs(7200))),
+            ("PT0.5S", Some(Duration::from_millis(500))),
+            ("PT0S", Some(Duration::ZERO)),
+            ("10s", None),
+            ("PT", None),
+            ("PT-1S", None),
+            ("PT1.5M", None),
+            ("PT30S1H", None),
+            ("P1D", None),
+        ] {
+            assert_eq!(parse_iso8601_duration(value), expected, "{value}");
+        }
+    }
+
+    #[test]
+    fn calibration_step_limit_defaults_to_five_seconds_only_with_a_seed() {
+        for (label, extra, expected) in [
+            ("seed", &["--initial-input-tps", "100"][..], 5_000),
+            ("no seed", &[][..], 30_000),
+            (
+                "seed, explicit",
+                &[
+                    "--initial-input-tps",
+                    "100",
+                    "--bringup-calibration-timeout-ms",
+                    "1000",
+                ][..],
+                1_000,
+            ),
+            (
+                "no seed, explicit",
+                &["--bringup-calibration-timeout-ms", "1000"][..],
+                1_000,
+            ),
+        ] {
+            let mut argv = vec![
+                "pylon",
+                "--upstream-http-base-url",
+                "http://127.0.0.1:8090/",
+                "--do-calibration",
+            ];
+            argv.extend_from_slice(extra);
+            let args = <Args as Parser>::try_parse_from(argv).expect(label);
+
+            let Ok(ModelInitialization::Calibration(config)) =
+                model_initialization_from_args(&args)
+            else {
+                panic!("{label}: expected a calibration plan");
+            };
+            assert_eq!(
+                config.calibration_timeout,
+                Duration::from_millis(expected),
+                "{label}"
+            );
+        }
+    }
+
+    #[test]
+    fn calibration_warmup_limit_comes_from_its_flag() {
+        let args = <Args as Parser>::try_parse_from([
+            "pylon",
+            "--upstream-http-base-url",
+            "http://127.0.0.1:8090/",
+            "--do-calibration",
+            "--bringup-warmup-timeout-ms",
+            "2500",
+        ])
+        .expect("arguments should parse");
+
+        let Ok(ModelInitialization::Calibration(config)) = model_initialization_from_args(&args)
+        else {
+            panic!("expected a calibration plan");
+        };
+        assert_eq!(config.warmup_timeout, Duration::from_millis(2_500));
     }
 
     fn runtime_args(
@@ -1005,6 +1589,43 @@ mod tests {
         tunnel_forwarding_config_from_plan(plan, PylonRuntimeState::default(), metrics)
     }
 
+    #[test]
+    fn exact_chat_usage_cli_is_disabled_by_default_and_accepts_opt_in() {
+        let (_, default_plan) = startup(&[]);
+        assert!(!default_plan.force_chat_completions_include_usage);
+        assert!(!test_forwarding(&default_plan).force_chat_completions_include_usage);
+
+        let (_, enabled_plan) = startup(&["--force-chat-completions-include-usage"]);
+        assert!(enabled_plan.force_chat_completions_include_usage);
+        assert!(test_forwarding(&enabled_plan).force_chat_completions_include_usage);
+    }
+
+    #[test]
+    fn output_token_calibration_defaults_off_and_accepts_single_pylon() {
+        let (_, default_plan) = startup(&[]);
+        assert_eq!(
+            default_plan.output_token_calibration,
+            OutputTokenCalibrationMode::Off
+        );
+
+        let (_, enabled_plan) = startup(&["--output-token-calibration", "single-pylon"]);
+        assert_eq!(
+            enabled_plan.output_token_calibration,
+            OutputTokenCalibrationMode::SinglePylon
+        );
+
+        let (_, reverse_plan) = startup(&[
+            "--backend-connectivity",
+            "reverse",
+            "--output-token-calibration",
+            "single-pylon",
+        ]);
+        assert_eq!(
+            reverse_plan.output_token_calibration,
+            OutputTokenCalibrationMode::SinglePylon
+        );
+    }
+
     fn test_observation() -> RequestObservation {
         RequestObservation {
             endpoint: RequestObservationEndpoint::ChatCompletions,
@@ -1053,15 +1674,13 @@ mod tests {
             ModelLifecycleConfig {
                 upstream_http_base_url: "http://127.0.0.1:1".to_string(),
                 source: ModelSource::Static(BTreeSet::new()),
-                initialization: ModelInitialization::ConfiguredInputTps {
-                    input_tps: 1.0,
-                    pin: false,
-                },
+                initialization: ModelInitialization::ConfiguredInputTps { input_tps: 1.0 },
                 bringup: BringupConfig {
                     enabled: false,
                     ..BringupConfig::default()
                 },
                 health_paths: UpstreamHealthPaths::default(),
+                readiness_gate: None,
                 startup_health_wait: Duration::ZERO,
             },
             PylonRuntimeState::default(),
@@ -1071,6 +1690,7 @@ mod tests {
         .await
         .expect("test model lifecycle should start");
         RunningPylon {
+            inference_server_id: "test-pylon".to_string(),
             registration_client: InferenceServerRegistrationClient::default(),
             engine_stats_stream: None,
             stats_collector,
@@ -1078,6 +1698,7 @@ mod tests {
             metrics_server: start_metrics_server(
                 "127.0.0.1:0".parse().expect("metrics address should parse"),
                 metrics.registry(),
+                StartupReadiness::default(),
             )
             .await
             .expect("metrics server should start"),
@@ -1193,6 +1814,30 @@ mod tests {
     }
 
     #[test]
+    fn stream_timeouts_flow_from_args_to_forwarding_config() {
+        let (_, default_plan) = startup(&[]);
+        let forwarding = test_forwarding(&default_plan);
+        assert_eq!(
+            forwarding.first_output_timeout,
+            pylon_lib::DEFAULT_FIRST_OUTPUT_TIMEOUT
+        );
+        assert_eq!(
+            forwarding.output_chunk_timeout,
+            pylon_lib::DEFAULT_OUTPUT_CHUNK_TIMEOUT
+        );
+
+        let (_, custom_plan) = startup(&[
+            "--pylon-first-output-timeout-ms",
+            "45000",
+            "--pylon-output-chunk-timeout-ms",
+            "7000",
+        ]);
+        let forwarding = test_forwarding(&custom_plan);
+        assert_eq!(forwarding.first_output_timeout, Duration::from_secs(45));
+        assert_eq!(forwarding.output_chunk_timeout, Duration::from_secs(7));
+    }
+
+    #[test]
     fn upstream_health_paths_default_and_flow_to_the_forwarding_config() {
         let (_, default_plan) = startup(&[]);
         assert_eq!(
@@ -1219,6 +1864,102 @@ mod tests {
             configured_plan.startup_health_wait,
             Duration::from_millis(5000)
         );
+    }
+
+    fn startup_with_inference_ready_timeout(
+        extra: &[&str],
+        inference_ready_timeout: Option<&str>,
+    ) -> PylonStartupPlan {
+        let (args, _) = startup(extra);
+        PylonStartupPlan::from_args_and_inference_ready_timeout(&args, inference_ready_timeout)
+            .expect("startup plan should build")
+    }
+
+    #[test]
+    fn startup_health_wait_defaults_to_inference_ready_timeout() {
+        let plan = startup_with_inference_ready_timeout(&[], Some("2h0m0s"));
+        assert_eq!(plan.startup_health_wait, Duration::from_secs(7200));
+        assert_eq!(plan.ignored_inference_ready_timeout, None);
+
+        for value in [None, Some("0s")] {
+            let plan = startup_with_inference_ready_timeout(&[], value);
+            assert_eq!(plan.startup_health_wait, DEFAULT_STARTUP_HEALTH_WAIT);
+            assert_eq!(plan.ignored_inference_ready_timeout, None);
+        }
+    }
+
+    #[test]
+    fn explicit_upstream_health_wait_overrides_inference_ready_timeout() {
+        let plan = startup_with_inference_ready_timeout(
+            &["--upstream-health-wait-ms", "5000"],
+            Some("2h0m0s"),
+        );
+        assert_eq!(plan.startup_health_wait, Duration::from_millis(5000));
+
+        let plan =
+            startup_with_inference_ready_timeout(&["--upstream-health-wait-ms", "0"], Some("bad"));
+        assert_eq!(plan.startup_health_wait, Duration::ZERO);
+        assert_eq!(plan.ignored_inference_ready_timeout, None);
+    }
+
+    #[test]
+    fn invalid_inference_ready_timeout_falls_back_to_the_default_wait() {
+        for value in ["2 hours", "7200", "-5m"] {
+            let plan = startup_with_inference_ready_timeout(&[], Some(value));
+            assert_eq!(
+                plan.startup_health_wait, DEFAULT_STARTUP_HEALTH_WAIT,
+                "{value}"
+            );
+            assert_eq!(plan.ignored_inference_ready_timeout.as_deref(), Some(value));
+        }
+
+        let plan = startup_with_inference_ready_timeout(&[], Some(""));
+        assert_eq!(plan.startup_health_wait, DEFAULT_STARTUP_HEALTH_WAIT);
+        assert_eq!(plan.ignored_inference_ready_timeout, None);
+    }
+
+    #[test]
+    fn parse_go_duration_accepts_go_duration_strings() {
+        for (value, expected) in [
+            ("2h0m0s", Duration::from_secs(7200)),
+            ("30m0s", Duration::from_secs(1800)),
+            ("90s", Duration::from_secs(90)),
+            ("1h30m", Duration::from_secs(5400)),
+            ("500ms", Duration::from_millis(500)),
+            ("1.5h", Duration::from_secs(5400)),
+            ("1m30.25s", Duration::from_millis(90_250)),
+            (".5s", Duration::from_millis(500)),
+            ("1.5\u{b5}s", Duration::from_nanos(1500)),
+            ("2us3ns", Duration::from_nanos(2003)),
+            ("0s", Duration::ZERO),
+            ("0", Duration::ZERO),
+            ("+10m", Duration::from_secs(600)),
+            ("+0", Duration::ZERO),
+        ] {
+            assert_eq!(parse_go_duration(value), Some(expected), "{value}");
+        }
+    }
+
+    #[test]
+    fn parse_go_duration_rejects_malformed_strings() {
+        for value in [
+            "",
+            "90",
+            "h",
+            ".s",
+            "1..5s",
+            "1x",
+            "-1s",
+            "+",
+            "++1s",
+            " 1s",
+            "1s ",
+            "1 s",
+            "1d",
+            "99999999999999999999h",
+        ] {
+            assert_eq!(parse_go_duration(value), None, "{value}");
+        }
     }
 
     #[test]
@@ -1295,13 +2036,22 @@ mod tests {
             forwarding,
             "quic://127.0.0.1:4567".to_string(),
             None,
+            None,
         );
 
         assert_eq!(config.seeds, ["http://stargate:50071"]);
         assert_eq!(config.inference_server_id, "pylon-a");
         assert_eq!(config.inference_server_url, "quic://127.0.0.1:4567");
         assert_eq!(config.min_update_interval, Duration::from_millis(250));
+        assert_eq!(
+            config.watch_idle_timeout,
+            Some(pylon_lib::DEFAULT_WATCH_IDLE_TIMEOUT)
+        );
         assert!(!config.reverse_tunnel);
+        assert_eq!(
+            config.shutdown_drain_timeout,
+            pylon_lib::DEFAULT_SHUTDOWN_DRAIN_TIMEOUT
+        );
     }
 
     #[test]
@@ -1337,6 +2087,10 @@ mod tests {
             "789",
             "--auth-token",
             "token-from-cli",
+            "--pylon-shutdown-drain-timeout-ms",
+            "55000",
+            "--watch-idle-timeout-ms",
+            "0",
         ]);
         let forwarding = test_forwarding(&plan);
         let metrics = forwarding.metrics.clone().unwrap();
@@ -1347,6 +2101,7 @@ mod tests {
             forwarding,
             "http://127.0.0.1:8090".to_string(),
             Some(b"trusted reverse cert".to_vec()),
+            Some(b"trusted grpc CA".to_vec()),
         );
 
         assert_eq!(config.seeds, ["http://stargate:50071"]);
@@ -1354,13 +2109,19 @@ mod tests {
         assert_eq!(config.cluster_id, "shared-cluster");
         assert_eq!(config.inference_server_url, "http://127.0.0.1:8090");
         assert_eq!(config.min_update_interval, Duration::from_millis(250));
+        assert_eq!(config.watch_idle_timeout, None);
         assert!(config.reverse_tunnel);
         assert_eq!(
             config.tls_cert_pem.as_deref(),
             Some(&b"trusted reverse cert"[..])
         );
+        assert_eq!(
+            config.grpc_tls_ca_cert_pem.as_deref(),
+            Some(&b"trusted grpc CA"[..])
+        );
         assert!(config.quic_insecure);
         assert_eq!(config.tunnel_protocol, TunnelTransportProtocol::Http3);
+        assert_eq!(config.shutdown_drain_timeout, Duration::from_secs(55));
         assert!(Arc::ptr_eq(
             config.forwarding.metrics.as_ref().unwrap(),
             &metrics
@@ -1369,6 +2130,203 @@ mod tests {
             config.auth_token_provider.as_deref(),
             Some(AuthTokenProvider::Static(token)) if token == "token-from-cli"
         ));
+    }
+
+    #[test]
+    fn grpc_tls_ca_bundle_loads_once_from_the_configured_path() {
+        let root = tempfile::tempdir().expect("test directory should create");
+        let path = root.path().join("grpc-ca.pem");
+        let mut params = rcgen::CertificateParams::default();
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let key = rcgen::KeyPair::generate().expect("test CA key should generate");
+        let pem = params
+            .self_signed(&key)
+            .expect("test CA certificate should generate")
+            .pem()
+            .into_bytes();
+        std::fs::write(&path, &pem).expect("test CA should write");
+        let path = path.to_string_lossy().into_owned();
+        let (args, _) = startup(&["--grpc-tls-ca-cert-path", &path]);
+
+        assert_eq!(
+            load_grpc_tls_ca_cert(&args)
+                .expect("configured gRPC CA should load")
+                .as_deref(),
+            Some(pem.as_slice())
+        );
+    }
+
+    #[test]
+    fn reverse_mode_reuses_quic_trust_for_https_when_grpc_override_is_unset() {
+        let root = tempfile::tempdir().expect("test directory should create");
+        let path = root.path().join("shared-ca.pem");
+        let mut params = rcgen::CertificateParams::default();
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let key = rcgen::KeyPair::generate().expect("test CA key should generate");
+        let pem = params
+            .self_signed(&key)
+            .expect("test CA certificate should generate")
+            .pem()
+            .into_bytes();
+        std::fs::write(&path, &pem).expect("test CA should write");
+        let path = path.to_string_lossy().into_owned();
+        let (args, _) = startup(&[
+            "--backend-connectivity",
+            "reverse",
+            "--stargate-address",
+            "https://stargate.example.test:50071",
+            "--tls-cert-path",
+            &path,
+        ]);
+
+        assert_eq!(
+            load_grpc_tls_ca_cert(&args)
+                .expect("reverse-mode shared CA should load")
+                .as_deref(),
+            Some(pem.as_slice())
+        );
+    }
+
+    #[test]
+    fn reverse_mode_does_not_reuse_quic_trust_for_plaintext_grpc() {
+        let root = tempfile::tempdir().expect("test directory should create");
+        let path = root.path().join("quic-ca.pem");
+        std::fs::write(&path, b"not a gRPC CA bundle").expect("QUIC trust should write");
+        let path = path.to_string_lossy().into_owned();
+        let (args, _) = startup(&[
+            "--backend-connectivity",
+            "reverse",
+            "--stargate-address",
+            "http://stargate.example.test:50071",
+            "--tls-cert-path",
+            &path,
+        ]);
+
+        assert!(
+            load_grpc_tls_ca_cert(&args)
+                .expect("plaintext gRPC should not load the QUIC trust bundle")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn grpc_ca_override_takes_precedence_over_reverse_quic_trust() {
+        let root = tempfile::tempdir().expect("test directory should create");
+        let shared_path = root.path().join("shared-ca.pem");
+        let override_path = root.path().join("grpc-ca.pem");
+        let ca_pem = |common_name: &str| {
+            let mut params = rcgen::CertificateParams::default();
+            params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+            params
+                .distinguished_name
+                .push(rcgen::DnType::CommonName, common_name);
+            let key = rcgen::KeyPair::generate().expect("test CA key should generate");
+            params
+                .self_signed(&key)
+                .expect("test CA certificate should generate")
+                .pem()
+                .into_bytes()
+        };
+        let shared_pem = ca_pem("shared-ca");
+        let override_pem = ca_pem("grpc-ca");
+        std::fs::write(&shared_path, shared_pem).expect("shared CA should write");
+        std::fs::write(&override_path, &override_pem).expect("gRPC CA should write");
+        let shared_path = shared_path.to_string_lossy().into_owned();
+        let override_path = override_path.to_string_lossy().into_owned();
+        let (args, _) = startup(&[
+            "--backend-connectivity",
+            "reverse",
+            "--tls-cert-path",
+            &shared_path,
+            "--grpc-tls-ca-cert-path",
+            &override_path,
+        ]);
+
+        assert_eq!(
+            load_grpc_tls_ca_cert(&args)
+                .expect("gRPC CA override should load")
+                .as_deref(),
+            Some(override_pem.as_slice())
+        );
+    }
+
+    #[test]
+    fn direct_mode_server_identity_is_not_loaded_as_grpc_trust() {
+        let root = tempfile::tempdir().expect("test directory should create");
+        let cert_path = root.path().join("server.pem");
+        std::fs::write(&cert_path, b"not a CA bundle").expect("server identity should write");
+        let cert_path = cert_path.to_string_lossy().into_owned();
+        let (args, _) = startup(&["--tls-cert-path", &cert_path]);
+
+        assert!(
+            load_grpc_tls_ca_cert(&args)
+                .expect("direct-mode server identity should be ignored for gRPC trust")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn grpc_tls_ca_load_error_rejects_empty_and_malformed_bundles() {
+        for (name, pem) in [
+            ("empty", &b""[..]),
+            (
+                "malformed",
+                &b"-----BEGIN CERTIFICATE-----\ndGVzdA==\n-----END CERTIFICATE-----\n"[..],
+            ),
+        ] {
+            let root = tempfile::tempdir().expect("test directory should create");
+            let path = root.path().join(format!("{name}-grpc-ca.pem"));
+            std::fs::write(&path, pem).expect("test CA should write");
+            let path = path.to_string_lossy().into_owned();
+            let (args, _) = startup(&["--grpc-tls-ca-cert-path", &path]);
+
+            let error = load_grpc_tls_ca_cert(&args).expect_err("invalid gRPC CA should fail");
+            let message = format!("{error:#}");
+
+            assert!(message.contains("contains no valid certificates"));
+            assert!(message.contains(&path));
+        }
+    }
+
+    #[test]
+    fn grpc_tls_ca_load_error_rejects_partially_malformed_bundle() {
+        let root = tempfile::tempdir().expect("test directory should create");
+        let path = root.path().join("partially-malformed-grpc-ca.pem");
+        let mut params = rcgen::CertificateParams::default();
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let key = rcgen::KeyPair::generate().expect("test CA key should generate");
+        let mut pem = params
+            .self_signed(&key)
+            .expect("test CA certificate should generate")
+            .pem()
+            .into_bytes();
+        pem.extend_from_slice(
+            b"-----BEGIN CERTIFICATE-----\ndGVzdA==\n-----END CERTIFICATE-----\n",
+        );
+        std::fs::write(&path, pem).expect("test CA should write");
+        let path = path.to_string_lossy().into_owned();
+        let (args, _) = startup(&["--grpc-tls-ca-cert-path", &path]);
+
+        let error = load_grpc_tls_ca_cert(&args)
+            .expect_err("a bundle with an ignored certificate should fail");
+        assert!(
+            error.to_string().contains("invalid certificate"),
+            "unexpected error: {error:#}"
+        );
+    }
+
+    #[test]
+    fn grpc_tls_ca_load_error_identifies_the_configured_path() {
+        let root = tempfile::tempdir().expect("test directory should create");
+        let path = root.path().join("missing-grpc-ca.pem");
+        let path = path.to_string_lossy().into_owned();
+        let (args, _) = startup(&["--grpc-tls-ca-cert-path", &path]);
+
+        let error = load_grpc_tls_ca_cert(&args).expect_err("missing gRPC CA should fail");
+        let message = format!("{error:#}");
+
+        assert!(message.contains("load gRPC TLS CA certificate"));
+        assert!(message.contains(&path));
     }
 
     #[test]
@@ -1410,15 +2368,13 @@ mod tests {
             ModelLifecycleConfig {
                 upstream_http_base_url: plan.upstream.clone(),
                 source: ModelSource::Static(BTreeSet::from(["model-a".to_string()])),
-                initialization: ModelInitialization::ConfiguredInputTps {
-                    input_tps: 1_000.0,
-                    pin: false,
-                },
+                initialization: ModelInitialization::ConfiguredInputTps { input_tps: 1_000.0 },
                 bringup: BringupConfig {
                     enabled: false,
                     ..BringupConfig::default()
                 },
                 health_paths: UpstreamHealthPaths::default(),
+                readiness_gate: None,
                 startup_health_wait: Duration::ZERO,
             },
             runtime_state.clone(),
@@ -1430,7 +2386,7 @@ mod tests {
         let mut observation = test_observation();
         observation.input_tokens = 1000;
 
-        runtime_state.observe_request(observation);
+        runtime_state.observe_request_for_test(observation);
         let stats = receive_queued_model_stats(&runtime_state, "model-a").await;
 
         assert_eq!(stats.queue_size, 1);
@@ -1449,9 +2405,12 @@ mod tests {
     async fn running_pylon_shutdown_stops_owned_metrics_server() {
         let runtime = test_running_pylon(active_test_stats_collector()).await;
 
-        tokio::time::timeout(Duration::from_secs(1), runtime.shutdown())
-            .await
-            .expect("owned metrics server should stop during shutdown");
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            runtime.shutdown(ShutdownCause::Signal),
+        )
+        .await
+        .expect("owned metrics server should stop during shutdown");
     }
 
     #[tokio::test]
@@ -1513,7 +2472,8 @@ mod tests {
                 "1000",
             ],
         );
-        let plan = PylonStartupPlan::from_args(&args).expect("startup plan should build");
+        let plan = PylonStartupPlan::from_args_and_inference_ready_timeout(&args, None)
+            .expect("startup plan should build");
         let startup = tokio::spawn(async move { start_pylon_runtime(&args, &plan).await });
 
         assert_eq!(
@@ -1548,7 +2508,7 @@ mod tests {
             .await
             .expect("pylon startup task should not panic")
             .expect("pylon startup should succeed")
-            .shutdown()
+            .shutdown(ShutdownCause::Signal)
             .await;
         upstream.shutdown().await;
         control_plane.shutdown().await;
@@ -1572,7 +2532,8 @@ mod tests {
                 "1000",
             ],
         );
-        let plan = PylonStartupPlan::from_args(&args).expect("startup plan should build");
+        let plan = PylonStartupPlan::from_args_and_inference_ready_timeout(&args, None)
+            .expect("startup plan should build");
         let startup = tokio::spawn(async move { start_pylon_runtime(&args, &plan).await });
 
         assert_eq!(
@@ -1591,25 +2552,74 @@ mod tests {
         assert_eq!(registration.models.len(), 1);
         assert!(registration.models.contains_key("model-a"));
 
-        runtime.shutdown().await;
+        runtime.shutdown(ShutdownCause::Signal).await;
         upstream.shutdown().await;
         control_plane.shutdown().await;
     }
 
     #[tokio::test]
-    async fn conflicting_bootstrap_sources_make_zero_stargate_calls() {
-        let upstream = TestUpstream::spawn(false).await;
-        let control_plane = TestControlPlane::spawn().await;
-
+    async fn calibration_with_initial_input_tps_seeds_the_first_heartbeat_with_each_measured_rate()
+    {
+        let mut upstream = TestUpstream::spawn(false).await;
+        let mut control_plane = TestControlPlane::spawn().await;
         let args = runtime_args(
             &upstream.base_url,
             control_plane.addr,
-            &["model-a"],
-            &["--do-calibration", "--initial-input-tps", "100"],
+            &["model-a", "model-b"],
+            &[
+                "--do-calibration",
+                "--initial-input-tps",
+                "100",
+                "--calibration-requests",
+                "1",
+                "--calibration-prompt-units",
+                "256",
+                "--calibration-max-concurrency",
+                "1",
+                "--bringup-calibration-timeout-ms",
+                "1000",
+            ],
         );
-        assert!(PylonStartupPlan::from_args(&args).is_err());
-        control_plane.assert_no_calls();
+        let plan = PylonStartupPlan::from_args_and_inference_ready_timeout(&args, None)
+            .expect("startup plan should build");
+        let startup = tokio::spawn(async move { start_pylon_runtime(&args, &plan).await });
 
+        assert_eq!(
+            upstream.calibration_started.recv().await.as_deref(),
+            Some("model-a")
+        );
+        control_plane.assert_no_calls();
+        upstream.calibration_release.add_permits(5);
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), upstream.calibration_started.recv())
+                .await
+                .expect("model-b should calibrate before registration")
+                .as_deref(),
+            Some("model-b")
+        );
+        control_plane.assert_no_calls();
+        upstream.calibration_release.add_permits(5);
+
+        let registration = control_plane.first_registration().await;
+        assert_eq!(upstream.calibration_plans.load(Ordering::SeqCst), 2);
+        for model_id in ["model-a", "model-b"] {
+            let input_tps = registration.models[model_id]
+                .stats
+                .as_ref()
+                .expect("first heartbeat should contain stats")
+                .last_mean_input_tps;
+            assert!(
+                input_tps.is_finite() && input_tps > 0.0 && input_tps != 100.0,
+                "{model_id}: {input_tps}"
+            );
+        }
+
+        startup
+            .await
+            .expect("pylon startup task should not panic")
+            .expect("pylon startup should succeed")
+            .shutdown(ShutdownCause::Signal)
+            .await;
         upstream.shutdown().await;
         control_plane.shutdown().await;
     }
@@ -1624,7 +2634,8 @@ mod tests {
             &["model-a", "model-b"],
             &[],
         );
-        let plan = PylonStartupPlan::from_args(&args).expect("startup plan should build");
+        let plan = PylonStartupPlan::from_args_and_inference_ready_timeout(&args, None)
+            .expect("startup plan should build");
         let runtime = start_pylon_runtime(&args, &plan)
             .await
             .expect("pylon startup should succeed");
@@ -1643,7 +2654,7 @@ mod tests {
             );
         }
 
-        runtime.shutdown().await;
+        runtime.shutdown(ShutdownCause::Signal).await;
         upstream.shutdown().await;
         control_plane.shutdown().await;
     }
@@ -1662,9 +2673,12 @@ mod tests {
                 "1",
                 "--calibration-prompt-units",
                 "256",
+                "--calibration-max-concurrency",
+                "1",
             ],
         );
-        let plan = PylonStartupPlan::from_args(&args).expect("startup plan should build");
+        let plan = PylonStartupPlan::from_args_and_inference_ready_timeout(&args, None)
+            .expect("startup plan should build");
         let startup = tokio::spawn(async move { start_pylon_runtime(&args, &plan).await });
 
         assert_eq!(
@@ -1672,10 +2686,12 @@ mod tests {
             Some("model-a")
         );
         control_plane.assert_no_calls();
-        upstream.calibration_release.add_permits(1);
+        // The warm-up stops after its error reply; the measured ramp request
+        // gets the second permit.
+        upstream.calibration_release.add_permits(2);
         let error = match startup.await.expect("pylon startup task should not panic") {
             Ok(runtime) => {
-                runtime.shutdown().await;
+                runtime.shutdown(ShutdownCause::Signal).await;
                 panic!("calibration request error must fail startup");
             }
             Err(error) => error,
@@ -1686,9 +2702,55 @@ mod tests {
                 .to_string()
                 .contains("pylon initial model initialization failed")
         );
+        assert!(format!("{error:#}").contains("500"), "{error:#}");
         control_plane.assert_no_calls();
         upstream.shutdown().await;
         control_plane.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn termination_signal_interrupts_the_startup_health_wait() {
+        let control_plane = TestControlPlane::spawn().await;
+        let args = runtime_args(
+            "http://127.0.0.1:1",
+            control_plane.addr,
+            &["model-a"],
+            &["--do-calibration", "--upstream-health-wait-ms", "600000"],
+        );
+        let plan = PylonStartupPlan::from_args_and_inference_ready_timeout(&args, None)
+            .expect("startup plan should build");
+        let signal = async {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            Ok("SIGTERM")
+        };
+        tokio::pin!(signal);
+
+        let runtime = tokio::time::timeout(
+            Duration::from_secs(5),
+            start_unless_signalled(start_pylon_runtime(&args, &plan), signal.as_mut()),
+        )
+        .await
+        .expect("SIGTERM should interrupt the startup health wait")
+        .expect("SIGTERM during startup should be a clean exit");
+
+        assert!(runtime.is_none());
+        control_plane.assert_no_calls();
+        control_plane.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn startup_failure_is_returned_before_a_termination_signal() {
+        let signal = std::future::pending::<std::io::Result<&'static str>>();
+        tokio::pin!(signal);
+
+        let error = start_unless_signalled(
+            async { Err::<(), _>(anyhow::anyhow!("startup failed")) },
+            signal.as_mut(),
+        )
+        .await
+        .expect_err("startup failure should be returned");
+
+        assert_eq!(error.to_string(), "startup failed");
     }
 
     #[tokio::test]
@@ -1700,11 +2762,12 @@ mod tests {
             &[],
             &["--initial-input-tps", "100"],
         );
-        let plan = PylonStartupPlan::from_args(&args).expect("startup plan should build");
+        let plan = PylonStartupPlan::from_args_and_inference_ready_timeout(&args, None)
+            .expect("startup plan should build");
 
         let error = match start_pylon_runtime(&args, &plan).await {
             Ok(runtime) => {
-                runtime.shutdown().await;
+                runtime.shutdown(ShutdownCause::Signal).await;
                 panic!("initial discovery failure must fail startup");
             }
             Err(error) => error,
@@ -1729,7 +2792,8 @@ mod tests {
             &[],
             &["--initial-input-tps", "100"],
         );
-        let plan = PylonStartupPlan::from_args(&args).expect("startup plan should build");
+        let plan = PylonStartupPlan::from_args_and_inference_ready_timeout(&args, None)
+            .expect("startup plan should build");
 
         let runtime = start_pylon_runtime(&args, &plan)
             .await
@@ -1737,7 +2801,7 @@ mod tests {
         let registration = control_plane.first_registration().await;
 
         assert!(registration.models.is_empty());
-        runtime.shutdown().await;
+        runtime.shutdown(ShutdownCause::Signal).await;
         upstream.shutdown().await;
         control_plane.shutdown().await;
     }
@@ -1752,7 +2816,8 @@ mod tests {
             &["model-a", "model-b"],
             &["--initial-input-tps", "123.5"],
         );
-        let plan = PylonStartupPlan::from_args(&args).expect("startup plan should build");
+        let plan = PylonStartupPlan::from_args_and_inference_ready_timeout(&args, None)
+            .expect("startup plan should build");
         let runtime = start_pylon_runtime(&args, &plan)
             .await
             .expect("pylon startup should succeed");
@@ -1771,9 +2836,46 @@ mod tests {
             );
         }
 
-        runtime.shutdown().await;
+        runtime.shutdown(ShutdownCause::Signal).await;
         upstream.shutdown().await;
         control_plane.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn concurrency_fallback_is_in_the_first_registration_without_a_stats_endpoint() {
+        let upstream = TestUpstream::spawn(false).await;
+        for mode in [EngineStatsStreamMode::Off, EngineStatsStreamMode::Auto] {
+            let mut control_plane = TestControlPlane::spawn().await;
+            let mut args = runtime_args(
+                &upstream.base_url,
+                control_plane.addr,
+                &["model-a", "model-b"],
+                &["--max-engine-concurrency", "25"],
+            );
+            args.engine_stats_stream = mode;
+            let plan = PylonStartupPlan::from_args_and_inference_ready_timeout(&args, None)
+                .expect("startup plan should build");
+            let runtime = start_pylon_runtime(&args, &plan)
+                .await
+                .expect("pylon startup should succeed without engine stats");
+
+            let registration = control_plane.first_registration().await;
+            for model_id in ["model-a", "model-b"] {
+                assert_eq!(
+                    registration.models[model_id]
+                        .stats
+                        .as_ref()
+                        .expect("first registration should contain stats")
+                        .max_engine_concurrency,
+                    25,
+                    "{model_id} should advertise the fallback in {mode} mode"
+                );
+            }
+            runtime.shutdown(ShutdownCause::Signal).await;
+            control_plane.shutdown().await;
+        }
+        assert_eq!(upstream.calibration_requests.load(Ordering::SeqCst), 0);
+        upstream.shutdown().await;
     }
 
     #[test]
@@ -1784,5 +2886,203 @@ mod tests {
             plan.auth_token_provider.as_deref(),
             Some(AuthTokenProvider::File(path)) if path == std::path::Path::new("/tmp/pylon-token")
         ));
+    }
+
+    #[derive(Clone, Default)]
+    struct CriticalErrorRecorder(Arc<StdMutex<Vec<String>>>);
+
+    impl CriticalErrorRecorder {
+        fn take(&self) -> Vec<String> {
+            std::mem::take(
+                &mut *self
+                    .0
+                    .lock()
+                    .expect("recorded errors should not be poisoned"),
+            )
+        }
+    }
+
+    impl tracing::Subscriber for CriticalErrorRecorder {
+        fn register_callsite(
+            &self,
+            _metadata: &'static tracing::Metadata<'static>,
+        ) -> tracing::subscriber::Interest {
+            tracing::subscriber::Interest::sometimes()
+        }
+
+        fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+            metadata.level() == &tracing::Level::ERROR
+        }
+
+        fn new_span(&self, _attrs: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(
+            &self,
+            _span: &tracing::span::Id,
+            _follows_from: &tracing::span::Id,
+        ) {
+        }
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            #[derive(Default)]
+            struct ErrorField(Option<String>);
+
+            impl tracing::field::Visit for ErrorField {
+                fn record_debug(
+                    &mut self,
+                    field: &tracing::field::Field,
+                    value: &dyn std::fmt::Debug,
+                ) {
+                    if field.name() == "error" {
+                        self.0 = Some(format!("{value:?}"));
+                    }
+                }
+            }
+
+            let mut error = ErrorField::default();
+            event.record(&mut error);
+            self.0
+                .lock()
+                .expect("recorded errors should not be poisoned")
+                .push(error.0.unwrap_or_default());
+        }
+
+        fn enter(&self, _span: &tracing::span::Id) {}
+
+        fn exit(&self, _span: &tracing::span::Id) {}
+    }
+
+    #[test]
+    fn critical_shutdown_logs_only_unreported_collector_error() {
+        let recorder = CriticalErrorRecorder::default();
+        let dispatch = tracing::Dispatch::new(recorder.clone());
+        let _default_guard = tracing::dispatcher::set_default(&dispatch);
+
+        let original = finish_critical_task_shutdown(
+            anyhow::anyhow!("metrics server exited unexpectedly"),
+            Some(anyhow::anyhow!("collector cleanup failed")),
+            false,
+        );
+        assert_eq!(original.to_string(), "metrics server exited unexpectedly");
+        assert_eq!(recorder.take(), ["collector cleanup failed"]);
+
+        let original = finish_critical_task_shutdown(
+            anyhow::anyhow!("stats collector failed"),
+            Some(anyhow::anyhow!("stats collector failed")),
+            true,
+        );
+        assert_eq!(original.to_string(), "stats collector failed");
+        assert!(recorder.take().is_empty());
+    }
+
+    #[tokio::test]
+    async fn stats_collector_stop_panic_is_the_critical_exit() {
+        let (_observation_tx, observation_rx) = flume::bounded(1);
+        let stats_collector = start_stats_collector_with_engine_stats(
+            StatsCollectorConfig {
+                kv_cache_poll_interval: Duration::ZERO,
+                ..StatsCollectorConfig::default()
+            },
+            observation_rx,
+            None,
+            PylonRuntimeState::default(),
+        );
+        let runtime = test_running_pylon(stats_collector).await;
+
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(1),
+            tokio::spawn(
+                runtime.run_until_shutdown(std::future::pending::<std::io::Result<&'static str>>()),
+            ),
+        )
+        .await
+        .expect("collector panic shutdown should finish")
+        .expect("collector panic should not be re-raised during shutdown");
+        let error = outcome.expect_err("collector panic should fail the runtime");
+        let message = error.to_string();
+        assert!(message.contains("stats collector failed"), "{message}");
+        assert!(message.contains("panicked"), "{message}");
+        assert!(message.contains("period"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn stats_collector_stop_shutdown_does_not_rethrow_panic() {
+        let (_observation_tx, observation_rx) = flume::bounded(1);
+        let stats_collector = start_stats_collector_with_engine_stats(
+            StatsCollectorConfig {
+                kv_cache_poll_interval: Duration::ZERO,
+                ..StatsCollectorConfig::default()
+            },
+            observation_rx,
+            None,
+            PylonRuntimeState::default(),
+        );
+        let runtime = test_running_pylon(stats_collector).await;
+
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            tokio::spawn(runtime.shutdown(ShutdownCause::Signal)),
+        )
+        .await
+        .expect("collector panic shutdown should finish")
+        .expect("collector panic should not be re-raised during shutdown");
+    }
+
+    #[tokio::test]
+    async fn stats_collector_stop_abnormal_clean_exit_is_an_error() {
+        let observation_rx = {
+            let (_observation_tx, observation_rx) =
+                flume::bounded::<pylon_lib::RequestObservationEvent>(1);
+            observation_rx
+        };
+        let mut stats_collector = start_stats_collector_with_engine_stats(
+            StatsCollectorConfig::default(),
+            observation_rx,
+            None,
+            PylonRuntimeState::default(),
+        );
+        tokio::time::timeout(Duration::from_secs(1), stats_collector.wait_for_exit())
+            .await
+            .expect("collector should finish after its observation input disconnects")
+            .expect("disconnected observation input should end the collector cleanly");
+        let runtime = test_running_pylon(stats_collector).await;
+
+        let reported = runtime
+            .shutdown_reporting_collector_panic(ShutdownCause::Signal)
+            .await;
+        let error = reported.expect("an abnormal clean collector exit should fail shutdown");
+        assert_eq!(error.to_string(), "stats collector exited unexpectedly");
+    }
+
+    #[tokio::test]
+    async fn stats_collector_stop_signal_shutdown_returns_panic_message() {
+        let (_observation_tx, observation_rx) = flume::bounded(1);
+        let stats_collector = start_stats_collector_with_engine_stats(
+            StatsCollectorConfig {
+                kv_cache_poll_interval: Duration::ZERO,
+                ..StatsCollectorConfig::default()
+            },
+            observation_rx,
+            None,
+            PylonRuntimeState::default(),
+        );
+        let runtime = test_running_pylon(stats_collector).await;
+
+        let reported = tokio::time::timeout(
+            Duration::from_secs(1),
+            tokio::spawn(runtime.shutdown_reporting_collector_panic(ShutdownCause::Signal)),
+        )
+        .await
+        .expect("collector panic shutdown should finish")
+        .expect("collector panic should not be re-raised during shutdown");
+        let error = reported.expect("signal-started shutdown should report the collector panic");
+        let message = error.to_string();
+        assert!(message.contains("stats collector"), "{message}");
+        assert!(message.contains("panicked"), "{message}");
+        assert!(message.contains("period"), "{message}");
     }
 }

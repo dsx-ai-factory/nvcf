@@ -25,18 +25,21 @@ import (
 	"net/http"
 	"reflect"
 	"sort"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
-	"github.com/NVIDIA/nvcf/src/libraries/go/lib/pkg/core"
-	cmnotel "github.com/NVIDIA/nvcf/src/libraries/go/lib/pkg/otel"
-	cmnsecret "github.com/NVIDIA/nvcf/src/libraries/go/lib/pkg/secret"
-	"github.com/NVIDIA/nvcf/src/libraries/go/lib/pkg/version"
+	"github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/core"
+	cmnotel "github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/otel"
+	cmnsecret "github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/secret"
+	"github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/version"
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
 	"github.com/imdario/mergo"
 	"github.com/sirupsen/logrus"
 	oteltrace "go.opentelemetry.io/otel/trace"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -51,16 +54,17 @@ import (
 	"k8s.io/client-go/tools/record"
 	"k8s.io/client-go/util/retry"
 
-	nvidiaiov1 "github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/apis/nvcf/v1"
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/client/clientset/versioned/scheme"
-	nvcabeinformers "github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/client/informers/externalversions"
-	nvcabelister "github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/client/listers/nvcf/v1"
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/operator/cleanup"
-	nvcaoperatorerrors "github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/operator/internal/errors"
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/operator/internal/kubeclients"
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/operator/metrics"
-	nvcaopotel "github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/operator/otel"
-	nvcaoptypes "github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/operator/types"
+	nvidiaiov1 "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/apis/nvcf/v1"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/client/clientset/versioned/scheme"
+	nvcabeinformers "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/client/informers/externalversions"
+	nvcabelister "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/client/listers/nvcf/v1"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/operator/cleanup"
+	nvcaoperatorerrors "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/operator/internal/errors"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/operator/internal/kubeclients"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/operator/metrics"
+	nvcaopotel "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/operator/otel"
+	nvcaoptypes "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/operator/types"
+	nvcastorage "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/storage"
 )
 
 const (
@@ -172,10 +176,18 @@ type BackendK8sCache struct {
 	// identitySource controls the identity mechanism: auto, psat, or spire.
 	identitySource string
 
+	// clusterValidatorEnabled is passed to the agent, which publishes the
+	// cluster-validator metrics baseline only where the validator runs.
+	clusterValidatorEnabled bool
+
 	// gracefulShutdown is set to true when the operator is shutting down gracefully.
 	// When true, the reconciliation loop will skip cleanup of NVCFBackend resources
 	// and let the shutdown handler manage the cleanup instead.
 	gracefulShutdown atomic.Bool
+
+	legacyFirstClassConfigWarningMu              sync.Mutex
+	legacyFirstClassConfigWarningResourceVersion string
+	legacyFirstClassConfigWarningSeen            bool
 }
 
 // BackendK8sCacheBuilder builds Backendk8sCache and start related K8s
@@ -296,12 +308,16 @@ func (b *BackendK8sCacheBuilder) WithNVCFWorkerConfig(
 	cacheMountOptionsEnabled bool,
 	cacheMountOptions string,
 	workerDegradationPeriod time.Duration,
+	workerContainerRestartCountToFailInstance int32,
+	workerContainerRestartScoreDecayPeriod time.Duration,
 ) *BackendK8sCacheBuilder {
 	next := *b
 	next.nvcfWorkerConfig = nvidiaiov1.NVCFWorkerConfig{
-		CacheMountOptionsEnabled: cacheMountOptionsEnabled,
-		CacheMountOptions:        cacheMountOptions,
-		WorkerDegradationPeriod:  workerDegradationPeriod,
+		CacheMountOptionsEnabled:                  cacheMountOptionsEnabled,
+		CacheMountOptions:                         cacheMountOptions,
+		WorkerDegradationPeriod:                   workerDegradationPeriod,
+		WorkerContainerRestartCountToFailInstance: workerContainerRestartCountToFailInstance,
+		WorkerContainerRestartScoreDecayPeriod:    workerContainerRestartScoreDecayPeriod,
 	}
 	return &next
 }
@@ -380,24 +396,39 @@ func (b *BackendK8sCacheBuilder) WithIdentitySource(identitySource string) *Back
 	return &next
 }
 
+func (b *BackendK8sCacheBuilder) WithClusterValidatorEnabled(enabled bool) *BackendK8sCacheBuilder {
+	next := *b
+	next.clusterValidatorEnabled = enabled
+	return &next
+}
+
 func (b *BackendK8sCacheBuilder) WithClusterSource(clusterSource nvcaoptypes.ClusterSource) *BackendK8sCacheBuilder {
 	next := *b
 	next.clusterSource = clusterSource
 	return &next
 }
 
-func (b *BackendK8sCacheBuilder) Start(ctx context.Context) (*BackendK8sCache, <-chan *core.Event, error) {
-	log := core.GetLogger(ctx)
-	resyncPeriod := b.resyncPeriod
+// chartNamespace returns the namespace the operator chart (and its ConfigMaps)
+// is installed into, defaulting to NVCAOperatorNamespace when none was configured.
+func (c *BackendK8sCache) chartNamespace() string {
+	if c.operatorNamespace == "" {
+		return NVCAOperatorNamespace
+	}
+	return c.operatorNamespace
+}
 
+// newCache builds the cache from the builder's settings without starting any
+// informers.
+func (b *BackendK8sCacheBuilder) newCache() *BackendK8sCache {
 	eventBroadcaster := record.NewBroadcaster()
 
 	c := &BackendK8sCache{
-		resyncPeriod:         resyncPeriod,
+		resyncPeriod:         b.resyncPeriod,
 		clients:              b.clients,
 		eventBroadcaster:     eventBroadcaster,
 		eventRecorder:        eventBroadcaster.NewRecorder(scheme.Scheme, corev1.EventSource{Component: "nvca-operator"}),
 		systemNamespace:      b.systemNamespace,
+		operatorNamespace:    b.operatorNamespace,
 		ngcServiceKeyFetcher: b.ngcServiceKeyFetcher,
 		k8sVersionOverride:   b.k8sVersionOverride,
 		tracer:               b.tracer,
@@ -433,11 +464,16 @@ func (b *BackendK8sCacheBuilder) Start(ctx context.Context) (*BackendK8sCache, <
 		taskEnvOverridesB64:                b.taskEnvOverridesB64,
 		identitySource:                     b.identitySource,
 		clusterSource:                      b.clusterSource,
+		clusterValidatorEnabled:            b.clusterValidatorEnabled,
 	}
 
-	if c.operatorNamespace == "" {
-		c.operatorNamespace = NVCAOperatorNamespace
-	}
+	c.operatorNamespace = c.chartNamespace()
+	return c
+}
+
+func (b *BackendK8sCacheBuilder) Start(ctx context.Context) (*BackendK8sCache, <-chan *core.Event, error) {
+	log := core.GetLogger(ctx)
+	c := b.newCache()
 
 	out := make(chan *core.Event)
 
@@ -575,8 +611,21 @@ func configMapUpdateForcesNVCAReconcile(name string) bool {
 		nvcfCustomAnnotationsConfigMapName,
 		nvcfGPUProfilingConfigMapName,
 		nvcfBackendChartDefaultsConfigMapName,
-		nvcaOperatorConfigMapName:
+		agentConfigMergeConfigMapName,
+		nvcaOperatorConfigMapName,
+		nvcastorage.StorageCapabilityConfigMapName:
 		return true
+	default:
+		return false
+	}
+}
+
+func (c *BackendK8sCache) isBackendConfigMapMatchesClusterSource(name string) bool {
+	switch c.clusterSource {
+	case nvcaoptypes.ClusterSourceHelmManaged:
+		return name == nvcfBackendHelmManagedConfigMapName
+	case nvcaoptypes.ClusterSourceSelfHosted:
+		return name == nvcfBackendSelfManagedConfigMapName
 	default:
 		return false
 	}
@@ -623,8 +672,7 @@ func (c *BackendK8sCache) handleConfigMapAdd(ctx context.Context, obj interface{
 	case configMapUpdateForcesNVCAReconcile(cm.Name):
 		log.Info("configmap recreated after informer sync, forcing rollout")
 		return c.syncCurrentBackendForConfigMapChange(ctx, log)
-	case cm.Name == nvcfBackendHelmManagedConfigMapName,
-		cm.Name == nvcfBackendSelfManagedConfigMapName:
+	case c.isBackendConfigMapMatchesClusterSource(cm.Name):
 		log.Info("backend configmap recreated after informer sync, dispatching cluster reconcile event")
 		c.dispatchReconcileClusterFunc(ctx)
 	case cm.Name == cleanup.ShutdownSentinelConfigMapName:
@@ -663,8 +711,7 @@ func (c *BackendK8sCache) handleConfigMapUpdate(ctx context.Context, oldObj, new
 		}
 		log.Debug("configmap data unchanged, skipping sync of current NVCFBackend")
 		return nil
-	case newCM.Name == nvcfBackendHelmManagedConfigMapName,
-		newCM.Name == nvcfBackendSelfManagedConfigMapName:
+	case c.isBackendConfigMapMatchesClusterSource(newCM.Name):
 		log.Debugf("found %s configmap update, syncing current NVCFBackend", newCM.Name)
 		diff := cmp.Diff(oldCM.Data, newCM.Data, cmpopts.EquateEmpty())
 		log.WithField("diff", diff).Debugf("configmap data diff")
@@ -679,6 +726,37 @@ func (c *BackendK8sCache) handleConfigMapUpdate(ctx context.Context, oldObj, new
 	case newCM.Name == cleanup.ShutdownSentinelConfigMapName:
 		log.Debugf("found %s configmap update, skipping", newCM.Name)
 		return nil
+	}
+	return nil
+}
+
+func (c *BackendK8sCache) handleConfigMapDelete(ctx context.Context, obj interface{}) error {
+	log := core.GetLogger(ctx)
+	cm, ok := obj.(*corev1.ConfigMap)
+	if !ok {
+		var tombstone cache.DeletedFinalStateUnknown
+		switch deleted := obj.(type) {
+		case cache.DeletedFinalStateUnknown:
+			tombstone = deleted
+		case *cache.DeletedFinalStateUnknown:
+			tombstone = *deleted
+		default:
+			return fmt.Errorf("invalid object received in ConfigMap Delete handler: %T", obj)
+		}
+		cm, ok = tombstone.Obj.(*corev1.ConfigMap)
+		if !ok {
+			return fmt.Errorf("invalid tombstone object received in ConfigMap Delete handler: %T", tombstone.Obj)
+		}
+	}
+
+	log = log.WithField("configmapName", cm.Name)
+	switch {
+	case configMapUpdateForcesNVCAReconcile(cm.Name):
+		log.Info("configmap deleted, forcing rollout")
+		return c.syncCurrentBackendForConfigMapChange(ctx, log)
+	case c.isBackendConfigMapMatchesClusterSource(cm.Name):
+		log.Info("backend configmap deleted, dispatching cluster reconcile event")
+		c.dispatchReconcileClusterFunc(ctx)
 	}
 	return nil
 }
@@ -708,6 +786,14 @@ func addConfigMapInformers(ctx context.Context, c *BackendK8sCache) error {
 					return c.handleConfigMapUpdate(ctx, oldObj, newObj)
 				}, oteltrace.WithSpanKind(oteltrace.SpanKindConsumer)); err != nil {
 				log.WithError(err).Error("failed to handle ConfigMap update")
+			}
+		},
+		DeleteFunc: func(obj interface{}) {
+			if err := cmnotel.InvokeWithSpan(ctx, c.tracer, "nvca-operator.BackendK8sCache.ConfigMapInformer.DeleteHandler",
+				func(ctx context.Context) error {
+					return c.handleConfigMapDelete(ctx, obj)
+				}, oteltrace.WithSpanKind(oteltrace.SpanKindConsumer)); err != nil {
+				log.WithError(err).Error("failed to handle ConfigMap delete")
 			}
 		},
 	})
@@ -881,7 +967,7 @@ func (bc *BackendK8sCache) SyncNVCFBackendHealth(ctx context.Context, nb *nvidia
 	// also check if the number of replicas is as expected.
 	// Otherwise the agent's health is unhealthy or unknown.
 	evType := corev1.EventTypeNormal
-	if nvcaHealthResp.Status == nvidiaiov1.AgentStatusHealthy {
+	if isAgentHealthy(nvcaHealthResp.Status) {
 		dep, err := bc.clients.K8s.AppsV1().Deployments(getSystemNamespace(nb)).Get(ctx, nvcaoptypes.NVCAModuleName, metav1.GetOptions{})
 		if err != nil {
 			log.WithError(err).Error("Get NVCA deployment")
@@ -891,9 +977,29 @@ func (bc *BackendK8sCache) SyncNVCFBackendHealth(ctx context.Context, nb *nvidia
 			log.Warn("NVCA deployment has no ready replicas")
 			nvcaHealthResp.Status = nvidiaiov1.AgentStatusUnhealthy
 			evType = corev1.EventTypeWarning
+		} else if agentRolloutStalled(dep) {
+			log.Warn("NVCA deployment rollout exceeded its progress deadline; the previous agent is still serving")
+			nvcaHealthResp.Status = nvidiaiov1.AgentStatusUnhealthy
+			evType = corev1.EventTypeWarning
 		}
 	} else {
 		evType = corev1.EventTypeWarning
+	}
+	// A healthy agent may still be the previous replica kept alive because the
+	// operator refused to roll out an invalid configuration. Keep reporting
+	// Unhealthy until the configuration is corrected.
+	if isAgentHealthy(nvcaHealthResp.Status) {
+		mergeCfg, _, configErr := bc.getRawAgentConfigToMerge(ctx)
+		if configErr == nil {
+			configErr = validateMergedAgentConfig(nb, mergeCfg)
+		}
+		if isInvalidAgentConfigError(configErr) {
+			log.WithError(configErr).Warn("NVCA agent configuration is invalid")
+			nvcaHealthResp.Status = nvidiaiov1.AgentStatusUnhealthy
+			evType = corev1.EventTypeWarning
+		} else if configErr != nil {
+			log.WithError(configErr).Warn("Could not check agent configuration during health sync")
+		}
 	}
 
 	if shouldUpdateNVCFStatus(nb.Status, nvcaHealthResp) {
@@ -973,6 +1079,24 @@ func (bc *BackendK8sCache) getNVCAHealth(ctx context.Context, svcURL string) nvc
 	return nvcaHealthResp
 }
 
+// isAgentHealthy reports whether status from the agent's /healthz is healthy. The
+// agent reports "healthy", while AgentStatusHealthy is "Healthy".
+func isAgentHealthy(status nvidiaiov1.AgentStatus) bool {
+	return strings.EqualFold(string(status), string(nvidiaiov1.AgentStatusHealthy))
+}
+
+// agentRolloutStalled reports whether the agent rollout stopped progressing, for
+// example because the new replica cannot register with ICMS and stays NotReady.
+func agentRolloutStalled(dep *appsv1.Deployment) bool {
+	for _, cond := range dep.Status.Conditions {
+		if cond.Type == appsv1.DeploymentProgressing && cond.Status == corev1.ConditionFalse &&
+			cond.Reason == "ProgressDeadlineExceeded" {
+			return true
+		}
+	}
+	return false
+}
+
 func shouldUpdateNVCFStatus(nbStatus nvidiaiov1.NVCFBackendStatus, nvcaStatus nvcfBackendHealthResponse) bool {
 	return nbStatus.AgentStatus != nvcaStatus.Status ||
 		nbStatus.KubernetesVersion != nvcaStatus.K8sVersion ||
@@ -1001,13 +1125,66 @@ func (bc *BackendK8sCache) SyncNVCFCurrentBackend(ctx context.Context, forceRoll
 }
 
 func (bc *BackendK8sCache) SyncNVCFBackend(ctx context.Context, nb *nvidiaiov1.NVCFBackend, forceRollout bool) error {
-	return cmnotel.InvokeWithSpan(ctx, bc.tracer,
+	err := cmnotel.InvokeWithSpan(ctx, bc.tracer,
 		"nvca-operator.BackendK8sCache.SyncNVCFBackend",
 		func(ctx context.Context) error {
 			return bc.syncNVCFBackend(ctx, nb, forceRollout)
 		},
 		oteltrace.WithSpanKind(oteltrace.SpanKindInternal),
 		oteltrace.WithAttributes(nvcaopotel.GetOTelAttributesFromNVCFBackend(nb)...))
+	return bc.reportUnappliedAgentConfig(ctx, nb, err)
+}
+
+// reportUnappliedAgentConfig marks the NVCFBackend unhealthy when a sync left the requested agent configuration
+// unapplied, either because it is invalid or because a dependency could not be prepared. The previous agent keeps
+// running in both cases, so its health alone would otherwise suggest the new configuration is in effect.
+func (bc *BackendK8sCache) reportUnappliedAgentConfig(ctx context.Context, nb *nvidiaiov1.NVCFBackend, err error) error {
+	if err == nil || !(isInvalidAgentConfigError(err) || isAgentConfigNotAppliedError(err)) {
+		return err
+	}
+
+	if statusErr := bc.markNVCFBackendUnhealthy(ctx, nb, err); statusErr != nil {
+		core.GetLogger(ctx).WithError(statusErr).Errorf(
+			"failed to mark NVCFBackend %v/%v unhealthy after the agent configuration was not applied",
+			nb.Namespace, nb.Name,
+		)
+	}
+	return err
+}
+
+func (bc *BackendK8sCache) markNVCFBackendUnhealthy(ctx context.Context, nb *nvidiaiov1.NVCFBackend, cause error) error {
+	if !nb.ObjectMeta.DeletionTimestamp.IsZero() {
+		return nil
+	}
+
+	updated := false
+	retryErr := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		nbLatest, err := bc.clients.NVCAOP.NvcfV1().NVCFBackends(bc.operatorNamespace).Get(ctx, nb.Name, metav1.GetOptions{})
+		if err != nil {
+			return fmt.Errorf("failed to get latest version of backend: %w", err)
+		}
+		if nbLatest.Status.AgentStatus == nvidiaiov1.AgentStatusUnhealthy {
+			return nil
+		}
+
+		nbLatest.Status.AgentStatus = nvidiaiov1.AgentStatusUnhealthy
+		nbLatest.Status.LastUpdatedAgentStatus = &metav1.Time{Time: core.GetCurrentTime(ctx)}
+		if _, err := bc.clients.NVCAOP.NvcfV1().NVCFBackends(bc.operatorNamespace).UpdateStatus(ctx, nbLatest, metav1.UpdateOptions{}); err != nil {
+			return err
+		}
+		updated = true
+		return nil
+	})
+	if retryErr != nil {
+		return fmt.Errorf("failed to update health status for %v/%v: %w", nb.Namespace, nb.Name, retryErr)
+	}
+	if updated && bc.eventRecorder != nil {
+		bc.eventRecorder.Eventf(nb, corev1.EventTypeWarning,
+			string(nvcaoptypes.EventCategoryHealth),
+			"%v health changed to '%v' because the requested agent configuration was not applied: %v",
+			AgentName, nvidiaiov1.AgentStatusUnhealthy, cause)
+	}
+	return nil
 }
 
 func (bc *BackendK8sCache) syncNVCFBackend(ctx context.Context, nb *nvidiaiov1.NVCFBackend, forceRollout bool) error {
@@ -1130,6 +1307,8 @@ func (bc *BackendK8sCache) syncNVCFBackend(ctx context.Context, nb *nvidiaiov1.N
 		hasAgentDeploymentConfigChanged(ctx, effectiveConfigForComparison.DeploymentConfig, nbMerged.Status),
 		hasAgentWorkerConfigOptionsChanged(ctx, effectiveConfigForComparison.NVCFWorkerConfig, nbMerged.Status),
 		hasEnvOverridesChangedCheck(ctx, bc.functionEnvOverridesB64, bc.taskEnvOverridesB64, nbMerged.Status),
+		hasClusterValidatorEnabledChangedCheck(ctx, bc.clusterValidatorEnabled,
+			bc.clients.K8s.AppsV1().Deployments(getSystemNamespace(nbMerged)).Get),
 	}
 
 	// Only check NGC service API key for NGC-managed clusters (or empty, which defaults to NGC-managed)
@@ -1160,6 +1339,12 @@ func (bc *BackendK8sCache) syncNVCFBackend(ctx context.Context, nb *nvidiaiov1.N
 
 	// finalizer added proceed with sync
 	if shouldNVCARollout(ctx, nvcaRolloutChecks...) {
+		// Checked only before a rollout because it lists nodes and ICMS requests.
+		if err := bc.validateInfraOverheadForActiveInstances(ctx,
+			effectiveConfigForComparison.OverrideEnvironmentVars, desiredAgentConfigCM); err != nil {
+			return err
+		}
+
 		if nbMerged.Status.Version == "" {
 			bc.eventRecorder.Eventf(nbMerged, corev1.EventTypeNormal,
 				string(nvcaoptypes.EventCategoryInstall), "Starting %v %v installation", AgentName, nbMerged.Spec.Version)
@@ -1234,6 +1419,14 @@ func (bc *BackendK8sCache) syncNVCFBackend(ctx context.Context, nb *nvidiaiov1.N
 		}
 	} else {
 		log.Debugf("Backend already updated, skipping sync")
+		repaired, err := bc.repairWebhookCAMismatch(ctx, nbMerged, bc.now())
+		if err != nil {
+			return fmt.Errorf("failed to repair webhook CA for NVCFBackend %v/%v, err: %w", nbMerged.Namespace, nbMerged.Name, err)
+		}
+		if repaired {
+			bc.eventRecorder.Eventf(nbMerged, corev1.EventTypeWarning,
+				string(nvcaoptypes.EventCategoryHealth), "Repaired %v webhook CA that did not match the serving cert", AgentName)
+		}
 	}
 
 	return nil

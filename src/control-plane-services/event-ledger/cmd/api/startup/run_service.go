@@ -28,8 +28,9 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/NVIDIA/nvcf/src/libraries/go/lib/pkg/nvkit/auth"
-	"github.com/NVIDIA/nvcf/src/libraries/go/lib/pkg/nvkit/clients"
+	"github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/nvkit/auth"
+	"github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/nvkit/clients"
+	golibversion "github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/version"
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/gorilla/handlers"
 	"github.com/gorilla/mux"
@@ -39,21 +40,35 @@ import (
 	"go.opentelemetry.io/contrib/instrumentation/github.com/gorilla/mux/otelmux"
 	"go.uber.org/zap"
 
-	"github.com/NVIDIA/nvcf/src/control-plane-services/event-ledger/cmd/api/service"
-	"github.com/NVIDIA/nvcf/src/control-plane-services/event-ledger/internal/config"
-	"github.com/NVIDIA/nvcf/src/control-plane-services/event-ledger/internal/credentials"
-	"github.com/NVIDIA/nvcf/src/control-plane-services/event-ledger/internal/data_access"
-	"github.com/NVIDIA/nvcf/src/control-plane-services/event-ledger/internal/interfaces"
-	"github.com/NVIDIA/nvcf/src/control-plane-services/event-ledger/internal/middleware"
-	"github.com/NVIDIA/nvcf/src/control-plane-services/event-ledger/internal/observability/logging"
-	"github.com/NVIDIA/nvcf/src/control-plane-services/event-ledger/internal/observability/tracing"
-	"github.com/NVIDIA/nvcf/src/control-plane-services/event-ledger/internal/policy"
-	"github.com/NVIDIA/nvcf/src/control-plane-services/event-ledger/internal/publisher"
-	"github.com/NVIDIA/nvcf/src/control-plane-services/event-ledger/internal/publisher/cloudevents"
-	"github.com/NVIDIA/nvcf/src/control-plane-services/event-ledger/internal/registrations"
+	"github.com/dsx-ai-factory/nvcf/src/control-plane-services/event-ledger/cmd/api/service"
+	"github.com/dsx-ai-factory/nvcf/src/control-plane-services/event-ledger/internal/config"
+	"github.com/dsx-ai-factory/nvcf/src/control-plane-services/event-ledger/internal/credentials"
+	"github.com/dsx-ai-factory/nvcf/src/control-plane-services/event-ledger/internal/data_access"
+	"github.com/dsx-ai-factory/nvcf/src/control-plane-services/event-ledger/internal/interfaces"
+	"github.com/dsx-ai-factory/nvcf/src/control-plane-services/event-ledger/internal/middleware"
+	"github.com/dsx-ai-factory/nvcf/src/control-plane-services/event-ledger/internal/nvca"
+	"github.com/dsx-ai-factory/nvcf/src/control-plane-services/event-ledger/internal/observability/logging"
+	"github.com/dsx-ai-factory/nvcf/src/control-plane-services/event-ledger/internal/observability/tracing"
+	"github.com/dsx-ai-factory/nvcf/src/control-plane-services/event-ledger/internal/policy"
+	"github.com/dsx-ai-factory/nvcf/src/control-plane-services/event-ledger/internal/publisher"
+	"github.com/dsx-ai-factory/nvcf/src/control-plane-services/event-ledger/internal/publisher/cloudevents"
+	"github.com/dsx-ai-factory/nvcf/src/control-plane-services/event-ledger/internal/registrations"
 )
 
+// registerUnauthenticatedRoutes registers routes that must be reachable before
+// (and regardless of) auth middleware: /health for liveness/readiness probes,
+// and /info for build-version discovery. /info is wrapped with tracing and
+// request logging via infoMiddleware; /health probes are left uninstrumented to
+// avoid span and log spam.
+func registerUnauthenticatedRoutes(router *mux.Router, server *service.Server, infoMiddleware func(http.Handler) http.Handler) {
+	router.HandleFunc("/health", server.Health)
+	router.Handle("/info", infoMiddleware(golibversion.Handler()))
+}
+
 func runService(cfg config.Config) error {
+	if err := cfg.V3.Validate(); err != nil {
+		return err
+	}
 	ctx := context.Background()
 
 	logger, undoLogger := logging.SetupLoggingFromConfig(&cfg.Logging, &cfg.Telemetry)
@@ -143,26 +158,29 @@ func runService(cfg config.Config) error {
 	}
 	defer publisher.Stop()
 
-	server := service.NewServer(conns, logger, publisher, cfg.Telemetry.ServiceVersion, &cfg.HTTP, cfg.Pagination, cfg.Stats)
+	server := service.NewServer(conns, logger, publisher, cfg.Telemetry.ServiceVersion, &cfg.HTTP, cfg.Pagination, cfg.Stats).WithAccountColumns(cfg.V3.AccountColumnsEnabled)
 	router := mux.NewRouter()
 	router.Use(middleware.EnableCORS)
 	router.Use(middleware.BodyLimitMiddleware(10 * 1024 * 1024)) // 10MB limit
 	router.Use(metricsMiddleware)
 
-	router.HandleFunc("/health", server.Health)
-
 	spanNameFormatter := func(operation string, r *http.Request) string {
 		return r.Method + " " + operation // e.g., "GET /api/resource"
 	}
-	authRouter := router.PathPrefix("").Subrouter()
-	authRouter.Use(otelmux.Middleware("deployment-stages", otelmux.WithSpanNameFormatter(spanNameFormatter)))
-
-	// Initialize request logger mw
+	tracingMW := otelmux.Middleware("deployment-stages", otelmux.WithSpanNameFormatter(spanNameFormatter))
 	loggerMW := logging.LoggerMiddleware(logger)
+
+	// /info runs through tracing and request logging (RED metrics already apply
+	// on the base router). /health is left uninstrumented to avoid probe span and
+	// log spam.
+	registerUnauthenticatedRoutes(router, server, func(h http.Handler) http.Handler {
+		return tracingMW(loggerMW(h))
+	})
+
+	authRouter := router.PathPrefix("").Subrouter()
+	authRouter.Use(tracingMW)
 	authRouter.Use(loggerMW)
 
-	// If we're not using Policy, we need to handle scope checks locally in our middleware
-	// We assume we're using Policy by default
 	var requireLocalScopeCheck = false
 
 	if cfg.Auth.Enabled {
@@ -274,19 +292,43 @@ func runService(cfg config.Config) error {
 				}
 			}
 
-			// Create Policy middleware with the client
-			// The underlying HTTP client will be refreshed automatically when credentials change
-			policyMiddleware := middleware.NewPolicyMiddleware(
+			var jwtOpts *middleware.JWTParserOptions
+			if cfg.Auth.JWKSetUrl != "" {
+				opts := middleware.NewJWTParserOptions(cfg.Auth.JWKSetUrl, nil, cacheDuration, &cfg.HTTP)
+				opts.Issuer = cfg.Auth.Issuer
+				opts.Audience = cfg.Auth.Audience
+				opts.TenantClaim = cfg.Auth.TenantClaim
+				opts.RequireExpiration = true
+				jwtOpts = &opts
+			}
+
+			var introspector nvca.Introspector
+			if cfg.Auth.Introspection.Enabled {
+				introspectionCfg := cfg.Auth.Introspection.WithDefaults()
+				logger.Warn("nvca psat introspection enabled", zap.String("url", introspectionCfg.URL))
+
+				introspectionClient, err := nvca.NewClient(
+					introspectionCfg.URL,
+					time.Duration(introspectionCfg.TimeoutSeconds)*time.Second,
+					time.Duration(introspectionCfg.CacheTTLSeconds)*time.Second,
+				)
+				if err != nil {
+					logger.Error("failed to create nvca introspection client", zap.Error(err))
+					return fmt.Errorf("failed to create nvca introspection client: %w", err)
+				}
+				introspector = introspectionClient
+			}
+
+			requireLocalScopeCheck = cfg.SelfManaged
+
+			authRouter.Use(middleware.NewAuthMiddleware(
 				policyClient,
 				"nv-cloud-functions",
-				cfg.Auth.JWKSetUrl,
-				cacheDuration,
+				jwtOpts,
 				jwkCache,
-				&cfg.HTTP,
+				introspector,
 				logger,
-			)
-
-			authRouter.Use(policyMiddleware)
+			))
 		default:
 			// This should never be reached since ValidateAuthConfig handles invalid providers
 			logger.Error("auth is enabled but no valid auth provider was provided")
@@ -420,19 +462,19 @@ func runService(cfg config.Config) error {
 	// =======================================================
 
 	// K8s event/OTLP receiver endpoint (with gzip decompression support)
-	wrapper, err := gzhttp.NewWrapper(gzhttp.AllowCompressedRequests(true))
+	wrapper, err := newK8sEventsCompressionWrapper()
 	if err != nil {
 		logger.Error("failed to wrap k8s events receiver handler with gzip decompression", zap.Error(err))
 		os.Exit(1)
 	}
 
 	authRouter.Handle("/v3/ledger/k8s-events",
-		middleware.MaybeRequireScopes(logger, requireLocalScopeCheck, middleware.WriteScopes, middleware.RequireAnyScopes)(wrapper(http.HandlerFunc(server.PostK8sEventV3))),
+		middleware.MaybeRequireScopesAllowNVCA(logger, requireLocalScopeCheck, middleware.WriteScopes, middleware.RequireAnyScopes)(wrapper(http.HandlerFunc(server.PostK8sEventV3))),
 	).Methods("POST", "OPTIONS")
 
 	// CloudEvents receiver endpoint
 	authRouter.Handle("/v3/ledger/cloudevents",
-		middleware.MaybeRequireScopes(logger, requireLocalScopeCheck, middleware.WriteScopes, middleware.RequireAnyScopes)(http.HandlerFunc(server.PostCloudEventV3)),
+		middleware.MaybeRequireScopesAllowNVCA(logger, requireLocalScopeCheck, middleware.WriteScopes, middleware.RequireAnyScopes)(http.HandlerFunc(server.PostCloudEventV3)),
 	).Methods("POST", "OPTIONS")
 
 	// V3 Stats endpoint - retrieve aggregated stats for a namespace
@@ -443,6 +485,14 @@ func runService(cfg config.Config) error {
 	// V3 Events endpoint - retrieve all events for a specific namespace and context (context via query params)
 	authRouter.Handle("/v3/ledger/namespace/{namespace}/events",
 		middleware.MaybeRequireScopes(logger, requireLocalScopeCheck, middleware.ReadScopes, middleware.RequireAnyScopes)(http.HandlerFunc(server.GetEventsV3)),
+	).Methods("GET", "OPTIONS")
+
+	// Account-scoped V3 reads for KAS. The account in the path is trusted.
+	authRouter.Handle("/v3/ledger/accounts/{ncaId}/functions/{functionId}/versions/{functionVersionId}/events",
+		middleware.MaybeRequireScopes(logger, requireLocalScopeCheck, middleware.AdminReadScopes, middleware.RequireAnyScopes)(http.HandlerFunc(server.GetAccountEventsV3)),
+	).Methods("GET", "OPTIONS")
+	authRouter.Handle("/v3/ledger/accounts/{ncaId}/functions/{functionId}/versions/{functionVersionId}/stats",
+		middleware.MaybeRequireScopes(logger, requireLocalScopeCheck, middleware.AdminReadScopes, middleware.RequireAnyScopes)(http.HandlerFunc(server.GetAccountStatsV3)),
 	).Methods("GET", "OPTIONS")
 
 	// Cross Account Endpoints for KAS (V2)
@@ -529,4 +579,11 @@ func runService(cfg config.Config) error {
 	}
 
 	return nil
+}
+
+// newK8sEventsCompressionWrapper decompresses gzip request bodies and
+// compresses responses with the gzhttp defaults: zstd or gzip, preferring
+// zstd when the client accepts both.
+func newK8sEventsCompressionWrapper() (func(http.Handler) http.HandlerFunc, error) {
+	return gzhttp.NewWrapper(gzhttp.AllowCompressedRequests(true))
 }

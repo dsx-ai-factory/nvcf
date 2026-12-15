@@ -18,7 +18,9 @@ limitations under the License.
 package service
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -29,7 +31,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/NVIDIA/nvcf/src/control-plane-services/event-ledger/internal/observability/logging"
+	"github.com/dsx-ai-factory/nvcf/src/control-plane-services/event-ledger/internal/observability/logging"
 	"github.com/gorilla/mux"
 	"github.com/mitchellh/mapstructure"
 	"go.uber.org/zap"
@@ -40,15 +42,21 @@ import (
 	commonv1 "go.opentelemetry.io/proto/otlp/common/v1"
 	logsv1 "go.opentelemetry.io/proto/otlp/logs/v1"
 
-	"github.com/NVIDIA/nvcf/src/control-plane-services/event-ledger/common/core/types"
-	"github.com/NVIDIA/nvcf/src/control-plane-services/event-ledger/internal/data_access"
-	"github.com/NVIDIA/nvcf/src/control-plane-services/event-ledger/internal/middleware"
+	"github.com/dsx-ai-factory/nvcf/src/control-plane-services/event-ledger/common/core/types"
+	"github.com/dsx-ai-factory/nvcf/src/control-plane-services/event-ledger/internal/data_access"
+	"github.com/dsx-ai-factory/nvcf/src/control-plane-services/event-ledger/internal/middleware"
 )
 
 var (
 	// contextFieldPattern validates context field values (alphanumeric and dashes only)
-	contextFieldPattern   = regexp.MustCompile(`^[a-zA-Z0-9-]+$`)
-	namespaceFieldPattern = regexp.MustCompile(`^[a-zA-Z0-9-]+$`)
+	contextFieldPattern = regexp.MustCompile(`^[a-zA-Z0-9-]+$`)
+	// instanceIDFieldPattern additionally permits dot-separated instance ID segments.
+	instanceIDFieldPattern = regexp.MustCompile(`^[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)*$`)
+	namespaceFieldPattern  = regexp.MustCompile(`^[a-zA-Z0-9-]+$`)
+	// ncaIDFieldPattern validates the account identifier. Unlike context fields it
+	// permits underscores, and its length is capped separately by maxNcaIDLength.
+	ncaIDFieldPattern = regexp.MustCompile(`^[a-zA-Z0-9_-]+$`)
+	uuidFieldPattern  = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
 
 	ErrMissingEventName = errors.New("missing required field: event_name")
 	ErrMissingNamespace = errors.New("missing required field: namespace")
@@ -57,6 +65,8 @@ var (
 
 	MaxContextLength = 1024
 )
+
+const maxNcaIDLength = 128
 
 const (
 	defaultStatsView        = ""
@@ -129,6 +139,23 @@ type EventsV3Response struct {
 	Events    []EventV3Item `json:"events"`
 }
 
+// Context field names used in the canonical context string and as query params.
+const (
+	contextFieldClusterID          = "cluster_id"
+	contextFieldDeploymentID       = "deployment_id"
+	contextFieldGPUSpecificationID = "gpu_specification_id"
+	contextFieldInstanceID         = "instance_id"
+	contextFieldResourceID         = "resource_id"
+)
+
+// Query parameters for the optional generic attribute filter on GetEventsV3.
+// They let callers correlate events by any producer-supplied details attribute
+// (e.g. a request id) without the ledger exposing resource-specific concepts.
+const (
+	queryParamAttributeKey   = "attribute_key"
+	queryParamAttributeValue = "attribute_value"
+)
+
 // ContextV3 represents the context components that identify the scope of an event
 // This is the internal representation, not tied to any wire format
 type ContextV3 struct {
@@ -136,17 +163,31 @@ type ContextV3 struct {
 	DeploymentID       string
 	GPUSpecificationID string
 	ClusterID          string
+	// ResourceID is a generic, optional context field. It lets a producer supply
+	// a unique identifier for events that have no other distinguishing context
+	// field (e.g. an ICMSRequest, keyed by its request id), so distinct resources
+	// do not collapse onto the same dedup key. It is empty for Pod events, which
+	// are already uniquely identified by instance_id.
+	ResourceID string
 }
 
 // cloudEventWireFormat represents the CloudEvents extensions wire format
 // Used to deserialize CloudEvent extensions before converting to internal format
 // Note: CloudEvents spec forbids underscores in extension names, so we use camelCase
 type cloudEventWireFormat struct {
-	Namespace          string         `mapstructure:"namespace"`
+	Namespace string `mapstructure:"namespace"`
+	// FunctionVersionID lets a producer name the namespace by what it is.
+	FunctionVersionID string `mapstructure:"functionVersionId"`
+	// NcaID and FunctionID scope the event to an account and function. They are
+	// stored as columns rather than in the context or details. Optional while
+	// producers roll out.
+	NcaID              string         `mapstructure:"ncaId"`
+	FunctionID         string         `mapstructure:"functionId"`
 	InstanceID         string         `mapstructure:"instanceId"`
 	DeploymentID       string         `mapstructure:"deploymentId"`
 	GPUSpecificationID string         `mapstructure:"gpuSpecificationId"`
 	ClusterID          string         `mapstructure:"clusterId"`
+	ResourceID         string         `mapstructure:"resourceId"`
 	UnmappedExtensions map[string]any `mapstructure:",remain"`
 }
 
@@ -156,10 +197,14 @@ type otlpAttributesWireFormat struct {
 	EventName          string         `mapstructure:"event_name"`
 	Namespace          string         `mapstructure:"namespace"`
 	Source             string         `mapstructure:"source"`
+	NcaID              string         `mapstructure:"nca_id"`
+	FunctionID         string         `mapstructure:"function_id"`
+	FunctionVersionID  string         `mapstructure:"function_version_id"`
 	InstanceID         string         `mapstructure:"instance_id"`
 	DeploymentID       string         `mapstructure:"deployment_id"`
 	GPUSpecificationID string         `mapstructure:"gpu_specification_id"`
 	ClusterID          string         `mapstructure:"cluster_id"`
+	ResourceID         string         `mapstructure:"resource_id"`
 	UnmappedAttributes map[string]any `mapstructure:",remain"`
 }
 
@@ -171,6 +216,8 @@ type EventV3 struct {
 	Namespace   string
 	Source      string // Event source identifier (e.g., "kubernetes", "nvcf")
 	Context     string // Canonical context string (e.g., "instanceid=pod-1")
+	NcaID       string // Account the event belongs to; empty until all producers send it
+	FunctionID  string // Function the event belongs to; empty until all producers send it
 	Timestamp   time.Time
 	DetailsJSON json.RawMessage // Event details as JSON blob
 }
@@ -198,7 +245,70 @@ func (e *EventV3) Validate() error {
 	if len(e.Source) > MaxContextLength {
 		return fmt.Errorf("source exceeds max length of %d", MaxContextLength)
 	}
+	if e.NcaID != "" {
+		if len(e.NcaID) > maxNcaIDLength {
+			return fmt.Errorf("invalid ncaId: exceeds max length of %d", maxNcaIDLength)
+		}
+		if !ncaIDFieldPattern.MatchString(e.NcaID) {
+			return fmt.Errorf("invalid ncaId: must contain only alphanumeric characters, dashes, and underscores")
+		}
+	}
+	if e.FunctionID != "" && !uuidFieldPattern.MatchString(e.FunctionID) {
+		return fmt.Errorf("invalid functionId: must be a UUID")
+	}
 	return nil
+}
+
+// extractOptions adjusts how events are extracted.
+type extractOptions struct {
+	// accountColumns stores nca_id and function_id as their own fields and
+	// validates them. When false they stay in the event attributes, unvalidated,
+	// as they did before the columns existed. It is true unless an option says
+	// otherwise.
+	accountColumns bool
+}
+
+type extractOption func(*extractOptions)
+
+func withAccountColumns(enabled bool) extractOption {
+	return func(o *extractOptions) { o.accountColumns = enabled }
+}
+
+func newExtractOptions(options []extractOption) extractOptions {
+	opts := extractOptions{accountColumns: true}
+	for _, option := range options {
+		option(&opts)
+	}
+	return opts
+}
+
+// restoreAttribute puts a decoded wire value back into the unmapped attributes
+// under its wire name.
+func restoreAttribute(attrs *map[string]any, name, value string) {
+	if value == "" {
+		return
+	}
+	if *attrs == nil {
+		*attrs = make(map[string]any)
+	}
+	(*attrs)[name] = value
+}
+
+// resolveNamespace returns the namespace for an event. A producer may name it by
+// what it is (functionVersionId); when both are set they must agree. With
+// requireUUID, the function version ID must also be a UUID, which the namespace
+// pattern alone does not enforce.
+func resolveNamespace(namespace, functionVersionID string, requireUUID bool) (string, error) {
+	if functionVersionID == "" {
+		return namespace, nil
+	}
+	if requireUUID && !uuidFieldPattern.MatchString(functionVersionID) {
+		return "", errors.New("invalid functionVersionId: must be a UUID")
+	}
+	if namespace != "" && namespace != functionVersionID {
+		return "", errors.New("namespace and functionVersionId must match when both are set")
+	}
+	return functionVersionID, nil
 }
 
 // PostK8sEventV3 handles K8s events in OTLP format (both JSON and protobuf)
@@ -255,10 +365,11 @@ func (s *Server) PostK8sEventV3(w http.ResponseWriter, r *http.Request) {
 
 // EventProcessingResult holds the results of processing a batch of events
 type EventProcessingResult struct {
-	SuccessCount    int
-	FailureCount    int
-	ProcessedEvents []ProcessedEventSummary
-	LastError       error
+	SuccessCount     int
+	FailureCount     int
+	ProcessedEvents  []ProcessedEventSummary
+	LastError        error
+	AuthorizationErr error
 }
 
 // processOTLPEvents extracts and stores K8s events from OTLP log records
@@ -270,8 +381,13 @@ func (s *Server) processOTLPEvents(traceCtx context.Context, req *collectorlogsv
 	for _, rl := range req.ResourceLogs {
 		for _, sl := range rl.ScopeLogs {
 			for _, lr := range sl.LogRecords {
-				event, err := extractK8sEvent(lr)
+				event, err := extractK8sEvent(traceCtx, lr, withAccountColumns(s.accountColumnsEnabled))
 				if err != nil {
+					if errors.Is(err, errClusterAuthorization) {
+						logger.WarnContext(traceCtx, "Aborting batch", zap.Error(err))
+						result.AuthorizationErr = err
+						return result
+					}
 					logger.WarnContext(traceCtx, "Skipping event", zap.Error(err))
 					result.FailureCount++
 					result.LastError = err
@@ -294,12 +410,14 @@ func (s *Server) processOTLPEvents(traceCtx context.Context, req *collectorlogsv
 	records := make([]data_access.EventV3UpsertRecord, len(events))
 	for i, e := range events {
 		records[i] = data_access.EventV3UpsertRecord{
-			Namespace: e.Namespace,
-			Context:   e.Context,
-			EventName: e.EventName,
-			Source:    e.Source,
-			Details:   e.DetailsJSON,
-			Timestamp: e.Timestamp,
+			Namespace:  e.Namespace,
+			Context:    e.Context,
+			EventName:  e.EventName,
+			Source:     e.Source,
+			Details:    e.DetailsJSON,
+			Timestamp:  e.Timestamp,
+			NcaID:      e.NcaID,
+			FunctionID: e.FunctionID,
 		}
 	}
 
@@ -362,13 +480,24 @@ func deduplicateEvents(events []*EventV3) []*EventV3 {
 }
 
 // eventContextToCanonical converts a ContextV3 struct to a canonical string representation
-// Format: key1=value1,key2=value2 (alphabetical order: cluster_id, deployment_id, gpu_specification_id, instance_id)
-// Validates that values contain only alphanumeric characters and dashes. Empty fields are omitted.
+// Format: key1=value1,key2=value2 in a fixed field order:
+// cluster_id, deployment_id, gpu_specification_id, instance_id, resource_id.
+// Validates that values contain only alphanumeric characters and dashes; instance IDs
+// may also contain dots between non-empty segments. Empty fields are omitted, so events
+// that do not set resource_id (e.g. Pods) produce the same context string as before it
+// was introduced.
 func eventContextToCanonical(eventContext ContextV3) (string, error) {
 	// Helper to validate field values
 	validate := func(name, value string) error {
-		if value != "" && !contextFieldPattern.MatchString(value) {
-			return fmt.Errorf("invalid %s '%s': must contain only alphanumeric characters and dashes", name, value)
+		pattern := contextFieldPattern
+		allowedCharacters := "alphanumeric characters and dashes"
+		if name == contextFieldInstanceID {
+			pattern = instanceIDFieldPattern
+			allowedCharacters = "alphanumeric characters, dashes, and dots between segments"
+		}
+
+		if value != "" && !pattern.MatchString(value) {
+			return fmt.Errorf("invalid %s '%s': must contain only %s", name, value, allowedCharacters)
 		}
 
 		if len(value) > MaxContextLength {
@@ -378,36 +507,54 @@ func eventContextToCanonical(eventContext ContextV3) (string, error) {
 		return nil
 	}
 
-	// Validate all fields
-	if err := validate("cluster_id", eventContext.ClusterID); err != nil {
-		return "", err
-	}
-	if err := validate("deployment_id", eventContext.DeploymentID); err != nil {
-		return "", err
-	}
-	if err := validate("gpu_specification_id", eventContext.GPUSpecificationID); err != nil {
-		return "", err
-	}
-	if err := validate("instance_id", eventContext.InstanceID); err != nil {
-		return "", err
+	// Ordered fields: order defines the canonical string layout and must stay
+	// stable, since the context string is the storage/dedup key.
+	fields := []struct {
+		name  string
+		value string
+	}{
+		{contextFieldClusterID, eventContext.ClusterID},
+		{contextFieldDeploymentID, eventContext.DeploymentID},
+		{contextFieldGPUSpecificationID, eventContext.GPUSpecificationID},
+		{contextFieldInstanceID, eventContext.InstanceID},
+		{contextFieldResourceID, eventContext.ResourceID},
 	}
 
-	// Build canonical string in alphabetical order (with underscores)
-	parts := make([]string, 0, 4)
-	if eventContext.ClusterID != "" {
-		parts = append(parts, "cluster_id="+eventContext.ClusterID)
-	}
-	if eventContext.DeploymentID != "" {
-		parts = append(parts, "deployment_id="+eventContext.DeploymentID)
-	}
-	if eventContext.GPUSpecificationID != "" {
-		parts = append(parts, "gpu_specification_id="+eventContext.GPUSpecificationID)
-	}
-	if eventContext.InstanceID != "" {
-		parts = append(parts, "instance_id="+eventContext.InstanceID)
+	parts := make([]string, 0, len(fields))
+	for _, f := range fields {
+		if err := validate(f.name, f.value); err != nil {
+			return "", err
+		}
+		if f.value != "" {
+			parts = append(parts, f.name+"="+f.value)
+		}
 	}
 
 	return strings.Join(parts, ","), nil
+}
+
+// errClusterAuthorization is checked with errors.Is by the batch processors
+// to abort on a bindNVCAClusterID rejection, instead of skipping it like an
+// ordinary per-event validation error.
+var errClusterAuthorization = errors.New("cluster_id does not match the authorized cluster")
+
+// bindNVCAClusterID makes an SIS-verified NVCA cluster identity authoritative
+// over whatever cluster_id a request payload claims: a missing payload value
+// is populated from it, and a mismatching one is rejected outright, so a PSAT
+// valid for one cluster cannot write events attributed to another. Requests
+// with no NVCA identity in context (SIS/Spot JWT callers) are unaffected.
+func bindNVCAClusterID(ctx context.Context, payloadClusterID string) (string, error) {
+	identity, ok := middleware.NVCAIdentityFromContext(ctx)
+	if !ok {
+		return payloadClusterID, nil
+	}
+	if payloadClusterID == "" {
+		return identity.ClusterID, nil
+	}
+	if payloadClusterID != identity.ClusterID {
+		return "", fmt.Errorf("%w: %q", errClusterAuthorization, payloadClusterID)
+	}
+	return payloadClusterID, nil
 }
 
 // extractK8sEvent converts an OTLP log record to EventV3
@@ -416,7 +563,11 @@ func eventContextToCanonical(eventContext ContextV3) (string, error) {
 //   - namespace (string): Tenant identifier
 //   - source (string): Event source identifier
 //   - Context fields (optional): instance_id, deployment_id, gpu_specification_id, cluster_id
-func extractK8sEvent(lr *logsv1.LogRecord) (*EventV3, error) {
+//   - resource_id (optional): generic unique identifier for events that have no
+//     other distinguishing context field (e.g. an ICMSRequest keyed by its request id).
+func extractK8sEvent(ctx context.Context, lr *logsv1.LogRecord, options ...extractOption) (*EventV3, error) {
+	opts := newExtractOptions(options)
+
 	// Step 1: Convert OTLP protobuf attributes to map
 	attrs := make(map[string]any)
 	for _, attr := range lr.Attributes {
@@ -429,12 +580,31 @@ func extractK8sEvent(lr *logsv1.LogRecord) (*EventV3, error) {
 		return nil, fmt.Errorf("failed to decode OTLP attributes: %w", err)
 	}
 
+	namespace := wireFormat.Namespace
+	ncaID, functionID := wireFormat.NcaID, wireFormat.FunctionID
+	if opts.accountColumns {
+		var err error
+		if namespace, err = resolveNamespace(wireFormat.Namespace, wireFormat.FunctionVersionID, true); err != nil {
+			return nil, err
+		}
+	} else {
+		ncaID, functionID = "", ""
+		restoreAttribute(&wireFormat.UnmappedAttributes, "nca_id", wireFormat.NcaID)
+		restoreAttribute(&wireFormat.UnmappedAttributes, "function_id", wireFormat.FunctionID)
+		restoreAttribute(&wireFormat.UnmappedAttributes, "function_version_id", wireFormat.FunctionVersionID)
+	}
+
 	// Step 3: Convert wire format to internal context representation
+	clusterID, err := bindNVCAClusterID(ctx, wireFormat.ClusterID)
+	if err != nil {
+		return nil, err
+	}
 	contextV3 := ContextV3{
 		InstanceID:         wireFormat.InstanceID,
 		DeploymentID:       wireFormat.DeploymentID,
 		GPUSpecificationID: wireFormat.GPUSpecificationID,
-		ClusterID:          wireFormat.ClusterID,
+		ClusterID:          clusterID,
+		ResourceID:         wireFormat.ResourceID,
 	}
 
 	canonicalContext, err := eventContextToCanonical(contextV3)
@@ -469,9 +639,11 @@ func extractK8sEvent(lr *logsv1.LogRecord) (*EventV3, error) {
 	// Step 4: Build internal EventV3 struct
 	event := &EventV3{
 		EventName:   wireFormat.EventName,
-		Namespace:   wireFormat.Namespace,
+		Namespace:   namespace,
 		Source:      wireFormat.Source,
 		Context:     canonicalContext,
+		NcaID:       ncaID,
+		FunctionID:  functionID,
 		Timestamp:   timestamp,
 		DetailsJSON: detailsJSON,
 	}
@@ -482,12 +654,33 @@ func extractK8sEvent(lr *logsv1.LogRecord) (*EventV3, error) {
 	return event, nil
 }
 
+// CloudEvent bodies are stored as bytes, which JSON encodes as base64. Decode
+// JSON objects and arrays on reads so existing records need no migration.
+// Leave other strings and binary payloads unchanged.
+func decodeEventBody(body any) any {
+	s, ok := body.(string)
+	if !ok {
+		return body
+	}
+	decoded, err := base64.StdEncoding.DecodeString(s)
+	if err != nil {
+		return body
+	}
+	decoded = bytes.TrimSpace(decoded)
+	if len(decoded) == 0 || (decoded[0] != '{' && decoded[0] != '[') || !json.Valid(decoded) {
+		return body
+	}
+	return json.RawMessage(decoded)
+}
+
 // extractCloudEvent converts a CloudEvent into our internal EventV3 format
 // CloudEvents extensions are mapped via mapstructure to:
-//   - namespace (required)
+//   - namespace (required), or functionVersionId, which is stored as the namespace
 //   - Context fields (optional, camelCase): instanceId, deploymentId, gpuSpecificationId, clusterId
 //     Note: CloudEvents spec forbids underscores in extension names, so we use camelCase
-func extractCloudEvent(ce *cloudevents.Event) (*EventV3, error) {
+func extractCloudEvent(ctx context.Context, ce *cloudevents.Event, options ...extractOption) (*EventV3, error) {
+	opts := newExtractOptions(options)
+
 	// Validate required CloudEvents fields per spec (using CloudEvents field names in errors)
 	if strings.TrimSpace(ce.ID()) == "" {
 		return nil, errors.New("missing required field: id")
@@ -505,12 +698,28 @@ func extractCloudEvent(ce *cloudevents.Event) (*EventV3, error) {
 		return nil, fmt.Errorf("failed to decode CloudEvent extensions: %w", err)
 	}
 
+	ncaID, functionID := wireFormat.NcaID, wireFormat.FunctionID
+	if !opts.accountColumns {
+		ncaID, functionID = "", ""
+		restoreAttribute(&wireFormat.UnmappedExtensions, "ncaid", wireFormat.NcaID)
+		restoreAttribute(&wireFormat.UnmappedExtensions, "functionid", wireFormat.FunctionID)
+	}
+	namespace, err := resolveNamespace(wireFormat.Namespace, wireFormat.FunctionVersionID, opts.accountColumns)
+	if err != nil {
+		return nil, err
+	}
+
 	// Convert wire format to internal context representation
+	clusterID, err := bindNVCAClusterID(ctx, wireFormat.ClusterID)
+	if err != nil {
+		return nil, err
+	}
 	contextV3 := ContextV3{
 		InstanceID:         wireFormat.InstanceID,
 		DeploymentID:       wireFormat.DeploymentID,
 		GPUSpecificationID: wireFormat.GPUSpecificationID,
-		ClusterID:          wireFormat.ClusterID,
+		ClusterID:          clusterID,
+		ResourceID:         wireFormat.ResourceID,
 	}
 
 	canonicalContext, err := eventContextToCanonical(contextV3)
@@ -529,9 +738,11 @@ func extractCloudEvent(ce *cloudevents.Event) (*EventV3, error) {
 
 	event := &EventV3{
 		EventName:   ce.Type(),
-		Namespace:   wireFormat.Namespace,
+		Namespace:   namespace,
 		Source:      ce.Source(),
 		Context:     canonicalContext,
+		NcaID:       ncaID,
+		FunctionID:  functionID,
 		Timestamp:   ce.Time(),
 		DetailsJSON: detailsJSON,
 	}
@@ -540,6 +751,123 @@ func extractCloudEvent(ce *cloudevents.Event) (*EventV3, error) {
 		return nil, err
 	}
 	return event, nil
+}
+
+// processCloudEvents validates a CloudEvents request and persists accepted events in bulk.
+// Response counts continue to describe the input events, while duplicate storage keys are
+// reduced to their latest timestamp before persistence.
+func (s *Server) processCloudEvents(traceCtx context.Context, cloudEvents []*cloudevents.Event) EventProcessingResult {
+	logger := logging.GetLogger(traceCtx)
+	result := EventProcessingResult{ProcessedEvents: make([]ProcessedEventSummary, 0, len(cloudEvents))}
+
+	acceptedEvents := make([]*EventV3, 0, len(cloudEvents))
+	for _, cloudEvent := range cloudEvents {
+		if cloudEvent == nil {
+			err := errors.New("CloudEvent must not be null")
+			logger.WarnContext(traceCtx, "Skipping null CloudEvent", zap.Error(err))
+			result.FailureCount++
+			result.LastError = err
+			continue
+		}
+
+		event, err := extractCloudEvent(traceCtx, cloudEvent, withAccountColumns(s.accountColumnsEnabled))
+		if err != nil {
+			if errors.Is(err, errClusterAuthorization) {
+				logger.WarnContext(traceCtx, "Aborting batch", zap.Error(err))
+				result.AuthorizationErr = err
+				return result
+			}
+			logger.WarnContext(traceCtx, "Skipping event", zap.Error(err))
+			result.FailureCount++
+			result.LastError = err
+			continue
+		}
+
+		if !middleware.IsTenantAuthorized(traceCtx, event.Namespace) {
+			err := errors.New("tenant is not authorized")
+			logger.WarnContext(traceCtx, "Skipping unauthorized tenant event")
+			result.FailureCount++
+			result.LastError = err
+			continue
+		}
+
+		acceptedEvents = append(acceptedEvents, event)
+	}
+
+	storageEvents := deduplicateEvents(acceptedEvents)
+	records := make([]data_access.EventV3UpsertRecord, len(storageEvents))
+	for i, event := range storageEvents {
+		records[i] = data_access.EventV3UpsertRecord{
+			Namespace:  event.Namespace,
+			Context:    event.Context,
+			EventName:  event.EventName,
+			Source:     event.Source,
+			Details:    event.DetailsJSON,
+			Timestamp:  event.Timestamp,
+			NcaID:      event.NcaID,
+			FunctionID: event.FunctionID,
+		}
+	}
+
+	if len(records) > 0 {
+		if err := s.conns.DbHandlerV2.BulkUpsertEventsV3(traceCtx, records); err != nil {
+			logger.ErrorContext(traceCtx, "Failed to bulk upsert CloudEvents", zap.Error(err))
+			result.FailureCount += len(acceptedEvents)
+			result.LastError = err
+			return result
+		}
+
+		statsRecords := make([]data_access.EventV3UpsertRecord, 0, len(records))
+		for _, record := range records {
+			if s.isStatsEnabled(record.EventName) {
+				statsRecords = append(statsRecords, record)
+			}
+		}
+		if len(statsRecords) > 0 {
+			if err := s.conns.DbHandlerV2.BulkUpsertStatsV3(traceCtx, statsRecords); err != nil {
+				logger.ErrorContext(traceCtx, "Failed to bulk upsert CloudEvent stats", zap.Error(err))
+				result.LastError = err
+				for _, event := range acceptedEvents {
+					if s.isStatsEnabled(event.EventName) {
+						result.FailureCount++
+						continue
+					}
+					s.completeCloudEvent(traceCtx, event, &result)
+				}
+				return result
+			}
+		}
+	}
+
+	for _, event := range acceptedEvents {
+		s.completeCloudEvent(traceCtx, event, &result)
+	}
+
+	return result
+}
+
+// completeCloudEvent preserves filtered-view writes, which do not have a bulk interface yet,
+// without putting event and primary-stats persistence back on the per-event LWT path.
+func (s *Server) completeCloudEvent(traceCtx context.Context, event *EventV3, result *EventProcessingResult) {
+	if s.isFilteredStatsEnabled(event.EventName) {
+		if err := s.conns.DbHandlerV2.UpsertFilteredStatsV3(traceCtx, event.Namespace, event.Context, event.EventName, event.Source, event.Timestamp, event.NcaID, event.FunctionID); err != nil {
+			logging.GetLogger(traceCtx).ErrorContext(traceCtx, "Failed to store event in filtered stats view", zap.Error(err))
+			result.FailureCount++
+			result.LastError = err
+			return
+		}
+	}
+	result.addProcessedEvent(event)
+}
+
+func (result *EventProcessingResult) addProcessedEvent(event *EventV3) {
+	result.SuccessCount++
+	result.ProcessedEvents = append(result.ProcessedEvents, ProcessedEventSummary{
+		Namespace: event.Namespace,
+		Context:   event.Context,
+		Name:      event.EventName,
+		Timestamp: event.Timestamp.Format(time.RFC3339),
+	})
 }
 
 // storeK8sEvent persists an event to both events_v3 and optionally stats_v3
@@ -554,7 +882,7 @@ func (s *Server) storeK8sEvent(traceCtx context.Context, event *EventV3) error {
 
 	// Store in stats_v3 (only latest event per context) - if event is enabled
 	if s.isStatsEnabled(event.EventName) {
-		if err := s.conns.DbHandlerV2.UpsertStatsV3(traceCtx, event.Namespace, event.Context, event.EventName, event.Timestamp); err != nil {
+		if err := s.conns.DbHandlerV2.UpsertStatsV3(traceCtx, event.Namespace, event.Context, event.EventName, event.Source, event.Timestamp); err != nil {
 			return fmt.Errorf("failed to store in stats_v3: %w", err)
 		}
 	} else {
@@ -564,7 +892,7 @@ func (s *Server) storeK8sEvent(traceCtx context.Context, event *EventV3) error {
 
 	// Store the latest event per context in the opt-in filtered stats view.
 	if s.isFilteredStatsEnabled(event.EventName) {
-		if err := s.conns.DbHandlerV2.UpsertFilteredStatsV3(traceCtx, event.Namespace, event.Context, event.EventName, event.Timestamp); err != nil {
+		if err := s.conns.DbHandlerV2.UpsertFilteredStatsV3(traceCtx, event.Namespace, event.Context, event.EventName, event.Source, event.Timestamp, event.NcaID, event.FunctionID); err != nil {
 			return fmt.Errorf("failed to store in filtered stats view: %w", err)
 		}
 	}
@@ -575,6 +903,12 @@ func (s *Server) storeK8sEvent(traceCtx context.Context, event *EventV3) error {
 // sendEventResponse sends the HTTP response for event processing
 func (s *Server) sendEventResponse(w http.ResponseWriter, traceCtx context.Context, result EventProcessingResult) {
 	logger := logging.GetLogger(traceCtx)
+
+	if result.AuthorizationErr != nil {
+		logger.WarnContext(traceCtx, "Rejecting batch", zap.Error(result.AuthorizationErr))
+		sendProblemDetail(w, http.StatusForbidden, "Forbidden", result.AuthorizationErr.Error())
+		return
+	}
 
 	// Prepare response based on results
 	if result.SuccessCount == 0 && result.FailureCount == 0 {
@@ -708,39 +1042,7 @@ func (s *Server) PostCloudEventV3(w http.ResponseWriter, r *http.Request) {
 
 	logger.InfoContext(traceCtx, "Parsed CloudEvents", zap.Int("count", len(events)))
 
-	result := EventProcessingResult{ProcessedEvents: make([]ProcessedEventSummary, 0, len(events))}
-	for _, event := range events {
-		eventV3, err := extractCloudEvent(event)
-		if err != nil {
-			logger.WarnContext(traceCtx, "Skipping event", zap.Error(err))
-			result.FailureCount++
-			result.LastError = err
-			continue
-		}
-
-		if !middleware.IsTenantAuthorized(traceCtx, eventV3.Namespace) {
-			err := errors.New("tenant is not authorized")
-			logger.WarnContext(traceCtx, "Skipping unauthorized tenant event")
-			result.FailureCount++
-			result.LastError = err
-			continue
-		}
-
-		if err := s.storeK8sEvent(traceCtx, eventV3); err != nil {
-			logger.ErrorContext(traceCtx, "Failed to store event", zap.Error(err))
-			result.FailureCount++
-			result.LastError = err
-			continue
-		}
-
-		result.SuccessCount++
-		result.ProcessedEvents = append(result.ProcessedEvents, ProcessedEventSummary{
-			Namespace: eventV3.Namespace,
-			Context:   eventV3.Context,
-			Name:      eventV3.EventName,
-			Timestamp: eventV3.Timestamp.Format(time.RFC3339),
-		})
-	}
+	result := s.processCloudEvents(traceCtx, events)
 
 	// Send response using the common response handler
 	s.sendEventResponse(w, traceCtx, result)
@@ -862,7 +1164,13 @@ func (s *Server) GetStatsV3(w http.ResponseWriter, r *http.Request) {
 }
 
 // GetEventsV3 handles GET requests to /v3/ledger/namespace/{namespace}/context/{context}/events
-// Returns all events for a specific namespace and context, ordered by timestamp descending
+// Returns all events for a specific namespace and context, ordered by timestamp descending.
+//
+// An optional generic attribute filter (attribute_key + attribute_value) narrows
+// the result to events whose details.attributes[attribute_key] equals
+// attribute_value. This lets callers correlate events by any producer-supplied
+// attribute (e.g. a request id) using the existing event types, without the
+// ledger exposing resource-specific concepts.
 func (s *Server) GetEventsV3(w http.ResponseWriter, r *http.Request) {
 	traceCtx := r.Context()
 	logger := logging.GetLogger(traceCtx)
@@ -881,13 +1189,33 @@ func (s *Server) GetEventsV3(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Extract context components from query parameters
+	// Extract context components from query parameters. resource_id lets callers
+	// look up rows keyed by a generic resource identifier (e.g. an ICMSRequest);
+	// omitting it yields the same Pod-shaped lookup as before.
 	queryParams := r.URL.Query()
 	contextV3 := ContextV3{
-		InstanceID:         queryParams.Get("instance_id"),
-		DeploymentID:       queryParams.Get("deployment_id"),
-		GPUSpecificationID: queryParams.Get("gpu_specification_id"),
-		ClusterID:          queryParams.Get("cluster_id"),
+		InstanceID:         queryParams.Get(contextFieldInstanceID),
+		DeploymentID:       queryParams.Get(contextFieldDeploymentID),
+		GPUSpecificationID: queryParams.Get(contextFieldGPUSpecificationID),
+		ClusterID:          queryParams.Get(contextFieldClusterID),
+		ResourceID:         queryParams.Get(contextFieldResourceID),
+	}
+
+	// Optional generic attribute filter. When set, only events whose
+	// details.attributes[attributeKey] equals attributeValue are returned.
+	// Both parameters must be supplied together: the only valid states are
+	// "both empty" (filter disabled) and "both set" (filter applied). A
+	// value-only request would otherwise silently disable the filter and
+	// return every event, so it is rejected.
+	attributeKey := queryParams.Get(queryParamAttributeKey)
+	attributeValue := queryParams.Get(queryParamAttributeValue)
+	if (attributeKey == "") != (attributeValue == "") {
+		logger.WarnContext(traceCtx, "Incomplete attribute filter query parameters",
+			zap.Bool("has_attribute_key", attributeKey != ""),
+			zap.Bool("has_attribute_value", attributeValue != ""))
+		sendProblemDetail(w, http.StatusBadRequest, "Bad Request",
+			fmt.Sprintf("%s and %s must be provided together", queryParamAttributeKey, queryParamAttributeValue))
+		return
 	}
 
 	// Convert ContextV3 to canonical string
@@ -901,10 +1229,15 @@ func (s *Server) GetEventsV3(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Context is optional - allow empty string to query events with no context
+	// Log the attribute key for troubleshooting, but not the raw attribute value:
+	// the value is arbitrary caller-supplied input, so we record only its presence
+	// to avoid writing potentially sensitive data to logs (CWE-532).
 	logger.InfoContext(traceCtx, "Retrieving events for namespace and context",
 		zap.String("namespace", namespace),
 		zap.String("context", eventContext),
-		zap.Any("context_components", contextV3))
+		zap.Any("context_components", contextV3),
+		zap.String("attribute_key", attributeKey),
+		zap.Bool("has_attribute_value", attributeValue != ""))
 
 	// Retrieve all events for this namespace+context
 	records, err := s.conns.DbHandlerV2.GetEventsV3(traceCtx, namespace, eventContext)
@@ -947,6 +1280,13 @@ func (s *Server) GetEventsV3(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 
+		details.Body = decodeEventBody(details.Body)
+
+		// Apply the optional generic attribute filter.
+		if !attributeMatches(details, attributeKey, attributeValue) {
+			continue
+		}
+
 		response.Events = append(response.Events, EventV3Item{
 			EventName: record.EventName,
 			Source:    record.Source,
@@ -963,6 +1303,20 @@ func (s *Server) GetEventsV3(w http.ResponseWriter, r *http.Request) {
 		zap.Int("event_count", len(response.Events)))
 
 	sendJSONResponse(w, http.StatusOK, response)
+}
+
+// attributeMatches reports whether an event's details satisfy the optional
+// generic attribute filter. An empty key disables the filter (matches all).
+// Otherwise the attribute must be present and its string form must equal value.
+func attributeMatches(details EventDetails, key, value string) bool {
+	if key == "" {
+		return true
+	}
+	raw, ok := details.Attributes[key]
+	if !ok {
+		return false
+	}
+	return fmt.Sprintf("%v", raw) == value
 }
 
 // sendProblemDetail sends an RFC 9457 problem details response

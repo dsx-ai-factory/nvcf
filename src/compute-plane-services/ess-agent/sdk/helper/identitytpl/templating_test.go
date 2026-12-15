@@ -570,3 +570,13 @@ func TestPopulate_FullObject(t *testing.T) {
 		t.Fatalf("expected:\n%s\n\ngot:\n%s", expected, out)
 	}
 }
+
+func TestPopulate_UnknownMode(t *testing.T) {
+	_, _, err := PopulateString(PopulateStringInput{
+		String: "{{identity.entity.id}}",
+		Mode:   99,
+	})
+	if err == nil || err.Error() != "unknown mode 99" {
+		t.Fatalf("expected unknown mode error, got %v", err)
+	}
+}

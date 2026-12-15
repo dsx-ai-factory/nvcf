@@ -27,8 +27,8 @@ import (
 	"sync/atomic"
 	"time"
 
-	cmnotel "github.com/NVIDIA/nvcf/src/libraries/go/lib/pkg/otel"
-	nvcaconfig "github.com/NVIDIA/nvcf/src/libraries/go/lib/pkg/types/nvca/config"
+	cmnotel "github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/otel"
+	nvcaconfig "github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/types/nvca/config"
 	"github.com/go-logr/logr"
 	otelattr "go.opentelemetry.io/otel/attribute"
 	otelcodes "go.opentelemetry.io/otel/codes"
@@ -46,14 +46,14 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/internal/logging"
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/internal/metrics"
-	nvcaotel "github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/internal/otel"
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/internal/util/k8sutil"
-	nvcav1new "github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/apis/nvca/v1"
-	nvcav2beta1 "github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/apis/nvca/v2beta1"
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/featureflag"
-	nvcatypes "github.com/NVIDIA/nvcf/src/compute-plane-services/nvca/pkg/types"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/logging"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/metrics"
+	nvcaotel "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/otel"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/util/k8sutil"
+	nvcav1new "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/apis/nvca/v1"
+	nvcav2beta1 "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/apis/nvca/v2beta1"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/featureflag"
+	nvcatypes "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/types"
 )
 
 var (
@@ -62,12 +62,19 @@ var (
 )
 
 const (
-	defaultRequeueDelay                       = 100 * time.Millisecond
-	deletingStorageRequestRequeueDelay        = 5 * time.Second
-	ConditionTypeSMBCSIDriverInstalled        = "SMBCSIDriverInstalled"
-	ConditionTypeCleanupSuccessful            = "CleanupSuccessful"
-	ConditionReasonSomeObjectsPendingDeletion = "SomeObjectsPendingDeletion"
-	ConditionReasonAllObjectsDeleted          = "AllObjectsDeleted"
+	defaultRequeueDelay                        = 100 * time.Millisecond
+	deletingStorageRequestRequeueDelay         = 5 * time.Second
+	ConditionTypeSMBCSIDriverInstalled         = "SMBCSIDriverInstalled"
+	ConditionTypeSharedStorageResourcesCreated = "SharedStorageResourcesCreated"
+	ConditionReasonAdmissionRejected           = "AdmissionRejected"
+	ConditionTypeSMBServerReady                = "SMBServerReady"
+	ConditionReasonImagePullFailed             = "ImagePullFailed"
+	ConditionReasonUnschedulable               = "Unschedulable"
+	ConditionReasonPodReady                    = "PodReady"
+	ConditionReasonPodNotReady                 = "PodNotReady"
+	ConditionTypeCleanupSuccessful             = "CleanupSuccessful"
+	ConditionReasonSomeObjectsPendingDeletion  = "SomeObjectsPendingDeletion"
+	ConditionReasonAllObjectsDeleted           = "AllObjectsDeleted"
 
 	// DefaultModelCacheStorageClassName is the storage class whose provisioner
 	// decides which mount option defaults model cache volumes need.
@@ -115,9 +122,10 @@ func WithCSIVolumeMountOptions(mntOptions []string) ReconcilerOption {
 	}
 }
 
-// WithModelCacheStorageClass overrides the storage class whose provisioner
-// decides which mount option defaults model cache volumes get. Defaults to
-// DefaultModelCacheStorageClassName when unset.
+// WithModelCacheStorageClass overrides the storage class model cache volumes
+// are provisioned on. It takes precedence over Agent.ModelCache.StorageClassName,
+// which is the production source; unset, the config value and then
+// DefaultModelCacheStorageClassName apply.
 func WithModelCacheStorageClass(name string) ReconcilerOption {
 	return func(r *Reconciler) {
 		if name != "" {
@@ -178,24 +186,29 @@ func NewReconciler(
 	opts ...ReconcilerOption,
 ) *Reconciler {
 	reconciler := &Reconciler{
-		cfg:                  cfg,
-		Client:               client,
-		Decoder:              decoder,
-		clusterName:          clusterName,
-		clusterRegion:        clusterRegion,
-		eventRecorder:        eventRecorder,
-		ICMSRequestNamespace: nvcatypes.DefaultICMSRequestNamespace,
-		k8sTimeConfig:        k8sTimeConfig,
-		tracer:               nvcaotel.NewTracer(),
-		nowFunc:              time.Now,
-		randReader:           rand.Reader,
-		fff:                  featureflag.DefaultFetcher,
-		initStatuses:         newInitStatusCache(client),
+		cfg:                    cfg,
+		Client:                 client,
+		Decoder:                decoder,
+		clusterName:            clusterName,
+		clusterRegion:          clusterRegion,
+		eventRecorder:          eventRecorder,
+		ICMSRequestNamespace:   nvcatypes.DefaultICMSRequestNamespace,
+		k8sTimeConfig:          k8sTimeConfig,
+		modelCacheStorageClass: cfg.Agent.ModelCache.StorageClassName,
+		tracer:                 nvcaotel.NewTracer(),
+		nowFunc:                time.Now,
+		randReader:             rand.Reader,
+		fff:                    featureflag.DefaultFetcher,
+		initStatuses:           newInitStatusCache(client),
 	}
 
 	for _, opt := range opts {
 		opt(reconciler)
 	}
+
+	// Resolve the model cache storage class once: it cannot change for the life
+	// of the reconciler, so every later use reads the field directly.
+	reconciler.modelCacheStorageClass = ModelCacheStorageClassName(reconciler.modelCacheStorageClass)
 
 	return reconciler
 }
@@ -214,11 +227,17 @@ type Reconciler struct {
 	k8sTimeConfig         *k8sutil.TimeConfig
 	csiVolumeMountOptions []string
 
-	// modelCacheStorageClass is the storage class whose provisioner selects the
-	// mount option defaults, and cacheMountOptionsConfigMap holds those defaults
-	// per provisioner. modelCacheProvisioner is the one time init: a
-	// StorageClass provisioner is immutable, so it is read once and kept. The
-	// ConfigMap is read on each use so operator edits take effect.
+	// modelCacheStorageClass is the storage class model cache volumes are
+	// provisioned on and whose provisioner selects the mount option defaults.
+	// NewReconciler resolves it once (option, then Agent.ModelCache, then the
+	// default), so it is always a concrete class name. NVCA owns this choice
+	// rather than taking it from the request spec, so every model cache volume
+	// in a cluster lands on the same class; model cache backend selection reads
+	// the same config value before choosing a backend that needs the class.
+	// cacheMountOptionsConfigMap holds the mount option defaults per
+	// provisioner. modelCacheProvisioner is the one time init: a StorageClass
+	// provisioner is immutable, so it is read once and kept. The ConfigMap is
+	// read on each use so operator edits take effect.
 	modelCacheStorageClass     string
 	cacheMountOptionsConfigMap string
 	modelCacheProvisioner      atomic.Pointer[string]
@@ -292,6 +311,13 @@ func (r *Reconciler) tryRemoveFinalizerInTerminatingNamespace(ctx context.Contex
 	if !controllerutil.ContainsFinalizer(st, StorageRequestFinalizer) {
 		return false, reconcile.Result{}, nil
 	}
+	// A persisted durable model cache owns objects in the global init
+	// namespace and cluster-scoped PVs. Namespace termination does not prove
+	// those resources are gone, so it cannot bypass cleanup. Annotation-free
+	// legacy requests keep the historical escape hatch.
+	if requiresStrictModelCacheCleanup(st) {
+		return false, reconcile.Result{}, nil
+	}
 	ns := &corev1.Namespace{}
 	if err := r.Client.Get(ctx, client.ObjectKey{Name: namespace}, ns); err != nil || ns.DeletionTimestamp == nil {
 		return false, reconcile.Result{}, nil
@@ -309,6 +335,22 @@ func (r *Reconciler) tryRemoveFinalizerInTerminatingNamespace(ctx context.Contex
 	}
 	log.V(1).Info("Removed finalizer from StorageRequest in terminating namespace")
 	return true, reconcile.Result{}, nil
+}
+
+func requiresStrictModelCacheCleanup(st *nvcav1new.StorageRequest) bool {
+	if st == nil || st.Spec.Type != nvcav1new.ModelCacheRequest {
+		return false
+	}
+	raw := st.Annotations[ModelCacheStorageSelectionAnnotationKey]
+	if raw == "" {
+		return false
+	}
+	selection, err := ParsePersistedModelCacheStorageSelection(raw)
+	if err != nil {
+		// An invalid persisted decision must not bypass cleanup protection.
+		return true
+	}
+	return selection.Mode == ModelCacheSelectionDurable
 }
 
 // getICMSRequestName returns the ICMS request name from the StorageRequest.
@@ -482,9 +524,12 @@ func (r *Reconciler) doReconcile(
 		res  reconcile.Result
 		rerr error
 	)
-	if stCopy.DeletionTimestamp == nil {
+	if stCopy.DeletionTimestamp == nil && !controllerutil.ContainsFinalizer(stCopy, StorageRequestFinalizer) {
+		// Persist cleanup ownership before any provider resource is created. The
+		// next reconcile performs provisioning only after observing the finalizer.
 		controllerutil.AddFinalizer(stCopy, StorageRequestFinalizer)
-
+		res = reconcile.Result{Requeue: true}
+	} else if stCopy.DeletionTimestamp == nil {
 		switch stCopy.Spec.Type {
 		case nvcav1new.ModelCacheRequest:
 			res, rerr = r.doModelCache(ctx, *st, stCopy, icmsReq)
@@ -893,6 +938,8 @@ func (r *Reconciler) setControlledObjectMeta(_ context.Context,
 	return nil
 }
 
+// applyControlledOne creates or updates obj under st. The returned error wraps
+// the API error so callers can still classify it with the k8serrors helpers.
 func (r *Reconciler) applyControlledOne(ctx context.Context,
 	st *nvcav1new.StorageRequest,
 	obj client.Object,
@@ -903,7 +950,7 @@ func (r *Reconciler) applyControlledOne(ctx context.Context,
 
 	op, err := controllerutil.CreateOrUpdate(ctx, r.Client, obj, func() error { return nil })
 	if err != nil {
-		return controllerutil.OperationResultNone, fmt.Errorf("create or update %s %s: %v",
+		return controllerutil.OperationResultNone, fmt.Errorf("create or update %s %s: %w",
 			obj.GetObjectKind().GroupVersionKind(), client.ObjectKeyFromObject(obj), err)
 	}
 	return op, nil

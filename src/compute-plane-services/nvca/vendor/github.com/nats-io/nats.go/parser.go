@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-// SPDX-License-Identifier: Apache-2.0
-
 // Copyright 2012-2023 The NATS Authors
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -433,6 +430,7 @@ func (nc *Conn) cloneMsgArg() {
 }
 
 const argsLenMax = 4
+const hdrArgsLenMax = 5
 
 func (nc *Conn) processMsgArgs(arg []byte) error {
 	// Use separate function for header based messages.
@@ -487,7 +485,7 @@ func (nc *Conn) processMsgArgs(arg []byte) error {
 // processHeaderMsgArgs is for a header based message.
 func (nc *Conn) processHeaderMsgArgs(arg []byte) error {
 	// Unroll splitArgs to avoid runtime/heap issues
-	a := [argsLenMax][]byte{}
+	a := [hdrArgsLenMax][]byte{}
 	args := a[:0]
 	start := -1
 	for i, b := range arg {
