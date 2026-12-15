@@ -178,6 +178,7 @@ func TestCachedirCredentialAliasThroughProcessRoot(t *testing.T) {
 		{"HF_TOKEN_PATH=/work/login/auth.bin", true, false},
 		{"HF_TOKEN_PATH=/work/missing", false, false},
 		{"HF_HOME=/opt/nvsnap/model", false, false},
+		{"HF_HOME=/work/login/../../opt/nvsnap/model", false, true},
 	} {
 		t.Run(tc.env, func(t *testing.T) {
 			a, _ := fallbackAgent(t)
@@ -185,12 +186,15 @@ func TestCachedirCredentialAliasThroughProcessRoot(t *testing.T) {
 			pod := hostilePod(t, nil, func(string) {})
 			dir := filepath.Join(fakeProcs(t, pod, []string{tc.env}), "100")
 			root := filepath.Join(dir, "root")
-			plant(t, filepath.Join(root, "opt/nvsnap/model/auth.bin"), hostileToken)
-			plant(t, filepath.Join(root, "opt/nvsnap/model/data/auth.bin"), hostileToken)
+			plant(t, filepath.Join(root, "opt", "nvsnap", "model", "auth.bin"), hostileToken)
+			// The kernel follows login before "..", landing under
+			// /opt/nvsnap/opt instead of the clean model path.
+			plant(t, filepath.Join(root, "opt", "nvsnap", "opt", "nvsnap", "model", "token"), hostileToken)
+			plant(t, filepath.Join(root, "opt", "nvsnap", "model", "data", "auth.bin"), hostileToken)
 			if err := os.MkdirAll(filepath.Join(root, "work"), 0o700); err != nil {
 				t.Fatal(err)
 			}
-			if err := os.Symlink("/opt/nvsnap/model/data", filepath.Join(root, "work/login")); err != nil {
+			if err := os.Symlink("/opt/nvsnap/model/data", filepath.Join(root, "work", "login")); err != nil {
 				t.Fatal(err)
 			}
 			if err := os.Remove(filepath.Join(dir, "cwd")); err != nil {
@@ -253,11 +257,11 @@ func TestCachedirLauncherCredentialAliasAfterExec(t *testing.T) {
 			}
 			dir := filepath.Join(fakeProcs(t, pod, []string{"OTHER=1"}), "100")
 			root := filepath.Join(dir, "root")
-			plant(t, filepath.Join(root, "opt/nvsnap/model/auth.bin"), hostileToken)
+			plant(t, filepath.Join(root, "opt", "nvsnap", "model", "auth.bin"), hostileToken)
 			if err := os.MkdirAll(filepath.Join(root, "launcher"), 0o700); err != nil {
 				t.Fatal(err)
 			}
-			if err := os.Symlink("/opt/nvsnap/model", filepath.Join(root, "launcher/login")); err != nil {
+			if err := os.Symlink("/opt/nvsnap/model", filepath.Join(root, "launcher", "login")); err != nil {
 				t.Fatal(err)
 			}
 			var st unix.Statx_t
