@@ -1564,7 +1564,9 @@ func TestPendingLoneMark_FailedDisposal(t *testing.T) {
 			c.attempted.Store(uid, &pendingLoneMark{record: rec, group: idKey, at: rec.At})
 			var reads, restores atomic.Int32
 			kc.PrependReactor("get", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
-				if reads.Add(1) == 2 {
+				// Evidence collection can read the pod before disposal.
+				// Target the first read after the failure is recorded.
+				if recordData(kc, name)[groupRestoreFailuresKey] == "1" && reads.Add(1) == 1 {
 					return true, nil, apierrors.NewInternalError(errors.New("failed disposal read"))
 				}
 				return false, nil, nil
@@ -1589,7 +1591,7 @@ func TestPendingLoneMark_FailedDisposal(t *testing.T) {
 				return pending
 			})
 			first, ok := c.restoredRecordOf(uid)
-			if !ok || !first.Failed || reads.Load() != 2 || recordData(kc, name)[groupRestoreFailuresKey] != "1" {
+			if !ok || !first.Failed || !first.UnmarkedFailure || reads.Load() != 1 || recordData(kc, name)[groupRestoreFailuresKey] != "1" {
 				t.Fatalf("failed disposal not reproduced, record=%v reads=%d state=%v", first, reads.Load(), recordData(kc, name))
 			}
 			if restart {
@@ -1603,7 +1605,7 @@ func TestPendingLoneMark_FailedDisposal(t *testing.T) {
 			waitFor(func() bool { _, ok := c.restoredRecordOf(uid); return !ok || restores.Load() != 0 })
 			there, marked, deleting := podState(kc, p.Namespace, p.Name, uid)
 			_, recorded := c.restoredRecordOf(uid)
-			if there && !deleting || marked || recorded || restores.Load() != 0 || recordData(kc, name)[groupRestoreFailuresKey] != "1" || reads.Load() > 6 {
+			if there && !deleting || marked || recorded || restores.Load() != 0 || recordData(kc, name)[groupRestoreFailuresKey] != "1" || reads.Load() > 5 {
 				t.Fatalf("stale worker present=%v marked=%v deleting=%v recorded=%v restores=%d reads=%d failures=%s", there, marked, deleting, recorded, restores.Load(), reads.Load(), recordData(kc, name)[groupRestoreFailuresKey])
 			}
 		})
