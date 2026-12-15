@@ -814,7 +814,9 @@ func TestLoneRestore_RegrantsBeforeRestoring(t *testing.T) {
 		t.Errorf("%d registries opened", opened.Load())
 	}
 	// The keeper waits for the process; with none here it revokes.
-	deadline := time.Now().Add(6 * time.Second)
+	// The keeper can use the full three two-second TTLs before
+	// revocation. Allow time for that and the subsequent cleanup.
+	deadline := time.Now().Add(9 * time.Second)
 	for f.live(idLease) && time.Now().Before(deadline) {
 		time.Sleep(50 * time.Millisecond)
 	}
