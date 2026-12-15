@@ -686,7 +686,21 @@ static void afo_reopen(void)
         dup2(afo_num[i], 800 + i);
     }
 }
-static void afo_before(void) { if (afo_arm == 3) afo_reopen(); else afo_handler(1); }
+/* Both processes reuse the event number for the same application open.
+ * Wait here until the parent has retired its event and installed the alias. */
+static int afo_ready[2];
+static volatile int afo_match;
+static void afo_before(void)
+{
+    if (afo_arm == 4) {
+        char b;
+        int e = afo_num[0];
+        close(afo_ready[1]);
+        if (read(afo_ready[0], &b, 1) != 1 || dup2(ev_libcuda_fd, e) != e) _exit(4);
+        afo_match = syscall(SYS_kcmp, getpid(), getppid(), KCMP_FILE, e, e) == 0;
+    } else if (afo_arm == 3) afo_reopen();
+    else afo_handler(1);
+}
 static void afo_after(void) { afo_handler(2); }
 __attribute__((constructor(101))) static void afo_register_first(void) { pthread_atfork(NULL, NULL, afo_before); }
 
@@ -2084,6 +2098,40 @@ int main(int argc, char **argv)
                afo_num[2], o, WIFEXITED(st) ? WEXITSTATUS(st) : 128 + WTERMSIG(st));
         return 0;
     }
+    if (!strcmp(c, "afoalias")) {
+        char dir[] = "/tmp/gsevXXXXXX";
+        if (ev_setup(dir)) return 3;
+        start_ctl();
+        struct rm_fabric_import fp = { .pOsEvent = (uint64_t)-1 };
+        struct rm_alloc a = { .hRoot = 7, .hClass = NV00F9_MEMORY_FABRIC_IMPORT_V2, .pAllocParms = (uint64_t)(uintptr_t)&fp };
+        ioctl(ev_libcuda_fd, NV_IOC(NV_ESC_RM_ALLOC, struct rm_alloc), &a);
+        int e = (int)(long long)fp.pOsEvent, res[2];
+        if (e < 3 || e == ev_libcuda_fd || pipe(afo_ready) || pipe(res)) return 3;
+        settled_count();
+        afo_num[0] = e;
+        afo_arm = 4;
+        pid_t k = fork();
+        if (k < 0) return 3;
+        if (!k) {
+            /* Shared file position also proves identity with kcmp denied.
+             * ev_setup uses a regular file as the fake device. */
+            int kept = lseek(ev_libcuda_fd, 42, SEEK_SET) == 42 && lseek(e, 0, SEEK_CUR) == 42;
+            char o[80];
+            snprintf(o, sizeof(o), "parent_match=%d child_kept_alias=%d", afo_match, kept);
+            (void)!write(res[1], o, strlen(o) + 1);
+            _exit(0);
+        }
+        afo_arm = 0;
+        close(res[1]);
+        retire_all();
+        if (fcntl(e, F_GETFD) >= 0 || errno != EBADF || dup2(ev_libcuda_fd, e) != e ||
+            write(afo_ready[1], "x", 1) != 1) return 3;
+        char o[80] = "";
+        int st = 0;
+        if (child_line(k, res[0], o, sizeof(o), 10, &st) < 0 || st != 0) return 3;
+        printf("%s\n", o);
+        return 0;
+    }
     if (!strcmp(c, "afoopen")) {
         /* The app's atfork child handler, run before the shim's, opens
          * the lease holder's pidfd at the lease's number, the GPU device
@@ -3238,6 +3286,16 @@ class ImportKeeper(unittest.TestCase):
             out = self.probe("atforkorder", order)
             self.assertEqual(out.get("child_pipes_kept"), "3/3", "%s: %s" % (order, out))
             self.assertEqual(out.get("exec_status"), "0", "%s: the exec'd shell lost a pipe: %s" % (order, out))
+
+    def test_atfork_keeps_app_open_aliased_in_parent_and_child(self):
+        """After fork the parent retires its event. Both it and an earlier
+        child handler then dup the same application open of that device onto
+        the event number. Even a matching parent cannot authorize a close."""
+        for env in ("none", "nokcmp"):
+            with self.subTest(env=env):
+                out = self.probe("afoalias", env)
+                self.assertEqual(out.get("parent_match"), "1" if env == "none" else "0", out)
+                self.assertEqual(out.get("child_kept_alias"), "1", out)
 
     def test_an_app_atfork_handler_that_reopens_the_shims_files_keeps_its_own(self):
         """An app's atfork child handler, run before the shim's, opens a
