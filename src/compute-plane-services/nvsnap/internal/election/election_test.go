@@ -377,7 +377,7 @@ func TestSpecIdentity(t *testing.T) {
 // The write may have landed even on an API error. No retry may expire
 // another election, delete a lease or lose its bound UID.
 func TestLeaseElector_ExpireRefused(t *testing.T) {
-	for _, fault := range []string{"ok", "503-401", "409", "500", "notfound", "replace", "persistent"} {
+	for _, fault := range []string{"ok", "503-401", "409", "500", "notfound", "bind-notfound", "replace", "persistent"} {
 		t.Run(fault, func(t *testing.T) {
 			ctx := context.Background()
 			p := modelPod("leader")
@@ -390,7 +390,7 @@ func TestLeaseElector_ExpireRefused(t *testing.T) {
 			if _, _, err := e.Elect(ctx, hash, modelPod("")); err != nil {
 				t.Fatal(err)
 			}
-			if fault != "ok" {
+			if fault != "ok" && fault != "bind-notfound" {
 				if err := e.VerifyStamp(ctx, p, hash, "9.0"); err != nil {
 					t.Fatal(err)
 				}
@@ -406,14 +406,14 @@ func TestLeaseElector_ExpireRefused(t *testing.T) {
 					return true, nil, apierrors.NewInternalError(errors.New("read failed"))
 				case writes > 0 && fault == "503-401":
 					return true, nil, apierrors.NewUnauthorized("read failed")
-				case writes > 0 && fault == "notfound":
+				case writes > 0 && fault == "notfound", writes == 1 && reads == 2 && fault == "bind-notfound":
 					return true, nil, apierrors.NewNotFound(gr, name)
 				}
 				return false, nil, nil
 			})
 			k.PrependReactor("update", "leases", func(a k8stesting.Action) (bool, runtime.Object, error) {
 				writes++
-				if fault == "ok" {
+				if fault == "ok" || fault == "bind-notfound" && writes > 1 {
 					return false, nil, nil
 				}
 				if fault == "persistent" {
@@ -439,7 +439,7 @@ func TestLeaseElector_ExpireRefused(t *testing.T) {
 			}
 			for range events {
 				err := e.ExpireRefused(ctx, p, hash)
-				if (err == nil) != (fault == "ok" || fault == "409") {
+				if (err == nil) != (fault == "ok" || fault == "409" || fault == "bind-notfound") {
 					t.Fatalf("unexpected result: %v", err)
 				}
 			}
