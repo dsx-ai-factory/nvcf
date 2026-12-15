@@ -5,9 +5,13 @@ package agent
 
 import (
 	"context"
+	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"testing"
 
+	"golang.org/x/sys/unix"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -151,5 +155,71 @@ func TestCachedirChecksLauncherConfig(t *testing.T) {
 	servePod(t, a, pod)
 	if _, err := a.cachedirCapturePrecheck(ctx, pod); err == nil {
 		t.Error("lost the launcher credential after exec")
+	}
+}
+
+// The credential's public path is outside the volume. Its unremarkably
+// named file can still be in the model tree through an external link.
+func TestCachedirCredentialAliasThroughProcessRoot(t *testing.T) {
+	defer func(r, p string) { cachedirPodsRoot, cachedirProcRoot = r, p }(cachedirPodsRoot, cachedirProcRoot)
+	for _, tc := range []struct {
+		env             string
+		private, denied bool
+	}{
+		{"HF_TOKEN_PATH=/work/login/auth.bin", false, true},
+		{"HF_STORED_TOKENS_PATH=login/auth.bin", false, true},
+		{"NETRC=login/../auth.bin", false, true},
+		{"HOME=/work/login", false, true},
+		{"XDG_CONFIG_HOME=login", false, true},
+		{"GH_CONFIG_DIR=/work/login", false, true},
+		{"AWS_CONFIG_FILE=/work/login/auth.bin", false, true},
+		{"NGC_CLI_HOME=/work/login", false, true},
+		{"KUBECONFIG=/private/config:/work/login/auth.bin", false, true},
+		{"HF_TOKEN_PATH=/work/login/auth.bin", true, false},
+		{"HF_TOKEN_PATH=/work/missing", false, false},
+		{"HF_HOME=/opt/nvsnap/model", false, false},
+	} {
+		t.Run(tc.env, func(t *testing.T) {
+			a, _ := fallbackAgent(t)
+			a.config.RootfsCapture.PodCacheDir = "/opt/nvsnap"
+			pod := hostilePod(t, nil, func(string) {})
+			dir := filepath.Join(fakeProcs(t, pod, []string{tc.env}), "100")
+			root := filepath.Join(dir, "root")
+			plant(t, filepath.Join(root, "opt/nvsnap/model/auth.bin"), hostileToken)
+			plant(t, filepath.Join(root, "opt/nvsnap/model/data/auth.bin"), hostileToken)
+			if err := os.MkdirAll(filepath.Join(root, "work"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink("/opt/nvsnap/model/data", filepath.Join(root, "work/login")); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Remove(filepath.Join(dir, "cwd")); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink("/work", filepath.Join(dir, "cwd")); err != nil {
+				t.Fatal(err)
+			}
+			// Assign the real target's mount ID in the fake mount table.
+			// A private overmount uses the same device and a distinct ID.
+			var st unix.Statx_t
+			if err := unix.Statx(unix.AT_FDCWD, root, 0, unix.STATX_MNT_ID, &st); err != nil || st.Mask&unix.STATX_MNT_ID == 0 {
+				t.Fatalf("statx mount ID unavailable: %v", err)
+			}
+			id := strconv.FormatUint(st.Mnt_id, 10)
+			cache, extra := id, ""
+			if tc.private {
+				cache = strconv.FormatUint(st.Mnt_id+1, 10)
+				extra = id + " " + cache + " 8:2 /private /opt/nvsnap/model/data ro - ext4 /dev/sda1 ro\n"
+			}
+			plant(t, filepath.Join(dir, "mountinfo"), cache+" 1 8:2 /var/lib/kubelet/pods/"+string(pod.UID)+"/volumes/kubernetes.io~empty-dir/"+webhook.CacheDirVolumeName+" /opt/nvsnap rw - ext4 /dev/sda1 rw\n"+extra)
+			servePod(t, a, pod)
+			again, err := a.cachedirCapturePrecheck(t.Context(), pod)
+			if again || (err != nil) != tc.denied {
+				t.Fatalf("credential alias refusal = %v, retry = %v, want refusal = %v", err, again, tc.denied)
+			}
+			if err != nil && (strings.Contains(err.Error(), "auth.bin") || strings.Contains(err.Error(), "/work")) {
+				t.Error("refusal exposes the credential path")
+			}
+		})
 	}
 }
