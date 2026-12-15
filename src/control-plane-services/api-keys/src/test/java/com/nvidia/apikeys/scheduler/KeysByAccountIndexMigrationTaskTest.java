@@ -23,9 +23,11 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.inOrder;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -40,10 +42,12 @@ import com.nvidia.apikeys.persistance.dao.KeysByAccountIndexMigrationDao;
 import com.nvidia.apikeys.persistance.dao.RowUpdateLockDao;
 import com.nvidia.apikeys.persistance.models.KeyByOwnerAndAccountAndServiceModel;
 import com.nvidia.apikeys.persistance.models.KeyByOwnerAndServiceModel;
+import com.nvidia.apikeys.persistance.models.OwnerStatusByAccountModel;
 import com.nvidia.apikeys.services.ServicesService;
 import com.nvidia.apikeys.vo.KeyByOwnerAndAccountAndServiceVo;
 import com.nvidia.apikeys.vo.KeyByOwnerAndServiceVo;
 import com.nvidia.apikeys.vo.KeyOwnerType;
+import com.nvidia.apikeys.vo.KeyOwnerStatus;
 import com.nvidia.boot.jwt.services.mapping.EncryptedModelConverter;
 import com.nvidia.boot.migration.notification.service.DataMigration;
 import io.micrometer.prometheusmetrics.PrometheusConfig;
@@ -52,8 +56,10 @@ import io.opentelemetry.api.OpenTelemetry;
 import java.nio.ByteBuffer;
 import java.time.Clock;
 import java.time.Duration;
+import java.time.Instant;
 import java.time.ZoneOffset;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -106,7 +112,8 @@ class KeysByAccountIndexMigrationTaskTest {
 
         assertThat(migration).isNotNull();
         assertThat(migration.keyspace()).isEqualTo("nvcf_api_keys");
-        assertThat(migration.newTables()).containsExactly("keys_by_owner_and_account_and_service");
+        assertThat(migration.newTables()).containsExactlyInAnyOrder(
+                "keys_by_owner_and_account_and_service", "owner_status_by_account");
         assertThat(migration.newColumns()).containsExactlyInAnyOrder(
                 "keys.nca_id", "keys_by_owner_and_service.nca_id");
         assertThat(migration.requiresTables()).containsExactlyInAnyOrder(
@@ -164,9 +171,11 @@ class KeysByAccountIndexMigrationTaskTest {
     void retryContinuesFromTheSamePageWithoutSkippingRows() {
         var nextPage = ByteBuffer.wrap(new byte[] {1});
         var staticRow = KeyByOwnerAndServiceModel.builder()
-                .ownerType(KeyOwnerType.USER).ownerId("owner").build();
+                .ownerType(KeyOwnerType.USER).ownerId("owner").ownerStatus(KeyOwnerStatus.ACTIVE).build();
         when(dao.ownerPage(null, 500))
-                .thenReturn(new Page<>(List.of(new TimedRow<>(staticRow, 0)), nextPage));
+                .thenReturn(new Page<>(List.of(new TimedRow<>(staticRow, 0, Map.of("owner_status", 123L))), nextPage));
+        when(dao.ownerStatus(any())).thenReturn(Optional.of(new TimedRow<>(
+                ownerStatus(KeyOwnerStatus.ACTIVE), 123)));
         when(dao.ownerPage(nextPage, 500))
                 .thenThrow(new IllegalStateException("temporary fetch failure"))
                 .thenReturn(new Page<>(List.of(), null));
@@ -339,6 +348,87 @@ class KeysByAccountIndexMigrationTaskTest {
         assertThat(scrape).contains("nvcf_api_keys_keys_by_account_index_copy_keys_total{result=\"orphan\"} 0.0");
         assertThat(scrape).contains("nvcf_api_keys_keys_by_account_index_copy_runs_total{outcome=\"failed\"} 0.0");
         assertThat(scrape).contains("nvcf_api_keys_keys_by_account_index_copy_completed 0.0");
+        assertThat(scrape).contains("nvcf_api_keys_owner_status_by_account_copy_total{result=\"copied\"} 0.0");
+    }
+
+    @Test
+    void statusOnlyOwnerIsCopiedAndBlocksMarkerUntilVerifiedClean() {
+        statusPage(KeyOwnerStatus.SUSPENDED);
+        when(dao.ownerStatus(any())).thenReturn(Optional.empty(),
+                Optional.of(new TimedRow<>(ownerStatus(KeyOwnerStatus.SUSPENDED), 123)));
+
+        task.runUnchecked(() -> { });
+
+        verify(dao).copyOwnerStatus(argThat(model ->
+                model.getNcaId().equals("configured-nca") && model.getOwnerId().equals("owner")
+                        && model.getOwnerStatus() == KeyOwnerStatus.SUSPENDED
+                        && model.getUpdatedAt().equals(Instant.EPOCH)), eq(123L));
+        verify(markers, never()).markCompleted(anyString(), anyString(), any());
+        assertThat(statusResult("copied")).isEqualTo(1);
+    }
+
+    @Test
+    void newerAccountStatusSurvivesRetryAndAllowsCompletion() {
+        statusPage(KeyOwnerStatus.SUSPENDED);
+        when(dao.ownerStatus(any())).thenReturn(Optional.of(new TimedRow<>(ownerStatus(KeyOwnerStatus.ACTIVE), 124)));
+        when(markers.markCompleted(anyString(), anyString(), any())).thenReturn(true);
+
+        task.runUnchecked(() -> { });
+
+        verify(dao, never()).copyOwnerStatus(any(), anyLong());
+        verify(markers).markCompleted("keys_by_account_index_copy", "completed", TEST_TIME);
+        assertThat(statusResult("already_copied")).isEqualTo(2);
+    }
+
+    @Test
+    void unverifiedStatusCopyBlocksSharedMarker() {
+        statusPage(KeyOwnerStatus.SUSPENDED);
+
+        task.runUnchecked(() -> { });
+
+        assertThat(statusResult("retry")).isEqualTo(1);
+        verify(markers, never()).markCompleted(anyString(), anyString(), any());
+    }
+
+    @Test
+    void missingLegacyStatusDoesNotBecomeActiveOrAllowCompletion() {
+        statusPage(null);
+
+        task.runUnchecked(() -> { });
+
+        assertThat(statusResult("failed")).isEqualTo(1);
+        verify(dao, never()).copyOwnerStatus(any(), anyLong());
+        verify(markers, never()).markCompleted(anyString(), anyString(), any());
+    }
+
+    @Test
+    void statusWriteFailureBlocksSharedMarker() {
+        statusPage(KeyOwnerStatus.SUSPENDED);
+        doThrow(new IllegalStateException("unavailable"))
+                .when(dao).copyOwnerStatus(any(), anyLong());
+
+        task.runUnchecked(() -> { });
+
+        assertThat(statusResult("failed")).isEqualTo(1);
+        verify(markers, never()).markCompleted(anyString(), anyString(), any());
+    }
+
+    private void statusPage(KeyOwnerStatus status) {
+        var model = KeyByOwnerAndServiceModel.builder().ownerType(KeyOwnerType.USER)
+                .ownerId("owner").ownerStatus(status).build();
+        when(dao.ownerPage(null, 500)).thenReturn(new Page<>(List.of(
+                new TimedRow<>(model, 0, Map.of("owner_status", 123L))), null));
+        when(dao.accountPage(null, 500)).thenReturn(new Page<>(List.of(), null));
+    }
+
+    private OwnerStatusByAccountModel ownerStatus(KeyOwnerStatus status) {
+        return OwnerStatusByAccountModel.builder().ncaId("configured-nca")
+                .ownerType(KeyOwnerType.USER).ownerId("owner").ownerStatus(status).build();
+    }
+
+    private double statusResult(String result) {
+        return registry.get("nvcf_api_keys_owner_status_by_account_copy_total")
+                .tag("result", result).counter().count();
     }
 
     private void emptyPages() {

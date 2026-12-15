@@ -37,14 +37,18 @@ import com.nvidia.apikeys.facade.AdminFacade;
 import com.nvidia.apikeys.persistance.dao.KeysByAccountIndexMigrationDao.TimedRow;
 import com.nvidia.apikeys.persistance.dao.KeysByAccountIndexMigrationDao;
 import com.nvidia.apikeys.persistance.dao.KeysDao;
+import com.nvidia.apikeys.persistance.dao.OwnerStatusByAccountDao;
 import com.nvidia.apikeys.persistance.dao.RowUpdateLockDao;
 import com.nvidia.apikeys.persistance.models.KeyByOwnerAndAccountAndServiceModel;
 import com.nvidia.apikeys.persistance.models.KeyByOwnerAndServiceModel;
 import com.nvidia.apikeys.persistance.models.KeyModel;
+import com.nvidia.apikeys.persistance.models.OwnerStatusByAccountModel;
 import com.nvidia.apikeys.services.ServicesService;
 import com.nvidia.apikeys.vo.KeyByOwnerAndAccountAndServiceVo;
 import com.nvidia.apikeys.vo.KeyByOwnerAndServiceVo;
 import com.nvidia.apikeys.vo.KeyStatus;
+import com.nvidia.apikeys.vo.KeyOwnerStatus;
+import com.nvidia.apikeys.vo.KeyOwnerType;
 import com.nvidia.apikeys.vo.KeyVo;
 import com.nvidia.boot.jwt.services.mapping.EncryptedModelConverter;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
@@ -90,6 +94,8 @@ class KeysByAccountIndexMigrationIntegrationTest {
     private KeysByAccountIndexMigrationDao dao;
     @Autowired
     private KeysDao keysDao;
+    @Autowired
+    private OwnerStatusByAccountDao ownerStatuses;
     @Autowired
     private RowUpdateLockDao markers;
     @Autowired
@@ -166,6 +172,9 @@ class KeysByAccountIndexMigrationIntegrationTest {
         assertThat(credentialAfter.model().getNcaId()).isEqualTo(savedNcaId);
         assertThat(credentialAfter.model().getKeyDetails()).isEqualTo(credentialBefore.getKeyDetails());
         assertThat(credentialAfter.timestamp()).isEqualTo(timestamp);
+        var status = ownerStatuses.getAccountStatus(savedNcaId, source.getOwnerType(), source.getOwnerId()).orElseThrow();
+        assertThat(status.getOwnerStatus()).isEqualTo(KeyOwnerStatus.SUSPENDED);
+        assertThat(dao.ownerStatus(status).orElseThrow().timestamp()).isEqualTo(timestamp + 10000);
         assertThat(completed()).isFalse();
 
         task.runUnchecked(() -> { });
@@ -293,6 +302,80 @@ class KeysByAccountIndexMigrationIntegrationTest {
     }
 
     @Test
+    void backfillsSuspensionWithoutKeysIntoConfiguredAccount() {
+        session.execute("UPDATE keys_by_owner_and_service USING TIMESTAMP ? SET owner_status=? "
+                + "WHERE owner_type=? AND owner_id=?", timestamp, "SUSPENDED", "USER", "status-only");
+
+        task(dao).runUnchecked(() -> { });
+
+        assertThat(ownerStatuses.getEffectiveStatus(savedNcaId, KeyOwnerType.USER, "status-only", "new-issuer"))
+                .isEqualTo(KeyOwnerStatus.SUSPENDED);
+        var status = ownerStatuses.getAccountStatus(savedNcaId, KeyOwnerType.USER, "status-only").orElseThrow();
+        assertThat(status.getUpdatedAt()).isEqualTo(Instant.ofEpochMilli(timestamp / 1000));
+        assertThat(completed()).isFalse();
+        task(dao).runUnchecked(() -> { });
+        assertThat(completed()).isTrue();
+    }
+
+    @Test
+    void backfillsEveryDiscoveredAccountAndCoversIssuersWithoutExistingKeys() {
+        var first = source().toBuilder().ncaId("account-a").ncaIdInDetails("account-a")
+                .ownerStatus(KeyOwnerStatus.SUSPENDED).build();
+        var second = first.toBuilder().ncaId("account-b").ncaIdInDetails("account-b")
+                .issuerServiceId("other-issuer").keyId("other-key").keyHash("other-hash").build();
+        seed(first, true);
+        seed(second, true);
+
+        task(dao).runUnchecked(() -> { });
+
+        for (var ncaId : Set.of("account-a", "account-b")) {
+            assertThat(ownerStatuses.getEffectiveStatus(ncaId, first.getOwnerType(), first.getOwnerId(), "new-issuer"))
+                    .isEqualTo(KeyOwnerStatus.SUSPENDED);
+        }
+        assertThat(ownerStatuses.getEffectiveStatus("unrelated-account", first.getOwnerType(), first.getOwnerId(),
+                "new-issuer")).isEqualTo(KeyOwnerStatus.ACTIVE);
+        task(dao).runUnchecked(() -> { });
+        assertThat(completed()).isTrue();
+    }
+
+    @Test
+    void staleStatusBackfillCannotOverwriteConcurrentAccountReactivation() {
+        var source = source().toBuilder().ownerStatus(KeyOwnerStatus.SUSPENDED).build();
+        seed(source, true);
+        var racing = spy(dao);
+        doAnswer(call -> {
+            OwnerStatusByAccountModel target = call.getArgument(0);
+            dao.copyOwnerStatus(target.toBuilder().ownerStatus(KeyOwnerStatus.ACTIVE).build(), timestamp + 10);
+            return call.callRealMethod();
+        }).when(racing).copyOwnerStatus(any(), anyLong());
+
+        task(racing).runUnchecked(() -> { });
+        task(dao).runUnchecked(() -> { });
+
+        assertThat(ownerStatuses.getEffectiveStatus(savedNcaId, source.getOwnerType(), source.getOwnerId(),
+                source.getIssuerServiceId())).isEqualTo(KeyOwnerStatus.ACTIVE);
+        assertThat(completed()).isTrue();
+    }
+
+    @Test
+    void laterLegacySuspensionIsPickedUpOnRetry() {
+        var source = source();
+        seed(source, true);
+        task(dao).runUnchecked(() -> { });
+        session.execute("UPDATE keys_by_owner_and_service USING TIMESTAMP ? SET owner_status=? "
+                + "WHERE owner_type=? AND owner_id=?", timestamp + 10, "SUSPENDED",
+                source.getOwnerType().name(), source.getOwnerId());
+
+        task(dao).runUnchecked(() -> { });
+
+        assertThat(ownerStatuses.getEffectiveStatus(savedNcaId, source.getOwnerType(), source.getOwnerId(),
+                "new-issuer")).isEqualTo(KeyOwnerStatus.SUSPENDED);
+        assertThat(completed()).isFalse();
+        task(dao).runUnchecked(() -> { });
+        assertThat(completed()).isTrue();
+    }
+
+    @Test
     void unknownIssuerAndLegacyOnlyPartialCreateAreCopiedWithoutFabricatingCredential() {
         var source = source().toBuilder().issuerServiceId("unregistered-issuer").build();
         seed(source, false);
@@ -387,6 +470,10 @@ class KeysByAccountIndexMigrationIntegrationTest {
         var key = KEY_VO_1.toBuilder().ncaId(properties.getNcaId()).build();
         keysDao.create(key, KEY_OWNER_VO_1);
         var task = task(dao);
+        task.runUnchecked(() -> { });
+        assertThat(ownerStatuses.getAccountStatus(properties.getNcaId(), key.getOwnerType(), key.getOwnerId()))
+                .isPresent();
+        assertThat(completed()).isFalse();
         task.runUnchecked(() -> { });
         assertThat(completed()).isTrue();
 

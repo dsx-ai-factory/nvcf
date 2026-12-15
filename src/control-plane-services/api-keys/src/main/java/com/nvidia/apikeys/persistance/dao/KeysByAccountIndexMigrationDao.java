@@ -24,6 +24,7 @@ import com.datastax.oss.driver.api.core.cql.SimpleStatement;
 import com.nvidia.apikeys.persistance.models.KeyByOwnerAndAccountAndServiceModel;
 import com.nvidia.apikeys.persistance.models.KeyByOwnerAndServiceModel;
 import com.nvidia.apikeys.persistance.models.KeyModel;
+import com.nvidia.apikeys.persistance.models.OwnerStatusByAccountModel;
 import com.nvidia.apikeys.persistance.repositories.KeyByOwnerAndAccountAndServiceRepository;
 import com.nvidia.apikeys.persistance.repositories.KeyByOwnerAndServiceRepository;
 import com.nvidia.apikeys.persistance.repositories.KeyRepository;
@@ -76,6 +77,8 @@ public class KeysByAccountIndexMigrationDao {
                         + ", " + KeyByOwnerAndServiceModel.COLUMN_DELETES_AT
                         + ", " + KeyByOwnerAndServiceModel.COLUMN_KEY_STATUS
                         + ", " + KeyByOwnerAndServiceModel.COLUMN_KEY_DETAILS
+                        + ", WRITETIME(" + KeyByOwnerAndServiceModel.COLUMN_OWNER_STATUS + ") AS wt_"
+                        + KeyByOwnerAndServiceModel.COLUMN_OWNER_STATUS
                         + ", WRITETIME(" + KeyByOwnerAndServiceModel.COLUMN_NCA_ID + ") AS wt_"
                         + KeyByOwnerAndServiceModel.COLUMN_NCA_ID
                         + ", WRITETIME(" + KeyByOwnerAndServiceModel.COLUMN_EXPIRES_AT + ") AS wt_"
@@ -185,6 +188,30 @@ public class KeysByAccountIndexMigrationDao {
         traced("assign-nca", () -> keyRepository.setNcaIdAtTimestamp(hash, ncaId, timestamp));
     }
 
+    public Optional<TimedRow<OwnerStatusByAccountModel>> ownerStatus(OwnerStatusByAccountModel model) {
+        var query = SimpleStatement.builder("SELECT " + OwnerStatusByAccountModel.COLUMN_NCA_ID
+                        + ", " + OwnerStatusByAccountModel.COLUMN_OWNER_TYPE
+                        + ", " + OwnerStatusByAccountModel.COLUMN_OWNER_ID
+                        + ", " + OwnerStatusByAccountModel.COLUMN_OWNER_STATUS
+                        + ", " + OwnerStatusByAccountModel.COLUMN_CREATED_AT
+                        + ", " + OwnerStatusByAccountModel.COLUMN_UPDATED_AT
+                        + ", WRITETIME(" + OwnerStatusByAccountModel.COLUMN_OWNER_STATUS + ") AS wt_"
+                        + OwnerStatusByAccountModel.COLUMN_OWNER_STATUS + " FROM "
+                        + OwnerStatusByAccountModel.TABLE_NAME
+                        + " WHERE " + OwnerStatusByAccountModel.COLUMN_NCA_ID + "=?"
+                        + " AND " + OwnerStatusByAccountModel.COLUMN_OWNER_TYPE + "=?"
+                        + " AND " + OwnerStatusByAccountModel.COLUMN_OWNER_ID + "=?")
+                .addPositionalValues(model.getNcaId(), model.getOwnerType().name(), model.getOwnerId())
+                .setConsistencyLevel(DefaultConsistencyLevel.LOCAL_QUORUM).setIdempotence(true).build();
+        return Optional.ofNullable(traced("read-owner-status", () -> session.execute(query).one()))
+                .map(row -> map(row, OwnerStatusByAccountModel.class));
+    }
+
+    public void copyOwnerStatus(OwnerStatusByAccountModel model, long timestamp) {
+        traced("copy-owner-status", () -> template.insert(model,
+                InsertOptions.builder().timestamp(timestamp).withInsertNulls(false).idempotent(true).build()));
+    }
+
     private <T> Page<T> page(String cql, ByteBuffer pagingState, int pageSize, Class<T> type) {
         var query = SimpleStatement.builder(cql)
                 .setPageSize(pageSize)
@@ -209,7 +236,11 @@ public class KeysByAccountIndexMigrationDao {
                 .map(column -> column.getName().asInternal())
                 .filter(column -> column.startsWith("wt_") && !row.isNull(column))
                 .forEach(column -> writeTimes.put(column.substring(3), row.getLong(column)));
-        var timestamp = writeTimes.values().stream().mapToLong(Long::longValue).max().orElse(0);
+        // Static owner updates must not promote stale key cells to a newer timestamp.
+        var timestamp = writeTimes.entrySet().stream()
+                .filter(entry -> type != KeyByOwnerAndServiceModel.class
+                        || !entry.getKey().equals(KeyByOwnerAndServiceModel.COLUMN_OWNER_STATUS))
+                .mapToLong(Map.Entry::getValue).max().orElse(0);
         return new TimedRow<>(template.getConverter().read(type, row), timestamp, Map.copyOf(writeTimes));
     }
 
