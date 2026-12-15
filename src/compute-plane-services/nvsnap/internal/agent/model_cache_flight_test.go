@@ -784,7 +784,7 @@ func TestSingleFlightExclusiveVolume(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer helper.Close()
+	defer func() { _ = helper.Close() }()
 	try := func() error { return syscall.Flock(int(helper.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) }
 	if err := try(); err != nil {
 		t.Fatal(err)
@@ -812,5 +812,26 @@ func TestSingleFlightExclusiveVolume(t *testing.T) {
 			t.Fatalf("volume after cancellation: %v", err)
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// The new holder can die after acquiring the Lease but before clearing its
+// partial stream and flipping its plan. A restarted agent has no flight.
+func TestSingleFlightInterruptedTakeover(t *testing.T) {
+	kube := fake.NewSimpleClientset()
+	a := newFlightNode(t, kube, "a", map[string]string{})
+	p := flightPod(t, "pa", "a", "ua")
+	addPod(t, kube, p)
+	write(t, a.volume(p, "ngc-models"), "partial.bin", "half")
+	if err := modelcache.WritePlan(a.c.store.KeyDir(keyOf(p)), string(p.UID), modelcache.PlanWait); err != nil {
+		t.Fatal(err)
+	}
+	leaseWithFeeds(t, kube, keyOf(p), "a/ua", nil)
+	a.c.tick(context.Background())
+	if got := a.plan(p); got != modelcache.PlanWait {
+		t.Fatalf("plan %q for interrupted stream", got)
+	}
+	if a.c.holds(context.Background(), keyOf(p), "a/ua") {
+		t.Fatal("interrupted takeover kept the Lease")
 	}
 }

@@ -829,6 +829,11 @@ func TestModelCacheWaitPlanThatGoesAwayStopsTheStreamFirst(t *testing.T) {
 func TestModelCacheLeavesTheVolumeToAStreamThatHasNotStopped(t *testing.T) {
 	t.Setenv(modelcache.PodUIDEnv, testUID)
 	cache, to, sig := t.TempDir(), t.TempDir(), t.TempDir()
+	writer, err := modelcache.LockVolume(to)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = writer.Close() }()
 	heartbeat(t, cache, modelcache.StreamingFileOf(testUID)) // never stops
 	writePlan(t, cache, modelcache.PlanWait)
 	if err := os.WriteFile(filepath.Join(to, "partial.bin"), []byte("streamed so far"), 0o644); err != nil {
@@ -932,12 +937,12 @@ func TestModelCachePausedWriterKeepsItsVolume(t *testing.T) {
 				cache = cachedModel(t)
 			} else {
 				writePlan(t, cache, modelcache.PlanWait)
-				if err := os.WriteFile(filepath.Join(to, "partial.bin"), []byte("stream"), 0600); err != nil {
+				if err := os.WriteFile(filepath.Join(to, "partial.bin"), []byte("stream"), 0o600); err != nil {
 					t.Fatal(err)
 				}
 				if mode == "stale" {
 					hb := filepath.Join(cache, modelcache.StreamingFileOf(testUID))
-					if err := os.WriteFile(hb, nil, 0600); err != nil {
+					if err := os.WriteFile(hb, nil, 0o600); err != nil {
 						t.Fatal(err)
 					}
 					old := time.Now().Add(-time.Minute)
@@ -950,7 +955,7 @@ func TestModelCachePausedWriterKeepsItsVolume(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer writer.Close()
+			defer func() { _ = writer.Close() }()
 			if err := syscall.Flock(int(writer.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 				t.Fatal(err)
 			}
@@ -988,7 +993,7 @@ func TestModelCacheLateCompletionWins(t *testing.T) {
 	cache, to, sig := t.TempDir(), t.TempDir(), t.TempDir()
 	stop := heartbeat(t, cache, modelcache.StreamingFileOf(testUID))
 	writePlan(t, cache, modelcache.PlanWait)
-	if err := os.WriteFile(filepath.Join(to, "weights.bin"), []byte("finished"), 0600); err != nil {
+	if err := os.WriteFile(filepath.Join(to, "weights.bin"), []byte("finished"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	done := make(chan error, 1)
@@ -1009,5 +1014,32 @@ func TestModelCacheLateCompletionWins(t *testing.T) {
 	}
 	if code != 0 || err != nil || read(t, filepath.Join(to, "weights.bin")) != "finished" {
 		t.Fatalf("lost completed stream: code %d err %v", code, err)
+	}
+}
+
+func TestModelCacheVolumeHandoffRechecksPlan(t *testing.T) {
+	cache, to, sig := t.TempDir(), t.TempDir(), t.TempDir()
+	w := waitRules{uid: testUID, stale: time.Second, poll: time.Millisecond}
+	writePlan(t, cache, modelcache.PlanDownload)
+	writer, next, err := claimVolume(sig, cache, to, w, streamStopped, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = writer.Close()
+	if next != streamStopped {
+		t.Error("late download plan lost the cleanup of a partial stream")
+	}
+	sig = t.TempDir()
+	writePlan(t, cache, modelcache.PlanWait)
+	writer, err = modelcache.LockVolume(to)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = writer.Close() }()
+	if _, _, err := claimVolume(sig, cache, to, w, localCopy, 0); err == nil {
+		t.Fatal("took a busy stream")
+	}
+	if _, err := os.Stat(filepath.Join(sig, modelcache.SignalFile)); err != nil {
+		t.Error("late waiting stream was not signalled")
 	}
 }

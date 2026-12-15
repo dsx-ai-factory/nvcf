@@ -89,21 +89,18 @@ The agent writes each pod's plan into the key's directory, which the init mounts
 A `wait` plan can change to `download` (the holder failed, 5). The agent first stops writing the pod's volume and
 empties it, then writes the plan. The helper downloads into an empty volume.
 
-A helper that gives up on a stream (`--max-wait`, a stale heartbeat, or a `wait` plan that went away) writes
-`downloading` to the signal volume, and writes it again on every poll until it lands. It then waits, at most
-`--stop-wait` (600 s), for `.streaming-<pod uid>` to go stale. The agent stops that heartbeat only after its last write
-has returned. Only then does the helper empty the volume and download. If the heartbeat is still fresh after
-`--stop-wait` (a long file still copying), the helper exits with an error and leaves the volume as it is. The init's
-restart finds the plan and the volume and looks again.
+The agent and the helper take an exclusive Linux file lock on the download volume's root directory before
+writing. Both mount the same emptyDir. The agent locks it before publishing a wait plan and keeps it through the
+last write or takeover. The helper holds it while seeding, clearing or downloading. A process exit releases the
+lock, including a crash.
 
-A helper that gave up waiting for a plan writes `downloading` to the signal volume before its download writes
-anything. The agent writes no plan for such a pod, nor for a pod whose volume is not empty, and a stream already
-running checks the signal before each pass of writes and stops. A stream may have started after the helper decided
-to download, so after writing the signal the helper reads `.streaming-<pod uid>`. If it is fresh and the plan is not
-`download`, the helper waits for it to go stale, as above, and empties the volume before it downloads. A takeover
-(5) reads the signal after that heartbeat started and before it empties the volume. If the signal is there, the
-agent leaves the volume to the helper and releases the Lease. Either the agent sees the signal, or the helper starts
-only after the agent's last write or delete. The agent never writes into, or empties, a volume a download writes.
+When a helper gives up waiting for a stream, it signals `downloading` and retries a failed signal while waiting.
+It allows up to `--stop-wait` (600 s) for the heartbeat to go stale and the directory lock to become available.
+A pause can stop heartbeat updates while the agent still owns the directory. On timeout the helper leaves the
+volume intact and the init retries. Once it holds the lock, the helper rechecks the plan and completion marker.
+It uses a copy that finished in the meantime and clears a partial stream before downloading. If the agent restarts
+after taking the Lease but before switching the plan from `wait` to `download`, it releases the Lease and leaves
+the helper to finish this handoff.
 
 The helper knows its pod's uid from `NVSNAP_POD_UID`, a downward-API env var admission adds last to the wrapped init.
 Resolving the key strips exactly that entry, as it strips the wrapper's command and mounts. Admission does not wrap an

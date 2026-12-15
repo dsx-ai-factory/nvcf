@@ -147,6 +147,14 @@ func (c *nodeModelCache) flightPod(ctx context.Context, pod *corev1.Pod, d webho
 	identity := c.node + "/" + string(pod.UID)
 	log := c.log.WithFields(logrus.Fields{"key": d.Key, "pod": pod.Namespace + "/" + pod.Name})
 	if c.holds(ctx, d.Key, identity) {
+		// The previous agent can die after winning the Lease but before
+		// it clears its stream. Leave that wait plan for the helper to
+		// finish under the volume lock. Never serve a partial stream.
+		if modelcache.ReadPlan(c.store.KeyDir(d.Key), string(pod.UID)) == modelcache.PlanWait {
+			c.release(ctx, d.Key, identity)
+			c.track(&flight{key: d.Key, identity: identity, uid: pod.UID, role: roleNone, vol: vol})
+			return true
+		}
 		// This agent restarted while its pod downloads: keep the Lease,
 		// or it expires into a second download.
 		log.Info("model cache: single flight: this pod still holds the download; keeping it")
@@ -546,8 +554,22 @@ func (c *nodeModelCache) clientFor(key, source string) liveClient {
 }
 
 func (c *nodeModelCache) becomeFollower(ctx context.Context, key, identity string, uid types.UID, vol, holder string, sharing modelcache.Sharing, log logrus.FieldLogger) {
+	// The helper may have started while we were acquiring the Lease.
+	// Recheck under the same lock it takes before seeding or downloading.
+	writer, err := modelcache.LockVolume(vol)
+	if err != nil {
+		return
+	}
+	if !dirEmpty(vol) || c.signalled(&flight{vol: vol}) {
+		_ = writer.Close()
+		return
+	}
 	keyDir := c.store.KeyDir(key)
-	stopHB := c.heartbeatFile(key, modelcache.StreamingFileOf(string(uid)))
+	stopHeartbeat := c.heartbeatFile(key, modelcache.StreamingFileOf(string(uid)))
+	stopHB := func() {
+		_ = writer.Close()
+		stopHeartbeat()
+	}
 	if err := modelcache.WritePlan(keyDir, string(uid), modelcache.PlanWait); err != nil {
 		stopHB()
 		log.WithError(err).Warn("model cache: single flight: writing the plan failed")
@@ -706,13 +728,9 @@ func (c *nodeModelCache) copyPublished(ctx context.Context, s *streamer, key str
 // Lease instead: nobody would renew or serve it, and the other pods would
 // wait out its expiry.
 //
-// The helper and promote never both touch the volume: promote runs inside
-// follow, so the pod's streaming heartbeat is fresh throughout, and it
-// reads the helper's signal only after that heartbeat started. The helper
-// writes its signal before it reads the heartbeat, and while the heartbeat
-// is fresh it waits, then empties the volume, before it downloads. So
-// either promote sees the signal and leaves the volume, or the helper
-// starts only after promote has returned.
+// follow holds the volume lock through the last delete and the plan
+// change. A helper that has given up may already have signalled us, but
+// cannot start its download while we own the directory.
 func (c *nodeModelCache) promote(ctx context.Context, f *flight, log logrus.FieldLogger) {
 	bg := context.WithoutCancel(ctx)
 	if f.src != nil {
