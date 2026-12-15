@@ -2147,8 +2147,12 @@ func (a *Agent) recordSyncActionTermination(ctx context.Context, req *nvcav2beta
 ) {
 	log := core.GetLogger(ctx)
 	ru := types.ICMSRequestUpdateInfo{RequestID: req.Spec.RequestID, InstanceID: instanceID, Payload: *payload}
-	a.backendk8scache.EmitICMSEventf(req, v1.EventTypeNormal,
-		string(types.EventCategoryInstanceStatusUpdate), "%v is %v", &ru, instanceID, payload.InstanceState)
+	// A repeated terminated report only corrects ICMS. Its event would replace the one recorded for the
+	// first report, which can be an earlier user or platform failure.
+	if !isRepeatedTerminatedReport(req.Status.Instances[instanceID], payload.InstanceState) {
+		a.backendk8scache.EmitICMSEventf(req, v1.EventTypeNormal,
+			string(types.EventCategoryInstanceStatusUpdate), "%v is %v", &ru, instanceID, payload.InstanceState)
+	}
 
 	reportedAt := &metav1.Time{Time: core.GetCurrentTime(ctx)}
 	terminated := string(types.ICMSInstanceTerminated)

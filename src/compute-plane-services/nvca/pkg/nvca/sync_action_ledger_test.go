@@ -116,3 +116,22 @@ func TestHandleInstanceStatusSyncAction_UpdateOnlyIsNotATermination(t *testing.T
 	assert.Empty(t, drainEvents(recorder))
 	assert.Equal(t, string(types.ICMSInstanceRunning), loop.stored(t).Status.Instances["0-sr"].LastReportedStatus)
 }
+
+// ICMS can report an instance NVCA already recorded as terminated as still shutting down, which is
+// corrected again. That repeat must not record a second event: it would replace the first terminal
+// event of the attempt, which can be a real failure.
+func TestHandleInstanceStatusSyncAction_RepeatedTerminationRecordsNoEvent(t *testing.T) {
+	ctx := newTestContext()
+	reportedAt := metav1.Now()
+	req := instanceStatusRequest(nvcav2beta1.ICMSRequestStatusInstancesInProgress,
+		instanceStatusInstance("0-sr", types.ICMSInstanceTerminated, &reportedAt))
+	icms := &payloadICMSClient{}
+	loop := newInstanceStatusLoop(t, icms, req)
+	recorder := record.NewFakeRecorder(10)
+	loop.ag.backendk8scache.eventRecorder = recorder
+
+	require.NoError(t, loop.ag.handleInstanceStatusSyncAction(ctx, req, req.Status.Instances["0-sr"], ICMSInstanceReconcileTerminateAndUpdate))
+
+	assert.Len(t, icms.payloads, 1, "ICMS is still corrected")
+	assert.Empty(t, drainEvents(recorder))
+}
