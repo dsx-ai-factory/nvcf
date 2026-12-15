@@ -95,6 +95,9 @@ loop heartbeat / model stats updates
             alt old tunnel still open: any headers (even 503) or inconclusive probe
               Quic -> Quic: Release slot and keep old tunnel
               Reverse --> Tunnel: NACK (duplicate)
+            else HTTP/3 setup fails or times out
+              Quic -> Quic: Release slot
+              Reverse --> Tunnel: NACK (tunnel setup failed)
             else header timeout or no open tunnel
               opt header timeout
                 Reverse --> Tunnel: ACK only if registration is current\nand new tunnel is healthy
@@ -107,6 +110,10 @@ loop heartbeat / model stats updates
                   note over Tunnel,Quic: Existing streams drain on the old tunnel without replay.
                 else first install or old tunnel closed
                   Reverse --> Tunnel: ACK new tunnel
+                  opt ACK write fails or times out
+                    Reverse -> Tunnel: Close new tunnel
+                    Quic -> Quic: Remove closed tunnel
+                  end
                 end
               else commit fails
                 Reverse -> Tunnel: Close new tunnel

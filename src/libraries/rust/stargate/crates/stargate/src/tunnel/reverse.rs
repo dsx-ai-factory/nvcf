@@ -181,10 +181,12 @@ impl QuicHttpProxy {
         &self,
         registration: &Arc<RegistrationGeneration>,
         connection: Connection,
-    ) -> Option<(ReverseConnectionInstall, TunnelConnection)> {
-        let install = registration.begin_reverse_connection_install().await?;
+    ) -> Result<Option<(ReverseConnectionInstall, TunnelConnection)>> {
+        let Some(install) = registration.begin_reverse_connection_install().await else {
+            return Ok(None);
+        };
 
-        let initialized = match self.config.tunnel_protocol {
+        let candidate = match self.config.tunnel_protocol {
             TunnelTransportProtocol::RawQuic => Ok(TunnelConnection::RawQuic(
                 RawQuicConnectionHandle::new(connection),
             )),
@@ -198,17 +200,8 @@ impl QuicHttpProxy {
             TunnelTransportProtocol::WebTransport => Err(anyhow!(
                 "reverse WebTransport connections are established by CONNECT handshake"
             )),
-        };
-        initialized
-            .inspect_err(|error| {
-                warn!(
-                    inference_server_id = %registration.inference_server_id(),
-                    error = %error,
-                    "failed to initialize tunnel connection"
-                );
-            })
-            .ok()
-            .map(|connection| (install, connection))
+        }?;
+        Ok(Some((install, candidate)))
     }
 
     pub async fn start_reverse_listener(

@@ -90,9 +90,12 @@ QUIC listener. Use `reverse` where pylon must dial a Stargate reverse listener.
   the replacement. Existing streams can finish on the old connection.
   Stargate does not replay them. `stargate_reverse_tunnel_replacements_total`
   counts successful replacements after a probe header timeout.
-- `--quic-connect-timeout-ms` separately limits HTTP/3 setup, the replacement
-  ACK write and the WebTransport CONNECT response. If a step times out,
-  Stargate keeps the old tunnel and releases the slot for the next retry.
+- `--quic-connect-timeout-ms` separately limits reverse HTTP/3 setup,
+  handshake replies and the WebTransport CONNECT response. Stargate reports
+  HTTP/3 setup errors as `tunnel setup failed`, not `duplicate connection`.
+  If the ACK fails, Stargate keeps the old tunnel if it is still open.
+  On a first install or if the old tunnel closed during the probe, Stargate
+  closes the newly installed tunnel so the next retry can connect.
 - When an installed reverse tunnel closes, Stargate removes its pylon from
   routing at once and logs `reverse tunnel closed; removed from routing`. It
   does not wait for the next registration update or the registration idle

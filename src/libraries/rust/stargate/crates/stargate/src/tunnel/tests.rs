@@ -2458,6 +2458,80 @@ async fn reverse_failed_replacement_ack_preserves_old_tunnel() {
     fixture.shutdown().await;
 }
 
+async fn stalled_candidate(addr: SocketAddr, protocol: TunnelTransportProtocol) -> Connection {
+    let client = Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    let mut config = build_client_config(None, true, protocol).unwrap();
+    let mut transport = quinn::TransportConfig::default();
+    if protocol == TunnelTransportProtocol::Http3 {
+        // Block the HTTP/3 control stream before Stargate can send the ACK.
+        transport.max_concurrent_uni_streams(0_u8.into());
+    } else {
+        // Allow the response to start but never grant credit for the rest.
+        transport.stream_receive_window(1_u8.into());
+    }
+    config.transport_config(Arc::new(transport));
+    client
+        .connect_with(config, addr, "stargate")
+        .unwrap()
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn reverse_raw_quic_stalled_ack_after_old_tunnel_closes_during_probe() {
+    let protocol = TunnelTransportProtocol::RawQuic;
+    let probed = Arc::new(tokio::sync::Notify::new());
+    let app = Router::new().route(
+        "/health",
+        get({
+            let probed = probed.clone();
+            move || async move {
+                probed.notify_one();
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                StatusCode::OK
+            }
+        }),
+    );
+    let fixture = ReverseTunnelFixture::start(app, protocol).await;
+    omit_probe_capability(&fixture.generation);
+    let old = raw_connection(&fixture.generation, 0);
+    let candidate = stalled_candidate(fixture.addr, protocol).await;
+    let mut recv = send_reverse_handshake(&candidate).await;
+    tokio::time::timeout(Duration::from_secs(2), probed.notified())
+        .await
+        .expect("the old tunnel must receive the probe");
+    old.close(0u32.into(), b"closed during probe");
+
+    let timeout = fixture.proxy.config.connect_timeout;
+    let start = tokio::time::Instant::now();
+    tokio::time::timeout(timeout + Duration::from_secs(2), async {
+        recv.read_exact(&mut [0]).await.expect("ACK must start");
+        let installed = raw_connection(&fixture.generation, 0);
+        assert_ne!(installed.stable_id(), old.stable_id());
+        candidate.closed().await;
+        fixture
+            .generation
+            .tunnel_connections()
+            .wait_until_removed(installed.stable_id())
+            .await;
+    })
+    .await
+    .expect("a stalled ACK must close and remove the installed candidate");
+    assert!(start.elapsed() >= timeout);
+    let backend = spawn_mock_backend(model_echo_backend()).await;
+    let retry = connect_reverse_tunnel(fixture.addr, &backend).await;
+    assert_model_proxy(
+        &fixture.proxy,
+        &fixture.generation,
+        "retry",
+        "model",
+        "/v1/models",
+    )
+    .await;
+    retry.shutdown().await;
+    fixture.shutdown().await;
+}
+
 async fn assert_stalled_replacement_releases_reservation(protocol: TunnelTransportProtocol) {
     use stargate_protocol::tunnel_contract::{
         HEADER_INFERENCE_SERVER_ID, WEBTRANSPORT_TUNNEL_PATH,
@@ -2472,22 +2546,7 @@ async fn assert_stalled_replacement_releases_reservation(protocol: TunnelTranspo
     );
     let fixture = ReverseTunnelFixture::start(app, protocol).await;
     omit_probe_capability(&fixture.generation);
-    let client = Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
-    let mut config = build_client_config(None, true, protocol).unwrap();
-    let mut transport = quinn::TransportConfig::default();
-    if protocol == TunnelTransportProtocol::Http3 {
-        // Block the HTTP/3 control stream before Stargate can send the ACK.
-        transport.max_concurrent_uni_streams(0_u8.into());
-    } else {
-        // Allow the response to start but never grant credit for the rest.
-        transport.stream_receive_window(1_u8.into());
-    }
-    config.transport_config(Arc::new(transport));
-    let candidate = client
-        .connect_with(config, fixture.addr, "stargate")
-        .unwrap()
-        .await
-        .unwrap();
+    let candidate = stalled_candidate(fixture.addr, protocol).await;
     let stall = async {
         if protocol == TunnelTransportProtocol::WebTransport {
             let (mut driver, mut sender) = h3::client::builder()
@@ -2507,7 +2566,14 @@ async fn assert_stalled_replacement_releases_reservation(protocol: TunnelTranspo
             // Consume HTTP/3 control frames, but not the CONNECT response.
             future::poll_fn(|cx| driver.poll_close(cx)).await;
         } else {
-            let _recv = send_reverse_handshake(&candidate).await;
+            let mut recv = send_reverse_handshake(&candidate).await;
+            if protocol == TunnelTransportProtocol::Http3 {
+                let ack = stargate_protocol::read_handshake_ack(&mut recv)
+                    .await
+                    .unwrap();
+                assert!(!ack.accepted);
+                assert_eq!(ack.reason, "tunnel setup failed");
+            }
             candidate.closed().await;
         }
     };
