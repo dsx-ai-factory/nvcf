@@ -1281,9 +1281,9 @@ func idGroupPlaceholders() (r0, r1, other *corev1.Pod) {
 // instance is restored; a live lease ends the restore as not run.
 func TestGroupRestore_Identity(t *testing.T) {
 	fastIdentity(t)
-	ctx := context.Background()
 	for _, live := range []bool{false, true} {
 		t.Run(fmt.Sprintf("lease live %v", live), func(t *testing.T) {
+			ctx := t.Context()
 			saved := restoreInstance
 			t.Cleanup(func() { restoreInstance = saved })
 			f := newFakeEtcd(t)
@@ -1313,6 +1313,14 @@ func TestGroupRestore_Identity(t *testing.T) {
 			r0, r1, other := idGroupPlaceholders()
 			kc := fake.NewSimpleClientset(rec, r0, r1, other, sharedNamespace())
 			c := idAgent(t, kc, true).criuRestorer()
+			// The subtest context stops the keeper before cleanup. Wait
+			// for it to exit before fastIdentity restores the poll period.
+			t.Cleanup(func() {
+				eventually(t, "the group identity keeper to finish", func() bool {
+					_, active := c.attempted.Load("identity-keeper/" + idKey)
+					return !active
+				})
+			})
 			for _, p := range []*corev1.Pod{r0, r1} {
 				c.verdicts.Store(string(p.UID)+"\x00"+p.Annotations[webhook.CRIURestoreAnnotation]+"\x00"+idKey, "")
 			}
