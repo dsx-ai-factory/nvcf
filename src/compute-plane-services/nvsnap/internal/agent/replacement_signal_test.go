@@ -8,10 +8,17 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
+	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/kubernetes/fake"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/runtime"
 )
 
 // A peer's checkpoint failure says its source must be replaced by its
@@ -71,4 +78,111 @@ func TestReplacementSignalNotForged(t *testing.T) {
 // it: the Failure the agent replies with.
 func replacedAcrossTheWire(err error) bool {
 	return sourceMustBeReplaced(report.FailureOf(err, codeCheckpointFailed).Err())
+}
+
+// Inject a real member error at the runtime seam, so the checkpoint
+// handler serializes the failure exactly as it would for a failed dump.
+type failCheckpointLookup struct {
+	runtime.Runtime
+	cause error
+}
+
+func (rt failCheckpointLookup) FindContainerByPod(_ context.Context, _, name, _ string) (*runtime.ContainerInfo, error) {
+	if name == "a" {
+		return nil, rt.cause
+	}
+	return nil, errors.New("companion capture aborted")
+}
+
+// A member cannot delete itself in a group. Only the failure reported
+// to the group driver can trigger replacement before the fabric vote.
+func TestGroupCheckpoint_JoinedRollbackFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		failed   bool
+		wantPods int
+	}{
+		{"connector resumed", false, 2},
+		{"connector left paused", true, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fakeNIXL(t, nil, map[string]bool{"nixl-pause": true, "nixl-resume": tc.failed})
+			_, cause := new(Agent).pauseNIXLFor(t.Context(), true, "", t.TempDir(), 42, "one-node", 1, nixlToolText, 42, []int{7}, testLog())
+			if !errors.Is(cause, errNIXLPauseRefused) || sourceMustBeReplaced(cause) != tc.failed {
+				t.Fatalf("fixture returned %v", cause)
+			}
+			peer := &Agent{runtime: failCheckpointLookup{cause: cause}, log: guardLog().Logger}
+			mux := http.NewServeMux()
+			mux.HandleFunc("/v1/checkpoint", peer.checkpointHandler)
+			mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) })
+			srv := httptest.NewServer(mux)
+			defer srv.Close()
+			u, err := url.Parse(srv.URL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "n1"}, Status: corev1.NodeStatus{Addresses: []corev1.NodeAddress{{Type: "InternalIP", Address: u.Hostname()}}}}
+			a, b := memberPod("a", true, 0), memberPod("b", true, 0)
+			a.Spec.NodeName, b.Spec.NodeName = "n1", "n1"
+			cs := fake.NewClientset(node, a, b)
+			ag := &Agent{kubeClient: cs, config: Config{ListenAddr: ":" + u.Port()}}
+			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+			defer cancel()
+			res, err := ag.groupCheckpoint(ctx, GroupCheckpointRequest{Members: []CheckpointRequest{{Namespace: "ns", PodName: "a"}, {Namespace: "ns", PodName: "b", Companion: true}}}, guardLog())
+			if err == nil || res == nil || res.Fabric.Went {
+				t.Fatalf("expected failure before the vote, got %+v, %v", res, err)
+			}
+			if sourceMustBeReplaced(err) != tc.failed {
+				t.Errorf("group error lost replacement signal %v", err)
+			}
+			left, err := cs.CoreV1().Pods("ns").List(ctx, metav1.ListOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := sourceMustBeReplaced(res.Members[0].Failure.Err()); got != tc.failed || len(left.Items) != tc.wantPods {
+				t.Errorf("member failure %s, replace locally %v, driver %v, %d pods left", res.Members[0].Failure.Code, tc.failed, got, len(left.Items))
+			}
+		})
+	}
+}
+
+func TestCheckpointSourceDispositionAcrossWire(t *testing.T) {
+	ref, ok := report.NewLogRef("node", "record", "suspend")
+	if !ok {
+		t.Fatal("invalid test log reference")
+	}
+	cause := report.New(codeToolExit).WithRefs(ref)
+	var guard suspendGuard
+	guard.arm(func() error { return report.New(codeToolTimeout) }, nil)
+	for _, tc := range []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"joined_resume", errors.Join(cause, settleSource(true, true, true, func() error { return report.New(codeToolKilled) })), true},
+		{"joined_stop", guard.settle(cause), true},
+		{"joined_lock", errors.Join(cause, errSourceLeftLocked), true},
+		{"joined_exit", errors.Join(cause, markWorkloadExited(errSourceLeftSuspended)), true},
+		{"joined_resume_stalled", errors.Join(cause, resumeFailure("resume", errResumeStalled)), false},
+		{"workload_exited", markWorkloadExited(cause), false},
+		{"rollback_done", cause, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if sourceMustBeReplaced(tc.err) != tc.want {
+				t.Fatal("bad fixture")
+			}
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				failErr(w, http.StatusInternalServerError, tc.err, codeCheckpointFailed)
+			}))
+			defer srv.Close()
+			_, err := postCheckpoint(t.Context(), srv.Client(), srv.URL, CheckpointRequest{})
+			f := report.FailureOf(err, codeCaptureFailed)
+			if len(f.Refs) != 1 || f.Refs[0] != ref {
+				t.Errorf("lost the original tool log, got %v", f.Refs)
+			}
+			if err == nil || sourceMustBeReplaced(f.Err()) != tc.want {
+				t.Errorf("driver got %v from %v", f.Code, tc.err)
+			}
+		})
+	}
 }
