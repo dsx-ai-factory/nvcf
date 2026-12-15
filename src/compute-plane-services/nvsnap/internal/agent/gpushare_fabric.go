@@ -1289,8 +1289,8 @@ func (a *Agent) groupCheckpoint(ctx context.Context, req GroupCheckpointRequest,
 	}
 	if replace {
 		// A member left suspended or locked is one engine with the others:
-		// its controllers replace every pod of it, cold. (A member does not
-		// replace itself in a group: checkpoint.go.)
+		// its controllers replace every pod of it, cold. A member that
+		// already retired its own UID can safely be deleted again.
 		log.Error("group checkpoint: a member was left unusable; deleting every member's pod")
 		a.deleteMembers(context.WithoutCancel(ctx), req.Members, uids, log)
 	}

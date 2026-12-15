@@ -261,7 +261,7 @@ func TestDumpSourceDisposition(t *testing.T) {
 			m := captureMarker{Namespace: "ns", Pod: "w", UID: markerUID}
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
-			finish, err := a.trackDumpSource(ctx, m, testLog())
+			finish, err := a.trackDumpSource(ctx, m, true, testLog())
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -303,7 +303,7 @@ func TestFailedDumpDisposalSurvivesRestart(t *testing.T) {
 	cs := fake.NewClientset(pod)
 	a := &Agent{config: Config{CheckpointDir: t.TempDir()}, kubeClient: cs}
 	m := captureMarker{Namespace: "ns", Pod: "w", UID: markerUID}
-	finish, err := a.trackDumpSource(t.Context(), m, testLog())
+	finish, err := a.trackDumpSource(t.Context(), m, false, testLog())
 	if err != nil {
 		t.Fatal(err)
 	}

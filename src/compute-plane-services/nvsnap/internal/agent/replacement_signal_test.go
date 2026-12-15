@@ -95,8 +95,8 @@ func (rt failCheckpointLookup) FindContainerByPod(_ context.Context, _, name, _ 
 	return nil, errors.New("companion capture aborted")
 }
 
-// A member cannot delete itself in a group. Only the failure reported
-// to the group driver can trigger replacement before the fabric vote.
+// The member can retire its own UID. Only the group driver can
+// replace the other members after a failure before the fabric vote.
 func TestGroupCheckpoint_JoinedRollbackFailure(t *testing.T) {
 	for _, tc := range []struct {
 		name     string

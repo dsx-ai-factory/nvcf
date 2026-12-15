@@ -97,12 +97,38 @@ func (a *Agent) captureMarkerDir() string { return a.recordDirs(captureMarkers)[
 
 // trackDumpSource keeps the marker until the final source disposition
 // is known, including any failure during rollback.
-func (a *Agent) trackDumpSource(ctx context.Context, m captureMarker, log *logrus.Entry) (func(error), error) {
+func (a *Agent) trackDumpSource(ctx context.Context, m captureMarker, grouped bool, log *logrus.Entry) (func(error), error) {
 	clearMarker, err := a.markCapturing(m)
 	if err != nil {
 		return nil, err
 	}
-	return func(error) { clearMarker() }, nil
+	return func(cause error) {
+		if !sourceMustBeReplaced(cause) {
+			clearMarker()
+			return
+		}
+		// Only this node knows the rollback failed if the reply is lost.
+		// Record that decision before the API call. A new pod under the
+		// same name must survive both the retry and restart recovery.
+		a.markDisposal(m.UID)
+		if a.kubeClient == nil || m.Namespace == "" || m.Pod == "" {
+			log.Error("capture: cannot replace unusable source, retaining disposal marker")
+			return
+		}
+		limit := deleteRetryBounds().total
+		if grouped {
+			// The driver is waiting for this reply to abort the vote
+			// and replace the group. Allow two short local retries.
+			limit = min(limit, 5*time.Second)
+		}
+		dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), limit)
+		defer cancel()
+		if err := a.deletePodRetrying(dctx, m.Namespace, m.Pod, types.UID(m.UID)); err != nil {
+			log.WithError(err).Error("capture: cannot replace unusable source, retaining disposal marker")
+			return
+		}
+		clearMarker()
+	}, nil
 }
 
 // markCapturing records that a dump is about to stop pod m. The returned
@@ -123,6 +149,21 @@ func (a *Agent) markCapturing(m captureMarker) (func(), error) {
 	paths := a.recordPaths(captureMarkers, m.UID+".json")
 	a.markers.mu.Lock()
 	defer a.markers.mu.Unlock()
+	// A retry cannot discard a pending UID-bound deletion, even for
+	// a pod whose readiness probe still succeeds.
+	for _, p := range paths {
+		b, err := readMarkerFile(p)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return nil, fmt.Errorf("read existing capture marker: %w", err)
+		}
+		var prev captureMarker
+		if json.Unmarshal(b, &prev) == nil && prev.UID == m.UID && prev.Boot == m.Boot && prev.State == markerDispose {
+			return nil, fmt.Errorf("capture marker: disposal pending for pod %s", m.UID)
+		}
+	}
 	// end retires the marker: every copy says done first, and the copies
 	// go only when every one does. A copy that cannot be rewritten keeps
 	// its last content; the done copies stay beside it as evidence, and
@@ -385,10 +426,9 @@ func readinessWindow(p *corev1.Pod) (window time.Duration, probed bool) {
 	return window + readinessSlack, probed
 }
 
-// markDisposal turns the marker of this run's restore into pod uid to
-// dispose: the placeholder serves nothing, and should this run stop
-// before it is disposed of, the next replaces it whether or not it reads
-// Ready. Best effort: a copy not rewritten leaves the readiness proof.
+// markDisposal records that a failed capture or restore left a pod
+// unable to serve. Even a Ready pod needs replacement in this case.
+// Any copy that could not be updated retains the readiness check.
 func (a *Agent) markDisposal(uid string) {
 	if !validPodUID.MatchString(uid) {
 		return

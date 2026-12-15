@@ -315,7 +315,7 @@ func (a *Agent) dumpV2(ctx context.Context, containerInfo *containerd.ContainerI
 	// stop mid-dump (capture_marker.go).
 	if uid := containerInfo.Labels["io.kubernetes.pod.uid"]; uid != "" {
 		finishSource, err = a.trackDumpSource(ctx, captureMarker{Namespace: containerInfo.Labels["io.kubernetes.pod.namespace"],
-			Pod: containerInfo.Labels["io.kubernetes.pod.name"], UID: uid}, log)
+			Pod: containerInfo.Labels["io.kubernetes.pod.name"], UID: uid}, o.Freeze != nil || fabricSession != "", log)
 		if err != nil {
 			return nil, err
 		}

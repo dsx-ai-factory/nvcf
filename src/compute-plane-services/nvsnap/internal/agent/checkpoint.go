@@ -673,6 +673,7 @@ func (a *Agent) Checkpoint(ctx context.Context, req CheckpointRequest) (_ *Check
 		return nil, fmt.Errorf("failed to find container: %w", err)
 	}
 	if req.SourcePodUID != "" && containerInfo.Labels["io.kubernetes.pod.uid"] != req.SourcePodUID {
+		discoverSpan.End()
 		return nil, errSourcePodChanged
 	}
 	if _, busy := a.capturing.LoadOrStore(containerInfo.ID, struct{}{}); busy {
@@ -985,15 +986,8 @@ func (a *Agent) Checkpoint(ctx context.Context, req CheckpointRequest) (_ *Check
 	if err != nil {
 		spanFailed(criuSpan, report.Join(report.Msg("CRIU dump failed (criu-v2)"), report.SafeOf(err, codeInternal)))
 		criuSpan.End()
-		// A rank of a group capture is one engine with its peers: the
-		// group's driver replaces the whole instance.
-		if sourceMustBeReplaced(err) && a.kubeClient != nil && req.GPUShareGroupSize == 0 {
-			// Its controller replaces it with a pod that serves.
-			log.WithError(err).Error("the capture left the workload unusable; deleting its pod")
-			if derr := a.deletePodRetrying(context.WithoutCancel(ctx), req.Namespace, req.PodName, ""); derr != nil {
-				log.WithError(derr).Error("cannot delete the unusable workload's pod")
-			}
-		}
+		// dumpV2 handles a failed rollback against the captured UID
+		// before retiring the marker, even if this reply never arrives.
 		return nil, fmt.Errorf("CRIU dump failed (criu-v2): %w", err)
 	}
 	criuSpan.End()
