@@ -189,6 +189,21 @@ static volatile int slow_fd = -1, slow_hold, slow_blocked;
 /* closefail: a thread cannot close its own table (close_range(0, ~0, 0)
  * and the /proc/thread-self/fd listing fail). */
 static volatile int close_fail, close_failed;  /* close_failed: own-table closes refused */
+/* Fail getdents64 on this thread's fd directory, then change errno on
+ * the successful close of that same directory. */
+#include <stdio.h>
+#include <string.h>
+static int task_scan_error, task_close_error, task_scan_fd = -1, task_closed;
+static int probe_close(int fd)
+{
+    int r = close(fd);
+    if (r == 0 && fd == task_scan_fd) {
+        task_scan_fd = -1;
+        task_closed++;
+        errno = task_close_error;
+    }
+    return r;
+}
 static long probe_syscall(long nr, ...)
 {
     va_list ap;
@@ -196,6 +211,17 @@ static long probe_syscall(long nr, ...)
     va_start(ap, nr);
     for (int i = 0; i < 6; i++) a[i] = va_arg(ap, long);
     va_end(ap);
+    if (nr == SYS_getdents64 && task_scan_error) {
+        char link[64], path[96], target[96];
+        snprintf(link, sizeof(link), "/proc/self/fd/%d", (int)a[0]);
+        snprintf(path, sizeof(path), "/proc/%d/task/%ld/fd", getpid(), syscall(SYS_gettid));
+        ssize_t n = readlink(link, target, sizeof(target));
+        if (n == (ssize_t)strlen(path) && !memcmp(target, path, n)) {
+            task_scan_fd = (int)a[0];
+            errno = task_scan_error;
+            return -1;
+        }
+    }
     if (close_fail && ((nr == SYS_close_range && a[0] == 0 && a[2] == 0) || nr == SYS_getdents64)) {
         if (nr == SYS_getdents64) __atomic_add_fetch(&close_failed, 1, __ATOMIC_SEQ_CST);  /* its last try */
         errno = EPERM;
@@ -215,7 +241,9 @@ static long probe_syscall(long nr, ...)
 #define syscall(...) probe_syscall(__VA_ARGS__, 0L, 0L, 0L, 0L, 0L, 0L)
 #define sendmsg race_sendmsg
 #define socket race_socket
+#define close(fd) probe_close(fd)
 #include "gpushare.c"
+#undef close
 #undef sendmsg
 #undef socket
 #undef syscall
@@ -676,6 +704,16 @@ int main(int argc, char **argv)
 {
     const char *c = argc > 1 ? argv[1] : "";
     char rep[512] = "", r2[512] = "";
+    if (!strcmp(c, "taskgone") || !strcmp(c, "taskio")) {
+        int gone = !strcmp(c, "taskgone");
+        task_scan_error = gone ? ESRCH : EIO;
+        task_close_error = gone ? EPERM : ENOENT;
+        int files, maps, channels;
+        int rc = rdma_all(&files, &maps, &channels);
+        int err = errno;
+        printf("closed=%d rc=%d io_error=%d\n", task_closed, rc, err == EIO);
+        return 0;
+    }
     start_ctl();
     if (!strcmp(c, "first") || !strcmp(c, "second") || !strcmp(c, "both")) {
         extern int stub_map_ok, (*stub_full)(void);
@@ -2228,6 +2266,14 @@ class FdIdentity(unittest.TestCase):
         # Either way the file is open at "void": a failure, never ok.
         out = self.r1("handed")
         self.assertTrue(out["void"].startswith("err_rdma-left:_1_RDMA_device_file(s)_open"), out)
+
+    def test_rdma_scan_ignores_a_vanished_task_even_if_close_sets_eperm(self):
+        out = self.probe("taskgone")
+        self.assertEqual((out["closed"], out["rc"]), ("1", "0"), out)
+
+    def test_rdma_scan_refuses_an_io_failure_even_if_close_sets_enoent(self):
+        out = self.probe("taskio")
+        self.assertEqual((out["closed"], out["rc"], out["io_error"]), ("1", "-1", "1"), out)
 
     def test_r2_rdma_mapping_left_after_its_file_closed_fails_void(self):
         out = self.r1("map")
