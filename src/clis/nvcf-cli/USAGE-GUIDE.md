@@ -926,17 +926,23 @@ Functions often need access to sensitive configuration like API keys, database p
 
 Set function secrets when you create the function with `function create --secrets` (see [4. Create a Function](#4-create-a-function)). The CLI has no command that shows secrets or updates them for your own account.
 
-To update secrets on an existing function version, call the API directly with a token that has the `update_secrets` scope. The API returns `204 No Content` on success:
+To update secrets on an existing function version, call the API directly with a token that has the `update_secrets` scope. Put the secrets in a file, such as `secrets.json`, so their values stay out of your shell history:
+
+```json
+{
+  "secrets": [
+    {"name": "API_KEY", "value": "<API_KEY_VALUE>"}
+  ]
+}
+```
+
+Send the file as the request body. The API returns `204 No Content` on success:
 
 ```bash
 curl -X PUT "https://api.nvcf.nvidia.com/v2/nvcf/secrets/functions/${FUNCTION_ID}/versions/${VERSION_ID}" \
   -H "Authorization: Bearer $NVCF_TOKEN" \
   -H "Content-Type: application/json" \
-  -d '{
-    "secrets": [
-      {"name": "API_KEY", "value": "secret123"}
-    ]
-  }'
+  -d @secrets.json
 ```
 
 Super-admin operators can update secrets for any account with `admin secrets update-function`. Prefer `--input-file` because a `--secrets` JSON string is visible in process listings. Admin commands require `NVCF_CLI_ENABLE_ADMIN=1` and an `NVCF_TOKEN` with the `admin:update_secrets` scope; see [Admin Commands](README.md#admin-commands):
@@ -950,7 +956,7 @@ export NVCF_CLI_ENABLE_ADMIN=1
   --input-file secrets.json
 ```
 
-`secrets.json` uses the same body as the API call above.
+The admin command reads the same `secrets.json` file.
 
 ### 8. Invoke a Function
 
