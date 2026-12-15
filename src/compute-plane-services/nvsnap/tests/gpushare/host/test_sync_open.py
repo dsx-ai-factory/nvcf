@@ -88,6 +88,7 @@ CUresult cuCheckpointProcessGetRestoreThreadId(int pid, int *tid) { (void)pid; *
 RANK = r"""
 import ctypes, os, socket, sys, threading, time
 log = open(sys.argv[1], "a")
+mode = sys.argv[2] if len(sys.argv) > 2 else ""
 old_lib = len(sys.argv) > 2 and sys.argv[2] == "old"  # a library without "resume hold"
 # A library with "resume hold" and "lease", but not "resume hold lease".
 no_hold_lease = old_lib or (len(sys.argv) > 2 and sys.argv[2] == "nolease")
@@ -192,7 +193,18 @@ def serve():
             rep = "err rdma-left: 1 RDMA device file(s) open after the release (stub)"
         elif cmd == "void 0":
             rep = "ok not released"  # the shim's probe answer: unarmed, keeper fit
-        elif verb in ("release", "load", "fabmap", "remap", "void"):
+        elif verb in ("ibv", "ucx") and mode == verb + "busy":
+            rep = "err busy (state lock)"
+        elif verb == "fabmap":
+            path = cmd.split(" ", 1)[1]
+            if mode == "mapdir":
+                os.mkdir(path)  # open succeeds, reading fails
+            elif mode != "mapmissing":
+                with open(path, "w") as part:
+                    if mode == "maplong":
+                        part.write("u" * 900 + "\n")
+            rep = "ok"
+        elif verb in ("release", "load", "remap", "void"):
             if plan is not None and verb in ("release", "load"):  # what a GPU stub reports now (test_memory_guard)
                 with open(sys.argv[1] + ".freed", "w") as f:
                     f.write(plan if verb == "release" else "0")
@@ -351,6 +363,39 @@ class SyncOpen(unittest.TestCase):
 
     def at(self, cmds, name):
         return [t for t, c in cmds if c == name]
+
+    def test_exchange_requires_each_acknowledged_part(self):
+        for mode in ("mapmissing", "mapdir", "maplong"):
+            with self.subTest(mode=mode):
+                self.start_rank(mode)
+                r, _, cmds = self.cycle(Driver(self.fabric, "open"), None)
+                out = r.stdout + r.stderr
+                self.assertTrue(any(c.startswith("fabmap ") for _, c in cmds), out)
+                if mode == "maplong":
+                    self.assertEqual(r.returncode, 0, out)
+                    with open(os.path.join(self.fabric, "out")) as f:
+                        self.assertEqual(f.read(), "u" * 900 + "\n")
+                    continue
+                self.assertNotEqual(r.returncode, 0, out)
+                self.assertFalse(any(c.startswith(("remap", "resume")) for _, c in cmds), cmds)
+                for name in ("out.tmp", "out"):
+                    self.assertFalse(os.path.lexists(os.path.join(self.fabric, name)), out)
+
+    def test_local_exchange_requires_a_device_answer(self):
+        for kind in ("ibv", "ucx"):
+            with self.subTest(kind=kind):
+                self.start_rank(kind + "busy")
+                s = self.tool_run("--timeout-ms", "10000", "suspend", str(self.pid))
+                self.assertEqual(s.returncode, 0, s.stdout + s.stderr)
+                self.addCleanup(self.kill_holder, int(s.stdout.split("holder pid=")[1].split()[0]))
+                st = self.tool_run("stop", str(self.pid))
+                self.assertEqual(st.returncode, 0, st.stdout + st.stderr)
+                r = self.tool_run("resume", str(self.pid))
+                self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
+                with open(self.log) as f:
+                    cmds = [line.split(" ", 1)[1].strip() for line in f]
+                self.assertIn(kind, cmds)
+                self.assertFalse(any(c.startswith(("remap", "resume")) for c in cmds), cmds)
 
     def test_open_waits_for_the_verdict(self):
         drv = Driver(self.fabric, "open", delay=1.5)
