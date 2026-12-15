@@ -787,8 +787,9 @@ func (c *criuAutoRestorer) writeGroupRegistrations(ctx context.Context, attempt,
 // the ID itself (the captured pod, before its capture stopped it). A pod
 // gone or terminating holds nothing: the captured pod is deleted as its
 // replacement is admitted, and its objects outlive it until the garbage
-// collector removes them. It returns the IDs it claimed, those before a
-// failure included.
+// collector removes them. Return every attempted ID for undo. A
+// failed create or takeover may have landed before its reply was lost.
+// releaseInstanceID checks both the owning pod and the attempt.
 func (a *Agent) instanceIDsFree(ctx context.Context, attempt string, p *corev1.Pod, regs rankRegistrations) ([]string, error) {
 	ids, err := rankInstanceIDs(regs)
 	if err != nil {
@@ -796,10 +797,10 @@ func (a *Agent) instanceIDsFree(ctx context.Context, attempt string, p *corev1.P
 	}
 	var claimed []string
 	for _, id := range ids {
+		claimed = append(claimed, id)
 		if err := a.claimInstanceID(ctx, attempt, p, id); err != nil {
 			return claimed, err
 		}
-		claimed = append(claimed, id)
 	}
 	return claimed, a.instanceIDsUnregistered(ctx, p, ids)
 }
