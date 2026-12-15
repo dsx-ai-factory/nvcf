@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/toollog"
 )
 
 // Every failure line the old "first errors" quoting showed in our
@@ -43,6 +44,13 @@ func TestCatalogue_EveryRecordedFailureLineHasACode(t *testing.T) {
 		if !matched || got == codeToolExit || got == codeCRIUError {
 			t.Errorf("%q maps to %v (matched %v), want a specific code", text, got, matched)
 			continue
+		}
+		// Also check the whole-capture prefilter on split writes.
+		c := toollog.NewCapture(0)
+		_, _ = c.Out().Write([]byte(text[:len(text)/2]))
+		_, _ = c.Err().Write([]byte(text[len(text)/2:]))
+		if codes := captureCodes(c); len(codes) == 0 || codes[0] != wc {
+			t.Errorf("capture of %q maps to %v, want %s", text, codes, wc)
 		}
 		if got != wc {
 			t.Errorf("%q maps to %s, want %s", text, got, wc)

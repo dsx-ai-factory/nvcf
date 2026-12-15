@@ -118,3 +118,28 @@ func TestCaptureGrowthAfterShortReads(t *testing.T) {
 		t.Fatalf("allocated %d bytes for a capture bounded at %d", allocated, MaxBytes)
 	}
 }
+
+// A common stdout prefix should have one backing buffer. Adding stderr
+// and then rolling stdout must never overwrite the mixed log.
+func TestCaptureStdoutPrefix(t *testing.T) {
+	c := NewCapture(8)
+	_, _ = c.Out().Write([]byte("first"))
+	if &c.stdout.b[0] != &c.head[0] {
+		t.Error("all-stdout prefix was copied into a second buffer")
+	}
+	_, _ = c.Err().Write([]byte("warning"))
+	_, _ = c.Out().Write([]byte("last\n"))
+	if got := c.Stdout(); got != "" || !c.Cut() {
+		t.Errorf("truncated stdout = %q, cut = %v", got, c.Cut())
+	}
+	_, _ = c.Out().Write([]byte("another\nend\n"))
+	if got := c.Stdout(); got != "end\n" {
+		t.Errorf("stdout = %q", got)
+	}
+	if got := string(c.head); got != "firstwarninglast\nanother\nend\n" {
+		t.Errorf("mixed output = %q", got)
+	}
+	if got, cut := c.ResultTail(); got != "warning" || cut {
+		t.Errorf("status tail = %q, cut = %v", got, cut)
+	}
+}
