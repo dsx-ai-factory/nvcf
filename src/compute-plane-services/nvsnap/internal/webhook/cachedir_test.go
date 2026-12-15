@@ -65,7 +65,7 @@ func TestCacheEnvVars_FileOverrideAndFallback(t *testing.T) {
 	}
 
 	f := filepath.Join(t.TempDir(), "env")
-	if err := os.WriteFile(f, []byte("HOME={cache}\nONLY_ME={model}/x\nNETRC={cache}/.netrc\nTRITON_CACHE_DIR={cache}/t\n"+
+	if err := os.WriteFile(f, []byte("HOME={cache}\nONLY_ME=/mnt/readonly/x\nMODEL_PATH={model}/x\nUNKNOWN_PATH={model}/other\nGH_CONFIG_DIR={model}/gh\nKUBECONFIG=/etc/k:{model}/kube\nNETRC={cache}/.netrc\nTRITON_CACHE_DIR={cache}/t\n"+
 		"CUDA_CACHE_PATH={cache}/.nv/ComputeCache\nHF_HOME={model}/../cache/torchinductor/hf\nHF_TOKEN_PATH=/opt/nvsnap/cache/hf/token\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -74,7 +74,7 @@ func TestCacheEnvVars_FileOverrideAndFallback(t *testing.T) {
 	// HOME, any other name resolving into the cache, and a compile cache
 	// away from its place (it would not be captured) are dropped even from
 	// an operator's template: the cache is seeded into other namespaces.
-	if len(ov) != 2 || ov["ONLY_ME"] != "/opt/nvsnap/model/x" || ov["CUDA_CACHE_PATH"] != "/opt/nvsnap/cache/.nv/ComputeCache" {
+	if len(ov) != 3 || ov["ONLY_ME"] != "/mnt/readonly/x" || ov["MODEL_PATH"] != "/opt/nvsnap/model/x" || ov["CUDA_CACHE_PATH"] != "/opt/nvsnap/cache/.nv/ComputeCache" {
 		t.Fatalf("file override = %v", ov)
 	}
 

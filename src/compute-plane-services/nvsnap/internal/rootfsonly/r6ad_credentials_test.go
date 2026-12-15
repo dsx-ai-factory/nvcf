@@ -24,7 +24,10 @@ func TestCachedirCaptureLeavesOutCredentialFiles(t *testing.T) {
 	env.addProc(t, env.upperdirMountinfo())
 	creds := []string{"model/token", "model/stored_tokens", "model/hf/token", "token", "cache/.netrc", ".git-credentials",
 		"cache/.cache/huggingface/token", ".docker/config.json", ".aws/credentials",
-		".config/gcloud/application_default_credentials.json"}
+		".config/gcloud/application_default_credentials.json",
+		"model/home/.ssh/id_ed25519", "model/home/.config/gh/hosts.yml", "model/home/.kube/config",
+		"model/home/.aws/sso/cache/a.json", "model/home/.config/gcloud/access_tokens.db",
+		"model/home/.config/git/credentials", "model/home/.npmrc", "model/home/.pypirc"}
 	kept := []string{"cache/torchinductor/k.py", "model/hub/models--x/config.json", "hf_modules/mod.py", "cache/.triton/cache/x/token.json"}
 	files := map[string]string{}
 	for _, p := range append(slices.Clone(creds), kept...) {

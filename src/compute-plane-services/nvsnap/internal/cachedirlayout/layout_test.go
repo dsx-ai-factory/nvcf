@@ -14,9 +14,12 @@ func TestCredentialFile(t *testing.T) {
 		".aws/credentials": true, "x/.aws/sso/cache/credentials.json": true,
 		".config/gcloud/application_default_credentials.json": true, ".config/gcloud/legacy_credentials": true,
 		"cache/.config/gcloud/credentials.db": true,
+		"model/a/.aws/config":                 true, "cache/.ngc/cache.json": true, ".config/gcloud/configurations": true,
+		"model/a/.kube": true, "cache/.ssh/mykey": true, "model/.gnupg/private-keys-v1.d/a.key": true,
+		"model/.config/gh/hosts.yml": true, "model/.gitconfig": true,
 		// what the caches keep under the same names is not a credential
 		"cache/torchinductor/k.py": false, "cache/.triton/cache/x/token.json": false, "model/hub/models--x/config.json": false,
-		"cache/torchinductor/token": false, "model/x/tokenizer.json": false, ".aws/config": false, "cache/.ngc/cache.json": false, ".config/gcloud/configurations": false,
+		"cache/torchinductor/token": false, "model/x/tokenizer.json": false, "model/hub/weights": false, "model/.config-backup/public": false,
 		"hf_modules/mod.py": false, ".": false,
 	} {
 		if got := CredentialFile(rel); got != want {
@@ -35,6 +38,8 @@ func TestCredentialDirectoryLinks(t *testing.T) {
 		{"model/home/config", "next/../token-dir", true},
 		{"model/hub/snapshots/sha/weights", "../../blobs/sha", false},
 		{"cache/torchinductor/link", "../other", false},
+		{"model/.ssh", "hub", true},
+		{"cache/torchinductor/.kube", "inner", true},
 		{"app/.aws/configdir", "../../cache", true},
 		{"app/.config/gcloud/settings", "../../../cache", true},
 	} {

@@ -40,6 +40,14 @@ func TestCachedirEnvIntoTheModelSubtreeIsJudgedAlike(t *testing.T) {
 		envFrom bool // from a ConfigMap (the process shows it) or literal in the spec
 		refused bool
 	}{
+		{extra: "HOME=/opt/nvsnap/model/home", refused: true},
+		{extra: "XDG_CONFIG_HOME=/opt/nvsnap/model/cfg", refused: true},
+		{extra: "GH_CONFIG_DIR=/opt/nvsnap/model/gh", envFrom: true, refused: true},
+		{extra: "KUBECONFIG=/etc/k:/opt/nvsnap/model/kube", refused: true},
+		{extra: "AWS_CONFIG_FILE=opt/nvsnap/model/awscfg", envFrom: true, refused: true},
+		{extra: "NGC_CLI_HOME=/opt/nvsnap/model/ngc", refused: true},
+		{extra: "CUSTOM_LOGIN=/opt/nvsnap/model/unknown", envFrom: true, refused: true},
+		{extra: "MODEL_PATH=/opt/nvsnap/model/weights", envFrom: true},
 		{extra: "HF_TOKEN_PATH=/opt/nvsnap/model/token", envFrom: true, refused: true},
 		{extra: "HF_TOKEN_PATH=/opt/nvsnap/model/token", refused: true},
 		{extra: "HF_TOKEN_PATH=/opt/nvsnap/model/x/mytoken", refused: true},
@@ -99,6 +107,7 @@ func TestFallbackCaptureLeavesOutCredentialFiles(t *testing.T) {
 	a := bundleAgent(t)
 	src := cacheTree(t)
 	plant(t, filepath.Join(src, "cache", "torchinductor", ".netrc"), hostileToken)
+	plant(t, filepath.Join(src, "cache", "torchinductor", ".ssh", "id_ed25519"), hostileToken)
 	plant(t, filepath.Join(src, "cache", ".triton", "cache", ".git-credentials"), hostileToken)
 	plant(t, filepath.Join(src, "cache", "torchinductor", "kept.py"), "code")
 	id := webhook.FallbackCaptureID("k", 0)
@@ -109,7 +118,7 @@ func TestFallbackCaptureLeavesOutCredentialFiles(t *testing.T) {
 	kept := false
 	for _, f := range man.Files {
 		switch f.Path {
-		case "cache/torchinductor/.netrc", "cache/.triton/cache/.git-credentials":
+		case "cache/torchinductor/.netrc", "cache/.triton/cache/.git-credentials", "cache/torchinductor/.ssh/id_ed25519":
 			t.Errorf("captured %s", f.Path)
 		case "cache/torchinductor/kept.py":
 			kept = true
@@ -118,7 +127,7 @@ func TestFallbackCaptureLeavesOutCredentialFiles(t *testing.T) {
 	if !kept {
 		t.Error("the compile cache was not captured")
 	}
-	for _, p := range []string{"cache/torchinductor/.netrc", "cache/.triton/cache/.git-credentials"} {
+	for _, p := range []string{"cache/torchinductor/.netrc", "cache/.triton/cache/.git-credentials", "cache/torchinductor/.ssh/id_ed25519"} {
 		if _, err := os.Stat(filepath.Join(a.config.CheckpointDir, id, webhook.FallbackCaptureTree, p)); !errors.Is(err, fs.ErrNotExist) {
 			t.Errorf("%s is in the capture, or cannot be checked: %v", p, err)
 		}

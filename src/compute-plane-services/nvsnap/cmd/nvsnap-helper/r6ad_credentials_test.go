@@ -15,7 +15,7 @@ import (
 // read it: a merge seed leaves it out, and a generation whose manifest
 // lists one is refused (its tree lacks the file).
 func TestSeedNeverInstallsACredentialFile(t *testing.T) {
-	creds := []string{"model/token", "cache/.netrc", ".git-credentials", ".docker/config.json", ".aws/credentials"}
+	creds := []string{"model/token", "cache/.netrc", ".git-credentials", ".docker/config.json", ".aws/credentials", "cache/torchinductor/.ssh/id_ed25519", "model/home/.config/gh/hosts.yml"}
 	readable := func(t *testing.T, dst string) map[string]bool {
 		t.Helper()
 		got := map[string]bool{}
@@ -44,13 +44,15 @@ func TestSeedNeverInstallsACredentialFile(t *testing.T) {
 			}
 		})
 	}
-	t.Run("generation", func(t *testing.T) {
-		c := newCapture(t, map[string]string{ti + "/k.py": "code", ti + "/.netrc": "SECRET"}, nil)
-		dst := t.TempDir()
-		quiet(t, func() { seedCmd(c.args(dst)) })
-		readable(t, dst)
-		if got, _ := filepath.Glob(filepath.Join(dst, genRootName, genPrefix+"*", genTree)); len(got) != 0 {
-			t.Errorf("a generation holding a credential file was published: %v", got)
-		}
-	})
+	for _, rel := range []string{"/.netrc", "/.kube/config"} {
+		t.Run("generation"+rel, func(t *testing.T) {
+			c := newCapture(t, map[string]string{ti + "/k.py": "code", ti + rel: "SECRET"}, nil)
+			dst := t.TempDir()
+			quiet(t, func() { seedCmd(c.args(dst)) })
+			readable(t, dst)
+			if got, _ := filepath.Glob(filepath.Join(dst, genRootName, genPrefix+"*", genTree)); len(got) != 0 {
+				t.Errorf("a generation holding a credential file was published: %v", got)
+			}
+		})
+	}
 }

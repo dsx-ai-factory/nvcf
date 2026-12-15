@@ -19,12 +19,13 @@ func TestAgentCopierLeavesOutCredentialFilesOfACachedir(t *testing.T) {
 	hostRoot, destRoot := t.TempDir(), t.TempDir()
 	seedFile(t, hostRoot, "vol/model/token", "SECRET", 0o600)
 	seedFile(t, hostRoot, "vol/cache/.netrc", "SECRET", 0o600)
+	seedFile(t, hostRoot, "vol/model/home/.aws/sso/cache/a.json", "SECRET", 0o600)
 	seedFile(t, hostRoot, "vol/cache/torchinductor/k.py", "code", 0o644)
 	src := []checkpointstore.CaptureSource{{Kind: checkpointstore.SourceKindRootfs, SrcPath: "/vol", DstSubpath: "out", SkipCredentials: true}}
 	if _, _, err := newTestCopier(t, hostRoot).Copy(context.Background(), destRoot, src); err != nil {
 		t.Fatal(err)
 	}
-	for _, p := range []string{"model/token", "cache/.netrc"} {
+	for _, p := range []string{"model/token", "cache/.netrc", "model/home/.aws/sso/cache/a.json"} {
 		if _, err := os.Stat(filepath.Join(destRoot, "out", p)); !os.IsNotExist(err) {
 			t.Errorf("%s copied, or cannot be checked: %v", p, err)
 		}
@@ -37,7 +38,7 @@ func TestAgentCopierLeavesOutCredentialFilesOfACachedir(t *testing.T) {
 // A login writes through model/token. The symlink itself can be
 // excluded, yet the credential would still be copied as a cached file.
 func TestCachedirCredentialAlias(t *testing.T) {
-	for _, link := range []string{"relative", "absolute", "hard", "directory"} {
+	for _, link := range []string{"relative", "absolute", "hard", "directory", "ssh-parent", "ssh-hardlink"} {
 		t.Run(link, func(t *testing.T) {
 			src := cacheTree(t)
 			dir := filepath.Join(src, "model")
@@ -45,6 +46,9 @@ func TestCachedirCredentialAlias(t *testing.T) {
 				t.Fatal(err)
 			}
 			rel := "cache/torchinductor/hf_login"
+			if link == "ssh-parent" {
+				rel = "model/hub/id_ed25519"
+			}
 			if link == "directory" {
 				// HF_HOME=model/login. The final component is regular,
 				// but following the parent writes it into the compile cache.
@@ -61,6 +65,12 @@ func TestCachedirCredentialAlias(t *testing.T) {
 				err = os.Symlink("/opt/nvsnap/"+rel, token)
 			case "directory":
 				err = os.Symlink("../cache/torchinductor", filepath.Join(dir, "login"))
+			case "ssh-parent":
+				err = os.Symlink("hub", filepath.Join(dir, ".ssh"))
+			case "ssh-hardlink":
+				if err = os.Mkdir(filepath.Join(dir, ".ssh"), 0o700); err == nil {
+					err = os.Link(file, filepath.Join(dir, ".ssh", "id_ed25519"))
+				}
 			case "hard":
 				err = os.Link(file, token)
 			}
