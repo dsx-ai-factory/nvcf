@@ -1167,6 +1167,19 @@ class ResultLine(unittest.TestCase):
                 self.assertTrue(self.marker(d))
         self.result(self.run_tool(tool, "resume", str(self.pid), str(other)), "resume", "ok", "resumed", "none")
 
+    def test_interrupted_holder_lock_keeps_the_holder_available(self):
+        tool, d = self.own_state_dir_tool(hook=True)
+        pid = str(self.pid)
+        self.addCleanup(self.run_tool, tool, "resume", pid)
+        self.result(self.run_tool(tool, "suspend", pid), "suspend", "ok", "suspended", "none")
+        for verb in ("resume", "stop"):
+            p = self.env_run(tool, verb, pid, HOOK_FLOCK_EINTR="50")
+            self.result(p, verb, "refused", "unknown", "internal")
+            self.assertTrue(self.marker(d))
+        p = self.env_run(tool, "resume", pid, HOOK_FLOCK_EINTR="1")
+        self.result(p, "resume", "ok", "resumed", "none")
+        self.assertFalse(self.marker(d))
+
     def test_one_signal_at_a_time_for_a_held_group(self):
         # SIGUSR1 is a standard signal. Two sends can succeed while the
         # holder receives only one request id. Exercise both sides of
