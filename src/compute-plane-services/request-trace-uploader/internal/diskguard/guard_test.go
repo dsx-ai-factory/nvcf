@@ -784,3 +784,23 @@ func treeDiskBytes(t *testing.T, root string) int64 {
 	}
 	return total
 }
+
+// An eviction that failed after it freed its space, such as a give-up whose
+// cleanup could not record Done, is measured before the next segment goes:
+// a newer segment no destination has is not evicted when the spool already
+// reached its low watermark.
+func TestSegmentsAreNotEvictedAfterAnEvictionThatFailedPartWay(t *testing.T) {
+	// 950 of 1000 bytes used; freeing to the 800 low watermark takes 150.
+	w := newWorld(1000, 50)
+	w.segments.items = []diskguard.Candidate{item("s-old", 160, 5*time.Hour), item("s-new", 60, time.Hour)}
+	w.segments.fail = map[string]error{"s-old": errors.New("deleted, but recording it failed")}
+	w.segments.partial = map[string]int64{"s-old": 160}
+
+	_, err := w.guard(t, watermarks(0.85, 0.80)).Enforce(now)
+	if err == nil {
+		t.Fatal("Enforce: want the failed eviction reported")
+	}
+	if w.segments.attempts["s-new"] != 0 {
+		t.Fatalf("s-new was evicted after s-old freed 160 bytes and failed; want the spool measured first")
+	}
+}

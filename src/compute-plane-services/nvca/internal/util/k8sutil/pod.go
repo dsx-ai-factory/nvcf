@@ -78,12 +78,13 @@ func IsUtilsPod(pod *corev1.Pod) bool {
 	return false
 }
 
-// isWorkerContainer reports whether the named container is the NVCA worker: the "utils" container of the static
-// "utils" Pod for Helm functions, or the worker container that carries the instance ID for container functions.
-// Sidecars such as ESS in the Helm "utils" Pod are not the worker.
+// isWorkerContainer reports whether the named container is the NVCA worker. In the static "utils" Pod of a Helm
+// function, that is the "utils" container, or "llm-worker", which takes its place for LLM functions; sidecars such as
+// ESS and llm-credential-manager are not the worker. For container functions, it is the worker container that carries
+// the instance ID.
 func isWorkerContainer(pod *corev1.Pod, containerName string) bool {
 	if pod.Name == common.UtilsPodName && IsMiniServiceNamespaceName(pod.Namespace) {
-		return containerName == common.UtilsContainerName
+		return containerName == common.UtilsContainerName || containerName == function.LLMWorkerContainerName
 	}
 	if containerName != common.UtilsContainerName && containerName != function.LLMWorkerContainerName {
 		return false
@@ -163,15 +164,19 @@ type ContainerImagePullIssues struct {
 
 func ImagePullIssuesReported(ps corev1.PodStatus) ([]ContainerImagePullIssues, bool) {
 	imagePullIssues := []ContainerImagePullIssues{}
-	for _, cs := range append(ps.InitContainerStatuses, ps.ContainerStatuses...) {
-		if cs.State.Waiting != nil && (strings.EqualFold(cs.State.Waiting.Reason, ImagePullIssueReason) ||
-			strings.EqualFold(cs.State.Waiting.Reason, ImagePullIssueAlternateReason)) {
-			imagePullIssues = append(imagePullIssues, ContainerImagePullIssues{
-				Name:    cs.Name,
-				Image:   cs.Image,
-				Message: cs.State.Waiting.Message,
-				Reason:  cs.State.Waiting.Reason,
-			})
+	// Read both slices in place: appending one to the other writes into the spare capacity of
+	// the first, which belongs to the informer cache when ps comes from a cached Pod.
+	for _, statuses := range [...][]corev1.ContainerStatus{ps.InitContainerStatuses, ps.ContainerStatuses} {
+		for _, cs := range statuses {
+			if cs.State.Waiting != nil && (strings.EqualFold(cs.State.Waiting.Reason, ImagePullIssueReason) ||
+				strings.EqualFold(cs.State.Waiting.Reason, ImagePullIssueAlternateReason)) {
+				imagePullIssues = append(imagePullIssues, ContainerImagePullIssues{
+					Name:    cs.Name,
+					Image:   cs.Image,
+					Message: cs.State.Waiting.Message,
+					Reason:  cs.State.Waiting.Reason,
+				})
+			}
 		}
 	}
 	return imagePullIssues, len(imagePullIssues) > 0

@@ -100,11 +100,11 @@ func (p *passDBHandlerV2) UpsertEventV3(ctx context.Context, namespace, eventCon
 	return nil
 }
 
-func (p *passDBHandlerV2) UpsertStatsV3(ctx context.Context, namespace, eventContext, eventName string, timestamp time.Time) error {
+func (p *passDBHandlerV2) UpsertStatsV3(ctx context.Context, namespace, eventContext, eventName, source string, timestamp time.Time) error {
 	return nil
 }
 
-func (p *passDBHandlerV2) UpsertFilteredStatsV3(ctx context.Context, namespace, eventContext, eventName string, timestamp time.Time, ncaID, functionID string) error {
+func (p *passDBHandlerV2) UpsertFilteredStatsV3(ctx context.Context, namespace, eventContext, eventName, source string, timestamp time.Time, ncaID, functionID string) error {
 	return nil
 }
 
@@ -182,11 +182,11 @@ func (p *failDBHandlerV2) UpsertEventV3(ctx context.Context, namespace, eventCon
 	return fmt.Errorf("v2 upsert event fail")
 }
 
-func (p *failDBHandlerV2) UpsertStatsV3(ctx context.Context, namespace, eventContext, eventName string, timestamp time.Time) error {
+func (p *failDBHandlerV2) UpsertStatsV3(ctx context.Context, namespace, eventContext, eventName, source string, timestamp time.Time) error {
 	return fmt.Errorf("v2 upsert stats fail")
 }
 
-func (p *failDBHandlerV2) UpsertFilteredStatsV3(ctx context.Context, namespace, eventContext, eventName string, timestamp time.Time, ncaID, functionID string) error {
+func (p *failDBHandlerV2) UpsertFilteredStatsV3(ctx context.Context, namespace, eventContext, eventName, source string, timestamp time.Time, ncaID, functionID string) error {
 	return fmt.Errorf("v2 upsert filtered stats fail")
 }
 
@@ -377,6 +377,55 @@ func TestPostDeploymentStageTransitionEventV2(t *testing.T) {
 					assert.Equal(t, tt.urlVars["deploymentId"], eventsV2[0].DeploymentId.String(), "DeploymentId mismatch")
 				}
 			}
+		})
+	}
+}
+
+func TestPostDeploymentStageTransitionEventV2RejectsBodyOutsideRoute(t *testing.T) {
+	routeVersionID := uuid.New()
+	routeInstanceID := uuid.New().String()
+	deploymentID := uuid.New()
+	body := func(versionID uuid.UUID, instanceID string) string {
+		return fmt.Sprintf(`{
+		  "ncaId": "NCA_V2_POST",
+		  "functionId": "%s",
+		  "functionVersionId": "%s",
+		  "deploymentId": "%s",
+		  "instanceId": "%s",
+		  "event": "pending",
+		  "eventType": "route_binding",
+		  "timestamp": "2025-01-09T18:34:37.810129+00:00",
+		  "details": {"instanceId": "route_binding"}
+		}`, uuid.New(), versionID, deploymentID, instanceID)
+	}
+	tests := []struct {
+		name     string
+		postData string
+	}{
+		{name: "function version differs", postData: body(uuid.New(), routeInstanceID)},
+		{name: "instance differs", postData: body(routeVersionID, uuid.New().String())},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dbHandlerV2, err := (&PassFixtureV2{}).InitConns()
+			require.NoError(t, err)
+			logger := testutils.InitTestLogger(t)
+			publisher := testutils.NewTestPublisher()
+			server := NewServer(Connections{DbHandlerV2: dbHandlerV2}, logger, publisher, testutils.InitTestVersion(t), &config.HTTPClientConfig{}, config.GetDefaultPaginationConfig(), config.StatsConfig{})
+
+			url := fmt.Sprintf("/v2/ledger/versions/%s/deployments/%s/instances/%s", routeVersionID, deploymentID, routeInstanceID)
+			req := NewRequestWithLogger("POST", url, strings.NewReader(tt.postData), logger)
+			req = mux.SetURLVars(req, map[string]string{
+				"functionVersionId": routeVersionID.String(),
+				"deploymentId":      deploymentID.String(),
+				"instanceId":        routeInstanceID,
+			})
+			rr := httptest.NewRecorder()
+
+			server.PostDeploymentStageTransitionEvent(rr, req)
+
+			assert.Equal(t, http.StatusBadRequest, rr.Code)
+			assert.Empty(t, publisher.GetEventsV2())
 		})
 	}
 }

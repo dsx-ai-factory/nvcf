@@ -312,7 +312,7 @@ func TestPolicyCountsOnlyUnconfirmedUploads(t *testing.T) {
 			attempts := map[string]int{}
 			for i, s := range tt.steps {
 				if s.success {
-					policy.Succeeded(t0, s.key)
+					policy.Succeeded(t0, "", s.key)
 					continue
 				}
 				// The journal counts every failed attempt of the item.
@@ -377,7 +377,7 @@ func TestPolicyCorrelatesUnknownFaults(t *testing.T) {
 	t.Run("quarantined items are not evidence of a backend fault", func(t *testing.T) {
 		policy := newTestPolicy(t, nil)
 		caps := backend.Capabilities{}
-		policy.Succeeded(t0, "other")
+		policy.Succeeded(t0, "", "other")
 		for _, key := range []string{"a", "b"} {
 			if got := policy.Failed(t0.Add(time.Minute), caps, Failure{Key: key, Stage: StageSubmit, Fault: unknown, Attempts: 5}); got.Action != ActionQuarantine {
 				t.Fatalf("fifth failure of %s = %s, want quarantine", key, got.Action)
@@ -392,7 +392,7 @@ func TestPolicyCorrelatesUnknownFaults(t *testing.T) {
 	t.Run("one item failing while others succeed is quarantined", func(t *testing.T) {
 		policy := newTestPolicy(t, nil)
 		caps := backend.Capabilities{}
-		policy.Succeeded(t0, "other")
+		policy.Succeeded(t0, "", "other")
 		got := policy.Failed(t0.Add(time.Minute), caps, Failure{Key: "a", Stage: StageSubmit, Fault: unknown, Attempts: 5})
 		if got.Action != ActionQuarantine || got.Scope != backend.ScopeSegment {
 			t.Fatalf("fifth failure = %s with scope %s, want quarantine with segment scope", got.Action, got.Scope)
@@ -411,7 +411,7 @@ func TestPolicySuccessClearsAuth(t *testing.T) {
 		t.Fatalf("AuthFailing() after an auth fault = false, want true")
 	}
 	policy.Breaker().Quarantined()
-	policy.Succeeded(t0.Add(time.Hour), "a")
+	policy.Succeeded(t0.Add(time.Hour), "", "a")
 	if policy.Gate().AuthFailing() {
 		t.Fatalf("AuthFailing() after a success = true, want false")
 	}
@@ -436,7 +436,7 @@ func TestPolicyWaitSubmitSpacesCreatesAfterHold(t *testing.T) {
 		t.Fatalf("NewPolicy() = %v", err)
 	}
 
-	if err := policy.WaitSubmit(context.Background()); err != nil {
+	if err := policy.WaitSubmit(context.Background(), ""); err != nil {
 		t.Fatalf("first WaitSubmit() = %v", err)
 	}
 
@@ -449,7 +449,7 @@ func TestPolicyWaitSubmitSpacesCreatesAfterHold(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if err := policy.WaitSubmit(context.Background()); err != nil {
+			if err := policy.WaitSubmit(context.Background(), ""); err != nil {
 				t.Errorf("WaitSubmit() = %v", err)
 				return
 			}
@@ -481,6 +481,40 @@ func TestPolicyWaitSubmitSpacesCreatesAfterHold(t *testing.T) {
 	}
 }
 
+// A create that waits for the budget while its lane becomes held gives up
+// instead of sending into the hold, and the other lane still sends.
+func TestPolicyWaitSubmitGivesUpOnALaneHeldDuringTheBudgetWait(t *testing.T) {
+	const interval = 200 * time.Millisecond
+	cfg := noJitterConfig()
+	cfg.CreatesPerMinute = int(time.Minute / interval)
+	cfg.Transient = Backoff{Base: time.Hour, Max: time.Hour}
+	policy, err := NewPolicy(cfg, fixed(0))
+	if err != nil {
+		t.Fatalf("NewPolicy() = %v", err)
+	}
+	policy.IsolateLanes([]string{"primary", "secondary"})
+	if err := policy.WaitSubmit(context.Background(), "secondary"); err != nil {
+		t.Fatalf("first WaitSubmit() = %v", err)
+	}
+
+	result := make(chan error, 1)
+	go func() { result <- policy.WaitSubmit(context.Background(), "primary") }()
+	waitForReservations(t, policy.limiter, 2)
+	failed := backend.Fault{Class: backend.ClassRetryable, Scope: backend.ScopeUnknown, Reason: backend.ReasonProcessingFailed}
+	now := time.Now()
+	for _, key := range []string{"a", "b", "c"} {
+		policy.Failed(now, backend.Capabilities{}, Failure{Key: key, Lane: "primary", Stage: StageJob, JobID: true, Fault: failed, Attempts: 1})
+	}
+	if err := <-result; !errors.Is(err, ErrLaneHeld) {
+		t.Fatalf("WaitSubmit(primary) after primary was held = %v, want ErrLaneHeld", err)
+	}
+	quick, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := policy.WaitSubmit(quick, "secondary"); err != nil {
+		t.Fatalf("WaitSubmit(secondary) while only primary is held = %v, want nil", err)
+	}
+}
+
 // A caller whose context is already done gets its error at once and spends
 // no create: a request that is never sent cannot have landed.
 func TestPolicyWaitSubmitReturnsAtOnceForADoneContext(t *testing.T) {
@@ -490,12 +524,12 @@ func TestPolicyWaitSubmitReturnsAtOnceForADoneContext(t *testing.T) {
 	}
 	done, cancel := context.WithCancel(context.Background())
 	cancel()
-	if err := policy.WaitSubmit(done); !errors.Is(err, context.Canceled) {
+	if err := policy.WaitSubmit(done, ""); !errors.Is(err, context.Canceled) {
 		t.Fatalf("WaitSubmit(done) = %v, want context.Canceled", err)
 	}
 	quick, cancelQuick := context.WithTimeout(context.Background(), 500*time.Millisecond)
 	defer cancelQuick()
-	if err := policy.WaitSubmit(quick); err != nil {
+	if err := policy.WaitSubmit(quick, ""); err != nil {
 		t.Fatalf("next WaitSubmit() = %v, want the first create of the budget unspent", err)
 	}
 }
@@ -538,7 +572,7 @@ func TestPolicyBreakerResumesAfterAnHour(t *testing.T) {
 	if !policy.Breaker().QuarantinedAt(t0) {
 		t.Fatalf("fifth quarantine in a row did not trip the breaker")
 	}
-	policy.Succeeded(t0, "a")
+	policy.Succeeded(t0, "", "a")
 	if !policy.Breaker().TrippedAt(t0.Add(59 * time.Minute)) {
 		t.Fatalf("breaker closed before an hour, want it tripped until the resume time")
 	}
@@ -596,5 +630,181 @@ func TestPolicyServerErrorOnCreate(t *testing.T) {
 				t.Fatalf("a %d on create did not hold submits, want the backend held", tt.code)
 			}
 		})
+	}
+}
+
+func TestPolicyIsolatesLanes(t *testing.T) {
+	unknown := backend.Fault{Class: backend.ClassRetryable, Scope: backend.ScopeUnknown, Reason: backend.ReasonProcessingFailed}
+	caps := backend.Capabilities{MaxBatchFiles: 16}
+	isolated := func(t *testing.T) *Policy {
+		t.Helper()
+		policy := newTestPolicy(t, nil)
+		policy.IsolateLanes([]string{"primary", "secondary"})
+		return policy
+	}
+	failLane := func(policy *Policy, at time.Time, lane string, keys ...string) Decision {
+		var got Decision
+		for _, key := range keys {
+			got = policy.Failed(at, caps, Failure{Key: key, Lane: lane, Stage: StageJob, JobID: true, Fault: unknown, Attempts: 1})
+		}
+		return got
+	}
+
+	t.Run("three items failing alike in one lane hold only that lane", func(t *testing.T) {
+		policy := isolated(t)
+		got := failLane(policy, t0, "primary", "a", "b", "c")
+		if got.Action != ActionHold || got.Scope != backend.ScopeBackend || !got.Hold.Active(t0) {
+			t.Fatalf("third failure in primary = %s with scope %s and hold %v, want hold with backend scope", got.Action, got.Scope, got.Hold.Active(t0))
+		}
+		if !policy.Held(t0, "primary").Active(t0) {
+			t.Fatalf("primary is not held after three items failed alike in it")
+		}
+		if policy.Held(t0, "secondary").Active(t0) || policy.Gate().Hold(t0).Active(t0) {
+			t.Fatalf("a fault in primary held secondary or the whole backend")
+		}
+	})
+
+	t.Run("failures in one lane are not counted toward the other", func(t *testing.T) {
+		policy := isolated(t)
+		failLane(policy, t0, "primary", "a", "b")
+		got := failLane(policy, t0, "secondary", "c")
+		if got.Action != ActionRetry || got.Scope != backend.ScopeUnknown {
+			t.Fatalf("first failure in secondary = %s with scope %s, want retry with unknown scope", got.Action, got.Scope)
+		}
+	})
+
+	t.Run("every lane failing holds the whole backend", func(t *testing.T) {
+		policy := isolated(t)
+		failLane(policy, t0, "primary", "a", "b", "c")
+		failLane(policy, t0, "secondary", "a", "b", "c")
+		if !policy.Gate().Hold(t0).Active(t0) {
+			t.Fatalf("both lanes are held but the backend gate is open")
+		}
+	})
+
+	t.Run("a success in another lane does not make a lane fault a segment fault", func(t *testing.T) {
+		policy := isolated(t)
+		policy.Succeeded(t0, "secondary", "other")
+		got := policy.Failed(t0.Add(time.Minute), caps, Failure{Key: "a", Lane: "primary", Stage: StageJob, JobID: true, Fault: unknown, Attempts: 5})
+		if got.Action != ActionRetry || got.Scope != backend.ScopeUnknown {
+			t.Fatalf("fifth failure in primary = %s with scope %s, want retry with unknown scope: only secondary succeeded", got.Action, got.Scope)
+		}
+	})
+
+	t.Run("one item failing while its lane succeeds is quarantined", func(t *testing.T) {
+		policy := isolated(t)
+		policy.Succeeded(t0, "primary", "other")
+		got := policy.Failed(t0.Add(time.Minute), caps, Failure{Key: "a", Lane: "primary", Stage: StageJob, JobID: true, Fault: unknown, Attempts: 5})
+		if got.Action != ActionQuarantine || got.Scope != backend.ScopeSegment {
+			t.Fatalf("fifth failure in primary = %s with scope %s, want quarantine with segment scope", got.Action, got.Scope)
+		}
+	})
+
+	t.Run("auth and backend faults still hold every lane", func(t *testing.T) {
+		for _, fault := range []backend.Fault{authFault, outage} {
+			policy := isolated(t)
+			policy.Failed(t0, caps, Failure{Key: "a", Lane: "primary", Stage: StageSubmit, Fault: fault, Attempts: 1})
+			if !policy.Held(t0, "secondary").Active(t0) {
+				t.Fatalf("%s in primary did not hold secondary", fault.Reason)
+			}
+		}
+	})
+
+	t.Run("a success in a lane resets its own backoff", func(t *testing.T) {
+		policy := isolated(t)
+		first := failLane(policy, t0, "primary", "a", "b", "c").Hold.Until.Sub(t0)
+		after := first + time.Second
+		failLane(policy, t0.Add(after), "primary", "d")
+		policy.Succeeded(t0.Add(after), "primary", "e")
+		later := t0.Add(2 * after)
+		again := failLane(policy, later, "primary", "f", "g", "h").Hold.Until.Sub(later)
+		if again != first {
+			t.Fatalf("hold after a success = %v, want the first hold %v again", again, first)
+		}
+	})
+
+	t.Run("without isolation a lane shares the backend hold", func(t *testing.T) {
+		policy := newTestPolicy(t, nil)
+		failLane(policy, t0, "primary", "a", "b", "c")
+		if !policy.Gate().Hold(t0).Active(t0) || !policy.Held(t0, "secondary").Active(t0) {
+			t.Fatalf("a policy with no isolated lanes did not hold the whole backend")
+		}
+		if policy.LaneHold(t0, "primary").Active(t0) {
+			t.Fatalf("a policy with no isolated lanes reported a lane hold")
+		}
+	})
+
+	t.Run("a lane hold is reported apart from the backend hold", func(t *testing.T) {
+		policy := isolated(t)
+		failLane(policy, t0, "primary", "a", "b", "c")
+		if !policy.LaneHold(t0, "primary").Active(t0) || policy.LaneHold(t0, "secondary").Active(t0) {
+			t.Fatalf("lane holds after primary failed = %v and %v, want only primary held", policy.LaneHold(t0, "primary").Active(t0), policy.LaneHold(t0, "secondary").Active(t0))
+		}
+		other := isolated(t)
+		other.Failed(t0, caps, Failure{Key: "a", Lane: "primary", Stage: StageSubmit, Fault: outage, Attempts: 1})
+		if other.LaneHold(t0, "primary").Active(t0) {
+			t.Fatalf("a backend outage showed as a lane hold")
+		}
+	})
+}
+
+// A lane stays down after its hold ends until an item succeeds in it, so a
+// caller can tell a lane that may still be failing from one seen to work.
+func TestPolicyLaneStaysDownAfterItsHoldUntilItSucceeds(t *testing.T) {
+	unknown := backend.Fault{Class: backend.ClassRetryable, Scope: backend.ScopeUnknown, Reason: backend.ReasonProcessingFailed}
+	caps := backend.Capabilities{MaxBatchFiles: 16}
+	policy := newTestPolicy(t, nil)
+	policy.IsolateLanes([]string{"primary", "secondary"})
+	if policy.LaneDown(t0, "primary") {
+		t.Fatal("primary is down before anything failed")
+	}
+	var hold Decision
+	for _, key := range []string{"a", "b", "c"} {
+		hold = policy.Failed(t0, caps, Failure{Key: key, Lane: "primary", Stage: StageJob, JobID: true, Fault: unknown, Attempts: 1})
+	}
+	after := hold.Hold.Until.Add(time.Second)
+	if policy.LaneHold(after, "primary").Active(after) {
+		t.Fatal("primary is still held after its hold ended")
+	}
+	if !policy.LaneDown(after, "primary") {
+		t.Fatal("primary is not down after its hold ended with no success since")
+	}
+	if policy.LaneDown(after, "secondary") {
+		t.Fatal("secondary is down, but only primary failed")
+	}
+	policy.Succeeded(after, "secondary", "d")
+	if !policy.LaneDown(after, "primary") {
+		t.Fatal("a success in secondary brought primary back up")
+	}
+	policy.Succeeded(after, "primary", "e")
+	if policy.LaneDown(after, "primary") {
+		t.Fatal("primary is still down after an item succeeded in it")
+	}
+}
+
+// A job that confirms during a hold, such as one submitted before it, and
+// then more failures in the same hold leave the lane down after the hold
+// ends: the last thing seen in it was a failure.
+func TestPolicyLaneFailingAgainWithinItsHoldStaysDownAfterIt(t *testing.T) {
+	unknown := backend.Fault{Class: backend.ClassRetryable, Scope: backend.ScopeUnknown, Reason: backend.ReasonProcessingFailed}
+	caps := backend.Capabilities{MaxBatchFiles: 16}
+	policy := newTestPolicy(t, nil)
+	policy.IsolateLanes([]string{"primary", "secondary"})
+	var first Decision
+	for _, key := range []string{"a", "b", "c"} {
+		first = policy.Failed(t0, caps, Failure{Key: key, Lane: "primary", Stage: StageJob, JobID: true, Fault: unknown, Attempts: 1})
+	}
+	within := t0.Add(time.Millisecond)
+	policy.Succeeded(within, "primary", "d")
+	var again Decision
+	for _, key := range []string{"e", "f", "g"} {
+		again = policy.Failed(within, caps, Failure{Key: key, Lane: "primary", Stage: StageJob, JobID: true, Fault: unknown, Attempts: 1})
+	}
+	if again.Scope != backend.ScopeBackend || !first.Hold.Active(within) {
+		t.Fatalf("failures after the success = scope %s, first hold active %v; want them held as the lane's within the first hold", again.Scope, first.Hold.Active(within))
+	}
+	after := policy.LaneHold(within, "primary").Until.Add(time.Second)
+	if !policy.LaneDown(after, "primary") {
+		t.Fatal("primary is not down after its hold, but it failed again after its last success")
 	}
 }

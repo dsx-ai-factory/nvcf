@@ -24,6 +24,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
+	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
 )
@@ -49,6 +50,9 @@ const (
 	// GatewayProxyOutcomeUpstreamStatus marks a non-2xx response passed through
 	// from the upstream service.
 	GatewayProxyOutcomeUpstreamStatus GatewayProxyOutcome = "upstream_status"
+	// GatewayProxyOutcomeUpstreamOverloaded marks an upstream 529 that the
+	// gateway returned as 429 for an overloadAs429 route.
+	GatewayProxyOutcomeUpstreamOverloaded GatewayProxyOutcome = "upstream_overloaded"
 )
 
 // ErrorSourceHeader is added to non-2xx responses so clients and support can
@@ -81,7 +85,8 @@ func TracedRoundTripper(rt http.RoundTripper) http.RoundTripper {
 	if rt == nil {
 		rt = http.DefaultTransport
 	}
-	traced := otelhttp.NewTransport(clientMetricsRoundTripper{rt}, spanNameFormatter, otelhttp.WithMetricAttributesFn(shadowMetricAttributes))
+	metrics := clientMetricsRoundTripper{RoundTripper: rt, complete: newResponseCompleteHistogram(otel.GetMeterProvider())}
+	traced := otelhttp.NewTransport(metrics, spanNameFormatter, otelhttp.WithMetricAttributesFn(shadowMetricAttributes))
 	return dispatchRoundTripper{traced}
 }
 
@@ -133,7 +138,8 @@ func AddFunctionIDMetricAttribute(ctx context.Context, functionID string) {
 func AddGatewayProxyOutcomeMetricAttribute(ctx context.Context, outcome GatewayProxyOutcome) {
 	switch outcome {
 	case GatewayProxyOutcomeClientCanceled, GatewayProxyOutcomeProxyError,
-		GatewayProxyOutcomeRejected, GatewayProxyOutcomeUpstreamStatus:
+		GatewayProxyOutcomeRejected, GatewayProxyOutcomeUpstreamStatus,
+		GatewayProxyOutcomeUpstreamOverloaded:
 		if state := processingFromContext(ctx); state != nil {
 			state.outcome = string(outcome)
 		}

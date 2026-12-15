@@ -27,12 +27,20 @@ write_values() {
     --selector name=nats write-values --output-file-template "$1" >/dev/null
 }
 
+# Read a tag default from the stack template so pin bumps need no test edit.
+template_tag_default() {
+  local tag
+  tag="$(sed -n "s/.*dig \"nats\" $1 \"image\" \"tag\" .*default \"\([^\"]*\)\".*/\1/p" "$stack_dir/global.yaml.gotmpl")"
+  test -n "$tag" && test "$(printf '%s\n' "$tag" | wc -l)" -eq 1 || fail "no single $1 tag default in global.yaml.gotmpl"
+  printf '%s\n' "$tag"
+}
+
 printf '{}\n' > "$environment_file"
 write_values "$work_dir/default.yaml"
 assert_equal "$(yq -r '.nats.container.image | .registry + "/" + .repository + ":" + .tag' "$work_dir/default.yaml")" \
-  'docker.io/synadia/nats-server:2.14.9-alpine3.22' 'patched server default'
+  "docker.io/synadia/nats-server:$(template_tag_default '"container"')" 'patched server default'
 assert_equal "$(yq -r '.nats.reloader.image.tag' "$work_dir/default.yaml")" \
-  '0.25.0' 'patched reloader default'
+  "$(template_tag_default '"reloader"')" 'patched reloader default'
 assert_equal "$(yq -r '.nats.natsBox.container.image.tag' "$work_dir/default.yaml")" \
   "$(yq -r '.nats.natsBox.container.image.tag' "$repo_root/deploy/helm/nats/values.yaml")" 'box tag matches owning chart'
 assert_equal "$(yq '.nats.natsBox.podTemplate' "$work_dir/default.yaml")" null 'no unconditional box policy'

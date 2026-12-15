@@ -106,3 +106,52 @@ func (s *Store) Evict(id string) error {
 		return nil
 	})
 }
+
+// GiveUpDestinations quarantines the named destinations of a prepared
+// segment that every other destination has confirmed, so the segment is
+// confirmed and its source can be deleted without ever reaching them. Each
+// named destination must be prepared and in no batch, so nothing of it is
+// in flight. The disk guard calls it to free the spool while those
+// destinations are held; the caller counts the loss.
+func (s *Store) GiveUpDestinations(id string, destinations []string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	seg, ok := s.segments[id]
+	if !ok {
+		return fmt.Errorf("%w: segment %s", journal.ErrNotFound, shortID(id))
+	}
+	if seg.State != journal.StatePrepared || len(destinations) == 0 {
+		return fmt.Errorf("%w: segment %s is %s, not prepared", journal.ErrInvalidTransition, shortID(id), seg.State)
+	}
+	confirmed := 0
+	for name, dest := range seg.Destinations {
+		switch {
+		case slices.Contains(destinations, name):
+			if dest.State != journal.StatePrepared || dest.BatchID != "" {
+				return fmt.Errorf("%w: segment %s destination %q is %s and cannot be given up", journal.ErrInvalidTransition, shortID(id), name, dest.State)
+			}
+		case dest.State == journal.StateConfirmed:
+			confirmed++
+		default:
+			return fmt.Errorf("%w: segment %s destination %q is still %s", journal.ErrInvalidTransition, shortID(id), name, dest.State)
+		}
+	}
+	for _, name := range destinations {
+		if seg.Destinations[name] == nil {
+			return fmt.Errorf("%w: segment %s has no destination %q", journal.ErrInvalidTransition, shortID(id), name)
+		}
+	}
+	if confirmed == 0 {
+		return fmt.Errorf("%w: segment %s has no confirmed destination", journal.ErrInvalidTransition, shortID(id))
+	}
+	return s.updateSegmentLocked(id, func(seg *journal.Segment) error {
+		for _, name := range destinations {
+			seg.Destinations[name].State = journal.StateQuarantined
+		}
+		// A move outside the state table: Prepared to Confirmed is never
+		// taken by a submit.
+		seg.State = journal.StateConfirmed
+		seg.ConfirmedAt = s.now()
+		return nil
+	})
+}

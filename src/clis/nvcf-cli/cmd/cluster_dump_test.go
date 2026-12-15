@@ -20,8 +20,12 @@ package cmd
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
@@ -30,9 +34,54 @@ import (
 	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 
 	"nvcf-cli/internal/clusterdump"
 )
+
+func TestDumpCollectorRejectsInvalidOptionsAndCertificateAuthority(t *testing.T) {
+	oldControl, oldCompute, oldOnly, oldInclude, oldRedact := dumpControlPlaneCtx, dumpComputePlaneCtx, dumpComputeOnly, dumpInclude, dumpRedact
+	t.Cleanup(func() {
+		dumpControlPlaneCtx, dumpComputePlaneCtx, dumpComputeOnly, dumpInclude, dumpRedact = oldControl, oldCompute, oldOnly, oldInclude, oldRedact
+	})
+	dumpInclude = []string{"invalid-section"}
+	_, err := newDumpCollector()
+	require.Error(t, err)
+	dumpInclude = []string{" ", "logs"}
+	dumpRedact = clusterdump.RedactSecrets
+	options, err := dumpOptionsFromFlags()
+	require.NoError(t, err)
+	assert.True(t, options.Has(clusterdump.SectionLogs))
+	file := filepath.Join(t.TempDir(), "kubeconfig")
+	body := "apiVersion: v1\nkind: Config\nclusters:\n- name: fixture\n  cluster:\n    server: https://127.0.0.1:1\n    certificate-authority-data: " + base64.StdEncoding.EncodeToString([]byte("invalid PEM")) + "\ncontexts:\n- name: fixture\n  context:\n    cluster: fixture\n    user: fixture\ncurrent-context: fixture\nusers:\n- name: fixture\n  user: {}\n"
+	require.NoError(t, os.WriteFile(file, []byte(body), 0o600))
+	t.Setenv("KUBECONFIG", file)
+	for _, compute := range []bool{false, true} {
+		dumpComputeOnly = compute
+		dumpControlPlaneCtx, dumpComputePlaneCtx = "fixture", "fixture"
+		_, err = loadDumpCollector()
+		want := "build control-plane kube client"
+		if compute {
+			want = "build compute-plane kube client"
+		}
+		require.ErrorContains(t, err, want)
+	}
+	dumpComputeOnly, dumpComputePlaneCtx = true, "missing"
+	_, err = loadDumpCollector()
+	require.ErrorContains(t, err, "build compute-plane rest config")
+}
+
+func TestDumpBundleReportsArchiveEncodingFailure(t *testing.T) {
+	previous := dumpBundle
+	t.Cleanup(func() { dumpBundle = previous })
+	dumpBundle = filepath.Join(t.TempDir(), "bundle.tar.gz")
+	command := &cobra.Command{}
+	command.SetOut(&bytes.Buffer{})
+	err := writeDump(command, clusterdump.Dump{CollectedAt: time.Date(10000, 1, 1, 0, 0, 0, 0, time.UTC)})
+	require.ErrorContains(t, err, "write bundle archive")
+	assert.ErrorContains(t, err, "year outside of range")
+}
 
 // fakeDumpCollector is a test double for dumpCollector.
 type fakeDumpCollector struct {
@@ -297,4 +346,116 @@ func TestClusterDump_BundleDirectory(t *testing.T) {
 	data, err := os.ReadFile(filepath.Join(dir, "dump.json"))
 	require.NoError(t, err)
 	assert.True(t, json.Valid(data), "dump.json must be valid JSON")
+}
+
+func TestDumpCollectorBuildsIsolatedPlaneClients(t *testing.T) {
+	for _, mode := range []string{"control", "both", "compute", "missing context"} {
+		t.Run(mode, func(t *testing.T) {
+			resetDumpFlags(t)
+			controlRequests, computeRequests := make(chan string, 4), make(chan string, 4)
+			serverFor := func(plane string, requests chan<- string) *httptest.Server {
+				t.Helper()
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					requests <- r.Method + " " + r.URL.Path
+					w.Header().Set("Content-Type", "application/json")
+					var response any
+					switch r.URL.Path {
+					case "/api/v1/namespaces":
+						response = map[string]any{"apiVersion": "v1", "kind": "NamespaceList", "items": []any{map[string]any{"metadata": map[string]string{"name": plane}}}}
+					case "/apis/nvcf.nvidia.io/v1/nvcfbackends":
+						response = map[string]any{"apiVersion": "nvcf.nvidia.io/v1", "kind": "NVCFBackendList", "items": []any{map[string]any{"metadata": map[string]string{"name": plane}}}}
+					case "/version":
+						response = map[string]string{"major": "1", "minor": "30", "gitVersion": "v1.30.0-" + plane}
+					default:
+						t.Errorf("unexpected %s request: %s %s", plane, r.Method, r.URL.Path)
+						http.NotFound(w, r)
+						return
+					}
+					assert.NoError(t, json.NewEncoder(w).Encode(response))
+				}))
+				t.Cleanup(server.Close)
+				return server
+			}
+			controlServer, computeServer := serverFor("control", controlRequests), serverFor("compute", computeRequests)
+			config := filepath.Join(t.TempDir(), "kubeconfig")
+			content := fmt.Sprintf(`apiVersion: v1
+kind: Config
+clusters:
+- name: control-cluster
+  cluster:
+    server: %s
+- name: compute-cluster
+  cluster:
+    server: %s
+contexts:
+- name: control
+  context:
+    cluster: control-cluster
+    user: fixture
+- name: compute
+  context:
+    cluster: compute-cluster
+    user: fixture
+current-context: control
+users:
+- name: fixture
+  user: {}
+`, controlServer.URL, computeServer.URL)
+			require.NoError(t, os.WriteFile(config, []byte(content), 0o600))
+			t.Setenv("KUBECONFIG", config)
+			dumpControlPlaneCtx, dumpComputePlaneCtx, dumpComputeOnly = "control", "", false
+			dumpInclude, dumpRedact, dumpLogTail, dumpMaxLogBytes = nil, "secrets", 10, 1024
+			if mode == "both" {
+				dumpComputePlaneCtx = "compute"
+			}
+			if mode == "compute" {
+				dumpComputeOnly, dumpComputePlaneCtx = true, "compute"
+			}
+			if mode == "missing context" {
+				dumpControlPlaneCtx = "missing"
+			}
+			got, err := loadDumpCollector()
+			if mode == "missing context" {
+				require.ErrorContains(t, err, "missing")
+				assert.Empty(t, controlRequests)
+				assert.Empty(t, computeRequests)
+				return
+			}
+			require.NoError(t, err)
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			for _, plane := range []struct {
+				name      string
+				collector *clusterdump.PlaneCollector
+				present   bool
+				requests  <-chan string
+			}{
+				{name: "control", collector: got.Control, present: mode != "compute", requests: controlRequests},
+				{name: "compute", collector: got.Compute, present: mode == "both" || mode == "compute", requests: computeRequests},
+			} {
+				if !plane.present {
+					require.Nil(t, plane.collector, plane.name)
+					assert.Empty(t, plane.requests)
+					continue
+				}
+				require.NotNil(t, plane.collector, plane.name)
+				assert.Equal(t, plane.name, plane.collector.Context)
+				namespaces, err := plane.collector.Kube.CoreV1().Namespaces().List(ctx, metav1.ListOptions{})
+				require.NoError(t, err)
+				require.Len(t, namespaces.Items, 1)
+				assert.Equal(t, plane.name, namespaces.Items[0].Name)
+				backends, err := plane.collector.Dynamic.Resource(schema.GroupVersionResource{Group: "nvcf.nvidia.io", Version: "v1", Resource: "nvcfbackends"}).List(ctx, metav1.ListOptions{})
+				require.NoError(t, err)
+				require.Len(t, backends.Items, 1)
+				assert.Equal(t, plane.name, backends.Items[0].GetName())
+				version, err := plane.collector.Discovery.ServerVersion()
+				require.NoError(t, err)
+				assert.Equal(t, "v1.30.0-"+plane.name, version.GitVersion)
+				require.Len(t, plane.requests, 3)
+				assert.Equal(t, "GET /api/v1/namespaces", <-plane.requests)
+				assert.Equal(t, "GET /apis/nvcf.nvidia.io/v1/nvcfbackends", <-plane.requests)
+				assert.Equal(t, "GET /version", <-plane.requests)
+			}
+		})
+	}
 }

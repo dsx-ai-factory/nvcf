@@ -21,7 +21,7 @@ command or output-format mechanics. Keep `When I run command` plus an
 assertion as the escape hatch for uncommon or command-specific behavior.
 
 Function and task lifecycle steps, plus API key generation for their backing
-services and Event Ledger, are a narrow command-adapter exception. They
+services, Event Ledger and ICMS, are a narrow command-adapter exception. They
 store only the selected `nvcf-cli` config, pass visible arguments to one CLI
 command, and preserve the real command result. They do not store function or
 task identity, apply defaults, parse or normalize product values, or enforce
@@ -80,6 +80,11 @@ logic into `dsl/`.
   scenario under a `# Beta decision routes` comment, which `TestLLMRoutingFeaturesRejectIncompleteAndMisroutedResponses`
   uses to stop its slice; their wiring test is
   `TestDecisionRouteScenariosRejectBrokenGateways`.
+- The gRPC acquisition wait scenario (`@grpc-acquisition-wait`) in the
+  multi-cluster Helmfile feature is opt-in: `TestMultiClusterHelmfile`
+  excludes it unless `BDD_GRPC_ACQUISITION_WAIT` is set, because it needs a
+  gRPC proxy that reads `nvcf-poll-seconds`. Its wiring test is
+  `TestGrpcAcquisitionWaitScenarioIsOptIn`.
 - The BYOO feature reads its task sample from `SAMPLE_BYOO_TASK_IMAGE` and its
   function sample from `SAMPLE_BYOO_FUNCTION_IMAGE`. Tag every BYOO
   scenario that installs, upgrades, or removes a release with `@stack-change`
@@ -89,11 +94,21 @@ logic into `dsl/`.
   shadowed. Its session keys and first messages are chosen for fixed hash
   buckets on either side of 50 percent; if the sampling hash or canonical
   first-message form changes, pick new values and update the comment.
-- The Vanity Gateway request body scenario (`@vanity-request-body`) sends
+- The Vanity Gateway request body scenarios (`@vanity-request-body`) send
   bodies longer than the gateway's 64 KiB routing prefix with the routing
-  fields first and last, and reads the forwarded request back from the echo
-  sample. It asserts forwarded bytes, not the request body read metric, so it
-  passes against the released gateway image as well as a branch build.
+  fields first and last. The first reads the forwarded request back from the
+  echo sample. It asserts forwarded bytes, not the request body read metric,
+  so it passes against the released gateway image as well as a branch build.
+  The second sets `maxStreamedRequestSizeBytes` above the 64 MiB buffered
+  limit, sends 80 MiB bodies from files under `tests/bdd/out/`, and checks
+  the echo sample's body digest, because the echo reply is capped at 1 MiB.
+  It needs a Vanity Gateway chart that has the streamed limit, an echo
+  sample with the body controls (`LOAD_TESTER_MAX_REQUEST_BYTES` and
+  `X-Load-Tester-Body-Digest`), and a gateway image with the limit. The
+  scenario sets the image tag from `VANITY_GATEWAY_IMAGE_TAG` and checks the
+  running image, because the pinned chart's default image predates the limit.
+  `TestSingleClusterHelmfile` defaults the variable to a released gateway;
+  drop that default once the pinned chart's appVersion has the limit.
 - Gateway API route readiness tables expose each route's kind, name,
   namespace, and intended Gateway parent plus the shared context and timeout.
   The step requires `Accepted=True` and `ResolvedRefs=True` for that parent but
@@ -264,6 +279,15 @@ multi-cluster feature:
    ... no matching key(s) found"). Switch the context to the
    compute context explicitly through `COMPUTE_KUBE_CONTEXT` (or a
    compute-scoped kubeconfig) before `make register-cluster`, not after.
+
+## Topology-sensitive coverage
+
+For changes affecting cross-cluster worker connectivity, follow the root
+validation rule and `ai-tooling/dev/skills/nvcf-self-hosted-local-dev/SKILL.md`.
+Reuse the workload scenarios in `features/multi-cluster-helmfile.feature` for
+HTTP, gRPC, Helm functions, and LLM invocation. Select coverage for the affected
+path; the CLI multi-cluster install/profile checks alone do not prove worker
+traffic. Keep feature setup dependencies intact when selecting scenarios.
 
 ## Tests
 

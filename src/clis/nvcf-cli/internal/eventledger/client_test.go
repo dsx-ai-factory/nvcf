@@ -20,13 +20,49 @@ package eventledger
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestListEventsRejectsMalformedJSONResponse(t *testing.T) {
+	var calls atomic.Int32
+	c := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		assert.Equal(t, "/v3/ledger/namespace/fixture/events", r.URL.Path)
+		_, _ = io.WriteString(w, "{")
+	}, "")
+	got, err := c.ListEvents(context.Background(), "fixture", EventsContext{}, EventsAttribute{})
+	require.Nil(t, got)
+	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+	assert.ErrorContains(t, err, "decoding event ledger response")
+	assert.Equal(t, int32(1), calls.Load())
+}
+
+func TestEventLedgerCancelledRequestPreservesCause(t *testing.T) {
+	var calls atomic.Int32
+	c := newTestClient(t, func(http.ResponseWriter, *http.Request) { calls.Add(1) }, "")
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	got, err := c.GetStats(ctx, "fixture", StatsOptions{})
+	require.Nil(t, got)
+	require.ErrorIs(t, err, context.Canceled)
+	assert.ErrorContains(t, err, "event ledger request failed")
+	assert.Zero(t, calls.Load())
+}
+
+func TestEventLedgerMalformedURLFailsBeforeSending(t *testing.T) {
+	c, err := NewClient(Config{ServiceURL: "http://[invalid", APIKey: "fixture-key"})
+	require.NoError(t, err)
+	got, err := c.GetStats(context.Background(), "fixture", StatsOptions{})
+	require.Nil(t, got)
+	require.ErrorContains(t, err, "building request")
+}
 
 func newTestClient(t *testing.T, handler http.HandlerFunc, host string) *Client {
 	t.Helper()

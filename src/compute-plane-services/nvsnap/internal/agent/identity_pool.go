@@ -67,7 +67,7 @@ func poolSlotOf(base, key string) (int, bool) {
 func recordInstanceIDs(d map[string]string) []string {
 	seen := map[string]bool{}
 	for k, v := range d {
-		if !strings.HasPrefix(k, "kubeRegistrations.") {
+		if !isKubeRegistrationKey(k) {
 			continue
 		}
 		var r rankRegistrations
@@ -142,7 +142,8 @@ func (a *Agent) instanceIDHeld(ctx context.Context, ns string, ids []string) (st
 // poolSlotForRestore returns the record key a pod of the configuration base
 // in ns, of process configuration processConfig, restores from: base itself for a configuration without a pool (its
 // record names no instance ID, or there is none), else the first complete
-// slot whose instance IDs no running pod of ns holds and no other admitted
+// slot whose identity no running pod of ns holds (slotIdentity: Kubernetes
+// instance IDs or an etcd lease) and no other admitted
 // restore is about to take (slotRestoresPending). "" when every slot is
 // in use: the pod starts cold, and is captured into a new slot.
 func (a *Agent) poolSlotForRestore(ctx context.Context, ns, base, processConfig string) string {
@@ -160,11 +161,11 @@ func (a *Agent) poolSlotForRestore(ctx context.Context, ns, base, processConfig 
 		if err != nil {
 			return "" // cannot tell which record restores this pod: cold
 		}
-		ids := recordInstanceIDs(cm.Data)
-		if len(ids) == 0 || cm.Data["size"] != "1" {
-			// Not a pool: workers without Kubernetes registrations, or an
-			// instance of several ranks (only single-rank configurations get
-			// slots), whose ranks the restore checks per ordinal.
+		if pooled, _, _ := a.slotIdentity(ctx, ns, withoutHolder(cm.Data)); !pooled {
+			// Not a pool: workers with no identity a capture keeps
+			// (Kubernetes registrations or an etcd lease), or an instance of
+			// several ranks (only single-rank configurations get slots),
+			// whose ranks the restore checks per ordinal.
 			return key
 		}
 		if !slotRestorableIn(key, cm.Data, ns) || !slotOfConfig(cm.Data, processConfig) {
@@ -178,15 +179,61 @@ func (a *Agent) poolSlotForRestore(ctx context.Context, ns, base, processConfig 
 		if pending[key] {
 			continue // another pod's restore from it is admitted and has not run yet
 		}
-		held, err := a.instanceIDHeld(ctx, ns, ids)
+		_, held, err := a.slotIdentity(ctx, ns, cm.Data)
 		if err != nil {
 			return "" // cannot tell whether its identity is free: cold
 		}
-		if held == "" {
+		if !held {
 			return key
 		}
 	}
 	return ""
+}
+
+// withoutHolder is d without its etcd identity's holder: whether a record
+// is a pool's slot does not depend on who holds it, so asking it reads no
+// pod.
+func withoutHolder(d map[string]string) map[string]string {
+	if d[identityHolderKey] == "" {
+		return d
+	}
+	c := make(map[string]string, len(d))
+	for k, v := range d {
+		if k != identityHolderKey {
+			c[k] = v
+		}
+	}
+	return c
+}
+
+// slotIdentity reports whether single-rank slot record d is a slot of an
+// identity pool, and whether a pod of ns holds its identity now:
+//   - Kubernetes discovery: the slot's instance IDs, held while a live pod
+//     of ns claims them (instanceIDHeld);
+//   - etcd discovery (identity_etcd.go): the slot's lease, held while the
+//     pod its record names as holder exists (holderAlive). The restore's
+//     claim and lease grant still decide (claimIdentity refuses a live
+//     holder, etcd refuses a live lease); this only picks the slot.
+//
+// pooled is false for a record of neither (it restores every pod of the
+// configuration, as before pools) and for an instance of several ranks.
+func (a *Agent) slotIdentity(ctx context.Context, ns string, d map[string]string) (pooled, held bool, err error) {
+	if d["size"] != "1" {
+		return false, false, nil
+	}
+	if ids := recordInstanceIDs(d); len(ids) > 0 {
+		h, err := a.instanceIDHeld(ctx, ns, ids)
+		return true, h != "", err
+	}
+	if hasIdentity(d) {
+		h := d[identityHolderKey]
+		if h == "" {
+			return true, false, nil
+		}
+		alive, err := a.holderAlive(ctx, h)
+		return true, alive, err
+	}
+	return false, false, nil
 }
 
 // slotOfConfig reports whether the single-rank slot record d was captured
@@ -215,7 +262,8 @@ func slotRestorableIn(key string, d map[string]string, ns string) bool {
 
 // poolHasFreeSlot reports whether the configuration base has a slot pod
 // could restore from in ns (slotRestorableIn, of pod's process
-// configuration) whose instance IDs no running pod of ns holds and that no
+// configuration) whose identity no running pod of ns holds (slotIdentity)
+// and that no
 // admitted restore is about to take (slotRestoresPending): a replica that
 // started cold anyway did so for another reason than a full pool, and is not
 // captured into a new slot. False when it has no record at all.
@@ -246,11 +294,8 @@ func (a *Agent) poolHasFreeSlot(ctx context.Context, ns, base string, pod *corev
 		if pending[poolSlotKey(base, k)] {
 			continue // its restore is admitted: taken
 		}
-		ids := recordInstanceIDs(cm.Data)
-		if len(ids) == 0 {
-			return true
-		}
-		if held, err := a.instanceIDHeld(ctx, ns, ids); err != nil || held == "" {
+		pooled, held, err := a.slotIdentity(ctx, ns, cm.Data)
+		if !pooled || err != nil || !held {
 			return true
 		}
 	}
@@ -285,22 +330,28 @@ func (a *Agent) slotRestoresPending(ctx context.Context, ns string) (map[string]
 
 // poolSlotForCapture returns the slot key of the configuration base that
 // a capture of a cold-started replica goes into: the first slot with no
-// record, or whose record may be captured again (or replaced, by replace).
-// false when the pool is full.
-func (c *criuAutoRestorer) poolSlotForCapture(ctx context.Context, base string, replace func(map[string]string) bool) (string, bool) {
+// record, or whose record may be captured again by an instance of
+// namespace ns (or replaced, by replace). false when the pool is full;
+// err when a slot's record, or the namespace a refusal is told by, cannot
+// be read: nothing is known of the pool then, and the caller tries again.
+func (c *criuAutoRestorer) poolSlotForCapture(ctx context.Context, base, ns string, replace func(map[string]string) bool) (slot string, ok bool, err error) {
 	cms := c.a.kubeClient.CoreV1().ConfigMaps(c.a.criuFailedNamespace())
 	for k := 0; k < identityPoolSlots; k++ {
 		key := poolSlotKey(base, k)
 		cm, err := cms.Get(ctx, criuGroupConfigMapName(key), metav1.GetOptions{})
 		if apierrors.IsNotFound(err) {
-			return key, true
+			return key, true, nil
 		}
 		if err != nil {
-			return "", false
+			return "", false, err
 		}
-		if c.groupRecaptures(ctx, cm.Data) || (replace != nil && replace(cm.Data)) {
-			return key, true
+		again, err := c.groupRecaptures(ctx, cm.Data, ns)
+		if err != nil {
+			return "", false, err
+		}
+		if again || (replace != nil && replace(cm.Data)) {
+			return key, true, nil
 		}
 	}
-	return "", false
+	return "", false, nil
 }

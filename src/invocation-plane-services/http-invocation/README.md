@@ -8,7 +8,7 @@ Local image builds do not publish a release.
 
 Requires [bazelisk](https://github.com/bazelbuild/bazelisk) (`bazel` on
 PATH delegating to the version pinned in `.bazelversion`).
-`MODULE.bazel` pulls the Rust toolchain (1.91.1), `rules_rust`,
+`MODULE.bazel` pulls the Rust toolchain (1.97.0), `rules_rust`,
 `crate_universe`, `rules_oci`, and the distroless/cc base image; no
 host toolchains are needed beyond a recent Linux (or macOS) and the
 `bazel` shim.

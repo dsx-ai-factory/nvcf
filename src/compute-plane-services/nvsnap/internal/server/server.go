@@ -85,6 +85,9 @@ type Config struct {
 	// unchanged. Read from NVSNAP_AGENT_TOKEN, which the chart projects
 	// from the nvsnap-agent-token Secret.
 	AgentToken string
+	// AgentNamespace is the namespace the agent DaemonSet runs in, where a
+	// peer URL's agent pod is looked up. Empty: ManifestNamespace.
+	AgentNamespace string
 }
 
 // Server is the K8s-aware NVSNAP API server.
@@ -1371,22 +1374,81 @@ func (s *Server) deleteL2Artifacts(ctx context.Context, namespace, hash string, 
 	snapName := "snap-" + short
 	leaseName := "nvsnap-promote-" + short
 
-	for _, name := range []string{roxName, rwxName} {
-		err := s.kubeClient.CoreV1().PersistentVolumeClaims(namespace).
-			Delete(ctx, name, metav1.DeleteOptions{})
-		switch {
-		case err == nil:
-			result.L2PVCs++
-			result.AnySuccess = true
-		case apierrors.IsNotFound(err):
-			// already gone
-		default:
-			result.Errors = append(result.Errors,
-				fmt.Sprintf("L2 PVC %s/%s DELETE: %v", namespace, name, err))
-		}
+	// The L2 storage class keeps volumes (reclaim Retain), so a deleted
+	// claim leaves its PV Released with the storage still allocated. Find
+	// the volumes provisioned for the two claims (a rox restored from a
+	// snapshot, an unpromoted writer's) while the claims still name them:
+	// once a claim is gone a retry could not find its volume. On any
+	// failure the claims stay, and the catalog row with them (the cascade
+	// keeps rows when a tier fails), so the delete can be retried.
+	roxVolumes, err := s.l2ProvisionedVolumes(ctx, namespace, roxName)
+	if err != nil {
+		result.Errors = append(result.Errors, fmt.Sprintf("L2 volumes of %s: %v; claims kept for a retry", short, err))
+		return
+	}
+	rwxVolumes, err := s.l2ProvisionedVolumes(ctx, namespace, rwxName)
+	if err != nil {
+		result.Errors = append(result.Errors, fmt.Sprintf("L2 volumes of %s: %v; claims kept for a retry", short, err))
+		return
+	}
+	// A rox bound to a provisioned volume is a snapshot clone, never a
+	// shared primary (a shared rox binds to a view): hand it back now.
+	if !s.reclaimAndDeleteL2Claim(ctx, namespace, short, roxName, roxVolumes, result) {
+		return
 	}
 
-	err := s.dynClient.Resource(volumeSnapshotGVR).Namespace(namespace).
+	// A shared-volume promote leaves more than the two claims: rox claims
+	// minted in other namespaces (labelled by hash), the static view PVs
+	// over the writer's volume, and that volume's primary PV, kept Retain
+	// so the views outlive the writer claim. The promoter's own delete
+	// removes the claims and views and hands the primary back once none is
+	// left; it does nothing for a hash that was never promoted this way.
+	//
+	// It runs before the writer's volume is handed back: the writer claim
+	// may still be bound to the primary (the promote could not delete it)
+	// while a view in another namespace still mounts that volume. Until
+	// the promoter reports every view gone, nothing more is set to Delete
+	// and the writer claim stays, so the error keeps the row for a retry.
+	//
+	// The promoter's delete also removes the rox claims EnsureClaim cloned
+	// from the snapshot in other namespaces; each holds a provisioned
+	// volume under the same Retain class. Hand those back first, while
+	// the claims still name them; on a failure keep every claim.
+	//
+	// Another namespace can hold its own promote of the hash (a capture of
+	// the same content there). Its claims, views and volumes are not this
+	// record's: the promoter leaves them, and the clones too, since a
+	// clone does not say which promote's snapshot it came from.
+	promoter := &checkpointstore.SharedVolumePromoter{KubeClient: s.kubeClient}
+	elsewhere, err := promoter.PromotedElsewhere(ctx, hash, namespace)
+	if err != nil {
+		result.Errors = append(result.Errors, fmt.Sprintf("L2 promotes of %s: %v; claims kept for a retry", short, err))
+		return
+	}
+	if len(elsewhere) == 0 {
+		if err := s.reclaimL2ClonesElsewhere(ctx, namespace, hash); err != nil {
+			result.Errors = append(result.Errors, fmt.Sprintf("L2 clones of %s: %v; claims kept for a retry", short, err))
+			return
+		}
+	}
+	if err := promoter.Delete(ctx, hash, namespace); err != nil {
+		result.Errors = append(result.Errors, fmt.Sprintf("L2 shared volume %s: %v; writer volume kept for a retry", short, err))
+		return
+	}
+	if !s.reclaimAndDeleteL2Claim(ctx, namespace, short, rwxName, rwxVolumes, result) {
+		return
+	}
+
+	// The promoter finds a primary through a view or its reclaim-pending
+	// label. A primary of a delete interrupted before either was in place
+	// still names, once Released, the claim it was bound to: hand it back
+	// by that too. Safe only here, after the promoter found no view of the
+	// hash left.
+	if err := s.reclaimReleasedL2Volumes(ctx, namespace, short, rwxName, roxName); err != nil {
+		result.Errors = append(result.Errors, fmt.Sprintf("L2 released volumes of %s: %v", short, err))
+	}
+
+	err = s.dynClient.Resource(volumeSnapshotGVR).Namespace(namespace).
 		Delete(ctx, snapName, metav1.DeleteOptions{})
 	switch {
 	case err == nil:
@@ -1409,6 +1471,32 @@ func (s *Server) deleteL2Artifacts(ctx context.Context, namespace, hash string, 
 		result.Errors = append(result.Errors,
 			fmt.Sprintf("L2 Lease %s/%s DELETE: %v", namespace, leaseName, err))
 	}
+}
+
+// reclaimAndDeleteL2Claim hands the claim's provisioned volumes back to
+// their provisioner (reclaim Delete, marked reclaim-pending with the
+// checkpoint's short hash: see checkpointstore.ReclaimVolume) and then
+// deletes the claim. A failed reclaim keeps the claim, the only pointer to
+// its volume, and reports false so the caller stops and the delete is
+// retried.
+func (s *Server) reclaimAndDeleteL2Claim(ctx context.Context, namespace, short, claim string, volumes []string, result *cascadeDeleteResult) bool {
+	for _, pv := range volumes {
+		if err := reclaimL2Volume(ctx, s.kubeClient, pv, types.NamespacedName{Namespace: namespace, Name: claim}, short, s.log); err != nil {
+			result.Errors = append(result.Errors, fmt.Sprintf("L2 PV %s reclaim: %v; claim %s kept for a retry", pv, err, claim))
+			return false
+		}
+	}
+	err := s.kubeClient.CoreV1().PersistentVolumeClaims(namespace).Delete(ctx, claim, metav1.DeleteOptions{})
+	switch {
+	case err == nil:
+		result.L2PVCs++
+		result.AnySuccess = true
+	case apierrors.IsNotFound(err):
+		// already gone
+	default:
+		result.Errors = append(result.Errors, fmt.Sprintf("L2 PVC %s/%s DELETE: %v", namespace, claim, err))
+	}
+	return true
 }
 
 func (s *Server) deleteOnAgentNode(ctx context.Context, client *http.Client, nodeName, ckptID string) bool {

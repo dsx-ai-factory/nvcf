@@ -37,6 +37,9 @@ pub const RETRY_REASON_MODEL_GENERATION_UNAVAILABLE: &str = "model_generation_un
 pub const RETRY_REASON_QUEUE_ESTIMATE_MISMATCH: &str = "queue_estimate_mismatch";
 pub const RETRY_REASON_UPSTREAM_ADMISSION_REJECTED: &str = "upstream_admission_rejected";
 pub const RETRY_REASON_CHAT_USAGE_REWRITE_SATURATED: &str = "chat_usage_rewrite_saturated";
+/// Pylon refused a redirect from its model server: a cross-origin target, a
+/// Location it could not follow, or too many hops. Never retryable.
+pub const RETRY_REASON_UPSTREAM_REDIRECT_REFUSED: &str = "upstream_redirect_refused";
 // Model server errors that Pylon marks retryable from the response head,
 // before any output.
 pub const RETRY_REASON_UPSTREAM_OVERLOADED: &str = "upstream_overloaded";
@@ -91,5 +94,9 @@ mod tests {
         assert_eq!(HEADER_INFERENCE_SERVER_ID, "x-inference-server-id");
         assert_eq!(HEADER_REVERSE_AUTH_TOKEN, "x-stargate-auth-token");
         assert_eq!(WEBTRANSPORT_TUNNEL_PATH, "/_stargate/webtransport");
+        assert_eq!(
+            RETRY_REASON_UPSTREAM_REDIRECT_REFUSED,
+            "upstream_redirect_refused"
+        );
     }
 }

@@ -32,6 +32,9 @@ use serde::Deserialize;
 use stargate_protocol::tunnel_contract::{HEADER_INPUT_TOKENS, HEADER_MODEL, HEADER_REQUEST_ID};
 
 const MAX_UPSTREAM_ERROR_BODY_BYTES: usize = 64 * 1024;
+// The warm-up's request timeout is long, so a stalled error body must not run to
+// it. A later body keeps only its status: a late prompt-too-long reply is `Api`.
+const ERROR_BODY_READ_TIMEOUT: Duration = Duration::from_secs(1);
 
 pub(crate) async fn check_upstream_health(
     http_client: &reqwest::Client,
@@ -111,13 +114,26 @@ async fn ensure_success(response: reqwest::Response) -> Result<reqwest::Response
 
     // Keep the status when the error body stalls or breaks: a rejection must
     // not turn into a transport timeout.
-    let (body, truncated) = match read_error_body(response).await {
-        Ok(body) => body,
-        Err(error) => {
+    let (body, truncated) = match tokio::time::timeout(
+        ERROR_BODY_READ_TIMEOUT,
+        read_error_body(response),
+    )
+    .await
+    {
+        Ok(Ok(body)) => body,
+        Ok(Err(error)) => {
             return Err(BringupError::Api {
                 status,
                 message: format!(
                     "upstream returned HTTP status {status}; reading the error body failed: {error}"
+                ),
+            });
+        }
+        Err(_) => {
+            return Err(BringupError::Api {
+                status,
+                message: format!(
+                    "upstream returned HTTP status {status}; the error body did not arrive within {ERROR_BODY_READ_TIMEOUT:?}"
                 ),
             });
         }

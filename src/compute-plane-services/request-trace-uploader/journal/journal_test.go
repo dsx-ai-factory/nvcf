@@ -179,3 +179,31 @@ func TestNotReadyReason(t *testing.T) {
 		})
 	}
 }
+
+// A resend counts for the destination it was for. A count the journal
+// cannot place on a destination, written before counts were kept per
+// destination or by an older version that dropped them, counts for every
+// destination, so such work is never sent a third time.
+func TestResendsAreCountedPerDestination(t *testing.T) {
+	for _, tt := range []struct {
+		name      string
+		seg       journal.Segment
+		primary   int
+		secondary int
+	}{
+		{name: "none", seg: journal.Segment{}},
+		{name: "one destination", seg: journal.Segment{UnconfirmedResends: 1, DestinationResends: map[string]int{"primary": 1}}, primary: 1},
+		{name: "each destination", seg: journal.Segment{UnconfirmedResends: 2, DestinationResends: map[string]int{"primary": 1, "secondary": 1}}, primary: 1, secondary: 1},
+		{name: "older journal", seg: journal.Segment{UnconfirmedResends: 1}, primary: 1, secondary: 1},
+		{name: "older journal then one destination", seg: journal.Segment{UnconfirmedResends: 2, DestinationResends: map[string]int{"secondary": 1}}, primary: 1, secondary: 2},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := tt.seg.ResendsTo("primary"); got != tt.primary {
+				t.Errorf("ResendsTo(primary) = %d, want %d", got, tt.primary)
+			}
+			if got := tt.seg.ResendsTo("secondary"); got != tt.secondary {
+				t.Errorf("ResendsTo(secondary) = %d, want %d", got, tt.secondary)
+			}
+		})
+	}
+}

@@ -117,7 +117,7 @@ func TestMonitorAndDrop(t *testing.T) {
 // NOTE on Stop(): the event-generating tests below deliberately do NOT call
 // Stop(). Stop() acquires m.lock (write) and then blocks on <-m.monitorClosed
 // while still holding that lock; the monitorProgress goroutine needs
-// m.lock.RLock() (progress.go:195) to finish handling any in-flight file event
+// m.lock.RLock() in monitorProgress to finish handling any in-flight file event
 // before it can observe the closed watcher and signal monitorClosed. If Stop()
 // runs while an event is being processed, the two deadlock. See the bug note in
 // the summary. These tests therefore let the background watcher goroutine run

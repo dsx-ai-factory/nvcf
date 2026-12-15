@@ -19,10 +19,12 @@ package function
 
 import (
 	"fmt"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/Masterminds/semver/v3"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/util/intstr"
@@ -56,20 +58,37 @@ const (
 	// for up to that timeout and then shuts down within
 	// llmWorkerShutdownAllowance, so it is done before the pause ends. The
 	// pod's grace period then leaves the inference server
-	// llmInferenceExitAllowance to exit.
+	// llmInferenceExitAllowance to exit. A Helm function runs Pylon in the
+	// utils pod, which NVCA stops before it removes the chart, so Pylon gets
+	// the same drain timeout and the utils pod the same minimum grace period.
 	llmWorkerDrainTimeoutEnv     = "PYLON_SHUTDOWN_DRAIN_TIMEOUT_MS"
 	defaultLLMInferenceStopPause = 60 * time.Second
 	llmWorkerShutdownAllowance   = 5 * time.Second
 	llmInferenceExitAllowance    = 60 * time.Second
 
-	// Set per cluster through functionEnvOverrides. A Pylon without /ready
-	// answers 404, so its worker never becomes Ready.
+	// setPylonReadinessGateDefault fills this when the cluster environment
+	// leaves it unset; functionEnvOverrides wins.
 	llmReadinessGateEnv = "PYLON_READINESS_GATE"
 	llmReadinessPath    = "/ready"
 )
 
-// llmShutdown is the shutdown timing of an LLM container function pod, all
-// derived from the inference stop pause.
+// The first Pylon release that gets the readiness gate by default, including
+// its prereleases. Pylon serves /ready from 0.33.0, but the default was
+// validated with 0.34.0; an explicit PYLON_READINESS_GATE=true still works from
+// 0.33.0. An older Pylon answers 404 on /ready and rejects --readiness-gate.
+var pylonReadinessGateMinVersion = semver.MustParse("0.34.0-0")
+
+// The time-based ISO-8601 durations Pylon accepts for INFERENCE_HEALTH_TIMEOUT,
+// such as PT10S, PT1M30S, or PT0.5S. Keep in step with Pylon's
+// parse_iso8601_duration and its test cases.
+var pylonHealthTimeoutPattern = regexp.MustCompile(`^PT(?:(\d+)H)?(?:(\d+)M)?(?:([0-9.]+)S)?$`)
+
+// Pylon converts the total with Duration::try_from_secs_f64, which rejects
+// 2^64 seconds or more.
+const pylonMaxHealthTimeoutSeconds = 18446744073709551616.0
+
+// llmShutdown is the shutdown timing of an LLM function, all derived from the
+// inference stop pause.
 type llmShutdown struct {
 	pause time.Duration
 	drain time.Duration
@@ -86,9 +105,9 @@ func newLLMShutdown(configuredPause time.Duration) llmShutdown {
 	}
 }
 
-// minGraceSeconds is the shortest pod grace period that lets the inference
-// server finish the pause and then exit. It adds whole seconds, which cannot
-// overflow for any pause a time.Duration can hold.
+// minGraceSeconds is the shortest grace period for a pod that has to outlast
+// the pause: it leaves llmInferenceExitAllowance after the pause. It adds
+// whole seconds, which cannot overflow for any pause a time.Duration can hold.
 func (s llmShutdown) minGraceSeconds() int64 {
 	return int64(s.pause/time.Second) + int64(llmInferenceExitAllowance/time.Second)
 }
@@ -107,8 +126,10 @@ func (s llmShutdown) inferenceLifecycle() *corev1.Lifecycle {
 
 // holdTelemetrySidecars delays the stop signal of the BYOO collector and
 // fluent-bit by the same pause, so they keep shipping the inference server's
-// logs and telemetry while it serves. Their images have no sleep binary, so
-// this uses the kubelet's sleep action (stable since Kubernetes 1.34).
+// logs and telemetry while it serves the requests Pylon drains. A Helm
+// function's chart sends its telemetry to the utils pod's sidecars, so they
+// are held there too. Their images have no sleep binary, so this uses the
+// kubelet's sleep action (stable since Kubernetes 1.34).
 func (s llmShutdown) holdTelemetrySidecars(pod *corev1.Pod) {
 	for i := range pod.Spec.Containers {
 		switch pod.Spec.Containers[i].Name {
@@ -154,6 +175,77 @@ func upstreamHealthPath(allEnvSet map[string]string) string {
 		return ""
 	}
 	return path
+}
+
+// setPylonReadinessGateDefault turns on the readiness gate for a Pylon with
+// /ready and an HTTP health check, unless the cluster environment sets it.
+// Pylon has no gRPC prober, so a gRPC check gets no gate.
+func setPylonReadinessGateDefault(envSet map[string]string, pylonImage string) {
+	isGRPCHealthCheck := strings.EqualFold(strings.TrimSpace(envSet["INFERENCE_HEALTH_PROTOCOL"]), "grpc")
+	if _, set := envSet[llmReadinessGateEnv]; !set && !isGRPCHealthCheck &&
+		canPylonImageServeReady(pylonImage) && canPylonParseHealthCheck(envSet) {
+		envSet[llmReadinessGateEnv] = "true"
+	}
+}
+
+// canPylonParseHealthCheck reports whether Pylon accepts the health check
+// values that only the gate reads. Pylon exits at startup on a value it
+// rejects, so the default stays off instead of stopping every new worker.
+func canPylonParseHealthCheck(envSet map[string]string) bool {
+	// Pylon builds the gate URL from the path only, so a query string is sent
+	// as %3F and the check never passes.
+	if strings.Contains(envSet["INFERENCE_HEALTH_ENDPOINT"], "?") {
+		return false
+	}
+	if port := strings.TrimSpace(envSet["INFERENCE_HEALTH_PORT"]); port != "" {
+		if _, err := strconv.ParseUint(port, 10, 16); err != nil {
+			return false
+		}
+	}
+	if status := strings.TrimSpace(envSet["INFERENCE_HEALTH_EXPECTED_RESPONSE_CODE"]); status != "" {
+		code, err := strconv.ParseUint(status, 10, 16)
+		// Pylon treats 0 as unset.
+		if err != nil || (code != 0 && (code < 100 || code > 999)) {
+			return false
+		}
+	}
+	if timeout := strings.TrimSpace(envSet["INFERENCE_HEALTH_TIMEOUT"]); timeout != "" {
+		match := pylonHealthTimeoutPattern.FindStringSubmatch(timeout)
+		if timeout == "PT" || match == nil {
+			return false
+		}
+		total := 0.0
+		for i, unitSeconds := range []float64{3600, 60, 1} {
+			if part := match[i+1]; part != "" {
+				value, err := strconv.ParseFloat(part, 64)
+				if err != nil {
+					return false
+				}
+				total += value * unitSeconds
+			}
+		}
+		if total >= pylonMaxHealthTimeoutSeconds {
+			return false
+		}
+	}
+	return true
+}
+
+// canPylonImageServeReady reports whether the image tag, with any digest
+// removed, is a semver version at or above pylonReadinessGateMinVersion. Other
+// tags, such as a git SHA, latest, or v0.34.0, report false. With a digest the
+// kubelet runs the digest, so the tag must name the same build.
+func canPylonImageServeReady(image string) bool {
+	reference, _, _ := strings.Cut(image, "@")
+	// The repository path can hold a registry port, so the tag follows the
+	// last "/".
+	name := reference[strings.LastIndex(reference, "/")+1:]
+	_, tag, _ := strings.Cut(name, ":")
+	version, err := semver.StrictNewVersion(tag)
+	if err != nil {
+		return false
+	}
+	return !version.LessThan(pylonReadinessGateMinVersion)
 }
 
 // llmWorkerReadinessProbe gates the llm-worker container, and so the function
@@ -217,14 +309,14 @@ func newLLMRouterClientContainer(
 		llmEnvSet[llmRequestRouterAddressEnv] = llmRequestRouterAddress
 	}
 	normalizeLLMRequestRouterAddressEnvAliases(llmEnvSet)
-	// The drain must end before the inference preStop pause does, so the
-	// platform value replaces any value from the function's environment. Helm
-	// functions run Pylon in a separate pod with no pause, so they keep
-	// Pylon's default drain behavior.
-	if !isHelm {
-		drain := newLLMShutdown(tcfg.LLMInferenceStopPause.Duration).drain
-		llmEnvSet[llmWorkerDrainTimeoutEnv] = strconv.FormatInt(drain.Milliseconds(), 10)
-	}
+	// The drain must end while the inference server still serves: before the
+	// inference preStop pause ends for a container function, and before the
+	// utils pod's grace period ends for a Helm function, whose chart NVCA
+	// removes after the utils pod. So the platform value replaces any value
+	// from the function's environment.
+	drain := newLLMShutdown(tcfg.LLMInferenceStopPause.Duration).drain
+	llmEnvSet[llmWorkerDrainTimeoutEnv] = strconv.FormatInt(drain.Milliseconds(), 10)
+	setPylonReadinessGateDefault(llmEnvSet, llmRouterClientImage)
 
 	envs := common.MapToEnv(llmEnvSet)
 	envs = append(envs,
@@ -275,7 +367,7 @@ func newLLMRouterClientContainer(
 	if tcfg.StargateQUICInsecure {
 		args = append(args, "--quic-insecure")
 	}
-	readinessProbe := llmWorkerReadinessProbe(allEnvSet)
+	readinessProbe := llmWorkerReadinessProbe(llmEnvSet)
 	if readinessProbe != nil {
 		// A Pylon without /ready rejects the flag and exits at startup, instead
 		// of staying NotReady until INFERENCE_READY_TIMEOUT.

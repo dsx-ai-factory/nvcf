@@ -93,6 +93,28 @@ jobs:
           if [ -n "$inc" ]; then echo "any=true" >> "$GITHUB_OUTPUT"; else echo "any=false" >> "$GITHUB_OUTPUT"; fi
           echo "selected languages: go=$go rust=$rust java=$java"
 
+      # The fork comment workflow needs the pull request number once per run.
+      # It is written here, outside the language matrix, because pull requests
+      # scan only the buildless languages and a step tied to one matrix
+      # language never runs for them. Only when a scan runs: the comment
+      # workflow also expects SARIF results.
+      - name: Prepare fork PR metadata
+        if: ${{ steps.f.outputs.any == 'true' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          mkdir -p "${RUNNER_TEMP}/codeql-pr-metadata"
+          printf '%s\n' "$PR_NUMBER" > "${RUNNER_TEMP}/codeql-pr-metadata/pr-number"
+
+      - name: Upload fork PR metadata
+        if: ${{ steps.f.outputs.any == 'true' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: codeql-pr-metadata
+          path: ${{ runner.temp }}/codeql-pr-metadata/pr-number
+          if-no-files-found: error
+          retention-days: 1
+
   analyze:
     name: CodeQL (${{ matrix.language }})
     needs: detect
@@ -131,22 +153,5 @@ jobs:
           # The companion workflow parses this artifact as untrusted data only.
           name: codeql-pr-results-${{ matrix.language }}
           path: results/*.sarif
-          if-no-files-found: error
-          retention-days: 1
-
-      - name: Prepare fork PR metadata
-        if: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && matrix.language == 'go' }}
-        env:
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-        run: |
-          mkdir -p "${RUNNER_TEMP}/codeql-pr-metadata"
-          printf '%s\n' "$PR_NUMBER" > "${RUNNER_TEMP}/codeql-pr-metadata/pr-number"
-
-      - name: Upload fork PR metadata
-        if: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && matrix.language == 'go' }}
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: codeql-pr-metadata
-          path: ${{ runner.temp }}/codeql-pr-metadata/pr-number
           if-no-files-found: error
           retention-days: 1

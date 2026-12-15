@@ -249,7 +249,7 @@ func TestDataURLScanIsLinear(t *testing.T) {
 			text := strings.Repeat(unit, size/len(unit))
 			done := make(chan struct{})
 			go func() {
-				redactString(text)
+				(&walker{}).redactString(text)
 				close(done)
 			}()
 			select {

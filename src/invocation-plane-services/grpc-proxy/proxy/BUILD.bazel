@@ -18,6 +18,7 @@ load("@rules_go//go:def.bzl", "go_library", "go_test")
 go_library(
     name = "proxy",
     srcs = [
+        "acquisition_wait.go",
         "director.go",
         "h1.go",
         "h2.go",
@@ -88,6 +89,7 @@ alias(
 go_test(
     name = "proxy_test",
     srcs = [
+        "acquisition_wait_test.go",
         "connection_logging_test.go",
         "director_test.go",
         "health_test.go",
@@ -98,6 +100,7 @@ go_test(
         "pending_work_test.go",
         "proxy_test.go",
         "rpc_observer_test.go",
+        "websocket_helpers_test.go",
     ],
     embed = [":proxy"],
     deps = [
@@ -110,7 +113,6 @@ go_test(
         "//src/invocation-plane-services/grpc-proxy/proxy/worker",
         "@com_github_carlmjohnson_versioninfo//:versioninfo",
         "@com_github_google_uuid//:uuid",
-        "@com_github_gorilla_websocket//:websocket",
         "@com_github_hellofresh_health_go_v5//:health-go",
         "@com_github_jellydator_ttlcache_v3//:ttlcache",
         "@com_github_nats_io_nats_go//:nats_go",
@@ -122,6 +124,7 @@ go_test(
         "@org_golang_google_grpc//credentials/insecure",
         "@org_golang_google_grpc//metadata",
         "@org_golang_google_grpc//status",
+        "@org_golang_x_net//websocket",
         "@org_golang_x_sync//errgroup",
         "@org_uber_go_zap//:zap",
         "@org_uber_go_zap//zaptest/observer",

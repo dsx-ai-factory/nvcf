@@ -45,6 +45,7 @@ import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.StringUtils;
 import org.springframework.stereotype.Service;
 
+import java.time.DateTimeException;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
@@ -132,12 +133,21 @@ public class CancelRequestEventService {
             updateRequestStateCount(requestEntity, requestStateCount);
 
             long requestExpirationInMinutes = icmsConfigurationProperties.getRequestCancelDurationInMin();
-            if (StringUtils.isNotBlank(getStringValue(requestEntity.getTaskId()))) {
-                requestExpirationInMinutes = Duration.parse(requestEntity.getMaxQueuedDuration()).toMinutes();
+            boolean expired;
+            try {
+                if (StringUtils.isNotBlank(getStringValue(requestEntity.getTaskId()))) {
+                    requestExpirationInMinutes = Duration.parse(requestEntity.getMaxQueuedDuration()).toMinutes();
+                }
+                expired = isRequestExpired(requestEntity, requestExpirationInMinutes);
+            } catch (DateTimeException | ArithmeticException e) {
+                // One unreadable or out-of-range queue duration must not stop the sweep.
+                log.warn("Skipping request {} with unusable max queued duration '{}': {}",
+                         requestEntity.getRequestId(), requestEntity.getMaxQueuedDuration(),
+                         e.getMessage());
+                continue;
             }
 
-            if (requestEntity.getState() == SpotInstanceRequestState.OPEN &&
-                    isRequestExpired(requestEntity, requestExpirationInMinutes)) {
+            if (requestEntity.getState() == SpotInstanceRequestState.OPEN && expired) {
 
                 /*
                   Mark request canceled for:

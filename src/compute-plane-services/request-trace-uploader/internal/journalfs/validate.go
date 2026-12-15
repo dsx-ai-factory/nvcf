@@ -16,7 +16,9 @@ var (
 	segmentStates = states(journal.StateDiscovered, journal.StatePreparing, journal.StatePrepared,
 		journal.StateSubmitting, journal.StateConfirmed, journal.StateCleaning, journal.StateDone,
 		journal.StateEmpty, journal.StateQuarantined)
-	destinationStates = states(journal.StatePrepared, journal.StateSubmitting, journal.StateConfirmed)
+	// A destination is quarantined when it was given up to free the spool
+	// after every other destination confirmed the segment.
+	destinationStates = states(journal.StatePrepared, journal.StateSubmitting, journal.StateConfirmed, journal.StateQuarantined)
 	batchStates       = states(journal.StateSubmitting, journal.StateSubmitted, journal.StateRetryWait,
 		journal.StateAmbiguous, journal.StateConfirmed, journal.StateStranded, journal.StateReleased)
 	// receiptStates are the batch states that only SetReceipt reaches.
@@ -87,7 +89,7 @@ func validSegment(seg *journal.Segment, transportDir string) error {
 		if !destinationStates[dest.State] {
 			errs = append(errs, fmt.Errorf("unknown destination state %q", dest.State))
 		}
-		if confirmedStates[seg.State] && dest.State != journal.StateConfirmed {
+		if confirmedStates[seg.State] && dest.State != journal.StateConfirmed && dest.State != journal.StateQuarantined {
 			errs = append(errs, fmt.Errorf("a %s segment has a %s destination", seg.State, dest.State))
 		}
 		if dest.BatchID != "" && !batchIDPattern.MatchString(dest.BatchID) {

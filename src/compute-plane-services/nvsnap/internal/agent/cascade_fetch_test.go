@@ -18,6 +18,7 @@ limitations under the License.
 package agent
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -105,6 +106,8 @@ func receiverAgent(t *testing.T, catalogURL string) (agent *Agent, dumpDir strin
 	a.config.NodeName = "receiver-node"
 	a.config.NodeIP = "10.0.0.99"
 	a.config.ListenAddr = ":8081"
+	// The catalog's peers here are local test servers, not agents on nodes.
+	a.peerURLCheck = func(context.Context, string, string) string { return "" }
 	return a, dir
 }
 

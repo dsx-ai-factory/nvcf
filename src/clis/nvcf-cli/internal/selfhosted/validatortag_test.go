@@ -708,3 +708,19 @@ func TestResolveLatestValidatorTag_SlowHelperDoesNotSpendTheBudget(t *testing.T)
 	assert.Equal(t, "nvcr.io/nvidia/cv:1.2.0", got)
 	assert.Equal(t, []string{"good-key"}, ngc.passwords())
 }
+
+func TestBearerChallengeUnquotedAndMalformedParameters(t *testing.T) {
+	for _, row := range []struct{ input, realm, service, scope string }{
+		{`Bearer realm=https://example.test/token, service=registry, scope=repository:fixture:pull`, "https://example.test/token", "registry", "repository:fixture:pull"},
+		{`Bearer realm="https://example.test/token", service=registry, unknown=value, scope=last`, "https://example.test/token", "registry", "last"},
+		{`Bearer realm="unterminated`, "", "", ""},
+		{`Bearer trailing`, "", "", ""},
+		{`Basic realm=fixture`, "", "", ""},
+		{`Bearer`, "", "", ""},
+	} {
+		realm, service, scope := parseWWWAuthenticate(row.input)
+		assert.Equal(t, row.realm, realm)
+		assert.Equal(t, row.service, service)
+		assert.Equal(t, row.scope, scope)
+	}
+}

@@ -137,7 +137,7 @@ struct Args {
     /// Maximum approximate prompt units used by the calibration load ramp
     #[arg(long, default_value_t = 4096, value_name = "N")]
     calibration_prompt_units: usize,
-    /// Maximum concurrent requests used during calibration
+    /// Maximum concurrent requests used during calibration, and the number of warm-up requests sent at once in each warm-up round
     #[arg(long, default_value_t = 4, value_name = "N")]
     calibration_max_concurrency: usize,
     /// Timeout for canary requests in milliseconds. A canary that times out or gets an overload reply while requests for any model name on this Pylon make progress does not mark the model unavailable; this assumes the names share workers, as aliases do
@@ -151,6 +151,15 @@ struct Args {
         value_name = "MS"
     )]
     bringup_calibration_timeout_ms: Option<u64>,
+    /// Total time in milliseconds for the unmeasured warm-up rounds sent before a model's calibration ramp. Slow rounds repeat, at most 4, until one completes within one request's share of the first calibration step's limit, so a slow first request on a new engine does not end the first measured step. A warm-up that gets an error or does not finish in time is logged and the ramp runs
+    #[arg(
+        long,
+        env = "PYLON_BRINGUP_WARMUP_TIMEOUT_MS",
+        default_value_t = 60_000,
+        value_parser = clap::value_parser!(u64).range(1..),
+        value_name = "MS"
+    )]
+    bringup_warmup_timeout_ms: u64,
     /// Upstream HTTP path to poll for KV-cache stats. Omit to disable KV metric polling
     #[arg(long, value_name = "PATH")]
     kv_cache_stats_path: Option<String>,
@@ -169,6 +178,27 @@ struct Args {
     /// Minimum interval between stat updates triggered by request state changes
     #[arg(long, default_value_t = 10, value_name = "MS")]
     stats_update_coalesce_ms: u64,
+    /// Longest wait to open a stargate discovery watch or to receive its next
+    /// snapshot before reconnecting it. Keep it at least 3x the router's
+    /// --watch-heartbeat-ms; 0 disables the bound
+    #[arg(
+        long,
+        default_value_t = pylon_lib::DEFAULT_WATCH_IDLE_TIMEOUT.as_millis() as u64,
+        env = "PYLON_WATCH_IDLE_TIMEOUT_MS",
+        value_name = "MS"
+    )]
+    watch_idle_timeout_ms: u64,
+    /// Longest wait to open a stargate registration stream, or for its router
+    /// to ack an update, before reconnecting the stream. A router can take its
+    /// --reverse-tunnel-connect-timeout-ms plus 30 s to ack, so keep it above
+    /// that; 0 disables the bound
+    #[arg(
+        long,
+        default_value_t = pylon_lib::DEFAULT_REGISTRATION_ACK_TIMEOUT.as_millis() as u64,
+        env = "PYLON_REGISTRATION_ACK_TIMEOUT_MS",
+        value_name = "MS"
+    )]
+    registration_ack_timeout_ms: u64,
     /// Static auth token for registration and reverse tunnel handshake
     #[arg(long, env = "STARGATE_AUTH_TOKEN", value_name = "TOKEN")]
     auth_token: Option<String>,
@@ -307,8 +337,10 @@ struct Args {
     pylon_output_chunk_timeout_ms: u64,
     /// Longest wait for in-flight requests after SIGTERM, counted from the
     /// signal. It also bounds the window of up to 2 s that still accepts tunnel
-    /// streams and the final tunnel wait. Pylon needs up to 5 s more to stop, so set it
-    /// at least 5 s below the worker pod termination grace period
+    /// streams and the final tunnel wait, and the same drain of a router that
+    /// leaves the discovery topology, counted from when it left. Pylon needs up
+    /// to 5 s more to stop, so set it at least 5 s below the worker pod
+    /// termination grace period
     #[arg(
         long,
         default_value_t = pylon_lib::DEFAULT_SHUTDOWN_DRAIN_TIMEOUT.as_millis() as u64,
@@ -570,6 +602,25 @@ mod tests {
     }
 
     #[test]
+    fn liveness_timeouts_declare_environment_bindings() {
+        let command = <Args as clap::CommandFactory>::command();
+        for (id, env) in [
+            ("watch_idle_timeout_ms", "PYLON_WATCH_IDLE_TIMEOUT_MS"),
+            (
+                "registration_ack_timeout_ms",
+                "PYLON_REGISTRATION_ACK_TIMEOUT_MS",
+            ),
+        ] {
+            let argument = command
+                .get_arguments()
+                .find(|argument| argument.get_id() == id)
+                .unwrap_or_else(|| panic!("{id} argument should exist"));
+
+            assert_eq!(argument.get_env(), Some(std::ffi::OsStr::new(env)), "{id}");
+        }
+    }
+
+    #[test]
     fn calibration_flags_declare_environment_bindings() {
         let command = <Args as clap::CommandFactory>::command();
         for (id, env) in [
@@ -577,6 +628,10 @@ mod tests {
             (
                 "bringup_calibration_timeout_ms",
                 "PYLON_BRINGUP_CALIBRATION_TIMEOUT_MS",
+            ),
+            (
+                "bringup_warmup_timeout_ms",
+                "PYLON_BRINGUP_WARMUP_TIMEOUT_MS",
             ),
         ] {
             let argument = command
@@ -619,6 +674,7 @@ mod tests {
         assert!(!args.do_calibration);
         assert_eq!(args.bringup_calibration_timeout_ms, None);
         assert!(try_parse_argv(&["--bringup-calibration-timeout-ms", "0"]).is_err());
+        assert!(try_parse_argv(&["--bringup-warmup-timeout-ms", "0"]).is_err());
     }
 
     #[test]

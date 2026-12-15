@@ -102,6 +102,7 @@ jobs:
           bash tools/ci/test-bazel-lock-touches-java
           python3 tools/ci/test-bazel-lock-touches-java-properties
           bash tools/scripts/test/test-configure-java-runtime
+          bash tools/scripts/test/test-setup-sh
           python3 -m unittest discover -s src/libraries/rust/stargate/scripts -p 'test_compatibility_scope.py'
 
       - name: Compute changed subtrees
@@ -165,6 +166,7 @@ jobs:
           stargate|src/libraries/rust/stargate|false|go-root|build-container
           nvsnap|src/compute-plane-services/nvsnap|false|go-root|build-container
           nvstor|src/compute-plane-services/nvstor|false|go-root|build-container
+          containersnap|src/compute-plane-services/containersnap|false|go-root|build-container
           image-credential-helper|src/compute-plane-services/image-credential-helper|false|go-root|build-container
             nvcf-ui|src/uis/nvcf-ui|false|go-root|build-container'
 

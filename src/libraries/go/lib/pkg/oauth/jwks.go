@@ -27,15 +27,18 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"sync"
 	"time"
 
 	"github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/core"
 	jose "github.com/go-jose/go-jose/v4"
 	josejwt "github.com/go-jose/go-jose/v4/jwt"
+	"github.com/sirupsen/logrus"
 )
 
 const (
@@ -175,7 +178,18 @@ func NewJWKSCache(url string) *JWKSCache {
 	}
 }
 
+// Refresh fetches the JWK Set and replaces the cached keys. Keys that cannot
+// be used are skipped and logged with the standard logrus logger.
 func (jc *JWKSCache) Refresh() error {
+	return jc.refresh(logrus.NewEntry(logrus.StandardLogger()))
+}
+
+// RefreshWithContext is Refresh, logging skipped keys with the logger in ctx.
+func (jc *JWKSCache) RefreshWithContext(ctx context.Context) error {
+	return jc.refresh(core.GetLogger(ctx))
+}
+
+func (jc *JWKSCache) refresh(log *logrus.Entry) error {
 	req, err := http.NewRequest("GET", jc.URL, nil)
 	if err != nil {
 		return err
@@ -193,13 +207,13 @@ func (jc *JWKSCache) Refresh() error {
 		return err
 	}
 
-	keyset := jose.JSONWebKeySet{}
-	if err := json.Unmarshal(bodyBytes, &keyset); err != nil {
+	keys, err := decodeJWKS(bodyBytes, log)
+	if err != nil {
 		return err
 	}
 
 	keyByID := map[string]jose.JSONWebKey{}
-	for _, jwk := range keyset.Keys {
+	for _, jwk := range keys {
 		keyByID[jwk.KeyID] = jwk
 	}
 
@@ -208,6 +222,59 @@ func (jc *JWKSCache) Refresh() error {
 	jc.keyByID = keyByID
 
 	return nil
+}
+
+// JWKRejectionReason returns a fixed description of why go-jose rejected a
+// JWK. It never returns the error text, because that text can embed values
+// from the key set, such as an x5u URL that carries credentials.
+func JWKRejectionReason(err error) string {
+	var urlErr *url.Error
+	switch {
+	case errors.Is(err, jose.ErrUnsupportedKeyType):
+		return "unsupported key type, curve, or key size"
+	case errors.As(err, &urlErr):
+		return "invalid x5u URL"
+	default:
+		return "invalid key"
+	}
+}
+
+// decodeJWKS decodes a JWK Set one key at a time. A key that go-jose rejects,
+// such as an RSA key above jose.MaxRSAModulusBits or an unsupported curve, is
+// skipped so it does not invalidate the other keys in the set. It fails only
+// when the set has keys and none of them are usable.
+func decodeJWKS(data []byte, log *logrus.Entry) ([]jose.JSONWebKey, error) {
+	var raw struct {
+		Keys []json.RawMessage `json:"keys"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return nil, fmt.Errorf("decode JWKS: %w", err)
+	}
+
+	keys := make([]jose.JSONWebKey, 0, len(raw.Keys))
+	for i, rawKey := range raw.Keys {
+		var jwk jose.JSONWebKey
+		if err := jwk.UnmarshalJSON(rawKey); err != nil {
+			var meta struct {
+				KeyID   string `json:"kid"`
+				KeyType string `json:"kty"`
+			}
+			_ = json.Unmarshal(rawKey, &meta)
+			log.WithFields(logrus.Fields{
+				"kid":    meta.KeyID,
+				"kty":    meta.KeyType,
+				"index":  i,
+				"reason": JWKRejectionReason(err),
+			}).Warn("skipping unusable key in JWKS")
+			continue
+		}
+		keys = append(keys, jwk)
+	}
+
+	if len(raw.Keys) > 0 && len(keys) == 0 {
+		return nil, fmt.Errorf("decode JWKS: none of the %d keys are usable", len(raw.Keys))
+	}
+	return keys, nil
 }
 
 func (jc *JWKSCache) GetJSONWebKeySet() jose.JSONWebKeySet {
@@ -409,7 +476,7 @@ func (v *JWKSVerifier) getJSONWebKeySet(ctx context.Context) (jose.JSONWebKeySet
 	now := v.nowFunc()
 	if now.After(v.cacheExpiry) {
 		log.Debugf("token verifier has hit expiry time %s refresh the cache", v.cacheExpiry)
-		err := v.jwksCache.Refresh()
+		err := v.jwksCache.RefreshWithContext(ctx)
 		if err != nil {
 			log.Errorf("error refreshing the JWKS cache, error: %v", err)
 			return jose.JSONWebKeySet{}, err

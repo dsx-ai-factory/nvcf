@@ -303,7 +303,7 @@ func TestRailsSources_Ranking(t *testing.T) {
 			c := newRailsCluster(t, busy.DeepCopy(), ready.DeepCopy())
 			a, _ := railsAgent(t, "", c)
 			a.config.Rails.MaxSources = tc.max
-			got, size := a.railsSources(t.Context(), id, tc.peers, a.log.WithField("t", tc.name))
+			got, size := a.railsSources(t.Context(), id, tc.peers, nil, a.log.WithField("t", tc.name))
 			if strings.Join(got, ",") != strings.Join(tc.want, ",") || size <= 0 {
 				t.Errorf("sources %v size %d, want %v", got, size, tc.want)
 			}
@@ -320,7 +320,7 @@ func TestRailsSources_RankingSharedPod(t *testing.T) {
 	c := newRailsCluster(t, fetching)
 	a, _ := railsAgent(t, "", c)
 	a.config.Rails.MaxSources = 2
-	got, _ := a.railsSources(t.Context(), id, []peerInfo{{NodeName: "node-fetching", AgentURL: has}, {NodeName: "node-idle", AgentURL: has}}, a.log.WithField("t", "shared"))
+	got, _ := a.railsSources(t.Context(), id, []peerInfo{{NodeName: "node-fetching", AgentURL: has}, {NodeName: "node-idle", AgentURL: has}}, nil, a.log.WithField("t", "shared"))
 	if strings.Join(got, ",") != "node-idle" {
 		t.Errorf("sources %v, want only the idle node", got)
 	}

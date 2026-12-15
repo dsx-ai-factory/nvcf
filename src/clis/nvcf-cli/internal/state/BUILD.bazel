@@ -28,6 +28,7 @@ go_test(
     srcs = ["state_test.go"],
     embed = [":state"],
     deps = [
+        "//src/clis/nvcf-cli/internal/logging",
         "@com_github_stretchr_testify//assert",
         "@com_github_stretchr_testify//require",
     ],

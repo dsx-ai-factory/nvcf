@@ -39,7 +39,7 @@ query parameters, response fields, and producer interfaces.
 
 ## Authorization
 
-Self-hosted NVCF uses four bearer credential types:
+Self-hosted NVCF uses five bearer credential types:
 
 | Credential | CLI source | Typical use |
 | --- | --- | --- |
@@ -47,8 +47,9 @@ Self-hosted NVCF uses four bearer credential types:
 | `NVCF_API_KEY` | `nvcf-cli api-key generate` | Default CLI credential for function invocation, function discovery, and queue status |
 | `NVCF_NVCT_API_KEY` | `nvcf-cli api-key generate` | Credential for task commands (`task create`, `task list`, etc.) |
 | `EVENT_LEDGER_API_KEY` | `nvcf-cli api-key generate --for event-ledger` | Credential for Event Ledger read commands and v3 read endpoints |
+| `NVCF_ICMS_API_KEY` | `nvcf-cli api-key generate --for icms` | Credential for `cluster list` against ICMS |
 
-All four credential types are sent as bearer credentials:
+All five credential types are sent as bearer credentials:
 
 ```bash
 Authorization: Bearer <credential>
@@ -200,12 +201,14 @@ See [Event Ledger](./event-ledger.md) for context matching and filtering rules.
 ### Direct API key creation
 
 The CLI calls the API Keys service for you. If you need to call it directly,
-set `expires_at` and the `scopes` array explicitly.
+set `expires_at` and the `scopes` array explicitly. Existing keys and requests
+that use the longer legacy service IDs keep working. To upgrade an existing
+installation, see [Upgrading API Keys](../self-managed/api-keys-upgrade.md).
 
 ```bash
 GATEWAY_ADDR=<your-gateway-address>
 EXPIRES_AT=$(date -u -v+1d '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || date -u -d '+1 day' '+%Y-%m-%dT%H:%M:%SZ')
-SERVICE_ID="nvidia-cloud-functions-ncp-service-id-aketm"
+SERVICE_ID="cloud-functions"
 
 curl -s -X POST "http://${GATEWAY_ADDR}/v1/keys" \
   -H "Host: api-keys.${GATEWAY_ADDR}" \

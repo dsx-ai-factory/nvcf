@@ -432,6 +432,39 @@ var ConnectResults = []string{
 	ConnectRegisterFailed,
 }
 
+// How a gRPC request's nvcf-poll-seconds value was applied. Every request
+// that reaches the director maps to exactly one of these.
+const (
+	// Absent, 0 to 30 seconds, or cut to 30 seconds or less by the caller's
+	// own deadline: the session waits the default.
+	AcquisitionWaitDefault = "default"
+	// 31 to 300 seconds, after the caller's deadline.
+	AcquisitionWaitExtended = "extended"
+	// Above 300 seconds, clamped to 300 before the caller's deadline.
+	AcquisitionWaitClamped = "clamped"
+	// Not a whole number of seconds; rejected with InvalidArgument.
+	AcquisitionWaitInvalid = "invalid"
+)
+
+var AcquisitionWaitOutcomes = []string{
+	AcquisitionWaitDefault,
+	AcquisitionWaitExtended,
+	AcquisitionWaitClamped,
+	AcquisitionWaitInvalid,
+}
+
+var (
+	// AcquisitionWaitRequestsTotal counts gRPC requests by how their
+	// nvcf-poll-seconds value was applied, so clients sending clamped or
+	// invalid values can be found before they are relied on.
+	AcquisitionWaitRequestsTotal = promauto.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: RootNamespace,
+			Name:      "acquisition_wait_requests_total",
+			Help:      "gRPC requests by how their nvcf-poll-seconds worker acquisition wait was applied",
+		}, []string{"outcome"})
+)
+
 var (
 	// WorkerConnectTotal counts every CONNECT attempt by outcome. Splitting
 	// the 403s into expired / unknown / mismatch is the point: they are
@@ -444,9 +477,10 @@ var (
 		}, []string{"result"})
 
 	// WorkerConnectTokenAgeSeconds is how old the worker token was when the
-	// CONNECT arrived. The token lifetime is consts.Timeout (30s), so this
-	// shows directly how much headroom real traffic has. Buckets are dense
-	// below 30s because that is where the cliff is.
+	// CONNECT arrived. The token lifetime is consts.Timeout (30s) unless the
+	// caller asked for a longer acquisition wait (up to 300s), so this shows
+	// directly how much headroom real traffic has. Buckets are dense below
+	// 30s because that is where the default cliff is.
 	WorkerConnectTokenAgeSeconds = promauto.NewHistogramVec(
 		prometheus.HistogramOpts{
 			Namespace: RootNamespace,
@@ -595,6 +629,9 @@ func init() {
 	}
 	for _, result := range ConnectResults {
 		WorkerConnectTotal.WithLabelValues(result)
+	}
+	for _, outcome := range AcquisitionWaitOutcomes {
+		AcquisitionWaitRequestsTotal.WithLabelValues(outcome)
 	}
 	for _, code := range CloseCodes {
 		WorkerConnectionCloseCodeTotal.WithLabelValues(code)

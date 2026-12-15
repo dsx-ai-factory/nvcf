@@ -6,7 +6,7 @@ Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
 You may obtain a copy of the License at
 
-	http://www.apache.org/licenses/LICENSE-2.0
+    http://www.apache.org/licenses/LICENSE-2.0
 
 Unless required by applicable law or agreed to in writing, software
 distributed under the License is distributed on an "AS IS" BASIS,
@@ -65,8 +65,20 @@ type workerAuthInfo struct {
 	// session, before authentication and dispatch.
 	setupStartedAt time.Time
 	// mintedAt lets a CONNECT report how old the token was when it arrived,
-	// which is the headroom against consts.Timeout.
+	// which is the headroom against the acquisition wait.
 	mintedAt time.Time
+	// acquisitionWait is the wait the caller asked for, when longer than
+	// consts.Timeout. Zero means consts.Timeout. Reported only; acquireBy is
+	// what is enforced. See requestedAcquisitionWait.
+	acquisitionWait time.Duration
+	// acquireBy is when this token and its pending worker connection stop
+	// being valid. Both are given this one deadline so neither outlives the
+	// other: a worker never holds a valid token for a slot that has gone, and
+	// a caller never waits on a slot no worker can claim. It is brought
+	// forward while no request is waiting; see StreamDirector's onAbandoned.
+	acquireBy time.Time
+	// requestedAcquireBy is the deadline the session was opened with.
+	requestedAcquireBy time.Time
 }
 
 // issuedTokenInfo is diagnostic only. It outlives the auth entry so a rejected
@@ -190,7 +202,8 @@ func NewStreamDirector(functionInvoker FunctionInvoker) *StreamDirector {
 	go pendingWorkCache.Start()
 
 	// Lives as long as the token it shadows, so a worker presenting that token
-	// can always be recognised as arriving after its client left.
+	// can always be recognised as arriving after its client left. Entries are
+	// given the token's own deadline explicitly.
 	departedTokenCache := ttlcache.New(
 		ttlcache.WithTTL[string, struct{}](consts.Timeout),
 		ttlcache.WithDisableTouchOnHit[string, struct{}](),
@@ -217,6 +230,29 @@ func NewStreamDirector(functionInvoker FunctionInvoker) *StreamDirector {
 				// hold this lock while we're inserting the new connection in case onActive or onInactive gets called before the loader func returns
 				ttlUpdateLock.Lock()
 				defer ttlUpdateLock.Unlock()
+				// The pending connection expires with the token that may
+				// claim it. Without a token it keeps the cache default;
+				// callers that know the token has expired expire the slot
+				// themselves. acquireBy is guarded by ttlUpdateLock once
+				// the connection is shared; requestedAcquireBy never changes.
+				var callerNcaId string
+				var acquisitionWait time.Duration
+				var acquireBy, requestedAcquireBy time.Time
+				if auth := workerAuthCache.Get(k.workerAuthToken); auth != nil {
+					callerNcaId = auth.Value().callerNcaId
+					acquisitionWait = auth.Value().acquisitionWait
+					acquireBy = auth.Value().acquireBy
+					requestedAcquireBy = auth.Value().requestedAcquireBy
+				}
+				// The default wait, read once: it bounds what a session
+				// nobody waits on any more may hold.
+				defaultWait := consts.Timeout
+				ttlUntilAcquireBy := func() time.Duration {
+					if acquireBy.IsZero() {
+						return ttlcache.DefaultTTL
+					}
+					return ttlUntil(acquireBy)
+				}
 				onActive := func() {
 					// when a connection becomes active take manual control of the ttl.
 					// we will be notified when the function shuts down or goes idle.
@@ -229,6 +265,44 @@ func NewStreamDirector(functionInvoker FunctionInvoker) *StreamDirector {
 					}
 					c.Set(k, v.Value(), ttlcache.NoTTL)
 				}
+				// cleanup is the one timer that evicts this connection and
+				// its token at a deadline that moved earlier. Guarded by
+				// ttlUpdateLock.
+				var cleanup *time.Timer
+				// scheduleCleanup evicts expired entries just after the
+				// latest of the given expiries. ttlcache does not reschedule
+				// its own cleanup when an expiry moves earlier, so without
+				// this the eviction, and the purge it drives, would wait for
+				// the old deadline. The expiries are read back from the cache
+				// because Set stamps them a little after the TTL was worked
+				// out, and a timer that fired before them would evict
+				// nothing. Call it holding ttlUpdateLock.
+				scheduleCleanup := func(expiries ...time.Time) {
+					if cleanup != nil {
+						cleanup.Stop()
+					}
+					var due time.Time
+					for _, e := range expiries {
+						if e.After(due) {
+							due = e
+						}
+					}
+					cleanup = time.AfterFunc(time.Until(due)+time.Millisecond, func() {
+						c.DeleteExpired()
+						workerAuthCache.DeleteExpired()
+					})
+				}
+				// limitToken keeps the token valid no longer than limit and
+				// returns its expiry, or the zero time if it is already gone.
+				limitToken := func(limit time.Time) time.Time {
+					auth := workerAuthCache.Get(k.workerAuthToken)
+					if auth == nil {
+						return time.Time{}
+					}
+					info := auth.Value()
+					info.acquireBy = limit
+					return workerAuthCache.Set(k.workerAuthToken, info, ttlUntil(limit)).ExpiresAt()
+				}
 				onInactive := func() {
 					// shut down connections that have gone idle.
 					// OnEviction will close connections deleted from the cache.
@@ -236,19 +310,94 @@ func NewStreamDirector(functionInvoker FunctionInvoker) *StreamDirector {
 						zap.Stringer("request_id", k.requestId))
 					ttlUpdateLock.Lock()
 					defer ttlUpdateLock.Unlock()
+					// The client is gone, so its token is held no longer than
+					// a default token. Otherwise a worker arriving late could
+					// still claim it and hold a slot for the rest of a long
+					// wait. Harmless once a worker has attached: the CONNECT
+					// consumed the token.
+					if limit := time.Now().Add(defaultWait); !acquireBy.IsZero() && acquireBy.After(limit) {
+						acquireBy = limit
+						if expiresAt := limitToken(limit); !expiresAt.IsZero() {
+							scheduleCleanup(expiresAt)
+						}
+					}
 					// Marked before the delete so a worker can never see the slot gone
-					// without the mark. Harmless once a worker has attached: the
-					// CONNECT consumed the token.
-					departedTokenCache.Set(k.workerAuthToken, struct{}{}, ttlcache.DefaultTTL)
+					// without the mark.
+					departedTokenCache.Set(k.workerAuthToken, struct{}{}, ttlUntilAcquireBy())
 					c.Delete(k)
 				}
-				newWorkerConnection := worker.NewWorkerConnection(k.requestId, k.functionId, k.functionVersionId, onActive, onInactive)
-				if auth := workerAuthCache.Get(k.workerAuthToken); auth != nil {
-					newWorkerConnection.CallerNcaId = auth.Value().callerNcaId
+				// moveDeadline gives a pending connection and its token a new
+				// deadline. Call it holding ttlUpdateLock.
+				moveDeadline := func(to time.Time) bool {
+					v := c.Get(k,
+						ttlcache.WithLoader[workerConnectionKey, *worker.WorkerConnection](nil),
+						ttlcache.WithDisableTouchOnHit[workerConnectionKey, *worker.WorkerConnection]())
+					if v == nil || v.Value().EverConnected() || to.Equal(acquireBy) {
+						return false
+					}
+					acquireBy = to
+					slot := c.Set(k, v.Value(), ttlUntil(acquireBy))
+					if slot != v {
+						// Evicted between the lookup and the Set, which put
+						// it back as a new entry. That eviction closes and
+						// reports it, so remove it again; OnEviction ignores
+						// whichever of the two evictions comes second.
+						c.Delete(k)
+						return false
+					}
+					expiries := []time.Time{slot.ExpiresAt()}
+					if tokenExpiresAt := limitToken(acquireBy); !tokenExpiresAt.IsZero() {
+						expiries = append(expiries, tokenExpiresAt)
+					}
+					scheduleCleanup(expiries...)
+					return true
 				}
+				expirePending := func() {
+					ttlUpdateLock.Lock()
+					defer ttlUpdateLock.Unlock()
+					moveDeadline(time.Now())
+				}
+				onAbandoned := func() {
+					// Every RPC that was waiting has gone, but the client
+					// connection may still send another, so the session is
+					// not ended here. It keeps waiting no longer than a
+					// default session would, which bounds what an abandoned
+					// long wait holds to what any session held before.
+					ttlUpdateLock.Lock()
+					defer ttlUpdateLock.Unlock()
+					limit := time.Now().Add(defaultWait)
+					if acquireBy.IsZero() || !acquireBy.After(limit) || !moveDeadline(limit) {
+						return
+					}
+					zap.L().Info("no request is waiting for the worker any more, shortening the acquisition wait",
+						zap.Stringer("request_id", k.requestId),
+						zap.String("function_id", k.functionId),
+						zap.String("function_version_id", k.functionVersionId),
+						zap.Duration("remaining_wait", defaultWait))
+				}
+				onRejoined := func() {
+					// A request is waiting again, so the wait the session
+					// was opened with applies again.
+					ttlUpdateLock.Lock()
+					defer ttlUpdateLock.Unlock()
+					if acquireBy.IsZero() || !requestedAcquireBy.After(acquireBy) || !moveDeadline(requestedAcquireBy) {
+						return
+					}
+					zap.L().Info("a request is waiting for the worker again, restoring the acquisition wait",
+						zap.Stringer("request_id", k.requestId),
+						zap.String("function_id", k.functionId),
+						zap.String("function_version_id", k.functionVersionId),
+						zap.Duration("acquisition_wait", acquisitionWaitOrDefault(acquisitionWait)))
+				}
+				newWorkerConnection := worker.NewWorkerConnection(k.requestId, k.functionId, k.functionVersionId, onActive, onInactive)
+				newWorkerConnection.CallerNcaId = callerNcaId
+				newWorkerConnection.AcquisitionWait = acquisitionWait
+				newWorkerConnection.SetWaiterHooks(onAbandoned, onRejoined)
+				newWorkerConnection.SetExpireHook(expirePending)
 				// the new connection gets inserted here, not by the return value of the loader func.
 				// this has the happy side effect that we are still holding the ttl update lock.
-				conn, connAlreadyExisted := c.GetOrSet(k, newWorkerConnection)
+				conn, connAlreadyExisted := c.GetOrSet(k, newWorkerConnection,
+					ttlcache.WithTTL[workerConnectionKey, *worker.WorkerConnection](ttlUntilAcquireBy()))
 				if connAlreadyExisted {
 					zap.L().Error("worker conn already present in cache, closing new worker conn", zap.Stringer("request id", k.requestId))
 					_ = newWorkerConnection.Close()
@@ -264,6 +413,11 @@ func NewStreamDirector(functionInvoker FunctionInvoker) *StreamDirector {
 	)
 	cache.OnEviction(func(ctx context.Context, reason ttlcache.EvictionReason, i *ttlcache.Item[workerConnectionKey, *worker.WorkerConnection]) {
 		wc := i.Value()
+		if !wc.MarkEvicted() {
+			// Put back by a deadline change that raced this connection's
+			// first eviction, which already closed and reported it.
+			return
+		}
 		reasonStr := resolveCloseReason(reason, wc, shuttingDown.Load())
 		closedAt := wc.ClosedAt()
 		if closedAt.IsZero() {
@@ -304,6 +458,9 @@ func NewStreamDirector(functionInvoker FunctionInvoker) *StreamDirector {
 			// What the transport reported, as opposed to which side tore down.
 			zap.String("close_code", closeInfo.Code),
 			zap.String("local_timeout", localTimeoutFor(reasonStr, closeInfo.Code)),
+			// The worker_cache_ttl budget, so an acquisition expiry shows how
+			// long the caller was allowed to wait.
+			zap.Duration("acquisition_wait", acquisitionWaitOrDefault(wc.AcquisitionWait)),
 		}
 		if closeInfo.Detail != "" {
 			logFields = append(logFields, zap.String("close_detail", closeInfo.Detail))
@@ -331,6 +488,7 @@ func NewStreamDirector(functionInvoker FunctionInvoker) *StreamDirector {
 				attribute.String("close_code", closeInfo.Code),
 				attribute.String("close_detail", closeInfo.Detail),
 				attribute.String("local_timeout", localTimeoutFor(reasonStr, closeInfo.Code)),
+				attribute.Float64("acquisition_wait_seconds", acquisitionWaitOrDefault(wc.AcquisitionWait).Seconds()),
 				attribute.String("closed_at", closedAt.Format(time.RFC3339Nano)),
 				attribute.String("function_id", wc.FunctionId),
 				attribute.String("function_version_id", wc.FunctionVersionId),
@@ -408,7 +566,8 @@ const (
 // means "not one of ours", not "no timer".
 func localTimeoutFor(evictionReason, closeCode string) string {
 	if evictionReason == metrics.CloseReasonTTLExpired {
-		// consts.Timeout on the worker connection cache.
+		// The pending worker connection's acquisition wait: consts.Timeout,
+		// or longer when the caller sent nvcf-poll-seconds.
 		return localTimeoutWorkerCacheTTL
 	}
 	switch closeCode {
@@ -460,7 +619,7 @@ func mapEvictionReason(reason ttlcache.EvictionReason) string {
 
 const (
 	// issuedTokenRetention is how long the diagnostic record of an issued
-	// token is kept. Comfortably longer than consts.Timeout so an expired
+	// token is kept. Comfortably longer than maxAcquisitionWait so an expired
 	// token is still recognisable as one we issued.
 	issuedTokenRetention = 15 * time.Minute
 	// issuedTokenCacheCapacity bounds the diagnostic cache.
@@ -639,7 +798,18 @@ func (s *StreamDirector) RegisterWorker(ctx context.Context, workerAuthToken str
 		functionVersionId: info.functionVersionId,
 	}
 
-	w := s.workers.Get(key)
+	// The token was valid when the CONNECT was checked, but a slot created
+	// now would outlive it. Read it again: its deadline may have been
+	// brought forward since, when the client left.
+	if !info.acquireBy.IsZero() {
+		current := s.workerAuth.Get(workerAuthToken, ttlcache.WithDisableTouchOnHit[string, workerAuthInfo]())
+		if current == nil || !time.Now().Before(current.Value().acquireBy) {
+			return fmt.Errorf("worker token for request id %s expired before the worker registered", info.requestId)
+		}
+	}
+	// Not a touch: a pending connection's lifetime is its acquisition
+	// deadline, which a lookup must not extend.
+	w := s.workers.Get(key, ttlcache.WithDisableTouchOnHit[workerConnectionKey, *worker.WorkerConnection]())
 	if w == nil {
 		return fmt.Errorf("worker connection not found for request id %s", info.requestId)
 	}
@@ -696,6 +866,9 @@ func (s *StreamDirector) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *StreamDirector) serveStatefulRequest(w http.ResponseWriter, r *http.Request) error {
+	// An extended acquisition wait, like the caller's deadline, runs from
+	// when the request arrived.
+	arrivedAt := time.Now()
 	ctx := r.Context()
 	conn := worker.ConnFromCtx(ctx)
 
@@ -739,13 +912,31 @@ func (s *StreamDirector) serveStatefulRequest(w http.ResponseWriter, r *http.Req
 		zap.Stringer("request id", requestId),
 		zap.String("path", r.URL.Path))
 
-	workerConn, err := s.getAndInitWorkerConnection(ctx, conn, auth, functionId, functionVersionId, requestId)
+	acquisition, err := requestedAcquisitionWait(r.Header, wsProtocolHeaders)
+	metrics.AcquisitionWaitRequestsTotal.WithLabelValues(acquisition.outcome).Inc()
 	if err != nil {
 		return spanError(span, err)
 	}
-	reqLogger.Info("directing client to worker connection", zap.Stringer("request id", workerConn.RequestId))
+	if acquisition.outcome == metrics.AcquisitionWaitClamped {
+		reqLogger.Warn("nvcf-poll-seconds is above the maximum worker acquisition wait, clamping it",
+			zap.Duration("max_acquisition_wait", maxAcquisitionWait))
+	}
 
+	workerConn, err := s.getAndInitWorkerConnection(ctx, conn, auth, functionId, functionVersionId, requestId,
+		acquisitionWindow{wait: acquisition.wait, startedAt: arrivedAt})
+	if err != nil {
+		return spanError(span, err)
+	}
+	// The session's wait was fixed by the RPC that opened it, which may not be
+	// this one.
+	sessionWait := acquisitionWaitOrDefault(workerConn.AcquisitionWait)
+	span.SetAttributes(attribute.Float64("acquisition_wait_seconds", sessionWait.Seconds()))
+	reqLogger.Info("directing client to worker connection", zap.Stringer("request id", workerConn.RequestId),
+		zap.Duration("acquisition_wait", sessionWait))
+
+	workerConn.AddWaiter()
 	upstreamHandler, ok := workerConn.WaitForConnection(ctx)
+	workerConn.RemoveWaiter()
 	if !ok {
 		// maps to 504 if non-grpc
 		err := nverrors.NewNVError(fmt.Errorf("failed to establish link to worker")).WithCode(grpcCodes.DeadlineExceeded)
@@ -840,7 +1031,9 @@ func spanError(span trace.Span, err error) error {
 	return err
 }
 
-func (s *StreamDirector) getAndInitWorkerConnection(ctx context.Context, conn *worker.ConnectionTrackingConn, auth, functionId, functionVersionId string, requestId *uuid.UUID) (*worker.WorkerConnection, error) {
+// window applies only when this call opens the session. Its zero value keeps
+// consts.Timeout from token mint.
+func (s *StreamDirector) getAndInitWorkerConnection(ctx context.Context, conn *worker.ConnectionTrackingConn, auth, functionId, functionVersionId string, requestId *uuid.UUID, window acquisitionWindow) (*worker.WorkerConnection, error) {
 	return conn.InitWorkerConn(functionId, functionVersionId, func() (*worker.WorkerConnection, error) {
 		setupStartedAt := time.Now()
 		isRejoin := requestId != nil
@@ -851,19 +1044,30 @@ func (s *StreamDirector) getAndInitWorkerConnection(ctx context.Context, conn *w
 		var apiFunctionId, apiFunctionVersionId string
 		// Set by the callback, which the invoker runs right before dispatching.
 		var minted invocation.WorkerAuth
+		var mintedAcquireBy time.Time
 
 		invokeResponse, cancelInvokingWorker, err := s.functionInvoker.InvokeStatefulFunction(ctx, conn, auth, functionId, functionVersionId, requestId, func(workerAuth invocation.WorkerAuth) {
 			// Populate workerAuth cache BEFORE worker is notified (atomicity guarantee)
 			now := time.Now()
+			// An extended wait runs from when the request arrived, so the
+			// caller's deadline bounds it however long setup took. The
+			// default runs from now, as it always has.
+			mintedAcquireBy = window.deadline(setupStartedAt)
+			if mintedAcquireBy.IsZero() {
+				mintedAcquireBy = now.Add(consts.Timeout)
+			}
 			s.workerAuth.Set(workerAuth.Token, workerAuthInfo{
-				requestId:         workerAuth.RequestId,
-				functionId:        workerAuth.FunctionId,
-				functionVersionId: workerAuth.FunctionVersionId,
-				callerNcaId:       workerAuth.CallerNcaId,
-				isRejoin:          isRejoin,
-				setupStartedAt:    setupStartedAt,
-				mintedAt:          now,
-			}, ttlcache.DefaultTTL)
+				requestId:          workerAuth.RequestId,
+				functionId:         workerAuth.FunctionId,
+				functionVersionId:  workerAuth.FunctionVersionId,
+				callerNcaId:        workerAuth.CallerNcaId,
+				isRejoin:           isRejoin,
+				setupStartedAt:     setupStartedAt,
+				mintedAt:           now,
+				acquisitionWait:    window.wait,
+				acquireBy:          mintedAcquireBy,
+				requestedAcquireBy: mintedAcquireBy,
+			}, ttlUntil(mintedAcquireBy))
 			// Diagnostic shadow record, longer lived than the auth entry, so a
 			// later rejection can say "expired N seconds ago" instead of just
 			// "not found". Never consulted when granting access.
@@ -879,6 +1083,9 @@ func (s *StreamDirector) getAndInitWorkerConnection(ctx context.Context, conn *w
 			// come from unverified or rejected callers and are not published.
 			fields := []zap.Field{zap.Error(err), zap.String("function id", functionId), zap.Stringer("request id", requestId)}
 			if minted.Token != "" {
+				// No session will hold this token, so nothing else would
+				// bring a long wait back to the default.
+				s.limitFailedDispatchToken(minted.Token, mintedAcquireBy)
 				s.eventLedger.Publish(ctx, newDispatchFailed(minted, time.Now()))
 				// A new session has no incoming request ID; the minted one
 				// identifies the request that failed to dispatch.
@@ -906,12 +1113,20 @@ func (s *StreamDirector) getAndInitWorkerConnection(ctx context.Context, conn *w
 			s.pendingWork.Set(invokeResponse.RequestId, pendingWorkInfo{functionVersionId: apiFunctionVersionId}, ttlcache.DefaultTTL)
 		}
 
-		workerConnection := s.workers.Get(workerConnectionKey{
+		slotKey := workerConnectionKey{
 			requestId:         invokeResponse.RequestId,
 			workerAuthToken:   invokeResponse.WorkerAuthorizationToken,
 			functionId:        apiFunctionId,
 			functionVersionId: apiFunctionVersionId,
-		}).Value()
+		}
+		workerConnection := s.workers.Get(slotKey, ttlcache.WithDisableTouchOnHit[workerConnectionKey, *worker.WorkerConnection]()).Value()
+		if !mintedAcquireBy.IsZero() && !time.Now().Before(mintedAcquireBy) {
+			// Dispatch outlasted the token, so no new worker can claim this
+			// slot. Expire it now, which drops the queued work, rather than
+			// let it wait out a fresh lifetime. A worker that attached before
+			// dispatch returned keeps its slot.
+			workerConnection.ExpirePending()
+		}
 		if invokeResponse.StreamingDispatch == nil {
 			s.eventLedger.Publish(ctx, newWorkDispatched(minted, isRejoin, time.Now()))
 		} else {
@@ -939,6 +1154,27 @@ func (s *StreamDirector) getAndInitWorkerConnection(ctx context.Context, conn *w
 		}
 		return workerConnection, nil
 	})
+}
+
+// limitFailedDispatchToken keeps the token of a failed dispatch valid no
+// longer than a default token. The dispatch may still have reached a worker,
+// so it is not revoked outright.
+func (s *StreamDirector) limitFailedDispatchToken(token string, acquireBy time.Time) {
+	limit := time.Now().Add(consts.Timeout)
+	if !acquireBy.After(limit) {
+		return
+	}
+	auth := s.workerAuth.Get(token)
+	if auth == nil {
+		return
+	}
+	info := auth.Value()
+	info.acquireBy = limit
+	expiresAt := s.workerAuth.Set(token, info, ttlUntil(limit)).ExpiresAt()
+	// See scheduleCleanup: ttlcache will not bring its cleanup forward
+	// itself, and a timer that fired before the stored expiry would evict
+	// nothing.
+	time.AfterFunc(time.Until(expiresAt)+time.Millisecond, s.workerAuth.DeleteExpired)
 }
 
 func GrpcCodeToHttpStatusCode(code grpcCodes.Code) int {
