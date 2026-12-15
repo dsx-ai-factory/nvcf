@@ -779,6 +779,7 @@ pub(super) async fn forward_tunnel_request(
     let mut body_bytes = transport
         .read_request_body(&request_headers, app.max_request_body_bytes)
         .await?;
+    release_request_body_slack(&mut body_bytes);
     if let Some(lifecycle) = lifecycle.as_mut() {
         if let Some(observer) = lifecycle.observer.as_mut() {
             observer.observe_request_body(&body_bytes);
@@ -1074,6 +1075,15 @@ async fn send_upstream_request(
     let send = async {
         let request_url = join_base_path(&app.upstream_http_base_url, path_and_query)
             .map_err(UpstreamRequestError::Build)?;
+        // The upstream client follows same-origin 307/308 redirects, so reqwest
+        // keeps a replayable copy of the body until the upstream answers with
+        // response headers, not only until the body is sent. Model servers that
+        // preprocess large inputs, such as media, before sending headers make
+        // every in-flight body stay resident for that whole time. In a local
+        // reproduction with 4 MiB bodies, 1.5 s before headers, and 25 req/s,
+        // sending the body without a replay copy cut steady-state memory from
+        // about 297 MiB to 92 MiB. Redirect replay is kept on purpose; see
+        // `quic_tunnel_follows_same_origin_redirects_with_the_request_body`.
         let request = app
             .http_client
             .request(method, request_url)
@@ -1278,6 +1288,13 @@ pub(super) fn request_body_capacity(
     // allocation so a legal large body cannot reserve tens of MiB up front.
     let capacity = content_length.min(MAX_SPECULATIVE_REQUEST_BODY_PREALLOC_BYTES);
     Ok(Some(capacity))
+}
+
+/// Drops the spare capacity left by growing the request body buffer, which can
+/// be as large as the body itself, before the body is held for the upstream
+/// request.
+pub(super) fn release_request_body_slack(body_bytes: &mut Vec<u8>) {
+    body_bytes.shrink_to_fit();
 }
 
 pub(super) fn next_body_len(
@@ -1627,6 +1644,21 @@ mod tests {
     use crate::test_support::TestHttpServer;
 
     use super::*;
+
+    #[test]
+    fn request_body_slack_is_released_before_forwarding() {
+        let mut body_bytes = Vec::with_capacity(64 * 1024);
+        for _ in 0..3 {
+            extend_body_from_buf(&mut body_bytes, &mut &[7u8; 40 * 1024][..]);
+        }
+        assert!(body_bytes.capacity() > body_bytes.len());
+
+        release_request_body_slack(&mut body_bytes);
+
+        assert_eq!(body_bytes.len(), 120 * 1024);
+        assert_eq!(body_bytes.capacity(), body_bytes.len());
+        assert!(body_bytes.iter().all(|byte| *byte == 7));
+    }
 
     #[test]
     fn classifies_sse_delivery_backpressure_as_downstream_failure() {
