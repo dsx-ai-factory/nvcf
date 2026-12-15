@@ -36,6 +36,7 @@ Run: python3 -I tests/gpushare/host/test_rdma_nccl.py
 (CUDA_INC names the directory with cuda.h; default /usr/local/cuda/include.)
 """
 
+import errno
 import os
 import selectors
 import shutil
@@ -136,7 +137,7 @@ int nvsnap_ibv_suspend(char *r, size_t n)
     return 0;
 }
 int nvsnap_ibv_restore(char *r, size_t n) { if (fd0 < 0) up(); snprintf(r, n, "ok"); return 0; }
-int nvsnap_ibv_map(FILE *fp) { (void)fp; return 0; }
+int nvsnap_ibv_map(FILE *fp) { (void)fp; return getenv("MAP_RC") ? atoi(getenv("MAP_RC")) : 0; }
 int nvsnap_ibv_connect(const char *p, char *r, size_t n) { (void)p; snprintf(r, n, "ok"); return 0; }
 int shim_opens;  /* nvsnap_ibv_open calls */
 void nvsnap_ibv_open(void) { shim_opens++; }
@@ -292,6 +293,13 @@ int main(int argc, char **argv)
     if (getenv("DENY_KCMP") && !strcmp(getenv("DENY_KCMP"), "start") && deny_kcmp()) return 3;
     if (strcmp(c, "noshim") && strcmp(c, "oom") && !dlopen(argv[2], RTLD_NOW | RTLD_LOCAL)) { puts(dlerror()); return 3; }
     if (getenv("DENY_KCMP") && !strcmp(getenv("DENY_KCMP"), "late") && deny_kcmp()) return 3;
+    if (!strcmp(c, "publish")) {
+        char rep[512] = "";
+        do_fabmap(rep, sizeof(rep), getenv("MAP"));
+        printf("err=%d oom=%d conflict=%d\n", !strncmp(rep, "err ", 4),
+               strstr(rep, "out of memory") != NULL, strstr(rep, "no single address") != NULL);
+        return 0;
+    }
     if (!strcmp(c, "partial")) {
         char rep[512] = "";
         fail_line = 2;
@@ -740,6 +748,14 @@ class RdmaNCCL(unittest.TestCase):
         self.assertEqual(out["quiesce_ok"], "1", out)
         self.assertEqual(out["opens_at_hold"], "1", "a hold after a quiesce left NCCL's verbs calls held")
         self.assertEqual(out["opens_at_open"], "1", "opening the gates after a quiesce left NCCL's verbs calls held")
+
+    def test_fabmap_refuses_oom_and_distinguishes_conflicting_addresses(self):
+        with tempfile.NamedTemporaryFile() as f:
+            for rc in (-errno.ENOMEM, -1, 0):
+                with self.subTest(rc=rc):
+                    out = self.probe("publish", MAP=f.name, MAP_RC=str(rc))
+                    self.assertEqual(out, {"err": str(int(rc < 0)), "oom": str(int(rc == -errno.ENOMEM)),
+                                           "conflict": str(int(rc == -1))})
 
     def test_release_refused_by_devx_after_the_fence_never_runs_again(self):
         out = self.probe("refused", DEVX="1")
