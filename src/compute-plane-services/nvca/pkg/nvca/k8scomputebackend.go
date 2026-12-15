@@ -1798,6 +1798,7 @@ func (c K8sComputeBackend) GetICMSRequestUpdatesForCreatePodRequest(ctx context.
 	}
 
 	var errSource string
+	purgedPod := p
 	if needsPurge {
 		srs = types.ICMSRequestInstanceTerminatedByService
 		tc = is
@@ -1838,8 +1839,14 @@ func (c K8sComputeBackend) GetICMSRequestUpdatesForCreatePodRequest(ctx context.
 		// Delete only the Pod this decision was taken from, as read again just before the delete: not a
 		// replacement with the same name, and not a Pod that no longer needs a purge, for example
 		// because it recovered.
-		if !c.deleteInstancePodForPurge(ctx, id, p, req, tc) {
+		purged, removed := c.deleteInstancePodForPurge(ctx, id, p, req, tc)
+		if !purged {
 			return types.ICMSRequestUpdateInfo{}, nil
+		}
+		// What is reported about the purge describes the Pod that was removed, which can differ from the
+		// one this decision was taken from.
+		if removed != nil {
+			purgedPod = removed
 		}
 
 		// Only set error source if terminating a task.
@@ -1877,7 +1884,7 @@ func (c K8sComputeBackend) GetICMSRequestUpdatesForCreatePodRequest(ctx context.
 		failureCategory := workloadtypes.FailureCategoryNone
 		if m := nvcametrics.FromContext(ctx); m != nil {
 			if needsPurge {
-				failureCategory = c.purgeFailureCategory(tc, p.Status)
+				failureCategory = c.purgeFailureCategory(tc, purgedPod.Status)
 				m.RecordWorkloadStatus(
 					workloadtypes.WorkloadTypeContainer,
 					nvcametrics.ActionToWorkloadKind(req.Spec.Action),
@@ -1894,7 +1901,7 @@ func (c K8sComputeBackend) GetICMSRequestUpdatesForCreatePodRequest(ctx context.
 				)
 			}
 		} else if needsPurge {
-			failureCategory = c.purgeFailureCategory(tc, p.Status)
+			failureCategory = c.purgeFailureCategory(tc, purgedPod.Status)
 		}
 
 		return types.ICMSRequestUpdateInfo{

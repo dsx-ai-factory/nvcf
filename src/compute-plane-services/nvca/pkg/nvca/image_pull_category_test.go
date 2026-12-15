@@ -28,6 +28,7 @@ import (
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/metrics/workloadtypes"
 	nvcav2beta1 "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/apis/nvca/v2beta1"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/featureflag"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/types"
@@ -111,4 +112,28 @@ func TestImagePullPurge_FailureCategory(t *testing.T) {
 			assert.Equal(t, tc.category, p.FailureCategory)
 		})
 	}
+}
+
+// The category describes the Pod the purge removed. When a workload container also cannot pull by the
+// time the Pod is read again for the delete, the purge is not a worker-only failure, whatever the read
+// that decided to purge it showed.
+func TestImagePullPurge_CategoryComesFromThePodThatWasRemoved(t *testing.T) {
+	req := instanceStatusRequest(nvcav2beta1.ICMSRequestStatusInstancesInProgress,
+		instanceStatusInstance("0-sr", types.ICMSInstanceStarted, nil))
+	stale := imagePullFailingPod("0-sr", "utils")
+	live := imagePullFailingPod("0-sr", "utils", "inference")
+	loop := newInstanceStatusLoop(t, &imagePullCapturingClient{}, req, live)
+	loop.ff.EnabledFFs = append(loop.ff.EnabledFFs, featureflag.WorkerImagePullCategory)
+	backend := loop.ag.backendk8scache.icmsRequestHelper.(K8sComputeBackend)
+
+	purged, removed := backend.deleteInstancePodForPurge(newTestContext(), "0-sr", stale, req,
+		types.ICMSInstanceFailedImagePullIssues)
+
+	require.True(t, purged)
+	require.NotNil(t, removed)
+	assert.Equal(t, workloadtypes.FailureCategoryImagePull,
+		backend.purgeFailureCategory(types.ICMSInstanceFailedImagePullIssues, removed.Status))
+	assert.Equal(t, workloadtypes.FailureCategoryWorkerImagePull,
+		backend.purgeFailureCategory(types.ICMSInstanceFailedImagePullIssues, stale.Status),
+		"the earlier read alone would have named it worker-only")
 }
