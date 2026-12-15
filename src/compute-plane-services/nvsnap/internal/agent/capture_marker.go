@@ -95,6 +95,16 @@ var validPodUID = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a
 // captureMarkerDir is where this run writes its markers first.
 func (a *Agent) captureMarkerDir() string { return a.recordDirs(captureMarkers)[0] }
 
+// trackDumpSource keeps the marker until the final source disposition
+// is known, including any failure during rollback.
+func (a *Agent) trackDumpSource(ctx context.Context, m captureMarker, log *logrus.Entry) (func(error), error) {
+	clearMarker, err := a.markCapturing(m)
+	if err != nil {
+		return nil, err
+	}
+	return func(error) { clearMarker() }, nil
+}
+
 // markCapturing records that a dump is about to stop pod m. The returned
 // func removes the record, once the dump has ended.
 func (a *Agent) markCapturing(m captureMarker) (func(), error) {

@@ -291,8 +291,12 @@ func (a *Agent) dumpV2(ctx context.Context, containerInfo *containerd.ContainerI
 	// A process already gone here is the workload's exit too.
 	initStart, initGone := initialStart(procBase, hostPID)
 	dumped := false
+	var finishSource func(error)
 	defer func() {
 		retErr = dumpFailure(retErr, stoppedByDump(dumped, leaveRunning), procBase, hostPID, initStart, initGone)
+		if finishSource != nil {
+			finishSource(retErr)
+		}
 	}()
 
 	// 1. The tools run from the node bundle mounted read-only in the
@@ -310,12 +314,11 @@ func (a *Agent) dumpV2(ctx context.Context, containerInfo *containerd.ContainerI
 	// until the dump ends, for the next run of the agent should this one
 	// stop mid-dump (capture_marker.go).
 	if uid := containerInfo.Labels["io.kubernetes.pod.uid"]; uid != "" {
-		clearMarker, merr := a.markCapturing(captureMarker{Namespace: containerInfo.Labels["io.kubernetes.pod.namespace"],
-			Pod: containerInfo.Labels["io.kubernetes.pod.name"], UID: uid})
-		if merr != nil {
-			return nil, merr
+		finishSource, err = a.trackDumpSource(ctx, captureMarker{Namespace: containerInfo.Labels["io.kubernetes.pod.namespace"],
+			Pod: containerInfo.Labels["io.kubernetes.pod.name"], UID: uid}, log)
+		if err != nil {
+			return nil, err
 		}
-		defer clearMarker()
 	} else {
 		log.Warn("criu-v2: the container belongs to no pod; an agent restart mid-dump would not recover it")
 	}
