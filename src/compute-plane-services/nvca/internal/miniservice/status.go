@@ -594,11 +594,14 @@ func (r *Reconciler) doStatusByWorkerReadiness(
 			log.V(1).Info("Waiting on worker pod to schedule")
 			message = "Worker pod is not scheduled"
 		}
+		// The pending timeout and its requeue read r.now(), so a new transition time comes from the same clock.
+		// SetStatusCondition keeps the existing transition time if the condition was already False.
 		meta.SetStatusCondition(&ms.Status.Conditions, metav1.Condition{
-			Type:    v1alpha1.MiniServiceConditionWorkersHealthy,
-			Status:  metav1.ConditionFalse,
-			Reason:  v1alpha1.MiniServiceStatusReasonWaitingObjectReadiness,
-			Message: fmt.Sprintf("%s\n%s", message, workerStatusMsg),
+			Type:               v1alpha1.MiniServiceConditionWorkersHealthy,
+			Status:             metav1.ConditionFalse,
+			Reason:             v1alpha1.MiniServiceStatusReasonWaitingObjectReadiness,
+			Message:            fmt.Sprintf("%s\n%s", message, workerStatusMsg),
+			LastTransitionTime: metav1.NewTime(r.now()),
 		})
 		log.V(1).Info(message)
 

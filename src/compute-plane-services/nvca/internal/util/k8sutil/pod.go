@@ -522,12 +522,13 @@ func IsPodStuckInitializing(pod *corev1.Pod, k8sTimeConfig *TimeConfig) (PodStuc
 					Message: message,
 				})
 			}
-			if len(stuckContainers) > 0 {
-				return PodStuckInitializing{
-					Containers: stuckContainers,
-					Reason:     "ContainersInRestartLoop",
-				}, true
-			}
+		}
+		// Report every container in a restart loop, so one listed earlier does not hide another, like the worker.
+		if len(stuckContainers) > 0 {
+			return PodStuckInitializing{
+				Containers: stuckContainers,
+				Reason:     "ContainersInRestartLoop",
+			}, true
 		}
 	} else {
 		for _, containerStatus := range podStatus.InitContainerStatuses {
@@ -548,12 +549,12 @@ func IsPodStuckInitializing(pod *corev1.Pod, k8sTimeConfig *TimeConfig) (PodStuc
 					Message: message,
 				})
 			}
-			if len(stuckContainers) > 0 {
-				return PodStuckInitializing{
-					Containers: stuckContainers,
-					Reason:     "InitContainersInRestartLoop",
-				}, true
-			}
+		}
+		if len(stuckContainers) > 0 {
+			return PodStuckInitializing{
+				Containers: stuckContainers,
+				Reason:     "InitContainersInRestartLoop",
+			}, true
 		}
 	}
 	// Pod seems to be good otherwise

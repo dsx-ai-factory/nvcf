@@ -870,6 +870,20 @@ func TestDoStatusByWorkerReadiness_FailsAtWorkerHealthDeadline(t *testing.T) {
 			wantMessage: "ContainersInRestartLoop",
 		},
 		{
+			name: "restart loop of the worker listed after a sidecar in a restart loop",
+			check: statusCheck{pods: []*corev1.Pod{func() *corev1.Pod {
+				pod := restartingUtilsPod(now.Add(-11*time.Minute), now.Add(-time.Minute), common.UtilsContainerName, 4, false)
+				// The kubelet lists container statuses by name, so this sidecar comes before utils.
+				sidecar := pod.Status.ContainerStatuses[0].DeepCopy()
+				sidecar.Name = common.ByooOTelCollectorPodNameBase
+				pod.Spec.Containers = append(pod.Spec.Containers, corev1.Container{Name: sidecar.Name})
+				pod.Status.ContainerStatuses = append([]corev1.ContainerStatus{*sidecar}, pod.Status.ContainerStatuses...)
+				return pod
+			}()}},
+			wantReason:  "WorkerTerminalBadState",
+			wantMessage: "ContainersInRestartLoop",
+		},
+		{
 			name: "pending timeout passed",
 			check: statusCheck{
 				pods: []*corev1.Pod{notReadyUtilsPod(corev1.RestartPolicyAlways, now.Add(-time.Minute), now.Add(-time.Minute))},

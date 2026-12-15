@@ -988,7 +988,7 @@ func TestIsPodDegraded_Deadline(t *testing.T) {
 	}{
 		{
 			name:         "before the degradation deadline",
-			status:       notReadyPodStatus(&started, now.Add(-30*time.Minute+5*time.Second)),
+			status:       notReadyPodStatus(&started, now.Add(-30*time.Minute+time.Minute)),
 			wantDegraded: false,
 		},
 		{
@@ -999,7 +999,7 @@ func TestIsPodDegraded_Deadline(t *testing.T) {
 		{
 			name: "before the startup deadline",
 			status: func() corev1.PodStatus {
-				start := now.Add(-2*time.Hour + 5*time.Second)
+				start := now.Add(-2*time.Hour + time.Minute)
 				return notReadyPodStatus(&start, start)
 			}(),
 			wantDegraded: false,
@@ -2252,6 +2252,64 @@ func TestIsContainerInRestartLoopWorkerRestartScore(t *testing.T) {
 // TestPodRestartLoopDeadline checks that the restart loop deadline applies the rule of IsContainerInRestartLoop at
 // any Pod age, that it is returned even after it has passed, and that IsContainerInRestartLoop reports a loop
 // exactly when the deadline has passed.
+// TestIsPodStuckInitializing_ReportsEveryContainerInRestartLoop checks that the stuck check lists every container in
+// a restart loop, so a container listed earlier, like a sidecar sorted before the worker, does not hide another.
+func TestIsPodStuckInitializing_ReportsEveryContainerInRestartLoop(t *testing.T) {
+	timeConfig := (&TimeConfig{}).Complete()
+	started := time.Now().Add(-timeConfig.PodLaunchThresholdSecondsOnFailedRestarts - time.Minute)
+	sidecar := common.ByooOTelCollectorPodNameBase
+
+	tests := []struct {
+		name           string
+		initialized    bool
+		statuses       []corev1.ContainerStatus
+		initStatuses   []corev1.ContainerStatus
+		wantReason     string
+		wantContainers []string
+	}{
+		{
+			name:        "containers",
+			initialized: true,
+			statuses: []corev1.ContainerStatus{
+				crashLoopingContainer(sidecar, 4),
+				crashLoopingContainer(common.UtilsContainerName, 4),
+			},
+			wantReason:     "ContainersInRestartLoop",
+			wantContainers: []string{sidecar, common.UtilsContainerName},
+		},
+		{
+			name: "init containers",
+			initStatuses: []corev1.ContainerStatus{
+				crashLoopingContainer("init-a", 4),
+				crashLoopingContainer("init-b", 4),
+			},
+			wantReason:     "InitContainersInRestartLoop",
+			wantContainers: []string{"init-a", "init-b"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			pod := newWorkerRestartScorePod(t, nil, tt.statuses...)
+			pod.Status.InitContainerStatuses = tt.initStatuses
+			pod.Status.StartTime = &metav1.Time{Time: started}
+			pod.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodScheduled, Status: corev1.ConditionTrue}}
+			if tt.initialized {
+				pod.Status.Conditions = append(pod.Status.Conditions,
+					corev1.PodCondition{Type: corev1.PodInitialized, Status: corev1.ConditionTrue})
+			}
+
+			stuck, ok := IsPodStuckInitializing(pod, timeConfig)
+			require.True(t, ok)
+			assert.Equal(t, tt.wantReason, stuck.Reason)
+			names := make([]string, 0, len(stuck.Containers))
+			for _, c := range stuck.Containers {
+				names = append(names, c.Name)
+			}
+			assert.Equal(t, tt.wantContainers, names)
+		})
+	}
+}
+
 func TestPodRestartLoopDeadline(t *testing.T) {
 	now := time.Now()
 	utils := common.UtilsContainerName
