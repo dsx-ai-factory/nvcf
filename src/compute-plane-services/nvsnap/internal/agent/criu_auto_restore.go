@@ -214,16 +214,6 @@ func (a *Agent) criuRestorer() *criuAutoRestorer {
 }
 
 func (c *criuAutoRestorer) consider(ctx context.Context, pod *corev1.Pod) {
-	// Only this agent knows which publication was interrupted. A
-	// restart still takes the normal path to recover the identity.
-	if value, ok := c.attempted.Load(pod.UID); ok {
-		if mark, pending := value.(*pendingLoneMark); pending {
-			if c.attempted.CompareAndSwap(pod.UID, mark, struct{}{}) {
-				go c.retryLoneMark(ctx, pod.UID, mark)
-			}
-			return
-		}
-	}
 	c.ensurePlaceholderBundles(ctx, pod)
 	c.considerFallback(ctx, pod)
 	c.considerReservePIDs(ctx, pod)
@@ -243,6 +233,16 @@ func (c *criuAutoRestorer) consider(ctx context.Context, pod *corev1.Pod) {
 	c.considerRestoredStacks(ctx, pod)
 	c.considerTeardown(ctx, pod)
 	c.observePodReady(ctx, pod)
+	// Only this agent knows which publication was interrupted. A
+	// restart still takes the normal path to recover the identity.
+	if value, ok := c.attempted.Load(pod.UID); ok {
+		if mark, pending := value.(*pendingLoneMark); pending {
+			if c.attempted.CompareAndSwap(pod.UID, mark, struct{}{}) {
+				go c.retryLoneMark(ctx, pod.UID, mark)
+			}
+			return
+		}
+	}
 	if c.considerRefusing(ctx, pod) {
 		return
 	}
@@ -342,10 +342,10 @@ type pendingLoneMark struct {
 func (c *criuAutoRestorer) retryLoneMark(ctx context.Context, uid types.UID, m *pendingLoneMark) {
 	ctx, cancel := context.WithTimeout(ctx, markRestoredRetry.total)
 	defer cancel()
-	retry := func() { c.attempted.CompareAndSwap(uid, struct{}{}, m) }
+	revisit := func() { c.attempted.CompareAndSwap(uid, struct{}{}, m) }
 	rec, ok := c.restoredRecordOf(uid)
 	if !ok {
-		retry()
+		revisit()
 		return
 	}
 	if rec != m.record || rec.Failed {
@@ -353,36 +353,51 @@ func (c *criuAutoRestorer) retryLoneMark(ctx context.Context, uid types.UID, m *
 	}
 	p, err := c.a.kubeClient.CoreV1().Pods(rec.Namespace).Get(ctx, rec.Pod, metav1.GetOptions{})
 	if err != nil {
-		retry()
+		revisit()
 		return
 	}
 	ann := p.Annotations
-	if p.UID != uid || p.DeletionTimestamp != nil || coldStarted(p) || p.Status.Phase != corev1.PodRunning ||
+	if p.UID != uid || p.DeletionTimestamp != nil || coldStarted(p) ||
 		ann[webhook.CRIURestoreAnnotation] != rec.Checkpoint || ann[webhook.CRIURestoreContainerAnnotation] != rec.Container ||
 		ann[webhook.CRIUGroupAnnotation] != m.group || ann[restoreClaimAnnotation] != "" {
 		return
 	}
+	if p.Status.Phase != corev1.PodRunning {
+		if p.Status.Phase != corev1.PodFailed && p.Status.Phase != corev1.PodSucceeded {
+			revisit()
+		}
+		return
+	}
 	stamp := m.at.UTC().Format(time.RFC3339)
 	if marked := ann[webhook.CRIURestoredAnnotation]; marked == "" {
+		// A new idle container on this same pod has no restored
+		// engine. A marked pod is checked by considerRestored.
+		if restartedAfter(p, rec.Container, m.at) {
+			c.failRestored(ctx, p, restoredRef{container: rec.Container, checkpoint: rec.Checkpoint},
+				fmt.Errorf("container %s restarted after the restore", rec.Container))
+			return
+		}
 		// A changed pod, including a different mark, must win the race.
 		patch := map[string]any{"metadata": map[string]any{"resourceVersion": p.ResourceVersion,
 			"annotations": map[string]string{webhook.CRIURestoredAnnotation: stamp}}}
 		found, _, patchErr := c.a.patchPodUIDFound(ctx, rec.Namespace, rec.Pod, uid, types.MergePatchType, patch, "")
 		if patchErr != nil || !found {
-			retry()
+			revisit()
 			return
 		}
 	} else if marked != stamp {
 		return
 	}
-	if err = c.a.setRestoredCondition(ctx, rec.Namespace, rec.Pod, uid); err != nil {
-		c.a.log.WithError(err).Warn("CRIU restore: the restored condition will be retried on the next event")
+	if !restoredConditionTrue(p) {
+		if err = c.a.setRestoredCondition(ctx, rec.Namespace, rec.Pod, uid); err != nil {
+			c.a.log.WithError(err).Warn("CRIU restore: the restored condition will be retried on the next event")
+		}
 	}
 	if m.writer != "" {
 		if err = c.updateGroupRecord(ctx, m.group, func(d map[string]string) bool {
 			return recordOf(d, rec.Checkpoint) && commitProvisionalRestoredPods(d, m.writer)
 		}); err != nil && !apierrors.IsNotFound(err) {
-			retry()
+			revisit()
 		}
 	}
 }

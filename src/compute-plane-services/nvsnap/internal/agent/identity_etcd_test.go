@@ -3610,14 +3610,16 @@ func TestLoneRestore_UncertainMarkKeepsRunningIdentity(t *testing.T) {
 	c.consider(ctx, p)
 	for until := time.Now().Add(2 * time.Second); time.Now().Before(until); {
 		_, marked, _ := podState(kc, p.Namespace, p.Name, p.UID)
-		if marked || !f.live(idLease) {
+		_, registered := f.value(keys[len(keys)-1])
+		settled := recordData(kc, rec.Name)[groupRestoredPodsByKey] == ""
+		if (marked && registered && settled) || !f.live(idLease) {
 			break
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
 	_, marked, _ := podState(kc, p.Namespace, p.Name, p.UID)
 	d := recordData(kc, rec.Name)
-	if !marked || restores.Load() != 1 || opened.Load() != 1 || !f.live(idLease) || d[identityHolderKey] != holderOf(p) {
+	if !marked || d[groupRestoredPodsByKey] != "" || restores.Load() != 1 || opened.Load() != 1 || !f.live(idLease) || d[identityHolderKey] != holderOf(p) {
 		t.Log(logs.String())
 		t.Fatalf("marked=%v restores=%d opens=%d failed adoption=%v live=%v holder=%q", marked, restores.Load(), opened.Load(), adopted.Load(), f.live(idLease), d[identityHolderKey])
 	}

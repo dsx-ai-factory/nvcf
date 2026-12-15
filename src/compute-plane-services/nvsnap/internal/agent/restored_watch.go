@@ -114,15 +114,22 @@ func (c *criuAutoRestorer) considerRestored(ctx context.Context, pod *corev1.Pod
 // is ended.
 const restoredGoneConfirm = time.Minute
 
+func restartedAfter(pod *corev1.Pod, container string, at time.Time) bool {
+	for _, cs := range pod.Status.ContainerStatuses {
+		if cs.Name == container && cs.RestartCount > 0 && cs.LastTerminationState.Terminated != nil &&
+			cs.LastTerminationState.Terminated.FinishedAt.After(at) {
+			return true
+		}
+	}
+	return false
+}
+
 // restoredEngineGone returns why the pod's restored engine is gone, or ""
 // while it runs or when that cannot be told; sure when no second look is
 // needed (the container restarted).
 func (c *criuAutoRestorer) restoredEngineGone(ctx context.Context, pod *corev1.Pod, container string) (reason string, sure bool) {
-	for _, cs := range pod.Status.ContainerStatuses {
-		if cs.Name == container && cs.RestartCount > 0 && cs.LastTerminationState.Terminated != nil &&
-			cs.LastTerminationState.Terminated.FinishedAt.After(restoredAt(pod).Time) {
-			return fmt.Sprintf("container %s restarted after the restore", container), true
-		}
+	if restartedAfter(pod, container, restoredAt(pod).Time) {
+		return fmt.Sprintf("container %s restarted after the restore", container), true
 	}
 	info, err := c.a.runtime.FindContainerByPod(ctx, pod.Namespace, pod.Name, container)
 	if err != nil || info == nil || info.PID == 0 {
