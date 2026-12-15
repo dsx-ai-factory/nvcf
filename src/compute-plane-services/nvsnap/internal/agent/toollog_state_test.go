@@ -29,6 +29,7 @@ import (
 // bigOutput is n bytes of numbered lines.
 func bigOutput(n int) []byte {
 	var b bytes.Buffer
+	b.Grow(n + 64) // leave room for the last whole line
 	for i := 0; b.Len() < n; i++ {
 		fmt.Fprintf(&b, "line %07d of the tool's progress, nothing failed here\n", i)
 	}

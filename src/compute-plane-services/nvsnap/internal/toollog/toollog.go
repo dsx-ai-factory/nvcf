@@ -122,7 +122,14 @@ func (w captureWriter) Write(p []byte) (int, error) {
 		c.tail.write(b)
 	}
 	if w.stdout {
-		c.stdout.write(p)
+		// An all-stdout prefix fitting both limits needs only one
+		// buffer. Clip capacity so the next separate stdout write
+		// allocates before it can overwrite interleaved stderr.
+		if c.total == int64(len(c.head)) && len(c.head) <= c.stdout.max && len(c.stdout.b) == len(c.head)-len(p) {
+			c.stdout.b = c.head[:len(c.head):len(c.head)]
+		} else {
+			c.stdout.write(p)
+		}
 	} else {
 		c.stderr.write(p)
 	}
@@ -204,7 +211,7 @@ func (c *Capture) Contains(key []byte) bool {
 // nothing was dropped they are one stream: the line across their join is
 // given whole. When the middle was dropped (Dropped) the head's last
 // line and the end's first are fragments, each given as it is. f must not
-// keep the line.
+// keep or modify the line.
 func (c *Capture) Lines(f func(line []byte)) {
 	c.mu.Lock()
 	defer c.mu.Unlock()

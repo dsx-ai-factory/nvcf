@@ -179,12 +179,28 @@ func outputCode(b []byte) report.Code {
 func captureCodes(c *toollog.Capture) []report.Code {
 	// A row none of whose keys is anywhere in the output matches no line:
 	// a scan of megabytes of progress tries only the rows that could.
+	// Rule out keys containing bytes absent from the entire capture.
+	// A byte search is cheap even for long runs of repetitive progress
+	// where many lines start with the same prefix as a catalogue key.
+	var checked, present [256]bool
+	contains := func(k []byte) bool {
+		for i, b := range k {
+			if !checked[b] {
+				present[b] = c.Contains(k[i : i+1])
+				checked[b] = true
+			}
+			if !present[b] {
+				return false
+			}
+		}
+		return c.Contains(k)
+	}
 	active := make([]bool, len(toolCatalogueRows))
 	some := false
 	for i, r := range toolCatalogueRows {
 		active[i] = r.keys == nil
 		for _, k := range r.keys {
-			if c.Contains(k) {
+			if contains(k) {
 				active[i] = true
 				break
 			}
