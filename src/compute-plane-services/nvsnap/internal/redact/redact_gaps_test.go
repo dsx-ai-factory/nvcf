@@ -5,6 +5,7 @@ package redact
 
 import (
 	"bytes"
+	"errors"
 	"net/url"
 	"strings"
 	"testing"
@@ -211,6 +212,9 @@ func TestLoggerPreservesSecretArgumentBoundaries(t *testing.T) {
 	}{
 		{"argv", []string{"--token=x " + canary, "--user", "alice"}},
 		{"argv empty equals", []string{"--token=", canary}},
+		{"padded argv flag", []string{" --token\n", canary}},
+		{"flag after equals", "x=--token " + canary},
+		{"flag after colon", "args:--token " + canary},
 		{"argv empty colon", []string{"--password:", canary}},
 		{"array empty equals", `["--token=", "` + canary + `"]`},
 		{"flow empty equals", "args: [--token=, " + canary + "]"},
@@ -277,6 +281,47 @@ func TestHeaderNamedFlags(t *testing.T) {
 		in := "X-" + name + ": opaque " + canary + "; suffix=" + canary
 		if got := String(in); strings.Contains(got, canary) {
 			t.Errorf("header %q leaked in %q", name, got)
+		}
+	}
+}
+
+// Auth schemes can precede flags, and punctuation is part of an
+// environment value. Check the text and all three logger entry points.
+func TestLoggerMasksCredentialsInCommands(t *testing.T) {
+	inputs := []string{
+		"tool --token-type Bearer --token " + canary,
+		"tool --auth-type Basic --password " + canary,
+		"--auth bearer --token " + canary,
+		"Bearer\n--api-key " + canary,
+		"Basic -password='" + canary + "'",
+		"Bearer --token=a," + canary,
+		"Bearer DB_PASSWORD=&" + canary,
+		"--auth Bearer " + canary,
+		"--auth=Basic " + canary,
+		"Bearer -" + canary,
+		"--set auth.password=a'" + canary,
+		"env HF_TOKEN='a'\"" + canary + "\"",
+		"export NGC_API_KEY=[REDACTED]" + canary,
+		"-e HF_TOKEN=&" + canary + " tool",
+		"--env=HF_TOKEN=&" + canary,
+	}
+	for _, sep := range []string{"&", ",", ";", "}", "]", "'", "\""} {
+		inputs = append(inputs, "DB_PASSWORD="+sep+canary, "DB_PASSWORD=Ab"+sep+"cd"+canary)
+	}
+	for _, in := range inputs {
+		got := String(in)
+		if strings.Contains(got, canary) || !strings.Contains(got, Mark) || String(got) != got {
+			t.Errorf("String(%q) = %q, again %q", in, got, String(got))
+		}
+		for _, f := range []logrus.Formatter{&logrus.TextFormatter{DisableColors: true}, &logrus.JSONFormatter{}} {
+			l := NewLogger()
+			var buf bytes.Buffer
+			l.SetOutput(&buf)
+			l.SetFormatter(f)
+			l.WithError(errors.New(in)).WithField("cmd", in).Info(in)
+			if strings.Contains(buf.String(), canary) || strings.Count(buf.String(), Mark) < 3 {
+				t.Errorf("logrus %T wrote %s", f, buf.String())
+			}
 		}
 	}
 }
