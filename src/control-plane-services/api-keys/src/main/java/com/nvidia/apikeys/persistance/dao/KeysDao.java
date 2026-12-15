@@ -202,6 +202,11 @@ public class KeysDao {
     }
 
     public Optional<KeyOwnerVo> getKeyOwner(KeyOwnerType type, String subject) {
+        if (rowUpdateLockDao.isCompleted(MARKER_TABLE, MARKER_RECORD)) {
+            return ownerStatusRepository.findByNcaIdAndOwnerTypeAndOwnerId(
+                            properties.getNcaId(), type, subject)
+                    .map(keyOwnerVoBuilder::getKeyOwnerVoFromModel);
+        }
         // need to be careful here when listing without service id to get key owner status
         // you're no guaranteed to have any keys so user may come back with all fields as null
         // except for partition key and static column values that will stick forever

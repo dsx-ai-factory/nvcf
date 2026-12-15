@@ -26,6 +26,7 @@ import static org.mockito.Mockito.when;
 
 import com.nvidia.apikeys.TestData;
 import com.nvidia.apikeys.converters.KeyOwnerVoBuilder;
+import com.nvidia.apikeys.persistance.models.OwnerStatusByAccountModel;
 import com.nvidia.apikeys.vo.KeyOwnerType;
 import com.nvidia.apikeys.vo.KeyOwnerVo;
 import java.time.Instant;
@@ -65,5 +66,19 @@ class KeyOwnerVoBuilderTest {
     void getKeyOwnerVoFromModel() {
         assertThat(keyOwnerVoBuilder.getKeyOwnerVoFromModel(OWNER_INFO_ONLY_MODEL))
                 .isEqualTo(KEY_OWNER_VO_1);
+    }
+
+    @Test
+    void getKeyOwnerVoFromAccountStatusUsesStatusUpdateTime() {
+        var model = OwnerStatusByAccountModel.builder()
+                .ncaId("configured-account")
+                .ownerType(KEY_OWNER_VO_1.getOwnerType())
+                .ownerId(KEY_OWNER_VO_1.getOwnerId())
+                .ownerStatus(KEY_OWNER_VO_1.getOwnerStatus())
+                .createdAt(TEST_TIME.minusSeconds(60))
+                .updatedAt(TEST_TIME)
+                .build();
+
+        assertThat(keyOwnerVoBuilder.getKeyOwnerVoFromModel(model)).isEqualTo(KEY_OWNER_VO_1);
     }
 }

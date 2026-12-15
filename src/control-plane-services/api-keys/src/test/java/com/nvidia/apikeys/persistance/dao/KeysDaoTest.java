@@ -483,6 +483,7 @@ class KeysDaoTest {
         var failure = new IllegalStateException("marker read failed");
         when(markers.isCompleted(MARKER_TABLE, MARKER_RECORD)).thenThrow(failure);
 
+        assertThatThrownBy(() -> dao.getKeyOwner(USER, USER_KEY_OWNER_ID_1)).isSameAs(failure);
         assertThatThrownBy(() -> dao.list(USER, USER_KEY_OWNER_ID_1)).isSameAs(failure);
         assertThatThrownBy(() -> dao.list(USER, USER_KEY_OWNER_ID_1, SERVICE_ID_1)).isSameAs(failure);
         assertThatThrownBy(() -> dao.list(USER, USER_KEY_OWNER_ID_1, List.of(SERVICE_ID_1)))
@@ -490,6 +491,51 @@ class KeysDaoTest {
         assertThatThrownBy(() -> dao.getKeyByOwnerAndServiceAndId(
                 USER, USER_KEY_OWNER_ID_1, SERVICE_ID_1, KEY_ID_1)).isSameAs(failure);
         verifyNoInteractions(keyByOwnerAndServiceRepositoryMock, accountRepository);
+    }
+
+    @Test
+    void ownerStatusReadsSwitchBothWaysWithTheSharedMarker() {
+        when(markers.isCompleted(MARKER_TABLE, MARKER_RECORD)).thenReturn(false, true, false);
+        when(properties.getNcaId()).thenReturn(NCA_ID);
+        var accountStatus = OWNER_STATUS_MODEL_1.toBuilder().ownerStatus(KeyOwnerStatus.SUSPENDED)
+                .updatedAt(TEST_TIME.plusSeconds(60)).build();
+        var accountOwner = KEY_OWNER_VO_1.toBuilder().ownerStatus(accountStatus.getOwnerStatus())
+                .ownerStatusUpdatedAt(accountStatus.getUpdatedAt()).build();
+        var legacyStatus = KEY_BY_OWNER_AND_SERVICE_MODEL_1;
+        when(keyByOwnerAndServiceRepositoryMock.findFirstByOwnerTypeAndOwnerId(USER, USER_KEY_OWNER_ID_1))
+                .thenReturn(Optional.of(legacyStatus));
+        when(keyOwnerVoBuilder.getKeyOwnerVoFromModel(legacyStatus)).thenReturn(KEY_OWNER_VO_1);
+        when(ownerStatusRepository.findByNcaIdAndOwnerTypeAndOwnerId(NCA_ID, USER, USER_KEY_OWNER_ID_1))
+                .thenReturn(Optional.of(accountStatus));
+        when(keyOwnerVoBuilder.getKeyOwnerVoFromModel(accountStatus)).thenReturn(accountOwner);
+
+        assertThat(dao.getKeyOwner(USER, USER_KEY_OWNER_ID_1)).contains(KEY_OWNER_VO_1);
+        assertThat(dao.getKeyOwner(USER, USER_KEY_OWNER_ID_1)).contains(accountOwner);
+        assertThat(dao.getKeyOwner(USER, USER_KEY_OWNER_ID_1)).contains(KEY_OWNER_VO_1);
+    }
+
+    @Test
+    void missingAccountStatusDoesNotFallBackToLegacyAfterCompletion() {
+        when(markers.isCompleted(MARKER_TABLE, MARKER_RECORD)).thenReturn(true);
+        when(properties.getNcaId()).thenReturn(NCA_ID);
+
+        assertThat(dao.getKeyOwner(USER, USER_KEY_OWNER_ID_1)).isEmpty();
+
+        verify(ownerStatusRepository).findByNcaIdAndOwnerTypeAndOwnerId(NCA_ID, USER, USER_KEY_OWNER_ID_1);
+        verifyNoInteractions(keyByOwnerAndServiceRepositoryMock, keyOwnerVoBuilder);
+    }
+
+    @Test
+    void accountStatusReadFailureDoesNotFallBackToLegacy() {
+        when(markers.isCompleted(MARKER_TABLE, MARKER_RECORD)).thenReturn(true);
+        when(properties.getNcaId()).thenReturn(NCA_ID);
+        var failure = new IllegalStateException("account status read failed");
+        when(ownerStatusRepository.findByNcaIdAndOwnerTypeAndOwnerId(NCA_ID, USER, USER_KEY_OWNER_ID_1))
+                .thenThrow(failure);
+
+        assertThatThrownBy(() -> dao.getKeyOwner(USER, USER_KEY_OWNER_ID_1)).isSameAs(failure);
+
+        verifyNoInteractions(keyByOwnerAndServiceRepositoryMock);
     }
 
     @Test
@@ -574,7 +620,11 @@ class KeysDaoTest {
         when(markers.isCompleted(MARKER_TABLE, MARKER_RECORD))
                 .thenReturn(accountFirst);
         when(cassandraTemplateMock.getCqlOperations()).thenReturn(cqlOperations);
-        mockOwnerReadBack(KEY_OWNER_VO_1);
+        if (accountFirst) {
+            when(keyOwnerVoBuilder.getKeyOwnerVoFromModel(OWNER_STATUS_MODEL_1)).thenReturn(KEY_OWNER_VO_1);
+        } else {
+            mockOwnerReadBack(KEY_OWNER_VO_1);
+        }
 
         assertThat(dao.save(KEY_OWNER_VO_1)).isEqualTo(KEY_OWNER_VO_1);
 
