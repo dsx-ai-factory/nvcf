@@ -328,11 +328,11 @@ func TestRedactKeyValues_NonJSONBodyIsNotEchoed(t *testing.T) {
 // Go keeps Authorization on a redirect to the same host on another port, so
 // the client must strip it itself.
 func TestListAPIKeys_DoesNotSendTokenOnCrossOriginRedirect(t *testing.T) {
-	var gotAuth string
-	reached := false
+	// The handler runs on a server goroutine; the channel hands its
+	// observation to the test goroutine.
+	gotAuth := make(chan string, 1)
 	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		reached = true
-		gotAuth = r.Header.Get("Authorization")
+		gotAuth <- r.Header.Get("Authorization")
 		_, _ = w.Write([]byte(`{"keys":[]}`))
 	}))
 	defer target.Close()
@@ -344,8 +344,12 @@ func TestListAPIKeys_DoesNotSendTokenOnCrossOriginRedirect(t *testing.T) {
 	c := NewClient(&Config{ServiceURL: src.URL, JWTToken: "admin-jwt"})
 	_, err := c.ListAPIKeys(context.Background())
 	require.NoError(t, err)
-	require.True(t, reached, "redirect target was not reached")
-	assert.Empty(t, gotAuth, "admin token was forwarded to another origin")
+	select {
+	case auth := <-gotAuth:
+		assert.Empty(t, auth, "admin token was forwarded to another origin")
+	default:
+		t.Fatal("redirect target was not reached")
+	}
 }
 
 // Only the "issuer not registered" rejection marks a stack that predates an

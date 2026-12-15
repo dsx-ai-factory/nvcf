@@ -177,11 +177,11 @@ func TestGetReportsHTTPErrors(t *testing.T) {
 // Go keeps Authorization on a redirect to the same host on another port, so
 // the client must strip it itself.
 func TestGetStats_DoesNotSendKeyOnCrossOriginRedirect(t *testing.T) {
-	var gotAuth string
-	reached := false
+	// The handler runs on a server goroutine; the channel hands its
+	// observation to the test goroutine.
+	gotAuth := make(chan string, 1)
 	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		reached = true
-		gotAuth = r.Header.Get("Authorization")
+		gotAuth <- r.Header.Get("Authorization")
 		_, _ = w.Write([]byte(`{}`))
 	}))
 	defer target.Close()
@@ -194,6 +194,10 @@ func TestGetStats_DoesNotSendKeyOnCrossOriginRedirect(t *testing.T) {
 	require.NoError(t, err)
 	_, err = c.GetStats(context.Background(), "ns", StatsOptions{})
 	require.NoError(t, err)
-	require.True(t, reached, "redirect target was not reached")
-	assert.Empty(t, gotAuth, "API key was forwarded to another origin")
+	select {
+	case auth := <-gotAuth:
+		assert.Empty(t, auth, "API key was forwarded to another origin")
+	default:
+		t.Fatal("redirect target was not reached")
+	}
 }
