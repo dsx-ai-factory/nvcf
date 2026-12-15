@@ -223,3 +223,119 @@ func TestCachedirCredentialAliasThroughProcessRoot(t *testing.T) {
 		})
 	}
 }
+
+// The process now has cwd / and no credential env. The launcher's
+// original cwd and bindings still identify the credential it left behind.
+func TestCachedirLauncherCredentialAliasAfterExec(t *testing.T) {
+	defer func(r, p string) { cachedirPodsRoot, cachedirProcRoot = r, p }(cachedirPodsRoot, cachedirProcRoot)
+	for _, source := range []string{"spec", "configmap", "fallback", "other container"} {
+		t.Run(source, func(t *testing.T) {
+			a, client := fallbackAgent(t)
+			a.config.RootfsCapture.PodCacheDir = "/opt/nvsnap"
+			pod := hostilePod(t, nil, func(string) {})
+			c := &pod.Spec.Containers[0]
+			c.WorkingDir = "/launcher"
+			const key, value = "HF_TOKEN_PATH", "login/auth.bin"
+			switch source {
+			case "spec":
+				c.Env = []corev1.EnvVar{{Name: key, Value: value}}
+			case "configmap", "fallback":
+				cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "hf", Namespace: pod.Namespace}, Data: map[string]string{key: value}}
+				if _, err := client.CoreV1().ConfigMaps(pod.Namespace).Create(t.Context(), cm, metav1.CreateOptions{}); err != nil {
+					t.Fatal(err)
+				}
+				c.EnvFrom = []corev1.EnvFromSource{{ConfigMapRef: &corev1.ConfigMapEnvSource{LocalObjectReference: corev1.LocalObjectReference{Name: cm.Name}}}}
+				if source == "fallback" {
+					c.EnvFrom = append(c.EnvFrom, corev1.EnvFromSource{SecretRef: &corev1.SecretEnvSource{LocalObjectReference: corev1.LocalObjectReference{Name: "overlay"}}})
+				}
+			case "other container":
+				pod.Spec.Containers = append(pod.Spec.Containers, corev1.Container{Name: "sidecar", VolumeMounts: c.VolumeMounts, WorkingDir: c.WorkingDir, Env: []corev1.EnvVar{{Name: key, Value: value}}})
+			}
+			dir := filepath.Join(fakeProcs(t, pod, []string{"OTHER=1"}), "100")
+			root := filepath.Join(dir, "root")
+			plant(t, filepath.Join(root, "opt/nvsnap/model/auth.bin"), hostileToken)
+			if err := os.MkdirAll(filepath.Join(root, "launcher"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink("/opt/nvsnap/model", filepath.Join(root, "launcher/login")); err != nil {
+				t.Fatal(err)
+			}
+			var st unix.Statx_t
+			if err := unix.Statx(unix.AT_FDCWD, root, 0, unix.STATX_MNT_ID, &st); err != nil || st.Mask&unix.STATX_MNT_ID == 0 {
+				t.Fatalf("statx mount ID unavailable: %v", err)
+			}
+			plant(t, filepath.Join(dir, "mountinfo"), strconv.FormatUint(st.Mnt_id, 10)+" 1 8:2 /var/lib/kubelet/pods/"+string(pod.UID)+"/volumes/kubernetes.io~empty-dir/"+webhook.CacheDirVolumeName+" /opt/nvsnap rw - ext4 /dev/sda1 rw\n")
+			servePod(t, a, pod)
+			client.ClearActions()
+			again, err := a.cachedirCapturePrecheck(t.Context(), pod)
+			if again || (err != nil) != (source != "other container") {
+				t.Fatalf("launcher credential refusal = %v, retry = %v", err, again)
+			}
+			if err != nil && (strings.Contains(err.Error(), "auth.bin") || strings.Contains(err.Error(), "/launcher")) {
+				t.Error("refusal exposes the launcher credential path")
+			}
+			reads := 0
+			for _, action := range client.Actions() {
+				switch action.GetResource().Resource {
+				case "configmaps":
+					reads++
+				case "secrets":
+					t.Error("read the launcher secret")
+				}
+			}
+			if reads > 1 {
+				t.Errorf("read the same launcher ConfigMap %d times", reads)
+			}
+		})
+	}
+}
+
+// A private home can contain a link to a file on a different mount.
+// Use procfs as that mount so no privileged mount operation is needed.
+// The test and the check use only the mount ID, never the file contents.
+func TestCachedirLoginFileAliasOutsideVolume(t *testing.T) {
+	defer func(r, p string) { cachedirPodsRoot, cachedirProcRoot = r, p }(cachedirPodsRoot, cachedirProcRoot)
+	var target, home unix.Statx_t
+	if err := unix.Statx(unix.AT_FDCWD, "/proc/version", 0, unix.STATX_MNT_ID, &target); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		key, leaf string
+	}{
+		{"HOME", ".netrc"},
+		{"HOME", ".aws/credentials"},
+		{"HOME", ".cache/huggingface/token"},
+		{"HF_HOME", "token"},
+		{"HF_HOME", "stored_tokens"},
+		{"XDG_CONFIG_HOME", "gh/hosts.yml"},
+	} {
+		t.Run(tc.key+"/"+tc.leaf, func(t *testing.T) {
+			d := t.TempDir()
+			if err := unix.Statx(unix.AT_FDCWD, d, 0, unix.STATX_MNT_ID, &home); err != nil || home.Mnt_id == target.Mnt_id {
+				t.Fatalf("need a private home and a separate target mount: %v", err)
+			}
+			a, _ := fallbackAgent(t)
+			a.config.RootfsCapture.PodCacheDir = "/opt/nvsnap"
+			pod := hostilePod(t, nil, func(string) {})
+			dir := filepath.Join(fakeProcs(t, pod, []string{tc.key + "=" + d}), "100")
+			if err := os.Symlink("/", filepath.Join(dir, "root")); err != nil {
+				t.Fatal(err)
+			}
+			plant(t, filepath.Join(dir, "mountinfo"), strconv.FormatUint(target.Mnt_id, 10)+" 1 8:2 /var/lib/kubelet/pods/"+string(pod.UID)+"/volumes/kubernetes.io~empty-dir/"+webhook.CacheDirVolumeName+" /opt/nvsnap rw - ext4 /dev/sda1 rw\n")
+			servePod(t, a, pod)
+			if _, err := a.cachedirCapturePrecheck(t.Context(), pod); err != nil {
+				t.Fatalf("private home refused: %v", err)
+			}
+			link := filepath.Join(d, tc.leaf)
+			if err := os.MkdirAll(filepath.Dir(link), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink("/proc/version", link); err != nil {
+				t.Fatal(err)
+			}
+			if again, err := a.cachedirCapturePrecheck(t.Context(), pod); err == nil || again {
+				t.Errorf("missed login alias: retry %v, error %v", again, err)
+			}
+		})
+	}
+}
