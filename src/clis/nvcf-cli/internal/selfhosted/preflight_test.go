@@ -25,6 +25,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -313,6 +314,28 @@ func TestDefaultToolsWithPreferredDirRejectsUnsafeBinaries(t *testing.T) {
 		require.NoError(t, os.Symlink(filepath.Join("versions", "helm-3.16.0"), filepath.Join(binDir, "helm")))
 		require.Equal(t, realPath(t, filepath.Join(sub, "helm-3.16.0")), helmLookPath(t, binDir), "a safe internal symlink is used")
 		require.NoError(t, os.Chmod(sub, 0o775))
+		assert.Equal(t, fallbackHelm, helmLookPath(t, binDir))
+	})
+
+	ownedByAnotherUser := func(t *testing.T, path string) {
+		t.Helper()
+		target := realPath(t, path)
+		previous := preferredToolOwnerOK
+		preferredToolOwnerOK = func(info os.FileInfo) bool {
+			return info.Name() != filepath.Base(target) && previous(info)
+		}
+		t.Cleanup(func() { preferredToolOwnerOK = previous })
+	}
+
+	t.Run("binary_owned_by_another_user", func(t *testing.T) {
+		_, binDir := newStackBin(t)
+		ownedByAnotherUser(t, filepath.Join(binDir, "helm"))
+		assert.Equal(t, fallbackHelm, helmLookPath(t, binDir))
+	})
+
+	t.Run("parent_of_bin_owned_by_another_user", func(t *testing.T) {
+		stack, binDir := newStackBin(t)
+		ownedByAnotherUser(t, stack)
 		assert.Equal(t, fallbackHelm, helmLookPath(t, binDir))
 	})
 
@@ -1430,4 +1453,16 @@ func TestPreflightRoleNames(t *testing.T) {
 	} {
 		assert.Equal(t, row.name, row.role.String())
 	}
+}
+
+func TestOwnedBySelfOrRoot(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows files carry no Unix owner")
+	}
+	info, err := os.Stat(t.TempDir())
+	require.NoError(t, err)
+	assert.True(t, ownedBySelfOrRoot(info), "a directory the test created")
+	root, err := os.Stat("/")
+	require.NoError(t, err)
+	assert.True(t, ownedBySelfOrRoot(root), "a root-owned directory")
 }
