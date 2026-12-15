@@ -681,9 +681,11 @@ func TestHoldMembersChecksTheCapturedUID(t *testing.T) {
 	})
 	srv := httptest.NewServer(router)
 	defer srv.Close()
-	holdMembers(t.Context(), srv.Client(), "session", []CheckpointRequest{
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	holdMembers(ctx, srv.Client(), "session", []CheckpointRequest{
 		{Namespace: "ns", PodName: "pod", SourcePodUID: markerUID},
-	}, []string{srv.URL}, false, guardLog())
+	}, []string{srv.URL}, false, guardLog(), cancel)
 	if requests.Load() == 0 {
 		t.Fatal("no hold attempted")
 	}

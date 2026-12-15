@@ -672,7 +672,9 @@ func (a *Agent) Checkpoint(ctx context.Context, req CheckpointRequest) (_ *Check
 		discoverSpan.End()
 		return nil, fmt.Errorf("failed to find container: %w", err)
 	}
-	if req.SourcePodUID != "" && containerInfo.Labels["io.kubernetes.pod.uid"] != req.SourcePodUID {
+	sourceUID := containerInfo.Labels["io.kubernetes.pod.uid"]
+	if (req.SourcePodUID != "" && sourceUID != req.SourcePodUID) ||
+		(req.PodName != "" && a.kubeClient != nil && sourceUID == "") {
 		discoverSpan.End()
 		return nil, errSourcePodChanged
 	}
