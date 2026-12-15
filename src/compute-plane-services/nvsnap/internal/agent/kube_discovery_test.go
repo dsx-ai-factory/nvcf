@@ -1488,8 +1488,10 @@ func TestCRIUAutoRestore_RetryKeepsAnExistingRestoreRecord(t *testing.T) {
 			}
 			t.Cleanup(func() { restoreForRequest = prev })
 			c.restore(ctx, "sr-1", "fn-0", "u1", "abc__20261008-101010", "main", "", false)
-			if there, _, deleting := podState(kc, "sr-1", "fn-0", "u1"); !there || deleting {
+			if there, marked, deleting := podState(kc, "sr-1", "fn-0", "u1"); !there || deleting {
 				t.Error("disposed a running worker based only on the old failure bit")
+			} else if !marked {
+				t.Error("skipped recovery of the running worker")
 			}
 			if got, ok := c.restoredRecordOf("u1"); !ok || got != want {
 				t.Errorf("record = %+v, %v; want the existing record kept", got, ok)
