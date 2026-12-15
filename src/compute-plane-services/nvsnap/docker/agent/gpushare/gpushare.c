@@ -3228,7 +3228,10 @@ static int each_entry(const char *path, void (*fn)(const char *, int, void *), v
             o += e->reclen;
             if (e->name[0] != '.') fn(e->name, d, arg);
         }
+    /* rdma_task_one distinguishes a vanished task from a failed scan. */
+    int err = errno;
     close(d);
+    if (n < 0) errno = err;
     return n < 0 ? -1 : 0;
 }
 
