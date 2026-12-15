@@ -166,7 +166,7 @@ while True:
     elif cmd == "void 0" and role == "voidbusy" and "voidbusy" not in unanswered:
         unanswered.append("voidbusy")  # the first probe finds a keeper handoff still closing
         rep = "err busy (keeper: 1 handoff senders still closing their copies of the fd table)"
-    elif cmd == "void 0":
+    elif cmd in ("void 0", "void 0 rollback"):
         rep = "ok not released"  # the shim's probe answer: unarmed, keeper fit
     elif cmd.split(" ")[0] in ("release", "load", "remap", "void"):
         rep = "ok"
