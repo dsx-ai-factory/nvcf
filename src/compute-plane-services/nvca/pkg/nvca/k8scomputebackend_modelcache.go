@@ -558,7 +558,7 @@ func (c K8sComputeBackend) ComputeCleanupCacheReferences(ctx context.Context, ca
 		log.Infof("cleaning-up pvc %v, since it was last accessed more than 60 mins ago", pvc)
 		pvcObj, err := c.clients.K8s.CoreV1().PersistentVolumeClaims(c.bk8s.podInstanceNamespace).Get(ctx, pvc, metav1.GetOptions{})
 		if err != nil {
-			if !errors.IsNotFound(err) {
+			if errors.IsNotFound(err) {
 				log.Debugf("pvc %v already cleaned-up", pvc)
 				continue
 			}

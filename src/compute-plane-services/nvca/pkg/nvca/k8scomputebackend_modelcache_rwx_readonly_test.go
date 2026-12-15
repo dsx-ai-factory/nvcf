@@ -339,6 +339,33 @@ func TestComputeCleanupCacheReferences_DeletesClaimWhenWriterCleanupFails(t *tes
 	assert.True(t, errors.IsNotFound(err), "failing to list writers must not block the claim's deletion")
 }
 
+func TestComputeCleanupCacheReferences_UnreadableClaimDoesNotStopTheSweep(t *testing.T) {
+	ctx := rwxTestContext(t)
+	pvc, _ := rwxArtifacts()
+
+	t.Run("a claim that is already gone", func(t *testing.T) {
+		claim, pv := boundSharedClaimWithVolume()
+		c, k8s := rwxTestBackend(nil, claim, pv)
+		require.NoError(t, c.ComputeCleanupCacheReferences(ctx, []string{"already-removed", pvc.Name}))
+		_, err := k8s.CoreV1().PersistentVolumeClaims(rwxTestNamespace).Get(ctx, pvc.Name, metav1.GetOptions{})
+		assert.True(t, errors.IsNotFound(err), "the next claim is still swept")
+	})
+
+	t.Run("a claim that cannot be read", func(t *testing.T) {
+		claim, pv := boundSharedClaimWithVolume()
+		c, k8s := rwxTestBackend(nil, claim, pv)
+		k8s.PrependReactor("get", "persistentvolumeclaims", func(action ktesting.Action) (bool, runtime.Object, error) {
+			if get, ok := action.(ktesting.GetAction); ok && get.GetName() == "unreadable" {
+				return true, nil, errors.NewInternalError(assert.AnError)
+			}
+			return false, nil, nil
+		})
+		require.NoError(t, c.ComputeCleanupCacheReferences(ctx, []string{"unreadable", pvc.Name}))
+		_, err := k8s.CoreV1().PersistentVolumeClaims(rwxTestNamespace).Get(ctx, pvc.Name, metav1.GetOptions{})
+		assert.True(t, errors.IsNotFound(err), "the next claim is still swept")
+	})
+}
+
 func TestRWXReadOnly_PopulatedClaimIsReusedWithoutAWriter(t *testing.T) {
 	ctx := rwxTestContext(t)
 	pvc, job := rwxArtifacts()
