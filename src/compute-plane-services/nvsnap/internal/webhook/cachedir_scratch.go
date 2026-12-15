@@ -118,6 +118,15 @@ func (m *Mutator) cacheScratchFor(ctx context.Context, ns string, main *corev1.C
 // before exec replaced its environment. The live process check still
 // covers image defaults, secrets and values changed since startup.
 func (m *Mutator) CachedirConfigDenials(ctx context.Context, ns string, c *corev1.Container) []CachedirDenial {
+	denied, _ := m.CachedirLauncherPaths(ctx, ns, c)
+	return denied
+}
+
+// CachedirLauncherPaths checks the container's launch environment and
+// returns the same bindings for resolving aliases in its process roots.
+// A fallback is a possible path, never a source for expanding references.
+// The values are for local checks only and must never be logged.
+func (m *Mutator) CachedirLauncherPaths(ctx context.Context, ns string, c *corev1.Container) ([]CachedirDenial, []corev1.EnvVar) {
 	eff, _ := m.cachedirBindings(ctx, ns, c, nil)
 	var env, possible []corev1.EnvVar
 	for _, n := range slices.Sorted(maps.Keys(eff)) {
@@ -127,7 +136,7 @@ func (m *Mutator) CachedirConfigDenials(ctx context.Context, ns string, c *corev
 			possible = append(possible, corev1.EnvVar{Name: n, Value: b.fallback})
 		}
 	}
-	return cachedirJudge(c.VolumeMounts, env, c.WorkingDir, possible)
+	return cachedirJudge(c.VolumeMounts, env, c.WorkingDir, possible), append(env, possible...)
 }
 
 func (m *Mutator) cachedirBindings(ctx context.Context, ns string, main *corev1.Container, envs []corev1.EnvVar) (eff map[string]envBinding, mayBind map[string]bool) {

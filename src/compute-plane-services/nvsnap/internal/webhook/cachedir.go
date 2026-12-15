@@ -289,6 +289,58 @@ func CachedirMounts(c *corev1.Container) []corev1.VolumeMount {
 	return mounts
 }
 
+// CachedirLoginPaths names the paths a launcher or a running process can
+// use for credentials. Its private home can itself contain links into a
+// cache mount. Keep link/.. intact for the lookup in the process's root.
+func CachedirLoginPaths(mounts []corev1.VolumeMount, cwd, key, value string) []string {
+	if value == "" {
+		return nil
+	}
+	paths := []string{value}
+	var files []string
+	switch key {
+	case "KUBECONFIG":
+		return filepath.SplitList(value)
+	case "HOME":
+		files = []string{".netrc", ".git-credentials", ".gitconfig", ".npmrc", ".pypirc", ".boto", ".s3cfg", ".curlrc", ".wgetrc",
+			".ssh", ".gnupg", ".aws", ".aws/config", ".aws/credentials", ".azure", ".kube", ".kube/config",
+			".docker/config.json", ".ngc/config", ".config", ".config/gh/hosts.yml", ".config/gcloud/application_default_credentials.json",
+			".cache/huggingface/token", ".cache/huggingface/stored_tokens", ".huggingface/token", ".huggingface/stored_tokens"}
+	case "XDG_CONFIG_HOME":
+		files = []string{"gh/hosts.yml", "gcloud/application_default_credentials.json", "git/credentials"}
+	case "HF_HOME":
+		// The normal model home is intentional. Its token names and
+		// links are already handled by the capture and seed filters.
+		rel, in, known := inCachedirVolume(mounts, cachedirEnvPath(value, cwd))
+		// A symlink before ".." can make the actual home differ from
+		// the cleaned path. Let the kernel resolve that case below.
+		if known && in && cachedirPathSafe(key, rel) && !strings.Contains("/"+value+"/", "/../") {
+			return nil
+		}
+		files = []string{"token", "stored_tokens"}
+	case "XDG_CACHE_HOME":
+		paths = nil // the cache directory itself can be shared
+		files = []string{"huggingface/token", "huggingface/stored_tokens"}
+	case "GH_CONFIG_DIR":
+		files = []string{"hosts.yml"}
+	case "NGC_CLI_HOME":
+		files = []string{"config"}
+	case "DOCKER_CONFIG":
+		files = []string{"config.json"}
+	case "CLOUDSDK_CONFIG":
+		files = []string{"application_default_credentials.json"}
+	case "HF_TOKEN_PATH", "HF_STORED_TOKENS_PATH", "NETRC", "AWS_CONFIG_FILE",
+		"AWS_SHARED_CREDENTIALS_FILE", "GOOGLE_APPLICATION_CREDENTIALS", "AZURE_CONFIG_DIR",
+		"GNUPGHOME", "GIT_CONFIG_GLOBAL", "NPM_CONFIG_USERCONFIG":
+	default:
+		return nil
+	}
+	for _, f := range files {
+		paths = append(paths, value+"/"+f)
+	}
+	return paths
+}
+
 // cachedirEnvPath resolves an env path as the engine opens it. An
 // unspecified working directory defaults to / when the image sets none.
 func cachedirEnvPath(p, workingDir string) string {

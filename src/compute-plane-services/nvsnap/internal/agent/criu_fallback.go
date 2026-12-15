@@ -1644,15 +1644,22 @@ func procRootForCachedir() string {
 // asked about now is errCachedirRetry: neither judged nor denied.
 func (a *Agent) cachedirDenials(ctx context.Context, pod *corev1.Pod) ([]webhook.CachedirDenial, error) {
 	out := webhook.CachedirEnvDenied(pod)
+	type launcher struct {
+		cwd string
+		env []corev1.EnvVar
+	}
+	launchers := map[string]launcher{}
+	m := webhook.Mutator{Kube: a.kubeClient}
 	unseen := map[string]bool{}
 	for _, cs := range [][]corev1.Container{pod.Spec.InitContainers, pod.Spec.Containers} {
 		for i := range cs {
 			c := &cs[i]
 			if len(webhook.CachedirMounts(c)) > 0 {
 				unseen[c.Name] = len(c.EnvFrom) > 0 || slices.ContainsFunc(c.Env, func(e corev1.EnvVar) bool { return e.ValueFrom != nil })
+				denied, paths := m.CachedirLauncherPaths(ctx, pod.Namespace, c)
+				launchers[c.Name] = launcher{cwd: c.WorkingDir, env: paths}
 				if unseen[c.Name] {
-					m := webhook.Mutator{Kube: a.kubeClient}
-					out = append(out, m.CachedirConfigDenials(ctx, pod.Namespace, c)...)
+					out = append(out, denied...)
 				}
 			}
 		}
@@ -1729,8 +1736,17 @@ func (a *Agent) cachedirDenials(ctx context.Context, pod *corev1.Pod) ([]webhook
 			}
 		}
 		unseen[name] = false
+		// An exec can clear the credential env and change directory.
+		// Resolve only this container's original paths in its own root.
+		start := launchers[name]
+		if start.cwd == "" {
+			start.cwd = cwd
+		}
+		if key := cachedirCredentialAlias(dir, start.cwd, mounts, cacheIDs, start.env); key != "" {
+			out = append(out, webhook.CachedirDenial{Name: key, Path: "(launcher credential alias or unresolved path)"})
+		}
 		out = append(out, webhook.CachedirJudge(mounts, env, cwd)...)
-		if key := cachedirCredentialAlias(dir, cwd, cacheIDs, env); key != "" {
+		if key := cachedirCredentialAlias(dir, cwd, mounts, cacheIDs, env); key != "" {
 			out = append(out, webhook.CachedirDenial{Name: key, Path: "(credential alias or unresolved path)"})
 		}
 	}
@@ -1804,22 +1820,17 @@ func processMounts(dir, uid string) (mounts []corev1.VolumeMount, cacheIDs map[s
 // Resolve in this process's root and compare mount IDs, not devices: a
 // private mount over the cache can share its device. Never read the file
 // or expose the value. Only processes with login paths need a root fd.
-func cachedirCredentialAlias(dir, cwd string, cacheIDs map[string]bool, env []corev1.EnvVar) string {
+func cachedirCredentialAlias(dir, cwd string, mounts []corev1.VolumeMount, cacheIDs map[string]bool, env []corev1.EnvVar) string {
 	root := -1
-	for i := range env {
-		key, value := env[i].Name, env[i].Value
-		if value == "" {
-			continue
+	defer func() {
+		if root >= 0 {
+			_ = unix.Close(root)
 		}
-		paths := []string{value}
-		switch key {
-		case "KUBECONFIG":
-			paths = filepath.SplitList(value)
-		case "HOME", "XDG_CONFIG_HOME", "GH_CONFIG_DIR", "NGC_CLI_HOME", "DOCKER_CONFIG",
-			"HF_TOKEN_PATH", "HF_STORED_TOKENS_PATH", "NETRC", "AWS_CONFIG_FILE",
-			"AWS_SHARED_CREDENTIALS_FILE", "GOOGLE_APPLICATION_CREDENTIALS", "CLOUDSDK_CONFIG",
-			"AZURE_CONFIG_DIR", "GNUPGHOME", "GIT_CONFIG_GLOBAL", "NPM_CONFIG_USERCONFIG":
-		default:
+	}()
+	for i := range env {
+		key := env[i].Name
+		paths := webhook.CachedirLoginPaths(mounts, cwd, key, env[i].Value)
+		if len(paths) == 0 {
 			continue
 		}
 		if root < 0 {
@@ -1831,7 +1842,6 @@ func cachedirCredentialAlias(dir, cwd string, cacheIDs map[string]bool, env []co
 			if err != nil {
 				return key
 			}
-			defer func() { _ = unix.Close(root) }()
 		}
 		for _, p := range paths {
 			if p == "" {

@@ -309,6 +309,16 @@ env name pointing there disables cachedir injection. The webhook drops unsafe en
 A custom `MODEL_PATH` under the model subtree and arbitrary names on private mounts are supported.
 Admission and both capture checks apply the same rule to the paths they can resolve.
 
+The agent also resolves known login paths (`CachedirLoginPaths`) inside each live container's root.
+It checks the launcher's available environment and the running process's environment. A private home can
+contain a symlink into a shared volume. The agent checks the mount ID of the target without reading its
+contents. An absent login file or one on a separate private mount is allowed. If the kernel or security
+profile prevents the lookup with `openat2` or the mount ID check with `statx`, the agent refuses the capture.
+
+Keep login files on private mounts. The checks cannot recover a removed alias, a launcher's erased secret
+that the agent cannot read, or an arbitrary credential filename outside the known paths. Existing captures
+keep their contents.
+
 ```text
 <cachedir>/.nvsnap-seed/                      the helper's; refused if a link, another owner's, or writable by others
 <cachedir>/.nvsnap-seed/gen-<16 hex>/         made with mkdirat 0700; opened 0755 only when whole
