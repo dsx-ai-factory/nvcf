@@ -613,16 +613,18 @@ class RdmaNCCL(unittest.TestCase):
         # table, "." and ".." included, reads cleanly. Each has a task
         # directory, as /proc does (the fence reads threads' own tables
         # there); with no thread listed, the process table is all.
+        # A long root exercises the procfs path bounds in both RDMA and UCX.
+        proc = os.path.join(t, "proc-" + "x" * 64)
         for name, target in (("badproc", None), ("fakeproc", "/dev/null")):
-            fd = os.path.join(t, name, "fd")
+            fd = os.path.join(proc, name, "fd")
             os.makedirs(fd)
-            os.makedirs(os.path.join(t, name, "task"))
+            os.makedirs(os.path.join(proc, name, "task"))
             if target:
                 os.symlink(target, os.path.join(fd, "3"))
             else:
                 open(os.path.join(fd, "3"), "w").close()
-            open(os.path.join(t, name, "maps"), "w").close()
-            cc("-Wno-unused-function", "-DGPUSHARE_PROC_SELF=\"%s/%s\"" % (t, name), "-o",
+            open(os.path.join(proc, name, "maps"), "w").close()
+            cc("-Wno-unused-function", "-DGPUSHARE_PROC_SELF=\"%s/%s\"" % (proc, name), "-o",
                os.path.join(t, "probe-" + name), os.path.join(t, "probe.c"), os.path.join(t, "libcuda.so.1"),
                "-Wl,-rpath," + t, "-ldl", "-lpthread")
         cc("-fpatchable-function-entry=4", "-shared", "-fPIC", "-o", os.path.join(t, "libnvsnap_gpushare.so"),
