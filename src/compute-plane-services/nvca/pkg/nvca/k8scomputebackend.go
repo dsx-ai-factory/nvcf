@@ -1746,10 +1746,21 @@ func (c K8sComputeBackend) GetICMSRequestUpdatesForCreatePodRequest(ctx context.
 			// NVCA removed this Pod because it was asked to: that is a requested termination, not a
 			// Pod that went missing.
 			if termReq := c.bk8s.findTerminationRequest(req.Spec.RequestID, id); termReq != nil {
+				payload := terminationRequestPayload(termReq)
+				// A termination with a failure category, a maintenance eviction, is counted like the other
+				// terminal failures, once.
+				if m := nvcametrics.FromContext(ctx); m != nil && !reportedTerminated && payload.FailureCategory != "" {
+					m.RecordWorkloadStatus(
+						workloadtypes.WorkloadTypeContainer,
+						nvcametrics.ActionToWorkloadKind(req.Spec.Action),
+						workloadtypes.WorkloadStatusFailure,
+						workloadtypes.FailureCategory(payload.FailureCategory),
+					)
+				}
 				return types.ICMSRequestUpdateInfo{
 					RequestID:  req.Spec.RequestID,
 					InstanceID: id,
-					Payload:    terminationRequestPayload(termReq),
+					Payload:    payload,
 				}, nil
 			}
 

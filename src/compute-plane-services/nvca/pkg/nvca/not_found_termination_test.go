@@ -25,10 +25,13 @@ import (
 
 	"github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/core"
 	"github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/icms-translate/translate/common"
+	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
+	nvcametrics "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/metrics"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/metrics/workloadtypes"
 	nvcav2beta1 "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/apis/nvca/v2beta1"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/types"
 )
@@ -117,4 +120,37 @@ func TestNotFoundInstance_UnrelatedTerminationRequestIsIgnored(t *testing.T) {
 			assert.Equal(t, "not_found", p.FailureCategory)
 		})
 	}
+}
+
+// A maintenance eviction of a gone Pod is counted once as a workload failure with its own category,
+// and a user termination, which has no failure category, is not counted.
+func TestNotFoundInstance_MaintenanceEvictionIsCountedOnce(t *testing.T) {
+	count := func(t *testing.T, termination *nvcav2beta1.ICMSRequest, category workloadtypes.FailureCategory) float64 {
+		t.Helper()
+		now := time.Now().UTC()
+		ctx := core.WithClock(newTestContext(), func() time.Time { return now })
+		reportedAt := metav1.NewTime(now.Add(-time.Minute))
+		req := instanceStatusRequest(nvcav2beta1.ICMSRequestStatusCompletionAcknowledged,
+			instanceStatusInstance("0-sr", types.ICMSInstanceRunning, &reportedAt))
+		loop := newInstanceStatusLoop(t, &capturingICMSClient{}, req)
+		require.NoError(t, loop.srIndexer.Add(termination))
+		for range 2 {
+			loop.pass(ctx, t)
+			loop.syncCache(t)
+			now = now.Add(6 * time.Minute)
+		}
+		m := nvcametrics.FromContext(ctx)
+		return promtestutil.ToFloat64(m.WorkloadResultTotal.WithLabelValues(m.WithDefaultLabelValues(
+			string(workloadtypes.WorkloadTypeContainer),
+			string(nvcametrics.ActionToWorkloadKind(common.FunctionCreationAction)),
+			string(workloadtypes.WorkloadStatusFailure),
+			string(category),
+		)...))
+	}
+
+	eviction := terminationRequestFor("req-instance-status", map[string]string{SQSMessageIDKey: "evict-maint-1"}, "0-sr")
+	assert.Equal(t, float64(1), count(t, eviction, workloadtypes.FailureCategoryServiceMaintenance))
+
+	undeploy := terminationRequestFor("req-instance-status", nil, "0-sr")
+	assert.Equal(t, float64(0), count(t, undeploy, workloadtypes.FailureCategoryNotFound))
 }
