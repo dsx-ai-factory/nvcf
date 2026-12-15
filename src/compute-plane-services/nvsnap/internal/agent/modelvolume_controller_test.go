@@ -859,8 +859,16 @@ func TestModelVolumeController_RankWaitsForTreeToSettle(t *testing.T) {
 		return mount, func(context.Context) error { return nil }, nil
 	}
 	c.Handle(ctx, pod)
-	waitUntil(t, "first pass measured twice", func() bool { return calls == 2 })
-	time.Sleep(20 * time.Millisecond)
+	// Let the worker finish both measurements and release the rank
+	// before reading its counter or sending the next event.
+	waitUntil(t, "first measurement complete", func() bool {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		return !c.inflight["rank:"+string(pod.UID)]
+	})
+	if calls != 2 {
+		t.Fatalf("first pass measured the tree %d times, want 2", calls)
+	}
 	if rankReady(t, kc, pod) {
 		t.Fatal("a changing tree must not be marked ready")
 	}
