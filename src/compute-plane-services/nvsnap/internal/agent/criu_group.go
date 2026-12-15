@@ -2820,12 +2820,11 @@ func (c *criuAutoRestorer) restoreGroup(ctx context.Context, leader *corev1.Pod,
 		c.failRanks(ctx, leader, key, ranks, false, fmt.Errorf("registrations: %w", err), log)
 		return
 	}
-	// The instance claims taken for later are released unless the
-	// publication took them over (restorePublish.claims): a restore that
-	// ends before it leaves no claim behind.
-	routed := false
+	// Release the instance claims on return unless we release them
+	// before a retry or hand them to the publication.
+	releaseOnReturn := true
 	defer func() {
-		if !routed {
+		if releaseOnReturn {
 			c.a.releaseClaimsOf(context.WithoutCancel(ctx), later)
 		}
 	}()
@@ -2862,9 +2861,11 @@ func (c *criuAutoRestorer) restoreGroup(ctx context.Context, leader *corev1.Pod,
 	finished := time.Now() // the restored marks' time
 	keeper.restored(err)
 	if ac := new(addressCollision); errors.As(err, &ac) {
-		// Refused before anything was restored: the claims go, and the
-		// same leader drives the instance again once the replacements
-		// run.
+		// replaceColliding can immediately retry on the same leader.
+		// Finish releasing its instance claims first, so a deferred
+		// delete cannot race the retry's takeover of a claim.
+		c.a.releaseClaimsOf(context.WithoutCancel(ctx), later)
+		releaseOnReturn = false
 		c.releaseClaims(context.WithoutCancel(ctx), ranks, token, log)
 		c.replaceColliding(ctx, leader, key, token, ranks, ac, log)
 		return
@@ -2898,7 +2899,7 @@ func (c *criuAutoRestorer) restoreGroup(ctx context.Context, leader *corev1.Pod,
 		}, log)
 		defer pub.undoUnlessCommitted()
 		pub.claims(later)
-		routed = true // the publication's undo releases the claims
+		releaseOnReturn = false // the publication's undo releases the claims
 		// Watched before it is routed to or declared restored: every
 		// restored instance with a route is watched (its own entries,
 		// never the capture's record, restored_watch_entries.go).
