@@ -780,7 +780,10 @@ func (e *nsEngine) Checkpoint(ctx context.Context, plan *nscapture.Plan) ([]nsca
 	capture := time.Now().UTC().Format("20060102T150405.000000000")
 	reqs := make([]CheckpointRequest, len(plan.Members))
 	for i, m := range plan.Members {
-		reqs[i] = CheckpointRequest{Namespace: m.Pod.Namespace, PodName: m.Pod.Name, ContainerName: e.containers[m.Pod.Name],
+		if m.Pod.UID == "" {
+			return nil, false, errSourcePodChanged
+		}
+		reqs[i] = CheckpointRequest{Namespace: m.Pod.Namespace, PodName: m.Pod.Name, SourcePodUID: string(m.Pod.UID), ContainerName: e.containers[m.Pod.Name],
 			CaptureID: capture, Companion: !m.GPU, KeepPeers: plan.Addrs}
 	}
 	cctx, cancel := context.WithTimeout(ctx, nsCaptureTimeout)
