@@ -80,16 +80,20 @@ var (
 	// with "=" can have a quoted value spanning multiple lines. A
 	// colon introduces a header after an unquoted leading dash.
 	headerRE = regexp.MustCompile(`(?im)((?:^|[^\w-])(?:\w+-)*` + headerNames + `\s*[:=]|(?:^|[^\w"'-])--?` + headerNames + `\s*:)(\s*)[^\r\n]*`)
-	bearerRE = regexp.MustCompile(`\b((?i:bearer)|Basic)\s+[A-Za-z0-9._~+/=-]+`)
-	userRE   = regexp.MustCompile(`(?i)\b([a-z][a-z0-9+.-]*://)[^\s/?#]+@`)
-	queryRE  = regexp.MustCompile(`(?i)(\b[a-z][a-z0-9+.-]*://[^\s?#"'<>]*)[?#][^\s"'<>]*`)
-	keyRE    = regexp.MustCompile(`(?i)([\w.-]*` + secretWords + `["']?\s*[:=]\s*` + yamlProps + `)(\[REDACTED\]|"(?:[^"\\]|\\.)*"?|` + singleQuoted + `|[^\s,;&"'}\]]+)`)
+	// A masked argument may itself end with an auth scheme. In
+	// --auth Bearer x the next token must also be masked.
+	schemeEndRE = regexp.MustCompile(`\b(?:(?i:bearer)|Basic)$`)
+	bearerRE    = regexp.MustCompile(`\b((?i:bearer)|Basic)\s+[A-Za-z0-9._~+/=-]+`)
+	userRE      = regexp.MustCompile(`(?i)\b([a-z][a-z0-9+.-]*://)[^\s/?#]+@`)
+	queryRE     = regexp.MustCompile(`(?i)(\b[a-z][a-z0-9+.-]*://[^\s?#"'<>]*)[?#][^\s"'<>]*`)
+	keyRE       = regexp.MustCompile(`(?i)([\w.-]*` + secretWords + `["']?\s*[:=]\s*` + yamlProps + `)(\[REDACTED\]|"(?:[^"\\]|\\.)*"?|` + singleQuoted + `|[^\s,;&"'}\]]+)`)
 	// A bare flag or an empty assignment also masks the next argument.
 	secretFlagRE = regexp.MustCompile(`(?i)^--?[\w.-]*` + secretWords + `[:=]?$`)
-	// secretFlagEqRE is a flag naming a secret with its value after "=" or ":"
-	// (--password=v), maybe in quotes or a list: the value runs to the
-	// next whitespace, whatever it holds (a,b; a;b; a&b).
-	secretFlagEqRE = regexp.MustCompile(`(?i)^["'\[(]*--?[\w.-]*` + secretWords + `[:=]`)
+	// Flag and environment assignments have the same quoting rules.
+	// Punctuation inside a password does not end the value.
+	secretAssignRE = regexp.MustCompile(`(?i)^["'\[(]*(?:--?[\w.-]*` + secretWords + `:|[\w.-]*` + secretWords + `[ \t]*=)`)
+	// The suffix in an Azure storage connection string is a separate field.
+	endpointRE = regexp.MustCompile(`(?i);EndpointSuffix=[a-z0-9.-]+$`)
 	// quotedValueRE is a flag's quoted value, from its opening quote.
 	quotedValueRE = regexp.MustCompile(`^(?:"(?:[^"\\]|\\.)*"?|` + singleQuoted + `)`)
 	// blockRE is a YAML block scalar's header under a key that names a
@@ -116,12 +120,14 @@ func String(s string) string {
 	s = flowValueRE.ReplaceAllString(s, `${1}"`+Mark+`"`)
 	s = qheaderRE.ReplaceAllStringFunc(s, quoted(qheaderRE))
 	s = headerRE.ReplaceAllString(s, "${1}${2}"+Mark)
-	s = bearerRE.ReplaceAllString(s, "${1} "+Mark)
 	s = userRE.ReplaceAllString(s, "${1}"+Mark+"@")
 	s = queryRE.ReplaceAllString(s, "${1}?"+Mark)
 	// An empty --flag= must not consume the name of the next flag
 	// before we have masked its value.
 	s = flagValues(s)
+	// A scheme can precede a flag (--type Bearer --token x).
+	// Mask its argument before this rule removes the flag's name.
+	s = bearerRE.ReplaceAllString(s, "${1} "+Mark)
 	s = keyRE.ReplaceAllStringFunc(s, quoted(keyRE))
 	return tokenRE.ReplaceAllString(s, Mark)
 }
@@ -132,9 +138,9 @@ func String(s string) string {
 func StringSlice(xs []string) []string {
 	out := make([]string, len(xs))
 	for i, x := range xs {
-		if i > 0 && secretFlagRE.MatchString(strings.Trim(xs[i-1], flagPunct)) {
+		if i > 0 && secretFlagRE.MatchString(strings.Trim(strings.TrimSpace(xs[i-1]), flagPunct)) {
 			out[i] = Mark
-		} else if flag := secretFlagEqRE.FindString(x); flag != "" {
+		} else if flag := secretAssignRE.FindString(x); flag != "" {
 			out[i] = flag + Mark
 		} else {
 			out[i] = String(x)
@@ -153,7 +159,8 @@ func StringSlice(xs []string) []string {
 // pass over s.
 func flagValues(s string) string {
 	var b strings.Builder
-	pending := false // the token before was a flag naming a secret
+	pending := false // a secret argument is due
+	scheme := false  // the previous masked argument ended with an auth scheme
 	wrapped := false // that flag was in quotes or a list
 	depth := 0       // YAML and JSON sequences separate arguments with commas
 	for i := 0; i < len(s); {
@@ -162,7 +169,7 @@ func flagValues(s string) string {
 			i += len(Mark)
 			continue
 		}
-		if s[i] == '[' && !pending {
+		if s[i] == '[' && (!pending || strings.HasPrefix(s[i:], "[-") && secretAssignRE.MatchString(s[i+1:])) {
 			depth++
 			b.WriteByte(s[i])
 			i++
@@ -170,23 +177,33 @@ func flagValues(s string) string {
 		}
 		if s[i] == ']' && depth > 0 {
 			depth--
-			pending = false
+			pending, scheme = false, false
 			b.WriteByte(s[i])
 			i++
 			continue
 		}
 		flow := depth > 0
-		if isSpace(s[i]) || s[i] == ',' && (!pending || wrapped || flow) || s[i] == '=' || s[i] == ':' {
+		if isSpace(s[i]) || s[i] == ',' && (!pending || wrapped || flow) || s[i] == '=' || s[i] == ':' ||
+			!pending && strings.IndexByte(assignmentPunct, s[i]) >= 0 {
 			b.WriteByte(s[i])
 			i++
 			continue
 		}
 		// A second flag may have its own assignment, even when the
 		// previous flag has no value (--token --password="a b").
-		if eq := secretFlagEqRE.FindString(s[i:]); eq != "" {
-			b.WriteString(eq)
+		if eq := secretAssignRE.FindString(s[i:]); eq != "" {
+			// An opaque bearer token or a password can itself look
+			// like an assignment. Conceal the name in that case.
+			hide := scheme || pending && !strings.HasPrefix(strings.TrimLeft(eq, flagPunct), "-")
+			scheme = false
+			if !hide {
+				b.WriteString(eq)
+			}
 			if k := strings.LastIndexAny(eq, `"'`); k >= 0 {
 				_, n := maskedArgument(s[i+k:], flow, false)
+				if hide {
+					b.WriteByte(eq[k])
+				}
 				b.WriteString(Mark)
 				b.WriteByte(eq[k])
 				i += k + n
@@ -196,24 +213,29 @@ func flagValues(s string) string {
 				continue
 			}
 			i += len(eq)
-			if i < len(s) && isSpace(s[i]) && !flow {
+			if i < len(s) && isSpace(s[i]) {
 				// An empty assignment may have a separated value or be
 				// followed by another flag. Mask either form.
 				pending, wrapped = true, false
-				if strings.HasPrefix(strings.TrimLeft(s[i:], " \t\r\n\f"), "-") {
+				next := strings.TrimLeft(s[i:], " \t\r\n\f\"'")
+				if hide || strings.HasPrefix(next, "-") || strings.HasPrefix(next, "[-") {
 					b.WriteString(Mark)
 				}
 				continue
 			}
-			value, n := maskedArgument(s[i:], flow, eq[0] != '-')
-			pending = flow && strings.TrimSpace(s[i:i+n]) == ""
+			value, n := maskedArgument(s[i:], flow, eq[0] == '(')
+			if strings.EqualFold(eq, "AccountKey=") {
+				value += endpointRE.FindString(s[i : i+n])
+			}
+			scheme = schemeEndRE.MatchString(s[i : i+n])
+			pending = scheme || flow && strings.TrimSpace(s[i:i+n]) == ""
 			b.WriteString(value)
 			i += n
 			continue
 		}
 		j := i
 		for j < len(s) && !isSpace(s[j]) && (!flow || s[j] != ',' && s[j] != ']') &&
-			(pending || s[j] != ',' && s[j] != ':' && s[j] != '=' && s[j] != '[') {
+			(pending || s[j] != ',' && s[j] != ':' && s[j] != '=' && s[j] != '[' && strings.IndexByte(assignmentPunct, s[j]) < 0) {
 			j++
 		}
 		tok := s[i:j]
@@ -223,13 +245,19 @@ func flagValues(s string) string {
 		}
 		switch {
 		case secretFlagRE.MatchString(name):
-			b.WriteString(tok)
+			if scheme {
+				b.WriteString(Mark)
+				scheme = false
+			} else {
+				b.WriteString(tok)
+			}
 			pending, wrapped = true, tok[0] != '-' || j < len(s) && s[j] == ','
 		case pending:
 			value, n := maskedArgument(s[i:], flow, wrapped)
 			b.WriteString(value)
 			j = i + n
-			pending = false
+			scheme = schemeEndRE.MatchString(s[i:j])
+			pending = scheme
 		default:
 			b.WriteString(tok)
 		}
@@ -267,6 +295,9 @@ func maskedArgument(s string, flow, wrapped bool) (value string, consumed int) {
 	}
 	return Mark, i
 }
+
+// These can precede an assignment, but are part of a secret value.
+const assignmentPunct = ";&{`"
 
 // flagPunct is what may wrap a flag token in a quoted command line or a
 // JSON or YAML list: quotes, brackets, parentheses, and a list's comma.

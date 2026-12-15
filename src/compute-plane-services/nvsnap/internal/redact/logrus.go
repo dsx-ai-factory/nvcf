@@ -57,10 +57,10 @@ func (hook) Fire(e *logrus.Entry) error {
 	data := make(logrus.Fields, len(e.Data))
 	for k, v := range e.Data {
 		if v != nil && secretFieldRE.MatchString(k) {
-			data[k] = Mark
+			data[String(k)] = Mark
 			continue
 		}
-		data[k] = Value(v)
+		data[String(k)] = Value(v)
 	}
 	e.Data = data
 	return nil

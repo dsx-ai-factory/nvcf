@@ -290,7 +290,24 @@ func TestHeaderNamedFlags(t *testing.T) {
 // Auth schemes can precede flags, and punctuation is part of an
 // environment value. Check the text and all three logger entry points.
 func TestLoggerMasksCredentialsInCommands(t *testing.T) {
-	inputs := []string{
+	check := func(in string) {
+		t.Helper()
+		got := String(in)
+		if strings.Contains(got, canary) || !strings.Contains(got, Mark) || String(got) != got {
+			t.Errorf("String(%q) = %q, again %q", in, got, String(got))
+		}
+		for _, f := range []logrus.Formatter{&logrus.TextFormatter{DisableColors: true}, &logrus.JSONFormatter{}} {
+			l := NewLogger()
+			var buf bytes.Buffer
+			l.SetOutput(&buf)
+			l.SetFormatter(f)
+			l.WithError(errors.New(in)).WithField("cmd", in).WithField(in, "dynamic-key").Info(in)
+			if strings.Contains(buf.String(), canary) || strings.Count(buf.String(), Mark) < 3 {
+				t.Errorf("logrus %T wrote %s", f, buf.String())
+			}
+		}
+	}
+	for _, in := range []string{
 		"tool --token-type Bearer --token " + canary,
 		"tool --auth-type Basic --password " + canary,
 		"--auth bearer --token " + canary,
@@ -319,24 +336,11 @@ func TestLoggerMasksCredentialsInCommands(t *testing.T) {
 		"export NGC_API_KEY=[REDACTED]" + canary,
 		"-e HF_TOKEN=&" + canary + " tool",
 		"--env=HF_TOKEN=&" + canary,
+	} {
+		check(in)
 	}
 	for _, sep := range []string{"&", ",", ";", "}", "]", "'", "\""} {
-		inputs = append(inputs, "DB_PASSWORD="+sep+canary, "DB_PASSWORD=Ab"+sep+"cd"+canary)
-	}
-	for _, in := range inputs {
-		got := String(in)
-		if strings.Contains(got, canary) || !strings.Contains(got, Mark) || String(got) != got {
-			t.Errorf("String(%q) = %q, again %q", in, got, String(got))
-		}
-		for _, f := range []logrus.Formatter{&logrus.TextFormatter{DisableColors: true}, &logrus.JSONFormatter{}} {
-			l := NewLogger()
-			var buf bytes.Buffer
-			l.SetOutput(&buf)
-			l.SetFormatter(f)
-			l.WithError(errors.New(in)).WithField("cmd", in).WithField(in, "dynamic-key").Info(in)
-			if strings.Contains(buf.String(), canary) || strings.Count(buf.String(), Mark) < 3 {
-				t.Errorf("logrus %T wrote %s", f, buf.String())
-			}
-		}
+		check("DB_PASSWORD=" + sep + canary)
+		check("DB_PASSWORD=Ab" + sep + "cd" + canary)
 	}
 }

@@ -205,12 +205,14 @@ func (s redactedSpan) Links() []sdktrace.Link {
 	return links
 }
 
-// redactAttributes is kvs with their string and string-slice values
+// redactAttributes is kvs with their keys, string and string-slice values
 // redacted.
 func redactAttributes(kvs []attribute.KeyValue) []attribute.KeyValue {
 	out := make([]attribute.KeyValue, len(kvs))
 	for i, kv := range kvs {
-		if redact.SecretName(string(kv.Key)) {
+		key := string(kv.Key)
+		kv.Key = attribute.Key(redact.String(key))
+		if redact.SecretName(key) {
 			kv.Value = attribute.StringValue(redact.Mark)
 			out[i] = kv
 			continue
