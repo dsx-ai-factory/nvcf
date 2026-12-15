@@ -3545,3 +3545,79 @@ func TestLoneRestore_FlagOffRecordReplacedByRecaptureRefused(t *testing.T) {
 		t.Fatalf("the record of this checkpoint, without an identity: keeper %v err %v", k, err)
 	}
 }
+
+// Replaying an uncertain mark must never set up a second keeper for
+// the already running worker. A failed pod read after adopting its
+// lease would abort the new keeper and revoke that live grant.
+func TestLoneRestore_UncertainMarkKeepsRunningIdentity(t *testing.T) {
+	fastIdentity(t)
+	shortPublishRetries(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	f := newFakeEtcd(t)
+	keys := f.dynamoWorkerKeys(idLease, idOldIP)
+	rec := idRecord(t, keys, f)
+	f.mu.Lock()
+	f.kvs = map[string]etcdKV{}
+	f.mu.Unlock()
+	opened, closed := useFakeEtcd(t, f)
+	p := idPlaceholder("w-new", idNewIP)
+	p.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: "main", State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}}}
+	kc := fake.NewSimpleClientset(rec, p, sharedNamespace())
+	c := idAgent(t, kc, true).criuRestorer()
+	logs := loggedTo(c.a)
+	saved, runs := restoreForRequest, podRunsWorkload
+	t.Cleanup(func() {
+		cancel()
+		for until := time.Now().Add(3 * time.Second); closed.Load() < opened.Load() && time.Now().Before(until); {
+			time.Sleep(time.Millisecond)
+		}
+		restoreForRequest, podRunsWorkload = saved, runs
+	})
+	podRunsWorkload = func(context.Context, *Agent, *corev1.Pod, string) (bool, bool, error) { return true, true, nil }
+	var restores atomic.Int32
+	restoreForRequest = func(*Agent, context.Context, RestoreRequest) (*RestoreResult, error) {
+		restores.Add(1)
+		return &RestoreResult{}, nil
+	}
+	var outage, retry, adopted atomic.Bool
+	kc.PrependReactor("patch", "pods", func(act k8stesting.Action) (bool, runtime.Object, error) {
+		if !retry.Load() && act.GetSubresource() == "" {
+			outage.Store(true)
+			return true, nil, apierrors.NewServiceUnavailable("mark did not land")
+		}
+		return false, nil, nil
+	})
+	kc.PrependReactor("get", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+		if outage.Load() && !retry.Load() {
+			return true, nil, apierrors.NewServiceUnavailable("readback unavailable")
+		}
+		if retry.Load() && opened.Load() > 1 && adopted.CompareAndSwap(false, true) {
+			return true, nil, apierrors.NewInternalError(errors.New("pod read after a second adoption"))
+		}
+		return false, nil, nil
+	})
+	c.attempted.Store(p.UID, struct{}{})
+	c.restore(ctx, p.Namespace, p.Name, p.UID, "ck", "main", idKey, false)
+	if !outage.Load() || opened.Load() != 1 || !f.live(idLease) {
+		t.Fatal("missing initial lease or the uncertain mark")
+	}
+	retry.Store(true)
+	// Admission already ran on the first event. Only publication remains.
+	c.verdicts.Store(string(p.UID)+"\x00ck\x00"+idKey, "")
+	c.attempted.Store("fetch/ck", struct{}{})
+	c.consider(ctx, p)
+	for until := time.Now().Add(2 * time.Second); time.Now().Before(until); {
+		_, marked, _ := podState(kc, p.Namespace, p.Name, p.UID)
+		if marked || !f.live(idLease) {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	_, marked, _ := podState(kc, p.Namespace, p.Name, p.UID)
+	d := recordData(kc, rec.Name)
+	if !marked || restores.Load() != 1 || opened.Load() != 1 || !f.live(idLease) || d[identityHolderKey] != holderOf(p) {
+		t.Log(logs.String())
+		t.Fatalf("marked=%v restores=%d opens=%d failed adoption=%v live=%v holder=%q", marked, restores.Load(), opened.Load(), adopted.Load(), f.live(idLease), d[identityHolderKey])
+	}
+	keysName(t, f, keys, idNewIP, idOldIP)
+}
