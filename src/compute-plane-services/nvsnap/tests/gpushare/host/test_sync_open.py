@@ -202,8 +202,16 @@ def serve():
             elif mode != "mapmissing":
                 with open(path, "w") as part:
                     if mode == "maplong":
-                        part.write("u" * 900 + "\n")
-            rep = "ok"
+                        part.write("u" * 9000 + "\n")
+                    elif mode in ("mapshort", "maptail", "mapverbs"):
+                        part.write("one\n")
+                        if mode == "maptail":
+                            part.write("unfinished")
+            rep = "ok 0 fabric handle(s)"
+            if mode in ("mapshort", "maptail", "mapverbs"):
+                rep += ", %d verbs line(s)" % (2 if mode == "mapshort" else 1)
+            if mode == "maplong":
+                rep += ", 0 verbs line(s), 1 UCX line(s)"
         elif verb in ("release", "load", "remap", "void"):
             if plan is not None and verb in ("release", "load"):  # what a GPU stub reports now (test_memory_guard)
                 with open(sys.argv[1] + ".freed", "w") as f:
@@ -365,16 +373,16 @@ class SyncOpen(unittest.TestCase):
         return [t for t, c in cmds if c == name]
 
     def test_exchange_requires_each_acknowledged_part(self):
-        for mode in ("mapmissing", "mapdir", "maplong"):
+        for mode in ("mapmissing", "mapdir", "mapshort", "maptail", "mapverbs", "maplong"):
             with self.subTest(mode=mode):
                 self.start_rank(mode)
                 r, _, cmds = self.cycle(Driver(self.fabric, "open"), None)
                 out = r.stdout + r.stderr
                 self.assertTrue(any(c.startswith("fabmap ") for _, c in cmds), out)
-                if mode == "maplong":
+                if mode in ("mapverbs", "maplong"):
                     self.assertEqual(r.returncode, 0, out)
                     with open(os.path.join(self.fabric, "out")) as f:
-                        self.assertEqual(f.read(), "u" * 900 + "\n")
+                        self.assertEqual(f.read(), "one\n" if mode == "mapverbs" else "u" * 9000 + "\n")
                     continue
                 self.assertNotEqual(r.returncode, 0, out)
                 self.assertFalse(any(c.startswith(("remap", "resume")) for _, c in cmds), cmds)
