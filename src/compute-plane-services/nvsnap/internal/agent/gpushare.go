@@ -299,7 +299,7 @@ func runTool(cmd *exec.Cmd, args []string) (string, error) {
 			}
 			if err != nil {
 				return out.String(), &toolError{args: args, err: err, out: boundOutput(out.String() + errOut.String()),
-					result: res, resultState: st, resultWhy: why}
+					result: res, resultState: st}
 			}
 			return out.String(), nil
 		case <-tick.C:
@@ -354,7 +354,6 @@ type toolError struct {
 	// result is the tool's result line, as resultState says.
 	result      toolResult
 	resultState resultState
-	resultWhy   string
 }
 
 func (e *toolError) Error() string {
@@ -511,22 +510,17 @@ const suspendRollbackFailed = "suspend failed and so did the rollback"
 // that never started changed nothing.
 func suspendFailure(err error) error {
 	var ee *exec.ExitError
-	if errors.As(err, &ee) && !ee.Exited() {
+	hasExitErr := errors.As(err, &ee)
+	if hasExitErr && !ee.Exited() {
 		return fmt.Errorf("%w: the suspend did not finish: %w", errSourceLeftSuspended, err)
 	}
-	if res, ok := sourceFromResult(err); ok {
+	if res := sourceFromResult(err); res != nil {
 		return res
 	}
-	switch {
-	case !errors.As(err, &ee):
-		return err
-	case !ee.Exited():
-		return fmt.Errorf("%w: the suspend did not finish: %w", errSourceLeftSuspended, err)
-	case strings.Contains(err.Error(), suspendRollbackFailed):
+	if hasExitErr && strings.Contains(err.Error(), suspendRollbackFailed) {
 		return fmt.Errorf("%w: the suspend's rollback failed: %w", errSourceLeftSuspended, err)
-	default:
-		return err
 	}
+	return err
 }
 
 // gpushareResume restores the driver state of pids, loads their saved GPU
