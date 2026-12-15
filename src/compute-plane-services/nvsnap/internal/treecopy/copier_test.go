@@ -27,8 +27,12 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
+	"github.com/sirupsen/logrus"
 	"golang.org/x/sys/unix"
+
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/cachedirlayout"
 )
 
 // mustWrite writes a regular file or fails the test.
@@ -444,5 +448,89 @@ func TestTreeCopier_ReportsTheWorkerErrorNotTheCancel(t *testing.T) {
 	}
 	if errors.Is(err, context.Canceled) {
 		t.Errorf("reported the cancellation, not the cause: %v", err)
+	}
+}
+
+// Present the worker with the file info captured by the producer. The
+// name may have changed owners, or the original inode's bytes may differ.
+func TestCachedirChangedSourceAfterWalk(t *testing.T) {
+	for _, change := range []string{"replace", "rewrite"} {
+		t.Run(change, func(t *testing.T) {
+			dir := t.TempDir()
+			src, dst := filepath.Join(dir, "x"), filepath.Join(t.TempDir(), "x")
+			mustWriteRegular(t, src, "public", 0o600)
+			initial := time.Unix(42, 0)
+			if err := os.Chtimes(src, initial, initial); err != nil {
+				t.Fatal(err)
+			}
+			checked, err := cachedirlayout.BeforeCheck(t.Context(), dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			walked, err := os.Stat(src)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if change == "replace" {
+				if err = os.Rename(src, src+".old"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			mustWriteRegular(t, src, "secret", 0o600)
+			copier := NewCopier(nil, nil)
+			copier.SetCachedir(checked, nil)
+			err = copier.copyRegularTo(src, dst, "x", walked, nil)
+			if (err != nil) != (change == "replace") {
+				t.Errorf("replacement must fail and rewrite must be omitted, got %v", err)
+			}
+			if _, err := os.Lstat(dst); !errors.Is(err, os.ErrNotExist) || copier.CachedirFileCount() != 0 {
+				t.Errorf("changed source retained, err=%v", err)
+			}
+		})
+	}
+}
+
+// Dispatch logs the skipped FIFO synchronously during the walk. Plant a
+// link at that point without adding test callbacks to the copier.
+type linkOnSkip struct{ fifo, link string }
+
+func (linkOnSkip) Levels() []logrus.Level { return []logrus.Level{logrus.DebugLevel} }
+func (h linkOnSkip) Fire(e *logrus.Entry) error {
+	if e.Data["path"] == h.fifo {
+		return os.Symlink("public", h.link)
+	}
+	return nil
+}
+
+func TestCachedirAliasScanBeforeAndAfterCopy(t *testing.T) {
+	for _, when := range []string{"before", "during"} {
+		t.Run(when, func(t *testing.T) {
+			src, dst := t.TempDir(), t.TempDir()
+			mustWriteRegular(t, filepath.Join(src, "public"), "bytes", 0o600)
+			h := linkOnSkip{filepath.Join(src, "fifo"), filepath.Join(src, ".ssh")}
+			log := logrus.New()
+			if when == "before" {
+				if err := os.Symlink("public", h.link); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				if err := unix.Mkfifo(h.fifo, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				log.SetLevel(logrus.DebugLevel)
+				log.AddHook(h)
+			}
+			copier := NewCopier(nil, log)
+			copier.SetCachedir(nil, nil)
+			if _, _, err := copier.Copy(t.Context(), src, dst); !errors.Is(err, cachedirlayout.ErrCredentialAlias) {
+				t.Fatalf("alias %s copy: %v", when, err)
+			}
+			if when == "before" && copier.CachedirFileCount() != 0 {
+				t.Error("read a source with an existing alias")
+			}
+			if entries, err := os.ReadDir(dst); err != nil || len(entries) != 0 {
+				t.Errorf("left staged files %v: %v", entries, err)
+			}
+		})
 	}
 }

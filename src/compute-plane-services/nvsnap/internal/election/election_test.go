@@ -304,6 +304,12 @@ func TestLeaseElector_VerifyStamp_BindConflict(t *testing.T) {
 		}
 		return true, nil, apierrors.NewConflict(coordinationv1.Resource("leases"), LeaseName(hash), errors.New("modified"))
 	})
+	// ExpireRefused uses this exact object on its next update. Returning
+	// the stale, unbound object can drop the binding or spend a retry.
+	lease, err := e.verifiedLeader(t.Context(), leader, hash)
+	if err != nil || lease.Annotations[LeaderUIDAnnotation] != "u1" {
+		t.Fatalf("verification returned a stale lease after a binding conflict: %v, %v", lease, err)
+	}
 	if err := e.VerifyStamp(context.Background(), leader, hash, "9.0"); err != nil {
 		t.Errorf("the leader must verify after a binding conflict: %v", err)
 	}

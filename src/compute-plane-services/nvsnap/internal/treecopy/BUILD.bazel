@@ -27,5 +27,9 @@ go_test(
         "faithful_test.go",
     ],
     embed = [":treecopy"],
-    deps = ["@org_golang_x_sys//unix"],
+    deps = [
+        "//src/compute-plane-services/nvsnap/internal/cachedirlayout",
+        "@com_github_sirupsen_logrus//:logrus",
+        "@org_golang_x_sys//unix",
+    ],
 )
