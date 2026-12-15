@@ -210,12 +210,15 @@ func TestWatchResources_ListsWorkloadsOnlyInWatchedNamespaces(t *testing.T) {
 	go func() {
 		done <- WatchResources(ctx, kubeClient, apiextClient, nsList, 4, "apply-cp", sink)
 	}()
+	// Stop the watcher even when an assertion below ends the test early.
+	var stopOnce sync.Once
+	stop := func() { stopOnce.Do(func() { cancel(); <-done }) }
+	t.Cleanup(stop)
 
 	require.Eventually(t, func() bool {
 		return len(sink.lastByResource()) == 5
 	}, 3*time.Second, 50*time.Millisecond, "did not see initial emits")
-	cancel()
-	<-done
+	stop()
 
 	workload := map[string]bool{"deployments": true, "statefulsets": true, "jobs": true}
 	seen := map[string]map[string]bool{}
