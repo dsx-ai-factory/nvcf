@@ -1969,6 +1969,7 @@ func TestLoneRestore_PlaceholderReplacedDuringIdentitySetup(t *testing.T) {
 	useFakeEtcd(t, f)
 	pod := idPlaceholder("w-new", idNewIP)
 	kc := fake.NewSimpleClientset(rec, pod)
+	casConfigMaps(kc) // refusal and lease cleanup can update the record concurrently
 	c := idAgent(t, kc, true).criuRestorer()
 	replaced := false
 	f.onTimeToLive = func() { // the wait for the captured lease
@@ -2307,6 +2308,7 @@ func TestLoneRestore_ReplacedAfterTheCheck(t *testing.T) {
 	useFakeEtcd(t, f)
 	pod := idPlaceholder("w-new", idNewIP)
 	kc := fake.NewSimpleClientset(rec, pod)
+	casConfigMaps(kc) // refusal and lease cleanup can update the record concurrently
 	c := idAgent(t, kc, true).criuRestorer()
 	saved := restoreForRequest
 	t.Cleanup(func() { restoreForRequest = saved })
