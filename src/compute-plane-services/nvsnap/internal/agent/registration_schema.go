@@ -858,7 +858,14 @@ func moveHost(host string, from, to podIdentity, foreign foreignHost) (string, e
 	if groupOwnsHost(from, host) || foreign == refuseForeign {
 		return moveOwnHost(host, from, to)
 	}
-	if a, err := netip.ParseAddr(host); err == nil && containsAddr(parseAddrs(from.CapturedIPs), a.Unmap()) {
+	// A Kubernetes pod DNS name carries the same address as a
+	// literal. Only a name in the captured namespace identifies
+	// one of its pods. Members have already moved above.
+	addr, _ := netip.ParseAddr(host)
+	if ip, pod := podDNSAddr(host); pod && strings.EqualFold(strings.Split(host, ".")[1], from.Namespace) {
+		addr = ip
+	}
+	if addr.IsValid() && containsAddr(parseAddrs(from.CapturedIPs), addr.Unmap()) {
 		return "", fmt.Errorf("%w: %s was a captured pod's address, outside the restored group", errRegistrationCapturedPod, host)
 	}
 	if a, err := netip.ParseAddr(host); err == nil && from.ServiceIPs[a.Unmap().String()] != "" {
