@@ -597,6 +597,11 @@ func (a *Agent) releaseInstanceID(ctx context.Context, attempt string, p *corev1
 	defer cancel()
 	api := a.kubeClient.CoreV1().ConfigMaps(p.Namespace)
 	cur, err := api.Get(ctx, instanceClaimPrefix+id, metav1.GetOptions{})
+	// A lost claim reply can be followed by a failed read, even
+	// NotFound. Confirm it once within the original timeout.
+	if err != nil && ctx.Err() == nil {
+		cur, err = api.Get(ctx, instanceClaimPrefix+id, metav1.GetOptions{})
+	}
 	if apierrors.IsNotFound(err) {
 		return nil
 	}
