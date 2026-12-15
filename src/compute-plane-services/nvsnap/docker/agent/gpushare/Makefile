@@ -6,7 +6,8 @@
 # nvsnap-gpu-suspend: drives it and the CUDA checkpoint API.
 # libnvsnap_ibv.so: NCCL's verbs (NCCL_IBVERBS_LIB), destroyed before a
 # checkpoint and created again after it (nvsnap_ibv.c).
-# Needs CUDA >= 13 headers (cuda.h: CUcheckpointGpuPair for --gpu-map) and
+# Needs CUDA >= 13 headers (cuda.h: CUcheckpointGpuPair for --gpu-map; nvml.h:
+# the memory guard) and
 # the rdma-core headers (infiniband/verbs.h).
 
 CC ?= gcc
@@ -26,7 +27,8 @@ all: libnvsnap_gpushare.so nvsnap-gpu-suspend libnvsnap_ibv.so
 # relocates; it then hooks our entries another way. GCC 8 and later.
 GPUSHARE_ENTRY ?= -fpatchable-function-entry=4
 
-libnvsnap_gpushare.so: gpushare.c gpushare.h
+# nvsnap_rdma_users.c is part of gpushare.c (included).
+libnvsnap_gpushare.so: gpushare.c gpushare.h nvsnap_rdma_users.c
 	$(CC) $(CFLAGS) $(GPUSHARE_ENTRY) -fPIC -shared -I. -I$(CUDA_INC) -o $@ gpushare.c -ldl -lpthread
 
 # Only NCCL loads it (dlopen, local): its verbs symbols, at the versions

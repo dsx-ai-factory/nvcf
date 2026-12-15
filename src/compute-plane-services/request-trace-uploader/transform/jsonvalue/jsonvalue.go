@@ -180,6 +180,17 @@ func (v *Value) Set(key string, value *Value) {
 	}
 }
 
+// Delete removes key from an object, if present. Later keys keep their
+// order.
+func (v *Value) Delete(key string) {
+	i, ok := v.lookup(key)
+	if !ok {
+		return
+	}
+	v.members = append(v.members[:i], v.members[i+1:]...)
+	v.index = nil
+}
+
 // Clear removes every member of an object.
 func (v *Value) Clear() {
 	v.members = nil
@@ -851,4 +862,31 @@ func floatRepr(f float64) string {
 	default:
 		return sign + digits[:point] + "." + digits[point:]
 	}
+}
+
+// ASCIILen returns the length of encoded, as Encode wrote it, once every
+// character outside printable ASCII is escaped as Python's json.dumps does
+// by default: six characters for DEL or one in the Basic Multilingual
+// Plane, twelve for one past it. Encode already escapes control characters
+// and lone surrogates. DEL can appear only inside a string.
+func ASCIILen(encoded []byte) int {
+	n := 0
+	for i := 0; i < len(encoded); {
+		if c := encoded[i]; c < utf8.RuneSelf {
+			n++
+			if c == 0x7f {
+				n += 5
+			}
+			i++
+			continue
+		}
+		r, size := utf8.DecodeRune(encoded[i:])
+		if r > 0xffff {
+			n += 12
+		} else {
+			n += 6
+		}
+		i += size
+	}
+	return n
 }

@@ -21,18 +21,117 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"github.com/spf13/cobra"
+	"github.com/spf13/viper"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"nvcf-cli/internal/client"
 	"nvcf-cli/internal/selfhosted"
+	"nvcf-cli/internal/selfhosted/progress"
 	"nvcf-cli/internal/selfhosted/teardown"
 )
+
+func TestDownPhasesEmitFailedFinalForRuntimeAndStackFailures(t *testing.T) {
+	for _, runtimeFailure := range []bool{false, true} {
+		t.Run(fmt.Sprint(runtimeFailure), func(t *testing.T) {
+			oldName, oldAll, oldEnv, oldStack, oldResolver := downClusterName, downAll, selfHostedEnv, selfHostedComputePlaneStack, resolveSelfHostedHelmRuntimeMode
+			t.Cleanup(func() {
+				downClusterName, downAll, selfHostedEnv, selfHostedComputePlaneStack, resolveSelfHostedHelmRuntimeMode = oldName, oldAll, oldEnv, oldStack, oldResolver
+			})
+			downClusterName, downAll, selfHostedEnv, selfHostedComputePlaneStack = "fixture", false, "staging", filepath.Join(t.TempDir(), "absent")
+			cause := errors.New("fixture runtime selection failed")
+			resolveSelfHostedHelmRuntimeMode = func(context.Context) (selfhosted.HelmRuntimeMode, error) {
+				if runtimeFailure {
+					return "", cause
+				}
+				return selfhosted.HelmRuntimeHelm3Legacy, nil
+			}
+			command := &cobra.Command{}
+			command.SetContext(context.Background())
+			sink := &recordingSink{}
+			err := runDownPhases(command, context.Background(), sink, time.Now())
+			if runtimeFailure {
+				require.ErrorIs(t, err, cause)
+			} else {
+				require.ErrorContains(t, err, "resolve stack")
+			}
+			finals := 0
+			for _, event := range sink.events {
+				if final, ok := event.(progress.Final); ok {
+					finals++
+					assert.False(t, final.Success)
+				}
+			}
+			assert.Equal(t, 1, finals)
+		})
+	}
+}
+
+func TestNamedClusterDownPreservesLocalControlPlaneCheckFailure(t *testing.T) {
+	previous, previousEnv := downControlPlaneInstalled, selfHostedEnv
+	t.Cleanup(func() { downControlPlaneInstalled, selfHostedEnv = previous, previousEnv })
+	selfHostedEnv = "local"
+	cause := errors.New("fixture release listing denied")
+	downControlPlaneInstalled = func(context.Context, string) (bool, error) { return false, cause }
+	err := runDownNamedClusterPhases(&cobra.Command{}, context.Background(), &recordingSink{}, selfhosted.HelmRuntimeHelm3Legacy)
+	require.ErrorIs(t, err, cause)
+}
+
+func TestDownAllPlanAndUninstallSinkRemainReadOnly(t *testing.T) {
+	previous := downAll
+	downAll = true
+	t.Cleanup(func() { downAll = previous })
+	sink := &recordingSink{}
+	require.NoError(t, runDownPlanOnly(context.Background(), sink, time.Now()))
+	require.Len(t, sink.events, 2)
+	final, ok := sink.events[1].(progress.Final)
+	require.True(t, ok)
+	assert.True(t, final.PlanOnly)
+	assert.True(t, final.Success)
+	noop := uninstallNoopSink{}
+	require.NoError(t, noop.Emit(context.Background(), final))
+	require.NoError(t, noop.Close())
+}
+
+func TestControlPlaneDownPreservesHelmfileProcessFailure(t *testing.T) {
+	previousStack := selfHostedControlPlaneStack
+	t.Cleanup(func() { selfHostedControlPlaneStack = previousStack })
+	selfHostedControlPlaneStack = writeComputePlaneStack(t)
+	bin := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(bin, "helmfile"), []byte("#!/bin/sh\nexit 9\n"), 0o700))
+	t.Setenv("PATH", bin)
+	command := &cobra.Command{}
+	command.SetOut(&bytes.Buffer{})
+	command.SetErr(&bytes.Buffer{})
+	err := runDownControlPlane(command, context.Background(), &recordingSink{}, selfhosted.HelmRuntimeHelm3Legacy)
+	require.ErrorContains(t, err, "helmfile destroy control-plane")
+	var exit *exec.ExitError
+	require.ErrorAs(t, err, &exit)
+	assert.Equal(t, 9, exit.ExitCode())
+}
+
+func TestRegisterValuesReadTopLevelAccount(t *testing.T) {
+	stack := t.TempDir()
+	file := legacyRegisterValuesPath(stack, "fixture")
+	require.NoError(t, os.MkdirAll(filepath.Dir(file), 0o700))
+	require.NoError(t, os.WriteFile(file, []byte("ncaID: fixture-account\n"), 0o600))
+	got, err := readRegisterValuesYAML(stack, "fixture")
+	require.NoError(t, err)
+	assert.Equal(t, "fixture-account", got.NCAID)
+}
 
 // resetDownFlags restores down command flag vars to their zero values between
 // tests that share rootCmd.
@@ -277,6 +376,154 @@ func TestReadRegisterValuesYAML_ReadsNVCAValuesBeforeLegacyRegisterValues(t *tes
 	require.NoError(t, err)
 	assert.Equal(t, "new-id", got.ClusterID)
 	assert.Equal(t, "new-group", got.ClusterGroupID)
+}
+
+func TestDownLocalDiscoveryAndReleaseMatching(t *testing.T) {
+	t.Run("cluster names from stack output", func(t *testing.T) {
+		stackPath := t.TempDir()
+		outDir := filepath.Join(stackPath, "out")
+		require.NoError(t, os.MkdirAll(outDir, 0o755))
+		for _, name := range []string{
+			"zeta-nvca-values.yaml",
+			"alpha-nvca-values.yml",
+			"zeta-register-values.yaml",
+			"beta-register-values.yml",
+			"unrelated.txt",
+		} {
+			require.NoError(t, os.WriteFile(filepath.Join(outDir, name), nil, 0o644))
+		}
+
+		got, err := clusterNamesFromStackOut(stackPath)
+		require.NoError(t, err)
+		assert.Equal(t, []string{"alpha", "beta", "zeta"}, got)
+	})
+
+	t.Run("registered cluster name preference", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			cl   client.ICMSCluster
+			want string
+		}{
+			{name: "cluster name", cl: client.ICMSCluster{ClusterName: "named", ClusterID: "id"}, want: "named"},
+			{name: "cluster ID fallback", cl: client.ICMSCluster{ClusterID: "id"}, want: "id"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				assert.Equal(t, tc.want, registeredClusterName(tc.cl))
+			})
+		}
+	})
+
+	t.Run("control plane release matching", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			out  string
+			want bool
+		}{
+			{name: "known release with whitespace", out: "  " + defaultDownReleases(downPlaneControl)[0].Name + " \n", want: true},
+			{name: "unknown release", out: "unknown-release\n", want: false},
+			{name: "excluded eg release", out: "eg\n", want: false},
+			{name: "empty output", out: "", want: false},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				assert.Equal(t, tc.want, downOutputHasControlPlaneRelease(tc.out))
+			})
+		}
+	})
+
+	t.Run("local absent control plane decision", func(t *testing.T) {
+		previousEnv := selfHostedEnv
+		previousInstalled := downControlPlaneInstalled
+		t.Cleanup(func() {
+			selfHostedEnv = previousEnv
+			downControlPlaneInstalled = previousInstalled
+		})
+
+		for _, tc := range []struct {
+			name       string
+			env        string
+			installed  bool
+			installErr error
+			wantSkip   bool
+			wantCall   bool
+			wantErr    string
+		}{
+			{name: "non-local environment", env: "qa", wantSkip: false, wantCall: false},
+			{name: "local installed", env: "local", installed: true, wantSkip: false, wantCall: true},
+			{name: "local absent", env: "local", installed: false, wantSkip: true, wantCall: true},
+			{name: "local inspection error", env: "local", installErr: assert.AnError, wantCall: true, wantErr: "check local control-plane releases"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				selfHostedEnv = tc.env
+				called := false
+				downControlPlaneInstalled = func(context.Context, string) (bool, error) {
+					called = true
+					return tc.installed, tc.installErr
+				}
+
+				got, err := skipClusterRowsForLocalAbsentControlPlane(context.Background())
+				assert.Equal(t, tc.wantCall, called)
+				assert.Equal(t, tc.wantSkip, got)
+				if tc.wantErr != "" {
+					require.Error(t, err)
+					assert.Contains(t, err.Error(), tc.wantErr)
+					assert.ErrorIs(t, err, tc.installErr)
+				} else {
+					require.NoError(t, err)
+				}
+			})
+		}
+	})
+}
+
+func TestReadRegisterValuesYAML_LegacyValuesAndReadErrors(t *testing.T) {
+	const legacyValues = "selfManaged:\n  clusterId: legacy-cluster\n  clusterGroupId: legacy-group\n  ncaId: legacy-nca\n  identitySource: legacy-identity\n  region: legacy-region\n"
+
+	tests := []struct {
+		name         string
+		makeNVCAPath func(string) error
+		wantErr      bool
+	}{
+		{
+			name: "legacy register values",
+		},
+		{
+			name: "missing NVCA values falls back to legacy",
+		},
+		{
+			name: "NVCA read error",
+			makeNVCAPath: func(path string) error {
+				return os.Mkdir(path, 0o755)
+			},
+			wantErr: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			outDir := filepath.Join(dir, "out")
+			require.NoError(t, os.MkdirAll(outDir, 0o755))
+			require.NoError(t, os.WriteFile(filepath.Join(outDir, "gpu-a-register-values.yaml"), []byte(legacyValues), 0o644))
+			if tt.makeNVCAPath != nil {
+				require.NoError(t, tt.makeNVCAPath(filepath.Join(outDir, "gpu-a-nvca-values.yaml")))
+			}
+
+			got, err := readRegisterValuesYAML(dir, "gpu-a")
+			if tt.wantErr {
+				require.Error(t, err)
+				assert.Nil(t, got)
+				return
+			}
+
+			require.NoError(t, err)
+			require.NotNil(t, got)
+			assert.Equal(t, "legacy-cluster", got.ClusterID)
+			assert.Equal(t, "legacy-group", got.ClusterGroupID)
+			assert.Equal(t, "legacy-nca", got.NCAID)
+			assert.Equal(t, "legacy-identity", got.IdentitySource)
+			assert.Equal(t, "legacy-region", got.Region)
+		})
+	}
 }
 
 func makeDownStacks(t *testing.T) (computePlaneStack, controlPlaneStack string) {
@@ -540,4 +787,114 @@ func TestDown_ClusterNameUsesPersistedClusterIDBeforeCheckingRemainingClusters(t
 	require.Len(t, invocations, 2, "single-cluster down must destroy compute and control planes after deleting the persisted cluster ID")
 	assert.Contains(t, invocations[0], filepath.Join(computePlaneStack, "helmfile.d")+"/")
 	assert.Contains(t, invocations[1], filepath.Join(controlPlaneStack, "helmfile.d")+"/")
+}
+
+func TestDefaultDownClientsUseOnlyLocalFixtures(t *testing.T) {
+	configureAdminTest(t, "http://127.0.0.1:1")
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, "/v1/accounts/account/clusters", r.URL.Path)
+		_, _ = io.WriteString(w, `[{"clusterId":"cluster-1","clusterName":"fixture"}]`)
+	}))
+	defer server.Close()
+	viper.Set("base_http_url", server.URL)
+	clusters, err := listRegisteredClusters(context.Background(), server.URL, "account")
+	require.NoError(t, err)
+	require.Len(t, clusters, 1)
+	assert.Equal(t, "cluster-1", clusters[0].ClusterID)
+	bin := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(bin, "helm"), []byte("#!/bin/sh\necho api\n"), 0o755))
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	installed, err := downControlPlaneInstalled(context.Background(), "fixture")
+	require.NoError(t, err)
+	assert.True(t, installed)
+	require.NoError(t, os.WriteFile(filepath.Join(bin, "helm"), []byte("#!/bin/sh\necho fixture-failed >&2\nexit 1\n"), 0o755))
+	_, err = downControlPlaneInstalled(context.Background(), "fixture")
+	require.ErrorContains(t, err, "fixture-failed")
+}
+
+func TestDownAllClustersReportsLocalPhaseFailures(t *testing.T) {
+	for _, mode := range []string{"probe", "fallback stack", "fallback invalid glob", "fallback destroy", "list", "compute destroy", "unregister", "control stack", "success"} {
+		t.Run(mode, func(t *testing.T) {
+			resetDownFlags(t)
+			previousProbe, previousFactory := downControlPlaneInstalled, newClusterDeleterForDown
+			previousCP, previousCompute, previousEnv := selfHostedControlPlaneStack, selfHostedComputePlaneStack, selfHostedEnv
+			t.Cleanup(func() {
+				downControlPlaneInstalled, newClusterDeleterForDown = previousProbe, previousFactory
+				selfHostedControlPlaneStack, selfHostedComputePlaneStack, selfHostedEnv = previousCP, previousCompute, previousEnv
+			})
+			selfHostedEnv = "local"
+			stack := t.TempDir()
+			if mode == "fallback invalid glob" {
+				stack = filepath.Join(stack, "invalid[")
+				require.NoError(t, os.Mkdir(stack, 0o700))
+			}
+			require.NoError(t, os.Mkdir(filepath.Join(stack, "helmfile.d"), 0o700))
+			selfHostedControlPlaneStack, selfHostedComputePlaneStack = stack, stack
+			downControlPlaneInstalled = func(context.Context, string) (bool, error) {
+				if mode == "probe" {
+					return false, errors.New("fixture probe failed")
+				}
+				return !strings.HasPrefix(mode, "fallback"), nil
+			}
+			if mode == "fallback stack" {
+				selfHostedComputePlaneStack = filepath.Join(stack, "absent")
+			}
+			if mode == "control stack" {
+				selfHostedControlPlaneStack = filepath.Join(stack, "absent")
+			}
+			if mode == "fallback invalid glob" {
+				require.NoError(t, os.WriteFile(filepath.Join(stack, "out"), nil, 0o600))
+			} else {
+				require.NoError(t, os.Mkdir(filepath.Join(stack, "out"), 0o700))
+				require.NoError(t, os.WriteFile(nvcaValuesPath(stack, "fixture"), []byte("clusterID: fixture-id\n"), 0o600))
+			}
+			fakeClient := &fakeDownClusterClient{clusters: []client.ICMSCluster{{ClusterID: "fixture-id", ClusterName: "fixture"}}}
+			if mode == "list" {
+				fakeClient.listErr = errors.New("fixture list failed")
+			}
+			if mode == "unregister" {
+				fakeClient.deleteErr = errors.New("fixture unregister failed")
+			}
+			newClusterDeleterForDown = func(string) (teardown.ClusterDeleter, func(), error) { return fakeClient, func() {}, nil }
+			bin := t.TempDir()
+			script := "#!/bin/sh\nexit 0\n"
+			if strings.HasSuffix(mode, "destroy") {
+				script = "#!/bin/sh\nexit 7\n"
+			}
+			require.NoError(t, os.WriteFile(filepath.Join(bin, "helmfile"), []byte(script), 0o755))
+			t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+			command := &cobra.Command{}
+			command.SetContext(context.Background())
+			var output bytes.Buffer
+			command.SetOut(&output)
+			command.SetErr(&output)
+			err := runDownAllClustersPhases(command, context.Background(), nullSink{}, selfhosted.HelmRuntimeHelm3Legacy)
+			if mode == "success" {
+				require.NoError(t, err)
+				assert.NotEmpty(t, fakeClient.deletedIDs)
+			} else {
+				want := map[string]string{
+					"probe": "check local control-plane releases", "fallback stack": "resolve stack",
+					"fallback invalid glob": "syntax error in pattern", "fallback destroy": "helmfile destroy compute-plane",
+					"list": "list registered clusters", "compute destroy": "helmfile destroy compute-plane",
+					"unregister": "unregister cluster", "control stack": "resolve stack",
+				}[mode]
+				require.NotEmpty(t, want)
+				require.ErrorContains(t, err, want)
+				if mode == "fallback invalid glob" {
+					require.ErrorIs(t, err, filepath.ErrBadPattern)
+				}
+			}
+		})
+	}
+	previous := newClusterDeleterForDown
+	t.Cleanup(func() { newClusterDeleterForDown = previous })
+	newClusterDeleterForDown = func(string) (teardown.ClusterDeleter, func(), error) {
+		return nil, func() {}, errors.New("fixture factory failed")
+	}
+	_, err := listRegisteredClusters(context.Background(), "fixture", "fixture")
+	require.ErrorContains(t, err, "constructing cluster lister")
+	newClusterDeleterForDown = func(string) (teardown.ClusterDeleter, func(), error) { return &fakeClusterDeleter{}, func() {}, nil }
+	_, err = listRegisteredClusters(context.Background(), "fixture", "fixture")
+	require.ErrorContains(t, err, "cannot list")
 }

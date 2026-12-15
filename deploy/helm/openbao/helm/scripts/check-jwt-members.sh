@@ -21,14 +21,22 @@ versions_dir=${JWT_SHARED_VERSIONS_DIR:-/versions}
 . "$versions_dir/manifest.env"
 target_sha=$(cat "$versions_dir/target.sha")
 for pod in $(printf '%s' "$members" | jq -r '.[].metadata.name'); do
+    status=0
     kubectl -n "$namespace" exec "$pod" -c openbao -- sh -ec '
       . /openbao/jwt-plugin-versions.env
+      if test -n "$3" && test "$JWT_PLUGIN_TARGET_VERSION" = "$3"; then
+        exit 3
+      fi
       test "$JWT_PLUGIN_TARGET_VERSION" = "$1"
       actual=$(sha256sum "/openbao/plugins/vault-plugin-secrets-jwt-${JWT_PLUGIN_TARGET_VERSION}" | awk "{print \$1}")
       test "$actual" = "$2"
       jwt-plugin-lifecycle image-check
-    ' sh "$JWT_PLUGIN_TARGET_VERSION" "$target_sha" || {
+    ' sh "$JWT_PLUGIN_TARGET_VERSION" "$target_sha" "${JWT_PLUGIN_PREVIOUS_VERSION:-}" || status=$?
+    if [ "$status" = 3 ]; then
+        echo "Member $pod still serves previous JWT target $JWT_PLUGIN_PREVIOUS_VERSION; apply bridge mode and rotate every member before versioned mode" >&2
+        exit 1
+    elif [ "$status" != 0 ]; then
         echo "Rotate member $pod to the compatible bridge before enabling versioned mode" >&2
         exit 1
-    }
+    fi
 done

@@ -188,19 +188,6 @@ PodDisruptionBudgets can block a node drain. The stack disables KAI's preempt,
 consolidation, and reclaim actions, so KAI never evicts running workloads to
 place new ones. A pending workload waits for free capacity.
 
-Dynamo's bundled NATS server defaults to
-`docker.io/library/nats:2.10.21-alpine`. Redirect it to a private mirror with:
-
-```yaml
-addons:
-  dynamoOperator:
-    nats:
-      image:
-        registry: nvcr.io
-        repository: YOUR_ORG/YOUR_TEAM/nats
-        tag: 2.10.21-alpine
-```
-
 `addons.topologyAwareScheduling` installs cluster-scoped KAI `Topology`
 resources from `topologyAwareScheduling.topologies` when KAI is enabled.
 When Grove is also enabled, the same toggle sets Grove
@@ -218,6 +205,46 @@ for atomic workload placement and
 for GPU clique placement. See
 [KAI Scheduler](../../../docs/compute-plane/cluster-management/kai-scheduler.md) for
 queue configuration and standalone installation.
+
+### Add-on Image Sources
+
+`environments/base.yaml` declares the registry and repository of every add-on
+image. Override them in `environments/<env>.yaml` to pull from a private or
+disconnected registry:
+
+| Key | Image |
+| --- | --- |
+| `addons.kaiScheduler.image` | KAI operator, Helm hooks and operator-created components |
+| `addons.groveOperator.image` | Grove operator |
+| `addons.groveOperator.crdInstallerImage` | Grove CRD installer init container |
+| `addons.dynamoOperator.image` | Dynamo operator |
+| `addons.dynamoOperator.grovePreflightImage` | Dynamo Grove preflight check |
+| `addons.dynamoOperator.nats.image` | Dynamo bundled NATS server |
+| `addons.dynamoOperator.nats.reloaderImage` | Dynamo bundled NATS config reloader |
+
+`registry` holds the host and `repository` the path, without the host. The
+KAI `repository` is a path prefix: KAI appends a fixed name per component, such
+as `operator` or `scheduler`, so mirror every KAI image under that prefix.
+
+Images without a `tag` in `base.yaml` use the tag their chart pins for the
+release version. Set `tag` only to run a different image version. The Grove
+preflight, NATS and reloader images declare their tag in `base.yaml`. An empty
+`registry`, `repository`, or declared `tag` fails the render with an error that
+names the key.
+
+```yaml
+addons:
+  kaiScheduler:
+    image:
+      registry: registry.example.com
+      repository: mirror/kai-scheduler
+  dynamoOperator:
+    nats:
+      image:
+        registry: registry.example.com
+        repository: mirror/nats
+        tag: 2.10.21-alpine
+```
 
 ## Multi-Cluster Example
 

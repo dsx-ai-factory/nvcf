@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"regexp"
 	"strconv"
+	"strings"
 
 	"github.com/sirupsen/logrus"
 	corev1 "k8s.io/api/core/v1"
@@ -62,9 +63,54 @@ const (
 
 var ordinalSuffix = regexp.MustCompile(`-(\d+)$`)
 
+// statefulSetRanks reports whether pod, a StatefulSet's, is a rank of one
+// engine its StatefulSet's pods run together: the default, since a chart
+// can make its pods one engine in a script the webhook cannot read (the
+// kimi-k3 chart starts two pods of one TP 8 engine from start.sh). Not when
+// every pod is a whole engine of its own: a Dynamo worker (independentEngine),
+// which registers as its own instance, with no flag of an engine spanning
+// pods (EngineSpansPods). Such a StatefulSet's replicas are independent:
+// each pod is an instance of its own, as a Deployment's replicas are, not
+// one instance of as many ranks as replicas (48 workers sharing an etcd
+// were one 48-rank instance). Every pod of a StatefulSet has the same
+// template, so they all answer the same.
+func statefulSetRanks(pod *corev1.Pod) bool {
+	for _, o := range pod.OwnerReferences { // as groupSize finds its StatefulSet
+		if o.Kind == "StatefulSet" {
+			return EngineSpansPods(pod) != "" || !independentEngine(pod)
+		}
+	}
+	return false
+}
+
+// dynamoWorkerModule matches a Dynamo engine worker started as a Python
+// module (python -m dynamo.vllm, dynamo.trtllm, dynamo.sglang, ...).
+var dynamoWorkerModule = regexp.MustCompile(`^dynamo\.[a-z_]+$`)
+
+// independentEngine reports whether a GPU container of pod starts a Dynamo
+// engine worker (-m dynamo.<engine>, not the frontend): a whole engine
+// that registers as an instance of its own unless it spans pods.
+func independentEngine(pod *corev1.Pod) bool {
+	for _, c := range pod.Spec.Containers {
+		if _, ok := c.Resources.Limits["nvidia.com/gpu"]; !ok {
+			continue
+		}
+		var words []string
+		for _, a := range append(append([]string{}, c.Command...), c.Args...) {
+			words = append(words, strings.Fields(a)...)
+		}
+		for i := 0; i+1 < len(words); i++ {
+			if words[i] == "-m" && dynamoWorkerModule.MatchString(words[i+1]) && words[i+1] != "dynamo.frontend" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // podOrdinal is the pod's index in its group: the Grove scaling group pod
-// index, else the LeaderWorkerSet worker index, else a StatefulSet-style
-// numeric name suffix, else 0.
+// index, else the LeaderWorkerSet worker index, else, for a rank of a
+// StatefulSet engine (statefulSetRanks), its numeric name suffix, else 0.
 func podOrdinal(pod *corev1.Pod) int {
 	if v, ok := pod.Labels[GroveScalingGroupPodLabel]; ok {
 		if n, err := strconv.Atoi(v); err == nil {
@@ -75,6 +121,9 @@ func podOrdinal(pod *corev1.Pod) int {
 		if n, err := strconv.Atoi(v); err == nil {
 			return n
 		}
+	}
+	if !statefulSetRanks(pod) {
+		return 0
 	}
 	if m := ordinalSuffix.FindStringSubmatch(pod.Name); m != nil {
 		if n, err := strconv.Atoi(m[1]); err == nil {
@@ -105,9 +154,10 @@ func (m *Mutator) SpecCacheURI(pod *corev1.Pod) (string, bool) {
 }
 
 // groupSize is how many ranks the pod's group has: the Grove scaling
-// group's pod count, else the LeaderWorkerSet size annotation, else the
-// owning StatefulSet's replicas, else 1. A set is only collected once every
-// rank is ready, so this must not guess low.
+// group's pod count, else the LeaderWorkerSet size annotation, else, for a
+// rank of a StatefulSet engine (statefulSetRanks), the StatefulSet's
+// replicas, else 1. A set is only collected once every rank is ready, so
+// this must not guess low.
 func (m *Mutator) groupSize(ctx context.Context, pod *corev1.Pod) int {
 	if _, ok := pod.Labels[GroveScalingGroupLabel]; ok {
 		for _, c := range pod.Spec.Containers {
@@ -126,7 +176,7 @@ func (m *Mutator) groupSize(ctx context.Context, pod *corev1.Pod) int {
 		}
 	}
 	for _, o := range pod.OwnerReferences {
-		if o.Kind != "StatefulSet" || m.Kube == nil {
+		if o.Kind != "StatefulSet" || m.Kube == nil || !statefulSetRanks(pod) {
 			continue
 		}
 		sts, err := m.Kube.AppsV1().StatefulSets(pod.Namespace).Get(ctx, o.Name, metav1.GetOptions{})

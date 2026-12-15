@@ -1,0 +1,31 @@
+# SPDX-FileCopyrightText: Copyright (c) NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+load("@rules_go//go:def.bzl", "go_library", "go_test")
+
+go_library(
+    name = "chartlimit",
+    srcs = ["chartlimit.go"],
+    importpath = "github.com/dsx-ai-factory/nvcf/src/control-plane-services/helm-reval/reval/chartlimit",
+    visibility = ["//visibility:public"],
+    deps = ["@org_uber_go_zap//:zap"],
+)
+
+alias(
+    name = "go_default_library",
+    actual = ":chartlimit",
+    visibility = ["//visibility:public"],
+)
+
+go_test(
+    name = "chartlimit_test",
+    srcs = ["chartlimit_test.go"],
+    embed = [":chartlimit"],
+    deps = [
+        "@com_github_stretchr_testify//assert",
+        "@com_github_stretchr_testify//require",
+        "@org_uber_go_zap//:zap",
+        "@org_uber_go_zap//zaptest/observer",
+        "@sh_helm_helm_v3//pkg/registry",
+    ],
+)

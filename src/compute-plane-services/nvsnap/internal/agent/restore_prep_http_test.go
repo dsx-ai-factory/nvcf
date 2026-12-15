@@ -28,6 +28,9 @@ import (
 	"time"
 
 	"github.com/gorilla/mux"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/kubernetes/fake"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/checkpointstore"
 )
@@ -69,6 +72,12 @@ func httpHarness(t *testing.T, fp preparer) (url string, agent *Agent, stop func
 	a := &Agent{}
 	a.log = nil // exercise the log==nil path; PrepJobManager constructs a default
 	a.prepJobs = NewPrepJobManager(fp, nil)
+	// The pods the tests name run in the namespace their captures came from.
+	a.kubeClient = fake.NewSimpleClientset(
+		&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "p1", UID: "pod-http-1"}},
+		&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "p2", UID: "pod-clean-http"}},
+	)
+	a.captureBackend = scopedBackend{ns: "ns"}
 	router := mux.NewRouter()
 	router.HandleFunc("/v1/restore/prep", a.startRestorePrepHandler).Methods("POST")
 	router.HandleFunc("/v1/restore/prep/{pod-uid}", a.statusRestorePrepHandler).Methods("GET")

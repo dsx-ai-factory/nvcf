@@ -108,9 +108,9 @@ static void child(int k, int n, const char *mode, int peers[MAXP], int cmd, int 
     size_t g;
     CK(cuMulticastGetGranularity(&g, &mp, CU_MULTICAST_GRANULARITY_RECOMMENDED));
     mp.size = g;
-    CUmemAllocationProp p = { .type = CU_MEM_ALLOCATION_TYPE_PINNED, .location = { CU_MEM_LOCATION_TYPE_DEVICE, k },
+    CUmemAllocationProp p = { .type = CU_MEM_ALLOCATION_TYPE_PINNED, .location = { .type = CU_MEM_LOCATION_TYPE_DEVICE, .id = k },
                               .requestedHandleTypes = ht };
-    CUmemAccessDesc a = { { CU_MEM_LOCATION_TYPE_DEVICE, k }, CU_MEM_ACCESS_FLAGS_PROT_READWRITE };
+    CUmemAccessDesc a = { { .type = CU_MEM_LOCATION_TYPE_DEVICE, .id = k }, CU_MEM_ACCESS_FLAGS_PROT_READWRITE };
     CUmemGenericAllocationHandle mc, uc;
     CUdeviceptr mva, uva;
     CK(cuMemCreate(&uc, g, &p, 0));

@@ -49,6 +49,36 @@ QUIC listener. Use `reverse` where pylon must dial a Stargate reverse listener.
   where routing no longer counts them.
 - `--direct-quic-connections` controls direct backend connection-set size and
   defaults to `1`.
+- Stargate's reverse listener sends a QUIC keep-alive every
+  `--reverse-tunnel-keep-alive-interval-ms` (default `5000`) and closes a
+  tunnel that stays silent for `--reverse-tunnel-max-idle-timeout-ms` (default
+  `15000`). QUIC uses the lower idle timeout of the two peers, so Stargate
+  notices a pylon that disappears without closing its tunnel after about that
+  timeout. It is not a strict deadline: the first ack-eliciting packet Stargate
+  sends after the pylon's last packet, such as a keep-alive, restarts the idle
+  timer, so detection can take up to one keep-alive interval longer (about 20 s
+  with the defaults when nothing else crosses the tunnel). Behind `stargate-k8s-router`, these settings cover the router to
+  Stargate connection; the pylon to router connection keeps the router's
+  `--relay-idle-timeout-ms` and `--relay-keep-alive-ms`.
+- These Stargate flags do not change the pylon to router connection. That
+  connection uses the router's relay settings, which default to a 15 s idle
+  timeout and a 5 s keep-alive on both router legs. The lower idle timeout of
+  router and pylon applies, so the router notices a pylon that disappears
+  without closing its tunnel after about 15 to 20 s, then closes its Stargate
+  connection. See the router liveness paragraph under Kubernetes.
+- When an installed reverse tunnel closes, Stargate removes its pylon from
+  routing at once and logs `reverse tunnel closed; removed from routing`. It
+  does not wait for the next registration update or the registration idle
+  timeout. The pylon's registration stays open, and the pylon's update after
+  it reconnects restores its routes. The close handler's warn log carries the
+  close reason. Behind `stargate-k8s-router`, the reason is the router's close
+  of the Stargate connection, not the original pylon failure.
+- `stargate_reverse_tunnel_closes_total` counts installed reverse tunnels that
+  closed by peer close or timeout while their registration held them. It does
+  not count a tunnel that Stargate closes itself: at shutdown, or when the
+  HTTP/3 layer of an `http3` tunnel closes it after a protocol error from the
+  pylon. Stargate still removes the pylon from routing
+  in that last case.
 
 ## Kubernetes
 
@@ -83,6 +113,26 @@ fallback when no dedicated upstream trust bundle is configured. Configure the
 dedicated bundle so serving-certificate rotation does not also change outbound
 trust. WebTransport requires the dedicated upstream trust bundle when
 verification is enabled.
+
+The router applies one QUIC liveness setting to both legs of a relayed tunnel,
+pylon to router and router to Stargate, in Raw QUIC and WebTransport modes.
+It sends a keep-alive after `--relay-keep-alive-ms` (default `5000`) without
+other traffic and closes a leg that stays silent for `--relay-idle-timeout-ms`
+(default `15000`). When one leg closes, the router closes the other, and
+Stargate removes that connection from the pylon's tunnel set and removes the
+pylon from routing at once. The pylon's update after it reconnects restores
+its routes. A pylon that still answers QUIC but stalls
+requests keeps its tunnel. QUIC uses the lower idle timeout of the two peers,
+so the bound holds for pylon and Stargate releases that keep the 30 s QUIC
+library default.
+It is not a strict deadline: the first packet the router sends after the last
+one it received restarts the timer, and QUIC never times out sooner than three
+probe timeouts. On a normal path, detection takes about 15 to 20 s with the
+defaults. When only `--relay-keep-alive-ms` is set, the idle timeout is the
+larger of `15000` and three keep-alive intervals. An explicit
+`--relay-idle-timeout-ms` must stay above `--relay-keep-alive-ms`. Earlier
+routers default the keep-alive to `10000`, so an idle-only override of `10000`
+or less needs an explicit keep-alive below it to survive a rollback.
 
 On GKE internal LoadBalancer Services, expose backend-facing gRPC/TCP and
 Raw QUIC/UDP with separate single-protocol Services. The active-development

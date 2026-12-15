@@ -121,6 +121,9 @@ filegroup(
 # nvstor is Rust with hand-written BUILD files; its csi.proto is compiled by
 # Cargo (tonic-build), so Gazelle must not generate Go proto rules for it.
 # gazelle:exclude src/compute-plane-services/nvstor
+# containersnap is Rust with a hand-written BUILD file; its protos are compiled
+# by Cargo (tonic-build), so Gazelle must not generate Go proto rules for them.
+# gazelle:exclude src/compute-plane-services/containersnap
 # gazelle:exclude src/compute-plane-services/worker-init
 # gazelle:exclude src/compute-plane-services/worker-llm-credentials
 # gazelle:exclude src/compute-plane-services/worker-task

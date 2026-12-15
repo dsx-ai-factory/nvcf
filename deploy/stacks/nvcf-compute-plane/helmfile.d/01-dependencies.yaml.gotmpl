@@ -60,6 +60,22 @@ affinity:
               app: {{ . }}
 {{- end }}
 
+{{- /*
+     <registry>/<repository> for an add-on image declared in base.yaml, for
+     charts that take host and path in one value: KAI global.registry, the
+     Grove and Dynamo operator repository, and the Dynamo preflight image
+     string. path names the values key in errors. Keys are read with index
+     because Helmfile renders with missingkey=error, which would fail before
+     required can name the key. Callers pass image maps through
+     `| default dict`, so a map set to null also fails with the key name.
+*/}}
+{{- define "computePlane.imageRepository" -}}
+{{- $image := .image | default dict -}}
+{{- $registry := required (printf "%s.registry is required" .path) (index $image "registry") -}}
+{{- $repository := required (printf "%s.repository is required" .path) (index $image "repository") -}}
+{{- printf "%s/%s" $registry $repository -}}
+{{- end }}
+
 releases:
 
   - name: kai-scheduler
@@ -104,7 +120,16 @@ releases:
         {{- $npeReq := dig "requests" dict $npeRes }}
         {{- $npeLim := dig "limits" dict $npeRes }}
         {{- $replicas := dig "replicaCount" 2 $kai }}
+        {{- $kaiImage := dig "image" dict $kai | default dict }}
         global:
+          # KAI builds every image as <global.registry>/<name>:<tag>, so this
+          # one prefix covers the operator, hooks and operator-created operands.
+          # The crdupgrader and kaiConfigDeployer hooks also accept their own
+          # image.registry; the stack leaves it unset so they follow this one.
+          registry: {{ include "computePlane.imageRepository" (dict "path" "addons.kaiScheduler.image" "image" $kaiImage) | quote }}
+          {{- with index $kaiImage "tag" }}
+          tag: {{ . | toString | quote }}
+          {{- end }}
           # From v0.18 the chart enables GPU sharing (NonMemoryEnforced) when
           # neither gpuSharingMode nor the removed gpuSharing is set. NVCF
           # workloads request whole GPUs, so keep sharing off.
@@ -129,7 +154,6 @@ releases:
           {{- toYaml .Values.global.tolerations | nindent 12 }}
           {{- end }}
 
-        # Image names stay at chart defaults (ghcr.io/kai-scheduler/kai-scheduler/*).
         operator:
           # KAI's global replica count, not just the operator's: it also feeds
           # Config.spec.global.replicaCount, which sizes every operand (scheduler,
@@ -353,10 +377,15 @@ releases:
       - kai-scheduler/kai-scheduler
     values:
       - ../global.yaml.gotmpl
-      - replicaCount: 1
+      - {{- $grove := dig "groveOperator" dict .Values.addons }}
+        {{- $groveImage := dig "image" dict $grove | default dict }}
+        {{- $crdInstallerImage := dig "crdInstallerImage" dict $grove | default dict }}
+        replicaCount: 1
         image:
-          repository: ghcr.io/ai-dynamo/grove/grove-operator
-          tag: v0.1.0-alpha.16
+          repository: {{ include "computePlane.imageRepository" (dict "path" "addons.groveOperator.image" "image" $groveImage) | quote }}
+          {{- with index $groveImage "tag" }}
+          tag: {{ . | toString | quote }}
+          {{- end }}
         # Protects the operator from preemption and eviction. The chart creates
         # this PriorityClass itself (999999550 sits above every normal workload
         # and just below system-cluster-critical); Grove cannot reference an
@@ -422,6 +451,11 @@ releases:
         # upgrade CRDs on `helm upgrade`, so this covers both install and upgrade.
         crdInstaller:
           enabled: true
+          image:
+            repository: {{ include "computePlane.imageRepository" (dict "path" "addons.groveOperator.crdInstallerImage" "image" $crdInstallerImage) | quote }}
+            {{- with index $crdInstallerImage "tag" }}
+            tag: {{ . | toString | quote }}
+            {{- end }}
     labels:
       release-group: workers
     wait: true
@@ -474,12 +508,23 @@ releases:
     values:
       - ../global.yaml.gotmpl
       - {{- $dynamo := dig "dynamoOperator" dict .Values.addons }}
-        {{- $natsImage := dig "nats" "image" dict $dynamo }}
+        {{- $dynamoImage := dig "image" dict $dynamo | default dict }}
+        {{- $preflightImage := dig "grovePreflightImage" dict $dynamo | default dict }}
+        {{- $natsImage := dig "nats" "image" dict $dynamo | default dict }}
+        {{- $reloaderImage := dig "nats" "reloaderImage" dict $dynamo | default dict }}
+        {{- $preflightRepository := include "computePlane.imageRepository" (dict "path" "addons.dynamoOperator.grovePreflightImage" "image" $preflightImage) }}
+        {{- $preflightTag := required "addons.dynamoOperator.grovePreflightImage.tag is required" (index $preflightImage "tag") | toString }}
         dynamo-operator:
+          # The chart takes the preflight image as one string.
+          grovePreflight:
+            image: {{ printf "%s:%s" $preflightRepository $preflightTag | quote }}
           controllerManager:
             manager:
               image:
-                repository: nvcr.io/nvidia/ai-dynamo/kubernetes-operator
+                repository: {{ include "computePlane.imageRepository" (dict "path" "addons.dynamoOperator.image" "image" $dynamoImage) | quote }}
+                {{- with index $dynamoImage "tag" }}
+                tag: {{ . | toString | quote }}
+                {{- end }}
             resources:
               limits:
                 memory: 2Gi
@@ -509,19 +554,21 @@ releases:
               enabled: false
           namespaceRestriction:
             enabled: false
+        # The NATS chart has native registry, repository and tag keys. An
+        # empty registry would silently mean Docker Hub, and an empty tag the
+        # NATS chart default, so all three are required.
         nats:
           container:
             image:
-              registry: {{ dig "registry" "docker.io" $natsImage | quote }}
-              repository: {{ dig "repository" "library/nats" $natsImage | quote }}
-              tag: {{ dig "tag" "2.10.21-alpine" $natsImage | quote }}
-          # Keep the bundled Dynamo NATS reloader aligned with the NVCF NATS
-          # chart default. The release inventory merger rejects different
-          # versions of the same image.
+              registry: {{ required "addons.dynamoOperator.nats.image.registry is required" (index $natsImage "registry") | quote }}
+              repository: {{ required "addons.dynamoOperator.nats.image.repository is required" (index $natsImage "repository") | quote }}
+              tag: {{ required "addons.dynamoOperator.nats.image.tag is required" (index $natsImage "tag") | toString | quote }}
+          # base.yaml keeps the reloader tag aligned with the NVCF NATS chart.
           reloader:
             image:
-              registry: docker.io
-              tag: "0.25.0"
+              registry: {{ required "addons.dynamoOperator.nats.reloaderImage.registry is required" (index $reloaderImage "registry") | quote }}
+              repository: {{ required "addons.dynamoOperator.nats.reloaderImage.repository is required" (index $reloaderImage "repository") | quote }}
+              tag: {{ required "addons.dynamoOperator.nats.reloaderImage.tag is required" (index $reloaderImage "tag") | toString | quote }}
           # JetStream config lives under nats.config.jetstream in the NATS
           # sub-chart, which silently ignores the same keys at any other path.
           config:

@@ -21,6 +21,7 @@ import (
 	"testing"
 
 	"github.com/nats-io/nats.go"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -40,4 +41,13 @@ func TestRetiredSamplerCannotRestoreItsTotals(t *testing.T) {
 	sampleNatsStats(retired)
 
 	assert.Equal(t, nats.Statistics{}, loadNatsStats())
+}
+
+// Every acquisition wait outcome exists from the first scrape, so rate() and
+// absent() work before each outcome first occurs.
+func TestAcquisitionWaitOutcomesArePreInitialized(t *testing.T) {
+	assert.Equal(t, len(AcquisitionWaitOutcomes), testutil.CollectAndCount(AcquisitionWaitRequestsTotal))
+	for _, outcome := range AcquisitionWaitOutcomes {
+		assert.Zero(t, testutil.ToFloat64(AcquisitionWaitRequestsTotal.WithLabelValues(outcome)), outcome)
+	}
 }

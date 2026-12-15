@@ -1,6 +1,3 @@
-// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-// SPDX-License-Identifier: Apache-2.0
-
 /*
  *
  * Copyright 2017 gRPC authors.
@@ -110,6 +107,9 @@ func (s *Server) Watch(in *healthpb.HealthCheckRequest, stream healthgrpc.Health
 	defer func() {
 		s.mu.Lock()
 		delete(s.updates[service], stream)
+		if len(s.updates[service]) == 0 {
+			delete(s.updates, service)
+		}
 		s.mu.Unlock()
 	}()
 	s.mu.Unlock()

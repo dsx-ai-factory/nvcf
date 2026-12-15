@@ -261,8 +261,10 @@ v2config:
 | `eol` | No | RFC3339 timestamp. Future dates add a `Deprecation` header; past dates return `410 Gone` and hide the model from `/v1/models`. |
 | `offlineMessage` | No | Non-empty value returns `503 Service Unavailable` with this message. |
 | `tooManyRequestsMessage` | No | Message appended to upstream `429 Too Many Requests` responses for this model. Recognizes an OpenAI error object, an RFC 7807 problem document, and a bare `{"message": "..."}`. Any other body is returned unchanged. Rejected on the decision routes. |
+| `overrideName` | No | LLM models only. Responses show this name in place of `functionID/modelName` and any other function ID. See [LLM Function Models](#llm-function-models). |
+| `overloadAs429` | No | `functionType: LLM` chat completions only. When the LLM Gateway returns `529`, return `429` with `Retry-After` (the upstream value, else `1`) and the same body, so callers retry elsewhere. Every `529` is rewritten, because the upstream does not say why it sent it, so set it only for callers that treat `429` as "try another provider". Other statuses are unchanged. `tooManyRequestsMessage` is not added to it. `true` is rejected on any other route. A gateway image without this setting ignores the key and keeps the `529`, while the chart still accepts it, so check the image version (the chart default is its `appVersion`). |
 | `shadows` | No | List of per-target shadow configs. It must be a list; `null` is rejected, and so is `null` for any field inside an entry. It cannot be combined with any legacy top-level shadow field. Not supported for multipart image edit or variation endpoints. |
-| `shadows[].modelName` | Yes | Target model name in the same mapping section. It cannot match the primary model or another shadow target. |
+| `shadows[].modelName` | Yes | Target model name in the same mapping section. It cannot match the primary model or another shadow target. Every caller of the primary model must be able to invoke the target function with the credential header it sent, because a copy carries the caller's credentials. See Shadow Traffic Support. |
 | `shadows[].percentage` | No | Percentage of primary requests sent to this target, from `1` to `100`. Defaults to `100`. |
 | `shadows[].samplingMethod` | No | Admission method or ordered method list for this target. All endpoints support `random` and `perBearerKey`. Chat Completions, Responses, and Messages also support `promptCacheKey` and `firstMessageHash`. Defaults to `random`. |
 | `shadows[].cancelOnClientDisconnect` | No | When `true`, cancels this target if the primary request context is canceled. Defaults to `false`. |
@@ -282,6 +284,45 @@ support `random` and `perBearerKey` sampling only. Shadow targets must be model 
 section as the primary model. The gateway rewrites the request `model` field to
 the shadow target and marks the replay with `NVCF-Shadow: true` so shadow
 requests do not recursively shadow.
+
+A shadow copy carries the caller's credential headers. Every caller of the
+primary model must be able to invoke the target function with the credential
+header it sent.
+
+Target types accept different credential headers. A target invoked through the
+invocation service reads only `Authorization`, and the gateway removes
+`X-Api-Key` before forwarding, see [Mapping Config](#mapping-config). An LLM
+Gateway target (`functionType: LLM`) also accepts `X-Api-Key` on Messages. A
+Messages request that authenticates only with `x-api-key` can therefore succeed
+on an LLM Gateway primary while its copy to an invocation service target
+returns `401`, even when the account can invoke both functions.
+
+A public function can be invoked directly by any caller, not only through
+shadow copies. Before making a shadow target public, check that direct access
+is acceptable for that function.
+
+If a caller cannot invoke the target, the upstream refuses that copy. The
+refusal happens after dispatch, so it does not increment
+`nvcf_ai_api_gateway_shadow_requests_dropped_total`, and a `4xx` status does
+not appear in 5xx views. The shadow replay server metric records every copy:
+series with `nvcf_shadow="true"` carry the target in `openai_model_name`, the
+target function in `function_id`, and the replay handler's final status in
+`http_response_status_code`. That status is the upstream status or a local
+one: `504` when the shadow timeout expires, `503` or `410` when the target is
+offline or past end of life, `502` when the proxy fails, and `499` when
+`cancelOnClientDisconnect` cancels the copy before the upstream response
+headers arrive. A target model missing from the
+mapping section gives a local `404` without the target labels.
+
+Investigate `401`, `403`, and `404`: they usually mean that callers cannot
+invoke the target with the credential they sent. This query lists them by
+target:
+
+```promql
+sum by (openai_model_name, function_id, http_response_status_code) (
+  rate(http_server_request_duration_seconds_count{nvcf_shadow="true", http_response_status_code=~"401|403|404"}[15m])
+)
+```
 
 Each `shadows` entry has its own `percentage`, `samplingMethod`, and
 `cancelOnClientDisconnect` policy. The gateway evaluates each target against
@@ -447,6 +488,46 @@ Only the request is rewritten. On `/v1/chat/completions` the LLM Gateway echoes
 the model it was given, so the `model` field of the response, and of every
 streamed chunk, carries `functionID/modelName` back to the caller.
 `/v1/responses` and `/v1/embeddings` return the public model name instead.
+
+To keep the function ID out of a model's responses, set `overrideName` on it:
+
+```yaml
+v2config:
+  openai:
+    host: api.example.com
+    chatCompletions:
+      meta_llama-3_3-70b:
+        modelName: meta/llama-3.3-70b
+        functionID: 00000000-0000-0000-0000-000000000001
+        functionType: LLM
+        overrideName: meta/llama-3.3-70b
+```
+
+The request does not change: it still reaches the LLM Gateway as
+`functionID/modelName`. Every response body for the model, streamed or not, is
+filtered on its way to the caller:
+
+- `functionID/modelName`, also with every `/` sent as `\/`, becomes `overrideName`.
+- Any other `functionID`, for example in a relayed upstream error message, also
+  becomes `overrideName`. A path like `functions/<id>/versions/<vid>` reads
+  `functions/<overrideName>/versions/<vid>`; version IDs are not hidden.
+- `overrideName` goes in escaped for a JSON string. Matching ignores ASCII case.
+- Only LLM models in `openai` sections accept the field, and their `functionID`
+  must be a UUID, since it is replaced anywhere in the body, model output included.
+- `tooManyRequestsMessage`, appended to a 429, is filtered too.
+- Matching is on the raw bytes: `\uXXXX` escapes are not decoded. Common JSON
+  encoders do not escape UUID characters. In a model name, `&`, `<` and `>`
+  match only as `\u0026`, `\u003c` and `\u003e`, the form Go's encoder
+  writes, so `modelName: a&b` sent back as `<id>/a&b` reads `overrideName/a&b`.
+- Streamed events are not delayed. The response has no `Content-Length`,
+  `Content-Digest` or `Repr-Digest`, since the body changes.
+- The gateway asks the LLM Gateway for `Accept-Encoding: identity`, so the
+  response reaches the caller uncompressed. An encoded upstream response that
+  cannot be filtered gets 502 instead of passing through.
+- Response headers are not filtered. Models without `functionType: LLM` go to
+  NVCF directly and cannot be filtered.
+- A gateway image without the field ignores it, so the ID shows until the image
+  is updated.
 
 `function-id`, `function-version-id`, and `nvcf-function-id` are stripped from
 these requests. The LLM Gateway resolves the function from the model, so the
@@ -742,6 +823,37 @@ Config reloads refresh metadata. Invalid configuration keeps the last accepted
 snapshot. Metadata advertises configured values only; it adds no upstream
 lookup or limit enforcement. Anthropic-shaped discovery keeps its existing
 schema, including for aliases shared with OpenAI sections.
+
+Some catalogs that poll `/v1/models` validate each entry against a strict
+schema and reject the OpenAI-specific keys. For such a host, set
+`modelDiscoveryFormat: minimal` under `openai`:
+
+```yaml
+v2config:
+  openai:
+    host: api.example.com
+    modelDiscoveryFormat: minimal
+```
+
+| `modelDiscoveryFormat` | `/v1/models` and `/v1/models/{model}` |
+| --- | --- |
+| `openai` (default) | OpenAI shape: `object`, `owned_by` and, for native-protocol aliases, `supported_endpoints`, plus `modelInfoFields`. The list has `"object": "list"`. |
+| `minimal` | Each entry has only `id`, `created` and its `modelInfoFields`. The list has only `data`. |
+
+Anthropic-shaped discovery is the same in both formats.
+
+The `minimal` format applies to every client of `openai.host`, and OpenAI
+client libraries that require `object` and `owned_by` can fail to read the
+model list. A mapping config has one `openai.host`, so serve catalog feeds from
+a separate gateway deployment. Without `supported_endpoints`, a model served
+only on a native protocol (Messages, decisions or System One) looks like a chat
+model, so that deployment should list only models that accept chat
+completions. `created` keeps its fixed value and stays reserved.
+
+A gateway image without this setting ignores the key and keeps the OpenAI
+shape, while the chart still accepts it. The chart's default image is its
+`appVersion`. If that version predates the setting, set
+`vanityGateway.image.tag` to a gateway version that has it.
 
 ### Private Models
 
@@ -1062,6 +1174,14 @@ apigw
 
 ## Health and Metrics
 
+`nvcf_vanity_gateway_caller_request_ids_replaced_total` counts caller request
+IDs replaced by this gateway, with `reason="too_long"` or
+`reason="invalid_character"`. Both series start at zero. Missing and empty IDs
+generate UUIDs without incrementing the counter. Valid IDs are retained and do
+not increment it. When Vanity replaces an ID, LLM accepts the generated UUID;
+only Vanity counts that replacement. Direct requests to LLM are counted there.
+Only the first `X-Request-Id` header value is checked.
+
 ```shell
 curl -v localhost:10081/health
 curl -v -H 'Host: api.example.com' localhost:10081/health
@@ -1155,6 +1275,10 @@ Gateway server metric (`http_server_request_duration_seconds`) and as the
 - `gateway_proxy_error`: another ReverseProxy ErrorHandler failure (`502`).
 - `upstream_status`: a non-2xx status passed through from the upstream,
   including `429` responses whose body the gateway rewrites.
+- `upstream_overloaded`: an upstream `529` returned as `429` on an
+  `overloadAs429` route. Every `529` is rewritten, because the upstream does
+  not say why it sent it, so error monitors on these routes must count this
+  outcome, not only 5xx or `upstream_status`.
 
 Responses with a labeled outcome also carry an `NVCF-Error-Source` header with
 the same value. Some non-2xx responses are not labeled and have no header (router
@@ -1162,7 +1286,8 @@ the same value. Some non-2xx responses are not labeled and have no header (route
 mean the response was successful or came from the upstream. Any
 `NVCF-Error-Source` header sent by the upstream is removed first. Shadow replays
 never set this error-origin label. Their telemetry context and metric labeler
-are isolated from the primary request. Status codes and bodies are unchanged.
+are isolated from the primary request. The label itself does not change status
+codes or bodies.
 Because the metric label set depends on the response status, the label values
 cannot be pre-initialized on the first scrape.
 

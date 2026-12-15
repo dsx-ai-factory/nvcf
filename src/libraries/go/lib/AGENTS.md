@@ -22,6 +22,7 @@ The package roots under `pkg/` are:
 - `pkg/oauth/` - OAuth and JWT handling with JWKS caching
 - `pkg/otel/` - OpenTelemetry integration
 - `pkg/otelconfig/` - OpenTelemetry collector config rendering and backend config templates
+- `pkg/requestid/` - Caller request ID validation shared by gateways
 - `pkg/secret/` - Secret management and file fetching
 - `pkg/types/` - Type definitions and configuration
 - `pkg/version/` - Version utilities

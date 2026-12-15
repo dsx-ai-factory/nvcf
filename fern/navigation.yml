@@ -193,6 +193,9 @@ navigation:
     - page: CSP End-to-End Example
       path: ../docs/self-managed/csp-end-to-end-example-installation.md
       slug: csp-end-to-end-example
+    - page: Upgrading API Keys
+      path: ../docs/self-managed/api-keys-upgrade.md
+      slug: upgrading-api-keys
   - section: Configuration
     skip-slug: true
     contents:
@@ -229,6 +232,9 @@ navigation:
     - page: Third-Party Registries
       path: ../docs/self-managed/third-party-registries.md
       slug: third-party-registries
+    - page: Registry Validation
+      path: ../docs/self-managed/registry-validation.md
+      slug: registry-validation
     - page: Registry Allowlist
       path: ../docs/self-managed/registry-allowlist.md
       slug: registry-allowlist

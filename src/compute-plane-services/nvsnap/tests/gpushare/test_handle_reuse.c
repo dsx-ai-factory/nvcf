@@ -80,7 +80,7 @@ static int nseen;
 static CUdeviceptr map_at(CUmemGenericAllocationHandle h)
 {
     CUdeviceptr va;
-    CUmemAccessDesc d = { { CU_MEM_LOCATION_TYPE_DEVICE, dev }, CU_MEM_ACCESS_FLAGS_PROT_READWRITE };
+    CUmemAccessDesc d = { { .type = CU_MEM_LOCATION_TYPE_DEVICE, .id = dev }, CU_MEM_ACCESS_FLAGS_PROT_READWRITE };
     CK(cuMemAddressReserve(&va, SIZE, 0, 0, 0));
     CK(cuMemMap(va, SIZE, 0, h, 0));
     CK(cuMemSetAccess(va, SIZE, &d, 1));

@@ -92,7 +92,7 @@ func (h *MessagesHandlers) ServeMessages(ec echo.Context) error {
 			if err := setSessionAffinity(reqCtx, sessionAffinitySourceHeader, sessionID); err != nil {
 				return err
 			}
-		} else if sessionID := c.Request().Header.Get("x-claude-code-session-id"); sessionID != "" {
+		} else if sessionID := strings.TrimSpace(c.Request().Header.Get("x-claude-code-session-id")); sessionID != "" {
 			if err := setSessionAffinity(reqCtx, requestctx.SessionSourceClaudeCodeHeader, sessionID); err != nil {
 				return err
 			}

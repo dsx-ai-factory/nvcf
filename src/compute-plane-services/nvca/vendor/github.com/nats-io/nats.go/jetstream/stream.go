@@ -1,4 +1,4 @@
-// Copyright 2022-2025 The NATS Authors
+// Copyright 2022-2026 The NATS Authors
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"sync/atomic"
 	"time"
 
 	"github.com/nats-io/nats.go"
@@ -121,6 +122,18 @@ type (
 		// If consumer does not exist, ErrConsumerNotFound is returned.
 		UnpinConsumer(ctx context.Context, consumer string, group string) error
 
+		// ResetConsumer resets a consumer's delivery state without deleting
+		// and recreating it. The consumer is reset to deliver from
+		// ack_floor + 1.
+		ResetConsumer(ctx context.Context, consumer string) (*ConsumerResetResponse, error)
+
+		// ResetConsumerToSequence resets a consumer's delivery state to the
+		// given stream sequence. The seq must be compatible with the
+		// consumer's DeliverPolicy (e.g. for DeliverByStartSequencePolicy,
+		// seq must be >= OptStartSeq). If incompatible,
+		// ErrConsumerInvalidReset is returned.
+		ResetConsumerToSequence(ctx context.Context, consumer string, seq uint64) (*ConsumerResetResponse, error)
+
 		// CreateOrUpdatePushConsumer creates a push consumer on a given stream with
 		// given config. If consumer already exists, it will be updated (if
 		// possible). Consumer interface is returned, allowing to consume messages.
@@ -157,7 +170,7 @@ type (
 
 	stream struct {
 		name string
-		info *StreamInfo
+		info atomic.Pointer[StreamInfo]
 		js   *jetStream
 	}
 
@@ -216,6 +229,29 @@ type (
 	consumerPauseApiResponse struct {
 		apiResponse
 		ConsumerPauseResponse
+	}
+
+	consumerResetRequest struct {
+		Seq uint64 `json:"seq,omitempty"`
+	}
+
+	// ConsumerResetResponse contains the result of a consumer reset operation.
+	// It carries the updated ConsumerInfo together with the stream sequence the
+	// server actually reset the consumer to.
+	//
+	// The embedded *ConsumerInfo is guaranteed non-nil on a successful response;
+	// the helper returns ErrConsumerResetResponseEmpty if the server omits it.
+	ConsumerResetResponse struct {
+		*ConsumerInfo
+		// ResetSeq is the stream sequence the consumer was reset to. When
+		// ResetConsumer is called without an explicit sequence, this is the
+		// server-resolved value (typically ack_floor + 1).
+		ResetSeq uint64 `json:"reset_seq"`
+	}
+
+	consumerResetApiResponse struct {
+		apiResponse
+		ConsumerResetResponse
 	}
 
 	// GetMsgOpt is a function setting options for [Stream.GetMsg]
@@ -442,6 +478,9 @@ func (s *stream) Info(ctx context.Context, opts ...StreamInfoOpt) (*StreamInfo, 
 			}
 			return nil, resp.Error
 		}
+		if resp.StreamInfo == nil {
+			return nil, ErrInvalidJetStreamResponse
+		}
 		info = resp.StreamInfo
 		var total int
 		if resp.Total != 0 {
@@ -457,7 +496,7 @@ func (s *stream) Info(ctx context.Context, opts ...StreamInfoOpt) (*StreamInfo, 
 			info.State.Subjects = nil
 			// we don't want to store subjects in cache
 			cached := *info
-			s.info = &cached
+			s.info.Store(&cached)
 			info.State.Subjects = subjectMap
 			break
 		}
@@ -470,7 +509,7 @@ func (s *stream) Info(ctx context.Context, opts ...StreamInfoOpt) (*StreamInfo, 
 // This method does not perform any network requests. The cached
 // StreamInfo is updated on every call to Info and Update.
 func (s *stream) CachedInfo() *StreamInfo {
-	return s.info
+	return s.info.Load()
 }
 
 // Purge removes messages from a stream. It is a destructive operation.
@@ -536,7 +575,9 @@ func (s *stream) getMsg(ctx context.Context, mreq *apiMsgGetRequest) (*RawStream
 	var gmSubj string
 
 	// handle direct gets
-	if s.info.Config.AllowDirect {
+	info := s.info.Load()
+	allowDirect := info != nil && info.Config.AllowDirect
+	if allowDirect {
 		if mreq.LastFor != "" {
 			gmSubj = fmt.Sprintf(apiDirectMsgGetLastBySubjectT, s.name, mreq.LastFor)
 			r, err := s.js.apiRequest(ctx, gmSubj, nil)
@@ -565,6 +606,9 @@ func (s *stream) getMsg(ctx context.Context, mreq *apiMsgGetRequest) (*RawStream
 			return nil, ErrMsgNotFound
 		}
 		return nil, resp.Error
+	}
+	if resp.Message == nil {
+		return nil, ErrInvalidJetStreamResponse
 	}
 
 	msg := resp.Message
@@ -824,4 +868,15 @@ func (s *consumerLister) consumerNames(ctx context.Context, stream string) ([]st
 // If consumer does not exist, ErrConsumerNotFound is returned.
 func (s *stream) UnpinConsumer(ctx context.Context, consumer string, group string) error {
 	return unpinConsumer(ctx, s.js, s.name, consumer, group)
+}
+
+// ResetConsumer resets a consumer's delivery state. See [Stream.ResetConsumer].
+func (s *stream) ResetConsumer(ctx context.Context, consumer string) (*ConsumerResetResponse, error) {
+	return resetConsumer(ctx, s.js, s.name, consumer, 0)
+}
+
+// ResetConsumerToSequence resets a consumer's delivery state to the given
+// stream sequence. See [Stream.ResetConsumerToSequence].
+func (s *stream) ResetConsumerToSequence(ctx context.Context, consumer string, seq uint64) (*ConsumerResetResponse, error) {
+	return resetConsumer(ctx, s.js, s.name, consumer, seq)
 }

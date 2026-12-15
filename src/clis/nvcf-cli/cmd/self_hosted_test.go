@@ -26,7 +26,34 @@ import (
 	"github.com/spf13/viper"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"nvcf-cli/internal/selfhosted/progress"
 )
+
+func TestLocalEndpointDerivationRejectsMalformedAddresses(t *testing.T) {
+	for _, value := range []string{"http://[", "relative-path"} {
+		assert.Equal(t, value, deriveSiblingHTTPServiceURL(value, "sis"))
+		assert.Equal(t, value, deriveNATSURL(value))
+		_, ok := localEndpointDefaultsFromICMSURL(value)
+		assert.False(t, ok)
+	}
+}
+
+func TestLocalEndpointDefaultsHonorExplicitNATSOverride(t *testing.T) {
+	t.Setenv("NVCF_NATS_URL", "nats://fixture.example.invalid:4222")
+	assert.Equal(t, "nats://fixture.example.invalid:4222", resolveNATSURL("", "http://sis.example.invalid"))
+	endpoints := resolveNVCAEndpointValues("local", "", "", "http://sis.example.invalid", "")
+	assert.Equal(t, "nats://fixture.example.invalid:4222", endpoints.NATSURL)
+	original := selfHostedEnv
+	t.Cleanup(func() { selfHostedEnv = original })
+	selfHostedEnv = "staging"
+	t.Setenv("API_KEYS_SERVICE_URL", "keep-fixture")
+	applyLocalEndpointDefaults("http://sis.localhost")
+	assert.Equal(t, "keep-fixture", os.Getenv("API_KEYS_SERVICE_URL"))
+	t.Setenv("CLI_FIXTURE_EMPTY_DEFAULT", "original")
+	setEnvDefault("CLI_FIXTURE_EMPTY_DEFAULT", "")
+	assert.Equal(t, "original", os.Getenv("CLI_FIXTURE_EMPTY_DEFAULT"))
+}
 
 func TestSelfHosted_RegisteredOnRoot(t *testing.T) {
 	cmd, _, err := rootCmd.Find([]string{"self-hosted"})
@@ -239,6 +266,15 @@ func TestResolveRegisterEndpointValues_LocalSplitKeepsExplicitExternalDomain(t *
 	assert.Equal(t, "nats://nats.custom-control.test:4222", got.NATSURL)
 }
 
+func TestTTYRendererStartedEmitLifecycle(t *testing.T) {
+	var output bytes.Buffer
+	renderer := progress.NewTTYRenderer(&output, progress.ModelOpts{})
+	// Start runs Bubble Tea's terminal input loop and requires /dev/tty, which
+	// is unavailable in this headless unit-test environment. Exercise the
+	// supported cleanup path for a renderer that was never started instead.
+	require.NoError(t, renderer.Close())
+}
+
 func TestResolveRegisterEndpointValues_LocalSplitUsesControlPlaneEnvOverrides(t *testing.T) {
 	t.Setenv("CONTROL_PLANE_DOMAIN", "nvcf-control-plane.internal")
 	t.Setenv("CONTROL_PLANE_HTTP_PORT", "19080")
@@ -269,4 +305,27 @@ func TestResolveRegisterEndpointValues_NonLocalSplitPreservesExplicitEndpoints(t
 	assert.Equal(t, "https://sis.example.com", got.ICMSServiceURL)
 	assert.Equal(t, "https://reval.example.com", got.ReValServiceURL)
 	assert.Equal(t, "nats://nats.example.com:4222", got.NATSURL)
+}
+
+func TestSelfHostedInputHelpersEmptyAndTypedValues(t *testing.T) {
+	assert.Equal(t, []string{"alpha", "beta", "gamma"}, splitAndTrim(" , \talpha \t,\tbeta, gamma, ,"))
+	assert.Empty(t, splitAndTrim(" \t, ,"))
+	assert.Empty(t, stringMapValue(nil, "name"))
+	assert.Empty(t, stringMapValue(map[string]any{}, "name"))
+	assert.Empty(t, stringMapValue(map[string]any{"name": 42}, "name"))
+	assert.Equal(t, "fixture", stringMapValue(map[string]any{"name": "fixture"}, "name"))
+	previous := selfHostedEnv
+	t.Cleanup(func() { selfHostedEnv = previous })
+	selfHostedEnv = "local"
+	for _, name := range []string{"NVCF_BASE_HTTP_URL", "NVCF_INVOKE_URL", "API_KEYS_SERVICE_URL", "API_KEYS_ADMIN_SERVICE_URL", "API_HOST", "INVOKE_HOST", "API_KEYS_HOST", "EVENT_LEDGER_URL", "EVENT_LEDGER_HOST"} {
+		// Record the original value for cleanup before testing an absent variable.
+		t.Setenv(name, "")
+		require.NoError(t, os.Unsetenv(name))
+	}
+	applyLocalEndpointDefaults("http://sis.fixture.localhost:8080")
+	assert.NotEmpty(t, os.Getenv("NVCF_BASE_HTTP_URL"))
+	assert.NotEmpty(t, os.Getenv("EVENT_LEDGER_HOST"))
+	before := os.Getenv("NVCF_BASE_HTTP_URL")
+	applyLocalEndpointDefaults("http://sis.other.localhost:8080")
+	assert.Equal(t, before, os.Getenv("NVCF_BASE_HTTP_URL"), "explicit settings must be retained")
 }

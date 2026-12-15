@@ -650,6 +650,10 @@ func TestPostStageTransitionEvent(t *testing.T) {
 			// the POST verb here is used for consistency with the API
 			// and has no bearing on the routing of a request at this level
 			req := NewRequestWithLogger("POST", "/v1/ledger/versions/93787d8a-0a60-4f44-b121-572d2fae61c6/instances/93787d8a-0a60-4f44-b121-572d2fae61c6", reader, logger)
+			req = mux.SetURLVars(req, map[string]string{
+				"functionVersionId": "93787d8a-0a60-4f44-b121-572d2fae61c6",
+				"instanceId":        "93787d8a-0a60-4f44-b121-572d2fae61c6",
+			})
 
 			rr := httptest.NewRecorder()
 
@@ -668,6 +672,51 @@ func TestPostStageTransitionEvent(t *testing.T) {
 				events := publisher.GetEvents()
 				assert.Equal(t, 1, len(events))
 			}
+		})
+	}
+}
+
+func TestPostStageTransitionEventRejectsBodyOutsideRoute(t *testing.T) {
+	const routeID = "93787d8a-0a60-4f44-b121-572d2fae61c6"
+	const otherID = "0f3c9a52-7d0e-4c1b-9a43-5f7c2e1d8b60"
+	body := func(versionID, instanceID string) string {
+		return fmt.Sprintf(`{
+		  "ncaId": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+		  "functionId": "93787d8a-0a60-4f44-b121-572d2fae61c6",
+		  "functionVersionId": %q,
+		  "instanceId": %q,
+		  "event": "pending",
+		  "eventType": "route_binding",
+		  "timestamp": "2025-01-09T18:34:37.810129+00:00",
+		  "details": {"instanceId": "route_binding"}
+		}`, versionID, instanceID)
+	}
+	tests := []struct {
+		name     string
+		postData string
+		urlVars  map[string]string
+	}{
+		{name: "function version differs", postData: body(otherID, routeID),
+			urlVars: map[string]string{"functionVersionId": routeID, "instanceId": routeID}},
+		{name: "instance differs", postData: body(routeID, otherID),
+			urlVars: map[string]string{"functionVersionId": routeID, "instanceId": routeID}},
+		{name: "route variables missing", postData: body(routeID, routeID), urlVars: map[string]string{}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			logger := testutils.InitTestLogger(t)
+			publisher := testutils.NewTestPublisher()
+			httpConfig := config.DefaultHTTPConfig()
+			server := NewServer((&PassFixture{}).InitConns(), logger, publisher, testutils.InitTestVersion(t), &httpConfig, config.GetDefaultPaginationConfig(), config.StatsConfig{})
+
+			req := NewRequestWithLogger("POST", "/v1/ledger/versions/"+routeID+"/instances/"+routeID, strings.NewReader(tt.postData), logger)
+			req = mux.SetURLVars(req, tt.urlVars)
+			rr := httptest.NewRecorder()
+
+			server.PostStageTransitionEvent(rr, req)
+
+			assert.Equal(t, http.StatusBadRequest, rr.Code)
+			assert.Empty(t, publisher.GetEvents())
 		})
 	}
 }

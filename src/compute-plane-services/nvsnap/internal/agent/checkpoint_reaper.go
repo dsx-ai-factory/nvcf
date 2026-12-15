@@ -125,7 +125,8 @@ func (a *Agent) retirableCheckpoints(ctx context.Context, pods []corev1.Pod, now
 }
 
 // retirableCachedirCaptures returns the cachedir captures under the
-// agent's checkpoint directory to retire (criu_fallback.go): those no
+// agent's checkpoint directory to retire (criu_fallback.go): any from
+// when the cachedir was HOME, and those no
 // cachedir record names, older than checkpointRetireAge and seeding no pod
 // on this node. A record whose configuration CRIU serves again, or whose
 // group record is gone, is deleted first: its captures are never seeded
@@ -184,7 +185,16 @@ func (a *Agent) retirableCachedirCaptures(ctx context.Context, pods []corev1.Pod
 	var out []string
 	for _, e := range ents {
 		id := e.Name()
-		if !e.IsDir() || !strings.HasPrefix(id, webhook.FallbackCapturePrefix) || named[id] {
+		if !e.IsDir() || !strings.HasPrefix(id, webhook.FallbackCapturePrefix) {
+			continue
+		}
+		// From when the cachedir was HOME: it may hold credentials, and is
+		// never served or seeded (validCachedirCapture), named or not.
+		if man, err := readCachedirManifest(filepath.Join(a.config.CheckpointDir, id)); err == nil && man.Format != cachedirFormat {
+			out = append(out, id)
+			continue
+		}
+		if named[id] {
 			continue
 		}
 		if info, err := e.Info(); err == nil && now.Sub(info.ModTime()) > checkpointRetireAge {
@@ -196,8 +206,20 @@ func (a *Agent) retirableCachedirCaptures(ctx context.Context, pods []corev1.Pod
 
 // reapCheckpoints retires this node's dead checkpoints and their L2 copies.
 func (a *Agent) reapCheckpoints(ctx context.Context, pods []corev1.Pod, now time.Time) {
+	// Records first (record_retire.go): what a retired record named is
+	// unnamed for the sweep below.
+	freeing := false
+	if records, err := a.kubeClient.CoreV1().ConfigMaps(a.criuFailedNamespace()).List(ctx,
+		metav1.ListOptions{LabelSelector: "app.kubernetes.io/managed-by=nvsnap"}); err != nil {
+		a.log.WithError(err).Warn("record retirement: cannot list the records; retiring none this sweep")
+	} else {
+		a.retireIdleRecords(ctx, records.Items, now)
+		// What the idle pass retired is no longer named, and retireForDisk
+		// counts it among what the reaper is about to free.
+		freeing = a.retireForDisk(ctx, records.Items, pods, now)
+	}
 	age := checkpointRetireAge
-	if a.checkpointDiskLow() {
+	if freeing || a.checkpointDiskLow() {
 		age = pressureRetireAge
 	}
 	// Local space first; the catalog retries after it, within a budget,

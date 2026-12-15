@@ -9,7 +9,7 @@ package agent
 // made fetches from the same node queue for its NICs, and a node that
 // served could not fetch. The pod serves the node's whole checkpoint
 // directory to up to ServeMaxFetchers fetches at once; a fetch names its
-// checkpoint with --prefix. bedrock-peer lists the directory per request,
+// checkpoint with --prefix. nvstor-peer lists the directory per request,
 // so checkpoints that land after the pod started are served too. The
 // node's own fetches run beside the server (rails_jobs.go).
 //
@@ -90,7 +90,7 @@ func railsServePod(cfg RailsConfig, node, hostRoot string, owner *metav1.OwnerRe
 	})
 	c := &pod.Spec.Containers[0]
 	c.Name = "serve"
-	c.Command = []string{"/bin/sh", "-c", railsPodScript(railsMountPath + "/" + railsJobsDir), "bedrock-peer"}
+	c.Command = []string{"/bin/sh", "-c", railsPodScript(railsMountPath + "/" + railsJobsDir), railsPeerBinary}
 	c.Args = []string{"serve", "--root", railsMountPath, "--devices", cfg.devices(),
 		"--port", fmt.Sprint(cfg.port()), "--max-fetchers", fmt.Sprint(cfg.serveMaxFetchers()), "--ready-file", ready}
 	c.ReadinessProbe = &corev1.Probe{
@@ -141,7 +141,21 @@ func (a *Agent) acquireServePod(ctx context.Context, node string, until time.Tim
 		pod, err := pods.Get(ctx, name, metav1.GetOptions{})
 		switch {
 		case apierrors.IsNotFound(err):
-			p := railsServePod(cfg, node, a.checkpointHostDir(), a.railsOwnerOn(ctx, node), until)
+			pcfg := cfg
+			if cfg.resourceNICs() {
+				// Only the NICs free now: a pod asking for more would wait
+				// unschedulable, holding up the restore, for NICs a worker
+				// holds.
+				free, ferr := a.railsFreeNICs(ctx, node)
+				if ferr != nil {
+					return "", fmt.Errorf("%w: count the free %s of node %s: %w", errRailsUnavailable, cfg.NICResource, node, ferr)
+				}
+				if free < 1 {
+					return "", fmt.Errorf("%w: every %s of node %s is requested", errRailsNoNICs, cfg.NICResource, node)
+				}
+				pcfg.NICCount = int(min(free, int64(cfg.NICCount)))
+			}
+			p := railsServePod(pcfg, node, a.checkpointHostDir(), a.railsOwnerOn(ctx, node), until)
 			if _, cerr := pods.Create(ctx, p, metav1.CreateOptions{}); cerr == nil || !apierrors.IsAlreadyExists(cerr) {
 				return name, cerr
 			}
@@ -350,4 +364,91 @@ func podReady(p *corev1.Pod) bool {
 		}
 	}
 	return true
+}
+
+// errRailsNoNICs marks a node whose device-plugin NICs are all requested
+// by its pods (with RailsNICsResource): its rails pod could not schedule,
+// so none is created and the fetch goes on without that node.
+var errRailsNoNICs = fmt.Errorf("%w: no RDMA NIC free", errRailsUnavailable)
+
+// railsNodeUsable reports, with RailsNICsResource, whether node can run a
+// rails pod: it has one that has not ended, or a NIC free for one. A fetch
+// checks every node it needs before creating any pod, so it creates none
+// on a node whose NICs a worker holds, and none elsewhere for a fetch that
+// cannot run. Always nil in the other modes.
+func (a *Agent) railsNodeUsable(ctx context.Context, node string) error {
+	cfg := a.config.Rails
+	if !cfg.resourceNICs() {
+		return nil
+	}
+	pod, err := a.kubeClient.CoreV1().Pods(cfg.Namespace).Get(ctx, railsServePodName(node), metav1.GetOptions{})
+	if err == nil && !podEnded(pod) && pod.DeletionTimestamp == nil {
+		return nil
+	}
+	free, err := a.railsFreeNICs(ctx, node)
+	if err != nil {
+		return fmt.Errorf("%w: count the free %s of node %s: %w", errRailsUnavailable, cfg.NICResource, node, err)
+	}
+	if free < 1 {
+		return fmt.Errorf("%w: every %s of node %s is requested", errRailsNoNICs, cfg.NICResource, node)
+	}
+	return nil
+}
+
+// railsFreeNICs is node's allocatable NICResource less what the pods bound
+// to it request, as the scheduler counts it. Pods being deleted still hold
+// their devices until they are gone, so they count.
+func (a *Agent) railsFreeNICs(ctx context.Context, node string) (int64, error) {
+	name := corev1.ResourceName(a.config.Rails.NICResource)
+	n, err := a.kubeClient.CoreV1().Nodes().Get(ctx, node, metav1.GetOptions{})
+	if err != nil {
+		return 0, err
+	}
+	q, ok := n.Status.Allocatable[name]
+	if !ok {
+		return 0, nil
+	}
+	free := q.Value()
+	pods, err := a.kubeClient.CoreV1().Pods("").List(ctx, metav1.ListOptions{FieldSelector: "spec.nodeName=" + node})
+	if err != nil {
+		return 0, err
+	}
+	for i := range pods.Items {
+		p := &pods.Items[i]
+		if p.Spec.NodeName != node || podEnded(p) {
+			continue
+		}
+		free -= podResourceRequest(p, name)
+	}
+	return max(free, 0), nil
+}
+
+// podResourceRequest is what pod requests of an extended resource, as the
+// scheduler counts it: its containers and sidecars together, or, if more,
+// an init container's request with the sidecars started before it (they
+// run alongside it).
+func podResourceRequest(pod *corev1.Pod, name corev1.ResourceName) int64 {
+	of := func(c *corev1.Container) int64 {
+		if q, ok := c.Resources.Requests[name]; ok {
+			return q.Value()
+		}
+		if q, ok := c.Resources.Limits[name]; ok {
+			return q.Value()
+		}
+		return 0
+	}
+	var sum, initMax, sidecars int64
+	for i := range pod.Spec.Containers {
+		sum += of(&pod.Spec.Containers[i])
+	}
+	for i := range pod.Spec.InitContainers {
+		c := &pod.Spec.InitContainers[i]
+		if c.RestartPolicy != nil && *c.RestartPolicy == corev1.ContainerRestartPolicyAlways {
+			sum += of(c)
+			sidecars += of(c)
+			continue
+		}
+		initMax = max(initMax, of(c)+sidecars)
+	}
+	return max(sum, initMax)
 }

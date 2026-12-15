@@ -121,6 +121,10 @@ func TestReason(t *testing.T) {
 		"group checkpoint s2: 2 of 2 members failed: ns/a: the workload exited during the capture; ns/b: " +
 			"the kernel reported a GPU fault during the capture: Xid 137 on 0008:06:00": "gpu_xid",
 		"group checkpoint s3: the workload stopped making progress after resume: ns/a: container engine restarted": "resume_stalled",
+		// The GPU tool's memory guard: its text names gpushare too.
+		"group checkpoint s4: 1 of 1 members failed: ns/w-0: 500 Internal Server Error: checkpoint failed: CRIU dump failed (criu-v2): " +
+			"gpushare suspend: nvsnap-gpu-suspend suspend: exit status 1: pid=665 refused: the checkpoint would copy 61440 MiB of GPU memory " +
+			"into host memory, over the container's 59392 MiB headroom": "host_memory",
 		// Its text names gpushare too; the stall is the class.
 		"gpushare: the workload stopped making progress after resume: pid 811 of the gpushare members ended": "resume_stalled",
 	} {

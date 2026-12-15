@@ -376,10 +376,6 @@ type Mutator struct {
 	// Job runs within it.
 	AgentPlacement AgentPlacement
 
-	// SkipUnusedInits lets a group restore's placeholders skip the init
-	// containers that fill only volumes no restored process uses, as the
-	// group's capture recorded them (unused_volumes.go).
-	SkipUnusedInits bool
 	// DynamoNamespace is the fixed Dynamo namespace the webhook gives
 	// every Dynamo component whose etcd and NATS are its instance's own
 	// (dynamo.go). Empty leaves the operator's.
@@ -387,6 +383,19 @@ type Mutator struct {
 	// DynamoLeaseTTL, in seconds, is the etcd lease TTL (ETCD_LEASE_TTL)
 	// those components get unless they set one; 0 leaves Dynamo's default.
 	DynamoLeaseTTL int
+	// KeepsDynamoNamespace reports a Dynamo component that keeps its own
+	// Dynamo namespace and prefix (dynamoNamespacePatches):
+	// with the agent's identity restore on, every component that registers
+	// in an etcd it names, worker and frontend alike, so a worker restored
+	// as itself and the frontend that routes to it never resolve
+	// differently. Nil: none does.
+	KeepsDynamoNamespace func(pod *corev1.Pod) bool
+	// KeepsDynamoIdentity reports, among the components that keep their
+	// Dynamo namespace, a worker the agent's identity restore captures
+	// alone with its registry identity: it keeps its own lease TTL too.
+	// Every other one gets DynamoLeaseTTL, so a capture that freezes it
+	// does not let its lease expire. Nil: none does.
+	KeepsDynamoIdentity func(pod *corev1.Pod) bool
 	// CaptureLivenessBudget, in seconds, is the silence the liveness
 	// probes of a pod a capture may freeze are widened to tolerate, so the
 	// freeze does not get the pod restarted (liveness.go); 0 leaves probes
@@ -489,7 +498,9 @@ type Mutator struct {
 	// CRIUGroups returns the complete group capture recorded under a
 	// configuration key (criu_group.go). Nil: multi-pod instances are not
 	// restored with CRIU.
-	CRIUGroups func(ctx context.Context, namespace, cacheURI string) (CRIUGroup, bool)
+	// processConfig is the pod's (ProcessConfig): a configuration with an
+	// identity pool restores only from a slot of the same one.
+	CRIUGroups func(ctx context.Context, namespace, cacheURI, processConfig string) (CRIUGroup, bool)
 	// CRIUFallback returns why a configuration CRIU cannot serve falls
 	// back to the caches, and the cachedir capture of the pod's rank
 	// (criu_fallback.go). Nil: none does.
@@ -498,6 +509,10 @@ type Mutator struct {
 	// capture records under checkpointstore.CRIUScopeMetaKey. Nil: the
 	// scope is the namespace itself.
 	CRIUScope func(ctx context.Context, namespace string) (string, error)
+	// SameTenant reports whether pods in namespace podNS may restore a
+	// rootfs or cachedir capture taken in namespace captureNS
+	// (restore_scope.go). Nil: only captures of the pod's own namespace.
+	SameTenant func(ctx context.Context, podNS, captureNS string) (bool, error)
 
 	// CRIUGroupAdmits reports whether pod's instance of several ranks can
 	// restore as a group, and why not: a group restore needs every rank to
@@ -619,6 +634,9 @@ func (m *Mutator) Mutate(ctx context.Context, pod *corev1.Pod) ([]PatchOp, error
 	if m.Backend == nil {
 		return nil, errors.New("webhook: Mutator.Backend is nil")
 	}
+	// One shared-Dynamo-namespace decision for the whole admission
+	// (dynamo_shared_namespace.go).
+	ctx = withSharedNamespaceDecision(ctx, pod)
 	if pod.Labels[InjectLabel] == InjectDisabled {
 		m.logger().WithField("pod", pod.Namespace+"/"+pod.Name).
 			Info("nvsnap.io/inject=false; admitting pod unchanged")
@@ -669,7 +687,9 @@ func (m *Mutator) Mutate(ctx context.Context, pod *corev1.Pod) ([]PatchOp, error
 	}
 	injectPatches = append(injectPatches, m.debugEnvPatches(pod)...)
 	injectPatches = append(injectPatches, m.dynamoNamespacePatches(ctx, pod)...)
+	injectPatches = append(injectPatches, m.sharedNamespacePatches(ctx, pod)...)
 	injectPatches = append(injectPatches, m.livenessBudgetPatches(ctx, pod)...)
+	injectPatches = append(injectPatches, m.mptcpPatches(ctx, pod)...)
 	injectPatches = append(injectPatches, m.companionToolsPatches(ctx, pod)...)
 	injectPatches = append(injectPatches, m.criuIdentityPatches(ctx, pod)...)
 
@@ -683,7 +703,10 @@ func (m *Mutator) Mutate(ctx context.Context, pod *corev1.Pod) ([]PatchOp, error
 		// A rank of an instance whose group capture exists becomes its
 		// restore placeholder; that carries the model volume too.
 		if gp := m.criuGroupRestorePatches(ctx, pod); gp != nil {
-			return gp, nil
+			// A placeholder keeps its instance's shared Dynamo namespace in
+			// its spec: nvsnap's own checks read it, and a pod under the
+			// original name would keep later pods from sharing it.
+			return mergePatchPlan(append(gp, m.sharedNamespacePatches(ctx, pod)...)), nil
 		}
 		if vp, err := m.modelVolumePatches(ctx, pod); err != nil {
 			m.logger().WithError(err).WithField("pod", election.PodIdentity(pod)).
@@ -770,6 +793,9 @@ func (m *Mutator) Mutate(ctx context.Context, pod *corev1.Pod) ([]PatchOp, error
 		plog.WithField("checkpoint", id).Info("CRIU restore: pod admitted as the restore placeholder")
 		cp = append(cp, m.processConfigPatches(pod)...)
 		cp = append(cp, m.placeholderModelCachePatches(ctx, pod, cp)...)
+		// The shared Dynamo namespace the restore check judged the pod with
+		// (asAdmitted), so the placeholder's spec matches its process.
+		cp = append(cp, m.sharedNamespacePatches(ctx, pod)...)
 		// Not injectPatches: a gpushare restore mounts the checkpoint's
 		// chunk store, not the pod's own empty one.
 		return mergePatchPlan(withPIDReserve(pod, append(cp, vp...))), nil
@@ -800,6 +826,15 @@ func (m *Mutator) Mutate(ctx context.Context, pod *corev1.Pod) ([]PatchOp, error
 	if haveManifest && criuCheckpointID(manifest) != "" {
 		plog.Info("CRIU capture not restored; cold start")
 		return coldStart()
+	}
+	// The restore-from value is the pod author's to write, so the capture
+	// it names must belong to the pod's tenant before any of its trees is
+	// mounted, on the L2 and the L1 path alike.
+	if haveManifest {
+		if why := m.restoreScopeMismatch(ctx, pod, manifest); why != "" {
+			plog.WithField("reason", why).Warn("restore refused: " + why + "; cold start")
+			return coldStart()
+		}
 	}
 	// Dispatch on the AUTHORITATIVE capture method stamped at capture
 	// time (v0.0.56). Fall back to the shape heuristic only for

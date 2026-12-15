@@ -560,3 +560,56 @@ func TestGroupCheckpoint_SendsTheRankNodes(t *testing.T) {
 		})
 	}
 }
+
+// The group's driver tells each member how many GPU members the session
+// has: companions take no part in the fabric, so one worker with its etcd,
+// NATS and frontend is a session of one (the tool's memory guard refuses
+// there as on a single node).
+func TestGroupCheckpoint_SendsTheFabricMembers(t *testing.T) {
+	old := postResumeWatch
+	postResumeWatch = resumeWatchOpts{ReadyWait: 300 * time.Millisecond, Steady: 100 * time.Millisecond, Poll: 20 * time.Millisecond}
+	defer func() { postResumeWatch = old }()
+	for _, tc := range []struct {
+		name      string
+		companion bool
+		want      int
+	}{{"two GPU members", false, 2}, {"one GPU member and a companion", true, 1}} {
+		t.Run(tc.name, func(t *testing.T) {
+			var mu sync.Mutex
+			got := map[string]int{}
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/v1/checkpoint" {
+					var req CheckpointRequest
+					_ = json.NewDecoder(r.Body).Decode(&req)
+					mu.Lock()
+					got[req.PodName] = req.GPUShareFabricMembers
+					mu.Unlock()
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = w.Write([]byte(`{"checkpointId":"c"}`))
+					return
+				}
+				w.WriteHeader(http.StatusNoContent)
+			}))
+			defer srv.Close()
+			u, err := url.Parse(srv.URL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "n1"},
+				Status: corev1.NodeStatus{Addresses: []corev1.NodeAddress{{Type: "InternalIP", Address: u.Hostname()}}}}
+			a, b := memberPod("a", true, 0), memberPod("b", true, 0)
+			a.Spec.NodeName, b.Spec.NodeName = "n1", "n1"
+			cs := fake.NewClientset(node, a, b)
+			ag := &Agent{kubeClient: cs, config: Config{ListenAddr: ":" + u.Port()}}
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			_, _ = ag.groupCheckpoint(ctx, GroupCheckpointRequest{LeaveRunning: true,
+				Members: []CheckpointRequest{{Namespace: "ns", PodName: "a"}, {Namespace: "ns", PodName: "b", Companion: tc.companion}}}, guardLog())
+			mu.Lock()
+			defer mu.Unlock()
+			if got["a"] != tc.want {
+				t.Errorf("GPU member a was sent %d fabric members, want %d (all sent: %v)", got["a"], tc.want, got)
+			}
+		})
+	}
+}

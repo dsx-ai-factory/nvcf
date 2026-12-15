@@ -15,10 +15,22 @@ chart cannot preserve the lifecycle mode from the stack environment.
 
 The bridge packages the exact plugin from the digest-pinned public
 `2.6.3-nv-1.3.7` image as both the original command and the explicit old
-version. It builds the target from repository source. Catalog identities are
-recorded in `/openbao/jwt-plugin-versions.env`, independently of the server
-version. If your stored unversioned digest differs, stop. Your bridge must
-retain that deployment's exact binary instead. A source rebuild is insufficient.
+version. It also packages the exact target plugin of the last published bridge
+release as the explicit previous version. It builds the target from repository
+source. Catalog identities are recorded in `/openbao/jwt-plugin-versions.env`,
+independently of the server version:
+
+- `JWT_PLUGIN_OLD_VERSION`: the pre-bridge legacy plugin.
+- `JWT_PLUGIN_PREVIOUS_VERSION`: the previous published target. Mounts created
+  by that release keep it until you upgrade them, and rollback can return to it.
+- `JWT_PLUGIN_TARGET_VERSION`: the plugin new mounts use.
+
+If your stored unversioned digest differs, stop. Your bridge must retain that
+deployment's exact binary instead. A source rebuild is insufficient.
+
+Deployments that already run a versioned release follow
+[Upgrade From the Previous Target](#upgrade-from-the-previous-target) instead
+of the first bridge rollout.
 
 ## Preflight
 
@@ -276,8 +288,9 @@ server image manifest. Existing mounts stay untouched; the upgrade driver
 owns tuning. Once the stack pins the qualified lifecycle chart and images,
 repeat the normal stack apply in `versioned` mode to check
 idempotence. Test an existing consumer and create a separate test consumer
-before declaring the upgrade complete. Do not revert to `legacy` or `bridge`
-after enabling versioned mount creation.
+before declaring the upgrade complete. Do not revert to `legacy` after
+enabling versioned mount creation. Use `bridge` again only to roll out a new
+target version, as described in the next section.
 
 For a fresh installation, use qualified matching images with
 `openbao.jwtPluginLifecycle.mode=versioned` from the first install. `bridge`
@@ -287,6 +300,49 @@ If an earlier install failed before creating any JWT mounts, the versioned
 deployment preflight accepts an empty inventory only after checking the target
 catalog against the candidate binary. Migrations can then create their first
 mount. Manual `verify`, tuning, and cleanup still reject empty inventories.
+
+## Upgrade From the Previous Target
+
+Use this section when the deployment already runs a versioned release in
+`versioned` mode and the new release changes `JWT_PLUGIN_TARGET_VERSION`. The
+new release's `JWT_PLUGIN_PREVIOUS_VERSION` must equal the target version that
+the running members declare. Otherwise stop and upgrade through the release
+that published that version first.
+
+```bash
+bao_admin sh -ec '. /openbao/jwt-plugin-versions.env; echo "$JWT_PLUGIN_TARGET_VERSION"'
+docker run --rm --entrypoint cat "$BRIDGE_IMAGE" /openbao/jwt-plugin-versions.env
+```
+
+Complete the preflight above. A `versioned` apply cannot roll out a new
+target: its hook refuses members that still serve the previous target, and
+migrations would pin new mounts to a target that no running member has
+registered. Apply the new images in `bridge` mode first:
+
+```bash
+helm upgrade openbao-server "$BRIDGE_CHART" -n vault-system \
+  -f "$RELEASE_VALUES" --set openbao.jwtPluginLifecycle.mode=bridge
+```
+
+The bridge preflight requires the candidate's previous binary to match the
+stored previous catalog digest for every mount that uses it. Rotate every
+member with the checks from [Deploy the Bridge](#deploy-the-bridge). The new
+image registers the target version and keeps the old and previous entries.
+Then [enable migrations](#enable-migrations) in `versioned` mode. Existing
+mounts keep the previous target and new mounts use the new target.
+
+Move existing mounts to the new target in a maintenance window:
+
+```bash
+bao_admin jwt-plugin-lifecycle preflight
+bao_admin jwt-plugin-lifecycle upgrade
+```
+
+Rotate and check every member as described in
+[Pin, Rotate, Then Upgrade](#pin-rotate-then-upgrade), using
+`bao_admin jwt-plugin-lifecycle verify` on each active member. Mounts that
+still run unversioned need `pin-old` and a rotation first; `upgrade` refuses
+them.
 
 ## Rollback During the Window
 
@@ -308,6 +364,21 @@ with the old SHA, and repeat JWT issuance and signature verification. If
 migrations must run, set their `BAO_JWT_PLUGIN_VERSION` environment variable
 to the explicit old version for this window. Restore the target setting before
 resuming upgrade.
+
+If the mounts ran the previous target before the upgrade, return them to it
+instead:
+
+```bash
+bao_admin jwt-plugin-lifecycle rollback-previous
+```
+
+Repeat the checked member rotation. Require configured and running versions to
+equal the previous version, with the previous SHA, and repeat JWT issuance and
+signature verification. Set the migrations `BAO_JWT_PLUGIN_VERSION` to the
+previous version for this window. Keep the server image that carries the
+previous binary; do not return to the earlier image while mounts reference the
+new target.
+
 Do not clear version pins or roll back to a pre-bridge image. Such an image
 lacks the versioned command paths now referenced in storage. OpenBao server
 downgrades and snapshot restore need a separately validated recovery plan.
@@ -325,7 +396,8 @@ The gate rejects old, unversioned, missing, or unexpected configured/running
 versions and running SHA values. Check every member is on the intended image.
 Qualify a later target-only image built with `JWT_INCLUDE_LEGACY=false`.
 It must retain exactly the same target binary and catalog digest as the bridge.
-The target-only image omits old command paths and old registration stanzas.
+The target-only image omits the old and previous command paths and their
+registration stanzas.
 Deploy and rotate it with the same health checks, without changing the target
 plugin version. Keep `openbao.jwtPluginLifecycle.mode=versioned` and use hooks
 so the target-only preflight verifies mounts before the rollout. Verify again
@@ -339,8 +411,8 @@ bao_admin bao plugin list -detailed
 ```
 
 Cleanup rechecks mount state and refuses to deregister entries from a local
-image that still carries the old paths. It removes the explicit old and
-unversioned catalog entries only. Removing declarations first prevents a
+image that still carries the old or previous paths. It removes the explicit
+old, previous, and unversioned catalog entries only. Removing declarations first prevents a
 later restart from registering the old entries again. Never delete binary
 paths from a running container. Retain backups according to your recovery
 policy; rollback to the retired plugin ends after cleanup.
@@ -353,6 +425,12 @@ flowchart LR
   C --> D[Tune target and rotate members]
   D --> E[Validate all mounts and retain rollback window]
   E --> F[Later target-only image]
-  F --> G[Verify then remove old catalog entries]
+  F --> G[Verify then remove old and previous catalog entries]
   D --> C
+  P[Mounts on previous target] --> Q[Bridge mode with previous and new target]
+  Q --> R[Rotate members, then versioned mode]
+  R --> S[Upgrade, rotate, and verify]
+  S --> E
+  S --> T[Rollback to previous and rotate]
+  T --> S
 ```

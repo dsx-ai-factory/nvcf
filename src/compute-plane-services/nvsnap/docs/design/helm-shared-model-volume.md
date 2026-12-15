@@ -271,7 +271,8 @@ not.
    hash>`: the role-neutral configuration hash (image reference, model,
    arguments, cache env, driver major, GPU class, salt). Inside it, one
    directory per ordinal (LeaderWorkerSet worker index, else the
-   StatefulSet ordinal, else 0): the ranks of a group write rank-specific
+   StatefulSet ordinal, else 0; a StatefulSet of independent Dynamo
+   workers gives each pod 0): the ranks of a group write rank-specific
    directories, and the paths they share (Inductor and Triton autotune
    results) differ in content between ranks (measured 2026-09-29), so
    ranks are never merged, only placed side by side.
@@ -288,7 +289,7 @@ not.
    stamps the pod `nvsnap.io/cache-capture`, `nvsnap.io/cache-set=<key>`,
    `nvsnap.io/cache-ordinal=<n>` and `nvsnap.io/cache-group-size=<N>`
    (the group size from the owning LeaderWorkerSet or StatefulSet, 1 for
-   a lone pod). No claim, no volume, no Job. When a stamped pod is Ready
+   a lone pod or a replica of independent Dynamo workers). No claim, no volume, no Job. When a stamped pod is Ready
    and its tree has stopped changing (readiness is not "compiled": a
    worker reports Ready before its torch.compile finishes), the agent on
    its node measures it and annotates the pod `nvsnap.io/cache-rank-

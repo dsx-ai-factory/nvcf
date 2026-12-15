@@ -23,7 +23,9 @@ Set `openbao.jwtPluginLifecycle.mode` for the deployment stage:
   Preflight rejects versioned images before changing the release.
 - `bridge`: checks existing mount compatibility without rewriting the catalog.
   Defers migrations. Keep hooks enabled and rotate every member before enabling
-  versioned mount creation. Upgrades only.
+  versioned mount creation. Upgrades only. Also use it to roll out an image
+  with a new target version; versioned preflight refuses members that still
+  serve the previous target.
 - `versioned`: checks image compatibility and pins new signing mounts to the
   target version from the server image. Use for fresh bridge installations
   and after an existing deployment completes its bridge migration.
@@ -36,7 +38,7 @@ image's version manifest to migrations.
 Publish and qualify the matching bridge server and migrations images before
 advancing chart or stack image pins. Existing deployments need the staged
 [JWT plugin upgrade procedure](../../../docs/self-managed/runbooks/openbao-jwt-plugin-upgrade.md),
-including the explicit old version and a later cleanup release.
+including the explicit old and previous versions and a later cleanup release.
 
 ## Prerequisites
 

@@ -122,7 +122,10 @@ tools/ci/preview-docs --check
 The default preview derives Development-first ordering from `fern/docs.yml`
 in a temporary clone. Generate a hosted preview of the canonical configuration
 as well by setting `DOCS_PREVIEW_CONFIG=fern/docs.yml`. Overrides are used as
-supplied, without reordering or link normalization. Local Fern previews cannot
+supplied, without reordering or link normalization. Set `DOCS_PREVIEW_SOURCE`
+to another checkout to preview its docs with the tooling of the checkout that
+runs `preview-docs`. The pull request preview workflow uses this so that only
+default-branch scripts run with the Fern token. Local Fern previews cannot
 prove remote-ref composition. Verify edition switching, all six tabs, manifest versions,
 changelog links, archives, anchors, downloads, and mobile/light/dark rendering.
 Use an isolated staging instance for indexed search. Record source commits,

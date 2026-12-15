@@ -26,6 +26,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -102,34 +104,134 @@ func countDistinctGPUDevices(pids []int, log *logrus.Entry) int {
 // errNoNvidiaSMI: the node has no nvidia-smi, so no GPU to query.
 var errNoNvidiaSMI = errors.New("no nvidia-smi on this node")
 
-// hostNvidiaSMI runs the host's nvidia-smi with args, with the driver's
-// shared libraries it needs; errNoNvidiaSMI when the node has none.
+// nvidiaSMIRoots are the filesystem roots, seen from the agent, that may
+// hold the node's nvidia-smi, with its path in each: the driver
+// container's root, then the host's.
+var nvidiaSMIRoots = []struct{ root, bin string }{
+	{"/host/run/nvidia/driver", "usr/bin/nvidia-smi"},
+	{"/host", "usr/bin/nvidia-smi"},
+	{"/host", "usr/local/nvidia/bin/nvidia-smi"},
+}
+
+// hostNvidiaSMI runs the host's nvidia-smi with args; errNoNvidiaSMI when
+// the node has none.
+//
+// It runs under the dynamic loader of the root it is found in, with that
+// root's libraries: run by the agent image's loader, it would load the
+// root's libc against the image's loader, and a glibc of another version
+// fails every run (exit 127, "symbol lookup error ... GLIBC_PRIVATE",
+// seen on GB300 nodes whose driver runs in a container).
 func hostNvidiaSMI(args ...string) ([]byte, error) {
-	nvidiaSmi := ""
-	if p, err := exec.LookPath("nvidia-smi"); err == nil {
-		nvidiaSmi = p
+	name, argv, err := nvidiaSMICommand(nvidiaSMIRoots, args)
+	if err != nil {
+		return nil, err
 	}
-	for _, p := range []string{
-		"/host/run/nvidia/driver/usr/bin/nvidia-smi",
-		"/host/usr/bin/nvidia-smi",
-		"/host/usr/local/nvidia/bin/nvidia-smi",
-	} {
-		if _, err := os.Stat(p); err == nil {
-			nvidiaSmi = p
-			break
-		}
-	}
-	if nvidiaSmi == "" {
-		return nil, errNoNvidiaSMI
-	}
-	cmd := exec.Command(nvidiaSmi, args...) //nolint:gosec // a fixed binary path, fixed query arguments
-	cmd.Env = append(os.Environ(),
-		"LD_LIBRARY_PATH="+hostlibs.DriverDir("/host/run/nvidia/driver")+":/usr/local/nvidia/lib64")
+	cmd := exec.Command(name, argv...) //nolint:gosec // a fixed binary path, fixed query arguments
 	out, err := cmd.Output()
 	if err != nil {
-		return nil, fmt.Errorf("%s %s: %w", nvidiaSmi, strings.Join(args, " "), err)
+		return nil, fmt.Errorf("%s %s: %w", name, strings.Join(argv, " "), err)
 	}
 	return out, nil
+}
+
+// nvidiaSMICommand is the command that runs the first nvidia-smi found in
+// roots with args, under its root's loader; else the agent image's own
+// nvidia-smi, run directly.
+func nvidiaSMICommand(roots []struct{ root, bin string }, args []string) (string, []string, error) {
+	for _, r := range roots {
+		bin := resolveInRoot(r.root, r.bin)
+		if fi, err := os.Stat(bin); bin == "" || err != nil || !fi.Mode().IsRegular() {
+			continue
+		}
+		loader := rootLoader(r.root)
+		if loader == "" {
+			return "", nil, fmt.Errorf("%s: no dynamic loader in %s to run it with", bin, r.root)
+		}
+		var dirs []string
+		for _, rel := range []string{
+			"usr/lib/" + hostlibs.Triplet(),
+			"lib/" + hostlibs.Triplet(),
+			"lib64",
+			"usr/lib64",
+			"usr/local/nvidia/lib64",
+		} {
+			d := resolveInRoot(r.root, rel)
+			if fi, err := os.Stat(d); d != "" && err == nil && fi.IsDir() && !slices.Contains(dirs, d) {
+				dirs = append(dirs, d)
+			}
+		}
+		return loader, append([]string{"--library-path", strings.Join(dirs, ":"), bin}, args...), nil
+	}
+	if p, err := exec.LookPath("nvidia-smi"); err == nil {
+		return p, args, nil
+	}
+	return "", nil, errNoNvidiaSMI
+}
+
+// rootLoader returns the dynamic loader of the filesystem at root for the
+// agent's own architecture (the node's), or "": a root may also hold
+// another architecture's loader, which cannot run here.
+func rootLoader(root string) string {
+	name := "ld-linux-x86-64.so.2"
+	if runtime.GOARCH == "arm64" {
+		name = "ld-linux-aarch64.so.1"
+	}
+	for _, dir := range []string{"lib", "lib64", "usr/lib/" + hostlibs.Triplet(), "lib/" + hostlibs.Triplet()} {
+		if p := resolveInRoot(root, dir+"/"+name); p != "" {
+			if fi, err := os.Stat(p); err == nil && fi.Mode().IsRegular() {
+				return p
+			}
+		}
+	}
+	return ""
+}
+
+// resolveInRoot follows the symlinks of rel (relative to root), every
+// path component of it, as root's own processes would see them: an
+// absolute target is root's, not the agent's. It returns the path reached
+// (a regular file or a directory, seen from the agent), or "".
+func resolveInRoot(root, rel string) string {
+	root = filepath.Clean(root)
+	todo := strings.Split(filepath.Clean("/"+rel), "/")[1:]
+	cur := "" // resolved so far, relative to root, "/"-rooted
+	for hops := 0; len(todo) > 0; {
+		c := todo[0]
+		todo = todo[1:]
+		switch c {
+		case "", ".":
+			continue
+		case "..":
+			cur = filepath.Dir("/" + cur)
+			if cur == "/" {
+				cur = ""
+			}
+			continue
+		}
+		next := cur + "/" + c
+		fi, err := os.Lstat(root + next)
+		if err != nil {
+			return ""
+		}
+		if fi.Mode()&os.ModeSymlink == 0 {
+			cur = next
+			continue
+		}
+		if hops++; hops > 40 {
+			return ""
+		}
+		t, err := os.Readlink(root + next)
+		if err != nil {
+			return ""
+		}
+		if filepath.IsAbs(t) {
+			cur = ""
+		}
+		todo = append(strings.Split(t, "/"), todo...)
+	}
+	if fi, err := os.Lstat(root + cur); err == nil && (fi.Mode().IsRegular() || fi.IsDir()) && cur != "" {
+		return filepath.Join(root, cur)
+	}
+	return ""
 }
 
 // MappedFileEntry describes a memory-mapped file discovered during checkpoint.
@@ -245,6 +347,13 @@ type CheckpointRequest struct {
 	// for an engine on more than one, and when a driver from before the
 	// field leaves it 0 in a session.
 	GPUShareRankNodes int `json:"gpushareRankNodes,omitempty"`
+	// GPUShareFabricMembers is how many GPU members the session has, as its
+	// driver saw them (companions take no part in the fabric). The member
+	// writes it to the session directory as DIR/members: the tool's memory
+	// guard refuses a session of one GPU member as on a single node, where
+	// a rollback waits on no peer. A driver from before the field leaves it
+	// 0: no file, and the guard only reports, as before.
+	GPUShareFabricMembers int `json:"gpushareFabricMembers,omitempty"`
 	// Companion captures a member of a group checkpoint that has no GPUs
 	// (criu_companion.go): it takes the group's place (GroupSession and
 	// the index and size above) without the fabric session.
@@ -263,6 +372,20 @@ type CheckpointRequest struct {
 	// (CheckpointResult.UsedMounts), for a group capture's decision on the
 	// setup its placeholders skip (webhook/unused_volumes.go).
 	VolumeUse bool `json:"volumeUse,omitempty"`
+
+	// ResetPeersOutside, when set, holds the pod addresses of the captured
+	// group: after a dump that kills the source, its connections to any
+	// other peer are reset, so a registry or frontend outside the group
+	// drops the dead source at once (identity_peer_reset.go).
+	ResetPeersOutside []string `json:"resetPeersOutside,omitempty"`
+
+	// IdentityCheck, when set, is the etcd identity a capture read from
+	// this container's worker before the freeze (identity_etcd.go). Once
+	// the container is frozen, before CRIU runs, the worker's lease must
+	// still hold exactly those keys and values, else the dump fails
+	// before it runs (frozenIdentityCheck). CheckpointResult.IdentityChecked
+	// says it passed.
+	IdentityCheck *capturedIdentity `json:"identityCheck,omitempty"`
 }
 
 // CheckpointResult is the result of a checkpoint operation
@@ -288,6 +411,10 @@ type CheckpointResult struct {
 	// Job uses to name the per-capture PVC and ConfigMap.
 	Hash string `json:"hash,omitempty"`
 
+	// PeersReset reports a dump that reset its dead source's connections
+	// to peers outside the captured group, as ResetPeersOutside asked.
+	PeersReset bool `json:"peersReset,omitempty"`
+
 	// ReaderPVCName is the per-capture reader PVC the artifact lives
 	// on. Restorers mount this PVC at /checkpoints (subPath="criu")
 	// instead of hostPath. Set together with Hash when rootfs-capture
@@ -308,6 +435,10 @@ type CheckpointResult struct {
 	// use (volume_uses.go), when the request asked (VolumeUse): nil when
 	// not known, empty for none.
 	UsedMounts *[]string `json:"usedMounts,omitempty"`
+	// IdentityChecked: the request's IdentityCheck passed under the
+	// freeze. An agent that predates it leaves it false, and the capture
+	// fails rather than record an identity nobody checked.
+	IdentityChecked bool `json:"identityChecked,omitempty"`
 	// LargeEmptyDirs are the mountpoints of the emptyDirs too large to
 	// copy into the checkpoint (captureReplayMounts), whose contents a
 	// restore does not bring back.
@@ -799,8 +930,10 @@ func (a *Agent) Checkpoint(ctx context.Context, req CheckpointRequest) (_ *Check
 	// legacy path — the artifact contract is identical.
 	_, criuSpan := tracing.Tracer().Start(ctx, "checkpoint.criu_dump")
 	criuSpan.SetAttributes(attribute.String("nvsnap.criu.mode", "v2-inns"))
-	dopts := dumpV2Opts{LeaveRunning: req.LeaveRunning, FabricSession: req.GPUShareFabricSession, RankNodes: req.GPUShareRankNodes,
-		SyncOpen: req.GPUShareSyncOpen, Snapshot: snapshot}
+	dopts := dumpV2Opts{LeaveRunning: req.LeaveRunning, FabricSession: req.GPUShareFabricSession, RankNodes: req.GPUShareRankNodes, FabricMembers: req.GPUShareFabricMembers,
+		SyncOpen: req.GPUShareSyncOpen, Snapshot: snapshot, ResetPeersOutside: req.ResetPeersOutside}
+	identityChecked := false
+	dopts.IdentityCheck = a.frozenIdentityCheck(ctx, req, &identityChecked)
 	var (
 		frozenAt, dumpAt clocks
 		held             bool
@@ -1009,18 +1142,23 @@ func (a *Agent) Checkpoint(ctx context.Context, req CheckpointRequest) (_ *Check
 	}
 
 	result := &CheckpointResult{
-		CheckpointID:   checkpointID,
-		CheckpointPath: checkpointDir,
-		CheckpointRef:  "", // Direct CRIU checkpoint, no containerd image
-		CheckpointSize: checkpointSize,
-		ContainerID:    containerInfo.ID,
-		OriginalImage:  containerInfo.Image,
-		GPUPID:         gpuPID,
-		Duration:       duration,
-		Timestamp:      time.Now(),
-		Hash:           catalog.Hash,
-		CatalogInfo:    &catalog,
-		LargeEmptyDirs: largeEmptyDirs,
+		CheckpointID:    checkpointID,
+		CheckpointPath:  checkpointDir,
+		CheckpointRef:   "", // Direct CRIU checkpoint, no containerd image
+		CheckpointSize:  checkpointSize,
+		ContainerID:     containerInfo.ID,
+		OriginalImage:   containerInfo.Image,
+		GPUPID:          gpuPID,
+		Duration:        duration,
+		Timestamp:       time.Now(),
+		Hash:            catalog.Hash,
+		CatalogInfo:     &catalog,
+		LargeEmptyDirs:  largeEmptyDirs,
+		IdentityChecked: identityChecked,
+		// The reset of the source's outside connections was asked and
+		// done (beginPeerReset): an agent too old to know the request
+		// leaves this false, and the capture's driver fails the capture.
+		PeersReset: len(req.ResetPeersOutside) > 0 && !req.LeaveRunning && a.identityEnabled(),
 	}
 	if req.VolumeUse {
 		if used, uerr := dumpUsedMounts(checkpointDir); uerr != nil {

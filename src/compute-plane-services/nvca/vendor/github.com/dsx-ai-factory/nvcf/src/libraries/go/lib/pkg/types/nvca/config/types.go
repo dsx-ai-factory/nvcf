@@ -962,7 +962,8 @@ type WorkloadConfig struct {
 	// LLMInferenceStopPause is how long the inference container of an LLM
 	// container function keeps running after its pod is deleted, so it serves
 	// the requests Pylon is still draining. Pylon's drain timeout and the
-	// pod's grace period are derived from it. Zero uses the translator default.
+	// grace period of the pod that runs Pylon are derived from it, for Helm
+	// LLM functions too. Zero uses the translator default.
 	LLMInferenceStopPause time.Duration `yaml:",omitempty"`
 }
 
@@ -1145,6 +1146,7 @@ const (
 	defaultFailingObjectsBackoffTimeout              = 90 * time.Second
 	defaultFailingObjectsBackoffRequeueInterval      = 30 * time.Second
 	defaultWorkerContainerRestartCountToFailInstance = int32(3)
+	defaultWorkerContainerRestartScoreDecayPeriod    = time.Hour
 )
 
 type WorkloadTimeConfig struct {
@@ -1181,6 +1183,10 @@ type WorkloadTimeConfig struct {
 	// WorkerContainerRestartCountToFailInstance is the NVCA worker container restart count at which a Pod is
 	// considered to be in a restart loop and its instance is marked failed. Other containers always use 3.
 	WorkerContainerRestartCountToFailInstance int32 `yaml:",omitempty"`
+	// WorkerContainerRestartScoreDecayPeriod is how long it takes the NVCA worker container restart score to drop
+	// by 1. Each worker restart adds 1, and the instance is marked failed when the score reaches
+	// WorkerContainerRestartCountToFailInstance.
+	WorkerContainerRestartScoreDecayPeriod time.Duration `yaml:",omitempty"`
 }
 
 // Complete sets defaults on WorkloadTimeConfig. It panics if some field is not set or defaulted.
@@ -1232,6 +1238,9 @@ func (t WorkloadTimeConfig) Complete() WorkloadTimeConfig {
 	}
 	if t.WorkerContainerRestartCountToFailInstance <= 0 {
 		t.WorkerContainerRestartCountToFailInstance = defaultWorkerContainerRestartCountToFailInstance
+	}
+	if t.WorkerContainerRestartScoreDecayPeriod <= 0 {
+		t.WorkerContainerRestartScoreDecayPeriod = defaultWorkerContainerRestartScoreDecayPeriod
 	}
 
 	panicOnUnsetFields(t)

@@ -1262,3 +1262,27 @@ func TestDriveFabric_OpenVerdictIsDecidedOnce(t *testing.T) {
 	ds.set(2)
 	<-res
 }
+
+// The session's GPU member count lands in DIR/members (a number and a
+// newline), where the tool's memory guard reads it; a driver that does not
+// send it writes nothing, and the guard only reports, as before.
+func TestWriteFabricMembers(t *testing.T) {
+	a, _ := fabricTestAgent(t)
+	s, closeFn, err := a.openFabricSession("s1", "ns", "p", "uid")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeFn()
+	if err := writeFabricMembers(s, 0); err != nil || s.exists(fabricMembersFile) {
+		t.Fatalf("no count: err=%v, file written=%v", err, s.exists(fabricMembersFile))
+	}
+	for _, n := range []int{1, 3} {
+		if err := writeFabricMembers(s, n); err != nil {
+			t.Fatal(err)
+		}
+		got, err := s.read(fabricMembersFile, fabricSmallLimit)
+		if err != nil || string(got) != fmt.Sprintf("%d\n", n) {
+			t.Errorf("members = %q (%v), want %q", got, err, fmt.Sprintf("%d\n", n))
+		}
+	}
+}
