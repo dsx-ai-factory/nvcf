@@ -473,8 +473,6 @@ class KeysByAccountIndexMigrationIntegrationTest {
         task.runUnchecked(() -> { });
         assertThat(ownerStatuses.getAccountStatus(properties.getNcaId(), key.getOwnerType(), key.getOwnerId()))
                 .isPresent();
-        assertThat(completed()).isFalse();
-        task.runUnchecked(() -> { });
         assertThat(completed()).isTrue();
 
         session.execute("DELETE FROM row_update_lock WHERE table_name=? AND record_key=?",

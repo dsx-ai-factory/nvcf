@@ -21,16 +21,18 @@ import static com.nvidia.apikeys.scheduler.KeysByAccountIndexMigrationTask.MARKE
 import static com.nvidia.apikeys.scheduler.KeysByAccountIndexMigrationTask.MARKER_TABLE;
 
 import com.datastax.oss.driver.api.core.CqlSession;
-import com.datastax.oss.driver.api.core.cql.ResultSet;
+import com.datastax.oss.driver.api.core.cql.SimpleStatement;
 import com.nvidia.apikeys.config.NakProperties;
 import com.nvidia.apikeys.config.exceptions.CassandraException;
 import com.nvidia.apikeys.converters.KeyOwnerVoBuilder;
 import com.nvidia.apikeys.persistance.models.KeyByOwnerAndAccountAndServiceModel;
 import com.nvidia.apikeys.persistance.models.KeyByOwnerAndServiceModel;
 import com.nvidia.apikeys.persistance.models.KeyModel;
+import com.nvidia.apikeys.persistance.models.OwnerStatusByAccountModel;
 import com.nvidia.apikeys.persistance.repositories.KeyByOwnerAndAccountAndServiceRepository;
 import com.nvidia.apikeys.persistance.repositories.KeyByOwnerAndServiceRepository;
 import com.nvidia.apikeys.persistance.repositories.KeyRepository;
+import com.nvidia.apikeys.persistance.repositories.OwnerStatusByAccountRepository;
 import com.nvidia.apikeys.services.KeyNcaIdResolver;
 import com.nvidia.apikeys.services.ServicesService;
 import com.nvidia.apikeys.vo.KeyByOwnerAndAccountAndServiceVo;
@@ -67,6 +69,7 @@ public class KeysDao {
 
     private final KeyRepository keyRepository;
     private final KeyByOwnerAndAccountAndServiceRepository accountRepository;
+    private final OwnerStatusByAccountRepository ownerStatusRepository;
     private final RowUpdateLockDao rowUpdateLockDao;
     private final NakProperties properties;
     private final KeyByOwnerAndServiceRepository keyByOwnerAndServiceRepository;
@@ -89,12 +92,20 @@ public class KeysDao {
             KeyModel.TABLE_NAME,
             KeyByOwnerAndServiceModel.TABLE_NAME,
             KeyByOwnerAndAccountAndServiceModel.TABLE_NAME);
+    private static final List<String> KEY_WRITE_TABLES = List.of(
+            KeyModel.TABLE_NAME,
+            KeyByOwnerAndServiceModel.TABLE_NAME,
+            KeyByOwnerAndAccountAndServiceModel.TABLE_NAME,
+            OwnerStatusByAccountModel.TABLE_NAME);
+    private static final List<String> OWNER_STATUS_WRITE_TABLES = List.of(
+            KeyByOwnerAndServiceModel.TABLE_NAME,
+            OwnerStatusByAccountModel.TABLE_NAME);
     private static final List<String> WRITE_RESULTS = List.of(
             RESULT_BATCH, RESULT_DIRECT, RESULT_FAILED);
 
     @PostConstruct
     void initializeMetrics() {
-        WRITTEN_TABLES.forEach(table -> WRITE_RESULTS.forEach(
+        KEY_WRITE_TABLES.forEach(table -> WRITE_RESULTS.forEach(
                 result -> dualWriteCounter(table, result)));
     }
 
@@ -132,19 +143,21 @@ public class KeysDao {
         var keyByOwnerAndServiceModel = keyByOwnerAndServiceConverter.voToModel(
                 keyByOwnerAndServiceVo);
         var keyByAccountModel = toAccountModel(keyByOwnerAndServiceVo);
+        var ownerStatusModel = toAccountStatusModel(keyByAccountModel.getNcaId(), owner);
 
         long timestamp = writeTimestamp();
         CassandraBatchOperations batchOperations = cassandraTemplate.batchOps()
                 .withTimestamp(timestamp)
                 .insert(List.of(keyModel))
                 .insert(List.of(keyByOwnerAndServiceModel))
-                .insert(List.of(keyByAccountModel));
+                .insert(List.of(keyByAccountModel))
+                .insert(List.of(ownerStatusModel));
 
         try {
             if (!batchOperations.execute().wasApplied()) {
                 throw new CassandraException("Failed to write key into db");
             }
-            recordWrites(WRITTEN_TABLES, RESULT_BATCH);
+            recordWrites(KEY_WRITE_TABLES, RESULT_BATCH);
         } catch (TransientDataAccessException | DataAccessResourceFailureException e) {
             log.atWarn().addKeyValue("keyId", key.getKeyId())
                     .addKeyValue("ncaId", keyByAccountModel.getNcaId())
@@ -154,9 +167,9 @@ public class KeysDao {
                     .idempotent(true)
                     .build();
             // list the key before making it valid, so a partial write never leaves a hidden key
-            writeDirectly(
+            writeOwnerStatusDirectly(
                     () -> cassandraTemplate.insert(keyByOwnerAndServiceModel, options),
-                    KeyByOwnerAndServiceModel.TABLE_NAME);
+                    () -> cassandraTemplate.insert(ownerStatusModel, options));
             writeDirectly(
                     () -> cassandraTemplate.insert(keyByAccountModel, options),
                     KeyByOwnerAndAccountAndServiceModel.TABLE_NAME);
@@ -164,7 +177,7 @@ public class KeysDao {
                     () -> cassandraTemplate.insert(keyModel, options),
                     KeyModel.TABLE_NAME);
         } catch (RuntimeException e) {
-            recordWrites(WRITTEN_TABLES, RESULT_FAILED);
+            recordWrites(KEY_WRITE_TABLES, RESULT_FAILED);
             throw e;
         }
     }
@@ -189,6 +202,11 @@ public class KeysDao {
     }
 
     public Optional<KeyOwnerVo> getKeyOwner(KeyOwnerType type, String subject) {
+        if (rowUpdateLockDao.isCompleted(MARKER_TABLE, MARKER_RECORD)) {
+            return ownerStatusRepository.findByNcaIdAndOwnerTypeAndOwnerId(
+                            properties.getNcaId(), type, subject)
+                    .map(keyOwnerVoBuilder::getKeyOwnerVoFromModel);
+        }
         // need to be careful here when listing without service id to get key owner status
         // you're no guaranteed to have any keys so user may come back with all fields as null
         // except for partition key and static column values that will stick forever
@@ -209,16 +227,86 @@ public class KeysDao {
     }
 
     public KeyOwnerVo save(KeyOwnerVo vo) {
-        ResultSet resultSet = keyByOwnerAndServiceRepository.updateKeyOwner(
-                vo.getOwnerType(), vo.getOwnerId(),
-                vo.getOwnerStatus(), vo.getOwnerStatusUpdatedAt());
+        // V1 updates the configured account; issuer-scoped restrictions remain independent.
+        var accountStatus = toAccountStatusModel(properties.getNcaId(), vo);
+        var timestamp = writeTimestamp();
+        var legacyWrite = SimpleStatement.newInstance(
+                        "INSERT INTO " + KeyByOwnerAndServiceModel.TABLE_NAME
+                                + " (" + KeyByOwnerAndServiceModel.COLUMN_OWNER_TYPE
+                                + ", " + KeyByOwnerAndServiceModel.COLUMN_OWNER_ID
+                                + ", " + KeyByOwnerAndServiceModel.COLUMN_OWNER_STATUS
+                                + ", " + KeyByOwnerAndServiceModel.COLUMN_OWNER_STATUS_UPDATED_AT
+                                + ") VALUES (?, ?, ?, ?)",
+                        vo.getOwnerType().name(), vo.getOwnerId(),
+                        vo.getOwnerStatus() == null ? null : vo.getOwnerStatus().name(),
+                        vo.getOwnerStatusUpdatedAt())
+                .setQueryTimestamp(timestamp).setIdempotent(true);
+        // Explicit columns preserve the legacy null-write behavior without touching key columns.
+        var accountWrite = SimpleStatement.newInstance(
+                        "INSERT INTO " + OwnerStatusByAccountModel.TABLE_NAME
+                                + " (" + OwnerStatusByAccountModel.COLUMN_NCA_ID
+                                + ", " + OwnerStatusByAccountModel.COLUMN_OWNER_TYPE
+                                + ", " + OwnerStatusByAccountModel.COLUMN_OWNER_ID
+                                + ", " + OwnerStatusByAccountModel.COLUMN_OWNER_STATUS
+                                + ", " + OwnerStatusByAccountModel.COLUMN_CREATED_AT
+                                + ", " + OwnerStatusByAccountModel.COLUMN_UPDATED_AT
+                                + ") VALUES (?, ?, ?, ?, ?, ?)",
+                        accountStatus.getNcaId(), accountStatus.getOwnerType().name(), accountStatus.getOwnerId(),
+                        accountStatus.getOwnerStatus() == null ? null : accountStatus.getOwnerStatus().name(),
+                        accountStatus.getCreatedAt(), accountStatus.getUpdatedAt())
+                .setQueryTimestamp(timestamp).setIdempotent(true);
+        var batch = cassandraTemplate.batchOps()
+                .withTimestamp(timestamp)
+                .addStatement(legacyWrite)
+                .addStatement(accountWrite);
 
-        if (resultSet == null || !resultSet.wasApplied()) {
-            throw new UnprocessableEntityException("failed to update key owner");
+        try {
+            if (!batch.execute().wasApplied()) {
+                throw new UnprocessableEntityException("failed to update key owner");
+            }
+            recordWrites(OWNER_STATUS_WRITE_TABLES, RESULT_BATCH);
+        } catch (TransientDataAccessException | DataAccessResourceFailureException e) {
+            log.atWarn().addKeyValue("ownerId", vo.getOwnerId())
+                    .addKeyValue("ownerType", vo.getOwnerType())
+                    .addKeyValue("ncaId", accountStatus.getNcaId())
+                    .setCause(e).log("Logged owner-status batch failed, writing rows directly");
+            writeOwnerStatusDirectly(
+                    () -> cassandraTemplate.getCqlOperations().execute(legacyWrite),
+                    () -> cassandraTemplate.getCqlOperations().execute(accountWrite));
+        } catch (RuntimeException e) {
+            recordWrites(OWNER_STATUS_WRITE_TABLES, RESULT_FAILED);
+            throw e;
         }
 
         return getKeyOwner(vo.getOwnerType(), vo.getOwnerId())
                 .orElseThrow(() -> new CassandraException("failed to read saved key owner"));
+    }
+
+    private OwnerStatusByAccountModel toAccountStatusModel(String ncaId, KeyOwnerVo owner) {
+        var createdAt = ownerStatusRepository.findByNcaIdAndOwnerTypeAndOwnerId(
+                        ncaId, owner.getOwnerType(), owner.getOwnerId())
+                .map(OwnerStatusByAccountModel::getCreatedAt)
+                .orElseGet(clock::instant);
+        return OwnerStatusByAccountModel.builder()
+                .ncaId(ncaId)
+                .ownerType(owner.getOwnerType())
+                .ownerId(owner.getOwnerId())
+                .ownerStatus(owner.getOwnerStatus())
+                .createdAt(createdAt)
+                .updatedAt(owner.getOwnerStatusUpdatedAt())
+                .build();
+    }
+
+    private void writeOwnerStatusDirectly(Runnable legacyWrite, Runnable accountWrite) {
+        // Write the copy used by reads first; both mutations reuse the batch timestamp.
+        var accountFirst = rowUpdateLockDao.isCompleted(MARKER_TABLE, MARKER_RECORD);
+        if (accountFirst) {
+            writeDirectly(accountWrite, OwnerStatusByAccountModel.TABLE_NAME);
+        }
+        writeDirectly(legacyWrite, KeyByOwnerAndServiceModel.TABLE_NAME);
+        if (!accountFirst) {
+            writeDirectly(accountWrite, OwnerStatusByAccountModel.TABLE_NAME);
+        }
     }
 
     public void deleteKey(KeyByOwnerAndServiceVo key) {
