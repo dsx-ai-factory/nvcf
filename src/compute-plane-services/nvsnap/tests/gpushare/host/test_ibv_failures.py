@@ -98,6 +98,38 @@ static void remap(int merge, int step)
     assert(!map_get(&rports[0].qpns, merge ? 6 : 7, &v) && v == 19);
 }
 
+/* Even a QP still at INIT needs every GID its peer may have seen.
+ * Fail the first append, then an append after one successful entry. */
+static void publish(int step)
+{
+    struct vgid gids[2] = {{.port = 1, .index = 3}, {.port = 1, .index = 4}};
+    for (int i = 0; i < 2; i++) gids[i].cur.raw[15] = gids[i].old.raw[15] = 7 + i;
+    struct vctx c = {.gids = gids, .n_gids = 2};
+    struct vpd pd = {.c = &c};
+    struct ibv_qp qp = {.qp_num = 22};
+    struct vqp q = {.pd = &pd, .real = &qp, .v.qp_num = 11};
+    struct vctx *cs[] = {&c};
+    struct vqp *qs[] = {&q};
+    ctxs = cs; n_ctxs = 1;
+    qps = qs; n_qps = 1;
+    FILE *f = tmpfile();
+    assert(f);
+    fail = step;
+    assert(nvsnap_ibv_map(f) == -ENOMEM && !fail && ftell(f) == 0);
+    /* A retry in the same process must take the lock and emit both sets. */
+    assert(nvsnap_ibv_map(f) == 6);
+    rewind(f);
+    char line[256], prefix[64];
+    for (int i = 7; i < 9; i++) {
+        for (const char *p = "pni"; *p; p++) {
+            snprintf(prefix, sizeof(prefix), "ibv%c:%032x:", *p, i);
+            assert(fgets(line, sizeof(line), f) && !strncmp(line, prefix, strlen(prefix)));
+        }
+    }
+    assert(!fgets(line, sizeof(line), f) && feof(f));
+    assert(!fclose(f));
+}
+
 static struct ibv_qp shadow, real = {.qp_context = &shadow};
 static int acked;
 static int get(struct ibv_context *c, struct ibv_async_event *ev)
@@ -134,7 +166,8 @@ static void exhaust(void)
 int main(int argc, char **argv)
 {
     alarm(4);
-    if (argc == 3) remap(!strcmp(argv[1], "merge"), atoi(argv[2]));
+    if (argc == 3 && !strcmp(argv[1], "map")) publish(atoi(argv[2]));
+    else if (argc == 3) remap(!strcmp(argv[1], "merge"), atoi(argv[2]));
     else if (!strcmp(argv[1], "async")) exhaust();
     else {
         absent = !strcmp(argv[1], "absent");
@@ -172,6 +205,11 @@ class VerbsFailures(unittest.TestCase):
             for step in range(1, steps + 1):
                 with self.subTest(mode=mode, step=step):
                     self.probe(mode, str(step))
+
+    def test_failed_gid_append_publishes_no_verbs_rows_and_allows_retry(self):
+        for step in (1, 2):
+            with self.subTest(step=step):
+                self.probe("map", str(step))
 
     def test_simultaneous_first_lookups(self):
         for mode in ("present", "absent"):
