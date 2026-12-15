@@ -112,7 +112,9 @@ func TestCaptureGrowthAfterShortReads(t *testing.T) {
 			}
 		}
 	}
-	if allocated > 4*MaxBytes {
+	// Doubling spends at most twice the combined final capacities
+	// (MaxBytes/2 for the head and MaxBytes for the rolling tail).
+	if allocated > 3*MaxBytes {
 		t.Fatalf("allocated %d bytes for a capture bounded at %d", allocated, MaxBytes)
 	}
 }
