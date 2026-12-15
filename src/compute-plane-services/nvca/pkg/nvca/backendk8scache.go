@@ -2586,6 +2586,25 @@ func GetCreationRejectionReason(req *nvcav2beta1new.ICMSRequest) string {
 	return req.Annotations[ICMSRequestCreationRejectedAnnotation]
 }
 
+// findTerminationRequest returns the termination request that asks for the instance of the
+// deployment request requestID to be removed, or nil if there is none.
+func (c *BackendK8sCache) findTerminationRequest(requestID, instanceID string) *nvcav2beta1new.ICMSRequest {
+	if c.icmsRequestLister == nil {
+		return nil
+	}
+	reqs, err := c.icmsRequestLister.List(labels.Everything())
+	if err != nil {
+		return nil
+	}
+	for _, r := range reqs {
+		if r.Spec.Action == common.TerminationAction && r.Spec.RequestID == requestID &&
+			slices.Contains(r.Spec.TerminationMsgInfo.InstanceIds, instanceID) {
+			return r
+		}
+	}
+	return nil
+}
+
 func (c *BackendK8sCache) CreateICMSTerminationMessageRequest(ctx context.Context, tm types.ICMSTerminationMessage, msgReceipt, msgID string) error {
 	log := core.GetLogger(ctx)
 
