@@ -27,6 +27,7 @@ import (
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 	"k8s.io/client-go/kubernetes"
 	k8sfake "k8s.io/client-go/kubernetes/fake"
+	typedcorev1 "k8s.io/client-go/kubernetes/typed/core/v1"
 	k8stesting "k8s.io/client-go/testing"
 	k8sevents "k8s.io/client-go/tools/record"
 
@@ -392,4 +393,88 @@ func TestPass17_ExitsBeforeTheRestoreSpareARankReplacedDuringThem(t *testing.T) 
 			assertReplacementsSurvive(t, kc, dyn, false, "kimi-1")
 		})
 	}
+}
+
+// Delay the answer to a claim create that found the previous attempt's
+// claim. The previous attempt can delete it before the retry reads it.
+type collisionKube struct {
+	kubernetes.Interface
+	released <-chan struct{}
+}
+
+func (k collisionKube) CoreV1() typedcorev1.CoreV1Interface {
+	return collisionCore{k.Interface.CoreV1(), k.released}
+}
+
+type collisionCore struct {
+	typedcorev1.CoreV1Interface
+	released <-chan struct{}
+}
+
+func (c collisionCore) ConfigMaps(ns string) typedcorev1.ConfigMapInterface {
+	return collisionClaims{c.CoreV1Interface.ConfigMaps(ns), c.released}
+}
+
+type collisionClaims struct {
+	typedcorev1.ConfigMapInterface
+	released <-chan struct{}
+}
+
+func (c collisionClaims) Create(ctx context.Context, cm *corev1.ConfigMap, opts metav1.CreateOptions) (*corev1.ConfigMap, error) {
+	got, err := c.ConfigMapInterface.Create(ctx, cm, opts)
+	if strings.HasPrefix(cm.Name, instanceClaimPrefix) && apierrors.IsAlreadyExists(err) {
+		select {
+		case <-c.released:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	return got, err
+}
+
+func TestAddressCollisionReleasesInstanceClaimsBeforeRetry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c, kc, leader, dyn := kubeGroupRestoreFixture(t)
+		enforceConfigMapVersions(kc)
+		uidDeleteKube(kc)
+		c.a.events = k8sevents.NewFakeRecorder(16)
+		released := make(chan struct{})
+		c.a.kubeClient = collisionKube{kc, released}
+		saved, hook := restoreInstance, claimReleaseReadHook
+		t.Cleanup(func() { restoreInstance, claimReleaseReadHook = saved, hook })
+		// Let a concurrent retry try to take over the leader's claim
+		// before the first attempt sends its delete.
+		releases := 0
+		claimReleaseReadHook = func() {
+			releases++
+			synctest.Wait()
+		}
+		calls := 0
+		restoreInstance = func(*Agent, context.Context, GroupRestoreRequest, *logrus.Entry) (*GroupRestoreResult, error) {
+			calls++
+			if calls == 1 {
+				replaceInTracker(t, kc, dyn, false, "kimi-1")
+				return nil, &addressCollision{Pods: []string{"fn/kimi-1"}}
+			}
+			return &GroupRestoreResult{}, nil
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		c.restoreGroup(ctx, leader, "k1", 2)
+		close(released)
+		<-ctx.Done()
+		synctest.Wait()
+		if calls != 2 {
+			t.Fatalf("got %d restore calls, want the collision and its retry; pods left %v", calls, remainingPods(t, kc))
+		}
+		if releases != 2 {
+			t.Fatalf("released %d instance claims, want one for each original rank", releases)
+		}
+		assertReplacementsSurvive(t, kc, dyn, false, "kimi-1")
+		for _, p := range namedPods(t, kc, "fn", "kimi-0", "kimi-1") {
+			if p.Annotations[webhook.CRIURestoredAnnotation] == "" {
+				t.Errorf("retry did not mark %s restored", p.Name)
+			}
+		}
+	})
 }
