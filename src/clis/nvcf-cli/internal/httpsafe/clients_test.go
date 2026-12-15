@@ -33,10 +33,12 @@ import (
 // the e2e helper packages, and fails when a function builds an http.Client
 // without the redirect guard or uses the unguarded package-level helpers of
 // net/http. _test.go files are not scanned: they only talk to local test
-// servers with test credentials.
+// servers with test credentials. bazel test cannot place the sources of the
+// CLI's other packages in the runfiles, so the test skips there; the
+// build-test workflow runs it with go test.
 func TestEveryHTTPClientIsGuarded(t *testing.T) {
 	if os.Getenv("TEST_SRCDIR") != "" {
-		t.Skip("module sources are not in Bazel runfiles; run with go test")
+		t.Skip("module sources are not in Bazel runfiles; the build-test workflow runs this with go test")
 	}
 	_, self, _, _ := runtime.Caller(0)
 	root := filepath.Clean(filepath.Join(filepath.Dir(self), "..", ".."))
