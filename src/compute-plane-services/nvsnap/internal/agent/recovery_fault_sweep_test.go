@@ -252,9 +252,9 @@ func TestRestorePublish_UncommittedRoutePrecedesTheRank(t *testing.T) {
 			setRecord(t, kc, map[string]string{groupAttemptKey(leader): token})
 			dyn := fakeDyn(workerCR("fn", p.Name, p.Name, string(p.UID), true, workerSpec("10.0.0.5")), workerCR("fn", "other", "other", "other-uid", true, workerSpec("10.0.0.6")))
 			c.a.dynClient = dyn
-			var failed bool
+			var failed, recovered bool
 			dyn.PrependReactor("delete", "*", func(k8stesting.Action) (bool, runtime.Object, error) {
-				if failed {
+				if recovered {
 					return false, nil, nil
 				}
 				failed = true
@@ -264,6 +264,7 @@ func TestRestorePublish_UncommittedRoutePrecedesTheRank(t *testing.T) {
 			if there, _, deleting := podState(kc, "fn", p.Name, p.UID); !failed || !there || deleting {
 				t.Fatal("lost the rank before its route could be withdrawn")
 			}
+			recovered = true
 			sweepAsAnotherAgent(t, c, kc, p)
 			if there, _, deleting := podState(kc, "fn", p.Name, p.UID); (there && !deleting) || len(routesOwnedBy(t, dyn, "fn", p.UID)) != 0 || len(routesOwnedBy(t, dyn, "fn", "other-uid")) != 1 {
 				t.Fatal("failed to remove only the uncommitted rank and its route")
