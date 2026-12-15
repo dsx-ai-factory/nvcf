@@ -335,7 +335,7 @@ func TestDumpMarkerHasOneOwner(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := a.markCapturing(m); err == nil {
+	if _, secondErr := a.markCapturing(m); secondErr == nil {
 		t.Fatal("second owner can clear a live marker")
 	}
 	clearFirst()
