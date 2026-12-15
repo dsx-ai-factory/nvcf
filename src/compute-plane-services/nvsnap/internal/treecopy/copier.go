@@ -82,6 +82,7 @@ type Copier struct {
 	cachedir     bool
 	beforeCommit func(context.Context) error
 	checkedFiles cachedirlayout.Files
+	source       *os.Root // pinned for the duration of a cachedir copy
 	log          logrus.FieldLogger
 	// root and base name the destination of the running Copy: base is a
 	// directory beneath root. Every destination entry is reached through
@@ -227,7 +228,21 @@ func (c *Copier) CopyInRoot(ctx context.Context, src string, root *os.Root, dst 
 			}
 			return 0, 0, errors.New("filtered capture requires an empty destination")
 		}
-		if err := cachedirlayout.CheckCredentialLinks(ctx, src); err != nil {
+		// The link scans, walk and workers must see the same source.
+		source, err := os.OpenRoot(src)
+		if err != nil {
+			return 0, 0, err
+		}
+		defer func() { _ = source.Close() }()
+		actual, err := source.Stat(".")
+		if err != nil {
+			return 0, 0, err
+		}
+		if !os.SameFile(srcInfo, actual) {
+			return 0, 0, errors.New("filtered source root changed before copy")
+		}
+		c.source = source
+		if err := cachedirlayout.CheckCredentialLinks(ctx, source); err != nil {
 			return 0, 0, err
 		}
 		// The exclusive writer has an empty destination. Discard failed
@@ -296,12 +311,12 @@ func (c *Copier) CopyInRoot(ctx context.Context, src string, root *os.Root, dst 
 		}()
 	}
 
-	// Producer: filepath.Walk creates dirs/symlinks inline and
+	// The producer creates dirs/symlinks inline and
 	// dispatches regular files to the worker pool. Hardlink dedup
 	// runs in the producer too (mutex-protected inodeMap) — every
 	// file passes through the producer once before potentially
 	// being dispatched.
-	walkErr := filepath.Walk(src, func(path string, info os.FileInfo, walkErr error) error {
+	walkErr := c.walkSource(src, func(path string, info os.FileInfo, walkErr error) error {
 		// Walk-time error: typically ENOENT for an entry that vanished
 		// mid-walk, or EACCES for a directory we can't list. Log and
 		// continue — the live pod is allowed to mutate its own fs.
@@ -358,7 +373,7 @@ func (c *Copier) CopyInRoot(ctx context.Context, src string, root *os.Root, dst 
 		return c.bytesCopied.Load(), c.filesCopied.Load(), e.(error)
 	}
 	if c.cachedir {
-		retErr = cachedirlayout.CheckCredentialLinks(ctx, src)
+		retErr = cachedirlayout.CheckCredentialLinks(ctx, c.source)
 		if retErr == nil && c.beforeCommit != nil {
 			retErr = c.beforeCommit(ctx)
 		}
@@ -370,6 +385,47 @@ func (c *Copier) CopyInRoot(ctx context.Context, src string, root *os.Root, dst 
 		}
 	}
 	return c.bytesCopied.Load(), c.filesCopied.Load(), retErr
+}
+
+// A mutable parent can point outside the source between listing its
+// children and obtaining their file info. Confine both operations.
+func (c *Copier) walkSource(src string, visit filepath.WalkFunc) error {
+	if !c.cachedir {
+		return filepath.Walk(src, visit)
+	}
+	return fs.WalkDir(c.source.FS(), ".", func(rel string, entry fs.DirEntry, walkErr error) error {
+		path := filepath.Join(src, rel)
+		if walkErr != nil {
+			return visit(path, nil, walkErr)
+		}
+		info, err := c.source.Lstat(rel)
+		if err == nil && entry.IsDir() != info.IsDir() {
+			return errors.New("filtered source type changed during walk")
+		}
+		if visitErr := visit(path, info, err); visitErr != nil {
+			return visitErr
+		}
+		if info == nil && entry.IsDir() {
+			return fs.SkipDir
+		}
+		return nil
+	})
+}
+
+// Open the parent beneath the pinned source. Open the leaf separately
+// because os.Root can resolve a final symlink within the root even when
+// O_NOFOLLOW is requested. The caller checks the inode against the walk.
+func (c *Copier) openCachedirEntry(rel string, flags int) (*os.File, error) {
+	parent, err := c.source.OpenFile(filepath.Dir(rel), os.O_RDONLY|syscall.O_DIRECTORY, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = parent.Close() }()
+	fd, err := unix.Openat(int(parent.Fd()), filepath.Base(rel), flags|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, &os.PathError{Op: "open", Path: rel, Err: err}
+	}
+	return os.NewFile(uintptr(fd), rel), nil
 }
 
 // dispatch handles one walk entry. Directories, symlinks, devices,
@@ -384,7 +440,7 @@ func (c *Copier) dispatch(ctx context.Context, jobs chan<- fileJob, srcPath, dst
 			return err
 		}
 		return c.inDst(dstPath, func(p string) error {
-			if err := c.copyDirXattrs(srcPath, p, info); err != nil {
+			if err := c.copyDirXattrs(srcPath, p, dstPath, info); err != nil {
 				return err
 			}
 			if c.faithful {
@@ -496,11 +552,13 @@ func (c *Copier) copyRegular(srcPath, dstRel string, info os.FileInfo, directBuf
 
 // copyRegularTo copies srcPath to dstPath, a destination path from inDst.
 func (c *Copier) copyRegularTo(srcPath, dstPath, dstRel string, info os.FileInfo, directBuf []byte) error {
-	flags := os.O_RDONLY
+	var in *os.File
+	var err error
 	if c.cachedir {
-		flags |= syscall.O_NOFOLLOW | syscall.O_NONBLOCK
+		in, err = c.openCachedirEntry(dstRel, os.O_RDONLY|syscall.O_NONBLOCK)
+	} else {
+		in, err = os.Open(srcPath)
 	}
-	in, err := os.OpenFile(srcPath, flags, 0)
 	if err != nil {
 		if IsTransientErr(err) {
 			c.log.WithError(err).WithField("path", srcPath).Debug("source removed mid-walk; skipping")
@@ -685,7 +743,13 @@ func (c *Copier) classifyHardlink(dstPath string, info os.FileInfo) (hardlinkSrc
 // link will be broken — that's correct for capture semantics (we
 // preserve what was there, not what it resolved to in the source pod).
 func (c *Copier) copySymlink(srcPath, dstRel string, info os.FileInfo) error {
-	target, err := os.Readlink(srcPath)
+	var target string
+	var err error
+	if c.cachedir {
+		target, err = c.source.Readlink(dstRel)
+	} else {
+		target, err = os.Readlink(srcPath)
+	}
 	if err != nil {
 		if IsTransientErr(err) {
 			return nil
@@ -711,11 +775,11 @@ func (c *Copier) makeSymlink(target, dstPath string, info os.FileInfo) error {
 
 // A cachedir directory can be replaced between the walk and dispatch.
 // Pin the walked inode before reading any attributes from it.
-func (c *Copier) copyDirXattrs(srcPath, dstPath string, info os.FileInfo) error {
+func (c *Copier) copyDirXattrs(srcPath, dstPath, rel string, info os.FileInfo) error {
 	var dir *os.File
 	if c.cachedir {
 		var err error
-		dir, err = os.OpenFile(srcPath, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
+		dir, err = c.openCachedirEntry(rel, os.O_RDONLY|syscall.O_DIRECTORY)
 		if err != nil {
 			return err
 		}

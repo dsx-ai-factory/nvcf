@@ -126,22 +126,22 @@ func (f Files) Unchanged(rel string, info fs.FileInfo) bool {
 
 // BeforeCheck records file versions without following links.
 func BeforeCheck(ctx context.Context, src string) (Files, error) {
+	root, err := os.OpenRoot(src)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = root.Close() }()
 	f := Files{}
-	return f, scan(ctx, src, f)
+	return f, scan(ctx, root, f)
 }
 
 // CheckCredentialLinks examines the whole source, even entries excluded
 // from the copy. Never resolve a pod's symlink through the host.
-func CheckCredentialLinks(ctx context.Context, src string) error {
-	return scan(ctx, src, nil)
+func CheckCredentialLinks(ctx context.Context, root *os.Root) error {
+	return scan(ctx, root, nil)
 }
 
-func scan(ctx context.Context, src string, files Files) error {
-	root, err := os.OpenRoot(src)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = root.Close() }()
+func scan(ctx context.Context, root *os.Root, files Files) error {
 	return fs.WalkDir(root.FS(), ".", func(rel string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -163,7 +163,7 @@ func scan(ctx context.Context, src string, files Files) error {
 		// (CheckCredentialLinks) needs to refuse the copy for one.
 		credential := files == nil && d.Type().IsRegular() && CredentialFile(rel)
 		if credential || files != nil && !d.IsDir() {
-			info, err := d.Info()
+			info, err := root.Lstat(rel)
 			if err != nil {
 				return err
 			}

@@ -473,6 +473,7 @@ func TestCachedirChangedSourceAfterWalk(t *testing.T) {
 			mustWriteRegular(t, src, "secret", 0o600)
 			copier := NewCopier(nil, nil)
 			copier.SetCachedir(checked, nil)
+			copier.source = testSourceRoot(t, dir)
 			err = copier.copyRegularTo(src, dst, "x", walked, nil)
 			if (err != nil) != (change == "replace") {
 				t.Errorf("replacement must fail and rewrite must be omitted, got %v", err)
@@ -529,6 +530,16 @@ func TestCachedirAliasScanBeforeAndAfterCopy(t *testing.T) {
 	}
 }
 
+func testSourceRoot(t *testing.T, dir string) *os.Root {
+	t.Helper()
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = root.Close() })
+	return root
+}
+
 func assertXattr(t *testing.T, path, name, want string) {
 	t.Helper()
 	buf := make([]byte, len(want))
@@ -564,6 +575,7 @@ func TestCachedirXattrsFollowOpenFile(t *testing.T) {
 	}
 	c := NewCopier(nil, nil)
 	c.SetCachedir(nil, nil)
+	c.source = testSourceRoot(t, filepath.Dir(path))
 	if err := c.copyRegularTo(path, path, "file", walked, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -606,6 +618,7 @@ func TestCachedirDirectoryXattrsRejectReplacement(t *testing.T) {
 			c := NewCopier(nil, nil)
 			c.SetCachedir(nil, nil)
 			c.root, c.base = root, "."
+			c.source = testSourceRoot(t, filepath.Dir(src))
 			if err := c.dispatch(t.Context(), nil, src, "dir", walked); err == nil {
 				t.Error("accepted a replacement directory")
 			}
