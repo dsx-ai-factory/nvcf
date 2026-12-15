@@ -78,6 +78,7 @@ go_test(
         "miniapiserver_test.go",
         "orchestrator_errors_test.go",
         "output_test.go",
+        "preflight_owner_unix_test.go",
         "preflight_test.go",
         "pullsecret_test.go",
         "register_test.go",
