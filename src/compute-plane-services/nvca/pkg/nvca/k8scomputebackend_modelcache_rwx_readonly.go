@@ -196,7 +196,7 @@ func (c K8sComputeBackend) setupRWXReadOnlyModelCachingForRequest(
 		// read-only claim binds. A completed writer Pod still references the claim, and its
 		// pvc-protection finalizer would keep the reference sweep from deleting the claim. The
 		// sweep removes any writer left behind if this delete fails.
-		if err := c.deleteWriterJob(ctx, job.Name); err != nil {
+		if err := c.deleteWriterJob(ctx, job); err != nil {
 			log.WithError(err).Warnf("failed to remove finished writer job %s for shared cache claim %s, "+
 				"the reference sweep will retry", job.Name, current.Name)
 		}
@@ -336,11 +336,15 @@ func (c K8sComputeBackend) cleanupSharedClaimRequestArtifacts(ctx context.Contex
 }
 
 // deleteWriterJob deletes a writer Job and, by background propagation, its Pods. A Job that is
-// already gone is not an error.
-func (c K8sComputeBackend) deleteWriterJob(ctx context.Context, name string) error {
+// already gone is not an error. The delete is conditional on the Job's UID, so a writer recreated
+// under the same name since the caller inspected it is not deleted.
+func (c K8sComputeBackend) deleteWriterJob(ctx context.Context, job *batchv1.Job) error {
 	background := metav1.DeletePropagationBackground
-	err := c.clients.K8s.BatchV1().Jobs(c.bk8s.podInstanceNamespace).Delete(ctx, name,
-		metav1.DeleteOptions{PropagationPolicy: &background})
+	opts := metav1.DeleteOptions{PropagationPolicy: &background}
+	if job.UID != "" {
+		opts.Preconditions = metav1.NewUIDPreconditions(string(job.UID))
+	}
+	err := c.clients.K8s.BatchV1().Jobs(c.bk8s.podInstanceNamespace).Delete(ctx, job.Name, opts)
 	if err != nil && !errors.IsNotFound(err) {
 		return err
 	}
@@ -363,7 +367,7 @@ func (c K8sComputeBackend) removeFinishedWritersForClaim(ctx context.Context, cl
 			continue
 		}
 		core.GetLogger(ctx).Infof("removing finished writer job %s that still references cache claim %s", job.Name, claimName)
-		if err := c.deleteWriterJob(ctx, job.Name); err != nil && firstErr == nil {
+		if err := c.deleteWriterJob(ctx, job); err != nil && firstErr == nil {
 			firstErr = fmt.Errorf("delete finished writer job %s: %w", job.Name, err)
 		}
 	}

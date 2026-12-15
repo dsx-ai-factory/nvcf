@@ -324,6 +324,35 @@ func TestComputeCleanupCacheReferences_RemovesFinishedSharedWriters(t *testing.T
 	assert.True(t, errors.IsNotFound(err), "the idle claim is deleted")
 }
 
+func TestComputeCleanupCacheReferences_DeletesWritersByUID(t *testing.T) {
+	ctx := rwxTestContext(t)
+	pvc, job := rwxArtifacts()
+	done := job.DeepCopy()
+	done.UID = "writer-uid-1"
+	now := metav1.Now()
+	done.Status.Succeeded = 1
+	done.Status.CompletionTime = &now
+	claim, pv := boundSharedClaimWithVolume()
+	c, k8s := rwxTestBackend(nil, claim, pv, done)
+
+	// The fake clientset does not enforce preconditions, so capture what the delete asks for.
+	var sent *metav1.DeleteOptions
+	k8s.PrependReactor("delete", "jobs", func(action ktesting.Action) (bool, runtime.Object, error) {
+		if del, ok := action.(ktesting.DeleteAction); ok {
+			opts := del.GetDeleteOptions()
+			sent = &opts
+		}
+		return false, nil, nil
+	})
+
+	require.NoError(t, c.ComputeCleanupCacheReferences(ctx, []string{pvc.Name}))
+
+	require.NotNil(t, sent, "the finished writer is deleted")
+	require.NotNil(t, sent.Preconditions, "a writer recreated under the same name must not be deleted")
+	require.NotNil(t, sent.Preconditions.UID)
+	assert.Equal(t, done.UID, *sent.Preconditions.UID)
+}
+
 func TestComputeCleanupCacheReferences_DeletesClaimWhenWriterCleanupFails(t *testing.T) {
 	ctx := rwxTestContext(t)
 	pvc, _ := rwxArtifacts()
