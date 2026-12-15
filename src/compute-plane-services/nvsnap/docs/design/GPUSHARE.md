@@ -1383,7 +1383,11 @@ rollback.
   After a `release` that refused or failed, the tool's rollback `load`
   re-creates only what that `release` saved and freed. When exporting
   again succeeds, it exports every other allocation as it is and
-  allocates nothing for it, so a GPU with no free memory rolls back. The workload then runs on (after an NCCL verbs
+  allocates nothing for it, so a GPU with no free memory rolls back.
+  Each `release` starts a fresh fabric handle list, even if it drops
+  nothing. Another rank may have released its import and need the current
+  handle as the lookup key. Retrying `load` in the same attempt preserves
+  that key. The workload then runs on (after an NCCL verbs
   fence, the rank cannot run again, as for any refused `release`). The
   annotation
   `nvsnap.io/gpushare-fabric: "true"` is never needed to keep a workload

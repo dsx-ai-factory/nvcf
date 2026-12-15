@@ -4523,6 +4523,11 @@ static void log_left_to_driver(void)
 static void do_release(char *reply, size_t n, const char *args)
 {
     release_untouched = 1;
+    /* Only the control thread uses pubs. Start a fresh list even if the
+     * state lock is busy. A peer that released its import needs a key
+     * matching the handle it received on the previous rollback.
+     * Repeated "load" calls within this attempt keep the same list. */
+    n_pubs = 0;
     if (lock_ctl()) {
         snprintf(reply, n, "err busy (state lock)");
         /* After the fence, the other ranks release now: this one, which
@@ -4737,7 +4742,7 @@ static void do_release(char *reply, size_t n, const char *args)
      * export records here under mu. The keeper holds its references until
      * the control thread serves "void" with the app frozen (invariant 9). */
     if (r == CUDA_SUCCESS || dropped || nx) {
-        n_exps = n_pubs = 0;
+        n_exps = 0;
         __atomic_store_n(&void_armed, 1, __ATOMIC_SEQ_CST);
     }
     /* Only now does the checkpoint take what was not saved (see struct
