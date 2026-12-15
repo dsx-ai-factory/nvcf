@@ -217,7 +217,16 @@ func TestDefaultToolsWithPreferredDirUsesPinnedBinary(t *testing.T) {
 	require.NotNil(t, helm.LookPath)
 	path, err := helm.LookPath("helm")
 	require.NoError(t, err)
-	assert.Equal(t, pinnedHelm, path)
+	assert.Equal(t, realPath(t, pinnedHelm), path)
+}
+
+// realPath resolves symlinks, such as /var to /private/var on macOS, the way
+// the preferred-dir lookup does before returning the path it runs.
+func realPath(t *testing.T, path string) string {
+	t.Helper()
+	resolved, err := filepath.EvalSymlinks(path)
+	require.NoError(t, err)
+	return resolved
 }
 
 func TestDefaultToolsWithPreferredDirRejectsUnsafeBinaries(t *testing.T) {
@@ -292,7 +301,7 @@ func TestDefaultToolsWithPreferredDirRejectsUnsafeBinaries(t *testing.T) {
 	t.Run("sticky_world_writable_parent_of_bin", func(t *testing.T) {
 		stack, binDir := newStackBin(t)
 		require.NoError(t, os.Chmod(stack, 0o777|os.ModeSticky))
-		assert.Equal(t, filepath.Join(binDir, "helm"), helmLookPath(t, binDir))
+		assert.Equal(t, realPath(t, filepath.Join(binDir, "helm")), helmLookPath(t, binDir))
 	})
 
 	t.Run("group_writable_directory_inside_bin", func(t *testing.T) {
@@ -302,7 +311,7 @@ func TestDefaultToolsWithPreferredDirRejectsUnsafeBinaries(t *testing.T) {
 		require.NoError(t, os.WriteFile(filepath.Join(sub, "helm-3.16.0"), []byte("#!/bin/sh\n"), 0o755))
 		require.NoError(t, os.Remove(filepath.Join(binDir, "helm")))
 		require.NoError(t, os.Symlink(filepath.Join("versions", "helm-3.16.0"), filepath.Join(binDir, "helm")))
-		require.Equal(t, filepath.Join(binDir, "helm"), helmLookPath(t, binDir), "a safe internal symlink is used")
+		require.Equal(t, realPath(t, filepath.Join(sub, "helm-3.16.0")), helmLookPath(t, binDir), "a safe internal symlink is used")
 		require.NoError(t, os.Chmod(sub, 0o775))
 		assert.Equal(t, fallbackHelm, helmLookPath(t, binDir))
 	})
@@ -321,7 +330,20 @@ func TestDefaultToolsWithPreferredDirRejectsUnsafeBinaries(t *testing.T) {
 		require.NoError(t, os.WriteFile(filepath.Join(binDir, "helm-3.16.0"), []byte("#!/bin/sh\n"), 0o755))
 		helm := filepath.Join(binDir, "helm")
 		require.NoError(t, os.Symlink("helm-3.16.0", helm))
-		assert.Equal(t, helm, helmLookPath(t, binDir))
+		assert.Equal(t, realPath(t, filepath.Join(binDir, "helm-3.16.0")), helmLookPath(t, binDir))
+	})
+
+	// The check follows bin/helm through a hop outside bin/. The lookup
+	// returns the file it checked, so running the tool does not follow the
+	// hop again, where another user could have replaced it.
+	t.Run("symlink_hop_outside_directory_runs_checked_file", func(t *testing.T) {
+		_, binDir := newStackBin(t)
+		real := filepath.Join(binDir, "helm-3.16.0")
+		require.NoError(t, os.Rename(filepath.Join(binDir, "helm"), real))
+		hop := filepath.Join(t.TempDir(), "hop")
+		require.NoError(t, os.Symlink(real, hop))
+		require.NoError(t, os.Symlink(hop, filepath.Join(binDir, "helm")))
+		assert.Equal(t, realPath(t, real), helmLookPath(t, binDir))
 	})
 }
 

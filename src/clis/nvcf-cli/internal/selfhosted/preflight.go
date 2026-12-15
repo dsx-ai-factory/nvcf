@@ -320,9 +320,8 @@ func DefaultToolsWithPreferredDir(preferredDir string) []BinarySpec {
 
 func preferredDirLookPath(preferredDir string, fallback func(string) (string, error)) func(string) (string, error) {
 	return func(name string) (string, error) {
-		candidate := filepath.Join(preferredDir, name)
-		if usablePreferredBinary(preferredDir, candidate) {
-			return candidate, nil
+		if resolved, ok := usablePreferredBinary(preferredDir, filepath.Join(preferredDir, name)); ok {
+			return resolved, nil
 		}
 		return fallback(name)
 	}
@@ -331,43 +330,51 @@ func preferredDirLookPath(preferredDir string, fallback func(string) (string, er
 // writableByOthers is the group and world write permission.
 const writableByOthers = 0o022
 
-// usablePreferredBinary reports whether candidate is an executable regular
-// file that resolves inside preferredDir and that no other local user can
-// replace. The file and every directory from bin/ down to it must not be
+// usablePreferredBinary returns the file candidate resolves to and reports
+// whether it is an executable regular file inside preferredDir that no other
+// local user can replace. Callers run the resolved path, so symlinks that the
+// check followed are not followed again. The file and every directory from bin/ down to it must not be
 // group- or world-writable. Every directory above bin/, up to the root, must
 // not let another user replace an entry: group- or world-writable is allowed
 // only with the sticky bit, as on /tmp. Otherwise preflight falls back to the
 // host PATH rather than executing it.
-func usablePreferredBinary(preferredDir, candidate string) bool {
+func usablePreferredBinary(preferredDir, candidate string) (string, bool) {
 	absDir, err := filepath.Abs(preferredDir)
 	if err != nil {
-		return false
+		return "", false
 	}
 	dirInfo, err := os.Stat(absDir)
 	if err != nil || !dirInfo.IsDir() {
-		return false
+		return "", false
 	}
 	resolvedDir, err := filepath.EvalSymlinks(absDir)
 	if err != nil {
-		return false
+		return "", false
 	}
-	resolved, err := filepath.EvalSymlinks(candidate)
+	absCandidate, err := filepath.Abs(candidate)
 	if err != nil {
-		return false
+		return "", false
+	}
+	resolved, err := filepath.EvalSymlinks(absCandidate)
+	if err != nil {
+		return "", false
 	}
 	rel, err := filepath.Rel(resolvedDir, resolved)
 	if err != nil || !filepath.IsLocal(rel) {
-		return false
+		return "", false
 	}
 	info, err := os.Stat(resolved)
 	if err != nil || !info.Mode().IsRegular() {
-		return false
+		return "", false
 	}
 	perm := info.Mode().Perm()
 	if perm&0o111 == 0 || perm&writableByOthers != 0 {
-		return false
+		return "", false
 	}
-	return safeDirChain(filepath.Dir(resolved), resolvedDir) && safeDirChain(absDir, absDir)
+	if !safeDirChain(filepath.Dir(resolved), resolvedDir) || !safeDirChain(absDir, absDir) {
+		return "", false
+	}
+	return resolved, true
 }
 
 // safeDirChain walks from dir up to the root. Directories at or below binDir
