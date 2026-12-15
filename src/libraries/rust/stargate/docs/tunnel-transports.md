@@ -67,14 +67,26 @@ QUIC listener. Use `reverse` where pylon must dial a Stargate reverse listener.
   without closing its tunnel after about 15 to 20 s, then closes its Stargate
   connection. See the router liveness paragraph under Kubernetes.
 - If a pylon reconnects while its previous tunnel still appears open, Stargate
-  checks the registration and routing key, then sends `GET /health` through
-  the old tunnel. Any response headers, even a `503`, confirm that the path
-  works. Stargate rejects the duplicate if setup stalls or the probe fails
-  without a header timeout and the old connection remains open.
+  checks the registration and routing key, then probes the old tunnel once.
+  The old tunnel's handshake selects the probe, not the reconnecting pylon.
+  - For raw QUIC and HTTP/3, pylon advertises `supportsTunnelProbe` in the
+    handshake. For WebTransport, it sends `x-stargate-tunnel-probe: 1` on CONNECT.
+    Stargate sends `GET /_stargate/tunnel-probe` with that header and no model.
+    Pylon replies `204` locally. This does not test or change routing readiness.
+  - Without the advertisement, Stargate sends `GET /health` through pylon to
+    the backend. Periodic routing health checks always use this backend path.
+  - Any response headers, even a `503`, confirm that the path responds.
+    Stargate rejects the duplicate if setup stalls or the probe fails
+    without a header timeout and the old connection remains open.
+- Upgrade Stargate first for reconnect recovery with existing pylons. Update
+  the pylon image in the function launch specification and redeploy to enable
+  local probes. A pylon rollback or a relay that drops the advertisement
+  restores the backend probe on reconnect. Older Stargate versions still
+  reject duplicates while the previous tunnel appears open.
 - Stargate allows 200 ms for probe setup and another 200 ms for response
   headers. If the headers time out, Stargate can replace the tunnel without
-  waiting for the QUIC idle timeout. A slow backend or a relay that waits
-  for a stream to the pylon can also miss this deadline. New requests use
+  waiting for the QUIC idle timeout. A slow relay or pylon can miss either
+  probe's header deadline. A slow backend affects only `/health`. New requests use
   the replacement. Existing streams can finish on the old connection.
   Stargate does not replay them. `stargate_reverse_tunnel_replacements_total`
   counts successful replacements after a probe header timeout.

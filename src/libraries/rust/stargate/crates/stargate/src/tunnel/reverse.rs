@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
 use axum::body::Body;
-use axum::http::Method;
+use axum::http::{HeaderMap, HeaderValue, Method};
 use quinn::{Connection, ConnectionError, Endpoint, EndpointConfig};
 use tokio_util::task::TaskTracker;
 use tracing::{Instrument, Span, debug, info, info_span, warn};
@@ -27,6 +27,7 @@ use tracing_opentelemetry::OpenTelemetrySpanExt;
 
 use stargate_forwarding::{self as forwarding, ForwardingResolver, PeerResolution};
 use stargate_protocol::TunnelTransportProtocol;
+use stargate_protocol::tunnel_contract::{HEADER_TUNNEL_PROBE, TUNNEL_PROBE_PATH};
 
 use crate::routing_state::{RegistrationGeneration, StargateState};
 use crate::telemetry::inject_trace_context;
@@ -52,14 +53,22 @@ const REVERSE_PROBE_PHASE_TIMEOUT: Duration = Duration::from_millis(200);
 #[tracing::instrument(name = "stargate.reverse_tunnel_probe", skip_all, fields(
     inference_server_id = %registration.inference_server_id(),
     nvcf.cluster.id = %registration.cluster_id(),
+    probe_path = tracing::field::Empty,
     error = tracing::field::Empty,
     otel.status_code = tracing::field::Empty,
 ))]
 pub(super) async fn probe_headers_timed_out(
     old: TunnelConnection,
     registration: &RegistrationGeneration,
+    supports_tunnel_probe: bool,
 ) -> bool {
-    if let Err(error) = probe_reverse_tunnel(old, registration.inference_server_id()).await {
+    if let Err(error) = probe_reverse_tunnel(
+        old,
+        registration.inference_server_id(),
+        supports_tunnel_probe,
+    )
+    .await
+    {
         Span::current()
             .record("error", true)
             .record("otel.status_code", "ERROR");
@@ -69,11 +78,22 @@ pub(super) async fn probe_headers_timed_out(
     false
 }
 
-async fn probe_reverse_tunnel(old: TunnelConnection, server_id: &str) -> Result<()> {
-    let mut headers = health_request_headers(server_id)?;
+async fn probe_reverse_tunnel(
+    old: TunnelConnection,
+    server_id: &str,
+    supports_tunnel_probe: bool,
+) -> Result<()> {
+    let (path, mut headers) = if supports_tunnel_probe {
+        let mut headers = HeaderMap::new();
+        headers.insert(HEADER_TUNNEL_PROBE, HeaderValue::from_static("1"));
+        (TUNNEL_PROBE_PATH, headers)
+    } else {
+        ("/health", health_request_headers(server_id)?)
+    };
+    Span::current().record("probe_path", path);
+    debug!(probe_path = path, "probing installed reverse tunnel");
     inject_trace_context(&mut headers, &Span::current().context());
-    let request =
-        OpenTunnelRequest::new(Method::GET, "/health", headers, REVERSE_PROBE_PHASE_TIMEOUT);
+    let request = OpenTunnelRequest::new(Method::GET, path, headers, REVERSE_PROBE_PHASE_TIMEOUT);
     // A healthy connection can be out of stream credit. Only start the
     // response deadline once we have sent the request headers.
     let mut probe = tokio::time::timeout(

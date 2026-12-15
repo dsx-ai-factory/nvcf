@@ -20,7 +20,8 @@ use tokio_util::task::TaskTracker;
 use tracing::{info, warn};
 
 use stargate_protocol::tunnel_contract::{
-    HEADER_INFERENCE_SERVER_ID, HEADER_REVERSE_AUTH_TOKEN, WEBTRANSPORT_TUNNEL_PATH,
+    HEADER_INFERENCE_SERVER_ID, HEADER_REVERSE_AUTH_TOKEN, HEADER_TUNNEL_PROBE,
+    WEBTRANSPORT_TUNNEL_PATH,
 };
 
 use crate::metrics::StargateMetrics;
@@ -126,10 +127,14 @@ pub(super) async fn handle_reverse_webtransport_connect(
         bail!("registration ended during reverse WebTransport probe: {inference_server_id}");
     }
 
+    let supports_tunnel_probe = request
+        .headers()
+        .get(HEADER_TUNNEL_PROBE)
+        .is_some_and(|value| value == "1");
     let tunnel_connection = TunnelConnection::WebTransport(
         build_webtransport_server_connection(connection.clone(), h3_connection, stream).await?,
     );
-    if !install.finish(state, tunnel_connection, metrics) {
+    if !install.finish(state, tunnel_connection, supports_tunnel_probe, metrics) {
         bail!("duplicate reverse WebTransport connection for: {inference_server_id}");
     }
 

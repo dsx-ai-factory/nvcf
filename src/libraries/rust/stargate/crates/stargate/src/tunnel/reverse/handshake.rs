@@ -38,9 +38,10 @@ pub(super) async fn handle_reverse_handshake(
         .await
         .context("accept handshake stream")?;
 
-    let handshake = stargate_protocol::read_handshake(&mut quinn_recv)
-        .await
-        .context("read handshake message")?;
+    let (handshake, supports_tunnel_probe) =
+        stargate_protocol::protocol::read_handshake_with_tunnel_probe(&mut quinn_recv)
+            .await
+            .context("read handshake message")?;
     let inference_server_id = handshake.inference_server_id;
 
     if inference_server_id.is_empty() {
@@ -136,7 +137,7 @@ pub(super) async fn handle_reverse_handshake(
         }
         send_handshake_ack(&mut quinn_send).await?;
     }
-    if !install.finish(state, candidate, metrics) {
+    if !install.finish(state, candidate, supports_tunnel_probe, metrics) {
         connection.close(0u32.into(), b"reverse install cancelled");
         bail!("reverse tunnel install cancelled for: {inference_server_id}");
     }

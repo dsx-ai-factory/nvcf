@@ -175,6 +175,7 @@ impl RegistrationConnections {
     fn finish_reverse_install(
         &self,
         connection: TunnelConnection,
+        supports_tunnel_probe: bool,
         stale_id: Option<usize>,
     ) -> bool {
         self.state.send_if_modified(move |state| {
@@ -191,7 +192,10 @@ impl RegistrationConnections {
                 | ConnectionState::ReverseReplacing(_)
                 | ConnectionState::Retired => return false,
             }
-            *state = ConnectionState::Connected(TunnelConnectionSet::single(connection));
+            *state = ConnectionState::Connected(TunnelConnectionSet::reverse(
+                connection,
+                supports_tunnel_probe,
+            ));
             true
         })
     }
@@ -307,11 +311,12 @@ impl RegistrationGeneration {
             stale_id: None,
             committed: false,
         };
-        if let Some(old) = connections
-            .connection_set()
-            .and_then(|set| set.choose_healthy())
+        if let Some(set) = connections.connection_set()
+            && let Some(old) = set.choose_healthy()
         {
-            if super::reverse::probe_headers_timed_out(old.clone(), self).await {
+            if super::reverse::probe_headers_timed_out(old.clone(), self, set.supports_tunnel_probe)
+                .await
+            {
                 install.stale_id = Some(old.stable_id());
             } else if old.is_healthy() {
                 return None;
@@ -337,12 +342,13 @@ impl ReverseConnectionInstall {
         mut self,
         state: &StargateState,
         connection: TunnelConnection,
+        supports_tunnel_probe: bool,
         metrics: &StargateMetrics,
     ) -> bool {
         self.committed = state.commit_reverse_install(&self.registration, || {
             self.registration
                 .tunnel_connections()
-                .finish_reverse_install(connection, self.stale_id)
+                .finish_reverse_install(connection, supports_tunnel_probe, self.stale_id)
         });
         if self.committed
             && let Some(stable_id) = self.stale_id
@@ -373,6 +379,8 @@ impl Drop for ReverseConnectionInstall {
 #[derive(Clone)]
 pub(super) struct TunnelConnectionSet {
     inner: Arc<TunnelConnectionSetInner>,
+    // A reverse set contains exactly one tunnel. Its peer can change on every install.
+    supports_tunnel_probe: bool,
 }
 
 struct TunnelConnectionSetInner {
@@ -394,6 +402,7 @@ impl TunnelConnectionSet {
     pub(super) fn new(connections: Vec<TunnelConnection>) -> Result<Self> {
         ensure!(!connections.is_empty(), "tunnel connection set is empty");
         Ok(Self {
+            supports_tunnel_probe: false,
             inner: Arc::new(TunnelConnectionSetInner {
                 connections,
                 cursor: AtomicUsize::new(0),
@@ -401,8 +410,10 @@ impl TunnelConnectionSet {
         })
     }
 
-    pub(super) fn single(connection: TunnelConnection) -> Self {
-        Self::new(vec![connection]).expect("single tunnel connection is nonempty")
+    pub(super) fn reverse(connection: TunnelConnection, supports_tunnel_probe: bool) -> Self {
+        let mut set = Self::new(vec![connection]).expect("single tunnel connection is nonempty");
+        set.supports_tunnel_probe = supports_tunnel_probe;
+        set
     }
 
     #[cfg(test)]

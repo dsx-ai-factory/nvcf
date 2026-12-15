@@ -72,7 +72,7 @@ loop heartbeat / model stats updates
     end note
     Watcher -> Quic: await_reverse_connection(id, timeout)
     alt reverse connection arrives in time
-      Tunnel -> Reverse: QUIC connect + handshake stream\n(includes auth_token)
+      Tunnel -> Reverse: QUIC connect + handshake stream\n(auth_token, optional supportsTunnelProbe)
       Reverse -> NVCF: AuthLlmWorker(handshake.auth_token)
       NVCF --> Reverse: routing_key
       Reverse -> State: reverse_tunnel_registration(id)
@@ -84,7 +84,13 @@ loop heartbeat / model stats updates
             Reverse --> Tunnel: NACK (duplicate)
           else slot reserved
             opt old tunnel open
-              Quic -> Tunnel: GET /health on old tunnel\n200 ms for setup, then 200 ms for headers
+              note over Quic,Tunnel: One probe on the old tunnel: 200 ms setup, then 200 ms for headers
+              alt old tunnel advertised local probe support
+                Quic -> Tunnel: GET /_stargate/tunnel-probe with internal marker
+                note right of Tunnel: Pylon replies 204 locally if reachable.
+              else no advertisement
+                Quic -> Tunnel: GET /health through Pylon to backend
+              end
             end
             alt old tunnel still open: any headers (even 503) or inconclusive probe
               Quic -> Quic: Release slot and keep old tunnel
@@ -94,7 +100,7 @@ loop heartbeat / model stats updates
                 Reverse --> Tunnel: ACK only if registration is current\nand new tunnel is healthy
                 note right of Reverse: Abort replacement if the check or ACK fails.
               end
-              Reverse -> State: Commit only for the same registration\nand a healthy new tunnel
+              Reverse -> State: Commit tunnel and probe support only for\nthe same registration and a healthy new tunnel
               alt commit succeeds
                 Quic --> Watcher: Connected
                 alt replacement after header timeout
