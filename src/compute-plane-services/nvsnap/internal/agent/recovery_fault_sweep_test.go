@@ -272,3 +272,92 @@ func TestRestorePublish_UncommittedRoutePrecedesTheRank(t *testing.T) {
 		})
 	}
 }
+
+// A registration can appear in between a sweep's pod read and its
+// route list. Neither a newly cold workload nor an unreadable API is
+// evidence that it is safe to remove the route.
+func TestRestorePublish_UncommittedRouteRecheck(t *testing.T) {
+	for _, fault := range []string{"missing API", "one missing list", "unavailable", "unauthorized", "starts cold", "changed route"} {
+		t.Run(fault, func(t *testing.T) {
+			c, kc, leader := groupFixture(t)
+			token := newAttemptHead(leader)
+			p := markedWithClaim(t, kc, leader, token)
+			delete(p.Annotations, webhook.CRIURestoredAnnotation)
+			p.Spec.Containers = kubeRank(p.Namespace, p.Name, string(p.UID), "10.0.0.5", "kubernetes").Spec.Containers
+			if _, err := kc.CoreV1().Pods(p.Namespace).Update(t.Context(), p, metav1.UpdateOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			setRecord(t, kc, map[string]string{groupAttemptKey(leader): token})
+			route := workerCR(p.Namespace, p.Name, p.Name, string(p.UID), true, workerSpec("10.0.0.5"))
+			route.SetUID("route")
+			route.SetResourceVersion("21")
+			dyn := fakeDyn(route)
+			if fault == "missing API" {
+				dyn = fakeDyn()
+			}
+			c.a.dynClient = dyn
+			lists := 0
+			recovered := false
+			dyn.PrependReactor("list", "*", func(k8stesting.Action) (bool, runtime.Object, error) {
+				if recovered {
+					return false, nil, nil
+				}
+				lists++
+				switch fault {
+				case "missing API", "one missing list":
+					if fault == "missing API" || lists == 1 {
+						return true, nil, apierrors.NewNotFound(dynamoWorkerMetadata.GroupResource(), "")
+					}
+				case "unavailable":
+					return true, nil, apierrors.NewServiceUnavailable("unavailable")
+				case "unauthorized":
+					return true, nil, apierrors.NewUnauthorized("denied")
+				case "starts cold":
+					cur := trackedPod(t, kc, p.Name)
+					cur.Annotations[webhook.ColdStartedAnnotation] = "started"
+					if err := kc.Tracker().Update(podsGVR, cur, p.Namespace); err != nil {
+						t.Fatal(err)
+					}
+				}
+				return false, nil, nil
+			})
+			deletes := 0
+			dyn.PrependReactor("delete", "*", func(act k8stesting.Action) (bool, runtime.Object, error) {
+				deletes++
+				if fault == "changed route" && !recovered {
+					pre := act.(k8stesting.DeleteAction).GetDeleteOptions().Preconditions
+					if pre == nil || pre.UID == nil || *pre.UID != route.GetUID() || pre.ResourceVersion == nil || *pre.ResourceVersion != route.GetResourceVersion() {
+						t.Fatal("route delete without the listed UID and version")
+					}
+					return true, nil, apierrors.NewConflict(dynamoWorkerMetadata.GroupResource(), p.Name, errors.New("new route"))
+				}
+				return false, nil, nil
+			})
+			sweepAsAnotherAgent(t, c, kc, p)
+			recovered = true
+			there, _, deleting := podState(kc, p.Namespace, p.Name, p.UID)
+			routes := routesOwnedBy(t, dyn, p.Namespace, p.UID)
+			if lists == 0 {
+				t.Fatal("did not exercise route cleanup")
+			}
+			switch fault {
+			case "missing API", "one missing list":
+				if there && !deleting || len(routes) != 0 || lists < 2 {
+					t.Fatalf("rank present=%v deleting=%v routes=%v lists=%d", there, deleting, routes, lists)
+				}
+			case "starts cold":
+				if !there || deleting || len(routes) != 1 || deletes != 0 {
+					t.Fatal("deleted a newly cold workload or its registration")
+				}
+			default:
+				if !there || deleting || len(routes) != 1 || fault == "changed route" && deletes == 0 {
+					t.Fatal("rank or route lost while withdrawal was unconfirmed")
+				}
+				sweepAsAnotherAgent(t, c, kc, p)
+				if there, _, deleting := podState(kc, p.Namespace, p.Name, p.UID); there && !deleting || len(routesOwnedBy(t, dyn, p.Namespace, p.UID)) != 0 {
+					t.Fatal("did not recover after the route API answered")
+				}
+			}
+		})
+	}
+}
