@@ -18,8 +18,11 @@ limitations under the License.
 package client
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -315,4 +318,70 @@ func TestBindingsCoverEveryDestinationOfTheirCredential(t *testing.T) {
 			})
 		}
 	}
+}
+
+func captureDroppedCredentialWarnings(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	var buf bytes.Buffer
+	prevOut := droppedCredentialOutput
+	droppedCredentialOutput = &buf
+	warnedDroppedCredentials = sync.Map{}
+	t.Cleanup(func() {
+		droppedCredentialOutput = prevOut
+		warnedDroppedCredentials = sync.Map{}
+	})
+	return &buf
+}
+
+func TestBoundStateCredentials_WarnsWithReasonAndRecovery(t *testing.T) {
+	route := &Config{ClientID: "acct", BaseHTTPURL: "https://api.example"}
+	other := &Config{ClientID: "acct", BaseHTTPURL: "https://api.other"}
+
+	t.Run("saved by an older CLI", func(t *testing.T) {
+		out := captureDroppedCredentialWarnings(t)
+		boundStateCredentials(&state.State{APIKey: "nvapi-secret-value", Token: "admin-secret-value"}, route)
+		got := out.String()
+		assert.Contains(t, got, "Saved function API key for account acct is not used: it was saved by an older nvcf-cli")
+		assert.Contains(t, got, "nvcf-cli api-key generate --for function")
+		assert.Contains(t, got, "Saved admin token for account acct is not used")
+		assert.Contains(t, got, "nvcf-cli init")
+		assert.NotContains(t, got, "secret-value")
+	})
+
+	t.Run("issued for other endpoints", func(t *testing.T) {
+		out := captureDroppedCredentialWarnings(t)
+		saved := &state.State{NVCTAPIKey: "task-secret", NVCTAPIKeyBinding: TaskKeyBinding(&Config{ClientID: "acct", BaseNVCTURL: "https://tasks.other"})}
+		boundStateCredentials(saved, other)
+		assert.Contains(t, out.String(), "Saved task API key for account acct is not used: it was issued for different endpoints")
+		assert.Contains(t, out.String(), "nvcf-cli api-key generate --for task")
+	})
+
+	t.Run("once per command", func(t *testing.T) {
+		out := captureDroppedCredentialWarnings(t)
+		for i := 0; i < 3; i++ {
+			boundStateCredentials(&state.State{APIKey: "k"}, route)
+		}
+		assert.Equal(t, 1, strings.Count(out.String(), "[WARNING]"))
+	})
+
+	t.Run("silent when supplied explicitly", func(t *testing.T) {
+		out := captureDroppedCredentialWarnings(t)
+		viper.Set("api_key", "explicit-key")
+		t.Cleanup(func() { viper.Set("api_key", "") })
+		got := boundStateCredentials(&state.State{APIKey: "k"}, route)
+		assert.Empty(t, got.APIKey)
+		assert.Empty(t, out.String())
+	})
+
+	t.Run("silent when expired", func(t *testing.T) {
+		out := captureDroppedCredentialWarnings(t)
+		boundStateCredentials(&state.State{APIKey: "k", APIKeyExpiration: time.Now().Add(-time.Hour)}, route)
+		assert.Empty(t, out.String())
+	})
+
+	t.Run("silent when bound", func(t *testing.T) {
+		out := captureDroppedCredentialWarnings(t)
+		boundStateCredentials(&state.State{APIKey: "k", APIKeyBinding: FunctionKeyBinding(route)}, route)
+		assert.Empty(t, out.String())
+	})
 }

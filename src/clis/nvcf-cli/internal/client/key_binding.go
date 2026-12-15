@@ -18,8 +18,13 @@ limitations under the License.
 package client
 
 import (
+	"fmt"
+	"io"
 	"log"
+	"os"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/spf13/viper"
 
@@ -79,6 +84,22 @@ func ICMSKeyBindingFor(c *Config, icmsURL string) string {
 	return KeyBinding(c.ClientID, icmsURL, c.ICMSHost)
 }
 
+// savedCredential names a credential kept in the state file, the config key
+// that supplies it explicitly, and the command that saves a new one.
+type savedCredential struct {
+	name      string
+	configKey string
+	recovery  string
+}
+
+var (
+	functionKeyCredential    = savedCredential{"function API key", "api_key", "nvcf-cli api-key generate --for function"}
+	taskKeyCredential        = savedCredential{"task API key", "nvct_api_key", "nvcf-cli api-key generate --for task"}
+	eventLedgerKeyCredential = savedCredential{"Event Ledger API key", "event_ledger_api_key", "nvcf-cli api-key generate --for event-ledger"}
+	icmsKeyCredential        = savedCredential{"ICMS API key", "icms_api_key", "nvcf-cli api-key generate --for icms"}
+	adminTokenCredential     = savedCredential{"admin token", "token", "nvcf-cli init"}
+)
+
 // boundStateCredentials returns a copy of s without the saved credentials
 // that were issued for a different route than route.
 //
@@ -90,26 +111,18 @@ func boundStateCredentials(s *state.State, route *Config) *state.State {
 		return &state.State{}
 	}
 	out := *s
-	if mismatchedBinding(s.APIKey, s.APIKeyBinding, FunctionKeyBinding(route)) {
-		logDroppedStateCredential(route, "function API key")
-		out.APIKey = ""
+	drop := func(key *string, expiration time.Time, saved, current string, cred savedCredential) {
+		if !mismatchedBinding(*key, saved, current) {
+			return
+		}
+		reportDroppedStateCredential(route, cred, saved == "", expiration)
+		*key = ""
 	}
-	if mismatchedBinding(s.NVCTAPIKey, s.NVCTAPIKeyBinding, TaskKeyBinding(route)) {
-		logDroppedStateCredential(route, "task API key")
-		out.NVCTAPIKey = ""
-	}
-	if mismatchedBinding(s.EventLedgerAPIKey, s.EventLedgerAPIKeyBinding, EventLedgerKeyBinding(route)) {
-		logDroppedStateCredential(route, "Event Ledger API key")
-		out.EventLedgerAPIKey = ""
-	}
-	if mismatchedBinding(s.ICMSAPIKey, s.ICMSAPIKeyBinding, ICMSKeyBinding(route)) {
-		logDroppedStateCredential(route, "ICMS API key")
-		out.ICMSAPIKey = ""
-	}
-	if mismatchedBinding(s.Token, s.TokenBinding, AdminTokenBinding(route)) {
-		logDroppedStateCredential(route, "admin token")
-		out.Token = ""
-	}
+	drop(&out.APIKey, s.APIKeyExpiration, s.APIKeyBinding, FunctionKeyBinding(route), functionKeyCredential)
+	drop(&out.NVCTAPIKey, s.NVCTAPIKeyExpiration, s.NVCTAPIKeyBinding, TaskKeyBinding(route), taskKeyCredential)
+	drop(&out.EventLedgerAPIKey, s.EventLedgerAPIKeyExpiration, s.EventLedgerAPIKeyBinding, EventLedgerKeyBinding(route), eventLedgerKeyCredential)
+	drop(&out.ICMSAPIKey, s.ICMSAPIKeyExpiration, s.ICMSAPIKeyBinding, ICMSKeyBinding(route), icmsKeyCredential)
+	drop(&out.Token, s.TokenExpiration, s.TokenBinding, AdminTokenBinding(route), adminTokenCredential)
 	return &out
 }
 
@@ -122,8 +135,35 @@ func mismatchedBinding(key, saved, current string) bool {
 	return saved == "" || saved != current
 }
 
-func logDroppedStateCredential(route *Config, what string) {
-	if route.Debug {
-		log.Printf("DEBUG: Ignoring saved %s: it was issued for a different endpoint configuration", what)
+// droppedCredentialOutput receives the warnings about saved credentials that
+// are not used. Warnings go to stderr so they do not mix with command output.
+var droppedCredentialOutput io.Writer = os.Stderr
+
+// warnedDroppedCredentials keeps each warning to once per process, since a
+// command can load its configuration more than once.
+var warnedDroppedCredentials sync.Map
+
+// reportDroppedStateCredential tells the user that a saved credential is not
+// used, why, and how to replace it. It stays silent when the credential is
+// supplied explicitly through the environment or the config file, since that
+// value is used instead, and when the saved one has expired anyway.
+func reportDroppedStateCredential(route *Config, cred savedCredential, unbound bool, expiration time.Time) {
+	explicit := viper.GetString(cred.configKey) != ""
+	expired := !expiration.IsZero() && time.Now().After(expiration)
+	reason := "it was issued for different endpoints than the current configuration"
+	if unbound {
+		reason = "it was saved by an older nvcf-cli without the endpoints it was issued for"
 	}
+	if route.Debug {
+		log.Printf("DEBUG: Ignoring saved %s for account %s: %s", cred.name, route.ClientID, reason)
+	}
+	if explicit || expired {
+		return
+	}
+	msg := fmt.Sprintf("Saved %s for account %s is not used: %s. Run '%s' to save one for the current endpoints.",
+		cred.name, route.ClientID, reason, cred.recovery)
+	if _, seen := warnedDroppedCredentials.LoadOrStore(msg, true); seen {
+		return
+	}
+	fmt.Fprintf(droppedCredentialOutput, "[WARNING] %s\n", msg)
 }
