@@ -1007,11 +1007,14 @@ rollback.
   (a seccomp profile), the shim keeps its earlier behaviour: no fd is proven
   the same (as when `kcmp` failed before), NCCL's RDMA files are told by
   number, nothing is voided, and `void` says `fd-identity-unverified`. If `void` fails, the tool does not roll back (the
-  copies may be half voided) and reports a failed rollback. Every rollback
-  after a successful `release` (a failed lock, a memory refusal, a memory
-  vote's abort, a freeze that fails), and a failed `release`, is voided the
-  same way first (a pid that cannot be frozen is asked unfrozen, which does
-  only if its own release failed; otherwise the rollback fails), and the tool refuses to checkpoint a process that still has a
+  copies may be half voided) and reports a failed rollback. Before rollback,
+  the tool sends `void` even when `release` failed partway. Once a rank
+  has dropped an import, multicast object or saved allocation, its exports
+  are voided together as after a successful release. Otherwise a copy can
+  pin the memory that `load` needs to re-create a dropped allocation on a
+  full GPU. Allocations still mapped keep their backing. If a rank cannot
+  be frozen, rollback can proceed only if it has nothing to void.
+  The tool refuses to checkpoint a process that still has a
   keeper thread. Quiesced, before the memory guard, the vote and any
   `release`, the tool sends each pid an unfrozen `void 0`, which changes
   nothing with no release pending. Any answer but `ok not released` means

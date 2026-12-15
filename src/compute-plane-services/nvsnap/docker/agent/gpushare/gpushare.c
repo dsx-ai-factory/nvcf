@@ -2019,7 +2019,7 @@ static pthread_mutex_t ksmu = PTHREAD_MUTEX_INITIALIZER;
 static unsigned keep_gen;          /* bumped at each keeper's start */
 static int kcmp_state;             /* 1: kcmp worked at this keeper's start; -1: denied there */
 static int kcmp_errno;
-static int void_armed;             /* a "release" succeeded since the last "void" */
+static int void_armed;             /* a full or partial "release" needs "void" */
 
 struct ld64 { unsigned long long ino; long long off; unsigned short reclen; unsigned char type; char name[]; };
 
@@ -3241,7 +3241,7 @@ static void void_one(const char *name, int dirfd, void *arg)
     else v->unproven = 2;
 }
 
-/* "void [restore tid]", sent by the tool after a successful "release",
+/* "void [restore tid]", sent by the tool after a full or partial "release",
  * with the app's threads frozen: the app's copies of its exported fds
  * pinned the memory "release" freed, and CRIU cannot dump them. Then the
  * keeper drops every reference and exits. Takes neither mu nor kmu: a
@@ -3249,8 +3249,8 @@ static void void_one(const char *name, int dirfd, void *arg)
 static void refuse_unkept(char *reply, size_t n);
 static void do_void(char *reply, size_t n, const char *arg)
 {
-    /* void_all freezes every rank, even one whose release failed. That
-     * rank has nothing to void. Its frozen threads may hold mu or rmu.
+    /* void_all freezes every rank, even one whose release refused before
+     * dropping anything. Its frozen threads may hold mu or rmu.
      * Leave the unfrozen preflight ("void 0") and every armed void intact. */
     const char *mode = arg ? strchr(arg, ' ') : NULL;
     if (mode && !strcmp(mode, " rollback") && !__atomic_load_n(&void_armed, __ATOMIC_SEQ_CST)) {
@@ -4621,12 +4621,12 @@ static void do_release(char *reply, size_t n, const char *args)
     CUresult r = CUDA_SUCCESS;
     const char *what = "";
     int dev = push_any_ctx();
-    int nm = 0, nmc = 0;
+    int nm = 0, nmc = 0, dropped = 0;
     for (int i = 0; r == CUDA_SUCCESS && i < n_maps; i++)
         if (!maps[i].down) {
             what = "unmap import";
             r = maps[i].dead ? dead_unmap(&maps[i]) : REAL(r_unmap, "cuMemUnmap")(maps[i].va, maps[i].size);
-            if (r == CUDA_SUCCESS) maps[i].down = 1, maps[i].dead = 0;
+            if (r == CUDA_SUCCESS) maps[i].down = dropped = 1, maps[i].dead = 0;
             nm++;
         } else if (maps[i].gone) {
             /* Down, but a failed dead_map or dead_unmap left granules of
@@ -4647,21 +4647,27 @@ static void do_release(char *reply, size_t n, const char *args)
         ucopy_drop(&imps[i].uc);  /* would pin the exporter's memory */
         if (imps[i].released) continue;
         what = "release import";
-        if (!imps[i].app_released) r = REAL(r_release, "cuMemRelease")(imps[i].cur_h);
+        /* An import already released and unmapped by the app changes
+         * nothing. A mapping it kept was counted by the unmap above. */
+        if (!imps[i].app_released) {
+            r = REAL(r_release, "cuMemRelease")(imps[i].cur_h);
+            if (r == CUDA_SUCCESS) dropped = 1;
+        }
         if (r == CUDA_SUCCESS) imps[i].released = 1;
     }
     /* Multicast: unmap, unbind, then drop the object. */
     for (int i = 0; r == CUDA_SUCCESS && i < n_mcmaps; i++) {
         if (mcmaps[i].down) continue;
         what = "unmap multicast";
-        if ((r = REAL(r_unmap, "cuMemUnmap")(mcmaps[i].va, mcmaps[i].size)) == CUDA_SUCCESS) mcmaps[i].down = 1;
+        if ((r = REAL(r_unmap, "cuMemUnmap")(mcmaps[i].va, mcmaps[i].size)) == CUDA_SUCCESS)
+            mcmaps[i].down = dropped = 1;
     }
     for (int i = 0; r == CUDA_SUCCESS && i < n_mcbinds; i++) {
         struct mcbind *b = &mcbinds[i];
         if (b->unbound) continue;
         what = "unbind multicast";
         r = REAL(r_mc_unbind, "cuMulticastUnbind")(mcs[b->mc].cur_h, b->dev, b->mcoff, b->size);
-        if (r == CUDA_SUCCESS) b->unbound = 1;
+        if (r == CUDA_SUCCESS) b->unbound = dropped = 1;
     }
     /* A creator cannot tell whether its object is still used once the app
      * has let go of it here: by importers in other processes, or by this
@@ -4683,7 +4689,10 @@ static void do_release(char *reply, size_t n, const char *args)
             continue;
         }
         what = "release multicast";
-        if (!mcs[i].app_released || mcs[i].own) r = REAL(r_release, "cuMemRelease")(mcs[i].cur_h);
+        if (!mcs[i].app_released || mcs[i].own) {
+            r = REAL(r_release, "cuMemRelease")(mcs[i].cur_h);
+            if (r == CUDA_SUCCESS) dropped = 1;
+        }
         if (r == CUDA_SUCCESS) mcs[i].released = 1, mcs[i].own = 0;
         nmc += live;
     }
@@ -4692,6 +4701,7 @@ static void do_release(char *reply, size_t n, const char *args)
     for (int i = 0; r == CUDA_SUCCESS && i < n_vallocs; i++) {
         what = "save allocation";
         r = valloc_drop(&vallocs[i]);
+        if (vallocs[i].dropped) dropped = 1;
         nb += vallocs[i].size;
     }
     int nx = 0;
@@ -4721,12 +4731,15 @@ static void do_release(char *reply, size_t n, const char *args)
         if (r == CUDA_SUCCESS) r = REAL(r_host_unreg, "cuMemHostUnregister")(hregs[i].p);
         if (r == CUDA_SUCCESS) hregs[i].down = 1;
     }
-    /* Exported fds pin the pre-checkpoint memory: the app's copies are
-     * pointed at /dev/null by "void", which the tool sends next with the
-     * app's threads frozen (invariant 9); the references stay with the
-     * keeper until then. */
-    if (r == CUDA_SUCCESS) n_exps = n_pubs = 0;
-    if (r == CUDA_SUCCESS) __atomic_store_n(&void_armed, 1, __ATOMIC_SEQ_CST);
+    /* A later failure still needs "void" before rollback: an export can
+     * pin the very memory "load" needs to re-create. Both dropped and nx
+     * count an unmap even if the handle release then failed. Retire the
+     * export records here under mu. The keeper holds its references until
+     * the control thread serves "void" with the app frozen (invariant 9). */
+    if (r == CUDA_SUCCESS || dropped || nx) {
+        n_exps = n_pubs = 0;
+        __atomic_store_n(&void_armed, 1, __ATOMIC_SEQ_CST);
+    }
     /* Only now does the checkpoint take what was not saved (see struct
      * lmap); the saved ones are re-created at "load", new. */
     for (int i = 0; r == CUDA_SUCCESS && i < n_lmaps; i++) lmaps[i].ckpt = 1;

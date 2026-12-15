@@ -669,6 +669,9 @@ int main(int argc, char **argv)
         if (original < 0 || second < 0 || other < 0 || n_exps != 2) return 3;
         slot_a = exps[0].slot;
         if (!kis(slot_a, "/memfd:nvexp")) return 3;
+        /* A historical import the app already released is no progress. */
+        CUmemGenericAllocationHandle ih;
+        if (w_import(&ih, (void *)(uintptr_t)second, CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR) || w_release(ih)) return 3;
         /* The app keeps a duplicate, reusing the original number for an unrelated file. */
         if ((exported = dup(original)) < 0 || dup2(other, original) < 0) return 3;
         stub_bad_copy = !strcmp(c, "first") ? a : !strcmp(c, "second") ? b : 0;
