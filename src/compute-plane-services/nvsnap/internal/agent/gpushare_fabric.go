@@ -1148,6 +1148,9 @@ func (a *Agent) groupCheckpoint(ctx context.Context, req GroupCheckpointRequest,
 	session := newFabricSession()
 	log = log.WithField("fabricSession", session)
 
+	// The hold and the checkpoint must use the same observed UIDs.
+	// Keep these per-session values off the caller's slice.
+	req.Members = append([]CheckpointRequest(nil), req.Members...)
 	members := make([]fabricMember, len(req.Members))
 	bases := make([]string, len(req.Members))
 	uids := make([]types.UID, len(req.Members))
@@ -1165,6 +1168,7 @@ func (a *Agent) groupCheckpoint(ctx context.Context, req GroupCheckpointRequest,
 			return nil, fmt.Errorf("member %s/%s: source pod UID changed or missing before checkpoint", m.Namespace, m.PodName)
 		}
 		uids[i] = pod.UID
+		req.Members[i].SourcePodUID = string(pod.UID)
 		baselines[i] = baselineOf(pod)
 		if !m.Companion {
 			rankPods = append(rankPods, pod)
@@ -1195,7 +1199,6 @@ func (a *Agent) groupCheckpoint(ctx context.Context, req GroupCheckpointRequest,
 	finished := make([]bool, len(req.Members))
 	var wg sync.WaitGroup
 	for i, m := range req.Members {
-		m.SourcePodUID = string(uids[i])
 		m.LeaveRunning = req.LeaveRunning
 		if m.Companion {
 			m.GroupSession = session

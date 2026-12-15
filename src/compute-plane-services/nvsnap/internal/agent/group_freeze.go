@@ -181,9 +181,9 @@ func (a *Agent) freezeHandler(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		q := r.URL.Query()
-		if err := a.holdMember(r.Context(), v["session"], v["namespace"], v["pod"], q.Get("container"), q.Get("keep") == "true"); err != nil {
+		if err := a.holdMember(r.Context(), v["session"], v["namespace"], v["pod"], q.Get("container"), q.Get("sourcePodUid"), q.Get("keep") == "true"); err != nil {
 			code := http.StatusInternalServerError
-			if errors.Is(err, errHoldReleased) {
+			if errors.Is(err, errHoldReleased) || errors.Is(err, errSourcePodChanged) {
 				code = http.StatusConflict
 			}
 			failErr(w, code, err, codeInternal)
@@ -547,6 +547,9 @@ func holdMembers(ctx context.Context, client *http.Client, session string, membe
 			defer wg.Done()
 			u := fmt.Sprintf("%s/v1/group-freeze/%s/%s/%s?phase=hold&container=%s&keep=%t", base, url.PathEscape(session),
 				url.PathEscape(m.Namespace), url.PathEscape(m.PodName), url.QueryEscape(m.ContainerName), !m.Companion)
+			if m.SourcePodUID != "" {
+				u += "&sourcePodUid=" + url.QueryEscape(m.SourcePodUID)
+			}
 			if err := postNoContent(ctx, client, u); err != nil {
 				log.WithError(err).WithField("pod", m.Namespace+"/"+m.PodName).Warn("group capture: cannot hold a member's pod; it keeps running during the capture")
 			}

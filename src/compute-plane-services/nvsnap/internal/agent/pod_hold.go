@@ -461,12 +461,15 @@ func (a *Agent) recoverPodHolds(log *logrus.Entry) {
 
 // holdMember holds a member pod of capture session (the freeze handler's
 // hold phase): it finds the member's container and freezes its pod.
-func (a *Agent) holdMember(ctx context.Context, session, ns, pod, container string, keep bool) error {
+func (a *Agent) holdMember(ctx context.Context, session, ns, pod, container, uid string, keep bool) error {
 	info, err := a.runtime.FindContainerByPod(ctx, ns, pod, container)
 	if err != nil {
 		return fmt.Errorf("find container %s of %s/%s: %w", container, ns, pod, err)
 	}
 	log := a.log.WithFields(logrus.Fields{"pod": ns + "/" + pod, "session": session})
+	if uid != "" && info.Labels["io.kubernetes.pod.uid"] != uid {
+		return errSourcePodChanged
+	}
 	return a.holdPod(holdKey(session, ns, pod), int(info.PID), keep, log)
 }
 
