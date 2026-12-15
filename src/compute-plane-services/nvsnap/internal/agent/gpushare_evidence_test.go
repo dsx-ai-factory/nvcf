@@ -1934,3 +1934,19 @@ func TestRecordLogScan_CurrentTerminatedIDChanged(t *testing.T) {
 		t.Errorf("another terminated container's log should be unverified, got %+v", s)
 	}
 }
+
+// A restart count can reset. Even a cached previous log with the same
+// count cannot identify a run the event did not name.
+func TestRecordLogScan_PreviousRunMissingFromEvent(t *testing.T) {
+	a, cs := fallbackAgent(t)
+	live := prevScanPod(t, cs)
+	event := live.DeepCopy()
+	event.Status.ContainerStatuses[0].LastTerminationState.Terminated.ContainerID = ""
+	a.kubeClient = plantedLogs{Interface: cs, previous: oomLine + "\n"}
+	for _, pod := range []*corev1.Pod{event, live, event} {
+		s := a.recordLogScan(context.Background(), pod, "engine")
+		if s.Pointer.Run != runPrevious || s.Lines != 1 || s.Pointer.Unverified != (pod == event) {
+			t.Errorf("event ID %q: wrong attribution of previous log: %+v", lastTerminatedID(pod, "engine"), s)
+		}
+	}
+}
