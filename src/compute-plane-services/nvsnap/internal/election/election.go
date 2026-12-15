@@ -30,6 +30,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -202,6 +203,10 @@ func (e *LeaseElector) VerifyStamp(ctx context.Context, pod *corev1.Pod, hash, n
 	return nil
 }
 
+// ErrNotLeader distinguishes a missing or mismatched election from an
+// API failure. Only the latter needs another expiry attempt.
+var ErrNotLeader = errors.New("no matching election leader")
+
 // ExpireRefused advances the deadline only for a verified leader.
 // Re-read and verify on conflict, including a bind by verifiedLeader.
 // The Lease resourceVersion protects a replacement election.
@@ -234,27 +239,27 @@ func (e *LeaseElector) verifiedLeader(ctx context.Context, pod *corev1.Pod, hash
 	lease, err := e.KubeClient.CoordinationV1().Leases(e.Namespace).Get(ctx, LeaseName(hash), metav1.GetOptions{})
 	if err != nil {
 		if apierrors.IsNotFound(err) {
-			return nil, fmt.Errorf("no live election for the hash")
+			return nil, fmt.Errorf("%w: no live election for the hash", ErrNotLeader)
 		}
 		return nil, fmt.Errorf("read the election: %w", err)
 	}
 	id := pod.Annotations[ElectionIDAnnotation]
 	switch {
 	case lease.Annotations[HashAnnotation] != hash:
-		return nil, fmt.Errorf("the election is for another hash")
+		return nil, fmt.Errorf("%w: the election is for another hash", ErrNotLeader)
 	case id == "" || lease.Spec.HolderIdentity == nil || *lease.Spec.HolderIdentity != id || lease.Annotations[LeaderIDAnnotation] != id:
-		return nil, fmt.Errorf("the pod is not the election's leader")
+		return nil, fmt.Errorf("%w: the pod is not the election's leader", ErrNotLeader)
 	case lease.Annotations[LeaderNamespaceAnnotation] != pod.Namespace:
-		return nil, fmt.Errorf("the election's leader is in another namespace")
+		return nil, fmt.Errorf("%w: the election's leader is in another namespace", ErrNotLeader)
 	case lease.Annotations[LeaderSpecAnnotation] == "" || lease.Annotations[LeaderSpecAnnotation] != SpecIdentity(pod, e.MainContainer):
-		return nil, fmt.Errorf("the pod does not run what the election's leader was admitted with")
+		return nil, fmt.Errorf("%w: the pod does not run what the election's leader was admitted with", ErrNotLeader)
 	}
 	uid, err := e.bindLeader(ctx, lease)
 	if err != nil {
 		return nil, err
 	}
 	if uid == "" || pod.UID != uid {
-		return nil, fmt.Errorf("the pod is not the election's leader pod")
+		return nil, fmt.Errorf("%w: the pod is not the election's leader pod", ErrNotLeader)
 	}
 	return lease, nil
 }
@@ -277,8 +282,11 @@ func (e *LeaseElector) bindLeader(ctx context.Context, lease *coordinationv1.Lea
 			return fmt.Errorf("list the election's leader candidates: %w", err)
 		}
 		leader, err := ResolveLeader(lease, pods.Items)
-		if err != nil || leader == nil {
-			return err
+		if err != nil {
+			return fmt.Errorf("%w: %w", ErrNotLeader, err)
+		}
+		if leader == nil {
+			return nil
 		}
 		next := lease.DeepCopy()
 		next.Annotations[LeaderUIDAnnotation] = string(leader.UID)
@@ -292,7 +300,7 @@ func (e *LeaseElector) bindLeader(ctx context.Context, lease *coordinationv1.Lea
 					return gerr
 				}
 				if cur.UID != lease.UID {
-					return fmt.Errorf("the election was replaced")
+					return fmt.Errorf("%w: the election was replaced", ErrNotLeader)
 				}
 				*lease = *cur
 			}

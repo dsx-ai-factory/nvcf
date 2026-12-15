@@ -17,6 +17,7 @@ go_library(
         "//src/compute-plane-services/nvsnap/internal/capturehold",
         "//src/compute-plane-services/nvsnap/internal/checkpointstore",
         "//src/compute-plane-services/nvsnap/internal/criu/mountinfo",
+        "//src/compute-plane-services/nvsnap/internal/election",
         "//src/compute-plane-services/nvsnap/internal/tracing",
         "@com_github_sirupsen_logrus//:logrus",
         "@io_k8s_api//core/v1:core",

@@ -37,6 +37,7 @@ import (
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/cachedirlayout"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/capturehold"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/checkpointstore"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/election"
 )
 
 // DefaultCaptureLabel is the pod-label key the agent watches for capture
@@ -45,11 +46,10 @@ import (
 const DefaultCaptureLabel = "nvsnap.io/capture"
 
 // stampedHashAnnotation is the hash the election webhook composed at
-// admission (election.HashAnnotation; duplicated here so rootfsonly does
-// not import election). A verified stamp overrides the watcher's own
+// admission. A verified stamp overrides the watcher's own
 // composition, which would otherwise differ from admission's by the
 // resolved image digest and the webhook-injected env.
-const stampedHashAnnotation = "nvsnap.io/hash"
+const stampedHashAnnotation = election.HashAnnotation
 
 // StampVerifier confirms a pod's stamped hash before the watcher captures
 // under it. The annotation is the pod author's to write, and a capture is
@@ -119,7 +119,7 @@ type Watcher struct {
 
 	// internal state
 	sem      chan struct{}
-	captured sync.Map // map[types.UID]struct{} — pods already scheduled this lifetime
+	captured sync.Map // UID → struct{} while scheduled or final, refusedExpiry if only expiry remains
 
 	// captureDone, when set, runs after each runCapture exits with the
 	// scheduled UID and whether the capture committed. Test hook only.
@@ -185,6 +185,25 @@ const criuRestoreAnnotation = "nvsnap.io/criu-restore"
 func (w *Watcher) handlePodEvent(ctx context.Context, obj any) {
 	pod, ok := obj.(*corev1.Pod)
 	if !ok || pod == nil {
+		return
+	}
+	// Resyncs also reach a refused leader that has since lost Ready.
+	// A later event must never reopen capture or target another election.
+	if state, seen := w.captured.Load(pod.UID); seen {
+		if pending, ok := state.(refusedExpiry); ok && pending == expiryFor(pod) {
+			select {
+			case w.sem <- struct{}{}:
+				if !w.captured.CompareAndSwap(pod.UID, pending, struct{}{}) {
+					<-w.sem
+					return
+				}
+				go func(p *corev1.Pod) {
+					defer func() { <-w.sem }()
+					w.expireRefused(ctx, p)
+				}(pod.DeepCopy())
+			default: // Busy. Leave expiry pending for the next event.
+			}
+		}
 		return
 	}
 	plog := w.logger().WithField("pod", pod.Namespace+"/"+pod.Name)
@@ -277,18 +296,35 @@ func (w *Watcher) refreshPodForCapture(ctx context.Context, pod *corev1.Pod, log
 	return fresh, true
 }
 
+// Retain only the refused stamp, never a pod's environment.
+type refusedExpiry struct{ hash, id string }
+
+func expiryFor(pod *corev1.Pod) refusedExpiry {
+	return refusedExpiry{pod.Annotations[stampedHashAnnotation], pod.Annotations[election.ElectionIDAnnotation]}
+}
+
+// Called with a watcher slot held. Expiry has a separate budget because
+// the refusal can arrive as the capture deadline elapses. ExpireRefused
+// revalidates ownership every time, including on informer resync.
+func (w *Watcher) expireRefused(ctx context.Context, pod *corev1.Pod) {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	stamp := expiryFor(pod)
+	if err := w.Stamps.ExpireRefused(ctx, pod, stamp.hash); err != nil {
+		if !errors.Is(err, election.ErrNotLeader) {
+			w.captured.Store(pod.UID, stamp)
+		}
+		w.logger().WithField("pod_uid", pod.UID).WithError(err).Warn("watcher: cannot advance the refused leader's deadline")
+	}
+}
+
 // runCapture sleeps WarmupDelay, acquires a concurrency slot, and runs Capture.
 // Failures are logged but don't tear down the watcher; transient errors are
 // retried by re-firing on subsequent Pod Update events (we clear captured
 // on persistent error so the next event re-tries).
 func (w *Watcher) runCapture(ctx context.Context, pod *corev1.Pod) {
-	// captured marks a pod UID as scheduled, and handlePodEvent treats a
-	// marked UID as nothing-to-do. Only a committed capture may keep the
-	// mark: every other exit here (warmup cancelled, semaphore wait
-	// cancelled, pod refresh failed, capture failed) has to release it or
-	// the pod is never retried and every later event returns silently.
-	// Previously only the capture-error path released it, so an abort left
-	// the UID poisoned for the life of the agent.
+	// A committed capture or a permanent refusal keeps the UID marked.
+	// Every other exit must allow a later event to retry capture.
 	// Release the UID that was marked at scheduling time: refreshPodForCapture
 	// below may replace pod (or nil it when the pod was recreated), so the
 	// defer must not read pod.UID.
@@ -336,9 +372,7 @@ func (w *Watcher) runCapture(ctx context.Context, pod *corev1.Pod) {
 	if hash := pod.Annotations[stampedHashAnnotation]; w.Stamps != nil && checkpointstore.IsHash(hash) {
 		defer func() {
 			if refused {
-				if err := w.Stamps.ExpireRefused(captureCtx, pod, hash); err != nil {
-					log.WithError(err).Warn("watcher: cannot advance the refused leader's deadline")
-				}
+				w.expireRefused(ctx, pod)
 			}
 		}()
 	}
