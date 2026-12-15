@@ -326,35 +326,52 @@ func TestWriteRegistrations_LostClaimReply(t *testing.T) {
 	ctx := context.Background()
 	record := claimAttemptRecord(t)
 	for _, verb := range []string{"create", "update"} {
-		t.Run(verb, func(t *testing.T) {
-			p0, p1 := kubeRank("a", "p-0", "n0", "10.0.9.1", "kubernetes"), kubeRank("a", "p-1", "n1", "10.0.9.2", "kubernetes")
-			kc := k8sfake.NewSimpleClientset(p0, p1)
-			a := &Agent{kubeClient: kc, dynClient: fakeDyn(), log: logrus.New()}
-			if verb == "update" {
-				if err := a.claimInstanceID(ctx, "earlier", p1, "222"); err != nil {
-					t.Fatal(err)
+		for _, readFault := range []string{"none", "401", "500", "notfound"} {
+			t.Run(verb+"/"+readFault, func(t *testing.T) {
+				p0, p1 := kubeRank("a", "p-0", "n0", "10.0.9.1", "kubernetes"), kubeRank("a", "p-1", "n1", "10.0.9.2", "kubernetes")
+				kc := k8sfake.NewSimpleClientset(p0, p1)
+				a := &Agent{kubeClient: kc, dynClient: fakeDyn(), log: logrus.New()}
+				if verb == "update" {
+					if err := a.claimInstanceID(ctx, "earlier", p1, "222"); err != nil {
+						t.Fatal(err)
+					}
 				}
-			}
-			landed := false
-			kc.PrependReactor(verb, "configmaps", func(act k8stesting.Action) (bool, runtime.Object, error) {
-				k, ok := writeKeyOf(act)
-				if !ok || k.name != instanceClaimPrefix+"222" {
-					return false, nil, nil
+				landed, failedRead := false, false
+				kc.PrependReactor("get", "configmaps", func(act k8stesting.Action) (bool, runtime.Object, error) {
+					name := act.(k8stesting.GetAction).GetName()
+					if !landed || readFault == "none" || failedRead || name != instanceClaimPrefix+"222" {
+						return false, nil, nil
+					}
+					failedRead = true
+					switch readFault {
+					case "401":
+						return true, nil, apierrors.NewUnauthorized("temporary denial")
+					case "500":
+						return true, nil, apierrors.NewInternalError(fmt.Errorf("temporary outage"))
+					default:
+						return true, nil, apierrors.NewNotFound(corev1.Resource("configmaps"), name)
+					}
+				})
+				kc.PrependReactor(verb, "configmaps", func(act k8stesting.Action) (bool, runtime.Object, error) {
+					k, ok := writeKeyOf(act)
+					if !ok || k.name != instanceClaimPrefix+"222" {
+						return false, nil, nil
+					}
+					handled, _, err := k8stesting.ObjectReaction(kc.Tracker())(act)
+					if !handled || err != nil {
+						return handled, nil, err
+					}
+					landed = true
+					return true, nil, apierrors.NewServiceUnavailable("claim reply lost")
+				})
+				_, err := a.writeRegistrations(ctx, "attempt", record, []*corev1.Pod{p0, p1})
+				if !landed || err == nil || readFault != "none" && !failedRead {
+					t.Fatalf("fault did not trigger: landed %v, read failed %v, err %v", landed, failedRead, err)
 				}
-				handled, _, err := k8stesting.ObjectReaction(kc.Tracker())(act)
-				if !handled || err != nil {
-					return handled, nil, err
+				if left := claimHolders(t, kc, "a"); len(left) != 0 {
+					t.Fatalf("claims left after undo: %v", left)
 				}
-				landed = true
-				return true, nil, apierrors.NewServiceUnavailable("claim reply lost")
 			})
-			_, err := a.writeRegistrations(ctx, "attempt", record, []*corev1.Pod{p0, p1})
-			if !landed || err == nil {
-				t.Fatalf("fault did not trigger: landed %v, err %v", landed, err)
-			}
-			if left := claimHolders(t, kc, "a"); len(left) != 0 {
-				t.Fatalf("claims left after undo: %v", left)
-			}
-		})
+		}
 	}
 }
