@@ -87,6 +87,12 @@ func runCaptureWrite(ctx context.Context, log logrus.FieldLogger) error {
 	if len(plan.Sources) == 0 {
 		return errors.New("plan has no sources")
 	}
+	// JSON cannot carry the live file versions or the final process check.
+	for _, src := range plan.Sources {
+		if src.SkipCredentials {
+			return errors.New("a cachedir capture requires the in-process writer")
+		}
+	}
 	// HostRoot is required for rootfs sources but optional when every
 	// source is CRIU (which doesn't read host paths). Per-kind validation below.
 	if err := os.MkdirAll(plan.DestRoot, 0o755); err != nil {
@@ -123,9 +129,6 @@ func runCaptureWrite(ctx context.Context, log logrus.FieldLogger) error {
 			}
 			fullSrc := filepath.Join(plan.HostRoot, src.SrcPath)
 			copier := treecopy.NewCopier(src.Excludes, log.WithField("source", src.DstSubpath))
-			if src.SkipCredentials {
-				copier.SetCachedir(src.CheckedFiles, src.BeforeCommit)
-			}
 			bytes, files, copyErr := copier.Copy(ctx, fullSrc, fullDst)
 			if copyErr != nil {
 				return fmt.Errorf("%s copy %s → %s: %w", kind, fullSrc, fullDst, copyErr)
