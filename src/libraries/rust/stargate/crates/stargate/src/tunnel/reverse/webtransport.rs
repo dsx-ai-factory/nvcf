@@ -123,6 +123,7 @@ pub(super) async fn handle_reverse_webtransport_connect(
         bail!("pending duplicate reverse WebTransport connection for: {inference_server_id}");
     };
     if !install.is_current(state) {
+        drop(install);
         send_webtransport_connect_response(&mut stream, StatusCode::NOT_FOUND).await?;
         bail!("registration ended during reverse WebTransport probe: {inference_server_id}");
     }
@@ -131,9 +132,15 @@ pub(super) async fn handle_reverse_webtransport_connect(
         .headers()
         .get(HEADER_TUNNEL_PROBE)
         .is_some_and(|value| value == "1");
-    let tunnel_connection = TunnelConnection::WebTransport(
-        build_webtransport_server_connection(connection.clone(), h3_connection, stream).await?,
-    );
+    let session = tokio::time::timeout(
+        proxy.config.connect_timeout,
+        build_webtransport_server_connection(connection.clone(), h3_connection, stream),
+    )
+    .await
+    .with_context(|| {
+        format!("reverse WebTransport CONNECT response timed out for: {inference_server_id}")
+    })??;
+    let tunnel_connection = TunnelConnection::WebTransport(session);
     if !install.finish(state, tunnel_connection, supports_tunnel_probe, metrics) {
         bail!("duplicate reverse WebTransport connection for: {inference_server_id}");
     }

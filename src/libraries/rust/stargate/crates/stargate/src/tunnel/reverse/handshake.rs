@@ -135,7 +135,12 @@ pub(super) async fn handle_reverse_handshake(
         if !install.is_current(state) || !candidate.is_healthy() {
             bail!("registration ended during reverse probe: {inference_server_id}");
         }
-        send_handshake_ack(&mut quinn_send).await?;
+        tokio::time::timeout(
+            proxy.config.connect_timeout,
+            send_handshake_ack(&mut quinn_send),
+        )
+        .await
+        .with_context(|| format!("replacement ACK timed out for: {inference_server_id}"))??;
     }
     if !install.finish(state, candidate, supports_tunnel_probe, metrics) {
         connection.close(0u32.into(), b"reverse install cancelled");

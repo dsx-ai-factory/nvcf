@@ -98,7 +98,7 @@ loop heartbeat / model stats updates
             else header timeout or no open tunnel
               opt header timeout
                 Reverse --> Tunnel: ACK only if registration is current\nand new tunnel is healthy
-                note right of Reverse: Abort replacement if the check or ACK fails.
+                note right of Reverse: On failure or timeout, release the slot\nand keep the old tunnel.
               end
               Reverse -> State: Commit tunnel and probe support only for\nthe same registration and a healthy new tunnel
               alt commit succeeds

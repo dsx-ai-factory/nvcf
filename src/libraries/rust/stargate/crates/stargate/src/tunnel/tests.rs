@@ -74,6 +74,9 @@ tunnel_tests! {
     reverse_raw_quic_replaces_stale_tunnel => assert_stale_tunnel_replaced(RawQuic),
     reverse_http3_replaces_stale_tunnel => assert_stale_tunnel_replaced(Http3),
     reverse_webtransport_replaces_stale_tunnel => assert_stale_tunnel_replaced(WebTransport),
+    reverse_raw_quic_stalled_replacement => assert_stalled_replacement_releases_reservation(RawQuic),
+    reverse_http3_stalled_replacement => assert_stalled_replacement_releases_reservation(Http3),
+    reverse_webtransport_stalled_replacement => assert_stalled_replacement_releases_reservation(WebTransport),
     reverse_raw_quic_retains_responsive_tunnel => assert_responsive_tunnel_retained(RawQuic),
     reverse_http3_retains_responsive_tunnel => assert_responsive_tunnel_retained(Http3),
     reverse_webtransport_retains_responsive_tunnel => assert_responsive_tunnel_retained(WebTransport),
@@ -2412,6 +2415,19 @@ async fn reverse_candidate_closed_before_commit_preserves_old_tunnel() {
     fixture.shutdown().await;
 }
 
+async fn send_reverse_handshake(candidate: &Connection) -> quinn::RecvStream {
+    let (mut send, recv) = candidate.open_bi().await.unwrap();
+    let request = stargate_protocol::HandshakeRequest {
+        inference_server_id: INFERENCE_SERVER_ID.to_string(),
+        auth_token: None,
+    };
+    stargate_protocol::write_handshake(&mut send, &request)
+        .await
+        .unwrap();
+    send.finish().unwrap();
+    recv
+}
+
 #[tokio::test]
 async fn reverse_failed_replacement_ack_preserves_old_tunnel() {
     let protocol = TunnelTransportProtocol::RawQuic;
@@ -2425,17 +2441,9 @@ async fn reverse_failed_replacement_ack_preserves_old_tunnel() {
         .unwrap()
         .await
         .unwrap();
-    let (mut send, mut recv) = candidate.open_bi().await.unwrap();
-    let request = stargate_protocol::HandshakeRequest {
-        inference_server_id: INFERENCE_SERVER_ID.to_string(),
-        auth_token: None,
-    };
-    stargate_protocol::write_handshake(&mut send, &request)
-        .await
-        .unwrap();
-    send.finish().unwrap();
+    let mut recv = send_reverse_handshake(&candidate).await;
     recv.stop(0u32.into()).unwrap();
-    drop((send, recv));
+    drop(recv);
     tokio::time::timeout(Duration::from_secs(2), candidate.closed())
         .await
         .expect("an abandoned handshake must not leave the candidate installed");
@@ -2447,6 +2455,88 @@ async fn reverse_failed_replacement_ack_preserves_old_tunnel() {
         "/v1/models",
     )
     .await;
+    fixture.shutdown().await;
+}
+
+async fn assert_stalled_replacement_releases_reservation(protocol: TunnelTransportProtocol) {
+    use stargate_protocol::tunnel_contract::{
+        HEADER_INFERENCE_SERVER_ID, WEBTRANSPORT_TUNNEL_PATH,
+    };
+
+    let app = model_echo_backend().route(
+        "/health",
+        get(|| async {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            StatusCode::OK
+        }),
+    );
+    let fixture = ReverseTunnelFixture::start(app, protocol).await;
+    omit_probe_capability(&fixture.generation);
+    let client = Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    let mut config = build_client_config(None, true, protocol).unwrap();
+    let mut transport = quinn::TransportConfig::default();
+    if protocol == TunnelTransportProtocol::Http3 {
+        // Block the HTTP/3 control stream before Stargate can send the ACK.
+        transport.max_concurrent_uni_streams(0_u8.into());
+    } else {
+        // Allow the response to start but never grant credit for the rest.
+        transport.stream_receive_window(1_u8.into());
+    }
+    config.transport_config(Arc::new(transport));
+    let candidate = client
+        .connect_with(config, fixture.addr, "stargate")
+        .unwrap()
+        .await
+        .unwrap();
+    let stall = async {
+        if protocol == TunnelTransportProtocol::WebTransport {
+            let (mut driver, mut sender) = h3::client::builder()
+                .enable_extended_connect(true)
+                .enable_datagram(true)
+                .build::<_, _, bytes::Bytes>(h3_quinn::Connection::new(candidate.clone()))
+                .await
+                .unwrap();
+            let request = http::Request::builder()
+                .method(Method::CONNECT)
+                .uri(format!("https://stargate{WEBTRANSPORT_TUNNEL_PATH}"))
+                .header(HEADER_INFERENCE_SERVER_ID, INFERENCE_SERVER_ID)
+                .extension(h3::ext::Protocol::WEB_TRANSPORT)
+                .body(())
+                .unwrap();
+            let _stream = sender.send_request(request).await.unwrap();
+            // Consume HTTP/3 control frames, but not the CONNECT response.
+            future::poll_fn(|cx| driver.poll_close(cx)).await;
+        } else {
+            let _recv = send_reverse_handshake(&candidate).await;
+            candidate.closed().await;
+        }
+    };
+    let timeout = fixture.proxy.config.connect_timeout;
+    let start = tokio::time::Instant::now();
+    tokio::time::timeout(timeout + Duration::from_secs(2), stall)
+        .await
+        .expect("Stargate must abandon the stalled replacement");
+    assert!(
+        start.elapsed() >= timeout,
+        "candidate failed before the deadline"
+    );
+    assert_model_proxy(
+        &fixture.proxy,
+        &fixture.generation,
+        "retained",
+        "model",
+        "/v1/models",
+    )
+    .await;
+    let backend = spawn_mock_backend(model_echo_backend()).await;
+    let retry = connect_reverse_tunnel_insecure_with_protocol(
+        fixture.addr,
+        &backend,
+        INFERENCE_SERVER_ID,
+        protocol,
+    )
+    .await;
+    retry.shutdown().await;
     fixture.shutdown().await;
 }
 

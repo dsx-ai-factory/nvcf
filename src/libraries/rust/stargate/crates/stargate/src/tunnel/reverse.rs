@@ -188,9 +188,13 @@ impl QuicHttpProxy {
             TunnelTransportProtocol::RawQuic => Ok(TunnelConnection::RawQuic(
                 RawQuicConnectionHandle::new(connection),
             )),
-            TunnelTransportProtocol::Http3 => build_h3_client_connection(connection)
-                .await
-                .map(TunnelConnection::Http3),
+            TunnelTransportProtocol::Http3 => tokio::time::timeout(
+                self.config.connect_timeout,
+                build_h3_client_connection(connection),
+            )
+            .await
+            .context("reverse HTTP/3 setup timed out")
+            .and_then(|result| result.map(TunnelConnection::Http3)),
             TunnelTransportProtocol::WebTransport => Err(anyhow!(
                 "reverse WebTransport connections are established by CONNECT handshake"
             )),
