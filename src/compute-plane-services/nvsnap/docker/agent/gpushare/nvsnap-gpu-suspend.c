@@ -1803,6 +1803,16 @@ static int marker_get(int pid, int *holder, unsigned long long *hstart, int *mem
     return 1;
 }
 
+/* Interrupted nonblocking lock attempts must not outlive the request. */
+static int try_state_lock(int fd)
+{
+    for (int i = 0; i < 8; i++) {
+        int r = flock(fd, LOCK_EX | LOCK_NB);
+        if (!r || errno != EINTR) return r;
+    }
+    return -1;
+}
+
 /* One run at a time may change a pid's CUDA state or freeze it: each pid's
  * STATE_DIR/<pid>.lock, flock'ed. A marker is written only once a suspend
  * succeeded, so without this a second suspend started meanwhile found
@@ -1830,9 +1840,7 @@ static int pids_lock(const int *pids, int n)
             set_result("refused", "unknown", "internal");
             return -1;
         }
-        int r;
-        while ((r = flock(fd, LOCK_EX | LOCK_NB)) != 0 && errno == EINTR) {}
-        if (r != 0) {
+        if (try_state_lock(fd) != 0) {
             int e = errno;
             close(fd);
             fprintf(stderr, "pid=%d: another run of this tool is suspending, holding or changing it (" STATE_DIR
