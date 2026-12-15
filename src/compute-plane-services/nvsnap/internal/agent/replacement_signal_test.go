@@ -5,6 +5,7 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -184,5 +185,23 @@ func TestCheckpointSourceDispositionAcrossWire(t *testing.T) {
 				t.Errorf("driver got %v from %v", f.Code, tc.err)
 			}
 		})
+	}
+}
+
+// The driver must send the UID it will use for cleanup. If the pod is
+// replaced before the member discovers its container, abort before any
+// attempt to checkpoint the new container.
+func TestCheckpointRejectsReplacementContainer(t *testing.T) {
+	for _, uid := range []string{otherMarkerUID, ""} {
+		var req CheckpointRequest
+		if err := json.Unmarshal([]byte(`{"namespace":"ns","podName":"rank","sourcePodUid":"`+markerUID+`"}`), &req); err != nil {
+			t.Fatal(err)
+		}
+		a := &Agent{runtime: uidRuntime{uid: uid}, log: guardLog().Logger}
+		// If the UID check is missing, stop at the capture reservation.
+		a.capturing.Store("0123456789abcdef", struct{}{})
+		if _, err := a.Checkpoint(t.Context(), req); err == nil || !strings.Contains(err.Error(), "source pod UID") {
+			t.Fatalf("runtime uid %q, want source identity refusal before capture, got %v", uid, err)
+		}
 	}
 }

@@ -533,6 +533,10 @@ func TestGroupCheckpoint_SendsTheRankNodes(t *testing.T) {
 					var req CheckpointRequest
 					_ = json.NewDecoder(r.Body).Decode(&req)
 					mu.Lock()
+					b, err := json.Marshal(req)
+					if err != nil || !strings.Contains(string(b), `"sourcePodUid":"uid-`+req.PodName+`"`) {
+						t.Errorf("driver did not bind %s to the captured UID", req.PodName)
+					}
 					got = append(got, req.GPUShareRankNodes)
 					mu.Unlock()
 					w.Header().Set("Content-Type", "application/json")
