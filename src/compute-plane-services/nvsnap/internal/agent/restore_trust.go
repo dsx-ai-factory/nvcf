@@ -380,6 +380,7 @@ func (c *criuAutoRestorer) restoreRefusal(ctx context.Context, pod *corev1.Pod) 
 
 // forgetPod drops what the restorer keeps about a pod that is gone.
 func (c *criuAutoRestorer) forgetPod(pod *corev1.Pod) {
+	c.attempted.Delete(pod.UID)
 	c.dropRestoreRecord(pod.UID)
 	c.forgetFallback(pod.UID)
 	c.readyObserved.Delete(pod.UID)
