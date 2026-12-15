@@ -44,10 +44,14 @@ func TestRestoreClaim_AnAddressCollisionReleasesTheClaims(t *testing.T) {
 	restoreInstance = func(*Agent, context.Context, GroupRestoreRequest, *logrus.Entry) (*GroupRestoreResult, error) {
 		return nil, &addressCollision{Pods: []string{"fn/kimi-1"}}
 	}
-	// The collision starts a second attempt for the remaining leader.
-	// Let that attempt finish dropping its lease after run cancels it,
-	// before inspecting the fixture or resetting the retry settings.
-	synctest.Test(t, func(t *testing.T) { f.run(t) })
+	synctest.Test(t, func(t *testing.T) {
+		f.run(t)
+		// The retry may already be asleep waiting for the replacement
+		// when run cancels it. Advance the virtual clock by one poll
+		// so it observes cancellation and finishes dropping its lease.
+		time.Sleep(groupPlaceholderPoll)
+		synctest.Wait()
+	})
 	if f.deletes["kimi-1"] == 0 {
 		t.Fatalf("deletes=%v: the colliding rank was not replaced", f.deletes)
 	}
