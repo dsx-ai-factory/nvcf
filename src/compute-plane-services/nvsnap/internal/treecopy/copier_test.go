@@ -584,7 +584,7 @@ func TestCachedirDirectoryXattrsRejectReplacement(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := os.Rename(src, src+".old"); err != nil {
+			if err = os.Rename(src, src+".old"); err != nil {
 				t.Fatal(err)
 			}
 			other := t.TempDir()
