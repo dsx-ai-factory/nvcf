@@ -291,7 +291,16 @@ func TestConsiderColdStart_FinishesAHalfDoneColdStart(t *testing.T) {
 	pod.Annotations[webhook.ColdStartedAnnotation] = time.Now().UTC().Format(time.RFC3339)
 	kc := fake.NewSimpleClientset(pod)
 	a := &Agent{kubeClient: kc, log: logrus.New(), runtime: pidRuntime{pid: procPID(cmd)}}
-	a.criuRestorer().considerColdStart(context.Background(), pod)
+	c := a.criuRestorer()
+	// Child exit does not join the cold-start goroutine. Wait before
+	// startPlaceholder restores containerRoot, even on t.Fatal.
+	t.Cleanup(func() {
+		eventually(t, "the cold-start worker to finish", func() bool {
+			_, busy := c.attempted.Load("cold-start/" + string(pod.UID))
+			return !busy
+		})
+	})
+	c.considerColdStart(context.Background(), pod)
 	if !exited(cmd) {
 		t.Fatal("the idling container was not restarted")
 	}
