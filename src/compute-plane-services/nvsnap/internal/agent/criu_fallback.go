@@ -36,6 +36,7 @@ import (
 	"time"
 
 	"github.com/sirupsen/logrus"
+	"golang.org/x/sys/unix"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -1699,14 +1700,14 @@ func (a *Agent) cachedirDenials(ctx context.Context, pod *corev1.Pod) ([]webhook
 				name = n
 			}
 		}
-		mounts, sees, err := processMounts(dir, uid)
+		mounts, cacheIDs, err := processMounts(dir, uid)
 		switch {
 		case ended(err):
 			continue
 		case err != nil:
 			out = append(out, webhook.CachedirDenial{Name: "(a process of the pod unreadable)", Path: "."})
 			continue
-		case !sees:
+		case len(cacheIDs) == 0:
 			continue // the sandbox, or a container without the cachedir
 		case name == "":
 			out = append(out, webhook.CachedirDenial{Name: "(a process of a container the pod does not name)", Path: "."})
@@ -1729,6 +1730,9 @@ func (a *Agent) cachedirDenials(ctx context.Context, pod *corev1.Pod) ([]webhook
 		}
 		unseen[name] = false
 		out = append(out, webhook.CachedirJudge(mounts, env, cwd)...)
+		if key := cachedirCredentialAlias(dir, cwd, cacheIDs, env); key != "" {
+			out = append(out, webhook.CachedirDenial{Name: key, Path: "(credential alias or unresolved path)"})
+		}
 	}
 	for name, u := range unseen {
 		if u {
@@ -1774,21 +1778,88 @@ func ended(err error) bool {
 // of the pod with uid (its source the volume's directory or one under it)
 // as the cachedir volume at its subtree, and every other mount as another
 // volume, so the deepest mount holding a path decides where it lands.
-// sees reports a mount of the cachedir.
-func processMounts(dir, uid string) (mounts []corev1.VolumeMount, sees bool, err error) {
+// cacheIDs holds the mount IDs of those cachedir mounts, including subpaths.
+func processMounts(dir, uid string) (mounts []corev1.VolumeMount, cacheIDs map[string]bool, err error) {
 	b, err := os.ReadFile(filepath.Join(dir, "mountinfo")) //nolint:gosec // a /proc entry of the node
 	if err != nil {
-		return nil, false, err
+		return nil, nil, err
 	}
 	want := "/" + uid + "/volumes/kubernetes.io~empty-dir/" + webhook.CacheDirVolumeName
 	for _, e := range parseMountinfo(string(b)) {
 		vm := corev1.VolumeMount{Name: "(other)", MountPath: e.MountPoint}
 		if _, sub, ok := strings.Cut(e.Root+"/", want+"/"); ok {
-			vm.Name, vm.SubPath, sees = webhook.CacheDirVolumeName, strings.TrimSuffix(sub, "/"), true
+			vm.Name, vm.SubPath = webhook.CacheDirVolumeName, strings.TrimSuffix(sub, "/")
+			if cacheIDs == nil {
+				cacheIDs = make(map[string]bool)
+			}
+			cacheIDs[e.ID] = true
 		}
 		mounts = append(mounts, vm)
 	}
-	return mounts, sees, nil
+	return mounts, cacheIDs, nil
+}
+
+// cachedirCredentialAlias supplements the lexical check. An external
+// symlink can place an arbitrary credential filename inside the volume.
+// Resolve in this process's root and compare mount IDs, not devices: a
+// private mount over the cache can share its device. Never read the file
+// or expose the value. Only processes with login paths need a root fd.
+func cachedirCredentialAlias(dir, cwd string, cacheIDs map[string]bool, env []corev1.EnvVar) string {
+	root := -1
+	for i := range env {
+		key, value := env[i].Name, env[i].Value
+		if value == "" {
+			continue
+		}
+		paths := []string{value}
+		switch key {
+		case "KUBECONFIG":
+			paths = filepath.SplitList(value)
+		case "HOME", "XDG_CONFIG_HOME", "GH_CONFIG_DIR", "NGC_CLI_HOME", "DOCKER_CONFIG",
+			"HF_TOKEN_PATH", "HF_STORED_TOKENS_PATH", "NETRC", "AWS_CONFIG_FILE",
+			"AWS_SHARED_CREDENTIALS_FILE", "GOOGLE_APPLICATION_CREDENTIALS", "CLOUDSDK_CONFIG",
+			"AZURE_CONFIG_DIR", "GNUPGHOME", "GIT_CONFIG_GLOBAL", "NPM_CONFIG_USERCONFIG":
+		default:
+			continue
+		}
+		if root < 0 {
+			var err error
+			root, err = unix.Open(filepath.Join(dir, "root"), unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+			if ended(err) {
+				return "" // the process exited
+			}
+			if err != nil {
+				return key
+			}
+			defer func() { _ = unix.Close(root) }()
+		}
+		for _, p := range paths {
+			if p == "" {
+				continue
+			}
+			if !filepath.IsAbs(p) {
+				// Join would collapse link/.. before the kernel follows link.
+				p = cwd + "/" + p
+			}
+			fd, err := unix.Openat2(root, p, &unix.OpenHow{
+				Flags:   unix.O_PATH | unix.O_CLOEXEC,
+				Resolve: unix.RESOLVE_IN_ROOT | unix.RESOLVE_NO_MAGICLINKS,
+			})
+			if errors.Is(err, unix.ENOENT) || errors.Is(err, unix.ENOTDIR) {
+				continue // no credential file exists here
+			}
+			if err != nil {
+				return key
+			}
+			var st unix.Statx_t
+			err = unix.Statx(fd, "", unix.AT_EMPTY_PATH|unix.AT_STATX_DONT_SYNC, unix.STATX_MNT_ID, &st)
+			_ = unix.Close(fd)
+			if err != nil || st.Mask&unix.STATX_MNT_ID == 0 || cacheIDs[strconv.FormatUint(st.Mnt_id, 10)] {
+				return key
+			}
+		}
+	}
+	return ""
 }
 
 // denialNames are the env names of denied, never their values.
