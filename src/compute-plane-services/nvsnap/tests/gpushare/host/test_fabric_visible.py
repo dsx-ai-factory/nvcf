@@ -613,12 +613,20 @@ int main(int argc, char **argv)
         quiesce();
         if (!strcmp(c, "two_late_alias")) late("map", h1);
         char rep[512];
+        if (!strcmp(c, "two_partial")) {
+            /* A previous rollback already published both fabric handles.
+             * A partial release must invalidate that publication too. */
+            do_load(rep, sizeof(rep), NULL);
+            if (strncmp(rep, "ok", 2) || n_pubs != 2) return 3;
+        }
         do_release(rep, sizeof(rep), NULL);
         printf("release=%s\n", rep[0] ? rep : "ok");
         size_t same = 0;
         for (size_t i = 0; i < SZ; i++) same += stub_mem[2][i] == 0x5a;
         printf("second_untouched=%d\n", same == SZ);
         do_load(rep, sizeof(rep), NULL);
+        printf("first_republished=%d\n",
+               n_pubs == 2 && memcmp(pubs[0].old.data, pubs[0].cur.data, sizeof(pubs[0].cur.data)) != 0);
         printf("load=%s\n", rep);
         /* Both addresses map the app's memory, with its contents. */
         int k1 = -1, k2 = -1;
@@ -2456,6 +2464,7 @@ class FabricVisible(unittest.TestCase):
         self.assertTrue(out["load"].startswith("ok loaded 1 allocation(s)"),
                         "the rollback's load must re-create only the dropped allocation: %s" % out)
         self.assertEqual((out["creates"], out["h1"], out["h2"], out["contents"]), ("3", "3", "2", "1"), out)
+        self.assertEqual(out["first_republished"], "1", out)
 
     def test_exporter_mapping_moved_refuses_untouched(self):
         # Hostile app: it imports its own fabric export, then moves the
