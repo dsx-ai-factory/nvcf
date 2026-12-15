@@ -168,7 +168,11 @@ while True:
         rep = "err busy (keeper: 1 handoff senders still closing their copies of the fd table)"
     elif cmd in ("void 0", "void 0 rollback"):
         rep = "ok not released"  # the shim's probe answer: unarmed, keeper fit
-    elif cmd.split(" ")[0] in ("release", "load", "remap", "void"):
+    elif cmd.split(" ")[0] == "release":
+        # This rank has only a control thread, so it cannot be frozen.
+        # Refuse release to stay unarmed for the unfrozen rollback probe.
+        rep = "err release refused"
+    elif cmd.split(" ")[0] in ("load", "remap", "void"):
         rep = "ok"
     else:
         rep = "err unknown command"
@@ -285,18 +289,30 @@ class CatchUp(QuiesceDeadline):
         with open(self.state + "." + role + ".log") as f:
             return f.read().split("\n")
 
+    def assert_unarmed_rollback(self, p, role, pid, next_verb):
+        cmds = self.commands(role)
+        self.assertIn("pid=%d release: err release refused" % pid, p.stdout + p.stderr)
+        self.assertIn("release", cmds)
+        self.assertIn("void 0 rollback", cmds)
+        self.assertIn("load", cmds)
+        self.assertLess(cmds.index("release"), cmds.index("void 0 rollback"), cmds)
+        self.assertLess(cmds.index("void 0 rollback"), cmds.index("load"), cmds)
+        verbs = [cmd.split(" ")[0] for cmd in cmds]
+        self.assertIn(next_verb, verbs)
+        self.assertLess(verbs.index("load"), verbs.index(next_verb), cmds)
+
     def test_drained_rank_catches_up_then_both_quiesce(self):
         p, took = self.run_tool("--timeout-ms", "10000", "suspend", *map(str, self.ranks))
         self.assertIn("catch-up: 5 launch(es) let through", p.stdout, p.stdout + p.stderr)
         self.assertIn("quiesced", p.stdout)
         self.assertLess(took, 8, p.stdout)
-        for role in ("ahead", "behind"):
+        for role, pid in zip(("ahead", "behind"), self.ranks):
             cmds = self.commands(role)
             self.assertIn("hold", cmds)
             self.assertIn("quiesce", cmds)
-            # The stub driver cannot checkpoint the fake ranks, so the suspend
-            # fails after the quiesce: every rank must be resumed.
-            self.assertTrue(any(c.startswith("resume") for c in cmds), "%s not resumed: %s" % (role, cmds))
+            self.assert_unarmed_rollback(p, role, pid, "resume")
+            self.assertLess(cmds.index("quiesce"), cmds.index("release"), cmds)
+        self.assertIn('"source":"resumed","class":"release"', p.stderr)
         self.assertNotIn("step", self.commands("ahead"), "a busy rank was stepped past its peers")
 
     # The deadline and abort tests do not apply to two ranks that catch up.
@@ -358,8 +374,8 @@ class SilentRank(CatchUp):
 
 
 class FailedVerbsExchange(CatchUp):
-    """A rank with NCCL's verbs whose "fabmap" fails, during the rollback of
-    a suspend that failed after release: the exchange directory goes."""
+    """A rank with NCCL's verbs refuses release, then fails "fabmap" during
+    rollback. The exchange directory must still be removed."""
 
     def setUp(self):
         self.state = os.path.join(tempfile.mkdtemp(dir=self.tmp), "stepped")
@@ -374,7 +390,9 @@ class FailedVerbsExchange(CatchUp):
         before = set(glob.glob("/tmp/nvsnap-ibv-*"))
         p, _ = self.run_tool("--timeout-ms", "10000", "suspend", *map(str, self.ranks))
         self.assertNotEqual(p.returncode, 0, p.stdout + p.stderr)
-        self.assertTrue(any(c.startswith("fabmap ") for c in self.commands("ibvbroken")), p.stdout + p.stderr)
+        self.assert_unarmed_rollback(p, "ibvbroken", self.ranks[0], "fabmap")
+        self.assertFalse(any(c.startswith("resume") for c in self.commands("ibvbroken")))
+        self.assertIn('"source":"suspended","class":"rollback"', p.stderr)
         self.assertEqual(set(glob.glob("/tmp/nvsnap-ibv-*")) - before, set(), p.stdout + p.stderr)
 
     test_drained_rank_catches_up_then_both_quiesce = None

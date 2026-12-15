@@ -380,6 +380,18 @@ class ResultLine(unittest.TestCase):
         self.addCleanup(p.kill)
         self.pid = p.pid
 
+    def stop_rank(self):
+        # Sending SIGSTOP can return before the rank has actually stopped.
+        os.kill(self.pid, signal.SIGSTOP)
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            event = os.waitid(os.P_PID, self.pid, os.WSTOPPED | os.WNOHANG)
+            if event is not None:
+                self.assertEqual(event.si_status, signal.SIGSTOP)
+                return
+            time.sleep(0.01)
+        self.fail("fake rank did not stop")
+
     def good_rank(self):
         """Another fake rank like setUp's (its log beside it)."""
         p = subprocess.Popen([sys.executable, "-I", "-c", RANK, self.log + ".2"], stdout=subprocess.PIPE, text=True)
@@ -487,7 +499,7 @@ class ResultLine(unittest.TestCase):
         self.result(self.tool_run("suspend", str(self.pid), state=3), "suspend", "refused", "unknown", "cuda")
         self.result(self.tool_run("suspend", str(self.pid), fail="getstate"), "suspend", "refused", "unknown", "cuda")
         # SIGSTOPped, CUDA RUNNING, no marker (after stop): it serves nothing.
-        os.kill(self.pid, signal.SIGSTOP)
+        self.stop_rank()
         try:
             p = self.tool_run("suspend", str(self.pid))
         finally:
@@ -500,7 +512,7 @@ class ResultLine(unittest.TestCase):
     def test_state_of_a_frozen_or_held_running_pid_is_suspended(self):
         # Review of #3985 (P2-b): CUDA RUNNING but SIGSTOPped (the restore
         # thread runs) or with a holder marker: it serves nothing.
-        os.kill(self.pid, signal.SIGSTOP)
+        self.stop_rank()
         try:
             p = self.tool_run("state", str(self.pid))
         finally:
@@ -585,7 +597,7 @@ class ResultLine(unittest.TestCase):
     def test_state_of_a_stopped_pid_is_never_resumed(self):
         # 14th review: a pid left SIGSTOPped (after stop or a CRIU restore)
         # serves nothing, yet "state" reported failed/resumed/error.
-        os.kill(self.pid, signal.SIGSTOP)
+        self.stop_rank()
         try:
             p = self.tool_run("state", str(self.pid), env={"STUB_TID_SELF": "1"})
         finally:
@@ -601,7 +613,7 @@ class ResultLine(unittest.TestCase):
             f.write("int cuInit(unsigned f) { (void)f; return 0; }\n")
         subprocess.run(["gcc", "-shared", "-fPIC", "-o", os.path.join(old, "libcuda.so.1"),
                         os.path.join(old, "stub.c")], check=True)
-        os.kill(self.pid, signal.SIGSTOP)
+        self.stop_rank()
         try:
             p = self.tool_run("state", str(self.pid), env={"LD_LIBRARY_PATH": old, "STUB_TID_SELF": "1"})
         finally:
@@ -623,7 +635,7 @@ class ResultLine(unittest.TestCase):
         # and its marker is gone; a suspend whose CUDA could not load said
         # refused/resumed/cuda, so the agent kept a pod that serves nothing.
         old = self.no_checkpoint_api()
-        os.kill(self.pid, signal.SIGSTOP)
+        self.stop_rank()
         try:
             p = self.tool_run("suspend", str(self.pid), env={"LD_LIBRARY_PATH": old})
         finally:
@@ -657,7 +669,7 @@ class ResultLine(unittest.TestCase):
         # not for both ends of the pipe, so the failure is the pipe's.
         def few_fds():
             resource.setrlimit(resource.RLIMIT_NOFILE, (6, 6))
-        os.kill(self.pid, signal.SIGSTOP)
+        self.stop_rank()
         try:
             env = {**os.environ, "LD_LIBRARY_PATH": self.tmp, "STUB_FAIL": "", "STUB_STATE": "0"}
             p = subprocess.run([self.tool, "suspend", str(self.pid)], env=env, capture_output=True, text=True,
@@ -797,7 +809,7 @@ class ResultLine(unittest.TestCase):
     def test_holder_marker_of_a_stopped_pid_stays_suspended(self):
         tool, d = self.own_state_dir_tool()
         self.stale_holder(d)
-        os.kill(self.pid, signal.SIGSTOP)
+        self.stop_rank()
         try:
             p = self.run_tool(tool, "suspend", str(self.pid))
         finally:
