@@ -515,9 +515,55 @@ static void __attribute__((noinline)) dirty_stack(void)
     for (size_t i = 0; i < sizeof(b); i++) b[i] = 'Q';
 }
 
+static int expect_reply(const char *cmd, const char *prefix)
+{
+    char rep[512] = "";
+    if (!request(getpid(), cmd, -1, rep, sizeof(rep), NULL) && !strncmp(rep, prefix, strlen(prefix))) return 0;
+    fprintf(stderr, "%s: expected %s, got %s\n", cmd, prefix, rep);
+    return -1;
+}
+
 int main(int argc, char **argv)
 {
     const char *c = argc > 1 ? argv[1] : "";
+    if (!strcmp(c, "retry_save") || !strcmp(c, "retry_busy")) {
+        /* The first rollback publishes F0 -> F1. On the next attempt
+         * this rank drops nothing, but a peer did release its import of
+         * F1 and needs a list keyed by F1. Keep a POSIX export too. */
+        CUmemGenericAllocationHandle h = alloc(CU_MEM_HANDLE_TYPE_FABRIC, 0x10000000), ih = 0;
+        CUmemFabricHandle remote;
+        if (w_export(&remote, h, CU_MEM_HANDLE_TYPE_FABRIC, 0)) return 3;
+        CUmemFabricHandle initial = remote;
+        char cmd[512], rep[512];
+        int fd = -1, busy = !strcmp(c, "retry_busy");
+        for (int retry = 0; retry < 2; retry++) {
+            if (retry && w_export(&fd, h, CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR, 0)) return 3;
+            if (expect_reply("quiesce", "ok") || expect_reply("void 0", "ok not released")) return 3;
+            if (retry && !busy) setenv("STUB_DTOH_FAIL", "10000000", 1);
+            if (retry && busy) pthread_mutex_lock(&mu);
+            int bad = expect_reply("release", !retry ? "ok" : busy ? "err busy (state lock)" : "err release: save app");
+            if (retry && busy) pthread_mutex_unlock(&mu);
+            if (bad) return 3;
+            /* This thread stands in for the driver's restore thread.
+             * The first cycle has no POSIX exports to void. */
+            snprintf(cmd, sizeof(cmd), "void %d rollback", getpid());
+            if (expect_reply(cmd, retry ? "ok not released" : "ok 0 fd")) return 3;
+            /* Retrying load within a cycle must keep the original key. */
+            if (expect_reply("load", "ok") || expect_reply("load", "ok")) return 3;
+            snprintf(cmd, sizeof(cmd), "fabmap %s", getenv("STUB_MAP_PATH"));
+            if (expect_reply(cmd, "ok 1 fabric")) return 3;
+            snprintf(cmd, sizeof(cmd), "remap %s", getenv("STUB_MAP_PATH"));
+            if (expect_reply(cmd, "ok") || expect_reply("resume", "ok")) return 3;
+            pthread_mutex_lock(&mu);
+            CUresult r = remote_fetch(&remote, &ih, rep, sizeof(rep));
+            pthread_mutex_unlock(&mu);
+            printf("import%d=%d\n", retry, r == CUDA_SUCCESS && ih == 202);
+        }
+        printf("changed=%d creates=%d\n", memcmp(&initial, &remote, sizeof(remote)) != 0, stub_creates);
+        if (request(getpid(), "whose", fd, rep, sizeof(rep), NULL)) return 3;
+        printf("posix=%d\n", !strncmp(rep, "ok ", 3));
+        return 0;
+    }
     if (!strcmp(c, "livelog")) {
         /* "live" answers on the socket; serve's log line must not print
          * a reply buffer it never wrote (stale stack bytes). */
@@ -2465,6 +2511,15 @@ class FabricVisible(unittest.TestCase):
                         "the rollback's load must re-create only the dropped allocation: %s" % out)
         self.assertEqual((out["creates"], out["h1"], out["h2"], out["contents"]), ("3", "3", "2", "1"), out)
         self.assertEqual(out["first_republished"], "1", out)
+
+    def test_rollback_with_nothing_dropped_publishes_the_current_fabric_key(self):
+        for case in ("retry_save", "retry_busy"):
+            with self.subTest(case=case):
+                env = {"STUB_MAX_CREATES": "2", "STUB_MAP_PATH": os.path.join(self.tmp, case)}
+                out = self.probe(case, fabric="1", stub_env=env)
+                self.assertEqual((out["import0"], out["changed"], out["creates"]), ("1", "1", "2"), out)
+                self.assertEqual(out["posix"], "1", out)
+                self.assertEqual(out["import1"], "1", out)
 
     def test_exporter_mapping_moved_refuses_untouched(self):
         # Hostile app: it imports its own fabric export, then moves the
