@@ -1474,3 +1474,68 @@ func TestMarkRestored_SettleTerminalPatch(t *testing.T) {
 		}
 	}
 }
+
+// A retry may publish only the original resumed container. Pending
+// phases and read failures can clear. A restart after the restore
+// proves that the original worker has already died.
+func TestPendingLoneMark_RechecksTheWorker(t *testing.T) {
+	for _, tc := range []string{"pending", "unknown", "unreadable", "forgotten", "changed record", "changed checkpoint", "cold", "different mark", "restarted"} {
+		t.Run(tc, func(t *testing.T) {
+			p := idPlaceholder("worker", idNewIP)
+			kc := k8sfake.NewSimpleClientset(p, sharedNamespace())
+			c := idAgent(t, kc, false).criuRestorer()
+			uid := p.UID
+			rec := restoreRecord{Checkpoint: "ck", Container: "main", Namespace: p.Namespace, Pod: p.Name, At: time.Now().UTC()}
+			m := &pendingLoneMark{record: rec, group: idKey, at: rec.At}
+			if tc == "changed record" {
+				rec.Container = "new"
+			}
+			if err := c.recordRestore(uid, rec); err != nil {
+				t.Fatal(err)
+			}
+			c.attempted.Store(uid, struct{}{})
+			switch tc {
+			case "pending":
+				p.Status.Phase = corev1.PodPending
+			case "unknown":
+				p.Status.Phase = corev1.PodUnknown
+			case "changed checkpoint":
+				p.Annotations[webhook.CRIURestoreAnnotation] = "new"
+			case "cold":
+				p.Annotations[webhook.ColdStartedAnnotation] = "started"
+			case "different mark":
+				p.Annotations[webhook.CRIURestoredAnnotation] = "other"
+			case "restarted":
+				p.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: "main", RestartCount: 1, LastTerminationState: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{FinishedAt: metav1.NewTime(rec.At.Add(time.Second))}}}}
+			case "unreadable":
+				kc.PrependReactor("get", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+					return true, nil, apierrors.NewServiceUnavailable("unavailable")
+				})
+			case "forgotten":
+				c.forgetPod(p)
+			}
+			if err := kc.Tracker().Update(podsGVR, p, p.Namespace); err != nil {
+				t.Fatal(err)
+			}
+			c.retryLoneMark(t.Context(), uid, m)
+			v, present := c.attempted.Load(uid)
+			transient := tc == "pending" || tc == "unknown" || tc == "unreadable"
+			if !present || (v == m) != transient {
+				t.Errorf("another restore possible or retry state incorrect, present=%v pending=%v", present, v == m)
+			}
+			there, marked, deleting := podState(kc, p.Namespace, p.Name, uid)
+			if tc == "restarted" {
+				if there && !deleting {
+					t.Error("worker restarted but stale pod was kept")
+				}
+			} else if !there || deleting || marked != (tc == "different mark") {
+				t.Error("unexpected publication or disposal")
+			}
+			for _, act := range kc.Actions() {
+				if act.GetVerb() == "patch" && act.GetResource().Resource == "pods" {
+					t.Errorf("patched an ineligible pod (%s)", act.GetSubresource())
+				}
+			}
+		})
+	}
+}
