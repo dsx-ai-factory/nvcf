@@ -19,6 +19,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"math/bits"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -272,7 +273,9 @@ func (t *tailBuf) write(p []byte) {
 // 2*limit in all, not the many copies of append's slower growth.
 func appendCapped(b, p []byte, limit int) []byte {
 	if need := len(b) + len(p); need > cap(b) {
-		n := min(limit, max(need, 2*cap(b), 4096))
+		// A short first read just below a power of two would otherwise
+		// double to just shy of the limit and require one more copy.
+		n := min(limit, max(4096, 1<<bits.Len(uint(need-1))))
 		b = append(make([]byte, 0, max(n, need)), b...)
 	}
 	return append(b, p...)
