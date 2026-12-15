@@ -188,7 +188,8 @@ func TestRunToolSuspendWaitError(t *testing.T) {
 			t.Errorf("unverified source spared after a wait failure with stderr %q", line)
 		}
 	}
-	cmd := exec.CommandContext(t.Context(), filepath.Join(t.TempDir(), "missing"))
+	cmd := exec.CommandContext(t.Context(), "./missing")
+	cmd.Dir = t.TempDir()
 	_, err := runTool(t.Context(), cmd, []string{"suspend", "7"})
 	if err == nil || cmd.Process != nil || sourceMustBeReplaced(suspendFailure(err)) {
 		t.Fatalf("a tool that never started cannot suspend the source, got %v", err)

@@ -42,8 +42,10 @@ type toolError struct {
 	codes []report.Code
 	// dropped: the output was longer than the capture keeps and its
 	// middle is lost; a line there was not read (toollog.Capture.Dropped).
-	dropped bool
-	err     error
+	dropped     bool
+	result      toolResult
+	resultState resultState
+	err         error
 }
 
 func (e *toolError) Error() string { return e.Safe().String() }
@@ -157,20 +159,32 @@ func runTool(ctx context.Context, cmd *exec.Cmd, args []string) (string, error) 
 	for {
 		select {
 		case err := <-done:
+			res, state := capturedResult(c, err, args...)
+			if err == nil && (state == resultMalformed || state == resultValid && res.Outcome != resultOK) {
+				err = errToolResult
+			}
 			// A run that exited on its own in the instant the limit fired
 			// keeps its success; only a failure is the stall's.
 			if err != nil {
+				te := toolFailed(ctx, gpushareToolName, verb, err, c)
+				te.result, te.resultState = res, state
+				// A failed wait or an invalid status can follow exit 0.
+				// Keep it distinct from a command that never started.
+				if te.Code == codeToolNotStarted {
+					te.Code = codeToolResultUnknown
+				}
+				if cmd.ProcessState != nil && cmd.ProcessState.Success() {
+					te.Exit = 0
+				}
 				select {
 				case <-stalled:
-					te := toolFailed(ctx, gpushareToolName, verb, err, c)
 					if len(te.codes) == 0 {
 						te.Code = codeToolStalled
 					}
 					te.err = errors.Join(errToolStalled, err)
-					return c.Stdout(), te
 				default:
 				}
-				return c.Stdout(), toolFailed(ctx, gpushareToolName, verb, err, c)
+				return c.Stdout(), te
 			}
 			if c.Cut() {
 				te := toolFailed(ctx, gpushareToolName, verb, errToolStdoutCut, c)
@@ -497,4 +511,18 @@ func criuDumpFailed(ctx context.Context, err error, dir string) error {
 // restore.log (read from log; nil: none) in the tool log.
 func criuRestoreFailed(ctx context.Context, err error, log io.Reader) error {
 	return fmt.Errorf("criu-v2 restore: %w", logFailure(ctx, err, "criu", "restore", log))
+}
+
+// capturedResult is the typed boundary for the final GPU status.
+// Only the validated result crosses it. Never include the raw diagnostic.
+func capturedResult(c *toollog.Capture, err error, args ...string) (toolResult, resultState) {
+	stderr, truncated := c.ResultTail()
+	res, state, _ := checkToolResult(stderr, err, args...)
+	if truncated && !strings.Contains(strings.TrimRight(stderr, " \t\r\n"), "\n") {
+		return toolResult{}, resultMalformed
+	}
+	if state != resultValid {
+		return toolResult{}, state
+	}
+	return res, state
 }

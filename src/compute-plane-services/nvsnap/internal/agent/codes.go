@@ -10,12 +10,13 @@ import "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/interna
 
 // A tool's run, when no line of its output is in the catalogue.
 var (
-	codeToolExit       = report.NewCode("TOOL_EXIT_NONZERO")
-	codeToolNotStarted = report.NewCode("TOOL_NOT_STARTED")
-	codeToolKilled     = report.NewCode("TOOL_KILLED")
-	codeToolTimeout    = report.NewCode("TOOL_TIMEOUT")
-	codeToolStalled    = report.NewCode("TOOL_STALLED")
-	codeToolStdoutCut  = report.NewCode("TOOL_STDOUT_CUT")
+	codeToolExit          = report.NewCode("TOOL_EXIT_NONZERO")
+	codeToolNotStarted    = report.NewCode("TOOL_NOT_STARTED")
+	codeToolResultUnknown = report.NewCode("TOOL_RESULT_UNKNOWN")
+	codeToolKilled        = report.NewCode("TOOL_KILLED")
+	codeToolTimeout       = report.NewCode("TOOL_TIMEOUT")
+	codeToolStalled       = report.NewCode("TOOL_STALLED")
+	codeToolStdoutCut     = report.NewCode("TOOL_STDOUT_CUT")
 	// codeCRIUError is a CRIU error line the catalogue has no row for.
 	codeCRIUError = report.NewCode("CRIU_ERROR")
 )

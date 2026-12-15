@@ -102,7 +102,7 @@ var captureUses = map[string]bool{"Out": true, "Err": true, "Stdout": true, "Cut
 
 // captureSinks are the functions a Capture may be handed to: the tool log
 // and the catalogue.
-var captureSinks = map[string]bool{"toollog.Write": true, "captureCodes": true, "toolFailed": true}
+var captureSinks = map[string]bool{"toollog.Write": true, "captureCodes": true, "capturedResult": true, "toolFailed": true}
 
 // validatingCtors are report's constructors of a string: none may be
 // handed an error's text or a formatted string.
@@ -360,8 +360,9 @@ func safeString(e ast.Expr) bool {
 	return n == "msg" || n == "safe"
 }
 
-// captureReaders read a Capture's lines: the catalogue only.
-var captureReaders = map[string]bool{"captureCodes": true}
+// The catalogue reads lines and the GPU status parser reads the bounded
+// stderr tail. Each returns typed codes or a validated status only.
+var captureReaders = map[string]bool{"captureCodes": true, "capturedResult": true}
 
 // captureVars are fd's variables assigned a toollog.NewCapture, and its
 // parameters of type *toollog.Capture (none in a captureReader).

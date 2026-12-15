@@ -147,7 +147,9 @@ The agent's codes are in `internal/agent/codes.go`. A tool failure's codes
 come from the catalogue (`internal/agent/tool_catalogue.go`), which matches
 known failure lines in the tool's output. Output with no known line gives
 `TOOL_EXIT_NONZERO` with the exit status (or `TOOL_KILLED`,
-`TOOL_TIMEOUT`, `TOOL_NOT_STARTED`). An error with no code is named by
+`TOOL_TIMEOUT`, `TOOL_NOT_STARTED`). `TOOL_RESULT_UNKNOWN` means the GPU
+tool started but the agent could not verify its result, even if the
+process exited with status 0. An error with no code is named by
 the code of the sink's failure, such as `CAPTURE_FAILED`.
 
 A failure's text leads with its codes and adds our own wording, names and

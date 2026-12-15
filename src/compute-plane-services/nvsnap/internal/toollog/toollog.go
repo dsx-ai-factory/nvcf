@@ -93,12 +93,13 @@ type Capture struct {
 	tail      tailBuf
 	total     int64
 	stdout    tailBuf
+	stderr    tailBuf
 	stdoutMax int
 }
 
 // NewCapture is an empty Capture keeping stdoutMax bytes of stdout.
 func NewCapture(stdoutMax int) *Capture {
-	return &Capture{tail: tailBuf{max: MaxBytes / 2}, stdout: tailBuf{max: stdoutMax}, stdoutMax: stdoutMax}
+	return &Capture{tail: tailBuf{max: MaxBytes / 2}, stdout: tailBuf{max: stdoutMax}, stderr: tailBuf{max: min(stdoutMax, 64<<10)}, stdoutMax: stdoutMax}
 }
 
 type captureWriter struct {
@@ -122,6 +123,8 @@ func (w captureWriter) Write(p []byte) (int, error) {
 	}
 	if w.stdout {
 		c.stdout.write(p)
+	} else {
+		c.stderr.write(p)
 	}
 	return len(p), nil
 }
@@ -145,6 +148,14 @@ func (c *Capture) Stdout() string {
 		}
 	}
 	return ""
+}
+
+// ResultTail is the bounded end of stderr, separate from stdout so a
+// status line on stdout cannot masquerade as the tool's final verdict.
+func (c *Capture) ResultTail() (string, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return string(c.stderr.bytes()), c.stderr.dropped()
 }
 
 // Cut is whether stdout was longer than stdoutMax.

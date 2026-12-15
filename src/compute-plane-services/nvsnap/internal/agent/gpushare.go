@@ -307,26 +307,27 @@ func gpushareSuspend(ctx context.Context, hostPID int, pids []int, fabricDir str
 // its rollback did too (nvsnap-gpu-suspend.c, undo).
 const suspendRollbackFailed = "suspend failed and so did the rollback"
 
-// suspendFailure is how a failed suspend left the source. The tool rolls
-// back on any failure, so a suspend that exited left the workload as it
-// was, unless the tool says its rollback failed. A suspend that did not
-// exit (it timed out and was killed) left it in a state nobody knows. A
-// tool that never started changed nothing.
-//
-// The tool's word is read from its output by the catalogue (toolError's
-// codes), never from an error's text.
+// suspendFailure is how a failed suspend left the source. A suspend that
+// did not exit (it timed out and was killed) left it in a state nobody
+// knows. One that exited says how it left the source in its result line:
+// "resumed" (rolled back, or never touched) or another state, which the
+// caller replaces; an unreadable line is an unknown state, replaced too.
+// A tool without the line rolls back on any failure, so it left the
+// workload as it was unless its text says its rollback failed. A tool
+// that never started changed nothing.
 func suspendFailure(err error) error {
 	var ee *exec.ExitError
-	switch {
-	case !errors.As(err, &ee):
-		return err
-	case !ee.Exited():
+	hasExitErr := errors.As(err, &ee)
+	if hasExitErr && !ee.Exited() {
 		return fmt.Errorf("%w: the suspend did not finish: %w", errSourceLeftSuspended, err)
-	case rollbackFailed(err):
-		return fmt.Errorf("%w: the suspend's rollback failed: %w", errSourceLeftSuspended, err)
-	default:
-		return err
 	}
+	if res := sourceFromResult(err); res != nil {
+		return res
+	}
+	if hasExitErr && rollbackFailed(err) {
+		return fmt.Errorf("%w: the suspend's rollback failed: %w", errSourceLeftSuspended, err)
+	}
+	return err
 }
 
 // rollbackFailed is whether a failed suspend's output says its rollback

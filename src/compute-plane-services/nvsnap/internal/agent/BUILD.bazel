@@ -54,6 +54,7 @@ go_library(
         "gpushare_mx.go",
         "gpushare_nixl.go",
         "gpushare_outside.go",
+        "gpushare_result.go",
         "gpushare_store_reaper.go",
         "group_freeze.go",
         "grove_replicas.go",
