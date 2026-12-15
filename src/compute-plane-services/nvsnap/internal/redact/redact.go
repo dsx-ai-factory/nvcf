@@ -69,6 +69,9 @@ const yamlProps = `(?:[&!][^\s,]*[ \t]+)*`
 // or a plain value. YAML allows more than one space after each "-".
 const yamlSecretKey = `(?im)^([ \t]*)((?:-[ \t]+)*["']?[\w.-]*` + secretWords + `["']?[ \t]*:[ \t]+` + yamlProps + `)`
 
+// JSON whitespace can itself be quoted in a log message.
+const quotedSpace = `(?:\s|\\+[rnt])*`
+
 // singleQuoted is a single-quoted value: \' and YAML's ” inside it.
 const singleQuoted = `'(?:[^'\\]|\\.|'')*'?`
 
@@ -87,7 +90,14 @@ var (
 	bearerRE    = regexp.MustCompile(`\b((?i:bearer)|Basic)\s+[A-Za-z0-9._~+/=-]+`)
 	userRE      = regexp.MustCompile(`(?i)\b([a-z][a-z0-9+.-]*://)[^\s/?#]+@`)
 	queryRE     = regexp.MustCompile(`(?i)(\b[a-z][a-z0-9+.-]*://[^\s?#"'<>]*)[?#][^\s"'<>]*`)
-	keyRE       = regexp.MustCompile(`(?i)([\w.-]*` + secretWords + `["']?\s*[:=]\s*` + yamlProps + `)(\[REDACTED\]|"(?:[^"\\]|\\.)*"?|` + singleQuoted + `|[^\s,;&"'}\]]+)`)
+	// A single-quoted dictionary in a JSON message can end before
+	// its value closes. If a JSON credential key follows inside that
+	// span, the next apostrophe may be part of the other credential.
+	mixedFieldRE = regexp.MustCompile(`(?i)(` + secretWords + `'[ \t]*:[ \t]*)'(?:[^'\r\n]|'')*,[ \t]*\\*"[\w.-]*` + secretWords + `\\*"[ \t]*:[^\r\n]*`)
+	// Match the key suffix in JSON embedded in another string, e.g.
+	// {\"password\":\"...\"}. Do this before splitting flags or fields.
+	escapedKeyRE = regexp.MustCompile(`(?i)` + secretWords + `\\+["']` + quotedSpace + `[:=]` + quotedSpace)
+	keyRE        = regexp.MustCompile(`(?i)([\w.-]*` + secretWords + `["']?\s*[:=]\s*` + yamlProps + `)(\[REDACTED\]|"(?:[^"\\]|\\.)*"?|` + singleQuoted + `|[^\s,;&"'}\]]+)`)
 	// A bare flag or an empty assignment also masks the next argument.
 	secretFlagRE = regexp.MustCompile(`(?i)^--?[\w.-]*` + secretWords + `[:=]?$`)
 	// Flag and environment assignments have the same quoting rules.
@@ -118,6 +128,10 @@ func String(s string) string {
 		return s
 	}
 	s = pemRE.ReplaceAllString(s, Mark)
+	if strings.Contains(s, "'") && strings.Contains(s, `"`) {
+		s = mixedFieldRE.ReplaceAllString(s, "${1}'"+Mark+"'")
+	}
+	s = escapedValues(s)
 	s = blockScalars(s)
 	s = plainRE.ReplaceAllString(s, "${1}${2}"+Mark)
 	s = flowValueRE.ReplaceAllString(s, `${1}"`+Mark+`"`)
@@ -133,6 +147,91 @@ func String(s string) string {
 	s = bearerRE.ReplaceAllString(s, "${1} "+Mark)
 	s = keyRE.ReplaceAllStringFunc(s, quoted(keyRE))
 	return tokenRE.ReplaceAllString(s, Mark)
+}
+
+// escapedValues keeps each escaped delimiter so the enclosing JSON
+// remains readable. Consume each value once, including any key-like text
+// inside it. A truncated string or a container hides the rest of the line.
+func escapedValues(s string) string {
+	if !strings.Contains(s, `\"`) && !strings.Contains(s, `\'`) {
+		return s
+	}
+	var b strings.Builder
+	for {
+		m := escapedKeyRE.FindStringIndex(s)
+		if m == nil {
+			if b.Len() == 0 {
+				return s
+			}
+			b.WriteString(s)
+			return b.String()
+		}
+		b.WriteString(s[:m[1]])
+		s = s[m[1]:]
+		n := len(s) - len(strings.TrimLeft(s, `\`))
+		if n > 0 && n < len(s) && (s[n] == '"' || s[n] == '\'') {
+			delim := s[:n+1]
+			b.WriteString(delim)
+			b.WriteString(Mark)
+			b.WriteString(delim)
+			s = s[escapedStringEnd(s, n):]
+			continue
+		}
+		b.WriteString(Mark)
+		if strings.HasPrefix(s, Mark) {
+			s = s[len(Mark):]
+			continue
+		}
+		stops := ",}]\r\n"
+		if strings.HasPrefix(s, "{") || strings.HasPrefix(s, "[") {
+			stops = "\r\n"
+		}
+		end := strings.IndexAny(s, stops)
+		if end < 0 {
+			return b.String()
+		}
+		s = s[end:]
+	}
+}
+
+// With n backslashes before the opening quote, each original backslash
+// becomes n+1 backslashes. Only an even number of original backslashes
+// can precede a closing quote. An embedded quote may also precede a comma.
+func escapedStringEnd(s string, n int) int {
+	slashes := 0
+	mixed := false
+	for i := n + 1; i < len(s); i++ {
+		if s[i] == '\r' || s[i] == '\n' {
+			return i
+		}
+		if s[i] == '\\' {
+			slashes++
+			continue
+		}
+		if s[i] == s[n] {
+			if slashes%(n+1) != n {
+				break // a shallower quote belongs to the enclosing record
+			}
+			if slashes/(n+1)%2 == 0 {
+				// Mixed quote styles can conceal the end of a
+				// truncated value. Avoid consuming another field's
+				// key and exposing the rest of its value.
+				body := s[n+1 : i]
+				if mixed && (keyRE.MatchString(body) || escapedKeyRE.MatchString(body)) {
+					break
+				}
+				return i + 1
+			}
+		} else if s[i] == '"' || s[i] == '\'' {
+			mixed = true
+		}
+		slashes = 0
+	}
+	// No unambiguous closing quote.
+	if end := strings.IndexAny(s, "\r\n"); end >= 0 {
+		return end
+	}
+	return len(s)
 }
 
 // StringSlice returns a redacted copy of xs. An argument can contain
