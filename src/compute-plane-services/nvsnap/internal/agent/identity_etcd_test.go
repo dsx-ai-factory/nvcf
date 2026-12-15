@@ -3623,3 +3623,59 @@ func TestLoneRestore_UncertainMarkKeepsRunningIdentity(t *testing.T) {
 	}
 	keysName(t, f, keys, idNewIP, idOldIP)
 }
+
+// A restarted agent may find an existing grant. Only a grant this
+// attempt created can be revoked when the pre-restore pod read fails.
+func TestLoneRestore_PreflightFailureAfterAdoption(t *testing.T) {
+	for _, tc := range []string{"adopted", "new grant", "expired grant", "worker failed", "holder gone"} {
+		t.Run(tc, func(t *testing.T) {
+			fastIdentity(t)
+			ctx := t.Context()
+			f := newFakeEtcd(t)
+			keys := f.dynamoWorkerKeys(idLease, idOldIP)
+			rec := idRecord(t, keys, f)
+			p := idPlaceholder("w-new", idNewIP)
+			if tc != "new grant" {
+				rec.Data[identityHolderKey], rec.Data[identityGrantedKey] = holderOf(p), holderOf(p)
+			}
+			if tc != "new grant" && tc != "expired grant" {
+				f.grant(idLease, 2)
+			}
+			opened, closed := useFakeEtcd(t, f)
+			kc := fake.NewSimpleClientset(rec, p, sharedNamespace())
+			c := idAgent(t, kc, true).criuRestorer()
+			prev, runs := restoreForRequest, podRunsWorkload
+			t.Cleanup(func() { restoreForRequest, podRunsWorkload = prev, runs })
+			podRunsWorkload = func(context.Context, *Agent, *corev1.Pod, string) (bool, bool, error) { return true, true, nil }
+			restoreForRequest = func(*Agent, context.Context, RestoreRequest) (*RestoreResult, error) {
+				if tc != "worker failed" {
+					t.Fatal("unexpected restore")
+				}
+				return nil, errors.New("worker failed")
+			}
+			faulted := false
+			kc.PrependReactor("get", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+				if tc == "worker failed" || opened.Load() == 0 || faulted {
+					return false, nil, nil
+				}
+				faulted = true
+				if tc == "holder gone" {
+					if err := kc.Tracker().Delete(podsGVR, p.Namespace, p.Name); err != nil {
+						t.Fatal(err)
+					}
+					return true, nil, apierrors.NewNotFound(corev1.Resource("pods"), p.Name)
+				}
+				return true, nil, apierrors.NewInternalError(errors.New("cannot confirm placeholder"))
+			})
+			c.restore(ctx, p.Namespace, p.Name, p.UID, "ck", "main", idKey, false)
+			for until := time.Now().Add(2 * time.Second); closed.Load() != 1 && time.Now().Before(until); {
+				time.Sleep(time.Millisecond)
+			}
+			d := recordData(kc, rec.Name)
+			adopted := tc == "adopted"
+			if opened.Load() != 1 || closed.Load() != 1 || faulted != (tc != "worker failed") || f.live(idLease) != adopted || (d[identityHolderKey] == holderOf(p)) != adopted {
+				t.Fatalf("faulted=%v opened=%d closed=%d lease=%v holder=%q", faulted, opened.Load(), closed.Load(), f.live(idLease), d[identityHolderKey])
+			}
+		})
+	}
+}
