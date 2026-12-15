@@ -264,6 +264,20 @@ HOOK_H = r"""
 #include <string.h>
 #include <unistd.h>
 #include <sys/stat.h>
+#include <errno.h>
+#include <sys/file.h>
+static int test_flock(int fd, int op)
+{
+    static int attempts;
+    const char *limit = getenv("HOOK_FLOCK_EINTR");
+    if (limit && attempts++ < atoi(limit)) {
+        if (attempts > 8) _exit(92);  /* catch a nonterminating retry */
+        errno = EINTR;
+        return -1;
+    }
+    return flock(fd, op);
+}
+#define flock(fd, op) test_flock(fd, op)
 static void test_hook_at(const char *at, int pid)
 {
     const char *w = getenv("HOOK_AT"), *f = getenv("HOOK_FILE"), *t = getenv("HOOK_TEXT");
@@ -819,6 +833,18 @@ class ResultLine(unittest.TestCase):
                 return False
             fcntl.flock(f, fcntl.LOCK_UN)
             return True
+
+    def test_interrupted_run_lock_retries_are_bounded(self):
+        tool, d = self.own_state_dir_tool(hook=True)
+        pid = str(self.pid)
+        p = self.env_run(tool, "suspend", pid, HOOK_FLOCK_EINTR="50")
+        self.result(p, "suspend", "refused", "unknown", "internal")
+        self.assertFalse(self.marker(d))
+        self.assertTrue(self.lock_free(d, self.pid))
+        self.addCleanup(self.run_tool, tool, "resume", pid)
+        p = self.env_run(tool, "suspend", pid, HOOK_FLOCK_EINTR="1")
+        self.result(p, "suspend", "ok", "suspended", "none")
+        self.result(self.run_tool(tool, "resume", pid), "resume", "ok", "resumed", "none")
 
     def test_second_suspend_while_the_first_runs_is_refused(self):
         # Review of #3985 (P2): the marker is written only once a suspend
