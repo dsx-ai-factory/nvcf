@@ -168,7 +168,11 @@ while True:
         rep = "err busy (keeper: 1 handoff senders still closing their copies of the fd table)"
     elif cmd in ("void 0", "void 0 rollback"):
         rep = "ok not released"  # the shim's probe answer: unarmed, keeper fit
-    elif cmd.split(" ")[0] in ("release", "load", "remap", "void"):
+    elif cmd.split(" ")[0] == "release":
+        # This rank has only a control thread, so it cannot be frozen.
+        # Refuse release to stay unarmed for the unfrozen rollback probe.
+        rep = "err release refused"
+    elif cmd.split(" ")[0] in ("load", "remap", "void"):
         rep = "ok"
     else:
         rep = "err unknown command"
@@ -370,8 +374,8 @@ class SilentRank(CatchUp):
 
 
 class FailedVerbsExchange(CatchUp):
-    """A rank with NCCL's verbs whose "fabmap" fails, during the rollback of
-    a suspend that failed after release: the exchange directory goes."""
+    """A rank with NCCL's verbs refuses release, then fails "fabmap" during
+    rollback. The exchange directory must still be removed."""
 
     def setUp(self):
         self.state = os.path.join(tempfile.mkdtemp(dir=self.tmp), "stepped")
