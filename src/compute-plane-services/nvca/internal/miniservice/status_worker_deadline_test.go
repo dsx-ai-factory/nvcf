@@ -99,8 +99,8 @@ func readyUtilsPod(restartPolicy corev1.RestartPolicy, started, readySince time.
 	return pod
 }
 
-// pendingPod returns a pending pod whose single container is waiting to start. A scheduled pod started at
-// launched. An unscheduled pod was created at launched.
+// pendingPod returns a pending pod with a single container. A scheduled pod started at launched, and its container
+// is waiting to start. An unscheduled pod was created at launched and has no container statuses.
 func pendingPod(name, container string, scheduled bool, launched time.Time) *corev1.Pod {
 	pod := &corev1.Pod{
 		TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Pod"},
@@ -115,15 +115,21 @@ func pendingPod(name, container string, scheduled bool, launched time.Time) *cor
 		},
 		Status: corev1.PodStatus{
 			Phase: corev1.PodPending,
-			ContainerStatuses: []corev1.ContainerStatus{{
-				Name:  container,
-				State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "ContainerCreating"}},
+			// The kubelet reports container statuses only for a pod bound to its node.
+			Conditions: []corev1.PodCondition{{
+				Type:   corev1.PodScheduled,
+				Status: corev1.ConditionFalse,
+				Reason: corev1.PodReasonUnschedulable,
 			}},
 		},
 	}
 	if scheduled {
 		pod.Status.StartTime = &metav1.Time{Time: launched}
 		pod.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodScheduled, Status: corev1.ConditionTrue}}
+		pod.Status.ContainerStatuses = []corev1.ContainerStatus{{
+			Name:  container,
+			State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "ContainerCreating"}},
+		}}
 	}
 	return pod
 }
@@ -166,6 +172,8 @@ type statusCheck struct {
 	pods []*corev1.Pod
 	// renderedPods are the pods in pods that the workload chart rendered.
 	renderedPods []*corev1.Pod
+	// objects are other objects in the cluster, like events.
+	objects []client.Object
 	// conditions are the MiniService conditions before the check.
 	conditions []metav1.Condition
 	// timeConfig changes the reconciler's default time config when set.
@@ -192,10 +200,17 @@ func (sc statusCheck) icmsRequest() *nvcav2beta1.ICMSRequest {
 // namespace and pods.
 func newDeadlineTestReconciler(t *testing.T, now time.Time, pods ...*corev1.Pod) *Reconciler {
 	t.Helper()
-	objs := []client.Object{&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: deadlineTestNamespace}}}
+	objs := make([]client.Object, 0, len(pods))
 	for _, pod := range pods {
 		objs = append(objs, pod)
 	}
+	return newDeadlineTestReconcilerWithObjects(t, now, objs...)
+}
+
+// newDeadlineTestReconcilerWithObjects is newDeadlineTestReconciler for any objects.
+func newDeadlineTestReconcilerWithObjects(t *testing.T, now time.Time, objs ...client.Object) *Reconciler {
+	t.Helper()
+	objs = append([]client.Object{&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: deadlineTestNamespace}}}, objs...)
 	c, _ := newFakeClient(mgrScheme, objs...)
 	cache := chartcache.New(t.TempDir())
 	require.NoError(t, cache.Start(newTestContext()))
@@ -232,7 +247,11 @@ func (sc statusCheck) run(t *testing.T) (*v1alpha1.MiniService, reconcile.Result
 		}
 	}
 
-	r := newDeadlineTestReconciler(t, sc.now, sc.pods...)
+	objs := make([]client.Object, 0, len(sc.pods)+len(sc.objects))
+	for _, pod := range sc.pods {
+		objs = append(objs, pod)
+	}
+	r := newDeadlineTestReconcilerWithObjects(t, sc.now, append(objs, sc.objects...)...)
 	if sc.timeConfig != nil {
 		sc.timeConfig(r.K8sTimeConfig)
 	}
@@ -308,12 +327,22 @@ func TestDoStatus_RequeuesAtWorkerDeadline(t *testing.T) {
 	readyUtils := func() *corev1.Pod { return readyUtilsPod(corev1.RestartPolicyAlways, started, started) }
 	readyTaskUtils := func() *corev1.Pod { return readyUtilsPod(corev1.RestartPolicyNever, started, started) }
 
+	// unscheduledUtils is the utils pod waiting for a node since since, with the timestamps given.
+	unscheduledUtils := func(since time.Time, mutate func(*corev1.Pod)) *corev1.Pod {
+		pod := pendingPod(common.UtilsPodName, common.UtilsContainerName, false, since)
+		if mutate != nil {
+			mutate(pod)
+		}
+		return pod
+	}
+
 	tests := []struct {
 		name         string
 		check        statusCheck
 		wantPhase    v1alpha1.MiniServicePhase
 		wantRequeue  time.Duration
 		wantCondType string
+		wantMessage  string
 	}{
 		{
 			name: "worker readiness, function worker not ready after being ready",
@@ -374,6 +403,68 @@ func TestDoStatus_RequeuesAtWorkerDeadline(t *testing.T) {
 			},
 			wantPhase:   v1alpha1.MiniServiceInstalled,
 			wantRequeue: 3 * time.Minute,
+			wantMessage: "Worker pod is not scheduled",
+		},
+		{
+			name: "worker readiness, unscheduled worker without a scheduled condition counts from its creation",
+			check: statusCheck{
+				workerReadiness: true,
+				pods: []*corev1.Pod{unscheduledUtils(now.Add(-schedulingTimeout+3*time.Minute), func(p *corev1.Pod) {
+					p.Status.Conditions = nil
+				})},
+			},
+			wantPhase:   v1alpha1.MiniServiceInstalled,
+			wantRequeue: 3 * time.Minute,
+			wantMessage: "Worker pod is not scheduled",
+		},
+		{
+			name: "worker readiness, unscheduled task worker requeues at its max queued duration",
+			check: statusCheck{
+				workerReadiness:   true,
+				maxQueuedDuration: taskMQD,
+				pods:              []*corev1.Pod{unscheduledUtils(now.Add(-time.Hour), nil)},
+			},
+			wantPhase:   v1alpha1.MiniServiceInstalled,
+			wantRequeue: taskMQDDuration - time.Hour,
+			wantMessage: "Worker pod is not scheduled",
+		},
+		{
+			name: "worker readiness, unscheduled chart pod does not move the unscheduled worker requeue",
+			check: statusCheck{
+				workerReadiness: true,
+				pods: []*corev1.Pod{
+					unscheduledUtils(now.Add(-time.Minute), nil),
+					pendingPod("chart-pod", "app", false, now.Add(-schedulingTimeout+time.Minute)),
+				},
+			},
+			wantPhase:   v1alpha1.MiniServiceInstalled,
+			wantRequeue: schedulingTimeout - time.Minute,
+		},
+		{
+			name: "worker readiness, unscheduled worker without a launch time keeps the namespace scheduling requeue",
+			check: statusCheck{
+				workerReadiness: true,
+				pods: []*corev1.Pod{unscheduledUtils(now, func(p *corev1.Pod) {
+					p.CreationTimestamp = metav1.Time{}
+					p.Status.Conditions = nil
+				})},
+			},
+			wantPhase:   v1alpha1.MiniServiceInstalled,
+			wantRequeue: schedulingTimeout,
+		},
+		{
+			name: "worker readiness, scheduled worker without container statuses keeps the scheduling requeue",
+			check: statusCheck{
+				workerReadiness: true,
+				pods: []*corev1.Pod{func() *corev1.Pod {
+					pod := pendingPod(common.UtilsPodName, common.UtilsContainerName, true, now.Add(-time.Minute))
+					pod.Status.ContainerStatuses = nil
+					return pod
+				}()},
+			},
+			wantPhase:   v1alpha1.MiniServiceStarting,
+			wantRequeue: schedulingTimeout,
+			wantMessage: "Worker pod is scheduled, waiting on readiness",
 		},
 		{
 			name: "worker readiness, task worker not ready after being ready",
@@ -481,6 +572,7 @@ func TestDoStatus_RequeuesAtWorkerDeadline(t *testing.T) {
 			cond := meta.FindStatusCondition(ms.Status.Conditions, condType)
 			require.NotNil(t, cond)
 			assert.Equal(t, v1alpha1.MiniServiceStatusReasonWaitingObjectReadiness, cond.Reason)
+			assert.Contains(t, cond.Message, tt.wantMessage)
 			if tt.wantPhase != "" {
 				assert.Equal(t, tt.wantPhase, ms.Status.Phase)
 			}
@@ -804,6 +896,236 @@ func TestDoStatusByWorkerReadiness_FailsAtWorkerHealthDeadline(t *testing.T) {
 			assert.Equal(t, tt.wantReason, cond.Reason)
 			assert.Contains(t, cond.Message, tt.wantMessage)
 			assert.NotContains(t, cond.Message, "ContainersNotReady", "failed through the degradation check")
+		})
+	}
+}
+
+// TestDoStatusByWorkerReadiness_FailsOnWorkerPodTerminalStatus checks that a terminal status of the whole worker
+// pod, one that names no container, fails the worker instead of leaving it waiting.
+func TestDoStatusByWorkerReadiness_FailsOnWorkerPodTerminalStatus(t *testing.T) {
+	timeConfig := (&nvcak8sutil.TimeConfig{}).Complete()
+	now := time.Now()
+	started := now.Add(-time.Hour)
+
+	failedPod := func(reason string) *corev1.Pod {
+		pod := notReadyUtilsPod(corev1.RestartPolicyAlways, started, now.Add(-time.Minute))
+		pod.Status.Phase = corev1.PodFailed
+		pod.Status.Reason = reason
+		return pod
+	}
+	// The init containers have run longer than the init failure threshold without a restart loop.
+	initStuck := func() *corev1.Pod {
+		launched := now.Add(-timeConfig.PodLaunchThresholdMinutesOnInitFailure - time.Minute)
+		pod := pendingPod(common.UtilsPodName, common.UtilsContainerName, true, launched)
+		pod.Spec.InitContainers = []corev1.Container{{Name: common.InitContainerName}}
+		pod.Status.Conditions = append(pod.Status.Conditions,
+			corev1.PodCondition{Type: corev1.PodInitialized, Status: corev1.ConditionFalse})
+		pod.Status.InitContainerStatuses = []corev1.ContainerStatus{{
+			Name:  common.InitContainerName,
+			State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{StartedAt: metav1.NewTime(launched)}},
+		}}
+		return pod
+	}
+	errorEvent := &corev1.Event{
+		ObjectMeta: metav1.ObjectMeta{Name: "utils-error", Namespace: deadlineTestNamespace},
+		InvolvedObject: corev1.ObjectReference{
+			APIVersion: "v1",
+			Kind:       "Pod",
+			Name:       common.UtilsPodName,
+			Namespace:  deadlineTestNamespace,
+		},
+		Type:    corev1.EventTypeWarning,
+		Reason:  "Failed",
+		Message: `pods "utils" is forbidden: violates PodSecurity "restricted:latest"`,
+	}
+
+	tests := []struct {
+		name        string
+		check       statusCheck
+		wantMessage string
+	}{
+		{
+			name: "unscheduled past its scheduling timeout",
+			check: statusCheck{pods: []*corev1.Pod{pendingPod(common.UtilsPodName, common.UtilsContainerName, false,
+				now.Add(-timeConfig.PodScheduledThreshold-time.Minute))}},
+			wantMessage: "PodStuckScheduling",
+		},
+		{
+			name: "unscheduled task past its max queued duration",
+			check: statusCheck{
+				maxQueuedDuration: "PT2M",
+				pods: []*corev1.Pod{pendingPod(common.UtilsPodName, common.UtilsContainerName, false,
+					now.Add(-3*time.Minute))},
+			},
+			wantMessage: "PodStuckScheduling",
+		},
+		{
+			name:        "evicted",
+			check:       statusCheck{pods: []*corev1.Pod{failedPod("Evicted")}},
+			wantMessage: "Evicted",
+		},
+		{
+			name: "rejected at admission before reporting container statuses",
+			check: statusCheck{pods: []*corev1.Pod{func() *corev1.Pod {
+				pod := failedPod(nvcak8sutil.UnexpectedAdmissionErrReason)
+				pod.Status.ContainerStatuses = nil
+				return pod
+			}()}},
+			wantMessage: nvcak8sutil.UnexpectedAdmissionErrReason,
+		},
+		{
+			name:        "init containers stuck past the threshold names no container",
+			check:       statusCheck{pods: []*corev1.Pod{initStuck()}},
+			wantMessage: "ContainerStuckAfterThreshold",
+		},
+		{
+			name: "terminal error event",
+			check: statusCheck{
+				pods:    []*corev1.Pod{notReadyUtilsPod(corev1.RestartPolicyAlways, started, now.Add(-time.Minute))},
+				objects: []client.Object{errorEvent},
+			},
+			wantMessage: terminalErrorEventReason,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tt.check.workerReadiness = true
+			tt.check.now = now
+			ms, res, err := tt.check.run(t)
+			require.Error(t, err)
+			assert.ErrorIs(t, err, reconcile.TerminalError(nil))
+			assert.Zero(t, res.RequeueAfter)
+
+			cond := meta.FindStatusCondition(ms.Status.Conditions, v1alpha1.MiniServiceConditionWorkersHealthy)
+			require.NotNil(t, cond)
+			assert.Equal(t, metav1.ConditionFalse, cond.Status)
+			assert.Equal(t, "WorkerTerminalBadState", cond.Reason)
+			assert.Contains(t, cond.Message, tt.wantMessage)
+			assert.NotEqual(t, v1alpha1.MiniServiceStarting, ms.Status.Phase)
+		})
+	}
+}
+
+// TestDoStatusByWorkerReadiness_IgnoresSidecarOnlyTerminalStatus checks that a terminal status that names only a
+// container other than the worker leaves a worker that is not ready, but within its degradation period, waiting.
+func TestDoStatusByWorkerReadiness_IgnoresSidecarOnlyTerminalStatus(t *testing.T) {
+	now := time.Now()
+	// The sidecar has restarted 4 times and the pod is past the restart loop grace. The worker is not ready for
+	// 5 minutes, well within its degradation period.
+	pod := restartingUtilsPod(now.Add(-30*time.Minute), now.Add(-5*time.Minute), "sidecar", 4, false)
+	check := statusCheck{workerReadiness: true, now: now, pods: []*corev1.Pod{pod}}
+
+	ms, res, err := check.run(t)
+	require.NoError(t, err)
+	assert.Positive(t, res.RequeueAfter)
+	assert.Equal(t, v1alpha1.MiniServiceStarting, ms.Status.Phase)
+
+	cond := meta.FindStatusCondition(ms.Status.Conditions, v1alpha1.MiniServiceConditionWorkersHealthy)
+	require.NotNil(t, cond)
+	assert.Equal(t, v1alpha1.MiniServiceStatusReasonWaitingObjectReadiness, cond.Reason)
+	// The utils pod status is terminal because of the sidecar, so the check above ignored it on purpose.
+	assert.Contains(t, cond.Message, "ContainersInRestartLoop")
+}
+
+// TestPodSchedulingDeadlineRequeueAfter checks that the scheduling deadline requeue of a pod uses the same launch
+// time as the scheduling timeout check, and retries shortly for a deadline that already passed.
+func TestPodSchedulingDeadlineRequeueAfter(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	const timeout = 10 * time.Minute
+	pod := func(creation time.Time, start *time.Time, conds ...corev1.PodCondition) *corev1.Pod {
+		p := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: common.UtilsPodName, CreationTimestamp: metav1.NewTime(creation)},
+			Status:     corev1.PodStatus{Phase: corev1.PodPending, Conditions: conds},
+		}
+		if start != nil {
+			p.Status.StartTime = &metav1.Time{Time: *start}
+		}
+		return p
+	}
+	unschedulable := func(since time.Time) corev1.PodCondition {
+		return corev1.PodCondition{Type: corev1.PodScheduled, Status: corev1.ConditionFalse,
+			Reason: corev1.PodReasonUnschedulable, LastTransitionTime: metav1.NewTime(since)}
+	}
+	startedAt := now.Add(-5 * time.Minute)
+
+	tests := []struct {
+		name   string
+		pod    *corev1.Pod
+		want   time.Duration
+		wantOK bool
+	}{
+		{
+			name:   "unschedulable counts from creation",
+			pod:    pod(now.Add(-7*time.Minute), nil, unschedulable(now.Add(-6*time.Minute))),
+			want:   3*time.Minute + podDeadlineRequeueSlack,
+			wantOK: true,
+		},
+		{
+			name:   "no scheduled condition counts from creation",
+			pod:    pod(now.Add(-7*time.Minute), nil),
+			want:   3*time.Minute + podDeadlineRequeueSlack,
+			wantOK: true,
+		},
+		{
+			name:   "start time takes precedence over creation",
+			pod:    pod(now.Add(-7*time.Minute), &startedAt),
+			want:   5*time.Minute + podDeadlineRequeueSlack,
+			wantOK: true,
+		},
+		{
+			name:   "unschedulable without creation counts from the condition",
+			pod:    pod(time.Time{}, nil, unschedulable(now.Add(-6*time.Minute))),
+			want:   4*time.Minute + podDeadlineRequeueSlack,
+			wantOK: true,
+		},
+		{
+			name:   "deadline passed after the status check retries after the slack",
+			pod:    pod(now.Add(-timeout-time.Minute), nil, unschedulable(now.Add(-timeout-time.Minute))),
+			want:   podDeadlineRequeueSlack,
+			wantOK: true,
+		},
+		{
+			name: "no usable timestamp",
+			pod:  pod(time.Time{}, nil),
+		},
+		{
+			name: "unknown scheduled condition without a start time",
+			pod:  pod(now.Add(-7*time.Minute), nil, corev1.PodCondition{Type: corev1.PodScheduled, Status: corev1.ConditionUnknown}),
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			r := newDeadlineTestReconciler(t, now)
+			got, ok := r.podSchedulingDeadlineRequeueAfter(tt.pod, timeout)
+			assert.Equal(t, tt.wantOK, ok)
+			assert.Equal(t, tt.want, got)
+		})
+	}
+}
+
+// TestUtilsPodInitRequeueAfter checks the requeue while the utils pod's init containers have not completed: an
+// unscheduled pod is checked again at its scheduling deadline, and any other pod waits for a pod update.
+func TestUtilsPodInitRequeueAfter(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	const timeout = 10 * time.Minute
+	scheduled := pendingPod(common.UtilsPodName, common.UtilsContainerName, true, now.Add(-time.Hour))
+	unscheduled := pendingPod(common.UtilsPodName, common.UtilsContainerName, false, now.Add(-7*time.Minute))
+	noLaunchTime := pendingPod(common.UtilsPodName, common.UtilsContainerName, false, time.Time{})
+	noLaunchTime.Status.Conditions = nil
+
+	tests := []struct {
+		name string
+		pod  *corev1.Pod
+		want time.Duration
+	}{
+		{name: "scheduled pod waits for a pod update", pod: scheduled},
+		{name: "unscheduled pod requeues at its scheduling deadline", pod: unscheduled, want: 3*time.Minute + podDeadlineRequeueSlack},
+		{name: "unscheduled pod without a launch time waits for a pod update", pod: noLaunchTime},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			r := newDeadlineTestReconciler(t, now)
+			assert.Equal(t, tt.want, r.utilsPodInitRequeueAfter(newTestContext(), tt.pod, timeout))
 		})
 	}
 }

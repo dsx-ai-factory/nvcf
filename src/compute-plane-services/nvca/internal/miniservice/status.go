@@ -505,14 +505,15 @@ func (r *Reconciler) doStatusByWorkerReadiness(
 		return reconcile.Result{}, errors.Join(append(serrs, err)...)
 	}
 
+	// The worker container has no status until the kubelet starts the pod, for example while it is not scheduled.
+	// Such a worker is not ready yet.
 	workerContainerStatus, statusPresent, err := getFunctionWorkerContainerStatus(utilsPod)
-	if err != nil || !statusPresent {
-		// Utils pod events will requeue this once container statuses are present.
+	if err != nil {
 		return reconcile.Result{}, err
 	}
 
 	// If the worker container is ready, then the miniservice is running.
-	if workerContainerStatus.Ready {
+	if statusPresent && workerContainerStatus.Ready {
 		ms.Status.Phase = v1alpha1.MiniServiceRunning
 		meta.SetStatusCondition(&ms.Status.Conditions, metav1.Condition{
 			Type:   v1alpha1.MiniServiceConditionWorkersHealthy,
@@ -547,6 +548,11 @@ func (r *Reconciler) doStatusByWorkerReadiness(
 			workerIssueReasons = append(workerIssueReasons, "WorkerImagePullIssues")
 		}
 	}
+	// A terminal status that names no container, like PodFailed, PodStuckScheduling, or an error event, applies to
+	// the whole worker pod. One that names only other containers does not affect the worker.
+	if utilsStatus.TerminalBad && !namesAnyContainer(utilsStatus.AdditionalPodStatus) {
+		workerIssueReasons = append(workerIssueReasons, "WorkerPodTerminalBadState")
+	}
 
 	workersHealthyCond := meta.FindStatusCondition(ms.Status.Conditions, v1alpha1.MiniServiceConditionWorkersHealthy)
 	workerStatusMsg := writeObjectStatuses(ctx, r.Client.Scheme(), []ObjectStatus{utilsStatus}, nil)
@@ -574,8 +580,9 @@ func (r *Reconciler) doStatusByWorkerReadiness(
 		log.Error(rerr, "Pending worker timeout reached",
 			"workerStatus", workerStatusMsg)
 	} else {
+		workerScheduled := nvcak8sutil.IsPodScheduled(utilsPod.Status)
 		var message string
-		if !utilsStatus.Scheduling {
+		if workerScheduled {
 			// Once the worker pod is scheduled after installation, the miniservice can transition to Starting.
 			if ms.Status.Phase != v1alpha1.MiniServiceRunning {
 				ms.Status.Phase = v1alpha1.MiniServiceStarting
@@ -593,7 +600,7 @@ func (r *Reconciler) doStatusByWorkerReadiness(
 		})
 		log.V(1).Info(message)
 
-		if !utilsStatus.Scheduling {
+		if workerScheduled {
 			// The scheduling timeout no longer applies to a scheduled worker pod. Requeue when its next worker-health
 			// deadline passes in case it does not become ready. The pending timeout is measured from the condition
 			// set above, which keeps its transition time only if it was already False.
@@ -601,9 +608,8 @@ func (r *Reconciler) doStatusByWorkerReadiness(
 				v1alpha1.MiniServiceConditionWorkersHealthy).LastTransitionTime.Time
 			res.RequeueAfter = r.scheduledWorkerRequeueAfter(ctx, ms.Spec.Namespace, icmsReq, utilsStatus, pendingSince)
 		} else {
-			// Requeue when the next unscheduled pod reaches the scheduling timeout in case no progress is made.
-			res.RequeueAfter = r.podSchedulingRequeueAfter(ctx, ms.Spec.Namespace,
-				getPodSchedulingTimeout(ctx, icmsReq, r.K8sTimeConfig))
+			// Requeue when the worker pod reaches its scheduling timeout in case it is not scheduled by then.
+			res.RequeueAfter = r.unscheduledWorkerRequeueAfter(ctx, icmsReq, utilsPod)
 		}
 	}
 	if err := errors.Join(serrs...); err != nil {
@@ -727,6 +733,18 @@ func getFunctionWorkerContainerStatus(utilsPod *corev1.Pod) (corev1.ContainerSta
 		}
 	}
 	return corev1.ContainerStatus{}, false, reconcile.TerminalError(fmt.Errorf("worker container not found"))
+}
+
+// namesAnyContainer reports whether aps attributes a pod's status to at least
+// one container. A pod-wide status, like the init timeout that
+// IsPodStuckInitializing reports without containers, names none.
+func namesAnyContainer(aps *AdditionalPodStatus) bool {
+	if aps == nil {
+		return false
+	}
+	return (aps.Degraded != nil && len(aps.Degraded.Containers) > 0) ||
+		(aps.StuckInitializing != nil && len(aps.StuckInitializing.Containers) > 0) ||
+		len(aps.ImagePullIssues) > 0
 }
 
 func isWorkerContainerName(name string) bool {
@@ -1042,6 +1060,56 @@ func (r *Reconciler) podSchedulingRequeueAfter(ctx context.Context, namespace st
 			requeueAfter = wait
 		}
 	}
+	return requeueAfter
+}
+
+// podSchedulingDeadlineRequeueAfter returns how long to wait for a status
+// check that runs once the unscheduled pod reaches schedulingTimeout. The
+// deadline is measured from the same launch time getPodStatus uses, so the
+// check reports the pod as PodStuckScheduling. Unlike podSchedulingRequeueAfter,
+// a deadline that has already passed gets a short retry, so a pod that crosses
+// it between its status check and this call is still reported. ok is false when
+// the pod has no launch time, since its scheduling timeout cannot be evaluated.
+func (r *Reconciler) podSchedulingDeadlineRequeueAfter(pod *corev1.Pod, schedulingTimeout time.Duration) (time.Duration, bool) {
+	launched, ok := nvcak8sutil.PodLaunchTime(pod)
+	if !ok {
+		return 0, false
+	}
+	return r.untilDeadline(launched.Add(schedulingTimeout)), true
+}
+
+// utilsPodInitRequeueAfter returns how long to wait for the next check while
+// the utils pod's init containers have not completed. Init container progress
+// updates the pod, which triggers a check, but an unscheduled pod may never
+// change. It is checked again at its scheduling deadline, where it fails as
+// PodStuckScheduling. Zero means waiting for a pod update.
+func (r *Reconciler) utilsPodInitRequeueAfter(ctx context.Context, utilsPod *corev1.Pod, schedulingTimeout time.Duration) time.Duration {
+	if nvcak8sutil.IsPodScheduled(utilsPod.Status) {
+		return 0
+	}
+	requeueAfter, ok := r.podSchedulingDeadlineRequeueAfter(utilsPod, schedulingTimeout)
+	if !ok {
+		return 0
+	}
+	logf.FromContext(ctx).V(1).Info("Requeuing check", "after", requeueAfter, "source", "utilsPodSchedulingTimeout")
+	return requeueAfter
+}
+
+// unscheduledWorkerRequeueAfter returns how long to wait for the next status
+// check in doStatusByWorkerReadiness while the worker pod is not scheduled. It
+// runs at the worker pod's own scheduling deadline. Other pods are
+// informational in this status path, so they do not move it. A worker pod
+// without a launch time keeps the namespace scheduling requeue.
+func (r *Reconciler) unscheduledWorkerRequeueAfter(ctx context.Context, icmsReq *nvcav2beta1.ICMSRequest,
+	utilsPod *corev1.Pod) time.Duration {
+	log := logf.FromContext(ctx)
+	schedulingTimeout := getPodSchedulingTimeout(ctx, icmsReq, r.K8sTimeConfig)
+	if requeueAfter, ok := r.podSchedulingDeadlineRequeueAfter(utilsPod, schedulingTimeout); ok {
+		log.V(1).Info("Requeuing status check", "after", requeueAfter, "source", "workerPodSchedulingTimeout")
+		return requeueAfter
+	}
+	requeueAfter := r.podSchedulingRequeueAfter(ctx, utilsPod.Namespace, schedulingTimeout)
+	log.V(1).Info("Requeuing status check", "after", requeueAfter, "source", "podSchedulingTimeout")
 	return requeueAfter
 }
 
