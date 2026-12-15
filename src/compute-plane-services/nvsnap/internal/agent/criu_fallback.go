@@ -1412,16 +1412,24 @@ func (a *Agent) writeCachedirCaptureLocked(src, at, id string, files cachedirlay
 	// Judged under the lock before anything is withdrawn: a writer whose
 	// claim was taken over while it waited (another writer's capture may
 	// be in the directory by now) removes nothing.
-	// (A refusal of another kind is judged after the copy, as before.)
+	var refusal error
 	if safe != nil {
-		if err := safe(); errors.Is(err, errCachedirNotOwner) || errors.Is(err, errCachedirRetry) {
-			return cachedirManifest{}, err
+		refusal = safe()
+		if errors.Is(refusal, errCachedirNotOwner) || errors.Is(refusal, errCachedirRetry) {
+			return cachedirManifest{}, refusal
 		}
 	}
 	// The capture it replaces goes, its ready marker first: a marker that
 	// stays keeps the capture it names, and nothing is captured.
 	if err := a.withdrawCachedirReady(id); err != nil {
-		return cachedirManifest{}, fmt.Errorf("withdraw the ready marker: %w", err)
+		return cachedirManifest{}, errors.Join(refusal, fmt.Errorf("withdraw the ready marker: %w", err))
+	}
+	if refusal != nil {
+		// The owner still retires the old capture. Never start a new
+		// copy: the process pointing to a credential may exit before
+		// the final check, leaving the credential in the tree.
+		dropCachedirContent(filepath.Join(a.config.CheckpointDir, id))
+		return cachedirManifest{}, refusal
 	}
 	man, err := a.copyCachedirCapture(src, at, id, files, safe)
 	if err != nil {

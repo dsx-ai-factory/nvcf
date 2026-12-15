@@ -384,7 +384,7 @@ func (c *Copier) dispatch(ctx context.Context, jobs chan<- fileJob, srcPath, dst
 			return err
 		}
 		return c.inDst(dstPath, func(p string) error {
-			if err := c.copyXattrs(srcPath, p); err != nil {
+			if err := c.copyDirXattrs(srcPath, p, info); err != nil {
 				return err
 			}
 			if c.faithful {
@@ -560,9 +560,7 @@ func (c *Copier) copyRegularTo(srcPath, dstPath, dstRel string, info os.FileInfo
 	if c.cachedir {
 		c.regularKept.Add(1)
 	}
-	if err := c.copyXattrs(srcPath, dstPath); err != nil {
-		return err
-	}
+	c.copyXattrs(srcPath, dstPath, in)
 	if c.faithful {
 		if err := keepOwnerAndMode(dstPath, info); err != nil {
 			return err
@@ -711,28 +709,56 @@ func (c *Copier) makeSymlink(target, dstPath string, info os.FileInfo) error {
 	return preserveTimes(dstPath, info, true)
 }
 
-// copyXattrs copies extended attributes from srcPath to dstPath, skipping
-// trusted.overlay.* (overlayfs metadata that doesn't transfer).
-//
-// On filesystems / kernels that don't support listxattr, returns nil
-// silently — xattrs are best-effort.
-func (c *Copier) copyXattrs(srcPath, dstPath string) error {
-	names, err := xattrList(srcPath)
-	if err != nil {
-		// No xattrs supported / permission denied / file gone — skip.
-		return nil
-	}
-	for _, name := range names {
-		if strings.HasPrefix(name, TrustedOverlayXattrPrefix) {
-			continue
-		}
-		val, err := xattrGet(srcPath, name)
+// A cachedir directory can be replaced between the walk and dispatch.
+// Pin the walked inode before reading any attributes from it.
+func (c *Copier) copyDirXattrs(srcPath, dstPath string, info os.FileInfo) error {
+	var dir *os.File
+	if c.cachedir {
+		var err error
+		dir, err = os.OpenFile(srcPath, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
 		if err != nil {
+			return err
+		}
+		defer func() { _ = dir.Close() }()
+		actual, err := dir.Stat()
+		if err != nil {
+			return err
+		}
+		if !os.SameFile(info, actual) {
+			return errors.New("filtered directory changed during copy")
+		}
+	}
+	c.copyXattrs(srcPath, dstPath, dir)
+	return nil
+}
+
+// Attributes are best effort and trusted.overlay.* is local to overlayfs.
+// In cachedir mode use only the checked descriptor, even for size probes.
+// A path lookup here could follow a replacement symlink outside the cache.
+func (c *Copier) copyXattrs(srcPath, dstPath string, in *os.File) {
+	names, err := readXattr(func(buf []byte) (int, error) {
+		if c.cachedir {
+			return unix.Flistxattr(int(in.Fd()), buf)
+		}
+		return unix.Listxattr(srcPath, buf)
+	})
+	if err != nil {
+		return
+	}
+	for name := range strings.SplitSeq(string(names), "\x00") {
+		if name == "" || strings.HasPrefix(name, TrustedOverlayXattrPrefix) {
 			continue
 		}
-		_ = xattrSet(dstPath, name, val)
+		val, err := readXattr(func(buf []byte) (int, error) {
+			if c.cachedir {
+				return unix.Fgetxattr(int(in.Fd()), name, buf)
+			}
+			return unix.Getxattr(srcPath, name, buf)
+		})
+		if err == nil {
+			_ = unix.Lsetxattr(dstPath, name, val, 0)
+		}
 	}
-	return nil
 }
 
 // IsTransientErr returns true for errors that mean "the source pod
@@ -754,45 +780,17 @@ func IsTransientErr(err error) bool {
 	return false
 }
 
-// xattrList wraps unix.Listxattr with the standard "grow until fits" idiom.
-func xattrList(path string) ([]string, error) {
-	size, err := unix.Listxattr(path, nil)
-	if err != nil {
+// readXattr reads a name list or value in two calls. A concurrent
+// increase in size returns ERANGE and the attribute is skipped.
+func readXattr(read func([]byte) (int, error)) ([]byte, error) {
+	size, err := read(nil)
+	if err != nil || size == 0 {
 		return nil, err
-	}
-	if size == 0 {
-		return nil, nil
 	}
 	buf := make([]byte, size)
-	n, err := unix.Listxattr(path, buf)
-	if err != nil {
-		return nil, err
-	}
-	out := []string{}
-	for name := range strings.SplitSeq(string(buf[:n]), "\x00") {
-		if name != "" {
-			out = append(out, name)
-		}
-	}
-	return out, nil
-}
-
-func xattrGet(path, name string) ([]byte, error) {
-	size, err := unix.Getxattr(path, name, nil)
-	if err != nil {
-		return nil, err
-	}
-	if size == 0 {
-		return nil, nil
-	}
-	buf := make([]byte, size)
-	n, err := unix.Getxattr(path, name, buf)
+	n, err := read(buf)
 	if err != nil {
 		return nil, err
 	}
 	return buf[:n], nil
-}
-
-func xattrSet(path, name string, val []byte) error {
-	return unix.Lsetxattr(path, name, val, 0)
 }
