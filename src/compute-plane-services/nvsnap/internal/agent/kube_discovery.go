@@ -997,6 +997,14 @@ func (a *Agent) deleteRegistrations(ctx context.Context, ns string, uid types.UI
 // work that called it was cancelled, and does not hold the disposal for
 // longer however many pods it is for.
 func (a *Agent) deleteRegistrationsOf(ctx context.Context, pods []*corev1.Pod) error {
+	return a.deleteOwnedRegistrations(ctx, pods, false)
+}
+
+// A claim sweep has to remove routes before deleting the rank. Its
+// claim can change or the pod can start cold while the list is being
+// fetched. Check the claim after the list and bind the deletion to
+// the listed version so a new route is never withdrawn in its place.
+func (a *Agent) deleteOwnedRegistrations(ctx context.Context, pods []*corev1.Pod, checkClaims bool) error {
 	if a.dynClient == nil || len(pods) == 0 {
 		return nil
 	}
@@ -1017,6 +1025,14 @@ func (a *Agent) deleteRegistrationsOf(ctx context.Context, pods []*corev1.Pod) e
 	for _, ns := range namespaces {
 		api := a.dynClient.Resource(dynamoWorkerMetadata).Namespace(ns)
 		list, err := api.List(ctx, metav1.ListOptions{})
+		if checkClaims && apierrors.IsNotFound(err) {
+			// The registration API can disappear after the claim.
+			// Confirm absence before proceeding without a route.
+			list, err = api.List(ctx, metav1.ListOptions{})
+			if apierrors.IsNotFound(err) {
+				continue
+			}
+		}
 		if err != nil {
 			first = cmp.Or(first, err)
 			continue
@@ -1039,7 +1055,22 @@ func (a *Agent) deleteRegistrationsOf(ctx context.Context, pods []*corev1.Pod) e
 			// Bound to the object listed: one of the same name a later
 			// restore wrote is not removed (Conflict).
 			oid := o.obj.GetUID()
-			if err := api.Delete(ctx, o.obj.GetName(), metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &oid}}); err != nil && !apierrors.IsNotFound(err) && !apierrors.IsConflict(err) {
+			pre := &metav1.Preconditions{UID: &oid}
+			if checkClaims {
+				p := pods[o.place]
+				live, err := a.kubeClient.CoreV1().Pods(ns).Get(ctx, p.Name, metav1.GetOptions{})
+				if err != nil {
+					return err
+				}
+				if live.UID != p.UID || coldStarted(live) || live.Annotations[restoreClaimAnnotation] != p.Annotations[restoreClaimAnnotation] {
+					return fmt.Errorf("pod %s/%s no longer holds the restoring claim", ns, p.Name)
+				}
+				if rv := o.obj.GetResourceVersion(); rv != "" {
+					pre.ResourceVersion = &rv
+				}
+			}
+			err := api.Delete(ctx, o.obj.GetName(), metav1.DeleteOptions{Preconditions: pre})
+			if err != nil && !apierrors.IsNotFound(err) && (checkClaims || !apierrors.IsConflict(err)) {
 				first = cmp.Or(first, err)
 				if ctx.Err() != nil {
 					return first
