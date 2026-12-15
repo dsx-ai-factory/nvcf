@@ -575,8 +575,8 @@ func (a *Agent) scanTenantLog(ctx context.Context, pod *corev1.Pod, container st
 	if known {
 		s.saw(liveRestarts)
 	}
-	// Counts alone cannot identify which container moved to previous.
-	if expected != run && want == "" {
+	// A restart count can reset. The event must name the previous run.
+	if run == runPrevious && want == "" {
 		s.Pointer.Unverified = true
 	}
 	if want != "" && runIDOf(live, container, run) != want {
