@@ -36,6 +36,8 @@ import (
 	"time"
 
 	"github.com/Masterminds/semver/v3"
+
+	"nvcf-cli/internal/httpsafe"
 )
 
 const (
@@ -239,7 +241,7 @@ func fetchWithBearer(ctx context.Context, rawURL, registry, repo string) ([]byte
 // newRegistryHTTPClient is the one client every registry call uses, so none
 // can follow a redirect to plain http with the operator's credentials.
 func newRegistryHTTPClient(timeout time.Duration) *http.Client {
-	return &http.Client{Timeout: timeout, CheckRedirect: refuseInsecureRedirect}
+	return &http.Client{Timeout: timeout, CheckRedirect: refuseInsecureRedirect, Transport: httpsafe.NewTransport(nil)}
 }
 
 // errRefusedRedirect is a redirect the registry client would not follow.
