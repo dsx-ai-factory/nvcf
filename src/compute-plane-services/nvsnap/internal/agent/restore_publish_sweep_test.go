@@ -1539,3 +1539,73 @@ func TestPendingLoneMark_RechecksTheWorker(t *testing.T) {
 		})
 	}
 }
+
+// After a container restart, a failed disposal leaves an unmarked
+// pod. Recovery must retry only its disposal, even after agent restart.
+func TestPendingLoneMark_FailedDisposal(t *testing.T) {
+	for _, restart := range []bool{false, true} {
+		t.Run(fmt.Sprintf("restart=%v", restart), func(t *testing.T) {
+			p := idPlaceholder("worker", idNewIP)
+			uid := p.UID
+			rec := restoreRecord{Checkpoint: "ck", Container: "main", Namespace: p.Namespace, Pod: p.Name, At: time.Now().UTC()}
+			p.Status.ContainerStatuses = []corev1.ContainerStatus{{
+				Name: "main", RestartCount: 1,
+				State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}},
+				LastTerminationState: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
+					FinishedAt: metav1.NewTime(rec.At.Add(time.Second)),
+				}},
+			}}
+			name := criuGroupConfigMapName(idKey)
+			kc := k8sfake.NewSimpleClientset(p, sharedNamespace(), &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: "nvsnap-system", Name: name}, Data: map[string]string{"state": "complete", "size": "1", "checkpoint.0": "ck"}})
+			c := idAgent(t, kc, false).criuRestorer()
+			if err := c.recordRestore(uid, rec); err != nil {
+				t.Fatal(err)
+			}
+			c.attempted.Store(uid, &pendingLoneMark{record: rec, group: idKey, at: rec.At})
+			var reads, restores atomic.Int32
+			kc.PrependReactor("get", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+				if reads.Add(1) == 2 {
+					return true, nil, apierrors.NewInternalError(errors.New("failed disposal read"))
+				}
+				return false, nil, nil
+			})
+			previous := restoreForRequest
+			t.Cleanup(func() { restoreForRequest = previous })
+			restoreForRequest = func(*Agent, context.Context, RestoreRequest) (*RestoreResult, error) {
+				restores.Add(1)
+				return &RestoreResult{}, nil
+			}
+			c.consider(t.Context(), p)
+			waitFor := func(done func() bool) {
+				for until := time.Now().Add(2 * time.Second); time.Now().Before(until) && !done(); {
+					time.Sleep(time.Millisecond)
+				}
+			}
+			// Let the first event finish persisting both record copies and
+			// rearming the retry before delivering the next event.
+			waitFor(func() bool {
+				value, _ := c.attempted.Load(uid)
+				_, pending := value.(*pendingLoneMark)
+				return pending
+			})
+			first, ok := c.restoredRecordOf(uid)
+			if !ok || !first.Failed || reads.Load() != 2 || recordData(kc, name)[groupRestoreFailuresKey] != "1" {
+				t.Fatalf("failed disposal not reproduced, record=%v reads=%d state=%v", first, reads.Load(), recordData(kc, name))
+			}
+			if restart {
+				dir := c.a.config.CheckpointDir
+				c = idAgent(t, kc, false).criuRestorer()
+				c.a.config.CheckpointDir = dir
+			}
+			c.verdicts.Store(string(uid)+"\x00ck\x00"+idKey, "")
+			c.attempted.Store("fetch/ck", struct{}{})
+			c.consider(t.Context(), p)
+			waitFor(func() bool { _, ok := c.restoredRecordOf(uid); return !ok || restores.Load() != 0 })
+			there, marked, deleting := podState(kc, p.Namespace, p.Name, uid)
+			_, recorded := c.restoredRecordOf(uid)
+			if there && !deleting || marked || recorded || restores.Load() != 0 || recordData(kc, name)[groupRestoreFailuresKey] != "1" || reads.Load() > 6 {
+				t.Fatalf("stale worker present=%v marked=%v deleting=%v recorded=%v restores=%d reads=%d failures=%s", there, marked, deleting, recorded, restores.Load(), reads.Load(), recordData(kc, name)[groupRestoreFailuresKey])
+			}
+		})
+	}
+}
