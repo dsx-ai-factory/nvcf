@@ -299,6 +299,7 @@ func TestLoggerMasksCredentialsInCommands(t *testing.T) {
 		"--auth Bearer " + canary,
 		"--auth=Basic " + canary,
 		"Bearer -" + canary,
+		"--password " + canary + "token=value",
 		"--auth Bearer --" + canary + "token",
 		"--token=Basic " + canary + "TOKEN=",
 		"Bearer --" + canary + "token",
@@ -330,7 +331,7 @@ func TestLoggerMasksCredentialsInCommands(t *testing.T) {
 			var buf bytes.Buffer
 			l.SetOutput(&buf)
 			l.SetFormatter(f)
-			l.WithError(errors.New(in)).WithField("cmd", in).Info(in)
+			l.WithError(errors.New(in)).WithField("cmd", in).WithField(in, "dynamic-key").Info(in)
 			if strings.Contains(buf.String(), canary) || strings.Count(buf.String(), Mark) < 3 {
 				t.Errorf("logrus %T wrote %s", f, buf.String())
 			}

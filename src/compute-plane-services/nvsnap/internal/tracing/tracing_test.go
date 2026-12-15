@@ -66,7 +66,8 @@ func TestProviderRedactsEverySpanText(t *testing.T) {
 		trace.WithLinks(trace.Link{SpanContext: other.SpanContext(), Attributes: []attribute.KeyValue{attribute.String("u", "https://u:QzLinkPw9@h/")}}))
 	s.SetAttributes(attribute.String("hf_token", "QzKeyedVal9"), attribute.String("url", "https://u:QzAttrPw9@h/"))
 	s.SetAttributes(attribute.String("cmd", "tool --auth-type Basic --password QzBasic9"),
-		attribute.String("env", "DB_PASSWORD=&QzEnv9"), attribute.StringSlice("args", []string{" --token\t", "QzArg9"}))
+		attribute.String("env", "DB_PASSWORD=&QzEnv9"), attribute.String("HF_TOKEN=;QzKey9", "dynamic-key"),
+		attribute.StringSlice("args", []string{" --token\t", "QzArg9"}))
 	s.AddEvent("event password=QzEventName9")
 	s.RecordError(errors.New("exec failed: tool --scheme Bearer --token QzBearer9"))
 	s.RecordError(errors.New("dial https://u:QzErrPw9@h/"))
@@ -86,7 +87,7 @@ func TestProviderRedactsEverySpanText(t *testing.T) {
 			fmt.Fprintf(&b, "%v\n", l.Attributes)
 		}
 	}
-	for _, secret := range []string{"QzNameAAAA", "QzSpanName9", "QzLinkPw9", "QzKeyedVal9", "QzAttrPw9", "QzEventName9", "QzErrPw9", "QzStatus9", "QzBasic9", "QzEnv9", "QzArg9", "QzBearer9"} {
+	for _, secret := range []string{"QzNameAAAA", "QzSpanName9", "QzLinkPw9", "QzKeyedVal9", "QzAttrPw9", "QzEventName9", "QzErrPw9", "QzStatus9", "QzBasic9", "QzEnv9", "QzArg9", "QzBearer9", "QzKey9"} {
 		if strings.Contains(b.String(), secret) {
 			t.Errorf("a span exports %s:\n%s", secret, b.String())
 		}
