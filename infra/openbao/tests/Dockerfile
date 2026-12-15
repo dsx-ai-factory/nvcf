@@ -3,7 +3,10 @@
 ARG GO_IMAGE
 ARG OPENBAO_IMAGE
 ARG JWT_LEGACY_IMAGE
+ARG JWT_PREVIOUS_IMAGE
 FROM ${JWT_LEGACY_IMAGE} AS legacy-server
+
+FROM ${JWT_PREVIOUS_IMAGE} AS previous-server
 
 FROM ${GO_IMAGE} AS verifier
 ARG TARGETARCH
@@ -16,6 +19,8 @@ RUN GOOS=linux GOARCH="${TARGETARCH}" CGO_ENABLED=0 \
 
 FROM ${OPENBAO_IMAGE}
 COPY --from=legacy-server --chmod=0555 /usr/bin/bao /test/bao-legacy
+COPY --from=previous-server --chmod=0555 /usr/bin/bao /test/bao-previous
+COPY --from=previous-server /openbao/jwt-plugin-versions.env /test/previous-versions.env
 COPY --from=verifier --chmod=0555 /out/jwtverify /test/jwtverify
 COPY --chmod=0555 tests/runtime-server.sh tests/runtime-bao.sh /test/
 COPY scripts/package-jwt-plugins.sh /test/package-jwt-plugins.sh

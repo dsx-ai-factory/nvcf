@@ -4,6 +4,7 @@ go_library(
     name = "transform",
     srcs = [
         "files.go",
+        "media.go",
         "transform.go",
     ],
     importpath = "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/request-trace-uploader/transform",
@@ -27,6 +28,7 @@ go_test(
     name = "transform_test",
     srcs = [
         "files_test.go",
+        "media_test.go",
         "memory_test.go",
         "pipeline_test.go",
         "prepare_bench_test.go",
@@ -41,6 +43,7 @@ go_test(
         "//src/compute-plane-services/request-trace-uploader/record",
         "//src/compute-plane-services/request-trace-uploader/segment",
         "//src/compute-plane-services/request-trace-uploader/transform/jsonvalue",
+        "//src/compute-plane-services/request-trace-uploader/transform/redact",
         "//src/compute-plane-services/request-trace-uploader/transform/suppress",
         "//src/compute-plane-services/request-trace-uploader/uploadertest",
     ],

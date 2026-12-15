@@ -28,6 +28,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/gorilla/mux"
@@ -261,13 +262,27 @@ func (a *Agent) downloadCapture(ctx context.Context, src objectstore.Bucket, has
 		return 0, checkpointstore.Manifest{}, checkpointstore.ErrNotFound
 	}
 
+	// Every key must name a file inside the staging tree: the bucket is
+	// written by other clusters, and this agent writes as root.
 	var total int64
 	jobs := make(chan objectstore.ObjectInfo, len(objs))
 	for _, o := range objs {
+		rel := strings.TrimPrefix(o.Key, prefix)
+		if rel != "" && !checkpointstore.SafeSubpath(filepath.FromSlash(rel)) {
+			return 0, checkpointstore.Manifest{}, fmt.Errorf("object key %q escapes the capture", o.Key)
+		}
 		jobs <- o
 		total += o.Size
 	}
 	close(jobs)
+
+	// Every file is created beneath the staging root, exclusively and
+	// without following a symlink.
+	root, err := os.OpenRoot(staging)
+	if err != nil {
+		return 0, checkpointstore.Manifest{}, fmt.Errorf("open staging: %w", err)
+	}
+	defer func() { _ = root.Close() }()
 
 	dctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -285,7 +300,7 @@ func (a *Agent) downloadCapture(ctx context.Context, src objectstore.Bucket, has
 				if rel == "" {
 					continue
 				}
-				if dErr := a.downloadOneObject(dctx, src, o.Key, filepath.Join(staging, filepath.FromSlash(rel))); dErr != nil {
+				if dErr := a.downloadOneObject(dctx, src, o.Key, root, filepath.FromSlash(rel)); dErr != nil {
 					select {
 					case errs <- dErr:
 						cancel()
@@ -315,25 +330,26 @@ func (a *Agent) downloadCapture(ctx context.Context, src objectstore.Bucket, has
 	return total, m, nil
 }
 
-// downloadOneObject GETs key from src and writes it to dst (creating parent
-// dirs). The write is direct (no temp+rename) — the whole staging dir is
-// removed on any error by the caller.
-func (a *Agent) downloadOneObject(ctx context.Context, src objectstore.Bucket, key, dst string) error {
-	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
-		return fmt.Errorf("mkdir for %s: %w", dst, err)
+// downloadOneObject GETs key from src and writes it to rel beneath root
+// (creating parent dirs). The file is created exclusively and without
+// following a symlink. The write is direct (no temp+rename) — the whole
+// staging dir is removed on any error by the caller.
+func (a *Agent) downloadOneObject(ctx context.Context, src objectstore.Bucket, key string, root *os.Root, rel string) error {
+	if err := root.MkdirAll(filepath.Dir(rel), 0o755); err != nil {
+		return fmt.Errorf("mkdir for %s: %w", rel, err)
 	}
 	r, err := src.Get(ctx, key)
 	if err != nil {
 		return fmt.Errorf("get %s: %w", key, err)
 	}
 	defer func() { _ = r.Close() }()
-	f, err := os.Create(dst)
+	f, err := root.OpenFile(rel, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, 0o644)
 	if err != nil {
-		return fmt.Errorf("create %s: %w", dst, err)
+		return fmt.Errorf("create %s: %w", rel, err)
 	}
 	if _, err := io.Copy(f, r); err != nil {
 		_ = f.Close()
-		return fmt.Errorf("write %s: %w", dst, err)
+		return fmt.Errorf("write %s: %w", rel, err)
 	}
 	return f.Close()
 }

@@ -1,0 +1,16 @@
+load("@rules_go//go:def.bzl", "go_library")
+
+go_library(
+    name = "attrnorm",
+    srcs = ["dedup.go"],
+    importmap = "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/vendor/go.opentelemetry.io/otel/sdk/metric/internal/attrnorm",
+    importpath = "go.opentelemetry.io/otel/sdk/metric/internal/attrnorm",
+    visibility = ["//src/compute-plane-services/nvca/vendor/go.opentelemetry.io/otel/sdk/metric:__subpackages__"],
+    deps = ["//src/compute-plane-services/nvca/vendor/go.opentelemetry.io/otel/attribute"],
+)
+
+alias(
+    name = "go_default_library",
+    actual = ":attrnorm",
+    visibility = ["//src/compute-plane-services/nvca/vendor/go.opentelemetry.io/otel/sdk/metric:__subpackages__"],
+)

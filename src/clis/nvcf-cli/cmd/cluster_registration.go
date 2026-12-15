@@ -426,8 +426,8 @@ func checkICMSURLTokenBinding(cmd *cobra.Command, config *client.Config) error {
 		"set icms_url in the config and run 'nvcf-cli init' again, or provide NVCF_TOKEN explicitly", clusterFlagICMSURL, flagURL)
 }
 
-// configuredICMSURL resolves the ICMS endpoint from the environment and config,
-// ignoring the --icms-url flag.
+// configuredICMSURL picks the ICMS URL from configuration alone:
+// NVCF_ICMS_URL, then icms_url, then the URL derived from the API URL.
 func configuredICMSURL(config *client.Config) string {
 	if v := os.Getenv("NVCF_ICMS_URL"); v != "" {
 		return v

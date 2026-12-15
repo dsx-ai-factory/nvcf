@@ -34,7 +34,6 @@ import static com.nvidia.icms.util.audit.AuditUtils.AUDIT_TYPE_KEY;
 import com.nvidia.icms.configuration.bean.IcmsConfigurationProperties;
 import com.nvidia.icms.errors.PreConditionFailedException;
 import com.nvidia.icms.errors.IcmsBadRequestException;
-import com.nvidia.icms.errors.IcmsConflictException;
 import com.nvidia.icms.errors.IcmsNotFoundException;
 import com.nvidia.icms.inbound.rest.model.ClientRequestDataModel;
 import com.nvidia.icms.inbound.rest.model.CloudProvider;
@@ -137,6 +136,7 @@ public class InternalInstanceService {
         logIncomingRequest(requestId, clientId, updateRequest, "Initial request");
 
         validateCapacityType(updateRequest);
+        validateInstanceCount(updateRequest);
 
         // 1. "requestId" must be valid
         // 2. Existing request in DB must be in "open" state else error
@@ -477,7 +477,7 @@ public class InternalInstanceService {
                     updateRequest, cloudProvider, clusterName);
         }
 
-        // Claim before changing request status or emitting acceptance events.
+        // Persist the batch before changing request status or emitting acceptance events.
         insertMessageBatchId(updateRequest, instanceRequestEntity, clientId, cloudProvider);
 
         repairRequestAfterMessageBatchClaim(updateRequest, instanceRequestEntity,
@@ -495,8 +495,8 @@ public class InternalInstanceService {
             GenericMetric genericMetric,
             CloudProvider cloudProvider,
             @Nullable String clusterName) {
-        // A claim can survive a failed parent write. Check the stored state atomically and
-        // update only the acknowledgment fields, so a stale snapshot cannot reopen a request.
+        // A batch upsert can survive a failed parent write. Recheck current state around
+        // acknowledgment-only updates; never write lifecycle state from the stale snapshot.
         if (instanceRequestEntity.getState() == SpotInstanceRequestState.OPEN
                 && Objects.equals(instanceRequestEntity.getStatusCode(),
                         SpotRequestStatusCode.PENDING_EVALUATION.toString())) {
@@ -607,7 +607,8 @@ public class InternalInstanceService {
         int alreadyAllocated = getAlreadyAllocated(sqsMessageEntities);
         int instanceCountInUpdateRequest = updateRequest.getInstanceCount() != null
                 ? updateRequest.getInstanceCount() : 0;
-        int totalWithIncomingAckInstances = alreadyAllocated + instanceCountInUpdateRequest;
+        // Saturate instead of wrapping so an oversized count cannot slip under the capacity.
+        long totalWithIncomingAckInstances = (long) alreadyAllocated + instanceCountInUpdateRequest;
         log.debug("Request update for pending fulfilment with {} id, {} message batchId, "
                           + "{} totalWithIncomingAckInstances, {} totalRequestedCapacity",
                   instanceRequestEntity.getRequestId(), updateRequest.getMessageBatchId(),
@@ -632,14 +633,16 @@ public class InternalInstanceService {
         // is preserved on the row (so we can surface TERMINATED placeholders) but
         // they no longer hold allocated capacity, so a retry from another batch
         // must be allowed through.
-        return sqsMessageEntities
+        long allocated = sqsMessageEntities
                 .stream()
                 .filter(e -> e.getStatus() != SpotRequestStatusCode.CANNOT_FULFILL
                         && e.getStatus() != SpotRequestStatusCode.SCHEDULE_EXPIRED)
                 .map(SqsMessageEntity::getAcknowledgedInstances)
                 .filter(Objects::nonNull)
-                .mapToInt(i -> i)
+                // Rows stored before negative counts were rejected must not lower the total.
+                .mapToLong(i -> Math.max(0, i))
                 .sum();
+        return (int) Math.min(Integer.MAX_VALUE, allocated);
     }
 
     private void updateStateInDbAndSendEvent(
@@ -714,38 +717,12 @@ public class InternalInstanceService {
                     .capacityType(updateRequest.getCapacityType())
                     .build();
 
-            claimMessageBatch(entity, instanceRequestEntity, updateRequest, cloudProvider);
+            sqsMessageRepository.update(entity);
         } catch (Exception exception) {
             logError(instanceRequestEntity.getRequestId(), clientId, updateRequest,
                     String.format("Error occurred while inserting SQS message entry in DB %s",
                             exception.getMessage()));
             throw exception;
-        }
-    }
-
-    private void claimMessageBatch(
-            SqsMessageEntity entity,
-            InstanceRequestV2Entity instanceRequestEntity,
-            SpotInstanceRequestStatusUpdateRequest updateRequest,
-            CloudProvider cloudProvider) {
-        try {
-            // Copies sent to multiple queues share a logical batch ID. The conditional insert
-            // chooses one zone even when separate ICMS pods read the batch before it is claimed.
-            sqsMessageRepository.insert(entity);
-        } catch (IcmsConflictException conflict) {
-            Optional<SqsMessageEntity> claimedBatch =
-                    sqsMessageRepository.findByRequestIdAndMessageBatchId(
-                            entity.getKey().getRequestId(), entity.getKey().getMessageBatchId());
-            if (claimedBatch.isPresent()
-                    && Objects.equals(claimedBatch.get().getZone(), entity.getZone())) {
-                return;
-            }
-
-            String errorMessage = String.format(MSG_ALREADY_ACK,
-                    entity.getKey().getMessageBatchId(), entity.getZone());
-            sendPreConditionFailedTelemetryEvent(instanceRequestEntity, entity.getZone(),
-                    updateRequest, errorMessage, cloudProvider, null);
-            throw new PreConditionFailedException(errorMessage);
         }
     }
 
@@ -769,7 +746,7 @@ public class InternalInstanceService {
                     .withCustomer(instanceRequestEntity.getCustomer())
                     .withInstanceCount(instanceRequestEntity.getInstanceCount())
                     .withResourceProvider(instanceRequestEntity.getResourceProvider())
-                    .withRequestState(instanceRequestEntity.getState().toString())
+                    .withRequestState(String.valueOf(instanceRequestEntity.getState()))
                     .withMessageBatchId(updateRequest.getMessageBatchId())
                     .withSqsMessageAcknowledgeInstanceCount(updateRequest.getInstanceCount())
                     .withClusterId(getClusterIdFromRequest(updateRequest))
@@ -887,6 +864,15 @@ public class InternalInstanceService {
                 && updateRequest.getReservationId() == null) {
 
             String errMsg = "ReservationId must be provided for capacityType: [RESERVED, RESERVED_BACKUP]";
+            log.error(errMsg);
+            throw new IcmsBadRequestException(errMsg);
+        }
+    }
+
+    private void validateInstanceCount(SpotInstanceRequestStatusUpdateRequest updateRequest) {
+        Integer instanceCount = updateRequest.getInstanceCount();
+        if (instanceCount != null && instanceCount < 0) {
+            String errMsg = "'instanceCount' must not be negative";
             log.error(errMsg);
             throw new IcmsBadRequestException(errMsg);
         }

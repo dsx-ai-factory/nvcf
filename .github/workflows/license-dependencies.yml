@@ -70,6 +70,8 @@ jobs:
       # against a narrowed view of itself.
       - name: Decide whether dependency docs can have changed
         id: scope
+        env:
+          BASE_REF: ${{ github.base_ref }}
         run: |
           set -euo pipefail
           if [ "${{ github.event_name }}" != "pull_request" ]; then
@@ -77,7 +79,7 @@ jobs:
             echo "[scope] ${{ github.event_name }}: running in full"
             exit 0
           fi
-          base="origin/${{ github.base_ref }}"
+          base="origin/${BASE_REF}"
           # Do not let a failed diff look like an empty change set: feeding no
           # paths to the scope script makes it answer "true".
           changed="$(git diff --name-only "${base}...HEAD" || true)"

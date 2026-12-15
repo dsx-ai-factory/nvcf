@@ -1,0 +1,152 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// Wire format for the mesh discovery backend. See
+// docs/ARCHITECTURE.md §6 for the algorithm: rendezvous
+// hashing (HRW) to deterministically route chain advertisements to a
+// small (k=3) set of "tracker" nodes, plus random-pair gossip to keep
+// every node's membership view current.
+//
+// Three RPCs, all hosted by containersnapd's existing tonic server on its
+// HTTP port. Each carries a small payload — the wire is bandwidth-
+// irrelevant compared to the actual erofs transfer.
+
+syntax = "proto3";
+
+package containersnap.mesh.v1;
+
+// One containersnapd instance.
+message MemberEntry {
+  // Stable identity. Today: the advertise address as a string.
+  string node_id = 1;
+  // Address peers reach this node on for both gRPC and the erofs
+  // HTTP server.
+  string addr = 2;
+  // HTTP port (also the gRPC port — we host both on the same listener).
+  uint32 port = 3;
+  // Monotonic counter, bumped on every clean restart of containersnapd.
+  // Used to outweigh stale "node is dead" claims after a fast rejoin.
+  uint64 incarnation = 4;
+  // Last-known liveness state, gossiped between members.
+  MemberState state = 5;
+  // Milliseconds since the bearer of this message last saw the
+  // member directly (gossip or RPC ack). Used by receivers as
+  // freshness heuristic during merge.
+  uint64 last_seen_ms_ago = 6;
+}
+
+enum MemberState {
+  ALIVE = 0;
+  SUSPECT = 1;
+  DEAD = 2;
+}
+
+// One advertisement entry: "this advertiser claims to have this chain."
+message PeerInfo {
+  string addr = 1;
+  uint32 port = 2;
+  // Concurrent transfers this peer is serving — informs the
+  // requester's load-balancing choice. Zero when unknown.
+  uint32 load = 3;
+}
+
+// ----- Advertise -----------------------------------------------------
+// Sent from an advertiser (the node that holds a chain locally) to
+// each of the k=3 HRW-selected tracker nodes for that chain. Trackers
+// store the (advertiser, chain) entry with the requested TTL. Re-sends
+// refresh the TTL; without refresh the entry expires.
+
+message AdvertiseReq {
+  string chain_id = 1;
+  PeerInfo advertiser = 2;
+  // Hold this advertisement for this many milliseconds. Re-advertise
+  // before expiry to keep it alive. Typical: 30000.
+  uint32 ttl_ms = 3;
+  // Advertisement state. LIVE = "I have this chain, you can fetch
+  // it from me." PENDING = "I'm in the process of fetching this from
+  // upstream — others should wait on me, not race to fetch separately."
+  // Defaults to LIVE when absent (backward compatible with v1 clients).
+  // The PENDING state is the containersnap primitive that prevents
+  // cold-start unpack stampedes; see docs/ARCHITECTURE.md §6.
+  AdvertisementState state = 4;
+}
+
+enum AdvertisementState {
+  // Default for backward compatibility with v1 clients that don't
+  // set the field. A LIVE advertisement means the advertiser has
+  // the chain locally and is ready to serve it.
+  LIVE = 0;
+  // The advertiser doesn't have the chain yet but is fetching it.
+  // Others looking up this chain should wait for the PENDING entry
+  // to transition to LIVE (or time out) rather than initiating their
+  // own fetch in parallel.
+  PENDING = 1;
+}
+
+message AdvertiseResp {
+  // The tracker confirms it stored the entry. Currently advisory; the
+  // caller would issue an Advertise to each owner anyway and treat
+  // the success count as the actual replication factor.
+  bool stored = 1;
+}
+
+// ----- Lookup --------------------------------------------------------
+// Sent from a fetcher (the node that wants a chain) to each of the
+// k=3 HRW-selected trackers for that chain. The tracker returns the
+// set of (live, non-expired) advertisers it knows about. The fetcher
+// races requests and unions the results.
+
+message LookupReq {
+  string chain_id = 1;
+}
+
+message LookupResp {
+  // Peers in LIVE state — ready to serve the chain right now.
+  repeated PeerInfo peers = 1;
+  // Peers in PENDING state — currently fetching the chain. A fetcher
+  // looking up an empty `peers` list should treat a non-empty
+  // `pending_peers` as "wait, don't initiate your own pull." Empty
+  // when no v2 publishers have advertised pending entries for this
+  // chain.
+  repeated PeerInfo pending_peers = 2;
+}
+
+// ----- Sync ----------------------------------------------------------
+// Gossip exchange. Each node, on a ~1Hz tick, picks a random peer and
+// trades full membership lists. v1 is plain random-pair sync: cheap,
+// correct, ~5s convergence on 100-node clusters at default fanout.
+// SWIM is a follow-up — adds indirect probes for sharper failure
+// detection. The shape of this RPC doesn't change between them.
+
+message SyncReq {
+  repeated MemberEntry members = 1;
+  // Monotonic, bumped whenever this sender's local view changes.
+  // Used as a tiebreaker when reconciling member entries that
+  // claim the same incarnation but differ in state.
+  uint64 epoch = 2;
+}
+
+message SyncResp {
+  repeated MemberEntry members = 1;
+  uint64 epoch = 2;
+}
+
+// ----- Service -------------------------------------------------------
+
+service ContainersnapMesh {
+  rpc Advertise(AdvertiseReq) returns (AdvertiseResp);
+  rpc Lookup(LookupReq) returns (LookupResp);
+  rpc Sync(SyncReq) returns (SyncResp);
+}

@@ -26,6 +26,7 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -108,6 +109,8 @@ func run(cmd *cobra.Command, args []string) error {
 		// the process argv where any pod-reading client can see it.
 		// Empty when auth is off, which sends no header (nvsnap#736).
 		AgentToken: os.Getenv("NVSNAP_AGENT_TOKEN"),
+		// The chart runs the agent in the server's own namespace.
+		AgentNamespace: inClusterNamespace(),
 	}, kubeClient, dynClient, catalog)
 
 	// Embed React UI — serves at / with SPA fallback
@@ -160,4 +163,14 @@ func buildK8sConfig(kubeconfig string) (*rest.Config, error) {
 	// Fall back to default kubeconfig ($KUBECONFIG or ~/.kube/config)
 	loadingRules := clientcmd.NewDefaultClientConfigLoadingRules()
 	return clientcmd.NewNonInteractiveDeferredLoadingClientConfig(loadingRules, nil).ClientConfig()
+}
+
+// inClusterNamespace is the namespace this pod runs in, or "" outside a
+// cluster.
+func inClusterNamespace() string {
+	b, err := os.ReadFile("/var/run/secrets/kubernetes.io/serviceaccount/namespace")
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(b))
 }

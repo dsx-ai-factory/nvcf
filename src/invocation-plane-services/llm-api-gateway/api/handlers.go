@@ -20,6 +20,7 @@ package api
 import (
 	"context"
 	"net/http"
+	"time"
 
 	echo "github.com/labstack/echo/v4"
 	otelmetric "go.opentelemetry.io/otel/metric"
@@ -32,12 +33,13 @@ import (
 )
 
 type Handlers struct {
-	config        *config.Config
-	provider      provider.InferenceProvider
-	proxyProvider provider.OpenAIProxyProvider
-	rateLimiter   ratelimit.RateLimiter
-	limitResolver LimitResolver
-	observability observabilityMetrics
+	config                      *config.Config
+	provider                    provider.InferenceProvider
+	proxyProvider               provider.OpenAIProxyProvider
+	rateLimiter                 ratelimit.RateLimiter
+	limitResolver               LimitResolver
+	observability               observabilityMetrics
+	chatStreamHeartbeatInterval time.Duration
 }
 
 type observabilityMetrics struct {
@@ -70,6 +72,12 @@ func WithLimitResolver(resolver LimitResolver) HandlerOption {
 	}
 }
 
+func WithChatStreamHeartbeatInterval(interval time.Duration) HandlerOption {
+	return func(h *Handlers) {
+		h.chatStreamHeartbeatInterval = interval
+	}
+}
+
 type OpenAIChatHandlers struct {
 	handlers *Handlers
 }
@@ -97,11 +105,12 @@ func NewHandlers(
 	opts ...HandlerOption,
 ) *Handlers {
 	h := &Handlers{
-		config:        cfg,
-		provider:      p,
-		rateLimiter:   limiter,
-		limitResolver: CompositeLimitResolver{CallerLimitResolver{}, AccountLimitResolver{}},
-		observability: newObservabilityMetrics(),
+		config:                      cfg,
+		provider:                    p,
+		rateLimiter:                 limiter,
+		limitResolver:               CompositeLimitResolver{CallerLimitResolver{}, AccountLimitResolver{}},
+		observability:               newObservabilityMetrics(),
+		chatStreamHeartbeatInterval: defaultChatStreamHeartbeatInterval,
 	}
 	if proxyProvider, ok := any(p).(provider.OpenAIProxyProvider); ok {
 		h.proxyProvider = proxyProvider

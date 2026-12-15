@@ -121,12 +121,13 @@ type OpenAIError struct {
 	Error CustomOpenAIError `json:"error"`
 }
 
-func writeOpenAIError(writer http.ResponseWriter, status int, message, code string) {
+func writeOpenAIError(writer http.ResponseWriter, status int, message, code string, param any) {
 	writer.Header().Set(contentTypeHeader, contentTypeApplicationJSON)
 	writer.WriteHeader(status)
 	_ = json.NewEncoder(writer).Encode(OpenAIError{Error: CustomOpenAIError{
 		Message: message,
 		Type:    "invalid_request_error",
+		Param:   param,
 		Code:    code,
 	}})
 }
@@ -142,9 +143,11 @@ type FunctionInfo struct {
 	eol                    time.Time
 	offlineMessage         string
 	tooManyRequestsMessage string
+	overloadAs429          bool
 	shadows                []shadowConfig
 	promptCacheKeyHeaders  []string
 	functionType           config.FunctionType
+	overrideName           string
 }
 
 func (f FunctionInfo) targetsLLMGateway() bool {
@@ -214,9 +217,11 @@ type ModelNameToFunctionIdVersionId struct {
 	EOL                    time.Time
 	OfflineMessage         string
 	TooManyRequestsMessage string
+	OverloadAs429          bool
 	Shadows                []shadowConfig
 	PromptCacheKeyHeaders  []string
 	FunctionType           config.FunctionType
+	OverrideName           string
 }
 
 type openAIRequestBody struct {
@@ -337,9 +342,11 @@ func buildModelMapping(
 			eol:                    entry.EOL,
 			offlineMessage:         entry.OfflineMessage,
 			tooManyRequestsMessage: entry.TooManyRequestsMessage,
+			overloadAs429:          entry.OverloadAs429,
 			shadows:                entry.Shadows,
 			promptCacheKeyHeaders:  entry.PromptCacheKeyHeaders,
 			functionType:           entry.FunctionType,
+			overrideName:           entry.OverrideName,
 		}
 
 		// build the modelInfo list and modelName to modelInfo map
@@ -585,9 +592,11 @@ func convertIntoModelNameToFunctionIdAndVersionIdMappingV2(mapping map[string]co
 			EOL:                    entry.EOL,
 			OfflineMessage:         entry.OfflineMessage,
 			TooManyRequestsMessage: entry.TooManyRequestsMessage,
+			OverloadAs429:          entry.OverloadAs429,
 			Shadows:                normalizeShadowConfigs(entry.EffectiveShadows()),
 			PromptCacheKeyHeaders:  entry.EffectivePromptCacheKeyHeadersForSection(sectionName),
 			FunctionType:           entry.FunctionType,
+			OverrideName:           entry.OverrideName,
 		}
 	}
 
@@ -853,8 +862,13 @@ func (d *ModelDirector) resolveModelMappedRequest(writer http.ResponseWriter, re
 			writeOpenAIRequestTooLarge(writer, maxBytesErr, bodyLimitHint(err))
 			return resolvedOpenAIRequest{}, true
 		}
+		var invalidFieldTypeErr *openAIFieldTypeError
+		if errors.As(err, &invalidFieldTypeErr) {
+			writeOpenAIError(writer, http.StatusBadRequest, invalidFieldTypeErr.Error(), "invalid_type", invalidFieldTypeErr.param)
+			return resolvedOpenAIRequest{}, true
+		}
 		if errors.Is(err, errInvalidJSONBody) {
-			writeOpenAIError(writer, http.StatusBadRequest, "request body is not valid JSON", "invalid_json")
+			writeOpenAIError(writer, http.StatusBadRequest, "request body is not valid JSON", "invalid_json", nil)
 			return resolvedOpenAIRequest{}, true
 		}
 		if errors.Is(err, errModelFieldMissing) {
@@ -909,6 +923,8 @@ func (d *ModelDirector) resolveModelMappedRequest(writer http.ResponseWriter, re
 		ctx := context.WithValue(request.Context(), tooManyRequestsKey, nvcfUrl.tooManyRequestsMessage)
 		request = request.WithContext(ctx)
 	}
+	// Set either way: a shadow replay keeps its primary's context values.
+	request = request.WithContext(context.WithValue(request.Context(), overloadAs429Key, nvcfUrl.overloadAs429))
 
 	// setPollingHeaderIfNotPresent checks the Accept header, so we have to override it first.
 	// Decision routes never read stream, so body.Stream is false there.
@@ -1096,15 +1112,20 @@ func (d *ModelDirector) proxyToLLMGateway(writer http.ResponseWriter, resolved r
 	resolved.request.Body = rewritten
 	resolved.request.ContentLength = rewritten.Len()
 
-	return d.llmGatewayDirector.ServeProxy(
-		LLMGatewayRequest{
-			CustomHeaders:  resolved.functionInfo.customHeaders,
-			EOL:            resolved.functionInfo.eol,
-			OfflineMessage: resolved.functionInfo.offlineMessage,
-		},
-		writer,
-		resolved.request,
-	)
+	target := LLMGatewayRequest{
+		CustomHeaders:  resolved.functionInfo.customHeaders,
+		EOL:            resolved.functionInfo.eol,
+		OfflineMessage: resolved.functionInfo.offlineMessage,
+	}
+	// overrideName is an openai option, so native Anthropic and SystemOne
+	// requests, which share this director, keep their responses as they are.
+	if protocol := requestProtocol(resolved.request); resolved.functionInfo.overrideName != "" &&
+		(protocol == nativeProtocolNone || protocol == nativeProtocolDecisions) {
+		target.HideFunctionID = resolved.functionInfo.functionId
+		target.PublicModel = resolved.modelName
+		target.OverrideName = resolved.functionInfo.overrideName
+	}
+	return d.llmGatewayDirector.ServeProxy(target, writer, resolved.request)
 }
 
 func (d *ModelDirector) proxyResolvedRequest(writer http.ResponseWriter, resolved resolvedOpenAIRequest) error {
@@ -1176,6 +1197,57 @@ var errModelFieldMissing = errors.New("model field is required")
 // errInvalidJSONBody signals that the client sent a body that is not a JSON
 // object with the expected field types. Callers render this as HTTP 400.
 var errInvalidJSONBody = errors.New("invalid json body")
+
+type openAIFieldTypeError struct {
+	param    string
+	expected string
+}
+
+func (e *openAIFieldTypeError) Error() string {
+	return fmt.Sprintf("field '%s' must be %s", e.param, e.expected)
+}
+
+func (e *openAIFieldTypeError) Unwrap() error {
+	return errInvalidJSONBody
+}
+
+// decodeOpenAIRequestFields validates the fields this gateway reads before
+// forwarding a request. RawMessage lets it distinguish explicit null values
+// and avoids relying on decoder-specific errors for scalar type mismatches.
+func decodeOpenAIRequestFields(body []byte) (openAIRequestBody, error) {
+	typeError := func(param, expected string) error {
+		if !stdjson.Valid(body) {
+			return errInvalidJSONBody
+		}
+		return &openAIFieldTypeError{param: param, expected: expected}
+	}
+	var fields struct {
+		Model  json.RawMessage `json:"model"`
+		Stream json.RawMessage `json:"stream"`
+	}
+	if err := json.UnmarshalWithOption(body, &fields, json.DecodeFieldPriorityFirstWin()); err != nil {
+		return openAIRequestBody{}, fmt.Errorf("%w: %w", errInvalidJSONBody, err)
+	}
+
+	request := openAIRequestBody{}
+	if value := bytes.TrimSpace(fields.Model); len(value) > 0 && !bytes.Equal(value, []byte("null")) {
+		if value[0] != '"' {
+			return openAIRequestBody{}, typeError("model", "a string")
+		}
+		if err := json.Unmarshal(value, &request.Model); err != nil {
+			return openAIRequestBody{}, fmt.Errorf("%w: %w", errInvalidJSONBody, err)
+		}
+	}
+	if value := bytes.TrimSpace(fields.Stream); len(value) > 0 && !bytes.Equal(value, []byte("null")) {
+		if value[0] != 't' && value[0] != 'f' {
+			return openAIRequestBody{}, typeError("stream", "a boolean")
+		}
+		if err := json.Unmarshal(value, &request.Stream); err != nil {
+			return openAIRequestBody{}, fmt.Errorf("%w: %w", errInvalidJSONBody, err)
+		}
+	}
+	return request, nil
+}
 
 // extractOpenAIRequestBody dispatches on Content-Type: multipart/form-data requests
 // (image edits, image variations) read the model from a form field; everything
@@ -1330,11 +1402,10 @@ func decodeOpenAIJSONBody(bodyBytes *pooledRequestBody) (openAIRequestBody, erro
 		_ = bodyBytes.Close()
 		return openAIRequestBody{}, fmt.Errorf("%w: body is null", errInvalidJSONBody)
 	}
-	body := openAIRequestBody{}
-	err := json.UnmarshalWithOption(bodyBytes.peek(), &body, json.DecodeFieldPriorityFirstWin())
+	body, err := decodeOpenAIRequestFields(bodyBytes.peek())
 	if err != nil {
 		_ = bodyBytes.Close()
-		return openAIRequestBody{}, fmt.Errorf("%w: %w", errInvalidJSONBody, err)
+		return openAIRequestBody{}, err
 	}
 	if body.Model == "" {
 		_ = bodyBytes.Close()
@@ -1389,7 +1460,7 @@ func writeInvalidJSONBody(writer http.ResponseWriter, request *http.Request, err
 		writeNativeError(writer, request, status, kind, message)
 		return
 	}
-	writeOpenAIError(writer, http.StatusBadRequest, "request body is not valid JSON", "invalid_json")
+	writeOpenAIError(writer, http.StatusBadRequest, "request body is not valid JSON", "invalid_json", nil)
 }
 
 func requestReadFailure(protocol nativeProtocol, err error) (int, string, string) {

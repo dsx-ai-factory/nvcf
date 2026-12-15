@@ -455,10 +455,58 @@ func TestReleaseForResendCountsTheResendOnEveryMember(t *testing.T) {
 	}
 }
 
+// A resend counts for the destination it was for, so another destination's
+// work, sent once, still gets its one resend. The segment-wide count is
+// still written, so an older version that reads only it, and drops the
+// per-destination counts when it rewrites the record, still treats the
+// work as sent again.
+func TestAResendIsCountedForItsDestinationOnly(t *testing.T) {
+	h := newHarness(t)
+	store := h.open()
+	ids, transports := preparedSegments(t, h, store, 1, "primary", "secondary")
+	createBatch(t, store, batchFor("b1", "primary", ids, transports))
+	if err := store.SetReceipt("b1", journal.Receipt{Backend: "fake", ID: "job-1"}); err != nil {
+		t.Fatalf("SetReceipt: %v", err)
+	}
+
+	if err := store.ReleaseForResend("b1"); err != nil {
+		t.Fatalf("ReleaseForResend: %v", err)
+	}
+	store = h.restart(store)
+	seg, _ := store.Segment(ids[0])
+	if got := seg.ResendsTo("primary"); got != 1 {
+		t.Fatalf("primary resends = %d, want 1", got)
+	}
+	if got := seg.ResendsTo("secondary"); got != 0 {
+		t.Fatalf("secondary resends = %d, want none: only the primary job was sent again", got)
+	}
+
+	// An older version reads only the segment-wide count and drops the
+	// per-destination counts when it rewrites the record.
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	h.rewrite(h.segmentFile(seg.Name, seg.ID), func(record map[string]any) {
+		if got, _ := record["unconfirmed_resends"].(float64); got != 1 {
+			t.Errorf("segment-wide count = %v, want 1 for an older version to read", record["unconfirmed_resends"])
+		}
+		delete(record, "destination_resends")
+		// The older version also sent the work again once more.
+		record["unconfirmed_resends"] = 2
+	})
+	store = h.open()
+	seg, _ = store.Segment(ids[0])
+	for _, lane := range []string{"primary", "secondary"} {
+		if got := seg.ResendsTo(lane); got != 2 {
+			t.Fatalf("%s resends = %d after an older version rewrote the record, want 2 for every destination", lane, got)
+		}
+	}
+}
+
 func TestTheResendCountSurvivesPreparingTheSegmentAgain(t *testing.T) {
 	h := newHarness(t)
 	store := h.open()
-	ids, transports := preparedSegments(t, h, store, 1, "primary")
+	ids, transports := preparedSegments(t, h, store, 1, "primary", "secondary")
 	createBatch(t, store, batchFor("b1", "primary", ids, transports))
 	if err := store.SetReceipt("b1", journal.Receipt{Backend: "fake", ID: "job-1"}); err != nil {
 		t.Fatalf("SetReceipt: %v", err)
@@ -467,13 +515,180 @@ func TestTheResendCountSurvivesPreparingTheSegmentAgain(t *testing.T) {
 		t.Fatalf("ReleaseForResend: %v", err)
 	}
 
-	// A changed record policy prepares the released segment again.
+	// A changed record policy prepares the released segment again, which
+	// rebuilds its destinations.
 	if err := store.Reprepare(ids[0]); err != nil {
 		t.Fatalf("Reprepare: %v", err)
 	}
+	prepare(t, store, ids[0], "fake", "primary", "secondary")
 	store = h.restart(store)
-	if seg, _ := store.Segment(ids[0]); seg.UnconfirmedResends != 1 {
-		t.Fatalf("UnconfirmedResends = %d after preparing again, want the one resend kept", seg.UnconfirmedResends)
+	seg, _ := store.Segment(ids[0])
+	if seg.UnconfirmedResends != 1 || seg.ResendsTo("primary") != 1 || seg.ResendsTo("secondary") != 0 {
+		t.Fatalf("resends = %d, primary %d, secondary %d after preparing again, want the one primary resend kept", seg.UnconfirmedResends, seg.ResendsTo("primary"), seg.ResendsTo("secondary"))
+	}
+}
+
+// releasesForResend are the two releases that count a resend: the
+// automatic one of a job past the pending limit or failed in a way that may
+// have landed, and an operator's release of a stranded job.
+var releasesForResend = []struct {
+	name    string
+	from    journal.State
+	release func(*Store, string) error
+}{
+	{"resend", journal.StateSubmitted, (*Store).ReleaseForResend},
+	{"operator release", journal.StateStranded, (*Store).ReleaseStranded},
+}
+
+// submittedForResend creates batch b1 over n segments for primary, with a
+// receipt, in the state the release starts from.
+func submittedForResend(t *testing.T, h *harness, store *Store, n int, from journal.State) ([]string, []map[string]journal.Transport) {
+	t.Helper()
+	ids, transports := preparedSegments(t, h, store, n, "primary", "secondary")
+	createBatch(t, store, batchFor("b1", "primary", ids, transports))
+	if err := store.SetReceipt("b1", journal.Receipt{Backend: "fake", ID: "job-1"}); err != nil {
+		t.Fatalf("SetReceipt: %v", err)
+	}
+	if from == journal.StateStranded {
+		if err := store.MarkBatchStranded("b1"); err != nil {
+			t.Fatalf("MarkBatchStranded: %v", err)
+		}
+	}
+	return ids, transports
+}
+
+// A stop before the release of a resend is written leaves no resend
+// counted, so the job is sent again later instead of being kept for an
+// operator as work already sent again.
+func TestAStopBeforeAResendIsReleasedCountsNoResend(t *testing.T) {
+	for _, tc := range releasesForResend {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t)
+			store := h.open()
+			ids, _ := submittedForResend(t, h, store, 2, tc.from)
+			store.hooks.beforeRename = func(file string) error {
+				if file == batchFileName("b1") {
+					return errCrash
+				}
+				return nil
+			}
+			if err := tc.release(store, "b1"); err == nil {
+				t.Fatal("release hid the failed batch write")
+			}
+
+			store = h.restart(store)
+			if err := store.SettleBatches(); err != nil {
+				t.Fatalf("SettleBatches: %v", err)
+			}
+			mustBatch(t, store, "b1", tc.from)
+			for _, id := range ids {
+				seg, _ := store.Segment(id)
+				if got := seg.ResendsTo("primary"); got != 0 {
+					t.Fatalf("primary resends = %d with the release not written, want none", got)
+				}
+			}
+			if err := tc.release(store, "b1"); err != nil {
+				t.Fatalf("release after restart: %v", err)
+			}
+			for _, id := range ids {
+				seg, _ := store.Segment(id)
+				if got := seg.ResendsTo("primary"); got != 1 {
+					t.Fatalf("primary resends = %d after the release, want 1", got)
+				}
+			}
+		})
+	}
+}
+
+// A stop after the release of a resend is written and before its members
+// are updated leaves the members held by the released batch, so none is
+// batched again before its resend is counted. Settling the batch counts
+// the resend once, however often it runs.
+func TestAStopAfterAResendIsReleasedCountsTheResendOnce(t *testing.T) {
+	for _, tc := range releasesForResend {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t)
+			store := h.open()
+			ids, transports := submittedForResend(t, h, store, 2, tc.from)
+			store.hooks.beforeRename = func(file string) error {
+				if file != batchFileName("b1") {
+					return errCrash
+				}
+				return nil
+			}
+			if err := tc.release(store, "b1"); err == nil {
+				t.Fatal("release hid the failed member writes")
+			}
+
+			store = h.restart(store)
+			mustBatch(t, store, "b1", journal.StateReleased)
+			if err := store.CreateBatch(batchFor("b2", "primary", ids, transports)); err == nil {
+				t.Fatal("a member was batched again before its resend was counted")
+			}
+			for range 2 {
+				if err := store.SettleBatches(); err != nil {
+					t.Fatalf("SettleBatches: %v", err)
+				}
+			}
+			store = h.restart(store)
+			for _, id := range ids {
+				seg := mustState(t, store, id, journal.StatePrepared)
+				if seg.Destinations["primary"].BatchID != "" || seg.ResendsTo("primary") != 1 || seg.ResendsTo("secondary") != 0 || seg.UnconfirmedResends != 1 {
+					t.Fatalf("member %+v, want released with one primary resend counted", seg)
+				}
+			}
+		})
+	}
+}
+
+// An operator release is the one way out of Stranded other than a late
+// success: it counts one more resend on every member and releases the
+// batch, so its members are batched and sent again.
+func TestReleaseStrandedSendsAStrandedBatchAgain(t *testing.T) {
+	h := newHarness(t)
+	store := h.open()
+	ids, transports := preparedSegments(t, h, store, 2, "primary")
+	createBatch(t, store, batchFor("b1", "primary", ids, transports))
+	if err := store.SetReceipt("b1", journal.Receipt{Backend: "fake", ID: "job-1"}); err != nil {
+		t.Fatalf("SetReceipt: %v", err)
+	}
+	if err := store.MarkBatchStranded("b1"); err != nil {
+		t.Fatalf("MarkBatchStranded: %v", err)
+	}
+
+	if err := store.ReleaseStranded("b1"); err != nil {
+		t.Fatalf("ReleaseStranded: %v", err)
+	}
+	store = h.restart(store)
+	mustBatch(t, store, "b1", journal.StateReleased)
+	for _, id := range ids {
+		seg := mustState(t, store, id, journal.StatePrepared)
+		if dest := seg.Destinations["primary"]; dest.BatchID != "" || seg.UnconfirmedResends != 1 {
+			t.Fatalf("member = %+v, destination %+v, want released with one counted resend", seg, dest)
+		}
+	}
+}
+
+// Only a stranded batch is released this way. A batch still polled, already
+// released or confirmed is left as it is, so a repeated or late request
+// changes nothing.
+func TestReleaseStrandedRefusesABatchThatIsNotStranded(t *testing.T) {
+	h := newHarness(t)
+	store := h.open()
+	ids, transports := preparedSegments(t, h, store, 1, "primary")
+	createBatch(t, store, batchFor("b1", "primary", ids, transports))
+	if err := store.SetReceipt("b1", journal.Receipt{Backend: "fake", ID: "job-1"}); err != nil {
+		t.Fatalf("SetReceipt: %v", err)
+	}
+	if err := store.ReleaseStranded("b1"); !errors.Is(err, journal.ErrInvalidTransition) {
+		t.Fatalf("ReleaseStranded of a submitted batch error = %v, want ErrInvalidTransition", err)
+	}
+	mustBatch(t, store, "b1", journal.StateSubmitted)
+	if seg, _ := store.Segment(ids[0]); seg.UnconfirmedResends != 0 {
+		t.Fatalf("UnconfirmedResends = %d, want no resend counted for a refused release", seg.UnconfirmedResends)
+	}
+	if err := store.ReleaseStranded("missing"); !errors.Is(err, journal.ErrNotFound) {
+		t.Fatalf("ReleaseStranded of an unknown batch error = %v, want ErrNotFound", err)
 	}
 }
 
@@ -594,5 +809,42 @@ func TestGiveUpDestinationsGivesUpSeveralHeldDestinationsAtOnce(t *testing.T) {
 		if got := seg.Destinations[name].State; got != journal.StateQuarantined {
 			t.Fatalf("destination %s = %s, want quarantined", name, got)
 		}
+	}
+}
+
+// OldestJobAges gives the age of the oldest job per asked state, from
+// batches with a job id only, so a batch still being created or one that
+// finished never sets a job age.
+func TestOldestJobAgesGivesTheOldestJobPerState(t *testing.T) {
+	h := newHarness(t)
+	store := h.open()
+	ids, transports := preparedSegments(t, h, store, 5, "primary")
+	submit := func(batchID string, i int) time.Time {
+		t.Helper()
+		createBatch(t, store, batchFor(batchID, "primary", ids[i:i+1], transports[i:i+1]))
+		if err := store.SetReceipt(batchID, journal.Receipt{Backend: "fake", ID: "job-" + batchID}); err != nil {
+			t.Fatalf("SetReceipt: %v", err)
+		}
+		at := h.clock.Now()
+		h.clock.Advance(time.Minute)
+		return at
+	}
+	submit("confirmed", 0)
+	strandedAt := submit("stranded", 1)
+	firstAt := submit("first", 2)
+	submit("second", 3)
+	createBatch(t, store, batchFor("unsent", "primary", ids[4:5], transports[4:5]))
+	if err := store.MarkBatchStranded("stranded"); err != nil {
+		t.Fatalf("MarkBatchStranded: %v", err)
+	}
+	if err := store.ConfirmBatch("confirmed"); err != nil {
+		t.Fatalf("ConfirmBatch: %v", err)
+	}
+
+	now := h.clock.Now()
+	got := store.OldestJobAges(now, journal.StateSubmitted, journal.StateStranded, journal.StateAmbiguous)
+	want := map[journal.State]time.Duration{journal.StateSubmitted: now.Sub(firstAt), journal.StateStranded: now.Sub(strandedAt)}
+	if len(got) != len(want) || got[journal.StateSubmitted] != want[journal.StateSubmitted] || got[journal.StateStranded] != want[journal.StateStranded] {
+		t.Fatalf("OldestJobAges = %v, want %v", got, want)
 	}
 }

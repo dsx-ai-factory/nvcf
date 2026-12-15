@@ -4,6 +4,7 @@ go_library(
     name = "gateway",
     srcs = [
         "anthropic_models.go",
+        "function_id_filter.go",
         "gateway.go",
         "h2.go",
         "health.go",
@@ -73,6 +74,7 @@ go_test(
         "client_metrics_test.go",
         "decision_routes_test.go",
         "error_origin_test.go",
+        "function_id_response_test.go",
         "gateway_test.go",
         "h2_test.go",
         "h2c_upgrade_test.go",
@@ -112,6 +114,7 @@ go_test(
         "@com_github_carlmjohnson_versioninfo//:versioninfo",
         "@com_github_dsx_ai_factory_nvcf_src_libraries_go_lib//pkg/version",
         "@com_github_goccy_go_json//:go-json",
+        "@com_github_google_uuid//:uuid",
         "@com_github_prometheus_client_golang//prometheus",
         "@com_github_stretchr_testify//assert",
         "@com_github_stretchr_testify//require",

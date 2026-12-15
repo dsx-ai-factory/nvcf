@@ -49,8 +49,8 @@ const (
 	ActionRetain Action = "retain"
 	// ActionResendOnce sends a job's work again as a new job, but only once:
 	// the job failed in a way that may still have landed, so the resend is
-	// counted as a possible duplicate, and a second such failure is kept
-	// for an operator.
+	// counted as a possible duplicate. A second such failure is stranded,
+	// subject to the automatic-release wait and allowance.
 	ActionResendOnce Action = "resend_once"
 )
 
@@ -338,6 +338,16 @@ func (p *Policy) LaneHold(now time.Time, name string) Hold {
 		return l.gate.Hold(now)
 	}
 	return Hold{}
+}
+
+// LaneDown reports whether lane is under a hold of its own at now, or one
+// ended and no item has succeeded in lane since. It is always false without
+// IsolateLanes.
+func (p *Policy) LaneDown(now time.Time, name string) bool {
+	if l := p.lanes[name]; l != nil {
+		return l.gate.Down(now)
+	}
+	return false
 }
 
 // everyLaneHeld reports whether every isolated lane is held at now.

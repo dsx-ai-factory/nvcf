@@ -136,6 +136,8 @@ These per-model routing fields are mutable. Use `nvcf-cli function update --llm-
 
 For request admission and rate limiting, the gateway uses request estimates until the upstream service returns usage data. Do not depend on gateway-side exact token counts.
 
+For Chat Completions, the gateway asks the upstream service for usage on every request and charges the reported tokens. A stream that is canceled or fails before the upstream service sends its final usage is charged its estimated input tokens only, even when earlier chunks carried running usage. A streaming client that does not set `stream_options.include_usage` to `true` does not receive usage in its stream. The gateway does not relay the usage chunk, which has `usage` and empty `choices`, to that client. Other members that the upstream service puts on that chunk are not relayed.
+
 ## Endpoint Behavior
 
 ### Chat Completions
@@ -306,6 +308,12 @@ The gateway forwards the body unchanged except for these fields:
 The gateway does not add `service_tier`. The backend receives it only when the
 client sends it.
 
+On every endpoint, the gateway owns the request router control headers. It
+ignores client values of `X-Max-Wait-Ms`, `X-Request-Slo-Ms`,
+`X-Cache-Affinity-Key`, `X-Input-Tokens`, `X-Token-Estimate`, and every
+`X-Stargate-*` header. It always sets its own token estimate, and its own
+affinity key when the request has a session.
+
 ### Decision models (beta)
 
 Decision models answer typed questions about an input and return probabilities
@@ -356,10 +364,9 @@ with these exceptions:
 
 - Credentials are not forwarded. The gateway removes `Authorization`,
   `X-Api-Key`, `Proxy-Authorization`, and `Cookie`.
-- The gateway owns the request router control headers. It removes
-  `X-Max-Wait-Ms`, `X-Request-Slo-Ms`, `X-Cache-Affinity-Key`,
-  `X-Input-Tokens`, and `X-Token-Estimate` sent by the client, and sets
-  `X-Input-Tokens` and `X-Token-Estimate` to its own estimate, at least `1`.
+- The gateway owns the request router control headers, as on every endpoint.
+  On these routes it sends `X-Input-Tokens` and `X-Token-Estimate` as its
+  estimate, at least `1`.
 
 #### Token estimate
 
@@ -513,12 +520,15 @@ gateway records these failures as 502.
 
 The gateway preserves `anthropic-version`, all `anthropic-beta` values,
 `Content-Type`, `Accept`, `User-Agent`, and W3C trace headers. NVCF sets
-`X-Request-Id` from its request context and sends it to the backend. Every
-Messages response, including gateway errors, carries the same ID in the
-Anthropic `request-id` header, which Anthropic SDKs report as the request ID.
-NVCF replaces any `request-id` or `X-Request-Id` the backend returns. Error
-bodies also include it as `request_id`, including backend error bodies, where
-it replaces any backend value. Use this ID to find the request in gateway logs.
+`X-Request-Id` from its request context and sends it to the backend. The
+gateways check only the first `X-Request-Id` header value and preserve it only
+when it contains 1 to 128 ASCII letters, digits, or `.`, `_`, `:`, and `-`;
+otherwise they generate a UUID. Every Messages response, including gateway
+errors, carries the same ID in the Anthropic `request-id` header, which
+Anthropic SDKs report as the request ID. NVCF replaces any `request-id` or
+`X-Request-Id` the backend returns. Error bodies also include it as
+`request_id`, including backend error bodies, where it replaces any backend
+value. Use this ID to find the request in gateway logs.
 The gateway requests identity response encoding so usage can be observed without decoding or changing the
 response. Send the NVCF API key in
 `Authorization: Bearer` or in `x-api-key`, the Anthropic SDK default. When a

@@ -57,6 +57,7 @@ FROM gcr.io/distroless/static-debian12:nonroot
 ARG REVAL_VERSION=dev
 
 COPY --from=builder /reval /usr/bin/reval
+COPY NOTICE /usr/share/doc/helm-reval/NOTICE
 
 ENV REVAL_TELEMETRY_SERVICE_VERSION=${REVAL_VERSION}
 ENV REVAL_CONFIG="/config.yaml"

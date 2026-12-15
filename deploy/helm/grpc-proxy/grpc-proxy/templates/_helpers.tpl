@@ -249,11 +249,21 @@ Environment owned by grpcproxy.http3, as a YAML map. Empty when HTTP/3 is off.
 {{- end }}
 
 {{/*
-Container and Service ports as a JSON list. HTTP/3 adds UDP 10084 unless
-grpcproxy.ports already lists it.
+Container and Service ports as a JSON list. Adds the health port (TCP 10082),
+which the liveness probe names, unless grpcproxy.ports already lists a port
+named health. HTTP/3 adds UDP 10084 unless grpcproxy.ports already lists it.
 */}}
 {{- define "grpc-proxy.ports" -}}
 {{- $ports := .Values.grpcproxy.ports -}}
+{{- $hasHealth := false -}}
+{{- range $ports -}}
+{{- if eq .name "health" -}}
+{{- $hasHealth = true -}}
+{{- end -}}
+{{- end -}}
+{{- if not $hasHealth -}}
+{{- $ports = append $ports (dict "name" "health" "containerPort" 10082 "protocol" "TCP") -}}
+{{- end -}}
 {{- if dig "http3" "enabled" false .Values.grpcproxy -}}
 {{- $listed := false -}}
 {{- range $ports -}}

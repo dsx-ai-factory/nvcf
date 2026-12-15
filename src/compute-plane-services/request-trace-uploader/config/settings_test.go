@@ -24,6 +24,9 @@ func TestLoadDefaultsForPipelineSettings(t *testing.T) {
 	if cfg.MaxJobAge != 6*time.Hour {
 		t.Fatalf("max job age = %v, want the design's 6 h", cfg.MaxJobAge)
 	}
+	if cfg.PendingJobLimit != 30*time.Minute {
+		t.Fatalf("pending job limit = %v, want 30m", cfg.PendingJobLimit)
+	}
 	if cfg.QuarantineTrip != 5 || cfg.QuarantineResume != time.Hour {
 		t.Fatalf("quarantine trip %d resume %v, want 5 and 1 h", cfg.QuarantineTrip, cfg.QuarantineResume)
 	}
@@ -196,12 +199,13 @@ func TestStrictModeAcceptsExactlyTheDocumentedSettings(t *testing.T) {
 	want := []string{
 		EnvAttemptTimeout, EnvAuditPrefix, EnvAuthMaxBackoff, EnvBackend,
 		EnvBatchMaxBytes, EnvBatchMaxSegments, EnvCreateBurst,
-		EnvCreatesPerMinute, EnvDebugVerbosity, EnvDrainTimeout,
-		EnvHealthAddr, EnvMaxJobAge, EnvMaxRetries,
+		EnvCreatesPerMinute, EnvDebugVerbosity, EnvDrainMinWait, EnvDrainQuiet,
+		EnvDrainTimeout,
+		EnvHealthAddr, EnvLaneConcurrency, EnvMaxJobAge, EnvMaxRetries,
 		EnvObjectStoreBucket, EnvObjectStoreDryRun, EnvObjectStoreEndpoint,
 		EnvObjectStoreKeyPrefix, EnvObjectStorePathStyle, EnvObjectStoreRegion,
 		EnvObjectStoreResponseTimeout,
-		EnvOperationTimeout, EnvPrepareMemoryBytes, EnvPrepareWorkers,
+		EnvOperationTimeout, EnvPendingJobLimit, EnvPrepareMemoryBytes, EnvPrepareWorkers,
 		EnvQuarantineDir, EnvQuarantineMaxAge, EnvQuarantineMaxFraction,
 		EnvQuarantineResume, EnvQuarantineTrip, EnvRecordMaxBytes,
 		EnvRedactMultimodal,
@@ -211,6 +215,7 @@ func TestStrictModeAcceptsExactlyTheDocumentedSettings(t *testing.T) {
 		EnvSpoolBudgetBytes, EnvSpoolCheckInterval, EnvSpoolEvictionPolicy,
 		EnvSpoolHighWatermark, EnvSpoolLowWatermark, EnvSpoolMinFreeBytes,
 		EnvStateDir, EnvStatusInterval, EnvSuppressHeaderless,
+		EnvStrandedAutoReleases, EnvStrandedAutoReleaseWait,
 		EnvSuppressionRules, EnvSuppressionStrict, EnvSuppressNCAHeaders,
 		EnvSuppressNCAIDs, EnvUnconfirmedResends,
 	}

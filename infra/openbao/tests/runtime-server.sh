@@ -2,10 +2,10 @@
 # SPDX-FileCopyrightText: Copyright (c) NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 set -euo pipefail
-[[ $# == 2 ]] || { echo 'Usage: runtime-server.sh {init|restart} {legacy|bridge|target-only}' >&2; exit 1; }
+[[ $# == 2 ]] || { echo 'Usage: runtime-server.sh {init|restart} {legacy|previous|bridge|target-only}' >&2; exit 1; }
 action=$1
 layout=$2
-case $layout in legacy|bridge|target-only) ;; *) exit 1 ;; esac
+case $layout in legacy|previous|bridge|target-only) ;; *) exit 1 ;; esac
 state=/tmp/nvcf-jwt-runtime
 export BAO_ADDR=http://127.0.0.1:18200
 source /openbao/jwt-plugin-versions.env
@@ -15,14 +15,24 @@ case $action in
         # The caller supplies a new isolated container. Never reuse persisted state.
         mkdir "$state"
         mkdir "$state/data"
+        previous_binary="/openbao/plugins/vault-plugin-secrets-jwt-${JWT_PLUGIN_PREVIOUS_VERSION}"
         for package in legacy bridge target-only; do
             JWT_PACKAGE_OUTPUT="$state/$package" \
                 JWT_LEGACY_BINARY=/openbao/plugins/vault-plugin-secrets-jwt \
+                JWT_PREVIOUS_BINARY="$previous_binary" \
+                JWT_PREVIOUS_MANIFEST=/test/previous-versions.env \
                 JWT_TARGET_BINARY="/openbao/plugins/vault-plugin-secrets-jwt-${JWT_PLUGIN_TARGET_VERSION}" \
                 JWT_INCLUDE_LEGACY=$([[ $package == target-only ]] && echo false || echo true) \
                 JWT_VERSIONS_FILE=/openbao/jwt-plugin-versions.env \
                 sh /test/package-jwt-plugins.sh
         done
+        # The published previous release declared the previous binary as its target.
+        JWT_PACKAGE_OUTPUT="$state/previous" \
+            JWT_LEGACY_BINARY=/openbao/plugins/vault-plugin-secrets-jwt \
+            JWT_TARGET_BINARY="$previous_binary" \
+            JWT_INCLUDE_LEGACY=true \
+            JWT_VERSIONS_FILE=/test/previous-versions.env \
+            sh /test/package-jwt-plugins.sh
         ;;
     restart)
         kill "$(cat "$state/server.pid")"
@@ -53,9 +63,10 @@ if [[ $layout == legacy ]]; then
     printf 'plugin_directory = "%s/legacy/plugins"\n' "$state" >> "$state/server.hcl"
     server_binary=/test/bao-legacy
 else
+    server_binary=bao
+    [[ $layout != previous ]] || server_binary=/test/bao-previous
     sed "s|/openbao/plugins|$state/$layout/plugins|g" \
         "$state/$layout/plugin-config/jwt.hcl" >> "$state/server.hcl"
-    server_binary=bao
 fi
 "$server_binary" server -config="$state/server.hcl" > "$state/server-$layout.log" 2>&1 &
 echo $! > "$state/server.pid"

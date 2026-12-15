@@ -84,6 +84,7 @@ import com.nvidia.icms.service.telemetry.model.Events;
 import com.nvidia.icms.service.telemetry.model.GenericMetric;
 import com.nvidia.icms.util.TestUtil;
 import com.nvidia.icms.util.TimeUtils;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
@@ -524,6 +525,47 @@ class CancelRequestEventServiceTest extends InstanceTestBase {
         verify(auditService, never()).sendAuditEventForInstanceRequest(Mockito.any(), Mockito.any(),
                                                                    Mockito.any());
         verify(icmsConfigurationProperties).getCancelRequestUpToPastMonths();
+    }
+
+    @Test
+    void execute_withExtremeOrUnreadableTaskQueueDuration_stillCancelsOtherExpiredRequests()
+            throws JacksonException {
+        doReturn(REQUEST_CANCEL_DURATION_IN_MIN).when(icmsConfigurationProperties)
+                .getRequestCancelDurationInMin();
+        doReturn(1).when(icmsConfigurationProperties).getCancelRequestUpToPastMonths();
+
+        var extremeTaskRequest = getDummyOlderInstanceRequestEntity(
+                SpotInstanceRequestState.OPEN, SpotRequestStatusCode.PENDING_EVALUATION,
+                DUMMY_NON_BYOC_INSTANCE_TYPE);
+        extremeTaskRequest.setRequestId(DUMMY_REQUEST_ID + "_extreme");
+        extremeTaskRequest.setTaskId(UUID.randomUUID());
+        extremeTaskRequest.setMaxQueuedDuration(Duration.ofSeconds(Long.MAX_VALUE).toString());
+
+        var unreadableTaskRequest = getDummyOlderInstanceRequestEntity(
+                SpotInstanceRequestState.OPEN, SpotRequestStatusCode.PENDING_EVALUATION,
+                DUMMY_NON_BYOC_INSTANCE_TYPE);
+        unreadableTaskRequest.setRequestId(DUMMY_REQUEST_ID + "_unreadable");
+        unreadableTaskRequest.setTaskId(UUID.randomUUID());
+        unreadableTaskRequest.setMaxQueuedDuration("not-a-duration");
+
+        var expiredRequest = getDummyOlderInstanceRequestEntity(
+                SpotInstanceRequestState.OPEN, SpotRequestStatusCode.PENDING_EVALUATION,
+                DUMMY_NON_BYOC_INSTANCE_TYPE);
+
+        doReturn(List.of(extremeTaskRequest, unreadableTaskRequest, expiredRequest))
+                .when(instanceRequestV2Repository).findRequestsInLastMonths(1);
+        when(instanceServiceHelper.getLaunchSpecificationForTelemetry(Mockito.any())).thenReturn(
+                getDummyClientRequestDataModel(DUMMY_NON_BYOC_INSTANCE_TYPE, DUMMY_NON_BYOC_NCA_ID,
+                        DUMMY_REQUEST_ID, CloudProvider.AWS.toString()).getLaunchSpecification());
+
+        cancelRequestEventService.execute();
+
+        verify(instanceRequestV2Repository).update(expiredRequest);
+        verify(instanceRequestV2Repository, never()).update(extremeTaskRequest);
+        verify(instanceRequestV2Repository, never()).update(unreadableTaskRequest);
+        assertEquals(SpotInstanceRequestState.CANCELED, expiredRequest.getState());
+        assertEquals(SpotInstanceRequestState.OPEN, extremeTaskRequest.getState());
+        assertEquals(SpotInstanceRequestState.OPEN, unreadableTaskRequest.getState());
     }
 
     private InstanceRequestV2Entity getDummyOlderInstanceRequestEntity(

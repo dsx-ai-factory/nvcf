@@ -13,9 +13,13 @@ go_bin=${GO:-go}
 bao_dir=${BAO_DIR:-"$repo_root/files/openbao"}
 arches=${ARCHES:-"amd64 arm64"}
 required_go_version=${REQUIRED_GO_VERSION:-v1.27.3}
-required_x_crypto_version=${REQUIRED_X_CRYPTO_VERSION:-v0.56.0}
-required_grpc_version=${REQUIRED_GRPC_VERSION:-v1.83.2}
-required_go_archive_version=${REQUIRED_GO_ARCHIVE_VERSION:-v0.3.0}
+required_x_crypto_version=${REQUIRED_X_CRYPTO_VERSION:-v0.58.0}
+required_x_net_version=${REQUIRED_X_NET_VERSION:-v0.61.0}
+required_x_text_version=${REQUIRED_X_TEXT_VERSION:-v0.44.0}
+required_grpc_version=${REQUIRED_GRPC_VERSION:-v1.85.0}
+required_go_archive_version=${REQUIRED_GO_ARCHIVE_VERSION:-v0.3.3}
+required_go_jose_version=${REQUIRED_GO_JOSE_VERSION:-v4.1.9}
+required_klauspost_compress_version=${REQUIRED_KLAUSPOST_COMPRESS_VERSION:-v1.20.5}
 
 metadata_files=
 cleanup_metadata_files() {
@@ -28,6 +32,21 @@ dep_version() {
   module=$1
   metadata=$2
   awk -v module="$module" '$1 == "dep" && $2 == module { print $3 }' "$metadata"
+}
+
+require_dep() {
+  dep_binary=$1
+  dep_metadata=$2
+  dep_label=$3
+  dep_module=$4
+  dep_required=$5
+  dep_found=$(dep_version "$dep_module" "$dep_metadata")
+  if ! semver_ge "$dep_found" "$dep_required"; then
+    echo "$dep_binary embeds $dep_module ${dep_found:-<none>}; need $dep_required or newer" >&2
+    exit 1
+  fi
+  dep_summary="${dep_summary}  $dep_label: $dep_found
+"
 }
 
 build_value() {
@@ -70,28 +89,18 @@ verify_binary() {
     exit 1
   fi
 
-  x_crypto_version=$(dep_version golang.org/x/crypto "$metadata")
-  grpc_version=$(dep_version google.golang.org/grpc "$metadata")
-  go_archive_version=$(dep_version github.com/moby/go-archive "$metadata")
-
-  if ! semver_ge "$x_crypto_version" "$required_x_crypto_version"; then
-    echo "$binary embeds golang.org/x/crypto $x_crypto_version; need $required_x_crypto_version or newer" >&2
-    exit 1
-  fi
-  if ! semver_ge "$grpc_version" "$required_grpc_version"; then
-    echo "$binary embeds google.golang.org/grpc $grpc_version; need $required_grpc_version or newer" >&2
-    exit 1
-  fi
-  if ! semver_ge "$go_archive_version" "$required_go_archive_version"; then
-    echo "$binary embeds github.com/moby/go-archive $go_archive_version; need $required_go_archive_version or newer" >&2
-    exit 1
-  fi
+  dep_summary=
+  require_dep "$binary" "$metadata" x/crypto golang.org/x/crypto "$required_x_crypto_version"
+  require_dep "$binary" "$metadata" x/net golang.org/x/net "$required_x_net_version"
+  require_dep "$binary" "$metadata" x/text golang.org/x/text "$required_x_text_version"
+  require_dep "$binary" "$metadata" grpc google.golang.org/grpc "$required_grpc_version"
+  require_dep "$binary" "$metadata" go-archive github.com/moby/go-archive "$required_go_archive_version"
+  require_dep "$binary" "$metadata" go-jose github.com/go-jose/go-jose/v4 "$required_go_jose_version"
+  require_dep "$binary" "$metadata" compress github.com/klauspost/compress "$required_klauspost_compress_version"
 
   echo "verified $binary"
   echo "  go: $toolchain"
-  echo "  x/crypto: $x_crypto_version"
-  echo "  grpc: $grpc_version"
-  echo "  go-archive: $go_archive_version"
+  printf '%s' "$dep_summary"
 
   rm -f "$metadata"
 }

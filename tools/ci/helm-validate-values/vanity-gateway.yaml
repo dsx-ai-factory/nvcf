@@ -17,6 +17,7 @@ vanityGateway:
             modelName: meta/llama-3.3-70b
             functionID: 00000000-0000-0000-0000-000000000001
             functionType: LLM
+            overrideName: meta/llama-3.3-70b
             customHeaders:
               X-Provider-Feature: enabled
         decisions:

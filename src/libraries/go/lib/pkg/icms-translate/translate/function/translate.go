@@ -48,7 +48,8 @@ type TranslateConfig struct {
 	StargateQUICInsecure bool `json:"stargateQUICInsecure,omitempty"`
 	// LLMInferenceStopPause is how long an LLM container function's inference
 	// container keeps running after its pod is deleted. Zero uses the default.
-	// Pylon's drain timeout and the pod's grace period are derived from it.
+	// Pylon's drain timeout and the grace period of the pod that runs Pylon
+	// are derived from it, for Helm LLM functions too.
 	// In JSON it is a duration string such as "90s".
 	LLMInferenceStopPause metav1.Duration `json:"llmInferenceStopPause,omitempty"`
 }
@@ -64,7 +65,7 @@ func Translate(t CreationQueueMessage, tcfg TranslateConfig) (objs []metav1.Obje
 	}
 
 	switch {
-	case t.LaunchSpecification.HelmChartLaunchSpecification != nil:
+	case t.LaunchSpecification.HelmChartLaunchSpecification.Defined():
 		if tcfg.SidecarAsDeployment {
 			objs, err = translateHelmChartUtilsDeploy(t, tcfg)
 		} else {

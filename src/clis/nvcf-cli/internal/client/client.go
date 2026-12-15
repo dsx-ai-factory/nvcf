@@ -78,6 +78,8 @@ type Config struct {
 	// file rather than from the environment or the config file.
 	TokenFromState bool
 
+	ICMSAPIKey string // ICMS-audience API key for cluster-group listing (NVCF_ICMS_API_KEY)
+
 	// Account configuration
 	ClientID string // NVIDIA Cloud Account client ID (NVCF_CLIENT_ID)
 
@@ -267,6 +269,7 @@ func LoadConfig() (*Config, error) {
 		Token:             getTokenWithFallback("token", currentState.Token, currentState.TokenExpiration),
 		NVCTAPIKey:        getTokenWithFallback("nvct_api_key", currentState.NVCTAPIKey, currentState.NVCTAPIKeyExpiration),
 		EventLedgerAPIKey: getTokenWithFallback("event_ledger_api_key", currentState.EventLedgerAPIKey, currentState.EventLedgerAPIKeyExpiration),
+		ICMSAPIKey:        getTokenWithFallback("icms_api_key", currentState.ICMSAPIKey, currentState.ICMSAPIKeyExpiration),
 
 		// Account configuration (Viper maps: client_id → NVCF_CLIENT_ID)
 		ClientID: route.ClientID,
@@ -435,6 +438,7 @@ func LoadConfigWithoutAuth() (*Config, error) {
 		Token:             getTokenWithFallback("token", currentState.Token, currentState.TokenExpiration),
 		NVCTAPIKey:        getTokenWithFallback("nvct_api_key", currentState.NVCTAPIKey, currentState.NVCTAPIKeyExpiration),
 		EventLedgerAPIKey: getTokenWithFallback("event_ledger_api_key", currentState.EventLedgerAPIKey, currentState.EventLedgerAPIKeyExpiration),
+		ICMSAPIKey:        getTokenWithFallback("icms_api_key", currentState.ICMSAPIKey, currentState.ICMSAPIKeyExpiration),
 
 		// Account configuration (Viper maps: client_id → NVCF_CLIENT_ID)
 		ClientID: route.ClientID,
@@ -613,6 +617,9 @@ type BearerTokenTransport struct {
 }
 
 func (t *BearerTokenTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.Header.Get("Authorization") != "" {
+		return t.base().RoundTrip(req)
+	}
 	req = req.Clone(req.Context())
 	req.Header.Set("Authorization", "Bearer "+t.Token)
 	return t.base().RoundTrip(req)
@@ -709,7 +716,6 @@ func NewClient(config *Config) (*Client, error) {
 				"register_function",
 				"delete_function",
 				"update_instance",
-				"list_cluster_groups",
 			},
 		}
 
@@ -2020,29 +2026,6 @@ func (c *Client) GetFunctionDetails(ctx context.Context, functionID, versionID s
 	}
 
 	return &wrapper.Function, nil
-}
-
-// === Cluster Groups ===
-
-// ListClusterGroups retrieves available cluster groups
-func (c *Client) ListClusterGroups(ctx context.Context) (*ClusterGroupsResponse, error) {
-	resp, err := c.makeRequest(ctx, "GET", "/v2/nvcf/clusterGroups", nil)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
-		return nil, fmt.Errorf(apiErrorFormat, resp.StatusCode, string(body))
-	}
-
-	var result ClusterGroupsResponse
-	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
-		return nil, fmt.Errorf("failed to decode response: %w", err)
-	}
-
-	return &result, nil
 }
 
 // === Queue Management ===

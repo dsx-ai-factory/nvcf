@@ -88,6 +88,13 @@ func (s *Server) PostDeploymentStageTransitionEvent(w http.ResponseWriter, r *ht
 		return
 	}
 
+	if err = matchRouteIdentity(vars, dste.FunctionVersionId, dste.InstanceId); err != nil {
+		status := http.StatusBadRequest
+		api_error.GenerateErrorResponse(traceCtx, errType, err.Error(), r.URL.Path, status, err, w)
+		logging.LogHTTPResponse(traceCtx, logger, status, w.Header())
+		return
+	}
+
 	if !middleware.IsTenantAuthorized(traceCtx, dste.NcaId) {
 		status := http.StatusForbidden
 		err := errors.New("tenant is not authorized")

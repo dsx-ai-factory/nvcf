@@ -83,7 +83,7 @@ func seedTrustedCredentials(t *testing.T) {
 	saveDefaultState(t, func(sm *state.StateManager) {
 		sm.SetTokens("saved-admin-token", "saved-function-key", exp, exp)
 		sm.SetNVCTAPIKey("saved-task-key", exp)
-		sm.SetAPIKeyBindings(FunctionKeyBinding(trustedRoute()), TaskKeyBinding(trustedRoute()), "")
+		sm.SetAPIKeyBindings(FunctionKeyBinding(trustedRoute()), TaskKeyBinding(trustedRoute()), "", "")
 		sm.SetTokenBinding(AdminTokenBinding(trustedRoute()))
 		sm.SetEndpoints(trustedAPI, trustedInvoke, "nvcf-default")
 	})

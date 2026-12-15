@@ -45,6 +45,7 @@ Set these gRPC metadata values when invoking a function:
 | `function-id` | Yes | Function ID to invoke. |
 | `function-version-id` | No | Function version ID to target. |
 | `nvcf-reqid` | No | Request ID (UUID) from a previous session. Send this to resume an existing session instead of starting a new one. See [Session Resumption](#session-resumption). |
+| `nvcf-poll-seconds` | No | Seconds a new session may wait for a worker to accept it, up to 300. See [Waiting for a Worker](#waiting-for-a-worker). |
 
 The data sent to your gRPC function is defined by the Protobuf messages your
 function implements. gRPC functions do not have an input request size limit.
@@ -88,6 +89,42 @@ The official gRPC term for authorization handling is
 example above sets the `authorization` metadata directly for clarity.
 
 </Note>
+
+## Waiting for a Worker
+
+A new session waits up to 30 seconds for a worker to accept it. If no worker
+accepts it in time, the call fails with `DEADLINE_EXCEEDED` and the message
+`failed to establish link to worker`. HTTP clients receive `504 Gateway
+Timeout`.
+
+To wait longer, for example while other sessions hold every worker or while a
+new instance starts, set `nvcf-poll-seconds` to a whole number of seconds:
+
+- Values from 31 to 300 extend the wait to that many seconds.
+- Values above 300 are treated as 300. The proxy logs a warning.
+- Values from 0 to 30 keep the 30-second default. The wait is never shorter
+  than the default.
+- A value that is not a whole number of seconds, such as `-1` or `1.5`, fails
+  the call with `INVALID_ARGUMENT`. So does sending `nvcf-poll-seconds` more
+  than once with different values.
+- A requested wait starts when the call reaches the proxy. The 30-second
+  default starts when the proxy hands the session to the work queue, which can
+  be a little later. A requested wait never extends past the call's own gRPC
+  deadline. If that deadline leaves 30
+  seconds or less, the session keeps the 30-second default, but the call still
+  ends at its own deadline. Set a deadline longer than the wait you request.
+- The call that opens a session sets its wait. Later calls on the same
+  connection share that session and its wait.
+- If every call waiting on a session is cancelled before a worker accepts it,
+  the session keeps waiting for at most the 30-second default, so a retry on
+  the same connection keeps its place. If the client closes the connection,
+  the session ends at once.
+
+The wait applies only until a worker accepts the session. It does not limit how
+long an established session or stream runs.
+
+`nvcf-cli function invoke --grpc` sends `--poll-duration` as
+`nvcf-poll-seconds`.
 
 ## Connection Reuse and Streaming
 

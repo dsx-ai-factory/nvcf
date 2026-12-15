@@ -656,10 +656,12 @@ fn engine_stats_exit_is_expected(mode: Option<EngineStatsStreamMode>, result: &T
 async fn start_pylon_runtime(args: &Args, plan: &PylonStartupPlan) -> Result<RunningPylon> {
     let grpc_tls_ca_cert_pem = load_grpc_tls_ca_cert(args)?;
     let metrics = PylonMetrics::new()?;
+    // Bazel release builds stamp the release version and commit; other builds fall back.
     metrics.observe_target_info(
-        env!("CARGO_PKG_VERSION"),
+        option_env!("PYLON_BUILD_VERSION").unwrap_or(env!("CARGO_PKG_VERSION")),
         env!("CARGO_PKG_NAME"),
-        option_env!("GIT_COMMIT_HASH")
+        option_env!("PYLON_BUILD_COMMIT")
+            .or(option_env!("GIT_COMMIT_HASH"))
             .or(option_env!("GIT_COMMIT_SHA"))
             .unwrap_or(""),
     );
@@ -879,6 +881,10 @@ fn registration_config_from_plan(
         inference_server_url,
         min_update_interval: Duration::from_millis(args.min_update_interval_ms),
         stats_update_coalesce: Duration::from_millis(args.stats_update_coalesce_ms),
+        watch_idle_timeout: (args.watch_idle_timeout_ms > 0)
+            .then(|| Duration::from_millis(args.watch_idle_timeout_ms)),
+        registration_ack_timeout: (args.registration_ack_timeout_ms > 0)
+            .then(|| Duration::from_millis(args.registration_ack_timeout_ms)),
         reverse_tunnel: plan.backend_tunnel.is_reverse(),
         tls_cert_pem,
         grpc_tls_ca_cert_pem,
@@ -1028,6 +1034,7 @@ fn model_initialization_from_args(args: &Args) -> Result<ModelInitialization> {
             calibration_prompt_units: args.calibration_prompt_units,
             calibration_max_concurrency: args.calibration_max_concurrency,
             calibration_timeout: Duration::from_millis(calibration_timeout_ms),
+            warmup_timeout: Duration::from_millis(args.bringup_warmup_timeout_ms),
             fallback_input_tps: args.initial_input_tps,
         }));
     }
@@ -1302,6 +1309,25 @@ mod tests {
                 "{label}"
             );
         }
+    }
+
+    #[test]
+    fn calibration_warmup_limit_comes_from_its_flag() {
+        let args = <Args as Parser>::try_parse_from([
+            "pylon",
+            "--upstream-http-base-url",
+            "http://127.0.0.1:8090/",
+            "--do-calibration",
+            "--bringup-warmup-timeout-ms",
+            "2500",
+        ])
+        .expect("arguments should parse");
+
+        let Ok(ModelInitialization::Calibration(config)) = model_initialization_from_args(&args)
+        else {
+            panic!("expected a calibration plan");
+        };
+        assert_eq!(config.warmup_timeout, Duration::from_millis(2_500));
     }
 
     fn runtime_args(
@@ -2019,6 +2045,14 @@ mod tests {
         assert_eq!(config.inference_server_id, "pylon-a");
         assert_eq!(config.inference_server_url, "quic://127.0.0.1:4567");
         assert_eq!(config.min_update_interval, Duration::from_millis(250));
+        assert_eq!(
+            config.watch_idle_timeout,
+            Some(pylon_lib::DEFAULT_WATCH_IDLE_TIMEOUT)
+        );
+        assert_eq!(
+            config.registration_ack_timeout,
+            Some(pylon_lib::DEFAULT_REGISTRATION_ACK_TIMEOUT)
+        );
         assert!(!config.reverse_tunnel);
         assert_eq!(
             config.shutdown_drain_timeout,
@@ -2061,6 +2095,10 @@ mod tests {
             "token-from-cli",
             "--pylon-shutdown-drain-timeout-ms",
             "55000",
+            "--watch-idle-timeout-ms",
+            "0",
+            "--registration-ack-timeout-ms",
+            "0",
         ]);
         let forwarding = test_forwarding(&plan);
         let metrics = forwarding.metrics.clone().unwrap();
@@ -2079,6 +2117,8 @@ mod tests {
         assert_eq!(config.cluster_id, "shared-cluster");
         assert_eq!(config.inference_server_url, "http://127.0.0.1:8090");
         assert_eq!(config.min_update_interval, Duration::from_millis(250));
+        assert_eq!(config.watch_idle_timeout, None);
+        assert_eq!(config.registration_ack_timeout, None);
         assert!(config.reverse_tunnel);
         assert_eq!(
             config.tls_cert_pem.as_deref(),
@@ -2642,6 +2682,8 @@ mod tests {
                 "1",
                 "--calibration-prompt-units",
                 "256",
+                "--calibration-max-concurrency",
+                "1",
             ],
         );
         let plan = PylonStartupPlan::from_args_and_inference_ready_timeout(&args, None)
@@ -2653,7 +2695,9 @@ mod tests {
             Some("model-a")
         );
         control_plane.assert_no_calls();
-        upstream.calibration_release.add_permits(1);
+        // The warm-up stops after its error reply; the measured ramp request
+        // gets the second permit.
+        upstream.calibration_release.add_permits(2);
         let error = match startup.await.expect("pylon startup task should not panic") {
             Ok(runtime) => {
                 runtime.shutdown(ShutdownCause::Signal).await;
@@ -2667,6 +2711,7 @@ mod tests {
                 .to_string()
                 .contains("pylon initial model initialization failed")
         );
+        assert!(format!("{error:#}").contains("500"), "{error:#}");
         control_plane.assert_no_calls();
         upstream.shutdown().await;
         control_plane.shutdown().await;

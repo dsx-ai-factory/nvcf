@@ -215,6 +215,11 @@ checkpoint and re-creates it at the same virtual addresses after restore, so
 pointers and captured CUDA graphs stay valid. `nvsnap-gpu-suspend` drives it.
 Across nodes, the members' tools vote on the quiesce and exchange fabric
 handles through the agents (`internal/agent/gpushare_fabric.go`).
+Before a node votes `ok`, its tool asks each quiesced process what
+`release` would free (`plan`) and refuses when the checkpoint's host copy
+would not fit the container's memory (`plan_guard` in
+`nvsnap-gpu-suspend.c`; the accounting is in
+[design/GPUSHARE.md](design/GPUSHARE.md), "Memory plan").
 
 ![gpushare in nvsnap: admission, capture, the checkpoint, and the restore of a placeholder](figures/nvsnap-gpushare-integration.svg)
 
@@ -301,11 +306,20 @@ the capture before anything is frozen, each finding naming the process:
   A disaggregated vLLM pod that opts in to `nvsnap.io/nixl-pause`, on a cluster that enables it, is handled the same
   way for its NIXL KV connector (design/NIXL-PAUSE.md).
 - MPTCP sockets (`IPPROTO_MPTCP`, 262): CRIU cannot dump them (`inet: Unsupported proto 262`). Go 1.24 and later
-  open MPTCP listeners by default, so a recent Go service such as a NATS server holds them without asking.
-  Setting `GODEBUG=multipathtcp=0` on that service makes it capturable. Support is tracked in
+  open MPTCP listeners by default, so a recent Go service such as a NATS server or a function's grafana-alloy collector holds them
+  without asking. The webhook sets `GODEBUG=multipathtcp=0` on every pod a capture may freeze, unless the pod sets
+  `multipathtcp` itself (`internal/webhook/mptcp.go`); a program that opens MPTCP explicitly is still refused, and
+  its instance falls back to the cachedir. Support is tracked in
   [#2926](https://github.com/dsx-ai-factory/nvcf/issues/2926) (`socketScan`).
 
-A refused instance keeps running and later instances of it start cold.
+A refused instance keeps running. A refusal is of a namespace, by its UID, and of the agent bundle that refused
+it: while the record holds that pair, later instances in that namespace fall back to the cachedir
+(`criuFallbackReason`): they restore a cachedir capture once one is complete, and start cold until then. A refusal
+froze nothing, so any other namespace of the configuration (a later deployment, or the same name recreated) is
+preflighted again. A refusal recorded there (`configurationRefusal`: today an MPTCP socket block) is added to the
+record beside the earlier ones; any other block only skips that capture and records nothing. So once a namespace's
+refusal is recorded, its later instances are not preflighted again under that bundle; a block that records nothing
+leaves the next instance to be preflighted. A new bundle, with attempts left, tries CRIU again everywhere (design/CRIU-CAPTURE-FALLBACK.md 2.5).
 
 Companions are captured with the ranks: the pods of the namespace without GPUs
 that the ranks hold TCP connections to (an etcd, a NATS), directly or through a
@@ -360,6 +374,25 @@ is a group record: a ConfigMap naming every member's checkpoint
    `groupRestore`).
 3. A member whose new address collides with an old one is replaced
    (`criu_group.go` `replaceColliding`).
+   A Dynamo rank on Kubernetes discovery (`DYN_DISCOVERY_BACKEND=kubernetes`)
+   gets its captured `DynamoWorkerMetadata` back, owned by its placeholder.
+   Only where a peer connects moves: the host of each transport and of each
+   model card file URL becomes the placeholder's address of the same family
+   (addresses compared parsed, so every form matches). Paths, query strings
+   and other text keep the captured text. A registration that would still
+   name another host is not written, and the instance starts again
+   (`movePodAddresses`, `foreignAddress`, `endpointHost`). Anything before
+   a port, or in a URL's host, is a host whatever its spelling (a name
+   starting with a digit, a malformed name, an empty host): only the pod's
+   own address passes, and one parser decides it for capture and restore.
+   A capture
+   refuses a registration that serves at a host other than its pod's
+   address. Every registration is written only once the restore succeeded
+   (its instance IDs are claimed, and its name checked, before): a
+   placeholder can look ready before its engine is restored. A write that
+   still fails after 30 s fails the restore
+   (`internal/agent/kube_discovery.go` `writeRegistrations`,
+   `writeRestoredRegistrations`, `unregisterRestored`).
 4. A restored GPU rank of a group of more than one pod is held at teardown:
    its placeholder, once its own workload has exited, stays until every rank
    of the same restore has exited too, so no node's IMEX daemon leaves while a
@@ -378,7 +411,7 @@ A restore takes the first copy of a checkpoint it finds, in this order
 | Tier | Where | Code |
 |---|---|---|
 | L1 | The node's own disk | `localCheckpointComplete` |
-| Rails | Another node that holds it, over the nodes' RDMA NICs (opt-in, `agent.rails`): each node has one rails pod, `nvsnap-rails-serve-<node>`, that claims its NICs through DRA, serves the node's checkpoints and runs the node's own fetches beside that; it stays while a fetch has claimed it (`nvsnap.io/rails-wanted-until`) | `internal/agent/rails_fetch.go` `fetchOverRails`, `rails_serve.go`, `rails_jobs.go`; the node registers as a peer after the copy |
+| Rails | Another node that holds it, over the nodes' RDMA NICs (opt-in, `agent.rails`): each node has one rails pod, `nvsnap-rails-serve-<node>`, that serves the node's checkpoints and runs the node's own fetches beside that; it stays while a fetch has claimed it (`nvsnap.io/rails-wanted-until`). How it gets NICs is `agent.rails.nicMode`: `claim` (default) claims them through DRA; `host` uses the host's NICs; `resource` requests the device-plugin resource as a worker does, only NICs free on the node. With `resource` (and `agent.hostPID`), a copy always first runs over NICs pods already hold: nvstor-peer in the restoring pod's network namespace, fetching from a server the source node's agent starts in a pod of the checkpoint's tenant scope (`rails_netns.go`); without a source served that way, the rails pods are used | `internal/agent/rails_fetch.go` `fetchOverRails`, `rails_serve.go`, `rails_jobs.go`, `rails_netns.go`; the node registers as a peer after the copy; [RAILS-FETCH-CONCURRENCY.md](design/RAILS-FETCH-CONCURRENCY.md) 2.1 to 2.3 |
 | L2 | A shared filesystem, when configured; then the checkpoint's `rox-<hash>` read-only volume | `EnsureLocal` (FSStore), `fetchFromL2`; `internal/checkpointstore` |
 | L3 | Another agent that holds it, over HTTP; the agent tries first the peers it has the fewest fetches in flight from, and spreads large files over every peer that holds them | `sortPeersByLoad`, `fetchFromPeer`; every node that fetches registers as a peer (`registerAsPeer`) |
 | L4 | An object-store bucket shared between clusters (opt-in) | `internal/objectstore`, `internal/agent/replication*.go` |
