@@ -327,3 +327,55 @@ func TestFailedDumpDisposalSurvivesRestart(t *testing.T) {
 		t.Fatalf("expected UID-bound removal after restart: %v", err)
 	}
 }
+
+func TestDumpMarkerHasOneOwner(t *testing.T) {
+	a := &Agent{config: Config{CheckpointDir: t.TempDir()}}
+	m := captureMarker{Namespace: "ns", Pod: "w", UID: markerUID}
+	clearFirst, err := a.markCapturing(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.markCapturing(m); err == nil {
+		t.Fatal("second owner can clear a live marker")
+	}
+	clearFirst()
+	clearNext, err := a.markCapturing(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clearNext()
+}
+
+// When the driver is waiting for its reply a member cannot block it on
+// an outage. Deletion must still resume when the API comes back.
+func TestGroupDisposalRetriesAfterReply(t *testing.T) {
+	setDeleteRetry(t, 2*time.Millisecond, 5*time.Millisecond, 50*time.Millisecond)
+	cs := fake.NewClientset(stoppedPod("w", markerUID))
+	a := &Agent{config: Config{CheckpointDir: t.TempDir()}, kubeClient: cs}
+	m := captureMarker{Namespace: "ns", Pod: "w", UID: markerUID}
+	finish, err := a.trackDumpSource(t.Context(), m, true, testLog())
+	if err != nil {
+		t.Fatal(err)
+	}
+	up := make(chan struct{})
+	deleted := make(chan struct{})
+	cs.PrependReactor("delete", "pods", func(act k8stesting.Action) (bool, runtime.Object, error) {
+		select {
+		case <-up:
+			pre := act.(k8stesting.DeleteAction).GetDeleteOptions().Preconditions
+			if pre != nil && pre.UID != nil && string(*pre.UID) == m.UID {
+				close(deleted)
+			}
+			return true, nil, nil
+		default:
+			return true, nil, apierrors.NewServiceUnavailable("unavailable")
+		}
+	})
+	finish(errSourceLeftSuspended)
+	close(up)
+	select {
+	case <-deleted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("no UID-bound retry after the group reply")
+	}
+}
