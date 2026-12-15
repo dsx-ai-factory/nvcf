@@ -1586,6 +1586,11 @@ func (c *criuAutoRestorer) identityBeforeRestore(ctx, keep context.Context, key 
 			check, cancel := context.WithTimeout(keep, time.Duration(id.TTL)*time.Second)
 			defer cancel()
 			live, readErr := c.a.holderAlive(check, holderOf(holder))
+			if !live && readErr == nil {
+				// One transient NotFound must not revoke a serving
+				// worker's lease. Confirm absence in the same budget.
+				live, readErr = c.a.holderAlive(check, holderOf(holder))
+			}
 			return live || readErr != nil
 		}
 	}
