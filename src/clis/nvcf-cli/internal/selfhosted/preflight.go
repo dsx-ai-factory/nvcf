@@ -328,20 +328,26 @@ func preferredDirLookPath(preferredDir string, fallback func(string) (string, er
 	}
 }
 
-// usablePreferredBinary reports whether candidate is an executable regular
-// file that resolves inside preferredDir and that neither it nor the
-// directory can be modified by other local users: group- or world-writable
-// entries are rejected. Otherwise preflight falls back to the host PATH
-// rather than executing it.
 // writableByOthers is the group and world write permission.
 const writableByOthers = 0o022
 
+// usablePreferredBinary reports whether candidate is an executable regular
+// file that resolves inside preferredDir and that no other local user can
+// replace. The file and every directory from bin/ down to it must not be
+// group- or world-writable. Every directory above bin/, up to the root, must
+// not let another user replace an entry: group- or world-writable is allowed
+// only with the sticky bit, as on /tmp. Otherwise preflight falls back to the
+// host PATH rather than executing it.
 func usablePreferredBinary(preferredDir, candidate string) bool {
-	dirInfo, err := os.Stat(preferredDir)
-	if err != nil || !dirInfo.IsDir() || dirInfo.Mode().Perm()&writableByOthers != 0 {
+	absDir, err := filepath.Abs(preferredDir)
+	if err != nil {
 		return false
 	}
-	resolvedDir, err := filepath.EvalSymlinks(preferredDir)
+	dirInfo, err := os.Stat(absDir)
+	if err != nil || !dirInfo.IsDir() {
+		return false
+	}
+	resolvedDir, err := filepath.EvalSymlinks(absDir)
 	if err != nil {
 		return false
 	}
@@ -358,7 +364,35 @@ func usablePreferredBinary(preferredDir, candidate string) bool {
 		return false
 	}
 	perm := info.Mode().Perm()
-	return perm&0o111 != 0 && perm&writableByOthers == 0
+	if perm&0o111 == 0 || perm&writableByOthers != 0 {
+		return false
+	}
+	return safeDirChain(filepath.Dir(resolved), resolvedDir) && safeDirChain(absDir, absDir)
+}
+
+// safeDirChain walks from dir up to the root. Directories at or below binDir
+// must not be group- or world-writable; directories above it may be only with
+// the sticky bit, which stops other users from replacing entries.
+func safeDirChain(dir, binDir string) bool {
+	for {
+		info, err := os.Stat(dir)
+		if err != nil {
+			return false
+		}
+		mode := info.Mode()
+		if mode.Perm()&writableByOthers != 0 {
+			rel, err := filepath.Rel(binDir, dir)
+			insideBin := err == nil && filepath.IsLocal(rel)
+			if insideBin || mode&os.ModeSticky == 0 {
+				return false
+			}
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return true
+		}
+		dir = parent
+	}
 }
 
 // Role selects which subset of pre-flight checks runs. Roles are not mutually

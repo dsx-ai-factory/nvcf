@@ -272,6 +272,41 @@ func TestDefaultToolsWithPreferredDirRejectsUnsafeBinaries(t *testing.T) {
 		assert.Equal(t, fallbackHelm, helmLookPath(t, binDir))
 	})
 
+	// newStackBin creates <tmp>/stack/bin with a safe helm and returns the
+	// stack and bin directories.
+	newStackBin := func(t *testing.T) (string, string) {
+		t.Helper()
+		stack := filepath.Join(t.TempDir(), "stack")
+		binDir := filepath.Join(stack, "bin")
+		require.NoError(t, os.MkdirAll(binDir, 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(binDir, "helm"), []byte("#!/bin/sh\n"), 0o755))
+		return stack, binDir
+	}
+
+	t.Run("group_writable_parent_of_bin", func(t *testing.T) {
+		stack, binDir := newStackBin(t)
+		require.NoError(t, os.Chmod(stack, 0o775))
+		assert.Equal(t, fallbackHelm, helmLookPath(t, binDir))
+	})
+
+	t.Run("sticky_world_writable_parent_of_bin", func(t *testing.T) {
+		stack, binDir := newStackBin(t)
+		require.NoError(t, os.Chmod(stack, 0o777|os.ModeSticky))
+		assert.Equal(t, filepath.Join(binDir, "helm"), helmLookPath(t, binDir))
+	})
+
+	t.Run("group_writable_directory_inside_bin", func(t *testing.T) {
+		_, binDir := newStackBin(t)
+		sub := filepath.Join(binDir, "versions")
+		require.NoError(t, os.Mkdir(sub, 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(sub, "helm-3.16.0"), []byte("#!/bin/sh\n"), 0o755))
+		require.NoError(t, os.Remove(filepath.Join(binDir, "helm")))
+		require.NoError(t, os.Symlink(filepath.Join("versions", "helm-3.16.0"), filepath.Join(binDir, "helm")))
+		require.Equal(t, filepath.Join(binDir, "helm"), helmLookPath(t, binDir), "a safe internal symlink is used")
+		require.NoError(t, os.Chmod(sub, 0o775))
+		assert.Equal(t, fallbackHelm, helmLookPath(t, binDir))
+	})
+
 	t.Run("symlink_outside_directory", func(t *testing.T) {
 		outside := filepath.Join(t.TempDir(), "helm")
 		require.NoError(t, os.WriteFile(outside, []byte("#!/bin/sh\n"), 0o755))
