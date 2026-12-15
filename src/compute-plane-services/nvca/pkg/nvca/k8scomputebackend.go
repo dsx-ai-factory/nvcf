@@ -1877,7 +1877,7 @@ func (c K8sComputeBackend) GetICMSRequestUpdatesForCreatePodRequest(ctx context.
 		failureCategory := workloadtypes.FailureCategoryNone
 		if m := nvcametrics.FromContext(ctx); m != nil {
 			if needsPurge {
-				failureCategory = nvcametrics.ICMSInstanceStateToFailureCategory(tc)
+				failureCategory = c.purgeFailureCategory(tc, p.Status)
 				m.RecordWorkloadStatus(
 					workloadtypes.WorkloadTypeContainer,
 					nvcametrics.ActionToWorkloadKind(req.Spec.Action),
@@ -1894,7 +1894,7 @@ func (c K8sComputeBackend) GetICMSRequestUpdatesForCreatePodRequest(ctx context.
 				)
 			}
 		} else if needsPurge {
-			failureCategory = nvcametrics.ICMSInstanceStateToFailureCategory(tc)
+			failureCategory = c.purgeFailureCategory(tc, p.Status)
 		}
 
 		return types.ICMSRequestUpdateInfo{
