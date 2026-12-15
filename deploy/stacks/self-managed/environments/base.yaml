@@ -207,8 +207,8 @@ api:
   # global.workerEndpoints.essServiceURL. In split-plane deployments that value
   # is the public ESS URL for remote workers, so set this to the in-cluster
   # ess-api Service to keep control-plane ESS calls off the public edge, e.g.
-  # http://ess-api.ess.svc.cluster.local:8080. Function workers still get
-  # essServiceURL, through NVCF_ESS_WORKER_BASE_URL.
+  # http://ess-api.ess.svc.cluster.local:8080. The worker alias
+  # (NVCF_ESS_WORKER_BASE_URL) stays on essServiceURL.
   essBaseURL: ""
   remoteConfig:
     configData: {}

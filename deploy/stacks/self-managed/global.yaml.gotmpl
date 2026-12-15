@@ -1198,7 +1198,7 @@ api:
   {{- $_ := set $apiEnv "NVCF_NATS_WORKER_URL" . }}
   {{- end }}
   {{- with $essWorkerBaseURL }}
-  {{- /* Worker-facing ESS URL: the API sends it to function workers as ESS_FQDN. */}}
+  {{- /* Keep the legacy worker alias until all API builds consume nvcf.ess.base-url directly. */}}
   {{- $_ := set $apiEnv "NVCF_ESS_WORKER_BASE_URL" . }}
   {{- end }}
   {{- with $essApiBaseURL }}
