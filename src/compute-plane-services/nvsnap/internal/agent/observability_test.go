@@ -161,15 +161,15 @@ func TestDriveTeardownRecordsItsOutcome(t *testing.T) {
 	// first) and which the driver does not count as a deadline (reported
 	// separately as a product race, review of 2de5a983d). Racing
 	// RemoveAll against the poll failed this test about one run in 15.
-	go func() {
+	go func(workDir string) {
 		time.Sleep(200 * time.Millisecond)
-		gone := dir + ".removed"
-		if err := os.Rename(dir, gone); err != nil {
+		gone := workDir + ".removed"
+		if err := os.Rename(workDir, gone); err != nil {
 			t.Errorf("remove the work dir: %v", err)
 			return
 		}
 		_ = os.RemoveAll(gone)
-	}()
+	}(dir)
 	c.driveTeardown(t.Context(), self, logrus.NewEntry(quietLog()))
 	if got := outcome(metrics.TeardownDeadline) - deadline; got != 1 {
 		t.Fatalf("a rank killed with its work dir removed: deadline teardowns +%v, want +1", got)
