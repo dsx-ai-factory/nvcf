@@ -3753,17 +3753,14 @@ static int signal_holder(const int *pids, int n, int sig, unsigned timeout_s, in
         set_result("refused", "unknown", e == ENOENT ? "holder" : "state");
         return -1;
     }
-    int r = -1;
-    for (int i = 0; i < 8; i++)
-        if ((r = flock(fd, LOCK_EX | LOCK_NB)) == 0 || errno != EINTR) break;
-    if (r != 0) {
+    if (try_state_lock(fd) != 0) {
         int e = errno;
         close(fd);
         fprintf(stderr, "cannot lock holder marker %s: %s\n", path, strerror(e));
         set_result("refused", "unknown", e == EWOULDBLOCK ? "busy" : "internal");
         return -1;
     }
-    r = signal_holder_locked(pids, sig, timeout_s, vh, vhs);
+    int r = signal_holder_locked(pids, sig, timeout_s, vh, vhs);
     close(fd);
     return r;
 }
