@@ -261,3 +261,58 @@ func TestICMSKeyBinding_DerivesFromAPIURL(t *testing.T) {
 	c := &Config{ClientID: "acct", BaseHTTPURL: "https://api.example:8443"}
 	assert.Equal(t, KeyBinding("acct", "https://sis.example:8443", ""), ICMSKeyBinding(c))
 }
+
+// Every destination a client sends a saved credential to must be part of that
+// credential's binding: changing it must change the binding, so the saved
+// credential is not loaded for the new destination.
+func TestBindingsCoverEveryDestinationOfTheirCredential(t *testing.T) {
+	t.Setenv("NVCF_ICMS_URL", "")
+	base := func() *Config {
+		return &Config{
+			ClientID:    "acct",
+			BaseHTTPURL: "https://api.example", APIHost: "api.host",
+			BaseInvokeURL: "https://invoke.example", InvokeHost: "invoke.host",
+			BaseGRPCURL: "grpc.example:443",
+			BaseNVCTURL: "https://tasks.example", NVCTHost: "tasks.host",
+			ICMSURL: "https://sis.example", ICMSHost: "sis.host",
+			APIKeysServiceURL: "https://keys.example", APIKeysHost: "keys.host",
+		}
+	}
+	destinations := map[string]func(*Config){
+		"account":      func(c *Config) { c.ClientID = "other" },
+		"API URL":      func(c *Config) { c.BaseHTTPURL = "https://api.other" },
+		"API host":     func(c *Config) { c.APIHost = "other" },
+		"invoke URL":   func(c *Config) { c.BaseInvokeURL = "https://invoke.other" },
+		"invoke host":  func(c *Config) { c.InvokeHost = "other" },
+		"gRPC URL":     func(c *Config) { c.BaseGRPCURL = "grpc.other:443" },
+		"NVCT URL":     func(c *Config) { c.BaseNVCTURL = "https://tasks.other" },
+		"NVCT host":    func(c *Config) { c.NVCTHost = "other" },
+		"ICMS URL":     func(c *Config) { c.ICMSURL = "https://sis.other" },
+		"ICMS host":    func(c *Config) { c.ICMSHost = "other" },
+		"API Keys URL": func(c *Config) { c.APIKeysServiceURL = "https://keys.other" },
+		"API Keys host": func(c *Config) {
+			c.APIKeysHost = "other"
+		},
+	}
+	for _, tc := range []struct {
+		credential string
+		binding    func(*Config) string
+		sentTo     []string
+	}{
+		{"function API key", FunctionKeyBinding, []string{"account", "API URL", "API host", "invoke URL", "invoke host", "gRPC URL"}},
+		{"admin token", AdminTokenBinding, []string{"account", "API URL", "API host", "invoke URL", "invoke host",
+			"NVCT URL", "NVCT host", "ICMS URL", "ICMS host", "API Keys URL", "API Keys host"}},
+		{"task API key", TaskKeyBinding, []string{"account", "NVCT URL", "NVCT host"}},
+		{"ICMS API key", ICMSKeyBinding, []string{"account", "ICMS URL", "ICMS host"}},
+		// Derived from the API URL when event_ledger_url is not set.
+		{"Event Ledger API key", EventLedgerKeyBinding, []string{"account", "API URL"}},
+	} {
+		for _, dest := range tc.sentTo {
+			t.Run(tc.credential+"/"+dest, func(t *testing.T) {
+				moved := base()
+				destinations[dest](moved)
+				assert.NotEqual(t, tc.binding(base()), tc.binding(moved))
+			})
+		}
+	}
+}
