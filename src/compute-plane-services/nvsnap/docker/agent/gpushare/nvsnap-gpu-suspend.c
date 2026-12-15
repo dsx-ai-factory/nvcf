@@ -1590,9 +1590,21 @@ static int local_exchange(const int *pids, int n, char *remap, size_t len)
     char rep[GPUSHARE_REPLY_MAX];
     int any = 0;
     for (int i = 0; i < n && !any; i++) {
-        int d = 0;
-        any = ctl_rep(pids[i], "ibv", rep, sizeof(rep), 1) == 0 && sscanf(rep, "ok ibv %d", &d) == 1 && d > 0;
-        any = any || (ctl_rep(pids[i], "ucx", rep, sizeof(rep), 1) == 0 && sscanf(rep, "ok ucx %d", &d) == 1 && d > 0);
+        /* Skip an absent shim and commands an older shim lacks.
+         * A failed count must not let a rank resume without its map. */
+        const char *probes[] = { "ibv", "ucx" };
+        for (int k = 0; k < 2 && !any; k++) {
+            int r = ctl_rep(pids[i], probes[k], rep, sizeof(rep), 1);
+            if (r == 1) break;
+            if (r == -3) continue;
+            char kind[4];
+            int d;
+            if (r < 0 || sscanf(rep, "ok %3s %d", kind, &d) != 2 || strcmp(kind, probes[k]) || d < 0) {
+                fprintf(stderr, "pid=%d: cannot determine whether %s needs a local exchange\n", pids[i], probes[k]);
+                return -1;
+            }
+            any = d > 0;
+        }
     }
     if (!any) return 0;
     char path[64];
@@ -1639,19 +1651,34 @@ static int fabric_exchange(const int *pids, int n, char *remap, size_t len)
         snprintf(name, sizeof(name), "out.%d", pids[i]);
         snprintf(part, sizeof(part), "%s/%s", fabric_dir, name);
         snprintf(cmd, sizeof(cmd), "fabmap %s", part);
-        if (ctl(pids[i], cmd) < 0) {
+        int r = ctl(pids[i], cmd);
+        if (r == 1) continue;  /* no control socket, no part */
+        if (!r) {
+            /* Even a rank with zero rows writes a regular file. Never
+             * publish a partial exchange, or block on a substituted FIFO. */
+            int pfd = openat(dfd, name, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
+            struct stat st;
+            FILE *f = pfd >= 0 && !fstat(pfd, &st) && S_ISREG(st.st_mode) ? fdopen(pfd, "r") : NULL;
+            if (!f) {
+                if (pfd >= 0) close(pfd);
+                r = -1;
+            } else {
+                while (fgets(line, sizeof(line), f)) {
+                    if (fputs(line, o) == EOF) { r = -1; break; }
+                    nh += strchr(line, '\n') != NULL;
+                }
+                if (ferror(f) || !feof(f) || ferror(o)) r = -1;
+                if (fclose(f)) r = -1;
+            }
+            if (r) fprintf(stderr, "cannot copy the complete fabric map from %s\n", part);
+        }
+        unlinkat(dfd, name, 0);
+        if (r < 0) {
             fclose(o);
-            unlinkat(dfd, name, 0);
             unlinkat(dfd, "out.tmp", 0);
             close(dfd);
             return -1;
         }
-        int pfd = openat(dfd, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-        FILE *f = pfd < 0 ? NULL : fdopen(pfd, "r");
-        if (!f && pfd >= 0) close(pfd);
-        while (f && fgets(line, sizeof(line), f)) { fputs(line, o); nh++; }
-        if (f) fclose(f);
-        unlinkat(dfd, name, 0);
     }
     int r = fclose(o) != 0 || renameat(dfd, "out.tmp", dfd, "out") != 0 ? -1 : 0;
     if (r < 0) fprintf(stderr, "%s: %s\n", out, strerror(errno)), unlinkat(dfd, "out.tmp", 0);
