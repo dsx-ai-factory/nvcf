@@ -55,6 +55,9 @@ type restoreRecord struct {
 	// could not be disposed of yet (failRestored). A later event, or the
 	// next agent, retries only the disposal.
 	Failed bool `json:"failed,omitempty"`
+	// UnmarkedFailure identifies a failed disposal before publication.
+	// A failed record alone can also belong to a published worker.
+	UnmarkedFailure bool `json:"unmarkedFailure,omitempty"`
 }
 
 // restoreRecordPaths are the copies of pod uid's record (recoveryRecords).

@@ -49,6 +49,8 @@ type restoredRef struct {
 	// failed: a lone restore whose failure is recorded already, its
 	// placeholder not yet disposed of (restoreRecord.Failed).
 	failed bool
+	// unmarked identifies a restart proven while the mark was pending.
+	unmarked bool
 }
 
 // restoredBy returns what the agent restored into pod, or false when it
@@ -253,6 +255,7 @@ func (c *criuAutoRestorer) disposeFailedRestored(ctx context.Context, pod *corev
 	if !c.a.disposeFailedPlaceholder(ctx, pod.Namespace, pod.Name, pod.UID, container, log) {
 		if rec, ok := c.restoredRecordOf(pod.UID); ok && !rec.Failed {
 			rec.Failed = true
+			rec.UnmarkedFailure = ref.unmarked
 			if err := c.recordRestore(pod.UID, rec); err != nil {
 				log.WithError(err).Error("CRIU restore: cannot mark the restore record failed; the failure may be recorded again")
 			}

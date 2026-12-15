@@ -349,7 +349,7 @@ func (c *criuAutoRestorer) retryLoneMark(ctx context.Context, uid types.UID, m *
 		revisit()
 		return
 	}
-	if rec != m.record {
+	if rec != m.record || rec.Failed && !rec.UnmarkedFailure {
 		return
 	}
 	p, err := c.a.kubeClient.CoreV1().Pods(rec.Namespace).Get(ctx, rec.Pod, metav1.GetOptions{})
@@ -374,11 +374,11 @@ func (c *criuAutoRestorer) retryLoneMark(ctx context.Context, uid types.UID, m *
 		// A new idle container on this same pod has no restored
 		// engine. A marked pod is checked by considerRestored.
 		if rec.Failed || restartedAfter(p, rec.Container, m.at) {
-			c.failRestored(ctx, p, restoredRef{container: rec.Container, checkpoint: rec.Checkpoint, failed: rec.Failed},
+			c.failRestored(ctx, p, restoredRef{container: rec.Container, checkpoint: rec.Checkpoint, failed: rec.Failed, unmarked: true},
 				fmt.Errorf("container %s restarted after the restore", rec.Container))
 			// A failed disposal retains this record. The unmarked pod
 			// gets no engine watch, so retry only that disposal here.
-			rec.Failed = true
+			rec.Failed, rec.UnmarkedFailure = true, true
 			if failed, ok := c.restoredRecordOf(uid); ok && failed == rec {
 				c.attempted.CompareAndSwap(uid, struct{}{}, &pendingLoneMark{record: rec, group: m.group})
 			}
@@ -419,9 +419,9 @@ func (c *criuAutoRestorer) restore(ctx context.Context, ns, pod string, uid type
 	// the placeholder. A recorded restore is revisited only if the
 	// live pod still needs publication, as after an agent restart.
 	if rec, recorded := c.restoredRecordOf(uid); recorded {
-		// A failed record survives restart when disposal was interrupted.
+		// Only an unmarked disposal bypasses normal startup recovery.
 		// Never replay restore or publication for that UID.
-		if rec.Failed {
+		if rec.Failed && rec.UnmarkedFailure {
 			if rec.Namespace == ns && rec.Pod == pod && rec.Container == container && rec.Checkpoint == id {
 				c.retryLoneMark(rctx, uid, &pendingLoneMark{record: rec, group: groupKey})
 			}
