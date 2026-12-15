@@ -212,6 +212,8 @@ func TestLoggerPreservesSecretArgumentBoundaries(t *testing.T) {
 	}{
 		{"argv", []string{"--token=x " + canary, "--user", "alice"}},
 		{"argv empty equals", []string{"--token=", canary}},
+		{"spaced assignment after flag", "--no-auth password = " + canary},
+		{"separated quoted flow flag", "[ --token=\n \"--token\", \"" + canary + "\"]"},
 		{"padded argv flag", []string{" --token\n", canary}},
 		{"flag after equals", "x=--token " + canary},
 		{"flag after colon", "args:--token " + canary},
