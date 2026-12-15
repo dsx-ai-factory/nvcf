@@ -125,6 +125,17 @@ func (a *Agent) trackDumpSource(ctx context.Context, m captureMarker, grouped bo
 		defer cancel()
 		if err := a.deletePodRetrying(dctx, m.Namespace, m.Pod, types.UID(m.UID)); err != nil {
 			log.WithError(err).Error("capture: cannot replace unusable source, retaining disposal marker")
+			if grouped {
+				// Do not hold up the driver's abort. Retry the same UID for
+				// the full delete budget. A late completion must never
+				// clear a subsequent operation's marker. Restart recovery
+				// retires the old marker on NotFound or UID conflict.
+				go func() {
+					if retryErr := a.deletePodRetrying(context.Background(), m.Namespace, m.Pod, types.UID(m.UID)); retryErr != nil {
+						log.WithError(retryErr).Error("capture: source disposal retry exhausted")
+					}
+				}()
+			}
 			return
 		}
 		clearMarker()
@@ -160,8 +171,14 @@ func (a *Agent) markCapturing(m captureMarker) (func(), error) {
 			return nil, fmt.Errorf("read existing capture marker: %w", err)
 		}
 		var prev captureMarker
-		if json.Unmarshal(b, &prev) == nil && prev.UID == m.UID && prev.Boot == m.Boot && prev.State == markerDispose {
+		if json.Unmarshal(b, &prev) != nil || prev.UID != m.UID {
+			continue
+		}
+		if prev.State == markerDispose && prev.Boot == m.Boot {
 			return nil, fmt.Errorf("capture marker: disposal pending for pod %s", m.UID)
+		}
+		if prev.State == markerCapturing && prev.Epoch == m.Epoch {
+			return nil, fmt.Errorf("capture marker: pod %s already has an active operation", m.UID)
 		}
 	}
 	// end retires the marker: every copy says done first, and the copies
@@ -487,6 +504,9 @@ func (a *Agent) deletePodRetrying(ctx context.Context, ns, name string, uid type
 		opts.Preconditions = &metav1.Preconditions{UID: &uid}
 	}
 	b := deleteRetryBounds()
+	// The retry loop alone cannot bound a blocked API request.
+	ctx, cancel := context.WithTimeout(ctx, b.total)
+	defer cancel()
 	return retryUntil(ctx, b.first, b.max, b.total, func() (bool, error) {
 		err := a.kubeClient.CoreV1().Pods(ns).Delete(ctx, name, opts)
 		if err == nil || apierrors.IsNotFound(err) || apierrors.IsConflict(err) {
