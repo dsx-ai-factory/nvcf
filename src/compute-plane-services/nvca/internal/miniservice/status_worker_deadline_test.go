@@ -926,19 +926,6 @@ func TestDoStatusByWorkerReadiness_FailsOnWorkerPodTerminalStatus(t *testing.T) 
 		}}
 		return pod
 	}
-	errorEvent := &corev1.Event{
-		ObjectMeta: metav1.ObjectMeta{Name: "utils-error", Namespace: deadlineTestNamespace},
-		InvolvedObject: corev1.ObjectReference{
-			APIVersion: "v1",
-			Kind:       "Pod",
-			Name:       common.UtilsPodName,
-			Namespace:  deadlineTestNamespace,
-		},
-		Type:    corev1.EventTypeWarning,
-		Reason:  "Failed",
-		Message: `pods "utils" is forbidden: violates PodSecurity "restricted:latest"`,
-	}
-
 	tests := []struct {
 		name        string
 		check       statusCheck
@@ -978,14 +965,6 @@ func TestDoStatusByWorkerReadiness_FailsOnWorkerPodTerminalStatus(t *testing.T) 
 			check:       statusCheck{pods: []*corev1.Pod{initStuck()}},
 			wantMessage: "ContainerStuckAfterThreshold",
 		},
-		{
-			name: "terminal error event",
-			check: statusCheck{
-				pods:    []*corev1.Pod{notReadyUtilsPod(corev1.RestartPolicyAlways, started, now.Add(-time.Minute))},
-				objects: []client.Object{errorEvent},
-			},
-			wantMessage: terminalErrorEventReason,
-		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -1002,6 +981,67 @@ func TestDoStatusByWorkerReadiness_FailsOnWorkerPodTerminalStatus(t *testing.T) 
 			assert.Equal(t, "WorkerTerminalBadState", cond.Reason)
 			assert.Contains(t, cond.Message, tt.wantMessage)
 			assert.NotEqual(t, v1alpha1.MiniServiceStarting, ms.Status.Phase)
+		})
+	}
+}
+
+// TestDoStatusByWorkerReadiness_ReportsErrorEventsWithoutFailing checks that an error event on the utils pod, which
+// can be left over from a problem that resolved, is reported but does not fail a worker that is within its
+// allowance. The worker keeps its own deadline.
+func TestDoStatusByWorkerReadiness_ReportsErrorEventsWithoutFailing(t *testing.T) {
+	timeConfig := (&nvcak8sutil.TimeConfig{}).Complete()
+	now := time.Now()
+	// A mount error from before the init containers completed.
+	resolvedMountError := &corev1.Event{
+		ObjectMeta: metav1.ObjectMeta{Name: "utils-mount-error", Namespace: deadlineTestNamespace},
+		InvolvedObject: corev1.ObjectReference{
+			APIVersion: "v1",
+			Kind:       "Pod",
+			Name:       common.UtilsPodName,
+			Namespace:  deadlineTestNamespace,
+		},
+		Type:   corev1.EventTypeWarning,
+		Reason: "FailedMount",
+		Message: `MountVolume.SetUp failed for volume "secrets" : secrets "worker-secrets" is forbidden: ` +
+			`no relationship found between node 'node-1' and this object`,
+	}
+
+	tests := []struct {
+		name        string
+		pod         *corev1.Pod
+		wantRequeue time.Duration
+	}{
+		{
+			name: "worker warming up within its startup allowance",
+			pod: notReadyUtilsPod(corev1.RestartPolicyAlways,
+				now.Add(-10*time.Minute), now.Add(-10*time.Minute)),
+			wantRequeue: timeConfig.WorkerStartupTimeout - 10*time.Minute,
+		},
+		{
+			name: "worker not ready within its degradation period",
+			pod: notReadyUtilsPod(corev1.RestartPolicyAlways,
+				now.Add(-time.Hour), now.Add(-5*time.Minute)),
+			wantRequeue: timeConfig.WorkerDegradationTimeout - 5*time.Minute,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			check := statusCheck{
+				workerReadiness: true,
+				now:             now,
+				pods:            []*corev1.Pod{tt.pod},
+				objects:         []client.Object{resolvedMountError},
+			}
+			ms, res, err := check.run(t)
+			require.NoError(t, err)
+			assert.Equal(t, v1alpha1.MiniServiceStarting, ms.Status.Phase)
+			assertRequeueNear(t, tt.wantRequeue, res)
+
+			cond := meta.FindStatusCondition(ms.Status.Conditions, v1alpha1.MiniServiceConditionWorkersHealthy)
+			require.NotNil(t, cond)
+			assert.Equal(t, v1alpha1.MiniServiceStatusReasonWaitingObjectReadiness, cond.Reason)
+			assert.Contains(t, cond.Message, "no relationship found between node", "the event is reported")
+			assert.NotContains(t, cond.Message, terminalErrorEventReason)
 		})
 	}
 }

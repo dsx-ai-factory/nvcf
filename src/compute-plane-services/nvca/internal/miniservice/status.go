@@ -500,10 +500,12 @@ func (r *Reconciler) doStatusByWorkerReadiness(
 		return reconcile.Result{}, rerr
 	}
 
-	utilsStatus, err := r.checkPodStatus(ctx, utilsPod, icmsReq)
-	if err != nil {
-		return reconcile.Result{}, errors.Join(append(serrs, err)...)
-	}
+	// The worker's health follows the utils pod's current state. Its error events are reported, but do not fail the
+	// worker: they are not time filtered or matched by UID, so they can be left over from a problem that resolved,
+	// like a mount error before the init containers completed, or from an earlier pod with the same name.
+	utilsStatus := getPodStatus(utilsPod, r.K8sTimeConfig, getPodSchedulingTimeout(ctx, icmsReq, r.K8sTimeConfig))
+	utilsStatus.Object = utilsPod
+	utilsStatus.AbnormalEvents, _ = r.getUnexpectedEventsForObject(ctx, utilsPod)
 
 	// The worker container has no status until the kubelet starts the pod, for example while it is not scheduled.
 	// Such a worker is not ready yet.
@@ -548,8 +550,8 @@ func (r *Reconciler) doStatusByWorkerReadiness(
 			workerIssueReasons = append(workerIssueReasons, "WorkerImagePullIssues")
 		}
 	}
-	// A terminal status that names no container, like PodFailed, PodStuckScheduling, or an error event, applies to
-	// the whole worker pod. One that names only other containers does not affect the worker.
+	// A terminal status that names no container, like PodFailed or PodStuckScheduling, applies to the whole worker
+	// pod. One that names only other containers does not affect the worker.
 	if utilsStatus.TerminalBad && !namesAnyContainer(utilsStatus.AdditionalPodStatus) {
 		workerIssueReasons = append(workerIssueReasons, "WorkerPodTerminalBadState")
 	}
