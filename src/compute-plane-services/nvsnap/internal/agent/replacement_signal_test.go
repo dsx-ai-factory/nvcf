@@ -33,7 +33,7 @@ func TestPostCheckpointKeepsTheReplacementSignal(t *testing.T) {
 		"wrapped":   errors.Join(errors.New("criu-v2 pid-namespace dump"), errSourceLeftLocked),
 	} {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			writeFailure(w, http.StatusInternalServerError, report.FailureOf(cause, codeCaptureFailed))
+			writeFailure(w, http.StatusInternalServerError, checkpointFailure(cause))
 		}))
 		_, err := postCheckpoint(context.Background(), srv.Client(), srv.URL, CheckpointRequest{})
 		srv.Close()
@@ -77,7 +77,7 @@ func TestReplacementSignalNotForged(t *testing.T) {
 // replacedAcrossTheWire is sourceMustBeReplaced of err as a peer reads
 // it: the Failure the agent replies with.
 func replacedAcrossTheWire(err error) bool {
-	return sourceMustBeReplaced(report.FailureOf(err, codeCheckpointFailed).Err())
+	return sourceMustBeReplaced(checkpointFailure(err).Err())
 }
 
 // Inject a real member error at the runtime seam, so the checkpoint
@@ -172,7 +172,7 @@ func TestCheckpointSourceDispositionAcrossWire(t *testing.T) {
 				t.Fatal("bad fixture")
 			}
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-				failErr(w, http.StatusInternalServerError, tc.err, codeCheckpointFailed)
+				writeFailure(w, http.StatusInternalServerError, checkpointFailure(tc.err))
 			}))
 			defer srv.Close()
 			_, err := postCheckpoint(t.Context(), srv.Client(), srv.URL, CheckpointRequest{})

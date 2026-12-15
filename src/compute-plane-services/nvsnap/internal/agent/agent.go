@@ -857,7 +857,7 @@ func (a *Agent) checkpointHandler(w http.ResponseWriter, r *http.Request) {
 		}
 		metrics.CheckpointTotal.WithLabelValues("failed", workload, ns).Inc()
 		a.log.WithError(err).Error("Checkpoint failed")
-		failErr(w, http.StatusInternalServerError, err, codeCheckpointFailed)
+		writeFailure(w, http.StatusInternalServerError, checkpointFailure(err))
 		return
 	}
 

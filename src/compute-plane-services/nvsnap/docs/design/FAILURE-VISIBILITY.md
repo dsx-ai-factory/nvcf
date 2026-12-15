@@ -149,7 +149,10 @@ known failure lines in the tool's output. Output with no known line gives
 `TOOL_EXIT_NONZERO` with the exit status (or `TOOL_KILLED`,
 `TOOL_TIMEOUT`, `TOOL_NOT_STARTED`). `TOOL_RESULT_UNKNOWN` means the GPU
 tool started but the agent could not verify its result, even if the
-process exited with status 0. An error with no code is named by
+process exited with status 0. A checkpoint reply carries one code. When
+rollback fails, the code tells the group driver to replace the source.
+The initial failure stays in the safe detail and log references.
+An error with no code is named by
 the code of the sink's failure, such as `CAPTURE_FAILED`.
 
 A failure's text leads with its codes and adds our own wording, names and
@@ -286,9 +289,11 @@ much was left out (`toollog.MaxBytes`). A decision read from a run's
 output reads the kept bytes as one stream when nothing was left out (a
 line across the 4 MiB join is one line), and never joins across a gap. A
 decision safe only when a line is absent fails safe when the middle was
-left out: a failed suspend whose output lost its middle is taken as one
-whose rollback failed, and its source is replaced (`rollbackFailed`,
-`capture_join_test.go`, `rollback_join_test.go`). The budgets are split:
+left out. A complete final GPU result on stderr, checked against the verb
+and exit status, determines the source state even if an earlier line
+was dropped. Without a trusted result, a failed suspend that lost output
+requires source replacement (`rollbackFailed`, `capture_join_test.go`,
+`rollback_join_test.go`). The budgets are split:
 
 - Kept logs hold at most 256 MiB and 1024 files (`toollog.MaxTotalBytes`,
   `toollog.MaxFiles`). A write past either removes the oldest of them first.

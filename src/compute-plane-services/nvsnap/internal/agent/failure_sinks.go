@@ -127,6 +127,17 @@ func fail(w http.ResponseWriter, status int, code report.Code, detail ...report.
 	writeFailure(w, status, report.Fail(code, detail...))
 }
 
+// checkpointFailure keeps the local replacement decision in the one
+// code the group driver reads. The initial failure can precede a failed
+// rollback in errors.Join. Its safe detail and log references stay intact.
+func checkpointFailure(err error) report.Failure {
+	f := report.FailureOf(err, codeCheckpointFailed)
+	if code := sourceReplacementCode(err); !code.IsZero() {
+		f.Code = code
+	}
+	return f
+}
+
 // failErr answers a request that failed with err (fallback when err names
 // no Code).
 func failErr(w http.ResponseWriter, status int, err error, fallback report.Code) {

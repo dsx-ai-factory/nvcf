@@ -193,8 +193,22 @@ var errSourceLeftLocked = report.Sentinel(codeSourceLeftLocked, report.Msg("criu
 // peer's reply says so by its Code (peerFailure); a source that exited
 // while suspended (markWorkloadExited) is replaced too.
 func sourceMustBeReplaced(err error) bool {
-	return errors.Is(err, errSourceLeftSuspended) || errors.Is(err, errSourceLeftLocked) ||
-		report.HasCode(err, codeWorkloadExitedReplaced)
+	return !sourceReplacementCode(err).IsZero()
+}
+
+// An exited workload can wrap the original suspension failure. Preserve
+// that more specific result across the peer boundary.
+func sourceReplacementCode(err error) report.Code {
+	switch {
+	case report.HasCode(err, codeWorkloadExitedReplaced):
+		return codeWorkloadExitedReplaced
+	case errors.Is(err, errSourceLeftSuspended):
+		return codeSourceLeftSuspended
+	case errors.Is(err, errSourceLeftLocked):
+		return codeSourceLeftLocked
+	default:
+		return report.Code{}
+	}
 }
 
 // runDump runs a CRIU dump (name args...) to its end, under its own
