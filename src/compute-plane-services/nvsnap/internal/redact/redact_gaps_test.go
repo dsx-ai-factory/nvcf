@@ -6,6 +6,7 @@ package redact
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"net/url"
 	"strings"
 	"testing"
@@ -354,6 +355,82 @@ func TestStringAssignmentInObject(t *testing.T) {
 			if got := String(in); got != want || String(got) != want {
 				t.Errorf("String(%q) = %q, want %q", in, got, want)
 			}
+		}
+	}
+}
+
+// Keep the adjacent diagnostic intact at every layer of quoting. An
+// embedded quote followed by a comma is still part of the password.
+func TestEscapedJSON(t *testing.T) {
+	for _, key := range []string{"password", "api_key", "access_token", "Authorization"} {
+		for _, value := range []string{canary, `a\", b;&` + canary, canary + `\\`} {
+			body := func(v string) string { return `{"user":"me","` + key + `": "` + v + `","status":"failed"}` }
+			in, want := body(value), body(Mark)
+			for level := 0; level <= 3; level++ {
+				if got := String(in); got != want || String(got) != want {
+					t.Errorf("level %d, %s got %q, want %q", level, key, got, want)
+				}
+				in, want = fmt.Sprintf("%q", in), fmt.Sprintf("%q", want)
+			}
+		}
+	}
+	for _, in := range []string{
+		`{\"token\":\"` + canary + `\",\"password\":\"` + canary + `\"}`,
+		`body: {\"password\":\"` + canary + ` & more`,
+		`{\"password\":\n  \"` + canary + `\"}`,
+		`{\"token\":123` + canary + `}`,
+		`{"message":"{\"api-key\":\"` + canary + `\"}","n":3}`,
+	} {
+		if got := String(in); strings.Contains(got, canary) || !strings.Contains(got, Mark) || String(got) != got {
+			t.Errorf("input %q, output %q", in, got)
+		}
+	}
+}
+
+func TestLoggerMasksQuotedJSONErrors(t *testing.T) {
+	body := `{"user":"me","password":"` + canary + `","state":"denied"}`
+	for _, f := range []logrus.Formatter{&logrus.TextFormatter{DisableColors: true}, &logrus.JSONFormatter{}} {
+		l := NewLogger()
+		var buf bytes.Buffer
+		l.SetOutput(&buf)
+		l.SetFormatter(f)
+		l.WithError(fmt.Errorf("response %q", body)).WithField("body", fmt.Sprintf("%q", body)).Errorf("reply %q", body)
+		if out := buf.String(); strings.Contains(out, canary) || strings.Count(out, Mark) != 3 || strings.Count(out, "denied") != 3 {
+			t.Errorf("%T failed to mask only the secret fields", f)
+		}
+	}
+}
+
+func TestTruncatedJSONInsideAnotherField(t *testing.T) {
+	// A quoted response may end halfway through a credential. Its
+	// closing delimiter belongs to the surrounding log record. Searching
+	// past it could consume the next key and leave its value exposed.
+	for _, tail := range []string{"", `\\`} {
+		line := `{"msg":"{\"token\":\"truncated` + tail + `","password":"a\"` + canary + `","status":"failed"}`
+		for depth := 0; depth < 4; depth++ {
+			got := String(line + "\nnext event")
+			if strings.Contains(got, canary) || strings.Contains(got, "truncated") ||
+				!strings.HasSuffix(got, "\nnext event") || String(got) != got {
+				t.Errorf("depth %d, tail %q, got %q", depth, tail, got)
+			}
+			line = fmt.Sprintf("%q", line)
+		}
+	}
+}
+
+func TestMixedQuotedCredentials(t *testing.T) {
+	for _, line := range []string{
+		`{"msg":"failure: 'token': 'abc''cut","status":400,"ok":false,"password":"a'` + canary + `"}`,
+		`{"msg":"failure: 'token': 'cut","password":"a'` + canary + `"}`,
+		`{"msg":"{\\'token\\':\\'cut","password":"a\\'` + canary + `"}`,
+		`{'msg':'{\"token\":\"cut','password':'a\"` + canary + `'}`,
+	} {
+		for depth := 0; depth < 4; depth++ {
+			got := String(line + "\nnext event")
+			if strings.Contains(got, canary) || !strings.HasSuffix(got, "\nnext event") || String(got) != got {
+				t.Errorf("depth %d, got %q", depth, got)
+			}
+			line = fmt.Sprintf("%q", line)
 		}
 	}
 }

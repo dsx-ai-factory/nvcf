@@ -114,3 +114,28 @@ func TestProviderRedactsArgv(t *testing.T) {
 		t.Errorf("span arguments %+v", got)
 	}
 }
+
+func TestProviderMasksQuotedJSONErrors(t *testing.T) {
+	exp := tracetest.NewInMemoryExporter()
+	tp := newProvider(exp, resource.Empty())
+	t.Cleanup(func() { _ = tp.Shutdown(context.Background()) })
+	_, span := tp.Tracer(TracerName).Start(context.Background(), "upload")
+	body := `{"user":"me","password":"QzPrivate42","state":"denied"}`
+	err := fmt.Errorf("response %q", body)
+	span.RecordError(err)
+	span.SetStatus(codes.Error, err.Error())
+	span.SetAttributes(attribute.String("body", fmt.Sprintf("%q", err.Error())))
+	span.End()
+	if err := tp.ForceFlush(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	spans := exp.GetSpans()
+	if len(spans) != 1 || len(spans[0].Events) != 1 {
+		t.Fatal("expected a span with one error event")
+	}
+	for _, out := range []string{spans[0].Status.Description, fmt.Sprint(spans[0].Attributes), fmt.Sprint(spans[0].Events[0].Attributes)} {
+		if strings.Contains(out, "QzPrivate42") || !strings.Contains(out, "[REDACTED]") || !strings.Contains(out, "denied") {
+			t.Errorf("exported unexpected response %q", out)
+		}
+	}
+}
