@@ -169,14 +169,17 @@ func NewStateManagerForConfig(configName string) *StateManager {
 	}
 }
 
-// isHomeConfig reports whether configName names a file in homeDir. A bare
-// file name has no directory and is treated as the home configuration.
+// isHomeConfig reports whether configName names a file in homeDir. A
+// relative name is resolved against the working directory, so a bare
+// ".nvcf-cli.yaml" is the home configuration only when the command runs in
+// the home directory. When the working directory cannot be resolved, the
+// file is not treated as the home configuration.
 func isHomeConfig(configName, homeDir string) bool {
-	dir := filepath.Dir(configName)
-	if dir == "." && !filepath.IsAbs(configName) && filepath.Base(configName) == configName {
-		return true
+	abs, err := filepath.Abs(configName)
+	if err != nil {
+		return false
 	}
-	return sameDir(dir, homeDir)
+	return sameDir(filepath.Dir(abs), homeDir)
 }
 
 func sameDir(a, b string) bool {
