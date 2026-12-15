@@ -370,13 +370,7 @@ func TestTreeCopier_TrustedOverlayXattrsDropped(t *testing.T) {
 		t.Errorf("trusted.overlay.* should be dropped on destination")
 	}
 	// user.* SHOULD be present.
-	got, err := xattrGet(dstP, "user.preserved")
-	if err != nil {
-		t.Errorf("user.* xattr should be preserved: %v", err)
-	}
-	if string(got) != "yes" {
-		t.Errorf("user.* value: got %q, want yes", string(got))
-	}
+	assertXattr(t, dstP, "user.preserved", "yes")
 }
 
 func TestTreeCopier_StatsAccurate(t *testing.T) {
@@ -531,6 +525,113 @@ func TestCachedirAliasScanBeforeAndAfterCopy(t *testing.T) {
 			if entries, err := os.ReadDir(dst); err != nil || len(entries) != 0 {
 				t.Errorf("left staged files %v: %v", entries, err)
 			}
+		})
+	}
+}
+
+func assertXattr(t *testing.T, path, name, want string) {
+	t.Helper()
+	buf := make([]byte, len(want))
+	n, err := unix.Lgetxattr(path, name, buf)
+	if err != nil {
+		t.Errorf("read %s from %s: %v", name, path, err)
+	} else if string(buf[:n]) != want {
+		t.Errorf("%s on %s: got %q, want %q", name, path, buf[:n], want)
+	}
+}
+
+func setTestXattr(t *testing.T, path, value string) {
+	t.Helper()
+	err := unix.Setxattr(path, "user.test", []byte(value), 0)
+	if errors.Is(err, unix.ENOTSUP) || errors.Is(err, unix.EPERM) {
+		t.Skipf("user xattrs unavailable: %v", err)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Force a name swap without racing a worker. Using the same name for
+// both paths makes the worker itself unlink and replace the source after
+// opening it. Only the original descriptor still carries the attribute.
+func TestCachedirXattrsFollowOpenFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "file")
+	mustWriteRegular(t, path, "public", 0o600)
+	setTestXattr(t, path, "original")
+	walked, err := os.Lstat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := NewCopier(nil, nil)
+	c.SetCachedir(nil, nil)
+	if err := c.copyRegularTo(path, path, "file", walked, nil); err != nil {
+		t.Fatal(err)
+	}
+	if dst, err := os.Lstat(path); err != nil || os.SameFile(walked, dst) {
+		t.Fatalf("source name was not replaced: %v", err)
+	}
+	assertXattr(t, path, "user.test", "original")
+}
+
+func TestCachedirDirectoryXattrsRejectReplacement(t *testing.T) {
+	for _, replacement := range []string{"symlink", "directory"} {
+		t.Run(replacement, func(t *testing.T) {
+			src := filepath.Join(t.TempDir(), "dir")
+			if err := os.Mkdir(src, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			walked, err := os.Lstat(src)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Rename(src, src+".old"); err != nil {
+				t.Fatal(err)
+			}
+			other := t.TempDir()
+			setTestXattr(t, other, "outside")
+			if replacement == "symlink" {
+				err = os.Symlink(other, src)
+			} else {
+				err = os.Rename(other, src)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			dst := t.TempDir()
+			root, err := os.OpenRoot(dst)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = root.Close() }()
+			c := NewCopier(nil, nil)
+			c.SetCachedir(nil, nil)
+			c.root, c.base = root, "."
+			if err := c.dispatch(t.Context(), nil, src, "dir", walked); err == nil {
+				t.Error("accepted a replacement directory")
+			}
+			if _, err := unix.Lgetxattr(filepath.Join(dst, "dir"), "user.test", nil); !errors.Is(err, unix.ENODATA) && !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("expected no attribute from the replacement, got %v", err)
+			}
+		})
+	}
+}
+
+func TestTreeCopierDirectoryXattrs(t *testing.T) {
+	for _, mode := range []string{"normal", "cachedir"} {
+		t.Run(mode, func(t *testing.T) {
+			src, dst := t.TempDir(), t.TempDir()
+			mustWriteRegular(t, filepath.Join(src, "dir", "file"), "data", 0o600)
+			setTestXattr(t, filepath.Join(src, "dir"), "directory")
+			setTestXattr(t, filepath.Join(src, "dir", "file"), "file")
+			c := NewCopier(nil, nil)
+			if mode == "cachedir" {
+				c.SetCachedir(nil, nil)
+			}
+			if _, _, err := c.Copy(t.Context(), src, dst); err != nil {
+				t.Fatal(err)
+			}
+			assertXattr(t, filepath.Join(dst, "dir"), "user.test", "directory")
+			assertXattr(t, filepath.Join(dst, "dir", "file"), "user.test", "file")
 		})
 	}
 }

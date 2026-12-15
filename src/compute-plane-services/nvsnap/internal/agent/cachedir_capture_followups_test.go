@@ -116,3 +116,45 @@ func TestCachedirCaptureSkipsModulesCache(t *testing.T) {
 		t.Errorf("the module cache is in the capture, or cannot be checked: %v", err)
 	}
 }
+
+// A process pointing at an existing credential can exit before the second
+// check. A later clean sample cannot overrule the refusal under the lock.
+func TestCachedirLockTimeDenialStopsBeforeCopy(t *testing.T) {
+	defer func(r, p string) { cachedirPodsRoot, cachedirProcRoot = r, p }(cachedirPodsRoot, cachedirProcRoot)
+	defer func(w, s time.Duration) { cachedirWarmup, cachedirSettle = w, s }(cachedirWarmup, cachedirSettle)
+	defer func(h func(string)) { afterCachedirClaim = h }(afterCachedirClaim)
+	defer func(h func()) { beforeCachedirWalk = h }(beforeCachedirWalk)
+	cachedirWarmup, cachedirSettle = 0, 0
+	pod := hostilePod(t, nil, func(vol string) {
+		plant(t, filepath.Join(vol, "cache", "torchinductor", "sa.json"), hostileToken)
+	})
+	proc := fakeProcs(t, pod, []string{"TORCHINDUCTOR_CACHE_DIR=/opt/nvsnap/cache/torchinductor"})
+	afterCachedirClaim = func(string) {
+		addFakeProc(t, proc, "101", podCgroup(pod, mainCtr), []string{"GOOGLE_APPLICATION_CREDENTIALS=/opt/nvsnap/cache/torchinductor/sa.json"})
+		mountCachedir(t, proc, "101", pod)
+	}
+	beforeCachedirWalk = func() {
+		t.Error("started copying after a credential denial")
+		if err := os.RemoveAll(filepath.Join(proc, "101")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	a, _ := fallbackAgent(t)
+	ctx := t.Context()
+	key := fnKey(t, a)
+	r := record(criuGroupConfigMapName(key), map[string]string{"state": "failed", "captures": "1", groupAgentBundleKey: fbBundle})
+	if _, err := a.kubeClient.CoreV1().ConfigMaps(a.criuFailedNamespace()).Create(ctx, &r, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	servePod(t, a, pod)
+	again, err := (&criuAutoRestorer{a: a}).captureFallbackRank(ctx, pod)
+	if again || err == nil || !strings.Contains(err.Error(), "GOOGLE_APPLICATION_CREDENTIALS") {
+		t.Errorf("want a credential refusal, got retry=%v err=%v", again, err)
+	}
+	id := webhook.FallbackCaptureID(key, 1)
+	for _, file := range []string{webhook.FallbackCaptureTree, cachedirManifestFile} {
+		if _, statErr := os.Lstat(filepath.Join(a.config.CheckpointDir, id, file)); !errors.Is(statErr, fs.ErrNotExist) {
+			t.Errorf("denied capture left %s: %v", file, statErr)
+		}
+	}
+}
