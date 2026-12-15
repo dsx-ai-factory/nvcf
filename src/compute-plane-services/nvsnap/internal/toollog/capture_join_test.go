@@ -87,3 +87,32 @@ func TestCapture_DroppedMiddleIsNotJoined(t *testing.T) {
 		t.Error("the end's bytes were not found")
 	}
 }
+
+// A short pipe read must not force an extra near-full allocation just
+// before each buffer reaches its limit. Count actual capacity changes
+// instead of measuring process-wide allocations from concurrent tests.
+func TestCaptureGrowthAfterShortReads(t *testing.T) {
+	c := NewCapture(0)
+	w := c.Err()
+	block := make([]byte, 8191)
+	allocated := 0
+	for _, size := range []int{MaxBytes / 2, MaxBytes} {
+		for left := size; left > 0; {
+			head, tail := cap(c.head), cap(c.tail.b)
+			n, err := w.Write(block[:min(left, len(block))])
+			if err != nil || n == 0 {
+				t.Fatalf("capture wrote %d bytes: %v", n, err)
+			}
+			left -= n
+			if cap(c.head) != head {
+				allocated += cap(c.head)
+			}
+			if cap(c.tail.b) != tail {
+				allocated += cap(c.tail.b)
+			}
+		}
+	}
+	if allocated > 4*MaxBytes {
+		t.Fatalf("allocated %d bytes for a capture bounded at %d", allocated, MaxBytes)
+	}
+}
