@@ -1030,10 +1030,12 @@ rollback.
   `/proc` reads are numbers there too, and it writes no log (fd 2 there is
   not the app's stderr). It is waited for 2 min at most; `quiesce` and
   `void` wait for it as for a sender (below), then answer busy. Releasing the import drops the
-  keeper's reference. With no keeper (broken, a refused handoff, a fork
-  child), nothing is kept: the import has no known exporter and `quiesce`
-  refuses it (`err import of handle ... has no known exporter (the keeper
-  holds no copy of its fd to ask with)`). `kcmp` being denied changes
+  keeper's reference. If the keeper is broken, `quiesce` refuses before
+  checking individual imports. A failed handoff leaves a live import
+  with no known exporter marked as `unkept` (below). If neither check
+  refused it and the keeper has no copy to query, `quiesce` reports
+  `err import of handle ... has no known exporter (the keeper
+  holds no copy of its fd to ask with)`. `kcmp` being denied changes
   none of this, and the app's fd count is the same with or without it. Accepted limits, all needing an app
   thread that closes a number it does not own (R1' above): between the number's
   creation in the shim and the keeper's copy, such a thread could close it
@@ -1076,7 +1078,8 @@ rollback.
   closing (it is refused at once instead of waited for), no memory or
   thread for a sender, a sender that did not answer within 2 s, or a
   sender whose socket or send fails in its copy of the app's table
-  (`EMFILE`, `ENFILE`, `ENOMEM`: the app's table was full at that moment).
+  (`EMFILE` for the sender's descriptor limit, `ENFILE` for the system-wide
+  open-file limit or `ENOMEM` for insufficient memory).
   While that object lives, `quiesce` and the `void 0` probe refuse,
   naming it (`err unkept export (id N): its fd's handoff to the keeper
   failed (...)`, `err unkept import of handle N: ...`, `err unkept verbs
