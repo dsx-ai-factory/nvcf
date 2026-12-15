@@ -3201,7 +3201,13 @@ EXPORT int nvsnap_ibv_map(FILE *fp)
             for (int i = 0; i < n_qps && !used; i++) used = map_gid(qps[i]) == e;
             if (!pend && !used) continue;
             struct sent x = { c, e, pend };
-            PUSHP(sent, n_sent, x);
+            if (PUSHP(sent, n_sent, x)) {
+                /* A missing row would let the peer use an untranslated
+                 * GID and QPN. Nothing has been written to fp yet. */
+                free(sent);
+                omu_unlock_log();
+                return -ENOMEM;
+            }
         }
     }
     /* One port row per old GID: entries that shared it before (RoCE v1
