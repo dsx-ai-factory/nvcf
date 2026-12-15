@@ -212,7 +212,9 @@ var ErrNotLeader = errors.New("no matching election leader")
 // The Lease resourceVersion protects a replacement election.
 func (e *LeaseElector) ExpireRefused(ctx context.Context, pod *corev1.Pod, hash string) error {
 	transient := func(err error) bool {
-		return apierrors.IsConflict(err) || apierrors.IsServiceUnavailable(err) || apierrors.IsServerTimeout(err) || apierrors.IsTimeout(err) || apierrors.IsTooManyRequests(err)
+		// A bind can land despite a lost reply. A single stale NotFound
+		// on re-read must not strand the newly bound leader's followers.
+		return apierrors.IsNotFound(err) || apierrors.IsConflict(err) || apierrors.IsServiceUnavailable(err) || apierrors.IsServerTimeout(err) || apierrors.IsTimeout(err) || apierrors.IsTooManyRequests(err)
 	}
 	return retry.OnError(retry.DefaultRetry, transient, func() error {
 		l, err := e.verifiedLeader(ctx, pod, hash)
@@ -239,7 +241,7 @@ func (e *LeaseElector) verifiedLeader(ctx context.Context, pod *corev1.Pod, hash
 	lease, err := e.KubeClient.CoordinationV1().Leases(e.Namespace).Get(ctx, LeaseName(hash), metav1.GetOptions{})
 	if err != nil {
 		if apierrors.IsNotFound(err) {
-			return nil, fmt.Errorf("%w: no live election for the hash", ErrNotLeader)
+			return nil, fmt.Errorf("%w: no live election for the hash: %w", ErrNotLeader, err)
 		}
 		return nil, fmt.Errorf("read the election: %w", err)
 	}
