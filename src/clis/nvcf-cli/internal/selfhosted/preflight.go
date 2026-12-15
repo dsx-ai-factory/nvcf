@@ -330,11 +330,15 @@ func preferredDirLookPath(preferredDir string, fallback func(string) (string, er
 
 // usablePreferredBinary reports whether candidate is an executable regular
 // file that resolves inside preferredDir and that neither it nor the
-// directory can be modified by any local user. Otherwise preflight falls back
-// to the host PATH rather than executing it.
+// directory can be modified by other local users: group- or world-writable
+// entries are rejected. Otherwise preflight falls back to the host PATH
+// rather than executing it.
+// writableByOthers is the group and world write permission.
+const writableByOthers = 0o022
+
 func usablePreferredBinary(preferredDir, candidate string) bool {
 	dirInfo, err := os.Stat(preferredDir)
-	if err != nil || !dirInfo.IsDir() || dirInfo.Mode().Perm()&0o002 != 0 {
+	if err != nil || !dirInfo.IsDir() || dirInfo.Mode().Perm()&writableByOthers != 0 {
 		return false
 	}
 	resolvedDir, err := filepath.EvalSymlinks(preferredDir)
@@ -354,7 +358,7 @@ func usablePreferredBinary(preferredDir, candidate string) bool {
 		return false
 	}
 	perm := info.Mode().Perm()
-	return perm&0o111 != 0 && perm&0o002 == 0
+	return perm&0o111 != 0 && perm&writableByOthers == 0
 }
 
 // Role selects which subset of pre-flight checks runs. Roles are not mutually

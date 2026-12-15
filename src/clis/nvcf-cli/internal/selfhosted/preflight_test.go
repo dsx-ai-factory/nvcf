@@ -256,6 +256,22 @@ func TestDefaultToolsWithPreferredDirRejectsUnsafeBinaries(t *testing.T) {
 		assert.Equal(t, fallbackHelm, helmLookPath(t, binDir))
 	})
 
+	t.Run("group_writable_binary", func(t *testing.T) {
+		binDir := t.TempDir()
+		helm := filepath.Join(binDir, "helm")
+		require.NoError(t, os.WriteFile(helm, []byte("#!/bin/sh\n"), 0o755))
+		require.NoError(t, os.Chmod(helm, 0o775))
+		assert.Equal(t, fallbackHelm, helmLookPath(t, binDir))
+	})
+
+	t.Run("group_writable_directory", func(t *testing.T) {
+		binDir := t.TempDir()
+		helm := filepath.Join(binDir, "helm")
+		require.NoError(t, os.WriteFile(helm, []byte("#!/bin/sh\n"), 0o755))
+		require.NoError(t, os.Chmod(binDir, 0o775))
+		assert.Equal(t, fallbackHelm, helmLookPath(t, binDir))
+	})
+
 	t.Run("symlink_outside_directory", func(t *testing.T) {
 		outside := filepath.Join(t.TempDir(), "helm")
 		require.NoError(t, os.WriteFile(outside, []byte("#!/bin/sh\n"), 0o755))
