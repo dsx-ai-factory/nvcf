@@ -444,13 +444,13 @@ nvcf-cli status
 #    Status: Ready for operations
 #
 # Quick Actions:
-#    • nvcf-cli function deploy       (deploy current function)
-#    • nvcf-cli function invoke       (invoke current function)
-#    • nvcf-cli function delete       (delete current function)
-#    • nvcf-cli function list         (list all functions)
+#    • nvcf-cli function deploy create (deploy current function)
+#    • nvcf-cli function invoke        (invoke current function)
+#    • nvcf-cli function delete        (delete current function)
+#    • nvcf-cli function list          (list all functions)
 ```
 
-The Quick Actions hint `nvcf-cli function deploy` prints help only. To deploy the current function, run `nvcf-cli function deploy create`. `nvcf-cli function invoke` also needs `--request-body` or `--input-file`.
+`nvcf-cli function invoke` also needs `--request-body` or `--input-file`.
 
 ### Complete Workflow Example
 
@@ -584,7 +584,8 @@ nvcf-cli function deploy remove --function-id func-123 --version-id ver-456
 
 Key Features:
 
-- Uses saved function context automatically
+- `function delete --deployment-only` uses saved function context
+- `function deploy remove` requires `--function-id` and `--version-id`
 - Supports both cluster and direct modes
 - Function definition remains (can be redeployed)
 

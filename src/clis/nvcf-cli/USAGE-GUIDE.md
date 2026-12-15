@@ -116,7 +116,7 @@ API keys are used for general user operations.
 
 #### Default Scopes
 
-When no `--scopes` flag is provided, API keys are generated with these **default scopes**:
+When no `--scopes` flag is provided, API keys are generated with these default scopes:
 
 - `invoke_function`
 - `list_functions`
@@ -128,7 +128,7 @@ These default scopes cover invoking functions, monitoring queues, viewing functi
 
 #### Custom Scopes Use Cases
 
-**Minimal Access (invoke-only):**
+Minimal Access (invoke-only):
 
 ```bash
 --scopes "invoke_function"
@@ -136,7 +136,7 @@ These default scopes cover invoking functions, monitoring queues, viewing functi
 
 For applications that only need to invoke functions.
 
-**Read-Only Access:**
+Read-Only Access:
 
 ```bash
 --scopes "list_functions,list_functions_details,queue_details"
@@ -144,7 +144,7 @@ For applications that only need to invoke functions.
 
 For monitoring and discovery without invocation privileges.
 
-**Extended User Access:**
+Extended User Access:
 
 ```bash
 --scopes "invoke_function,list_functions,queue_details,list_functions_details,manage_telemetries"
@@ -158,7 +158,7 @@ Scope limitations: default API keys cover read, invoke, and telemetry endpoint o
 
 Principle of least privilege: always use the minimum scopes necessary for your use case. The default scopes are sufficient for most applications.
 
-**Default Recommendation**: For most applications, the default scopes are sufficient and provide a good balance of functionality and security. Use JWT tokens for function management operations.
+Default Recommendation: For most applications, the default scopes are sufficient and provide a good balance of functionality and security. Use JWT tokens for function management operations.
 
 #### Flag Reference
 
@@ -207,7 +207,7 @@ Principle of least privilege: always use the minimum scopes necessary for your u
 
 ## API Keys Service Endpoints
 
-For customers building their own tools, the NVCF platform provides two distinct API Keys Service endpoints for token generation. These endpoints are **not part of the NVCF OpenAPI specification** and are hosted separately at the API Keys service.
+For customers building their own tools, the NVCF platform provides two distinct API Keys Service endpoints for token generation. These endpoints are not part of the NVCF OpenAPI specification and are hosted separately at the API Keys service.
 
 ### Endpoint Overview
 
@@ -218,13 +218,13 @@ For customers building their own tools, the NVCF platform provides two distinct 
 
 ### `/v1/admin/keys` - JWT Token Generation
 
-**Base URL:** `https://api-keys.{environment}.nvcf.nvidia.com`
+Base URL: `https://api-keys.{environment}.nvcf.nvidia.com`
 
-**Purpose:** Generate JWT tokens for administrative and function management operations.
+Purpose: Generate JWT tokens for administrative and function management operations.
 
-**HTTP Method:** `POST`
+HTTP Method: `POST`
 
-**Request:**
+Request:
 
 ```bash
 curl -X POST https://api-keys.shqa.stg.nvcf.nvidia.com/v1/admin/keys \
@@ -232,7 +232,7 @@ curl -X POST https://api-keys.shqa.stg.nvcf.nvidia.com/v1/admin/keys \
   -d '{}'
 ```
 
-**Response:**
+Response:
 
 ```json
 {
@@ -271,7 +271,7 @@ curl -X POST https://api-keys.shqa.stg.nvcf.nvidia.com/v1/admin/keys \
 }
 ```
 
-**Token Scopes:**
+Token Scopes:
 
 - `register_function` - Create new functions
 - `deploy_function` - Deploy and undeploy functions
@@ -283,7 +283,7 @@ curl -X POST https://api-keys.shqa.stg.nvcf.nvidia.com/v1/admin/keys \
 - `update_secrets` - Manage function secrets
 - `manage_telemetries` - Manage telemetry settings
 
-**Usage:** The JWT token (`value` field) should be used as a Bearer token in the `Authorization` header for NVCF API operations:
+Usage: The JWT token (`value` field) should be used as a Bearer token in the `Authorization` header for NVCF API operations:
 
 ```bash
 Authorization: Bearer ${NVCF_TOKEN}
@@ -291,15 +291,15 @@ Authorization: Bearer ${NVCF_TOKEN}
 
 ### `/v1/keys` - API Key Generation
 
-**Base URL:** `https://api-keys.{environment}.nvcf.nvidia.com`
+Base URL: `https://api-keys.{environment}.nvcf.nvidia.com`
 
-**Purpose:** Generate API keys for user operations (function invocation and listing).
+Purpose: Generate API keys for user operations (function invocation and listing).
 
-**HTTP Method:** `POST`
+HTTP Method: `POST`
 
-**Authentication Required:** Must provide a valid JWT token from `/v1/admin/keys` in the Authorization header.
+Authentication Required: Must provide a valid JWT token from `/v1/admin/keys` in the Authorization header.
 
-**Request:**
+Request:
 
 ```bash
 curl -X POST https://api-keys.shqa.stg.nvcf.nvidia.com/v1/keys \
@@ -332,7 +332,7 @@ curl -X POST https://api-keys.shqa.stg.nvcf.nvidia.com/v1/keys \
   }'
 ```
 
-**Response:**
+Response:
 
 ```json
 {
@@ -366,14 +366,14 @@ curl -X POST https://api-keys.shqa.stg.nvcf.nvidia.com/v1/keys \
 }
 ```
 
-**API Key Scopes:**
+API Key Scopes:
 
 - `invoke_function` - Invoke deployed functions
 - `list_functions` - List functions
 - `list_functions_details` - Get detailed function information
 - `queue_details` - Query function queue status
 
-**Usage:** The API key (`value` field) should be used directly as a Bearer token in the `Authorization` header for NVCF API operations:
+Usage: The API key (`value` field) should be used directly as a Bearer token in the `Authorization` header for NVCF API operations:
 
 ```bash
 Authorization: Bearer ${NVCF_API_KEY}
@@ -381,7 +381,7 @@ Authorization: Bearer ${NVCF_API_KEY}
 
 ### Workflow: Which Endpoint to Use?
 
-**For Function Management Operations:**
+For Function Management Operations:
 
 1. Call `/v1/admin/keys` to generate a JWT token
 2. Use the JWT token for:
@@ -391,7 +391,7 @@ Authorization: Bearer ${NVCF_API_KEY}
    - Deleting functions (`DELETE /v2/nvcf/functions/{id}/versions/{vid}`)
    - Managing registry credentials (`POST /v2/nvcf/registry-credentials`)
 
-**For User Operations:**
+For User Operations:
 
 1. Call `/v1/admin/keys` to get a JWT token
 2. Call `/v1/keys` with the JWT token to generate an API key
@@ -408,15 +408,15 @@ Authorization: Bearer ${NVCF_API_KEY}
 
 ### Important Notes
 
-1. **JWT tokens are short-lived** (typically 12 hours) and should be refreshed regularly
-2. **API keys can have custom expiration** (default 24 hours in the CLI)
-3. **Both tokens support the same NVCF API endpoints**, but JWT has more scopes
-4. **API Keys Service endpoints are separate** from NVCF API endpoints
-5. **The CLI handles this automatically** - `init` calls `/v1/admin/keys` and `api-key generate` calls `/v1/keys`
+1. JWT tokens are short-lived (typically 12 hours) and should be refreshed regularly
+2. API keys can have custom expiration (default 24 hours in the CLI)
+3. Both tokens support the same NVCF API endpoints, but JWT has more scopes
+4. API Keys Service endpoints are separate from NVCF API endpoints
+5. The CLI handles this automatically - `init` calls `/v1/admin/keys` and `api-key generate` calls `/v1/keys`
 
 ## Configuration
 
-> **Important**: The CLI automatically manages tokens in a state file (`~/.nvcf-cli.state`). Fresh tokens generated by `init` and `api-key generate` take precedence over static config file values. See [Configuration Priority](#configuration-priority) for details.
+> Important: The CLI automatically manages tokens in a state file (`~/.nvcf-cli.state`). Fresh tokens generated by `init` and `api-key generate` take precedence over static config file values. See [Configuration Priority](#configuration-priority) for details.
 
 ### Sample Configuration File (`~/.nvcf-cli.yaml`)
 
@@ -458,10 +458,10 @@ demo: false
 
 ### Smart Configuration Integration
 
-The NVCF CLI uses a **unified configuration system** that seamlessly integrates two files:
+The NVCF CLI uses a unified configuration system that seamlessly integrates two files:
 
-- **`.nvcf-cli.yaml`**: User configuration and manual overrides
-- **`.nvcf-cli.state`**: Runtime state and auto-generated tokens
+- `.nvcf-cli.yaml`: User configuration and manual overrides
+- `.nvcf-cli.state`: Runtime state and auto-generated tokens
 
 #### Configuration Priority Chain
 
@@ -474,21 +474,21 @@ Priority 3: Config file (.nvcf-cli.yaml) - Static configuration
 Priority 4: Defaults - Lowest
 ```
 
-**Why this order?**
+Why this order?
 
-- **Environment variables** allow immediate overrides without file changes
-- **State file** contains freshly generated tokens from `init` and `api-key generate`
-- **Config file** provides static configuration and fallback values
-- **Defaults** ensure the CLI works even without configuration
+- Environment variables allow immediate overrides without file changes
+- State file contains freshly generated tokens from `init` and `api-key generate`
+- Config file provides static configuration and fallback values
+- Defaults ensure the CLI works even without configuration
 
 #### How It Works
 
 When you run any CLI command, the system:
 
-1. **Loads both files** (state file is loaded first for fallback values)
-2. **Validates token expiration** (expired state tokens are ignored)
-3. **Applies priority chain** (higher priority sources override lower ones)
-4. **Shows token sources** in debug mode
+1. Loads both files (state file is loaded first for fallback values)
+2. Validates token expiration (expired state tokens are ignored)
+3. Applies priority chain (higher priority sources override lower ones)
+4. Shows token sources in debug mode
 
 #### Debug Output Examples
 
@@ -498,7 +498,7 @@ Enable debug mode to see exactly where tokens are loaded from:
 ./nvcf-cli function list --debug
 ```
 
-**Example outputs:**
+Example outputs:
 
 ```text
 # Both tokens from config file
@@ -521,7 +521,7 @@ DEBUG: State function token expires: 2025-10-15 14:03:08
 
 #### User Workflows
 
-**Fresh Setup (Recommended)**
+Fresh Setup (Recommended)
 
 ```bash
 # 1. User gets CLI and runs init
@@ -534,7 +534,7 @@ DEBUG: State function token expires: 2025-10-15 14:03:08
 #  Uses token from state file seamlessly
 ```
 
-**Advanced User Configuration**
+Advanced User Configuration
 
 ```bash
 # User has custom tokens in config file
@@ -547,7 +547,7 @@ echo "NVCF_API_KEY: my-custom-api-key" >> ~/.nvcf-cli.yaml
 #  DEBUG: NVCF_TOKEN loaded from: config_file
 ```
 
-**Temporary Override for Testing**
+Temporary Override for Testing
 
 ```bash
 # User needs to test with different token temporarily
@@ -557,7 +557,7 @@ export NVCF_TOKEN="test-admin-token"
 #  DEBUG: NVCF_API_KEY loaded from: config_file
 ```
 
-**Token Expiration Handling**
+Token Expiration Handling
 
 ```bash
 # State token expires, CLI automatically falls back
@@ -573,24 +573,24 @@ export NVCF_TOKEN="test-admin-token"
 
 | File | Purpose | Contents | When Updated |
 |------|---------|----------|--------------|
-| **`.nvcf-cli.yaml`** | User configuration | Manual token overrides, endpoints, settings | User edits manually |
-| **`.nvcf-cli.state`** | Runtime state | Auto-generated tokens, function context, expiration times | Updated by CLI commands (`init`, `create`, etc.) |
+| `.nvcf-cli.yaml` | User configuration | Manual token overrides, endpoints, settings | User edits manually |
+| `.nvcf-cli.state` | Runtime state | Auto-generated tokens, function context, expiration times | Updated by CLI commands (`init`, `create`, etc.) |
 
 #### Benefits
 
- **Seamless `init` Workflow**: Generated tokens work immediately without manual copying
- **Clear Priority System**: Debug output shows exactly where tokens come from
- **Expiration Validation**: Expired state tokens are automatically ignored
- **Zero Breaking Changes**: Existing workflows continue working unchanged
- **Flexible Override**: Users can override any token source with higher priority sources
+ Seamless `init` Workflow: Generated tokens work immediately without manual copying
+ Clear Priority System: Debug output shows exactly where tokens come from
+ Expiration Validation: Expired state tokens are automatically ignored
+ Zero Breaking Changes: Existing workflows continue working unchanged
+ Flexible Override: Users can override any token source with higher priority sources
 
 #### Best Practices
 
-1. **Use `init` for fresh setups**: Let the CLI manage tokens automatically
-2. **Override in config file for permanent changes**: Add custom tokens to `.nvcf-cli.yaml`
-3. **Use environment variables for temporary testing**: Override without modifying files
-4. **Enable debug mode when troubleshooting**: See exactly which token sources are used
-5. **Don't manually edit `.nvcf-cli.state`**: This file is managed by the CLI
+1. Use `init` for fresh setups: Let the CLI manage tokens automatically
+2. Override in config file for permanent changes: Add custom tokens to `.nvcf-cli.yaml`
+3. Use environment variables for temporary testing: Override without modifying files
+4. Enable debug mode when troubleshooting: See exactly which token sources are used
+5. Don't manually edit `.nvcf-cli.state`: This file is managed by the CLI
 
 ### Multi-Environment Configuration Support
 
@@ -630,7 +630,7 @@ Each configuration context automatically maintains its own state file:
 
 #### Example Configuration Setup
 
-**1. Create environment-specific config files:**
+1. Create environment-specific config files:
 
 ```bash
 # Development configuration (dev.yaml)
@@ -650,7 +650,7 @@ debug: false
 EOF
 ```
 
-**2. Initialize each environment:**
+2. Initialize each environment:
 
 ```bash
 # Set up development environment
@@ -658,7 +658,7 @@ EOF
 # Set up production environment
 ```
 
-**3. Work with different environments:**
+3. Work with different environments:
 
 ```bash
 # Development workflow
@@ -673,11 +673,11 @@ EOF
 
 #### Environment Isolation Benefits
 
-- **Separate State**: Each environment maintains its own tokens, function context, and state
-- **Isolated Operations**: Commands in dev environment don't affect production
-- **Different Credentials**: Each environment can use different tokens and API keys
-- **Environment-Specific Settings**: Different endpoints, debug levels, and configurations
-- **Safe Testing**: Experiment in dev without risking production resources
+- Separate State: Each environment maintains its own tokens, function context, and state
+- Isolated Operations: Commands in dev environment don't affect production
+- Different Credentials: Each environment can use different tokens and API keys
+- Environment-Specific Settings: Different endpoints, debug levels, and configurations
+- Safe Testing: Experiment in dev without risking production resources
 
 #### Status Command Shows Current Environment
 
@@ -699,11 +699,11 @@ The status command displays which configuration file is being used:
 
 #### Configuration Best Practices
 
-1. **Use descriptive config names**: `dev.yaml`, `prod.yaml`, `staging.yaml`
-2. **Keep sensitive data out of config files**: Use environment variables for secrets
-3. **Version control config templates**: Commit `.yaml.template` files, not actual configs
-4. **Document environment differences**: Note different endpoints, accounts, or settings
-5. **Test config changes in dev first**: Validate configurations before using in production
+1. Use descriptive config names: `dev.yaml`, `prod.yaml`, `staging.yaml`
+2. Keep sensitive data out of config files: Use environment variables for secrets
+3. Version control config templates: Commit `.yaml.template` files, not actual configs
+4. Document environment differences: Note different endpoints, accounts, or settings
+5. Test config changes in dev first: Validate configurations before using in production
 
 ## Registry Credential Management
 
@@ -811,7 +811,7 @@ curl -X POST https://api.nvcf.nvidia.com/v2/nvcf/registry-credentials \
   --llm-per-account-priority "nca-id:3"
 ```
 
-**Secrets Format:**
+Secrets Format:
 
 - Use `name=value` format: `--secrets KEY1=value1,KEY2=value2`
 - Comma-separated for multiple secrets
@@ -939,7 +939,7 @@ curl -X PUT "https://api.nvcf.nvidia.com/v2/nvcf/secrets/functions/${FUNCTION_ID
   }'
 ```
 
-Super-admin operators can update secrets for any account with `admin secrets update-function`. Admin commands require `NVCF_CLI_ENABLE_ADMIN=1` and an `NVCF_TOKEN` with the `admin:update_secrets` scope; see [Admin Commands](README.md#admin-commands):
+Super-admin operators can update secrets for any account with `admin secrets update-function`. Prefer `--input-file` because a `--secrets` JSON string is visible in process listings. Admin commands require `NVCF_CLI_ENABLE_ADMIN=1` and an `NVCF_TOKEN` with the `admin:update_secrets` scope; see [Admin Commands](README.md#admin-commands):
 
 ```bash
 export NVCF_CLI_ENABLE_ADMIN=1
@@ -1023,8 +1023,8 @@ Use the global `--json` flag for automation. When set, the CLI writes a single J
 
 ### Commands with `--json` support (high value)
 
-- **List commands**: `function list`, `function list-versions`, `registry-credential list`, `registry-credential list-recognized`, `api-key list`
-- **Get/detail commands**: `function get`, `function deploy get`, `registry-credential get`, `api-key show`, `status`
+- List commands: `function list`, `function list-versions`, `registry-credential list`, `registry-credential list-recognized`, `api-key list`
+- Get/detail commands: `function get`, `function deploy get`, `registry-credential get`, `api-key show`, `status`
 
 ### Commands with `--json` support (optional)
 
@@ -1032,7 +1032,7 @@ Use the global `--json` flag for automation. When set, the CLI writes a single J
 - `registry-credential add`, `registry-credential update`, `registry-credential delete`
 - `api-key generate`, `api-key delete`, `api-key revoke`, `api-key clear`, `api-key clear-all`
 
-### Commands that generally don’t need `--json`
+### Commands that generally don't need `--json`
 
 These are interactive or local-only commands where JSON adds little value:
 
@@ -1051,10 +1051,14 @@ When `--json` is set:
 ### Get Queue Details
 
 ```bash
-# Using
-
-# Using direct API calls
+# Queue details for every version of a function
 ./nvcf-cli function queue status "550e8400-e29b-41d4-a716-446655440000"
+
+# Queue details for one function version
+./nvcf-cli function queue status "550e8400-e29b-41d4-a716-446655440000" "660e8400-e29b-41d4-a716-446655440001"
+
+# Position of a request in the queue
+./nvcf-cli function queue position <REQUEST_ID>
 ```
 
 ### Update Function
@@ -1082,10 +1086,10 @@ The delete command offers flexible ways to specify which function to delete, wit
 
 The delete command resolves Function ID and Version ID in the following priority order:
 
-1. **Explicit arguments**: `function delete <function-id> <version-id>`
-2. **CLI flags**: `--function-id` and `--version-id`
-3. **JSON file**: `--input-file` with `functionId` and `versionId`
-4. **Current state**: Uses function from `nvcf-cli function create` (automatic)
+1. Explicit arguments: `function delete <function-id> <version-id>`
+2. CLI flags: `--function-id` and `--version-id`
+3. JSON file: `--input-file` with `functionId` and `versionId`
+4. Current state: Uses function from `nvcf-cli function create` (automatic)
 
 #### Examples
 
@@ -1113,17 +1117,17 @@ The delete command resolves Function ID and Version ID in the following priority
 
 When you delete the current function (the one saved in CLI state), the CLI automatically:
 
-- **Detects Match**: Compares the function being deleted with the current state
-- **Clears State**: Removes the function context from state if it matches
-- **Updates Status**: The next `nvcf-cli status` will show "No function selected"
-- **Preserves Other State**: Tokens and other settings remain unchanged
+- Detects Match: Compares the function being deleted with the current state
+- Clears State: Removes the function context from state if it matches
+- Updates Status: The next `nvcf-cli status` will show "No function selected"
+- Preserves Other State: Tokens and other settings remain unchanged
 
 #### Benefits of State-Based Delete
 
-- **Zero Configuration**: Just run `nvcf-cli function delete` after creating/deploying a function
-- **No Copy/Paste**: No need to remember or look up Function IDs
-- **Safe Defaults**: Only deletes what you're currently working with
-- **Flexible Override**: You can still specify different functions when needed
+- Zero Configuration: Just run `nvcf-cli function delete` after creating/deploying a function
+- No Copy/Paste: No need to remember or look up Function IDs
+- Safe Defaults: Only deletes what you're currently working with
+- Flexible Override: You can still specify different functions when needed
 
 #### Error Cases
 
@@ -1184,22 +1188,22 @@ The CLI uses the following priority order for configuration values:
 
 #### Authentication Tokens and Configuration Values
 
-1. **Environment variables** (`NVCF_TOKEN`, `NVCF_API_KEY`, etc.) - **Highest priority**
+1. Environment variables (`NVCF_TOKEN`, `NVCF_API_KEY`, etc.) - Highest priority
    - Explicit user override for any specific run
    - Example: `NVCF_TOKEN=xyz ./nvcf-cli function list`
 
-2. **State file** (`~/.nvcf-cli.state`) - **Dynamic values**
+2. State file (`~/.nvcf-cli.state`) - Dynamic values
    - Auto-generated by `init` and `api-key generate` commands
    - Contains fresh tokens with expiration tracking
    - Automatically updated when tokens are regenerated
    - Takes precedence over static config file
 
-3. **Configuration file** (`~/.nvcf-cli.yaml`) - **Static configuration**
+3. Configuration file (`~/.nvcf-cli.yaml`) - Static configuration
    - User-managed persistent configuration
    - Fallback when no fresher values exist
    - Good for endpoints, defaults, and manual token configuration
 
-4. **Default values** - **Lowest priority**
+4. Default values - Lowest priority
    - Built-in fallback values
    - Used when no other source provides a value
 
@@ -1207,7 +1211,7 @@ The CLI uses the following priority order for configuration values:
 
 #### How It Works
 
-**Example workflow:**
+Example workflow:
 
 ```bash
 # 1. Set static config (lowest priority for tokens)
@@ -1237,7 +1241,7 @@ Enable `--debug` to see which source is being used:
 # DEBUG: NVCF_API_KEY loaded from: config_file
 ```
 
-**Token source indicators:**
+Token source indicators:
 
 - `environment` - From environment variable (highest priority)
 - `state` - From state file (auto-generated, fresh tokens)
@@ -1246,43 +1250,43 @@ Enable `--debug` to see which source is being used:
 
 #### Best Practices
 
-1. **Use `init` for admin tokens**: Run `./nvcf-cli init` to generate fresh admin tokens that are automatically managed in the state file
-2. **Use `api-key generate` for API keys**: Generated keys are saved to state file with expiration tracking
-3. **Keep config file minimal**: Only put static configuration (endpoints, preferences) in `~/.nvcf-cli.yaml`
-4. **Let state file manage tokens**: The CLI will automatically use the freshest available tokens
-5. **Use env vars for overrides**: When you need to temporarily use a different token, use environment variables
+1. Use `init` for admin tokens: Run `./nvcf-cli init` to generate fresh admin tokens that are automatically managed in the state file
+2. Use `api-key generate` for API keys: Generated keys are saved to state file with expiration tracking
+3. Keep config file minimal: Only put static configuration (endpoints, preferences) in `~/.nvcf-cli.yaml`
+4. Let state file manage tokens: The CLI will automatically use the freshest available tokens
+5. Use env vars for overrides: When you need to temporarily use a different token, use environment variables
 
 ### Mode Selection
 
 ### Token vs API Key Usage
 
-- **Admin Token (`NVCF_TOKEN`)**: Used by default for (an API key with the matching scope also works):
+- Admin Token (`NVCF_TOKEN`): Used by default for (an API key with the matching scope also works):
   - Function registration/creation
   - Registry credential management
   - Admin operations (list all functions, manage deployments)
 
-- **API Key (`NVCF_API_KEY`)**: Sufficient for:
+- API Key (`NVCF_API_KEY`): Sufficient for:
   - Function invocation
   - Listing user's own functions
   - Queue operations
   - General user operations
-  - **User-generated**: Use `./nvcf-cli api-key generate` to create with custom scopes and expiration
+  - User-generated: Use `./nvcf-cli api-key generate` to create with custom scopes and expiration
 
 #### Recommended Workflow
 
-1. **Start with `init`**: Generate admin token automatically
+1. Start with `init`: Generate admin token automatically
 
    ```bash
    #  Admin token saved to state file, ready to use
    ```
 
-2. **Generate API key for applications**: Create scoped API keys for specific use cases
+2. Generate API key for applications: Create scoped API keys for specific use cases
 
    ```bash
    #  API key created with appropriate scopes
    ```
 
-3. **Use debug mode**: See which token source is being used
+3. Use debug mode: See which token source is being used
 
    ```bash
    ./nvcf-cli function list --debug
