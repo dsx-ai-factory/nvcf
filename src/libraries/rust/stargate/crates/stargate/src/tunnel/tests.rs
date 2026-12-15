@@ -2229,15 +2229,28 @@ async fn assert_responsive_tunnel_retained(protocol: TunnelTransportProtocol) {
 
 #[tokio::test]
 async fn reverse_probe_without_stream_credit_keeps_old_tunnel() {
-    assert_reverse_probe_retains_tunnel(None).await;
+    assert_reverse_probe_retains_tunnel(None, false).await;
 }
 
 #[tokio::test]
 async fn reverse_probe_gets_fresh_header_budget_after_waiting_for_credit() {
-    assert_reverse_probe_retains_tunnel(Some(Duration::from_millis(125))).await;
+    for supports_tunnel_probe in [false, true] {
+        assert_reverse_probe_retains_tunnel(
+            Some(Duration::from_millis(125)),
+            supports_tunnel_probe,
+        )
+        .await;
+    }
 }
 
-async fn assert_reverse_probe_retains_tunnel(credit_delay: Option<Duration>) {
+async fn assert_reverse_probe_retains_tunnel(
+    credit_delay: Option<Duration>,
+    supports_tunnel_probe: bool,
+) {
+    use stargate_protocol::tunnel_contract::{
+        HEADER_MODEL, HEADER_TUNNEL_PROBE, TUNNEL_PROBE_PATH,
+    };
+
     let protocol = TunnelTransportProtocol::RawQuic;
     let server = test_server_endpoint(protocol, |config| {
         let mut transport = quinn::TransportConfig::default();
@@ -2260,14 +2273,23 @@ async fn assert_reverse_probe_retains_tunnel(credit_delay: Option<Duration>) {
         .unwrap()
         .choose_healthy()
         .unwrap();
-    assert!(install.finish(&state, candidate, false, &metrics));
+    assert!(install.finish(&state, candidate, supports_tunnel_probe, &metrics));
     let reply = async {
         if let Some(delay) = credit_delay {
             // Each phase fits its 200 ms budget, but their sum does not.
             tokio::time::sleep(delay).await;
             peer.set_max_concurrent_bi_streams(1_u8.into());
             let (send, recv) = peer.accept_bi().await.unwrap();
-            RecvStream::new(recv).recv_header().await.unwrap();
+            let request = RecvStream::new(recv).recv_header().await.unwrap();
+            assert_eq!(request["x-method"], "GET");
+            if supports_tunnel_probe {
+                assert_eq!(request["x-path"], TUNNEL_PROBE_PATH);
+                assert_eq!(request[HEADER_TUNNEL_PROBE], "1");
+                assert!(!request.contains_key(HEADER_MODEL));
+            } else {
+                assert_eq!(request["x-path"], "/health");
+                assert!(!request.contains_key(HEADER_TUNNEL_PROBE));
+            }
             tokio::time::sleep(Duration::from_millis(125)).await;
             let mut headers = HeaderMap::new();
             headers.insert("x-status", HeaderValue::from_static("200"));
