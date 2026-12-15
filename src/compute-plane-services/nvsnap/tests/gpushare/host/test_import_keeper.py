@@ -38,10 +38,9 @@ test_fd_identity.py). The test checks that:
     the shim makes in the app's table), through an import, quiesce,
     release, resume, open, hold, lease and a fork, and every app fd is
     the same file at the end;
-  * a fork child's inherited control socket and lease pidfd are closed
-    before fork returns (the atfork handler), so the child's own file at
-    one of those numbers survives its first use of the shim, and the
-    child's own control socket answers.
+  * a fork child forgets the control socket, lease pidfd and IMEX event
+    fds without closing them. The child's own file at a reused number
+    survives its first use of the shim, and its control socket answers.
 
 The lease, listener and peer socket cases are a documented limit (R1' in
 docs/design/GPUSHARE.md): an app that closes a number the shim owns. They
@@ -529,13 +528,6 @@ static void *cr_closer(void *arg)
     shim_fd_close(&cr_v);
     return NULL;
 }
-static void *cr_forgetter(void *arg)
-{
-    while (!__atomic_load_n(&cr_go, __ATOMIC_SEQ_CST)) ;
-    shim_fd_forget(&cr_v, arg, NULL, 1);
-    return NULL;
-}
-/* The app: its file at the number the moment it is free (up to 1 s). */
 static void *cr_app_thread(void *arg)
 {
     (void)arg;
@@ -670,7 +662,7 @@ static void afo_reopen(void)
         int d = -1;
         if (i == 0) d = (int)syscall(SYS_pidfd_open, afo_lpid, 0);
         else if (i == 1) d = open(f, O_RDWR | O_CLOEXEC);
-        else {  /* an eventfd with the wake's count (the shim's identity tag) */
+        else {  /* an eventfd with the wake's count */
             char p[48], b[512];
             snprintf(p, sizeof(p), "/proc/self/fdinfo/%d", afo_num[i]);
             int q = open(p, O_RDONLY | O_CLOEXEC);
@@ -1758,12 +1750,9 @@ int main(int argc, char **argv)
         return r;
     }
     if (!strcmp(c, "forkchild")) {
-        /* The parent holds its control socket and a lease. In the fork
-         * child, both numbers are free as fork returns (closed in the
-         * atfork handler, before any app code). The child puts its own
-         * pipe at the control socket's old number, then its first use of
-         * the shim starts its own control thread: the pipe stays, and the
-         * child's control socket answers. */
+        /* The child forgets the parent's listener and lease. A pipe at
+         * the old listener's number must survive the child's first use
+         * of the shim, and its own control socket must answer. */
         start_ctl();
         settled_count();
         fdlist(base);
@@ -1776,8 +1765,8 @@ int main(int argc, char **argv)
         pid_t k = fork();
         if (k < 0) return 3;
         if (!k) {
-            /* first thing in the child: are the inherited numbers free? */
-            int lf_open = fcntl(lf, F_GETFD) >= 0, lp_open = fcntl(lp, F_GETFD) >= 0;
+            int reset = listen_fd == -1 && lease_fd == -1 && !lease_pid;
+            int cloexec = fcntl(lf, F_GETFD) == FD_CLOEXEC && fcntl(lp, F_GETFD) == FD_CLOEXEC;
             int p[2];
             if (pipe2(p, O_CLOEXEC)) _exit(3);
             if (p[0] != lf) { dup2(p[0], lf); close(p[0]); }
@@ -1785,8 +1774,8 @@ int main(int argc, char **argv)
             char r2[128] = "";
             int answered = ctl("tids", r2, sizeof(r2)) == 0 && !strncmp(r2, "ok tids", 7);
             char o[128];
-            snprintf(o, sizeof(o), "child_listen_open=%d child_lease_open=%d child_pipe_kept=%d child_ctl=%d",
-                     lf_open, lp_open, is_pipe(lf), answered);
+            snprintf(o, sizeof(o), "child_reset=%d child_cloexec=%d child_pipe_kept=%d child_ctl=%d",
+                     reset, cloexec, is_pipe(lf), answered);
             if (write(res[1], o, strlen(o) + 1) < 0) _exit(4);
             _exit(0);
         }
@@ -2286,28 +2275,34 @@ int main(int argc, char **argv)
         return 0;
     }
     if (!strcmp(c, "evfork")) {
-        /* An import event exists; the app forks: the child's inherited
-         * copy is closed before fork returns (review of 118d552af, G3). */
+        /* Check the child's state while it still holds the inherited
+         * event and wake, then exec and check that neither leaked. */
         char dir[] = "/tmp/gsevXXXXXX";
         if (ev_setup(dir)) return 3;
         start_ctl();
         pthread_t t;
         pthread_create(&t, NULL, ev_thread, NULL);
         ev_wait_stage(1);
-        int e = ev_num, res[2];
-        if (pipe(res)) return 3;
+        int e = ev_num, w = ev_wake_fd, res[2];
+        if (e < 3 || w < 3 || pipe2(res, O_CLOEXEC)) return 3;
         pid_t k = fork();
+        if (k < 0) return 3;
         if (!k) {
-            int dev = 0;
-            for (int f = 3; f < 1024; f++) dev += fcntl(f, F_GETFD) >= 0 && link_is(f, ev_dev);
+            int reset = ev_wake_fd == -1;
+            for (int i = 0; i < (int)(sizeof(evs) / sizeof(evs[0])); i++)
+                reset &= evs[i].fd == -1 && !evs[i].gen;
+            int cloexec = fcntl(e, F_GETFD) == FD_CLOEXEC && fcntl(w, F_GETFD) == FD_CLOEXEC;
             char o[160];
-            snprintf(o, sizeof(o), "child_event_open=%d child_dev_files=%d", fcntl(e, F_GETFD) >= 0, dev);
+            snprintf(o, sizeof(o), "child_reset=%d child_cloexec=%d", reset, cloexec);
             (void)!write(res[1], o, strlen(o) + 1);
-            _exit(0);
+            snprintf(o, sizeof(o), "[ ! -L /proc/self/fd/%d ] && [ ! -L /proc/self/fd/%d ]", e, w);
+            execl("/bin/sh", "sh", "-c", o, (char *)NULL);
+            _exit(127);
         }
         char o[160] = "";
-        waitpid(k, NULL, 0);
-        (void)!read(res[0], o, sizeof(o) - 1);
+        int st = 0;
+        close(res[1]);
+        if (child_line(k, res[0], o, sizeof(o), 10, &st) < 0 || st != 0) return 3;
         __atomic_store_n(&ev_stage, 2, __ATOMIC_SEQ_CST);
         ev_wait_stage(3);
         pthread_join(t, NULL);
@@ -2621,8 +2616,7 @@ int main(int argc, char **argv)
     }
     if (!strcmp(c, "closerace")) {
         /* 1000 times: two shim threads release the same variable at once
-         * (shim_fd_close twice, or shim_fd_close and the fork child's
-         * shim_fd_forget), while an app thread puts a file of its own at
+         * (shim_fd_close twice), while an app thread puts its file at
          * the number as soon as it is free. The hooks force the
          * interleaving the swap must exclude: the first close waits, once
          * done, for the app's file to land; a second close of that number
@@ -2636,10 +2630,6 @@ int main(int argc, char **argv)
         struct stat as;
         fstat(a, &as);
         cr_app_ino = as.st_ino;
-        /* Each round in a fork child, as the shim's forget with closing
-         * runs only there (its kcmp is against the parent, which keeps
-         * the pipe's write end at the same number until the child is
-         * done); the closes race in the child, which writes its counts. */
         for (int i = 0; i < 1000; i++) {
             int pp[2], rp[2];
             if (pipe2(pp, O_CLOEXEC) || pipe2(rp, O_CLOEXEC)) return 3;
@@ -2651,15 +2641,13 @@ int main(int argc, char **argv)
                 struct stat ss;
                 fstat(pp[1], &ss);
                 cr_shim_ino = ss.st_ino;
-                struct fid id;
-                fid_set(&id, pp[1], FID_INODE, 0);
                 cr_s = pp[1], cr_v = pp[1], cr_got = -1, cr_go = 0;
                 cr_entered = cr_shim_closes = cr_app_closes = 0;
                 cr_app = a;
                 pthread_t t1, t2, t3;
                 pthread_create(&t3, NULL, cr_app_thread, NULL);
                 pthread_create(&t1, NULL, cr_closer, NULL);
-                pthread_create(&t2, NULL, (i & 1) ? cr_forgetter : cr_closer, &id);
+                pthread_create(&t2, NULL, cr_closer, NULL);
                 __atomic_store_n(&cr_go, 1, __ATOMIC_SEQ_CST);
                 pthread_join(t1, NULL), pthread_join(t2, NULL), pthread_join(t3, NULL);
                 before_close = NULL, after_close = NULL;
@@ -2692,10 +2680,8 @@ int main(int argc, char **argv)
     if (!strcmp(c, "evdrain")) {
         /* 1000 release/import cycles, a use of the event held at each
          * release (the wake is put at its number), and the app reading
-         * that number (draining the wake eventfd: its count, the identity
-         * tag, is gone). Then a fork child each cycle: its identity check
-         * of the wake fails, so it forgets the wake (left open). Neither
-         * the app's fd count nor the child's may grow per cycle. */
+         * that number (draining the wake eventfd). Neither the app's
+         * fd count nor a fork child's may grow per cycle. */
         char dir[] = "/tmp/gsevXXXXXX";
         if (ev_setup(dir)) return 3;
         start_ctl();
@@ -3068,7 +3054,7 @@ class ImportKeeper(unittest.TestCase):
     FD_FIELDS = {
         ("gpushare.c", "evs", "fd"): "owner: the IMEX OS event; used only under a counted use (ev_use, ev_retire)",
         ("gpushare.c", "", "lease_fd"): "owner",
-        ("gpushare.c", "", "ev_wake_fd"): "owner: the IMEX wake eventfd, kept for the image, closed only by a fork child's reset",
+        ("gpushare.c", "", "ev_wake_fd"): "owner: the IMEX wake eventfd, kept for the image, forgotten in the child",
         ("gpushare.c", "", "listen_fd"): "owner",
         ("nvsnap_ibv.c", "vctx", "wake"): "owner: the context's eventfd, closed with it",
         ("gpushare.c", "ucopy", "slot"): "keeper",
@@ -3179,7 +3165,7 @@ class ImportKeeper(unittest.TestCase):
                 for m in re.finditer(r"\bevs\[[^]]*\]\.fd\b", src)]
         self.assertEqual({f for f, _ in uses}, {"ev_use", "ev_drop", "ev_retire", "import_event", "shim_reset"},
                          "the IMEX event's number is read outside its helpers: %s" % uses)
-        self.assertTrue(all(re.search(r"__atomic_(load|store)_n\(&evs\[|shim_fd_(close|forget)\(&evs\[|evs\[i\]\.fd = -1;", l)
+        self.assertTrue(all(re.search(r"__atomic_(load|store)_n\(&evs\[|shim_fd_close\(&evs\[|evs\[i\]\.fd = -1;", l)
                             for _, l in uses),
                         "the IMEX event's number used other than loaded, stored or closed by shim_fd_close: %s" % uses)
         for m in re.finditer(r"\brrefs\[[^]]*\]\.fd\b", src):
@@ -3278,8 +3264,7 @@ class ImportKeeper(unittest.TestCase):
     def test_an_app_atfork_handler_before_or_after_the_shims_keeps_its_files(self):
         """An app's atfork child handler, registered before or after the
         shim's, closes every inherited fd and puts pipes at the shim's
-        numbers (control socket, lease pidfd, import event). The shim's
-        handler closes only a number that is still its own file: each pipe
+        numbers (control socket, lease pidfd, import event). Each pipe
         is the app's when fork returns and works in the exec'd shell
         (external review of 118d552af, P1)."""
         for order in ("before", "after"):
@@ -3301,8 +3286,7 @@ class ImportKeeper(unittest.TestCase):
         """An app's atfork child handler, run before the shim's, opens a
         pidfd of the lease holder at the lease's number and the GPU device
         file at an import event's, and an eventfd with the wake's count at
-        the wake's: the same pid, inode and count the shim recorded. The shim's handler closes only its inherited open (kcmp
-        against the parent), so both are the app's when fork returns
+        the wake's. All three must still be the app's when fork returns
         (external review of 7afd585fe, P2)."""
         out = self.probe("afoopen")
         self.assertEqual(out.get("lease_pid"), "set", out)
@@ -3477,8 +3461,8 @@ class ImportKeeper(unittest.TestCase):
 
     def test_1000_cycles_with_the_wake_drained_leak_no_fd(self):
         """The app reads the wake at a retired event's number each cycle
-        (the first read takes its count, the identity tag): no fd per cycle, in the
-        app or in a fork child whose identity check then fails."""
+        (the first read drains it). Neither the application nor its fork
+        child should accumulate descriptors across cycles."""
         out = self.probe("evdrain")
         self.assertEqual(out["cycles_failed"], "0", out)
         self.assertEqual(out["wake_at_number"], "1000", "the wake was not at the event's number: %s" % out)
@@ -3486,16 +3470,16 @@ class ImportKeeper(unittest.TestCase):
         self.assertEqual(out["wake_reads"], "1", out)
         # The wake eventfd, made with the first event, kept for the image.
         self.assertEqual(int(out["after"]), int(out["before"]) + 1, "fds left in the app's table: %s" % out)
-        self.assertEqual(out["child_wake_left_open"], "1", "the drained wake's identity check did not fail: %s" % out)
+        self.assertEqual(out["child_wake_left_open"], "1", "the child closed the drained wake: %s" % out)
         self.assertEqual((out["child_fds_min"], out["child_fds_max"]), (out["child_fds_first"],) * 2,
                          "the fork child's fd count changed across cycles: %s" % out)
 
-    def test_a_fork_child_closes_its_inherited_import_events(self):
-        """The child's copy of an import event is closed before fork
-        returns (review of 118d552af, G3)."""
-        out = self.probe("evfork")
-        # child_dev_files: the device files left, libcuda's own (1) only.
-        self.assertEqual((out["parent_open"], out["child_event_open"], out["child_dev_files"]), ("1", "0", "1"), out)
+    def test_a_fork_child_forgets_its_import_events_and_exec_closes_them(self):
+        for env in ("none", "nokcmp"):
+            with self.subTest(env=env):
+                out = self.probe("evfork", env)
+                self.assertEqual(out["parent_open"], "1", out)
+                self.assertEqual((out["child_reset"], out["child_cloexec"]), ("1", "1"), out)
 
     def test_child_without_atfork_handlers_forgets_the_inherited_lease(self):
         """_Fork runs no atfork handler: the child's first start_ctl sees the
@@ -3523,14 +3507,15 @@ class ImportKeeper(unittest.TestCase):
         self.assertEqual((out["child_kstate"], out["child_keeper_own"], out["child_refused"]), ("up", "1", "0"), out)
         self.assertEqual(out["parent_kstate_after"], "up", out)
 
-    def test_fork_child_frees_the_inherited_control_fds_before_app_code(self):
-        out = self.probe("forkchild")
-        self.assertEqual(out["child_status"], "0", out)
-        self.assertEqual((out["child_listen_open"], out["child_lease_open"]), ("0", "0"),
-                         "the child's inherited control socket or lease was open when fork returned: %s" % out)
-        self.assertEqual(out["child_pipe_kept"], "1", "the child's first use closed its file: %s" % out)
-        self.assertEqual(out["child_ctl"], "1", "the child's own control socket did not answer: %s" % out)
-        self.assertEqual(out["parent_ctl"], "1", out)
+    def test_fork_child_forgets_inherited_control_fds_before_app_code(self):
+        for env in ("none", "nokcmp"):
+            with self.subTest(env=env):
+                out = self.probe("forkchild", env)
+                self.assertEqual(out["child_status"], "0", out)
+                self.assertEqual((out["child_reset"], out["child_cloexec"]), ("1", "1"), out)
+                self.assertEqual(out["child_pipe_kept"], "1", "the child's first use closed its file: %s" % out)
+                self.assertEqual(out["child_ctl"], "1", "the child's own control socket did not answer: %s" % out)
+                self.assertEqual(out["parent_ctl"], "1", out)
 
 
 if __name__ == "__main__":

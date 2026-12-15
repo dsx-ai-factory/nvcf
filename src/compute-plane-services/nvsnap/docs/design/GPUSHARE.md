@@ -914,15 +914,13 @@ rollback.
   hooks every close, `dup2`, `dup3`, `write`, `writev` and `sendmsg` the
   shim makes in the app's table through an import, `release`, `quiesce`,
   `resume`, `open`, a lease and a fork, and checks that each app fd is the
-  same file at the end. A fork child keeps none of the shim's state or
-  fds: see the fork contract below. A shim fd kept in a global (the
-  control socket, the lease pidfd, the IMEX OS events and their wake
-  eventfd) is released only
-  through `shim_fd_close`, which sets the variable to -1 before it closes
-  the number: a fork at any instant sees the open fd or -1, never a number
-  already freed that an app thread may have just opened a file at
-  (`test_import_keeper.py`: `leasefork`, `listenfork`, and a source check
-  that no other `close` of such a variable exists). Limits:
+  same file at the end. A fork child resets the shim's state as described
+  below. The shim releases a global fd (the control socket, lease pidfd
+  or IMEX OS event) through `shim_fd_close`. It swaps the variable to -1
+  before closing the number so a concurrent release cannot close a file
+  the app puts there. `test_import_keeper.py` exercises both races
+  (`leasefork`, `listenfork`) and checks for other direct calls to
+  `close`. Limits:
   - An app that closes a number it does not own (a double close, or a
     `close_range` without an `exec`) can take a shim-owned slot, and the
     shim may then act on the app's file there: close it when a lease
@@ -950,29 +948,28 @@ rollback.
     table (`test_fault_sweep.py`).
 - Fork contract. These two rules replace the earlier per-case fork fixes
   (F4, F5, G3, G5, and two from the 2026-12-13 review):
-  - The shim acts on a kept fd number only after an identity proof. Each
-    shim fd kept in a global is recorded with its device and inode (for a
-    pidfd, also the pid it names; for the IMEX wake eventfd, its count) at
-    creation. A fork child closes an inherited number only if it is still
-    that file and `kcmp` shows it is the open the parent holds at that
-    number. Otherwise (and where `kcmp` is denied) it forgets the number,
-    because an app's atfork handler may run first and put its own file
-    there, even a new open of the same pid or device file.
+  - The child forgets inherited fd numbers without closing them. The
+    parent can retire an IMEX event while an earlier child handler runs.
+    Both processes can then duplicate the same application open of the
+    device onto the event number. Even a `kcmp` match against the parent
+    cannot prove that the shim owns it. The listener, lease pidfd, IMEX
+    events and wake eventfd are close-on-exec. A long-lived child that
+    never calls `exec` can keep those resources open until it closes them
+    or exits.
   - The child resets all shim state unconditionally: every lock and
     condition variable, the keeper, the control socket and lease, the
     gates, and the IMEX events. One atfork child handler, registered at
     library load, does this. A child made without the handlers (`_Fork`)
     is detected at its first shim lock, gate entry or event use (a `MADV_WIPEONFORK`
     page; the pid where that is missing). Its first thread there does the
-    same reset, forgetting rather than closing the fds, and the other
-    threads wait for it.
+    same reset while the other threads wait for it.
 
   A child that uses the parent's CUDA context is unsupported (by CUDA).
   The shim guarantees only that a child never blocks on a lock the parent
   held and never closes a file of its own. `libnvsnap_ibv`'s locks are
   outside this (a follow-up). Tests (`test_import_keeper.py`):
-  `atforkorder`, `afoopen`, `forklock` (each lock, fork and `_Fork`),
-  `forkq`, `rawfork4`, `evfork`, `evcancel`.
+  `atforkorder`, `afoalias`, `afoopen`, `forkchild`, `forklock` (each lock,
+  fork and `_Fork`), `forkq`, `rawfork4`, `evfork`, `evcancel`.
 - Exported fds the app keeps: each export's fd is first handed to a keeper
   thread (`nvsnap-gs-keep`) with its own fd table, which the app cannot close
   or reuse. Nothing of the keeper's is ever in the app's fd table: its
@@ -1164,8 +1161,7 @@ rollback.
   never waits for a use and never refuses for one: a thread frozen or
   blocked in a poll on its event can hold one for as long as it waits.
   `release` also needs no new fd. The wake eventfd it uses is made with
-  the first event (its count is a random tag, which tells it apart from
-  any other eventfd), so a full app fd table at `release` cannot leave a
+  the first event, already readable. A full fd table cannot leave a
   device file in place. While holding a use itself, `release` does three
   things in this order:
   1. It marks the event retired.

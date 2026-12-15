@@ -196,84 +196,31 @@ static pthread_mutex_t imex_mu = PTHREAD_MUTEX_INITIALIZER;
 static int (*real_ioctl)(int, unsigned long, ...);
 /* A shim-owned fd kept in a global or static variable (lease_fd,
  * listen_fd, evs[].fd) is released only here: the variable is swapped to
- * -1 before the number is closed. A fork at any instant then sees the
- * open fd (shim-owned; the child's atfork handler closes its copy) or -1,
- * never a number already freed, which another thread may have reused for
- * a file of the app's. Such a variable is set only with the fd already
- * open. tests/gpushare/host/test_import_keeper.py checks that no other
- * close() of one is in the source. */
+ * -1 before the number is closed. A concurrent release cannot close
+ * the number again after the application reuses it. Such a variable
+ * is set only with the fd already open. tests/gpushare/host/test_import_keeper.py
+ * checks that no other close() of one is in the source. */
 static void shim_fd_close(int *v)
 {
     int f = __atomic_exchange_n(v, -1, __ATOMIC_SEQ_CST);
     if (f >= 0) close(f);
 }
 
-/* The identity of a shim fd kept in a global, recorded from the fd before
- * the variable is set (a fork in between sees no identity, and forgets
- * the number). A close by number outside a use the shim holds (the fork
- * child's, see shim_reset) needs it: an app's atfork child handler may
- * run before the shim's, close the inherited numbers and open its own
- * files there. dev and ino tell a socket or a device file; a pidfd or an
- * eventfd may share its inode with every other anonymous file, so it is
- * told by what /proc/self/fdinfo says of it as well: the pid (pidfd) or
- * the count (the IMEX wake eventfd's, a random tag). */
-enum { FID_NONE, FID_INODE, FID_PIDFD, FID_EVENTFD };
-struct fid { dev_t dev; ino_t ino; unsigned long long tag; int kind; };
-static void fid_set(struct fid *id, int fd, int kind, unsigned long long tag)
-{
-    struct stat s;
-    id->kind = FID_NONE;
-    if (fd < 0 || fstat(fd, &s) != 0) return;
-    id->dev = s.st_dev, id->ino = s.st_ino, id->tag = tag;
-    __atomic_store_n(&id->kind, kind, __ATOMIC_SEQ_CST);
-}
-/* key's value in /proc/self/fdinfo/fd (hex: base 16), or -1. open, read
- * and close only: it runs in a fork child's atfork handler. */
-static long long fdinfo_task_val(pid_t tid, int fd, const char *key, int base)
+/* Kernel ID of an eventfd in the named thread's table, or -1. */
+static long long task_eventfd_id(pid_t tid, int fd)
 {
     char p[80], b[1024];
-    if (tid) snprintf(p, sizeof(p), "/proc/self/task/%d/fdinfo/%d", tid, fd);
-    else snprintf(p, sizeof(p), "/proc/self/fdinfo/%d", fd);
+    snprintf(p, sizeof(p), "/proc/self/task/%d/fdinfo/%d", tid, fd);
     int d = open(p, O_RDONLY | O_CLOEXEC);
     if (d < 0) return -1;
     ssize_t n = read(d, b, sizeof(b) - 1);
     close(d);
     if (n <= 0) return -1;
     b[n] = 0;
-    size_t kl = strlen(key);
+    static const char key[] = "eventfd-id:";
     for (char *l = b; l && *l; l = strchr(l, '\n') ? strchr(l, '\n') + 1 : NULL)
-        if (!strncmp(l, key, kl)) return strtoll(l + kl, NULL, base);
+        if (!strncmp(l, key, sizeof(key) - 1)) return strtoll(l + sizeof(key) - 1, NULL, 10);
     return -1;
-}
-static long long fdinfo_val(int fd, const char *key, int base)
-{
-    return fdinfo_task_val(0, fd, key, base);
-}
-/* Is fd still the file id was recorded from? */
-static int fid_is(int fd, const struct fid *id)
-{
-    struct stat s;
-    int k = __atomic_load_n(&id->kind, __ATOMIC_SEQ_CST);
-    if (k == FID_NONE || fd < 0 || fstat(fd, &s) != 0 || s.st_dev != id->dev || s.st_ino != id->ino) return 0;
-    if (k == FID_PIDFD) return fdinfo_val(fd, "Pid:", 10) == (long long)id->tag;
-    if (k == FID_EVENTFD) return (unsigned long long)fdinfo_val(fd, "eventfd-count:", 16) == id->tag;
-    return 1;
-}
-/* The fork child's release of a shim fd kept in a global: the variable is
- * set to -1, and the number closed only if closing (one thread: nothing
- * can open a file there between the check and the close), it is still one
- * of the shim's files (id, or alt: the wake eventfd a retired event's
- * number may hold), and it is the open the parent holds at that number
- * (kcmp): an earlier atfork handler may have opened the same pid or
- * device file there, which id cannot tell apart. Else (kcmp denied too)
- * forgotten: at most a file of the parent's stays open in the child,
- * never one of the child's is closed. */
-static void shim_fd_forget(int *v, const struct fid *id, const struct fid *alt, int closing)
-{
-    int f = __atomic_exchange_n(v, -1, __ATOMIC_SEQ_CST);
-    if (f >= 0 && closing && (fid_is(f, id) || (alt && fid_is(f, alt))) &&
-        syscall(SYS_kcmp, getpid(), getppid(), KCMP_FILE, f, f) == 0)
-        close(f);
 }
 
 /* Fork contract (docs/design/GPUSHARE.md): the shim's state is for one
@@ -288,7 +235,7 @@ static void shim_fd_forget(int *v, const struct fid *id, const struct fid *alt, 
 static int *img;
 static int img_pidmode;
 static pid_t img_pid, img_claim;
-static void shim_reset(int closing);
+static void shim_reset(void);
 static void img_init(void)
 {
     if (__atomic_load_n(&img, __ATOMIC_SEQ_CST)) return;
@@ -324,7 +271,7 @@ static void shim_image_slow(void)
         pid_t me = getpid();
         if (__atomic_load_n(&img_pid, __ATOMIC_SEQ_CST) == me) return;
         if (__atomic_exchange_n(&img_claim, me, __ATOMIC_SEQ_CST) != me) {
-            shim_reset(0);
+            shim_reset();
             __atomic_store_n(&img_pid, me, __ATOMIC_SEQ_CST);
         } else
             while (__atomic_load_n(&img_pid, __ATOMIC_SEQ_CST) != me) sched_yield();
@@ -332,7 +279,7 @@ static void shim_image_slow(void)
     }
     if (__atomic_load_n(&p[0], __ATOMIC_SEQ_CST)) return;
     if (!__atomic_exchange_n(&p[1], 1, __ATOMIC_SEQ_CST)) {
-        shim_reset(0);
+        shim_reset();
         __atomic_store_n(&p[0], 1, __ATOMIC_SEQ_CST);
     } else
         while (!__atomic_load_n(&p[0], __ATOMIC_SEQ_CST)) sched_yield();
@@ -392,13 +339,11 @@ static inline int slock(pthread_mutex_t *m)
  * first, then st 0). */
 #define EV_RETIRED 0x40000000
 #define EV_RETRY   0x20000000  /* retired but the device still needs replacing */
-static struct { uint32_t h; int fd; unsigned gen; int st; struct fid id; } evs[16];
+static struct { uint32_t h; int fd; unsigned gen; int st; } evs[16];
 static unsigned evs_gen;  /* imex_mu: the last event's generation (0: none yet) */
 /* The wake eventfd (see evs): made by the first import_event (imex_mu),
- * kept for the process image; its count, a random tag, tells it from any
- * other eventfd (ev_wake_id). Closed only by a fork child's reset. */
+ * initially readable and kept for the process image. */
 static int ev_wake_fd = -1;
-static struct fid ev_wake_id;
 static __thread struct { int slot; unsigned gen; } import_ref = { -1, 0 };
 
 /* Test hook (the host tests define it before including this file):
@@ -445,8 +390,8 @@ static int ev_control_table(void)
      * before the split. Never publish or use a number on missing proof. */
     int fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
     if (fd < 0) return 0;
-    long long id = fdinfo_task_val(self, fd, "eventfd-id:", 10);
-    int ok = id >= 0 && id == fdinfo_task_val(tid, fd, "eventfd-id:", 10);
+    long long id = task_eventfd_id(self, fd);
+    int ok = id >= 0 && id == task_eventfd_id(tid, fd);
     close(fd);
     return ok;
 }
@@ -538,19 +483,8 @@ static int import_event(uint32_t h)
     if (__atomic_load_n(&ev_wake_fd, __ATOMIC_SEQ_CST) < 0) {
         /* The wake first: "release" then needs no new fd (an app's full
          * table there would leave the device file at the number). */
-        int w = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
-        unsigned long long tag = 0;
-        struct timespec ts;
-        clock_gettime(CLOCK_REALTIME, &ts);
-        tag = ((unsigned long long)ts.tv_nsec << 32 ^ (unsigned long long)ts.tv_sec * 2654435761u ^
-               (unsigned long long)(uintptr_t)&tag ^ (unsigned long long)getpid() << 16);
-        tag = (tag & 0x7fffffffffffffffULL) | 1;
-        if (w >= 0 && write(w, &tag, sizeof(tag)) != sizeof(tag)) {
-            close(w);
-            w = -1;
-        }
+        int w = eventfd(1, EFD_CLOEXEC | EFD_NONBLOCK);
         if (w < 0) return -1;
-        fid_set(&ev_wake_id, w, FID_EVENTFD, tag);
         __atomic_store_n(&ev_wake_fd, w, __ATOMIC_SEQ_CST);
     }
     char p[64], t[64] = "";
@@ -574,7 +508,6 @@ static int import_event(uint32_t h)
     /* A stale reference to slot k counts no use while it is retired; once
      * st is 0 it finds another generation (gen and fd are set first). */
     evs[k].h = h;
-    fid_set(&evs[k].id, fd, FID_INODE, 0);
     __atomic_store_n(&evs[k].gen, ++evs_gen, __ATOMIC_SEQ_CST);
     __atomic_store_n(&evs[k].fd, fd, __ATOMIC_SEQ_CST);
     __atomic_store_n(&evs[k].st, 0, __ATOMIC_SEQ_CST);
@@ -5681,7 +5614,6 @@ static void do_ipcget(unsigned long long base, int s)
 #define GPUSHARE_PIDFD_OPEN(pid) ((int)syscall(SYS_pidfd_open, (pid), 0))
 #endif
 static int lease_fd = -1;
-static struct fid lease_id;  /* lease_fd's (shim_fd_forget) */
 static pid_t lease_pid;
 /* The holder exited while the state lock was busy: the gates are reopened
  * once the lock is free (ctl_main retries about every 3 s: a second's wait,
@@ -5720,7 +5652,6 @@ static int lease_take(int s, char *why, size_t n)
         if (fd < 0 && !gone) snprintf(why, n, "pidfd_open: %s", strerror(errno));
     }
     if (fd >= 0) {
-        fid_set(&lease_id, fd, FID_PIDFD, (unsigned long long)c.pid);
         __atomic_store_n(&lease_fd, fd, __ATOMIC_SEQ_CST);
         lease_pid = c.pid;
         return 0;
@@ -6355,9 +6286,8 @@ static void *ctl_main(void *arg)
 }
 
 /* A fork child's control socket and lease are its parent's: shim_reset
- * releases them (the fork contract), and the child's first start_ctl makes
+ * forgets them (the fork contract), and the child's first start_ctl makes
  * its own. */
-static struct fid listen_id;  /* listen_fd's (shim_fd_forget) */
 static pthread_mutex_t smu = PTHREAD_MUTEX_INITIALIZER;
 static void start_ctl(void)
 {
@@ -6366,7 +6296,6 @@ static void start_ctl(void)
         struct sockaddr_un a;
         socklen_t len = sock_addr(getpid(), &a);
         int ls = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
-        fid_set(&listen_id, ls, FID_INODE, 0);
         __atomic_store_n(&listen_fd, ls, __ATOMIC_SEQ_CST);
         pthread_t t;
         static int handled;  /* the fault handler: once per process image */
@@ -9220,22 +9149,16 @@ void *dlopen(const char *file, int mode)
  * (one translation unit with this file). */
 #include "nvsnap_rdma_users.c"
 
-/* The fork contract (docs/design/GPUSHARE.md): a child's shim state, all
- * of it, unconditionally. closing: the atfork child handler (one thread),
- * which closes each inherited shim fd that is still the shim's file; else
- * (shim_image in a child made without the handlers, where another thread
- * may run) they are forgotten. Only plain stores, the identity checks'
- * fstat, open, read and close, and lock and condition initialisation. */
-static void shim_reset(int closing)
+/* Reset a fork child's shim state without touching inherited fds. An
+ * earlier child handler and the parent can both dup the same application
+ * open onto a recorded number. Even a kcmp match against the parent
+ * cannot prove ownership. The original fds are close-on-exec. */
+static void shim_reset(void)
 {
-    shim_fd_forget(&listen_fd, &listen_id, NULL, closing);
-    shim_fd_forget(&lease_fd, &lease_id, NULL, closing);
+    listen_fd = lease_fd = ev_wake_fd = -1;
     lease_pid = expiry_pid = 0;
     ctl_pid = 0;
     __atomic_store_n(&ev_ctl_tid, 0, __ATOMIC_SEQ_CST);
-    for (int i = 0; i < (int)(sizeof(evs) / sizeof(evs[0])); i++)
-        shim_fd_forget(&evs[i].fd, &evs[i].id, &ev_wake_id, closing);  /* a retired one's may hold the wake */
-    shim_fd_forget(&ev_wake_fd, &ev_wake_id, NULL, closing);
     memset(evs, 0, sizeof(evs));
     for (int i = 0; i < (int)(sizeof(evs) / sizeof(evs[0])); i++) evs[i].fd = -1;
     import_ref.slot = -1;  /* the forking thread's (the others are not in the child) */
@@ -9257,7 +9180,7 @@ static void shim_reset(int closing)
 }
 static void shim_atfork_child(void)
 {
-    shim_reset(1);
+    shim_reset();
     int *p = __atomic_load_n(&img, __ATOMIC_SEQ_CST);
     if (__atomic_load_n(&img_pidmode, __ATOMIC_SEQ_CST)) {
         __atomic_store_n(&img_claim, getpid(), __ATOMIC_SEQ_CST);
