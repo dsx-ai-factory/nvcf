@@ -70,7 +70,7 @@ import org.springframework.test.context.ContextConfiguration;
 @SpringBootTest(classes = App.class, webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT,
         properties = "spring.profiles.active=integrationtest")
 @ContextConfiguration(initializers = IntegrationTestConfiguration.Initializer.class)
-class M0ReadGateIntegrationTest {
+class MigrationReadGateIntegrationTest {
 
     @Autowired
     private KeysDao keysDao;
