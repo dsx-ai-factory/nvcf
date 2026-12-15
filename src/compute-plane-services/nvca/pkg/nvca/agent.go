@@ -2123,11 +2123,48 @@ func (a *Agent) handleInstanceStatusSyncAction(ctx context.Context, req *nvcav2b
 		RequestState:     rs,
 		TerminationCause: tc,
 	}
+	terminating := ra != ICMSInstanceReconcileUpdateOnly
+	if terminating {
+		updateRequest.FailureCategory = string(nvcametrics.ICMSInstanceStateToFailureCategory(tc))
+	}
 	err := a.icmsClient.PostInstanceStatusUpdate(ctx, req.Spec.RequestID, is.ID, updateRequest)
 	if err != nil {
 		return fmt.Errorf("failed to update ICMS instance %s: %w", is.ID, err)
 	}
+	if terminating {
+		a.recordSyncActionTermination(ctx, req, is.ID, updateRequest)
+	}
 	return nil
+}
+
+// recordSyncActionTermination records a corrective-action termination that was posted to ICMS.
+// The post is not a status-loop update, so without this the ledger never learns that the attempt
+// was ended by NVCA: its only terminal event would be the instance-not-found report the loop makes
+// once the Pod is gone, which the SLO counts as a platform failure. Recording the instance as
+// reported terminated also stops the loop from making that report.
+func (a *Agent) recordSyncActionTermination(ctx context.Context, req *nvcav2beta1.ICMSRequest,
+	instanceID string, payload *types.ICMSInstanceStatusUpdateRequest,
+) {
+	log := core.GetLogger(ctx)
+	ru := types.ICMSRequestUpdateInfo{RequestID: req.Spec.RequestID, InstanceID: instanceID, Payload: *payload}
+	a.backendk8scache.EmitICMSEventf(req, v1.EventTypeNormal,
+		string(types.EventCategoryInstanceStatusUpdate), "%v is %v", &ru, instanceID, payload.InstanceState)
+
+	reportedAt := &metav1.Time{Time: core.GetCurrentTime(ctx)}
+	terminated := string(types.ICMSInstanceTerminated)
+	modify := func(_ context.Context, sr *nvcav2beta1.ICMSRequest) {
+		st, ok := sr.Status.Instances[instanceID]
+		if !ok {
+			return
+		}
+		st.Status = terminated
+		st.LastReportedStatus = terminated
+		st.LastReportedTimestamp = reportedAt
+		sr.Status.Instances[instanceID] = st
+	}
+	if !a.backendk8scache.applyICMSRequestStatusChange(ctx, req, modify) {
+		log.WithField("instanceID", instanceID).Warn("Failed to record the sync action termination in the request status")
+	}
 }
 
 func (a *Agent) handleNotFoundInstanceStatusSyncAction(ctx context.Context, reqID, instanceID string, ra ICMSInstanceReconcileState) error {
