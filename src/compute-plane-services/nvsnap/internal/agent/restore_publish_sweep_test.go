@@ -1368,7 +1368,7 @@ func TestRestorePublish_LandedLoneMark(t *testing.T) {
 
 // The API is unreadable all the way through the decision. Once reads
 // recover, a stale event must not restore or unpublish a marked pod.
-// An unmarked pod is revisited just as after an agent restart.
+// Recover only the mark and its original provisional group write.
 func TestRestorePublish_LoneMarkReadOutage(t *testing.T) {
 	n := nthWrite(runLoneSweep(t, 0, faultError).writes, isMark)
 	for _, kind := range []faultKind{faultLanded401, faultError} {
@@ -1379,18 +1379,32 @@ func TestRestorePublish_LoneMarkReadOutage(t *testing.T) {
 			if !there || marked != landed || deleting || observedRestored(r.logs) || !r.localRecorded || len(r.routes) != 1 || len(claimsLeft(t, r.kc)) != 1 || r.group[groupRestoredPodsKey] != "u1/main" {
 				t.Fatalf("uncertain commit decided: there=%v marked=%v deleting=%v routes=%v recorded=%v logs=%s", there, marked, deleting, r.routes, r.localRecorded, r.logs)
 			}
-			if _, done := r.c.attempted.LoadOrStore(loneUID, struct{}{}); done {
-				t.Fatal("the next pod event cannot revisit the unconfirmed mark")
+			p, err := r.kc.CoreV1().Pods("sr-1").Get(t.Context(), "fn-0", metav1.GetOptions{})
+			if err != nil {
+				t.Fatal(err)
 			}
-			revisited := false
+			delete(p.Annotations, webhook.CRIURestoredAnnotation) // stale event
+			w := r.group[groupRestoredPodsByKey]
+			if w == "" {
+				t.Fatal("missing unsettled writer")
+			}
+			var replayed atomic.Bool
 			restoreForRequest = func(*Agent, context.Context, RestoreRequest) (*RestoreResult, error) {
-				revisited = true
+				replayed.Store(true)
 				return nil, errNotPlaceholder
 			}
-			r.c.restore(t.Context(), "sr-1", "fn-0", loneUID, "abc__20261008-101010", "main", "k1", true)
+			r.c.consider(t.Context(), p)
+			var d map[string]string
+			for until := time.Now().Add(2 * time.Second); time.Now().Before(until); {
+				d = recordData(r.kc, criuGroupConfigMapName("k1"))
+				if d[groupRestoredPodsPrevPrefix+w] == "" {
+					break
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
 			there, marked, deleting = podState(r.kc, "sr-1", "fn-0", loneUID)
-			if revisited == landed || !there || !marked || deleting || len(routesOwnedBy(t, r.dyn, "sr-1", loneUID)) != 1 {
-				t.Errorf("revisited=%v there=%v marked=%v deleting=%v", revisited, there, marked, deleting)
+			if replayed.Load() || d[groupRestoredPodsPrevPrefix+w] != "" || d[groupRestoredPodsByKey] != "" || d[groupRestoredPodsKey] != "u1/main" || !there || !marked || deleting || len(routesOwnedBy(t, r.dyn, "sr-1", loneUID)) != 1 {
+				t.Errorf("replayed=%v there=%v marked=%v deleting=%v writer=%q", replayed.Load(), there, marked, deleting, d[groupRestoredPodsByKey])
 			}
 		})
 	}
