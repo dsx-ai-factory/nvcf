@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -548,6 +549,75 @@ func TestNSReleaseEdgeSkipsAPodBeingCaptured(t *testing.T) {
 		if capturehold.Settled(p) != want {
 			t.Errorf("%s released=%v, want %v", name, capturehold.Settled(p), want)
 		}
+	}
+}
+
+// A namespace plan is selected before the driver reads the pod and
+// before the member opens its container. Reusing the name at either
+// step must not checkpoint the replacement.
+func TestNamespaceCheckpointPinsSourceUID(t *testing.T) {
+	for _, tc := range []struct {
+		name                      string
+		planned, current, runtime string
+		wantRequests              int32
+		wantSuccess               bool
+	}{
+		{"same pod", markerUID, markerUID, markerUID, 1, true},
+		{"plan missing UID", "", markerUID, markerUID, 0, false},
+		{"replaced before driver", markerUID, otherMarkerUID, otherMarkerUID, 0, false},
+		{"driver missing UID", markerUID, "", markerUID, 0, false},
+		{"replaced before lookup", markerUID, markerUID, otherMarkerUID, 1, false},
+		{"runtime missing UID", markerUID, markerUID, "", 1, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var requests atomic.Int32
+			peer := &Agent{runtime: uidRuntime{uid: tc.runtime}, log: quietLog()}
+			// Stop at the reservation if the member accepts the container.
+			peer.capturing.Store("0123456789abcdef", struct{}{})
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/v1/checkpoint" {
+					w.WriteHeader(http.StatusNoContent)
+					return
+				}
+				requests.Add(1)
+				var req CheckpointRequest
+				if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+					t.Error(err)
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				_, err := peer.Checkpoint(r.Context(), req)
+				if !tc.wantSuccess {
+					if err == nil || !strings.Contains(err.Error(), "source pod UID") {
+						t.Errorf("want refusal before capture reservation, got %v", err)
+					}
+					w.WriteHeader(http.StatusConflict)
+					return
+				}
+				if !errors.Is(err, ErrCaptureInProgress) {
+					t.Errorf("matching UID did not reach reservation: %v", err)
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(CheckpointResult{CheckpointID: "ck-a", ContainerName: "main"})
+			}))
+			defer srv.Close()
+			u, err := url.Parse(srv.URL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "n1"},
+				Status: corev1.NodeStatus{Addresses: []corev1.NodeAddress{{Type: "InternalIP", Address: u.Hostname()}}}}
+			p := memberPod("a", true, 0)
+			p.UID, p.Spec.NodeName = types.UID(tc.planned), "n1"
+			current := p.DeepCopy()
+			current.UID = types.UID(tc.current)
+			a := &Agent{kubeClient: fake.NewClientset(node, current), config: Config{ListenAddr: ":" + u.Port()}, log: quietLog()}
+			e := &nsEngine{n: &nsCapture{a: a}, log: quietEntry()}
+			out, stopped, err := e.Checkpoint(t.Context(), &nscapture.Plan{Members: []nscapture.Member{{Pod: p, GPU: true}}})
+			if requests.Load() != tc.wantRequests || (err == nil) != tc.wantSuccess || (!tc.wantSuccess && (stopped || len(out) != 0)) {
+				t.Fatalf("requests=%d stopped=%v results=%d err=%v", requests.Load(), stopped, len(out), err)
+			}
+		})
 	}
 }
 
