@@ -344,3 +344,16 @@ func TestLoggerMasksCredentialsInCommands(t *testing.T) {
 		check("DB_PASSWORD=Ab" + sep + "cd" + canary)
 	}
 }
+
+// An assignment inside a JSON string ends before the following field.
+func TestStringAssignmentInObject(t *testing.T) {
+	for _, prefix := range []string{"", "env "} {
+		for _, value := range []string{"a;" + canary, "a\\\"" + canary, "&" + canary} {
+			in := `{"cmd":"` + prefix + "DB_PASSWORD=" + value + `","status":"failed"}`
+			want := `{"cmd":"` + prefix + `DB_PASSWORD=[REDACTED]","status":"failed"}`
+			if got := String(in); got != want || String(got) != want {
+				t.Errorf("String(%q) = %q, want %q", in, got, want)
+			}
+		}
+	}
+}
