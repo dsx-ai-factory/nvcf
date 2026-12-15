@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -917,5 +918,96 @@ func TestModelCacheDoesNotSeedAGenerationNotMarkedComplete(t *testing.T) {
 	}
 	if got := read(t, filepath.Join(to, "weights.bin")); got != "downloaded\n" {
 		t.Fatalf("weights.bin = %q, want the download's: the generation is not marked complete", got)
+	}
+}
+
+// A paused writer can outlive its heartbeat. Even after the helper decides
+// to fall back, it must leave the volume alone until that writer exits.
+func TestModelCachePausedWriterKeepsItsVolume(t *testing.T) {
+	t.Setenv(modelcache.PodUIDEnv, testUID)
+	for _, mode := range []string{"stale", "missing", "seed"} {
+		t.Run(mode, func(t *testing.T) {
+			cache, to, sig := t.TempDir(), t.TempDir(), t.TempDir()
+			if mode == "seed" {
+				cache = cachedModel(t)
+			} else {
+				writePlan(t, cache, modelcache.PlanWait)
+				if err := os.WriteFile(filepath.Join(to, "partial.bin"), []byte("stream"), 0600); err != nil {
+					t.Fatal(err)
+				}
+				if mode == "stale" {
+					hb := filepath.Join(cache, modelcache.StreamingFileOf(testUID))
+					if err := os.WriteFile(hb, nil, 0600); err != nil {
+						t.Fatal(err)
+					}
+					old := time.Now().Add(-time.Minute)
+					if err := os.Chtimes(hb, old, old); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			writer, err := os.Open(to)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer writer.Close()
+			if err := syscall.Flock(int(writer.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+				t.Fatal(err)
+			}
+			args := planArgs(cache, to, "--signal", sig, "--stop-wait", "0")
+			if code, err := modelCacheCmd(args); code == 0 || err == nil {
+				t.Fatalf("wrote over paused stream: code %d err %v", code, err)
+			}
+			if _, err := os.Stat(filepath.Join(to, "weights.bin")); !os.IsNotExist(err) {
+				t.Fatal("started writing")
+			}
+			if mode != "seed" && read(t, filepath.Join(to, "partial.bin")) != "stream" {
+				t.Fatal("stream was removed")
+			}
+			if err := writer.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if code, err := modelCacheCmd(args); code != 0 || err != nil {
+				t.Fatalf("after writer exit: code %d err %v", code, err)
+			}
+			want := "downloaded\n"
+			if mode == "seed" {
+				want = "cached"
+			}
+			if got := read(t, filepath.Join(to, "weights.bin")); got != want {
+				t.Fatalf("weights = %q", got)
+			}
+		})
+	}
+}
+
+// The last write can finish while the helper waits for the stream to
+// surrender ownership. Do not erase a tree behind its completion marker.
+func TestModelCacheLateCompletionWins(t *testing.T) {
+	t.Setenv(modelcache.PodUIDEnv, testUID)
+	cache, to, sig := t.TempDir(), t.TempDir(), t.TempDir()
+	stop := heartbeat(t, cache, modelcache.StreamingFileOf(testUID))
+	writePlan(t, cache, modelcache.PlanWait)
+	if err := os.WriteFile(filepath.Join(to, "weights.bin"), []byte("finished"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		defer stop()
+		for i := 0; i < 200; i++ {
+			if _, err := os.Stat(filepath.Join(sig, modelcache.SignalFile)); err == nil {
+				done <- publish(cache, modelcache.DoneFile(testUID), "")
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		done <- os.ErrDeadlineExceeded
+	}()
+	code, err := modelCacheCmd(planArgs(cache, to, "--signal", sig, "--max-wait", "0"))
+	if markerErr := <-done; markerErr != nil {
+		t.Fatal(markerErr)
+	}
+	if code != 0 || err != nil || read(t, filepath.Join(to, "weights.bin")) != "finished" {
+		t.Fatalf("lost completed stream: code %d err %v", code, err)
 	}
 }

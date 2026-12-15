@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 	"time"
 
@@ -766,5 +767,50 @@ func TestSingleFlightATickRemovesThePlansOfPodsThatLeft(t *testing.T) {
 	}
 	if a.plan(p) != modelcache.PlanDownload {
 		t.Fatalf("the plan of the pod on the node is %q; want it kept", a.plan(p))
+	}
+}
+
+// A helper can be past its plan wait but not have written the first file.
+// The stream must acquire ownership before advertising a wait plan.
+func TestSingleFlightExclusiveVolume(t *testing.T) {
+	kube := fake.NewSimpleClientset()
+	urls := map[string]string{}
+	a, b := newFlightNode(t, kube, "a", urls), newFlightNode(t, kube, "b", urls)
+	pa, pb := flightPod(t, "pa", "a", "ua"), flightPod(t, "pb", "b", "ub")
+	addPod(t, kube, pa)
+	addPod(t, kube, pb)
+	emptyVolumes(t, map[*mcNode]*corev1.Pod{a: pa, b: pb})
+	helper, err := os.Open(b.volume(pb, "ngc-models"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer helper.Close()
+	try := func() error { return syscall.Flock(int(helper.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) }
+	if err := try(); err != nil {
+		t.Fatal(err)
+	}
+	tickAll(a, b)
+	if got := b.plan(pb); got != "" {
+		t.Fatalf("published %q under a helper's lock", got)
+	}
+	if err := syscall.Flock(int(helper.Fd()), syscall.LOCK_UN); err != nil {
+		t.Fatal(err)
+	}
+	tickAll(a, b)
+	if got := b.plan(pb); got != modelcache.PlanWait {
+		t.Fatalf("plan after helper closed = %q", got)
+	}
+	if err := try(); !errors.Is(err, syscall.EWOULDBLOCK) {
+		t.Fatalf("stream does not own the volume: %v", err)
+	}
+	b.c.endFlights(context.Background(), nil)
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		if err := try(); err == nil {
+			break
+		} else if !errors.Is(err, syscall.EWOULDBLOCK) || time.Now().After(deadline) {
+			t.Fatalf("volume after cancellation: %v", err)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }
