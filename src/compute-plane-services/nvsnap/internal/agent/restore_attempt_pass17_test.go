@@ -173,15 +173,20 @@ func TestPass17_RestoreEndSparesARankReplacedDuringIt(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				c, kc, leader, dyn := kubeGroupRestoreFixture(t)
+				casConfigMaps(kc) // lease cleanup can race the retry for the same record
 				c.a.events = k8sevents.NewFakeRecorder(16)
 				uidDeleteKube(kc)
 				calls := 0
+				retried := make(chan struct{})
 				saved := restoreInstance
 				t.Cleanup(func() { restoreInstance = saved })
 				restoreInstance = func(*Agent, context.Context, GroupRestoreRequest, *logrus.Entry) (*GroupRestoreResult, error) {
 					// A collision on the follower immediately starts a fresh
 					// attempt. Only the original attempt races the rollout.
 					calls++
+					if calls == 2 {
+						close(retried)
+					}
 					if calls > 1 {
 						return &GroupRestoreResult{}, nil
 					}
@@ -191,6 +196,14 @@ func TestPass17_RestoreEndSparesARankReplacedDuringIt(t *testing.T) {
 				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 				defer cancel()
 				c.restoreGroup(ctx, leader, "k1", 2)
+				if tc.name == "address collision" {
+					// Wait alone can return during the conflict retry's backoff.
+					select {
+					case <-retried:
+					case <-ctx.Done():
+						t.Fatal("address collision was not retried")
+					}
+				}
 				synctest.Wait()
 				assertReplacementsSurvive(t, kc, dyn, false, "kimi-1")
 				if tc.name == "address collision" && calls != 2 {
