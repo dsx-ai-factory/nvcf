@@ -299,12 +299,15 @@ later takes the name or the inode number of a copy keeps its mode. Without `--ke
 user (the restoring engine's user is not part of the capture's key): directories 0777, files readable by all and
 writable only by their owner. A file only its owner may read keeps its mode: the compile caches and the Hugging Face
 cache write theirs readable by all (umask), and a tool writes a secret owner-only. A credential is kept out of a capture by the capture's credential check and by its
-credential-file list (`cachedirlayout.CredentialFile`: the Hugging Face `token` and `stored_tokens` at an HF home,
-`.netrc`, `.git-credentials`, `.docker/config.json`, `.ngc/config`, credentials under `.aws` and `.config/gcloud`), never by modes:
-no capture holds one of these files, every seed leaves one out, and a generation whose manifest lists one is
-refused, as for any file its tree lacks. An env that names a credential file (`HF_TOKEN_PATH`, `NETRC`, ...:
-`webhook.CachedirCredentialEnv`) may not point into the model subtree, which the rootfs watcher captures; a cache
-location may. Admission, the watcher's check and the fallback's judge with this one rule.
+credential-file list (`cachedirlayout.CredentialFile`). It excludes login files such as `.netrc`, `.npmrc` and the
+Hugging Face `token` and `stored_tokens` at an HF home, plus whole login directories such as `.ssh`, `.config`,
+`.kube`, `.aws` and `.docker` at any depth. Every seed omits them. A generation whose manifest lists one is refused.
+
+The rootfs watcher shares the model subtree too. Only known model and cache paths may point into it
+(`cachedirPathSafe` in `internal/webhook/cachedir.go`). A working directory, HOME, config location or unrecognized
+env name pointing there disables cachedir injection. The webhook drops unsafe entries from operator templates.
+A custom `MODEL_PATH` under the model subtree and arbitrary names on private mounts are supported.
+Admission and both capture checks apply the same rule to the paths they can resolve.
 
 ```text
 <cachedir>/.nvsnap-seed/                      the helper's; refused if a link, another owner's, or writable by others

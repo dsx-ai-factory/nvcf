@@ -156,39 +156,39 @@ var CachedirCompileDirs = cachedirlayout.CompileDirs
 // is one.
 var CachedirScratchDirs = map[string]string{"HF_MODULES_CACHE": "hf_modules"}
 
-// cacheEnvSafe reports whether e, resolved under root, may be set: HOME
-// never; a path in the cachedir outside its model subtree only for a
-// compile cache at its own place.
+// An operator template cannot set HOME or place an arbitrary path in
+// the shared volume. The final pod check also resolves relative paths.
 func cacheEnvSafe(e corev1.EnvVar, root string) bool {
 	if e.Name == "HOME" {
 		return false
 	}
-	rel, err := filepath.Rel(root, e.Value)
-	if !filepath.IsAbs(e.Value) || err != nil || rel == ".." || strings.HasPrefix(rel, "../") {
-		return true
+	for _, value := range filepath.SplitList(e.Value) {
+		rel, err := filepath.Rel(root, value)
+		if !filepath.IsAbs(value) || err != nil || rel == ".." || strings.HasPrefix(rel, "../") {
+			continue
+		}
+		if !cachedirPathSafe(e.Name, filepath.ToSlash(rel)) {
+			return false
+		}
 	}
-	return cachedirPathSafe(e.Name, filepath.ToSlash(rel))
+	return true
 }
 
-// cachedirPathSafe reports whether env name may point at rel, a path in
-// the cachedir volume: a compile cache at its own place, a scratch place
-// of its own, or the model subtree for any name but one that names a
-// credential file (CachedirCredentialEnv). Both captures judge alike: the
-// rootfs watcher's captures the model subtree too, and a credential file
-// a tool keeps there under its own name is left out of it
-// (cachedirlayout.CredentialFile).
+// The whole-volume writer shares model/ across namespaces. Only known
+// cache and model locations belong there. A working directory, HOME or
+// an arbitrary tool's config may put a login file there under any name.
 func cachedirPathSafe(name, rel string) bool {
-	under := func(rel, d string) bool { return rel == d || strings.HasPrefix(rel, d+"/") }
-	d, s := CachedirCompileDirs[name], CachedirScratchDirs[name]
-	return under(rel, "model") && !CachedirCredentialEnv[name] || d != "" && under(rel, d) || s != "" && under(rel, s)
-}
-
-// CachedirCredentialEnv are the env names that name a credential file:
-// pointed into the cachedir, the credential would be captured under a
-// name of the pod's choosing.
-var CachedirCredentialEnv = map[string]bool{
-	"HF_TOKEN_PATH": true, "HF_STORED_TOKENS_PATH": true, "NETRC": true, "DOCKER_CONFIG": true,
-	"AWS_SHARED_CREDENTIALS_FILE": true, "GOOGLE_APPLICATION_CREDENTIALS": true, "CLOUDSDK_CONFIG": true,
+	under := func(d string) bool { return d != "" && (rel == d || strings.HasPrefix(rel, d+"/")) }
+	if under("model") {
+		switch name {
+		case "HF_HOME", "HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE", "HF_DATASETS_CACHE",
+			"HF_ASSETS_CACHE", "HUGGINGFACE_ASSETS_CACHE", "HF_XET_CACHE", "TRANSFORMERS_CACHE",
+			"NIM_CACHE_PATH", "MODEL_PATH", "MODEL_DIR":
+			return true
+		}
+		return false
+	}
+	return under(CachedirCompileDirs[name]) || under(CachedirScratchDirs[name])
 }
 
 // expandEnvRefs expands s as the kubelet expands a container's env value:
@@ -462,7 +462,7 @@ func (m *Mutator) cacheEnvVars(root string) []corev1.EnvVar {
 		if cacheEnvSafe(e, root) {
 			kept = append(kept, e)
 		} else {
-			m.logger().WithField("name", e.Name).Warn("cachedir: the env template points a variable into the cache other than a compile cache at its place; not setting it")
+			m.logger().WithField("name", e.Name).Warn("cachedir: skipping an unsafe env template path")
 		}
 	}
 	return kept
@@ -693,7 +693,7 @@ func (m *Mutator) cacheDirPatchesKeeping(pod *corev1.Pod, keep map[string]bool) 
 			names = append(names, d.Name)
 		}
 		m.logger().WithFields(map[string]any{"pod": pod.Namespace + "/" + pod.Name, "env": names}).
-			Warn("cachedir: the pod points env into the cache other than a compile cache at its place; not injecting the cachedir")
+			Warn("cachedir: skipping cachedir injection for unsafe pod paths")
 		return nil
 	}
 	patches := make([]PatchOp, 0, 5+len(envs))

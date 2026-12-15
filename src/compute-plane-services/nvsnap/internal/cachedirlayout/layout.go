@@ -35,35 +35,26 @@ func Consumers() []string { return slices.Sorted(maps.Values(CompileDirs)) }
 // compile cache: never captured, never served.
 const GenerationRoot = ".nvsnap-seed"
 
-// CredentialFile reports whether rel, a slash-separated path in a pod's
-// cachedir, is a file a tool keeps a credential in, wherever it is in
-// the volume: no capture holds one and no seed installs one. A login at
-// run time sets no env a check could judge, so these are left out by
-// name:
-//   - the Hugging Face token and stored tokens at an HF home (the
-//     volume's root, anywhere in its model subtree, where HF_HOME may
-//     point, or a huggingface directory);
-//   - .netrc, .git-credentials, .docker/config.json, .ngc/config;
-//   - credentials under .aws, and under .config/gcloud.
+// CredentialFile covers credential names and entire login directories
+// at any depth. For example AWS SSO writes tokens under generated names
+// in .aws/sso/cache. Test every component so the same rule protects a
+// flat manifest, a tree walk and the check for linked credentials.
 func CredentialFile(rel string) bool {
 	rel = path.Clean(strings.TrimPrefix(rel, "/"))
-	base, dir := path.Base(rel), path.Dir(rel)
-	segs := strings.Split(dir, "/")
-	switch {
-	case base == ".netrc" || base == ".git-credentials":
+	for part := range strings.SplitSeq(rel, "/") {
+		switch part {
+		case ".ssh", ".gnupg", ".aws", ".azure", ".config", ".kube", ".docker", ".ngc", ".git":
+			return true
+		}
+	}
+	switch path.Base(rel) {
+	case ".netrc", ".git-credentials", ".gitconfig", ".npmrc", ".pypirc", ".boto", ".s3cfg", ".curlrc", ".wgetrc":
 		return true
-	case base == "token" || base == "stored_tokens":
+	case "token", "stored_tokens":
+		// HF_HOME may point anywhere below model/.
+		dir := path.Dir(rel)
 		p := path.Base(dir)
 		return dir == "." || dir == "model" || strings.HasPrefix(dir, "model/") || p == "huggingface" || p == ".huggingface"
-	case base == "config.json" && path.Base(dir) == ".docker", base == "config" && path.Base(dir) == ".ngc":
-		return true
-	case slices.Contains(segs, ".aws") && strings.Contains(base, "credentials"):
-		return true
-	}
-	for i := 0; i+1 < len(segs); i++ {
-		if segs[i] == ".config" && segs[i+1] == "gcloud" {
-			return strings.Contains(rel[strings.Index(rel, ".config/gcloud/"):], "credentials")
-		}
 	}
 	return false
 }
@@ -80,10 +71,7 @@ func CredentialLink(rel, target string) bool {
 		return true
 	}
 	switch path.Base(rel) {
-	case ".aws", ".config", ".ngc", ".docker", "huggingface", ".huggingface":
-		return true
-	}
-	if strings.Contains("/"+rel+"/", "/.aws/") || strings.Contains("/"+rel+"/", "/.config/gcloud/") {
+	case "huggingface", ".huggingface":
 		return true
 	}
 	if !strings.HasPrefix(rel, "model/") {
