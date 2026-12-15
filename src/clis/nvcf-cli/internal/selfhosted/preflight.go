@@ -319,11 +319,95 @@ func DefaultToolsWithPreferredDir(preferredDir string) []BinarySpec {
 
 func preferredDirLookPath(preferredDir string, fallback func(string) (string, error)) func(string) (string, error) {
 	return func(name string) (string, error) {
-		candidate := filepath.Join(preferredDir, name)
-		if info, err := os.Stat(candidate); err == nil && !info.IsDir() && info.Mode()&0o111 != 0 {
-			return candidate, nil
+		if resolved, ok := usablePreferredBinary(preferredDir, filepath.Join(preferredDir, name)); ok {
+			return resolved, nil
 		}
 		return fallback(name)
+	}
+}
+
+// writableByOthers is the group and world write permission.
+const writableByOthers = 0o022
+
+// preferredToolOwnerOK reports whether a preferred tool or a directory above it
+// has an owner no other local user can act as. Tests replace it to simulate
+// files owned by another user.
+var preferredToolOwnerOK = ownedBySelfOrRoot
+
+// usablePreferredBinary returns the file candidate resolves to and reports
+// whether it is an executable regular file inside preferredDir that no other
+// local user can replace. Callers run the resolved path, so symlinks that the
+// check followed are not followed again. The file and every directory checked
+// must belong to the current user or root. The file and every directory from
+// bin/ down to it must not be group- or world-writable. Every directory above
+// bin/, up to the root, must not let another user replace an entry: group- or
+// world-writable is allowed only with the sticky bit, as on /tmp. Otherwise
+// preflight falls back to the host PATH rather than executing it.
+func usablePreferredBinary(preferredDir, candidate string) (string, bool) {
+	absDir, err := filepath.Abs(preferredDir)
+	if err != nil {
+		return "", false
+	}
+	dirInfo, err := os.Stat(absDir)
+	if err != nil || !dirInfo.IsDir() {
+		return "", false
+	}
+	resolvedDir, err := filepath.EvalSymlinks(absDir)
+	if err != nil {
+		return "", false
+	}
+	absCandidate, err := filepath.Abs(candidate)
+	if err != nil {
+		return "", false
+	}
+	resolved, err := filepath.EvalSymlinks(absCandidate)
+	if err != nil {
+		return "", false
+	}
+	rel, err := filepath.Rel(resolvedDir, resolved)
+	if err != nil || !filepath.IsLocal(rel) {
+		return "", false
+	}
+	info, err := os.Stat(resolved)
+	if err != nil || !info.Mode().IsRegular() {
+		return "", false
+	}
+	perm := info.Mode().Perm()
+	if perm&0o111 == 0 || perm&writableByOthers != 0 || !preferredToolOwnerOK(info) {
+		return "", false
+	}
+	if !safeDirChain(filepath.Dir(resolved), resolvedDir) || !safeDirChain(absDir, absDir) {
+		return "", false
+	}
+	return resolved, true
+}
+
+// safeDirChain walks from dir up to the root. Every directory must belong to
+// the current user or root. Directories at or below binDir must not be group-
+// or world-writable; directories above it may be only with the sticky bit,
+// which stops other users from replacing entries.
+func safeDirChain(dir, binDir string) bool {
+	for {
+		info, err := os.Stat(dir)
+		if err != nil {
+			return false
+		}
+		if !preferredToolOwnerOK(info) {
+			return false
+		}
+		mode := info.Mode()
+		if mode.Perm()&writableByOthers != 0 {
+			rel, err := filepath.Rel(binDir, dir)
+			insideBin := err == nil && filepath.IsLocal(rel)
+			if insideBin || mode&os.ModeSticky == 0 {
+				return false
+			}
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return true
+		}
+		dir = parent
 	}
 }
 
