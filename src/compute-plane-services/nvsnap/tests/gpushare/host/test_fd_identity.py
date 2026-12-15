@@ -1314,8 +1314,16 @@ int main(int argc, char **argv)
                   : !strcmp(c, "mx_oldkernel_crio") ? (deny_errno(ENOSYS, 3, old) || deny_errno(EPERM, 1, crio))
                   : -1;
         if (bad) return 3;
-        /* the control thread's first act (a transient fd) is done first */
-        request(getpid(), "tids", -1, r2, sizeof(r2), NULL);
+        /* The reply can arrive before the control thread closes its
+         * accepted socket. Wait for EOF too: an export can reuse that
+         * number between the two snapshots and appear to add no fd. */
+        struct sockaddr_un addr;
+        int len = sock_addr(getpid(), &addr);
+        int ping = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+        if (ping < 0 || connect(ping, (struct sockaddr *)&addr, len) ||
+            msg_send(ping, "tids", -1) || msg_recv(ping, r2, sizeof(r2), NULL) ||
+            strncmp(r2, "ok tids", 7) || recv(ping, r2, 1, 0) != 0) return 3;
+        close(ping);
         r2[0] = 0;
         char was[1024], now[1024];
         for (int i = 0; i < 1024; i++) was[i] = fcntl(i, F_GETFD) >= 0;
