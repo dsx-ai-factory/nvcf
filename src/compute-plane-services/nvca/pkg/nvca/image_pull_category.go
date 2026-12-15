@@ -18,7 +18,11 @@ limitations under the License.
 package nvca
 
 import (
+	"context"
+	"slices"
+
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	nvcametrics "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/metrics"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/metrics/workloadtypes"
@@ -60,14 +64,46 @@ func onlyWorkerContainersFailedImagePull(ps corev1.PodStatus) bool {
 	return true
 }
 
-// purgeFailureCategory is the failure category of a purged Pod: the one of its state, except an image
-// pull failure of NVCF's own containers when WorkerImagePullCategory is enabled.
-func (c K8sComputeBackend) purgeFailureCategory(state types.ICMSInstanceState, ps corev1.PodStatus) workloadtypes.FailureCategory {
+// purgeFailureCategory is the failure category of a purged Pod: the one of its state, except for two
+// reclassifications that are each behind a feature flag. An image pull failure of NVCF's own containers
+// is worker_image_pull. A Pod that stays unscheduled because a claim it uses cannot bind is a storage
+// failure, not no_capacity.
+func (c K8sComputeBackend) purgeFailureCategory(ctx context.Context, state types.ICMSInstanceState, pod *corev1.Pod) workloadtypes.FailureCategory {
 	category := nvcametrics.ICMSInstanceStateToFailureCategory(state)
-	if category == workloadtypes.FailureCategoryImagePull && c.bk8s.featureFlagFetcher != nil &&
+	if c.bk8s.featureFlagFetcher == nil {
+		return category
+	}
+	switch {
+	case category == workloadtypes.FailureCategoryImagePull &&
 		c.bk8s.featureFlagFetcher.IsFeatureFlagEnabled(featureflag.WorkerImagePullCategory) &&
-		onlyWorkerContainersFailedImagePull(ps) {
+		onlyWorkerContainersFailedImagePull(pod.Status):
 		return workloadtypes.FailureCategoryWorkerImagePull
+	case category == workloadtypes.FailureCategoryNoCapacity &&
+		c.bk8s.featureFlagFetcher.IsFeatureFlagEnabled(featureflag.UnscheduledStorageCategory):
+		return c.unscheduledStorageCategory(ctx, pod, category)
 	}
 	return category
+}
+
+// unscheduledStorageCategory returns the storage failure category when a claim the Pod mounts has
+// failed to bind, and fallback otherwise, including when a claim cannot be read. A shared (ReadWriteMany)
+// claim is shared_storage, any other is persistent_storage.
+func (c K8sComputeBackend) unscheduledStorageCategory(ctx context.Context, pod *corev1.Pod,
+	fallback workloadtypes.FailureCategory,
+) workloadtypes.FailureCategory {
+	claims := c.clients.K8s.CoreV1().PersistentVolumeClaims(pod.Namespace)
+	for _, volume := range pod.Spec.Volumes {
+		if volume.PersistentVolumeClaim == nil {
+			continue
+		}
+		pvc, err := claims.Get(ctx, volume.PersistentVolumeClaim.ClaimName, metav1.GetOptions{})
+		if err != nil || !c.claimFailedToBind(pvc) {
+			continue
+		}
+		if slices.Contains(pvc.Spec.AccessModes, corev1.ReadWriteMany) {
+			return workloadtypes.FailureCategorySharedStorage
+		}
+		return workloadtypes.FailureCategoryPersistentStorage
+	}
+	return fallback
 }

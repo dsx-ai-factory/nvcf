@@ -96,6 +96,12 @@ var (
 	// unchanged. Disabled by default so the reclassification can be rolled out, and back, per cluster.
 	WorkerImagePullCategory = newFeatureFlag("WorkerImagePullCategory", newBool(false))
 
+	// UnscheduledStorageCategory reports a Pod that stays unscheduled because a PersistentVolumeClaim it uses
+	// cannot bind as failure category shared_storage or persistent_storage instead of no_capacity. The reported
+	// instance state is unchanged. Disabled by default so the reclassification can be rolled out, and back, per
+	// cluster.
+	UnscheduledStorageCategory = newFeatureFlag("UnscheduledStorageCategory", newBool(false))
+
 	// AllowWorkloadKubernetesAPIAccess allows workload pods to access the Kubernetes API.
 	// Required for First Class Operator (FCO) support.
 	AllowWorkloadKubernetesAPIAccess = newFeatureFlag("AllowWorkloadKubernetesAPIAccess", newBool(false))

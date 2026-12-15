@@ -132,8 +132,8 @@ func TestImagePullPurge_CategoryComesFromThePodThatWasRemoved(t *testing.T) {
 	require.True(t, purged)
 	require.NotNil(t, removed)
 	assert.Equal(t, workloadtypes.FailureCategoryImagePull,
-		backend.purgeFailureCategory(types.ICMSInstanceFailedImagePullIssues, removed.Status))
+		backend.purgeFailureCategory(newTestContext(), types.ICMSInstanceFailedImagePullIssues, removed))
 	assert.Equal(t, workloadtypes.FailureCategoryWorkerImagePull,
-		backend.purgeFailureCategory(types.ICMSInstanceFailedImagePullIssues, stale.Status),
+		backend.purgeFailureCategory(newTestContext(), types.ICMSInstanceFailedImagePullIssues, stale),
 		"the earlier read alone would have named it worker-only")
 }
