@@ -3629,7 +3629,7 @@ func TestLoneRestore_UncertainMarkKeepsRunningIdentity(t *testing.T) {
 // A restarted agent may find an existing grant. Only a grant this
 // attempt created can be revoked when the pre-restore pod read fails.
 func TestLoneRestore_PreflightFailureAfterAdoption(t *testing.T) {
-	for _, tc := range []string{"adopted", "new grant", "expired grant", "worker failed", "holder gone"} {
+	for _, tc := range []string{"adopted", "transient absence", "new grant", "expired grant", "worker failed", "holder gone"} {
 		t.Run(tc, func(t *testing.T) {
 			fastIdentity(t)
 			ctx := t.Context()
@@ -3656,7 +3656,11 @@ func TestLoneRestore_PreflightFailureAfterAdoption(t *testing.T) {
 				return nil, errors.New("worker failed")
 			}
 			faulted := false
+			var absent atomic.Bool
 			kc.PrependReactor("get", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+				if tc == "transient absence" && faulted && absent.CompareAndSwap(false, true) {
+					return true, nil, apierrors.NewNotFound(corev1.Resource("pods"), p.Name)
+				}
 				if tc == "worker failed" || opened.Load() == 0 || faulted {
 					return false, nil, nil
 				}
@@ -3669,12 +3673,26 @@ func TestLoneRestore_PreflightFailureAfterAdoption(t *testing.T) {
 				}
 				return true, nil, apierrors.NewInternalError(errors.New("cannot confirm placeholder"))
 			})
-			c.restore(ctx, p.Namespace, p.Name, p.UID, "ck", "main", idKey, false)
+			if tc == "transient absence" {
+				// Isolate the keeper's first ownership read. The refusal
+				// handler also reads the pod and could consume this fault.
+				k, err := c.identityBeforeRestore(ctx, ctx, idKey, []*corev1.Pod{p}, p, idLog())
+				if err != nil || k == nil {
+					t.Fatalf("adopt lease: %v", err)
+				}
+				_, err = c.samePlaceholder(ctx, p.Namespace, p.Name, p.UID, "ck")
+				k.restored(err)
+			} else {
+				c.restore(ctx, p.Namespace, p.Name, p.UID, "ck", "main", idKey, false)
+			}
 			for until := time.Now().Add(2 * time.Second); closed.Load() != 1 && time.Now().Before(until); {
 				time.Sleep(time.Millisecond)
 			}
 			d := recordData(kc, rec.Name)
-			adopted := tc == "adopted"
+			adopted := tc == "adopted" || tc == "transient absence"
+			if tc == "transient absence" && !absent.Load() {
+				t.Fatal("the transient absence did not trigger")
+			}
 			if opened.Load() != 1 || closed.Load() != 1 || faulted != (tc != "worker failed") || f.live(idLease) != adopted || (d[identityHolderKey] == holderOf(p)) != adopted {
 				t.Fatalf("faulted=%v opened=%d closed=%d lease=%v holder=%q", faulted, opened.Load(), closed.Load(), f.live(idLease), d[identityHolderKey])
 			}
