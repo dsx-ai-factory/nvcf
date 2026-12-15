@@ -536,7 +536,7 @@ func (c *criuAutoRestorer) restore(ctx context.Context, ns, pod string, uid type
 				// Only the lone mark is a commit. Keep its routes and
 				// record, and let the next unmarked event revisit it.
 				c.attempted.Delete(uid)
-				return fmt.Errorf("%w: %v", errCommitUnsettled, markErr)
+				return fmt.Errorf("%w: %w", errCommitUnsettled, markErr)
 			}
 			return markErr
 		}, func() {
@@ -810,7 +810,7 @@ func (a *Agent) restoredMarkLanded(ctx context.Context, ns, name string, uid typ
 		return readErr == nil || apierrors.IsNotFound(readErr), readErr
 	})
 	if err != nil {
-		return false, fmt.Errorf("%w: %v", errMarkUnsettled, err)
+		return false, fmt.Errorf("%w: %w", errMarkUnsettled, err)
 	}
 	if cur == nil || cur.UID != uid || cur.DeletionTimestamp != nil {
 		return false, errRankNotMarked

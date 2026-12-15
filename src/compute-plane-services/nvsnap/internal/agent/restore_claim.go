@@ -921,7 +921,7 @@ func (c *criuAutoRestorer) considerRestoringClaim(ctx context.Context, pod *core
 	// Keep the pod and claim until its registration is gone. A lost
 	// pod delete reply can leave no pod for the next event to retry.
 	if routed {
-		if err := c.a.deleteOwnedRegistrations(ctx, []*corev1.Pod{cur}, true); err != nil {
+		if err = c.a.deleteOwnedRegistrations(ctx, []*corev1.Pod{cur}, true); err != nil {
 			log.WithError(err).Warn("CRIU group restore: cannot withdraw an uncommitted rank's routes, will retry on a later event")
 			return
 		}
