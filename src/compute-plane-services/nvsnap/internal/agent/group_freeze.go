@@ -328,7 +328,9 @@ func driveGroupFreeze(ctx context.Context, client *http.Client, session, phase s
 				held := false
 				select {
 				case <-gate:
-					held = true
+					// A UID conflict cancels the hold before it opens
+					// this gate. Both channels can be ready together.
+					held = ctx.Err() == nil
 				case <-time.After(holdGateWait):
 					log.WithField("wait", holdGateWait).Warn("group capture: the instance's pods are not all held in time; aborting the capture rather than dump it partly held")
 				case <-ctx.Done():
@@ -461,7 +463,7 @@ func (h *instanceHold) holdRanks() {
 		h.ranksBegun.Store(true)
 		go func() {
 			defer close(h.ranksDone)
-			holdMembers(h.ctx, h.client, h.session, h.members, h.bases, false, h.log)
+			holdMembers(h.ctx, h.client, h.session, h.members, h.bases, false, h.log, h.cancel)
 		}()
 	})
 }
@@ -481,7 +483,7 @@ func (h *instanceHold) holdCompanions() {
 		go func() {
 			defer close(h.companionsDone)
 			<-h.ranksDone
-			holdMembers(h.ctx, h.client, h.session, h.members, h.bases, true, h.log)
+			holdMembers(h.ctx, h.client, h.session, h.members, h.bases, true, h.log, h.cancel)
 		}()
 	})
 }
@@ -522,7 +524,7 @@ func (h *instanceHold) wait() {
 // comes after its release).
 func driveInstanceFreeze(ctx context.Context, client *http.Client, session string, members []freezeMember, hold *instanceHold, log *logrus.Entry) {
 	steps := hold.steps()
-	if !driveGroupFreeze(ctx, client, session, "", members, 200*time.Millisecond, log, steps.atFreezePoint, steps.gate, hold.cancel) {
+	if !driveGroupFreeze(hold.ctx, client, session, "", members, 200*time.Millisecond, log, steps.atFreezePoint, steps.gate, hold.cancel) {
 		return
 	}
 	// Dumped, the members wait stopped until all are: none resumes to
@@ -533,7 +535,7 @@ func driveInstanceFreeze(ctx context.Context, client *http.Client, session strin
 // holdMembers holds the member pods of capture session that are
 // companions, or GPU ranks (pod_hold.go): a companion's whole pod, a GPU
 // rank's but for the container it saves.
-func holdMembers(ctx context.Context, client *http.Client, session string, members []CheckpointRequest, bases []string, companions bool, log *logrus.Entry) {
+func holdMembers(ctx context.Context, client *http.Client, session string, members []CheckpointRequest, bases []string, companions bool, log *logrus.Entry, conflict context.CancelFunc) {
 	var wg sync.WaitGroup
 	n := 0
 	for i := range members {
@@ -549,12 +551,20 @@ func holdMembers(ctx context.Context, client *http.Client, session string, membe
 			if m.SourcePodUID != "" {
 				u += "&sourcePodUid=" + url.QueryEscape(m.SourcePodUID)
 			}
-			if err := postNoContent(ctx, client, u); err != nil {
+			if status, err := postNoContent(ctx, client, u); err != nil {
+				// A changed pod or an already released hold invalidates
+				// this session. Other hold failures remain best effort.
+				if status == http.StatusConflict {
+					conflict()
+				}
 				log.WithError(err).WithField("pod", m.Namespace+"/"+m.PodName).Warn("group capture: cannot hold a member's pod; it keeps running during the capture")
 			}
 		}(bases[i], &members[i])
 	}
 	wg.Wait()
+	if ctx.Err() != nil {
+		return
+	}
 	what := "the GPU ranks' pods are held, each but for its saving container"
 	if companions {
 		what = "the companions' pods are held"
@@ -568,25 +578,25 @@ func releaseMembers(ctx context.Context, client *http.Client, session string, me
 	for i := range members {
 		m := &members[i]
 		u := fmt.Sprintf("%s/v1/group-freeze/%s/%s/%s?phase=release", bases[i], url.PathEscape(session), url.PathEscape(m.Namespace), url.PathEscape(m.PodName))
-		if err := postNoContent(context.WithoutCancel(ctx), client, u); err != nil {
+		if _, err := postNoContent(context.WithoutCancel(ctx), client, u); err != nil {
 			log.WithError(err).WithField("pod", m.Namespace+"/"+m.PodName).Warn("group capture: cannot release a member's hold; its agent thaws it on its own")
 		}
 	}
 }
 
-func postNoContent(ctx context.Context, client *http.Client, u string) error {
+func postNoContent(ctx context.Context, client *http.Client, u string) (int, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u, http.NoBody)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode/100 != 2 {
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return fmt.Errorf("%s: %s", resp.Status, strings.TrimSpace(string(b)))
+		return resp.StatusCode, fmt.Errorf("%s: %s", resp.Status, strings.TrimSpace(string(b)))
 	}
-	return nil
+	return resp.StatusCode, nil
 }

@@ -38,6 +38,7 @@ import (
 	"github.com/sirupsen/logrus"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
+	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/containerd"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/criu/mountinfo"
@@ -683,7 +684,9 @@ func (a *Agent) Checkpoint(ctx context.Context, req CheckpointRequest) (_ *Check
 		discoverSpan.End()
 		return nil, fmt.Errorf("failed to find container: %w", err)
 	}
-	if req.SourcePodUID != "" && containerInfo.Labels["io.kubernetes.pod.uid"] != req.SourcePodUID {
+	sourceUID := containerInfo.Labels["io.kubernetes.pod.uid"]
+	if (req.SourcePodUID != "" && sourceUID != req.SourcePodUID) ||
+		(req.PodName != "" && a.kubeClient != nil && sourceUID == "") {
 		discoverSpan.End()
 		return nil, errSourcePodChanged
 	}
@@ -1022,10 +1025,10 @@ func (a *Agent) Checkpoint(ctx context.Context, req CheckpointRequest) (_ *Check
 		criuSpan.End()
 		// A rank of a group capture is one engine with its peers: the
 		// group's driver replaces the whole instance.
-		if sourceMustBeReplaced(err) && a.kubeClient != nil && req.GPUShareGroupSize == 0 {
+		if sourceMustBeReplaced(err) && a.kubeClient != nil && req.GPUShareGroupSize == 0 && sourceUID != "" {
 			// Its controller replaces it with a pod that serves.
 			log.WithError(err).Error("the capture left the workload unusable; deleting its pod")
-			if derr := a.deletePodRetrying(context.WithoutCancel(ctx), req.Namespace, req.PodName, ""); derr != nil {
+			if derr := a.deletePodRetrying(context.WithoutCancel(ctx), req.Namespace, req.PodName, types.UID(sourceUID)); derr != nil {
 				log.WithError(derr).Error("cannot delete the unusable workload's pod")
 			}
 		}

@@ -1204,6 +1204,9 @@ func (a *Agent) groupCheckpoint(ctx context.Context, req GroupCheckpointRequest,
 		if pod.UID == "" || m.SourcePodUID != "" && string(pod.UID) != m.SourcePodUID {
 			return nil, fmt.Errorf("member %s/%s: source pod UID changed or missing before checkpoint", m.Namespace, m.PodName)
 		}
+		if pod.DeletionTimestamp != nil || pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed {
+			return nil, fmt.Errorf("member %s/%s: source pod is ending", m.Namespace, m.PodName)
+		}
 		uids[i] = pod.UID
 		req.Members[i].SourcePodUID = string(pod.UID)
 		baselines[i] = baselineOf(pod)
