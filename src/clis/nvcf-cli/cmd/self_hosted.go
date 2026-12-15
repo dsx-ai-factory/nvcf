@@ -179,25 +179,11 @@ func resolveICMSURL(flagValue string) string {
 // (derived, true) when the input host actually starts with "api."; (input,
 // false) otherwise so the caller can fall back without a behavior change.
 func deriveICMSFromAPI(rawURL string) (string, bool) {
-	u, err := url.Parse(rawURL)
-	if err != nil || u.Host == "" {
-		return rawURL, false
-	}
-	if !strings.HasPrefix(u.Hostname(), "api.") {
-		return rawURL, false
-	}
-	u.Host = hostWithOptionalPort("sis."+strings.TrimPrefix(u.Hostname(), "api."), u.Port())
-	return u.String(), true
+	return client.DeriveICMSURL(rawURL)
 }
 
 func deriveSiblingHTTPServiceURL(rawURL, service string) string {
-	u, err := url.Parse(rawURL)
-	if err != nil || u.Host == "" {
-		return rawURL
-	}
-	host := siblingServiceHost(u.Hostname(), service)
-	u.Host = hostWithOptionalPort(host, u.Port())
-	return u.String()
+	return client.DeriveSiblingHTTPServiceURL(rawURL, service)
 }
 
 func deriveNATSURL(rawURL string) string {
@@ -376,17 +362,9 @@ func isLocalhostDomain(host string) bool {
 }
 
 func siblingServiceHost(host, service string) string {
-	for _, prefix := range []string{"api.", "sis.", "reval.", "nats."} {
-		if strings.HasPrefix(host, prefix) {
-			return service + "." + strings.TrimPrefix(host, prefix)
-		}
-	}
-	return host
+	return client.SiblingServiceHost(host, service)
 }
 
 func hostWithOptionalPort(host, port string) string {
-	if port == "" {
-		return host
-	}
-	return net.JoinHostPort(host, port)
+	return client.HostWithOptionalPort(host, port)
 }

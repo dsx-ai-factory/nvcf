@@ -20,7 +20,8 @@ package client
 import (
 	"log"
 	"strings"
-	"sync"
+
+	"github.com/spf13/viper"
 
 	"nvcf-cli/internal/state"
 )
@@ -62,27 +63,20 @@ func TaskKeyBinding(c *Config) string {
 	return KeyBinding(c.ClientID, c.BaseNVCTURL, c.NVCTHost)
 }
 
-var (
-	eventLedgerBindingMu sync.RWMutex
-	eventLedgerBinding   func(*Config) string
-)
-
-// SetEventLedgerKeyBinding registers how the Event Ledger key binding is
-// computed. The Event Ledger route is resolved by the command layer, so it
-// registers the function at startup.
-func SetEventLedgerKeyBinding(fn func(*Config) string) {
-	eventLedgerBindingMu.Lock()
-	defer eventLedgerBindingMu.Unlock()
-	eventLedgerBinding = fn
+// EventLedgerKeyBinding returns the binding for the Event Ledger API key.
+func EventLedgerKeyBinding(c *Config) string {
+	return KeyBinding(c.ClientID, EventLedgerURL(c), viper.GetString("event_ledger_host"))
 }
 
-func currentEventLedgerKeyBinding(c *Config) (string, bool) {
-	eventLedgerBindingMu.RLock()
-	defer eventLedgerBindingMu.RUnlock()
-	if eventLedgerBinding == nil {
-		return "", false
-	}
-	return eventLedgerBinding(c), true
+// ICMSKeyBinding returns the binding for an ICMS API key sent to the
+// configured ICMS endpoint.
+func ICMSKeyBinding(c *Config) string {
+	return ICMSKeyBindingFor(c, ConfiguredICMSURL(c))
+}
+
+// ICMSKeyBindingFor returns the binding for an ICMS API key sent to icmsURL.
+func ICMSKeyBindingFor(c *Config, icmsURL string) string {
+	return KeyBinding(c.ClientID, icmsURL, c.ICMSHost)
 }
 
 // boundStateCredentials returns a copy of s without the saved credentials
@@ -104,10 +98,13 @@ func boundStateCredentials(s *state.State, route *Config) *state.State {
 		logDroppedStateCredential(route, "task API key")
 		out.NVCTAPIKey = ""
 	}
-	if current, ok := currentEventLedgerKeyBinding(route); ok &&
-		mismatchedBinding(s.EventLedgerAPIKey, s.EventLedgerAPIKeyBinding, current) {
+	if mismatchedBinding(s.EventLedgerAPIKey, s.EventLedgerAPIKeyBinding, EventLedgerKeyBinding(route)) {
 		logDroppedStateCredential(route, "Event Ledger API key")
 		out.EventLedgerAPIKey = ""
+	}
+	if mismatchedBinding(s.ICMSAPIKey, s.ICMSAPIKeyBinding, ICMSKeyBinding(route)) {
+		logDroppedStateCredential(route, "ICMS API key")
+		out.ICMSAPIKey = ""
 	}
 	if mismatchedBinding(s.Token, s.TokenBinding, AdminTokenBinding(route)) {
 		logDroppedStateCredential(route, "admin token")

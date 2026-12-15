@@ -429,17 +429,7 @@ func checkICMSURLTokenBinding(cmd *cobra.Command, config *client.Config) error {
 // configuredICMSURL picks the ICMS URL from configuration alone:
 // NVCF_ICMS_URL, then icms_url, then the URL derived from the API URL.
 func configuredICMSURL(config *client.Config) string {
-	if v := os.Getenv("NVCF_ICMS_URL"); v != "" {
-		return v
-	}
-	if config.ICMSURL != "" {
-		return config.ICMSURL
-	}
-	if derived, ok := deriveICMSFromAPI(config.BaseHTTPURL); ok {
-		return derived
-	}
-	// Fall back to base HTTP URL from config (single-host gateway deployments)
-	return config.BaseHTTPURL
+	return client.ConfiguredICMSURL(config)
 }
 
 func getNATSURL(cmd *cobra.Command, baseServiceURL string) string {

@@ -177,9 +177,7 @@ func TestBoundStateCredentials(t *testing.T) {
 	assert.Equal(t, "k", got.APIKey)
 	assert.Equal(t, "t", got.Token)
 
-	SetEventLedgerKeyBinding(func(c *Config) string { return KeyBinding(c.ClientID, c.BaseHTTPURL) })
-	t.Cleanup(func() { SetEventLedgerKeyBinding(nil) })
-	el := &state.State{EventLedgerAPIKey: "e", EventLedgerAPIKeyBinding: KeyBinding(route.ClientID, route.BaseHTTPURL)}
+	el := &state.State{EventLedgerAPIKey: "e", EventLedgerAPIKeyBinding: EventLedgerKeyBinding(route)}
 	assert.Equal(t, "e", boundStateCredentials(el, route).EventLedgerAPIKey)
 	assert.Empty(t, boundStateCredentials(el, other).EventLedgerAPIKey)
 }
@@ -192,8 +190,6 @@ func TestBoundStateCredentials_LegacyCredentials(t *testing.T) {
 			LastAccount: "acct", LastBaseURL: "https://api.example", LastInvokeURL: "https://invoke.example",
 		}
 	}
-	SetEventLedgerKeyBinding(func(c *Config) string { return KeyBinding(c.ClientID, c.BaseHTTPURL) })
-	t.Cleanup(func() { SetEventLedgerKeyBinding(nil) })
 
 	// Even at the endpoints init recorded, the Host override the credential
 	// was issued with is unknown, so it is not reused.
@@ -243,4 +239,25 @@ func TestAdminTokenBinding_CoversEveryTokenDestination(t *testing.T) {
 			assert.Empty(t, boundStateCredentials(s, &moved).Token, "%s change must drop the saved admin token", name)
 		})
 	}
+}
+
+func TestBoundStateCredentials_ICMSKeyFollowsConfiguredICMSEndpoint(t *testing.T) {
+	t.Setenv("NVCF_ICMS_URL", "")
+	route := &Config{ClientID: "acct", BaseHTTPURL: "https://api.example", ICMSURL: "https://sis.example"}
+	saved := &state.State{ICMSAPIKey: "icms-key", ICMSAPIKeyBinding: ICMSKeyBinding(route)}
+
+	assert.Equal(t, "icms-key", boundStateCredentials(saved, route).ICMSAPIKey)
+
+	moved := *route
+	moved.ICMSURL = "https://sis.other.example"
+	assert.Empty(t, boundStateCredentials(saved, &moved).ICMSAPIKey)
+
+	t.Setenv("NVCF_ICMS_URL", "https://sis.env.example")
+	assert.Empty(t, boundStateCredentials(saved, route).ICMSAPIKey, "NVCF_ICMS_URL changes the destination too")
+}
+
+func TestICMSKeyBinding_DerivesFromAPIURL(t *testing.T) {
+	t.Setenv("NVCF_ICMS_URL", "")
+	c := &Config{ClientID: "acct", BaseHTTPURL: "https://api.example:8443"}
+	assert.Equal(t, KeyBinding("acct", "https://sis.example:8443", ""), ICMSKeyBinding(c))
 }

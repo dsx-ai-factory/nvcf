@@ -138,7 +138,6 @@ var (
 
 func init() {
 	rootCmd.AddCommand(apikeyCmd)
-	client.SetEventLedgerKeyBinding(eventLedgerKeyBinding)
 
 	// Add all subcommands
 	apikeyCmd.AddCommand(apikeyGenerateCmd)
@@ -176,16 +175,16 @@ func taskKeyBinding(c *client.Config) string {
 }
 
 func eventLedgerKeyBinding(c *client.Config) string {
-	return client.KeyBinding(c.ClientID, resolveEventLedgerURL(c.BaseHTTPURL), viper.GetString("event_ledger_host"))
+	return client.EventLedgerKeyBinding(c)
 }
 
 func icmsKeyBinding(c *client.Config) string {
-	return icmsKeyBindingFor(c, configuredICMSURL(c))
+	return client.ICMSKeyBinding(c)
 }
 
 // icmsKeyBindingFor is the binding of an ICMS key sent to icmsURL.
 func icmsKeyBindingFor(c *client.Config, icmsURL string) string {
-	return client.KeyBinding(c.ClientID, icmsURL, c.ICMSHost)
+	return client.ICMSKeyBindingFor(c, icmsURL)
 }
 
 func runAPIKeyGenerate(cmd *cobra.Command, args []string) error {
