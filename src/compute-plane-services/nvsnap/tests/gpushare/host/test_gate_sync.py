@@ -79,9 +79,11 @@ CUresult cuMemAlloc_v2(unsigned long long *d, size_t n)
  * stub_over_released counts releases of a handle with none left. */
 int stub_refs[512], stub_over_released;
 unsigned long long stub_over_h;
+int (*stub_full)(void);  /* no room to re-create a still-pinned allocation */
 CUresult cuMemCreate(unsigned long long *h, size_t n, const void *p, unsigned long long f)
 {
     (void)n; (void)p; (void)f;
+    if (stub_full && stub_full()) return 2;  /* CUDA_ERROR_OUT_OF_MEMORY */
     *h = 7 + __atomic_fetch_add(&stub_allocs, 1, __ATOMIC_SEQ_CST);
     if (*h < 512) stub_refs[*h] = 1;
     return 0;
@@ -146,7 +148,8 @@ CUresult cuMemExportToShareableHandle(void *sh, unsigned long long h, int t, uns
 int stub_noaccess;  /* no location has access yet (granted later) */
 CUresult cuMemGetAccess(unsigned long long *f, const void *l, unsigned long long va)
 { (void)l; (void)va; *f = stub_noaccess ? 0 : 3; return 0; }  /* CU_MEM_ACCESS_FLAGS_PROT_READWRITE */
-CUresult cuMemcpyDtoH_v2(void *d, unsigned long long s, size_t n) { (void)d; (void)s; (void)n; return 0; }
+unsigned long long stub_bad_copy;  /* fail the save at this VA */
+CUresult cuMemcpyDtoH_v2(void *d, unsigned long long s, size_t n) { (void)d; (void)n; return s && s == stub_bad_copy; }
 CUresult cuMemcpyHtoD_v2(unsigned long long d, const void *s, size_t n) { (void)d; (void)s; (void)n; return 0; }
 /* What replace_alloc needs besides the mapping calls. */
 CUresult cuMemcpyDtoD_v2(unsigned long long d, unsigned long long s, size_t n) { (void)d; (void)s; (void)n; return 0; }

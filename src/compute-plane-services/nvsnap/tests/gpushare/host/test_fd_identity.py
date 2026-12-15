@@ -660,11 +660,63 @@ static void *cancel_main(void *a)
     return NULL;
 }
 
+/* The GPU is full. Either copy of the export (app or keeper) pins the
+ * first allocation even after cuMemRelease, leaving no room to reload it. */
+static int exported, slot_a;
+static int pinned(void) { return is(exported, "/memfd:nvexp") || kis(slot_a, "/memfd:nvexp"); }
+static int export_alloc(CUdeviceptr va)
+{
+    CUmemGenericAllocationHandle h;
+    if (w_retain(&h, (void *)(uintptr_t)va)) return -1;
+    int fd = exp_fd(h);
+    return w_release(h) ? -1 : fd;
+}
+
 int main(int argc, char **argv)
 {
     const char *c = argc > 1 ? argv[1] : "";
     char rep[512] = "", r2[512] = "";
     start_ctl();
+    if (!strcmp(c, "first") || !strcmp(c, "second") || !strcmp(c, "both")) {
+        extern int stub_map_ok, (*stub_full)(void);
+        extern unsigned long long stub_bad_copy;
+        stub_map_ok = 1;
+        CUdeviceptr a, b;
+        if (w_alloc(&a, 2UL << 20) || w_alloc(&b, 2UL << 20) || n_vallocs != 2) return 3;
+        CUmemGenericAllocationHandle h_b = vallocs[1].h;
+        int original = export_alloc(a), second = export_alloc(b), other = open("/dev/zero", O_RDONLY);
+        if (original < 0 || second < 0 || other < 0 || n_exps != 2) return 3;
+        slot_a = exps[0].slot;
+        if (!kis(slot_a, "/memfd:nvexp")) return 3;
+        /* A historical import the app already released is no progress. */
+        CUmemGenericAllocationHandle ih;
+        if (w_import(&ih, (void *)(uintptr_t)second, CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR) || w_release(ih)) return 3;
+        /* The app keeps a duplicate, reusing the original number for an unrelated file. */
+        if ((exported = dup(original)) < 0 || dup2(other, original) < 0) return 3;
+        stub_bad_copy = !strcmp(c, "first") ? a : !strcmp(c, "second") ? b : 0;
+        stub_full = pinned;
+        request(getpid(), "quiesce", -1, rep, sizeof(rep), NULL); sp(rep);
+        request(getpid(), "release", -1, r2, sizeof(r2), NULL); sp(r2);
+        printf("quiesce=%s release=%s dropped=%d%d\n", rep, r2, vallocs[0].dropped, vallocs[1].dropped);
+        if (frozen_request("void 0 rollback", rep, sizeof(rep))) return 3;
+        sp(rep);
+        request(getpid(), "load", -1, r2, sizeof(r2), NULL); sp(r2);
+        printf("void=%s voided=%d kept=%d keeper=%d other=%d load=%s same_b=%d exps=%d\n", rep,
+               is(exported, "/dev/null") && is(second, "/dev/null"),
+               is(exported, "/memfd:nvexp") && is(second, "/memfd:nvexp"),
+               !!keeper_tid(), is(original, "/dev/zero"), r2, vallocs[1].h == h_b, n_exps);
+        if (strncmp(r2, "ok", 2)) return 0;
+        request(getpid(), "remap", -1, rep, sizeof(rep), NULL); sp(rep);
+        request(getpid(), "resume", -1, r2, sizeof(r2), NULL); sp(r2);
+        printf("remap=%s resume=%s\n", rep, r2);
+        if (strncmp(r2, "ok", 2)) return 0;
+        int again = export_alloc(b);
+        if (again < 0) return 3;
+        request(getpid(), "whose", again, rep, sizeof(rep), NULL); sp(rep);
+        request(getpid(), "quiesce", -1, r2, sizeof(r2), NULL); sp(r2);
+        printf("whose=%s again=%s\n", rep, r2);
+        return 0;
+    }
     if (!strcmp(c, "t7") && deny_kcmp()) return 3;
     if (!strcmp(c, "t1")) {
         int a = exp_fd(7), d = shim_dup(a), p[2];
@@ -1338,8 +1390,16 @@ int main(int argc, char **argv)
                   : !strcmp(c, "mx_oldkernel_crio") ? (deny_errno(ENOSYS, 3, old) || deny_errno(EPERM, 1, crio))
                   : -1;
         if (bad) return 3;
-        /* the control thread's first act (a transient fd) is done first */
-        request(getpid(), "tids", -1, r2, sizeof(r2), NULL);
+        /* The reply can arrive before the control thread closes its
+         * accepted socket. Wait for EOF too: an export can reuse that
+         * number between the two snapshots and appear to add no fd. */
+        struct sockaddr_un addr;
+        int len = sock_addr(getpid(), &addr);
+        int ping = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+        if (ping < 0 || connect(ping, (struct sockaddr *)&addr, len) ||
+            msg_send(ping, "tids", -1) || msg_recv(ping, r2, sizeof(r2), NULL) ||
+            strncmp(r2, "ok tids", 7) || recv(ping, r2, 1, 0) != 0) return 3;
+        close(ping);
         r2[0] = 0;
         char was[1024], now[1024];
         for (int i = 0; i < 1024; i++) was[i] = fcntl(i, F_GETFD) >= 0;
@@ -2765,6 +2825,24 @@ class FdIdentity(unittest.TestCase):
         self.assertIn("void 0 frozen=0", cmds[:cmds.index(voids[0])], cmds)
         self.assertIn("plan", cmds, cmds)
         self.assertLess(cmds.index("void 0 frozen=0"), cmds.index("plan"), cmds)
+
+    def test_t10_rollback_void_tracks_actual_release_progress(self):
+        for case, dropped, loaded in (("first", "00", 0), ("second", "10", 1), ("both", "11", 2)):
+            with self.subTest(case=case):
+                out = self.probe(case)
+                self.assertTrue(out["quiesce"].startswith("ok"), out)
+                self.assertTrue(out["release"].startswith("ok" if loaded == 2 else "err_release:_save_allocation"), out)
+                self.assertEqual(out["dropped"], dropped, out)
+                self.assertTrue(out["void"].startswith("ok_2_fd" if loaded else "ok_not_released"), out)
+                self.assertEqual(out["voided"], "1" if loaded else "0", out)
+                self.assertEqual(out["kept"], "0" if loaded else "1", out)
+                self.assertEqual(out["keeper"], "0" if loaded else "1", out)
+                self.assertEqual(out["other"], "1", out)
+                self.assertEqual(out["exps"], "0" if loaded else "2", out)
+                self.assertEqual(out["same_b"], "0" if loaded == 2 else "1", out)
+                self.assertTrue(out["load"].startswith(f"ok_loaded_{loaded}_"), out)
+                for key in ("remap", "resume", "whose", "again"):
+                    self.assertTrue(out[key].startswith("ok"), out)
 
     def test_t10_lock_failure_after_release_voids_frozen_before_the_undo(self):
         pid, log = self.rank()

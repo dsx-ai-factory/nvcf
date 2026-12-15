@@ -2143,9 +2143,9 @@ static int void_probe(const int *pids, int n)
 }
 
 /* After a failed "release" or lock, before the rollback: freeze each pid,
- * "void" it (a pid whose release failed answers "ok not released"),
- * thaw. A pid that cannot be frozen is asked unfrozen: that does only for
- * one whose release failed. -1 on the first failure (printed): its
+ * "void" it even after a partial release, thaw. A pid that cannot be
+ * frozen is asked unfrozen: that does only for one that has nothing to
+ * void. -1 on the first failure (printed): its
  * copies may be half voided, so the rollback must not run. */
 static int void_all(const int *pids, int n)
 {
@@ -2154,9 +2154,8 @@ static int void_all(const int *pids, int n)
         int fr = freeze_pid(pids[i], &f, 1), r = fr < 0 ? -1 : void_pid(pids[i], &f, 1);
         thaw(&f);
         if (fr < 0) {
-            /* Cannot freeze it: enough if its own release failed, which
-             * the shim says without touching anything ("ok not released";
-             * it refuses to void unfrozen). */
+            /* Without a freeze the shim refuses to void even a partial
+             * release. An unarmed one answers "ok not released". */
             char rep[GPUSHARE_REPLY_MAX] = "";
             int c = ctl_rep(pids[i], "void 0 rollback", rep, sizeof(rep), 0);
             r = c == 1 || (c == 0 && !strcmp(rep, "ok not released")) || void_unarmed_refusal(rep) ? 0 : -1;
