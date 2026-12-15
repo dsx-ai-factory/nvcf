@@ -56,16 +56,21 @@ upgrade. Run it alongside the live upgrade rehearsal.
 
 TestAPIKeysUpgrade needs an installation that runs the release before
 multi-tenant API Keys Milestone 0 (M0). On an installation that is already
-upgraded it fails at its first check. The test upgrades the installation to M0
-itself, then checks that a key created before the upgrade still works and that
-new keys carry the account ID. Each run changes the installation, so reinstall
-the release before M0 before running it again.
+upgraded it fails at its first check. The test upgrades the installation to
+the candidate release with the multi-tenant API Keys migration, then checks
+that a key created before the upgrade still works and that new keys carry
+the account ID. Each run changes the installation, so reinstall the release
+before M0 before running it again.
+
+The completion check uses `multi_tenant_api_keys_migration / completed`.
+An earlier `keys_by_account_index_copy` record does not satisfy the combined
+key and owner-status migration.
 
 The upgrade runs `make -C deploy/stacks/self-managed install
 HELMFILE_ENV=$UPGRADE_ENV KUBECONFIG_FILE=$UPGRADE_KUBECONFIG`. The make target
 takes no kube context, so the test first checks that the kubeconfig's current
 context is `UPGRADE_CONTEXT`. Set `UPGRADE_APPLY_COMMAND` to replace the default
-command, for example while the M0 images are not published.
+command, for example while the candidate images are not published.
 
 Export these before the run. The harness exports `NVCF_CLI` and `REPO_ROOT`.
 

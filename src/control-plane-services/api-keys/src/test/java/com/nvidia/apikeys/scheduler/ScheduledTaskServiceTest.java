@@ -40,7 +40,7 @@ import org.junit.jupiter.api.Test;
 import org.springframework.boot.context.event.ApplicationReadyEvent;
 
 class ScheduledTaskServiceTest {
-    private final KeysByAccountIndexMigrationTask task = mock(KeysByAccountIndexMigrationTask.class);
+    private final MultiTenantApiKeysMigrationTask task = mock(MultiTenantApiKeysMigrationTask.class);
     private final ScheduledTaskService scheduler = new ScheduledTaskService(task);
 
     @Test
@@ -50,7 +50,7 @@ class ScheduledTaskServiceTest {
         var worker = Executors.newSingleThreadExecutor();
         Runnable invoke = () -> {
             try {
-                executor.executeWithLock((LockingTaskExecutor.Task) scheduler::keysByAccountIndexCopy, lockConfig());
+                executor.executeWithLock((LockingTaskExecutor.Task) scheduler::migrateMultiTenantApiKeys, lockConfig());
             } catch (Throwable failure) {
                 throw new CompletionException(failure);
             }
@@ -81,7 +81,7 @@ class ScheduledTaskServiceTest {
         try {
             worker.submit(() -> {
                 try {
-                    executor.executeWithLock((LockingTaskExecutor.Task) scheduler::keysByAccountIndexCopy, lockConfig());
+                    executor.executeWithLock((LockingTaskExecutor.Task) scheduler::migrateMultiTenantApiKeys, lockConfig());
                     failure.complete(null);
                 } catch (Throwable caught) {
                     failure.complete(caught);

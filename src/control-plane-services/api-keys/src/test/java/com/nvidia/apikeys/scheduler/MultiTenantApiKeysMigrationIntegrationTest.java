@@ -31,11 +31,11 @@ import static org.mockito.Mockito.spy;
 import com.datastax.oss.driver.api.core.CqlSession;
 import com.nvidia.apikeys.App;
 import com.nvidia.apikeys.config.IntegrationTestConfiguration;
-import com.nvidia.apikeys.config.KeysByAccountIndexMigrationProperties;
+import com.nvidia.apikeys.config.MultiTenantApiKeysMigrationProperties;
 import com.nvidia.apikeys.config.NakProperties;
 import com.nvidia.apikeys.facade.AdminFacade;
-import com.nvidia.apikeys.persistance.dao.KeysByAccountIndexMigrationDao.TimedRow;
-import com.nvidia.apikeys.persistance.dao.KeysByAccountIndexMigrationDao;
+import com.nvidia.apikeys.persistance.dao.MultiTenantApiKeysMigrationDao.TimedRow;
+import com.nvidia.apikeys.persistance.dao.MultiTenantApiKeysMigrationDao;
 import com.nvidia.apikeys.persistance.dao.KeysDao;
 import com.nvidia.apikeys.persistance.dao.OwnerStatusByAccountDao;
 import com.nvidia.apikeys.persistance.dao.RowUpdateLockDao;
@@ -85,13 +85,13 @@ import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 @SpringBootTest(classes = App.class, webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT,
         properties = "spring.profiles.active=integrationtest")
 @ContextConfiguration(initializers = IntegrationTestConfiguration.Initializer.class)
-class KeysByAccountIndexMigrationIntegrationTest {
+class MultiTenantApiKeysMigrationIntegrationTest {
     @Autowired
     private CassandraTemplate template;
     @Autowired
     private CqlSession session;
     @Autowired
-    private KeysByAccountIndexMigrationDao dao;
+    private MultiTenantApiKeysMigrationDao dao;
     @Autowired
     private KeysDao keysDao;
     @Autowired
@@ -101,7 +101,7 @@ class KeysByAccountIndexMigrationIntegrationTest {
     @Autowired
     private NakProperties properties;
     @Autowired
-    private KeysByAccountIndexMigrationProperties migrationProperties;
+    private MultiTenantApiKeysMigrationProperties migrationProperties;
     @Autowired
     private ServicesService services;
     @Autowired
@@ -113,7 +113,7 @@ class KeysByAccountIndexMigrationIntegrationTest {
     @Autowired
     private ScheduledTaskService scheduler;
     @MockitoSpyBean
-    private KeysByAccountIndexMigrationTask migrationTask;
+    private MultiTenantApiKeysMigrationTask migrationTask;
     @Autowired
     private EncryptedModelConverter<KeyByOwnerAndServiceModel, KeyByOwnerAndServiceVo> ownerConverter;
     @Autowired
@@ -122,17 +122,17 @@ class KeysByAccountIndexMigrationIntegrationTest {
     @Autowired
     private EncryptedModelConverter<KeyModel, KeyVo> credentialConverter;
 
-    private KeysByAccountIndexMigrationProperties savedConfig;
+    private MultiTenantApiKeysMigrationProperties savedConfig;
     private String savedNcaId;
     private long timestamp;
     private SimpleMeterRegistry registry;
 
     @BeforeEach
     void configure() {
-        savedConfig = new KeysByAccountIndexMigrationProperties();
+        savedConfig = new MultiTenantApiKeysMigrationProperties();
         BeanUtils.copyProperties(migrationProperties, savedConfig);
         savedNcaId = properties.getNcaId();
-        BeanUtils.copyProperties(KeysByAccountIndexMigrationProperties.builder()
+        BeanUtils.copyProperties(MultiTenantApiKeysMigrationProperties.builder()
                 .pageSize(1).batchDelay(Duration.ZERO).settleDelay(Duration.ofMillis(1)).build(), migrationProperties);
         timestamp = Instant.now().minusSeconds(600).toEpochMilli() * 1000;
         registry = new SimpleMeterRegistry();
@@ -476,7 +476,7 @@ class KeysByAccountIndexMigrationIntegrationTest {
         assertThat(completed()).isTrue();
 
         session.execute("DELETE FROM row_update_lock WHERE table_name=? AND record_key=?",
-                KeysByAccountIndexMigrationTask.MARKER_TABLE, KeysByAccountIndexMigrationTask.MARKER_RECORD);
+                MultiTenantApiKeysMigrationTask.COMPLETION_MARKER_NAME, MultiTenantApiKeysMigrationTask.COMPLETION_MARKER_RECORD);
         assertThat(completed()).isFalse();
         task.runUnchecked(() -> { });
 
@@ -584,18 +584,36 @@ class KeysByAccountIndexMigrationIntegrationTest {
     }
 
     @Test
+    void legacyKeyIndexMarkerDoesNotCompleteAccountScopedMigration() {
+        var source = source().toBuilder().ownerStatus(KeyOwnerStatus.SUSPENDED).build();
+        seed(source, true);
+        markers.markCompleted("keys_by_account_index_copy", "completed", Instant.now());
+        var task = task(dao);
+
+        assertThat(keysDao.getKeyOwner(source.getOwnerType(), source.getOwnerId()))
+                .get().extracting(owner -> owner.getOwnerStatus()).isEqualTo(KeyOwnerStatus.SUSPENDED);
+        task.runUnchecked(() -> { });
+
+        assertThat(ownerStatuses.getAccountStatus(savedNcaId, source.getOwnerType(), source.getOwnerId()))
+                .get().extracting(owner -> owner.getOwnerStatus()).isEqualTo(KeyOwnerStatus.SUSPENDED);
+        assertThat(completed()).isFalse();
+        task.runUnchecked(() -> { });
+        assertThat(completed()).isTrue();
+    }
+
+    @Test
     void markerHasNoTtlAndDeletionIsObservedWithoutCaching() {
         var task = task(dao);
         task.runUnchecked(() -> { });
         assertThat(completed()).isTrue();
         var row = session.execute("SELECT TTL(updated_at) AS ttl FROM row_update_lock "
-                + "WHERE table_name=? AND record_key=?", KeysByAccountIndexMigrationTask.MARKER_TABLE,
-                KeysByAccountIndexMigrationTask.MARKER_RECORD).one();
+                + "WHERE table_name=? AND record_key=?", MultiTenantApiKeysMigrationTask.COMPLETION_MARKER_NAME,
+                MultiTenantApiKeysMigrationTask.COMPLETION_MARKER_RECORD).one();
         assertThat(row.isNull("ttl")).isTrue();
-        assertThat(markers.markCompleted(KeysByAccountIndexMigrationTask.MARKER_TABLE,
-                KeysByAccountIndexMigrationTask.MARKER_RECORD, Instant.now())).isFalse();
+        assertThat(markers.markCompleted(MultiTenantApiKeysMigrationTask.COMPLETION_MARKER_NAME,
+                MultiTenantApiKeysMigrationTask.COMPLETION_MARKER_RECORD, Instant.now())).isFalse();
         session.execute("DELETE FROM row_update_lock WHERE table_name=? AND record_key=?",
-                KeysByAccountIndexMigrationTask.MARKER_TABLE, KeysByAccountIndexMigrationTask.MARKER_RECORD);
+                MultiTenantApiKeysMigrationTask.COMPLETION_MARKER_NAME, MultiTenantApiKeysMigrationTask.COMPLETION_MARKER_RECORD);
         assertThat(completed()).isFalse();
         task.runUnchecked(() -> { });
         assertThat(completed()).isTrue();
@@ -617,7 +635,7 @@ class KeysByAccountIndexMigrationIntegrationTest {
         }).when(racing).credential(anyString());
         var executor = new DefaultLockingTaskExecutor(lockProvider);
         executor.executeWithLock((Runnable) () -> {
-            var renewal = new KeysByAccountIndexMigrationTask.LockRenewal(() -> {
+            var renewal = new MultiTenantApiKeysMigrationTask.LockRenewal(() -> {
                 var before = session.execute("SELECT lockuntil FROM lock WHERE name=?", "slow-page-test")
                         .one().getInstant("lockuntil");
                 LockExtender.extendActiveLock(Duration.ofMinutes(1), Duration.ZERO);
@@ -659,15 +677,15 @@ class KeysByAccountIndexMigrationIntegrationTest {
         }).when(migrationTask).run();
         ClockProvider.setClock(Clock.fixed(lockTime, ZoneOffset.UTC));
         try {
-            scheduler.keysByAccountIndexCopy();
+            scheduler.migrateMultiTenantApiKeys();
         } finally {
             ClockProvider.setClock(Clock.systemUTC());
         }
         assertThat(completed()).isTrue();
     }
 
-    private KeysByAccountIndexMigrationTask task(KeysByAccountIndexMigrationDao migrationDao) {
-        var task = new KeysByAccountIndexMigrationTask(migrationDao, markers, properties, migrationProperties, services,
+    private MultiTenantApiKeysMigrationTask task(MultiTenantApiKeysMigrationDao migrationDao) {
+        var task = new MultiTenantApiKeysMigrationTask(migrationDao, markers, properties, migrationProperties, services,
                 ownerConverter, accountConverter, registry, telemetry, Clock.systemUTC());
         task.initializeMetrics();
         return task;
@@ -719,8 +737,8 @@ class KeysByAccountIndexMigrationIntegrationTest {
     }
 
     private boolean completed() {
-        return markers.isCompleted(KeysByAccountIndexMigrationTask.MARKER_TABLE,
-                KeysByAccountIndexMigrationTask.MARKER_RECORD);
+        return markers.isCompleted(MultiTenantApiKeysMigrationTask.COMPLETION_MARKER_NAME,
+                MultiTenantApiKeysMigrationTask.COMPLETION_MARKER_RECORD);
     }
 
     private double result(String value) {

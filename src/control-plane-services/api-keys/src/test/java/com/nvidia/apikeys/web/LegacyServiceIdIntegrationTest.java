@@ -24,8 +24,8 @@ import static com.nvidia.apikeys.TestData.KEY_VO_1;
 import static com.nvidia.apikeys.TestData.SERVICE_ID_1;
 import static com.nvidia.apikeys.TestData.TEST_TIME;
 import static com.nvidia.apikeys.TestData.USER_KEY_OWNER_ID_1;
-import static com.nvidia.apikeys.scheduler.KeysByAccountIndexMigrationTask.MARKER_RECORD;
-import static com.nvidia.apikeys.scheduler.KeysByAccountIndexMigrationTask.MARKER_TABLE;
+import static com.nvidia.apikeys.scheduler.MultiTenantApiKeysMigrationTask.COMPLETION_MARKER_RECORD;
+import static com.nvidia.apikeys.scheduler.MultiTenantApiKeysMigrationTask.COMPLETION_MARKER_NAME;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.springframework.http.HttpStatus.BAD_REQUEST;
 import static org.springframework.http.HttpStatus.OK;
@@ -115,7 +115,7 @@ class LegacyServiceIdIntegrationTest extends BaseIntegrationTest {
 
     @Test
     void markerSwitchesAliasReadsAndDeleteRemovesLegacyRowsBeforeRollback() {
-        markers.markCompleted(MARKER_TABLE, MARKER_RECORD, TEST_TIME);
+        markers.markCompleted(COMPLETION_MARKER_NAME, COMPLETION_MARKER_RECORD, TEST_TIME);
 
         for (var issuerId : new String[] {CANONICAL_ID, SERVICE_ID_1}) {
             var listed = exchange("/v1/keys", HttpMethod.GET, issuerId, null);
@@ -128,7 +128,7 @@ class LegacyServiceIdIntegrationTest extends BaseIntegrationTest {
         assertThat(deleted.getStatusCode().is2xxSuccessful()).isTrue();
         assertThat(keysDao.getKeyByHash(KEY_VO_1.getKeyHash())).isEmpty();
         session.execute("DELETE FROM row_update_lock WHERE table_name=? AND record_key=?",
-                MARKER_TABLE, MARKER_RECORD);
+                COMPLETION_MARKER_NAME, COMPLETION_MARKER_RECORD);
         assertThat(keysDao.list(KEY_VO_1.getOwnerType(), KEY_VO_1.getOwnerId())).isEmpty();
         assertThat(accountRepository.findByNcaIdAndOwnerTypeAndOwnerId(nakProperties.getNcaId(),
                 KEY_VO_1.getOwnerType(), KEY_VO_1.getOwnerId())).isEmpty();

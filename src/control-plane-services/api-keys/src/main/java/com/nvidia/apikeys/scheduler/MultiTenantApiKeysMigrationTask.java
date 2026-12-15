@@ -18,11 +18,11 @@
 package com.nvidia.apikeys.scheduler;
 
 import com.google.common.annotations.VisibleForTesting;
-import com.nvidia.apikeys.config.KeysByAccountIndexMigrationProperties;
+import com.nvidia.apikeys.config.MultiTenantApiKeysMigrationProperties;
 import com.nvidia.apikeys.config.NakProperties;
-import com.nvidia.apikeys.persistance.dao.KeysByAccountIndexMigrationDao;
-import com.nvidia.apikeys.persistance.dao.KeysByAccountIndexMigrationDao.Page;
-import com.nvidia.apikeys.persistance.dao.KeysByAccountIndexMigrationDao.TimedRow;
+import com.nvidia.apikeys.persistance.dao.MultiTenantApiKeysMigrationDao;
+import com.nvidia.apikeys.persistance.dao.MultiTenantApiKeysMigrationDao.Page;
+import com.nvidia.apikeys.persistance.dao.MultiTenantApiKeysMigrationDao.TimedRow;
 import com.nvidia.apikeys.persistance.dao.RowUpdateLockDao;
 import com.nvidia.apikeys.persistance.models.KeyByOwnerAndAccountAndServiceModel;
 import com.nvidia.apikeys.persistance.models.KeyByOwnerAndServiceModel;
@@ -71,9 +71,10 @@ import org.springframework.stereotype.Service;
                 KeyByOwnerAndServiceModel.TABLE_NAME + "." + KeyByOwnerAndServiceModel.COLUMN_NCA_ID},
         requiresTables = {KeyModel.TABLE_NAME, KeyByOwnerAndServiceModel.TABLE_NAME, "row_update_lock", "lock"},
         description = "Copy legacy keys, credential NCA IDs and account-scoped owner statuses")
-public class KeysByAccountIndexMigrationTask {
-    public static final String MARKER_TABLE = "keys_by_account_index_copy";
-    public static final String MARKER_RECORD = "completed";
+public class MultiTenantApiKeysMigrationTask {
+    public static final String COMPLETION_MARKER_NAME = "multi_tenant_api_keys_migration";
+    public static final String COMPLETION_MARKER_RECORD = "completed";
+    // Keep existing metric and span names for monitoring compatibility.
     private static final String KEYS_METRIC = "nvcf_api_keys_keys_by_account_index_copy_keys_total";
     private static final String RUNS_METRIC = "nvcf_api_keys_keys_by_account_index_copy_runs_total";
     private static final String COMPLETED_METRIC = "nvcf_api_keys_keys_by_account_index_copy_completed";
@@ -83,10 +84,10 @@ public class KeysByAccountIndexMigrationTask {
             "conflict", "retry", "orphan", "failed");
     private static final Set<String> OUTCOMES = Set.of("clean", "changed", "failed", "interrupted");
 
-    private final KeysByAccountIndexMigrationDao dao;
+    private final MultiTenantApiKeysMigrationDao dao;
     private final RowUpdateLockDao markers;
     private final NakProperties properties;
-    private final KeysByAccountIndexMigrationProperties migrationProperties;
+    private final MultiTenantApiKeysMigrationProperties migrationProperties;
     private final ServicesService services;
     private final EncryptedModelConverter<KeyByOwnerAndServiceModel, KeyByOwnerAndServiceVo> ownerConverter;
     private final EncryptedModelConverter<KeyByOwnerAndAccountAndServiceModel,
@@ -102,7 +103,7 @@ public class KeysByAccountIndexMigrationTask {
         OUTCOMES.forEach(outcome -> registry.counter(RUNS_METRIC, "outcome", outcome));
         STATUS_RESULTS.forEach(result -> registry.counter(OWNER_STATUS_METRIC, "result", result));
         registry.gauge(COMPLETED_METRIC, completed);
-        completed.set(markers.isCompleted(MARKER_TABLE, MARKER_RECORD) ? 1 : 0);
+        completed.set(markers.isCompleted(COMPLETION_MARKER_NAME, COMPLETION_MARKER_RECORD) ? 1 : 0);
     }
 
     public void run() {
@@ -129,14 +130,14 @@ public class KeysByAccountIndexMigrationTask {
         var summary = new Summary();
         var outcome = "failed";
         try (var ignored = span.makeCurrent()) {
-            completed.set(markers.isCompleted(MARKER_TABLE, MARKER_RECORD) ? 1 : 0);
+            completed.set(markers.isCompleted(COMPLETION_MARKER_NAME, COMPLETION_MARKER_RECORD) ? 1 : 0);
             scan(summary, renewLock);
             if (summary.clean && completed.get() == 0) {
                 pause(config.getSettleDelay(), renewLock);
                 scan(summary, renewLock);
                 if (summary.clean) {
-                    markers.markCompleted(MARKER_TABLE, MARKER_RECORD, clock.instant());
-                    completed.set(markers.isCompleted(MARKER_TABLE, MARKER_RECORD) ? 1 : 0);
+                    markers.markCompleted(COMPLETION_MARKER_NAME, COMPLETION_MARKER_RECORD, clock.instant());
+                    completed.set(markers.isCompleted(COMPLETION_MARKER_NAME, COMPLETION_MARKER_RECORD) ? 1 : 0);
                 }
             }
             outcome = summary.counts.containsKey("failed") || summary.counts.containsKey("owner_status_failed")
@@ -145,16 +146,16 @@ public class KeysByAccountIndexMigrationTask {
             Thread.currentThread().interrupt();
             outcome = "interrupted";
             span.setAttribute("error", true).setStatus(StatusCode.ERROR, "Interrupted");
-            log.warn("Account-index migration interrupted");
+            log.warn("Multi-tenant API Keys migration interrupted");
         } catch (RuntimeException e) {
             span.recordException(e).setAttribute("error", true)
                     .setStatus(StatusCode.ERROR, e.getClass().getSimpleName());
-            log.atError().setCause(e).log("Account-index migration failed");
+            log.atError().setCause(e).log("Multi-tenant API Keys migration failed");
         } finally {
             registry.counter(RUNS_METRIC, "outcome", outcome).increment();
             log.atInfo().addKeyValue("outcome", outcome).addKeyValue("results", summary.counts)
                     .addKeyValue("completed", completed.get() == 1)
-                    .log("Account-index migration run finished");
+                    .log("Multi-tenant API Keys migration run finished");
             span.end();
         }
     }

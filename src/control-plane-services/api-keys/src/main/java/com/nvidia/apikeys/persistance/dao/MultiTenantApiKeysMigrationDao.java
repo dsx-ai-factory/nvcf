@@ -50,7 +50,7 @@ import org.springframework.util.Assert;
 
 @Service
 @RequiredArgsConstructor
-public class KeysByAccountIndexMigrationDao {
+public class MultiTenantApiKeysMigrationDao {
     private final CassandraTemplate template;
     private final CqlSession session;
     private final KeyByOwnerAndServiceRepository ownerRepository;

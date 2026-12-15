@@ -29,8 +29,8 @@ import static com.nvidia.apikeys.TestData.USER_KEY_OWNER_ID_1;
 import static com.nvidia.apikeys.utils.TestUtils.assertThrowsExceptionWithDetails;
 import static com.nvidia.apikeys.vo.KeyOwnerType.USER;
 import static com.nvidia.apikeys.vo.KeyStatus.ACTIVE;
-import static com.nvidia.apikeys.scheduler.KeysByAccountIndexMigrationTask.MARKER_RECORD;
-import static com.nvidia.apikeys.scheduler.KeysByAccountIndexMigrationTask.MARKER_TABLE;
+import static com.nvidia.apikeys.scheduler.MultiTenantApiKeysMigrationTask.COMPLETION_MARKER_RECORD;
+import static com.nvidia.apikeys.scheduler.MultiTenantApiKeysMigrationTask.COMPLETION_MARKER_NAME;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
@@ -351,7 +351,7 @@ class KeysDaoTest {
     void createStopsAtFailedDirectWrite(boolean accountFirst, int failedRow) {
         mockSaveBatch();
         when(cassandraBatchOperationsMock.execute()).thenThrow(batchlogTimeout());
-        when(markers.isCompleted(MARKER_TABLE, MARKER_RECORD))
+        when(markers.isCompleted(COMPLETION_MARKER_NAME, COMPLETION_MARKER_RECORD))
                 .thenReturn(accountFirst);
         var rows = accountFirst
                 ? List.of(OWNER_STATUS_MODEL_1, KEY_BY_OWNER_AND_SERVICE_MODEL_1,
@@ -413,7 +413,7 @@ class KeysDaoTest {
 
     @Test
     void managementReadsSwitchOnEveryMarkerChange() {
-        when(markers.isCompleted(MARKER_TABLE, MARKER_RECORD)).thenReturn(false, true, false);
+        when(markers.isCompleted(COMPLETION_MARKER_NAME, COMPLETION_MARKER_RECORD)).thenReturn(false, true, false);
         when(properties.getNcaId()).thenReturn(NCA_ID);
         when(servicesServiceMock.toCanonicalId(SERVICE_ID_1)).thenReturn(SERVICE_ID_1);
         when(keyByOwnerAndServiceRepositoryMock.findByOwnerTypeAndOwnerIdAndIssuerServiceId(
@@ -435,7 +435,7 @@ class KeysDaoTest {
 
     @Test
     void accountReadsDeduplicateCanonicalAliases() {
-        when(markers.isCompleted(MARKER_TABLE, MARKER_RECORD)).thenReturn(true);
+        when(markers.isCompleted(COMPLETION_MARKER_NAME, COMPLETION_MARKER_RECORD)).thenReturn(true);
         when(properties.getNcaId()).thenReturn(NCA_ID);
         when(servicesServiceMock.toCanonicalId("legacy")).thenReturn(SERVICE_ID_1);
         when(servicesServiceMock.toCanonicalId(SERVICE_ID_1)).thenReturn(SERVICE_ID_1);
@@ -453,7 +453,7 @@ class KeysDaoTest {
 
     @Test
     void managementPointReadUsesAccountPartitionAndCanonicalIssuer() {
-        when(markers.isCompleted(MARKER_TABLE, MARKER_RECORD)).thenReturn(true);
+        when(markers.isCompleted(COMPLETION_MARKER_NAME, COMPLETION_MARKER_RECORD)).thenReturn(true);
         when(properties.getNcaId()).thenReturn(NCA_ID);
         when(servicesServiceMock.toCanonicalId("legacy")).thenReturn(SERVICE_ID_1);
         when(accountRepository.findKey(NCA_ID, USER, USER_KEY_OWNER_ID_1, SERVICE_ID_1, KEY_ID_1))
@@ -468,7 +468,7 @@ class KeysDaoTest {
 
     @Test
     void accountReadFailureDoesNotFallBack() {
-        when(markers.isCompleted(MARKER_TABLE, MARKER_RECORD)).thenReturn(true);
+        when(markers.isCompleted(COMPLETION_MARKER_NAME, COMPLETION_MARKER_RECORD)).thenReturn(true);
         when(properties.getNcaId()).thenReturn(NCA_ID);
         var failure = new IllegalStateException("account read failed");
         when(accountRepository.findByNcaIdAndOwnerTypeAndOwnerId(NCA_ID, USER, USER_KEY_OWNER_ID_1))
@@ -481,7 +481,7 @@ class KeysDaoTest {
     @Test
     void markerFailureDoesNotFallBack() {
         var failure = new IllegalStateException("marker read failed");
-        when(markers.isCompleted(MARKER_TABLE, MARKER_RECORD)).thenThrow(failure);
+        when(markers.isCompleted(COMPLETION_MARKER_NAME, COMPLETION_MARKER_RECORD)).thenThrow(failure);
 
         assertThatThrownBy(() -> dao.getKeyOwner(USER, USER_KEY_OWNER_ID_1)).isSameAs(failure);
         assertThatThrownBy(() -> dao.list(USER, USER_KEY_OWNER_ID_1)).isSameAs(failure);
@@ -495,7 +495,7 @@ class KeysDaoTest {
 
     @Test
     void ownerStatusReadsSwitchBothWaysWithTheSharedMarker() {
-        when(markers.isCompleted(MARKER_TABLE, MARKER_RECORD)).thenReturn(false, true, false);
+        when(markers.isCompleted(COMPLETION_MARKER_NAME, COMPLETION_MARKER_RECORD)).thenReturn(false, true, false);
         when(properties.getNcaId()).thenReturn(NCA_ID);
         var accountStatus = OWNER_STATUS_MODEL_1.toBuilder().ownerStatus(KeyOwnerStatus.SUSPENDED)
                 .updatedAt(TEST_TIME.plusSeconds(60)).build();
@@ -516,7 +516,7 @@ class KeysDaoTest {
 
     @Test
     void missingAccountStatusDoesNotFallBackToLegacyAfterCompletion() {
-        when(markers.isCompleted(MARKER_TABLE, MARKER_RECORD)).thenReturn(true);
+        when(markers.isCompleted(COMPLETION_MARKER_NAME, COMPLETION_MARKER_RECORD)).thenReturn(true);
         when(properties.getNcaId()).thenReturn(NCA_ID);
 
         assertThat(dao.getKeyOwner(USER, USER_KEY_OWNER_ID_1)).isEmpty();
@@ -527,7 +527,7 @@ class KeysDaoTest {
 
     @Test
     void accountStatusReadFailureDoesNotFallBackToLegacy() {
-        when(markers.isCompleted(MARKER_TABLE, MARKER_RECORD)).thenReturn(true);
+        when(markers.isCompleted(COMPLETION_MARKER_NAME, COMPLETION_MARKER_RECORD)).thenReturn(true);
         when(properties.getNcaId()).thenReturn(NCA_ID);
         var failure = new IllegalStateException("account status read failed");
         when(ownerStatusRepository.findByNcaIdAndOwnerTypeAndOwnerId(NCA_ID, USER, USER_KEY_OWNER_ID_1))
@@ -556,7 +556,7 @@ class KeysDaoTest {
     void keyFallbackWritesTheStatusReadSourceFirst(boolean accountFirst) {
         mockSaveBatch();
         when(cassandraBatchOperationsMock.execute()).thenThrow(batchlogTimeout());
-        when(markers.isCompleted(MARKER_TABLE, MARKER_RECORD))
+        when(markers.isCompleted(COMPLETION_MARKER_NAME, COMPLETION_MARKER_RECORD))
                 .thenReturn(accountFirst);
 
         dao.create(KEY_VO_1, KEY_OWNER_VO_1);
@@ -617,7 +617,7 @@ class KeysDaoTest {
     void ownerStatusFallbackWritesTheStatusReadSourceFirst(boolean accountFirst) {
         mockOwnerStatusBatch(KEY_OWNER_VO_1);
         when(cassandraBatchOperationsMock.execute()).thenThrow(batchlogTimeout());
-        when(markers.isCompleted(MARKER_TABLE, MARKER_RECORD))
+        when(markers.isCompleted(COMPLETION_MARKER_NAME, COMPLETION_MARKER_RECORD))
                 .thenReturn(accountFirst);
         when(cassandraTemplateMock.getCqlOperations()).thenReturn(cqlOperations);
         if (accountFirst) {
@@ -641,7 +641,7 @@ class KeysDaoTest {
     void ownerStatusFallbackStopsAtFailedWrite(boolean accountFirst, int failedRow) {
         mockOwnerStatusBatch(KEY_OWNER_VO_1);
         when(cassandraBatchOperationsMock.execute()).thenThrow(batchlogTimeout());
-        when(markers.isCompleted(MARKER_TABLE, MARKER_RECORD))
+        when(markers.isCompleted(COMPLETION_MARKER_NAME, COMPLETION_MARKER_RECORD))
                 .thenReturn(accountFirst);
         when(cassandraTemplateMock.getCqlOperations()).thenReturn(cqlOperations);
         var failedTable = accountFirst == (failedRow == 0)
@@ -686,7 +686,7 @@ class KeysDaoTest {
         mockOwnerStatusBatch(KEY_OWNER_VO_1);
         when(cassandraBatchOperationsMock.execute()).thenThrow(batchlogTimeout());
         var failure = new IllegalStateException("marker read failed");
-        when(markers.isCompleted(MARKER_TABLE, MARKER_RECORD))
+        when(markers.isCompleted(COMPLETION_MARKER_NAME, COMPLETION_MARKER_RECORD))
                 .thenThrow(failure);
 
         assertThatThrownBy(() -> dao.save(KEY_OWNER_VO_1)).isSameAs(failure);

@@ -36,9 +36,10 @@ import org.springframework.stereotype.Service;
 @ConditionalOnProperty(prefix = "apikeys.scheduler",
         name = "enabled", havingValue = "true", matchIfMissing = true)
 public class ScheduledTaskService implements ApplicationListener<ApplicationReadyEvent> {
-    private static final String KEYS_BY_ACCOUNT_INDEX_COPY = "keys-by-account-index-copy";
+    // Reuse the lock name so old and new pods cannot migrate concurrently.
+    private static final String MULTI_TENANT_API_KEYS_MIGRATION_LOCK = "keys-by-account-index-copy";
     private final CountDownLatch initialised = new CountDownLatch(1);
-    private final KeysByAccountIndexMigrationTask task;
+    private final MultiTenantApiKeysMigrationTask task;
 
     @Override
     public void onApplicationEvent(ApplicationReadyEvent event) {
@@ -47,14 +48,14 @@ public class ScheduledTaskService implements ApplicationListener<ApplicationRead
 
     @Scheduled(initialDelayString = "${apikeys.account-index-migration.initial-delay:PT30M}",
             fixedDelayString = "${apikeys.account-index-migration.fixed-delay:PT5M}")
-    @SchedulerLock(name = KEYS_BY_ACCOUNT_INDEX_COPY,
+    @SchedulerLock(name = MULTI_TENANT_API_KEYS_MIGRATION_LOCK,
             lockAtLeastFor = "${apikeys.account-index-migration.lock-at-least-for:PT1S}",
             lockAtMostFor = "${apikeys.account-index-migration.lock-at-most-for:PT5M}")
-    public void keysByAccountIndexCopy() throws InterruptedException {
+    public void migrateMultiTenantApiKeys() throws InterruptedException {
         initialised.await();
         LockAssert.assertLocked();
-        log.debug("Begin task: '{}'", KEYS_BY_ACCOUNT_INDEX_COPY);
+        log.debug("Begin multi-tenant API Keys migration");
         task.run();
-        log.debug("End task: '{}'", KEYS_BY_ACCOUNT_INDEX_COPY);
+        log.debug("End multi-tenant API Keys migration");
     }
 }

@@ -38,8 +38,9 @@ import org.springframework.validation.annotation.Validated;
 @Configuration
 @RefreshScope
 @Validated
+// Keep existing property keys so operator overrides survive the task rename.
 @ConfigurationProperties(prefix = "apikeys.account-index-migration", ignoreUnknownFields = false)
-public class KeysByAccountIndexMigrationProperties {
+public class MultiTenantApiKeysMigrationProperties {
     @Builder.Default
     private boolean enabled = true;
     @NotNull

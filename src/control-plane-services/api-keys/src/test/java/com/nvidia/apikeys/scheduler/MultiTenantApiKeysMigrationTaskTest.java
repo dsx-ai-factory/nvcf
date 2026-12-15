@@ -34,11 +34,11 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
-import com.nvidia.apikeys.config.KeysByAccountIndexMigrationProperties;
+import com.nvidia.apikeys.config.MultiTenantApiKeysMigrationProperties;
 import com.nvidia.apikeys.config.NakProperties;
-import com.nvidia.apikeys.persistance.dao.KeysByAccountIndexMigrationDao.Page;
-import com.nvidia.apikeys.persistance.dao.KeysByAccountIndexMigrationDao.TimedRow;
-import com.nvidia.apikeys.persistance.dao.KeysByAccountIndexMigrationDao;
+import com.nvidia.apikeys.persistance.dao.MultiTenantApiKeysMigrationDao.Page;
+import com.nvidia.apikeys.persistance.dao.MultiTenantApiKeysMigrationDao.TimedRow;
+import com.nvidia.apikeys.persistance.dao.MultiTenantApiKeysMigrationDao;
 import com.nvidia.apikeys.persistance.dao.RowUpdateLockDao;
 import com.nvidia.apikeys.persistance.models.KeyByOwnerAndAccountAndServiceModel;
 import com.nvidia.apikeys.persistance.models.KeyByOwnerAndServiceModel;
@@ -72,9 +72,9 @@ import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 
 @ExtendWith(MockitoExtension.class)
-class KeysByAccountIndexMigrationTaskTest {
+class MultiTenantApiKeysMigrationTaskTest {
     @Mock
-    private KeysByAccountIndexMigrationDao dao;
+    private MultiTenantApiKeysMigrationDao dao;
     @Mock
     private RowUpdateLockDao markers;
     @Mock
@@ -86,20 +86,20 @@ class KeysByAccountIndexMigrationTaskTest {
             KeyByOwnerAndAccountAndServiceVo> accountConverter;
 
     private NakProperties properties;
-    private KeysByAccountIndexMigrationProperties migrationProperties;
+    private MultiTenantApiKeysMigrationProperties migrationProperties;
     private PrometheusMeterRegistry registry;
-    private KeysByAccountIndexMigrationTask task;
+    private MultiTenantApiKeysMigrationTask task;
     private final AtomicBoolean completed = new AtomicBoolean();
 
     @BeforeEach
     void setUp() {
         properties = NakProperties.builder().ncaId("configured-nca").build();
-        migrationProperties = new KeysByAccountIndexMigrationProperties();
+        migrationProperties = new MultiTenantApiKeysMigrationProperties();
         var config = migrationProperties;
         config.setSettleDelay(Duration.ZERO);
         config.setBatchDelay(Duration.ZERO);
         registry = new PrometheusMeterRegistry(PrometheusConfig.DEFAULT);
-        task = new KeysByAccountIndexMigrationTask(dao, markers, properties, migrationProperties, services,
+        task = new MultiTenantApiKeysMigrationTask(dao, markers, properties, migrationProperties, services,
                 ownerConverter, accountConverter, registry, OpenTelemetry.noop(),
                 Clock.fixed(TEST_TIME, ZoneOffset.UTC));
         when(markers.isCompleted(anyString(), anyString())).thenAnswer(invocation -> completed.get());
@@ -108,7 +108,7 @@ class KeysByAccountIndexMigrationTaskTest {
 
     @Test
     void migrationMetadataIsAvailableToReleaseTooling() {
-        var migration = KeysByAccountIndexMigrationTask.class.getAnnotation(DataMigration.class);
+        var migration = MultiTenantApiKeysMigrationTask.class.getAnnotation(DataMigration.class);
 
         assertThat(migration).isNotNull();
         assertThat(migration.keyspace()).isEqualTo("nvcf_api_keys");
@@ -145,13 +145,13 @@ class KeysByAccountIndexMigrationTaskTest {
         order.verify(dao).accountPage(null, 500);
         order.verify(dao).ownerPage(null, 500);
         order.verify(dao).accountPage(null, 500);
-        order.verify(markers).markCompleted("keys_by_account_index_copy", "completed", TEST_TIME);
+        order.verify(markers).markCompleted("multi_tenant_api_keys_migration", "completed", TEST_TIME);
 
         task.runUnchecked(() -> { });
 
         verify(dao, times(3)).ownerPage(null, 500);
         verify(dao, times(3)).accountPage(null, 500);
-        verify(markers).markCompleted("keys_by_account_index_copy", "completed", TEST_TIME);
+        verify(markers).markCompleted("multi_tenant_api_keys_migration", "completed", TEST_TIME);
         assertThat(registry.get("nvcf_api_keys_keys_by_account_index_copy_completed").gauge().value()).isEqualTo(1);
     }
 
@@ -323,7 +323,7 @@ class KeysByAccountIndexMigrationTaskTest {
     void renewalUsesElapsedTimeAndThrottlesRepeatedChecks() {
         var nanos = new AtomicLong(-Duration.ofSeconds(5).toNanos());
         var extensions = new AtomicInteger();
-        var renewal = new KeysByAccountIndexMigrationTask.LockRenewal(
+        var renewal = new MultiTenantApiKeysMigrationTask.LockRenewal(
                 extensions::incrementAndGet, Duration.ofSeconds(1), nanos::get);
         renewal.run();
         for (var i = 0; i < 500; i++) {
@@ -376,7 +376,7 @@ class KeysByAccountIndexMigrationTaskTest {
         task.runUnchecked(() -> { });
 
         verify(dao, never()).copyOwnerStatus(any(), anyLong());
-        verify(markers).markCompleted("keys_by_account_index_copy", "completed", TEST_TIME);
+        verify(markers).markCompleted("multi_tenant_api_keys_migration", "completed", TEST_TIME);
         assertThat(statusResult("already_copied")).isEqualTo(2);
     }
 

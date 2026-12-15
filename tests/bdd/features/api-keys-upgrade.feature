@@ -7,8 +7,9 @@ Feature: An API key created before the API Keys upgrade keeps working
 
   # Prerequisite: the installation must run the release before multi-tenant API
   # Keys Milestone 0 (M0). The first scenario fails if the installation is already
-  # upgraded. The test upgrades it to M0 by running UPGRADE_APPLY_COMMAND, so a
-  # run is single-use: install the release before M0 again before the next run.
+  # upgraded. The test upgrades it to the candidate release with the combined
+  # multi-tenant API Keys migration by running UPGRADE_APPLY_COMMAND. A run is
+  # single-use: install the release before M0 again before the next run.
   #
   # This feature changes the installation. The two scenarios must run in order:
   # the second one needs the upgraded installation.
@@ -17,7 +18,7 @@ Feature: An API key created before the API Keys upgrade keeps working
   # the Cassandra and OpenBao migrations run before API Keys starts. The Go test
   # defaults it to "make -C deploy/stacks/self-managed install HELMFILE_ENV=<env>
   # KUBECONFIG_FILE=<kubeconfig>" from UPGRADE_ENV and UPGRADE_KUBECONFIG. That
-  # only upgrades if the checkout pins the M0 versions, so the feature fails fast
+  # only upgrades if the checkout pins the candidate versions, so the feature fails fast
   # when the API Keys image does not change. On a test cluster, lower the
   # account-index migration initial delay in the command
   # (APIKEYS_ACCOUNT_INDEX_MIGRATION_INITIAL_DELAY), because the default is 30
@@ -48,7 +49,7 @@ Feature: An API key created before the API Keys upgrade keeps working
     # the installation still runs the previous release.
     When I run command:
       """
-      /bin/bash ${REPO_ROOT}/tests/bdd/scripts/api-keys-cql.sh "${UPGRADE_KUBECONFIG}" "${UPGRADE_CONTEXT}" "SELECT record_key FROM api_keys_api.row_update_lock WHERE table_name = 'keys_by_account_index_copy' AND record_key = 'completed';"
+      /bin/bash ${REPO_ROOT}/tests/bdd/scripts/api-keys-cql.sh "${UPGRADE_KUBECONFIG}" "${UPGRADE_CONTEXT}" "SELECT record_key FROM api_keys_api.row_update_lock WHERE table_name = 'multi_tenant_api_keys_migration' AND record_key = 'completed';"
       """
     Then the command exit code should be 0
     And the command output should contain "(0 rows)"
@@ -102,7 +103,7 @@ Feature: An API key created before the API Keys upgrade keeps working
     Then the command exit code should be 0
     When I poll command for up to 2700 seconds until output contains "(1 rows)":
       """
-      /bin/bash ${REPO_ROOT}/tests/bdd/scripts/api-keys-cql.sh "${UPGRADE_KUBECONFIG}" "${UPGRADE_CONTEXT}" "SELECT record_key FROM api_keys_api.row_update_lock WHERE table_name = 'keys_by_account_index_copy' AND record_key = 'completed';"
+      /bin/bash ${REPO_ROOT}/tests/bdd/scripts/api-keys-cql.sh "${UPGRADE_KUBECONFIG}" "${UPGRADE_CONTEXT}" "SELECT record_key FROM api_keys_api.row_update_lock WHERE table_name = 'multi_tenant_api_keys_migration' AND record_key = 'completed';"
       """
 
     # After the upgrade: the same key still works.

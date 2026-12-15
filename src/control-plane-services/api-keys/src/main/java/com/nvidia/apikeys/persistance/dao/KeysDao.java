@@ -17,8 +17,8 @@
 
 package com.nvidia.apikeys.persistance.dao;
 
-import static com.nvidia.apikeys.scheduler.KeysByAccountIndexMigrationTask.MARKER_RECORD;
-import static com.nvidia.apikeys.scheduler.KeysByAccountIndexMigrationTask.MARKER_TABLE;
+import static com.nvidia.apikeys.scheduler.MultiTenantApiKeysMigrationTask.COMPLETION_MARKER_RECORD;
+import static com.nvidia.apikeys.scheduler.MultiTenantApiKeysMigrationTask.COMPLETION_MARKER_NAME;
 
 import com.datastax.oss.driver.api.core.CqlSession;
 import com.datastax.oss.driver.api.core.cql.SimpleStatement;
@@ -202,7 +202,7 @@ public class KeysDao {
     }
 
     public Optional<KeyOwnerVo> getKeyOwner(KeyOwnerType type, String subject) {
-        if (rowUpdateLockDao.isCompleted(MARKER_TABLE, MARKER_RECORD)) {
+        if (rowUpdateLockDao.isCompleted(COMPLETION_MARKER_NAME, COMPLETION_MARKER_RECORD)) {
             return ownerStatusRepository.findByNcaIdAndOwnerTypeAndOwnerId(
                             properties.getNcaId(), type, subject)
                     .map(keyOwnerVoBuilder::getKeyOwnerVoFromModel);
@@ -216,7 +216,7 @@ public class KeysDao {
 
     public Optional<KeyByOwnerAndServiceVo> getKeyByOwnerAndServiceAndId(
             KeyOwnerType type, String ownerId, String serviceId, String keyId) {
-        if (rowUpdateLockDao.isCompleted(MARKER_TABLE, MARKER_RECORD)) {
+        if (rowUpdateLockDao.isCompleted(COMPLETION_MARKER_NAME, COMPLETION_MARKER_RECORD)) {
             return accountRepository.findKey(properties.getNcaId(), type, ownerId,
                             servicesService.toCanonicalId(serviceId), keyId)
                     .map(keyByAccountConverter::modelToVo);
@@ -299,7 +299,7 @@ public class KeysDao {
 
     private void writeOwnerStatusDirectly(Runnable legacyWrite, Runnable accountWrite) {
         // Write the copy used by reads first; both mutations reuse the batch timestamp.
-        var accountFirst = rowUpdateLockDao.isCompleted(MARKER_TABLE, MARKER_RECORD);
+        var accountFirst = rowUpdateLockDao.isCompleted(COMPLETION_MARKER_NAME, COMPLETION_MARKER_RECORD);
         if (accountFirst) {
             writeDirectly(accountWrite, OwnerStatusByAccountModel.TABLE_NAME);
         }
@@ -390,7 +390,7 @@ public class KeysDao {
 
     public List<KeyByOwnerAndServiceVo> list(
             KeyOwnerType ownerType, String ownerId, String serviceId) {
-        if (rowUpdateLockDao.isCompleted(MARKER_TABLE, MARKER_RECORD)) {
+        if (rowUpdateLockDao.isCompleted(COMPLETION_MARKER_NAME, COMPLETION_MARKER_RECORD)) {
             return listByAccount(ownerType, ownerId, servicesService.toCanonicalId(serviceId));
         }
         return listByService(ownerType, ownerId, serviceId);
@@ -408,7 +408,7 @@ public class KeysDao {
 
     public List<KeyByOwnerAndServiceVo> list(
             KeyOwnerType ownerType, String ownerId, Collection<String> serviceIds) {
-        if (rowUpdateLockDao.isCompleted(MARKER_TABLE, MARKER_RECORD)) {
+        if (rowUpdateLockDao.isCompleted(COMPLETION_MARKER_NAME, COMPLETION_MARKER_RECORD)) {
             return serviceIds.stream()
                     .map(servicesService::toCanonicalId)
                     .distinct()
@@ -429,7 +429,7 @@ public class KeysDao {
     }
 
     public List<KeyByOwnerAndServiceVo> list(KeyOwnerType ownerType, String ownerId) {
-        if (rowUpdateLockDao.isCompleted(MARKER_TABLE, MARKER_RECORD)) {
+        if (rowUpdateLockDao.isCompleted(COMPLETION_MARKER_NAME, COMPLETION_MARKER_RECORD)) {
             return accountRepository.findByNcaIdAndOwnerTypeAndOwnerId(
                             properties.getNcaId(), ownerType, ownerId).stream()
                     .map(keyByAccountConverter::modelToVo)
