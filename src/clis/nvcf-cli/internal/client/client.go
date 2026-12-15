@@ -417,6 +417,19 @@ func LoadConfig() (*Config, error) {
 // LoadConfigWithoutAuth loads configuration without requiring authentication credentials.
 // This is used by commands like 'init' and 'refresh' that generate tokens.
 func LoadConfigWithoutAuth() (*Config, error) {
+	return loadConfigWithoutAuth()
+}
+
+// LoadConfigToReplaceAdminToken loads configuration like LoadConfigWithoutAuth
+// for init and refresh, which replace the saved admin token. A saved admin
+// token that is not used is not reported, since the command replaces it.
+func LoadConfigToReplaceAdminToken() (*Config, error) {
+	return loadConfigWithoutAuth(adminTokenCredential)
+}
+
+// loadConfigWithoutAuth does not report the saved credentials in quiet that
+// are not used.
+func loadConfigWithoutAuth(quiet ...savedCredential) (*Config, error) {
 	// Load state first to get potential token fallbacks
 	currentState, err := loadStateForActiveConfig()
 	if err != nil {
@@ -426,7 +439,7 @@ func LoadConfigWithoutAuth() (*Config, error) {
 		}
 	}
 	route := loadRouteConfig()
-	currentState = boundStateCredentials(currentState, route)
+	currentState = boundStateCredentials(currentState, route, quiet...)
 	config := &Config{
 		// OAuth2 configuration (Viper maps: oauth2_client_id → NVCF_OAUTH2_CLIENT_ID)
 		OAuth2ClientID:      getConfigValue("oauth2_client_id"),

@@ -83,7 +83,7 @@ func runInit(cmd *cobra.Command, args []string) error {
 	}
 
 	// Load configuration without requiring existing authentication
-	config, err := client.LoadConfigWithoutAuth()
+	config, err := client.LoadConfigToReplaceAdminToken()
 	if err != nil {
 		return fmt.Errorf("failed to load configuration: %w", err)
 	}

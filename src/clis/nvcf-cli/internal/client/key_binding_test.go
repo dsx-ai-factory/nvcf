@@ -385,3 +385,35 @@ func TestBoundStateCredentials_WarnsWithReasonAndRecovery(t *testing.T) {
 		assert.Empty(t, out.String())
 	})
 }
+
+// init and refresh replace the saved admin token, so they do not tell the user
+// to run init about it. Saved API keys are still reported.
+func TestLoadConfigToReplaceAdminToken_DoesNotReportTheTokenItReplaces(t *testing.T) {
+	settings, previousState := viper.AllSettings(), state.DefaultStateManager
+	viper.Reset()
+	t.Cleanup(func() {
+		viper.Reset()
+		for key, value := range settings {
+			viper.Set(key, value)
+		}
+		state.DefaultStateManager = previousState
+	})
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("NVCF_ICMS_URL", "")
+	state.DefaultStateManager = state.NewStateManager()
+	state.DefaultStateManager.SetTokens("legacy-admin-token", "legacy-api-key", time.Now().Add(time.Hour), time.Now().Add(time.Hour))
+	require.NoError(t, state.DefaultStateManager.Save())
+
+	out := captureDroppedCredentialWarnings(t)
+	cfg, err := LoadConfigToReplaceAdminToken()
+	require.NoError(t, err)
+	assert.Empty(t, cfg.Token)
+	assert.Empty(t, cfg.APIKey)
+	assert.NotContains(t, out.String(), "admin token")
+	assert.Contains(t, out.String(), "Saved function API key")
+
+	out = captureDroppedCredentialWarnings(t)
+	_, err = LoadConfigWithoutAuth()
+	require.NoError(t, err)
+	assert.Contains(t, out.String(), "Saved admin token")
+}

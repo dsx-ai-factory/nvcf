@@ -22,6 +22,7 @@ import (
 	"io"
 	"log"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -106,7 +107,8 @@ var (
 // Credentials saved without a binding, by an older CLI version or rewritten
 // by one, are dropped: the route and Host override they were issued for
 // cannot be established. The user runs init or api-key generate again.
-func boundStateCredentials(s *state.State, route *Config) *state.State {
+// Dropped credentials are reported, except those in quiet.
+func boundStateCredentials(s *state.State, route *Config, quiet ...savedCredential) *state.State {
 	if s == nil {
 		return &state.State{}
 	}
@@ -115,7 +117,9 @@ func boundStateCredentials(s *state.State, route *Config) *state.State {
 		if !mismatchedBinding(*key, saved, current) {
 			return
 		}
-		reportDroppedStateCredential(route, cred, saved == "", expiration)
+		if !slices.Contains(quiet, cred) {
+			reportDroppedStateCredential(route, cred, saved == "", expiration)
+		}
 		*key = ""
 	}
 	drop(&out.APIKey, s.APIKeyExpiration, s.APIKeyBinding, FunctionKeyBinding(route), functionKeyCredential)
