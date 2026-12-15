@@ -196,12 +196,13 @@ func TestBoundStateCredentials_LegacyCredentials(t *testing.T) {
 
 	// Even at the endpoints init recorded, the Host override the credential
 	// was issued with is unknown, so it is not reused.
-	got := boundStateCredentials(legacy(), route)
+	saved := legacy()
+	got := boundStateCredentials(saved, route)
 	assert.Empty(t, got.APIKey, "unbound legacy function key is dropped")
 	assert.Empty(t, got.Token, "unbound legacy admin token is dropped")
 	assert.Empty(t, got.NVCTAPIKey, "unbound legacy task key is dropped")
 	assert.Empty(t, got.EventLedgerAPIKey, "unbound legacy Event Ledger key is dropped")
-	assert.Equal(t, "t", legacy().Token, "the caller's state is not modified")
+	assert.Equal(t, legacy(), saved, "the caller's state is not modified")
 }
 
 func TestBoundStateCredentials_AdminTokenBindsHostOverrideAndAccount(t *testing.T) {
