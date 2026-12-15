@@ -703,6 +703,7 @@ func TestRestorePublishSweep_GroupPath(t *testing.T) {
 
 // loneSweepRun is one run of the lone-rank path.
 type loneSweepRun struct {
+	c         *criuAutoRestorer
 	writes    []writeKey
 	hit       *writeKey
 	logs      string
@@ -732,6 +733,8 @@ const loneUID types.UID = "u1"
 
 // loneFaults are the lone sweep's faults besides the at-th write's.
 type loneFaults struct {
+	// Pod reads fail from the attempted mark through publication.
+	markReadOutage bool
 	// failAlso fails every matching write after the fault hit.
 	failAlso func(writeKey) bool
 	// recordWrite and recordDrop fail the agent's record of the restore:
@@ -792,6 +795,14 @@ func runLoneSweepWith(t *testing.T, at int, kind faultKind, lf loneFaults) loneS
 		return marked
 	}
 	w := newWriteFaults(kc, dyn, at, kind)
+	// The API tracker accepted the commit. A subsequent undo can
+	// delete the pod, so the final annotation alone cannot tell us.
+	var markLanded atomic.Bool
+	w.onLand = func(a k8stesting.Action) {
+		if k, ok := writeKeyOf(a); ok && isMark(k) {
+			markLanded.Store(true)
+		}
+	}
 	w.failAlso = lf.failAlso
 	run.undoFaulted, run.dropFaulted = lf.failAlso != nil, lf.recordDrop != nil
 	w.before = markedNow
@@ -822,12 +833,26 @@ func runLoneSweepWith(t *testing.T, at int, kind faultKind, lf loneFaults) loneS
 		}
 		return &RestoreResult{}, nil
 	}
-	a.criuRestorer().restore(ctx, "sr-1", "fn-0", loneUID, "abc__20261008-101010", "main", "k1", true)
+	run.c = a.criuRestorer()
+	if lf.markReadOutage {
+		run.c.attempted.Store(loneUID, struct{}{})
+		kc.PrependReactor("get", "pods", failingReads(func(k8stesting.Action) bool { return true }, func() bool {
+			w.mu.Lock()
+			defer w.mu.Unlock()
+			return w.hit != nil && !w.off
+		}))
+	}
+	run.c.restore(ctx, "sr-1", "fn-0", loneUID, "abc__20261008-101010", "main", "k1", true)
+	if lf.markReadOutage {
+		w.mu.Lock()
+		w.off = true
+		w.mu.Unlock()
+	}
 	run.writes, run.logs = w.writes(), logs.String()
 	var gone map[string]bool
 	run.hit, run.atFault, gone = w.result()
 	run.groupGone = gone["configmaps/nvsnap-system/"+criuGroupConfigMapName("k1")]
-	run.committed = run.atFault || markedNow()
+	run.committed = markLanded.Load() || run.atFault || markedNow()
 	run.routes = routesOwnedBy(t, dyn, "sr-1", loneUID)
 	_, run.localRecorded = a.criuRestorer().restoredRecordOf(loneUID)
 	if o, err := kc.Tracker().Get(corev1.SchemeGroupVersion.WithResource("configmaps"), "nvsnap-system", criuGroupConfigMapName("k1")); err == nil {
@@ -1307,6 +1332,120 @@ func TestRestorePublishSweep_FollowUpUsesTheVerb(t *testing.T) {
 					if _, err = pods.Get(ctx, p.Name, metav1.GetOptions{}); !apierrors.IsUnauthorized(err) {
 						t.Errorf("read: got %v, want unauthorized", err)
 					}
+				}
+			})
+		}
+	}
+}
+
+// A lost mark reply cannot undo a committed restore. Even if disposal
+// would fail too, the ready pod must keep its registration and watch.
+func TestRestorePublish_LandedLoneMark(t *testing.T) {
+	setDeleteRetry(t, time.Millisecond, time.Millisecond, 20*time.Millisecond)
+	n := nthWrite(runLoneSweep(t, 0, faultError).writes, isMark)
+	if n == 0 {
+		t.Fatal("missing mark")
+	}
+	for _, kind := range []faultKind{faultLanded401, faultLanded409, faultLandedRead500, faultLandedNotFound} {
+		for _, blockDelete := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/blockDelete=%v", kind, blockDelete), func(t *testing.T) {
+				lf := loneFaults{}
+				if blockDelete {
+					lf.failAlso = func(k writeKey) bool { return k.resource == "pods" && (k.verb == "delete" || k.verb == "patch") }
+				}
+				r := runLoneSweepWith(t, n, kind, lf)
+				if r.hit == nil || !isMark(*r.hit) || !r.committed {
+					t.Fatalf("commit fault missed: %v", r.hit)
+				}
+				judgeLone(t, r, kind)
+				if !r.localRecorded || r.group[groupRestoredPodsKey] != string(loneUID)+"/main" {
+					t.Errorf("committed rank lost local record or pod list: local=%v, pods=%q", r.localRecorded, r.group[groupRestoredPodsKey])
+				}
+			})
+		}
+	}
+}
+
+// The API is unreadable all the way through the decision. Once reads
+// recover, a stale event must not restore or unpublish a marked pod.
+// An unmarked pod is revisited just as after an agent restart.
+func TestRestorePublish_LoneMarkReadOutage(t *testing.T) {
+	n := nthWrite(runLoneSweep(t, 0, faultError).writes, isMark)
+	for _, kind := range []faultKind{faultLanded401, faultError} {
+		t.Run(string(kind), func(t *testing.T) {
+			r := runLoneSweepWith(t, n, kind, loneFaults{markReadOutage: true})
+			landed := kind == faultLanded401
+			there, marked, deleting := podState(r.kc, "sr-1", "fn-0", loneUID)
+			if !there || marked != landed || deleting || observedRestored(r.logs) || !r.localRecorded || len(r.routes) != 1 || len(claimsLeft(t, r.kc)) != 1 || r.group[groupRestoredPodsKey] != "u1/main" {
+				t.Fatalf("uncertain commit decided: there=%v marked=%v deleting=%v routes=%v recorded=%v logs=%s", there, marked, deleting, r.routes, r.localRecorded, r.logs)
+			}
+			if _, done := r.c.attempted.LoadOrStore(loneUID, struct{}{}); done {
+				t.Fatal("the next pod event cannot revisit the unconfirmed mark")
+			}
+			revisited := false
+			restoreForRequest = func(*Agent, context.Context, RestoreRequest) (*RestoreResult, error) {
+				revisited = true
+				return nil, errNotPlaceholder
+			}
+			r.c.restore(t.Context(), "sr-1", "fn-0", loneUID, "abc__20261008-101010", "main", "k1", true)
+			there, marked, deleting = podState(r.kc, "sr-1", "fn-0", loneUID)
+			if revisited == landed || !there || !marked || deleting || len(routesOwnedBy(t, r.dyn, "sr-1", loneUID)) != 1 {
+				t.Errorf("revisited=%v there=%v marked=%v deleting=%v", revisited, there, marked, deleting)
+			}
+		})
+	}
+}
+
+// A client can retry a sent patch internally and expose only the
+// terminal response. Check the exact mark, the pod and the claim for
+// both a rank and the shared lone/namespace writer.
+func TestMarkRestored_SettleTerminalPatch(t *testing.T) {
+	shortPublishRetries(t)
+	for _, rank := range []bool{false, true} {
+		for _, outcome := range []string{"landed", "refused", "replaced", "different mark"} {
+			t.Run(fmt.Sprintf("rank=%v/%s", rank, outcome), func(t *testing.T) {
+				p := kubeRank("fn", "worker", "old", "10.0.0.1", "kubernetes")
+				p.Annotations = map[string]string{restoreClaimAnnotation: claimRestoring + " token"}
+				kc := k8sfake.NewSimpleClientset(p)
+				a := &Agent{kubeClient: kc}
+				kc.PrependReactor("patch", "pods", func(act k8stesting.Action) (bool, runtime.Object, error) {
+					if act.GetSubresource() != "" {
+						return false, nil, nil
+					}
+					if outcome != "refused" {
+						if handled, _, err := k8stesting.ObjectReaction(kc.Tracker())(act); !handled || err != nil {
+							t.Fatalf("patch: %v", err)
+						}
+						if outcome != "landed" {
+							gvr := act.GetResource()
+							o, err := kc.Tracker().Get(gvr, p.Namespace, p.Name)
+							if err != nil {
+								t.Fatal(err)
+							}
+							cur := o.(*corev1.Pod)
+							if outcome == "replaced" {
+								cur.UID = "new"
+							} else {
+								cur.Annotations[webhook.CRIURestoredAnnotation] = "different"
+							}
+							if e := kc.Tracker().Update(gvr, cur, p.Namespace); e != nil {
+								t.Fatal(e)
+							}
+						}
+					}
+					return true, nil, apierrors.NewConflict(corev1.Resource("pods"), p.Name, errors.New("terminal reply"))
+				})
+				err := a.markRestoredWith(t.Context(), p.Namespace, p.Name, p.UID, time.Now(), rank, quietEntry())
+				got, getErr := kc.CoreV1().Pods(p.Namespace).Get(t.Context(), p.Name, metav1.GetOptions{})
+				if getErr != nil {
+					t.Fatal(getErr)
+				}
+				ok := outcome == "landed"
+				if (err == nil) != ok || restoredByCondition(got) != ok || errors.Is(err, errRankNotMarked) != (outcome == "replaced") {
+					t.Fatalf("mark error=%v restored condition=%v", err, restoredByCondition(got))
+				}
+				if ok && (got.Annotations[restoreClaimAnnotation] != "") != rank {
+					t.Error("wrong rank claim state")
 				}
 			})
 		}

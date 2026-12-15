@@ -17,6 +17,8 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 	k8stesting "k8s.io/client-go/testing"
+
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 )
 
 // The required fault sweep of the external review of dcc8af711, over the
@@ -43,7 +45,14 @@ func TestRecoveryFaultSweep(t *testing.T) {
 		dyn := fakeDyn(workerCR("fn", "kimi-0", "kimi-0", string(leader.UID), true, workerSpec("10.0.0.5")))
 		c.a.dynClient = dyn
 		token := newAttemptHead(leader)
-		markedWithClaim(t, kc, leader, token)
+		p := markedWithClaim(t, kc, leader, token)
+		p.Spec.Containers = kubeRank(p.Namespace, p.Name, string(p.UID), "10.0.0.5", "kubernetes").Spec.Containers
+		if !kubeDiscoveryRank(p) {
+			t.Fatal("the sweep must exercise Kubernetes discovery")
+		}
+		if _, err := kc.CoreV1().Pods(p.Namespace).Update(t.Context(), p, metav1.UpdateOptions{}); err != nil {
+			t.Fatal(err)
+		}
 		d := map[string]string{groupAttemptKey(leader): token}
 		if committed {
 			d = map[string]string{committedKey(token): commitEntry(time.Now(), token)}
@@ -83,6 +92,9 @@ func TestRecoveryFaultSweep(t *testing.T) {
 				t.Errorf("a committed rank kept its claim %q once the API answered (fault at %v)", phase, hit)
 			}
 			return
+		}
+		if !apierrors.IsNotFound(rerr) {
+			t.Errorf("uncommitted rank left a route: %v (fault at %v)", rerr, hit)
 		}
 		if there && !deleting {
 			t.Errorf("a rank of an attempt that did not commit is left running (fault at %v)", hit)
@@ -219,5 +231,43 @@ func TestTakeoverFaultSweep(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// Both marked and unmarked ranks can have routes. A failed withdrawal
+// must leave a claim to retry, with no change to another pod's route.
+func TestRestorePublish_UncommittedRoutePrecedesTheRank(t *testing.T) {
+	for _, marked := range []bool{false, true} {
+		t.Run(fmt.Sprintf("marked=%v", marked), func(t *testing.T) {
+			c, kc, leader := groupFixture(t)
+			token := newAttemptHead(leader)
+			p := markedWithClaim(t, kc, leader, token)
+			if !marked {
+				delete(p.Annotations, webhook.CRIURestoredAnnotation)
+			}
+			p.Spec.Containers = kubeRank(p.Namespace, p.Name, string(p.UID), "10.0.0.5", "kubernetes").Spec.Containers
+			if _, err := kc.CoreV1().Pods(p.Namespace).Update(t.Context(), p, metav1.UpdateOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			setRecord(t, kc, map[string]string{groupAttemptKey(leader): token})
+			dyn := fakeDyn(workerCR("fn", p.Name, p.Name, string(p.UID), true, workerSpec("10.0.0.5")), workerCR("fn", "other", "other", "other-uid", true, workerSpec("10.0.0.6")))
+			c.a.dynClient = dyn
+			var failed bool
+			dyn.PrependReactor("delete", "*", func(k8stesting.Action) (bool, runtime.Object, error) {
+				if failed {
+					return false, nil, nil
+				}
+				failed = true
+				return true, nil, apierrors.NewServiceUnavailable("unavailable")
+			})
+			sweepAsAnotherAgent(t, c, kc, p)
+			if there, _, deleting := podState(kc, "fn", p.Name, p.UID); !failed || !there || deleting {
+				t.Fatal("lost the rank before its route could be withdrawn")
+			}
+			sweepAsAnotherAgent(t, c, kc, p)
+			if there, _, deleting := podState(kc, "fn", p.Name, p.UID); (there && !deleting) || len(routesOwnedBy(t, dyn, "fn", p.UID)) != 0 || len(routesOwnedBy(t, dyn, "fn", "other-uid")) != 1 {
+				t.Fatal("failed to remove only the uncommitted rank and its route")
+			}
+		})
 	}
 }

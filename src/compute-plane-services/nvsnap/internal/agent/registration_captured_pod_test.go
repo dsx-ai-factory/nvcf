@@ -6,6 +6,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -90,17 +91,24 @@ func TestWriteRegistrations_RefusesACapturedPodsAddressItDoesNotMove(t *testing.
 	}
 	for name, capture := range captures {
 		for _, ns := range []string{"a", "b"} {
-			_, err := restore(capture(t, "tcp://"+companion+":5555"), ns)
-			if err == nil || !strings.Contains(err.Error(), "REGISTRATION_CAPTURED_POD_ADDRESS") {
-				t.Errorf("%s into %s: a captured companion's address restored: %v; want REGISTRATION_CAPTURED_POD_ADDRESS", name, ns, err)
+			for _, ep := range []string{"tcp://" + companion + ":5555", "tcp://10-9-9-9.a.pod:5555", "tcp://10-9-9-9.A.Pod.cluster.local.:5555", "10-9-9-9.a.pod.cluster.local"} {
+				if _, err := restore(capture(t, ep), ns); !errors.Is(err, errRegistrationCapturedPod) {
+					t.Errorf("%s into %s: companion %s allowed: %v", name, ns, ep, err)
+				}
 			}
-			spec, err := restore(capture(t, "tcp://10.200.0.1:5555"), ns)
-			if err != nil {
-				t.Errorf("%s into %s: an address of no pod of the namespace refused: %v", name, ns, err)
-				continue
-			}
-			if got := fmt.Sprint(xpubOf(spec)); got != "[tcp://10.200.0.1:5555]" {
-				t.Errorf("%s into %s: xpub_endpoints %s, want it copied", name, ns, got)
+			for _, ep := range []string{"tcp://10.200.0.1:5555", "10-9-9-9.other.pod.cluster.local", "10-9-9-8.a.pod", "10-0-0-5.a.pod.cluster.local"} {
+				spec, err := restore(capture(t, ep), ns)
+				if err != nil {
+					t.Errorf("%s into %s: %s refused: %v", name, ns, ep, err)
+					continue
+				}
+				want := ep
+				if ep == "10-0-0-5.a.pod.cluster.local" {
+					want = "10-0-1-5." + ns + ".pod.cluster.local"
+				}
+				if got := fmt.Sprint(xpubOf(spec)); got != "["+want+"]" {
+					t.Errorf("%s into %s: xpub_endpoints %s, want %s", name, ns, got, want)
+				}
 			}
 		}
 	}
@@ -124,7 +132,7 @@ func TestRecordRegistrations_FailsWhenTheNamespacesPodsCannotBeListed(t *testing
 // writes it: bracketed with a port, bracketed alone, and bare. The
 // endpoint parser hands moveHost the address without its brackets.
 func TestMoveRegistration_RefusesACapturedPodsIPv6AddressInEveryForm(t *testing.T) {
-	for _, ep := range []string{"tcp://[fd00::5]:5555", "[fd00::5]", "fd00::5"} {
+	for _, ep := range []string{"tcp://[fd00::5]:5555", "[fd00::5]", "fd00::5", "tcp://fd00--5.a.pod.cluster.local:5555", "FD00--5.a.pod."} {
 		spec := workerSpec("10.0.0.5")
 		spec["data"].(map[string]any)["event_channels"].(map[string]any)["kv"].(map[string]any)["transport"].(map[string]any)["config"].(map[string]any)["xpub_endpoints"] = []any{ep}
 		raw, err := json.Marshal(spec)
