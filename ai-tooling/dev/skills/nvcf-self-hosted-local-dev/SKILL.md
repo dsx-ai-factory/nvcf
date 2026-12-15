@@ -103,7 +103,8 @@ If invocation fails or required artifacts are unavailable, report validation
 as failed or incomplete. Identify the first broken hop with bounded logs,
 events, DNS and endpoint probes, and transport trust summaries from both
 clusters. Redact or omit credentials, tokens, private keys, and user data,
-including full request bodies, before saving or sharing evidence.
+including full request bodies and user identifiers, before saving or sharing
+evidence.
 
 When debugging is requested, retain failed clusters. Report their names,
 contexts, evidence locations, and reattachment commands. Obtain approval
