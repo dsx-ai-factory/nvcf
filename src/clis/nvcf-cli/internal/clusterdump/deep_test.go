@@ -447,17 +447,23 @@ func TestPathSegment(t *testing.T) {
 		"..yaml.":   "..yaml.",
 		"con":       "con_",
 		"NUL":       "NUL_",
-		"aux.yaml":  "aux_.yaml",
+		"aux.yaml":  "aux_yaml",
 		"com1":      "com1_",
 		"LPT9":      "LPT9_",
 		"com\u00b9": "com\u00b9_",
-		"prn .x":    "prn _.x",
+		"prn .x":    "prn _x",
 		"console":   "console",
 		"com10":     "com10",
 		"nullable":  "nullable",
 	} {
 		assert.Equal(t, want, pathSegment(in), in)
 	}
+
+	// A 250-byte name plus ".yaml" is the 255-byte filename limit; the
+	// reserved-name encoding must not push it over.
+	long := "con." + strings.Repeat("a", 246)
+	assert.Len(t, pathSegment(long), len(long))
+	assert.Equal(t, "con_"+strings.Repeat("a", 246), pathSegment(long))
 }
 
 func TestDumpTreeOptionalSectionsAndSinkFailures(t *testing.T) {

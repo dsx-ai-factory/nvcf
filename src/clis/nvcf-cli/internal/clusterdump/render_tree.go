@@ -186,18 +186,26 @@ func pathSegment(name string) string {
 	return avoidWindowsReservedName(seg)
 }
 
-// avoidWindowsReservedName appends "_" to the stem of seg when Windows treats
-// it as a device name. Windows ignores case and any extension, and trims
-// trailing spaces and dots, when it checks device names.
+// avoidWindowsReservedName changes seg when Windows treats its stem as a
+// device name. Windows ignores case and any extension, and trims trailing
+// spaces and dots, when it checks device names.
+//
+// A dotted name keeps its length: the dot after the stem becomes "_", which
+// Kubernetes names never contain, so the result cannot collide with another
+// name and a name that fit the filename limit still fits. A bare device name
+// gets a "_" suffix.
 func avoidWindowsReservedName(seg string) string {
 	stem, rest := seg, ""
 	if i := strings.IndexByte(seg, '.'); i >= 0 {
 		stem, rest = seg[:i], seg[i:]
 	}
-	if isWindowsReservedName(strings.TrimRight(stem, " ")) {
-		return stem + "_" + rest
+	if !isWindowsReservedName(strings.TrimRight(stem, " ")) {
+		return seg
 	}
-	return seg
+	if rest == "" {
+		return stem + "_"
+	}
+	return stem + "_" + rest[1:]
 }
 
 func isWindowsReservedName(stem string) bool {
