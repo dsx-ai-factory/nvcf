@@ -1781,6 +1781,8 @@ func (a *Agent) SyncPeriodicInstanceStatuses(ctx context.Context) error {
 		case ICMSInstanceReconcileUpdateOnly, ICMSInstanceReconcileTerminateAndUpdate:
 			childLog.Warn("Periodic instance status corrective action")
 			if ra == ICMSInstanceReconcileTerminateAndUpdate {
+				a.backendk8scache.recordRemovalIntentOrWarn(childCtx, req, reqIS.ID,
+					intentFor(types.ICMSInstanceTerminatedDuetoSyncAction))
 				// following call only terminates the instance
 				err := a.backendk8scache.icmsRequestHelper.HandleInstanceStatusPreconditionFailure(childCtx, req, reqIS.ID)
 				if err != nil {
@@ -2082,6 +2084,7 @@ func (a *Agent) handleStatusPreconditionFailed(ctx context.Context, req *nvcav2b
 }
 
 func (a *Agent) handleInstanceStatusPreconditionFailure(ctx context.Context, req *nvcav2beta1.ICMSRequest, instID string) error {
+	a.backendk8scache.recordRemovalIntentOrWarn(ctx, req, instID, intentFor(types.ICMSInstanceTerminatedPreconditionFailure))
 	err := a.backendk8scache.icmsRequestHelper.HandleInstanceStatusPreconditionFailure(ctx, req, instID)
 	if err != nil {
 		return err

@@ -224,6 +224,10 @@ func (c K8sComputeBackend) GetICMSRequestUpdatesForMiniServiceRequest(ctx contex
 				updateInfo.Payload = terminationRequestPayload(termReq)
 				return updateInfo, nil
 			}
+			if intent, ok := c.bk8s.removalIntentFor(ctx, req, st.ID); ok {
+				updateInfo.Payload = removalIntentPayload(intent)
+				return updateInfo, nil
+			}
 			log.WithError(err).Warnf("Instance is not running, report it as killed")
 			failureCategory := nvcametrics.ICMSInstanceStateToFailureCategory(nvcatypes.ICMSInstanceFailedNotFound)
 			updateInfo.Payload = nvcatypes.ICMSInstanceStatusUpdateRequest{

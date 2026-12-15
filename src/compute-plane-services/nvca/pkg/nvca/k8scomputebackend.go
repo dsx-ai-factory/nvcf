@@ -1764,6 +1764,15 @@ func (c K8sComputeBackend) GetICMSRequestUpdatesForCreatePodRequest(ctx context.
 				}, nil
 			}
 
+			// NVCA removed this Pod for a reason it recorded first, which the listed request may predate.
+			if intent, ok := c.bk8s.removalIntentFor(ctx, req, id); ok {
+				return types.ICMSRequestUpdateInfo{
+					RequestID:  req.Spec.RequestID,
+					InstanceID: id,
+					Payload:    removalIntentPayload(intent),
+				}, nil
+			}
+
 			srUpdateInfo := types.ICMSRequestUpdateInfo{
 				RequestID:  req.Spec.RequestID,
 				InstanceID: id,
@@ -1859,7 +1868,12 @@ func (c K8sComputeBackend) GetICMSRequestUpdatesForCreatePodRequest(ctx context.
 		// Delete only the Pod this decision was taken from, as read again just before the delete: not a
 		// replacement with the same name, and not a Pod that no longer needs a purge, for example
 		// because it recovered.
+		// Record why the Pod is removed before deleting it: if the report of this purge is lost, the next
+		// pass finds the Pod gone and must not report it as not found.
+		c.bk8s.recordRemovalIntentOrWarn(ctx, req, id, intentFor(tc))
 		if !c.deleteInstancePodForPurge(ctx, id, p, req, tc) {
+			// The Pod stays, so it is not being removed for this reason.
+			c.bk8s.clearRemovalIntent(ctx, req, id)
 			return types.ICMSRequestUpdateInfo{}, nil
 		}
 
