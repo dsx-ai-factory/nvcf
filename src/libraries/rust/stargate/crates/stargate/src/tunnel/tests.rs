@@ -70,6 +70,12 @@ tunnel_tests! {
     direct_webtransport_response_body_survives_generation_retirement => assert_response_body_survives_generation_retirement(WebTransport, "req-wt-evict-body", "model-wt"),
     reverse_http3_tunnel_proxies_request_to_upstream => assert_reverse_model_proxy(Http3, "req-h3-reverse", "model-h3", "/v1/models?source=reverse-http3"),
     reverse_webtransport_tunnel_proxies_request_to_upstream => assert_reverse_model_proxy(WebTransport, "req-wt-reverse", "model-wt", "/v1/models?source=reverse-webtransport"),
+    reverse_raw_quic_replaces_stale_tunnel => assert_stale_tunnel_replaced(RawQuic),
+    reverse_http3_replaces_stale_tunnel => assert_stale_tunnel_replaced(Http3),
+    reverse_webtransport_replaces_stale_tunnel => assert_stale_tunnel_replaced(WebTransport),
+    reverse_raw_quic_retains_responsive_tunnel => assert_responsive_tunnel_retained(RawQuic),
+    reverse_http3_retains_responsive_tunnel => assert_responsive_tunnel_retained(Http3),
+    reverse_webtransport_retains_responsive_tunnel => assert_responsive_tunnel_retained(WebTransport),
     raw_quic_tunnel_tls_configs_do_not_negotiate_alpn => assert_tunnel_alpn(RawQuic, None),
     http3_tunnel_tls_configs_negotiate_h3_alpn => assert_tunnel_alpn(Http3, Some(b"h3".to_vec())),
     raw_quic_tunnel_returns_body_send_error_before_header_timeout => body_send_error_is_returned_before_header_timeout(RawQuic),
@@ -324,6 +330,15 @@ async fn start_tunnel_server(
     state: Arc<StargateState>,
     tunnel_protocol: TunnelTransportProtocol,
 ) -> (Arc<QuicHttpProxy>, SocketAddr, CriticalTaskGroup) {
+    let metrics = crate::metrics::StargateMetrics::new().expect("metrics should initialize");
+    start_tunnel_server_with_metrics(state, tunnel_protocol, metrics).await
+}
+
+async fn start_tunnel_server_with_metrics(
+    state: Arc<StargateState>,
+    tunnel_protocol: TunnelTransportProtocol,
+    metrics: Arc<crate::metrics::StargateMetrics>,
+) -> (Arc<QuicHttpProxy>, SocketAddr, CriticalTaskGroup) {
     install_crypto_provider();
     let proxy = test_quic_proxy(tunnel_protocol);
     let (tasks, _failures) = CriticalTaskGroup::new("stargate test");
@@ -333,7 +348,7 @@ async fn start_tunnel_server(
             tasks.clone(),
             None,
             std::net::UdpSocket::bind("127.0.0.1:0").expect("reverse listener socket should bind"),
-            crate::metrics::StargateMetrics::new().expect("metrics should initialize"),
+            metrics,
         )
         .await
         .expect("reverse listener should start");
@@ -1249,20 +1264,24 @@ async fn reverse_install_capability_commits_its_exact_registration() {
         .choose_healthy()
         .expect("source healthy connection");
 
-    let target = test_generation("reverse-install-target", "http://127.0.0.1:1", true);
+    let state = StargateState::new();
+    let target = register_backend(&state, "reverse-install-target", true).generation();
+    let metrics = crate::metrics::StargateMetrics::new().unwrap();
     let abandoned = target
         .begin_reverse_connection_install()
+        .await
         .expect("reverse install capability");
     // Dropping an uncommitted capability must restore install availability.
     drop(abandoned);
     let install = target
         .begin_reverse_connection_install()
+        .await
         .expect("replacement reverse install capability");
 
-    assert!(install.finish(connection));
+    assert!(install.finish(&state, connection, &metrics));
     assert!(target.tunnel_connections().has_healthy_connection());
     assert!(
-        target.begin_reverse_connection_install().is_none(),
+        target.begin_reverse_connection_install().await.is_none(),
         "healthy exact registration should reject another reverse install"
     );
 
@@ -1443,16 +1462,10 @@ async fn direct_webtransport_connect_response_uses_connect_timeout() {
     server_task.abort();
 }
 
-async fn assert_response_body_survives_generation_retirement(
-    tunnel_protocol: TunnelTransportProtocol,
-    request_id: &str,
-    model: &str,
-) {
-    let release_body = Arc::new(tokio::sync::Notify::new());
-    let app = Router::new().route(
+fn streaming_backend(release_body: Arc<tokio::sync::Notify>) -> Router {
+    Router::new().route(
         "/v1/stream",
         post({
-            let release_body = release_body.clone();
             move |_req: Request| {
                 let release_body = release_body.clone();
                 async move {
@@ -1471,8 +1484,17 @@ async fn assert_response_body_survives_generation_retirement(
                 }
             }
         }),
-    );
-    let fixture = DirectTunnelFixture::start(app, tunnel_protocol).await;
+    )
+}
+
+async fn assert_response_body_survives_generation_retirement(
+    tunnel_protocol: TunnelTransportProtocol,
+    request_id: &str,
+    model: &str,
+) {
+    let release_body = Arc::new(tokio::sync::Notify::new());
+    let fixture =
+        DirectTunnelFixture::start(streaming_backend(release_body.clone()), tunnel_protocol).await;
 
     let mut headers = test_request_headers(request_id, model, "7");
     headers.insert("content-type", "application/json".parse().unwrap());
@@ -1490,7 +1512,7 @@ async fn assert_response_body_survives_generation_retirement(
     assert_eq!(response.status, StatusCode::OK);
 
     assert!(fixture.registration.tunnel_connections().retire());
-    release_body.notify_waiters();
+    release_body.notify_one();
     let body = response_body(response).await;
     assert_eq!(body, b"first-second");
     fixture.shutdown().await;
@@ -2045,6 +2067,255 @@ async fn duplicate_reverse_connection_rejected() {
         "second connection with same id should be rejected while first is active"
     );
 
+    fixture.shutdown().await;
+}
+
+async fn assert_stale_tunnel_replaced(protocol: TunnelTransportProtocol) {
+    let state = Arc::new(StargateState::new());
+    let registration = register_backend(&state, INFERENCE_SERVER_ID, true);
+    let generation = registration.generation();
+    let metrics = crate::metrics::StargateMetrics::new().unwrap();
+    let (proxy, addr, runtime) =
+        start_tunnel_server_with_metrics(state, protocol, metrics.clone()).await;
+    let _owner = own_reverse_registration(proxy.clone(), &registration);
+    // The forwarding fixture relays raw streams, not WebTransport sessions.
+    let relay =
+        (protocol == TunnelTransportProtocol::RawQuic).then(|| start_tunnel_relay(addr, protocol));
+    let dial = relay.as_ref().map_or(addr, |(addr, _)| *addr);
+    let cut = tokio_util::sync::CancellationToken::new();
+    let old_addr = spawn_cuttable_udp_relay(dial, cut.clone()).await;
+    let backend = spawn_mock_backend(model_echo_backend().merge(health_backend("ok"))).await;
+    let connect = |addr| {
+        connect_reverse_tunnel_insecure_with_protocol(addr, &backend, INFERENCE_SERVER_ID, protocol)
+    };
+    let old = connect(old_addr).await;
+    proxy.health_check_rtt(&generation).await.unwrap();
+    cut.cancel();
+    old.shutdown().await;
+    assert!(proxy.has_healthy_connection(&generation));
+    assert_eq!(metrics.reverse_tunnel_replacements_total().get(), 0);
+
+    let replacement = tokio::time::timeout(Duration::from_secs(2), connect(dial))
+        .await
+        .expect("first retry should succeed before the old connection times out");
+    assert_model_proxy(&proxy, &generation, "retry", "model", "/v1/models").await;
+    assert_eq!(metrics.reverse_tunnel_replacements_total().get(), 1);
+    replacement.shutdown().await;
+    if let Some((_, task)) = relay {
+        task.abort();
+    }
+    runtime.begin_shutdown();
+}
+
+async fn assert_responsive_tunnel_retained(protocol: TunnelTransportProtocol) {
+    let probed = Arc::new(tokio::sync::Notify::new());
+    let app = model_echo_backend().route(
+        "/health",
+        get({
+            let probed = probed.clone();
+            move || async move {
+                probed.notify_one();
+                StatusCode::SERVICE_UNAVAILABLE
+            }
+        }),
+    );
+    let fixture = ReverseTunnelFixture::start(app, protocol).await;
+    let backend = spawn_mock_backend(health_backend("duplicate")).await;
+    let mut config = reverse_tunnel_config(fixture.addr, INFERENCE_SERVER_ID, backend);
+    config.quic_insecure = true;
+    config.tunnel_protocol = protocol;
+    assert!(start_reverse_quic_tunnel(config).await.is_err());
+    tokio::time::timeout(Duration::from_secs(1), probed.notified())
+        .await
+        .expect("the existing tunnel should receive a probe");
+    assert_model_proxy(
+        &fixture.proxy,
+        &fixture.generation,
+        "old",
+        "model",
+        "/v1/models",
+    )
+    .await;
+    fixture.shutdown().await;
+}
+
+#[tokio::test]
+async fn reverse_probe_without_stream_credit_keeps_old_tunnel() {
+    let protocol = TunnelTransportProtocol::RawQuic;
+    let server = test_server_endpoint(protocol, |config| {
+        let mut transport = quinn::TransportConfig::default();
+        transport.max_concurrent_bidi_streams(0_u8.into());
+        config.transport_config(Arc::new(transport));
+    });
+    let proxy = test_quic_proxy(protocol);
+    let url = format!("quic://{}", server.local_addr().unwrap());
+    let (source, _peer) = tokio::join!(connect_direct_registration(&proxy, &url), async {
+        server.accept().await.unwrap().await.unwrap()
+    });
+    let state = StargateState::new();
+    let target = register_backend(&state, "blocked", true).generation();
+    let metrics = crate::metrics::StargateMetrics::new().unwrap();
+    let old = raw_connection(&source, 0);
+    let install = target.begin_reverse_connection_install().await.unwrap();
+    let candidate = source
+        .tunnel_connections()
+        .connection_set()
+        .unwrap()
+        .choose_healthy()
+        .unwrap();
+    assert!(install.finish(&state, candidate, &metrics));
+    assert!(target.begin_reverse_connection_install().await.is_none());
+    assert_eq!(raw_connection(&target, 0).stable_id(), old.stable_id());
+}
+
+#[tokio::test]
+async fn reverse_webtransport_probe_is_exclusive_and_cancellation_restores_old_tunnel() {
+    let probed = Arc::new(tokio::sync::Notify::new());
+    let app = model_echo_backend().route(
+        "/health",
+        get({
+            let probed = probed.clone();
+            move || async move {
+                probed.notify_one();
+                future::pending::<StatusCode>().await
+            }
+        }),
+    );
+    let state = Arc::new(StargateState::new());
+    let registration = register_backend(&state, INFERENCE_SERVER_ID, true);
+    let generation = registration.generation();
+    let protocol = TunnelTransportProtocol::WebTransport;
+    let (proxy, addr, runtime) = start_tunnel_server(state.clone(), protocol).await;
+    let _owner = own_reverse_registration(proxy.clone(), &registration);
+    let backend = spawn_mock_backend(app).await;
+    let old = connect_reverse_tunnel_insecure_with_protocol(
+        addr,
+        &backend,
+        INFERENCE_SERVER_ID,
+        protocol,
+    )
+    .await;
+    assert!(
+        proxy
+            .await_reverse_connection(generation.clone(), Duration::from_secs(2))
+            .await
+    );
+    {
+        let first = generation.begin_reverse_connection_install();
+        tokio::pin!(first);
+        tokio::select! {
+            () = probed.notified() => {}
+            _ = &mut first => panic!("reservation should stay pending during probe"),
+        }
+        assert!(
+            generation
+                .begin_reverse_connection_install()
+                .await
+                .is_none()
+        );
+    }
+    assert_model_proxy(&proxy, &generation, "cancel", "model", "/v1/models").await;
+    let install = generation.begin_reverse_connection_install().await.unwrap();
+    assert!(install.is_current(&state));
+    let candidate = generation
+        .tunnel_connections()
+        .connection_set()
+        .unwrap()
+        .choose_healthy()
+        .unwrap();
+    state.end_registration(registration).await;
+    let _new = register_backend(&state, INFERENCE_SERVER_ID, true);
+    assert!(!install.is_current(&state));
+    let metrics = crate::metrics::StargateMetrics::new().unwrap();
+    assert!(
+        !install.finish(&state, candidate, &metrics),
+        "deregistration must invalidate the install before the owner drops"
+    );
+    old.shutdown().await;
+    runtime.begin_shutdown();
+}
+
+#[tokio::test]
+async fn reverse_failed_replacement_ack_preserves_old_tunnel() {
+    let protocol = TunnelTransportProtocol::RawQuic;
+    let app = model_echo_backend().route("/health", get(future::pending::<StatusCode>));
+    let fixture = ReverseTunnelFixture::start(app, protocol).await;
+    let mut client = Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    client.set_default_client_config(build_client_config(None, true, protocol).unwrap());
+    let candidate = client
+        .connect(fixture.addr, "stargate")
+        .unwrap()
+        .await
+        .unwrap();
+    let (mut send, mut recv) = candidate.open_bi().await.unwrap();
+    let request = stargate_protocol::HandshakeRequest {
+        inference_server_id: INFERENCE_SERVER_ID.to_string(),
+        auth_token: None,
+    };
+    stargate_protocol::write_handshake(&mut send, &request)
+        .await
+        .unwrap();
+    send.finish().unwrap();
+    recv.stop(0u32.into()).unwrap();
+    drop((send, recv));
+    tokio::time::timeout(Duration::from_secs(2), candidate.closed())
+        .await
+        .expect("an abandoned handshake must not leave the candidate installed");
+    assert_model_proxy(
+        &fixture.proxy,
+        &fixture.generation,
+        "retained",
+        "model",
+        "/v1/models",
+    )
+    .await;
+    fixture.shutdown().await;
+}
+
+#[tokio::test]
+async fn reverse_raw_quic_replacement_drains_then_closes() {
+    let release = Arc::new(tokio::sync::Notify::new());
+    let app = streaming_backend(release.clone()).route(
+        "/health",
+        get(|| async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            "slow"
+        }),
+    );
+    let fixture = ReverseTunnelFixture::start(app, TunnelTransportProtocol::RawQuic).await;
+    let response = post_model_json(
+        &fixture.proxy,
+        &fixture.generation,
+        "held",
+        "model",
+        "/v1/stream",
+    )
+    .await
+    .unwrap();
+    let backend = spawn_mock_backend(model_echo_backend()).await;
+    let replacement = connect_reverse_tunnel(fixture.addr, &backend).await;
+    assert_model_proxy(
+        &fixture.proxy,
+        &fixture.generation,
+        "new",
+        "model",
+        "/v1/models",
+    )
+    .await;
+    release.notify_one();
+    assert_eq!(response_body(response).await, b"first-second");
+    tokio::time::timeout(Duration::from_secs(2), fixture.handle.closed())
+        .await
+        .expect("the superseded tunnel must close after its last stream");
+    assert_model_proxy(
+        &fixture.proxy,
+        &fixture.generation,
+        "after",
+        "model",
+        "/v1/models",
+    )
+    .await;
+    replacement.shutdown().await;
     fixture.shutdown().await;
 }
 

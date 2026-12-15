@@ -18,21 +18,27 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
+use axum::body::Body;
+use axum::http::Method;
 use quinn::{Connection, ConnectionError, Endpoint, EndpointConfig};
 use tokio_util::task::TaskTracker;
-use tracing::{Instrument, info, info_span, warn};
+use tracing::{Instrument, Span, debug, info, info_span, warn};
+use tracing_opentelemetry::OpenTelemetrySpanExt;
 
 use stargate_forwarding::{self as forwarding, ForwardingResolver, PeerResolution};
 use stargate_protocol::TunnelTransportProtocol;
 
 use crate::routing_state::{RegistrationGeneration, StargateState};
+use crate::telemetry::inject_trace_context;
 use stargate_runtime::CriticalTaskGroup;
 
-use super::QuicHttpProxy;
-use super::connection::TunnelConnection;
+use super::connection::{ReverseConnectionInstall, TunnelConnection};
+use super::direct::health_request_headers;
 use super::endpoint::{build_client_config, build_server_config};
 use super::http3::build_h3_client_connection;
 use super::raw_quic::RawQuicConnectionHandle;
+use super::request::OpenTunnelRequest;
+use super::{QuicHttpProxy, ResponseHeaderTimeout};
 use crate::metrics::StargateMetrics;
 
 mod handshake;
@@ -40,6 +46,46 @@ mod webtransport;
 
 use self::handshake::handle_reverse_handshake;
 use self::webtransport::handle_reverse_webtransport_connect;
+
+const REVERSE_PROBE_PHASE_TIMEOUT: Duration = Duration::from_millis(200);
+
+#[tracing::instrument(name = "stargate.reverse_tunnel_probe", skip_all, fields(
+    inference_server_id = %registration.inference_server_id(),
+    nvcf.cluster.id = %registration.cluster_id(),
+    error = tracing::field::Empty,
+    otel.status_code = tracing::field::Empty,
+))]
+pub(super) async fn probe_headers_timed_out(
+    old: TunnelConnection,
+    registration: &RegistrationGeneration,
+) -> bool {
+    if let Err(error) = probe_reverse_tunnel(old, registration.inference_server_id()).await {
+        Span::current()
+            .record("error", true)
+            .record("otel.status_code", "ERROR");
+        debug!(error = %error, "reverse tunnel probe failed");
+        return error.is::<ResponseHeaderTimeout>();
+    }
+    false
+}
+
+async fn probe_reverse_tunnel(old: TunnelConnection, server_id: &str) -> Result<()> {
+    let mut headers = health_request_headers(server_id)?;
+    inject_trace_context(&mut headers, &Span::current().context());
+    let request =
+        OpenTunnelRequest::new(Method::GET, "/health", headers, REVERSE_PROBE_PHASE_TIMEOUT);
+    // A healthy connection can be out of stream credit. Only start the
+    // response deadline once we have sent the request headers.
+    let mut probe = tokio::time::timeout(
+        REVERSE_PROBE_PHASE_TIMEOUT,
+        old.open_streaming_request(request),
+    )
+    .await
+    .context("reverse tunnel probe setup timed out")??;
+    probe.response_header_timeout = REVERSE_PROBE_PHASE_TIMEOUT;
+    probe.send_body_and_recv_response(Body::empty()).await?;
+    Ok(())
+}
 
 #[derive(Clone, Copy)]
 pub(super) enum ReverseConnectionCleanupKind {
@@ -77,7 +123,12 @@ pub(super) fn spawn_reverse_connection_cleanup(
     };
     task_tracker.spawn(
         async move {
-            let reason = connection.closed().await;
+            let reason = tokio::select! {
+                reason = connection.closed() => reason,
+                // Release this reference on replacement. Quinn closes raw QUIC
+                // when the last in-flight stream releases its own reference.
+                () = registration.tunnel_connections().wait_until_removed(closed_id) => return,
+            };
             if registration
                 .tunnel_connections()
                 .remove_connection(closed_id)
@@ -106,14 +157,12 @@ impl QuicHttpProxy {
             .await
     }
 
-    pub async fn store_reverse_connection(
+    async fn prepare_reverse_connection(
         &self,
-        registration: Arc<RegistrationGeneration>,
+        registration: &Arc<RegistrationGeneration>,
         connection: Connection,
-    ) -> bool {
-        let Some(install) = registration.begin_reverse_connection_install() else {
-            return false;
-        };
+    ) -> Option<(ReverseConnectionInstall, TunnelConnection)> {
+        let install = registration.begin_reverse_connection_install().await?;
 
         let initialized = match self.config.tunnel_protocol {
             TunnelTransportProtocol::RawQuic => Ok(TunnelConnection::RawQuic(
@@ -134,7 +183,8 @@ impl QuicHttpProxy {
                     "failed to initialize tunnel connection"
                 );
             })
-            .is_ok_and(|connection| install.finish(connection))
+            .ok()
+            .map(|connection| (install, connection))
     }
 
     pub async fn start_reverse_listener(

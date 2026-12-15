@@ -111,10 +111,10 @@ pub(super) async fn handle_reverse_handshake(
         bail!("QUIC routing_key does not match gRPC registration: {inference_server_id}");
     }
 
-    if !proxy
-        .store_reverse_connection(registration.clone(), connection.clone())
+    let Some((install, candidate)) = proxy
+        .prepare_reverse_connection(&registration, connection.clone())
         .await
-    {
+    else {
         warn!(
             inference_server_id = %inference_server_id,
             "reverse handshake NACK: duplicate connection"
@@ -126,8 +126,20 @@ pub(super) async fn handle_reverse_handshake(
         )
         .await?;
         bail!("duplicate reverse tunnel connection for: {inference_server_id}");
+    };
+    let replacing = install.replaces_open_tunnel();
+    if replacing {
+        // Keep the incumbent installed until the ACK write succeeds. A failed
+        // or cancelled write drops the reservation without displacing it.
+        if !install.is_current(state) || !candidate.is_healthy() {
+            bail!("registration ended during reverse probe: {inference_server_id}");
+        }
+        send_handshake_ack(&mut quinn_send).await?;
     }
-    // Start the cleanup task before the ACK write, which can fail.
+    if !install.finish(state, candidate, metrics) {
+        connection.close(0u32.into(), b"reverse install cancelled");
+        bail!("reverse tunnel install cancelled for: {inference_server_id}");
+    }
     spawn_reverse_connection_cleanup(
         task_tracker,
         registration,
@@ -135,17 +147,23 @@ pub(super) async fn handle_reverse_handshake(
         ReverseConnectionCleanupKind::Tunnel,
         metrics,
     );
+    if !replacing {
+        send_handshake_ack(&mut quinn_send).await?;
+    }
+
+    info!(inference_server_id = %inference_server_id, "reverse tunnel connection established");
+    Ok(())
+}
+
+async fn send_handshake_ack(quinn_send: &mut SendStream) -> Result<()> {
     let ack = stargate_protocol::HandshakeAck {
         accepted: true,
         reason: String::new(),
     };
-    stargate_protocol::write_handshake_ack(&mut quinn_send, &ack)
+    stargate_protocol::write_handshake_ack(quinn_send, &ack)
         .await
         .context("send ACK")?;
-    quinn_send.finish().context("finish ACK stream")?;
-
-    info!(inference_server_id = %inference_server_id, "reverse tunnel connection established");
-    Ok(())
+    quinn_send.finish().context("finish ACK stream")
 }
 
 async fn send_handshake_nack(

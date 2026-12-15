@@ -117,15 +117,19 @@ pub(super) async fn handle_reverse_webtransport_connect(
         bail!("QUIC routing_key does not match gRPC registration: {inference_server_id}");
     }
 
-    let Some(install) = registration.begin_reverse_connection_install() else {
+    let Some(install) = registration.begin_reverse_connection_install().await else {
         send_webtransport_connect_response(&mut stream, StatusCode::CONFLICT).await?;
         bail!("pending duplicate reverse WebTransport connection for: {inference_server_id}");
     };
+    if !install.is_current(state) {
+        send_webtransport_connect_response(&mut stream, StatusCode::NOT_FOUND).await?;
+        bail!("registration ended during reverse WebTransport probe: {inference_server_id}");
+    }
 
     let tunnel_connection = TunnelConnection::WebTransport(
         build_webtransport_server_connection(connection.clone(), h3_connection, stream).await?,
     );
-    if !install.finish(tunnel_connection) {
+    if !install.finish(state, tunnel_connection, metrics) {
         bail!("duplicate reverse WebTransport connection for: {inference_server_id}");
     }
 

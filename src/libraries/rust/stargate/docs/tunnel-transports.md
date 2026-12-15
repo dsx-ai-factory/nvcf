@@ -66,6 +66,18 @@ QUIC listener. Use `reverse` where pylon must dial a Stargate reverse listener.
   router and pylon applies, so the router notices a pylon that disappears
   without closing its tunnel after about 15 to 20 s, then closes its Stargate
   connection. See the router liveness paragraph under Kubernetes.
+- If a pylon reconnects while its previous tunnel still appears open, Stargate
+  checks the registration and routing key, then sends `GET /health` through
+  the old tunnel. Any response headers, even a `503`, confirm that the path
+  works. Stargate rejects the duplicate if setup stalls or the probe fails
+  without a header timeout and the old connection remains open.
+- Stargate allows 200 ms for probe setup and another 200 ms for response
+  headers. If the headers time out, Stargate can replace the tunnel without
+  waiting for the QUIC idle timeout. A slow backend or a relay that waits
+  for a stream to the pylon can also miss this deadline. New requests use
+  the replacement. Existing streams can finish on the old connection.
+  Stargate does not replay them. `stargate_reverse_tunnel_replacements_total`
+  counts successful replacements after a probe header timeout.
 - When an installed reverse tunnel closes, Stargate removes its pylon from
   routing at once and logs `reverse tunnel closed; removed from routing`. It
   does not wait for the next registration update or the registration idle
