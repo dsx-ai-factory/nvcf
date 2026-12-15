@@ -26,6 +26,7 @@ use crate::routing_state::RegistrationGeneration;
 use crate::telemetry::inject_trace_context;
 use crate::tunnel::ResponseHeaderTimeout;
 
+use super::retry::ProxyError;
 use super::{HEADER_ROUTING_METHOD, ProxyAppState};
 
 pub(super) struct UpstreamStreamingResponse {
@@ -41,25 +42,36 @@ pub(super) async fn proxy_via_quic_streaming(
     path_and_query: &str,
     forwarded_headers: HeaderMap,
     request_body: impl FnOnce() -> Result<Body, StatusCode> + Send,
-) -> Result<UpstreamStreamingResponse, StatusCode> {
+) -> Result<UpstreamStreamingResponse, ProxyError> {
     let inference_server_id = registration.inference_server_id();
-    let streaming_resp = app
+    let track_tunnel_loss = app.retry.retry_on_tunnel_loss && method == Method::POST;
+    let (request, tunnel) = app
         .quic_proxy
-        .open_streaming_request(registration, method, path_and_query, forwarded_headers)
+        .open_streaming_request(
+            registration,
+            method,
+            path_and_query,
+            forwarded_headers,
+            track_tunnel_loss,
+        )
         .await
         .map_err(|error| {
             warn!(inference_server_id = %inference_server_id, error = %error, "quic upstream request failed");
-            StatusCode::BAD_GATEWAY
-        })?
-        .send_body_and_recv_response(request_body()?)
+            ProxyError::BeforeSubmission(StatusCode::BAD_GATEWAY)
+        })?;
+    let streaming_resp = request
+        .send_body_and_recv_response(request_body().map_err(ProxyError::BeforeSubmission)?)
         .await
         .map_err(|error| {
-            warn!(inference_server_id = %inference_server_id, error = %error, "quic upstream request failed");
-            if error.is::<ResponseHeaderTimeout>() {
-                StatusCode::GATEWAY_TIMEOUT
+            let failure = if error.is::<ResponseHeaderTimeout>() {
+                ProxyError::Submitted(StatusCode::GATEWAY_TIMEOUT)
+            } else if tunnel.is_lost() {
+                ProxyError::TunnelLost
             } else {
-                StatusCode::BAD_GATEWAY
-            }
+                ProxyError::Submitted(StatusCode::BAD_GATEWAY)
+            };
+            warn!(inference_server_id = %inference_server_id, error = %error, "quic upstream request failed");
+            failure
         })?;
 
     let status = streaming_resp.status;
@@ -75,8 +87,6 @@ pub(super) async fn proxy_via_quic_streaming(
         while let Some(chunk) = body_stream.recv_body().await.transpose() {
             let failed = chunk.is_err();
             if let Err(error) = &chunk {
-                // A mid-stream failure is the only router-side signal that an
-                // in-flight request died with its backend.
                 attempt_span.in_scope(|| {
                     warn!(
                         inference_server_id = %registration.inference_server_id(),
@@ -296,7 +306,10 @@ mod tests {
         )
         .await;
 
-        assert_eq!(result.err(), Some(StatusCode::BAD_GATEWAY));
+        assert_eq!(
+            result.err(),
+            Some(ProxyError::BeforeSubmission(StatusCode::BAD_GATEWAY))
+        );
 
         let attempt_body = replay_body.body_for_attempt().unwrap();
         let attempt_bytes = axum::body::to_bytes(attempt_body, 1024).await.unwrap();

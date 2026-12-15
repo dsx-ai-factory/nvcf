@@ -52,6 +52,7 @@ use request::{
     validate_load_balancer_request_requirements,
 };
 pub use retry::ProxyRetryConfig;
+pub(crate) use retry::RETRY_REASON_TUNNEL_LOST;
 use retry::{ReplayableRequestBody, retry_budget_deadline};
 pub(crate) use routing::ADMISSION_REJECTION_REASONS;
 use run::{PreparedProxyRequest, ProxyRequestRun};

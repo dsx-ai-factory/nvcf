@@ -249,6 +249,29 @@ Stargate strips pylon retry metadata before returning downstream:
 ## Retry Rules
 
 Stargate may retry when the request body is replayable and retry budget remains.
+
+Registration loss removes the backend from routing. A healthy tunnel can still
+finish requests during a drain. If the tunnel fails after Stargate submits a
+POST, the backend may already have processed it. By default, Stargate returns
+an error without replay.
+
+Enable `--proxy-retry-on-tunnel-loss` (`STARGATE_PROXY_RETRY_ON_TUNNEL_LOSS`)
+only if all affected workloads can tolerate duplicate execution. Before response
+headers, Stargate can replay a fully buffered POST on another backend when
+the connection for that attempt fails. This uses the same
+`--proxy-max-request-retries` limit and retry budget as retryable responses.
+A header timeout or a stream reset alone does not qualify. Stargate never
+replays a response that has started.
+
+The option does not shorten [tunnel failure detection](tunnel-transports.md).
+For example, to test a 10 s crash window on a reverse tunnel, set
+`--reverse-tunnel-max-idle-timeout-ms 6000` and
+`--reverse-tunnel-keep-alive-interval-ms 1500`. With `stargate-k8s-router`,
+also configure `--relay-idle-timeout-ms` and `--relay-keep-alive-ms` on the
+relay. Shorter timeouts can disconnect healthy peers during network stalls.
+Test under load before rollout. Remove the opt-in flag before rollback to
+a version that does not recognize it.
+
 Pylon may return retryable `429` with
 `x-stargate-retry-reason: queue_estimate_mismatch` before upstream execution.
 By default it does so only when its local queue estimate exceeds Stargate's by

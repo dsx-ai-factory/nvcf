@@ -245,18 +245,21 @@ impl StargateMetrics {
     }
 
     /// Creates the routing target's failure series at 0, so a scrape tells "no
-    /// events" from "not scraped". Retry reasons are an open set, so only the
-    /// queue-estimate reason is created.
+    /// events" from "not scraped".
     pub(crate) fn init_routing_target_series(&self, routing_key: Option<&str>, model: &str) {
         for reason in crate::http_proxy::ADMISSION_REJECTION_REASONS {
             self.admission_rejections_total(routing_key, model, reason)
                 .inc_by(0);
         }
-        let retry_reason = stargate_protocol::tunnel_contract::RETRY_REASON_QUEUE_ESTIMATE_MISMATCH;
-        self.proxy_retries_total(routing_key, model, retry_reason)
-            .inc_by(0);
-        self.proxy_retry_exhausted_total(routing_key, model, retry_reason)
-            .inc_by(0);
+        for reason in [
+            stargate_protocol::tunnel_contract::RETRY_REASON_QUEUE_ESTIMATE_MISMATCH,
+            crate::http_proxy::RETRY_REASON_TUNNEL_LOST,
+        ] {
+            self.proxy_retries_total(routing_key, model, reason)
+                .inc_by(0);
+            self.proxy_retry_exhausted_total(routing_key, model, reason)
+                .inc_by(0);
+        }
         self.proxy_ambiguous_delivery_total(routing_key, model)
             .inc_by(0);
     }
@@ -486,6 +489,12 @@ mod tests {
             ),
             format!(
                 r#"stargate_proxy_retry_exhausted_total{{{label_prefix}"queue_estimate_mismatch",routing_key="routing-a"}} 0"#
+            ),
+            format!(
+                r#"stargate_proxy_retries_total{{{label_prefix}"tunnel_lost",routing_key="routing-a"}} 0"#
+            ),
+            format!(
+                r#"stargate_proxy_retry_exhausted_total{{{label_prefix}"tunnel_lost",routing_key="routing-a"}} 0"#
             ),
             r#"stargate_proxy_ambiguous_delivery_total{model="model-a",routing_key="routing-a"} 0"#
                 .to_owned(),
