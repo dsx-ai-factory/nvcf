@@ -115,7 +115,8 @@ func (c *criuAutoRestorer) considerRestored(ctx context.Context, pod *corev1.Pod
 const restoredGoneConfirm = time.Minute
 
 func restartedAfter(pod *corev1.Pod, container string, at time.Time) bool {
-	for _, cs := range pod.Status.ContainerStatuses {
+	for i := range pod.Status.ContainerStatuses {
+		cs := &pod.Status.ContainerStatuses[i]
 		if cs.Name == container && cs.RestartCount > 0 && cs.LastTerminationState.Terminated != nil &&
 			cs.LastTerminationState.Terminated.FinishedAt.After(at) {
 			return true
