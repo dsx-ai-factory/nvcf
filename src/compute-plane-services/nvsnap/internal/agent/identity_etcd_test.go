@@ -3645,6 +3645,9 @@ func TestLoneRestore_PreflightFailureAfterAdoption(t *testing.T) {
 			}
 			opened, closed := useFakeEtcd(t, f)
 			kc := fake.NewSimpleClientset(rec, p, sharedNamespace())
+			// The keeper releases the holder concurrently with failure
+			// accounting. A stale update must conflict, as in the API.
+			casConfigMaps(kc)
 			c := idAgent(t, kc, true).criuRestorer()
 			prev, runs := restoreForRequest, podRunsWorkload
 			t.Cleanup(func() { restoreForRequest, podRunsWorkload = prev, runs })
