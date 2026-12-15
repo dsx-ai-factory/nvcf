@@ -571,3 +571,18 @@ func TestAdminTokenGenerationLocalResponseFormats(t *testing.T) {
 		})
 	}
 }
+
+func TestGenerateAdminTokenViaAPI_DebugOutputRedactsToken(t *testing.T) {
+	setupInitTest(t, nil)
+
+	var token string
+	out := captureStdout(t, func() {
+		var err error
+		token, _, err = generateAdminTokenViaAPI(&client.Config{Debug: true})
+		require.NoError(t, err)
+	})
+
+	assert.Equal(t, "new-admin-token", token)
+	require.Contains(t, out, "Response body:", "the debug response log was not captured")
+	assert.NotContains(t, out, "new-admin-token")
+}
