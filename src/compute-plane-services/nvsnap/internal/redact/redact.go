@@ -43,6 +43,7 @@
 package redact
 
 import (
+	"encoding/json"
 	"io"
 	"regexp"
 	"strings"
@@ -94,6 +95,8 @@ var (
 	secretAssignRE = regexp.MustCompile(`(?i)^["'\[(]*(?:--?[\w.-]*` + secretWords + `:|[\w.-]*` + secretWords + `[ \t]*=)`)
 	// The suffix in an Azure storage connection string is a separate field.
 	endpointRE = regexp.MustCompile(`(?i);EndpointSuffix=[a-z0-9.-]+$`)
+	// Inside a JSON string, only an unescaped quote ends the field.
+	jsonTailRE = regexp.MustCompile(`^(?:[^"\\]|\\.)*`)
 	// quotedValueRE is a flag's quoted value, from its opening quote.
 	quotedValueRE = regexp.MustCompile(`^(?:"(?:[^"\\]|\\.)*"?|` + singleQuoted + `)`)
 	// blockRE is a YAML block scalar's header under a key that names a
@@ -159,6 +162,7 @@ func StringSlice(xs []string) []string {
 // pass over s.
 func flagValues(s string) string {
 	var b strings.Builder
+	object := strings.HasPrefix(strings.TrimSpace(s), "{") && json.Valid([]byte(s))
 	pending := false // a secret argument is due
 	scheme := false  // the previous masked argument ended with an auth scheme
 	wrapped := false // that flag was in quotes or a list
@@ -198,6 +202,15 @@ func flagValues(s string) string {
 			scheme = false
 			if !hide {
 				b.WriteString(eq)
+			}
+			if object && !flow {
+				// A shell scanner would take the closing quote as
+				// the start of another fragment and lose later fields.
+				i += len(eq)
+				i += len(jsonTailRE.FindString(s[i:]))
+				b.WriteString(Mark)
+				pending = false
+				continue
 			}
 			if k := strings.LastIndexAny(eq, `"'`); k >= 0 {
 				_, n := maskedArgument(s[i+k:], flow, false)
