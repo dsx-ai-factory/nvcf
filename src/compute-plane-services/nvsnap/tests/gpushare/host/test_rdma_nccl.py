@@ -137,7 +137,16 @@ int nvsnap_ibv_suspend(char *r, size_t n)
     return 0;
 }
 int nvsnap_ibv_restore(char *r, size_t n) { if (fd0 < 0) up(); snprintf(r, n, "ok"); return 0; }
-int nvsnap_ibv_map(FILE *fp) { (void)fp; return getenv("MAP_RC") ? atoi(getenv("MAP_RC")) : 0; }
+int nvsnap_ibv_map(FILE *fp)
+{
+    if (getenv("MAP_WRITE_ERROR")) {
+        /* An unbuffered write to /dev/full fails, but fclose succeeds. */
+        setvbuf(fp, NULL, _IONBF, 0);
+        fputs("ibvp:row\n", fp);
+        return 1;
+    }
+    return getenv("MAP_RC") ? atoi(getenv("MAP_RC")) : 0;
+}
 int nvsnap_ibv_connect(const char *p, char *r, size_t n) { (void)p; snprintf(r, n, "ok"); return 0; }
 int shim_opens;  /* nvsnap_ibv_open calls */
 void nvsnap_ibv_open(void) { shim_opens++; }
@@ -750,6 +759,10 @@ class RdmaNCCL(unittest.TestCase):
         self.assertEqual(out["quiesce_ok"], "1", out)
         self.assertEqual(out["opens_at_hold"], "1", "a hold after a quiesce left NCCL's verbs calls held")
         self.assertEqual(out["opens_at_open"], "1", "opening the gates after a quiesce left NCCL's verbs calls held")
+
+    def test_fabmap_remembers_an_earlier_write_failure(self):
+        out = self.probe("publish", MAP="/dev/full", MAP_WRITE_ERROR="1")
+        self.assertEqual(out, {"err": "1", "oom": "0", "conflict": "0"})
 
     def test_fabmap_refuses_oom_and_distinguishes_conflicting_addresses(self):
         with tempfile.NamedTemporaryFile() as f:
