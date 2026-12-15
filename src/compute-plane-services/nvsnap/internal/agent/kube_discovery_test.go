@@ -1468,25 +1468,33 @@ func TestCRIUAutoRestore_UnprobedContainerModeRegistersAfterRestore(t *testing.T
 // restore before it restarted keeps that record as it is (a failure
 // recorded there stays recorded).
 func TestCRIUAutoRestore_RetryKeepsAnExistingRestoreRecord(t *testing.T) {
-	ctx := context.Background()
-	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "sr-1", Name: "fn-0", UID: "u1",
-		Annotations: map[string]string{webhook.CRIURestoreAnnotation: "abc__20261008-101010", webhook.CRIURestoreContainerAnnotation: "main"}},
-		Status: corev1.PodStatus{Phase: corev1.PodRunning}}
-	a := &Agent{kubeClient: k8sfake.NewSimpleClientset(pod), log: logrus.New()}
-	a.config.CheckpointDir = t.TempDir()
-	c := a.criuRestorer()
-	want := restoreRecord{Checkpoint: "abc__20261008-101010", Container: "main", Namespace: "sr-1", Pod: "fn-0", Failed: true}
-	if err := c.recordRestore("u1", want); err != nil {
-		t.Fatal(err)
-	}
-	prev := restoreForRequest
-	restoreForRequest = func(*Agent, context.Context, RestoreRequest) (*RestoreResult, error) {
-		return nil, fmt.Errorf("criu-v2: target pod is running a GPU workload (pid 7): %w", errNotPlaceholder)
-	}
-	t.Cleanup(func() { restoreForRequest = prev })
-	c.restore(ctx, "sr-1", "fn-0", "u1", "abc__20261008-101010", "main", "", false)
-	if got, ok := c.restoredRecordOf("u1"); !ok || !got.Failed {
-		t.Errorf("record = %+v, %v; want the existing record kept", got, ok)
+	for _, at := range []time.Time{{}, time.Unix(1700000000, 0).UTC()} {
+		t.Run(fmt.Sprintf("timestamp=%t", !at.IsZero()), func(t *testing.T) {
+			ctx := context.Background()
+			pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "sr-1", Name: "fn-0", UID: "u1",
+				Annotations: map[string]string{webhook.CRIURestoreAnnotation: "abc__20261008-101010", webhook.CRIURestoreContainerAnnotation: "main"}},
+				Status: corev1.PodStatus{Phase: corev1.PodRunning}}
+			kc := k8sfake.NewSimpleClientset(pod)
+			a := &Agent{kubeClient: kc, log: logrus.New()}
+			a.config.CheckpointDir = t.TempDir()
+			c := a.criuRestorer()
+			want := restoreRecord{Checkpoint: "abc__20261008-101010", Container: "main", Namespace: "sr-1", Pod: "fn-0", At: at, Failed: true}
+			if err := c.recordRestore("u1", want); err != nil {
+				t.Fatal(err)
+			}
+			prev := restoreForRequest
+			restoreForRequest = func(*Agent, context.Context, RestoreRequest) (*RestoreResult, error) {
+				return nil, fmt.Errorf("criu-v2: target pod is running a GPU workload (pid 7): %w", errNotPlaceholder)
+			}
+			t.Cleanup(func() { restoreForRequest = prev })
+			c.restore(ctx, "sr-1", "fn-0", "u1", "abc__20261008-101010", "main", "", false)
+			if there, _, deleting := podState(kc, "sr-1", "fn-0", "u1"); !there || deleting {
+				t.Error("disposed a running worker based only on the old failure bit")
+			}
+			if got, ok := c.restoredRecordOf("u1"); !ok || got != want {
+				t.Errorf("record = %+v, %v; want the existing record kept", got, ok)
+			}
+		})
 	}
 }
 
