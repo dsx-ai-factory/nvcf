@@ -1629,7 +1629,7 @@ static int local_exchange(const int *pids, int n, char *remap, size_t len)
  * drives the nodes, and pass it to "remap". */
 static int fabric_exchange(const int *pids, int n, char *remap, size_t len)
 {
-    char in[512], out[512], part[600], name[32], cmd[700], line[300];
+    char in[512], out[512], part[600], name[32], cmd[700], buf[4096];
     snprintf(in, sizeof(in), "%s/in", fabric_dir);
     snprintf(out, sizeof(out), "%s/out", fabric_dir);
     /* The session directory belongs to the workload's user, and this tool
@@ -1646,12 +1646,13 @@ static int fabric_exchange(const int *pids, int n, char *remap, size_t len)
         close(dfd);
         return -1;
     }
-    int nh = 0;
+    long long nh = 0;
     for (int i = 0; i < n; i++) {
         snprintf(name, sizeof(name), "out.%d", pids[i]);
         snprintf(part, sizeof(part), "%s/%s", fabric_dir, name);
         snprintf(cmd, sizeof(cmd), "fabmap %s", part);
-        int r = ctl(pids[i], cmd);
+        char rep[GPUSHARE_REPLY_MAX];
+        int r = ctl_rep(pids[i], cmd, rep, sizeof(rep), 0);
         if (r == 1) continue;  /* no control socket, no part */
         if (!r) {
             /* Even a rank with zero rows writes a regular file. Never
@@ -1663,11 +1664,20 @@ static int fabric_exchange(const int *pids, int n, char *remap, size_t len)
                 if (pfd >= 0) close(pfd);
                 r = -1;
             } else {
-                while (fgets(line, sizeof(line), f)) {
-                    if (fputs(line, o) == EOF) { r = -1; break; }
-                    nh += strchr(line, '\n') != NULL;
+                /* Old shims reported just handles, then also verbs.
+                 * A clean EOF alone does not prove every row made it. */
+                long long handles = 0, verbs = 0, ucx = 0, before = nh;
+                int end = 0, complete = 1;
+                sscanf(rep, "ok %10lld fabric handle(s)%n, %10lld verbs line(s)%n, %10lld UCX line(s)%n",
+                       &handles, &end, &verbs, &end, &ucx, &end);
+                if (!end || rep[end] || handles < 0 || verbs < 0 || ucx < 0) r = -1;
+                size_t got;
+                while (!r && (got = fread(buf, 1, sizeof(buf), f)) != 0) {
+                    if (memchr(buf, 0, got) || fwrite(buf, 1, got, o) != got) { r = -1; break; }
+                    for (size_t j = 0; j < got; j++) nh += buf[j] == '\n';
+                    complete = buf[got - 1] == '\n';
                 }
-                if (ferror(f) || !feof(f) || ferror(o)) r = -1;
+                if (ferror(f) || !feof(f) || ferror(o) || !complete || nh - before != handles + verbs + ucx) r = -1;
                 if (fclose(f)) r = -1;
             }
             if (r) fprintf(stderr, "cannot copy the complete fabric map from %s\n", part);
@@ -1685,11 +1695,11 @@ static int fabric_exchange(const int *pids, int n, char *remap, size_t len)
     close(dfd);
     if (r < 0) return -1;
     if (fabric_dir == local_dir) {  /* local_exchange: every peer is here */
-        printf("verbs and UCX map: %d line(s) in %s\n", nh, out);
+        printf("verbs and UCX map: %lld line(s) in %s\n", nh, out);
         snprintf(remap, len, "remap %s", out);
         return 0;
     }
-    printf("fabric map: %d handle(s) in %s; waiting for %s\n", nh, out, in);
+    printf("fabric map: %lld handle(s) in %s; waiting for %s\n", nh, out, in);
     for (int t = 0; access(in, R_OK) != 0; t++) {
         if (t >= 6000) { fprintf(stderr, "no %s after 600 s\n", in); return -1; }
         usleep(100000);
