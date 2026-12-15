@@ -1161,6 +1161,9 @@ func (a *Agent) groupCheckpoint(ctx context.Context, req GroupCheckpointRequest,
 		if err != nil {
 			return nil, fmt.Errorf("member %s/%s: %w", m.Namespace, m.PodName, err)
 		}
+		if pod.UID == "" || m.SourcePodUID != "" && string(pod.UID) != m.SourcePodUID {
+			return nil, fmt.Errorf("member %s/%s: source pod UID changed or missing before checkpoint", m.Namespace, m.PodName)
+		}
 		uids[i] = pod.UID
 		baselines[i] = baselineOf(pod)
 		if !m.Companion {
@@ -1192,6 +1195,7 @@ func (a *Agent) groupCheckpoint(ctx context.Context, req GroupCheckpointRequest,
 	finished := make([]bool, len(req.Members))
 	var wg sync.WaitGroup
 	for i, m := range req.Members {
+		m.SourcePodUID = string(uids[i])
 		m.LeaveRunning = req.LeaveRunning
 		if m.Companion {
 			m.GroupSession = session

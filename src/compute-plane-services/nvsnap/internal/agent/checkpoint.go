@@ -20,6 +20,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -313,6 +314,9 @@ func parseSkippedResources(dumpLogPath string) (*SkippedResources, error) {
 
 // CheckpointRequest is the request to checkpoint a container
 type CheckpointRequest struct {
+	// SourcePodUID binds a controller's discovery and the group driver's
+	// cleanup to the container selected on the member node.
+	SourcePodUID  string `json:"sourcePodUid,omitempty"`
 	Namespace     string `json:"namespace"`
 	PodName       string `json:"podName"`
 	ContainerName string `json:"containerName,omitempty"`
@@ -665,6 +669,9 @@ func (a *Agent) Checkpoint(ctx context.Context, req CheckpointRequest) (_ *Check
 		spanFailed(discoverSpan, report.Join(report.Msg("container not found"), report.SafeOf(err, codeInternal)))
 		discoverSpan.End()
 		return nil, fmt.Errorf("failed to find container: %w", err)
+	}
+	if req.SourcePodUID != "" && containerInfo.Labels["io.kubernetes.pod.uid"] != req.SourcePodUID {
+		return nil, errors.New("source pod UID changed or missing before checkpoint")
 	}
 	if _, busy := a.capturing.LoadOrStore(containerInfo.ID, struct{}{}); busy {
 		return nil, fmt.Errorf("%w: container %s", ErrCaptureInProgress, containerInfo.ID)

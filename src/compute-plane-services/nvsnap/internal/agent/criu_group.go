@@ -2012,7 +2012,7 @@ func (c *criuAutoRestorer) checkpointInstance(ctx context.Context, ranks, compan
 	// node).
 	idc := identityCheckFrom(ctx)
 	for i, p := range ranks {
-		req := CheckpointRequest{Namespace: p.Namespace, PodName: p.Name, ContainerName: gpuContainer(p), CaptureID: capture, VolumeUse: use,
+		req := CheckpointRequest{Namespace: p.Namespace, PodName: p.Name, SourcePodUID: string(p.UID), ContainerName: gpuContainer(p), CaptureID: capture, VolumeUse: use,
 			ResetPeersOutside: peerResetFrom(ctx)}
 		if idc != nil && i == idc.Member {
 			req.IdentityCheck = idc
@@ -2020,7 +2020,7 @@ func (c *criuAutoRestorer) checkpointInstance(ctx context.Context, ranks, compan
 		reqs = append(reqs, req)
 	}
 	for _, p := range companions {
-		reqs = append(reqs, CheckpointRequest{Namespace: p.Namespace, PodName: p.Name, ContainerName: companionContainers[p.Name],
+		reqs = append(reqs, CheckpointRequest{Namespace: p.Namespace, PodName: p.Name, SourcePodUID: string(p.UID), ContainerName: companionContainers[p.Name],
 			CaptureID: capture, Companion: true, VolumeUse: use})
 	}
 	if len(reqs) == 1 {

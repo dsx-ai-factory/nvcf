@@ -205,3 +205,17 @@ func TestCheckpointRejectsReplacementContainer(t *testing.T) {
 		}
 	}
 }
+
+// The API may already return a replacement by the time the driver
+// re-reads the pod selected for automatic capture.
+func TestGroupCheckpointRefusesChangedUID(t *testing.T) {
+	pod := memberPod("a", true, 0)
+	ag := &Agent{kubeClient: fake.NewClientset(pod)}
+	_, err := ag.groupCheckpoint(t.Context(), GroupCheckpointRequest{Members: []CheckpointRequest{
+		{Namespace: "ns", PodName: "a", SourcePodUID: "old"},
+		{Namespace: "ns", PodName: "b"},
+	}}, guardLog())
+	if err == nil || !strings.Contains(err.Error(), "source pod UID") {
+		t.Fatalf("want refusal before contacting either agent, got %v", err)
+	}
+}
