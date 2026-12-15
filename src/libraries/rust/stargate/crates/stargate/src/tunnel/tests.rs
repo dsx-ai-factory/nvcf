@@ -844,6 +844,7 @@ fn start_tunnel_relay(
 }
 
 struct ReverseTunnelFixture {
+    state: Arc<StargateState>,
     proxy: Arc<QuicHttpProxy>,
     generation: Arc<RegistrationGeneration>,
     addr: SocketAddr,
@@ -871,7 +872,7 @@ impl ReverseTunnelFixture {
         let state = Arc::new(StargateState::new());
         let registration = register_backend(&state, INFERENCE_SERVER_ID, true);
         let generation = registration.generation();
-        let (proxy, addr, runtime) = start_tunnel_server(state, tunnel_protocol).await;
+        let (proxy, addr, runtime) = start_tunnel_server(state.clone(), tunnel_protocol).await;
         let owner = own_reverse_registration(proxy.clone(), &registration);
         let (dial_addr, relay) = if through_relay {
             let (relay_addr, relay) = start_tunnel_relay(addr, tunnel_protocol);
@@ -896,6 +897,7 @@ impl ReverseTunnelFixture {
                 .await
         );
         Self {
+            state,
             proxy,
             generation,
             addr,
@@ -2141,6 +2143,15 @@ async fn assert_responsive_tunnel_retained(protocol: TunnelTransportProtocol) {
 
 #[tokio::test]
 async fn reverse_probe_without_stream_credit_keeps_old_tunnel() {
+    assert_reverse_probe_retains_tunnel(None).await;
+}
+
+#[tokio::test]
+async fn reverse_probe_gets_fresh_header_budget_after_waiting_for_credit() {
+    assert_reverse_probe_retains_tunnel(Some(Duration::from_millis(125))).await;
+}
+
+async fn assert_reverse_probe_retains_tunnel(credit_delay: Option<Duration>) {
     let protocol = TunnelTransportProtocol::RawQuic;
     let server = test_server_endpoint(protocol, |config| {
         let mut transport = quinn::TransportConfig::default();
@@ -2149,7 +2160,7 @@ async fn reverse_probe_without_stream_credit_keeps_old_tunnel() {
     });
     let proxy = test_quic_proxy(protocol);
     let url = format!("quic://{}", server.local_addr().unwrap());
-    let (source, _peer) = tokio::join!(connect_direct_registration(&proxy, &url), async {
+    let (source, peer) = tokio::join!(connect_direct_registration(&proxy, &url), async {
         server.accept().await.unwrap().await.unwrap()
     });
     let state = StargateState::new();
@@ -2164,7 +2175,27 @@ async fn reverse_probe_without_stream_credit_keeps_old_tunnel() {
         .choose_healthy()
         .unwrap();
     assert!(install.finish(&state, candidate, &metrics));
-    assert!(target.begin_reverse_connection_install().await.is_none());
+    let reply = async {
+        if let Some(delay) = credit_delay {
+            // Each phase fits its 200 ms budget, but their sum does not.
+            tokio::time::sleep(delay).await;
+            peer.set_max_concurrent_bi_streams(1_u8.into());
+            let (send, recv) = peer.accept_bi().await.unwrap();
+            RecvStream::new(recv).recv_header().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(125)).await;
+            let mut headers = HeaderMap::new();
+            headers.insert("x-status", HeaderValue::from_static("200"));
+            let mut stream = SendStream::new(send);
+            stream.send_header(headers).await.unwrap();
+            stream.finish().unwrap();
+        }
+    };
+    let (replacement, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::join!(target.begin_reverse_connection_install(), reply)
+    })
+    .await
+    .expect("probe must complete after credit and headers arrive or setup times out");
+    assert!(replacement.is_none());
     assert_eq!(raw_connection(&target, 0).stable_id(), old.stable_id());
 }
 
@@ -2233,6 +2264,42 @@ async fn reverse_webtransport_probe_is_exclusive_and_cancellation_restores_old_t
     );
     old.shutdown().await;
     runtime.begin_shutdown();
+}
+
+#[tokio::test]
+async fn reverse_candidate_closed_before_commit_preserves_old_tunnel() {
+    let protocol = TunnelTransportProtocol::RawQuic;
+    let app = model_echo_backend().route("/health", get(future::pending::<StatusCode>));
+    let fixture = ReverseTunnelFixture::start(app, protocol).await;
+    let incoming = DirectTunnelFixture::start(health_backend("ok"), protocol).await;
+    let metrics = crate::metrics::StargateMetrics::new().unwrap();
+    let install = fixture
+        .generation
+        .begin_reverse_connection_install()
+        .await
+        .unwrap();
+    assert!(install.replaces_open_tunnel());
+    let candidate = incoming
+        .registration
+        .tunnel_connections()
+        .connection_set()
+        .unwrap()
+        .choose_healthy()
+        .unwrap();
+    raw_connection(&incoming.registration, 0).close(0u32.into(), b"candidate closed");
+    assert!(install.is_current(&fixture.state));
+    assert!(!install.finish(&fixture.state, candidate, &metrics));
+    assert_eq!(metrics.reverse_tunnel_replacements_total().get(), 0);
+    assert_model_proxy(
+        &fixture.proxy,
+        &fixture.generation,
+        "retained",
+        "model",
+        "/v1/models",
+    )
+    .await;
+    incoming.shutdown().await;
+    fixture.shutdown().await;
 }
 
 #[tokio::test]
