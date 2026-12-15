@@ -208,6 +208,11 @@ type ContainerDegraded struct {
 }
 
 func IsPodDegraded(pod *corev1.Pod, k8sTimeConfig *TimeConfig) (PodDegraded, bool) {
+	return isPodDegradedAt(pod, k8sTimeConfig, time.Now())
+}
+
+// isPodDegradedAt is IsPodDegraded evaluated at now.
+func isPodDegradedAt(pod *corev1.Pod, k8sTimeConfig *TimeConfig, now time.Time) (PodDegraded, bool) {
 	status := pod.Status
 	containersNotReadyReason, _, notReady := initializedPodNotReady(status)
 	if !notReady {
@@ -218,7 +223,7 @@ func IsPodDegraded(pod *corev1.Pod, k8sTimeConfig *TimeConfig) (PodDegraded, boo
 			return cs.State.Terminated != nil && cs.State.Terminated.ExitCode != 0
 		})
 	deadline, timed := PodDegradationDeadline(pod, k8sTimeConfig)
-	isWDPPassed := timed && time.Since(deadline.At) > 0
+	isWDPPassed := timed && now.After(deadline.At)
 	if isNonRestartableContainerTerminated || isWDPPassed {
 		return PodDegraded{
 			Containers: notReadyContainers(status.ContainerStatuses),
@@ -364,8 +369,13 @@ type ContainerStuckInitializing struct {
 // Ready is not counted: the app ended on purpose (for example a streaming app that quits when its session ends) and
 // the kubelet restarted it in place.
 func IsContainerInRestartLoop(pod *corev1.Pod, cs corev1.ContainerStatus, k8sTimeConfig *TimeConfig) bool {
-	deadline, ok := ContainerRestartLoopDeadline(pod, cs, k8sTimeConfig)
-	return ok && !deadline.After(time.Now())
+	return isContainerInRestartLoopAt(pod, cs, k8sTimeConfig, time.Now())
+}
+
+// isContainerInRestartLoopAt is IsContainerInRestartLoop evaluated at now.
+func isContainerInRestartLoopAt(pod *corev1.Pod, cs corev1.ContainerStatus, k8sTimeConfig *TimeConfig, now time.Time) bool {
+	deadline, ok := containerRestartLoopDeadlineAt(pod, cs, k8sTimeConfig, now)
+	return ok && !deadline.After(now)
 }
 
 // ContainerRestartLoopDeadline returns when IsContainerInRestartLoop starts reporting cs as in a restart loop: the
@@ -373,12 +383,18 @@ func IsContainerInRestartLoop(pod *corev1.Pod, cs corev1.ContainerStatus, k8sTim
 // Pod age: its restart count or score is below the threshold, its latest run exited cleanly after the Pod was Ready,
 // or the Pod has no launch time. The returned deadline can already have passed.
 func ContainerRestartLoopDeadline(pod *corev1.Pod, cs corev1.ContainerStatus, k8sTimeConfig *TimeConfig) (time.Time, bool) {
+	return containerRestartLoopDeadlineAt(pod, cs, k8sTimeConfig, time.Now())
+}
+
+// containerRestartLoopDeadlineAt is ContainerRestartLoopDeadline with the worker restart score decayed to now.
+func containerRestartLoopDeadlineAt(pod *corev1.Pod, cs corev1.ContainerStatus, k8sTimeConfig *TimeConfig,
+	now time.Time) (time.Time, bool) {
 	threshold := RestartCountToFailInstance
 	restartScore := float64(cs.RestartCount)
 	if isWorkerContainer(pod, cs.Name) {
 		threshold = k8sTimeConfig.workerRestartCountToFailInstance()
 		if !k8sTimeConfig.CountAllWorkerRestarts {
-			restartScore = workerRestartScore(pod, cs.RestartCount, time.Now(), k8sTimeConfig.workerRestartScoreDecayPeriod())
+			restartScore = workerRestartScore(pod, cs.RestartCount, now, k8sTimeConfig.workerRestartScoreDecayPeriod())
 		}
 	}
 	if restartScore < float64(threshold) || exitedCleanlyAfterPodReady(pod.Status, cs) {

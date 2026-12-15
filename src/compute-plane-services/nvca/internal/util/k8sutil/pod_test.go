@@ -974,10 +974,11 @@ func TestPodDegradationDeadline(t *testing.T) {
 }
 
 // TestIsPodDegraded_Deadline checks that IsPodDegraded reports a pod as degraded only once its degradation
-// deadline has passed, and that a crashed container that will not restart is degraded without a deadline.
+// deadline has passed, and that a crashed container that will not restart is degraded without a deadline. The
+// check runs at a fixed time, so both sides of each deadline are exact.
 func TestIsPodDegraded_Deadline(t *testing.T) {
 	cfg := &TimeConfig{WorkerDegradationTimeout: 30 * time.Minute, WorkerStartupTimeout: 2 * time.Hour}
-	now := time.Now()
+	now := time.Date(2026, time.January, 1, 12, 0, 0, 0, time.UTC)
 	started := now.Add(-time.Hour)
 
 	tests := []struct {
@@ -987,8 +988,8 @@ func TestIsPodDegraded_Deadline(t *testing.T) {
 		wantDegraded  bool
 	}{
 		{
-			name:         "before the degradation deadline",
-			status:       notReadyPodStatus(&started, now.Add(-30*time.Minute+time.Minute)),
+			name:         "at the degradation deadline",
+			status:       notReadyPodStatus(&started, now.Add(-30*time.Minute)),
 			wantDegraded: false,
 		},
 		{
@@ -997,9 +998,9 @@ func TestIsPodDegraded_Deadline(t *testing.T) {
 			wantDegraded: true,
 		},
 		{
-			name: "before the startup deadline",
+			name: "at the startup deadline",
 			status: func() corev1.PodStatus {
-				start := now.Add(-2*time.Hour + time.Minute)
+				start := now.Add(-2 * time.Hour)
 				return notReadyPodStatus(&start, start)
 			}(),
 			wantDegraded: false,
@@ -1032,10 +1033,10 @@ func TestIsPodDegraded_Deadline(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			_, degraded := IsPodDegraded(&corev1.Pod{
+			_, degraded := isPodDegradedAt(&corev1.Pod{
 				Spec:   corev1.PodSpec{RestartPolicy: tt.restartPolicy},
 				Status: tt.status,
-			}, cfg)
+			}, cfg, now)
 			assert.Equal(t, tt.wantDegraded, degraded)
 		})
 	}
@@ -2310,6 +2311,24 @@ func TestIsPodStuckInitializing_ReportsEveryContainerInRestartLoop(t *testing.T)
 	}
 }
 
+// TestIsContainerInRestartLoopAt_Boundary checks the restart loop verdict at a fixed time on both sides of the
+// launch grace: a qualifying container is in a restart loop from the end of the grace, inclusive.
+func TestIsContainerInRestartLoopAt_Boundary(t *testing.T) {
+	timeConfig := (&TimeConfig{}).Complete()
+	launched := time.Date(2026, time.January, 1, 12, 0, 0, 0, time.UTC)
+	graceEnd := launched.Add(timeConfig.PodLaunchThresholdSecondsOnFailedRestarts)
+	cs := crashLoopingContainer("inference", 4)
+	pod := newWorkerRestartScorePod(t, nil, cs)
+	pod.Status.StartTime = &metav1.Time{Time: launched}
+	pod.Status.Conditions = []corev1.PodCondition{
+		{Type: corev1.PodScheduled, Status: corev1.ConditionTrue},
+		{Type: corev1.PodInitialized, Status: corev1.ConditionTrue},
+	}
+
+	assert.False(t, isContainerInRestartLoopAt(pod, cs, timeConfig, graceEnd.Add(-time.Nanosecond)), "before the grace ends")
+	assert.True(t, isContainerInRestartLoopAt(pod, cs, timeConfig, graceEnd), "when the grace ends")
+}
+
 func TestPodRestartLoopDeadline(t *testing.T) {
 	now := time.Now()
 	utils := common.UtilsContainerName
@@ -2434,8 +2453,8 @@ func TestPodRestartLoopDeadline(t *testing.T) {
 				statuses = pod.Status.InitContainerStatuses
 			}
 			for _, cs := range statuses {
-				wantInLoop := slices.Contains(deadline.Containers, cs.Name) && !deadline.At.After(time.Now())
-				assert.Equal(t, wantInLoop, IsContainerInRestartLoop(pod, cs, timeConfig), cs.Name)
+				wantInLoop := slices.Contains(deadline.Containers, cs.Name) && !deadline.At.After(now)
+				assert.Equal(t, wantInLoop, isContainerInRestartLoopAt(pod, cs, timeConfig, now), cs.Name)
 			}
 		})
 	}
