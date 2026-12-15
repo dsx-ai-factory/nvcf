@@ -635,3 +635,83 @@ func TestTreeCopierDirectoryXattrs(t *testing.T) {
 		})
 	}
 }
+
+// The walk has listed p's children and dispatched p by the time it logs
+// the skipped FIFO. Replace p before it examines the next child. Checking
+// only the child's inode would now approve an object outside the source.
+type swapParentOnSkip struct {
+	fifo, outside string
+	err           error
+	swapped       bool
+}
+
+func (*swapParentOnSkip) Levels() []logrus.Level { return []logrus.Level{logrus.DebugLevel} }
+
+func (h *swapParentOnSkip) Fire(e *logrus.Entry) error {
+	if e.Data["path"] != h.fifo {
+		return nil
+	}
+	parent := filepath.Dir(h.fifo)
+	h.err = os.Rename(parent, parent+".old")
+	if h.err == nil {
+		h.err = os.Symlink(h.outside, parent)
+	}
+	h.swapped = h.err == nil
+	return h.err
+}
+
+func TestCachedirRejectsSwappedSourceParent(t *testing.T) {
+	for _, kind := range []string{"directory", "file", "symlink"} {
+		t.Run(kind, func(t *testing.T) {
+			src, dst, outside := t.TempDir(), t.TempDir(), t.TempDir()
+			parent := filepath.Join(src, "cache", "p")
+			mustWriteRegular(t, filepath.Join(src, "cache", "data"), "public", 0o600)
+			if err := os.Mkdir(parent, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			hook := &swapParentOnSkip{fifo: filepath.Join(parent, "a"), outside: outside}
+			if err := unix.Mkfifo(hook.fifo, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			for _, dir := range []string{parent, outside} {
+				child := filepath.Join(dir, "z")
+				switch kind {
+				case "directory":
+					if err := os.Mkdir(child, 0o700); err != nil {
+						t.Fatal(err)
+					}
+					if dir == outside {
+						setTestXattr(t, child, "outside")
+					}
+				case "file":
+					mustWriteRegular(t, child, filepath.Base(dir), 0o600)
+				case "symlink":
+					if err := os.Symlink(filepath.Base(dir), child); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			logger := logrus.New()
+			logger.SetLevel(logrus.DebugLevel)
+			logger.AddHook(hook)
+			c := NewCopier(nil, logger)
+			c.SetCachedir(nil, nil)
+			_, _, err := c.Copy(t.Context(), src, dst)
+			if !hook.swapped {
+				t.Fatalf("failed to replace parent: %v", hook.err)
+			}
+			if err == nil {
+				t.Error("accepted the replacement parent")
+			}
+			if kind == "directory" {
+				buf := make([]byte, 32)
+				if n, getErr := unix.Lgetxattr(filepath.Join(dst, "cache", "p", "z"), "user.test", buf); getErr == nil {
+					t.Errorf("staged an outside directory attribute %q", buf[:n])
+				}
+			}
+			if entries, readErr := os.ReadDir(dst); readErr != nil || len(entries) != 0 {
+				t.Errorf("failed capture left staged entries %v: %v", entries, readErr)
+			}
+		})
+	}
+}
