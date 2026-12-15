@@ -22,7 +22,8 @@ package agent
 // NotFound, a takeover seen, a cancelled context, or a return before the
 // commit; except a commit whose outcome cannot be settled
 // (errCommitUnsettled), which is neither declared nor undone and is left
-// to the claim sweep. The undo is the one failure path (undoUnlessCommitted): each step
+// to the group claim sweep or the lone pod's next event.
+// The undo is the one failure path (undoUnlessCommitted): each step
 // adds what undoes it before it writes, and the restore's own end (given
 // to beginPublish) runs last. Writes after the commit are bookkeeping: a
 // failure there is logged and never changes the routing or the restored
@@ -69,10 +70,9 @@ type restorePublish struct {
 var errNotCommitted = errors.New("the restore was not committed")
 
 // errCommitUnsettled is a commit whose outcome could not be settled
-// (settleAttempt): neither committed nor not. Its publication is neither
-// declared nor undone (undoUnlessCommitted): its ranks keep their
-// restoring claims, and the claim sweep settles it on its record once its
-// attempt is not live (considerRestoringClaim).
+// by reading the group record or the lone pod. Its publication is
+// neither declared nor undone. Group claims let the sweep settle the
+// commit. An unmarked lone pod can be revisited on its next event.
 var errCommitUnsettled = errors.New("cannot tell whether the commit landed")
 
 // beginPublish starts a restore's publication. The caller defers
@@ -191,9 +191,7 @@ func (p *restorePublish) undoUnlessCommitted() {
 		cause = errNotCommitted
 	}
 	if errors.Is(cause, errCommitUnsettled) {
-		// Undone, a commit that landed would lose its pods: left to the
-		// sweep, which settles it on the record.
-		p.log.WithError(cause).Error("CRIU restore: cannot tell whether the commit landed; leaving the restore to the claim sweep, which settles it on its record")
+		p.log.WithError(cause).Error("CRIU restore: cannot tell whether the commit landed, keeping the restore for recovery")
 		return
 	}
 	for i := len(p.undo) - 1; i >= 0; i-- {

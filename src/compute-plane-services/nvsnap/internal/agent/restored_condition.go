@@ -63,29 +63,32 @@ func (a *Agent) setRestoredConditionReason(ctx context.Context, ns, pod string, 
 // errPlaceholderReplaced; one gone is no error. An empty uid patches by
 // name alone.
 func (a *Agent) patchPodUID(ctx context.Context, ns, name string, uid types.UID, pt types.PatchType, patch map[string]any, subresource string) error {
-	_, err := a.patchPodUIDFound(ctx, ns, name, uid, pt, patch, subresource)
+	_, _, err := a.patchPodUIDFound(ctx, ns, name, uid, pt, patch, subresource)
 	return err
 }
 
 // patchPodUIDFound is patchPodUID that also reports whether the pod was
 // there to patch: false, with no error, when it is gone or being deleted
 // (a pod being deleted is never marked restored: markRestoredConfirmed).
-func (a *Agent) patchPodUIDFound(ctx context.Context, ns, name string, uid types.UID, pt types.PatchType, patch map[string]any, subresource string) (bool, error) {
+// sent reports whether the client attempted the PATCH. An error at
+// that point can hide a successful write, even on a terminal reply
+// after a retry inside client-go.
+func (a *Agent) patchPodUIDFound(ctx context.Context, ns, name string, uid types.UID, pt types.PatchType, patch map[string]any, subresource string) (found, sent bool, err error) {
 	pods := a.kubeClient.CoreV1().Pods(ns)
 	if uid != "" {
 		cur, err := pods.Get(ctx, name, metav1.GetOptions{})
 		if apierrors.IsNotFound(err) {
-			return false, nil
+			return false, false, nil
 		}
 		if err != nil {
-			return false, err
+			return false, false, err
 		}
 		if cur.UID != uid {
-			return false, errPlaceholderReplaced
+			return false, false, errPlaceholderReplaced
 		}
 		if cur.DeletionTimestamp != nil {
 			// Being deleted: as good as gone, never marked or published.
-			return false, nil
+			return false, false, nil
 		}
 		md, _ := patch["metadata"].(map[string]any)
 		if md == nil {
@@ -96,7 +99,7 @@ func (a *Agent) patchPodUIDFound(ctx context.Context, ns, name string, uid types
 	}
 	b, err := json.Marshal(patch)
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
 	var subs []string
 	if subresource != "" {
@@ -104,12 +107,12 @@ func (a *Agent) patchPodUIDFound(ctx context.Context, ns, name string, uid types
 	}
 	np, err := pods.Patch(ctx, name, pt, b, metav1.PatchOptions{}, subs...)
 	if apierrors.IsNotFound(err) {
-		return false, nil
+		return false, true, nil
 	}
 	if err == nil && uid != "" && np != nil && np.DeletionTimestamp != nil {
-		return false, nil // deleted between the read and the write
+		return false, true, nil // deleted between the read and the write
 	}
-	return err == nil, err
+	return err == nil, true, err
 }
 
 // restoredByCondition reports whether pod's webhook.CRIURestoredCondition

@@ -323,6 +323,19 @@ func (c *criuAutoRestorer) restore(ctx context.Context, ns, pod string, uid type
 	log := a.log.WithFields(logrus.Fields{"pod": ns + "/" + pod, "checkpoint": id, "container": container})
 	rctx, cancel := context.WithTimeout(ctx, criuAutoRestoreTimeout)
 	defer cancel()
+	// A pod event that predates an unconfirmed mark can still show
+	// the placeholder. A recorded restore is revisited only if the
+	// live pod still needs publication, as after an agent restart.
+	if _, recorded := c.restoredRecordOf(uid); recorded {
+		cur, readErr := a.kubeClient.CoreV1().Pods(ns).Get(rctx, pod, metav1.GetOptions{})
+		if readErr != nil {
+			c.attempted.Delete(uid)
+			return
+		}
+		if cur.UID != uid || cur.DeletionTimestamp != nil || coldStarted(cur) || cur.Annotations[webhook.CRIURestoredAnnotation] != "" {
+			return
+		}
+	}
 	t0 := time.Now()
 	ref := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: pod, UID: uid}}
 	// Registrations left for after the restore (kube_discovery.go).
@@ -517,7 +530,16 @@ func (c *criuAutoRestorer) restore(ctx context.Context, ns, pod string, uid type
 				return commitProvisionalRestoredPods(d, w)
 			}
 		}
-		_ = pub.commit(func() error { return a.markRestoredConfirmed(context.WithoutCancel(ctx), ns, pod, uid, at, log) }, func() {
+		_ = pub.commit(func() error {
+			markErr := a.markRestoredConfirmed(context.WithoutCancel(ctx), ns, pod, uid, at, log)
+			if errors.Is(markErr, errMarkUnsettled) {
+				// Only the lone mark is a commit. Keep its routes and
+				// record, and let the next unmarked event revisit it.
+				c.attempted.Delete(uid)
+				return fmt.Errorf("%w: %v", errCommitUnsettled, markErr)
+			}
+			return markErr
+		}, func() {
 			// Bookkeeping, after the commit: the restore's history and the
 			// capture's counters cleared. A failure is logged.
 			if groupKey == "" || rec.Failed {
@@ -767,15 +789,33 @@ func (a *Agent) markRestored(ctx context.Context, ns, pod string, uid types.UID,
 	return nil
 }
 
-// podUIDChanged reports whether pod ns/name is gone or now has another
-// UID than uid: an Invalid patch bound to uid is a replacement only then.
-// A read that fails is not taken as one (the mark failed).
-func (a *Agent) podUIDChanged(ctx context.Context, ns, name string, uid types.UID) bool {
-	cur, err := a.kubeClient.CoreV1().Pods(ns).Get(ctx, name, metav1.GetOptions{})
-	if apierrors.IsNotFound(err) {
-		return true
+var errMarkUnsettled = errors.New("cannot confirm the restored mark")
+
+// restoredMarkLanded checks the mark after a PATCH may have landed.
+// A terminal response can be the reply to a retry. Check the actual
+// UID and stamp before deciding whether publication must be undone.
+// A read outage has a separate, bounded budget.
+func (a *Agent) restoredMarkLanded(ctx context.Context, ns, name string, uid types.UID, stamp string) (bool, error) {
+	ctx, cancel := context.WithTimeout(ctx, markRestoredRetry.total)
+	defer cancel()
+	var cur *corev1.Pod
+	err := retryUntil(ctx, markRestoredRetry.first, markRestoredRetry.most, markRestoredRetry.total, func() (bool, error) {
+		var readErr error
+		pods := a.kubeClient.CoreV1().Pods(ns)
+		cur, readErr = pods.Get(ctx, name, metav1.GetOptions{})
+		if apierrors.IsNotFound(readErr) {
+			// Confirm absence independently before undoing a possible commit.
+			cur, readErr = pods.Get(ctx, name, metav1.GetOptions{})
+		}
+		return readErr == nil || apierrors.IsNotFound(readErr), readErr
+	})
+	if err != nil {
+		return false, fmt.Errorf("%w: %v", errMarkUnsettled, err)
 	}
-	return err == nil && cur.UID != uid
+	if cur == nil || cur.UID != uid || cur.DeletionTimestamp != nil {
+		return false, errRankNotMarked
+	}
+	return cur.Annotations[webhook.CRIURestoredAnnotation] == stamp, nil
 }
 
 // errRankNotMarked: the pod restored into was replaced or is gone, so it
@@ -803,8 +843,10 @@ func (a *Agent) markRankRestored(ctx context.Context, ns, pod string, uid types.
 func (a *Agent) markRestoredWith(ctx context.Context, ns, pod string, uid types.UID, at time.Time, keepClaim bool, log *logrus.Entry) error {
 	stamp := at.UTC().Format(time.RFC3339)
 	var err error
-	found := false
-	rerr := retryUntil(ctx, markRestoredRetry.first, markRestoredRetry.most, markRestoredRetry.total, func() (bool, error) {
+	var found, sent bool
+	writeCtx, cancel := context.WithTimeout(ctx, markRestoredRetry.total)
+	defer cancel()
+	rerr := retryUntil(writeCtx, markRestoredRetry.first, markRestoredRetry.most, markRestoredRetry.total, func() (bool, error) {
 		// The mark replaces the restore claim (restore_claim.go), but a
 		// group rank's, which only its group's commit releases.
 		ann := map[string]any{webhook.CRIURestoredAnnotation: stamp}
@@ -812,7 +854,9 @@ func (a *Agent) markRestoredWith(ctx context.Context, ns, pod string, uid types.
 			ann[restoreClaimAnnotation] = nil
 		}
 		patch := map[string]any{"metadata": map[string]any{"annotations": ann}}
-		found, err = a.patchPodUIDFound(ctx, ns, pod, uid, types.MergePatchType, patch, "")
+		var tried bool
+		found, tried, err = a.patchPodUIDFound(writeCtx, ns, pod, uid, types.MergePatchType, patch, "")
+		sent = sent || tried
 		if err != nil && retriableAPIError(err) && !errors.Is(err, errPlaceholderReplaced) && !apierrors.IsConflict(err) {
 			log.WithError(err).Info("CRIU restore: cannot mark the pod restored yet; trying again")
 			return false, err
@@ -822,17 +866,19 @@ func (a *Agent) markRestoredWith(ctx context.Context, ns, pod string, uid types.
 	if rerr != nil {
 		err = rerr
 	}
-	if apierrors.IsInvalid(err) && !a.podUIDChanged(ctx, ns, pod, uid) {
-		// Invalid for another reason than the uid (the annotations past
-		// their size limit, say): not a replacement, and the pod is not
-		// marked.
-		log.WithError(err).Error("CRIU restore: the restored mark was refused; its restored condition is not set")
-		return fmt.Errorf("mark pod %s/%s restored: %w", ns, pod, err)
+	if sent && uid != "" && (err != nil || !found) {
+		landed, checkErr := a.restoredMarkLanded(ctx, ns, pod, uid, stamp)
+		if checkErr != nil {
+			return fmt.Errorf("mark pod %s/%s restored: %w", ns, pod, checkErr)
+		}
+		if landed {
+			found, err = true, nil
+		} else if err == nil {
+			return fmt.Errorf("pod %s/%s does not carry the restored mark", ns, pod)
+		}
 	}
 	switch {
-	case errors.Is(err, errPlaceholderReplaced) || apierrors.IsConflict(err) || apierrors.IsInvalid(err):
-		// Replaced before the read, or between the read and the write
-		// (the API server refuses the patch's uid).
+	case errors.Is(err, errPlaceholderReplaced):
 		log.WithError(err).WithField("uid", uid).Info("CRIU restore: the pod restored into was replaced; its replacement is not marked restored")
 		return fmt.Errorf("pod %s/%s: %w", ns, pod, errRankNotMarked)
 	case err != nil:
