@@ -77,7 +77,7 @@ global:
     nvcfGrpcServiceURL: ""
     # NVCF function worker env: NVCF_FQDN_NATS
     nvcfNatsServiceURL: ""
-    # NVCF function worker env: ESS_FQDN
+    # NVCF function and NVCT task worker env: ESS_FQDN
     essServiceURL: ""
     # NVCT task worker env: NVCT_FQDN
     nvctServiceURL: ""
@@ -207,14 +207,15 @@ api:
   # global.workerEndpoints.essServiceURL. In split-plane deployments that value
   # is the public ESS URL for remote workers, so set this to the in-cluster
   # ess-api Service to keep control-plane ESS calls off the public edge, e.g.
-  # http://ess-api.ess.svc.cluster.local:8080. The worker alias
-  # (NVCF_ESS_WORKER_BASE_URL) stays on essServiceURL.
+  # http://ess-api.ess.svc.cluster.local:8080. Function workers still get
+  # essServiceURL, through NVCF_ESS_WORKER_BASE_URL.
   essBaseURL: ""
   remoteConfig:
     configData: {}
 
 # NVCT API in-cluster ESS base URL, mirroring api.essBaseURL. Empty defaults to
-# global.workerEndpoints.essServiceURL; NVCT_ESS_WORKER_BASE_URL stays on it.
+# global.workerEndpoints.essServiceURL. Task workers still get essServiceURL,
+# through NVCT_ESS_WORKER_BASE_URL.
 # Remote config is passed to the NVCT API chart and overrides its packaged
 # application profile, mirroring api.remoteConfig.
 nvctApi:

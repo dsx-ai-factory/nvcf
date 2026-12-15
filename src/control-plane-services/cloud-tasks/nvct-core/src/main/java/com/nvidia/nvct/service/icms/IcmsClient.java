@@ -145,7 +145,9 @@ public class IcmsClient {
             @Value("${nvct.sidecars.otel-container}") String otelContainer,
             @Value("${nvct.sidecars.utils-container}") String utilsContainer,
             @Value("${nvct.sidecars.ess-agent-container}") String essAgentContainer,
-            @Value("${nvct.ess.base-url}") String essFqdn,
+            // ESS_FQDN advertised to task workers. Defaults to nvct.ess.base-url; split
+            // deployments set nvct.ess.worker-base-url to an address the workers can reach.
+            @Value("${nvct.ess.worker-base-url:${nvct.ess.base-url}}") String essFqdn,
             @Value("${nvct.sidecars.otel-collector-container:}") String otelCollectorContainer,
             @Value("${nvct.fqdn}") String selfFqdn,
             @Value("${nvct.global-fqdn-grpc}") String globalFqdnGrpc,
