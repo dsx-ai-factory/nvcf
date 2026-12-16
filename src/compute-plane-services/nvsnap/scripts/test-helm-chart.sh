@@ -40,6 +40,16 @@ RENDER=$(helm template "$RELEASE" "$CHART" --namespace "$NS" "${BASE[@]}") \
   || fail "helm template failed"
 pass "helm template renders"
 
+# Every rendered object has an apiVersion and a kind: a template comment
+# whose whitespace trim swallowed a newline once glued agent-daemonset.yaml's
+# apiVersion onto the license comment, and helm then refused every install.
+python3 -c '
+import sys, yaml
+bad = [str((d.get("kind"), (d.get("metadata") or {}).get("name"))) for d in yaml.safe_load_all(sys.stdin) if d and not (d.get("apiVersion") and d.get("kind"))]
+sys.exit("rendered objects without apiVersion or kind: " + ", ".join(bad) if bad else 0)
+' <<<"$RENDER" || fail "a rendered object has no apiVersion or kind"
+pass "every rendered object has an apiVersion and a kind"
+
 # The agents' ServiceMonitor selects exactly one Service, the headless
 # nvsnap-agent: a selector matching none scrapes nothing, one matching the
 # node-local Service too scrapes every agent twice.

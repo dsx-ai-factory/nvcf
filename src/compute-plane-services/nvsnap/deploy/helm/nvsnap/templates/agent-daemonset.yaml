@@ -69,7 +69,7 @@
 {{- end }}
 {{- end }}
 {{- end }}
-{{- /* tool-log-nesting-end */ -}}
+{{- /* tool-log-nesting-end */}}
 apiVersion: apps/v1
 kind: DaemonSet
 metadata:
