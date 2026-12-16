@@ -51,7 +51,7 @@ func releaseDeployment(ns, release string, podLabels map[string]string, replicas
 // namedDeployment is releaseDeployment for a Deployment called name.
 func namedDeployment(ns, name, release string, podLabels map[string]string, replicas, ready int32) []runtime.Object {
 	d := &appsv1.Deployment{
-		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns, Generation: 1,
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns, Generation: 1, UID: types.UID("deploy-" + name),
 			Annotations: map[string]string{helmReleaseAnnotation: release},
 			Labels:      map[string]string{haInstanceLabel: release}},
 		Spec: appsv1.DeploymentSpec{Replicas: &replicas,
@@ -60,8 +60,12 @@ func namedDeployment(ns, name, release string, podLabels map[string]string, repl
 		Status: appsv1.DeploymentStatus{ObservedGeneration: 1, Replicas: replicas, UpdatedReplicas: replicas,
 			ReadyReplicas: ready, AvailableReplicas: ready},
 	}
-	objs := []runtime.Object{d}
 	controller := true
+	// The ReplicaSet the Deployment controls, which its pods name.
+	rs := &appsv1.ReplicaSet{ObjectMeta: metav1.ObjectMeta{Name: name + "-abc12", Namespace: ns,
+		UID: types.UID("rs-" + name), OwnerReferences: []metav1.OwnerReference{{APIVersion: "apps/v1",
+			Kind: "Deployment", Name: name, UID: d.UID, Controller: &controller}}}}
+	objs := []runtime.Object{d, rs}
 	for i := range replicas {
 		labels := maps.Clone(podLabels)
 		labels[appsv1.DefaultDeploymentUniqueLabelKey] = "abc12"
@@ -421,10 +425,13 @@ func TestSelectorGap_AsksOnlyWhetherItsOwnSettledCandidateRollsOut(t *testing.T)
 	var deploys []appsv1.Deployment
 	var pods []corev1.Pod
 	var svc *corev1.Service
+	var replicaSets []appsv1.ReplicaSet
 	for _, o := range objs {
 		switch v := o.(type) {
 		case *appsv1.Deployment:
 			deploys = append(deploys, *v)
+		case *appsv1.ReplicaSet:
+			replicaSets = append(replicaSets, *v)
 		case *corev1.Pod:
 			pods = append(pods, *v)
 		case *corev1.Service:
@@ -446,7 +453,7 @@ func TestSelectorGap_AsksOnlyWhetherItsOwnSettledCandidateRollsOut(t *testing.T)
 	} {
 		for _, rolls := range []bool{true, false} {
 			var asked []string
-			gap := selectorGap(svc, tc.deploys, nil, pods, func(d *appsv1.Deployment) bool {
+			gap := selectorGap(svc, tc.deploys, nil, replicaSets, pods, func(d *appsv1.Deployment) bool {
 				asked = append(asked, d.Name)
 				return rolls
 			})
@@ -638,4 +645,23 @@ func TestCheckTier1Deployments_DownTargetIsNotSwappedForALookAlike(t *testing.T)
 	objs = append(objs, releaseService("vault-system", "openbao-server-standby", "openbao-server", standby))
 	_, log, _ := runTier1Services(t, true, nil, objs...)
 	assert.NotContains(t, log, "Deployment vault-system/agent-injector of release")
+}
+
+// A Deployment's pods are those of the ReplicaSets it controls, by UID: one
+// it adopted keeps its own name, and its Ready pods still count.
+func TestCheckTier1Deployments_AdoptedReplicaSetCounts(t *testing.T) {
+	old := releaseLabels("reval", "reval")
+	added := maps.Clone(old)
+	added["app.kubernetes.io/component"] = "server"
+	objs := releaseDeployment("nvcf", "reval", old, 1, 1)
+	for _, o := range objs {
+		switch v := o.(type) {
+		case *appsv1.ReplicaSet:
+			v.Name = "legacy-abc12"
+		case *corev1.Pod:
+			v.OwnerReferences[0].Name = "legacy-abc12"
+		}
+	}
+	_, log, _ := runTier1Services(t, true, nil, append(objs, releaseService("nvcf", "reval", "reval", added))...)
+	assert.Contains(t, log, "while the 1 Ready pod(s) of Deployment nvcf/reval of release reval are labelled")
 }

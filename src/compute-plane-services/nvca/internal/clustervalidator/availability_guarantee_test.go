@@ -20,6 +20,7 @@ package clustervalidator
 import (
 	"context"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"testing"
@@ -596,7 +597,8 @@ func TestCheckHAGuarantee_QuorumZoneSkew(t *testing.T) {
 	haOutcome(t, "5 members at 2/2/1", state, log, true, nil, nil)
 
 	// zone-c holds only a node the NATS servers' selector keeps them off, so
-	// 1/2 over zone-a and zone-b is within the spread.
+	// 1/2 over zone-a and zone-b is within the spread, but losing zone-b
+	// leaves one of three: it fails under enforced and warns under preferred.
 	f = newHAFixture(t, HAModeEnforced)
 	f.nodes = append(f.nodes, haNode("node-b2", "zone-b"))
 	for _, n := range f.nodes {
@@ -607,7 +609,9 @@ func TestCheckHAGuarantee_QuorumZoneSkew(t *testing.T) {
 	f.template("nats").Spec.NodeSelector = map[string]string{"pool": "nats"}
 	f.place("nats", "node-a", "node-b", "node-b2")
 	state, log = f.run(t, false, nil)
-	haOutcome(t, "a zone it cannot use", state, log, true, nil, nil)
+	const twoZones = "nats-system/nats: Ready members per zone zone-a 1, zone-b 2; losing zone-b leaves 1 of 3, " +
+		"short of the 2 a majority needs"
+	haOutcome(t, "a zone it cannot use", state, log, false, []string{twoZones}, nil)
 
 	f = newHAFixture(t, HAModeEnforced)
 	f.nodes = append(f.nodes, haNode("node-a2", "zone-a"), haNode("node-b2", "zone-b"))
@@ -670,7 +674,7 @@ func TestCheckHAGuarantee_IgnoresLookAlikePods(t *testing.T) {
 	// counts toward that budget's minAvailable while it runs.
 	haOutcome(t, "look-alikes", state, log, false, []string{
 		"nvcf/nvcf-api: all 2 Ready replicas run on node node-a, mode enforced requires them on distinct nodes",
-		"nvcf/nvcf-api: PodDisruptionBudget nvcf-api also selects 1 Ready pod(s) of other workloads " +
+		"nvcf/nvcf-api: PodDisruptionBudget nvcf-api also selects 1 pod(s) of other workloads " +
 			"(nvcf-api-account-bootstrap-x)",
 	}, nil)
 	assert.NotContains(t, log, "nats-box:")
@@ -1033,7 +1037,7 @@ func TestCheckHAGuarantee_ReplicasCountedFromOwnedServingPods(t *testing.T) {
 	// The orphaned pods are no replicas, but its budget still counts them.
 	haOutcome(t, "orphaned ReplicaSet", state, log, false, []string{
 		"nvcf/reval: Ready 0, mode preferred requires at least 2 Ready",
-		"nvcf/reval: PodDisruptionBudget reval also selects 2 Ready pod(s) of other workloads",
+		"nvcf/reval: PodDisruptionBudget reval also selects 2 pod(s) of other workloads",
 	}, nil)
 
 	f = newHAFixture(t, HAModePreferred)
@@ -1100,4 +1104,46 @@ func TestCheckHAGuarantee_QuorumKeepsItsMajorityThroughAZoneLoss(t *testing.T) {
 	grow(f, 5, "node-a", "node-a2", "node-b", "node-b2", "node-c")
 	state, log = f.run(t, false, nil)
 	haOutcome(t, "five over three zones", state, log, true, nil, nil)
+}
+
+// A percentage budget is scaled by every pod it selects: one shared with
+// another workload's pods can let a quorum lose its majority. A dedicated
+// percentage budget that keeps two of three is fine.
+func TestCheckHAGuarantee_SharedPercentageBudget(t *testing.T) {
+	f := newHAFixture(t, HAModeEnforced)
+	third := intstr.FromString("33%")
+	f.pdbs["nats"].Spec.MaxUnavailable = &third
+	state, log := f.run(t, false, nil)
+	haOutcome(t, "dedicated", state, log, true, nil, nil)
+
+	f = newHAFixture(t, HAModeEnforced)
+	f.pdbs["nats"].Spec.MaxUnavailable = &third
+	controller := true
+	for i := range 3 {
+		f.extra = append(f.extra, &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("nats-box-%d", i), Namespace: "nats-system",
+				Labels: maps.Clone(f.template("nats").Labels), OwnerReferences: []metav1.OwnerReference{{
+					APIVersion: "apps/v1", Kind: "StatefulSet", Name: "nats-box", UID: "nats-box",
+					Controller: &controller}}},
+			Spec: corev1.PodSpec{NodeName: "node-a"}, Status: readyPodStatus(true),
+		})
+	}
+	state, log = f.run(t, false, nil)
+	haOutcome(t, "shared", state, log, false, []string{"nats-system/nats: PodDisruptionBudget nats also selects 3 " +
+		"pod(s) of other workloads (nats-box-0, nats-box-1 and nats-box-2), which its maxUnavailable 33% counts " +
+		"with its own, so it lets all but 1 of its own pods be evicted where it must keep 2"}, nil)
+}
+
+// Pods that could not be read leave readiness unknown: a status count that
+// may lag them does not decide a failure.
+func TestCheckHAGuarantee_UnreadPodsLeaveReadinessUnknown(t *testing.T) {
+	f := newHAFixture(t, HAModePreferred)
+	f.deploys["reval"].Status.ReadyReplicas = 1
+	f.sets["nats"].Status.ReadyReplicas = 2
+	state, _ := f.run(t, false, func(c *fake.Clientset) {
+		c.PrependReactor("list", "pods", func(ktesting.Action) (bool, runtime.Object, error) {
+			return true, nil, apierrors.NewForbidden(schema.GroupResource{Resource: "pods"}, "", nil)
+		})
+	})
+	assert.Nil(t, state.HAGuaranteeOK, "unknown, not failed")
 }

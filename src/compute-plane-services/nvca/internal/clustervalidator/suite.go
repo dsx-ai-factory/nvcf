@@ -214,7 +214,7 @@ func (su *suite) recheck(
 	}
 	if ctx.Err() != nil || !sleepCtx(ctx, recheckDelay) {
 		printWarning(log, "The run has no time left to recheck them; their first results stand")
-		recheckCutShort(state, checks, results, 0)
+		recheckCutShort(state, checks, results, 0, linked)
 		return
 	}
 	hadConfig := su.netCfg != nil
@@ -232,7 +232,7 @@ func (su *suite) recheck(
 			if ctx.Err() != nil {
 				printWarning(log, fmt.Sprintf("The run ended during the recheck of %s; it and the checks after it "+
 					"keep their first results", c.name))
-				recheckCutShort(state, checks, results, i)
+				recheckCutShort(state, checks, results, i, linked)
 				return
 			}
 			byLink := slices.Contains(linked, c.name) && !readsReplaced && !loaded
@@ -316,12 +316,23 @@ func clearedWarning(name string, saw []string) string {
 // its first result, with a warning that it is unconfirmed. When no check the
 // recheck did run still blocks, the Not-Ready verdict rests on those first
 // results alone and is unconfirmed.
-func recheckCutShort(state *ValidationState, checks []check, results []*ValidationState, from int) {
-	var names []string
+func recheckCutShort(state *ValidationState, checks []check, results []*ValidationState, from int,
+	linked []string) {
+	var names, firstRun []string
 	for j := from; j < len(checks); j++ {
-		if checks[j].blocks(results[j]) {
+		switch {
+		case checks[j].blocks(results[j]):
 			names = append(names, checks[j].name)
+		case slices.Contains(linked, checks[j].name):
+			// Due to run again with the checks linked to it, it keeps its
+			// first result, which is not from the same moment as theirs.
+			firstRun = append(firstRun, checks[j].name)
 		}
+	}
+	if len(firstRun) > 0 {
+		state.Warnings = append(state.Warnings, fmt.Sprintf("Recheck: the run's time ran out before %s could run "+
+			"again with the checks linked to it; its result is from the first run, not the same moment as theirs",
+			strings.Join(firstRun, ", ")))
 	}
 	if len(names) == 0 {
 		return
