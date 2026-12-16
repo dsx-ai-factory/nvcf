@@ -31,6 +31,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
@@ -65,6 +66,10 @@ const (
 	headerStargateErrorCode  = "X-Stargate-Error-Code"
 	overloadErrorCode        = "overloaded_error"
 	statusOverloaded         = 529
+
+	// headerIdempotencyKey stays in canonical form: net/http looks it up in the
+	// Header map directly.
+	headerIdempotencyKey = "X-Idempotency-Key"
 
 	contentTypeJSON = "application/json"
 	contentTypeSSE  = "text/event-stream"
@@ -121,6 +126,7 @@ func NewStargateProvider(cfg config.StargateConfig) (*StargateProvider, error) {
 		}
 		transport.DialContext = dialer.DialContext
 	}
+	transport.DialContext = redialRefused(transport.DialContext)
 
 	return &StargateProvider{
 		baseURL: parsed,
@@ -153,6 +159,15 @@ func NewStargateProvider(cfg config.StargateConfig) (*StargateProvider, error) {
 // up. Without that transport the client would return a 307 or 308 unfollowed
 // when the request body cannot be replayed, and any 3xx without a Location.
 func (p *StargateProvider) do(req *http.Request) (*http.Response, error) {
+	// net/http resends a request that fails on a reused connection before any
+	// response byte only when the request is idempotent, and every Stargate
+	// call is a POST. A router that shuts down closes its idle keep-alive
+	// connections, and a request written on one at that moment fails that
+	// way. An empty key marks the request idempotent without sending the
+	// header, so the transport sends it again on a new connection.
+	if _, set := req.Header[headerIdempotencyKey]; !set {
+		req.Header[headerIdempotencyKey] = []string{}
+	}
 	resp, err := p.client.Do(req)
 	if err != nil {
 		// A refused redirect comes back as a *url.Error naming the redirect
@@ -169,6 +184,26 @@ func (p *StargateProvider) do(req *http.Request) (*http.Response, error) {
 		return nil, redirectStatusError(resp.StatusCode)
 	}
 	return resp, nil
+}
+
+// redialRefused dials again, for about a second, while the connection is
+// refused. A router that shuts down stops listening a moment before
+// kube-proxy stops sending it new connections, and nothing was sent on a
+// refused connection.
+func redialRefused(dial func(context.Context, string, string) (net.Conn, error)) func(context.Context, string, string) (net.Conn, error) {
+	return func(ctx context.Context, network, address string) (net.Conn, error) {
+		for wait := 50 * time.Millisecond; ; wait *= 2 {
+			conn, err := dial(ctx, network, address)
+			if err == nil || !errors.Is(err, syscall.ECONNREFUSED) || wait > time.Second {
+				return conn, err
+			}
+			select {
+			case <-ctx.Done():
+				return nil, err
+			case <-time.After(wait):
+			}
+		}
+	}
 }
 
 // rejectRedirectTransport turns any 3xx response into an error. The client
@@ -476,11 +511,23 @@ func (p *StargateProvider) Proxy(
 		Path:     request.Path,
 		RawQuery: request.RawQuery,
 	})
+	var body io.Reader = request.Body
+	if request.Body != nil && request.ContentLength > 0 {
+		// Callers hold a body of known length in memory. A bytes.Reader lets
+		// net/http rewind it, so the transport can send the request again.
+		data, err := io.ReadAll(request.Body)
+		_ = request.Body.Close()
+		if err != nil {
+			cancel()
+			return nil, fmt.Errorf("read stargate proxy request body: %w", err)
+		}
+		body = bytes.NewReader(data)
+	}
 	outbound, err := http.NewRequestWithContext(
 		requestCtx,
 		request.Method,
 		target.String(),
-		request.Body,
+		body,
 	)
 	if err != nil {
 		cancel()

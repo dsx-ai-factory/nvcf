@@ -25,11 +25,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -2013,6 +2016,107 @@ func TestStargateProviderRecordsRefusedRedirectStatus(t *testing.T) {
 				require.True(t, ok, name)
 				require.Equal(t, "error", result.AsString(), name)
 			}
+		})
+	}
+}
+
+// A router that shuts down closes its idle keep-alive connections, and a POST
+// written on one at that moment fails before any response byte. The transport
+// sends it again on a new connection, without the idempotency header.
+func TestStargateProviderResendsRequestWhenRouterClosesConnection(t *testing.T) {
+	t.Parallel()
+
+	const body = `{"model":"proxy-model","input":"hello"}`
+	var calls atomic.Int32
+	var keySent atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, err := io.ReadAll(r.Body)
+		if err != nil || string(raw) != body {
+			t.Errorf("request body = %q, err %v", raw, err)
+		}
+		if _, ok := r.Header[headerIdempotencyKey]; ok {
+			keySent.Store(true)
+		}
+		if calls.Add(1) == 2 {
+			// The second request reuses the first one's connection. Close it
+			// unanswered, as a router does at shutdown.
+			conn, _, err := http.NewResponseController(w).Hijack()
+			if err != nil {
+				t.Errorf("hijack: %v", err)
+				return
+			}
+			_ = conn.Close()
+			return
+		}
+		w.Header().Set(headerContentType, contentTypeJSON)
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	t.Cleanup(server.Close)
+
+	provider, err := NewStargateProvider(config.StargateConfig{URL: server.URL})
+	require.NoError(t, err)
+	for range 2 {
+		response, err := provider.Proxy(context.Background(), &requestctx.RequestContext{RequestID: "req-proxy"}, &ProxyRequest{
+			Method:        http.MethodPost,
+			Path:          "/v1/responses",
+			Body:          io.NopCloser(strings.NewReader(body)),
+			ContentLength: int64(len(body)),
+		})
+		require.NoError(t, err)
+		_, err = io.Copy(io.Discard, response.Body)
+		require.NoError(t, err)
+		require.NoError(t, response.Body.Close())
+		require.Equal(t, http.StatusOK, response.StatusCode)
+	}
+	require.EqualValues(t, 3, calls.Load())
+	require.False(t, keySent.Load(), "the empty idempotency key must not be sent")
+}
+
+// A router that shuts down refuses new connections until kube-proxy stops
+// sending it traffic. Nothing was sent on a refused connection, so the gateway
+// dials again for about a second.
+func TestRedialRefused(t *testing.T) {
+	t.Parallel()
+
+	refused := &net.OpError{Op: "dial", Net: "tcp", Err: os.NewSyscallError("connect", syscall.ECONNREFUSED)}
+	for name, tc := range map[string]struct {
+		errs      []error
+		wantDials int
+		wantErr   error
+	}{
+		"refused, then accepted":        {errs: []error{refused, nil}, wantDials: 2},
+		"other errors are not redialed": {errs: []error{context.DeadlineExceeded}, wantDials: 1, wantErr: context.DeadlineExceeded},
+		"gives up after about a second": {
+			errs: []error{refused, refused, refused, refused, refused, refused}, wantDials: 6, wantErr: syscall.ECONNREFUSED,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			client, server := net.Pipe()
+			t.Cleanup(func() {
+				_ = client.Close()
+				_ = server.Close()
+			})
+			dials := 0
+			dial := redialRefused(func(context.Context, string, string) (net.Conn, error) {
+				err := tc.errs[dials]
+				dials++
+				if err != nil {
+					return nil, err
+				}
+				return client, nil
+			})
+
+			conn, err := dial(context.Background(), "tcp", "llm-request-router:8000")
+			require.Equal(t, tc.wantDials, dials)
+			if tc.wantErr != nil {
+				require.ErrorIs(t, err, tc.wantErr)
+				require.Nil(t, conn)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, client, conn)
 		})
 	}
 }
