@@ -28,7 +28,6 @@ import (
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 )
 
@@ -53,6 +52,7 @@ func TestNewLogAuditor(t *testing.T) {
 	os.Stdout = stdout
 	require.NoError(t, err)
 	payload := AuditPayload{
+		Timestamp: time.Date(2026, 1, 2, 3, 4, 5, 0, time.FixedZone("MST", -7*60*60)),
 		Operation: "create",
 		Type:      "resource",
 		ActorID:   "user-123",
@@ -70,10 +70,14 @@ func TestNewLogAuditor(t *testing.T) {
 	require.Equal(t, 1, bytes.Count(out, []byte("\n")))
 	parts := strings.SplitN(string(out), "\t", 4)
 	require.Len(t, parts, 4)
+	assert.True(t, strings.HasSuffix(parts[0], "Z"), parts[0])
 	assert.Equal(t, "AUDIT", parts[1])
 	assert.Equal(t, "AuditEvent", parts[2])
+	assert.NotContains(t, parts[3], `"nspectId":`)
+	assert.NotContains(t, parts[3], `"result":`)
 	var fields AuditLog
 	require.NoError(t, json.Unmarshal([]byte(parts[3]), &fields))
+	payload.Timestamp = payload.Timestamp.UTC()
 	assert.Equal(t, payload, fields.Payload)
 }
 
@@ -115,132 +119,81 @@ func TestNoopAuditor_RecordEventNil(t *testing.T) {
 	auditor.RecordEvent(&AuditPayload{})
 }
 
-func TestJSONAuditorPreservesEvent(t *testing.T) {
+func TestJSONAuditorRecordEvent(t *testing.T) {
 	var out bytes.Buffer
 	payload := AuditPayload{
-		ID:              "event-2",
-		ParentAuditID:   "event-1",
-		MachineID:       "worker-1",
-		Timestamp:       time.Now().UTC(),
-		Operation:       "GET",
-		Type:            "API",
-		State:           "served",
-		ActorID:         "issuer_user-123",
-		SubjectID:       "user-123",
-		ActorLocation:   "192.0.2.1",
-		SubjectLocation: "192.0.2.2",
-		ObjectID:        "task-456",
-		ObjectLocation:  "urn:nvcf:cassandra:nvct:tasks",
-		Summary:         "read \"task\"\ncompleted",
-		Data:            AuditRequestData{HttpMethod: "GET", RequestUri: "/v1/tasks/task-456", HttpStatus: 200},
+		Timestamp:     time.Date(2026, 1, 2, 3, 4, 5, 0, time.FixedZone("MST", -7*60*60)),
+		ID:            "event-2",
+		ParentAuditID: "event-1",
+		NSpectID:      "service-1",
+		MachineID:     "host-1",
+		Type:          "admin",
+		Operation:     "update",
+		ActorID:       "admin-1",
+		SubjectID:     "user-2",
+		ObjectID:      "resource-3",
+		Result:        "success",
+		Summary:       "updated \"resource\"\ncompleted",
 	}
-	want := payload
+	original := payload
 	NewJSONAuditor(&out).RecordEvent(&payload)
+	assert.Equal(t, original, payload)
 	require.Equal(t, 1, bytes.Count(out.Bytes(), []byte("\n")))
+
 	var entry struct {
-		Level   string       `json:"level"`
-		Time    string       `json:"ts"`
-		Message string       `json:"msg"`
-		Payload AuditPayload `json:"payload"`
+		Level   string         `json:"level"`
+		Time    time.Time      `json:"ts"`
+		Message string         `json:"msg"`
+		Payload map[string]any `json:"payload"`
 	}
 	require.NoError(t, json.Unmarshal(out.Bytes(), &entry))
 	assert.Equal(t, "AUDIT", entry.Level)
-	assert.NotEmpty(t, entry.Time)
+	assert.False(t, entry.Time.IsZero())
+	assert.Equal(t, time.UTC, entry.Time.Location())
 	assert.Equal(t, "[AUDIT] AuditEvent", entry.Message)
-	assert.Equal(t, want, entry.Payload)
+	assert.Subset(t, entry.Payload, map[string]any{
+		"timestamp":     "2026-01-02T10:04:05Z",
+		"id":            "event-2",
+		"parentAuditId": "event-1",
+		"nspectId":      "service-1",
+		"machineId":     "host-1",
+		"type":          "admin",
+		"operation":     "update",
+		"actorId":       "admin-1",
+		"subjectId":     "user-2",
+		"objectId":      "resource-3",
+		"result":        "success",
+		"summary":       payload.Summary,
+	})
 }
 
-func TestJSONAuditorDefaults(t *testing.T) {
+func TestJSONAuditorKeepsRepeatedEvents(t *testing.T) {
 	var out bytes.Buffer
 	auditor := NewJSONAuditor(&out)
-	payload := AuditPayload{Operation: "GET", Type: "API", Data: AuditRequestData{HttpStatus: 404}}
+	payload := AuditPayload{Operation: "authenticate", Result: "failure"}
 	original := payload
-	start := time.Now()
-	auditor.RecordEvent(&payload)
-	auditor.RecordEvent(&payload)
-	assert.Equal(t, original, payload)
-	payload.ActorID = "health-check"
-	payload.SubjectID = " "
-	auditor.RecordEvent(&payload)
-
-	require.Equal(t, 3, bytes.Count(out.Bytes(), []byte("\n")))
-	decoder := json.NewDecoder(&out)
-	ids := make(map[string]bool)
-	for _, actor := range []string{"unknown", "unknown", "health-check"} {
-		var entry AuditLog
-		require.NoError(t, decoder.Decode(&entry))
-		event := entry.Payload
-		assert.NoError(t, uuid.Validate(event.ID))
-		assert.False(t, ids[event.ID], "reused audit ID %s", event.ID)
-		ids[event.ID] = true
-		assert.WithinRange(t, event.Timestamp, start, time.Now())
-		assert.Equal(t, time.UTC, event.Timestamp.Location())
-		assert.Equal(t, "unknown", event.MachineID)
-		assert.Equal(t, actor, event.ActorID)
-		assert.Equal(t, actor, event.SubjectID)
-		assert.Equal(t, 404, event.Data.HttpStatus)
-	}
-}
-
-func TestJSONAuditorURLs(t *testing.T) {
-	for _, tt := range []struct{ uri, want string }{
-		{"https://user:private-pass@example.org:443/v1/a%2Fb%20c?key=private-query#private-fragment", "https://example.org:443/v1/a%2Fb%20c"},
-		{"/v1/tasks/my task?token=private-token", "/v1/tasks/my%20task"},
-		{"/v1/tasks/my%2Ffirst task?token=private-token", "/v1/tasks/my%2Ffirst%20task"},
-		{"/v1/secrets/token%3Fid", "/v1/secrets/token%3Fid"},
-		{"/v1/tasks?", "/v1/tasks"},
-		{"DATABASE-cluster_by_id", "DATABASE-cluster_by_id"},
-		{"http://[::1%zz?token=private-token", ""},
-		{"https:private-pass@example.org", ""},
-	} {
-		var out bytes.Buffer
-		event := AuditPayload{ObjectLocation: tt.uri, Data: AuditRequestData{RequestUri: tt.uri}}
-		original := event
-		NewJSONAuditor(&out).RecordEvent(&event)
-		var entry AuditLog
-		require.NoError(t, json.Unmarshal(out.Bytes(), &entry))
-		assert.Equal(t, tt.want, entry.Payload.Data.RequestUri)
-		assert.Equal(t, tt.want, entry.Payload.ObjectLocation)
-		assert.Equal(t, original, event)
-		assert.NotContains(t, out.String(), "private-")
-	}
-}
-
-func TestNewJSONLogger(t *testing.T) {
-	var out bytes.Buffer
-	logger := NewJSONLogger(&out).With(zap.String("plugin", "webhook"))
-	logger.Info("[AUDIT] Webhook authentication", zap.String("result", "allow"), zap.String("user_id", "worker-123"))
-	logger.Info("[AUDIT] Webhook authentication", zap.String("result", "deny"), zap.Int("status", 401), zap.String("error", "denied\n\"invalid\""))
-
-	lines := strings.Split(strings.TrimSuffix(out.String(), "\n"), "\n")
-	require.Len(t, lines, 2)
-	for i, want := range []map[string]any{
-		{"level": "AUDIT", "msg": "[AUDIT] Webhook authentication", "plugin": "webhook", "result": "allow", "user_id": "worker-123"},
-		{"level": "AUDIT", "msg": "[AUDIT] Webhook authentication", "plugin": "webhook", "result": "deny", "status": float64(401), "error": "denied\n\"invalid\""},
-	} {
-		var entry map[string]any
-		require.NoError(t, json.Unmarshal([]byte(lines[i]), &entry))
-		assert.NotEmpty(t, entry["ts"])
-		delete(entry, "ts")
-		assert.Equal(t, want, entry)
-	}
-}
-
-func TestNewJSONLoggerKeepsRepeatedEvents(t *testing.T) {
-	var out bytes.Buffer
-	logger := NewJSONLogger(&out)
 	// Send enough identical events to catch Zap's default production sampling.
 	const count = 200
+	start := time.Now()
 	for range count {
-		logger.Info("[AUDIT] Worker connected")
+		auditor.RecordEvent(&payload)
 	}
-
+	end := time.Now()
+	assert.Equal(t, original, payload)
 	require.Equal(t, count, bytes.Count(out.Bytes(), []byte("\n")))
-	decoder := json.NewDecoder(&out)
-	for range count {
-		var entry map[string]string
-		require.NoError(t, decoder.Decode(&entry))
-		assert.Equal(t, "[AUDIT] Worker connected", entry["msg"])
+	ids := make(map[string]bool)
+	for line := range strings.Lines(out.String()) {
+		var entry AuditLog
+		require.NoError(t, json.Unmarshal([]byte(line), &entry))
+		event := entry.Payload
+		require.NoError(t, uuid.Validate(event.ID))
+		assert.False(t, ids[event.ID], "reused audit ID %s", event.ID)
+		ids[event.ID] = true
+		assert.WithinRange(t, event.Timestamp, start, end)
+		assert.Equal(t, time.UTC, event.Timestamp.Location())
+		assert.Empty(t, event.ActorID)
+		assert.Empty(t, event.MachineID)
+		assert.Equal(t, "failure", event.Result)
 	}
 }
 

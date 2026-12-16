@@ -19,9 +19,7 @@ package audit
 
 import (
 	"io"
-	"net/url"
 	"os"
-	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -50,7 +48,7 @@ type logAuditor struct {
 }
 
 func (l *logAuditor) RecordEvent(payload *AuditPayload) {
-	l.logger.Info("AuditEvent", zap.Any("payload", payload))
+	l.logger.Info("AuditEvent", zap.Any("payload", payload.utcCopy()))
 }
 
 // NewLogAuditor writes payloads to stdout in console format.
@@ -59,13 +57,10 @@ func NewLogAuditor() (Auditor, error) {
 	return &logAuditor{logger: newLogger(os.Stdout, zapcore.NewConsoleEncoder)}, nil
 }
 
-// NewJSONAuditor writes one [AUDIT] JSON record per event. It fills missing
-// UUIDs and UTC timestamps. Missing actors and machines default to "unknown".
-// A blank subject defaults to the actor. It strips URL credentials, queries
-// and fragments from RequestUri and ObjectLocation. Callers must supply
-// safe paths, identifiers and text.
+// NewJSONAuditor writes one unsampled JSON record per event to w.
+// It generates missing event IDs and timestamps. Callers supply redacted fields.
 func NewJSONAuditor(w io.Writer) Auditor {
-	return &jsonAuditor{logger: NewJSONLogger(w)}
+	return &jsonAuditor{logger: newLogger(w, zapcore.NewJSONEncoder)}
 }
 
 type jsonAuditor struct {
@@ -73,63 +68,33 @@ type jsonAuditor struct {
 }
 
 func (a *jsonAuditor) RecordEvent(payload *AuditPayload) {
-	a.logger.Info("[AUDIT] AuditEvent", zap.Any("payload", payload.forLog()))
+	event := payload.utcCopy()
+	if event != nil {
+		if event.ID == "" {
+			event.ID = uuid.NewString()
+		}
+		if event.Timestamp.IsZero() {
+			event.Timestamp = time.Now().UTC()
+		}
+	}
+	a.logger.Info("[AUDIT] AuditEvent", zap.Any("payload", event))
 }
 
-func (p *AuditPayload) forLog() *AuditPayload {
+func (p *AuditPayload) utcCopy() *AuditPayload {
 	if p == nil {
 		return nil
 	}
 	event := *p
-	if event.ID == "" {
-		event.ID = uuid.NewString()
-	}
-	if event.Timestamp.IsZero() {
-		event.Timestamp = time.Now().UTC()
-	}
-	if event.MachineID == "" {
-		event.MachineID = "unknown"
-	}
-	if strings.TrimSpace(event.ActorID) == "" {
-		event.ActorID = "unknown"
-	}
-	if strings.TrimSpace(event.SubjectID) == "" {
-		event.SubjectID = event.ActorID
-	}
-	event.Data.RequestUri = auditURI(event.Data.RequestUri)
-	event.ObjectLocation = auditURI(event.ObjectLocation)
+	event.Timestamp = event.Timestamp.UTC()
 	return &event
-}
-
-func auditURI(raw string) string {
-	if raw == "" {
-		return ""
-	}
-	u, err := url.Parse(raw)
-	// Object locations can be resource URNs. Other opaque URIs may hide credentials.
-	if err != nil || (u.Opaque != "" && u.Scheme != "urn") {
-		return ""
-	}
-	u.User = nil
-	// A literal space makes URL.String ignore RawPath and turn %2F into /.
-	u.RawPath = strings.ReplaceAll(u.RawPath, " ", "%20")
-	u.RawQuery = ""
-	u.ForceQuery = false
-	u.Fragment = ""
-	u.RawFragment = ""
-	return u.String()
-}
-
-// NewJSONLogger writes one JSON line per Info call with level AUDIT.
-// Callers supply the message and fields, including any redaction.
-func NewJSONLogger(w io.Writer) *zap.Logger {
-	return newLogger(w, zapcore.NewJSONEncoder)
 }
 
 func newLogger(w io.Writer, newEncoder func(zapcore.EncoderConfig) zapcore.Encoder) *zap.Logger {
 	cfg := zap.NewProductionEncoderConfig()
 	cfg.EncodeLevel = AuditLevelEncoder
-	cfg.EncodeTime = zapcore.ISO8601TimeEncoder
+	cfg.EncodeTime = func(t time.Time, enc zapcore.PrimitiveArrayEncoder) {
+		zapcore.ISO8601TimeEncoder(t.UTC(), enc)
+	}
 	cfg.EncodeDuration = zapcore.MillisDurationEncoder
 	sink := zapcore.Lock(zapcore.AddSync(w))
 	return zap.New(zapcore.NewCore(newEncoder(cfg), sink, zapcore.InfoLevel))
