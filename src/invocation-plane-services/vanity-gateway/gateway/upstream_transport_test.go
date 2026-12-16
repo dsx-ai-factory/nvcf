@@ -437,7 +437,9 @@ func forEachEarlyAnswer(t *testing.T, test func(t *testing.T, answer resetAnswer
 // heldAnswerOutcome sends one upload on a new transport whose reads hand over
 // the upstream's answer only once the upload's write has started to hold its
 // error, and says whether the 413 arrived whole. Go's client returns the
-// write error and drops the answer in that order (golang/go#11745).
+// write error and drops the answer in that order (golang/go#11745). If no
+// write is held within 5 seconds, the reads go on, and a 413 that then
+// arrives fails the test: that try did not force the order.
 func heldAnswerOutcome(t *testing.T, method, url string, chunked bool, want string) string {
 	t.Helper()
 	transport := newUpstreamTransport()
@@ -445,14 +447,22 @@ func heldAnswerOutcome(t *testing.T, method, url string, chunked bool, want stri
 	held := signalHolds(transport)
 	openGate := gateReads(transport)
 	t.Cleanup(openGate)
+	heldFirst := make(chan bool, 1)
 	go func() {
 		select {
 		case <-held:
+			heldFirst <- true
 		case <-time.After(5 * time.Second):
+			heldFirst <- false
 		}
 		openGate()
 	}()
-	return earlyAnswerOutcome(t, &http.Client{Transport: transport}, method, url, chunked, want)
+	outcome := earlyAnswerOutcome(t, &http.Client{Transport: transport}, method, url, chunked, want)
+	// A 413 is read only after the gate opens, so heldFirst is already set.
+	if outcome == relayed && !<-heldFirst {
+		t.Fatal("the 413 was read before the upload's write was held, so this try did not force the order that loses it")
+	}
+	return outcome
 }
 
 // TestUpstreamTransportRelaysEarlyAnswerAfterReset covers an upstream that
