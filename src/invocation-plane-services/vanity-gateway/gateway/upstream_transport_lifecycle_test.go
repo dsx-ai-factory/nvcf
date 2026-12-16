@@ -20,6 +20,7 @@ package gateway
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -31,8 +32,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel"
+	otelprom "go.opentelemetry.io/otel/exporters/prometheus"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 )
 
 // trackedBody is a request body that reports when the transport closes it,
@@ -385,4 +391,213 @@ func TestUpstreamTransportReusesConnectionsAroundReset(t *testing.T) {
 	ok()
 	ok()
 	assert.EqualValues(t, 2, upstream.accepted.Load(), "the reset connection is replaced once")
+}
+
+// installHeldWriteMetrics points the held write metrics at reader. Connections
+// made after it count on reader.
+func installHeldWriteMetrics(t *testing.T, reader sdkmetric.Reader) {
+	t.Helper()
+	provider := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
+	previousProvider := otel.GetMeterProvider()
+	previousMetrics := heldWriteMetricsRef.Load()
+	otel.SetMeterProvider(provider)
+	t.Cleanup(func() {
+		heldWriteMetricsRef.Store(previousMetrics)
+		otel.SetMeterProvider(previousProvider)
+		require.NoError(t, provider.Shutdown(context.Background()))
+	})
+	require.NoError(t, setupHeldWriteMetrics())
+}
+
+// heldWriteCounts reads the held write counter by reason, and the number of
+// writes held now under "active".
+func heldWriteCounts(t *testing.T, reader *sdkmetric.ManualReader) map[string]int64 {
+	t.Helper()
+	var resourceMetrics metricdata.ResourceMetrics
+	require.NoError(t, reader.Collect(context.Background(), &resourceMetrics))
+	counts := map[string]int64{}
+	for _, scopeMetrics := range resourceMetrics.ScopeMetrics {
+		for _, metric := range scopeMetrics.Metrics {
+			sum, ok := metric.Data.(metricdata.Sum[int64])
+			if !ok {
+				continue
+			}
+			switch metric.Name {
+			case heldWritesMetricName:
+				for _, point := range sum.DataPoints {
+					reason, ok := point.Attributes.Value(heldWriteReasonLabel)
+					require.True(t, ok)
+					counts[reason.AsString()] = point.Value
+				}
+			case heldWritesActiveMetricName:
+				require.Len(t, sum.DataPoints, 1)
+				counts["active"] = sum.DataPoints[0].Value
+			}
+		}
+	}
+	return counts
+}
+
+func TestHeldWriteMetricsExistAtZeroBeforeAnyHold(t *testing.T) {
+	reader := sdkmetric.NewManualReader()
+	installHeldWriteMetrics(t, reader)
+
+	require.Equal(t, map[string]int64{heldWriteReasonReadEnd: 0, heldWriteReasonClose: 0, "active": 0}, heldWriteCounts(t, reader))
+}
+
+func TestHeldWriteMetricsPrometheusExposition(t *testing.T) {
+	registry := prometheus.NewRegistry()
+	exporter, err := otelprom.New(otelprom.WithRegisterer(registry))
+	require.NoError(t, err)
+	installHeldWriteMetrics(t, exporter)
+
+	families, err := registry.Gather()
+	require.NoError(t, err)
+	byName := map[string]float64{}
+	for _, family := range families {
+		if family.GetName() == "target_info" {
+			continue
+		}
+		for _, metric := range family.Metric {
+			switch {
+			case metric.Counter != nil:
+				reason := ""
+				for _, label := range metric.Label {
+					if label.GetName() == heldWriteReasonLabel {
+						reason = label.GetValue()
+					}
+				}
+				byName[family.GetName()+"/"+reason] = metric.Counter.GetValue()
+			case metric.Gauge != nil:
+				byName[family.GetName()] = metric.Gauge.GetValue()
+			}
+		}
+	}
+	require.Equal(t, map[string]float64{
+		"nvcf_vanity_gateway_upstream_held_writes_total/read_end": 0,
+		"nvcf_vanity_gateway_upstream_held_writes_total/close":    0,
+		"nvcf_vanity_gateway_upstream_held_writes_active":         0,
+	}, byName)
+}
+
+// dialResetByPeer returns a connection whose peer has reset it.
+func dialResetByPeer(t *testing.T) *resetHoldConn {
+	t.Helper()
+	ln, err := net.ListenTCP("tcp", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	require.NoError(t, err)
+	defer ln.Close()
+	tcp, err := net.DialTCP("tcp", nil, ln.Addr().(*net.TCPAddr))
+	require.NoError(t, err)
+	peer, err := ln.AcceptTCP()
+	require.NoError(t, err)
+	require.NoError(t, peer.SetLinger(0))
+	require.NoError(t, peer.Close())
+	conn := newResetHoldConn(tcp)
+	t.Cleanup(func() { _ = conn.Close() })
+	return conn
+}
+
+// readToEnd reads conn until a read fails, and checks it got the end and not
+// its deadline.
+func readToEnd(t *testing.T, conn net.Conn) {
+	t.Helper()
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(5*time.Second)))
+	buf := make([]byte, 1024)
+	for {
+		if _, err := conn.Read(buf); err != nil {
+			var netErr net.Error
+			require.False(t, errors.As(err, &netErr) && netErr.Timeout(), "the read hit its deadline: %v", err)
+			return
+		}
+	}
+}
+
+// TestResetHoldConnCountsHeldWrites checks that a held write shows in the
+// gauge while it is held and is counted by how its hold ended.
+func TestResetHoldConnCountsHeldWrites(t *testing.T) {
+	skipWithoutSocketState(t)
+	for _, tc := range []struct {
+		name      string
+		readFirst bool
+		// inHold runs inside the hold, before it waits for its release.
+		inHold  func(conn *resetHoldConn) error
+		release func(t *testing.T, conn *resetHoldConn)
+		reason  string
+	}{
+		{
+			name:    "the reader gets the end",
+			release: func(t *testing.T, conn *resetHoldConn) { readToEnd(t, conn) },
+			reason:  heldWriteReasonReadEnd,
+		},
+		{
+			name:    "the owner closes the connection",
+			release: func(t *testing.T, conn *resetHoldConn) { require.NoError(t, conn.Close()) },
+			reason:  heldWriteReasonClose,
+		},
+		{
+			name:      "the reader got the end before the write failed",
+			readFirst: true,
+			reason:    heldWriteReasonReadEnd,
+		},
+		{
+			name: "a read fails after the owner closed the connection",
+			inHold: func(conn *resetHoldConn) error {
+				if err := conn.Close(); err != nil {
+					return err
+				}
+				if _, err := conn.Read(make([]byte, 1)); !errors.Is(err, net.ErrClosed) {
+					return fmt.Errorf("the read after close returned %v", err)
+				}
+				return nil
+			},
+			reason: heldWriteReasonClose,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reader := sdkmetric.NewManualReader()
+			installHeldWriteMetrics(t, reader)
+			conn := dialResetByPeer(t)
+			held := make(chan struct{}, 1)
+			inHold := make(chan error, 1)
+			conn.holding = func() {
+				if tc.inHold != nil {
+					inHold <- tc.inHold(conn)
+				}
+				select {
+				case held <- struct{}{}:
+				default:
+				}
+			}
+			if tc.readFirst {
+				readToEnd(t, conn)
+			}
+
+			written := writeUntilError(conn)
+			if tc.release != nil {
+				requireHeld(t, held, written)
+				require.Equal(t, map[string]int64{heldWriteReasonReadEnd: 0, heldWriteReasonClose: 0, "active": 1}, heldWriteCounts(t, reader))
+				tc.release(t, conn)
+			}
+			select {
+			case err := <-written:
+				require.True(t, errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE), "the write failed with %v", err)
+			case <-time.After(5 * time.Second):
+				t.Fatal("the write did not return")
+			}
+			if tc.inHold != nil {
+				// The hook runs before the write returns, so its result is
+				// already here if the write was held.
+				select {
+				case err := <-inHold:
+					require.NoError(t, err)
+				default:
+					t.Fatal("the write returned without being held")
+				}
+			}
+
+			want := map[string]int64{heldWriteReasonReadEnd: 0, heldWriteReasonClose: 0, "active": 0}
+			want[tc.reason] = 1
+			require.Equal(t, want, heldWriteCounts(t, reader))
+		})
+	}
 }

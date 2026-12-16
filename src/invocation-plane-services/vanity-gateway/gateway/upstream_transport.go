@@ -21,12 +21,19 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
+
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	otelmetric "go.opentelemetry.io/otel/metric"
+	metricnoop "go.opentelemetry.io/otel/metric/noop"
 )
 
 // newUpstreamTransport returns the transport for every upstream the gateway
@@ -123,10 +130,18 @@ type resetHoldConn struct {
 	readOnce  sync.Once
 	closed    chan struct{}
 	closeOnce sync.Once
+	// firstEnd records which came first, the reader getting the end or the
+	// owner closing the connection. Each claims it before it signals, so a
+	// released hold sees the winner, and a read that fails because of the
+	// close cannot claim it.
+	firstEnd atomic.Int32
 
 	// holding, when set, is called as a write starts to hold its error.
 	// Tests use it to act while the hold is in place.
 	holding func()
+	// metrics are the instruments set up when the connection was made, so
+	// each hold starts and ends on the same ones.
+	metrics *heldWriteMetrics
 }
 
 func newResetHoldConn(tcp *net.TCPConn) *resetHoldConn {
@@ -135,12 +150,63 @@ func newResetHoldConn(tcp *net.TCPConn) *resetHoldConn {
 		tcp:       tcp,
 		readEnded: make(chan struct{}),
 		closed:    make(chan struct{}),
+		metrics:   heldWriteMetricsRef.Load(),
 	}
+}
+
+// A held write is counted when its hold ends, by what came first: read_end
+// when the connection's reader got the end of what the upstream sent, close
+// when the connection was closed before that.
+const (
+	heldWritesMetricName       = "nvcf_vanity_gateway_upstream_held_writes"
+	heldWritesActiveMetricName = "nvcf_vanity_gateway_upstream_held_writes_active"
+	heldWriteReasonLabel       = "reason"
+	heldWriteReasonReadEnd     = "read_end"
+	heldWriteReasonClose       = "close"
+)
+
+// Values of resetHoldConn.firstEnd.
+const (
+	endedByRead int32 = iota + 1
+	endedByClose
+)
+
+type heldWriteMetrics struct {
+	ended  otelmetric.Int64Counter
+	active otelmetric.Int64UpDownCounter
+}
+
+var heldWriteMetricsRef atomic.Pointer[heldWriteMetrics]
+
+func init() {
+	heldWriteMetricsRef.Store(&heldWriteMetrics{ended: metricnoop.Int64Counter{}, active: metricnoop.Int64UpDownCounter{}})
+}
+
+func setupHeldWriteMetrics() error {
+	meter := otel.GetMeterProvider().Meter(shadowMetricsScope)
+	ended, err := meter.Int64Counter(heldWritesMetricName,
+		otelmetric.WithDescription("Writes to an upstream connection whose reset error was held, by what came first: "+
+			"read_end when the gateway read to the end of what the upstream sent, close when it closed the connection before that."))
+	if err != nil {
+		return fmt.Errorf("create held upstream writes counter: %w", err)
+	}
+	active, err := meter.Int64UpDownCounter(heldWritesActiveMetricName,
+		otelmetric.WithDescription("Writes to an upstream connection whose reset error is held now."))
+	if err != nil {
+		return fmt.Errorf("create active held upstream writes gauge: %w", err)
+	}
+	for _, reason := range []string{heldWriteReasonReadEnd, heldWriteReasonClose} {
+		ended.Add(context.Background(), 0, otelmetric.WithAttributes(attribute.String(heldWriteReasonLabel, reason)))
+	}
+	active.Add(context.Background(), 0)
+	heldWriteMetricsRef.Store(&heldWriteMetrics{ended: ended, active: active})
+	return nil
 }
 
 func (c *resetHoldConn) Read(p []byte) (int, error) {
 	n, err := c.Conn.Read(p)
 	if err != nil {
+		c.firstEnd.CompareAndSwap(0, endedByRead)
 		c.readOnce.Do(func() { close(c.readEnded) })
 	}
 	return n, err
@@ -165,6 +231,7 @@ func (c *resetHoldConn) ReadFrom(r io.Reader) (int64, error) {
 }
 
 func (c *resetHoldConn) Close() error {
+	c.firstEnd.CompareAndSwap(0, endedByClose)
 	c.closeOnce.Do(func() { close(c.closed) })
 	return c.Conn.Close()
 }
@@ -182,6 +249,8 @@ func (c *resetHoldConn) holdReset(err error) {
 	if closed, checkErr := tcpSocketClosed(c.tcp); checkErr != nil || !closed {
 		return
 	}
+	ctx := context.Background()
+	c.metrics.active.Add(ctx, 1)
 	if c.holding != nil {
 		c.holding()
 	}
@@ -189,6 +258,12 @@ func (c *resetHoldConn) holdReset(err error) {
 	case <-c.readEnded:
 	case <-c.closed:
 	}
+	reason := heldWriteReasonClose
+	if c.firstEnd.Load() == endedByRead {
+		reason = heldWriteReasonReadEnd
+	}
+	c.metrics.active.Add(ctx, -1)
+	c.metrics.ended.Add(ctx, 1, otelmetric.WithAttributes(attribute.String(heldWriteReasonLabel, reason)))
 }
 
 // bodyErrorReader records an error from reading the request body, so ReadFrom
