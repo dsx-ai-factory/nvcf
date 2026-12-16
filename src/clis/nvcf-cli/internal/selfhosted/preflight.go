@@ -132,6 +132,11 @@ func checkBinary(ctx context.Context, s BinarySpec) CheckResult {
 		HintURL:  s.HintURL,
 	}
 	path, err := s.LookPath(s.Name)
+	if errors.Is(err, errWritablePinnedTool) {
+		r.Message = err.Error()
+		r.Err = err
+		return r
+	}
 	if err != nil || path == "" {
 		r.Message = s.Name + " not found on PATH"
 		return r
@@ -319,96 +324,61 @@ func DefaultToolsWithPreferredDir(preferredDir string) []BinarySpec {
 
 func preferredDirLookPath(preferredDir string, fallback func(string) (string, error)) func(string) (string, error) {
 	return func(name string) (string, error) {
-		if resolved, ok := usablePreferredBinary(preferredDir, filepath.Join(preferredDir, name)); ok {
-			return resolved, nil
+		candidate := filepath.Join(preferredDir, name)
+		ok, err := usablePreferredBinary(preferredDir, candidate)
+		if err != nil {
+			return "", err
+		}
+		if ok {
+			return candidate, nil
 		}
 		return fallback(name)
 	}
 }
 
-// writableByOthers is the group and world write permission.
-const writableByOthers = 0o022
+// errWritablePinnedTool marks a stack-pinned tool that any local user can
+// modify. Preflight reports it instead of falling back to PATH: when the
+// stack's bin/ is on PATH, as in the stack Makefile's development mode, the
+// fallback and the install would run the same file.
+var errWritablePinnedTool = errors.New("is writable by any local user")
 
-// preferredToolOwnerOK reports whether a preferred tool or a directory above it
-// has an owner no other local user can act as. Tests replace it to simulate
-// files owned by another user.
-var preferredToolOwnerOK = ownedBySelfOrRoot
-
-// usablePreferredBinary returns the file candidate resolves to and reports
-// whether it is an executable regular file inside preferredDir that no other
-// local user can replace. Callers run the resolved path, so symlinks that the
-// check followed are not followed again. The file and every directory checked
-// must belong to the current user or root. The file and every directory from
-// bin/ down to it must not be group- or world-writable. Every directory above
-// bin/, up to the root, must not let another user replace an entry: group- or
-// world-writable is allowed only with the sticky bit, as on /tmp. Otherwise
-// preflight falls back to the host PATH rather than executing it.
-func usablePreferredBinary(preferredDir, candidate string) (string, bool) {
-	absDir, err := filepath.Abs(preferredDir)
-	if err != nil {
-		return "", false
-	}
-	dirInfo, err := os.Stat(absDir)
+// usablePreferredBinary reports whether candidate is the stack-pinned tool:
+// an executable regular file that resolves inside preferredDir. A missing
+// file, a non-executable one, or a symlink that leads outside preferredDir is
+// not the pinned tool, so preflight uses the tool on PATH. A pinned tool that
+// is world-writable, or sits in a world-writable preferredDir, is an error.
+func usablePreferredBinary(preferredDir, candidate string) (bool, error) {
+	dirInfo, err := os.Stat(preferredDir)
 	if err != nil || !dirInfo.IsDir() {
-		return "", false
+		return false, nil
 	}
-	resolvedDir, err := filepath.EvalSymlinks(absDir)
+	resolvedDir, err := filepath.EvalSymlinks(preferredDir)
 	if err != nil {
-		return "", false
+		return false, nil
 	}
-	absCandidate, err := filepath.Abs(candidate)
+	resolved, err := filepath.EvalSymlinks(candidate)
 	if err != nil {
-		return "", false
-	}
-	resolved, err := filepath.EvalSymlinks(absCandidate)
-	if err != nil {
-		return "", false
+		return false, nil
 	}
 	rel, err := filepath.Rel(resolvedDir, resolved)
 	if err != nil || !filepath.IsLocal(rel) {
-		return "", false
+		return false, nil
 	}
 	info, err := os.Stat(resolved)
-	if err != nil || !info.Mode().IsRegular() {
-		return "", false
+	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0o111 == 0 {
+		return false, nil
 	}
-	perm := info.Mode().Perm()
-	if perm&0o111 == 0 || perm&writableByOthers != 0 || !preferredToolOwnerOK(info) {
-		return "", false
+	for _, p := range []struct {
+		path string
+		mode os.FileMode
+	}{{preferredDir, dirInfo.Mode()}, {candidate, info.Mode()}} {
+		if p.mode.Perm()&0o002 != 0 {
+			name := filepath.Base(candidate)
+			return false, fmt.Errorf("stack-pinned %s: %s %w; run chmod o-w %s, or delete the stack's bin/%s to use %s from PATH",
+				name, p.path, errWritablePinnedTool, p.path, name, name)
+		}
 	}
-	if !safeDirChain(filepath.Dir(resolved), resolvedDir) || !safeDirChain(absDir, absDir) {
-		return "", false
-	}
-	return resolved, true
-}
-
-// safeDirChain walks from dir up to the root. Every directory must belong to
-// the current user or root. Directories at or below binDir must not be group-
-// or world-writable; directories above it may be only with the sticky bit,
-// which stops other users from replacing entries.
-func safeDirChain(dir, binDir string) bool {
-	for {
-		info, err := os.Stat(dir)
-		if err != nil {
-			return false
-		}
-		if !preferredToolOwnerOK(info) {
-			return false
-		}
-		mode := info.Mode()
-		if mode.Perm()&writableByOthers != 0 {
-			rel, err := filepath.Rel(binDir, dir)
-			insideBin := err == nil && filepath.IsLocal(rel)
-			if insideBin || mode&os.ModeSticky == 0 {
-				return false
-			}
-		}
-		parent := filepath.Dir(dir)
-		if parent == dir {
-			return true
-		}
-		dir = parent
-	}
+	return true, nil
 }
 
 // Role selects which subset of pre-flight checks runs. Roles are not mutually

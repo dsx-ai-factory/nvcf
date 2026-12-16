@@ -25,7 +25,6 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -218,156 +217,114 @@ func TestDefaultToolsWithPreferredDirUsesPinnedBinary(t *testing.T) {
 	require.NotNil(t, helm.LookPath)
 	path, err := helm.LookPath("helm")
 	require.NoError(t, err)
-	assert.Equal(t, realPath(t, pinnedHelm), path)
+	assert.Equal(t, pinnedHelm, path)
 }
 
-// realPath resolves symlinks, such as /var to /private/var on macOS, the way
-// the preferred-dir lookup does before returning the path it runs.
-func realPath(t *testing.T, path string) string {
-	t.Helper()
-	resolved, err := filepath.EvalSymlinks(path)
-	require.NoError(t, err)
-	return resolved
-}
-
-func TestDefaultToolsWithPreferredDirRejectsUnsafeBinaries(t *testing.T) {
-	// A safe helm on PATH, so a rejected candidate must select it.
+func TestDefaultToolsWithPreferredDirSelection(t *testing.T) {
+	// A helm on PATH, which a candidate that is not the pinned tool selects.
 	fallbackDir := t.TempDir()
 	fallbackHelm := filepath.Join(fallbackDir, "helm")
 	require.NoError(t, os.WriteFile(fallbackHelm, []byte("#!/bin/sh\n"), 0o755))
 	t.Setenv("PATH", fallbackDir)
 
-	helmLookPath := func(t *testing.T, binDir string) string {
+	helmLookPath := func(t *testing.T, binDir string) (string, error) {
 		t.Helper()
 		for _, tool := range DefaultToolsWithPreferredDir(binDir) {
 			if tool.Name == "helm" {
-				path, err := tool.LookPath("helm")
-				require.NoError(t, err)
-				return path
+				return tool.LookPath("helm")
 			}
 		}
 		t.Fatal("helm tool spec not found")
-		return ""
+		return "", nil
+	}
+	newBin := func(t *testing.T, mode os.FileMode) (string, string) {
+		t.Helper()
+		binDir := t.TempDir()
+		helm := filepath.Join(binDir, "helm")
+		require.NoError(t, os.WriteFile(helm, []byte("#!/bin/sh\n"), 0o755))
+		require.NoError(t, os.Chmod(helm, mode))
+		return binDir, helm
 	}
 
-	t.Run("world_writable_binary", func(t *testing.T) {
-		binDir := t.TempDir()
-		helm := filepath.Join(binDir, "helm")
-		require.NoError(t, os.WriteFile(helm, []byte("#!/bin/sh\n"), 0o755))
-		require.NoError(t, os.Chmod(helm, 0o777))
-		assert.Equal(t, fallbackHelm, helmLookPath(t, binDir))
+	t.Run("world_writable_binary_is_an_error", func(t *testing.T) {
+		binDir, helm := newBin(t, 0o777)
+		_, err := helmLookPath(t, binDir)
+		require.ErrorIs(t, err, errWritablePinnedTool)
+		assert.Contains(t, err.Error(), "chmod o-w "+helm)
 	})
 
-	t.Run("world_writable_directory", func(t *testing.T) {
-		binDir := t.TempDir()
-		helm := filepath.Join(binDir, "helm")
-		require.NoError(t, os.WriteFile(helm, []byte("#!/bin/sh\n"), 0o755))
+	t.Run("world_writable_directory_is_an_error", func(t *testing.T) {
+		binDir, _ := newBin(t, 0o755)
 		require.NoError(t, os.Chmod(binDir, 0o777))
-		assert.Equal(t, fallbackHelm, helmLookPath(t, binDir))
+		_, err := helmLookPath(t, binDir)
+		require.ErrorIs(t, err, errWritablePinnedTool)
+		assert.Contains(t, err.Error(), "chmod o-w "+binDir)
 	})
 
-	t.Run("group_writable_binary", func(t *testing.T) {
-		binDir := t.TempDir()
-		helm := filepath.Join(binDir, "helm")
-		require.NoError(t, os.WriteFile(helm, []byte("#!/bin/sh\n"), 0o755))
-		require.NoError(t, os.Chmod(helm, 0o775))
-		assert.Equal(t, fallbackHelm, helmLookPath(t, binDir))
-	})
-
-	t.Run("group_writable_directory", func(t *testing.T) {
-		binDir := t.TempDir()
-		helm := filepath.Join(binDir, "helm")
-		require.NoError(t, os.WriteFile(helm, []byte("#!/bin/sh\n"), 0o755))
+	t.Run("group_writable_binary_is_used", func(t *testing.T) {
+		binDir, helm := newBin(t, 0o775)
 		require.NoError(t, os.Chmod(binDir, 0o775))
-		assert.Equal(t, fallbackHelm, helmLookPath(t, binDir))
+		path, err := helmLookPath(t, binDir)
+		require.NoError(t, err)
+		assert.Equal(t, helm, path)
 	})
 
-	// newStackBin creates <tmp>/stack/bin with a safe helm and returns the
-	// stack and bin directories.
-	newStackBin := func(t *testing.T) (string, string) {
-		t.Helper()
-		stack := filepath.Join(t.TempDir(), "stack")
-		binDir := filepath.Join(stack, "bin")
-		require.NoError(t, os.MkdirAll(binDir, 0o755))
-		require.NoError(t, os.WriteFile(filepath.Join(binDir, "helm"), []byte("#!/bin/sh\n"), 0o755))
-		return stack, binDir
-	}
-
-	t.Run("group_writable_parent_of_bin", func(t *testing.T) {
-		stack, binDir := newStackBin(t)
-		require.NoError(t, os.Chmod(stack, 0o775))
-		assert.Equal(t, fallbackHelm, helmLookPath(t, binDir))
+	t.Run("not_executable_uses_path", func(t *testing.T) {
+		binDir, _ := newBin(t, 0o644)
+		path, err := helmLookPath(t, binDir)
+		require.NoError(t, err)
+		assert.Equal(t, fallbackHelm, path)
 	})
 
-	t.Run("sticky_world_writable_parent_of_bin", func(t *testing.T) {
-		stack, binDir := newStackBin(t)
-		require.NoError(t, os.Chmod(stack, 0o777|os.ModeSticky))
-		assert.Equal(t, realPath(t, filepath.Join(binDir, "helm")), helmLookPath(t, binDir))
+	t.Run("missing_uses_path", func(t *testing.T) {
+		path, err := helmLookPath(t, t.TempDir())
+		require.NoError(t, err)
+		assert.Equal(t, fallbackHelm, path)
 	})
 
-	t.Run("group_writable_directory_inside_bin", func(t *testing.T) {
-		_, binDir := newStackBin(t)
-		sub := filepath.Join(binDir, "versions")
-		require.NoError(t, os.Mkdir(sub, 0o755))
-		require.NoError(t, os.WriteFile(filepath.Join(sub, "helm-3.16.0"), []byte("#!/bin/sh\n"), 0o755))
-		require.NoError(t, os.Remove(filepath.Join(binDir, "helm")))
-		require.NoError(t, os.Symlink(filepath.Join("versions", "helm-3.16.0"), filepath.Join(binDir, "helm")))
-		require.Equal(t, realPath(t, filepath.Join(sub, "helm-3.16.0")), helmLookPath(t, binDir), "a safe internal symlink is used")
-		require.NoError(t, os.Chmod(sub, 0o775))
-		assert.Equal(t, fallbackHelm, helmLookPath(t, binDir))
-	})
-
-	ownedByAnotherUser := func(t *testing.T, path string) {
-		t.Helper()
-		target := realPath(t, path)
-		previous := preferredToolOwnerOK
-		preferredToolOwnerOK = func(info os.FileInfo) bool {
-			return info.Name() != filepath.Base(target) && previous(info)
-		}
-		t.Cleanup(func() { preferredToolOwnerOK = previous })
-	}
-
-	t.Run("binary_owned_by_another_user", func(t *testing.T) {
-		_, binDir := newStackBin(t)
-		ownedByAnotherUser(t, filepath.Join(binDir, "helm"))
-		assert.Equal(t, fallbackHelm, helmLookPath(t, binDir))
-	})
-
-	t.Run("parent_of_bin_owned_by_another_user", func(t *testing.T) {
-		stack, binDir := newStackBin(t)
-		ownedByAnotherUser(t, stack)
-		assert.Equal(t, fallbackHelm, helmLookPath(t, binDir))
-	})
-
-	t.Run("symlink_outside_directory", func(t *testing.T) {
+	t.Run("symlink_outside_directory_uses_path", func(t *testing.T) {
 		outside := filepath.Join(t.TempDir(), "helm")
 		require.NoError(t, os.WriteFile(outside, []byte("#!/bin/sh\n"), 0o755))
 		binDir := t.TempDir()
-		helm := filepath.Join(binDir, "helm")
-		require.NoError(t, os.Symlink(outside, helm))
-		assert.Equal(t, fallbackHelm, helmLookPath(t, binDir))
+		require.NoError(t, os.Symlink(outside, filepath.Join(binDir, "helm")))
+		path, err := helmLookPath(t, binDir)
+		require.NoError(t, err)
+		assert.Equal(t, fallbackHelm, path)
 	})
 
-	t.Run("symlink_inside_directory", func(t *testing.T) {
+	t.Run("symlink_inside_directory_is_used", func(t *testing.T) {
 		binDir := t.TempDir()
 		require.NoError(t, os.WriteFile(filepath.Join(binDir, "helm-3.16.0"), []byte("#!/bin/sh\n"), 0o755))
 		helm := filepath.Join(binDir, "helm")
 		require.NoError(t, os.Symlink("helm-3.16.0", helm))
-		assert.Equal(t, realPath(t, filepath.Join(binDir, "helm-3.16.0")), helmLookPath(t, binDir))
+		path, err := helmLookPath(t, binDir)
+		require.NoError(t, err)
+		assert.Equal(t, helm, path)
 	})
+}
 
-	// The check follows bin/helm through a hop outside bin/. The lookup
-	// returns the file it checked, so running the tool does not follow the
-	// hop again, where another user could have replaced it.
-	t.Run("symlink_hop_outside_directory_runs_checked_file", func(t *testing.T) {
-		_, binDir := newStackBin(t)
-		real := filepath.Join(binDir, "helm-3.16.0")
-		require.NoError(t, os.Rename(filepath.Join(binDir, "helm"), real))
-		hop := filepath.Join(t.TempDir(), "hop")
-		require.NoError(t, os.Symlink(real, hop))
-		require.NoError(t, os.Symlink(hop, filepath.Join(binDir, "helm")))
-		assert.Equal(t, realPath(t, real), helmLookPath(t, binDir))
-	})
+func TestCheckBinaryReportsWritablePinnedTool(t *testing.T) {
+	binDir := t.TempDir()
+	helm := filepath.Join(binDir, "helm")
+	require.NoError(t, os.WriteFile(helm, []byte("#!/bin/sh\n"), 0o755))
+	require.NoError(t, os.Chmod(helm, 0o777))
+	var spec BinarySpec
+	for _, tool := range DefaultToolsWithPreferredDir(binDir) {
+		if tool.Name == "helm" {
+			spec = tool
+		}
+	}
+	probed := false
+	spec.Version = func(context.Context, string) (*semver.Version, error) {
+		probed = true
+		return semver.MustParse("3.16.0"), nil
+	}
+
+	r := checkBinary(context.Background(), spec)
+	assert.False(t, r.Passed)
+	assert.False(t, probed, "the writable tool is not run")
+	require.ErrorIs(t, r.Err, errWritablePinnedTool)
+	assert.Contains(t, r.Message, "chmod o-w "+helm)
 }
 
 // captureSink records all emitted events for assertion in tests.
@@ -1453,16 +1410,4 @@ func TestPreflightRoleNames(t *testing.T) {
 	} {
 		assert.Equal(t, row.name, row.role.String())
 	}
-}
-
-func TestOwnedBySelfOrRoot(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("Windows files carry no Unix owner")
-	}
-	info, err := os.Stat(t.TempDir())
-	require.NoError(t, err)
-	assert.True(t, ownedBySelfOrRoot(info), "a directory the test created")
-	root, err := os.Stat("/")
-	require.NoError(t, err)
-	assert.True(t, ownedBySelfOrRoot(root), "a root-owned directory")
 }
