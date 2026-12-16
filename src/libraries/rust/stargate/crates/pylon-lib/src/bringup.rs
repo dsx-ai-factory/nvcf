@@ -2583,6 +2583,15 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn canary_usage_without_a_generated_delta_passes() {
+        // The canary accepts the backend's usage count as output, as it did
+        // before for usage at or below max_tokens.
+        send_test_canary(vec![usage_event("", 8)], CanaryEnd::Done)
+            .await
+            .expect("positive usage without a generated delta should pass");
+    }
+
+    #[tokio::test]
     async fn canary_eof_after_estimate_overshoot_is_an_invalid_response() {
         let error = send_test_canary(vec![reasoning_event(&estimated_tokens(9))], CanaryEnd::Eof)
             .await
