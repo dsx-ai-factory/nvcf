@@ -555,6 +555,38 @@ async fn registration_cluster_generation_tracks_overlap_and_final_retirement() {
 }
 
 #[tokio::test]
+async fn replaced_registration_stays_replaceable_after_a_late_update() {
+    let scenario = RegistrationScenario::new(Some("rk-late-update"));
+    let registrations = &scenario.state.registrations;
+    let identity = RegistrationIdentity {
+        inference_server_id: "inst-late-update".to_string(),
+        cluster_id: "cluster-late-update".to_string(),
+        inference_server_url: "quic://127.0.0.1:1111".to_string(),
+        routing_key: scenario.routing_key.clone(),
+        reverse_tunnel: false,
+    };
+    let quiet = Duration::from_secs(1);
+    let started = Instant::now();
+    let old = registrations
+        .begin_replaceable_registration(&identity, Some(quiet), started)
+        .unwrap();
+    let replacing_at = started + quiet;
+    assert!(matches!(
+        registrations.begin_replaceable_registration(&identity, Some(quiet), replacing_at),
+        Err(BeginRegistrationError::Replacing)
+    ));
+
+    // An update the old stream sent before it saw the stop must not turn the
+    // new stream's retry into a duplicate.
+    old.generation().note_update(replacing_at);
+    assert!(matches!(
+        registrations.begin_replaceable_registration(&identity, Some(quiet), replacing_at),
+        Err(BeginRegistrationError::Replacing)
+    ));
+    scenario.state.end_registration(old).await;
+}
+
+#[tokio::test]
 async fn stale_registration_cleanup_cannot_remove_replacement_route() {
     assert_stale_cleanup_preserves_replacement(
         "rk-reused-generation",

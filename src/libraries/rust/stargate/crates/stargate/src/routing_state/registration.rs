@@ -417,11 +417,14 @@ impl RegistrationMembership {
                 // A reset that reaches Pylon but not the router leaves the old
                 // stream open here. Its missed heartbeats tell it apart from a
                 // second live worker with the same id, which is still rejected.
+                // Once replaced, it stays replaceable until its session ends,
+                // even if a late update arrives meanwhile.
                 if may_replace
                     && existing.identity.routing_key == identity.routing_key
-                    && existing
-                        .replaceable_after
-                        .is_some_and(|replaceable_after| quiet_for >= replaceable_after)
+                    && (existing.was_replaced()
+                        || existing
+                            .replaceable_after
+                            .is_some_and(|replaceable_after| quiet_for >= replaceable_after))
                 {
                     if !existing.was_replaced() {
                         warn!(
