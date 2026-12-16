@@ -29,6 +29,7 @@ package agent
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -289,8 +290,16 @@ func runTool(cmd *exec.Cmd, args []string) (string, error) {
 				default:
 				}
 			}
+			// The result line, when the tool prints one, decides the
+			// outcome; without it (a tool that predates it) the exit
+			// status and the text do, as before.
+			res, st, why := checkToolResult(errOut.String(), err, args...)
+			if err == nil && (st == resultMalformed || st == resultValid && res.Outcome != resultOK) {
+				err = fmt.Errorf("%w: %s", errToolResult, cmp.Or(why, "outcome "+res.Outcome))
+			}
 			if err != nil {
-				return out.String(), &toolError{args: args, err: err, out: boundOutput(out.String() + errOut.String())}
+				return out.String(), &toolError{args: args, err: err, out: boundOutput(out.String() + errOut.String()),
+					result: res, resultState: st}
 			}
 			return out.String(), nil
 		case <-tick.C:
@@ -342,6 +351,9 @@ type toolError struct {
 	args []string
 	err  error
 	out  string
+	// result is the tool's result line, as resultState says.
+	result      toolResult
+	resultState resultState
 }
 
 func (e *toolError) Error() string {
@@ -400,7 +412,7 @@ func toolFailures(out string) string {
 	count := map[string]int{}
 	for _, l := range strings.Split(out, "\n") {
 		l = strings.TrimSpace(l)
-		if l == "" || !toolFailureLine.MatchString(l) {
+		if l == "" || isToolResultLine(l) || !toolFailureLine.MatchString(l) {
 			continue
 		}
 		if count[l] == 0 {
@@ -451,7 +463,12 @@ var gpushareToolRun = gpushareToolEnv
 // the caller a source to resume. A suspend whose outcome is not known is
 // reported as errSourceLeftSuspended, not as suspended: resuming a source
 // in an unknown state could do more harm than replacing it.
-func gpushareSuspend(ctx context.Context, hostPID int, pids []int, fabricDir string, log *logrus.Entry) (gpus string, suspended bool, err error) {
+//
+// syncOpen, with fabricDir, is the --sync-open of the suspend's own
+// rollback (syncOpenFor): rolled back after a release, the source holds
+// its GPU launches until every node has resumed, as its in-place resume
+// would.
+func gpushareSuspend(ctx context.Context, hostPID int, pids []int, fabricDir string, syncOpen time.Duration, log *logrus.Entry) (gpus string, suspended bool, err error) {
 	store := GPUShareStoreInContainer
 	gpus, err = gpushareToolRun(ctx, hostPID, podGPUEnv(hostPID), time.Minute, "gpus")
 	if err != nil {
@@ -461,7 +478,7 @@ func gpushareSuspend(ctx context.Context, hostPID int, pids []int, fabricDir str
 	// exists, while a subdirectory would have to be created inside the
 	// workload's mount namespace, which the agent cannot do through
 	// /proc/<pid>/root (and the tool does not create --ckpt-dir).
-	args := gpushareSuspendArgs(store, fabricDir, pids)
+	args := gpushareSuspendArgs(store, fabricDir, syncOpen, pids)
 	t0 := time.Now()
 	// The suspend runs to its end even when the capture is cancelled (its
 	// client went away, the group's driver timed out): killed half-way, it
@@ -483,23 +500,27 @@ func gpushareSuspend(ctx context.Context, hostPID int, pids []int, fabricDir str
 // its rollback did too (nvsnap-gpu-suspend.c, undo).
 const suspendRollbackFailed = "suspend failed and so did the rollback"
 
-// suspendFailure is how a failed suspend left the source. The tool rolls
-// back on any failure, so a suspend that exited left the workload as it
-// was, unless the tool says its rollback failed. A suspend that did not
-// exit (it timed out and was killed) left it in a state nobody knows. A
-// tool that never started changed nothing.
+// suspendFailure is how a failed suspend left the source. A suspend that
+// did not exit (it timed out and was killed) left it in a state nobody
+// knows. One that exited says how it left the source in its result line:
+// "resumed" (rolled back, or never touched) or another state, which the
+// caller replaces; an unreadable line is an unknown state, replaced too.
+// A tool without the line rolls back on any failure, so it left the
+// workload as it was unless its text says its rollback failed. A tool
+// that never started changed nothing.
 func suspendFailure(err error) error {
 	var ee *exec.ExitError
-	switch {
-	case !errors.As(err, &ee):
-		return err
-	case !ee.Exited():
+	hasExitErr := errors.As(err, &ee)
+	if hasExitErr && !ee.Exited() {
 		return fmt.Errorf("%w: the suspend did not finish: %w", errSourceLeftSuspended, err)
-	case strings.Contains(err.Error(), suspendRollbackFailed):
-		return fmt.Errorf("%w: the suspend's rollback failed: %w", errSourceLeftSuspended, err)
-	default:
-		return err
 	}
+	if res := sourceFromResult(err); res != nil {
+		return res
+	}
+	if hasExitErr && strings.Contains(err.Error(), suspendRollbackFailed) {
+		return fmt.Errorf("%w: the suspend's rollback failed: %w", errSourceLeftSuspended, err)
+	}
+	return err
 }
 
 // gpushareResume restores the driver state of pids, loads their saved GPU
@@ -609,11 +630,15 @@ func clockWaited(out string) time.Duration {
 const gpushareQuiesceTimeout = 2 * time.Minute
 
 // gpushareSuspendArgs builds the suspend command line. fabricDir, when set,
-// joins a multi-node session (--fabric-map, see gpushare_fabric.go).
-func gpushareSuspendArgs(store, fabricDir string, pids []int) []string {
+// joins a multi-node session (--fabric-map, see gpushare_fabric.go);
+// syncOpen goes with it only (see gpushareSuspend).
+func gpushareSuspendArgs(store, fabricDir string, syncOpen time.Duration, pids []int) []string {
 	args := []string{"--timeout-ms", strconv.FormatInt(gpushareQuiesceTimeout.Milliseconds(), 10), "--store", store, "--ckpt-dir", store}
 	if fabricDir != "" {
 		args = append(args, "--fabric-map", fabricDir)
+		if syncOpen > 0 {
+			args = append(args, "--sync-open", strconv.FormatInt(syncOpen.Milliseconds(), 10))
+		}
 	}
 	return append(append(args, "suspend"), intsToStrings(pids)...)
 }

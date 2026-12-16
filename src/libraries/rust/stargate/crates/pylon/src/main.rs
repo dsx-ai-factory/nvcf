@@ -188,6 +188,17 @@ struct Args {
         value_name = "MS"
     )]
     watch_idle_timeout_ms: u64,
+    /// Longest wait to open a stargate registration stream, or for its router
+    /// to ack an update, before reconnecting the stream. A router can take its
+    /// --reverse-tunnel-connect-timeout-ms plus 30 s to ack, so keep it above
+    /// that; 0 disables the bound
+    #[arg(
+        long,
+        default_value_t = pylon_lib::DEFAULT_REGISTRATION_ACK_TIMEOUT.as_millis() as u64,
+        env = "PYLON_REGISTRATION_ACK_TIMEOUT_MS",
+        value_name = "MS"
+    )]
+    registration_ack_timeout_ms: u64,
     /// Static auth token for registration and reverse tunnel handshake
     #[arg(long, env = "STARGATE_AUTH_TOKEN", value_name = "TOKEN")]
     auth_token: Option<String>,
@@ -326,8 +337,10 @@ struct Args {
     pylon_output_chunk_timeout_ms: u64,
     /// Longest wait for in-flight requests after SIGTERM, counted from the
     /// signal. It also bounds the window of up to 2 s that still accepts tunnel
-    /// streams and the final tunnel wait. Pylon needs up to 5 s more to stop, so set it
-    /// at least 5 s below the worker pod termination grace period
+    /// streams and the final tunnel wait, and the same drain of a router that
+    /// leaves the discovery topology, counted from when it left. Pylon needs up
+    /// to 5 s more to stop, so set it at least 5 s below the worker pod
+    /// termination grace period
     #[arg(
         long,
         default_value_t = pylon_lib::DEFAULT_SHUTDOWN_DRAIN_TIMEOUT.as_millis() as u64,
@@ -589,17 +602,22 @@ mod tests {
     }
 
     #[test]
-    fn watch_idle_timeout_declares_environment_binding() {
+    fn liveness_timeouts_declare_environment_bindings() {
         let command = <Args as clap::CommandFactory>::command();
-        let argument = command
-            .get_arguments()
-            .find(|argument| argument.get_id() == "watch_idle_timeout_ms")
-            .expect("watch idle timeout argument should exist");
+        for (id, env) in [
+            ("watch_idle_timeout_ms", "PYLON_WATCH_IDLE_TIMEOUT_MS"),
+            (
+                "registration_ack_timeout_ms",
+                "PYLON_REGISTRATION_ACK_TIMEOUT_MS",
+            ),
+        ] {
+            let argument = command
+                .get_arguments()
+                .find(|argument| argument.get_id() == id)
+                .unwrap_or_else(|| panic!("{id} argument should exist"));
 
-        assert_eq!(
-            argument.get_env(),
-            Some(std::ffi::OsStr::new("PYLON_WATCH_IDLE_TIMEOUT_MS"))
-        );
+            assert_eq!(argument.get_env(), Some(std::ffi::OsStr::new(env)), "{id}");
+        }
     }
 
     #[test]
