@@ -56,14 +56,16 @@ type Client struct {
 	instanceType            string
 	clientTimeout           time.Duration
 	sharedConfigDir         string
+	// delegatedToken is true when the credential is a mounted projected ServiceAccount
+	// token. NVCT then issues no replacement token and the client persists none.
+	delegatedToken bool
 }
 
-func CreateClient(nvctFqdn string, nvctWorkerToken string, instanceId string, taskId string, instanceType string, nvctClientTimeout time.Duration, sharedConfigDir string) (*Client, error) {
-	workerClient, err := createWorkerClient(nvctFqdn, nvctClientTimeout)
-	if err != nil {
-		return nil, err
-	}
+// DelegatedToken reports whether the client authenticates with a mounted projected ServiceAccount token. Callers that
+// attach NvctTokenProvider to their own gRPC calls pass it on, so the token is only sent over TLS.
+func (c *Client) DelegatedToken() bool { return c.delegatedToken }
 
+func CreateClient(nvctFqdn string, nvctWorkerToken string, instanceId string, taskId string, instanceType string, nvctClientTimeout time.Duration, sharedConfigDir string) (*Client, error) {
 	tokenExpiry, err := calculateAssertionTokenExpiry(nvctWorkerToken)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get token expiry: %w", err)
@@ -100,12 +102,28 @@ func CreateClient(nvctFqdn string, nvctWorkerToken string, instanceId string, ta
 		zap.L().Info("no cached token found - using environment token")
 	}
 
+	nvctTokenProvider := auth.NewSettableTokenSource(oauth2.StaticTokenSource(nvctToken))
+
+	// Prefer a mounted projected ServiceAccount Token (PSAT) over the bootstrap token
+	// when running on a self-hosted cluster with worker identity enabled.
+	delegatedToken, err := token.SelectMountedToken(nvctTokenProvider, nvctFqdn, "NVCT")
+	if err != nil {
+		return nil, err
+	}
+
+	// Dial only after the token choice, so a refused configuration opens no connection.
+	workerClient, err := createWorkerClient(nvctFqdn, nvctClientTimeout)
+	if err != nil {
+		return nil, err
+	}
+
 	return &Client{
-		Client: workerClient,
+		delegatedToken: delegatedToken,
+		Client:         workerClient,
 		regionalNvctClients: map[string]pb.WorkerClient{
 			nvctFqdn: workerClient,
 		},
-		NvctTokenProvider: auth.NewSettableTokenSource(oauth2.StaticTokenSource(nvctToken)),
+		NvctTokenProvider: nvctTokenProvider,
 		instanceId:        instanceId,
 		taskId:            taskId,
 		instanceType:      instanceType,
