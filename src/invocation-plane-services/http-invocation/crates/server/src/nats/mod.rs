@@ -327,23 +327,30 @@ impl NatsService {
             .expect("request mapping region must be configured")
     }
 
+    /// A retry after the request stream's duplicate window could store the request again or
+    /// report a stored request as unavailable, so the publish limit never exceeds the window.
+    fn cap_publish_timeout(nats_properties: &NatsProperties) -> NatsProperties {
+        let mut nats_properties = nats_properties.clone();
+        let window_ms = REQUEST_DUPLICATE_WINDOW.as_millis() as u64;
+        let retry_strategy = &mut nats_properties.retry_strategy;
+        if retry_strategy.publish_timeout_ms > window_ms {
+            tracing::warn!(
+                "publish_timeout_ms {} exceeds the request stream's {window_ms} ms duplicate window, using {window_ms} ms",
+                retry_strategy.publish_timeout_ms
+            );
+            retry_strategy.publish_timeout_ms = window_ms;
+        }
+        nats_properties
+    }
+
     pub async fn new(
         nats_properties: &NatsProperties,
         oauth2_token_endpoint: &str,
         secrets_provider: Option<Arc<SecretFileWatcher>>,
         grpc_config: &crate::settings::GrpcClientConfig,
     ) -> anyhow::Result<Self> {
+        let nats_properties = &Self::cap_publish_timeout(nats_properties);
         let invocation_region_headers = Self::invocation_region_headers(nats_properties)?;
-        let configured_publish_timeout =
-            Duration::from_millis(nats_properties.retry_strategy.publish_timeout_ms);
-        if configured_publish_timeout > REQUEST_DUPLICATE_WINDOW {
-            tracing::warn!(
-                "publish_timeout_ms {} exceeds the request stream's {} ms duplicate window, using {} ms",
-                configured_publish_timeout.as_millis(),
-                REQUEST_DUPLICATE_WINDOW.as_millis(),
-                REQUEST_DUPLICATE_WINDOW.as_millis()
-            );
-        }
         tracing::info!("connecting to nats {}", nats_properties.nats_address);
         let (tx, mut rx) = tokio::sync::mpsc::channel(1);
 
@@ -680,11 +687,8 @@ impl NatsService {
         version: Uuid,
         payload: Bytes,
     ) -> Result<(), Error> {
-        // A retry after the duplicate window could store the request again or report a stored
-        // request as unavailable.
         let publish_timeout =
-            Duration::from_millis(self.nats_properties.retry_strategy.publish_timeout_ms)
-                .min(REQUEST_DUPLICATE_WINDOW);
+            Duration::from_millis(self.nats_properties.retry_strategy.publish_timeout_ms);
         tokio::time::timeout(
             publish_timeout,
             self.publish_with_retries(request_id, version, payload),
