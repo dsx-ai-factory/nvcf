@@ -261,7 +261,7 @@ func (s *canarySinks) failingThrough(err error) {
 func TestCanary_GPUShareSuspend(t *testing.T) {
 	s := newCanarySinks(t)
 	stubGPUShareTool(t, 3)
-	_, _, err := gpushareSuspend(context.Background(), 1, []int{7}, "", logrus.NewEntry(s.a.log))
+	_, _, err := gpushareSuspend(context.Background(), 1, []int{7}, "", 0, logrus.NewEntry(s.a.log))
 	if err == nil {
 		t.Fatal("the suspend did not fail")
 	}

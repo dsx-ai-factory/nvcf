@@ -79,7 +79,7 @@ func TestGPUShareSuspendReportsTheSource(t *testing.T) {
 		}
 		return "suspended\n", nil
 	})
-	if _, suspended, err := gpushareSuspend(t.Context(), 1, []int{7}, "", log); !suspended || !errors.Is(err, stopFailed) {
+	if _, suspended, err := gpushareSuspend(t.Context(), 1, []int{7}, "", 0, log); !suspended || !errors.Is(err, stopFailed) {
 		t.Errorf("stop failed after the suspend: suspended=%v err=%v, want suspended and the stop's error", suspended, err)
 	}
 
@@ -90,7 +90,7 @@ func TestGPUShareSuspendReportsTheSource(t *testing.T) {
 		}
 		return "", rolledBack
 	})
-	if _, suspended, err := gpushareSuspend(t.Context(), 1, []int{7}, "", log); suspended || err == nil || errors.Is(err, errSourceLeftSuspended) {
+	if _, suspended, err := gpushareSuspend(t.Context(), 1, []int{7}, "", 0, log); suspended || err == nil || errors.Is(err, errSourceLeftSuspended) {
 		t.Errorf("rolled-back suspend: suspended=%v err=%v, want neither", suspended, err)
 	}
 }
@@ -111,7 +111,7 @@ func TestGPUShareSuspendOutlivesTheCapture(t *testing.T) {
 		suspendCtxErr = c.Err()
 		return "suspended\n", nil
 	})
-	_, suspended, _ := gpushareSuspend(ctx, 1, []int{7}, "", logrus.NewEntry(logrus.New()))
+	_, suspended, _ := gpushareSuspend(ctx, 1, []int{7}, "", 0, logrus.NewEntry(logrus.New()))
 	if suspendCtxErr != nil {
 		t.Errorf("the suspend ran under a cancelled context: %v", suspendCtxErr)
 	}
@@ -198,7 +198,7 @@ func TestGPUShareSuspendPastTheOutputBoundIsSuspended(t *testing.T) {
 		script := fmt.Sprintf(`head -c %d /dev/zero | tr '\0' 'x'; echo; echo suspended`, toolOutputMax+1<<20)
 		return runTool(t.Context(), exec.CommandContext(ctx, "sh", "-c", script), args)
 	})
-	gpus, suspended, err := gpushareSuspend(t.Context(), 1, []int{7}, "", logrus.NewEntry(logrus.New()))
+	gpus, suspended, err := gpushareSuspend(t.Context(), 1, []int{7}, "", 0, logrus.NewEntry(logrus.New()))
 	if !suspended || err != nil || gpus != "GPU-1\n" || !stopped {
 		t.Errorf("suspend past the output bound: gpus=%q suspended=%v stopped=%v err=%v; want suspended, stopped, no error", gpus, suspended, stopped, err)
 	}
@@ -229,7 +229,7 @@ func TestGPUShareStopPastTheOutputBound(t *testing.T) {
 				}
 				return runTool(t.Context(), exec.CommandContext(ctx, "sh", "-c", script), args)
 			})
-			_, suspended, err := gpushareSuspend(t.Context(), 1, []int{7}, "", logrus.NewEntry(logrus.New()))
+			_, suspended, err := gpushareSuspend(t.Context(), 1, []int{7}, "", 0, logrus.NewEntry(logrus.New()))
 			if (err != nil) != c.wantErr || suspended != c.wantSusp {
 				t.Errorf("suspended=%v err=%.200v; want suspended=%v, error=%v", suspended, err, c.wantSusp, c.wantErr)
 			}

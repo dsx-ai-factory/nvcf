@@ -12,6 +12,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/metrics"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/toollog"
 )
@@ -117,5 +118,22 @@ func TestSuspendFailure_ToolError(t *testing.T) {
 	bad := toolErrorOf(t.Context(), suspendArgs, exitError(t), "rolling back 4 pid(s) to RUNNING\n"+suspendRollbackFailed+"\n")
 	if !errors.Is(suspendFailure(bad), errSourceLeftSuspended) {
 		t.Error("a suspend whose rollback failed does not read as left suspended")
+	}
+}
+
+// TestToolError_FDIdentityRefusalIsNamed: the GPU tool's refusal when kcmp
+// is denied (a seccomp profile) reaches the capture's error, a group
+// record's cut of it, and the capture metric as its own reason.
+func TestToolError_FDIdentityRefusalIsNamed(t *testing.T) {
+	out := "pid=1150 quiesce: err fd-identity-unavailable (kcmp denied: Operation not permitted; a seccomp profile " +
+		"without it?): NCCL's RDMA files and exported memory fds cannot be told from other files at the same numbers\n" +
+		"pid=1150 resume: ok resumed (0 multicast bind(s), 0 multicast mapping(s))\n"
+	err := toolErrorOf(t.Context(), suspendArgs, exitError(t), out)
+	full := "500 Internal Server Error: checkpoint failed: CRIU dump failed (criu-v2): gpushare suspend: " + err.Error()
+	if got := metrics.Reason(full); got != "fd_identity" {
+		t.Errorf("reason %q, want fd_identity: %q", got, full)
+	}
+	if !strings.Contains(memberFailure(report.NamespacedName("ns", "rank-0"), report.FailureOf(err, codeCheckpointFailed)).String(), "GPUSHARE_FD_IDENTITY") {
+		t.Error("a group record's cut of the member's error loses the named refusal")
 	}
 }

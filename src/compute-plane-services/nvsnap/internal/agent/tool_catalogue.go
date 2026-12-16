@@ -48,6 +48,7 @@ var toolCatalogue = []toolRow{
 	// The GPU tool's decisions, read from its output by the agent.
 	{codeRollbackFailed, regexp.QuoteMeta(suspendRollbackFailed)},
 	{codeOpenUnsynced, regexp.QuoteMeta(openUnsyncedText)},
+	{report.NewCode("GPUSHARE_FD_IDENTITY"), `^pid=\d+ [^:]+: err fd-identity-unavailable`},
 	{codeHostMemory, `refused: the checkpoint would copy`},
 	// The GPU tool's per-process replies and its own account.
 	{report.NewCode("GPUSHARE_LOAD_OOM"), `^pid=\d+ load: err .*CUDA_ERROR_OUT_OF_MEMORY`},
