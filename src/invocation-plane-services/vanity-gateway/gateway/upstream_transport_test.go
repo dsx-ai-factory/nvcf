@@ -447,19 +447,25 @@ func heldAnswerOutcome(t *testing.T, method, url string, chunked bool, want stri
 	held := signalHolds(transport)
 	openGate := gateReads(transport)
 	t.Cleanup(openGate)
-	heldFirst := make(chan bool, 1)
+	var heldFirst bool
+	stop := make(chan struct{})
+	finished := make(chan struct{})
 	go func() {
+		defer close(finished)
 		select {
 		case <-held:
-			heldFirst <- true
+			heldFirst = true
+		case <-stop:
 		case <-time.After(5 * time.Second):
-			heldFirst <- false
 		}
 		openGate()
 	}()
 	outcome := earlyAnswerOutcome(t, &http.Client{Transport: transport}, method, url, chunked, want)
-	// A 413 is read only after the gate opens, so heldFirst is already set.
-	if outcome == relayed && !<-heldFirst {
+	close(stop)
+	<-finished
+	// A 413 is read only after the gate opens, so heldFirst says whether a
+	// write was held before it.
+	if outcome == relayed && !heldFirst {
 		t.Fatal("the 413 was read before the upload's write was held, so this try did not force the order that loses it")
 	}
 	return outcome
