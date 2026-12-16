@@ -3359,6 +3359,10 @@ func TestCheckTier2StatefulSets_RolloutHeldAtPartitionIsSettled(t *testing.T) {
 		}
 		sts.Status.UpdateRevision = "nats-r2"
 		sts.Status.UpdatedReplicas = updated
+		if updated > 0 {
+			// The member at the partition is the one updated.
+			podNamed(objs, "nats-2").Labels[appsv1.ControllerRevisionHashLabelKey] = "nats-r2"
+		}
 		return objs
 	}
 	state := runTier2(held(1))
@@ -4562,4 +4566,20 @@ func TestCheckExternalLoadBalancer_PendingSurvivesAListFailure(t *testing.T) {
 	warnings := strings.Join(state.Warnings, "; ")
 	assert.Contains(t, warnings, envoyGatewayNamespace+"/envoy-shared")
 	assert.NotContains(t, warnings, "no proxy Service found", "api-gw is unknown, not missing")
+}
+
+// The count of updated pods can be met by a member below the partition while
+// the one at it is still on the old revision: that rollout is not held, it
+// is still to finish.
+func TestCheckTier2StatefulSets_UpdatedPodBelowPartitionIsNoHold(t *testing.T) {
+	objs := makeQuorumSTS("nats", "nats-system", 3, 3, []string{"node-1", "node-2", "node-3"})
+	sts := objs[0].(*appsv1.StatefulSet)
+	partition := int32(2)
+	sts.Spec.UpdateStrategy = appsv1.StatefulSetUpdateStrategy{Type: appsv1.RollingUpdateStatefulSetStrategyType,
+		RollingUpdate: &appsv1.RollingUpdateStatefulSetStrategy{Partition: &partition}}
+	sts.Status.UpdateRevision, sts.Status.UpdatedReplicas = "nats-r2", 1
+	podNamed(objs, "nats-0").Labels[appsv1.ControllerRevisionHashLabelKey] = "nats-r2"
+	state := runTier2(objs)
+	require.NotNil(t, state.Tier2StatefulSetsOK)
+	assert.Contains(t, strings.Join(state.Warnings, "; "), "rolling update in progress")
 }

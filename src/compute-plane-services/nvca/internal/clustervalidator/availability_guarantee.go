@@ -808,6 +808,11 @@ func (g *haGuarantee) judgeZoneSkew(f *haFound, perZone map[string]int) {
 		most, least = max(most, counts[z]), min(least, counts[z])
 	}
 	if most-least <= 1 {
+		// Within the skew, a quorum over three or more zones can still lose
+		// its majority with one; fewer zones are the zone count's finding.
+		if len(zones) >= 3 {
+			g.judgeZoneMajority(f, zones, counts, most)
+		}
 		return
 	}
 	var listed, crowded, short []string
@@ -823,6 +828,33 @@ func (g *haGuarantee) judgeZoneSkew(f *haFound, perZone map[string]int) {
 	g.find(haFailsEnforced, haZoneSkewAdvice, "%s: Ready members per zone %s, crowding %s over %s, %s", f.ref,
 		strings.Join(listed, ", "), joinAnd(crowded), joinAnd(short), g.mode.asks(haFailsEnforced,
 			"a zone spread of maxSkew 1: at most one more member in any zone than in another"))
+}
+
+// judgeZoneMajority reports a quorum that loses its majority with the zone
+// that holds the most of its Ready members: want members keep a majority
+// only while want-most of them, those outside that zone, are more than half.
+// Four members spread 2/1/1 over three zones meet maxSkew 1 but keep two of
+// four after losing the zone with two, short of the three a majority needs.
+func (g *haGuarantee) judgeZoneMajority(f *haFound, zones []string, counts map[string]int, most int) {
+	want := int(*f.sts.Spec.Replicas)
+	majority := want/2 + 1
+	if want-most >= majority {
+		return
+	}
+	var listed, largest []string
+	for _, z := range zones {
+		listed = append(listed, fmt.Sprintf("%s %d", z, counts[z]))
+		if counts[z] == most {
+			largest = append(largest, z)
+		}
+	}
+	lost := largest[0]
+	if len(largest) > 1 {
+		lost = "any one of " + joinAnd(largest)
+	}
+	g.find(haFailsEnforced, haZoneSkewAdvice, "%s: Ready members per zone %s; losing %s leaves %d of %d, short "+
+		"of the %d a majority needs, %s", f.ref, strings.Join(listed, ", "), lost, want-most, want, majority,
+		g.mode.asks(haFailsEnforced, "a quorum that keeps its majority through the loss of any one zone"))
 }
 
 // clusterZones are the zones of the cluster's Ready, schedulable nodes.

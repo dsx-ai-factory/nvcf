@@ -45,7 +45,10 @@ const haRevisionAdvice = "Bring each quorum member onto its StatefulSet's update
 // which members lack which terms. Members that only lag warn.
 func (g *haGuarantee) judgeLagging(f *haFound, want int32) {
 	sts, update := f.sts, f.sts.Status.UpdateRevision
-	if !f.podsRead || update == "" || sts.Status.CurrentRevision == update {
+	onDelete := sts.Spec.UpdateStrategy.Type == appsv1.OnDeleteStatefulSetStrategyType
+	// Under OnDelete a rollback can leave both status revisions equal while a
+	// member replaced in between stays on the other one, so its pods tell.
+	if !f.podsRead || update == "" || (sts.Status.CurrentRevision == update && !onDelete) {
 		return
 	}
 	var lagging []*corev1.Pod
@@ -59,7 +62,7 @@ func (g *haGuarantee) judgeLagging(f *haFound, want int32) {
 	}
 	how := "under updateStrategy OnDelete a member moves to it only once deleted: delete such members one at a " +
 		"time, standbys first, and wait for each to be Ready before the next"
-	if sts.Spec.UpdateStrategy.Type != appsv1.OnDeleteStatefulSetStrategyType {
+	if !onDelete {
 		partition := rollingUpdatePartition(sts)
 		held := partition > 0 && len(f.ready) >= int(want) && len(f.ready) == len(f.pods) &&
 			!slices.ContainsFunc(lagging, func(p *corev1.Pod) bool {

@@ -133,7 +133,9 @@ func nodeAdmits(n *corev1.Node, tolerations []corev1.Toleration, nodeSelector ma
 			continue
 		}
 		if !slices.ContainsFunc(tolerations, func(tol corev1.Toleration) bool {
-			return tol.ToleratesTaint(klog.Background(), t, true)
+			// Numeric comparisons (Gt, Lt) are off unless the scheduler
+			// enables them, so a node that needs one is not counted.
+			return tol.ToleratesTaint(klog.Background(), t, false)
 		}) {
 			return false
 		}

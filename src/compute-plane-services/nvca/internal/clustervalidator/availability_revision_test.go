@@ -184,3 +184,15 @@ func TestReplicaIndex_SubtractsTheStartOrdinal(t *testing.T) {
 		"db-6 is replica 1, below partition 2")
 	assert.Empty(t, stalledPodReason(sts, pod("db-7")), "db-7 is replica 2, at the partition")
 }
+
+// Under OnDelete a rollback leaves both status revisions equal while a member
+// replaced in between stays on the other one: its pod still tells.
+func TestCheckHAGuarantee_OnDeleteRollbackLeavesAMemberBehind(t *testing.T) {
+	f := newHAFixture(t, HAModeEnforced)
+	f.revise("openbao-server", appsv1.OnDeleteStatefulSetStrategyType, false, 0)
+	s := f.sets["openbao-server"]
+	s.Status.CurrentRevision = s.Status.UpdateRevision
+	state, log := f.run(t, false, nil)
+	haOutcome(t, "rolled back", state, log, false, []string{"vault-system/openbao-server: member " +
+		"openbao-server-0 is not on update revision openbao-server-r2 and lacks"}, nil)
+}

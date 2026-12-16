@@ -1071,3 +1071,33 @@ func TestCheckHAGuarantee_BudgetCoversEachPod(t *testing.T) {
 		"nvcf/reval: more than one PodDisruptionBudget selects its pod(s) reval-abc12-1 (canary, reval)",
 	}, nil)
 }
+
+// A quorum within the zone skew can still lose its majority with one zone:
+// four members spread 2/1/1 keep two of four after losing the zone with two.
+// Five spread 2/2/1 keep three, a majority.
+func TestCheckHAGuarantee_QuorumKeepsItsMajorityThroughAZoneLoss(t *testing.T) {
+	grow := func(f *haFixture, n int32, nodes ...string) {
+		s := f.sets["nats"]
+		s.Spec.Replicas, s.Status.Replicas, s.Status.ReadyReplicas, s.Status.UpdatedReplicas = &n, n, n, n
+		base := f.pods["nats"][0]
+		for i := int32(len(f.pods["nats"])); i < n; i++ {
+			p := base.DeepCopy()
+			p.Name = fmt.Sprintf("nats-%d", i)
+			f.pods["nats"] = append(f.pods["nats"], p)
+		}
+		f.place("nats", nodes...)
+	}
+	f := newHAFixture(t, HAModeEnforced)
+	f.nodes = append(f.nodes, haNode("node-a2", "zone-a"), haNode("node-b2", "zone-b"))
+	grow(f, 4, "node-a", "node-a2", "node-b", "node-c")
+	state, log := f.run(t, false, nil)
+	haOutcome(t, "four over three zones", state, log, false, []string{"nats-system/nats: Ready members per zone " +
+		"zone-a 2, zone-b 1, zone-c 1; losing zone-a leaves 2 of 4, short of the 3 a majority needs, mode " +
+		"enforced requires a quorum that keeps its majority through the loss of any one zone"}, nil)
+
+	f = newHAFixture(t, HAModeEnforced)
+	f.nodes = append(f.nodes, haNode("node-a2", "zone-a"), haNode("node-b2", "zone-b"))
+	grow(f, 5, "node-a", "node-a2", "node-b", "node-b2", "node-c")
+	state, log = f.run(t, false, nil)
+	haOutcome(t, "five over three zones", state, log, true, nil, nil)
+}

@@ -23,6 +23,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 )
 
 // How firmly a pod template keeps its own pods off each other's nodes and
@@ -165,4 +166,34 @@ func taint(effect corev1.TaintEffect) func(*corev1.Node) {
 // tolerating tolerates key with any value, or every taint when key is empty.
 func tolerating(key string) corev1.PodSpec {
 	return corev1.PodSpec{Tolerations: []corev1.Toleration{{Key: key, Operator: corev1.TolerationOpExists}}}
+}
+
+// A pod anti-affinity term whose namespace selector reads a label other than
+// the namespace's name does not show it covers the workload's own namespace.
+func TestSeparatesPeers_NamespaceSelectorOnOtherLabelsIsUnproven(t *testing.T) {
+	own := labels.Set{haInstanceLabel: "reval"}
+	term := func(sel *metav1.LabelSelector, namespaces ...string) *corev1.PodAffinityTerm {
+		return &corev1.PodAffinityTerm{TopologyKey: corev1.LabelHostname, Namespaces: namespaces,
+			NamespaceSelector: sel, LabelSelector: &metav1.LabelSelector{MatchLabels: own}}
+	}
+	notProd := &metav1.LabelSelector{MatchExpressions: []metav1.LabelSelectorRequirement{{Key: "environment",
+		Operator: metav1.LabelSelectorOpNotIn, Values: []string{"prod"}}}}
+	byName := &metav1.LabelSelector{MatchLabels: map[string]string{corev1.LabelMetadataName: "nvcf"}}
+	assert.False(t, separatesPeers("nvcf", own, term(notProd)), "another label is not known here")
+	assert.True(t, separatesPeers("nvcf", own, term(notProd, "nvcf")), "listed by name")
+	assert.True(t, separatesPeers("nvcf", own, term(&metav1.LabelSelector{})), "every namespace")
+	assert.True(t, separatesPeers("nvcf", own, term(byName)), "selected by name")
+	assert.True(t, separatesPeers("nvcf", own, term(nil)), "its own namespace")
+}
+
+// A numeric toleration (Gt, Lt) admits a node only where the scheduler
+// enables the comparison, which is off unless it is turned on.
+func TestNodeAdmits_NumericTolerationIsNotCounted(t *testing.T) {
+	n := &corev1.Node{Spec: corev1.NodeSpec{Taints: []corev1.Taint{{Key: "tier", Value: "5",
+		Effect: corev1.TaintEffectNoSchedule}}}}
+	gt := []corev1.Toleration{{Key: "tier", Operator: corev1.TolerationOpGt, Value: "2",
+		Effect: corev1.TaintEffectNoSchedule}}
+	assert.False(t, nodeAdmits(n, gt, nil, nil))
+	exists := []corev1.Toleration{{Key: "tier", Operator: corev1.TolerationOpExists}}
+	assert.True(t, nodeAdmits(n, exists, nil, nil))
 }

@@ -5837,7 +5837,7 @@ func (s *tier2Scan) assessMembers(
 	if podsErr == nil {
 		ready = readyMembers(sts, pods)
 	}
-	rolling, oneDownRolling, decided := s.assessRollout(ns, sts, want, ready)
+	rolling, oneDownRolling, decided := s.assessRollout(ns, sts, want, ready, pods)
 	if decided {
 		return rolling, ready
 	}
@@ -5948,8 +5948,32 @@ func separatesPeers(ns string, own labels.Set, t *corev1.PodAffinityTerm) bool {
 	if len(t.Namespaces) == 0 && t.NamespaceSelector == nil {
 		return true
 	}
-	return slices.Contains(t.Namespaces, ns) ||
+	if slices.Contains(t.Namespaces, ns) {
+		return true
+	}
+	// Only the namespace's name label is known here: a selector on any other
+	// label cannot show the term covers the workload's own namespace.
+	return namespaceNameOnly(t.NamespaceSelector) &&
 		selectsLabels(t.NamespaceSelector, labels.Set{corev1.LabelMetadataName: ns})
+}
+
+// namespaceNameOnly reports whether sel selects namespaces by their name
+// label alone, or selects every namespace, so the name decides it.
+func namespaceNameOnly(sel *metav1.LabelSelector) bool {
+	if sel == nil {
+		return false
+	}
+	for k := range sel.MatchLabels {
+		if k != corev1.LabelMetadataName {
+			return false
+		}
+	}
+	for _, r := range sel.MatchExpressions {
+		if r.Key != corev1.LabelMetadataName {
+			return false
+		}
+	}
+	return true
 }
 
 // selectsLabels reports whether sel matches set. A nil selector matches
@@ -5967,13 +5991,13 @@ func selectsLabels(sel *metav1.LabelSelector, set labels.Set) bool {
 // controller never advances CurrentRevision on its own, so a revision mismatch
 // says nothing and readiness is assessed directly.
 func (s *tier2Scan) assessRollout(
-	ns string, sts *appsv1.StatefulSet, want, ready int32,
+	ns string, sts *appsv1.StatefulSet, want, ready int32, pods []corev1.Pod,
 ) (rolling, oneDownRolling, decided bool) {
 	if sts.Spec.UpdateStrategy.Type == appsv1.OnDeleteStatefulSetStrategyType ||
 		sts.Status.UpdateRevision == "" || sts.Status.CurrentRevision == sts.Status.UpdateRevision {
 		return false, false, false
 	}
-	if partition, held := heldAtPartition(sts, want, ready); held {
+	if partition, held := heldAtPartition(sts, want, ready, pods); held {
 		// A rollout staged with a partition has updated every pod it will
 		// until the partition is lowered, and CurrentRevision does not move
 		// until then. With every pod Ready nothing is in progress, so this is
@@ -6438,10 +6462,26 @@ func rollingUpdatePartition(sts *appsv1.StatefulSet) int {
 // heldAtPartition reports whether sts's RollingUpdate is held at its
 // partition, which it returns: it has updated every pod the partition lets
 // it, and ready of its want members are all Ready, so nothing is in progress
-// until the partition is lowered.
-func heldAtPartition(sts *appsv1.StatefulSet, want, ready int32) (int, bool) {
+// until the partition is lowered. Its count of updated pods can be met by an
+// updated member below the partition while one at or above it is still on
+// the old revision, so each wanted member pods shows is judged too; with no
+// pods, the count decides.
+func heldAtPartition(sts *appsv1.StatefulSet, want, ready int32, pods []corev1.Pod) (int, bool) {
 	partition := rollingUpdatePartition(sts)
-	return partition, partition > 0 && int(sts.Status.UpdatedReplicas) >= int(want)-partition && ready >= want
+	if partition <= 0 || int(sts.Status.UpdatedReplicas) < int(want)-partition || ready < want {
+		return partition, false
+	}
+	for i := range pods {
+		p := &pods[i]
+		if p.DeletionTimestamp != nil || !metav1.IsControlledBy(p, sts) || !desiredMember(sts, p) ||
+			replicaIndex(sts, p) < partition {
+			continue
+		}
+		if rev := p.Labels[appsv1.ControllerRevisionHashLabelKey]; rev != "" && rev != sts.Status.UpdateRevision {
+			return partition, false
+		}
+	}
+	return partition, true
 }
 
 // desiredMember reports whether p is a member sts wants: its replica index is

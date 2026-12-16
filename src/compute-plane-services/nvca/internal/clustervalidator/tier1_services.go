@@ -310,7 +310,7 @@ func statefulSetHeldBack(sts *appsv1.StatefulSet, pods []corev1.Pod) string {
 	if sts.Spec.Replicas != nil {
 		want = *sts.Spec.Replicas
 	}
-	if partition, held := heldAtPartition(sts, want, readyMembers(sts, pods)); held {
+	if partition, held := heldAtPartition(sts, want, readyMembers(sts, pods), pods); held {
 		return fmt.Sprintf("its rollout is held at partition %d", partition)
 	}
 	return ""
