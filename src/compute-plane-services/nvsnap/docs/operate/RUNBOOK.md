@@ -143,6 +143,13 @@ until its record is retired, 7 days after its last use. Failures of the workload
    `logContainer`, `logRun`, `logSignatures`; "part of it" when no read of 3 was whole: the best part read is
    logged, so a signature can be missing; `logReadEarlier=true` then: the run is the one at `logRestartCount`, which
    may have moved since). Read it while the pod exists: `kubectl logs -n <ns> <pod> -c <container> [--previous]`.
+4. `fd_identity` (`err fd-identity-unavailable (kcmp denied: …)`): the workload's pod runs under a seccomp profile
+   that denies `kcmp` (RuntimeDefault without `CAP_SYS_PTRACE`, or kubelet `seccompDefault: true`). The tool refused
+   before anything was released; the workload runs on, uncaptured. Check the pod's `securityContext.seccompProfile`
+   and the node's kubelet `seccompDefault`. A seccomp filter cannot be loosened in a running process: after changing
+   the profile, recreate the workload's pods before the next capture. If `kcmp` is allowed and the error still names
+   `fd-identity-unavailable`, the process is tainted (the app replaced or closed one of NCCL's RDMA files; see
+   GPUSHARE.md "Taint"): only a new process clears it, so recreate the workload.
 
 ### Reading a tool log
 
@@ -219,13 +226,6 @@ at most that (`error: … LOG_READ_DEADLINE deadline exceeded`).
 kubectl -n nvsnap-system get cm nvsnap-criu-group-<key> -o json \
   | jq -r '.data.restoreEvidence | fromjson | .logScans[] | "\(.pointer.pod)/\(.pointer.container) (\(.pointer.run)): \(.signatures // [] | map("\(.id) x\(.count)") | join(", ")) \(.error // "")"'
 ```
-4. `fd_identity` (`err fd-identity-unavailable (kcmp denied: …)`): the workload's pod runs under a seccomp profile
-   that denies `kcmp` (RuntimeDefault without `CAP_SYS_PTRACE`, or kubelet `seccompDefault: true`). The tool refused
-   before anything was released; the workload runs on, uncaptured. Check the pod's `securityContext.seccompProfile`
-   and the node's kubelet `seccompDefault`. A seccomp filter cannot be loosened in a running process: after changing
-   the profile, recreate the workload's pods before the next capture. If `kcmp` is allowed and the error still names
-   `fd-identity-unavailable`, the process is tainted (the app replaced or closed one of NCCL's RDMA files; see
-   GPUSHARE.md "Taint"): only a new process clears it, so recreate the workload.
 
 ### Leave-running capture failures
 
