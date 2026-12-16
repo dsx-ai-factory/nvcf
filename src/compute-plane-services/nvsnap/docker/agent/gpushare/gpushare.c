@@ -3208,13 +3208,8 @@ static void keep_reset(void)
     kwhosers = 0;  /* nor its lookups */
     khand_refused = 0;  /* the parent's refused handoff left a reference missing there, not here */
     khand_why[0] = 0;
-    kdrops = NULL, n_kdrops = cap_kdrops = 0;
     kdrops_due = 0;
     kstate = KS_NONE;
-    n_krefs = n_rrefs = 0;
-    for (int i = 0; i < n_exps; i++) exps[i].slot = -1;
-    for (int i = 0; i < n_imps; i++) imps[i].uc.kept = 0;  /* the parent keeper's */
-    for (int i = 0; i < n_mcs; i++) mcs[i].uc.kept = 0, mcs[i].bindop = 0;
 }
 
 /* Each entry of directory path (getdents64: no malloc, as threads that
@@ -9957,6 +9952,29 @@ void *dlopen(const char *file, int mode)
 /* UCX release and rebuild (one translation unit with this file). */
 #include "nvsnap_ucx.c"
 
+/* RESERVE can have moved a table without publishing its new address
+ * when another thread forks. Even a vector of length zero can then
+ * point to retired storage. Drop all tables together, including those
+ * that refer to others by index. No parent CUDA context, keeper slot
+ * or checkpoint worker can be used by this child. */
+static void forget_parent_tables(void)
+{
+#define DETACH(v) do { v = NULL; n_##v = cap_##v = 0; } while (0)
+    DETACH(imps); DETACH(hgens); DETACH(maps); DETACH(lmaps); DETACH(rets); DETACH(rtns);
+    DETACH(hostcs); DETACH(swaps); DETACH(vfrees); DETACH(vallocs);
+    DETACH(exps); DETACH(fexps); DETACH(pubs); DETACH(fmap); DETACH(xregs); DETACH(hregs);
+    DETACH(mcs); DETACH(mcbinds); DETACH(mcmaps); DETACH(xdrops); DETACH(xpeers); DETACH(xanys);
+    DETACH(pends); DETACH(vops); DETACH(krefs); DETACH(kdrops); DETACH(rrefs);
+#undef DETACH
+    pf_chunks = NULL;
+    pf_n = pf_start = pf_next = 0;
+    pf_nt = pf_err = 0;
+    stage = NULL;
+    chunk_list = NULL;
+    memset(dead_h, 0, sizeof(dead_h));
+    memset(dead_gran, 0, sizeof(dead_gran));
+}
+
 /* Reset a fork child's shim state without touching inherited fds. An
  * earlier child handler and the parent can both dup the same application
  * open onto a recorded number. Even a kcmp match against the parent
@@ -9972,7 +9990,7 @@ static void shim_reset(void)
     import_ref.slot = -1;  /* the forking thread's (the others are not in the child) */
     memset(roots, 0, sizeof(roots));  /* a reused slot has no pending subscription */
     n_roots = 0, imex_due = 0;
-    n_vops = n_pends = 0;  /* no parent map or bind can finish in the child */
+    forget_parent_tables();
     memset(&lgate, 0, sizeof(lgate));  /* the parent's hold is not the child's */
     memset(&mgate, 0, sizeof(mgate));
     sync_running = sync_done = 0;

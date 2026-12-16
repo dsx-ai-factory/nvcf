@@ -2699,6 +2699,35 @@ int main(int argc, char **argv)
                o, reopened, rc2, r2, r3);
         return 0;
     }
+    if (!strcmp(c, "forkgrow")) {
+        /* A moving realloc has retired the old vector. RESERVE has not
+         * stored the new address yet. Make any access to the old one
+         * fault deterministically, independent of allocator placement. */
+        size_t len = sysconf(_SC_PAGESIZE);
+        void *old = mmap(NULL, len, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (old == MAP_FAILED || argc != 4) return 3;
+        if (!strcmp(argv[2], "imports")) imps = old, n_imps = cap_imps = 1;
+        else if (!strcmp(argv[2], "exports")) exps = old, n_exps = cap_exps = 1;
+        else if (!strcmp(argv[2], "multicast")) mcs = old, n_mcs = cap_mcs = 1;
+        else return 3;
+        /* An empty vector can still have a stale capacity and pointer. */
+        krefs = old, cap_krefs = 1;
+        struct rlimit none = { 0, 0 };
+        if (setrlimit(RLIMIT_CORE, &none)) return 3;
+        extern pid_t _Fork(void);
+        pid_t k = !strcmp(argv[3], "rawfork") ? _Fork() : fork();
+        if (k < 0) return 3;
+        if (!k) {
+            shim_image();
+            if (imps || n_imps || cap_imps || exps || n_exps || cap_exps || mcs || n_mcs || cap_mcs ||
+                krefs || n_krefs || cap_krefs) _exit(4);
+            _exit(0);
+        }
+        int status;
+        if (waitpid(k, &status, 0) != k || krefs != old || n_imps + n_exps + n_mcs != 1) return 3;
+        printf("status=%d signal=%d\n", status, WIFSIGNALED(status) ? WTERMSIG(status) : 0);
+        return 0;
+    }
     if (!strcmp(c, "evretry")) {
         /* An import event at a
          * number above the fd limit (134, limit lowered to 96) is in use
@@ -3610,6 +3639,13 @@ class ImportKeeper(unittest.TestCase):
             self.assertTrue(out["next_resume"].startswith("ok"), "%s: %s" % (how, out))
             if how == "holderdeath":
                 self.assertEqual(out["holder_status"], "0", out)
+
+    def test_fork_child_never_reads_a_vector_mid_resize(self):
+        for vector in ("imports", "exports", "multicast"):
+            for how in ("fork", "rawfork"):
+                with self.subTest(vector=vector, how=how):
+                    out = self.probe("forkgrow", vector, how)
+                    self.assertEqual(out["status"], "0", out)
 
     def test_a_release_whose_wake_could_not_be_placed_retires_the_event_on_the_next(self):
         """The wake cannot be put at an in-use event's number (above a
