@@ -132,3 +132,60 @@ func checkpointFileOpen(t *testing.T, token string) {
 		t.Errorf("auth off: status %d body %q, want 200 CANARY", w.Code, w.Body.String())
 	}
 }
+
+// The server reads the agents' auth mode fail-closed: only an exact mode
+// is taken, a token without a mode or required without a token is
+// refused, and the server stops rather than lend the token to anyone.
+// A mode from a values file with trailing whitespace left the server
+// open while the agents ran required (review of #4276, F15).
+func TestCallerTokenRequired(t *testing.T) {
+	for _, tc := range []struct {
+		mode, token string
+		want        bool
+		err         bool
+	}{
+		{mode: "required", token: "synthetic", want: true},
+		{mode: "permissive", token: "synthetic"},
+		{mode: "disabled", token: "synthetic"},
+		{mode: "", token: ""},
+		{mode: "permissive", token: ""},
+		{mode: "required ", token: "synthetic", err: true},
+		{mode: "required\n", token: "synthetic", err: true},
+		{mode: "Required", token: "synthetic", err: true},
+		{mode: "bogus", token: "synthetic", err: true},
+		{mode: "", token: "synthetic", err: true},
+		{mode: "required", token: "", err: true},
+	} {
+		got, err := CallerTokenRequired(tc.mode, tc.token)
+		if (err != nil) != tc.err || (err == nil && got != tc.want) {
+			t.Errorf("mode %q token set %v: required %v err %v; want %v err %v", tc.mode, tc.token != "", got, err, tc.want, tc.err)
+		}
+	}
+}
+
+// Required without a token to check against lets nobody through, an
+// empty bearer token included, and serves nothing local either.
+func TestRequiredWithoutTokenRefusesEveryone(t *testing.T) {
+	s := newTestServerWithCatalog(t)
+	s.config.RequireCallerToken = true
+	for _, rt := range []struct{ method, path string }{
+		{http.MethodGet, "/api/v1/checkpoints/demo/files"},
+		{http.MethodGet, "/api/v1/checkpoints/demo/file?path=state"},
+		{http.MethodPost, "/api/v1/restores"},
+		{http.MethodGet, "/api/v1/demo/checkpoint/files"},
+		{http.MethodGet, "/api/v1/demo/checkpoint/file?path=state"},
+		{http.MethodPost, "/api/v1/demo/checkpoint"},
+	} {
+		for _, hdr := range []string{"", "Bearer ", "Bearer x"} {
+			w := httptest.NewRecorder()
+			r := httptest.NewRequest(rt.method, rt.path, strings.NewReader("{}"))
+			if hdr != "" {
+				r.Header.Set("Authorization", hdr)
+			}
+			s.Handler().ServeHTTP(w, r)
+			if w.Code != http.StatusUnauthorized {
+				t.Errorf("%s %s with Authorization %q: status %d, want 401", rt.method, rt.path, hdr, w.Code)
+			}
+		}
+	}
+}

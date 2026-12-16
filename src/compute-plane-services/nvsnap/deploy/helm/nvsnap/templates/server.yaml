@@ -175,7 +175,7 @@ spec:
                   name: nvsnap-agent-token
                   key: token
             - name: NVSNAP_AGENT_AUTH_MODE
-              value: {{ .Values.agent.auth.mode | quote }}
+              value: {{ include "nvsnap.agent.authMode" . | quote }}
             {{- end }}
           {{- end }}
           ports:

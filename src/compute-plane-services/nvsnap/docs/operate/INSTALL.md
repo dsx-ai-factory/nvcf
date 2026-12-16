@@ -431,6 +431,10 @@ The chart has no option for a load balancer; an operator who needs the
 server reachable from elsewhere exposes it themselves, with their own
 authentication in front.
 
+`agent.auth.mode` must be exactly `disabled`, `permissive` or `required`;
+anything else fails the render, and nvsnap-server refuses to start on a
+mode it cannot read beside a token, or `required` without one.
+
 With `agent.auth.mode: required`, the routes that use the agents' token on
 the caller's behalf need it from the caller too (`Authorization: Bearer
 <token>`, the `nvsnap-agent-token` Secret): reading checkpoint files

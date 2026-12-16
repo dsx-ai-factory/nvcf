@@ -778,4 +778,34 @@ grep -A3 'mountPath: /host/run/nvidia$' <<<"$AGENT_DS" | grep -q 'mountPropagati
   || fail "the agent's /host/run/nvidia mount does not follow host remounts (mountPropagation: HostToContainer)"
 pass "the agent sees driver-pod remounts under /host/run/nvidia"
 
+# 10. The agent auth mode reaches the agent and the server exactly as set,
+# and only exactly disabled, permissive or required renders. The server
+# asks its callers for the agent token only on exactly "required": a near
+# miss rendered as "required" on the agent and left the server open.
+AUTH_VALUES=$(mktemp)
+trap 'rm -f "$AUTH_VALUES"' EXIT
+for mode in disabled permissive required; do
+  AUTH=$(helm template "$RELEASE" "$CHART" --namespace "$NS" "${BASE[@]}" \
+    --set agent.auth.enabled=true --set agent.auth.mode="$mode") \
+    || fail "agent.auth.mode=$mode does not render"
+  AUTH_MODE="$mode" python3 -c '
+import os, sys, yaml
+mode = os.environ["AUTH_MODE"]
+docs = [d for d in yaml.safe_load_all(sys.stdin) if d]
+def container(kind, name):
+    return next(c for d in docs if d["kind"] == kind for c in d["spec"]["template"]["spec"]["containers"] if c["name"] == name)
+agent = [a.split("=", 1)[1] for a in container("DaemonSet", "agent")["args"] if a.startswith("--auth-mode=")]
+server = [e["value"] for e in container("Deployment", "server")["env"] if e["name"] == "NVSNAP_AGENT_AUTH_MODE"]
+if agent != [mode] or server != [mode]:
+    sys.exit("mode %r: agent %r server %r" % (mode, agent, server))
+' <<<"$AUTH" || fail "agent.auth.mode=$mode does not reach the agent and the server as set"
+done
+for mode in 'required ' $'required\n' Required bogus ''; do
+  printf 'agent:\n  auth:\n    enabled: true\n    mode: %s\n' "$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$mode")" >"$AUTH_VALUES"
+  if helm template "$RELEASE" "$CHART" --namespace "$NS" "${BASE[@]}" -f "$AUTH_VALUES" >/dev/null 2>&1; then
+    fail "agent.auth.mode $(printf %q "$mode") should fail the render"
+  fi
+done
+pass "agent.auth.mode reaches the agent and the server exactly, and a near miss fails the render"
+
 echo "OK — all helm chart checks passed"
