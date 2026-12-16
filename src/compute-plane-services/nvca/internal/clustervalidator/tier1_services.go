@@ -218,19 +218,20 @@ func selectorGap(svc *corev1.Service, deploys []appsv1.Deployment, sets []appsv1
 	if best < 0 {
 		return ""
 	}
+	// The keys the template renders, and those no Ready pod carries, with the
+	// values the pods carry: a paused Deployment's Ready pods can carry values
+	// its template no longer renders. A key set on the pods at run time, not
+	// by the template, is not what keeps the Service off them.
 	w := own[best]
-	carried := labels.Set{}
-	var lacked []string
-	for k := range svc.Spec.Selector {
-		if v, ok := w.labels[k]; ok {
-			carried[k] = v
-		} else if !carriedBy(ready[best], k) {
-			lacked = append(lacked, k)
+	named := map[string]string{}
+	for k, v := range svc.Spec.Selector {
+		if _, ok := w.labels[k]; ok || !carriedBy(ready[best], k) {
+			named[k] = v
 		}
 	}
 	return fmt.Sprintf("Service %s/%s selects %s, which matches no pod, while the %d Ready pod(s) of %s %s/%s of "+
 		"release %s are %s", svc.Namespace, svc.Name, labels.Set(svc.Spec.Selector), len(ready[best]), w.kind,
-		w.obj.GetNamespace(), w.obj.GetName(), release, labelledAs(carried.String(), lacked))
+		w.obj.GetNamespace(), w.obj.GetName(), release, podLabelling(named, ready[best]))
 }
 
 // labelledAs words the labels a finding says pods carry: carried, in the form
