@@ -1409,7 +1409,7 @@ func (r *Reconciler) reconcileInitModelCacheNVMesh(ctx context.Context,
 					log.Error(err, "Failed to finalize primary PV")
 					return reconcile.Result{}, err
 				}
-				_ = r.cleanupInitModelCache(ctx, stCopy, false)
+				_ = r.removeInitObjects(ctx, stCopy, false)
 			case HelmCacheBackendSamba:
 				// Samba: the cache data lives in the per-handle backing PVC
 				// (samba-<handle>), populated via the writer's SMB mount. Stamp
@@ -1420,7 +1420,7 @@ func (r *Reconciler) reconcileInitModelCacheNVMesh(ctx context.Context,
 					log.Error(err, "Failed to mark Samba cache populated")
 					return reconcile.Result{}, err
 				}
-				_ = r.cleanupInitModelCache(ctx, stCopy, false)
+				_ = r.removeInitObjects(ctx, stCopy, false)
 			default:
 				// Shared-FS: the cache data lives on the shared backend
 				// (nvcf-miniservice-sc). Keep the writer RW PVC/job as the persistent
@@ -1438,7 +1438,7 @@ func (r *Reconciler) reconcileInitModelCacheNVMesh(ctx context.Context,
 				// without this, one completed Job and one Lease would accumulate
 				// per cache handle with no other cleanup path (idle GC only
 				// reclaims writer PVCs).
-				_ = r.cleanupInitModelCache(ctx, stCopy, true)
+				_ = r.removeInitObjects(ctx, stCopy, true)
 			}
 
 			// The single-writer download completed: count one populate for the backend.
@@ -1691,6 +1691,16 @@ func (r *Reconciler) markCachePopulated(ctx context.Context, pvc *corev1.Persist
 		pvc.Labels = map[string]string{}
 	}
 	pvc.Labels[cachePopulatedLabelKey] = cachePopulatedLabelValue
+	// Stamp the populate time as the first reference. The idle garbage collector
+	// treats a populated claim with no stamp as in use and never reclaims it, and
+	// request teardown no longer deletes a populated claim, so without a stamp a
+	// cache whose consumers all leave before the first touch would leak.
+	if pvc.Annotations == nil {
+		pvc.Annotations = map[string]string{}
+	}
+	if _, ok := pvc.Annotations[primaryPVLastReferencedAnnotationKey]; !ok {
+		pvc.Annotations[primaryPVLastReferencedAnnotationKey] = r.nowFunc().Format(primaryPVLastReferencedTimeFormat)
+	}
 	if err := r.Client.Patch(ctx, pvc, client.MergeFrom(old)); err != nil {
 		return fmt.Errorf("mark cache populated: %w", err)
 	}
