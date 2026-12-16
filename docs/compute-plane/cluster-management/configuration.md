@@ -756,7 +756,12 @@ A new instance gets utils replicas only when all of these hold:
 - The function's concurrency limit allows at least one request per replica. One replica takes ceil(concurrency / 2)
   requests at a time and the other floor(concurrency / 2), so a limit of 5 gives 3 and 2. A replacement replica takes
   the share of the replica it replaces.
-- Delegated worker tokens are enabled, because each replica authenticates with its own token.
+- The instance's worker gets a delegated worker token, because each replica authenticates with its own token. NVCA
+  mounts one on self-hosted clusters with projected ServiceAccount tokens, when the worker gRPC endpoint
+  (`global.workerEndpoints.nvcfGrpcServiceURL` in the control-plane stack) is an `https` URL and `nats.workerAuth` is
+  `nkey`. The self-managed NVCF API accepts delegated worker tokens by default, so
+  `security.delegatedWorkerTokens.enabled` is optional; setting it makes the render refuse a worker gRPC endpoint
+  that is not `https`. In the compute-plane stack, set the mode with `global.nvcaOperator.agent.utilsHAMode`.
 - The instance is a function, not a Helm task.
 - The function is not an LLM function. LLM functions run a router client instead of the utils container, so they keep
   one pod.
@@ -809,7 +814,7 @@ To roll NVCA back to a release without utils HA:
    owner and does not count.
 5. Roll NVCA back.
 
-Keep delegated worker tokens enabled while HA instances exist.
+Keep the `https` worker gRPC endpoint and `nats.workerAuth: nkey` while HA instances exist.
 
 ## CPU-only pod scheduling (HelmAllowCPUNodes)
 
