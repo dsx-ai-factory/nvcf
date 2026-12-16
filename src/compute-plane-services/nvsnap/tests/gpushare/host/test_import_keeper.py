@@ -2684,13 +2684,22 @@ int main(int argc, char **argv)
          * number above the fd limit (134, limit lowered to 96) is in use
          * when "release" comes: the wake cannot be put there (dup3:
          * EBADF), so release fails. The limit is restored and the tool
-         * rolls back (resume). The next release, with the use still held,
+         * rolls back. The next release, with the use still held,
          * must retire the event then (the wake at its number), not take it
          * as retired already with the GPU device file left open there. */
         char dir[] = "/tmp/gsevXXXXXX";
         if (ev_setup(dir)) return 3;
         start_ctl();
         settled_count();
+        /* The app keeps a retain, so release leaves the mapping in place.
+         * Only the successful retry may mark it for the checkpoint. */
+        extern int stub_map_ok, stub_allocs;
+        stub_map_ok = 1;
+        CUmemAllocationProp pr = { .type = CU_MEM_ALLOCATION_TYPE_PINNED,
+                                   .location = { CU_MEM_LOCATION_TYPE_DEVICE, 0 } };
+        CUmemGenericAllocationHandle h, retained;
+        if (w_mem_create(&h, 2 << 20, &pr, 0) || w_map(0x10000000, 2 << 20, 0, h, 0) ||
+            w_retain(&retained, (void *)0x10000000) || n_lmaps != 1) return 3;
         static int pad[200];
         int np = 0;
         do {
@@ -2716,9 +2725,16 @@ int main(int argc, char **argv)
         if (setrlimit(RLIMIT_NOFILE, &low)) return 5;
         ctl("release", r1, sizeof(r1));
         if (setrlimit(RLIMIT_NOFILE, &old)) return 5;
+        char load[256] = "", remap[256] = "";
+        printf("ckpt1=%d\n", lmaps[0].ckpt);
+        ctl("load", load, sizeof(load));
+        ctl("remap", remap, sizeof(remap));
+        sp(load), sp(remap);
+        printf("load=%s remap=%s allocs=%d\n", load, remap, stub_allocs);
         ctl("resume", res, sizeof(res));
         ctl("quiesce", q2, sizeof(q2));
         ctl("release", r2, sizeof(r2));
+        printf("ckpt2=%d\n", lmaps[0].ckpt);
         int dev_at_e = link_is(e, ev_dev), wake_at_e = link_is(e, "anon_inode:[eventfd]");
         ev_hold = 0;
         ev_wait_stage(3);
@@ -3584,8 +3600,13 @@ class ImportKeeper(unittest.TestCase):
         out = self.probe("evretry")
         self.assertGreaterEqual(int(out["event"]), 96, out)
         self.assertTrue(out["release1"].startswith("err_release:_import_event"), out)
+        self.assertEqual(out["ckpt1"], "0", "failed release marked live memory for replacement: %s" % out)
+        self.assertTrue(out["load"].startswith("ok_loaded_0_"), out)
+        self.assertTrue(out["remap"].startswith("ok_remapped"), out)
+        self.assertEqual(out["allocs"], "1", out)
         self.assertTrue(out["rollback"].startswith("ok"), out)
         self.assertTrue(out["release2"].startswith("ok_released"), out)
+        self.assertEqual(out["ckpt2"], "1", out)
         self.assertEqual(out["wake_at_event"], "1", out)
         self.assertEqual(out["device_at_event_after_release2"], "0",
                          "release answered ok with the GPU device file at the event's number: %s" % out)
