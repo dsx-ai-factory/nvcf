@@ -406,8 +406,8 @@ func TestGroupCheckpoint_ReleasedMembersAreNotWaitedFor(t *testing.T) {
 // against a fake peer agent that plays both members' tools on the fabric
 // routes: each holds its launches and reports resumed as its checkpoint
 // runs, and its checkpoint returns once the driver answered it (or after
-// 10 s). failB: b's checkpoint fails after a moment without resuming.
-// Returns the verdict each member got.
+// 10 s). A failed move rolls back with b's state unavailable for at least
+// one poll after a resumes. With failB, b ends without resuming.
 func groupOpenFixture(t *testing.T, failB, leaveRunning bool) (map[string]string, error) {
 	t.Helper()
 	old := postResumeWatch
@@ -416,6 +416,8 @@ func groupOpenFixture(t *testing.T, failB, leaveRunning bool) (map[string]string
 
 	var mu sync.Mutex
 	verdicts, resumed := map[string]string{}, map[string]bool{}
+	var aReports int
+	var bReported bool
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		parts := strings.Split(strings.TrimPrefix(r.URL.Path, "/v1/gpushare/fabric/"), "/")
 		switch {
@@ -429,7 +431,7 @@ func groupOpenFixture(t *testing.T, failB, leaveRunning bool) (map[string]string
 				return
 			}
 			if failB && req.PodName == "b" {
-				time.Sleep(5 * fabricPollInterval) // the driver sees it hold first
+				time.Sleep(5 * fabricPollInterval)
 				http.Error(w, "gpushare resume: remap failed", http.StatusInternalServerError)
 				return
 			}
@@ -444,19 +446,38 @@ func groupOpenFixture(t *testing.T, failB, leaveRunning bool) (map[string]string
 					break
 				}
 			}
+			if !leaveRunning {
+				http.Error(w, "move failed after release", http.StatusInternalServerError)
+				return
+			}
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{"checkpointId":"c"}`))
 		case strings.HasPrefix(r.URL.Path, "/v1/gpushare/fabric/") && r.Method == http.MethodGet && len(parts) == 3:
 			mu.Lock()
+			// State reads within one poll race each other. Wait for a's
+			// second report so a complete poll misses b's hold.
+			if !leaveRunning && parts[2] == "b" && (aReports < 2 || failB) {
+				mu.Unlock()
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
 			st := fabricState{HoldsOpen: true}
 			if resumed[parts[2]] {
 				st.Resumed = map[string]string{"a": "11-0", "b": "22-0"}[parts[2]]
+				if parts[2] == "a" {
+					aReports++
+				} else {
+					bReported = true
+				}
 			}
 			mu.Unlock()
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(st)
 		case strings.HasPrefix(r.URL.Path, "/v1/gpushare/fabric/") && len(parts) == 4 && parts[3] == "open":
 			mu.Lock()
+			if !bReported && r.URL.Query().Get("verdict") == "open" {
+				t.Errorf("driver opened %s before b reported resumed", parts[2])
+			}
 			verdicts[parts[2]] = r.URL.Query().Get("token") + " " + r.URL.Query().Get("verdict")
 			mu.Unlock()
 			w.WriteHeader(http.StatusNoContent)
@@ -619,10 +640,20 @@ func TestGroupCheckpoint_SendsTheFabricMembers(t *testing.T) {
 // leaves the source stopped.
 func TestGroupCheckpoint_MoveRollbackOpensEveryMember(t *testing.T) {
 	got, err := groupOpenFixture(t, false, false)
-	if err != nil {
-		t.Fatal(err)
+	if err == nil || !strings.Contains(err.Error(), "move failed after release") || errors.Is(err, errResumeStalled) {
+		t.Fatalf("want the move failure after a synchronized rollback, got %v", err)
 	}
 	if want := map[string]string{"a": "11-0 open", "b": "22-0 open"}; !maps.Equal(got, want) {
 		t.Fatalf("rollback verdicts %v, want %v", got, want)
+	}
+}
+
+func TestGroupCheckpoint_MoveRollbackAbortsWhenUnseenMemberEnds(t *testing.T) {
+	got, err := groupOpenFixture(t, true, false)
+	if want := map[string]string{"a": "11-0 abort"}; !maps.Equal(got, want) {
+		t.Errorf("rollback verdicts %v, want %v", got, want)
+	}
+	if !errors.Is(err, errResumeStalled) || !strings.Contains(err.Error(), "ended before reporting resumed: ns/b") {
+		t.Fatalf("b ended without reporting its hold: %v, want a stall naming ns/b", err)
 	}
 }
