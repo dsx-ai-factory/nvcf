@@ -6405,7 +6405,7 @@ func stalledPodReason(sts *appsv1.StatefulSet, p *corev1.Pod) string {
 	// will not replace one that is down there, so it stays down.
 	if rev := p.Labels[appsv1.ControllerRevisionHashLabelKey]; rev != "" && rev != sts.Status.UpdateRevision {
 		if partition := rollingUpdatePartition(sts); partition > 0 {
-			if ordinal := podOrdinal(sts, p); ordinal >= 0 && ordinal < partition {
+			if index := replicaIndex(sts, p); index >= 0 && index < partition {
 				return fmt.Sprintf("pod %s is down below the rollout partition %d, so the rollout will not replace it",
 					p.Name, partition)
 			}
@@ -6426,8 +6426,8 @@ func stalledPodReason(sts *appsv1.StatefulSet, p *corev1.Pod) string {
 	return ""
 }
 
-// rollingUpdatePartition is the ordinal below which a RollingUpdate leaves
-// pods on their old revision, 0 when there is none.
+// rollingUpdatePartition is the replica index below which a RollingUpdate
+// leaves pods on their old revision, 0 when there is none.
 func rollingUpdatePartition(sts *appsv1.StatefulSet) int {
 	if ru := sts.Spec.UpdateStrategy.RollingUpdate; ru != nil && ru.Partition != nil {
 		return int(*ru.Partition)

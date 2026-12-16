@@ -63,8 +63,8 @@ func (g *haGuarantee) judgeLagging(f *haFound, want int32) {
 		partition := rollingUpdatePartition(sts)
 		held := partition > 0 && len(f.ready) >= int(want) && len(f.ready) == len(f.pods) &&
 			!slices.ContainsFunc(lagging, func(p *corev1.Pod) bool {
-				ordinal := podOrdinal(sts, p)
-				return ordinal < 0 || ordinal >= partition
+				index := replicaIndex(sts, p)
+				return index < 0 || index >= partition
 			})
 		if !held {
 			return
@@ -131,7 +131,7 @@ func lackedPlacement(f *haFound, p *corev1.Pod) []string {
 	}
 	if zoneShort {
 		missing = append(missing, map[separation]string{
-			separationHard: "the DoNotSchedule zone spread",
+			separationHard: "the DoNotSchedule zone spread of maxSkew 1",
 			separationSoft: "the ScheduleAnyway zone spread",
 		}[wantZone])
 	}

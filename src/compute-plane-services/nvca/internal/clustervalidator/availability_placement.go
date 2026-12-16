@@ -68,7 +68,9 @@ func hostnameSeparation(tpl *corev1.PodTemplateSpec, ns string) separation {
 }
 
 // zoneSpread is how firmly tpl spreads its own pods over
-// topology.kubernetes.io/zone: DoNotSchedule is hard, ScheduleAnyway soft.
+// topology.kubernetes.io/zone: DoNotSchedule of maxSkew 1 is hard; a wider
+// DoNotSchedule skew, which lets a zone take more members than mode enforced
+// allows, or ScheduleAnyway is soft.
 func zoneSpread(tpl *corev1.PodTemplateSpec) separation {
 	sep := separationNone
 	for i := range tpl.Spec.TopologySpreadConstraints {
@@ -76,12 +78,26 @@ func zoneSpread(tpl *corev1.PodTemplateSpec) separation {
 		if c.TopologyKey != corev1.LabelTopologyZone || !selectsLabels(c.LabelSelector, labels.Set(tpl.Labels)) {
 			continue
 		}
-		if c.WhenUnsatisfiable == corev1.DoNotSchedule {
+		if c.WhenUnsatisfiable == corev1.DoNotSchedule && c.MaxSkew <= 1 {
 			return separationHard
 		}
 		sep = separationSoft
 	}
 	return sep
+}
+
+// zoneSpreadSkew is the widest maxSkew of tpl's DoNotSchedule
+// topology.kubernetes.io/zone spreads of its own pods, 0 when it has none.
+func zoneSpreadSkew(tpl *corev1.PodTemplateSpec) int32 {
+	var skew int32
+	for i := range tpl.Spec.TopologySpreadConstraints {
+		c := &tpl.Spec.TopologySpreadConstraints[i]
+		if c.TopologyKey == corev1.LabelTopologyZone && c.WhenUnsatisfiable == corev1.DoNotSchedule &&
+			selectsLabels(c.LabelSelector, labels.Set(tpl.Labels)) {
+			skew = max(skew, c.MaxSkew)
+		}
+	}
+	return skew
 }
 
 // schedulableFor reports whether tpl's pods can be placed on n: Ready, not

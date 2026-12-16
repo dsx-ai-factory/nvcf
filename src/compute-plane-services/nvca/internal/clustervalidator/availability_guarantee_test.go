@@ -189,6 +189,20 @@ func TestCheckHAGuarantee_WithoutAModeJudgesRenderedPlacementOnly(t *testing.T) 
 	assert.NotContains(t, log, "meet their rendered placement")
 	assert.Equal(t, [2]int{0, 11}, [2]int{state.HAPlacementAssessed, state.HAPlacementNotAssessed})
 
+	// With nothing to assess, no pods are read, so a pod read that would be
+	// refused leaves nothing unknown.
+	var listedPods bool
+	state, log = f.run(t, false, func(c *fake.Clientset) {
+		c.PrependReactor("list", "pods", func(ktesting.Action) (bool, runtime.Object, error) {
+			listedPods = true
+			return true, nil, apierrors.NewForbidden(schema.GroupResource{Resource: "pods"}, "", nil)
+		})
+	})
+	assert.False(t, listedPods, "no pods are read when no workload renders a rule")
+	haOutcome(t, "no workload renders terms, pods unreadable", state, log, true, nil, []string{"rendered " +
+		"placement not assessed: none of the 11 HA workload(s) renders hostname pod anti-affinity or a hostname " +
+		"spread for its own pods, and no HA mode was supplied to judge them against"})
+
 	// With no HA workload found the summary has no ha_guarantee key either, so
 	// a warning on its row says why.
 	f = notSupplied(HAModePreferred)
@@ -444,12 +458,23 @@ func TestCheckHAGuarantee_RenderedPlacement(t *testing.T) {
 	haOutcome(t, "enforced", state, log, false, []string{
 		"nvcf/nvcf-api: hostname pod anti-affinity is preferred only or a spread, which lets pods share a node, " +
 			"mode enforced requires a required term",
-		"nvcf/nvcf-api: topology.kubernetes.io/zone spread is ScheduleAnyway, mode enforced requires DoNotSchedule",
+		"nvcf/nvcf-api: topology.kubernetes.io/zone spread is ScheduleAnyway, mode enforced requires DoNotSchedule " +
+			"with maxSkew 1",
 		"nats-system/nats: no hostname pod anti-affinity selects its pods, mode enforced requires a required term",
 		"nats-system/nats: no topology.kubernetes.io/zone spread selects its pods, mode enforced requires one " +
-			"with whenUnsatisfiable DoNotSchedule",
+			"with whenUnsatisfiable DoNotSchedule and maxSkew 1",
 	}, nil)
 	assert.Contains(t, state.Recommendations, haPlacementAdvice)
+
+	// A DoNotSchedule zone spread wider than maxSkew 1 lets a zone take more
+	// members than enforced allows, even while they are spread evenly.
+	f = newHAFixture(t, HAModeEnforced)
+	f.template("reval").Spec.TopologySpreadConstraints[0].MaxSkew = 3
+	state, log = f.run(t, false, nil)
+	haOutcome(t, "enforced, wide skew", state, log, false, []string{
+		"nvcf/reval: topology.kubernetes.io/zone spread has maxSkew 3, mode enforced requires DoNotSchedule " +
+			"with maxSkew 1",
+	}, nil)
 
 	// Named singletons are not judged on placement.
 	for _, mode := range haModes {

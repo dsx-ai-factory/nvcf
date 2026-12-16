@@ -25,6 +25,7 @@ import (
 
 // The HA workload table names what the stack's releases render.
 func TestHAWorkloads_MatchTheStackReleases(t *testing.T) {
+	t.Setenv(openBaoNamespaceEnv, "")
 	byTier := map[haTier][]string{}
 	for _, w := range haWorkloads {
 		name := w.namespaceName() + "/" + w.release
