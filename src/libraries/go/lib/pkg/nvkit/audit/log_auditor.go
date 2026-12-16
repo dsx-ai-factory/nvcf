@@ -19,8 +19,12 @@ package audit
 
 import (
 	"io"
+	"net/url"
 	"os"
+	"strings"
+	"time"
 
+	"github.com/google/uuid"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 )
@@ -49,17 +53,75 @@ func (l *logAuditor) RecordEvent(payload *AuditPayload) {
 	l.logger.Info("AuditEvent", zap.Any("payload", payload))
 }
 
-// NewLogAuditor writes audit payloads to stdout in console format.
+// NewLogAuditor writes payloads to stdout in console format.
+// Callers must redact sensitive fields before recording events.
 func NewLogAuditor() (Auditor, error) {
-	return newLogAuditor(os.Stdout), nil
+	return &logAuditor{logger: newLogger(os.Stdout, zapcore.NewConsoleEncoder)}, nil
 }
 
-func newLogAuditor(w io.Writer) *logAuditor {
-	return &logAuditor{logger: newLogger(w, zapcore.NewConsoleEncoder)}
+// NewJSONAuditor writes one [AUDIT] JSON record per event. It fills missing
+// UUIDs and UTC timestamps. Missing actors and machines default to "unknown".
+// A blank subject defaults to the actor. It strips URL credentials, queries
+// and fragments from RequestUri and ObjectLocation. Callers must supply
+// safe paths, identifiers and text.
+func NewJSONAuditor(w io.Writer) Auditor {
+	return &jsonAuditor{logger: NewJSONLogger(w)}
+}
+
+type jsonAuditor struct {
+	logger *zap.Logger
+}
+
+func (a *jsonAuditor) RecordEvent(payload *AuditPayload) {
+	a.logger.Info("[AUDIT] AuditEvent", zap.Any("payload", payload.forLog()))
+}
+
+func (p *AuditPayload) forLog() *AuditPayload {
+	if p == nil {
+		return nil
+	}
+	event := *p
+	if event.ID == "" {
+		event.ID = uuid.NewString()
+	}
+	if event.Timestamp.IsZero() {
+		event.Timestamp = time.Now().UTC()
+	}
+	if event.MachineID == "" {
+		event.MachineID = "unknown"
+	}
+	if strings.TrimSpace(event.ActorID) == "" {
+		event.ActorID = "unknown"
+	}
+	if strings.TrimSpace(event.SubjectID) == "" {
+		event.SubjectID = event.ActorID
+	}
+	event.Data.RequestUri = auditURI(event.Data.RequestUri)
+	event.ObjectLocation = auditURI(event.ObjectLocation)
+	return &event
+}
+
+func auditURI(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	u, err := url.Parse(raw)
+	// Object locations can be resource URNs. Other opaque URIs may hide credentials.
+	if err != nil || (u.Opaque != "" && u.Scheme != "urn") {
+		return ""
+	}
+	u.User = nil
+	// A literal space makes URL.String ignore RawPath and turn %2F into /.
+	u.RawPath = strings.ReplaceAll(u.RawPath, " ", "%20")
+	u.RawQuery = ""
+	u.ForceQuery = false
+	u.Fragment = ""
+	u.RawFragment = ""
+	return u.String()
 }
 
 // NewJSONLogger writes one JSON line per Info call with level AUDIT.
-// Callers supply the message and fields. Use os.Stdout for service audit logs.
+// Callers supply the message and fields, including any redaction.
 func NewJSONLogger(w io.Writer) *zap.Logger {
 	return newLogger(w, zapcore.NewJSONEncoder)
 }

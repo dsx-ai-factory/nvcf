@@ -20,10 +20,12 @@ package audit
 import (
 	"bytes"
 	"encoding/json"
+	"os"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
@@ -41,11 +43,16 @@ func TestNewNoopAuditor(t *testing.T) {
 }
 
 func TestNewLogAuditor(t *testing.T) {
-	auditor, err := NewLogAuditor()
+	// Capture stdout when the constructor binds its output.
+	file, err := os.CreateTemp(t.TempDir(), "audit")
 	require.NoError(t, err)
-	assert.NotNil(t, auditor)
-	auditor.RecordEvent(&AuditPayload{
-		Timestamp: time.Now(),
+	defer file.Close()
+	stdout := os.Stdout
+	os.Stdout = file
+	auditor, err := NewLogAuditor()
+	os.Stdout = stdout
+	require.NoError(t, err)
+	payload := AuditPayload{
 		Operation: "create",
 		Type:      "resource",
 		ActorID:   "user-123",
@@ -55,7 +62,19 @@ func TestNewLogAuditor(t *testing.T) {
 			RequestUri: "/api/v1/resource",
 			HttpStatus: 201,
 		},
-	})
+	}
+	auditor.RecordEvent(&payload)
+
+	out, err := os.ReadFile(file.Name())
+	require.NoError(t, err)
+	require.Equal(t, 1, bytes.Count(out, []byte("\n")))
+	parts := strings.SplitN(string(out), "\t", 4)
+	require.Len(t, parts, 4)
+	assert.Equal(t, "AUDIT", parts[1])
+	assert.Equal(t, "AuditEvent", parts[2])
+	var fields AuditLog
+	require.NoError(t, json.Unmarshal([]byte(parts[3]), &fields))
+	assert.Equal(t, payload, fields.Payload)
 }
 
 func TestAuditLevel_String(t *testing.T) {
@@ -96,39 +115,133 @@ func TestNoopAuditor_RecordEventNil(t *testing.T) {
 	auditor.RecordEvent(&AuditPayload{})
 }
 
-func TestLogAuditor_RecordEvent(t *testing.T) {
+func TestJSONAuditorPreservesEvent(t *testing.T) {
 	var out bytes.Buffer
-	newLogAuditor(&out).RecordEvent(&AuditPayload{Operation: "create"})
-
-	parts := strings.SplitN(out.String(), "\t", 4)
-	require.Len(t, parts, 4)
-	assert.Equal(t, "AUDIT", parts[1])
-	assert.Equal(t, "AuditEvent", parts[2])
-	var fields struct {
+	payload := AuditPayload{
+		ID:              "event-2",
+		ParentAuditID:   "event-1",
+		MachineID:       "worker-1",
+		Timestamp:       time.Now().UTC(),
+		Operation:       "GET",
+		Type:            "API",
+		State:           "served",
+		ActorID:         "issuer_user-123",
+		SubjectID:       "user-123",
+		ActorLocation:   "192.0.2.1",
+		SubjectLocation: "192.0.2.2",
+		ObjectID:        "task-456",
+		ObjectLocation:  "urn:nvcf:cassandra:nvct:tasks",
+		Summary:         "read \"task\"\ncompleted",
+		Data:            AuditRequestData{HttpMethod: "GET", RequestUri: "/v1/tasks/task-456", HttpStatus: 200},
+	}
+	want := payload
+	NewJSONAuditor(&out).RecordEvent(&payload)
+	require.Equal(t, 1, bytes.Count(out.Bytes(), []byte("\n")))
+	var entry struct {
+		Level   string       `json:"level"`
+		Time    string       `json:"ts"`
+		Message string       `json:"msg"`
 		Payload AuditPayload `json:"payload"`
 	}
-	require.NoError(t, json.Unmarshal([]byte(parts[3]), &fields))
-	assert.Equal(t, "create", fields.Payload.Operation)
+	require.NoError(t, json.Unmarshal(out.Bytes(), &entry))
+	assert.Equal(t, "AUDIT", entry.Level)
+	assert.NotEmpty(t, entry.Time)
+	assert.Equal(t, "[AUDIT] AuditEvent", entry.Message)
+	assert.Equal(t, want, entry.Payload)
+}
+
+func TestJSONAuditorDefaults(t *testing.T) {
+	var out bytes.Buffer
+	auditor := NewJSONAuditor(&out)
+	payload := AuditPayload{Operation: "GET", Type: "API", Data: AuditRequestData{HttpStatus: 404}}
+	original := payload
+	start := time.Now()
+	auditor.RecordEvent(&payload)
+	auditor.RecordEvent(&payload)
+	assert.Equal(t, original, payload)
+	payload.ActorID = "health-check"
+	payload.SubjectID = " "
+	auditor.RecordEvent(&payload)
+
+	require.Equal(t, 3, bytes.Count(out.Bytes(), []byte("\n")))
+	decoder := json.NewDecoder(&out)
+	ids := make(map[string]bool)
+	for _, actor := range []string{"unknown", "unknown", "health-check"} {
+		var entry AuditLog
+		require.NoError(t, decoder.Decode(&entry))
+		event := entry.Payload
+		assert.NoError(t, uuid.Validate(event.ID))
+		assert.False(t, ids[event.ID], "reused audit ID %s", event.ID)
+		ids[event.ID] = true
+		assert.WithinRange(t, event.Timestamp, start, time.Now())
+		assert.Equal(t, time.UTC, event.Timestamp.Location())
+		assert.Equal(t, "unknown", event.MachineID)
+		assert.Equal(t, actor, event.ActorID)
+		assert.Equal(t, actor, event.SubjectID)
+		assert.Equal(t, 404, event.Data.HttpStatus)
+	}
+}
+
+func TestJSONAuditorURLs(t *testing.T) {
+	for _, tt := range []struct{ uri, want string }{
+		{"https://user:private-pass@example.org:443/v1/a%2Fb%20c?key=private-query#private-fragment", "https://example.org:443/v1/a%2Fb%20c"},
+		{"/v1/tasks/my task?token=private-token", "/v1/tasks/my%20task"},
+		{"/v1/tasks/my%2Ffirst task?token=private-token", "/v1/tasks/my%2Ffirst%20task"},
+		{"/v1/secrets/token%3Fid", "/v1/secrets/token%3Fid"},
+		{"/v1/tasks?", "/v1/tasks"},
+		{"DATABASE-cluster_by_id", "DATABASE-cluster_by_id"},
+		{"http://[::1%zz?token=private-token", ""},
+		{"https:private-pass@example.org", ""},
+	} {
+		var out bytes.Buffer
+		event := AuditPayload{ObjectLocation: tt.uri, Data: AuditRequestData{RequestUri: tt.uri}}
+		original := event
+		NewJSONAuditor(&out).RecordEvent(&event)
+		var entry AuditLog
+		require.NoError(t, json.Unmarshal(out.Bytes(), &entry))
+		assert.Equal(t, tt.want, entry.Payload.Data.RequestUri)
+		assert.Equal(t, tt.want, entry.Payload.ObjectLocation)
+		assert.Equal(t, original, event)
+		assert.NotContains(t, out.String(), "private-")
+	}
 }
 
 func TestNewJSONLogger(t *testing.T) {
 	var out bytes.Buffer
 	logger := NewJSONLogger(&out).With(zap.String("plugin", "webhook"))
+	logger.Info("[AUDIT] Webhook authentication", zap.String("result", "allow"), zap.String("user_id", "worker-123"))
+	logger.Info("[AUDIT] Webhook authentication", zap.String("result", "deny"), zap.Int("status", 401), zap.String("error", "denied\n\"invalid\""))
 
+	lines := strings.Split(strings.TrimSuffix(out.String(), "\n"), "\n")
+	require.Len(t, lines, 2)
+	for i, want := range []map[string]any{
+		{"level": "AUDIT", "msg": "[AUDIT] Webhook authentication", "plugin": "webhook", "result": "allow", "user_id": "worker-123"},
+		{"level": "AUDIT", "msg": "[AUDIT] Webhook authentication", "plugin": "webhook", "result": "deny", "status": float64(401), "error": "denied\n\"invalid\""},
+	} {
+		var entry map[string]any
+		require.NoError(t, json.Unmarshal([]byte(lines[i]), &entry))
+		assert.NotEmpty(t, entry["ts"])
+		delete(entry, "ts")
+		assert.Equal(t, want, entry)
+	}
+}
+
+func TestNewJSONLoggerKeepsRepeatedEvents(t *testing.T) {
+	var out bytes.Buffer
+	logger := NewJSONLogger(&out)
 	// Send enough identical events to catch Zap's default production sampling.
 	const count = 200
 	for range count {
-		logger.Info("[AUDIT] Webhook authentication", zap.String("result", "allow"))
+		logger.Info("[AUDIT] Worker connected")
 	}
 
 	require.Equal(t, count, bytes.Count(out.Bytes(), []byte("\n")))
-	var entry map[string]string
-	require.NoError(t, json.NewDecoder(&out).Decode(&entry))
-	assert.Equal(t, "AUDIT", entry["level"])
-	assert.NotEmpty(t, entry["ts"])
-	assert.Equal(t, "[AUDIT] Webhook authentication", entry["msg"])
-	assert.Equal(t, "webhook", entry["plugin"])
-	assert.Equal(t, "allow", entry["result"])
+	decoder := json.NewDecoder(&out)
+	for range count {
+		var entry map[string]string
+		require.NoError(t, decoder.Decode(&entry))
+		assert.Equal(t, "[AUDIT] Worker connected", entry["msg"])
+	}
 }
 
 func TestAuditLevelEncoder(t *testing.T) {
