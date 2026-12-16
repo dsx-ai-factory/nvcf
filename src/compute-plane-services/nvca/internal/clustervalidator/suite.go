@@ -270,9 +270,11 @@ func linkReruns(checks []check, rerun map[string]bool) []string {
 
 // recheckReplaces reports whether second, the recheck's result of c, replaces
 // first, its first result. A recheck that could not observe c keeps a failure
-// its first run observed, and, for a check run again only because it is
-// linked to one that did not pass (byLink), whatever its first run observed:
-// any other check that passed first may have run on nothing, as one the
+// its first run observed. A check run again only because it is linked to one
+// that did not pass (byLink) is published unknown when the recheck cannot
+// observe it: the checks linked to it judge the same workloads from the
+// recheck, and a first-run pass from another moment cannot stand beside them.
+// Any other check that passed first may have run on nothing, as one the
 // network-checks ConfigMap drives does when the first pass could not load it.
 // A recheck that passes c where its first run failed adds a warning naming
 // what that run saw, from its error lines in saw.
@@ -286,14 +288,15 @@ func recheckReplaces(log *logrus.Entry, c check, byLink bool, first, second *Val
 			"stands", c.name))
 		return false
 	case byLink && now == unobserved:
-		printWarning(log, fmt.Sprintf("The recheck could not observe %s; what its first run observed stands",
+		// The checks linked to it are published from the recheck, and may
+		// defer to it what they judged then, so a first-run pass from another
+		// moment cannot stand for it: it is published unknown.
+		printWarning(log, fmt.Sprintf("The recheck could not observe %s; it is unknown, not the first run's "+
+			"result, since the checks linked to it were rechecked", c.name))
+		second.Warnings = append(second.Warnings, fmt.Sprintf("Recheck: %s could not be observed again when the "+
+			"checks linked to it were rechecked, so it is published unknown rather than with its first-run result",
 			c.name))
-		// The checks linked to it are published from the recheck, so say that
-		// this one is not, where the summary's readers see it.
-		first.Warnings = append(first.Warnings, fmt.Sprintf("Recheck: %s could not be observed again when the "+
-			"checks linked to it were rechecked; its result is from the first run, not the same moment as theirs",
-			c.name))
-		return false
+		return true
 	case was == failed && now == passed:
 		second.Warnings = append(second.Warnings, clearedWarning(c.name, saw))
 	}

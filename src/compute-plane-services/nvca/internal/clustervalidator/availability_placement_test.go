@@ -240,4 +240,13 @@ func TestSeparatesPeers_RevisionScopedIsUnproven(t *testing.T) {
 			LabelSelector:  &metav1.LabelSelector{MatchLabels: map[string]string{haInstanceLabel: "reval"}},
 			MatchLabelKeys: []string{appsv1.ControllerRevisionHashLabelKey}}}}}
 	assert.Equal(t, separationNone, zoneSpread(tpl))
+
+	// A key the controller sets per member leaves the term no other member.
+	term.MatchLabelKeys = []string{appsv1.PodIndexLabel}
+	assert.False(t, separatesPeers("nvcf", own, term))
+	// A mismatch key the controller sets is on every pod, though the template
+	// lacks it.
+	term.MatchLabelKeys = nil
+	term.MismatchLabelKeys = []string{appsv1.ControllerRevisionHashLabelKey}
+	assert.False(t, separatesPeers("nvcf", labels.Set{haInstanceLabel: "reval"}, term))
 }
