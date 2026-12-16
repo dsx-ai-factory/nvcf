@@ -29,6 +29,7 @@ go_library(
         "zz_generated.deepcopy.go",
     ],
     embedsrcs = [
+        "manifests/fluent-bit-log-reader.lua.tmpl",
         "manifests/fluent-bit.conf.tmpl",
     ],
     importpath = "github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/icms-translate/translate/common",
