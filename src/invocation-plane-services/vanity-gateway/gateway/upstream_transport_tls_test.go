@@ -95,16 +95,43 @@ func TestUpstreamTransportDialsHTTPS(t *testing.T) {
 			}
 		})
 		t.Cleanup(stopServer)
+		handshakeStarted := make(chan struct{}, 1)
 		handshakeDone := make(chan error, 1)
 		ctx := httptrace.WithClientTrace(context.Background(), &httptrace.ClientTrace{
+			TLSHandshakeStart: func() {
+				select {
+				case handshakeStarted <- struct{}{}:
+				default:
+				}
+			},
 			TLSHandshakeDone: func(_ tls.ConnectionState, err error) { handshakeDone <- err },
 		})
-		ctx, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
+		ctx, cancel := context.WithCancel(ctx)
 		defer cancel()
-		start := time.Now()
-		_, err = get(t, ctx, newUpstreamTransport(), "https://"+ln.Addr().String())
-		require.ErrorIs(t, err, context.DeadlineExceeded)
-		assert.Less(t, time.Since(start), time.Second)
+		transport := newUpstreamTransport()
+		t.Cleanup(transport.CloseIdleConnections)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+ln.Addr().String(), nil)
+		require.NoError(t, err)
+		result := make(chan error, 1)
+		go func() {
+			resp, err := transport.RoundTrip(req)
+			if resp != nil {
+				_ = resp.Body.Close()
+			}
+			result <- err
+		}()
+		select {
+		case <-handshakeStarted:
+		case <-time.After(5 * time.Second):
+			t.Fatal("the handshake had not started 5 seconds after the request")
+		}
+		cancel()
+		select {
+		case err := <-result:
+			require.ErrorIs(t, err, context.Canceled)
+		case <-time.After(time.Second):
+			t.Fatal("the request had not returned a second after it was canceled")
+		}
 
 		// The transport keeps the dial going for later requests. End the
 		// stalled handshake from the server side and wait for it.
