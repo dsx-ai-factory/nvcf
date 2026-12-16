@@ -621,6 +621,9 @@ func (s *haTopologyScan) judgeStorage(ctx context.Context, client kubernetes.Int
 			return
 		}
 		class = sc
+		// A claim that names no class gets the admitted default, which the
+		// named class can be.
+		isDefault = s.admittedDefault(ctx, client, sc)
 	} else {
 		list, err := observe(ctx, func(c context.Context) (*storagev1.StorageClassList, error) {
 			return client.StorageV1().StorageClasses().List(c, metav1.ListOptions{})
@@ -658,6 +661,30 @@ func (s *haTopologyScan) judgeStorage(ctx context.Context, client kubernetes.Int
 	}
 	s.judgeAllowedTopologies(class, isDefault)
 	s.judgeLocalVolumes(ctx, client, class)
+}
+
+// admittedDefault reports whether sc is the default StorageClass a claim that
+// names no class gets: marked default and, where several are, the one the
+// admission plugin picks. When the classes cannot be listed, its own mark
+// decides.
+func (s *haTopologyScan) admittedDefault(ctx context.Context, client kubernetes.Interface,
+	sc *storagev1.StorageClass) bool {
+	if sc.Annotations[defaultClassAnnotation] != annotationTrue && sc.Annotations[betaDefaultClassAnnotation] != annotationTrue {
+		return false
+	}
+	list, err := observe(ctx, func(c context.Context) (*storagev1.StorageClassList, error) {
+		return client.StorageV1().StorageClasses().List(c, metav1.ListOptions{})
+	})
+	if err != nil {
+		return true
+	}
+	var defaults []storagev1.StorageClass
+	for _, c := range list.Items {
+		if c.Annotations[defaultClassAnnotation] == annotationTrue || c.Annotations[betaDefaultClassAnnotation] == annotationTrue {
+			defaults = append(defaults, c)
+		}
+	}
+	return len(defaults) == 0 || admittedDefaultClass(defaults) == sc.Name
 }
 
 // judgeAllowedTopologies judges, for each quorum service that provisions its

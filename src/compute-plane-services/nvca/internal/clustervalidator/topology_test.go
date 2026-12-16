@@ -774,6 +774,15 @@ func TestCheckHATopology_AllowedTopologies(t *testing.T) {
 	s, _ = run(restricted(corev1.LabelTopologyZone, "zone-a", "zone-b", "zone-c"))
 	requireRow(t, s, rowPass)
 
+	// Named explicitly, the default class still serves the claims that name
+	// no class.
+	t.Run("named default", func(t *testing.T) {
+		t.Setenv(storageClassEnv, "standard")
+		s, log := run(restricted(corev1.LabelTopologyZone, "zone-a", "zone-b"))
+		requireRow(t, s, rowFail)
+		assert.Contains(t, log, "nats-system/nats: StorageClass standard provisions volumes only in zone(s)")
+	})
+
 	// Before install the quorum services are taken to use the stack's class.
 	s, log = runTopologyLogged(t, HAModeEnforced, false,
 		append(threeZones(3), restricted(corev1.LabelTopologyZone, "zone-a"))...)
