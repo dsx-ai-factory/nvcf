@@ -237,6 +237,10 @@ func TestUpstreamTransportFinishesUploadAfterEarlyAnswer(t *testing.T) {
 		upstream := startResetUpstream(t, answer)
 		// Enough for the upstream to answer and leave some unread.
 		source := &failingReader{fill: fillReader{n: resetUpstreamRead + 1<<10}, blocked: make(chan struct{}), fail: make(chan struct{}), err: clientReset}
+		// Cleanup fails the body too, so a failed assertion does not leave the
+		// upload waiting on it.
+		failSource := sync.OnceFunc(func() { close(source.fail) })
+		t.Cleanup(failSource)
 		body := newTrackedBody(source)
 		run := upload(t, context.Background(), upstream.url("/upload"), body)
 
@@ -252,7 +256,7 @@ func TestUpstreamTransportFinishesUploadAfterEarlyAnswer(t *testing.T) {
 		}
 		close(gate)
 		waitForReset(t, run.conn)
-		close(source.fail)
+		failSource()
 		body.requireClosed(t)
 		select {
 		case <-run.held:

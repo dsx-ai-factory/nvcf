@@ -650,6 +650,7 @@ func TestDecisionRoutesRelayEarlyUpstreamAnswerAfterUploadReset(t *testing.T) {
 			gateway := httptest.NewServer(h2c.NewHandler(mux, &http2.Server{}))
 			t.Cleanup(gateway.Close)
 			client := idleTestClient("h2c")
+			t.Cleanup(client.CloseIdleConnections)
 
 			outcomes := map[string]int{}
 			for range tries {
