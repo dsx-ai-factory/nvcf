@@ -133,6 +133,11 @@ type ControllerOptions struct {
 	// utilsHAImplemented is true and the instance concurrency allows at least one request per replica. An unknown value
 	// means none.
 	UtilsHAMode string
+	// WorkerIdentityEnabled gates projected ServiceAccount token provisioning for
+	// MiniService utils pods (self-hosted PSAT mode).
+	WorkerIdentityEnabled bool
+	// ClusterID is the NVCF cluster identifier, used to set the PSAT token audience.
+	ClusterID string
 
 	// Internal use.
 	cacheDir string
