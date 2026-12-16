@@ -1609,7 +1609,7 @@ nvca_cluster_validator_endpoint_reachable{critical="true"} == 0
 nvca_cluster_validator_last_run_timestamp_seconds == 0
 ```
 
-Do not alert on `absent()` of `envoy_gateway`, `external_lb`, `node_to_node`, `ha_guarantee` or `ha_topology`: each is absent on healthy clusters by design (NVCF Gateways another implementation runs, a NodePort-exposed NVCF Gateway, a single eligible node, a stack installed with `highAvailability.mode: none`), so such an alert fires forever. No series carries the validator's role, so an `absent()` on any role-specific or configured check cannot be scoped by role either. If you need one, scope it with `nvca_cluster_name` to the clusters where you know the check runs. For critical checks, `ready == 0` already covers absence.
+Do not alert on `absent()` of `envoy_gateway`, `external_lb`, `node_to_node`, `ha_guarantee` or `ha_topology`: each is absent on healthy clusters by design (NVCF Gateways another implementation runs, a NodePort-exposed NVCF Gateway, a single eligible node, a stack installed with `highAvailability.mode: none`), so such an alert fires forever. No series carries the validator's role, so an `absent()` on any role-specific or configured check cannot be scoped by role either. If you need one, scope it with `nvca_cluster_name` to the clusters where you know the check runs. For critical checks that run but cannot be observed, `ready == 0` already covers absence; it does not cover a check that does not apply, such as `ha_topology` with no HA mode.
 
 ### Edge cases
 

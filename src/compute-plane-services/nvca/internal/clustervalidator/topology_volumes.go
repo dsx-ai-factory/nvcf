@@ -254,7 +254,7 @@ func (s *haTopologyScan) judgePins(svc haWorkloadPlacement, pins []memberPin, el
 		return
 	}
 	short := false
-	byNode, unresolved := map[string][]string{}, map[string]bool{}
+	byNode, unresolved := map[string][]string{}, map[string][]string{}
 	var placeable []memberPin
 	for _, p := range pins {
 		switch {
@@ -266,9 +266,9 @@ func (s *haTopologyScan) judgePins(svc haWorkloadPlacement, pins []memberPin, el
 			continue
 		case p.node == "":
 			// No node carries the hostname: even a node named after it is
-			// not the one the volume requires.
-			unresolved[p.host] = true
-			byNode[p.host] = append(byNode[p.host], p.member)
+			// not the one the volume requires. Kept apart from node names,
+			// which a hostname can equal.
+			unresolved[p.host] = append(unresolved[p.host], p.member)
 			continue
 		}
 		byNode[p.node] = append(byNode[p.node], p.member)
@@ -278,11 +278,7 @@ func (s *haTopologyScan) judgePins(svc haWorkloadPlacement, pins []memberPin, el
 	}
 	for _, node := range slices.Sorted(maps.Keys(byNode)) {
 		members := byNode[node]
-		why := s.pinUnusable(node, eligible, svc.placement)
-		if unresolved[node] {
-			why = "is not in the cluster"
-		}
-		if why != "" {
+		if why := s.pinUnusable(node, eligible, svc.placement); why != "" {
 			pins, they := "a node-local volume pins", "it"
 			if len(members) > 1 {
 				pins, they = "node-local volumes pin", "they"
@@ -298,6 +294,17 @@ func (s *haTopologyScan) judgePins(svc haWorkloadPlacement, pins []memberPin, el
 				svc.name, joinAnd(members), node, s.mode.asks(haFailsEnforced, "one member per node"))
 			short = true
 		}
+	}
+	for _, host := range slices.Sorted(maps.Keys(unresolved)) {
+		members := unresolved[host]
+		pins, they := "a node-local volume pins", "it"
+		if len(members) > 1 {
+			pins, they = "node-local volumes pin", "they"
+		}
+		s.finding(haFailsEnforced, haPinnedAdvice, "%s: %s %s to node %s, which is not in the cluster, so %s cannot "+
+			"run on any node; %s", svc.name, pins, joinAnd(members), host, they,
+			s.mode.asks(haFailsEnforced, "every member on a node it can run on"))
+		short = true
 	}
 	if problem, crowded := pinnedZoneSkew(int(svc.replicas), placeable, eligible); problem != "" {
 		ask := s.mode.asks(haFailsEnforced, "that spread")

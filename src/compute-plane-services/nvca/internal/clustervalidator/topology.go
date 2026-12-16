@@ -445,14 +445,11 @@ func (s *haTopologyScan) judgeQuorum(services []haWorkloadPlacement, pins map[st
 	}
 	if len(unknown) > 0 && len(union.sure) < int(minQuorumSize) && len(s.usable) >= int(minQuorumSize) {
 		// The services that could not be read may run on more nodes, so
-		// the floor is not shown to be missed; the row is unknown.
+		// the shared floor is not shown to be missed; the row is unknown.
+		// What each service that was read lacks on its own still stands.
 		printInfo(s.log, fmt.Sprintf("  %d node(s) can run the quorum services that could be read; the nodes "+
 			"and zones of all of them are not judged without %s", len(union.sure), joinAnd(unknown)))
-		for i, svc := range services {
-			if !svc.unknown {
-				s.judgePins(svc, pins[svc.name], each[i].sure)
-			}
-		}
+		s.judgeEachService(services, each, pins, -1)
 		return
 	}
 	if len(union.sure) < int(minQuorumSize) {
@@ -463,15 +460,24 @@ func (s *haTopologyScan) judgeQuorum(services []haWorkloadPlacement, pins map[st
 		return
 	}
 	printSuccess(s.log, fmt.Sprintf("Quorum services can run on %d node(s)", len(union.sure)))
-	unionZones := s.judgeZones(union, len(unknown) == 0)
+	s.judgeEachService(services, each, pins, s.judgeZones(union, len(unknown) == 0))
+}
 
+// judgeEachService judges the nodes and zones each quorum service that was
+// read can use on its own, each[i] for services[i], and its pinned members:
+// another service's nodes or zones can make up the shared count while this
+// one cannot use them. A service not installed is judged by the nodes a pod
+// with no tolerations or node selector can use, as before install, so other
+// services' tolerations do not carry it. unionZones is the zones the shared
+// count found, or -1 when it was not judged; with fewer than the minimum, the
+// shared finding stands for each service's zones.
+func (s *haTopologyScan) judgeEachService(services []haWorkloadPlacement, each []haNodes,
+	pins map[string][]memberPin, unionZones int) {
 	for i, svc := range services {
 		if svc.unknown {
 			continue
 		}
-		if svc.placement.known && len(each[i].sure) >= int(minQuorumSize) && unionZones >= haMinZones {
-			// Another service's zone can make up the union's count while
-			// this one cannot place a member in it.
+		if len(each[i].sure) >= int(minQuorumSize) && (unionZones < 0 || unionZones >= haMinZones) {
 			if zones, _ := zonesOf(each[i].sure); len(zones) < haMinZones {
 				s.finding(haFailsEnforced, haZonesAdvice, "%s: its %d eligible node(s) span %d zone(s)%s; %s, "+
 					"one for each member (placement: %s)", svc.name, len(each[i].sure), len(zones),
@@ -479,7 +485,7 @@ func (s *haTopologyScan) judgeQuorum(services []haWorkloadPlacement, pins map[st
 						haMinZones)), svc.placement)
 			}
 		}
-		if svc.placement.known && len(each[i].sure) < int(minQuorumSize) {
+		if len(each[i].sure) < int(minQuorumSize) {
 			s.finding(haFailsEnforced, haCapacityAdvice, "%s: %d eligible node(s)%s; %s, so each member of the "+
 				"quorum runs on its own node (placement: %s)", svc.name, len(each[i].sure),
 				nodeNames(each[i].sure, " (", ")"),

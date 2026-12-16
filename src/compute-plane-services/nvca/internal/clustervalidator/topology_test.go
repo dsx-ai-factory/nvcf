@@ -35,6 +35,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/kubernetes/fake"
+	ktesting "k8s.io/client-go/testing"
 )
 
 const instanceKey = "app.kubernetes.io/instance"
@@ -757,4 +758,37 @@ func TestCheckHATopology_AllowedTopologiesNotAssessed(t *testing.T) {
 	assert.Contains(t, strings.Join(s.Warnings, "; "), "StorageClass "+class.Name+" restricts where it "+
 		"provisions volumes (allowedTopologies); whether it can provision in each zone the quorum services need "+
 		"is not assessed")
+}
+
+// One namespace's StatefulSets that cannot be read leave the shared count
+// unknown, but a service that was read and lacks nodes on its own still
+// fails.
+func TestCheckHATopology_UnreadServiceKeepsProvenShortfalls(t *testing.T) {
+	pool := labelledWith("pool", "small")
+	objs := []runtime.Object{topoNode("node-1", "zone-a", pool), topoNode("node-2", "zone-b", pool),
+		topoNode("node-3", "zone-c"), topoNode("node-4", "zone-c"),
+		natsSet(selectorSpec("pool", "small")), openBaoSet(selectorSpec("pool", "small")), delayedDefault()}
+	client := fake.NewSimpleClientset(objs...)
+	client.PrependReactor("list", "statefulsets", func(a ktesting.Action) (bool, runtime.Object, error) {
+		if a.GetNamespace() == "cassandra-system" {
+			return true, nil, apierrors.NewForbidden(schema.GroupResource{Resource: "statefulsets"}, "",
+				errors.New("denied"))
+		}
+		return false, nil, nil
+	})
+	s := runTopologyWith(t, client, HAModeEnforced, true)
+	requireRow(t, s, rowFail)
+}
+
+// A quorum service not installed is judged by the nodes a pod with no
+// tolerations can use: the others' tolerations do not carry it.
+func TestCheckHATopology_UninstalledServiceIsJudgedByTheBaseline(t *testing.T) {
+	tolerating := corev1.PodSpec{Tolerations: []corev1.Toleration{{Key: "dedicated",
+		Operator: corev1.TolerationOpExists}}}
+	objs := []runtime.Object{topoNode("node-1", "zone-a"), topoNode("node-2", "zone-b"),
+		topoNode("node-3", "zone-c", taintedWith("dedicated", corev1.TaintEffectNoSchedule)),
+		natsSet(tolerating), openBaoSet(tolerating), delayedDefault()}
+	s, log := runTopologyLogged(t, HAModeEnforced, true, objs...)
+	requireRow(t, s, rowFail)
+	assert.Contains(t, log, "cassandra-system/cassandra: 2 eligible node(s)")
 }

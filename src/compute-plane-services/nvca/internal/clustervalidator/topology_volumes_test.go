@@ -474,3 +474,16 @@ func TestCheckHATopology_BoundVolumeMissingFromTheRead(t *testing.T) {
 	requireRow(t, s, nil)
 	assert.Contains(t, strings.Join(topologyWarnings(s), "; "), "bound but not found")
 }
+
+// A hostname no node carries is kept apart from a node of that name: a member
+// pinned to the node whose hostname label resolves is not reported with it.
+func TestCheckHATopology_UnresolvedHostnameKeptApartFromNodeNames(t *testing.T) {
+	nats := claimed(natsSet(corev1.PodSpec{}), 3)
+	objs := pinnedCluster(nats, pinned(nats, "host-a", "n1")...)
+	objs = append(objs, topoNode("n1", "zone-c", labelledWith(corev1.LabelHostname, "host-a")))
+	s, log := runTopologyLogged(t, HAModeEnforced, true, objs...)
+	requireRow(t, s, rowFail)
+	assert.Contains(t, log, "nats-system/nats: a node-local volume pins nats-1 to node n1, which is not in the "+
+		"cluster")
+	assert.NotContains(t, log, "pin nats-0 and nats-1 to node n1")
+}
