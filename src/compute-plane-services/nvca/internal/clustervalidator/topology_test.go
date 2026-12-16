@@ -719,3 +719,42 @@ func TestRun_HATopologyFollowsNVCFHAMode(t *testing.T) {
 		assert.NotContains(t, s.Checks, CheckKeyHATopology, "the HA rows judge the control plane only")
 	})
 }
+
+// Zones are judged for each quorum service too: another service's zone can
+// make up the count while this one cannot place a member there.
+func TestCheckHATopology_ZonesForEachService(t *testing.T) {
+	objs := []runtime.Object{
+		topoNode("node-1", "zone-a", labelledWith("pool", "db")), topoNode("node-2", "zone-b", labelledWith("pool", "db")),
+		topoNode("node-3", "zone-b", labelledWith("pool", "db")), topoNode("node-4", "zone-c"),
+		natsSet(corev1.PodSpec{}), openBaoSet(corev1.PodSpec{}), cassandraSet(selectorSpec("pool", "db")),
+		delayedDefault(),
+	}
+	s, log := runTopologyLogged(t, HAModeEnforced, true, objs...)
+	requireRow(t, s, rowFail)
+	assert.Contains(t, log, "cassandra-system/cassandra: its 3 eligible node(s) span 2 zone(s)")
+}
+
+// StatefulSets that cannot be read leave their services unknown, not
+// uninstalled: their tolerations may admit a node the defaults would not, so
+// a node shortage is not shown.
+func TestCheckHATopology_UnreadStatefulSetsAreNotUninstalled(t *testing.T) {
+	objs := []runtime.Object{topoNode("node-1", "zone-a"), topoNode("node-2", "zone-b"),
+		topoNode("node-3", "zone-c", taintedWith("dedicated", corev1.TaintEffectNoSchedule)), delayedDefault()}
+	client := fake.NewSimpleClientset(objs...)
+	failWith(client, "list", "statefulsets", apierrors.NewForbidden(schema.GroupResource{Resource: "statefulsets"},
+		"", errors.New("denied")))
+	s := runTopologyWith(t, client, HAModeEnforced, true)
+	requireRow(t, s, nil)
+}
+
+// A StorageClass restricted by allowedTopologies is reported as not assessed,
+// in the published warnings.
+func TestCheckHATopology_AllowedTopologiesNotAssessed(t *testing.T) {
+	class := delayedDefault()
+	class.AllowedTopologies = []corev1.TopologySelectorTerm{{MatchLabelExpressions: []corev1.TopologySelectorLabelRequirement{
+		{Key: corev1.LabelTopologyZone, Values: []string{"zone-a"}}}}}
+	s := runTopology(t, HAModeEnforced, true, append(threeZones(3), append(installedQuorum(corev1.PodSpec{}), class)...)...)
+	assert.Contains(t, strings.Join(s.Warnings, "; "), "StorageClass "+class.Name+" restricts where it "+
+		"provisions volumes (allowedTopologies); whether it can provision in each zone the quorum services need "+
+		"is not assessed")
+}

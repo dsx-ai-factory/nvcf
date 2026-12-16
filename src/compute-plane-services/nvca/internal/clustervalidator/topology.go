@@ -124,6 +124,9 @@ type haTopologyScan struct {
 	volumes     []corev1.PersistentVolume
 	volumesRead bool
 	volumesErr  error
+	// volumesReread says the volumes were read again for a bound claim the
+	// first read did not see.
+	volumesReread bool
 
 	failures []string
 	advice   []string
@@ -319,13 +322,16 @@ type haWorkloadPlacement struct {
 	replicas  int32
 	// sts is a quorum service's StatefulSet, nil when it is not installed.
 	sts *appsv1.StatefulSet
+	// unknown says its StatefulSets could not be read, so whether it is
+	// installed, and where it can run, is not known.
+	unknown bool
 }
 
 // quorumServices returns each quorum service not declared external, by its
 // live StatefulSet when there is one and as not installed otherwise.
 func (s *haTopologyScan) quorumServices(ctx context.Context, client kubernetes.Interface) []haWorkloadPlacement {
 	external, _ := externalComponents()
-	sets := map[string][]appsv1.StatefulSet{}
+	sets, unreadNS := map[string][]appsv1.StatefulSet{}, map[string]bool{}
 	var out []haWorkloadPlacement
 	for _, w := range haWorkloads {
 		if w.tier != haQuorum || external[w.component] {
@@ -339,10 +345,15 @@ func (s *haTopologyScan) quorumServices(ctx context.Context, client kubernetes.I
 			})
 			if err != nil {
 				s.unreadable("StatefulSets in "+ns, err)
+				unreadNS[ns] = true
 			} else {
 				items = list.Items
 			}
 			sets[ns] = items
+		}
+		if unreadNS[ns] {
+			out = append(out, haWorkloadPlacement{name: ns + "/" + w.release, unknown: true})
+			continue
 		}
 		found := false
 		for i := range items {
@@ -411,7 +422,12 @@ func (s *haTopologyScan) judgeQuorum(services []haWorkloadPlacement, pins map[st
 	}
 	each := make([]haNodes, len(services))
 	var union haNodes
+	var unknown []string
 	for i, svc := range services {
+		if svc.unknown {
+			unknown = append(unknown, svc.name)
+			continue
+		}
 		each[i] = s.nodesFor(svc.placement)
 		union = union.union(each[i])
 		maybe := ""
@@ -422,6 +438,23 @@ func (s *haTopologyScan) judgeQuorum(services []haWorkloadPlacement, pins map[st
 			svc.placement))
 	}
 
+	if len(unknown) > 0 && len(union.sure) < int(minQuorumSize) && len(s.usable) < int(minQuorumSize) {
+		// The cluster itself has too few usable nodes, whatever the services
+		// that could not be read are.
+		union = haNodes{sure: s.usable}
+	}
+	if len(unknown) > 0 && len(union.sure) < int(minQuorumSize) && len(s.usable) >= int(minQuorumSize) {
+		// The services that could not be read may run on more nodes, so
+		// the floor is not shown to be missed; the row is unknown.
+		printInfo(s.log, fmt.Sprintf("  %d node(s) can run the quorum services that could be read; the nodes "+
+			"and zones of all of them are not judged without %s", len(union.sure), joinAnd(unknown)))
+		for i, svc := range services {
+			if !svc.unknown {
+				s.judgePins(svc, pins[svc.name], each[i].sure)
+			}
+		}
+		return
+	}
 	if len(union.sure) < int(minQuorumSize) {
 		s.finding(haFails, haNodesAdvice, "quorum services: %d node(s) can run them%s; mode %s requires at least "+
 			"%d, one for each member of a %d-member quorum%s", len(union.sure), nodeNames(union.sure, " (", ")"),
@@ -430,9 +463,22 @@ func (s *haTopologyScan) judgeQuorum(services []haWorkloadPlacement, pins map[st
 		return
 	}
 	printSuccess(s.log, fmt.Sprintf("Quorum services can run on %d node(s)", len(union.sure)))
-	s.judgeZones(union)
+	unionZones := s.judgeZones(union, len(unknown) == 0)
 
 	for i, svc := range services {
+		if svc.unknown {
+			continue
+		}
+		if svc.placement.known && len(each[i].sure) >= int(minQuorumSize) && unionZones >= haMinZones {
+			// Another service's zone can make up the union's count while
+			// this one cannot place a member in it.
+			if zones, _ := zonesOf(each[i].sure); len(zones) < haMinZones {
+				s.finding(haFailsEnforced, haZonesAdvice, "%s: its %d eligible node(s) span %d zone(s)%s; %s, "+
+					"one for each member (placement: %s)", svc.name, len(each[i].sure), len(zones),
+					describeZonesIn(zones), s.mode.asks(haFailsEnforced, fmt.Sprintf("at least %d zones",
+						haMinZones)), svc.placement)
+			}
+		}
 		if svc.placement.known && len(each[i].sure) < int(minQuorumSize) {
 			s.finding(haFailsEnforced, haCapacityAdvice, "%s: %d eligible node(s)%s; %s, so each member of the "+
 				"quorum runs on its own node (placement: %s)", svc.name, len(each[i].sure),
@@ -443,16 +489,23 @@ func (s *haTopologyScan) judgeQuorum(services []haWorkloadPlacement, pins map[st
 	}
 }
 
-// judgeZones counts the zones of the nodes the quorum services can run on.
-func (s *haTopologyScan) judgeZones(nodes haNodes) {
+// judgeZones counts the zones of the nodes the quorum services can run on,
+// and returns how many. complete is false when some services could not be
+// read, so a shortfall is not shown.
+func (s *haTopologyScan) judgeZones(nodes haNodes, complete bool) int {
 	zones, unlabelled := zonesOf(nodes.sure)
+	if !complete && len(zones) < haMinZones {
+		printInfo(s.log, fmt.Sprintf("  Their nodes span %d zone(s); the zones of all of them are not judged "+
+			"without the services that could not be read", len(zones)))
+		return len(zones)
+	}
 	if len(zones) >= haMinZones {
 		msg := fmt.Sprintf("Their nodes span %d zones: %s", len(zones), describeZones(zones))
 		if len(unlabelled) > 0 {
 			msg += fmt.Sprintf("; %d carry no zone label (%s)", len(unlabelled), nameList(unlabelled))
 		}
 		printSuccess(s.log, msg)
-		return
+		return len(zones)
 	}
 	detail := ""
 	if len(unlabelled) > 0 {
@@ -464,6 +517,7 @@ func (s *haTopologyScan) judgeZones(nodes haNodes) {
 		"fewer than %d zones Tier-2 is not AZ-HA%s", len(nodes.sure), len(zones), describeZonesIn(zones), detail,
 		s.mode.asks(haFailsEnforced, fmt.Sprintf("at least %d zones", haMinZones)), corev1.LabelTopologyZone,
 		haMinZones, nodes.uncounted())
+	return len(zones)
 }
 
 // zonesOf counts nodes per zone label, and lists the nodes without one.
@@ -580,6 +634,15 @@ func (s *haTopologyScan) judgeStorage(ctx context.Context, client kubernetes.Int
 			"quorum member's volume once the member is placed, so a zonal volume cannot tie it to a zone its spread "+
 			"or a node failure leaves no room in", class.Name, binding,
 			s.mode.asks(haFailsEnforced, string(storagev1.VolumeBindingWaitForFirstConsumer)))
+	}
+	if len(class.AllowedTopologies) > 0 {
+		// Provisioning honours them for every new claim, at install, scale-out
+		// and member replacement, but which zones they leave each quorum
+		// service is not judged: say so where the summary's readers see it.
+		msg := fmt.Sprintf("StorageClass %s restricts where it provisions volumes (allowedTopologies); whether it "+
+			"can provision in each zone the quorum services need is not assessed", class.Name)
+		printWarning(s.log, msg)
+		s.state.Warnings = append(s.state.Warnings, haTopologyLabel+": "+msg)
 	}
 	s.judgeLocalVolumes(ctx, client, class)
 }

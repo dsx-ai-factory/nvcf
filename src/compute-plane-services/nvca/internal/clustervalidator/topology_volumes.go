@@ -20,6 +20,7 @@ package clustervalidator
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -42,9 +43,12 @@ const (
 		"its member when its node fails."
 )
 
-// memberPin is a quorum member whose bound volume requires one node.
+// memberPin is a quorum member whose bound volumes require one node. A
+// hostname no node carries leaves node "" and names it in host; volumes
+// that require different nodes leave conflict set to those nodes.
 type memberPin struct {
-	member, node, zone string
+	member, node, zone, host string
+	conflict                 []string
 }
 
 // persistentVolumes lists the PersistentVolumes once, for the members they pin
@@ -97,40 +101,94 @@ func (s *haTopologyScan) memberPins(ctx context.Context, client kubernetes.Inter
 			}
 			claims[ns] = byName
 		}
-		for ordinal := range int(svc.replicas) {
+		start := 0
+		if sts.Spec.Ordinals != nil {
+			start = int(sts.Spec.Ordinals.Start)
+		}
+		for ordinal := start; ordinal < start+int(svc.replicas); ordinal++ {
 			member := fmt.Sprintf("%s-%d", sts.Name, ordinal)
-			if node, found := s.pinOf(ctx, client, byName, sts.Spec.VolumeClaimTemplates, member); found {
-				out[svc.name] = append(out[svc.name], memberPin{member: member, node: node,
-					zone: s.zoneOfNode(node)})
+			if pin, found := s.pinOf(ctx, client, byName, sts.Spec.VolumeClaimTemplates, member); found {
+				out[svc.name] = append(out[svc.name], pin)
 			}
 		}
 	}
 	return out
 }
 
-// pinOf is the node member's bound volume requires, when one of its claims,
-// named after templates, is bound to a volume that requires one node.
+// pinOf is the pin of member's bound volumes, named after templates, that
+// require one node each: every such volume must be on the node the member
+// runs on, so volumes that require different nodes leave it none. A bound
+// volume missing from the PersistentVolumes read is read again, since it may
+// be newer; one still missing leaves the member unknown, not unpinned.
 func (s *haTopologyScan) pinOf(ctx context.Context, client kubernetes.Interface,
 	claims map[string]*corev1.PersistentVolumeClaim, templates []corev1.PersistentVolumeClaim, member string) (
-	string, bool) {
+	memberPin, bool) {
+	var hosts []string
 	for _, tpl := range templates {
 		pvc := claims[tpl.Name+"-"+member]
 		if pvc == nil || pvc.Spec.VolumeName == "" {
 			continue
 		}
-		pvs, ok := s.persistentVolumes(ctx, client)
-		if !ok {
-			return "", false
-		}
-		i := slices.IndexFunc(pvs, func(pv corev1.PersistentVolume) bool { return pv.Name == pvc.Spec.VolumeName })
-		if i < 0 || !boundTo(&pvs[i], pvc) {
+		pv, ok := s.boundVolume(ctx, client, pvc)
+		if !ok || pv == nil || !boundTo(pv, pvc) {
 			continue
 		}
-		if host := pinnedHostname(&pvs[i]); host != "" {
-			return s.nodeNamed(host), true
+		if host := pinnedHostname(pv); host != "" && !slices.Contains(hosts, host) {
+			hosts = append(hosts, host)
 		}
 	}
-	return "", false
+	if len(hosts) == 0 {
+		return memberPin{}, false
+	}
+	pin := memberPin{member: member, host: hosts[0]}
+	for _, host := range hosts {
+		node := s.nodeNamed(host)
+		if node == "" {
+			node = host
+		}
+		pin.conflict = append(pin.conflict, node)
+	}
+	if len(hosts) > 1 {
+		return pin, true
+	}
+	pin.conflict = nil
+	if pin.node = s.nodeNamed(hosts[0]); pin.node != "" {
+		pin.zone = s.zoneOfNode(pin.node)
+	}
+	return pin, true
+}
+
+// boundVolume is the PersistentVolume pvc is bound to, read again once when
+// the first read has not seen it. ok is false when the volumes cannot be read
+// or it is still missing, which is recorded as unread.
+func (s *haTopologyScan) boundVolume(ctx context.Context, client kubernetes.Interface,
+	pvc *corev1.PersistentVolumeClaim) (*corev1.PersistentVolume, bool) {
+	find := func(pvs []corev1.PersistentVolume) *corev1.PersistentVolume {
+		i := slices.IndexFunc(pvs, func(pv corev1.PersistentVolume) bool { return pv.Name == pvc.Spec.VolumeName })
+		if i < 0 {
+			return nil
+		}
+		return &pvs[i]
+	}
+	pvs, ok := s.persistentVolumes(ctx, client)
+	if !ok {
+		return nil, false
+	}
+	if pv := find(pvs); pv != nil {
+		return pv, true
+	}
+	if !s.volumesReread {
+		s.volumesReread, s.volumesRead = true, false
+		if pvs, ok = s.persistentVolumes(ctx, client); !ok {
+			return nil, false
+		}
+		if pv := find(pvs); pv != nil {
+			return pv, true
+		}
+	}
+	s.unreadable("PersistentVolume "+pvc.Spec.VolumeName+" of claim "+pvc.Namespace+"/"+pvc.Name,
+		errors.New("bound but not found"))
+	return nil, false
 }
 
 // boundTo reports whether pv is bound to pvc, and not to an earlier claim of
@@ -161,15 +219,16 @@ func pinnedHostname(pv *corev1.PersistentVolume) string {
 	return host
 }
 
-// nodeNamed is the node whose kubernetes.io/hostname label is host, or host
-// itself when no node carries it.
+// nodeNamed is the node whose kubernetes.io/hostname label is host, or ""
+// when no node carries it: a node named host with another hostname label
+// does not satisfy a volume that requires host.
 func (s *haTopologyScan) nodeNamed(host string) string {
 	for i := range s.nodes {
 		if s.nodes[i].Labels[corev1.LabelHostname] == host {
 			return s.nodes[i].Name
 		}
 	}
-	return host
+	return ""
 }
 
 // zoneOfNode is the zone label of the node named name, "" when it has none or
@@ -195,9 +254,23 @@ func (s *haTopologyScan) judgePins(svc haWorkloadPlacement, pins []memberPin, el
 		return
 	}
 	short := false
-	byNode := map[string][]string{}
+	byNode, unresolved := map[string][]string{}, map[string]bool{}
 	var placeable []memberPin
 	for _, p := range pins {
+		switch {
+		case len(p.conflict) > 0:
+			s.finding(haFailsEnforced, haPinnedAdvice, "%s: node-local volumes pin member %s to nodes %s at once, "+
+				"so it cannot run on any node; %s", svc.name, p.member, joinAnd(p.conflict),
+				s.mode.asks(haFailsEnforced, "every member on a node it can run on"))
+			short = true
+			continue
+		case p.node == "":
+			// No node carries the hostname: even a node named after it is
+			// not the one the volume requires.
+			unresolved[p.host] = true
+			byNode[p.host] = append(byNode[p.host], p.member)
+			continue
+		}
 		byNode[p.node] = append(byNode[p.node], p.member)
 		if slices.ContainsFunc(eligible, func(n *corev1.Node) bool { return n.Name == p.node }) {
 			placeable = append(placeable, p)
@@ -205,7 +278,11 @@ func (s *haTopologyScan) judgePins(svc haWorkloadPlacement, pins []memberPin, el
 	}
 	for _, node := range slices.Sorted(maps.Keys(byNode)) {
 		members := byNode[node]
-		if why := s.pinUnusable(node, eligible, svc.placement); why != "" {
+		why := s.pinUnusable(node, eligible, svc.placement)
+		if unresolved[node] {
+			why = "is not in the cluster"
+		}
+		if why != "" {
 			pins, they := "a node-local volume pins", "it"
 			if len(members) > 1 {
 				pins, they = "node-local volumes pin", "they"
@@ -272,12 +349,17 @@ func pinnedZoneSkew(n int, pins []memberPin, eligible []*corev1.Node) (problem, 
 			counts[z] = 0
 		}
 	}
+	// A pinned node without a zone label is left out: the members pinned
+	// to labelled nodes are fewer than all, so a zone they already crowd is
+	// crowded whatever zone the rest are in.
+	var known []memberPin
 	for _, p := range pins {
-		if p.zone == "" {
-			return "", ""
+		if p.zone != "" {
+			known = append(known, p)
+			counts[p.zone]++
 		}
-		counts[p.zone]++
 	}
+	pins = known
 	if len(counts) < 2 {
 		return "", ""
 	}

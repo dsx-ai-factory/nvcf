@@ -34,6 +34,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
+	ktesting "k8s.io/client-go/testing"
 )
 
 // localClass is the StorageClass of the node-local volumes in these tests,
@@ -394,4 +395,82 @@ func TestCheckHATopology_UnreadVolumesAreUnknown(t *testing.T) {
 		failWith(client, "list", "persistentvolumes", denied)
 		requireRow(t, runTopologyWith(t, client, HAModePreferred, false), rowFail)
 	})
+}
+
+// Members are named from the StatefulSet's start ordinal, as the controller
+// names them and their claims.
+func TestCheckHATopology_PinsFollowTheStartOrdinal(t *testing.T) {
+	nats := claimed(natsSet(corev1.PodSpec{}), 3)
+	nats.Spec.Ordinals = &appsv1.StatefulSetOrdinals{Start: 5}
+	var volumes []runtime.Object
+	for ordinal, host := range map[int]string{5: "node-1", 6: "node-2", 7: "node-2"} {
+		pvc, pv := memberVolume(nats, ordinal, localClass, onHost(host))
+		volumes = append(volumes, pvc, pv)
+	}
+	s, log := runTopologyLogged(t, HAModeEnforced, true, pinnedCluster(nats, volumes...)...)
+	requireRow(t, s, rowFail)
+	assert.Contains(t, log, "nats-system/nats: node-local volumes pin members nats-6 and nats-7 to node node-2")
+}
+
+// Every bound volume of a member must be on the node it runs on: volumes
+// that require different nodes leave it none.
+func TestCheckHATopology_MemberPinnedToTwoNodesCannotRun(t *testing.T) {
+	nats := claimed(natsSet(corev1.PodSpec{}), 3)
+	nats.Spec.VolumeClaimTemplates = append(nats.Spec.VolumeClaimTemplates,
+		corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: "logs"}})
+	data, dataPV := memberVolume(nats, 0, localClass, onHost("node-1"))
+	logs, logsPV := memberVolume(nats, 0, localClass, onHost("node-2"))
+	logs.Name, logs.UID = "logs-nats-0", "uid-logs-nats-0"
+	logsPV.Name, logs.Spec.VolumeName = "pv-logs-nats-0", "pv-logs-nats-0"
+	logsPV.Spec.ClaimRef.Name, logsPV.Spec.ClaimRef.UID = logs.Name, logs.UID
+	s, log := runTopologyLogged(t, HAModeEnforced, true, pinnedCluster(nats, data, dataPV, logs, logsPV)...)
+	requireRow(t, s, rowFail)
+	assert.Contains(t, log, "nats-system/nats: node-local volumes pin member nats-0 to nodes node-1 and node-2 "+
+		"at once, so it cannot run on any node")
+}
+
+// A volume that requires a hostname no node carries pins its member to no
+// node, even where a node is named after that hostname.
+func TestCheckHATopology_UnmatchedHostnameIsNoNode(t *testing.T) {
+	nats := claimed(natsSet(corev1.PodSpec{}), 3)
+	objs := pinnedCluster(nats, pinned(nats, "old-host")...)
+	objs = append(objs, topoNode("old-host", "zone-c", labelledWith(corev1.LabelHostname, "renamed")))
+	s, log := runTopologyLogged(t, HAModeEnforced, true, objs...)
+	requireRow(t, s, rowFail)
+	assert.Contains(t, log, "nats-system/nats: a node-local volume pins nats-0 to node old-host, which is not "+
+		"in the cluster")
+}
+
+// A pinned node without a zone label does not hide a zone the other pins
+// already crowd.
+func TestCheckHATopology_UnlabelledPinKeepsAKnownCrowding(t *testing.T) {
+	nats := claimed(natsSet(corev1.PodSpec{}), 3)
+	objs := pinnedCluster(nats, pinned(nats, "node-2", "node-3", "node-5")...)
+	objs = append(objs, topoNode("node-5", ""))
+	s, log := runTopologyLogged(t, HAModeEnforced, true, objs...)
+	requireRow(t, s, rowFail)
+	assert.Contains(t, log, "zone-b 2")
+}
+
+// A bound claim's volume the PersistentVolumes read has not seen, such as one
+// created after it, is read again; one still missing leaves the row unknown,
+// not the member unpinned.
+func TestCheckHATopology_BoundVolumeMissingFromTheRead(t *testing.T) {
+	nats := claimed(natsSet(corev1.PodSpec{}), 3)
+	volumes := pinned(nats, "node-2", "node-3")
+	client := fake.NewSimpleClientset(pinnedCluster(nats, volumes...)...)
+	lists := 0
+	client.PrependReactor("list", "persistentvolumes", func(ktesting.Action) (bool, runtime.Object, error) {
+		if lists++; lists == 1 {
+			return true, &corev1.PersistentVolumeList{}, nil
+		}
+		return false, nil, nil
+	})
+	requireRow(t, runTopologyWith(t, client, HAModeEnforced, true), rowFail)
+	assert.Equal(t, 2, lists, "read again once")
+
+	pvcOnly := []runtime.Object{volumes[0]}
+	s := runTopology(t, HAModeEnforced, true, pinnedCluster(nats, pvcOnly...)...)
+	requireRow(t, s, nil)
+	assert.Contains(t, strings.Join(topologyWarnings(s), "; "), "bound but not found")
 }
