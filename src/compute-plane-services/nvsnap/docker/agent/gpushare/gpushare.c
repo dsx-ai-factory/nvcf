@@ -4745,9 +4745,6 @@ static void do_release(char *reply, size_t n, const char *args)
         n_exps = 0;
         __atomic_store_n(&void_armed, 1, __ATOMIC_SEQ_CST);
     }
-    /* Only now does the checkpoint take what was not saved (see struct
-     * lmap); the saved ones are re-created at "load", new. */
-    for (int i = 0; r == CUDA_SUCCESS && i < n_lmaps; i++) lmaps[i].ckpt = 1;
     int ev_bad = -1, ev_err = 0;
     if (r == CUDA_SUCCESS) {  /* our import events (see ioctl): CRIU cannot dump them */
         slock(&imex_mu);
@@ -4762,12 +4759,15 @@ static void do_release(char *reply, size_t n, const char *args)
     if (r == CUDA_SUCCESS && ev_bad != -1)
         snprintf(reply, n, "err release: import event (slot %d) is in use and its number could not be given the wake (%s): "
                  "the GPU device file stays open there until the call using it returns", ev_bad, strerror(ev_err));
-    else if (r == CUDA_SUCCESS)
+    else if (r == CUDA_SUCCESS) {
+        /* Only a completed release leaves mappings to the checkpoint.
+         * A failed event wake still rolls back with the originals live. */
+        for (int i = 0; i < n_lmaps; i++) lmaps[i].ckpt = 1;
         snprintf(reply, n, "ok released %d mapping(s), %d multicast object(s), %d host buffer(s), "
                  "saved %d allocation(s) (%zu MiB) to %s in %.1fs: %zu MiB written, %zu MiB already stored, "
                  "%zu MiB zero", nm, nmc, n_hregs, n_vallocs, nb >> 20, args ? "store" : "memory", ts,
                  (args ? st_written : nb) >> 20, st_dedup >> 20, st_zero >> 20);
-    else snprintf(reply, n, "err release: %s: %s", what, errstr(r));
+    } else snprintf(reply, n, "err release: %s: %s", what, errstr(r));
     pthread_mutex_unlock(&mu);
 }
 
