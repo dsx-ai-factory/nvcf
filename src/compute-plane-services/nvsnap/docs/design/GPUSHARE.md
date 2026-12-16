@@ -483,24 +483,27 @@ An in-place resume opens the GPU launch gates only once every node has
 resumed. Each node binds its share of the memory multicast across nodes
 (NCCL NVLS) again at its resume. A node that launched before another had
 bound its share would have its NVLink accesses refused (Xid 137 on the node
-that launched) and its kernels would spin. Before the suspend, each member's
-agent tells the driver that its tool will hold (`holdsOpen` in the member's
-fabric state, `syncOpenFor` in `internal/agent/checkpoint_v2.go`) when the
-tool has `--sync-open` and the driver asked for it (`gpushareSyncOpen` in
-the member's checkpoint request, set by a driver that runs this open
-phase). The suspend then runs as before, and so does `stop`:
+that launched) and its kernels would spin. The driver requests
+`gpushareSyncOpen` from every GPU member, including on a move that may
+roll back (`groupCheckpoint` in `internal/agent/gpushare_fabric.go`).
+It counts every GPU member from the start. A member with a tool that
+supports `--sync-open` reports `holdsOpen` before the suspend (`syncOpenFor`
+in `internal/agent/checkpoint_v2.go`). A poll can miss that report while
+another member is already rolling back.
+
+The suspend then runs as before, and so does `stop`:
 the holder leaves the processes stopped for CRIU and exits. After the dump,
 the agent runs `resume --fabric-map DIR --sync-open <ms>`. The tool loads,
 exchanges handles, remaps, and sends `resume hold lease` (the launches
 held, with a lease on the tool). It then thaws the
 processes, writes `DIR/resumed` (`<token>`: its pid and round), and waits
 for `DIR/o`. The driver answers every member `<token> open` once all
-members that hold have reported resumed. The tool then sends `open` to
+GPU members have reported resumed. The tool then sends `open` to
 every process (`open_synced` in `nvsnap-gpu-suspend.c`, `fabricOpener` in
 `internal/agent/gpushare_fabric.go`). The handle exchange makes every node
 load before any remaps, so the markers normally come close together.
 
-- The driver answers `<token> abort` when a member that holds ends without
+- The driver answers `<token> abort` when a GPU member ends without
   reporting resumed, or when one has not reported 2 minutes after the first
   (`fabricOpenDeadline`). A member that reports later gets `abort` too. The
   tool also gives up on its own after `--sync-open` (3 minutes, a minute
@@ -546,11 +549,12 @@ load before any remaps, so the markers normally come close together.
   source counts as left suspended, and the instance's pods are deleted. So
   are they when `open` fails for a process after the verdict (the tool
   says "not every pid's GPU launches were let through").
-- A member whose tool has no `--sync-open` (an older node bundle) is not
-  waited for. It opens at its own resume, as before, and the agent logs
-  that. So does a member whose driver did not ask for the hold (an older
-  agent drives the session during a rolling upgrade, and would never
-  answer it).
+- A member whose tool has no `--sync-open` opens at its own resume, as
+  does a member whose driver did not ask for the hold. If no member
+  reports resumed, the driver sends no verdict. If only some report,
+  those members get `abort` when a silent member ends or the deadline
+  passes. A missing `holdsOpen` cannot distinguish an older tool from
+  a suspended peer.
 - A suspend that fails after `release` rolls back the same way, including
   a failed move. A successful move leaves the source stopped and requires
   no open verdict. Older tools that accept the option only on resume keep

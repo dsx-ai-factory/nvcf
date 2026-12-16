@@ -215,6 +215,10 @@ checkpoint and re-creates it at the same virtual addresses after restore, so
 pointers and captured CUDA graphs stay valid. `nvsnap-gpu-suspend` drives it.
 Across nodes, the members' tools vote on the quiesce and exchange fabric
 handles through the agents (`internal/agent/gpushare_fabric.go`).
+When the source resumes, including after a failed move, `fabricOpener`
+sends `open` only once every GPU member has reported resumed. A missed
+poll cannot exclude a member from this wait.
+
 The shim never hides fabric support: the workload sees
 `CU_DEVICE_ATTRIBUTE_HANDLE_TYPE_FABRIC_SUPPORTED` as the driver reports it,
 and its fabric creates reach the driver. What cannot be checkpointed is

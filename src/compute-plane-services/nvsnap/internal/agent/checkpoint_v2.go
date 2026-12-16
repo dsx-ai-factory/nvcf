@@ -725,8 +725,8 @@ func settleSource(suspended, leaveRunning, dumpFailed bool, resume func() error)
 // syncOpenFor is the --sync-open of the source's resume, and of its
 // suspend's own rollback. Across nodes, even a failed move holds the
 // GPU launches until every node has resumed
-// (gpushare_fabric.go, fabricOpener). It declares that to the driver
-// (holdsOpen) before the suspend, so that the driver waits for this member.
+// (gpushare_fabric.go, fabricOpener). It declares that to older drivers
+// (holdsOpen) before the suspend so they wait for this member too.
 // Zero (no hold) on one node,
 // when the driver did not ask for it (driverOpens: a driver from before the
 // open phase never answers, and the hold would only delay the engine by
