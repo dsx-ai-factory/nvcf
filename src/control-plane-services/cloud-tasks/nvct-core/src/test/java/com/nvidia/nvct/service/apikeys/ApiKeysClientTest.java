@@ -25,6 +25,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.springframework.http.HttpHeaders.CONTENT_TYPE;
 import static org.springframework.http.MediaType.APPLICATION_JSON_VALUE;
+import static org.springframework.http.MediaType.TEXT_HTML_VALUE;
 
 import tools.jackson.databind.json.JsonMapper;
 import com.nvidia.boot.exceptions.ForbiddenException;
@@ -33,12 +34,16 @@ import com.nvidia.nvct.NvctTestApp;
 import com.nvidia.nvct.configuration.staticclientauth.StaticClientAuthConfiguration.StaticClientApiKeysProperties;
 import com.nvidia.nvct.util.MockApiKeysServer;
 import java.util.Optional;
+import java.util.stream.Stream;
 import lombok.extern.slf4j.Slf4j;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.test.context.ContextConfiguration;
@@ -118,6 +123,32 @@ class ApiKeysClientTest {
 
         assertThatThrownBy(() -> apiKeysClient().fetchApiKeyValidationResult("my-api-key"))
                 .isInstanceOf(ForbiddenException.class);
+    }
+
+    Stream<Arguments> unreadableResults() {
+        return Stream.of(
+                Arguments.of("invalid JSON", APPLICATION_JSON_VALUE, "not json"),
+                Arguments.of("result of the wrong shape", APPLICATION_JSON_VALUE, """
+                        {"namespace":"nvct","rule_name":"apikey.allow","result":{"allowed":"maybe"}}
+                        """),
+                Arguments.of("not JSON", TEXT_HTML_VALUE, "<html><body>hello</body></html>"));
+    }
+
+    // API Keys answered, but the result cannot be read. That is a denial, not an outage, so
+    // ApiKeysService drops any cached grant for the key.
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("unreadableResults")
+    void fetchApiKeyValidationResultWithUnreadableResultIsForbidden(
+            String name, String contentType, String body) {
+        MockApiKeysServer.getMockApiKeysServer().stubFor(
+                post(urlPathEqualTo(EVALUATION_URI_PATH))
+                        .willReturn(aResponse().withStatus(200)
+                                            .withHeader(CONTENT_TYPE, contentType)
+                                            .withBody(body)));
+
+        assertThatThrownBy(() -> apiKeysClient().fetchApiKeyValidationResult("my-api-key"))
+                .isInstanceOf(ForbiddenException.class)
+                .hasMessageContaining(ApiKeysClient.MESG_UNREADABLE_RESULT);
     }
 
     private static ApiKeysClient apiKeysClient() {

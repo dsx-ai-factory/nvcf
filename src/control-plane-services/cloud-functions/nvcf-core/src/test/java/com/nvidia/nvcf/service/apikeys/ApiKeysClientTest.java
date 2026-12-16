@@ -29,9 +29,13 @@ import com.nvidia.boot.exceptions.ForbiddenException;
 import com.nvidia.nvcf.configuration.staticclientauth.StaticClientAuthConfiguration.StaticClientApiKeysProperties;
 import com.nvidia.nvcf.service.apikeys.ApiKeyValidationResult.RateLimitAttributes;
 import java.util.Optional;
+import java.util.stream.Stream;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
 import org.springframework.web.reactive.function.client.WebClient;
@@ -109,6 +113,33 @@ class ApiKeysClientTest {
 
         assertThatThrownBy(() -> client.fetchApiKeyValidationResult("key-1"))
                 .isInstanceOf(ForbiddenException.class);
+    }
+
+    static Stream<Arguments> unreadableResults() {
+        return Stream.of(
+                Arguments.of("invalid JSON", MediaType.APPLICATION_JSON_VALUE, "not json"),
+                Arguments.of("result of the wrong shape", MediaType.APPLICATION_JSON_VALUE, """
+                        {"namespace":"nvcf","rule_name":"apikey.allow","result":{"allowed":"maybe"}}
+                        """),
+                Arguments.of("not JSON", MediaType.TEXT_HTML_VALUE,
+                             "<html><body>hello</body></html>"));
+    }
+
+    // API Keys answered, but the result cannot be read. That is a denial, not an outage, so
+    // ApiKeysService drops any cached grant for the key.
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("unreadableResults")
+    void fetchApiKeyValidationResult_forbiddenWhenResultUnreadable(
+            String name, String contentType, String body) {
+        server.stubFor(post(urlPathEqualTo(EVALUATION_URI))
+                               .willReturn(aResponse().withStatus(200)
+                                                   .withHeader(HttpHeaders.CONTENT_TYPE,
+                                                               contentType)
+                                                   .withBody(body)));
+
+        assertThatThrownBy(() -> client.fetchApiKeyValidationResult("key-1"))
+                .isInstanceOf(ForbiddenException.class)
+                .hasMessageContaining(ApiKeysClient.MESG_UNREADABLE_RESULT);
     }
 
     @Test

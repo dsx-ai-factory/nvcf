@@ -16,6 +16,7 @@
  */
 package com.nvidia.nvct.service.apikeys;
 
+import tools.jackson.core.JacksonException;
 import tools.jackson.databind.json.JsonMapper;
 import com.nvidia.boot.exceptions.ForbiddenException;
 import com.nvidia.boot.exceptions.UpstreamException;
@@ -31,6 +32,7 @@ import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.StringUtils;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.cloud.context.config.annotation.RefreshScope;
+import org.springframework.core.codec.DecodingException;
 import org.springframework.http.HttpStatusCode;
 import org.springframework.http.MediaType;
 import org.springframework.security.oauth2.client.AuthorizedClientServiceReactiveOAuth2AuthorizedClientManager;
@@ -42,6 +44,7 @@ import org.springframework.security.oauth2.core.AuthorizationGrantType;
 import org.springframework.stereotype.Service;
 import org.springframework.web.reactive.function.client.ExchangeFilterFunction;
 import org.springframework.web.reactive.function.client.WebClient;
+import org.springframework.web.reactive.function.client.WebClientResponseException;
 import reactor.core.publisher.Mono;
 import reactor.util.retry.Retry;
 import reactor.util.retry.RetryBackoffSpec;
@@ -52,6 +55,11 @@ import reactor.util.retry.RetryBackoffSpec;
 public class ApiKeysClient {
 
     private static final String CLIENT_REGISTRATION_ID = "api-keys";
+
+    public static final String MESG_UNREADABLE_RESULT =
+            "Authorization failed: unreadable API key validation result";
+    // The cause's message is logged but not returned: it can name the API Keys URL.
+    private static final String MESG_UNREADABLE_RESULT_CAUSE = MESG_UNREADABLE_RESULT + ": {}";
 
     private static final RetryBackoffSpec RETRY_SPEC = Retry.backoff(2, Duration.ofMillis(200))
             .jitter(0.75)
@@ -149,8 +157,23 @@ public class ApiKeysClient {
                 .switchIfEmpty(Mono.error(() -> new UpstreamException("No response from ApiKeys Svc")))
                 .mapNotNull(apiKeysResponse -> jsonMapper.convertValue(
                         apiKeysResponse.getResult(), ApiKeyValidationResult.class))
+                .onErrorMap(ApiKeysClient::unreadableResult, ApiKeysClient::unreadableResultDenied)
                 .filter(ApiKeyValidationResult::valid)
                 .switchIfEmpty(Mono.error(() -> new ForbiddenException("Authorization failed")))
                 .block();
+    }
+
+    // API Keys answered, but its body is not JSON, is malformed JSON, or has a result of the wrong
+    // shape. The key is not confirmed, so this is treated as a denial, not an outage.
+    private static boolean unreadableResult(Throwable ex) {
+        return ex instanceof DecodingException
+                || ex instanceof JacksonException
+                || ex instanceof WebClientResponseException response
+                        && response.getStatusCode().is2xxSuccessful();
+    }
+
+    private static ForbiddenException unreadableResultDenied(Throwable ex) {
+        log.error(MESG_UNREADABLE_RESULT_CAUSE, ex.getMessage());
+        return new ForbiddenException(MESG_UNREADABLE_RESULT, ex);
     }
 }
