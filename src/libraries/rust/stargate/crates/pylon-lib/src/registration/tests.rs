@@ -531,6 +531,31 @@ fn router_advertisement_metrics_drop_to_zero_on_disconnect_and_go_with_the_track
 }
 
 #[test]
+fn router_series_stay_while_a_newer_task_for_the_router_runs() {
+    let metrics = PylonMetrics::new().expect("metrics should initialize");
+    let update = registration_with_active_model(false, false);
+    let draining = RouterAdvertisedStatusTracker::new(Some(metrics.as_ref()), "router-a");
+    // The router rejoined the topology while its old task still drains.
+    let mut current = RouterAdvertisedStatusTracker::new(Some(metrics.as_ref()), "router-a");
+    current.record_successful_advertisement(advertised_model_statuses(&update));
+    current.record_reverse_tunnel_connected(true);
+
+    drop(draining);
+    assert_metrics(
+        &metrics,
+        &[
+            r#"pylon_model_advertised_status{model="model-a",router="router-a",status="active"} 1"#,
+            r#"pylon_registration_stream_connected{router="router-a"} 1"#,
+            r#"pylon_reverse_tunnel_connected{router="router-a"} 1"#,
+        ],
+    );
+
+    drop(current);
+    let body = metrics.gather_text().expect("metrics should encode");
+    assert!(!body.contains(r#"router="router-a""#), "{body}");
+}
+
+#[test]
 fn router_advertisement_metrics_remove_models_omitted_from_next_snapshot() {
     let metrics = PylonMetrics::new().expect("metrics should initialize");
     let update = registration_with_active_model(false, false);

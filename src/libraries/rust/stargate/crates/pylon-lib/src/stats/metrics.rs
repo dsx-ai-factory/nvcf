@@ -13,6 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -91,6 +92,10 @@ macro_rules! metrics {
         pub struct PylonMetrics {
             registry: Arc<Registry>,
             tls_identity: Arc<TlsIdentityStatus>,
+            /// Registration stream tasks per router label. A router that leaves
+            /// and rejoins the topology runs a new task while its old one still
+            /// drains, so its series go only when its last task ends.
+            router_tasks: parking_lot::Mutex<HashMap<String, usize>>,
             $($($field: metric_type!($kind),)*)*
         }
 
@@ -108,6 +113,7 @@ macro_rules! metrics {
                 let metrics = Arc::new(Self {
                     registry,
                     tls_identity: TlsIdentityStatus::new(),
+                    router_tasks: parking_lot::Mutex::default(),
                     $($($field,)*)*
                 });
                 for outcome in TlsReloadOutcome::ALL {
@@ -414,13 +420,33 @@ impl PylonMetrics {
         }
     }
 
-    pub(crate) fn remove_router_connection_gauges(&self, router_addr: &str) {
+    pub(crate) fn begin_router_task(&self, router_addr: &str) {
+        *self
+            .router_tasks
+            .lock()
+            .entry(router_addr.to_owned())
+            .or_default() += 1;
+    }
+
+    /// Ends one registration stream task of a router. When it was the
+    /// router's last, removes the router's connection gauges and returns
+    /// true, so the caller removes its model series too.
+    pub(crate) fn end_router_task(&self, router_addr: &str) -> bool {
+        let mut tasks = self.router_tasks.lock();
+        if let Some(count) = tasks.get_mut(router_addr)
+            && *count > 1
+        {
+            *count -= 1;
+            return false;
+        }
+        tasks.remove(router_addr);
         let _ = self
             .registration_stream_connected
             .remove_label_values(&[router_addr]);
         let _ = self
             .reverse_tunnel_connected
             .remove_label_values(&[router_addr]);
+        true
     }
 
     pub(crate) fn remove_model_advertised_status(&self, router_addr: &str, model_id: &str) {

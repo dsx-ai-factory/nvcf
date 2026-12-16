@@ -377,6 +377,9 @@ pub(super) struct RouterAdvertisedStatusTracker<'a> {
 
 impl<'a> RouterAdvertisedStatusTracker<'a> {
     pub(super) fn new(metrics: Option<&'a PylonMetrics>, router_addr: &'a str) -> Self {
+        if let Some(metrics) = metrics {
+            metrics.begin_router_task(router_addr);
+        }
         Self {
             metrics,
             router_addr,
@@ -433,9 +436,10 @@ impl Drop for RouterAdvertisedStatusTracker<'_> {
         let Some(metrics) = self.metrics else {
             return;
         };
-        metrics.remove_router_connection_gauges(self.router_addr);
-        for advertised in self.last_advertised.drain(..) {
-            metrics.remove_model_advertised_status(self.router_addr, &advertised.model_id);
+        if metrics.end_router_task(self.router_addr) {
+            for advertised in self.last_advertised.drain(..) {
+                metrics.remove_model_advertised_status(self.router_addr, &advertised.model_id);
+            }
         }
     }
 }
