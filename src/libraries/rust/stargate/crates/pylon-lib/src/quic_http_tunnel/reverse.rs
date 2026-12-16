@@ -332,13 +332,17 @@ pub async fn start_reverse_quic_tunnel(
 
     let tunnel_protocol = config.tunnel_protocol;
     let app = TunnelServerApp::from_reverse_config(config);
+    let open_tunnel = app
+        .runtime_state
+        .open_tunnels()
+        .track(&endpoint, &connection);
 
     Ok(match tunnel_protocol {
         TunnelTransportProtocol::RawQuic => {
             let linger_connection = connection.clone();
             let mut handle =
                 ReverseQuicTunnelHandle::spawn(move |shutdown, stream_tracker| async move {
-                    let _endpoint = endpoint;
+                    let _tunnel = (endpoint, open_tunnel);
                     serve_bidi_streams(
                         app,
                         connection,
@@ -354,7 +358,7 @@ pub async fn start_reverse_quic_tunnel(
         }
         TunnelTransportProtocol::Http3 => {
             ReverseQuicTunnelHandle::spawn(move |shutdown, stream_tracker| async move {
-                let _endpoint = endpoint;
+                let _tunnel = (endpoint, open_tunnel);
                 if let Err(error) = handle_h3_established_connection(
                     connection,
                     shutdown,
@@ -436,13 +440,17 @@ async fn start_reverse_webtransport_tunnel(
     }
 
     let app = TunnelServerApp::from_reverse_config(config);
+    let open_tunnel = app
+        .runtime_state
+        .open_tunnels()
+        .track(&endpoint, &connection);
 
     Ok(ReverseQuicTunnelHandle::spawn(
         move |shutdown, stream_tracker| async move {
             // The connection closes once Pylon drops its last handle to it, so
             // it and the session stay open until the streams finish and then for
             // the close linger, and the router gets the last response bytes.
-            let _session = (endpoint, h3_connection, connect_stream);
+            let _session = (endpoint, h3_connection, connect_stream, open_tunnel);
             serve_bidi_streams(
                 app,
                 connection.clone(),

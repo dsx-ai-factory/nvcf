@@ -1720,7 +1720,9 @@ async fn reverse_backend_shutdown_drains_in_flight_request_until_drain_timeout()
                 let resp = stargate
                     .post_streaming_chat("rt-drain-inflight-model", "req-rt-drain-inflight")
                     .await;
-                (resp.status(), resp.text().await)
+                let status = resp.status();
+                let body = resp.text().await;
+                (status, body, tokio::time::Instant::now())
             }
         });
         tokio::time::timeout(Duration::from_secs(10), backend.entered.recv())
@@ -1733,9 +1735,10 @@ async fn reverse_backend_shutdown_drains_in_flight_request_until_drain_timeout()
             (started.elapsed(), summary)
         });
         tokio::time::sleep(case.release_after).await;
+        let released_at = tokio::time::Instant::now();
         backend.release.notify_one();
 
-        let (status, body) = request.await.unwrap();
+        let (status, body, finished_at) = request.await.unwrap();
         let (shutdown_took, summary) = shutdown.await.unwrap();
         let summary = summary.expect("a reverse tunnel shutdown returns a drain summary");
         assert_eq!(summary.in_flight_at_start, 1, "{name}: {summary:?}");
@@ -1758,10 +1761,18 @@ async fn reverse_backend_shutdown_drains_in_flight_request_until_drain_timeout()
                 "{name}: {summary:?}"
             );
         } else {
-            // The process exit that follows shutdown cuts the request; this
-            // harness keeps running, so only the shutdown time is checked.
+            // Pylon closes the tunnel once the drain times out, so the router
+            // fails the cut-off request then instead of at its tunnel idle
+            // timeout. This harness keeps running after shutdown, so without
+            // the close the router would relay the backend's late answer.
             assert!(
-                shutdown_took < case.drain_timeout + Duration::from_secs(1),
+                finished_at < released_at,
+                "{name}: the cut-off request outlived the drain"
+            );
+            assert_eq!(status, StatusCode::BAD_GATEWAY, "{name}");
+            // The drain timeout, then up to 1 s for the close to reach the router.
+            assert!(
+                shutdown_took < case.drain_timeout + Duration::from_secs(2),
                 "{name}: shutdown took {shutdown_took:?}"
             );
             assert_eq!(summary.outcome(), "timed_out", "{name}: {summary:?}");

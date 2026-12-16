@@ -54,6 +54,9 @@ const REVERSE_TUNNEL_ACCEPT_WINDOW: Duration = Duration::from_secs(2);
 // them on and drops them when the tunnel closes, so a drained tunnel stays open
 // this long after its last request.
 pub(crate) const REVERSE_TUNNEL_CLOSE_LINGER: Duration = Duration::from_secs(1);
+// Bounds the wait for routers to get the close of the tunnels a timed-out
+// drain leaves open, well inside the 5 s Pylon needs after the drain.
+const TUNNEL_CLOSE_FLUSH_TIMEOUT: Duration = Duration::from_secs(1);
 /// Default bound on the wait for in-flight requests when Pylon shuts down.
 /// Pylon needs up to 5 s more to stop, so the worker pod termination grace
 /// period must be at least this bound plus 5 s, which is longer than the
