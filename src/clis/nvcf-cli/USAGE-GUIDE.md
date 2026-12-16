@@ -632,44 +632,44 @@ Each configuration context automatically maintains its own state file:
 
 1. Create environment-specific config files:
 
-```bash
-# Development configuration (dev.yaml)
-cat > dev.yaml << 'EOF'
-# Development Environment
-nvcf_base_http_url: "http://dev-api.nvcf.example.com"
-nvcf_client_id: "dev-account"
-debug: true
-EOF
+   ```bash
+   # Development configuration (dev.yaml)
+   cat > dev.yaml << 'EOF'
+   # Development Environment
+   nvcf_base_http_url: "http://dev-api.nvcf.example.com"
+   nvcf_client_id: "dev-account"
+   debug: true
+   EOF
 
-# Production configuration (prod.yaml)
-cat > prod.yaml << 'EOF'
-# Production Environment
-nvcf_base_http_url: "https://api.nvcf.nvidia.com"
-nvcf_client_id: "prod-account"
-debug: false
-EOF
-```
+   # Production configuration (prod.yaml)
+   cat > prod.yaml << 'EOF'
+   # Production Environment
+   nvcf_base_http_url: "https://api.nvcf.nvidia.com"
+   nvcf_client_id: "prod-account"
+   debug: false
+   EOF
+   ```
 
 2. Initialize each environment:
 
-```bash
-# Set up development environment
+   ```bash
+   # Set up development environment
 
-# Set up production environment
-```
+   # Set up production environment
+   ```
 
 3. Work with different environments:
 
-```bash
-# Development workflow
-./nvcf-cli --config dev.yaml function create --input-file test-function.json
-./nvcf-cli --config dev.yaml function deploy create --input-file dev-deploy.json
-./nvcf-cli --config dev.yaml function invoke --input-file test-request.json
+   ```bash
+   # Development workflow
+   ./nvcf-cli --config dev.yaml function create --input-file test-function.json
+   ./nvcf-cli --config dev.yaml function deploy create --input-file dev-deploy.json
+   ./nvcf-cli --config dev.yaml function invoke --input-file test-request.json
 
-# Production workflow
-./nvcf-cli --config prod.yaml function list
-./nvcf-cli --config prod.yaml function deploy create --input-file prod-deploy.json
-```
+   # Production workflow
+   ./nvcf-cli --config prod.yaml function list
+   ./nvcf-cli --config prod.yaml function deploy create --input-file prod-deploy.json
+   ```
 
 #### Environment Isolation Benefits
 
