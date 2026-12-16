@@ -109,6 +109,10 @@ func run(cmd *cobra.Command, args []string) error {
 		// the process argv where any pod-reading client can see it.
 		// Empty when auth is off, which sends no header (nvsnap#736).
 		AgentToken: os.Getenv("NVSNAP_AGENT_TOKEN"),
+		// Only when the agents refuse unauthenticated callers does the
+		// server ask its own callers for the token on the routes that
+		// use it (requireAgentToken).
+		RequireCallerToken: os.Getenv("NVSNAP_AGENT_AUTH_MODE") == "required",
 		// The chart runs the agent in the server's own namespace.
 		AgentNamespace: inClusterNamespace(),
 	}, kubeClient, dynClient, catalog)

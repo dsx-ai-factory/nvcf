@@ -431,6 +431,16 @@ The chart has no option for a load balancer; an operator who needs the
 server reachable from elsewhere exposes it themselves, with their own
 authentication in front.
 
+With `agent.auth.mode: required`, the routes that use the agents' token on
+the caller's behalf need it from the caller too (`Authorization: Bearer
+<token>`, the `nvsnap-agent-token` Secret): reading checkpoint files
+(`GET /api/v1/checkpoints/{id}/files` and `.../file`, and the demo
+equivalents), `POST /api/v1/restores` and `POST /api/v1/demo/checkpoint`.
+Without it they answer 401, including to the UI's file browser and restore
+form. In `permissive` mode they stay open, as the agents are. The other
+routes do not check the caller yet: creating and deleting checkpoints
+(NVCA calls these without a token), and listing the agents' checkpoints.
+
 ### Restored pods start cold
 
 Check, in order: the webhook registration exists (Verify above); the pod's
