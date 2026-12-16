@@ -47,55 +47,39 @@ type logAuditor struct {
 	logger *zap.Logger
 }
 
-func (l *logAuditor) RecordEvent(payload *AuditPayload) {
-	l.logger.Info("AuditEvent", zap.Any("payload", payload.utcCopy()))
-}
-
-// NewLogAuditor writes payloads to stdout in console format.
-// Callers must redact sensitive fields before recording events.
+// NewLogAuditor writes JSON audit events to stdout.
 func NewLogAuditor() (Auditor, error) {
-	return &logAuditor{logger: newLogger(os.Stdout, zapcore.NewConsoleEncoder)}, nil
+	return NewJSONAuditor(os.Stdout), nil
 }
 
 // NewJSONAuditor writes one unsampled JSON record per event to w.
 // It generates missing event IDs and timestamps. Callers supply redacted fields.
 func NewJSONAuditor(w io.Writer) Auditor {
-	return &jsonAuditor{logger: newLogger(w, zapcore.NewJSONEncoder)}
-}
-
-type jsonAuditor struct {
-	logger *zap.Logger
-}
-
-func (a *jsonAuditor) RecordEvent(payload *AuditPayload) {
-	event := payload.utcCopy()
-	if event != nil {
-		if event.ID == "" {
-			event.ID = uuid.NewString()
-		}
-		if event.Timestamp.IsZero() {
-			event.Timestamp = time.Now().UTC()
-		}
-	}
-	a.logger.Info("[AUDIT] AuditEvent", zap.Any("payload", event))
-}
-
-func (p *AuditPayload) utcCopy() *AuditPayload {
-	if p == nil {
-		return nil
-	}
-	event := *p
-	event.Timestamp = event.Timestamp.UTC()
-	return &event
-}
-
-func newLogger(w io.Writer, newEncoder func(zapcore.EncoderConfig) zapcore.Encoder) *zap.Logger {
 	cfg := zap.NewProductionEncoderConfig()
 	cfg.EncodeLevel = AuditLevelEncoder
 	cfg.EncodeTime = func(t time.Time, enc zapcore.PrimitiveArrayEncoder) {
 		zapcore.ISO8601TimeEncoder(t.UTC(), enc)
 	}
-	cfg.EncodeDuration = zapcore.MillisDurationEncoder
 	sink := zapcore.Lock(zapcore.AddSync(w))
-	return zap.New(zapcore.NewCore(newEncoder(cfg), sink, zapcore.InfoLevel))
+	core := zapcore.NewCore(zapcore.NewJSONEncoder(cfg), sink, zapcore.InfoLevel)
+	return &logAuditor{logger: zap.New(core)}
+}
+
+func (l *logAuditor) RecordEvent(payload *AuditPayload) {
+	l.logger.Info("[AUDIT] AuditEvent", zap.Any("payload", payload.forLog()))
+}
+
+func (p *AuditPayload) forLog() *AuditPayload {
+	if p == nil {
+		return nil
+	}
+	event := *p
+	if event.ID == "" {
+		event.ID = uuid.NewString()
+	}
+	if event.Timestamp.IsZero() {
+		event.Timestamp = time.Now()
+	}
+	event.Timestamp = event.Timestamp.UTC()
+	return &event
 }

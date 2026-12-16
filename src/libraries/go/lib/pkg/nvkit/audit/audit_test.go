@@ -51,34 +51,15 @@ func TestNewLogAuditor(t *testing.T) {
 	auditor, err := NewLogAuditor()
 	os.Stdout = stdout
 	require.NoError(t, err)
-	payload := AuditPayload{
-		Timestamp: time.Date(2026, 1, 2, 3, 4, 5, 0, time.FixedZone("MST", -7*60*60)),
-		Operation: "create",
-		Type:      "resource",
-		ActorID:   "user-123",
-		Summary:   "created resource",
-		Data: AuditRequestData{
-			HttpMethod: "POST",
-			RequestUri: "/api/v1/resource",
-			HttpStatus: 201,
-		},
-	}
-	auditor.RecordEvent(&payload)
+	auditor.RecordEvent(&AuditPayload{Operation: "create"})
 
 	out, err := os.ReadFile(file.Name())
 	require.NoError(t, err)
-	require.Equal(t, 1, bytes.Count(out, []byte("\n")))
-	parts := strings.SplitN(string(out), "\t", 4)
-	require.Len(t, parts, 4)
-	assert.True(t, strings.HasSuffix(parts[0], "Z"), parts[0])
-	assert.Equal(t, "AUDIT", parts[1])
-	assert.Equal(t, "AuditEvent", parts[2])
-	assert.NotContains(t, parts[3], `"nspectId":`)
-	assert.NotContains(t, parts[3], `"result":`)
-	var fields AuditLog
-	require.NoError(t, json.Unmarshal([]byte(parts[3]), &fields))
-	payload.Timestamp = payload.Timestamp.UTC()
-	assert.Equal(t, payload, fields.Payload)
+	event := decodeAuditPayload(t, out)
+	assert.Equal(t, "create", event["operation"])
+	assert.NotEmpty(t, event["id"])
+	assert.NotContains(t, event, "nspectId")
+	assert.NotContains(t, event, "result")
 }
 
 func TestAuditLevel_String(t *testing.T) {
@@ -138,20 +119,7 @@ func TestJSONAuditorRecordEvent(t *testing.T) {
 	original := payload
 	NewJSONAuditor(&out).RecordEvent(&payload)
 	assert.Equal(t, original, payload)
-	require.Equal(t, 1, bytes.Count(out.Bytes(), []byte("\n")))
-
-	var entry struct {
-		Level   string         `json:"level"`
-		Time    time.Time      `json:"ts"`
-		Message string         `json:"msg"`
-		Payload map[string]any `json:"payload"`
-	}
-	require.NoError(t, json.Unmarshal(out.Bytes(), &entry))
-	assert.Equal(t, "AUDIT", entry.Level)
-	assert.False(t, entry.Time.IsZero())
-	assert.Equal(t, time.UTC, entry.Time.Location())
-	assert.Equal(t, "[AUDIT] AuditEvent", entry.Message)
-	assert.Subset(t, entry.Payload, map[string]any{
+	assert.Subset(t, decodeAuditPayload(t, out.Bytes()), map[string]any{
 		"timestamp":     "2026-01-02T10:04:05Z",
 		"id":            "event-2",
 		"parentAuditId": "event-1",
@@ -165,6 +133,23 @@ func TestJSONAuditorRecordEvent(t *testing.T) {
 		"result":        "success",
 		"summary":       payload.Summary,
 	})
+}
+
+func decodeAuditPayload(t *testing.T, out []byte) map[string]any {
+	t.Helper()
+	require.Equal(t, 1, bytes.Count(out, []byte("\n")))
+	var entry struct {
+		Level   string         `json:"level"`
+		Time    time.Time      `json:"ts"`
+		Message string         `json:"msg"`
+		Payload map[string]any `json:"payload"`
+	}
+	require.NoError(t, json.Unmarshal(out, &entry))
+	assert.Equal(t, "AUDIT", entry.Level)
+	assert.False(t, entry.Time.IsZero())
+	assert.Equal(t, time.UTC, entry.Time.Location())
+	assert.Equal(t, "[AUDIT] AuditEvent", entry.Message)
+	return entry.Payload
 }
 
 func TestJSONAuditorKeepsRepeatedEvents(t *testing.T) {
