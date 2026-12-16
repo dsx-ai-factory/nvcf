@@ -43,6 +43,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/selection"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/apimachinery/pkg/util/rand"
 	"k8s.io/apimachinery/pkg/version"
@@ -5739,6 +5740,19 @@ func (s *tier2Scan) scanNamespace(ctx context.Context, client kubernetes.Interfa
 	}
 }
 
+// tier2Assesses reports whether Tier-2 judges sts's readiness, as assess
+// decides it: a known quorum component, or one the stack owns where ns is
+// shared, sized as a quorum (an odd count of at least three). shared says ns
+// is shared with workloads the stack does not install.
+func tier2Assesses(ns string, sts *appsv1.StatefulSet, shared bool) bool {
+	_, known := knownQuorumComponent(ns, sts.Name)
+	if !known && shared && !stackOwned(ns, sts) || sts.Spec.Replicas == nil {
+		return false
+	}
+	want := *sts.Spec.Replicas
+	return known || (want >= minQuorumSize && want%2 == 1)
+}
+
 func (s *tier2Scan) assess(ctx context.Context, client kubernetes.Interface, ns string, sts *appsv1.StatefulSet) {
 	component, known := knownQuorumComponent(ns, sts.Name)
 	if known {
@@ -5942,7 +5956,7 @@ func spreadsAcrossNodes(sts *appsv1.StatefulSet) bool {
 // namespace when it names none; a namespace selector is matched against the
 // name label every namespace carries, the only one known without reading it.
 func separatesPeers(ns string, own labels.Set, t *corev1.PodAffinityTerm, kind podOwnerKind) bool {
-	if t.TopologyKey != corev1.LabelHostname || !selectsLabels(t.LabelSelector, own) ||
+	if t.TopologyKey != corev1.LabelHostname || !selectsOwnPods(t.LabelSelector, own, kind) ||
 		!peersAcrossRevisions(t.MatchLabelKeys, t.MismatchLabelKeys, own, kind) {
 		return false
 	}
@@ -6002,7 +6016,42 @@ func peersAcrossRevisions(matchKeys, mismatchKeys []string, own labels.Set, kind
 		}
 	}
 	for _, k := range mismatchKeys {
-		if own.Has(k) || slices.Contains(revision, k) {
+		if slices.Contains(member, k) {
+			// Each member has its own value, so every other member stays in,
+			// whether or not the labels read here carry it.
+			continue
+		}
+		if slices.Contains(revision, k) || own.Has(k) {
+			return false
+		}
+	}
+	return true
+}
+
+// selectsOwnPods reports whether sel selects every pod kind's controller
+// creates from a template labelled own. A requirement on a label the
+// controller sets on each pod, whose value it decides whatever the template
+// says, holds for Exists, fails for DoesNotExist, and cannot be shown for a
+// value, which differs per revision or member. Any other requirement is read
+// against own, as the template sets it. A nil selector selects nothing.
+func selectsOwnPods(sel *metav1.LabelSelector, own labels.Set, kind podOwnerKind) bool {
+	if sel == nil {
+		return false
+	}
+	s, err := metav1.LabelSelectorAsSelector(sel)
+	if err != nil {
+		return false
+	}
+	set := append(kind.revisionLabels(), kind.memberLabels()...)
+	reqs, _ := s.Requirements()
+	for _, r := range reqs {
+		if slices.Contains(set, r.Key()) {
+			if r.Operator() != selection.Exists {
+				return false
+			}
+			continue
+		}
+		if !r.Matches(own) {
 			return false
 		}
 	}

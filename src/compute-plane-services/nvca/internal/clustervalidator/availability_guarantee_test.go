@@ -1265,3 +1265,39 @@ func TestCheckHAGuarantee_ZoneLossFromWhereMembersRun(t *testing.T) {
 	assert.Nil(t, state.HAGuaranteeOK, log)
 	assert.Contains(t, strings.Join(state.Warnings, "; "), "its node node-gone is not in the node list")
 }
+
+// A quorum's own terminating member is its own, not another workload's: its
+// dedicated budget stays dedicated. Another workload's terminating pod makes
+// it shared (TestCheckHAGuarantee_TerminatingForeignPodSharesAScaledBudget).
+func TestCheckHAGuarantee_OwnTerminatingMemberIsNotForeign(t *testing.T) {
+	f := newHAFixture(t, HAModeEnforced)
+	deleting := metav1.Now()
+	f.pods["nats"][2].DeletionTimestamp = &deleting
+	f.pods["nats"][2].Finalizers = []string{"example.com/hold"}
+	_, log := f.run(t, false, nil)
+	assert.NotContains(t, log, "pod(s) of other workloads")
+}
+
+// While a surplus pod a scale-down has not removed yet is Ready, a dedicated
+// maxUnavailable 1 budget scaled by the three wanted members counts four
+// healthy pods and lets two wanted members go. Once it is not Ready, the
+// budget keeps two of three.
+func TestCheckHAGuarantee_SurplusReadyPodWidensADedicatedBudget(t *testing.T) {
+	f := newHAFixture(t, HAModeEnforced)
+	f.nodes = append(f.nodes, haNode("node-a2", "zone-a"))
+	f.addMembers("nats", "node-a2")
+	three := int32(3)
+	f.sets["nats"].Spec.Replicas = &three
+	state, log := f.run(t, false, nil)
+	haOutcome(t, "surplus Ready", state, log, false, []string{"nats-system/nats: PodDisruptionBudget nats counts 4 " +
+		"Ready pods against 3 wanted members while a surplus pod a scale-down has not removed yet runs, so it lets " +
+		"all but 1 of the wanted members be evicted where it must keep 2"}, nil)
+
+	f = newHAFixture(t, HAModeEnforced)
+	f.nodes = append(f.nodes, haNode("node-a2", "zone-a"))
+	f.addMembers("nats", "node-a2")
+	f.sets["nats"].Spec.Replicas = &three
+	f.pods["nats"][3].Status = readyPodStatus(false)
+	state, log = f.run(t, false, nil)
+	haOutcome(t, "surplus not Ready", state, log, true, nil, nil)
+}

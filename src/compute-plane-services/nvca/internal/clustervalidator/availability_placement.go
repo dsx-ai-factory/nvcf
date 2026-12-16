@@ -60,7 +60,7 @@ func hostnameSeparation(tpl *corev1.PodTemplateSpec, ns string, kind podOwnerKin
 	}
 	for i := range tpl.Spec.TopologySpreadConstraints {
 		c := &tpl.Spec.TopologySpreadConstraints[i]
-		if c.TopologyKey == corev1.LabelHostname && selectsLabels(c.LabelSelector, own) &&
+		if c.TopologyKey == corev1.LabelHostname && selectsOwnPods(c.LabelSelector, own, kind) &&
 			peersAcrossRevisions(c.MatchLabelKeys, nil, own, kind) {
 			sep = separationSoft
 		}
@@ -76,7 +76,7 @@ func zoneSpread(tpl *corev1.PodTemplateSpec, kind podOwnerKind) separation {
 	sep := separationNone
 	for i := range tpl.Spec.TopologySpreadConstraints {
 		c := &tpl.Spec.TopologySpreadConstraints[i]
-		if c.TopologyKey != corev1.LabelTopologyZone || !selectsLabels(c.LabelSelector, labels.Set(tpl.Labels)) ||
+		if c.TopologyKey != corev1.LabelTopologyZone || !selectsOwnPods(c.LabelSelector, labels.Set(tpl.Labels), kind) ||
 			!peersAcrossRevisions(c.MatchLabelKeys, nil, labels.Set(tpl.Labels), kind) {
 			continue
 		}
@@ -95,7 +95,7 @@ func zoneSpreadSkew(tpl *corev1.PodTemplateSpec, kind podOwnerKind) int32 {
 	for i := range tpl.Spec.TopologySpreadConstraints {
 		c := &tpl.Spec.TopologySpreadConstraints[i]
 		if c.TopologyKey == corev1.LabelTopologyZone && c.WhenUnsatisfiable == corev1.DoNotSchedule &&
-			selectsLabels(c.LabelSelector, labels.Set(tpl.Labels)) &&
+			selectsOwnPods(c.LabelSelector, labels.Set(tpl.Labels), kind) &&
 			peersAcrossRevisions(c.MatchLabelKeys, nil, labels.Set(tpl.Labels), kind) {
 			skew = max(skew, c.MaxSkew)
 		}

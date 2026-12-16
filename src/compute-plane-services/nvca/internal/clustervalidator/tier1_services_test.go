@@ -201,6 +201,18 @@ func TestCheckTier1Deployments_FinishedOrTerminatingPodsDoNotHideAGap(t *testing
 				Name: "reval-new12", UID: types.UID("rs-new"), Controller: &controller}}
 			return p
 		}(), false},
+		"Pending pod of a missing ReplicaSet": {func() *corev1.Pod {
+			p := pod("reval-gone12-a", corev1.PodStatus{Phase: corev1.PodPending}, false)
+			p.OwnerReferences = []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "ReplicaSet",
+				Name: "reval-gone12", UID: types.UID("rs-gone"), Controller: &controller}}
+			return p
+		}(), true},
+		"Pending pod of an unread StatefulSet": {func() *corev1.Pod {
+			p := pod("reval-sts-0", corev1.PodStatus{Phase: corev1.PodPending}, false)
+			p.OwnerReferences = []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "StatefulSet",
+				Name: "reval-sts", UID: types.UID("sts-gone"), Controller: &controller}}
+			return p
+		}(), true},
 	} {
 		objs := append(releaseDeployment("nvcf", "reval", old, 1, 1), releaseService("nvcf", "reval", "reval", renamed),
 			tc.pod, &appsv1.ReplicaSet{ObjectMeta: metav1.ObjectMeta{Name: "reval-new12", Namespace: "nvcf",
