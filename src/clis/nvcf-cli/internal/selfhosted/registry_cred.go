@@ -927,6 +927,12 @@ func acmeSolverScope(repository string) string {
 
 // isLoopbackRegistry reports a registry on the loopback: localhost or a
 // loopback address, with or without a port.
+//
+// A *.localhost name is deliberately not loopback here. A k3d registry such
+// as k3d-registry.localhost:5000 is published on this machine and reachable
+// by that name from the cluster's nodes, so a probe from here reaches the
+// same registry the nodes pull from. Plain localhost on a node is the node
+// itself, which this machine cannot see.
 func isLoopbackRegistry(registry string) bool {
 	host, _ := parseRegistryHostPort(registry)
 	if strings.EqualFold(host, "localhost") {
