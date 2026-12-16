@@ -5813,11 +5813,12 @@ func (s *tier2Scan) namespacePods(ctx context.Context, client kubernetes.Interfa
 func readyMember(p *corev1.Pod) bool { return p.DeletionTimestamp == nil && isPodReady(p) }
 
 // readyMembers counts the pods of sts that are Ready members. Its status
-// counts a terminating pod as Ready until the kubelet stops it.
+// counts a terminating pod as Ready until the kubelet stops it, and a surplus
+// pod a scale-down has not removed yet.
 func readyMembers(sts *appsv1.StatefulSet, pods []corev1.Pod) int32 {
 	var n int32
 	for i := range pods {
-		if metav1.IsControlledBy(&pods[i], sts) && readyMember(&pods[i]) {
+		if metav1.IsControlledBy(&pods[i], sts) && readyMember(&pods[i]) && desiredMember(sts, &pods[i]) {
 			n++
 		}
 	}
@@ -6003,7 +6004,7 @@ func (s *tier2Scan) assessPlacement(ns string, sts *appsv1.StatefulSet, pods []c
 	nodeOwner := make(map[string]string)
 	for j := range pods {
 		p := &pods[j]
-		if !metav1.IsControlledBy(p, sts) || !readyMember(p) {
+		if !metav1.IsControlledBy(p, sts) || !readyMember(p) || !desiredMember(sts, p) {
 			continue
 		}
 		if first, dup := nodeOwner[p.Spec.NodeName]; dup {
@@ -6441,6 +6442,32 @@ func rollingUpdatePartition(sts *appsv1.StatefulSet) int {
 func heldAtPartition(sts *appsv1.StatefulSet, want, ready int32) (int, bool) {
 	partition := rollingUpdatePartition(sts)
 	return partition, partition > 0 && int(sts.Status.UpdatedReplicas) >= int(want)-partition && ready >= want
+}
+
+// desiredMember reports whether p is a member sts wants: its replica index is
+// below the replica count. A surplus pod a scale-down has not removed yet can
+// stay Ready while a wanted member is down, so it is no evidence of one. A
+// pod whose index cannot be read counts.
+func desiredMember(sts *appsv1.StatefulSet, p *corev1.Pod) bool {
+	if sts.Spec.Replicas == nil || podOrdinal(sts, p) < 0 {
+		return true
+	}
+	index := replicaIndex(sts, p)
+	return index >= 0 && index < int(*sts.Spec.Replicas)
+}
+
+// replicaIndex is p's index among sts's replicas, its ordinal less the start
+// ordinal, which a RollingUpdate partition is compared with. -1 when the
+// ordinal cannot be read or is below the start.
+func replicaIndex(sts *appsv1.StatefulSet, p *corev1.Pod) int {
+	ordinal := podOrdinal(sts, p)
+	if ordinal < 0 {
+		return -1
+	}
+	if sts.Spec.Ordinals != nil {
+		ordinal -= int(sts.Spec.Ordinals.Start)
+	}
+	return max(ordinal, -1)
 }
 
 // podOrdinal is a StatefulSet pod's ordinal, from its pod-index label or its

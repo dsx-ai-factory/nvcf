@@ -574,3 +574,24 @@ func readyPodStatus(ready bool) corev1.PodStatus {
 	return corev1.PodStatus{Phase: corev1.PodRunning,
 		Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: status}}}
 }
+
+// A finding about a relabelled selector reports the values the Ready pods
+// carry, not the template's: a paused Deployment's pods keep the old ones.
+func TestCheckTier1Deployments_RelabelReportsThePodsValues(t *testing.T) {
+	pod := releaseLabels("reval", "reval")
+	pod["tier"] = "old"
+	objs := releaseDeployment("nvcf", "reval", pod, 1, 1)
+	d := objs[0].(*appsv1.Deployment)
+	d.Spec.Paused = true
+	d.Spec.Selector.MatchLabels = releaseLabels("reval", "reval")
+	d.Spec.Template.Labels["tier"] = "new"
+	selector := maps.Clone(d.Spec.Template.Labels)
+	selector["app.kubernetes.io/component"] = "server"
+	objs = append(objs, releaseService("nvcf", "reval", "reval", selector))
+
+	state, log, _ := runTier1Services(t, true, nil, objs...)
+	require.NotNil(t, state.Tier1DeploymentsOK)
+	assert.False(t, *state.Tier1DeploymentsOK)
+	assert.Contains(t, log, "tier=old", "the pods' value")
+	assert.NotContains(t, log, "are labelled app.kubernetes.io/instance=reval,app.kubernetes.io/name=reval,tier=new")
+}

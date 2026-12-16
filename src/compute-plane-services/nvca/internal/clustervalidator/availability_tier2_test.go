@@ -327,3 +327,19 @@ func TestCheckTier2StatefulSets_TerminatingMemberIsNoCoLocation(t *testing.T) {
 	assert.False(t, *state.Tier2StatefulSetsOK, log)
 	assert.Contains(t, log, "nats-system/nats: pods nats-1 and nats-2 are co-located on node node-2")
 }
+
+// A surplus member a scale-down has not removed yet is no evidence of a
+// wanted one: scaled from 4 to 3 with ordinal 2 down, ordinal 3 can stay Ready
+// while the controller holds it, and the quorum has 2 of its 3 members.
+func TestCheckTier2StatefulSets_SurplusMemberIsNotCounted(t *testing.T) {
+	objs := makeQuorumSTS("nats", "nats-system", 4, 4, []string{"node-1", "node-2", "node-3", "node-4"})
+	sts := objs[0].(*appsv1.StatefulSet)
+	replicas := int32(3)
+	sts.Spec.Replicas = &replicas
+	sts.Status.ReadyReplicas = 3
+	podNamed(objs, "nats-2").Status = readyPodStatus(false)
+	state, log := runTier2Logged(objs)
+	require.NotNil(t, state.Tier2StatefulSetsOK)
+	assert.False(t, *state.Tier2StatefulSetsOK, log)
+	assert.Contains(t, log, "nats-system/nats: Ready 2 of 3")
+}
