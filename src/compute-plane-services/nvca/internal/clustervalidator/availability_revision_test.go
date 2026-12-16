@@ -228,6 +228,7 @@ func TestCheckHAGuarantee_PartitionedRollbackLeavesAMemberBehind(t *testing.T) {
 	state, log := f.run(t, false, nil)
 	haOutcome(t, "rolled back", state, log, false, []string{"nats-system/nats: member nats-1 is not on update " +
 		"revision nats-r2 and lacks"}, nil)
+	assert.Contains(t, state.Recommendations, haRevisionAdvice, "the operator gets the partition guidance")
 	assert.Contains(t, haRevisionAdvice, "set rollingUpdate.maxUnavailable to 1 if it is higher, then lower the "+
 		"partition to 0")
 }
@@ -266,4 +267,14 @@ func TestCheckHAGuarantee_SurplusPodDoesNotHideAHold(t *testing.T) {
 	state, log := f.run(t, false, nil)
 	haOutcome(t, "scaled down", state, log, false, []string{"nats-system/nats: members nats-0 and nats-1 are " +
 		"not on update revision nats-r2 and lack"}, nil)
+}
+
+// Status not yet written for a recreated StatefulSet, with an empty update
+// revision, is not trusted either.
+func TestCheckHAGuarantee_EmptyRevisionOfAStaleStatusIsUnknown(t *testing.T) {
+	f := newHAFixture(t, HAModeEnforced)
+	s := f.sets["nats"]
+	s.Status.ObservedGeneration, s.Status.CurrentRevision, s.Status.UpdateRevision = 0, "", ""
+	state, log := f.run(t, false, nil)
+	assert.Nil(t, state.HAGuaranteeOK, log)
 }

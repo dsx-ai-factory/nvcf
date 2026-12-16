@@ -5923,7 +5923,7 @@ func spreadsAcrossNodes(sts *appsv1.StatefulSet) bool {
 			terms = append(terms, w.PodAffinityTerm)
 		}
 		for i := range terms {
-			if separatesPeers(sts.Namespace, own, &terms[i]) {
+			if separatesPeers(sts.Namespace, own, &terms[i], ownerStatefulSet) {
 				return true
 			}
 		}
@@ -5941,9 +5941,9 @@ func spreadsAcrossNodes(sts *appsv1.StatefulSet) bool {
 // in namespace ns off each other's nodes. A term covers its pod's own
 // namespace when it names none; a namespace selector is matched against the
 // name label every namespace carries, the only one known without reading it.
-func separatesPeers(ns string, own labels.Set, t *corev1.PodAffinityTerm) bool {
+func separatesPeers(ns string, own labels.Set, t *corev1.PodAffinityTerm, kind podOwnerKind) bool {
 	if t.TopologyKey != corev1.LabelHostname || !selectsLabels(t.LabelSelector, own) ||
-		!peersAcrossRevisions(t.MatchLabelKeys, t.MismatchLabelKeys, own) {
+		!peersAcrossRevisions(t.MatchLabelKeys, t.MismatchLabelKeys, own, kind) {
 		return false
 	}
 	if len(t.Namespaces) == 0 && t.NamespaceSelector == nil {
@@ -5958,36 +5958,55 @@ func separatesPeers(ns string, own labels.Set, t *corev1.PodAffinityTerm) bool {
 		selectsLabels(t.NamespaceSelector, labels.Set{corev1.LabelMetadataName: ns})
 }
 
+// podOwnerKind is the kind of controller that creates a workload's pods,
+// which decides the labels it sets on each of them.
+type podOwnerKind string
+
+const (
+	ownerDeployment  podOwnerKind = "Deployment"
+	ownerStatefulSet podOwnerKind = "StatefulSet"
+)
+
+// revisionLabels and memberLabels are the labels kind's controller sets on
+// each pod it creates: per revision (pod-template-hash on a Deployment's
+// pods, controller-revision-hash on a StatefulSet's) and per member (a
+// StatefulSet's pod index and name).
+func (k podOwnerKind) revisionLabels() []string {
+	if k == ownerStatefulSet {
+		return []string{appsv1.ControllerRevisionHashLabelKey}
+	}
+	return []string{appsv1.DefaultDeploymentUniqueLabelKey}
+}
+
+func (k podOwnerKind) memberLabels() []string {
+	if k == ownerStatefulSet {
+		return []string{appsv1.PodIndexLabel, appsv1.StatefulSetPodNameLabel}
+	}
+	return nil
+}
+
 // peersAcrossRevisions reports whether a term's matchLabelKeys and
-// mismatchLabelKeys still leave it every replica of a workload whose pods
-// carry own: a mismatch key a pod carries leaves out the peers that share its
-// value, which can be all of them, and a match key the controller sets per
-// revision or per member leaves out the peers on another revision, or every
-// other member. A mismatch key absent from the pod, and not one the
-// controller sets, is ignored, as the scheduler ignores it.
-func peersAcrossRevisions(matchKeys, mismatchKeys []string, own labels.Set) bool {
-	for _, k := range mismatchKeys {
-		// A label the controller sets is on every pod, though the template
-		// lacks it.
-		if own.Has(k) || controllerSetLabels[k] {
+// mismatchLabelKeys still leave it every replica of a workload of kind whose
+// template carries own, as the scheduler reads them on the pods kind's
+// controller creates. A match key the controller sets per revision or per
+// member leaves out the peers on another revision, or every other member; a
+// mismatch key on a template label, or one the controller sets per revision,
+// leaves out the peers that share its value. A mismatch key the controller
+// sets per member leaves every other member in, and a key no pod carries is
+// ignored, as the scheduler ignores it.
+func peersAcrossRevisions(matchKeys, mismatchKeys []string, own labels.Set, kind podOwnerKind) bool {
+	revision, member := kind.revisionLabels(), kind.memberLabels()
+	for _, k := range matchKeys {
+		if slices.Contains(revision, k) || slices.Contains(member, k) {
 			return false
 		}
 	}
-	for _, k := range matchKeys {
-		if controllerSetLabels[k] {
+	for _, k := range mismatchKeys {
+		if own.Has(k) || slices.Contains(revision, k) {
 			return false
 		}
 	}
 	return true
-}
-
-// controllerSetLabels are the labels a workload's controller sets on each pod
-// it creates, whose value changes with the revision or the member, so a term
-// scoped by one leaves out the replicas on another revision or every other
-// member.
-var controllerSetLabels = map[string]bool{
-	appsv1.ControllerRevisionHashLabelKey: true, appsv1.DefaultDeploymentUniqueLabelKey: true,
-	appsv1.PodIndexLabel: true, appsv1.StatefulSetPodNameLabel: true,
 }
 
 // namespaceNameOnly reports whether sel selects namespaces by their name
@@ -6510,7 +6529,8 @@ func heldAtPartition(sts *appsv1.StatefulSet, want, ready int32, pods []corev1.P
 			replicaIndex(sts, p) < partition {
 			continue
 		}
-		if rev := p.Labels[appsv1.ControllerRevisionHashLabelKey]; rev != "" && rev != sts.Status.UpdateRevision {
+		// A pod with no revision label is not on the update revision either.
+		if p.Labels[appsv1.ControllerRevisionHashLabelKey] != sts.Status.UpdateRevision {
 			return partition, false
 		}
 	}

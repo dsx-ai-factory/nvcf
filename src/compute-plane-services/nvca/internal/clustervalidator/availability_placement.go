@@ -42,18 +42,18 @@ const (
 // preferred term or a hostname spread is soft. Even a DoNotSchedule spread of
 // maxSkew 1 puts two pods on one node when there are fewer nodes than pods.
 // Terms against other pods do not count.
-func hostnameSeparation(tpl *corev1.PodTemplateSpec, ns string) separation {
+func hostnameSeparation(tpl *corev1.PodTemplateSpec, ns string, kind podOwnerKind) separation {
 	own := labels.Set(tpl.Labels)
 	sep := separationNone
 	if a := tpl.Spec.Affinity; a != nil && a.PodAntiAffinity != nil {
 		for i := range a.PodAntiAffinity.RequiredDuringSchedulingIgnoredDuringExecution {
-			if separatesPeers(ns, own, &a.PodAntiAffinity.RequiredDuringSchedulingIgnoredDuringExecution[i]) {
+			if separatesPeers(ns, own, &a.PodAntiAffinity.RequiredDuringSchedulingIgnoredDuringExecution[i], kind) {
 				return separationHard
 			}
 		}
 		for i := range a.PodAntiAffinity.PreferredDuringSchedulingIgnoredDuringExecution {
 			if separatesPeers(ns, own, &a.PodAntiAffinity.PreferredDuringSchedulingIgnoredDuringExecution[i].
-				PodAffinityTerm) {
+				PodAffinityTerm, kind) {
 				sep = separationSoft
 			}
 		}
@@ -61,7 +61,7 @@ func hostnameSeparation(tpl *corev1.PodTemplateSpec, ns string) separation {
 	for i := range tpl.Spec.TopologySpreadConstraints {
 		c := &tpl.Spec.TopologySpreadConstraints[i]
 		if c.TopologyKey == corev1.LabelHostname && selectsLabels(c.LabelSelector, own) &&
-			peersAcrossRevisions(c.MatchLabelKeys, nil, own) {
+			peersAcrossRevisions(c.MatchLabelKeys, nil, own, kind) {
 			sep = separationSoft
 		}
 	}
@@ -72,12 +72,12 @@ func hostnameSeparation(tpl *corev1.PodTemplateSpec, ns string) separation {
 // topology.kubernetes.io/zone: DoNotSchedule of maxSkew 1 is hard; a wider
 // DoNotSchedule skew, which lets a zone take more members than mode enforced
 // allows, or ScheduleAnyway is soft.
-func zoneSpread(tpl *corev1.PodTemplateSpec) separation {
+func zoneSpread(tpl *corev1.PodTemplateSpec, kind podOwnerKind) separation {
 	sep := separationNone
 	for i := range tpl.Spec.TopologySpreadConstraints {
 		c := &tpl.Spec.TopologySpreadConstraints[i]
 		if c.TopologyKey != corev1.LabelTopologyZone || !selectsLabels(c.LabelSelector, labels.Set(tpl.Labels)) ||
-			!peersAcrossRevisions(c.MatchLabelKeys, nil, labels.Set(tpl.Labels)) {
+			!peersAcrossRevisions(c.MatchLabelKeys, nil, labels.Set(tpl.Labels), kind) {
 			continue
 		}
 		if c.WhenUnsatisfiable == corev1.DoNotSchedule && c.MaxSkew <= 1 {
@@ -90,12 +90,13 @@ func zoneSpread(tpl *corev1.PodTemplateSpec) separation {
 
 // zoneSpreadSkew is the widest maxSkew of tpl's DoNotSchedule
 // topology.kubernetes.io/zone spreads of its own pods, 0 when it has none.
-func zoneSpreadSkew(tpl *corev1.PodTemplateSpec) int32 {
+func zoneSpreadSkew(tpl *corev1.PodTemplateSpec, kind podOwnerKind) int32 {
 	var skew int32
 	for i := range tpl.Spec.TopologySpreadConstraints {
 		c := &tpl.Spec.TopologySpreadConstraints[i]
 		if c.TopologyKey == corev1.LabelTopologyZone && c.WhenUnsatisfiable == corev1.DoNotSchedule &&
-			selectsLabels(c.LabelSelector, labels.Set(tpl.Labels)) {
+			selectsLabels(c.LabelSelector, labels.Set(tpl.Labels)) &&
+			peersAcrossRevisions(c.MatchLabelKeys, nil, labels.Set(tpl.Labels), kind) {
 			skew = max(skew, c.MaxSkew)
 		}
 	}

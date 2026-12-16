@@ -612,6 +612,7 @@ func TestCheckHAGuarantee_QuorumZoneSkew(t *testing.T) {
 	const twoZones = "nats-system/nats: Ready members per zone zone-a 1, zone-b 2; losing zone-b leaves 1 of 3, " +
 		"short of the 2 a majority needs"
 	haOutcome(t, "a zone it cannot use", state, log, false, []string{twoZones}, nil)
+	assert.Contains(t, state.Recommendations, haZoneMajorityZonesAdvice, "a third zone, not a member count")
 
 	f = newHAFixture(t, HAModeEnforced)
 	f.nodes = append(f.nodes, haNode("node-a2", "zone-a"), haNode("node-b2", "zone-b"))
@@ -1220,4 +1221,47 @@ func TestCheckHAGuarantee_UnreadPodsLeaveReadinessUnknown(t *testing.T) {
 		})
 	})
 	assert.Nil(t, state.HAGuaranteeOK, "unknown, not failed")
+}
+
+// A terminating pod of another workload a scaled budget selects still counts:
+// its controller's scale is in the budget's expected count.
+func TestCheckHAGuarantee_TerminatingForeignPodSharesAScaledBudget(t *testing.T) {
+	f := newHAFixture(t, HAModeEnforced)
+	controller := true
+	deleting := metav1.Now()
+	f.extra = append(f.extra, &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "nats-box-0", Namespace: "nats-system", DeletionTimestamp: &deleting,
+			Finalizers: []string{"example.com/hold"}, Labels: maps.Clone(f.template("nats").Labels),
+			OwnerReferences: []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "ReplicaSet",
+				Name: "nats-box-abc12", Controller: &controller}}},
+		Status: readyPodStatus(true),
+	})
+	state, log := f.run(t, false, nil)
+	haOutcome(t, "terminating foreign pod", state, log, false, []string{"nats-system/nats: PodDisruptionBudget " +
+		"nats also selects 1 pod(s) of other workloads (nats-box-0), so what its maxUnavailable 1 lets go " +
+		"depends on their controllers' scale and cannot be verified"}, nil)
+}
+
+// Where the Ready members run decides a quorum's zone loss: a cordoned zone
+// does not hide it. A member whose node is not in the node list leaves the
+// row unknown.
+func TestCheckHAGuarantee_ZoneLossFromWhereMembersRun(t *testing.T) {
+	f := newHAFixture(t, HAModeEnforced)
+	f.nodes = append(f.nodes, haNode("node-a2", "zone-a"))
+	f.place("nats", "node-a", "node-a2", "node-b")
+	for _, n := range f.nodes {
+		if n.Name == "node-b" || n.Name == "node-c" {
+			n.Spec.Unschedulable = true
+		}
+	}
+	state, log := f.run(t, false, nil)
+	assert.Contains(t, log, "nats-system/nats: Ready members per zone zone-a 2, zone-b 1; losing zone-a leaves 1 of 3")
+	require.NotNil(t, state.HAGuaranteeOK)
+	assert.False(t, *state.HAGuaranteeOK)
+
+	f = newHAFixture(t, HAModePreferred)
+	f.place("nats", "node-a", "node-b", "node-gone")
+	state, log = f.run(t, false, nil)
+	assert.Nil(t, state.HAGuaranteeOK, log)
+	assert.Contains(t, strings.Join(state.Warnings, "; "), "its node node-gone is not in the node list")
 }

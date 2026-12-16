@@ -4583,3 +4583,18 @@ func TestCheckTier2StatefulSets_UpdatedPodBelowPartitionIsNoHold(t *testing.T) {
 	require.NotNil(t, state.Tier2StatefulSetsOK)
 	assert.Contains(t, strings.Join(state.Warnings, "; "), "rolling update in progress")
 }
+
+// A member at or above the partition with no revision label is not on the
+// update revision, so the rollout is not held.
+func TestCheckTier2StatefulSets_MissingRevisionLabelIsNoHold(t *testing.T) {
+	objs := makeQuorumSTS("nats", "nats-system", 3, 3, []string{"node-1", "node-2", "node-3"})
+	sts := objs[0].(*appsv1.StatefulSet)
+	partition := int32(2)
+	sts.Spec.UpdateStrategy = appsv1.StatefulSetUpdateStrategy{Type: appsv1.RollingUpdateStatefulSetStrategyType,
+		RollingUpdate: &appsv1.RollingUpdateStatefulSetStrategy{Partition: &partition}}
+	sts.Status.UpdateRevision, sts.Status.UpdatedReplicas = "nats-r2", 1
+	delete(podNamed(objs, "nats-2").Labels, appsv1.ControllerRevisionHashLabelKey)
+	state := runTier2(objs)
+	require.NotNil(t, state.Tier2StatefulSetsOK)
+	assert.Contains(t, strings.Join(state.Warnings, "; "), "rolling update in progress")
+}
