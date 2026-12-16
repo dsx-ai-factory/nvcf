@@ -43,6 +43,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/capturehold"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/metrics"
@@ -190,8 +191,15 @@ func (c *criuAutoRestorer) considerNamespace(ctx context.Context, pod *corev1.Po
 	if pod.DeletionTimestamp != nil {
 		return true
 	}
-	n.renewWorkerHold(ctx, pod)
-	n.considerWorkerHoldLapse(ctx, pod)
+	if why := n.a.driverGate(ctx); why != "" {
+		// No capture runs under these drivers (driver_gate.go): a hold
+		// installed before they changed would last until its limit. A
+		// placeholder is still handled below (considerPlaceholder).
+		n.releaseUnderDriverGate(ctx, pod, why)
+	} else {
+		n.renewWorkerHold(ctx, pod)
+		n.considerWorkerHoldLapse(ctx, pod)
+	}
 	if n.cfg.Exclude.Excluded(pod) {
 		// A platform worker pod (a Helm function's utils) is not captured,
 		// but the attempt it triggers decides its hold too.
@@ -231,6 +239,76 @@ func (n *nsCapture) considerHold(ctx context.Context, pod *corev1.Pod) {
 			n.countExpiredHold(ctx, pod, "held longer than any capture takes")
 		}
 	}
+}
+
+// driverGateReason is the capture hold's reason when the cluster's drivers
+// keep CRIU from serving.
+const driverGateReason = "DriverIneligible"
+
+// releaseUnderDriverGate releases pod's edge hold and worker hold: no
+// capture can decide them while the cluster's drivers keep CRIU from
+// serving (why). A capture already running in the namespace (started
+// before the drivers changed) keeps both, and the worker hold is renewed:
+// released, its members would serve, or be routed work, frozen. Its end
+// releases them, or the hold limit does.
+func (n *nsCapture) releaseUnderDriverGate(ctx context.Context, pod *corev1.Pod, why string) {
+	_, workerHeld := pod.Annotations[nscapture.HoldAnnotation]
+	if !capturehold.Held(pod) && !workerHeld {
+		return
+	}
+	log := n.a.log.WithFields(logrus.Fields{"pod": pod.Namespace + "/" + pod.Name, "driver": why})
+	if busy, err := n.captureRunning(ctx, pod.Namespace); busy || err != nil {
+		if err != nil {
+			log.WithError(err).Warn("namespace capture: cannot read whether a capture runs in the namespace; its holds are kept for the driver gate")
+		}
+		n.renewWorkerHold(ctx, pod)
+		return
+	}
+	if capturehold.Held(pod) {
+		n.c.releaseCaptureHold(ctx, pod, driverGateReason, "the cluster's GPU drivers keep CRIU from serving: no capture decides this pod")
+	}
+	if !workerHeld {
+		return
+	}
+	// Only the hold as read: a renewal since is a capture's, and is kept.
+	path := "/metadata/annotations/" + strings.ReplaceAll(nscapture.HoldAnnotation, "/", "~1")
+	patch, _ := json.Marshal([]map[string]any{
+		{"op": "test", "path": path, "value": pod.Annotations[nscapture.HoldAnnotation]},
+		{"op": "remove", "path": path},
+	})
+	if _, err := n.a.kubeClient.CoreV1().Pods(pod.Namespace).Patch(ctx, pod.Name, types.JSONPatchType, patch, metav1.PatchOptions{}); err != nil {
+		if !apierrors.IsNotFound(err) {
+			log.WithError(err).Warn("namespace capture: worker hold not released for the driver gate; tried again on the pod's next event")
+		}
+		return
+	}
+	log.Info("namespace capture: worker hold released: the cluster's drivers keep CRIU from serving")
+}
+
+// captureRunning reports whether a capture of namespace ns is under way:
+// a pod marked as being captured (MarkCapturing), or a group record
+// claimed for it and still capturing. An attempt that has not got that far
+// freezes nothing, and checks the holds before it does (holdMode).
+func (n *nsCapture) captureRunning(ctx context.Context, ns string) (bool, error) {
+	pods, err := n.a.kubeClient.CoreV1().Pods(ns).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return false, err
+	}
+	for i := range pods.Items {
+		if c := capturehold.Get(&pods.Items[i]); c != nil && c.Status == corev1.ConditionFalse && c.Reason == capturehold.CapturingReason {
+			return true, nil
+		}
+	}
+	cms, err := n.a.kubeClient.CoreV1().ConfigMaps(n.a.criuFailedNamespace()).List(ctx, metav1.ListOptions{LabelSelector: "app.kubernetes.io/managed-by=nvsnap"})
+	if err != nil {
+		return false, err
+	}
+	for _, cm := range cms.Items {
+		if cm.Data["state"] == criuGroupStateCapturing && strings.HasPrefix(cm.Data["source"], ns+"/") {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // workerHoldLive reports whether a live pod of namespace ns carries a
@@ -2441,6 +2519,7 @@ func (a *Agent) namespaceCaptureAdmission() *webhook.NamespaceCaptureAdmission {
 		NamespaceLabels: a.namespaceLabels,
 		Record:          n.record,
 		Sessions:        n.sessions,
+		DriverGate:      a.driverGate,
 		Pods: func(ctx context.Context, ns string) ([]corev1.Pod, error) {
 			l, err := a.kubeClient.CoreV1().Pods(ns).List(ctx, metav1.ListOptions{})
 			if err != nil {
