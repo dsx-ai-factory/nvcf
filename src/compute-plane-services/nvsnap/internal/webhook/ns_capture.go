@@ -42,8 +42,9 @@ type NamespaceCaptureAdmission struct {
 	Services func(ctx context.Context, ns string) ([]corev1.Service, error)
 	// Now is the clock of the worker hold's deadline; nil is time.Now.
 	Now func() time.Time
-	// DriverGate is why the cluster's GPU drivers keep CRIU from serving,
-	// "" when they do not (the agent's driverGate). nil never gates.
+	// DriverGate is why no pod may be held for its capture, "" when one
+	// may: the cluster's GPU drivers keep CRIU from serving, or they are
+	// not all known (the agent's driverHoldable). nil never gates.
 	DriverGate func(ctx context.Context) string
 }
 
@@ -85,10 +86,12 @@ func (m *Mutator) nsCaptureAdmission(ctx context.Context, pod *corev1.Pod) nsAdm
 	mp := newMetaPatcher(pod)
 	if n.DriverGate != nil {
 		if why := n.DriverGate(ctx); why != "" {
-			// No capture runs and none restores under these drivers, so
-			// nothing would ever decide a hold: no pod is held. A GPU pod
-			// starts from the cachedir (FallbackDriver, criuFallback).
-			log.WithField("driver", why).Debug("namespace capture: the cluster's drivers keep CRIU from serving; the pod is not held")
+			// No capture may run on the node the pod lands on, so nothing
+			// would decide a hold: no pod is held, none is restored, and
+			// it starts cold. When the drivers keep CRIU from serving, a
+			// GPU pod starts from the cachedir (FallbackDriver,
+			// criuFallback).
+			log.WithField("driver", why).Info("namespace capture: the cluster's drivers keep CRIU from serving, or are not all known; the pod is not held")
 			if n.Config.Exclude.Excluded(pod) {
 				return nsAdmission{owned: true}
 			}

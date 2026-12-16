@@ -330,8 +330,13 @@ func TestReportDriverWaitsForTheDriver(t *testing.T) {
 		t.Fatalf("a node NFD marks as GPU, no driver yet: done %v err %v, want a retry", done, err)
 	}
 	a.config.NodeName = "cpu-1"
+	driverAgentPod(t, cs, a.criuFailedNamespace(), "cpu-1", 0)
 	if done, err := a.reportDriver(ctx); !done || err != nil {
 		t.Fatalf("a node without GPUs: done %v err %v", done, err)
+	}
+	// It reports that it has no GPUs: admission knows it has reported.
+	if p, err := cs.CoreV1().Pods(a.criuFailedNamespace()).Get(ctx, "nvsnap-agent-cpu-1", metav1.GetOptions{}); err != nil || p.Annotations[DriverMajorAnnotation] != DriverNoGPU {
+		t.Fatalf("a node without GPUs: stamp %v (err %v), want %q", p.Annotations, err, DriverNoGPU)
 	}
 	// The driver loads: reported.
 	a.config.NodeName = "gpu-1"

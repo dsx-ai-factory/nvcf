@@ -6,15 +6,19 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/sirupsen/logrus"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
+	ktest "k8s.io/client-go/testing"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/capturehold"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/checkpointstore"
@@ -104,5 +108,103 @@ func TestDriverGateAdmissionHoldsNothing(t *testing.T) {
 	}
 	if has(worker, `"conditionType":"`+string(capturehold.Condition)+`"`) {
 		t.Errorf("a worker pod under an ineligible driver got the capture hold's readiness gate: %s", worker)
+	}
+}
+
+// A pod is held for its capture only when every agent's driver is known
+// and eligible. A failed read of the agents, the first or one after a
+// good read, and an agent that has not reported yet leave the view
+// incomplete: a node it misses may run 580 and never capture, so the pod
+// starts cold, unheld (review of #4276, F38). A node without GPUs reports
+// DriverNoGPU and does not count against holding.
+func TestDriverHoldNeedsEveryAgentKnown(t *testing.T) {
+	cases := []struct {
+		name string
+		// peer is the other agent's stamp; "-" for none yet.
+		peer string
+		// failLists fails that many agent LISTs, -1 every one.
+		failLists int
+		// stale seeds a good read of 610 older than the view's TTL.
+		stale bool
+		held  bool
+	}{
+		{name: "every agent 610", peer: "610", held: true},
+		{name: "peer without GPUs", peer: DriverNoGPU, held: true},
+		{name: "peer not reported yet", peer: "-"},
+		{name: "peer reports garbage", peer: "x"},
+		{name: "first read fails", peer: "610", failLists: 1},
+		{name: "good read then failures", peer: "610", failLists: -1, stale: true},
+		{name: "peer 580", peer: "580"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			ns := "sr-driver-hold-" + strings.ReplaceAll(tc.name, " ", "-")
+			noServiceAccount(t)
+			t.Setenv("NVSNAP_DEFAULT_CAPTURE_PATH", "criu")
+			t.Cleanup(func() { nsLabelsCache.Delete(ns); criuScopeCache.Delete(ns) })
+			kc := fake.NewSimpleClientset(&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns, UID: "ns-uid",
+				Labels: map[string]string{"function-version-id": "version"}}})
+			a := &Agent{kubeClient: kc, log: logrus.New(), config: Config{CheckpointDir: t.TempDir(), NodeName: "node-1"}}
+			a.ownDriver.Store(610)
+			sys := a.criuFailedNamespace()
+			driverAgentPod(t, kc, sys, "node-1", 610)
+			peer := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "nvsnap-agent-node-2", Namespace: sys,
+				Labels: map[string]string{"app": "nvsnap-agent"}}, Spec: corev1.PodSpec{NodeName: "node-2"}}
+			if tc.peer != "-" {
+				peer.Annotations = map[string]string{DriverMajorAnnotation: tc.peer}
+			}
+			if _, err := kc.CoreV1().Pods(sys).Create(ctx, peer, metav1.CreateOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			if tc.stale {
+				a.seedDrivers(610)
+				a.drivers.at = time.Now().Add(-2 * driverViewTTL)
+			}
+			failed := 0
+			kc.PrependReactor("list", "pods", func(action ktest.Action) (bool, runtime.Object, error) {
+				if action.GetNamespace() != sys || (tc.failLists >= 0 && failed >= tc.failLists) {
+					return false, nil, nil
+				}
+				failed++
+				return true, nil, errors.New("synthetic agent LIST failure")
+			})
+			local, err := checkpointstore.NewLocal(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			mut := webhook.Mutator{Backend: local, Kube: kc, Composer: &rootfsonly.HashInputComposer{CUDADriverMajor: 610}, CRIUCapture: true,
+				NamespaceCapture: a.namespaceCaptureAdmission(), CacheDir: "/opt/nvsnap", GPUShareByDefault: true, GPUShareHostRoot: "/test/gpushare",
+				CaptureCandidate: a.captureCandidate}
+			a.wireCRIUAdmission(&mut)
+			admit := func(p *corev1.Pod) string {
+				t.Helper()
+				ops, err := mut.Mutate(ctx, p)
+				if err != nil {
+					t.Fatal(err)
+				}
+				b, err := json.Marshal(ops)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return string(b)
+			}
+			engine := admit(gatedPod(ns, "engine", gateGPUContainer()))
+			worker := admit(gatedPod(ns, "worker", corev1.Container{Name: "utils", Image: "registry.example/utils:1.0",
+				Env: []corev1.EnvVar{{Name: "INSTANCE_ID", Value: "i-1"}}}))
+			if tc.failLists != 0 && failed == 0 {
+				t.Fatal("no agent LIST failed")
+			}
+			edgeHeld := strings.Contains(engine, `"conditionType":"`+string(capturehold.Condition)+`"`)
+			workerHeld := strings.Contains(worker, strings.ReplaceAll(nscapture.HoldAnnotation, "/", "~1")) ||
+				strings.Contains(worker, `"`+nscapture.HoldAnnotation+`"`)
+			if edgeHeld != tc.held || workerHeld != tc.held {
+				t.Fatalf("edge held %v, worker held %v; want %v\nengine: %s\nworker: %s", edgeHeld, workerHeld, tc.held, engine, worker)
+			}
+			if !strings.Contains(engine, strings.ReplaceAll(nscapture.FingerprintAnnotation, "/", "~1")) &&
+				!strings.Contains(engine, `"`+nscapture.FingerprintAnnotation+`"`) {
+				t.Errorf("the pod lost its fingerprint stamp: %s", engine)
+			}
+		})
 	}
 }

@@ -21,6 +21,12 @@ package agent
 // key (criuGroupKeyDriver) and is kept in the record, so a capture is
 // never restored under another driver. With no agent reporting a driver
 // (an agent build before this one), nothing changes.
+//
+// Holding a pod for its capture needs more: a held pod waits on a capture
+// only an eligible node runs, so admission holds one only when the view is
+// known to be complete (driverHoldable): the latest read of the agents
+// succeeded and every agent has reported, a node without GPUs as
+// DriverNoGPU. Otherwise the pod starts cold, unheld.
 
 import (
 	"context"
@@ -44,6 +50,10 @@ const (
 	// DriverMajorAnnotation is the NVIDIA driver major of the agent's
 	// node, on the agent's own pod.
 	DriverMajorAnnotation = "nvsnap.io/driver-major"
+
+	// DriverNoGPU is DriverMajorAnnotation on an agent whose node has no
+	// GPUs: it has reported, and reports no driver.
+	DriverNoGPU = "none"
 
 	// DefaultCRIUMinDriverMajor is the oldest driver major CRIU serves:
 	// 610 restores multicast objects, 580 does not.
@@ -151,23 +161,24 @@ func (a *Agent) reportDriver(ctx context.Context) (done bool, err error) {
 		// Its driver is not loaded yet (the agent can start before the
 		// GPU operator): a GPU node must report, or the gate misses it.
 		return false, fmt.Errorf("node %s has GPUs but no driver loaded yet", a.config.NodeName)
-	case major == 0:
-		a.log.Info("driver report: no GPUs on this node; this agent reports none")
-		return true, nil
+	}
+	stamp := strconv.Itoa(major)
+	if major == 0 {
+		stamp = DriverNoGPU
 	}
 	pods := a.kubeClient.CoreV1().Pods(a.agentNamespace())
 	list, err := pods.List(ctx, metav1.ListOptions{LabelSelector: agentLabelSelector, FieldSelector: "spec.nodeName=" + a.config.NodeName})
 	if err != nil {
 		return false, err
 	}
-	patch := fmt.Sprintf(`{"metadata":{"annotations":{%q:%q}}}`, DriverMajorAnnotation, strconv.Itoa(major))
+	patch := fmt.Sprintf(`{"metadata":{"annotations":{%q:%q}}}`, DriverMajorAnnotation, stamp)
 	stamped := 0
 	for i := range list.Items {
 		p := &list.Items[i]
 		if p.DeletionTimestamp != nil || p.Spec.NodeName != a.config.NodeName {
 			continue
 		}
-		if p.Annotations[DriverMajorAnnotation] != strconv.Itoa(major) {
+		if p.Annotations[DriverMajorAnnotation] != stamp {
 			if _, err := pods.Patch(ctx, p.Name, types.MergePatchType, []byte(patch), metav1.PatchOptions{}); err != nil {
 				return false, err
 			}
@@ -177,7 +188,7 @@ func (a *Agent) reportDriver(ctx context.Context) (done bool, err error) {
 	if stamped == 0 {
 		return false, fmt.Errorf("no agent pod on node %s", a.config.NodeName)
 	}
-	a.log.WithField("driverMajor", major).Info("driver report: stamped this node's driver on the agent's pod")
+	a.log.WithField("driverMajor", stamp).Info("driver report: stamped this node's driver on the agent's pod")
 	return true, nil
 }
 
@@ -221,6 +232,9 @@ type driverView struct {
 	failedAt time.Time
 	view     clusterDriver
 	ok       bool
+	// unreported is the agents of the last read that have not reported
+	// their node's driver yet.
+	unreported []string
 }
 
 // clusterDriver returns the drivers the agents report, cached for
@@ -251,15 +265,20 @@ func (a *Agent) clusterDriver(ctx context.Context) clusterDriver {
 		return a.withOwnDriver(view)
 	}
 	seen := map[int]bool{}
+	var unreported []string
 	for i := range list.Items {
 		p := &list.Items[i]
-		if p.DeletionTimestamp != nil {
+		if p.DeletionTimestamp != nil || p.Status.Phase == corev1.PodFailed || p.Status.Phase == corev1.PodSucceeded {
 			continue
 		}
-		if n, err := strconv.Atoi(p.Annotations[DriverMajorAnnotation]); err == nil && n > 0 {
+		stamp := p.Annotations[DriverMajorAnnotation]
+		if n, err := strconv.Atoi(stamp); err == nil && n > 0 {
 			seen[n] = true
+		} else if stamp != DriverNoGPU {
+			unreported = append(unreported, p.Name)
 		}
 	}
+	sort.Strings(unreported)
 	view := clusterDriver{}
 	for n := range seen {
 		view.Majors = append(view.Majors, n)
@@ -269,7 +288,10 @@ func (a *Agent) clusterDriver(ctx context.Context) clusterDriver {
 	if v.ok && fmt.Sprint(view.Majors) != fmt.Sprint(v.view.Majors) {
 		a.log.WithFields(logrus.Fields{"was": v.view.Majors, "now": view.Majors}).Info("driver gate: the GPU nodes' drivers changed")
 	}
-	v.view, v.at, v.ok, v.failedAt = view, time.Now(), true, time.Time{}
+	if fmt.Sprint(unreported) != fmt.Sprint(v.unreported) && len(unreported) > 0 {
+		a.log.WithField("agents", unreported).Info("driver gate: agents have not reported their node's driver; no pod is held for a capture until they have")
+	}
+	v.view, v.at, v.ok, v.failedAt, v.unreported = view, time.Now(), true, time.Time{}, unreported
 	v.mu.Unlock()
 	return a.withOwnDriver(view)
 }
@@ -303,6 +325,7 @@ func (a *Agent) seedDrivers(majors ...int) {
 	a.drivers.mu.Lock()
 	defer a.drivers.mu.Unlock()
 	a.drivers.view, a.drivers.at, a.drivers.ok = clusterDriver{Majors: majors}, time.Now(), true
+	a.drivers.failedAt, a.drivers.unreported = time.Time{}, nil
 }
 
 // criuMinDriverMajor is the configured minimum, or the default.
@@ -317,6 +340,27 @@ func (a *Agent) criuMinDriverMajor() int {
 // they do not.
 func (a *Agent) driverGate(ctx context.Context) string {
 	return a.clusterDriver(ctx).Gate(a.criuMinDriverMajor())
+}
+
+// driverHoldable is why admission may not hold a pod for its capture, ""
+// when it may: the drivers keep CRIU from serving, or the view is not
+// known to be complete (the latest read of the agents failed, or an agent
+// has not reported its node's driver yet). A held pod waits on a capture
+// that only an eligible node runs, and a node the view misses would hold
+// it to the hold limit; unheld, it starts cold.
+func (a *Agent) driverHoldable(ctx context.Context) string {
+	d := a.clusterDriver(ctx)
+	v := &a.drivers
+	v.mu.Lock()
+	ok, failed, unreported := v.ok, !v.failedAt.IsZero(), v.unreported
+	v.mu.Unlock()
+	switch {
+	case !ok || failed:
+		return "the agents' drivers cannot be read"
+	case len(unreported) > 0:
+		return "agents " + strings.Join(unreported, ", ") + " have not reported their node's driver"
+	}
+	return d.Gate(a.criuMinDriverMajor())
 }
 
 // keyDriver is the driver major group record keys are made with now.
