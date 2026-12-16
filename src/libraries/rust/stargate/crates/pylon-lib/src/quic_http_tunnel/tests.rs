@@ -2847,6 +2847,65 @@ data: [DONE]
 }
 
 #[tokio::test]
+async fn quic_tunnel_live_progress_carries_the_count_from_the_same_chunk() {
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+    let release_rx = Arc::new(tokio::sync::Mutex::new(Some(release_rx)));
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(move |_req: Request| {
+            let release_rx = release_rx.clone();
+            async move {
+                axum::response::Sse::new(async_stream::stream! {
+                    yield Ok::<_, std::convert::Infallible>(Event::default().data(
+                        r#"{"object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"a"},"finish_reason":null}],"output_tokens_so_far":1}"#,
+                    ));
+                    // Longer than the 100 ms progress interval.
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    yield Ok(Event::default().data(
+                        r#"{"object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"bcdefghij"},"finish_reason":null}],"output_tokens_so_far":10}"#,
+                    ));
+                    if let Some(release_rx) = release_rx.lock().await.take() {
+                        let _ = release_rx.await;
+                    }
+                    yield Ok(Event::default().data("[DONE]"));
+                })
+            }
+        }),
+    );
+    let (mut tunnel, rx) = observed_tunnel_for(app).await;
+    tunnel
+        .send_json(
+            "/v1/chat/completions",
+            "model-stream",
+            "req-live-progress-count",
+            br#"{"messages":[],"stream":true}"#,
+        )
+        .await;
+    tunnel.response_head(StatusCode::OK).await;
+
+    let live = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let event = rx.recv_async().await.unwrap();
+            let observation = event.observation();
+            if observation.state == RequestObservationState::OutputGeneration
+                && observation.output_messages == 2
+            {
+                break observation.clone();
+            }
+        }
+    })
+    .await
+    .expect("progress for the second chunk should be emitted before [DONE]");
+    assert_eq!(live.output_tokens, 10);
+
+    release_tx.send(()).unwrap();
+    tunnel.drain().await;
+    let terminal = recv_terminal_observation(&rx).await;
+    assert_eq!(terminal.output_tokens, 10);
+    tunnel.shutdown().await;
+}
+
+#[tokio::test]
 async fn quic_tunnel_marks_regressing_exact_usage_calibration_ineligible() {
     let app = raw_sse_app(
         "/v1/chat/completions",

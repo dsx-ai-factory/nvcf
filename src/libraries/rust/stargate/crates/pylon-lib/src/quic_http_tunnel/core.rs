@@ -470,6 +470,7 @@ impl TunnelRequestLifecycle {
             .as_mut()
             .and_then(TunnelRequestObserver::generation_mut)
             .expect("streaming relay requires a generation observer");
+        obs.begin_upstream_event();
         obs.observe_upstream_event(message.received_at);
         let output_token_calibration_enabled = obs.output_token_calibration_enabled();
         let mut quality_progress = None;
@@ -521,6 +522,7 @@ impl TunnelRequestLifecycle {
                 }
             }
         }
+        obs.finish_upstream_event();
         if (message.facts.generated_output.is_some() || message.facts.exact_usage.is_some())
             && let Some(quality_check) = self.quality_check.as_mut()
         {
@@ -1222,7 +1224,10 @@ fn apply_chat_completions_usage_rewrite(mut body: serde_json::Value) -> Vec<u8> 
         .as_object_mut()
         .expect("prepared stream_options should be a JSON object");
     stream_options.insert("include_usage".to_string(), serde_json::Value::Bool(true));
-    serde_json::to_vec(&body).expect("parsed request JSON should serialize")
+    let mut body_bytes = serde_json::to_vec(&body).expect("parsed request JSON should serialize");
+    // The rewritten body replaces the trimmed one and is held the same way.
+    release_request_body_slack(&mut body_bytes);
+    body_bytes
 }
 
 pub(super) fn is_health_request_path(path_and_query: &str) -> bool {
@@ -1658,6 +1663,29 @@ mod tests {
         assert_eq!(body_bytes.len(), 120 * 1024);
         assert_eq!(body_bytes.capacity(), body_bytes.len());
         assert!(body_bytes.iter().all(|byte| *byte == 7));
+    }
+
+    #[test]
+    fn rewritten_chat_body_has_no_spare_capacity() {
+        let content = "x".repeat(3 * 1024 * 1024);
+        let body = serde_json::to_vec(&serde_json::json!({
+            "model": "m",
+            "stream": true,
+            "messages": [{"role": "user", "content": content}],
+        }))
+        .unwrap();
+
+        let (rewritten, applied) = force_chat_usage(&body).unwrap();
+
+        assert!(applied);
+        assert!(rewritten.len() > content.len());
+        assert_eq!(rewritten.capacity(), rewritten.len());
+        let rewritten: serde_json::Value = serde_json::from_slice(&rewritten).unwrap();
+        assert_eq!(rewritten["stream_options"]["include_usage"], true);
+        assert_eq!(
+            rewritten["messages"][0]["content"].as_str(),
+            Some(content.as_str())
+        );
     }
 
     #[test]
