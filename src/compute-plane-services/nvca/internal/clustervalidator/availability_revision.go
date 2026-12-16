@@ -54,16 +54,24 @@ func (g *haGuarantee) judgeLagging(f *haFound, want int32) {
 	// A partitioned rollback, too, can leave both equal while a member above
 	// the partition stays on the revision rolled back from.
 	partitioned := !onDelete && rollingUpdatePartition(sts) > 0
-	if !f.podsRead || update == "" || (sts.Status.CurrentRevision == update && !onDelete && !partitioned) {
+	if !f.podsRead || update == "" {
 		return
 	}
 	if sts.Status.ObservedGeneration < sts.Generation {
-		// Its revisions are of an older spec than the template judged.
+		// Its revisions, equal or not, are of an older spec than the
+		// template judged.
 		g.notObserved("the update revision of "+f.ref, errors.New("its status has not caught up with its spec"))
+		return
+	}
+	if sts.Status.CurrentRevision == update && !onDelete && !partitioned {
 		return
 	}
 	var lagging []*corev1.Pod
 	for _, p := range f.pods {
+		if !desiredMember(sts, p) {
+			// A surplus pod a scale-down will remove is not held anywhere.
+			continue
+		}
 		if rev := p.Labels[appsv1.ControllerRevisionHashLabelKey]; rev != "" && rev != update {
 			lagging = append(lagging, p)
 		}
@@ -75,7 +83,7 @@ func (g *haGuarantee) judgeLagging(f *haFound, want int32) {
 		"such members one at a time, standbys first, and wait for each to be Ready before the next"
 	if !onDelete {
 		partition := rollingUpdatePartition(sts)
-		held := partition > 0 && len(f.ready) >= int(want) && len(f.ready) == len(f.pods) &&
+		held := partition > 0 && len(f.ready) >= int(want) && len(f.ready) == wantedPods(f) &&
 			!slices.ContainsFunc(lagging, func(p *corev1.Pod) bool {
 				index := replicaIndex(sts, p)
 				return index < 0 || index >= partition

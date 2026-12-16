@@ -21,6 +21,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
@@ -220,4 +221,23 @@ func TestSeparatesPeers_MismatchLabelKeysIsUnproven(t *testing.T) {
 	assert.True(t, separatesPeers("nvcf", own, term))
 	term.MismatchLabelKeys = []string{"ha-role"}
 	assert.False(t, separatesPeers("nvcf", own, term))
+	// The scheduler ignores a mismatch key the pod does not carry.
+	term.MismatchLabelKeys = []string{"tenant"}
+	assert.True(t, separatesPeers("nvcf", own, term))
+}
+
+// A term or spread scoped by matchLabelKeys to a pod's revision leaves out the
+// peers on another revision, so it does not keep all replicas apart.
+func TestSeparatesPeers_RevisionScopedIsUnproven(t *testing.T) {
+	own := labels.Set{haInstanceLabel: "reval", appsv1.ControllerRevisionHashLabelKey: "r1"}
+	term := &corev1.PodAffinityTerm{TopologyKey: corev1.LabelHostname,
+		LabelSelector:  &metav1.LabelSelector{MatchLabels: map[string]string{haInstanceLabel: "reval"}},
+		MatchLabelKeys: []string{appsv1.ControllerRevisionHashLabelKey}}
+	assert.False(t, separatesPeers("nvcf", own, term))
+	tpl := &corev1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{Labels: own}, Spec: corev1.PodSpec{
+		TopologySpreadConstraints: []corev1.TopologySpreadConstraint{{MaxSkew: 1,
+			TopologyKey: corev1.LabelTopologyZone, WhenUnsatisfiable: corev1.DoNotSchedule,
+			LabelSelector:  &metav1.LabelSelector{MatchLabels: map[string]string{haInstanceLabel: "reval"}},
+			MatchLabelKeys: []string{appsv1.ControllerRevisionHashLabelKey}}}}}
+	assert.Equal(t, separationNone, zoneSpread(tpl))
 }
