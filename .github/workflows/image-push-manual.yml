@@ -89,6 +89,9 @@ jobs:
             echo "found=true" >> "$GITHUB_OUTPUT"
           }
           if [ -n "${INPUT_PATH}" ]; then
+            # The path becomes a Bazel query scope and a registry repository
+            # name, so accept only a plain subtree path under src/.
+            tools/ci/check-service-path "${INPUT_PATH}"
             emit "${INPUT_PATH}"
             echo "dispatch: ${INPUT_PATH}"
             exit 0
@@ -280,6 +283,7 @@ jobs:
           SVC_PATH: ${{ matrix.service_path }}
         run: |
           set -euo pipefail
+          bash tools/ci/check-service-path "$SVC_PATH"
           if [ ! -d "$SVC_PATH" ]; then
             echo "ERROR: no such subtree: $SVC_PATH" >&2
             echo "Subtrees owning a Bazel module:" >&2
@@ -295,6 +299,11 @@ jobs:
             echo "scope=//$SVC_PATH/..." >> "$GITHUB_OUTPUT"
             echo "layout: root module, scoped to //$SVC_PATH/..."
           fi
+
+      - name: Configure CI Java runtime options
+        env:
+          JAVA_CI_WORKDIR: ${{ steps.layout.outputs.workdir }}
+        run: bash tools/ci/configure-java-runtime --workspace "$GITHUB_WORKSPACE" --workspace "$JAVA_CI_WORKDIR"
 
       - name: Build and push multi-arch image(s)
         working-directory: ${{ steps.layout.outputs.workdir }}

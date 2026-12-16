@@ -314,6 +314,7 @@ pub struct LifecycleDummyState {
     health_ok: Arc<AtomicBool>,
     completions_ok: Arc<AtomicBool>,
     completion_tokens: Arc<AtomicU32>,
+    canary_overloaded: Arc<AtomicBool>,
     health_requests: Arc<AtomicUsize>,
     canary_requests: Arc<AtomicUsize>,
     proxy_requests: Arc<AtomicUsize>,
@@ -324,6 +325,7 @@ pub struct LifecycleDummyBackend {
     health_ok: Arc<AtomicBool>,
     completions_ok: Arc<AtomicBool>,
     completion_tokens: Arc<AtomicU32>,
+    canary_overloaded: Arc<AtomicBool>,
     health_requests: Arc<AtomicUsize>,
     canary_requests: Arc<AtomicUsize>,
 }
@@ -335,6 +337,12 @@ impl LifecycleDummyBackend {
 
     pub fn set_completions_ok(&self, value: bool) {
         self.completions_ok.store(value, Ordering::SeqCst);
+    }
+
+    /// Answers canaries the way a Dynamo frontend answers requests while all
+    /// workers are busy; other requests still complete.
+    pub fn set_canary_overloaded(&self, value: bool) {
+        self.canary_overloaded.store(value, Ordering::SeqCst);
     }
 
     pub fn set_completion_tokens(&self, value: u32) {
@@ -492,6 +500,17 @@ pub async fn lifecycle_dummy_chat(
     } else if !is_calibration {
         state.proxy_requests.fetch_add(1, Ordering::SeqCst);
     }
+    if is_canary && state.canary_overloaded.load(Ordering::SeqCst) {
+        return (
+            StatusCode::from_u16(529).expect("529 is a valid status"),
+            Json(serde_json::json!({
+                "message": "Service temporarily overloaded",
+                "type": "Overloaded",
+                "code": 529
+            })),
+        )
+            .into_response();
+    }
     if !state.completions_ok.load(Ordering::SeqCst) {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -561,12 +580,15 @@ pub fn base_config(
                 tls_reload_interval: stargate_tls::DEFAULT_TLS_RELOAD_INTERVAL,
                 quic_insecure: true,
                 tunnel_protocol: Default::default(),
+                reverse_tunnel_liveness: Default::default(),
                 direct_quic_connections: 1,
             },
             retry: Default::default(),
         },
         lb_config_path: None,
         metrics_prefix: stargate::metrics::DEFAULT_PREFIX.to_string(),
+        build_version: "test".to_string(),
+        build_revision: String::new(),
         forwarding: None,
         authenticator: Arc::new(stargate::auth::OpenAuthenticator),
         warmup: WarmupConfig::default(),
@@ -846,6 +868,36 @@ pub fn make_stargate_runtime_with_reverse_and_lb(
     build_test_runtime(id, config, TestDiscovery::SelfOnly, Some(reverse_tunnel)).standard()
 }
 
+/// Like `make_stargate_runtime_with_reverse`, but tells Pylons to register
+/// through `registration_relay_url` and drops a registration that sends no
+/// update for `registration_update_idle_timeout`.
+pub fn make_stargate_runtime_with_reverse_registration_relay(
+    id: &str,
+    reverse_addr: SocketAddr,
+    reverse_socket: Option<std::net::UdpSocket>,
+    registration_relay_url: String,
+    registration_update_idle_timeout: Duration,
+) -> (SocketAddr, SocketAddr, StargateRuntime) {
+    let mut config = base_ephemeral_config(id);
+    config.grpc_pylon_dial_addr = Some(registration_relay_url);
+    config.registration_update_idle_timeout = registration_update_idle_timeout;
+    let reverse_tunnel = reverse_tunnel_config(reverse_addr, reverse_socket);
+    build_test_runtime(id, config, TestDiscovery::SelfOnly, Some(reverse_tunnel)).standard()
+}
+
+pub fn make_stargate_runtime_with_reverse_and_registration_idle_timeout(
+    id: &str,
+    reverse_addr: SocketAddr,
+    reverse_socket: Option<std::net::UdpSocket>,
+    idle_timeout: Duration,
+) -> (SocketAddr, SocketAddr, StargateRuntime) {
+    let mut config = base_ephemeral_config(id);
+    config.registration_update_idle_timeout = idle_timeout;
+    config.registration_update_max_idle_timeout = idle_timeout;
+    let reverse_tunnel = reverse_tunnel_config(reverse_addr, reverse_socket);
+    build_test_runtime(id, config, TestDiscovery::SelfOnly, Some(reverse_tunnel)).standard()
+}
+
 pub fn make_stargate_runtime_with_reverse_and_auth(
     id: &str,
     reverse_addr: SocketAddr,
@@ -888,9 +940,11 @@ pub fn make_stargate_runtime_with_shared_discovery_and_reverse(
     peers: Arc<Mutex<Vec<StargateInfo>>>,
     reverse_addr: SocketAddr,
     reverse_socket: Option<std::net::UdpSocket>,
+    tunnel_protocol: TunnelTransportProtocol,
 ) -> (SocketAddr, SocketAddr, StargateRuntime) {
     let mut config = base_ephemeral_config(id);
     config.dns_poll_interval = Duration::from_secs(1);
+    config.proxy_transport.quic.tunnel_protocol = tunnel_protocol;
     let reverse_tunnel = reverse_tunnel_config(reverse_addr, reverse_socket);
     build_test_runtime(
         id,
@@ -924,6 +978,7 @@ pub async fn start_lifecycle_dummy_backend(model: &str) -> LifecycleDummyBackend
     let health_ok = Arc::new(AtomicBool::new(true));
     let completions_ok = Arc::new(AtomicBool::new(true));
     let completion_tokens = Arc::new(AtomicU32::new(1));
+    let canary_overloaded = Arc::new(AtomicBool::new(false));
     let health_requests = Arc::new(AtomicUsize::new(0));
     let canary_requests = Arc::new(AtomicUsize::new(0));
     let proxy_requests = Arc::new(AtomicUsize::new(0));
@@ -935,6 +990,7 @@ pub async fn start_lifecycle_dummy_backend(model: &str) -> LifecycleDummyBackend
             health_ok: health_ok.clone(),
             completions_ok: completions_ok.clone(),
             completion_tokens: completion_tokens.clone(),
+            canary_overloaded: canary_overloaded.clone(),
             health_requests: health_requests.clone(),
             canary_requests: canary_requests.clone(),
             proxy_requests: proxy_requests.clone(),
@@ -947,6 +1003,7 @@ pub async fn start_lifecycle_dummy_backend(model: &str) -> LifecycleDummyBackend
         health_ok,
         completions_ok,
         completion_tokens,
+        canary_overloaded,
         health_requests,
         canary_requests,
     }
@@ -1327,6 +1384,7 @@ pub async fn start_and_register_backend_with_bringup(
             initialization: ModelInitialization::ConfiguredInputTps { input_tps: 1.0 },
             bringup,
             health_paths: pylon_lib::UpstreamHealthPaths::default(),
+            readiness_gate: None,
             startup_health_wait: std::time::Duration::ZERO,
         },
         runtime_state.clone(),
@@ -1408,12 +1466,15 @@ fn test_registration_config(
         },
         min_update_interval: Duration::from_millis(100),
         stats_update_coalesce: Duration::from_millis(10),
+        watch_idle_timeout: Some(pylon_lib::DEFAULT_WATCH_IDLE_TIMEOUT),
+        registration_ack_timeout: Some(pylon_lib::DEFAULT_REGISTRATION_ACK_TIMEOUT),
         reverse_tunnel,
         tls_cert_pem: None,
         grpc_tls_ca_cert_pem: None,
         quic_insecure: true,
         tunnel_protocol: Default::default(),
         auth_token_provider: None,
+        shutdown_drain_timeout: pylon_lib::DEFAULT_SHUTDOWN_DRAIN_TIMEOUT,
     }
 }
 

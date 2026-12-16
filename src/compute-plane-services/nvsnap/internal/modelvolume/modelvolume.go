@@ -59,6 +59,8 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
+
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
 )
 
 // Mode is how the volume is shared.
@@ -127,7 +129,7 @@ const (
 	// CacheRankDeltaAnnotation marks a warm rank whose cachedir holds
 	// files the seeded set did not have; the bytes and a fingerprint of
 	// the new paths ride along. Any such rank proposes a set refresh
-	// (docs/design/helm-chart-cache-refresh.md).
+	// (docs/ARCHITECTURE.md, section 7).
 	CacheRankDeltaAnnotation            = "nvsnap.io/cache-rank-delta"
 	CacheRankDeltaBytesAnnotation       = "nvsnap.io/cache-rank-delta-bytes"
 	CacheRankDeltaFingerprintAnnotation = "nvsnap.io/cache-rank-delta-fingerprint"
@@ -182,7 +184,8 @@ const (
 	// staged emptyDir, alive until the agent has copied it out.
 	DownloadContainer = "download"
 	HoldContainer     = "hold"
-	// FailedAnnotation on the failure record carries the reason.
+	// FailedAnnotation on the failure record carries the failure's code and
+	// the ref of the tool log that holds its reason.
 	FailedAnnotation = "nvsnap.io/model-failed"
 
 	managedBy = "nvsnap"
@@ -1074,13 +1077,15 @@ func (p *Provisioner) JobSucceeded(ctx context.Context, uri, ns string) (bool, e
 }
 
 // RecordFailure writes the failure record for uri so admissions for the
-// next FailureTTL leave pods alone. Idempotent (overwrites the time).
-func (p *Provisioner) RecordFailure(ctx context.Context, uri, reason string) error {
+// next FailureTTL leave pods alone. Idempotent (overwrites the time). The
+// record is read off the node, so the reason is a report.Safe (a code and
+// a tool log ref), never a download's own words.
+func (p *Provisioner) RecordFailure(ctx context.Context, uri string, reason report.Safe) error {
 	ns := p.Cfg.SystemNamespace()
 	cm := &corev1.ConfigMap{
 		ObjectMeta: metav1.ObjectMeta{Name: p.Cfg.FailureRecordName(uri), Namespace: ns,
 			Labels:      map[string]string{"app.kubernetes.io/managed-by": managedBy, p.Cfg.Label(): Key(uri)},
-			Annotations: map[string]string{IdentityAnnotation: uri, FailedAnnotation: reason}},
+			Annotations: map[string]string{IdentityAnnotation: uri, FailedAnnotation: reason.String()}},
 		Data: map[string]string{"failedAt": time.Now().UTC().Format(time.RFC3339)},
 	}
 	if _, err := p.Kube.CoreV1().ConfigMaps(ns).Create(ctx, cm, metav1.CreateOptions{}); err != nil {

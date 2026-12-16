@@ -14,7 +14,7 @@
 // limitations under the License.
 
 use super::registration::{
-    RegistrationClusterGeneration, test_registration_generation,
+    CapacityDomain, RegistrationClusterGeneration, test_registration_generation,
     test_registration_generation_in_cluster,
 };
 use super::reservations::{UNEXPIRING_TEST_RESERVATION_TTL, update_reserved_priority_queue_time};
@@ -893,6 +893,7 @@ async fn registration_model_update_publishes_advertised_generation_and_retains_c
             .state
             .registrations
             .begin_advertised_model_update(&running, first.clone(), Instant::now())
+            .1
             .is_empty()
     );
     scenario.assert_registered_models(&["model-a", "model-b"], &[]);
@@ -907,11 +908,11 @@ async fn registration_model_update_publishes_advertised_generation_and_retains_c
 
     let second = model_set(["model-b", "model-c"]);
     assert_eq!(
-        scenario.state.registrations.begin_advertised_model_update(
-            &running,
-            second.clone(),
-            Instant::now()
-        ),
+        scenario
+            .state
+            .registrations
+            .begin_advertised_model_update(&running, second.clone(), Instant::now())
+            .1,
         model_set(["model-a"])
     );
     scenario.assert_registered_models(&["model-b", "model-c"], &["model-a"]);
@@ -1674,6 +1675,67 @@ async fn removing_retired_cluster_generation_settles_held_reservations() {
         RetiredClusterReplacement::InactiveRemoval,
     )
     .await;
+}
+
+#[tokio::test]
+async fn first_advertisement_of_a_target_creates_its_failure_series_at_zero() {
+    use prometheus::Encoder;
+
+    let metrics = crate::metrics::StargateMetrics::new().expect("metrics should initialize");
+    let state = StargateState::new_with_metrics(metrics.clone());
+    let target = make_target(Some("rk-zero-series"), "model-zero-series");
+    let identity = RegistrationIdentity {
+        inference_server_id: "inst-zero-series".to_string(),
+        cluster_id: "cluster-zero-series".to_string(),
+        inference_server_url: "quic://127.0.0.1:3333".to_string(),
+        routing_key: target.routing_key.clone(),
+        reverse_tunnel: false,
+    };
+    let update = InferenceServerRegistration {
+        inference_server_id: identity.inference_server_id.clone(),
+        cluster_id: identity.cluster_id.clone(),
+        inference_server_url: identity.inference_server_url.clone(),
+        models: HashMap::from([(
+            target.model_id.clone(),
+            InferenceServerModelRegistration {
+                stats: Some(priority_stats(100.0, [(0, 5)])),
+                // An inactive model has no backend yet but can already get requests.
+                status: Inactive as i32,
+            },
+        )]),
+        reverse_tunnel: identity.reverse_tunnel,
+    };
+    let metrics_text = || {
+        let mut encoded = Vec::new();
+        prometheus::TextEncoder::new()
+            .encode(&metrics.registry().gather(), &mut encoded)
+            .expect("metrics should encode");
+        String::from_utf8(encoded).expect("metrics should be UTF-8")
+    };
+    let rejection_series = "stargate_admission_rejections_total{model=\"model-zero-series\",\
+        reason=\"input_work_limit_exceeded\",routing_key=\"rk-zero-series\"} 0";
+    assert!(!metrics_text().contains(rejection_series));
+
+    let registration = state.begin_registration(&identity).unwrap();
+    state
+        .apply_registration_update(
+            &registration,
+            &update,
+            true,
+            Some(Duration::from_millis(10)),
+        )
+        .await;
+
+    assert!(state.has_registered_model_for_target(&target));
+    assert!(state.candidates_for_target(&target).await.is_empty());
+    let body = metrics_text();
+    assert!(body.contains(rejection_series), "{body}");
+    assert!(
+        body.contains(
+            "stargate_proxy_ambiguous_delivery_total{model=\"model-zero-series\",routing_key=\"rk-zero-series\"} 0"
+        ),
+        "{body}"
+    );
 }
 
 #[tokio::test]
@@ -3637,4 +3699,298 @@ async fn shared_cluster_selects_active_backends_round_robin() {
         .select_backend(&HashSet::from(["inst-a".to_string()]))
         .expect("remaining backend should be selected");
     assert_eq!(selected.inference_server_id, "inst-b");
+}
+
+fn engine_slot_stats(num_running_queries: u64) -> ModelStats {
+    ModelStats {
+        last_mean_input_tps: 100.0,
+        max_engine_concurrency: 1,
+        num_running_queries,
+        ..ModelStats::default()
+    }
+}
+
+/// Publishes one backend update that advertises `base` and `alias`, with
+/// `base_running` requests reported on `base` and none on `alias`.
+async fn publish_base_and_alias(
+    scenario: &RegistrationScenario,
+    running: &RunningRegistration,
+    base_running: u64,
+) {
+    let mut update = scenario.update(running, "base", Active, engine_slot_stats(base_running));
+    update.models.insert(
+        "alias".to_string(),
+        InferenceServerModelRegistration {
+            stats: Some(engine_slot_stats(0)),
+            status: Active as i32,
+        },
+    );
+    scenario.publish_connected(running, &update).await;
+}
+
+// Model names advertised by one backend share its engine slots, so load on
+// one name, whether reported by the backend or still in flight, fills the
+// slot for every name.
+#[tokio::test]
+async fn alias_names_on_one_backend_share_engine_slots() {
+    use stargate_protocol::common::has_available_engine_slot;
+
+    for (case, base_running, reserve_on_base) in [
+        ("in-flight reservation on base", 0, true),
+        ("reported running request on base", 1, false),
+    ] {
+        let scenario = RegistrationScenario::new(Some("rk-alias"));
+        let running = scenario.start("inst-alias", 8888);
+        publish_base_and_alias(&scenario, &running, base_running).await;
+
+        let _held = if reserve_on_base {
+            Some(
+                scenario
+                    .selected_cluster("base")
+                    .await
+                    .reserve_backend(&running.generation(), 10, 0)
+                    .expect("active backend should accept reservation"),
+            )
+        } else {
+            None
+        };
+
+        for model in ["base", "alias"] {
+            let stats = scenario.only_cluster(model).await.stats;
+            assert!(
+                !has_available_engine_slot(stats.num_running_queries, stats.max_engine_concurrency),
+                "{case}: {model} still sees a free slot: running={} max={}",
+                stats.num_running_queries,
+                stats.max_engine_concurrency
+            );
+        }
+    }
+}
+
+// The shared count must fall back when load on one name ends, or the domain
+// would stay full for every name.
+#[tokio::test]
+async fn alias_names_on_one_backend_free_engine_slots_when_load_ends() {
+    use stargate_protocol::common::has_available_engine_slot;
+
+    for (case, base_running, reserve_on_base) in [
+        ("released reservation on base", 0, true),
+        ("reported running request on base ends", 1, false),
+    ] {
+        let scenario = RegistrationScenario::new(Some("rk-alias"));
+        let running = scenario.start("inst-alias", 8888);
+        publish_base_and_alias(&scenario, &running, base_running).await;
+
+        if reserve_on_base {
+            scenario
+                .selected_cluster("base")
+                .await
+                .reserve_backend(&running.generation(), 10, 0)
+                .expect("active backend should accept reservation")
+                .release();
+        } else {
+            publish_base_and_alias(&scenario, &running, 0).await;
+        }
+
+        for model in ["base", "alias"] {
+            let stats = scenario.only_cluster(model).await.stats;
+            assert!(
+                has_available_engine_slot(stats.num_running_queries, stats.max_engine_concurrency),
+                "{case}: {model} has no free slot: running={} max={}",
+                stats.num_running_queries,
+                stats.max_engine_concurrency
+            );
+        }
+    }
+}
+
+// A name that leaves the domain must take its running count with it, or
+// every name in the domain stays full until Stargate restarts.
+#[tokio::test]
+async fn capacity_domain_drops_the_share_of_a_departed_name() {
+    let stats = |num_running_queries| ModelStats {
+        last_mean_input_tps: 100.0,
+        max_engine_concurrency: 8,
+        num_running_queries,
+        ..ModelStats::default()
+    };
+
+    for (case, alias_on_own_backend) in [
+        ("alias no longer advertised", false),
+        ("backend serving alias ends", true),
+    ] {
+        let scenario = RegistrationScenario::new(Some("rk-alias"));
+        let base = scenario.start_in("inst-base", "shared-engine", 8888);
+        let mut base_update = scenario.update(&base, "base", Active, stats(1));
+        let alias_backend = if alias_on_own_backend {
+            let alias = scenario.start_in("inst-alias", "shared-engine", 8889);
+            let alias_update = scenario.update(&alias, "alias", Active, stats(1));
+            scenario.publish_connected(&alias, &alias_update).await;
+            Some(alias)
+        } else {
+            base_update.models.insert(
+                "alias".to_string(),
+                InferenceServerModelRegistration {
+                    stats: Some(stats(1)),
+                    status: Active as i32,
+                },
+            );
+            None
+        };
+        scenario.publish_connected(&base, &base_update).await;
+        assert_eq!(
+            scenario
+                .only_cluster("base")
+                .await
+                .stats
+                .num_running_queries,
+            2,
+            "{case}: both names count"
+        );
+
+        match alias_backend {
+            Some(alias) => {
+                scenario.state.end_registration(alias).await;
+            }
+            None => {
+                let base_only = scenario.update(&base, "base", Active, stats(1));
+                scenario.publish_connected(&base, &base_only).await;
+            }
+        }
+
+        assert_eq!(
+            scenario
+                .only_cluster("base")
+                .await
+                .stats
+                .num_running_queries,
+            1,
+            "{case}: alias share left the domain"
+        );
+    }
+}
+
+// One request is always running while the writer moves it between "routed,
+// not yet reported" and "reported", so a concurrent read must never be 0.
+#[test]
+fn capacity_domain_read_never_misses_a_running_request() {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    let domain = Arc::new(CapacityDomain::default());
+    let stop = Arc::new(AtomicBool::new(false));
+    let reads = Arc::new(AtomicU64::new(0));
+    domain.reservation_started();
+    let reader = {
+        let (domain, stop, reads) = (Arc::clone(&domain), Arc::clone(&stop), Arc::clone(&reads));
+        std::thread::spawn(move || {
+            let mut zero_reads = 0_u64;
+            while !stop.load(Ordering::Acquire) {
+                if domain.running_queries() == 0 {
+                    zero_reads += 1;
+                }
+                reads.fetch_add(1, Ordering::Relaxed);
+            }
+            zero_reads
+        })
+    };
+
+    // Keep writing until the reader has run, so the test cannot pass without
+    // concurrent reads.
+    let mut share = 0;
+    let mut cycles = 0;
+    while cycles < 200_000 || reads.load(Ordering::Relaxed) < 10_000 {
+        // Pylon reports the request, then its reservation settles.
+        domain.replace_reported_running(&mut share, 1);
+        domain.reservation_ended();
+        // Pylon reports the same request again, with no reservation left.
+        domain.replace_reported_running(&mut share, 1);
+        // A new request is routed, then Pylon reports the old one finished.
+        domain.reservation_started();
+        domain.replace_reported_running(&mut share, 0);
+        cycles += 1;
+    }
+    stop.store(true, Ordering::Release);
+
+    assert_eq!(reader.join().expect("reader thread panicked"), 0);
+}
+
+#[test]
+fn connection_rtt_is_needed_only_for_active_routes() {
+    fn model(status: InferenceServerStatus, stats: bool) -> InferenceServerModelRegistration {
+        InferenceServerModelRegistration {
+            stats: stats.then(ModelStats::default),
+            status: status as i32,
+        }
+    }
+    for (case, reverse_tunnel, reverse_connected, models, uses_rtt) in [
+        (
+            "direct active",
+            false,
+            false,
+            vec![model(Active, true)],
+            true,
+        ),
+        (
+            "reverse active on a connected tunnel",
+            true,
+            true,
+            vec![model(Active, true)],
+            true,
+        ),
+        (
+            "reverse active before its tunnel connects",
+            true,
+            false,
+            vec![model(Active, true)],
+            false,
+        ),
+        (
+            "active without stats",
+            false,
+            false,
+            vec![model(Active, false)],
+            false,
+        ),
+        ("inactive", false, false, vec![model(Inactive, true)], false),
+        (
+            "unknown status",
+            false,
+            false,
+            vec![model(InferenceServerStatus::Unknown, true)],
+            false,
+        ),
+        ("no models", false, false, vec![], false),
+        (
+            "one active among others",
+            false,
+            false,
+            vec![
+                model(Inactive, true),
+                model(Active, false),
+                model(Active, true),
+            ],
+            true,
+        ),
+    ] {
+        let identity = RegistrationIdentity {
+            inference_server_id: "rtt-use".to_owned(),
+            cluster_id: "rtt-use".to_owned(),
+            inference_server_url: "quic://127.0.0.1:1".to_owned(),
+            routing_key: None,
+            reverse_tunnel,
+        };
+        let update = InferenceServerRegistration {
+            models: models
+                .into_iter()
+                .enumerate()
+                .map(|(index, model)| (format!("model-{index}"), model))
+                .collect(),
+            ..Default::default()
+        };
+        assert_eq!(
+            update_uses_connection_rtt(&identity, &update, reverse_connected),
+            uses_rtt,
+            "{case}"
+        );
+    }
 }

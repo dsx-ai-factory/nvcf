@@ -21,13 +21,16 @@ package bdd_tmp
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -38,6 +41,7 @@ import (
 
 	"github.com/cucumber/godog"
 	"github.com/google/shlex"
+	"gopkg.in/yaml.v3"
 
 	"nvcf-bdd/dsl"
 	"nvcf-bdd/harness"
@@ -114,11 +118,20 @@ func (f *fakeRunner) RunWithTTY(ctx context.Context, command string) (harness.Re
 	return f.Run(ctx, command)
 }
 
+// vanityPodCountCommand is the single-cluster Helmfile feature's wait for
+// the old Vanity Gateway pod to finish draining after a restart.
+const vanityPodCountCommand = `/bin/bash -c 'echo "vanity-gateway pods: $(kubectl --context k3d-ncp-local get pods -n nvcf -l app.kubernetes.io/instance=vanity-gateway --no-headers | wc -l | tr -d " ")."'`
+
 // newFakeRunner returns a runner pre-loaded with canned responses for
 // specific commands. Commands not in the map resolve to ExitCode 0
-// with empty streams. Pass nil for an all-zero-exit runner.
+// with empty streams. Pass nil for an all-zero-exit runner. The Vanity
+// Gateway pod count always reports one pod unless a test overrides it.
 func newFakeRunner(canned map[string]harness.Result) *fakeRunner {
-	return &fakeRunner{results: canned, runs: nil, respond: taskLifecycleResponder()}
+	results := map[string]harness.Result{
+		vanityPodCountCommand: {ExitCode: 0, Stdout: "vanity-gateway pods: 1.\n"},
+	}
+	maps.Copy(results, canned)
+	return &fakeRunner{results: results, runs: nil, respond: taskLifecycleResponder()}
 }
 
 // newWiringSuite builds a Suite tailored for the wiring tests: a
@@ -461,16 +474,171 @@ func TestMultiClusterUpFeatureFileWiresToSteps(t *testing.T) {
 	if status != 0 {
 		t.Fatalf("godog suite status = %d", status)
 	}
-	if !commandRanThatContains(suite.Runner.(*fakeRunner).runs, "compute-plane install") {
+	runs := suite.Runner.(*fakeRunner).runs
+	if !commandRanThatContains(runs, "compute-plane install") {
 		t.Fatal("compute-plane install CLI command was never invoked")
+	}
+	expected := map[string][]string{
+		"k3d-ncp-local-cp":        {"cassandra-system", "nats-system", "nvcf", "api-keys", "ess", "sis", "vault-system", "nvca-operator", "cert-manager"},
+		"k3d-ncp-local-compute-1": {"nvca-operator"},
+	}
+	if err := validatePullSecretContexts(runs, expected); err != nil {
+		t.Fatal(err)
 	}
 }
 
-// TestSingleClusterHelmfileFeatureFileWiresToSteps runs
-// single-cluster-helmfile.feature against a fake runner. The fixture
-// the feature copies from is seeded into the wiring suite's RepoRoot
-// so the I copy / I update yaml chain has a real source file. The
-// fake runner is pre-loaded with canned JSON for the Helm release assertion.
+func validatePullSecretContexts(commands []string, expected map[string][]string) error {
+	writes := map[string]map[string]bool{}
+	for _, command := range commands {
+		if !strings.Contains(command, "manifest-pull-secret-") {
+			continue
+		}
+		args, err := shlex.Split(command)
+		if err != nil || len(args) == 0 {
+			return fmt.Errorf("cannot parse pull-secret apply command")
+		}
+		body, err := os.ReadFile(args[len(args)-1])
+		if err != nil {
+			return fmt.Errorf("read recorded pull-secret manifest: %w", err)
+		}
+		var manifest struct {
+			Kind     string `yaml:"kind"`
+			Type     string `yaml:"type"`
+			Metadata struct {
+				Name      string `yaml:"name"`
+				Namespace string `yaml:"namespace"`
+			} `yaml:"metadata"`
+		}
+		if err := yaml.Unmarshal(body, &manifest); err != nil {
+			return fmt.Errorf("cannot decode recorded pull-secret manifest")
+		}
+		if manifest.Kind == "Namespace" {
+			continue
+		}
+		if manifest.Kind != "Secret" || manifest.Type != "kubernetes.io/dockerconfigjson" || manifest.Metadata.Name != "nvcr-pull-secret" {
+			return fmt.Errorf("recorded pull-secret apply is not the expected registry Secret")
+		}
+		if len(args) != 6 || args[0] != "kubectl" || args[1] != "--context" || args[3] != "apply" || args[4] != "-f" {
+			return fmt.Errorf("registry Secret apply must use an explicit Kubernetes context")
+		}
+		kubeContext, namespace := args[2], manifest.Metadata.Namespace
+		if !slices.Contains(expected[kubeContext], namespace) {
+			return fmt.Errorf("registry Secret applied to unexpected context %q or namespace %q", kubeContext, namespace)
+		}
+		if writes[kubeContext] == nil {
+			writes[kubeContext] = map[string]bool{}
+		}
+		writes[kubeContext][namespace] = true
+	}
+	for kubeContext, namespaces := range expected {
+		for _, namespace := range namespaces {
+			if !writes[kubeContext][namespace] {
+				return fmt.Errorf("registry Secret was not applied to context %q namespace %q", kubeContext, namespace)
+			}
+		}
+	}
+	return nil
+}
+
+func TestValidatePullSecretContexts(t *testing.T) {
+	dir := t.TempDir()
+	expected := map[string][]string{"control": {"nvcf"}, "compute": {"nvca-operator"}}
+	secret := func(namespace string) string {
+		path := filepath.Join(dir, "manifest-pull-secret-"+namespace+".yaml")
+		body := "kind: Secret\nmetadata:\n  name: nvcr-pull-secret\n  namespace: " + namespace + "\ntype: kubernetes.io/dockerconfigjson\n"
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	namespace := filepath.Join(dir, "manifest-pull-secret-namespace.yaml")
+	if err := os.WriteFile(namespace, []byte("kind: Namespace\nmetadata:\n  name: nvcf\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	apply := func(context, path string) string { return "kubectl --context " + context + " apply -f " + path }
+	controlSecret := apply("control", secret("nvcf"))
+	computeSecret := apply("compute", secret("nvca-operator"))
+	for _, tc := range []struct {
+		name     string
+		commands []string
+		wantErr  bool
+	}{
+		{name: "both secrets", commands: []string{apply("control", namespace), controlSecret, computeSecret}},
+		{name: "namespace only", commands: []string{apply("control", namespace), apply("compute", namespace)}, wantErr: true},
+		{name: "missing control secret", commands: []string{apply("control", namespace), computeSecret}, wantErr: true},
+		{name: "missing compute secret", commands: []string{controlSecret, apply("compute", namespace)}, wantErr: true},
+		{name: "ambient context", commands: []string{"kubectl apply -f " + secret("nvcf"), computeSecret}, wantErr: true},
+		{name: "wrong context", commands: []string{apply("other", secret("nvcf")), computeSecret}, wantErr: true},
+		{name: "wrong namespace", commands: []string{apply("control", secret("other")), computeSecret}, wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := validatePullSecretContexts(tc.commands, expected)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("error = %v, want error %t", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+// attachClusterListFake answers cluster list --debug with the credential the
+// CLI selects: the ICMS key after api-key generate --for icms, until api-key
+// clear drops it, and the admin token otherwise.
+func attachClusterListFake(runner *fakeRunner) {
+	previous := runner.onRun
+	savedICMSKey := false
+	runner.onRun = func(command string) error {
+		switch {
+		case strings.Contains(command, " api-key clear"):
+			savedICMSKey = false
+		case strings.Contains(command, " api-key generate --for icms"):
+			savedICMSKey = true
+		case strings.HasSuffix(command, " cluster list --debug"):
+			credential := "admin token"
+			if savedICMSKey {
+				credential = "ICMS API key"
+			}
+			runner.results[command] = harness.Result{Stdout: "[DEBUG] Listing cluster groups from http://sis.localhost:8080 for account nvcf-default using the " +
+				credential + "\nFound 1 cluster groups:\n\nID: test-cluster-group-id\n"}
+		}
+		if previous != nil {
+			return previous(command)
+		}
+		return nil
+	}
+}
+
+// icmsKeyHTTPFake models the API Keys and ICMS calls added to the Helmfile scenario.
+type icmsKeyHTTPFake struct {
+	next harness.HTTPClient
+}
+
+func (f *icmsKeyHTTPFake) Do(ctx context.Context, method, rawURL string, headers map[string]string, body string) (harness.HTTPResponse, error) {
+	if strings.HasPrefix(rawURL, "http://api-keys.localhost:8080/v1/keys") &&
+		headers["Key-Issuer-Id"] == "icms-api" {
+		if method == "POST" {
+			return harness.HTTPResponse{Status: 200, Body: `{"id":"icms-key-1","value":"nvapi-icms-test"}`}, nil
+		}
+		return harness.HTTPResponse{Status: 204}, nil
+	}
+	if strings.HasPrefix(rawURL, "http://sis.localhost:8080/") {
+		if headers["Authorization"] == "Bearer nvapi-not-a-real-key" {
+			return harness.HTTPResponse{Status: 401}, nil
+		}
+		if headers["Authorization"] == "Bearer nvapi-icms-test" {
+			if method == "POST" {
+				if headers["Content-Type"] != "application/json" {
+					return harness.HTTPResponse{Status: 415}, nil
+				}
+				return harness.HTTPResponse{Status: 403}, nil
+			}
+			return harness.HTTPResponse{Status: 200, Body: `{}`}, nil
+		}
+	}
+	return f.next.Do(ctx, method, rawURL, headers, body)
+}
+
+// TestSingleClusterHelmfileFeatureFileWiresToSteps runs the Helmfile feature
+// against a fake runner with fixture files and Helm release responses.
 func TestSingleClusterHelmfileFeatureFileWiresToSteps(t *testing.T) {
 	const templateCommand = "make -C deploy/stacks/self-managed template HELMFILE_ENV=local-bdd"
 	const selectedFunctionStatusCommand = `/usr/bin/nvcf-cli --config /repo-root-placeholder/tests/bdd/fixtures/nvcf-cli-local.yaml status --json`
@@ -480,11 +648,18 @@ func TestSingleClusterHelmfileFeatureFileWiresToSteps(t *testing.T) {
 		" --request-body '{\"message\":\"bdd-vanity-echo\",\"repeats\":1}'"
 	const helmInvokeCommand = "/usr/bin/nvcf-cli --config /repo-root-placeholder/tests/bdd/fixtures/nvcf-cli-local.yaml" +
 		" function invoke --request-body '{\"message\":\"bdd-helm-echo\",\"repeats\":1}' --timeout 120 --poll-duration 5"
+	const helmRemovalOrderCommand = "python3 /repo-root-placeholder/tests/bdd/scripts/check_helm_removal_order.py" +
+		" --context k3d-ncp-local --function-id function-1 --timeout 300 --" +
+		" /usr/bin/nvcf-cli --config /repo-root-placeholder/tests/bdd/fixtures/nvcf-cli-local.yaml function delete --deployment-only"
 	const invalidHelmFunctionDeployCommand = "/usr/bin/nvcf-cli --config /repo-root-placeholder/tests/bdd/fixtures/nvcf-cli-local.yaml" +
 		" function deploy create --backend ncp-local --gpu H100 --instance-type NCP.GPU.H100_1x" +
 		" --regions us-west-1 --min-instances 1 --max-instances 1 --timeout 900"
 	const gatewayTransportCommand = "kubectl --context k3d-ncp-local get configmap/llm-api-gateway -n nvcf -o jsonpath={.data.NVCF_GRPC_INSECURE}"
 	const gatewayServiceMonitorCommand = "helm get manifest llm-api-gateway --namespace nvcf --kube-context k3d-ncp-local"
+	const llmWorkerShutdownCommand = `kubectl --context k3d-ncp-local get pods --all-namespaces --selector function-id=function-1` +
+		` -o jsonpath='{range .items[*]}grace={.spec.terminationGracePeriodSeconds}` +
+		` prestop={.spec.containers[?(@.name=="inference")].lifecycle.preStop.exec.command[*]}` +
+		` drain={.spec.containers[?(@.name=="llm-worker")].env[?(@.name=="PYLON_SHUTDOWN_DRAIN_TIMEOUT_MS")].value}{"\n"}{end}'`
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("NGC_API_KEY", "test-key")
@@ -496,6 +671,7 @@ func TestSingleClusterHelmfileFeatureFileWiresToSteps(t *testing.T) {
 	t.Setenv("SAMPLE_HELM_TASK_CHART_WITHOUT_RESOURCES", "https://charts.example.test/task-helmchart-test-missing-resources.tgz")
 	t.Setenv("SAMPLE_LLM_ECHO_IMAGE", "nvcr.io/test-org/test-team/openai-compatible-echo:test")
 	t.Setenv("SAMPLE_LLM_DECISIONS_IMAGE", "nvcr.io/test-org/test-team/openai-compatible-decisions:test")
+	t.Setenv(vanityGatewayImageTagEnv, "streamed-limit-test")
 	t.Setenv("NVCF_CLI", "/usr/bin/nvcf-cli")
 	t.Setenv("REPO_ROOT", "/repo-root-placeholder")
 	runner := newFakeRunner(map[string]harness.Result{
@@ -504,8 +680,12 @@ func TestSingleClusterHelmfileFeatureFileWiresToSteps(t *testing.T) {
 			ExitCode: 0,
 			Stdout:   "data:\n  nvcf-api.yaml: |\n    nvcf:\n      sidecars:\n        llm-router-client-image: nvcr.io/test-org/test-team/pylon:test\n",
 		},
-		gatewayTransportCommand:      {ExitCode: 0, Stdout: "true"},
-		gatewayServiceMonitorCommand: {ExitCode: 0, Stdout: "kind: ConfigMap\nmetadata:\n  name: llm-api-gateway\n"},
+		gatewayTransportCommand:  {ExitCode: 0, Stdout: "true"},
+		llmWorkerShutdownCommand: {ExitCode: 0, Stdout: "grace=120 prestop=sleep 60 drain=55000\n"},
+		"kubectl --context k3d-ncp-local get configmap/vanity-gateway-env -n nvcf -o jsonpath={.data.MAX_REQUEST_SIZE_BYTES}":          {ExitCode: 0, Stdout: "67108864"},
+		"kubectl --context k3d-ncp-local get configmap/vanity-gateway-env -n nvcf -o jsonpath={.data.MAX_STREAMED_REQUEST_SIZE_BYTES}": {ExitCode: 0, Stdout: "134217728"},
+		gatewayServiceMonitorCommand:                                 {ExitCode: 0, Stdout: "kind: ConfigMap\nmetadata:\n  name: llm-api-gateway\n"},
+		`/bin/bash -c 'date -u -d "+1 day" +%Y-%m-%dT%H:%M:%S.000Z'`: {ExitCode: 0, Stdout: "2030-01-01T00:00:00.000Z\n"},
 		"/usr/bin/nvcf-cli --config /repo-root-placeholder/tests/bdd/fixtures/nvcf-cli-local.yaml function invoke --request-body '{\"message\":\"bdd-echo\",\"repeats\":1}' --timeout 120 --poll-duration 5": {
 			ExitCode: 0,
 			Stdout:   "Function invocation completed!\n\nResponse:\n{\"rawResponse\":\"bdd-echo\"}\n",
@@ -522,9 +702,9 @@ func TestSingleClusterHelmfileFeatureFileWiresToSteps(t *testing.T) {
 			ExitCode: 0,
 			Stdout:   "Function invocation completed!\n\nResponse:\n{\"rawResponse\":\"bdd-helm-echo\"}\n",
 		},
-		"/usr/bin/nvcf-cli --config /repo-root-placeholder/tests/bdd/fixtures/nvcf-cli-local.yaml cluster list": {
+		helmRemovalOrderCommand: {
 			ExitCode: 0,
-			Stdout:   "Listing cluster groups...\nFound 1 cluster groups:\n\nID: test-cluster-group-id\n---\n",
+			Stdout:   "removal order: the utils pod stopped before the chart pods\n",
 		},
 		invalidHelmFunctionDeployCommand: {
 			ExitCode: 1,
@@ -571,12 +751,22 @@ func TestSingleClusterHelmfileFeatureFileWiresToSteps(t *testing.T) {
 	writeProfileHandoffArtifact(t, suite.Config.RepoRoot)
 	writeHelmfileRegisterValues(t, suite.Config.RepoRoot)
 	seedFunctionAPIKey(t, home)
+	if err := os.WriteFile(filepath.Join(home, ".nvcf-cli.nvcf-cli-local.state"),
+		[]byte(`{"token":"admin-jwt","apiKey":"wiring-function-api-key"}`), 0o600); err != nil {
+		t.Fatalf("write NVCF CLI state: %v", err)
+	}
 
 	decisionRoutes := newDecisionRoutesFake("", &llmRoutingHTTPFake{seen: map[string]bool{}})
 	vanityShadow := newVanityShadowFake("", decisionRoutes)
 	vanityShadow.attach(runner)
 	decisionRoutes.attach(runner, suite.Config.RepoRoot)
-	suite.HTTP = vanityShadow
+	streamedLimit := newVanityStreamedLimitFake("", t.TempDir(), filepath.Join(suite.Config.RepoRoot, "deploy", "stacks", "self-managed", "environments", "local-bdd.yaml"), vanityShadow)
+	streamedLimit.attach(runner)
+	requestBody := newVanityRequestBodyFake("", streamedLimit)
+	requestBody.attach(runner)
+	attachClusterListFake(runner)
+	functionKeyProbe := &functionKeyHTTPFake{next: &icmsKeyHTTPFake{next: requestBody}, runner: runner}
+	suite.HTTP = functionKeyProbe
 	sc := steps.NewScenarioContext(suite)
 	featurePath := mustResolveFeaturePath(t, "single-cluster-helmfile.feature")
 	var out strings.Builder
@@ -588,6 +778,7 @@ func TestSingleClusterHelmfileFeatureFileWiresToSteps(t *testing.T) {
 		Options: &godog.Options{
 			Format: "pretty",
 			Paths:  []string{featurePath},
+			Tags:   "~@capacity-recovery",
 			Strict: true,
 			Output: &out,
 		},
@@ -630,16 +821,7 @@ func TestSingleClusterHelmfileFeatureFileWiresToSteps(t *testing.T) {
 		"--health-protocol GRPC --health-uri / --health-port 8001") {
 		t.Fatal("gRPC sample function was not configured with a gRPC health endpoint")
 	}
-	if !commandRanThatContainsAll(suite.Runner.(*fakeRunner).runs,
-		"api-key generate --for function",
-		"--description bdd-load-tester-supreme") {
-		t.Fatal("HTTP sample function API key was not generated for the function service")
-	}
-	if !commandRanThatContainsAll(suite.Runner.(*fakeRunner).runs,
-		"api-key generate --for function",
-		"--description bdd-grpc-load-tester-supreme") {
-		t.Fatal("gRPC sample function API key was not generated for the function service")
-	}
+	assertAPIKeyScenariosWiring(t, suite.Runner.(*fakeRunner).runs, functionKeyProbe)
 	if !commandRanThatContainsAll(suite.Runner.(*fakeRunner).runs,
 		"function create --name bdd-helm-function",
 		"--helm-chart https://charts.example.test/inference-test.tgz",
@@ -701,12 +883,9 @@ func TestSingleClusterHelmfileFeatureFileWiresToSteps(t *testing.T) {
 	if !commandRanThatContains(suite.Runner.(*fakeRunner).runs, "function delete --deployment-only") {
 		t.Fatal("function deployment cleanup was never invoked")
 	}
-	assertFunctionDeploymentsUseInstanceType(t, suite.Runner.(*fakeRunner).runs, "NCP.GPU.H100_1x", 11)
-	for _, key := range []string{"shadow-warmup", "promptCacheKey", "firstMessageHash", "continuation", "failing-shadow"} {
-		if !vanityShadow.seen[key] {
-			t.Errorf("vanity shadow scenario never exercised %s", key)
-		}
-	}
+	assertFunctionDeploymentsUseInstanceType(t, suite.Runner.(*fakeRunner).runs, "NCP.GPU.H100_1x", 13)
+	assertVanityScenariosObserved(t, requestBody.seen, vanityShadow.seen)
+	assertVanityStreamedLimitScenarioRan(t, suite.Runner.(*fakeRunner).runs, streamedLimit)
 	if !commandRanThatContainsAll(suite.Runner.(*fakeRunner).runs,
 		"function delete --deployment-only --function-id", "--version-id") {
 		t.Error("vanity shadow functions are not undeployed by ID at teardown")
@@ -717,6 +896,20 @@ func TestSingleClusterHelmfileFeatureFileWiresToSteps(t *testing.T) {
 	}
 	if !commandRanThatContains(suite.Runner.(*fakeRunner).runs, "http://llm.localhost:8080/v1/chat/completions") {
 		t.Fatal("unauthenticated LLM gateway check was never invoked")
+	}
+}
+
+func assertVanityScenariosObserved(t *testing.T, requestBodies, shadows map[string]bool) {
+	t.Helper()
+	for _, key := range []string{"early", "late"} {
+		if !requestBodies[key] {
+			t.Errorf("vanity request body scenario never sent the %s-field request", key)
+		}
+	}
+	for _, key := range []string{"shadow-warmup", "promptCacheKey", "firstMessageHash", "continuation", "failing-shadow"} {
+		if !shadows[key] {
+			t.Errorf("vanity shadow scenario never exercised %s", key)
+		}
 	}
 }
 
@@ -1128,12 +1321,19 @@ func observabilityComputeHelmListJSON() string {
 // local context and verifies that one shared stack serves both monitor sets.
 func TestObservabilityAllFeatureFileWiresToSteps(t *testing.T) {
 	const (
-		registryLoginCommand   = "helm registry login nvcr.io --username '$oauthtoken' --password-stdin"
-		serviceMonitorCommand  = "kubectl get servicemonitor/nvcf-default-monitors-state-metrics --namespace monitoring --context k3d-ncp-local -o name"
-		podMonitorCommand      = "kubectl get podmonitor/nvcf-default-monitors-worker --namespace monitoring --context k3d-ncp-local -o name"
-		collectorValuesCommand = "helm get values nvca-operator --namespace nvca-operator --kube-context k3d-ncp-local -o yaml"
-		collectorYAMLCommand   = "kubectl get opentelemetrycollector/nvcf-observability --namespace monitoring --context k3d-ncp-local -o yaml"
-		serviceKeyCommand      = `bash -c 'set -eo pipefail; printf %s "$NGC_API_KEY" |` +
+		stateMetricsPolicyCommand = "kubectl get networkpolicy/state-metrics-helm-nvcf-state-metrics --namespace nvcf --context k3d-ncp-local -o yaml"
+		registryLoginCommand      = "helm registry login nvcr.io --username '$oauthtoken' --password-stdin"
+		serviceMonitorCommand     = "kubectl get servicemonitor/nvcf-default-monitors-state-metrics --namespace monitoring --context k3d-ncp-local -o name"
+		podMonitorCommand         = "kubectl get podmonitor/nvcf-default-monitors-worker --namespace monitoring --context k3d-ncp-local -o name"
+		collectorValuesCommand    = "helm get values nvca-operator --namespace nvca-operator --kube-context k3d-ncp-local -o yaml"
+		collectorYAMLCommand      = "kubectl get opentelemetrycollector/nvcf-observability --namespace collector-system --context k3d-ncp-local -o yaml"
+		collectorPeerPodsCommand  = `bash -c 'set -eo pipefail; instance=$(kubectl --context k3d-ncp-local` +
+			` get networkpolicy/state-metrics-helm-nvcf-state-metrics --namespace nvcf` +
+			` -o jsonpath="{.spec.ingress[0].from[1].podSelector.matchLabels.app\.kubernetes\.io/instance}");` +
+			` test -n "$instance"; kubectl --context k3d-ncp-local get pods --namespace collector-system` +
+			` --selector "app.kubernetes.io/component=opentelemetry-collector,app.kubernetes.io/instance=$instance"` +
+			` -o json | jq -e ".items | length > 0"'`
+		serviceKeyCommand = `bash -c 'set -eo pipefail; printf %s "$NGC_API_KEY" |` +
 			` kubectl --context k3d-ncp-local create secret generic ngc-service-api-key` +
 			` --namespace nvca-system --from-file=ngc-service-api-key=/dev/stdin --dry-run=client -o yaml |` +
 			` kubectl --context k3d-ncp-local apply -f -'`
@@ -1159,8 +1359,21 @@ func TestObservabilityAllFeatureFileWiresToSteps(t *testing.T) {
 		serviceMonitorCommand:          {ExitCode: 0},
 		podMonitorCommand:              {ExitCode: 0},
 		collectorValuesCommand:         {ExitCode: 0, Stdout: "selfManaged:\n  otelCollector:\n    enabled: true\n    imageRepository: nvcr.io/test-org/test-team/nvcf-otel-collector\n"},
-		serviceKeyCommand:              {ExitCode: 0},
-		restartNVCACommand:             {ExitCode: 0},
+		collectorPeerPodsCommand:       {ExitCode: 0},
+		stateMetricsPolicyCommand: {ExitCode: 0, Stdout: `spec:
+  ingress:
+    - from:
+        - podSelector: {}
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: collector-system
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/component: opentelemetry-collector
+              app.kubernetes.io/instance: collector-system.nvcf-observability
+`},
+		serviceKeyCommand:  {ExitCode: 0},
+		restartNVCACommand: {ExitCode: 0},
 		"helm list --all-namespaces --kube-context k3d-ncp-local -o json": {
 			ExitCode: 0,
 			Stdout:   observabilityAllHelmListJSON(),
@@ -1223,6 +1436,7 @@ func TestObservabilityAllFeatureFileWiresToSteps(t *testing.T) {
 		serviceMonitorCommand,
 		podMonitorCommand,
 		collectorValuesCommand,
+		collectorPeerPodsCommand,
 		serviceKeyCommand,
 		restartNVCACommand,
 	} {
@@ -1285,6 +1499,9 @@ func TestObservabilityAllFeatureFileWiresToSteps(t *testing.T) {
 		want  string
 	}{
 		{stack: "nvcf-compute-plane", key: "global.nvcaOperator.selfManaged.otelCollector.enabled", want: "true"},
+		{stack: "self-managed", key: "collector.namespace", want: "collector-system"},
+		{stack: "observability", key: "collector.namespace", want: "collector-system"},
+		{stack: "nvcf-compute-plane", key: "collector.namespace", want: "collector-system"},
 	}
 	for _, assertion := range assertions {
 		environmentPath := filepath.Join(suite.Config.RepoRoot, "deploy", "stacks", assertion.stack, "environments", "local-bdd-observability-all.yaml")
@@ -1303,12 +1520,25 @@ func observabilityAllHelmListJSON() string {
 {"name":"prometheus-operator-crds","namespace":"monitoring","revision":"1","status":"deployed"},
 {"name":"opentelemetry-operator","namespace":"monitoring","revision":"1","status":"deployed"},
 {"name":"victoria-metrics","namespace":"monitoring","revision":"1","status":"deployed"},
-{"name":"otel-collector","namespace":"monitoring","revision":"1","status":"deployed"},
+{"name":"otel-collector","namespace":"collector-system","revision":"1","status":"deployed"},
 {"name":"default-monitors","namespace":"monitoring","revision":"1","status":"deployed"},
 {"name":"function-autoscaler","namespace":"nvcf","revision":"1","status":"deployed"},
 {"name":"nvca-operator","namespace":"nvca-operator","revision":"1","status":"deployed"}
 ]`
 }
+
+// grpcAcquisitionWaitHolderLogCommand reads back the background worker holder
+// in the multi-cluster gRPC acquisition wait scenario.
+const (
+	grpcAcquisitionWaitHolderLog        = "tests/bdd/out/grpc-acquisition-wait-holder.log"
+	grpcAcquisitionWaitWaiterStart      = "tests/bdd/out/grpc-acquisition-wait-waiter-start"
+	grpcAcquisitionWaitDurationCommand  = `/bin/bash -c 'waited=$(( $(date +%s) - $(cat ` + grpcAcquisitionWaitWaiterStart + `) )); ` +
+		`echo "waiter-waited=$waited"; test "$waited" -ge 40'`
+	grpcAcquisitionWaitHolderLogCommand = `/bin/bash -c 'for attempt in $(seq 1 15); do ` +
+		`if grep -q "^holder-finished " ` + grpcAcquisitionWaitHolderLog + `; ` +
+		`then cat ` + grpcAcquisitionWaitHolderLog + `; exit 0; fi; sleep 1; done; ` +
+		`cat ` + grpcAcquisitionWaitHolderLog + ` >&2; exit 1'`
+)
 
 // TestMultiClusterHelmfileFeatureFileWiresToSteps runs
 // multi-cluster-helmfile.feature against a fake runner. The same
@@ -1386,6 +1616,20 @@ func TestMultiClusterHelmfileFeatureFileWiresToSteps(t *testing.T) {
 			Stdout:   "Function invocation completed!\n\nResponse:\n{\"message\":\"bdd-grpc-echo\"}\n",
 		},
 		"/usr/bin/nvcf-cli --config /repo-root-placeholder/tests/bdd/fixtures/nvcf-cli-local.yaml function invoke" +
+			" --grpc --grpc-plaintext --grpc-service Echo --grpc-method EchoMessage" +
+			" --request-body '{\"message\":\"bdd-grpc-acquisition-wait\"}' --timeout 180 --poll-duration 120": {
+			ExitCode: 0,
+			Stdout:   "Function invocation completed!\n\nResponse:\n{\"message\":\"bdd-grpc-acquisition-wait\"}\n",
+		},
+		grpcAcquisitionWaitDurationCommand: {
+			ExitCode: 0,
+			Stdout:   "waiter-waited=55\n",
+		},
+		grpcAcquisitionWaitHolderLogCommand: {
+			ExitCode: 0,
+			Stdout:   "{\n  \"message\": \"bdd-grpc-worker-holder\"\n}\nholder-finished delay=60 elapsed=60\n",
+		},
+		"/usr/bin/nvcf-cli --config /repo-root-placeholder/tests/bdd/fixtures/nvcf-cli-local.yaml function invoke" +
 			" --inference-url /v1/chat/completions --model-name openai-compatible-sample" +
 			" --request-body '{\"messages\":[{\"role\":\"user\",\"content\":\"bdd-multi-llm-echo\"}]}' --timeout 120": {
 			ExitCode: 0,
@@ -1449,6 +1693,7 @@ func TestMultiClusterHelmfileFeatureFileWiresToSteps(t *testing.T) {
 	if status != 0 {
 		t.Fatalf("godog suite status = %d\n%s", status, out.String())
 	}
+	assertFunctionDeploymentsWaitForICMSCapacity(t, suite.Runner.(*fakeRunner).runs)
 	environmentPath := filepath.Join(suite.Config.RepoRoot, "deploy", "stacks", "self-managed", "environments", "local-bdd.yaml")
 	for _, assertion := range []struct {
 		key  string
@@ -1559,8 +1804,21 @@ func TestMultiClusterHelmfileFeatureFileWiresToSteps(t *testing.T) {
 			cleanupCount++
 		}
 	}
-	if cleanupCount != 5 {
-		t.Fatalf("function deployment cleanup commands = %d, want 5", cleanupCount)
+	if cleanupCount != 6 {
+		t.Fatalf("function deployment cleanup commands = %d, want 6", cleanupCount)
+	}
+	if !commandRanThatContainsAll(suite.Runner.(*fakeRunner).runs,
+		"bash tests/bdd/scripts/grpc-echo-delay-call.sh",
+		`"function-1" "version-1" 60 bdd-grpc-worker-holder`) {
+		t.Fatal("gRPC acquisition wait scenario did not hold the worker for the selected function")
+	}
+	if !commandRanThatContains(suite.Runner.(*fakeRunner).runs, "date +%s > "+grpcAcquisitionWaitWaiterStart) ||
+		!commandRanExactly(suite.Runner.(*fakeRunner).runs, grpcAcquisitionWaitDurationCommand) {
+		t.Fatal("gRPC acquisition wait scenario did not check that the call waited past the default")
+	}
+	if !commandRanThatContainsAll(suite.Runner.(*fakeRunner).runs,
+		"function deploy create", "--max-request-concurrency 1") {
+		t.Fatal("gRPC acquisition wait scenario did not limit the worker to one request")
 	}
 	const multiLocalConfig = "/repo-root-placeholder/tests/bdd/fixtures/nvcf-cli-local.yaml"
 	assertTaskLifecycle(t, suite.Runner.(*fakeRunner).runs, taskLifecycleExpectation{
@@ -1589,7 +1847,7 @@ func TestMultiClusterHelmfileFeatureFileWiresToSteps(t *testing.T) {
 			"--instance-type NCP.GPU.H100_1x", "--backend ncp-local-compute-1",
 		},
 	})
-	assertFunctionDeploymentsUseInstanceType(t, suite.Runner.(*fakeRunner).runs, "NCP.GPU.H100_1x", 5)
+	assertFunctionDeploymentsUseInstanceType(t, suite.Runner.(*fakeRunner).runs, "NCP.GPU.H100_1x", 6)
 }
 
 // TestMultiClusterHelmfileLLMRegistrationMultiregionFeatureFileWiresToSteps
@@ -3099,6 +3357,64 @@ func TestSingleClusterUpOneClick(t *testing.T) {
 	runLiveFeature(t, "single-cluster-up-oneclick.feature")
 }
 
+const capacityRecoveryTags = "@capacity-install,@capacity-recovery"
+
+func TestCapacityRecoveryTagsSelectInstallationAndReuse(t *testing.T) {
+	var selected []string
+	var output strings.Builder
+	status := godog.TestSuite{
+		Name: "capacity-recovery-selection",
+		ScenarioInitializer: func(ctx *godog.ScenarioContext) {
+			ctx.Before(func(ctx context.Context, scenario *godog.Scenario) (context.Context, error) {
+				selected = append(selected, scenario.Name)
+				return ctx, fmt.Errorf("selection probe: skip execution")
+			})
+		},
+		Options: &godog.Options{
+			Format: "progress",
+			Paths:  []string{mustResolveFeaturePath(t, "single-cluster-helmfile.feature")},
+			Tags:   capacityRecoveryTags,
+			Output: &output,
+		},
+	}.Run()
+	want := []string{
+		"Operator validates the authored Helmfile environment renders",
+		"Operator installs the control plane through the local Helmfile environment",
+		"Operator registers the local cluster and installs the NVCA operator",
+		"Operator invokes the Load Tester Supreme sample function through default and vanity endpoints",
+		"Operator recovers a worker using dynamic discovery with no spare capacity",
+		"Operator recovers a worker using static discovery with no spare capacity",
+	}
+	if status != 1 || !slices.Equal(selected, want) {
+		t.Fatalf("expected installation and saturated recovery scenarios, got status=%d scenarios=%v\n%s",
+			status, selected, output.String())
+	}
+}
+
+// TestSingleClusterCapacityRecovery installs the full local stack and verifies
+// that a function can reuse released capacity before the next periodic heartbeat.
+func TestSingleClusterCapacityRecovery(t *testing.T) {
+	if testing.Short() {
+		t.Skip("live run skipped under -short")
+	}
+	if os.Getenv("CAPACITY_NVCA_AGENT_VERSION") == "" {
+		t.Fatal("set CAPACITY_NVCA_AGENT_VERSION to the candidate image tag built from the revision under test")
+	}
+	runLiveFeatureTags(t, "single-cluster-helmfile.feature", capacityRecoveryTags)
+}
+
+// TestExistingClusterCapacityRecovery reruns candidate validation on the local
+// stack installed by TestSingleClusterCapacityRecovery, preserving its registration.
+func TestExistingClusterCapacityRecovery(t *testing.T) {
+	if testing.Short() {
+		t.Skip("live run skipped under -short")
+	}
+	if os.Getenv("CAPACITY_NVCA_AGENT_VERSION") == "" {
+		t.Fatal("set CAPACITY_NVCA_AGENT_VERSION to the candidate image tag built from the revision under test")
+	}
+	runLiveFeatureTags(t, "single-cluster-helmfile.feature", "@capacity-recovery")
+}
+
 // TestSingleClusterHelmfile is the live entry point for the helmfile
 // feature. Skipped under -short.
 func TestSingleClusterHelmfile(t *testing.T) {
@@ -3108,8 +3424,11 @@ func TestSingleClusterHelmfile(t *testing.T) {
 	if os.Getenv(sampleLLMEchoImageEnv) == "" {
 		t.Setenv(sampleLLMEchoImageEnv, "nvcr.io/"+os.Getenv("SAMPLE_NGC_ORG")+"/"+os.Getenv("SAMPLE_NGC_TEAM")+"/"+sampleLLMEchoDefaultImage)
 	}
+	if os.Getenv(vanityGatewayImageTagEnv) == "" {
+		t.Setenv(vanityGatewayImageTagEnv, vanityGatewayDefaultImageTag)
+	}
 	tags := singleClusterHelmfileTags()
-	if tags != "" {
+	if os.Getenv(sampleLLMDecisionsImageEnv) == "" {
 		t.Logf("%s is not set, so the @llm-decision-routes scenarios are skipped", sampleLLMDecisionsImageEnv)
 	}
 	runLiveFeatureTags(t, "single-cluster-helmfile.feature", tags)
@@ -3121,13 +3440,13 @@ func TestSingleClusterHelmfile(t *testing.T) {
 // only when an operator sets this variable.
 const sampleLLMDecisionsImageEnv = "SAMPLE_LLM_DECISIONS_IMAGE"
 
-// singleClusterHelmfileTags excludes the decision route scenarios unless
-// SAMPLE_LLM_DECISIONS_IMAGE is set.
+// singleClusterHelmfileTags keeps candidate-only capacity validation in its
+// dedicated suite and excludes decision routes unless their sample is set.
 func singleClusterHelmfileTags() string {
 	if os.Getenv(sampleLLMDecisionsImageEnv) == "" {
-		return "~@llm-decision-routes"
+		return "~@llm-decision-routes && ~@capacity-recovery"
 	}
-	return ""
+	return "~@capacity-recovery"
 }
 
 // sampleLLMEchoImageEnv selects the OpenAI-compatible sample the LLM
@@ -3135,7 +3454,16 @@ func singleClusterHelmfileTags() string {
 // under the sample registry org and team.
 const (
 	sampleLLMEchoImageEnv     = "SAMPLE_LLM_ECHO_IMAGE"
-	sampleLLMEchoDefaultImage = "nvcf-openai-compatible-sample:5.1.0"
+	sampleLLMEchoDefaultImage = "nvcf-openai-compatible-sample:5.4.0"
+)
+
+// vanityGatewayImageTagEnv selects the Vanity Gateway image tag the streamed
+// limit scenario runs. The pinned chart's appVersion predates the streamed
+// limit, so the default is a released gateway that has it. Drop the default
+// once the pinned chart's appVersion has the streamed limit.
+const (
+	vanityGatewayImageTagEnv     = "VANITY_GATEWAY_IMAGE_TAG"
+	vanityGatewayDefaultImageTag = "1.50.3"
 )
 
 // TestSingleClusterHA is the live entry point for the high-availability
@@ -3264,7 +3592,43 @@ func TestMultiClusterHelmfile(t *testing.T) {
 	if testing.Short() {
 		t.Skip("live run skipped under -short")
 	}
-	runLiveFeature(t, "multi-cluster-helmfile.feature")
+	tags := multiClusterHelmfileTags()
+	if tags == "" {
+		// The gRPC acquisition wait scenario holds a worker with grpcurl.
+		if err := harness.CheckExternalTools([]string{"grpcurl"}); err != nil {
+			t.Fatal(err)
+		}
+	} else {
+		t.Logf("%s is not set, so the @grpc-acquisition-wait scenario is skipped", grpcAcquisitionWaitEnv)
+	}
+	runLiveFeatureTags(t, "multi-cluster-helmfile.feature", tags)
+}
+
+// grpcAcquisitionWaitEnv opts in to the gRPC acquisition wait scenario. It
+// needs a gRPC proxy that reads nvcf-poll-seconds, which the stack-pinned
+// release may not, so it runs only when an operator sets this variable.
+const grpcAcquisitionWaitEnv = "BDD_GRPC_ACQUISITION_WAIT"
+
+// multiClusterHelmfileTags excludes the gRPC acquisition wait scenario unless
+// BDD_GRPC_ACQUISITION_WAIT is set.
+func multiClusterHelmfileTags() string {
+	if os.Getenv(grpcAcquisitionWaitEnv) == "" {
+		return "~@grpc-acquisition-wait"
+	}
+	return ""
+}
+
+// TestGrpcAcquisitionWaitScenarioIsOptIn keeps the scenario away from a
+// default live run against the stack-pinned proxy.
+func TestGrpcAcquisitionWaitScenarioIsOptIn(t *testing.T) {
+	t.Setenv(grpcAcquisitionWaitEnv, "")
+	if got := multiClusterHelmfileTags(); got != "~@grpc-acquisition-wait" {
+		t.Fatalf("tags without %s = %q, want the scenario excluded", grpcAcquisitionWaitEnv, got)
+	}
+	t.Setenv(grpcAcquisitionWaitEnv, "1")
+	if got := multiClusterHelmfileTags(); got != "" {
+		t.Fatalf("tags with %s set = %q, want every scenario", grpcAcquisitionWaitEnv, got)
+	}
 }
 
 // TestMultiClusterHelmfileLLMRegistrationMultiregion is the live entry point
@@ -3582,6 +3946,8 @@ func (f *eventLedgerHTTPFake) Do(_ context.Context, method, rawURL string, heade
 		return harness.HTTPResponse{Status: 403}, nil
 	case method == "POST":
 		return harness.HTTPResponse{Status: 403}, nil
+	case path == "/status":
+		return harness.HTTPResponse{Status: 200, Body: `{"status":"healthy","auth":{"jwt_jwks":{"status":"available"}}}`}, nil
 	}
 	namespace := strings.Split(path, "/")[4]
 	params, _ := url.ParseQuery(query)
@@ -4231,6 +4597,9 @@ func TestLLMRoutingFeaturesRejectIncompleteAndMisroutedResponses(t *testing.T) {
 					if strings.Contains(command, "curl ") {
 						runner.results[command] = harness.Result{Stdout: "401"}
 					}
+					if strings.Contains(command, "get pods --all-namespaces --selector function-id=") {
+						runner.results[command] = harness.Result{Stdout: "grace=120 prestop=sleep 60 drain=55000\n"}
+					}
 					return nil
 				}
 				suite := newWiringSuite(t, runner)
@@ -4472,6 +4841,415 @@ func (f *vanityShadowFake) attach(runner *fakeRunner) {
 	}
 }
 
+// vanityRequestBodyFake stands in for the direct Vanity Gateway model route
+// in the request body scenario. Like SAMPLE_LLM_ECHO_IMAGE with
+// x_load_tester_echo, it replies with the request it received. Each broken
+// mode reproduces one way a gateway could change a large body.
+type vanityRequestBodyFake struct {
+	broken string
+	seen   map[string]bool
+	inner  harness.HTTPClient
+}
+
+const vanityRequestBodyPaddingCommand = `/bin/bash -c 'printf "%080000d" 0 | tr 0 a'`
+
+func newVanityRequestBodyFake(broken string, inner harness.HTTPClient) *vanityRequestBodyFake {
+	return &vanityRequestBodyFake{broken: broken, seen: map[string]bool{}, inner: inner}
+}
+
+func (f *vanityRequestBodyFake) Do(ctx context.Context, method, rawURL string, headers map[string]string, body string) (harness.HTTPResponse, error) {
+	if rawURL != "http://vanity-openai.localhost:8080/v1/chat/completions" || !strings.Contains(body, `"model":"bdd-request-body"`) {
+		return f.inner.Do(ctx, method, rawURL, headers, body)
+	}
+	if method != "POST" || headers["Authorization"] != "Bearer wiring-function-api-key" || headers["Content-Type"] != "application/json" {
+		return harness.HTTPResponse{Status: 401}, nil
+	}
+	padding := strings.Repeat("a", 80000)
+	switch {
+	case strings.Contains(body, "bdd-early-"+padding):
+		f.seen["early"] = true
+		if f.broken == "rewrites-early-body" {
+			body = strings.Replace(body, `"stream":false`, `"stream":true`, 1)
+		}
+	case strings.Contains(body, "bdd-late-"+padding):
+		f.seen["late"] = true
+		if f.broken == "truncates-late-body" {
+			body = strings.Replace(body, padding, padding[:65536], 1)
+		}
+	default:
+		return harness.HTTPResponse{}, fmt.Errorf("request body scenario sent an unexpected body of %d bytes", len(body))
+	}
+	content, err := json.Marshal(body)
+	if err != nil {
+		return harness.HTTPResponse{}, err
+	}
+	return harness.HTTPResponse{Status: 200, Body: `{"object":"chat.completion","choices":[{"message":{"content":` + string(content) + `}}]}`}, nil
+}
+
+func (f *vanityRequestBodyFake) attach(runner *fakeRunner) {
+	previous := runner.onRun
+	runner.onRun = func(command string) error {
+		switch {
+		case command == vanityRequestBodyPaddingCommand:
+			runner.results[command] = harness.Result{Stdout: strings.Repeat("a", 80000)}
+		case strings.Contains(command, " function invoke ") && strings.Contains(command, "bdd-request-body-ready"):
+			runner.results[command] = harness.Result{Stdout: `{"object":"chat.completion","choices":[{"message":{"content":"{\"messages\":[{\"content\":\"bdd-request-body-ready\"}]}"}}]}`}
+		case strings.Contains(command, "httproute/vanity-gateway") && strings.Contains(command, "-o yaml"):
+			runner.results[command] = harness.Result{Stdout: "spec:\n  hostnames:\n    - vanity.localhost\n    - vanity-openai.localhost\n"}
+		}
+		if previous != nil {
+			return previous(command)
+		}
+		return nil
+	}
+}
+
+func TestVanityRequestBodyScenarioRejectsChangedBodies(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("REPO_ROOT", "/repo-root-placeholder")
+	t.Setenv("NVCF_CLI", "/usr/bin/nvcf-cli")
+	t.Setenv("SAMPLE_LLM_ECHO_IMAGE", "nvcr.io/test-org/test-team/openai-compatible-sample:test")
+	seedFunctionAPIKey(t, home)
+	data, err := os.ReadFile(mustResolveFeaturePath(t, "single-cluster-helmfile.feature"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, scenario, found := strings.Cut(string(data), "    @vanity-request-body\n")
+	scenario, _, ended := strings.Cut(scenario, "\n"+vanityStreamedLimitScenarioStart)
+	if !found || !ended {
+		t.Fatal("missing vanity request body scenario")
+	}
+	for _, broken := range []string{"", "rewrites-early-body", "truncates-late-body"} {
+		t.Run(broken, func(t *testing.T) {
+			runner := newFakeRunner(map[string]harness.Result{})
+			runner.onRun = func(command string) error {
+				if strings.Contains(command, " status --json") {
+					runner.results[command] = harness.Result{Stdout: `{"currentFunction":{"hasFunction":true,"functionId":"function-1","versionId":"version-1"}}`}
+				}
+				return nil
+			}
+			suite := newWiringSuite(t, runner)
+			envFile := filepath.Join(suite.Config.RepoRoot, "deploy", "stacks", "self-managed", "environments", "local-bdd.yaml")
+			if err := os.MkdirAll(filepath.Dir(envFile), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(envFile, []byte("addons: {}\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			fake := newVanityRequestBodyFake(broken, &llmRoutingHTTPFake{seen: map[string]bool{}})
+			fake.attach(runner)
+			suite.HTTP = fake
+			sc := steps.NewScenarioContext(suite)
+			var out strings.Builder
+			status := godog.TestSuite{
+				Name:                "vanity-request-body-feature",
+				ScenarioInitializer: func(ctx *godog.ScenarioContext) { steps.RegisterAll(ctx, sc) },
+				Options:             &godog.Options{Format: "pretty", Output: &out, Strict: true, FeatureContents: []godog.Feature{{Name: "vanity", Contents: []byte("Feature: Vanity request bodies\n" + scenario)}}},
+			}.Run()
+			if broken != "" && status == 0 {
+				t.Fatalf("feature did not reject the %s gateway:\n%s", broken, out.String())
+			}
+			if broken == "" && status != 0 {
+				t.Fatalf("feature failed:\n%s", out.String())
+			}
+			if broken == "" && (!fake.seen["early"] || !fake.seen["late"]) {
+				t.Fatalf("feature did not send both requests: %v", fake.seen)
+			}
+		})
+	}
+}
+
+// vanityStreamedLimitScenarioStart is the first comment line of the streamed
+// limit scenario, which follows the request body scenario.
+const vanityStreamedLimitScenarioStart = "    # A model request above the 64 MiB buffered limit set in the Background"
+
+const (
+	vanityStreamedBodyBytes  = 83886080
+	vanityBufferedLimitBytes = 67108864
+	vanityStreamedLimitBytes = 134217728
+)
+
+// vanityStreamedLimitFake stands in for the direct Vanity Gateway model route
+// in the streamed limit scenario, with the echo sample's body digest behind
+// it. It writes the scenario's two bodies itself, so the wiring tests do not
+// spend seconds on the real script; TestVanityStreamedLimitBodyScriptWritesExactBodies
+// runs that script. Each broken mode reproduces one way a gateway could get
+// the two limits wrong, or keep running the chart's default image.
+type vanityStreamedLimitFake struct {
+	broken  string
+	dir     string
+	envFile string
+	seen    map[string]bool
+	inner   harness.HTTPClient
+}
+
+// vanityStreamedLimitImageCommand reads the image the gateway runs after the
+// scenario applies its stack change.
+const vanityStreamedLimitImageCommand = "kubectl --context k3d-ncp-local get deployment/vanity-gateway -n nvcf -o jsonpath={.spec.template.spec.containers[0].image}"
+
+// image answers like a stack apply would: the tag the scenario wrote to the
+// environment file, or the chart default when none is set.
+func (f *vanityStreamedLimitFake) image() (string, error) {
+	const image = "nvcr.io/test-org/test-team/nvcf-vanity-gateway:"
+	data, err := os.ReadFile(f.envFile)
+	if err != nil {
+		return "", err
+	}
+	var env struct {
+		Addons struct {
+			VanityGateway struct {
+				Image struct {
+					Tag string `yaml:"tag"`
+				} `yaml:"image"`
+			} `yaml:"vanityGateway"`
+		} `yaml:"addons"`
+	}
+	if err := yaml.Unmarshal(data, &env); err != nil {
+		return "", err
+	}
+	if tag := env.Addons.VanityGateway.Image.Tag; tag != "" && f.broken != "ignores-image-tag" {
+		return image + tag, nil
+	}
+	return image + "chart-default", nil
+}
+
+func newVanityStreamedLimitFake(broken, dir, envFile string, inner harness.HTTPClient) *vanityStreamedLimitFake {
+	return &vanityStreamedLimitFake{broken: broken, dir: dir, envFile: envFile, seen: map[string]bool{}, inner: inner}
+}
+
+func vanityStreamedBody(fieldsFirst bool) string {
+	prefix := `{"model":"bdd-streamed-limit","stream":false,"messages":[{"role":"user","content":"`
+	suffix := `"}]}`
+	if !fieldsFirst {
+		prefix = `{"messages":[{"role":"user","content":"`
+		suffix = `"}],"model":"bdd-streamed-limit","stream":false}`
+	}
+	return prefix + strings.Repeat("a", vanityStreamedBodyBytes-len(prefix)-len(suffix)) + suffix
+}
+
+func vanityTooLarge(limit int) harness.HTTPResponse {
+	return harness.HTTPResponse{
+		Status: 400,
+		Header: http.Header{"Nvcf-Error-Source": []string{"gateway_rejected"}},
+		Body: fmt.Sprintf(`{"error":{"message":"Please make sure your payload is below %d bytes in size. `+
+			`If larger assets are required please refer to our Assets API.","type":"invalid_request_error","param":null,"code":"invalid_image_format"}}`, limit),
+	}
+}
+
+func vanityBodyDigest(body string) harness.HTTPResponse {
+	sum := sha256.Sum256([]byte(body))
+	return harness.HTTPResponse{Status: 200, Body: fmt.Sprintf(`{"object":"load_tester.body_digest","bytes":%d,"sha256":"%x","content_length":%d,"complete":true}`, len(body), sum, len(body))}
+}
+
+func (f *vanityStreamedLimitFake) Do(ctx context.Context, method, rawURL string, headers map[string]string, body string) (harness.HTTPResponse, error) {
+	if rawURL != "http://vanity-openai.localhost:8080/v1/chat/completions" || !strings.Contains(body, `"model":"bdd-streamed-limit"`) {
+		return f.inner.Do(ctx, method, rawURL, headers, body)
+	}
+	if method != "POST" || headers["Authorization"] != "Bearer wiring-function-api-key" || headers["Content-Type"] != "application/json" {
+		return harness.HTTPResponse{Status: 401}, nil
+	}
+	digest := headers["X-Load-Tester-Body-Digest"] == "true" && f.broken != "drops-digest-header"
+	switch body {
+	case vanityStreamedBody(true):
+		f.seen["fields-first"] = true
+		switch f.broken {
+		case "buffered-limit-on-streamed":
+			return vanityTooLarge(vanityBufferedLimitBytes), nil
+		case "truncates-streamed-body":
+			body = body[:len(body)-1]
+		}
+	case vanityStreamedBody(false):
+		f.seen["fields-last"] = true
+		switch f.broken {
+		case "streams-late-fields":
+		case "wrong-limit-in-error":
+			return vanityTooLarge(vanityStreamedLimitBytes), nil
+		default:
+			return vanityTooLarge(vanityBufferedLimitBytes), nil
+		}
+	default:
+		return harness.HTTPResponse{}, fmt.Errorf("streamed limit scenario sent an unexpected body of %d bytes", len(body))
+	}
+	if !digest {
+		return harness.HTTPResponse{Status: 200, Body: `{"object":"chat.completion","choices":[{"message":{"content":"xxxx"}}]}`}, nil
+	}
+	return vanityBodyDigest(body), nil
+}
+
+// attach answers the scenario's commands: the two body files are written to
+// f.dir, and the digest command hashes the fields-first file.
+func (f *vanityStreamedLimitFake) attach(runner *fakeRunner) {
+	previous := runner.onRun
+	runner.onRun = func(command string) error {
+		switch {
+		case strings.Contains(command, "vanity-streamed-body") && strings.Contains(command, "bdd-streamed-limit"):
+			for order, fieldsFirst := range map[string]bool{"first": true, "last": false} {
+				if err := os.WriteFile(filepath.Join(f.dir, "fields-"+order+".json"), []byte(vanityStreamedBody(fieldsFirst)), 0o600); err != nil {
+					return err
+				}
+			}
+			runner.results[command] = harness.Result{Stdout: f.dir + "\n"}
+		case strings.Contains(command, "sha256sum") && strings.Contains(command, f.dir+"/fields-first.json"):
+			data, err := os.ReadFile(filepath.Join(f.dir, "fields-first.json"))
+			if err != nil {
+				return err
+			}
+			runner.results[command] = harness.Result{Stdout: fmt.Sprintf("%x\n", sha256.Sum256(data))}
+		case strings.Contains(command, " function invoke ") && strings.Contains(command, "bdd-streamed-limit-ready"):
+			runner.results[command] = harness.Result{Stdout: `{"object":"chat.completion","choices":[{"message":{"content":"{\"messages\":[{\"content\":\"bdd-streamed-limit-ready\"}]}"}}]}`}
+		case strings.Contains(command, "jsonpath={.data.MAX_STREAMED_REQUEST_SIZE_BYTES}"):
+			runner.results[command] = harness.Result{Stdout: "134217728"}
+		case command == vanityStreamedLimitImageCommand:
+			image, err := f.image()
+			if err != nil {
+				return err
+			}
+			runner.results[command] = harness.Result{Stdout: image}
+		case strings.Contains(command, "httproute/vanity-gateway") && strings.Contains(command, "-o yaml"):
+			runner.results[command] = harness.Result{Stdout: "spec:\n  hostnames:\n    - vanity.localhost\n    - vanity-openai.localhost\n"}
+		}
+		if previous != nil {
+			return previous(command)
+		}
+		return nil
+	}
+}
+
+// assertVanityStreamedLimitScenarioRan checks that the whole-feature run sent
+// both streamed limit requests from a function with the larger sample limit.
+func assertVanityStreamedLimitScenarioRan(t *testing.T, runs []string, streamedLimit *vanityStreamedLimitFake) {
+	t.Helper()
+	for _, key := range []string{"fields-first", "fields-last"} {
+		if !streamedLimit.seen[key] {
+			t.Errorf("vanity streamed limit scenario never sent the %s request", key)
+		}
+	}
+	if !commandRanThatContainsAll(runs, "function create --name bdd-vanity-streamed-limit", "--container-env LOAD_TESTER_MAX_REQUEST_BYTES=134217728") {
+		t.Fatal("streamed limit function was not created with the larger sample body limit")
+	}
+}
+
+func vanityStreamedLimitScenario(t *testing.T) string {
+	t.Helper()
+	data, err := os.ReadFile(mustResolveFeaturePath(t, "single-cluster-helmfile.feature"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, scenario, found := strings.Cut(string(data), vanityStreamedLimitScenarioStart)
+	scenario, _, ended := strings.Cut(scenario, "\n    # Proves the serve path")
+	if !found || !ended {
+		t.Fatal("missing vanity streamed limit scenario")
+	}
+	return scenario
+}
+
+func TestVanityStreamedLimitScenarioRejectsBrokenGateways(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("REPO_ROOT", "/repo-root-placeholder")
+	t.Setenv("NVCF_CLI", "/usr/bin/nvcf-cli")
+	t.Setenv("SAMPLE_LLM_ECHO_IMAGE", "nvcr.io/test-org/test-team/openai-compatible-sample:test")
+	seedFunctionAPIKey(t, home)
+	scenario := vanityStreamedLimitScenario(t)
+	t.Setenv(vanityGatewayImageTagEnv, "streamed-limit-test")
+	for _, broken := range []string{"", "buffered-limit-on-streamed", "truncates-streamed-body", "drops-digest-header", "streams-late-fields", "wrong-limit-in-error", "ignores-image-tag"} {
+		t.Run(broken, func(t *testing.T) {
+			runner := newFakeRunner(map[string]harness.Result{})
+			runner.onRun = func(command string) error {
+				if strings.Contains(command, " status --json") {
+					runner.results[command] = harness.Result{Stdout: `{"currentFunction":{"hasFunction":true,"functionId":"function-1","versionId":"version-1"}}`}
+				}
+				return nil
+			}
+			suite := newWiringSuite(t, runner)
+			envFile := filepath.Join(suite.Config.RepoRoot, "deploy", "stacks", "self-managed", "environments", "local-bdd.yaml")
+			if err := os.MkdirAll(filepath.Dir(envFile), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(envFile, []byte("addons: {}\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			fake := newVanityStreamedLimitFake(broken, t.TempDir(), envFile, &llmRoutingHTTPFake{seen: map[string]bool{}})
+			fake.attach(runner)
+			suite.HTTP = fake
+			sc := steps.NewScenarioContext(suite)
+			var out strings.Builder
+			status := godog.TestSuite{
+				Name:                "vanity-streamed-limit-feature",
+				ScenarioInitializer: func(ctx *godog.ScenarioContext) { steps.RegisterAll(ctx, sc) },
+				Options:             &godog.Options{Format: "pretty", Output: &out, Strict: true, FeatureContents: []godog.Feature{{Name: "vanity", Contents: []byte("Feature: Vanity streamed limit\n" + vanityStreamedLimitScenarioStart + scenario)}}},
+			}.Run()
+			if broken != "" && status == 0 {
+				t.Fatalf("feature did not reject the %s gateway:\n%s", broken, out.String())
+			}
+			if broken == "" && status != 0 {
+				t.Fatalf("feature failed:\n%s", out.String())
+			}
+			if broken == "" && (!fake.seen["fields-first"] || !fake.seen["fields-last"]) {
+				t.Fatalf("feature did not send both requests: %v", fake.seen)
+			}
+			if broken == "" && !commandRanThatContains(runner.runs, "rm -rf "+fake.dir) {
+				t.Fatal("feature did not remove its body files")
+			}
+		})
+	}
+}
+
+// TestVanityStreamedLimitBodyScriptWritesExactBodies runs the scenario's body
+// script, which the wiring fakes replace, and checks both files: exactly
+// 80 MiB of valid JSON with the routing fields first and last. The files go
+// to one fixed path under the ignored suite output directory, so a failed
+// run leaves one pair that the next run overwrites.
+func TestVanityStreamedLimitBodyScriptWritesExactBodies(t *testing.T) {
+	var command string
+	for _, line := range strings.Split(vanityStreamedLimitScenario(t), "\n") {
+		if line = strings.TrimSpace(line); strings.HasPrefix(line, "/bin/bash -c ") && strings.Contains(line, `fields-$order.json`) {
+			command = line
+		}
+	}
+	argv, err := shlex.Split(command)
+	if err != nil || len(argv) != 3 {
+		t.Fatalf("body script command %q: argv=%q err=%v", command, argv, err)
+	}
+	repoRoot := t.TempDir()
+	t.Setenv("REPO_ROOT", repoRoot)
+	t.Setenv("TMPDIR", t.TempDir())
+	var dir string
+	for run := 0; run < 2; run++ {
+		output, err := exec.Command(argv[0], argv[1], argv[2]).Output()
+		if err != nil {
+			t.Fatalf("body script run %d failed: %v", run+1, err)
+		}
+		dir = strings.TrimSpace(string(output))
+	}
+	if want := filepath.Join(repoRoot, "tests", "bdd", "out", "vanity-streamed-body"); dir != want {
+		t.Fatalf("body files written to %q, want the fixed suite output path %q", dir, want)
+	}
+	for order, firstKey := range map[string]string{"first": "model", "last": "messages"} {
+		data, err := os.ReadFile(filepath.Join(dir, "fields-"+order+".json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(data) != vanityStreamedBodyBytes {
+			t.Fatalf("fields-%s.json has %d bytes, want %d", order, len(data), vanityStreamedBodyBytes)
+		}
+		if string(data) != vanityStreamedBody(order == "first") {
+			t.Fatalf("fields-%s.json differs from the expected body", order)
+		}
+		var body struct {
+			Model  string `json:"model"`
+			Stream *bool  `json:"stream"`
+		}
+		if err := json.Unmarshal(data, &body); err != nil || body.Model != "bdd-streamed-limit" || body.Stream == nil || *body.Stream {
+			t.Fatalf("fields-%s.json: model=%q stream=%v err=%v", order, body.Model, body.Stream, err)
+		}
+		if !strings.HasPrefix(string(data), `{"`+firstKey+`"`) {
+			t.Fatalf("fields-%s.json does not start with %q", order, firstKey)
+		}
+	}
+}
+
 func TestVanityShadowScenarioRejectsBrokenGateway(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
@@ -4484,7 +5262,7 @@ func TestVanityShadowScenarioRejectsBrokenGateway(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, scenario, found := strings.Cut(string(data), "    @vanity-shadow-sampling\n")
-	scenario, _, ended := strings.Cut(scenario, "\n    # Proves the serve path")
+	scenario, _, ended := strings.Cut(scenario, "\n    # Large model requests through a direct Vanity Gateway")
 	if !found || !ended {
 		t.Fatal("missing vanity shadow scenario")
 	}
@@ -4526,6 +5304,97 @@ func TestVanityShadowScenarioRejectsBrokenGateway(t *testing.T) {
 			}
 		})
 	}
+}
+
+// assertAPIKeyScenariosWiring checks sample function keys, cluster-groups keys,
+// and init key retention. The second init must precede the list request,
+// and commands that print secrets must discard stdout.
+func assertAPIKeyScenariosWiring(t *testing.T, runs []string, functionKeyProbe *functionKeyHTTPFake) {
+	t.Helper()
+	if !commandRanThatContainsAll(runs,
+		"api-key generate --for function",
+		"--description bdd-load-tester-supreme") {
+		t.Fatal("HTTP sample function API key was not generated for the function service")
+	}
+	if !commandRanThatContainsAll(runs,
+		"api-key generate --for function",
+		"--description bdd-grpc-load-tester-supreme") {
+		t.Fatal("gRPC sample function API key was not generated for the function service")
+	}
+	if !commandRanThatContainsAll(runs, "api-key generate --for function", "--description bdd-init-keeps-api-keys") {
+		t.Fatal("init key retention scenario did not generate its function API key")
+	}
+	if !functionKeyProbe.called {
+		t.Fatal("init key retention scenario did not list functions with the saved function API key")
+	}
+	if !initRanAfter(functionKeyProbe.runsBeforeCall, "--description bdd-init-keeps-api-keys", "/usr/bin/nvcf-cli") {
+		t.Fatal("init key retention scenario must run init after generating its key and before listing functions")
+	}
+	if !commandRanThatContainsAll(runs, "api-key generate --for icms", "--description bdd-cluster-groups") {
+		t.Fatal("cluster groups scenario did not generate its ICMS API key")
+	}
+	// init prints the admin token and api-key generate prints the key, so
+	// every such command must drop stdout to keep secrets out of the logs.
+	for _, run := range runs {
+		prints := strings.HasSuffix(run, " init") || strings.Contains(run, " api-key generate ")
+		if strings.Contains(run, "/usr/bin/nvcf-cli --config ") && prints && !strings.Contains(run, `exec "$@" >/dev/null`) {
+			t.Fatalf("command prints a secret without dropping stdout: %s", run)
+		}
+	}
+}
+
+// functionKeyHTTPFake answers the function list for the seeded function API
+// key and passes every other request to next. It records the commands that ran
+// before the list request so the test can check ordering.
+type functionKeyHTTPFake struct {
+	next           harness.HTTPClient
+	runner         *fakeRunner
+	called         bool
+	runsBeforeCall []string
+}
+
+func (f *functionKeyHTTPFake) Do(ctx context.Context, method, rawURL string, headers map[string]string, body string) (harness.HTTPResponse, error) {
+	if method != http.MethodGet || rawURL != "http://api.localhost:8080/v2/nvcf/functions" {
+		return f.next.Do(ctx, method, rawURL, headers, body)
+	}
+	if headers["Authorization"] != "Bearer wiring-function-api-key" {
+		return harness.HTTPResponse{Status: http.StatusUnauthorized}, nil
+	}
+	f.called = true
+	f.runsBeforeCall = append([]string(nil), f.runner.runs...)
+	return harness.HTTPResponse{Status: http.StatusOK, Body: `{"functions":[]}`}, nil
+}
+
+// initRanAfter reports whether cli ran init, with the same --config, after the
+// first command containing marker.
+func initRanAfter(runs []string, marker, cli string) bool {
+	for i, run := range runs {
+		if !strings.Contains(run, marker) {
+			continue
+		}
+		config := cliConfigArg(run, cli)
+		if config == "" {
+			return false
+		}
+		want := cli + " --config " + config + " init"
+		for _, later := range runs[i+1:] {
+			if strings.HasSuffix(later, want) {
+				return true
+			}
+		}
+		return false
+	}
+	return false
+}
+
+// cliConfigArg returns the --config value that follows cli in command.
+func cliConfigArg(command, cli string) string {
+	_, rest, ok := strings.Cut(command, cli+" --config ")
+	if !ok {
+		return ""
+	}
+	config, _, _ := strings.Cut(rest, " ")
+	return config
 }
 
 func seedFunctionAPIKey(t *testing.T, home string) {

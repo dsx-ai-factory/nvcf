@@ -21,10 +21,18 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/olric-data/olric"
 	"go.uber.org/zap"
+)
+
+const (
+	// OlricStatsMaxKeys caps how many keys one stats request inspects.
+	OlricStatsMaxKeys = 100_000
+	// OlricStatsTimeout caps how long one stats request may run.
+	OlricStatsTimeout = 30 * time.Second
 )
 
 // OlricKeyStats holds statistics about keys in Olric DMap
@@ -33,10 +41,14 @@ type OlricKeyStats struct {
 	KeysWithoutTTL int
 	KeysWithTTL    int
 	ScanDurationMs int64
+	// Truncated is true when the scan stopped at maxKeys or the context ended
+	// before every key was inspected.
+	Truncated bool
 }
 
-// CountOlricKeys scans the DMap and counts total keys and keys without TTL
-func CountOlricKeys(ctx context.Context, dmap olric.DMap, dmapName string) (*OlricKeyStats, error) {
+// CountOlricKeys scans the DMap and counts total keys and keys without TTL.
+// It inspects at most maxKeys keys and stops early when ctx is done.
+func CountOlricKeys(ctx context.Context, dmap olric.DMap, dmapName string, maxKeys int) (*OlricKeyStats, error) {
 	start := time.Now()
 	stats := &OlricKeyStats{}
 
@@ -48,6 +60,10 @@ func CountOlricKeys(ctx context.Context, dmap olric.DMap, dmapName string) (*Olr
 	defer iter.Close()
 
 	for iter.Next() {
+		if stats.TotalKeys >= maxKeys || ctx.Err() != nil {
+			stats.Truncated = true
+			break
+		}
 		stats.TotalKeys++
 		key := iter.Key()
 
@@ -75,14 +91,23 @@ func CountOlricKeys(ctx context.Context, dmap olric.DMap, dmapName string) (*Olr
 	return stats, nil
 }
 
-// OlricStatsHandler returns an HTTP handler that displays Olric key statistics on-demand
+// OlricStatsHandler returns an HTTP handler that displays Olric key statistics on-demand.
+// Only one scan runs at a time; concurrent requests get 429 Too Many Requests.
 func OlricStatsHandler(dmap olric.DMap, dmapName string) http.HandlerFunc {
+	var inFlight sync.Mutex
 	return func(w http.ResponseWriter, r *http.Request) {
-		ctx := r.Context()
+		if !inFlight.TryLock() {
+			http.Error(w, "an Olric stats scan is already running", http.StatusTooManyRequests)
+			return
+		}
+		defer inFlight.Unlock()
+
+		ctx, cancel := context.WithTimeout(r.Context(), OlricStatsTimeout)
+		defer cancel()
 
 		zap.L().Info("Olric stats requested", zap.String("dmap", dmapName))
 
-		stats, err := CountOlricKeys(ctx, dmap, dmapName)
+		stats, err := CountOlricKeys(ctx, dmap, dmapName, OlricStatsMaxKeys)
 		if err != nil {
 			zap.L().Error("Failed to count Olric keys", zap.Error(err))
 			http.Error(w, fmt.Sprintf("Error counting keys: %v", err), http.StatusInternalServerError)
@@ -97,6 +122,9 @@ func OlricStatsHandler(dmap olric.DMap, dmapName string) http.HandlerFunc {
 		fmt.Fprintf(w, "Keys With TTL:       %d\n", stats.KeysWithTTL)
 		fmt.Fprintf(w, "Keys WITHOUT TTL:    %d ⚠️\n", stats.KeysWithoutTTL)
 		fmt.Fprintf(w, "Scan Duration:       %dms\n", stats.ScanDurationMs)
+		if stats.Truncated {
+			fmt.Fprintf(w, "Scan Truncated:      true (limit %d keys, %s)\n", OlricStatsMaxKeys, OlricStatsTimeout)
+		}
 		fmt.Fprintf(w, "\n")
 
 		if stats.KeysWithoutTTL > 0 {
@@ -110,6 +138,7 @@ func OlricStatsHandler(dmap olric.DMap, dmapName string) http.HandlerFunc {
 			zap.String("dmap", dmapName),
 			zap.Int("total_keys", stats.TotalKeys),
 			zap.Int("keys_without_ttl", stats.KeysWithoutTTL),
+			zap.Bool("truncated", stats.Truncated),
 			zap.Int64("scan_duration_ms", stats.ScanDurationMs))
 	}
 }

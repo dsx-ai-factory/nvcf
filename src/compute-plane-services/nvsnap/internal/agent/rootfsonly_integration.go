@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"time"
 
+	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
@@ -139,6 +140,16 @@ func (a *Agent) startRootfsCapture(ctx context.Context, cfg RootfsCaptureConfig)
 	// cascade-fetch path (EnsureCaptureLocal) can read the per-capture
 	// ConfigMaps + resolve peer node InternalIPs without rebuilding it.
 	a.kubeClient = kubeClient
+	// Custom resources the agent reads (Grove scaling groups,
+	// grove_replicas.go); without it they read as unreadable, which fails
+	// closed.
+	if kcfg, cerr := loadKubeConfig(); cerr == nil {
+		if dyn, derr := dynamic.NewForConfig(withClientLimits(kcfg)); derr == nil {
+			a.dynClient = dyn
+		} else {
+			a.log.WithError(derr).Warn("rootfsonly: dynamic client; Grove scaling groups unreadable")
+		}
+	}
 
 	backend, err := buildAgentBackend(cfg, kubeClient, a)
 	if err != nil {
@@ -155,22 +166,6 @@ func (a *Agent) startRootfsCapture(ctx context.Context, cfg RootfsCaptureConfig)
 		return nil, fmt.Errorf("rootfsonly: start replication: %w", err)
 	}
 
-	capturer := &rootfsonly.Capturer{
-		Backend:     backend,
-		PIDResolver: rootfsonly.NewPIDResolver(),
-		NodeName:    a.config.NodeName,
-		// /proc/1/root lets the agent (running in a container with
-		// hostPID=true) read host paths through PID 1's root view.
-		HostFSRoot:        "/proc/1/root",
-		MountinfoProcRoot: "", // empty → mountinfo.DefaultProcRoot()
-		CacheDir:          a.config.RootfsCapture.PodCacheDir,
-		Log:               a.log.WithField("subsys", "rootfsonly.capture"),
-		// When cross-cluster replication is enabled, push each successful
-		// capture to this cluster's home bucket (the L4 cross-cluster
-		// tier). Best-effort; failures are logged and don't roll back the
-		// capture.
-		PostCommit: a.postCaptureCommit,
-	}
 	if criuIsDefault() {
 		// CRIU captures the whole process; the cachedir capture watcher
 		// would only take a second, lesser capture of labeled pods (and
@@ -179,20 +174,7 @@ func (a *Agent) startRootfsCapture(ctx context.Context, cfg RootfsCaptureConfig)
 		a.log.Info("rootfs-only capture watcher not started: the capture method is CRIU")
 		return backend, nil
 	}
-	watcher := &rootfsonly.Watcher{
-		Capturer:    capturer,
-		Composer:    a.hashComposer(),
-		KubeClient:  kubeClient,
-		NodeName:    a.config.NodeName,
-		WarmupDelay: cfg.WarmupDelay,
-		Concurrency: cfg.Concurrency,
-		Log:         a.log.WithField("subsys", "rootfsonly.watcher"),
-	}
-	// A pod's stamped hash is honoured only when its election vouches
-	// for it; with the election off, none is.
-	if v, ok := a.elector.(rootfsonly.StampVerifier); ok {
-		watcher.Stamps = v
-	}
+	watcher := a.rootfsWatcher(backend, kubeClient, cfg)
 
 	a.log.WithFields(map[string]any{
 		"cache_dir":    cfg.CacheDir,
@@ -209,6 +191,49 @@ func (a *Agent) startRootfsCapture(ctx context.Context, cfg RootfsCaptureConfig)
 		}
 	}()
 	return backend, nil
+}
+
+// rootfsWatcher is the agent's rootfs capture watcher and its capturer,
+// with every hook cachedir mode needs: the capturer takes only the
+// cachedir (CacheDir) and the watcher judges the pod first (Precheck).
+func (a *Agent) rootfsWatcher(backend checkpointstore.Backend, kubeClient kubernetes.Interface, cfg RootfsCaptureConfig) *rootfsonly.Watcher {
+	capturer := &rootfsonly.Capturer{
+		Backend:     backend,
+		PIDResolver: rootfsonly.NewPIDResolver(),
+		NodeName:    a.config.NodeName,
+		// /proc/1/root lets the agent (running in a container with
+		// hostPID=true) read host paths through PID 1's root view.
+		HostFSRoot:        "/proc/1/root",
+		MountinfoProcRoot: "", // empty → mountinfo.DefaultProcRoot()
+		CacheDir:          cfg.PodCacheDir,
+		Log:               a.log.WithField("subsys", "rootfsonly.capture"),
+		// When cross-cluster replication is enabled, push each successful
+		// capture to this cluster's home bucket (the L4 cross-cluster
+		// tier). Best-effort; failures are logged and don't roll back the
+		// capture.
+		PostCommit: a.postCaptureCommit,
+	}
+	watcher := &rootfsonly.Watcher{
+		Capturer:    capturer,
+		Composer:    a.hashComposer(),
+		KubeClient:  kubeClient,
+		NodeName:    a.config.NodeName,
+		WarmupDelay: cfg.WarmupDelay,
+		Concurrency: cfg.Concurrency,
+		Log:         a.log.WithField("subsys", "rootfsonly.watcher"),
+	}
+	if cfg.PodCacheDir != "" {
+		// The cachedir capture is shared with pods of other namespaces:
+		// the live credential check of the CRIU fallback's capture
+		// judges it too (cachedirCapturePrecheck).
+		watcher.Precheck = a.cachedirCapturePrecheck
+	}
+	// A pod's stamped hash is honoured only when its election vouches
+	// for it; with the election off, none is.
+	if v, ok := a.elector.(rootfsonly.StampVerifier); ok {
+		watcher.Stamps = v
+	}
+	return watcher
 }
 
 // buildAgentBackend constructs the checkpointstore backend the agent
@@ -249,7 +274,7 @@ func buildAgentBackend(cfg RootfsCaptureConfig, kubeClient kubernetes.Interface,
 
 // buildKubeClient prefers in-cluster ServiceAccount config and falls back
 // to KUBECONFIG / ~/.kube/config for dev runs outside a cluster.
-func buildKubeClient() (kubernetes.Interface, error) {
+var buildKubeClient = func() (kubernetes.Interface, error) {
 	cfg, err := loadKubeConfig()
 	if err != nil {
 		return nil, err

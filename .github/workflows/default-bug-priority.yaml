@@ -1,0 +1,79 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Sets the org-level "Priority" issue field to "Medium" on Bug issues that
+# don't have a Priority yet. Never overwrites a value a maintainer chose.
+name: Default bug priority
+
+on:
+  issues:
+    types: [opened, reopened, typed]
+  workflow_dispatch:
+    inputs:
+      backfill:
+        description: "Backfill all open Bug issues with no Priority"
+        type: boolean
+        default: false
+
+permissions:
+  issues: write
+
+concurrency:
+  group: default-bug-priority-${{ github.event.issue.number || 'backfill' }}
+  cancel-in-progress: false
+
+env:
+  PRIORITY_FIELD_ID: "44921333"   # org field "Priority" (node IFSS_kgDOAq1x9Q)
+  DEFAULT_OPTION: "Medium"         # option IFSSO_kgDOBK-oug
+  API_VERSION: "2026-03-10"
+
+jobs:
+  default-priority:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.issue.type.name == 'Bug' && github.event.issue.state == 'open')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Set Priority=Medium where empty
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          ISSUE: ${{ github.event.issue.number }}
+          BACKFILL: ${{ inputs.backfill }}
+        run: |
+          set -euo pipefail
+          api() { gh api -H "X-GitHub-Api-Version: ${API_VERSION}" "$@"; }
+
+          set_default() {
+            local n="$1"
+            local cur has
+            # Re-read the issue: the event payload or backfill list may be stale
+            # (e.g. retyped to Task or closed before this step runs).
+            cur=$(api "repos/${REPO}/issues/${n}" --jq '"\(.state)/\(.type.name // "")"')
+            if [ "${cur}" != "open/Bug" ]; then
+              echo "#${n}: no longer an open Bug (${cur}), skipping"
+              return
+            fi
+            has=$(api "repos/${REPO}/issues/${n}/issue-field-values" \
+              --jq "[.[] | select(.issue_field_id == ${PRIORITY_FIELD_ID})] | length")
+            if [ "${has}" != "0" ]; then
+              echo "#${n}: Priority already set, skipping"
+              return
+            fi
+            # POST adds values without replacing other fields (PUT replaces all).
+            jq -n --argjson id "${PRIORITY_FIELD_ID}" --arg v "${DEFAULT_OPTION}" \
+              '{issue_field_values: [{field_id: $id, value: $v}]}' |
+              api -X POST "repos/${REPO}/issues/${n}/issue-field-values" --input - >/dev/null
+            echo "#${n}: Priority set to ${DEFAULT_OPTION}"
+          }
+
+          if [ -n "${ISSUE}" ]; then
+            set_default "${ISSUE}"
+          elif [ "${BACKFILL}" = "true" ]; then
+            # REST list (paginated) rather than search, which caps at 1,000 results.
+            api --paginate "repos/${REPO}/issues?state=open&type=Bug&per_page=100" \
+              --jq '.[] | select(.pull_request == null) | .number' |
+              while read -r n; do set_default "$n"; done
+          else
+            echo "Nothing to do (dispatch with backfill=true to backfill)."
+          fi

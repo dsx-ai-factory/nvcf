@@ -16,11 +16,13 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/go-logr/logr"
 	"golang.org/x/sys/unix"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/election"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 )
 
@@ -306,7 +308,7 @@ func companionToolsVersion(mounts []mountEntry) string {
 // errAgentNotYet is a pod of the instance on a node the agent's placement
 // covers but no agent pod is bound to yet (an agent rollout, a new node):
 // the capture is tried again once it is.
-var errAgentNotYet = errors.New("the nvsnap agent of a node of the instance is not running yet")
+var errAgentNotYet = report.Sentinel(report.NewCode("AGENT_NOT_YET"), report.Msg("the nvsnap agent of a node of the instance is not running yet"))
 
 // nodeInAgentPlacement reports whether node is one the agent DaemonSet runs
 // on (its placement, the chart's --webhook-agent-placement); without one,
@@ -316,6 +318,12 @@ func (a *Agent) nodeInAgentPlacement(ctx context.Context, name string) (bool, er
 	if err != nil {
 		return false, err
 	}
+	return a.placesAgent(node)
+}
+
+// placesAgent reports whether node is one the agent DaemonSet runs on (its
+// placement); without one, whether the node has GPUs.
+func (a *Agent) placesAgent(node *corev1.Node) (bool, error) {
 	if a.config.Webhook.AgentPlacement == "" {
 		q, ok := node.Status.Allocatable["nvidia.com/gpu"]
 		return ok && !q.IsZero() && agentTolerates(nil, node), nil
@@ -355,7 +363,9 @@ func agentTolerates(tolerations []corev1.Toleration, node *corev1.Node) bool {
 		}
 		tolerated := false
 		for j := range all {
-			if all[j].ToleratesTaint(taint) {
+			// Lt and Gt operators stay unmatched, as they were before
+			// ToleratesTaint gained the comparison-operator switch.
+			if all[j].ToleratesTaint(logr.Discard(), taint, false) {
 				tolerated = true
 				break
 			}

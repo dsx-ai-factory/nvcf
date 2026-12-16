@@ -18,6 +18,7 @@ limitations under the License.
 package function
 
 import (
+	"maps"
 	"strings"
 	"testing"
 
@@ -25,6 +26,7 @@ import (
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
+	"k8s.io/apimachinery/pkg/util/intstr"
 
 	"github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/icms-translate/translate/common"
 )
@@ -393,6 +395,32 @@ func TestNewLLMRouterClientContainer(t *testing.T) {
 			},
 		},
 		{
+			name: "readiness gate probes pylon for a helm function with a sidecar health check",
+			ls:   &LaunchSpecification{},
+			allEnvSet: map[string]string{
+				"LLM_REQUEST_ROUTER_ADDRESS": "llm-router.example.com:443",
+				"INFERENCE_PORT":             "80",
+				"INFERENCE_HEALTH_ENDPOINT":  "/ready",
+				"INFERENCE_HEALTH_PORT":      "8001",
+				"INFERENCE_HEALTH_PROTOCOL":  "HTTP",
+				"PYLON_READINESS_GATE":       "true",
+			},
+			tcfg:       TranslateConfig{},
+			instanceID: "inst-readiness",
+			isHelm:     true,
+			validate: func(t *testing.T, c corev1.Container) {
+				require.NotNil(t, c.ReadinessProbe)
+				assert.Equal(t, &corev1.HTTPGetAction{
+					Path: "/ready",
+					Port: intstr.FromString(common.WorkerMetricsPortName),
+				}, c.ReadinessProbe.HTTPGet)
+				assert.Contains(t, c.Args, "--readiness-gate")
+				envMap := envSliceToMap(c.Env)
+				assert.Equal(t, "true", envMap["PYLON_READINESS_GATE"])
+				assert.Equal(t, "8001", envMap["INFERENCE_HEALTH_PORT"])
+			},
+		},
+		{
 			name: "no declared health endpoint leaves the pylon defaults in place",
 			ls:   &LaunchSpecification{},
 			allEnvSet: map[string]string{
@@ -404,6 +432,73 @@ func TestNewLLMRouterClientContainer(t *testing.T) {
 			isHelm:     false,
 			validate: func(t *testing.T, c corev1.Container) {
 				assert.Empty(t, healthPathArgs(c.Args))
+				assert.NotContains(t, c.Args, "--readiness-gate")
+				assert.Nil(t, c.ReadinessProbe)
+			},
+		},
+		{
+			name: "container function with a Pylon that has /ready gets the readiness gate",
+			ls:   &LaunchSpecification{},
+			allEnvSet: map[string]string{
+				"LLM_REQUEST_ROUTER_ADDRESS": "llm-router.example.com:443",
+				"LLM_ROUTER_CLIENT_IMAGE":    "registry.example.com/nvcf/pylon:0.34.0",
+				"INFERENCE_PORT":             "8080",
+			},
+			tcfg:       TranslateConfig{},
+			instanceID: "inst-defaults",
+			isHelm:     false,
+			validate:   assertPylonReadinessGateOn,
+		},
+		{
+			name: "helm function with a Pylon that has /ready gets the readiness gate",
+			ls:   &LaunchSpecification{},
+			allEnvSet: map[string]string{
+				"LLM_REQUEST_ROUTER_ADDRESS":        "llm-router.example.com:443",
+				"LLM_ROUTER_CLIENT_IMAGE":           "registry.example.com/nvcf/pylon:0.34.0",
+				"INFERENCE_PORT":                    "80",
+				"HELM_CHART_INFERENCE_SERVICE_NAME": "frontend",
+			},
+			tcfg:       TranslateConfig{},
+			instanceID: "inst-defaults-helm",
+			isHelm:     true,
+			validate:   assertPylonReadinessGateOn,
+		},
+		{
+			name: "gRPC health check gets no readiness gate",
+			ls:   &LaunchSpecification{},
+			allEnvSet: map[string]string{
+				"LLM_REQUEST_ROUTER_ADDRESS": "llm-router.example.com:443",
+				"LLM_ROUTER_CLIENT_IMAGE":    "registry.example.com/nvcf/pylon:0.34.0",
+				"INFERENCE_PORT":             "8080",
+				"INFERENCE_HEALTH_PROTOCOL":  "gRPC",
+			},
+			tcfg:       TranslateConfig{},
+			instanceID: "inst-defaults-grpc",
+			isHelm:     false,
+			validate: func(t *testing.T, c corev1.Container) {
+				envMap := envSliceToMap(c.Env)
+				assert.NotContains(t, envMap, "PYLON_READINESS_GATE")
+				assert.NotContains(t, c.Args, "--readiness-gate")
+				assert.Nil(t, c.ReadinessProbe)
+			},
+		},
+		{
+			name: "cluster override turns the readiness gate off",
+			ls:   &LaunchSpecification{},
+			allEnvSet: map[string]string{
+				"LLM_REQUEST_ROUTER_ADDRESS": "llm-router.example.com:443",
+				"LLM_ROUTER_CLIENT_IMAGE":    "registry.example.com/nvcf/pylon:0.34.0",
+				"INFERENCE_PORT":             "8080",
+				"PYLON_READINESS_GATE":       "false",
+			},
+			tcfg:       TranslateConfig{},
+			instanceID: "inst-overrides-off",
+			isHelm:     false,
+			validate: func(t *testing.T, c corev1.Container) {
+				envMap := envSliceToMap(c.Env)
+				assert.Equal(t, "false", envMap["PYLON_READINESS_GATE"])
+				assert.NotContains(t, c.Args, "--readiness-gate")
+				assert.Nil(t, c.ReadinessProbe)
 			},
 		},
 	}
@@ -422,6 +517,165 @@ func TestNewLLMRouterClientContainer(t *testing.T) {
 				Protocol:      corev1.ProtocolTCP,
 			}}, c.Ports)
 			tt.validate(t, c)
+		})
+	}
+}
+
+func assertPylonReadinessGateOn(t *testing.T, c corev1.Container) {
+	envMap := envSliceToMap(c.Env)
+	assert.Equal(t, "true", envMap["PYLON_READINESS_GATE"])
+	assert.Contains(t, c.Args, "--readiness-gate")
+	require.NotNil(t, c.ReadinessProbe)
+}
+
+func TestSetPylonReadinessGateDefault(t *testing.T) {
+	cases := []struct {
+		name     string
+		image    string
+		env      map[string]string
+		wantGate string // "" leaves PYLON_READINESS_GATE unset
+	}{
+		{name: "first release with the default", image: "nvcf/pylon:0.34.0", wantGate: "true"},
+		{name: "later release with digest", image: "nvcf/pylon:0.34.1@sha256:0be1b80d", wantGate: "true"},
+		{name: "prerelease of the first release with the default", image: "nvcf/pylon:0.34.0-rc.1", wantGate: "true"},
+		{name: "release with /ready before the default", image: "nvcf/pylon:0.33.0"},
+		{name: "last release before the default", image: "nvcf/pylon:0.33.5"},
+		{name: "explicit gate on a release before the default is kept", image: "nvcf/pylon:0.33.1",
+			env: map[string]string{"PYLON_READINESS_GATE": "true"}, wantGate: "true"},
+		{name: "registry with a port", image: "registry.example.com:5000/nvcf/pylon:0.34.0", wantGate: "true"},
+		{name: "release without /ready", image: "nvcf/pylon:0.32.1"},
+		{name: "non-semver tag", image: "nvcf/pylon:latest"},
+		{name: "digest only", image: "nvcf/pylon@sha256:0be1b80d"},
+		{name: "v-prefixed tag", image: "nvcf/pylon:v0.34.0"},
+		{name: "prerelease of a release without /ready", image: "nvcf/pylon:0.32.1-rc.1"},
+		{name: "gRPC health check", image: "nvcf/pylon:0.34.0",
+			env: map[string]string{"INFERENCE_HEALTH_PROTOCOL": "gRPC"}},
+		{name: "gRPC health check with spaces and upper case", image: "nvcf/pylon:0.34.0",
+			env: map[string]string{"INFERENCE_HEALTH_PROTOCOL": " GRPC "}},
+		{name: "override turns the gate off", image: "nvcf/pylon:0.34.0",
+			env: map[string]string{"PYLON_READINESS_GATE": "false"}, wantGate: "false"},
+		{name: "explicit gate on an older release is kept", image: "nvcf/pylon:0.32.1",
+			env: map[string]string{"PYLON_READINESS_GATE": "true"}, wantGate: "true"},
+		{name: "explicit gate with a value Pylon rejects is kept", image: "nvcf/pylon:0.34.0",
+			env:      map[string]string{"PYLON_READINESS_GATE": "true", "INFERENCE_HEALTH_TIMEOUT": "30s"},
+			wantGate: "true"},
+		{name: "valid health check values", image: "nvcf/pylon:0.34.0",
+			env: map[string]string{
+				"INFERENCE_HEALTH_PORT":                   " 8001 ",
+				"INFERENCE_HEALTH_EXPECTED_RESPONSE_CODE": "204",
+				"INFERENCE_HEALTH_TIMEOUT":                "PT1M0.5S",
+			},
+			wantGate: "true"},
+		{name: "zero port and status mean unset", image: "nvcf/pylon:0.34.0",
+			env: map[string]string{
+				"INFERENCE_HEALTH_PORT":                   "0",
+				"INFERENCE_HEALTH_EXPECTED_RESPONSE_CODE": "0",
+			},
+			wantGate: "true"},
+		{name: "health path with a query string", image: "nvcf/pylon:0.34.0",
+			env: map[string]string{"INFERENCE_HEALTH_ENDPOINT": "/health?mode=ready"}},
+		{name: "health path without a query string", image: "nvcf/pylon:0.34.0",
+			env: map[string]string{"INFERENCE_HEALTH_ENDPOINT": "/ready"}, wantGate: "true"},
+		{name: "port out of range", image: "nvcf/pylon:0.34.0",
+			env: map[string]string{"INFERENCE_HEALTH_PORT": "70000"}},
+		{name: "non-numeric port", image: "nvcf/pylon:0.34.0",
+			env: map[string]string{"INFERENCE_HEALTH_PORT": "http"}},
+		{name: "status below 100", image: "nvcf/pylon:0.34.0",
+			env: map[string]string{"INFERENCE_HEALTH_EXPECTED_RESPONSE_CODE": "99"}},
+		{name: "status above 999", image: "nvcf/pylon:0.34.0",
+			env: map[string]string{"INFERENCE_HEALTH_EXPECTED_RESPONSE_CODE": "1000"}},
+		{name: "Go duration timeout", image: "nvcf/pylon:0.34.0",
+			env: map[string]string{"INFERENCE_HEALTH_TIMEOUT": "30s"}},
+		{name: "date-based timeout", image: "nvcf/pylon:0.34.0",
+			env: map[string]string{"INFERENCE_HEALTH_TIMEOUT": "P1D"}},
+		{name: "empty time part", image: "nvcf/pylon:0.34.0",
+			env: map[string]string{"INFERENCE_HEALTH_TIMEOUT": "PT"}},
+		{name: "fractional minutes", image: "nvcf/pylon:0.34.0",
+			env: map[string]string{"INFERENCE_HEALTH_TIMEOUT": "PT0.5M"}},
+		{name: "malformed seconds", image: "nvcf/pylon:0.34.0",
+			env: map[string]string{"INFERENCE_HEALTH_TIMEOUT": "PT1.2.3S"}},
+		// The timeout cases below come from Pylon's
+		// iso8601_duration_parses_the_control_plane_timeout_format test; PT and
+		// P1D are above, and the 2^64 cases match Pylon's Duration range.
+		{name: "Pylon accepts PT10S", image: "nvcf/pylon:0.34.0",
+			env: map[string]string{"INFERENCE_HEALTH_TIMEOUT": "PT10S"}, wantGate: "true"},
+		{name: "Pylon accepts PT1M30S", image: "nvcf/pylon:0.34.0",
+			env: map[string]string{"INFERENCE_HEALTH_TIMEOUT": "PT1M30S"}, wantGate: "true"},
+		{name: "Pylon accepts PT2H", image: "nvcf/pylon:0.34.0",
+			env: map[string]string{"INFERENCE_HEALTH_TIMEOUT": "PT2H"}, wantGate: "true"},
+		{name: "Pylon accepts PT0.5S", image: "nvcf/pylon:0.34.0",
+			env: map[string]string{"INFERENCE_HEALTH_TIMEOUT": "PT0.5S"}, wantGate: "true"},
+		{name: "Pylon accepts PT0S", image: "nvcf/pylon:0.34.0",
+			env: map[string]string{"INFERENCE_HEALTH_TIMEOUT": "PT0S"}, wantGate: "true"},
+		{name: "Pylon rejects PT-1S", image: "nvcf/pylon:0.34.0",
+			env: map[string]string{"INFERENCE_HEALTH_TIMEOUT": "PT-1S"}},
+		{name: "Pylon rejects PT1.5M", image: "nvcf/pylon:0.34.0",
+			env: map[string]string{"INFERENCE_HEALTH_TIMEOUT": "PT1.5M"}},
+		{name: "Pylon rejects PT30S1H", image: "nvcf/pylon:0.34.0",
+			env: map[string]string{"INFERENCE_HEALTH_TIMEOUT": "PT30S1H"}},
+		{name: "Pylon rejects 2^64 seconds", image: "nvcf/pylon:0.34.0",
+			env: map[string]string{"INFERENCE_HEALTH_TIMEOUT": "PT18446744073709551616S"}},
+		{name: "Pylon rejects 2^64 hours", image: "nvcf/pylon:0.34.0",
+			env: map[string]string{"INFERENCE_HEALTH_TIMEOUT": "PT18446744073709551616H"}},
+		{name: "largest timeout the control plane sends", image: "nvcf/pylon:0.34.0",
+			env: map[string]string{"INFERENCE_HEALTH_TIMEOUT": "PT2562047788015215H30M7S"}, wantGate: "true"},
+	}
+
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			envSet := maps.Clone(tt.env)
+			if envSet == nil {
+				envSet = map[string]string{}
+			}
+			want := maps.Clone(envSet)
+			if tt.wantGate != "" {
+				want["PYLON_READINESS_GATE"] = tt.wantGate
+			}
+
+			setPylonReadinessGateDefault(envSet, tt.image)
+
+			assert.Equal(t, want, envSet)
+		})
+	}
+}
+
+func TestLLMWorkerReadinessProbe(t *testing.T) {
+	cases := []struct {
+		name         string
+		gate         string
+		protocol     string
+		hasReadiness bool
+	}{
+		{name: "switch unset", gate: "", protocol: "HTTP", hasReadiness: false},
+		{name: "switch off", gate: "false", protocol: "HTTP", hasReadiness: false},
+		{name: "switch not a boolean", gate: "yes", protocol: "HTTP", hasReadiness: false},
+		{name: "Go boolean that Pylon rejects", gate: "1", protocol: "HTTP", hasReadiness: false},
+		{name: "upper case that Pylon rejects", gate: "TRUE", protocol: "HTTP", hasReadiness: false},
+		{name: "switch on", gate: "true", protocol: "HTTP", hasReadiness: true},
+		{name: "switch on, protocol unset", gate: "true", protocol: "", hasReadiness: true},
+		{name: "switch on, gRPC health check", gate: "true", protocol: "gRPC", hasReadiness: false},
+	}
+
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			probe := llmWorkerReadinessProbe(map[string]string{
+				"PYLON_READINESS_GATE":      tt.gate,
+				"INFERENCE_HEALTH_PROTOCOL": tt.protocol,
+			})
+
+			if !tt.hasReadiness {
+				assert.Nil(t, probe)
+				return
+			}
+			// Pylon's /ready replaces the utils readiness probe, timings included.
+			var utils corev1.Container
+			common.MutateUtilsProbes(&utils)
+			expected := *utils.ReadinessProbe
+			expected.HTTPGet = &corev1.HTTPGetAction{
+				Path: "/ready",
+				Port: intstr.FromString(common.WorkerMetricsPortName),
+			}
+			assert.Equal(t, &expected, probe)
 		})
 	}
 }

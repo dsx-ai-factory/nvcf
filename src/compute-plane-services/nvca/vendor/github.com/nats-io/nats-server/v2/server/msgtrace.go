@@ -17,7 +17,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
-	"math/rand"
+	"math/rand/v2"
 	"strconv"
 	"strings"
 	"sync"
@@ -35,7 +35,8 @@ const (
 	// External trace header. Note that this header is normally in lower
 	// case (https://www.w3.org/TR/trace-context/#header-name). Vendors
 	// MUST expect the header in any case (upper, lower, mixed), and
-	// SHOULD send the header name in lowercase.
+	// SHOULD send the header name in lowercase. We used to change it
+	// to lower case, but no longer do that in 2.14.
 	traceParentHdr = "traceparent"
 )
 
@@ -528,7 +529,13 @@ func (c *client) allowedToPublishOnMsgTraceDest(s *Server, acc *Account, dest st
 	}
 	allowed := true
 	c.mu.Lock()
-	if c.perms != nil && (c.perms.pub.allow != nil || c.perms.pub.deny != nil) && !c.pubAllowedFullCheck(dest, false, true) {
+	if c.kind == LEAF {
+		if c.isSpokeLeafNode() {
+			allowed = c.leafReceiveAllowed(td)
+		} else {
+			allowed = c.leafSendAllowed(td)
+		}
+	} else if c.perms != nil && (c.perms.pub.allow != nil || c.perms.pub.deny != nil) && !c.pubAllowedFullCheck(dest, false, true) {
 		allowed = false
 	}
 	c.mu.Unlock()
@@ -541,7 +548,7 @@ func sample(sampling int) bool {
 	if sampling <= 0 || sampling >= 100 {
 		return true
 	}
-	return rand.Int31n(100) <= int32(sampling)
+	return rand.Int32N(100) <= int32(sampling)
 }
 
 // This function will return the header as a map (instead of http.Header because
@@ -549,9 +556,7 @@ func sample(sampling int) bool {
 // the headers have been lifted due to the presence of the external trace header
 // only.
 // Note that because of the traceParentHdr, the search is done in a case
-// insensitive way, but if the header is found, it is rewritten in lower case
-// as suggested by the spec, but also to make it easier to disable the header
-// when needed.
+// insensitive way. We used to rewrite it in lower case but no longer do since v2.14.
 func genHeaderMapIfTraceHeadersPresent(hdr []byte) (map[string][]string, bool) {
 
 	var (
@@ -578,51 +583,50 @@ func genHeaderMapIfTraceHeadersPresent(hdr []byte) (map[string][]string, bool) {
 		keyStart := i
 		key := hdr[keyStart : keyStart+del]
 		i += del + 1
+		for i < len(hdr) && (hdr[i] == ' ' || hdr[i] == '\t') {
+			i++
+		}
 		valStart := i
 		nl := bytes.Index(hdr[valStart:], crLFAsBytes)
 		if nl < 0 {
 			break
 		}
-		if len(key) > 0 {
-			val := bytes.Trim(hdr[valStart:valStart+nl], " \t")
+		valEnd := valStart + nl
+		for valEnd > valStart && (hdr[valEnd-1] == ' ' || hdr[valEnd-1] == '\t') {
+			valEnd--
+		}
+		val := hdr[valStart:valEnd]
+		if len(key) > 0 && len(val) > 0 {
 			vals = append(vals, val)
 
+			// We search for our special keys only if not already found.
+
 			// Check for the external trace header.
-			if bytes.EqualFold(key, traceParentHdrAsBytes) {
-				// Rewrite the header using lower case if needed.
-				if !bytes.Equal(key, traceParentHdrAsBytes) {
-					copy(hdr[keyStart:], traceParentHdrAsBytes)
-				}
+			// Search needs to be case insensitive.
+			if !traceParentHdrFound && bytes.EqualFold(key, traceParentHdrAsBytes) {
 				// We will now check if the value has sampling or not.
 				// TODO(ik): Not sure if this header can have multiple values
 				// or not, and if so, what would be the rule to check for
 				// sampling. What is done here is to check them all until we
 				// found one with sampling.
-				if !traceParentHdrFound {
-					tk := bytes.Split(val, dashAsBytes)
-					if len(tk) == 4 && len([]byte(tk[3])) == 2 {
-						if hexVal, err := strconv.ParseInt(bytesToString(tk[3]), 16, 8); err == nil {
-							if hexVal&0x1 == 0x1 {
-								traceParentHdrFound = true
-							}
+				tk := bytes.Split(val, dashAsBytes)
+				if len(tk) == 4 && len([]byte(tk[3])) == 2 {
+					if hexVal, err := strconv.ParseInt(bytesToString(tk[3]), 16, 8); err == nil {
+						if hexVal&0x1 == 0x1 {
+							traceParentHdrFound = true
 						}
 					}
 				}
-				// Add to the keys with the external trace header in lower case.
-				keys = append(keys, traceParentHdrAsBytes)
-			} else {
-				// Is the key the Nats-Trace-Dest header?
-				if bytes.EqualFold(key, traceDestHdrAsBytes) {
-					// This is the Nats-Trace-Dest header, check the value to see
-					// if it indicates that the trace was disabled.
-					if bytes.Equal(val, traceDestDisabledAsBytes) {
-						return nil, false
-					}
-					traceDestHdrFound = true
+			} else if !traceDestHdrFound && bytes.Equal(key, traceDestHdrAsBytes) {
+				// This is the Nats-Trace-Dest header, check the value to see
+				// if it indicates that the trace was disabled.
+				if bytes.Equal(val, traceDestDisabledAsBytes) {
+					return nil, false
 				}
-				// Add to the keys and preserve the key's case
-				keys = append(keys, key)
+				traceDestHdrFound = true
 			}
+			// Add to the keys and preserve the key's case
+			keys = append(keys, key)
 		}
 		i += nl + 2
 	}

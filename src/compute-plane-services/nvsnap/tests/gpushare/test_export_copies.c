@@ -68,9 +68,9 @@ static void child(int cmd, int rep)
         char r = 0;
         if (op == 's') {
             CUmemAllocationProp p = { .type = CU_MEM_ALLOCATION_TYPE_PINNED,
-                .location = { CU_MEM_LOCATION_TYPE_DEVICE, 0 },
+                .location = { .type = CU_MEM_LOCATION_TYPE_DEVICE, .id = 0 },
                 .requestedHandleTypes = CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR };
-            CUmemAccessDesc a = { { CU_MEM_LOCATION_TYPE_DEVICE, 0 }, CU_MEM_ACCESS_FLAGS_PROT_READWRITE };
+            CUmemAccessDesc a = { { .type = CU_MEM_LOCATION_TYPE_DEVICE, .id = 0 }, CU_MEM_ACCESS_FLAGS_PROT_READWRITE };
             CK(cuInit(0));
             CK(cuDeviceGet(&d, 0));
             CK(cuDevicePrimaryCtxRetain(&ctx, d));

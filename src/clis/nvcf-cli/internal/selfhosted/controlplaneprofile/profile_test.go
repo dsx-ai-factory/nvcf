@@ -18,12 +18,84 @@ limitations under the License.
 package controlplaneprofile
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestProfileRejectsEmptyInputAndMissingSchema(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		input string
+		want  []string
+	}{
+		{name: "empty", want: []string{"file: required"}},
+		{name: "whitespace", input: " \n\t", want: []string{"file: required"}},
+		{name: "missing schema", input: "{}", want: []string{"apiVersion: required", "kind: required"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := ParseAndValidate([]byte(tc.input), ValidateOptions{})
+			require.Nil(t, got)
+			var validation *ValidationError
+			require.ErrorAs(t, err, &validation)
+			for _, want := range tc.want {
+				assert.Contains(t, validation.Problems, want)
+			}
+		})
+	}
+	assert.EqualError(t, &ValidationError{}, "invalid control-plane profile")
+}
+
+func TestProfileSummaryDistinguishesMissingEndpointScopes(t *testing.T) {
+	result := ValidationResult{InClusterUsable: true}
+	assert.Equal(t, "endpoint scopes:\n  in-cluster: usable\n  compute-reachable: not present", result.Summary())
+	result = ValidationResult{ComputeReachableUsable: true}
+	assert.Equal(t, "endpoint scopes:\n  in-cluster: not present\n  compute-reachable: usable", result.Summary())
+}
+
+func TestProfileWriteFileReportsFilesystemErrors(t *testing.T) {
+	for _, mode := range []string{"parent is a file", "destination is a directory"} {
+		t.Run(mode, func(t *testing.T) {
+			dir := t.TempDir()
+			path := dir
+			wantPath := dir
+			if mode == "parent is a file" {
+				path = filepath.Join(dir, "parent")
+				require.NoError(t, os.WriteFile(path, []byte("keep"), 0o600))
+				wantPath = path
+				path = filepath.Join(path, "profile.yaml")
+			}
+			err := WriteFile(path, ControlPlaneProfile{})
+			var pathError *os.PathError
+			require.ErrorAs(t, err, &pathError)
+			assert.ErrorContains(t, err, wantPath)
+		})
+	}
+}
+
+func TestProfileTrustRejectsMissingBundleAndMalformedFingerprint(t *testing.T) {
+	_, err := ParseAndValidate(profileWithTrust(t,
+		ManagementTLS{TrustMode: TrustModeBundle}, TransportTLS{}), ValidateOptions{})
+	require.ErrorContains(t, err, "managementTls.caBundlePem: required when trustMode=bundle")
+	_, err = ParseAndValidate(profileWithTrust(t, ManagementTLS{TrustMode: TrustModeSystem},
+		TransportTLS{TrustMode: TrustModeBundle, TrustBundlePEM: trustTestCertPEM(t), TrustBundleFingerprint: "not-a-fingerprint"}), ValidateOptions{})
+	require.ErrorContains(t, err, "transportTls.trustBundleFingerprint: must match")
+}
+
+func TestCertificateValidationRejectsEmptyAndInvalidDER(t *testing.T) {
+	for _, tc := range []struct{ name, pem, want string }{
+		{name: "no blocks", pem: " \n\t", want: "no PEM CERTIFICATE blocks found"},
+		{name: "invalid DER", pem: "-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----\n", want: "unparseable CERTIFICATE block"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.ErrorContains(t, assertCertificatesOnly(tc.pem), tc.want)
+		})
+	}
+}
 
 func TestValidateAcceptsCompleteControlPlaneProfile(t *testing.T) {
 	result, err := ParseAndValidate([]byte(validControlPlaneProfileYAML()), ValidateOptions{Require: RequireBoth})
@@ -184,4 +256,74 @@ controlPlane:
     llm:
       requestRouterAddress: llm-request-router.nvcf-cp.internal:50071
 `
+}
+
+func TestEndpointValidationRejectsUnsupportedOrIncompleteAddresses(t *testing.T) {
+	for _, row := range []struct {
+		name, value string
+		required    bool
+		validate    func(func(string, string), string, string, bool)
+		invalid     bool
+	}{
+		{"HTTP required", "", true, validateHTTPURL, true},
+		{"HTTP optional", "", false, validateHTTPURL, false},
+		{"HTTP invalid", "://invalid", true, validateHTTPURL, true},
+		{"HTTP scheme", "ftp://example.test", true, validateHTTPURL, true},
+		{"NATS required", "", true, validateNATSURL, true},
+		{"NATS optional", "", false, validateNATSURL, false},
+		{"NATS invalid", "relative", true, validateNATSURL, true},
+		{"NATS scheme", "http://example.test", true, validateNATSURL, true},
+		{"GRPC required", "", true, validateGRPCAddress, true},
+		{"GRPC optional", "", false, validateGRPCAddress, false},
+		{"GRPC invalid URL", "grpc://%", true, validateGRPCAddress, true},
+		{"GRPC missing host", "grpc:///relative", true, validateGRPCAddress, true},
+		{"GRPC scheme", "http://example.test", true, validateGRPCAddress, true},
+		{"GRPC missing port", "example.test", true, validateGRPCAddress, true},
+		{"GRPC URL", "grpcs://example.test:443", true, validateGRPCAddress, false},
+		{"GRPC host port", "example.test:443", true, validateGRPCAddress, false},
+		{"Host required", "", true, validateHost, true},
+		{"Host optional", "", false, validateHost, false},
+		{"Host URL", "https://example.test", true, validateHost, true},
+		{"Host whitespace", "invalid host", true, validateHost, true},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			var issues []string
+			row.validate(func(field, issue string) { assert.Equal(t, "fixture", field); issues = append(issues, issue) }, "fixture", row.value, row.required)
+			assert.Equal(t, row.invalid, len(issues) > 0, issues)
+		})
+	}
+}
+
+func TestTransportTrustConfigurationValidationBranches(t *testing.T) {
+	for _, row := range []struct {
+		name    string
+		tls     TransportTLS
+		invalid bool
+	}{
+		{"empty", TransportTLS{}, false},
+		{"unknown", TransportTLS{TrustMode: "unknown"}, true},
+		{"system fingerprint", TransportTLS{TrustMode: TrustModeSystem, TrustBundleFingerprint: "fixture"}, true},
+		{"system PEM", TransportTLS{TrustMode: TrustModeSystem, TrustBundlePEM: "fixture"}, true},
+		{"bundle empty", TransportTLS{TrustMode: TrustModeBundle}, true},
+		{"bundle invalid PEM", TransportTLS{TrustMode: TrustModeBundle, TrustBundlePEM: "invalid PEM"}, true},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			v := &validator{doc: ControlPlaneProfile{TransportTLS: row.tls}}
+			v.validateTransportTLS()
+			assert.Equal(t, row.invalid, len(v.problems) > 0, v.problems)
+		})
+	}
+	v := &validator{doc: ControlPlaneProfile{APIVersion: "unsupported", Kind: "unsupported"}}
+	v.validateTopLevel()
+	assert.Contains(t, strings.Join(v.problems, "\n"), "apiVersion")
+	assert.Contains(t, strings.Join(v.problems, "\n"), "kind")
+}
+
+func TestGatewayHostValidationIgnoresInvalidURLsAndEmptyHost(t *testing.T) {
+	require.False(t, isNoDNSGatewayHost(""))
+	for _, raw := range []string{"%", "relative-path"} {
+		called := false
+		requireHostForGatewayURL(func(string, string) { called = true }, "url", raw, "http://gateway", "host", "")
+		require.False(t, called)
+	}
 }

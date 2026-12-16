@@ -28,7 +28,6 @@ package agent
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -44,6 +43,8 @@ import (
 
 	"github.com/sirupsen/logrus"
 
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/toollog"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 )
 
@@ -82,6 +83,18 @@ type GPUShareInfo struct {
 	// LibPath is where the processes mapped the shim from; a placeholder
 	// must provide the same file at the same path.
 	LibPath string `json:"libPath"`
+	// ModelExpress: the capture paused ModelExpress in PIDs (mx-pause); a
+	// restore resumes it once their GPU launches run (gpushare_mx.go).
+	ModelExpress bool `json:"modelExpress,omitempty"`
+	// NIXL: the capture paused the NIXL KV connector in PIDs (nixl-pause);
+	// a restore resumes it, and fails if it cannot (gpushare_nixl.go).
+	NIXL bool `json:"nixl,omitempty"`
+	// NIXLPIDs are the pids among PIDs whose connector the pause released
+	// (every pid but those that answered "ok no ..."). A resume addresses
+	// each of them, with or without a control socket then, and fails
+	// unless each answers ok. Empty in a checkpoint from before it was
+	// recorded: the resume then addresses the pids with a socket.
+	NIXLPIDs []int `json:"nixlPIDs,omitempty"`
 }
 
 // gpushareProc is what the dump needs to know about one process.
@@ -230,18 +243,7 @@ func gpushareToolEnv(ctx context.Context, hostPID int, env []string, timeout tim
 	cmd := exec.CommandContext(cctx, "nsenter", nsArgs...) //nolint:gosec // fixed binary; args are descriptors and tool verbs built here
 	cmd.ExtraFiles = files
 	cmd.Env = append([]string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "HOME=/root"}, env...)
-	// nsenter -p forks the tool: a deadline or a cancel must stop the tool
-	// itself, not leave it running unseen behind a killed nsenter.
-	killGroupOnCancel(cmd)
-	// Stdout only is returned (the GPU map is read from it); stderr joins
-	// it in the error so a failure carries the tool's own explanation.
-	var out, errOut bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &out, &errOut
-	if err := cmd.Run(); err != nil {
-		return out.String(), fmt.Errorf("%s %s: %w (output: %s)", gpushareToolName, strings.Join(args, " "), err,
-			lastLines(out.String()+errOut.String(), 8))
-	}
-	return out.String(), nil
+	return runTool(ctx, cmd, args)
 }
 
 // killGroupOnCancel makes the cancel of cmd's context (a deadline, a
@@ -269,7 +271,12 @@ var gpushareToolRun = gpushareToolEnv
 // the caller a source to resume. A suspend whose outcome is not known is
 // reported as errSourceLeftSuspended, not as suspended: resuming a source
 // in an unknown state could do more harm than replacing it.
-func gpushareSuspend(ctx context.Context, hostPID int, pids []int, fabricDir string, log *logrus.Entry) (gpus string, suspended bool, err error) {
+//
+// syncOpen, with fabricDir, is the --sync-open of the suspend's own
+// rollback (syncOpenFor): rolled back after a release, the source holds
+// its GPU launches until every node has resumed, as its in-place resume
+// would.
+func gpushareSuspend(ctx context.Context, hostPID int, pids []int, fabricDir string, syncOpen time.Duration, log *logrus.Entry) (gpus string, suspended bool, err error) {
 	store := GPUShareStoreInContainer
 	gpus, err = gpushareToolRun(ctx, hostPID, podGPUEnv(hostPID), time.Minute, "gpus")
 	if err != nil {
@@ -279,19 +286,23 @@ func gpushareSuspend(ctx context.Context, hostPID int, pids []int, fabricDir str
 	// exists, while a subdirectory would have to be created inside the
 	// workload's mount namespace, which the agent cannot do through
 	// /proc/<pid>/root (and the tool does not create --ckpt-dir).
-	args := gpushareSuspendArgs(store, fabricDir, pids)
+	args := gpushareSuspendArgs(store, fabricDir, syncOpen, pids)
 	t0 := time.Now()
 	// The suspend runs to its end even when the capture is cancelled (its
 	// client went away, the group's driver timed out): killed half-way, it
 	// would leave the source in a state nothing records. nsenter forks the
 	// tool, so a cancel would kill only nsenter and lose the tool's result.
-	out, err := gpushareToolRun(context.WithoutCancel(ctx), hostPID, nil, 30*time.Minute, args...)
-	if err != nil {
+	_, err = gpushareToolRun(context.WithoutCancel(ctx), hostPID, nil, 30*time.Minute, args...)
+	// A suspend that exited 0 finished, however much it printed: only the
+	// log line below reads its stdout.
+	if err != nil && !errors.Is(err, errToolStdoutCut) {
 		return "", false, suspendFailure(err)
 	}
 	log.WithFields(logrus.Fields{"pids": pids, "duration": time.Since(t0).Round(time.Millisecond).String()}).
-		Info("gpushare: suspended " + lastLines(out, 1))
-	if _, err := gpushareToolRun(ctx, hostPID, nil, 2*time.Minute, append([]string{"stop"}, intsToStrings(pids)...)...); err != nil {
+		Info("gpushare: suspended")
+	// A stop reads no result from stdout either: one that exited 0
+	// finished, however much it printed.
+	if _, err := gpushareToolRun(ctx, hostPID, nil, 2*time.Minute, append([]string{"stop"}, intsToStrings(pids)...)...); err != nil && !errors.Is(err, errToolStdoutCut) {
 		return "", true, err
 	}
 	return gpus, true, nil
@@ -301,30 +312,46 @@ func gpushareSuspend(ctx context.Context, hostPID int, pids []int, fabricDir str
 // its rollback did too (nvsnap-gpu-suspend.c, undo).
 const suspendRollbackFailed = "suspend failed and so did the rollback"
 
-// suspendFailure is how a failed suspend left the source. The tool rolls
-// back on any failure, so a suspend that exited left the workload as it
-// was, unless the tool says its rollback failed. A suspend that did not
-// exit (it timed out and was killed) left it in a state nobody knows. A
-// tool that never started changed nothing.
+// suspendFailure is how a failed suspend left the source. A suspend that
+// did not exit (it timed out and was killed) left it in a state nobody
+// knows. One that exited says how it left the source in its result line:
+// "resumed" (rolled back, or never touched) or another state, which the
+// caller replaces; an unreadable line is an unknown state, replaced too.
+// A tool without the line rolls back on any failure, so it left the
+// workload as it was unless its text says its rollback failed. A tool
+// that never started changed nothing.
 func suspendFailure(err error) error {
 	var ee *exec.ExitError
-	switch {
-	case !errors.As(err, &ee):
-		return err
-	case !ee.Exited():
+	hasExitErr := errors.As(err, &ee)
+	if hasExitErr && !ee.Exited() {
 		return fmt.Errorf("%w: the suspend did not finish: %w", errSourceLeftSuspended, err)
-	case strings.Contains(err.Error(), suspendRollbackFailed):
-		return fmt.Errorf("%w: the suspend's rollback failed: %w", errSourceLeftSuspended, err)
-	default:
-		return err
 	}
+	if res := sourceFromResult(err); res != nil {
+		return res
+	}
+	if hasExitErr && rollbackFailed(err) {
+		return fmt.Errorf("%w: the suspend's rollback failed: %w", errSourceLeftSuspended, err)
+	}
+	return err
+}
+
+// rollbackFailed is whether a failed suspend's output says its rollback
+// failed (the catalogue's GPUSHARE_ROLLBACK_FAILED), or could have: an
+// output whose middle was dropped may have held the warning there, and a
+// source taken as rolled back when it was not stays stuck, so it is
+// replaced (fail safe).
+func rollbackFailed(err error) bool {
+	return errorHasToolCode(err, codeRollbackFailed) || toolOutputDropped(err)
 }
 
 // gpushareResume restores the driver state of pids, loads their saved GPU
 // memory, re-creates the shared mappings and lets them run. gpuMap, when
-// set, maps the capture's GPUs onto the ones visible here.
-func gpushareResume(ctx context.Context, hostPID int, pids []int, gpuMap, fabricDir string, log *logrus.Entry) error {
-	_, err := gpushareResumeWithGPUsOf(ctx, hostPID, hostPID, pids, gpuMap, fabricDir, false, 0, log)
+// set, maps the capture's GPUs onto the ones visible here. syncOpen, with
+// fabricDir, holds their GPU launches until every node of the instance has
+// resumed, waiting at most syncOpen for the driver's verdict (--sync-open;
+// fabricOpener). Zero: they go through at once, as before.
+func gpushareResume(ctx context.Context, hostPID int, pids []int, gpuMap, fabricDir string, syncOpen time.Duration, log *logrus.Entry) error {
+	_, err := gpushareResumeWithGPUsOf(ctx, hostPID, hostPID, pids, gpuMap, fabricDir, false, syncOpen, 0, log)
 	return err
 }
 
@@ -337,7 +364,7 @@ func gpushareResume(ctx context.Context, hostPID int, pids []int, gpuMap, fabric
 // when set, is the CLOCK_MONOTONIC their dump recorded: the tool thaws them
 // only once their clocks have reached it (restore_clock_gpu.go); it
 // returns how long the tool waited for that.
-func gpushareResumeWithGPUsOf(ctx context.Context, hostPID, gpusPID int, pids []int, gpuMap, fabricDir string, holdGate bool, clockAt int64, log *logrus.Entry) (time.Duration, error) {
+func gpushareResumeWithGPUsOf(ctx context.Context, hostPID, gpusPID int, pids []int, gpuMap, fabricDir string, holdGate bool, syncOpen time.Duration, clockAt int64, log *logrus.Entry) (time.Duration, error) {
 	env := podGPUEnv(gpusPID)
 	if env == nil && gpusPID != hostPID {
 		// No UUIDs in NVIDIA_VISIBLE_DEVICES (GPUs given as device nodes,
@@ -351,18 +378,22 @@ func gpushareResumeWithGPUsOf(ctx context.Context, hostPID, gpusPID int, pids []
 		env = cudaVisibleEnv(gpus)
 	}
 	env = append(env, resumeDiagEnv()...)
-	args := gpushareResumeArgs(gpuMap, fabricDir, holdGate, clockAt, pids)
+	args := gpushareResumeArgs(gpuMap, fabricDir, holdGate, syncOpen, clockAt, pids)
 	t0 := time.Now()
-	out, err := gpushareToolEnv(ctx, hostPID, env, gpushareResumeDeadline, args...)
+	out, err := gpushareToolRun(ctx, hostPID, env, gpushareResumeDeadline, args...)
 	if err != nil {
 		return 0, err
 	}
 	log.WithFields(logrus.Fields{"pids": pids, "duration": time.Since(t0).Round(time.Millisecond).String()}).
-		Info("gpushare: resumed " + lastLines(out, 1))
-	// Each pid's remap reply: what it remapped, and where the time went
-	// (host register, imports, map, multicast).
-	for _, l := range remapReplies(out) {
-		log.Info("gpushare: " + l)
+		Info("gpushare: resumed")
+	if err := resumeOutputErr(ctx, out); err != nil {
+		return 0, err
+	}
+	// Each pid's remap reply: what it remapped, and in how long (the
+	// tool log of a failure has the rest).
+	for _, r := range remapReplies(out) {
+		log.WithFields(logrus.Fields{"pid": r.pid, "mappings": r.mappings, "hostBuffers": r.hostBuffers, "seconds": r.seconds}).
+			Info("gpushare: remapped")
 	}
 	if clockAt <= 0 {
 		return 0, nil
@@ -370,30 +401,34 @@ func gpushareResumeWithGPUsOf(ctx context.Context, hostPID, gpusPID int, pids []
 	// Each pid's distance from the dumped clock when it was thawed:
 	// "behind" means it waited for it, "past" that the restore overran its
 	// clock budget (restore_clock_gpu.go).
-	for _, l := range strings.Split(out, "\n") {
-		if clockLine.MatchString(l) {
-			log.Info("gpushare: " + strings.TrimSpace(l))
-		}
+	for _, m := range clockLine.FindAllStringSubmatch(out, -1) {
+		log.WithFields(logrus.Fields{"pid": m[1], "seconds": m[2], "clock": m[3]}).Info("gpushare: thawed against the dumped clock")
 	}
 	return clockWaited(out), nil
 }
 
-// remapLine is the tool's report of one pid's reply to remap.
-var remapLine = regexp.MustCompile(`^pid=\d+ remap `)
+// remapLine is the tool's report of one pid's reply to remap: its
+// numbers are what the agent logs of it.
+var remapLine = regexp.MustCompile(`^pid=(\d+) remap \S+ ok remapped (\d+) mapping\(s\)(?:, (\d+) host buffer\(s\))?(?: in ([0-9.]+)s)?`)
 
-// remapReplies returns the remap reply lines of a resume's output, whole.
-func remapReplies(out string) []string {
-	var lines []string
+// remapReply is the numbers of a remap reply.
+type remapReply struct {
+	pid, mappings, hostBuffers, seconds string
+}
+
+// remapReplies returns the numbers of a resume's remap replies.
+func remapReplies(out string) []remapReply {
+	var r []remapReply
 	for _, l := range strings.Split(out, "\n") {
-		if l = strings.TrimSpace(l); remapLine.MatchString(l) {
-			lines = append(lines, l)
+		if m := remapLine.FindStringSubmatch(strings.TrimSpace(l)); m != nil {
+			r = append(r, remapReply{pid: m[1], mappings: m[2], hostBuffers: m[3], seconds: m[4]})
 		}
 	}
-	return lines
+	return r
 }
 
 // clockLine is the tool's report of a pid's clock at its thaw.
-var clockLine = regexp.MustCompile(`pid=\d+ clock ([0-9.]+)s (behind|past) the dump`)
+var clockLine = regexp.MustCompile(`pid=(\d+) clock ([0-9.]+)s (behind|past) the dump`)
 
 // clockWaited is how long a resume waited for the dumped clock: the
 // largest "behind" of its pids (they wait one after another, so the first
@@ -401,28 +436,72 @@ var clockLine = regexp.MustCompile(`pid=\d+ clock ([0-9.]+)s (behind|past) the d
 func clockWaited(out string) time.Duration {
 	var w time.Duration
 	for _, m := range clockLine.FindAllStringSubmatch(out, -1) {
-		if m[2] != "behind" {
+		if m[3] != "behind" {
 			continue
 		}
-		if s, err := strconv.ParseFloat(m[1], 64); err == nil && time.Duration(s*float64(time.Second)) > w {
+		if s, err := strconv.ParseFloat(m[2], 64); err == nil && time.Duration(s*float64(time.Second)) > w {
 			w = time.Duration(s * float64(time.Second))
 		}
 	}
 	return w
 }
 
+// gpushareQuiesceTimeout is how long a suspend tries to quiesce the GPU
+// work of every pid (and, in a group, of every node) before it gives up
+// and rolls back. The tool measures it in wall-clock time; across nodes the
+// vote driver ends the session at it (driveFabric VoteDeadline). An
+// attempt that finds a pid busy takes about 2 to 4 s (the library waits
+// 2 s for the work to drain, then the nodes vote), so this is 30 to 60
+// attempts.
+const gpushareQuiesceTimeout = 2 * time.Minute
+
 // gpushareSuspendArgs builds the suspend command line. fabricDir, when set,
-// joins a multi-node session (--fabric-map, see gpushare_fabric.go).
-func gpushareSuspendArgs(store, fabricDir string, pids []int) []string {
-	args := []string{"--timeout-ms", "120000", "--store", store, "--ckpt-dir", store}
+// joins a multi-node session (--fabric-map, see gpushare_fabric.go);
+// syncOpen goes with it only (see gpushareSuspend).
+func gpushareSuspendArgs(store, fabricDir string, syncOpen time.Duration, pids []int) []string {
+	args := []string{"--timeout-ms", strconv.FormatInt(gpushareQuiesceTimeout.Milliseconds(), 10), "--store", store, "--ckpt-dir", store}
 	if fabricDir != "" {
 		args = append(args, "--fabric-map", fabricDir)
+		if syncOpen > 0 {
+			args = append(args, "--sync-open", strconv.FormatInt(syncOpen.Milliseconds(), 10))
+		}
 	}
 	return append(append(args, "suspend"), intsToStrings(pids)...)
 }
 
-// gpushareResumeArgs builds the resume command line.
-func gpushareResumeArgs(gpuMap, fabricDir string, holdGate bool, clockAt int64, pids []int) []string {
+// gpushareSyncOpenWait is how long a node's tool waits, resumed in place
+// with its GPU launches held, for the driver's open verdict: the driver's
+// deadline (fabricOpenDeadline) and a minute, so that the driver, not the
+// tool, ends the wait unless the driver is gone. Then it opens anyway.
+const gpushareSyncOpenWait = fabricOpenDeadline + time.Minute
+
+// gpushareSyncOpenSupported reports whether the GPU tool (its binary's
+// text) has --sync-open; a tool from before it would take the option for
+// its command. "" (the text could not be read) is false.
+func gpushareSyncOpenSupported(toolText string) bool {
+	return strings.Contains(toolText, "--sync-open")
+}
+
+// openUnsyncedText is what the tool prints when it let a node's GPU
+// launches through before every node reported resumed: the driver answered
+// "abort", or did not answer in time (nvsnap-gpu-suspend.c, open_synced).
+const openUnsyncedText = "GPU launches let through before every node resumed"
+
+// resumeOutputErr fails a resume whose tool let the GPU launches through
+// before every node had resumed. The workload runs, its gates open: a
+// stalled resume (it may hang on memory another node had not bound yet),
+// not a source left suspended.
+func resumeOutputErr(ctx context.Context, out string) error {
+	if !strings.Contains(out, openUnsyncedText) {
+		return nil
+	}
+	ref := toollog.WriteBytes(ctx, "resume", []byte(out))
+	return report.New(codeOpenUnsynced).WithRefs(ref).Wrap(errResumeStalled)
+}
+
+// gpushareResumeArgs builds the resume command line. syncOpen goes with
+// fabricDir only (see gpushareResume).
+func gpushareResumeArgs(gpuMap, fabricDir string, holdGate bool, syncOpen time.Duration, clockAt int64, pids []int) []string {
 	var args []string
 	if holdGate {
 		args = append(args, "--hold-gate")
@@ -435,6 +514,9 @@ func gpushareResumeArgs(gpuMap, fabricDir string, holdGate bool, clockAt int64, 
 	}
 	if fabricDir != "" {
 		args = append(args, "--fabric-map", fabricDir)
+		if syncOpen > 0 {
+			args = append(args, "--sync-open", strconv.FormatInt(syncOpen.Milliseconds(), 10))
+		}
 	}
 	return append(append(args, "resume"), intsToStrings(pids)...)
 }
@@ -455,12 +537,12 @@ func gpushareHoldGateSupported(toolText string) bool {
 // a capture made before the hold opened at resume, which open accepts.
 func gpushareOpen(ctx context.Context, hostPID int, pids []int, log *logrus.Entry) error {
 	t0 := time.Now()
-	out, err := gpushareTool(ctx, hostPID, 2*time.Minute, append([]string{"open"}, intsToStrings(pids)...)...)
+	_, err := gpushareTool(ctx, hostPID, 2*time.Minute, append([]string{"open"}, intsToStrings(pids)...)...)
 	if err != nil {
 		return err
 	}
 	log.WithFields(logrus.Fields{"pids": pids, "duration": time.Since(t0).Round(time.Millisecond).String()}).
-		Info("gpushare: opened " + lastLines(out, 1))
+		Info("gpushare: opened")
 	return nil
 }
 
@@ -474,7 +556,8 @@ func openHeldGPUOnUnlock(session, verdict string, err error, open func() error) 
 		return err
 	}
 	if verdict != fabricVerdictUnlock {
-		return fmt.Errorf("criu-v2: group restore %s aborted: another pod of the instance failed to restore; this pod stays locked, its GPU launches held, until it is deleted", session)
+		return report.New(codeGroupAborted, report.Msg("criu-v2: group restore"), report.Name(session),
+			report.Msg("aborted: another pod of the instance failed to restore; this pod stays locked, its GPU launches held, until it is deleted"))
 	}
 	if err := open(); err != nil {
 		return fmt.Errorf("gpushare open: %w", err)
@@ -490,12 +573,16 @@ func intsToStrings(v []int) []string {
 	return out
 }
 
-func lastLines(s string, n int) string {
-	lines := strings.Split(strings.TrimRight(s, "\n"), "\n")
-	if len(lines) > n {
-		lines = lines[len(lines)-n:]
+// fromLineStart is b from the first line that starts in it, "" when none
+// does. b is a file's end as cut from it, with the byte before the cut
+// (b[0]): a line starts in b only after a newline.
+func fromLineStart[T ~string | ~[]byte](b T) T {
+	for i := 0; i < len(b); i++ {
+		if b[i] == '\n' {
+			return b[i+1:]
+		}
 	}
-	return strings.Join(lines, " | ")
+	return b[len(b):]
 }
 
 // gpushareRestoreMounts returns the extra volumeMounts and volumes (YAML,

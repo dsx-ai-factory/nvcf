@@ -177,12 +177,11 @@ struct TunnelResponse {
     body: Vec<u8>,
 }
 
-const RETRY_CONTROL_REQUEST_HEADERS: [&str; 5] = [
+const RETRY_CONTROL_REQUEST_HEADERS: [&str; 4] = [
     "x-stargate-upstream-retryable",
     "x-stargate-retryable",
     "x-stargate-retry-reason",
     "x-stargate-retry-after-ms",
-    "x-vendor-retryable",
 ];
 const TEST_ADMITTED_MODELS: [&str; 11] = [
     "model-a",
@@ -437,10 +436,6 @@ fn reverse_tunnel_app_from_config_preserves_forwarding_settings() {
 #[test]
 fn pylon_request_header_filter_strips_tunnel_headers_case_insensitively()
 -> std::result::Result<(), reqwest::header::InvalidHeaderName> {
-    let retry = PylonRetryConfig {
-        upstream_retry_header: HeaderName::from_static("x-vendor-retryable"),
-        ..PylonRetryConfig::default()
-    };
     for name in [
         "Connection",
         "Proxy-Connection",
@@ -454,10 +449,9 @@ fn pylon_request_header_filter_strips_tunnel_headers_case_insensitively()
     .into_iter()
     .chain(RETRY_CONTROL_REQUEST_HEADERS)
     {
-        assert!(!should_forward_header(
-            &HeaderName::from_bytes(name.as_bytes())?,
-            &retry
-        ));
+        assert!(!should_forward_header(&HeaderName::from_bytes(
+            name.as_bytes()
+        )?));
     }
     for name in [
         "X-Request-Id",
@@ -465,7 +459,7 @@ fn pylon_request_header_filter_strips_tunnel_headers_case_insensitively()
         "X-Vendor-Test",
     ] {
         assert!(
-            should_forward_header(&HeaderName::from_bytes(name.as_bytes())?, &retry),
+            should_forward_header(&HeaderName::from_bytes(name.as_bytes())?),
             "{name} must reach the backend"
         );
     }
@@ -555,18 +549,14 @@ fn pylon_otel_parent_attribute_uses_traceparent_header() {
 #[test]
 fn pylon_response_header_filter_strips_internal_headers_case_insensitively()
 -> std::result::Result<(), reqwest::header::InvalidHeaderName> {
-    let retry = PylonRetryConfig::default();
-
     for name in [b"Connection".as_slice(), b"X-Stargate-Retryable"] {
-        assert!(!should_forward_response_header(
-            &HeaderName::from_bytes(name)?,
-            &retry,
-        ));
+        assert!(!should_forward_response_header(&HeaderName::from_bytes(
+            name
+        )?));
     }
-    assert!(should_forward_response_header(
-        &HeaderName::from_bytes(b"X-Kv-Cache-Hit")?,
-        &retry,
-    ));
+    assert!(should_forward_response_header(&HeaderName::from_bytes(
+        b"X-Kv-Cache-Hit"
+    )?));
     Ok(())
 }
 
@@ -1624,8 +1614,7 @@ async fn quic_tunnel_forwards_to_http_backend() {
                 sse
             }),
         );
-    let (mut config, _metrics) = metered_test_tunnel_config_for(app).await;
-    config.forwarding.retry.upstream_retry_header = HeaderName::from_static("x-vendor-retryable");
+    let (config, _metrics) = metered_test_tunnel_config_for(app).await;
     let mut tunnel = RawTunnelTest::start(config).await;
 
     let mut headers =
@@ -1874,16 +1863,12 @@ async fn quic_tunnel_rejects_pending_generation_before_upstream() {
 }
 
 #[tokio::test]
-async fn quic_tunnel_marks_explicit_retryable_upstream_rejection() {
+async fn quic_tunnel_marks_listed_upstream_status_retryable() {
     let app = Router::new().route(
         "/v1/chat/completions",
         post(|_req: Request| async move {
             let mut response = Response::new(Body::from(r#"{"error":"queue full"}"#));
-            *response.status_mut() = StatusCode::TOO_MANY_REQUESTS;
-            response.headers_mut().insert(
-                HeaderName::from_static("x-stargate-upstream-retryable"),
-                HeaderValue::from_static("true"),
-            );
+            *response.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
             response
                 .headers_mut()
                 .insert(reqwest::header::RETRY_AFTER, HeaderValue::from_static("2"));
@@ -1901,18 +1886,18 @@ async fn quic_tunnel_marks_explicit_retryable_upstream_rejection() {
             br#"{"messages":[],"stream":true}"#,
         )
         .await;
-    let response = tunnel.response(StatusCode::TOO_MANY_REQUESTS).await;
+    let response = tunnel.response(StatusCode::SERVICE_UNAVAILABLE).await;
     assert_retry_metadata(
         &response.headers,
         true,
-        "upstream_admission_rejected",
+        "upstream_unavailable",
         Some("2000"),
     );
 
     let metrics = metrics_text(&metrics);
     assert_metric(
         &metrics,
-        r#"pylon_retryable_responses_total{inference_server_id="inst-a",reason="upstream_admission_rejected",status="429"} 1"#,
+        r#"pylon_retryable_responses_total{inference_server_id="inst-a",reason="upstream_unavailable",status="503"} 1"#,
     );
 }
 
@@ -2009,7 +1994,7 @@ async fn webtransport_tunnel_rejects_queue_estimate_mismatch_before_upstream() {
 }
 
 #[tokio::test]
-async fn quic_tunnel_strips_spoofed_retry_headers_without_upstream_signal() {
+async fn quic_tunnel_strips_spoofed_retry_headers_from_unlisted_status() {
     let app = Router::new().route(
         "/v1/chat/completions",
         post(|_req: Request| async move {
@@ -2049,7 +2034,7 @@ async fn quic_tunnel_strips_spoofed_retry_headers_without_upstream_signal() {
     let metrics = metrics_text(&metrics);
     assert_metric(
         &metrics,
-        r#"pylon_nonretryable_failures_total{inference_server_id="inst-a",reason="missing_upstream_retry_header"} 1"#,
+        r#"pylon_nonretryable_failures_total{inference_server_id="inst-a",reason="upstream_nonretryable_status"} 1"#,
     );
 }
 
@@ -2073,6 +2058,208 @@ async fn quic_tunnel_marks_local_connect_failure_nonretryable_by_default() {
         r#"pylon_nonretryable_failures_total{inference_server_id="inst-a",reason="local_connect_failure"} 1"#,
     )
     .await;
+}
+
+fn chat_redirect_app(status: StatusCode, location: Option<&str>) -> Router {
+    let location = location.map(|value| HeaderValue::from_str(value).unwrap());
+    Router::new().route(
+        "/v1/chat/completions",
+        post(move || async move {
+            let mut response = Response::new(Body::empty());
+            *response.status_mut() = status;
+            if let Some(location) = location {
+                response.headers_mut().insert("location", location);
+            }
+            response
+        }),
+    )
+}
+
+async fn assert_upstream_redirect_refused(app: Router, request_id: &str) {
+    let (config, metrics) = metered_test_tunnel_config_for(app).await;
+    let mut tunnel = RawTunnelTest::start(config).await;
+    tunnel
+        .send_json(
+            "/v1/chat/completions",
+            "model-a",
+            request_id,
+            br#"{"messages":[],"stream":true}"#,
+        )
+        .await;
+    let response = tunnel.response(StatusCode::BAD_GATEWAY).await;
+    assert!(
+        response.headers.get("location").is_none(),
+        "a refused redirect must not relay its Location"
+    );
+    assert_eq!(
+        response.headers["x-stargate-error-code"],
+        "upstream_redirect_refused"
+    );
+    assert_retry_metadata(&response.headers, false, "upstream_redirect_refused", None);
+    assert_problem_response(&response, 502, "Bad Gateway", "upstream redirect refused");
+    assert_metric(
+        &metrics_text(&metrics),
+        r#"pylon_nonretryable_failures_total{inference_server_id="inst-a",reason="upstream_redirect_refused"} 1"#,
+    );
+}
+
+#[tokio::test]
+async fn quic_tunnel_refuses_redirect_with_unparseable_location() {
+    // reqwest cannot resolve this Location, so it returns the 302 unchanged.
+    // A Go client would still follow it.
+    assert_upstream_redirect_refused(
+        chat_redirect_app(StatusCode::FOUND, Some("http://127.0.0.1:9000/a b")),
+        "req-redirect-unparseable",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn quic_tunnel_refuses_redirect_with_invalid_location_url() {
+    // This Location resolves as a URI reference but is not a valid URL, so
+    // reqwest fails the request with a builder error instead of a redirect error.
+    assert_upstream_redirect_refused(
+        chat_redirect_app(StatusCode::FOUND, Some("http://127.0.0.1:99999/a")),
+        "req-redirect-invalid-url",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn quic_tunnel_refuses_redirect_without_location() {
+    assert_upstream_redirect_refused(
+        chat_redirect_app(StatusCode::MOVED_PERMANENTLY, None),
+        "req-redirect-no-location",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn quic_tunnel_refuses_cross_origin_redirect() {
+    let other = crate::test_support::TestHttpServer::spawn(
+        Router::new().route("/v1/chat/completions", post(|| async { "other origin" })),
+    )
+    .await;
+    let target = format!("{}/v1/chat/completions", other.as_str());
+    assert_upstream_redirect_refused(
+        chat_redirect_app(StatusCode::TEMPORARY_REDIRECT, Some(&target)),
+        "req-redirect-cross-origin",
+    )
+    .await;
+    other.shutdown().await;
+}
+
+#[tokio::test]
+async fn quic_tunnel_refuses_redirects_past_the_limit() {
+    let app = Router::new()
+        .route(
+            "/v1/chat/completions",
+            post(|| async { axum::response::Redirect::temporary("/loop/0") }),
+        )
+        .route(
+            "/loop/{hop}",
+            post(
+                |axum::extract::Path(hop): axum::extract::Path<u32>| async move {
+                    axum::response::Redirect::temporary(&format!("/loop/{}", hop + 1))
+                },
+            ),
+        );
+    assert_upstream_redirect_refused(app, "req-redirect-loop").await;
+}
+
+#[tokio::test]
+async fn quic_tunnel_follows_same_origin_redirects_with_the_request_body() {
+    let app = Router::new()
+        .route(
+            "/v1/chat/completions",
+            post(|| async { axum::response::Redirect::temporary("/hop") }),
+        )
+        .route(
+            "/hop",
+            post(|| async { axum::response::Redirect::permanent("/final") }),
+        )
+        .route(
+            "/final",
+            post(|body: Bytes| async move {
+                if !body.windows(7).any(|window| window == b"keep-me") {
+                    return StatusCode::BAD_REQUEST.into_response();
+                }
+                axum::response::Sse::new(futures::stream::iter([
+                    Ok::<_, std::convert::Infallible>(Event::default().data(
+                        r#"{"object":"chat.completion.chunk","choices":[{"delta":{"content":"ok"}}]}"#,
+                    )),
+                    Ok(Event::default().data("[DONE]")),
+                ]))
+                .into_response()
+            }),
+        );
+    let (config, metrics) = metered_test_tunnel_config_for(app).await;
+    let mut tunnel = RawTunnelTest::start(config).await;
+    tunnel
+        .send_json(
+            "/v1/chat/completions",
+            "model-a",
+            "req-redirect-same-origin",
+            br#"{"messages":[],"stream":true,"marker":"keep-me"}"#,
+        )
+        .await;
+    let response = tunnel.response(StatusCode::OK).await;
+    let body = String::from_utf8(response.body).unwrap();
+    assert!(body.contains(r#""content":"ok""#), "body: {body}");
+    assert_no_metric(
+        &metrics_text(&metrics),
+        r#"reason="upstream_redirect_refused""#,
+    );
+}
+
+async fn relayed_location(status: StatusCode, request_id: &str) -> Option<HeaderValue> {
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(move || async move {
+            let mut response = Response::new(Body::from(r#"{"id":"created"}"#));
+            *response.status_mut() = status;
+            response
+                .headers_mut()
+                .insert("location", HeaderValue::from_static("/v1/items/created"));
+            response
+        }),
+    );
+    let mut tunnel = RawTunnelTest::start(test_tunnel_config_for(app).await).await;
+    tunnel
+        .send_json(
+            "/v1/chat/completions",
+            "model-a",
+            request_id,
+            br#"{"messages":[],"stream":true}"#,
+        )
+        .await;
+    let response = tunnel.response(status).await;
+    assert_eq!(response.body, br#"{"id":"created"}"#);
+    response.headers.get("location").cloned()
+}
+
+#[tokio::test]
+async fn quic_tunnel_relays_location_on_non_redirect_responses() {
+    for (status, request_id) in [
+        (StatusCode::CREATED, "req-location-201"),
+        (StatusCode::ACCEPTED, "req-location-202"),
+    ] {
+        assert_eq!(
+            relayed_location(status, request_id).await,
+            Some(HeaderValue::from_static("/v1/items/created")),
+            "{status}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn quic_tunnel_strips_location_from_relayed_3xx_responses() {
+    // 300 is not followed by clients or refused as a redirect, but a 3xx
+    // never carries a Location through the tunnel.
+    assert_eq!(
+        relayed_location(StatusCode::MULTIPLE_CHOICES, "req-location-300").await,
+        None
+    );
 }
 
 #[tokio::test]

@@ -34,6 +34,7 @@ import (
 	apiextfake "k8s.io/apiextensions-apiserver/pkg/client/clientset/clientset/fake"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes/fake"
 )
 
@@ -268,3 +269,53 @@ func TestWatchResources_StopsOnContextCancel(t *testing.T) {
 
 // ptrInt32 returns a pointer to v. Convenience for *int32 fields.
 func ptrInt32(v int32) *int32 { return &v }
+func TestWatchResourcesUpdateDeleteAndAllResourceDebouncers(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	kube := fake.NewSimpleClientset()
+	crds := apiextfake.NewSimpleClientset()
+	sink := &recordingSink{}
+	require.Error(t, WatchResources(ctx, kube, crds, []string{"fixture"}, 1, "fixture", nil))
+	require.Error(t, WatchResources(ctx, kube, crds, nil, 1, "fixture", sink))
+	done := make(chan error, 1)
+	go func() { done <- WatchResources(ctx, kube, crds, []string{"fixture"}, 1, "fixture", sink) }()
+	require.Eventually(t, func() bool { return len(sink.lastByResource()) == 5 }, 3*time.Second, 10*time.Millisecond)
+	// Create/update/delete through fake clients to exercise actual informer events.
+	ns, err := kube.CoreV1().Namespaces().Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "fixture"}}, metav1.CreateOptions{})
+	require.NoError(t, err)
+	ns.Labels = map[string]string{"fixture": "updated"}
+	_, err = kube.CoreV1().Namespaces().Update(ctx, ns, metav1.UpdateOptions{})
+	require.NoError(t, err)
+	_, err = kube.CoreV1().Namespaces().Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "outside"}}, metav1.CreateOptions{})
+	require.NoError(t, err)
+	_, err = kube.AppsV1().StatefulSets("fixture").Create(ctx, &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: "fixture"}}, metav1.CreateOptions{})
+	require.NoError(t, err)
+	_, err = kube.BatchV1().Jobs("fixture").Create(ctx, &batchv1.Job{ObjectMeta: metav1.ObjectMeta{Name: "fixture"}}, metav1.CreateOptions{})
+	require.NoError(t, err)
+	_, err = crds.ApiextensionsV1().CustomResourceDefinitions().Create(ctx, &apiextv1.CustomResourceDefinition{ObjectMeta: metav1.ObjectMeta{Name: "fixture"}}, metav1.CreateOptions{})
+	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		last := sink.lastByResource()
+		return last["namespaces"].Total == 1 && last["statefulsets"].Total == 1 && last["jobs"].Total == 1 && last["crds"].Total == 1
+	}, 3*time.Second, 20*time.Millisecond)
+	require.NoError(t, kube.CoreV1().Namespaces().Delete(ctx, "fixture", metav1.DeleteOptions{}))
+	require.Eventually(t, func() bool { return sink.lastByResource()["namespaces"].Total == 0 }, 3*time.Second, 20*time.Millisecond)
+	cancel()
+	require.ErrorIs(t, <-done, context.Canceled)
+}
+
+func TestWatcherIgnoresStatefulSetsAndJobsOutsideRequestedNamespace(t *testing.T) {
+	factory := informers.NewSharedInformerFactory(fake.NewSimpleClientset(), 0)
+	require.NoError(t, factory.Apps().V1().StatefulSets().Informer().GetIndexer().Add(&appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: "outside", Namespace: "other"}}))
+	require.NoError(t, factory.Batch().V1().Jobs().Informer().GetIndexer().Add(&batchv1.Job{ObjectMeta: metav1.ObjectMeta{Name: "outside", Namespace: "other"}}))
+	sink := &recordingSink{}
+	scope := map[string]bool{"fixture": true}
+	emitStatefulSetProgress(context.Background(), sink, 4, "fixture", factory, scope)
+	emitJobProgress(context.Background(), sink, 4, "fixture", factory, scope)
+	for _, event := range sink.snapshot() {
+		if progress, ok := event.(PhaseProgress); ok {
+			assert.Zero(t, progress.Total)
+			assert.Zero(t, progress.Done)
+		}
+	}
+}

@@ -24,7 +24,9 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -45,6 +47,90 @@ import (
 	"k8s.io/client-go/rest"
 	ktesting "k8s.io/client-go/testing"
 )
+
+type failingLogStreamBody struct{ closed *bool }
+
+func (b failingLogStreamBody) Read([]byte) (int, error) { return 0, io.ErrUnexpectedEOF }
+func (b failingLogStreamBody) Close() error             { *b.closed = true; return nil }
+
+func TestPodLogReadersPreserveOpenAndReadFailures(t *testing.T) {
+	for _, operation := range []struct {
+		name, namespace string
+		run             func(context.Context, kubernetes.Interface, string) (string, error)
+		wantCalls       int
+	}{
+		{name: "probe", namespace: inotifyProbeNamespace, run: fetchPodLogs, wantCalls: 1},
+		{name: "validator", namespace: clusterValidatorNamespace, run: fetchClusterValidatorLogs, wantCalls: 2},
+	} {
+		for _, failOpen := range []bool{false, true} {
+			t.Run(operation.name+fmt.Sprint(failOpen), func(t *testing.T) {
+				calls, closed := 0, false
+				transport := roundTripperFunc(func(request *http.Request) (*http.Response, error) {
+					calls++
+					response := &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Request: request}
+					if strings.HasSuffix(request.URL.Path, "/pods") {
+						response.Header.Set("Content-Type", "application/json")
+						response.Body = io.NopCloser(strings.NewReader(`{"apiVersion":"v1","kind":"PodList","items":[{"metadata":{"name":"fixture"}}]}`))
+						return response, nil
+					}
+					assert.Equal(t, "/api/v1/namespaces/"+operation.namespace+"/pods/fixture/log", request.URL.Path)
+					if failOpen {
+						response.StatusCode = http.StatusForbidden
+						response.Header.Set("Content-Type", "application/json")
+						response.Body = io.NopCloser(strings.NewReader(`{"kind":"Status","apiVersion":"v1","status":"Failure","reason":"Forbidden","message":"fixture denied","code":403}`))
+					} else {
+						response.Body = failingLogStreamBody{closed: &closed}
+					}
+					return response, nil
+				})
+				client, err := kubernetes.NewForConfigAndClient(&rest.Config{Host: "http://api.example.invalid"}, &http.Client{Transport: transport})
+				require.NoError(t, err)
+				_, err = operation.run(context.Background(), client, "fixture")
+				if failOpen {
+					require.True(t, apierrors.IsForbidden(err), "%v", err)
+					assert.ErrorContains(t, err, "open log stream")
+				} else {
+					require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+					assert.True(t, closed)
+				}
+				assert.Equal(t, operation.wantCalls, calls)
+			})
+		}
+	}
+}
+
+func TestProbeWaitReportsGetFailureAndFailedPod(t *testing.T) {
+	for _, failGet := range []bool{false, true} {
+		t.Run(fmt.Sprint(failGet), func(t *testing.T) {
+			client := fake.NewSimpleClientset(&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "fixture", Namespace: inotifyProbeNamespace}, Status: corev1.PodStatus{Phase: corev1.PodFailed, Message: "fixture failed"}})
+			cause := errors.New("fixture pod read denied")
+			if failGet {
+				client.PrependReactor("get", "pods", func(ktesting.Action) (bool, runtime.Object, error) { return true, nil, cause })
+			}
+			err := waitForPodTerminal(context.Background(), client, "fixture")
+			if failGet {
+				require.ErrorIs(t, err, cause)
+			} else {
+				require.ErrorContains(t, err, "probe pod fixture failed")
+			}
+		})
+	}
+}
+
+func TestProbePodDeletionRemainsBestEffort(t *testing.T) {
+	client := fake.NewSimpleClientset()
+	calls := 0
+	client.PrependReactor("delete", "pods", func(action ktesting.Action) (bool, runtime.Object, error) {
+		calls++
+		options := action.(ktesting.DeleteAction).GetDeleteOptions()
+		if assert.NotNil(t, options.Preconditions) {
+			assert.Equal(t, types.UID("fixture-uid"), *options.Preconditions.UID)
+		}
+		return true, nil, errors.New("fixture deletion denied")
+	})
+	deleteProbePod(context.Background(), client, &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "fixture", Namespace: inotifyProbeNamespace, UID: types.UID("fixture-uid")}})
+	assert.Equal(t, 1, calls)
+}
 
 // fakeNode is a minimal corev1.Node for the fake clientset's tracker.
 func fakeNode(name string) *corev1.Node {
@@ -682,4 +768,51 @@ func TestInotifyProbeMemory_CarriesEachOutcomeToTheNextPoll(t *testing.T) {
 	assert.False(t, got["own"].OutOfBudget)
 	assert.False(t, got["cut"].OutOfBudget, "stopped part way again although it went first")
 	assert.True(t, got["unreached"].OutOfBudget, "still never reached")
+}
+func TestNodeProbeAndValidatorFactoriesLocalKubeconfig(t *testing.T) {
+	for _, invalid := range []bool{false, true} {
+		t.Run(fmt.Sprint(invalid), func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				if r.Method == "GET" && r.URL.Path == "/api/v1/nodes" {
+					_, _ = io.WriteString(w, `{"kind":"NodeList","apiVersion":"v1","items":[]}`)
+					return
+				}
+				w.WriteHeader(403)
+				_, _ = io.WriteString(w, `{"kind":"Status","apiVersion":"v1","status":"Failure","reason":"Forbidden","code":403}`)
+			}))
+			defer server.Close()
+			config := filepath.Join(t.TempDir(), "kubeconfig")
+			content := fmt.Sprintf("apiVersion: v1\nkind: Config\nclusters:\n- name: fixture\n  cluster:\n    server: %s\ncontexts:\n- name: fixture\n  context:\n    cluster: fixture\n    user: fixture\ncurrent-context: fixture\nusers:\n- name: fixture\n  user: {}\n", server.URL)
+			if invalid {
+				content = "invalid: ["
+			}
+			require.NoError(t, os.WriteFile(config, []byte(content), 0o600))
+			t.Setenv("KUBECONFIG", config)
+			got, err := NewInotifyProber("fixture-image")(context.Background(), "fixture")
+			if invalid {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+				assert.Empty(t, got)
+			}
+			result := NewClusterValidator()(context.Background(), ClusterValidatorParams{KubeContext: "fixture", Image: "fixture-image"})
+			require.Error(t, result.Err)
+		})
+	}
+}
+
+func TestProbePodFailureMessagesUseContainerAndPodReasons(t *testing.T) {
+	for _, row := range []struct {
+		name   string
+		status corev1.PodStatus
+		want   string
+	}{
+		{"terminated", corev1.PodStatus{ContainerStatuses: []corev1.ContainerStatus{{State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{Reason: "Error", Message: "fixture terminated"}}}}}, "Error fixture terminated"},
+		{"waiting", corev1.PodStatus{ContainerStatuses: []corev1.ContainerStatus{{State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "PullBackOff", Message: "fixture waiting"}}}}}, "PullBackOff fixture waiting"},
+		{"pod reason", corev1.PodStatus{Reason: "Failed", Message: "fixture pod"}, "Failed fixture pod"},
+		{"unknown", corev1.PodStatus{}, "unknown"},
+	} {
+		t.Run(row.name, func(t *testing.T) { assert.Equal(t, row.want, podFailureMessage(&corev1.Pod{Status: row.status})) })
+	}
 }

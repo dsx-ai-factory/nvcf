@@ -55,6 +55,7 @@ import (
 	discoveryv1 "k8s.io/api/discovery/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/rootfsonly"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 )
@@ -144,14 +145,18 @@ func (a *Agent) discoverCompanions(ctx context.Context, ranks []*corev1.Pod, log
 				unasked = append(unasked, p)
 				continue
 			}
+			running := runningContainers(p)
+			if len(running) == 0 {
+				continue
+			}
 			base, err := a.peerAgentURL(ctx, p.Spec.NodeName)
 			if err != nil {
 				return nil, nil, fmt.Errorf("pod %s: %w", p.Name, err)
 			}
-			for _, c := range p.Spec.Containers {
-				ips, err := fetchPeers(ctx, base, p.Namespace, p.Name, c.Name, false)
+			for _, c := range running {
+				ips, err := fetchPeers(ctx, base, p.Namespace, p.Name, c, false)
 				if err != nil {
-					return nil, nil, fmt.Errorf("pod %s: container %s: connections: %w", p.Name, c.Name, err)
+					return nil, nil, fmt.Errorf("pod %s: container %s: connections: %w", p.Name, c, err)
 				}
 				peersOf[p.Name] = append(peersOf[p.Name], ips...)
 			}
@@ -277,6 +282,27 @@ func companionCandidates(pods []corev1.Pod, ranks []*corev1.Pod) []*corev1.Pod {
 			continue
 		}
 		out = append(out, p)
+	}
+	return out
+}
+
+// runningContainers returns the containers of p that run. Only they can
+// hold connections: a pod of the namespace whose container is down (a
+// telemetry agent in a crash loop, say) is no client of the instance while
+// it is, and asking its node for that container's connections fails, which
+// must not keep the instance from being captured (2026-11-08).
+func runningContainers(p *corev1.Pod) []string {
+	run := map[string]bool{}
+	for i := range p.Status.ContainerStatuses {
+		if cs := &p.Status.ContainerStatuses[i]; cs.State.Running != nil {
+			run[cs.Name] = true
+		}
+	}
+	var out []string
+	for i := range p.Spec.Containers {
+		if name := p.Spec.Containers[i].Name; run[name] {
+			out = append(out, name)
+		}
 	}
 	return out
 }
@@ -412,14 +438,20 @@ func (a *Agent) companionCapturable(ctx context.Context, p *corev1.Pod) error {
 // without GPUs as a companion placeholder: no GPU pod of its namespace
 // already runs outside a restore. A companion recreated next to a running
 // instance (its etcd crashed) must start, not wait for a restore.
-func (a *Agent) criuCompanionAdmits(ctx context.Context, pod *corev1.Pod) (bool, string) {
+func (a *Agent) criuCompanionAdmits(ctx context.Context, pod *corev1.Pod, g webhook.CRIUGroup) (bool, string) {
 	pods, err := a.kubeClient.CoreV1().Pods(pod.Namespace).List(ctx, metav1.ListOptions{})
 	if err != nil {
 		return false, fmt.Sprintf("cannot list the namespace's pods: %v", err)
 	}
+	if why := a.namespaceSharesCompanions(ctx, pod.Namespace, pods.Items); why != "" {
+		return false, why
+	}
+	now := time.Now()
 	for i := range pods.Items {
 		p := &pods.Items[i]
-		if p.DeletionTimestamp != nil || !hasGPU(p) {
+		// A GPU pod g lists as leaving is a captured rank being deleted
+		// for its replacement to restore (deleteInstance).
+		if p.DeletionTimestamp != nil || !hasGPU(p) || a.leavingPod(g, p, now) {
 			continue
 		}
 		if p.Annotations[webhook.CRIUGroupAnnotation] != "" && p.Annotations[webhook.CRIURestoredAnnotation] == "" {
@@ -497,7 +529,7 @@ func (a *Agent) peersHandler(w http.ResponseWriter, r *http.Request) {
 	v := mux.Vars(r)
 	info, err := a.runtime.FindContainerByPod(r.Context(), v["namespace"], v["pod"], r.URL.Query().Get("container"))
 	if err != nil || info == nil || info.PID == 0 {
-		http.Error(w, fmt.Sprintf("container not found: %v", err), http.StatusNotFound)
+		failErr(w, http.StatusNotFound, err, codeNotFound)
 		return
 	}
 	log := a.log.WithFields(logrus.Fields{"pod": v["namespace"] + "/" + v["pod"], "container": r.URL.Query().Get("container")})
@@ -508,7 +540,7 @@ func (a *Agent) peersHandler(w http.ResponseWriter, r *http.Request) {
 		ips, err = tcpPeersInNS(int(info.PID), both, log)
 	}
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		failErr(w, http.StatusInternalServerError, err, codeInternal)
 		return
 	}
 	out := make([]string, len(ips))
@@ -537,9 +569,9 @@ func fetchPeers(ctx context.Context, base, ns, pod, container string, both bool)
 		return nil, err
 	}
 	defer resp.Body.Close()
-	b, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	b, _ := io.ReadAll(io.LimitReader(resp.Body, peerBodyLimit(resp)))
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("%s: %s", resp.Status, strings.TrimSpace(string(b)))
+		return nil, peerBodyFailure(ctx, "companion", resp.StatusCode, b)
 	}
 	var ips []string
 	return ips, json.Unmarshal(b, &ips)
@@ -705,9 +737,16 @@ func (a *Agent) instanceServiceAliases(ctx context.Context, members []*corev1.Po
 // for its connections nor dumped, so the instance is not captured.
 type companionWithoutAgentError struct{ pod, node string }
 
-func (e *companionWithoutAgentError) Error() string {
-	return "companion " + e.pod + " runs on node " + e.node + ", where no nvsnap agent runs"
+func (e *companionWithoutAgentError) Error() string { return e.Safe().String() }
+
+// Safe names the pod and its node.
+func (e *companionWithoutAgentError) Safe() report.Safe {
+	return report.Join(report.Msg("companion"), report.Name(e.pod), report.Msg("runs on node"), report.Name(e.node),
+		report.Msg(", where no nvsnap agent runs"))
 }
+
+// Code is CAPTURE_REFUSED_NO_AGENT.
+func (e *companionWithoutAgentError) Code() report.Code { return codeCaptureNoAgent }
 
 // agentNodeNames are the nodes an nvsnap agent pod is bound to.
 func (a *Agent) agentNodeNames(ctx context.Context) (map[string]bool, error) {

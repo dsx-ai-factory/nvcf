@@ -20,21 +20,25 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/checkpointstore"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/hostlibs"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/toollog"
 
 	"github.com/sirupsen/logrus"
 	"go.opentelemetry.io/otel/attribute"
-	"go.opentelemetry.io/otel/codes"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/containerd"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/criu/mountinfo"
@@ -60,26 +64,9 @@ func countDistinctGPUDevices(pids []int, log *logrus.Entry) int {
 	// Output format: "pid, gpu_bus_id" per line (csv, no header).
 	// gpu_bus_id is unique per physical GPU (e.g., "00000000:04:00.0").
 	// nvidia-smi lives on the host — try common paths.
-	nvidiaSmi := "nvidia-smi"
-	for _, p := range []string{
-		"/host/run/nvidia/driver/usr/bin/nvidia-smi",
-		"/host/usr/bin/nvidia-smi",
-		"/host/usr/local/nvidia/bin/nvidia-smi",
-	} {
-		if _, err := os.Stat(p); err == nil {
-			nvidiaSmi = p
-			break
-		}
-	}
-	cmd := exec.Command(nvidiaSmi,
-		"--query-compute-apps=pid,gpu_bus_id",
-		"--format=csv,noheader")
-	// nvidia-smi needs the driver's shared libraries
-	cmd.Env = append(os.Environ(),
-		"LD_LIBRARY_PATH="+hostlibs.DriverDir("/host/run/nvidia/driver")+":/usr/local/nvidia/lib64")
-	out, err := cmd.Output()
+	out, err := hostNvidiaSMI("--query-compute-apps=pid,gpu_bus_id", "--format=csv,noheader")
 	if err != nil {
-		log.WithError(err).WithField("path", nvidiaSmi).Warn("nvidia-smi query failed, assuming single GPU")
+		log.WithError(err).Warn("nvidia-smi query failed, assuming single GPU")
 		return 1
 	}
 
@@ -113,6 +100,139 @@ func countDistinctGPUDevices(pids []int, log *logrus.Entry) int {
 
 	log.Debug("No matching compute processes in nvidia-smi, assuming single GPU")
 	return 1
+}
+
+// errNoNvidiaSMI: the node has no nvidia-smi, so no GPU to query.
+var errNoNvidiaSMI = report.Sentinel(report.NewCode("NO_NVIDIA_SMI"), report.Msg("no nvidia-smi on this node"))
+
+// nvidiaSMIRoots are the filesystem roots, seen from the agent, that may
+// hold the node's nvidia-smi, with its path in each: the driver
+// container's root, then the host's.
+var nvidiaSMIRoots = []struct{ root, bin string }{
+	{"/host/run/nvidia/driver", "usr/bin/nvidia-smi"},
+	{"/host", "usr/bin/nvidia-smi"},
+	{"/host", "usr/local/nvidia/bin/nvidia-smi"},
+}
+
+// hostNvidiaSMI runs the host's nvidia-smi with args; errNoNvidiaSMI when
+// the node has none.
+//
+// It runs under the dynamic loader of the root it is found in, with that
+// root's libraries: run by the agent image's loader, it would load the
+// root's libc against the image's loader, and a glibc of another version
+// fails every run (exit 127, "symbol lookup error ... GLIBC_PRIVATE",
+// seen on GB300 nodes whose driver runs in a container).
+func hostNvidiaSMI(args ...string) ([]byte, error) {
+	name, argv, err := nvidiaSMICommand(nvidiaSMIRoots, args)
+	if err != nil {
+		return nil, err
+	}
+	cmd := exec.Command(name, argv...) //nolint:gosec // a fixed binary path, fixed query arguments
+	out, err := cmd.Output()
+	if err != nil {
+		return nil, fmt.Errorf("%s %s: %w", name, strings.Join(argv, " "), err)
+	}
+	return out, nil
+}
+
+// nvidiaSMICommand is the command that runs the first nvidia-smi found in
+// roots with args, under its root's loader; else the agent image's own
+// nvidia-smi, run directly.
+func nvidiaSMICommand(roots []struct{ root, bin string }, args []string) (string, []string, error) {
+	for _, r := range roots {
+		bin := resolveInRoot(r.root, r.bin)
+		if fi, err := os.Stat(bin); bin == "" || err != nil || !fi.Mode().IsRegular() {
+			continue
+		}
+		loader := rootLoader(r.root)
+		if loader == "" {
+			return "", nil, fmt.Errorf("%s: no dynamic loader in %s to run it with", bin, r.root)
+		}
+		var dirs []string
+		for _, rel := range []string{
+			"usr/lib/" + hostlibs.Triplet(),
+			"lib/" + hostlibs.Triplet(),
+			"lib64",
+			"usr/lib64",
+			"usr/local/nvidia/lib64",
+		} {
+			d := resolveInRoot(r.root, rel)
+			if fi, err := os.Stat(d); d != "" && err == nil && fi.IsDir() && !slices.Contains(dirs, d) {
+				dirs = append(dirs, d)
+			}
+		}
+		return loader, append([]string{"--library-path", strings.Join(dirs, ":"), bin}, args...), nil
+	}
+	if p, err := exec.LookPath("nvidia-smi"); err == nil {
+		return p, args, nil
+	}
+	return "", nil, errNoNvidiaSMI
+}
+
+// rootLoader returns the dynamic loader of the filesystem at root for the
+// agent's own architecture (the node's), or "": a root may also hold
+// another architecture's loader, which cannot run here.
+func rootLoader(root string) string {
+	name := "ld-linux-x86-64.so.2"
+	if runtime.GOARCH == "arm64" {
+		name = "ld-linux-aarch64.so.1"
+	}
+	for _, dir := range []string{"lib", "lib64", "usr/lib/" + hostlibs.Triplet(), "lib/" + hostlibs.Triplet()} {
+		if p := resolveInRoot(root, dir+"/"+name); p != "" {
+			if fi, err := os.Stat(p); err == nil && fi.Mode().IsRegular() {
+				return p
+			}
+		}
+	}
+	return ""
+}
+
+// resolveInRoot follows the symlinks of rel (relative to root), every
+// path component of it, as root's own processes would see them: an
+// absolute target is root's, not the agent's. It returns the path reached
+// (a regular file or a directory, seen from the agent), or "".
+func resolveInRoot(root, rel string) string {
+	root = filepath.Clean(root)
+	todo := strings.Split(filepath.Clean("/"+rel), "/")[1:]
+	cur := "" // resolved so far, relative to root, "/"-rooted
+	for hops := 0; len(todo) > 0; {
+		c := todo[0]
+		todo = todo[1:]
+		switch c {
+		case "", ".":
+			continue
+		case "..":
+			cur = filepath.Dir("/" + cur)
+			if cur == "/" {
+				cur = ""
+			}
+			continue
+		}
+		next := cur + "/" + c
+		fi, err := os.Lstat(root + next)
+		if err != nil {
+			return ""
+		}
+		if fi.Mode()&os.ModeSymlink == 0 {
+			cur = next
+			continue
+		}
+		if hops++; hops > 40 {
+			return ""
+		}
+		t, err := os.Readlink(root + next)
+		if err != nil {
+			return ""
+		}
+		if filepath.IsAbs(t) {
+			cur = ""
+		}
+		todo = append(strings.Split(t, "/"), todo...)
+	}
+	if fi, err := os.Lstat(root + cur); err == nil && (fi.Mode().IsRegular() || fi.IsDir()) && cur != "" {
+		return filepath.Join(root, cur)
+	}
+	return ""
 }
 
 // MappedFileEntry describes a memory-mapped file discovered during checkpoint.
@@ -192,8 +312,13 @@ func parseSkippedResources(dumpLogPath string) (*SkippedResources, error) {
 	return skipped, nil
 }
 
+var errSourcePodChanged = errors.New("source pod UID changed or missing before checkpoint")
+
 // CheckpointRequest is the request to checkpoint a container
 type CheckpointRequest struct {
+	// SourcePodUID binds a controller's discovery and the group driver's
+	// cleanup to the container selected on the member node.
+	SourcePodUID  string `json:"sourcePodUid,omitempty"`
 	Namespace     string `json:"namespace"`
 	PodName       string `json:"podName"`
 	ContainerName string `json:"containerName,omitempty"`
@@ -213,11 +338,28 @@ type CheckpointRequest struct {
 	// session driven by another agent (see gpushare_fabric.go): the
 	// suspend and resume coordinate with the workload's other pods.
 	GPUShareFabricSession string `json:"gpushareFabricSession,omitempty"`
+	// GPUShareSyncOpen is set by a session's driver that runs the open
+	// phase (fabricOpener): only then does a member's source resume hold
+	// its GPU launches until every node has resumed (syncOpenFor). A
+	// driver from before it never answers the hold, and omits the field.
+	GPUShareSyncOpen bool `json:"gpushareSyncOpen,omitempty"`
 	// GPUShareGroupIndex and GPUShareGroupSize place this pod in its
 	// session's group; a group restore maps each checkpoint back to a pod
 	// by them.
 	GPUShareGroupIndex int `json:"gpushareGroupIndex,omitempty"`
 	GPUShareGroupSize  int `json:"gpushareGroupSize,omitempty"`
+	// GPUShareRankNodes is how many nodes the instance's GPU ranks run on,
+	// as the session's driver saw them (rankNodes): nixl-pause is refused
+	// for an engine on more than one, and when a driver from before the
+	// field leaves it 0 in a session.
+	GPUShareRankNodes int `json:"gpushareRankNodes,omitempty"`
+	// GPUShareFabricMembers is how many GPU members the session has, as its
+	// driver saw them (companions take no part in the fabric). The member
+	// writes it to the session directory as DIR/members: the tool's memory
+	// guard refuses a session of one GPU member as on a single node, where
+	// a rollback waits on no peer. A driver from before the field leaves it
+	// 0: no file, and the guard only reports, as before.
+	GPUShareFabricMembers int `json:"gpushareFabricMembers,omitempty"`
 	// Companion captures a member of a group checkpoint that has no GPUs
 	// (criu_companion.go): it takes the group's place (GroupSession and
 	// the index and size above) without the fabric session.
@@ -231,6 +373,25 @@ type CheckpointRequest struct {
 	// gets an identity of its own instead of the content hash, which
 	// several captures of one configuration share.
 	CaptureID string `json:"captureId,omitempty"`
+
+	// VolumeUse asks for the mounts the dumped processes use
+	// (CheckpointResult.UsedMounts), for a group capture's decision on the
+	// setup its placeholders skip (webhook/unused_volumes.go).
+	VolumeUse bool `json:"volumeUse,omitempty"`
+
+	// ResetPeersOutside, when set, holds the pod addresses of the captured
+	// group: after a dump that kills the source, its connections to any
+	// other peer are reset, so a registry or frontend outside the group
+	// drops the dead source at once (identity_peer_reset.go).
+	ResetPeersOutside []string `json:"resetPeersOutside,omitempty"`
+
+	// IdentityCheck, when set, is the etcd identity a capture read from
+	// this container's worker before the freeze (identity_etcd.go). Once
+	// the container is frozen, before CRIU runs, the worker's lease must
+	// still hold exactly those keys and values, else the dump fails
+	// before it runs (frozenIdentityCheck). CheckpointResult.IdentityChecked
+	// says it passed.
+	IdentityCheck *capturedIdentity `json:"identityCheck,omitempty"`
 }
 
 // CheckpointResult is the result of a checkpoint operation
@@ -256,6 +417,10 @@ type CheckpointResult struct {
 	// Job uses to name the per-capture PVC and ConfigMap.
 	Hash string `json:"hash,omitempty"`
 
+	// PeersReset reports a dump that reset its dead source's connections
+	// to peers outside the captured group, as ResetPeersOutside asked.
+	PeersReset bool `json:"peersReset,omitempty"`
+
 	// ReaderPVCName is the per-capture reader PVC the artifact lives
 	// on. Restorers mount this PVC at /checkpoints (subPath="criu")
 	// instead of hostPath. Set together with Hash when rootfs-capture
@@ -271,6 +436,19 @@ type CheckpointResult struct {
 	// these (the dedup-relevant subset per
 	// checkpointstore.HashInput).
 	CatalogInfo *CatalogInfo `json:"catalogInfo,omitempty"`
+
+	// UsedMounts are the mountpoints of the mounts the dumped processes
+	// use (volume_uses.go), when the request asked (VolumeUse): nil when
+	// not known, empty for none.
+	UsedMounts *[]string `json:"usedMounts,omitempty"`
+	// IdentityChecked: the request's IdentityCheck passed under the
+	// freeze. An agent that predates it leaves it false, and the capture
+	// fails rather than record an identity nobody checked.
+	IdentityChecked bool `json:"identityChecked,omitempty"`
+	// LargeEmptyDirs are the mountpoints of the emptyDirs too large to
+	// copy into the checkpoint (captureReplayMounts), whose contents a
+	// restore does not bring back.
+	LargeEmptyDirs []string `json:"largeEmptyDirs,omitempty"`
 }
 
 // SkippedResources tracks resources that were intentionally skipped during dump.
@@ -485,15 +663,20 @@ func (a *Agent) Checkpoint(ctx context.Context, req CheckpointRequest) (_ *Check
 	case req.ContainerName != "":
 		containerInfo, err = a.runtime.FindContainerByName(ctx, req.ContainerName)
 	default:
-		discoverSpan.SetStatus(codes.Error, "missing pod/container identifier")
+		spanFailed(discoverSpan, report.Msg("missing pod/container identifier"))
 		discoverSpan.End()
 		return nil, fmt.Errorf("podName or containerId/containerName required for checkpoint")
 	}
 	if err != nil {
-		discoverSpan.RecordError(err)
-		discoverSpan.SetStatus(codes.Error, "container not found")
+		spanFailed(discoverSpan, report.Join(report.Msg("container not found"), report.SafeOf(err, codeInternal)))
 		discoverSpan.End()
 		return nil, fmt.Errorf("failed to find container: %w", err)
+	}
+	sourceUID := containerInfo.Labels["io.kubernetes.pod.uid"]
+	if (req.SourcePodUID != "" && sourceUID != req.SourcePodUID) ||
+		(req.PodName != "" && a.kubeClient != nil && sourceUID == "") {
+		discoverSpan.End()
+		return nil, errSourcePodChanged
 	}
 	if _, busy := a.capturing.LoadOrStore(containerInfo.ID, struct{}{}); busy {
 		return nil, fmt.Errorf("%w: container %s", ErrCaptureInProgress, containerInfo.ID)
@@ -574,7 +757,7 @@ func (a *Agent) Checkpoint(ctx context.Context, req CheckpointRequest) (_ *Check
 	} else {
 		gpuPIDs, err = a.cuda.FindAllGPUPIDsForContainer(ctx, int(containerInfo.PID))
 		if err != nil {
-			gpuDiscoverSpan.RecordError(err)
+			spanNoted(gpuDiscoverSpan, report.SafeOf(err, codeInternal))
 			gpuDiscoverSpan.SetAttributes(attribute.String("nvsnap.cuda.state", "no-gpu"))
 			log.WithError(err).Warn("No GPU processes found, continuing without GPU checkpoint")
 		} else {
@@ -649,6 +832,9 @@ func (a *Agent) Checkpoint(ctx context.Context, req CheckpointRequest) (_ *Check
 
 	checkpointID := buildCheckpointID(catalog, time.Now())
 	checkpointDir := filepath.Join(a.config.CheckpointDir, checkpointID)
+	// The tool logs of the capture go with its checkpoint (the reaper
+	// removes them with it, or once old when the capture failed).
+	ctx = toollog.WithRecord(ctx, checkpointID)
 	if mkErr := os.MkdirAll(checkpointDir, 0o755); mkErr != nil {
 		return nil, fmt.Errorf("failed to create checkpoint dir: %w", mkErr)
 	}
@@ -656,7 +842,7 @@ func (a *Agent) Checkpoint(ctx context.Context, req CheckpointRequest) (_ *Check
 		// A failed capture leaves nothing a restore could use; its logs are
 		// kept to say why.
 		if retErr != nil {
-			keepFailureLogs(a.config.CheckpointDir, checkpointDir, log)
+			retErr = keepFailedCapture(checkpointDir, retErr, log)
 			if err := os.RemoveAll(checkpointDir); err != nil {
 				log.WithError(err).WithField("dir", checkpointDir).Warn("cannot remove the failed capture's directory")
 			}
@@ -670,7 +856,7 @@ func (a *Agent) Checkpoint(ctx context.Context, req CheckpointRequest) (_ *Check
 	_, gpuSpan := tracing.Tracer().Start(ctx, "checkpoint.gpu_state")
 	// criu-v2: no pre-dump lock/checkpoint. The bundled cuda_plugin drives
 	// cuda-checkpoint for every GPU process during the in-namespace dump.
-	log.WithField("gpuPIDs", gpuPIDs).Info("criu-v2: GPU state handled by cuda_plugin during in-ns dump")
+	log.WithField("gpuPIDs", gpuPIDs).Info("criu-v2: GPU state is saved during the dump: by gpushare under the library, else by the CUDA plugin")
 	gpuSpan.End()
 
 	// Step 4.5: Copy all runtime-generated mapped files BEFORE CRIU dump
@@ -717,8 +903,9 @@ func (a *Agent) Checkpoint(ctx context.Context, req CheckpointRequest) (_ *Check
 	// deletion). A checkpoint without its diff cannot restore, so a failed
 	// archive fails the dump, which CRIU then rolls back.
 	var replayMounts []ReplayMount
+	var largeEmptyDirs []string
 	times := &rankTimes{}
-	takeSnapshot := a.dumpSnapshot(ctx, containerInfo, checkpointDir, sourceUpperdir, sourceMountPoints, &replayMounts, log)
+	takeSnapshot := a.dumpSnapshot(ctx, containerInfo, checkpointDir, sourceUpperdir, sourceMountPoints, &replayMounts, &largeEmptyDirs, log)
 	snapshot := func(criuSaves map[string]bool) error {
 		defer func(t0 time.Time) { times.add("snapshot", time.Since(t0)) }(time.Now())
 		return takeSnapshot(criuSaves)
@@ -757,7 +944,10 @@ func (a *Agent) Checkpoint(ctx context.Context, req CheckpointRequest) (_ *Check
 	// legacy path — the artifact contract is identical.
 	_, criuSpan := tracing.Tracer().Start(ctx, "checkpoint.criu_dump")
 	criuSpan.SetAttributes(attribute.String("nvsnap.criu.mode", "v2-inns"))
-	dopts := dumpV2Opts{LeaveRunning: req.LeaveRunning, FabricSession: req.GPUShareFabricSession, Snapshot: snapshot}
+	dopts := dumpV2Opts{LeaveRunning: req.LeaveRunning, FabricSession: req.GPUShareFabricSession, RankNodes: req.GPUShareRankNodes, FabricMembers: req.GPUShareFabricMembers,
+		SyncOpen: req.GPUShareSyncOpen, Snapshot: snapshot, ResetPeersOutside: req.ResetPeersOutside}
+	identityChecked := false
+	dopts.IdentityCheck = a.frozenIdentityCheck(ctx, req, &identityChecked)
 	var (
 		frozenAt, dumpAt clocks
 		held             bool
@@ -796,18 +986,10 @@ func (a *Agent) Checkpoint(ctx context.Context, req CheckpointRequest) (_ *Check
 	gpushareInfo, err := a.dumpV2(ctx, containerInfo, checkpointDir, dopts, log)
 	times.add("dump", time.Since(dumpStart))
 	if err != nil {
-		criuSpan.RecordError(err)
-		criuSpan.SetStatus(codes.Error, "CRIU dump failed (criu-v2)")
+		spanFailed(criuSpan, report.Join(report.Msg("CRIU dump failed (criu-v2)"), report.SafeOf(err, codeInternal)))
 		criuSpan.End()
-		// A rank of a group capture is one engine with its peers: the
-		// group's driver replaces the whole instance.
-		if sourceMustBeReplaced(err) && a.kubeClient != nil && req.GPUShareGroupSize == 0 {
-			// Its controller replaces it with a pod that serves.
-			log.WithError(err).Error("the capture left the workload unusable; deleting its pod")
-			if derr := a.deletePodRetrying(context.WithoutCancel(ctx), req.Namespace, req.PodName, ""); derr != nil {
-				log.WithError(derr).Error("cannot delete the unusable workload's pod")
-			}
-		}
+		// dumpV2 handles a failed rollback against the captured UID
+		// before retiring the marker, even if this reply never arrives.
 		return nil, fmt.Errorf("CRIU dump failed (criu-v2): %w", err)
 	}
 	criuSpan.End()
@@ -917,8 +1099,7 @@ func (a *Agent) Checkpoint(ctx context.Context, req CheckpointRequest) (_ *Check
 	metadataBytes, _ := json.MarshalIndent(metadata, "", "  ")
 	metadataPath := filepath.Join(checkpointDir, "metadata.json")
 	if err := os.WriteFile(metadataPath, metadataBytes, 0o644); err != nil {
-		metaSpan.RecordError(err)
-		metaSpan.SetStatus(codes.Error, "write metadata")
+		spanFailed(metaSpan, report.Join(report.Msg("write metadata"), report.SafeOf(err, codeInternal)))
 		metaSpan.End()
 		return nil, fmt.Errorf("failed to write metadata: %w", err)
 	}
@@ -946,8 +1127,7 @@ func (a *Agent) Checkpoint(ctx context.Context, req CheckpointRequest) (_ *Check
 	_, validateSpan := tracing.Tracer().Start(ctx, "checkpoint.validate")
 	if _, err := os.Stat(filepath.Join(checkpointDir, "stream.lz4")); os.IsNotExist(err) {
 		if err := validateCheckpoint(checkpointDir, false /* GPU images are validated by cuda_plugin during the in-ns dump */, log); err != nil {
-			validateSpan.RecordError(err)
-			validateSpan.SetStatus(codes.Error, "validation failed")
+			spanFailed(validateSpan, report.Join(report.Msg("validation failed"), report.SafeOf(err, codeInternal)))
 			validateSpan.End()
 			return nil, fmt.Errorf("checkpoint validation failed: %w", err)
 		}
@@ -966,17 +1146,31 @@ func (a *Agent) Checkpoint(ctx context.Context, req CheckpointRequest) (_ *Check
 	}
 
 	result := &CheckpointResult{
-		CheckpointID:   checkpointID,
-		CheckpointPath: checkpointDir,
-		CheckpointRef:  "", // Direct CRIU checkpoint, no containerd image
-		CheckpointSize: checkpointSize,
-		ContainerID:    containerInfo.ID,
-		OriginalImage:  containerInfo.Image,
-		GPUPID:         gpuPID,
-		Duration:       duration,
-		Timestamp:      time.Now(),
-		Hash:           catalog.Hash,
-		CatalogInfo:    &catalog,
+		CheckpointID:    checkpointID,
+		CheckpointPath:  checkpointDir,
+		CheckpointRef:   "", // Direct CRIU checkpoint, no containerd image
+		CheckpointSize:  checkpointSize,
+		ContainerID:     containerInfo.ID,
+		OriginalImage:   containerInfo.Image,
+		GPUPID:          gpuPID,
+		Duration:        duration,
+		Timestamp:       time.Now(),
+		Hash:            catalog.Hash,
+		CatalogInfo:     &catalog,
+		LargeEmptyDirs:  largeEmptyDirs,
+		IdentityChecked: identityChecked,
+		// The reset of the source's outside connections was asked and
+		// done (beginPeerReset): an agent too old to know the request
+		// leaves this false, and the capture's driver fails the capture.
+		PeersReset: len(req.ResetPeersOutside) > 0 && !req.LeaveRunning && a.identityEnabled(),
+	}
+	if req.VolumeUse {
+		if used, uerr := dumpUsedMounts(checkpointDir); uerr != nil {
+			log.WithError(uerr).Warn("Cannot tell which mounts the dumped processes use; the group's restores run all their setup")
+		} else {
+			result.UsedMounts = &used
+			log.WithFields(logrus.Fields{"usedMounts": used, "largeEmptyDirs": largeEmptyDirs}).Info("Mounts the dumped processes use")
+		}
 	}
 
 	// Phase 5d: removed the legacy promoteCheckpointToBackend call. The
@@ -1375,14 +1569,17 @@ type CompressedFile struct {
 // them itself, and the restored process never sees a replayed copy (a
 // 64 GiB /dev/shm KV offload pool cost 42 s at capture and 52 s at
 // restore, dev2 2026-10-20).
-func (a *Agent) captureReplayMounts(ctx context.Context, containerInfo *containerd.ContainerInfo, checkpointDir string, criuSaves map[string]bool, log *logrus.Entry) []ReplayMount {
+//
+// The mountpoints of the emptyDirs too large to copy go into *tooLarge,
+// when not nil.
+func (a *Agent) captureReplayMounts(ctx context.Context, containerInfo *containerd.ContainerInfo, checkpointDir string, criuSaves map[string]bool, tooLarge *[]string, log *logrus.Entry) []ReplayMount {
 	var replayMounts []ReplayMount
 	_, replaySpan := tracing.Tracer().Start(ctx, "checkpoint.capture_replay_mounts")
 	allowlist := ReplayMountAllowlist()
 	mountsDir := filepath.Join(checkpointDir, "mounts")
 	mis, miErr := mountinfo.ParseMountinfo(mountinfo.ProcMountinfoPath(int(containerInfo.PID)))
 	if miErr != nil {
-		replaySpan.RecordError(miErr)
+		spanNoted(replaySpan, report.SafeOf(miErr, codeInternal))
 		log.WithError(miErr).Warn("Failed to parse mountinfo for replay-mount snapshot")
 	}
 	emptyDirMax := ReplayEmptyDirMaxBytes()
@@ -1403,6 +1600,9 @@ func (a *Agent) captureReplayMounts(ctx context.Context, containerInfo *containe
 			if err != nil || over {
 				log.WithError(err).WithFields(logrus.Fields{"mp": mi.MountPoint, "bytes": n, "limit": emptyDirMax}).
 					Warn("emptyDir not copied into the checkpoint: too large or unreadable; a restore that needs its files fails and starts cold")
+				if err == nil && tooLarge != nil {
+					*tooLarge = append(*tooLarge, mi.MountPoint)
+				}
 				continue
 			}
 		}
@@ -1445,9 +1645,9 @@ func (a *Agent) captureReplayMounts(ctx context.Context, containerInfo *containe
 // hook (dump_snapshot.go): the replay mounts, into *replayMounts, then the
 // archive of the upperdir, whose failure fails the snapshot.
 func (a *Agent) dumpSnapshot(ctx context.Context, containerInfo *containerd.ContainerInfo, checkpointDir, sourceUpperdir string,
-	sourceMountPoints []string, replayMounts *[]ReplayMount, log *logrus.Entry) func(criuSaves map[string]bool) error {
+	sourceMountPoints []string, replayMounts *[]ReplayMount, tooLarge *[]string, log *logrus.Entry) func(criuSaves map[string]bool) error {
 	return func(criuSaves map[string]bool) error {
-		*replayMounts = a.captureReplayMounts(ctx, containerInfo, checkpointDir, criuSaves, log)
+		*replayMounts = a.captureReplayMounts(ctx, containerInfo, checkpointDir, criuSaves, tooLarge, log)
 		return a.mirrorRootfsDiff(ctx, checkpointDir, sourceUpperdir, sourceMountPoints, log)
 	}
 }
@@ -1467,7 +1667,7 @@ func (a *Agent) mirrorRootfsDiff(ctx context.Context, checkpointDir, sourceUpper
 	// a restore replays it over what the agent stages for itself.
 	diffExcludes := append(append([]string{}, sourceMountPoints...), v2BinDirInContainer, v2ImagesDirInContainer)
 	if err := archiveOverlayDir(sourceUpperdir, diffDst, diffExcludes, rootfsDiffExcludeGlobs(), log); err != nil {
-		mirrorSpan.RecordError(err)
+		spanNoted(mirrorSpan, report.SafeOf(err, codeInternal))
 		return fmt.Errorf("archive the container's overlay upperdir: %w", err)
 	}
 	if fi, _ := os.Stat(diffDst); fi != nil {

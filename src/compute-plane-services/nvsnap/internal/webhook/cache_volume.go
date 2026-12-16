@@ -6,8 +6,10 @@ package webhook
 import (
 	"context"
 	"fmt"
+	"path"
 	"regexp"
 	"strconv"
+	"strings"
 
 	"github.com/sirupsen/logrus"
 	corev1 "k8s.io/api/core/v1"
@@ -62,9 +64,54 @@ const (
 
 var ordinalSuffix = regexp.MustCompile(`-(\d+)$`)
 
+// statefulSetRanks reports whether pod, a StatefulSet's, is a rank of one
+// engine its StatefulSet's pods run together: the default, since a chart
+// can make its pods one engine in a script the webhook cannot read (the
+// kimi-k3 chart starts two pods of one TP 8 engine from start.sh). Not when
+// every pod is a whole engine of its own: a Dynamo worker (independentEngine),
+// which registers as its own instance, with no flag of an engine spanning
+// pods (EngineSpansPods). Such a StatefulSet's replicas are independent:
+// each pod is an instance of its own, as a Deployment's replicas are, not
+// one instance of as many ranks as replicas (48 workers sharing an etcd
+// were one 48-rank instance). Every pod of a StatefulSet has the same
+// template, so they all answer the same.
+func statefulSetRanks(pod *corev1.Pod) bool {
+	for _, o := range pod.OwnerReferences { // as groupSize finds its StatefulSet
+		if o.Kind == "StatefulSet" {
+			return EngineSpansPods(pod) != "" || !independentEngine(pod)
+		}
+	}
+	return false
+}
+
+// dynamoWorkerModule matches a Dynamo engine worker started as a Python
+// module (python -m dynamo.vllm, dynamo.trtllm, dynamo.sglang, ...).
+var dynamoWorkerModule = regexp.MustCompile(`^dynamo\.[a-z_]+$`)
+
+// independentEngine reports whether a GPU container of pod starts a Dynamo
+// engine worker (-m dynamo.<engine>, not the frontend): a whole engine
+// that registers as an instance of its own unless it spans pods.
+func independentEngine(pod *corev1.Pod) bool {
+	for _, c := range pod.Spec.Containers {
+		if _, ok := c.Resources.Limits["nvidia.com/gpu"]; !ok {
+			continue
+		}
+		var words []string
+		for _, a := range append(append([]string{}, c.Command...), c.Args...) {
+			words = append(words, strings.Fields(a)...)
+		}
+		for i := 0; i+1 < len(words); i++ {
+			if words[i] == "-m" && dynamoWorkerModule.MatchString(words[i+1]) && words[i+1] != "dynamo.frontend" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // podOrdinal is the pod's index in its group: the Grove scaling group pod
-// index, else the LeaderWorkerSet worker index, else a StatefulSet-style
-// numeric name suffix, else 0.
+// index, else the LeaderWorkerSet worker index, else, for a rank of a
+// StatefulSet engine (statefulSetRanks), its numeric name suffix, else 0.
 func podOrdinal(pod *corev1.Pod) int {
 	if v, ok := pod.Labels[GroveScalingGroupPodLabel]; ok {
 		if n, err := strconv.Atoi(v); err == nil {
@@ -75,6 +122,9 @@ func podOrdinal(pod *corev1.Pod) int {
 		if n, err := strconv.Atoi(v); err == nil {
 			return n
 		}
+	}
+	if !statefulSetRanks(pod) {
+		return 0
 	}
 	if m := ordinalSuffix.FindStringSubmatch(pod.Name); m != nil {
 		if n, err := strconv.Atoi(m[1]); err == nil {
@@ -105,9 +155,10 @@ func (m *Mutator) SpecCacheURI(pod *corev1.Pod) (string, bool) {
 }
 
 // groupSize is how many ranks the pod's group has: the Grove scaling
-// group's pod count, else the LeaderWorkerSet size annotation, else the
-// owning StatefulSet's replicas, else 1. A set is only collected once every
-// rank is ready, so this must not guess low.
+// group's pod count, else the LeaderWorkerSet size annotation, else, for a
+// rank of a StatefulSet engine (statefulSetRanks), the StatefulSet's
+// replicas, else 1. A set is only collected once every rank is ready, so
+// this must not guess low.
 func (m *Mutator) groupSize(ctx context.Context, pod *corev1.Pod) int {
 	if _, ok := pod.Labels[GroveScalingGroupLabel]; ok {
 		for _, c := range pod.Spec.Containers {
@@ -126,7 +177,7 @@ func (m *Mutator) groupSize(ctx context.Context, pod *corev1.Pod) int {
 		}
 	}
 	for _, o := range pod.OwnerReferences {
-		if o.Kind != "StatefulSet" || m.Kube == nil {
+		if o.Kind != "StatefulSet" || m.Kube == nil || !statefulSetRanks(pod) {
 			continue
 		}
 		sts, err := m.Kube.AppsV1().StatefulSets(pod.Namespace).Get(ctx, o.Name, metav1.GetOptions{})
@@ -163,6 +214,13 @@ func (m *Mutator) cacheVolumePatches(ctx context.Context, pod *corev1.Pod, main 
 		if m.ViewMinter == nil {
 			return patches
 		}
+		// The seed writes the cachedir as the app mounts it, never the
+		// volume's root; a mount it cannot match is not seeded.
+		dst, ok := cachedirWriteMount(pod, main, m.CacheDir, patches)
+		if !ok {
+			log.Warn("cache volume: the app's cachedir mount cannot be matched (read-only, subPathExpr, more than one, or not an emptyDir of the pod); pod compiles locally")
+			return patches
+		}
 		// The view is the served generation's own, so the pod seeds from
 		// the generation it is stamped with below.
 		claim := m.CacheVolume.Cfg.GenerationReadOnlyClaimName(uri, st.Generation)
@@ -178,12 +236,14 @@ func (m *Mutator) cacheVolumePatches(ctx context.Context, pod *corev1.Pod, main 
 		patches = append(patches, mp.annotation(modelvolume.CacheOrdinalAnnotation, strconv.Itoa(ordinal))...)
 		// The same group identity a capture pod carries, so a warm rank can
 		// be measured, listed and streamed by the agents when the set is
-		// refreshed (docs/design/helm-chart-cache-refresh.md).
+		// refreshed (docs/ARCHITECTURE.md, section 7).
 		patches = append(patches, mp.label(modelvolume.CacheKeyLabel, modelvolume.Key(uri))...)
 		patches = append(patches, mp.annotation(modelvolume.CacheGroupSizeAnnotation, strconv.Itoa(m.groupSize(ctx, pod)))...)
 		patches = append(patches, mp.annotation(modelvolume.CacheSeedGenerationAnnotation, strconv.Itoa(st.Generation))...)
 		patches = append(patches, mp.annotation(CacheVolumeAnnotation, cacheDirVolumeName)...)
-		patches = append(patches, mp.annotation(CacheSubpathAnnotation, cacheSubdir)...)
+		// The tree the seed writes, in the volume: under the app's own
+		// subPath, where the agent reads it.
+		patches = append(patches, mp.annotation(CacheSubpathAnnotation, path.Join(dst.SubPath, cacheSubdir))...)
 		patches = append(patches, PatchOp{Op: "add", Path: "/spec/volumes/-", Value: corev1.Volume{Name: cacheSeedVolumeName, VolumeSource: corev1.VolumeSource{
 			PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: claim, ReadOnly: true}}}})
 		// The pod's own rank directory of the set lands in its cachedir
@@ -197,7 +257,7 @@ func (m *Mutator) cacheVolumePatches(ctx context.Context, pod *corev1.Pod, main 
 			posture = rootPosture
 		}
 		seed := seedStep(cacheSeedInitName, main, volumeAt{Volume: cacheSeedVolumeName, Path: cacheSeedMount}, strconv.Itoa(ordinal),
-			volumeAt{Volume: cacheDirVolumeName, Path: m.CacheDir}, cacheSubdir, fmt.Sprintf("rank %d", ordinal), posture, st.OwnersKept)
+			dst, cacheSubdir, fmt.Sprintf("rank %d", ordinal), posture, st.OwnersKept)
 		patches = m.withHelperVolume(pod, appendInits(pod, patches, seed))
 		log.WithField("claim", claim).Info("cache volume: complete; seeding the cachedir from the read-only claim")
 		return patches
@@ -205,6 +265,14 @@ func (m *Mutator) cacheVolumePatches(ctx context.Context, pod *corev1.Pod, main 
 		log.Info("cache volume: recent capture failure recorded; pod compiles locally")
 		return patches
 	default:
+		// Collected from the tree the app writes: under its own subPath.
+		// An app mount that cannot be matched, or a volume that is not an
+		// emptyDir of the pod (the agent reads only those), is not collected.
+		at, ok := cachedirWriteMount(pod, main, m.CacheDir, patches)
+		if !ok {
+			log.Warn("cache volume: the app's cachedir mount cannot be matched (read-only, subPathExpr, more than one, or not an emptyDir of the pod); not collecting it")
+			return patches
+		}
 		size := m.groupSize(ctx, pod)
 		patches = append(patches, mp.label(CacheCaptureLabel, "true")...)
 		patches = append(patches, mp.label(modelvolume.CacheKeyLabel, modelvolume.Key(uri))...)
@@ -212,7 +280,7 @@ func (m *Mutator) cacheVolumePatches(ctx context.Context, pod *corev1.Pod, main 
 		patches = append(patches, mp.annotation(modelvolume.CacheOrdinalAnnotation, strconv.Itoa(podOrdinal(pod)))...)
 		patches = append(patches, mp.annotation(modelvolume.CacheGroupSizeAnnotation, strconv.Itoa(size))...)
 		patches = append(patches, mp.annotation(CacheVolumeAnnotation, cacheDirVolumeName)...)
-		patches = append(patches, mp.annotation(CacheSubpathAnnotation, cacheSubdir)...)
+		patches = append(patches, mp.annotation(CacheSubpathAnnotation, path.Join(at.SubPath, cacheSubdir))...)
 		log.WithFields(logrus.Fields{"ordinal": podOrdinal(pod), "group_size": size}).Info("cache volume: no set yet; rank marked for collection after Ready")
 		return patches
 	}

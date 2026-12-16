@@ -1,0 +1,156 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: {{ include "containersnap.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "containersnap.labels" . | nindent 4 }}
+spec:
+  selector:
+    matchLabels:
+      {{- include "containersnap.selectorLabels" . | nindent 6 }}
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate:
+      # One node at a time. The installer does not restart containerd, but
+      # an upgrade restarts containersnapd on the node.
+      maxUnavailable: 1
+  template:
+    metadata:
+      labels:
+        {{- include "containersnap.selectorLabels" . | nindent 8 }}
+    spec:
+      # nsenter into PID 1 + privileged: the installer runs systemctl and
+      # `containerd config dump` on the host from inside the pod.
+      hostPID: true
+      # The pod's address is the node's, so the metrics Service's endpoints
+      # reach containersnapd, which runs on the host (templates/service.yaml).
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
+      {{- with .Values.priorityClassName }}
+      priorityClassName: {{ . }}
+      {{- end }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+
+      # The initContainer mutates the host. The main container is a
+      # cheap watchdog so the DaemonSet stays Ready and a rolling
+      # update can re-trigger the install on next pod replacement.
+      initContainers:
+        - name: install
+          image: {{ include "containersnap.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          securityContext:
+            privileged: true
+          env:
+            # Dispatcher: select install-on-host.sh (default) or
+            # uninstall-on-host.sh (when .Values.mode == "revert").
+            # See values.yaml for the recovery / uninstall flow.
+            - name: CONTAINERSNAP_MODE
+              value: {{ default "install" .Values.mode | quote }}
+            - name: CONTAINERSNAP_PEER
+              value: {{ .Values.discovery.peer | quote }}
+            - name: CONTAINERSNAP_REGISTRY
+              value: {{ .Values.discovery.registry.url | quote }}
+            - name: CONTAINERSNAP_DB_URL
+              value: {{ .Values.discovery.db.url | quote }}
+            - name: CONTAINERSNAP_DB_BACKEND
+              value: {{ .Values.discovery.db.backend | quote }}
+            {{- if .Values.discovery.db.tokenSecretName }}
+            - name: CONTAINERSNAP_DB_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.discovery.db.tokenSecretName }}
+                  key: token
+            {{- else if .Values.discovery.db.token }}
+            - name: CONTAINERSNAP_DB_TOKEN
+              value: {{ .Values.discovery.db.token | quote }}
+            {{- end }}
+            {{- /*
+              Mesh backend wiring. install-on-host.sh interprets the
+              presence of CONTAINERSNAP_SEED_PEER as "use --db-backend mesh"
+              (overrides CONTAINERSNAP_DB_BACKEND for the ExecStart line)
+              and adds --mesh-port from CONTAINERSNAP_MESH_PORT. Empty
+              when mesh isn't selected; the install script ignores.
+            */}}
+            - name: CONTAINERSNAP_SEED_PEER
+              value: {{ default "" .Values.discovery.mesh.seedPeers | quote }}
+            - name: CONTAINERSNAP_MESH_PORT
+              value: {{ default 9881 .Values.discovery.mesh.port | quote }}
+            - name: CONTAINERSNAP_ALLOW_REFS
+              value: {{ .Values.allowRefs | quote }}
+            - name: CONTAINERSNAP_HTTP_PORT
+              value: {{ .Values.httpPort | quote }}
+            - name: CONTAINERSNAP_TRIGGER_PORT
+              value: {{ default 19891 .Values.triggerPort | quote }}
+            - name: CONTAINERSNAP_BT_PORT
+              value: {{ default 0 .Values.btPort | quote }}
+            - name: CONTAINERSNAP_EROFS_CACHE_CAP_BYTES
+              # Format as a plain integer — large values (100 GiB = 107374182400)
+              # get YAML-parsed as float and would render as scientific notation
+              # otherwise, which containersnapd's u64 parser rejects.
+              value: {{ printf "%d" (int64 .Values.erofsCacheCapBytes) | quote }}
+            # containersnapd's --data-root. Put it on fast local disk: on a
+            # GKE H100 node pool, local NVMe
+            # (/mnt/stateful_partition/kube-ephemeral-ssd/containersnap)
+            # reads erofs images 34x faster than the pd-balanced boot disk.
+            - name: CONTAINERSNAP_DATA_ROOT
+              value: {{ .Values.hostPaths.containersnapState | quote }}
+          volumeMounts:
+            - name: host-bin
+              mountPath: /host/usr/local/bin
+            - name: host-systemd
+              mountPath: /host/etc/systemd/system
+          resources:
+            {{- toYaml .Values.resources.initContainer | nindent 12 }}
+
+      containers:
+        # Idle watchdog. Doesn't run containersnapd — that lives on host systemd
+        # (managed by the initContainer). The watchdog just keeps the
+        # DaemonSet pod Ready so a future operator-driven rolling update
+        # re-runs the initContainer.
+        - name: watchdog
+          image: {{ include "containersnap.watchdogImage" . }}
+          imagePullPolicy: {{ .Values.image.watchdog.pullPolicy }}
+          # No command/args: pause's own ENTRYPOINT is exactly what we want.
+          resources:
+            {{- toYaml .Values.resources.watchdog | nindent 12 }}
+
+      volumes:
+        - name: host-bin
+          hostPath:
+            path: {{ .Values.hostPaths.bin }}
+            type: DirectoryOrCreate
+        - name: host-systemd
+          hostPath:
+            path: {{ .Values.hostPaths.systemd }}
+            type: Directory

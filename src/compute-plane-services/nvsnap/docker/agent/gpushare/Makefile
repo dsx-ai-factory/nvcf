@@ -4,13 +4,21 @@
 # libnvsnap_gpushare.so: LD_PRELOAD shim that releases and re-maps GPU memory
 # shared between processes around a CUDA checkpoint (see gpushare.h).
 # nvsnap-gpu-suspend: drives it and the CUDA checkpoint API.
-# Needs CUDA >= 13 headers (cuda.h: CUcheckpointGpuPair for --gpu-map).
+# libnvsnap_ibv.so: NCCL's verbs (NCCL_IBVERBS_LIB), destroyed before a
+# checkpoint and created again after it (nvsnap_ibv.c).
+# Needs CUDA >= 13 headers (cuda.h: CUcheckpointGpuPair for --gpu-map; nvml.h:
+# the memory guard), the rdma-core headers (infiniband/verbs.h) and UCX's
+# (ucp/api/ucp.h: nvsnap_ucx.c, built into libnvsnap_gpushare.so).
+# libnvsnap_gpushare.so calls no UCX library of its own: it passes each
+# call on to the UCX copy the caller loaded.
 
 CC ?= gcc
 CUDA_INC ?= /usr/local/cuda/include
+IBV_INC ?= /usr/include
+UCX_INC ?= /usr/include
 CFLAGS ?= -O2 -Wall -Wextra
 
-all: libnvsnap_gpushare.so nvsnap-gpu-suspend
+all: libnvsnap_gpushare.so nvsnap-gpu-suspend libnvsnap_ibv.so
 
 # Every function starts with no-ops (-fpatchable-function-entry): the library
 # hands its wrappers out for the driver's entry points, and a program that
@@ -22,13 +30,21 @@ all: libnvsnap_gpushare.so nvsnap-gpu-suspend
 # relocates; it then hooks our entries another way. GCC 8 and later.
 GPUSHARE_ENTRY ?= -fpatchable-function-entry=4
 
-libnvsnap_gpushare.so: gpushare.c gpushare.h
-	$(CC) $(CFLAGS) $(GPUSHARE_ENTRY) -fPIC -shared -I. -I$(CUDA_INC) -o $@ gpushare.c -ldl -lpthread
+# nvsnap_rdma_users.c and nvsnap_ucx.c are #included by gpushare.c (one
+# translation unit).
+libnvsnap_gpushare.so: gpushare.c gpushare.h nocancel.h nvsnap_rdma_users.c nvsnap_ucx.c nvsnap_ucx.h
+	$(CC) $(CFLAGS) $(GPUSHARE_ENTRY) -fPIC -shared -I. -I$(CUDA_INC) -I$(UCX_INC) -o $@ gpushare.c -ldl -lpthread
+
+# Only NCCL loads it (dlopen, local): its verbs symbols, at the versions
+# NCCL asks for, never reach the process's other users of verbs.
+libnvsnap_ibv.so: nvsnap_ibv.c nocancel.h nvsnap_ibv.map
+	$(CC) $(CFLAGS) $(GPUSHARE_ENTRY) -fPIC -shared -fvisibility=hidden -I$(IBV_INC) -I$(CUDA_INC) \
+		-Wl,--version-script=nvsnap_ibv.map -Wl,-soname,libnvsnap_ibv.so -o $@ nvsnap_ibv.c -ldl -lpthread
 
 nvsnap-gpu-suspend: nvsnap-gpu-suspend.c gpushare.h
 	$(CC) $(CFLAGS) -I. -I$(CUDA_INC) -o $@ nvsnap-gpu-suspend.c -ldl -lpthread
 
 clean:
-	rm -f libnvsnap_gpushare.so nvsnap-gpu-suspend
+	rm -f libnvsnap_gpushare.so nvsnap-gpu-suspend libnvsnap_ibv.so
 
 .PHONY: all clean

@@ -23,6 +23,8 @@ import (
 
 	chimiddleware "github.com/go-chi/chi/v5/middleware"
 	"github.com/google/uuid"
+
+	"github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/requestid"
 )
 
 const (
@@ -50,7 +52,8 @@ func IsAnthropicRequest(r *http.Request) bool {
 func RequestID(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		id := r.Header.Get(RequestIDHeader)
-		if id == "" {
+		if reason := requestid.Validate(id); reason != requestid.Valid {
+			recordRequestIDReplacement(r.Context(), reason)
 			id = NewRequestID()
 		}
 		r.Header.Set(RequestIDHeader, id)

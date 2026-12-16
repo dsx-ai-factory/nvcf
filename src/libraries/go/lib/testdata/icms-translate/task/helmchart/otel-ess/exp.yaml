@@ -51,6 +51,7 @@ spec:
     port: 19090
     protocol: TCP
     targetPort: 19090
+  publishNotReadyAddresses: true
   selector:
     nvca.nvcf.nvidia.io/byoo-metrics-egress-target: byoo-otel-collector
 status:

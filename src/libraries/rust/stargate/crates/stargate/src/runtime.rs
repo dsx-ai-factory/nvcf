@@ -21,6 +21,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
+use tokio_util::sync::CancellationToken;
 use tracing::info;
 
 use stargate_forwarding::ForwardingResolver;
@@ -86,6 +87,10 @@ pub struct StargateRuntimeConfig {
     pub lb_config_path: Option<String>,
     /// Prefix prepended to Prometheus metric names.
     pub metrics_prefix: String,
+    /// Release version of the binary, exported as the `version` label of the build info series.
+    pub build_version: String,
+    /// Commit of the binary, exported as the `revision` label of the build info series.
+    pub build_revision: String,
     /// Optional resolver for the development-only peer relay.
     pub forwarding: Option<Arc<dyn ForwardingResolver>>,
     /// Authenticates worker registrations and tunneled requests.
@@ -290,6 +295,7 @@ impl StargateRuntime {
 
         let metrics = StargateMetrics::new_with_prefix(&self.config.metrics_prefix)
             .context("failed to create prometheus metrics registry")?;
+        metrics.set_build_info(&self.config.build_version, &self.config.build_revision);
         let metrics_listener = metrics_listener
             .map(|listener| into_tokio_tcp_listener(listener, "metrics"))
             .transpose()?;
@@ -329,6 +335,8 @@ impl StargateRuntime {
         );
 
         let (tasks, critical_failure_rx) = CriticalTaskGroup::new("stargate");
+        let reverse_tunnel_close = CancellationToken::new();
+        let reverse_tunnel_close_guard = reverse_tunnel_close.clone().drop_guard();
         let (backend_connectivity, reverse_tunnel) = match self.reverse_tunnel {
             Some(reverse_tunnel) => {
                 let registration_config = reverse_tunnel.registration_config();
@@ -336,6 +344,7 @@ impl StargateRuntime {
                     .start_reverse_listener(
                         shared_state.clone(),
                         tasks.clone(),
+                        reverse_tunnel_close.clone(),
                         self.config.forwarding.clone(),
                         reverse_tunnel.socket,
                         metrics.clone(),
@@ -386,6 +395,7 @@ impl StargateRuntime {
         );
         dynamic_config
             .register_entry_gauge(&metrics)
+            .inspect_err(|_| tasks.begin_shutdown())
             .context("failed to register routing expression cache metrics")?;
         tasks
             .task_tracker()
@@ -441,10 +451,16 @@ impl StargateRuntime {
 
         spawn_model_discovery_grpc_server(&tasks, model_discovery_listener, service);
 
-        spawn_http_proxy_server(&tasks, http_listener, proxy_router);
+        spawn_http_proxy_server(
+            &tasks,
+            http_listener,
+            proxy_router,
+            reverse_tunnel_close_guard,
+        );
 
         Ok(StargateHandle {
             tasks,
+            reverse_tunnel_close,
             critical_failure_rx,
             metrics,
             state: shared_state,
@@ -465,6 +481,7 @@ impl Default for WarmupConfig {
 
 pub struct StargateHandle {
     tasks: CriticalTaskGroup,
+    reverse_tunnel_close: CancellationToken,
     critical_failure_rx: flume::Receiver<CriticalTaskFailure>,
     metrics: Arc<StargateMetrics>,
     state: Arc<StargateState>,
@@ -496,13 +513,19 @@ impl StargateHandle {
     pub async fn wait_for_shutdown(&self, timeout: Duration) -> bool {
         tokio::select! {
             _ = self.tasks.wait() => true,
-            _ = tokio::time::sleep(timeout) => false,
+            _ = tokio::time::sleep(timeout) => {
+                if self.tasks.is_stopping() {
+                    self.reverse_tunnel_close.cancel();
+                }
+                false
+            }
         }
     }
 }
 
 impl Drop for StargateHandle {
     fn drop(&mut self) {
+        self.reverse_tunnel_close.cancel();
         self.tasks.begin_shutdown();
     }
 }
@@ -661,12 +684,15 @@ mod tests {
                     tls_reload_interval: stargate_tls::DEFAULT_TLS_RELOAD_INTERVAL,
                     quic_insecure: true,
                     tunnel_protocol: Default::default(),
+                    reverse_tunnel_liveness: Default::default(),
                     direct_quic_connections: 1,
                 },
                 retry: Default::default(),
             },
             lb_config_path: None,
             metrics_prefix: crate::metrics::DEFAULT_PREFIX.to_string(),
+            build_version: "test".to_string(),
+            build_revision: String::new(),
             forwarding: None,
             authenticator: Arc::new(crate::auth::OpenAuthenticator),
             warmup: WarmupConfig::default(),
@@ -679,6 +705,7 @@ mod tests {
     ) -> StargateHandle {
         StargateHandle {
             tasks,
+            reverse_tunnel_close: CancellationToken::new(),
             critical_failure_rx,
             metrics: StargateMetrics::new().expect("metrics should initialize"),
             state: Arc::new(StargateState::new()),

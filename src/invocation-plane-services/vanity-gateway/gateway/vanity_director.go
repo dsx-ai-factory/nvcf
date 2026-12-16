@@ -135,7 +135,10 @@ func requestProxy(base *httputil.ReverseProxy, request *http.Request, proxyErr *
 	rp.ModifyResponse = func(resp *http.Response) error {
 		middleware.DropUpstreamRequestIDHeaders(request.Context(), resp.Header)
 		markUpstreamResponse(request, resp)
-		return modifyTooManyRequestsResponse(resp)
+		err := modifyTooManyRequestsResponse(resp)
+		// After the message hook, so tooManyRequestsMessage stays on real rate limits.
+		rewriteOverloadAs429(request, resp)
+		return err
 	}
 	rp.ErrorHandler = func(writer http.ResponseWriter, request *http.Request, err error) {
 		if proxyErr != nil {
@@ -146,30 +149,65 @@ func requestProxy(base *httputil.ReverseProxy, request *http.Request, proxyErr *
 	return &rp
 }
 
-// writeProxyError maps a canceled inbound request to 499; all other ReverseProxy
-// ErrorHandler failures remain 502.
+// writeProxyError maps a canceled inbound request, or a streamed client
+// upload that fails after dispatch, to 499, and a body over the route limit
+// to the same error as before dispatch. All other ReverseProxy ErrorHandler
+// failures remain 502.
 func writeProxyError(writer http.ResponseWriter, request *http.Request, err error) {
-	if clientClosedRequest(request) {
-		addGatewayProxyOutcome(request, middleware.GatewayProxyOutcomeClientCanceled)
-		writer.Header().Set(middleware.ErrorSourceHeader, string(middleware.GatewayProxyOutcomeClientCanceled))
-		zap.L().Debug("proxy request canceled",
-			zap.String(string(middleware.GatewayProxyOutcomeMetricAttribute), string(middleware.GatewayProxyOutcomeClientCanceled)),
-			zap.Error(err),
-		)
-		if writeProtocolError(writer, proxyErrorProtocol(request), statusClientClosedRequest, "", "client closed the request") {
-			return
-		}
-		writer.Header().Set("Content-Type", "application/problem+json")
-		writer.WriteHeader(statusClientClosedRequest)
-		_ = json.NewEncoder(writer).Encode(ProblemDetails{
-			Type:   "about:blank",
-			Title:  "Client Closed Request",
-			Status: statusClientClosedRequest,
-			Detail: "Client closed the request before a response was produced.",
-		})
+	var maxBytesErr *http.MaxBytesError
+	var bodyErr *clientBodyReadError
+	switch {
+	case clientClosedRequest(request):
+		writeClientClosedRequest(writer, request, err)
+	case errors.As(err, &maxBytesErr):
+		writeRequestTooLargeAfterDispatch(writer, request, maxBytesErr)
+	case errors.As(err, &bodyErr):
+		// A streamed upload that fails after dispatch is a client failure,
+		// not an upstream one, so it is not reported as 502.
+		writeClientClosedRequest(writer, request, err)
+	default:
+		writeBadGatewayProblem(writer, request, err)
+	}
+}
+
+func writeClientClosedRequest(writer http.ResponseWriter, request *http.Request, err error) {
+	addGatewayProxyOutcome(request, middleware.GatewayProxyOutcomeClientCanceled)
+	writer.Header().Set(middleware.ErrorSourceHeader, string(middleware.GatewayProxyOutcomeClientCanceled))
+	zap.L().Debug("proxy request canceled",
+		zap.String(string(middleware.GatewayProxyOutcomeMetricAttribute), string(middleware.GatewayProxyOutcomeClientCanceled)),
+		zap.Error(err),
+	)
+	if writeProtocolError(writer, proxyErrorProtocol(request), statusClientClosedRequest, "", "client closed the request") {
 		return
 	}
-	writeBadGatewayProblem(writer, request, err)
+	writer.Header().Set("Content-Type", "application/problem+json")
+	writer.WriteHeader(statusClientClosedRequest)
+	_ = json.NewEncoder(writer).Encode(ProblemDetails{
+		Type:   "about:blank",
+		Title:  "Client Closed Request",
+		Status: statusClientClosedRequest,
+		Detail: "Client closed the request before a response was produced.",
+	})
+}
+
+// writeRequestTooLargeAfterDispatch answers a streamed model request whose
+// body passed the route limit after forwarding began and before the upstream
+// responded. The response matches the one written when the limit is reached
+// before dispatch. The upstream sees an incomplete body, never a truncated
+// complete one.
+func writeRequestTooLargeAfterDispatch(writer http.ResponseWriter, request *http.Request, maxBytesErr *http.MaxBytesError) {
+	rejection := streamedRequestRejection(request)
+	rejection.outcome, rejection.limit = requestBodyRejectedStreamed, maxBytesErr.Limit
+	recordRequestBodyRejected(request, rejection)
+	markGatewayRejected(writer, request)
+	// The client's route, not the outgoing path, picks the error shape, as it
+	// does when the limit is reached before dispatch.
+	if protocol := requestProtocol(request); protocol != nativeProtocolNone {
+		status, kind, message := requestReadFailure(protocol, maxBytesErr)
+		writeNativeError(writer, request, status, kind, message)
+		return
+	}
+	writeOpenAIRequestTooLarge(writer, maxBytesErr, "")
 }
 
 func writeBadGatewayProblem(writer http.ResponseWriter, request *http.Request, err error) {
@@ -253,7 +291,9 @@ type ProblemDetails struct {
 func newGatewayReverseProxy(transport http.RoundTripper) *httputil.ReverseProxy {
 	return &httputil.ReverseProxy{
 		Director: func(request *http.Request) {
-			// already directed, needed to be able to error
+			// Already directed; drop client host overrides that upstream would route on.
+			request.Header.Del("Forwarded")
+			request.Header.Del("X-Forwarded-Host")
 		},
 		FlushInterval:  -1,
 		BufferPool:     pool.ByteSlice,
@@ -386,6 +426,25 @@ func setPollingHeaderIfNotPresent(request *http.Request, sessionTimeout config.S
 		}
 		request.Header.Set(NVCFPollSeconds, strconv.Itoa(int(sessionTimeout)))
 	}
+}
+
+const overloadAs429Key contextKey = nativeProtocolKey + 1
+
+// rewriteOverloadAs429 turns an upstream 529 into 429 with Retry-After on
+// routes with overloadAs429, so the caller retries elsewhere instead of
+// counting a failure. The body is kept. Every 529 is rewritten, because the
+// upstream does not say why it sent it.
+func rewriteOverloadAs429(request *http.Request, resp *http.Response) {
+	if on, _ := request.Context().Value(overloadAs429Key).(bool); !on || resp.StatusCode != statusOverloaded {
+		return
+	}
+	resp.StatusCode = http.StatusTooManyRequests
+	resp.Status = "429 Too Many Requests"
+	if resp.Header.Get("Retry-After") == "" {
+		resp.Header.Set("Retry-After", "1")
+	}
+	addGatewayProxyOutcome(request, middleware.GatewayProxyOutcomeUpstreamOverloaded)
+	resp.Header.Set(middleware.ErrorSourceHeader, string(middleware.GatewayProxyOutcomeUpstreamOverloaded))
 }
 
 func modifyTooManyRequestsResponse(resp *http.Response) error {

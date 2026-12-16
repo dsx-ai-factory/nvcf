@@ -74,6 +74,7 @@ for mode in bridge versioned; do
     else
         grep -q 'jwt-plugin-lifecycle wait-ready' "$rendered"
         grep -q 'Rotate member' "$rendered"
+        grep -q 'still serves previous JWT target' "$rendered"
         grep -q 'jwt-plugin-lifecycle deployment-preflight' "$rendered"
         migrations="$test_root/migrations.yaml"
         yq 'select(.kind == "Job" and .metadata.name == "openbao-server-migrations")' "$rendered" > "$migrations"

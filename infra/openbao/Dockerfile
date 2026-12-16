@@ -19,9 +19,15 @@ ARG BAO_RUNTIME_IMAGE=openbao/openbao:2.6.3@sha256:a60afafda36337abe833c4a63894b
 # Preserve the published bytes, including their build metadata. Rebuilding the
 # old source would not preserve the digest stored in existing catalogs.
 ARG JWT_LEGACY_IMAGE=nvcr.io/nvidia/nvcf/nvcf-openbao:2.6.3-nv-1.3.7@sha256:0400a19179569c7c718106fccf6b296d169dcf5c6df0f17272f7d2453785337e
+# The last published image whose target is JWT_PLUGIN_PREVIOUS_VERSION. Its
+# exact target bytes serve existing mounts on that version and rollback to it.
+ARG JWT_PREVIOUS_IMAGE=nvcr.io/nvidia/nvcf/nvcf-openbao:2.6.3-nv-1.3.9@sha256:d5183824214a001c6b244ef1deeab37f928d3a2d2e405e3c958f7ecd5ed6f9c7
+# false builds a target-only image without the legacy and previous binaries.
 ARG JWT_INCLUDE_LEGACY=true
 
 FROM ${JWT_LEGACY_IMAGE} AS legacy-plugin
+
+FROM ${JWT_PREVIOUS_IMAGE} AS previous-plugin
 
 FROM --platform=$BUILDPLATFORM ${GO_IMAGE} AS bao-build
 ARG BAO_VERSION
@@ -60,12 +66,15 @@ COPY scripts/package-jwt-plugins.sh /package-jwt-plugins.sh
 
 FROM plugin-package-base AS plugin-package-true
 COPY --from=legacy-plugin /openbao/plugins/vault-plugin-secrets-jwt /legacy/vault-plugin-secrets-jwt
+COPY --from=previous-plugin /openbao/plugins/ /previous/plugins/
+COPY --from=previous-plugin /openbao/jwt-plugin-versions.env /previous/jwt-plugin-versions.env
 RUN JWT_INCLUDE_LEGACY=true /bin/sh /package-jwt-plugins.sh
 
 FROM plugin-package-base AS plugin-package-false
 RUN JWT_INCLUDE_LEGACY=false /bin/sh /package-jwt-plugins.sh
 
-# BuildKit skips the legacy image dependency when selecting target-only output.
+# BuildKit skips the legacy and previous image dependencies when selecting
+# target-only output.
 FROM plugin-package-${JWT_INCLUDE_LEGACY} AS plugin-package
 
 FROM ${BAO_RUNTIME_IMAGE}

@@ -63,14 +63,14 @@ func TestRestoreClockArgs(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, restoreClockFile), []byte("4000\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if args, _ := restoreClockArgs(dir, false, true); args != nil {
+	if args, _ := restoreClockArgs(dir, false, true, 0, false); args != nil {
 		t.Errorf("without --timens-budget: %v", args)
 	}
-	args, b := restoreClockArgs(dir, true, false)
+	args, b := restoreClockArgs(dir, true, false, 0, false)
 	if b != 5*time.Second+restoreClockSlack || strings.Join(args, " ") != "--timens-budget "+strconv.FormatInt(b.Milliseconds(), 10) {
 		t.Errorf("CRIU only: %v %s", args, b)
 	}
-	args, b = restoreClockArgs(dir, true, true)
+	args, b = restoreClockArgs(dir, true, true, 0, false)
 	want := "--timens-budget " + strconv.FormatInt(b.Milliseconds(), 10) + " --leave-stopped --timens-no-wait"
 	if b != 88*time.Second+restoreClockSlack || strings.Join(args, " ") != want {
 		t.Errorf("through the GPU reload: %v %s, want %q", args, b, want)
@@ -184,14 +184,14 @@ func TestClockWaited(t *testing.T) {
 	}
 }
 
-// Every pid's remap reply is kept whole, and nothing else.
+// Every pid's remap reply is read for its numbers, and nothing else.
 func TestRemapReplies(t *testing.T) {
 	out := "fabric map: 283 handle(s) in /f/out.694; waiting for /f/in\n" +
 		"pid=694 remap /f/in: ok remapped 333 mapping(s), 77 host buffer(s) in 3.10s: host register 2.40s (614400 MiB; prefault 31.2s, waited 0.0s)\n" +
 		"pid=695 remap /f/in: ok remapped 333 mapping(s)\n" +
 		"pid=694 clock 1.000s behind the dump\nresumed\n"
 	got := remapReplies(out)
-	if len(got) != 2 || !strings.HasSuffix(got[0], "waited 0.0s)") || !strings.HasPrefix(got[1], "pid=695 remap") {
+	if len(got) != 2 || got[0] != (remapReply{"694", "333", "77", "3.10"}) || got[1] != (remapReply{pid: "695", mappings: "333"}) {
 		t.Errorf("remap replies %q", got)
 	}
 	if remapReplies("resumed\n") != nil {
@@ -200,7 +200,7 @@ func TestRemapReplies(t *testing.T) {
 }
 
 func TestGPUShareResumeArgsClockAt(t *testing.T) {
-	got := strings.Join(gpushareResumeArgs("", "", true, 1234, []int{7}), " ")
+	got := strings.Join(gpushareResumeArgs("", "", true, 0, 1234, []int{7}), " ")
 	if got != "--hold-gate --clock-at 1234 resume 7" {
 		t.Errorf("args %q", got)
 	}
@@ -237,5 +237,70 @@ func TestRestoredTasksToResume_NestedNamespace(t *testing.T) {
 	}
 	if _, err := restoredTasksToResume(base, 6001, 5000, []int{100099}, nil); err == nil {
 		t.Fatal("a missing task did not fail")
+	}
+}
+
+// A group restore gives every GPU rank one budget, so the ranks resume
+// together: a rank whose node has no restore of its checkpoint yet would
+// otherwise wait out the estimate while the others resume on their own
+// last span, and hold them, their network locked, for the difference
+// (61 s on a 4-node Kimi-K3 instance, whose leader exited before the
+// unlock).
+func TestGroupRestoreSpanBudget(t *testing.T) {
+	dir := t.TempDir()
+	writeSized(t, filepath.Join(dir, "pages-1.img"), 3<<30)
+	writeSized(t, filepath.Join(dir, "gpushare", "chunks", "a"), 32<<30)
+	estimate := time.Second + restoreClockSlack + 2*time.Second + restoreGPUSlack
+	if err := recordRestoreSpan(dir, 40*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := groupSpanBudget(dir, 0, false), 44*time.Second+restoreClockSlack; got != want {
+		t.Errorf("not a group: %s, want this node's record %s", got, want)
+	}
+	if got, want := groupSpanBudget(dir, 100_000, false), 110*time.Second+restoreClockSlack; got != want {
+		t.Errorf("group span: %s, want %s", got, want)
+	}
+	if got := groupSpanBudget(dir, groupSpanUnknown, false); got != estimate {
+		t.Errorf("a rank without a record: %s, want every rank on the estimate %s", got, estimate)
+	}
+	if got := groupSpanBudget(dir, int64(10*time.Hour/time.Millisecond), false); got != restoreClockMax {
+		t.Errorf("group span past the bound: %s", got)
+	}
+	_, b := restoreClockArgs(dir, true, true, 100_000, false)
+	if b != 110*time.Second+restoreClockSlack {
+		t.Errorf("restoreClockArgs ignores the group span: %s", b)
+	}
+	if _, b := restoreClockArgs(dir, true, false, 100_000, false); b == 110*time.Second+restoreClockSlack {
+		t.Errorf("CRIU-only budget took the group's GPU span")
+	}
+	// A learned span, another checkpoint's, only shortens the wait: never
+	// past this checkpoint's estimate.
+	if got := groupSpanBudget(dir, 100_000, true); got != estimate {
+		t.Errorf("learned span past the estimate: %s, want the estimate %s", got, estimate)
+	}
+	if got, want := groupSpanBudget(dir, 10_000, true), 11*time.Second+restoreClockSlack; got != want {
+		t.Errorf("learned span under the estimate: %s, want %s", got, want)
+	}
+	if _, b := restoreClockArgs(dir, true, true, 100_000, true); b != estimate {
+		t.Errorf("restoreClockArgs does not bound a learned span: %s", b)
+	}
+}
+
+// The group span is the slowest rank's last restore, or unknown when a
+// rank has none on its node.
+func TestGroupRestoreSpan(t *testing.T) {
+	for _, c := range []struct {
+		spans []int64
+		known []bool
+		want  int64
+	}{
+		{[]int64{40_000, 41_500, 40_900}, []bool{true, true, true}, 41_500},
+		{[]int64{40_000, 0, 40_900}, []bool{true, false, true}, groupSpanUnknown},
+		{[]int64{40_000}, []bool{true}, 40_000},
+		{nil, nil, groupSpanUnknown},
+	} {
+		if got := groupRestoreSpan(c.spans, c.known); got != c.want {
+			t.Errorf("%v %v: %d, want %d", c.spans, c.known, got, c.want)
+		}
 	}
 }

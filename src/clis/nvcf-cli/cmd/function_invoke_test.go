@@ -19,11 +19,83 @@ package cmd
 
 import (
 	"encoding/json"
+	"errors"
+	"net"
+	"os"
+	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/spf13/cobra"
+	"github.com/spf13/viper"
+	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/protobuf/types/known/structpb"
+
+	"nvcf-cli/internal/client"
+	"nvcf-cli/internal/state"
 )
+
+func TestInvokeCommandRunsNativeGRPCAgainstLocalFixture(t *testing.T) {
+	isolateViperConfig(t)
+	configureAdminTest(t, "http://api.example.invalid")
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	received := make(chan metadata.MD, 1)
+	response, err := structpb.NewStruct(map[string]any{"result": "fixture"})
+	require.NoError(t, err)
+	server := grpc.NewServer(grpc.UnknownServiceHandler(func(_ any, stream grpc.ServerStream) error {
+		request := &structpb.Struct{}
+		if err := stream.RecvMsg(request); err != nil {
+			return err
+		}
+		md, _ := metadata.FromIncomingContext(stream.Context())
+		received <- md
+		return stream.SendMsg(response)
+	}))
+	t.Cleanup(func() { server.Stop(); _ = listener.Close() })
+	go func() { _ = server.Serve(listener) }()
+	viper.Set("grpc_url", listener.Addr().String())
+	t.Setenv("NVCF_GRPC_URL", listener.Addr().String())
+	GetStateManagerForCurrentCommand().SetTokens("fixture-admin", "fixture-api-key", time.Time{}, time.Time{})
+	require.NoError(t, SaveStateForCurrentCommand())
+	previous := invokeFlags
+	t.Cleanup(func() { invokeFlags = previous })
+	invokeFlags.useGRPC = true
+	invokeFlags.inputFile = filepath.Join(t.TempDir(), "invoke.json")
+	require.NoError(t, os.WriteFile(invokeFlags.inputFile, []byte(`{"functionId":"function","versionId":"version","grpcPlaintext":true,"timeout":2,"requestBody":{"message":"fixture"}}`), 0o600))
+	var runErr error
+	output := captureStdout(t, func() { runErr = runInvoke(&cobra.Command{}, nil) })
+	require.NoError(t, runErr)
+	require.Contains(t, output, "fixture")
+	select {
+	case md := <-received:
+		require.Equal(t, []string{"Bearer fixture-api-key"}, md.Get("authorization"))
+		require.Equal(t, []string{"function"}, md.Get("function-id"))
+		require.Equal(t, []string{"version"}, md.Get("function-version-id"))
+	case <-time.After(2 * time.Second):
+		t.Fatal("local gRPC fixture received no request")
+	}
+}
+
+func TestInvocationOptionsAreAbsentWithoutOverrides(t *testing.T) {
+	require.Nil(t, invokeOptionsFromConfig(&InvokeConfig{}))
+}
+
+func TestInvocationHumanOutputPrefersResponseBody(t *testing.T) {
+	oldJSON := jsonOutput
+	jsonOutput = false
+	t.Cleanup(func() { jsonOutput = oldJSON })
+	response := &client.InvokeFunctionResponse{Status: "fulfilled", ResponseBody: map[string]interface{}{"selected": "body"}, Response: map[string]interface{}{"selected": "fallback"}}
+	var err error
+	output := captureStdout(t, func() { err = outputInvokeResponse(response) })
+	require.NoError(t, err)
+	require.Contains(t, output, `"selected": "body"`)
+	require.NotContains(t, output, "fallback")
+}
 
 func TestInvokeConfigParsesVanityGatewayFromJSON(t *testing.T) {
 	t.Parallel()
@@ -216,5 +288,360 @@ func TestLoadInvokeConfigVanityGatewayFlags(t *testing.T) {
 	}
 	if config.Path != "/bdd/echo" {
 		t.Fatalf("config.Path = %q, want %q", config.Path, "/bdd/echo")
+	}
+}
+
+func TestLoadInvokeConfigFileFlagsAndErrors(t *testing.T) {
+	previousFlags := invokeFlags
+	t.Cleanup(func() { invokeFlags = previousFlags })
+
+	dir := t.TempDir()
+	validFile := dir + "/invoke.json"
+	malformedFile := dir + "/malformed.json"
+	if err := os.WriteFile(validFile, []byte(`{"functionId":"json-function","versionId":"json-version","inferenceUrl":"/json-url","path":"/json-path","vanityHost":"json-host","modelName":"json-model","requestBody":{"source":"json"},"timeout":17,"pollDurationSeconds":9,"grpcService":"json-service","grpcMethod":"JsonMethod","grpcPlaintext":true}`), 0o600); err != nil {
+		t.Fatalf("write valid fixture: %v", err)
+	}
+	if err := os.WriteFile(malformedFile, []byte(`{"functionId":`), 0o600); err != nil {
+		t.Fatalf("write malformed fixture: %v", err)
+	}
+
+	tests := []struct {
+		name      string
+		inputFile string
+		changed   map[string]string
+		setFlags  func()
+		want      *InvokeConfig
+		wantErr   string
+	}{
+		{
+			name:      "retains JSON values and defaults when flags are unchanged",
+			inputFile: validFile,
+			want:      &InvokeConfig{FunctionID: "json-function", VersionID: "json-version", InferenceURL: "/json-url", Path: "/json-path", VanityHost: "json-host", ModelName: "json-model", RequestBody: map[string]interface{}{"source": "json"}, Timeout: 17, PollDurationSeconds: 9, GRPCService: "json-service", GRPCMethod: "JsonMethod", GRPCPlaintext: true},
+		},
+		{
+			name:      "changed flags override all JSON values",
+			inputFile: validFile,
+			changed:   map[string]string{"function-id": "flag-function", "version-id": "flag-version", "inference-url": "/flag-url", "path": "/flag-path", "vanity-host": "flag-host", "model-name": "flag-model", "request-body": `{"source":"flag"}`, "timeout": "31", "poll-duration": "12", "grpc-service": "flag-service", "grpc-method": "FlagMethod", "grpc-plaintext": "false"},
+			want:      &InvokeConfig{FunctionID: "flag-function", VersionID: "flag-version", InferenceURL: "/flag-url", Path: "/flag-path", VanityHost: "flag-host", ModelName: "flag-model", RequestBody: map[string]interface{}{"source": "flag"}, Timeout: 31, PollDurationSeconds: 12, GRPCService: "flag-service", GRPCMethod: "FlagMethod"},
+		},
+		{
+			name: "defaults without input file",
+			want: &InvokeConfig{Timeout: 60, PollDurationSeconds: 5},
+		},
+		{name: "missing input file", inputFile: dir + "/missing.json", wantErr: "failed to read input file"},
+		{name: "malformed JSON file", inputFile: malformedFile, wantErr: "failed to parse JSON file"},
+		{name: "invalid request body JSON", changed: map[string]string{"request-body": "{"}, wantErr: "invalid JSON in request-body"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			invokeFlags = struct {
+				inputFile           string
+				functionID          string
+				versionID           string
+				inferenceURL        string
+				path                string
+				vanityHost          string
+				modelName           string
+				requestBody         string
+				timeout             int
+				pollDurationSeconds int
+				useGRPC             bool
+				grpcService         string
+				grpcMethod          string
+				grpcPlaintext       bool
+			}{}
+			invokeFlags.inputFile = tt.inputFile
+			cmd := &cobra.Command{}
+			cmd.Flags().String("function-id", "", "")
+			cmd.Flags().String("version-id", "", "")
+			cmd.Flags().String("inference-url", "", "")
+			cmd.Flags().String("path", "", "")
+			cmd.Flags().String("vanity-host", "", "")
+			cmd.Flags().String("model-name", "", "")
+			cmd.Flags().String("request-body", "", "")
+			cmd.Flags().Int("timeout", 60, "")
+			cmd.Flags().Int("poll-duration", 5, "")
+			cmd.Flags().String("grpc-service", "", "")
+			cmd.Flags().String("grpc-method", "", "")
+			cmd.Flags().Bool("grpc-plaintext", false, "")
+			for name, value := range tt.changed {
+				if err := cmd.Flags().Set(name, value); err != nil {
+					t.Fatalf("set --%s: %v", name, err)
+				}
+				switch name {
+				case "function-id":
+					invokeFlags.functionID = value
+				case "version-id":
+					invokeFlags.versionID = value
+				case "inference-url":
+					invokeFlags.inferenceURL = value
+				case "path":
+					invokeFlags.path = value
+				case "vanity-host":
+					invokeFlags.vanityHost = value
+				case "model-name":
+					invokeFlags.modelName = value
+				case "request-body":
+					invokeFlags.requestBody = value
+				case "timeout":
+					invokeFlags.timeout = 31
+				case "poll-duration":
+					invokeFlags.pollDurationSeconds = 12
+				case "grpc-service":
+					invokeFlags.grpcService = value
+				case "grpc-method":
+					invokeFlags.grpcMethod = value
+				case "grpc-plaintext":
+					invokeFlags.grpcPlaintext = false
+				}
+			}
+			config, err := loadInvokeConfig(cmd)
+			if tt.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Fatalf("error = %v, want containing %q", err, tt.wantErr)
+				}
+				if config != nil {
+					t.Fatalf("config = %#v, want nil on error", config)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("loadInvokeConfig: %v", err)
+			}
+			if !reflect.DeepEqual(config, tt.want) {
+				t.Fatalf("config = %#v, want %#v", config, tt.want)
+			}
+		})
+	}
+}
+
+func TestNativeGRPCInvocationLocalServer(t *testing.T) {
+	for _, tc := range []struct {
+		name                                                                     string
+		jsonMode, custom, expired, missingKey, invalidBody, tlsMode, serverError bool
+	}{
+		{name: "default method"}, {name: "custom method json", jsonMode: true, custom: true},
+		{name: "expired key warning", expired: true}, {name: "missing key", missingKey: true},
+		{name: "invalid protobuf input", invalidBody: true}, {name: "TLS handshake failure", tlsMode: true},
+		{name: "service error", serverError: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			listener, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			server := grpc.NewServer(grpc.UnknownServiceHandler(func(_ any, stream grpc.ServerStream) error {
+				request := &structpb.Struct{}
+				if err := stream.RecvMsg(request); err != nil {
+					return err
+				}
+				md, _ := metadata.FromIncomingContext(stream.Context())
+				if got := md.Get("authorization"); len(got) != 1 || got[0] != "Bearer grpc-unit-key" {
+					t.Errorf("unexpected fixture authorization")
+				}
+				if got := md.Get("function-id"); len(got) != 1 || got[0] != "function-1" {
+					t.Errorf("function routing: %v", got)
+				}
+				if got := md.Get("nvcf-poll-seconds"); len(got) != 1 || got[0] != "3" {
+					t.Errorf("poll metadata: %v", got)
+				}
+				if request.AsMap()["message"] != "hello" {
+					t.Errorf("request: %v", request.AsMap())
+				}
+				if tc.serverError {
+					return errors.New("fixture service rejected request")
+				}
+				response, _ := structpb.NewStruct(map[string]any{"reply": "ack"})
+				return stream.SendMsg(response)
+			}))
+			go func() { _ = server.Serve(listener) }()
+			t.Cleanup(func() { server.Stop(); _ = listener.Close() })
+			previousJSON := jsonOutput
+			jsonOutput = tc.jsonMode
+			t.Cleanup(func() { jsonOutput = previousJSON })
+			current := &state.State{APIKey: "grpc-unit-key"}
+			if tc.expired {
+				current.APIKeyExpiration = time.Now().Add(-time.Hour)
+			}
+			if tc.missingKey {
+				current.APIKey = ""
+			}
+			config := &InvokeConfig{FunctionID: "function-1", VersionID: "version-1", Timeout: 1, PollDurationSeconds: 3, GRPCPlaintext: !tc.tlsMode, RequestBody: map[string]any{"message": "hello"}}
+			if tc.custom {
+				config.GRPCService = "unit.Service"
+				config.GRPCMethod = "Echo"
+			}
+			if tc.invalidBody {
+				config.RequestBody["invalid"] = make(chan int)
+			}
+			var runErr error
+			out := captureStdout(t, func() { runErr = invokeViaGRPC(&client.Config{BaseGRPCURL: listener.Addr().String()}, current, config) })
+			if tc.missingKey {
+				if runErr == nil || !strings.Contains(runErr.Error(), "API key required") {
+					t.Fatalf("error=%v", runErr)
+				}
+				return
+			}
+			if tc.invalidBody {
+				if runErr == nil || !strings.Contains(runErr.Error(), "failed to convert request body") {
+					t.Fatalf("error=%v", runErr)
+				}
+				return
+			}
+			if tc.tlsMode || tc.serverError {
+				if runErr == nil || !strings.Contains(runErr.Error(), "gRPC invocation failed") {
+					t.Fatalf("error=%v", runErr)
+				}
+				return
+			}
+			if runErr != nil {
+				t.Fatal(runErr)
+			}
+			if !strings.Contains(out, "ack") {
+				t.Fatalf("response=%q", out)
+			}
+		})
+	}
+}
+
+func TestClusterGRPCInvocationCommandFixture(t *testing.T) {
+	for _, tc := range []struct {
+		name, output                                                            string
+		custom, expired, missingConfig, missingKey, invalidBody, commandFailure bool
+	}{
+		{name: "json response", output: `{"reply":"ack"}`},
+		{name: "plain response", output: "plain reply", custom: true},
+		{name: "empty response", expired: true},
+		{name: "missing config", missingConfig: true}, {name: "missing key", missingKey: true},
+		{name: "invalid json input", invalidBody: true}, {name: "command failure", commandFailure: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bin := t.TempDir()
+			script := `#!/bin/sh
+case "$*" in
+ *invoke-function-grpc*)
+  [ "$CLI_UT_GRPC_FAIL" != 1 ] || exit 1
+  printf '%s' "$CLI_UT_GRPC_OUTPUT" ;;
+ *) exit 2 ;;
+esac
+`
+			if err := os.WriteFile(filepath.Join(bin, "kubectl"), []byte(script), 0700); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+			t.Setenv("CLI_UT_GRPC_OUTPUT", tc.output)
+			t.Setenv("CLI_UT_GRPC_FAIL", "0")
+			if tc.commandFailure {
+				t.Setenv("CLI_UT_GRPC_FAIL", "1")
+			}
+			current := &state.State{APIKey: "grpc-unit-key"}
+			if tc.expired {
+				current.APIKeyExpiration = time.Now().Add(-time.Hour)
+			}
+			if tc.missingKey {
+				current.APIKey = ""
+			}
+			clientConfig := &client.Config{Debug: true, ClusterConfig: &client.ClusterConfig{GRPCService: "unit-grpc:10081"}}
+			if tc.missingConfig {
+				clientConfig.ClusterConfig = nil
+			}
+			config := &InvokeConfig{FunctionID: "function-1", RequestBody: map[string]any{"message": "hello"}}
+			if tc.custom {
+				config.GRPCService = "unit.Service"
+				config.GRPCMethod = "Echo"
+			}
+			if tc.invalidBody {
+				config.RequestBody["invalid"] = make(chan int)
+			}
+			var runErr error
+			out := captureStdout(t, func() { runErr = invokeViaGRPCCluster(clientConfig, current, config) })
+			if tc.missingConfig || tc.missingKey || tc.invalidBody || tc.commandFailure {
+				if runErr == nil {
+					t.Fatal("expected invocation error")
+				}
+				return
+			}
+			if runErr != nil {
+				t.Fatal(runErr)
+			}
+			if !strings.Contains(out, tc.output) {
+				t.Fatalf("output=%q", out)
+			}
+		})
+	}
+}
+
+func TestInvokeCommandLocalRESTResponses(t *testing.T) {
+	for _, mode := range []string{"human", "json", "rejected", "saved context"} {
+		t.Run(mode, func(t *testing.T) {
+			previous := invokeFlags
+			t.Cleanup(func() { invokeFlags = previous })
+			input := filepath.Join(t.TempDir(), "invoke.json")
+			payload := `{"functionId":"function-1","versionId":"version-1","requestBody":{"message":"hello"},"inferenceUrl":"/v2/nvcf/invoke","timeout":1}`
+			if mode == "saved context" {
+				payload = `{"requestBody":{"message":"hello"},"inferenceUrl":"/v2/nvcf/invoke","timeout":1}`
+			}
+			if err := os.WriteFile(input, []byte(payload), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			invokeFlags.inputFile, invokeFlags.useGRPC = input, false
+			status := 200
+			if mode == "rejected" {
+				status = 403
+			}
+			run := func(command *cobra.Command, args []string) error {
+				viper.Set("invoke_host", "fixture.invalid")
+				if mode == "saved context" {
+					GetStateManagerForCurrentCommand().SetFunction("function-1", "version-1", "fixture")
+					if err := SaveStateForCurrentCommand(); err != nil {
+						return err
+					}
+				}
+				return runInvoke(command, args)
+			}
+			output, err := runLocalCoverageHTTPCommand(t, status, `{"answer":"fixture"}`, mode == "json", run, nil)
+			if mode == "rejected" {
+				if err == nil {
+					t.Fatal("expected invocation error")
+				}
+			} else {
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !strings.Contains(output, "fixture") {
+					t.Errorf("missing response: %s", output)
+				}
+			}
+		})
+	}
+}
+
+func TestInvocationResponseOptionalFields(t *testing.T) {
+	previous := jsonOutput
+	t.Cleanup(func() { jsonOutput = previous })
+	for _, jsonMode := range []bool{false, true} {
+		jsonOutput = jsonMode
+		response := &client.InvokeFunctionResponse{Status: "pending", RequestID: "request-1", PercentComplete: "50", LocationURL: "/result/1", Response: map[string]interface{}{"message": "legacy"}}
+		var err error
+		output := captureStdout(t, func() { err = outputInvokeResponse(response) })
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, value := range []string{"pending", "request-1", "50", "/result/1", "legacy"} {
+			if !strings.Contains(output, value) {
+				t.Errorf("missing %q in %s", value, output)
+			}
+		}
+	}
+	jsonOutput = false
+	output := captureStdout(t, func() {
+		if err := outputInvokeResponse(&client.InvokeFunctionResponse{Status: "empty"}); err != nil {
+			t.Error(err)
+		}
+		printInvokePayload(make(chan int))
+	})
+	if !strings.Contains(output, "Status: empty") {
+		t.Errorf("missing empty response status: %s", output)
 	}
 }

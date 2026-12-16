@@ -23,8 +23,12 @@ use futures::{Stream, StreamExt};
 use quinn::{ClientConfig, Endpoint, TransportConfig};
 use tracing::{info, warn};
 
-pub const DEFAULT_RELAY_MAX_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
-pub const DEFAULT_RELAY_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(10);
+/// Silence after which a relayed tunnel leg closes. QUIC uses the lower idle
+/// timeout of the two peers, so this bounds Pylons and Stargates that keep
+/// the longer quinn default.
+pub const DEFAULT_RELAY_MAX_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
+/// Keep-alive that holds a quiet but healthy relayed tunnel leg open.
+pub const DEFAULT_RELAY_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RelayEndpointConfig {
@@ -437,6 +441,20 @@ async fn relay_stream<const CONFIRM_DELIVERY: bool>(
 }
 
 pub fn build_relay_transport_config(config: RelayEndpointConfig) -> Result<Arc<TransportConfig>> {
+    Ok(Arc::new(relay_transport(config)?))
+}
+
+/// Transport for the relay's upstream connection, where Stargate opens one
+/// stream per proxied request. Listeners keep quinn's default stream limit.
+pub fn build_relay_client_transport_config(
+    config: RelayEndpointConfig,
+) -> Result<Arc<TransportConfig>> {
+    let mut transport = relay_transport(config)?;
+    transport.max_concurrent_bidi_streams(stargate_tls::MAX_CONCURRENT_TUNNEL_STREAMS.into());
+    Ok(Arc::new(transport))
+}
+
+fn relay_transport(config: RelayEndpointConfig) -> Result<TransportConfig> {
     let mut transport = TransportConfig::default();
     let idle_timeout = config
         .max_idle_timeout
@@ -444,7 +462,7 @@ pub fn build_relay_transport_config(config: RelayEndpointConfig) -> Result<Arc<T
         .context("relay max idle timeout must fit QUIC transport parameters")?;
     transport.max_idle_timeout(Some(idle_timeout));
     transport.keep_alive_interval(config.keep_alive_interval);
-    Ok(Arc::new(transport))
+    Ok(transport)
 }
 
 pub fn build_relay_endpoints(
@@ -460,7 +478,7 @@ fn build_relay_endpoints_with_factory(
     mut build_client_endpoint: impl FnMut(SocketAddr) -> std::io::Result<Endpoint>,
 ) -> Result<RelayEndpoints> {
     let mut client_config = client_config;
-    client_config.transport_config(build_relay_transport_config(config)?);
+    client_config.transport_config(build_relay_client_transport_config(config)?);
 
     let mut endpoint_v4 = build_client_endpoint((Ipv4Addr::UNSPECIFIED, 0).into())
         .context("bind IPv4 relay endpoint")?;
@@ -718,14 +736,34 @@ mod tests {
     }
 
     #[test]
-    fn default_relay_endpoint_config_keeps_idle_tunnels_alive() {
+    fn default_relay_endpoint_config_bounds_silent_tunnels() {
         assert_eq!(
             RelayEndpointConfig::default(),
             RelayEndpointConfig {
-                max_idle_timeout: Duration::from_secs(300),
-                keep_alive_interval: Some(Duration::from_secs(10)),
+                max_idle_timeout: Duration::from_secs(15),
+                keep_alive_interval: Some(Duration::from_secs(5)),
             }
         );
+    }
+
+    #[test]
+    fn default_relay_transports_apply_bounded_idle_to_both_legs() {
+        let listener = build_relay_transport_config(RelayEndpointConfig::default())
+            .expect("listener transport config should build");
+        let upstream = build_relay_client_transport_config(RelayEndpointConfig::default())
+            .expect("upstream transport config should build");
+
+        for (leg, transport) in [("listener", listener), ("upstream", upstream)] {
+            let debug = format!("{transport:?}");
+            assert!(
+                debug.contains("max_idle_timeout: Some(15000)"),
+                "{leg} idle timeout: {debug}"
+            );
+            assert!(
+                debug.contains("keep_alive_interval: Some(5s)"),
+                "{leg} keep-alive: {debug}"
+            );
+        }
     }
 
     #[test]

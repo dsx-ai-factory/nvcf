@@ -39,6 +39,7 @@ import (
 	"github.com/dsx-ai-factory/nvcf/src/invocation-plane-services/llm-gateway/provider"
 	"github.com/dsx-ai-factory/nvcf/src/invocation-plane-services/llm-gateway/requestctx"
 	"github.com/dsx-ai-factory/nvcf/src/invocation-plane-services/llm-gateway/telemetry"
+	"github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/requestid"
 )
 
 const (
@@ -65,7 +66,8 @@ func NewContextMiddleware(cfg *config.Config) echo.MiddlewareFunc {
 			gc := NewGatewayContext(ec)
 			requestStart := time.Now()
 
-			requestID := requestIDHeader(gc.Request().Header)
+			requestID := requestIDHeader(gc.Request().Context(), gc.Request().Header)
+			gc.Request().Header.Set(HeaderRequestID, requestID)
 			gc.store.Set(contextKeyRequestID, requestID)
 			// The error handler receives the original echo context.
 			ec.Set(contextKeyRequestID, requestID)
@@ -170,10 +172,13 @@ func logRequestBodyReadFailure(ctx context.Context, err error) {
 		Msg("failed to read request body")
 }
 
-func requestIDHeader(headers http.Header) string {
-	if requestID := headers.Get(HeaderRequestID); requestID != "" {
-		return requestID
+func requestIDHeader(ctx context.Context, headers http.Header) string {
+	id := headers.Get(HeaderRequestID)
+	reason := requestid.Validate(id)
+	if reason == requestid.Valid {
+		return id
 	}
+	telemetry.RecordCallerRequestIDReplacement(ctx, reason)
 	return uuid.NewString()
 }
 
@@ -208,7 +213,7 @@ func requestLogger(requestID, routingKey, targetRegion, method, routePath string
 func finishHTTPSpan(span trace.Span, statusCode int, err error) {
 	span.SetAttributes(attribute.Int("http.response.status_code", statusCode))
 	if err != nil {
-		span.RecordError(err)
+		span.RecordError(provider.TelemetryError(err))
 	}
 	if statusCode >= http.StatusBadRequest {
 		span.SetStatus(codes.Error, http.StatusText(statusCode))
@@ -243,7 +248,7 @@ func completionLogEvent(ctx context.Context, statusCode int, err error) *zerolog
 	case statusCode >= http.StatusInternalServerError:
 		log = telemetry.Logger(ctx).Warn()
 		if err != nil {
-			log = log.Err(err)
+			log = log.Err(provider.TelemetryError(err))
 		}
 	case routerCode != "":
 		log = telemetry.Logger(ctx).Info()

@@ -27,6 +27,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -34,12 +35,23 @@ import (
 	"syscall"
 	"time"
 
+	"golang.org/x/sys/unix"
+
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/toollog"
 	"github.com/sirupsen/logrus"
 )
 
 // pidNSMarkerFile, in the checkpoint directory, marks a checkpoint that
 // carries its pid namespace and lists its external mounts.
 const pidNSMarkerFile = "pidns-restore.json"
+
+// pidNSNIXLMarkerFile is pidNSMarkerFile under the name a checkpoint whose
+// capture paused the NIXL KV connector carries instead (pidNSMarkerName).
+// An agent from before nixl-resume reads only pidNSMarkerFile: it finds
+// none, and refuses the restore before CRIU as a checkpoint it does not
+// restore, so its pod starts cold rather than run an engine whose
+// connector stays paused. Agents that resume NIXL read either name.
+const pidNSNIXLMarkerFile = "pidns-restore-nixl.json"
 
 // pidNSCapture is the content of pidNSMarkerFile.
 type pidNSCapture struct {
@@ -249,7 +261,7 @@ var criuNativeFS = map[string]bool{"proc": true, "sysfs": true, "devpts": true, 
 
 // mountinfoEntry is one line of /proc/<pid>/mountinfo.
 type mountinfoEntry struct {
-	Dev, Root, MountPoint, FSType string
+	ID, Dev, Root, MountPoint, FSType string
 	// Shared and Master are the mount's peer group and the peer group it
 	// receives propagation from (mountinfo's shared:N and master:N), 0 for
 	// none.
@@ -272,7 +284,7 @@ func parseMountinfo(data string) []mountinfoEntry {
 		if sep < 5 || sep+1 >= len(f) {
 			continue
 		}
-		e := mountinfoEntry{Dev: f[2], Root: unescapeMountinfo(f[3]), MountPoint: unescapeMountinfo(f[4]), FSType: f[sep+1]}
+		e := mountinfoEntry{ID: f[0], Dev: f[2], Root: unescapeMountinfo(f[3]), MountPoint: unescapeMountinfo(f[4]), FSType: f[sep+1]}
 		for _, opt := range f[6:sep] {
 			k, v, _ := strings.Cut(opt, ":")
 			n, err := strconv.Atoi(v)
@@ -582,11 +594,11 @@ const pidNSExtNetKey = "extNetNs"
 // pidns-restore-exec helper, in the placeholder's pid and network
 // namespaces: the images and the work directory are the agent's paths, and
 // the placeholder's root is mounted at root.
-func pidNSRestoreArgs(imgsDir, workDir, root string, mounts []string, listeners []UnixListener, gpushare, directIO bool, inetAddrMap, pluginDir string) []string {
+func pidNSRestoreArgs(imgsDir string, work *toollog.Work, root string, mounts []string, listeners []UnixListener, gpushare, directIO bool, inetAddrMap, pluginDir string) []string {
 	args := []string{
 		"restore",
 		"-D", imgsDir,
-		"-W", workDir,
+		"-W", work.Dir(),
 		"-o", "restore.log", "-v4",
 		"--root", root,
 		"--shell-job", "--tcp-established", "--ext-unix-sk", "--link-remap",
@@ -617,18 +629,38 @@ func pidNSRestoreArgs(imgsDir, workDir, root string, mounts []string, listeners 
 }
 
 func writePIDNSMarker(checkpointDir string, c pidNSCapture) error {
+	return writePIDNSMarkerAs(checkpointDir, pidNSMarkerFile, c)
+}
+
+// writePIDNSMarkerAs writes the marker c under name (pidNSMarkerName).
+func writePIDNSMarkerAs(checkpointDir, name string, c pidNSCapture) error {
 	b, err := json.Marshal(c)
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(filepath.Join(checkpointDir, pidNSMarkerFile), b, 0o644)
+	return os.WriteFile(filepath.Join(checkpointDir, name), b, 0o644)
+}
+
+// pidNSMarkerName is the name of a pid-namespace dump's marker: for a
+// capture that paused the NIXL KV connector (nixlFence),
+// pidNSNIXLMarkerFile, so that only an agent that can resume the
+// connector restores it; for any other, pidNSMarkerFile.
+func pidNSMarkerName(nixlFence bool) string {
+	if nixlFence {
+		return pidNSNIXLMarkerFile
+	}
+	return pidNSMarkerFile
 }
 
 // readPIDNSMarker returns the marker of a checkpoint that carries its pid
-// namespace; ok is false for an in-namespace checkpoint.
+// namespace, under either name (pidNSNIXLMarkerFile); ok is false for an
+// in-namespace checkpoint.
 func readPIDNSMarker(checkpointDir string) (pidNSCapture, bool, error) {
 	var c pidNSCapture
 	b, err := os.ReadFile(filepath.Join(checkpointDir, pidNSMarkerFile))
+	if os.IsNotExist(err) {
+		b, err = os.ReadFile(filepath.Join(checkpointDir, pidNSNIXLMarkerFile))
+	}
 	if os.IsNotExist(err) {
 		return c, false, nil
 	}
@@ -721,33 +753,39 @@ type pidnsDumpHooks struct {
 	// container to dump, "" for none: criu seizes its tasks frozen
 	// (--freeze-cgroup) and they never run before the dump.
 	FreezeCgroup func() string
+	// NIXLFence: the capture paused the NIXL KV connector; the marker is
+	// written as pidNSNIXLMarkerFile (pidNSMarkerName).
+	NIXLFence bool
+	// Frozen, when set, runs once the container is frozen, right before
+	// CRIU starts; an error fails the dump before it runs.
+	Frozen func() error
 }
 
-func (a *Agent) dumpPIDNamespace(ctx context.Context, procBase string, hostPID int, checkpointDir string, deviceExternals []string, final dumpFinal, gpushare bool, hooks pidnsDumpHooks, log *logrus.Entry) error {
+func (a *Agent) dumpPIDNamespace(ctx context.Context, procBase string, hostPID int, checkpointDir string, deviceExternals []string, final dumpFinal, gpushare bool, hooks pidnsDumpHooks, log *logrus.Entry) (bool, error) {
 	if err := awaitSettledZombies(procBase, hostPID, 15*time.Second); err != nil {
-		return fmt.Errorf("pid-namespace dump: %w", err)
+		return false, fmt.Errorf("pid-namespace dump: %w", err)
 	}
 	entries, mounts, gpuMounts, err := pidNSMounts(procBase, hostPID)
 	if err != nil {
-		return fmt.Errorf("pid-namespace dump: %w", err)
+		return false, fmt.Errorf("pid-namespace dump: %w", err)
 	}
 	if mp := deletedMount(entriesAt(entries, mounts)); mp != "" {
 		// Its restore cannot rebuild it; refuse rather than record a
 		// capture that will never restore.
-		return fmt.Errorf("pid-namespace dump: %s is bound from a deleted directory on the node; restart the pod to capture it", mp)
+		return false, fmt.Errorf("pid-namespace dump: %s is bound from a deleted directory on the node; restart the pod to capture it", mp)
 	}
 	listeners, err := listeningUnixSockets(procBase, hostPID)
 	if err != nil {
-		return fmt.Errorf("pid-namespace dump: listening unix sockets: %w", err)
+		return false, fmt.Errorf("pid-namespace dump: listening unix sockets: %w", err)
 	}
 	var st, hostNet syscall.Stat_t
 	if err := syscall.Stat(filepath.Join(procBase, strconv.Itoa(hostPID), "ns", "net"), &st); err != nil {
-		return fmt.Errorf("pid-namespace dump: network namespace: %w", err)
+		return false, fmt.Errorf("pid-namespace dump: network namespace: %w", err)
 	}
 	if err := syscall.Stat(filepath.Join(procBase, "1", "ns", "net"), &hostNet); err == nil && hostNet.Ino == st.Ino {
 		// The dump locks the network of the namespace it runs in: here,
 		// the node's.
-		return errors.New("pid-namespace dump: the pod runs on the node's network; it cannot be captured")
+		return false, errors.New("pid-namespace dump: the pod runs on the node's network; it cannot be captured")
 	}
 	// The source's stdout and stderr, read while the tree still holds them:
 	// a dump that stops the tree closes them.
@@ -756,14 +794,14 @@ func (a *Agent) dumpPIDNamespace(ctx context.Context, procBase string, hostPID i
 	// process tree, from inside that namespace (pidns_subtree.go).
 	nsPID, err := nsPidOf(procBase, hostPID)
 	if err != nil {
-		return fmt.Errorf("pid-namespace dump: the container's pid: %w", err)
+		return false, fmt.Errorf("pid-namespace dump: the container's pid: %w", err)
 	}
 	subtree, target := nsPID != 1, hostPID
 	if subtree {
 		if procBase == "/proc" {
 			// The helper mounts the pod's procfs at /proc: the container's
 			// root must be reachable through the node's, elsewhere.
-			return errors.New("pid-namespace dump: the container shares its pod's pid namespace, and the agent has no node /proc at /host/proc to dump it from")
+			return false, errors.New("pid-namespace dump: the container shares its pod's pid namespace, and the agent has no node /proc at /host/proc to dump it from")
 		}
 		target = nsPID
 	}
@@ -776,7 +814,7 @@ func (a *Agent) dumpPIDNamespace(ctx context.Context, procBase string, hostPID i
 	}
 	if hooks.Before != nil {
 		if err := hooks.Before(); err != nil {
-			return err
+			return false, err
 		}
 	}
 	cg := ""
@@ -788,29 +826,34 @@ func (a *Agent) dumpPIDNamespace(ctx context.Context, procBase string, hostPID i
 		// dump has seized it (exec_sessions.go).
 		rel, err := processCgroup(procBase, hostPID)
 		if err != nil {
-			return fmt.Errorf("pid-namespace dump: %w", err)
+			return false, fmt.Errorf("pid-namespace dump: %w", err)
 		}
 		cg = filepath.Join(cgroupRoot(), rel)
 		// Recorded like a pod hold (pod_hold.go), so the next run of an
 		// agent that stops mid-dump thaws it.
 		record := a.holdRecordPath(fmt.Sprintf("pidns-dump-%d", hostPID))
-		if err := writeHoldRecord(record, []string{cg}); err != nil {
-			return fmt.Errorf("pid-namespace dump: record the freeze: %w", err)
+		if err := record.write([]string{cg}); err != nil {
+			return false, fmt.Errorf("pid-namespace dump: record the freeze: %w", err)
 		}
 		if err := setFrozen(cg, true); err != nil {
 			_ = setFrozen(cg, false)
-			_ = os.Remove(record)
-			return fmt.Errorf("pid-namespace dump: stop the container: %w", err)
+			record.remove()
+			return false, fmt.Errorf("pid-namespace dump: stop the container: %w", err)
 		}
 		// criu leaves the cgroup as it found it, frozen.
 		defer thawAfterDump(cg, record, log)
 	}
 	ended, err := endExecSessions(procBase, hostPID, killPID)
 	if err != nil {
-		return fmt.Errorf("pid-namespace dump: %w", err)
+		return false, fmt.Errorf("pid-namespace dump: %w", err)
 	}
 	if len(ended) > 0 {
 		log.WithField("pids", ended).Info("criu-v2: ended the runtime's exec sessions in the container (a probe's or a kubectl exec's); they cannot be dumped")
+	}
+	if hooks.Frozen != nil {
+		if ferr := hooks.Frozen(); ferr != nil {
+			return false, fmt.Errorf("pid-namespace dump: %w", ferr)
+		}
 	}
 	args = append(args, "--freeze-cgroup", cg)
 	log.WithField("cgroup", cg).Info("criu-v2: dumping the container from its frozen cgroup")
@@ -819,18 +862,24 @@ func (a *Agent) dumpPIDNamespace(ctx context.Context, procBase string, hostPID i
 	// connections, never the node's. nsenter -n does not fork: a kill
 	// reaches CRIU itself, so the dump runs to its end (runDump).
 	env := []string{"PATH=" + filepath.Dir(a.config.CRIUPath) + ":/usr/sbin:/usr/bin:/sbin:/bin", "HOME=/root"}
-	var out []byte
 	if subtree {
-		out, err = a.runSubtreeDump(ctx, procBase, hostPID, env, args, log)
+		err = a.runSubtreeDump(ctx, procBase, hostPID, env, args, log)
 	} else {
-		out, err = runDump(ctx, pidNSDumpDeadline, env, "nsenter", append([]string{"-t", strconv.Itoa(hostPID), "-n", "--", a.config.CRIUPath}, args...)...)
+		err = runDump(ctx, pidNSDumpDeadline, env, "nsenter", append([]string{"-t", strconv.Itoa(hostPID), "-n", "--", a.config.CRIUPath}, args...)...)
 	}
 	if err != nil {
-		return fmt.Errorf("criu-v2 pid-namespace dump: %w (output: %s; dump.log tail: %s)", err,
-			strings.TrimSpace(string(out)), tailOfFile(filepath.Join(checkpointDir, "dump.log"), 6))
+		return false, criuDumpFailed(ctx, err, checkpointDir)
 	}
-	return writePIDNSMarker(checkpointDir, pidNSCapture{Mounts: mounts, GPUMounts: gpuMounts, UnixListeners: listeners,
+	return pidNSDumpDone(checkpointDir, pidNSMarkerName(hooks.NIXLFence), pidNSCapture{Mounts: mounts, GPUMounts: gpuMounts, UnixListeners: listeners,
 		StdoutPipe: stdout, StderrPipe: stderr, Subtree: subtree, RootNSPID: rootNSPIDOf(subtree, nsPID)})
+}
+
+// pidNSDumpDone records the marker of a pid-namespace dump CRIU completed,
+// as name (pidNSMarkerName). dumped is true whatever the write's outcome:
+// CRIU stopped the container, so a marker that cannot be written is the
+// agent's failure, never the workload's (dumpFailure).
+func pidNSDumpDone(checkpointDir, name string, c pidNSCapture) (dumped bool, err error) {
+	return true, writePIDNSMarkerAs(checkpointDir, name, c)
 }
 
 // pidNSDumpDeadline bounds a pid-namespace dump; CRIU's own --timeout
@@ -955,7 +1004,7 @@ func installPlaceholderGPUs(procBase string, placeholderPID, nestedPID int) ([]s
 		}
 		switch st.Mode & syscall.S_IFMT {
 		case syscall.S_IFCHR:
-			if err := mknodIn(dst, rel, st.Mode, st.Rdev); err != nil {
+			if err := mknodIn(dst, rel, st); err != nil {
 				return made, fmt.Errorf("create %s: %w", mp, err)
 			}
 		case syscall.S_IFDIR:
@@ -977,13 +1026,54 @@ func installPlaceholderGPUs(procBase string, placeholderPID, nestedPID int) ([]s
 	return made, nil
 }
 
-// mknodIn creates character device rel under d, replacing what is there
-// (mknodAt, through its parent opened under d's root).
-func mknodIn(d *confinedDir, rel string, mode uint32, rdev uint64) error {
+// mknodIn creates character device rel under d as the placeholder's st
+// describes it (device number, permission bits, owner and group), replacing
+// what is there (mknodAt, through its parent opened under d's root).
+//
+// mknod applies the agent's umask and makes the node the agent's: a 0666
+// device, or a 0660 one of a group such as rdma, would then be openable by
+// root only, and a workload running as another user could not open its
+// NICs or GPUs. The node gets st's bits and ownership exactly.
+func mknodIn(d *confinedDir, rel string, st syscall.Stat_t) error {
 	if err := d.root.Remove(rel); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	return mknodAt(d, rel, mode, rdev)
+	if err := mknodAt(d, rel, st.Mode, st.Rdev); err != nil {
+		return err
+	}
+	return setNodeAttrsAt(d, rel, st.Rdev, st.Mode&0o7777, int(st.Uid), int(st.Gid))
+}
+
+// setNodeAttrsAt sets the permission bits, owner and group of the character
+// device rel under d, which must be device rdev: the entry itself, never what
+// a symlink put in its place points at (a restored task may run while the
+// tree's /dev is made). It is opened without following a link
+// (O_PATH|O_NOFOLLOW), checked to be that device, and changed through its
+// descriptor's /proc link, which names that inode.
+func setNodeAttrsAt(d *confinedDir, rel string, rdev uint64, perm uint32, uid, gid int) error {
+	parent, err := d.root.Open(path.Dir(rel))
+	if err != nil {
+		return err
+	}
+	defer func() { _ = parent.Close() }()
+	fd, err := unix.Openat(int(parent.Fd()), path.Base(rel), unix.O_PATH|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = unix.Close(fd) }()
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		return err
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFCHR || st.Rdev != rdev {
+		return fmt.Errorf("%s is no longer the device just made", rel)
+	}
+	link := "/proc/self/fd/" + strconv.Itoa(fd)
+	// Owner first: a chown clears the set-id bits a chmod would set.
+	if err := unix.Fchownat(unix.AT_FDCWD, link, uid, gid, 0); err != nil {
+		return err
+	}
+	return unix.Fchmodat(unix.AT_FDCWD, link, perm, 0)
 }
 
 // deletedMount returns a mountpoint whose source was deleted on the node

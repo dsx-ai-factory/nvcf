@@ -690,6 +690,165 @@ mod tests {
         .await;
     }
 
+    /// Forwards UDP datagrams between one client and `server_addr` until `cut`
+    /// is cancelled, then drops everything, like a Pylon whose path went silent.
+    async fn spawn_cuttable_udp_path(
+        server_addr: SocketAddr,
+        cut: CancellationToken,
+    ) -> SocketAddr {
+        let socket = Arc::new(
+            tokio::net::UdpSocket::bind("127.0.0.1:0")
+                .await
+                .expect("UDP path should bind"),
+        );
+        let path_addr = socket.local_addr().expect("UDP path local addr");
+        tokio::spawn(async move {
+            let mut client_addr = None;
+            let mut buf = vec![0_u8; 65_535];
+            loop {
+                let Ok((len, from)) = socket.recv_from(&mut buf).await else {
+                    return;
+                };
+                if cut.is_cancelled() {
+                    continue;
+                }
+                let to = if from == server_addr {
+                    let Some(client) = client_addr else { continue };
+                    client
+                } else {
+                    client_addr = Some(from);
+                    server_addr
+                };
+                let _ = socket.send_to(&buf[..len], to).await;
+            }
+        });
+        path_addr
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn quic_router_closes_silent_pylon_leg_and_its_stargate_leg() {
+        install_crypto_provider();
+        let relay_config = RelayEndpointConfig {
+            max_idle_timeout: Duration::from_millis(1_000),
+            keep_alive_interval: Some(Duration::from_millis(200)),
+        };
+        // The target keeps the quinn defaults, like a Stargate without its own
+        // reverse listener settings.
+        let (target_cert, target_key) = cert_and_key();
+        let target_server = quinn::Endpoint::server(
+            server_config_from_pem(&target_cert, &target_key).expect("target server config"),
+            "127.0.0.1:0".parse().unwrap(),
+        )
+        .expect("target server endpoint");
+        let target_addr = target_server.local_addr().expect("target local addr");
+        let router_server = quinn::Endpoint::server(
+            build_server_config(None, None, relay_config).expect("router server config"),
+            "127.0.0.1:0".parse().unwrap(),
+        )
+        .expect("router server endpoint");
+        let router_addr = router_server.local_addr().expect("router local addr");
+        let (_targets_tx, targets_rx) =
+            watch::channel(snapshot_with_quic_target("stargate-1", target_addr));
+        let config = test_config();
+        let relay = Arc::new(QuicRelay {
+            endpoints: build_relay_endpoints(
+                relay_config,
+                build_client_config(None, true).expect("relay client config"),
+            )
+            .expect("relay endpoints"),
+            hostname_matcher: matcher(&config),
+            connect_timeout: config.connect_timeout,
+        });
+        let metrics = Arc::new(RouterMetrics::new().expect("router metrics"));
+
+        let (target_connection_tx, target_connection_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let incoming = target_server.accept().await.expect("target should accept");
+            let connection = incoming.await.expect("target connection should finish");
+            let _ = target_connection_tx.send(connection.clone());
+            let (mut send, mut recv) = connection
+                .accept_bi()
+                .await
+                .expect("target should accept relayed bidi stream");
+            let body = recv
+                .read_to_end(1024)
+                .await
+                .expect("target should read body");
+            send.write_all(&body)
+                .await
+                .expect("target should echo body");
+            send.finish().expect("target should finish response");
+            let _ = connection.closed().await;
+        });
+        let router_task = tokio::spawn(async move {
+            let incoming = router_server.accept().await.expect("router should accept");
+            dispatch_incoming(
+                incoming,
+                targets_rx,
+                relay,
+                metrics,
+                CancellationToken::new(),
+            )
+            .await
+        });
+
+        let cut = CancellationToken::new();
+        let path_addr = spawn_cuttable_udp_path(router_addr, cut.clone()).await;
+        // The client keeps the quinn defaults, like a released Pylon.
+        let mut client_endpoint =
+            quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).expect("client endpoint");
+        client_endpoint.set_default_client_config(
+            build_client_config(None, true).expect("Pylon client config"),
+        );
+        let client_connection = client_endpoint
+            .connect(path_addr, "stargate-1.stargate.external")
+            .expect("connect should start")
+            .await
+            .expect("connect to router should finish");
+        let (mut send, mut recv) = client_connection
+            .open_bi()
+            .await
+            .expect("client should open bidi stream");
+        send.write_all(b"request through router")
+            .await
+            .expect("client should write body");
+        send.finish().expect("client should finish request");
+        let response = recv
+            .read_to_end(1024)
+            .await
+            .expect("client should read target response");
+        assert_eq!(response, b"request through router");
+        let target_connection = target_connection_rx
+            .await
+            .expect("target should report its connection");
+
+        // A quiet but healthy tunnel outlives several idle timeouts on both legs.
+        tokio::time::sleep(relay_config.max_idle_timeout * 3).await;
+        assert!(
+            target_connection.close_reason().is_none(),
+            "keep-alive should hold a quiet relayed tunnel open: {:?}",
+            target_connection.close_reason()
+        );
+
+        // Detection takes the idle timeout plus up to one keep-alive interval.
+        cut.cancel();
+        let reason = tokio::time::timeout(Duration::from_secs(3), target_connection.closed())
+            .await
+            .expect("the router should close the Stargate leg once the Pylon leg goes silent");
+        // The Stargate leg stays healthy, so it must be closed by the router,
+        // not time out on its own.
+        assert!(
+            matches!(reason, quinn::ConnectionError::ApplicationClosed(_)),
+            "the router should close the Stargate leg, got {reason:?}"
+        );
+        tokio::time::timeout(Duration::from_secs(3), router_task)
+            .await
+            .expect("router relay should finish after the Pylon leg times out")
+            .expect("router task should not panic")
+            .expect("router relay should end without error");
+        client_endpoint.close(0u32.into(), b"test complete");
+    }
+
     #[cfg(unix)]
     async fn handshake_trusting(addr: SocketAddr, server_name: &str, trusted: &[u8]) -> Result<()> {
         let mut client = Endpoint::client("127.0.0.1:0".parse().expect("client bind address"))?;

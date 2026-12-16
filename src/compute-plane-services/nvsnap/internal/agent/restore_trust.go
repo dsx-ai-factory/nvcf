@@ -34,6 +34,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/checkpointstore"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 )
 
@@ -49,13 +50,23 @@ type restoreRecord struct {
 	Namespace  string    `json:"namespace"`
 	Pod        string    `json:"pod"`
 	At         time.Time `json:"at"`
+	// Failed: the restored engine died and the failure was recorded (the
+	// checkpoint blocked, or the failure counted), but the placeholder
+	// could not be disposed of yet (failRestored). A later event, or the
+	// next agent, retries only the disposal.
+	Failed bool `json:"failed,omitempty"`
 }
 
-func (c *criuAutoRestorer) restoreRecordPath(uid types.UID) string {
-	return filepath.Join(c.a.config.CheckpointDir, restoreRecordsDir, string(uid)+".json")
+// restoreRecordPaths are the copies of pod uid's record (recoveryRecords).
+func (c *criuAutoRestorer) restoreRecordPaths(uid types.UID) []string {
+	return c.a.recordPaths(restoreRecords, string(uid)+".json")
 }
 
-// recordRestore writes the record of a lone restore into pod uid.
+// recordRestore writes the record of a lone restore into pod uid. The
+// restore has already happened, so the record is kept as far as it can be:
+// it fails only when the primary copy cannot be written, and it never
+// deletes a copy. An update (the restore failed) therefore never drops the
+// obligation an existing record names.
 func (c *criuAutoRestorer) recordRestore(uid types.UID, rec restoreRecord) error {
 	if uid == "" || strings.ContainsAny(string(uid), "/.") {
 		return fmt.Errorf("pod UID %q cannot name a record", uid)
@@ -64,47 +75,48 @@ func (c *criuAutoRestorer) recordRestore(uid types.UID, rec restoreRecord) error
 	if err != nil {
 		return err
 	}
-	path := c.restoreRecordPath(uid)
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return err
-	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, b, 0o600); err != nil {
-		return err
-	}
-	return os.Rename(tmp, path)
+	return writeRecordCopies(c.restoreRecordPaths(uid), b, 0o700, 0o600)
 }
 
 // restoredRecordOf returns the record of the lone restore the agent made
-// into pod uid, if it made one.
+// into pod uid, if it made one: the first copy that reads.
 func (c *criuAutoRestorer) restoredRecordOf(uid types.UID) (restoreRecord, bool) {
-	var rec restoreRecord
 	if uid == "" || strings.ContainsAny(string(uid), "/.") {
-		return rec, false
-	}
-	b, err := os.ReadFile(c.restoreRecordPath(uid))
-	if err != nil || json.Unmarshal(b, &rec) != nil || rec.Checkpoint == "" || rec.Container == "" {
 		return restoreRecord{}, false
 	}
-	return rec, true
+	for _, p := range c.restoreRecordPaths(uid) {
+		var rec restoreRecord
+		b, err := os.ReadFile(p)
+		if err == nil && json.Unmarshal(b, &rec) == nil && rec.Checkpoint != "" && rec.Container != "" {
+			return rec, true
+		}
+	}
+	return restoreRecord{}, false
 }
 
 func (c *criuAutoRestorer) dropRestoreRecord(uid types.UID) {
 	if uid != "" && !strings.ContainsAny(string(uid), "/.") {
-		_ = os.Remove(c.restoreRecordPath(uid))
+		for _, p := range c.restoreRecordPaths(uid) {
+			_ = os.Remove(p)
+		}
 	}
 }
 
 // sweepRestoreRecords drops the records of pods no longer on this node.
 func (c *criuAutoRestorer) sweepRestoreRecords(onNode map[types.UID]bool) {
-	ents, err := os.ReadDir(filepath.Join(c.a.config.CheckpointDir, restoreRecordsDir))
-	if err != nil {
-		return
-	}
-	for _, e := range ents {
-		uid := types.UID(strings.TrimSuffix(e.Name(), ".json"))
-		if !onNode[uid] {
-			_ = os.Remove(filepath.Join(c.a.config.CheckpointDir, restoreRecordsDir, e.Name()))
+	for _, dir := range c.a.recordDirs(restoreRecords) {
+		ents, err := os.ReadDir(dir)
+		if err != nil {
+			continue
+		}
+		for _, e := range ents {
+			if isRecordTemp(e.Name()) {
+				continue // a record being written
+			}
+			uid := types.UID(strings.TrimSuffix(e.Name(), ".json"))
+			if !onNode[uid] {
+				_ = os.Remove(filepath.Join(dir, e.Name()))
+			}
 		}
 	}
 }
@@ -112,7 +124,7 @@ func (c *criuAutoRestorer) sweepRestoreRecords(onNode map[types.UID]bool) {
 // errRestoreUnverified marks a pod whose claim could not be checked yet
 // (the capture record or the namespace unreadable): nothing is done for
 // it now, and it is checked again on its next event.
-var errRestoreUnverified = errors.New("cannot verify the restore yet")
+var errRestoreUnverified = report.Sentinel(report.NewCode("RESTORE_UNVERIFIED"), report.Msg("cannot verify the restore yet"))
 
 // loneRestoreRefusal returns why pod may not restore checkpoint id on its
 // own, "" when it may, or errRestoreUnverified when that cannot be told.
@@ -213,7 +225,7 @@ func (c *criuAutoRestorer) checkpointHash(ctx context.Context, id string) (strin
 // own configuration's record names (an instance whose ranks differ in
 // configuration).
 func (c *criuAutoRestorer) groupKeyRefusal(ctx context.Context, pod *corev1.Pod, key string) (string, error) {
-	uri := pod.Annotations[cacheURIAnnotation]
+	uri := criuURI(pod)
 	if uri == "" {
 		return "the pod carries no configuration", nil
 	}
@@ -221,19 +233,34 @@ func (c *criuAutoRestorer) groupKeyRefusal(ctx context.Context, pod *corev1.Pod,
 	if err != nil {
 		return "", fmt.Errorf("%w: the namespace's tenant scope: %w", errRestoreUnverified, err)
 	}
-	own := criuGroupKey(uri, scope)
-	if own == key {
-		return "", nil
-	}
-	alias, err := c.a.kubeClient.CoreV1().ConfigMaps(c.a.criuFailedNamespace()).Get(ctx, criuGroupConfigMapName(own), metav1.GetOptions{})
-	if err != nil {
-		if apierrors.IsNotFound(err) {
-			return "the group record is not its configuration's in its tenant scope", nil
+	cms := c.a.kubeClient.CoreV1().ConfigMaps(c.a.criuFailedNamespace())
+	// The key names a driver major as well (driver_gate.go): the record's
+	// own, which the cluster's may have moved on from since the pod was
+	// admitted, else the cluster's now. The tenant scope is checked either
+	// way: it is in every key.
+	drivers := []int{c.a.keyDriver(ctx)}
+	if rec, err := cms.Get(ctx, criuGroupConfigMapName(key), metav1.GetOptions{}); err == nil {
+		if d := recordDriver(rec.Data); d != drivers[0] {
+			drivers = append(drivers, d)
 		}
-		return "", fmt.Errorf("%w: its configuration's group record: %w", errRestoreUnverified, err)
+	} else if !apierrors.IsNotFound(err) {
+		return "", fmt.Errorf("%w: the group record: %w", errRestoreUnverified, err)
 	}
-	if alias.Data["state"] == criuGroupStateAlias && alias.Data["alias"] == key {
-		return "", nil
+	for _, drv := range drivers {
+		own := criuGroupKeyDriver(uri, scope, drv)
+		if _, ok := poolSlotOf(own, key); ok {
+			return "", nil // its configuration's record, or a slot of its identity pool
+		}
+		alias, err := cms.Get(ctx, criuGroupConfigMapName(own), metav1.GetOptions{})
+		if err != nil {
+			if apierrors.IsNotFound(err) {
+				continue
+			}
+			return "", fmt.Errorf("%w: its configuration's group record: %w", errRestoreUnverified, err)
+		}
+		if alias.Data["state"] == criuGroupStateAlias && alias.Data["alias"] == key {
+			return "", nil
+		}
 	}
 	return "the group record is not its configuration's in its tenant scope", nil
 }
@@ -346,9 +373,13 @@ func (c *criuAutoRestorer) forgetPod(pod *corev1.Pod) {
 	c.forgetFallback(pod.UID)
 	c.readyObserved.Delete(pod.UID)
 	c.captureDecided.Delete(pod.UID)
+	c.companionFailures.Delete(pod.UID)
 	c.bundleWaitSince.Delete(pod.UID)
 	c.agentWaitSince.Delete(pod.UID)
+	c.forgetBundleWaits(pod.UID)
 	c.attempted.Delete("capture/" + string(pod.UID))
+	c.attempted.Delete("teardown-hold/" + string(pod.UID))
+	c.attempted.Delete("teardown/" + string(pod.UID))
 	prefix := string(pod.UID) + "\x00"
 	c.verdicts.Range(func(k, _ any) bool {
 		if strings.HasPrefix(k.(string), prefix) {

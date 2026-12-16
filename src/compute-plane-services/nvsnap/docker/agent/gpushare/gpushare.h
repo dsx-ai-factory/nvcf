@@ -44,6 +44,32 @@ SPDX-License-Identifier: Apache-2.0
  *   resume hold  the same, but the gate stays closed until "open": across
  *            nodes, only once every node has bound its multicast memory.
  *   open     (after "resume hold")  reopen the launch gate.
+ *   resume hold lease  "resume hold", and, before it answers, a lease on
+ *            the sender (the process that will send "open"): the launch
+ *            gate reopens if it exits first, even right after the reply;
+ *            a successful "open" ends it. When no lease can be taken, the
+ *            gate is not left closed: "ok resumed ...; no lease (why):
+ *            launches let through".
+ *   lease    (after "resume hold", from the process that will send "open")
+ *            the same lease alone; "err no lease (why): launches let
+ *            through" when none can be taken ("hold" too).
+ *   hold     (the tool's rounds while ranks catch up)  hold launches only,
+ *            with a lease on the sender: memory calls, NCCL's verbs and UCX
+ *            work a quiesce held run again (UCX's not after "release", nor
+ *            while a rebuild holds it until its remap).
+ *   mx pause  (before quiesce)  ModelExpress stops serving its weights to
+ *            peers and drops its NIXL/RDMA state, which CRIU cannot dump.
+ *   mx resume (after open)  it registers them again and republishes.
+ *   mx resume HOST  the same, advertising HOST (MX_WORKER_HOST) to peers:
+ *            after a restore into another pod, that pod's address.
+ *            Both need ModelExpress >= 0.7 (an earlier one: "err").
+ *   nixl pause  (before quiesce)  vLLM's NIXL KV connector (pull mode):
+ *            the engine takes no new requests, waits for KV transfers in
+ *            flight and shuts the connector down on every TP worker,
+ *            dropping its NIXL/RDMA state. A TP worker process waits for
+ *            that. On failure the engine resumes.
+ *   nixl resume [HOST]  (after open)  the connectors come back under a new
+ *            engine id; the handshake listener restarts (on HOST if given).
  *
  * Shared memory is tracked whether it is passed as a POSIX fd or, with an
  * IMEX channel, as a fabric handle (identified by "whosefab", hex). An
@@ -52,9 +78,11 @@ SPDX-License-Identifier: Apache-2.0
  * "quiesce". Exporters are found among the processes on this node.
  *
  * A driver restore drops the IMEX channel subscription of libcuda's
- * clients; "load" subscribes them again. Unless NVSNAP_GPUSHARE_FABRIC=1,
- * fabric support is hidden from the workload, which then shares memory as
- * POSIX fds. With it (multi-node NVLink), memory from other nodes is
+ * clients; "load" subscribes them again. Fabric support is never hidden
+ * from the workload; unless NVSNAP_GPUSHARE_FABRIC=1 (the fabric path),
+ * "quiesce" refuses a fabric import whose exporter is not on this node.
+ * With it
+ * (multi-node NVLink), memory from other nodes is
  * imported by fabric handle, and fabric handles change across a restore:
  *   fabmap <file>  (after "load")  write the fabric handles this process
  *            exported again at "load", old -> new.
@@ -88,7 +116,15 @@ SPDX-License-Identifier: Apache-2.0
 /* Largest reply on the control socket, with its NUL. A shorter receive
  * buffer (an older tool) gets the reply cut, never overrun (SOCK_SEQPACKET). */
 #define GPUSHARE_REPLY_MAX 4096
+/* "void"'s reply when its fence (R2) finds RDMA left with the app frozen:
+ * the copies were voided and the keeper is gone, so the tool rolls the
+ * capture back (as after a failed release) instead of checkpointing. */
+#define GPUSHARE_RDMA_LEFT "err rdma-left: "
 /* Control thread name (/proc/<pid>/task/<tid>/comm): must not be frozen. */
 #define GPUSHARE_THREAD "nvsnap-gpushare"
+/* The keeper thread (its own fd table: the references that identify this
+ * process's exported fds): must not be frozen, and must be gone before a
+ * checkpoint (CRIU records one fd table per process). */
+#define GPUSHARE_KEEPER_THREAD "nvsnap-gs-keep"
 
 #endif

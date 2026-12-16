@@ -50,18 +50,23 @@ pub(super) async fn run_router_registration_stream(
     let mut last_certificate_failure = None;
 
     loop {
+        // Routers ack each update they apply. A network path can drop the
+        // connection without a reset, and then only a missing ack shows it
+        // before TCP gives up. One deadline covers opening the stream and its
+        // first ack, then runs from the first update after each ack.
+        let mut ack_deadline = super::deadline_after(config.registration_ack_timeout);
         let connection = tokio::select! {
             _ = stop.cancelled() => return,
-            connection = open_registration_stream(
+            connection = super::within_deadline(ack_deadline, open_registration_stream(
                 &router_endpoint,
                 config.grpc_tls_ca_cert_pem.as_deref(),
                 config.auth_token_provider.as_deref(),
                 config.min_update_interval,
-            ) => connection,
+            )) => connection,
         };
-        let (mut ack_stream, update_tx) = match connection {
-            Ok(connection) => connection,
-            Err(error) => {
+        let connection = match connection {
+            Some(Ok(connection)) => Some(connection),
+            Some(Err(error)) => {
                 last_certificate_failure = log_stargate_grpc_certificate_failure(
                     &router_endpoint,
                     "register_inference_server",
@@ -78,15 +83,26 @@ pub(super) async fn run_router_registration_stream(
                         "Stargate gRPC operation failed"
                     );
                 }
-                if stop
-                    .run_until_cancelled(tokio::time::sleep(Duration::from_secs(1)))
-                    .await
-                    .is_none()
-                {
-                    return;
-                }
-                continue;
+                None
             }
+            None => {
+                record_registration_ack_timeout(
+                    &config,
+                    &router_endpoint,
+                    "register_inference_server",
+                );
+                None
+            }
+        };
+        let Some((mut ack_stream, update_tx)) = connection else {
+            if stop
+                .run_until_cancelled(tokio::time::sleep(Duration::from_secs(1)))
+                .await
+                .is_none()
+            {
+                return;
+            }
+            continue;
         };
 
         let (reverse_state_tx, mut reverse_state_rx) =
@@ -95,6 +111,7 @@ pub(super) async fn run_router_registration_stream(
             let reverse_task_state_tx = reverse_state_tx.clone();
             let reverse_router_addr = router_addr.clone();
             let reverse_config = config.clone();
+            let registration_stop = stop.clone();
             Some(OwnedTask::spawn_child(
                 "reverse tunnel registration worker",
                 &stop,
@@ -103,6 +120,7 @@ pub(super) async fn run_router_registration_stream(
                         reverse_router_addr,
                         reverse_config,
                         reverse_task_state_tx,
+                        registration_stop,
                         reverse_stop,
                     )
                 },
@@ -195,13 +213,14 @@ pub(super) async fn run_router_registration_stream(
                 )), if coalesced_send_at.is_some() => {
                     reverse_state_rx.borrow().is_connected()
                 }
-                maybe_ack = ack_stream.message() => {
+                maybe_ack = super::within_deadline(ack_deadline, ack_stream.message()) => {
                     let ack = match maybe_ack {
-                        Ok(Some(ack)) => {
+                        Some(Ok(Some(ack))) => {
                             last_certificate_failure = None;
+                            ack_deadline = None;
                             ack
                         }
-                        Ok(None) => {
+                        Some(Ok(None)) => {
                             tracing::warn!(
                                 transport = "grpc",
                                 operation = "register_inference_server_stream",
@@ -211,7 +230,7 @@ pub(super) async fn run_router_registration_stream(
                             );
                             break false;
                         }
-                        Err(error) => {
+                        Some(Err(error)) => {
                             tracing::warn!(
                                 transport = "grpc",
                                 operation = "register_inference_server_stream",
@@ -222,12 +241,22 @@ pub(super) async fn run_router_registration_stream(
                             );
                             break false;
                         }
+                        None => {
+                            record_registration_ack_timeout(
+                                &config,
+                                &router_endpoint,
+                                "register_inference_server_stream",
+                            );
+                            break false;
+                        }
                     };
                     if config.reverse_tunnel {
                         let endpoint = reverse_tunnel_endpoint_from_ack(&ack);
                         reverse_state_tx.send_if_modified(move |state| {
                             state.replace_endpoint(endpoint)
                         });
+                    } else {
+                        config.mark_ready();
                     }
                     continue;
                 }
@@ -235,19 +264,45 @@ pub(super) async fn run_router_registration_stream(
             // Everything changed so far is included in this snapshot.
             registration_changes.borrow_and_update();
             coalesced_send_at = None;
+            if ack_deadline.is_none() {
+                ack_deadline = super::deadline_after(config.registration_ack_timeout);
+            }
             let registration_update = current_registration(reverse_connected);
             let advertised = advertised_model_statuses(&registration_update);
-            if !send_registration_update(&update_tx, registration_update, &stop).await {
-                break false;
+            match update_tx.try_send(registration_update) {
+                Ok(()) => {}
+                // A router that falls behind gets the next snapshot instead,
+                // at the same pace. Waiting here would stop the ack deadline
+                // when the network path stalls, because that also stops the
+                // stream draining.
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    last_send = Instant::now();
+                    continue;
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => break false,
             }
             advertised_status.record_successful_advertisement(advertised);
             advertised_reverse_connected = reverse_connected;
+            if reverse_connected {
+                config.mark_ready();
+            }
             last_send = Instant::now();
         };
+        // A stop can land as the stream fails. The reverse tunnel still drains
+        // then, so it needs the drain bound.
+        let stopped = stopped || stop.is_cancelled();
 
+        // Close the registration before the reverse tunnel stops accepting, so
+        // the router stops picking this server first.
+        drop(update_tx);
         drop(advertised_status);
         if let Some(task) = reverse_task {
-            task.shutdown(TASK_SHUTDOWN_TIMEOUT).await;
+            let timeout = if stopped {
+                config.shutdown_drain_timeout
+            } else {
+                TASK_SHUTDOWN_TIMEOUT
+            };
+            task.shutdown(timeout).await;
         }
         if stopped
             || stop
@@ -258,6 +313,24 @@ pub(super) async fn run_router_registration_stream(
             return;
         }
     }
+}
+
+fn record_registration_ack_timeout(
+    config: &RegistrationSessionConfig,
+    router_endpoint: &StargateGrpcEndpoint,
+    operation: &'static str,
+) {
+    if let Some(metrics) = config.forwarding.metrics.as_deref() {
+        metrics.observe_registration_ack_timeout();
+    }
+    tracing::warn!(
+        transport = "grpc",
+        operation,
+        endpoint = %router_endpoint,
+        cluster_id = %config.cluster_id,
+        ack_timeout_ms = config.registration_ack_timeout.unwrap_or_default().as_millis(),
+        "Stargate sent no registration ack within the ack timeout; reconnecting"
+    );
 }
 
 /// Subscribes before taking the snapshot, so a change that lands after the

@@ -20,6 +20,7 @@ package webhook
 import (
 	"context"
 	"fmt"
+	"strconv"
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
@@ -33,11 +34,33 @@ import (
 const (
 	// GPUShareAnnotation opts a pod in.
 	GPUShareAnnotation = "nvsnap.io/gpushare"
-	// GPUShareFabricAnnotation marks a pod whose GPU memory is shared with
-	// pods on other nodes over multi-node NVLink. The library then shares
-	// that memory as fabric handles, which a multi-node suspend can
-	// re-establish (see the agent's group checkpoint).
+	// GPUShareFabricAnnotation puts a pod on the library's fabric path
+	// (NVSNAP_GPUSHARE_FABRIC=1): its GPU memory shared as fabric handles,
+	// over multi-node NVLink, is checkpointed and re-established by a
+	// multi-node suspend (see the agent's group checkpoint). The library
+	// never hides fabric support, so the annotation is never needed to keep
+	// a workload healthy; off the fabric path, a process holding fabric
+	// memory of another node is refused at capture and runs on.
 	GPUShareFabricAnnotation = "nvsnap.io/gpushare-fabric"
+	// GPUShareIBVAnnotation ("false") opts a pod out of NVSNAP_IBV_LIB set
+	// to libnvsnap_ibv.so, which every GPU container that gets the
+	// gpushare library (nvsnap.io/gpushare, gpusharePatches) and does not
+	// set NCCL_IBVERBS_LIB in its env otherwise gets, with no cluster
+	// switch, so that a pod whose NCCL uses RDMA (IB
+	// or RoCE) can be captured: the library destroys NCCL's RDMA state
+	// before the checkpoint and creates it again after the restore
+	// (docs/design/GPUSHARE.md). The preloaded library hands that path to
+	// NCCL for its dlopen of the default verbs names; it never sets
+	// NCCL_IBVERBS_LIB, so an image's or NCCL_CONF_FILE's value wins; a container
+	// whose envFrom may set the variable (admission does not read
+	// ConfigMaps or Secrets) is skipped. "true" sets NCCL_IBVERBS_LIB itself,
+	// over the image's value and envFrom's. A container that
+	// already mounts something other than the selected node bundle at
+	// /nvsnap gets no path, annotated or not: a library that is not there
+	// would turn NCCL's RDMA off.
+	GPUShareIBVAnnotation = "nvsnap.io/gpushare-ibv"
+	// GPUShareIBVLibPath is that library, in the node bundle.
+	GPUShareIBVLibPath = nvsnapToolsMountPath + "/libnvsnap_ibv.so"
 	// GPUShareStorePath is where a GPU container sees its chunk store: a
 	// per-pod directory on the node's local checkpoint disk. A restore
 	// placeholder mounts the checkpoint's copy at the same path. It is a
@@ -52,20 +75,93 @@ const (
 	// stores (the agent's checkpoint root plus gpushare-pods).
 	DefaultGPUShareHostRoot = "/var/lib/containerd/nvsnap-checkpoints/gpushare-pods"
 
+	// GPUShareStoreVolume is the pod volume of its gpushare store: the
+	// per-pod stores root (subPathExpr by pod uid), or a restore
+	// placeholder's checkpoint copy. The agent reads its host path to tell
+	// a pod admitted before nvsnap's data moved.
+	GPUShareStoreVolume = gpushareStoreVolume
+
 	gpushareLibVolume   = "nvsnap-gpushare-lib"
 	gpushareStoreVolume = "nvsnap-gpushare-store"
 	gpusharePodUIDEnv   = "NVSNAP_POD_UID"
 	gpushareFabricEnv   = "NVSNAP_GPUSHARE_FABRIC"
+	ncclIBVerbsLibEnv   = "NCCL_IBVERBS_LIB"
+	// gpushareIBVLibEnv carries GPUShareIBVLibPath for a pod not annotated
+	// nvsnap.io/gpushare-ibv. The preloaded library reads it for NCCL's
+	// dlopen of the default verbs names (gpushare.c ibv_redirect): a
+	// NCCL_IBVERBS_LIB in the pod's env would replace one the image sets,
+	// which admission cannot see.
+	gpushareIBVLibEnv = "NVSNAP_IBV_LIB"
+
+	// NIXLPauseAnnotation opts a gpushare pod in to nixl-pause when it is
+	// "true" and webhook.nixlPause.enabled is on (default off; alone, the
+	// annotation does nothing). Its NIXL KV connector then releases its
+	// RDMA before the suspend and comes back after the restore
+	// (docs/design/NIXL-PAUSE.md; Mutator.NIXLPause).
+	NIXLPauseAnnotation = "nvsnap.io/nixl-pause"
+	// nixlPauseEnv tells the agent the process's pod opted in.
+	nixlPauseEnv = "NVSNAP_NIXL_PAUSE"
+	// gpushareCtlOnCUDAUseEnv has the library open its control socket on
+	// a process's first CUDA entry-point lookup: vLLM's engine-core
+	// process at TP > 1 allocates no GPU memory, and nixl-pause reaches
+	// the engine through it.
+	gpushareCtlOnCUDAUseEnv = "NVSNAP_GPUSHARE_CTL_ON_CUDA_USE"
 )
+
+// nixlPauseEnvVars are the nixl-pause variables container c does not set
+// itself: a value the pod sets wins.
+func nixlPauseEnvVars(c *corev1.Container) []corev1.EnvVar {
+	var vars []corev1.EnvVar
+	for _, name := range []string{nixlPauseEnv, gpushareCtlOnCUDAUseEnv} {
+		if !hasEnv(c, name) {
+			vars = append(vars, corev1.EnvVar{Name: name, Value: "1"})
+		}
+	}
+	return vars
+}
+
+// nixlPauseEnvOff replaces a NVSNAP_NIXL_PAUSE that container c (index
+// i) sets itself with "0", in place, when the cluster's switch is off: the
+// pod did not get the opt-in, so it does not keep the marker. The agent
+// also checks its own switch, which covers a value that comes through
+// envFrom, where admission cannot see it.
+func (m *Mutator) nixlPauseEnvOff(i int, c *corev1.Container) []PatchOp {
+	if m.NIXLPause {
+		return nil
+	}
+	for j, e := range c.Env {
+		if e.Name == nixlPauseEnv && (e.Value != "0" || e.ValueFrom != nil) {
+			return []PatchOp{{Op: "replace", Path: fmt.Sprintf("/spec/containers/%d/env/%d", i, j), Value: corev1.EnvVar{Name: nixlPauseEnv, Value: "0"}}}
+		}
+	}
+	return nil
+}
+
+// nixlPauseWanted reports whether a gpushare pod gets the nixl-pause env:
+// annotated nvsnap.io/nixl-pause "true" with the cluster's switch on. The
+// annotation with the switch off is logged and ignored.
+func (m *Mutator) nixlPauseWanted(pod *corev1.Pod) bool {
+	if pod.Annotations[NIXLPauseAnnotation] != "true" {
+		return false
+	}
+	if !m.NIXLPause {
+		m.logger().WithField("pod", pod.Namespace+"/"+pod.Name).
+			Info("gpushare: the pod opts in to nixl-pause, which this cluster does not enable (webhook.nixlPause.enabled); ignoring it")
+		return false
+	}
+	return true
+}
 
 // gpushareMode reports whether a pod runs under the gpushare library and
 // whether the library shares its GPU memory over multi-node NVLink
 // (fabric). The library runs when annotated, or by default where CRIU is
 // the capture method (it keeps GPU memory out of the CRIU image), unless
-// annotated "false". An engine that spans pods needs fabric: without it
-// the library hides multi-node NVLink memory, and the engine never
-// finishes its distributed setup (kimi-k3 TP=8 on two GB300 nodes hung 30
-// minutes in its first collective, 2026-10-08). nvsnap.io/gpushare-fabric
+// annotated "false". An engine that spans pods is put on the fabric path,
+// the only one on which the library checkpoints fabric memory imported
+// from another node; off it, such a capture is refused. (Until 2026-12 the library also hid
+// fabric support off the fabric path, and an engine spanning pods never
+// finished its distributed setup: kimi-k3 TP=8 on two GB300 nodes hung 30
+// minutes in its first collective, 2026-10-08.) nvsnap.io/gpushare-fabric
 // set either way wins.
 func (m *Mutator) gpushareMode(ctx context.Context, pod *corev1.Pod) (wanted, fabric bool) {
 	switch pod.Annotations[GPUShareAnnotation] {
@@ -95,6 +191,51 @@ func (m *Mutator) gpushareMode(ctx context.Context, pod *corev1.Pod) (wanted, fa
 	return true, false
 }
 
+// gpushareIBV reports whether a pod under the library gets NCCL pointed at
+// the bundled verbs library: always, unless its nvsnap.io/gpushare-ibv
+// annotation is "false"; explicit when the annotation is set.
+func (m *Mutator) gpushareIBV(pod *corev1.Pod) (on, explicit bool) {
+	switch pod.Annotations[GPUShareIBVAnnotation] {
+	case "true":
+		return true, true
+	case "false":
+		return false, true
+	}
+	return true, false
+}
+
+// envFromMaySet reports whether one of c's envFrom sources could set name:
+// admission does not read them, so any whose prefix starts name may.
+func envFromMaySet(c *corev1.Container, name string) bool {
+	for _, ef := range c.EnvFrom {
+		if strings.HasPrefix(name, ef.Prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// mountsBundle reports whether c's mount at nvsnapToolsMountPath is the
+// selected node bundle (a hostPath of bundleDir(BundleID), its root: no
+// subPath), which has libnvsnap_ibv.so; an older bundle, another volume or
+// a directory inside one may not.
+func (m *Mutator) mountsBundle(pod *corev1.Pod, c *corev1.Container) bool {
+	for _, vm := range c.VolumeMounts {
+		if vm.MountPath != nvsnapToolsMountPath {
+			continue
+		}
+		if vm.SubPath != "" || vm.SubPathExpr != "" {
+			return false
+		}
+		for _, v := range pod.Spec.Volumes {
+			if v.Name == vm.Name {
+				return v.HostPath != nil && v.HostPath.Path == m.bundleDir(m.BundleID)
+			}
+		}
+	}
+	return false
+}
+
 // runsToCompletion reports a pod that is not restarted when it exits: a
 // Job's or a task's, not a server's (every serving controller runs its
 // pods with restartPolicy Always, the default).
@@ -113,13 +254,129 @@ func multiNodeFlag(pod *corev1.Pod) string {
 		if _, ok := c.Resources.Limits["nvidia.com/gpu"]; !ok {
 			continue
 		}
-		for _, a := range append(append([]string{}, c.Command...), c.Args...) {
-			for _, w := range strings.Fields(a) {
-				for _, f := range multiNodeEngineFlags {
-					if w == f || strings.HasPrefix(w, f+"=") {
-						return f
-					}
-				}
+		if f := multiNodeEngineArg(append(append([]string{}, c.Command...), c.Args...)); f != "" {
+			return f
+		}
+	}
+	return ""
+}
+
+// EngineSpansPods says why pod's engine spans pods (nodes) by its spec,
+// or "": the gpushare fabric annotation "true"; a GPU container's command
+// line that only an engine on more than one node has (EngineSpansArg); a
+// Ray cluster's pod (KubeRay's ray.io/node-type label); or a group size
+// above one from its controller (a LeaderWorkerSet's size annotation, a
+// Grove scaling group's pod count, which a reference the webhook cannot
+// read counts as). It reads nothing else, unlike groupSize: a
+// StatefulSet's replicas are not an engine's ranks.
+func EngineSpansPods(pod *corev1.Pod) string {
+	if pod.Annotations[GPUShareFabricAnnotation] == "true" {
+		return GPUShareFabricAnnotation + `: "true"`
+	}
+	if t := pod.Labels["ray.io/node-type"]; t != "" {
+		return "it is a Ray cluster's " + t + " pod (ray.io/node-type)"
+	}
+	for _, c := range pod.Spec.Containers {
+		if _, ok := c.Resources.Limits["nvidia.com/gpu"]; !ok {
+			continue
+		}
+		if why := EngineSpansArg(append(append([]string{}, c.Command...), c.Args...)); why != "" {
+			return why
+		}
+	}
+	if n, err := strconv.Atoi(pod.Annotations[lwsSizeAnnotation]); err == nil && n > 1 {
+		return fmt.Sprintf("%s=%d", lwsSizeAnnotation, n)
+	}
+	for _, c := range pod.Spec.Containers {
+		for _, e := range c.Env {
+			if e.Name != groveScalingGroupSizeEnv {
+				continue
+			}
+			if e.ValueFrom != nil {
+				return groveScalingGroupSizeEnv + " comes from a reference the webhook cannot read"
+			}
+			if n, err := strconv.Atoi(e.Value); err == nil && n > 1 {
+				return fmt.Sprintf("%s=%d", groveScalingGroupSizeEnv, n)
+			}
+		}
+	}
+	return ""
+}
+
+// EngineSpansArg says why a command line (args, each split on spaces, as
+// in a shell line) is one only an engine on more than one node is started
+// with, or "": --headless (a node without the API server), a node count
+// above one (--nnodes, --num-nodes), a node rank above zero (--node-rank),
+// --dist-init-addr, a vLLM data-parallel engine's start rank above zero
+// (--data-parallel-start-rank, a node after the first), or fewer local
+// data-parallel ranks than in all (--data-parallel-size-local below
+// --data-parallel-size: the leader of an engine spanning nodes). An
+// address alone (--data-parallel-address, --master-addr) does not say:
+// single-node engines set them too.
+func EngineSpansArg(args []string) string {
+	var words []string
+	for _, a := range args {
+		words = append(words, strings.Fields(a)...)
+	}
+	dpSize, dpLocal := -1, -1
+	for i, w := range words {
+		name, val, hasVal := strings.Cut(w, "=")
+		if !hasVal && i+1 < len(words) {
+			val = words[i+1]
+		}
+		n, nerr := strconv.Atoi(val)
+		switch name {
+		case "--headless", "--dist-init-addr":
+			return "its engine is started with " + name
+		case "--nnodes", "--num-nodes":
+			if nerr != nil || n > 1 {
+				return fmt.Sprintf("its engine is started with %s %s", name, val)
+			}
+		case "--node-rank", "--node_rank", "--data-parallel-start-rank":
+			if nerr != nil || n > 0 {
+				return fmt.Sprintf("its engine is started with %s %s", name, val)
+			}
+		case "--data-parallel-size":
+			if nerr == nil {
+				dpSize = n
+			}
+		case "--data-parallel-size-local":
+			if nerr == nil {
+				dpLocal = n
+			}
+		}
+	}
+	if dpLocal >= 0 && dpSize > dpLocal {
+		return fmt.Sprintf("its engine is started with --data-parallel-size %d and --data-parallel-size-local %d", dpSize, dpLocal)
+	}
+	return ""
+}
+
+// multiNodeEngineArg returns the first flag in args (each split on
+// spaces, as in a shell command line) that only an engine spanning nodes
+// is started with, or "". A node count of one (--nnodes 1) and a node
+// rank of zero (--node-rank 0) do not count on their own, as in
+// EngineSpansArg: a single-node engine may be started with them.
+func multiNodeEngineArg(args []string) string {
+	var words []string
+	for _, a := range args {
+		words = append(words, strings.Fields(a)...)
+	}
+	for i, w := range words {
+		for _, f := range multiNodeEngineFlags {
+			if w != f && !strings.HasPrefix(w, f+"=") {
+				continue
+			}
+			val, hasVal := strings.CutPrefix(w, f+"=")
+			if !hasVal && i+1 < len(words) {
+				val = words[i+1]
+			}
+			n, err := strconv.Atoi(val)
+			switch {
+			case f == "--nnodes" && err == nil && n <= 1:
+			case (f == "--node-rank" || f == "--node_rank") && err == nil && n == 0:
+			default:
+				return f
 			}
 		}
 	}
@@ -133,6 +390,7 @@ func (m *Mutator) gpusharePatches(ctx context.Context, pod *corev1.Pod) []PatchO
 	if !wanted {
 		return nil
 	}
+	ibv, ibvExplicit := m.gpushareIBV(pod)
 	gpuContainers := make([]int, 0, len(pod.Spec.Containers))
 	preloads := map[int]corev1.EnvVar{}
 	for i := range pod.Spec.Containers {
@@ -167,8 +425,20 @@ func (m *Mutator) gpusharePatches(ctx context.Context, pod *corev1.Pod) []PatchO
 			Warn("gpushare: the pod references the reserved store volume itself; not placing the library or the store")
 		return nil
 	}
+	nixlPause := m.nixlPauseWanted(pod)
 	if placed {
-		return nil // already placed (re-admission, or written into the manifest)
+		// Already placed (re-admission, or written into the manifest):
+		// only the nixl-pause env, if the opt-in came after the placement,
+		// or the pod's own marker turned off without the switch.
+		var patches []PatchOp
+		for _, i := range gpuContainers {
+			c := &pod.Spec.Containers[i]
+			patches = append(patches, m.nixlPauseEnvOff(i, c)...)
+			if nixlPause {
+				patches = append(patches, setContainerEnv(i, c, nixlPauseEnvVars(c))...)
+			}
+		}
+		return patches
 	}
 	bundleRoot := m.HostBundleRoot
 	if bundleRoot == "" {
@@ -230,6 +500,33 @@ func (m *Mutator) gpusharePatches(ctx context.Context, pod *corev1.Pod) []PatchO
 		if fabric && !hasEnv(c, gpushareFabricEnv) {
 			vars = append(vars, corev1.EnvVar{Name: gpushareFabricEnv, Value: "1"})
 		}
+		// NCCL's own choice of verbs library wins: then its RDMA state stays
+		// as before, and a capture of the pod is refused. So does one the
+		// image sets, which admission cannot see: an unannotated pod gets
+		// the path in gpushareIBVLibEnv, never in NCCL_IBVERBS_LIB. A choice an envFrom
+		// source may make wins when the pod is not annotated, not over the
+		// annotation "true".
+		// The path goes only where the bundle that has it is mounted.
+		// A value the operator configured for the pod (webhook.debugEnv) also
+		// wins: debugEnvPatches sets it after this.
+		if ibv && !hasEnv(c, ncclIBVerbsLibEnv) && !m.debugEnvSets(pod, ncclIBVerbsLibEnv) &&
+			(ibvExplicit || !envFromMaySet(c, ncclIBVerbsLibEnv)) {
+			if libMountedAt[i] && !m.mountsBundle(pod, c) {
+				m.logger().WithField("pod", pod.Namespace+"/"+pod.Name).WithField("container", c.Name).
+					Warn("gpushare: the container mounts something other than the node bundle at " + nvsnapToolsMountPath +
+						"; not pointing NCCL at " + GPUShareIBVLibPath + ", so a capture of it is refused if NCCL uses RDMA")
+			} else if ibvExplicit {
+				// The pod owner asked for it: over the image's too.
+				vars = append(vars, corev1.EnvVar{Name: ncclIBVerbsLibEnv, Value: GPUShareIBVLibPath})
+			} else {
+				// The image's own NCCL_IBVERBS_LIB, if it sets one, wins.
+				vars = append(vars, corev1.EnvVar{Name: gpushareIBVLibEnv, Value: GPUShareIBVLibPath})
+			}
+		}
+		if nixlPause {
+			vars = append(vars, nixlPauseEnvVars(c)...)
+		}
+		patches = append(patches, m.nixlPauseEnvOff(i, c)...)
 		patches = append(patches, setContainerEnv(i, c, vars)...)
 	}
 	return patches

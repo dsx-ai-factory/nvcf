@@ -19,8 +19,13 @@ package cmd
 
 import (
 	"bytes"
+	"encoding/json"
+	"fmt"
+	"github.com/spf13/cobra"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"nvcf-cli/internal/eventledger"
 	"testing"
 
 	"github.com/spf13/viper"
@@ -29,6 +34,63 @@ import (
 )
 
 const testFunctionVersionID = "11111111-2222-3333-4444-555555555555"
+
+func TestEventLedgerCommandsPreserveHTTPFailuresAndJSONResults(t *testing.T) {
+	for _, stats := range []bool{false, true} {
+		for _, status := range []int{http.StatusOK, http.StatusServiceUnavailable} {
+			t.Run(fmt.Sprintf("stats=%t/status=%d", stats, status), func(t *testing.T) {
+				isolateViperConfig(t)
+				oldVersion, oldJSON, oldKey, oldValue := eventLedgerFunctionVersionFlag, jsonOutput, eventsAttributeKey, eventsAttributeValue
+				t.Cleanup(func() {
+					eventLedgerFunctionVersionFlag, jsonOutput, eventsAttributeKey, eventsAttributeValue = oldVersion, oldJSON, oldKey, oldValue
+				})
+				eventLedgerFunctionVersionFlag, jsonOutput, eventsAttributeKey, eventsAttributeValue = testFunctionVersionID, true, "", ""
+				calls := 0
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					calls++
+					assert.Equal(t, http.MethodGet, r.Method)
+					path := "events"
+					if stats {
+						path = "stats"
+					}
+					assert.Equal(t, "/v3/ledger/namespace/"+testFunctionVersionID+"/"+path, r.URL.Path)
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(status)
+					_, _ = io.WriteString(w, `{"namespace":"fixture","summary":{"total_contexts":0},"contexts":[],"events":[]}`)
+				}))
+				t.Cleanup(server.Close)
+				configureAdminTest(t, server.URL)
+				viper.Set("event_ledger_url", server.URL)
+				viper.Set("event_ledger_api_key", "fixture-key")
+				var err error
+				output := captureStdout(t, func() {
+					if stats {
+						err = runStatsGet(&cobra.Command{}, nil)
+					} else {
+						err = runStagesEventsList(&cobra.Command{}, nil)
+					}
+				})
+				if status == http.StatusOK {
+					require.NoError(t, err)
+					assert.True(t, json.Valid([]byte(output)), output)
+					assert.Contains(t, output, `"namespace": "fixture"`)
+				} else {
+					require.ErrorContains(t, err, "503")
+				}
+				assert.Equal(t, 1, calls)
+			})
+		}
+	}
+}
+
+func TestEventStatsWithoutContextsAndUnsupportedBody(t *testing.T) {
+	var output bytes.Buffer
+	renderStats(&output, &eventledger.StatsResponse{Namespace: "fixture"})
+	assert.Contains(t, output.String(), "Contexts: 0")
+	assert.NotContains(t, output.String(), "FIRST SEEN")
+	body := make(chan int)
+	assert.Equal(t, fmt.Sprint(body), formatEventBody(body))
+}
 
 func setupEventLedgerCommandTest(t *testing.T, handler http.HandlerFunc) {
 	t.Helper()
@@ -178,4 +240,36 @@ func TestEventLedgerCommandsRejectNonUUIDFunctionVersionID(t *testing.T) {
 	require.ErrorContains(t, err, "must be a UUID")
 	err = stagesEventsListCmd.RunE(stagesEventsListCmd, nil)
 	require.ErrorContains(t, err, "must be a UUID")
+}
+
+func TestEventLedgerClientUsesSavedVersionAndRejectsInvalidScope(t *testing.T) {
+	for _, mode := range []string{"saved", "invalid version", "missing version", "missing service"} {
+		t.Run(mode, func(t *testing.T) {
+			configureAdminTest(t, "http://127.0.0.1:1")
+			previous := eventLedgerFunctionVersionFlag
+			t.Cleanup(func() { eventLedgerFunctionVersionFlag = previous })
+			eventLedgerFunctionVersionFlag = ""
+			viper.Set("event_ledger_url", "http://127.0.0.1:1")
+			viper.Set("event_ledger_api_key", "fixture-ledger-key")
+			GetCurrentState().VersionID = testFunctionVersionID
+			if mode == "missing version" {
+				GetCurrentState().VersionID = ""
+			}
+			if mode == "invalid version" {
+				GetCurrentState().VersionID = "not-a-UUID"
+			}
+			if mode == "missing service" {
+				viper.Set("event_ledger_url", "")
+			}
+			require.NoError(t, SaveStateForCurrentCommand())
+			c, version, _, err := newEventLedgerClient()
+			if mode == "saved" {
+				require.NoError(t, err)
+				require.NotNil(t, c)
+				assert.Equal(t, testFunctionVersionID, version)
+			} else {
+				require.Error(t, err)
+			}
+		})
+	}
 }

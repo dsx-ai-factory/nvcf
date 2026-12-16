@@ -94,7 +94,12 @@ NVSTOR_PEER_SECRET=... nvstor-peer fetch --source SOURCE_IP:9890 \
 
 With `--devices netns` a device belongs to the namespace when its GID is
 an address of an interface here or its netdev is an interface here (same
-name and MAC). A VF whose routable GID has not appeared yet (SLAAC still
+name and MAC). The test is made on sysfs (`/sys/class/infiniband`) before
+any device is opened, and only the devices that pass are opened; with a
+list of names only the named devices are. So a process that can open every
+device on the node (one that entered a pod's network namespace from the
+host) opens no context on another pod's NIC. Where sysfs shows no GID
+table, every ACTIVE device is opened and tested as before. A VF whose routable GID has not appeared yet (SLAAC still
 running when the pod starts) is waited for, up to 30 s by default
 (`NVSTOR_RDMA_RAIL_WAIT_SECS=N` to change, `0` not to wait). A VF still
 without one after the wait is kept, with a warning naming the device; its

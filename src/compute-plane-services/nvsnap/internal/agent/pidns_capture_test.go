@@ -4,6 +4,7 @@
 package agent
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -11,6 +12,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/toollog"
 )
 
 // The mounts of a plain pod's container, as the node shows them (GB300,
@@ -156,7 +159,12 @@ func TestPIDNSArgs(t *testing.T) {
 	if strings.Contains(dump, "--libdir") {
 		t.Error("a gpushare dump must not load the CUDA plugin")
 	}
-	restore := strings.Join(pidNSRestoreArgs("/ck/x", "/ck/work", PIDNSRestoreRoot, []string{"/etc/hosts"},
+	t.Cleanup(toollog.Configure(t.TempDir(), "n0"))
+	work, werr := toollog.NewWork(context.Background(), "restore")
+	if werr != nil {
+		t.Fatal(werr)
+	}
+	restore := strings.Join(pidNSRestoreArgs("/ck/x", work, PIDNSRestoreRoot, []string{"/etc/hosts"},
 		[]UnixListener{{Inode: 719101449, Type: 1, Path: "/tmp/ipc-a"}, {Inode: 719101460, Type: 5, Path: "/tmp/ipc-b"}},
 		false, false, "10.0.0.1=10.0.0.2", "/criu-bundle/plugins/cuda"), " ")
 	for _, want := range []string{"--inherit-fd fd[101]:socket:[719101449]", "--inherit-fd fd[102]:socket:[719101460]"} {
@@ -166,7 +174,7 @@ func TestPIDNSArgs(t *testing.T) {
 	}
 	// The agent's CRIU: its own paths for the images and the work
 	// directory, the placeholder's root where the helper mounts it.
-	for _, want := range []string{"restore -D /ck/x -W /ck/work", "--root " + PIDNSRestoreRoot, "--inherit-fd fd[100]:extNetNs",
+	for _, want := range []string{"restore -D /ck/x -W " + work.Dir(), "--root " + PIDNSRestoreRoot, "--inherit-fd fd[100]:extNetNs",
 		"--join-ns ipc:/proc/1/ns/ipc", "--external mnt[/etc/hosts]:" + PIDNSRestoreRoot + "/etc/hosts", "--restore-detached",
 		"--inet-addr-map 10.0.0.1=10.0.0.2 --keep-network-lock", "--libdir /criu-bundle/plugins/cuda"} {
 		if !strings.Contains(restore, want) {
@@ -388,6 +396,57 @@ func TestPIDNSFDs(t *testing.T) {
 	for _, bad := range []string{"", "net=4", "root=3", "root=1,net=4", "root=3,net=4,listeners=1:2", "root=3,net=4,x=5"} {
 		if _, err := ParsePIDNSFDs(bad); err == nil {
 			t.Errorf("%q accepted", bad)
+		}
+	}
+}
+
+// A checkpoint whose capture paused the NIXL KV connector carries its
+// pid-namespace marker under the NIXL name: an agent from before
+// nixl-resume, which reads only the plain name, finds none and refuses the
+// restore before CRIU (its pod starts cold), while an agent that resumes
+// NIXL reads it. Any other checkpoint keeps the plain name.
+// dumpV2's steps: the dump runs fenced exactly when the pause was
+// reported before it.
+func TestFencedDumpSteps(t *testing.T) {
+	for _, paused := range []bool{false, true} {
+		var got dumpV2Opts
+		nixlPaused, dump := fencedDumpSteps(dumpV2Opts{LeaveRunning: true}, func(o dumpV2Opts) (bool, bool, func(), error) {
+			got = o
+			return true, true, func() {}, nil
+		})
+		if paused {
+			nixlPaused()
+		}
+		_, _, _, _ = dump()
+		if got.nixlFence != paused || !got.LeaveRunning {
+			t.Errorf("paused %v: the dump ran with %+v", paused, got)
+		}
+	}
+}
+
+func TestDumpHooksFor_CarriesTheNIXLFence(t *testing.T) {
+	for _, fence := range []bool{false, true} {
+		if got := dumpHooksFor(dumpV2Opts{nixlFence: fence}, nil).NIXLFence; got != fence {
+			t.Errorf("fence %v: hooks carry %v", fence, got)
+		}
+	}
+}
+
+func TestPIDNSMarker_NIXLFence(t *testing.T) {
+	want := pidNSCapture{Mounts: []string{"/models"}}
+	for _, fence := range []bool{false, true} {
+		dir := t.TempDir()
+		if _, err := pidNSDumpDone(dir, pidNSMarkerName(fence), want); err != nil {
+			t.Fatal(err)
+		}
+		// What an agent from before nixl-resume reads.
+		_, oldErr := os.Stat(filepath.Join(dir, pidNSMarkerFile))
+		if oldVisible := oldErr == nil; oldVisible == fence {
+			t.Errorf("fence %v: plain marker present %v, want %v", fence, oldVisible, !fence)
+		}
+		got, ok, err := readPIDNSMarker(dir)
+		if err != nil || !ok || !reflect.DeepEqual(got, want) {
+			t.Errorf("fence %v: readPIDNSMarker = %+v, %v, %v; want the marker", fence, got, ok, err)
 		}
 	}
 }

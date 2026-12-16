@@ -20,12 +20,69 @@ package client
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
+
+func TestNVCTRejectsUnencodableBodyBeforeSending(t *testing.T) {
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { calls.Add(1) }))
+	t.Cleanup(server.Close)
+	c := newNVCTTestClient(server)
+	response, err := c.makeNVCTRequest(context.Background(), http.MethodPost, "/v1/nvct/tasks", make(chan int))
+	if response != nil {
+		t.Fatal("unexpected response for unencodable request")
+	}
+	var unsupported *json.UnsupportedTypeError
+	if !errors.As(err, &unsupported) {
+		t.Fatalf("error = %v, want wrapped UnsupportedTypeError", err)
+	}
+	if calls.Load() != 0 {
+		t.Fatal("unencodable request reached the HTTP fixture")
+	}
+}
+
+func TestNVCTRejectsMalformedURLBeforeSending(t *testing.T) {
+	c := &Client{config: &Config{BaseNVCTURL: "http://[invalid"}, nvctHTTPClient: &http.Client{}}
+	response, err := c.makeNVCTRequest(context.Background(), http.MethodGet, "/v1/nvct/tasks", nil)
+	if response != nil || err == nil || !strings.Contains(err.Error(), "failed to create request") {
+		t.Fatalf("response = %v, error = %v, want request construction failure", response, err)
+	}
+}
+
+func TestNVCTListRejectsMalformedJSONResponse(t *testing.T) {
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		if r.Method != http.MethodGet || r.URL.Path != "/v1/nvct/tasks" {
+			t.Errorf("request = %s %s, want GET /v1/nvct/tasks", r.Method, r.URL.Path)
+		}
+		_, _ = io.WriteString(w, "{")
+	}))
+	t.Cleanup(server.Close)
+	got, err := newNVCTTestClient(server).ListTasks(context.Background(), nil)
+	if got != nil || !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("response = %v, error = %v, want wrapped unexpected EOF", got, err)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("requests = %d, want 1", calls.Load())
+	}
+}
+
+func TestNVCTCreatePropagatesMissingTaskKey(t *testing.T) {
+	c := &Client{config: &Config{BaseNVCTURL: "http://tasks.example.invalid"}}
+	got, err := c.CreateTask(context.Background(), &CreateTaskRequest{
+		Name: "fixture", GpuSpecification: &GpuSpecificationDto{GPU: "H100", InstanceType: "GPU.H100_1x"},
+	})
+	if got != nil || !errors.Is(err, errNoTaskAPIKey) {
+		t.Fatalf("response = %v, error = %v, want missing task API key", got, err)
+	}
+}
 
 // newNVCTTestClient wires a Client to point exclusively at an httptest server
 // for the NVCT base URL while leaving the NVCF base URL pointed somewhere
@@ -37,8 +94,8 @@ func newNVCTTestClient(srv *httptest.Server) *Client {
 			BaseHTTPURL: "http://nvcf.invalid",
 			BaseNVCTURL: srv.URL,
 		},
-		httpClient: srv.Client(),
-		baseURL:    "http://nvcf.invalid",
+		nvctHTTPClient: srv.Client(),
+		baseURL:        "http://nvcf.invalid",
 	}
 }
 
@@ -113,12 +170,14 @@ func TestMakeNVCTRequestUsesNVCTClient(t *testing.T) {
 	}
 }
 
-func TestMakeNVCTRequestFallsBackToDefaultClient(t *testing.T) {
-	var gotAuth string
+// TestMakeNVCTRequestRequiresTaskAPIKey verifies that a task request without a
+// task key fails before sending anything, instead of falling back to the
+// function client and its credentials.
+func TestMakeNVCTRequestRequiresTaskAPIKey(t *testing.T) {
+	called := false
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		gotAuth = r.Header.Get("Authorization")
+		called = true
 		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(`{"tasks":[]}`))
 	}))
 	defer srv.Close()
 
@@ -127,9 +186,12 @@ func TestMakeNVCTRequestFallsBackToDefaultClient(t *testing.T) {
 		httpClient: &http.Client{Transport: &BearerTokenTransport{Token: "nvcf-token"}},
 		// nvctHTTPClient is nil
 	}
-	_, _ = c.makeNVCTRequest(context.Background(), "GET", "/v1/nvct/tasks", nil)
-	if gotAuth != "Bearer nvcf-token" {
-		t.Errorf("expected nvcf-token fallback in Authorization header, got %q", gotAuth)
+	_, err := c.makeNVCTRequest(context.Background(), "GET", "/v1/nvct/tasks", nil)
+	if !errors.Is(err, errNoTaskAPIKey) {
+		t.Fatalf("expected errNoTaskAPIKey, got %v", err)
+	}
+	if called {
+		t.Error("task endpoint received a request without a task API key")
 	}
 }
 
@@ -145,8 +207,8 @@ func TestMakeNVCTRequestSetsHostHeaderOverride(t *testing.T) {
 	defer srv.Close()
 
 	c := &Client{
-		config:     &Config{BaseNVCTURL: srv.URL, NVCTHost: "tasks.example.com"},
-		httpClient: srv.Client(),
+		config:         &Config{BaseNVCTURL: srv.URL, NVCTHost: "tasks.example.com"},
+		nvctHTTPClient: srv.Client(),
 	}
 	_, _ = c.makeNVCTRequest(context.Background(), "GET", "/v1/nvct/tasks", nil)
 	if gotHost != "tasks.example.com" {
@@ -166,8 +228,8 @@ func TestMakeNVCTRequestNoHostOverride(t *testing.T) {
 	defer srv.Close()
 
 	c := &Client{
-		config:     &Config{BaseNVCTURL: srv.URL},
-		httpClient: srv.Client(),
+		config:         &Config{BaseNVCTURL: srv.URL},
+		nvctHTTPClient: srv.Client(),
 	}
 	_, _ = c.makeNVCTRequest(context.Background(), "GET", "/v1/nvct/tasks", nil)
 	if wantHost := strings.TrimPrefix(srv.URL, "http://"); gotHost != wantHost {
@@ -179,7 +241,7 @@ func TestCreateTaskValidation(t *testing.T) {
 	c := newNVCTTestClient(httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		t.Errorf("server should not be invoked when validation fails: %s %s", r.Method, r.URL.Path)
 	})))
-	defer c.httpClient.CloseIdleConnections()
+	defer c.nvctHTTPClient.CloseIdleConnections()
 
 	cases := []struct {
 		name string
