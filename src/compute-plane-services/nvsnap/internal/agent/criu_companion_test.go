@@ -5,10 +5,12 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
 	"sort"
+	"strings"
 	"testing"
 	"time"
 
@@ -19,6 +21,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes/fake"
 
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/metrics"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 )
 
@@ -107,9 +110,20 @@ func TestIdentityBlocksCapture(t *testing.T) {
 	if n := a.identityBlocksCapture(dynamoRank("nvcf-nvsnap", "etcd")); n != "" {
 		t.Errorf("a Dynamo rank under the fixed namespace with etcd discovery is restorable, got blocked by %s", n)
 	}
+	// A single pod that registers through Kubernetes under a shared Dynamo
+	// namespace names its instance only in GROVE_HEADLESS_SERVICE, which it
+	// does not act on: captured (its registration follows the restore,
+	// kube_discovery.go). A pod of a multi-pod gang joins the leader that
+	// variable names: still blocked.
+	if n := a.identityBlocksCapture(dynamoRank("nvcf-nvsnap", "kubernetes")); n != "" {
+		t.Errorf("a single Kubernetes-discovery rank under a shared Dynamo namespace: blocked by %s", n)
+	}
+	gang := dynamoRank("nvcf-nvsnap", "kubernetes")
+	gang.Spec.Containers[0].Env = append(gang.Spec.Containers[0].Env, corev1.EnvVar{Name: "GROVE_PCSG_TEMPLATE_NUM_PODS", Value: "4"})
 	for name, p := range map[string]*corev1.Pod{
-		"instance-derived Dynamo namespace": dynamoRank("sr-abc-graph", "etcd"),
-		"Kubernetes discovery":              dynamoRank("nvcf-nvsnap", "kubernetes"),
+		"instance-derived Dynamo namespace":    dynamoRank("sr-abc-graph", "etcd"),
+		"Kubernetes discovery, 4-pod gang":     gang,
+		"Kubernetes discovery, instance-named": dynamoRank("sr-abc-graph", "kubernetes"),
 	} {
 		if a.identityBlocksCapture(p) == "" {
 			t.Errorf("%s: captured", name)
@@ -136,7 +150,7 @@ func TestCompanionAliasNamesItsSlot(t *testing.T) {
 		Data: map[string]string{"state": "complete", "size": "2", "checkpoint.0": "w", "checkpoint.1": "e", "companion.1": "true"}}, metav1.CreateOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	c.writeGroupAliases(ctx, key, "fv", uris, 1, logrus.NewEntry(logrus.New()))
+	c.writeGroupAliases(ctx, key, "fv", 0, uris, 1, logrus.NewEntry(logrus.New()))
 	g, ok := a.lookupCRIUGroup(ctx, criuGroupKey("cache://etcd", "fv"))
 	if !ok || g.Key != key || !reflect.DeepEqual(g.Slots, []int{1}) || !g.Companion[1] || g.Ranks() != 1 {
 		t.Fatalf("the companion's configuration must find the record and its slot: %+v %v", g, ok)
@@ -316,5 +330,72 @@ func TestRankAdmittedCold(t *testing.T) {
 		if got := rankAdmittedCold(&companion, c.pods); got != c.want {
 			t.Errorf("%s: %q, want %q", name, got, c.want)
 		}
+	}
+}
+
+// Only a pod's running containers are asked for connections: a container in
+// a crash loop holds none, and asking for it failed the whole capture.
+func TestRunningContainers(t *testing.T) {
+	p := &corev1.Pod{
+		Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "alloy"}, {Name: "agent"}, {Name: "proxy"}}},
+		Status: corev1.PodStatus{ContainerStatuses: []corev1.ContainerStatus{
+			{Name: "alloy", State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "CrashLoopBackOff"}}},
+			{Name: "proxy", State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}},
+			{Name: "agent", State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}},
+		}},
+	}
+	if got := runningContainers(p); strings.Join(got, ",") != "agent,proxy" {
+		t.Errorf("running containers = %v, want agent,proxy in spec order", got)
+	}
+	crash := &corev1.Pod{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "alloy"}}},
+		Status: corev1.PodStatus{ContainerStatuses: []corev1.ContainerStatus{
+			{Name: "alloy", State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 1}}}}}}
+	if got := runningContainers(crash); len(got) != 0 {
+		t.Errorf("a crashed container counted as running: %v", got)
+	}
+	if got := runningContainers(&corev1.Pod{Spec: crash.Spec}); len(got) != 0 {
+		t.Errorf("a container without a status counted as running: %v", got)
+	}
+}
+
+// An instance whose companions cannot be told is tried again, and only a
+// failure that persists is counted as a refusal, once; another instance's
+// count is its own, and a pod forgotten starts over.
+func TestCompanionsUnknown_RetriesThenRefuses(t *testing.T) {
+	c, rec := lifecycleAgent(t, "GB300-companions")
+	ctx := context.Background()
+	leader := admittedPod(0, 2, time.Second)
+	labels := map[string]string{"outcome": metrics.CaptureRefused, "gpu": "GB300-companions"}
+	before := metricValue(t, metrics.CaptureOutcomes, labels)
+	err := errors.New("pod alloy: container alloy: connections: 404 Not Found: container not found")
+	for i := 1; i < companionMaxFailures; i++ {
+		if !c.companionsUnknown(ctx, "k", leader, 2, err, quietEntry()) {
+			t.Fatalf("attempt %d: not tried again", i)
+		}
+	}
+	other := admittedPod(1, 2, time.Second)
+	other.UID = "other"
+	if !c.companionsUnknown(ctx, "k2", other, 2, err, quietEntry()) {
+		t.Fatal("another instance's first failure was not tried again")
+	}
+	if metricValue(t, metrics.CaptureOutcomes, labels) != before {
+		t.Fatal("a refusal counted before the attempts ran out")
+	}
+	if c.companionsUnknown(ctx, "k", leader, 2, err, quietEntry()) {
+		t.Fatal("tried again after the last attempt")
+	}
+	if got := metricValue(t, metrics.CaptureOutcomes, labels) - before; got != 1 {
+		t.Fatalf("refusals counted %v, want 1", got)
+	}
+	if e := event(rec); !strings.Contains(e, eventCaptureRefused.String()) || !strings.Contains(e, "attempts") {
+		t.Fatalf("event %q", e)
+	}
+	// The count started over: the next failure is tried again.
+	if !c.companionsUnknown(ctx, "k", leader, 2, err, quietEntry()) {
+		t.Fatal("the count did not start over")
+	}
+	c.forgetPod(leader)
+	if _, ok := c.companionFailures.Load(leader.UID); ok {
+		t.Fatal("a forgotten pod kept its count")
 	}
 }

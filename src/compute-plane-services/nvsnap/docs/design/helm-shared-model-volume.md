@@ -11,7 +11,7 @@ Status: all five mechanisms built and verified on an H100 cluster with NVMesh st
 volume per configuration; see the results at the end. Under CRIU capture
 (`agent.captureMethod: criu`) only the model volume runs; the cache set
 (mechanism 5) does not (`internal/webhook/criu_identity.go`).
-Supersedes the gate-and-promote path of `helm-chart-cache-election.md`
+Supersedes the gate-and-promote path of the election (ARCHITECTURE.md section 7)
 for Helm functions. Issue #2099. Diagrams are checked with
 `scripts/check-mermaid.sh`.
 
@@ -271,7 +271,8 @@ not.
    hash>`: the role-neutral configuration hash (image reference, model,
    arguments, cache env, driver major, GPU class, salt). Inside it, one
    directory per ordinal (LeaderWorkerSet worker index, else the
-   StatefulSet ordinal, else 0): the ranks of a group write rank-specific
+   StatefulSet ordinal, else 0; a StatefulSet of independent Dynamo
+   workers gives each pod 0): the ranks of a group write rank-specific
    directories, and the paths they share (Inductor and Triton autotune
    results) differ in content between ranks (measured 2026-09-29), so
    ranks are never merged, only placed side by side.
@@ -288,7 +289,7 @@ not.
    stamps the pod `nvsnap.io/cache-capture`, `nvsnap.io/cache-set=<key>`,
    `nvsnap.io/cache-ordinal=<n>` and `nvsnap.io/cache-group-size=<N>`
    (the group size from the owning LeaderWorkerSet or StatefulSet, 1 for
-   a lone pod). No claim, no volume, no Job. When a stamped pod is Ready
+   a lone pod or a replica of independent Dynamo workers). No claim, no volume, no Job. When a stamped pod is Ready
    and its tree has stopped changing (readiness is not "compiled": a
    worker reports Ready before its torch.compile finishes), the agent on
    its node measures it and annotates the pod `nvsnap.io/cache-rank-
@@ -317,7 +318,11 @@ not.
    `nvsnap-cacheset-<key>-ro` in the pod's namespace from the primary as
    it does for the model, and the pod mounts two claims: the model
    volume and the cache set. A seed init on the engine image copies
-   `/<ordinal>/` into the writable cachedir and exits 0. Two attaches per
+   `/<ordinal>/` into the writable cachedir and exits 0. Only a cachedir
+   on an `emptyDir` of the pod is seeded or collected, as the agent reads
+   only those; any other volume starts cold. Each file
+   is written under a temporary name and renamed into place, never
+   rewritten under a reader. Two attaches per
    pod, the model's and the set's. An overlay of the read-only mount
    under the cachedir removes the copy as a follow-up and changes
    nothing above.
@@ -573,7 +578,7 @@ admission to Ready 183 to 223 s (490 s plain cold). What remains per
 worker is the engine's own 25 s process start, 10 s weight read, 1 s
 profile run, 3 s graph capture and 13 s to Ready, plus pod creation and
 NVMesh attach before the engine starts. Set refresh
-(`helm-chart-cache-refresh.md`) exists for engines that compile at
+(ARCHITECTURE.md section 7) exists for engines that compile at
 startup what a cold run does not, and ships off by default.
 
 NVMesh shared read-only attach can take up to 30 s under 8 to 16
@@ -704,12 +709,14 @@ succeeded Jobs, so the failure left no record and the readers waited
 out their 30 min deadline. The agent on the Job's node now opens the
 primary's root (1777) through the Job pod's kubelet mount, the writer
 waits until its landing is writable instead of crashing into the
-backoff, and a failed Job is recorded with its reason and the download
-container's last words, with the writer view retired and the primary
+backoff, and a failed Job is recorded with a code (`MODEL_DOWNLOAD_FAILED`)
+and the ref of a tool log on the agent's node that holds its reason and
+the download container's last words (the function's own init, so tenant
+text: it stays on the node), with the writer view retired and the primary
 claim kept for the retry. Readers already admitted hold views and wait
 on the completion marker; the Job's node now writes a failure marker
-next to it with the reason, the reader's wait init sees it through the
-view and logs the reason, and the agent recreates every waiting reader:
+next to it with the same code and ref, the reader's wait init sees it
+through the view and logs it, and the agent recreates every waiting reader:
 their landing is a read-only view, so a fallback download cannot run in
 place, and admitted again they see the failure record and keep their own
 download. The next writer removes the marker before it downloads. A successful retry

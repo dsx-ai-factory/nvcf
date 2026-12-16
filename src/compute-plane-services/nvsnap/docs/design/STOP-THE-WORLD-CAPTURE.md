@@ -10,7 +10,9 @@ SPDX-License-Identifier: Apache-2.0
 
 - [Problem](#problem)
 - [Design](#design)
+- [Routes to a restored instance](#routes-to-a-restored-instance)
 - [Cost](#cost)
+- [Scaling groups of several replicas](#scaling-groups-of-several-replicas)
 - [Not covered](#not-covered)
 <!-- /toc -->
 
@@ -33,13 +35,34 @@ An instance resumed after a failed capture was left half dead.
 
 ## Design
 
-1. **The instance stops at one moment.** When the GPU ranks' quiesce vote
-   goes, the capture holds every member pod (`pod_hold.go`): each container is
-   frozen through its cgroup v2 freezer, sidecars included, and so are the
-   companions (etcd, NATS, frontends). A GPU rank's engine container stays
-   running only while gpushare saves its GPU memory; the dump then stops it. A
-   companion's container is thawed just before its dump, which stops it again.
-   Nothing of the instance counts the time the capture takes.
+1. **The instance stops at one moment.** The capture holds every member pod
+   (`pod_hold.go`, `instanceHold`): each container is frozen through its
+   cgroup v2 freezer. It does so in two steps, so that nothing a GPU rank's
+   engine talks to stops before the engine does:
+   - When the GPU ranks' quiesce vote goes, each rank's pod is held but for
+     its engine container, which keeps running while gpushare saves its GPU
+     memory (a minute or more for a large model): its sidecars stop before
+     they can count the suspending engine as failed.
+   - Once every member waits at the group freeze point, the ranks are
+     suspended, and the companions (etcd, NATS, frontends) are held. Until
+     then they run: an etcd held from the vote stopped answering a Dynamo
+     engine still running its save, the engine lost its lease and began to
+     shut down, the dump saved it shutting down, and its restore finished the
+     shutdown a few seconds after the network unlock.
+
+   The dump then stops each rank's engine container. A companion's container
+   is thawed just before its dump, which stops it again. Nothing of the
+   instance counts the time the capture takes.
+
+   The members are released to dump only once every hold has landed. A hold
+   still on its way after a bounded wait aborts the capture: landing in the
+   middle of the dumps, it would leave some pods held and others running.
+   The abort first cancels the holds still on their way, then tells the members
+   to stop (`group_freeze.go` `driveInstanceFreeze`), so the driver's failure
+   handling does not wait for a stalled one until the capture's deadline;
+   the members' hold releases end any that landed, and an agent refuses a
+   hold that comes after its release. A hold that fails outright leaves its
+   pod running, as in a capture without holds.
 2. **The captured instance is not resumed.** Its members are dumped without
    `--leave-running`, and its pods are deleted. Their controllers replace them,
    and the webhook admits the replacements as the restore's placeholders: the
@@ -70,11 +93,73 @@ Large engine buffers in deleted shared-memory files (a vLLM CPU KV-cache tier,
 `--kv-offloading-size`) are part of the engine's state and are dumped whole;
 `agent.criuGhostLimit` bounds them (1 TiB by default).
 
+## Routes to a restored instance
+
+Dynamo workers on Kubernetes discovery are routed to by their
+DynamoWorkerMetadata objects (`internal/agent/kube_discovery.go`). A restore
+writes them in this order:
+
+1. **Before the restore**, nothing is written: a placeholder can look ready
+   before its engine is restored (a sidecar may answer its probe). Each
+   rank's captured registration is moved to its placeholder's addresses
+   (the hosts of its transports and model card files only) and its instance IDs are
+   claimed. A registration that would still name another host stops the
+   restore (`writeRegistrations`).
+2. **After the restore succeeded**, the registrations are written,
+   all within one budget (`registrationRetry.total`, 30 s). If one cannot be
+   written, `writeRestoredRegistrations` returns an error, and the restore
+   is handled as one that did not run (`errCheckpointUnavailable` for a
+   lone restore, `failGroup` for a group).
+3. **Then the pods are marked restored.** The mark ends every retry of the
+   restore, so it comes last. It names the pod's UID, so a pod replaced
+   meanwhile is left to its own restore. It also holds when the restore
+   finished. A lone restore names its pod in the group record before it
+   marks it; a group restore marks its ranks, then names them there.
+4. **When a restored engine dies**, the agent tries to remove its rank's
+   registration first, ahead of the GPU probe, then the other ranks', and
+   then to dispose of the pods. A companion's registration is left alone:
+   another live leader may have claimed the companion.
+
 ## Cost
 
 The first instance of a configuration is out of service for the capture and
 one restore, once per configuration. It should be captured before traffic is
 routed to it (or drained first); its in-flight requests fail otherwise.
+
+## Scaling groups of several replicas
+
+An instance is one replica of a Grove scaling group (one worker group of a
+Dynamo deployment), with the companions it talks to. When the namespace runs
+several such instances (several replicas of one scaling group, or several
+scaling groups such as prefill and decode workers), they all use the same
+companions (one etcd, one NATS, one frontend). A capture of one instance
+would stop companions the others still use, and each instance's restore
+would restore the same companions again. So the agent does not capture or
+restore those instances as groups:
+
+- The same holds for a scaling group's instance beside GPU pods of no scaling
+  group (Grove PodCliques of their own, such as a disaggregated graph's prefill
+  workers): those pods reach the same companions, though the scaling groups'
+  replicas do not count them (`gpuPodOutsideGrove`, `grove_replicas.go`).
+
+- Admission sums the replicas of the namespace's scaling groups, and counts
+  at least what the pods' replica indexes show. With more than one, GPU
+  ranks and the namespace's companions are admitted cold, to start from the
+  caches. If the count cannot be read while Grove pods are there, they are
+  admitted cold too.
+- Capture is skipped, and checked again just before the instance is held.
+  When the count cannot be read, capture is tried again later.
+- A group restore of such an instance ends before it waits for its
+  placeholders, as not run.
+- A group restore claims each companion placeholder before it restores it
+  (the `nvsnap.io/criu-companion-claimed-by` annotation, written with the
+  pod's `resourceVersion`). A restore that loses a claim to another live
+  leader ends as not run, and ending a restore leaves companions another
+  live leader claimed alone. A claim left by a leader that is gone is taken
+  over.
+
+Capturing every instance of a namespace, with its companions, as one group
+is future work.
 
 ## Not covered
 

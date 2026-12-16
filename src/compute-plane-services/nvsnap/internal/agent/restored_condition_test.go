@@ -59,7 +59,7 @@ func TestMarkRestored_SetsTheCondition(t *testing.T) {
 	if _, err := kc.CoreV1().Pods("tenant").Create(ctx, pod, metav1.CreateOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	c.a.markRestored(ctx, "tenant", "p", logrus.NewEntry(logrus.New()))
+	c.a.markRestored(ctx, "tenant", "p", pod.UID, time.Now(), logrus.NewEntry(logrus.New()))
 	got, err := kc.CoreV1().Pods("tenant").Get(ctx, "p", metav1.GetOptions{})
 	if err != nil {
 		t.Fatal(err)
@@ -77,8 +77,31 @@ func TestMarkRestored_SetsTheCondition(t *testing.T) {
 	if got.Annotations[webhook.CRIURestoredAnnotation] == "" {
 		t.Error("the pod is not marked restored")
 	}
-	if err := c.a.setRestoredCondition(ctx, "tenant", "gone"); err != nil {
+	if err := c.a.setRestoredCondition(ctx, "tenant", "gone", ""); err != nil {
 		t.Errorf("a deleted pod is no error: %v", err)
+	}
+}
+
+// markRestored writes the annotation before the condition: the condition
+// makes the pod Ready, and the first event that shows it Ready must
+// already say it was restored, or its start is counted cold.
+func TestMarkRestored_AnnotatesBeforeTheCondition(t *testing.T) {
+	c, kc := trustFixture(t)
+	ctx := context.Background()
+	pod := gatedPlaceholder("p", false)
+	if _, err := kc.CoreV1().Pods("tenant").Create(ctx, pod, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	kc.ClearActions()
+	c.a.markRestored(ctx, "tenant", "p", pod.UID, time.Now(), logrus.NewEntry(logrus.New()))
+	var order []string
+	for _, act := range kc.Actions() {
+		if act.GetVerb() == "patch" {
+			order = append(order, act.GetSubresource())
+		}
+	}
+	if len(order) != 2 || order[0] != "" || order[1] != "status" {
+		t.Fatalf("patches (by subresource) = %q, want the annotation, then the status", order)
 	}
 }
 

@@ -47,6 +47,7 @@ import (
 	oteltrace "go.opentelemetry.io/otel/trace"
 	"go.opentelemetry.io/otel/trace/noop"
 	v1 "k8s.io/api/core/v1"
+	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -89,6 +90,8 @@ const (
 
 	ICMSRequestAckMaxGoroutines                   = 20
 	ICMSInstanceRequestStatusUpdatesMaxGoroutines = 20
+
+	heartbeatCapacityCheckKey = "capacity-check"
 )
 
 // Controller tick types.
@@ -385,6 +388,9 @@ type Agent struct {
 	backendk8scache    *BackendK8sCache
 	backendHealthCache health.StatusCache
 
+	// Accessed only by the heartbeat worker. Failed requests must not advance this snapshot.
+	lastReportedGPUUsage map[types.GPUName]types.GPUResource
+
 	// gpuRegistration coordinates GPU availability, ICMS registration, and
 	// queue readiness when GracefulNoGPU is enabled. It also serializes all
 	// registration and credential-refresh operations.
@@ -413,6 +419,8 @@ type Agent struct {
 	// selfDestruct tracks if self-destruct has been triggered by ICMS.
 	// When true, the agent stops all ICMS communication.
 	selfDestruct *atomic.Bool
+	// Claim teardown before starting its goroutine, while status reporting remains enabled.
+	selfDestructStarted atomic.Bool
 }
 
 func (o *AgentOptions) sanitizedString() string {
@@ -1570,11 +1578,16 @@ func (a *Agent) apply(ctx context.Context, ev *core.Event) {
 		case EventTickRenewICMSCredentials:
 			err = a.RenewICMSQueueCreds(ctx)
 		case EventTickUpdateHeartbeat:
-			err = a.PutNVCAStatusUpdate(ctx)
+			err = a.putNVCAStatusUpdate(ctx, ev.ObjectMetaKey == heartbeatCapacityCheckKey)
 		case EventTickSyncSQSQueue:
 			err = a.queueManager.SyncQueues(ctx)
 		case EventTickSyncICMSRequestStatus:
 			err = a.PostICMSInstanceRequestStatusUpdates(ctx)
+			// Status posts run asynchronously. Recheck on each tick so either ordering of
+			// pod deletion and termination reporting eventually publishes released capacity.
+			if q := a.resourceEventWorkerQueues[EventTickUpdateHeartbeat]; q != nil {
+				q.Add(heartbeatCapacityCheckKey)
+			}
 		case EventTickSyncICMSRequests:
 			err = a.backendk8scache.SyncAllICMSRequests(ctx)
 		case EventTickAcknowledgeRequest:
@@ -1618,16 +1631,59 @@ func (a *Agent) newBYOOFederationChecker() *byoofederation.Checker {
 }
 
 func (a *Agent) PutNVCAStatusUpdate(ctx context.Context) error {
+	return a.putNVCAStatusUpdate(ctx, false)
+}
+
+func (a *Agent) putNVCAStatusUpdate(ctx context.Context, capacityOnly bool) error {
+	trigger := "periodic"
+	if capacityOnly {
+		trigger = "capacity"
+		usage, err := a.backendk8scache.getGPUUsageStats(ctx)
+		if nvcaerrors.IsNotExist(err) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if !a.gpuAvailabilityIncreased(usage) {
+			return nil
+		}
+	}
+	log := core.GetLogger(ctx).WithField("heartbeat_trigger", trigger)
+
 	a.backendk8scache.UpdateSchedulerWorkloadMetrics(ctx)
 
 	agentHealth, err := a.backendHealthCache.RefreshStatus(ctx)
 	if err != nil {
 		return err
 	}
+	// Health checks can observe new allocations. Take the outgoing snapshot after
+	// they finish, including when RefreshStatus returned a cached health result.
+	gpuUsage, err := a.backendk8scache.getGPUUsageStats(ctx)
+	switch {
+	case nvcaerrors.IsNotExist(err):
+		if capacityOnly {
+			return nil
+		}
+		gpuUsage = map[types.GPUName]types.GPUResource{}
+		agentHealth.Status = types.HealthStatusUnhealthy
+	case err != nil:
+		if capacityOnly {
+			return err
+		}
+		// Keep publishing, but do not advertise cached free capacity as healthy
+		// when the current allocation could not be determined.
+		log.WithError(err).Warn("Reporting unhealthy heartbeat with cached GPU usage")
+		gpuUsage = agentHealth.GPUUsage
+		agentHealth.Status = types.HealthStatusUnhealthy
+	}
+	if capacityOnly && !a.gpuAvailabilityIncreased(gpuUsage) {
+		return nil
+	}
 	req := &types.HealthStatusRequest{
 		UpgradeStatus:       a.backendk8scache.getNVCAUpgradeStatus(ctx),
 		Status:              agentHealth.Status,
-		GPUUsage:            agentHealth.GPUUsage,
+		GPUUsage:            gpuUsage,
 		ClusterOwnerNCAID:   a.NCAId,
 		NVCAAgentVersion:    a.NVCAAgentVersion,
 		NVCAOperatorVersion: a.NVCAOperatorVersion,
@@ -1641,12 +1697,14 @@ func (a *Agent) PutNVCAStatusUpdate(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	a.lastReportedGPUUsage = maps.Clone(gpuUsage)
 
 	// Handle response action from ICMS with CLI flag overrides.
-	log := core.GetLogger(ctx).WithFields(logrus.Fields{
+	log = log.WithFields(logrus.Fields{
 		"rpc":    "Agent.PutNVCAStatusUpdate",
 		"action": response.Action,
 	})
+	log.Info("Published NVCA heartbeat")
 
 	shouldTriggerSelfDestruct := false
 
@@ -1664,7 +1722,7 @@ func (a *Agent) PutNVCAStatusUpdate(ctx context.Context) error {
 		}
 	}
 
-	if shouldTriggerSelfDestruct {
+	if shouldTriggerSelfDestruct && a.selfDestructStarted.CompareAndSwap(false, true) {
 		// Trigger self-destruct in a separate goroutine to avoid blocking the heartbeat
 		go func() {
 			// Use a new context to avoid cancellation issues
@@ -1678,6 +1736,15 @@ func (a *Agent) PutNVCAStatusUpdate(ctx context.Context) error {
 	}
 
 	return nil
+}
+
+func (a *Agent) gpuAvailabilityIncreased(usage map[types.GPUName]types.GPUResource) bool {
+	for name, resource := range usage {
+		if resource.Available() > a.lastReportedGPUUsage[name].Available() {
+			return true
+		}
+	}
+	return false
 }
 
 func (a *Agent) SyncPeriodicInstanceStatuses(ctx context.Context) error {
@@ -1717,7 +1784,16 @@ func (a *Agent) SyncPeriodicInstanceStatuses(ctx context.Context) error {
 				// following call only terminates the instance
 				err := a.backendk8scache.icmsRequestHelper.HandleInstanceStatusPreconditionFailure(childCtx, req, reqIS.ID)
 				if err != nil {
-					childLog.WithError(err).Error("failed to terminate instance due to sync action")
+					// handleInstanceStatusSyncAction below reports the instance as terminated, so
+					// skip it until termination has actually finished: either the backing object
+					// is still present (ErrInstanceDeletionPending, e.g. held by a finalizer) or
+					// cleanup failed. The next periodic sync retries this instance.
+					if errors.Is(err, ErrInstanceDeletionPending) {
+						childLog.WithError(err).Info("Instance deletion pending, deferring terminated report to a later sync")
+					} else {
+						childLog.WithError(err).Error("failed to terminate instance due to sync action")
+					}
+					continue
 				}
 			}
 			if err := a.handleInstanceStatusSyncAction(childCtx, req, reqIS, ra); err != nil {
@@ -2017,6 +2093,9 @@ func (a *Agent) handleStatusPreconditionFailed(ctx context.Context, req *nvcav2b
 func (a *Agent) handleInstanceStatusPreconditionFailure(ctx context.Context, req *nvcav2beta1.ICMSRequest, instID string) error {
 	err := a.backendk8scache.icmsRequestHelper.HandleInstanceStatusPreconditionFailure(ctx, req, instID)
 	if err != nil {
+		// Do not report terminated while termination is unfinished. This includes
+		// ErrInstanceDeletionPending, returned while the backing object still exists. The next
+		// status heartbeat for this instance gets HTTP 412 again and retries from here.
 		return err
 	}
 	log := core.GetLogger(ctx)
@@ -2086,17 +2165,48 @@ func getPostedInstanceStatus(ctx context.Context, isu types.ICMSRequestUpdateInf
 	}
 }
 
-func getUpdatedInstanceStatusMap(currentStatus, postedStatus map[string]nvcav2beta1.InstanceStatus) map[string]nvcav2beta1.InstanceStatus {
-	updatedStatus := make(map[string]nvcav2beta1.InstanceStatus)
-	for id, cis := range currentStatus {
-		if _, ok := postedStatus[id]; ok {
-			cis.Status = postedStatus[id].LastReportedStatus
-			cis.LastReportedStatus = postedStatus[id].LastReportedStatus
-			cis.LastReportedTimestamp = postedStatus[id].LastReportedTimestamp
-			updatedStatus[id] = cis
+// getUpdatedInstanceStatusMap returns a copy of currentStatus in which each instance posted to ICMS
+// records the posted state. A posted state is recorded only on an instance that is still as in
+// listedStatus, from which the status loop decided the post: an instance another writer changed
+// since then keeps the newer entry, for the next pass to decide from. Instances that were not
+// posted are kept as they are, and posted instances that are no longer in currentStatus are not
+// added back.
+func getUpdatedInstanceStatusMap(ctx context.Context,
+	currentStatus, listedStatus, postedStatus map[string]nvcav2beta1.InstanceStatus,
+) map[string]nvcav2beta1.InstanceStatus {
+	updatedStatus := maps.Clone(currentStatus)
+	for id, pis := range postedStatus {
+		cis, ok := updatedStatus[id]
+		if !ok {
+			continue
 		}
+		if lis := listedStatus[id]; !apiequality.Semantic.DeepEqual(cis, lis) {
+			core.GetLogger(ctx).WithFields(logrus.Fields{
+				"instanceID":           id,
+				"postedStatus":         pis.LastReportedStatus,
+				"listedStatus":         lis.Status,
+				"latestStatus":         cis.Status,
+				"latestReportedStatus": cis.LastReportedStatus,
+			}).Debug("Instance changed since the status loop listed it, keeping the newer entry")
+			continue
+		}
+		cis.Status = pis.LastReportedStatus
+		cis.LastReportedStatus = pis.LastReportedStatus
+		cis.LastReportedTimestamp = pis.LastReportedTimestamp
+		updatedStatus[id] = cis
 	}
 	return updatedStatus
+}
+
+// isRepeatedTerminatedReport reports whether a report of state for the instance st repeats a
+// terminated report that the status loop has already recorded. Only the loop records a report,
+// which sets the status, the last reported status and its time. A purge by a termination request
+// or by maintenance eviction sets only the status, and a kill by nvcf-cli only the last reported
+// status, so the loop's first terminated report after either is not a repeat.
+func isRepeatedTerminatedReport(st nvcav2beta1.InstanceStatus, state types.ICMSInstanceState) bool {
+	terminated := string(types.ICMSInstanceTerminated)
+	return state == types.ICMSInstanceTerminated && st.LastReportedTimestamp != nil &&
+		strings.EqualFold(st.Status, terminated) && strings.EqualFold(st.LastReportedStatus, terminated)
 }
 
 func (a *Agent) PostICMSInstanceRequestStatusUpdates(ctx context.Context) error {
@@ -2180,24 +2290,28 @@ func (a *Agent) PostICMSInstanceRequestStatusUpdates(ctx context.Context) error 
 					log.WithError(err).Errorf("failed to PostInstanceStatusUpdate for req %+v", ru)
 					if nvcaerrors.GetHTTPStatusCode(err) == http.StatusPreconditionFailed {
 						if err := a.handleInstanceStatusPreconditionFailure(ctx, req, ru.InstanceID); err != nil {
-							log.WithError(err).Error("Failed to update req Status on StatusPreconditionFailed")
+							// Deletion pending is expected while a finalizer holds the object and
+							// repeats on every heartbeat until it is gone, so do not log it as an error.
+							if errors.Is(err, ErrInstanceDeletionPending) {
+								log.WithError(err).Info("Instance deletion pending, deferring terminated report")
+							} else {
+								log.WithError(err).Error("Failed to update req Status on StatusPreconditionFailed")
+							}
 						}
 					}
 					continue
 				}
-				a.backendk8scache.EmitICMSEventf(req, v1.EventTypeNormal,
-					string(types.EventCategoryInstanceStatusUpdate), "%v is %v", &ru, ru.InstanceID, ruPayload.InstanceState)
+				// A repeated terminated report only corrects ICMS. Its event, which carries the cause of the
+				// repeat, would replace the one recorded for the first report.
+				if !isRepeatedTerminatedReport(req.Status.Instances[ru.InstanceID], ruPayload.InstanceState) {
+					a.backendk8scache.EmitICMSEventf(req, v1.EventTypeNormal,
+						string(types.EventCategoryInstanceStatusUpdate), "%v is %v", &ru, ru.InstanceID, ruPayload.InstanceState)
+				}
 				// successfully posted this update so this has to be updated to Status
 				postedInstanceStatus[ru.InstanceID] = getPostedInstanceStatus(ctx, ru)
 			}
-			var instanceStatusMap map[string]nvcav2beta1.InstanceStatus
 			var nrs nvcav2beta1.RequestStatus
 			crs := req.Status.RequestStatus
-			if len(postedInstanceStatus) != 0 {
-				instanceStatusMap = getUpdatedInstanceStatusMap(req.Status.Instances, postedInstanceStatus)
-			} else {
-				instanceStatusMap = req.Status.Instances
-			}
 			switch crs {
 			case nvcav2beta1.ICMSRequestStatusCompleted:
 				nrs = nvcav2beta1.ICMSRequestStatusCompletionAcknowledged
@@ -2207,9 +2321,15 @@ func (a *Agent) PostICMSInstanceRequestStatusUpdates(ctx context.Context) error 
 				nrs = crs
 			}
 			if crs != nrs || len(postedInstanceStatus) != 0 {
-				modify := func(_ context.Context, sr *nvcav2beta1.ICMSRequest) {
-					sr.Status.Instances = instanceStatusMap
-					sr.Status.RequestStatus = nrs
+				// Apply the posted statuses to the latest instances, which may have changed since req was listed.
+				// Change the request status only while it is still the listed one: a status another writer
+				// stored since then, such as Failed, is kept for the next pass to list and handle.
+				modify := func(ctx context.Context, sr *nvcav2beta1.ICMSRequest) {
+					sr.Status.Instances = getUpdatedInstanceStatusMap(ctx, sr.Status.Instances, req.Status.Instances,
+						postedInstanceStatus)
+					if sr.Status.RequestStatus == crs {
+						sr.Status.RequestStatus = nrs
+					}
 				}
 				if !a.backendk8scache.applyICMSRequestStatusChange(ctx, req, modify) {
 					log.Errorf("Error updating Status for ICMSRequest '%s' from %v to %v status", req.Name, crs, nrs)

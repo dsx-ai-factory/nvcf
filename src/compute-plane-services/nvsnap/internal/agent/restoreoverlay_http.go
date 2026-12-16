@@ -39,6 +39,7 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/checkpointstore"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/tracing"
 )
 
@@ -68,18 +69,23 @@ type PrepareOverlayResponse struct {
 func (a *Agent) prepareRestoreOverlayHandler(w http.ResponseWriter, r *http.Request) {
 	var req PrepareOverlayRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, fmt.Sprintf("decode body: %v", err), http.StatusBadRequest)
+		failErr(w, http.StatusBadRequest, err, codeRequestInvalid)
 		return
 	}
 	if req.PodUID == "" || req.Volume.MountPath == "" {
-		http.Error(w, "podUID and volume.mountPath are required", http.StatusBadRequest)
+		fail(w, http.StatusBadRequest, codeRequestInvalid, report.Msg("podUID and volume.mountPath are required"))
 		return
 	}
 
 	lower, err := a.resolveOverlayLowerDir(r.Context(), req)
 	if err != nil {
 		a.log.WithError(err).WithField("req", req).Warn("resolve overlay lower")
-		http.Error(w, err.Error(), http.StatusBadRequest)
+		failErr(w, http.StatusBadRequest, err, codeRequestInvalid)
+		return
+	}
+	if why := a.overlayScopeMismatch(r.Context(), req.PodUID, a.overlayCaptureHash(req, lower)); why != "" {
+		a.log.WithFields(logrus.Fields{"pod": req.PodUID, "reason": why}).Warn("restore overlay refused")
+		fail(w, http.StatusForbidden, codeForbidden, report.Msg("restore overlay refused: the capture is not of this pod's scope"))
 		return
 	}
 	// Peer-routed / init-container restores reach overlay.Prepare here
@@ -89,21 +95,21 @@ func (a *Agent) prepareRestoreOverlayHandler(w http.ResponseWriter, r *http.Requ
 	mp, err := a.overlay.Prepare(req.PodUID, lower, req.Volume.MountPath)
 	if err != nil {
 		a.log.WithError(err).WithField("req", req).Warn("prepare overlay")
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		failErr(w, http.StatusInternalServerError, err, codeInternal)
 		return
 	}
-	respondJSON(w, http.StatusOK, PrepareOverlayResponse{Mountpoint: mp})
+	respondJSON(w, false, PrepareOverlayResponse{Mountpoint: mp})
 }
 
 func (a *Agent) cleanupRestoreOverlayHandler(w http.ResponseWriter, r *http.Request) {
 	podUID := mux.Vars(r)["pod-uid"]
 	if podUID == "" {
-		http.Error(w, "pod-uid is required", http.StatusBadRequest)
+		fail(w, http.StatusBadRequest, codeRequestInvalid, report.Msg("pod-uid is required"))
 		return
 	}
 	if err := a.overlay.Cleanup(podUID); err != nil {
 		a.log.WithError(err).WithField("podUID", podUID).Warn("cleanup overlay")
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		failErr(w, http.StatusInternalServerError, err, codeInternal)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
@@ -145,7 +151,7 @@ func (a *Agent) resolveOverlayLowerDir(_ context.Context, req PrepareOverlayRequ
 		if !underRoot(root, req.LowerDirHint) {
 			return "", fmt.Errorf("lowerDir %q is outside the cache root %q", req.LowerDirHint, root)
 		}
-		return req.LowerDirHint, nil
+		return resolveCaptureTree(root, req.LowerDirHint, "")
 	}
 	if req.CaptureHash == "" {
 		return "", errors.New("either lowerDir or captureHash is required")
@@ -157,7 +163,36 @@ func (a *Agent) resolveOverlayLowerDir(_ context.Context, req PrepareOverlayRequ
 	if !ok {
 		return "", fmt.Errorf("cannot derive lower subpath for volume %+v", req.Volume)
 	}
-	return filepath.Join(root, req.CaptureHash, "tree", subdir), nil
+	return resolveCaptureTree(root, filepath.Join(root, req.CaptureHash, "tree", subdir), req.CaptureHash)
+}
+
+// resolveCaptureTree resolves every symlink in lower, the overlay's lower
+// directory, and returns the result only if it is still inside the tree
+// of one capture under the cache root: of capture hash when hash is set.
+// A capture's tree holds its workload's files, symlinks among them, and
+// the kernel follows them when it mounts the overlay: a link to another
+// capture's tree or to a host directory would otherwise be mounted under
+// the authorization of the capture that holds the link. The cache is the
+// agent's own and a committed capture does not change, so the resolved
+// path is the one the mount uses.
+func resolveCaptureTree(root, lower, hash string) (string, error) {
+	realRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		return "", fmt.Errorf("resolve cache root: %w", err)
+	}
+	resolved, err := filepath.EvalSymlinks(lower)
+	if err != nil {
+		return "", fmt.Errorf("resolve lowerDir: %w", err)
+	}
+	rel, err := filepath.Rel(realRoot, resolved)
+	if err != nil {
+		return "", fmt.Errorf("lowerDir %q: %w", lower, err)
+	}
+	parts := strings.SplitN(filepath.ToSlash(rel), "/", 3)
+	if len(parts) < 2 || parts[0] == ".." || parts[0] == "." || parts[1] != "tree" || (hash != "" && parts[0] != hash) {
+		return "", fmt.Errorf("lowerDir %q resolves to %q, outside the capture's tree", lower, resolved)
+	}
+	return resolved, nil
 }
 
 // underRoot reports whether path resolves to root itself or something beneath
@@ -312,8 +347,37 @@ func (a *Agent) CleanupOverlayForPod(podUID string) error {
 // resolver mirrors).
 var _ = checkpointstore.ErrNotFound
 
-func respondJSON(w http.ResponseWriter, code int, body any) {
+// respondJSON replies with body, 200 OK or, when accepted, 202 Accepted.
+func respondJSON(w http.ResponseWriter, accepted bool, body any) {
 	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(code)
+	if accepted {
+		w.WriteHeader(http.StatusAccepted)
+	} else {
+		w.WriteHeader(http.StatusOK)
+	}
 	_ = json.NewEncoder(w).Encode(body)
+}
+
+// overlayCaptureHash is the capture an overlay request reads from: its
+// hash, or for a lowerDir hint the first directory under the cache root.
+func (a *Agent) overlayCaptureHash(req PrepareOverlayRequest, lower string) string {
+	if req.LowerDirHint == "" {
+		return req.CaptureHash
+	}
+	root := a.config.RootfsCapture.CacheDir
+	if local, ok := a.captureBackend.(interface{ Root() string }); ok {
+		root = local.Root()
+	}
+	if resolvedRoot, err := filepath.EvalSymlinks(root); err == nil {
+		root = resolvedRoot
+	}
+	rel, err := filepath.Rel(root, lower)
+	if err != nil {
+		return ""
+	}
+	first, _, _ := strings.Cut(filepath.ToSlash(rel), "/")
+	if first == "." || first == ".." {
+		return ""
+	}
+	return first
 }

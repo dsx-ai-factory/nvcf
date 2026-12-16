@@ -335,8 +335,17 @@ into launched worker pods. Both layers are required for multi-cluster function
 execution.
 
 The stack maps the effective `llmRequestRouterAddress` to the NVCF API
-remote-config key `nvcf.llm-request-router.worker-address` only when the LLM
+remote-config key `nvcf.llm.request-router.worker-address` only when the LLM
 addon is enabled. Do not place this value under `api.env`.
+
+Workers must also reach the control-plane pod that holds their request. For
+more than one grpc-proxy or invocation-service replica, enable the
+[Worker Callback Proxy](./worker-callback-proxy.md). It uses its own worker
+domain, `workerCallbackProxy.workerDomain`, which must resolve to the proxy and
+not to the Gateway. Do not reuse the `GATEWAY_ADDR` based domain for it: a name
+that embeds an IP address, such as a nip.io style name, resolves the callback
+name to the pod IP instead of the proxy. The page lists the DNS steps for an
+EKS compute cluster and how to validate them.
 </Info>
 
 ### Create the registry pull secret
@@ -348,9 +357,11 @@ in each namespace. Create it in every control-plane namespace:
 for ns in cassandra-system nats-system nvcf api-keys ess sis vault-system cert-manager; do
   kubectl --context "${CONTROL_PLANE_CONTEXT}" create namespace "${ns}" \
     --dry-run=client -o yaml | kubectl --context "${CONTROL_PLANE_CONTEXT}" apply -f -
-  kubectl --context "${CONTROL_PLANE_CONTEXT}" create secret docker-registry nvcr-pull-secret \
-    --docker-server=nvcr.io --docker-username='$oauthtoken' --docker-password="${NGC_API_KEY}" \
-    -n "${ns}" --dry-run=client -o yaml | kubectl --context "${CONTROL_PLANE_CONTEXT}" apply -f -
+  printf '{"auths":{"nvcr.io":{"auth":"%s"}}}' \
+    "$(printf '%s:%s' '$oauthtoken' "$NGC_API_KEY" | base64 | tr -d '\n')" |
+    kubectl --context "${CONTROL_PLANE_CONTEXT}" create secret generic nvcr-pull-secret \
+      --type=kubernetes.io/dockerconfigjson --from-file=.dockerconfigjson=/dev/stdin \
+      -n "${ns}" --dry-run=client -o yaml | kubectl --context "${CONTROL_PLANE_CONTEXT}" apply -f -
 done
 ```
 
@@ -413,7 +424,7 @@ derived from `GATEWAY_ADDR`.
 ```bash
 cat > nvcf-cli.yaml <<EOF
 # Admin token issuer config (chart-level defaults; identical across installs)
-api_keys_service_id: "nvidia-cloud-functions-ncp-service-id-aketm"
+api_keys_service_id: "cloud-functions"
 api_keys_issuer_service: "nvcf-api"
 api_keys_owner_id: "svc@nvcf-api.local"
 client_id: "nvcf-default"
@@ -492,9 +503,11 @@ propagates it to the managed namespaces after installation:
 ```bash
 kubectl --context "${CONTROL_PLANE_CONTEXT}" create namespace nvca-operator \
   --dry-run=client -o yaml | kubectl --context "${CONTROL_PLANE_CONTEXT}" apply -f -
-kubectl --context "${CONTROL_PLANE_CONTEXT}" create secret docker-registry nvcr-pull-secret \
-  --docker-server=nvcr.io --docker-username='$oauthtoken' --docker-password="${NGC_API_KEY}" \
-  -n nvca-operator --dry-run=client -o yaml | kubectl --context "${CONTROL_PLANE_CONTEXT}" apply -f -
+printf '{"auths":{"nvcr.io":{"auth":"%s"}}}' \
+  "$(printf '%s:%s' '$oauthtoken' "$NGC_API_KEY" | base64 | tr -d '\n')" |
+  kubectl --context "${CONTROL_PLANE_CONTEXT}" create secret generic nvcr-pull-secret \
+    --type=kubernetes.io/dockerconfigjson --from-file=.dockerconfigjson=/dev/stdin \
+    -n nvca-operator --dry-run=client -o yaml | kubectl --context "${CONTROL_PLANE_CONTEXT}" apply -f -
 ```
 
 Register, then install:
@@ -553,9 +566,11 @@ create a compute-scoped kubeconfig:
 ```bash
 kubectl --context "${COMPUTE_CONTEXT}" create namespace nvca-operator \
   --dry-run=client -o yaml | kubectl --context "${COMPUTE_CONTEXT}" apply -f -
-kubectl --context "${COMPUTE_CONTEXT}" create secret docker-registry nvcr-pull-secret \
-  --docker-server=nvcr.io --docker-username='$oauthtoken' --docker-password="${NGC_API_KEY}" \
-  -n nvca-operator --dry-run=client -o yaml | kubectl --context "${COMPUTE_CONTEXT}" apply -f -
+printf '{"auths":{"nvcr.io":{"auth":"%s"}}}' \
+  "$(printf '%s:%s' '$oauthtoken' "$NGC_API_KEY" | base64 | tr -d '\n')" |
+  kubectl --context "${COMPUTE_CONTEXT}" create secret generic nvcr-pull-secret \
+    --type=kubernetes.io/dockerconfigjson --from-file=.dockerconfigjson=/dev/stdin \
+    -n nvca-operator --dry-run=client -o yaml | kubectl --context "${COMPUTE_CONTEXT}" apply -f -
 
 kubectl --context "${COMPUTE_CONTEXT}" config view --raw --minify --flatten > compute-kubeconfig.yaml
 export COMPUTE_KUBECONFIG="$(pwd)/compute-kubeconfig.yaml"

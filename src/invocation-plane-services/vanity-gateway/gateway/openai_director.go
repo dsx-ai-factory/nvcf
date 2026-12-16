@@ -40,7 +40,6 @@ import (
 	"github.com/felixge/httpsnoop"
 	"github.com/go-chi/chi/v5"
 	"github.com/goccy/go-json"
-	"github.com/valyala/bytebufferpool"
 	"go.opentelemetry.io/otel/trace"
 	"go.uber.org/zap"
 	"golang.org/x/exp/maps"
@@ -86,12 +85,23 @@ type ModelDirector struct {
 	shadowRandomBucket func() int
 	shadowBodyRewriter func(body []byte, modelName string) ([]byte, error)
 
+	// requestBodyLimit is the route body limit. A request whose declared
+	// Content-Length exceeds it is rejected before any body byte is read.
+	// Shadow replays are exempt. Zero means unknown.
+	requestBodyLimit int64
+	// streamedRequestBodyLimit is the body limit once a request takes the
+	// streamed path. It is at least requestBodyLimit. Zero means it equals
+	// requestBodyLimit.
+	streamedRequestBodyLimit int64
+
 	// Private models are listed only for callers whose API key may access the
 	// function version they route to. privateModels is nil when private model
 	// listing is disabled.
 	privateIndex  privateModelIndex
 	privateModels *privateModelAccess
 	sections      []endpointModelMapping // every model section with its path, in listing order
+
+	minimalModelDiscovery bool // modelDiscoveryFormat minimal: the list carries no object
 
 	// Cache for filtered models
 	filteredModelsCache        []ModelInfo
@@ -111,12 +121,13 @@ type OpenAIError struct {
 	Error CustomOpenAIError `json:"error"`
 }
 
-func writeOpenAIError(writer http.ResponseWriter, status int, message, code string) {
+func writeOpenAIError(writer http.ResponseWriter, status int, message, code string, param any) {
 	writer.Header().Set(contentTypeHeader, contentTypeApplicationJSON)
 	writer.WriteHeader(status)
 	_ = json.NewEncoder(writer).Encode(OpenAIError{Error: CustomOpenAIError{
 		Message: message,
 		Type:    "invalid_request_error",
+		Param:   param,
 		Code:    code,
 	}})
 }
@@ -132,9 +143,11 @@ type FunctionInfo struct {
 	eol                    time.Time
 	offlineMessage         string
 	tooManyRequestsMessage string
+	overloadAs429          bool
 	shadows                []shadowConfig
 	promptCacheKeyHeaders  []string
 	functionType           config.FunctionType
+	overrideName           string
 }
 
 func (f FunctionInfo) targetsLLMGateway() bool {
@@ -156,6 +169,7 @@ type ModelMapping struct {
 
 type ModelInfo struct {
 	modelInfoFields    map[string]stdjson.RawMessage
+	minimal            bool
 	SupportedEndpoints []string `json:"supported_endpoints,omitempty"`
 	Id                 string   `json:"id"`
 	Object             string   `json:"object"`
@@ -164,10 +178,20 @@ type ModelInfo struct {
 }
 
 // MarshalJSON flattens static metadata into a fresh response buffer. Published
-// director snapshots and their cached model lists remain immutable.
+// director snapshots and their cached model lists remain immutable. In the
+// minimal discovery format, only id and created precede the metadata.
 func (m ModelInfo) MarshalJSON() ([]byte, error) {
 	type coreModelInfo ModelInfo
-	core, err := json.Marshal(coreModelInfo(m))
+	var core []byte
+	var err error
+	if m.minimal {
+		core, err = json.Marshal(struct {
+			Id      string `json:"id"`
+			Created int64  `json:"created"`
+		}{m.Id, m.Created})
+	} else {
+		core, err = json.Marshal(coreModelInfo(m))
+	}
 	if err != nil || len(m.modelInfoFields) == 0 {
 		return core, err
 	}
@@ -179,7 +203,7 @@ func (m ModelInfo) MarshalJSON() ([]byte, error) {
 }
 
 type ModelListResponse struct {
-	Object string      `json:"object"`
+	Object string      `json:"object,omitempty"`
 	Data   []ModelInfo `json:"data"`
 }
 
@@ -193,9 +217,11 @@ type ModelNameToFunctionIdVersionId struct {
 	EOL                    time.Time
 	OfflineMessage         string
 	TooManyRequestsMessage string
+	OverloadAs429          bool
 	Shadows                []shadowConfig
 	PromptCacheKeyHeaders  []string
 	FunctionType           config.FunctionType
+	OverrideName           string
 }
 
 type openAIRequestBody struct {
@@ -316,9 +342,11 @@ func buildModelMapping(
 			eol:                    entry.EOL,
 			offlineMessage:         entry.OfflineMessage,
 			tooManyRequestsMessage: entry.TooManyRequestsMessage,
+			overloadAs429:          entry.OverloadAs429,
 			shadows:                entry.Shadows,
 			promptCacheKeyHeaders:  entry.PromptCacheKeyHeaders,
 			functionType:           entry.FunctionType,
+			overrideName:           entry.OverrideName,
 		}
 
 		// build the modelInfo list and modelName to modelInfo map
@@ -352,7 +380,7 @@ type endpointModelMapping struct {
 // annotated so shared discovery does not imply that such a model accepts
 // OpenAI chat requests. Each endpoint map gets the merged entry back so
 // single-model lookups match the list.
-func listModelInfos(endpoints []endpointModelMapping, native []ModelMapping, metadata map[string]map[string]stdjson.RawMessage, models func(ModelMapping) map[string]ModelInfo) []ModelInfo {
+func listModelInfos(endpoints []endpointModelMapping, native []ModelMapping, metadata map[string]map[string]stdjson.RawMessage, minimal bool, models func(ModelMapping) map[string]ModelInfo) []ModelInfo {
 	seen := make(map[string]ModelInfo)
 	for _, endpoint := range endpoints {
 		for id, info := range models(endpoint.mapping) {
@@ -376,6 +404,7 @@ func listModelInfos(endpoints []endpointModelMapping, native []ModelMapping, met
 	}
 	for id, info := range seen {
 		info.modelInfoFields = metadata[id]
+		info.minimal = minimal
 		seen[id] = info
 		for _, endpoint := range endpoints {
 			if _, ok := models(endpoint.mapping)[id]; ok {
@@ -458,8 +487,9 @@ func NewModelDirector(mapping *config.GatewayConfig, privateModelMatcher *regexp
 	}
 	native := []ModelMapping{messages, decisions, systemOne}
 	metadata := mapping.ModelInfoFieldsByName()
-	allModels := listModelInfos(endpoints, native, metadata, func(m ModelMapping) map[string]ModelInfo { return m.modelNameToModelInfo })
-	allPrivateModels := listModelInfos(endpoints, native, metadata, func(m ModelMapping) map[string]ModelInfo { return m.privateModelNameToModelInfo })
+	minimal := mapping.OpenAI.ModelDiscoveryFormat == config.ModelDiscoveryFormatMinimal
+	allModels := listModelInfos(endpoints, native, metadata, minimal, func(m ModelMapping) map[string]ModelInfo { return m.modelNameToModelInfo })
+	allPrivateModels := listModelInfos(endpoints, native, metadata, minimal, func(m ModelMapping) map[string]ModelInfo { return m.privateModelNameToModelInfo })
 
 	d := &ModelDirector{
 		chatCompletions:    chatCompletions,
@@ -478,6 +508,7 @@ func NewModelDirector(mapping *config.GatewayConfig, privateModelMatcher *regexp
 		shadower:           shadower,
 	}
 	d.sections = endpoints
+	d.minimalModelDiscovery = minimal
 	d.privateIndex = indexPrivateModels(allPrivateModels, d.allMappings()...)
 	return d, nil
 }
@@ -561,9 +592,11 @@ func convertIntoModelNameToFunctionIdAndVersionIdMappingV2(mapping map[string]co
 			EOL:                    entry.EOL,
 			OfflineMessage:         entry.OfflineMessage,
 			TooManyRequestsMessage: entry.TooManyRequestsMessage,
+			OverloadAs429:          entry.OverloadAs429,
 			Shadows:                normalizeShadowConfigs(entry.EffectiveShadows()),
 			PromptCacheKeyHeaders:  entry.EffectivePromptCacheKeyHeadersForSection(sectionName),
 			FunctionType:           entry.FunctionType,
+			OverrideName:           entry.OverrideName,
 		}
 	}
 
@@ -681,9 +714,9 @@ func (d *ModelDirector) ListModels(writer http.ResponseWriter, request *http.Req
 		activeModels = sortModels(append(slices.Clone(activeModels), privateModels...))
 	}
 
-	m := ModelListResponse{
-		Object: "list",
-		Data:   activeModels,
+	m := ModelListResponse{Data: activeModels}
+	if !d.minimalModelDiscovery {
+		m.Object = "list"
 	}
 
 	writer.Header().Set(contentTypeHeader, contentTypeApplicationJSON)
@@ -776,6 +809,7 @@ func (d *ModelDirector) proxyModelMappedRequest(writer http.ResponseWriter, requ
 	if handled {
 		return
 	}
+	defer limitStreamedBodyIdle(writer, resolved.request)()
 
 	finishShadowPrimary := d.dispatchShadowIfNeeded(resolved, modelToNVCFUrl, endpoint)
 	var proxyErr error
@@ -806,20 +840,17 @@ func (d *ModelDirector) proxyModelMappedRequest(writer http.ResponseWriter, requ
 }
 
 func (d *ModelDirector) resolveModelMappedRequest(writer http.ResponseWriter, request *http.Request, modelToNVCFUrl map[string]FunctionInfo) (resolvedOpenAIRequest, bool) {
-	extract := extractOpenAIRequestBody
-	if isDecisionRoute(request) {
-		if !isDecisionContentType(request.Header.Get(contentTypeHeader)) {
-			if request.Body != nil {
-				_ = request.Body.Close()
-			}
-			markGatewayRejected(writer, request)
-			writeNativeError(writer, request, http.StatusUnsupportedMediaType, "", "Content-Type must be application/json")
-			return resolvedOpenAIRequest{}, true
+	if isDecisionRoute(request) && !isDecisionContentType(request.Header.Get(contentTypeHeader)) {
+		if request.Body != nil {
+			_ = request.Body.Close()
 		}
-		extract = extractDecisionRequestBody
+		markGatewayRejected(writer, request)
+		writeNativeError(writer, request, http.StatusUnsupportedMediaType, "", "Content-Type must be application/json")
+		return resolvedOpenAIRequest{}, true
 	}
-	body, err := extract(request)
+	body, bodyMode, err := d.readModelRequestBody(request, modelToNVCFUrl)
 	if err != nil {
+		recordBodyLimitBeforeDispatch(request, body, bodyMode, modelToNVCFUrl, err)
 		markGatewayRejected(writer, request)
 		if protocol := requestProtocol(request); protocol != nativeProtocolNone {
 			status, kind, message := requestReadFailure(protocol, err)
@@ -828,23 +859,16 @@ func (d *ModelDirector) resolveModelMappedRequest(writer http.ResponseWriter, re
 		}
 		var maxBytesErr *http.MaxBytesError
 		if errors.As(err, &maxBytesErr) {
-			// Handle the case where the body is too large
-			writer.WriteHeader(http.StatusBadRequest)
-			errorMessage := OpenAIError{
-				Error: CustomOpenAIError{
-					Message: fmt.Sprintf("Please make sure your payload is below %d bytes in size. "+
-						"If larger assets are required please refer to our Assets API.", maxRequestSize),
-					Type: "invalid_request_error",
-					Code: "invalid_image_format",
-				},
-			}
-			if err := json.NewEncoder(writer).Encode(errorMessage); err != nil {
-				http.Error(writer, err.Error(), http.StatusInternalServerError)
-			}
+			writeOpenAIRequestTooLarge(writer, maxBytesErr, bodyLimitHint(err))
+			return resolvedOpenAIRequest{}, true
+		}
+		var invalidFieldTypeErr *openAIFieldTypeError
+		if errors.As(err, &invalidFieldTypeErr) {
+			writeOpenAIError(writer, http.StatusBadRequest, invalidFieldTypeErr.Error(), "invalid_type", invalidFieldTypeErr.param)
 			return resolvedOpenAIRequest{}, true
 		}
 		if errors.Is(err, errInvalidJSONBody) {
-			writeOpenAIError(writer, http.StatusBadRequest, "request body is not valid JSON", "invalid_json")
+			writeOpenAIError(writer, http.StatusBadRequest, "request body is not valid JSON", "invalid_json", nil)
 			return resolvedOpenAIRequest{}, true
 		}
 		if errors.Is(err, errModelFieldMissing) {
@@ -869,6 +893,7 @@ func (d *ModelDirector) resolveModelMappedRequest(writer http.ResponseWriter, re
 		traceAttrModelName.String(body.Model),
 		traceAttrModelStream.Bool(body.Stream),
 	)
+	recordRequestBodyMode(request, bodyMode)
 
 	nvcfUrl, ok := modelToNVCFUrl[body.Model]
 	if !ok {
@@ -881,6 +906,11 @@ func (d *ModelDirector) resolveModelMappedRequest(writer http.ResponseWriter, re
 	}
 	middleware.SetPreUpstreamModel(request.Context(), nvcfUrl.publicModelName)
 	middleware.AddOpenAIRequestMetricAttributes(request.Context(), body.Model, nvcfUrl.functionId)
+	if bodyMode.mode == requestBodyModeStreamed {
+		// The body can still pass the limit after dispatch; the proxy error
+		// handler logs that with the route.
+		request = withStreamedRequestRoute(request, body.Model, nvcfUrl.functionId)
+	}
 
 	statusHandled := writeFunctionStatusError(writer, request, nvcfUrl.offlineMessage, nvcfUrl.eol, body.Model)
 	if statusHandled {
@@ -893,6 +923,8 @@ func (d *ModelDirector) resolveModelMappedRequest(writer http.ResponseWriter, re
 		ctx := context.WithValue(request.Context(), tooManyRequestsKey, nvcfUrl.tooManyRequestsMessage)
 		request = request.WithContext(ctx)
 	}
+	// Set either way: a shadow replay keeps its primary's context values.
+	request = request.WithContext(context.WithValue(request.Context(), overloadAs429Key, nvcfUrl.overloadAs429))
 
 	// setPollingHeaderIfNotPresent checks the Accept header, so we have to override it first.
 	// Decision routes never read stream, so body.Stream is false there.
@@ -933,9 +965,10 @@ func (d *ModelDirector) dispatchShadowIfNeeded(resolved resolvedOpenAIRequest, m
 
 	targetModelNames := shadowModelNames(shadows)
 
-	// Clone body only for shadowed requests — avoids allocation on the hot path.
-	rawBody, err := io.ReadAll(resolved.request.Body)
-	_ = resolved.request.Body.Close() // releases bytebufferpool buffer
+	// Shadow bodies read from the primary's pooled buffer instead of copying it.
+	// Each holds its own reference, so the buffer returns to the pool only after
+	// the primary proxy and every shadow replay close their bodies.
+	body, err := bufferedRequestBody(resolved.request)
 	if err != nil {
 		recordShadowDispatchSummary(
 			resolved.request.Context(),
@@ -947,9 +980,7 @@ func (d *ModelDirector) dispatchShadowIfNeeded(resolved resolvedOpenAIRequest, m
 		)
 		return func(error) {}
 	}
-	// Reset primary request body (pool buffer released above).
-	resolved.request.Body = io.NopCloser(bytes.NewReader(rawBody))
-	resolved.request.ContentLength = int64(len(rawBody))
+	modelSpans, modelSpansErr := topLevelModelSpans(body.peek())
 
 	// Replay through the same code path — proxyModelMappedRequest will resolve the
 	// shadow model name from the same mapping and proxy it. The NVCF-Shadow header
@@ -964,7 +995,7 @@ func (d *ModelDirector) dispatchShadowIfNeeded(resolved resolvedOpenAIRequest, m
 	var droppedTargetModels []string
 	finishers := make([]func(error), 0, len(shadows))
 	for _, shadow := range shadows {
-		shadowBody, err := d.rewriteShadowBody(resolved.request, rawBody, shadow.modelName)
+		shadowBody, shadowBodyLength, err := d.newShadowBody(body, modelSpans, modelSpansErr, shadow.modelName)
 		if err != nil {
 			zap.L().Warn("shadow body rewrite failed, dropping target", append(
 				middleware.TraceFields(resolved.request.Context()),
@@ -982,13 +1013,14 @@ func (d *ModelDirector) dispatchShadowIfNeeded(resolved resolvedOpenAIRequest, m
 		// Build shadow request with the rewritten body and recursion guard.
 		shadowCtx, finishShadow := shadowContext(resolved.request, shadow.cancelOnClientDisconnect)
 		finishers = append(finishers, finishShadow)
-		shadowReq := newShadowRequest(resolved.request, shadowBody, shadowCtx)
+		shadowReq := newShadowRequest(resolved.request, shadowBody, shadowBodyLength, shadowCtx)
 		handler := newShadowReplayHandler(shadow.modelName, replayHandler)
 
 		// Shadow admission errors are logged by TrafficShadower and summarized below.
 		// They must not affect the primary request.
 		err = d.shadower.Shadow(shadowReq, handler)
 		if err != nil {
+			_ = shadowBody.Close()
 			droppedCount++
 			if reason := shadowDroppedReason(err); reason != "" {
 				droppedReasons = append(droppedReasons, reason)
@@ -1016,17 +1048,29 @@ func (d *ModelDirector) randomShadowBucket() int {
 	return rand.IntN(100)
 }
 
-// rewriteShadowBody points a shadow copy at its target model. Decision routes
-// replace only the model value so the shadow keeps every other byte, as the
-// primary does.
-func (d *ModelDirector) rewriteShadowBody(request *http.Request, body []byte, modelName string) ([]byte, error) {
+// newShadowBody points a shadow copy at its target model. It replaces only
+// the model values found in modelSpans, so the shadow keeps every other byte,
+// as the primary does, and reads them from the primary's pooled buffer.
+func (d *ModelDirector) newShadowBody(body *pooledRequestBody, modelSpans []byteSpan, modelSpansErr error, modelName string) (io.ReadCloser, int64, error) {
 	if d.shadowBodyRewriter != nil {
-		return d.shadowBodyRewriter(body, modelName)
+		rewritten, err := d.shadowBodyRewriter(body.peek(), modelName)
+		if err != nil {
+			return nil, 0, err
+		}
+		return io.NopCloser(bytes.NewReader(rewritten)), int64(len(rewritten)), nil
 	}
-	if isDecisionRoute(request) {
-		return replaceTopLevelModel(body, modelName)
+	if modelSpansErr != nil {
+		return nil, 0, modelSpansErr
 	}
-	return rewriteShadowRequestModel(body, modelName)
+	modelValue, err := encodeModelValue(modelName)
+	if err != nil {
+		return nil, 0, err
+	}
+	shadowBody, err := body.withModel(modelSpans, modelValue)
+	if err != nil {
+		return nil, 0, err
+	}
+	return shadowBody, shadowBody.Len(), nil
 }
 
 func finishShadows(finishers []func(error)) func(error) {
@@ -1045,35 +1089,43 @@ func (d *ModelDirector) proxyToLLMGateway(writer http.ResponseWriter, resolved r
 		return nil
 	}
 
-	body, err := io.ReadAll(resolved.request.Body)
-	_ = resolved.request.Body.Close()
+	body, err := bufferedRequestBody(resolved.request)
 	if err != nil {
 		writeBadGatewayProblem(writer, resolved.request, fmt.Errorf("failed to read request body: %w", err))
 		return nil
 	}
-
-	rewrite := rewriteShadowRequestModel
-	if isDecisionRoute(resolved.request) {
-		rewrite = replaceTopLevelModel
+	// The forwarded body reads the pooled buffer around the new model values and
+	// holds its own buffer reference, so the primary body can close now.
+	rewritten, err := body.withTopLevelModel(resolved.functionInfo.functionId + "/" + resolved.modelName)
+	_ = body.Close()
+	if errors.Is(err, errInvalidJSONBody) {
+		// The model extractor accepts some bodies strict JSON rejects, such as
+		// raw control characters in strings. The caller sent them, so answer 400.
+		writeInvalidJSONBody(writer, resolved.request, err)
+		return nil
 	}
-	rewritten, err := rewrite(body, resolved.functionInfo.functionId+"/"+resolved.modelName)
 	if err != nil {
 		writeBadGatewayProblem(writer, resolved.request, err)
 		return nil
 	}
 
-	resolved.request.Body = io.NopCloser(bytes.NewReader(rewritten))
-	resolved.request.ContentLength = int64(len(rewritten))
+	resolved.request.Body = rewritten
+	resolved.request.ContentLength = rewritten.Len()
 
-	return d.llmGatewayDirector.ServeProxy(
-		LLMGatewayRequest{
-			CustomHeaders:  resolved.functionInfo.customHeaders,
-			EOL:            resolved.functionInfo.eol,
-			OfflineMessage: resolved.functionInfo.offlineMessage,
-		},
-		writer,
-		resolved.request,
-	)
+	target := LLMGatewayRequest{
+		CustomHeaders:  resolved.functionInfo.customHeaders,
+		EOL:            resolved.functionInfo.eol,
+		OfflineMessage: resolved.functionInfo.offlineMessage,
+	}
+	// overrideName is an openai option, so native Anthropic and SystemOne
+	// requests, which share this director, keep their responses as they are.
+	if protocol := requestProtocol(resolved.request); resolved.functionInfo.overrideName != "" &&
+		(protocol == nativeProtocolNone || protocol == nativeProtocolDecisions) {
+		target.HideFunctionID = resolved.functionInfo.functionId
+		target.PublicModel = resolved.modelName
+		target.OverrideName = resolved.functionInfo.overrideName
+	}
+	return d.llmGatewayDirector.ServeProxy(target, writer, resolved.request)
 }
 
 func (d *ModelDirector) proxyResolvedRequest(writer http.ResponseWriter, resolved resolvedOpenAIRequest) error {
@@ -1114,71 +1166,27 @@ func (d *ModelDirector) proxyResolvedRequest(writer http.ResponseWriter, resolve
 	return observer.shadowFinalizationError(resolved.request, proxyErr)
 }
 
-func rewriteShadowRequestModel(body []byte, modelName string) ([]byte, error) {
-	if modelName == "" {
-		return body, nil
+// writeOpenAIRequestTooLarge writes the OpenAI-shaped response for a body
+// over the route limit. The forwarding path uses it too, when the limit is
+// reached after the request was dispatched but before any response. A
+// non-empty hint is appended to the message.
+func writeOpenAIRequestTooLarge(writer http.ResponseWriter, maxBytesErr *http.MaxBytesError, hint string) {
+	writer.WriteHeader(http.StatusBadRequest)
+	message := fmt.Sprintf("Please make sure your payload is below %d bytes in size. "+
+		"If larger assets are required please refer to our Assets API.", maxBytesErr.Limit)
+	if hint != "" {
+		message += " " + hint
 	}
-
-	payload := map[string]json.RawMessage{}
-	if err := json.Unmarshal(body, &payload); err != nil {
-		return nil, fmt.Errorf("failed to decode shadow request body: %w", err)
+	errorMessage := OpenAIError{
+		Error: CustomOpenAIError{
+			Message: message,
+			Type:    "invalid_request_error",
+			Code:    "invalid_image_format",
+		},
 	}
-
-	modelValue, err := json.Marshal(modelName)
-	if err != nil {
-		return nil, fmt.Errorf("failed to encode shadow model name: %w", err)
+	if err := json.NewEncoder(writer).Encode(errorMessage); err != nil {
+		http.Error(writer, err.Error(), http.StatusInternalServerError)
 	}
-	payload["model"] = modelValue
-
-	rewritten, err := json.Marshal(payload)
-	if err != nil {
-		return nil, fmt.Errorf("failed to encode shadow request body: %w", err)
-	}
-	return rewritten, nil
-}
-
-// replaceTopLevelModel replaces the value of every top-level model member in
-// place and keeps every other byte of body. Go decoders match keys without
-// regard to case and differ on which duplicate wins, so every key that equals
-// model in any case is replaced and the LLM Gateway cannot read a value the
-// gateway did not resolve.
-func replaceTopLevelModel(body []byte, modelName string) ([]byte, error) {
-	modelValue, err := stdjson.Marshal(modelName)
-	if err != nil {
-		return nil, fmt.Errorf("failed to encode model name: %w", err)
-	}
-	decoder := stdjson.NewDecoder(bytes.NewReader(body))
-	if token, err := decoder.Token(); err != nil || token != stdjson.Delim('{') {
-		return nil, fmt.Errorf("request body is not a JSON object")
-	}
-	type span struct{ start, end int64 }
-	var spans []span
-	for decoder.More() {
-		token, err := decoder.Token()
-		if err != nil {
-			return nil, fmt.Errorf("failed to read request body key: %w", err)
-		}
-		key, _ := token.(string)
-		var value stdjson.RawMessage
-		if err := decoder.Decode(&value); err != nil {
-			return nil, fmt.Errorf("failed to read request body value: %w", err)
-		}
-		if strings.EqualFold(key, "model") {
-			end := decoder.InputOffset()
-			spans = append(spans, span{end - int64(len(value)), end})
-		}
-	}
-	if len(spans) == 0 {
-		return nil, fmt.Errorf("request body has no model member")
-	}
-	rewritten := make([]byte, 0, len(body)+len(spans)*len(modelValue))
-	var last int64
-	for _, s := range spans {
-		rewritten = append(rewritten, body[last:s.start]...)
-		rewritten = append(rewritten, modelValue...)
-		last = s.end
-	}
-	return append(rewritten, body[last:]...), nil
 }
 
 // errModelFieldMissing signals that the client sent a valid request body that did
@@ -1189,6 +1197,57 @@ var errModelFieldMissing = errors.New("model field is required")
 // errInvalidJSONBody signals that the client sent a body that is not a JSON
 // object with the expected field types. Callers render this as HTTP 400.
 var errInvalidJSONBody = errors.New("invalid json body")
+
+type openAIFieldTypeError struct {
+	param    string
+	expected string
+}
+
+func (e *openAIFieldTypeError) Error() string {
+	return fmt.Sprintf("field '%s' must be %s", e.param, e.expected)
+}
+
+func (e *openAIFieldTypeError) Unwrap() error {
+	return errInvalidJSONBody
+}
+
+// decodeOpenAIRequestFields validates the fields this gateway reads before
+// forwarding a request. RawMessage lets it distinguish explicit null values
+// and avoids relying on decoder-specific errors for scalar type mismatches.
+func decodeOpenAIRequestFields(body []byte) (openAIRequestBody, error) {
+	typeError := func(param, expected string) error {
+		if !stdjson.Valid(body) {
+			return errInvalidJSONBody
+		}
+		return &openAIFieldTypeError{param: param, expected: expected}
+	}
+	var fields struct {
+		Model  json.RawMessage `json:"model"`
+		Stream json.RawMessage `json:"stream"`
+	}
+	if err := json.UnmarshalWithOption(body, &fields, json.DecodeFieldPriorityFirstWin()); err != nil {
+		return openAIRequestBody{}, fmt.Errorf("%w: %w", errInvalidJSONBody, err)
+	}
+
+	request := openAIRequestBody{}
+	if value := bytes.TrimSpace(fields.Model); len(value) > 0 && !bytes.Equal(value, []byte("null")) {
+		if value[0] != '"' {
+			return openAIRequestBody{}, typeError("model", "a string")
+		}
+		if err := json.Unmarshal(value, &request.Model); err != nil {
+			return openAIRequestBody{}, fmt.Errorf("%w: %w", errInvalidJSONBody, err)
+		}
+	}
+	if value := bytes.TrimSpace(fields.Stream); len(value) > 0 && !bytes.Equal(value, []byte("null")) {
+		if value[0] != 't' && value[0] != 'f' {
+			return openAIRequestBody{}, typeError("stream", "a boolean")
+		}
+		if err := json.Unmarshal(value, &request.Stream); err != nil {
+			return openAIRequestBody{}, fmt.Errorf("%w: %w", errInvalidJSONBody, err)
+		}
+	}
+	return request, nil
+}
 
 // extractOpenAIRequestBody dispatches on Content-Type: multipart/form-data requests
 // (image edits, image variations) read the model from a form field; everything
@@ -1297,6 +1356,12 @@ func extractDecisionRequestBody(request *http.Request) (openAIRequestBody, error
 	if err != nil {
 		return openAIRequestBody{}, err
 	}
+	return decodeDecisionRequestBody(bodyBytes)
+}
+
+// decodeDecisionRequestBody applies the decision route checks to a complete
+// buffered body and releases the buffer on error.
+func decodeDecisionRequestBody(bodyBytes *pooledRequestBody) (openAIRequestBody, error) {
 	if !stdjson.Valid(bodyBytes.peek()) {
 		_ = bodyBytes.Close()
 		return openAIRequestBody{}, errInvalidJSONBody
@@ -1326,17 +1391,21 @@ func extractOpenAIJSONBody(request *http.Request) (openAIRequestBody, error) {
 	if err != nil {
 		return openAIRequestBody{}, err
 	}
+	return decodeOpenAIJSONBody(bodyBytes)
+}
 
+// decodeOpenAIJSONBody reads model and stream from a complete buffered body
+// and releases the buffer on error.
+func decodeOpenAIJSONBody(bodyBytes *pooledRequestBody) (openAIRequestBody, error) {
 	// A top-level null decodes without error, but the body must be a JSON object.
 	if bytes.Equal(bytes.TrimSpace(bodyBytes.peek()), []byte("null")) {
 		_ = bodyBytes.Close()
 		return openAIRequestBody{}, fmt.Errorf("%w: body is null", errInvalidJSONBody)
 	}
-	body := openAIRequestBody{}
-	err = json.UnmarshalWithOption(bodyBytes.peek(), &body, json.DecodeFieldPriorityFirstWin())
+	body, err := decodeOpenAIRequestFields(bodyBytes.peek())
 	if err != nil {
 		_ = bodyBytes.Close()
-		return openAIRequestBody{}, fmt.Errorf("%w: %w", errInvalidJSONBody, err)
+		return openAIRequestBody{}, err
 	}
 	if body.Model == "" {
 		_ = bodyBytes.Close()
@@ -1346,47 +1415,6 @@ func extractOpenAIJSONBody(request *http.Request) (openAIRequestBody, error) {
 	body.Model = strings.Clone(body.Model)
 	body.raw = bodyBytes.peek()
 	return body, nil
-}
-
-type bufferedOpenAIRequestBody struct {
-	*bytes.Reader
-	buffer  *bytebufferpool.ByteBuffer
-	release func()
-}
-
-func readOpenAIRequestBody(request *http.Request, bodyDescription string) (*bufferedOpenAIRequestBody, error) {
-	if request.Body == nil {
-		return nil, fmt.Errorf("expecting %s", bodyDescription)
-	}
-
-	bodyBytes := bytebufferpool.Get()
-	releaseBuffer := sync.OnceFunc(func() {
-		bodyBytes.Reset()
-		bytebufferpool.Put(bodyBytes)
-	})
-	_, err := io.Copy(bodyBytes, request.Body)
-	_ = request.Body.Close()
-	if err != nil {
-		releaseBuffer()
-		return nil, fmt.Errorf("failed to read body: %w", err)
-	}
-
-	bufferedBody := &bufferedOpenAIRequestBody{
-		Reader:  bytes.NewReader(bodyBytes.Bytes()),
-		buffer:  bodyBytes,
-		release: releaseBuffer,
-	}
-	request.Body = bufferedBody
-	return bufferedBody, nil
-}
-
-func (b *bufferedOpenAIRequestBody) peek() []byte {
-	return b.buffer.Bytes()
-}
-
-func (b *bufferedOpenAIRequestBody) Close() error {
-	b.release()
-	return nil
 }
 
 func getFirstValue[K comparable, V any](k K, maps ...map[K]V) (V, bool) {
@@ -1423,6 +1451,18 @@ func isDecisionRoute(request *http.Request) bool {
 
 // requestReadFailure maps a failure to read or parse the request body to the
 // status, error code and message of the route's native error.
+// writeInvalidJSONBody answers a request whose body is not valid JSON with 400
+// invalid_json in the route's error shape.
+func writeInvalidJSONBody(writer http.ResponseWriter, request *http.Request, err error) {
+	markGatewayRejected(writer, request)
+	if protocol := requestProtocol(request); protocol != nativeProtocolNone {
+		status, kind, message := requestReadFailure(protocol, err)
+		writeNativeError(writer, request, status, kind, message)
+		return
+	}
+	writeOpenAIError(writer, http.StatusBadRequest, "request body is not valid JSON", "invalid_json", nil)
+}
+
 func requestReadFailure(protocol nativeProtocol, err error) (int, string, string) {
 	status, kind := http.StatusInternalServerError, ""
 	message := "failed to read request"
@@ -1440,7 +1480,10 @@ func requestReadFailure(protocol nativeProtocol, err error) (int, string, string
 	}
 	var maxBytesErr *http.MaxBytesError
 	if errors.As(err, &maxBytesErr) {
-		status, kind, message = http.StatusRequestEntityTooLarge, "", "request body is too large"
+		status, kind, message = http.StatusRequestEntityTooLarge, "", fmt.Sprintf("request body is too large (limit %d bytes)", maxBytesErr.Limit)
+		if hint := bodyLimitHint(err); hint != "" {
+			message += ". " + hint
+		}
 	}
 	if errors.Is(err, errModelFieldMissing) {
 		kind, message = errKindInvalidRequest, "model field is required"

@@ -69,6 +69,9 @@ type WebhookConfig struct {
 	// freeze is held out of service until its capture is settled
 	// (capture_hold.go).
 	CaptureHold bool
+	// NIXLPause is webhook.Mutator.NIXLPause: the cluster honors the
+	// nvsnap.io/nixl-pause annotation (gpushare_nixl.go).
+	NIXLPause bool
 
 	// CacheSalt is folded into every cache identity the webhook composes
 	// (rootfsonly.HashInputComposer.Salt). Bump it to start fresh captures
@@ -181,10 +184,12 @@ func (a *Agent) startWebhook(ctx context.Context, cfg WebhookConfig, backend che
 		// reads its prewarm policy (on/off, reader count). nil = defaults.
 		StorageProfile: a.l2Profile,
 		// One-downloader election for chart pods; nil when off or L2 is
-		// off (docs/design/helm-chart-cache-election.md).
+		// off (docs/ARCHITECTURE.md, section 7).
 		Elector: a.elector,
 		// Write-once model volume for Helm functions; nil when off.
-		ModelVolume:       a.modelVolume,
+		ModelVolume: a.modelVolume,
+		// Node-local model cache; nil when off (node_model_cache.go).
+		NodeModelCache:    a.webhookNodeModelCache(),
 		CacheVolume:       a.cacheVolume,
 		ModelWaitDeadline: a.config.ModelVolume.WaitDeadline,
 		ModelHostRoot:     a.modelHostRoot(),
@@ -224,6 +229,9 @@ func (a *Agent) startWebhook(ctx context.Context, cfg WebhookConfig, backend che
 		// On a CRIU cluster every GPU pod runs under the gpushare library,
 		// which keeps GPU memory out of the CRIU image.
 		GPUShareByDefault: criuIsDefault(),
+		// Pods annotated nvsnap.io/nixl-pause get the env nixl-pause
+		// needs, where the cluster enables it.
+		NIXLPause: cfg.NIXLPause,
 		// nvsnap#202: restore-prep strategy. When "init-container",
 		// the webhook emits a nvsnap-mount-prep init container instead
 		// of doing the OverlayFS mount syscalls during admission.
@@ -242,6 +250,8 @@ func (a *Agent) startWebhook(ctx context.Context, cfg WebhookConfig, backend che
 		// A CRIU capture freezes the pods it captures; only those get
 		// their liveness probes widened.
 		mut.CaptureCandidate = a.captureCandidate
+		mut.KeepsDynamoNamespace = a.keepsDynamoNamespace
+		mut.KeepsDynamoIdentity = a.keepsDynamoIdentity
 		mut.CRIUCapture = true
 		// The node agents release held pods (startCRIUAutoRestore runs
 		// whenever CRIU is the default).
@@ -258,6 +268,9 @@ func (a *Agent) startWebhook(ctx context.Context, cfg WebhookConfig, backend che
 		mut.CRIURestoreBlocked = a.criuRestorer().Blocked
 		// An explicit CRIU restore admits only captures of the pod's scope.
 		mut.CRIUScope = a.criuGroupScope
+		// A rootfs or cachedir restore admits only captures of the pod's
+		// tenant.
+		mut.SameTenant = a.sameRestoreTenant
 		if criuIsDefault() {
 			// Helm instances restore from their group captures.
 			mut.CRIUGroups = a.lookupCRIUGroupFor

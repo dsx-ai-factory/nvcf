@@ -26,6 +26,16 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestWarningOnlyPreflightRetainsWarningVerdictAndGlyph(t *testing.T) {
+	results := []CheckResult{{ID: "fixture-warning", Severity: SeverityWarning, Passed: false, Message: "fixture warning"}}
+	assert.Equal(t, "warning", overallStatus(results))
+	assert.Equal(t, "‼", statusGlyph("warning"))
+	var output bytes.Buffer
+	RenderText(&output, results)
+	assert.Contains(t, output.String(), "‼")
+	assert.Contains(t, output.String(), "fixture warning")
+}
+
 func sampleResults() []CheckResult {
 	return []CheckResult{
 		{ID: "a", Category: "kubernetes-api", Severity: "error", Passed: true, Message: "can query the Kubernetes API"},

@@ -57,7 +57,7 @@ jobs:
       contents: write
       pull-requests: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           # The default for a release event is the tagged commit, but the pull
           # request targets the default branch. Pinning against the tag's tree
@@ -74,7 +74,7 @@ jobs:
           # push and pull request steps hold a token.
           persist-credentials: false
 
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           # Derived from the anchor, never a literal: tools/ci/check-go-version
           # fails any workflow that pins one.
@@ -97,9 +97,26 @@ jobs:
 
       - name: Select the tag
         id: tag
+        env:
+          # Through env, never ${{ }} in the script: whoever dispatches the run
+          # or publishes the release chooses this text, and an expression is
+          # substituted into the script before bash parses it.
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
         run: |
           set -euo pipefail
-          tag="${{ github.event.inputs.tag || github.event.release.tag_name }}"
+          tag="${INPUT_TAG:-${RELEASE_TAG}}"
+          # Later steps hand the tag to git, the resolver, commit messages and
+          # the pull request body. Accept only the characters a release tag
+          # uses, so it cannot carry shell syntax, a newline into
+          # GITHUB_OUTPUT, or a leading dash into a command line.
+          if ! [[ "${tag}" =~ ^[A-Za-z0-9][A-Za-z0-9._/+-]*$ ]] \
+            || ! git check-ref-format "refs/tags/${tag}"; then
+            # %q: the rejected text may hold a newline, which would start a
+            # workflow command of its own.
+            printf '::error::not a valid release tag: %q\n' "${tag}"
+            exit 1
+          fi
           echo "tag=${tag}" >> "${GITHUB_OUTPUT}"
           # Only chart releases move stack pins. Everything else is a normal
           # release and is not this job's business.

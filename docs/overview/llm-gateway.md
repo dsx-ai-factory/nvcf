@@ -103,7 +103,20 @@ For the mapping to Stargate algorithms, the request-router allowlist, and the
 tuning parameters, see
 [LLM Request Router Load Balancing](../self-managed/llm-request-router-load-balancing.md).
 
-`llmConfig.tokenRateLimit` applies a per-model token limit. Use one or more comma-separated limits in `<value>-<unit>` format, where `<value>` is a positive integer and `<unit>` is one of `S` (seconds), `M` (minutes), `H` (hours), `D` (days), `W` (weeks), or `MO` (30 days). A single limit is one token budget over one time window, such as `1000-S`. The budget refills continuously over the window rather than resetting at a fixed time, so `3000000-MO` returns about 100000 tokens per day. A combined limit is multiple token budgets over distinct time windows, such as `1000-S,5000-M,100000-H,500000-D,1000000-W`; do not repeat a unit in the same value.
+[Session stickiness](#session-stickiness) needs a routing method that uses the
+cache-affinity key, such as:
+
+```text
+wait-and-widen;cache_affinity_backend_selection_count=1;max_queued=4;cache_affinity_wait_ms=200
+```
+
+Set the deployment's `maxRequestConcurrency` to the engine's real request
+capacity, such as engine workers times vLLM `--max-num-seqs`. If it is unset or
+`1`, the router cannot tell when a cluster is full. If it is too high, the
+router finds a full cluster only after requests queue inside the engine. See
+[Algorithms that use the cache-affinity key](https://github.com/NVIDIA/nvcf/blob/main/src/libraries/rust/stargate/docs/load-balancer-configuration.md#algorithms-that-use-the-cache-affinity-key).
+
+`llmConfig.tokenRateLimit` applies a per-model token limit. Use one or more comma-separated limits in `<value>-<unit>` format, where `<value>` is a positive integer and `<unit>` is one of `S` (seconds), `M` (minutes), `H` (hours), `D` (days), `W` (weeks), or `MO` (30 days). A single limit is one token budget over one time window, such as `1000-S`. The budget refills continuously over the window rather than resetting at a fixed time, so `3000000-MO` returns about 100000 tokens per day. A combined limit is multiple token budgets over distinct time windows, such as `1000-S,5000-M,100000-H,500000-D,1000000-W`; do not repeat a unit in the same value. A request is admitted against its estimated input tokens plus its requested output tokens (`max_tokens`, `max_completion_tokens`, or `max_output_tokens`). A request whose estimate is larger than a whole budget can never be admitted, so it gets `413` without `Retry-After` rather than `429`.
 
 The same configuration can be provided with CLI flags:
 
@@ -122,6 +135,8 @@ These per-model routing fields are mutable. Use `nvcf-cli function update --llm-
 `llmConfig.uris` and `llmConfig.tokenizer` cannot be changed after creation. A `modelUpdates` request that sets either one is rejected with `400 Bad Request`.
 
 For request admission and rate limiting, the gateway uses request estimates until the upstream service returns usage data. Do not depend on gateway-side exact token counts.
+
+For Chat Completions, the gateway asks the upstream service for usage on every request and charges the reported tokens. A stream that is canceled or fails before the upstream service sends its final usage is charged its estimated input tokens only, even when earlier chunks carried running usage. A streaming client that does not set `stream_options.include_usage` to `true` does not receive usage in its stream. The gateway does not relay the usage chunk, which has `usage` and empty `choices`, to that client. Other members that the upstream service puts on that chunk are not relayed.
 
 ## Endpoint Behavior
 
@@ -186,9 +201,24 @@ The upstream stream fails when it ends before `data: [DONE]`, the connection
 fails, the gateway request timeout expires, or the upstream sends an error
 event such as `data: {"error":{...}}`. A non-streaming client receives HTTP 502.
 A streaming client already has HTTP 200, so the stream ends with this event
-instead of `data: [DONE]`, with the upstream message when there is one:
+instead of `data: [DONE]`:
 `data: {"error":{"message":"upstream stream ended before completion","type":"server_error","param":null,"code":null}}`.
-The gateway records these failures as 502.
+When the upstream sent an error event, the gateway event takes its `message`,
+`type`, `param`, and `code`, and sends `code` as a string. The gateway records
+these failures as 502, except for the 4xx case below.
+
+An upstream that rejects the request after it opens the stream can put the
+HTTP status in the error event, for example
+`data: {"error":{"message":"...","type":"invalid_request_error","code":400}}`.
+If `code` is a number or a decimal string from 400 to 498, the gateway uses
+that status:
+
+- A non-streaming client receives that status with the upstream error object.
+- For a streaming client, the gateway records the request with that status.
+
+Dynamo releases before 1.6.0 send code 500 for every such error. To get the
+4xx status before the stream starts, set `DYN_HTTP_PRE_COMMIT_ERROR_PEEK_MS`
+on the Dynamo frontend (Dynamo 1.5.0 and later).
 
 ### Routing checks versus token-generation tests
 
@@ -221,6 +251,14 @@ The gateway requires the routed model to declare `/v1/responses` in `llmConfig.u
 For upstream compatibility, the gateway sends native Responses requests to the router as streaming requests. If the client requested streaming, the gateway relays SSE. If the client requested a non-streaming response, the gateway consumes the upstream SSE stream and returns the terminal Responses JSON object.
 
 The gateway treats the upstream stream as failed when it closes without a `response.completed`, `response.failed`, or `response.incomplete` event, when the upstream connection fails, or when the upstream sends an `error` event before a terminal event. A non-streaming client receives HTTP 502. A streaming client has already received HTTP 200, so the gateway ends the stream with a `response.failed` event whose `error.code` is `server_error`. The gateway does not relay an upstream `error` event; its message becomes the `response.failed` message. The gateway records these cases as 502 in its logs and metrics.
+
+A non-streaming client also receives an HTTP error when the terminal event is `response.failed` with one of these `error.code` values. The error carries the upstream message.
+
+- `invalid_prompt`: HTTP 400.
+- `rate_limit_exceeded`: HTTP 429.
+- `server_error`: HTTP 502.
+
+The gateway returns a failed response with any other code, or with no error, unchanged with HTTP 200. The OpenAI SDK raises no exception for that response, so check its `status` field.
 
 ### Embeddings
 
@@ -269,6 +307,12 @@ The gateway forwards the body unchanged except for these fields:
 
 The gateway does not add `service_tier`. The backend receives it only when the
 client sends it.
+
+On every endpoint, the gateway owns the request router control headers. It
+ignores client values of `X-Max-Wait-Ms`, `X-Request-Slo-Ms`,
+`X-Cache-Affinity-Key`, `X-Input-Tokens`, `X-Token-Estimate`, and every
+`X-Stargate-*` header. It always sets its own token estimate, and its own
+affinity key when the request has a session.
 
 ### Decision models (beta)
 
@@ -320,10 +364,9 @@ with these exceptions:
 
 - Credentials are not forwarded. The gateway removes `Authorization`,
   `X-Api-Key`, `Proxy-Authorization`, and `Cookie`.
-- The gateway owns the request router control headers. It removes
-  `X-Max-Wait-Ms`, `X-Request-Slo-Ms`, `X-Cache-Affinity-Key`,
-  `X-Input-Tokens`, and `X-Token-Estimate` sent by the client, and sets
-  `X-Input-Tokens` and `X-Token-Estimate` to its own estimate, at least `1`.
+- The gateway owns the request router control headers, as on every endpoint.
+  On these routes it sends `X-Input-Tokens` and `X-Token-Estimate` as its
+  estimate, at least `1`.
 
 #### Token estimate
 
@@ -430,7 +473,10 @@ direct entry, one without `functionType: LLM`, of a function that serves both
 routes, set `usePexec: false`. A direct `usePexec: true` entry reaches only the
 function's default invocation path. On the decision routes the Vanity Gateway
 returns `415` when a request sets a `Content-Type` other than
-`application/json`, and accepts request bodies up to 25 MB.
+`application/json`, and accepts request bodies up to its configured limit,
+25 MiB by default. In the self-managed stack, set it with
+`addons.vanityGateway.config.maxRequestSizeBytes`. The LLM Gateway itself
+rejects request bodies over 50 MiB by default.
 
 ### Anthropic Messages
 
@@ -474,12 +520,15 @@ gateway records these failures as 502.
 
 The gateway preserves `anthropic-version`, all `anthropic-beta` values,
 `Content-Type`, `Accept`, `User-Agent`, and W3C trace headers. NVCF sets
-`X-Request-Id` from its request context and sends it to the backend. Every
-Messages response, including gateway errors, carries the same ID in the
-Anthropic `request-id` header, which Anthropic SDKs report as the request ID.
-NVCF replaces any `request-id` or `X-Request-Id` the backend returns. Error
-bodies also include it as `request_id`, including backend error bodies, where
-it replaces any backend value. Use this ID to find the request in gateway logs.
+`X-Request-Id` from its request context and sends it to the backend. The
+gateways check only the first `X-Request-Id` header value and preserve it only
+when it contains 1 to 128 ASCII letters, digits, or `.`, `_`, `:`, and `-`;
+otherwise they generate a UUID. Every Messages response, including gateway
+errors, carries the same ID in the Anthropic `request-id` header, which
+Anthropic SDKs report as the request ID. NVCF replaces any `request-id` or
+`X-Request-Id` the backend returns. Error bodies also include it as
+`request_id`, including backend error bodies, where it replaces any backend
+value. Use this ID to find the request in gateway logs.
 The gateway requests identity response encoding so usage can be observed without decoding or changing the
 response. Send the NVCF API key in
 `Authorization: Bearer` or in `x-api-key`, the Anthropic SDK default. When a
@@ -635,6 +684,8 @@ The client-facing `model` value must include a routing key and model name:
 
 The gateway uses `<function-id>` to authorize the request and select the NVCF function deployment. It rewrites the upstream model to `<model-name>` before forwarding the request.
 
+The model server never receives caller credentials. On every route, the gateway removes `Authorization`, `X-Api-Key`, `Proxy-Authorization`, and `Cookie` before forwarding, because they authorize NVCF, not the model server.
+
 The configured `llmConfig.uris` must match the paths served by the container. For example, a model that declares `/v1/responses` must have a container backend that can answer `POST /v1/responses`.
 
 ## Session Stickiness
@@ -663,11 +714,19 @@ The gateway chooses the sticky routing key in this order:
 
 For Responses API follow-up calls, `previous_response_id` does not override the sticky routing key. Continue sending `prompt_cache_key`, `conversation.id`, or the returned `x-multi-turn-session-id` header when the next request needs the same backend affinity.
 
-The gateway accepts a nonempty `prompt_cache_key` of up to 256 bytes without
-control characters. An empty value is ignored. The gateway preserves the raw
-value in the upstream request body and returns it in
-`x-multi-turn-session-id`. The gateway derives a SHA-256 value for the
-internal `x-cache-affinity-key` header. Clients must not send
+The gateway trims leading and trailing Unicode whitespace from
+`prompt_cache_key`, `conversation.id`, `x-multi-turn-session-id`, and
+`x-claude-code-session-id`.
+A value that is empty after the trim is ignored. The gateway accepts a
+session ID of up to 256 bytes without control characters. The gateway
+preserves the raw value in the upstream request body and returns the trimmed
+value in `x-multi-turn-session-id`.
+
+The gateway derives a SHA-256 value from the session ID for the internal
+`x-cache-affinity-key` header. A session ID in a form that the gateway derives,
+`mt:v1:payload:<hex>` or `mt:v1:session:<hex>` with 64 lowercase hex digits,
+is used unchanged, so a returned ID keeps its affinity when the client resends
+it in the header or in a body field. Clients must not send
 `x-cache-affinity-key`.
 
 ```mermaid
@@ -679,15 +738,17 @@ sequenceDiagram
 
     Client->>Gateway: Chat request with raw prompt_cache_key
     Note over Gateway: Validate key and derive SHA-256 affinity value
-    Gateway->>Router: Chat JSON and hashed X-Cache-Affinity-Key
+    Gateway->>Router: Chat JSON and derived X-Cache-Affinity-Key
     Router->>Backend: Chat JSON with raw prompt_cache_key
     Backend-->>Router: Completion response
     Router-->>Gateway: Completion response
-    Gateway-->>Client: Response and raw x-multi-turn-session-id
+    Gateway-->>Client: Response and trimmed x-multi-turn-session-id
 ```
 
 Sticky routing only affects backend selection when the LLM request router is
 configured with a cache-affinity-aware routing method for the target model.
+Plain `wait-and-widen`, or its legacy name `groq_multiregion`, ignores the key.
+See [Function Configuration](#function-configuration).
 
 ### Last-Cluster Hints
 

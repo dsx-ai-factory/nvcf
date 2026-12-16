@@ -214,8 +214,8 @@ func TestGPUSharePatches_AppendsToExistingPreload(t *testing.T) {
 	if e := envOf(got.Spec.Containers[1], "LD_PRELOAD"); e == nil || e.Value != "/usr/lib/libjemalloc.so:"+GPUShareLibPath {
 		t.Errorf("LD_PRELOAD = %+v", e)
 	}
-	if n := len(got.Spec.Containers[1].Env); n != 3 {
-		t.Errorf("env has %d entries, want 3 (A, LD_PRELOAD replaced in place, %s)", n, gpusharePodUIDEnv)
+	if n := len(got.Spec.Containers[1].Env); n != 4 {
+		t.Errorf("env has %d entries, want 4 (A, LD_PRELOAD replaced in place, %s, %s)", n, gpusharePodUIDEnv, ncclIBVerbsLibEnv)
 	}
 
 	again := applyPatches(t, got, (&Mutator{}).gpusharePatches(context.Background(), got))
@@ -392,6 +392,292 @@ func TestGPUSharePatches_FabricAnnotation(t *testing.T) {
 	}
 }
 
+// nvsnap.io/nixl-pause adds the opt-in marker and the early control
+// socket to the GPU containers only when the cluster honors it, never to a
+// sidecar, never to a pod that is not under gpushare, and never over a
+// value the pod sets itself.
+func TestGPUSharePatches_NIXLPause(t *testing.T) {
+	both := []string{nixlPauseEnv, gpushareCtlOnCUDAUseEnv}
+	annotated := func(gpushare bool, env []corev1.EnvVar) *corev1.Pod {
+		p := gpushareTestPod(gpushare, env)
+		if p.Annotations == nil {
+			p.Annotations = map[string]string{}
+		}
+		p.Annotations[NIXLPauseAnnotation] = "true"
+		return p
+	}
+	for _, tc := range []struct {
+		name    string
+		enabled bool
+		pod     *corev1.Pod
+		want    map[string]string // env on the GPU container; "" = absent
+	}{
+		{"on, annotated", true, annotated(true, nil), map[string]string{nixlPauseEnv: "1", gpushareCtlOnCUDAUseEnv: "1"}},
+		{"off, annotated", false, annotated(true, nil), map[string]string{nixlPauseEnv: "", gpushareCtlOnCUDAUseEnv: ""}},
+		{"on, not annotated", true, gpushareTestPod(true, nil), map[string]string{nixlPauseEnv: "", gpushareCtlOnCUDAUseEnv: ""}},
+		{"on, annotated, own value kept", true,
+			annotated(true, []corev1.EnvVar{{Name: gpushareCtlOnCUDAUseEnv, Value: "0"}}),
+			map[string]string{nixlPauseEnv: "1", gpushareCtlOnCUDAUseEnv: "0"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := &Mutator{NIXLPause: tc.enabled}
+			got := applyPatches(t, tc.pod, m.gpusharePatches(context.Background(), tc.pod))
+			for _, name := range both {
+				e, want := envOf(got.Spec.Containers[1], name), tc.want[name]
+				switch {
+				case want == "" && e != nil:
+					t.Errorf("%s = %q, want unset", name, e.Value)
+				case want != "" && (e == nil || e.Value != want):
+					t.Errorf("%s = %+v, want %q", name, e, want)
+				}
+				if e := envOf(got.Spec.Containers[0], name); e != nil {
+					t.Errorf("sidecar got %s=%q", name, e.Value)
+				}
+			}
+		})
+	}
+
+	// An opt-in added to a pod that already carries the placement (a
+	// manifest written from an admitted pod) adds only the env.
+	placed := applyPatches(t, gpushareTestPod(true, nil), (&Mutator{}).gpusharePatches(context.Background(), gpushareTestPod(true, nil)))
+	placed.Annotations[NIXLPauseAnnotation] = "true"
+	m0 := &Mutator{NIXLPause: true}
+	got := applyPatches(t, placed, m0.gpusharePatches(context.Background(), placed))
+	if e := envOf(got.Spec.Containers[1], nixlPauseEnv); e == nil || e.Value != "1" {
+		t.Errorf("placed pod: %s = %+v, want 1", nixlPauseEnv, e)
+	}
+	if len(got.Spec.Volumes) != len(placed.Spec.Volumes) || len(got.Spec.Containers[1].VolumeMounts) != len(placed.Spec.Containers[1].VolumeMounts) {
+		t.Errorf("placed pod: the placement was repeated: %d volumes (was %d)", len(got.Spec.Volumes), len(placed.Spec.Volumes))
+	}
+	if ops := m0.gpusharePatches(context.Background(), got); len(ops) != 0 {
+		t.Errorf("placed pod with the env: patched again: %+v", ops)
+	}
+
+	// A pod opted out of gpushare gets nothing, annotation or not.
+	m := &Mutator{NIXLPause: true, GPUShareByDefault: true}
+	pod := annotated(false, nil)
+	pod.Annotations[GPUShareAnnotation] = "false"
+	if ops := m.gpusharePatches(context.Background(), pod); len(ops) != 0 {
+		t.Errorf("a pod opted out of gpushare was patched: %+v", ops)
+	}
+}
+
+// With the cluster's switch off, a pod that sets NVSNAP_NIXL_PAUSE=1
+// itself does not keep it: the GPU container's value is replaced with "0",
+// annotated or not, placed or not, so the agent does not see an opt-in the
+// cluster did not grant. With the switch on and the annotation, the pod's
+// own value stands, as before.
+func TestGPUSharePatches_NIXLPauseEnvWithTheSwitchOff(t *testing.T) {
+	own := func(v string) []corev1.EnvVar { return []corev1.EnvVar{{Name: nixlPauseEnv, Value: v}} }
+	annotate := func(p *corev1.Pod) *corev1.Pod { p.Annotations[NIXLPauseAnnotation] = "true"; return p }
+	for _, tc := range []struct {
+		name string
+		on   bool
+		pod  *corev1.Pod
+		want string
+	}{
+		{"off, not annotated", false, gpushareTestPod(true, own("1")), "0"},
+		{"off, annotated", false, annotate(gpushareTestPod(true, own("1"))), "0"},
+		{"off, from a reference", false, gpushareTestPod(true, []corev1.EnvVar{{Name: nixlPauseEnv,
+			ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.name"}}}}), "0"},
+		{"on, annotated", true, annotate(gpushareTestPod(true, own("1"))), "1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := &Mutator{NIXLPause: tc.on}
+			got := applyPatches(t, tc.pod, m.gpusharePatches(context.Background(), tc.pod))
+			if e := envOf(got.Spec.Containers[1], nixlPauseEnv); e == nil || e.Value != tc.want || e.ValueFrom != nil {
+				t.Errorf("%s = %+v, want %q", nixlPauseEnv, e, tc.want)
+			}
+			// Admitted again (a manifest written from the admitted pod): unchanged.
+			if ops := m.gpusharePatches(context.Background(), got); len(ops) != 0 {
+				t.Errorf("admitted again: patched: %+v", ops)
+			}
+		})
+	}
+
+	// A pod that already carries the placement is corrected too.
+	placed := applyPatches(t, gpushareTestPod(true, nil), (&Mutator{}).gpusharePatches(context.Background(), gpushareTestPod(true, nil)))
+	placed.Spec.Containers[1].Env = append(placed.Spec.Containers[1].Env, own("1")...)
+	got := applyPatches(t, placed, (&Mutator{}).gpusharePatches(context.Background(), placed))
+	if e := envOf(got.Spec.Containers[1], nixlPauseEnv); e == nil || e.Value != "0" {
+		t.Errorf("placed pod: %s = %+v, want 0", nixlPauseEnv, e)
+	}
+}
+
+// ibvLibEnv is whichever variable gives container c the bundled verbs
+// library: NCCL_IBVERBS_LIB, or NVSNAP_IBV_LIB (the unannotated default,
+// which the preloaded library applies); nil when neither is set.
+func ibvLibEnv(c corev1.Container) *corev1.EnvVar {
+	if e := envOf(c, ncclIBVerbsLibEnv); e != nil {
+		return e
+	}
+	return envOf(c, gpushareIBVLibEnv)
+}
+
+// Every pod under the library gets NCCL pointed at the bundled verbs
+// library, with no cluster switch: only GPU containers, and not where the
+// pod names a library itself or is annotated nvsnap.io/gpushare-ibv:
+// "false". Unannotated, through NVSNAP_IBV_LIB; annotated "true", through
+// NCCL_IBVERBS_LIB. A pod outside the library gets nothing.
+func TestGPUSharePatches_IBV(t *testing.T) {
+	m := &Mutator{}
+	for _, annotation := range []string{"", "true"} {
+		pod := gpushareTestPod(true, nil)
+		want := gpushareIBVLibEnv
+		if annotation != "" {
+			pod.Annotations[GPUShareIBVAnnotation] = annotation
+			want = ncclIBVerbsLibEnv
+		}
+		got := applyPatches(t, pod, m.gpusharePatches(context.Background(), pod))
+		if e := ibvLibEnv(got.Spec.Containers[1]); e == nil || e.Name != want || e.Value != GPUShareIBVLibPath {
+			t.Errorf("annotation %q: %+v, want %s=%s", annotation, e, want, GPUShareIBVLibPath)
+		}
+		if e := ibvLibEnv(got.Spec.Containers[0]); e != nil {
+			t.Errorf("annotation %q: a container without GPUs got %s=%q", annotation, e.Name, e.Value)
+		}
+
+		pod = gpushareTestPod(true, []corev1.EnvVar{{Name: ncclIBVerbsLibEnv, Value: "/opt/my/libibverbs.so"}})
+		if annotation != "" {
+			pod.Annotations[GPUShareIBVAnnotation] = annotation
+		}
+		got = applyPatches(t, pod, m.gpusharePatches(context.Background(), pod))
+		if e := envOf(got.Spec.Containers[1], ncclIBVerbsLibEnv); e == nil || e.Value != "/opt/my/libibverbs.so" {
+			t.Errorf("annotation %q: the pod's own %s was overridden: %+v", annotation, ncclIBVerbsLibEnv, e)
+		}
+		if e := envOf(got.Spec.Containers[1], gpushareIBVLibEnv); e != nil {
+			t.Errorf("annotation %q: the pod names its own library, yet %s=%q", annotation, e.Name, e.Value)
+		}
+	}
+
+	pod := gpushareTestPod(true, nil)
+	pod.Annotations[GPUShareIBVAnnotation] = "false"
+	got := applyPatches(t, pod, m.gpusharePatches(context.Background(), pod))
+	if e := ibvLibEnv(got.Spec.Containers[1]); e != nil {
+		t.Errorf("pod annotated false got %s=%q", e.Name, e.Value)
+	}
+
+	pod = gpushareTestPod(true, nil)
+	pod.Annotations[GPUShareAnnotation] = "false"
+	if p := m.gpusharePatches(context.Background(), pod); len(p) != 0 {
+		t.Errorf("a pod outside the library was patched: %v", p)
+	}
+}
+
+// A verbs library the operator configured for the pod through DebugEnv
+// wins over the bundled default, through Mutate's full admission patch
+// plan; a pod DebugEnv does not match still gets the bundled library.
+func TestMutate_GPUShareIBVDebugEnvWins(t *testing.T) {
+	m := &Mutator{Backend: newBackend(t), DebugEnv: []DebugEnv{{Label: "app", Values: []string{"w"},
+		Env: map[string]string{ncclIBVerbsLibEnv: "/opt/custom.so"}}}}
+	admitted := func(app string) *corev1.Pod {
+		pod := gpushareTestPod(true, nil)
+		pod.Labels = map[string]string{"app": app}
+		ops, err := m.Mutate(context.Background(), pod)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return applyPatches(t, pod, ops)
+	}
+	got := admitted("w")
+	if envOf(got.Spec.Containers[1], "LD_PRELOAD") == nil {
+		t.Fatalf("gpushare placement missing from Mutate's patches")
+	}
+	if e := envOf(got.Spec.Containers[1], ncclIBVerbsLibEnv); e == nil || e.Value != "/opt/custom.so" {
+		t.Errorf("%s = %+v, want the DebugEnv value /opt/custom.so", ncclIBVerbsLibEnv, e)
+	}
+	if e := envOf(got.Spec.Containers[1], gpushareIBVLibEnv); e != nil {
+		t.Errorf("DebugEnv names a library, yet %s=%q", e.Name, e.Value)
+	}
+	if e := ibvLibEnv(admitted("x").Spec.Containers[1]); e == nil || e.Name != gpushareIBVLibEnv || e.Value != GPUShareIBVLibPath {
+		t.Errorf("a pod DebugEnv does not match: %+v, want %s=%s", e, gpushareIBVLibEnv, GPUShareIBVLibPath)
+	}
+}
+
+// A verbs library the pod may bring through envFrom wins when the pod is
+// not annotated; only the annotation "true" overrides what admission
+// cannot read. An
+// envFrom whose prefix cannot form the name brings none.
+func TestGPUSharePatches_IBVEnvFrom(t *testing.T) {
+	m := &Mutator{}
+	withEnvFrom := func(prefix string) *corev1.Pod {
+		pod := gpushareTestPod(true, nil)
+		pod.Spec.Containers[1].EnvFrom = []corev1.EnvFromSource{{Prefix: prefix,
+			ConfigMapRef: &corev1.ConfigMapEnvSource{LocalObjectReference: corev1.LocalObjectReference{Name: "nccl"}}}}
+		return pod
+	}
+	for _, tc := range []struct {
+		name, prefix, annotation string
+		want                     string // the variable that carries the path, "" for none
+	}{
+		{"default, envFrom may set it", "", "", ""},
+		{"default, envFrom prefix NCCL_", "NCCL_", "", ""},
+		{"default, envFrom prefix cannot form it", "APP_", "", gpushareIBVLibEnv},
+		{"annotated true, envFrom may set it", "", "true", ncclIBVerbsLibEnv},
+		{"annotated false", "APP_", "false", ""},
+	} {
+		pod := withEnvFrom(tc.prefix)
+		if tc.annotation != "" {
+			pod.Annotations[GPUShareIBVAnnotation] = tc.annotation
+		}
+		got := applyPatches(t, pod, m.gpusharePatches(context.Background(), pod))
+		e := ibvLibEnv(got.Spec.Containers[1])
+		if tc.want == "" && e != nil {
+			t.Errorf("%s: %s=%q, want none", tc.name, e.Name, e.Value)
+		}
+		if tc.want != "" && (e == nil || e.Name != tc.want || e.Value != GPUShareIBVLibPath) {
+			t.Errorf("%s: %+v, want %s=%s", tc.name, e, tc.want, GPUShareIBVLibPath)
+		}
+	}
+}
+
+// The library path is injected only where the bundle that has it is
+// mounted: a container that already mounts something else at the bundle's
+// path keeps NCCL's own verbs (a path that is not there would turn NCCL's
+// RDMA off), annotated or not. The current node bundle, already placed,
+// still gets it.
+func TestGPUSharePatches_IBVNeedsTheBundle(t *testing.T) {
+	m := &Mutator{BundleID: "v7"}
+	other := func(path string) *corev1.Pod {
+		pod := gpushareTestPod(true, nil)
+		pod.Spec.Volumes = append(pod.Spec.Volumes, corev1.Volume{Name: "tools",
+			VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{Path: path}}})
+		pod.Spec.Containers[1].VolumeMounts = append(pod.Spec.Containers[1].VolumeMounts,
+			corev1.VolumeMount{Name: "tools", MountPath: nvsnapToolsMountPath})
+		return pod
+	}
+	for _, annotation := range []string{"", "true"} {
+		pod := other("/opt/old-tools")
+		if annotation != "" {
+			pod.Annotations[GPUShareIBVAnnotation] = annotation
+		}
+		got := applyPatches(t, pod, m.gpusharePatches(context.Background(), pod))
+		if e := ibvLibEnv(got.Spec.Containers[1]); e != nil {
+			t.Errorf("annotation %q: another mount at %s, yet %s=%q", annotation, nvsnapToolsMountPath, e.Name, e.Value)
+		}
+		if e := envOf(got.Spec.Containers[1], "LD_PRELOAD"); e == nil {
+			t.Errorf("annotation %q: the preload was dropped with the verbs library", annotation)
+		}
+	}
+	pod := other(m.bundleDir(m.BundleID))
+	got := applyPatches(t, pod, m.gpusharePatches(context.Background(), pod))
+	if e := ibvLibEnv(got.Spec.Containers[1]); e == nil || e.Name != gpushareIBVLibEnv || e.Value != GPUShareIBVLibPath {
+		t.Errorf("the current bundle at %s: %+v, want %s=%s", nvsnapToolsMountPath, e, gpushareIBVLibEnv, GPUShareIBVLibPath)
+	}
+	// A directory inside the current bundle is not its root.
+	for name, set := range map[string]func(*corev1.VolumeMount){
+		"subPath":     func(vm *corev1.VolumeMount) { vm.SubPath = "old" },
+		"subPathExpr": func(vm *corev1.VolumeMount) { vm.SubPathExpr = "$(POD_NAME)" },
+	} {
+		pod := other(m.bundleDir(m.BundleID))
+		mounts := pod.Spec.Containers[1].VolumeMounts
+		set(&mounts[len(mounts)-1])
+		got := applyPatches(t, pod, m.gpusharePatches(context.Background(), pod))
+		if e := ibvLibEnv(got.Spec.Containers[1]); e != nil {
+			t.Errorf("the current bundle with a %s at %s: %s=%q", name, nvsnapToolsMountPath, e.Name, e.Value)
+		}
+	}
+}
+
 // Debug variables land on the GPU containers of the matching pods only,
 // next to the gpushare library, and never override the pod's own values.
 func TestDebugEnv(t *testing.T) {
@@ -501,5 +787,90 @@ func TestGPUShareMounted(t *testing.T) {
 		if got := GPUShareMounted(tc.pod, tc.container); got != tc.want {
 			t.Errorf("%s: GPUShareMounted = %v, want %v", tc.name, got, tc.want)
 		}
+	}
+}
+
+// EngineSpansPods reads the pod's spec only: the fabric annotation "true",
+// a multi-node engine flag, or a group size above one.
+func TestEngineSpansPods(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		edit  func(*corev1.Pod)
+		spans bool
+	}{
+		{"single pod", func(*corev1.Pod) {}, false},
+		{"fabric annotated true", func(p *corev1.Pod) { p.Annotations[GPUShareFabricAnnotation] = "true" }, true},
+		{"fabric false, group of two", func(p *corev1.Pod) {
+			p.Annotations[GPUShareFabricAnnotation] = "false"
+			p.Annotations[lwsSizeAnnotation] = "2"
+		}, true},
+		{"group of one", func(p *corev1.Pod) { p.Annotations[lwsSizeAnnotation] = "1" }, false},
+		{"headless engine", func(p *corev1.Pod) { p.Spec.Containers[1].Args = []string{"serve", "m", "--headless"} }, true},
+		{"scaling group", func(p *corev1.Pod) {
+			p.Spec.Containers[1].Env = append(p.Spec.Containers[1].Env, corev1.EnvVar{Name: groveScalingGroupSizeEnv, Value: "2"})
+		}, true},
+		{"scaling group size from a reference", func(p *corev1.Pod) {
+			p.Spec.Containers[1].Env = append(p.Spec.Containers[1].Env, corev1.EnvVar{Name: groveScalingGroupSizeEnv,
+				ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.annotations['n']"}}})
+		}, true},
+		{"Ray cluster pod", func(p *corev1.Pod) { p.Labels = map[string]string{"ray.io/node-type": "worker"} }, true},
+		{"--num-nodes 2", func(p *corev1.Pod) { p.Spec.Containers[1].Args = []string{"serve", "m", "--num-nodes", "2"} }, true},
+		{"--nnodes=1", func(p *corev1.Pod) { p.Spec.Containers[1].Args = []string{"serve", "m", "--nnodes=1"} }, false},
+		{"--node-rank 1", func(p *corev1.Pod) { p.Spec.Containers[1].Args = []string{"serve", "m", "--node-rank", "1"} }, true},
+		{"data-parallel leader of an engine spanning nodes", func(p *corev1.Pod) {
+			p.Spec.Containers[1].Args = []string{"serve", "m", "--data-parallel-size", "4", "--data-parallel-size-local=2", "--data-parallel-address", "10.0.0.1"}
+		}, true},
+		{"data-parallel node after the first", func(p *corev1.Pod) {
+			p.Spec.Containers[1].Args = []string{"serve", "m", "--data-parallel-start-rank", "2"}
+		}, true},
+		{"single node data-parallel engine", func(p *corev1.Pod) {
+			p.Spec.Containers[1].Args = []string{"serve", "m", "--data-parallel-size", "2", "--data-parallel-size-local", "2", "--data-parallel-start-rank=0"}
+		}, false},
+		{"single node, data-parallel address", func(p *corev1.Pod) {
+			p.Spec.Containers[1].Args = []string{"serve", "m", "--data-parallel-address", "127.0.0.1"}
+		}, false},
+		{"single node, master address", func(p *corev1.Pod) {
+			p.Spec.Containers[1].Command = []string{"/bin/sh", "-c", "torchrun --master-addr=127.0.0.1 serve.py"}
+		}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := gpushareTestPod(true, nil)
+			tc.edit(p)
+			if why := EngineSpansPods(p); (why != "") != tc.spans {
+				t.Errorf("EngineSpansPods = %q, want spans %v", why, tc.spans)
+			}
+		})
+	}
+}
+
+// An image may set NCCL_IBVERBS_LIB in its own environment, which
+// admission cannot see and which any value in the pod's env replaces. So an
+// unannotated pod gets no NCCL_IBVERBS_LIB, only the bundled library's path
+// in NVSNAP_IBV_LIB, which the preloaded library reads for NCCL's dlopen of
+// the default verbs names (gpushare.c ibv_redirect); it never sets
+// NCCL_IBVERBS_LIB, so the image's value wins. Only the annotation "true", the pod owner's own choice, sets
+// NCCL_IBVERBS_LIB itself.
+func TestGPUSharePatches_IBVDefaultKeepsTheImagesLib(t *testing.T) {
+	m := &Mutator{}
+	pod := gpushareTestPod(true, nil)
+	got := applyPatches(t, pod, m.gpusharePatches(context.Background(), pod))
+	if e := envOf(got.Spec.Containers[1], ncclIBVerbsLibEnv); e != nil {
+		t.Errorf("unannotated pod: %s=%q in the pod's env replaces one the image sets", ncclIBVerbsLibEnv, e.Value)
+	}
+	if e := envOf(got.Spec.Containers[1], gpushareIBVLibEnv); e == nil || e.Value != GPUShareIBVLibPath {
+		t.Errorf("unannotated pod: %s = %+v, want %s", gpushareIBVLibEnv, e, GPUShareIBVLibPath)
+	}
+	if e := envOf(got.Spec.Containers[0], gpushareIBVLibEnv); e != nil {
+		t.Errorf("a container without GPUs got %s=%q", gpushareIBVLibEnv, e.Value)
+	}
+
+	pod = gpushareTestPod(true, nil)
+	pod.Annotations[GPUShareIBVAnnotation] = "true"
+	got = applyPatches(t, pod, m.gpusharePatches(context.Background(), pod))
+	if e := envOf(got.Spec.Containers[1], ncclIBVerbsLibEnv); e == nil || e.Value != GPUShareIBVLibPath {
+		t.Errorf("annotated \"true\": %s = %+v, want %s", ncclIBVerbsLibEnv, e, GPUShareIBVLibPath)
+	}
+	if e := envOf(got.Spec.Containers[1], gpushareIBVLibEnv); e != nil {
+		t.Errorf("annotated \"true\": %s=%q as well", gpushareIBVLibEnv, e.Value)
 	}
 }

@@ -181,3 +181,30 @@ func TestAgentCopier_EmptyKindTreatedAsRootfs(t *testing.T) {
 		t.Errorf("copy result missing: %v", err)
 	}
 }
+
+// The writer volume may hold entries this copy did not make. A symlink
+// at a source's destination subpath must not send the copy outside the
+// volume.
+func TestAgentCopier_DoesNotFollowSymlinksInTheVolume(t *testing.T) {
+	hostRoot := t.TempDir()
+	destRoot := t.TempDir()
+	outside := t.TempDir()
+	seedFile(t, hostRoot, "data/model/config.json", "captured", 0o644)
+	if err := os.Symlink(outside, filepath.Join(destRoot, "rootfs")); err != nil {
+		t.Fatal(err)
+	}
+
+	c := newTestCopier(t, hostRoot)
+	_, _, _ = c.Copy(context.Background(), destRoot, []checkpointstore.CaptureSource{{
+		Kind:       checkpointstore.SourceKindRootfs,
+		SrcPath:    "/data/model",
+		DstSubpath: "rootfs/model",
+	}})
+	entries, err := os.ReadDir(outside)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("the copy wrote outside the volume: %v", entries)
+	}
+}

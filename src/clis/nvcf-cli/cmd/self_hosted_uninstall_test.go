@@ -20,6 +20,9 @@ package cmd
 import (
 	"bytes"
 	"context"
+	"errors"
+	"fmt"
+	"github.com/spf13/cobra"
 	"os"
 	"path/filepath"
 	"testing"
@@ -162,4 +165,61 @@ func TestUninstall_ControlPlanePassesHelm4CompatToDestroy(t *testing.T) {
 	require.NoError(t, err)
 	assert.Contains(t, string(body), filepath.Join(stack, "helmfile.d")+"/")
 	assert.Contains(t, string(body), "--sequential-helmfiles")
+}
+
+func TestUninstallNoApplyRendersLocalHelmFixtures(t *testing.T) {
+	previousCompute, previousControl, previousCPContext, previousGPUContext := uninstallComputePlane, uninstallControlPlane, selfHostedControlPlaneContext, selfHostedComputePlaneContext
+	t.Cleanup(func() {
+		uninstallComputePlane, uninstallControlPlane, selfHostedControlPlaneContext, selfHostedComputePlaneContext = previousCompute, previousControl, previousCPContext, previousGPUContext
+	})
+	bin := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(bin, "helm"), []byte("#!/bin/sh\nprintf 'apiVersion: v1\\nkind: ConfigMap\\n'\n"), 0o755))
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	for _, compute := range []bool{false, true} {
+		uninstallComputePlane, uninstallControlPlane = compute, !compute
+		selfHostedControlPlaneContext, selfHostedComputePlaneContext = "control", "compute"
+		var output bytes.Buffer
+		command := &cobra.Command{}
+		command.SetOut(&output)
+		command.SetErr(&output)
+		require.NoError(t, runUninstallNoApply(command))
+		assert.Contains(t, output.String(), "kind: ConfigMap")
+	}
+}
+
+func TestUninstallDestroyReportsFixturePhaseFailures(t *testing.T) {
+	for _, compute := range []bool{false, true} {
+		for _, mode := range []string{"runtime", "stack", "destroy"} {
+			t.Run(fmt.Sprintf("compute=%v/%s", compute, mode), func(t *testing.T) {
+				resetUninstallFlags(t)
+				previousResolver := resolveSelfHostedHelmRuntimeMode
+				previousCP, previousCompute := selfHostedControlPlaneStack, selfHostedComputePlaneStack
+				t.Cleanup(func() {
+					resolveSelfHostedHelmRuntimeMode = previousResolver
+					selfHostedControlPlaneStack, selfHostedComputePlaneStack = previousCP, previousCompute
+				})
+				resolveSelfHostedHelmRuntimeMode = func(context.Context) (selfhosted.HelmRuntimeMode, error) {
+					if mode == "runtime" {
+						return "", errors.New("fixture runtime")
+					}
+					return selfhosted.HelmRuntimeHelm3Legacy, nil
+				}
+				stack := t.TempDir()
+				if mode != "stack" {
+					require.NoError(t, os.Mkdir(filepath.Join(stack, "helmfile.d"), 0o700))
+				}
+				selfHostedControlPlaneStack, selfHostedComputePlaneStack = stack, stack
+				uninstallComputePlane, uninstallControlPlane = compute, !compute
+				bin := t.TempDir()
+				require.NoError(t, os.WriteFile(filepath.Join(bin, "helmfile"), []byte("#!/bin/sh\nexit 7\n"), 0o755))
+				t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+				command := &cobra.Command{}
+				command.SetContext(context.Background())
+				var output bytes.Buffer
+				command.SetOut(&output)
+				command.SetErr(&output)
+				require.Error(t, runUninstallDestroy(command))
+			})
+		}
+	}
 }

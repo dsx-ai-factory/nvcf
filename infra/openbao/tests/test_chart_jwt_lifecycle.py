@@ -41,7 +41,10 @@ elif "exec" in a:
         s["writes"] += 1
         p.write_text(json.dumps(s))
     elif any("actual=" in x for x in remote):
-        sys.exit(1 if a[a.index("exec") + 1] == s.get("bad_member") else 0)
+        member = a[a.index("exec") + 1]
+        if member == s.get("previous_member") and remote[-1]:
+            sys.exit(3)
+        sys.exit(1 if member == s.get("bad_member") else 0)
 else:
     sys.exit(2)
 '''
@@ -145,6 +148,28 @@ class ChartLifecycleTest(unittest.TestCase):
         result = self.run_script(["sh", str(SCRIPTS / "check-jwt-members.sh")])
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("found 1", result.stderr)
+
+    def test_member_on_previous_target_names_the_bridge_rollout(self):
+        self.seed_members()
+        self.state["previous_member"] = "renamed-bao-0"
+        result = self.run_script(["sh", str(SCRIPTS / "check-jwt-members.sh")])
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Member renamed-bao-0 still serves previous JWT target", result.stderr)
+        self.assertIn("apply bridge mode", result.stderr)
+        execs = [c for c in self.state["calls"] if "exec" in c]
+        versions = dict(line.split("=", 1) for line in
+                        (self.root / "manifest.env").read_text().splitlines()
+                        if line and not line.startswith("#"))
+        self.assertEqual(execs[0][-1], versions["JWT_PLUGIN_PREVIOUS_VERSION"])
+
+    def test_previous_image_is_pinned_and_distinct(self):
+        dockerfile = (REPO / "infra/openbao/Dockerfile").read_text()
+        self.assertRegex(dockerfile, r"(?m)^ARG JWT_PREVIOUS_IMAGE=\S+:[^:@]+@sha256:[0-9a-f]{64}$")
+        versions = dict(line.split("=", 1) for line in
+                        (self.root / "manifest.env").read_text().splitlines()
+                        if line and not line.startswith("#"))
+        self.assertEqual(len({versions["JWT_PLUGIN_OLD_VERSION"], versions["JWT_PLUGIN_PREVIOUS_VERSION"],
+                              versions["JWT_PLUGIN_TARGET_VERSION"]}), 3)
 
     def test_legacy_baseline_matches_chart_and_manifest(self):
         dockerfile = (REPO / "infra/openbao/Dockerfile").read_text()

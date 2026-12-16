@@ -615,3 +615,9 @@ func TestNewOTelContainerOmitsUnsetOTLPEndpoint(t *testing.T) {
 		}
 	}
 }
+
+func TestNewOTelServiceHelm_NotReadyPod_KeepsCollectorEndpoint(t *testing.T) {
+	svc := NewOTelServiceHelm("byoo-otel-collector")
+
+	assert.True(t, svc.Spec.PublishNotReadyAddresses)
+}

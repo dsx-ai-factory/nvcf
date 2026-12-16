@@ -21,4 +21,8 @@ const (
 	// process's memory, so it is restored only into a pod of the same
 	// scope.
 	CRIUScopeMetaKey = "criu_scope"
+	// SourceNamespaceMetaKey records the namespace a capture was taken in
+	// (SourcePodMeta). A restore admits a capture only into a pod of that
+	// namespace or of the same tenant.
+	SourceNamespaceMetaKey = "namespace"
 )

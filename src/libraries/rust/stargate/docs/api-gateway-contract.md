@@ -215,6 +215,10 @@ Stargate forwards upstream status, body, and allowed headers, then adds:
 
 Treat them as internal unless the public API chooses to expose them.
 
+Pylon follows model server redirects only within the model server's origin.
+It never relays a redirect status or a `Location` on a `3xx` response. Other
+responses, such as `201 Created`, keep their `Location`.
+
 Every error that Stargate or Pylon generates carries
 `x-stargate-error-code`. A non-2xx response without it came from the model
 server and is relayed unchanged, including after Stargate exhausts its
@@ -230,6 +234,7 @@ Common errors:
 | `413` | `request_too_large` | Replay body too large. | Do not retry unchanged. |
 | `500` | `internal_error` | Stargate could not build the response. | Treat as serving failure. |
 | `502` | `upstream_unreachable` | Tunnel or transport failure. | Treat as serving failure. |
+| `502` | `upstream_redirect_refused` | The model server answered with a redirect that Pylon does not follow: another origin, an unusable `Location`, or too many hops. Not retryable. | Treat as serving failure. |
 | `503` | `no_available_backend` | No backend could take the request. | Treat as serving failure. |
 | `503` | `no_ready_backends` | Known target with no ready backend: inactive, recently deregistered, or every backend failed this request. Carries `Retry-After`. | Retryable. Relay `Retry-After`. |
 | `503` | `overloaded_error` | Capacity or admission rejection. | Treat as serving failure. |
@@ -249,10 +254,25 @@ Pylon may return retryable `429` with
 By default it does so only when its local queue estimate exceeds Stargate's by
 at least 10 s and at least 4 times (`--pylon-queue-mismatch-min-delta-ms`,
 `--pylon-queue-mismatch-tolerance-factor`). Stargate's estimate lags behind
-Pylon's under load, so smaller differences are expected.
-The local upstream may mark `429` or `503` retryable for pylon with
-`x-stargate-upstream-retryable: true`; pylon converts that to Stargate retry
-metadata and does not forward the upstream header downstream.
+Pylon's under load, so smaller differences are expected. Pylon skips the check
+while a model's input rate is still the configured `--initial-input-tps` (also
+after a calibration fallback), because that rate is not measured. The first
+measured rate ends this window. Pylon counts these admissions as
+`unmeasured_rate` in `pylon_queue_admission_decisions_total`.
+
+Pylon marks a model server error retryable from the response head, before any
+output reaches Stargate. By default it marks `529` and `503`
+(`--pylon-retryable-upstream-status-codes`). In `dynamo` backend mode it also
+marks a `404` with `content-length: 0`, which a Dynamo frontend answers after
+the model leaves its registry. By default, other model server errors, such as
+`429` and `500`, reach the client unchanged.
+
+Stargate retries a marked response on a cluster that this request has not
+tried, up to `--proxy-max-request-retries` (default 2). When no untried
+cluster is left or the retries run out, the client gets the last model server
+response. If every answer that the request got was a `529`, the client gets
+`503` with `x-stargate-error-code: overloaded_error` instead. The LLM API
+gateway returns that response as `529`.
 
 Queued requests can wait a long time before their first output. Stargate waits
 up to `--quic-request-timeout-ms` (default 300000) for response headers from
@@ -264,6 +284,28 @@ up to `--pylon-first-output-timeout-ms` (default 300000) for the first streamed
 output and `--pylon-output-chunk-timeout-ms` (default 30000) between outputs.
 The two waits run one after the other, so a single attempt can wait for their
 sum before its first output, and each retry can wait that long again.
+
+When a reverse-tunnel Pylon gets SIGTERM, it closes its registrations, accepts
+new tunnel streams for up to 2 s more, waits for in-flight requests, and keeps
+the tunnel open up to 1 s after its last request.
+`--pylon-shutdown-drain-timeout-ms` (default 90000) bounds all of these,
+counted from the signal. Pylon then needs up to 5 s more to stop, so set the
+timeout at least 5 s below the pod's termination grace period. With the
+default, the grace period must be at least 95 s, which is longer than the
+Kubernetes default of 30 s. For LLM container functions, NVCA sets the
+timeout from its inference stop pause. To check the timeout, read the
+`pylon drain finished` line that Pylon logs when the drain ends. An `outcome`
+of `timed_out` with `requests_cut_off` above 0 means requests were still
+running when the timeout expired, so the timeout is too short.
+
+A router that leaves Pylon's discovery topology, for example when it turns
+unready, gets the same drain: Pylon closes that registration, then drains the
+router's tunnel for up to the same timeout, counted from when the router left.
+Pylon keeps following topology changes meanwhile, and SIGTERM also waits for
+these drains. Each drain ends with a `retired router drain finished` line that
+names the router's `endpoint` and an `outcome` of `completed` or `timed_out`.
+The timeout bounds only Pylon's wait here: a request still running when it
+expires keeps running until it finishes.
 
 Gateway rules:
 

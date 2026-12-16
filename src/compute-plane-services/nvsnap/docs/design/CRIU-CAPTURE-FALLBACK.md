@@ -5,7 +5,7 @@ SPDX-License-Identifier: Apache-2.0
 
 # When a CRIU capture or the gpushare library fails: the caches
 
-Status: 2.1, 2.3, 2.5 done; 2.2, 2.6, 2.7 implemented 2026-11-01, gate scenarios pending. Scope: `internal/agent/criu_group.go` (capture attempts and
+Status: 2.1, 2.3, 2.5 done; 2.2, 2.6, 2.7 implemented 2026-11-01, gate scenarios pending; 2.8 implemented 2026-11-12, not on a cluster yet. Scope: `internal/agent/criu_group.go` (capture attempts and
 the group record), `internal/webhook/mutate.go`, `cachedir.go` and `gpushare.go` (method per configuration),
 `internal/agent/gpushare.go` (resume after a failed dump), `internal/rootfsonly` and `internal/agent/rails_*.go`
 (the cachedir capture under a CRIU cluster and its transport).
@@ -14,175 +14,523 @@ the group record), `internal/webhook/mutate.go`, `cachedir.go` and `gpushare.go`
 **Contents**
 
 - [1. Problem](#1-problem)
-- [2. Proposal](#2-proposal)
+- [2. Design](#2-design)
   - [2.1 One CRIU attempt per configuration and agent version](#21-one-criu-attempt-per-configuration-and-agent-version)
   - [2.2 A configuration CRIU cannot serve falls back to the caches](#22-a-configuration-criu-cannot-serve-falls-back-to-the-caches)
   - [2.3 Every member's error, kept in the record](#23-every-members-error-kept-in-the-record)
-  - [2.5 What the preflight can find, it finds before the freeze](#25-what-the-preflight-can-find-it-finds-before-the-freeze)
   - [2.4 A failed dump resumes the workload](#24-a-failed-dump-resumes-the-workload)
+  - [2.5 What the preflight can find, it finds before the freeze](#25-what-the-preflight-can-find-it-finds-before-the-freeze)
   - [2.6 A workload that fails under the gpushare library](#26-a-workload-that-fails-under-the-gpushare-library)
-  - [2.7 The cachedir capture over the bedrock peer](#27-the-cachedir-capture-over-the-bedrock-peer)
+  - [2.7 The cachedir capture over the nvstor peer](#27-the-cachedir-capture-over-the-nvstor-peer)
+  - [2.8 GPU drivers CRIU cannot serve on](#28-gpu-drivers-criu-cannot-serve-on)
 - [3. Status](#3-status)
 - [4. Tests](#4-tests)
-- [5. Not in this proposal](#5-not-in-this-proposal)
+- [5. Not in this design](#5-not-in-this-design)
+- [6. Known follow-ups](#6-known-follow-ups)
 <!-- /toc -->
 
 ## 1. Problem
 
-On a cluster whose agents capture with CRIU (`agent.captureMethod: criu`), a configuration is captured with CRIU or
-not at all: the webhook skips the cachedir capture and its compile-cache set for every pod (`Mutator.CRIUCapture`).
-A configuration whose CRIU capture fails gets nothing, and is tried again up to `criuGroupMaxCaptures` (3) times.
-Each attempt freezes the live workload.
+On a cluster whose agents capture with CRIU (`agent.captureMethod: criu`), the webhook skips the cachedir capture and
+its compile-cache set for every pod (`Mutator.CRIUCapture`). Without this design, a configuration whose CRIU capture
+fails gets nothing, and is retried up to `criuGroupMaxCaptures` (3) times, each attempt freezing the live workload.
+One process CRIU cannot dump (an MPTCP socket, `inet: Unsupported proto 262`; Go 1.24 and later open MPTCP listeners
+by default) fails the whole instance's capture, and the group record used to keep only the first member's abort, cut
+at 1024 bytes.
 
-Seen on a test cluster with every function opted in: a single-node Dynamo function (one pod of 4 GPUs with the
-frontend in it, plus etcd and NATS) was captured three times, 20:54, 21:10 and 21:26. Each time the NATS member's
-dump failed: `nats-server` held an MPTCP socket (`inet: Unsupported proto 262`; Go 1.24 and later open MPTCP
-listeners by default), which CRIU cannot dump. The other two members, waiting at the post-dump barrier, were
-aborted (`.dump-hook/action.sh` exited 1). The gpushare resume of the worker then failed, it stayed suspended
-(`errSourceLeftSuspended`), and its pod was replaced, three times.
-
-The cause was in the failed dumps' logs, which the agent keeps under `<checkpoint dir>/.failed-logs/`. The group
-record showed only the first member's abort: its reason was cut at 1024 bytes.
-
-## 2. Proposal
+## 2. Design
 
 ### 2.1 One CRIU attempt per configuration and agent version
 
-A configuration's CRIU capture is attempted once per agent bundle version (the `agentBundle` field the record
-keeps). A failure is recorded as `state=failed` with every member's first error (§2.3). It is retried only when
-something that could change the outcome changes: the agent bundle version (a fix shipped), or the configuration
-itself (a new image or arguments, which is a new configuration key anyway). A stall the code already classifies as
-transient (the instance not ready, agents settling) is not a failure and does not count.
+A configuration's CRIU capture is attempted once per agent bundle version (the record's `agentBundle`). A failure
+is recorded as `state=failed` with every member's first error (2.3). It is retried only when the agent bundle
+version or the configuration (a new configuration key) changes, and only while fewer than `criuGroupMaxCaptures` (3)
+captures have been made (`criuGroupRecaptures`). A preflight refusal, which froze nothing, is also retried by a
+later deployment of the configuration (2.5). A stall the code classifies as transient (the
+instance not ready, agents settling) does not count as a failure.
 
 ### 2.2 A configuration CRIU cannot serve falls back to the caches
 
-A configuration falls back when its group record (`nvsnap-criu-group-<key>`, keyed by the configuration and its
-tenant) says CRIU cannot serve it with the current agent bundle (`agentBundle`):
+A configuration falls back when its group record (`nvsnap-criu-group-<key>`, keyed by configuration and tenant) says,
+for the current `agentBundle`, `state=failed` (capture failed), `state=restore-failed` (restore failed) or
+`state=gpushare-failed` (2.6). It falls back only once CRIU will not capture it again under the current bundle
+(`criuGroupRecaptures`): a failed capture of another bundle version is captured again, and a failed restore under
+any bundle, until `criuGroupMaxCaptures` is spent; once it is, the record falls back whatever its bundle. A fallback pod is never taken for a CRIU capture, since its restore
+placeholder would lack its cachedir. A usable record, or none, changes nothing.
 
-- `state=failed`: its capture failed (§2.1);
-- `state=restore-failed`: it was captured and its restore failed;
-- `state=gpushare-failed` (§2.6): the workload does not start under the gpushare library.
+A capture's claim (`state=capturing`) past its capture's time with `criuGroupMaxCaptures` spent falls back as a
+failed capture (`claimAbandonedAtLimit` in `criu_fallback.go`). No agent takes such a claim over, and its capture may
+have failed where nothing wrote the failure (its pods deleted, its agent restarted); read as `capturing`, it would
+leave the configuration starting cold for good. A stale claim with attempts left is taken over instead.
 
-A configuration falls back only once CRIU will not capture it again under the current bundle
-(`criuGroupRecaptures`): a record of another bundle version is not a fallback, the new version tries CRIU (and the
-library) once; and a failed restore is captured again, as before, until `criuGroupMaxCaptures` is spent. A fallback
-pod is never taken for a CRIU capture: the placeholder of its restore would not have its cachedir. A record that is
-usable, or none, changes nothing.
+A record of another process configuration is replaced, whatever its state, unless it is `capturing` or `verifying`.
+The key leaves out per-deployment settings such as `DYN_NAMESPACE_WORKER_SUFFIX`, and admission refuses to restore a
+pod whose process configuration differs from its checkpoint's, so after a redeploy that changes one, the record could
+otherwise never be restored from or captured again. The capture compares each member with the record's slots as
+admission does (`processConfigChanged`, `internal/agent/criu_group.go`): a rank against its own slot, a companion
+against every companion slot. It replaces the record (`claimGroupRecord`), and that configuration's attempts start
+over. A record is kept for `recordReplaceCooldown` (30 minutes) after it was verified or started, so a value that
+differs per instance rather than per deploy, or two configurations alternating during a rollout, costs at most one
+capture per cooldown. The members' configurations are written at the claim, so a capture that then fails still says
+which configuration failed. The replaced capture's checkpoints are retired by the checkpoint reaper, which removes an
+instance capture no complete record names.
+
+A failed record does not send a pod of another process configuration to the fallback: the pod's rank slot differs
+(`otherConfiguration`, `internal/agent/criu_fallback.go`), and its instance's capture replaces the record. That pod's
+admission also marks the record `reconfiguredAt` (`markReconfigured`), after which no pod falls back on it, so a leader
+whose own slot still matches, when a redeploy changed only the workers, does not keep its instance from capturing. A
+failure under the library marks the record with the failing pod's process configuration (`markFailedConfiguration`):
+unless the pod's slot already holds it, every slot is dropped and the pod's written, and the `reconfiguredAt` mark
+goes, so the configuration's next pods fall back without the library instead of failing under it again.
 
 For a GPU pod of a configuration that falls back, the webhook, in place of the CRIU-only decoration:
 
-1. does not inject the gpushare library when the reason is `gpushare-failed`. For the other two it is kept: the
-   workload runs under it, and a later CRIU attempt needs it;
-2. gives the pod the cachedir: an emptyDir at `CacheDir` and the cache environment, as on a cluster without CRIU
-   (`cacheDirCapturePatchesFor`; for a pod whose model comes from a model volume, the cache entries only, the model
-   staying in its volume). No `nvsnap.io/capture` label is needed: the configuration is opted in already;
-3. annotates the pod `nvsnap.io/capture-method: cachedir`, `nvsnap.io/fallback-reason: <state>`,
-   `nvsnap.io/fallback-cache: <key>` and its rank, `nvsnap.io/fallback-cache-ordinal: <n>`;
-4. when the record of §2.7 holds a complete capture of the pod's rank, also restores it (§2.7).
+1. does not inject the gpushare library when the reason is `gpushare-failed`; otherwise keeps it, as a later CRIU
+   attempt needs it;
+2. gives the pod the cachedir: an emptyDir at `CacheDir` and the cache environment (`cacheDirCapturePatchesFor`;
+   for a pod whose model comes from a model volume, the cache entries only; a model path the pod sets itself, by value (its last entry of the name, no `$(VAR)`), on a
+   claim or host path it mounts (the deepest mount that holds the path, not under the cachedir; `HF_HOME` on its chart's
+   model-cache claim, say) is kept, so the pod reads and downloads
+   its model where it would without nvsnap, and the cachedir holds its other caches only). No `nvsnap.io/capture` label is needed;
+3. annotates the pod `nvsnap.io/capture-method: cachedir` and `nvsnap.io/fallback-reason: <state>`, and, when its
+   rank has a complete capture and the checkpoint root is configured, `nvsnap.io/fallback-capture: <capture>`
+   (`internal/webhook/criu_fallback.go` `fallbackPatches`). The configuration and rank come from the pod's identity
+   annotations, `nvsnap.io/cache-uri` and `nvsnap.io/cache-ordinal`;
+4. when the record of 2.7 holds a complete capture of the pod's rank, also restores it (2.7).
 
 ### 2.3 Every member's error, kept in the record
 
-Each member's error is bounded on its own (768 bytes) and the record's reason holds all of them (up to 16 KiB),
-so the member that failed on its own is not hidden behind the others' aborts. The failed dumps' `dump.log` files
-are already kept on each node under `<checkpoint dir>/.failed-logs/`.
-
-### 2.5 What the preflight can find, it finds before the freeze
-
-The capture preflight already blocks a capture whose processes hold RDMA devices. It now also reads the protocol of
-every socket of every member's processes (through `pidfd_getfd`, on a duplicate it closes) and blocks a capture of a
-process that holds an MPTCP socket, naming it. The instance is never frozen for a capture that cannot succeed. Capturing such processes is tracked in #2926.
-
-A block every pod of the configuration would hit is recorded as a failed capture of the current agent bundle
-(`configurationRefusal` in `internal/agent/capture_preflight.go`, `recordRefusal` in `criu_group.go`): today only an MPTCP socket, which the
-program opens itself. The configuration then falls back (§2.2) without being frozen, and a new bundle tries CRIU
-again. The other blocks can clear (a pod restarted after an agent upgrade, RDMA devices released, a companion opted
-in), so they only skip the capture, as before.
+Each member's error is bounded on its own (768 bytes) and the record's reason holds all of them (up to 16 KiB), so
+the member that failed is not hidden behind the others' aborts. Failed dumps' `dump.log` files stay on each node
+under `<tool log dir>/.failed-logs/`, copied there by `internal/toollog` (mode 0600, no link followed), outside the checkpoint directory the node serves
+([The tool log](FAILURE-VISIBILITY.md#the-tool-log)).
 
 ### 2.4 A failed dump resumes the workload
 
-`errSourceLeftSuspended` today makes the caller replace the source pods: correct when the GPU state cannot be
-brought back, but it should be rare. The resume path after a rolled-back dump will be reproduced (§3) and its
-failure fixed before cluster-wide opt-in is turned on again. Until the cause is known this section is a requirement,
-not a design.
+Not done. A dump that fails can leave the GPU workload suspended (`errSourceLeftSuspended`), and the caller then
+replaces the source pods. That should be rare; the cause of the failed resume after a rolled-back dump is not yet
+known, so this section is a requirement, not a design.
+
+### 2.5 What the preflight can find, it finds before the freeze
+
+The capture preflight blocks a capture whose processes hold RDMA devices, and one where a process holds an MPTCP
+socket (it reads every socket's protocol through `pidfd_getfd`, on a duplicate it closes), naming the process, so
+the instance is not frozen for a capture these would fail. Not guaranteed: when no socket's protocol can be read, the
+preflight only warns (`socketScan.findings`), and an undetected MPTCP socket still fails the dump after the freeze. Capturing such processes is tracked in #2926.
+
+A block every pod of the configuration would hit (today only an MPTCP socket) is recorded as a failed capture of
+the current bundle (`configurationRefusal` in `internal/agent/capture_preflight.go`, `recordRefusal` in
+`criu_group.go`), with `reason` starting with `preflight:` and `source` naming the refused leader. As nothing was
+frozen, the refusal spends no capture attempt (the claim's count is given back). Blocks that can clear (a pod
+restarted after an agent upgrade, RDMA devices released, a companion opted in) only skip the capture.
+
+A refusal is of the namespace it refused, told by the namespace's UID, and of the bundle that refused it: the
+record holds `refused.<namespace UID>=<bundle>/<write token>` for each namespace refused (`refusedIn`, `isRefusal` in
+`criu_fallback.go`). What the preflight found may belong to one deployment only: a companion admitted by an older
+webhook, before it injected `GODEBUG=multipathtcp=0`, holds MPTCP sockets that the same companion admitted after the
+fix does not. A namespace deleted and recreated under its old name has a new UID, so it is decided afresh.
+
+| Pod or instance of | Falls back (2.2) | Its capture claims the record |
+| --- | --- | --- |
+| the refused namespace (same UID) | yes, under the refusing bundle | no, under the refusing bundle (no retry loop) |
+| another namespace (a later deployment of the same function version, or the name recreated) | no | yes, whatever attempts are left; the preflight runs again |
+| any namespace, after a new bundle | no, while attempts remain (2.2) | yes, while attempts remain |
+
+So a recorded refusal suppresses later preflights of its namespace (by UID) under its bundle (`groupRecaptures`
+reads the record as not to be captured again there). A block that is not recorded (one that can clear, such as RDMA
+devices still held) suppresses nothing: the namespace's next instance admitted for CRIU is preflighted again. When
+an instance of another namespace is refused too, its namespace is added to the record beside the earlier ones (the
+record is taken over in one compare-and-swap that keeps their `refused.*` entries of the current bundle), and it then
+falls back. Namespaces
+whose new leaders alternate do not displace each other's refusal. Entries of an older bundle are dropped when a
+refusal is next recorded. Records written before refusals were keyed by namespace UID (`state=failed`, reason
+`preflight: ...`, no `refused.*` entry) refuse no namespace: each is preflighted again once. A failure of a capture
+that froze the instance (any other `reason`) is unchanged: every namespace falls back under its bundle.
+
+Nothing is settled on an error. When the namespace's UID cannot be read for the configuration's record, or the
+refusal or one of its aliases cannot be written, the capture is left to be tried again (`captureGroup` returns retry) rather than its leader decided: an
+unwritten refusal would leave the configuration admitted for CRIU and not falling back. An alias that already exists
+and cannot be read counts as unwritten: it may still lead a member's configuration to an older record. The retry
+finds a refusal already written and writes only what is missing. That includes a refusal whose write reply and
+readback were both lost. The retry finds the record refusing the namespace, with this agent's token on it, and
+observes it then (its `NvsnapCaptureRefused` event and refused-capture summary, once). The leader is not settled
+while the refusal's aliases are unwritten. In the webhook, a namespace whose UID cannot be read is not taken
+for another: it falls back on the record (the cachedir always serves).
+
+The refusal is of the namespace the preflight ran in: its UID is read before the preflight, and the refusal is written
+under that UID only if the namespace still has it. A namespace deleted, or recreated under its name, while the
+preflight ran gets no refusal; its own instance is preflighted. A write whose reply is lost (an ambiguous error) may
+have committed: the record is read again, and a refusal there carrying this agent's write token is its own, so it is
+observed once (the `CaptureRefused` count and the `NvsnapCaptureRefused` event) and the leader settles. The token
+stays the same across tries until the refusal is observed, so a later try recognises an earlier one's write. If the
+re-read fails too, the leader is retried; a retry that the record check ends before the refusal is reached does not
+observe it (the record already makes the namespace fall back).
 
 ### 2.6 A workload that fails under the gpushare library
 
 The gpushare library (`libnvsnap_gpushare.so`) is preloaded into every GPU container of a CRIU cluster. A fault in it
-takes the workload down before it serves, and the agent never sees a capture to fail (a vLLM engine
-with the NIXL connector crashed in the library at startup).
+takes the workload down before it serves, so the agent never sees a capture to fail.
 
-The agent on each node watches the GPU pods it runs that carry the library. When a pod's GPU container has
-terminated with a failure (exit code not 0, or a signal) twice, and the agent has not seen the pod Ready, it:
+The agent on each node watches its GPU pods that carry the library. When a pod's GPU container has terminated with a
+failure (non-zero exit or a signal) twice and the agent has not seen the pod Ready, it:
 
-1. records `state=gpushare-failed` on the configuration's group record, with the bundle version and the container's
-   last termination (reason, exit code), creating the record when there is none. A usable record (a complete CRIU
-   capture) is left alone: its pods restore and never start under the library;
-2. deletes the pod (UID precondition), so its replacement is admitted again and gets §2.2. A pod no controller
-   recreates (a bare pod, or one whose owner does not replace its pods) is left as it is: deleted, it would just be
-   gone. Its configuration's next pods still get §2.2.
+1. records `state=gpushare-failed` on the configuration's group record, with the bundle version and the last
+   termination (reason, exit code, the failure signatures of the container's termination message, and for a SIGKILL
+   that was not an OOM kill the kubelet's account from the pod's events, such as a failed liveness probe), creating
+   the record if needed. A usable record (a complete CRIU capture) is left alone. The mark keeps `gpushareEvidence`
+   too, within 16 KiB (`gpushare_evidence.go`): the last termination with its times, the shapes of the container's
+   probes and its grace period, the pod's last 20 events (Kyverno `PolicyViolation` events are left out first and
+   only counted, in `policyEventsDropped`, so they cannot push out the kubelet's and the scheduler's), and
+   `logScans`: of at most 3 containers (the lead's GPU container always, failed or not, then containers that failed,
+   then other pods' GPU containers), where the failed run's log is (namespace, pod, UID, container, restart count,
+   run) and the failure signatures it shows, never a line of it. The current run is read when it has terminated with
+   a failure, else the previous run, or the current one when the previous run's read gave no lines, and each scan's
+   `run` says which: a `previous` scan of a container that did not fail, or a `current` scan of one running again, is not the
+   failure. A container that restarted during the read has its scan marked `unverified`. A read cut short (a reset
+   stream) or failed is read again, within the budget, up to 3 reads; short of a whole read, the one with the most
+   lines is kept. A read that fails leaves its
+   `error`, an events read that fails leaves `eventsError`, and the record is written anyway. All the reads (events
+   and logs, in parallel, and the agent's own log scan in step 2) share one 5 s budget, so a hung read delays the
+   pod's replacement by 5 s at most. When the evidence is still too large, the oldest events go first, then the
+   probes, then the log scans, the GPU container's last. Captures and restores that fail keep the same evidence of
+   their instance (`captureEvidence`, `restoreEvidence`; see the runbook's "Failure evidence on the record");
+2. before it deletes the pod, logs in its own log where the failed run's log is (namespace, pod, UID, container,
+   restart count, run) and the failure signatures it shows (`logFailedRunSignatures`; the run is chosen by
+   `failedRunLog` and read by `scanFailedRun`, `gpushare_evidence.go`); and, at the first failure under the library,
+   the same of that run (`logFirstFailedRun`, `criu_fallback.go`). A log is logged once it is read whole and is the
+   run's: a read that is cut short (a reset stream), empty, failed or unverified (it may be a later run's) is read
+   again, at most `gpushareFirstLogTries` (3) times. Before the pod is replaced, the reads are
+   `gpushareFirstLogDelay` (1 s) apart, all within one evidence budget (5 s); the first failed run is read again at
+   the pod's next notifications. Short of a whole read, the best part read of the run (the most lines; never an
+   unverified read) is logged at Warn ("part of it: no read was whole"). A first failed run still to be read stays
+   pending when the container fails again: it is read as the previous run while the kubelet keeps it, and given up
+   ("is gone"), its best part logged, once a later restart drops it;
+3. deletes the pod (UID precondition), so its replacement is admitted again and gets 2.2. A pod no controller
+   recreates is left as it is; its configuration's next pods still get 2.2.
 
-- A workload that fails for a reason of its own (a bad argument, a dependency not up yet) is also marked. When a
-  pod of a marked configuration, admitted without the library, fails twice the same way, the mark is cleared: the
-  library was not the cause, and the next pod gets it again.
-- The mark is per bundle version: a new agent version (a library fix) gives the library one more try.
-- "Not seen Ready" is the agent's memory of the pods it watched; an agent restarted between a pod's Ready and two
-  crashes of it could mark it. The second rule above undoes such a mark.
+- A workload that fails for its own reason is also marked. When a pod of a marked configuration, admitted without the
+  library, fails twice the same way, the mark is cleared and the next pod gets the library again. This also undoes a
+  wrong mark from an agent restarted between a pod's Ready and two crashes ("not seen Ready" is the agent's memory).
+  The record then also keeps that pod's evidence as `fallbackEvidence` (same shape and bounds as `gpushareEvidence`),
+  beside the mark's.
+- The mark is per bundle version: a new agent version gives the library one more try.
 - `criuGroupRecaptures` treats `gpushare-failed` like `failed`: no CRIU capture under the same bundle.
 
-### 2.7 The cachedir capture over the bedrock peer
+No tenant text leaves the agent (`tenant_text.go`). A workload's log, its termination message, the output its probes
+quote into events, and its probes' paths, commands and headers can hold a credential of any shape, so the agent keeps
+only what it derives from them:
 
-The capture is per rank, by the agent on the rank's node:
+- failure signatures: the IDs of a fixed catalogue in code (`failureCatalogue`: CUDA errors, Xids, NCCL errors,
+  Python exception classes, process and environment failures, probe failures), each with how many lines showed it;
+- a pointer to the log, so that it can be read with `kubectl logs` while the pod exists;
+- of an event, its reason, type, count, times and container, and the signatures of its message; never the message
+  itself, not even a kubelet template (a `Pulling` message carries the image reference, which may hold a token);
+- of a probe, its kind, handler, port and timings.
 
-- a pod annotated `nvsnap.io/fallback-cache` that has been Ready for the warm-up (60 s) and whose cachedir tree has
-  stopped changing is captured once per rank: the agent claims the rank in the record `nvsnap-cachedir-<key>`
-  (compare-and-swap, so of two pods of one rank one is captured), copies the pod's cachedir emptyDir to
-  `<checkpoint dir>/cachedir-<key>-<n>/tree`, writes a manifest of its files and sizes, directories and symbolic
-  links last, registers it in the catalog as a checkpoint held by its node, and records the rank complete. The pod
-  can write its cachedir while it is copied, so the agent reads it through an `os.Root`; its links are kept in the
-  manifest only, never made in the directory the peers serve;
-- the capture is the checkpoint directory's like any CRIU checkpoint: the node's bedrock-peer serve pods serve it,
-  and `EnsureLocal` fetches it the way it fetches a checkpoint (rails for a large one, the HTTP peers for a small
-  one). `EnsureLocal` takes the cachedir manifest as a capture's completion, as it takes CRIU's `inventory.img`.
+The log is read (its last 2000 lines, a line scanned by its first 64 KiB; the scan stops at 64 MiB and says the
+read was cut: the server's `LimitBytes` would cut the end, where a failure says why) by `scanTenantLog` only, which
+checks the pod's UID before and after the read. An agent scans at most 2 logs at once (`tenantLogScans`); a scan
+that finds no slot by its deadline is skipped and logged as `scan skipped: busy`. The scan of a previous run, read
+through to lines with no restart during the read, is kept 10 minutes by the pod's UID, the container, its live
+restart count and the run, so the evidence and the agent's log of one failure read its log once. A current run's
+scan is not kept (its log grows, and the kubelet picks it by a status the API may not show yet), and a current run
+that ended with no container ID is marked unverified. `sink_guard_test.go` fails the build on any other reader,
+on a derived type made outside its constructor, and on a termination's or event's message read outside
+`tenant_text.go`.
 
-The restore, for a rank whose capture is complete:
+### 2.7 The cachedir capture over the nvstor peer
 
-- the webhook mounts the capture's directory on the node, `<checkpoint dir>/cachedir-<key>-<n>`, read-only, and a
-  per-capture ready directory beside it, and adds an init container that waits for the ready marker, then copies
-  the tree into the pod's cachedir (the model too, when it is there) and makes the manifest's links in it;
-- the agent on the node the pod is scheduled to fetches the capture (`EnsureLocal`) and writes the ready marker; the
-  capturing node writes it when the capture completes;
-- past a deadline (15 minutes) without the marker, the init container copies nothing and the engine starts as it
-  would have, compiling.
+Capture, per rank, by the agent on the rank's node (`considerFallbackCapture`): a pod annotated
+`nvsnap.io/fallback-reason`, and not `nvsnap.io/fallback-capture`, that has been Ready for
+the warm-up (60 s) and whose cachedir has stopped changing is captured once per rank. The agent claims the rank in the
+record `nvsnap-cachedir-<key>` (compare-and-swap, so of two pods of one rank one is captured), copies the cachedir to
+`<checkpoint dir>/cachedir-<key>-<n>/tree`, writes a manifest of files and sizes (directories and symbolic links
+last), registers it in the catalog as a checkpoint held by its node (only with a catalog URL configured), and records the
+rank complete. A failed registration is logged and the rank is still recorded complete; other nodes then cannot fetch
+the capture, and a pod there waits for it before starting without it (`captureFallbackRank`). The pod can write
+its cachedir during the copy, so the agent reads it through an `os.Root`; links live only in the manifest, never in
+the directory the peers serve. The record keeps each rank's capture generation (`gen.<n>`, the digest of its
+manifest). The cachedir is read only from a pod that mounts the volume whole at the cachedir, with nothing mounted
+under it that is not a view of the same subtree (`rootfsonly.Unshadowed`, the one pod-level rule, also used by the
+election and the webhook's seed). A manifest the seed would refuse (`cachedirlayout.CheckManifest`, the one
+artifact-level rule: a compile cache that is itself a link, an unclean path, an entry under a link) is not recorded,
+published, served or installed.
 
-The pod mounts only its capture and its marker directory, never the checkpoint directory. No new process, port or
-pod: the serve pods and the fetches are the ones CRIU restores use. Captures no record names are retired by the
-checkpoint reaper like an instance capture no record names.
+The capture is served and fetched like any CRIU checkpoint: the node's nvstor-peer serve pods serve it, and
+`EnsureLocal` fetches it (rails for a large one, HTTP peers for a small one), taking the manifest as completion as it
+takes CRIU's `inventory.img`. A fetch brings only the generation the record names: it asks peers for that generation
+(a peer holding another answers 409), refuses a manifest of another, and installs the staged copy only if the record,
+read again under the capture's directory lock (which the writer holds while it writes), still names its generation.
+A complete generation the record names is never replaced by a download of one it no longer names. A held copy of a superseded generation loses its ready marker and is
+fetched again; while the record names no generation (the rank is being captured again), a node withdraws its marker.
+
+The generation the record names, read at admission, is the only gate of a seed. The webhook passes it to the seed
+(`--generation`); with no generation recorded, or a record it cannot read, the pod gets no seed and starts cold. A rank
+recorded complete with no generation is captured again by its next pod. The
+ready marker holds the generation it marks, and the helper seeds only when the marker and the manifest's digest are
+both that generation; a marker alone never decides. The capturer records the generation before it marks the capture
+ready, and a capture whose rank was taken over meanwhile is never marked and leaves the node. What it records and marks
+is the generation it wrote, carried from its write, never read back from the directory: a fetch may install another
+there between the write and the record, and then the capturer marks nothing and its rank is released for a recapture.
+Every marker the agent writes is of a generation carried from the act that put it there (the write, or the install of
+a fetch checked against the record), and a directory that holds another is not marked.
+
+An error from a write of the rank record is not a "no": the API server may have committed a write whose reply was lost.
+Every write of the record (the claim, the record complete, the release of a claim, and the release of a capture judged
+unusable) goes through `writeCachedirRecord`, which settles such a write by reading the record back, with bounded
+retries and a backoff (six attempts, 0.5 s doubling to 8 s; unmeasured). A conflict, another rank's write to the
+shared record, is not an error: it is read and written again on its own budget (64, each after up to 20 ms). The write landed when the record holds what
+it wrote (a release: the rank no longer holds this claim), is written again when the rank is still this writer's, and
+was taken over otherwise. A capturer whose record write is still unknown after the bound keeps its capture unmarked
+and asks again every minute until the write settles: landed, it is marked; taken over, it is dropped. Meanwhile a pod
+on its node admitted with the generation has it marked through the held path (`publishHeldCachedir`), which marks only
+the generation the record names. A claim whose write stays unknown captures nothing; a claim that did land goes stale
+(30 min) and is claimed again. A claim carries a token of its own (`claim.N`, random per claim): the claim in the
+record is this one's only when it holds that token, whatever the API answered. A write can be committed and still be
+answered with a conflict (client-go sends a PUT answered 5xx with Retry-After again, and the retry meets the first
+one's commit), so the answers never decide it. A write that runs out of its conflict budget reads the record once more
+first: the last conflict may have been committed (`TestCachedirLastConflictCommittedIsOurs`). A conflict counts as a
+write that may have landed, and a record read as absent right after such a write is read once more before it is
+believed (`TestSweepCachedirRecordWritesUnderFaults`). A claim whose token is
+still not in the record is not there: the pod is asked again on its next event (`cachedirClaimAgain`). The end of a
+capture (complete or released) names the claim's token too: a delayed end of an earlier claim never writes through a
+later claim of the same rank, even one of the same node (`TestCachedirDelayedEndNeverWritesThroughALaterClaim`). `TestCachedirConflictStormEndsWithEveryRankComplete`
+runs 128 ranks against a compare-and-swap fake and ends with every rank complete.
+
+The held path decides on the record as read under the directory lock, as the install does: a record read before the
+lock may be stale. When the directory holds the generation first read, that read decides and the record is not read
+again: if the record moved meanwhile, the node keeps or writes a marker of a generation the record no longer names until
+its next read. That marker never decides what a pod seeds: a pod seeds only the generation it was admitted with
+(`--generation`). When the directory holds another generation than the one first read, the record is read again under
+the lock. If it now names the generation held (this node recaptured and marked it meanwhile), that one is published
+and keeps its marker. If it names another or none, the marker is withdrawn. If it cannot be read, the marker is left as
+it is.
+
+Restore, for a rank whose capture is complete:
+
+- the webhook mounts `<checkpoint dir>/cachedir-<key>-<n>` read-only, plus a per-capture ready directory, and adds an
+  init container that waits for the ready marker and seeds the capture into the pod's cachedir as a generation (below).
+  The init container mounts the cachedir exactly as the app mounts it (the same volume and `subPath`), and only when
+  that volume is an `emptyDir` of the pod (the one the admission adds, judged by its source, or the pod's own), the
+  agent's own trust rule (`emptyDirTree`). An app mount it cannot match (read-only, `subPathExpr`, more than one,
+  or with a mount under it that is not a view of the same subtree), and any other volume (a claim, a generic
+  ephemeral volume, whose class can put every replica's claim in one shared directory, a host path, NFS) gets no
+  seed, and the pod starts cold (`cachedirWriteMount`): a seed of a shared cachedir would switch `current` under
+  another replica's running engine and remove the generation it reads. Capture is unchanged;
+- the agent on the pod's node fetches the capture (`EnsureLocal`) and writes the marker; the capturing node writes it
+  once the rank record names the capture's generation;
+- past 15 minutes without a marker of the pod's generation, the init container copies nothing and the engine starts
+  and compiles as usual. A marker of another generation that stays 30 seconds ends the wait at once: the agent
+  withdraws a marker the record no longer names when it starts the pod's fetch, so one that stays is of a generation
+  nobody is replacing (the record moved on after the pod's admission). The 30 seconds are not measured on a cluster.
+
+The pod mounts only its capture and marker directory, never the checkpoint directory. No new process, port or pod.
+The checkpoint reaper retires captures no record names.
+
+The seed (`cmd/nvsnap-helper/seed.go`) never changes what the engine reads file by file. It builds a new generation
+in a private directory and switches to it with one rename. It writes only through directory descriptors
+(`copy.go`): each path is opened from `/` one name at a time, never following a link (`openat2` with
+`RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS` where the kernel has it); files are made `O_EXCL|O_NOFOLLOW` in a private copy
+directory, owner, mode and times are set through the open descriptor, each entry is moved with `renameat` between
+directory descriptors and checked again after the move, and the whole generation is checked once more before it
+becomes current. An entry found not to be the one written after its move (another writer renamed over it, or swapped
+the copy before the move) fails the copy and is left as it is, out of the seed's index: a name check cannot prove, at an
+unlink, that the name is the helper's, so the helper never unlinks by name what it cannot prove it owns. A link planted on any of these paths while the seed runs is refused, never followed:
+
+The seed changes the owner or mode only of an inode it made in this run, recorded through the inode's own
+descriptor: a file written in the copy directory and renamed into place, a directory or link made there and moved
+to the name (a directory only to a free name, `RENAME_NOREPLACE`), a directory a generation seed made in its own
+tree. An entry at a name before the seed is not the helper's: a pre-existing directory is merged into and keeps its
+owner and mode, a pre-existing file or link at a copied name is replaced by rename with the seed's new inode, and the
+merge seed's root (the kubelet's directory) keeps its mode, `--keep-owners` included. Every mode is given through the
+descriptor of the entry made, before it is moved to its name, never to an entry found by name afterwards: a file that
+later takes the name or the inode number of a copy keeps its mode. Without `--keep-owners` the copy is opened to every
+user (the restoring engine's user is not part of the capture's key): directories 0777, files readable by all and
+writable only by their owner. A file only its owner may read keeps its mode: the compile caches and the Hugging Face
+cache write theirs readable by all (umask), and a tool writes a secret owner-only. A credential is kept out of a capture by the capture's credential check and by its
+credential-file list (`cachedirlayout.CredentialFile`). It excludes login files such as `.netrc`, `.npmrc` and the
+Hugging Face `token` and `stored_tokens` at an HF home, plus whole login directories such as `.ssh`, `.config`,
+`.kube`, `.aws` and `.docker` at any depth. Every seed omits them. A generation whose manifest lists one is refused.
+
+The rootfs watcher shares the model subtree too. Only known model and cache paths may point into it
+(`cachedirPathSafe` in `internal/webhook/cachedir.go`). A working directory, HOME, config location or unrecognized
+env name pointing there disables cachedir injection. The webhook drops unsafe entries from operator templates.
+A custom `MODEL_PATH` under the model subtree and arbitrary names on private mounts are supported.
+Admission and both capture checks apply the same rule to the paths they can resolve.
+
+The agent also resolves known login paths (`CachedirLoginPaths`) inside each live container's root.
+It checks the launcher's available environment and the running process's environment. A private home can
+contain a symlink into a shared volume. The agent checks the mount ID of the target without reading its
+contents. An absent login file or one on a separate private mount is allowed. If the kernel or security
+profile prevents the lookup with `openat2` or the mount ID check with `statx`, the agent refuses the capture.
+
+Keep login files on private mounts. The checks cannot recover a removed alias, a launcher's erased secret
+that the agent cannot read, or an arbitrary credential filename outside the known paths. Existing captures
+keep their contents.
+
+```text
+<cachedir>/.nvsnap-seed/                      the helper's; refused if a link, another owner's, or writable by others
+<cachedir>/.nvsnap-seed/gen-<16 hex>/         made with mkdirat 0700; opened 0755 only when whole
+    tree/<compile cache>/...                  the copy, the manifest's links, every compile cache directory
+    .nvsnap-seeded                            the index of the tree's files
+    source                                    the capture it is of (marker identity, manifest digest)
+<cachedir>/.nvsnap-seed/current -> gen-<hex>  symlinkat under a random name, then renameat over current
+<cachedir>/<compile cache> -> ../.nvsnap-seed/current/tree/<compile cache>   made once, never rewritten
+```
+
+A compile cache is a path of `cachedirlayout.CompileDirs` (`cache/torchinductor`, `cache/.triton/cache`,
+`cache/.cache/vllm`, `cache/.nv/ComputeCache`): the env points there, and the helper makes each the link above once
+a `current` exists. A compile cache path that is already something else (the engine's own directory after a cold
+start, a link elsewhere) is left alone and that cache starts cold; if all of them are, nothing is seeded. The seed of
+the capture `current` is already of (same marker and manifest) does nothing, so a restarted init container keeps what the engine added. A capture is seeded only with its manifest and its ready marker, which tells two captures of one listing apart.
+
+Every step's crash leaves a consistent `current`: before the rename the old one (or none), after it the new one, both
+whole and synced; a generation that never became current, and a pointer left unrenamed, are removed by name by the
+next seed and never read. Other generations are removed only after a sync of the generation root succeeds, so
+the one a power loss could bring back as `current` is never removed first. The copied `tree` must be a directory of
+the generation, never a link. A manifest the generation cannot hold as it is (another format, an unclean path, a name
+past NAME_MAX, an entry outside the compile caches, a link at or above a compile cache, an entry under a link) is
+refused, and so is a manifest over 64 MiB, read with a cap. A seed the helper refuses leaves `current` as it was.
+
+A captured link means what the kernel resolved it to at capture: one rule, `cachedirlayout.ResolveLink`. The agent
+walks each link on the live cachedir, from where the link is, as the kernel does: a link on the way is followed from
+where it is, and `..` applies to where the walk has got to, never to the text. The manifest records the cachedir's
+path in the engine (`root`) and the absolute place each link resolved to (`resolved`). The seed writes that place
+(`cachedirlayout.SeedLinkTarget`):
+
+- a place in the cachedir is written under the seed's cachedir path; inside a compile cache that is the consumer path,
+  a link into `current`, so it reaches the seeded copy; when that consumer is the engine's own (left by a cold
+  start), it reads the engine's file there, never the generation's copy
+  (`TestGenSeedLinkIntoAnOwnedCacheReadsTheEnginesFile`);
+- a place outside the cachedir keeps its absolute path;
+- a walk that fails (a missing entry, a file with more path after it, a loop) is written as the place it failed at
+  followed by what was left, so the read fails the same way;
+- a walk that leaves the volume keeps what was left as it is, for the kernel to walk outside as it did at capture.
+
+A link of the triton `plugin.py -> ../../runtime/plugin.py` kind, put there by an earlier initializer, keeps reading
+that file. `TestS4RandomLinkGraphsReadTheSameAfterTheSeed` checks 500 random link graphs: every compile cache entry
+reads the same after the seed as in the capture pod, or fails with the same errno.
+
+Every link is flattened this way, a chain inside a compile cache included: the seed is a snapshot of what each link
+meant at capture, not of its text. So `loader.so -> current.so -> version1.so` is seeded as `loader.so` naming the
+copy of `version1.so`. An engine that later switches `current.so` (a library rotation) switches `current.so` only;
+`loader.so` keeps naming version 1 until the engine rewrites it too. Decided after the external review of 63c0ec0e4:
+keeping in-cache chains as text would need a second walk of the manifest to prove each text still means the same
+place, and the snapshot rule is the one S4 checks. Each of the 500 random graphs also holds such a chain at random
+depths; after the seed `current.so` is rotated, `current.so` reads version 2 and `loader.so` reads version 1.
+
+### 2.8 GPU drivers CRIU cannot serve on
+
+**Problem.** A driver older than 610 cannot restore multicast (NVLS) objects: tensor-parallel engines on NVSwitch
+systems fail at `remap` ([GPUSHARE.md](GPUSHARE.md#requirements-and-limits)). Nothing checked the driver, so on such
+a cluster each configuration would spend up to three captures, each with a failed restore and a cold start, before
+2.2 fell it back. And the group record key named no driver, so a capture could be restored under another one.
+
+**Design** (`internal/agent/driver_gate.go`):
+
+- **Each agent reports its node's driver.** At start it reads the major from `/proc/driver/nvidia/version` (else the
+  node's `nvidia.com/cuda.driver.major` label) and stamps it on its own pod as `nvsnap.io/driver-major`
+  (`reportDriver`, tried again every 30 s until done). A GPU node whose driver is not loaded yet (the agent can
+  start before the GPU operator) keeps trying; only a node without GPUs reports none.
+- **Admission goes by every GPU node.** The webhook does not know the node a pod will run on, so the agent answering
+  it reads every agent pod's report, and its own node's driver (`clusterDriver`, cached a minute; a failed read keeps
+  the last view and is tried again after the minute). CRIU serves only when every report names
+  the same major, at least `agent.criuMinDriverMajor` (`--criu-min-driver-major`, default 610). Otherwise
+  (`driverGate`):
+  - a GPU pod falls back to the cachedir with reason `driver`, with or without a record (`criuFallbackFor`), and
+    without the gpushare library;
+  - no capture is restored, so a companion starts cold (`lookupCRIUGroupFor`);
+  - a pod admitted before the drivers changed is not captured (`considerGroupCapture`, and again in
+    `captureGroup` with the read its keys are made from), and its capture hold is released;
+  - the checkpoint reaper keeps the cachedir records these pods are seeded from, which have no group record.
+- **The key names the driver.** With one major reported, the group record key is made with it
+  (`criuGroupKeyDriver`; the tenant scope is unchanged) and the record keeps it (`driver`). A capture is never
+  restored under another major: after a driver upgrade every configuration is captured once more. The trust check
+  takes the record's driver as well as the cluster's (`groupKeyRefusal`), so a placeholder admitted just before a
+  change is not refused, which would leave it waiting. On its node the restore does not run when the node's driver is
+  not the record's (`driverMismatch`): the pod is replaced, as for a checkpoint that could not be fetched, without
+  counting against the capture, and its replacement is admitted under the drivers as they are now. A group restore
+  checks every rank's node before it starts (`groupDriverMismatch`), by the driver the node's agent stamps on its pod
+  (this node's own for the leader): one rank on another driver ends the restore as not run, every pod of the instance
+  is replaced, and the checkpoints are kept. A node whose agent reports no driver is not refused.
+- **No reports, no change.** With no agent reporting (an older agent build), keys and decisions are as before.
+
+**Limits.**
+
+- One node on another major turns CRIU off for the whole cluster, though most pods would land on nodes it could
+  serve. Pinning restores to nodes of the capture's driver (node affinity) would keep it on, at the risk of pods
+  pending when those nodes are full; not done.
+- Rolling out this change, or a driver upgrade, makes every configuration's records unreachable: their keys name no
+  driver, or the old one. Each configuration is captured once more, and its old records and captures are retired by
+  the reaper.
+- Pods restored outside group records (the lone-pod catalog path) are keyed by driver already
+  (`checkpointstore.HashInput.CUDADriverMajor`), but not held to the minimum.
 
 ## 3. Status
 
-Done (unit tested): 2.1 (`agentBundle` in the record), 2.3, 2.5. Done (unit tested, not yet on a cluster): 2.2, 2.6, 2.7.
-Not done: 2.4 (why the worker's resume failed after the others' abort).
+Done (unit tested): 2.1, 2.3, 2.5. Done (unit tested, not yet on a cluster): 2.2, 2.6, 2.7, 2.8. Not done: 2.4.
 
 ## 4. Tests
 
-- Unit: one attempt per bundle version (a failed record blocks a second attempt; a new bundle version allows one);
-  the webhook's method choice for each record state; the record holds every member's error and is bounded.
-- Reproduction on the test cluster: a single-node, 4-GPU Dynamo vLLM function with the frontend in the worker pod,
-  plus etcd and NATS, opted in by function id; capture it, find the post-dump action's failure, and check the
-  workload resumes.
-- Conformance gate: a scenario whose CRIU capture is made to fail (a post-dump action that exits 1): the workload
-  keeps serving without being replaced, the record says `failed` with every member's error, and the next pod is
-  admitted with the cachedir capture.
+- Seed (`cmd/nvsnap-helper`): the helper killed (SIGKILL) at each of its twelve steps, from an empty cachedir and over
+  an earlier generation, then restarted with the capture withdrawn and with it ready, leaves one whole generation
+  current (`seed_kill_test.go`); planted links on every shared path are never followed, oversized and sparse files
+  are refused unread, and bad manifests are refused whole (`seed_gen_test.go`, `seed_review_test.go`). A link
+  swapped in by another process at each of the writer's twelve check points (`atWriterCheck`), for each kind of
+  swap (also a relative link, a `/proc/self/root` link, a FIFO and a socket), is refused and nothing outside the
+  cachedir changes (`seed_race_test.go`, `seed_race_kinds_test.go`, `seed_s1_test.go`); every write reachable from
+  the seed goes through a descriptor (`seed_guard_test.go`, an AST check); a link reads after the seed what the
+  kernel read at capture, for the reviewer's cases through the real capture and helper and for 500 random link
+  graphs (`s4_repro_test.go`, `seed_links_test.go`, `internal/agent/s4_links_test.go`).
+- One rule per level: each pod-level site reaches `rootfsonly.Unshadowed` and each artifact-level site reaches
+  `cachedirlayout.CheckManifest` (`s2_guard_test.go` in `internal/agent`, `internal/webhook`, `internal/rootfsonly`;
+  `internal/siteguard`). A capture whose compile cache is a link is refused (`s2_repro_test.go`).
+- Generation: a fetch brings only the recorded generation, and a peer lists only the one asked for
+  (`internal/agent/s3_repro_test.go`). The seed's gate is the generation of admission: a superseded marker during a
+  recapture, a takeover between the capture's write and its record, a fetch installed between them, and an API
+  timeout at admission each end with the pod cold or seeded from its admitted generation only, checked on disk and
+  through the real helper (`internal/agent/s3_gate_test.go`). A record write committed with its reply lost, one
+  failed and not committed, one committed and then taken over, and one whose read-back fails past the bound are
+  settled by reading the record back, at each write of the record (`internal/agent/s3_record_write_test.go`). A marker
+  of another generation that stays ends the
+  seed's wait after the grace, not the deadline (`cmd/nvsnap-helper/main_test.go`).
 
-- Unit: the webhook's fallback lookup for each record state and bundle; a fallback pod gets the cachedir mutations
-  and, for `gpushare-failed`, no library; the agent marks a configuration after two failed starts of a pod that was
-  never Ready, and not for a pod that was Ready; the rails fetch of a prefix, its sources from the manifest and its
-  completeness check.
-- Conformance gate, two scenarios: a workload that exits at start when the library is loaded (marked, readmitted
-  without it, captured with cachedir, its next pod on another node restored from the cache over the bedrock peer);
-  and `mptcp1`, whose CRIU capture is refused, now expected to fall back to the cachedir capture.
+- Unit: one attempt per bundle version; a preflight refusal, legacy records included, falls back only in its
+  namespace, is retried by another namespace and not by its own, and spends no attempt
+  (`preflight_refusal_test.go`), while a frozen capture's failure still falls back everywhere; the webhook's fallback lookup and method choice for each record state and
+  bundle; a fallback pod gets the cachedir mutations and, for `gpushare-failed`, no library; the record holds every
+  member's error and is bounded; the agent marks a configuration after two failed starts of a never-Ready pod, not
+  of a Ready one; the rails fetch of a prefix, its sources from the manifest and its completeness check. The driver
+  gate (`driver_gate_test.go`): the driver line of each kernel module form, the gate for no, one, an old and mixed
+  majors, the agents' reports read and cached, an agent stamping only its own pod, the key, admission and lookup
+  under each, the record's driver in the trust check, the capture skipped; a `driver` fallback pod has no library
+  and no capture hold.
+- Conformance gate: a CRIU capture made to fail (a post-dump action that exits 1) leaves the workload serving without
+  replacement, the record `failed` with every member's error, and the next pod admitted with the cachedir capture; a
+  workload that exits at start under the library is marked, readmitted without it, captured with cachedir, and its
+  next pod on another node restored from the cache over the nvstor peer; `mptcp1`, whose CRIU capture is refused,
+  falls back to the cachedir capture.
 
-## 5. Not in this proposal
+## 5. Not in this design
 
-- Cluster-wide opt-in (`criuCaptureOptIn: [{label: function-id}]`) stays off until §2.4 is fixed and the gate's
+- Cluster-wide opt-in (`criuCaptureOptIn: [{label: function-id}]`) stays off until 2.4 is fixed and the gate's
   failure scenario passes.
+
+## 6. Known follow-ups
+
+From the review of b3fc0b64b; none changes what a seed reports before its commit.
+
+- A failed fsync of the generation root after the flip is reported as seeded: the rename is the commit, and the rule
+  (never report success for a write that did not land) applies before the commit; the previous generation stays
+  until a sync succeeds.
+- A failed fsync of `current` after the consumer link is made prints "starts cold" while the link exists: the link
+  names a complete generation, so the engine reads a whole cache either way; only the message is wrong.
+- `mkdirsOpen` ignores `fchmod` errors: a directory the seed created stays owned by the seed's user,
+  so a non-root engine fails its own write and recompiles; it never reads a wrong file.
+- A walk that leaves the volume through a link the capture cannot read, comes back into a compile cache and climbs
+  out of it with `..`, climbs out of the generation tree after the seed: the agent cannot read outside the volume to
+  see the walk (not tested: no such link has been seen in an engine cache).
+- `siteguard.Unreached` proves a site calls the predicate, not that the decision uses its result: the per-site tests
+  check the decision; a data-flow check is out of scope for an AST guard.
+- `cachedirSource` (capture) judges every container and `cachedirMount` (seed) only the main one: a sidecar that
+  mounts the cachedir whole with a mount under it leaves its rank cold, never seeded wrong.

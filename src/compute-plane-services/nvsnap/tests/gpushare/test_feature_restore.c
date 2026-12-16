@@ -72,14 +72,14 @@ static void setup(const char *f, struct st *t, CUdevice dev)
         int numa = 0;
         CK(cuDeviceGetAttribute(&numa, CU_DEVICE_ATTRIBUTE_HOST_NUMA_ID, dev));
         CUmemAllocationProp p = { .type = CU_MEM_ALLOCATION_TYPE_PINNED,
-                                  .location = { CU_MEM_LOCATION_TYPE_HOST_NUMA, numa } };
+                                  .location = { .type = CU_MEM_LOCATION_TYPE_HOST_NUMA, .id = numa } };
         size_t g;
         CK(cuMemGetAllocationGranularity(&g, &p, CU_MEM_ALLOC_GRANULARITY_MINIMUM));
         CK(cuMemCreate(&t->mh, SIZE, &p, 0));
         CK(cuMemAddressReserve(&t->d, SIZE, g, 0, 0));
         CK(cuMemMap(t->d, SIZE, 0, t->mh, 0));
-        CUmemAccessDesc a[2] = { { { CU_MEM_LOCATION_TYPE_DEVICE, dev }, CU_MEM_ACCESS_FLAGS_PROT_READWRITE },
-                                 { { CU_MEM_LOCATION_TYPE_HOST_NUMA, numa }, CU_MEM_ACCESS_FLAGS_PROT_READWRITE } };
+        CUmemAccessDesc a[2] = { { { .type = CU_MEM_LOCATION_TYPE_DEVICE, .id = dev }, CU_MEM_ACCESS_FLAGS_PROT_READWRITE },
+                                 { { .type = CU_MEM_LOCATION_TYPE_HOST_NUMA, .id = numa }, CU_MEM_ACCESS_FLAGS_PROT_READWRITE } };
         CK(cuMemSetAccess(t->d, SIZE, a, 2));
         t->prop = p;
         memcpy(t->acc, a, sizeof(a));
@@ -87,7 +87,7 @@ static void setup(const char *f, struct st *t, CUdevice dev)
     } else if (!strncmp(f, "vmm", 3) || !strncmp(f, "fabric", 6)) {
         int fab = !strncmp(f, "fabric", 6);
         CUmemAllocationProp p = { .type = CU_MEM_ALLOCATION_TYPE_PINNED,
-                                  .location = { CU_MEM_LOCATION_TYPE_DEVICE, dev },
+                                  .location = { .type = CU_MEM_LOCATION_TYPE_DEVICE, .id = dev },
                                   .requestedHandleTypes = fab ? CU_MEM_HANDLE_TYPE_FABRIC
                                                               : CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR };
         size_t g;
@@ -95,7 +95,7 @@ static void setup(const char *f, struct st *t, CUdevice dev)
         CK(cuMemCreate(&t->mh, SIZE, &p, 0));
         CK(cuMemAddressReserve(&t->d, SIZE, g, 0, 0));
         CK(cuMemMap(t->d, SIZE, 0, t->mh, 0));
-        CUmemAccessDesc a = { { CU_MEM_LOCATION_TYPE_DEVICE, dev }, CU_MEM_ACCESS_FLAGS_PROT_READWRITE };
+        CUmemAccessDesc a = { { .type = CU_MEM_LOCATION_TYPE_DEVICE, .id = dev }, CU_MEM_ACCESS_FLAGS_PROT_READWRITE };
         CK(cuMemSetAccess(t->d, SIZE, &a, 1));
         if (strstr(f, "peer")) {
             CUcontext cur, pc;
@@ -160,11 +160,11 @@ static int mcast(void)
         }
     }
     for (int d = 0; d < n; d++) {
-        CUmemAllocationProp p = { .type = CU_MEM_ALLOCATION_TYPE_PINNED, .location = { CU_MEM_LOCATION_TYPE_DEVICE, d },
+        CUmemAllocationProp p = { .type = CU_MEM_ALLOCATION_TYPE_PINNED, .location = { .type = CU_MEM_LOCATION_TYPE_DEVICE, .id = d },
                                   .requestedHandleTypes = ht };
         CK(cuMemCreate(&uc[d], g, &p, 0));
         CK(cuMulticastBindMem(mc, 0, uc[d], 0, g, 0));
-        a[d] = (CUmemAccessDesc){ { CU_MEM_LOCATION_TYPE_DEVICE, d }, CU_MEM_ACCESS_FLAGS_PROT_READWRITE };
+        a[d] = (CUmemAccessDesc){ { .type = CU_MEM_LOCATION_TYPE_DEVICE, .id = d }, CU_MEM_ACCESS_FLAGS_PROT_READWRITE };
     }
     CK(cuMemAddressReserve(&va, g, g, 0, 0));
     CK(cuMemMap(va, g, 0, mc, 0));

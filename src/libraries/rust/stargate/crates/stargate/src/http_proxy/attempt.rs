@@ -22,7 +22,7 @@ use axum::response::Response;
 use stargate_protocol::tunnel_contract::{
     HEADER_INFERENCE_SERVER_ID as HEADER_CHOSEN_INFERENCE_SERVER_ID, HEADER_STARGATE_ERROR_CODE,
     HEADER_STARGATE_RETRY_REASON, HEADER_STARGATE_RETRYABLE, RETRY_REASON_LOCAL_CONNECT_FAILURE,
-    RETRY_REASON_MODEL_GENERATION_UNAVAILABLE,
+    RETRY_REASON_MODEL_GENERATION_UNAVAILABLE, RETRY_REASON_UPSTREAM_OVERLOADED,
 };
 use tracing::{Instrument, Span, field, info, warn};
 
@@ -32,7 +32,8 @@ use super::ProxyAppState;
 use super::retry::{
     FinalRetryDisposition, RetryDecision, UpstreamRetry, decide_proxy_error_retry,
     decide_upstream_response_retry, header_str, is_internal_capacity_rejection,
-    retry_budget_has_remaining, should_release_queue_mismatch_reservation,
+    is_model_server_error_reason, retry_budget_has_remaining,
+    should_release_queue_mismatch_reservation,
 };
 use super::routing::overloaded_response;
 use super::run::{ProxyRequestRun, SelectedClusterRun};
@@ -59,6 +60,7 @@ pub(super) struct ProxyAttemptCounters {
     pub(super) attempt: u32,
     connect_retries: u32,
     request_retries: u32,
+    has_non_overload_retry: bool,
 }
 
 pub(super) enum ProxyAttemptOutcome {
@@ -248,6 +250,13 @@ impl ProxyRequestRun<'_> {
             }
             RetryDecision::Retry(retry) => retry,
         };
+        if let UpstreamRetry::AlternateCluster(reason) = &retry
+            && is_model_server_error_reason(reason)
+            && !self.has_untried_cluster(&chosen.cluster_id).await
+        {
+            let disposition = FinalRetryDisposition::Exhausted(reason.clone());
+            return finish_attempt(self, chosen, disposition, Ok(upstream));
+        }
         let (outcome, retry_reason, message) = match retry {
             UpstreamRetry::AlternateBackend(reason) => (
                 ProxyAttemptOutcome::RetryAlternateBackend(chosen.inference_server_id.clone()),
@@ -261,6 +270,9 @@ impl ProxyRequestRun<'_> {
             ),
         };
         self.attempt_counters.request_retries += 1;
+        if retry_reason != RETRY_REASON_UPSTREAM_OVERLOADED {
+            self.attempt_counters.has_non_overload_retry = true;
+        }
         self.record_retry(&retry_reason);
         warn!(
             inference_server_id = %chosen.inference_server_id,
@@ -310,6 +322,7 @@ fn record_proxy_attempt_start(
     chosen: &RoutedInferenceServerSnapshot,
 ) {
     info!(
+        request_id = %run.request.request_inputs.request_id,
         routing_key = ?run.request.request_inputs.target.routing_key,
         model_id = %run.model_id(),
         input_tokens = run.request.request_inputs.input_tokens,
@@ -398,10 +411,20 @@ fn finish_attempt(
     if let Some(retry_reason) = disposition.retry_reason() {
         Span::current().record("proxy.retry_reason", retry_reason);
     }
+    // When every instance this request tried was overloaded, the client gets
+    // the router's overload answer, as for an overloaded single backend.
+    let every_attempt_overloaded = matches!(disposition, FinalRetryDisposition::Exhausted(_))
+        && !run.attempt_counters.has_non_overload_retry
+        && upstream.as_ref().is_ok_and(|response| {
+            header_str(&response.headers, HEADER_STARGATE_RETRY_REASON)
+                == Some(RETRY_REASON_UPSTREAM_OVERLOADED)
+        });
     let upstream = match disposition {
         FinalRetryDisposition::PassThrough | FinalRetryDisposition::ReplayIncomplete(_) => upstream,
         FinalRetryDisposition::AmbiguousDelivery => {
-            metrics.proxy_ambiguous_delivery_total().inc();
+            metrics
+                .proxy_ambiguous_delivery_total(run.routing_key(), run.model_id())
+                .inc();
             upstream
         }
         FinalRetryDisposition::Exhausted(retry_reason) => {
@@ -412,9 +435,10 @@ fn finish_attempt(
         }
         FinalRetryDisposition::PayloadTooLarge(_) => Err(StatusCode::PAYLOAD_TOO_LARGE),
     };
-    let capacity_rejected = upstream
-        .as_ref()
-        .is_ok_and(|response| is_internal_capacity_rejection(response.status, &response.headers));
+    let capacity_rejected = every_attempt_overloaded
+        || upstream.as_ref().is_ok_and(|response| {
+            is_internal_capacity_rejection(response.status, &response.headers)
+        });
     let status = if capacity_rejected {
         StatusCode::SERVICE_UNAVAILABLE
     } else {
@@ -598,10 +622,11 @@ mod tests {
     use super::super::request::{ProxyRequestInputs, parse_proxy_request_inputs};
     use super::super::retry::ReplayableRequestBody;
     use super::super::run::PreparedProxyRequest;
-    use super::super::test_support::test_proxy_app_state;
+    use super::super::test_support::{CapturedLogs, test_proxy_app_state};
     use crate::load_balancer::LoadBalancerCandidateChoice;
     use crate::routing_state::{
-        RegistrationIdentity, RoutingTargetKey, StargateState, test_registration_generation,
+        RegistrationIdentity, RoutedClusterSnapshot, RoutingTargetKey, RoutingTargetSnapshot,
+        StargateState, test_registration_generation,
     };
 
     fn chat_request_inputs(target: RoutingTargetKey) -> ProxyRequestInputs {
@@ -612,6 +637,86 @@ mod tests {
         let mut inputs = parse_proxy_request_inputs(&headers).unwrap();
         inputs.target = target;
         inputs
+    }
+
+    fn test_attempt_backend() -> RoutedInferenceServerSnapshot {
+        RoutedInferenceServerSnapshot {
+            registration: test_registration_generation(RegistrationIdentity {
+                inference_server_id: "backend-a".to_string(),
+                cluster_id: "cluster-a".to_string(),
+                inference_server_url: "quic://127.0.0.1:5000".to_string(),
+                routing_key: None,
+                reverse_tunnel: false,
+            }),
+            cluster_id: "cluster-a".to_string(),
+            inference_server_id: "backend-a".to_string(),
+            inference_server_url: "quic://127.0.0.1:5000".to_string(),
+            stats: ModelStats::default(),
+            rtt: Duration::from_millis(1),
+            snapshot_updated_at: Instant::now(),
+            update_received_at: Instant::now(),
+            status: InferenceServerStatus::Active,
+            reverse_tunnel: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn proxy_attempt_start_logs_request_id_at_info() {
+        let app = test_proxy_app_state();
+        let target = RoutingTargetKey::new(None, "model-a");
+        let resolution = app
+            .lb_router
+            .resolve_algorithm_override(&target.model_id, None)
+            .unwrap();
+        let chosen = test_attempt_backend();
+        let selected = SelectedClusterRun::new(
+            RoutingTargetSnapshot::for_test(vec![RoutedClusterSnapshot {
+                cluster_id: chosen.cluster_id.clone(),
+                stats: chosen.stats.clone(),
+                rtt: chosen.rtt,
+                snapshot_updated_at: chosen.snapshot_updated_at,
+                status: chosen.status,
+                active_backend_count: 1,
+            }]),
+            resolution.selection(LoadBalancerCandidateChoice::with_rank_depth_1(0)),
+            0,
+        );
+        let request = PreparedProxyRequest {
+            lb_resolution: resolution,
+            request_inputs: chat_request_inputs(target),
+            endpoint_name: "chat_completions",
+            method: Method::POST,
+            path_and_query: "/v1/chat/completions".to_string(),
+            forwarded_headers: HeaderMap::new(),
+            retry_deadline: None,
+            request_start: Instant::now(),
+            replay_body: ReplayableRequestBody::new(&HeaderMap::new(), Body::empty(), 1024)
+                .unwrap(),
+        };
+        let run = ProxyRequestRun::new(&app, request);
+        let logs = CapturedLogs::default();
+        let writer = logs.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::INFO)
+            .with_writer(move || writer.clone())
+            .finish();
+
+        tracing::subscriber::with_default(subscriber, || {
+            record_proxy_attempt_start(&run, &selected, &chosen);
+        });
+
+        let output = logs.contents();
+        assert!(
+            output.lines().any(|line| {
+                line.contains("INFO")
+                    && line.contains("proxying request")
+                    && line
+                        .split_whitespace()
+                        .any(|field| field == "request_id=req-1")
+            }),
+            "expected the proxy attempt INFO event to include request_id=req-1, got {output}"
+        );
     }
 
     #[test]
@@ -829,7 +934,16 @@ mod tests {
         status: StatusCode,
         headers: HeaderMap,
     ) -> ProxyAttemptOutcome {
-        let app = test_proxy_app_state();
+        finish_response_on(&test_proxy_app_state(), false, disposition, status, headers)
+    }
+
+    fn finish_response_on(
+        app: &ProxyAppState,
+        has_non_overload_retry: bool,
+        disposition: FinalRetryDisposition,
+        status: StatusCode,
+        headers: HeaderMap,
+    ) -> ProxyAttemptOutcome {
         let target = RoutingTargetKey::new(None, "model-a");
         let request = PreparedProxyRequest {
             lb_resolution: app
@@ -857,25 +971,9 @@ mod tests {
             replay_body: ReplayableRequestBody::new(&HeaderMap::new(), Body::empty(), 1024)
                 .unwrap(),
         };
-        let run = ProxyRequestRun::new(&app, request);
-        let chosen = RoutedInferenceServerSnapshot {
-            registration: test_registration_generation(RegistrationIdentity {
-                inference_server_id: "backend-a".to_string(),
-                cluster_id: "cluster-a".to_string(),
-                inference_server_url: "quic://127.0.0.1:5000".to_string(),
-                routing_key: None,
-                reverse_tunnel: false,
-            }),
-            cluster_id: "cluster-a".to_string(),
-            inference_server_id: "backend-a".to_string(),
-            inference_server_url: "quic://127.0.0.1:5000".to_string(),
-            stats: ModelStats::default(),
-            rtt: Duration::from_millis(1),
-            snapshot_updated_at: Instant::now(),
-            update_received_at: Instant::now(),
-            status: InferenceServerStatus::Active,
-            reverse_tunnel: false,
-        };
+        let mut run = ProxyRequestRun::new(app, request);
+        run.attempt_counters.has_non_overload_retry = has_non_overload_retry;
+        let chosen = test_attempt_backend();
         finish_attempt(
             &run,
             &chosen,
@@ -1064,5 +1162,56 @@ mod tests {
         };
         assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
         assert!(!response.headers().contains_key(HEADER_STARGATE_ERROR_CODE));
+    }
+
+    #[tokio::test]
+    async fn exhausted_model_server_errors_answer_by_what_the_request_tried() {
+        // (label, status and retry reason of the last response, whether an
+        // earlier attempt failed another way, client status, client error code)
+        #[rustfmt::skip] // one case per line
+        let cases = [
+            ("every_attempt_overloaded", 529, "upstream_overloaded", false, 503, Some("overloaded_error")),
+            ("overloaded_after_another_error", 529, "upstream_overloaded", true, 529, None),
+            ("unavailable", 503, "upstream_unavailable", false, 503, None),
+            ("model_unregistered", 404, "upstream_model_unregistered", false, 404, None),
+        ];
+        for (label, status, reason, has_non_overload_retry, client_status, error_code) in cases {
+            let app = test_proxy_app_state();
+            let headers = HeaderMap::from_iter([
+                (
+                    HeaderName::from_static(HEADER_STARGATE_RETRYABLE),
+                    HeaderValue::from_static("true"),
+                ),
+                (
+                    HeaderName::from_static(HEADER_STARGATE_RETRY_REASON),
+                    HeaderValue::from_static(reason),
+                ),
+            ]);
+            let ProxyAttemptOutcome::ReturnFinal(response) = finish_response_on(
+                &app,
+                has_non_overload_retry,
+                FinalRetryDisposition::Exhausted(reason.to_string()),
+                StatusCode::from_u16(status).unwrap(),
+                headers,
+            ) else {
+                panic!("{label}: expected a final response")
+            };
+            assert_eq!(response.status().as_u16(), client_status, "{label}");
+            assert_eq!(
+                response
+                    .headers()
+                    .get(HEADER_STARGATE_ERROR_CODE)
+                    .map(|code| code.to_str().unwrap()),
+                error_code,
+                "{label}"
+            );
+            assert_eq!(
+                app.metrics
+                    .proxy_retry_exhausted_total(None, "model-a", reason)
+                    .get(),
+                1,
+                "{label}"
+            );
+        }
     }
 }

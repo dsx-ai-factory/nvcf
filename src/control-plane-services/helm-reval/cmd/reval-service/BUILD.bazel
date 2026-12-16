@@ -44,6 +44,7 @@ go_oci_image(
     base = "@distroless_go",
     binary = ":reval-service",
     binary_path = "/usr/bin/reval-service",
+    extra_layers = ["//src/control-plane-services/helm-reval:notice_layer"],
     tags = ["nvcf-helm-reval-api"],
     user = "1000:1000",
     visibility = ["//visibility:public"],

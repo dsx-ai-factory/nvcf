@@ -44,10 +44,12 @@ const vanityRouteNotFoundError = "Error: failed to invoke function: API error 40
 
 func registerNVCFCLISteps(ctx *godog.ScenarioContext, sc *ScenarioContext) {
 	ctx.Step(`^I use NVCF CLI config "([^"]*)"$`, sc.iUseNVCFCLIConfig)
+	ctx.Step(`^I successfully initialize the NVCF CLI$`, sc.iSuccessfullyInitializeNVCFCLI)
 	ctx.Step(`^I successfully create function "([^"]*)" from image "([^"]*)" with CLI options:$`, sc.iSuccessfullyCreateFunction)
 	ctx.Step(`^I successfully create function "([^"]*)" from Helm chart "([^"]*)" with CLI options:$`, sc.iSuccessfullyCreateHelmFunction)
 	ctx.Step(`^I successfully deploy the function selected by NVCF CLI with options:$`, sc.iSuccessfullyDeploySelectedFunction)
 	ctx.Step(`^I successfully generate an Event Ledger API key with CLI options:$`, sc.iSuccessfullyGenerateEventLedgerAPIKey)
+	ctx.Step(`^I successfully generate an ICMS API key with CLI options:$`, sc.iSuccessfullyGenerateICMSAPIKey)
 	ctx.Step(`^I successfully generate a task API key with CLI options:$`, sc.iSuccessfullyGenerateTaskAPIKey)
 	ctx.Step(`^I successfully create task "([^"]*)" from image "([^"]*)" with CLI options:$`, sc.iSuccessfullyCreateTask)
 	ctx.Step(`^the task selected by NVCF CLI should reach status "([^"]*)" within "([^"]*)" seconds, polling every "([^"]*)" seconds$`, sc.selectedTaskShouldReachStatus)
@@ -102,8 +104,19 @@ func (sc *ScenarioContext) iSuccessfullyGenerateEventLedgerAPIKey(ctx context.Co
 	return sc.generateAPIKey(ctx, "event-ledger", table)
 }
 
+func (sc *ScenarioContext) iSuccessfullyGenerateICMSAPIKey(ctx context.Context, table *godog.Table) error {
+	return sc.generateAPIKey(ctx, "icms", table)
+}
+
 func (sc *ScenarioContext) iSuccessfullyGenerateTaskAPIKey(ctx context.Context, table *godog.Table) error {
 	return sc.generateAPIKey(ctx, "task", table)
+}
+
+// iSuccessfullyInitializeNVCFCLI runs init for the selected config. init prints
+// the admin token, so stdout is dropped to keep it out of the command logs; the
+// CLI saves the token in its own state.
+func (sc *ScenarioContext) iSuccessfullyInitializeNVCFCLI(ctx context.Context) error {
+	return sc.runNVCFCLISuppressingStdout(ctx, "init")
 }
 
 // generateAPIKey runs api-key generate for one service. The CLI prints the key,

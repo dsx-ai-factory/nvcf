@@ -36,6 +36,10 @@ two cases:
 - As a heartbeat when nothing has been sent for `--min-update-interval-ms`
   (default `1000`). Stargate uses this interval for registration liveness.
 
+Each update is a full snapshot, so a Stargate that falls behind gets the next
+snapshot instead of every update. Pylon reconnects a registration stream that
+gets no ack for `--registration-ack-timeout-ms` (default `60000`).
+
 Stargate routes on the most recent update plus its own pending reservations.
 Change-driven updates keep that view within the coalescing window and network
 delay of the backend's actual load, instead of up to one heartbeat behind.
@@ -186,8 +190,9 @@ window.
 Fallback input throughput counts only uncached prompt tokens when usage reports
 `cached_tokens` (Chat `prompt_tokens_details` or Responses
 `input_tokens_details`), and total prompt tokens otherwise. Chat Completions
-usage is available only when the client sets `stream_options.include_usage=true`
-or the deployment sets `--force-chat-completions-include-usage`. vLLM reports
+usage is available only when the request sets `stream_options.include_usage=true`
+or the deployment sets `--force-chat-completions-include-usage`. The LLM API
+gateway sets it on every chat request. vLLM reports
 Chat cached tokens only when started with `--enable-prompt-tokens-details`;
 vLLM Responses usage and Dynamo vLLM workers report them by default. Engines
 that report cached tokens may omit Chat details on a cache miss, so once a model
@@ -245,8 +250,10 @@ samples, so the mean dilutes one outlier sample. Lower means do not reduce it,
 and generation replacement clears it. It is absent until the first max-eligible
 mean. A backend whose fallback usage never reports cached-token details, such
 as Chat traffic without `include_usage`, or whose traffic is only near-full
-cache hits, never gets a maximum this way. Use `--do-calibration` or `--initial-input-tps` for such
-backends, because default Pulsar ranking requires a maximum (see below).
+cache hits, never gets a maximum this way. Default Pulsar falls back to the
+positive finite last mean while the aggregate maximum is absent. Use
+`--do-calibration` or `--initial-input-tps` to establish a stable maximum for
+such backends. Until then, their ranking weights can change with the mean.
 
 Pylon publishes `pylon_model_max_input_tps` when the maximum is known and removes
 the series when the model is removed or replaced with unknown maximum state.
@@ -265,14 +272,42 @@ engine cluster reports a valid maximum. Historical per-observer peaks are not
 additive. Pulsar uses maximum capacity by default; queue estimates still use
 mean capacity.
 
-Before registration, Pylon initializes each model generation from exactly one
-source. `--initial-input-tps` installs the configured value. Local calibration
+Before registration, Pylon initializes each model generation from one source.
+`--initial-input-tps` installs the configured value. Local calibration
 installs nothing: it runs an increasing request ramp until a load-step timeout,
 and those requests' exact-generation observer events build the same distribution
 used at runtime. Each calibration request starts with a unique prompt prefix, so
 it cannot hit the prefix cache. Duplicate engine events for calibration IDs are
 ignored. Pylon logs the current stats at timeout without reinjecting them.
 Later valid runtime samples continue updating either unpinned distribution.
+
+Before each model's ramp, Pylon sends rounds of `--calibration-max-concurrency`
+unobserved warm-up requests at once, at the first step's prompt size, until one
+round completes within one request's share of the first load step's timeout. A
+slow first request on a new engine then does not end the first load step. A fast
+round is a heuristic: if a round-robin frontend has more workers than a round
+has requests, a cold worker can remain. Only slow rounds repeat: an error reply
+ends the warm-up once the other requests reply, or after one load step's
+timeout. At most 4 rounds run, within
+`--bringup-warmup-timeout-ms` in total (60 seconds by default). If no round is
+fast in time, Pylon logs a warning and runs the ramp.
+`pylon_model_calibration_warmup_duration_ms` records the warm-up;
+`pylon_model_calibration_duration_ms` covers the ramp only.
+
+With both `--do-calibration` and `--initial-input-tps`, Pylon calibrates each
+model, one at a time, including models discovered later. A 429, 503, or 529
+response ends a model's ramp like a load-step timeout, and ramp requests count
+input tokens from the response `usage.prompt_tokens`. The load-step timeout
+(`--bringup-calibration-timeout-ms`) defaults to 5 seconds in this mode and to
+30 seconds with calibration alone, where a ramp that measures nothing stops
+Pylon. If those responses have no `usage.prompt_tokens`, Pylon
+logs a warning and counts prompt characters instead, as calibration alone does.
+If a model's calibration fails or measures no input rate,
+Pylon logs a warning and starts that model at the `--initial-input-tps` value.
+An unhealthy upstream still fails startup. `PYLON_DO_CALIBRATION`,
+`PYLON_BRINGUP_CALIBRATION_TIMEOUT_MS`, and `PYLON_BRINGUP_WARMUP_TIMEOUT_MS`
+set the three calibration flags from the environment; a command-line flag takes
+precedence.
 
 Labels:
 

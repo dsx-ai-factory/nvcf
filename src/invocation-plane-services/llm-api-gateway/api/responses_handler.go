@@ -20,6 +20,7 @@ package api
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -44,15 +45,12 @@ import (
 )
 
 const (
-	headerResponsesInput        = "X-Input-Tokens"
-	headerResponsesEstimate     = "X-Token-Estimate"
 	headerResponsesRequest      = "X-Request-Id"
 	headerResponsesRegion       = "X-NVCF-Target-Region"
 	headerResponsesLegacyRegion = "X-Groq-Region"
 	headerResponsesRouting      = "X-Routing-Key"
 	headerResponsesMethod       = "X-Routing-Method"
 	headerResponsesModel        = "X-Model"
-	headerResponsesAffinity     = "X-Cache-Affinity-Key"
 	headerResponsesPriority     = "X-Priority"
 
 	msgNativeResponsesNoTerminal = "responses proxy stream ended without a terminal response event"
@@ -67,7 +65,10 @@ func (h *ResponsesHandlers) CreateResponse(ec echo.Context) error {
 
 	body, err := captureRequestBody(c.Request())
 	if err != nil {
-		return echo.NewHTTPError(http.StatusBadRequest, err.Error())
+		return err
+	}
+	if err := requireJSONBody(c.Request(), body); err != nil {
+		return err
 	}
 	if err := rejectAmbiguousMembers(body, openairesponses.CreateRequest{}); err != nil {
 		return err
@@ -75,7 +76,7 @@ func (h *ResponsesHandlers) CreateResponse(ec echo.Context) error {
 
 	var request openairesponses.CreateRequest
 	if err := c.Bind(&request); err != nil {
-		return echo.NewHTTPError(http.StatusBadRequest, err.Error())
+		return requestDecodeError(err)
 	}
 
 	if err := request.Validate(); err != nil {
@@ -234,11 +235,6 @@ func (h *ResponsesHandlers) dispatchNativeResponsesRequest(
 	headers.Set(echo.HeaderContentLength, strconv.Itoa(len(body)))
 	// The gateway parses the upstream stream, so it must not arrive compressed.
 	headers.Set(echo.HeaderAcceptEncoding, "identity")
-	headers.Set(headerResponsesInput, strconv.Itoa(request.InputTokens))
-	headers.Set(
-		headerResponsesEstimate,
-		strconv.Itoa(request.InputTokens+request.MaxOutputTokens),
-	)
 	setResponsesProxyContextHeaders(headers, c.RequestContext())
 
 	resp, err := h.handlers.proxyProvider.Proxy(
@@ -285,9 +281,6 @@ func setResponsesProxyContextHeaders(headers http.Header, reqCtx *requestctx.Req
 	if reqCtx.Model != "" {
 		headers.Set(headerResponsesModel, reqCtx.Model)
 	}
-	if reqCtx.CacheAffinityKey != "" {
-		headers.Set(headerResponsesAffinity, reqCtx.CacheAffinityKey)
-	}
 	// X-Priority is gateway-owned: strip any client-supplied value from the
 	// cloned inbound headers, then set it only when a priority resolved.
 	headers.Del(headerResponsesPriority)
@@ -316,6 +309,7 @@ func (h *ResponsesHandlers) relayNativeResponsesStream(
 	if stream.terminal != nil {
 		h.recordNativeResponsesProviderTime(c, start, true)
 	}
+	h.recordNativeResponsesStreamTimes(c, start, stream, err)
 	h.finalizeNativeResponsesUsage(c, request, stream.terminal, true)
 	// A client that went away is not an upstream failure. A failed write can
 	// come before net/http cancels the request context, so check both.
@@ -434,7 +428,47 @@ func (h *ResponsesHandlers) aggregateNativeResponsesStream(
 	h.recordNativeResponsesProviderTime(c, start, false)
 	h.finalizeNativeResponsesUsage(c, request, terminalResponse, false)
 	setMultiTurnSessionResponseHeader(c)
+	if failure := failedResponseHTTPError(terminalResponse.body); failure != nil {
+		return failure
+	}
 	return c.JSONBlob(http.StatusOK, terminalResponse.body)
+}
+
+// failedResponseStatus maps the Responses error codes whose class is clear to
+// the HTTP status a non-streaming request gets. The event carries no status,
+// and other codes keep the failed response with 200.
+var failedResponseStatus = map[string]int{
+	"invalid_prompt":      http.StatusBadRequest,
+	"rate_limit_exceeded": http.StatusTooManyRequests,
+	"server_error":        http.StatusBadGateway,
+}
+
+// failedResponseHTTPError returns the error for a failed terminal response
+// whose code is in failedResponseStatus, or nil. The OpenAI SDK raises nothing
+// for a failed response with 200, so a client could take it for an empty answer.
+func failedResponseHTTPError(body json.RawMessage) error {
+	var response struct {
+		Status string `json:"status"`
+		Error  *struct {
+			Code string `json:"code"`
+		} `json:"error"`
+	}
+	if json.Unmarshal(body, &response) != nil || response.Status != "failed" || response.Error == nil {
+		return nil
+	}
+	status, ok := failedResponseStatus[response.Error.Code]
+	if !ok {
+		return nil
+	}
+	errorBody, err := json.Marshal(openAIErrorResponse{Error: openAIError{
+		Message: cmp.Or(provider.UpstreamErrorMessage(body), http.StatusText(status)),
+		Type:    openAIErrorType(status),
+		Code:    &response.Error.Code,
+	}})
+	if err != nil {
+		return echo.NewHTTPError(status, http.StatusText(status)).SetInternal(err)
+	}
+	return provider.NewUpstreamHTTPError(status, nil, errorBody)
 }
 
 // nativeResponsesTerminal is the response object carried by a terminal
@@ -443,6 +477,8 @@ func (h *ResponsesHandlers) aggregateNativeResponsesStream(
 type nativeResponsesTerminal struct {
 	body  json.RawMessage
 	usage *openairesponses.ResponseUsage
+	// failed is true when the terminal event is response.failed.
+	failed bool
 }
 
 // nativeResponsesStream is what the gateway keeps from a relayed Responses
@@ -456,6 +492,8 @@ type nativeResponsesStream struct {
 	// upstreamError is an error event that came before any terminal event. It
 	// ends the stream, and its message goes into the gateway's response.failed.
 	upstreamError *provider.UpstreamStreamError
+	// firstOutput is when the first output event (any `*.delta`) arrived.
+	firstOutput time.Time
 }
 
 // failureCause joins a read error with the upstream error event, if any, for the request log.
@@ -469,7 +507,7 @@ func (s *nativeResponsesStream) failureCause(readErr error) error {
 func (s *nativeResponsesStream) observe(block []byte) {
 	eventType, event, ok := decodeNativeResponsesSSEBlock(block)
 	if ok {
-		s.observeEvent(eventType, event)
+		s.observeEvent(eventType, event, time.Now())
 	}
 }
 
@@ -488,12 +526,15 @@ func (s *nativeResponsesStream) captureUpstreamError(eventType string, block []b
 	return true
 }
 
-func (s *nativeResponsesStream) observeEvent(eventType string, event nativeResponsesEvent) {
+func (s *nativeResponsesStream) observeEvent(eventType string, event nativeResponsesEvent, decodedAt time.Time) {
 	if sequenceNumber, err := strconv.Atoi(string(event.SequenceNumber)); err == nil {
 		s.sequenceNumber = &sequenceNumber
 	}
 	if eventType == openairesponses.EventTypeResponseCreated && len(event.Response) > 0 {
 		s.createdResponse = event.Response
+	}
+	if s.firstOutput.IsZero() && strings.HasSuffix(eventType, ".delta") {
+		s.firstOutput = decodedAt
 	}
 	if terminal := nativeResponsesTerminalFromEvent(eventType, event); terminal != nil {
 		s.terminal = terminal
@@ -519,6 +560,9 @@ func consumeNativeResponsesSSE(
 		eventBlock.Write(line)
 		if len(line) > 0 && isSSEBlankLine(line) {
 			eventType, event, ok := decodeNativeResponsesSSEBlock(eventBlock.Bytes())
+			// Read the clock before the relay, so a slow client flush is not
+			// part of first-token latency, as for chat and messages.
+			decodedAt := time.Now()
 			// An upstream error event ends the stream unrelayed: the caller reports
 			// its message in the gateway's response.failed.
 			if stream.captureUpstreamError(eventType, eventBlock.Bytes()) {
@@ -528,7 +572,7 @@ func consumeNativeResponsesSSE(
 				return stream, writeErr
 			}
 			if ok {
-				stream.observeEvent(eventType, event)
+				stream.observeEvent(eventType, event, decodedAt)
 			}
 			eventBlock.Reset()
 		}
@@ -549,6 +593,7 @@ func consumeNativeResponsesSSE(
 		if stream.captureUpstreamError(eventType, eventBlock.Bytes()) {
 			return stream, nil
 		}
+		firstOutput := stream.firstOutput
 		stream.observe(eventBlock.Bytes())
 		if stream.terminal != nil {
 			if !bytes.HasSuffix(eventBlock.Bytes(), []byte("\n")) {
@@ -557,6 +602,8 @@ func consumeNativeResponsesSSE(
 			eventBlock.WriteByte('\n')
 			return stream, stream.relay(writer, eventBlock.Bytes())
 		}
+		// The cut-off block is dropped, so it is not the client's first output.
+		stream.firstOutput = firstOutput
 	}
 	return stream, nil
 }
@@ -640,7 +687,10 @@ func nativeResponsesTerminalFromEvent(eventType string, event nativeResponsesEve
 	var response struct {
 		Usage *openairesponses.ResponseUsage `json:"usage"`
 	}
-	terminal := &nativeResponsesTerminal{body: event.Response}
+	terminal := &nativeResponsesTerminal{
+		body:   event.Response,
+		failed: eventType == openairesponses.EventTypeResponseFailed,
+	}
 	if err := json.Unmarshal(event.Response, &response); err == nil {
 		terminal.usage = response.Usage
 	}
@@ -685,6 +735,39 @@ func (h *ResponsesHandlers) recordNativeResponsesProviderTime(
 		attribute.String("stream", boolLabel(stream)),
 		telemetry.FunctionIDAttribute(requestFunctionID(c)),
 	)
+}
+
+// recordNativeResponsesStreamTimes records the stream histograms that chat and
+// Messages streams record. A stream with no output event records no first token.
+func (h *ResponsesHandlers) recordNativeResponsesStreamTimes(
+	c *GatewayContext,
+	start time.Time,
+	stream nativeResponsesStream,
+	readErr error,
+) {
+	ctx := c.UserContext()
+	functionID := telemetry.FunctionIDAttribute(requestFunctionID(c))
+	status := "success"
+	if readErr != nil || stream.terminal == nil || stream.terminal.failed {
+		status = "error"
+	}
+	telemetry.RecordWithContext(
+		ctx,
+		h.handlers.observability.streamDuration,
+		time.Since(start).Seconds(),
+		attribute.String("endpoint", responsesEndpointPath),
+		attribute.String("status", status),
+		functionID,
+	)
+	if !stream.firstOutput.IsZero() {
+		telemetry.RecordWithContext(
+			ctx,
+			h.handlers.observability.streamFirstToken,
+			stream.firstOutput.Sub(start).Seconds(),
+			attribute.String("endpoint", responsesEndpointPath),
+			functionID,
+		)
+	}
 }
 
 func chatUsageFromResponses(usage *openairesponses.ResponseUsage) *models.ChatCompletionUsage {

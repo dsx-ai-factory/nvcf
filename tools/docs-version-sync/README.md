@@ -6,16 +6,28 @@ branch-based SemVer docs editions for qualified three-stack combinations.
 
 ## Chart image settings
 
-NATS, cert-manager, OpenBao and Cassandra expose their image settings in each
-wrapper's `values.yaml`. Helm consumes the existing image keys directly. No
-inventory command, mapping file or mirror generator is required to install.
-NVCF rebuilds retain their own release provenance and versions.
+Every image source must be explicit and overridable through values. Where
+the outermost configuration lives depends on the chart class:
 
-The `thirdPartyImages` and `ownedImages` maps are a CI index of those existing
-keys. They do not duplicate image versions and are not runtime overrides.
-Change the referenced image settings with an ordinary Helm values file.
+- Stack-deployed: a released stack (one with `release-inventory.yaml`)
+  deploys the chart. The stack `base.yaml` states the default source, and
+  users override it in layered values. CI requires each indexed image
+  `registry` and `repository` in the chart `values.yaml` to be empty, and the
+  chart to fail to render until a values file supplies them.
+- Standalone: no released stack deploys the chart, so users install it
+  directly with Helm. The chart `values.yaml` is the outermost configuration,
+  so CI requires each indexed `registry` and `repository` to hold a working
+  default that a plain `helm install` uses.
 
-For example, NATS accepts renamed repositories at the existing paths:
+Charts listed as pending-fix in `chart-image-exclusions.yaml` do not comply
+yet. Tags and digests may stay in the chart; they pin the version, not the
+source.
+
+The `thirdPartyImages` and `ownedImages` maps are a CI index of the image keys.
+They do not duplicate image versions and are not runtime overrides. Change the
+referenced image settings with an ordinary Helm values file.
+
+For example, NATS takes its sources at the existing paths:
 
 ```yaml
 nats:
@@ -46,16 +58,25 @@ helm upgrade --install nats deploy/helm/nats -f /path/images.yaml
 Use repositories containing the selected versions. Image copying and artifact
 identity verification belong to release preparation. Values overrides do not
 publish or verify images. A single global registry setting does not retarget
-every chart. cert-manager supports full `repository`, `tag` and `digest`
-overrides for all five images; empty tags inherit the vendored appVersion.
-OpenBao and Cassandra accept separate `registry`, `repository` and `tag` fields.
-Their tag fields also accept `tag@sha256:digest` references.
+every chart. cert-manager takes `registry`, `repository`, `tag` and `digest`
+for all five images; when both tag and digest are empty, the image inherits
+the vendored appVersion. OpenBao and Cassandra take separate `registry`,
+`repository` and `tag` fields. Their tag fields also accept
+`tag@sha256:digest` references.
 
-CI renders defaults and ordinary overrides for all four charts, including
-hooks, init containers, injected agents and the ACME solver argument:
+CI runs the chart image checks on every tracked chart. A chart either declares
+an image index and passes, or is listed in `chart-image-exclusions.yaml`. For
+an indexed chart it checks the chart values and templates for an implicit
+image source, requires the defaults render of a stack-deployed chart to fail
+with a guard that names the values path, and renders every CI values scenario
+with ordinary overrides, including hooks, init containers, injected agents and
+the ACME solver argument. Each finding names the chart class. Classification
+runs `helmfile build` on the released stacks, so the check needs `helmfile`
+as well as `helm`:
 
 ```sh
-NVCF_IMAGE_CATALOG_E2E=1 go test -C tools/docs-version-sync -run '^TestImageCatalogCharts$' -count=1
+NVCF_IMAGE_CATALOG_E2E=1 go test -C tools/docs-version-sync -run '^TestChartImageCoverage$' -count=1
+NVCF_IMAGE_CATALOG_E2E=1 go test -C tools/docs-version-sync -run '^TestNATSAndOpenBaoChartImageGuards$' -count=1
 ```
 
 The release inventory scanner also reads indirect image settings such as the
@@ -104,6 +125,11 @@ Generated blocks live only in these four trees. The native Release Notes tab
 reads `fern/changelog/`. Existing frozen copies (`docs/<stack>-<version>/`)
 remain historical archives and are never regenerated. New editions create a
 branch, not a new source directory. See [the release and rollback workflow](../../docs/dev/docs-editions.md).
+
+The current catalog uses the `stack-package-downloads-fail-fast` renderer so
+a download or extraction failure stops the documented fail-fast shell. The
+original `stack-package-downloads` renderer retains the exact output expected
+by approved historical editions.
 
 `docs/overview/umbrella-releases.md` owns the generated `stack-package-downloads`
 block. It places each selected package in the sibling directory expected by
@@ -491,6 +517,107 @@ The dedicated umbrella validation workflow installs checksum-pinned render tools
 and requires this test. The ordinary Go suite skips rendering only when the
 tools are absent; setting the variable makes missing tools a failure. These
 isolated fixture renders do not qualify a production stack combination.
+
+## List NVCF-published artifacts
+
+List the artifacts of one stack inventory that NVCF publishes to the customer
+catalog:
+
+```bash
+go run -C tools/docs-version-sync . umbrella artifacts \
+  --inventory /tmp/selected-stack-inventories/nvcf-self-managed-stack-inventory.json
+```
+
+An artifact is NVCF-published when its repository is under
+`nvcr.io/nvidia/nvcf` or `https://helm.ngc.nvidia.com/nvidia/nvcf`, the same
+rule the documentation catalog uses. Upstream artifacts, such as images on
+`quay.io` or `docker.io`, and charts bundled in the stack by source path are
+skipped. The catalog denylist is not applied.
+
+An artifact is required when any of its inventory sources is required. A
+source without a requirement follows its release. An indirect image in a
+required release, such as a collector image passed through an environment
+variable, is optional because the inventory marks that source optional.
+
+The JSON names the stack, its version and source tag, the stack deployment
+bundle as an NGC resource, and each artifact with its sources:
+
+```json
+{
+  "schema_version": 1,
+  "stack": "self-managed",
+  "version": "1.1.9",
+  "source_tag": "deploy/stacks/self-managed/v1.1.9",
+  "bundle": {"resource": "nvidia/nvcf/nvcf-self-managed-stack", "version": "1.1.9"},
+  "artifacts": [
+    {"type": "container-image", "reference": "nvcr.io/nvidia/nvcf/nvcf-ui:1.1.2",
+     "repository": "nvcr.io/nvidia/nvcf/nvcf-ui", "name": "nvcf-ui", "version": "1.1.2",
+     "digest": "", "required": false,
+     "sources": [{"plane": "control-plane", "release": "nvcf-ui", "requirement": "optional"}]}
+  ]
+}
+```
+
+Release automation outside this repository reads this output. Adding a field
+keeps `schema_version`; changing or removing one bumps it.
+
+## Check customer availability
+
+Check that customers can pull every NVCF artifact an umbrella selects, and
+that each selected stack's deployment bundle exists:
+
+```bash
+export NGC_EXTERNAL_API_KEY=<pull-only customer account key>
+go run -C tools/docs-version-sync . umbrella availability \
+  --manifest "$PWD/deploy/releases/<version>/manifest.json" \
+  --inventories /tmp/selected-stack-inventories \
+  --mode report
+```
+
+Use the key of an account outside the `nvidia/nvcf` org with pull access
+only. An org member can pull artifacts that customers cannot. The key is read
+from the environment only and never printed.
+
+The command verifies each inventory against the manifest checksum and source
+release, then checks each NVCF artifact once across the three stacks:
+
+- Images: a pull token from `nvcr.io`, the manifest customers pull (the pinned
+  digest when the inventory has one, otherwise the tag), and the manifest of
+  each platform the index lists. The index must list both `linux/amd64` and
+  `linux/arm64/v8`, the pair the multi-platform `oci.pull` base images
+  declare. An `arm64` entry without a variant counts as `linux/arm64/v8`, as
+  containerd and Docker match it; other platforms match exactly. A
+  single-platform manifest, or an index that lacks one of the two, is
+  missing. Other platforms are allowed and read. Build attestation entries
+  are skipped.
+- Charts: a download of the chart package from the NGC Helm repository.
+- Deployment bundles: the NGC resource version, without a download. The
+  version must report upload status `UPLOAD_COMPLETE`; a version still
+  uploading is missing.
+
+Each item is available, missing, or could not check:
+
+- Missing: the catalog answered that customers cannot use it: a not-found
+  response, a valid key that received no pull grant for the repository, an
+  image without both required platforms, or a bundle whose upload is not
+  complete.
+- Could not check: a rejected key, a denied read after a pull grant, a bundle
+  response without an upload status, or a rate-limit, server, or network
+  error that persisted after three retries.
+
+The report is Markdown, ready for a workflow job summary. Each section counts
+its items as available, missing, or could not check, and lists only the
+missing and could-not-check ones, with their requirement and stacks.
+
+- `report` exits zero whatever the registry answers.
+- `enforce` exits non-zero and names each required artifact or bundle that is
+  missing or could not be checked. A missing optional artifact is a warning.
+
+Invalid input fails in both modes: an unknown mode, a missing key, a missing
+or changed inventory, or an NVCF chart in an OCI repository, which the check
+does not support yet. Publish Umbrella Release runs this command in every
+mode: `report` for validate and draft, and `enforce` before a promotion writes
+anything (see [the release procedure](../../docs/dev/umbrella-releases.md)).
 
 ## Compare release sets
 

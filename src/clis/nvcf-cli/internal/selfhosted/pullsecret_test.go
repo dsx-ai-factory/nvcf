@@ -24,6 +24,8 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -777,4 +779,32 @@ func TestNewClusterPullSecretChecker_ReadsEachClusterOncePerPoll(t *testing.T) {
 		}
 	}
 	assert.Equal(t, waited, silentCalls.Load(), "a cluster found unreachable is not waited on again within the poll")
+}
+
+func TestPullSecretCopyReportsDestinationCreateFailure(t *testing.T) {
+	cause := errors.New("fixture destination create failed")
+	kube := fake.NewSimpleClientset(dockerConfigSecret("fixture-source", "nvcf", dockerConfigBlob(t, "private.registry.test", "fixture-user", "fixture-key")))
+	kube.PrependReactor("create", "secrets", func(action ktesting.Action) (bool, runtime.Object, error) { return true, nil, cause })
+	got, note, err := resolveValidatorPullSecret(context.Background(), kube, "", "private.registry.test/org/validator:1", clusterValidatorControlPlaneRole, "runid", false, nil)
+	require.Empty(t, got)
+	require.Empty(t, note)
+	require.ErrorIs(t, err, cause)
+	require.ErrorContains(t, err, "copy pull secret")
+}
+func TestPullSecretRejectsInvalidImageAndCredentialReadFailure(t *testing.T) {
+	kube := fake.NewSimpleClientset()
+	got, note, err := resolveValidatorPullSecret(context.Background(), kube, "", "https://evil/name", clusterValidatorControlPlaneRole, "runid", false, nil)
+	require.NoError(t, err)
+	require.Empty(t, got)
+	require.Empty(t, note)
+	for _, name := range ngcAPIKeyEnvNames {
+		t.Setenv(name, "")
+	}
+	dir := t.TempDir()
+	t.Setenv("DOCKER_CONFIG", dir)
+	require.NoError(t, os.Mkdir(filepath.Join(dir, "config.json"), 0700))
+	ctx := WithRegistryCredentials(context.Background(), NewRegistryCredentials(false))
+	got, _, err = resolveValidatorPullSecret(ctx, kube, "", "registry.fixture.invalid/org/validator:1", clusterValidatorControlPlaneRole, "runid", false, nil)
+	require.Empty(t, got)
+	require.ErrorContains(t, err, "credential failed")
 }

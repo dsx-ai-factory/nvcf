@@ -19,6 +19,7 @@ package state
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -26,6 +27,10 @@ import (
 
 	"nvcf-cli/internal/logging"
 )
+
+// ErrInvalidStateFile reports a state file that was read but could not be
+// parsed. Callers can tell it apart from a file that could not be read.
+var ErrInvalidStateFile = errors.New("failed to parse state file")
 
 // SelfHostedAuth caches the admin token and the control-plane fingerprint the
 // token was minted for. Persisted alongside the rest of State so that re-runs
@@ -78,10 +83,25 @@ type State struct {
 	EventLedgerAPIKey           string    `json:"eventLedgerApiKey,omitempty"`
 	EventLedgerAPIKeyExpiration time.Time `json:"eventLedgerApiKeyExpiration,omitempty"`
 
+	// ICMS API key for cluster-group listing (issued for the ICMS audience)
+	ICMSAPIKey           string    `json:"icmsApiKey,omitempty"`
+	ICMSAPIKeyExpiration time.Time `json:"icmsApiKeyExpiration,omitempty"`
+	// ICMSAPIKeyID identifies the saved ICMS key, so deleting or revoking that
+	// key also removes it from state.
+	ICMSAPIKeyID string `json:"icmsApiKeyId,omitempty"`
+
 	// Last used endpoints and settings
 	LastBaseURL   string `json:"lastBaseUrl,omitempty"`
 	LastInvokeURL string `json:"lastInvokeUrl,omitempty"`
 	LastAccount   string `json:"lastAccount,omitempty"`
+
+	// Route each saved API key was generated for: the account plus the URLs
+	// and Host overrides the key is sent to. init keeps a key only while its
+	// binding still matches the configuration.
+	APIKeyBinding            string `json:"apiKeyBinding,omitempty"`
+	NVCTAPIKeyBinding        string `json:"nvctApiKeyBinding,omitempty"`
+	EventLedgerAPIKeyBinding string `json:"eventLedgerApiKeyBinding,omitempty"`
+	ICMSAPIKeyBinding        string `json:"icmsApiKeyBinding,omitempty"`
 
 	// Self-hosted auth cache: admin token + control-plane fingerprint.
 	// nil when no self-hosted installation has been run, or when the
@@ -153,9 +173,14 @@ func (sm *StateManager) Load() error {
 		return fmt.Errorf("failed to read state file: %w", err)
 	}
 
-	if err := json.Unmarshal(data, sm.state); err != nil {
-		return fmt.Errorf("failed to parse state file: %w", err)
+	// Decode into a fresh State so fields absent from the file, such as keys
+	// another command cleared, do not survive from an earlier Load. Copy it
+	// into the existing State so callers holding GetState() see the reload.
+	var loaded State
+	if err := json.Unmarshal(data, &loaded); err != nil {
+		return fmt.Errorf("%w: %w", ErrInvalidStateFile, err)
 	}
+	*sm.state = loaded
 
 	return nil
 }
@@ -216,6 +241,13 @@ func (sm *StateManager) SetTokens(token, apiKey string, tokenExp, apiKeyExp time
 	sm.state.APIKeyExpiration = apiKeyExp
 }
 
+// SetAdminToken replaces only the admin token and its expiration. Saved API
+// keys, their expirations, and their bindings are left as loaded.
+func (sm *StateManager) SetAdminToken(token string, expiration time.Time) {
+	sm.state.Token = token
+	sm.state.TokenExpiration = expiration
+}
+
 // ClearTokens clears authentication tokens
 func (sm *StateManager) ClearTokens() {
 	sm.state.Token = ""
@@ -226,6 +258,13 @@ func (sm *StateManager) ClearTokens() {
 	sm.state.NVCTAPIKeyExpiration = time.Time{}
 	sm.state.EventLedgerAPIKey = ""
 	sm.state.EventLedgerAPIKeyExpiration = time.Time{}
+	sm.state.ICMSAPIKey = ""
+	sm.state.ICMSAPIKeyExpiration = time.Time{}
+	sm.state.ICMSAPIKeyID = ""
+	sm.state.APIKeyBinding = ""
+	sm.state.NVCTAPIKeyBinding = ""
+	sm.state.EventLedgerAPIKeyBinding = ""
+	sm.state.ICMSAPIKeyBinding = ""
 }
 
 // SetConfig updates configuration settings
@@ -240,6 +279,23 @@ func (sm *StateManager) SetEndpoints(baseURL, invokeURL, account string) {
 	sm.state.LastBaseURL = baseURL
 	sm.state.LastInvokeURL = invokeURL
 	sm.state.LastAccount = account
+}
+
+// SetAPIKeyBindings records the route each saved API key was generated for.
+// An empty value leaves that key's binding unchanged.
+func (sm *StateManager) SetAPIKeyBindings(function, task, eventLedger, icms string) {
+	if function != "" {
+		sm.state.APIKeyBinding = function
+	}
+	if task != "" {
+		sm.state.NVCTAPIKeyBinding = task
+	}
+	if eventLedger != "" {
+		sm.state.EventLedgerAPIKeyBinding = eventLedger
+	}
+	if icms != "" {
+		sm.state.ICMSAPIKeyBinding = icms
+	}
 }
 
 // IsTokenValid checks if the current token is still valid
@@ -298,6 +354,7 @@ func (sm *StateManager) SetNVCTAPIKey(key string, expiration time.Time) {
 func (sm *StateManager) ClearNVCTAPIKey() {
 	sm.state.NVCTAPIKey = ""
 	sm.state.NVCTAPIKeyExpiration = time.Time{}
+	sm.state.NVCTAPIKeyBinding = ""
 }
 
 // HasNVCTAPIKey reports whether an NVCT API key is stored.
@@ -315,6 +372,23 @@ func (sm *StateManager) SetEventLedgerAPIKey(key string, expiration time.Time) {
 func (sm *StateManager) ClearEventLedgerAPIKey() {
 	sm.state.EventLedgerAPIKey = ""
 	sm.state.EventLedgerAPIKeyExpiration = time.Time{}
+	sm.state.EventLedgerAPIKeyBinding = ""
+}
+
+// SetICMSAPIKey stores an ICMS API key, its ID and its expiration. The ID may
+// be empty when the issuing service did not return one.
+func (sm *StateManager) SetICMSAPIKey(key, keyID string, expiration time.Time) {
+	sm.state.ICMSAPIKey = key
+	sm.state.ICMSAPIKeyID = keyID
+	sm.state.ICMSAPIKeyExpiration = expiration
+}
+
+// ClearICMSAPIKey removes the stored ICMS API key.
+func (sm *StateManager) ClearICMSAPIKey() {
+	sm.state.ICMSAPIKey = ""
+	sm.state.ICMSAPIKeyExpiration = time.Time{}
+	sm.state.ICMSAPIKeyID = ""
+	sm.state.ICMSAPIKeyBinding = ""
 }
 
 // PrintStatus prints the current state in a human-readable format

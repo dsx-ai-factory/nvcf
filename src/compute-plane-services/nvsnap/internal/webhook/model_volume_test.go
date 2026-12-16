@@ -25,6 +25,8 @@ import (
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/modelid"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/modelvolume"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/rootfsonly"
+
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
 )
 
 // The sharing keys of the fixtures: the NGC artifact the function's init
@@ -879,7 +881,7 @@ func TestModelVolume_RecentFailureLeavesPodAlone(t *testing.T) {
 	kc := fake.NewSimpleClientset()
 	m, _ := mvMutatorReader(t, modelvolume.ModeBlock, "", election.RoleFollower, kc)
 	uri := scoped("sr-fn", ngcFunctionKey)
-	if err := m.ModelVolume.RecordFailure(context.Background(), uri, "copy failed"); err != nil {
+	if err := m.ModelVolume.RecordFailure(context.Background(), uri, report.Msg("copy failed")); err != nil {
 		t.Fatal(err)
 	}
 	pod := ngcFunctionPod()
@@ -1079,18 +1081,41 @@ func TestCacheVolume_CompleteSeedsCachedir(t *testing.T) {
 	}
 }
 
+// A StatefulSet's name suffix is its pod's ordinal (its replicas are one
+// engine's ranks by default: a chart may start them as one engine from a
+// script, as kimi-k3 does), except for a StatefulSet of Dynamo workers with
+// no multi-node flag, whose replicas are independent: each is rank 0. A pod
+// of another controller is rank 0 whatever its name.
 func TestPodOrdinal(t *testing.T) {
+	sts := []metav1.OwnerReference{{Kind: "StatefulSet", Name: "mini-service-kimi-k3", Controller: ptrTrue()}}
+	rs := []metav1.OwnerReference{{Kind: "ReplicaSet", Name: "vllm-7c9f8b5d4", Controller: ptrTrue()}}
+	gpu := corev1.ResourceRequirements{Limits: corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("1")}}
+	script := []string{"/bin/bash", "/opt/kimi-k3/start.sh"}
+	dynamo := []string{"sh", "-c", "exec python3 -m dynamo.trtllm --model /m --request-plane tcp"}
+	dynamoTP := []string{"sh", "-c", "exec python3 -m dynamo.vllm --model /m --nnodes 2 --node-rank $R"}
 	for _, tc := range []struct {
-		name string
-		lbl  string
-		want int
-	}{{"mini-service-kimi-k3-7", "", 7}, {"vllm-7c9f8b5d4-x2k9q", "", 0}, {"lws-0-3", "", 3}, {"lws-0-3", "5", 5}, {"", "", 0}} {
-		p := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: tc.name}}
+		name   string
+		owners []metav1.OwnerReference
+		cmd    []string
+		lbl    string
+		want   int
+	}{
+		{"mini-service-kimi-k3-7", sts, script, "", 7},
+		{"dynamo-worker-7", sts, dynamo, "", 0},
+		{"dynamo-worker-7", sts, dynamoTP, "", 7},
+		{"vllm-7c9f8b5d4-x2k9q", rs, nil, "", 0},
+		{"worker-3", rs, script, "", 0},
+		{"lws-0-3", nil, nil, "", 0},
+		{"lws-0-3", nil, nil, "5", 5},
+		{"", nil, nil, "", 0},
+	} {
+		p := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: tc.name, OwnerReferences: tc.owners},
+			Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "engine", Command: tc.cmd, Resources: gpu}}}}
 		if tc.lbl != "" {
 			p.Labels = map[string]string{lwsWorkerIndexLabel: tc.lbl}
 		}
 		if got := podOrdinal(p); got != tc.want {
-			t.Errorf("%q/%q: %d want %d", tc.name, tc.lbl, got, tc.want)
+			t.Errorf("%q cmd=%v lbl=%q: %d want %d", tc.name, tc.cmd, tc.lbl, got, tc.want)
 		}
 	}
 }
@@ -1198,8 +1223,8 @@ func TestModelVolume_EngineNGCDownload_LaterPodReadsCapturedVolume(t *testing.T)
 // A chart that points HF_HOME at the model directory (the nemoton-3-omni
 // dynamo chart) makes transformers write trust_remote_code modules into
 // $HF_HOME/modules, which is the read-only shared volume for every
-// reader. The webhook moves that cache next to the other per-pod caches;
-// a chart that set HF_MODULES_CACHE itself is left alone.
+// reader. The webhook moves that cache into the cachedir volume, beside
+// the captured subtree; a chart that set HF_MODULES_CACHE itself is left alone.
 func TestModelVolume_HFHomeOnLanding_ModulesCacheMovedOffVolume(t *testing.T) {
 	kc := fake.NewSimpleClientset()
 	m, _ := mvMutatorReader(t, modelvolume.ModeBlock, modelvolume.ReaderPVC, election.RoleFollower, kc)
@@ -1210,7 +1235,7 @@ func TestModelVolume_HFHomeOnLanding_ModulesCacheMovedOffVolume(t *testing.T) {
 		t.Fatal(err)
 	}
 	v := viewMV(pod, patches)
-	if v.env["HF_MODULES_CACHE"] != "/opt/nvsnap/cache/hf_modules" {
+	if v.env["HF_MODULES_CACHE"] != "/opt/nvsnap/hf_modules" {
 		t.Errorf("HF_MODULES_CACHE must leave the read-only landing, got %q (env %v)", v.env["HF_MODULES_CACHE"], v.env)
 	}
 	if v.env["HF_HOME"] != "" {
@@ -1249,8 +1274,8 @@ func TestModelVolume_DefaultHFCache_PinsHFHomeToLanding(t *testing.T) {
 		t.Fatal(err)
 	}
 	v := viewMV(pod, patches)
-	if v.env["HOME"] != "/opt/nvsnap/cache" {
-		t.Fatalf("precondition: HOME is moved to the cachedir, got %q (env %v)", v.env["HOME"], v.env)
+	if v.env["HOME"] != "" {
+		t.Fatalf("HOME must not be moved to the cachedir, got %q (env %v)", v.env["HOME"], v.env)
 	}
 	if v.env["HF_HOME"] != modelid.NVSnapHFHome {
 		t.Errorf("HF_HOME must pin the cache to the mounted model, got %q (env %v)", v.env["HF_HOME"], v.env)
@@ -1274,7 +1299,7 @@ func TestModelVolume_DefaultHFCache_PinsHFHomeToLanding(t *testing.T) {
 	if !mounted {
 		t.Errorf("the model is not mounted at %s", modelid.NVSnapHFHome)
 	}
-	if v.env["HF_MODULES_CACHE"] != "/opt/nvsnap/cache/hf_modules" {
+	if v.env["HF_MODULES_CACHE"] != "/opt/nvsnap/hf_modules" {
 		t.Errorf("a pinned HF_HOME is on the read-only landing; HF_MODULES_CACHE must leave it, got %q", v.env["HF_MODULES_CACHE"])
 	}
 

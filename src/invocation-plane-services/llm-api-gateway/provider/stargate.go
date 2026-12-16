@@ -82,6 +82,12 @@ const (
 	headerStargateLastClusterID = "X-Stargate-Last-Cluster-Id"
 )
 
+// errStargateRedirect fails a request that Stargate answers with a redirect.
+// Stargate never redirects, so a redirect came from further upstream, and
+// following it would send the request, with its routing headers, to an
+// address the gateway does not trust.
+var errStargateRedirect = errors.New("stargate answered with a redirect; redirects are not followed")
+
 type StargateProvider struct {
 	baseURL                 *url.URL
 	client                  *http.Client
@@ -118,16 +124,90 @@ func NewStargateProvider(cfg config.StargateConfig) (*StargateProvider, error) {
 
 	return &StargateProvider{
 		baseURL: parsed,
-		client: &http.Client{Transport: otelhttp.NewTransport(
-			transport,
-			otelhttp.WithSpanNameFormatter(func(_ string, _ *http.Request) string {
-				return "llm-api-gateway.upstream." + upstreamName
-			}),
-		)},
+		client: &http.Client{
+			// rejectRedirectTransport fails a 3xx before the client parses
+			// its Location, so no Location reaches an error or a log.
+			Transport: rejectRedirectTransport{next: otelhttp.NewTransport(
+				transport,
+				otelhttp.WithSpanNameFormatter(func(_ string, _ *http.Request) string {
+					return "llm-api-gateway.upstream." + upstreamName
+				}),
+			)},
+			// Second layer behind rejectRedirectTransport. Fail instead of
+			// returning the 3xx (http.ErrUseLastResponse): Proxy relays
+			// response headers, so a returned redirect would hand its
+			// Location to the caller. net/http always sets req.Response to
+			// the redirect here. See also do.
+			CheckRedirect: func(req *http.Request, _ []*http.Request) error {
+				return redirectStatusError(req.Response.StatusCode)
+			},
+		},
 		requestTimeout:          cfg.RequestTimeout,
 		upstreamRequestsTotal:   telemetry.UpstreamRequestsTotal(),
 		upstreamRequestDuration: telemetry.UpstreamRequestDuration(),
 	}, nil
+}
+
+// do sends a request to Stargate and fails on any redirect status.
+// rejectRedirectTransport already fails every 3xx; the checks here back it
+// up. Without that transport the client would return a 307 or 308 unfollowed
+// when the request body cannot be replayed, and any 3xx without a Location.
+func (p *StargateProvider) do(req *http.Request) (*http.Response, error) {
+	resp, err := p.client.Do(req)
+	if err != nil {
+		// A refused redirect comes back as a *url.Error naming the redirect
+		// target, which can carry credentials or tokens. Return the
+		// URL-free cause so it never reaches logs or callers.
+		var urlErr *url.Error
+		if errors.As(err, &urlErr) && errors.Is(urlErr.Err, errStargateRedirect) {
+			return nil, urlErr.Err
+		}
+		return nil, err
+	}
+	if resp.StatusCode >= http.StatusMultipleChoices && resp.StatusCode < http.StatusBadRequest {
+		_ = resp.Body.Close()
+		return nil, redirectStatusError(resp.StatusCode)
+	}
+	return resp, nil
+}
+
+// rejectRedirectTransport turns any 3xx response into an error. The client
+// parses Location before CheckRedirect runs, and quotes a Location it cannot
+// parse in its error, so the rejection has to happen here, below the client.
+// CheckRedirect and the status check in do remain as a second layer.
+type rejectRedirectTransport struct {
+	next http.RoundTripper
+}
+
+func (t rejectRedirectTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := t.next.RoundTrip(req)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode >= http.StatusMultipleChoices && resp.StatusCode < http.StatusBadRequest {
+		_ = resp.Body.Close()
+		return nil, redirectStatusError(resp.StatusCode)
+	}
+	return resp, nil
+}
+
+// redirectError reports a refused redirect by status only, never by
+// Location. It matches errStargateRedirect, and carries the status so
+// recordUpstreamRequest can record it.
+type redirectError struct {
+	status int
+}
+
+func (e *redirectError) Error() string {
+	return fmt.Sprintf("%s: status %d", errStargateRedirect, e.status)
+}
+
+func (e *redirectError) Unwrap() error {
+	return errStargateRedirect
+}
+
+func redirectStatusError(status int) error {
+	return &redirectError{status: status}
 }
 
 // SetLastClusterTracker enables last-cluster hints. Call it before serving
@@ -172,7 +252,7 @@ func (p *StargateProvider) Complete(
 
 	requestCtx, cancel := p.requestContext(ctx)
 	start := time.Now()
-	resp, err := p.client.Do(outbound.WithContext(requestCtx))
+	resp, err := p.do(outbound.WithContext(requestCtx))
 	if err != nil {
 		cancel()
 		p.recordUpstreamRequest(ctx, reqCtx, start, 0, err)
@@ -216,7 +296,7 @@ func (p *StargateProvider) Stream(
 
 	requestCtx, cancel := p.requestContext(ctx)
 	start := time.Now()
-	resp, err := p.client.Do(outbound.WithContext(requestCtx))
+	resp, err := p.do(outbound.WithContext(requestCtx))
 	if err != nil {
 		cancel()
 		p.recordUpstreamRequest(ctx, reqCtx, start, 0, err)
@@ -254,6 +334,13 @@ func (p *StargateProvider) recordUpstreamRequest(
 	statusCode int,
 	err error,
 ) {
+	// A refused redirect leaves no response. Record its 3xx, not 0, so it
+	// does not look like a connection failure.
+	var redirect *redirectError
+	if statusCode == 0 && errors.As(err, &redirect) {
+		statusCode = redirect.status
+	}
+
 	result := "success"
 	if err != nil || statusCode >= http.StatusBadRequest || statusCode == 0 {
 		result = "error"
@@ -288,7 +375,7 @@ func (p *StargateProvider) recordUpstreamRequest(
 		Str("upstream_status", status).
 		Dur("duration", time.Since(start))
 	if err != nil {
-		log = log.Err(err)
+		log = log.Err(TelemetryError(err))
 	}
 	if reqCtx != nil {
 		log = log.
@@ -348,9 +435,6 @@ func (p *StargateProvider) newOutboundRequest(
 	if reqCtx.Priority != nil {
 		req.Header.Set(headerPriority, strconv.FormatUint(uint64(*reqCtx.Priority), 10))
 	}
-	if bearerToken := reqCtx.BearerToken; bearerToken != "" {
-		req.Header.Set(headerAuthorization, "Bearer "+bearerToken)
-	}
 
 	model := effectiveModel(reqCtx, request)
 	if model != "" {
@@ -406,14 +490,11 @@ func (p *StargateProvider) Proxy(
 	if request.Header != nil {
 		outbound.Header = request.Header.Clone()
 	}
+	// Handlers may clone every client header, and a client control value would
+	// override the gateway's estimate or routing, or make Stargate answer 400.
+	removeStargateControlHeaders(outbound.Header)
 	decisionRoute := isDecisionPath(request.Path)
 	if decisionRoute {
-		// Decision routes clone every client header. Stargate control headers
-		// are gateway-owned there: a client value would override the estimate
-		// or make Stargate answer with a bare 400.
-		for _, name := range stargateControlHeaders {
-			outbound.Header.Del(name)
-		}
 		// Ask for an uncompressed response so the gateway can read the
 		// reported usage, as Messages does.
 		outbound.Header.Set("Accept-Encoding", "identity")
@@ -455,34 +536,24 @@ func (p *StargateProvider) Proxy(
 		if reqCtx.Model != "" {
 			outbound.Header.Set(headerModel, reqCtx.Model)
 		}
-		if bearerToken := reqCtx.BearerToken; bearerToken != "" {
-			outbound.Header.Set(headerAuthorization, "Bearer "+bearerToken)
-		}
 	}
-	// Caller credentials authorize NVCF, never the Messages or decision model
-	// server. Enforce this before Stargate so Pylon workers that forward
-	// Authorization cannot leak them.
-	if stripsCallerCredentials(request.Path) {
-		for _, name := range callerCredentialHeaders {
-			outbound.Header.Del(name)
-		}
+	// Caller credentials authorize NVCF, never the model server. Remove them on
+	// every route before Stargate, because Pylon forwards request headers to
+	// the model server.
+	for _, name := range callerCredentialHeaders {
+		outbound.Header.Del(name)
 	}
 
+	// Stargate requires X-Input-Tokens on every route.
+	inputTokens, tokenEstimate := request.InputTokens, request.TokenEstimate
 	if decisionRoute {
-		// Stargate requires X-Input-Tokens, so send at least 1.
-		outbound.Header.Set(headerInputTokens, strconv.Itoa(max(1, request.InputTokens)))
-		outbound.Header.Set(headerTokenEstimate, strconv.Itoa(max(1, request.TokenEstimate)))
-	} else {
-		if request.InputTokens > 0 {
-			outbound.Header.Set(headerInputTokens, strconv.Itoa(request.InputTokens))
-		}
-		if request.TokenEstimate > 0 {
-			outbound.Header.Set(headerTokenEstimate, strconv.Itoa(request.TokenEstimate))
-		}
+		inputTokens, tokenEstimate = max(1, inputTokens), max(1, tokenEstimate)
 	}
+	outbound.Header.Set(headerInputTokens, strconv.Itoa(inputTokens))
+	outbound.Header.Set(headerTokenEstimate, strconv.Itoa(tokenEstimate))
 
 	start := time.Now()
-	resp, err := p.client.Do(outbound)
+	resp, err := p.do(outbound)
 	if err != nil {
 		cancel()
 		p.recordUpstreamRequest(ctx, reqCtx, start, 0, err)
@@ -502,21 +573,42 @@ func (p *StargateProvider) Proxy(
 var callerCredentialHeaders = []string{headerAuthorization, "X-Api-Key", "Proxy-Authorization", "Cookie"}
 
 // stargateControlHeaders are request headers Stargate reads to admit and
-// route a request.
+// route a request, outside its X-Stargate-* control namespace.
 var stargateControlHeaders = []string{
 	"X-Max-Wait-Ms", "X-Request-Slo-Ms", headerCacheAffinityKey, headerInputTokens, headerTokenEstimate,
+}
+
+const stargateControlHeaderPrefix = "X-Stargate-"
+
+// removeStargateControlHeaders deletes stargateControlHeaders and every
+// X-Stargate-* header, which Stargate treats as its own control metadata.
+// It matches in any letter case, because a key set directly in the map skips
+// canonical form.
+func removeStargateControlHeaders(header http.Header) {
+	for name := range header {
+		if isStargateControlHeader(name) {
+			delete(header, name)
+		}
+	}
+}
+
+func isStargateControlHeader(name string) bool {
+	if len(name) >= len(stargateControlHeaderPrefix) &&
+		strings.EqualFold(name[:len(stargateControlHeaderPrefix)], stargateControlHeaderPrefix) {
+		return true
+	}
+	for _, control := range stargateControlHeaders {
+		if strings.EqualFold(name, control) {
+			return true
+		}
+	}
+	return false
 }
 
 // isDecisionPath reports whether path is a decision route, which forwards
 // every client header and body member.
 func isDecisionPath(path string) bool {
 	return path == "/v1/decisions" || path == "/v1/systemone"
-}
-
-// stripsCallerCredentials reports whether path is a route whose model server
-// must never see the caller's credentials.
-func stripsCallerCredentials(path string) bool {
-	return path == "/v1/messages" || isDecisionPath(path)
 }
 
 type proxyResponseBody struct {
@@ -543,9 +635,9 @@ func outboundChatRequest(
 ) *models.ChatCompletionRequest {
 	outbound := *request.ChatRequest
 	outbound.Stream = ptr.To(stream)
-	if stream && !ptr.Deref(request.ChatRequest.Stream) {
-		// Complete uses upstream streaming internally, including when the client omitted stream.
-		// Request usage chunks so token finalization can use the aggregated response usage.
+	if stream {
+		// Token finalization and usage metrics need the usage chunk, which OpenAI streams send
+		// only on request. The chat stream handler hides it from a client that did not opt in.
 		streamOptions := models.ChatCompletionStreamOptions{}
 		if request.ChatRequest.StreamOptions != nil {
 			streamOptions = *request.ChatRequest.StreamOptions
@@ -589,7 +681,7 @@ func outboundChatRequestBody(request *NormalizedRequest, stream bool) ([]byte, e
 		}
 	}
 
-	streamOptions, err := outboundStreamOptions(clientStreamOptions, outbound.StreamOptions, request, stream)
+	streamOptions, err := outboundStreamOptions(clientStreamOptions, outbound.StreamOptions, stream)
 	if err != nil {
 		return nil, err
 	}
@@ -610,16 +702,14 @@ func outboundChatRequestBody(request *NormalizedRequest, stream bool) ([]byte, e
 	return body, nil
 }
 
-// outboundStreamOptions keeps the client's stream_options object and only adds
-// include_usage when Complete forces upstream streaming.
+// outboundStreamOptions keeps the client's stream_options members and sets
+// include_usage for an upstream stream.
 func outboundStreamOptions(
 	client json.RawMessage,
 	outbound *models.ChatCompletionStreamOptions,
-	request *NormalizedRequest,
 	stream bool,
 ) (json.RawMessage, error) {
-	forcedUsage := stream && !ptr.Deref(request.ChatRequest.Stream) && outbound != nil
-	if !forcedUsage {
+	if !stream || outbound == nil {
 		return client, nil
 	}
 
@@ -1025,7 +1115,69 @@ func upstreamStreamError(payload string) *UpstreamStreamError {
 	if len(event.Error) == 0 || bytes.Equal(event.Error, []byte("null")) {
 		return nil
 	}
-	return &UpstreamStreamError{Message: UpstreamErrorMessage([]byte(payload))}
+	upstreamErr := &UpstreamStreamError{Message: UpstreamErrorMessage([]byte(payload))}
+	var fields struct {
+		Type  json.RawMessage `json:"type"`
+		Param json.RawMessage `json:"param"`
+		Code  json.RawMessage `json:"code"`
+	}
+	if json.Unmarshal(event.Error, &fields) == nil {
+		upstreamErr.Type = jsonString(fields.Type)
+		upstreamErr.Param = jsonString(fields.Param)
+		upstreamErr.Code = jsonString(fields.Code)
+		if upstreamErr.Code == nil && len(fields.Code) > 0 && bytes.IndexFunc(fields.Code, isNotDigit) < 0 {
+			code := truncateMessage(string(fields.Code))
+			upstreamErr.Code = &code
+		}
+		if upstreamErr.Code != nil {
+			if status, err := strconv.Atoi(*upstreamErr.Code); err == nil && status >= 100 && status <= 599 {
+				upstreamErr.Status = status
+			}
+		}
+	}
+	upstreamErr.Body = streamErrorBody(event.Error, upstreamErr)
+	return upstreamErr
+}
+
+// streamErrorBody returns {"error":...} with the event's error object. Like an
+// oversized 4xx head body, an object over MaxUpstreamErrorBodyBytes is not
+// relayed: its capped message and fields are, or nothing without a message.
+func streamErrorBody(errorObject json.RawMessage, upstreamErr *UpstreamStreamError) []byte {
+	wrap := func(object []byte) []byte {
+		return append(append([]byte(`{"error":`), object...), '}')
+	}
+	if body := wrap(errorObject); len(body) <= MaxUpstreamErrorBodyBytes {
+		return body
+	}
+	if upstreamErr.Message == "" {
+		return nil
+	}
+	// Each field is capped at maxUpstreamErrorMessageBytes, so this stays under the limit.
+	capped, err := json.Marshal(struct {
+		Message string  `json:"message"`
+		Type    *string `json:"type,omitempty"`
+		Param   *string `json:"param,omitempty"`
+		Code    *string `json:"code,omitempty"`
+	}{upstreamErr.Message, upstreamErr.Type, upstreamErr.Param, upstreamErr.Code})
+	if err != nil {
+		return nil
+	}
+	return wrap(capped)
+}
+
+// jsonString returns the value of a JSON string, capped like an upstream error
+// message, or nil for null and any other value.
+func jsonString(raw json.RawMessage) *string {
+	var value *string
+	if json.Unmarshal(raw, &value) != nil || value == nil {
+		return nil
+	}
+	capped := truncateMessage(*value)
+	return &capped
+}
+
+func isNotDigit(r rune) bool {
+	return r < '0' || r > '9'
 }
 
 func (p *StargateProvider) readStream(

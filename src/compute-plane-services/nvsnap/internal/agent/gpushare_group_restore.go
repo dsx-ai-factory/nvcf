@@ -24,10 +24,12 @@ import (
 	"net/http"
 	"net/url"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
 	"github.com/sirupsen/logrus"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
@@ -40,6 +42,10 @@ type GroupRestoreMember struct {
 	CheckpointID         string `json:"checkpointId"`
 	PlaceholderNamespace string `json:"placeholderNamespace"`
 	PlaceholderPodName   string `json:"placeholderPodName"`
+	// PlaceholderUID, when set, is the placeholder the restore was set up
+	// for (its identity's lease registered at its address): a pod
+	// recreated under the name since is not restored into.
+	PlaceholderUID string `json:"placeholderUid,omitempty"`
 	// PlaceholderContainerName and ReservePIDs as in RestoreRequest.
 	PlaceholderContainerName string `json:"placeholderContainerName,omitempty"`
 	ReservePIDs              bool   `json:"reservePids,omitempty"`
@@ -66,7 +72,8 @@ type GroupRestoreMemberResult struct {
 	OldIP        string         `json:"oldIp,omitempty"`
 	NewIP        string         `json:"newIp,omitempty"`
 	Result       *RestoreResult `json:"result,omitempty"`
-	Error        string         `json:"error,omitempty"`
+	// Failure is the member's failure: its Code and tool logs.
+	Failure report.Failure `json:"failure,omitzero"`
 	// GPUFaults are the faulty GPUs the member's restore failed on.
 	GPUFaults []gpuFault `json:"gpuFaults,omitempty"`
 }
@@ -182,6 +189,14 @@ func (a *Agent) groupRestore(ctx context.Context, req GroupRestoreRequest, log *
 	// (which fetch the checkpoints there first).
 	res := &GroupRestoreResult{Members: make([]GroupRestoreMemberResult, len(req.Members))}
 	entries := make([]groupRestoreEntry, len(req.Members))
+	// spans[i] is rank i's last restore of its checkpoint on its node
+	// (spanKnown[i]): the ranks budget their clocks with the largest
+	// (groupSpanBudget).
+	spans := make([]int64, len(req.Members))
+	spanKnown := make([]bool, len(req.Members))
+	// metas[i] is rank i's checkpoint metadata, for the learned span when
+	// a rank has no span of its own (learnedGroupSpan).
+	metas := make([]*CheckpointMetadata, len(req.Members))
 	bases := make([]string, len(req.Members))
 	// Every node fetches its rank's checkpoint at once: each is the size of
 	// its rank's GPU memory.
@@ -211,6 +226,10 @@ func (a *Agent) groupRestore(ctx context.Context, req GroupRestoreRequest, log *
 				fetchErrs[i] = fmt.Errorf("%s: checkpoint %s: %w", name, m.CheckpointID, err)
 				return
 			}
+			if md.GPUShareGroup != nil && !md.GPUShareGroup.Companion {
+				spans[i], spanKnown[i] = fetchRestoreSpan(ctx, fabricHTTPClient, base, m.CheckpointID)
+				metas[i] = md
+			}
 			entries[i] = groupRestoreEntry{Name: name, OldIP: md.SourcePodIP, NewIP: newIPs[i], Group: md.GPUShareGroup}
 			res.Members[i] = GroupRestoreMemberResult{CheckpointID: m.CheckpointID, Pod: name, OldIP: md.SourcePodIP, NewIP: newIPs[i]}
 		}(i, m)
@@ -227,7 +246,34 @@ func (a *Agent) groupRestore(ctx context.Context, req GroupRestoreRequest, log *
 	res.InetAddrMap = addrMap
 	res.Session = newFabricSession()
 	log = log.WithFields(logrus.Fields{"fabricSession": res.Session, "inetAddrMap": addrMap})
-	log.Info("group restore: starting every member's restore")
+	var rankSpans []int64
+	var rankKnown []bool
+	var rankMetas []*CheckpointMetadata
+	for i := range req.Members {
+		if !entries[i].Group.Companion {
+			rankSpans, rankKnown = append(rankSpans, spans[i]), append(rankKnown, spanKnown[i])
+			rankMetas = append(rankMetas, metas[i])
+		}
+	}
+	groupSpan := groupRestoreSpan(rankSpans, rankKnown)
+	// spanLearned: the ranks' span is the cluster's learned one, which each
+	// rank's estimate bounds.
+	spanLearned := false
+	if groupSpan == groupSpanUnknown && len(rankMetas) > 0 {
+		// A rank new to its node: the cluster's learned span, but never
+		// less than a rank's own last span (which is then the span, not
+		// bounded by an estimate).
+		if ms := a.learnedGroupSpan(ctx, rankMetas, log); ms != groupSpanUnknown {
+			spanLearned = true
+			for i, known := range rankKnown {
+				if known && rankSpans[i] >= ms {
+					ms, spanLearned = rankSpans[i], false
+				}
+			}
+			groupSpan = ms
+		}
+	}
+	log.WithField("rankSpanMs", groupSpan).Info("group restore: starting every member's restore")
 
 	// c-e. Restore every pod and unlock them together. The GPU ranks go
 	// first: each reloads its GPU memory (exchanging handle lists with the
@@ -258,15 +304,21 @@ func (a *Agent) groupRestore(ctx context.Context, req GroupRestoreRequest, log *
 				PlaceholderNamespace:     m.PlaceholderNamespace,
 				PlaceholderPodName:       m.PlaceholderPodName,
 				PlaceholderContainerName: m.PlaceholderContainerName,
-				ReservePIDs:              m.ReservePIDs,
-				GPUShareFabricSession:    res.Session,
-				InetAddrMap:              addrMap,
+				// Bound to the pod the restore was set up for: one
+				// replaced under the same name since awaitTargetPods
+				// saw it is refused before anything is restored.
+				PlaceholderPodUID:       m.PlaceholderUID,
+				ReservePIDs:             m.ReservePIDs,
+				GPUShareFabricSession:   res.Session,
+				InetAddrMap:             addrMap,
+				GroupRestoreSpanMS:      rankSpan(entries[i].Group, groupSpan),
+				GroupRestoreSpanLearned: spanLearned && rankSpan(entries[i].Group, groupSpan) > 0,
 			})
 			mu.Lock()
 			defer mu.Unlock()
 			res.Members[i].Result = r
 			if err != nil {
-				res.Members[i].Error = err.Error()
+				res.Members[i].Failure = report.FailureOf(err, codeRestoreFailed)
 				if f := onFaultyGPU(err); f != nil {
 					res.Members[i].GPUFaults = f.Faults
 				}
@@ -290,7 +342,7 @@ func (a *Agent) groupRestore(ctx context.Context, req GroupRestoreRequest, log *
 		if !awaitRestored(ctx, members, ranks, done) {
 			mu.Lock()
 			for _, i := range companions {
-				res.Members[i].Error = "not restored: a GPU rank of the instance did not restore"
+				res.Members[i].Failure = companionNotRestored
 				finished[i] = true
 			}
 			mu.Unlock()
@@ -315,10 +367,11 @@ func (a *Agent) groupRestore(ctx context.Context, req GroupRestoreRequest, log *
 	ex := <-exchanged
 	res.Fabric.Exchanged, res.Fabric.Handles = ex.Exchanged, ex.Handles
 
-	var failed []string
+	var failed []memberFailed
 	for _, m := range res.Members {
-		if m.Error != "" {
-			failed = append(failed, memberFailure(m.Pod, m.Error))
+		if !m.Failure.IsZero() {
+			ns, name, _ := strings.Cut(m.Pod, "/")
+			failed = append(failed, memberFailed{report.NamespacedName(ns, name), m.Failure})
 		}
 	}
 	if len(failed) == 0 {
@@ -342,7 +395,15 @@ func (a *Agent) groupRestore(ctx context.Context, req GroupRestoreRequest, log *
 			res.DeletedPods = append(res.DeletedPods, name)
 		}
 	}
-	failure := &groupRestoreFailure{err: membersFailed("group restore", res.Session, len(res.Members), failed)}
+	if nixlResumeUnavailable(res.Members) {
+		// A member's node cannot bring its paused NIXL KV connector back:
+		// it refused before CRIU ran, and the others failed with it. The
+		// checkpoint is not at fault. The members' errors are strings, so
+		// the sentinel is wrapped here, for recordFailure to count a node
+		// refusal rather than a stall.
+		return res, fmt.Errorf("%w: %w: %w", errCheckpointUnavailable, errNIXLResumeUnavailable, membersFailed(report.Msg("group restore"), res.Session, len(res.Members), failed))
+	}
+	failure := &groupRestoreFailure{err: membersFailed(report.Msg("group restore"), res.Session, len(res.Members), failed)}
 	var faults []gpuFault
 	for _, m := range res.Members {
 		faults = append(faults, m.GPUFaults...)
@@ -364,8 +425,16 @@ func (a *Agent) groupRestore(ctx context.Context, req GroupRestoreRequest, log *
 // are the target pods to replace; nothing has been restored yet.
 type addressCollision struct{ Pods []string }
 
-func (e *addressCollision) Error() string {
-	return "target pods " + strings.Join(e.Pods, ", ") + " got addresses other pods of the instance had at capture"
+func (e *addressCollision) Error() string { return e.Safe().String() }
+
+// Safe names the pods.
+func (e *addressCollision) Safe() report.Safe {
+	pods := make([]report.Safe, len(e.Pods))
+	for i, p := range e.Pods {
+		ns, name, _ := strings.Cut(p, "/")
+		pods[i] = report.NamespacedName(ns, name)
+	}
+	return report.Join(report.Msg("target pods"), report.List(pods...), report.Msg("got addresses other pods of the instance had at capture"))
 }
 
 // groupRestoreFailure is a group restore that ran and failed: the
@@ -379,6 +448,9 @@ type groupRestoreFailure struct {
 
 func (e *groupRestoreFailure) Error() string { return e.err.Error() }
 
+// Safe is the failure's.
+func (e *groupRestoreFailure) Safe() report.Safe { return report.SafeOf(e.err, codeRestoreFailed) }
+
 func (e *groupRestoreFailure) Unwrap() []error {
 	if e.fault != nil {
 		return []error{e.err, e.fault}
@@ -386,11 +458,42 @@ func (e *groupRestoreFailure) Unwrap() []error {
 	return []error{e.err}
 }
 
+// nixlResumeUnavailable reports whether the group's restore did not run,
+// as far as its capture goes: a member refused it before CRIU because its
+// node cannot resume the NIXL KV connector (errNIXLResumeUnavailable, as
+// text from its agent), and every other member that failed was aborted
+// for it (openHeldGPUOnUnlock, or no unlock in time). Another member that
+// failed on its own makes the failure that member's.
+func nixlResumeUnavailable(members []GroupRestoreMemberResult) bool {
+	refused := false
+	for _, m := range members {
+		switch {
+		case m.Failure.IsZero():
+		case errors.Is(m.Failure.Err(), errNIXLResumeUnavailable):
+			refused = true
+		case !abortedByAPeer(m.Failure):
+			return false
+		}
+	}
+	return refused
+}
+
+// companionNotRestored is the failure of a companion (a member without
+// GPU state) not restored because a GPU rank of its instance did not.
+var companionNotRestored = report.Fail(codeCompanionNotRestore, report.Msg("not restored: a GPU rank of the instance did not restore"))
+
+// abortedByAPeer reports whether a member's restore failure (by its Code,
+// from its agent) says it failed because another member did; a companion
+// that was never launched for a rank's failure counts.
+func abortedByAPeer(f report.Failure) bool {
+	return f.Code == codeGroupAborted || f.Code == codeCompanionNotRestore
+}
+
 // allRefusedAsRestored reports whether every member refused the restore
 // because its pod already runs a GPU workload.
 func allRefusedAsRestored(members []GroupRestoreMemberResult) bool {
 	for _, m := range members {
-		if !strings.Contains(m.Error, errNotPlaceholder.Error()) {
+		if !errors.Is(m.Failure.Err(), errNotPlaceholder) {
 			return false
 		}
 	}
@@ -411,6 +514,10 @@ func (a *Agent) awaitTargetPods(ctx context.Context, members []GroupRestoreMembe
 			pod, err := a.kubeClient.CoreV1().Pods(m.PlaceholderNamespace).Get(ctx, m.PlaceholderPodName, metav1.GetOptions{})
 			if err != nil {
 				return nil, nil, fmt.Errorf("target pod %s/%s: %w", m.PlaceholderNamespace, m.PlaceholderPodName, err)
+			}
+			if m.PlaceholderUID != "" && string(pod.UID) != m.PlaceholderUID {
+				return nil, nil, fmt.Errorf("target pod %s/%s was replaced since the restore was set up for it (uid %s, not %s)",
+					m.PlaceholderNamespace, m.PlaceholderPodName, pod.UID, m.PlaceholderUID)
 			}
 			if pod.Status.PodIP == "" || pod.Spec.NodeName == "" {
 				missing = m.PlaceholderNamespace + "/" + m.PlaceholderPodName
@@ -446,7 +553,7 @@ func ensureLocalOn(ctx context.Context, client *http.Client, base, id string) er
 	b, _ := io.ReadAll(io.LimitReader(eresp.Body, 512))
 	_ = eresp.Body.Close()
 	if eresp.StatusCode != http.StatusNoContent && eresp.StatusCode != http.StatusOK {
-		return fmt.Errorf("ensure-local: %s: %s", eresp.Status, strings.TrimSpace(string(b)))
+		return fmt.Errorf("ensure-local: %w", peerBodyFailure(ctx, "ensure-local", eresp.StatusCode, b))
 	}
 	return nil
 }
@@ -480,6 +587,39 @@ func fetchCheckpointMetadata(ctx context.Context, client *http.Client, base, id 
 	return &md, nil
 }
 
+// fetchRestoreSpan reads what the last restore of checkpoint id took on
+// the agent at base (restoreSpanFile); false when it has none or it cannot
+// be read, which leaves the group on the estimate.
+func fetchRestoreSpan(ctx context.Context, client *http.Client, base, id string) (int64, bool) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/v1/checkpoints/"+url.PathEscape(id)+"/file?path="+restoreSpanFile, http.NoBody)
+	if err != nil {
+		return 0, false
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return 0, false
+	}
+	defer resp.Body.Close()
+	b, err := io.ReadAll(io.LimitReader(resp.Body, 64))
+	if err != nil || resp.StatusCode != http.StatusOK {
+		return 0, false
+	}
+	ms, err := strconv.ParseInt(strings.TrimSpace(string(b)), 10, 64)
+	if err != nil || ms < 0 {
+		return 0, false
+	}
+	return ms, true
+}
+
+// rankSpan is the span a member's restore budgets its clocks with: the
+// group's for a GPU rank, none (its own budget) for a companion.
+func rankSpan(g *GPUShareGroupInfo, groupSpan int64) int64 {
+	if g == nil || g.Companion {
+		return 0
+	}
+	return groupSpan
+}
+
 // postRestore runs one member's restore on its node's agent.
 func postRestore(ctx context.Context, client *http.Client, base string, req RestoreRequest) (*RestoreResult, error) {
 	body, err := json.Marshal(req)
@@ -496,12 +636,12 @@ func postRestore(ctx context.Context, client *http.Client, base string, req Rest
 		return nil, err
 	}
 	defer resp.Body.Close()
-	b, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	b, err := io.ReadAll(io.LimitReader(resp.Body, peerBodyLimit(resp)))
 	if err != nil {
 		return nil, err
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, gpuFaultFromHeader(resp.Header.Get(gpuFaultHeader), fmt.Errorf("%s: %s", resp.Status, strings.TrimSpace(string(b))))
+		return nil, gpuFaultFromHeader(resp.Header.Get(gpuFaultHeader), peerBodyFailure(ctx, "group-restore", resp.StatusCode, b))
 	}
 	var r RestoreResult
 	if err := json.Unmarshal(b, &r); err != nil {
@@ -513,19 +653,20 @@ func postRestore(ctx context.Context, client *http.Client, base string, req Rest
 func (a *Agent) groupRestoreHandler(w http.ResponseWriter, r *http.Request) {
 	var req GroupRestoreRequest
 	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
-		http.Error(w, fmt.Sprintf("invalid request: %v", err), http.StatusBadRequest)
+		failErr(w, http.StatusBadRequest, err, codeRequestInvalid)
 		return
 	}
 	res, err := a.groupRestore(r.Context(), req, logrus.WithField("op", "group-restore"))
 	w.Header().Set("Content-Type", "application/json")
 	if err != nil && res == nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
+		failErr(w, http.StatusBadRequest, err, codeRequestInvalid)
 		return
 	}
+	status := http.StatusOK
 	if err != nil {
-		w.WriteHeader(http.StatusBadGateway)
+		status = http.StatusBadGateway
 	}
-	_ = json.NewEncoder(w).Encode(res)
+	writeResult(w, status, res)
 }
 
 // awaitRestored reports whether every member in idx reports its restore

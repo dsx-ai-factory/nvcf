@@ -851,6 +851,42 @@ func Test_translateFunctionLaunchSpecification(t *testing.T) {
 	assert.Equal(t, []string{"--backend-connectivity=reverse"}, backendConnectivityArgs)
 	assert.Equal(t, []string{"--initial-input-tps=100"}, initialInputTPSArgs)
 
+	// The agent's workload.llmInferenceStopPause reaches the translated LLM pod.
+	kc.bk8s.cfg.Workload.LLMInferenceStopPause = 90 * time.Second
+	reqLLMPause := reqLLM.DeepCopy()
+	reqLLMPause.Name = "sr-llm-pause"
+	gotArtifactsPause, err := kc.translateFunctionLaunchSpecification(ctx, reqLLMPause)
+	kc.bk8s.cfg.Workload.LLMInferenceStopPause = 0
+	require.NoError(t, err)
+	pausePod := &corev1.Pod{}
+	for _, artifact := range gotArtifactsPause {
+		if artifact.Type == function.LaunchArtifactTypePod {
+			podBytes, err := base64.StdEncoding.DecodeString(artifact.Specification)
+			require.NoError(t, err)
+			require.NoError(t, json.Unmarshal(podBytes, pausePod))
+			break
+		}
+	}
+	require.NotNil(t, pausePod.Spec.TerminationGracePeriodSeconds)
+	assert.Equal(t, int64(150), *pausePod.Spec.TerminationGracePeriodSeconds)
+	for _, c := range pausePod.Spec.Containers {
+		switch c.Name {
+		case "inference":
+			require.NotNil(t, c.Lifecycle)
+			require.NotNil(t, c.Lifecycle.PreStop)
+			require.NotNil(t, c.Lifecycle.PreStop.Exec)
+			assert.Equal(t, []string{"sleep", "90"}, c.Lifecycle.PreStop.Exec.Command)
+		case function.LLMWorkerContainerName:
+			var drain []string
+			for _, env := range c.Env {
+				if env.Name == "PYLON_SHUTDOWN_DRAIN_TIMEOUT_MS" {
+					drain = append(drain, env.Value)
+				}
+			}
+			assert.Equal(t, []string{"85000"}, drain)
+		}
+	}
+
 	// Helm chart basic function.
 	msgMetaHelmChart := cmHelmChart.CreationQueueMessageMetadata
 	reqHelmChart := &nvcav2beta1.ICMSRequest{
@@ -1937,6 +1973,170 @@ func TestPurgeInstanceID_StillPresentAfterDelete(t *testing.T) {
 	})
 }
 
+// cachedPodWithSpareStatusCapacity returns a scheduled Pod, started 10 minutes ago, whose main
+// container waits with the given state and whose InitContainerStatuses has room to grow, as a
+// decoded informer object can. It also returns that backing array.
+func cachedPodWithSpareStatusCapacity(waiting corev1.ContainerStateWaiting) (*corev1.Pod, []corev1.ContainerStatus) {
+	initStatuses := make([]corev1.ContainerStatus, 1, 3)
+	initStatuses[0] = corev1.ContainerStatus{
+		Name:  "init",
+		State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{Reason: "Completed"}},
+	}
+	start := metav1.NewTime(time.Now().Add(-10 * time.Minute))
+	return &corev1.Pod{
+		Status: corev1.PodStatus{
+			Phase:                 corev1.PodPending,
+			StartTime:             &start,
+			Conditions:            []corev1.PodCondition{{Type: corev1.PodScheduled, Status: corev1.ConditionTrue}},
+			InitContainerStatuses: initStatuses,
+			ContainerStatuses: []corev1.ContainerStatus{
+				{Name: "main", State: corev1.ContainerState{Waiting: &waiting}},
+			},
+		},
+	}, initStatuses
+}
+
+func TestPodHasCreateContainerError_DoesNotWriteIntoStatusSlices(t *testing.T) {
+	pod, initStatuses := cachedPodWithSpareStatusCapacity(corev1.ContainerStateWaiting{
+		Reason: "CreateContainerError", Message: "container create failed",
+	})
+
+	msg, ok := podHasCreateContainerError(pod)
+
+	assert.True(t, ok)
+	assert.Equal(t, "container create failed", msg)
+	assert.Equal(t, make([]corev1.ContainerStatus, 2), initStatuses[1:cap(initStatuses)],
+		"the spare capacity of InitContainerStatuses must stay untouched")
+}
+
+// The status loop and the informer handlers classify the same cached Pod concurrently, so
+// podPhaseToInstanceState and the helpers it calls must only read it. Run with -race.
+func TestPodPhaseToInstanceState_ConcurrentReadersOfOnePod(t *testing.T) {
+	pod, _ := cachedPodWithSpareStatusCapacity(corev1.ContainerStateWaiting{Reason: k8sutil.ImagePullIssueAlternateReason})
+	timeConfig := (&k8sutil.TimeConfig{}).Complete()
+
+	var wg sync.WaitGroup
+	for range 2 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			is, _ := podPhaseToInstanceState(pod, timeConfig)
+			assert.Equal(t, types.ICMSInstanceFailedImagePullIssues, is)
+		}()
+	}
+	wg.Wait()
+}
+
+// TestHandleInstanceStatusPreconditionFailure_WaitsForDeletion checks that
+// HandleInstanceStatusPreconditionFailure returns ErrInstanceDeletionPending while the backing
+// Pod or MiniService is still present (here, a Delete accepted without removing the object, as
+// with a finalizer), and nil only once the object is gone. Callers post "terminated" to ICMS on
+// nil, so this is what keeps the HTTP 412 and periodic sync paths from reporting early.
+//
+// The request carries a status entry for the instance, as real requests do, so the test also
+// covers the case where purgeInstanceID returns false for a Pod that is already gone.
+func TestHandleInstanceStatusPreconditionFailure_WaitsForDeletion(t *testing.T) {
+	ctx := newTestContext()
+
+	newRequest := func(t *testing.T, kb K8sComputeBackend, instanceID string, instType nvcav2beta1.InstanceType) *nvcav2beta1.ICMSRequest {
+		t.Helper()
+		req := &nvcav2beta1.ICMSRequest{
+			ObjectMeta: metav1.ObjectMeta{Name: "test-request", Namespace: kb.bk8s.requestsNamespace},
+			Spec:       nvcav2beta1.ICMSRequestSpec{RequestID: "test-request-id"},
+			Status: nvcav2beta1.ICMSRequestStatus{
+				Instances: map[string]nvcav2beta1.InstanceStatus{
+					instanceID: {ID: instanceID, Type: instType, Status: string(types.ICMSInstanceRunning)},
+				},
+			},
+		}
+		created, err := kb.clients.BART.NvcaV2beta1().ICMSRequests(req.Namespace).Create(ctx, req, metav1.CreateOptions{})
+		require.NoError(t, err)
+		created.Status = req.Status
+		return created
+	}
+
+	t.Run("Pod", func(t *testing.T) {
+		clients := mockKubeClients()
+		b, _, err := NewBackendk8sCacheBuilder().
+			WithNamespaceLabels(labels.Set{"bartnamespace": "true"}).
+			WithClients(clients).
+			Start(ctx)
+		require.NoError(t, err)
+		kbInterface, _ := NewK8sComputeBackend(clients, b)
+		kb := kbInterface.(K8sComputeBackend)
+
+		instanceID := "held-pod"
+		pod := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: instanceID, Namespace: kb.bk8s.podInstanceNamespace}}
+		_, err = clients.K8s.CoreV1().Pods(kb.bk8s.podInstanceNamespace).Create(ctx, pod, metav1.CreateOptions{})
+		require.NoError(t, err)
+		require.Eventually(t, func() bool {
+			_, err := kb.bk8s.podSpecLister.Get(instanceID)
+			return err == nil
+		}, 5*time.Second, 50*time.Millisecond, "informer should observe the created pod")
+
+		// Accept Delete without removing the pod, as a finalizer would.
+		fakeK8s, ok := clients.K8s.(*fakek8sclient.Clientset)
+		require.True(t, ok)
+		deleteBlocked := true
+		fakeK8s.Fake.PrependReactor("delete", "pods", func(ktesting.Action) (bool, runtime.Object, error) {
+			if deleteBlocked {
+				return true, nil, nil
+			}
+			return false, nil, nil
+		})
+
+		req := newRequest(t, kb, instanceID, nvcav2beta1.InstanceTypePod)
+
+		err = kb.HandleInstanceStatusPreconditionFailure(ctx, req, instanceID)
+		assert.ErrorIs(t, err, ErrInstanceDeletionPending, "must not report terminated while the pod is present")
+
+		// Release the hold and let the pod go away.
+		deleteBlocked = false
+		require.NoError(t, clients.K8s.CoreV1().Pods(kb.bk8s.podInstanceNamespace).Delete(ctx, instanceID, metav1.DeleteOptions{}))
+		require.Eventually(t, func() bool {
+			return kb.HandleInstanceStatusPreconditionFailure(ctx, req, instanceID) == nil
+		}, 5*time.Second, 50*time.Millisecond, "should return nil once the pod is gone")
+	})
+
+	t.Run("MiniService", func(t *testing.T) {
+		deleteBlocked := true
+		fakeHelmClient := ctrlfake.NewClientBuilder().
+			WithScheme(newMiniServiceScheme()).
+			WithStatusSubresource(&v1alpha1.MiniService{}).
+			WithInterceptorFuncs(interceptor.Funcs{
+				Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+					// Accept Delete without removing the MiniService, as a finalizer would.
+					if deleteBlocked {
+						return nil
+					}
+					return c.Delete(ctx, obj, opts...)
+				},
+			}).
+			Build()
+		clients := mockKubeClients()
+		clients.HelmV2 = fakeHelmClient
+		b, _, err := NewBackendk8sCacheBuilder().
+			WithNamespaceLabels(labels.Set{"bartnamespace": "true"}).
+			WithClients(clients).
+			Start(ctx)
+		require.NoError(t, err)
+		kbInterface, _ := NewK8sComputeBackend(clients, b)
+		kb := kbInterface.(K8sComputeBackend)
+
+		instanceID := "held-instance-miniservice"
+		require.NoError(t, clients.HelmV2.Create(ctx, &v1alpha1.MiniService{ObjectMeta: metav1.ObjectMeta{Name: instanceID}}))
+
+		req := newRequest(t, kb, instanceID, nvcav2beta1.InstanceTypeMiniService)
+
+		err = kb.HandleInstanceStatusPreconditionFailure(ctx, req, instanceID)
+		assert.ErrorIs(t, err, ErrInstanceDeletionPending, "must not report terminated while the miniservice is present")
+
+		// Release the hold; the next call deletes the MiniService for real.
+		deleteBlocked = false
+		assert.NoError(t, kb.HandleInstanceStatusPreconditionFailure(ctx, req, instanceID))
+	})
+}
+
 func TestGetICMSRequestUpdatesForCreatePodRequest_CreateContainerError_EventLogInHealthInfo(t *testing.T) {
 	ctx := newTestContext()
 	clients := mockKubeClients()
@@ -2118,6 +2318,147 @@ func TestGetICMSRequestUpdatesForCreatePodRequest_ContainerRestarts(t *testing.T
 				ObjectMeta: metav1.ObjectMeta{Name: "sr-restarting", Namespace: ns},
 				Spec: nvcav2beta1.ICMSRequestSpec{
 					RequestID: "req-restarting",
+					Action:    common.FunctionCreationAction,
+				},
+				Status: nvcav2beta1.ICMSRequestStatus{
+					Instances: map[string]nvcav2beta1.InstanceStatus{
+						podName: {
+							ID:                 podName,
+							Type:               nvcav2beta1.InstanceTypePod,
+							Status:             string(types.ICMSInstanceRunning),
+							LastReportedStatus: string(types.ICMSInstanceRunning),
+						},
+					},
+				},
+			}
+
+			update, err := kb.GetICMSRequestUpdatesForCreatePodRequest(ctx, req.Status.Instances[podName], req)
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantInstState, update.Payload.InstanceState)
+
+			_, err = clients.K8s.CoreV1().Pods(ns).Get(ctx, podName, metav1.GetOptions{})
+			if tt.wantPurge {
+				assert.True(t, errors.IsNotFound(err), "pod should be deleted, got err %v", err)
+				assert.Equal(t, types.ICMSInstanceFailedContainerRestartLoop, update.Payload.TerminationCause)
+			} else {
+				require.NoError(t, err, "pod should be kept")
+				assert.Empty(t, update.Payload.TerminationCause)
+			}
+		})
+	}
+}
+
+// The worker restart score only changes when a crash-looping worker is reported. The instance states and termination
+// cause reported for the instance stay the same.
+func TestGetICMSRequestUpdatesForCreatePodRequest_WorkerRestartScore(t *testing.T) {
+	now := time.Now()
+	lastExit := now.Add(-20 * time.Second)
+	decayedScore, err := json.Marshal(k8sutil.WorkerRestartScore{Score: 0, RestartCount: 3, RecordedAt: now})
+	require.NoError(t, err)
+
+	tests := []struct {
+		name          string
+		countAll      bool
+		container     string
+		restarts      int32
+		wantPurge     bool
+		wantInstState types.ICMSInstanceState
+	}{
+		{
+			name:          "count all restarts ignores the decayed score",
+			countAll:      true,
+			container:     common.UtilsContainerName,
+			restarts:      3,
+			wantPurge:     true,
+			wantInstState: types.ICMSInstanceTerminated,
+		},
+		{
+			name:          "default keeps a worker whose score decayed",
+			container:     common.UtilsContainerName,
+			restarts:      3,
+			wantInstState: types.ICMSInstanceStarted,
+		},
+		{
+			name:          "default reports a worker whose new restarts reach the threshold",
+			container:     common.UtilsContainerName,
+			restarts:      6,
+			wantPurge:     true,
+			wantInstState: types.ICMSInstanceTerminated,
+		},
+		{
+			name:          "default keeps the fixed limit for the model container",
+			container:     "inference",
+			restarts:      k8sutil.RestartCountToFailInstance,
+			wantPurge:     true,
+			wantInstState: types.ICMSInstanceTerminated,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := newTestContext()
+			clients := mockKubeClients()
+			ns := RequestsNamespace
+
+			bc := &BackendK8sCache{
+				podInstanceNamespace: ns,
+				systemNamespace:      SystemNamespace,
+				featureFlagFetcher:   &featureflagmock.Fetcher{},
+				clients:              clients,
+				k8sTimeConfig:        (&k8sutil.TimeConfig{CountAllWorkerRestarts: tt.countAll}).Complete(),
+			}
+			kb := K8sComputeBackend{
+				clients: clients,
+				bk8s:    bc,
+			}
+
+			running := v1.ContainerState{Running: &v1.ContainerStateRunning{StartedAt: metav1.NewTime(now.Add(-72 * time.Hour))}}
+			statuses := map[string]v1.ContainerStatus{
+				"inference":               {Name: "inference", Ready: true, State: running},
+				common.UtilsContainerName: {Name: common.UtilsContainerName, Ready: true, State: running},
+			}
+			statuses[tt.container] = v1.ContainerStatus{
+				Name:         tt.container,
+				RestartCount: tt.restarts,
+				State:        v1.ContainerState{Waiting: &v1.ContainerStateWaiting{Reason: "CrashLoopBackOff"}},
+				LastTerminationState: v1.ContainerState{Terminated: &v1.ContainerStateTerminated{
+					ExitCode:   2,
+					Reason:     "Error",
+					StartedAt:  metav1.NewTime(lastExit.Add(-time.Minute)),
+					FinishedAt: metav1.NewTime(lastExit),
+				}},
+			}
+
+			podName := "0-sr-worker-restarts"
+			pod := &v1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:        podName,
+					Namespace:   ns,
+					Annotations: map[string]string{k8sutil.WorkerRestartScoreAnnotationKey: string(decayedScore)},
+				},
+				Spec: v1.PodSpec{Containers: []v1.Container{
+					{Name: "inference"},
+					{Name: common.UtilsContainerName, Env: []v1.EnvVar{{Name: k8sutil.InstanceIDEnvKey, Value: podName}}},
+				}},
+				Status: v1.PodStatus{
+					Phase:     v1.PodRunning,
+					StartTime: &metav1.Time{Time: now.Add(-72 * time.Hour)},
+					Conditions: []v1.PodCondition{
+						{Type: v1.PodScheduled, Status: v1.ConditionTrue},
+						{Type: v1.PodInitialized, Status: v1.ConditionTrue},
+						{Type: v1.ContainersReady, Status: v1.ConditionFalse, LastTransitionTime: metav1.NewTime(lastExit)},
+						{Type: v1.PodReady, Status: v1.ConditionFalse, LastTransitionTime: metav1.NewTime(lastExit)},
+					},
+					ContainerStatuses: []v1.ContainerStatus{statuses["inference"], statuses[common.UtilsContainerName]},
+				},
+			}
+			_, err := clients.K8s.CoreV1().Pods(ns).Create(ctx, pod, metav1.CreateOptions{})
+			require.NoError(t, err)
+
+			req := &nvcav2beta1.ICMSRequest{
+				ObjectMeta: metav1.ObjectMeta{Name: "sr-worker-restarts", Namespace: ns},
+				Spec: nvcav2beta1.ICMSRequestSpec{
+					RequestID: "req-worker-restarts",
 					Action:    common.FunctionCreationAction,
 				},
 				Status: nvcav2beta1.ICMSRequestStatus{

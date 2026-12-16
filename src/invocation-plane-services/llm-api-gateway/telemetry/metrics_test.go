@@ -177,6 +177,25 @@ func TestFunctionIDAttribute(t *testing.T) {
 	}
 }
 
+func TestNewResourceUsesSDKSchemaURL(t *testing.T) {
+	sdkResource, err := resource.New(context.Background(), resource.WithTelemetrySDK())
+	require.NoError(t, err)
+	require.NotEmpty(t, sdkResource.SchemaURL())
+
+	got, err := newResource()
+	require.NoError(t, err)
+	require.Equal(t, sdkResource.SchemaURL(), got.SchemaURL())
+
+	serviceName, ok := got.Set().Value("service.name")
+	require.True(t, ok, "service.name attribute missing")
+	require.Equal(t, ServiceName(), serviceName.AsString())
+	for _, attr := range sdkResource.Attributes() {
+		value, ok := got.Set().Value(attr.Key)
+		require.True(t, ok, "attribute %s missing", attr.Key)
+		require.Equal(t, attr.Value, value)
+	}
+}
+
 func TestInitStartsPrometheusMetricsServer(t *testing.T) {
 	port := freePort(t)
 

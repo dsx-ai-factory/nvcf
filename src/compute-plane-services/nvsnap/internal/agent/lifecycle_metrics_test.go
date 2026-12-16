@@ -6,6 +6,7 @@ package agent
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -19,10 +20,12 @@ import (
 	"github.com/sirupsen/logrus"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	k8sevents "k8s.io/client-go/tools/record"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/metrics"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/modelvolume"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 )
 
@@ -114,12 +117,13 @@ func TestRanksOf(t *testing.T) {
 	}
 }
 
-// The record keeps its capture's last restores, newest last.
+// The record keeps its capture's last restores, newest last, each naming
+// its rank 0's pod.
 func TestRecordRestoreHistory(t *testing.T) {
 	d := map[string]string{"checkpoint.0": "c0"}
 	at := time.Date(2026, 11, 2, 10, 0, 0, 0, time.UTC)
 	for i := 0; i < groupRestoresMax+2; i++ {
-		if !recordRestoreHistory(d, "c0", at.Add(time.Duration(i)*time.Minute), time.Duration(30+i)*time.Second) {
+		if !recordRestoreHistory(d, "c0", at.Add(time.Duration(i)*time.Minute), time.Duration(30+i)*time.Second, types.UID("pod-"+strconv.Itoa(i))) {
 			t.Fatal("a restore of the record's capture not recorded")
 		}
 	}
@@ -127,10 +131,10 @@ func TestRecordRestoreHistory(t *testing.T) {
 	if len(got) != groupRestoresMax {
 		t.Fatalf("%d restores kept, want %d", len(got), groupRestoresMax)
 	}
-	if got[len(got)-1] != "2026-11-02T10:11:00Z=41.0" || got[0] != "2026-11-02T10:02:00Z=32.0" {
+	if got[len(got)-1] != "2026-11-02T10:11:00Z=41.0=pod-11" || got[0] != "2026-11-02T10:02:00Z=32.0=pod-2" {
 		t.Fatalf("kept %v, want the last %d, newest last", got, groupRestoresMax)
 	}
-	if recordRestoreHistory(d, "other", at, time.Second) {
+	if recordRestoreHistory(d, "other", at, time.Second, "pod-x") {
 		t.Fatal("a restore of another capture recorded")
 	}
 }
@@ -143,6 +147,16 @@ func TestPodStartMethod(t *testing.T) {
 	} {
 		if got := podStartMethod(&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Annotations: ann}}); got != want {
 			t.Errorf("method of %v = %s, want %s", ann, got, want)
+		}
+	}
+	// A pod made Ready by its restored condition before its annotation was
+	// written is a restore; one started cold in place after a failed
+	// restore is not.
+	for reason, want := range map[string]string{restoredConditionReason: metrics.MethodCRIU, "ColdStarted": metrics.MethodCold} {
+		pod := &corev1.Pod{Status: corev1.PodStatus{Conditions: []corev1.PodCondition{
+			{Type: webhook.CRIURestoredCondition, Status: corev1.ConditionTrue, Reason: reason}}}}
+		if got := podStartMethod(pod); got != want {
+			t.Errorf("method of a pod whose restored condition's reason is %s = %s, want %s", reason, got, want)
 		}
 	}
 }
@@ -158,7 +172,7 @@ func TestObservePodReady_Cold(t *testing.T) {
 	if got := metricValue(t, metrics.PodReadySeconds, labels) - before; got != 1 {
 		t.Fatalf("recorded %v times, want once", got)
 	}
-	if e := event(rec); !strings.Contains(e, eventStarted) || !strings.Contains(e, "1m30s") || !strings.Contains(e, "cold") {
+	if e := event(rec); !strings.Contains(e, eventStarted.String()) || !strings.Contains(e, "1m30s") || !strings.Contains(e, "cold") {
 		t.Fatalf("event %q", e)
 	}
 	// Deleted and seen again (a new watch): it is a new pod's start only
@@ -234,11 +248,12 @@ func TestObserveGroupCapture(t *testing.T) {
 	c0, f0, g0 := metricValue(t, metrics.CaptureOutcomes, captured), metricValue(t, metrics.CaptureOutcomes, failed), metricValue(t, metrics.CapturePhaseSeconds, group)
 
 	c.observeGroupCapture(context.Background(), "k", leader, 8, 10, nil, 9*time.Minute, quietEntry())
-	if e := event(rec); !strings.Contains(e, eventCaptured) || !strings.Contains(e, "8 ranks") {
+	if e := event(rec); !strings.Contains(e, eventCaptured.String()) || !strings.Contains(e, "8 ranks") {
 		t.Fatalf("event %q", e)
 	}
-	c.observeGroupCapture(context.Background(), "k", leader, 8, 10, errors.New("CRIU dump failed (criu-v2): exit status 1"), time.Minute, quietEntry())
-	if e := event(rec); !strings.Contains(e, eventCaptureFailed) || !strings.Contains(e, "exit status 1") {
+	dumpErr := fmt.Errorf("CRIU dump failed (criu-v2): %w", &toolError{Tool: "criu", Step: "dump", Code: sig("CRIU_DUMP_FAILED"), Exit: 1, err: errors.New("exit status 1")})
+	c.observeGroupCapture(context.Background(), "k", leader, 8, 10, dumpErr, time.Minute, quietEntry())
+	if e := event(rec); !strings.Contains(e, eventCaptureFailed.String()) || !strings.Contains(e, "criu dump failed: CRIU_DUMP_FAILED exit=1") {
 		t.Fatalf("event %q", e)
 	}
 	if metricValue(t, metrics.CaptureOutcomes, captured)-c0 != 1 || metricValue(t, metrics.CaptureOutcomes, failed)-f0 != 1 {
@@ -253,11 +268,11 @@ func TestObserveRefusal(t *testing.T) {
 	c, rec := lifecycleAgent(t, "GB300-refused")
 	labels := map[string]string{"outcome": metrics.CaptureRefused, "reason": "mptcp", "gpu": "GB300-refused", "ranks": "1"}
 	before := metricValue(t, metrics.CaptureOutcomes, labels)
-	c.observeRefusal(context.Background(), "k", admittedPod(0, 1, time.Second), 1, "preflight: nats: process 1 (nats-server) holds MPTCP sockets", quietEntry())
+	c.observeRefusal(context.Background(), "k", admittedPod(0, 1, time.Second), 1, report.Msg("preflight: nats: process 1 (nats-server) holds MPTCP sockets"), quietEntry())
 	if metricValue(t, metrics.CaptureOutcomes, labels)-before != 1 {
 		t.Fatal("refusal not counted as mptcp")
 	}
-	if e := event(rec); !strings.Contains(e, "Warning "+eventCaptureRefused) {
+	if e := event(rec); !strings.Contains(e, "Warning "+eventCaptureRefused.String()) {
 		t.Fatalf("event %q", e)
 	}
 }
@@ -273,8 +288,8 @@ func TestObserveVerify(t *testing.T) {
 	phase := map[string]string{"phase": "verify", "gpu": "GB300-verify", "ranks": "1"}
 	v0, u0, p0 := metricValue(t, metrics.CaptureOutcomes, verified), metricValue(t, metrics.CaptureOutcomes, unverified), metricValue(t, metrics.CapturePhaseSeconds, phase)
 	pod := admittedPod(0, 1, time.Second)
-	c.observeVerify(context.Background(), "k", pod, d, true, "", quietEntry())
-	c.observeVerify(context.Background(), "k", pod, d, false, "the engine exited", quietEntry())
+	c.observeVerify(context.Background(), "k", pod, d, true, report.Safe{}, quietEntry())
+	c.observeVerify(context.Background(), "k", pod, d, false, report.Msg("the engine exited"), quietEntry())
 	if metricValue(t, metrics.CaptureOutcomes, verified)-v0 != 1 || metricValue(t, metrics.CaptureOutcomes, unverified)-u0 != 1 {
 		t.Fatal("verify outcomes not counted")
 	}
@@ -290,9 +305,9 @@ func TestObserveRestore(t *testing.T) {
 		outcome, reason, event string
 		err                    error
 	}{
-		{metrics.RestoreRestored, "", "Normal " + eventRestored, nil},
-		{metrics.RestoreFailed, "gpushare", "Warning " + eventRestoreFailed, errors.New("gpushare resume: CUDA_ERROR_UNKNOWN")},
-		{metrics.RestoreNotRun, "fetch", "Warning " + eventRestoreFailed, errors.New("the checkpoint could not be brought to this node")},
+		{metrics.RestoreRestored, "", "Normal " + eventRestored.String(), nil},
+		{metrics.RestoreFailed, "gpushare", "Warning " + eventRestoreFailed.String(), fmt.Errorf("gpushare resume: %w", toolErrorOf(t.Context(), []string{"resume", "7"}, errors.New("exit status 1"), "pid=7 restore: err CUDA_ERROR_UNKNOWN\n"))},
+		{metrics.RestoreNotRun, "fetch", "Warning " + eventRestoreFailed.String(), fmt.Errorf("restore: %w", errCheckpointUnavailable)},
 	} {
 		labels := map[string]string{"outcome": tc.outcome, "reason": tc.reason, "gpu": "GB300-restore", "ranks": "2-4"}
 		before := metricValue(t, metrics.RestoreOutcomes, labels)

@@ -84,6 +84,12 @@ var (
 	GracefulNoGPU = newFeatureFlag("GracefulNoGPU", newBool(false))
 	// MiniServiceRevisionHistory enables saving prior helm values as ConfigMaps on each MiniService's values update.
 	MiniServiceRevisionHistory = newFeatureFlag("MiniServiceRevisionHistory", newBool(true))
+	// InstancePodCacheReads lets the instance status loop read Pod instances from the informer cache. A Pod is
+	// still read live when the cache misses it, before a change or a periodic status is reported or the Pod is
+	// purged, and about every 2 minutes. When the cache does not have the Pod of an instance already reported
+	// terminated, it is read live only before its periodic status and about every 2 minutes. When disabled, the
+	// default, every Pod instance is read live on every pass. The agent reads the flag when it starts.
+	InstancePodCacheReads = newFeatureFlag("InstancePodCacheReads", newBool(false))
 
 	// AllowWorkloadKubernetesAPIAccess allows workload pods to access the Kubernetes API.
 	// Required for First Class Operator (FCO) support.
@@ -99,6 +105,10 @@ var (
 	// kick-off. Disabled by default. Per-cluster + per-function-version
 	// overrides land in a follow-up CRD update.
 	NvSnapCheckpointRestore = newFeatureFlag("NvSnapCheckpointRestore", newBool(false))
+
+	// CountAllWorkerRestarts counts every NVCA worker container restart toward the worker restart threshold. When
+	// off, the worker restart score drops by 1 every worker restart score decay period.
+	CountAllWorkerRestarts = newFeatureFlag("CountAllWorkerRestarts", newBool(false))
 )
 
 // Feature flags for migrating resource limits.

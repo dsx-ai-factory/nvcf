@@ -14,8 +14,11 @@ The NVCA Operator automates deployment, upgrades, and health monitoring of NVCA,
 
 ### NVCA Attributes and Feature Flags
 
-For information on available cluster-wide attributes and feature flags,
-and how to enable/disable them, see [Feature Flags Documentation](./docs/users/byoc/featureflags.md).
+For information on cluster-wide attributes and feature flags, and how to enable/disable them, see
+[Managing Feature Flags](../../../docs/compute-plane/cluster-management/configuration.md#managing-feature-flags)
+in the NVCA configuration guide. The flags and attributes are defined in
+[`pkg/featureflag/featureflag.go`](pkg/featureflag/featureflag.go) and
+[`pkg/featureflag/attribute.go`](pkg/featureflag/attribute.go).
 
 ### Operator Cluster Configuration Keys
 
@@ -30,6 +33,8 @@ The operator supports cluster-level configuration options set via the NGC API du
 | `ModelCacheVolumeMountOptions` | Mount options (e.g., `vers=3.0,dir_mode=0777`) for model cache volumes |
 | `ClusterNetworkCIDRAllowedRange` | Allowed CIDR ranges for cluster network access |
 | `NVCFWorkerDegradationPeriodMinutes` | Time before a worker is considered degraded |
+| `NVCAWorkerContainerRestartCountToFailInstance` | NVCA worker container (utils, or llm-worker in LLM functions) restart count at which a function instance is marked failed and replaced (default `3`; other containers always use `3`) |
+| `NVCAWorkerContainerRestartScoreDecayPeriodMinutes` | Minutes it takes the NVCA worker container (utils, or llm-worker in LLM functions) restart score to drop by 1 (default `60`). Each worker restart adds 1, and NVCA replaces the instance when the score reaches `NVCAWorkerContainerRestartCountToFailInstance`. The `CountAllWorkerRestarts` feature flag turns this off so every worker restart counts |
 | `NVCASecretMirrorSourceNamespace` | Source namespace for secret mirroring to function namespaces |
 | `NVCASecretMirrorLabelSelector` | Label selector for secrets to mirror to function namespaces |
 
@@ -215,12 +220,6 @@ For complete metrics documentation including metric types, labels, usage example
 ## Debugging NVCA
 
 NVCA exposes the [`pprof` endpoint set](https://pkg.go.dev/net/http/pprof) for analyzing profile data at runtime.
-To access these data, a convenience script is provided to download a particular profile
-then visualize it with the `pprof` tool., The script requires `kubectl`, `go`, and sufficient privileges
-to exec into a pod in the "nvca-system" namespace.
-
-For example, to profile NVCA's heap:
-
-```sh
-./scripts/users/nvca-pprof.sh heap
-```
+The agent serves them under `/debug/pprof/` on its debug address, which defaults to `127.0.0.1:8181`
+(see [`pkg/nvca/agent_http_debug.go`](pkg/nvca/agent_http_debug.go) and [`pkg/nvca/cli.go`](pkg/nvca/cli.go)).
+That address is local to the agent pod, so collecting a profile requires access to the pod's network namespace.

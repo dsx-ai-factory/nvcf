@@ -15,11 +15,14 @@ package treecopy
 // page cache, where whoever reads the copy next finds it.
 
 import (
+	"context"
 	"errors"
 	"io"
 	"os"
 	"syscall"
 	"unsafe"
+
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/cachedirlayout"
 )
 
 const (
@@ -50,7 +53,7 @@ func keepOwnerAndMode(dst string, info os.FileInfo) error {
 		return nil
 	}
 	// After the chown, which clears setuid and setgid.
-	return syscall.Chmod(dst, st.Mode&0o7777)
+	return chmodNoFollow(dst, st.Mode&0o7777)
 }
 
 // makeSpecial makes the device node or FIFO info describes at dst.
@@ -116,4 +119,11 @@ func copyDirect(out io.Writer, srcPath string, buf []byte) (int64, error) {
 			return n, rerr
 		}
 	}
+}
+
+// SetCachedir filters a live cache capture. Recheck the pod with its
+// bytes staged, while a refusal can still abort the copy.
+func (c *Copier) SetCachedir(files cachedirlayout.Files, beforeCommit func(context.Context) error) {
+	c.checkedFiles = files
+	c.cachedir, c.beforeCommit = true, beforeCommit
 }

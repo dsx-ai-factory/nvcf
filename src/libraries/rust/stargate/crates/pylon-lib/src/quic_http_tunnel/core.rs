@@ -21,7 +21,7 @@ use anyhow::{Context, Result, anyhow, ensure};
 use bytes::{Buf, BufMut};
 use futures::TryStreamExt;
 use reqwest::header::{
-    CONTENT_LENGTH, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, RETRY_AFTER,
+    CONTENT_LENGTH, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, LOCATION, RETRY_AFTER,
 };
 use reqwest::{Client, Error as ReqwestError, Method, Response, StatusCode};
 use sonic_rs::JsonValueTrait;
@@ -29,9 +29,10 @@ use stargate_protocol::common::{connection_header_names, is_hop_by_hop_header};
 use stargate_protocol::tunnel_contract::{
     HEADER_MODEL, HEADER_STARGATE_ERROR_CODE, HEADER_STARGATE_EXPECTED_QUEUE_MS,
     HEADER_STARGATE_RETRY_AFTER_MS, HEADER_STARGATE_RETRY_REASON, HEADER_STARGATE_RETRYABLE,
-    HEADER_STARGATE_UPSTREAM_RETRYABLE, RETRY_REASON_CHAT_USAGE_REWRITE_SATURATED,
-    RETRY_REASON_QUEUE_ESTIMATE_MISMATCH, RETRY_REASON_UPSTREAM_ADMISSION_REJECTED,
-    is_internal_control_header,
+    HEADER_TUNNEL_PROBE, RETRY_REASON_CHAT_USAGE_REWRITE_SATURATED,
+    RETRY_REASON_QUEUE_ESTIMATE_MISMATCH, RETRY_REASON_UPSTREAM_MODEL_UNREGISTERED,
+    RETRY_REASON_UPSTREAM_OVERLOADED, RETRY_REASON_UPSTREAM_REDIRECT_REFUSED,
+    RETRY_REASON_UPSTREAM_UNAVAILABLE, TUNNEL_PROBE_PATH, is_internal_control_header,
 };
 use stargate_telemetry::{
     inject_trace_context, parent_context_from_headers, traceparent_from_headers,
@@ -85,8 +86,6 @@ pub(super) const WEBTRANSPORT_STREAM_HEADER_TIMEOUT: Duration = Duration::from_s
 #[derive(Clone, Debug)]
 pub struct PylonRetryConfig {
     pub retryable_upstream_status_codes: Vec<StatusCode>,
-    pub require_upstream_retry_header: bool,
-    pub upstream_retry_header: HeaderName,
     pub propagate_retry_after: bool,
     pub local_connect_failures_retryable: bool,
 }
@@ -95,11 +94,9 @@ impl Default for PylonRetryConfig {
     fn default() -> Self {
         Self {
             retryable_upstream_status_codes: vec![
-                StatusCode::TOO_MANY_REQUESTS,
+                StatusCode::from_u16(529).expect("529 is a valid HTTP status code"),
                 StatusCode::SERVICE_UNAVAILABLE,
             ],
-            require_upstream_retry_header: true,
-            upstream_retry_header: HeaderName::from_static(HEADER_STARGATE_UPSTREAM_RETRYABLE),
             propagate_retry_after: true,
             local_connect_failures_retryable: false,
         }
@@ -154,6 +151,7 @@ impl Default for TunnelForwardingConfig {
 
 #[derive(Clone)]
 pub(super) struct TunnelServerApp {
+    pub(super) is_reverse: bool,
     pub(super) http_client: Client,
     pub(super) inference_server_id: String,
     pub(super) upstream_http_base_url: String,
@@ -182,7 +180,10 @@ impl TunnelServerApp {
         forwarding: TunnelForwardingConfig,
     ) -> Self {
         Self {
-            http_client: Client::new(),
+            is_reverse: false,
+            // Follows redirects only within the upstream origin. A redirect
+            // status it returns is refused before relay.
+            http_client: crate::upstream_url::upstream_http_client(),
             inference_server_id,
             upstream_http_base_url,
             max_request_body_bytes: forwarding.max_request_body_bytes,
@@ -209,8 +210,10 @@ impl TunnelServerApp {
     }
 }
 
-pub(super) async fn serve_bidi_streams<Retained, Handler, HandlerFuture, LogError>(
-    retained: Retained,
+/// Serves the bidirectional streams of `connection` until `shutdown` or until
+/// the connection ends, then returns once the streams it accepted finish, so a
+/// caller can keep the tunnel open until then.
+pub(super) async fn serve_bidi_streams<Handler, HandlerFuture, LogError>(
     app: TunnelServerApp,
     connection: quinn::Connection,
     shutdown: CancellationToken,
@@ -218,26 +221,34 @@ pub(super) async fn serve_bidi_streams<Retained, Handler, HandlerFuture, LogErro
     handler: Handler,
     log_error: LogError,
 ) where
-    Retained: Send + 'static,
     Handler:
         Fn(quinn::SendStream, quinn::RecvStream, TunnelServerApp) -> HandlerFuture + Send + 'static,
     HandlerFuture: Future<Output = Result<()>> + Send + 'static,
     LogError: Fn(anyhow::Error) + Copy + Send + 'static,
 {
-    let _retained = retained;
+    let accepted = TaskTracker::new();
     loop {
         tokio::select! {
             _ = shutdown.cancelled() => break,
             stream = connection.accept_bi() => {
                 let Ok((send, recv)) = stream else { break };
                 let future = handler(send, recv, app.clone());
-                stream_tracker.spawn(async move {
+                stream_tracker.spawn(accepted.track_future(async move {
                     let Err(error) = future.await else { return };
                     log_error(error);
-                });
+                }));
             }
         }
     }
+    accepted.close();
+    accepted.wait().await;
+}
+
+/// Keeps `connection` open up to `linger` or until the peer closes it. A relay
+/// in front of the router acknowledges response bytes before it passes them on
+/// and drops them when the tunnel closes.
+pub(super) async fn linger_until_peer_closes(connection: &quinn::Connection, linger: Duration) {
+    let _ = tokio::time::timeout(linger, connection.closed()).await;
 }
 
 macro_rules! emit_at_info_or_debug {
@@ -623,6 +634,7 @@ async fn relay_upstream_response(
         status,
         response.headers(),
         &app.retry,
+        app.upstream_backend,
         app.metrics.as_deref(),
         &app.inference_server_id,
     )
@@ -719,7 +731,22 @@ pub(super) async fn forward_tunnel_request(
         path_and_query,
         headers: mut request_headers,
     } = request;
+    if app.is_reverse
+        && method == Method::GET
+        && path_and_query == TUNNEL_PROBE_PATH
+        && request_headers
+            .get(HEADER_TUNNEL_PROBE)
+            .is_some_and(|value| value == "1")
+        && !request_headers.contains_key(HEADER_MODEL)
+    {
+        transport
+            .send_response_head(StatusCode::NO_CONTENT, HeaderMap::new())
+            .await?;
+        return transport.finish_response().await;
+    }
     let health_request = is_health_request_path(&path_and_query);
+    // Counted for the drain summary. A health probe is not a request.
+    let _drain_request = (!health_request).then(|| app.runtime_state.begin_drain_request());
     let observation_endpoint = request_observation_endpoint(&method, &path_and_query);
     let path_and_query = if health_request {
         health_probe_path_and_query(&app.upstream_health_paths, &path_and_query)
@@ -897,6 +924,27 @@ pub(super) async fn forward_tunnel_request(
             return Err(anyhow!("tunnel peer stopped the response stream"));
         }
     };
+    let refused_redirect = match &upstream_result {
+        Ok(response) if is_redirect_status(response.status()) => Some(format!(
+            "upstream answered {} and the redirect was not followed",
+            response.status().as_u16()
+        )),
+        Err(UpstreamRequestError::Send(source)) => refused_redirect_cause(source),
+        Err(UpstreamRequestError::Build(_)) | Ok(_) => None,
+    };
+    if let Some(cause) = refused_redirect {
+        if let Some(lifecycle) = lifecycle.as_mut() {
+            lifecycle.fail();
+        }
+        let status = record_upstream_redirect_refused(app, &cause);
+        return send_complete_response(
+            transport,
+            status,
+            upstream_redirect_refused_headers(),
+            problem_details_body(status, "upstream redirect refused"),
+        )
+        .await;
+    }
     let response = match upstream_result {
         Ok(response) => response,
         Err(error) if matches!(&error, UpstreamRequestError::Send(source) if source.is_connect()) =>
@@ -1002,7 +1050,7 @@ async fn send_upstream_request(
     let mut upstream_headers = HeaderMap::with_capacity(request_headers.len());
     let connection_headers = connection_header_names(request_headers);
     for (name, value) in request_headers {
-        if should_forward_header(name, &app.retry) && !connection_headers.contains(name) {
+        if should_forward_header(name) && !connection_headers.contains(name) {
             upstream_headers.append(name, value.clone());
         }
     }
@@ -1267,21 +1315,16 @@ pub(super) fn build_response_headers(
     status: StatusCode,
     response_headers: &HeaderMap,
     retry: &PylonRetryConfig,
+    upstream_backend: UpstreamBackend,
     metrics: Option<&PylonMetrics>,
     inference_server_id: &str,
 ) -> Result<HeaderMap> {
     let mut header_frame = HeaderMap::new();
-    let upstream_retry_header_present = response_headers
-        .get(&retry.upstream_retry_header)
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| value.eq_ignore_ascii_case("true"));
-    let status_retryable = retry.retryable_upstream_status_codes.contains(&status);
-    let retryable =
-        status_retryable && (!retry.require_upstream_retry_header || upstream_retry_header_present);
-    let reason = if retryable {
-        RETRY_REASON_UPSTREAM_ADMISSION_REJECTED
-    } else if status_retryable {
-        "missing_upstream_retry_header"
+    let backend_error_reason =
+        backend_error_retry_reason(status, response_headers, retry, upstream_backend);
+    let retryable = backend_error_reason.is_some();
+    let reason = if let Some(reason) = backend_error_reason {
+        reason
     } else if !status.is_success() {
         "upstream_nonretryable_status"
     } else {
@@ -1292,7 +1335,6 @@ pub(super) fn build_response_headers(
         upstream.status = status.as_u16(),
         tunnel.retryable = retryable,
         tunnel.retry_reason = reason,
-        upstream.retry_header_present = upstream_retry_header_present,
         "classified upstream response"
     );
     if !status.is_success() {
@@ -1300,11 +1342,7 @@ pub(super) fn build_response_headers(
     }
 
     if retryable {
-        insert_retry_metadata(
-            &mut header_frame,
-            true,
-            RETRY_REASON_UPSTREAM_ADMISSION_REJECTED,
-        );
+        insert_retry_metadata(&mut header_frame, true, reason);
         if retry.propagate_retry_after
             && let Some(retry_after_ms) = retry_after_millis(response_headers)
         {
@@ -1316,12 +1354,43 @@ pub(super) fn build_response_headers(
         }
     }
     let connection_headers = connection_header_names(response_headers);
+    // Redirect statuses are refused before relay. As defense in depth, no 3xx
+    // carries a Location through the tunnel, where a caller could follow it.
+    let drop_location = status.is_redirection();
     for (name, value) in response_headers {
-        if should_forward_response_header(name, retry) && !connection_headers.contains(name) {
+        if should_forward_response_header(name)
+            && !connection_headers.contains(name)
+            && !(drop_location && name == LOCATION)
+        {
             header_frame.append(name, value.clone());
         }
     }
     Ok(header_frame)
+}
+
+/// The response head is classified before any output is relayed, so these
+/// model server refusals are safe to retry on another instance.
+fn backend_error_retry_reason(
+    status: StatusCode,
+    response_headers: &HeaderMap,
+    retry: &PylonRetryConfig,
+    upstream_backend: UpstreamBackend,
+) -> Option<&'static str> {
+    let listed = retry.retryable_upstream_status_codes.contains(&status);
+    match status.as_u16() {
+        529 if listed => Some(RETRY_REASON_UPSTREAM_OVERLOADED),
+        // Dynamo answers an empty 404 once the model has left its registry; a
+        // 404 with a body is the model server's own answer to the request.
+        404 if upstream_backend == UpstreamBackend::Dynamo
+            && response_headers
+                .get(CONTENT_LENGTH)
+                .is_some_and(|value| value.as_bytes() == b"0") =>
+        {
+            Some(RETRY_REASON_UPSTREAM_MODEL_UNREGISTERED)
+        }
+        _ if listed => Some(RETRY_REASON_UPSTREAM_UNAVAILABLE),
+        _ => None,
+    }
 }
 
 fn retry_after_millis(response_headers: &HeaderMap) -> Option<u64> {
@@ -1404,6 +1473,65 @@ pub(super) fn model_generation_unavailable_headers(app: &TunnelServerApp) -> Hea
     headers
 }
 
+/// Statuses that HTTP clients follow. The upstream client already follows
+/// every same-origin redirect it can resolve, so one that still reaches Pylon
+/// was refused, had no usable `Location`, or had a body that could not be
+/// replayed. Relaying it would let the caller on the other side of the tunnel
+/// follow it instead.
+fn is_redirect_status(status: StatusCode) -> bool {
+    matches!(
+        status,
+        StatusCode::MOVED_PERMANENTLY
+            | StatusCode::FOUND
+            | StatusCode::SEE_OTHER
+            | StatusCode::TEMPORARY_REDIRECT
+            | StatusCode::PERMANENT_REDIRECT
+    )
+}
+
+/// Why the upstream client refused a redirect, or `None` for any other send
+/// failure. Policy refusals are redirect errors; their message is kept without
+/// the URL that the outer error adds. A `Location` that resolves as a URI
+/// reference but not as a URL fails as a builder error carrying the URL parse
+/// error. The request URL was parsed before sending, so that error can only
+/// come from a redirect.
+fn refused_redirect_cause(error: &ReqwestError) -> Option<String> {
+    let source = std::error::Error::source(error);
+    if error.is_redirect() {
+        return Some(
+            source.map_or_else(|| "redirect policy error".to_string(), ToString::to_string),
+        );
+    }
+    let parse_error = source?.downcast_ref::<url::ParseError>()?;
+    error
+        .is_builder()
+        .then(|| format!("invalid redirect location: {parse_error}"))
+}
+
+pub(super) fn upstream_redirect_refused_headers() -> HeaderMap {
+    let mut headers = problem_response_headers(RETRY_REASON_UPSTREAM_REDIRECT_REFUSED);
+    insert_retry_metadata(&mut headers, false, RETRY_REASON_UPSTREAM_REDIRECT_REFUSED);
+    headers
+}
+
+fn record_upstream_redirect_refused(app: &TunnelServerApp, cause: &str) -> StatusCode {
+    tracing::warn!(
+        inference_server_id = %app.inference_server_id,
+        cause,
+        "refused an upstream redirect"
+    );
+    // Another instance of the same model server would answer the same way.
+    let status = StatusCode::BAD_GATEWAY;
+    record_failure_metric(
+        app.metrics.as_deref(),
+        &app.inference_server_id,
+        status,
+        false,
+        RETRY_REASON_UPSTREAM_REDIRECT_REFUSED,
+    );
+    status
+}
+
 pub(super) fn record_local_connect_failure(
     app: &TunnelServerApp,
     error: &UpstreamRequestError,
@@ -1467,16 +1595,23 @@ pub(super) fn problem_details_body(status: StatusCode, detail: impl Into<String>
 
 pub(super) fn join_base_path(base: &str, path_and_query: &str) -> Result<url::Url> {
     let base = url::Url::parse(base).context("invalid upstream_http_base_url")?;
-    if path_and_query.starts_with('/') {
+    let joined = if path_and_query.starts_with('/') {
         base.join(path_and_query)
     } else {
         base.join(&format!("/{path_and_query}"))
     }
-    .context("join upstream path failed")
+    .context("join upstream path failed")?;
+    // A scheme-relative path such as `//host/x` (or `/\host/x`) is a URL
+    // reference to another authority. Tunnel paths must stay on the upstream.
+    ensure!(
+        joined.origin() == base.origin(),
+        "upstream path must not change the upstream origin"
+    );
+    Ok(joined)
 }
 
-pub(super) fn should_forward_header(name: &HeaderName, retry: &PylonRetryConfig) -> bool {
-    !is_tunnel_control_header(name, retry)
+pub(super) fn should_forward_header(name: &HeaderName) -> bool {
+    !is_tunnel_control_header(name)
         && !backend::dynamo::is_stripped_engine_header(name)
         && !matches!(
             name.as_str(),
@@ -1484,15 +1619,13 @@ pub(super) fn should_forward_header(name: &HeaderName, retry: &PylonRetryConfig)
         )
 }
 
-pub(super) fn should_forward_response_header(name: &HeaderName, retry: &PylonRetryConfig) -> bool {
-    !is_tunnel_control_header(name, retry) && name != CONTENT_LENGTH
+pub(super) fn should_forward_response_header(name: &HeaderName) -> bool {
+    !is_tunnel_control_header(name) && name != CONTENT_LENGTH
 }
 
-fn is_tunnel_control_header(name: &HeaderName, retry: &PylonRetryConfig) -> bool {
+fn is_tunnel_control_header(name: &HeaderName) -> bool {
     // HeaderName is normalized, so this policy stays allocation-free on both hot paths.
-    name == retry.upstream_retry_header
-        || is_hop_by_hop_header(name)
-        || is_internal_control_header(name)
+    is_hop_by_hop_header(name) || is_internal_control_header(name)
 }
 
 #[cfg(test)]
@@ -1502,7 +1635,9 @@ mod tests {
     use axum::response::Response as AxumResponse;
     use axum::routing::post;
     use stargate_proto::pb::InferenceServerStatus;
-    use stargate_protocol::tunnel_contract::{HEADER_INPUT_TOKENS, HEADER_REQUEST_ID};
+    use stargate_protocol::tunnel_contract::{
+        HEADER_INPUT_TOKENS, HEADER_REQUEST_ID, HEADER_STARGATE_UPSTREAM_RETRYABLE,
+    };
 
     use crate::test_support::TestHttpServer;
 
@@ -1522,6 +1657,139 @@ mod tests {
             )),
             ResponseRelayError::Upstream(_)
         ));
+    }
+
+    #[test]
+    fn join_base_path_keeps_upstream_origin() {
+        let base = "http://127.0.0.1:8000";
+        for (path, expected) in [
+            (
+                "/v1/chat/completions",
+                "http://127.0.0.1:8000/v1/chat/completions",
+            ),
+            ("v1/models?x=1", "http://127.0.0.1:8000/v1/models?x=1"),
+            ("/v1/../health", "http://127.0.0.1:8000/health"),
+            ("/a//b", "http://127.0.0.1:8000/a//b"),
+        ] {
+            assert_eq!(join_base_path(base, path).unwrap().as_str(), expected);
+        }
+    }
+
+    #[test]
+    fn join_base_path_rejects_paths_that_change_the_upstream_origin() {
+        let base = "http://127.0.0.1:8000";
+        for path in [
+            "//192.0.2.10/v1/models",
+            "//127.0.0.1:9000/v1/chat/completions",
+            "/\\example.com/v1/models",
+            "//user@example.com/",
+        ] {
+            let error = join_base_path(base, path).unwrap_err();
+            assert!(
+                error.to_string().contains("upstream origin"),
+                "path {path:?} produced unexpected error: {error:#}"
+            );
+        }
+    }
+
+    #[test]
+    fn join_base_path_keeps_encoded_and_backslash_inputs_on_the_upstream() {
+        let base = "http://127.0.0.1:8000";
+        for (path, expected) in [
+            (
+                "/%2F%2F192.0.2.10/v1/models",
+                "http://127.0.0.1:8000/%2F%2F192.0.2.10/v1/models",
+            ),
+            (
+                "%2F%2F192.0.2.10/v1/models",
+                "http://127.0.0.1:8000/%2F%2F192.0.2.10/v1/models",
+            ),
+            (
+                "/%5C%5C192.0.2.10/v1/models",
+                "http://127.0.0.1:8000/%5C%5C192.0.2.10/v1/models",
+            ),
+            (
+                "/v1/models?next=//192.0.2.10/x",
+                "http://127.0.0.1:8000/v1/models?next=//192.0.2.10/x",
+            ),
+        ] {
+            let joined = join_base_path(base, path).unwrap();
+            assert_eq!(joined.as_str(), expected, "path {path:?}");
+        }
+        // Backslashes count as slashes in http(s) URLs. Every variant must
+        // either fail or stay on the upstream origin.
+        for path in [
+            "/\\192.0.2.10/v1/models",
+            "\\\\192.0.2.10/v1/models",
+            "\\/192.0.2.10/v1/models",
+            "/\\\\192.0.2.10/v1/models",
+            "\t//192.0.2.10/v1/models",
+            "//%31%39%32.0.2.10/v1/models",
+        ] {
+            if let Ok(joined) = join_base_path(base, path) {
+                assert_eq!(joined.host_str(), Some("127.0.0.1"), "path {path:?}");
+                assert_eq!(joined.port(), Some(8000), "path {path:?}");
+            }
+        }
+        assert!(join_base_path(base, "/\\192.0.2.10/v1/models").is_err());
+    }
+
+    #[tokio::test]
+    async fn upstream_client_does_not_follow_cross_origin_redirects() {
+        let other = TestHttpServer::spawn(
+            Router::new().route("/target", axum::routing::get(|| async { "other origin" })),
+        )
+        .await;
+        let target = format!("{}/target", other.as_str());
+        let upstream = TestHttpServer::spawn(
+            Router::new()
+                .route(
+                    "/cross",
+                    axum::routing::get(move || {
+                        let target = target.clone();
+                        async move { axum::response::Redirect::temporary(&target) }
+                    }),
+                )
+                .route(
+                    "/same",
+                    axum::routing::get(|| async { axum::response::Redirect::temporary("/final") }),
+                )
+                .route("/final", axum::routing::get(|| async { "same origin" })),
+        )
+        .await;
+        let app = TunnelServerApp::new(
+            "redirect-test".to_string(),
+            upstream.as_str().to_string(),
+            TunnelForwardingConfig::default(),
+        );
+        let headers = HeaderMap::new();
+        let send = |path: &'static str| {
+            send_upstream_request(
+                &app,
+                None,
+                UpstreamRequestParts {
+                    method: Method::GET,
+                    path_and_query: path,
+                    headers: &headers,
+                    body: Vec::new(),
+                    health_request: true,
+                    priority: None,
+                },
+            )
+        };
+
+        let cross = send("/cross").await;
+        assert!(
+            cross.is_err(),
+            "a cross-origin redirect must fail the request, not be returned"
+        );
+
+        let same = send("/same").await.expect("same-origin redirect response");
+        assert_eq!(same.status(), StatusCode::OK);
+        assert_eq!(same.text().await.unwrap(), "same origin");
+
+        upstream.shutdown().await;
+        other.shutdown().await;
     }
 
     fn force_chat_usage(body: &[u8]) -> Result<(Vec<u8>, bool), &'static str> {
@@ -1607,12 +1875,106 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(response.text().await.unwrap(), "ok");
-        let forwarded =
-            build_response_headers(StatusCode::OK, &headers, &app.retry, None, "header-test")
-                .unwrap();
+        let forwarded = build_response_headers(
+            StatusCode::OK,
+            &headers,
+            &app.retry,
+            app.upstream_backend,
+            None,
+            "header-test",
+        )
+        .unwrap();
         assert_eq!(forwarded.len(), 1);
         assert_eq!(forwarded["x-end-to-end"], "preserved");
         server.shutdown().await;
+    }
+
+    #[test]
+    fn backend_errors_before_output_are_marked_retryable() {
+        use UpstreamBackend::{Dynamo, Passthrough};
+        const DEFAULT: &[u16] = &[529, 503];
+        const WITH_429: &[u16] = &[529, 503, 429];
+        const WITHOUT_529: &[u16] = &[503];
+        const EMPTY: &[u16] = &[];
+        // (label, backend mode, retryable status list, status, content-length,
+        // backend sends x-stargate-upstream-retryable (no effect), expected
+        // retry reason)
+        #[rustfmt::skip] // one case per line
+        let cases = [
+            ("overloaded", Dynamo, DEFAULT, 529, Some("120"), false, Some("upstream_overloaded")),
+            ("passthrough_overloaded", Passthrough, DEFAULT, 529, Some("120"), false, Some("upstream_overloaded")),
+            ("not_ready", Dynamo, DEFAULT, 503, Some("80"), false, Some("upstream_unavailable")),
+            ("not_ready_with_header", Dynamo, DEFAULT, 503, Some("80"), true, Some("upstream_unavailable")),
+            ("model_unregistered", Dynamo, DEFAULT, 404, Some("0"), false, Some("upstream_model_unregistered")),
+            ("passthrough_empty_404", Passthrough, DEFAULT, 404, Some("0"), false, None),
+            ("model_not_found", Dynamo, DEFAULT, 404, Some("63"), false, None),
+            ("chunked_404", Dynamo, DEFAULT, 404, None, false, None),
+            ("server_error", Dynamo, DEFAULT, 500, Some("90"), false, None),
+            ("bad_gateway", Dynamo, DEFAULT, 502, Some("20"), false, None),
+            ("gateway_timeout", Dynamo, DEFAULT, 504, Some("20"), false, None),
+            ("rate_limited", Dynamo, DEFAULT, 429, Some("20"), false, None),
+            ("rate_limited_with_header", Dynamo, DEFAULT, 429, Some("20"), true, None),
+            ("bad_request", Dynamo, DEFAULT, 400, Some("20"), false, None),
+            ("ok", Dynamo, DEFAULT, 200, Some("20"), false, None),
+            ("listed_429", Dynamo, WITH_429, 429, Some("20"), false, Some("upstream_unavailable")),
+            ("empty_list_overloaded", Dynamo, EMPTY, 529, Some("120"), false, None),
+            ("empty_list_not_ready", Dynamo, EMPTY, 503, Some("80"), false, None),
+            ("empty_list_model_unregistered", Dynamo, EMPTY, 404, Some("0"), false, Some("upstream_model_unregistered")),
+            ("unlisted_529", Dynamo, WITHOUT_529, 529, Some("120"), false, None),
+            ("listed_503_without_529", Dynamo, WITHOUT_529, 503, Some("80"), false, Some("upstream_unavailable")),
+        ];
+        for (label, upstream_backend, list, status, content_length, has_header, expected_reason) in
+            cases
+        {
+            let mut upstream = HeaderMap::new();
+            if let Some(content_length) = content_length {
+                upstream.insert(CONTENT_LENGTH, HeaderValue::from_static(content_length));
+            }
+            if has_header {
+                upstream.insert(
+                    HEADER_STARGATE_UPSTREAM_RETRYABLE,
+                    HeaderValue::from_static("true"),
+                );
+            }
+            let retry = PylonRetryConfig {
+                retryable_upstream_status_codes: list
+                    .iter()
+                    .map(|code| StatusCode::from_u16(*code).unwrap())
+                    .collect(),
+                ..PylonRetryConfig::default()
+            };
+            let metrics = PylonMetrics::new().expect("metrics should initialize");
+            let forwarded = build_response_headers(
+                StatusCode::from_u16(status).unwrap(),
+                &upstream,
+                &retry,
+                upstream_backend,
+                Some(&metrics),
+                "inst-a",
+            )
+            .unwrap();
+            let header = |name| forwarded.get(name).map(|value| value.to_str().unwrap());
+            assert_eq!(
+                header(HEADER_STARGATE_RETRY_REASON),
+                expected_reason,
+                "{label}"
+            );
+            assert_eq!(
+                header(HEADER_STARGATE_RETRYABLE),
+                expected_reason.map(|_| "true"),
+                "{label}"
+            );
+            assert_eq!(header(HEADER_STARGATE_UPSTREAM_RETRYABLE), None, "{label}");
+            let sample = match expected_reason {
+                Some(reason) => format!(
+                    r#"pylon_retryable_responses_total{{inference_server_id="inst-a",reason="{reason}",status="{status}"}} 1"#
+                ),
+                None if status >= 400 => r#"pylon_nonretryable_failures_total{inference_server_id="inst-a",reason="upstream_nonretryable_status"} 1"#.to_string(),
+                None => continue,
+            };
+            let metrics = metrics.gather_text().expect("metrics should encode");
+            assert!(metrics.contains(&sample), "{label}:\n{metrics}");
+        }
     }
 
     #[tokio::test]
@@ -1726,6 +2088,71 @@ mod tests {
                 .await
                 .expect_err("blocked request task should be cancelled")
                 .is_cancelled()
+        );
+    }
+
+    #[tokio::test]
+    async fn drain_counters_count_forwarded_requests_but_not_health_probes() {
+        use crate::drain::DrainSummary;
+
+        let (app, _observations) = observed_app("http://127.0.0.1:0");
+        let counters = app.runtime_state.drain_counters();
+        let before = counters.snapshot();
+        let since_before = |counters: &crate::drain::DrainCounters| {
+            DrainSummary::between(before, counters.snapshot(), Duration::ZERO, Duration::ZERO)
+        };
+
+        let health = TunnelRequestParts {
+            method: Method::GET,
+            path_and_query: "/health".to_string(),
+            headers: HeaderMap::new(),
+        };
+        let _ = forward_tunnel_request(&app, health, &mut TestTransport::default()).await;
+        let after_health = since_before(&counters);
+        assert_eq!(
+            (after_health.accepted, after_health.completed),
+            (0, 0),
+            "a health probe is not counted"
+        );
+
+        let gate = TestGate {
+            entered: Arc::new(tokio::sync::Notify::new()),
+            release: Arc::new(tokio::sync::Notify::new()),
+        };
+        let read_entered = gate.entered.clone();
+        let release = gate.release.clone();
+        let request_app = app.clone();
+        let request_task = tokio::spawn(async move {
+            let mut transport = TestTransport {
+                request_body: br#"{"messages":[],"stream":true}"#.to_vec(),
+                request_body_gate: Some(gate),
+                ..TestTransport::default()
+            };
+            forward_tunnel_request(
+                &request_app,
+                observed_request("/v1/chat/completions"),
+                &mut transport,
+            )
+            .await
+        });
+
+        read_entered.notified().await;
+        assert_eq!(
+            counters.snapshot().in_flight(),
+            1,
+            "a request counts while it runs"
+        );
+
+        release.notify_one();
+        let _ = request_task.await.expect("request task should finish");
+        let after_request = since_before(&counters);
+        assert_eq!(
+            (
+                after_request.accepted,
+                after_request.completed,
+                after_request.cut_off
+            ),
+            (1, 1, 0)
         );
     }
 
@@ -2131,6 +2558,73 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn only_internal_reverse_probe_skips_request_accounting() {
+        let query = format!("{TUNNEL_PROBE_PATH}?q=1");
+        for (label, reverse, method, path, marker, local) in [
+            ("probe", true, Method::GET, TUNNEL_PROBE_PATH, "1", true),
+            ("direct", false, Method::GET, TUNNEL_PROBE_PATH, "1", false),
+            ("post", true, Method::POST, TUNNEL_PROBE_PATH, "1", false),
+            ("query", true, Method::GET, query.as_str(), "1", false),
+            ("unmarked", true, Method::GET, TUNNEL_PROBE_PATH, "", false),
+            ("unknown", true, Method::GET, TUNNEL_PROBE_PATH, "2", false),
+        ] {
+            let (mut app, observations) = observed_app("http://127.0.0.1:1");
+            app.is_reverse = reverse;
+            let mut headers = HeaderMap::new();
+            if !marker.is_empty() {
+                headers.insert(HEADER_TUNNEL_PROBE, marker.parse().unwrap());
+            }
+            let request = TunnelRequestParts {
+                method,
+                path_and_query: path.into(),
+                headers,
+            };
+            let mut transport = TestTransport::default();
+            forward_tunnel_request(&app, request, &mut transport)
+                .await
+                .unwrap();
+            let expected = if local {
+                StatusCode::NO_CONTENT
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            assert_eq!(transport.response_heads, [expected], "{label}");
+            assert_eq!(transport.response_events.is_empty(), local, "{label}");
+            assert_eq!(
+                app.runtime_state.drain_counters().snapshot() == Default::default(),
+                local,
+                "{label}"
+            );
+            assert!(observations.is_empty(), "{label}");
+        }
+    }
+
+    #[tokio::test]
+    async fn model_request_on_probe_path_still_reaches_backend() {
+        let server = TestHttpServer::spawn(Router::new().route(
+            TUNNEL_PROBE_PATH,
+            axum::routing::get(|| async { "application" }),
+        ))
+        .await;
+        let (mut app, _) = observed_app(server.as_str());
+        app.is_reverse = true;
+        let mut request = observed_request(TUNNEL_PROBE_PATH);
+        request.method = Method::GET;
+        request
+            .headers
+            .insert(HEADER_TUNNEL_PROBE, HeaderValue::from_static("1"));
+        let mut transport = TestTransport {
+            request_body: b"{}".to_vec(),
+            ..TestTransport::default()
+        };
+        forward_tunnel_request(&app, request, &mut transport)
+            .await
+            .unwrap();
+        assert_eq!(transport.response_heads, [StatusCode::OK]);
+        assert_eq!(transport.response_events.concat(), b"application");
+    }
+
     fn observed_states(
         observations: &flume::Receiver<crate::RequestObservationEvent>,
     ) -> Vec<crate::RequestObservationState> {
@@ -2222,6 +2716,10 @@ mod tests {
             },
             QueueAdmissionDecision::MissingEstimate,
             QueueAdmissionDecision::UnknownLocalEstimate { expected_ms: 1 },
+            QueueAdmissionDecision::UnmeasuredRate {
+                expected_ms: 1,
+                actual_ms: 2,
+            },
             QueueAdmissionDecision::Disabled,
         ] {
             assert!(!queue_decision_logs_at_info(&decision));

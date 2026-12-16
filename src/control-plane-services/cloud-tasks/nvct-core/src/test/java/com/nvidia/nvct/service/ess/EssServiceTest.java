@@ -208,8 +208,9 @@ class EssServiceTest {
 
     @Test
     void testFetchingNonExistingSecretNames() {
-        // Fetch secret names without saving secrets for a task.
-        var result = essService.getSecretNames(TEST_TASK_ID_1);
+        // Fetch secret names without saving secrets for a task. A random id is never cached by
+        // another test sharing the EssService singleton.
+        var result = essService.getSecretNames(UUID.randomUUID());
         assertThat(result).isNotNull().isEmpty();
     }
 

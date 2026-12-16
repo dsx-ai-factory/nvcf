@@ -28,12 +28,14 @@ go_library(
         "//src/libraries/go/lib/pkg/core",
         "@com_github_go_jose_go_jose_v4//:go-jose",
         "@com_github_go_jose_go_jose_v4//jwt",
+        "@com_github_sirupsen_logrus//:logrus",
     ],
 )
 
 go_test(
     name = "oauth_test",
     srcs = [
+        "jwks_decode_test.go",
         "jwks_test.go",
         "jwtcache_test.go",
         "types_test.go",
@@ -43,6 +45,8 @@ go_test(
     deps = [
         "//src/libraries/go/lib/pkg/core",
         "@com_github_go_jose_go_jose_v4//:go-jose",
+        "@com_github_go_jose_go_jose_v4//jwt",
+        "@com_github_sirupsen_logrus//:logrus",
         "@com_github_stretchr_testify//assert",
         "@com_github_stretchr_testify//require",
         "@io_k8s_apimachinery//pkg/apis/meta/v1:meta",

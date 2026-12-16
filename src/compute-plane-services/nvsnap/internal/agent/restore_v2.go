@@ -35,10 +35,12 @@ limitations under the License.
 package agent
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -49,16 +51,17 @@ import (
 
 	"github.com/sirupsen/logrus"
 	"go.opentelemetry.io/otel/attribute"
-	"go.opentelemetry.io/otel/codes"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/containerd"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/toollog"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/tracing"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 )
 
 // errNotPlaceholder marks a restore refused because the target already runs
 // a GPU workload: a pod restored before, or not a placeholder at all.
-var errNotPlaceholder = errors.New("refusing to restore into a non-placeholder")
+var errNotPlaceholder = report.Sentinel(report.NewCode("NOT_PLACEHOLDER"), report.Msg("refusing to restore into a non-placeholder"))
 
 func (a *Agent) restoreV2(ctx context.Context, metadata *CheckpointMetadata, checkpointDir string, placeholderInfo *containerd.ContainerInfo, startTime time.Time, group restoreV2Group, log *logrus.Entry) (*RestoreResult, error) {
 	if placeholderInfo == nil {
@@ -112,14 +115,23 @@ func (a *Agent) restoreV2(ctx context.Context, metadata *CheckpointMetadata, che
 	// From here the restore changes the placeholder; a marker names it until
 	// the restore ends, so the next run of an agent that stops mid-restore
 	// replaces it rather than leave a tree half restored (capture_marker.go).
+	// A restore whose engine runs and takes no requests hands the marker
+	// to whoever disposes of the placeholder (restoreTail.run): an agent
+	// that stops before the disposal replaces it on its next run.
+	clearMarker, markerKept := func() {}, false
 	if uid := placeholderInfo.Labels["io.kubernetes.pod.uid"]; uid != "" {
-		clearMarker, merr := a.markCapturing(captureMarker{Namespace: placeholderInfo.Labels["io.kubernetes.pod.namespace"],
+		c, merr := a.markCapturing(captureMarker{Namespace: placeholderInfo.Labels["io.kubernetes.pod.namespace"],
 			Pod: placeholderInfo.Labels["io.kubernetes.pod.name"], UID: uid})
 		if merr != nil {
 			return nil, merr
 		}
-		defer clearMarker()
+		clearMarker = c
 	}
+	defer func() {
+		if !markerKept {
+			clearMarker()
+		}
+	}()
 
 	// Refuse to restore into a placeholder that never pushed its own pid
 	// allocations clear of the dumped range. CRIU recreates the dumped tree at
@@ -171,14 +183,14 @@ func (a *Agent) restoreV2(ctx context.Context, metadata *CheckpointMetadata, che
 		}
 		log.WithField("maxNSPID", maxPID).Info("criu-v2: placeholder reserved its pid range")
 	}
-	// CRIU's log and stats, in a directory of the agent's.
-	criuWorkDir := filepath.Join(a.config.CheckpointDir, ".restore-work", strconv.Itoa(hostPID))
-	_ = os.RemoveAll(criuWorkDir)
-	if merr := os.MkdirAll(criuWorkDir, 0o700); merr != nil {
-		return nil, fmt.Errorf("criu-v2: restore work directory: %w", merr)
+	// CRIU's log, stats and lists, in a work directory of the tool log's:
+	// never under the checkpoint directory the node serves.
+	tw, err := toollog.NewWork(ctx, "restore")
+	if err != nil {
+		return nil, fmt.Errorf("criu-v2: restore work directory: %w", err)
 	}
-	defer func() { _ = os.RemoveAll(criuWorkDir) }()
-	criuWork, err := openConfinedDir(criuWorkDir)
+	defer tw.Remove()
+	criuWork, err := openConfinedDir(tw.Dir())
 	if err != nil {
 		return nil, fmt.Errorf("criu-v2: restore work directory: %w", err)
 	}
@@ -208,6 +220,14 @@ func (a *Agent) restoreV2(ctx context.Context, metadata *CheckpointMetadata, che
 			return nil, fmt.Errorf("gpushare: %s is not in the placeholder's node bundle (version %s predates gpushare)", gpushareToolName, tools.version)
 		}
 	}
+	// A restore that could not bring a paused NIXL KV connector back is
+	// refused before CRIU runs, as a restore that did not run here. The
+	// tool's pid is the restored tree's, known after its GPU resume.
+	toolPID := 0
+	resumeNIXL, nerr := a.nixlResumeFor(ctx, gs, tools.gpuToolText(), metadata.SourcePodIP, group, &toolPID, log)
+	if nerr != nil {
+		return nil, nerr
+	}
 	// A group restore's session: the driver learns from it that this pod
 	// is restored, and answers with the unlock (and, for gpushare, the
 	// handle exchange of the resume).
@@ -232,7 +252,7 @@ func (a *Agent) restoreV2(ctx context.Context, metadata *CheckpointMetadata, che
 		log = log.WithField("fabricSession", group.Session)
 	}
 	directIO := gs != nil && criuSupportsDirectImageIO(a.agentCRIUHelp())
-	args := pidNSRestoreArgs(checkpointDir, criuWorkDir, PIDNSRestoreRoot, pidnsCapture.Mounts, pidnsCapture.UnixListeners,
+	args := pidNSRestoreArgs(checkpointDir, tw, PIDNSRestoreRoot, pidnsCapture.Mounts, pidnsCapture.UnixListeners,
 		gs != nil, directIO, group.InetAddrMap, resolveCRIUPluginDir(a.config.CRIUPath, log))
 	args = append(args, stdioInheritFDs(pidnsCapture)...)
 	// The restore does not count as time the restored tasks ran
@@ -240,7 +260,22 @@ func (a *Agent) restoreV2(ctx context.Context, metadata *CheckpointMetadata, che
 	// the GPU resume: every task stays stopped until the clocks are there
 	// (restore_clock_gpu.go).
 	clockThroughGPU := gs != nil && clockThroughGPUSupported(a.agentCRIUHelp(), tools.gpuToolText())
-	if clockArgs, budget := restoreClockArgs(checkpointDir, criuSupportsTimensBudget(a.agentCRIUHelp()), clockThroughGPU); clockArgs != nil {
+	// firstOnNode: this node has no restore of this checkpoint on record. Its
+	// span is then a sample of the cluster's learned spans
+	// (restore_span_learned.go), which are for exactly such restores.
+	firstOnNode := !hasRestoreSpan(checkpointDir)
+	spanMS, spanLearned := group.SpanMS, group.SpanLearned
+	if clockThroughGPU && spanMS == 0 && firstOnNode {
+		// A restore of its own, the first of this checkpoint on this node:
+		// the cluster's learned span, bounded by the estimate.
+		if gpu, members, size := checkpointShape(metadata); gpu != "" {
+			if ms, ok := a.learnedRestoreSpan(ctx, gpu, members, size); ok {
+				spanMS, spanLearned = ms, true
+				log.WithField("learnedSpanMs", ms).Info("criu-v2: no restore of this checkpoint on this node yet; budgeting the clocks with the cluster's learned span")
+			}
+		}
+	}
+	if clockArgs, budget := restoreClockArgs(checkpointDir, criuSupportsTimensBudget(a.agentCRIUHelp()), clockThroughGPU, spanMS, spanLearned); clockArgs != nil {
 		args = append(args, clockArgs...)
 		msg := "criu-v2: the restored clocks continue from the dump once the restore has taken its budget"
 		if clockThroughGPU {
@@ -281,51 +316,11 @@ func (a *Agent) restoreV2(ctx context.Context, metadata *CheckpointMetadata, che
 	// namespace it runs in, which must be the pod's
 	// (docs/design/TOOLS-OUTSIDE-THE-WORKLOAD.md).
 	nsArgs := append([]string{"-t", strconv.Itoa(hostPID), "-p", "-n", "--", self, "pidns-restore-exec", a.config.CRIUPath}, args...)
-	cmd := exec.CommandContext(rctx, "nsenter", nsArgs...) //nolint:gosec // the agent's own binaries, arguments it builds
-	cmd.ExtraFiles = files
-	// criu forks the restorer and the restored tree below it. A failed
-	// restore has been seen leave criu waiting on its restorer tasks for
-	// good ("Restoring FAILED" logged, process alive 20 min later,
-	// 2026-10-04), and killing only nsenter would orphan that tree. Run
-	// the whole thing in its own process group, kill the group on cancel,
-	// and cancel as soon as the restore log reports failure.
-	cmd.Cancel = func() error {
-		if cmd.Process == nil {
-			return nil
-		}
-		return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-	}
-	cmd.WaitDelay = 10 * time.Second
-	go cancelWhenRestoreFailed(rctx, criuWork, restoreFailureGrace, cancel, log)
-	cmd.Env = []string{
-		"PATH=" + filepath.Dir(a.config.CRIUPath) + ":/usr/sbin:/usr/bin:/sbin:/bin",
-		"HOME=/root",
-		PIDNSFDsEnv + "=" + fds.String(),
-	}
-	// Place criu — and therefore the restored tree, which inherits its
-	// cgroup (--manage-cgroups=ignore) — into the PLACEHOLDER's cgroup via
-	// clone3(CLONE_INTO_CGROUP). Without this the restored workload lives
-	// in the agent's cgroup: wrong accounting, and an agent restart or
-	// rollout kills it. In the placeholder's cgroup its lifecycle follows
-	// the placeholder pod (deleting the pod kills the restored tree).
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	if cgFD, cerr := placeholderCgroupDirFD(procBase, hostPID); cerr != nil {
-		log.WithError(cerr).Warn("criu-v2: could not open placeholder cgroup; restored tree will live in the agent's cgroup")
-	} else {
-		defer func() { _ = syscall.Close(cgFD) }()
-		cmd.SysProcAttr.UseCgroupFD = true
-		cmd.SysProcAttr.CgroupFD = cgFD
-	}
-	out, err := cmd.CombinedOutput()
+	err = a.runPIDNSRestoreCRIU(ctx, rctx, cancel, nsArgs, files, fds, criuWork, procBase, hostPID, log)
 	if err != nil {
-		criuSpan.RecordError(err)
-		criuSpan.SetStatus(codes.Error, "CRIU restore failed (criu-v2)")
+		spanFailed(criuSpan, report.SafeOf(err, codeRestoreFailed))
 		criuSpan.End()
-		tail := "(no restore.log)"
-		if b, terr := criuWork.readTail("restore.log", restoreLogTail); terr == nil {
-			tail = tailOfText(string(b), 8)
-		}
-		return nil, fmt.Errorf("criu-v2 restore: %w (output: %s; restore.log tail: %s)", err, strings.TrimSpace(string(out)), tail)
+		return nil, err
 	}
 	criuSpan.End()
 	times.add("criu", time.Since(criuStart))
@@ -354,7 +349,6 @@ func (a *Agent) restoreV2(ctx context.Context, metadata *CheckpointMetadata, che
 	// resumeGPU reloads the restored processes' GPU memory (gpushare);
 	// holdGate keeps their GPU launches waiting until gpushareOpen. toolPID
 	// is the pid the resume tool entered, once it ran, for gpushareOpen.
-	toolPID := 0
 	var clockAt int64
 	// clockWait is how long the GPU resume waited for the dumped clock:
 	// not part of the restore's work, so not of the next one's budget.
@@ -387,6 +381,15 @@ func (a *Agent) restoreV2(ctx context.Context, metadata *CheckpointMetadata, che
 		if err := recordRestoreSpan(checkpointDir, spent); err != nil {
 			log.WithError(err).Warn("criu-v2: cannot record the restore's length; the next one estimates its clock budget")
 		}
+		if gpu, members, size := checkpointShape(metadata); gpu != "" && firstOnNode {
+			// In the background: the rank reports restored, and its group
+			// unlocks, without waiting on the API server.
+			go func(ctx context.Context) {
+				if err := a.recordLearnedSpan(ctx, gpu, members, size, spent); err != nil {
+					log.WithError(err).Warn("criu-v2: cannot add the restore's length to the cluster's learned spans")
+				}
+			}(context.WithoutCancel(ctx))
+		}
 		log.WithFields(logrus.Fields{"tasks": n, "restoreSpan": spent.Round(time.Millisecond).String()}).
 			Info("criu-v2: the restored tasks resumed with their clocks at the dumped values; recorded the restore's length for the next one's clock budget")
 		return nil
@@ -413,6 +416,15 @@ func (a *Agent) restoreV2(ctx context.Context, metadata *CheckpointMetadata, che
 				return fmt.Errorf("gpushare resume: give the restored tree the pod's GPUs: %w", err)
 			}
 			log.WithField("gpuEntries", made).Info("criu-v2: the restored tree has the pod's GPUs")
+			rdma, err := installPlaceholderRDMA(procBase, hostPID, p)
+			if err != nil {
+				spanFailed(gsSpan, report.Join(report.Msg("give the restored tree the pod's RDMA devices"), report.SafeOf(err, codeInternal)))
+				gsSpan.End()
+				return fmt.Errorf("gpushare resume: give the restored tree the pod's RDMA devices: %w", err)
+			}
+			if len(rdma) > 0 {
+				log.WithField("rdmaEntries", rdma).Info("criu-v2: the restored tree has the pod's RDMA devices")
+			}
 		}
 		if sess != nil {
 			// The restored processes write their handle lists into the
@@ -426,11 +438,13 @@ func (a *Agent) restoreV2(ctx context.Context, metadata *CheckpointMetadata, che
 		toolPID = resumePID
 		// Run to its end under its own deadline: cut off by the agent
 		// stopping, it would leave the tree stopped without its GPU memory.
-		waited, err := gpushareResumeWithGPUsOf(context.WithoutCancel(ctx), resumePID, hostPID, gs.PIDs, gpuMap, fabricDir, holdGate, clockAt, log)
+		waited, err := gpushareResumeWithGPUsOf(context.WithoutCancel(ctx), resumePID, hostPID, gs.PIDs, gpuMap, fabricDir, holdGate, 0, clockAt, log)
 		clockWait = waited
+		if clockThroughGPU {
+			times.add("clock_wait", waited)
+		}
 		if err != nil {
-			gsSpan.RecordError(err)
-			gsSpan.SetStatus(codes.Error, "gpushare resume failed")
+			spanFailed(gsSpan, report.Join(report.Msg("gpushare resume failed"), report.SafeOf(err, codeInternal)))
 			gsSpan.End()
 			return fmt.Errorf("gpushare resume: %w", err)
 		}
@@ -438,50 +452,35 @@ func (a *Agent) restoreV2(ctx context.Context, metadata *CheckpointMetadata, che
 		return nil
 	}
 
-	if sess != nil {
-		// A GPU rank of a group reloads its GPU memory before it reports
-		// restored, its network still locked: the instance's members
-		// without GPU state are restored only once every rank has, so an
-		// etcd among them does not count the reload against its leases
-		// (gpushare_group_restore.go).
-		//
-		// Its GPU launches are held until every pod of the instance has
-		// resumed (gpushareOpen). The unlock below is that point: a pod
-		// reports restored only after its resume, and the unlock comes once
-		// every pod has. On any other outcome they stay held
-		// (openHeldGPUOnUnlock).
-		if gs != nil {
-			if err := resumeGPU(true); err != nil {
-				return nil, err
-			}
-			if err := continueTasks(); err != nil {
-				return nil, err
-			}
-		}
-		// Every pod of the instance must be restored before any of them
-		// sends: hold the lock until the driver says so, then release it in
-		// this pod's network namespace.
-		verdict, err := sess.awaitUnlock(ctx, log)
-		if err := openHeldGPUOnUnlock(group.Session, verdict, err, func() error {
-			if gs == nil {
-				return nil
-			}
-			return gpushareOpen(context.WithoutCancel(ctx), toolPID, gs.PIDs, log)
-		}); err != nil {
-			return nil, err
-		}
-		if group.InetAddrMap != "" {
-			if err := netUnlock(ctx, hostPID, checkpointDir, log); err != nil {
-				return nil, err
-			}
-		}
-	} else if gs != nil {
-		if err := resumeGPU(false); err != nil {
-			return nil, err
-		}
-		if err := continueTasks(); err != nil {
-			return nil, err
-		}
+	tail := restoreTail{
+		group: sess != nil, gpu: gs != nil, netUnlock: group.InetAddrMap != "", placeholder: placeholderInfo,
+		resumeGPU: resumeGPU, continueTasks: continueTasks,
+		awaitOpen: func() error {
+			// Every pod of the instance must be restored before any of them
+			// sends: hold the lock until the driver says so, then release it
+			// in this pod's network namespace.
+			verdict, err := sess.awaitUnlock(ctx, log)
+			return openHeldGPUOnUnlock(group.Session, verdict, err, func() error {
+				if gs == nil {
+					return nil
+				}
+				return gpushareOpen(context.WithoutCancel(ctx), toolPID, gs.PIDs, log)
+			})
+		},
+		unlockNet:  func() error { return netUnlock(ctx, hostPID, checkpointDir, log) },
+		resumeNIXL: resumeNIXL,
+		resumeMX: func() {
+			goResumeRestoredModelExpress(ctx, gs, tools.gpuToolText(), toolPID, a.restoredMXHostFor(ctx, gs, metadata.SourcePodIP, group, tools.gpuToolText()), log)
+		},
+	}
+	tail.releaseMarker = clearMarker
+	err = tail.run()
+	markerKept = tail.markerKept
+	if markerKept {
+		a.markDisposal(placeholderInfo.Labels["io.kubernetes.pod.uid"])
+	}
+	if err != nil {
+		return nil, err
 	}
 
 	duration := time.Since(startTime).Seconds()
@@ -661,6 +660,59 @@ func nsPIDOf(procBase string, pid int) (int, error) {
 	return 0, fmt.Errorf("no NSpid line for %d", pid)
 }
 
+// runPIDNSRestoreCRIU runs CRIU's restore through nsenter (nsArgs) in its
+// own process group, cancelled once its log reports failure, in the
+// placeholder's cgroup. Its log is restore.log in criuWork, CRIU's work
+// directory (-W): a work directory of the tool log, never under the
+// checkpoint directory the node serves. A failure comes back as
+// criuRestoreFailed, the log's end kept in the tool log.
+func (a *Agent) runPIDNSRestoreCRIU(ctx, rctx context.Context, cancel context.CancelFunc, nsArgs []string, files []*os.File, fds PIDNSFDs, criuWork *confinedDir, procBase string, hostPID int, log *logrus.Entry) error {
+	cmd := exec.CommandContext(rctx, "nsenter", nsArgs...) //nolint:gosec // the agent's own binaries, arguments it builds
+	cmd.ExtraFiles = files
+	// criu forks the restorer and the restored tree below it. A failed
+	// restore has been seen leave criu waiting on its restorer tasks for
+	// good ("Restoring FAILED" logged, process alive 20 min later,
+	// 2026-10-04), and killing only nsenter would orphan that tree. Run
+	// the whole thing in its own process group, kill the group on cancel,
+	// and cancel as soon as the restore log reports failure.
+	cmd.Cancel = func() error {
+		if cmd.Process == nil {
+			return nil
+		}
+		return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	}
+	cmd.WaitDelay = 10 * time.Second
+	go cancelWhenRestoreFailed(rctx, criuWork, restoreFailureGrace, cancel, log)
+	cmd.Env = []string{
+		"PATH=" + filepath.Dir(a.config.CRIUPath) + ":/usr/sbin:/usr/bin:/sbin:/bin",
+		"HOME=/root",
+		PIDNSFDsEnv + "=" + fds.String(),
+	}
+	// Place criu — and therefore the restored tree, which inherits its
+	// cgroup (--manage-cgroups=ignore) — into the PLACEHOLDER's cgroup via
+	// clone3(CLONE_INTO_CGROUP). Without this the restored workload lives
+	// in the agent's cgroup: wrong accounting, and an agent restart or
+	// rollout kills it. In the placeholder's cgroup its lifecycle follows
+	// the placeholder pod (deleting the pod kills the restored tree).
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if cgFD, cerr := placeholderCgroupDirFD(procBase, hostPID); cerr != nil {
+		log.WithError(cerr).Warn("criu-v2: could not open placeholder cgroup; restored tree will live in the agent's cgroup")
+	} else {
+		defer func() { _ = syscall.Close(cgFD) }()
+		cmd.SysProcAttr.UseCgroupFD = true
+		cmd.SysProcAttr.CgroupFD = cgFD
+	}
+	err := runCaptured(ctx, "criu", "restore", cmd)
+	if err == nil {
+		return nil
+	}
+	var rlog io.Reader
+	if b, terr := criuWork.readTail("restore.log", restoreLogTail); terr == nil {
+		rlog = bytes.NewReader(b)
+	}
+	return criuRestoreFailed(ctx, err, rlog)
+}
+
 // restoreFailureGrace is how long a criu that has logged "Restoring FAILED"
 // gets to exit on its own before the agent kills its process group.
 const restoreFailureGrace = 30 * time.Second
@@ -732,4 +784,86 @@ func parsePstreeIDs(b []byte) (map[int]bool, error) {
 		}
 	}
 	return ids, nil
+}
+
+// restoreTail is the end of a restore once CRIU has restored the tree:
+// the GPU resume, the restored tasks let go, a group's open and network
+// unlock, then the NIXL KV connector (checked) and ModelExpress. Its
+// steps are functions, which tests replace.
+type restoreTail struct {
+	// group: a member of a group restore (a fabric session); gpu: the
+	// tree is under the gpushare library; netUnlock: the group's network
+	// is locked behind an address map.
+	group, gpu, netUnlock bool
+	placeholder           *containerd.ContainerInfo
+
+	resumeGPU     func(holdGate bool) error
+	continueTasks func() error
+	awaitOpen     func() error
+	unlockNet     func() error
+	resumeNIXL    func() error
+	resumeMX      func()
+	// releaseMarker removes the placeholder's restore marker
+	// (capture_marker.go). run hands it to a restoredNotServing failure,
+	// and sets markerKept: the marker stays until the placeholder is
+	// disposed of, so an agent that stops first replaces it on its next
+	// run.
+	releaseMarker func()
+	markerKept    bool
+}
+
+// run runs t's steps in order. A GPU rank of a group reloads its GPU memory
+// before it reports restored, its network still locked: the instance's
+// members without GPU state are restored only once every rank has, so an
+// etcd among them does not count the reload against its leases
+// (gpushare_group_restore.go). Its GPU launches are held until every pod
+// of the instance has resumed (gpushareOpen): the unlock is that point, as
+// a pod reports restored only after its resume and the unlock comes once
+// every pod has; on any other outcome they stay held
+// (openHeldGPUOnUnlock). After the network unlock, the NIXL KV connector
+// listens and ModelExpress republishes over it. The engine takes no
+// requests until its connector is back, so a failed resume fails the
+// restore; outside a group, it is marked restoredNotServing, for the
+// placeholder to be disposed of (a group's leader disposes of its
+// members).
+func (t *restoreTail) run() error {
+	if t.group {
+		if t.gpu {
+			if err := t.resumeGPU(true); err != nil {
+				return err
+			}
+			if err := t.continueTasks(); err != nil {
+				return err
+			}
+		}
+		if err := t.awaitOpen(); err != nil {
+			return err
+		}
+		if t.netUnlock {
+			if err := t.unlockNet(); err != nil {
+				return err
+			}
+		}
+		if err := t.resumeNIXL(); err != nil {
+			return err
+		}
+		t.resumeMX()
+		return nil
+	}
+	if !t.gpu {
+		return nil
+	}
+	if err := t.resumeGPU(false); err != nil {
+		return err
+	}
+	if err := t.continueTasks(); err != nil {
+		return err
+	}
+	if err := t.resumeNIXL(); err != nil {
+		e := restoredNotServing(t.placeholder, err).(*restoredNotServingError)
+		e.release, t.markerKept = t.releaseMarker, t.releaseMarker != nil
+		return e
+	}
+	t.resumeMX()
+	return nil
 }

@@ -15,14 +15,11 @@ import (
 	"github.com/sirupsen/logrus"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	k8sruntime "k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/client-go/kubernetes/scheme"
-	typedcorev1 "k8s.io/client-go/kubernetes/typed/core/v1"
-	k8sevents "k8s.io/client-go/tools/record"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/metrics"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/modelvolume"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 )
 
@@ -37,54 +34,6 @@ const (
 	restoreSummary  = "nvsnap restore summary"
 	podReadySummary = "nvsnap pod ready summary"
 )
-
-// Event reasons on pods.
-const (
-	eventCaptured       = "NvsnapCaptured"
-	eventCaptureFailed  = "NvsnapCaptureFailed"
-	eventCaptureRefused = "NvsnapCaptureRefused"
-	eventRestored       = "NvsnapRestored"
-	eventRestoreFailed  = "NvsnapRestoreFailed"
-	eventStarted        = "NvsnapStarted"
-)
-
-// podEvent records an event on pod; nothing without a kube client.
-func (a *Agent) podEvent(pod *corev1.Pod, warning bool, reason, format string, args ...any) {
-	if pod == nil {
-		return
-	}
-	a.event(pod, warning, reason, format, args...)
-}
-
-// nodeEvent records an event on this agent's node.
-func (a *Agent) nodeEvent(warning bool, reason, format string, args ...any) {
-	if a.config.NodeName == "" {
-		return
-	}
-	// A node's events name it by name for its UID, as the kubelet's do.
-	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: a.config.NodeName, UID: types.UID(a.config.NodeName)}}
-	a.event(node, warning, reason, format, args...)
-}
-
-// event records an event on obj; nothing without a kube client.
-func (a *Agent) event(obj k8sruntime.Object, warning bool, reason, format string, args ...any) {
-	if a.kubeClient == nil {
-		return
-	}
-	a.eventsOnce.Do(func() {
-		if a.events != nil {
-			return // a test's
-		}
-		b := k8sevents.NewBroadcaster()
-		b.StartRecordingToSink(&typedcorev1.EventSinkImpl{Interface: a.kubeClient.CoreV1().Events("")})
-		a.events = b.NewRecorder(scheme.Scheme, corev1.EventSource{Component: "nvsnap-agent", Host: a.config.NodeName})
-	})
-	kind := corev1.EventTypeNormal
-	if warning {
-		kind = corev1.EventTypeWarning
-	}
-	a.events.Eventf(obj, kind, reason, format, args...)
-}
 
 // nodeGPU returns the GPU product of node, from its labels; "" when it
 // cannot be read. Nodes do not change GPUs, so the answer is kept.
@@ -176,8 +125,8 @@ func (c *criuAutoRestorer) observeGroupCapture(ctx context.Context, key string, 
 	fields := logrus.Fields{"criuGroup": key, "method": metrics.MethodCRIU, "ranks": ranks, "members": members,
 		"gpu": gpu, "seconds": int(d.Seconds()), "bundle": c.a.currentBundle()}
 	if err != nil {
-		outcome, reason = metrics.CaptureFailed, metrics.Reason(err.Error())
-		fields["reason"], fields["error"] = reason, truncate(err.Error(), groupReasonMax)
+		outcome, reason = metrics.CaptureFailed, metricReason(err, codeCaptureFailed)
+		fields["reason"], fields["error"] = reason, report.SafeOf(err, codeCaptureFailed).String()
 	} else {
 		metrics.ObserveCapturePhase(metrics.MethodCRIU, "group", gpu, ranks, d)
 	}
@@ -185,25 +134,28 @@ func (c *criuAutoRestorer) observeGroupCapture(ctx context.Context, key string, 
 	fields["outcome"] = outcome
 	log.WithFields(fields).Info(captureSummary)
 	if err != nil {
-		c.a.podEvent(leader, true, eventCaptureFailed, "instance capture of %d ranks failed: %s", ranks, truncate(err.Error(), groupReasonMax))
+		c.a.podEvent(leader, true, eventCaptureFailed, report.Msg("instance capture of"), report.Int(ranks), report.Msg("ranks failed:"),
+			report.SafeOf(err, codeCaptureFailed))
 	} else {
-		c.a.podEvent(leader, false, eventCaptured, "instance of %d ranks captured in %s; its restore verifies it", ranks, d.Round(time.Second))
+		c.a.podEvent(leader, false, eventCaptured, report.Msg("instance of"), report.Int(ranks), report.Msg("ranks captured in"),
+			report.Dur(d.Round(time.Second)), report.Msg("; its restore verifies it"))
 	}
 }
 
 // observeRefusal records a configuration the preflight refused to capture.
-func (c *criuAutoRestorer) observeRefusal(ctx context.Context, key string, leader *corev1.Pod, ranks int, why string, log *logrus.Entry) {
+func (c *criuAutoRestorer) observeRefusal(ctx context.Context, key string, leader *corev1.Pod, ranks int, why report.Safe, log *logrus.Entry) {
 	gpu := c.a.podGPU(ctx, leader)
-	reason := metrics.Reason(why)
+	reason := metrics.Reason(why.String())
 	metrics.ObserveCapture(metrics.MethodCRIU, metrics.CaptureRefused, reason, gpu, ranks)
+	metrics.CountNotCapturable(why.String())
 	log.WithFields(logrus.Fields{"criuGroup": key, "method": metrics.MethodCRIU, "outcome": metrics.CaptureRefused,
-		"reason": reason, "ranks": ranks, "gpu": gpu, "bundle": c.a.currentBundle(), "error": truncate(why, groupReasonMax)}).Info(captureSummary)
-	c.a.podEvent(leader, true, eventCaptureRefused, "the configuration cannot be captured: %s", truncate(why, groupReasonMax))
+		"reason": reason, "ranks": ranks, "gpu": gpu, "bundle": c.a.currentBundle(), "error": why.String()}).Info(captureSummary)
+	c.a.podEvent(leader, true, eventCaptureRefused, report.Msg("the configuration cannot be captured:"), why)
 }
 
 // observeVerify records whether a capture's restored pods served, and the
 // time from the capture's start to then.
-func (c *criuAutoRestorer) observeVerify(ctx context.Context, key string, pod *corev1.Pod, d map[string]string, served bool, why string, log *logrus.Entry) {
+func (c *criuAutoRestorer) observeVerify(ctx context.Context, key string, pod *corev1.Pod, d map[string]string, served bool, why report.Safe, log *logrus.Entry) {
 	gpu := c.a.podGPU(ctx, pod)
 	ranks := recordRanks(d)
 	fields := logrus.Fields{"criuGroup": key, "method": metrics.MethodCRIU, "ranks": ranks, "gpu": gpu}
@@ -216,7 +168,7 @@ func (c *criuAutoRestorer) observeVerify(ctx context.Context, key string, pod *c
 			fields["seconds"] = int(took.Seconds())
 		}
 	} else {
-		fields["error"] = why
+		fields["error"] = why.String()
 	}
 	metrics.ObserveCapture(metrics.MethodCRIU, outcome, "", gpu, ranks)
 	fields["outcome"] = outcome
@@ -229,6 +181,7 @@ func (c *criuAutoRestorer) observeGPUShareFailed(ctx context.Context, pod *corev
 	gpu := c.a.podGPU(ctx, pod)
 	ranks := podRanks(pod)
 	metrics.ObserveCapture(metrics.MethodCRIU, metrics.CaptureGPUShareFailed, "gpushare", gpu, ranks)
+	metrics.CountHarm(metrics.HarmGPUShareFailed)
 	log.WithFields(logrus.Fields{"method": metrics.MethodCRIU, "outcome": metrics.CaptureGPUShareFailed,
 		"ranks": ranks, "gpu": gpu, "bundle": c.a.currentBundle()}).Info(captureSummary)
 }
@@ -240,8 +193,8 @@ func (c *criuAutoRestorer) observeCachedirCapture(ctx context.Context, pod *core
 	outcome, reason := metrics.CaptureCaptured, ""
 	fields := logrus.Fields{"method": metrics.MethodCachedir, "ranks": ranks, "gpu": gpu, "seconds": int(d.Seconds())}
 	if err != nil {
-		outcome, reason = metrics.CaptureFailed, metrics.Reason(err.Error())
-		fields["reason"], fields["error"] = reason, truncate(err.Error(), groupReasonMax)
+		outcome, reason = metrics.CaptureFailed, metricReason(err, codeCaptureFailed)
+		fields["reason"], fields["error"] = reason, report.SafeOf(err, codeCaptureFailed).String()
 	} else {
 		metrics.ObserveCapturePhase(metrics.MethodCachedir, "rank", gpu, ranks, d)
 		metrics.ObserveCaptureBytes(metrics.MethodCachedir, "cachedir", gpu, bytes)
@@ -260,8 +213,8 @@ func (c *criuAutoRestorer) observeRestore(key string, pod *corev1.Pod, gpu strin
 	fields := logrus.Fields{"criuGroup": key, "method": metrics.MethodCRIU, "outcome": outcome, "ranks": ranks,
 		"gpu": gpu, "seconds": int(d.Seconds()), "bundle": c.a.currentBundle()}
 	if err != nil {
-		reason = metrics.Reason(err.Error())
-		fields["reason"], fields["error"] = reason, truncate(err.Error(), groupReasonMax)
+		reason = metricReason(err, codeRestoreFailed)
+		fields["reason"], fields["error"] = reason, report.SafeOf(err, codeRestoreFailed).String()
 	}
 	if outcome == metrics.RestoreRestored && d > 0 {
 		metrics.ObserveRestorePhase(metrics.MethodCRIU, "group", gpu, ranks, d)
@@ -270,30 +223,36 @@ func (c *criuAutoRestorer) observeRestore(key string, pod *corev1.Pod, gpu strin
 	log.WithFields(fields).Info(restoreSummary)
 	switch outcome {
 	case metrics.RestoreRestored:
-		c.a.podEvent(pod, false, eventRestored, "restored %d ranks from their capture in %s", ranks, d.Round(time.Millisecond))
+		c.a.podEvent(pod, false, eventRestored, report.Msg("restored"), report.Int(ranks), report.Msg("ranks from their capture in"), report.Dur(d))
 	case metrics.RestoreFailed:
-		c.a.podEvent(pod, true, eventRestoreFailed, "restore failed: %s", truncate(err.Error(), groupReasonMax))
+		c.a.podEvent(pod, true, eventRestoreFailed, report.Msg("restore failed:"), report.SafeOf(err, codeRestoreFailed))
 	default:
-		c.a.podEvent(pod, true, eventRestoreFailed, "restore did not run; the pods are replaced to try again: %s", truncate(err.Error(), groupReasonMax))
+		c.a.podEvent(pod, true, eventRestoreFailed, report.Msg("restore did not run; the pods are replaced to try again:"), report.SafeOf(err, codeRestoreNotRun))
 	}
 }
 
 // groupRestoresKey keeps a capture's last restores in its group record,
-// newest last, as "RFC3339=seconds" separated by spaces: kubectl alone
-// shows how its recent restores went.
+// newest last, as "RFC3339=seconds=leader" separated by spaces, leader the
+// UID of the restore's rank 0's pod (fnstatus.RecordStamps): kubectl alone
+// shows how its recent restores went, and the server tells the instances'
+// restores apart.
 const (
 	groupRestoresKey = "restores"
 	groupRestoresMax = 10
 )
 
 // recordRestoreHistory adds a restore of checkpoint id at at, which took
-// took, to group record data d when id is of its capture.
-func recordRestoreHistory(d map[string]string, id string, at time.Time, took time.Duration) bool {
+// took, its rank 0's pod leader, to group record data d when id is of its
+// capture.
+func recordRestoreHistory(d map[string]string, id string, at time.Time, took time.Duration, leader types.UID) bool {
 	if !recordOf(d, id) {
 		return false
 	}
-	entries := append(strings.Fields(d[groupRestoresKey]),
-		at.UTC().Format(time.RFC3339)+"="+strconv.FormatFloat(took.Seconds(), 'f', 1, 64))
+	stamp := at.UTC().Format(time.RFC3339) + "=" + strconv.FormatFloat(took.Seconds(), 'f', 1, 64)
+	if leader != "" {
+		stamp += "=" + string(leader)
+	}
+	entries := append(strings.Fields(d[groupRestoresKey]), stamp)
 	if len(entries) > groupRestoresMax {
 		entries = entries[len(entries)-groupRestoresMax:]
 	}
@@ -403,6 +362,15 @@ func (c *criuAutoRestorer) observePodReady(ctx context.Context, pod *corev1.Pod)
 	metrics.ObservePodReady(method, gpu, ranks, took)
 	fields := logrus.Fields{"pod": pod.Namespace + "/" + pod.Name, "method": method, "ranks": ranks, "gpu": gpu,
 		"seconds": int(took.Seconds()), "bundle": c.a.currentBundle()}
+	// The scale-up time: from the pod being given its GPUs, so not the
+	// time it waited for them (for a restore, for the pods it replaces to go).
+	var started []report.Safe
+	if at := scheduledAt(pod); !at.IsZero() {
+		d := ready.Sub(at)
+		metrics.ObservePodStart(method, gpu, ranks, d)
+		fields["scheduledToReadySeconds"] = int(d.Seconds())
+		started = []report.Safe{report.Msg(","), report.Dur(d.Round(time.Second)), report.Msg("after it was scheduled")}
+	}
 	if method == metrics.MethodCRIU {
 		if at := restoredAt(pod); !at.IsZero() {
 			d := ready.Sub(at.Time)
@@ -414,20 +382,34 @@ func (c *criuAutoRestorer) observePodReady(ctx context.Context, pod *corev1.Pod)
 		fields["fallbackReason"] = r
 	}
 	c.a.log.WithFields(fields).Info(podReadySummary)
-	c.a.podEvent(pod, false, eventStarted, "Ready %s after creation (%s start)", took.Round(time.Second), method)
+	msg := append([]report.Safe{report.Msg("Ready"), report.Dur(took.Round(time.Second)), report.Msg("after creation")}, started...)
+	c.a.podEvent(pod, false, eventStarted, append(msg, report.Msg("("), startMethod(method), report.Msg("start)"))...)
 }
 
 // podStartMethod is how pod started: restored from a CRIU capture, seeded
-// from a cachedir capture, or cold.
+// from a cachedir capture, or cold. A restored pod is told by its
+// annotation or, should the annotation not have been written, by its
+// restored condition, which is what made it Ready.
 func podStartMethod(pod *corev1.Pod) string {
 	switch {
 	case coldStarted(pod):
 		return metrics.MethodCold // its restore failed; the workload started cold in place
-	case pod.Annotations[webhook.CRIURestoredAnnotation] != "":
+	case pod.Annotations[webhook.CRIURestoredAnnotation] != "" || restoredByCondition(pod):
 		return metrics.MethodCRIU
 	case pod.Annotations[webhook.FallbackCaptureAnnotation] != "":
 		return metrics.MethodCachedir
 	default:
 		return metrics.MethodCold
 	}
+}
+
+// scheduledAt is when pod was bound to its node, given its GPUs; zero
+// when not known.
+func scheduledAt(pod *corev1.Pod) time.Time {
+	for _, c := range pod.Status.Conditions {
+		if c.Type == corev1.PodScheduled && c.Status == corev1.ConditionTrue {
+			return c.LastTransitionTime.Time
+		}
+	}
+	return time.Time{}
 }

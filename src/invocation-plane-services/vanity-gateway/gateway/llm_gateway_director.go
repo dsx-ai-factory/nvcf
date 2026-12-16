@@ -23,6 +23,7 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"strings"
 	"time"
 
 	config "ai-api-gateway-service/gateway_config"
@@ -44,6 +45,12 @@ type LLMGatewayRequest struct {
 	CustomHeaders  config.CustomHeaders
 	EOL            time.Time
 	OfflineMessage string
+	// HideFunctionID, when set, is taken out of the response body: the routed
+	// HideFunctionID/PublicModel, and any other HideFunctionID, becomes
+	// OverrideName.
+	HideFunctionID string
+	PublicModel    string
+	OverrideName   string
 }
 
 func NewLLMGatewayDirector(endpoint string, transport http.RoundTripper) (*LLMGatewayDirector, error) {
@@ -116,6 +123,33 @@ func (d *LLMGatewayDirector) ServeProxy(target LLMGatewayRequest, writer http.Re
 	}
 
 	var proxyErr error
-	requestProxy(d.rp, request, &proxyErr).ServeHTTP(writer, request)
+	proxy := requestProxy(d.rp, request, &proxyErr)
+	if id := target.HideFunctionID; id != "" {
+		// After the custom headers, so none can override it: the filter needs
+		// an unencoded body, and Go's transport adds no gzip of its own.
+		request.Header.Set("Accept-Encoding", "identity")
+		modify := proxy.ModifyResponse
+		proxy.ModifyResponse = func(resp *http.Response) error {
+			for _, encoding := range resp.Header.Values("Content-Encoding") {
+				if encoding != "" && !strings.EqualFold(encoding, "identity") {
+					// Fail closed: passing it through would leak the ID.
+					// writeProxyError logs this once and answers 502.
+					return fmt.Errorf("LLM Gateway response is encoded; cannot hide the function ID: content-encoding %q, function %s", encoding, id)
+				}
+			}
+			// After modify, so a tooManyRequestsMessage it appends is filtered too.
+			if err := modify(resp); err != nil {
+				return err
+			}
+			resp.Body = newFunctionIDFilter(resp.Body, id, target.PublicModel, target.OverrideName)
+			resp.ContentLength = -1
+			// The body changes, so its length and digests no longer match.
+			resp.Header.Del("Content-Length")
+			resp.Header.Del("Content-Digest")
+			resp.Header.Del("Repr-Digest")
+			return nil
+		}
+	}
+	proxy.ServeHTTP(writer, request)
 	return proxyErr
 }
