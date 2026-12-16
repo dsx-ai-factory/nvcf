@@ -179,22 +179,40 @@ func (c *gatedConn) Read(p []byte) (int, error) {
 	return n, err
 }
 
+// gateReads makes the plain connections transport dials hand over what they
+// read only after the returned open is called. Call signalHolds first: it
+// needs the dialed *resetHoldConn.
+func gateReads(transport *upstreamTransport) (open func()) {
+	var armed atomic.Bool
+	armed.Store(true)
+	gate := make(chan struct{})
+	dial := transport.DialContext
+	transport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		conn, err := dial(ctx, network, addr)
+		if hold, ok := conn.(*resetHoldConn); ok {
+			return &gatedConn{resetHoldConn: hold, armed: &armed, open: gate}, err
+		}
+		return conn, err
+	}
+	return sync.OnceFunc(func() { close(gate) })
+}
+
 // TestGatewayProxyEndsUpgradedStreamAfterReset covers an upgraded stream
 // through the gateway's reverse proxy and traced transport that the upstream
-// resets right after its last bytes, while the client is writing. The proxy
-// ends the stream at the first error from either side, so the client gets
-// those bytes only if the write's reset waits for the proxy's read. The
-// stream must still end.
+// resets once its last bytes have reached the proxy, while the client is
+// writing. The proxy ends the stream at the first error from either side, so
+// the client gets those bytes only if the write's reset waits for the proxy's
+// read. The stream must still end.
 func TestGatewayProxyEndsUpgradedStreamAfterReset(t *testing.T) {
 	skipWithoutSocketState(t)
 	client := &http.Transport{}
 	t.Cleanup(client.CloseIdleConnections)
 
-	t.Run("upstream resets at once", func(t *testing.T) {
-		// The proxy reads on its own, so in some tries its read ends before
-		// any write fails. Every try must get the bytes.
+	t.Run("proxy reads on its own", func(t *testing.T) {
+		// In some tries the proxy's read ends before any write fails. Every
+		// try must get the bytes.
 		const tries = 20
-		upstream := startResetUpstream(t, resetAnswer{})
+		upstream := startResetUpstream(t, resetAnswer{waitAcked: true})
 		transport := newUpstreamTransport()
 		t.Cleanup(transport.CloseIdleConnections)
 		gatewayURL, _ := startGatewayProxy(t, upstream, transport)
@@ -212,6 +230,9 @@ func TestGatewayProxyEndsUpgradedStreamAfterReset(t *testing.T) {
 			require.NoError(t, tunnel.Close())
 			requireWriteEnded(t, written, "the client closed the stream")
 		}
+		acked, ackErrs := upstream.answersAcked()
+		require.Empty(t, ackErrs, "the upstream must reset only after the proxy acknowledged its bye")
+		require.Equal(t, tries, acked)
 		assert.Equal(t, map[string]int{`got "bye"`: tries}, outcomes)
 	})
 

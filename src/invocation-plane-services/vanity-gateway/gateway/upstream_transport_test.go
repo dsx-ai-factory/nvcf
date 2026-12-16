@@ -398,15 +398,11 @@ func earlyAnswerOutcome(t *testing.T, client *http.Client, method, url string, c
 	return relayed
 }
 
-// TestUpstreamTransportRelaysEarlyAnswerAfterReset covers an upstream that
-// answers before it has read the upload and then resets the connection: the
-// answer must reach the caller instead of the upload's write error. Go's
-// client returns the write error first in most tries (golang/go#11745). The
-// upstream resets right after its answer, without waiting for an
-// acknowledgment, because that is when the two race.
-func TestUpstreamTransportRelaysEarlyAnswerAfterReset(t *testing.T) {
-	skipWithoutSocketState(t)
-	const tries = 20
+// forEachEarlyAnswer runs test for each early answer the relay tests send:
+// four shapes of a 413, with and without Connection: close, to a
+// Content-Length and to a chunked upload.
+func forEachEarlyAnswer(t *testing.T, test func(t *testing.T, answer resetAnswer, method string, chunked bool, want string)) {
+	t.Helper()
 	earlyHints := "HTTP/1.1 103 Early Hints\r\nLink: </style.css>; rel=preload\r\n\r\n"
 	shapes := []struct {
 		name          string
@@ -425,34 +421,98 @@ func TestUpstreamTransportRelaysEarlyAnswerAfterReset(t *testing.T) {
 			for _, chunked := range []bool{false, true} {
 				name := fmt.Sprintf("%s/connection close %t/chunked upload %t", shape.name, connClose, chunked)
 				t.Run(name, func(t *testing.T) {
-					upstream := startResetUpstream(t, resetAnswer{
+					answer := resetAnswer{
 						status:        http.StatusRequestEntityTooLarge,
 						body:          shape.body,
 						connClose:     connClose,
 						informational: shape.informational,
-					})
-					transport := newUpstreamTransport()
-					t.Cleanup(transport.CloseIdleConnections)
-					held := signalHolds(transport)
-					client := &http.Client{Transport: transport}
-
-					outcomes := map[string]int{}
-					for try := range tries {
-						for len(held) > 0 {
-							<-held
-						}
-						outcome := earlyAnswerOutcome(t, client, shape.method, upstream.url("/upload"), chunked, shape.want)
-						if outcome != relayed {
-							t.Logf("try %d: %s, write held: %t", try, outcome, len(held) > 0)
-						}
-						outcomes[outcome]++
 					}
-					acked, ackErrs := upstream.answersAcked()
-					assert.Equal(t, map[string]int{relayed: tries}, outcomes, "the upstream wrote %d answers, errors %v", acked, ackErrs)
+					test(t, answer, shape.method, chunked, shape.want)
 				})
 			}
 		}
 	}
+}
+
+// heldAnswerOutcome sends one upload on a new transport whose reads hand over
+// the upstream's answer only once the upload's write has started to hold its
+// error, and says whether the 413 arrived whole. Go's client returns the
+// write error and drops the answer in that order (golang/go#11745).
+func heldAnswerOutcome(t *testing.T, method, url string, chunked bool, want string) string {
+	t.Helper()
+	transport := newUpstreamTransport()
+	t.Cleanup(transport.CloseIdleConnections)
+	held := signalHolds(transport)
+	openGate := gateReads(transport)
+	t.Cleanup(openGate)
+	go func() {
+		select {
+		case <-held:
+		case <-time.After(5 * time.Second):
+		}
+		openGate()
+	}()
+	return earlyAnswerOutcome(t, &http.Client{Transport: transport}, method, url, chunked, want)
+}
+
+// TestUpstreamTransportRelaysEarlyAnswerAfterReset covers an upstream that
+// answers before it has read the upload and then resets the connection: the
+// answer must reach the caller instead of the upload's write error. The
+// upstream resets once the client has acknowledged the answer, and the
+// transport reads the answer only after the upload's write has failed.
+func TestUpstreamTransportRelaysEarlyAnswerAfterReset(t *testing.T) {
+	skipWithoutSocketState(t)
+	const tries = 5
+	forEachEarlyAnswer(t, func(t *testing.T, answer resetAnswer, method string, chunked bool, want string) {
+		answer.waitAcked = true
+		upstream := startResetUpstream(t, answer)
+		outcomes := map[string]int{}
+		for range tries {
+			outcomes[heldAnswerOutcome(t, method, upstream.url("/upload"), chunked, want)]++
+		}
+		acked, ackErrs := upstream.answersAcked()
+		require.Empty(t, ackErrs, "the upstream must reset only after the client acknowledged its answer")
+		require.Equal(t, tries, acked)
+		assert.Equal(t, map[string]int{relayed: tries}, outcomes)
+	})
+}
+
+// TestUpstreamTransportEndsUploadsUnderImmediateReset is a stress test of the
+// race itself. The upstream resets right after its answer, without waiting
+// for an acknowledgment, so the reset can discard an answer that has not
+// reached the client yet. Every upload must still end promptly, with the
+// answer or an error and never with another answer. The outcomes are logged.
+func TestUpstreamTransportEndsUploadsUnderImmediateReset(t *testing.T) {
+	skipWithoutSocketState(t)
+	const tries = 20
+	forEachEarlyAnswer(t, func(t *testing.T, answer resetAnswer, method string, chunked bool, want string) {
+		upstream := startResetUpstream(t, answer)
+		transport := newUpstreamTransport()
+		t.Cleanup(transport.CloseIdleConnections)
+		held := signalHolds(transport)
+		client := &http.Client{Transport: transport, Timeout: 10 * time.Second}
+
+		outcomes := map[string]int{}
+		var slowest time.Duration
+		for range tries {
+			for len(held) > 0 {
+				<-held
+			}
+			start := time.Now()
+			outcome := earlyAnswerOutcome(t, client, method, upstream.url("/upload"), chunked, want)
+			slowest = max(slowest, time.Since(start))
+			if outcome != relayed {
+				outcome += fmt.Sprintf(", write held %t", len(held) > 0)
+			}
+			outcomes[outcome]++
+		}
+		acked, ackErrs := upstream.answersAcked()
+		t.Logf("outcomes %v, slowest %s, upstream wrote %d answers, errors %v", outcomes, slowest, acked, ackErrs)
+		assert.Less(t, slowest, 5*time.Second, "an upload was left waiting")
+		for outcome := range outcomes {
+			assert.False(t, strings.HasPrefix(outcome, "status "), "the client got another answer: %s", outcome)
+		}
+	})
 }
 
 // TestUpstreamTransportRelaysWholeAnswerToSlowReader covers an answer larger
@@ -568,13 +628,18 @@ func modelFirstDecision(size int64) io.Reader {
 // TestDecisionRoutesRelayEarlyUpstreamAnswerAfterUploadReset covers the
 // production router: a model-first decisions body of 25 MiB + 1 byte is
 // streamed to an upstream that answers 413 at its own limit and resets the
-// upload. The caller must get the upstream's 413 unchanged, not 502.
+// upload once the gateway has acknowledged the answer. The caller must get
+// the upstream's 413 unchanged, not 502. The router builds its own transport,
+// so the gateway reads the answer in its own time: on Linux the answer and
+// the reset still race here, while on macOS the gateway reads the answer
+// first. TestUpstreamTransportRelaysEarlyAnswerAfterReset forces the order
+// that loses the answer.
 func TestDecisionRoutesRelayEarlyUpstreamAnswerAfterUploadReset(t *testing.T) {
 	skipWithoutSocketState(t)
 	const tries = 10
 	for _, path := range []string{decisionsPath, systemOnePath} {
 		t.Run(path, func(t *testing.T) {
-			upstream := startResetUpstream(t, resetAnswer{status: http.StatusRequestEntityTooLarge, body: backendTooLargeJSON, connClose: true})
+			upstream := startResetUpstream(t, resetAnswer{status: http.StatusRequestEntityTooLarge, body: backendTooLargeJSON, connClose: true, waitAcked: true})
 			streamed := int64(64 << 20)
 			mux, err := buildChiMux(decisionMappings(true, true, nil), Config{
 				NvcfApiEndpoint:              upstream.url(""),
@@ -595,6 +660,12 @@ func TestDecisionRoutesRelayEarlyUpstreamAnswerAfterUploadReset(t *testing.T) {
 				req.Header.Set(contentTypeHeader, contentTypeApplicationJSON)
 				outcomes[gatewayOutcome(client, req)]++
 			}
+			// The gateway can relay an answer before the upstream has seen it
+			// acknowledged, so wait until the upstream is done with each try.
+			require.Eventually(t, func() bool { return upstream.closed.Load() == tries }, 5*time.Second, time.Millisecond)
+			acked, ackErrs := upstream.answersAcked()
+			require.Empty(t, ackErrs, "the upstream must reset only after the gateway acknowledged its answer")
+			require.Equal(t, tries, acked)
 			assert.Equal(t, map[string]int{relayed: tries}, outcomes)
 		})
 	}
