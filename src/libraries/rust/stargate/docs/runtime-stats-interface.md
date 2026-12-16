@@ -38,7 +38,11 @@ two cases:
 
 Each update is a full snapshot, so a Stargate that falls behind gets the next
 snapshot instead of every update. Pylon reconnects a registration stream that
-gets no ack for `--registration-ack-timeout-ms` (default `60000`).
+gets no ack for `--registration-ack-timeout-ms` (default `60000`). A new stream
+for an inference server replaces its registration once the old stream has sent
+nothing for three heartbeat intervals, at least one second, even if the old
+stream was never closed. While the old stream still sends updates, Stargate
+rejects a second stream with the same `inference_server_id`.
 
 Stargate routes on the most recent update plus its own pending reservations.
 Change-driven updates keep that view within the coalescing window and network
