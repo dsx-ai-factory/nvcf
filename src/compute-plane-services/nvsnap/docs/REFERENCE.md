@@ -80,8 +80,8 @@ where the files column says.
 | `nvsnap.io/gated` | `GatedLabel` (internal/election/election.go) | Is "true" while a follower holds the scheduling gate. |
 | `nvsnap.io/gpus` | `annGPUs` (internal/server/manifests.go) |  |
 | `nvsnap.io/gpushare` | `GPUShareAnnotation` (internal/webhook/gpushare.go) | Opts a pod in. |
-| `nvsnap.io/gpushare-fabric` | `GPUShareFabricAnnotation` (internal/webhook/gpushare.go) | Marks a pod whose GPU memory is shared with pods on other nodes over multi-node NVLink. |
-| `nvsnap.io/gpushare-ibv` | `GPUShareIBVAnnotation` (internal/webhook/gpushare.go) | ("true") sets NCCL_IBVERBS_LIB to libnvsnap_ibv.so in each GPU container that gets the gpushare library (nvsnap.io/gpushare, gpusharePatches) and does not set that variable in its env, so that a pod whose NCCL uses RDMA (IB or RoCE) can… |
+| `nvsnap.io/gpushare-fabric` | `GPUShareFabricAnnotation` (internal/webhook/gpushare.go) | Puts a pod on the library's fabric path (NVSNAP_GPUSHARE_FABRIC=1): its GPU memory shared as fabric handles, over multi-node NVLink, is checkpointed and re-established by a multi-node suspend (see the agent's group checkpoint). |
+| `nvsnap.io/gpushare-ibv` | `GPUShareIBVAnnotation` (internal/webhook/gpushare.go) | ("false") opts a pod out of NVSNAP_IBV_LIB set to libnvsnap_ibv.so, which every GPU container that gets the gpushare library (nvsnap.io/gpushare, gpusharePatches) and does not set NCCL_IBVERBS_LIB in its env otherwise gets, with no… |
 | `nvsnap.io/hash` | `HashAnnotation` (internal/election/election.go)<br>`HashLabel` (internal/election/election.go) | Carries the full cache hash the webhook composed at admission. |
 | `nvsnap.io/hash-short` | `labelHashShort` (internal/checkpointstore/promoter_shared.go) |  |
 | `nvsnap.io/inject` | `InjectLabel` (internal/webhook/mutate.go) | On a pod (or, via the registration's namespaceSelector, on its namespace) set to InjectDisabled opts the pod out of every nvsnap mutation. |
@@ -101,7 +101,7 @@ where the files column says.
 | `nvsnap.io/model-capture-volume` | `CaptureVolumeAnnotation` (internal/modelvolume/modelvolume.go) | Names the pod volume the engine downloads into. |
 | `nvsnap.io/model-complete` | `CompleteLabel` (internal/modelvolume/modelvolume.go) | Is "true" on the writer claim once the download exited 0. |
 | `nvsnap.io/model-download-init` | `DownloadInitAnnotation` (internal/modelvolume/modelvolume.go) | On a writer names the init container whose exit 0 means the download completed. |
-| `nvsnap.io/model-failed` | `FailedAnnotation` (internal/modelvolume/modelvolume.go) | On the failure record carries the reason. |
+| `nvsnap.io/model-failed` | `FailedAnnotation` (internal/modelvolume/modelvolume.go) | On the failure record carries the failure's code and the ref of the tool log that holds its reason. |
 | `nvsnap.io/model-landing` | `LandingAnnotation` (internal/modelvolume/modelvolume.go) | On a pod records the mount path the model must appear at, for the agent's bind. |
 | `nvsnap.io/model-pending` | `PendingLabel` (internal/modelvolume/modelvolume.go) | Is "true" on a Block-mode reader that still needs the agent to bind the volume into its emptyDir. |
 | `nvsnap.io/model-role` | `RoleLabel` (internal/modelvolume/modelvolume.go) | Is writer \| reader on pods. |

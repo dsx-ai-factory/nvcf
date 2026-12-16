@@ -215,6 +215,22 @@ checkpoint and re-creates it at the same virtual addresses after restore, so
 pointers and captured CUDA graphs stay valid. `nvsnap-gpu-suspend` drives it.
 Across nodes, the members' tools vote on the quiesce and exchange fabric
 handles through the agents (`internal/agent/gpushare_fabric.go`).
+When the source resumes, including after a failed move, `fabricOpener`
+sends `open` only once every GPU member has reported resumed. A missed
+poll cannot exclude a member from this wait.
+
+The shim never hides fabric support: the workload sees
+`CU_DEVICE_ATTRIBUTE_HANDLE_TYPE_FABRIC_SUPPORTED` as the driver reports it,
+and its fabric creates reach the driver. What cannot be checkpointed is
+refused at `quiesce` instead (cold start, the workload runs on):
+
+- memory imported from another node, unless the pod is on the fabric path
+  (`NVSNAP_GPUSHARE_FABRIC=1`, set by the webhook);
+- a fabric export no path can restore;
+- a freed or changed export another process may still map.
+
+The rules are in [design/GPUSHARE.md](design/GPUSHARE.md), "Requirements and
+limits", under IMEX and fabric handles.
 Before a node votes `ok`, its tool asks each quiesced process what
 `release` would free (`plan`) and refuses when the checkpoint's host copy
 would not fit the container's memory (`plan_guard` in
@@ -225,7 +241,8 @@ would not fit the container's memory (`plan_guard` in
 
 RDMA devices block a capture (the preflight's `rdma` check), with one
 exception: a process that maps `libnvsnap_ibv.so`, the verbs library the
-webhook gives NCCL (`webhook.gpushareIBV` or `nvsnap.io/gpushare-ibv`),
+webhook gives NCCL by default in pods under the library (the exceptions, including the opt-out annotation, are in
+[design/GPUSHARE.md](design/GPUSHARE.md), "NCCL over InfiniBand or RoCE"),
 only warns. That library releases NCCL's RDMA state at `release` and
 creates it again at `load`. At `remap`, `nvsnap_ibv_connect` reconnects
 NCCL's queue pairs with their peers' new numbers. When it has queue pairs
@@ -251,6 +268,21 @@ other devices before anything stops, and the workload runs on
 uncaptured. A mapping of a device NCCL also has open, left without a file
 of its own, cannot be told from NCCL's and is not refused: the dump fails
 on it, and the capture rolls back.
+
+At `load`, the library opens each RDMA device NCCL used again: by name
+when every one is there, otherwise by its position in PCI order, and only
+with proof that the position is the same NIC (`reopen_name` in
+`nvsnap_ibv.c`). Two of NCCL's devices never end on one NIC: a name another
+rail still holds is refused before it opens, and the devices opened are
+compared by name and node GUID (`nvsnap_ibv_restore`). A device the
+`release` could not close stays open. When the attempt creates objects on
+it again, it gets the same port and GID checks as a device the attempt
+opened, but not the positional port-count check, since it did not move.
+Each attempt is atomic: one that fails or refuses destroys what it created
+and closes what it opened (`undo_attempt`). If that cleanup itself fails,
+every later `load` of the process refuses, and the pod starts from the
+cache directory. See
+[design/GPUSHARE.md](design/GPUSHARE.md#nccl-over-infiniband-or-roce).
 
 The full description, limits and validation are in
 [design/GPUSHARE.md](design/GPUSHARE.md); the sources are under
@@ -539,6 +571,21 @@ replacements (3 each), starting cold from then on (`criu_group.go`).
 A checkpoint holds the captured processes' memory, which may include tokens,
 keys and request data.
 
+A failure's evidence on a group record (section 10) holds none of the
+workload's text: of its logs, termination messages, events and probes it keeps
+failure signatures from a fixed catalogue, where each log is (namespace, pod,
+UID, container, run), an event's reason, type, count and container (never its
+message), and a probe's shape (`internal/agent/tenant_text.go`). nvsnap's
+own failures reach the record, its Kubernetes events, its HTTP replies and its
+span statuses as codes, constant text and a reference to the tool log on the node
+(`internal/report`, `internal/toollog`): a tool's output and an error's text never
+do ([What a failure says](design/FAILURE-VISIBILITY.md#what-a-failure-says)). The
+agent's log and span attributes, which take its own text, go through a small
+redactor (`internal/redact`) as defense in depth. `internal/agent/sink_guard_test.go`
+fails the build on a sink written around its type, a tool's output sent anywhere
+but the tool log, a log read outside `scanTenantLog`, or a termination's or
+event's message read outside `tenant_text.go`.
+
 ## 10. Failure modes and recovery
 
 | Failure | What nvsnap does | Code |
@@ -553,6 +600,23 @@ keys and request data.
 | A liveness probe would restart a pod during a capture | The webhook widens probes too tight to survive the freeze, on pods a capture may freeze; an instance with a tighter probe is not captured | `internal/webhook/liveness.go` `livenessBudgetPatches`; `criu_group_guard.go` `freezeTolerated` |
 | The captured pod's model volume is missing at restore | The instance starts cold | `internal/webhook/model_volume.go` `placeholderModelPatches` |
 | An agent rollout during a capture | Captures do not start until every agent runs one revision; an agent that restarts mid-capture fails it (section 8) | `criu_group_guard.go` `agentsSettled`; `criu_group_recover.go` `recoverInterruptedCaptures` |
+
+Failure evidence: a failed capture (`criu_group.go` `captureFailed`), a
+`gpushare-failed` mark and its clearing (`criu_fallback.go`), and a failed,
+not-run or faulty-GPU restore of a pod with a group record
+(`criu_auto_restore.go` `restore`, `restored_watch.go` `failRestored`) keep, under
+their own key (`captureEvidence`, `gpushareEvidence`, `fallbackEvidence`,
+`restoreEvidence`), JSON of at most 16 KiB that outlives the namespace and the
+agent: the lead pod's last failed termination (its status read again at the
+failure), probe shapes, last 20 events, and scans of up to 3 containers' logs
+(where each is, and the failure signatures it shows; section 9). A preflight refusal (`recordRefusal`) and a
+capture whose agent restarted (`recoverInterruptedCaptures`) keep none. The reads run in parallel within one
+5 s budget before the failed pods are replaced. A restore of a pod without a
+group record keeps none. The NvsnapFunction's reason names the keys
+(`internal/fnstatus` `withEvidence`). Code: `internal/agent/gpushare_evidence.go`
+`podsFailureEvidence`; details and a `jq` reader: the runbook's "Failure
+evidence on the record" ([RUNBOOK.md](operate/RUNBOOK.md)) and
+[CRIU-CAPTURE-FALLBACK.md](design/CRIU-CAPTURE-FALLBACK.md).
 
 Starting cold in place (`internal/agent/cold_start.go`, `cmd/nvsnap-idle`):
 a lone placeholder's idle program is given the workload's argv (the pod's

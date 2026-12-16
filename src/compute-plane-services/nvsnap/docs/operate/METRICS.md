@@ -76,7 +76,7 @@ percentiles there.
 | `nvsnap_model_cache_operations_total`, `nvsnap_model_cache_bytes_total` | `op`, `result` | `harvest`, `fetch`, `evict` |
 | `nvsnap_identity_restore_decisions_total` | `decision` | Identity restore ([IDENTITY-RESTORE.md](../design/IDENTITY-RESTORE.md), off by default): `captured`, `capture_refused`, `peers_reset`, `peers_reset_failed`, `refused_live_lease`, `refused_held`, `refused_error`, `refused_disabled`, `regranted`, `keepalive_handoff`, `keepalive_handoff_timeout`, `keepalive_lease_lost`, `keys_write_failed`, `restore_aborted`, `keeper_agent_stopped` |
 | `nvsnap_records_retired_total` | `reason` | Records retired: `idle` (7 days unused), `disk` (a node short of checkpoint space) |
-| `nvsnap_agent_data_fs_check` | `result` | 1 on the agent's startup check result: `ok`, `shared_fs` (image and kubelet on one filesystem), `on_image_fs` or `unknown` (the agent is not running), `on_image_fs_allowed`, `unknown_allowed` ([Node data paths](INSTALL.md#node-data-paths)) |
+| `nvsnap_agent_data_fs_check` | `result` | 1 on the agent's startup check result: `ok`, `shared_fs` (image and kubelet on one filesystem), `on_image_fs`, `unknown` or `private_dir_unsafe` (the agent is not running), `on_image_fs_allowed`, `unknown_allowed` ([Node data paths](INSTALL.md#node-data-paths)) |
 | `nvsnap_agent_data_fs_bytes` | `fs`, `kind` | Size and available bytes of the `data`, `image` and `kubelet` filesystems at agent start |
 | `nvsnap_agent_data_fs_smaller_than_image` | none | 1 when the data filesystem is smaller than a separate image filesystem |
 | `nvsnap_harm_events_total` | `kind` | Workloads nvsnap hurt: `gpushare_failed` (a pod never started under the GPU library), `source_replaced` (a failed capture's instance was replaced, cold), `hold_expired` (a pod held for a capture until the hold limit) |
@@ -102,6 +102,7 @@ Older `nvsnap_checkpoint_*`, `nvsnap_restore_total` and API series are kept as b
 | `mptcp`, `rdma`, `gpushare`, `fetch`, `timeout`, `criu`, `other` | nvsnap or the platform | the step that failed |
 | `no_agent` | platform | a companion runs on a node with no nvsnap agent |
 | `bundle_unavailable` | platform | the node could not get the bundle version the checkpoint recorded ([VERSIONED-NODE-BUNDLE.md](../design/VERSIONED-NODE-BUNDLE.md)) |
+| `fd_identity` | platform (pod seccomp) or workload | the GPU tool refused before anything was released: it cannot prove that NCCL's RDMA files and exported memory fds are still the files at their numbers. Causes: the process may not call `kcmp` (a seccomp profile such as RuntimeDefault denies it), or the process is tainted because the app replaced or closed one of NCCL's files behind the library ([GPUSHARE.md](../design/GPUSHARE.md), "Taint"; `nvsnap_ibv.c` `pin_ours`, `foreign_files`; `gpushare.c` `fd_identity_refusal`). The workload runs on |
 | `host_memory` | workload limits | the GPU tool refused: the checkpoint copy would not fit in the container's memory; the workload runs on |
 | `workload_exited` | workload (not alerted) | the workload's process ended during the capture |
 | `no_gpu_process` | workload (not alerted) | a pod of a multi-node instance had nothing on the GPU |

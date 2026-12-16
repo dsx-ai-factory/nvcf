@@ -211,6 +211,7 @@ go_test(
         "//src/compute-plane-services/nvsnap/internal/modelcache",
         "//src/compute-plane-services/nvsnap/internal/modelid",
         "//src/compute-plane-services/nvsnap/internal/modelvolume",
+        "//src/compute-plane-services/nvsnap/internal/report",
         "//src/compute-plane-services/nvsnap/internal/rootfsonly",
         "//src/compute-plane-services/nvsnap/internal/siteguard",
         "@com_github_prometheus_client_golang//prometheus",

@@ -172,11 +172,14 @@ impl StargateState {
         // Publish the full heartbeat membership before per-target awaits while
         // retaining the cleanup union until every routing mutation commits.
         let current_models: BTreeSet<String> = update.models.keys().cloned().collect();
-        let removed_models = self.registrations.begin_advertised_model_update(
+        let (added_models, removed_models) = self.registrations.begin_advertised_model_update(
             running,
             current_models,
             Instant::now(),
         );
+        // An advertised target reads 0, not absent, on its failure series even
+        // before it has a backend that could count a failure.
+        self.routing.init_target_series(routing_key, &added_models);
         let removed_targets: HashSet<RoutingTargetKey> = removed_models
             .iter()
             .map(|model_id| RoutingTargetKey::new(routing_key.clone(), model_id))
@@ -288,7 +291,21 @@ impl StargateState {
         inference_server_id: &str,
     ) -> Option<Arc<RegistrationGeneration>> {
         self.registrations
-            .reverse_tunnel_registration(inference_server_id)
+            .with_reverse_tunnel_registration(inference_server_id, Arc::clone)
+    }
+
+    // Deregistration removes membership before it releases the tunnel owner.
+    // Serialize the final swap with removal, never the probe or handshake I/O.
+    pub(crate) fn commit_reverse_install(
+        &self,
+        registration: &Arc<RegistrationGeneration>,
+        commit: impl FnOnce() -> bool,
+    ) -> bool {
+        self.registrations
+            .with_reverse_tunnel_registration(registration.inference_server_id(), |current| {
+                Arc::ptr_eq(current, registration) && commit()
+            })
+            .unwrap_or(false)
     }
 }
 
