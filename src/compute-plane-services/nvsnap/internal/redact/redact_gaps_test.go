@@ -29,6 +29,7 @@ var gaps = []struct{ name, in string }{
 	{"flag token, =", "exec: tool --token=" + canary},
 	{"flag api key, space", "exec: tool --api-key " + canary},
 	{"url password with @", "url: https://u:p@ss" + canary + "@host/x"},
+	{"escaped key, quoted comma", `{\"password\": "a\",` + canary + `", "status": "failed"}`},
 	{"yaml anchor", "api_key: &k " + canary + "\nother: *k\n"},
 	{"yaml tag", "password: !!str " + canary + "\n"},
 	{"yaml anchor and tag", "token: &t !!str " + canary + "\n"},
@@ -419,7 +420,37 @@ func TestTruncatedJSONInsideAnotherField(t *testing.T) {
 }
 
 func TestMixedQuotedCredentials(t *testing.T) {
+	// A complete value ends before the following fields, even if a
+	// second credential appears later on the same line.
+	in := fake(`{\"token\":"x,y", "status":"failed", \"password\":'https://u:`, `p@host/a,b', "n":2}`)
+	want := `{\"token\":"[REDACTED]", "status":"failed", \"password\":'[REDACTED]', "n":2}`
+	for depth := 0; depth < 4; depth++ {
+		if got := String(in); got != want || String(got) != want {
+			t.Errorf("depth %d, got %q, want %q", depth, got, want)
+		}
+		in, want = fmt.Sprintf("%q", in), fmt.Sprintf("%q", want)
+	}
+
+	// With a truncated value, an apparent end quote can be part of
+	// another key, a flag argument, URL userinfo or a doubled apostrophe.
 	for _, line := range []string{
+		`{"msg":"{\"token\":'cut","url":"https://u:p',` + canary + `@host/path"}`,
+		`{\"token\":'cut https://u:p',` + canary + `@host/path`,
+		`{\"token\":'cut s3://u:p'&test=` + canary + `@host/path`,
+		`{\"token\":"cut https://u:p";` + canary + `@host/path`,
+		`{\"token\":cut https://u:p,` + canary + `@host/path`,
+		`{"msg":"{\"token\":'cut", "detail":"opaque',` + canary + `"}`,
+		`{\"token\":"cut, \"password\":"` + canary + `"}`,
+		`{\"token\":"cut, password="` + canary + `"}`,
+		`{"msg":"{\"token\":'cut","cmd":"--password '` + canary + `'"}`,
+		`{"msg":"{\"token\":'cut","cmd":"--api-key a'` + canary + `'"}`,
+		`{\"token\":"cut, --password ",` + canary + `"}`,
+		`{\"token\":\"cut, password=\"` + canary + `\"}`,
+		`{\"token\":'x\''` + canary + `','status':'failed'}`,
+		`{\"token\":'x\'',` + canary + `','status':'failed'}`,
+		`{\"token\":"cut, --password a",` + canary + `"}`,
+		`{\"token\":\"cut, --password a\",` + canary + `\"}`,
+		`{\"token\":"cut, "cmd":"--password "` + canary + `""}`,
 		`{"msg":"failure: 'token': 'abc''cut","status":400,"ok":false,"password":"a'` + canary + `"}`,
 		`{"msg":"failure: 'token': 'cut","password":"a'` + canary + `"}`,
 		`{"msg":"{\\'token\\':\\'cut","password":"a\\'` + canary + `"}`,
@@ -432,5 +463,36 @@ func TestMixedQuotedCredentials(t *testing.T) {
 			}
 			line = fmt.Sprintf("%q", line)
 		}
+	}
+}
+
+// An ambiguous value can hide the beginning of a second credential.
+func TestMixedQuotedMultilineArgument(t *testing.T) {
+	for _, prefix := range []string{`{\"token\":\"--password\"} tool `, `{\"token\":"cut, tool `} {
+		for _, arg := range []string{
+			"--cookie='x\n" + canary + "'",
+			"--token --password 'x\n" + canary + "'",
+			"--token= --cookie 'x\n" + canary + "'",
+			"--token=',x,\n" + canary + "'",
+			"--password=\",x,\n" + canary + "\"",
+			"--api-key \"x\r\n" + canary + "\"",
+			"PASSWORD='a\nb\n" + canary + "'",
+			"--token='a\nb'" + canary,
+			"--token=pre'x\n" + canary + "'",
+			"--token='a'\"x\n" + canary + "\"",
+			"args: [\"--password\", \"x\n" + canary + "\"]",
+		} {
+			got := String(prefix + arg + " end\nnext event")
+			if strings.Contains(got, canary) || !strings.HasSuffix(got, "\nnext event") || String(got) != got {
+				t.Errorf("prefix %q, argument %q: %q", prefix, arg, got)
+			}
+		}
+	}
+}
+
+func TestMixedQuotedUnterminatedArgument(t *testing.T) {
+	in := `{\"token\":\"--password\"} tool --token='x}` + "\n" + canary
+	if got := String(in); strings.Contains(got, canary) {
+		t.Errorf("continuation after a brace escaped the mask: %q", got)
 	}
 }
