@@ -414,6 +414,10 @@ pub enum BringupError {
     Api { status: StatusCode, message: String },
     #[error("calibration prompt too long")]
     PromptTooLong,
+    /// Kept so that existing matches still compile.
+    #[deprecated(note = "never returned: the canary no longer judges reply length")]
+    #[error("runaway generation detected at completion_tokens={tokens}")]
+    RunawayGeneration { tokens: u32 },
     #[error("invalid completion response: {0}")]
     InvalidResponse(String),
     #[error("completion response timed out: {0}")]
