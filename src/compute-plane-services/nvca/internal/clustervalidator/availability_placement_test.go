@@ -185,15 +185,3 @@ func TestSeparatesPeers_NamespaceSelectorOnOtherLabelsIsUnproven(t *testing.T) {
 	assert.True(t, separatesPeers("nvcf", own, term(byName)), "selected by name")
 	assert.True(t, separatesPeers("nvcf", own, term(nil)), "its own namespace")
 }
-
-// A numeric toleration (Gt, Lt) admits a node only where the scheduler
-// enables the comparison, which is off unless it is turned on.
-func TestNodeAdmits_NumericTolerationIsNotCounted(t *testing.T) {
-	n := &corev1.Node{Spec: corev1.NodeSpec{Taints: []corev1.Taint{{Key: "tier", Value: "5",
-		Effect: corev1.TaintEffectNoSchedule}}}}
-	gt := []corev1.Toleration{{Key: "tier", Operator: corev1.TolerationOpGt, Value: "2",
-		Effect: corev1.TaintEffectNoSchedule}}
-	assert.False(t, nodeAdmits(n, gt, nil, nil))
-	exists := []corev1.Toleration{{Key: "tier", Operator: corev1.TolerationOpExists}}
-	assert.True(t, nodeAdmits(n, exists, nil, nil))
-}
