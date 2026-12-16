@@ -4,6 +4,7 @@
 package main
 
 import (
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -74,6 +75,53 @@ func TestUmbrellaDocsSupplementalImages(t *testing.T) {
 			}
 			if err == nil || !strings.Contains(err.Error(), "immutable product catalog") {
 				t.Fatalf("accepted %s or returned unexpected error: %v", change, err)
+			}
+		})
+	}
+}
+
+func TestUmbrellaDocsRejectsIneligibleRegisteredImage(t *testing.T) {
+	f := newSchema2DocsFixture(t)
+	for _, change := range []string{"stack-owned", "required", "non-service", "published-version"} {
+		t.Run(change, func(t *testing.T) {
+			product, err := catalogAtCommit(f.root, f.inputs.ProductCommit)
+			if err != nil {
+				t.Fatal(err)
+			}
+			image := Artifact{Name: "registered-image", Type: ArtifactTypeImage, Registry: defaultImageRegistry, Version: "1.0.0"}
+			entry := ManifestEntry{ArtifactID: image.Name, Plane: ManifestPlaneCompute, Kind: ManifestKindServiceImage, Requirement: ManifestOptional, Description: "Registered supplemental image."}
+			publication := Publication{Name: image.Name, Type: image.Type, Registry: image.Registry, Version: image.Version}
+			switch change {
+			case "stack-owned":
+				image.Stacks = []string{computePlaneStackKey}
+			case "required":
+				entry.Requirement = ManifestRequired
+			case "non-service":
+				entry.Kind = ManifestKindChart
+			case "published-version":
+				publication.PublishedVersion = "public-tag"
+			}
+			product.SupplementalArtifacts = append(product.SupplementalArtifacts, image)
+			product.Manifest.Entries = append(product.Manifest.Entries, entry)
+			product.Publications = append(product.Publications, publication)
+			if err := WriteCatalog(filepath.Join(f.root, "docs/version-catalog/main.yaml"), product); err != nil {
+				t.Fatal(err)
+			}
+			editionGit(t, f.root, "commit", "-am", change)
+			inputs := f.inputs
+			inputs.ProductCommit = editionGit(t, f.root, "rev-parse", "HEAD")
+			candidate, err := umbrellaDocsCatalog(f.root, f.manifest, f.data, inputs)
+			if err != nil {
+				t.Fatal(err)
+			}
+			image.Version = "1.2.0"
+			publication.Version = image.Version
+			candidate.SupplementalArtifacts = append(candidate.SupplementalArtifacts, image)
+			candidate.Manifest.Entries = append(candidate.Manifest.Entries, entry)
+			candidate.Publications = append(candidate.Publications, publication)
+			err = validateUmbrellaDocsCatalog(f.root, f.manifest, f.data, candidate, inputs)
+			if err == nil || !strings.Contains(err.Error(), "immutable product catalog") {
+				t.Fatalf("expected immutable product catalog error, got %v", err)
 			}
 		})
 	}

@@ -296,8 +296,8 @@ presentation, and validate. Preserve the embedded product manifest and all
 catalog artifact versions, source identities, distribution locations, and
 compatibility inputs. Do not synchronize that catalog to newer stack releases.
 
-An optional supplemental image already registered in the product catalog may
-be added to the docs catalog with a newer independently published version.
+For schema 2 revisions, you can add an optional supplemental image already
+registered in the product catalog at a newer independently published version.
 It must have no stack ownership and must be absent from the selected
 inventories. Keep its registered name, registry, repository, and optional
 classification, and add the exact matching publication record. Regenerate the
