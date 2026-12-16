@@ -19,6 +19,7 @@ package clustervalidator
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -57,6 +58,8 @@ const (
 	haZoneMajorityAdvice = "Moving members between zones cannot keep a quorum's majority through a zone loss when " +
 		"its member count does not allow it, such as four members over three zones: run an odd member count such " +
 		"as three or five, or add usable zones."
+	haZoneMajorityZonesAdvice = "A quorum over two zones loses its majority with the zone that holds more of " +
+		"its members, whatever its member count: make a third zone usable for it (nodes there it can run on)."
 	haZoneLabelAdvice = "Label every node that runs or can run the control plane with topology.kubernetes.io/zone: " +
 		"under mode enforced the zone spread is DoNotSchedule, so no such pod can be placed on an unlabelled node."
 	haMissingAdvice = "Install every always-on control-plane release, or check that the kube context points at the " +
@@ -195,7 +198,7 @@ func checkRenderedPlacement(ctx context.Context, client kubernetes.Interface, st
 	var assessed []*haFound
 	var unassessed []string
 	for _, f := range g.found {
-		if hostnameSeparation(f.tpl, f.namespace) == separationNone {
+		if hostnameSeparation(f.tpl, f.namespace, f.kind()) == separationNone {
 			unassessed = append(unassessed, f.ref)
 		} else {
 			assessed = append(assessed, f)
@@ -206,7 +209,7 @@ func checkRenderedPlacement(ctx context.Context, client kubernetes.Interface, st
 	g.readPods(ctx, client)
 	g.found = found
 	for _, f := range assessed {
-		sep := hostnameSeparation(f.tpl, f.namespace)
+		sep := hostnameSeparation(f.tpl, f.namespace, f.kind())
 		node, together := onOneNode(f.ready)
 		switch {
 		case !together:
@@ -401,6 +404,14 @@ func (g *haGuarantee) readPods(ctx context.Context, client kubernetes.Interface)
 	}
 }
 
+// kind is the kind of f's controller.
+func (f *haFound) kind() podOwnerKind {
+	if f.sts != nil {
+		return ownerStatefulSet
+	}
+	return ownerDeployment
+}
+
 // ownsPod reports whether p is a pod of f's controller: for a StatefulSet one
 // it controls, for a Deployment one a ReplicaSet of owners controls whose own
 // controller is the Deployment, matched by UID at each step.
@@ -590,15 +601,15 @@ func (g *haGuarantee) judgePDBCoverage(f *haFound, p *policyv1.PodDisruptionBudg
 	othersReady := 0
 	for i := range g.nsPods[f.namespace] {
 		pod := &g.nsPods[f.namespace][i]
-		// A finished pod counts too: the controller resolves the scale of
-		// every pod's controller, and a Job has none.
-		if pod.DeletionTimestamp != nil || slices.ContainsFunc(f.pods, func(o *corev1.Pod) bool {
+		// A finished or terminating pod counts too: the controller resolves
+		// the scale of every selected pod's controller, and a Job has none.
+		if slices.ContainsFunc(f.pods, func(o *corev1.Pod) bool {
 			return o.UID == pod.UID && o.Name == pod.Name
 		}) || !selectsLabels(p.Spec.Selector, labels.Set(pod.Labels)) {
 			continue
 		}
 		others = append(others, pod.Name)
-		if isPodReady(pod) {
+		if isPodReady(pod) && pod.DeletionTimestamp == nil {
 			othersReady++
 		}
 	}
@@ -733,7 +744,7 @@ func (g *haGuarantee) judgeStrategy(f *haFound, want int32) {
 // two pods share a node when there are fewer nodes than pods.
 func (g *haGuarantee) judgeRendered(f *haFound) {
 	enforced := g.mode == HAModeEnforced
-	switch hostnameSeparation(f.tpl, f.namespace) {
+	switch hostnameSeparation(f.tpl, f.namespace, f.kind()) {
 	case separationNone:
 		want := "a preferred or required term"
 		if enforced {
@@ -747,7 +758,7 @@ func (g *haGuarantee) judgeRendered(f *haFound) {
 				"spread, which lets pods share a node, mode enforced requires a required term", f.ref)
 		}
 	}
-	switch zoneSpread(f.tpl) {
+	switch zoneSpread(f.tpl, f.kind()) {
 	case separationNone:
 		want := "one (ScheduleAnyway or DoNotSchedule)"
 		if enforced {
@@ -758,7 +769,7 @@ func (g *haGuarantee) judgeRendered(f *haFound) {
 	case separationSoft:
 		if enforced {
 			why := "is ScheduleAnyway"
-			if skew := zoneSpreadSkew(f.tpl); skew > 1 {
+			if skew := zoneSpreadSkew(f.tpl, f.kind()); skew > 1 {
 				why = fmt.Sprintf("has maxSkew %d", skew)
 			}
 			g.find(haFailsEnforced, haPlacementAdvice, "%s: %s spread %s, mode enforced requires DoNotSchedule "+
@@ -800,7 +811,7 @@ func (g *haGuarantee) judgeObserved(f *haFound, unit string) {
 // finding covers that node.
 func (g *haGuarantee) judgeZoneConfinement(f *haFound, unit string) {
 	zones := g.clusterZones()
-	if g.nodesErr != nil || len(f.ready) < 2 || len(zones) < 2 {
+	if g.nodesErr != nil || len(f.ready) < 2 {
 		return
 	}
 	zoneOf := map[string]string{}
@@ -809,13 +820,25 @@ func (g *haGuarantee) judgeZoneConfinement(f *haFound, unit string) {
 	}
 	perZone := map[string]int{}
 	for _, p := range f.ready {
-		z := zoneOf[p.Spec.NodeName]
+		z, listed := zoneOf[p.Spec.NodeName]
+		if !listed {
+			// Its node left between the reads: where the member runs is not
+			// known, which is not a node without a zone label.
+			g.notObserved("the zone of "+f.ref+" member "+p.Name, errors.New("its node "+p.Spec.NodeName+
+				" is not in the node list"))
+			return
+		}
 		if z == "" {
 			return
 		}
 		perZone[z]++
 	}
+	// Where the Ready members run decides a quorum's zone loss, whatever
+	// zones are cordoned; a single zone among several is a finding of its own.
 	if len(perZone) == 1 {
+		if len(zones) < 2 {
+			return
+		}
 		used := slices.Collect(maps.Keys(perZone))
 		g.find(haFailsEnforced, haCoLocationAdvice, "%s: all %d Ready %s run in zone %s, one of the cluster's %d "+
 			"zones, %s", f.ref, len(f.ready), unit, used[0], len(zones),
@@ -899,7 +922,11 @@ func (g *haGuarantee) judgeZoneMajority(f *haFound, zones []string, counts map[s
 	if len(largest) > 1 {
 		lost = "any one of " + joinAnd(largest)
 	}
-	g.find(haFailsEnforced, haZoneMajorityAdvice, "%s: Ready members per zone %s; losing %s leaves %d of %d, short "+
+	advice := haZoneMajorityAdvice
+	if len(zones) < 3 {
+		advice = haZoneMajorityZonesAdvice
+	}
+	g.find(haFailsEnforced, advice, "%s: Ready members per zone %s; losing %s leaves %d of %d, short "+
 		"of the %d a majority needs, %s", f.ref, strings.Join(listed, ", "), lost, want-most, want, majority,
 		g.mode.asks(haFailsEnforced, "a quorum that keeps its majority through the loss of any one zone"))
 }

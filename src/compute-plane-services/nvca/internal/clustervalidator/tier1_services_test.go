@@ -195,6 +195,7 @@ func TestCheckTier1Deployments_FinishedOrTerminatingPodsDoNotHideAGap(t *testing
 		"terminating pod":    {pod("reval-hook-c", readyPodStatus(true), true), true},
 		"Pending hook pod":   {pod("reval-hook-d", corev1.PodStatus{Phase: corev1.PodPending}, false), true},
 		"Pending replica": {func() *corev1.Pod {
+			// A replica of a rollout of reval, whose ReplicaSet reval controls.
 			p := pod("reval-new12-a", corev1.PodStatus{Phase: corev1.PodPending}, false)
 			p.OwnerReferences = []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "ReplicaSet",
 				Name: "reval-new12", UID: types.UID("rs-new"), Controller: &controller}}
@@ -202,7 +203,9 @@ func TestCheckTier1Deployments_FinishedOrTerminatingPodsDoNotHideAGap(t *testing
 		}(), false},
 	} {
 		objs := append(releaseDeployment("nvcf", "reval", old, 1, 1), releaseService("nvcf", "reval", "reval", renamed),
-			tc.pod)
+			tc.pod, &appsv1.ReplicaSet{ObjectMeta: metav1.ObjectMeta{Name: "reval-new12", Namespace: "nvcf",
+				UID: types.UID("rs-new"), OwnerReferences: []metav1.OwnerReference{{APIVersion: "apps/v1",
+					Kind: "Deployment", Name: "reval", UID: types.UID("deploy-reval"), Controller: &controller}}}})
 		state, log, _ := runTier1Services(t, true, nil, objs...)
 		require.NotNil(t, state.Tier1DeploymentsOK, name)
 		assert.Equal(t, !tc.gap, *state.Tier1DeploymentsOK, name)

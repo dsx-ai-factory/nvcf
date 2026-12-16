@@ -54,16 +54,18 @@ func (g *haGuarantee) judgeLagging(f *haFound, want int32) {
 	// A partitioned rollback, too, can leave both equal while a member above
 	// the partition stays on the revision rolled back from.
 	partitioned := !onDelete && rollingUpdatePartition(sts) > 0
-	if !f.podsRead || update == "" {
+	if !f.podsRead {
 		return
 	}
+	// Status not yet written for the current spec, such as for pods a
+	// recreated StatefulSet adopted, has an empty or older update revision.
 	if sts.Status.ObservedGeneration < sts.Generation {
 		// Its revisions, equal or not, are of an older spec than the
 		// template judged.
 		g.notObserved("the update revision of "+f.ref, errors.New("its status has not caught up with its spec"))
 		return
 	}
-	if sts.Status.CurrentRevision == update && !onDelete && !partitioned {
+	if update == "" || (sts.Status.CurrentRevision == update && !onDelete && !partitioned) {
 		return
 	}
 	var lagging []*corev1.Pod
@@ -151,9 +153,9 @@ func memberVerb(names []string, verb string) string {
 // lackedPlacement names the placement terms f's template renders that p has
 // only in a weaker form or not at all.
 func lackedPlacement(f *haFound, p *corev1.Pod) []string {
-	wantHost, wantZone := hostnameSeparation(f.tpl, f.namespace), zoneSpread(f.tpl)
+	wantHost, wantZone := hostnameSeparation(f.tpl, f.namespace, f.kind()), zoneSpread(f.tpl, f.kind())
 	own := &corev1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{Labels: p.Labels}, Spec: p.Spec}
-	hostShort, zoneShort := hostnameSeparation(own, f.namespace) < wantHost, zoneSpread(own) < wantZone
+	hostShort, zoneShort := hostnameSeparation(own, f.namespace, f.kind()) < wantHost, zoneSpread(own, f.kind()) < wantZone
 	var missing []string
 	if hostShort {
 		missing = append(missing, map[separation]string{

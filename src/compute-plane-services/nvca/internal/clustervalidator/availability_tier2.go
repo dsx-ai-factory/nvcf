@@ -52,7 +52,7 @@ func tier2PlacementFor(mode HAMode, sts *appsv1.StatefulSet) tier2Placement {
 	if mode.guaranteed() && haQuorumMember(sts) {
 		return tier2PlacementDelegated
 	}
-	switch hostnameSeparation(&sts.Spec.Template, sts.Namespace) {
+	switch hostnameSeparation(&sts.Spec.Template, sts.Namespace, ownerStatefulSet) {
 	case separationNone:
 		return tier2PlacementUnjudged
 	case separationHard:

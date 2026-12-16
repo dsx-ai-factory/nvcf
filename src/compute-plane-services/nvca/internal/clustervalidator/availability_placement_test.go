@@ -106,7 +106,7 @@ func separationCases() map[string]separationCase {
 // hard; a preferred one or a hostname spread is soft.
 func TestHostnameSeparation(t *testing.T) {
 	for name, tc := range separationCases() {
-		assert.Equal(t, tc.hostname, hostnameSeparation(tc.tpl, "nvcf"), name)
+		assert.Equal(t, tc.hostname, hostnameSeparation(tc.tpl, "nvcf", ownerDeployment), name)
 	}
 }
 
@@ -114,7 +114,7 @@ func TestHostnameSeparation(t *testing.T) {
 // hard; a wider skew or ScheduleAnyway is soft.
 func TestZoneSpread(t *testing.T) {
 	for name, tc := range separationCases() {
-		assert.Equal(t, tc.zone, zoneSpread(tc.tpl), name)
+		assert.Equal(t, tc.zone, zoneSpread(tc.tpl, ownerDeployment), name)
 	}
 }
 
@@ -205,11 +205,11 @@ func TestSeparatesPeers_NamespaceSelectorOnOtherLabelsIsUnproven(t *testing.T) {
 	notProd := &metav1.LabelSelector{MatchExpressions: []metav1.LabelSelectorRequirement{{Key: "environment",
 		Operator: metav1.LabelSelectorOpNotIn, Values: []string{"prod"}}}}
 	byName := &metav1.LabelSelector{MatchLabels: map[string]string{corev1.LabelMetadataName: "nvcf"}}
-	assert.False(t, separatesPeers("nvcf", own, term(notProd)), "another label is not known here")
-	assert.True(t, separatesPeers("nvcf", own, term(notProd, "nvcf")), "listed by name")
-	assert.True(t, separatesPeers("nvcf", own, term(&metav1.LabelSelector{})), "every namespace")
-	assert.True(t, separatesPeers("nvcf", own, term(byName)), "selected by name")
-	assert.True(t, separatesPeers("nvcf", own, term(nil)), "its own namespace")
+	assert.False(t, separatesPeers("nvcf", own, term(notProd), ownerDeployment), "another label is not known here")
+	assert.True(t, separatesPeers("nvcf", own, term(notProd, "nvcf"), ownerDeployment), "listed by name")
+	assert.True(t, separatesPeers("nvcf", own, term(&metav1.LabelSelector{}), ownerDeployment), "every namespace")
+	assert.True(t, separatesPeers("nvcf", own, term(byName), ownerDeployment), "selected by name")
+	assert.True(t, separatesPeers("nvcf", own, term(nil), ownerDeployment), "its own namespace")
 }
 
 // A required term whose mismatchLabelKeys leaves out the peers sharing a
@@ -218,35 +218,48 @@ func TestSeparatesPeers_MismatchLabelKeysIsUnproven(t *testing.T) {
 	own := labels.Set{haInstanceLabel: "reval", "ha-role": "server"}
 	term := &corev1.PodAffinityTerm{TopologyKey: corev1.LabelHostname,
 		LabelSelector: &metav1.LabelSelector{MatchLabels: map[string]string{haInstanceLabel: "reval"}}}
-	assert.True(t, separatesPeers("nvcf", own, term))
+	assert.True(t, separatesPeers("nvcf", own, term, ownerDeployment))
 	term.MismatchLabelKeys = []string{"ha-role"}
-	assert.False(t, separatesPeers("nvcf", own, term))
+	assert.False(t, separatesPeers("nvcf", own, term, ownerDeployment))
 	// The scheduler ignores a mismatch key the pod does not carry.
 	term.MismatchLabelKeys = []string{"tenant"}
-	assert.True(t, separatesPeers("nvcf", own, term))
+	assert.True(t, separatesPeers("nvcf", own, term, ownerDeployment))
 }
 
-// A term or spread scoped by matchLabelKeys to a pod's revision leaves out the
-// peers on another revision, so it does not keep all replicas apart.
-func TestSeparatesPeers_RevisionScopedIsUnproven(t *testing.T) {
-	own := labels.Set{haInstanceLabel: "reval", appsv1.ControllerRevisionHashLabelKey: "r1"}
-	term := &corev1.PodAffinityTerm{TopologyKey: corev1.LabelHostname,
-		LabelSelector:  &metav1.LabelSelector{MatchLabels: map[string]string{haInstanceLabel: "reval"}},
-		MatchLabelKeys: []string{appsv1.ControllerRevisionHashLabelKey}}
-	assert.False(t, separatesPeers("nvcf", own, term))
+// Label keys a workload's controller sets are read for that kind: a match key
+// on its revision or member label scopes a term to one revision or member; a
+// mismatch key on its revision label leaves out same-revision peers, while one
+// on a StatefulSet's member label leaves every other member in. A key the
+// kind's controller does not set, and the template lacks, is ignored.
+func TestPeersAcrossRevisions_ByWorkloadKind(t *testing.T) {
+	own := labels.Set{haInstanceLabel: "reval"}
+	for name, tc := range map[string]struct {
+		kind            podOwnerKind
+		match, mismatch []string
+		want            bool
+	}{
+		"plain":                             {ownerDeployment, nil, nil, true},
+		"Deployment match on its revision":  {ownerDeployment, []string{appsv1.DefaultDeploymentUniqueLabelKey}, nil, false},
+		"Deployment match on a member key":  {ownerDeployment, []string{appsv1.PodIndexLabel}, nil, true},
+		"StatefulSet match on its revision": {ownerStatefulSet, []string{appsv1.ControllerRevisionHashLabelKey}, nil, false},
+		"StatefulSet match on its member":   {ownerStatefulSet, []string{appsv1.PodIndexLabel}, nil, false},
+		"StatefulSet mismatch on its revision": {ownerStatefulSet, nil,
+			[]string{appsv1.ControllerRevisionHashLabelKey}, false},
+		"StatefulSet mismatch on its member": {ownerStatefulSet, nil, []string{appsv1.PodIndexLabel}, true},
+		"StatefulSet mismatch on pod name":   {ownerStatefulSet, nil, []string{appsv1.StatefulSetPodNameLabel}, true},
+		"mismatch on a template label":       {ownerStatefulSet, nil, []string{haInstanceLabel}, false},
+		"mismatch on a label no pod carries": {ownerDeployment, nil, []string{"tenant"}, true},
+	} {
+		assert.Equal(t, tc.want, peersAcrossRevisions(tc.match, tc.mismatch, own, tc.kind), name)
+	}
+
+	// A zone spread scoped to the revision does not count, and its skew is
+	// not the one reported.
 	tpl := &corev1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{Labels: own}, Spec: corev1.PodSpec{
-		TopologySpreadConstraints: []corev1.TopologySpreadConstraint{{MaxSkew: 1,
+		TopologySpreadConstraints: []corev1.TopologySpreadConstraint{{MaxSkew: 3,
 			TopologyKey: corev1.LabelTopologyZone, WhenUnsatisfiable: corev1.DoNotSchedule,
 			LabelSelector:  &metav1.LabelSelector{MatchLabels: map[string]string{haInstanceLabel: "reval"}},
 			MatchLabelKeys: []string{appsv1.ControllerRevisionHashLabelKey}}}}}
-	assert.Equal(t, separationNone, zoneSpread(tpl))
-
-	// A key the controller sets per member leaves the term no other member.
-	term.MatchLabelKeys = []string{appsv1.PodIndexLabel}
-	assert.False(t, separatesPeers("nvcf", own, term))
-	// A mismatch key the controller sets is on every pod, though the template
-	// lacks it.
-	term.MatchLabelKeys = nil
-	term.MismatchLabelKeys = []string{appsv1.ControllerRevisionHashLabelKey}
-	assert.False(t, separatesPeers("nvcf", labels.Set{haInstanceLabel: "reval"}, term))
+	assert.Equal(t, separationNone, zoneSpread(tpl, ownerStatefulSet))
+	assert.Zero(t, zoneSpreadSkew(tpl, ownerStatefulSet))
 }
