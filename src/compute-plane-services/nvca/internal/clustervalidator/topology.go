@@ -20,7 +20,6 @@ package clustervalidator
 import (
 	"context"
 	"fmt"
-	"maps"
 	"os"
 	"slices"
 	"sort"
@@ -606,7 +605,7 @@ func (s *haTopologyScan) judgeSurge(deploys []haWorkloadPlacement) {
 // not exist has neither; the Default StorageClass row reports it.
 func (s *haTopologyScan) judgeStorage(ctx context.Context, client kubernetes.Interface) {
 	var class *storagev1.StorageClass
-	isDefault := false
+	isDefault, defaultKnown := false, true
 	if name := strings.TrimSpace(os.Getenv(storageClassEnv)); name != "" {
 		sc, err := observe(ctx, func(c context.Context) (*storagev1.StorageClass, error) {
 			return client.StorageV1().StorageClasses().Get(c, name, metav1.GetOptions{})
@@ -623,7 +622,7 @@ func (s *haTopologyScan) judgeStorage(ctx context.Context, client kubernetes.Int
 		class = sc
 		// A claim that names no class gets the admitted default, which the
 		// named class can be.
-		isDefault = s.admittedDefault(ctx, client, sc)
+		isDefault, defaultKnown = s.admittedDefault(ctx, client, sc)
 	} else {
 		list, err := observe(ctx, func(c context.Context) (*storagev1.StorageClassList, error) {
 			return client.StorageV1().StorageClasses().List(c, metav1.ListOptions{})
@@ -659,32 +658,35 @@ func (s *haTopologyScan) judgeStorage(ctx context.Context, client kubernetes.Int
 			"or a node failure leaves no room in", class.Name, binding,
 			s.mode.asks(haFailsEnforced, string(storagev1.VolumeBindingWaitForFirstConsumer)))
 	}
-	s.judgeAllowedTopologies(class, isDefault)
+	s.judgeAllowedTopologies(class, isDefault, defaultKnown)
 	s.judgeLocalVolumes(ctx, client, class)
 }
 
 // admittedDefault reports whether sc is the default StorageClass a claim that
 // names no class gets: marked default and, where several are, the one the
-// admission plugin picks. When the classes cannot be listed, its own mark
-// decides.
+// admission plugin picks. known is false when the classes cannot be listed
+// to tell, which is recorded as unread.
 func (s *haTopologyScan) admittedDefault(ctx context.Context, client kubernetes.Interface,
-	sc *storagev1.StorageClass) bool {
-	if sc.Annotations[defaultClassAnnotation] != annotationTrue && sc.Annotations[betaDefaultClassAnnotation] != annotationTrue {
-		return false
+	sc *storagev1.StorageClass) (isDefault, known bool) {
+	if sc.Annotations[defaultClassAnnotation] != annotationTrue &&
+		sc.Annotations[betaDefaultClassAnnotation] != annotationTrue {
+		return false, true
 	}
 	list, err := observe(ctx, func(c context.Context) (*storagev1.StorageClassList, error) {
 		return client.StorageV1().StorageClasses().List(c, metav1.ListOptions{})
 	})
 	if err != nil {
-		return true
+		s.unreadable("StorageClasses", err)
+		return false, false
 	}
 	var defaults []storagev1.StorageClass
 	for _, c := range list.Items {
-		if c.Annotations[defaultClassAnnotation] == annotationTrue || c.Annotations[betaDefaultClassAnnotation] == annotationTrue {
+		if c.Annotations[defaultClassAnnotation] == annotationTrue ||
+			c.Annotations[betaDefaultClassAnnotation] == annotationTrue {
 			defaults = append(defaults, c)
 		}
 	}
-	return len(defaults) == 0 || admittedDefaultClass(defaults) == sc.Name
+	return len(defaults) == 0 || admittedDefaultClass(defaults) == sc.Name, true
 }
 
 // judgeAllowedTopologies judges, for each quorum service that provisions its
@@ -695,11 +697,11 @@ func (s *haTopologyScan) admittedDefault(ctx context.Context, client kubernetes.
 // does; an installed one uses it when a claim template names it, or names
 // none and class is the default (isDefault). Topologies on labels other than
 // the zone are not assessed, which a published warning says.
-func (s *haTopologyScan) judgeAllowedTopologies(class *storagev1.StorageClass, isDefault bool) {
+func (s *haTopologyScan) judgeAllowedTopologies(class *storagev1.StorageClass, isDefault, defaultKnown bool) {
 	if len(class.AllowedTopologies) == 0 {
 		return
 	}
-	allowed, ok := allowedZones(class.AllowedTopologies)
+	allowed, ok := zoneTerms(class.AllowedTopologies)
 	if !ok {
 		msg := fmt.Sprintf("StorageClass %s restricts where it provisions volumes (allowedTopologies) by labels "+
 			"other than %s; whether it can provision in each zone the quorum services need is not assessed",
@@ -709,61 +711,83 @@ func (s *haTopologyScan) judgeAllowedTopologies(class *storagev1.StorageClass, i
 		return
 	}
 	for _, e := range s.eligible {
-		if !usesClass(e.svc, class.Name, isDefault) {
+		uses, known := usesClass(e.svc, class.Name, isDefault, defaultKnown)
+		if !known {
+			// Whether its unnamed claims get this class is not known; the
+			// unread StorageClasses already leave the row unknown.
+			continue
+		}
+		if !uses {
 			continue
 		}
 		var in []*corev1.Node
 		for _, n := range e.nodes {
-			if allowed[n.Labels[corev1.LabelTopologyZone]] {
+			if topologyAdmits(class.AllowedTopologies, n) {
 				in = append(in, n)
 			}
 		}
 		if zones, _ := zonesOf(in); len(zones) < haMinZones {
 			s.finding(haFailsEnforced, haStorageZonesAdvice, "%s: StorageClass %s provisions volumes only in "+
 				"zone(s) %s (allowedTopologies), where its eligible nodes span %d zone(s)%s; %s, one for each "+
-				"member", e.svc.name, class.Name, strings.Join(slices.Sorted(maps.Keys(allowed)), ", "), len(zones),
+				"member", e.svc.name, class.Name, strings.Join(allowed, ", "), len(zones),
 				describeZonesIn(zones), s.mode.asks(haFailsEnforced, fmt.Sprintf("at least %d zones", haMinZones)))
 		}
 	}
 }
 
-// allowedZones is the zones topologies allow, when every term names zones
-// alone; ok is false when a term reads another label.
-func allowedZones(topologies []corev1.TopologySelectorTerm) (map[string]bool, bool) {
-	allowed := map[string]bool{}
+// zoneTerms reports whether every term of topologies requires zone labels
+// alone, by the stable or the legacy key, so which nodes they admit can be
+// read; it also returns the zone values they name, for the finding.
+func zoneTerms(topologies []corev1.TopologySelectorTerm) (zones []string, ok bool) {
 	for _, term := range topologies {
-		var zones map[string]bool
 		for _, r := range term.MatchLabelExpressions {
 			if r.Key != corev1.LabelTopologyZone && r.Key != corev1.LabelFailureDomainBetaZone {
 				return nil, false
 			}
-			values := map[string]bool{}
 			for _, v := range r.Values {
-				if zones == nil || zones[v] {
-					values[v] = true
+				if !slices.Contains(zones, v) {
+					zones = append(zones, v)
 				}
 			}
-			zones = values
-		}
-		for z := range zones {
-			allowed[z] = true
 		}
 	}
-	return allowed, true
+	slices.Sort(zones)
+	return zones, true
+}
+
+// topologyAdmits reports whether n meets one of topologies' terms, each of
+// whose requirements reads the label it names on n: a class that names the
+// legacy zone key admits only nodes that carry that key.
+func topologyAdmits(topologies []corev1.TopologySelectorTerm, n *corev1.Node) bool {
+	return slices.ContainsFunc(topologies, func(term corev1.TopologySelectorTerm) bool {
+		for _, r := range term.MatchLabelExpressions {
+			v, ok := n.Labels[r.Key]
+			if !ok || !slices.Contains(r.Values, v) {
+				return false
+			}
+		}
+		return true
+	})
 }
 
 // usesClass reports whether svc provisions its volumes from the StorageClass
 // named name, isDefault when it is the default.
-func usesClass(svc haWorkloadPlacement, name string, isDefault bool) bool {
+func usesClass(svc haWorkloadPlacement, name string, isDefault, defaultKnown bool) (uses, known bool) {
 	if svc.sts == nil {
-		return true
+		return true, true
 	}
-	return slices.ContainsFunc(svc.sts.Spec.VolumeClaimTemplates, func(t corev1.PersistentVolumeClaim) bool {
+	unnamed := false
+	for _, t := range svc.sts.Spec.VolumeClaimTemplates {
 		if t.Spec.StorageClassName == nil {
-			return isDefault
+			unnamed = true
+		} else if *t.Spec.StorageClassName == name {
+			return true, true
 		}
-		return *t.Spec.StorageClassName == name
-	})
+	}
+	if unnamed && !defaultKnown {
+		return false, false
+	}
+	return unnamed && isDefault, true
 }
 
 func (s *haTopologyScan) verdict() {

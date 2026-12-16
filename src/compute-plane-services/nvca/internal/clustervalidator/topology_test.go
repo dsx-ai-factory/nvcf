@@ -774,6 +774,13 @@ func TestCheckHATopology_AllowedTopologies(t *testing.T) {
 	s, _ = run(restricted(corev1.LabelTopologyZone, "zone-a", "zone-b", "zone-c"))
 	requireRow(t, s, rowPass)
 
+	// A class that names the legacy zone key admits only nodes that carry it:
+	// these nodes carry the stable key alone, so it provisions nowhere they run.
+	s, log = run(restricted(corev1.LabelFailureDomainBetaZone, "zone-a", "zone-b", "zone-c"))
+	requireRow(t, s, rowFail)
+	assert.Contains(t, log, "nats-system/nats: StorageClass standard provisions volumes only in zone(s) zone-a, "+
+		"zone-b, zone-c (allowedTopologies), where its eligible nodes span 0 zone(s)")
+
 	// Named explicitly, the default class still serves the claims that name
 	// no class.
 	t.Run("named default", func(t *testing.T) {
@@ -781,6 +788,18 @@ func TestCheckHATopology_AllowedTopologies(t *testing.T) {
 		s, log := run(restricted(corev1.LabelTopologyZone, "zone-a", "zone-b"))
 		requireRow(t, s, rowFail)
 		assert.Contains(t, log, "nats-system/nats: StorageClass standard provisions volumes only in zone(s)")
+	})
+
+	// When the classes cannot be listed, whether the named class is the
+	// default is unknown: the row is unknown, not judged against it.
+	t.Run("named default, classes unlisted", func(t *testing.T) {
+		t.Setenv(storageClassEnv, "standard")
+		client := fake.NewSimpleClientset(append(threeZones(3), claimed(natsSet(corev1.PodSpec{}), 3),
+			openBaoSet(corev1.PodSpec{}), cassandraSet(corev1.PodSpec{}),
+			restricted(corev1.LabelTopologyZone, "zone-a", "zone-b"))...)
+		failWith(client, "list", "storageclasses", apierrors.NewForbidden(
+			schema.GroupResource{Resource: "storageclasses"}, "", errors.New("denied")))
+		requireRow(t, runTopologyWith(t, client, HAModeEnforced, true), nil)
 	})
 
 	// Before install the quorum services are taken to use the stack's class.
