@@ -172,6 +172,25 @@ const (
 	fluentbitDBPath           = "/fluent-bit/db"
 	fluentbitContainerLogDir  = fluentbitVarLogPath + "/containers"
 
+	// FluentbitPodTemplateHashEnv names the Fluent Bit env var that holds the pod-template-hash of the utils replicas,
+	// so a replica also leaves out the logs of the other replica when it runs on the same node. Only the utils
+	// Deployment of an HA instance sets it from that label; every other pod keeps FluentbitNoPodTemplateHash.
+	FluentbitPodTemplateHashEnv = "POD_TEMPLATE_HASH"
+	// FluentbitNoPodTemplateHash is the value of FluentbitPodTemplateHashEnv outside an HA utils Deployment. A pod name
+	// never contains '_', so the replica pattern then matches no log file.
+	FluentbitNoPodTemplateHash = "_"
+
+	// FluentbitLogReaderAnnotation marks whether a utils replica's Fluent Bit exports the workload logs of its node.
+	// When two replicas share a node, NVCA sets it to FluentbitLogReaderTrue on one and FluentbitLogReaderFalse on the
+	// other. The sidecar of an HA replica exports only while its pod is marked FluentbitLogReaderTrue.
+	FluentbitLogReaderAnnotation = "nvca.nvcf.nvidia.io/log-reader"
+	FluentbitLogReaderTrue       = "true"
+	FluentbitLogReaderFalse      = "false"
+	// FluentbitPodInfoAnnotationsFile is the downward API file of the pod annotations that the log reader filter
+	// reads. NVCA mounts it into the Fluent Bit sidecar of the HA utils replicas only.
+	FluentbitPodInfoAnnotationsFile = "/var/run/nvcf/pod-info/annotations"
+	fluentbitLogReaderCMKey         = "log-reader.lua"
+
 	// smbServerPodName is the shared storage SMB server pod that NVCA runs in a
 	// Helm workload namespace. It matches SMBServerPodName in NVCA's pkg/storage.
 	smbServerPodName = "nvcf-smb-server"
@@ -188,9 +207,14 @@ var (
 	//go:embed manifests/fluent-bit.conf.tmpl
 	fluentbitConfigTemplate string
 
+	//go:embed manifests/fluent-bit-log-reader.lua.tmpl
+	fluentbitLogReaderTemplate string
+
 	// fluentbitConfigTemplateParsed is the parsed template, initialized at package load time.
 	// If the template is invalid, the program will fail to start.
 	fluentbitConfigTemplateParsed = template.Must(template.New("fluent-bit").Parse(fluentbitConfigTemplate))
+
+	fluentbitLogReaderTemplateParsed = template.Must(template.New("fluent-bit-log-reader").Parse(fluentbitLogReaderTemplate))
 )
 
 func NewOTelServiceHelm(name string) *corev1.Service {
@@ -606,9 +630,12 @@ func NewFluentbitConfigMap(name string, podName string, workloadType string) *co
 		// log directory and the pod's namespace.
 		logPath = containerLogGlob("", "")
 		excludePaths = append(excludePaths,
-			// Every container of the pod Fluent Bit runs in: utils, ESS, init, the OTel
-			// collector, and Fluent Bit itself.
-			containerLogGlob(podName, ""),
+			// Every container of the pod Fluent Bit runs in (utils, ESS, init, the OTel
+			// collector, and Fluent Bit itself): the bare utils pod, or one utils replica.
+			containerLogGlob("${POD_NAME}", ""),
+			// The other utils replica of the same ReplicaSet (<podName>-<pod-template-hash>-<id>), when
+			// it runs on the same node. It matches nothing outside an HA utils Deployment.
+			containerLogGlob(podName+"-${"+FluentbitPodTemplateHashEnv+"}-*", ""),
 			containerLogGlob(smbServerPodName, ""),
 			// The sidecars by container name, in case they run in another pod.
 			containerLogGlob("", ByooOTelCollectorPodNameBase),
@@ -622,11 +649,20 @@ func NewFluentbitConfigMap(name string, podName string, workloadType string) *co
 	}
 	excludePath := strings.Join(excludePaths, ",")
 
+	// Helm workloads read every pod log of the node, so two utils replicas on one node would export each line twice.
+	// The log reader filter lets only the replica NVCA marks as the reader export; a bare pod has no mark file and
+	// always exports.
+	logReader := ""
+	if workloadType == WorkloadTypeHelm {
+		logReader = path.Join(fluentbitConfigDir, fluentbitLogReaderCMKey)
+	}
+
 	var fluentbitConfigBuf bytes.Buffer
 	if err := fluentbitConfigTemplateParsed.Execute(&fluentbitConfigBuf, map[string]interface{}{
-		"LogPath":     logPath,
-		"ExcludePath": excludePath,
-		"Port":        otelExporterPortHTTP,
+		"LogPath":         logPath,
+		"ExcludePath":     excludePath,
+		"Port":            otelExporterPortHTTP,
+		"LogReaderScript": logReader,
 	}); err != nil {
 		// This should never happen with a valid template, but handle it gracefully
 		panic(fmt.Sprintf("failed to execute fluent-bit config template: %v", err))
@@ -637,6 +673,16 @@ func NewFluentbitConfigMap(name string, podName string, workloadType string) *co
 	cm.Name = name
 	cm.Data = map[string]string{
 		fluentbitConfigCMKey: fluentbitConfig,
+	}
+	if logReader != "" {
+		var script bytes.Buffer
+		if err := fluentbitLogReaderTemplateParsed.Execute(&script, map[string]string{
+			"AnnotationsFile": FluentbitPodInfoAnnotationsFile,
+			"ReaderMark":      fmt.Sprintf("%s=%q", FluentbitLogReaderAnnotation, FluentbitLogReaderTrue),
+		}); err != nil {
+			panic(fmt.Sprintf("failed to execute fluent-bit log reader template: %v", err))
+		}
+		cm.Data[fluentbitLogReaderCMKey] = script.String()
 	}
 	return cm
 }
@@ -660,6 +706,7 @@ func NewFluentbitContainer(fluentbitImage string, podName string, podNamespace s
 					FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.namespace"},
 				},
 			},
+			{Name: FluentbitPodTemplateHashEnv, Value: FluentbitNoPodTemplateHash},
 		},
 		VolumeMounts: []corev1.VolumeMount{
 			{

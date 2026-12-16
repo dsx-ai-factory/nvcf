@@ -198,6 +198,8 @@ func buildUtilsDeployment(ms *v1alpha1.MiniService, pod *corev1.Pod, requested i
 		utilsReplicaAntiAffinityTerm(selector))
 
 	addMeteringLeaderSupport(&spec)
+	excludeOtherReplicaLogs(&spec)
+	addLogReaderSupport(&spec)
 
 	dep := &appsv1.Deployment{
 		ObjectMeta: metav1.ObjectMeta{
@@ -867,8 +869,8 @@ func podFailedAt(p *corev1.Pod) time.Time {
 
 // markFirstMeteringLeader marks the metering leader while the install waits for the first replica's init containers,
 // so worker-init of that replica sees the mark and meters the instance's startup. The status path keeps the mark up to
-// date afterwards. It also sets the replicas' concurrency shares, so utils starts with its own share. A failure here only
-// delays the mark or the shares, so it is logged and the install goes on.
+// date afterwards. It also sets the replicas' concurrency shares, so utils starts with its own share, and their log
+// reader marks. A failure here only delays the marks or the shares, so it is logged and the install goes on.
 func (r *Reconciler) markFirstMeteringLeader(ctx context.Context, ms *v1alpha1.MiniService,
 	icmsReq *nvcav2beta1.ICMSRequest, dep *appsv1.Deployment, pods []*corev1.Pod) {
 	// An update runs this gate while replicas already serve: pick the leader with the status path's replica statuses
@@ -888,6 +890,9 @@ func (r *Reconciler) markFirstMeteringLeader(ctx context.Context, ms *v1alpha1.M
 	}
 	if err := r.ensureUtilsConcurrencyShares(ctx, dep, pods); err != nil {
 		logUtilsAnnotationError(ctx, err, "Cannot set the utils concurrency shares yet")
+	}
+	if err := r.ensureLogReaders(ctx, dep, pods); err != nil {
+		logUtilsAnnotationError(ctx, err, "Cannot set the utils log reader marks yet")
 	}
 }
 
