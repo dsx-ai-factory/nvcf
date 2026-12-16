@@ -179,16 +179,19 @@ static struct ux_ucpl *ux_lib_for(void *caller)
     if (!h) return NULL;
     pthread_mutex_lock(&ux_lib_mu);
     struct ux_ucpl *l = NULL;
-    for (int i = 0; !l && i < ux_n_libs; i++)
+    int count = __atomic_load_n(&ux_n_libs, __ATOMIC_ACQUIRE);
+    for (int i = 0; !l && i < count; i++)
         if (ux_libs[i].h == h) l = &ux_libs[i];
-    if (!l && ux_n_libs < (int)(sizeof(ux_libs) / sizeof(ux_libs[0]))) {
-        l = &ux_libs[ux_n_libs];
+    if (!l && count < (int)(sizeof(ux_libs) / sizeof(ux_libs[0]))) {
+        l = &ux_libs[count];
         l->h = h;
 #define F(r, n, a) *(void **)&l->n = dlsym(h, "ucp_" #n);
         UCP_FNS(F)
 #undef F
         if (!l->init_version || l->init_version == ucp_init_version) l = NULL;
-        else ux_n_libs++;
+        /* A fork child keeps only fully published slots. The next lookup
+         * overwrites every field of an interrupted slot. */
+        else __atomic_store_n(&ux_n_libs, count + 1, __ATOMIC_RELEASE);
     }
     pthread_mutex_unlock(&ux_lib_mu);
     if (!l) dlclose(h);
@@ -738,7 +741,11 @@ static int ux_enter(int wait)
     }
 }
 
-static void ux_leave(void) { __atomic_sub_fetch(&ux_inflight, 1, __ATOMIC_SEQ_CST); }
+static void ux_leave(void)
+{
+    shim_image();
+    if (!ux_inherited) __atomic_sub_fetch(&ux_inflight, 1, __ATOMIC_SEQ_CST);
+}
 
 /* Enter UCX for a call on a request, which never waits: the drain needs
  * the app's threads to free requests while UCX work is held. -1 (nothing
@@ -760,7 +767,11 @@ static int ux_enter_nowait(void)
     return -1;
 }
 
-static void ux_leave_req(void) { __atomic_sub_fetch(&ux_inflight_req, 1, __ATOMIC_SEQ_CST); }
+static void ux_leave_req(void)
+{
+    shim_image();
+    if (!ux_inherited) __atomic_sub_fetch(&ux_inflight_req, 1, __ATOMIC_SEQ_CST);
+}
 
 /* At the release, with ux_released set: wait for request calls that
  * entered before they could see it (they do not wait, and finish at once). */
@@ -820,9 +831,18 @@ static char *ux_maker(const void *addr)
     return strndup(b ? b + 1 : f, 64);
 }
 
+/* The first call after _Fork can be a config or request operation that
+ * bypasses the work gate. Check before touching any UCX state, including
+ * TLS. Unknown handles normally pass through to UCX, unsafe in a child
+ * that inherited stand-ins or an unfinished operation. */
+#define UX_CALL(ret) \
+    NOCANCEL;        \
+    shim_image();    \
+    if (ux_inherited) return ret
+
 API ucs_status_t ucp_config_read(const char *env_prefix, const char *filename, ucp_config_t **config_p)
 {
-    NOCANCEL;
+    UX_CALL(UCS_ERR_CANCELED);
     struct ux_ucpl *l = ux_lib_for(__builtin_return_address(0));
     if (!l) return UCS_ERR_NO_ELEM;
     ucs_status_t s = l->config_read(env_prefix, filename, config_p);
@@ -839,7 +859,7 @@ API ucs_status_t ucp_config_read(const char *env_prefix, const char *filename, u
 
 API ucs_status_t ucp_config_modify(ucp_config_t *config, const char *name, const char *value)
 {
-    NOCANCEL;
+    UX_CALL(UCS_ERR_CANCELED);
     pthread_mutex_lock(&ux_mu);
     struct ux_obj *o = ux_find(config, K_CONFIG);
     pthread_mutex_unlock(&ux_mu);
@@ -857,7 +877,7 @@ API ucs_status_t ucp_config_modify(ucp_config_t *config, const char *name, const
 
 API void ucp_config_release(ucp_config_t *config)
 {
-    NOCANCEL;
+    UX_CALL();
     pthread_mutex_lock(&ux_mu);
     struct ux_obj *o = ux_find(config, K_CONFIG);
     if (o) {
@@ -874,7 +894,7 @@ API void ucp_config_release(ucp_config_t *config)
 API ucs_status_t ucp_init_version(unsigned api_major_version, unsigned api_minor_version, const ucp_params_t *params,
                                   const ucp_config_t *config, ucp_context_h *context_p)
 {
-    NOCANCEL;
+    UX_CALL(UCS_ERR_CANCELED);
     UX_NOT_RELEASING(UCS_ERR_CANCELED);
     struct ux_ucpl *l = ux_lib_for(__builtin_return_address(0));
     if (!l) return UCS_ERR_NO_ELEM;
@@ -943,7 +963,7 @@ static struct ux_obj *ux_look(void *app, enum ux_kind ux_kind)
 
 API void ucp_cleanup(ucp_context_h context)
 {
-    NOCANCEL;
+    UX_CALL();
     ux_enter(1);
     struct ux_obj *o = ux_take(context, K_CTX);
     struct ux_ucpl *l = ULIB(o);
@@ -954,7 +974,7 @@ API void ucp_cleanup(ucp_context_h context)
 
 API ucs_status_t ucp_context_query(ucp_context_h context, ucp_context_attr_t *attr)
 {
-    NOCANCEL;
+    UX_CALL(UCS_ERR_CANCELED);
     ux_enter(1);
     struct ux_obj *o = ux_look(context, K_CTX);
     struct ux_ucpl *l = ULIB(o);
@@ -972,7 +992,7 @@ static const uint64_t ux_worker_known = UCP_WORKER_PARAM_FIELD_THREAD_MODE | UCP
 
 API ucs_status_t ucp_worker_create(ucp_context_h context, const ucp_worker_params_t *params, ucp_worker_h *worker_p)
 {
-    NOCANCEL;
+    UX_CALL(UCS_ERR_CANCELED);
     UX_NOT_RELEASING(UCS_ERR_CANCELED);
     ux_enter(1);
     struct ux_obj *c = ux_look(context, K_CTX);
@@ -1010,7 +1030,7 @@ API ucs_status_t ucp_worker_create(ucp_context_h context, const ucp_worker_param
 
 API void ucp_worker_destroy(ucp_worker_h worker)
 {
-    NOCANCEL;
+    UX_CALL();
     ux_enter(1);
     struct ux_obj *o = ux_take(worker, K_WORKER);
     struct ux_ucpl *l = ULIB(o);
@@ -1021,7 +1041,7 @@ API void ucp_worker_destroy(ucp_worker_h worker)
 
 API ucs_status_t ucp_worker_query(ucp_worker_h worker, ucp_worker_attr_t *attr)
 {
-    NOCANCEL;
+    UX_CALL(UCS_ERR_CANCELED);
     ux_enter(1);
     struct ux_obj *o = ux_look(worker, K_WORKER);
     struct ux_ucpl *l = ULIB(o);
@@ -1039,7 +1059,7 @@ API ucs_status_t ucp_worker_query(ucp_worker_h worker, ucp_worker_attr_t *attr)
  * spinning; they must not wait, nor touch a worker being destroyed). */
 API unsigned ucp_worker_progress(ucp_worker_h worker)
 {
-    NOCANCEL;
+    UX_CALL(0);
     if (ux_enter(0) < 0) return 0;
     struct ux_obj *o = ux_look(worker, K_WORKER);
     struct ux_ucpl *l = ULIB(o);
@@ -1050,7 +1070,7 @@ API unsigned ucp_worker_progress(ucp_worker_h worker)
 
 API ucs_status_t ucp_worker_get_efd(ucp_worker_h worker, int *fd)
 {
-    NOCANCEL;
+    UX_CALL(UCS_ERR_CANCELED);
     ux_enter(1);
     struct ux_obj *o = ux_look(worker, K_WORKER);
     struct ux_ucpl *l = ULIB(o);
@@ -1069,7 +1089,7 @@ API ucs_status_t ucp_worker_get_efd(ucp_worker_h worker, int *fd)
  * stand-in the rebuild signals. */
 API ucs_status_t ucp_worker_arm(ucp_worker_h worker)
 {
-    NOCANCEL;
+    UX_CALL(UCS_ERR_CANCELED);
     if (ux_enter(0) < 0) return UCS_OK;
     struct ux_obj *o = ux_look(worker, K_WORKER);
     struct ux_ucpl *l = ULIB(o);
@@ -1080,7 +1100,7 @@ API ucs_status_t ucp_worker_arm(ucp_worker_h worker)
 
 API void ucp_worker_release_address(ucp_worker_h worker, ucp_address_t *address)
 {
-    NOCANCEL;
+    UX_CALL();
     ux_enter(1);
     struct ux_obj *o = ux_look(worker, K_WORKER);
     struct ux_ucpl *l = ULIB(o);
@@ -1109,7 +1129,7 @@ static void *ux_app_of_real(void *real, enum ux_kind ux_kind)
 static ucs_status_t ux_am_cb(void *arg, const void *header, size_t header_length, void *data, size_t length,
                           const ucp_am_recv_param_t *param)
 {
-    NOCANCEL;
+    UX_CALL(UCS_ERR_CANCELED);
     struct ux_am_tramp *t = arg;
     ucp_am_recv_param_t p = *param;
     p.reply_ep = ux_app_of_real(p.reply_ep, K_EP);
@@ -1138,7 +1158,7 @@ static ucs_status_t ux_set_am(struct ux_obj *o, void *real_worker, const ucp_am_
 
 API ucs_status_t ucp_worker_set_am_recv_handler(ucp_worker_h worker, const ucp_am_handler_param_t *param)
 {
-    NOCANCEL;
+    UX_CALL(UCS_ERR_CANCELED);
     ux_enter(1);
     struct ux_obj *o = ux_look(worker, K_WORKER);
     ucs_status_t s;
@@ -1167,7 +1187,7 @@ API ucs_status_t ucp_worker_set_am_recv_handler(ucp_worker_h worker, const ucp_a
 
 API ucs_status_ptr_t ucp_worker_flush_nbx(ucp_worker_h worker, const ucp_request_param_t *param)
 {
-    NOCANCEL;
+    UX_CALL(UCS_STATUS_PTR(UCS_ERR_CANCELED));
     UX_NOT_RELEASING(UCS_STATUS_PTR(UCS_ERR_CANCELED));
     ux_enter(1);
     struct ux_obj *o = ux_look(worker, K_WORKER);
@@ -1212,7 +1232,7 @@ static int ux_keep_signal(void *worker)
 
 API ucs_status_t ucp_worker_signal(ucp_worker_h worker)
 {
-    NOCANCEL;
+    UX_CALL(UCS_ERR_CANCELED);
     int k;
     while (ux_enter(0) < 0) {
         if ((k = ux_keep_signal(worker)) > 0) return UCS_OK;
@@ -1251,7 +1271,7 @@ static const uint64_t ux_ep_known = UCP_EP_PARAM_FIELD_REMOTE_ADDRESS | UCP_EP_P
 
 API ucs_status_t ucp_ep_create(ucp_worker_h worker, const ucp_ep_params_t *params, ucp_ep_h *ep_p)
 {
-    NOCANCEL;
+    UX_CALL(UCS_ERR_CANCELED);
     UX_NOT_RELEASING(UCS_ERR_CANCELED);
     ux_enter(1);
     struct ux_obj *w = ux_look(worker, K_WORKER);
@@ -1306,7 +1326,7 @@ API ucs_status_t ucp_ep_create(ucp_worker_h worker, const ucp_ep_params_t *param
 
 API ucs_status_ptr_t ucp_ep_close_nbx(ucp_ep_h ep, const ucp_request_param_t *param)
 {
-    NOCANCEL;
+    UX_CALL(UCS_STATUS_PTR(UCS_ERR_CANCELED));
     ux_enter(1);
     struct ux_obj *o = ux_take(ep, K_EP);
     ucs_status_ptr_t r = NULL;  /* a dead one: nothing left to close */
@@ -1323,7 +1343,7 @@ API ucs_status_ptr_t ucp_ep_close_nbx(ucp_ep_h ep, const ucp_request_param_t *pa
 /* The older form (NIXL 1.4 still calls it). */
 API ucs_status_ptr_t ucp_ep_close_nb(ucp_ep_h ep, unsigned mode)
 {
-    NOCANCEL;
+    UX_CALL(UCS_STATUS_PTR(UCS_ERR_CANCELED));
     ux_enter(1);
     struct ux_obj *o = ux_take(ep, K_EP);
     ucs_status_ptr_t r = NULL;
@@ -1339,7 +1359,7 @@ API ucs_status_ptr_t ucp_ep_close_nb(ucp_ep_h ep, unsigned mode)
 
 API ucs_status_ptr_t ucp_ep_flush_nbx(ucp_ep_h ep, const ucp_request_param_t *param)
 {
-    NOCANCEL;
+    UX_CALL(UCS_STATUS_PTR(UCS_ERR_CANCELED));
     UX_NOT_RELEASING(UCS_STATUS_PTR(UCS_ERR_CANCELED));
     ux_enter(1);
     struct ux_obj *o = ux_look(ep, K_EP);
@@ -1357,7 +1377,7 @@ API ucs_status_ptr_t ucp_ep_flush_nbx(ucp_ep_h ep, const ucp_request_param_t *pa
 API ucs_status_t ucp_ep_evaluate_perf(ucp_ep_h ep, const ucp_ep_evaluate_perf_param_t *param,
                                       ucp_ep_evaluate_perf_attr_t *attr)
 {
-    NOCANCEL;
+    UX_CALL(UCS_ERR_CANCELED);
     ux_enter(1);
     struct ux_obj *o = ux_look(ep, K_EP);
     ucs_status_t s;
@@ -1391,7 +1411,7 @@ static const void *ux_rebound_rkey(const void *buf)
 
 API ucs_status_t ucp_ep_rkey_unpack(ucp_ep_h ep, const void *rkey_buffer, ucp_rkey_h *rkey_p)
 {
-    NOCANCEL;
+    UX_CALL(UCS_ERR_CANCELED);
     UX_NOT_RELEASING(UCS_ERR_CANCELED);
     ux_enter(1);
     struct ux_obj *e = ux_look(ep, K_EP);
@@ -1419,7 +1439,7 @@ API ucs_status_t ucp_ep_rkey_unpack(ucp_ep_h ep, const void *rkey_buffer, ucp_rk
 
 API void ucp_rkey_destroy(ucp_rkey_h rkey)
 {
-    NOCANCEL;
+    UX_CALL();
     ux_enter(1);
     struct ux_obj *o = ux_take(rkey, K_RKEY);
     if (!o || !o->dead) {
@@ -1438,7 +1458,7 @@ static const uint64_t ux_mem_known = UCP_MEM_MAP_PARAM_FIELD_ADDRESS | UCP_MEM_M
 
 API ucs_status_t ucp_mem_map(ucp_context_h context, const ucp_mem_map_params_t *params, ucp_mem_h *memh_p)
 {
-    NOCANCEL;
+    UX_CALL(UCS_ERR_CANCELED);
     UX_NOT_RELEASING(UCS_ERR_CANCELED);
     ux_enter(1);
     struct ux_obj *c = ux_look(context, K_CTX);
@@ -1474,7 +1494,7 @@ API ucs_status_t ucp_mem_map(ucp_context_h context, const ucp_mem_map_params_t *
 
 API ucs_status_t ucp_mem_unmap(ucp_context_h context, ucp_mem_h memh)
 {
-    NOCANCEL;
+    UX_CALL(UCS_ERR_CANCELED);
     ux_enter(1);
     struct ux_obj *c = ux_look(context, K_CTX), *o = ux_take(memh, K_MEMH);
     struct ux_ucpl *l = ULIB(c);
@@ -1486,7 +1506,7 @@ API ucs_status_t ucp_mem_unmap(ucp_context_h context, ucp_mem_h memh)
 
 API ucs_status_t ucp_mem_query(const ucp_mem_h memh, ucp_mem_attr_t *attr)
 {
-    NOCANCEL;
+    UX_CALL(UCS_ERR_CANCELED);
     ux_enter(1);
     struct ux_obj *o = ux_look(memh, K_MEMH);
     struct ux_ucpl *l = ULIB(o);
@@ -1497,7 +1517,7 @@ API ucs_status_t ucp_mem_query(const ucp_mem_h memh, ucp_mem_attr_t *attr)
 
 API ucs_status_t ucp_rkey_pack(ucp_context_h context, ucp_mem_h memh, void **rkey_buffer_p, size_t *size_p)
 {
-    NOCANCEL;
+    UX_CALL(UCS_ERR_CANCELED);
     ux_enter(1);
     struct ux_obj *c = ux_look(context, K_CTX), *o = ux_look(memh, K_MEMH);
     struct ux_ucpl *l = ULIB(c);
@@ -1530,7 +1550,7 @@ static const ucp_request_param_t *ux_map_param(const ucp_request_param_t *param,
 API ucs_status_ptr_t ucp_put_nbx(ucp_ep_h ep, const void *buffer, size_t count, uint64_t remote_addr,
                                  ucp_rkey_h rkey, const ucp_request_param_t *param)
 {
-    NOCANCEL;
+    UX_CALL(UCS_STATUS_PTR(UCS_ERR_CANCELED));
     UX_NOT_RELEASING(UCS_STATUS_PTR(UCS_ERR_CANCELED));
     ux_enter(1);
     struct ux_obj *e = ux_look(ep, K_EP), *k = ux_look(rkey, K_RKEY);
@@ -1551,7 +1571,7 @@ API ucs_status_ptr_t ucp_put_nbx(ucp_ep_h ep, const void *buffer, size_t count, 
 API ucs_status_ptr_t ucp_get_nbx(ucp_ep_h ep, void *buffer, size_t count, uint64_t remote_addr, ucp_rkey_h rkey,
                                  const ucp_request_param_t *param)
 {
-    NOCANCEL;
+    UX_CALL(UCS_STATUS_PTR(UCS_ERR_CANCELED));
     UX_NOT_RELEASING(UCS_STATUS_PTR(UCS_ERR_CANCELED));
     ux_enter(1);
     struct ux_obj *e = ux_look(ep, K_EP), *k = ux_look(rkey, K_RKEY);
@@ -1572,7 +1592,7 @@ API ucs_status_ptr_t ucp_get_nbx(ucp_ep_h ep, void *buffer, size_t count, uint64
 API ucs_status_ptr_t ucp_am_send_nbx(ucp_ep_h ep, unsigned id, const void *header, size_t header_length,
                                      const void *buffer, size_t count, const ucp_request_param_t *param)
 {
-    NOCANCEL;
+    UX_CALL(UCS_STATUS_PTR(UCS_ERR_CANCELED));
     UX_NOT_RELEASING(UCS_STATUS_PTR(UCS_ERR_CANCELED));
     ux_enter(1);
     struct ux_obj *e = ux_look(ep, K_EP);
@@ -1595,7 +1615,7 @@ API ucs_status_ptr_t ucp_am_send_nbx(ucp_ep_h ep, unsigned id, const void *heade
  * freed with the worker. */
 API ucs_status_t ucp_request_check_status(void *request)
 {
-    NOCANCEL;
+    UX_CALL(UCS_ERR_CANCELED);
     if (ux_enter_nowait() < 0) return UCS_ERR_CANCELED;
     struct ux_ucpl *l = ux_lib_for(__builtin_return_address(0));
     ucs_status_t s = l ? l->request_check_status(request) : UCS_ERR_NO_ELEM;
@@ -1607,7 +1627,7 @@ API ucs_status_t ucp_request_check_status(void *request)
  * nothing is done, and the count of requests the app holds stays. */
 API void ucp_request_free(void *request)
 {
-    NOCANCEL;
+    UX_CALL();
     if (ux_enter_nowait() < 0) return;
     struct ux_ucpl *l = ux_lib_for(__builtin_return_address(0));
     if (l) l->request_free(request);
@@ -1624,7 +1644,7 @@ API void ucp_request_free(void *request)
  * the app must handle; holding it for after the rebuild is not possible. */
 API void ucp_request_cancel(ucp_worker_h worker, void *request)
 {
-    NOCANCEL;
+    UX_CALL();
     unsigned gen = __atomic_load_n(&ux_generation, __ATOMIC_SEQ_CST);
     int released = __atomic_load_n(&ux_released, __ATOMIC_SEQ_CST) && !ux_driving;
     ux_enter(1);
@@ -1635,6 +1655,8 @@ API void ucp_request_cancel(ucp_worker_h worker, void *request)
     }
     ux_leave();
 }
+
+#undef UX_CALL
 
 /* ---- Release and rebuild. ---------------------------------------------- */
 
@@ -2267,9 +2289,14 @@ static void ux_close_init(void)
 API int ux_close(int fd) __asm__("close");
 API int ux_close(int fd)
 {
+    /* Another thread in a raw child may have won the reset. Even then
+     * the forking thread's TLS must never substitute a parent's fd. */
     if (fd >= 0 && fd == ux_keep_fd) {
-        ux_keep_status = ux_dup2_keep_flags(ux_keep_with, fd);
-        return ux_keep_status;
+        shim_image();
+        if (fd == ux_keep_fd && !ux_inherited) {
+            ux_keep_status = ux_dup2_keep_flags(ux_keep_with, fd);
+            return ux_keep_status;
+        }
     }
     int (*rc)(int) = (int (*)(int))__atomic_load_n((void **)&ux_real_close, __ATOMIC_SEQ_CST);
     return rc ? rc(fd) : (int)syscall(SYS_close, fd);
@@ -2278,6 +2305,7 @@ API int ux_close(int fd)
 int nvsnap_ucx_in_use(void)
 {
     NOCANCEL;
+    shim_image();
     pthread_mutex_lock(&ux_mu);
     int n = 0;
     for (int k = 0; k < ux_n_objs; k++) n += ux_objs[k]->kind == K_CTX;
@@ -2285,9 +2313,9 @@ int nvsnap_ucx_in_use(void)
     return n;
 }
 
-int nvsnap_ucx_released(void) { return __atomic_load_n(&ux_released, __ATOMIC_SEQ_CST); }
+int nvsnap_ucx_released(void) { shim_image(); return __atomic_load_n(&ux_released, __ATOMIC_SEQ_CST); }
 
-unsigned nvsnap_ucx_generation(void) { return __atomic_load_n(&ux_generation, __ATOMIC_SEQ_CST); }
+unsigned nvsnap_ucx_generation(void) { shim_image(); return __atomic_load_n(&ux_generation, __ATOMIC_SEQ_CST); }
 
 static int ux_quiesced;  /* held and drained by nvsnap_ucx_quiesce, nothing destroyed yet */
 static int ux_held_for_rebind;  /* rebuilt with UCX work held until peers' maps are in (remap) */
@@ -2325,6 +2353,11 @@ static int ux_refuse(char *reply, size_t n, int *contexts)
 int nvsnap_ucx_quiesce(char *reply, size_t n, int ms)
 {
     NOCANCEL;
+    shim_image();
+    if (ux_inherited) {
+        snprintf(reply, n, "err UCX state inherited across fork");
+        return -1;
+    }
     /* Half made again by a failed rebuild (ux_released may still be 1):
      * a later capture of this process must not pass as nothing to do. */
     if (__atomic_load_n(&ux_poisoned, __ATOMIC_SEQ_CST)) {
@@ -2363,6 +2396,7 @@ int nvsnap_ucx_quiesce(char *reply, size_t n, int ms)
 void nvsnap_ucx_unquiesce(void)
 {
     NOCANCEL;
+    shim_image();
     if (__atomic_load_n(&ux_released, __ATOMIC_SEQ_CST) || !ux_quiesced) return;
     ux_quiesced = 0;
     if (!ux_held_for_rebind) ux_open_gate();
@@ -2373,6 +2407,7 @@ void nvsnap_ucx_unquiesce(void)
 void nvsnap_ucx_open(void)
 {
     NOCANCEL;
+    shim_image();
     if (!__atomic_load_n(&ux_released, __ATOMIC_SEQ_CST) && (ux_quiesced || ux_held_for_rebind)) {
         ux_quiesced = ux_held_for_rebind = 0;
         ux_open_gate();
@@ -2450,6 +2485,7 @@ static void ux_epr_drop_all(void)
 int nvsnap_ucx_release(char *reply, size_t n)
 {
     NOCANCEL;
+    shim_image();
     if (__atomic_load_n(&ux_poisoned, __ATOMIC_SEQ_CST)) {  /* as in nvsnap_ucx_quiesce: broken for good */
         snprintf(reply, n, "%s", UX_POISONED_ERR);
         return -2;
@@ -2813,6 +2849,7 @@ static ucs_status_t ux_refresh_blobs(struct ux_obj *o)
 int nvsnap_ucx_rebuild(char *reply, size_t n, int hold)
 {
     NOCANCEL;
+    shim_image();
     if (__atomic_load_n(&ux_poisoned, __ATOMIC_SEQ_CST)) {
         snprintf(reply, n, "%s", UX_POISONED_ERR);
         return -1;
@@ -2879,6 +2916,7 @@ static void ux_hex(FILE *f, const unsigned char *b, size_t n)
 int nvsnap_ucx_map(FILE *f)
 {
     NOCANCEL;
+    shim_image();
     int nl = 0;
     pthread_mutex_lock(&ux_mu);
     for (int k = 0; k < ux_n_objs; k++)
@@ -2935,6 +2973,7 @@ static void ux_stage_clear(void)
 void nvsnap_ucx_rebind_begin(void)
 {
     NOCANCEL;
+    shim_image();
     ux_stage_clear();
     pthread_mutex_lock(&ux_mu);
     for (int i = 0; i < ux_n_rb; i++) free(ux_rb[i].old);
@@ -2946,6 +2985,7 @@ void nvsnap_ucx_rebind_begin(void)
 void nvsnap_ucx_rebind_commit(void)
 {
     NOCANCEL;
+    shim_image();
     /* The staged array (already one row per peer) becomes the table as it
      * is: nothing to allocate here. Readers use ux_rb under ux_mu only.
      * Rows still in the table (none after nvsnap_ucx_rebind_begin) lose
@@ -2965,6 +3005,7 @@ void nvsnap_ucx_rebind_commit(void)
  * bytes: 1, or -1 when it does not parse; 0 for any other line. */
 int nvsnap_ucx_rebind_line(const char *line)
 {
+    shim_image();
     if (strncmp(line, "ucxa:", 5) && strncmp(line, "ucxr:", 5)) return 0;
     char type = line[3] == 'a' ? 'A' : 'R';
     const char *o = line + 5, *sp = strchr(o, ' ');
@@ -3019,6 +3060,7 @@ static const struct ux_blob *ux_rebound_prefix(char type, const unsigned char *p
 int nvsnap_ucx_revive(char *reply, size_t n)
 {
     NOCANCEL;
+    shim_image();
     int ne = 0, nk = 0, bad = 0;
     /* What stays dead, logged once ux_mu is released (a log write may
      * block on a full stderr): counts, with the first peer and status. */
@@ -3085,4 +3127,27 @@ int nvsnap_ucx_revive(char *reply, size_t n)
         ux_ulog("%d rkey(s) on a revived endpoint could not be unpacked again (first status %d): stay dead", k_fail, k_st);
     if (ne || nk) ux_ulog("rebound %d endpoint(s), %d rkey(s) to their peers' new addresses and keys", ne, nk);
     return bad ? -1 : ne;
+}
+
+/* Child only, before shim_image publishes the reset. A parent thread may
+ * have been reallocating any of these tables. Do not walk or free them,
+ * close an fd, or run a destructor. Keep the loaded library bindings. */
+static void ux_child_reset(void)
+{
+    if (ux_n_objs || ux_inflight || ux_inflight_req || ux_outstanding || ux_released || ux_poisoned ||
+        ucx_dev_live || n_ucx_dev_tab)
+        ux_inherited = 1;
+    ux_objs = NULL;
+    ux_n_objs = ux_cap_objs = 0;
+    ux_tab = NULL;
+    ux_tab_cap = 0;
+    ux_rb = ux_stage = NULL;
+    ux_n_rb = ux_n_stage = 0;
+    ux_n_holders = ux_holders_unknown = ux_n_sites = 0;
+    memset(ux_sites, 0, sizeof(ux_sites));
+    ux_generation = 0;
+    ux_inflight = ux_inflight_req = ux_outstanding = 0;
+    ux_closed = ux_quiesced = ux_held_for_rebind = ux_released = ux_poisoned = 0;
+    ux_driving = ux_releasing = ux_keep_status = 0;
+    ux_keep_fd = ux_keep_with = -1;
 }

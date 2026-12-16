@@ -1528,6 +1528,20 @@ and passes the call on to the caller's UCX copy. No engine code is involved.
     page; the pid where that is missing). Its first thread there does the
     same reset while the other threads wait for it.
 
+  The main lock stays recursive. A child with no inherited UCX work can
+  create its own contexts and release and rebuild them. It keeps published
+  library bindings. A partial binding is overwritten on the next lookup.
+  The child drops the parent's UCX tables without walking them.
+  The parent may have been growing a table at the fork.
+
+  UCX handles and requests do not cross a fork. When a child inherits
+  tracked objects or device lists, outstanding requests, an active call or an incomplete
+  release, quiesce refuses before release. New intercepted UCX calls in
+  that child return an error, no progress or nothing for void calls until
+  exec. Passing an old handle through to UCX could pass a stand-in address.
+  Forking inside a UCX callback and continuing the parent call in the
+  child is unsupported. The child must exec or exit.
+
   A child that uses the parent's CUDA context is unsupported (by CUDA).
   The shim guarantees only that a child never blocks on a lock the parent
   held and never closes a file of its own. `libnvsnap_ibv`'s locks are

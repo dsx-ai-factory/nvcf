@@ -122,6 +122,9 @@ static dlsym_fn real_dlsym_fn;
 /* Device memory lists live, plus creates under way: one count, so one load
  * sees a create and the list it makes. See ucp_device_local_mem_list_create. */
 static int ucx_dev_live;
+/* A child cannot pass a parent's stand-in or request through to UCX.
+ * Sticky across further forks, even after the tables have been detached. */
+static int ux_inherited;
 /* Lists this process has made, ever (released ones included): after a
  * rebuild every create fails before it reaches UCX, so none is made then. */
 static int ucx_dev_made;
@@ -7213,7 +7216,7 @@ static int8_t ucx_dev_create(int8_t (*real)(const void *, void *), const void *p
     NOCANCEL;
     if (!real) return -12;
     shim_image();
-    if (nvsnap_ucx_generation()) return -22; /* UNSUPPORTED: its params hold unmapped handles */
+    if (ux_inherited || nvsnap_ucx_generation()) return -22; /* UNSUPPORTED: its params hold unmapped handles */
     start_ctl(); /* "quiesce" must reach it to refuse */
     ucx_dev_enter();
     if (nvsnap_ucx_generation()) { /* a rebuild ran while it waited at the gate */
@@ -7245,6 +7248,7 @@ static void ucx_dev_release(void (*dflt)(void *), void *mem_list_h)
 {
     NOCANCEL;
     shim_image();
+    if (ux_inherited) return;
     void (*owner)(void *) = NULL;
     int counted = 0;
     pthread_mutex_lock(&ucx_dev_mu);
@@ -7269,6 +7273,7 @@ void ucp_device_mem_list_release(void *mem_list_h)
 {
     NOCANCEL;
     shim_image();
+    if (ux_inherited) return;
     pthread_mutex_lock(&ucx_dev_mu);
     int known = 0;
     for (int i = 0; mem_list_h && !known && i < n_ucx_dev_tab; i++) known = ucx_dev_tab[i].h == mem_list_h;
@@ -9965,25 +9970,25 @@ static void shim_reset(void)
     keep_reset();
     /* A parent could be growing the vector at fork. Keep the loaded
      * copies' function slots, discard the parent's device lists. */
+    ux_child_reset();
     ucx_dev_tab = NULL;
     cap_ucx_dev_tab = n_ucx_dev_tab = ucx_dev_live = ucx_dev_made = 0;
-    pthread_mutex_t *locks[] = { &imex_mu, &untracked_mu, &mu, &sync_mu, &gate_mu, &kmu, &klmu, &ksmu,
-                                 &kqmu, &kdmu, &khand_mu, &rmu, &smu, &nccl_mu, &ucx_dev_mu, &ucx_slot_mu };
+    /* UCX can call CUDA with mu already held during release and load. */
+    mu = (pthread_mutex_t)PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
+    pthread_mutex_t *locks[] = { &imex_mu, &untracked_mu, &sync_mu, &gate_mu, &kmu, &klmu, &ksmu,
+                                 &kqmu, &kdmu, &khand_mu, &rmu, &smu, &nccl_mu, &ucx_dev_mu, &ucx_slot_mu,
+                                 &ux_mu, &ux_gate_mu, &ux_holder_mu, &ux_lib_mu };
     for (size_t i = 0; i < sizeof(locks) / sizeof(locks[0]); i++) pthread_mutex_init(locks[i], NULL);
-    pthread_cond_t *cvs[] = { &vop_cv, &sync_cv, &gate_cv, &bind_cv };
+    pthread_cond_t *cvs[] = { &vop_cv, &sync_cv, &gate_cv, &bind_cv, &ux_gate_cv };
     for (size_t i = 0; i < sizeof(cvs) / sizeof(cvs[0]); i++) pthread_cond_init(cvs[i], NULL);
     kq_init();
     kq_once = (pthread_once_t)PTHREAD_ONCE_INIT;
 }
 static void shim_atfork_child(void)
 {
-    shim_reset();
-    int *p = __atomic_load_n(&img, __ATOMIC_SEQ_CST);
-    if (__atomic_load_n(&img_pidmode, __ATOMIC_SEQ_CST)) {
-        __atomic_store_n(&img_claim, getpid(), __ATOMIC_SEQ_CST);
-        __atomic_store_n(&img_pid, getpid(), __ATOMIC_SEQ_CST);
-    } else if (p)
-        __atomic_store_n(&p[1], 1, __ATOMIC_SEQ_CST), __atomic_store_n(&p[0], 1, __ATOMIC_SEQ_CST);
+    /* An earlier child handler can already have entered the shim.
+     * Do not detach a second time and lose the child's own objects. */
+    shim_image();
 }
 /* At load: the image page, and the shim's one atfork handler. */
 __attribute__((constructor)) static void shim_load(void)
