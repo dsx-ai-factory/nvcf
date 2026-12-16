@@ -178,20 +178,21 @@ public class ApiKeysClient {
                                    .build())
                 .retrieve()
                 .onStatus(HttpStatusCode::is4xxClientError, response -> {
-                    log.error("4xx error from NAK for {}: {}", uri, response.statusCode());
+                    log.error("4xx error from ApiKeys Svc for {}: {}", uri, response.statusCode());
                     return response.createException();
                 })
                 .onStatus(HttpStatusCode::is5xxServerError, response -> {
-                    log.error("Error response code from NAK for {}: {}", uri, response.statusCode());
-                    return Mono.error(new UpstreamException("NAK returned 5xx error"));
+                    log.error("Error response code from ApiKeys Svc for {}: {}", uri,
+                              response.statusCode());
+                    return Mono.error(new UpstreamException("ApiKeys Svc returned 5xx error"));
                 })
                 // Read as text so that a zero-length body (no answer, an outage) stays distinct
                 // from a JSON null (an answer without a result, a denial). A JSON decoder turns
                 // both into an empty Mono.
                 .bodyToMono(String.class)
                 .retryWhen(RETRY_SPEC)
-                .switchIfEmpty(
-                        Mono.error(() -> new UpstreamException("No response from NAK for " + uri)))
+                .switchIfEmpty(Mono.error(
+                        () -> new UpstreamException("No response from ApiKeys Svc for " + uri)))
                 .mapNotNull(body -> jsonMapper.readValue(body, ApiKeyValidationResponse.class));
     }
 
