@@ -178,6 +178,7 @@ pub(super) async fn run_reverse_tunnel_loop(
 ) {
     let mut state_rx = state_tx.subscribe();
     let mut backoff = Duration::from_secs(1);
+    let mut connect_failures = super::ConnectFailures::default();
 
     while !stop.is_cancelled() {
         let endpoint = state_rx.borrow_and_update().endpoint().cloned();
@@ -210,6 +211,7 @@ pub(super) async fn run_reverse_tunnel_loop(
         };
         match connect_result {
             Ok(handle) => {
+                connect_failures.connected();
                 if !state_tx.send_if_modified(|state| state.mark_connected(&endpoint))
                     || !matches!(
                         &*state_rx.borrow_and_update(),
@@ -289,7 +291,8 @@ pub(super) async fn run_reverse_tunnel_loop(
                 }
             }
             Err(error) => {
-                tracing::warn!(
+                warn_or_info!(
+                    connect_failures.failed(),
                     router_addr = %router_addr,
                     dial_addr = %endpoint.pylon_dial_addr,
                     routing_target_addr = %endpoint.routing_target_addr,

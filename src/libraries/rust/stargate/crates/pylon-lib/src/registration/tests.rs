@@ -1928,6 +1928,21 @@ fn timeout_too_large_for_an_instant_waits_without_a_bound() {
     assert_eq!(super::deadline_after(Some(Duration::MAX)), None);
 }
 
+#[tokio::test(start_paused = true)]
+async fn connect_failures_warn_only_once_a_router_has_failed_for_a_while() {
+    let mut failures = super::ConnectFailures::default();
+    // A router that is still warming up refuses its first connects.
+    assert!(!failures.failed());
+    tokio::time::advance(super::CONNECT_FAILURE_WARN_AFTER - Duration::from_millis(1)).await;
+    assert!(!failures.failed());
+    tokio::time::advance(Duration::from_millis(1)).await;
+    assert!(failures.failed(), "a router that keeps failing should warn");
+
+    // A connect ends the run, so the next failure starts a new one.
+    failures.connected();
+    assert!(!failures.failed());
+}
+
 #[tokio::test]
 async fn watch_open_that_never_answers_times_out_and_reconnects() {
     let never = Arc::new(Notify::new());
@@ -2012,8 +2027,10 @@ async fn empty_snapshot_after_a_reconnect_replaces_the_kept_routers() {
     server.shutdown().await;
 }
 
+/// Every failed connect logs its cause. The first ones log at info: routers
+/// publish themselves while they warm up, so a new one can refuse a first dial.
 #[tokio::test]
-async fn repeated_registration_failures_each_emit_a_warning_with_their_cause() {
+async fn repeated_registration_failures_each_log_their_cause() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let dial_url = format!("http://{}", listener.local_addr().unwrap());
     drop(listener);
@@ -2043,7 +2060,7 @@ async fn repeated_registration_failures_each_emit_a_warning_with_their_cause() {
         .unwrap()
         .unwrap();
 
-    let warnings: Vec<_> = subscriber
+    let failures: Vec<_> = subscriber
         .events()
         .into_iter()
         .filter(|event| {
@@ -2051,9 +2068,9 @@ async fn repeated_registration_failures_each_emit_a_warning_with_their_cause() {
                 == Some("Stargate gRPC operation failed")
         })
         .collect();
-    assert!(warnings.len() >= 3);
-    for event in warnings {
-        assert_eq!(event.level, tracing::Level::WARN);
+    assert!(failures.len() >= 3);
+    for event in failures {
+        assert_eq!(event.level, tracing::Level::INFO);
         assert_eq!(event.fields["operation"], "register_inference_server");
         assert_eq!(event.fields["cluster_id"], cluster_id);
         assert!(

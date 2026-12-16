@@ -48,6 +48,7 @@ pub(super) async fn run_router_registration_stream(
 ) {
     let router_addr = router_endpoint.metric_addr();
     let mut last_certificate_failure = None;
+    let mut connect_failures = super::ConnectFailures::default();
     // Removes this router's series when the task ends: the router left the
     // topology or Pylon is stopping.
     let mut advertised_status =
@@ -69,7 +70,10 @@ pub(super) async fn run_router_registration_stream(
             )) => connection,
         };
         let connection = match connection {
-            Some(Ok(connection)) => Some(connection),
+            Some(Ok(connection)) => {
+                connect_failures.connected();
+                Some(connection)
+            }
             Some(Err(error)) => {
                 last_certificate_failure = log_stargate_grpc_certificate_failure(
                     &router_endpoint,
@@ -78,7 +82,8 @@ pub(super) async fn run_router_registration_stream(
                     last_certificate_failure,
                 );
                 if classify_stargate_grpc_certificate_failure(error.as_ref()).is_none() {
-                    tracing::warn!(
+                    warn_or_info!(
+                        connect_failures.failed(),
                         transport = "grpc",
                         operation = "register_inference_server",
                         endpoint = %router_endpoint,
