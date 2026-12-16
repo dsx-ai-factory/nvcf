@@ -18,6 +18,7 @@ limitations under the License.
 package clustervalidator
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -67,8 +68,8 @@ func (f *haFixture) partition(release string, n int32) {
 // renders fail under enforced and warn under preferred; those that only lag
 // warn under both. Each finding names the members and how to move them.
 func TestCheckHAGuarantee_MembersBehindTheUpdateRevision(t *testing.T) {
-	const onDelete = "; under updateStrategy OnDelete a member moves to it only once deleted: delete such members " +
-		"one at a time, standbys first, and wait for each to be Ready before the next"
+	const onDelete = "; under updateStrategy OnDelete a member moves to it only once deleted: with every member " +
+		"Ready, delete such members one at a time, standbys first, and wait for each to be Ready before the next"
 	lacks := map[HAMode]string{
 		HAModeEnforced: "the required hostname pod anti-affinity and the DoNotSchedule zone spread of maxSkew 1",
 		HAModePreferred: "the preferred hostname pod anti-affinity or hostname spread and the ScheduleAnyway zone " +
@@ -214,4 +215,30 @@ func TestCheckHAGuarantee_OnDeleteRollbackLeavesAMemberBehind(t *testing.T) {
 	state, log := f.run(t, false, nil)
 	haOutcome(t, "rolled back", state, log, false, []string{"vault-system/openbao-server: member " +
 		"openbao-server-0 is not on update revision openbao-server-r2 and lacks"}, nil)
+}
+
+// A partitioned rollback can leave both status revisions equal while a member
+// below the partition stays on the revision rolled back from.
+func TestCheckHAGuarantee_PartitionedRollbackLeavesAMemberBehind(t *testing.T) {
+	f := newHAFixture(t, HAModeEnforced)
+	f.revise("nats", appsv1.RollingUpdateStatefulSetStrategyType, false, 1)
+	f.partition("nats", 2)
+	s := f.sets["nats"]
+	s.Status.CurrentRevision = s.Status.UpdateRevision
+	state, log := f.run(t, false, nil)
+	haOutcome(t, "rolled back", state, log, false, []string{"nats-system/nats: member nats-1 is not on update " +
+		"revision nats-r2 and lacks"}, nil)
+	assert.Contains(t, haRevisionAdvice, "set rollingUpdate.maxUnavailable to 1 if it is higher, then lower the "+
+		"partition to 0")
+}
+
+// Revisions of an older spec than the template are not graded: the row is
+// unknown until the StatefulSet's status catches up.
+func TestCheckHAGuarantee_StaleRevisionStatusIsUnknown(t *testing.T) {
+	f := newHAFixture(t, HAModeEnforced)
+	f.revise("openbao-server", appsv1.OnDeleteStatefulSetStrategyType, false, 0)
+	f.sets["openbao-server"].Generation = 2
+	state, log := f.run(t, false, nil)
+	assert.Nil(t, state.HAGuaranteeOK, log)
+	assert.Contains(t, strings.Join(state.Warnings, "; "), "its status has not caught up with its spec")
 }

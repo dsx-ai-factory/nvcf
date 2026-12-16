@@ -429,6 +429,9 @@ func (g *haGuarantee) judgeReplicaSafe(f *haFound) {
 	case tolerated(r):
 		printInfo(g.log, fmt.Sprintf("  %s: Ready %d during a rollout; judged again once it completes", f.ref,
 			r.ready))
+	case !f.podsRead:
+		// Its pods could not be read, which is reported: a status count that
+		// may lag them does not decide a failure.
 	default:
 		g.find(haFails, haSizingAdvice, "%s: Ready %d, mode %s requires at least 2 Ready", f.ref, r.ready, g.mode)
 	}
@@ -474,6 +477,9 @@ func (g *haGuarantee) judgeQuorum(f *haFound) {
 	case quorumRollingOneDown(f.sts, want, ready):
 		printInfo(g.log, fmt.Sprintf("  %s: Ready %d of %d in a rolling update; the Tier-2 row judges whether it "+
 			"can finish", f.ref, ready, want))
+	case !f.podsRead:
+		// Its pods could not be read, which is reported: a status count that
+		// may lag them does not decide a failure.
 	default:
 		g.find(haFails, haSizingAdvice, "%s: Ready %d of %d, mode %s requires every member Ready", f.ref, ready,
 			want, g.mode)
@@ -576,11 +582,6 @@ func (g *haGuarantee) judgePDBCoverage(f *haFound, p *policyv1.PodDisruptionBudg
 			"API refuses a pod that more than one selects, which blocks node drains; mode %s requires exactly one",
 			f.ref, strings.Join(overlapped, ", "), g.mode)
 	}
-	if p.Spec.MinAvailable == nil {
-		// A maxUnavailable budget allows that many disruptions across every
-		// pod it selects, so another workload's pods take none from these.
-		return
-	}
 	var others []string
 	othersReady := 0
 	for i := range g.nsPods[f.namespace] {
@@ -595,18 +596,32 @@ func (g *haGuarantee) judgePDBCoverage(f *haFound, p *policyv1.PodDisruptionBudg
 			othersReady++
 		}
 	}
-	if othersReady == 0 {
+	if len(others) == 0 {
 		return
+	}
+	// The disruption controller scales a percentage, and a maxUnavailable,
+	// by every pod the budget selects, and counts each Ready one as healthy:
+	// what it lets go may all be this workload's pods.
+	ownReady := 0
+	for _, pod := range f.pods {
+		if isPodReady(pod) {
+			ownReady++
+		}
 	}
 	need, _, known := pdbFloor(p, n)
-	total, _, totalKnown := pdbFloor(p, n+len(others))
-	if !known || !totalKnown || total-othersReady >= need {
+	desired, setting, totalKnown := pdbFloor(p, n+len(others))
+	if !known || !totalKnown {
 		return
 	}
-	g.find(haFails, haPDBAdvice, "%s: PodDisruptionBudget %s also selects %d Ready pod(s) of other workloads "+
-		"(%s), which count toward its minAvailable %s, so it keeps only %d of its own pods available where it "+
-		"needs %d; mode %s requires a budget that selects its pods alone", f.ref, p.Name, othersReady,
-		joinAnd(others), p.Spec.MinAvailable.String(), max(total-othersReady, 0), need, g.mode)
+	allowed := max(ownReady+othersReady-desired, 0)
+	kept := ownReady - min(allowed, ownReady)
+	if kept >= need {
+		return
+	}
+	g.find(haFails, haPDBAdvice, "%s: PodDisruptionBudget %s also selects %d pod(s) of other workloads (%s), "+
+		"which its %s counts with its own, so it lets all but %d of its own pods be evicted where it must keep %d; "+
+		"mode %s requires a budget that selects its pods alone", f.ref, p.Name, len(others), joinAnd(others),
+		setting, kept, need, g.mode)
 }
 
 // pdbFloor is how many of n pods p keeps available, rounded up as the
@@ -808,11 +823,9 @@ func (g *haGuarantee) judgeZoneSkew(f *haFound, perZone map[string]int) {
 		most, least = max(most, counts[z]), min(least, counts[z])
 	}
 	if most-least <= 1 {
-		// Within the skew, a quorum over three or more zones can still lose
-		// its majority with one; fewer zones are the zone count's finding.
-		if len(zones) >= 3 {
-			g.judgeZoneMajority(f, zones, counts, most)
-		}
+		// Within the skew a quorum can still lose its majority with one zone,
+		// as four members at 2/1/1 or three over two zones at 2/1 do.
+		g.judgeZoneMajority(f, zones, counts, most)
 		return
 	}
 	var listed, crowded, short []string

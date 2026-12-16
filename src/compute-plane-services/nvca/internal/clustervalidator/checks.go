@@ -5942,7 +5942,9 @@ func spreadsAcrossNodes(sts *appsv1.StatefulSet) bool {
 // namespace when it names none; a namespace selector is matched against the
 // name label every namespace carries, the only one known without reading it.
 func separatesPeers(ns string, own labels.Set, t *corev1.PodAffinityTerm) bool {
-	if t.TopologyKey != corev1.LabelHostname || !selectsLabels(t.LabelSelector, own) {
+	// mismatchLabelKeys leaves out the peers that share a pod's value of
+	// each key, which can be all of its own replicas.
+	if t.TopologyKey != corev1.LabelHostname || !selectsLabels(t.LabelSelector, own) || len(t.MismatchLabelKeys) > 0 {
 		return false
 	}
 	if len(t.Namespaces) == 0 && t.NamespaceSelector == nil {

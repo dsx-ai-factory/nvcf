@@ -100,6 +100,7 @@ func (s *tier1Scan) judgeServices(
 		return
 	}
 	var sets *appsv1.StatefulSetList
+	var replicaSets *appsv1.ReplicaSetList
 	rolling := func(d *appsv1.Deployment) bool { return deploymentReadiness(d, s.dates).rolling }
 	for _, svc := range judged {
 		sel := labels.SelectorFromSet(svc.Spec.Selector)
@@ -117,7 +118,18 @@ func (s *tier1Scan) judgeServices(
 				return
 			}
 		}
-		if gap := selectorGap(svc, deploys, sets.Items, pods.Items, rolling); gap != "" {
+		if replicaSets == nil {
+			// A Deployment's pods are those of the ReplicaSets it controls, by
+			// UID: an adopted ReplicaSet keeps the name it had.
+			if replicaSets, err = observe(ctx, func(c context.Context) (*appsv1.ReplicaSetList, error) {
+				return client.AppsV1().ReplicaSets(ns).List(c, metav1.ListOptions{})
+			}); err != nil {
+				s.warn(readFailure("ReplicaSets in "+ns, err))
+				s.servicesUnread = true
+				return
+			}
+		}
+		if gap := selectorGap(svc, deploys, sets.Items, replicaSets.Items, pods.Items, rolling); gap != "" {
 			s.serviceGaps = append(s.serviceGaps, gap)
 		}
 	}
@@ -137,12 +149,15 @@ type podWorkload struct {
 	owns func(*corev1.Pod) bool
 }
 
-// deploymentPod reports whether p is a pod of d: its controller is the
-// ReplicaSet d's controller names after d and the pod's template hash.
-func deploymentPod(d *appsv1.Deployment, p *corev1.Pod) bool {
+// deploymentPod reports whether p is a pod of d: its controller is a
+// ReplicaSet of replicaSets, by name and UID, whose own controller is d.
+func deploymentPod(d *appsv1.Deployment, p *corev1.Pod, replicaSets map[string]*appsv1.ReplicaSet) bool {
 	ref := metav1.GetControllerOf(p)
-	hash := p.Labels[appsv1.DefaultDeploymentUniqueLabelKey]
-	return ref != nil && ref.Kind == "ReplicaSet" && hash != "" && ref.Name == d.Name+"-"+hash
+	if ref == nil || ref.Kind != "ReplicaSet" {
+		return false
+	}
+	rs := replicaSets[ref.Name]
+	return rs != nil && rs.UID == ref.UID && metav1.IsControlledBy(rs, d)
 }
 
 // readinessJudges reports whether the readiness findings judge p, a pod not
@@ -171,14 +186,18 @@ func mayServe(p *corev1.Pod) bool {
 // with a rollout past its deadline or not progressing, or a StatefulSet with
 // no rollout in progress. Otherwise the gap is a workload whose template the
 // selector misses (relabelled).
-func selectorGap(svc *corev1.Service, deploys []appsv1.Deployment, sets []appsv1.StatefulSet, pods []corev1.Pod,
-	deploymentRolling func(*appsv1.Deployment) bool) string {
+func selectorGap(svc *corev1.Service, deploys []appsv1.Deployment, sets []appsv1.StatefulSet,
+	replicaSets []appsv1.ReplicaSet, pods []corev1.Pod, deploymentRolling func(*appsv1.Deployment) bool) string {
+	byName := map[string]*appsv1.ReplicaSet{}
+	for i := range replicaSets {
+		byName[replicaSets[i].Name] = &replicaSets[i]
+	}
 	var workloads []podWorkload
 	for i := range deploys {
 		d := &deploys[i]
 		workloads = append(workloads, podWorkload{"Deployment", d, d.Spec.Selector, d.Spec.Template.Labels,
 			func() string { return deploymentHeldBack(d, deploymentRolling) },
-			func(p *corev1.Pod) bool { return deploymentPod(d, p) }})
+			func(p *corev1.Pod) bool { return deploymentPod(d, p, byName) }})
 	}
 	for i := range sets {
 		st := &sets[i]

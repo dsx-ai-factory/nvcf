@@ -210,3 +210,14 @@ func TestSeparatesPeers_NamespaceSelectorOnOtherLabelsIsUnproven(t *testing.T) {
 	assert.True(t, separatesPeers("nvcf", own, term(byName)), "selected by name")
 	assert.True(t, separatesPeers("nvcf", own, term(nil)), "its own namespace")
 }
+
+// A required term whose mismatchLabelKeys leaves out the peers sharing a
+// pod's value can leave out all of its own replicas: it is not proven hard.
+func TestSeparatesPeers_MismatchLabelKeysIsUnproven(t *testing.T) {
+	own := labels.Set{haInstanceLabel: "reval", "ha-role": "server"}
+	term := &corev1.PodAffinityTerm{TopologyKey: corev1.LabelHostname,
+		LabelSelector: &metav1.LabelSelector{MatchLabels: map[string]string{haInstanceLabel: "reval"}}}
+	assert.True(t, separatesPeers("nvcf", own, term))
+	term.MismatchLabelKeys = []string{"ha-role"}
+	assert.False(t, separatesPeers("nvcf", own, term))
+}

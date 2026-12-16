@@ -806,3 +806,36 @@ func TestRun_RecheckThatFirstRunsAConfiguredCheckCannotPassItUnobserved(t *testi
 	assert.NotContains(t, out, "The recheck could not observe Network Policy Enforcement; what its first run "+
 		"observed stands")
 }
+
+// A check due to run again only with the checks linked to it, which the run's
+// deadline stops before it can, keeps its first result with a published
+// warning that it is not from the same moment as theirs.
+func TestSuite_LinkedRecheckCutShortIsPublished(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	tier2 := check{
+		name:     "Tier-2 StatefulSets",
+		run:      func(_ context.Context, s *ValidationState) { s.Tier2StatefulSetsOK = cpRow(true) },
+		adopt:    func(dst, src *ValidationState) { dst.Tier2StatefulSetsOK = src.Tier2StatefulSetsOK },
+		critical: func(s *ValidationState) outcome { return rowOutcome(s.Tier2StatefulSetsOK) },
+	}
+	var haRuns int
+	ha := check{
+		name:   haGuaranteeLabel,
+		linked: []string{tier2.name},
+		run: func(_ context.Context, s *ValidationState) {
+			if haRuns++; haRuns == 2 {
+				cancel()
+			}
+			s.HAGuaranteeOK = cpRow(false)
+		},
+		adopt:    func(dst, src *ValidationState) { dst.HAGuaranteeOK = src.HAGuaranteeOK },
+		critical: func(s *ValidationState) outcome { return rowOutcome(s.HAGuaranteeOK) },
+	}
+	log, _ := bufferLog()
+	state := &ValidationState{Log: log}
+	(&suite{}).runChecks(ctx, state, []check{ha, tier2}, true)
+	summary := buildSummary(state, time.Now(), false, VerdictNotReady)
+	assert.Contains(t, strings.Join(summary.Warnings, "; "), "Recheck: the run's time ran out before Tier-2 "+
+		"StatefulSets could run again with the checks linked to it; its result is from the first run")
+}

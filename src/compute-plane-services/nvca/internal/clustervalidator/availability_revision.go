@@ -18,6 +18,7 @@ limitations under the License.
 package clustervalidator
 
 import (
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -30,9 +31,10 @@ import (
 
 // haRevisionAdvice is the advice for quorum members behind their update
 // revision.
-const haRevisionAdvice = "Bring each quorum member onto its StatefulSet's update revision, one at a time: under " +
-	"updateStrategy OnDelete delete a member, standbys before the leader, and wait for it to be Ready before the " +
-	"next; under a RollingUpdate held at a partition, lower the partition to 0."
+const haRevisionAdvice = "Bring each quorum member onto its StatefulSet's update revision, one at a time and only " +
+	"with every member Ready: restore a member that is down first. Under updateStrategy OnDelete delete a member, " +
+	"standbys before the leader, and wait for it to be Ready before the next; under a RollingUpdate held at a " +
+	"partition, set rollingUpdate.maxUnavailable to 1 if it is higher, then lower the partition to 0."
 
 // judgeLagging reports quorum members whose pods are not on the StatefulSet's
 // update revision while no rollout will move them: under OnDelete the
@@ -49,7 +51,15 @@ func (g *haGuarantee) judgeLagging(f *haFound, want int32) {
 	onDelete := sts.Spec.UpdateStrategy.Type == appsv1.OnDeleteStatefulSetStrategyType
 	// Under OnDelete a rollback can leave both status revisions equal while a
 	// member replaced in between stays on the other one, so its pods tell.
-	if !f.podsRead || update == "" || (sts.Status.CurrentRevision == update && !onDelete) {
+	// A partitioned rollback, too, can leave both equal while a member above
+	// the partition stays on the revision rolled back from.
+	partitioned := !onDelete && rollingUpdatePartition(sts) > 0
+	if !f.podsRead || update == "" || (sts.Status.CurrentRevision == update && !onDelete && !partitioned) {
+		return
+	}
+	if sts.Status.ObservedGeneration < sts.Generation {
+		// Its revisions are of an older spec than the template judged.
+		g.notObserved("the update revision of "+f.ref, errors.New("its status has not caught up with its spec"))
 		return
 	}
 	var lagging []*corev1.Pod
@@ -61,8 +71,8 @@ func (g *haGuarantee) judgeLagging(f *haFound, want int32) {
 	if len(lagging) == 0 {
 		return
 	}
-	how := "under updateStrategy OnDelete a member moves to it only once deleted: delete such members one at a " +
-		"time, standbys first, and wait for each to be Ready before the next"
+	how := "under updateStrategy OnDelete a member moves to it only once deleted: with every member Ready, delete " +
+		"such members one at a time, standbys first, and wait for each to be Ready before the next"
 	if !onDelete {
 		partition := rollingUpdatePartition(sts)
 		held := partition > 0 && len(f.ready) >= int(want) && len(f.ready) == len(f.pods) &&
