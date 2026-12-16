@@ -4,6 +4,8 @@
 package agent
 
 import (
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
+
 	"regexp"
 	"strconv"
 	"strings"
@@ -69,16 +71,49 @@ var racyQuiesceReplies = []*regexp.Regexp{
 // (the quiesce's, a pause's).
 var scanChurnReply = regexp.MustCompile(`pid=\d+ [a-z-]+: err busy \(NCCL RDMA files changed`)
 
+// Only a bounded classification of a shim refusal crosses the peer RPC.
+// Paths, symbols, and other text in the original reply stay in the tool log.
+var (
+	codeQuiesceChurn   = report.NewCode("QUIESCE_SCAN_CHURN")
+	codeQuiesceRDMA    = report.NewCode("QUIESCE_RDMA")
+	codeQuiesceUCX     = report.NewCode("QUIESCE_UCX")
+	codeQuiesceIPC     = report.NewCode("QUIESCE_CUDA_IPC")
+	codeQuiesceNetwork = report.NewCode("QUIESCE_NETWORK")
+)
+var quiesceReasons = map[report.Code]string{
+	codeQuiesceRDMA:    "RDMA devices still open or mapped",
+	codeQuiesceUCX:     "UCX cannot be released",
+	codeQuiesceIPC:     "CUDA IPC imports of memory not allocated through the shim",
+	codeQuiesceNetwork: "GPU network resources cannot be released",
+}
+
+func quiesceCode(line string) report.Code {
+	reply, racy := structuralQuiesceReplyRacy(line)
+	switch {
+	case racy:
+		return codeQuiesceRDMA
+	case strings.HasPrefix(reply, "UCX"):
+		return codeQuiesceUCX
+	case strings.Contains(reply, "CUDA IPC"):
+		return codeQuiesceIPC
+	case reply != "":
+		return codeQuiesceNetwork
+	case scanChurnReply.MatchString(line):
+		return codeQuiesceChurn
+	}
+	return report.Code{}
+}
+
 // scanChurned reports a group checkpoint's failure, by member, in which a
 // member's shim answered busy for scan churn (scanChurnReply), and no
-// member was left needing replacement (sourceMustBeReplacedText).
+// member was left needing replacement (sourceMustBeReplaced).
 func scanChurned(members []GroupMemberResult) bool {
 	churn := false
 	for _, m := range members {
-		if sourceMustBeReplacedText(m.Error) {
+		if sourceMustBeReplaced(m.Failure.Err()) {
 			return false
 		}
-		churn = churn || scanChurnReply.MatchString(m.Error)
+		churn = churn || m.Failure.Code == codeQuiesceChurn
 	}
 	return churn
 }
@@ -88,6 +123,9 @@ func scanChurned(members []GroupMemberResult) bool {
 func racyQuiesceKind(r *nscapture.Refusal) string {
 	if r == nil || r.Reason != nscapture.ReasonQuiesceRefused {
 		return ""
+	}
+	if strings.HasPrefix(r.Detail, quiesceReasons[codeQuiesceRDMA]) {
+		return "racy-0"
 	}
 	for i, re := range racyQuiesceReplies {
 		if re.MatchString(r.Detail) {
@@ -145,20 +183,20 @@ func isRacyQuiesceReply(reply string) bool {
 // outranks a racy one (racyQuiesceReplies) whatever the member order, so
 // the attempt's class does not depend on it; among equals, the first
 // member's. nil when no member's error is one, or when any member was left
-// needing replacement (sourceMustBeReplacedText): that is not a refusal
+// needing replacement (sourceMustBeReplaced): that is not a refusal
 // that froze nothing. The caller also requires that the checkpoint did not
 // stop the members.
 func quiesceRefusal(members []GroupMemberResult) *nscapture.Refusal {
 	var r *nscapture.Refusal
 	racy := false
 	for _, m := range members {
-		if m.Error == "" {
+		if m.Failure.IsZero() {
 			continue
 		}
-		if sourceMustBeReplacedText(m.Error) {
+		if sourceMustBeReplaced(m.Failure.Err()) {
 			return nil
 		}
-		reply, replyRacy := structuralQuiesceReplyRacy(m.Error)
+		reply, replyRacy := quiesceReasons[m.Failure.Code], m.Failure.Code == codeQuiesceRDMA
 		if reply != "" && (r == nil || (racy && !replyRacy)) {
 			r = &nscapture.Refusal{Reason: nscapture.ReasonQuiesceRefused, Detail: reply + " (pod " + m.Namespace + "/" + m.PodName + ")"}
 			racy = replyRacy

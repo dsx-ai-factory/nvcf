@@ -792,7 +792,7 @@ func TestOlderRuleRecapture_RefusalsEndTheHolds(t *testing.T) {
 			}
 			ev := ""
 			for e := event(b.c.a.events.(*k8sevents.FakeRecorder)); e != ""; e = event(b.c.a.events.(*k8sevents.FakeRecorder)) {
-				if strings.Contains(e, eventRuleRecaptureSpent) {
+				if strings.Contains(e, eventRuleRecaptureSpent.String()) {
 					ev = e
 				}
 			}
@@ -904,7 +904,7 @@ func TestOlderRuleRecapture_ExpiredHoldsEndTheHolds(t *testing.T) {
 			}
 			ev := ""
 			for e := event(b.c.a.events.(*k8sevents.FakeRecorder)); e != ""; e = event(b.c.a.events.(*k8sevents.FakeRecorder)) {
-				if strings.Contains(e, eventRuleRecaptureSpent) {
+				if strings.Contains(e, eventRuleRecaptureSpent.String()) {
 					ev = e
 				}
 			}
@@ -1013,7 +1013,7 @@ func TestOlderRuleRecapture_WorkerModeCountsTheLapseNotTheGate(t *testing.T) {
 	}
 	ev := ""
 	for e := event(b.c.a.events.(*k8sevents.FakeRecorder)); e != ""; e = event(b.c.a.events.(*k8sevents.FakeRecorder)) {
-		if strings.Contains(e, eventRuleRecaptureSpent) {
+		if strings.Contains(e, eventRuleRecaptureSpent.String()) {
 			ev = e
 		}
 	}

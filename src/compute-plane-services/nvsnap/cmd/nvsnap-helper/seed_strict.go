@@ -29,6 +29,8 @@ import (
 	"syscall"
 	"time"
 
+	"golang.org/x/sys/unix"
+
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/fsaccess"
 )
 
@@ -59,8 +61,8 @@ func parseGroups(s string) ([]int, error) {
 }
 
 // clearDir removes everything under dir, keeping dir.
-func clearDir(dir string) error {
-	ents, err := os.ReadDir(dir)
+func clearDir(dir *beneath) error {
+	ents, err := dirNames(dir.fd)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil
@@ -69,7 +71,7 @@ func clearDir(dir string) error {
 	}
 	var first error
 	for _, e := range ents {
-		if err := os.RemoveAll(filepath.Join(dir, e.Name())); err != nil && first == nil {
+		if err := removeAllAt(dir.fd, e); err != nil && first == nil {
 			first = err
 		}
 	}
@@ -79,7 +81,7 @@ func clearDir(dir string) error {
 // strictSeed seeds to from the capture tree from, its manifest at
 // manifest (which must hash to gen), for target, the copy's group gid. It
 // returns how many files it placed and skipped.
-func strictSeed(from, to, manifest, gen string, target fsaccess.Principal, gid int) (placed, skipped int, err error) {
+func strictSeed(from string, to *beneath, manifest, gen string, target fsaccess.Principal, gid int) (placed, skipped int, err error) {
 	b, err := os.ReadFile(manifest) //nolint:gosec // the capture's manifest, mounted read-only
 	if err != nil {
 		return 0, 0, err
@@ -104,18 +106,18 @@ func strictSeed(from, to, manifest, gen string, target fsaccess.Principal, gid i
 		return 0, 0, err
 	}
 	defer func() { _ = src.Close() }()
-	for i, root := range man.Roots {
+	for _, root := range man.Roots {
 		if path.Clean(root) != root || root == "." || strings.HasPrefix(root, "..") || path.IsAbs(root) {
 			continue
 		}
 		if _, ok := byPath[root]; !ok {
 			continue // nothing captured under it
 		}
-		stage := filepath.Join(to, strictStagePrefix+strconv.Itoa(i))
+		stage := strictStagePrefix + randomHex()
 		p, s, err := seedRoot(src, to, stage, root, byPath, target, gid)
 		skipped += s
 		if err != nil {
-			_ = os.RemoveAll(stage)
+			_ = removeAllAt(to.fd, stage)
 			fmt.Fprintf(os.Stderr, "nvsnap: seed: %s left out, it compiles cold: %v\n", root, err)
 			continue
 		}
@@ -148,16 +150,49 @@ func chainOf(byPath map[string]fsaccess.Entry, rel string) ([]fsaccess.Entry, bo
 // errNotGiven: the copy could not be given to the target; it is left out.
 var errNotGiven = errors.New("cannot give the copy to the target")
 
-// give makes p mode m, then the target's (a link gets the owner only). A
-// directory that cannot be given keeps its mode: the engine, whoever it
-// runs as, still creates its own entries there.
-func give(p string, uid, gid int, m os.FileMode, link bool) error {
-	if !link {
-		if err := os.Chmod(p, m); err != nil {
-			return err
-		}
+// A strict seed uses the same descriptor-only destination as a
+// generation. Never re-open a file by name to give it to the target.
+func give(fd, uid, gid int, m os.FileMode) error {
+	if err := unix.Fchmod(fd, uint32(m.Perm())); err != nil {
+		return err
 	}
-	if err := os.Lchown(p, uid, gid); err != nil {
+	if err := unix.Fchown(fd, uid, gid); err != nil {
+		return errors.Join(errNotGiven, err)
+	}
+	return nil
+}
+
+func giveDir(to *beneath, rel string, uid, gid int, m os.FileMode) error {
+	fd, err := to.open(rel, unix.O_RDONLY|unix.O_DIRECTORY)
+	if err != nil {
+		return err
+	}
+	defer unix.Close(fd)
+	return give(fd, uid, gid, m)
+}
+
+func strictMkdir(to *beneath, rel string) error {
+	dir, name, err := to.parent(rel)
+	if err != nil {
+		return err
+	}
+	defer unix.Close(dir)
+	return unix.Mkdirat(dir, name, 0700)
+}
+
+func strictLink(to *beneath, rel, target string, uid, gid int) error {
+	dir, name, err := to.parent(rel)
+	if err != nil {
+		return err
+	}
+	defer unix.Close(dir)
+	if err := unix.Symlinkat(target, dir, name); err != nil {
+		return err
+	}
+	if err := unix.Fchownat(dir, name, uid, gid, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		if rmErr := unix.Unlinkat(dir, name, 0); rmErr != nil {
+			return rmErr
+		}
 		return errors.Join(errNotGiven, err)
 	}
 	return nil
@@ -167,7 +202,7 @@ func give(p string, uid, gid int, m os.FileMode, link bool) error {
 // to/root. A file the target could not read, a link out of the root or to
 // what is not placed, and a copy that cannot be given to the target are
 // left out (skipped); any other failure fails the root.
-func seedRoot(src *os.Root, to, stage, root string, byPath map[string]fsaccess.Entry, t fsaccess.Principal, gid int) (placed, skipped int, err error) {
+func seedRoot(src *os.Root, to *beneath, stage, root string, byPath map[string]fsaccess.Entry, t fsaccess.Principal, gid int) (placed, skipped int, err error) {
 	var rels []string
 	for p := range byPath {
 		if p == root || strings.HasPrefix(p, root+"/") {
@@ -175,7 +210,7 @@ func seedRoot(src *os.Root, to, stage, root string, byPath map[string]fsaccess.E
 		}
 	}
 	sort.Strings(rels)
-	if err := os.Mkdir(stage, 0o700); err != nil {
+	if err := strictMkdir(to, stage); err != nil {
 		return 0, 0, err
 	}
 	dst := func(rel string) string {
@@ -200,7 +235,7 @@ func seedRoot(src *os.Root, to, stage, root string, byPath map[string]fsaccess.E
 					skipped++
 					continue
 				}
-				if err := os.Mkdir(dst(rel), 0o700); err != nil {
+				if err := strictMkdir(to, dst(rel)); err != nil {
 					return 0, skipped, err
 				}
 			}
@@ -211,11 +246,7 @@ func seedRoot(src *os.Root, to, stage, root string, byPath map[string]fsaccess.E
 				skipped++
 				continue
 			}
-			if err := copyVerified(src, rel, dst(rel), e); err != nil {
-				return 0, skipped, err
-			}
-			if err := give(dst(rel), t.UID, gid, fsaccess.Posture(chain, e, gid), false); err != nil {
-				_ = os.Remove(dst(rel))
+			if err := copyVerified(src, rel, to, dst(rel), e, t.UID, gid, fsaccess.Posture(chain, e, gid)); err != nil {
 				if errors.Is(err, errNotGiven) {
 					skipped++
 					continue
@@ -235,19 +266,19 @@ func seedRoot(src *os.Root, to, stage, root string, byPath map[string]fsaccess.E
 			skipped++
 			continue
 		}
-		if err := os.Symlink(e.Target, dst(rel)); err != nil {
+		if err := strictLink(to, dst(rel), e.Target, t.UID, gid); err != nil {
+			if errors.Is(err, errNotGiven) {
+				skipped++
+				continue
+			}
 			return 0, skipped, err
-		}
-		if err := give(dst(rel), t.UID, gid, 0, true); err != nil {
-			_ = os.Remove(dst(rel))
-			skipped++
 		}
 	}
 	// Directories last, deepest first: until now they were root's to fill.
 	slices.Reverse(dirs)
 	for _, rel := range dirs {
 		chain, _ := chainOf(byPath, rel)
-		if err := give(dst(rel), t.UID, gid, fsaccess.Posture(chain, byPath[rel], gid), false); err != nil && !errors.Is(err, errNotGiven) {
+		if err := giveDir(to, dst(rel), t.UID, gid, fsaccess.Posture(chain, byPath[rel], gid)); err != nil && !errors.Is(err, errNotGiven) {
 			return 0, skipped, err
 		}
 	}
@@ -258,8 +289,8 @@ func seedRoot(src *os.Root, to, stage, root string, byPath map[string]fsaccess.E
 	}
 	slices.Reverse(parents)
 	for _, rel := range parents {
-		p := filepath.Join(to, filepath.FromSlash(rel))
-		if err := os.Mkdir(p, 0o700); err != nil && !os.IsExist(err) {
+		p := filepath.FromSlash(rel)
+		if err := strictMkdir(to, p); err != nil && !os.IsExist(err) {
 			return 0, skipped, err
 		}
 		chain, ok := chainOf(byPath, rel)
@@ -267,17 +298,22 @@ func seedRoot(src *os.Root, to, stage, root string, byPath map[string]fsaccess.E
 		if !ok || !known {
 			return 0, skipped, fmt.Errorf("the manifest does not list %s", rel)
 		}
-		if err := give(p, t.UID, gid, fsaccess.Posture(chain, e, gid), false); err != nil && !errors.Is(err, errNotGiven) {
+		if err := giveDir(to, p, t.UID, gid, fsaccess.Posture(chain, e, gid)); err != nil && !errors.Is(err, errNotGiven) {
 			return 0, skipped, err
 		}
 	}
-	return placed, skipped, os.Rename(stage, filepath.Join(to, filepath.FromSlash(root)))
+	dir, name, err := to.parent(root)
+	if err != nil {
+		return 0, skipped, err
+	}
+	defer unix.Close(dir)
+	return placed, skipped, unix.Renameat(to.fd, stage, dir, name)
 }
 
 // copyVerified copies rel from src to dst, which it creates, and checks
 // the copy's size and sha256 against e: a short write or a changed source
 // fails it.
-func copyVerified(src *os.Root, rel, dst string, e fsaccess.Entry) error {
+func copyVerified(src *os.Root, rel string, to *beneath, dst string, e fsaccess.Entry, uid, gid int, mode os.FileMode) error {
 	in, err := src.OpenFile(filepath.FromSlash(rel), os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return err
@@ -286,32 +322,53 @@ func copyVerified(src *os.Root, rel, dst string, e fsaccess.Entry) error {
 	if st, err := in.Stat(); err != nil || !st.Mode().IsRegular() {
 		return errors.Join(fmt.Errorf("%s is not a regular file", rel), err)
 	}
-	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600) //nolint:gosec // under the stage
+	dir, name, err := to.parent(dst)
 	if err != nil {
 		return err
 	}
+	defer unix.Close(dir)
+	fd, err := unix.Openat(dir, name, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0600)
+	if err != nil {
+		return err
+	}
+	out := os.NewFile(uintptr(fd), name)
 	h := sha256.New()
 	n, err := io.Copy(io.MultiWriter(out, h), io.LimitReader(in, e.Size+1))
 	if serr := out.Sync(); err == nil {
 		err = serr
 	}
+	if err == nil && (n != e.Size || hex.EncodeToString(h.Sum(nil)) != e.Sha256) {
+		err = fmt.Errorf("%s: the copy does not match the capture", rel)
+	}
+	if err == nil {
+		err = give(fd, uid, gid, mode)
+	}
 	if cerr := out.Close(); err == nil {
 		err = cerr
 	}
-	if err != nil {
-		return err
+	if errors.Is(err, errNotGiven) {
+		if rmErr := unix.Unlinkat(dir, name, 0); rmErr != nil {
+			return rmErr
+		}
 	}
-	if n != e.Size || hex.EncodeToString(h.Sum(nil)) != e.Sha256 {
-		return fmt.Errorf("%s: the copy does not match the capture", rel)
-	}
-	return nil
+	return err
 }
 
 // strictSeedCmd is seed --strict: clear the destination (an earlier
 // attempt's leftovers), wait for the capture, seed what the target may
 // have. It always returns, so the init exits 0.
 func strictSeedCmd(from, to, manifest, gen, label, marker string, deadline, uid, gid int, groups string, privileged bool) {
-	if err := clearDir(to); err != nil {
+	if !filepath.IsAbs(to) || filepath.Clean(to) != to || to == "/" {
+		fmt.Fprintln(os.Stderr, "nvsnap: seed: missing or invalid destination")
+		return
+	}
+	dst, err := openBeneath(to)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "nvsnap: seed: cannot open the destination:", err)
+		return
+	}
+	defer dst.close()
+	if err := clearDir(dst); err != nil {
 		fmt.Fprintln(os.Stderr, "nvsnap: seed: cannot clear the cache; the engine starts without it:", err)
 		return
 	}
@@ -324,9 +381,9 @@ func strictSeedCmd(from, to, manifest, gen, label, marker string, deadline, uid,
 		fmt.Printf("nvsnap: %s not ready after %ds; the engine starts without it\n", label, deadline)
 		return
 	}
-	placed, skipped, err := strictSeed(from, to, manifest, gen, fsaccess.Principal{UID: uid, Groups: gs, Privileged: privileged}, gid)
+	placed, skipped, err := strictSeed(from, dst, manifest, gen, fsaccess.Principal{UID: uid, Groups: gs, Privileged: privileged}, gid)
 	if err != nil {
-		_ = clearDir(to)
+		_ = clearDir(dst)
 		fmt.Fprintf(os.Stderr, "nvsnap: seed: %s: %v; the engine starts without it\n", label, err)
 		return
 	}

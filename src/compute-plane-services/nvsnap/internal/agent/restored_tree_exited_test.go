@@ -4,6 +4,8 @@
 package agent
 
 import (
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
+
 	"errors"
 	"os"
 	"path/filepath"
@@ -83,11 +85,11 @@ func TestOpenRestoredOnUnlock(t *testing.T) {
 		t.Fatalf("unlock, exited: %v opened %d", err, opened)
 	}
 	err = openRestoredOnUnlock("s1", "abort", nil, func() error { return gone }, open)
-	if err == nil || !abortedByAPeer(err.Error()) || !strings.Contains(err.Error(), "restored tree exited after resume") || opened != 0 {
+	if err == nil || !abortedByAPeer(report.FailureOf(err, codeRestoreFailed)) || !strings.Contains(err.Error(), "restored tree exited after resume") || opened != 0 {
 		t.Fatalf("abort, exited: %v opened %d", err, opened)
 	}
 	err = openRestoredOnUnlock("s1", "abort", nil, func() error { return nil }, open)
-	if err == nil || !abortedByAPeer(err.Error()) || strings.Contains(err.Error(), "exited") {
+	if err == nil || !abortedByAPeer(report.FailureOf(err, codeRestoreFailed)) || strings.Contains(err.Error(), "exited") {
 		t.Fatalf("abort, alive: %v", err)
 	}
 	if err := openRestoredOnUnlock("s1", fabricVerdictUnlock, nil, func() error { return nil }, open); err != nil || opened != 1 {

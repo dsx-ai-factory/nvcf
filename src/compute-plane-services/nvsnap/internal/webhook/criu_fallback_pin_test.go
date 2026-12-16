@@ -77,25 +77,25 @@ func fallbackPinScenarios(t *testing.T) map[string][]PatchOp {
 	out := map[string][]PatchOp{}
 	id := FallbackCaptureID("k", 0)
 	for name, fb := range map[string]CRIUFallback{
-		"model-volume/gpushare-failed+capture": {Reason: FallbackGPUShareFailed, Capture: id},
+		"model-volume/gpushare-failed+capture": {Reason: FallbackGPUShareFailed, Capture: id, Generation: testFallbackGen},
 		"model-volume/failed":                  {Reason: "failed"},
 		"model-volume/driver":                  {Reason: FallbackDriver},
-		"model-volume/restore-failed+capture":  {Reason: "restore-failed", Capture: id},
+		"model-volume/restore-failed+capture":  {Reason: "restore-failed", Capture: id, Generation: testFallbackGen},
 	} {
 		m, pod, _ := fallbackModelMutator(t, fb, true)
 		out[name] = mutate(m, pod)
 	}
 	for name, fb := range map[string]CRIUFallback{
-		"cachedir/restore-failed+capture": {Reason: "restore-failed", Capture: id},
+		"cachedir/restore-failed+capture": {Reason: "restore-failed", Capture: id, Generation: testFallbackGen},
 		"cachedir/failed":                 {Reason: "failed"},
-		"cachedir/gpushare-failed":        {Reason: FallbackGPUShareFailed, Capture: id},
-		"cachedir/driver+capture":         {Reason: FallbackDriver, Capture: id},
+		"cachedir/gpushare-failed":        {Reason: FallbackGPUShareFailed, Capture: id, Generation: testFallbackGen},
+		"cachedir/driver+capture":         {Reason: FallbackDriver, Capture: id, Generation: testFallbackGen},
 		"cachedir/none":                   {},
 	} {
 		out[name] = mutate(v1FallbackMutator(t, fb), gpuRank("engine-0", metav1.OwnerReference{Kind: "StatefulSet", Name: "engine"}))
 	}
 	// v1 keeps MainContainer, even when the GPU container is another.
-	out["cachedir/sidecar-first/failed+capture"] = mutate(v1FallbackMutator(t, CRIUFallback{Reason: "failed", Capture: id}), sidecarFirst())
+	out["cachedir/sidecar-first/failed+capture"] = mutate(v1FallbackMutator(t, CRIUFallback{Reason: "failed", Capture: id, Generation: testFallbackGen}), sidecarFirst())
 	// v2 members admitted cold with a record found, on a webhook without
 	// the cachedir seed callback: as before.
 	b := nsColdBed(t)
@@ -105,7 +105,7 @@ func fallbackPinScenarios(t *testing.T) map[string][]PatchOp {
 	// A v1 reason on a v2 cold pod.
 	b = nsColdBed(t)
 	b.m.CRIUFallback = func(context.Context, string, string, int, string) (CRIUFallback, bool) {
-		return CRIUFallback{Reason: FallbackGPUShareFailed, Capture: id}, true
+		return CRIUFallback{Reason: FallbackGPUShareFailed, Capture: id, Generation: testFallbackGen}, true
 	}
 	out["v2-cold-v1-reason/worker-0"] = mutate(b.m, nsShapes[0].pods("sr-b", "2")[0])
 	// v2 placeholders.

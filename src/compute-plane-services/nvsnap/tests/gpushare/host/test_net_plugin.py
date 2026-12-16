@@ -417,6 +417,17 @@ WORK = r"""
 #include <sys/syscall.h>
 #include <unistd.h>
 
+/* "nomem": the next realloc of the shim's DEVX table from nothing (64
+ * entries of 24 bytes) fails, as with no memory left. Only that size:
+ * every other allocation goes on. */
+extern void *__libc_realloc(void *, size_t);
+static int fail_devx_table;
+void *realloc(void *p, size_t n)
+{
+    if (!p && n == 64 * 24 && __atomic_exchange_n(&fail_devx_table, 0, __ATOMIC_SEQ_CST)) return NULL;
+    return __libc_realloc(p, n);
+}
+
 static long ticks;
 static void *nccl;
 static char *tmp;
@@ -538,6 +549,9 @@ static void act(const char *a)
         printf("cycled=%d\n", r);
     } else if (sscanf(a, "gdaki:%d", &x) == 1) {
         printf("gdaki=%d\n", ((int (*)(int))sym("nccl_gdaki"))(x));
+    } else if (!strcmp(a, "nomem")) {
+        __atomic_store_n(&fail_devx_table, 1, __ATOMIC_SEQ_CST);
+        printf("nomem=1\n");
     } else if (!strcmp(a, "gdakifree")) {
         printf("gdakifree=%d\n", ((int (*)(void))sym("nccl_gdaki_free"))());
     } else if (sscanf(a, "uct:%d", &x) == 1) {
@@ -595,6 +609,37 @@ int main(int argc, char **argv)
 }
 """
 
+NOKCMP = r"""
+/* nokcmp: exec argv[1..] with kcmp(2) denied (EPERM) by a seccomp filter,
+ * as a RuntimeDefault profile without CAP_SYS_PTRACE: every thread of the
+ * new program, the shim's included, is under it from its first instruction. */
+#include <errno.h>
+#include <linux/filter.h>
+#include <linux/seccomp.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <sys/prctl.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+int main(int argc, char **argv)
+{
+    struct sock_filter f[] = {
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_kcmp, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+    };
+    struct sock_fprog p = {sizeof(f) / sizeof(f[0]), f};
+    if (argc < 2 || prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) || prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &p)) {
+        perror("nokcmp");
+        return 126;
+    }
+    execv(argv[1], argv + 1);
+    perror("execv");
+    return 127;
+}
+"""
+
 GIN_TAIL = "GPU kernels hold NIC queues and doorbells that no release can take back"
 GIN_TEXT = ("err NCCL GIN is in use (%d device context(s), plugin SPCX_GIN, type GDAKI): GPU kernels hold NIC "
             "queues and doorbells that no release can take back")
@@ -615,7 +660,7 @@ class Phase0(unittest.TestCase):
                 f.write(b"\0" * 4096)
         for name, text in (("fake.c", FAKE), ("fake.map", FAKE_MAP), ("mlx5.c", MLX5), ("uct.c", UCT),
                            ("spcx.c", SPCX), ("alias.c", ALIAS), ("rmap.c", RMAP), ("nccl.c", NCCL), ("work.c", WORK),
-                           ("stub.c", STUB)):
+                           ("stub.c", STUB), ("nokcmp.c", NOKCMP)):
             with open(os.path.join(t, name), "w") as f:
                 f.write(text)
 
@@ -648,6 +693,7 @@ class Phase0(unittest.TestCase):
         cc("-shared", "-fPIC", "-Wl,-soname,libnccl.so.2", "-o", os.path.join(t, "libnccl.so.2"),
            os.path.join(t, "nccl.c"), "-ldl")
         cc("-shared", "-fPIC", "-o", os.path.join(t, "libcuda.so.1"), os.path.join(t, "stub.c"))
+        cc("-o", os.path.join(t, "nokcmp"), os.path.join(t, "nokcmp.c"))
         cc("-o", os.path.join(t, "work"), os.path.join(t, "work.c"), os.path.join(t, "libcuda.so.1"),
            "-Wl,-rpath," + t, "-ldl", "-lpthread")
         ibv = os.path.join(t, "libnvsnap_ibv.so")
@@ -667,9 +713,10 @@ class Phase0(unittest.TestCase):
     def tearDownClass(cls):
         shutil.rmtree(cls.tmp, ignore_errors=True)
 
-    def start(self, *actions, preload=True):
+    def start(self, *actions, preload=True, deny_kcmp=False):
         env = dict(self.env, LD_PRELOAD=self.shim) if preload else self.env
-        p = subprocess.Popen([os.path.join(self.tmp, "work"), *actions], env=env, stdin=subprocess.PIPE,
+        deny = [os.path.join(self.tmp, "nokcmp")] if deny_kcmp else []
+        p = subprocess.Popen(deny + [os.path.join(self.tmp, "work"), *actions], env=env, stdin=subprocess.PIPE,
                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, bufsize=1)
         self.addCleanup(p.stdin.close)
         self.addCleanup(p.stdout.close)
@@ -921,6 +968,20 @@ class Phase0(unittest.TestCase):
         self.assertEqual(self.send("do gdakifree")["gdakifree"], "0")
         self.assertEqual(self.quiesce(), "ok quiesced")
 
+    def test_devx_object_not_recorded_for_lack_of_memory_refuses_for_good(self):
+        # A DEVX object made while the library had no memory to record it
+        # cannot be ruled out: refused, as "busy" with its own wording (not
+        # the structural one for too many libmlx5 copies), and still after
+        # the object is destroyed (its destroy cannot be told from that of
+        # an object the library never saw).
+        out = self.start("nomem", "gdaki:1")
+        self.assertEqual((out["nomem"], out["gdaki"]), ("1", "0"), out)
+        text = ("err busy (no memory to record a DEVX object made through dlsym): GIN use cannot be ruled out for the "
+                "life of this process")
+        self.assertEqual(self.quiesce(), text)
+        self.assertEqual(self.send("do gdakifree")["gdakifree"], "0")
+        self.assertEqual(self.quiesce(), text)
+
     def test_gpu_mapped_doorbell_is_refused(self):
         out = self.start("doorbell")
         self.assertEqual(out["doorbell"], "0", out)
@@ -944,6 +1005,24 @@ class Phase0(unittest.TestCase):
         out = self.start("nccl:40")
         self.assertEqual(out["nccl"], "40", out)
         self.assertEqual(self.quiesce(), "ok quiesced")
+
+    def test_nccls_nics_with_kcmp_denied_from_the_start_are_left_out_as_before(self):
+        # inv9 decision (#4188): kcmp denied from the start (RuntimeDefault
+        # without CAP_SYS_PTRACE) keeps main's behaviour: NCCL's numbers are
+        # taken by number, unproven (fd-identity-unverified), and the
+        # capture goes ahead, as on main. Before the fix no copy was proven,
+        # nothing was listed, and quiesce refused on NCCL's own 8 files.
+        out = self.start("nccl:4", deny_kcmp=True)
+        self.assertEqual(out["nccl"], "4", out)
+        self.assertEqual(self.quiesce(), "ok quiesced")
+        self.assertTrue(self.ctl("release").startswith("ok released"))
+
+    def test_with_kcmp_denied_another_rdma_file_still_counts(self):
+        # The same, with a device opened outside NCCL's verbs library: as
+        # on main, it is not NCCL's and refuses.
+        out = self.start("nccl:4", "uct:1", deny_kcmp=True)
+        self.assertEqual((out["nccl"], out["uct"]), ("4", "2"), out)  # 2: the bundled copy
+        self.assertTrue(self.quiesce().startswith("err 2 RDMA device file(s) open, 0 mapped, "))
 
 
 if __name__ == "__main__":

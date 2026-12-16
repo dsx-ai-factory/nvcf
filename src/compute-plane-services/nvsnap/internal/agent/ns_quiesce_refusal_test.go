@@ -4,6 +4,8 @@
 package agent
 
 import (
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
+
 	"context"
 	"errors"
 	"net/http"
@@ -30,6 +32,13 @@ const ucxMemberError = "gpushare suspend: nvsnap-gpu-suspend suspend: exit statu
 	"pid=1 resume: ok resumed (command: nvsnap-gpu-suspend --timeout-ms 120000 suspend 1; output: " +
 	"pid=1 quiesce: err UCX cannot be released: /opt/hpcx/ompi/lib/./libopen-pal.so.80 calls ucp_worker_flush_nb, which this library does not handle\npid=1 resume: ok resumed)"
 
+func testQuiesceFailure(s string) report.Failure {
+	if code := quiesceCode(s); !code.IsZero() {
+		return report.Fail(code)
+	}
+	return report.Fail(codeCaptureFailed)
+}
+
 // checkpointFailing runs nsEngine.Checkpoint for one GPU member whose
 // agent answers the checkpoint with HTTP 500 and body; the member mounts
 // the agent's current bundle.
@@ -48,7 +57,7 @@ func checkpointFailingBundles(t *testing.T, body, podBundle, current string) err
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
-		http.Error(w, body, http.StatusInternalServerError)
+		writeFailure(w, http.StatusInternalServerError, testQuiesceFailure(body))
 	}))
 	t.Cleanup(srv.Close)
 	u, err := url.Parse(srv.URL)
@@ -95,7 +104,7 @@ func TestNSCheckpointClassesAQuiesceRefusalByName(t *testing.T) {
 	if !errors.As(err, &r) || r.Reason != "quiesce-refused" || r.Class() != nscapture.Structural {
 		t.Fatalf("want a structural quiesce-refused refusal, got %v", err)
 	}
-	for _, want := range []string{"UCX cannot be released: /opt/hpcx/ompi/lib/./libopen-pal.so.80 calls ucp_worker_flush_nb", "ns/decode-0"} {
+	for _, want := range []string{"UCX cannot be released", "ns/decode-0"} {
 		if !strings.Contains(r.Detail, want) {
 			t.Fatalf("detail %q does not name %q", r.Detail, want)
 		}
@@ -159,8 +168,8 @@ func TestNSStructuralQuiesceRefusalRecord(t *testing.T) {
 	if d["state"] != criuGroupStateFailed || d[nsRefusalClassKey] != string(nscapture.Structural) || d[nsRefusedStickyKey] != e.Sticky(key) {
 		t.Fatalf("not recorded as a structural refusal under this agent: %v", d)
 	}
-	if !strings.HasPrefix(d["reason"], "quiesce-refused: UCX cannot be released: /opt/hpcx/ompi/lib/./libopen-pal.so.80 calls ucp_worker_flush_nb") {
-		t.Fatalf("reason %q does not name the holder first", d["reason"])
+	if !strings.Contains(d["reason"], "quiesce-refused") || strings.Contains(d["reason"], "libopen-pal") {
+		t.Fatalf("reason %q must name the refusal without raw workload paths", d["reason"])
 	}
 	if d["captures"] != "0" {
 		t.Fatalf("captures %q: a refusal that froze nothing spent an attempt", d["captures"])
@@ -169,7 +178,7 @@ func TestNSStructuralQuiesceRefusalRecord(t *testing.T) {
 	// The next scale-up: its attempt is skipped (nothing claimed, nothing
 	// frozen), whatever its namespace.
 	why, busy, err := e.RecordBlocks(ctx, key, e.Sticky(key))
-	if err != nil || busy || !strings.Contains(why, "libopen-pal.so.80 calls ucp_worker_flush_nb") {
+	if err != nil || busy || !strings.Contains(why, "quiesce-refused") || strings.Contains(why, "libopen-pal") {
 		t.Fatalf("the refusal does not block the next instance's capture: %q %v %v", why, busy, err)
 	}
 	if claimed, _, _ := e.ClaimRecord(ctx, key, plan("sr-b")); claimed {
@@ -252,22 +261,22 @@ func TestQuiesceRefusalClasses(t *testing.T) {
 		{"a DEVX object was made with no memory left to count it: GIN use cannot be ruled out", false},
 	} {
 		r := quiesceRefusal([]GroupMemberResult{
-			{Namespace: "sr-a", PodName: "frontend-0", Error: "group capture s1: aborted at the freeze point"},
-			{Namespace: "sr-a", PodName: "decode-0", Error: member(tc.reply)},
+			{Namespace: "sr-a", PodName: "frontend-0", Failure: testQuiesceFailure("group capture s1: aborted at the freeze point")},
+			{Namespace: "sr-a", PodName: "decode-0", Failure: testQuiesceFailure(member(tc.reply))},
 		})
 		if got := r != nil; got != tc.structural {
 			t.Errorf("%q: structural %v, want %v", tc.reply, got, tc.structural)
 			continue
 		}
-		if r != nil && (r.Reason != nscapture.ReasonQuiesceRefused || r.Class() != nscapture.Structural || r.Detail != tc.reply+" (pod sr-a/decode-0)") {
+		if r != nil && (r.Reason != nscapture.ReasonQuiesceRefused || r.Class() != nscapture.Structural || structuralQuiesceReply(member(tc.reply)) != tc.reply || r.Detail != quiesceReasons[quiesceCode(member(tc.reply))]+" (pod sr-a/decode-0)") {
 			t.Errorf("%q: refusal %+v", tc.reply, r)
 		}
 	}
 	// A member left needing replacement is not a refusal that froze
 	// nothing, whatever another member's reply.
 	if r := quiesceRefusal([]GroupMemberResult{
-		{Namespace: "sr-a", PodName: "decode-0", Error: member("NCCL RMA is in use (1 context(s), plugin built-in): not releasable yet")},
-		{Namespace: "sr-a", PodName: "decode-1", Error: errSourceLeftSuspended.Error()},
+		{Namespace: "sr-a", PodName: "decode-0", Failure: testQuiesceFailure(member("NCCL RMA is in use (1 context(s), plugin built-in): not releasable yet"))},
+		{Namespace: "sr-a", PodName: "decode-1", Failure: report.FailureOf(errSourceLeftSuspended, codeInternal)},
 	}); r != nil {
 		t.Fatalf("a member left suspended: %+v", r)
 	}
@@ -457,7 +466,7 @@ func TestNSOtherBundleFailureIsNotTheAgentBundles(t *testing.T) {
 				w.WriteHeader(http.StatusNoContent)
 				return
 			}
-			http.Error(w, ucxMemberError, http.StatusInternalServerError)
+			writeFailure(w, http.StatusInternalServerError, testQuiesceFailure(ucxMemberError))
 		}))
 		u, err := url.Parse(srv.URL)
 		if err != nil {
@@ -525,22 +534,22 @@ func TestQuiesceRefusalPrefersADefinitiveReply(t *testing.T) {
 	}
 	for _, order := range [][2]string{{racy, ipc}, {ipc, racy}} {
 		r := quiesceRefusal([]GroupMemberResult{
-			{Namespace: "sr-a", PodName: "decode-0", Error: member(order[0])},
-			{Namespace: "sr-a", PodName: "decode-1", Error: member(order[1])},
+			{Namespace: "sr-a", PodName: "decode-0", Failure: testQuiesceFailure(member(order[0]))},
+			{Namespace: "sr-a", PodName: "decode-1", Failure: testQuiesceFailure(member(order[1]))},
 		})
-		if r == nil || !strings.HasPrefix(r.Detail, ipc) || racyQuiesceKind(r) != "" {
+		if r == nil || !strings.HasPrefix(r.Detail, quiesceReasons[codeQuiesceIPC]) || racyQuiesceKind(r) != "" {
 			t.Errorf("members %q then %q: refusal %+v, want the CUDA IPC reply, not racy", order[0], order[1], r)
 		}
 	}
 	one := "pid=1 quiesce: err " + racy + " | pid=2 quiesce: err " + ipc
-	if r := quiesceRefusal([]GroupMemberResult{{Namespace: "sr-a", PodName: "decode-0", Error: one}}); r == nil || !strings.HasPrefix(r.Detail, ipc) {
+	if r := quiesceRefusal([]GroupMemberResult{{Namespace: "sr-a", PodName: "decode-0", Failure: testQuiesceFailure(one)}}); r == nil || !strings.HasPrefix(r.Detail, quiesceReasons[codeQuiesceIPC]) {
 		t.Errorf("one member with both replies: refusal %+v, want the CUDA IPC reply", r)
 	}
 	r := quiesceRefusal([]GroupMemberResult{
-		{Namespace: "sr-a", PodName: "decode-0", Error: member(racy)},
-		{Namespace: "sr-a", PodName: "decode-1", Error: member(racy)},
+		{Namespace: "sr-a", PodName: "decode-0", Failure: testQuiesceFailure(member(racy))},
+		{Namespace: "sr-a", PodName: "decode-1", Failure: testQuiesceFailure(member(racy))},
 	})
-	if r == nil || r.Detail != racy+" (pod sr-a/decode-0)" || racyQuiesceKind(r) == "" {
+	if r == nil || r.Detail != quiesceReasons[codeQuiesceRDMA]+" (pod sr-a/decode-0)" || racyQuiesceKind(r) == "" {
 		t.Errorf("racy replies only: refusal %+v, want the first, racy", r)
 	}
 }

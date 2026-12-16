@@ -47,6 +47,7 @@ import (
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/capturehold"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/metrics"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/nscapture"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 )
 
@@ -563,7 +564,7 @@ func (e *nsEngine) Sticky(key string) string { return e.n.a.nsSticky(key) }
 // is keyed on.
 func (a *Agent) nsSticky(key string) string {
 	return nscapture.StickyKey(key, a.currentBundle(), map[string]string{
-		"gpushareIBV": strconv.FormatBool(a.config.Webhook.GPUShareIBV),
+		"gpushareIBV": "true",
 		"nixlPause":   strconv.FormatBool(a.config.Webhook.NIXLPause),
 		"agent":       agentBuildID(),
 	})
@@ -730,7 +731,7 @@ func (e *nsEngine) InboundConns(ctx context.Context, p *corev1.Pod) ([]nscapture
 	defer resp.Body.Close()
 	b, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("%s: %s", resp.Status, strings.TrimSpace(string(b)))
+		return nil, peerBodyFailure(ctx, "inbound", resp.StatusCode, b)
 	}
 	var out []nscapture.Conn
 	if err := json.Unmarshal(b, &out); err != nil {
@@ -917,7 +918,8 @@ func (e *nsEngine) CommitRecord(ctx context.Context, key, claim string, rec nsca
 		}
 		rec.Encode(d)
 		if failure != nil {
-			d["state"], d["reason"] = criuGroupStateFailed, truncate(failure.Error(), groupReasonMax)
+			d["state"] = criuGroupStateFailed
+			setFailure(d, "reason", nsRefusalReason(failure))
 		}
 		if failure != nil && e.racyRefusal != "" {
 			d[nsRacyRefusalKey] = e.racyRefusal
@@ -1109,7 +1111,7 @@ func (n *nsCapture) resolveOrphanedVerify(ctx context.Context, key string, d map
 			return false // its own session now: the fenced paths above decide, next sweep
 		}
 		why = verifyOrphaned(d, key, fresh, n.sessions.ExpiredWhy(fresh), now)
-		return why != "" && endCapture(d, d[nsClaimKey], "nothing can verify the capture: "+why)
+		return why != "" && endCapture(d, d[nsClaimKey], report.Join(codeRestoreFailed.Safe(), report.Msg("nothing can verify the capture")))
 	}); err != nil {
 		if !apierrors.IsNotFound(err) {
 			log.WithError(err).WithField("record", key).Warn("namespace restore: cannot end a capture nothing can verify; trying on the next sweep")
@@ -1122,8 +1124,19 @@ func (n *nsCapture) resolveOrphanedVerify(ctx context.Context, key string, d map
 }
 
 func (e *nsEngine) EndCapture(ctx context.Context, key, claim, why string) {
+	// The engine's explanation can include an API error. Keep only
+	// which step failed on the record.
+	step := report.Msg("the capture could not be restored")
+	switch {
+	case strings.HasPrefix(why, "the capture could not mark its record:"):
+		step = report.Msg("the capture could not mark its record")
+	case strings.HasPrefix(why, "the capture could not be recorded:"):
+		step = report.Msg("the capture could not be recorded")
+	case strings.HasPrefix(why, "the capture could not open the restore session:"):
+		step = report.Msg("the capture could not open the restore session")
+	}
 	err := e.n.c.updateGroupRecord(ctx, key, func(d map[string]string) bool {
-		return endCapture(d, claim, why)
+		return endCapture(d, claim, report.Join(codeRestoreFailed.Safe(), step))
 	})
 	if err != nil && !apierrors.IsNotFound(err) {
 		e.log.WithError(err).WithField("record", key).Error("namespace capture: cannot end a capture that will not be restored; its record may block later captures")
@@ -1133,19 +1146,27 @@ func (e *nsEngine) EndCapture(ctx context.Context, key, claim, why string) {
 // endCapture ends record d restore-failed with why when it is still the
 // capture of claim claim and capturing or verifying. A record of another
 // claim is left as it is.
-func endCapture(d map[string]string, claim, why string) bool {
+func endCapture(d map[string]string, claim string, why report.Safe) bool {
 	if d[nsClaimKey] != claim || (d["state"] != criuGroupStateCapturing && d["state"] != criuGroupStateVerifying) {
 		return false
 	}
-	d["state"], d["reason"] = criuGroupStateRestoreFailed, truncate(why, groupReasonMax)
+	d["state"] = criuGroupStateRestoreFailed
+	setFailure(d, "reason", why)
 	return true
+}
+
+// A refusal names a reason from nscapture. Its detail can include
+// workload, API and peer text and must not go on the group record.
+func nsRefusalReason(r *nscapture.Refusal) report.Safe {
+	return report.Join(codeCaptureFailed.Safe(), report.KV("refusal", report.Name(r.Reason)))
 }
 
 func (e *nsEngine) RecordRefusal(ctx context.Context, key, sticky string, r *nscapture.Refusal) error {
 	cms := e.n.a.kubeClient.CoreV1().ConfigMaps(e.n.a.criuFailedNamespace())
 	data := map[string]string{nscapture.SchemaVersionKey: nscapture.SchemaVersion, "state": criuGroupStateFailed,
-		"reason": truncate(r.Error(), groupReasonMax), nsRefusalClassKey: string(r.Class()), nsRefusedStickyKey: sticky,
+		nsRefusalClassKey: string(r.Class()), nsRefusedStickyKey: sticky,
 		nsRefusedStickiesKey: sticky, "startedAt": time.Now().UTC().Format(time.RFC3339)}
+	setFailure(data, "reason", nsRefusalReason(r))
 	_, err := cms.Create(ctx, &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: criuGroupConfigMapName(key),
 		Labels: map[string]string{"app.kubernetes.io/managed-by": "nvsnap"}}, Data: data}, metav1.CreateOptions{})
 	if !apierrors.IsAlreadyExists(err) {
@@ -1176,7 +1197,7 @@ func (e *nsEngine) RefusedBeforeClaim(ctx context.Context, key string, a nscaptu
 	spent := false
 	err := e.n.c.updateGroupRecord(ctx, key, func(d map[string]string) bool {
 		due := nscapture.RuleRecaptureDue(d)
-		changed := nscapture.SpendRuleRecapture(d, a, r)
+		changed := nscapture.SpendRuleRecapture(d, a, &nscapture.Refusal{Reason: r.Reason})
 		spent = due && !nscapture.RuleRecaptureDue(d)
 		return changed
 	})
@@ -1188,7 +1209,7 @@ func (e *nsEngine) RefusedBeforeClaim(ctx context.Context, key string, a nscaptu
 		e.log.WithFields(logrus.Fields{"record": key, "rule": nscapture.RecordRule, "heldNamespace": a.Namespace, "reason": r.Error(), "class": r.Class()}).
 			Warn("namespace capture: the recapture for the current rule was refused in namespaces admission held for it; it is spent, and the configuration's older-rule capture is served (it restores nowhere: cold until the record is retired) instead of holding new namespaces")
 		e.n.a.podEvent(a.Pod, true, eventRuleRecaptureSpent,
-			"nvsnap: the recapture of this configuration for the current rule was refused (%s); it is spent, and new instances start cold until the capture record is retired", r.Error())
+			report.Msg("nvsnap: recapture for the current rule was refused. New instances start cold until the capture record is retired."))
 	}
 	return err
 }
@@ -1737,13 +1758,22 @@ func coldVerifyFailed(d map[string]string, key string, sess *nscapture.Session) 
 		// of the capture. Abandoned, as a verification whose namespace
 		// ended is: the attempt is given back, and the configuration is
 		// captured again. Any other cold end of such a capture fails it.
-		abandonData(d, d["sourceNamespace"], time.Now(), func(d map[string]string) string {
-			return fmt.Sprintf("abandoned: its slots carry fingerprints of an older rule (now %s), which its verify restore could not match (%s); %s",
-				nscapture.FingerprintRule, sess.Reason, abandonNext(d))
+		abandonData(d, d["sourceNamespace"], time.Now(), func(d map[string]string) report.Safe {
+			return report.Join(codeRecordAbandoned.Safe(), report.Msg("abandoned: its slots carry fingerprints of an older rule, which its verify restore could not match."), abandonNext(d))
 		})
 		return true
 	}
-	return recordFailure(d, d["checkpoint.0"], true, fmt.Errorf("its verify restore ended cold: %s", sess.Reason))
+	// The session may include a peer's error. Retain only a named
+	// init container from the controller's waiting-on summary.
+	reason := report.Msg("its verify restore ended cold")
+	if _, waiting, ok := strings.Cut(sess.Reason, "; waiting on: "); ok {
+		if _, init, ok := strings.Cut(waiting, ": init "); ok {
+			if name, _, ok := strings.Cut(init, " ("); ok {
+				reason = report.Join(reason, report.Msg("waiting for init container"), report.Name(name))
+			}
+		}
+	}
+	return recordFailure(d, d["checkpoint.0"], true, report.New(codeRestoreFailed, reason))
 }
 
 // nsRestoreEngine is nscapture.RestoreEngine over the agent.
@@ -2246,7 +2276,7 @@ func (a *Agent) inboundHandler(w http.ResponseWriter, r *http.Request) {
 	v := mux.Vars(r)
 	info, err := a.runtime.FindContainerByPod(r.Context(), v["namespace"], v["pod"], "")
 	if err != nil || info == nil || info.PID == 0 {
-		http.Error(w, fmt.Sprintf("container not found: %v", err), http.StatusNotFound)
+		fail(w, http.StatusNotFound, codeNotFound, report.Msg("container not found"))
 		return
 	}
 	var nodeAddrs map[string]bool
@@ -2256,7 +2286,7 @@ func (a *Agent) inboundHandler(w http.ResponseWriter, r *http.Request) {
 		return err
 	}); err != nil {
 		// Fail closed: without them a probe is traffic, not exempt.
-		http.Error(w, "the node's addresses: "+err.Error(), http.StatusInternalServerError)
+		fail(w, http.StatusInternalServerError, codeInternal, report.Msg("cannot read the node's addresses"))
 		return
 	}
 	var conns []nscapture.Conn
@@ -2271,7 +2301,7 @@ func (a *Agent) inboundHandler(w http.ResponseWriter, r *http.Request) {
 		return nil
 	})
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		failErr(w, http.StatusInternalServerError, err, codeInternal)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
@@ -2362,7 +2392,7 @@ func (c *criuAutoRestorer) endNamespaceRestore(ctx context.Context, pod *corev1.
 		if err := c.updateGroupRecord(ctx, key, func(d map[string]string) bool { return recordGPUFault(d, id, onFaultyGPU(cause)) }); err != nil && !apierrors.IsNotFound(err) {
 			log.WithError(err).Warn("namespace restore: cannot update the record")
 		}
-	case c.failedRestoreBlocks(ctx, key, id, cause, log):
+	case c.failedRestoreBlocks(ctx, key, id, cause, c.a.podsFailureEvidence(ctx, []*corev1.Pod{pod}, log), log):
 		log.WithError(cause).Error("namespace restore failed after it ran; the capture is blocked")
 	default:
 		log.WithError(cause).Error("namespace restore failed after it ran; its capture was verified and has failures to spare")

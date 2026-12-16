@@ -50,7 +50,7 @@ func newNSAttemptBed(t *testing.T, body string) *nsAttemptBed {
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
-		http.Error(w, body, http.StatusInternalServerError)
+		writeFailure(w, http.StatusInternalServerError, testQuiesceFailure(body))
 	}))
 	t.Cleanup(srv.Close)
 	u, err := url.Parse(srv.URL)

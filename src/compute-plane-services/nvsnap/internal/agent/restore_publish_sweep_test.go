@@ -1177,6 +1177,14 @@ func recordChanged(before, after map[string]string) []string {
 		out = append(out, fmt.Sprintf("more than one counter added to: %v", undoCounters))
 	}
 	for k, v := range after {
+		// A counted failure may include the corresponding bounded
+		// diagnostic. It must not update restore history or verification.
+		if k == groupRestoreEvidenceKey && added == 1 && v != "" {
+			var e gpushareEvidence
+			if decodeReport([]byte(v), &e) == nil && !e.Pod.IsZero() {
+				continue
+			}
+		}
 		if before[k] != v && !undoField(k) && !slices.Contains(undoCounters, k) {
 			out = append(out, fmt.Sprintf("%s: %q -> %q", k, before[k], v))
 		}

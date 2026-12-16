@@ -25,6 +25,8 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
+
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
 )
 
 // groupRestoreHarness serves a stub agent for every target node: ensure-local
@@ -36,8 +38,9 @@ type groupRestoreHarness struct {
 	srv      *httptest.Server
 	ckpts    map[string]*CheckpointMetadata
 	failCkpt string
-	// failText is failCkpt's restore error (default: CRIU's).
-	failText string
+	// failErr is failCkpt's restore error (default: CRIU's), replied as
+	// the agent replies it (writeRestoreFailure).
+	failErr error
 	// failOther fails more checkpoints, each with its error.
 	failOther map[string]string
 	// spans are the checkpoints' restore-span-ms on their nodes.
@@ -120,15 +123,15 @@ func (h *groupRestoreHarness) restore(w http.ResponseWriter, r *http.Request) {
 	h.requests = append(h.requests, req)
 	h.mu.Unlock()
 	if text, ok := h.failOther[req.CheckpointID]; ok {
-		http.Error(w, "restore failed: "+text, http.StatusInternalServerError)
+		writeRestoreFailure(w, errors.New("restore failed: "+text))
 		return
 	}
 	if req.CheckpointID == h.failCkpt {
-		text := h.failText
-		if text == "" {
-			text = "criu-v2 restore: exit status 1"
+		err := h.failErr
+		if err == nil {
+			err = &toolError{Tool: "criu", Step: "restore", Code: sig("CRIU_RESTORE_FAILED"), Exit: 1, err: errors.New("exit status 1")}
 		}
-		http.Error(w, "restore failed: "+text, http.StatusInternalServerError)
+		writeRestoreFailure(w, fmt.Errorf("restore failed: %w", err))
 		return
 	}
 	// The placeholder's work volume.
@@ -188,7 +191,7 @@ func (h *groupRestoreHarness) restore(w http.ResponseWriter, r *http.Request) {
 	}
 	// The rank's real wait (restoreV2's awaitOpen).
 	if err := sess.awaitOpenRestored(r.Context(), watch, func() error { return nil }, quietFabricLog()); err != nil {
-		http.Error(w, "restore failed: "+err.Error(), http.StatusInternalServerError)
+		writeRestoreFailure(w, fmt.Errorf("restore failed: %w", err))
 		return
 	}
 	_ = json.NewEncoder(w).Encode(&RestoreResult{NewPodName: req.PlaceholderPodName})
@@ -413,7 +416,7 @@ func TestGroupRestore_NIXLNodeRefusalWithACompanion(t *testing.T) {
 	}
 	h := newGroupRestoreHarness(t, ckpts)
 	h.failCkpt = "c0"
-	h.failText = fmt.Errorf("%w: %w", errCheckpointUnavailable, errNIXLResumeUnavailable).Error()
+	h.failErr = fmt.Errorf("%w: %w", errNIXLResumeUnavailable, errCheckpointUnavailable)
 	groupRestoreCluster(t, h, map[string]string{"new-0": "10.1.0.10", "etcd": "10.1.0.15"})
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
@@ -658,7 +661,7 @@ func learnedSpanForANewRank(t *testing.T, c0Span string, want time.Duration) {
 func TestGroupRestore_NIXLResumeUnavailableIsNotRun(t *testing.T) {
 	h := newGroupRestoreHarness(t, groupCkpts())
 	h.failCkpt = "c1"
-	h.failText = fmt.Errorf("%w: %w", errCheckpointUnavailable, errNIXLResumeUnavailable).Error()
+	h.failErr = fmt.Errorf("%w: %w", errNIXLResumeUnavailable, errCheckpointUnavailable)
 	kc := groupRestoreCluster(t, h, map[string]string{"new-0": "10.1.0.10", "new-1": "10.1.0.11"})
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
@@ -678,7 +681,7 @@ func TestGroupRestore_NIXLResumeUnavailableIsNotRun(t *testing.T) {
 func TestGroupRestore_NIXLNodeRefusalReachesTheRecordAsOne(t *testing.T) {
 	h := newGroupRestoreHarness(t, groupCkpts())
 	h.failCkpt = "c1"
-	h.failText = fmt.Errorf("%w: %w", errCheckpointUnavailable, errNIXLResumeUnavailable).Error()
+	h.failErr = fmt.Errorf("%w: %w", errNIXLResumeUnavailable, errCheckpointUnavailable)
 	groupRestoreCluster(t, h, map[string]string{"new-0": "10.1.0.10", "new-1": "10.1.0.11"})
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
@@ -708,7 +711,7 @@ func TestGroupRestore_NIXLRefusalDoesNotMaskAnotherFailure(t *testing.T) {
 	}
 	h := newGroupRestoreHarness(t, ckpts)
 	h.failCkpt = "c1"
-	h.failText = fmt.Errorf("%w: %w", errCheckpointUnavailable, errNIXLResumeUnavailable).Error()
+	h.failErr = fmt.Errorf("%w: %w", errNIXLResumeUnavailable, errCheckpointUnavailable)
 	h.failOther = map[string]string{"c2": "criu-v2 restore: exit status 1"}
 	groupRestoreCluster(t, h, map[string]string{"new-0": "10.1.0.10", "new-1": "10.1.0.11", "new-2": "10.1.0.12"})
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
@@ -840,15 +843,15 @@ func TestGroupRestore_ExitDuringTheHoldAbortsTheGroup(t *testing.T) {
 	if err == nil {
 		t.Fatal("group restore succeeded with a rank's tree gone")
 	}
-	byPod := map[string]string{}
+	byPod := map[string]report.Code{}
 	for _, m := range res.Members {
-		byPod[m.Pod] = m.Error
+		byPod[m.Pod] = m.Failure.Code
 	}
-	if e := byPod["llm/new-1"]; !strings.Contains(e, "exited after resume") || !strings.Contains(e, "during the hold") {
-		t.Errorf("exiting rank: %q, want its exit during the hold", e)
+	if code := byPod["llm/new-1"]; code != codeExitDuringHold || !report.HasCode(err, codeExitDuringHold) {
+		t.Errorf("exiting rank: %v, want its exit during the hold in the peer reply and the group failure", code)
 	}
-	if e := byPod["llm/new-0"]; !strings.Contains(e, "aborted") {
-		t.Errorf("other rank: %q, want aborted", e)
+	if code := byPod["llm/new-0"]; code != codeGroupAborted {
+		t.Errorf("other rank: %v, want aborted", code)
 	}
 	if res.Fabric.Unlocked {
 		t.Error("the group was unlocked")

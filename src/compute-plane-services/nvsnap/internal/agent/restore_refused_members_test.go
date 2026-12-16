@@ -4,6 +4,8 @@
 package agent
 
 import (
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
+
 	"context"
 	"testing"
 
@@ -24,7 +26,7 @@ func TestRestoreGroup_EveryMemberRefusedIsAFailure(t *testing.T) {
 	if got == nil {
 		t.Fatal("the restore never ran")
 	}
-	ms := []GroupRestoreMemberResult{{Pod: "kimi-0", Error: errNotPlaceholder.Error()}, {Pod: "kimi-1", Error: errNotPlaceholder.Error()}}
+	ms := []GroupRestoreMemberResult{{Pod: "kimi-0", Failure: report.FailureOf(errNotPlaceholder, codeRestoreFailed)}, {Pod: "kimi-1", Failure: report.FailureOf(errNotPlaceholder, codeRestoreFailed)}}
 	if refusalCountsAsRestored(*got, ms) {
 		t.Errorf("a group restore (restoreGroup's request) whose every member refused as a non-placeholder counts as restored")
 	}

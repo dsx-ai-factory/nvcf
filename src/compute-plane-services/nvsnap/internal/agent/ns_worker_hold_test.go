@@ -231,11 +231,10 @@ func TestNSStructuralRefusalTriedAgainWhenWhatDecidedItChanges(t *testing.T) {
 		t.Fatal("nothing changed, and the structural refusal did not hold")
 	}
 	for name, change := range map[string]func(){
-		"nixlPause on":   func() { a.config.Webhook.NIXLPause = true },
-		"gpushareIBV on": func() { a.config.Webhook.GPUShareIBV = true },
-		"another agent":  func() { build = "agent-2" },
+		"nixlPause on":  func() { a.config.Webhook.NIXLPause = true },
+		"another agent": func() { build = "agent-2" },
 	} {
-		a.config.Webhook.NIXLPause, a.config.Webhook.GPUShareIBV, build = false, false, "agent-1"
+		a.config.Webhook.NIXLPause, build = false, "agent-1"
 		change()
 		if why := blocks(); why != "" {
 			t.Errorf("%s: still refused: %s", name, why)

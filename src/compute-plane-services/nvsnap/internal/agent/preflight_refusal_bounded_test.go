@@ -4,6 +4,8 @@
 package agent
 
 import (
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
+
 	"context"
 	"errors"
 	"maps"
@@ -103,7 +105,7 @@ func TestRefusalUnderAnUnknownBundleIsSettled(t *testing.T) {
 	}
 	c := &criuAutoRestorer{a: a}
 	ctx := context.Background()
-	if err := c.recordRefusal(ctx, key, "", 0, []string{"cache://cfg"}, 1, leaderIn(pfrOld), pfrOldUID, "preflight: kv-0: MPTCP",
+	if err := c.recordRefusal(ctx, key, "", 0, []string{"cache://cfg"}, 1, leaderIn(pfrOld), pfrOldUID, report.Msg("preflight: kv-0: MPTCP"),
 		logrus.NewEntry(logrus.New())); err != nil {
 		t.Fatal(err)
 	}
@@ -178,7 +180,7 @@ func TestRefusalStaleWriterKeepsTheNewOwnersRecord(t *testing.T) {
 		})
 		log := logrus.NewEntry(logrus.New())
 		refuse := func() error {
-			return c.recordRefusal(context.Background(), key, "", 0, []string{"cache://cfg"}, 1, leaderIn(pfrNew), pfrNewUID, "preflight: stale", log)
+			return c.recordRefusal(context.Background(), key, "", 0, []string{"cache://cfg"}, 1, leaderIn(pfrNew), pfrNewUID, report.Msg("preflight: stale"), log)
 		}
 		err := refuse()
 		if !raced {

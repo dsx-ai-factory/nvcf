@@ -137,6 +137,15 @@
   },
   {
    "op": "add",
+   "path": "/spec/containers/0/volumeMounts/-",
+   "value": {
+    "name": "nvsnap-cachedir",
+    "mountPath": "/opt/nvsnap/hf_modules",
+    "subPath": "hf_modules"
+   }
+  },
+  {
+   "op": "add",
    "path": "/metadata/annotations/nvsnap.io~1capture-method",
    "value": "cachedir"
   },
@@ -199,7 +208,9 @@
      "--deadline",
      "900",
      "--links",
-     "/nvsnap-fallback-capture/nvsnap-cachedir.json"
+     "/nvsnap-fallback-capture/nvsnap-cachedir.json",
+     "--generation",
+     "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
     ],
     "resources": {
      "limits": {
@@ -347,6 +358,10 @@
     {
      "name": "LD_PRELOAD",
      "value": "/nvsnap/libnvsnap_gpushare.so"
+    },
+    {
+     "name": "NVSNAP_IBV_LIB",
+     "value": "/nvsnap/libnvsnap_ibv.so"
     }
    ]
   },
@@ -453,6 +468,15 @@
     "name": "nvsnap-cachedir",
     "mountPath": "/opt/nvsnap/model",
     "subPath": "model"
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/volumeMounts/-",
+   "value": {
+    "name": "nvsnap-cachedir",
+    "mountPath": "/opt/nvsnap/hf_modules",
+    "subPath": "hf_modules"
    }
   },
   {
@@ -604,6 +628,15 @@
   },
   {
    "op": "add",
+   "path": "/spec/containers/0/volumeMounts/-",
+   "value": {
+    "name": "nvsnap-cachedir",
+    "mountPath": "/opt/nvsnap/hf_modules",
+    "subPath": "hf_modules"
+   }
+  },
+  {
+   "op": "add",
    "path": "/metadata/annotations/nvsnap.io~1capture-method",
    "value": "cachedir"
   },
@@ -666,7 +699,9 @@
      "--deadline",
      "900",
      "--links",
-     "/nvsnap-fallback-capture/nvsnap-cachedir.json"
+     "/nvsnap-fallback-capture/nvsnap-cachedir.json",
+     "--generation",
+     "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
     ],
     "resources": {
      "limits": {
@@ -814,6 +849,10 @@
     {
      "name": "LD_PRELOAD",
      "value": "/nvsnap/libnvsnap_gpushare.so"
+    },
+    {
+     "name": "NVSNAP_IBV_LIB",
+     "value": "/nvsnap/libnvsnap_ibv.so"
     }
    ]
   },
@@ -920,6 +959,10 @@
     {
      "name": "LD_PRELOAD",
      "value": "/nvsnap/libnvsnap_gpushare.so"
+    },
+    {
+     "name": "NVSNAP_IBV_LIB",
+     "value": "/nvsnap/libnvsnap_ibv.so"
     }
    ]
   },
@@ -1030,6 +1073,15 @@
   },
   {
    "op": "add",
+   "path": "/spec/containers/0/volumeMounts/-",
+   "value": {
+    "name": "nvsnap-cachedir",
+    "mountPath": "/opt/nvsnap/hf_modules",
+    "subPath": "hf_modules"
+   }
+  },
+  {
+   "op": "add",
    "path": "/metadata/annotations/nvsnap.io~1capture-method",
    "value": "cachedir"
   },
@@ -1092,7 +1144,9 @@
      "--deadline",
      "900",
      "--links",
-     "/nvsnap-fallback-capture/nvsnap-cachedir.json"
+     "/nvsnap-fallback-capture/nvsnap-cachedir.json",
+     "--generation",
+     "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
     ],
     "resources": {
      "limits": {
@@ -1240,6 +1294,10 @@
     {
      "name": "LD_PRELOAD",
      "value": "/nvsnap/libnvsnap_gpushare.so"
+    },
+    {
+     "name": "NVSNAP_IBV_LIB",
+     "value": "/nvsnap/libnvsnap_ibv.so"
     }
    ]
   },
@@ -1360,6 +1418,15 @@
   },
   {
    "op": "add",
+   "path": "/spec/containers/0/volumeMounts/-",
+   "value": {
+    "name": "nvsnap-cachedir",
+    "mountPath": "/opt/nvsnap/hf_modules",
+    "subPath": "hf_modules"
+   }
+  },
+  {
+   "op": "add",
    "path": "/metadata/annotations/nvsnap.io~1capture-method",
    "value": "cachedir"
   },
@@ -1422,7 +1489,9 @@
      "--deadline",
      "900",
      "--links",
-     "/nvsnap-fallback-capture/nvsnap-cachedir.json"
+     "/nvsnap-fallback-capture/nvsnap-cachedir.json",
+     "--generation",
+     "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
     ],
     "resources": {
      "limits": {
@@ -1715,6 +1784,15 @@
   },
   {
    "op": "add",
+   "path": "/spec/containers/0/volumeMounts/-",
+   "value": {
+    "name": "nvsnap-cachedir",
+    "mountPath": "/opt/nvsnap/hf_modules",
+    "subPath": "hf_modules"
+   }
+  },
+  {
+   "op": "add",
    "path": "/metadata/annotations/nvsnap.io~1capture-method",
    "value": "cachedir"
   },
@@ -1834,6 +1912,14 @@
    "value": {
     "name": "LD_PRELOAD",
     "value": "/nvsnap/libnvsnap_gpushare.so"
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/env/-",
+   "value": {
+    "name": "NVSNAP_IBV_LIB",
+    "value": "/nvsnap/libnvsnap_ibv.so"
    }
   },
   {
@@ -2048,6 +2134,15 @@
     "name": "nvsnap-cachedir",
     "mountPath": "/opt/nvsnap/model",
     "subPath": "model"
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/volumeMounts/-",
+   "value": {
+    "name": "nvsnap-cachedir",
+    "mountPath": "/opt/nvsnap/hf_modules",
+    "subPath": "hf_modules"
    }
   },
   {
@@ -2293,6 +2388,15 @@
   },
   {
    "op": "add",
+   "path": "/spec/containers/0/volumeMounts/-",
+   "value": {
+    "name": "nvsnap-cachedir",
+    "mountPath": "/opt/nvsnap/hf_modules",
+    "subPath": "hf_modules"
+   }
+  },
+  {
+   "op": "add",
    "path": "/metadata/annotations/nvsnap.io~1capture-method",
    "value": "cachedir"
   },
@@ -2350,7 +2454,9 @@
      "--deadline",
      "900",
      "--links",
-     "/nvsnap-fallback-capture/nvsnap-cachedir.json"
+     "/nvsnap-fallback-capture/nvsnap-cachedir.json",
+     "--generation",
+     "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
     ],
     "resources": {
      "limits": {
@@ -2510,6 +2616,14 @@
    "value": {
     "name": "LD_PRELOAD",
     "value": "/nvsnap/libnvsnap_gpushare.so"
+   }
+  },
+  {
+   "op": "add",
+   "path": "/spec/containers/0/env/-",
+   "value": {
+    "name": "NVSNAP_IBV_LIB",
+    "value": "/nvsnap/libnvsnap_ibv.so"
    }
   },
   {
@@ -2728,6 +2842,15 @@
   },
   {
    "op": "add",
+   "path": "/spec/containers/0/volumeMounts/-",
+   "value": {
+    "name": "nvsnap-cachedir",
+    "mountPath": "/opt/nvsnap/hf_modules",
+    "subPath": "hf_modules"
+   }
+  },
+  {
+   "op": "add",
    "path": "/metadata/annotations/nvsnap.io~1capture-method",
    "value": "cachedir"
   },
@@ -2785,7 +2908,9 @@
      "--deadline",
      "900",
      "--links",
-     "/nvsnap-fallback-capture/nvsnap-cachedir.json"
+     "/nvsnap-fallback-capture/nvsnap-cachedir.json",
+     "--generation",
+     "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
     ],
     "resources": {
      "limits": {
@@ -2944,6 +3069,10 @@
     {
      "name": "LD_PRELOAD",
      "value": "/nvsnap/libnvsnap_gpushare.so"
+    },
+    {
+     "name": "NVSNAP_IBV_LIB",
+     "value": "/nvsnap/libnvsnap_ibv.so"
     }
    ]
   },
@@ -3055,6 +3184,10 @@
     {
      "name": "LD_PRELOAD",
      "value": "/nvsnap/libnvsnap_gpushare.so"
+    },
+    {
+     "name": "NVSNAP_IBV_LIB",
+     "value": "/nvsnap/libnvsnap_ibv.so"
     }
    ]
   },
@@ -3222,6 +3355,15 @@
   },
   {
    "op": "add",
+   "path": "/spec/containers/0/volumeMounts/-",
+   "value": {
+    "name": "nvsnap-cachedir",
+    "mountPath": "/opt/nvsnap/hf_modules",
+    "subPath": "hf_modules"
+   }
+  },
+  {
+   "op": "add",
    "path": "/metadata/annotations/nvsnap.io~1capture-method",
    "value": "cachedir"
   },
@@ -3284,7 +3426,9 @@
      "--deadline",
      "900",
      "--links",
-     "/nvsnap-fallback-capture/nvsnap-cachedir.json"
+     "/nvsnap-fallback-capture/nvsnap-cachedir.json",
+     "--generation",
+     "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
     ],
     "resources": {
      "limits": {

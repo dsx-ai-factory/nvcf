@@ -6,6 +6,7 @@ package agent
 import (
 	"context"
 	"errors"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
 	"testing"
 	"time"
 
@@ -49,7 +50,7 @@ func TestRefusalAliasConvergesThroughALaterFallbackLeader(t *testing.T) {
 		return false, nil, nil
 	})
 	log := logrus.NewEntry(logrus.New())
-	err := c.recordRefusal(ctx, key, scope, drv, uris, 1, leader, "fn-uid", preflightRefusalPrefix+"etcd: MPTCP", log)
+	err := c.recordRefusal(ctx, key, scope, drv, uris, 1, leader, "fn-uid", report.Msg(preflightRefusalPrefix+"etcd: MPTCP"), log)
 	if !errors.Is(err, errRefusalAliasUnwritten) {
 		t.Fatalf("recordRefusal = %v, want the refusal written without the companion's alias", err)
 	}
@@ -99,7 +100,7 @@ func TestRefusalAliasRepairRetriesUntilWritten(t *testing.T) {
 		}
 		return false, nil, nil
 	})
-	_ = c.recordRefusal(ctx, key, scope, drv, uris, 1, leader, "fn-uid", preflightRefusalPrefix+"etcd: MPTCP", logrus.NewEntry(logrus.New()))
+	_ = c.recordRefusal(ctx, key, scope, drv, uris, 1, leader, "fn-uid", report.Msg(preflightRefusalPrefix+"etcd: MPTCP"), logrus.NewEntry(logrus.New()))
 	later := leader.DeepCopy()
 	later.Name, later.UID = "engine-0-later", types.UID("later-uid")
 	later.Annotations[webhook.FallbackReasonAnnotation] = criuGroupStateFailed
@@ -136,7 +137,7 @@ func TestRefusalAliasRepairLeavesAnotherRecordsAlias(t *testing.T) {
 		}
 		return false, nil, nil
 	})
-	_ = c.recordRefusal(ctx, key, scope, drv, uris, 1, leader, "fn-uid", preflightRefusalPrefix+"etcd: MPTCP", logrus.NewEntry(logrus.New()))
+	_ = c.recordRefusal(ctx, key, scope, drv, uris, 1, leader, "fn-uid", report.Msg(preflightRefusalPrefix+"etcd: MPTCP"), logrus.NewEntry(logrus.New()))
 	broken = false
 	cms := cs.CoreV1().ConfigMaps(a.criuFailedNamespace())
 	other := &corev1.ConfigMap{

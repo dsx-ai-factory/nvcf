@@ -48,6 +48,9 @@ func read(t *testing.T, p string) string {
 }
 
 func TestMain(m *testing.M) {
+	if args := os.Getenv(seedChildEnv); args != "" {
+		runSeedChild(args) // the seed in a child process: never returns
+	}
 	// Re-executed as the helper itself (a subprocess under a resource
 	// limit, main_eleventh_test.go).
 	if os.Getenv("NVSNAP_HELPER_AS_MAIN") == "1" {

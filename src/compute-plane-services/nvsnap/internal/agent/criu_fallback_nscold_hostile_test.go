@@ -17,6 +17,8 @@ package agent
 // identity (seedFor) is the plumbing the redesign changes.
 
 import (
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
+
 	"context"
 	"encoding/binary"
 	"errors"
@@ -359,7 +361,7 @@ func TestNSColdNameIsOneContent(t *testing.T) {
 			t.Fatal("no cold namespace capture")
 		}
 		// The configuration then gets a v1 reason.
-		c.recordRefusal(ctx, fnKey(t, a), fnScope(t, a), 0, []string{"cache://cfg"}, 1, ready(enginePod(0)), "fn-uid", "preflight: engine-0: MPTCP", logrus.NewEntry(logrus.New()))
+		c.recordRefusal(ctx, fnKey(t, a), fnScope(t, a), 0, []string{"cache://cfg"}, 1, ready(enginePod(0)), "fn-uid", report.Msg("preflight: engine-0: MPTCP"), logrus.NewEntry(logrus.New()))
 		fb, ok := a.criuFallbackFor(ctx, "fn", "cache://cfg", 0, "")
 		if !ok || fb.Reason == "" {
 			t.Fatalf("no v1 fallback: %+v %v", fb, ok)

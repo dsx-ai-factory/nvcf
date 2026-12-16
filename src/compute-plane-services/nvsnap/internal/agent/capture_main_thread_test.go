@@ -50,7 +50,7 @@ func TestContainerFindings_MainThreadExited(t *testing.T) {
 	if len(fs) != 1 || fs[0].Check != mainThreadCheck || fs[0].Severity != preflightBlock || !strings.Contains(fs[0].Detail, mainThreadExitedText) {
 		t.Fatalf("findings %+v, want one blocking %q finding", fs, mainThreadCheck)
 	}
-	if why := configurationRefusal(fs); why != "" {
+	if why := configurationRefusal(fs); !why.IsZero() {
 		t.Errorf("configuration refusal %q from a main-thread block, want none", why)
 	}
 }

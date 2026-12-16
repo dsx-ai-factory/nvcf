@@ -142,7 +142,7 @@ func (a *Agent) workerStateHandler(w http.ResponseWriter, r *http.Request) {
 	v := mux.Vars(r)
 	st, present, err := a.localWorkerState(r.Context(), v["namespace"], v["pod"], r.URL.Query().Get("container"))
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		failErr(w, http.StatusInternalServerError, err, codeInternal)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
@@ -164,7 +164,7 @@ func fetchWorkerState(ctx context.Context, base, ns, pod, c string) (nscapture.W
 	defer resp.Body.Close()
 	b, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 	if resp.StatusCode != http.StatusOK {
-		return nscapture.WorkerState{}, false, fmt.Errorf("%s: %s", resp.Status, strings.TrimSpace(string(b)))
+		return nscapture.WorkerState{}, false, peerBodyFailure(ctx, "worker-state", resp.StatusCode, b)
 	}
 	var out workerStateReply
 	if err := json.Unmarshal(b, &out); err != nil {

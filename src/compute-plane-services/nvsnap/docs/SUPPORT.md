@@ -39,7 +39,7 @@ caches are captured, and the engine starts again with them.
 | TensorRT-LLM disaggregated (its own KV transfer over UCX) | Refused when the transfer holds RDMA devices | |
 | SGLang | Not tested | |
 | ModelExpress | Not tested; refused in the same pod as NIXL | |
-| NCCL over InfiniBand or RoCE | On request | `webhook.gpushareIBV`, or `nvsnap.io/gpushare-ibv: "true"` per pod |
+| NCCL over InfiniBand or RoCE | Not tested | nothing: the webhook points NCCL at `libnvsnap_ibv.so` by default (`nvsnap.io/gpushare-ibv: "false"` opts a pod out) |
 | Any configuration checkpoint/restore cannot serve (a failed capture or restore, an engine that does not start under gpushare, drivers too old) | Works: falls back to cachedir, with the limits below | nothing |
 | A GPU pod of a namespace-captured function that starts cold although its function version has a record (refused, blocked, no restore session) | Falls back to cachedir (`fallback-reason=ns-cold`): only the four compile-cache variables, at `/nvsnap-compile-cache`. Seeded only when the pod's identity is known from its spec (`runAsUser` stated on both sides, or the same spec with a digest-pinned image) and only with files that identity could read in the source pod; otherwise it compiles cold. The model downloads again. CPU members start as before | nothing |
 

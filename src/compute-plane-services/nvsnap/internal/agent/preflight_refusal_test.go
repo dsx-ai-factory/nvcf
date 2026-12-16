@@ -20,6 +20,7 @@ import (
 	k8stesting "k8s.io/client-go/testing"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/modelvolume"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
 )
 
 // Two deployments of one function version: namespaces pfr-old and pfr-new
@@ -162,7 +163,7 @@ func TestPreflightRefusalSpendsNoAttempt(t *testing.T) {
 	c := &criuAutoRestorer{a: a}
 	ctx := context.Background()
 	log := logrus.NewEntry(logrus.New())
-	if err := c.recordRefusal(ctx, key, "", 0, []string{"cache://cfg"}, 1, leaderIn(pfrNew), pfrNewUID, "preflight: kv-0: MPTCP again", log); err != nil {
+	if err := c.recordRefusal(ctx, key, "", 0, []string{"cache://cfg"}, 1, leaderIn(pfrNew), pfrNewUID, report.Msg("preflight: kv-0: MPTCP again"), log); err != nil {
 		t.Fatal(err)
 	}
 	d := getRecord(t, a, criuGroupConfigMapName(key))
@@ -176,7 +177,7 @@ func TestPreflightRefusalSpendsNoAttempt(t *testing.T) {
 		}
 	}
 	// Bounded: the namespace just refused does not claim it again.
-	if err := c.recordRefusal(ctx, key, "", 0, []string{"cache://cfg"}, 1, leaderIn(pfrNew), pfrNewUID, "preflight: a third time", log); err != nil {
+	if err := c.recordRefusal(ctx, key, "", 0, []string{"cache://cfg"}, 1, leaderIn(pfrNew), pfrNewUID, report.Msg("preflight: a third time"), log); err != nil {
 		t.Fatal(err)
 	}
 	if again := getRecord(t, a, criuGroupConfigMapName(key)); again["reason"] != "preflight: kv-0: MPTCP again" {
@@ -195,7 +196,7 @@ func TestPreflightRefusalOfAnotherBundleIsKept(t *testing.T) {
 	old.Data[groupAgentBundleKey] = "older-bundle"
 	a, key := refusalAgent(t, old)
 	c := &criuAutoRestorer{a: a}
-	if err := c.recordRefusal(context.Background(), key, "", 0, []string{"cache://cfg"}, 1, leaderIn(pfrNew), pfrNewUID, "preflight: x",
+	if err := c.recordRefusal(context.Background(), key, "", 0, []string{"cache://cfg"}, 1, leaderIn(pfrNew), pfrNewUID, report.Msg("preflight: x"),
 		logrus.NewEntry(logrus.New())); err != nil {
 		t.Fatal(err)
 	}
@@ -231,7 +232,7 @@ func TestRecordRefusalLeavesNoClaimWhenAWriteFails(t *testing.T) {
 				}
 				return false, nil, nil
 			})
-			err := c.recordRefusal(context.Background(), key, "", 0, []string{"cache://cfg"}, 1, leaderIn(pfrNew), pfrNewUID, "preflight: kv-0: MPTCP again",
+			err := c.recordRefusal(context.Background(), key, "", 0, []string{"cache://cfg"}, 1, leaderIn(pfrNew), pfrNewUID, report.Msg("preflight: kv-0: MPTCP again"),
 				logrus.NewEntry(logrus.New()))
 			d := getRecord(t, a, name)
 			if d["state"] != criuGroupStateFailed {

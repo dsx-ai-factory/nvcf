@@ -49,8 +49,12 @@ func TestPeerNeverServesAnUnlistedPrivateFile(t *testing.T) {
 	if err := os.Symlink("secret", filepath.Join(tree, linked)); err != nil {
 		t.Fatal(err)
 	}
+	gen, err := cachedirGeneration(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
 	get := func(rel string) (int, string) {
-		r := httptest.NewRequest(http.MethodGet, "/v1/checkpoints/"+id+"/file?path="+url.QueryEscape(rel), nil)
+		r := httptest.NewRequest(http.MethodGet, "/v1/checkpoints/"+id+"/file?generation="+gen+"&path="+url.QueryEscape(rel), http.NoBody)
 		r = mux.SetURLVars(r, map[string]string{"id": id})
 		w := httptest.NewRecorder()
 		a.readCheckpointFileHandler(w, r)

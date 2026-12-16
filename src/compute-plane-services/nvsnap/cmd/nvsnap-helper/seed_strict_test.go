@@ -385,3 +385,30 @@ func TestStrictSeedLeavesOutDirectoriesTheTargetCannotEnter(t *testing.T) {
 		t.Errorf("seeded %v", got)
 	}
 }
+
+// A link in the destination must not let a retry remove another volume
+// or install a staged root in it.
+func TestStrictSeedRefusesLinkedDestination(t *testing.T) {
+	c := publishStrict(t, strictFiles, nil, nil, nil)
+	outside := t.TempDir()
+	put(t, filepath.Join(outside, "keep"), "outside")
+	dst := filepath.Join(t.TempDir(), "cache")
+	if err := os.Symlink(outside, dst); err != nil {
+		t.Fatal(err)
+	}
+	runStrict(t, strictArgs(c, dst))
+	if files := contents(t, outside); len(files) != 1 || files["keep"] != "outside" {
+		t.Error("strict seed changed files through a destination link")
+	}
+}
+
+// A missing --to must not turn the working directory into the cache.
+func TestStrictSeedRequiresDestination(t *testing.T) {
+	cwd := t.TempDir()
+	t.Chdir(cwd)
+	put(t, filepath.Join(cwd, "keep"), "untouched")
+	runStrict(t, []string{"seed", "--strict"})
+	if b, err := os.ReadFile("keep"); err != nil || string(b) != "untouched" {
+		t.Errorf("cleared the working directory: %v", err)
+	}
+}

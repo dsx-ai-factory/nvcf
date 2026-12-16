@@ -28,6 +28,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/nscapture"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 )
 
@@ -106,7 +107,7 @@ func (c *criuAutoRestorer) considerVerify(ctx context.Context, pod *corev1.Pod, 
 			return
 		}
 		log.Info("CRIU restore: the restored pods served; the capture's earlier failed restores are cleared")
-	case !verifying && nsRestore && why != "":
+	case !verifying && nsRestore && !why.IsZero():
 		// A namespace restore of a verified capture that never served:
 		// its session ends cold; the capture keeps its failure budget
 		// (endNamespaceRestore).
@@ -128,10 +129,10 @@ func (c *criuAutoRestorer) considerVerify(ctx context.Context, pod *corev1.Pod, 
 			return
 		}
 		log.WithField("servedFor", restoredServedFor.String()).Info("CRIU restore: the restored pods served; their capture is verified")
-		c.observeVerify(ctx, key, pod, cm.Data, true, "", log)
-	case why != "":
+		c.observeVerify(ctx, key, pod, cm.Data, true, report.Safe{}, log)
+	case !why.IsZero():
 		c.observeVerify(ctx, key, pod, cm.Data, false, why, log)
-		c.failRestored(ctx, pod, ref, fmt.Errorf("the restored engine never served: %s", why))
+		c.failRestored(ctx, pod, ref, report.New(codeNeverServed, report.Msg("the restored engine never served:"), why))
 	}
 }
 
@@ -151,11 +152,11 @@ func (c *criuAutoRestorer) sessionCompleted(ctx context.Context, key string, pod
 }
 
 // restoreServed reports whether every pod of uids among pods has been
-// Ready for restoredServedFor at now; else why its restore failed, or ""
+// Ready for restoredServedFor at now; else why its restore failed, or none
 // while it may still serve or while a pod of it is gone (deleted, not
 // failed: the capture stays to be verified by the namespace's next
 // restore).
-func restoreServed(pods []corev1.Pod, uids []types.UID, now time.Time) (served bool, failure string) {
+func restoreServed(pods []corev1.Pod, uids []types.UID, now time.Time) (served bool, failure report.Safe) {
 	byUID := make(map[types.UID]*corev1.Pod, len(pods))
 	for i := range pods {
 		byUID[pods[i].UID] = &pods[i]
@@ -164,7 +165,7 @@ func restoreServed(pods []corev1.Pod, uids []types.UID, now time.Time) (served b
 	// serve, which says nothing about the capture.
 	for _, uid := range uids {
 		if p := byUID[uid]; p == nil || p.DeletionTimestamp != nil {
-			return false, ""
+			return false, report.Safe{}
 		}
 	}
 	served = true
@@ -176,10 +177,11 @@ func restoreServed(pods []corev1.Pod, uids []types.UID, now time.Time) (served b
 		}
 		served = false
 		if at := restoredAt(p); !at.IsZero() && now.Sub(at.Time) >= restoredServeDeadline {
-			return false, fmt.Sprintf("pod %s was not Ready for %s within %s of its restore", p.Name, restoredServedFor, restoredServeDeadline)
+			return false, report.Join(report.Msg("pod"), report.Name(p.Name), report.Msg("was not Ready for"), report.Dur(restoredServedFor),
+				report.Msg("within"), report.Dur(restoredServeDeadline), report.Msg("of its restore"))
 		}
 	}
-	return served, ""
+	return served, report.Safe{}
 }
 
 // readySince returns when pod last became Ready, or zero when it is not.

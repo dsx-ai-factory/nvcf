@@ -12,6 +12,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
 	"strings"
 	"testing"
 	"time"
@@ -83,7 +84,7 @@ func TestRefusalRecordNearTheLimitPrunesOtherBundles(t *testing.T) {
 	a, key := refusalAgent(t, old)
 	sizeLimitKube(a.kubeClient.(*fake.Clientset))
 	c := &criuAutoRestorer{a: a}
-	err := c.recordRefusal(context.Background(), key, "", 0, []string{"cache://cfg"}, 1, leaderIn(pfrOld), pfrOldUID, preflightRefusalPrefix+"kv-0: MPTCP", logrus.NewEntry(logrus.New()))
+	err := c.recordRefusal(context.Background(), key, "", 0, []string{"cache://cfg"}, 1, leaderIn(pfrOld), pfrOldUID, report.Msg(preflightRefusalPrefix+"kv-0: MPTCP"), logrus.NewEntry(logrus.New()))
 	if err != nil {
 		t.Fatalf("recordRefusal = %v: a refusal near the limit cannot be written", err)
 	}
@@ -114,7 +115,7 @@ func TestRefusalRecordAtTheBoundFailsClosed(t *testing.T) {
 	var logs strings.Builder
 	lg := logrus.New()
 	lg.SetOutput(&logs)
-	err := c.recordRefusal(context.Background(), key, "", 0, []string{"cache://cfg"}, 1, leaderIn(pfrOld), pfrOldUID, preflightRefusalPrefix+"kv-0: MPTCP", logrus.NewEntry(lg))
+	err := c.recordRefusal(context.Background(), key, "", 0, []string{"cache://cfg"}, 1, leaderIn(pfrOld), pfrOldUID, report.Msg(preflightRefusalPrefix+"kv-0: MPTCP"), logrus.NewEntry(lg))
 	if err != nil && !errors.Is(err, errRefusalAliasUnwritten) {
 		t.Fatalf("recordRefusal = %v: the leader is never settled", err)
 	}
@@ -156,7 +157,7 @@ func TestRefusalRecordStaysBoundedUnderManyNamespaces(t *testing.T) {
 		if criuFallbackReason(d, time.Now(), a.currentBundle(), uid) != "" {
 			continue // falls back: never preflighted, nothing written
 		}
-		if err := c.recordRefusal(ctx, key, "", 0, []string{"cache://cfg"}, 1, leaderIn(ns), uid, preflightRefusalPrefix+"kv-0: MPTCP", logrus.NewEntry(logrus.New())); err != nil && !errors.Is(err, errRefusalAliasUnwritten) {
+		if err := c.recordRefusal(ctx, key, "", 0, []string{"cache://cfg"}, 1, leaderIn(ns), uid, report.Msg(preflightRefusalPrefix+"kv-0: MPTCP"), logrus.NewEntry(logrus.New())); err != nil && !errors.Is(err, errRefusalAliasUnwritten) {
 			t.Fatalf("namespace %d: recordRefusal = %v", i, err)
 		}
 	}
@@ -174,7 +175,7 @@ func TestRefusalRecordFullIsRetiredWhenIdle(t *testing.T) {
 	full := crowdedRefusal(7889, a.currentBundle())
 	a, key := refusalAgent(t, full)
 	c := &criuAutoRestorer{a: a}
-	err := c.recordRefusal(context.Background(), key, "", 0, []string{"cache://cfg"}, 1, leaderIn(pfrOld), pfrOldUID, preflightRefusalPrefix+"kv-0: MPTCP", logrus.NewEntry(logrus.New()))
+	err := c.recordRefusal(context.Background(), key, "", 0, []string{"cache://cfg"}, 1, leaderIn(pfrOld), pfrOldUID, report.Msg(preflightRefusalPrefix+"kv-0: MPTCP"), logrus.NewEntry(logrus.New()))
 	if err != nil && !errors.Is(err, errRefusalAliasUnwritten) {
 		t.Fatal(err)
 	}

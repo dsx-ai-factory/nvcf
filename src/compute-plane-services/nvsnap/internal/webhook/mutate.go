@@ -508,11 +508,6 @@ type Mutator struct {
 	// GPUShareByDefault puts every GPU pod under the gpushare library
 	// unless it is annotated nvsnap.io/gpushare: "false" (CRIU clusters).
 	GPUShareByDefault bool
-	// GPUShareIBVByDefault treats every pod under the gpushare library as
-	// annotated nvsnap.io/gpushare-ibv: "true" unless it is annotated
-	// "false", so that a workload whose NCCL uses RDMA can be captured
-	// without a change to its pods (chart webhook.gpushareIBV).
-	GPUShareIBVByDefault bool
 	// NIXLPause honors NIXLPauseAnnotation (the cluster's switch, chart
 	// webhook.nixlPause.enabled, off by default): an opted-in gpushare pod
 	// gets the env nixl-pause needs. Off, the annotation is ignored.
@@ -690,7 +685,33 @@ func (m *Mutator) admissionIdentityPatches(ctx context.Context, pod *corev1.Pod)
 // once (admission_plan.go). Returns nil patches (no error) when the pod
 // opts out (nvsnap.io/inject=false), mounts a volume it does not declare,
 // or its cold admission is empty.
+//
+// A patch that would make the pod invalid (patchedPodProblems: two
+// volumes of one name, two mounts at one path in a container) is an
+// error: the pod is admitted unchanged rather than refused by the API
+// server.
 func (m *Mutator) Mutate(ctx context.Context, pod *corev1.Pod) ([]PatchOp, error) {
+	if pod == nil {
+		return nil, nil
+	}
+	admitted := pod.DeepCopy()
+	patches, err := m.mutate(ctx, pod)
+	if err != nil || len(patches) == 0 {
+		return patches, err
+	}
+	if err := patchedPodProblems(admitted, patches); err != nil {
+		reason := metrics.PatchDroppedInvalidPod
+		if errors.Is(err, errPatchUnappliable) {
+			reason = metrics.PatchDroppedUnappliable
+		}
+		metrics.CountDroppedPatch(reason)
+		return nil, fmt.Errorf("webhook: the patch would make pod %s/%s invalid; not patching it: %w", pod.Namespace, pod.Name, err)
+	}
+	return patches, nil
+}
+
+// mutate is Mutate without the check of the patched pod.
+func (m *Mutator) mutate(ctx context.Context, pod *corev1.Pod) ([]PatchOp, error) {
 	if pod == nil {
 		return nil, nil
 	}
@@ -792,7 +813,7 @@ func (m *Mutator) Mutate(ctx context.Context, pod *corev1.Pod) ([]PatchOp, error
 		if isFallback {
 			return m.fallbackCacheDirPatches(pod, fallback)
 		}
-		return m.cacheDirCapturePatches(pod)
+		return m.cacheDirCapturePatches(ctx, pod)
 	}
 
 	// Namespace capture v2: a member admitted as its slot's restore
@@ -970,6 +991,13 @@ func (m *Mutator) Mutate(ctx context.Context, pod *corev1.Pod) ([]PatchOp, error
 			path = "l2-pvc-criu-skipped"
 			m.logger().WithField("hash", checkpointstore.ShortHash(hash)).
 				Debug("CRIU capture: L2 rox PVC not injected; agent restores criu-v2 via placeholder")
+		}
+		if errors.Is(l2err, errCachedirNotDecorated) {
+			// Refused, not unavailable: no other restore of the capture,
+			// the L1 mount at the cachedir included.
+			m.logger().WithError(l2err).WithFields(logrus.Fields{"hash": checkpointstore.ShortHash(hash), "pod": pod.Namespace + "/" + pod.Name}).
+				Info("cachedir restore refused; cold start")
+			return coldStart()
 		}
 		if l2err == nil && patches != nil {
 			patches = mergePatchPlan(append(injectPatches, patches...))

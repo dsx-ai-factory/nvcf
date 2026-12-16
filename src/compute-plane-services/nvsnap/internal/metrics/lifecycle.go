@@ -161,6 +161,17 @@ var (
 		Help:      "Webhook decisions for GPU pods of captured configurations, and why.",
 	}, []string{"decision", "reason"})
 
+	// PatchesDropped counts the webhook patches its own check of the
+	// patched pod refused (webhook.Mutate): the pod was admitted as it
+	// came, without the restore or the cachedir decoration it would have
+	// had. reason: "invalid-pod" (the patched pod breaks the API server's
+	// volume and mount rules) or "unappliable" (the patch does not apply).
+	PatchesDropped = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace: namespace,
+		Name:      "webhook_patches_dropped_total",
+		Help:      "Webhook patches dropped by the check of the patched pod; the pod was admitted unchanged.",
+	}, []string{"reason"})
+
 	// WebhookRequests counts the admission requests this agent's webhook
 	// answered, by HTTP status, and WebhookSeconds their time. Against the
 	// API server's own count of its calls, a gap is calls that never
@@ -400,7 +411,7 @@ var lifecycleCollectors = []prometheus.Collector{
 	RestoreOutcomes, RestorePhaseSeconds, RestoreFetches, RestoreFetchSeconds,
 	PodReadySeconds, PodStartSeconds, TeardownOutcomes, TeardownSeconds,
 	CaptureRecords, CaptureRecordOldestSeconds, CaptureRecordsUnrestored, InventoryLeader, InventoryScanTimestamp,
-	Admissions, WebhookRequests, WebhookSeconds, GPUProbes, BuildInfo,
+	Admissions, PatchesDropped, WebhookRequests, WebhookSeconds, GPUProbes, BuildInfo,
 	ModelCacheInits, ModelCacheOps, ModelCacheBytes, ModelCacheSourceInits, ModelCacheSourceBytes,
 	RecordsRetired, NamespaceCaptureHoldModes,
 	RestoredWatchWrites, RestoredWatchRemovals, RestoredWatchEntries,
@@ -477,6 +488,13 @@ const (
 	ResumeStalledText = "the workload stopped making progress after resume"
 )
 
+// FDIdentityText is in the GPU tool's refusal when the workload's process
+// may not call kcmp (a seccomp profile denies it), so gpushare cannot tell
+// NCCL's RDMA files or its exported memory fds from other files at the same
+// numbers (docker/agent/gpushare/gpushare.c, FD_IDENTITY_TEXT). The capture
+// is refused before anything is released; the workload runs on uncaptured.
+const FDIdentityText = "fd-identity-unavailable"
+
 // BundleUnavailableText starts the error of a restore that cannot run
 // because no node has the bundle version its checkpoint recorded (lower
 // case, as Reason matches it).
@@ -508,6 +526,8 @@ func Reason(text string) string {
 		return "host_memory"
 	case strings.Contains(t, ResumeStalledText):
 		return "resume_stalled"
+	case strings.Contains(t, FDIdentityText), strings.Contains(t, "gpushare_fd_identity"):
+		return "fd_identity"
 	case strings.Contains(t, "mptcp"):
 		return "mptcp"
 	case strings.Contains(t, "no nvsnap agent"):
@@ -618,6 +638,17 @@ func ObserveTeardown(outcome, gpu string, ranks int, d time.Duration) {
 // CountAdmission counts a webhook decision.
 func CountAdmission(decision, reason string) {
 	count("admissions", Admissions, decision, reason)
+}
+
+// Reasons a webhook patch is dropped (PatchesDropped).
+const (
+	PatchDroppedInvalidPod  = "invalid-pod"
+	PatchDroppedUnappliable = "unappliable"
+)
+
+// CountDroppedPatch counts a webhook patch dropped for reason.
+func CountDroppedPatch(reason string) {
+	count("webhook_patches_dropped", PatchesDropped, reason)
 }
 
 // ObserveGPUProbe counts the probe of one GPU.

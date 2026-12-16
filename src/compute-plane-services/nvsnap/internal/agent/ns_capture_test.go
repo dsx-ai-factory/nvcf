@@ -26,6 +26,7 @@ import (
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/capturehold"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/nscapture"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 )
 
@@ -282,7 +283,7 @@ func TestNamespaceRestoreRefusalIsAFailure(t *testing.T) {
 	if len(req.Members) != 2 || req.minMembers != 1 || !req.KeepFailedPods || req.ServiceAddrs != "a=b" || !req.Members[1].ReservePIDs {
 		t.Fatalf("request = %+v", req)
 	}
-	refused := GroupRestoreMemberResult{Error: "restore: criu-v2: target pod is running a GPU workload (pid 7): " + errNotPlaceholder.Error()}
+	refused := GroupRestoreMemberResult{Failure: report.FailureOf(errNotPlaceholder, codeRestoreFailed)}
 	all := []GroupRestoreMemberResult{refused, refused}
 	if refusalCountsAsRestored(req, all) {
 		t.Error("a namespace restore must fail when every placeholder refuses: a sidecar's GPU process is not the restored engine")
@@ -806,7 +807,7 @@ func TestEndCapture(t *testing.T) {
 		{"failed", criuGroupStateFailed, "s1", false},
 	} {
 		d := map[string]string{"state": tc.state, nsClaimKey: tc.claim, "captures": "1"}
-		if got := endCapture(d, "s1", "no session"); got != tc.ended {
+		if got := endCapture(d, "s1", report.Msg("no session")); got != tc.ended {
 			t.Errorf("%s: ended %v", tc.name, got)
 		}
 		if tc.ended && (d["state"] != criuGroupStateRestoreFailed || d["reason"] != "no session" || !criuGroupRecaptures(d, time.Now(), "b")) {

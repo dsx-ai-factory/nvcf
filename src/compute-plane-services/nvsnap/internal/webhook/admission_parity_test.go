@@ -63,7 +63,6 @@ func realShape(t *testing.T) nsShape {
 func productionMutator(m *Mutator) *Mutator {
 	m.CRIUCapture = true
 	m.GPUShareByDefault = true
-	m.GPUShareIBVByDefault = true
 	m.GPUShareHostRoot = "/var/lib/containerd/nvsnap-checkpoints/gpushare-pods"
 	m.BundleID = "bundle-1"
 	m.CaptureLivenessBudget = 300
@@ -188,7 +187,7 @@ var placeholderMechanics = []struct {
 	{regexp.MustCompile(`^/spec/containers/RESTORED/volumeMounts/nvsnap-(criu-checkpoints|restore-work)$`), "the checkpoint's images and the restore's work directory"},
 	{regexp.MustCompile(`^/spec/volumes/nvsnap-gpushare-store$`), "the checkpoint's chunk store, read-only, not the pod's own empty one"},
 	{regexp.MustCompile(`^/spec/containers/RESTORED/volumeMounts/nvsnap-gpushare-store$`), "the checkpoint's chunk store, read-only, not the pod's own empty one"},
-	{regexp.MustCompile(`^/spec/containers/RESTORED/env/(LD_PRELOAD|NCCL_IBVERBS_LIB|NVSNAP_GPUSHARE_FABRIC|NVSNAP_POD_UID)$`),
+	{regexp.MustCompile(`^/spec/containers/RESTORED/env/(LD_PRELOAD|NCCL_IBVERBS_LIB|NVSNAP_IBV_LIB|NVSNAP_GPUSHARE_FABRIC|NVSNAP_POD_UID)$`),
 		"the restored process keeps the gpushare env it was captured with; one started cold in place runs without the library, which would otherwise write into the checkpoint's store"},
 	{regexp.MustCompile(`^/spec/volumes/nvsnap-criu-bundle$`), "the bundle version the checkpoint recorded, on the capture's node, not the companion directory of the current one"},
 	{regexp.MustCompile(`^/spec/(volumes|containers/RESTORED/volumeMounts)/nvsnap-helper$`), "nvsnap-idle runs from the helper"},

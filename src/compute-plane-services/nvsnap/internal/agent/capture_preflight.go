@@ -46,6 +46,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/modelvolume"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/rootfsonly"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 )
@@ -68,7 +69,7 @@ type PreflightFinding struct {
 	Severity  string `json:"severity"`
 	Check     string `json:"check"`
 	Detail    string `json:"detail"`
-	// PID is the process an RDMA finding is about (host numbering).
+	// PID is the process an RDMA or socket finding is about (host numbering).
 	PID int `json:"pid,omitempty"`
 	// Node, DiskBytes and DiskRoom are a disk finding's node, the bytes the
 	// member's capture writes there and the room the node has
@@ -104,7 +105,9 @@ func blocking(fs []PreflightFinding) []PreflightFinding {
 // preflightRefusalPrefix starts the reason of every refusal
 // configurationRefusal makes: how a record tells a refusal (nothing was
 // frozen) from a capture that failed (isRefusal).
-const preflightRefusalPrefix = "preflight: "
+const preflightRefusalPrefix = preflightRefusalWord + " "
+
+const preflightRefusalWord = "preflight:"
 
 // configurationRefusal is why the blocking findings fs refuse every
 // capture of the configuration, not only of this instance; "" when they
@@ -115,18 +118,21 @@ const preflightRefusalPrefix = "preflight: "
 // companion in (liveness), a process seen while it exits
 // (mainThreadExited: a sample of the process's state, never proof about
 // the configuration).
-func configurationRefusal(fs []PreflightFinding) string {
-	var why []string
+func configurationRefusal(fs []PreflightFinding) report.Safe {
+	var why []report.Safe
 	for _, f := range fs {
 		if f.Severity == preflightBlock && f.Check == "socket" {
-			why = append(why, f.Pod+": "+f.Detail)
+			why = append(why, report.Join(report.Msg("process"), report.Int(f.PID), report.Msg("in"), report.Name(f.Pod), report.Msg(mptcpRefusal)))
 		}
 	}
 	if len(why) == 0 {
-		return ""
+		return report.Safe{}
 	}
-	return preflightRefusalPrefix + strings.Join(why, "; ")
+	return report.Join(report.Msg(preflightRefusalWord), report.List(why...))
 }
+
+// mptcpRefusal is what a refusal says of a process holding MPTCP sockets.
+const mptcpRefusal = "holds MPTCP sockets: a checkpoint cannot save them; a Go program opens them by default since Go 1.24 (GODEBUG=multipathtcp=0 turns that off)"
 
 // podPreflight is the spec checks of member pod, whose container is
 // dumped; rank marks a GPU rank.
@@ -363,10 +369,8 @@ func (s *socketScan) findings(procBase, pod, container string) []PreflightFindin
 	sort.Ints(pids)
 	var fs []PreflightFinding
 	for _, pid := range pids {
-		comm, _ := os.ReadFile(filepath.Join(procBase, strconv.Itoa(pid), "comm"))
-		fs = append(fs, PreflightFinding{Pod: pod, Container: container, Severity: preflightBlock, Check: "socket",
-			Detail: fmt.Sprintf("process %d (%s) holds MPTCP sockets (%s): a checkpoint cannot save them; a Go program opens them by default since Go 1.24 (GODEBUG=multipathtcp=0 turns that off)",
-				pid, strings.TrimSpace(string(comm)), strings.Join(s.mptcp[pid], ", "))})
+		fs = append(fs, PreflightFinding{Pod: pod, Container: container, Severity: preflightBlock, Check: "socket", PID: pid,
+			Detail: fmt.Sprintf("process %d %s (%s)", pid, mptcpRefusal, strings.Join(s.mptcp[pid], ", "))})
 	}
 	if s.checked == 0 && s.err != nil {
 		fs = append(fs, PreflightFinding{Pod: pod, Container: container, Severity: preflightWarn, Check: "socket",
@@ -411,8 +415,8 @@ func rdmaDevices(procBase string, pid int) []string {
 	return devs
 }
 
-// ibvLibName is the verbs library a pod annotated nvsnap.io/gpushare-ibv
-// gives NCCL (webhook GPUShareIBVLibPath).
+// ibvLibName is the verbs library the webhook gives NCCL in pods under the
+// gpushare library (webhook GPUShareIBVLibPath).
 const ibvLibName = "libnvsnap_ibv.so"
 
 // mapsIBVLib reports whether process pid has libnvsnap_ibv.so loaded.
@@ -442,6 +446,61 @@ func netPlugin(procBase string, pid int) string {
 		}
 	}
 	return ""
+}
+
+// maxEnvironBytes bounds the read of a process's environment.
+const maxEnvironBytes = 1 << 20
+
+// ownIBVerbsLib returns the NCCL_IBVERBS_LIB process pid started with when
+// it names a library other than libnvsnap_ibv.so: the workload's own (its
+// image set it; the preloaded library never sets it, gpushare.c
+// ibv_redirect). "" when it names none or the environment cannot be
+// read. /proc/<pid>/environ is the environment the process was started
+// with, as the image and the pod gave it.
+func ownIBVerbsLib(procBase string, pid int) string {
+	f, err := os.Open(filepath.Join(procBase, strconv.Itoa(pid), "environ"))
+	if err != nil {
+		return ""
+	}
+	defer func() { _ = f.Close() }()
+	b, err := io.ReadAll(io.LimitReader(f, maxEnvironBytes))
+	if err != nil {
+		return ""
+	}
+	// A read that stopped at the limit may end inside an entry: only
+	// NUL-terminated entries are whole (a cut value would name a library
+	// that is not the one the process uses).
+	if len(b) == maxEnvironBytes {
+		if i := strings.LastIndexByte(string(b), 0); i >= 0 {
+			b = b[:i+1]
+		} else {
+			b = nil
+		}
+	}
+	const key = "NCCL_IBVERBS_LIB="
+	for _, kv := range strings.Split(string(b), "\x00") {
+		if v, ok := strings.CutPrefix(kv, key); ok {
+			if filepath.Base(v) == ibvLibName {
+				return ""
+			}
+			return v
+		}
+	}
+	return ""
+}
+
+// maxDetailLibBytes bounds a library path quoted in a finding's detail:
+// the host's response for a container is read with a limit, and an exec
+// string may be 128 KiB.
+const maxDetailLibBytes = 256
+
+// detailLib is lib as a finding quotes it: whole up to maxDetailLibBytes,
+// else its first bytes and how long it is.
+func detailLib(lib string) string {
+	if len(lib) <= maxDetailLibBytes {
+		return lib
+	}
+	return fmt.Sprintf("%s... (%d bytes)", strings.ToValidUTF8(lib[:maxDetailLibBytes], ""), len(lib))
 }
 
 // rdmaFindings blocks the capture of a container whose processes hold
@@ -475,9 +534,13 @@ func rdmaFindings(procBase, pod, container string, rdma map[int][]string) []Pref
 					pid, strings.TrimSpace(string(comm)), strings.Join(rdma[pid], ", "), ibvLibName, plugin)})
 			continue
 		}
+		detail := fmt.Sprintf("process %d (%s) holds RDMA devices %s: a checkpoint cannot save RDMA state (checkpoint-restore/criu#267); the workload has to release them before it is captured",
+			pid, strings.TrimSpace(string(comm)), strings.Join(rdma[pid], ", "))
+		if lib := ownIBVerbsLib(procBase, pid); lib != "" {
+			detail += fmt.Sprintf("; its NCCL_IBVERBS_LIB names %s, the workload's own verbs library, which nvsnap does not replace with %s", detailLib(lib), ibvLibName)
+		}
 		fs = append(fs, PreflightFinding{Pod: pod, Container: container, Severity: preflightBlock, Check: "rdma", PID: pid,
-			Detail: fmt.Sprintf("process %d (%s) holds RDMA devices %s: a checkpoint cannot save RDMA state (checkpoint-restore/criu#267); the workload has to release them before it is captured",
-				pid, strings.TrimSpace(string(comm)), strings.Join(rdma[pid], ", "))})
+			Detail: detail})
 	}
 	return fs
 }
@@ -1091,9 +1154,9 @@ func (a *Agent) fetchHostPreflight(ctx context.Context, pod *corev1.Pod, contain
 		return nil, err
 	}
 	defer func() { _ = resp.Body.Close() }()
-	b, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	b, _ := io.ReadAll(io.LimitReader(resp.Body, peerBodyLimit(resp)))
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("%s: %s", resp.Status, strings.TrimSpace(string(b)))
+		return nil, peerBodyFailure(ctx, "preflight", resp.StatusCode, b)
 	}
 	var fs []PreflightFinding
 	if err := json.Unmarshal(b, &fs); err != nil {
@@ -1107,7 +1170,7 @@ func (a *Agent) podPreflightHandler(w http.ResponseWriter, r *http.Request) {
 	v := mux.Vars(r)
 	fs, err := hostPreflightOf(a, r.Context(), v["namespace"], v["pod"], r.URL.Query().Get("container"))
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusNotFound)
+		failErr(w, http.StatusNotFound, err, codeNotFound)
 		return
 	}
 	// Only a capture's own preflight asks this node to make room for it
@@ -1127,29 +1190,29 @@ func (a *Agent) instancePreflightHandler(w http.ResponseWriter, r *http.Request)
 	log := a.log.WithFields(logrus.Fields{"pod": v["namespace"] + "/" + v["pod"], "op": "capture-preflight"})
 	leader, err := a.kubeClient.CoreV1().Pods(v["namespace"]).Get(ctx, v["pod"], metav1.GetOptions{})
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusNotFound)
+		failErr(w, http.StatusNotFound, err, codeNotFound)
 		return
 	}
 	o, size, ok := podRank(leader, modelvolume.CacheOrdinalAnnotation, modelvolume.CacheGroupSizeAnnotation)
 	if !ok || o != 0 {
-		http.Error(w, "the pod is not rank 0 of an instance", http.StatusBadRequest)
+		fail(w, http.StatusBadRequest, codeRequestInvalid, report.Msg("the pod is not rank 0 of an instance"))
 		return
 	}
 	pods, err := a.kubeClient.CoreV1().Pods(leader.Namespace).List(ctx, metav1.ListOptions{})
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		failErr(w, http.StatusInternalServerError, err, codeInternal)
 		return
 	}
 	ranks, err := instanceRanks(pods.Items, leader, size, modelvolume.CacheOrdinalAnnotation, modelvolume.CacheGroupSizeAnnotation, func(p *corev1.Pod) bool {
 		return p.Annotations[webhook.CRIURestoreAnnotation] == "" && rootfsonly.IsPodReady(p)
 	})
 	if err != nil {
-		http.Error(w, "the instance is not ready: "+err.Error(), http.StatusConflict)
+		writeFailure(w, http.StatusConflict, report.FailureOf(err, codeConflict))
 		return
 	}
 	companions, containers, err := a.discoverCompanions(ctx, ranks, log)
 	if err != nil {
-		http.Error(w, "a companion cannot be captured: "+err.Error(), http.StatusConflict)
+		writeFailure(w, http.StatusConflict, report.FailureOf(err, codeConflict))
 		return
 	}
 	rep := PreflightReport{Namespace: leader.Namespace, Findings: a.capturePreflight(ctx, ranks, companions, containers, log)}

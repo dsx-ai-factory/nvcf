@@ -410,12 +410,12 @@ func (a *Agent) rankClockBudget(ctx context.Context, dir string, md *CheckpointM
 func (a *Agent) restoreClockInputHandler(w http.ResponseWriter, r *http.Request) {
 	id := mux.Vars(r)["id"]
 	if err := validPathSegment("checkpointId", id); err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
+		failErr(w, http.StatusBadRequest, err, codeRequestInvalid)
 		return
 	}
 	dir := filepath.Join(a.config.CheckpointDir, id)
 	if fi, err := os.Stat(dir); err != nil || !fi.IsDir() {
-		http.Error(w, "checkpoint not found", http.StatusNotFound)
+		fail(w, http.StatusNotFound, codeNotFound)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")

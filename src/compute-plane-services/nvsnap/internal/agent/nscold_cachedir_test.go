@@ -509,6 +509,12 @@ func TestReaperKeepsTheNamedCapture(t *testing.T) {
 	if s2.Capture == "" || s2.Capture == s1.Capture {
 		t.Fatalf("the recapture: %q after %q", s2.Capture, s1.Capture)
 	}
+	// A peer has requested the first generation. Its manifest identity
+	// and served file list must leave with it.
+	oldDir := filepath.Join(a.config.CheckpointDir, s1.Capture)
+	if serves, _ := a.cachedirServed(s1.Capture, true); serves == nil {
+		t.Fatal("the old capture is not served")
+	}
 	// Both look old; only the unnamed one goes.
 	old := time.Now().Add(-checkpointRetireAge - time.Hour)
 	for _, id := range []string{s1.Capture, s2.Capture} {
@@ -522,6 +528,12 @@ func TestReaperKeepsTheNamedCapture(t *testing.T) {
 	}
 	if _, err := os.Stat(a.cachedirReadyDir(s1.Capture)); err == nil {
 		t.Error("the unnamed capture's marker was kept")
+	}
+	if _, ok := cachedirGenerations.Load(oldDir); ok {
+		t.Error("the retired generation's digest was kept")
+	}
+	if _, ok := cachedirServeSets.Load(oldDir); ok {
+		t.Error("the retired generation's peer file list was kept")
 	}
 	if _, err := os.Stat(filepath.Join(a.cachedirReadyDir(s2.Capture), webhook.FallbackReadyFile)); err != nil {
 		t.Errorf("the named capture was removed: %v", err)
@@ -786,5 +798,33 @@ func TestNSColdCaptureLosesToSameNodeTakeover(t *testing.T) {
 				t.Error("stale writer reported a completed capture")
 			}
 		})
+	}
+}
+
+// Cold capture names already bind the manifest digest. Their generation
+// must survive the cachedir peer protocol without looking up a v1 rank,
+// and an old ready marker cannot vouch for a damaged local tree.
+func TestNSColdEnsureLocalPinsTheAdmittedGeneration(t *testing.T) {
+	a, key := coldReceiver(t)
+	pdir := t.TempDir()
+	id, gen := coldCaptureOn(t, pdir, key, "A", "A")
+	if localID, _ := coldCaptureOn(t, a.config.CheckpointDir, key, "A", "X"); localID != id {
+		t.Fatal("local and peer ids differ")
+	}
+	marker := filepath.Join(a.cachedirReadyDir(id), webhook.FallbackReadyFile)
+	writeFiles(t, a.cachedirReadyDir(id), map[string]string{webhook.FallbackReadyFile: gen})
+	var advertised atomic.Int32
+	listPeers(t, a, id, []string{peerServer(t, pdir)}, func() { advertised.Add(1) })
+	if err := a.EnsureLocal(context.Background(), id); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := readCachedirMarker(marker); err != nil || got != gen {
+		t.Fatalf("marker %q, %v; want %q", got, err, gen)
+	}
+	if err := verifyNSColdCapture(filepath.Join(a.config.CheckpointDir, id), gen); err != nil {
+		t.Fatalf("invalid local tree after fetch: %v", err)
+	}
+	if advertised.Load() != 1 {
+		t.Fatalf("peer advertisements: %d, want one", advertised.Load())
 	}
 }

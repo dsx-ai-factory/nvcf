@@ -35,7 +35,6 @@ package agent
 
 import (
 	"context"
-	"fmt"
 	"strconv"
 	"strings"
 	"time"
@@ -46,6 +45,7 @@ import (
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/fnstatus"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/metrics"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/nscapture"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
 )
 
 const (
@@ -148,7 +148,7 @@ func abandoned(d map[string]string) map[string]string {
 // ended), told d as abandoned. It reports whether this is the capture's
 // first abandonment: an earlier agent may have stamped groupAbandonedKey
 // and kept the state, and its outcome is counted already.
-func abandonData(d map[string]string, ns string, now time.Time, reason func(d map[string]string) string) bool {
+func abandonData(d map[string]string, ns string, now time.Time, reason func(d map[string]string) report.Safe) bool {
 	first := d[groupAbandonedKey] == ""
 	if first {
 		d[groupAbandonedKey] = now.UTC().Format(time.RFC3339)
@@ -157,9 +157,9 @@ func abandonData(d map[string]string, ns string, now time.Time, reason func(d ma
 	d[groupAbandonedCapturesKey] = strconv.Itoa(n + 1)
 	d["state"] = criuGroupStateAbandoned
 	if reason == nil {
-		d["reason"] = abandonReason(ns, d)
+		setFailure(d, "reason", abandonReason(ns, d))
 	} else {
-		d["reason"] = reason(d)
+		setFailure(d, "reason", reason(d))
 	}
 	return first
 }
@@ -245,18 +245,16 @@ func (c *criuAutoRestorer) abandonVerify(ctx context.Context, key, ns, started s
 }
 
 // abandonReason is the reason recorded for the abandoned capture d of
-// namespace ns: what happens to its configuration next.
-func abandonReason(ns string, d map[string]string) string {
-	return fmt.Sprintf("abandoned: namespace %s ended before a restore of this capture served; %s", ns, abandonNext(d))
+// namespace ns, including the effect on the next deployment.
+func abandonReason(ns string, d map[string]string) report.Safe {
+	return report.Join(codeRecordAbandoned.Safe(), report.Msg("abandoned: namespace"), report.Name(ns), report.Msg("ended before a restore of this capture served;"), abandonNext(d))
 }
 
-// abandonNext says what follows an abandoned capture of record d.
-func abandonNext(d map[string]string) string {
+func abandonNext(d map[string]string) report.Safe {
 	if !captureBudgetLeft(d, false) {
-		return fmt.Sprintf("the configuration is out of capture attempts (%d failed or %d abandoned) and starts cold until this record is retired, %d days after its last use",
-			criuGroupMaxCaptures, criuGroupMaxAbandoned, int(idleRecordAge/(24*time.Hour)))
+		return report.Join(report.Msg("the configuration is out of capture attempts ("), report.Int(criuGroupMaxCaptures), report.Msg("failed or"), report.Int(criuGroupMaxAbandoned), report.Msg("abandoned) and starts cold until this record is retired,"), report.Int(int(idleRecordAge/(24*time.Hour))), report.Msg("days after its last use"))
 	}
-	return "the configuration's next deployment captures it again"
+	return report.Msg("the configuration's next deployment captures it again")
 }
 
 // observeAbandoned records a capture abandoned before its verification:

@@ -29,6 +29,7 @@ import (
 	k8sevents "k8s.io/client-go/tools/record"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/metrics"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
 )
 
 // The identity of a preflight refusal, through the capture entrypoint
@@ -376,11 +377,11 @@ func TestRefusalObservedOnceWhenAnAliasWriteFails(t *testing.T) {
 	// The alias is the configuration's own key in another scope: written
 	// beside the instance's record.
 	uris := []string{"cache://cfg"}
-	_ = c.recordRefusal(context.Background(), key, "", 0, uris, 1, leaderIn(pfrOld), pfrOldUID, "preflight: kv-0: MPTCP", log)
+	_ = c.recordRefusal(context.Background(), key, "", 0, uris, 1, leaderIn(pfrOld), pfrOldUID, report.Msg("preflight: kv-0: MPTCP"), log)
 	if !aliasFailed {
 		t.Fatal("no alias write was tried")
 	}
-	if err := c.recordRefusal(context.Background(), key, "", 0, uris, 1, leaderIn(pfrOld), pfrOldUID, "preflight: kv-0: MPTCP", log); err != nil {
+	if err := c.recordRefusal(context.Background(), key, "", 0, uris, 1, leaderIn(pfrOld), pfrOldUID, report.Msg("preflight: kv-0: MPTCP"), log); err != nil {
 		t.Fatalf("the retry did not write the alias: %v", err)
 	}
 	if got := strings.Count(logs.String(), "outcome="+metrics.CaptureRefused); got != 1 {
@@ -474,7 +475,7 @@ func TestRefusalLostWriteReplyObservedOnce(t *testing.T) {
 	}
 	events := 0
 	for len(rec.Events) > 0 {
-		if strings.Contains(<-rec.Events, eventCaptureRefused) {
+		if strings.Contains(<-rec.Events, eventCaptureRefused.String()) {
 			events++
 		}
 	}
@@ -513,14 +514,14 @@ func TestRefusalUnreadExistingAliasIsNotWritten(t *testing.T) {
 		return true, nil, apierrors.NewServerTimeout(corev1.Resource("configmaps"), "get", 1)
 	})
 	log := logrus.NewEntry(logrus.New())
-	err := c.recordRefusal(ctx, key, scope, 0, uris, 1, ready(enginePod(0)), "fn-uid", "preflight: kv-0: MPTCP", log)
+	err := c.recordRefusal(ctx, key, scope, 0, uris, 1, ready(enginePod(0)), "fn-uid", report.Msg("preflight: kv-0: MPTCP"), log)
 	if !readFailed {
 		t.Fatal("the existing alias was never read: the test proves nothing")
 	}
 	if !errors.Is(err, errRefusalAliasUnwritten) {
 		t.Fatalf("the refusal was recorded as done although its companion's alias could not be read: %v", err)
 	}
-	if err := c.recordRefusal(ctx, key, scope, 0, uris, 1, ready(enginePod(0)), "fn-uid", "preflight: kv-0: MPTCP", log); err != nil {
+	if err := c.recordRefusal(ctx, key, scope, 0, uris, 1, ready(enginePod(0)), "fn-uid", report.Msg("preflight: kv-0: MPTCP"), log); err != nil {
 		t.Fatalf("the retry did not write the alias: %v", err)
 	}
 	if d := getRecord(t, a, aliasName); d["alias"] != key {
@@ -591,7 +592,7 @@ func TestRefusalLostWriteReplyAndReadbackObservedOnce(t *testing.T) {
 	}
 	events := 0
 	for len(rec.Events) > 0 {
-		if strings.Contains(<-rec.Events, eventCaptureRefused) {
+		if strings.Contains(<-rec.Events, eventCaptureRefused.String()) {
 			events++
 		}
 	}

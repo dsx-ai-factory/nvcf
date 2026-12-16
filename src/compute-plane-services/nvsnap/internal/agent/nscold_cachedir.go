@@ -872,7 +872,9 @@ func (a *Agent) publishNSCold(src, key string, ordinal int, before nsColdListing
 	if err := os.WriteFile(filepath.Join(tmp, cachedirManifestFile), b, 0o644); err != nil { //nolint:gosec // served to peers
 		return "", man, err
 	}
-	id := webhook.NSColdCaptureID(key, ordinal, nsColdGen(b))
+	gen := nsColdGen(b)
+	id := webhook.NSColdCaptureID(key, ordinal, gen)
+	defer lockCachedirDir(id)()
 	final := filepath.Join(a.config.CheckpointDir, id)
 	if err := os.Rename(tmp, final); err != nil {
 		// The same content under the same name is already here.
@@ -882,7 +884,7 @@ func (a *Agent) publishNSCold(src, key string, ordinal int, before nsColdListing
 	} else {
 		published = true
 	}
-	return id, man, a.markCachedirReady(id)
+	return id, man, a.publishCachedirLocked(id, gen)
 }
 
 // verifyNSColdCapture checks capture dir against generation gen (I3): its
@@ -995,42 +997,14 @@ func (c *criuAutoRestorer) considerNSColdFetch(ctx context.Context, pod *corev1.
 	}()
 }
 
-// readyNSColdCapture makes this node's copy of capture id whole and marks
-// it ready (I3). Before the marker the directory is the fetch's: a copy
-// that does not verify is cleared (its directories kept: a seeding pod
-// may have the directory mounted) and fetched again, each source's copy
-// checked before it is taken or this node advertises it.
+// readyNSColdCapture fetches only the admitted generation. EnsureLocal
+// verifies each peer's staged copy, then installs and marks it under
+// the same directory lock as a local writer (cachedir_fetch.go).
 func (a *Agent) readyNSColdCapture(ctx context.Context, key string, ordinal int, id, gen string) error {
-	defer lockNSColdRank(key, ordinal)()
-	if _, err := os.Stat(filepath.Join(a.cachedirReadyDir(id), webhook.FallbackReadyFile)); err == nil {
-		return nil
+	if k, n, g, ok := webhook.ParseNSColdCaptureID(id); !ok || k != key || n != ordinal || g != gen {
+		return fmt.Errorf("capture %s is not the admitted namespace cold generation", id)
 	}
-	dir := filepath.Join(a.config.CheckpointDir, id)
-	if a.railsFetchStillRunning(ctx, id) {
-		return fmt.Errorf("capture %s: %w", id, errRailsFetchRunning)
-	}
-	if verifyNSColdCapture(dir, gen) != nil {
-		if err := clearFiles(dir); err != nil {
-			return err
-		}
-		check := func(d string) error {
-			err := verifyNSColdCapture(d, gen)
-			if err != nil {
-				_ = clearFiles(d)
-			}
-			return err
-		}
-		if err := cachedirFetch(withFetchCheck(ctx, check), a, id); err != nil {
-			return err
-		}
-		if a.railsFetchStillRunning(ctx, id) {
-			return fmt.Errorf("capture %s: %w", id, errRailsFetchRunning)
-		}
-		if err := verifyNSColdCapture(dir, gen); err != nil {
-			return fmt.Errorf("the fetched capture: %w", err)
-		}
-	}
-	return a.markCachedirReady(id)
+	return cachedirFetch(ctx, a, id)
 }
 
 // reapNSCold is the reaper's pass over the cold namespace captures (I4):
@@ -1125,12 +1099,10 @@ func (a *Agent) reapNSCold(ctx context.Context, pods []corev1.Pod, now time.Time
 			return
 		}
 		defer lockNSColdRank(key, ordinal)()
-		if err := os.RemoveAll(a.cachedirReadyDir(id)); err != nil {
-			a.log.WithError(err).WithField("capture", id).Warn("cold namespace cachedir: cannot remove the marker; keeping the capture")
-			return
-		}
-		if err := os.RemoveAll(filepath.Join(a.config.CheckpointDir, id)); err != nil {
-			a.log.WithError(err).WithField("capture", id).Warn("cold namespace cachedir: cannot remove the capture")
+		// Retire under the writer's lock and forget the generation's
+		// digest and served file list along with the directory.
+		if _, retireErr := a.retireCachedirCapture(id, nil); retireErr != nil {
+			a.log.WithError(retireErr).WithField("capture", id).Warn("cold namespace cachedir: cannot remove the capture")
 			return
 		}
 		a.log.WithField("capture", id).Info("cold namespace cachedir: removed a capture")

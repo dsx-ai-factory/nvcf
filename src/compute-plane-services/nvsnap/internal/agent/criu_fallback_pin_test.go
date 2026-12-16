@@ -23,11 +23,12 @@ import (
 func TestCRIUFallbackForPinned(t *testing.T) {
 	a, cs := fallbackAgent(t)
 	own := fnKey(t, a)
+	gen := strings.Repeat("a", 64)
 	ctx := context.Background()
 	for _, r := range []corev1.ConfigMap{
 		record(criuGroupConfigMapName(own), map[string]string{"state": "alias", "alias": "inst"}),
 		record(criuGroupConfigMapName("inst"), map[string]string{"state": "failed", "captures": "1", groupAgentBundleKey: fbBundle}),
-		record(cachedirRecordName(own), map[string]string{"rank.0": "complete", "bytes.0": "42", "format.0": cachedirFormat, "rank.1": "capturing", "rank.2": "oversize"}),
+		record(cachedirRecordName(own), map[string]string{"rank.0": "complete", "bytes.0": "42", "gen.0": gen, "format.0": cachedirFormat, "rank.1": "capturing", "rank.2": "oversize"}),
 	} {
 		if _, err := cs.CoreV1().ConfigMaps(a.criuFailedNamespace()).Create(ctx, &r, metav1.CreateOptions{}); err != nil {
 			t.Fatal(err)
@@ -58,7 +59,7 @@ func TestCRIUFallbackForPinned(t *testing.T) {
 		ok        bool
 		calls     string
 	}{
-		{"complete rank", "cache://cfg", 0, webhook.CRIUFallback{Reason: "failed", Capture: webhook.FallbackCaptureID(own, 0)}, true,
+		{"complete rank", "cache://cfg", 0, webhook.CRIUFallback{Reason: "failed", Capture: webhook.FallbackCaptureID(own, 0), Generation: gen}, true,
 			"get namespaces fn, get configmaps nvsnap-criu-group-OWN, get configmaps nvsnap-criu-group-inst, get configmaps nvsnap-cachedir-OWN"},
 		{"capturing rank", "cache://cfg", 1, webhook.CRIUFallback{Reason: "failed"}, true,
 			"get namespaces fn, get configmaps nvsnap-criu-group-OWN, get configmaps nvsnap-criu-group-inst, get configmaps nvsnap-cachedir-OWN"},

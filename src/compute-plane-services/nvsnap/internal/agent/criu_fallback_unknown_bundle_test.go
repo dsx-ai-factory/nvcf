@@ -4,6 +4,8 @@
 package agent
 
 import (
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
+
 	"context"
 	"maps"
 	"os"
@@ -131,7 +133,7 @@ func TestSettledRecordHasExactlyOneExit(t *testing.T) {
 				if prior != "" {
 					d["state"], d["captures"], d[groupAgentBundleKey] = prior, strconv.Itoa(n), "older"
 				}
-				if !markGPUShare(d, markBundle, "exit code 1", time.Now()) {
+				if !markGPUShare(d, markBundle, report.Msg("exit code 1"), time.Now()) {
 					t.Errorf("library failure over %q (%d captures) under bundle %q: not marked", prior, n, markBundle)
 					continue
 				}
@@ -203,10 +205,10 @@ func TestUnknownBundleLibraryFailureIsMarked(t *testing.T) {
 			if d["state"] != criuGroupStateFailed || d[groupGPUShareClearedKey] == "" {
 				t.Fatalf("not cleared under the unknown bundle: %v", d)
 			}
-			if markGPUShare(maps.Clone(d), "", "exit code 1", time.Now()) {
+			if markGPUShare(maps.Clone(d), "", report.Msg("exit code 1"), time.Now()) {
 				t.Error("marked again under the unknown bundle that cleared it")
 			}
-			if !markGPUShare(maps.Clone(d), fbBundle, "exit code 1", time.Now()) {
+			if !markGPUShare(maps.Clone(d), fbBundle, report.Msg("exit code 1"), time.Now()) {
 				t.Error("a known bundle does not mark what the unknown bundle cleared")
 			}
 		})
@@ -218,16 +220,16 @@ func TestUnknownBundleLibraryFailureIsMarked(t *testing.T) {
 // clear is not a known bundle's.
 func TestGPUShareClearedAbsentIsNotTheUnknownBundle(t *testing.T) {
 	d := map[string]string{"state": criuGroupStateFailed, "captures": "1", groupAgentBundleKey: fbBundle}
-	if !markGPUShare(d, "", "exit code 1", time.Now()) {
+	if !markGPUShare(d, "", report.Msg("exit code 1"), time.Now()) {
 		t.Fatalf("never cleared, not marked under the unknown bundle: %v", d)
 	}
-	if !clearGPUShare(d, "", "exit code 1") {
+	if !clearGPUShare(d, "", report.Msg("exit code 1")) {
 		t.Fatalf("not cleared under the unknown bundle: %v", d)
 	}
 	if d[groupGPUShareClearedKey] == "" || d[groupGPUShareClearedKey] == fbBundle {
 		t.Errorf("the unknown bundle's clear is recorded as %q", d[groupGPUShareClearedKey])
 	}
-	if markGPUShare(maps.Clone(d), "", "x", time.Now()) {
+	if markGPUShare(maps.Clone(d), "", report.Msg("x"), time.Now()) {
 		t.Error("marked again under the bundle that cleared it")
 	}
 }
