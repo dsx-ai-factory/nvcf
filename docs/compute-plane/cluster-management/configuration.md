@@ -779,8 +779,9 @@ When a replica is lost, the other replicas keep serving and Kubernetes replaces 
 - A streamed response, and the gRPC calls of a session carried by the lost replica, fail. Clients must retry them
   where the operation allows it.
 - While a replaced replica finishes the requests it already accepted, its replacement can take its own share of new
-  requests. Until the old pod exits, the instance can run up to one share above its concurrency limit, for example 6
-  requests at a time for a limit of 4. This applies to rolling updates, evictions, and node drains.
+  requests. Until the old pod exits, each replica being replaced can add up to its share above the concurrency limit:
+  with one replacement, for example, 6 requests at a time for a limit of 4. When both replicas are replaced at once,
+  for example by two node drains, the instance can briefly run up to twice its limit.
 
 With BYOO log export, the Fluent Bit sidecar of each replica reads the workload logs of its own node only:
 
