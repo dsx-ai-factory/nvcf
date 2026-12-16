@@ -242,3 +242,28 @@ func TestCheckHAGuarantee_StaleRevisionStatusIsUnknown(t *testing.T) {
 	assert.Nil(t, state.HAGuaranteeOK, log)
 	assert.Contains(t, strings.Join(state.Warnings, "; "), "its status has not caught up with its spec")
 }
+
+// Equal status revisions of an older spec are not trusted: the row is
+// unknown until the StatefulSet's status catches up.
+func TestCheckHAGuarantee_StaleEqualRevisionsAreUnknown(t *testing.T) {
+	f := newHAFixture(t, HAModeEnforced)
+	f.sets["nats"].Generation = 2
+	state, log := f.run(t, false, nil)
+	assert.Nil(t, state.HAGuaranteeOK, log)
+}
+
+// Whether a partition holds is decided by the wanted members: a surplus pod a
+// scale-down has not removed yet does not hide those held below it.
+func TestCheckHAGuarantee_SurplusPodDoesNotHideAHold(t *testing.T) {
+	f := newHAFixture(t, HAModeEnforced)
+	f.nodes = append(f.nodes, haNode("node-a2", "zone-a"))
+	f.addMembers("nats", "node-a2")
+	f.revise("nats", appsv1.RollingUpdateStatefulSetStrategyType, false, 0, 1, 3)
+	f.partition("nats", 2)
+	three := int32(3)
+	f.sets["nats"].Spec.Replicas = &three
+	f.pods["nats"][3].Status = readyPodStatus(false)
+	state, log := f.run(t, false, nil)
+	haOutcome(t, "scaled down", state, log, false, []string{"nats-system/nats: members nats-0 and nats-1 are " +
+		"not on update revision nats-r2 and lack"}, nil)
+}

@@ -1106,9 +1106,10 @@ func TestCheckHAGuarantee_QuorumKeepsItsMajorityThroughAZoneLoss(t *testing.T) {
 	haOutcome(t, "five over three zones", state, log, true, nil, nil)
 }
 
-// A percentage budget is scaled by every pod it selects: one shared with
-// another workload's pods can let a quorum lose its majority. A dedicated
-// percentage budget that keeps two of three is fine.
+// A budget the disruption controller scales by its pods' controllers cannot
+// be verified from the pods when it also selects another workload's, so a
+// shared one fails; a dedicated percentage budget that keeps two of three is
+// fine.
 func TestCheckHAGuarantee_SharedPercentageBudget(t *testing.T) {
 	f := newHAFixture(t, HAModeEnforced)
 	third := intstr.FromString("33%")
@@ -1119,6 +1120,9 @@ func TestCheckHAGuarantee_SharedPercentageBudget(t *testing.T) {
 	f = newHAFixture(t, HAModeEnforced)
 	f.pdbs["nats"].Spec.MaxUnavailable = &third
 	controller := true
+	three := int32(3)
+	f.extra = append(f.extra, &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: "nats-box",
+		Namespace: "nats-system", UID: "nats-box"}, Spec: appsv1.StatefulSetSpec{Replicas: &three}})
 	for i := range 3 {
 		f.extra = append(f.extra, &corev1.Pod{
 			ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("nats-box-%d", i), Namespace: "nats-system",
@@ -1130,8 +1134,51 @@ func TestCheckHAGuarantee_SharedPercentageBudget(t *testing.T) {
 	}
 	state, log = f.run(t, false, nil)
 	haOutcome(t, "shared", state, log, false, []string{"nats-system/nats: PodDisruptionBudget nats also selects 3 " +
-		"pod(s) of other workloads (nats-box-0, nats-box-1 and nats-box-2), which its maxUnavailable 33% counts " +
-		"with its own, so it lets all but 1 of its own pods be evicted where it must keep 2"}, nil)
+		"pod(s) of other workloads (nats-box-0, nats-box-1 and nats-box-2), so what its maxUnavailable 33% lets " +
+		"go depends on their controllers' scale and cannot be verified"}, nil)
+}
+
+// A finished pod, such as a Completed hook pod, serves nothing and is not
+// counted against a budget that also selects it.
+func TestCheckHAGuarantee_FinishedPodDoesNotDiluteABudget(t *testing.T) {
+	f := newHAFixture(t, HAModeEnforced)
+	// A percentage, which the controller scales, so a pod counted against it
+	// would leave the budget unverifiable.
+	half := intstr.FromString("50%")
+	f.pdbs["api"].Spec.MinAvailable = &half
+	controller := true
+	f.extra = append(f.extra, &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "nvcf-api-account-bootstrap-x", Namespace: "nvcf",
+			Labels: maps.Clone(f.template("api").Labels), OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: "batch/v1", Kind: "Job", Name: "nvcf-api-account-bootstrap", Controller: &controller}}},
+		Status: corev1.PodStatus{Phase: corev1.PodSucceeded},
+	})
+	state, log := f.run(t, false, nil)
+	haOutcome(t, "completed hook pod", state, log, true, nil, nil)
+}
+
+// A quorum that cannot keep its majority through a zone loss at its member
+// count is told that moving members cannot fix it.
+func TestCheckHAGuarantee_MajorityAdviceNamesTheCount(t *testing.T) {
+	f := newHAFixture(t, HAModeEnforced)
+	f.nodes = append(f.nodes, haNode("node-a2", "zone-a"))
+	f.addMembers("nats", "node-a2")
+	state, log := f.run(t, false, nil)
+	haOutcome(t, "four over three zones", state, log, false, []string{"nats-system/nats: Ready members per zone " +
+		"zone-a 2, zone-b 1, zone-c 1; losing zone-a leaves 2 of 4"}, nil)
+	assert.Equal(t, []string{haZoneMajorityAdvice}, state.Recommendations)
+
+	// A surplus pod a scale-down has not removed yet does not hold the
+	// judgment back.
+	f = newHAFixture(t, HAModeEnforced)
+	f.nodes = append(f.nodes, haNode("node-a2", "zone-a"), haNode("node-b2", "zone-b"))
+	f.addMembers("nats", "node-a2", "node-b2")
+	four := int32(4)
+	f.sets["nats"].Spec.Replicas = &four
+	f.pods["nats"][4].Status = readyPodStatus(false)
+	state, log = f.run(t, false, nil)
+	haOutcome(t, "scaled down to four", state, log, false, []string{"nats-system/nats: Ready members per zone " +
+		"zone-a 2, zone-b 1, zone-c 1; losing zone-a leaves 2 of 4"}, nil)
 }
 
 // Pods that could not be read leave readiness unknown: a status count that

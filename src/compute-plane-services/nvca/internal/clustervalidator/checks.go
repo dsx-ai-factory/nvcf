@@ -5942,9 +5942,8 @@ func spreadsAcrossNodes(sts *appsv1.StatefulSet) bool {
 // namespace when it names none; a namespace selector is matched against the
 // name label every namespace carries, the only one known without reading it.
 func separatesPeers(ns string, own labels.Set, t *corev1.PodAffinityTerm) bool {
-	// mismatchLabelKeys leaves out the peers that share a pod's value of
-	// each key, which can be all of its own replicas.
-	if t.TopologyKey != corev1.LabelHostname || !selectsLabels(t.LabelSelector, own) || len(t.MismatchLabelKeys) > 0 {
+	if t.TopologyKey != corev1.LabelHostname || !selectsLabels(t.LabelSelector, own) ||
+		!peersAcrossRevisions(t.MatchLabelKeys, t.MismatchLabelKeys, own) {
 		return false
 	}
 	if len(t.Namespaces) == 0 && t.NamespaceSelector == nil {
@@ -5957,6 +5956,26 @@ func separatesPeers(ns string, own labels.Set, t *corev1.PodAffinityTerm) bool {
 	// label cannot show the term covers the workload's own namespace.
 	return namespaceNameOnly(t.NamespaceSelector) &&
 		selectsLabels(t.NamespaceSelector, labels.Set{corev1.LabelMetadataName: ns})
+}
+
+// peersAcrossRevisions reports whether a term's matchLabelKeys and
+// mismatchLabelKeys still leave it every replica of a workload whose pods
+// carry own: a mismatch key a pod carries leaves out the peers that share its
+// value, which can be all of them, and a match key that changes with the
+// revision leaves out the peers on another revision. A mismatch key absent
+// from the pod is ignored, as the scheduler ignores it.
+func peersAcrossRevisions(matchKeys, mismatchKeys []string, own labels.Set) bool {
+	for _, k := range mismatchKeys {
+		if own.Has(k) {
+			return false
+		}
+	}
+	for _, k := range matchKeys {
+		if k == appsv1.ControllerRevisionHashLabelKey || k == appsv1.DefaultDeploymentUniqueLabelKey {
+			return false
+		}
+	}
+	return true
 }
 
 // namespaceNameOnly reports whether sel selects namespaces by their name

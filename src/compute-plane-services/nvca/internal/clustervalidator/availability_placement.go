@@ -60,7 +60,8 @@ func hostnameSeparation(tpl *corev1.PodTemplateSpec, ns string) separation {
 	}
 	for i := range tpl.Spec.TopologySpreadConstraints {
 		c := &tpl.Spec.TopologySpreadConstraints[i]
-		if c.TopologyKey == corev1.LabelHostname && selectsLabels(c.LabelSelector, own) {
+		if c.TopologyKey == corev1.LabelHostname && selectsLabels(c.LabelSelector, own) &&
+			peersAcrossRevisions(c.MatchLabelKeys, nil, own) {
 			sep = separationSoft
 		}
 	}
@@ -75,7 +76,8 @@ func zoneSpread(tpl *corev1.PodTemplateSpec) separation {
 	sep := separationNone
 	for i := range tpl.Spec.TopologySpreadConstraints {
 		c := &tpl.Spec.TopologySpreadConstraints[i]
-		if c.TopologyKey != corev1.LabelTopologyZone || !selectsLabels(c.LabelSelector, labels.Set(tpl.Labels)) {
+		if c.TopologyKey != corev1.LabelTopologyZone || !selectsLabels(c.LabelSelector, labels.Set(tpl.Labels)) ||
+			!peersAcrossRevisions(c.MatchLabelKeys, nil, labels.Set(tpl.Labels)) {
 			continue
 		}
 		if c.WhenUnsatisfiable == corev1.DoNotSchedule && c.MaxSkew <= 1 {

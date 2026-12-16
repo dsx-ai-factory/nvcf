@@ -49,10 +49,14 @@ const (
 		"DoNotSchedule topology.kubernetes.io/zone spread of maxSkew 1. An explicit {} or [] under global.affinity or " +
 		"global.topologySpreadConstraints removes them."
 	haCoLocationAdvice = "Move co-located replicas onto distinct nodes and zones: add schedulable nodes or zones, " +
-		"then delete one co-located pod so it is rescheduled."
+		"then evict one co-located pod, so its PodDisruptionBudget applies, and wait for it to be Ready before the " +
+		"next. For a quorum, restore any member that is down first."
 	haZoneSkewAdvice = "Even out a quorum crowded into one zone: delete one member in the crowded zone, a standby " +
 		"first, and wait for it to be Ready in the zone short of members before the next. A member whose volume " +
 		"is node-local stays on its node."
+	haZoneMajorityAdvice = "Moving members between zones cannot keep a quorum's majority through a zone loss when " +
+		"its member count does not allow it, such as four members over three zones: run an odd member count such " +
+		"as three or five, or add usable zones."
 	haZoneLabelAdvice = "Label every node that runs or can run the control plane with topology.kubernetes.io/zone: " +
 		"under mode enforced the zone spread is DoNotSchedule, so no such pod can be placed on an unlabelled node."
 	haMissingAdvice = "Install every always-on control-plane release, or check that the kube context points at the " +
@@ -586,7 +590,7 @@ func (g *haGuarantee) judgePDBCoverage(f *haFound, p *policyv1.PodDisruptionBudg
 	othersReady := 0
 	for i := range g.nsPods[f.namespace] {
 		pod := &g.nsPods[f.namespace][i]
-		if pod.DeletionTimestamp != nil || slices.ContainsFunc(f.pods, func(o *corev1.Pod) bool {
+		if pod.DeletionTimestamp != nil || !mayServe(pod) || slices.ContainsFunc(f.pods, func(o *corev1.Pod) bool {
 			return o.UID == pod.UID && o.Name == pod.Name
 		}) || !selectsLabels(p.Spec.Selector, labels.Set(pod.Labels)) {
 			continue
@@ -608,6 +612,15 @@ func (g *haGuarantee) judgePDBCoverage(f *haFound, p *policyv1.PodDisruptionBudg
 			ownReady++
 		}
 	}
+	if p.Spec.MaxUnavailable != nil || p.Spec.MinAvailable.Type == intstr.String {
+		// The disruption controller scales these by every selected pod's
+		// controller, which the pods alone do not give: the budget's effect
+		// on this workload cannot be shown.
+		g.find(haFails, haPDBAdvice, "%s: PodDisruptionBudget %s also selects %d pod(s) of other workloads (%s), "+
+			"so what its %s lets go depends on their controllers' scale and cannot be verified; mode %s requires a "+
+			"budget that selects its pods alone", f.ref, p.Name, len(others), joinAnd(others), pdbSetting(p), g.mode)
+		return
+	}
 	need, _, known := pdbFloor(p, n)
 	desired, setting, totalKnown := pdbFloor(p, n+len(others))
 	if !known || !totalKnown {
@@ -622,6 +635,23 @@ func (g *haGuarantee) judgePDBCoverage(f *haFound, p *policyv1.PodDisruptionBudg
 		"which its %s counts with its own, so it lets all but %d of its own pods be evicted where it must keep %d; "+
 		"mode %s requires a budget that selects its pods alone", f.ref, p.Name, len(others), joinAnd(others),
 		setting, kept, need, g.mode)
+}
+
+// pdbSetting is p's budget as it is set, such as "maxUnavailable 1".
+func pdbSetting(p *policyv1.PodDisruptionBudget) string {
+	_, setting, _ := pdbFloor(p, 0)
+	return setting
+}
+
+// wantedPods counts f's pods that are members its StatefulSet wants.
+func wantedPods(f *haFound) int {
+	n := 0
+	for _, p := range f.pods {
+		if desiredMember(f.sts, p) {
+			n++
+		}
+	}
+	return n
 }
 
 // pdbFloor is how many of n pods p keeps available, rounded up as the
@@ -806,7 +836,9 @@ func (g *haGuarantee) judgeZoneConfinement(f *haFound, unit string) {
 // rollout or a scale-down leaves a skew among their replicas that the next
 // rollout evens out, and any one zone loss still leaves them a replica.
 func (g *haGuarantee) judgeZoneSkew(f *haFound, perZone map[string]int) {
-	if f.sts.Spec.Replicas == nil || len(f.ready) < int(*f.sts.Spec.Replicas) || len(f.ready) < len(f.pods) {
+	// A surplus pod a scale-down has not removed yet does not hold the
+	// judgment back: only the wanted members must all be Ready.
+	if f.sts.Spec.Replicas == nil || len(f.ready) < int(*f.sts.Spec.Replicas) || len(f.ready) < wantedPods(f) {
 		return
 	}
 	counts := maps.Clone(perZone)
@@ -865,7 +897,7 @@ func (g *haGuarantee) judgeZoneMajority(f *haFound, zones []string, counts map[s
 	if len(largest) > 1 {
 		lost = "any one of " + joinAnd(largest)
 	}
-	g.find(haFailsEnforced, haZoneSkewAdvice, "%s: Ready members per zone %s; losing %s leaves %d of %d, short "+
+	g.find(haFailsEnforced, haZoneMajorityAdvice, "%s: Ready members per zone %s; losing %s leaves %d of %d, short "+
 		"of the %d a majority needs, %s", f.ref, strings.Join(listed, ", "), lost, want-most, want, majority,
 		g.mode.asks(haFailsEnforced, "a quorum that keeps its majority through the loss of any one zone"))
 }
