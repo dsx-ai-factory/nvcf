@@ -497,7 +497,7 @@ fn registration_payload_keeps_every_runtime_model_and_gates_reverse_connectivity
 }
 
 #[test]
-fn router_advertisement_metrics_are_cleared_when_tracker_drops() {
+fn router_advertisement_metrics_drop_to_zero_on_disconnect_and_go_with_the_tracker() {
     let metrics = PylonMetrics::new().expect("metrics should initialize");
     let update = registration_with_active_model(false, false);
 
@@ -513,16 +513,21 @@ fn router_advertisement_metrics_are_cleared_when_tracker_drops() {
                 r#"pylon_reverse_tunnel_connected{router="router-a"} 1"#,
             ],
         );
+
+        tracker.record_disconnected();
+        assert_metrics(
+            &metrics,
+            &[
+                r#"pylon_model_advertised_status{model="model-a",router="router-a",status="active"} 0"#,
+                r#"pylon_registration_stream_connected{router="router-a"} 0"#,
+                r#"pylon_reverse_tunnel_connected{router="router-a"} 0"#,
+            ],
+        );
     }
 
-    assert_metrics(
-        &metrics,
-        &[
-            r#"pylon_model_advertised_status{model="model-a",router="router-a",status="active"} 0"#,
-            r#"pylon_registration_stream_connected{router="router-a"} 0"#,
-            r#"pylon_reverse_tunnel_connected{router="router-a"} 0"#,
-        ],
-    );
+    // The router left the topology: its series go instead of staying at 0.
+    let body = metrics.gather_text().expect("metrics should encode");
+    assert!(!body.contains(r#"router="router-a""#), "{body}");
 }
 
 #[test]
@@ -2166,6 +2171,14 @@ async fn registration_metrics_omit_endpoint_query_credentials() {
         server.registration_authorities.recv().await.as_deref(),
         Some("authority.example:443")
     );
+    assert_metrics(
+        &metrics,
+        &[r#"pylon_registration_stream_connected{router="https://authority.example:443"} 1"#],
+    );
+    let body = metrics.gather_text().unwrap();
+    assert!(!body.contains("do-not-log-this-token"), "{body}");
+    assert!(!body.contains("/private"), "{body}");
+
     stop.cancel();
     tokio::time::timeout(TEST_WAIT, task)
         .await
@@ -2173,17 +2186,11 @@ async fn registration_metrics_omit_endpoint_query_credentials() {
         .unwrap();
     server.shutdown().await;
 
+    // A stopped router stream removes its series.
     let body = metrics.gather_text().unwrap();
-    assert!(body.contains("pylon_registration_stream_connected"));
-    assert!(!body.contains("do-not-log-this-token"), "{body}");
-    assert!(!body.contains("/private"), "{body}");
-    assert_metrics(
-        &metrics,
-        &[
-            r#"pylon_model_advertised_status{model="model-a",router="https://authority.example:443",status="inactive"} 1"#,
-            r#"pylon_registration_stream_connected{router="https://authority.example:443"} 0"#,
-            r#"pylon_reverse_tunnel_connected{router="https://authority.example:443"} 0"#,
-        ],
+    assert!(
+        !body.contains(r#"router="https://authority.example:443""#),
+        "{body}"
     );
 }
 

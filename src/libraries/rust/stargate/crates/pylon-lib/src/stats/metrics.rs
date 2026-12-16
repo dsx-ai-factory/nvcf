@@ -414,6 +414,15 @@ impl PylonMetrics {
         }
     }
 
+    pub(crate) fn remove_router_connection_gauges(&self, router_addr: &str) {
+        let _ = self
+            .registration_stream_connected
+            .remove_label_values(&[router_addr]);
+        let _ = self
+            .reverse_tunnel_connected
+            .remove_label_values(&[router_addr]);
+    }
+
     pub(crate) fn remove_model_advertised_status(&self, router_addr: &str, model_id: &str) {
         for status in ["active", "inactive", "unknown"] {
             let _ = self
