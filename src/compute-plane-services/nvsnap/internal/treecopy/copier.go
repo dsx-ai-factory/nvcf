@@ -372,6 +372,11 @@ func (c *Copier) CopyInRoot(ctx context.Context, src string, root *os.Root, dst 
 	if e := firstErr.Load(); e != nil {
 		return c.bytesCopied.Load(), c.filesCopied.Load(), e.(error)
 	}
+	// Canceled after the walk ended: the workers skipped every job still
+	// queued, so the tree is incomplete and must not be committed.
+	if err := ctx.Err(); err != nil {
+		return c.bytesCopied.Load(), c.filesCopied.Load(), err
+	}
 	if c.cachedir {
 		retErr = cachedirlayout.CheckCredentialLinks(ctx, c.source)
 		if retErr == nil && c.beforeCommit != nil {
