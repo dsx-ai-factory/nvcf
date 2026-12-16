@@ -631,7 +631,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn canary_request_accepts_generation_at_threshold() {
+    async fn canary_request_accepts_generation_at_max_tokens() {
         let base_url = spawn_test_server(TestServerState {
             completion_tokens: 7,
             ..TestServerState::default()
@@ -646,7 +646,7 @@ mod tests {
             7,
         )
         .await
-        .expect("generation at the configured threshold should be accepted");
+        .expect("generation at max_tokens should be accepted");
     }
 
     #[tokio::test]
@@ -2568,6 +2568,18 @@ mod tests {
         server.shutdown().await;
 
         assert!(error.is_timeout(), "unexpected canary error: {error}");
+    }
+
+    #[tokio::test]
+    async fn canary_completed_stream_without_output_is_an_invalid_response() {
+        let error = send_test_canary(vec![], CanaryEnd::Done)
+            .await
+            .expect_err("a canary stream must contain output");
+
+        assert!(
+            matches!(error, BringupError::InvalidResponse(_)),
+            "unexpected canary error: {error}"
+        );
     }
 
     #[tokio::test]
