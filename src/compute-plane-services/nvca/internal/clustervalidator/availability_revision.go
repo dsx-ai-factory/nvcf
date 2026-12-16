@@ -25,6 +25,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/intstr"
 )
 
 // haRevisionAdvice is the advice for quorum members behind their update
@@ -74,6 +75,16 @@ func (g *haGuarantee) judgeLagging(f *haFound, want int32) {
 		}
 		how = fmt.Sprintf("rollingUpdate partition %d holds such members there: lower it to 0 so the rollout "+
 			"replaces them one at a time", partition)
+		if ru := sts.Spec.UpdateStrategy.RollingUpdate; ru != nil && ru.MaxUnavailable != nil {
+			if n, err := intstr.GetScaledValueFromIntOrPercent(ru.MaxUnavailable, int(want), false); err == nil &&
+				n > 1 {
+				// With maxUnavailable above 1 the rollout replaces that many at
+				// once, which can take a quorum below its majority.
+				how = fmt.Sprintf("rollingUpdate partition %d holds such members there: set rollingUpdate."+
+					"maxUnavailable to 1, then lower the partition to 0 so the rollout replaces them one at a time "+
+					"(maxUnavailable %s replaces up to %d at once)", partition, ru.MaxUnavailable.String(), n)
+			}
+		}
 	}
 	names := make([]string, len(lagging))
 	// lacking groups the members that lack placement terms by the terms they

@@ -713,6 +713,10 @@ func TestSuite_LinkedRecheckThatCannotObserveKeepsTheFirstResult(t *testing.T) {
 	assert.True(t, *state.Tier2StatefulSetsOK)
 	assert.Contains(t, buf.String(), "The recheck could not observe Tier-2 StatefulSets; what its first run "+
 		"observed stands")
+	// The published summary says the kept result is not from the recheck.
+	summary := buildSummary(state, time.Now(), false, VerdictNotReady)
+	assert.Contains(t, strings.Join(summary.Warnings, "; "), "Recheck: Tier-2 StatefulSets could not be observed "+
+		"again when the checks linked to it were rechecked; its result is from the first run")
 }
 
 // Only a check run again because it is linked to one that did not pass keeps

@@ -24,11 +24,14 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/intstr"
 )
 
 // revise moves release's StatefulSet to update revision <name>-r2 and leaves
-// the members at the ordinals in behind on <name>-r1. Members on r2 carry its
-// template's placement terms; those behind carry them only when keepTerms.
+// the members at the ordinals in behind on <name>-r1, with its status counts
+// as the pods' revisions give them. Members on r2 carry its template's
+// placement terms; those behind carry them only when keepTerms. A test that
+// needs a stale status sets the counts after it.
 func (f *haFixture) revise(release string, strategy appsv1.StatefulSetUpdateStrategyType, keepTerms bool,
 	behind ...int) {
 	s := f.sets[release]
@@ -48,6 +51,9 @@ func (f *haFixture) revise(release string, strategy appsv1.StatefulSetUpdateStra
 			p.Spec.TopologySpreadConstraints = s.Spec.Template.Spec.TopologySpreadConstraints
 		}
 	}
+	behindCount := int32(len(behind))
+	s.Status.UpdatedReplicas = int32(len(f.pods[release])) - behindCount
+	s.Status.CurrentReplicas = behindCount
 }
 
 // partition holds release's RollingUpdate at partition n.
@@ -137,10 +143,23 @@ func TestCheckHAGuarantee_MembersHeldBelowAPartition(t *testing.T) {
 	f.revise("nats", appsv1.RollingUpdateStatefulSetStrategyType, false, 0, 1)
 	f.partition("nats", 2)
 	state, log := f.run(t, false, nil)
-	haOutcome(t, "held", state, log, false, []string{"nats-system/nats: members nats-0 and nats-1 are not on update " +
-		"revision nats-r2 and lack the required hostname pod anti-affinity and the DoNotSchedule zone spread of maxSkew 1 its " +
-		"template renders, mode enforced requires that placement in effect on every member; rollingUpdate " +
-		"partition 2 holds such members there: lower it to 0 so the rollout replaces them one at a time"}, nil)
+	const behind = "nats-system/nats: members nats-0 and nats-1 are not on update revision nats-r2 and lack the " +
+		"required hostname pod anti-affinity and the DoNotSchedule zone spread of maxSkew 1 its template " +
+		"renders, mode enforced requires that placement in effect on every member; "
+	haOutcome(t, "held", state, log, false, []string{behind + "rollingUpdate partition 2 holds such members " +
+		"there: lower it to 0 so the rollout replaces them one at a time"}, nil)
+
+	// With maxUnavailable above 1, lowering the partition alone would replace
+	// more than one member at once, so the advice sets it to 1 first.
+	f = newHAFixture(t, HAModeEnforced)
+	f.revise("nats", appsv1.RollingUpdateStatefulSetStrategyType, false, 0, 1)
+	f.partition("nats", 2)
+	two := intstr.FromInt32(2)
+	f.sets["nats"].Spec.UpdateStrategy.RollingUpdate.MaxUnavailable = &two
+	state, log = f.run(t, false, nil)
+	haOutcome(t, "held, maxUnavailable 2", state, log, false, []string{behind + "rollingUpdate partition 2 holds " +
+		"such members there: set rollingUpdate.maxUnavailable to 1, then lower the partition to 0 so the rollout " +
+		"replaces them one at a time (maxUnavailable 2 replaces up to 2 at once)"}, nil)
 
 	for name, change := range map[string]func(*haFixture){
 		"rolling":            func(*haFixture) {},
