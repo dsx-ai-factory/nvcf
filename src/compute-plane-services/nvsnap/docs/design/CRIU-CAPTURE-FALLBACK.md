@@ -466,11 +466,8 @@ a cluster each configuration would spend up to three captures, each with a faile
   - a pod admitted before the drivers changed is not captured (`considerGroupCapture`, and again in
     `captureGroup` with the read its keys are made from), and its capture hold is released;
   - under namespace capture, admission holds nothing: no edge readiness gate and no worker hold
-    (`nsCaptureAdmission`, `NamespaceCaptureAdmission.DriverGate`), since no capture would ever decide them. A hold
-    installed before the drivers changed is released on the pod's next event (`releaseUnderDriverGate`, reason
-    `DriverIneligible`), unless a capture of the namespace is still running (a pod marked as being captured, or
-    a group record still `capturing` for it, `captureRunning`): then the holds are kept, the worker hold renewed,
-    until that capture ends or the hold limit;
+    (`nsCaptureAdmission`, `NamespaceCaptureAdmission.DriverGate`), since no capture would ever decide them. A
+    node's driver changes only while it is drained, so no pod holds a gate from before;
   - the checkpoint reaper keeps the cachedir records these pods are seeded from, which have no group record.
 - **The key names the driver.** With one major reported, the group record key is made with it
   (`criuGroupKeyDriver`; the tenant scope is unchanged) and the record keeps it (`driver`). A capture is never
