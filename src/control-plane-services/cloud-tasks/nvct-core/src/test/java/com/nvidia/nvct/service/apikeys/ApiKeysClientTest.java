@@ -29,6 +29,7 @@ import static org.springframework.http.MediaType.TEXT_HTML_VALUE;
 
 import tools.jackson.databind.json.JsonMapper;
 import com.nvidia.boot.exceptions.ForbiddenException;
+import com.nvidia.boot.exceptions.UpstreamException;
 import com.nvidia.nvct.IntegrationTestConfiguration;
 import com.nvidia.nvct.NvctTestApp;
 import com.nvidia.nvct.configuration.staticclientauth.StaticClientAuthConfiguration.StaticClientApiKeysProperties;
@@ -125,6 +126,32 @@ class ApiKeysClientTest {
                 .isInstanceOf(ForbiddenException.class);
     }
 
+    // A JSON null is an answer without a result, so the key is denied.
+    @Test
+    void fetchApiKeyValidationResultWithJsonNullBodyIsForbidden() {
+        stubRawResponse(APPLICATION_JSON_VALUE, "null");
+
+        assertThatThrownBy(() -> apiKeysClient().fetchApiKeyValidationResult("my-api-key"))
+                .isInstanceOf(ForbiddenException.class);
+    }
+
+    // A zero-length body is no answer, so it is an outage and ApiKeysService may use its backup.
+    @Test
+    void fetchApiKeyValidationResultWithEmptyBodyIsUpstreamFailure() {
+        stubRawResponse(APPLICATION_JSON_VALUE, "");
+
+        assertThatThrownBy(() -> apiKeysClient().fetchApiKeyValidationResult("my-api-key"))
+                .isInstanceOf(UpstreamException.class);
+    }
+
+    private static void stubRawResponse(String contentType, String body) {
+        MockApiKeysServer.getMockApiKeysServer().stubFor(
+                post(urlPathEqualTo(EVALUATION_URI_PATH))
+                        .willReturn(aResponse().withStatus(200)
+                                            .withHeader(CONTENT_TYPE, contentType)
+                                            .withBody(body)));
+    }
+
     Stream<Arguments> unreadableResults() {
         return Stream.of(
                 Arguments.of("invalid JSON", APPLICATION_JSON_VALUE, "not json"),
@@ -140,11 +167,7 @@ class ApiKeysClientTest {
     @MethodSource("unreadableResults")
     void fetchApiKeyValidationResultWithUnreadableResultIsForbidden(
             String name, String contentType, String body) {
-        MockApiKeysServer.getMockApiKeysServer().stubFor(
-                post(urlPathEqualTo(EVALUATION_URI_PATH))
-                        .willReturn(aResponse().withStatus(200)
-                                            .withHeader(CONTENT_TYPE, contentType)
-                                            .withBody(body)));
+        stubRawResponse(contentType, body);
 
         assertThatThrownBy(() -> apiKeysClient().fetchApiKeyValidationResult("my-api-key"))
                 .isInstanceOf(ForbiddenException.class)

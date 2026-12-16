@@ -28,6 +28,7 @@ import java.util.EnumMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.UUID;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.StringUtils;
@@ -73,7 +74,8 @@ public class WorkerNotaryService {
             new EnumMap<>(InstanceBinding.class);
 
     // instanceBindingMode should stay ENFORCE. Use AUDIT to find instances that would be rejected
-    // before enforcing, and OFF only as an emergency switch: both apply to every function.
+    // before enforcing, and OFF only as an emergency switch: both apply to every function. An
+    // empty setting arrives as null and is treated as ENFORCE, like an unset one.
     public WorkerNotaryService(
             NotaryClient notaryClient,
             FunctionLookupService functionLookupService,
@@ -84,7 +86,8 @@ public class WorkerNotaryService {
         this.notaryClient = notaryClient;
         this.functionLookupService = functionLookupService;
         this.functionDeploymentLookupService = functionDeploymentLookupService;
-        this.instanceBindingMode = instanceBindingMode;
+        this.instanceBindingMode =
+                Objects.requireNonNullElse(instanceBindingMode, InstanceBindingMode.ENFORCE);
         for (var binding : InstanceBinding.values()) {
             instanceBindingCounters.put(binding, meterRegistry.counter(
                     INSTANCE_BINDING_COUNTER, "outcome", binding.tag));
@@ -130,7 +133,6 @@ public class WorkerNotaryService {
             log.error(mesg);
             throw new ForbiddenException(mesg);
         }
-        // AUDIT: allow the request, but record what ENFORCE would reject.
         log.warn(mesg);
     }
 

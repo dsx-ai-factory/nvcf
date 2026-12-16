@@ -132,6 +132,19 @@ class WorkerNotaryServiceTest {
         assertThat(count("missing_version_deployment")).isEqualTo(1);
     }
 
+    // An empty setting arrives as null and must enforce, like an unset one.
+    @Test
+    void emptyModeRejectsInstanceOfAnotherDeployment() {
+        var service = service(null);
+
+        assertThatThrownBy(() -> service.validateAndIssueInstanceAssertion(
+                FUNCTION_ID, VERSION_ID, instance(UUID.randomUUID()), INSTANCE_IPS))
+                .isInstanceOf(ForbiddenException.class)
+                .hasMessageContaining(notBound());
+        verify(notaryClient, never()).issueInstanceCredentialAssertionToken(
+                any(), any(), any(), any());
+    }
+
     @Test
     void auditIssuesAssertionAndCountsWhatEnforceWouldReject() {
         var service = service(InstanceBindingMode.AUDIT);

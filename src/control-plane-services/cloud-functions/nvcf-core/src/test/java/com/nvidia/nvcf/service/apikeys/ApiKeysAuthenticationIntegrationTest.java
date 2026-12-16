@@ -89,6 +89,8 @@ class ApiKeysAuthenticationIntegrationTest {
         return Stream.of(
                 Arguments.of("allowed-false", (Runnable) () -> setApiKeyValidationResponse(
                         TEST_NCA_ID, TEST_OWNER_ID, List.of(), List.of(), false)),
+                Arguments.of("json-null", (Runnable) () -> setRawApiKeyValidationResponse(
+                        MediaType.APPLICATION_JSON_VALUE, "null")),
                 Arguments.of("invalid-json", (Runnable) () -> setRawApiKeyValidationResponse(
                         MediaType.APPLICATION_JSON_VALUE, "not json")),
                 Arguments.of("wrong-shape", (Runnable) () -> setRawApiKeyValidationResponse(

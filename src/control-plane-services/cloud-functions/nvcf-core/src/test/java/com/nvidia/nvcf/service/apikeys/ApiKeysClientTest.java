@@ -26,6 +26,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import com.github.tomakehurst.wiremock.WireMockServer;
 import com.github.tomakehurst.wiremock.core.WireMockConfiguration;
 import com.nvidia.boot.exceptions.ForbiddenException;
+import com.nvidia.boot.exceptions.UpstreamException;
 import com.nvidia.nvcf.configuration.staticclientauth.StaticClientAuthConfiguration.StaticClientApiKeysProperties;
 import com.nvidia.nvcf.service.apikeys.ApiKeyValidationResult.RateLimitAttributes;
 import java.util.Optional;
@@ -115,6 +116,32 @@ class ApiKeysClientTest {
                 .isInstanceOf(ForbiddenException.class);
     }
 
+    // A JSON null is an answer without a result, so the key is denied.
+    @Test
+    void fetchApiKeyValidationResult_forbiddenWhenBodyIsJsonNull() {
+        stubRawResponse(MediaType.APPLICATION_JSON_VALUE, "null");
+
+        assertThatThrownBy(() -> client.fetchApiKeyValidationResult("key-1"))
+                .isInstanceOf(ForbiddenException.class);
+    }
+
+    // A zero-length body is no answer, so it is an outage and ApiKeysService may use its backup.
+    @Test
+    void fetchApiKeyValidationResult_upstreamWhenBodyIsEmpty() {
+        stubRawResponse(MediaType.APPLICATION_JSON_VALUE, "");
+
+        assertThatThrownBy(() -> client.fetchApiKeyValidationResult("key-1"))
+                .isInstanceOf(UpstreamException.class);
+    }
+
+    private void stubRawResponse(String contentType, String body) {
+        server.stubFor(post(urlPathEqualTo(EVALUATION_URI))
+                               .willReturn(aResponse().withStatus(200)
+                                                   .withHeader(HttpHeaders.CONTENT_TYPE,
+                                                               contentType)
+                                                   .withBody(body)));
+    }
+
     static Stream<Arguments> unreadableResults() {
         return Stream.of(
                 Arguments.of("invalid JSON", MediaType.APPLICATION_JSON_VALUE, "not json"),
@@ -131,11 +158,7 @@ class ApiKeysClientTest {
     @MethodSource("unreadableResults")
     void fetchApiKeyValidationResult_forbiddenWhenResultUnreadable(
             String name, String contentType, String body) {
-        server.stubFor(post(urlPathEqualTo(EVALUATION_URI))
-                               .willReturn(aResponse().withStatus(200)
-                                                   .withHeader(HttpHeaders.CONTENT_TYPE,
-                                                               contentType)
-                                                   .withBody(body)));
+        stubRawResponse(contentType, body);
 
         assertThatThrownBy(() -> client.fetchApiKeyValidationResult("key-1"))
                 .isInstanceOf(ForbiddenException.class)
