@@ -837,12 +837,26 @@ static char *ux_maker(const void *addr)
  * that inherited stand-ins or an unfinished operation. */
 #define UX_CALL(ret) \
     NOCANCEL;        \
-    shim_image();    \
-    if (ux_inherited) return ret
+    if (ucx_child_refused()) return ret
+
+/* Config calls are outside the work gate. A fork can see an empty
+ * registry between entering config_read and recording the result, or
+ * after removing the last config but before its release returns. */
+static int ux_configuring;
+static void ux_config_done(int *unused)
+{
+    (void)unused;
+    shim_image();
+    if (!ux_inherited) __atomic_sub_fetch(&ux_configuring, 1, __ATOMIC_SEQ_CST);
+}
+#define UX_CONFIG_CALL(ret) \
+    UX_CALL(ret); \
+    int configuring __attribute__((cleanup(ux_config_done), unused)) = \
+        __atomic_add_fetch(&ux_configuring, 1, __ATOMIC_SEQ_CST)
 
 API ucs_status_t ucp_config_read(const char *env_prefix, const char *filename, ucp_config_t **config_p)
 {
-    UX_CALL(UCS_ERR_CANCELED);
+    UX_CONFIG_CALL(UCS_ERR_CANCELED);
     struct ux_ucpl *l = ux_lib_for(__builtin_return_address(0));
     if (!l) return UCS_ERR_NO_ELEM;
     ucs_status_t s = l->config_read(env_prefix, filename, config_p);
@@ -859,7 +873,7 @@ API ucs_status_t ucp_config_read(const char *env_prefix, const char *filename, u
 
 API ucs_status_t ucp_config_modify(ucp_config_t *config, const char *name, const char *value)
 {
-    UX_CALL(UCS_ERR_CANCELED);
+    UX_CONFIG_CALL(UCS_ERR_CANCELED);
     pthread_mutex_lock(&ux_mu);
     struct ux_obj *o = ux_find(config, K_CONFIG);
     pthread_mutex_unlock(&ux_mu);
@@ -877,7 +891,7 @@ API ucs_status_t ucp_config_modify(ucp_config_t *config, const char *name, const
 
 API void ucp_config_release(ucp_config_t *config)
 {
-    UX_CALL();
+    UX_CONFIG_CALL();
     pthread_mutex_lock(&ux_mu);
     struct ux_obj *o = ux_find(config, K_CONFIG);
     if (o) {
@@ -890,6 +904,8 @@ API void ucp_config_release(ucp_config_t *config)
     if (l) l->config_release(config);
     if (o) ux_free_obj(o);
 }
+
+#undef UX_CONFIG_CALL
 
 API ucs_status_t ucp_init_version(unsigned api_major_version, unsigned api_minor_version, const ucp_params_t *params,
                                   const ucp_config_t *config, ucp_context_h *context_p)
@@ -3135,7 +3151,7 @@ int nvsnap_ucx_revive(char *reply, size_t n)
 static void ux_child_reset(void)
 {
     if (ux_n_objs || ux_inflight || ux_inflight_req || ux_outstanding || ux_released || ux_poisoned ||
-        ucx_dev_live || n_ucx_dev_tab)
+        ux_configuring || ucx_dev_live || n_ucx_dev_tab)
         ux_inherited = 1;
     ux_objs = NULL;
     ux_n_objs = ux_cap_objs = 0;
@@ -3146,7 +3162,7 @@ static void ux_child_reset(void)
     ux_n_holders = ux_holders_unknown = ux_n_sites = 0;
     memset(ux_sites, 0, sizeof(ux_sites));
     ux_generation = 0;
-    ux_inflight = ux_inflight_req = ux_outstanding = 0;
+    ux_configuring = ux_inflight = ux_inflight_req = ux_outstanding = 0;
     ux_closed = ux_quiesced = ux_held_for_rebind = ux_released = ux_poisoned = 0;
     ux_driving = ux_releasing = ux_keep_status = 0;
     ux_keep_fd = ux_keep_with = -1;

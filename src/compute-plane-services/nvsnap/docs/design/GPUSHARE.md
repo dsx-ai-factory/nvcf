@@ -1539,8 +1539,11 @@ and passes the call on to the caller's UCX copy. No engine code is involved.
   The parent may have been growing a table at the fork.
 
   UCX handles and requests do not cross a fork. When a child inherits
-  tracked objects or device lists, outstanding requests, an active call or an incomplete
-  release, quiesce refuses before release. New intercepted UCX calls in
+  tracked objects or device lists, outstanding requests, an active call
+  or an incomplete release, quiesce refuses before release. This includes
+  a config call that has yet to publish a config or has removed the last
+  one. The first intercepted call starts the child's control socket so
+  the tool can reach that refusal even without CUDA. UCX calls in
   that child return an error, no progress or nothing for void calls until
   exec. Passing an old handle through to UCX could pass a stand-in address.
   Forking inside a UCX callback and continuing the parent call in the

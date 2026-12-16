@@ -705,8 +705,8 @@ static volatile int fl_held, fl_done;
 static void *fl_holder(void *a)
 {
     pthread_mutex_lock(a);
-    fl_held = 1;
-    while (!fl_done) usleep(1000);
+    __atomic_store_n(&fl_held, 1, __ATOMIC_RELEASE);
+    while (!__atomic_load_n(&fl_done, __ATOMIC_ACQUIRE)) usleep(1000);
     pthread_mutex_unlock(a);
     return NULL;
 }
@@ -755,22 +755,42 @@ static void *fork_first(void *arg)
 }
 static void fork_dev_release(void *arg) { ux_destroyed++; }
 
+/* The last config has left the registry, but the call is still inside UCX. */
+static void fork_config_release(ucp_config_t *c)
+{
+    __atomic_store_n(&fl_held, 1, __ATOMIC_RELEASE);
+    while (!__atomic_load_n(&fl_done, __ATOMIC_ACQUIRE)) usleep(1000);
+}
+static void *fork_config(void *arg)
+{
+    static struct ux_ucpl lib = { .config_release = fork_config_release };
+    struct ux_obj *o = ux_new_obj(K_CONFIG, arg, &lib, NULL);
+    o->app = arg;
+    ux_add(o);
+    ucp_config_release(arg);
+    return NULL;
+}
+
 static void fork_ucx(char *o, size_t n, pthread_mutex_t *m, const char *mode)
 {
-    if (!strcmp(mode, "live") || !strcmp(mode, "device") || !strcmp(mode, "active")) {
+    if (!strcmp(mode, "live") || !strcmp(mode, "device") || !strcmp(mode, "active") || !strcmp(mode, "config")) {
         if (!strcmp(mode, "active")) ux_leave();  /* return through a parent frame */
+        /* The intercepted call must make the refusal reachable on the
+         * control socket even if the child never calls CUDA. */
+        ucs_status_t s = ucp_request_check_status(&ux_destroyed);
+        char check[160] = "";
+        ctl("ucx", check, sizeof(check));
         ucx_dev_release(fork_dev_release, &ux_destroyed);
         ucp_request_free(&ux_destroyed);
-        ucs_status_t s = ucp_request_check_status(&ux_destroyed);
         ucp_cleanup((ucp_context_h)&ux_destroyed);
-        start_ctl();
         char a[160] = "", b[160] = "", c[160] = "";
         ctl("hold", a, sizeof(a));
         ctl("quiesce", b, sizeof(b));
         ctl("resume", c, sizeof(c));
         sp(a), sp(b), sp(c);
         snprintf(o, n, "hold=%s quiesce=%.40s resume=%s stale=%d", a, b, c,
-                 ux_destroyed || ux_n_objs || ux_outstanding || ux_inflight || s != UCS_ERR_CANCELED);
+                 ux_destroyed || ux_n_objs || ux_outstanding || ux_inflight || s != UCS_ERR_CANCELED ||
+                 strncmp(check, "ok ucx", 6));
         return;
     }
     if (!strcmp(mode, "threads")) {
@@ -2320,9 +2340,9 @@ int main(int argc, char **argv)
         int raw = argc > 3 && !strcmp(argv[3], "rawfork");
         if (!m) return 3;
         pthread_t t;
-        pthread_create(&t, NULL, fl_holder, m);
-        for (int i = 0; !fl_held && i < 5000; i++) usleep(1000);
-        if (!fl_held) return 3;
+        pthread_create(&t, NULL, !strcmp(mode, "config") ? fork_config : fl_holder, m);
+        for (int i = 0; !__atomic_load_n(&fl_held, __ATOMIC_ACQUIRE) && i < 5000; i++) usleep(1000);
+        if (!__atomic_load_n(&fl_held, __ATOMIC_ACQUIRE)) return 3;
         int res[2];
         if (pipe(res)) return 3;
         extern pid_t _Fork(void);
@@ -2339,7 +2359,7 @@ int main(int argc, char **argv)
         close(res[1]);
         char o[400] = "";
         int st = 0, hung = child_line(k, res[0], o, sizeof(o), 20, &st) < 0;
-        fl_done = 1;
+        __atomic_store_n(&fl_done, 1, __ATOMIC_RELEASE);
         pthread_join(t, NULL);
         if (!strcmp(mode, "live") && (ux_n_objs != 1 || ux_outstanding != 1 || ux_destroyed)) return 3;
         if (app_fd && fcntl(app_fd, F_GETFD) < 0) return 3;
@@ -3467,7 +3487,7 @@ class ImportKeeper(unittest.TestCase):
         self.assertEqual((out.get("destroyed"), out.get("rebuilt")), ("1", "1"), out)
 
     def test_fork_ucx_child_refuses_inherited_handles_and_resumes(self):
-        for mode in ("live", "device", "active"):
+        for mode in ("live", "device", "active", "config"):
             for how in ("fork", "rawfork"):
                 with self.subTest(how=how, mode=mode):
                     out = self.probe("forkucx", "mu", how, mode)

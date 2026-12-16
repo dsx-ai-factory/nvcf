@@ -7210,13 +7210,23 @@ static void ucx_dev_record(void *h, void (*rel)(void *))
     }
 }
 
+/* Only from an application call. A UCX-only child must have a control
+ * socket on which to refuse quiesce, even when its first call fails. */
+static int ucx_child_refused(void)
+{
+    shim_image();
+    if (!ux_inherited) return 0;
+    start_ctl();
+    return 1;
+}
+
 /* ucs_status_t is a packed enum: one byte, UCS_OK 0, UCS_ERR_NO_ELEM -12. */
 static int8_t ucx_dev_create(int8_t (*real)(const void *, void *), const void *params, void *mem_list_h)
 {
     NOCANCEL;
+    if (ucx_child_refused()) return -22;
     if (!real) return -12;
-    shim_image();
-    if (ux_inherited || nvsnap_ucx_generation()) return -22; /* UNSUPPORTED: its params hold unmapped handles */
+    if (nvsnap_ucx_generation()) return -22; /* UNSUPPORTED: its params hold unmapped handles */
     start_ctl(); /* "quiesce" must reach it to refuse */
     ucx_dev_enter();
     if (nvsnap_ucx_generation()) { /* a rebuild ran while it waited at the gate */
@@ -7233,6 +7243,8 @@ static int8_t ucx_dev_create(int8_t (*real)(const void *, void *), const void *p
     int8_t fn(const void *params, void *mem_list_h) __attribute__((visibility("default")));       \
     int8_t fn(const void *params, void *mem_list_h)                                               \
     {                                                                                             \
+        NOCANCEL;                                                                                 \
+        if (ucx_child_refused()) return -22;                                                       \
         return ucx_dev_create((int8_t (*)(const void *, void *))ucx_dev_real(__builtin_return_address(0), #fn, \
                                                                              (void *)fn), params, mem_list_h); \
     }
@@ -7247,8 +7259,7 @@ UCX_DEV_CREATE(ucp_device_remote_mem_list_create)
 static void ucx_dev_release(void (*dflt)(void *), void *mem_list_h)
 {
     NOCANCEL;
-    shim_image();
-    if (ux_inherited) return;
+    if (ucx_child_refused()) return;
     void (*owner)(void *) = NULL;
     int counted = 0;
     pthread_mutex_lock(&ucx_dev_mu);
@@ -7272,8 +7283,7 @@ void ucp_device_mem_list_release(void *mem_list_h) __attribute__((visibility("de
 void ucp_device_mem_list_release(void *mem_list_h)
 {
     NOCANCEL;
-    shim_image();
-    if (ux_inherited) return;
+    if (ucx_child_refused()) return;
     pthread_mutex_lock(&ucx_dev_mu);
     int known = 0;
     for (int i = 0; mem_list_h && !known && i < n_ucx_dev_tab; i++) known = ucx_dev_tab[i].h == mem_list_h;
