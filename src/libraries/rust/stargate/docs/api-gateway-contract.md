@@ -236,7 +236,7 @@ Common errors:
 | `502` | `upstream_unreachable` | Tunnel or transport failure. | Treat as serving failure. |
 | `502` | `upstream_redirect_refused` | The model server answered with a redirect that Pylon does not follow: another origin, an unusable `Location`, or too many hops. Not retryable. | Treat as serving failure. |
 | `503` | `no_available_backend` | No backend could take the request. | Treat as serving failure. |
-| `503` | `no_ready_backends` | Known target with no ready backend: inactive, recently deregistered, or every backend failed this request. Carries `Retry-After`. | Retryable. Relay `Retry-After`. |
+| `503` | `no_ready_backends` | Known target with no ready backend: inactive, recently deregistered, or every backend failed this request. Carries `Retry-After`. For the tunnel-loss exception, see [Retry Rules](#retry-rules). | Retryable. Relay `Retry-After`. |
 | `503` | `overloaded_error` | Capacity or admission rejection. | Treat as serving failure. |
 | `503` | `local_connect_failure` | Pylon could not connect to its model server. | Treat as serving failure. |
 | `503` | `model_generation_unavailable` | Pylon has not admitted the model generation. | Treat as serving failure. |
@@ -256,18 +256,25 @@ POST, the backend may already have processed it. By default, Stargate returns
 an error without replay.
 
 Enable retries only if every workload on this Stargate instance can tolerate
-duplicate execution. Set `--proxy-max-tunnel-loss-retries 1` or
-`STARGATE_PROXY_MAX_TUNNEL_LOSS_RETRIES=1` to allow one retry after tunnel
-loss. The default is `0` (disabled).
+duplicate execution. Set `STARGATE_PROXY_MAX_TUNNEL_LOSS_RETRIES=1` to allow
+one retry after tunnel loss. The default is `0` (disabled). Prefer the
+environment variable for rollback. Older binaries ignore it but reject the
+equivalent `--proxy-max-tunnel-loss-retries 1` flag.
 
 Stargate can replay a fully buffered POST on another backend if the connection
 for that attempt fails before response headers. A header timeout or a stream
 reset alone does not qualify. Stargate never replays a response that has started.
 
+Stargate checks admission again and excludes the failed backend. If no
+alternate backend is available, Stargate returns `502 upstream_unreachable`
+without `Retry-After`. A capacity rejection returns `503 overloaded_error`.
+
 Each tunnel-loss retry also counts toward `--proxy-max-request-retries`
 (default `2`). For example, one retry after a Pylon rejection leaves at most
-one retry for tunnel loss. If supplied, `x-stargate-max-wait-ms` limits when
-Stargate can start a retry. It does not limit response duration.
+one retry for tunnel loss. If supplied, `x-stargate-max-wait-ms` includes
+the wait for a stream on the alternate tunnel. If the budget expires before
+Stargate submits the replay body, Stargate returns `502`. The retry budget
+does not limit response duration.
 
 The option does not shorten [tunnel failure detection](tunnel-transports.md).
 For example, to test a 10 s crash window on a reverse tunnel, set
@@ -275,8 +282,7 @@ For example, to test a 10 s crash window on a reverse tunnel, set
 `--reverse-tunnel-keep-alive-interval-ms 1500`. With `stargate-k8s-router`,
 also configure `--relay-idle-timeout-ms` and `--relay-keep-alive-ms` on the
 relay. Shorter timeouts can disconnect healthy peers during network stalls.
-Test under load before rollout. Remove the opt-in flag before rollback to
-a version that does not recognize it.
+Test under load before rollout.
 
 Pylon may return retryable `429` with
 `x-stargate-retry-reason: queue_estimate_mismatch` before upstream execution.

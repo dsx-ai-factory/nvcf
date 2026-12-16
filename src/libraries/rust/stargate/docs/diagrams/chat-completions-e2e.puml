@@ -69,10 +69,10 @@ note over Proxy,QuicProxy
   Transport failures may be retried before body submission.
   After submission, the backend may have applied the POST.
   By default, a transport failure ends the request.
-  With --proxy-max-tunnel-loss-retries 1, Stargate can retry
+  With STARGATE_PROXY_MAX_TUNNEL_LOSS_RETRIES=1, Stargate can retry
   a fully buffered POST once on another backend if the original
-  tunnel fails before response headers. This retry also uses
-  the shared request retry budget.
+  tunnel fails before response headers. Stargate checks admission
+  again and opens the stream within the shared retry budget.
   Registration loss alone does not interrupt a live stream.
   Explicit retryable pylon rejections can still be replayed
   within the configured retry limits.

@@ -110,6 +110,11 @@ impl TunnelLossRecovery {
         result: Result<Response<Body>, StatusCode>,
     ) -> Result<Response<Body>, StatusCode> {
         match result {
+            // Hyper drops a 204 body without polling it.
+            Ok(response) if response.status() == StatusCode::NO_CONTENT => {
+                self.outcome = TunnelLossRecoveryOutcome::Success;
+                Ok(response)
+            }
             Ok(response) if response.status().is_success() => {
                 Ok(response.map(|body| self.track_body(body)))
             }
@@ -336,6 +341,10 @@ impl<'a> ProxyRequestRun<'a> {
                     self.failed_cluster_ids.insert(cluster_id);
                     return None;
                 }
+                ProxyAttemptOutcome::RetryRoutingWithoutBackend(inference_server_id) => {
+                    self.failed_backend_ids.insert(inference_server_id);
+                    return None;
+                }
             }
         }
     }
@@ -389,6 +398,7 @@ impl<'a> ProxyRequestRun<'a> {
                     routing_retry_attempts: self.routing_retry_attempts,
                     capacity_rejected: self.last_attempt_capacity_rejected,
                     routing_capacity_rejected: self.routing_capacity_rejected,
+                    tunnel_lost: self.tunnel_loss_recovery.is_some(),
                 }))
             }
         }

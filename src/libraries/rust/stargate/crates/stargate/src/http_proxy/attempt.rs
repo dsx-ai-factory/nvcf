@@ -71,6 +71,7 @@ pub(super) enum ProxyAttemptOutcome {
     RetrySameBackend(Arc<RoutedInferenceServerSnapshot>),
     RetryAlternateBackend(String),
     RetryAlternateCluster(String),
+    RetryRoutingWithoutBackend(String),
 }
 
 impl ProxyRequestRun<'_> {
@@ -128,12 +129,12 @@ impl ProxyRequestRun<'_> {
         }
         // Routing waits and reconnects can outlast the deadline checked when
         // the replay was allowed.
-        if self.attempt_counters.tunnel_loss_retries > 0
-            && !retry_budget_has_remaining(self.request.retry_deadline)
-        {
-            let disposition =
-                FinalRetryDisposition::Exhausted(RETRY_REASON_BUDGET_EXHAUSTED.to_string());
-            return finish_attempt(self, chosen, disposition, Err(StatusCode::BAD_GATEWAY));
+        let replay_deadline = self
+            .request
+            .retry_deadline
+            .filter(|_| self.attempt_counters.tunnel_loss_retries > 0);
+        if !retry_budget_has_remaining(replay_deadline) {
+            return finish_unsent_replay(self);
         }
 
         let reservation: Option<RoutingReservation> =
@@ -177,6 +178,7 @@ impl ProxyRequestRun<'_> {
             self.request.method.clone(),
             &self.request.path_and_query,
             attempt_headers,
+            replay_deadline,
             || {
                 // The tunnel calls this after opening the stream and sending
                 // the request head, so the soft expiry starts only once the
@@ -194,6 +196,11 @@ impl ProxyRequestRun<'_> {
 
         let upstream = match upstream {
             Ok(upstream) => upstream,
+            Err(ProxyError::BeforeSubmission(_))
+                if !retry_budget_has_remaining(replay_deadline) =>
+            {
+                return finish_unsent_replay(self);
+            }
             Err(error) => {
                 match decide_proxy_error_retry(
                     error,
@@ -208,6 +215,10 @@ impl ProxyRequestRun<'_> {
                         return finish_attempt(self, chosen, disposition, Err(error.status()));
                     }
                     RetryDecision::Retry(ProxyRetry::TunnelLost) => {
+                        // Rerouted admission must not count this request twice.
+                        if let Some(reservation) = reservation {
+                            reservation.release();
+                        }
                         self.attempt_counters.tunnel_loss_retries += 1;
                         let metrics = &self.app.metrics;
                         self.tunnel_loss_recovery
@@ -218,7 +229,7 @@ impl ProxyRequestRun<'_> {
                             RETRY_REASON_TUNNEL_LOST,
                             "retrying submitted request after tunnel loss before response headers",
                         );
-                        return ProxyAttemptOutcome::RetryAlternateBackend(
+                        return ProxyAttemptOutcome::RetryRoutingWithoutBackend(
                             chosen.inference_server_id.clone(),
                         );
                     }
@@ -486,7 +497,7 @@ fn finish_attempt(
         )
         .inc();
     if let Some(failure) = failure {
-        failure.log(run, chosen, status);
+        failure.log(run, Some(chosen), status);
     }
     if capacity_rejected {
         return ProxyAttemptOutcome::ReturnFinal(overloaded_response());
@@ -495,6 +506,26 @@ fn finish_attempt(
         Ok(response) => ProxyAttemptOutcome::ReturnFinal(response),
         Err(status) => ProxyAttemptOutcome::ProxyError(status),
     }
+}
+
+/// The alternate never received the replay, so the final status names no backend.
+fn finish_unsent_replay(run: &ProxyRequestRun<'_>) -> ProxyAttemptOutcome {
+    let status = StatusCode::BAD_GATEWAY;
+    let disposition = FinalRetryDisposition::Exhausted(RETRY_REASON_BUDGET_EXHAUSTED.to_string());
+    let metrics = &run.app.metrics;
+    Span::current().record("proxy.retry_reason", RETRY_REASON_BUDGET_EXHAUSTED);
+    metrics
+        .proxy_retry_exhausted_total(
+            run.routing_key(),
+            run.model_id(),
+            RETRY_REASON_BUDGET_EXHAUSTED,
+        )
+        .inc();
+    metrics
+        .requests_total(run.routing_key(), run.model_id(), "", status.as_str())
+        .inc();
+    RequestFailureContext::new(&disposition, &Err(status)).log(run, None, status);
+    ProxyAttemptOutcome::ProxyError(status)
 }
 
 /// Client errors passed through unchanged are the caller's problem; every
@@ -543,14 +574,14 @@ impl RequestFailureContext {
     fn log(
         &self,
         run: &ProxyRequestRun<'_>,
-        chosen: &RoutedInferenceServerSnapshot,
+        chosen: Option<&RoutedInferenceServerSnapshot>,
         status: StatusCode,
     ) {
         warn!(
             routing_key = ?run.routing_key(),
             model_id = %run.model_id(),
-            inference_server_id = %chosen.inference_server_id,
-            cluster_id = %chosen.cluster_id,
+            inference_server_id = %chosen.map_or("", |chosen| chosen.inference_server_id.as_str()),
+            cluster_id = %chosen.map_or("", |chosen| chosen.cluster_id.as_str()),
             status = status.as_u16(),
             source = %self.source,
             disposition = %self.disposition,
