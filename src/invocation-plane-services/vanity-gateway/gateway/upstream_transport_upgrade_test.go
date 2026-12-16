@@ -130,17 +130,27 @@ func TestUpstreamTransportEndsUpgradedWriteAfterReset(t *testing.T) {
 }
 
 // startGatewayProxy serves the gateway's reverse proxy over the traced
-// transport in front of upstream and returns its URL.
-func startGatewayProxy(t *testing.T, upstream *resetUpstream, transport http.RoundTripper) string {
+// transport in front of upstream. It returns the proxy's URL and the errors
+// the proxy answers with.
+func startGatewayProxy(t *testing.T, upstream *resetUpstream, transport http.RoundTripper) (string, <-chan error) {
 	t.Helper()
 	proxy := newGatewayReverseProxy(middleware.TracedRoundTripper(transport))
+	proxyErrs := make(chan error, 16)
+	answer := proxy.ErrorHandler
+	proxy.ErrorHandler = func(w http.ResponseWriter, r *http.Request, err error) {
+		select {
+		case proxyErrs <- err:
+		default:
+		}
+		answer(w, r, err)
+	}
 	gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		r.URL.Scheme = "http"
 		r.URL.Host = upstream.ln.Addr().String()
 		proxy.ServeHTTP(w, r)
 	}))
 	t.Cleanup(gateway.Close)
-	return gateway.URL
+	return gateway.URL, proxyErrs
 }
 
 // readAll reads r to its end and sends what it got.
@@ -187,7 +197,7 @@ func TestGatewayProxyEndsUpgradedStreamAfterReset(t *testing.T) {
 		upstream := startResetUpstream(t, resetAnswer{})
 		transport := newUpstreamTransport()
 		t.Cleanup(transport.CloseIdleConnections)
-		gatewayURL := startGatewayProxy(t, upstream, transport)
+		gatewayURL, _ := startGatewayProxy(t, upstream, transport)
 
 		outcomes := map[string]int{}
 		for range tries {
@@ -223,7 +233,8 @@ func TestGatewayProxyEndsUpgradedStreamAfterReset(t *testing.T) {
 			return conn, err
 		}
 
-		tunnel := upgrade(t, client, startGatewayProxy(t, upstream, transport)+"/upgrade-reset")
+		gatewayURL, _ := startGatewayProxy(t, upstream, transport)
+		tunnel := upgrade(t, client, gatewayURL+"/upgrade-reset")
 		// The upstream sends its bytes only after the client starts writing.
 		armed.Store(true)
 		written := writeUntilError(tunnel)
@@ -242,4 +253,97 @@ func TestGatewayProxyEndsUpgradedStreamAfterReset(t *testing.T) {
 		require.Empty(t, ackErrs, "the upstream must reset only after the proxy acknowledged its bye")
 		require.Equal(t, 1, acked)
 	})
+}
+
+// watchedConn is a gated upstream connection that sends each error its writes
+// return on failed.
+type watchedConn struct {
+	*gatedConn
+	failed chan<- error
+}
+
+func (c *watchedConn) Write(p []byte) (int, error) {
+	n, err := c.gatedConn.Write(p)
+	c.report(err)
+	return n, err
+}
+
+// ReadFrom keeps the connection's own ReadFrom, which the transport uses for
+// most of a Content-Length upload.
+func (c *watchedConn) ReadFrom(r io.Reader) (int64, error) {
+	n, err := c.gatedConn.ReadFrom(r)
+	c.report(err)
+	return n, err
+}
+
+func (c *watchedConn) report(err error) {
+	if err == nil {
+		return
+	}
+	select {
+	case c.failed <- err:
+	default:
+	}
+}
+
+// TestGatewayProxyEndsUploadAfterRejectedUpgrade covers an upstream that,
+// while the client is still uploading, switches to a protocol the client did
+// not ask for and then resets. The proxy rejects the switch and leaves the
+// upgraded connection open, so the upload's held write must end once the
+// request has ended.
+func TestGatewayProxyEndsUploadAfterRejectedUpgrade(t *testing.T) {
+	skipWithoutSocketState(t)
+	upstream := startResetUpstream(t, resetAnswer{waitAcked: true})
+	transport := newUpstreamTransport()
+	t.Cleanup(transport.CloseIdleConnections)
+	held := signalHolds(transport)
+	// The proxy reads the 101 only after the upload's write is held.
+	var armed atomic.Bool
+	armed.Store(true)
+	gate := make(chan struct{})
+	written := make(chan error, 1)
+	dial := transport.DialContext
+	transport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		conn, err := dial(ctx, network, addr)
+		if hold, ok := conn.(*resetHoldConn); ok {
+			return &watchedConn{gatedConn: &gatedConn{resetHoldConn: hold, armed: &armed, open: gate}, failed: written}, err
+		}
+		return conn, err
+	}
+	gatewayURL, proxyErrs := startGatewayProxy(t, upstream, transport)
+	openGate := sync.OnceFunc(func() { close(gate) })
+	t.Cleanup(openGate)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, gatewayURL+"/upgrade-other", &fillReader{n: resetUploadSize})
+	require.NoError(t, err)
+	req.ContentLength = resetUploadSize
+	req.Header.Set("Connection", "Upgrade")
+	req.Header.Set("Upgrade", "test")
+	client := &http.Transport{}
+	sent := make(chan struct{})
+	go func() {
+		defer close(sent)
+		if resp, err := client.RoundTrip(req); err == nil {
+			_ = resp.Body.Close()
+		}
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-sent
+		client.CloseIdleConnections()
+	})
+
+	requireHeld(t, held, written)
+	openGate()
+	select {
+	case err := <-proxyErrs:
+		require.ErrorContains(t, err, "switch protocol")
+	case <-time.After(5 * time.Second):
+		t.Fatal("the proxy had not answered 5 seconds after it could read the 101")
+	}
+	requireWriteEnded(t, written, "the proxy rejected the switch")
+	acked, ackErrs := upstream.answersAcked()
+	require.Empty(t, ackErrs, "the upstream must reset only after the proxy acknowledged its 101")
+	require.Equal(t, 1, acked)
 }

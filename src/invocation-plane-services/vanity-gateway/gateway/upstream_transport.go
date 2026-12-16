@@ -36,7 +36,7 @@ import (
 // upstream sent before resetting an upload reaches the caller. HTTPS
 // connections come from dialUpstreamTLS and are not wrapped. Review both
 // before giving this transport a proxy or HTTP/2.
-func newUpstreamTransport() *http.Transport {
+func newUpstreamTransport() *upstreamTransport {
 	dialer := &net.Dialer{Timeout: 5 * time.Second}
 	transport := &http.Transport{
 		IdleConnTimeout:     30 * time.Second,
@@ -52,7 +52,26 @@ func newUpstreamTransport() *http.Transport {
 	transport.DialTLSContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
 		return dialUpstreamTLS(ctx, dialer, transport.TLSClientConfig, network, addr)
 	}
-	return transport
+	return &upstreamTransport{Transport: transport}
+}
+
+// upstreamTransport is the transport newUpstreamTransport returns.
+type upstreamTransport struct {
+	*http.Transport
+}
+
+// RoundTrip closes the connection of a 101 response once its request ends. A
+// 101 hands the connection to the caller, and the reverse proxy leaves it
+// open when it rejects the switch. A write held on that connection would then
+// never be released. The reverse proxy closes an accepted switch when the
+// request ends as well.
+func (t *upstreamTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := t.Transport.RoundTrip(req)
+	if err == nil && resp.StatusCode == http.StatusSwitchingProtocols {
+		body := resp.Body
+		context.AfterFunc(req.Context(), func() { _ = body.Close() })
+	}
+	return resp, err
 }
 
 // dialUpstreamTLS dials an HTTPS upstream without the reset wrapper. The
@@ -92,8 +111,8 @@ func dialUpstreamTLS(ctx context.Context, dialer *net.Dialer, base *tls.Config, 
 // socket closed. Nothing more can arrive then, so no read waits for new data:
 // each returns what is queued and then the end. The hold ends when the
 // connection's reader gets that end or its owner closes the connection (the
-// transport does on cancel), not on a timer. Every other write error is
-// returned at once.
+// transport does on cancel, and upstreamTransport does when the request of a
+// 101 ends), not on a timer. Every other write error is returned at once.
 //
 // Remove it once the gateway builds with Go 1.28 or later.
 type resetHoldConn struct {

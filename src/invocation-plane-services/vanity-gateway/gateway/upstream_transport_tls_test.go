@@ -48,7 +48,7 @@ func TestUpstreamTransportDialsHTTPS(t *testing.T) {
 	roots := x509.NewCertPool()
 	roots.AddCert(server.Certificate())
 
-	get := func(t *testing.T, ctx context.Context, transport *http.Transport, url string) (*http.Response, error) {
+	get := func(t *testing.T, ctx context.Context, transport *upstreamTransport, url string) (*http.Response, error) {
 		t.Helper()
 		t.Cleanup(transport.CloseIdleConnections)
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)

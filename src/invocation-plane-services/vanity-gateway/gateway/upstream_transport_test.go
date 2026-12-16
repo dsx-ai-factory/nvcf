@@ -174,6 +174,17 @@ func (u *resetUpstream) serve(conn *net.TCPConn) {
 			u.recordAck(err)
 			u.reset(conn)
 			return
+		case "/upgrade-other":
+			// Switch to a protocol the client did not ask for while it is
+			// still uploading, and reset the rest of the upload.
+			_, _ = io.CopyN(io.Discard, req.Body, resetUpstreamRead)
+			_, err := io.WriteString(conn, otherProtocol)
+			if err == nil && u.answer.waitAcked {
+				err = waitAcked(conn)
+			}
+			u.recordAck(err)
+			u.reset(conn)
+			return
 		}
 		_, _ = io.CopyN(io.Discard, req.Body, resetUpstreamRead)
 		if u.answer.stall {
@@ -195,6 +206,9 @@ func (u *resetUpstream) serve(conn *net.TCPConn) {
 }
 
 const switchingProtocols = "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: test\r\n\r\n"
+
+// otherProtocol switches to a protocol the tests never ask for.
+const otherProtocol = "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: other\r\n\r\n"
 
 // reset makes the coming close of conn send a reset at once. A connection the
 // test has already closed needs no reset.
@@ -329,7 +343,7 @@ func skipWithoutSocketState(t *testing.T) {
 
 // signalHolds makes the plain connections transport dials send on the
 // returned channel each time a write starts to hold its error.
-func signalHolds(transport *http.Transport) <-chan struct{} {
+func signalHolds(transport *upstreamTransport) <-chan struct{} {
 	held := make(chan struct{}, 16)
 	dial := transport.DialContext
 	transport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
