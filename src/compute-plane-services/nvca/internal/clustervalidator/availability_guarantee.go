@@ -46,7 +46,7 @@ const (
 	haPDBAdvice = "Restore one PodDisruptionBudget per HA workload, as highAvailability.mode renders them: " +
 		"minAvailable 1 for each replica-safe Deployment and maxUnavailable 1 for each quorum StatefulSet."
 	haPlacementAdvice = "Restore the placement mode enforced renders: required hostname pod anti-affinity and a " +
-		"DoNotSchedule topology.kubernetes.io/zone spread. An explicit {} or [] under global.affinity or " +
+		"DoNotSchedule topology.kubernetes.io/zone spread of maxSkew 1. An explicit {} or [] under global.affinity or " +
 		"global.topologySpreadConstraints removes them."
 	haCoLocationAdvice = "Move co-located replicas onto distinct nodes and zones: add schedulable nodes or zones, " +
 		"then delete one co-located pod so it is rescheduled."
@@ -183,14 +183,23 @@ func checkRenderedPlacement(ctx context.Context, client kubernetes.Interface, st
 	printHeader(state.Log, "HA Guarantee (HA mode not supplied: rendered placement only)")
 	g := &haGuarantee{log: state.Log, state: state}
 	g.findWorkloads(ctx, client, haReplicaSafe)
-	g.readPods(ctx, client)
+	// Only a Deployment with a rule is assessed, so only its pods are read: a
+	// failed read where none has one leaves nothing unknown.
+	var assessed []*haFound
 	var unassessed []string
 	for _, f := range g.found {
-		sep := hostnameSeparation(f.tpl, f.namespace)
-		if sep == separationNone {
+		if hostnameSeparation(f.tpl, f.namespace) == separationNone {
 			unassessed = append(unassessed, f.ref)
-			continue
+		} else {
+			assessed = append(assessed, f)
 		}
+	}
+	found := g.found
+	g.found = assessed
+	g.readPods(ctx, client)
+	g.found = found
+	for _, f := range assessed {
+		sep := hostnameSeparation(f.tpl, f.namespace)
 		node, together := onOneNode(f.ready)
 		switch {
 		case !together:
@@ -208,7 +217,7 @@ func checkRenderedPlacement(ctx context.Context, client kubernetes.Interface, st
 		printInfo(g.log, "  Placement not assessed (no hostname pod anti-affinity or spread selects their own "+
 			"pods): "+strings.Join(unassessed, ", "))
 	}
-	state.HAPlacementAssessed, state.HAPlacementNotAssessed = len(g.found)-len(unassessed), len(unassessed)
+	state.HAPlacementAssessed, state.HAPlacementNotAssessed = len(assessed), len(unassessed)
 	g.verdict()
 }
 
@@ -348,7 +357,9 @@ func (g *haGuarantee) readPods(ctx context.Context, client kubernetes.Interface)
 				continue
 			}
 			f.pods = append(f.pods, p)
-			if isPodReady(p) {
+			// A surplus member a scale-down has not removed yet stays among
+			// the pods, for the rollout, but is no evidence of a wanted one.
+			if isPodReady(p) && (f.sts == nil || desiredMember(f.sts, p)) {
 				f.ready = append(f.ready, p)
 			}
 		}
@@ -587,14 +598,18 @@ func (g *haGuarantee) judgeRendered(f *haFound) {
 	case separationNone:
 		want := "one (ScheduleAnyway or DoNotSchedule)"
 		if enforced {
-			want = "one with whenUnsatisfiable DoNotSchedule"
+			want = "one with whenUnsatisfiable DoNotSchedule and maxSkew 1"
 		}
 		g.find(haFailsEnforced, haPlacementAdvice, "%s: no %s spread selects its pods, %s", f.ref,
 			corev1.LabelTopologyZone, g.mode.asks(haFailsEnforced, want))
 	case separationSoft:
 		if enforced {
-			g.find(haFailsEnforced, haPlacementAdvice, "%s: %s spread is ScheduleAnyway, mode enforced requires "+
-				"DoNotSchedule", f.ref, corev1.LabelTopologyZone)
+			why := "is ScheduleAnyway"
+			if skew := zoneSpreadSkew(f.tpl); skew > 1 {
+				why = fmt.Sprintf("has maxSkew %d", skew)
+			}
+			g.find(haFailsEnforced, haPlacementAdvice, "%s: %s spread %s, mode enforced requires DoNotSchedule "+
+				"with maxSkew 1", f.ref, corev1.LabelTopologyZone, why)
 		}
 	}
 }

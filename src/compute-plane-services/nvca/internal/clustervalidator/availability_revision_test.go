@@ -22,6 +22,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
 // revise moves release's StatefulSet to update revision <name>-r2 and leaves
@@ -62,7 +64,7 @@ func TestCheckHAGuarantee_MembersBehindTheUpdateRevision(t *testing.T) {
 	const onDelete = "; under updateStrategy OnDelete a member moves to it only once deleted: delete such members " +
 		"one at a time, standbys first, and wait for each to be Ready before the next"
 	lacks := map[HAMode]string{
-		HAModeEnforced: "the required hostname pod anti-affinity and the DoNotSchedule zone spread",
+		HAModeEnforced: "the required hostname pod anti-affinity and the DoNotSchedule zone spread of maxSkew 1",
 		HAModePreferred: "the preferred hostname pod anti-affinity or hostname spread and the ScheduleAnyway zone " +
 			"spread",
 	}
@@ -115,7 +117,8 @@ func TestCheckHAGuarantee_MembersBehindTheUpdateRevision(t *testing.T) {
 	state, log = mixed(HAModeEnforced, HAModeEnforced, HAModePreferred).run(t, false, nil)
 	haOutcome(t, "mixed/enforced, short apart", state, log, false, []string{who + "; openbao-server-0 and " +
 		"openbao-server-1 lack " + lacks[HAModeEnforced] + ", and openbao-server-2 lacks the DoNotSchedule zone " +
-		"spread its template renders, " + haAsk(HAModeEnforced, "that placement in effect on every member")}, nil)
+		"spread of maxSkew 1 its template renders, " +
+		haAsk(HAModeEnforced, "that placement in effect on every member")}, nil)
 
 	// Every member recreated: OnDelete never moves the current revision, so
 	// the mismatch alone says nothing.
@@ -135,7 +138,7 @@ func TestCheckHAGuarantee_MembersHeldBelowAPartition(t *testing.T) {
 	f.partition("nats", 2)
 	state, log := f.run(t, false, nil)
 	haOutcome(t, "held", state, log, false, []string{"nats-system/nats: members nats-0 and nats-1 are not on update " +
-		"revision nats-r2 and lack the required hostname pod anti-affinity and the DoNotSchedule zone spread its " +
+		"revision nats-r2 and lack the required hostname pod anti-affinity and the DoNotSchedule zone spread of maxSkew 1 its " +
 		"template renders, mode enforced requires that placement in effect on every member; rollingUpdate " +
 		"partition 2 holds such members there: lower it to 0 so the rollout replaces them one at a time"}, nil)
 
@@ -156,4 +159,28 @@ func TestCheckHAGuarantee_MembersHeldBelowAPartition(t *testing.T) {
 			assert.NotContains(t, w, "are not on update revision", name)
 		}
 	}
+}
+
+// A RollingUpdate partition and the replica count are compared with a pod's
+// replica index, its ordinal less spec.ordinals.start, not its ordinal.
+func TestReplicaIndex_SubtractsTheStartOrdinal(t *testing.T) {
+	replicas, partition := int32(3), int32(2)
+	sts := &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: "db"}, Spec: appsv1.StatefulSetSpec{
+		Replicas: &replicas, Ordinals: &appsv1.StatefulSetOrdinals{Start: 5},
+		UpdateStrategy: appsv1.StatefulSetUpdateStrategy{Type: appsv1.RollingUpdateStatefulSetStrategyType,
+			RollingUpdate: &appsv1.RollingUpdateStatefulSetStrategy{Partition: &partition}},
+	}, Status: appsv1.StatefulSetStatus{UpdateRevision: "db-r2"}}
+	pod := func(name string) *corev1.Pod {
+		return &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: name,
+			Labels: map[string]string{appsv1.ControllerRevisionHashLabelKey: "db-r1"}}}
+	}
+	for name, want := range map[string]int{"db-4": -1, "db-5": 0, "db-7": 2, "db-8": 3, "other-1": -1} {
+		assert.Equal(t, want, replicaIndex(sts, pod(name)), name)
+	}
+	assert.True(t, desiredMember(sts, pod("db-7")))
+	assert.False(t, desiredMember(sts, pod("db-8")), "surplus after the replica count")
+	assert.False(t, desiredMember(sts, pod("db-4")), "below the start ordinal")
+	assert.Contains(t, stalledPodReason(sts, pod("db-6")), "below the rollout partition 2",
+		"db-6 is replica 1, below partition 2")
+	assert.Empty(t, stalledPodReason(sts, pod("db-7")), "db-7 is replica 2, at the partition")
 }
