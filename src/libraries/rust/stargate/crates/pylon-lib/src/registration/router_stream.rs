@@ -297,12 +297,19 @@ pub(super) async fn run_router_registration_stream(
         drop(update_tx);
         drop(advertised_status);
         if let Some(task) = reverse_task {
-            let timeout = if stopped {
-                config.shutdown_drain_timeout
+            if stopped {
+                task.shutdown(config.shutdown_drain_timeout).await;
             } else {
-                TASK_SHUTDOWN_TIMEOUT
-            };
-            task.shutdown(timeout).await;
+                // The router ended the stream. A router that is leaving also
+                // drops out of discovery, which stops this task, and then its
+                // tunnel gets the drain bound like any retired router's.
+                task.shutdown_extending(
+                    TASK_SHUTDOWN_TIMEOUT,
+                    &stop,
+                    config.shutdown_drain_timeout,
+                )
+                .await;
+            }
         }
         if stopped
             || stop

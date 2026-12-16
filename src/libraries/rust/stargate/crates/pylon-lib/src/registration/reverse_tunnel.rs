@@ -245,7 +245,11 @@ pub(super) async fn run_reverse_tunnel_loop(
                             let _ = tokio::time::timeout(accept_window, handle.closed()).await;
                             handle.drain(REVERSE_TUNNEL_CLOSE_LINGER).await;
                         } else {
-                            handle.shutdown().await;
+                            // The router ended the registration. If it then
+                            // leaves, the tunnel drains like a retired one.
+                            handle
+                                .shutdown_or_drain(&registration_stop, REVERSE_TUNNEL_CLOSE_LINGER)
+                                .await;
                         }
                         state_tx.send_if_modified(|state| state.mark_disconnected(&endpoint));
                         return;

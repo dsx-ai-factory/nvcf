@@ -125,6 +125,18 @@ impl ReverseQuicTunnelHandle {
         }
     }
 
+    /// Shuts down like [`Self::shutdown`]. If `drain` is cancelled by the time
+    /// the streams finish, the tunnel then lingers like [`Self::drain`].
+    pub async fn shutdown_or_drain(self, drain: &CancellationToken, linger: Duration) {
+        self.shutdown.cancel();
+        self.task_tracker.wait().await;
+        if drain.is_cancelled()
+            && let Some(connection) = &self.linger_connection
+        {
+            linger_until_peer_closes(connection, linger).await;
+        }
+    }
+
     pub async fn closed(&self) {
         self.task_tracker.wait().await;
     }

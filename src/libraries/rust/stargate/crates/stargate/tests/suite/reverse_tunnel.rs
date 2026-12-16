@@ -1494,6 +1494,51 @@ async fn pylon_shutdown_waits_for_retired_router_drain() {
     staying.shutdown().await;
 }
 
+/// A router that shuts down ends its registration streams just before it
+/// leaves the topology. Its tunnel then drains like any retired router's:
+/// Pylon used to stop it after 5 s, and its shutdown then left the stream on
+/// it to be cut.
+#[tokio::test]
+async fn router_that_ends_its_registration_then_leaves_drains_like_a_retired_one() {
+    let RetiringRouter {
+        peers,
+        leaving_id,
+        leaving,
+        staying,
+        backend,
+        mut reg_client,
+        live,
+    } = RetiringRouter::start("rt-end-retire").await;
+    leaving.handle.begin_shutdown();
+    // Pylon sees the registration end first, as it does in a rollout.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    peers
+        .lock()
+        .unwrap()
+        .retain(|router| router.stargate_id != leaving_id);
+    let left_at = tokio::time::Instant::now();
+    tokio::time::sleep_until(left_at + TASK_SHUTDOWN_TIMEOUT + Duration::from_secs(1)).await;
+
+    let shutdown = tokio::spawn(async move {
+        reg_client.shutdown().await;
+    });
+    // The staying router's own drain takes about 3 s: the 2 s accept window
+    // and the 1 s close linger.
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert!(
+        !shutdown.is_finished(),
+        "Pylon's shutdown should wait for the stream on the leaving router's tunnel"
+    );
+
+    live.finish(&backend).await;
+    tokio::time::timeout(ROUTING_TIMEOUT, shutdown)
+        .await
+        .expect("Pylon should shut down once the stream finishes")
+        .expect("shutdown task should not panic");
+    leaving.shutdown().await;
+    staying.shutdown().await;
+}
+
 /// Over HTTP/3 and WebTransport, both drains keep a stream that runs past the
 /// 2 s accept window: the drain of a router that leaves the topology, and
 /// Pylon's own shutdown. HTTP/3 used to close the tunnel when the accept window
