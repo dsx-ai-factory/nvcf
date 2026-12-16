@@ -23,8 +23,9 @@ import (
 	"github.com/stretchr/testify/assert"
 )
 
-// The HA workload table names what the stack's releases render.
-func TestHAWorkloads_MatchTheStackReleases(t *testing.T) {
+// Each entry of the HA workload table, by the namespace namespaceName gives
+// it and its release, names what the stack's releases render.
+func TestHAWorkload_NamespaceName(t *testing.T) {
 	t.Setenv(openBaoNamespaceEnv, "")
 	byTier := map[haTier][]string{}
 	for _, w := range haWorkloads {

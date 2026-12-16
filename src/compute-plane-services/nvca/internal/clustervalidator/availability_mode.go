@@ -43,9 +43,18 @@ type HAMode string
 
 // The highAvailability.mode values the stack accepts.
 const (
-	HAModeNone      HAMode = "none"
+	// HAModeNone asks for no HA guarantee: the HA Guarantee and HA Topology
+	// rows are not run.
+	HAModeNone HAMode = "none"
+	// HAModePreferred asks for the HA sizing and disruption budgets, which
+	// the validator fails when they are missing, and for placement and zones
+	// best-effort, which it only warns about.
 	HAModePreferred HAMode = "preferred"
-	HAModeEnforced  HAMode = "enforced"
+	// HAModeEnforced asks for everything preferred does with placement and
+	// zones required: hard hostname pod anti-affinity, a DoNotSchedule zone
+	// spread of maxSkew 1, and at least three zones, each failing when
+	// missing.
+	HAModeEnforced HAMode = "enforced"
 )
 
 // haModeNotSuppliedWarning is the one warning of a control-plane run given no
