@@ -468,10 +468,12 @@ a cluster each configuration would spend up to three captures, each with a faile
   - under namespace capture, admission holds nothing: no edge readiness gate and no worker hold
     (`nsCaptureAdmission`, `NamespaceCaptureAdmission.DriverGate`), since no capture would ever decide them. A
     node's driver changes only while it is drained, so no pod holds a gate from before;
-  - a pod is held for its capture only on a complete view (`driverHoldable`): the latest read of the agents
-    succeeded and every agent has reported, a node without GPUs as `none` (`DriverNoGPU`). A failed read or an
-    agent that has not reported yet may hide a node below the minimum, which would never capture and would hold
-    the pod to the hold limit; the pod starts cold, unheld, instead;
+  - a pod is held for its capture only on a complete view (`driverHoldable`, `NamespaceCaptureAdmission.HoldGate`):
+    the latest read of the agents succeeded and every agent has reported, a node without GPUs as `none`
+    (`DriverNoGPU`). A failed read or an agent that has not reported yet may hide a node below the minimum, which
+    would never capture and would hold the pod to the hold limit; the pod starts cold, unheld, instead. This keeps
+    holds only: a restore is checked against its own node's driver (`driverMismatch`). Each agent reads its node's
+    driver again every minute (`startDriverReport`), as a drained node keeps its agent pod;
   - the checkpoint reaper keeps the cachedir records these pods are seeded from, which have no group record.
 - **The key names the driver.** With one major reported, the group record key is made with it
   (`criuGroupKeyDriver`; the tenant scope is unchanged) and the record keeps it (`driver`). A capture is never

@@ -71,6 +71,8 @@ var (
 	nvidiaVersionFile = "/proc/driver/nvidia/version"
 	serviceAccountNS  = "/var/run/secrets/kubernetes.io/serviceaccount/namespace"
 	driverReportRetry = 30 * time.Second
+	// driverReportRefresh is how often a reported driver is read again.
+	driverReportRefresh = time.Minute
 )
 
 // "NVRM version: NVIDIA UNIX Open Kernel Module for aarch64  610.57.04  Release Build ..."
@@ -129,22 +131,24 @@ func (a *Agent) agentNamespace() string {
 }
 
 // startDriverReport stamps the node's driver major on the agent's own pod,
-// trying again until it has.
+// trying again until it has, then reads it again every
+// driverReportRefresh: a node drained for a driver upgrade keeps its
+// agent pod (a DaemonSet's), which must then report the new driver.
 func (a *Agent) startDriverReport(ctx context.Context) {
 	if a.kubeClient == nil || a.config.NodeName == "" {
 		return
 	}
 	go func() {
 		for {
-			done, err := a.reportDriver(ctx)
-			if done {
-				return
+			wait := driverReportRefresh
+			if done, err := a.reportDriver(ctx); !done {
+				a.log.WithError(err).Warn("driver report: cannot stamp the node's driver on this agent's pod; trying again")
+				wait = driverReportRetry
 			}
-			a.log.WithError(err).Warn("driver report: cannot stamp the node's driver on this agent's pod; trying again")
 			select {
 			case <-ctx.Done():
 				return
-			case <-time.After(driverReportRetry):
+			case <-time.After(wait):
 			}
 		}
 	}()
@@ -172,7 +176,7 @@ func (a *Agent) reportDriver(ctx context.Context) (done bool, err error) {
 		return false, err
 	}
 	patch := fmt.Sprintf(`{"metadata":{"annotations":{%q:%q}}}`, DriverMajorAnnotation, stamp)
-	stamped := 0
+	stamped, patched := 0, 0
 	for i := range list.Items {
 		p := &list.Items[i]
 		if p.DeletionTimestamp != nil || p.Spec.NodeName != a.config.NodeName {
@@ -182,13 +186,16 @@ func (a *Agent) reportDriver(ctx context.Context) (done bool, err error) {
 			if _, err := pods.Patch(ctx, p.Name, types.MergePatchType, []byte(patch), metav1.PatchOptions{}); err != nil {
 				return false, err
 			}
+			patched++
 		}
 		stamped++
 	}
 	if stamped == 0 {
 		return false, fmt.Errorf("no agent pod on node %s", a.config.NodeName)
 	}
-	a.log.WithField("driverMajor", stamp).Info("driver report: stamped this node's driver on the agent's pod")
+	if patched > 0 {
+		a.log.WithField("driverMajor", stamp).Info("driver report: stamped this node's driver on the agent's pod")
+	}
 	return true, nil
 }
 

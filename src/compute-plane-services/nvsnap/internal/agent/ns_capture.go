@@ -2441,7 +2441,8 @@ func (a *Agent) namespaceCaptureAdmission() *webhook.NamespaceCaptureAdmission {
 		NamespaceLabels: a.namespaceLabels,
 		Record:          n.record,
 		Sessions:        n.sessions,
-		DriverGate:      a.driverHoldable,
+		DriverGate:      a.driverGate,
+		HoldGate:        a.driverHoldable,
 		Pods: func(ctx context.Context, ns string) ([]corev1.Pod, error) {
 			l, err := a.kubeClient.CoreV1().Pods(ns).List(ctx, metav1.ListOptions{})
 			if err != nil {

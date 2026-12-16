@@ -126,7 +126,12 @@ func TestDriverHoldNeedsEveryAgentKnown(t *testing.T) {
 		failLists int
 		// stale seeds a good read of 610 older than the view's TTL.
 		stale bool
-		held  bool
+		// pending leaves the peer's pod Pending (a new node, a rollout).
+		pending bool
+		held    bool
+		// gated: the drivers keep CRIU from serving (FallbackDriver);
+		// an incomplete view only keeps the hold.
+		gated bool
 	}{
 		{name: "every agent 610", peer: "610", held: true},
 		{name: "peer without GPUs", peer: DriverNoGPU, held: true},
@@ -134,7 +139,8 @@ func TestDriverHoldNeedsEveryAgentKnown(t *testing.T) {
 		{name: "peer reports garbage", peer: "x"},
 		{name: "first read fails", peer: "610", failLists: 1},
 		{name: "good read then failures", peer: "610", failLists: -1, stale: true},
-		{name: "peer 580", peer: "580"},
+		{name: "peer pending", peer: "-", pending: true},
+		{name: "peer 580", peer: "580", gated: true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -153,6 +159,9 @@ func TestDriverHoldNeedsEveryAgentKnown(t *testing.T) {
 				Labels: map[string]string{"app": "nvsnap-agent"}}, Spec: corev1.PodSpec{NodeName: "node-2"}}
 			if tc.peer != "-" {
 				peer.Annotations = map[string]string{DriverMajorAnnotation: tc.peer}
+			}
+			if tc.pending {
+				peer.Status.Phase = corev1.PodPending
 			}
 			if _, err := kc.CoreV1().Pods(sys).Create(ctx, peer, metav1.CreateOptions{}); err != nil {
 				t.Fatal(err)
@@ -200,6 +209,9 @@ func TestDriverHoldNeedsEveryAgentKnown(t *testing.T) {
 				strings.Contains(worker, `"`+nscapture.HoldAnnotation+`"`)
 			if edgeHeld != tc.held || workerHeld != tc.held {
 				t.Fatalf("edge held %v, worker held %v; want %v\nengine: %s\nworker: %s", edgeHeld, workerHeld, tc.held, engine, worker)
+			}
+			if fellBack := strings.Contains(engine, `"`+webhook.FallbackDriver+`"`); fellBack != tc.gated {
+				t.Errorf("driver fallback %v, want %v: %s", fellBack, tc.gated, engine)
 			}
 			if !strings.Contains(engine, strings.ReplaceAll(nscapture.FingerprintAnnotation, "/", "~1")) &&
 				!strings.Contains(engine, `"`+nscapture.FingerprintAnnotation+`"`) {

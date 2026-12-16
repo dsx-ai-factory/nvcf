@@ -453,9 +453,11 @@ pod starts cold from the cachedir (`nvsnap.io/fallback-reason: driver`) and no p
 node runs the new major, each configuration is captured once more: record keys name the driver.
 
 No pod is held for a capture either while an agent has not reported its driver (a new node, an agent restarting, a
-GPU node whose driver has not loaded) or while the agents cannot be listed: pods start cold and are not restored
-until every agent has reported. The agent logs `driver gate: agents have not reported their node's driver` with
-their names. A node without GPUs reports `none`.
+GPU node whose driver has not loaded) or while the agents cannot be listed: a pod with no capture yet starts cold,
+unheld, and is captured later. Restores are not affected; each is checked against its own node's driver. The agent
+logs `driver gate: agents have not reported their node's driver` with their names. A node without GPUs reports
+`none`. Each agent reads its node's driver again every minute, so an upgrade on a drained node is reported without
+restarting the agent. A node added to the cluster runs the same driver major as the others.
 
 Each agent's reported major:
 `kubectl -n nvsnap-system get pods -l app=nvsnap-agent -o jsonpath='{range .items[*]}{.spec.nodeName} {.metadata.annotations.nvsnap\.io/driver-major}{"\n"}{end}'`.

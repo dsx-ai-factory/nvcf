@@ -349,6 +349,17 @@ func TestReportDriverWaitsForTheDriver(t *testing.T) {
 	if a.ownDriver.Load() != 580 {
 		t.Fatalf("own driver %d, want 580", a.ownDriver.Load())
 	}
+	// Upgraded in place on a drained node, which keeps its agent pod: the
+	// next read stamps the new driver.
+	if err := os.WriteFile(nvidiaVersionFile, []byte("NVRM version: NVIDIA UNIX Open Kernel Module for x86_64  610.57.04  Release Build\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if done, err := a.reportDriver(ctx); !done || err != nil {
+		t.Fatalf("driver upgraded: done %v err %v", done, err)
+	}
+	if p, err := cs.CoreV1().Pods(a.criuFailedNamespace()).Get(ctx, "nvsnap-agent-gpu-1", metav1.GetOptions{}); err != nil || p.Annotations[DriverMajorAnnotation] != "610" || a.ownDriver.Load() != 610 {
+		t.Fatalf("after the upgrade: stamp %v own %d (err %v), want 610", p.Annotations, a.ownDriver.Load(), err)
+	}
 }
 
 // The agent's own driver counts before its stamp is read, and when the
@@ -509,4 +520,46 @@ func TestRestoreGroup_RankOnAnotherDriver(t *testing.T) {
 	if got := remainingPods(t, kc); len(got) != 1 || got[0] != "other-0" {
 		t.Errorf("pods left = %v, want only the other instance", got)
 	}
+}
+
+// The report keeps running once stamped: a driver changed under a running
+// agent (a drained node keeps its DaemonSet pod) is stamped on the next
+// read. Before, the report stopped at its first stamp.
+func TestDriverReportFollowsAnUpgrade(t *testing.T) {
+	noServiceAccount(t)
+	oldFile, oldRefresh := nvidiaVersionFile, driverReportRefresh
+	nvidiaVersionFile = filepath.Join(t.TempDir(), "version")
+	driverReportRefresh = 10 * time.Millisecond
+	t.Cleanup(func() { nvidiaVersionFile, driverReportRefresh = oldFile, oldRefresh })
+	write := func(v string) {
+		if err := os.WriteFile(nvidiaVersionFile, []byte("NVRM version: NVIDIA UNIX Open Kernel Module for x86_64  "+v+"  Release Build\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("580.95.05")
+	cs := fake.NewClientset()
+	a := &Agent{kubeClient: cs, log: logrus.New(), config: Config{NodeName: "gpu-1"}}
+	driverAgentPod(t, cs, a.criuFailedNamespace(), "gpu-1", 0)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	stamp := func() string {
+		p, err := cs.CoreV1().Pods(a.criuFailedNamespace()).Get(ctx, "nvsnap-agent-gpu-1", metav1.GetOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return p.Annotations[DriverMajorAnnotation]
+	}
+	waitFor := func(want string) {
+		t.Helper()
+		for end := time.Now().Add(5 * time.Second); stamp() != want; {
+			if time.Now().After(end) {
+				t.Fatalf("stamp %q, want %q", stamp(), want)
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+	a.startDriverReport(ctx)
+	waitFor("580")
+	write("610.57.04")
+	waitFor("610")
 }
