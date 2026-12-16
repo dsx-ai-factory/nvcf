@@ -97,7 +97,10 @@ type haGuarantee struct {
 	external map[string]bool
 	dates    *rolloutDating
 
-	found    []*haFound
+	found []*haFound
+	// nsPods are the pods of each namespace whose pods were read, for the
+	// PodDisruptionBudgets that select pods of other workloads too.
+	nsPods   map[string][]corev1.Pod
 	pdbs     []policyv1.PodDisruptionBudget
 	pdbErr   error
 	nodes    []corev1.Node
@@ -331,6 +334,7 @@ func (g *haGuarantee) findWorkloads(ctx context.Context, client kubernetes.Inter
 // not its pods.
 func (g *haGuarantee) readPods(ctx context.Context, client kubernetes.Interface) {
 	pods, errs := map[string][]corev1.Pod{}, map[string]error{}
+	sets, setErrs := map[string]map[string]*appsv1.ReplicaSet{}, map[string]error{}
 	for _, f := range g.found {
 		if f.w.tier == haSingleton {
 			continue
@@ -350,10 +354,37 @@ func (g *haGuarantee) readPods(ctx context.Context, client kubernetes.Interface)
 			g.notObserved("the pods of "+f.ref, err)
 			continue
 		}
+		var owners map[string]*appsv1.ReplicaSet
+		if f.deploy != nil {
+			// A pod's ReplicaSet is the Deployment's only when the Deployment
+			// controls it: an orphaned one of the same name is not.
+			if _, read := sets[ns]; !read && setErrs[ns] == nil {
+				list, err := observe(ctx, func(c context.Context) (*appsv1.ReplicaSetList, error) {
+					return client.AppsV1().ReplicaSets(ns).List(c, metav1.ListOptions{})
+				})
+				if err != nil {
+					setErrs[ns] = err
+				} else {
+					sets[ns] = map[string]*appsv1.ReplicaSet{}
+					for i := range list.Items {
+						sets[ns][list.Items[i].Name] = &list.Items[i]
+					}
+				}
+			}
+			if err := setErrs[ns]; err != nil {
+				g.notObserved("the ReplicaSets of "+f.ref, err)
+				continue
+			}
+			owners = sets[ns]
+		}
+		if g.nsPods == nil {
+			g.nsPods = map[string][]corev1.Pod{}
+		}
+		g.nsPods[ns] = pods[ns]
 		f.podsRead = true
 		for i := range pods[ns] {
 			p := &pods[ns][i]
-			if p.DeletionTimestamp != nil || !f.ownsPod(p) {
+			if p.DeletionTimestamp != nil || !f.ownsPod(p, owners) {
 				continue
 			}
 			f.pods = append(f.pods, p)
@@ -367,15 +398,18 @@ func (g *haGuarantee) readPods(ctx context.Context, client kubernetes.Interface)
 }
 
 // ownsPod reports whether p is a pod of f's controller: for a StatefulSet one
-// it controls, for a Deployment one a ReplicaSet of its controls, named after
-// it and the pod's template hash as the Deployment controller names them.
-func (f *haFound) ownsPod(p *corev1.Pod) bool {
+// it controls, for a Deployment one a ReplicaSet of owners controls whose own
+// controller is the Deployment, matched by UID at each step.
+func (f *haFound) ownsPod(p *corev1.Pod, owners map[string]*appsv1.ReplicaSet) bool {
 	if f.sts != nil {
 		return metav1.IsControlledBy(p, f.sts)
 	}
 	ref := metav1.GetControllerOf(p)
-	hash := p.Labels[appsv1.DefaultDeploymentUniqueLabelKey]
-	return ref != nil && ref.Kind == "ReplicaSet" && hash != "" && ref.Name == f.deploy.Name+"-"+hash
+	if ref == nil || ref.Kind != "ReplicaSet" {
+		return false
+	}
+	rs := owners[ref.Name]
+	return rs != nil && rs.UID == ref.UID && metav1.IsControlledBy(rs, f.deploy)
 }
 
 // tolerated reports whether a Deployment's readiness short of its target is a
@@ -384,6 +418,10 @@ func tolerated(r workloadReadiness) bool { return r.rolling && r.ready >= r.floo
 
 func (g *haGuarantee) judgeReplicaSafe(f *haFound) {
 	r := deploymentReadiness(f.deploy, g.dates)
+	if f.podsRead {
+		// Its status can still count a replica that has started terminating.
+		r.ready = int32(len(f.ready))
+	}
 	switch {
 	case r.want < 2:
 		g.find(haFails, haSizingAdvice, "%s: spec.replicas %d, mode %s requires at least 2", f.ref, r.want, g.mode)
@@ -493,6 +531,7 @@ func (g *haGuarantee) judgePDB(f *haFound, n int) {
 			g.find(haFails, haPDBAdvice, "%s: PodDisruptionBudget %s %s, mode %s requires %s", f.ref,
 				matching[0].Name, problem, g.mode, required)
 		}
+		g.judgePDBCoverage(f, matching[0], n)
 	default:
 		var names []string
 		for _, p := range matching {
@@ -501,6 +540,73 @@ func (g *haGuarantee) judgePDB(f *haFound, n int) {
 		g.find(haFails, haPDBAdvice, "%s: PodDisruptionBudgets %s all select its pods, mode %s requires exactly "+
 			"one; the eviction API refuses a pod that more than one selects", f.ref, strings.Join(names, ", "), g.mode)
 	}
+}
+
+// judgePDBCoverage judges the PodDisruptionBudget p its template selects
+// against the pods it runs: each must be selected by exactly p, as a pod
+// that lacks a label the template gained is not, and p must not also select
+// Ready pods of other workloads, which count toward a minAvailable and leave
+// fewer of its own kept available than its n wanted need.
+func (g *haGuarantee) judgePDBCoverage(f *haFound, p *policyv1.PodDisruptionBudget, n int) {
+	if !f.podsRead {
+		return
+	}
+	var outside, overlapped []string
+	for _, pod := range f.pods {
+		var by []string
+		for i := range g.pdbs {
+			if q := &g.pdbs[i]; q.Namespace == pod.Namespace && selectsLabels(q.Spec.Selector, labels.Set(pod.Labels)) {
+				by = append(by, q.Name)
+			}
+		}
+		switch {
+		case len(by) == 0 || !slices.Contains(by, p.Name):
+			outside = append(outside, pod.Name)
+		case len(by) > 1:
+			overlapped = append(overlapped, fmt.Sprintf("%s (%s)", pod.Name, strings.Join(by, ", ")))
+		}
+	}
+	if len(outside) > 0 {
+		g.find(haFails, haPDBAdvice, "%s: PodDisruptionBudget %s selects its template but not its pod(s) %s, "+
+			"which a voluntary disruption can then evict freely; mode %s requires each pod covered", f.ref, p.Name,
+			joinAnd(outside), g.mode)
+	}
+	if len(overlapped) > 0 {
+		g.find(haFails, haPDBAdvice, "%s: more than one PodDisruptionBudget selects its pod(s) %s; the eviction "+
+			"API refuses a pod that more than one selects, which blocks node drains; mode %s requires exactly one",
+			f.ref, strings.Join(overlapped, ", "), g.mode)
+	}
+	if p.Spec.MinAvailable == nil {
+		// A maxUnavailable budget allows that many disruptions across every
+		// pod it selects, so another workload's pods take none from these.
+		return
+	}
+	var others []string
+	othersReady := 0
+	for i := range g.nsPods[f.namespace] {
+		pod := &g.nsPods[f.namespace][i]
+		if pod.DeletionTimestamp != nil || slices.ContainsFunc(f.pods, func(o *corev1.Pod) bool {
+			return o.UID == pod.UID && o.Name == pod.Name
+		}) || !selectsLabels(p.Spec.Selector, labels.Set(pod.Labels)) {
+			continue
+		}
+		others = append(others, pod.Name)
+		if isPodReady(pod) {
+			othersReady++
+		}
+	}
+	if othersReady == 0 {
+		return
+	}
+	need, _, known := pdbFloor(p, n)
+	total, _, totalKnown := pdbFloor(p, n+len(others))
+	if !known || !totalKnown || total-othersReady >= need {
+		return
+	}
+	g.find(haFails, haPDBAdvice, "%s: PodDisruptionBudget %s also selects %d Ready pod(s) of other workloads "+
+		"(%s), which count toward its minAvailable %s, so it keeps only %d of its own pods available where it "+
+		"needs %d; mode %s requires a budget that selects its pods alone", f.ref, p.Name, othersReady,
+		joinAnd(others), p.Spec.MinAvailable.String(), max(total-othersReady, 0), need, g.mode)
 }
 
 // pdbFloor is how many of n pods p keeps available, rounded up as the
@@ -702,6 +808,11 @@ func (g *haGuarantee) judgeZoneSkew(f *haFound, perZone map[string]int) {
 		most, least = max(most, counts[z]), min(least, counts[z])
 	}
 	if most-least <= 1 {
+		// Within the skew, a quorum over three or more zones can still lose
+		// its majority with one; fewer zones are the zone count's finding.
+		if len(zones) >= 3 {
+			g.judgeZoneMajority(f, zones, counts, most)
+		}
 		return
 	}
 	var listed, crowded, short []string
@@ -717,6 +828,33 @@ func (g *haGuarantee) judgeZoneSkew(f *haFound, perZone map[string]int) {
 	g.find(haFailsEnforced, haZoneSkewAdvice, "%s: Ready members per zone %s, crowding %s over %s, %s", f.ref,
 		strings.Join(listed, ", "), joinAnd(crowded), joinAnd(short), g.mode.asks(haFailsEnforced,
 			"a zone spread of maxSkew 1: at most one more member in any zone than in another"))
+}
+
+// judgeZoneMajority reports a quorum that loses its majority with the zone
+// that holds the most of its Ready members: want members keep a majority
+// only while want-most of them, those outside that zone, are more than half.
+// Four members spread 2/1/1 over three zones meet maxSkew 1 but keep two of
+// four after losing the zone with two, short of the three a majority needs.
+func (g *haGuarantee) judgeZoneMajority(f *haFound, zones []string, counts map[string]int, most int) {
+	want := int(*f.sts.Spec.Replicas)
+	majority := want/2 + 1
+	if want-most >= majority {
+		return
+	}
+	var listed, largest []string
+	for _, z := range zones {
+		listed = append(listed, fmt.Sprintf("%s %d", z, counts[z]))
+		if counts[z] == most {
+			largest = append(largest, z)
+		}
+	}
+	lost := largest[0]
+	if len(largest) > 1 {
+		lost = "any one of " + joinAnd(largest)
+	}
+	g.find(haFailsEnforced, haZoneSkewAdvice, "%s: Ready members per zone %s; losing %s leaves %d of %d, short "+
+		"of the %d a majority needs, %s", f.ref, strings.Join(listed, ", "), lost, want-most, want, majority,
+		g.mode.asks(haFailsEnforced, "a quorum that keeps its majority through the loss of any one zone"))
 }
 
 // clusterZones are the zones of the cluster's Ready, schedulable nodes.

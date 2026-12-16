@@ -104,7 +104,7 @@ func (s *tier1Scan) judgeServices(
 	for _, svc := range judged {
 		sel := labels.SelectorFromSet(svc.Spec.Selector)
 		if slices.ContainsFunc(pods.Items, func(p corev1.Pod) bool {
-			return mayServe(&p) && sel.Matches(labels.Set(p.Labels))
+			return mayServe(&p) && sel.Matches(labels.Set(p.Labels)) && (isPodReady(&p) || readinessJudges(&p))
 		}) {
 			continue
 		}
@@ -132,6 +132,26 @@ type podWorkload struct {
 	selector *metav1.LabelSelector
 	labels   map[string]string
 	heldBack func() string
+	// owns reports whether a pod is the workload's own, by its controller,
+	// not only by the labels its selector matches.
+	owns func(*corev1.Pod) bool
+}
+
+// deploymentPod reports whether p is a pod of d: its controller is the
+// ReplicaSet d's controller names after d and the pod's template hash.
+func deploymentPod(d *appsv1.Deployment, p *corev1.Pod) bool {
+	ref := metav1.GetControllerOf(p)
+	hash := p.Labels[appsv1.DefaultDeploymentUniqueLabelKey]
+	return ref != nil && ref.Kind == "ReplicaSet" && hash != "" && ref.Name == d.Name+"-"+hash
+}
+
+// readinessJudges reports whether the readiness findings judge p, a pod not
+// yet Ready: one of a ReplicaSet's or a StatefulSet's. A Job's pod, such as a
+// hook pod left Pending, is judged by nothing, so it shows nothing about the
+// Service it matches.
+func readinessJudges(p *corev1.Pod) bool {
+	ref := metav1.GetControllerOf(p)
+	return ref != nil && (ref.Kind == "ReplicaSet" || ref.Kind == "StatefulSet")
 }
 
 // mayServe reports whether p serves, or may yet serve, a Service's traffic:
@@ -157,7 +177,8 @@ func selectorGap(svc *corev1.Service, deploys []appsv1.Deployment, sets []appsv1
 	for i := range deploys {
 		d := &deploys[i]
 		workloads = append(workloads, podWorkload{"Deployment", d, d.Spec.Selector, d.Spec.Template.Labels,
-			func() string { return deploymentHeldBack(d, deploymentRolling) }})
+			func() string { return deploymentHeldBack(d, deploymentRolling) },
+			func(p *corev1.Pod) bool { return deploymentPod(d, p) }})
 	}
 	for i := range sets {
 		st := &sets[i]
@@ -165,7 +186,8 @@ func selectorGap(svc *corev1.Service, deploys []appsv1.Deployment, sets []appsv1
 			return ""
 		}
 		workloads = append(workloads, podWorkload{"StatefulSet", st, st.Spec.Selector, st.Spec.Template.Labels,
-			func() string { return statefulSetHeldBack(st, pods) }})
+			func() string { return statefulSetHeldBack(st, pods) },
+			func(p *corev1.Pod) bool { return metav1.IsControlledBy(p, st) }})
 	}
 	sel := labels.SelectorFromSet(svc.Spec.Selector)
 	release := releaseOf(svc)
@@ -177,7 +199,7 @@ func selectorGap(svc *corev1.Service, deploys []appsv1.Deployment, sets []appsv1
 		if releaseOf(w.obj) != release {
 			return ""
 		}
-		ready := readyPodsSelected(w.selector, pods)
+		ready := readyPodsSelected(w, pods)
 		if len(ready) == 0 {
 			return ""
 		}
@@ -200,22 +222,25 @@ func selectorGap(svc *corev1.Service, deploys []appsv1.Deployment, sets []appsv1
 	var releaseReady []*corev1.Pod
 	for _, w := range workloads {
 		if releaseOf(w.obj) == release {
-			r := readyPodsSelected(w.selector, pods)
+			r := readyPodsSelected(w, pods)
 			own, ready, releaseReady = append(own, w), append(ready, r), append(releaseReady, r...)
 		}
 	}
 	// The workload named is the one the selector names by the most labels it
 	// carries with their values; one it names by none is not the Service's.
+	// The intended workload is ranked before its Ready pods are looked at: one
+	// with none, such as an OpenBao server that is down, is left to the
+	// readiness findings rather than passed over for a Ready look-alike.
 	best, most := -1, 0
 	for i, w := range own {
-		if len(ready[i]) == 0 || !relabelled(svc.Spec.Selector, w.labels, ready[i], releaseReady) {
+		if !relabelled(svc.Spec.Selector, w.labels, ready[i], releaseReady) {
 			continue
 		}
 		if n := agreeing(svc.Spec.Selector, w.labels); n > most {
 			best, most = i, n
 		}
 	}
-	if best < 0 {
+	if best < 0 || len(ready[best]) == 0 {
 		return ""
 	}
 	// The keys the template renders, and those no Ready pod carries, with the
@@ -310,7 +335,7 @@ func statefulSetHeldBack(sts *appsv1.StatefulSet, pods []corev1.Pod) string {
 	if sts.Spec.Replicas != nil {
 		want = *sts.Spec.Replicas
 	}
-	if partition, held := heldAtPartition(sts, want, readyMembers(sts, pods)); held {
+	if partition, held := heldAtPartition(sts, want, readyMembers(sts, pods), pods); held {
 		return fmt.Sprintf("its rollout is held at partition %d", partition)
 	}
 	return ""
@@ -357,14 +382,14 @@ func carriedBy(pods []*corev1.Pod, key string) bool {
 }
 
 // readyPodsSelected returns the Ready members among pods that sel selects.
-func readyPodsSelected(sel *metav1.LabelSelector, pods []corev1.Pod) []*corev1.Pod {
-	selector, err := metav1.LabelSelectorAsSelector(sel)
+func readyPodsSelected(w podWorkload, pods []corev1.Pod) []*corev1.Pod {
+	selector, err := metav1.LabelSelectorAsSelector(w.selector)
 	if err != nil || selector.Empty() {
 		return nil
 	}
 	var out []*corev1.Pod
 	for i := range pods {
-		if selector.Matches(labels.Set(pods[i].Labels)) && readyMember(&pods[i]) {
+		if selector.Matches(labels.Set(pods[i].Labels)) && readyMember(&pods[i]) && w.owns(&pods[i]) {
 			out = append(out, &pods[i])
 		}
 	}

@@ -936,6 +936,7 @@ func TestRun_PartitionHeldRolloutPrintsNoRolloutMarker(t *testing.T) {
 		RollingUpdate: &appsv1.RollingUpdateStatefulSetStrategy{Partition: &partition},
 	}
 	sts.Status.UpdateRevision, sts.Status.UpdatedReplicas = "nats-r2", 1
+	podNamed(objs, "nats-2").Labels[appsv1.ControllerRevisionHashLabelKey] = "nats-r2"
 	objs = append(objs, &storagev1.StorageClass{ObjectMeta: metav1.ObjectMeta{Name: "standard",
 		Annotations: map[string]string{"storageclass.kubernetes.io/is-default-class": "true"}}})
 

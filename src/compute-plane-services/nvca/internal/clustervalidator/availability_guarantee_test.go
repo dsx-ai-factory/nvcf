@@ -147,7 +147,8 @@ func TestCheckHAGuarantee_WithoutAModeJudgesRenderedPlacementOnly(t *testing.T) 
 	assert.Contains(t, log, "All 10 assessed HA workload(s) meet their rendered placement\x1b")
 	assert.Equal(t, [2]int{10, 0}, [2]int{state.HAPlacementAssessed, state.HAPlacementNotAssessed})
 	for _, a := range client.Actions() {
-		assert.Contains(t, []string{"deployments", "pods"}, a.GetResource().Resource, "reads only what it judges")
+		assert.Contains(t, []string{"deployments", "replicasets", "pods"}, a.GetResource().Resource,
+			"reads only what it judges")
 		assert.Equal(t, "list", a.GetVerb())
 	}
 
@@ -665,8 +666,12 @@ func TestCheckHAGuarantee_IgnoresLookAlikePods(t *testing.T) {
 		})
 	}
 	state, log := f.run(t, false, nil)
+	// The Ready hook pod is no replica, but the api budget selects it, so it
+	// counts toward that budget's minAvailable while it runs.
 	haOutcome(t, "look-alikes", state, log, false, []string{
 		"nvcf/nvcf-api: all 2 Ready replicas run on node node-a, mode enforced requires them on distinct nodes",
+		"nvcf/nvcf-api: PodDisruptionBudget nvcf-api also selects 1 Ready pod(s) of other workloads " +
+			"(nvcf-api-account-bootstrap-x)",
 	}, nil)
 	assert.NotContains(t, log, "nats-box:")
 	assert.NotContains(t, log, "agent-injector:")
@@ -1013,4 +1018,86 @@ func TestRun_HAGuaranteeUnderAnHAMode(t *testing.T) {
 	s := readSummary(t, client, "nvca-system")
 	assert.Contains(t, s.Checks, CheckKeyHAGuarantee)
 	assert.True(t, s.Checks[CheckKeyHAGuarantee], "warnings: %q", s.Warnings)
+}
+
+// Replica-safe pods are counted from those that serve: a pod is a
+// Deployment's only through a ReplicaSet the Deployment controls, matched by
+// UID, and a terminating replica does not count even while the Deployment's
+// status still does.
+func TestCheckHAGuarantee_ReplicasCountedFromOwnedServingPods(t *testing.T) {
+	f := newHAFixture(t, HAModePreferred)
+	controller := true
+	f.replicaSets["reval"].OwnerReferences = []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "Deployment",
+		Name: "reval", UID: "an-earlier-deployment", Controller: &controller}}
+	state, log := f.run(t, false, nil)
+	// The orphaned pods are no replicas, but its budget still counts them.
+	haOutcome(t, "orphaned ReplicaSet", state, log, false, []string{
+		"nvcf/reval: Ready 0, mode preferred requires at least 2 Ready",
+		"nvcf/reval: PodDisruptionBudget reval also selects 2 Ready pod(s) of other workloads",
+	}, nil)
+
+	f = newHAFixture(t, HAModePreferred)
+	deleting := metav1.Now()
+	f.pods["reval"][1].DeletionTimestamp = &deleting
+	state, log = f.run(t, false, nil)
+	haOutcome(t, "terminating replica", state, log, false, []string{
+		"nvcf/reval: Ready 1, mode preferred requires at least 2 Ready",
+	}, nil)
+}
+
+// The budget the template selects must cover each pod it runs: a pod that
+// lacks a label the template and budget gained is not covered, and a pod a
+// second budget also selects cannot be evicted at all.
+func TestCheckHAGuarantee_BudgetCoversEachPod(t *testing.T) {
+	f := newHAFixture(t, HAModePreferred)
+	f.template("reval").Labels["phase"] = "v2"
+	f.pdbs["reval"].Spec.Selector.MatchLabels["phase"] = "v2"
+	f.pods["reval"][0].Labels["phase"] = "v2"
+	state, log := f.run(t, false, nil)
+	haOutcome(t, "pod outside the budget", state, log, false, []string{
+		"nvcf/reval: PodDisruptionBudget reval selects its template but not its pod(s) reval-abc12-1",
+	}, nil)
+
+	f = newHAFixture(t, HAModePreferred)
+	f.pods["reval"][1].Labels["canary"] = "true"
+	minAvailable := intstr.FromInt32(1)
+	f.extra = append(f.extra, &policyv1.PodDisruptionBudget{
+		ObjectMeta: metav1.ObjectMeta{Name: "canary", Namespace: "nvcf"},
+		Spec: policyv1.PodDisruptionBudgetSpec{MinAvailable: &minAvailable,
+			Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"canary": "true"}}},
+	})
+	state, log = f.run(t, false, nil)
+	haOutcome(t, "pod under two budgets", state, log, false, []string{
+		"nvcf/reval: more than one PodDisruptionBudget selects its pod(s) reval-abc12-1 (canary, reval)",
+	}, nil)
+}
+
+// A quorum within the zone skew can still lose its majority with one zone:
+// four members spread 2/1/1 keep two of four after losing the zone with two.
+// Five spread 2/2/1 keep three, a majority.
+func TestCheckHAGuarantee_QuorumKeepsItsMajorityThroughAZoneLoss(t *testing.T) {
+	grow := func(f *haFixture, n int32, nodes ...string) {
+		s := f.sets["nats"]
+		s.Spec.Replicas, s.Status.Replicas, s.Status.ReadyReplicas, s.Status.UpdatedReplicas = &n, n, n, n
+		base := f.pods["nats"][0]
+		for i := int32(len(f.pods["nats"])); i < n; i++ {
+			p := base.DeepCopy()
+			p.Name = fmt.Sprintf("nats-%d", i)
+			f.pods["nats"] = append(f.pods["nats"], p)
+		}
+		f.place("nats", nodes...)
+	}
+	f := newHAFixture(t, HAModeEnforced)
+	f.nodes = append(f.nodes, haNode("node-a2", "zone-a"), haNode("node-b2", "zone-b"))
+	grow(f, 4, "node-a", "node-a2", "node-b", "node-c")
+	state, log := f.run(t, false, nil)
+	haOutcome(t, "four over three zones", state, log, false, []string{"nats-system/nats: Ready members per zone " +
+		"zone-a 2, zone-b 1, zone-c 1; losing zone-a leaves 2 of 4, short of the 3 a majority needs, mode " +
+		"enforced requires a quorum that keeps its majority through the loss of any one zone"}, nil)
+
+	f = newHAFixture(t, HAModeEnforced)
+	f.nodes = append(f.nodes, haNode("node-a2", "zone-a"), haNode("node-b2", "zone-b"))
+	grow(f, 5, "node-a", "node-a2", "node-b", "node-b2", "node-c")
+	state, log = f.run(t, false, nil)
+	haOutcome(t, "five over three zones", state, log, true, nil, nil)
 }

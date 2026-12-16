@@ -288,6 +288,11 @@ func recheckReplaces(log *logrus.Entry, c check, byLink bool, first, second *Val
 	case byLink && now == unobserved:
 		printWarning(log, fmt.Sprintf("The recheck could not observe %s; what its first run observed stands",
 			c.name))
+		// The checks linked to it are published from the recheck, so say that
+		// this one is not, where the summary's readers see it.
+		first.Warnings = append(first.Warnings, fmt.Sprintf("Recheck: %s could not be observed again when the "+
+			"checks linked to it were rechecked; its result is from the first run, not the same moment as theirs",
+			c.name))
 		return false
 	case was == failed && now == passed:
 		second.Warnings = append(second.Warnings, clearedWarning(c.name, saw))

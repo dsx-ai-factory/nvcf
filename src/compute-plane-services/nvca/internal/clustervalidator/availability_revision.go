@@ -25,6 +25,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/intstr"
 )
 
 // haRevisionAdvice is the advice for quorum members behind their update
@@ -45,7 +46,10 @@ const haRevisionAdvice = "Bring each quorum member onto its StatefulSet's update
 // which members lack which terms. Members that only lag warn.
 func (g *haGuarantee) judgeLagging(f *haFound, want int32) {
 	sts, update := f.sts, f.sts.Status.UpdateRevision
-	if !f.podsRead || update == "" || sts.Status.CurrentRevision == update {
+	onDelete := sts.Spec.UpdateStrategy.Type == appsv1.OnDeleteStatefulSetStrategyType
+	// Under OnDelete a rollback can leave both status revisions equal while a
+	// member replaced in between stays on the other one, so its pods tell.
+	if !f.podsRead || update == "" || (sts.Status.CurrentRevision == update && !onDelete) {
 		return
 	}
 	var lagging []*corev1.Pod
@@ -59,7 +63,7 @@ func (g *haGuarantee) judgeLagging(f *haFound, want int32) {
 	}
 	how := "under updateStrategy OnDelete a member moves to it only once deleted: delete such members one at a " +
 		"time, standbys first, and wait for each to be Ready before the next"
-	if sts.Spec.UpdateStrategy.Type != appsv1.OnDeleteStatefulSetStrategyType {
+	if !onDelete {
 		partition := rollingUpdatePartition(sts)
 		held := partition > 0 && len(f.ready) >= int(want) && len(f.ready) == len(f.pods) &&
 			!slices.ContainsFunc(lagging, func(p *corev1.Pod) bool {
@@ -71,6 +75,16 @@ func (g *haGuarantee) judgeLagging(f *haFound, want int32) {
 		}
 		how = fmt.Sprintf("rollingUpdate partition %d holds such members there: lower it to 0 so the rollout "+
 			"replaces them one at a time", partition)
+		if ru := sts.Spec.UpdateStrategy.RollingUpdate; ru != nil && ru.MaxUnavailable != nil {
+			if n, err := intstr.GetScaledValueFromIntOrPercent(ru.MaxUnavailable, int(want), false); err == nil &&
+				n > 1 {
+				// With maxUnavailable above 1 the rollout replaces that many at
+				// once, which can take a quorum below its majority.
+				how = fmt.Sprintf("rollingUpdate partition %d holds such members there: set rollingUpdate."+
+					"maxUnavailable to 1, then lower the partition to 0 so the rollout replaces them one at a time "+
+					"(maxUnavailable %s replaces up to %d at once)", partition, ru.MaxUnavailable.String(), n)
+			}
+		}
 	}
 	names := make([]string, len(lagging))
 	// lacking groups the members that lack placement terms by the terms they
