@@ -301,8 +301,8 @@ func (s *haTopologyScan) judgePins(svc haWorkloadPlacement, pins []memberPin, el
 		if len(members) > 1 {
 			pins, they = "node-local volumes pin", "they"
 		}
-		s.finding(haFailsEnforced, haPinnedAdvice, "%s: %s %s to node %s, which is not in the cluster, so %s cannot "+
-			"run on any node; %s", svc.name, pins, joinAnd(members), host, they,
+		s.finding(haFailsEnforced, haPinnedAdvice, "%s: %s %s to hostname %s, which no node carries as its %s "+
+			"label, so %s cannot run on any node; %s", svc.name, pins, joinAnd(members), host, corev1.LabelHostname, they,
 			s.mode.asks(haFailsEnforced, "every member on a node it can run on"))
 		short = true
 	}

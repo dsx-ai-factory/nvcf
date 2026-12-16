@@ -748,16 +748,43 @@ func TestCheckHATopology_UnreadStatefulSetsAreNotUninstalled(t *testing.T) {
 	requireRow(t, s, nil)
 }
 
-// A StorageClass restricted by allowedTopologies is reported as not assessed,
-// in the published warnings.
-func TestCheckHATopology_AllowedTopologiesNotAssessed(t *testing.T) {
-	class := delayedDefault()
-	class.AllowedTopologies = []corev1.TopologySelectorTerm{{MatchLabelExpressions: []corev1.TopologySelectorLabelRequirement{
-		{Key: corev1.LabelTopologyZone, Values: []string{"zone-a"}}}}}
-	s := runTopology(t, HAModeEnforced, true, append(threeZones(3), append(installedQuorum(corev1.PodSpec{}), class)...)...)
-	assert.Contains(t, strings.Join(s.Warnings, "; "), "StorageClass "+class.Name+" restricts where it "+
-		"provisions volumes (allowedTopologies); whether it can provision in each zone the quorum services need "+
-		"is not assessed")
+// A StorageClass whose allowedTopologies leave a quorum service fewer than
+// three of the zones its nodes span fails under enforced: a member placed in
+// another zone gets no volume. One allowing all three passes, and one
+// restricted by another label is reported as not assessed.
+func TestCheckHATopology_AllowedTopologies(t *testing.T) {
+	restricted := func(key string, values ...string) *storagev1.StorageClass {
+		class := delayedDefault()
+		class.AllowedTopologies = []corev1.TopologySelectorTerm{{MatchLabelExpressions: []corev1.
+			TopologySelectorLabelRequirement{{Key: key, Values: values}}}}
+		return class
+	}
+	run := func(class *storagev1.StorageClass) (*ValidationState, string) {
+		// NATS claims volumes of the default class; the other services claim
+		// none, so the class does not judge them.
+		return runTopologyLogged(t, HAModeEnforced, true, append(threeZones(3),
+			claimed(natsSet(corev1.PodSpec{}), 3), openBaoSet(corev1.PodSpec{}), cassandraSet(corev1.PodSpec{}),
+			class)...)
+	}
+	s, log := run(restricted(corev1.LabelTopologyZone, "zone-a", "zone-b"))
+	requireRow(t, s, rowFail)
+	assert.Contains(t, log, "nats-system/nats: StorageClass standard provisions volumes only in zone(s) zone-a, "+
+		"zone-b (allowedTopologies), where its eligible nodes span 2 zone(s)")
+
+	s, _ = run(restricted(corev1.LabelTopologyZone, "zone-a", "zone-b", "zone-c"))
+	requireRow(t, s, rowPass)
+
+	// Before install the quorum services are taken to use the stack's class.
+	s, log = runTopologyLogged(t, HAModeEnforced, false,
+		append(threeZones(3), restricted(corev1.LabelTopologyZone, "zone-a"))...)
+	requireRow(t, s, rowFail)
+	assert.Contains(t, log, "cassandra-system/cassandra: StorageClass standard provisions volumes only in zone(s) "+
+		"zone-a")
+
+	s, _ = run(restricted("example.com/rack", "r1"))
+	assert.Contains(t, strings.Join(s.Warnings, "; "), "StorageClass standard restricts where it provisions "+
+		"volumes (allowedTopologies) by labels other than topology.kubernetes.io/zone; whether it can provision "+
+		"in each zone the quorum services need is not assessed")
 }
 
 // One namespace's StatefulSets that cannot be read leave the shared count

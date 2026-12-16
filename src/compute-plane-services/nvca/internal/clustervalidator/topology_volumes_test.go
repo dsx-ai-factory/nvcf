@@ -206,6 +206,8 @@ func TestCheckHATopology_NodeLocalVolumesUnevenZones(t *testing.T) {
 // are still judged for the zone spread.
 func TestCheckHATopology_MembersPinnedToNodesTheyCannotRunOn(t *testing.T) {
 	const unusable = "nats-system/nats: a node-local volume pins nats-2 to node node-3, which "
+	const gone = "nats-system/nats: a node-local volume pins nats-2 to hostname node-3, which no node carries " +
+		"as its kubernetes.io/hostname label, so it cannot run on any node; "
 	notReady := func(n *corev1.Node) {
 		n.Status.Conditions = []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionFalse}}
 	}
@@ -238,13 +240,13 @@ func TestCheckHATopology_MembersPinnedToNodesTheyCannotRunOn(t *testing.T) {
 		"NotReady": {cluster(topoNode("node-3", "zone-c", notReady), nats(corev1.PodSpec{}), "node-1", "node-2",
 			"node-3"), []string{unusable + "is not usable (NotReady), so it cannot run on any node; "}},
 		"removed": {cluster(nil, nats(corev1.PodSpec{}), "node-1", "node-2", "node-3"),
-			[]string{unusable + "is not in the cluster, so it cannot run on any node; "}},
+			[]string{gone}},
 		"outside its placement": {pooled(cluster(topoNode("node-3", "zone-c"), nats(inPool), "node-1", "node-2",
 			"node-3")), []string{unusable + "its placement does not admit (nodeSelector pool=nats), so it cannot " +
 			"run on any node; "}},
 		"removed, the rest crowd a zone": {cluster(nil, nats(corev1.PodSpec{}), "node-1", "node-5", "node-3"),
 			[]string{
-				unusable + "is not in the cluster, so it cannot run on any node; ",
+				gone,
 				"nats-system/nats: node-local volumes pin members per zone zone-a 2, zone-b 0, zone-c 0 (nats-0 on " +
 					"node-1, nats-1 on node-5); zone-a holds more than a zone spread of maxSkew 1 allows for 3 " +
 					"members over 3 zones (1 per zone); ",
@@ -437,8 +439,8 @@ func TestCheckHATopology_UnmatchedHostnameIsNoNode(t *testing.T) {
 	objs = append(objs, topoNode("old-host", "zone-c", labelledWith(corev1.LabelHostname, "renamed")))
 	s, log := runTopologyLogged(t, HAModeEnforced, true, objs...)
 	requireRow(t, s, rowFail)
-	assert.Contains(t, log, "nats-system/nats: a node-local volume pins nats-0 to node old-host, which is not "+
-		"in the cluster")
+	assert.Contains(t, log, "nats-system/nats: a node-local volume pins nats-0 to hostname old-host, which no "+
+		"node carries as its kubernetes.io/hostname label")
 }
 
 // A pinned node without a zone label does not hide a zone the other pins
@@ -483,7 +485,7 @@ func TestCheckHATopology_UnresolvedHostnameKeptApartFromNodeNames(t *testing.T) 
 	objs = append(objs, topoNode("n1", "zone-c", labelledWith(corev1.LabelHostname, "host-a")))
 	s, log := runTopologyLogged(t, HAModeEnforced, true, objs...)
 	requireRow(t, s, rowFail)
-	assert.Contains(t, log, "nats-system/nats: a node-local volume pins nats-1 to node n1, which is not in the "+
-		"cluster")
+	assert.Contains(t, log, "nats-system/nats: a node-local volume pins nats-1 to hostname n1, which no node "+
+		"carries as its kubernetes.io/hostname label")
 	assert.NotContains(t, log, "pin nats-0 and nats-1 to node n1")
 }
