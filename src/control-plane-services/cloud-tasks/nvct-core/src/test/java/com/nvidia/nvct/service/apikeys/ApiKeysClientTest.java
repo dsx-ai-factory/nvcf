@@ -144,6 +144,16 @@ class ApiKeysClientTest {
                 .isInstanceOf(UpstreamException.class);
     }
 
+    // A body over the in-memory limit cannot be read, so the key is denied.
+    @Test
+    void fetchApiKeyValidationResultWithTooLargeBodyIsForbidden() {
+        stubRawResponse(APPLICATION_JSON_VALUE, "{\"pad\":\"" + "x".repeat(300_000) + "\"}");
+
+        assertThatThrownBy(() -> apiKeysClient().fetchApiKeyValidationResult("my-api-key"))
+                .isInstanceOf(ForbiddenException.class)
+                .hasMessageContaining(ApiKeysClient.MESG_UNREADABLE_RESULT);
+    }
+
     private static void stubRawResponse(String contentType, String body) {
         MockApiKeysServer.getMockApiKeysServer().stubFor(
                 post(urlPathEqualTo(EVALUATION_URI_PATH))

@@ -25,10 +25,12 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.github.tomakehurst.wiremock.WireMockServer;
 import com.github.tomakehurst.wiremock.core.WireMockConfiguration;
+import com.github.tomakehurst.wiremock.http.Fault;
 import com.nvidia.boot.exceptions.ForbiddenException;
 import com.nvidia.boot.exceptions.UpstreamException;
 import com.nvidia.nvcf.configuration.staticclientauth.StaticClientAuthConfiguration.StaticClientApiKeysProperties;
 import com.nvidia.nvcf.service.apikeys.ApiKeyValidationResult.RateLimitAttributes;
+import java.io.IOException;
 import java.util.Optional;
 import java.util.stream.Stream;
 import org.junit.jupiter.api.AfterEach;
@@ -40,6 +42,7 @@ import org.junit.jupiter.params.provider.MethodSource;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
 import org.springframework.web.reactive.function.client.WebClient;
+import org.springframework.web.reactive.function.client.WebClientResponseException;
 import tools.jackson.databind.json.JsonMapper;
 
 class ApiKeysClientTest {
@@ -132,6 +135,31 @@ class ApiKeysClientTest {
 
         assertThatThrownBy(() -> client.fetchApiKeyValidationResult("key-1"))
                 .isInstanceOf(UpstreamException.class);
+    }
+
+    // A body over the in-memory limit cannot be read, so the key is denied.
+    @Test
+    void fetchApiKeyValidationResult_forbiddenWhenBodyTooLarge() {
+        stubRawResponse(MediaType.APPLICATION_JSON_VALUE,
+                        "{\"pad\":\"" + "x".repeat(300_000) + "\"}");
+
+        assertThatThrownBy(() -> client.fetchApiKeyValidationResult("key-1"))
+                .isInstanceOf(ForbiddenException.class)
+                .hasMessageContaining(ApiKeysClient.MESG_UNREADABLE_RESULT);
+    }
+
+    // A network failure while the body is read is not a denial.
+    @Test
+    void fetchApiKeyValidationResult_notDeniedWhenConnectionFailsDuringBody() {
+        server.stubFor(post(urlPathEqualTo(EVALUATION_URI))
+                               .willReturn(aResponse().withFault(Fault.MALFORMED_RESPONSE_CHUNK)));
+
+        assertThatThrownBy(() -> client.fetchApiKeyValidationResult("key-1"))
+                .isNotInstanceOf(ForbiddenException.class)
+                .isInstanceOf(WebClientResponseException.class)
+                .hasCauseInstanceOf(IOException.class)
+                .satisfies(ex -> assertThat(((WebClientResponseException) ex).getStatusCode()
+                                                    .is2xxSuccessful()).isTrue());
     }
 
     private void stubRawResponse(String contentType, String body) {

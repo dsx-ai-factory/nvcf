@@ -24,6 +24,7 @@ import com.nvidia.nvct.configuration.staticclientauth.FixedBearerExchangeFilterF
 import com.nvidia.nvct.configuration.staticclientauth.StaticClientAuthConfiguration.StaticClientApiKeysProperties;
 import com.nvidia.nvct.service.apikeys.dto.ApiKeyValidationRequest;
 import com.nvidia.nvct.service.apikeys.dto.ApiKeyValidationResponse;
+import java.io.IOException;
 import java.time.Duration;
 import java.util.Arrays;
 import java.util.List;
@@ -43,6 +44,7 @@ import org.springframework.security.oauth2.core.AuthorizationGrantType;
 import org.springframework.stereotype.Service;
 import org.springframework.web.reactive.function.client.ExchangeFilterFunction;
 import org.springframework.web.reactive.function.client.WebClient;
+import org.springframework.web.reactive.function.client.WebClientResponseException;
 import reactor.core.publisher.Mono;
 import reactor.util.retry.Retry;
 import reactor.util.retry.RetryBackoffSpec;
@@ -165,11 +167,15 @@ public class ApiKeysClient {
                 .block();
     }
 
-    // API Keys answered, but its body is not JSON, is malformed JSON, or has a result of the wrong
-    // shape. The key is not confirmed, so this is treated as a denial, not an outage. The body is
-    // read as text, so all three fail in the JSON mapper.
+    // API Keys answered, but its body is not JSON, is malformed JSON, has a result of the wrong
+    // shape, or is too large to read. The key is not confirmed, so this is treated as a denial, not
+    // an outage. The first three fail in the JSON mapper. A body that cannot be read fails as a
+    // WebClientResponseException with the 2xx status, unless the cause is a network error.
     private static boolean unreadableResult(Throwable ex) {
-        return ex instanceof JacksonException;
+        return ex instanceof JacksonException
+                || ex instanceof WebClientResponseException response
+                        && response.getStatusCode().is2xxSuccessful()
+                        && !(response.getCause() instanceof IOException);
     }
 
     private static ForbiddenException unreadableResultDenied(Throwable ex) {
