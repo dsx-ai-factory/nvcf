@@ -101,33 +101,59 @@ func (s *tier1Scan) judgeServices(
 	}
 	var sets *appsv1.StatefulSetList
 	var replicaSets *appsv1.ReplicaSetList
+	// owners reads the StatefulSets and ReplicaSets of ns once, when first
+	// needed, and reports whether it could.
+	owners := func() bool {
+		if sets != nil && replicaSets != nil {
+			return true
+		}
+		if sets, err = observe(ctx, func(c context.Context) (*appsv1.StatefulSetList, error) {
+			return client.AppsV1().StatefulSets(ns).List(c, metav1.ListOptions{})
+		}); err != nil {
+			s.warn(readFailure("StatefulSets in "+ns, err))
+			s.servicesUnread = true
+			return false
+		}
+		// A Deployment's pods are those of the ReplicaSets it controls, by
+		// UID: an adopted ReplicaSet keeps the name it had.
+		if replicaSets, err = observe(ctx, func(c context.Context) (*appsv1.ReplicaSetList, error) {
+			return client.AppsV1().ReplicaSets(ns).List(c, metav1.ListOptions{})
+		}); err != nil {
+			s.warn(readFailure("ReplicaSets in "+ns, err))
+			s.servicesUnread = true
+			return false
+		}
+		return true
+	}
 	rolling := func(d *appsv1.Deployment) bool { return deploymentReadiness(d, s.dates).rolling }
 	for _, svc := range judged {
 		sel := labels.SelectorFromSet(svc.Spec.Selector)
-		if slices.ContainsFunc(pods.Items, func(p corev1.Pod) bool {
-			return mayServe(&p) && sel.Matches(labels.Set(p.Labels)) && (isPodReady(&p) || readinessJudges(&p))
-		}) {
+		var down []*corev1.Pod
+		ready := false
+		for i := range pods.Items {
+			p := &pods.Items[i]
+			if !mayServe(p) || !sel.Matches(labels.Set(p.Labels)) {
+				continue
+			}
+			if isPodReady(p) {
+				ready = true
+				break
+			}
+			down = append(down, p)
+		}
+		if ready {
 			continue
 		}
-		if sets == nil {
-			if sets, err = observe(ctx, func(c context.Context) (*appsv1.StatefulSetList, error) {
-				return client.AppsV1().StatefulSets(ns).List(c, metav1.ListOptions{})
-			}); err != nil {
-				s.warn(readFailure("StatefulSets in "+ns, err))
-				s.servicesUnread = true
-				return
-			}
+		if !owners() {
+			return
 		}
-		if replicaSets == nil {
-			// A Deployment's pods are those of the ReplicaSets it controls, by
-			// UID: an adopted ReplicaSet keeps the name it had.
-			if replicaSets, err = observe(ctx, func(c context.Context) (*appsv1.ReplicaSetList, error) {
-				return client.AppsV1().ReplicaSets(ns).List(c, metav1.ListOptions{})
-			}); err != nil {
-				s.warn(readFailure("ReplicaSets in "+ns, err))
-				s.servicesUnread = true
-				return
-			}
+		// A matching pod that is down is left to the readiness findings only
+		// when they judge its workload: a Job's pod, or one whose owner is
+		// gone or is not assessed, shows nothing about the Service.
+		if slices.ContainsFunc(down, func(p *corev1.Pod) bool {
+			return s.readinessJudges(ns, p, deploys, sets.Items, replicaSets.Items)
+		}) {
+			continue
 		}
 		if gap := selectorGap(svc, deploys, sets.Items, replicaSets.Items, pods.Items, rolling); gap != "" {
 			s.serviceGaps = append(s.serviceGaps, gap)
@@ -160,13 +186,37 @@ func deploymentPod(d *appsv1.Deployment, p *corev1.Pod, replicaSets map[string]*
 	return rs != nil && rs.UID == ref.UID && metav1.IsControlledBy(rs, d)
 }
 
-// readinessJudges reports whether the readiness findings judge p, a pod not
-// yet Ready: one of a ReplicaSet's or a StatefulSet's. A Job's pod, such as a
-// hook pod left Pending, is judged by nothing, so it shows nothing about the
-// Service it matches.
-func readinessJudges(p *corev1.Pod) bool {
+// readinessJudges reports whether the readiness findings judge p, a pod of
+// ns not yet Ready: its controller is a ReplicaSet of replicaSets, by name and
+// UID, controlled by a Deployment of deploys that Tier-1 assesses, or a
+// StatefulSet of sets, by UID, that Tier-2 assesses. A Job's pod, such as a
+// hook pod left Pending, and one whose owner is gone or not assessed, are
+// judged by nothing.
+func (s *tier1Scan) readinessJudges(ns string, p *corev1.Pod, deploys []appsv1.Deployment,
+	sets []appsv1.StatefulSet, replicaSets []appsv1.ReplicaSet) bool {
 	ref := metav1.GetControllerOf(p)
-	return ref != nil && (ref.Kind == "ReplicaSet" || ref.Kind == "StatefulSet")
+	if ref == nil {
+		return false
+	}
+	switch ref.Kind {
+	case "ReplicaSet":
+		i := slices.IndexFunc(replicaSets, func(rs appsv1.ReplicaSet) bool {
+			return rs.Name == ref.Name && rs.UID == ref.UID
+		})
+		if i < 0 {
+			return false
+		}
+		owner := metav1.GetControllerOf(&replicaSets[i])
+		return owner != nil && owner.Kind == "Deployment" && slices.ContainsFunc(deploys,
+			func(d appsv1.Deployment) bool {
+				return d.UID == owner.UID && !(s.shared[ns] && !stackOwned(ns, &d))
+			})
+	case "StatefulSet":
+		return slices.ContainsFunc(sets, func(st appsv1.StatefulSet) bool {
+			return st.UID == ref.UID && tier2Assesses(ns, &st, s.shared[ns])
+		})
+	}
+	return false
 }
 
 // mayServe reports whether p serves, or may yet serve, a Service's traffic:

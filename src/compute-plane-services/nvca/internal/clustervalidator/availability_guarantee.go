@@ -106,12 +106,14 @@ type haGuarantee struct {
 
 	found []*haFound
 	// nsPods are the pods of each namespace whose pods were read, for the
-	// PodDisruptionBudgets that select pods of other workloads too.
-	nsPods   map[string][]corev1.Pod
-	pdbs     []policyv1.PodDisruptionBudget
-	pdbErr   error
-	nodes    []corev1.Node
-	nodesErr error
+	// PodDisruptionBudgets that select pods of other workloads too, and
+	// nsReplicaSets its ReplicaSets by name, which tell a Deployment's pods.
+	nsPods        map[string][]corev1.Pod
+	nsReplicaSets map[string]map[string]*appsv1.ReplicaSet
+	pdbs          []policyv1.PodDisruptionBudget
+	pdbErr        error
+	nodes         []corev1.Node
+	nodesErr      error
 
 	failures   []string
 	advice     []string
@@ -385,9 +387,12 @@ func (g *haGuarantee) readPods(ctx context.Context, client kubernetes.Interface)
 			owners = sets[ns]
 		}
 		if g.nsPods == nil {
-			g.nsPods = map[string][]corev1.Pod{}
+			g.nsPods, g.nsReplicaSets = map[string][]corev1.Pod{}, map[string]map[string]*appsv1.ReplicaSet{}
 		}
 		g.nsPods[ns] = pods[ns]
+		if owners != nil {
+			g.nsReplicaSets[ns] = owners
+		}
 		f.podsRead = true
 		for i := range pods[ns] {
 			p := &pods[ns][i]
@@ -601,11 +606,10 @@ func (g *haGuarantee) judgePDBCoverage(f *haFound, p *policyv1.PodDisruptionBudg
 	othersReady := 0
 	for i := range g.nsPods[f.namespace] {
 		pod := &g.nsPods[f.namespace][i]
-		// A finished or terminating pod counts too: the controller resolves
-		// the scale of every selected pod's controller, and a Job has none.
-		if slices.ContainsFunc(f.pods, func(o *corev1.Pod) bool {
-			return o.UID == pod.UID && o.Name == pod.Name
-		}) || !selectsLabels(p.Spec.Selector, labels.Set(pod.Labels)) {
+		// A finished or terminating pod of another workload counts too: the
+		// controller resolves the scale of every selected pod's controller,
+		// and a Job has none. Its own pods, terminating or not, are its own.
+		if f.ownsPod(pod, g.nsReplicaSets[f.namespace]) || !selectsLabels(p.Spec.Selector, labels.Set(pod.Labels)) {
 			continue
 		}
 		others = append(others, pod.Name)
@@ -614,6 +618,7 @@ func (g *haGuarantee) judgePDBCoverage(f *haFound, p *policyv1.PodDisruptionBudg
 		}
 	}
 	if len(others) == 0 {
+		g.judgeSurplusAllowance(f, p, n)
 		return
 	}
 	// The disruption controller scales a percentage, and a maxUnavailable,
@@ -648,6 +653,39 @@ func (g *haGuarantee) judgePDBCoverage(f *haFound, p *policyv1.PodDisruptionBudg
 		"which its %s counts with its own, so it lets all but %d of its own pods be evicted where it must keep %d; "+
 		"mode %s requires a budget that selects its pods alone", f.ref, p.Name, len(others), joinAnd(others),
 		setting, kept, need, g.mode)
+}
+
+// judgeSurplusAllowance judges a quorum's dedicated budget p while a surplus
+// pod a scale-down has not removed yet is still Ready: the controller scales
+// p by the StatefulSet's n wanted members but counts every Ready pod as
+// healthy, so it can let more of the wanted members go than p was meant to.
+func (g *haGuarantee) judgeSurplusAllowance(f *haFound, p *policyv1.PodDisruptionBudget, n int) {
+	if f.sts == nil || !f.podsRead {
+		return
+	}
+	healthy := 0
+	for _, pod := range f.pods {
+		if isPodReady(pod) {
+			healthy++
+		}
+	}
+	wantedReady := len(f.ready)
+	if healthy <= wantedReady {
+		return
+	}
+	floor, _, known := pdbFloor(p, n)
+	if !known {
+		return
+	}
+	allowed := max(healthy-floor, 0)
+	kept := wantedReady - min(allowed, wantedReady)
+	if kept >= floor {
+		return
+	}
+	g.find(haFails, haPDBAdvice, "%s: PodDisruptionBudget %s counts %d Ready pods against %d wanted members while "+
+		"a surplus pod a scale-down has not removed yet runs, so it lets all but %d of the wanted members be "+
+		"evicted where it must keep %d; mode %s requires exactly one voluntary disruption of its members",
+		f.ref, p.Name, healthy, n, kept, floor, g.mode)
 }
 
 // pdbSetting is p's budget as it is set, such as "maxUnavailable 1".

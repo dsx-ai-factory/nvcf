@@ -321,27 +321,33 @@ func clearedWarning(name string, saw []string) string {
 // results alone and is unconfirmed.
 func recheckCutShort(state *ValidationState, checks []check, results []*ValidationState, from int,
 	linked []string) {
-	var names, firstRun []string
+	var names, stale []string
 	for j := from; j < len(checks); j++ {
 		switch {
 		case checks[j].blocks(results[j]):
 			names = append(names, checks[j].name)
 		case slices.Contains(linked, checks[j].name):
-			// Due to run again with the checks linked to it, it keeps its
-			// first result, which is not from the same moment as theirs.
-			firstRun = append(firstRun, checks[j].name)
+			// Due to run again with the checks linked to it, which may defer
+			// to it what they judged on the recheck, its first-run pass is from
+			// another moment: it cannot stand, so it is published unknown.
+			unknown := state.fork()
+			checks[j].adopt(unknown, &ValidationState{})
+			results[j] = unknown
+			stale = append(stale, checks[j].name)
 		}
 	}
-	if len(firstRun) > 0 {
+	if len(stale) > 0 {
 		state.Warnings = append(state.Warnings, fmt.Sprintf("Recheck: the run's time ran out before %s could run "+
-			"again with the checks linked to it; its result is from the first run, not the same moment as theirs",
-			strings.Join(firstRun, ", ")))
+			"again with the checks linked to it, so it is published unknown rather than with its first-run result",
+			strings.Join(stale, ", ")))
 	}
-	if len(names) == 0 {
+	if len(names) == 0 && len(stale) == 0 {
 		return
 	}
-	state.Warnings = append(state.Warnings, fmt.Sprintf("Recheck: the run's time ran out before %s could run "+
-		"again, so what the first pass saw stands unconfirmed", strings.Join(names, ", ")))
+	if len(names) > 0 {
+		state.Warnings = append(state.Warnings, fmt.Sprintf("Recheck: the run's time ran out before %s could run "+
+			"again, so what the first pass saw stands unconfirmed", strings.Join(names, ", ")))
+	}
 	state.NotReadyUnconfirmed = true
 	for j := range from {
 		if checks[j].blocks(results[j]) {

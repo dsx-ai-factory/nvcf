@@ -810,35 +810,53 @@ func TestRun_RecheckThatFirstRunsAConfiguredCheckCannotPassItUnobserved(t *testi
 		"observed stands")
 }
 
-// A check due to run again only with the checks linked to it, which the run's
-// deadline stops before it can, keeps its first result with a published
-// warning that it is not from the same moment as theirs.
-func TestSuite_LinkedRecheckCutShortIsPublished(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	tier2 := check{
-		name:     "Tier-2 StatefulSets",
-		run:      func(_ context.Context, s *ValidationState) { s.Tier2StatefulSetsOK = cpRow(true) },
-		adopt:    func(dst, src *ValidationState) { dst.Tier2StatefulSetsOK = src.Tier2StatefulSetsOK },
-		critical: func(s *ValidationState) outcome { return rowOutcome(s.Tier2StatefulSetsOK) },
+// A recheck the run's deadline cuts short after it has cleared the blocker,
+// but before a linked check could run again, does not publish that check's
+// first-run pass: it is unknown, the verdict is Not Ready and unconfirmed,
+// and the run exits for a retry. The same recheck run to its end publishes
+// Ready.
+func TestSuite_LinkedRecheckCutShortIsNotReady(t *testing.T) {
+	t.Setenv(RequireSummaryEnv, "true")
+	for _, interrupted := range []bool{false, true} {
+		ctx, cancel := context.WithCancel(context.Background())
+		var tier2Runs, haRuns int
+		tier2 := check{
+			name: tier2CheckName,
+			run: func(_ context.Context, s *ValidationState) {
+				tier2Runs++
+				s.Tier2StatefulSetsOK = cpRow(tier2Runs > 1)
+			},
+			adopt:    func(dst, src *ValidationState) { dst.Tier2StatefulSetsOK = src.Tier2StatefulSetsOK },
+			critical: func(s *ValidationState) outcome { return rowOutcome(s.Tier2StatefulSetsOK) },
+		}
+		ha := check{
+			name:   haGuaranteeLabel,
+			linked: []string{tier2.name},
+			run: func(_ context.Context, s *ValidationState) {
+				if haRuns++; haRuns == 2 && interrupted {
+					cancel()
+				}
+				s.HAGuaranteeOK = cpRow(true)
+			},
+			adopt:    func(dst, src *ValidationState) { dst.HAGuaranteeOK = src.HAGuaranteeOK },
+			critical: func(s *ValidationState) outcome { return rowOutcome(s.HAGuaranteeOK) },
+		}
+		state := healthyControlPlaneState()
+		state.Log, _ = bufferLog()
+		(&suite{}).runChecks(ctx, state, []check{tier2, ha}, true)
+		cancel()
+		err := printSummary(state)
+		if !interrupted {
+			assert.NoError(t, err, "a recheck run to its end publishes Ready")
+			assert.Equal(t, 0, ExitCode(err))
+			continue
+		}
+		assert.Nil(t, state.HAGuaranteeOK, "the stale first-run pass is unknown")
+		require.Error(t, err, "not Ready")
+		assert.Equal(t, 1, ExitCode(err), "unconfirmed, so the run is retried")
+		summary := buildSummary(state, time.Now(), err == nil, VerdictNotReady)
+		assert.False(t, summary.VerdictReady)
+		assert.Contains(t, strings.Join(summary.Warnings, "; "), "Recheck: the run's time ran out before HA "+
+			"Guarantee could run again with the checks linked to it, so it is published unknown")
 	}
-	var haRuns int
-	ha := check{
-		name:   haGuaranteeLabel,
-		linked: []string{tier2.name},
-		run: func(_ context.Context, s *ValidationState) {
-			if haRuns++; haRuns == 2 {
-				cancel()
-			}
-			s.HAGuaranteeOK = cpRow(false)
-		},
-		adopt:    func(dst, src *ValidationState) { dst.HAGuaranteeOK = src.HAGuaranteeOK },
-		critical: func(s *ValidationState) outcome { return rowOutcome(s.HAGuaranteeOK) },
-	}
-	log, _ := bufferLog()
-	state := &ValidationState{Log: log}
-	(&suite{}).runChecks(ctx, state, []check{ha, tier2}, true)
-	summary := buildSummary(state, time.Now(), false, VerdictNotReady)
-	assert.Contains(t, strings.Join(summary.Warnings, "; "), "Recheck: the run's time ran out before Tier-2 "+
-		"StatefulSets could run again with the checks linked to it; its result is from the first run")
 }

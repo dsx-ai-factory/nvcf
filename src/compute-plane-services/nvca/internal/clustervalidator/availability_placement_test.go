@@ -263,3 +263,41 @@ func TestPeersAcrossRevisions_ByWorkloadKind(t *testing.T) {
 	assert.Equal(t, separationNone, zoneSpread(tpl, ownerStatefulSet))
 	assert.Zero(t, zoneSpreadSkew(tpl, ownerStatefulSet))
 }
+
+// A base selector is read against the pods the controller creates: a
+// requirement on a label it sets on each pod holds for Exists, fails for
+// DoesNotExist, and is unproven for a value. A Deployment template that sets
+// a StatefulSet-style key itself is read as it sets it.
+func TestSelectsOwnPods_ControllerSetLabels(t *testing.T) {
+	own := labels.Set{haInstanceLabel: "nats"}
+	sel := func(op metav1.LabelSelectorOperator, values ...string) *metav1.LabelSelector {
+		return &metav1.LabelSelector{MatchLabels: map[string]string{haInstanceLabel: "nats"},
+			MatchExpressions: []metav1.LabelSelectorRequirement{{Key: appsv1.PodIndexLabel, Operator: op,
+				Values: values}}}
+	}
+	assert.True(t, selectsOwnPods(sel(metav1.LabelSelectorOpExists), own, ownerStatefulSet), "Exists")
+	assert.False(t, selectsOwnPods(sel(metav1.LabelSelectorOpDoesNotExist), own, ownerStatefulSet), "DoesNotExist")
+	assert.False(t, selectsOwnPods(sel(metav1.LabelSelectorOpIn, "0"), own, ownerStatefulSet), "a value")
+	assert.True(t, selectsOwnPods(&metav1.LabelSelector{MatchLabels: map[string]string{haInstanceLabel: "nats"}},
+		own, ownerStatefulSet), "plain")
+
+	explicit := labels.Set{haInstanceLabel: "nats", appsv1.PodIndexLabel: "a"}
+	assert.True(t, selectsOwnPods(sel(metav1.LabelSelectorOpIn, "a"), explicit, ownerDeployment),
+		"a Deployment's own template value")
+	assert.False(t, selectsOwnPods(sel(metav1.LabelSelectorOpDoesNotExist), explicit, ownerDeployment))
+}
+
+// A StatefulSet mismatch key on its member label leaves every other member in,
+// read from the template, which lacks the label, or from a live member, which
+// carries it. On a Deployment that sets the key in its template, every
+// replica shares the value, so it leaves none in.
+func TestPeersAcrossRevisions_MemberMismatchOnLivePods(t *testing.T) {
+	tpl := labels.Set{haInstanceLabel: "nats"}
+	live := labels.Set{haInstanceLabel: "nats", appsv1.PodIndexLabel: "2",
+		appsv1.ControllerRevisionHashLabelKey: "nats-r1"}
+	mismatch := []string{appsv1.PodIndexLabel}
+	assert.True(t, peersAcrossRevisions(nil, mismatch, tpl, ownerStatefulSet), "template")
+	assert.True(t, peersAcrossRevisions(nil, mismatch, live, ownerStatefulSet), "live member")
+	assert.False(t, peersAcrossRevisions(nil, mismatch, labels.Set{haInstanceLabel: "reval",
+		appsv1.PodIndexLabel: "a"}, ownerDeployment), "a Deployment's template value")
+}
