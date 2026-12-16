@@ -25,6 +25,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"runtime"
 	"sync"
 	"syscall"
 	"testing"
@@ -335,7 +336,12 @@ func TestUpstreamTransportReturnsWriteErrorOnOpenSocketAtOnce(t *testing.T) {
 	}()
 	select {
 	case err := <-written:
-		require.ErrorIs(t, err, syscall.EPIPE)
+		// Windows reports WSAESHUTDOWN here, which Go does not map to EPIPE.
+		if runtime.GOOS == "linux" || runtime.GOOS == "darwin" {
+			require.ErrorIs(t, err, syscall.EPIPE)
+		} else {
+			require.Error(t, err)
+		}
 	case <-time.After(time.Second):
 		t.Fatal("a write error on an open connection was held")
 	}
