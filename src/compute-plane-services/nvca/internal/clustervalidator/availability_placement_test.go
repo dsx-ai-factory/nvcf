@@ -26,9 +26,16 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 )
 
-// How firmly a pod template keeps its own pods off each other's nodes and
-// spreads them over zones. Terms against other pods do not count.
-func TestRenderedSeparation(t *testing.T) {
+// separationCase is a pod template and how firmly it keeps its own pods off
+// each other's nodes and spreads them over zones.
+type separationCase struct {
+	tpl            *corev1.PodTemplateSpec
+	hostname, zone separation
+}
+
+// separationCases are the pod templates hostnameSeparation and zoneSpread
+// are judged on. Terms against other pods do not count.
+func separationCases() map[string]separationCase {
 	own := map[string]string{haInstanceLabel: "api"}
 	term := func(key string, sel map[string]string) corev1.PodAffinityTerm {
 		return corev1.PodAffinityTerm{LabelSelector: &metav1.LabelSelector{MatchLabels: sel}, TopologyKey: key}
@@ -51,6 +58,7 @@ func TestRenderedSeparation(t *testing.T) {
 		return &corev1.Affinity{PodAntiAffinity: aa}
 	}
 	spreads := func(cs ...corev1.TopologySpreadConstraint) []corev1.TopologySpreadConstraint { return cs }
+	out := map[string]separationCase{}
 	for name, tc := range map[string]struct {
 		affinity       *corev1.Affinity
 		spreads        []corev1.TopologySpreadConstraint
@@ -77,18 +85,35 @@ func TestRenderedSeparation(t *testing.T) {
 			zone: separationHard},
 		"soft zone spread": {spreads: spreads(spread(corev1.LabelTopologyZone, 1, corev1.ScheduleAnyway)),
 			zone: separationSoft},
+		"zone spread with skew 2": {spreads: spreads(spread(corev1.LabelTopologyZone, 2, corev1.DoNotSchedule)),
+			zone: separationSoft},
 		"required term and hard hostname spread": {affinity: required(term(corev1.LabelHostname, own)),
 			spreads: spreads(spread(corev1.LabelHostname, 1, corev1.DoNotSchedule)), hostname: separationHard},
 		"enforced render": {affinity: required(term(corev1.LabelHostname, own)),
 			spreads:  spreads(spread(corev1.LabelTopologyZone, 1, corev1.DoNotSchedule)),
 			hostname: separationHard, zone: separationHard},
 	} {
-		tpl := &corev1.PodTemplateSpec{
+		out[name] = separationCase{tpl: &corev1.PodTemplateSpec{
 			ObjectMeta: metav1.ObjectMeta{Labels: own},
 			Spec:       corev1.PodSpec{Affinity: tc.affinity, TopologySpreadConstraints: tc.spreads},
-		}
-		assert.Equal(t, tc.hostname, hostnameSeparation(tpl, "nvcf"), "%s: hostname", name)
-		assert.Equal(t, tc.zone, zoneSpread(tpl), "%s: zone", name)
+		}, hostname: tc.hostname, zone: tc.zone}
+	}
+	return out
+}
+
+// A required hostname pod anti-affinity term against a template's own pods is
+// hard; a preferred one or a hostname spread is soft.
+func TestHostnameSeparation(t *testing.T) {
+	for name, tc := range separationCases() {
+		assert.Equal(t, tc.hostname, hostnameSeparation(tc.tpl, "nvcf"), name)
+	}
+}
+
+// A DoNotSchedule zone spread of maxSkew 1 over a template's own pods is
+// hard; a wider skew or ScheduleAnyway is soft.
+func TestZoneSpread(t *testing.T) {
+	for name, tc := range separationCases() {
+		assert.Equal(t, tc.zone, zoneSpread(tc.tpl), name)
 	}
 }
 
