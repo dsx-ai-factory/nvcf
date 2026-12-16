@@ -28,6 +28,7 @@ mod replay;
 pub(super) use replay::{ReplayReadiness, ReplayableRequestBody};
 
 const RETRY_REASON_RETRYABLE_PROXY_ERROR: &str = "retryable_proxy_error";
+pub(super) const RETRY_REASON_BUDGET_EXHAUSTED: &str = "retry_budget_exhausted";
 pub(crate) const RETRY_REASON_TUNNEL_LOST: &str = "tunnel_lost";
 const DEFAULT_RETRY_BUDGET_MS_HEADER: &str = "x-stargate-max-wait-ms";
 const DEFAULT_MAX_REPLAY_BODY_BYTES: usize = 64 * 1024 * 1024;
@@ -36,7 +37,7 @@ const DEFAULT_MAX_REPLAY_BODY_BYTES: usize = 64 * 1024 * 1024;
 pub struct ProxyRetryConfig {
     pub max_connect_retries: u32,
     pub max_request_retries: u32,
-    pub retry_on_tunnel_loss: bool,
+    pub max_tunnel_loss_retries: u32,
     pub max_replay_body_bytes: usize,
     pub retryable_status_codes: Vec<StatusCode>,
     pub require_pylon_retry_signal: bool,
@@ -48,7 +49,7 @@ impl Default for ProxyRetryConfig {
         Self {
             max_connect_retries: 2,
             max_request_retries: 2,
-            retry_on_tunnel_loss: false,
+            max_tunnel_loss_retries: 0,
             max_replay_body_bytes: DEFAULT_MAX_REPLAY_BODY_BYTES,
             retryable_status_codes: vec![
                 StatusCode::TOO_MANY_REQUESTS,
@@ -118,9 +119,8 @@ pub(super) fn decide_upstream_response_retry(
 
     let retry_reason = retry_reason_from_headers(headers);
     if let Some(disposition) = request_retry_blocker(
-        retry,
         retry_budget_remaining,
-        request_retries,
+        request_retries >= retry.max_request_retries,
         replay_readiness,
         retry_reason,
     ) {
@@ -134,18 +134,17 @@ pub(super) fn decide_upstream_response_retry(
 }
 
 fn request_retry_blocker(
-    retry: &ProxyRetryConfig,
     retry_budget_remaining: bool,
-    request_retries: u32,
+    retries_exhausted: bool,
     replay_readiness: ReplayReadiness,
     reason: &str,
 ) -> Option<FinalRetryDisposition> {
     if !retry_budget_remaining {
         return Some(FinalRetryDisposition::Exhausted(
-            "retry_budget_exhausted".into(),
+            RETRY_REASON_BUDGET_EXHAUSTED.into(),
         ));
     }
-    if request_retries >= retry.max_request_retries {
+    if retries_exhausted {
         return Some(FinalRetryDisposition::Exhausted(reason.into()));
     }
     match replay_readiness {
@@ -185,6 +184,7 @@ pub(super) fn decide_proxy_error_retry(
     retry_budget_remaining: bool,
     connect_retries: u32,
     request_retries: u32,
+    tunnel_loss_retries: u32,
     replay_readiness: ReplayReadiness,
 ) -> RetryDecision<ProxyRetry> {
     if !matches!(
@@ -193,11 +193,11 @@ pub(super) fn decide_proxy_error_retry(
     ) {
         return RetryDecision::Final(FinalRetryDisposition::PassThrough);
     }
-    if error == ProxyError::TunnelLost && retry.retry_on_tunnel_loss {
+    if error == ProxyError::TunnelLost && retry.max_tunnel_loss_retries > 0 {
         return match request_retry_blocker(
-            retry,
             retry_budget_remaining,
-            request_retries,
+            request_retries >= retry.max_request_retries
+                || tunnel_loss_retries >= retry.max_tunnel_loss_retries,
             replay_readiness,
             RETRY_REASON_TUNNEL_LOST,
         ) {
@@ -211,7 +211,7 @@ pub(super) fn decide_proxy_error_retry(
         return RetryDecision::Final(FinalRetryDisposition::AmbiguousDelivery);
     }
     if !retry_budget_remaining {
-        return retry_exhausted("retry_budget_exhausted");
+        return retry_exhausted(RETRY_REASON_BUDGET_EXHAUSTED);
     }
     if connect_retries >= retry.max_connect_retries {
         return retry_exhausted("connect_retries_exhausted");
@@ -375,6 +375,7 @@ mod tests {
                         budget_remaining,
                         connect_retries,
                         0,
+                        0,
                         ReplayReadiness::Ready,
                     ),
                     RetryDecision::Final(FinalRetryDisposition::AmbiguousDelivery),
@@ -392,19 +393,19 @@ mod tests {
 
         #[rustfmt::skip]
         let cases = [
-            ("disabled", false, TunnelLost, Final(AmbiguousDelivery)),
-            ("lost", true, TunnelLost, Retry(ProxyRetry::TunnelLost)),
-            ("stream only", true, Submitted(StatusCode::BAD_GATEWAY), Final(AmbiguousDelivery)),
-            ("header timeout", true, Submitted(StatusCode::GATEWAY_TIMEOUT), Final(AmbiguousDelivery)),
-            ("setup", true, BeforeSubmission(StatusCode::BAD_GATEWAY), Retry(ProxyRetry::Connect)),
+            ("disabled", 0, TunnelLost, Final(AmbiguousDelivery)),
+            ("lost", 1, TunnelLost, Retry(ProxyRetry::TunnelLost)),
+            ("stream only", 1, Submitted(StatusCode::BAD_GATEWAY), Final(AmbiguousDelivery)),
+            ("header timeout", 1, Submitted(StatusCode::GATEWAY_TIMEOUT), Final(AmbiguousDelivery)),
+            ("setup", 1, BeforeSubmission(StatusCode::BAD_GATEWAY), Retry(ProxyRetry::Connect)),
         ];
-        for (label, retry_on_tunnel_loss, error, expected) in cases {
+        for (label, max_tunnel_loss_retries, error, expected) in cases {
             let retry = ProxyRetryConfig {
-                retry_on_tunnel_loss,
+                max_tunnel_loss_retries,
                 ..ProxyRetryConfig::default()
             };
             assert_eq!(
-                decide_proxy_error_retry(error, &retry, true, 0, 0, ReplayReadiness::Ready),
+                decide_proxy_error_retry(error, &retry, true, 0, 0, 0, ReplayReadiness::Ready),
                 expected,
                 "{label}",
             );
@@ -417,27 +418,30 @@ mod tests {
         use RetryDecision::{Final, Retry};
 
         let retry = ProxyRetryConfig {
-            retry_on_tunnel_loss: true,
+            max_tunnel_loss_retries: 1,
             max_connect_retries: 0,
-            max_request_retries: 1,
+            max_request_retries: 2,
             ..ProxyRetryConfig::default()
         };
+        // Request retries include earlier tunnel-loss retries.
         #[rustfmt::skip]
         let cases = [
-            ("ready", true, 0, ReplayReadiness::Ready, Retry(ProxyRetry::TunnelLost)),
-            ("expired", false, 0, ReplayReadiness::Ready, Final(Exhausted("retry_budget_exhausted".into()))),
-            ("limit", true, 1, ReplayReadiness::Ready, Final(Exhausted("tunnel_lost".into()))),
-            ("partial", true, 0, ReplayReadiness::Incomplete, Final(ReplayIncomplete("tunnel_lost".into()))),
-            ("oversize", true, 0, ReplayReadiness::PayloadTooLarge, Final(PayloadTooLarge(Some("tunnel_lost".into())))),
+            ("ready", true, 1, 0, ReplayReadiness::Ready, Retry(ProxyRetry::TunnelLost)),
+            ("expired", false, 0, 0, ReplayReadiness::Ready, Final(Exhausted("retry_budget_exhausted".into()))),
+            ("tunnel loss limit", true, 1, 1, ReplayReadiness::Ready, Final(Exhausted("tunnel_lost".into()))),
+            ("request limit", true, 2, 0, ReplayReadiness::Ready, Final(Exhausted("tunnel_lost".into()))),
+            ("partial", true, 0, 0, ReplayReadiness::Incomplete, Final(ReplayIncomplete("tunnel_lost".into()))),
+            ("oversize", true, 0, 0, ReplayReadiness::PayloadTooLarge, Final(PayloadTooLarge(Some("tunnel_lost".into())))),
         ];
-        for (label, budget, retries, readiness, expected) in cases {
+        for (label, budget, request_retries, tunnel_loss_retries, readiness, expected) in cases {
             assert_eq!(
                 decide_proxy_error_retry(
                     ProxyError::TunnelLost,
                     &retry,
                     budget,
                     0,
-                    retries,
+                    request_retries,
+                    tunnel_loss_retries,
                     readiness,
                 ),
                 expected,
@@ -674,6 +678,7 @@ mod tests {
                 true,
                 0,
                 0,
+                0,
                 ReplayReadiness::Ready,
             ),
             RetryDecision::Retry(ProxyRetry::Connect)
@@ -691,6 +696,7 @@ mod tests {
                 false,
                 0,
                 0,
+                0,
                 ReplayReadiness::Ready,
             ),
             RetryDecision::Final(FinalRetryDisposition::Exhausted(
@@ -704,6 +710,7 @@ mod tests {
                 true,
                 retry.max_connect_retries,
                 0,
+                0,
                 ReplayReadiness::PayloadTooLarge,
             ),
             RetryDecision::Final(FinalRetryDisposition::Exhausted(
@@ -715,6 +722,7 @@ mod tests {
                 ProxyError::BeforeSubmission(StatusCode::BAD_REQUEST),
                 &retry,
                 true,
+                0,
                 0,
                 0,
                 ReplayReadiness::PayloadTooLarge,
@@ -732,6 +740,7 @@ mod tests {
                 ProxyError::BeforeSubmission(StatusCode::BAD_GATEWAY),
                 &retry,
                 true,
+                0,
                 0,
                 0,
                 ReplayReadiness::Incomplete,

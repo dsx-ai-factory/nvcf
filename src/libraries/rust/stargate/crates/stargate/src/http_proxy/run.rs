@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 use axum::body::Body;
 use axum::http::{HeaderMap, Method, StatusCode};
 use axum::response::Response;
+use futures::StreamExt;
 use tracing::Span;
 
 use crate::load_balancer::{
@@ -68,6 +69,81 @@ pub(super) struct ProxyRequestRun<'a> {
     pub(super) attempt_counters: ProxyAttemptCounters,
     pub(super) last_attempt_capacity_rejected: bool,
     routing_capacity_rejected: bool,
+    pub(super) tunnel_loss_recovery: Option<TunnelLossRecovery>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum TunnelLossRecoveryOutcome {
+    Success,
+    Failure,
+    Cancelled,
+}
+
+impl TunnelLossRecoveryOutcome {
+    pub(crate) const ALL: [Self; 3] = [Self::Success, Self::Failure, Self::Cancelled];
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Success => "success",
+            Self::Failure => "failure",
+            Self::Cancelled => "cancelled",
+        }
+    }
+}
+
+/// Counts the outcome of a request replayed after tunnel loss once, when dropped.
+pub(super) struct TunnelLossRecovery {
+    metrics: Arc<StargateMetrics>,
+    outcome: TunnelLossRecoveryOutcome,
+}
+
+impl TunnelLossRecovery {
+    pub(super) fn new(metrics: &Arc<StargateMetrics>) -> Self {
+        Self {
+            metrics: Arc::clone(metrics),
+            outcome: TunnelLossRecoveryOutcome::Cancelled,
+        }
+    }
+
+    fn finish(
+        mut self,
+        result: Result<Response<Body>, StatusCode>,
+    ) -> Result<Response<Body>, StatusCode> {
+        match result {
+            Ok(response) if response.status().is_success() => {
+                Ok(response.map(|body| self.track_body(body)))
+            }
+            result => {
+                self.outcome = TunnelLossRecoveryOutcome::Failure;
+                result
+            }
+        }
+    }
+
+    fn track_body(self, body: Body) -> Body {
+        let mut stream = body.into_data_stream();
+        Body::from_stream(async_stream::stream! {
+            // Capturing only the `Copy` outcome field would drop the guard here.
+            let mut recovery = self;
+            while let Some(chunk) = stream.next().await {
+                if chunk.is_err() {
+                    recovery.outcome = TunnelLossRecoveryOutcome::Failure;
+                    yield chunk;
+                    return;
+                }
+                yield chunk;
+            }
+            recovery.outcome = TunnelLossRecoveryOutcome::Success;
+        })
+    }
+}
+
+impl Drop for TunnelLossRecovery {
+    fn drop(&mut self) {
+        self.metrics
+            .proxy_tunnel_loss_recovery_total(self.outcome.as_str())
+            .inc();
+    }
 }
 
 impl<'a> ProxyRequestRun<'a> {
@@ -88,13 +164,17 @@ impl<'a> ProxyRequestRun<'a> {
             attempt_counters: ProxyAttemptCounters::default(),
             last_attempt_capacity_rejected: false,
             routing_capacity_rejected: false,
+            tunnel_loss_recovery: None,
         }
     }
 
     pub(super) async fn execute(mut self) -> Result<Response<Body>, StatusCode> {
         loop {
             if let Some(response) = self.run_routing_attempt().await {
-                return response;
+                return match self.tunnel_loss_recovery.take() {
+                    Some(recovery) => recovery.finish(response),
+                    None => response,
+                };
             }
         }
     }

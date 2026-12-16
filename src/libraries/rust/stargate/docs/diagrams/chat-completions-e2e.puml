@@ -69,9 +69,10 @@ note over Proxy,QuicProxy
   Transport failures may be retried before body submission.
   After submission, the backend may have applied the POST.
   By default, a transport failure ends the request.
-  With --proxy-retry-on-tunnel-loss, a failed connection
-  before response headers permits a buffered POST to retry
-  on another backend within the request retry limits.
+  With --proxy-max-tunnel-loss-retries 1, Stargate can retry
+  a fully buffered POST once on another backend if the original
+  tunnel fails before response headers. This retry also uses
+  the shared request retry budget.
   Registration loss alone does not interrupt a live stream.
   Explicit retryable pylon rejections can still be replayed
   within the configured retry limits.

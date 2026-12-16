@@ -255,13 +255,19 @@ finish requests during a drain. If the tunnel fails after Stargate submits a
 POST, the backend may already have processed it. By default, Stargate returns
 an error without replay.
 
-Enable `--proxy-retry-on-tunnel-loss` (`STARGATE_PROXY_RETRY_ON_TUNNEL_LOSS`)
-only if all affected workloads can tolerate duplicate execution. Before response
-headers, Stargate can replay a fully buffered POST on another backend when
-the connection for that attempt fails. This uses the same
-`--proxy-max-request-retries` limit and retry budget as retryable responses.
-A header timeout or a stream reset alone does not qualify. Stargate never
-replays a response that has started.
+Enable retries only if every workload on this Stargate instance can tolerate
+duplicate execution. Set `--proxy-max-tunnel-loss-retries 1` or
+`STARGATE_PROXY_MAX_TUNNEL_LOSS_RETRIES=1` to allow one retry after tunnel
+loss. The default is `0` (disabled).
+
+Stargate can replay a fully buffered POST on another backend if the connection
+for that attempt fails before response headers. A header timeout or a stream
+reset alone does not qualify. Stargate never replays a response that has started.
+
+Each tunnel-loss retry also counts toward `--proxy-max-request-retries`
+(default `2`). For example, one retry after a Pylon rejection leaves at most
+one retry for tunnel loss. If supplied, `x-stargate-max-wait-ms` limits when
+Stargate can start a retry. It does not limit response duration.
 
 The option does not shorten [tunnel failure detection](tunnel-transports.md).
 For example, to test a 10 s crash window on a reverse tunnel, set

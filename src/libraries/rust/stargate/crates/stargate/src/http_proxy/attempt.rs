@@ -30,13 +30,14 @@ use crate::routing_state::{RoutedInferenceServerSnapshot, RoutingReservation};
 
 use super::ProxyAppState;
 use super::retry::{
-    FinalRetryDisposition, ProxyError, ProxyRetry, RETRY_REASON_TUNNEL_LOST, RetryDecision,
-    UpstreamRetry, decide_proxy_error_retry, decide_upstream_response_retry, header_str,
-    is_internal_capacity_rejection, is_model_server_error_reason, retry_budget_has_remaining,
+    FinalRetryDisposition, ProxyError, ProxyRetry, RETRY_REASON_BUDGET_EXHAUSTED,
+    RETRY_REASON_TUNNEL_LOST, RetryDecision, UpstreamRetry, decide_proxy_error_retry,
+    decide_upstream_response_retry, header_str, is_internal_capacity_rejection,
+    is_model_server_error_reason, retry_budget_has_remaining,
     should_release_queue_mismatch_reservation,
 };
 use super::routing::overloaded_response;
-use super::run::{ProxyRequestRun, SelectedClusterRun};
+use super::run::{ProxyRequestRun, SelectedClusterRun, TunnelLossRecovery};
 use super::upstream::{
     UpstreamStreamingResponse, copy_forwardable_headers, headers_for_upstream_attempt,
     proxy_via_quic_streaming,
@@ -60,6 +61,7 @@ pub(super) struct ProxyAttemptCounters {
     pub(super) attempt: u32,
     connect_retries: u32,
     request_retries: u32,
+    tunnel_loss_retries: u32,
     has_non_overload_retry: bool,
 }
 
@@ -123,6 +125,15 @@ impl ProxyRequestRun<'_> {
                     );
                 }
             }
+        }
+        // Routing waits and reconnects can outlast the deadline checked when
+        // the replay was allowed.
+        if self.attempt_counters.tunnel_loss_retries > 0
+            && !retry_budget_has_remaining(self.request.retry_deadline)
+        {
+            let disposition =
+                FinalRetryDisposition::Exhausted(RETRY_REASON_BUDGET_EXHAUSTED.to_string());
+            return finish_attempt(self, chosen, disposition, Err(StatusCode::BAD_GATEWAY));
         }
 
         let reservation: Option<RoutingReservation> =
@@ -190,12 +201,17 @@ impl ProxyRequestRun<'_> {
                     retry_budget_has_remaining(self.request.retry_deadline),
                     self.attempt_counters.connect_retries,
                     self.attempt_counters.request_retries,
+                    self.attempt_counters.tunnel_loss_retries,
                     self.request.replay_body.replay_readiness(),
                 ) {
                     RetryDecision::Final(disposition) => {
                         return finish_attempt(self, chosen, disposition, Err(error.status()));
                     }
                     RetryDecision::Retry(ProxyRetry::TunnelLost) => {
+                        self.attempt_counters.tunnel_loss_retries += 1;
+                        let metrics = &self.app.metrics;
+                        self.tunnel_loss_recovery
+                            .get_or_insert_with(|| TunnelLossRecovery::new(metrics));
                         self.record_request_retry(
                             chosen,
                             error.status(),

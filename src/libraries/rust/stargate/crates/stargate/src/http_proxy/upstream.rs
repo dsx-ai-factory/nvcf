@@ -44,7 +44,7 @@ pub(super) async fn proxy_via_quic_streaming(
     request_body: impl FnOnce() -> Result<Body, StatusCode> + Send,
 ) -> Result<UpstreamStreamingResponse, ProxyError> {
     let inference_server_id = registration.inference_server_id();
-    let track_tunnel_loss = app.retry.retry_on_tunnel_loss && method == Method::POST;
+    let track_tunnel_loss = app.retry.max_tunnel_loss_retries > 0 && method == Method::POST;
     let (request, tunnel) = app
         .quic_proxy
         .open_streaming_request(
