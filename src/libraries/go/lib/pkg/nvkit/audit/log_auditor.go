@@ -18,6 +18,7 @@ limitations under the License.
 package audit
 
 import (
+	"io"
 	"os"
 
 	"go.uber.org/zap"
@@ -48,18 +49,26 @@ func (l *logAuditor) RecordEvent(payload *AuditPayload) {
 	l.logger.Info("AuditEvent", zap.Any("payload", payload))
 }
 
+// NewLogAuditor writes audit payloads to stdout in console format.
 func NewLogAuditor() (Auditor, error) {
-	logSyncer := zapcore.AddSync(os.Stdout)
+	return newLogAuditor(os.Stdout), nil
+}
 
-	cfg := zap.NewProductionConfig()
-	cfg.EncoderConfig.EncodeLevel = AuditLevelEncoder
-	cfg.EncoderConfig.EncodeTime = zapcore.ISO8601TimeEncoder
-	cfg.EncoderConfig.EncodeLevel = zapcore.CapitalLevelEncoder
-	cfg.EncoderConfig.EncodeDuration = zapcore.MillisDurationEncoder
-	core := zapcore.NewCore(
-		zapcore.NewConsoleEncoder(cfg.EncoderConfig),
-		logSyncer,
-		zap.LevelEnablerFunc(func(lvl zapcore.Level) bool { return true }),
-	)
-	return &logAuditor{logger: zap.New(core)}, nil
+func newLogAuditor(w io.Writer) *logAuditor {
+	return &logAuditor{logger: newLogger(w, zapcore.NewConsoleEncoder)}
+}
+
+// NewJSONLogger writes one JSON line per Info call with level AUDIT.
+// Callers supply the message and fields. Use os.Stdout for service audit logs.
+func NewJSONLogger(w io.Writer) *zap.Logger {
+	return newLogger(w, zapcore.NewJSONEncoder)
+}
+
+func newLogger(w io.Writer, newEncoder func(zapcore.EncoderConfig) zapcore.Encoder) *zap.Logger {
+	cfg := zap.NewProductionEncoderConfig()
+	cfg.EncodeLevel = AuditLevelEncoder
+	cfg.EncodeTime = zapcore.ISO8601TimeEncoder
+	cfg.EncodeDuration = zapcore.MillisDurationEncoder
+	sink := zapcore.Lock(zapcore.AddSync(w))
+	return zap.New(zapcore.NewCore(newEncoder(cfg), sink, zapcore.InfoLevel))
 }

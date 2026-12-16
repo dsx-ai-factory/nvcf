@@ -18,11 +18,15 @@ limitations under the License.
 package audit
 
 import (
+	"bytes"
+	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 )
 
@@ -93,16 +97,38 @@ func TestNoopAuditor_RecordEventNil(t *testing.T) {
 }
 
 func TestLogAuditor_RecordEvent(t *testing.T) {
-	auditor, err := NewLogAuditor()
-	require.NoError(t, err)
-	// Calling RecordEvent exercises AuditLevelEncoder via the zap logger
-	auditor.RecordEvent(&AuditPayload{
-		Data: AuditRequestData{
-			HttpMethod: "GET",
-			RequestUri: "/test",
-			HttpStatus: 200,
-		},
-	})
+	var out bytes.Buffer
+	newLogAuditor(&out).RecordEvent(&AuditPayload{Operation: "create"})
+
+	parts := strings.SplitN(out.String(), "\t", 4)
+	require.Len(t, parts, 4)
+	assert.Equal(t, "AUDIT", parts[1])
+	assert.Equal(t, "AuditEvent", parts[2])
+	var fields struct {
+		Payload AuditPayload `json:"payload"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(parts[3]), &fields))
+	assert.Equal(t, "create", fields.Payload.Operation)
+}
+
+func TestNewJSONLogger(t *testing.T) {
+	var out bytes.Buffer
+	logger := NewJSONLogger(&out).With(zap.String("plugin", "webhook"))
+
+	// Send enough identical events to catch Zap's default production sampling.
+	const count = 200
+	for range count {
+		logger.Info("[AUDIT] Webhook authentication", zap.String("result", "allow"))
+	}
+
+	require.Equal(t, count, bytes.Count(out.Bytes(), []byte("\n")))
+	var entry map[string]string
+	require.NoError(t, json.NewDecoder(&out).Decode(&entry))
+	assert.Equal(t, "AUDIT", entry["level"])
+	assert.NotEmpty(t, entry["ts"])
+	assert.Equal(t, "[AUDIT] Webhook authentication", entry["msg"])
+	assert.Equal(t, "webhook", entry["plugin"])
+	assert.Equal(t, "allow", entry["result"])
 }
 
 func TestAuditLevelEncoder(t *testing.T) {
