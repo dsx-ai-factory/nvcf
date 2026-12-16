@@ -43,9 +43,12 @@ type haFixture struct {
 	nodes   []*corev1.Node
 	deploys map[string]*appsv1.Deployment
 	sets    map[string]*appsv1.StatefulSet
-	pdbs    map[string]*policyv1.PodDisruptionBudget
-	pods    map[string][]*corev1.Pod
-	extra   []runtime.Object
+	// replicaSets are the ReplicaSet each Deployment controls, which its
+	// pods name as their controller.
+	replicaSets map[string]*appsv1.ReplicaSet
+	pdbs        map[string]*policyv1.PodDisruptionBudget
+	pods        map[string][]*corev1.Pod
+	extra       []runtime.Object
 }
 
 // haObjectName is the name the stack's charts give the workload of release.
@@ -103,7 +106,8 @@ func newHAFixture(t *testing.T, mode HAMode) *haFixture {
 		mode:    mode,
 		nodes:   []*corev1.Node{haNode("node-a", "zone-a"), haNode("node-b", "zone-b"), haNode("node-c", "zone-c")},
 		deploys: map[string]*appsv1.Deployment{}, sets: map[string]*appsv1.StatefulSet{},
-		pdbs: map[string]*policyv1.PodDisruptionBudget{}, pods: map[string][]*corev1.Pod{},
+		replicaSets: map[string]*appsv1.ReplicaSet{},
+		pdbs:        map[string]*policyv1.PodDisruptionBudget{}, pods: map[string][]*corev1.Pod{},
 	}
 	for _, w := range haWorkloads {
 		labels := haPodLabels(w)
@@ -136,14 +140,18 @@ func (f *haFixture) addDeployment(w haWorkload, ns, name string, tpl corev1.PodT
 				Selector: &metav1.LabelSelector{MatchLabels: maps.Clone(tpl.Labels)}},
 		}
 	}
+	deployUID := types.UID("deploy-" + name)
 	f.deploys[w.release] = &appsv1.Deployment{
-		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns, Generation: 1},
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns, UID: deployUID, Generation: 1},
 		Spec: appsv1.DeploymentSpec{Replicas: &n, Strategy: strategy, Template: tpl,
 			Selector: &metav1.LabelSelector{MatchLabels: maps.Clone(tpl.Labels)}},
 		Status: appsv1.DeploymentStatus{ObservedGeneration: 1, Replicas: n, UpdatedReplicas: n, ReadyReplicas: n,
 			AvailableReplicas: n},
 	}
 	controller := true
+	f.replicaSets[w.release] = &appsv1.ReplicaSet{ObjectMeta: metav1.ObjectMeta{Name: name + "-abc12", Namespace: ns,
+		UID: types.UID("rs-" + name), OwnerReferences: []metav1.OwnerReference{{APIVersion: "apps/v1",
+			Kind: "Deployment", Name: name, UID: deployUID, Controller: &controller}}}}
 	for i := range int(n) {
 		labels := maps.Clone(tpl.Labels)
 		labels[appsv1.DefaultDeploymentUniqueLabelKey] = "abc12"
@@ -190,6 +198,7 @@ func (f *haFixture) addQuorum(w haWorkload, ns, name string, tpl corev1.PodTempl
 // remove drops release's workload, PDB and pods, as an install without it.
 func (f *haFixture) remove(release string) {
 	delete(f.deploys, release)
+	delete(f.replicaSets, release)
 	delete(f.sets, release)
 	delete(f.pdbs, release)
 	delete(f.pods, release)
@@ -220,6 +229,9 @@ func (f *haFixture) objects() []runtime.Object {
 	}
 	for _, s := range f.sets {
 		objs = append(objs, s)
+	}
+	for _, rs := range f.replicaSets {
+		objs = append(objs, rs)
 	}
 	for _, p := range f.pdbs {
 		objs = append(objs, p)
