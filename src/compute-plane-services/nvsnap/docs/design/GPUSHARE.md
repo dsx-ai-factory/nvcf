@@ -963,12 +963,17 @@ rollback.
     is detected at its first shim lock, gate entry or event use (a `MADV_WIPEONFORK`
     page; the pid where that is missing). Its first thread there does the
     same reset while the other threads wait for it.
+  - The child forgets all parent CUDA and keeper tables by clearing their
+    addresses, counts and capacities. A parent growing a table can have
+    freed the old storage before publishing the new address. Walking it
+    in the child can crash even a process about to exec. The reset runs
+    once, including when an earlier child handler enters the shim.
 
   A child that uses the parent's CUDA context is unsupported (by CUDA).
   The shim guarantees only that a child never blocks on a lock the parent
   held and never closes a file of its own. `libnvsnap_ibv`'s locks are
   outside this (a follow-up). Tests (`test_import_keeper.py`):
-  `atforkorder`, `afoalias`, `afoopen`, `forkchild`, `forklock` (each lock,
+  `atforkorder`, `afoalias`, `afoopen`, `forkchild`, `forkgrow`, `forklock` (each lock,
   fork and `_Fork`), `forkq`, `rawfork4`, `evfork`, `evcancel`.
 - Exported fds the app keeps: each export's fd is first handed to a keeper
   thread (`nvsnap-gs-keep`) with its own fd table, which the app cannot close
