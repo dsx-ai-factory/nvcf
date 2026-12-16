@@ -53,11 +53,25 @@ impl AttemptTunnel {
     }
 }
 
+pub(super) fn health_request_headers(inference_server_id: &str) -> Result<HeaderMap> {
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        HEADER_REQUEST_ID,
+        HeaderValue::from_str(&format!("stargate-health-{inference_server_id}"))
+            .context("invalid health check request id")?,
+    );
+    headers.insert(HEADER_MODEL, HeaderValue::from_static("stargate-health"));
+    headers.insert(HEADER_INPUT_TOKENS, HeaderValue::from_static("0"));
+    Ok(headers)
+}
+
 pub struct QuicHttpProxy {
     pub(super) config: QuicTunnelConfig,
     pub(super) endpoint_v4: Arc<Endpoint>,
     pub(super) endpoint_v6: Arc<Endpoint>,
     pub(super) authenticator: Arc<dyn WorkerAuthenticator>,
+    #[cfg(test)]
+    pub(super) incoming_checkpoint: std::sync::OnceLock<super::reverse::IncomingCheckpoint>,
 }
 
 impl QuicHttpProxy {
@@ -84,6 +98,8 @@ impl QuicHttpProxy {
             endpoint_v4: Arc::new(endpoint_v4),
             endpoint_v6: Arc::new(endpoint_v6),
             authenticator,
+            #[cfg(test)]
+            incoming_checkpoint: std::sync::OnceLock::new(),
         })
     }
 
@@ -174,16 +190,8 @@ impl QuicHttpProxy {
     }
 
     async fn probe_health_rtt(&self, registration: &RegistrationGeneration) -> Result<Duration> {
-        let inference_server_id = registration.inference_server_id();
         let start = std::time::Instant::now();
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            HEADER_REQUEST_ID,
-            HeaderValue::from_str(&format!("stargate-health-{inference_server_id}"))
-                .context("invalid health check request id")?,
-        );
-        headers.insert(HEADER_MODEL, HeaderValue::from_static("stargate-health"));
-        headers.insert(HEADER_INPUT_TOKENS, HeaderValue::from_static("0"));
+        let headers = health_request_headers(registration.inference_server_id())?;
         let response = self
             .proxy_request_streaming(registration, Method::GET, "/health", headers, Body::empty())
             .await?;
