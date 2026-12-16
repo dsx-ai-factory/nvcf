@@ -256,12 +256,15 @@ func (r *Reconciler) haUtilsView(ctx context.Context, ms *v1alpha1.MiniService, 
 	if err := r.ensureUtilsConcurrencyShares(ctx, dep, pods); err != nil {
 		return view, err
 	}
+	if err := r.ensureLogReaders(ctx, dep, pods); err != nil {
+		return view, err
+	}
 	return view, nil
 }
 
 // haUtilsViewErrorResult turns an error of haUtilsView (reading the Deployment or its replicas, writing a metering
-// leader mark or a concurrency share) into the reconcile result: a transient API error requeues silently, any other
-// error surfaces.
+// leader mark, a concurrency share or a log reader mark) into the reconcile result: a transient API error requeues
+// silently, any other error surfaces.
 func haUtilsViewErrorResult(ctx context.Context, err error) (reconcile.Result, error) {
 	if nvcak8sutil.IsTransientK8sError(err) {
 		logf.FromContext(ctx).V(1).Info("Transient error while checking the utils replicas, requeueing", "err", err.Error())

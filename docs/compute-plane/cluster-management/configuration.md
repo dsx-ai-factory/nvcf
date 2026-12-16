@@ -782,6 +782,19 @@ When a replica is lost, the other replicas keep serving and Kubernetes replaces 
   requests. Until the old pod exits, the instance can run up to one share above its concurrency limit, for example 6
   requests at a time for a limit of 4. This applies to rolling updates, evictions, and node drains.
 
+With BYOO log export, the Fluent Bit sidecar of each replica reads the workload logs of its own node only:
+
+- When two replicas run on one node, possible with `preferred`, NVCA marks one as the log reader of that node. Only
+  the reader exports; the other drops what it reads. NVCA prefers a replica whose Fluent Bit and BYOO OTel collector
+  run.
+- While the reader of a node changes, records may be dropped or exported twice.
+- A replacement replica on a node without a reader reads the log files already there from the start and can export
+  those lines again.
+- When the replacement runs on another node, the workload pods left on the lost replica's node are not collected
+  until a replica runs there again.
+- Log delivery may be interrupted during a pod or node failure. Buffered records may be lost, and retained log files
+  may be replayed when collection resumes.
+
 While a replica is missing, the MiniService condition `UtilsReplicasDegraded` shows how many replicas serve, for
 example `1 of 2 desired utils replicas serving (starting 1, failed 0, terminating 0)`, and the metric
 `nvca_utils_replicas_degraded_instances` counts such instances. One replica, chosen by NVCA, sends infrastructure

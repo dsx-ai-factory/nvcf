@@ -287,6 +287,70 @@ func TestNormalizeUtilsHAMode(t *testing.T) {
 	}
 }
 
+// TestBuildUtilsDeploymentFluentbitReplicaHash checks that only the Deployment's Fluent Bit reads the pod-template-hash
+// label, so a replica also leaves out the other replica's logs, and that the bare pod keeps the placeholder.
+func TestBuildUtilsDeploymentFluentbitReplicaHash(t *testing.T) {
+	hashOf := func(spec *corev1.PodSpec) *corev1.EnvVar {
+		for i := range spec.Containers {
+			if spec.Containers[i].Name != common.FluentbitContainerName {
+				continue
+			}
+			for j := range spec.Containers[i].Env {
+				if spec.Containers[i].Env[j].Name == common.FluentbitPodTemplateHashEnv {
+					return &spec.Containers[i].Env[j]
+				}
+			}
+		}
+		return nil
+	}
+
+	t.Run("with the Fluent Bit sidecar", func(t *testing.T) {
+		ms, pod := haMS(), preparedUtilsPod("4")
+		pod.Spec.Containers = append(pod.Spec.Containers, common.NewFluentbitContainer("fluent-bit:test", pod.Name,
+			pod.Namespace, corev1.ResourceRequirements{}))
+
+		dep, _, err := buildUtilsDeployment(ms, pod, 2)
+		require.NoError(t, err)
+		require.NotNil(t, dep)
+
+		got := hashOf(&dep.Spec.Template.Spec)
+		require.NotNil(t, got)
+		assert.Empty(t, got.Value)
+		require.NotNil(t, got.ValueFrom)
+		require.NotNil(t, got.ValueFrom.FieldRef)
+		assert.Equal(t, "metadata.labels['pod-template-hash']", got.ValueFrom.FieldRef.FieldPath)
+
+		bare := hashOf(&pod.Spec)
+		require.NotNil(t, bare)
+		assert.Equal(t, corev1.EnvVar{Name: common.FluentbitPodTemplateHashEnv, Value: common.FluentbitNoPodTemplateHash}, *bare,
+			"the prepared bare pod keeps the placeholder")
+
+		for _, c := range dep.Spec.Template.Spec.Containers {
+			if c.Name == common.FluentbitContainerName {
+				assert.Contains(t, c.VolumeMounts, corev1.VolumeMount{Name: utilsPodInfoVolume, MountPath: utilsPodInfoMountPath,
+					ReadOnly: true}, "the replica's sidecar reads its log reader mark")
+			}
+		}
+		for _, c := range pod.Spec.Containers {
+			if c.Name == common.FluentbitContainerName {
+				assert.NotContains(t, c.VolumeMounts, corev1.VolumeMount{Name: utilsPodInfoVolume, MountPath: utilsPodInfoMountPath,
+					ReadOnly: true}, "the bare pod's sidecar has no mark to read")
+			}
+		}
+	})
+
+	t.Run("without the Fluent Bit sidecar", func(t *testing.T) {
+		ms, pod := haMS(), preparedUtilsPod("4")
+		dep, _, err := buildUtilsDeployment(ms, pod, 2)
+		require.NoError(t, err)
+		require.NotNil(t, dep)
+		assert.Nil(t, hashOf(&dep.Spec.Template.Spec))
+		for _, c := range dep.Spec.Template.Spec.Containers {
+			assert.NotEqual(t, common.FluentbitContainerName, c.Name, "no sidecar is added")
+		}
+	})
+}
+
 func TestBuildUtilsDeploymentConcurrencyCases(t *testing.T) {
 	ms := haMS()
 	t.Run("five over two replicas: the template has the smaller share, the Deployment the total", func(t *testing.T) {
