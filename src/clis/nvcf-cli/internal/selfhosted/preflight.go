@@ -375,7 +375,7 @@ func usablePreferredBinary(preferredDir, candidate string) (bool, error) {
 		if p.mode.Perm()&0o002 != 0 {
 			name := filepath.Base(candidate)
 			return false, fmt.Errorf("stack-pinned %s: %s %w; run chmod o-w %s, or delete the stack's bin/%s to use %s from PATH",
-				name, p.path, errWritablePinnedTool, p.path, name, name)
+				name, p.path, errWritablePinnedTool, shellQuoteArg(p.path), name, name)
 		}
 	}
 	return true, nil

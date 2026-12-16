@@ -25,6 +25,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -221,6 +222,9 @@ func TestDefaultToolsWithPreferredDirUsesPinnedBinary(t *testing.T) {
 }
 
 func TestDefaultToolsWithPreferredDirSelection(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows files carry no Unix execute bit, so a pinned tool is never used there")
+	}
 	// A helm on PATH, which a candidate that is not the pinned tool selects.
 	fallbackDir := t.TempDir()
 	fallbackHelm := filepath.Join(fallbackDir, "helm")
@@ -259,6 +263,17 @@ func TestDefaultToolsWithPreferredDirSelection(t *testing.T) {
 		_, err := helmLookPath(t, binDir)
 		require.ErrorIs(t, err, errWritablePinnedTool)
 		assert.Contains(t, err.Error(), "chmod o-w "+binDir)
+	})
+
+	t.Run("fix_command_quotes_the_path", func(t *testing.T) {
+		binDir := filepath.Join(t.TempDir(), "my stack", "bin")
+		require.NoError(t, os.MkdirAll(binDir, 0o755))
+		helm := filepath.Join(binDir, "helm")
+		require.NoError(t, os.WriteFile(helm, []byte("#!/bin/sh\n"), 0o755))
+		require.NoError(t, os.Chmod(helm, 0o777))
+		_, err := helmLookPath(t, binDir)
+		require.ErrorIs(t, err, errWritablePinnedTool)
+		assert.Contains(t, err.Error(), "chmod o-w '"+helm+"'")
 	})
 
 	t.Run("group_writable_binary_is_used", func(t *testing.T) {
@@ -304,6 +319,9 @@ func TestDefaultToolsWithPreferredDirSelection(t *testing.T) {
 }
 
 func TestCheckBinaryReportsWritablePinnedTool(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows files carry no Unix execute bit, so a pinned tool is never used there")
+	}
 	binDir := t.TempDir()
 	helm := filepath.Join(binDir, "helm")
 	require.NoError(t, os.WriteFile(helm, []byte("#!/bin/sh\n"), 0o755))
