@@ -162,7 +162,8 @@ func TestCheckTier1Deployments_ServiceOfPodsNotReadyIsNoSecondFinding(t *testing
 // right. A finished pod, such as the api chart's account-bootstrap hook pod,
 // which carries its release's labels and stays Completed, and a terminating
 // pod serve nothing: one of them matching the Service still leaves the gap. A
-// pod that is down but may yet serve is left to the readiness findings.
+// pod that is down but may yet serve is left to the readiness findings when
+// they judge it, as a ReplicaSet's; a Job's Pending pod is judged by nothing.
 func TestCheckTier1Deployments_FinishedOrTerminatingPodsDoNotHideAGap(t *testing.T) {
 	old := releaseLabels("reval", "reval")
 	renamed := releaseLabels("reval", "helm-reval")
@@ -188,7 +189,13 @@ func TestCheckTier1Deployments_FinishedOrTerminatingPodsDoNotHideAGap(t *testing
 		"Completed hook pod": {pod("reval-hook-a", corev1.PodStatus{Phase: corev1.PodSucceeded}, false), true},
 		"Failed pod":         {pod("reval-hook-b", corev1.PodStatus{Phase: corev1.PodFailed}, false), true},
 		"terminating pod":    {pod("reval-hook-c", readyPodStatus(true), true), true},
-		"Pending pod":        {pod("reval-hook-d", corev1.PodStatus{Phase: corev1.PodPending}, false), false},
+		"Pending hook pod":   {pod("reval-hook-d", corev1.PodStatus{Phase: corev1.PodPending}, false), true},
+		"Pending replica": {func() *corev1.Pod {
+			p := pod("reval-new12-a", corev1.PodStatus{Phase: corev1.PodPending}, false)
+			p.OwnerReferences = []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "ReplicaSet",
+				Name: "reval-new12", UID: types.UID("rs-new"), Controller: &controller}}
+			return p
+		}(), false},
 	} {
 		objs := append(releaseDeployment("nvcf", "reval", old, 1, 1), releaseService("nvcf", "reval", "reval", renamed),
 			tc.pod)
@@ -594,4 +601,41 @@ func TestCheckTier1Deployments_RelabelReportsThePodsValues(t *testing.T) {
 	assert.False(t, *state.Tier1DeploymentsOK)
 	assert.Contains(t, log, "tier=old", "the pods' value")
 	assert.NotContains(t, log, "are labelled app.kubernetes.io/instance=reval,app.kubernetes.io/name=reval,tier=new")
+}
+
+// A workload's Ready pods are its own by their controller: a Ready hook pod
+// its selector matches is no Ready replica of it, so a workload with none
+// down is left to the readiness findings.
+func TestCheckTier1Deployments_LookAlikePodIsNoReadyReplica(t *testing.T) {
+	labels := releaseLabels("reval", "reval")
+	objs := releaseDeployment("nvcf", "reval", labels, 1, 0)
+	controller := true
+	objs = append(objs, &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "reval-hook-a", Namespace: "nvcf", Labels: maps.Clone(labels),
+			OwnerReferences: []metav1.OwnerReference{{APIVersion: "batch/v1", Kind: "Job", Name: "reval-hook",
+				UID: types.UID("job"), Controller: &controller}}},
+		Spec: corev1.PodSpec{NodeName: "node-1"}, Status: readyPodStatus(true),
+	})
+	selector := maps.Clone(labels)
+	selector["app.kubernetes.io/component"] = "server"
+	objs = append(objs, releaseService("nvcf", "reval", "reval", selector))
+	_, log, _ := runTier1Services(t, true, nil, objs...)
+	assert.NotContains(t, log, "matches no pod, while the 1 Ready pod(s) of Deployment nvcf/reval")
+}
+
+// The workload a Service names is ranked before its Ready pods are looked at:
+// with the OpenBao server down, the injector it shares a release with is not
+// named in its place.
+func TestCheckTier1Deployments_DownTargetIsNotSwappedForALookAlike(t *testing.T) {
+	server := releaseLabels("openbao-server", "openbao")
+	server["component"] = "server"
+	injector := releaseLabels("openbao-server", "openbao-agent-injector")
+	injector["component"] = "webhook"
+	standby := maps.Clone(server)
+	standby["app.kubernetes.io/name"] = "openbao-server"
+	objs := namedDeployment("vault-system", "openbao-server", "openbao-server", server, 1, 0)
+	objs = append(objs, namedDeployment("vault-system", "agent-injector", "openbao-server", injector, 2, 2)...)
+	objs = append(objs, releaseService("vault-system", "openbao-server-standby", "openbao-server", standby))
+	_, log, _ := runTier1Services(t, true, nil, objs...)
+	assert.NotContains(t, log, "Deployment vault-system/agent-injector of release")
 }
