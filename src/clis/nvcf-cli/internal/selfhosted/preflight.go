@@ -1302,8 +1302,12 @@ func registryCredentialCheck(
 			r := CheckResult{ID: id, Severity: severity}
 			if entry.Local {
 				// A store that could not be read may hold one, so only a read
-				// that found none skips the probe.
-				if read := registryCredentialsFrom(ctx).read(ctx, entry.Registry); !read.ok && read.err == nil {
+				// that found none skips the probe. A credential helper that
+				// hangs must not hold this row longer than the probe would.
+				rctx, cancel := context.WithTimeout(ctx, localCredentialReadTimeout)
+				read := registryCredentialsFrom(ctx).read(rctx, entry.Registry)
+				cancel()
+				if !read.ok && read.err == nil {
 					r.Passed = true
 					r.Severity = SeverityInfo
 					r.Message = label + ": local image, not probed: each node pulls it from its own image store " +

@@ -1696,6 +1696,35 @@ func TestRegistryCredentialCheck_LocalImageIsNotProbed(t *testing.T) {
 	}
 }
 
+// A credential helper that hangs on a loopback registry's read is cut off
+// at the read's own bound, and the row goes on to probe: a store that could
+// not be read may hold a credential.
+func TestRegistryCredentialCheck_LocalReadIsBounded(t *testing.T) {
+	dockerHome(t, `{"credHelpers":{"localhost:5999":"hang"}}`)
+	bin := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(bin, "docker-credential-hang"),
+		[]byte("#!/bin/sh\nsleep 30 &\nsleep 30\n"), 0o755))
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	prev := localCredentialReadTimeout
+	localCredentialReadTimeout = 300 * time.Millisecond
+	t.Cleanup(func() { localCredentialReadTimeout = prev })
+
+	entries := EnumerateRegistries("localhost:5999/nvcf/cv:1", StackValues{}, nil)
+	require.NotEmpty(t, entries)
+	require.True(t, entries[0].Local)
+	probed := 0
+	checker := func(context.Context, string, string, bool, bool) error {
+		probed++
+		return nil
+	}
+
+	start := time.Now()
+	r := registryCredentialCheck(checker, entries[0], entries[0].Registry, false, nil).Run(context.Background())
+	assert.Less(t, time.Since(start), 5*time.Second, "the hanging helper must not hold the row")
+	assert.Equal(t, 1, probed, "an unreadable store may hold a credential, so the row probes")
+	assert.True(t, r.Passed, r.Message)
+}
+
 func TestTemplateTruthIncludesNumericAndCollectionValues(t *testing.T) {
 	for _, row := range []struct {
 		value any
