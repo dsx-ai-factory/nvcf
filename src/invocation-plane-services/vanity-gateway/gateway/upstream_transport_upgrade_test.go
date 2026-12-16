@@ -323,10 +323,19 @@ func TestGatewayProxyEndsUploadAfterRejectedUpgrade(t *testing.T) {
 	armed.Store(true)
 	gate := make(chan struct{})
 	written := make(chan error, 1)
+	// Close the upstream connection at the end even if the proxy leaves it
+	// open, so a failing run does not leave its write held.
+	var dialed atomic.Pointer[resetHoldConn]
+	t.Cleanup(func() {
+		if hold := dialed.Load(); hold != nil {
+			_ = hold.Close()
+		}
+	})
 	dial := transport.DialContext
 	transport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
 		conn, err := dial(ctx, network, addr)
 		if hold, ok := conn.(*resetHoldConn); ok {
+			dialed.Store(hold)
 			return &watchedConn{gatedConn: &gatedConn{resetHoldConn: hold, armed: &armed, open: gate}, failed: written}, err
 		}
 		return conn, err
