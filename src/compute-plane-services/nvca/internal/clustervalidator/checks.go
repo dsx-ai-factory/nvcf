@@ -5961,21 +5961,33 @@ func separatesPeers(ns string, own labels.Set, t *corev1.PodAffinityTerm) bool {
 // peersAcrossRevisions reports whether a term's matchLabelKeys and
 // mismatchLabelKeys still leave it every replica of a workload whose pods
 // carry own: a mismatch key a pod carries leaves out the peers that share its
-// value, which can be all of them, and a match key that changes with the
-// revision leaves out the peers on another revision. A mismatch key absent
-// from the pod is ignored, as the scheduler ignores it.
+// value, which can be all of them, and a match key the controller sets per
+// revision or per member leaves out the peers on another revision, or every
+// other member. A mismatch key absent from the pod, and not one the
+// controller sets, is ignored, as the scheduler ignores it.
 func peersAcrossRevisions(matchKeys, mismatchKeys []string, own labels.Set) bool {
 	for _, k := range mismatchKeys {
-		if own.Has(k) {
+		// A label the controller sets is on every pod, though the template
+		// lacks it.
+		if own.Has(k) || controllerSetLabels[k] {
 			return false
 		}
 	}
 	for _, k := range matchKeys {
-		if k == appsv1.ControllerRevisionHashLabelKey || k == appsv1.DefaultDeploymentUniqueLabelKey {
+		if controllerSetLabels[k] {
 			return false
 		}
 	}
 	return true
+}
+
+// controllerSetLabels are the labels a workload's controller sets on each pod
+// it creates, whose value changes with the revision or the member, so a term
+// scoped by one leaves out the replicas on another revision or every other
+// member.
+var controllerSetLabels = map[string]bool{
+	appsv1.ControllerRevisionHashLabelKey: true, appsv1.DefaultDeploymentUniqueLabelKey: true,
+	appsv1.PodIndexLabel: true, appsv1.StatefulSetPodNameLabel: true,
 }
 
 // namespaceNameOnly reports whether sel selects namespaces by their name

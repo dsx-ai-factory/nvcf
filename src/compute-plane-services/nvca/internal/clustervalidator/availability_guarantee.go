@@ -590,7 +590,9 @@ func (g *haGuarantee) judgePDBCoverage(f *haFound, p *policyv1.PodDisruptionBudg
 	othersReady := 0
 	for i := range g.nsPods[f.namespace] {
 		pod := &g.nsPods[f.namespace][i]
-		if pod.DeletionTimestamp != nil || !mayServe(pod) || slices.ContainsFunc(f.pods, func(o *corev1.Pod) bool {
+		// A finished pod counts too: the controller resolves the scale of
+		// every pod's controller, and a Job has none.
+		if pod.DeletionTimestamp != nil || slices.ContainsFunc(f.pods, func(o *corev1.Pod) bool {
 			return o.UID == pod.UID && o.Name == pod.Name
 		}) || !selectsLabels(p.Spec.Selector, labels.Set(pod.Labels)) {
 			continue
@@ -612,7 +614,7 @@ func (g *haGuarantee) judgePDBCoverage(f *haFound, p *policyv1.PodDisruptionBudg
 			ownReady++
 		}
 	}
-	if p.Spec.MaxUnavailable != nil || p.Spec.MinAvailable.Type == intstr.String {
+	if p.Spec.MaxUnavailable != nil || (p.Spec.MinAvailable != nil && p.Spec.MinAvailable.Type == intstr.String) {
 		// The disruption controller scales these by every selected pod's
 		// controller, which the pods alone do not give: the budget's effect
 		// on this workload cannot be shown.

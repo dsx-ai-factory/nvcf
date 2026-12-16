@@ -684,9 +684,10 @@ func TestSuite_RecheckRunsTheRowsThatJudgeTheSameWorkloadsTogether(t *testing.T)
 	}
 }
 
-// A check run again only for a check it is linked to keeps what its first run
-// observed when the recheck cannot observe it.
-func TestSuite_LinkedRecheckThatCannotObserveKeepsTheFirstResult(t *testing.T) {
+// A check run again only for a check it is linked to is published unknown when
+// the recheck cannot observe it: its first-run pass is from another moment
+// than the checks linked to it.
+func TestSuite_LinkedRecheckThatCannotObserveIsUnknown(t *testing.T) {
 	var tier2Runs int
 	tier2 := check{
 		name: "Tier-2 StatefulSets",
@@ -709,14 +710,11 @@ func TestSuite_LinkedRecheckThatCannotObserveKeepsTheFirstResult(t *testing.T) {
 	state := &ValidationState{Log: log}
 	(&suite{}).runChecks(context.Background(), state, []check{tier2, ha}, true)
 	assert.Equal(t, 2, tier2Runs)
-	require.NotNil(t, state.Tier2StatefulSetsOK)
-	assert.True(t, *state.Tier2StatefulSetsOK)
-	assert.Contains(t, buf.String(), "The recheck could not observe Tier-2 StatefulSets; what its first run "+
-		"observed stands")
-	// The published summary says the kept result is not from the recheck.
+	assert.Nil(t, state.Tier2StatefulSetsOK, "unknown, not the first run's pass")
+	assert.Contains(t, buf.String(), "The recheck could not observe Tier-2 StatefulSets; it is unknown")
 	summary := buildSummary(state, time.Now(), false, VerdictNotReady)
 	assert.Contains(t, strings.Join(summary.Warnings, "; "), "Recheck: Tier-2 StatefulSets could not be observed "+
-		"again when the checks linked to it were rechecked; its result is from the first run")
+		"again when the checks linked to it were rechecked, so it is published unknown")
 }
 
 // Only a check run again because it is linked to one that did not pass keeps
@@ -785,14 +783,19 @@ func TestRun_RecheckThatFirstRunsAConfiguredCheckCannotPassItUnobserved(t *testi
 		}
 		return false, nil, nil
 	})
+	var probed atomic.Bool
 	client.PrependReactor("create", "namespaces", func(ktesting.Action) (bool, runtime.Object, error) {
+		probed.Store(true)
 		return true, nil, apierrors.NewForbidden(corev1.Resource("namespaces"), "", errors.New("denied"))
 	})
 
 	out, err := runPublishing(context.Background(), t, client, cfg.Namespace, cfg.Name, RoleComputePlane)
 	require.Error(t, err, out)
+	assert.True(t, probed.Load(), "the recovered configuration ran the enforcement probe")
 	s := readPublishedSummary(t, client, recheckSummaryNS)
 	assert.False(t, s.VerdictReady)
+	_, judged := s.Checks[CheckKeyNetpolEnforcement]
+	assert.False(t, judged, "critical enforcement is unknown, not passed or failed")
 	assert.NotContains(t, out, "The recheck could not observe Network Policy Enforcement; what its first run "+
 		"observed stands")
 }

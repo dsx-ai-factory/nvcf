@@ -1138,23 +1138,50 @@ func TestCheckHAGuarantee_SharedPercentageBudget(t *testing.T) {
 		"go depends on their controllers' scale and cannot be verified"}, nil)
 }
 
-// A finished pod, such as a Completed hook pod, serves nothing and is not
-// counted against a budget that also selects it.
-func TestCheckHAGuarantee_FinishedPodDoesNotDiluteABudget(t *testing.T) {
+// A Completed hook pod a budget also selects adds no healthy pod, so an
+// integer minAvailable, as the stack renders, keeps its replicas protected.
+// A percentage is scaled by every selected pod's controller, which a Job does
+// not give, so that budget cannot be verified.
+func TestCheckHAGuarantee_CompletedHookPodUnderABudget(t *testing.T) {
+	hook := func(f *haFixture) {
+		controller := true
+		f.extra = append(f.extra, &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: "nvcf-api-account-bootstrap-x", Namespace: "nvcf",
+				Labels: maps.Clone(f.template("api").Labels), OwnerReferences: []metav1.OwnerReference{{
+					APIVersion: "batch/v1", Kind: "Job", Name: "nvcf-api-account-bootstrap", Controller: &controller}}},
+			Status: corev1.PodStatus{Phase: corev1.PodSucceeded},
+		})
+	}
 	f := newHAFixture(t, HAModeEnforced)
-	// A percentage, which the controller scales, so a pod counted against it
-	// would leave the budget unverifiable.
+	hook(f)
+	state, log := f.run(t, false, nil)
+	haOutcome(t, "integer minAvailable", state, log, true, nil, nil)
+
+	f = newHAFixture(t, HAModeEnforced)
+	hook(f)
 	half := intstr.FromString("50%")
 	f.pdbs["api"].Spec.MinAvailable = &half
+	state, log = f.run(t, false, nil)
+	haOutcome(t, "percentage", state, log, false, []string{"nvcf/nvcf-api: PodDisruptionBudget nvcf-api also " +
+		"selects 1 pod(s) of other workloads (nvcf-api-account-bootstrap-x), so what its minAvailable 50% lets go " +
+		"depends on their controllers' scale and cannot be verified"}, nil)
+}
+
+// A budget that sets neither floor is reported, and does not stop the row
+// when it also selects another workload's pod.
+func TestCheckHAGuarantee_BudgetWithNoFloor(t *testing.T) {
+	f := newHAFixture(t, HAModeEnforced)
+	f.pdbs["api"].Spec.MinAvailable = nil
 	controller := true
 	f.extra = append(f.extra, &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{Name: "nvcf-api-account-bootstrap-x", Namespace: "nvcf",
 			Labels: maps.Clone(f.template("api").Labels), OwnerReferences: []metav1.OwnerReference{{
 				APIVersion: "batch/v1", Kind: "Job", Name: "nvcf-api-account-bootstrap", Controller: &controller}}},
-		Status: corev1.PodStatus{Phase: corev1.PodSucceeded},
+		Status: readyPodStatus(true),
 	})
 	state, log := f.run(t, false, nil)
-	haOutcome(t, "completed hook pod", state, log, true, nil, nil)
+	haOutcome(t, "no floor", state, log, false, []string{"nvcf/nvcf-api: PodDisruptionBudget nvcf-api sets " +
+		"neither minAvailable nor maxUnavailable"}, nil)
 }
 
 // A quorum that cannot keep its majority through a zone loss at its member
