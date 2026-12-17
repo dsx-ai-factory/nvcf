@@ -654,6 +654,9 @@ func (g *haGuarantee) judgePDBCoverage(f *haFound, p *policyv1.PodDisruptionBudg
 	// members survive a scale-down's surplus pod.
 	allowed := max(ownReady+othersReady-desired, 0)
 	if allowed <= max(ownReady-desired, 0) {
+		// The other workloads widen nothing, but a surplus Ready member
+		// still can, as in a dedicated budget.
+		g.judgeSurplusAllowance(f, p, n)
 		return
 	}
 	wanted := len(f.ready)

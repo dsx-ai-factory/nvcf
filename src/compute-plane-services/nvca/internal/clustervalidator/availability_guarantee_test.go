@@ -1364,3 +1364,32 @@ func TestCheckHAGuarantee_ImpossibleMajorityBesideASkew(t *testing.T) {
 	}, nil)
 	assert.Contains(t, state.Recommendations, haZoneMajorityAdvice)
 }
+
+// A surplus Ready member widens a shared integer budget's allowance as it
+// does a dedicated one's, even when the other workload's selected pod adds
+// nothing: with three wanted members, a fourth Ready and minAvailable 2, two
+// wanted members can go. Without the surplus member the budget keeps two.
+func TestCheckHAGuarantee_SurplusMemberBesideAForeignPod(t *testing.T) {
+	setup := func(surplus bool) *haFixture {
+		f := newHAFixture(t, HAModeEnforced)
+		two := intstr.FromInt32(2)
+		f.pdbs["nats"].Spec.MaxUnavailable, f.pdbs["nats"].Spec.MinAvailable = nil, &two
+		controller := true
+		f.extra = append(f.extra, &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "nats-hook-0",
+			Namespace: "nats-system", Labels: maps.Clone(f.template("nats").Labels),
+			OwnerReferences: []metav1.OwnerReference{{APIVersion: "batch/v1", Kind: "Job", Name: "nats-hook",
+				Controller: &controller}}}, Status: corev1.PodStatus{Phase: corev1.PodSucceeded}})
+		if surplus {
+			f.nodes = append(f.nodes, haNode("node-a2", "zone-a"))
+			f.addMembers("nats", "node-a2")
+			three := int32(3)
+			f.sets["nats"].Spec.Replicas = &three
+		}
+		return f
+	}
+	_, log := setup(true).run(t, false, nil)
+	assert.Contains(t, log, "nats-system/nats: PodDisruptionBudget nats counts 4 Ready pods against 3 wanted members")
+	state, log := setup(false).run(t, false, nil)
+	assert.NotContains(t, log, "wanted members")
+	require.NotNil(t, state.HAGuaranteeOK)
+}

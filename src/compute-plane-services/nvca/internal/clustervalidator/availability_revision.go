@@ -102,7 +102,7 @@ func (g *haGuarantee) judgeLagging(f *haFound, want int32) {
 			return
 		}
 		how = fmt.Sprintf("rollingUpdate partition %d holds such members there: with rollingUpdate.maxUnavailable "+
-			"at 1, lower it to 0 so the rollout replaces them one at a time", partition)
+			"at 1, lower the partition to 0 so the rollout replaces them one at a time", partition)
 		if ru := sts.Spec.UpdateStrategy.RollingUpdate; ru != nil && ru.MaxUnavailable != nil {
 			if n, err := intstr.GetScaledValueFromIntOrPercent(ru.MaxUnavailable, int(want), false); err == nil &&
 				n > 1 {
