@@ -9,7 +9,6 @@ import (
 	"encoding/hex"
 	"fmt"
 	"strings"
-	"sync"
 	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
@@ -33,74 +32,29 @@ import (
 // with its function version.
 var criuScopeLabels = []string{"function-version-id", "FUNCTION_VERSION_ID"}
 
-const criuScopeTTL = 5 * time.Minute
-
-type criuScopeEntry struct {
-	scope string
-	at    time.Time
-}
-
-var criuScopeCache sync.Map // namespace -> criuScopeEntry
-
-// nsLabelsTTL bounds how long namespaceLabels serves a namespace's labels
-// from memory: the webhook asks on every admission of a pod without GPUs.
-const nsLabelsTTL = time.Minute
-
-type nsLabelsEntry struct {
-	labels map[string]string
-	at     time.Time
-}
-
-var nsLabelsCache sync.Map // namespace -> nsLabelsEntry
-
-// namespaceLabels returns the labels of namespace ns, cached for
-// nsLabelsTTL; none without a Kubernetes client.
+// Namespace names can be reused and labels can change in place. Neither
+// labels nor restore decisions based on them can be cached by name.
 func (a *Agent) namespaceLabels(ctx context.Context, ns string) (map[string]string, error) {
 	if a.kubeClient == nil || ns == "" {
 		return nil, nil
-	}
-	if e, ok := nsLabelsCache.Load(ns); ok && time.Since(e.(nsLabelsEntry).at) < nsLabelsTTL {
-		return e.(nsLabelsEntry).labels, nil
 	}
 	n, err := a.kubeClient.CoreV1().Namespaces().Get(ctx, ns, metav1.GetOptions{})
 	if err != nil {
 		return nil, err
 	}
-	nsLabelsCache.Store(ns, nsLabelsEntry{labels: n.Labels, at: time.Now()})
 	return n.Labels, nil
 }
 
 // criuGroupScope returns the tenant scope of namespace ns: its function
-// version when the platform labelled it, else the namespace itself. Only
-// this, the group-admission path, fills criuScopeCache, and only on a miss.
+// version when the platform labelled it, else the namespace itself.
 func (a *Agent) criuGroupScope(ctx context.Context, ns string) (string, error) {
 	if a.kubeClient == nil {
 		return criuScopeOf(ns, nil), nil
 	}
-	if e, ok := criuScopeCache.Load(ns); ok && time.Since(e.(criuScopeEntry).at) < criuScopeTTL {
-		return e.(criuScopeEntry).scope, nil
-	}
-	scope, err := a.criuGroupScopeFresh(ctx, ns)
-	if err != nil {
-		return "", err
-	}
-	if strings.HasPrefix(scope, "function-version/") {
-		// Only the label is cached: it may be put on after the namespace
-		// is created, and a capture filed under the namespace would never
-		// be found by its function's next deploy.
-		criuScopeCache.Store(ns, criuScopeEntry{scope: scope, at: time.Now()})
-	}
-	return scope, nil
+	return a.criuGroupScopeFresh(ctx, ns)
 }
 
-// criuGroupScopeFresh is criuGroupScope read from the API server, neither
-// from the cache nor into it: for a decision that exposes a checkpoint, a
-// namespace recreated for another function version within criuScopeTTL
-// must not pass on its old scope; and a read for such a decision must not
-// put a scope into the group-admission cache that group admission would
-// not have read itself (it would serve it for criuScopeTTL after the
-// label changed). Without a Kubernetes client there is no scope to read:
-// an error.
+// criuGroupScopeFresh requires a Kubernetes client for the scope check.
 func (a *Agent) criuGroupScopeFresh(ctx context.Context, ns string) (string, error) {
 	if a.kubeClient == nil {
 		return "", fmt.Errorf("namespace %s: no Kubernetes client to read its scope", ns)
@@ -109,7 +63,13 @@ func (a *Agent) criuGroupScopeFresh(ctx context.Context, ns string) (string, err
 	if err != nil {
 		return "", err
 	}
-	return criuScopeOf(ns, n.Labels), nil
+	// Function versions intentionally share captures across deployments.
+	// A namespace with no such label shares only with its own lifetime.
+	scope := criuScopeOf(ns, n.Labels)
+	if n.UID != "" && scope == webhook.CRIUNamespaceScope(ns) {
+		scope += "/" + string(n.UID)
+	}
+	return scope, nil
 }
 
 func criuScopeOf(ns string, labels map[string]string) string {
@@ -174,6 +134,9 @@ func (a *Agent) lookupCRIUGroupFor(ctx context.Context, ns, uri, processConfig s
 //
 // A pod that cannot restore as a group starts cold.
 func (a *Agent) criuGroupAdmits(ctx context.Context, pod *corev1.Pod, g webhook.CRIUGroup) (bool, string) {
+	if time.Now().Before(g.ColdUntil[groupAttemptKey(pod)]) {
+		return false, "the instance had a placeholder without a restore leader"
+	}
 	if c := metav1.GetControllerOf(pod); c != nil && c.Kind == "StatefulSet" && groveInstance(pod) == "" && pod.Labels[lwsGroupKeyLabel] == "" {
 		sts, err := a.kubeClient.AppsV1().StatefulSets(pod.Namespace).Get(ctx, c.Name, metav1.GetOptions{})
 		if err != nil {

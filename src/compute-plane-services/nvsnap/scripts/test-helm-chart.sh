@@ -818,4 +818,23 @@ for mode in 'required ' $'required\n' Required bogus ''; do
 done
 pass "agent.auth.mode reaches the agent and the server exactly, and a near miss fails the render"
 
+# The agent credential belongs only to the release namespace. Mount-prep
+# receives a scoped request from admission.
+for prep in inline init-container; do
+  helm template "$RELEASE" "$CHART" --namespace "$NS" "${BASE[@]}" \
+    --set agent.auth.enabled=true --set agent.auth.mode=required \
+    --set agent.auth.token=synthetic --set webhook.restorePrepStrategy="$prep" \
+    --set 'agent.l2.restoreNamespaces[0]=workload' | python3 -c '
+import base64, sys, yaml
+docs = [d for d in yaml.safe_load_all(sys.stdin) if d]
+secrets = [d for d in docs if d["kind"] == "Secret" and d["metadata"]["name"] == "nvsnap-agent-token"]
+assert [d["metadata"]["namespace"] for d in secrets] == [sys.argv[1]], "agent token escaped release namespace"
+assert base64.b64decode(secrets[0]["data"]["token"]) == b"synthetic"
+for role in ("nvsnap-agent", "nvsnap-server"):
+    rules = next(d["rules"] for d in docs if d["kind"] == "ClusterRole" and d["metadata"]["name"] == role)
+    assert any(r.get("apiGroups") == ["apps"] and r.get("resources") == ["daemonsets"] and r.get("resourceNames") == ["nvsnap-agent"] and "get" in r["verbs"] for r in rules), role
+' "$NS" || fail "agent credential distribution or discovery RBAC for $prep"
+done
+pass "only the release namespace has the agent token in either prep strategy"
+
 echo "OK — all helm chart checks passed"

@@ -93,10 +93,13 @@ type Config struct {
 	// AgentNamespace is the namespace the agent DaemonSet runs in, where a
 	// peer URL's agent pod is looked up. Empty: ManifestNamespace.
 	AgentNamespace string
+	TenantLabel    string // must match the agent for filesystem lookups
 }
 
 // Server is the K8s-aware NVSNAP API server.
 type Server struct {
+	// Exclude stale manifest listings from the final catalog deletion.
+	manifestMu sync.RWMutex
 	config     Config
 	kubeClient kubernetes.Interface
 	dynClient  dynamic.Interface
@@ -289,8 +292,8 @@ func (s *Server) setupRoutes() {
 	api.HandleFunc("/demo/deploy", s.demoDeploy).Methods("POST")
 	api.HandleFunc("/demo/inference", s.demoInference).Methods("POST")
 	api.HandleFunc("/demo/checkpoint", s.requireAgentToken(s.demoCheckpoint)).Methods("POST")
-	api.HandleFunc("/demo/restore", s.demoRestore).Methods("POST")
-	api.HandleFunc("/demo/scale-out", s.demoScaleOut).Methods("POST")
+	api.HandleFunc("/demo/restore", s.requireAgentToken(s.demoRestore)).Methods("POST")
+	api.HandleFunc("/demo/scale-out", s.requireAgentToken(s.demoScaleOut)).Methods("POST")
 	api.HandleFunc("/demo/workload", s.demoCleanup).Methods("DELETE")
 	api.HandleFunc("/demo/checkpoint/files", s.requireAgentToken(s.demoCheckpointFiles)).Methods("GET")
 	api.HandleFunc("/demo/checkpoint/file", s.requireAgentToken(s.demoCheckpointFile)).Methods("GET")
@@ -343,9 +346,10 @@ func (s *Server) Run(ctx context.Context) error {
 	// the UI's Checkpoints list in sync with captures created outside
 	// the server (agent watcher auto-captures, direct API calls).
 	rec := &Reconciler{
+		manifestMu: &s.manifestMu,
 		KubeClient: s.kubeClient,
 		Catalog:    s.catalog,
-		Namespace:  captureManifestNamespace,
+		Namespace:  s.config.ManifestNamespace,
 		Interval:   30 * time.Second,
 		Log:        s.log.WithField("subsys", "reconciler"),
 		Elections:  s.electionReleaser(),
@@ -358,7 +362,7 @@ func (s *Server) Run(ctx context.Context) error {
 		functions := &FunctionStatus{
 			KubeClient: s.kubeClient,
 			DynClient:  s.dynClient,
-			Namespace:  captureManifestNamespace,
+			Namespace:  s.config.ManifestNamespace,
 			Log:        s.log.WithField("subsys", "function-status"),
 			Restores:   newRestoreTracker(),
 		}
@@ -386,6 +390,10 @@ func (s *Server) listNodes(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	agents, err := s.agentBaseURLs(r.Context())
+	if err != nil {
+		s.log.WithError(err).Warn("Cannot resolve agent addresses for health checks")
+	}
 	result := make([]map[string]interface{}, 0, len(nodes.Items))
 	for i := range nodes.Items {
 		node := &nodes.Items[i]
@@ -403,7 +411,7 @@ func (s *Server) listNodes(w http.ResponseWriter, r *http.Request) {
 			"status":     nodeConditionStatus(node),
 			"gpuCount":   gpuCount,
 			"gpuModel":   node.Labels["nvidia.com/gpu.product"],
-			"agentReady": s.checkAgentHealth(r.Context(), ip),
+			"agentReady": s.checkAgentHealth(r.Context(), agents[node.Name]),
 			"podCount":   len(pods),
 			"internalIP": ip,
 			"createdAt":  node.CreationTimestamp.Time,
@@ -546,9 +554,9 @@ func (s *Server) runCheckpoint(name, namespace, nodeName, podName, containerName
 		"node":       nodeName,
 	})
 
-	ip, err := s.nodeIP(ctx, nodeName)
+	base, err := s.agentBaseURL(ctx, nodeName)
 	if err != nil {
-		log.WithError(err).Error("Failed to find node IP")
+		log.WithError(err).Error("Failed to find agent")
 		s.updateCheckpointCRD(ctx, name, namespace, "Failed", nodeName, "", "", 0, err.Error())
 		_ = s.catalog.UpdateCheckpointStatus(name, "Failed", err.Error(), "", "", 0, 0)
 		return
@@ -561,10 +569,10 @@ func (s *Server) runCheckpoint(name, namespace, nodeName, podName, containerName
 		"containerName": containerName,
 		"leaveRunning":  leaveRunning,
 	})
-	url := fmt.Sprintf("http://%s:%d/v1/checkpoint", ip, s.config.AgentPort)
-	log.WithField("url", url).Info("Proxying checkpoint to agent")
+	endpoint := base + "/v1/checkpoint"
+	log.WithField("url", endpoint).Info("Proxying checkpoint to agent")
 
-	agentHTTPReq, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(agentReq))
+	agentHTTPReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(agentReq))
 	if err != nil {
 		log.WithError(err).Error("Failed to build agent request")
 		s.updateCheckpointCRD(ctx, name, namespace, "Failed", nodeName, "", "", 0, err.Error())
@@ -709,6 +717,10 @@ func (s *Server) maybeMarkPVCPromoteReady(ctx context.Context, namespace, hash s
 		// NotFound is the no-L2 case; expected and not an error.
 		// Other errors get logged but don't fail the capture.
 		log.WithError(err).WithField("rox_pvc", roxName).Debug("rox PVC lookup for promote-state finalize")
+		return
+	}
+	if !checkpointstore.IsCaptureReader(pvc, hash) {
+		log.WithField("rox_pvc", roxName).Warn("ignoring unrelated claim during promote-state finalize")
 		return
 	}
 	n, err := s.catalog.UpdatePVCPromoteStateByHash(hash, "ready", pvc.Name)
@@ -904,6 +916,9 @@ func (s *Server) listCheckpoints(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	for _, a := range s.listAgentCheckpoints(r.Context()) {
+		if ns := r.URL.Query().Get("namespace"); ns != "" && a["podNamespace"] != ns {
+			continue
+		}
 		id, _ := a["id"].(string)
 		h, _ := a["hash"].(string)
 		if (id != "" && seen[id]) || (h != "" && seen[h]) {
@@ -920,10 +935,17 @@ func (s *Server) listCheckpoints(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) getCheckpoint(w http.ResponseWriter, r *http.Request) {
 	id := mux.Vars(r)["id"]
+	if r.URL.Query().Get("forRestore") == "true" {
+		s.checkWarmHash(w, r, id)
+		return
+	}
 
 	// Try agent source first — most checkpoints are created via agent
 	agentCheckpoints := s.listAgentCheckpoints(r.Context())
 	for _, ckpt := range agentCheckpoints {
+		if ns := r.URL.Query().Get("namespace"); ns != "" && ckpt["podNamespace"] != ns {
+			continue
+		}
 		if ckptID, ok := ckpt["id"].(string); ok && ckptID == id {
 			s.writeJSON(w, http.StatusOK, ckpt)
 			return
@@ -1182,7 +1204,7 @@ func (s *Server) cascadeDeleteCheckpoint(ctx context.Context, id, agentID string
 		siblings, err := s.catalog.ListByHash(row.Hash)
 		if err != nil {
 			result.Errors = append(result.Errors,
-				fmt.Sprintf("catalog ListByHash(%s): %v", row.Hash[:12], err))
+				fmt.Sprintf("catalog ListByHash(%s): %v", checkpointstore.ShortHash(row.Hash), err))
 		} else {
 			seenID := map[string]bool{row.ID: true}
 			for i := range siblings {
@@ -1195,10 +1217,29 @@ func (s *Server) cascadeDeleteCheckpoint(ctx context.Context, id, agentID string
 		}
 	}
 
+	// Pin the registry generation before touching storage. A retry for
+	// the same hash cannot remove a newer manifest.
+	var manifest *corev1.ConfigMap
+	if row != nil && row.Hash != "" {
+		var err error
+		manifest, err = s.retireFilesystemCopies(ctx, client, row)
+		if err != nil {
+			result.Errors = append(result.Errors, err.Error())
+			result.CatalogRetained = true
+			return result
+		}
+	}
 	// Per-row cascade across agent paths + blobstore + CRD.
 	seenNodes := map[string]bool{}
 	for i := range rowsByHash {
 		s.cascadeDeletePerRow(ctx, client, &rowsByHash[i], seenNodes, &result)
+	}
+
+	// A busy or unavailable agent may still depend on the shared
+	// artifacts. Leave them and the retry pointer intact.
+	if len(result.Errors) > 0 {
+		result.CatalogRetained = true
+		return result
 	}
 
 	// L2 artifacts — one set per hash. Skipped when hash or namespace
@@ -1207,11 +1248,17 @@ func (s *Server) cascadeDeleteCheckpoint(ctx context.Context, id, agentID string
 		s.deleteL2Artifacts(ctx, row.Namespace, row.Hash, &result)
 	}
 
+	if len(result.Errors) > 0 {
+		result.CatalogRetained = true
+		return result
+	}
+	s.manifestMu.Lock()
+	defer s.manifestMu.Unlock()
 	// Capture manifest CM — delete BEFORE the catalog rows, else the
 	// Reconciler can re-ingest the row from the still-present CM between
 	// here and DeleteByHash (resurrection bug). Per-hash.
-	if row != nil && row.Hash != "" {
-		s.deleteCaptureManifestCM(ctx, row.Hash, &result)
+	if manifest != nil {
+		s.deleteCaptureManifestCM(ctx, manifest, &result)
 	}
 
 	// Catalog rows LAST, and only when the tiers above actually cleaned up.
@@ -1242,7 +1289,7 @@ func (s *Server) cascadeDeleteCheckpoint(ctx context.Context, id, agentID string
 			// branch above, so callers must hear about it the same way.
 			result.CatalogRetained = true
 			result.Errors = append(result.Errors,
-				fmt.Sprintf("catalog DeleteByHash(%s): %v", row.Hash[:12], err))
+				fmt.Sprintf("catalog DeleteByHash(%s): %v", checkpointstore.ShortHash(row.Hash), err))
 		} else {
 			result.CatalogRows = int(n)
 			if n > 0 {
@@ -1285,6 +1332,17 @@ func (s *Server) cascadeDeletePerRow(
 	//    hostpath scan first; then checkpoint_peers for nodes that
 	//    cascade-fetched it. Dedup by (node, agentID) so we don't
 	//    double-DELETE across sibling rows.
+	// A failed inventory request is not evidence of absence.
+	// Always address the recorded origin, even when no peers exist.
+	if row.NodeName != "" {
+		seenNodes[row.NodeName+"|"+agentID] = true
+		if s.deleteOnAgentNode(ctx, client, row.NodeName, agentID) {
+			result.OriginAgents++
+			result.AnySuccess = true
+		} else {
+			result.Errors = append(result.Errors, "origin("+row.NodeName+") DELETE failed")
+		}
+	}
 	agentCheckpoints := s.listAgentCheckpoints(ctx)
 	for _, ckpt := range agentCheckpoints {
 		ckptID, _ := ckpt["id"].(string)
@@ -1304,7 +1362,11 @@ func (s *Server) cascadeDeletePerRow(
 			result.Errors = append(result.Errors, "agent("+nodeName+") DELETE failed")
 		}
 	}
-	peers, _ := s.catalog.ListPeers(rowID)
+	peers, err := s.catalog.ListPeers(rowID)
+	if err != nil {
+		result.Errors = append(result.Errors, fmt.Sprintf("catalog ListPeers: %v", err))
+		return
+	}
 	for _, p := range peers {
 		key := p.NodeName + "|" + agentID
 		if seenNodes[key] {
@@ -1320,6 +1382,9 @@ func (s *Server) cascadeDeletePerRow(
 		}
 	}
 
+	if len(result.Errors) > 0 {
+		return
+	}
 	// 2. GPUCheckpoint CRD — per row. NotFound is fine (CRD already
 	//    evicted, or never created — agent-register rows have no CRD).
 	if row.Namespace != "" {
@@ -1350,15 +1415,75 @@ func (s *Server) cascadeDeletePerRow(
 // bug). Keep in sync with the Reconciler's Namespace.
 const captureManifestNamespace = "nvsnap-system"
 
-// deleteCaptureManifestCM removes the rootfs capture's manifest ConfigMap
-// (nvsnap-capture-<short-hash> in captureManifestNamespace). This is the
-// Reconciler's source of truth for rootfs captures — without deleting it,
-// a deleted catalog row is re-created on the next reconcile tick. Per-hash
-// (one CM per hash, not per sibling row). Best-effort; NotFound is a no-op.
-func (s *Server) deleteCaptureManifestCM(ctx context.Context, hash string, result *cascadeDeleteResult) {
-	name := checkpointstore.CMNameFor(hash)
-	err := s.kubeClient.CoreV1().ConfigMaps(captureManifestNamespace).
-		Delete(ctx, name, metav1.DeleteOptions{})
+// retireFilesystemCopies prevents new admissions before asking every
+// registered holder to remove its copy. A 404 can mean an older agent
+// without this route. Only explicit confirmation counts as success.
+func (s *Server) retireFilesystemCopies(ctx context.Context, client *http.Client, row *db.Checkpoint) (*corev1.ConfigMap, error) {
+	ns := s.config.ManifestNamespace
+	if ns == "" {
+		ns = captureManifestNamespace
+	}
+	cms := s.kubeClient.CoreV1().ConfigMaps(ns)
+	cm, err := cms.Get(ctx, checkpointstore.CMNameFor(row.Hash), metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read capture registry: %w", err)
+	}
+	if cm.Annotations[checkpointstore.CMAnnotationHash] != row.Hash || cm.DeletionTimestamp != nil {
+		return nil, errors.New("capture manifest changed")
+	}
+	raw := cm.Data[checkpointstore.CMDataKey]
+	var m checkpointstore.Manifest
+	if raw == "" {
+		return cm, nil
+	}
+	if json.Unmarshal([]byte(raw), &m) != nil || m.Hash != row.Hash {
+		return nil, errors.New("invalid capture manifest")
+	}
+	if m.CaptureMethod != "rootfs" && m.CaptureMethod != "cachedir" {
+		return cm, nil
+	}
+	if m.CapturedAt.IsZero() || cm.UID == "" || cm.ResourceVersion == "" || !checkpointstore.IsHash(row.Hash) {
+		return nil, errors.New("incomplete filesystem capture identity")
+	}
+	if strings.HasPrefix(row.Message, "rootfs-only capture") && !m.CapturedAt.Equal(row.CreatedAt) {
+		return nil, errors.New("filesystem capture generation changed")
+	}
+	if cm.Annotations[checkpointstore.CMRetiring] != "true" {
+		cm.Annotations[checkpointstore.CMRetiring] = "true"
+		cm, err = cms.Update(ctx, cm, metav1.UpdateOptions{})
+		if err != nil {
+			return nil, fmt.Errorf("fence filesystem capture: %w", err)
+		}
+	}
+	for _, node := range checkpointstore.CaptureHolders(cm, m) {
+		base, lookupErr := s.agentBaseURL(ctx, node)
+		if lookupErr != nil {
+			return nil, lookupErr
+		}
+		req, reqErr := http.NewRequestWithContext(ctx, http.MethodDelete, base+"/v1/captures/"+row.Hash, http.NoBody)
+		if reqErr != nil {
+			return nil, reqErr
+		}
+		req.Header.Set("X-Nvsnap-Manifest-UID", string(cm.UID))
+		req.Header.Set("X-Nvsnap-Manifest-Version", cm.ResourceVersion)
+		resp, deleteErr := client.Do(req)
+		if deleteErr != nil {
+			return nil, fmt.Errorf("remove capture copy on %s: %w", node, deleteErr)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusNoContent {
+			return nil, fmt.Errorf("remove capture copy on %s: HTTP %d", node, resp.StatusCode)
+		}
+	}
+	return cm, nil
+}
+
+func (s *Server) deleteCaptureManifestCM(ctx context.Context, cm *corev1.ConfigMap, result *cascadeDeleteResult) {
+	ns, name := cm.Namespace, cm.Name
+	err := s.kubeClient.CoreV1().ConfigMaps(ns).Delete(ctx, name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &cm.UID, ResourceVersion: &cm.ResourceVersion}})
 	switch {
 	case err == nil:
 		result.CaptureCMs++
@@ -1368,7 +1493,7 @@ func (s *Server) deleteCaptureManifestCM(ctx context.Context, hash string, resul
 		// re-delete of a rootfs capture lands here too.
 	default:
 		result.Errors = append(result.Errors,
-			fmt.Sprintf("capture manifest CM %s/%s DELETE: %v", captureManifestNamespace, name, err))
+			fmt.Sprintf("capture manifest CM %s/%s DELETE: %v", ns, name, err))
 	}
 }
 
@@ -1386,19 +1511,19 @@ func (s *Server) deleteL2Artifacts(ctx context.Context, namespace, hash string, 
 	// once a claim is gone a retry could not find its volume. On any
 	// failure the claims stay, and the catalog row with them (the cascade
 	// keeps rows when a tier fails), so the delete can be retried.
-	roxVolumes, err := s.l2ProvisionedVolumes(ctx, namespace, roxName)
+	reader, err := s.l2CaptureClaim(ctx, namespace, roxName, hash)
 	if err != nil {
 		result.Errors = append(result.Errors, fmt.Sprintf("L2 volumes of %s: %v; claims kept for a retry", short, err))
 		return
 	}
-	rwxVolumes, err := s.l2ProvisionedVolumes(ctx, namespace, rwxName)
+	writer, err := s.l2CaptureClaim(ctx, namespace, rwxName, hash)
 	if err != nil {
 		result.Errors = append(result.Errors, fmt.Sprintf("L2 volumes of %s: %v; claims kept for a retry", short, err))
 		return
 	}
 	// A rox bound to a provisioned volume is a snapshot clone, never a
 	// shared primary (a shared rox binds to a view): hand it back now.
-	if !s.reclaimAndDeleteL2Claim(ctx, namespace, short, roxName, roxVolumes, result) {
+	if !s.reclaimAndDeleteL2Claim(ctx, short, reader, result) {
 		return
 	}
 
@@ -1430,51 +1555,51 @@ func (s *Server) deleteL2Artifacts(ctx context.Context, namespace, hash string, 
 		result.Errors = append(result.Errors, fmt.Sprintf("L2 promotes of %s: %v; claims kept for a retry", short, err))
 		return
 	}
-	if len(elsewhere) == 0 {
-		if err := s.reclaimL2ClonesElsewhere(ctx, namespace, hash); err != nil {
-			result.Errors = append(result.Errors, fmt.Sprintf("L2 clones of %s: %v; claims kept for a retry", short, err))
-			return
-		}
-	}
-	if err := promoter.Delete(ctx, hash, namespace); err != nil {
-		result.Errors = append(result.Errors, fmt.Sprintf("L2 shared volume %s: %v; writer volume kept for a retry", short, err))
+	// Per-pod RWO clones belong to their source namespace even when a
+	// distinct promote of this hash exists elsewhere.
+	if cloneErr := s.reclaimL2Clones(ctx, namespace, hash, len(elsewhere) == 0); cloneErr != nil {
+		result.Errors = append(result.Errors, fmt.Sprintf("L2 clones of %s: %v; claims kept for a retry", short, cloneErr))
 		return
 	}
-	if !s.reclaimAndDeleteL2Claim(ctx, namespace, short, rwxName, rwxVolumes, result) {
+	if deleteErr := promoter.DeleteAfterReader(ctx, hash, namespace); deleteErr != nil {
+		result.Errors = append(result.Errors, fmt.Sprintf("L2 shared volume %s: %v; writer volume kept for a retry", short, deleteErr))
+		return
+	}
+	if !s.reclaimAndDeleteL2Claim(ctx, short, writer, result) {
 		return
 	}
 
-	// The promoter finds a primary through a view or its reclaim-pending
-	// label. A primary of a delete interrupted before either was in place
-	// still names, once Released, the claim it was bound to: hand it back
-	// by that too. Safe only here, after the promoter found no view of the
-	// hash left.
+	// Only volumes marked by an earlier deletion may be retried
+	// after the claims themselves have disappeared.
 	if err := s.reclaimReleasedL2Volumes(ctx, namespace, short, rwxName, roxName); err != nil {
 		result.Errors = append(result.Errors, fmt.Sprintf("L2 released volumes of %s: %v", short, err))
 	}
 
-	err = s.dynClient.Resource(volumeSnapshotGVR).Namespace(namespace).
-		Delete(ctx, snapName, metav1.DeleteOptions{})
+	snaps := s.dynClient.Resource(volumeSnapshotGVR).Namespace(namespace)
+	snap, err := snaps.Get(ctx, snapName, metav1.GetOptions{})
+	if err == nil {
+		if !checkpointstore.IsCaptureSnapshot(snap, hash) {
+			err = fmt.Errorf("snapshot does not identify this capture")
+		} else {
+			uid, rv := snap.GetUID(), snap.GetResourceVersion()
+			pre := metav1.Preconditions{UID: &uid, ResourceVersion: &rv}
+			err = snaps.Delete(ctx, snapName, metav1.DeleteOptions{Preconditions: &pre})
+		}
+	}
 	switch {
 	case err == nil:
 		result.L2Snapshots++
 		result.AnySuccess = true
 	case apierrors.IsNotFound(err):
 	default:
-		result.Errors = append(result.Errors,
-			fmt.Sprintf("L2 VolumeSnapshot %s/%s DELETE: %v", namespace, snapName, err))
+		result.Errors = append(result.Errors, fmt.Sprintf("L2 VolumeSnapshot %s/%s: %v", namespace, snapName, err))
 	}
-
-	err = s.kubeClient.CoordinationV1().Leases(namespace).
-		Delete(ctx, leaseName, metav1.DeleteOptions{})
-	switch {
-	case err == nil:
+	removed, err := checkpointstore.DeleteExpiredPromoteLease(ctx, s.kubeClient, namespace, hash)
+	if err != nil {
+		result.Errors = append(result.Errors, fmt.Sprintf("L2 Lease %s/%s: %v", namespace, leaseName, err))
+	} else if removed {
 		result.L2Leases++
 		result.AnySuccess = true
-	case apierrors.IsNotFound(err):
-	default:
-		result.Errors = append(result.Errors,
-			fmt.Sprintf("L2 Lease %s/%s DELETE: %v", namespace, leaseName, err))
 	}
 }
 
@@ -1484,37 +1609,44 @@ func (s *Server) deleteL2Artifacts(ctx context.Context, namespace, hash string, 
 // deletes the claim. A failed reclaim keeps the claim, the only pointer to
 // its volume, and reports false so the caller stops and the delete is
 // retried.
-func (s *Server) reclaimAndDeleteL2Claim(ctx context.Context, namespace, short, claim string, volumes []string, result *cascadeDeleteResult) bool {
-	for _, pv := range volumes {
-		if err := reclaimL2Volume(ctx, s.kubeClient, pv, types.NamespacedName{Namespace: namespace, Name: claim}, short, s.log); err != nil {
-			result.Errors = append(result.Errors, fmt.Sprintf("L2 PV %s reclaim: %v; claim %s kept for a retry", pv, err, claim))
+func (s *Server) reclaimAndDeleteL2Claim(ctx context.Context, short string, target l2Claim, result *cascadeDeleteResult) bool {
+	c := target.claim
+	if c == nil {
+		return true
+	}
+	owner := types.NamespacedName{Namespace: c.Namespace, Name: c.Name}
+	if pv := target.volume; pv != nil {
+		if err := checkpointstore.ReclaimObservedVolume(ctx, s.kubeClient, pv, owner, short, s.log); err != nil {
+			result.Errors = append(result.Errors, fmt.Sprintf("L2 PV %s reclaim: %v; claim %s kept for a retry", pv.Name, err, owner))
 			return false
 		}
 	}
-	err := s.kubeClient.CoreV1().PersistentVolumeClaims(namespace).Delete(ctx, claim, metav1.DeleteOptions{})
+	pre := metav1.Preconditions{UID: &c.UID, ResourceVersion: &c.ResourceVersion}
+	err := s.kubeClient.CoreV1().PersistentVolumeClaims(c.Namespace).Delete(ctx, c.Name, metav1.DeleteOptions{Preconditions: &pre})
 	switch {
 	case err == nil:
 		result.L2PVCs++
 		result.AnySuccess = true
 	case apierrors.IsNotFound(err):
-		// already gone
 	default:
-		result.Errors = append(result.Errors, fmt.Sprintf("L2 PVC %s/%s DELETE: %v", namespace, claim, err))
+		result.Errors = append(result.Errors, fmt.Sprintf("L2 PVC %s DELETE: %v", owner, err))
+		return false
 	}
 	return true
 }
 
 func (s *Server) deleteOnAgentNode(ctx context.Context, client *http.Client, nodeName, ckptID string) bool {
-	node, err := s.kubeClient.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
+	if ckptID == "." || ckptID == ".." || ckptID == "" || strings.Contains(ckptID, "/") {
+		return false
+	}
+	base, err := s.agentBaseURL(ctx, nodeName)
 	if err != nil {
 		return false
 	}
-	ip := nodeInternalIP(node)
-	if ip == "" {
+	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, base+"/v1/checkpoints/"+urlPathEscape(ckptID), http.NoBody)
+	if err != nil {
 		return false
 	}
-	url := fmt.Sprintf("http://%s:%d/v1/checkpoints/%s", ip, s.config.AgentPort, urlPathEscape(ckptID))
-	req, _ := http.NewRequestWithContext(ctx, http.MethodDelete, url, http.NoBody)
 	resp, err := client.Do(req)
 	if err != nil {
 		return false
@@ -1540,21 +1672,20 @@ func (s *Server) proxyToAgentCheckpoint(w http.ResponseWriter, r *http.Request, 
 		if ckptID != id || nodeName == "" {
 			continue
 		}
-		node, err := s.kubeClient.CoreV1().Nodes().Get(r.Context(), nodeName, metav1.GetOptions{})
+		base, err := s.agentBaseURL(r.Context(), nodeName)
 		if err != nil {
 			continue
 		}
-		ip := nodeInternalIP(node)
-		if ip == "" {
-			continue
-		}
-		url := fmt.Sprintf("http://%s:%d%s?%s", ip, s.config.AgentPort, agentPath, r.URL.RawQuery)
-		client := withAgentAuth(&http.Client{Timeout: 10 * time.Second}, s.config.AgentToken)
-		req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, url, http.NoBody)
+		// Keep the destination from agent discovery separate from the
+		// caller's file selector. Do not follow redirects, even without auth.
+		client := withAgentAuth(&http.Client{Timeout: 10 * time.Second, CheckRedirect: refuseRedirect}, s.config.AgentToken)
+		req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, base, http.NoBody)
 		if err != nil {
 			s.writeError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
+		req.URL.Path = agentPath
+		req.URL.RawQuery = r.URL.RawQuery
 		resp, err := client.Do(req)
 		if err != nil {
 			s.writeError(w, http.StatusBadGateway, err.Error())
@@ -1788,9 +1919,9 @@ func (s *Server) runRestore(name, namespace, nodeName, checkpointID, newPodName 
 	s.updateRestoreCRD(ctx, name, namespace, "CreatingPod", newPodName, "Getting manifest from agent")
 	_ = s.catalog.UpdateRestoreStatus(name, "CreatingPod", newPodName, "Getting manifest from agent")
 
-	ip, err := s.nodeIP(ctx, nodeName)
+	base, err := s.agentBaseURL(ctx, nodeName)
 	if err != nil {
-		log.WithError(err).Error("Failed to find node IP")
+		log.WithError(err).Error("Failed to find agent")
 		s.updateRestoreCRD(ctx, name, namespace, "Failed", "", err.Error())
 		_ = s.catalog.UpdateRestoreStatus(name, "Failed", "", err.Error())
 		return
@@ -1805,7 +1936,7 @@ func (s *Server) runRestore(name, namespace, nodeName, checkpointID, newPodName 
 		"namespace":      namespace,
 	})
 	manifestHTTPReq, err := http.NewRequestWithContext(ctx, http.MethodPost,
-		fmt.Sprintf("http://%s:%d/v1/restore/manifest", ip, s.config.AgentPort),
+		base+"/v1/restore/manifest",
 		bytes.NewReader(manifestReq))
 	if err != nil {
 		log.WithError(err).Error("Failed to build manifest request")
@@ -1866,6 +1997,14 @@ func (s *Server) runRestore(name, namespace, nodeName, checkpointID, newPodName 
 		_ = s.catalog.UpdateRestoreStatus(name, "Failed", newPodName, err.Error())
 		return
 	}
+	// The wait can outlive a DaemonSet rollout. Recheck the address
+	// before sending another credential to what may be a reused pod IP.
+	base, err = s.agentBaseURL(ctx, nodeName)
+	if err != nil {
+		s.updateRestoreCRD(ctx, name, namespace, "Failed", newPodName, err.Error())
+		_ = s.catalog.UpdateRestoreStatus(name, "Failed", newPodName, err.Error())
+		return
+	}
 	log.Info("Restoring into placeholder pod")
 	restoreReq, _ := json.Marshal(map[string]interface{}{
 		"checkpointId":         checkpointID,
@@ -1874,7 +2013,7 @@ func (s *Server) runRestore(name, namespace, nodeName, checkpointID, newPodName 
 		"placeholderNamespace": placeholderPod.Namespace,
 	})
 	restoreHTTPReq, err := http.NewRequestWithContext(ctx, http.MethodPost,
-		fmt.Sprintf("http://%s:%d/v1/restore", ip, s.config.AgentPort),
+		base+"/v1/restore",
 		bytes.NewReader(restoreReq))
 	if err != nil {
 		log.WithError(err).Error("Restore request build failed")
@@ -1953,9 +2092,7 @@ func (s *Server) health(w http.ResponseWriter, r *http.Request) {
 
 // listAgentCheckpoints queries all healthy agent nodes for checkpoint data on disk.
 func (s *Server) listAgentCheckpoints(ctx context.Context) []map[string]interface{} {
-	nodes, err := s.kubeClient.CoreV1().Nodes().List(ctx, metav1.ListOptions{
-		LabelSelector: "nvidia.com/gpu.present=true",
-	})
+	urls, err := s.agentBaseURLs(ctx)
 	if err != nil {
 		s.log.WithError(err).Warn("Failed to list nodes for agent checkpoints")
 		return nil
@@ -1969,19 +2106,15 @@ func (s *Server) listAgentCheckpoints(ctx context.Context) []map[string]interfac
 
 	client := withAgentAuth(&http.Client{Timeout: 5 * time.Second}, s.config.AgentToken)
 
-	for i := range nodes.Items {
-		node := &nodes.Items[i]
-		ip := nodeInternalIP(node)
-		if ip == "" {
+	for nodeName, base := range urls {
+		if base == "" {
 			continue
 		}
-		nodeName := node.Name
-
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			url := fmt.Sprintf("http://%s:%d/v1/checkpoints", ip, s.config.AgentPort)
-			req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, http.NoBody)
+			endpoint := base + "/v1/checkpoints"
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, http.NoBody)
 			if err != nil {
 				return
 			}
@@ -2002,6 +2135,13 @@ func (s *Server) listAgentCheckpoints(ctx context.Context) []map[string]interfac
 			}
 			mu.Lock()
 			for _, ckpt := range agentResp.Checkpoints {
+				// Also filter old agents during a rolling update.
+				if ckpt == nil {
+					continue
+				}
+				if info, ok := ckpt["catalogInfo"].(map[string]any); ok {
+					delete(info, "engineFlags")
+				}
 				ckpt["nodeName"] = nodeName
 				ckpt["source"] = "agent"
 				result = append(result, ckpt)
@@ -2014,25 +2154,13 @@ func (s *Server) listAgentCheckpoints(ctx context.Context) []map[string]interfac
 	return result
 }
 
-func (s *Server) nodeIP(ctx context.Context, nodeName string) (string, error) {
-	node, err := s.kubeClient.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
-	if err != nil {
-		return "", err
-	}
-	ip := nodeInternalIP(node)
-	if ip == "" {
-		return "", fmt.Errorf("no internal IP for node %s", nodeName)
-	}
-	return ip, nil
-}
-
-func (s *Server) checkAgentHealth(ctx context.Context, nodeIP string) bool {
-	if nodeIP == "" {
+func (s *Server) checkAgentHealth(ctx context.Context, base string) bool {
+	if base == "" {
 		return false
 	}
 	client := withAgentAuth(&http.Client{Timeout: 3 * time.Second}, s.config.AgentToken)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet,
-		fmt.Sprintf("http://%s:%d/health", nodeIP, s.config.AgentPort), http.NoBody)
+		base+"/health", http.NoBody)
 	if err != nil {
 		return false
 	}
@@ -2292,12 +2420,12 @@ func (s *Server) retentionEnforcer(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			s.enforceRetentionPolicies()
+			s.enforceRetentionPolicies(ctx)
 		}
 	}
 }
 
-func (s *Server) enforceRetentionPolicies() {
+func (s *Server) enforceRetentionPolicies(ctx context.Context) {
 	policies, err := s.catalog.ListRetentionPolicies()
 	if err != nil {
 		s.log.WithError(err).Warn("Failed to list retention policies")
@@ -2326,21 +2454,26 @@ func (s *Server) enforceRetentionPolicies() {
 
 		for i := range expired {
 			c := &expired[i]
-			// Delete from DB
-			if err := s.catalog.DeleteCheckpoint(c.ID); err != nil {
-				s.log.WithError(err).WithField("checkpoint", c.ID).Warn("Failed to delete checkpoint from DB")
+			if ctx.Err() != nil {
+				return
+			}
+			// The scan can be old by the time a slow previous delete finishes.
+			current, err := s.catalog.GetCheckpoint(c.ID)
+			if err != nil || current.Status != "Completed" || current.Hash != c.Hash || current.Namespace != c.Namespace ||
+				current.WorkloadType != c.WorkloadType || current.CheckpointPath != c.CheckpointPath || current.NodeName != c.NodeName ||
+				current.CheckpointSize != c.CheckpointSize || !current.CreatedAt.Equal(c.CreatedAt) {
 				continue
 			}
-			// Best-effort delete from CRD
-			_ = s.dynClient.Resource(checkpointGVR).Namespace(c.Namespace).Delete(
-				context.Background(), c.ID, metav1.DeleteOptions{})
-
+			result := s.cascadeDeleteCheckpoint(ctx, c.ID, c.ID, c)
+			if result.CatalogRetained {
+				s.log.WithField("checkpoint", c.ID).Warn("retention incomplete, will retry: " + result.Summary())
+			}
 			_ = s.catalog.LogAudit(&db.AuditEntry{
 				Action:     "checkpoint.delete",
 				Resource:   "checkpoint",
 				ResourceID: c.ID,
 				Actor:      "policy:" + p.Name,
-				Message:    fmt.Sprintf("Deleted by retention policy %q", p.Name),
+				Status:     result.Status(), Message: result.Summary(),
 			})
 		}
 	}
@@ -2523,7 +2656,7 @@ func (s *Server) corsMiddleware(next http.Handler) http.Handler {
 		}
 		w.Header().Set("Access-Control-Allow-Origin", "*")
 		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
-		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, X-User")
+		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, X-User, Authorization")
 		if r.Method == "OPTIONS" {
 			w.WriteHeader(http.StatusOK)
 			return
@@ -2538,8 +2671,8 @@ func (s *Server) corsMiddleware(next http.Handler) http.Handler {
 func (s *Server) electionReleaser() *electionReleaser {
 	r := &electionReleaser{
 		kube:    s.kubeClient,
-		leaseNS: captureManifestNamespace,
-		log:     s.log.WithField("subsys", "election"),
+		leaseNS: s.agentNamespace(), tenantLabel: s.config.TenantLabel,
+		log: s.log.WithField("subsys", "election"),
 	}
 	if s.catalog != nil {
 		r.promoteState = func(hash string) (string, error) {

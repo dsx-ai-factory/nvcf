@@ -172,6 +172,28 @@ func (n *nsCapture) owns(ctx context.Context, pod *corev1.Pod) (owned, ok bool) 
 	return owned, true
 }
 
+// waitingV1Placeholder distinguishes a running idle pod admitted for a
+// v1 restore from a v2 member whose session is not yet readable. Never
+// infer the admission generation from the namespace's current labels.
+func waitingV1Placeholder(p *corev1.Pod) bool {
+	if p.Annotations[nscapture.SessionAnnotation] != "" || p.Annotations[nscapture.SessionIDAnnotation] != "" ||
+		strings.HasPrefix(p.Annotations[webhook.CRIUGroupAnnotation], nscapture.RecordKeyPrefix) ||
+		!webhook.HasRestoredGate(p) || restoredConditionTrue(p) {
+		return false
+	}
+	_, container, waiting := criuRestoreTarget(p)
+	if !waiting {
+		return false
+	}
+	for i := range p.Spec.Containers {
+		c := &p.Spec.Containers[i]
+		if c.Name == container && len(c.Command) > 0 && c.Command[0] == webhook.IdleBin {
+			return true
+		}
+	}
+	return false
+}
+
 // considerNamespace handles pod, a pod of this node, under namespace
 // capture. It reports whether pod is namespace capture's; when it is not,
 // the v1 paths handle it as before.
@@ -189,6 +211,12 @@ func (c *criuAutoRestorer) considerNamespace(ctx context.Context, pod *corev1.Po
 	}
 	if pod.DeletionTimestamp != nil {
 		return true
+	}
+	// An idle pod admitted before this node upgraded has no v2 session.
+	// Let its original restore driver apply its identity, claim and scope
+	// checks. The restored mark and claim still fence duplicate attempts.
+	if waitingV1Placeholder(pod) {
+		return false
 	}
 	n.renewWorkerHold(ctx, pod)
 	n.considerWorkerHoldLapse(ctx, pod)
@@ -346,7 +374,15 @@ func (n *nsCapture) attempt(ctx context.Context, ns string) time.Duration {
 	}
 	snap := nscapture.Snapshot(n.cfg.Members(pods.Items).Members)
 	if d, ok := n.decided.Load(ns); ok && d.(string) == snap {
-		return nsDecidedRecheck
+		// A replacement utils worker can still be held even though it
+		// is excluded from the capture snapshot. Reconcile its hold
+		// through the normal leader and record checks.
+		if !slices.ContainsFunc(pods.Items, func(p corev1.Pod) bool {
+			_, held := p.Annotations[nscapture.HoldAnnotation]
+			return held && p.DeletionTimestamp == nil && !nscapture.Terminal(&p)
+		}) {
+			return nsDecidedRecheck
+		}
 	}
 	capt := &nscapture.Capturer{Config: n.cfg, Engine: eng, Scale: n.scale, Driver: n.a.keyDriver(ctx), Node: n.a.config.NodeName, Seen: n.seenAt,
 		ReadRef: n.a.readMemberRef, Registrations: n.a.memberRegistrations}
@@ -742,7 +778,7 @@ func (e *nsEngine) InboundConns(ctx context.Context, p *corev1.Pod) ([]nscapture
 
 func (e *nsEngine) ClaimRecord(ctx context.Context, key string, plan *nscapture.Plan) (bool, string, error) {
 	c := e.n.c
-	rec, err := c.claimGroupRecord(ctx, key, e.n.a.keyDriver(ctx), plan.Leader(), len(plan.Members))
+	rec, err := c.claimCapture(ctx, key, e.n.a.keyDriver(ctx), plan.Pods())
 	if err != nil || rec == nil {
 		return false, "", err
 	}
@@ -751,7 +787,7 @@ func (e *nsEngine) ClaimRecord(ctx context.Context, key string, plan *nscapture.
 	marked := false
 	err = c.updateGroupRecord(ctx, key, func(d map[string]string) bool {
 		marked = false
-		if d[nsClaimKey] != claim {
+		if d[nsClaimKey] != claim || d["state"] != criuGroupStateCapturing {
 			return false
 		}
 		d[nscapture.SchemaVersionKey] = nscapture.SchemaVersion
@@ -2160,25 +2196,39 @@ func (a *Agent) writeNamespaceRegistrations(ctx context.Context, rec nscapture.R
 	// One attempt for the session (nsClaimAttempt): both its calls, and
 	// every driver of it, hold the same claims. It never releases them;
 	// they go with the placeholders a rollback deletes.
-	// Into another namespace, a captured Service's cluster address names
-	// its counterpart's there, as the restore leads the Services
-	// (crossNamespaceServices); one with none is refused before the
-	// restore (beforeRestore).
+	// A Service can be replaced while restoring even in the original
+	// namespace. Resolve the recorded names again before publishing
+	// endpoints, in case an old address now belongs to another Service.
 	var serviceIPs map[string]string
-	if len(data) > 0 && rec.Namespace != "" && rec.Namespace != ranks[0].Namespace {
-		if a.kubeClient == nil {
-			return nil, fmt.Errorf("no Kubernetes client to list the Services of %s", ranks[0].Namespace)
-		}
-		svcs, err := a.kubeClient.CoreV1().Services(ranks[0].Namespace).List(ctx, metav1.ListOptions{})
+	if len(data) > 0 && len(rec.Services) > 0 {
+		var err error
+		serviceIPs, err = a.registrationServiceMoves(ctx, ranks[0].Namespace, rec.Services)
 		if err != nil {
-			return nil, fmt.Errorf("list the Services of %s: %w", ranks[0].Namespace, err)
-		}
-		serviceIPs, err = serviceAddrMoves(rec.Services, svcs.Items)
-		if err != nil {
-			return nil, fmt.Errorf("registrations in %s: %w", ranks[0].Namespace, err)
+			return nil, err
 		}
 	}
-	return a.writeRegistrationsMoving(ctx, nsClaimAttempt(rec), data, ranks, serviceIPs)
+	pending, err := a.writeRegistrationsMoving(ctx, nsClaimAttempt(rec), data, ranks, serviceIPs)
+	for i := range pending {
+		pending[i].services, pending[i].serviceIPs = rec.Services, serviceIPs
+	}
+	return pending, err
+}
+
+func (a *Agent) registrationServiceMoves(ctx context.Context, ns string, captured []string) (map[string]string, error) {
+	if a.kubeClient == nil {
+		return nil, fmt.Errorf("no Kubernetes client to list the Services of %s", ns)
+	}
+	ctx, cancel := context.WithTimeout(ctx, registrationAttemptTimeout)
+	defer cancel()
+	svcs, err := a.kubeClient.CoreV1().Services(ns).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return nil, fmt.Errorf("list the Services of %s: %w", ns, err)
+	}
+	moves, err := serviceAddrMoves(captured, svcs.Items)
+	if err != nil {
+		return nil, fmt.Errorf("registrations in %s: %w", ns, err)
+	}
+	return moves, nil
 }
 
 // serviceAddrMoves maps each cluster address of the captured Services

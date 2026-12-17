@@ -29,6 +29,14 @@ metadata:
     {{- include "nvsnap.server.labels" . | nindent 4 }}
 rules:
   - apiGroups: [""]
+    resources: ["namespaces"]
+    verbs: ["get"]
+  # Resolve the agent IP only from ready pods of the current DaemonSet.
+  - apiGroups: ["apps"]
+    resources: ["daemonsets"]
+    resourceNames: ["nvsnap-agent"]
+    verbs: ["get"]
+  - apiGroups: [""]
     resources: ["nodes"]
     verbs: ["get", "list", "watch"]
   - apiGroups: [""]
@@ -117,6 +125,31 @@ subjects:
     name: nvsnap-server
     namespace: {{ .Release.Namespace }}
 ---
+# Fence a capture in the registry while its copies are retired.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: nvsnap-capture-retirement
+  namespace: {{ .Release.Namespace }}
+rules:
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["update"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: nvsnap-capture-retirement
+  namespace: {{ .Release.Namespace }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: nvsnap-capture-retirement
+subjects:
+  - kind: ServiceAccount
+    name: nvsnap-server
+    namespace: {{ .Release.Namespace }}
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -150,6 +183,9 @@ spec:
           args:
             - --address=:{{ .Values.server.service.port }}
             - --agent-port=8081
+            {{- with .Values.agent.tenantLabel }}
+            - --tenant-label={{ . }}
+            {{- end }}
             - --log-level=info
             - --db-path=/data/nvsnap.db
           {{- if or .Values.jaeger.enabled .Values.agent.auth.enabled }}

@@ -43,6 +43,8 @@ func TestOrdinaryCachedirCaptureRunsTheLiveCredentialCheck(t *testing.T) {
 	cases := map[string]tc{
 		"HF_TOKEN_PATH from envFrom a ConfigMap, into a compile cache": {envFrom: cmRef, proc: token, refused: true},
 		"HF_TOKEN_PATH from envFrom a Secret, into a compile cache":    {envFrom: secretRef, proc: token, refused: true},
+		"credential removed after exec, Secret envFrom":                {envFrom: secretRef, proc: token[:1], refused: true},
+		"Secret prefix cannot name a credential path":                  {envFrom: []corev1.EnvFromSource{{Prefix: "APP_", SecretRef: secretRef[0].SecretRef}}, proc: token[:1]},
 		"envFrom a ConfigMap, outside the cachedir": {envFrom: cmRef,
 			proc: []string{"TORCHINDUCTOR_CACHE_DIR=/opt/nvsnap/cache/torchinductor", "HF_TOKEN_PATH=/secrets/token"}},
 		"a pre-wired sidecar mounting the cachedir with a credential env": {pod: func(p *corev1.Pod) {
@@ -68,6 +70,12 @@ func TestOrdinaryCachedirCaptureRunsTheLiveCredentialCheck(t *testing.T) {
 				plant(t, filepath.Join(vol, filepath.FromSlash("cache/torchinductor/token")), hostileToken)
 			})
 			pod.Spec.Containers[0].EnvFrom = tc.envFrom
+			if len(tc.envFrom) > 0 && tc.envFrom[0].ConfigMapRef != nil {
+				config := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "hf", Namespace: pod.Namespace}, Data: map[string]string{"HF_TOKEN_PATH": "/secrets/token"}}
+				if _, err := a.kubeClient.CoreV1().ConfigMaps(pod.Namespace).Create(t.Context(), config, metav1.CreateOptions{}); err != nil {
+					t.Fatal(err)
+				}
+			}
 			if tc.pod != nil {
 				tc.pod(pod)
 			}

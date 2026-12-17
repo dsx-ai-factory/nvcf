@@ -24,6 +24,13 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
+
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/fields"
+
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/checkpointstore"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
 	"github.com/gorilla/mux"
@@ -76,6 +83,11 @@ func (a *Agent) captureManifestHandler(w http.ResponseWriter, r *http.Request) {
 	var totalSize int64
 
 	err := filepath.Walk(captureDir, func(path string, info os.FileInfo, walkErr error) error {
+		// The agent clears the publication marker just after the registry
+		// accepts the capture. Peers can start listing in that interval.
+		if path == filepath.Join(captureDir, checkpointstore.PendingPublicationFile) {
+			return nil
+		}
 		if walkErr != nil {
 			return walkErr
 		}
@@ -184,4 +196,83 @@ func (a *Agent) captureDirFor(hash string) string {
 		return ""
 	}
 	return filepath.Join(cache, hash)
+}
+
+// retireCaptureHandler only accepts an eviction fenced by the live
+// registry. A stale request cannot remove another capture of this hash.
+func (a *Agent) retireCaptureHandler(w http.ResponseWriter, r *http.Request) {
+	hash := mux.Vars(r)["hash"]
+	uid, version := r.Header.Get("X-Nvsnap-Manifest-UID"), r.Header.Get("X-Nvsnap-Manifest-Version")
+	if !checkpointstore.IsHash(hash) || uid == "" || version == "" || a.localCaptures == nil || a.kubeClient == nil || a.config.NodeName == "" {
+		fail(w, http.StatusBadRequest, codeRequestInvalid, report.Msg("invalid capture retirement request"))
+		return
+	}
+	if !a.captureFetchMu.TryLock() {
+		fail(w, http.StatusConflict, codeConflict, report.Msg("capture is busy or the registered generation changed"))
+		return
+	}
+	defer a.captureFetchMu.Unlock()
+	ns := a.config.RootfsCapture.CMNamespace
+	if ns == "" {
+		ns = "nvsnap-system"
+	}
+	ctx := r.Context()
+	cm, err := a.kubeClient.CoreV1().ConfigMaps(ns).Get(ctx, checkpointstore.CMNameFor(hash), metav1.GetOptions{})
+	var m checkpointstore.Manifest
+	if err != nil || string(cm.UID) != uid || cm.ResourceVersion != version ||
+		cm.Annotations[checkpointstore.CMRetiring] != "true" || cm.Annotations[checkpointstore.CMAnnotationHash] != hash ||
+		json.Unmarshal([]byte(cm.Data[checkpointstore.CMDataKey]), &m) != nil || m.Hash != hash ||
+		(m.CaptureMethod != "cachedir" && m.CaptureMethod != "rootfs") || !slices.Contains(checkpointstore.CaptureHolders(cm, m), a.config.NodeName) {
+		fail(w, http.StatusConflict, codeConflict, report.Msg("capture is busy or the registered generation changed"))
+		return
+	}
+	pods, err := a.kubeClient.CoreV1().Pods("").List(ctx, metav1.ListOptions{FieldSelector: fields.OneTermEqualSelector("spec.nodeName", a.config.NodeName).String()})
+	if err != nil {
+		fail(w, http.StatusServiceUnavailable, codeUnavailable, report.Msg("cannot verify active capture users"))
+		return
+	}
+	dir := filepath.Join(a.localCaptures.Root(), hash)
+	for i := range pods.Items {
+		p := &pods.Items[i]
+		// Terminating pods may still have the mount.
+		for _, value := range p.Annotations {
+			if value == hash {
+				fail(w, http.StatusConflict, codeConflict, report.Msg("capture is busy or the registered generation changed"))
+				return
+			}
+		}
+		for j := range p.Spec.Volumes {
+			hp := p.Spec.Volumes[j].HostPath
+			if hp != nil && underRoot(dir, hp.Path) {
+				fail(w, http.StatusConflict, codeConflict, report.Msg("capture is busy or the registered generation changed"))
+				return
+			}
+		}
+	}
+	if a.overlay != nil {
+		if !a.overlay.mu.TryLock() {
+			fail(w, http.StatusConflict, codeConflict, report.Msg("capture is busy or the registered generation changed"))
+			return
+		}
+		defer a.overlay.mu.Unlock()
+		for _, mounts := range a.overlay.mounts {
+			for _, mount := range mounts {
+				if mount.hash == hash || underRoot(dir, mount.lower) {
+					fail(w, http.StatusConflict, codeConflict, report.Msg("capture is busy or the registered generation changed"))
+					return
+				}
+			}
+		}
+	}
+	// Recovered mounts can predate this agent process and its in-memory table.
+	info, err := os.ReadFile("/proc/self/mountinfo")
+	if err != nil || strings.Contains(string(info), hash) {
+		fail(w, http.StatusConflict, codeConflict, report.Msg("capture is busy or the registered generation changed"))
+		return
+	}
+	if err = a.localCaptures.RetireGeneration(ctx, hash, m.CapturedAt); err != nil {
+		fail(w, http.StatusConflict, codeConflict, report.Msg("capture is busy or the registered generation changed"))
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }

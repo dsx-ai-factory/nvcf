@@ -52,8 +52,7 @@ type CaptureRequest struct {
 	// the kubelet host paths for emptyDir volumes.
 	PodUID string
 
-	// Namespace and Name are recorded in the manifest for audit/debug
-	// only; they don't drive any capture behavior.
+	// Namespace and Name locate the live pod for source verification.
 	Namespace string
 	Name      string
 
@@ -102,6 +101,10 @@ type CaptureRequest struct {
 // only if the underlying Backend is. The Local backend is safe; future
 // PVC-based backends will need their own coordination (tracked in #99).
 type Capturer struct {
+	// SourceScope verifies the source pod and reads its namespace
+	// identity. Offline captures without this hook cannot be admitted.
+	SourceScope func(context.Context, CaptureRequest) (checkpointstore.FilesystemScope, error)
+
 	// Backend is where captures land. Phase 1 ships Local; #99 adds GPD-ROX.
 	Backend checkpointstore.Backend
 
@@ -216,6 +219,24 @@ func (c *Capturer) Capture(ctx context.Context, req CaptureRequest) (checkpoints
 		return checkpointstore.Manifest{}, errors.New("rootfsonly: CaptureRequest.Spec is nil")
 	}
 
+	var source checkpointstore.FilesystemScope
+	if c.SourceScope != nil {
+		var err error
+		source, err = c.SourceScope(ctx, req)
+		if err != nil {
+			return checkpointstore.Manifest{}, fmt.Errorf("capture source identity: %w", err)
+		}
+		if source.Namespace != req.Namespace || source.UID == "" {
+			return checkpointstore.Manifest{}, errors.New("unverified capture namespace identity")
+		}
+	}
+	checkExisting := func(m checkpointstore.Manifest, err error) (checkpointstore.Manifest, error) {
+		if err == nil && c.SourceScope != nil && !source.Allows(m.SourcePodMeta) {
+			return checkpointstore.Manifest{}, errors.New("existing capture belongs to another namespace identity")
+		}
+		return m, err
+	}
+
 	// The admission webhook stamps the hash it composed onto elected pods
 	// (nvsnap.io/hash) and the watcher passes it through; honour it so the
 	// capture lands under the hash the followers were decorated against.
@@ -241,7 +262,7 @@ func (c *Capturer) Capture(ctx context.Context, req CaptureRequest) (checkpoints
 	if existing, err := c.Backend.Stat(ctx, hash); err == nil {
 		if usableCapture(existing) {
 			log.Info("capture skipped: hash already exists")
-			return existing, nil
+			return checkExisting(existing, nil)
 		}
 		log.WithFields(logrus.Fields{
 			"files": existing.FileCount,
@@ -382,6 +403,16 @@ func (c *Capturer) Capture(ctx context.Context, req CaptureRequest) (checkpoints
 		EntryArgv:          entryArgv,
 		EntryRuntimeDirs:   entryRuntimeDirs,
 	}
+	if c.SourceScope != nil {
+		current, scopeErr := c.SourceScope(ctx, req)
+		if scopeErr != nil {
+			return checkpointstore.Manifest{}, fmt.Errorf("recheck capture source: %w", scopeErr)
+		}
+		if current != source {
+			return checkpointstore.Manifest{}, errors.New("the capture namespace identity changed")
+		}
+		source.Stamp(manifest.SourcePodMeta)
+	}
 	if c.NodeName != "" {
 		manifest.CapturedOnNodes = []string{c.NodeName}
 	}
@@ -404,10 +435,13 @@ func (c *Capturer) Capture(ctx context.Context, req CaptureRequest) (checkpoints
 		// Race with another capture (e.g. two warm-pod watchers): treat as
 		// idempotent success. Re-read manifest.
 		log.Info("backend.Put returned ErrExists; another capture won the race")
-		return c.Backend.Stat(ctx, hash)
+		return checkExisting(c.Backend.Stat(ctx, hash))
 	}
 	if err != nil {
 		return checkpointstore.Manifest{}, fmt.Errorf("backend put: %w", err)
+	}
+	if _, verifyErr := checkExisting(stored, nil); verifyErr != nil {
+		return checkpointstore.Manifest{}, verifyErr
 	}
 	log.WithFields(logrus.Fields{
 		"size_mib": stored.TotalSizeBytes / 1024 / 1024,

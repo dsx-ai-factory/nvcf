@@ -542,10 +542,9 @@ type Mutator struct {
 	// capture records under checkpointstore.CRIUScopeMetaKey. Nil: the
 	// scope is the namespace itself.
 	CRIUScope func(ctx context.Context, namespace string) (string, error)
-	// SameTenant reports whether pods in namespace podNS may restore a
-	// rootfs or cachedir capture taken in namespace captureNS
-	// (restore_scope.go). Nil: only captures of the pod's own namespace.
-	SameTenant func(ctx context.Context, podNS, captureNS string) (bool, error)
+	// RestoreScope reads the destination namespace's live identity for
+	// rootfs and cachedir admission. Without it a pod starts cold.
+	RestoreScope func(ctx context.Context, namespace string) (checkpointstore.FilesystemScope, error)
 
 	// CRIUGroupAdmits reports whether pod's instance of several ranks can
 	// restore as a group, and why not: a group restore needs every rank to
@@ -611,6 +610,10 @@ type Mutator struct {
 	// otherwise. Typically matches the nvsnap-agent version so the
 	// init binary and agent API are in lockstep.
 	MountPrepInitImage string
+
+	// SignMountPrep returns the credential for one admitted prep job.
+	// Absent when agent authentication is off.
+	SignMountPrep func(*corev1.Pod, string, string, string, []checkpointstore.VolumeMeta) (string, error)
 
 	// AgentHostPort is the agent's HTTP listen port (default 8081).
 	// The nvsnap-mount-prep init container reads it from NVSNAP_AGENT_URL
@@ -1054,6 +1057,10 @@ func (m *Mutator) mutate(ctx context.Context, pod *corev1.Pod) ([]PatchOp, error
 	}
 
 	patches, err := m.buildPatches(ctx, pod, hash, manifest)
+	if errors.Is(err, ErrRestoreScope) {
+		plog.WithError(err).Warn("overlay refused; cold start")
+		return coldStart()
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -1218,11 +1225,7 @@ func (m *Mutator) buildPatches(
 		return nil
 	}
 
-	// pod.UID is NOT populated in mutating admission webhooks for
-	// CREATE (despite some K8s docs suggesting otherwise — empirically
-	// confirmed 2026-06-05 on GCP-H100-a). Fall back to ns/name as
-	// the overlay key; the pod-delete watcher uses the same mapping.
-	overlayKey := overlayKeyFor(pod)
+	overlayKey := restorePodKey(ctx, pod)
 
 	// targetNode is the node where the captured tree lives. The pod
 	// will be nodeAffinity-pinned to the same list via step 3, so
@@ -1249,17 +1252,17 @@ func (m *Mutator) buildPatches(
 	// OverlayFS union and emit a writable bind. Returns true when the
 	// overlay was successfully injected. Returns false (without erroring)
 	// when there's no OverlayPreparer wired, the overlay key is empty,
-	// or the prepare call fails — caller falls back to RO emitMount.
-	tryOverlayMount := func(vm checkpointstore.VolumeMeta) bool {
+	// or the prepare call fails. Only a scope refusal forbids a RO fallback.
+	tryOverlayMount := func(vm checkpointstore.VolumeMeta) (bool, error) {
 		if m.OverlayPreparer == nil || overlayKey == "" {
-			return false
+			return false, nil
 		}
 		if _, conflict := customerMountPaths[vm.MountPath]; conflict {
 			m.logger().WithFields(logrus.Fields{
 				"hash":      checkpointstore.ShortHash(hash),
 				"mountPath": vm.MountPath,
 			}).Info("skip overlay injection: customer pod already mounts this path")
-			return true // treated as handled; caller skips
+			return true, nil // treated as handled; caller skips
 		}
 		// init-container path: predict the merged mountpoint with
 		// MountpointFor (pure function), emit the hostPath volume
@@ -1274,15 +1277,18 @@ func (m *Mutator) buildPatches(
 					"volumeType": vm.Type,
 					"mountPath":  vm.MountPath,
 				}).Warn("MountpointFor failed; falling back to RO bind for this path")
-				return false
+				return false, nil
 			}
 			m.emitOverlayMount(&patches, addedVolumes, vm, mp)
 			initMounts = append(initMounts, vm)
-			return true
+			return true, nil
 		}
 		// Inline path: do the mount syscall now. See RestorePrepStrategy
 		// for why this is the not-default path going forward.
 		mp, err := m.OverlayPreparer.PrepareOverlay(overlayKey, hash, vm, overlayTargetNode)
+		if errors.Is(err, ErrRestoreScope) {
+			return false, err
+		}
 		if err != nil {
 			m.logger().WithError(err).WithFields(logrus.Fields{
 				"hash":       checkpointstore.ShortHash(hash),
@@ -1290,7 +1296,7 @@ func (m *Mutator) buildPatches(
 				"volumeType": vm.Type,
 				"mountPath":  vm.MountPath,
 			}).Warn("overlay prepare failed; falling back to RO bind for this path")
-			return false
+			return false, nil
 		}
 		m.logger().WithFields(logrus.Fields{
 			"overlayKey": overlayKey,
@@ -1299,7 +1305,7 @@ func (m *Mutator) buildPatches(
 			"mountpoint": mp,
 		}).Info("nvsnap#88: overlay prepared, injecting writable bind")
 		m.emitOverlayMount(&patches, addedVolumes, vm, mp)
-		return true
+		return true, nil
 	}
 
 	// 1. Captured user-data volumes (hostPath / emptyDir). Whole-rootfs
@@ -1312,7 +1318,11 @@ func (m *Mutator) buildPatches(
 		if vm.Type == "rootfs" {
 			continue
 		}
-		if tryOverlayMount(vm) {
+		handled, err := tryOverlayMount(vm)
+		if err != nil {
+			return nil, err
+		}
+		if handled {
 			continue
 		}
 		if err := emitMount(vm); err != nil {
@@ -1335,7 +1345,11 @@ func (m *Mutator) buildPatches(
 			SizeBytes: p.SizeBytes,
 			FileCount: p.FileCount,
 		}
-		if tryOverlayMount(vm) {
+		handled, err := tryOverlayMount(vm)
+		if err != nil {
+			return nil, err
+		}
+		if handled {
 			continue
 		}
 		if err := emitMount(vm); err != nil {
@@ -1537,24 +1551,6 @@ func (m *Mutator) emitOverlayMount(
 		Path:  fmt.Sprintf("/spec/containers/%d/volumeMounts/-", m.MainContainer),
 		Value: vMount,
 	})
-}
-
-// overlayKeyFor returns a stable per-restore-pod identifier suitable for
-// keying the OverlayManager's per-pod scratch tree. Mutating admission
-// webhooks for CREATE don't get pod.UID populated, so we fall back to
-// ns/name. Filesystem-safe (underscore separator) since the manager
-// uses it as a directory name.
-func overlayKeyFor(pod *corev1.Pod) string {
-	if pod == nil {
-		return ""
-	}
-	if uid := string(pod.UID); uid != "" {
-		return uid
-	}
-	if pod.Name == "" || pod.Namespace == "" {
-		return ""
-	}
-	return pod.Namespace + "_" + pod.Name
 }
 
 func (m *Mutator) logger() logrus.FieldLogger {

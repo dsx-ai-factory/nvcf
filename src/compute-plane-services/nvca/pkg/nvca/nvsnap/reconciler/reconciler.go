@@ -291,7 +291,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, pod *corev1.Pod) error {
 	// unaffected. Done before the long poll so an interruption mid-poll
 	// still leaves the inputs persisted.
 	if c := findInferenceContainer(pod, r.InferenceContainerName); c != nil && c.Image != "" {
-		if err := writeWorkloadLookup(ctx, r.DynClient, fvID, c.Image, extractModelID(c)); err != nil {
+		if err := writeWorkloadLookup(ctx, r.DynClient, fvID, pod.Namespace, c.Image, extractModelID(c)); err != nil {
 			log.WithError(err).Debug("could not persist spec.workloadLookup; recovery sweep won't cover this fvID until next reconcile")
 		}
 	}

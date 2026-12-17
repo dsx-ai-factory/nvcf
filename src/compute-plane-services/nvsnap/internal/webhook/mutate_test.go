@@ -37,7 +37,7 @@ import (
 // the hash and the populated Manifest.
 func putHash(t *testing.T, b *checkpointstore.Local, hash string, vols []checkpointstore.VolumeMeta) checkpointstore.Manifest {
 	t.Helper()
-	m := checkpointstore.Manifest{Volumes: vols, SourcePodMeta: map[string]string{checkpointstore.SourceNamespaceMetaKey: "default"}}
+	m := checkpointstore.Manifest{Volumes: vols, SourcePodMeta: testSourceIdentity("default")}
 	stored, err := b.Put(context.Background(), hash, []checkpointstore.CaptureSource{{SrcPath: srcForManifest(t, m)}}, m)
 	if err != nil {
 		t.Fatal(err)
@@ -134,7 +134,7 @@ func TestMutate_InjectsVolumesAndMounts(t *testing.T) {
 	}
 	putHash(t, b, hash, vols)
 
-	mut := &Mutator{Backend: b, MainContainer: 0}
+	mut := &Mutator{RestoreScope: testRestoreScope, Backend: b, MainContainer: 0}
 	pod := podWithAnnotation(hash)
 	patches, err := mut.Mutate(context.Background(), pod)
 	if err != nil {
@@ -175,7 +175,7 @@ func TestMutate_OptOutLabel(t *testing.T) {
 		{Name: "nim-cache", MountPath: "/opt/nim/.cache", Type: "emptyDir", SizeBytes: 1, FileCount: 1},
 	}
 	putHash(t, b, hash, vols)
-	mut := &Mutator{Backend: b, MainContainer: 0, CacheDir: "/opt/nvsnap"}
+	mut := &Mutator{RestoreScope: testRestoreScope, Backend: b, MainContainer: 0, CacheDir: "/opt/nvsnap"}
 
 	pod := podWithAnnotation(hash)
 	pod.Labels = map[string]string{InjectLabel: InjectDisabled}
@@ -212,7 +212,7 @@ func TestMutate_RootfsIsSkipped(t *testing.T) {
 		{Name: "hf-cache", MountPath: "/root/.cache/huggingface", Type: "hostPath"},
 	})
 
-	mut := &Mutator{Backend: b}
+	mut := &Mutator{RestoreScope: testRestoreScope, Backend: b}
 	pod := podWithAnnotation(hash)
 	patches, err := mut.Mutate(context.Background(), pod)
 	if err != nil {
@@ -243,7 +243,7 @@ func TestMutate_RootfsExtractPaths_Injected(t *testing.T) {
 	b := newBackend(t)
 	hash := "1111111111111111111111111111111111111111111111111111111111111111"
 	if _, err := b.Put(context.Background(), hash, []checkpointstore.CaptureSource{{SrcPath: srcWith(t, "rootfs")}}, checkpointstore.Manifest{
-		SourcePodMeta: map[string]string{checkpointstore.SourceNamespaceMetaKey: "default"},
+		SourcePodMeta: testSourceIdentity("default"),
 		Volumes: []checkpointstore.VolumeMeta{
 			{Name: "rootfs", MountPath: "/", Type: "rootfs", FileCount: 1, SizeBytes: 1},
 		},
@@ -256,7 +256,7 @@ func TestMutate_RootfsExtractPaths_Injected(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	mut := &Mutator{Backend: b}
+	mut := &Mutator{RestoreScope: testRestoreScope, Backend: b}
 	pod := podWithAnnotation(hash)
 	patches, err := mut.Mutate(context.Background(), pod)
 	if err != nil {
@@ -301,7 +301,7 @@ func TestMutate_Rootfs_InjectsRunAsRootNotPrivileged(t *testing.T) {
 	b := newBackend(t)
 	hash := "2222222222222222222222222222222222222222222222222222222222222222"
 	if _, err := b.Put(context.Background(), hash, []checkpointstore.CaptureSource{{SrcPath: srcWith(t, "rootfs")}}, checkpointstore.Manifest{
-		SourcePodMeta: map[string]string{checkpointstore.SourceNamespaceMetaKey: "default"},
+		SourcePodMeta: testSourceIdentity("default"),
 		CaptureMethod: "rootfs",
 		Volumes: []checkpointstore.VolumeMeta{
 			{Name: "rootfs", MountPath: "/", Type: "rootfs", FileCount: 1, SizeBytes: 1},
@@ -312,7 +312,7 @@ func TestMutate_Rootfs_InjectsRunAsRootNotPrivileged(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	mut := &Mutator{Backend: b}
+	mut := &Mutator{RestoreScope: testRestoreScope, Backend: b}
 	patches, err := mut.Mutate(context.Background(), podWithAnnotation(hash))
 	if err != nil {
 		t.Fatal(err)
@@ -357,7 +357,7 @@ func TestMutate_RootfsExtractPath_CustomerConflictWins(t *testing.T) {
 	b := newBackend(t)
 	hash := "2222222222222222222222222222222222222222222222222222222222222222"
 	if _, err := b.Put(context.Background(), hash, []checkpointstore.CaptureSource{{SrcPath: t.TempDir()}}, checkpointstore.Manifest{
-		SourcePodMeta: map[string]string{checkpointstore.SourceNamespaceMetaKey: "default"},
+		SourcePodMeta: testSourceIdentity("default"),
 		RootfsExtractPaths: []checkpointstore.ExtractPath{
 			{Path: "/root/.cache/huggingface", Category: "hf-cache",
 				SizeBytes: 16 * 1 << 30, FileCount: 4},
@@ -365,7 +365,7 @@ func TestMutate_RootfsExtractPath_CustomerConflictWins(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	mut := &Mutator{Backend: b}
+	mut := &Mutator{RestoreScope: testRestoreScope, Backend: b}
 	pod := podWithAnnotation(hash)
 	// Customer already mounts something at /root/.cache/huggingface.
 	pod.Spec.Containers[0].VolumeMounts = []corev1.VolumeMount{
@@ -400,7 +400,7 @@ func TestMutate_AutoUsesComposerHash(t *testing.T) {
 		{Name: "v", MountPath: "/cache", Type: "emptyDir", FileCount: 1, SizeBytes: 1},
 	})
 
-	mut := &Mutator{Backend: b, Composer: composer, MainContainer: 0}
+	mut := &Mutator{RestoreScope: testRestoreScope, Backend: b, Composer: composer, MainContainer: 0}
 	patches, err := mut.Mutate(context.Background(), pod)
 	if err != nil {
 		t.Fatal(err)
@@ -456,7 +456,7 @@ func TestMutate_HashCanonicalization_ShortToFull(t *testing.T) {
 			},
 		},
 	}
-	mut := &Mutator{Backend: b, MainContainer: 0}
+	mut := &Mutator{RestoreScope: testRestoreScope, Backend: b, MainContainer: 0}
 
 	// Short input — must canonicalize to full.
 	shortHash := checkpointstore.ShortHash(fullHash)
@@ -504,7 +504,7 @@ func TestMutate_MainContainerOutOfRange(t *testing.T) {
 	b := newBackend(t)
 	hash := "abc"
 	putHash(t, b, hash, []checkpointstore.VolumeMeta{{Name: "v", MountPath: "/x", Type: "emptyDir"}})
-	mut := &Mutator{Backend: b, MainContainer: 5}
+	mut := &Mutator{RestoreScope: testRestoreScope, Backend: b, MainContainer: 5}
 	pod := podWithAnnotation(hash)
 	_, err := mut.Mutate(context.Background(), pod)
 	if err == nil {
@@ -564,7 +564,7 @@ func TestMutate_OverlayCoversAllVolumes(t *testing.T) {
 	b := newBackend(t)
 	hash := "3333333333333333333333333333333333333333333333333333333333333333"
 	if _, err := b.Put(context.Background(), hash, []checkpointstore.CaptureSource{{SrcPath: srcWith(t, "volumes/hf-cache")}}, checkpointstore.Manifest{
-		SourcePodMeta: map[string]string{checkpointstore.SourceNamespaceMetaKey: "default"},
+		SourcePodMeta: testSourceIdentity("default"),
 		// Section 1 entries: hostPath user-data volume captured into
 		// tree/volumes/<name>/. This is what DeepSeek-V4-Flash's
 		// hf-cache hostPath looked like on GCP-H100-a 2026-06-05.
@@ -580,7 +580,7 @@ func TestMutate_OverlayCoversAllVolumes(t *testing.T) {
 	}
 
 	overlay := &stubOverlay{}
-	mut := &Mutator{Backend: b, OverlayPreparer: overlay}
+	mut := &Mutator{RestoreScope: testRestoreScope, Backend: b, OverlayPreparer: overlay}
 	pod := podWithAnnotation(hash)
 	patches, err := mut.Mutate(context.Background(), pod)
 	if err != nil {
@@ -631,7 +631,7 @@ func TestMutate_OverlayFailureFallsBackToROBind(t *testing.T) {
 	b := newBackend(t)
 	hash := "4444444444444444444444444444444444444444444444444444444444444444"
 	if _, err := b.Put(context.Background(), hash, []checkpointstore.CaptureSource{{SrcPath: srcWith(t, "volumes/hf-cache")}}, checkpointstore.Manifest{
-		SourcePodMeta: map[string]string{checkpointstore.SourceNamespaceMetaKey: "default"},
+		SourcePodMeta: testSourceIdentity("default"),
 		Volumes: []checkpointstore.VolumeMeta{
 			{Name: "hf-cache", MountPath: "/var/lib/hf-cache", Type: "hostPath", FileCount: 1, SizeBytes: 1},
 		},
@@ -639,7 +639,7 @@ func TestMutate_OverlayFailureFallsBackToROBind(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	mut := &Mutator{Backend: b, OverlayPreparer: &stubOverlay{err: errors.New("overlay mount broken")}}
+	mut := &Mutator{RestoreScope: testRestoreScope, Backend: b, OverlayPreparer: &stubOverlay{err: errors.New("overlay mount broken")}}
 	patches, err := mut.Mutate(context.Background(), podWithAnnotation(hash))
 	if err != nil {
 		t.Fatalf("Mutate must not error on overlay failure: %v", err)
@@ -653,6 +653,12 @@ func TestMutate_OverlayFailureFallsBackToROBind(t *testing.T) {
 			t.Fatal("fallback bind must be readOnly")
 		}
 	}
+
+	mut.OverlayPreparer = &stubOverlay{err: ErrRestoreScope}
+	patches, err = mut.Mutate(t.Context(), podWithAnnotation(hash))
+	if err != nil || len(withoutStamp(patches)) != 0 {
+		t.Fatalf("refused overlay fell back to read-only bind, got %d patches err=%v", len(withoutStamp(patches)), err)
+	}
 }
 
 // TestMutate_InitContainerStrategy_DoesNotMountInline verifies #202's
@@ -665,7 +671,7 @@ func TestMutate_InitContainerStrategy_DoesNotMountInline(t *testing.T) {
 	b := newBackend(t)
 	hash := "5555555555555555555555555555555555555555555555555555555555555555"
 	if _, err := b.Put(context.Background(), hash, []checkpointstore.CaptureSource{{SrcPath: srcWith(t, "volumes/hf-cache")}}, checkpointstore.Manifest{
-		SourcePodMeta: map[string]string{checkpointstore.SourceNamespaceMetaKey: "default"},
+		SourcePodMeta: testSourceIdentity("default"),
 		Volumes: []checkpointstore.VolumeMeta{
 			{Name: "hf-cache", MountPath: "/var/lib/hf-cache", Type: "hostPath", FileCount: 1, SizeBytes: 1},
 		},
@@ -678,11 +684,18 @@ func TestMutate_InitContainerStrategy_DoesNotMountInline(t *testing.T) {
 
 	overlay := &stubOverlay{}
 	mut := &Mutator{
+		RestoreScope:        testRestoreScope,
 		Backend:             b,
 		OverlayPreparer:     overlay,
 		RestorePrepStrategy: "init-container",
 		MountPrepInitImage:  "registry.example/nvsnap-agent:test",
-		AgentHostPort:       8081,
+		SignMountPrep: func(p *corev1.Pod, key, h, node string, mounts []checkpointstore.VolumeMeta) (string, error) {
+			if p.Name != "p" || p.Namespace != "default" || key == "" || h != hash || len(mounts) != 2 {
+				t.Fatal("signed a different admission")
+			}
+			return "one-job", nil
+		},
+		AgentHostPort: 8081,
 	}
 	patches, err := mut.Mutate(context.Background(), podWithAnnotation(hash))
 	if err != nil {
@@ -716,6 +729,11 @@ func TestMutate_InitContainerStrategy_DoesNotMountInline(t *testing.T) {
 	if initContainer == nil {
 		t.Fatalf("no nvsnap-mount-prep init container emitted (patches=%+v)", patches)
 	}
+	for _, env := range initContainer.Env {
+		if env.Name == "NVSNAP_AGENT_TOKEN" || (env.ValueFrom != nil && env.ValueFrom.SecretKeyRef != nil) {
+			t.Fatal("mount-prep must not reference the agent secret")
+		}
+	}
 	if initContainer.Image != "registry.example/nvsnap-agent:test" {
 		t.Errorf("init container image = %q, want registry.example/nvsnap-agent:test", initContainer.Image)
 	}
@@ -727,6 +745,9 @@ func TestMutate_InitContainerStrategy_DoesNotMountInline(t *testing.T) {
 			}
 		}
 		return ""
+	}
+	if envFor("NVSNAP_PREP_TOKEN") != "one-job" {
+		t.Fatal("missing signed mount-prep credential")
 	}
 	if got := envFor("NVSNAP_RESTORE_HASH"); got != hash {
 		t.Errorf("NVSNAP_RESTORE_HASH=%q, want %q", got, hash)
@@ -751,7 +772,7 @@ func TestMutate_InitContainerStrategy_NeedsImage(t *testing.T) {
 	b := newBackend(t)
 	hash := "6666666666666666666666666666666666666666666666666666666666666666"
 	if _, err := b.Put(context.Background(), hash, []checkpointstore.CaptureSource{{SrcPath: srcWith(t, "volumes/hf-cache")}}, checkpointstore.Manifest{
-		SourcePodMeta: map[string]string{checkpointstore.SourceNamespaceMetaKey: "default"},
+		SourcePodMeta: testSourceIdentity("default"),
 		Volumes: []checkpointstore.VolumeMeta{
 			{Name: "hf-cache", MountPath: "/var/lib/hf-cache", Type: "hostPath", FileCount: 1, SizeBytes: 1},
 		},
@@ -761,6 +782,7 @@ func TestMutate_InitContainerStrategy_NeedsImage(t *testing.T) {
 
 	overlay := &stubOverlay{}
 	mut := &Mutator{
+		RestoreScope:        testRestoreScope,
 		Backend:             b,
 		OverlayPreparer:     overlay,
 		RestorePrepStrategy: "init-container",

@@ -41,6 +41,11 @@ metadata:
   labels:
     {{- include "nvsnap.agent.labels" . | nindent 4 }}
 rules:
+  # Resolve the agent IP only from ready pods of the current DaemonSet.
+  - apiGroups: ["apps"]
+    resources: ["daemonsets"]
+    resourceNames: ["nvsnap-agent"]
+    verbs: ["get"]
   - apiGroups: [""]
     resources: ["pods"]
     # patch: the model volume controller un-pends readers once their

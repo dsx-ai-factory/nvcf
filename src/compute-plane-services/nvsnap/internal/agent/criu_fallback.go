@@ -291,7 +291,9 @@ func (a *Agent) namespaceUID(ctx context.Context, ns string) (string, error) {
 func (a *Agent) criuFallbackFor(ctx context.Context, ns, uri string, ordinal int, processConfig string) (webhook.CRIUFallback, bool) {
 	scope, err := a.criuGroupScope(ctx, ns)
 	if err != nil {
-		return webhook.CRIUFallback{}, false
+		// No scope means no trusted key for a seed or a refusal.
+		// Falling back unseeded also keeps this pod out of CRIU.
+		return webhook.CRIUFallback{Reason: webhook.FallbackScope}, true
 	}
 	key := criuGroupKeyDriver(uri, scope, a.keyDriver(ctx))
 	// The cluster's drivers keep CRIU from serving (driver_gate.go): the

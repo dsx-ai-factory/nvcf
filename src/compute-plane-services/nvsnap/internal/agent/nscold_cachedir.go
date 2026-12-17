@@ -51,6 +51,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/util/retry"
 
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/cachedirlayout"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/fsaccess"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/metrics"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
@@ -98,6 +99,9 @@ func nsColdRecordName(key string) string { return nsColdRecordPrefix + key }
 // dir, a directory on the way to one (the root included).
 func nsColdAllows(rel string, dir bool) bool {
 	rel = path.Clean(rel)
+	if cachedirlayout.CredentialFile(rel) {
+		return false
+	}
 	if rel == "." {
 		return dir
 	}
@@ -454,12 +458,20 @@ type nsColdListing map[string]nsColdItem
 
 // listNSCold lists the allowlisted entries under src (I5): each with its
 // metadata and ACL. A missing root is an error.
-func listNSCold(src string) (nsColdListing, error) {
-	if _, err := os.Lstat(src); err != nil {
+func listNSCold(ctx context.Context, src string) (nsColdListing, error) {
+	// Scan aliases before and after the copy, including locations
+	// omitted from the listing. A login path can name a stored file
+	// via a symlink or a second hard link.
+	root, err := os.OpenRoot(src)
+	if err != nil {
 		return nil, err
 	}
+	defer func() { _ = root.Close() }()
+	if linkErr := cachedirlayout.CheckCredentialLinks(ctx, root); linkErr != nil {
+		return nil, linkErr
+	}
 	out := nsColdListing{}
-	err := filepath.WalkDir(src, func(p string, d fs.DirEntry, err error) error {
+	err = filepath.WalkDir(src, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			if p == src {
 				return err
@@ -594,7 +606,7 @@ func (l nsColdListing) plan(s fsaccess.Principal) (entries []fsaccess.Entry, byt
 		}
 		switch it.e.Type {
 		case fsaccess.TypeFile:
-			if !fsaccess.Readable(chain, it.e, s) {
+			if it.nlink != 1 || !fsaccess.Readable(chain, it.e, s) {
 				skipped++
 				continue
 			}
@@ -603,7 +615,7 @@ func (l nsColdListing) plan(s fsaccess.Principal) (entries []fsaccess.Entry, byt
 			t := it.e.Target
 			sub := nsColdSubtreeOf(p)
 			resolved := path.Join(path.Dir(p), t)
-			if path.IsAbs(t) || sub == "" || nsColdSubtreeOf(resolved) != sub || !fsaccess.Searchable(chain[:len(chain)-1], chain[len(chain)-1], s) {
+			if path.IsAbs(t) || sub == "" || nsColdSubtreeOf(resolved) != sub || cachedirlayout.CredentialFile(resolved) || !fsaccess.Searchable(chain[:len(chain)-1], chain[len(chain)-1], s) {
 				skipped++
 				continue
 			}
@@ -675,7 +687,7 @@ func copyNSColdFile(src string, it nsColdItem, dst string) (string, error) {
 	if err := unix.Fstat(int(in.Fd()), &st); err != nil { //nolint:gosec // a file descriptor
 		return "", err
 	}
-	if st.Dev != it.dev || st.Ino != it.ino || st.Size != it.e.Size || st.Ctim.Nano() != it.ctimeNs {
+	if st.Nlink != 1 || st.Dev != it.dev || st.Ino != it.ino || st.Size != it.e.Size || st.Ctim.Nano() != it.ctimeNs {
 		return "", errNSColdChanged
 	}
 	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
@@ -731,11 +743,34 @@ func (c *criuAutoRestorer) captureNSColdRank(ctx context.Context, pod *corev1.Po
 		metrics.CountNSColdCaptureSkip("engine-unknown")
 		return false, err
 	}
+	// Apply the same launch-path rule to this dedicated volume. A
+	// standard login file can be omitted by name. A custom or
+	// unresolved destination makes the tree unsafe to publish.
+	m := webhook.Mutator{Kube: c.a.kubeClient}
+	for i := range pod.Spec.Containers {
+		container := pod.Spec.Containers[i].DeepCopy()
+		mounted := false
+		for j := range container.VolumeMounts {
+			if vm := &container.VolumeMounts[j]; vm.Name == webhook.NSColdVolumeName {
+				vm.Name, mounted = webhook.CacheDirVolumeName, true
+			}
+		}
+		if !mounted {
+			continue
+		}
+		denied, _ := m.CachedirLauncherPaths(ctx, pod.Namespace, container)
+		for _, d := range denied {
+			if !cachedirlayout.CredentialFile(d.Path) {
+				log.Warn("CRIU fallback: unresolved or nonstandard login path in the cold namespace cachedir")
+				return false, nil
+			}
+		}
+	}
 	// Quiet first: nothing changed within cachedirSettle (I5).
 	var before nsColdListing
 	for i := 0; ; i++ {
-		if before, err = listNSCold(src); err != nil {
-			return true, err
+		if before, err = listNSCold(ctx, src); err != nil {
+			return !errors.Is(err, cachedirlayout.ErrCredentialAlias), err
 		}
 		if before.quiet(time.Now().Add(-cachedirSettle)) {
 			break
@@ -771,7 +806,7 @@ func (c *criuAutoRestorer) captureNSColdRank(ctx context.Context, pod *corev1.Po
 	}
 	defer lockNSColdRank(key, ordinal)()
 	start := time.Now()
-	id, man, err := c.a.publishNSCold(src, key, ordinal, before, entries, webhook.NSColdSource{
+	id, man, err := c.a.publishNSCold(ctx, src, key, ordinal, before, entries, webhook.NSColdSource{
 		Spec: webhook.NSColdSpecOf(pod, gpuContainerIndex(pod)), Engine: engine})
 	switch {
 	case errors.Is(err, errNSColdChanged):
@@ -819,7 +854,7 @@ func nsColdGenOf(id string) string {
 // the manifest, renames the directory to its content name (I3) and marks
 // it ready. It returns the capture's name, "" when there is no file to
 // capture. errNSColdChanged: nothing published.
-func (a *Agent) publishNSCold(src, key string, ordinal int, before nsColdListing, entries []fsaccess.Entry, source webhook.NSColdSource) (string, nsColdManifest, error) {
+func (a *Agent) publishNSCold(ctx context.Context, src, key string, ordinal int, before nsColdListing, entries []fsaccess.Entry, source webhook.NSColdSource) (string, nsColdManifest, error) {
 	rnd := make([]byte, 8)
 	if _, err := rand.Read(rnd); err != nil {
 		return "", nsColdManifest{}, err
@@ -858,7 +893,7 @@ func (a *Agent) publishNSCold(src, key string, ordinal int, before nsColdListing
 		}
 		man.Entries = append(man.Entries, e)
 	}
-	after, err := listNSCold(src)
+	after, err := listNSCold(ctx, src)
 	if err != nil || !before.same(after) {
 		return "", man, errors.Join(errNSColdChanged, err)
 	}

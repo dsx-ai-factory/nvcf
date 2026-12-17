@@ -50,7 +50,7 @@ func cfsWithLookup(fvID, image, model string, mutate func(obj map[string]any)) *
 	obj := map[string]any{
 		"apiVersion": "nvsnap.nvcf.nvidia.io/v1alpha1",
 		"kind":       "NvSnapFunctionState",
-		"metadata":   map[string]any{"name": fvID},
+		"metadata":   map[string]any{"name": fvID, "annotations": map[string]any{lookupNamespaceAnnotation: "ns1"}},
 		"spec": map[string]any{
 			"functionVersionID": fvID,
 			"workloadLookup":    map[string]any{"imageRef": image, "modelId": model},
@@ -79,7 +79,7 @@ func usableCaptureServer(image, hash string) *httptest.Server {
 		switch {
 		case strings.HasSuffix(r.URL.Path, "/api/v1/checkpoints/lookup"):
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"matches": []map[string]any{{"hash": hash, "checkpointId": "ck", "imageRef": image}},
+				"matches": []map[string]any{{"namespace": "ns1", "hash": hash, "checkpointId": "ck", "imageRef": image}},
 			})
 		case strings.Contains(r.URL.Path, "/pvc-state"):
 			_ = json.NewEncoder(w).Encode(map[string]any{"hash": hash, "state": "ready", "pvc_name": "rox-" + hash})
@@ -210,19 +210,19 @@ func TestWriteWorkloadLookup_PersistsAndIdempotent(t *testing.T) {
 	dyn := newFakeDynamic(coldCFS(fvID))
 	ctx := context.Background()
 
-	if err := writeWorkloadLookup(ctx, dyn, fvID, image, model); err != nil {
+	if err := writeWorkloadLookup(ctx, dyn, fvID, "ns1", image, model); err != nil {
 		t.Fatalf("writeWorkloadLookup: %v", err)
 	}
 	got, _ := dyn.Resource(CFSResource).Get(ctx, fvID, metav1.GetOptions{})
 	gotImage, gotModel := readWorkloadLookup(got)
-	if gotImage != image || gotModel != model {
+	if got.GetAnnotations()[lookupNamespaceAnnotation] != "ns1" || gotImage != image || gotModel != model {
 		t.Fatalf("persisted lookup: got (%q,%q) want (%q,%q)", gotImage, gotModel, image, model)
 	}
 	rv := got.GetResourceVersion()
 
 	// Second call with identical values must not write (resourceVersion
 	// unchanged).
-	if err := writeWorkloadLookup(ctx, dyn, fvID, image, model); err != nil {
+	if err := writeWorkloadLookup(ctx, dyn, fvID, "ns1", image, model); err != nil {
 		t.Fatalf("writeWorkloadLookup (2nd): %v", err)
 	}
 	got2, _ := dyn.Resource(CFSResource).Get(ctx, fvID, metav1.GetOptions{})
@@ -231,7 +231,7 @@ func TestWriteWorkloadLookup_PersistsAndIdempotent(t *testing.T) {
 	}
 
 	// Empty imageRef is a no-op.
-	if err := writeWorkloadLookup(ctx, dyn, fvID, "", ""); err != nil {
+	if err := writeWorkloadLookup(ctx, dyn, fvID, "ns1", "", ""); err != nil {
 		t.Errorf("empty imageRef should be a no-op, got %v", err)
 	}
 }

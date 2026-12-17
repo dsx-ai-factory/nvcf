@@ -22,7 +22,7 @@ limitations under the License.
 //
 // What this file covers:
 //   - Stat / Get / Delete: pure CRUD against the fake client
-//   - acquireLease + releaseLease: the cross-node serialization
+//   - acquireLease + deletePromoteLease: the cross-node serialization
 //   - createRWXPVC: spec shape (access mode, storage class, size)
 //   - encodeCapturePlan: round-trip of the writer-Job payload
 //   - State writes via the CatalogStateWriter contract
@@ -40,11 +40,14 @@ import (
 
 	"github.com/sirupsen/logrus"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 	kubefake "k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 )
 
 // stubCopier is the v0.0.51 default Copier for tests — records each
@@ -148,12 +151,8 @@ func TestPerCapturePVCBackend_Stat_NotFoundWhenMissing(t *testing.T) {
 func TestPerCapturePVCBackend_Stat_ReturnsManifestWhenPending(t *testing.T) {
 	b := newTestBackend(t)
 	hash := "aaaaaaaaaaaaaaaa" + "bbbbbbbbbbbbbbbb" // 32 chars
-	roxName := "rox-" + ShortHash(hash)
 	_, err := b.KubeClient.CoreV1().PersistentVolumeClaims(b.Namespace).Create(context.Background(),
-		&corev1.PersistentVolumeClaim{
-			ObjectMeta: metav1.ObjectMeta{Name: roxName, Namespace: b.Namespace},
-			Status:     corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimPending},
-		}, metav1.CreateOptions{})
+		snapshotReaderFixture(hash, b.Namespace, b.StorageClass, corev1.ClaimPending), metav1.CreateOptions{})
 	if err != nil {
 		t.Fatalf("seed PVC: %v", err)
 	}
@@ -169,12 +168,8 @@ func TestPerCapturePVCBackend_Stat_ReturnsManifestWhenPending(t *testing.T) {
 func TestPerCapturePVCBackend_Stat_ReturnsManifestWhenBound(t *testing.T) {
 	b := newTestBackend(t)
 	hash := "deadbeefcafef00d" + "1111111111111111" // 32 chars; ShortHash truncates to 16 hex
-	roxName := "rox-" + ShortHash(hash)
 	_, err := b.KubeClient.CoreV1().PersistentVolumeClaims(b.Namespace).Create(context.Background(),
-		&corev1.PersistentVolumeClaim{
-			ObjectMeta: metav1.ObjectMeta{Name: roxName, Namespace: b.Namespace},
-			Status:     corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimBound},
-		}, metav1.CreateOptions{})
+		snapshotReaderFixture(hash, b.Namespace, b.StorageClass, corev1.ClaimBound), metav1.CreateOptions{})
 	if err != nil {
 		t.Fatalf("seed PVC: %v", err)
 	}
@@ -195,13 +190,9 @@ func TestPerCapturePVCBackend_Stat_ReturnsManifestWhenBound(t *testing.T) {
 func TestPerCapturePVCBackend_StatInNamespace_ScopesToNamespace(t *testing.T) {
 	b := newTestBackend(t)
 	hash := "cccccccccccccccc" + "dddddddddddddddd"
-	roxName := "rox-" + ShortHash(hash)
 	const workloadNS = "nvcf-backend"
 	_, err := b.KubeClient.CoreV1().PersistentVolumeClaims(workloadNS).Create(context.Background(),
-		&corev1.PersistentVolumeClaim{
-			ObjectMeta: metav1.ObjectMeta{Name: roxName, Namespace: workloadNS},
-			Status:     corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimPending},
-		}, metav1.CreateOptions{})
+		snapshotReaderFixture(hash, workloadNS, b.StorageClass, corev1.ClaimPending), metav1.CreateOptions{})
 	if err != nil {
 		t.Fatalf("seed PVC: %v", err)
 	}
@@ -220,6 +211,19 @@ func TestPerCapturePVCBackend_StatInNamespace_ScopesToNamespace(t *testing.T) {
 	// missing L2. Here we assert the namespace scoping is honored.
 	if _, err := b.StatInNamespace(context.Background(), hash, b.Namespace); !errors.Is(err, ErrNotFound) {
 		t.Errorf("StatInNamespace(%s): got %v, want ErrNotFound (rox is in %s only)", b.Namespace, err, workloadNS)
+	}
+}
+
+func seedReaderOwner(t *testing.T, b *PerCapturePVCBackend, hash string) {
+	t.Helper()
+	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: b.Namespace, UID: "active"}}
+	if _, err := b.KubeClient.CoreV1().Namespaces().Create(t.Context(), ns, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	m := Manifest{CaptureMethod: "rootfs", SourcePodMeta: map[string]string{}}
+	NewFilesystemScope(ns, b.TenantLabel).Stamp(m.SourcePodMeta)
+	if err := b.recordOwner(t.Context(), hash, m, false); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -251,13 +255,11 @@ func TestPerCapturePVCBackend_Mount_PendingPVCReturnsPodMount(t *testing.T) {
 	hash := "1111111111111111" + "2222222222222222"
 	roxName := "rox-" + ShortHash(hash)
 	_, err := b.KubeClient.CoreV1().PersistentVolumeClaims(b.Namespace).Create(context.Background(),
-		&corev1.PersistentVolumeClaim{
-			ObjectMeta: metav1.ObjectMeta{Name: roxName, Namespace: b.Namespace},
-			Status:     corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimPending},
-		}, metav1.CreateOptions{})
+		snapshotReaderFixture(hash, b.Namespace, b.StorageClass, corev1.ClaimPending), metav1.CreateOptions{})
 	if err != nil {
 		t.Fatalf("seed PVC: %v", err)
 	}
+	seedReaderOwner(t, b, hash)
 	got, err := b.Mount(context.Background(), hash, VolumeMeta{
 		Name:      "nvsnap-checkpoint",
 		MountPath: "/nvsnap-checkpoint",
@@ -283,13 +285,11 @@ func TestPerCapturePVCBackend_Mount_BoundPVCReturnsPodMount(t *testing.T) {
 	hash := "3333333333333333" + "4444444444444444"
 	roxName := "rox-" + ShortHash(hash)
 	_, err := b.KubeClient.CoreV1().PersistentVolumeClaims(b.Namespace).Create(context.Background(),
-		&corev1.PersistentVolumeClaim{
-			ObjectMeta: metav1.ObjectMeta{Name: roxName, Namespace: b.Namespace},
-			Status:     corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimBound},
-		}, metav1.CreateOptions{})
+		snapshotReaderFixture(hash, b.Namespace, b.StorageClass, corev1.ClaimBound), metav1.CreateOptions{})
 	if err != nil {
 		t.Fatalf("seed PVC: %v", err)
 	}
+	seedReaderOwner(t, b, hash)
 	got, err := b.Mount(context.Background(), hash, VolumeMeta{
 		Name:      "nvsnap-checkpoint",
 		MountPath: "/nvsnap-checkpoint",
@@ -340,15 +340,15 @@ func TestPerCapturePVCBackend_Delete_RemovesAllArtifacts(t *testing.T) {
 
 func TestPerCapturePVCBackend_AcquireLease_FreshCreate(t *testing.T) {
 	b := newTestBackend(t)
-	ok, holder, err := b.acquireLease(context.Background(), b.Namespace, "nvsnap-promote-test")
+	lease, err := b.acquireLease(context.Background(), "test")
 	if err != nil {
 		t.Fatalf("acquire: %v", err)
 	}
-	if !ok {
+	if lease == nil {
 		t.Fatalf("first acquire should succeed")
 	}
-	if holder != "test-holder" {
-		t.Errorf("holder = %q, want test-holder", holder)
+	if lease.Spec.HolderIdentity == nil || *lease.Spec.HolderIdentity != "test-holder" {
+		t.Error("expected test-holder")
 	}
 	// Confirm the Lease object exists.
 	l, err := b.KubeClient.CoordinationV1().Leases(b.Namespace).Get(context.Background(), "nvsnap-promote-test", metav1.GetOptions{})
@@ -364,39 +364,43 @@ func TestPerCapturePVCBackend_AcquireLease_SecondCallerLoses(t *testing.T) {
 	b := newTestBackend(t)
 	ctx := context.Background()
 	// First caller wins.
-	ok, _, _ := b.acquireLease(ctx, b.Namespace, "nvsnap-promote-test")
-	if !ok {
+	lease, _ := b.acquireLease(ctx, "test")
+	if lease == nil {
 		t.Fatalf("first acquire should succeed")
 	}
 	// Second caller (different holder) sees an active lease.
 	b.HolderID = "other-holder"
-	ok2, _, err := b.acquireLease(ctx, b.Namespace, "nvsnap-promote-test")
+	second, err := b.acquireLease(ctx, "test")
 	if err != nil {
 		t.Fatalf("acquire #2: %v", err)
 	}
-	if ok2 {
+	if second != nil {
 		t.Errorf("second acquire should have lost; got ok=true")
 	}
 }
 
 func TestPerCapturePVCBackend_ReleaseLease_OnlyOwnerCanDelete(t *testing.T) {
 	b := newTestBackend(t)
-	ctx := context.Background()
-	// Acquire as test-holder.
-	b.HolderID = "test-holder"
-	_, _, _ = b.acquireLease(ctx, b.Namespace, "nvsnap-promote-test")
-	// A different "holder" attempts to release — should be a no-op
-	// (lease object stays).
-	if err := b.releaseLease(ctx, b.Namespace, "nvsnap-promote-test", "imposter"); err != nil {
-		t.Fatalf("release as imposter: %v", err)
+	ctx := t.Context()
+	lease, err := b.acquireLease(ctx, "test")
+	if err != nil || lease == nil {
+		t.Fatalf("acquire: %v", err)
 	}
-	_, err := b.KubeClient.CoordinationV1().Leases(b.Namespace).Get(ctx, "nvsnap-promote-test", metav1.GetOptions{})
-	if err != nil {
-		t.Errorf("lease was deleted by non-owner: %v", err)
+	lease.UID, lease.ResourceVersion = "lease", "12"
+	// Model a re-acquisition by this same node. The API server rejects
+	// the stale version even though HolderIdentity did not change.
+	b.KubeClient.(*kubefake.Clientset).PrependReactor("delete", "leases", func(a k8stesting.Action) (bool, runtime.Object, error) {
+		pre := a.(k8stesting.DeleteAction).GetDeleteOptions().Preconditions
+		if pre == nil || pre.UID == nil || *pre.UID != "lease" || pre.ResourceVersion == nil || *pre.ResourceVersion != "12" {
+			t.Fatal("release not fenced")
+		}
+		return true, nil, apierrors.NewConflict(corev1.Resource("leases"), lease.Name, errors.New("reacquired"))
+	})
+	if err = deletePromoteLease(ctx, b.KubeClient, lease); !apierrors.IsConflict(err) {
+		t.Fatalf("expected stale release conflict: %v", err)
 	}
-	// True owner releases successfully.
-	if err := b.releaseLease(ctx, b.Namespace, "nvsnap-promote-test", "test-holder"); err != nil {
-		t.Fatalf("release as owner: %v", err)
+	if _, err = b.KubeClient.CoordinationV1().Leases(b.Namespace).Get(ctx, lease.Name, metav1.GetOptions{}); err != nil {
+		t.Fatalf("replacement lease removed: %v", err)
 	}
 }
 
@@ -455,7 +459,7 @@ func TestPerCapturePVCBackend_CreateRWXPVC_RefusesAForeignPVC(t *testing.T) {
 		"unlabelled": {ObjectMeta: metav1.ObjectMeta{Name: "rwx-abc"}},
 		"other capture": {ObjectMeta: metav1.ObjectMeta{Name: "rwx-abc",
 			Labels:      map[string]string{"app.kubernetes.io/managed-by": "nvsnap", "nvsnap.io/role": "writer"},
-			Annotations: map[string]string{writerHashAnnotation: "other"}}},
+			Annotations: map[string]string{captureHashAnnotation: "other"}}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			b := newTestBackend(t)
@@ -485,7 +489,7 @@ func TestPerCapturePVCBackend_CreateRWXPVC_NamesALegacyWriter(t *testing.T) {
 	if err == nil {
 		t.Fatal("createRWXPVC must refuse a writer without the capture-hash annotation")
 	}
-	if !contains(err.Error(), "no "+writerHashAnnotation+" annotation") {
+	if !contains(err.Error(), "no "+captureHashAnnotation+" annotation") {
 		t.Errorf("error does not name the missing annotation: %v", err)
 	}
 }
@@ -518,10 +522,7 @@ func TestPerCapturePVCBackend_Put_Idempotent_OnExistingRoxPVC(t *testing.T) {
 	// between rox-Bound and setState(ready) being observed).
 	roxName := "rox-" + ShortHash(hash)
 	_, err := b.KubeClient.CoreV1().PersistentVolumeClaims(b.Namespace).Create(ctx,
-		&corev1.PersistentVolumeClaim{
-			ObjectMeta: metav1.ObjectMeta{Name: roxName, Namespace: b.Namespace},
-			Status:     corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimBound},
-		}, metav1.CreateOptions{})
+		snapshotReaderFixture(hash, b.Namespace, b.StorageClass, corev1.ClaimBound), metav1.CreateOptions{})
 	if err != nil {
 		t.Fatalf("seed: %v", err)
 	}
@@ -585,9 +586,8 @@ func TestPerCapturePVCBackend_TargetNamespace_EmptySourceMetaFalsBack(t *testing
 	}
 }
 
-// End-to-end via Put: capture in nvcf-backend lands all artifacts in
-// nvcf-backend, not nvsnap-system. Stops the namespace-mismatch bug
-// from re-appearing.
+// A workload capture writes its PVC in the pod namespace and releases
+// the hash-scoped lease where the backend acquired it.
 func TestPerCapturePVCBackend_Put_CreatesArtifactsInSourcePodNamespace(t *testing.T) {
 	b := newTestBackend(t)
 	hash := "a4f7818605da321ee9c3cb80bb5e6fe7289bac9736d153e04e67e2e3f4a7407b"
@@ -612,10 +612,9 @@ func TestPerCapturePVCBackend_Put_CreatesArtifactsInSourcePodNamespace(t *testin
 		Get(context.Background(), "rwx-"+ShortHash(hash), metav1.GetOptions{}); err == nil {
 		t.Errorf("rwx PVC must NOT be in nvsnap-system (the legacy bug)")
 	}
-	// (Lease was created+released in nvcf-backend over Put's
-	// lifetime — deferred releaseLease deletes it on return. The
-	// rwx PVC's location is sufficient evidence that the namespace
-	// plumbed through every helper.)
+	if _, err := b.KubeClient.CoordinationV1().Leases(b.Namespace).Get(t.Context(), "nvsnap-promote-"+ShortHash(hash), metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		t.Errorf("promotion left its lease after Put: %v", err)
+	}
 }
 
 // v0.0.51 replaces the writer Job with a mount-holder pod + agent-
@@ -803,5 +802,89 @@ func TestSetStateDoesNotRetryIntermediateStates(t *testing.T) {
 	time.Sleep(30 * time.Millisecond)
 	if got := cat.count(); got != 1 {
 		t.Errorf("intermediate state attempted %d times, want 1 (no retry)", got)
+	}
+}
+
+func TestReaderClaimIdentity(t *testing.T) {
+	const hash = xnsHash
+	ctx := t.Context()
+	b := newTestBackend(t)
+	b.applyDefaults()
+	seedReaderOwner(t, b, hash)
+	name := "rox-" + ShortHash(hash)
+	p := b.Promoter.(*SnapshotClonePromoter)
+	if err := p.createROXFromSnapshot(ctx, b.Namespace, hash, name, "snap-"+ShortHash(hash), resource.MustParse("1Gi"), false); err != nil {
+		t.Fatal(err)
+	}
+	pvcs := b.KubeClient.CoreV1().PersistentVolumeClaims(b.Namespace)
+	original, err := pvcs.Get(ctx, name, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	original.Status.Phase = corev1.ClaimPending
+	if _, err := pvcs.Update(ctx, original, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.Put(ctx, hash, nil, Manifest{}); err != nil {
+		t.Fatalf("valid pending reader: %v", err)
+	}
+	if _, err := b.Mount(ctx, hash, VolumeMeta{}); err != nil {
+		t.Fatalf("mount pending reader: %v", err)
+	}
+	for name, change := range map[string]func(*corev1.PersistentVolumeClaim){
+		"unmanaged":    func(c *corev1.PersistentVolumeClaim) { c.Labels = nil },
+		"missing hash": func(c *corev1.PersistentVolumeClaim) { c.Annotations = nil },
+		"same prefix": func(c *corev1.PersistentVolumeClaim) {
+			c.Annotations = map[string]string{"nvsnap.io/capture-hash": hash + "b"}
+		},
+		"unrelated disk": func(c *corev1.PersistentVolumeClaim) {
+			c.Spec.AccessModes = []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce}
+			c.Spec.VolumeName = "private"
+			c.Spec.DataSource = nil
+		},
+		"wrong snapshot": func(c *corev1.PersistentVolumeClaim) { c.Spec.DataSource.Name = "other" },
+		"wrong class":    func(c *corev1.PersistentVolumeClaim) { c.Spec.StorageClassName = nil },
+		"lost":           func(c *corev1.PersistentVolumeClaim) { c.Status.Phase = corev1.ClaimLost },
+	} {
+		t.Run(name, func(t *testing.T) {
+			replacement := original.DeepCopy()
+			replacement.Status.Phase = corev1.ClaimBound
+			replacement.UID = "replaced"
+			change(replacement)
+			if err := pvcs.Delete(ctx, original.Name, metav1.DeleteOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := pvcs.Create(ctx, replacement, metav1.CreateOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := b.Mount(ctx, hash, VolumeMeta{}); err == nil {
+				t.Error("mounted foreign reader")
+			}
+			if _, err := b.Stat(ctx, hash); err == nil {
+				t.Error("reported foreign reader")
+			}
+			if _, err := b.Put(ctx, hash, nil, Manifest{}); err == nil {
+				t.Error("published foreign reader")
+			}
+			calls := b.Catalog.(*stubCatalog).snapshot()
+			if calls[len(calls)-1].state == pvcStateReady {
+				t.Error("marked ready")
+			}
+			if err := p.createROXFromSnapshot(ctx, b.Namespace, hash, original.Name, "snap-"+ShortHash(hash), resource.MustParse("1Gi"), false); err == nil {
+				t.Error("AlreadyExists accepted foreign reader")
+			}
+		})
+	}
+}
+
+func snapshotReaderFixture(hash, ns, class string, phase corev1.PersistentVolumeClaimPhase) *corev1.PersistentVolumeClaim {
+	group := "snapshot.storage.k8s.io"
+	return &corev1.PersistentVolumeClaim{
+		ObjectMeta: metav1.ObjectMeta{Name: sharedROXName(hash), Namespace: ns,
+			Labels:      map[string]string{"app.kubernetes.io/managed-by": "nvsnap", "nvsnap.io/per-capture": "true", "nvsnap.io/role": "reader", labelHashShort: ShortHash(hash)},
+			Annotations: map[string]string{captureHashAnnotation: hash}},
+		Spec: corev1.PersistentVolumeClaimSpec{AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadOnlyMany}, StorageClassName: &class,
+			DataSource: &corev1.TypedLocalObjectReference{APIGroup: &group, Kind: "VolumeSnapshot", Name: "snap-" + ShortHash(hash)}},
+		Status: corev1.PersistentVolumeClaimStatus{Phase: phase},
 	}
 }

@@ -246,8 +246,8 @@ func (a *Agent) startL2Backend(_ context.Context, cfg L2BackendConfig) (checkpoi
 		Log:               log,
 		// Claims to a capture only in its tenant's namespaces, and only for
 		// the election's followers of that capture.
-		TenantOf:   func(_ context.Context, ns string) string { return a.tenantScope(ns) },
-		IsFollower: isElectionFollower,
+		TenantLabel: a.config.TenantLabel,
+		IsFollower:  isElectionFollower,
 	}
 	log.WithFields(logrus.Fields{
 		"storage_class":  cfg.StorageClass,

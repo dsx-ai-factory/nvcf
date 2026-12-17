@@ -21,12 +21,15 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
-	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/db"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/checkpointstore"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/db"
 )
 
 func seedLookupRow(t *testing.T, s *Server, id string, c db.Checkpoint) {
@@ -75,7 +78,7 @@ func TestLookupCheckpoint_HappyPath(t *testing.T) {
 		GPUType:       "NVIDIA-H100-80GB-HBM3",
 	})
 
-	rr := postLookup(t, s, lookupCheckpointRequest{
+	rr := postLookup(t, s, lookupCheckpointRequest{Namespace: "ns1",
 		ImageRef:    "nvcr.io/foo:1.2",
 		ModelID:     "meta/llama",
 		EngineFlags: []string{"--port", "8000"},
@@ -102,7 +105,7 @@ func TestLookupCheckpoint_HappyPath(t *testing.T) {
 
 func TestLookupCheckpoint_NoMatchReturnsEmptyList(t *testing.T) {
 	s := newTestServerWithCatalog(t)
-	rr := postLookup(t, s, lookupCheckpointRequest{ImageRef: "nvcr.io/nothing:1.0"})
+	rr := postLookup(t, s, lookupCheckpointRequest{Namespace: "ns1", ImageRef: "nvcr.io/nothing:1.0"})
 	if rr.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200 (empty matches != 404)", rr.Code)
 	}
@@ -119,7 +122,7 @@ func TestLookupCheckpoint_NoMatchReturnsEmptyList(t *testing.T) {
 
 func TestLookupCheckpoint_MissingImageRefIs400(t *testing.T) {
 	s := newTestServerWithCatalog(t)
-	rr := postLookup(t, s, lookupCheckpointRequest{ModelID: "meta/llama"})
+	rr := postLookup(t, s, lookupCheckpointRequest{Namespace: "ns1", ModelID: "meta/llama"})
 	if rr.Code != http.StatusBadRequest {
 		t.Errorf("status = %d, want 400", rr.Code)
 	}
@@ -149,7 +152,7 @@ func TestLookupCheckpoint_FreshestFirst(t *testing.T) {
 		Hash: "hash-new", ImageRef: "nvcr.io/foo:1.2", CreatedAt: newer,
 	})
 
-	rr := postLookup(t, s, lookupCheckpointRequest{ImageRef: "nvcr.io/foo:1.2"})
+	rr := postLookup(t, s, lookupCheckpointRequest{Namespace: "ns1", ImageRef: "nvcr.io/foo:1.2"})
 	if rr.Code != http.StatusOK {
 		t.Fatalf("status = %d", rr.Code)
 	}
@@ -174,7 +177,7 @@ func TestLookupCheckpoint_RowsWithoutHashExcluded(t *testing.T) {
 		ImageRef: "nvcr.io/foo:1.2",
 	})
 
-	rr := postLookup(t, s, lookupCheckpointRequest{ImageRef: "nvcr.io/foo:1.2"})
+	rr := postLookup(t, s, lookupCheckpointRequest{Namespace: "ns1", ImageRef: "nvcr.io/foo:1.2"})
 	var resp lookupCheckpointResponse
 	_ = json.Unmarshal(rr.Body.Bytes(), &resp)
 	if len(resp.Matches) != 1 || resp.Matches[0].CheckpointID != "ck-good" {
@@ -214,7 +217,7 @@ func TestRegister_Then_Lookup_RoundTrip(t *testing.T) {
 		t.Fatalf("register: %d %s", regRR.Code, regRR.Body.String())
 	}
 
-	rr := postLookup(t, s, lookupCheckpointRequest{
+	rr := postLookup(t, s, lookupCheckpointRequest{Namespace: "nvcf-backend",
 		ImageRef:    "nvcr.io/.../foo:1.2",
 		ModelID:     "meta/llama-3.1-8b",
 		EngineFlags: []string{"--port", "8000"},
@@ -262,7 +265,7 @@ func TestLookup_SkipsInstanceCaptureRanks(t *testing.T) {
 	plain.CheckpointID, plain.Hash = "ck-plain", "bbbb"
 	registerForTest(t, s, plain)
 
-	rr := postLookup(t, s, lookupCheckpointRequest{ImageRef: "nvcr.io/foo:1.2"})
+	rr := postLookup(t, s, lookupCheckpointRequest{Namespace: "fn", ImageRef: "nvcr.io/foo:1.2"})
 	var resp lookupCheckpointResponse
 	_ = json.Unmarshal(rr.Body.Bytes(), &resp)
 	if len(resp.Matches) != 1 || resp.Matches[0].CheckpointID != "ck-plain" {
@@ -282,4 +285,103 @@ func TestRegister_ReturnsCanonicalID(t *testing.T) {
 	if got := registerForTest(t, s, req).Header().Get(checkpointstore.CatalogCheckpointIDHeader); got != "ck-first" {
 		t.Errorf("re-capture of the same content: id %q, want the existing ck-first", got)
 	}
+}
+
+func TestLookupFiltersBeforeLimit(t *testing.T) {
+	s := newTestServerWithCatalog(t)
+	now := time.Now()
+	for i, ns := range []string{"here", "elsewhere"} {
+		seedLookupRow(t, s, ns, db.Checkpoint{Namespace: ns, Hash: ns, ImageRef: "model", CreatedAt: now.Add(time.Duration(i) * time.Hour)})
+	}
+	rr := postLookup(t, s, map[string]any{"namespace": "here", "imageRef": "model", "limit": 1})
+	var result lookupCheckpointResponse
+	if err := json.Unmarshal(rr.Body.Bytes(), &result); err != nil || len(result.Matches) != 1 || result.Matches[0].Hash != "here" {
+		t.Fatalf("bad match: %s", rr.Body)
+	}
+	rr = postLookup(t, s, map[string]any{"imageRef": "model"})
+	if rr.Code != http.StatusBadRequest {
+		t.Fatal("unscoped lookup accepted")
+	}
+}
+
+func TestLookupSkipsPriorNamespaceLifetime(t *testing.T) {
+	s := newTestServerWithCatalog(t)
+	now := time.Now()
+	if _, err := s.kubeClient.CoreV1().Namespaces().Create(t.Context(), &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "here", UID: "live"}}, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	for i, uid := range []string{"live", "prior"} {
+		h := strings.Repeat(string(rune('a'+i)), 64)
+		seedLookupRow(t, s, uid, db.Checkpoint{Namespace: "here", Hash: h, ImageRef: "model", CreatedAt: now.Add(time.Duration(i) * time.Hour)})
+		cm := newCaptureCM(h)
+		cm.Name = checkpointstore.CMNameFor(h)
+		m := checkpointstore.Manifest{Hash: h, SourcePodMeta: map[string]string{"namespace": "here", "namespace_uid": uid}}
+		data, _ := json.Marshal(m)
+		cm.Data[checkpointstore.CMDataKey] = string(data)
+		if _, err := s.kubeClient.CoreV1().ConfigMaps(cm.Namespace).Create(t.Context(), cm, metav1.CreateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rr := postLookup(t, s, lookupCheckpointRequest{Namespace: "here", ImageRef: "model", Limit: 1})
+	var result lookupCheckpointResponse
+	if err := json.Unmarshal(rr.Body.Bytes(), &result); err != nil || len(result.Matches) != 1 || result.Matches[0].CheckpointID != "live" {
+		t.Fatalf("bad match: %s", rr.Body)
+	}
+}
+
+func TestWarmHashRequiresCurrentNamespace(t *testing.T) {
+	s := newTestServerWithCatalog(t)
+	hash := strings.Repeat("d", 64)
+	ctx := t.Context()
+	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "fn", UID: "original"}}
+	if _, err := s.kubeClient.CoreV1().Namespaces().Create(ctx, ns, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	seedLookupRow(t, s, hash, db.Checkpoint{Namespace: "fn", Hash: hash, ImageRef: "model", Message: "rootfs-only capture (1 files)"})
+	cm := newCaptureCM(hash)
+	cm.Name = checkpointstore.CMNameFor(hash)
+	m := checkpointstore.Manifest{Hash: hash, CaptureMethod: "cachedir", SourcePodMeta: map[string]string{}}
+	checkpointstore.NewFilesystemScope(ns, "").Stamp(m.SourcePodMeta)
+	data, _ := json.Marshal(m)
+	cm.Data[checkpointstore.CMDataKey] = string(data)
+	if _, err := s.kubeClient.CoreV1().ConfigMaps(cm.Namespace).Create(ctx, cm, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	check := func(ns string, want int) {
+		t.Helper()
+		req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/api/v1/checkpoints/"+hash+"?namespace="+ns+"&forRestore=true", http.NoBody)
+		rr := httptest.NewRecorder()
+		s.router.ServeHTTP(rr, req)
+		var got struct {
+			Namespace, Hash string
+			RestoreEligible bool
+		}
+		if rr.Code != want || (want == http.StatusOK && (json.Unmarshal(rr.Body.Bytes(), &got) != nil || got.Hash != hash || got.Namespace != ns || !got.RestoreEligible)) {
+			t.Errorf("namespace %q: status %d, want %d, body=%s", ns, rr.Code, want, rr.Body)
+		}
+	}
+	check("fn", http.StatusOK)
+	check("other", http.StatusNotFound)
+	check("", http.StatusBadRequest)
+	ns.UID = "changed"
+	if _, err := s.kubeClient.CoreV1().Namespaces().Update(ctx, ns, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	check("fn", http.StatusNotFound)
+	m.CaptureMethod = "criu"
+	m.SourcePodMeta = map[string]string{checkpointstore.SourceNamespaceMetaKey: ns.Name, checkpointstore.CRIUScopeMetaKey: "namespace/fn/original"}
+	update := func() {
+		payload, _ := json.Marshal(m)
+		cm.Data[checkpointstore.CMDataKey] = string(payload)
+		if _, err := s.kubeClient.CoreV1().ConfigMaps(cm.Namespace).Update(ctx, cm, metav1.UpdateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	update()
+	check("fn", http.StatusNotFound)
+	m.SourcePodMeta[checkpointstore.CRIUScopeMetaKey] = "namespace/fn/changed"
+	update()
+	check("fn", http.StatusOK)
+	s.kubeClient = nil
+	check("fn", http.StatusServiceUnavailable)
 }

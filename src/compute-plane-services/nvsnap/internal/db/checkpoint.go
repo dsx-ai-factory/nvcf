@@ -440,6 +440,10 @@ func (d *DB) LookupCheckpoints(c LookupCriteria) ([]Checkpoint, error) {
 		"workload_type != 'criu-instance'", // checkpointstore.InstanceCaptureWorkloadType
 	}
 	args := []interface{}{c.ImageRef}
+	if c.Namespace != "" {
+		conditions = append(conditions, "namespace = ?", "pvc_promote_state IN ('', 'ready')")
+		args = append(args, c.Namespace)
+	}
 
 	if c.ModelID != "" {
 		conditions = append(conditions, "model_id = ?")

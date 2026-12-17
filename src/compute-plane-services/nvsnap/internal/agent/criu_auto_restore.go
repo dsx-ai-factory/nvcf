@@ -123,7 +123,6 @@ type criuAutoRestorer struct {
 	leaseSeen    sync.Map
 	leaseRenewed sync.Map
 	goneSince    sync.Map // restored pod UID -> when its engine was first seen gone
-	verdicts     sync.Map // pod UID, checkpoint, group key -> why its restore is refused ("" admitted); restore_trust.go
 	seenReady    sync.Map // pod UID -> struct{}: seen Ready, so its failures are not a failed start (criu_fallback.go)
 	// pendingRefusals: group key -> a structural refusal whose commit
 	// failed, written again by the recovery sweep (retryRefusals).
@@ -247,6 +246,11 @@ func (c *criuAutoRestorer) consider(ctx context.Context, pod *corev1.Pod) {
 		return
 	}
 	if !c.admitted(ctx, pod) {
+		if !ns2 && isGroupPlaceholder(pod) {
+			c.recoverOrphanedRank(ctx, pod)
+		} else {
+			c.recoverFailedPublication(ctx, pod)
+		}
 		return
 	}
 	c.prefetch(ctx, pod)
@@ -267,16 +271,31 @@ func (c *criuAutoRestorer) consider(ctx context.Context, pod *corev1.Pod) {
 	go c.restore(ctx, pod.Namespace, pod.Name, pod.UID, id, container, pod.Annotations[webhook.CRIUGroupAnnotation], kubeDiscoveryRank(pod))
 }
 
+// A superseded capture authorizes no new restore, but a failed
+// publication for this exact UID can still need disposal after restart.
+func (c *criuAutoRestorer) recoverFailedPublication(ctx context.Context, pod *corev1.Pod) {
+	id, container, ready := criuRestoreTarget(pod)
+	if !ready {
+		return
+	}
+	rec, ok := c.restoredRecordOf(pod.UID)
+	if !ok || !rec.Failed || !rec.UnmarkedFailure || rec.Namespace != pod.Namespace ||
+		rec.Pod != pod.Name || rec.Container != container || rec.Checkpoint != id {
+		return
+	}
+	if _, done := c.attempted.LoadOrStore(pod.UID, struct{}{}); !done {
+		go c.retryLoneMark(ctx, pod.UID, &pendingLoneMark{record: rec, group: pod.Annotations[webhook.CRIUGroupAnnotation]})
+	}
+}
+
 // admitted reports whether the restorer may act on pod's restore
-// annotations (restore_trust.go). A pod refused is left as it is: nothing
-// is fetched or restored for it, no checkpoint is blocked and the pod is
-// not deleted, which a controller recreating it with the same annotations
-// would only repeat.
+// annotations (restore_trust.go). A refusal permits no prefetch or
+// restore, including retries. Cleanup has separate identity checks.
 func (c *criuAutoRestorer) admitted(ctx context.Context, pod *corev1.Pod) bool {
 	if pod.DeletionTimestamp != nil || pod.Annotations[webhook.CRIURestoredAnnotation] != "" || coldStarted(pod) {
 		return true // nothing to fetch or restore; considerRestored has its own check
 	}
-	why, err := c.restoreRefusal(ctx, pod)
+	why, err := c.targetRefusal(ctx, pod)
 	log := c.a.log.WithFields(logrus.Fields{"pod": pod.Namespace + "/" + pod.Name,
 		"checkpoint": pod.Annotations[webhook.CRIURestoreAnnotation], "criuGroup": pod.Annotations[webhook.CRIUGroupAnnotation]})
 	if err != nil {
@@ -285,7 +304,7 @@ func (c *criuAutoRestorer) admitted(ctx context.Context, pod *corev1.Pod) bool {
 	}
 	if why != "" {
 		if _, logged := c.attempted.LoadOrStore("refused/"+string(pod.UID), struct{}{}); !logged {
-			log.WithField("reason", why).Warn("CRIU restore refused: the pod names a restore it may not have; leaving it as it is")
+			log.WithField("reason", why).Warn("CRIU restore refused: the pod names a restore it may not have")
 		}
 		return false
 	}
@@ -489,6 +508,8 @@ func (c *criuAutoRestorer) restore(ctx context.Context, ns, pod string, uid type
 			CheckpointID:             id,
 			PlaceholderNamespace:     ns,
 			PlaceholderPodName:       pod,
+			PlaceholderPodUID:        string(uid),
+			VerifyPlaceholder:        true,
 			PlaceholderContainerName: container,
 			ReservePIDs:              true,
 		}
@@ -501,7 +522,6 @@ func (c *criuAutoRestorer) restore(ctx context.Context, ns, pod string, uid type
 				refusedPod = target
 				return serr
 			}
-			req.PlaceholderPodUID = string(uid)
 		}
 		_, err := restoreForRequest(a, rctx, req)
 		finished = time.Now()

@@ -77,7 +77,7 @@ func (r *Reconciler) SweepOnce(ctx context.Context) {
 			// died before persisting) — can't look up without inputs
 		}
 
-		hash := r.findUsableCapture(ctx, imageRef, modelID, log)
+		hash := r.findUsableCapture(ctx, cfs.GetAnnotations()[lookupNamespaceAnnotation], imageRef, modelID, log)
 		if hash == "" {
 			continue // no usable capture yet — leave for a future tick
 		}

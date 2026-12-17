@@ -1322,9 +1322,8 @@ func TestGroupRestore_Identity(t *testing.T) {
 					return !active
 				})
 			})
-			for _, p := range []*corev1.Pod{r0, r1} {
-				c.verdicts.Store(string(p.UID)+"\x00"+p.Annotations[webhook.CRIURestoreAnnotation]+"\x00"+idKey, "")
-			}
+			aliasGroup(t, kc, r0.Annotations[cacheURIAnnotation], r0.Namespace, idKey)
+			vouchCRIU(t, c, r0.Namespace, true, "ck0", "ck1")
 			called, grantedFirst := false, false
 			restoreInstance = func(*Agent, context.Context, GroupRestoreRequest, *logrus.Entry) (*GroupRestoreResult, error) {
 				called = true
@@ -1835,9 +1834,8 @@ func TestGroupRestore_RefusalRetriedOnTheRank(t *testing.T) {
 	if r1.Spec.NodeName != r0.Spec.NodeName || r0.Spec.NodeName != c.a.config.NodeName {
 		t.Fatal("the rank is not on the leader's node, the agent's")
 	}
-	for _, p := range []*corev1.Pod{r0, r1} {
-		c.verdicts.Store(string(p.UID)+"\x00"+p.Annotations[webhook.CRIURestoreAnnotation]+"\x00"+idKey, "")
-	}
+	aliasGroup(t, kc, r0.Annotations[cacheURIAnnotation], r0.Namespace, idKey)
+	vouchCRIU(t, c, r0.Namespace, true, "ck0", "ck1")
 	fail := atomic.Bool{}
 	kc.PrependReactor("get", "pods", func(act k8stesting.Action) (bool, runtime.Object, error) {
 		if fail.Load() && act.(k8stesting.GetAction).GetName() == r1.Name {
@@ -2967,9 +2965,8 @@ func groupRefusal(t *testing.T, before func(kc *fake.Clientset)) (kc *fake.Clien
 		}
 	}
 	c := idAgent(t, kc, true).criuRestorer()
-	for _, p := range []*corev1.Pod{r0, r1} {
-		c.verdicts.Store(string(p.UID)+"\x00"+p.Annotations[webhook.CRIURestoreAnnotation]+"\x00"+idKey, "")
-	}
+	aliasGroup(t, kc, r0.Annotations[cacheURIAnnotation], r0.Namespace, idKey)
+	vouchCRIU(t, c, r0.Namespace, true, "ck0", "ck1")
 	fail = &atomic.Bool{}
 	kc.PrependReactor("get", "pods", func(act k8stesting.Action) (bool, runtime.Object, error) {
 		if fail.Load() && act.(k8stesting.GetAction).GetName() == r1.Name {
@@ -3620,7 +3617,6 @@ func TestLoneRestore_UncertainMarkKeepsRunningIdentity(t *testing.T) {
 	}
 	retry.Store(true)
 	// Admission already ran on the first event. Only publication remains.
-	c.verdicts.Store(string(p.UID)+"\x00ck\x00"+idKey, "")
 	c.attempted.Store("fetch/ck", struct{}{})
 	c.consider(ctx, p)
 	for until := time.Now().Add(2 * time.Second); time.Now().Before(until); {

@@ -33,7 +33,6 @@ func driverGateBed(t *testing.T, ns string) (*Agent, *fake.Clientset) {
 	t.Helper()
 	noServiceAccount(t)
 	t.Setenv("NVSNAP_DEFAULT_CAPTURE_PATH", "criu")
-	t.Cleanup(func() { nsLabelsCache.Delete(ns); criuScopeCache.Delete(ns) })
 	kc := fake.NewSimpleClientset(&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns, UID: "ns-uid",
 		Labels: map[string]string{"function-version-id": "version"}}})
 	a := &Agent{kubeClient: kc, log: logrus.New(), config: Config{CheckpointDir: t.TempDir(), NodeName: "node-1"}}
@@ -162,7 +161,6 @@ func TestDriverHoldNeedsEveryAgentKnown(t *testing.T) {
 			ns := "sr-driver-hold-" + strings.ReplaceAll(tc.name, " ", "-")
 			noServiceAccount(t)
 			t.Setenv("NVSNAP_DEFAULT_CAPTURE_PATH", "criu")
-			t.Cleanup(func() { nsLabelsCache.Delete(ns); criuScopeCache.Delete(ns) })
 			first := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-1",
 				Labels: map[string]string{"pool": "gpu", "primary": "true", "nvidia.com/gpu.present": "true"}}}
 			second := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-2"}}

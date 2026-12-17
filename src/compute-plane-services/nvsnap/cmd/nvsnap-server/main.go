@@ -56,6 +56,7 @@ func main() {
 	rootCmd.Flags().String("address", ":8080", "Server listen address")
 	rootCmd.Flags().String("kubeconfig", "", "Path to kubeconfig (auto-detects in-cluster or ~/.kube/config)")
 	rootCmd.Flags().Int("agent-port", 8081, "Agent HTTP port on nodes")
+	rootCmd.Flags().String("tenant-label", "", "Namespace label used by the agents for capture sharing")
 	rootCmd.Flags().String("log-level", "info", "Log level (debug, info, warn, error)")
 	rootCmd.Flags().String("db-path", "./nvsnap.db", "Path to SQLite database file")
 
@@ -120,7 +121,7 @@ func run(cmd *cobra.Command, args []string) error {
 		AgentToken:         agentToken,
 		RequireCallerToken: requireCallerToken,
 		// The chart runs the agent in the server's own namespace.
-		AgentNamespace: inClusterNamespace(),
+		AgentNamespace: inClusterNamespace(), ManifestNamespace: inClusterNamespace(), TenantLabel: cmd.Flag("tenant-label").Value.String(),
 	}, kubeClient, dynClient, catalog)
 
 	// Embed React UI — serves at / with SPA fallback
