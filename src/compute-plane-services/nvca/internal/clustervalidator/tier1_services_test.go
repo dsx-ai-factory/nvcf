@@ -218,6 +218,13 @@ func TestCheckTier1Deployments_FinishedOrTerminatingPodsDoNotHideAGap(t *testing
 				Name: "reval-new12", UID: types.UID("rs-new"), Controller: &controller}}
 			return p
 		}(), true, paused},
+		"published not-ready replica of a paused rollout": {func() *corev1.Pod {
+			// The Service publishes not-ready addresses, so this pod serves.
+			p := pod("reval-new12-b", corev1.PodStatus{Phase: corev1.PodRunning, PodIP: "10.0.0.9"}, false)
+			p.OwnerReferences = []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "ReplicaSet",
+				Name: "reval-new12", UID: types.UID("rs-new"), Controller: &controller}}
+			return p
+		}(), false, paused},
 		"Pending pod of a missing ReplicaSet": {func() *corev1.Pod {
 			p := pod("reval-gone12-a", corev1.PodStatus{Phase: corev1.PodPending}, false)
 			p.OwnerReferences = []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "ReplicaSet",
@@ -235,7 +242,9 @@ func TestCheckTier1Deployments_FinishedOrTerminatingPodsDoNotHideAGap(t *testing
 		if tc.mutate != nil {
 			tc.mutate(deploy[0].(*appsv1.Deployment))
 		}
-		objs := append(deploy, releaseService("nvcf", "reval", "reval", renamed),
+		svc := releaseService("nvcf", "reval", "reval", renamed)
+		svc.Spec.PublishNotReadyAddresses = strings.HasPrefix(name, "published")
+		objs := append(deploy, svc,
 			tc.pod, &appsv1.ReplicaSet{ObjectMeta: metav1.ObjectMeta{Name: "reval-new12", Namespace: "nvcf",
 				UID: types.UID("rs-new"), OwnerReferences: []metav1.OwnerReference{{APIVersion: "apps/v1",
 					Kind: "Deployment", Name: "reval", UID: types.UID("deploy-reval"), Controller: &controller}}}})
@@ -715,4 +724,15 @@ func TestCheckTier1Deployments_DownTargetKeepsItsRank(t *testing.T) {
 	objs = append(objs, releaseService("vault-system", "openbao-server-active", "openbao-server", selector))
 	_, log, _ := runTier1Services(t, true, nil, objs...)
 	assert.NotContains(t, log, "Deployment vault-system/agent-injector of release")
+}
+
+// Envoy proxies and their controller are judged apart from Tier-1's
+// Deployments, so neither stands for a stack Service's backend.
+func TestTier1Scan_AssessesNoEnvoyProxy(t *testing.T) {
+	s := &tier1Scan{shared: map[string]bool{}, proxyOnly: map[string]bool{}}
+	proxy := &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: "envoy-nvcf-gw", Namespace: "nvcf",
+		Labels: map[string]string{owningGatewayNameLabel: "nvcf-gw"}}}
+	plain := &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: "reval", Namespace: "nvcf"}}
+	assert.False(t, s.assesses("nvcf", proxy))
+	assert.True(t, s.assesses("nvcf", plain))
 }

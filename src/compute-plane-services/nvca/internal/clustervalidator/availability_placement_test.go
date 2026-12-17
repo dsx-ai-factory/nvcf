@@ -315,3 +315,18 @@ func TestSelectsOwnPods_OwnIndexNotIn(t *testing.T) {
 	assert.True(t, selectsOwnPods(notIn("2"), live, ownerStatefulSet), "its own index")
 	assert.False(t, selectsOwnPods(notIn("0"), live, ownerStatefulSet), "another member's index")
 }
+
+// Only one member-identity NotIn is a live member's own: a template that sets
+// both identity labels to different members excludes two of them.
+func TestSelectsOwnPods_TwoIdentityExclusions(t *testing.T) {
+	own := labels.Set{haInstanceLabel: "nats", appsv1.PodIndexLabel: "0",
+		appsv1.StatefulSetPodNameLabel: "nats-1"}
+	sel := &metav1.LabelSelector{MatchLabels: map[string]string{haInstanceLabel: "nats"},
+		MatchExpressions: []metav1.LabelSelectorRequirement{
+			{Key: appsv1.PodIndexLabel, Operator: metav1.LabelSelectorOpNotIn, Values: []string{"0"}},
+			{Key: appsv1.StatefulSetPodNameLabel, Operator: metav1.LabelSelectorOpNotIn, Values: []string{"nats-1"}},
+		}}
+	assert.False(t, selectsOwnPods(sel, own, ownerStatefulSet))
+	sel.MatchExpressions = sel.MatchExpressions[:1]
+	assert.True(t, selectsOwnPods(sel, own, ownerStatefulSet), "one exclusion of its own")
+}

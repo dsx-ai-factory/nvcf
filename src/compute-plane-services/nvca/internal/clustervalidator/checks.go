@@ -6044,6 +6044,7 @@ func selectsOwnPods(sel *metav1.LabelSelector, own labels.Set, kind podOwnerKind
 	}
 	set := append(kind.revisionLabels(), kind.memberLabels()...)
 	reqs, _ := s.Requirements()
+	identities := 0
 	for _, r := range reqs {
 		if slices.Contains(set, r.Key()) {
 			switch {
@@ -6052,7 +6053,11 @@ func selectsOwnPods(sel *metav1.LabelSelector, own labels.Set, kind podOwnerKind
 				r.Values().Len() == 1 && r.Values().Has(own.Get(r.Key())):
 				// A live member's term carries the NotIn on its own index that
 				// the scheduler adds for a mismatchLabelKeys entry: it still
-				// selects every other member.
+				// selects every other member. Only one such exclusion is its
+				// own: a second may name another member.
+				if identities++; identities > 1 {
+					return false
+				}
 			default:
 				return false
 			}

@@ -148,7 +148,7 @@ func TestCheckHAGuarantee_MembersHeldBelowAPartition(t *testing.T) {
 		"required hostname pod anti-affinity and the DoNotSchedule zone spread of maxSkew 1 its template " +
 		"renders, mode enforced requires that placement in effect on every member; "
 	haOutcome(t, "held", state, log, false, []string{behind + "rollingUpdate partition 2 holds such members " +
-		"there: with rollingUpdate.maxUnavailable at 1, lower it to 0 so the rollout replaces them one at a time"},
+		"there: with rollingUpdate.maxUnavailable at 1, lower the partition to 0 so the rollout replaces them one at a time"},
 		nil)
 
 	// With maxUnavailable above 1, lowering the partition alone would replace

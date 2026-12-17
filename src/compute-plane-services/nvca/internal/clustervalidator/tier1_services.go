@@ -135,7 +135,9 @@ func (s *tier1Scan) judgeServices(
 			if !mayServe(p) || !sel.Matches(labels.Set(p.Labels)) {
 				continue
 			}
-			if isPodReady(p) {
+			// A Service that publishes not-ready addresses sends traffic to a
+			// matching pod with an address whether or not it is Ready.
+			if isPodReady(p) || (svc.Spec.PublishNotReadyAddresses && p.Status.PodIP != "") {
 				ready = true
 				break
 			}
@@ -242,6 +244,12 @@ func (s *tier1Scan) readinessJudges(ns string, p *corev1.Pod, deploys []appsv1.D
 func (s *tier1Scan) assesses(ns string, obj metav1.Object) bool {
 	switch o := obj.(type) {
 	case *appsv1.Deployment:
+		// Envoy proxies and their controller are judged apart, and a proxy
+		// of another team's Gateway not at all, so neither stands for a
+		// stack Service's backend.
+		if s.proxyOnly[ns] || isEnvoyProxy(o.Labels) || isEnvoyController(o.Labels) {
+			return false
+		}
 		return !(s.shared[ns] && !stackOwned(ns, o))
 	case *appsv1.StatefulSet:
 		return tier2Assesses(ns, o, s.shared[ns])
