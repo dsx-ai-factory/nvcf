@@ -129,15 +129,13 @@ func NewStargateProvider(cfg config.StargateConfig) (*StargateProvider, error) {
 		}
 		transport.DialContext = dialer.DialContext
 	}
-	transport.DialContext = redialRefused(transport.DialContext)
-
 	upstreamRetriesTotal := telemetry.UpstreamRetriesTotal()
 	for _, reason := range []string{retryReasonRefusedDial, retryReasonResend} {
 		// A zero sample per reason, so absent() and rate() work before the first retry.
 		telemetry.Add(upstreamRetriesTotal, 0, retryAttributes(reason)...)
 	}
 
-	return &StargateProvider{
+	p := &StargateProvider{
 		baseURL: parsed,
 		client: &http.Client{
 			// rejectRedirectTransport fails a 3xx before the client parses
@@ -161,7 +159,9 @@ func NewStargateProvider(cfg config.StargateConfig) (*StargateProvider, error) {
 		upstreamRequestsTotal:   telemetry.UpstreamRequestsTotal(),
 		upstreamRequestDuration: telemetry.UpstreamRequestDuration(),
 		upstreamRetriesTotal:    upstreamRetriesTotal,
-	}, nil
+	}
+	transport.DialContext = redialRefused(transport.DialContext, p.countRefusedRedial)
+	return p, nil
 }
 
 // do sends a request to Stargate and fails on any redirect status.
@@ -170,7 +170,17 @@ func NewStargateProvider(cfg config.StargateConfig) (*StargateProvider, error) {
 // when the request body cannot be replayed, and any 3xx without a Location.
 func (p *StargateProvider) do(req *http.Request) (*http.Response, error) {
 	ctx, attempts := withConnectionAttempts(req.Context())
-	resp, err := p.client.Do(req.WithContext(ctx))
+	outbound := req.WithContext(ctx)
+	// With either header and a rewindable body, net/http sends a POST again
+	// even after the router read it. Stargate does not deduplicate on these
+	// keys, so such a request gets no transport resend. net/http looks the
+	// headers up the same way.
+	_, key := outbound.Header["Idempotency-Key"]
+	_, xKey := outbound.Header["X-Idempotency-Key"]
+	if key || xKey {
+		outbound.GetBody = nil
+	}
+	resp, err := p.client.Do(outbound)
 	p.recordConnectionAttempts(ctx, req.Header, attempts)
 	if err != nil {
 		// A refused redirect comes back as a *url.Error naming the redirect
@@ -189,21 +199,25 @@ func (p *StargateProvider) do(req *http.Request) (*http.Response, error) {
 	return resp, nil
 }
 
-// refusedRedialWindow bounds how long redialRefused keeps dialing, dial time
-// included.
+// refusedRedialWindow bounds how long redialRefused keeps dialing, counted
+// from the first dial, dial time included.
 const refusedRedialWindow = 1500 * time.Millisecond
 
-// redialRefused dials again, for about 1.5 s, while the connection is
-// refused. A router that shuts down stops listening a moment before
-// kube-proxy stops sending it new connections, and nothing was sent on a
-// refused connection.
-func redialRefused(dial func(context.Context, string, string) (net.Conn, error)) func(context.Context, string, string) (net.Conn, error) {
+// redialRefused dials again while the connection is refused, until about
+// 1.5 s after the first dial started. A router that shuts down stops
+// listening a moment before kube-proxy stops sending it new connections, and
+// nothing was sent on a refused connection. onRedial runs before each redial.
+func redialRefused(
+	dial func(context.Context, string, string) (net.Conn, error),
+	onRedial func(context.Context),
+) func(context.Context, string, string) (net.Conn, error) {
 	return func(ctx context.Context, network, address string) (net.Conn, error) {
+		deadline := time.Now().Add(refusedRedialWindow)
 		conn, err := dial(ctx, network, address)
 		if err == nil || !errors.Is(err, syscall.ECONNREFUSED) {
 			return conn, err
 		}
-		redialCtx, cancel := context.WithTimeout(ctx, refusedRedialWindow)
+		redialCtx, cancel := context.WithDeadline(ctx, deadline)
 		defer cancel()
 		for wait := 50 * time.Millisecond; ; wait *= 2 {
 			select {
@@ -214,6 +228,7 @@ func redialRefused(dial func(context.Context, string, string) (net.Conn, error))
 			if attempts := connectionAttemptsFrom(ctx); attempts != nil {
 				attempts.refusedDials.Add(1)
 			}
+			onRedial(ctx)
 			conn, err = dial(redialCtx, network, address)
 			if err == nil || !errors.Is(err, syscall.ECONNREFUSED) {
 				return conn, err
@@ -224,7 +239,8 @@ func redialRefused(dial func(context.Context, string, string) (net.Conn, error))
 
 // connectionAttempts counts the connection attempts one request repeated.
 type connectionAttempts struct {
-	// refusedDials counts dials repeated after a refused connection.
+	// refusedDials counts dials repeated after a refused connection, up to
+	// when the request returned.
 	refusedDials atomic.Int64
 	// conns counts the connections the request got. net/http sends a request
 	// again on a new connection when it failed on a reused one before any of
@@ -259,9 +275,6 @@ func (p *StargateProvider) recordConnectionAttempts(
 	if refusedDials == 0 && resends == 0 {
 		return
 	}
-	if refusedDials > 0 {
-		telemetry.AddWithContext(ctx, p.upstreamRetriesTotal, refusedDials, retryAttributes(retryReasonRefusedDial)...)
-	}
 	if resends > 0 {
 		telemetry.AddWithContext(ctx, p.upstreamRetriesTotal, resends, retryAttributes(retryReasonResend)...)
 	}
@@ -272,6 +285,12 @@ func (p *StargateProvider) recordConnectionAttempts(
 		Int64("refused_dials_repeated", refusedDials).
 		Int64("resends", resends).
 		Msg("upstream request needed another connection attempt")
+}
+
+// countRefusedRedial counts a redial when it happens. net/http keeps dialing
+// after the request that started the dial ends, so do cannot count them all.
+func (p *StargateProvider) countRefusedRedial(ctx context.Context) {
+	telemetry.AddWithContext(ctx, p.upstreamRetriesTotal, 1, retryAttributes(retryReasonRefusedDial)...)
 }
 
 func retryAttributes(reason string) []attribute.KeyValue {
