@@ -76,10 +76,14 @@ token estimate; outside the decision routes, a zero estimate is sent as `0`. It
 sets its own affinity key when the request has a session.
 
 Just before dispatch, the gateway sets `x-stargate-max-wait-ms` to the whole
-milliseconds left on the upstream request deadline. With less than 1 ms left,
-the gateway sends `0`. With the default retry header, Stargate allows the first
-attempt and skips retries after a retryable rejection. The gateway omits the
-header without a deadline and stops expired requests before dispatch.
+milliseconds left on the upstream request deadline. The gateway stops expired
+requests before dispatch.
+
+- With less than 1 ms left, the gateway sends `0`. Stargate allows the first
+  attempt but skips retries after a retryable rejection.
+- With a positive value, Stargate can retry while time remains and the retry
+  policy allows it.
+- Without a deadline, the gateway omits the header. The usual retry limits apply.
 
 For OpenAI-compatible multi-turn stickiness, chat completions and responses
 accept `prompt_cache_key` and return the selected session value, trimmed, in
