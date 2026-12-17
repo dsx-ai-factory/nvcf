@@ -489,3 +489,48 @@ func TestCheckHATopology_UnresolvedHostnameKeptApartFromNodeNames(t *testing.T) 
 		"carries as its kubernetes.io/hostname label")
 	assert.NotContains(t, log, "pin nats-0 and nats-1 to node n1")
 }
+
+// The hostname label need not be unique: a volume that requires hostname h
+// can run its member on any node carrying h, so an eligible one among them
+// holds it, while if only a cordoned node carries h it cannot run anywhere.
+func TestCheckHATopology_HostnameCarriedByMoreThanOneNode(t *testing.T) {
+	nats := claimed(natsSet(corev1.PodSpec{}), 3)
+	cordoned := func(n *corev1.Node) { n.Spec.Unschedulable = true }
+	objs := pinnedCluster(nats, pinned(nats, "h", "node-2", "node-4")...)
+	objs = append(objs, topoNode("a-old", "zone-a", labelledWith(corev1.LabelHostname, "h"), cordoned),
+		topoNode("b-new", "zone-a", labelledWith(corev1.LabelHostname, "h")))
+	s, log := runTopologyLogged(t, HAModeEnforced, true, objs...)
+	requireRow(t, s, rowPass)
+	assert.NotContains(t, log, "cannot run on any node")
+
+	objs = pinnedCluster(nats, pinned(nats, "h", "node-2", "node-4")...)
+	objs = append(objs, topoNode("a-old", "zone-a", labelledWith(corev1.LabelHostname, "h"), cordoned))
+	s, log = runTopologyLogged(t, HAModeEnforced, true, objs...)
+	requireRow(t, s, rowFail)
+	assert.Contains(t, log, "a node-local volume pins nats-0 to node a-old, which is not usable (cordoned)")
+}
+
+// A member pinned to a node by a bound volume must also get its claims still
+// to be provisioned on that node: a class whose allowedTopologies leave out
+// the node's zone leaves it no node. One that admits it is fine.
+func TestCheckHATopology_PendingClaimOfAPinnedMember(t *testing.T) {
+	run := func(zones ...string) (*ValidationState, string) {
+		nats := claimed(natsSet(corev1.PodSpec{}), 3)
+		logs := "zonal-logs"
+		nats.Spec.VolumeClaimTemplates = append(nats.Spec.VolumeClaimTemplates, corev1.PersistentVolumeClaim{
+			ObjectMeta: metav1.ObjectMeta{Name: "logs"}, Spec: corev1.PersistentVolumeClaimSpec{
+				StorageClassName: &logs}})
+		class := bindingClass(logs, bindingMode(storagev1.VolumeBindingWaitForFirstConsumer), false)
+		class.AllowedTopologies = []corev1.TopologySelectorTerm{{MatchLabelExpressions: []corev1.
+			TopologySelectorLabelRequirement{{Key: corev1.LabelTopologyZone, Values: zones}}}}
+		return runTopologyLogged(t, HAModeEnforced, true,
+			append(pinnedCluster(nats, pinned(nats, "node-1", "node-2", "node-4")...), class)...)
+	}
+	s, log := run("zone-b", "zone-c")
+	requireRow(t, s, rowFail)
+	assert.Contains(t, log, "a node-local volume pins member nats-0 to node node-1, but its claim still to be "+
+		"provisioned uses StorageClass zonal-logs, whose allowedTopologies do not admit that node")
+	s, log = run("zone-a", "zone-b", "zone-c")
+	assert.NotContains(t, log, "do not admit that node")
+	requireRow(t, s, rowPass)
+}

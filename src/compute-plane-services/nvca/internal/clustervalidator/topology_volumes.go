@@ -49,6 +49,12 @@ const (
 type memberPin struct {
 	member, node, zone, host string
 	conflict                 []string
+	// candidates are the nodes that carry host as their hostname label,
+	// which need not be one: judgePins settles node among them.
+	candidates []string
+	// pending are the StorageClasses of its claims not yet provisioned,
+	// which must provision on the node it is pinned to.
+	pending []*storagev1.StorageClass
 }
 
 // persistentVolumes lists the PersistentVolumes once, for the members they pin
@@ -124,9 +130,19 @@ func (s *haTopologyScan) pinOf(ctx context.Context, client kubernetes.Interface,
 	claims map[string]*corev1.PersistentVolumeClaim, templates []corev1.PersistentVolumeClaim, member string) (
 	memberPin, bool) {
 	var hosts []string
+	var pending []*storagev1.StorageClass
 	for _, tpl := range templates {
 		pvc := claims[tpl.Name+"-"+member]
 		if pvc == nil || pvc.Spec.VolumeName == "" {
+			// Still to be provisioned, from its claim's class or, before the
+			// claim exists, its template's.
+			name := tpl.Spec.StorageClassName
+			if pvc != nil {
+				name = pvc.Spec.StorageClassName
+			}
+			if sc, known := s.claimClass(ctx, client, name, nil); known && sc != nil {
+				pending = append(pending, sc)
+			}
 			continue
 		}
 		pv, ok := s.boundVolume(ctx, client, pvc)
@@ -140,20 +156,21 @@ func (s *haTopologyScan) pinOf(ctx context.Context, client kubernetes.Interface,
 	if len(hosts) == 0 {
 		return memberPin{}, false
 	}
-	pin := memberPin{member: member, host: hosts[0]}
-	for _, host := range hosts {
-		node := s.nodeNamed(host)
-		if node == "" {
-			node = host
-		}
-		pin.conflict = append(pin.conflict, node)
-	}
+	pin := memberPin{member: member, host: hosts[0], pending: pending}
 	if len(hosts) > 1 {
+		// Every bound volume must be on the node the member runs on, and a
+		// node carries one hostname label.
+		for _, host := range hosts {
+			node := host
+			if c := s.nodesNamed(host); len(c) > 0 {
+				node = c[0]
+			}
+			pin.conflict = append(pin.conflict, node)
+		}
 		return pin, true
 	}
-	pin.conflict = nil
-	if pin.node = s.nodeNamed(hosts[0]); pin.node != "" {
-		pin.zone = s.zoneOfNode(pin.node)
+	if pin.candidates = s.nodesNamed(hosts[0]); len(pin.candidates) > 0 {
+		pin.node = pin.candidates[0]
 	}
 	return pin, true
 }
@@ -219,16 +236,53 @@ func pinnedHostname(pv *corev1.PersistentVolume) string {
 	return host
 }
 
-// nodeNamed is the node whose kubernetes.io/hostname label is host, or ""
-// when no node carries it: a node named host with another hostname label
-// does not satisfy a volume that requires host.
-func (s *haTopologyScan) nodeNamed(host string) string {
+// nodesNamed are the nodes whose kubernetes.io/hostname label is host, none
+// when no node carries it: a node named host with another hostname label does
+// not satisfy a volume that requires host, and the label need not be unique.
+func (s *haTopologyScan) nodesNamed(host string) []string {
+	var out []string
 	for i := range s.nodes {
 		if s.nodes[i].Labels[corev1.LabelHostname] == host {
-			return s.nodes[i].Name
+			out = append(out, s.nodes[i].Name)
 		}
 	}
-	return ""
+	return out
+}
+
+// settlePin settles which node p is pinned to among the nodes that carry its
+// hostname: the one of them the service can run on, or the first when none
+// is. ok is false when more than one is eligible, so the member is not held
+// to a single node.
+func (s *haTopologyScan) settlePin(p memberPin, eligible []*corev1.Node) (memberPin, bool) {
+	if len(p.candidates) > 1 {
+		var usable []string
+		for _, c := range p.candidates {
+			if slices.ContainsFunc(eligible, func(n *corev1.Node) bool { return n.Name == c }) {
+				usable = append(usable, c)
+			}
+		}
+		switch len(usable) {
+		case 0:
+		case 1:
+			p.node = usable[0]
+		default:
+			return p, false
+		}
+	}
+	if p.node != "" {
+		p.zone = s.zoneOfNode(p.node)
+	}
+	return p, true
+}
+
+// nodeObject is the node named name, nil when it is not in the cluster.
+func (s *haTopologyScan) nodeObject(name string) *corev1.Node {
+	for i := range s.nodes {
+		if s.nodes[i].Name == name {
+			return &s.nodes[i]
+		}
+	}
+	return nil
 }
 
 // zoneOfNode is the zone label of the node named name, "" when it has none or
@@ -256,6 +310,26 @@ func (s *haTopologyScan) judgePins(svc haWorkloadPlacement, pins []memberPin, el
 	short := false
 	byNode, unresolved := map[string][]string{}, map[string][]string{}
 	var placeable []memberPin
+	var settled []memberPin
+	for _, p := range pins {
+		if p, held := s.settlePin(p, eligible); held {
+			settled = append(settled, p)
+		}
+	}
+	pins = settled
+	for _, p := range pins {
+		if node := s.nodeObject(p.node); node != nil && len(p.conflict) == 0 {
+			for _, sc := range p.pending {
+				if len(sc.AllowedTopologies) > 0 && !topologyAdmits(sc.AllowedTopologies, node) {
+					s.finding(haFailsEnforced, haPinnedAdvice, "%s: a node-local volume pins member %s to node %s, "+
+						"but its claim still to be provisioned uses StorageClass %s, whose allowedTopologies do not "+
+						"admit that node, so it cannot run on any node; %s", svc.name, p.member, p.node, sc.Name,
+						s.mode.asks(haFailsEnforced, "every member on a node it can run on"))
+					short = true
+				}
+			}
+		}
+	}
 	for _, p := range pins {
 		switch {
 		case len(p.conflict) > 0:

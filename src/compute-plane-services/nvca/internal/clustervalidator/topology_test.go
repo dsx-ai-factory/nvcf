@@ -818,6 +818,28 @@ func TestCheckHATopology_AllowedTopologies(t *testing.T) {
 		requireRow(t, runTopologyWith(t, client, HAModeEnforced, true), rowPass)
 	})
 
+	// A claim template that names its own class is judged by that class,
+	// not the stack's: a one-zone class fails it, an unrestricted one does
+	// not.
+	for _, zones := range [][]string{{"zone-a"}, nil} {
+		nats := claimed(natsSet(corev1.PodSpec{}), 3)
+		own := "nats-data"
+		nats.Spec.VolumeClaimTemplates[0].Spec.StorageClassName = &own
+		class := bindingClass(own, bindingMode(storagev1.VolumeBindingWaitForFirstConsumer), false)
+		if zones != nil {
+			class.AllowedTopologies = []corev1.TopologySelectorTerm{{MatchLabelExpressions: []corev1.
+				TopologySelectorLabelRequirement{{Key: corev1.LabelTopologyZone, Values: zones}}}}
+		}
+		s, log := runTopologyLogged(t, HAModeEnforced, true, append(threeZones(3), nats,
+			openBaoSet(corev1.PodSpec{}), cassandraSet(corev1.PodSpec{}), delayedDefault(), class)...)
+		if zones != nil {
+			requireRow(t, s, rowFail)
+			assert.Contains(t, log, "nats-system/nats: StorageClass nats-data provisions volumes only in zone(s) zone-a")
+		} else {
+			requireRow(t, s, rowPass)
+		}
+	}
+
 	// When the classes cannot be listed, whether the named class is the
 	// default is unknown: the row is unknown, not judged against it.
 	t.Run("named default, classes unlisted", func(t *testing.T) {
