@@ -32,6 +32,7 @@ import (
 	authenticationv1 "k8s.io/api/authentication/v1"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -42,6 +43,7 @@ import (
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/featureflag"
 	featureflagmock "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/featureflag/mock"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/miniservice"
+	nvcatypes "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/types"
 )
 
 func TestHelmMiniServiceValWebhookHandler_Handle(t *testing.T) {
@@ -685,4 +687,58 @@ func TestValidateContainerLimits_DisallowedResource(t *testing.T) {
 	assert.Empty(t, warns)
 	require.Len(t, errs, 1)
 	assert.Contains(t, errs[0].Error(), "non-zero disallowed resources")
+}
+
+func TestHelmMiniServiceValWebhookHandler_ReservedObjects(t *testing.T) {
+	handler := newHelmMiniServiceValWebhookHandler(&featureflagmock.Fetcher{})
+	instanceUser := authenticationv1.UserInfo{Username: miniservice.InstanceServiceAccountUsername("sr-test")}
+
+	tests := []struct {
+		name        string
+		op          admissionv1.Operation
+		kind        string
+		obj         client.Object
+		wantAllowed bool
+	}{
+		{"update metadata ConfigMap", admissionv1.Update, "ConfigMap",
+			&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: nvcatypes.MiniserviceMetadataConfigMapName, Namespace: "sr-test"}}, false},
+		{"create metadata ConfigMap", admissionv1.Create, "ConfigMap",
+			&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: nvcatypes.MiniserviceMetadataConfigMapName, Namespace: "sr-test"}}, false},
+		{"update default trust bundle ConfigMap", admissionv1.Update, "ConfigMap",
+			&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "nvcf-transport-trust-bundle", Namespace: "sr-test"}}, false},
+		{"update legacy instance ServiceAccount", admissionv1.Update, "ServiceAccount",
+			&corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{
+				Name: miniservice.HelmChartInstanceServiceAccountName, Namespace: "sr-test",
+			}}, false},
+		{"update instance ServiceAccount", admissionv1.Update, "ServiceAccount",
+			&corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: miniservice.InstanceServiceAccountName, Namespace: "sr-test"}}, false},
+		{"update chart ConfigMap", admissionv1.Update, "ConfigMap",
+			&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "chart-config", Namespace: "sr-test"}}, true},
+		{"create chart ServiceAccount", admissionv1.Create, "ServiceAccount",
+			&corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: "chart-sa", Namespace: "sr-test"}}, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			raw := encodeObject(t, tt.obj)
+			req := admissionv1.AdmissionRequest{
+				Operation: tt.op,
+				Kind:      metav1.GroupVersionKind{Group: "", Version: "v1", Kind: tt.kind},
+				UserInfo:  instanceUser,
+				Object:    runtime.RawExtension{Raw: raw},
+			}
+			if tt.op == admissionv1.Update {
+				req.OldObject = runtime.RawExtension{Raw: raw}
+			}
+			resp := handler.Handle(context.Background(), admission.Request{AdmissionRequest: req})
+			assert.Equal(t, tt.wantAllowed, resp.Allowed, resp.Result)
+		})
+	}
+}
+
+func TestValidateNotReservedObject_RBAC(t *testing.T) {
+	for _, name := range []string{miniservice.InstanceServiceAccountName, miniservice.HelmChartInstanceServiceAccountName} {
+		assert.Error(t, validateNotReservedObject(&rbacv1.Role{ObjectMeta: metav1.ObjectMeta{Name: name}}))
+		assert.Error(t, validateNotReservedObject(&rbacv1.RoleBinding{ObjectMeta: metav1.ObjectMeta{Name: name}}))
+	}
+	assert.NoError(t, validateNotReservedObject(&rbacv1.Role{ObjectMeta: metav1.ObjectMeta{Name: "chart-role"}}))
 }
