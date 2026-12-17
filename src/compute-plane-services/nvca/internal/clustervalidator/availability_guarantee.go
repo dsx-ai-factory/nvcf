@@ -461,6 +461,7 @@ func (g *haGuarantee) judgeReplicaSafe(f *haFound) {
 	g.judgeStrategy(f, r.want)
 	g.judgeRendered(f)
 	g.judgeCoverage(f)
+	g.judgeHeldReplicas(f)
 	g.judgeObserved(f, "replicas")
 }
 
@@ -909,6 +910,39 @@ func (g *haGuarantee) judgeZoneConfinement(f *haFound, unit string) {
 	}
 	if f.w.tier == haQuorum {
 		g.judgeZoneSkew(f, perZone)
+	}
+}
+
+// judgeHeldReplicas reports a Deployment held on Ready replicas whose own
+// placement rules are weaker than the template renders: paused, or past its
+// progress deadline, nothing replaces them, so the mode's placement is not
+// in effect. A rollout in progress is tolerated, as its new replicas carry
+// the template's rules.
+func (g *haGuarantee) judgeHeldReplicas(f *haFound) {
+	if f.deploy == nil || !f.podsRead {
+		return
+	}
+	why := deploymentHeldBack(f.deploy, func(d *appsv1.Deployment) bool {
+		return deploymentReadiness(d, g.dates).rolling
+	})
+	if why == "" {
+		return
+	}
+	var lacks []string
+	lacking := map[string][]string{}
+	for _, p := range f.ready {
+		if missing := lackedPlacement(f, p); len(missing) > 0 {
+			terms := joinAnd(missing)
+			if _, seen := lacking[terms]; !seen {
+				lacks = append(lacks, terms)
+			}
+			lacking[terms] = append(lacking[terms], p.Name)
+		}
+	}
+	for _, terms := range lacks {
+		g.find(haFailsEnforced, haPlacementAdvice, "%s: Ready replicas %s lack %s its template renders, and are "+
+			"not replaced because %s; %s", f.ref, joinAnd(lacking[terms]), terms, why,
+			g.mode.asks(haFailsEnforced, "that placement in effect on every replica"))
 	}
 }
 

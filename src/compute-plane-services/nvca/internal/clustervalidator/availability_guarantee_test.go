@@ -1421,3 +1421,66 @@ func TestCheckHAGuarantee_RulesMustCoverEveryMember(t *testing.T) {
 	state, log = setup("green", "green").run(t, false, nil)
 	haOutcome(t, "one track", state, log, true, nil, nil)
 }
+
+// A Deployment held on Ready replicas whose own rules are weaker than its
+// template's, as a paused rollout leaves them, does not have the mode's
+// placement in effect. A rollout in progress is tolerated.
+func TestCheckHAGuarantee_HeldDeploymentOnWeakerReplicas(t *testing.T) {
+	setup := func(held func(*appsv1.Deployment)) *haFixture {
+		f := newHAFixture(t, HAModeEnforced)
+		held(f.deploys["reval"])
+		for _, p := range f.pods["reval"] {
+			p.Spec.Affinity, p.Spec.TopologySpreadConstraints = nil, nil
+		}
+		return f
+	}
+	state, log := setup(func(d *appsv1.Deployment) { d.Spec.Paused = true }).run(t, false, nil)
+	haOutcome(t, "paused", state, log, false, []string{"nvcf/reval: Ready replicas reval-abc12-0 and reval-abc12-1 " +
+		"lack the required hostname pod anti-affinity and the DoNotSchedule zone spread of maxSkew 1 its template " +
+		"renders, and are not replaced because it is paused"}, nil)
+
+	_, log = setup(func(d *appsv1.Deployment) {
+		deadline := int32(600)
+		d.Spec.ProgressDeadlineSeconds = &deadline
+		d.Status.UpdatedReplicas = 0
+		d.Status.Conditions = []appsv1.DeploymentCondition{{Type: appsv1.DeploymentProgressing,
+			Status: corev1.ConditionTrue, Reason: "ReplicaSetUpdated"}}
+	}).run(t, false, nil)
+	assert.NotContains(t, log, "are not replaced because", "a rollout in progress is tolerated")
+}
+
+// The scheduler keeps a pod off a node any one of its required terms finds a
+// pod on, so terms that each select one group cover every member together.
+// A single term that selects one group leaves the other out.
+func TestCheckHAGuarantee_RequiredTermsCoverTogether(t *testing.T) {
+	setup := func(tracks ...string) *haFixture {
+		f := newHAFixture(t, HAModeEnforced)
+		tpl := f.template("reval")
+		tpl.Labels["track"] = "green"
+		base := tpl.Spec.Affinity.PodAntiAffinity.RequiredDuringSchedulingIgnoredDuringExecution[0]
+		var terms []corev1.PodAffinityTerm
+		for _, track := range tracks {
+			term := *base.DeepCopy()
+			term.LabelSelector.MatchLabels["track"] = track
+			terms = append(terms, term)
+		}
+		tpl.Spec.Affinity.PodAntiAffinity.RequiredDuringSchedulingIgnoredDuringExecution = terms
+		// Three replicas, so a member has peers in both groups.
+		three := int32(3)
+		d := f.deploys["reval"]
+		d.Spec.Replicas, d.Status.Replicas, d.Status.ReadyReplicas, d.Status.UpdatedReplicas = &three, 3, 3, 3
+		extra := f.pods["reval"][0].DeepCopy()
+		extra.Name, extra.Spec.NodeName = "reval-abc12-2", "node-c"
+		f.pods["reval"] = append(f.pods["reval"], extra)
+		for i, p := range f.pods["reval"] {
+			p.Labels["track"] = []string{"blue", "blue", "green"}[i]
+			p.Spec.Affinity = tpl.Spec.Affinity.DeepCopy()
+		}
+		return f
+	}
+	state, log := setup("blue", "green").run(t, false, nil)
+	haOutcome(t, "a term for each group", state, log, true, nil, nil)
+	_, log = setup("green").run(t, false, nil)
+	assert.Contains(t, log, "the hostname pod anti-affinity of member reval-abc12-2 does not select all of "+
+		"reval-abc12-0 and reval-abc12-1")
+}

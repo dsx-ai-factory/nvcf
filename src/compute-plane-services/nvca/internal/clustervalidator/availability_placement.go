@@ -197,48 +197,69 @@ func peerSelects(sel *metav1.LabelSelector, matchKeys, mismatchKeys []string, p,
 }
 
 // coveringSeparation is how firmly p's own placement rules keep it apart from
-// every one of peers, read with peerSelects: by hostname, a required pod
-// anti-affinity term that selects them all is hard, a preferred one or a
-// hostname spread soft; by zone, a DoNotSchedule spread of maxSkew 1 that
-// selects them all is hard, any other zone spread that does soft.
+// every one of peers, read with peerSelects. By hostname the scheduler keeps p
+// off a node any one of its required pod anti-affinity terms finds a pod on,
+// so its required terms are hard when each peer is selected by one of them;
+// with its preferred terms and hostname spreads too, soft. By zone a spread
+// counts only the pods it selects, so one DoNotSchedule spread of maxSkew 1
+// that selects them all is hard, any other zone spread that does soft.
 func coveringSeparation(p *corev1.Pod, peers []*corev1.Pod) (host, zone separation) {
-	all := func(sel *metav1.LabelSelector, match, mismatch []string) bool {
+	term := func(t *corev1.PodAffinityTerm, q *corev1.Pod) bool {
+		return t.TopologyKey == corev1.LabelHostname && termCoversNamespace(p.Namespace, t) &&
+			peerSelects(t.LabelSelector, t.MatchLabelKeys, t.MismatchLabelKeys, p, q)
+	}
+	var required, preferred []*corev1.PodAffinityTerm
+	if a := p.Spec.Affinity; a != nil && a.PodAntiAffinity != nil {
+		for i := range a.PodAntiAffinity.RequiredDuringSchedulingIgnoredDuringExecution {
+			required = append(required, &a.PodAntiAffinity.RequiredDuringSchedulingIgnoredDuringExecution[i])
+		}
+		for i := range a.PodAntiAffinity.PreferredDuringSchedulingIgnoredDuringExecution {
+			preferred = append(preferred, &a.PodAntiAffinity.PreferredDuringSchedulingIgnoredDuringExecution[i].
+				PodAffinityTerm)
+		}
+	}
+	var hostSpreads []*corev1.TopologySpreadConstraint
+	for i := range p.Spec.TopologySpreadConstraints {
+		if c := &p.Spec.TopologySpreadConstraints[i]; c.TopologyKey == corev1.LabelHostname {
+			hostSpreads = append(hostSpreads, c)
+		}
+	}
+	// each reports whether every peer is selected by one of the rules ok
+	// reads.
+	each := func(ok func(q *corev1.Pod) bool) bool {
 		for _, q := range peers {
-			if !peerSelects(sel, match, mismatch, p, q) {
+			if !ok(q) {
 				return false
 			}
 		}
 		return true
 	}
-	term := func(t *corev1.PodAffinityTerm) bool {
-		return t.TopologyKey == corev1.LabelHostname && termCoversNamespace(p.Namespace, t) &&
-			all(t.LabelSelector, t.MatchLabelKeys, t.MismatchLabelKeys)
+	byRequired := func(q *corev1.Pod) bool {
+		return slices.ContainsFunc(required, func(t *corev1.PodAffinityTerm) bool { return term(t, q) })
 	}
-	if a := p.Spec.Affinity; a != nil && a.PodAntiAffinity != nil {
-		for i := range a.PodAntiAffinity.RequiredDuringSchedulingIgnoredDuringExecution {
-			if term(&a.PodAntiAffinity.RequiredDuringSchedulingIgnoredDuringExecution[i]) {
-				host = separationHard
-			}
-		}
-		for i := range a.PodAntiAffinity.PreferredDuringSchedulingIgnoredDuringExecution {
-			if host == separationNone && term(&a.PodAntiAffinity.PreferredDuringSchedulingIgnoredDuringExecution[i].
-				PodAffinityTerm) {
-				host = separationSoft
-			}
-		}
+	switch {
+	case len(required) > 0 && each(byRequired):
+		host = separationHard
+	case each(func(q *corev1.Pod) bool {
+		return byRequired(q) ||
+			slices.ContainsFunc(preferred, func(t *corev1.PodAffinityTerm) bool { return term(t, q) }) ||
+			slices.ContainsFunc(hostSpreads, func(c *corev1.TopologySpreadConstraint) bool {
+				return peerSelects(c.LabelSelector, c.MatchLabelKeys, nil, p, q)
+			})
+	}) && (len(required)+len(preferred)+len(hostSpreads) > 0):
+		host = separationSoft
 	}
 	for i := range p.Spec.TopologySpreadConstraints {
 		c := &p.Spec.TopologySpreadConstraints[i]
-		if !all(c.LabelSelector, c.MatchLabelKeys, nil) {
+		if c.TopologyKey != corev1.LabelTopologyZone || !each(func(q *corev1.Pod) bool {
+			return peerSelects(c.LabelSelector, c.MatchLabelKeys, nil, p, q)
+		}) {
 			continue
 		}
 		switch {
-		case c.TopologyKey == corev1.LabelHostname && host == separationNone:
-			host = separationSoft
-		case c.TopologyKey == corev1.LabelTopologyZone && c.WhenUnsatisfiable == corev1.DoNotSchedule &&
-			c.MaxSkew <= 1:
+		case c.WhenUnsatisfiable == corev1.DoNotSchedule && c.MaxSkew <= 1:
 			zone = separationHard
-		case c.TopologyKey == corev1.LabelTopologyZone && zone == separationNone:
+		case zone == separationNone:
 			zone = separationSoft
 		}
 	}
