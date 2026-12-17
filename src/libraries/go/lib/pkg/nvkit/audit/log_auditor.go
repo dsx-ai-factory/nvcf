@@ -60,8 +60,8 @@ func NewJSONAuditor(w io.Writer) Auditor {
 	cfg.EncodeTime = func(t time.Time, enc zapcore.PrimitiveArrayEncoder) {
 		zapcore.ISO8601TimeEncoder(t.UTC(), enc)
 	}
-	sink := zapcore.Lock(zapcore.AddSync(w))
-	core := zapcore.NewCore(zapcore.NewJSONEncoder(cfg), sink, zapcore.InfoLevel)
+	logSyncer := zapcore.Lock(zapcore.AddSync(w))
+	core := zapcore.NewCore(zapcore.NewJSONEncoder(cfg), logSyncer, zapcore.InfoLevel)
 	return &logAuditor{logger: zap.New(core)}
 }
 
