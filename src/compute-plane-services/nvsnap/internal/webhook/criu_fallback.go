@@ -42,6 +42,9 @@ const (
 	// than one major. The gpushare library is left out too: nothing is
 	// captured with it.
 	FallbackDriver = "driver"
+	// FallbackScope starts without a seed when admission cannot read
+	// the namespace to identify its capture or a previous refusal.
+	FallbackScope = "scope-unavailable"
 	// FallbackNSCold is the reason of a GPU pod that namespace capture
 	// admitted cold although its function version has a record (refused,
 	// blocked, no session, or left out of a restore): it gets the cold
@@ -80,7 +83,7 @@ const (
 // pod's rank to seed it from.
 type CRIUFallback struct {
 	// Reason is the group record state (failed, restore-failed or
-	// gpushare-failed), or FallbackDriver.
+	// gpushare-failed), FallbackDriver, or FallbackScope.
 	Reason string
 	// Capture is the complete cachedir capture of the pod's rank, a
 	// directory of the checkpoint directory; "" for none yet.
