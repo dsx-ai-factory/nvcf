@@ -135,7 +135,7 @@ func TestRecordCRIUCapture_FirstCaptureOfAHashWins(t *testing.T) {
 func TestRecordCRIUCapture_RecordsTheTenantScope(t *testing.T) {
 	const hash = "5c0be5c0be5c0be5c0be5c0be5c0be5c0be5c0be5c0be5c0be5c0be5c0be5c0"
 	ctx, log := context.Background(), logrus.NewEntry(logrus.New())
-	labelled := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "scope-fv-ns", Labels: map[string]string{"function-version-id": "fv-1"}}}
+	labelled := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "scope-fv-ns", UID: "live", Labels: map[string]string{"function-version-id": "fv-1", "owner": "one"}}}
 	plain := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "scope-plain-ns"}}
 	for ns, want := range map[string]string{"scope-fv-ns": "function-version/fv-1", "scope-plain-ns": "namespace/scope-plain-ns"} {
 		local, err := checkpointstore.NewLocal(t.TempDir())
@@ -143,15 +143,41 @@ func TestRecordCRIUCapture_RecordsTheTenantScope(t *testing.T) {
 			t.Fatal(err)
 		}
 		cm := checkpointstore.NewConfigMapBackend(local, fake.NewSimpleClientset(), "nvsnap-system", logrus.New())
-		pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "p", Namespace: ns}}
-		a := &Agent{captureBackend: cm, kubeClient: fake.NewSimpleClientset(labelled, plain, pod), log: logrus.New(), config: Config{NodeName: "n1"}}
-		a.recordCRIUCapture(ctx, hash, "5c0b__1", CheckpointRequest{Namespace: ns, PodName: "p"}, "img", false, log)
+		pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "p", Namespace: ns, UID: "source"}}
+		kube := fake.NewSimpleClientset(labelled, plain, pod)
+		a := &Agent{captureBackend: cm, kubeClient: kube, log: logrus.New(), config: Config{NodeName: "n1"}}
+		if ns == labelled.Name {
+			a.config.TenantLabel = "owner"
+		}
+		req := CheckpointRequest{Namespace: ns, PodName: "p", SourcePodUID: string(pod.UID)}
+		l2 := a.recordCRIUCapture(ctx, hash, "5c0b__1", req, "img", false, log)
 		got, err := cm.Stat(ctx, hash)
 		if err != nil {
 			t.Fatal(err)
 		}
 		if got.SourcePodMeta[checkpointstore.CRIUScopeMetaKey] != want {
 			t.Errorf("%s: recorded scope %q, want %q", ns, got.SourcePodMeta[checkpointstore.CRIUScopeMetaKey], want)
+		}
+		if ns == labelled.Name && got.SourcePodMeta[checkpointstore.SourceTenantMetaKey] != "tenant:owner=one" {
+			t.Errorf("missing recorded tenant: %+v", got.SourcePodMeta)
+		}
+		if l2[checkpointstore.CRIUScopeMetaKey] != want || l2[checkpointstore.SourceTenantMetaKey] != got.SourcePodMeta[checkpointstore.SourceTenantMetaKey] {
+			t.Errorf("L2 scope differs: %v", l2)
+		}
+		reads := 0
+		for _, action := range kube.Actions() {
+			if action.Matches("get", "namespaces") {
+				reads++
+			}
+		}
+		if reads != 1 {
+			t.Errorf("scope and tenant should come from one namespace read, got %d", reads)
+		}
+		if ns == labelled.Name {
+			req.SourcePodUID = "prior"
+			if other := a.recordCRIUCapture(ctx, hash, "5c0b__1", req, "img", false, log); other != nil {
+				t.Errorf("used the replacement pod's tenant: %v", other)
+			}
 		}
 	}
 

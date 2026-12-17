@@ -19,6 +19,7 @@ package server
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -27,6 +28,9 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/checkpointstore"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/db"
@@ -66,8 +70,17 @@ func postLookup(t *testing.T, s *Server, body any) *httptest.ResponseRecorder {
 	return rr
 }
 
+func addLookupDestination(t *testing.T, s *Server, ns string) {
+	t.Helper()
+	dest := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns, UID: "live"}}
+	if _, err := s.kubeClient.CoreV1().Namespaces().Create(t.Context(), dest, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestLookupCheckpoint_HappyPath(t *testing.T) {
 	s := newTestServerWithCatalog(t)
+	addLookupDestination(t, s, "ns1")
 	seedLookupRow(t, s, "ck-match", db.Checkpoint{
 		Hash:          "85ec4d75",
 		ImageRef:      "nvcr.io/foo:1.2",
@@ -141,6 +154,7 @@ func TestLookupCheckpoint_InvalidJSON(t *testing.T) {
 
 func TestLookupCheckpoint_FreshestFirst(t *testing.T) {
 	s := newTestServerWithCatalog(t)
+	addLookupDestination(t, s, "ns1")
 
 	older := time.Now().UTC().Add(-2 * time.Hour)
 	newer := time.Now().UTC().Add(-30 * time.Minute)
@@ -168,6 +182,7 @@ func TestLookupCheckpoint_FreshestFirst(t *testing.T) {
 // nvsnap.io/restore-from annotation).
 func TestLookupCheckpoint_RowsWithoutHashExcluded(t *testing.T) {
 	s := newTestServerWithCatalog(t)
+	addLookupDestination(t, s, "ns1")
 
 	seedLookupRow(t, s, "ck-good", db.Checkpoint{
 		Hash: "hash-real", ImageRef: "nvcr.io/foo:1.2",
@@ -190,6 +205,7 @@ func TestLookupCheckpoint_RowsWithoutHashExcluded(t *testing.T) {
 // handler mismatches that pure DB tests would miss.
 func TestRegister_Then_Lookup_RoundTrip(t *testing.T) {
 	s := newTestServerWithCatalog(t)
+	addLookupDestination(t, s, "nvcf-backend")
 
 	regBody, _ := json.Marshal(registerCheckpointRequest{
 		CheckpointID:      "ck-rt",
@@ -257,6 +273,7 @@ func registerForTest(t *testing.T, s *Server, req registerCheckpointRequest) *ht
 // lookup never returns it.
 func TestLookup_SkipsInstanceCaptureRanks(t *testing.T) {
 	s := newTestServerWithCatalog(t)
+	addLookupDestination(t, s, "fn")
 	base := registerCheckpointRequest{Namespace: "fn", PodName: "kimi-0", NodeName: "n1", ImageRef: "nvcr.io/foo:1.2"}
 	rank := base
 	rank.CheckpointID, rank.Hash, rank.WorkloadType = "ck-rank0", "aaaa", checkpointstore.InstanceCaptureWorkloadType
@@ -289,9 +306,13 @@ func TestRegister_ReturnsCanonicalID(t *testing.T) {
 
 func TestLookupFiltersBeforeLimit(t *testing.T) {
 	s := newTestServerWithCatalog(t)
+	addLookupDestination(t, s, "here")
 	now := time.Now()
-	for i, ns := range []string{"here", "elsewhere"} {
-		seedLookupRow(t, s, ns, db.Checkpoint{Namespace: ns, Hash: ns, ImageRef: "model", CreatedAt: now.Add(time.Duration(i) * time.Hour)})
+	seedLookupRow(t, s, "here", db.Checkpoint{Namespace: "here", Hash: "here", ImageRef: "model", CreatedAt: now})
+	// More than one page of recent foreign rows must not hide the match.
+	for i := 1; i <= 101; i++ {
+		hash := fmt.Sprintf("%064x", i)
+		seedLookupRow(t, s, hash, db.Checkpoint{Namespace: "elsewhere", Hash: hash, ImageRef: "model", CreatedAt: now.Add(time.Duration(i) * time.Hour)})
 	}
 	rr := postLookup(t, s, map[string]any{"namespace": "here", "imageRef": "model", "limit": 1})
 	var result lookupCheckpointResponse
@@ -384,4 +405,149 @@ func TestWarmHashRequiresCurrentNamespace(t *testing.T) {
 	check("fn", http.StatusOK)
 	s.kubeClient = nil
 	check("fn", http.StatusServiceUnavailable)
+}
+
+// The source of a capture may be gone by the time a new deployment is
+// admitted. Neither the old namespace's labels nor the source row's
+// namespace can establish the new deployment's authority.
+func TestWarmLookupAcrossDeployments(t *testing.T) {
+	for _, tc := range []struct {
+		name, method, tenant, function string
+		allow                          bool
+	}{
+		{"same function", "cachedir", "", "fv", true},
+		{"same function CRIU", "criu", "", "fv", true},
+		{"another function CRIU", "criu", "", "other", false},
+		{"tenant not recorded CRIU", "criu", "tenant", "fv", false},
+		{"same tenant CRIU", "criu", "tenant", "fv", true},
+		{"another tenant CRIU", "criu", "other", "fv", false},
+		{"another function", "rootfs", "", "other", false},
+		{"another tenant", "cachedir", "other", "fv", false},
+		{"shared tenant", "rootfs", "tenant", "other", true},
+		{"unrecorded scope", "unknown", "", "fv", false},
+		{"missing manifest", "missing", "", "fv", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			s := newTestServerWithCatalog(t)
+			s.config.TenantLabel = "tenant"
+			source := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "sr-old", UID: "old", Labels: map[string]string{"function-version-id": "fv"}}}
+			if tc.tenant != "" {
+				source.Labels["tenant"] = "tenant"
+			}
+			target := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "sr-new", UID: "new", Labels: map[string]string{"FUNCTION_VERSION_ID": tc.function, "tenant": tc.tenant}}}
+			for _, ns := range []*corev1.Namespace{source, target} {
+				if _, err := s.kubeClient.CoreV1().Namespaces().Create(ctx, ns, metav1.CreateOptions{}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			hash := strings.Repeat("a", 64)
+			seedLookupRow(t, s, hash, db.Checkpoint{Namespace: source.Name, Hash: hash, ImageRef: "image"})
+			man := checkpointstore.Manifest{CaptureMethod: tc.method, Hash: hash, SourcePodMeta: map[string]string{"namespace": source.Name}}
+			switch tc.method {
+			case "cachedir", "rootfs":
+				checkpointstore.NewFilesystemScope(source, "tenant").Stamp(man.SourcePodMeta)
+			case "criu":
+				man.SourcePodMeta[checkpointstore.CRIUScopeMetaKey] = "function-version/fv"
+				if tc.name != "tenant not recorded CRIU" && tc.tenant != "" {
+					man.SourcePodMeta[checkpointstore.SourceTenantMetaKey] = "tenant:tenant=tenant"
+				}
+			}
+			if tc.method != "missing" {
+				cm := newCaptureCM(hash)
+				cm.Name = checkpointstore.CMNameFor(hash)
+				body, _ := json.Marshal(man)
+				cm.Data[checkpointstore.CMDataKey] = string(body)
+				if _, err := s.kubeClient.CoreV1().ConfigMaps(cm.Namespace).Create(ctx, cm, metav1.CreateOptions{}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for _, gone := range []bool{false, true} {
+				if gone {
+					if err := s.kubeClient.CoreV1().Namespaces().Delete(ctx, source.Name, metav1.DeleteOptions{}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				w := httptest.NewRecorder()
+				s.router.ServeHTTP(w, httptest.NewRequestWithContext(ctx, http.MethodGet, "/api/v1/checkpoints/"+hash+"?forRestore=true&namespace="+target.Name, http.NoBody))
+				resp := postLookup(t, s, lookupCheckpointRequest{Namespace: target.Name, ImageRef: "image", Limit: 1})
+				var result lookupCheckpointResponse
+				if err := json.Unmarshal(resp.Body.Bytes(), &result); err != nil || resp.Code != http.StatusOK {
+					t.Fatalf("lookup failed: %s", resp.Body)
+				}
+				if !tc.allow {
+					if w.Code != http.StatusNotFound || len(result.Matches) != 0 {
+						t.Errorf("unverified destination accepted (source gone=%t): %s %s", gone, w.Body, resp.Body)
+					}
+					continue
+				}
+				var exact struct {
+					Namespace, Hash string
+					RestoreEligible bool
+				}
+				if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &exact) != nil ||
+					exact.Namespace != target.Name || !exact.RestoreEligible || exact.Hash != hash ||
+					len(result.Matches) != 1 || result.Matches[0].Hash != hash || result.Matches[0].Namespace != target.Name {
+					t.Errorf("authorized destination refused (source gone=%t): %s %s", gone, w.Body, resp.Body)
+				}
+			}
+		})
+	}
+}
+
+func TestLookupCommonImageBatchesManifests(t *testing.T) {
+	ctx := t.Context()
+	s := newTestServerWithCatalog(t)
+	kube := fake.NewSimpleClientset(&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
+		Name: "sr-new", UID: "new", Labels: map[string]string{"function-version-id": "f"},
+	}})
+	s.kubeClient = kube
+	now := time.Now()
+	for i := range 40 {
+		h := fmt.Sprintf("%032x%032x", i, i)
+		source := checkpointstore.FilesystemScope{Namespace: "old", UID: "old", Function: "another"}
+		if i <= 3 {
+			source.Function = "f"
+		}
+		if i == 2 {
+			source.Namespace = "sr-new" // same name, old UID
+		}
+		seedLookupRow(t, s, h, db.Checkpoint{Namespace: source.Namespace, Hash: h, ImageRef: "shared", CreatedAt: now.Add(time.Duration(i) * time.Second)})
+		man := checkpointstore.Manifest{CaptureMethod: "rootfs", Hash: h, SourcePodMeta: map[string]string{}}
+		source.Stamp(man.SourcePodMeta)
+		cm := newCaptureCM(h)
+		cm.Name = checkpointstore.CMNameFor(h)
+		cm.Labels[checkpointstore.CMLabelShortHash] = checkpointstore.ShortHash(h)
+		switch i {
+		case 1:
+			cm.Annotations[checkpointstore.CMRetiring] = "true"
+		case 2:
+			cm.Labels = nil // a list omission must not count as NotFound
+		case 3:
+			cm.Name = "spoof"
+		}
+		data, _ := json.Marshal(man)
+		cm.Data[checkpointstore.CMDataKey] = string(data)
+		if _, err := kube.CoreV1().ConfigMaps(cm.Namespace).Create(ctx, cm, metav1.CreateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	kube.ClearActions()
+	// A selector can produce an empty first page with a continuation.
+	first := true
+	kube.PrependReactor("list", "configmaps", func(k8stesting.Action) (bool, runtime.Object, error) {
+		if first {
+			first = false
+			return true, &corev1.ConfigMapList{ListMeta: metav1.ListMeta{Continue: "next"}}, nil
+		}
+		return false, nil, nil
+	})
+	rr := postLookup(t, s, lookupCheckpointRequest{Namespace: "sr-new", ImageRef: "shared", Limit: 1})
+	var resp lookupCheckpointResponse
+	if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil || len(resp.Matches) != 1 || resp.Matches[0].Hash != strings.Repeat("0", 64) {
+		t.Fatalf("wanted the one eligible capture, got %s", rr.Body)
+	}
+	if first || len(kube.Actions()) > 5 {
+		t.Errorf("expected batched manifest reads, got %d API reads", len(kube.Actions()))
+	}
 }

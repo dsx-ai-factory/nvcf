@@ -325,6 +325,7 @@ func (c K8sComputeBackend) lookupContentAddressedMatch(ctx context.Context, pod 
 
 	resp, err := c.nvsnapClient.LookupCheckpoints(lookupCtx, nvsnap.LookupRequest{
 		Namespace:   pod.Namespace,
+		Limit:       1, // Admission uses only the freshest authorized match.
 		ImageRef:    target.Image,
 		ModelID:     extractModelID(target),
 		EngineFlags: canonicalizeArgs(target.Args),

@@ -400,6 +400,9 @@ func TestLookupRequestShape(t *testing.T) {
 		[]string{"--port", "8000", "--model", "ignored-in-args", "--tp", "1"})
 	c.stampNvSnapAnnotations(context.Background(), pod, newReq("fv-1"), logrus.NewEntry(logrus.New()))
 
+	if fake.recordedRequest.Limit != 1 {
+		t.Errorf("admission needs one match, requested limit %d", fake.recordedRequest.Limit)
+	}
 	if fake.recordedRequest.ImageRef != "nvcr.io/foo:1.2" {
 		t.Errorf("ImageRef = %q", fake.recordedRequest.ImageRef)
 	}

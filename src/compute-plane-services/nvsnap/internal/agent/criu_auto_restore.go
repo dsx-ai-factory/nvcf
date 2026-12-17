@@ -16,6 +16,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os/exec"
 	"strconv"
 	"sync"
@@ -794,12 +795,17 @@ func (c *criuAutoRestorer) Blocked(ctx context.Context, id string) bool {
 // recordCRIUCapture makes a CRIU checkpoint findable by its hash: the
 // webhook reads capture records to decide how a pod with
 // nvsnap.io/restore-from restores. The checkpoint stays where it is; only
-// the record is written.
-func (a *Agent) recordCRIUCapture(ctx context.Context, hash, checkpointID string, req CheckpointRequest, image string, gpushare bool, log *logrus.Entry) {
+// the record is written. Return the same scope for the L2 manifest.
+func (a *Agent) recordCRIUCapture(ctx context.Context, hash, checkpointID string, req CheckpointRequest, image string, gpushare bool, log *logrus.Entry) map[string]string {
+	scope, err := a.criuCaptureScope(ctx, req)
+	if err != nil {
+		log.WithError(err).Warn("CRIU capture not recorded: cannot read the namespace's tenant scope; pods restoring from it will start fresh")
+		return nil
+	}
 	r, ok := a.captureBackend.(checkpointstore.ManifestRecorder)
 	if !ok || hash == "" {
 		log.Debug("CRIU capture not recorded: no capture record store")
-		return
+		return scope
 	}
 	// The catalog is content-addressed: a later capture of the same hash
 	// keeps the first checkpoint's id. Keep the record on that checkpoint
@@ -809,15 +815,8 @@ func (a *Agent) recordCRIUCapture(ctx context.Context, hash, checkpointID string
 		if id := prev.SourcePodMeta["checkpoint_id"]; id != "" && id != checkpointID && prev.CaptureMethod == "criu" {
 			log.WithFields(logrus.Fields{"hash": checkpointstore.ShortHash(hash), "recorded": id, "new": checkpointID}).
 				Info("CRIU capture of an already recorded hash; restores keep using the recorded checkpoint")
-			return
+			return scope
 		}
-	}
-	// The restore admits only pods of the capture's tenant scope; without
-	// it recorded, no pod could restore this checkpoint.
-	scope, err := a.criuGroupScope(ctx, req.Namespace)
-	if err != nil {
-		log.WithError(err).Warn("CRIU capture not recorded: cannot read the namespace's tenant scope; pods restoring from it will start fresh")
-		return
 	}
 	m := checkpointstore.Manifest{
 		Hash:          hash,
@@ -826,9 +825,9 @@ func (a *Agent) recordCRIUCapture(ctx context.Context, hash, checkpointID string
 		SourcePodMeta: map[string]string{
 			"engine": "criu", "checkpoint_id": checkpointID,
 			"namespace": req.Namespace, "pod": req.PodName, "image": image, "node": a.config.NodeName,
-			checkpointstore.CRIUScopeMetaKey: scope,
 		},
 	}
+	maps.Copy(m.SourcePodMeta, scope)
 	if gpushare || a.podGPUShareMounted(ctx, req.Namespace, req.PodName, req.ContainerName) {
 		// The restore mounts the checkpoint's chunk store and the library.
 		// It must also when the pod had them mounted but its processes
@@ -852,7 +851,7 @@ func (a *Agent) recordCRIUCapture(ctx context.Context, hash, checkpointID string
 	pc, err := a.podProcessConfig(ctx, req.Namespace, req.PodName)
 	if err != nil {
 		log.WithError(err).Warn("CRIU capture not recorded: cannot read the pod's process configuration; pods restoring from it will start fresh")
-		return
+		return scope
 	}
 	if pc != "" {
 		// A pod restores from it only with the same process configuration
@@ -873,9 +872,10 @@ func (a *Agent) recordCRIUCapture(ctx context.Context, hash, checkpointID string
 	}
 	if err := r.RecordManifest(ctx, hash, m); err != nil {
 		log.WithError(err).Warn("CRIU capture not recorded; pods restoring from it will start fresh")
-		return
+		return scope
 	}
 	log.WithFields(logrus.Fields{"hash": checkpointstore.ShortHash(hash), "checkpoint": checkpointID}).Info("CRIU capture recorded for restore")
+	return scope
 }
 
 // writeLoneRestoreRecord and dropLoneRestoreRecord write and drop the

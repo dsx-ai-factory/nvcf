@@ -22,6 +22,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"os"
 	"os/exec"
@@ -1266,7 +1267,8 @@ func (a *Agent) Checkpoint(ctx context.Context, req CheckpointRequest) (_ *Check
 	// CatalogStateWriter — see l2_catalog_writer.go) is the source of
 	// truth for L2 progress, independent of CRD Phase or HTTP response
 	// timing.
-	a.recordCRIUCapture(ctx, catalog.Hash, checkpointID, req, containerInfo.Image, gpushareInfo != nil, log)
+	req.SourcePodUID = sourceUID
+	captureScope := a.recordCRIUCapture(ctx, catalog.Hash, checkpointID, req, containerInfo.Image, gpushareInfo != nil, log)
 	if a.l2Backend != nil {
 		hostDumpPath, hostPathErr := a.checkpointHostPath(checkpointDir)
 		if hostPathErr != nil {
@@ -1285,11 +1287,7 @@ func (a *Agent) Checkpoint(ctx context.Context, req CheckpointRequest) (_ *Check
 			}
 			// The same restore scope and instance marking as the capture
 			// record (recordCRIUCapture): the webhook may read either.
-			if scope, scopeErr := a.criuGroupScope(ctx, req.Namespace); scopeErr == nil {
-				podMeta[checkpointstore.CRIUScopeMetaKey] = scope
-			} else {
-				log.WithError(scopeErr).Warn("L2 record carries no tenant scope; pods cannot restore from it")
-			}
+			maps.Copy(podMeta, captureScope)
 			if req.CaptureID != "" {
 				podMeta[checkpointstore.InstanceCaptureMetaKey] = "true"
 			}

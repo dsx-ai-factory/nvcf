@@ -433,6 +433,10 @@ func TestStampWarmRequiresScopedHash(t *testing.T) {
 	for _, mode := range []string{"valid", "stale", "older server", "wrong hash", "wrong namespace", "fresh state"} {
 		t.Run(mode, func(t *testing.T) {
 			state := nvsnapFunctionStateUnstructured("fv-1", false, "stored", nvsnapv1alpha1.LocalCacheStateWarm)
+			// The previous deployment's namespace is only a hint for the
+			// recovery sweep. Probe the live deployment and preserve Warm
+			// when the server authorizes this destination.
+			state.SetAnnotations(map[string]string{"nvsnap.io/lookup-namespace": "sr-old"})
 			c := newHookTestBackend(t, state)
 			ctx := t.Context()
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -441,7 +445,7 @@ func TestStampWarmRequiresScopedHash(t *testing.T) {
 					http.NotFound(w, r)
 					return
 				}
-				if r.URL.Query().Get("namespace") != "fn" || r.URL.Query().Get("forRestore") != "true" {
+				if r.URL.Query().Get("namespace") != "sr-new" || r.URL.Query().Get("forRestore") != "true" {
 					t.Errorf("unscoped probe %v", r.URL)
 				}
 				switch mode {
@@ -458,18 +462,18 @@ func TestStampWarmRequiresScopedHash(t *testing.T) {
 				case "stale":
 					http.NotFound(w, r)
 				case "older server":
-					_, _ = w.Write([]byte(`{"namespace":"fn","hash":"stored"}`))
+					_, _ = w.Write([]byte(`{"namespace":"sr-new","hash":"stored"}`))
 				case "wrong hash":
-					_, _ = w.Write([]byte(`{"namespace":"fn","hash":"other","restoreEligible":true}`))
+					_, _ = w.Write([]byte(`{"namespace":"sr-new","hash":"other","restoreEligible":true}`))
 				case "wrong namespace":
 					_, _ = w.Write([]byte(`{"namespace":"other","hash":"stored","restoreEligible":true}`))
 				default:
-					_, _ = w.Write([]byte(`{"namespace":"fn","hash":"stored","restoreEligible":true}`))
+					_, _ = w.Write([]byte(`{"namespace":"sr-new","hash":"stored","restoreEligible":true}`))
 				}
 			}))
 			defer srv.Close()
 			c = c.withNvSnapClient(srv)
-			pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "fn"}}
+			pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "sr-new"}}
 			c.stampNvSnapAnnotations(ctx, pod, newReq("fv-1"), logrus.NewEntry(logrus.New()))
 			if (pod.Annotations[NvSnapRestoreFromAnnotation] == "stored") != (mode == "valid") || (pod.Annotations[NvSnapCheckpointOnWarmAnnotation] == "true") != (mode == "stale") {
 				t.Errorf("bad annotations %v", pod.Annotations)
@@ -485,6 +489,12 @@ func TestStampWarmRequiresScopedHash(t *testing.T) {
 			}
 			if mode == "fresh state" {
 				want = "new"
+			}
+			if mode == "valid" {
+				cache, _, _ := unstructured.NestedString(cur.Object, "status", "localCacheState")
+				if cache != string(nvsnapv1alpha1.LocalCacheStateWarm) || pod.Labels[NvSnapCaptureLabel] == "true" {
+					t.Errorf("redeployment triggered recapture: state=%q labels=%v", cache, pod.Labels)
+				}
 			}
 			if hash != want {
 				t.Errorf("CFS hash %q want %q", hash, want)

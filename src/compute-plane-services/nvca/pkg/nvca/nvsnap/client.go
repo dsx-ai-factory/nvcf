@@ -230,7 +230,8 @@ type LookupRequest struct {
 	Limit       int      `json:"limit,omitempty"`
 }
 
-// LookupMatch is one row of LookupResponse. Just enough for NVCA to
+// LookupMatch names the authorized destination namespace, which can
+// differ from the captured deployment. Just enough for NVCA to
 // decide "restore from this hash" — the rest of CatalogInfo (function
 // name, GPU type, etc.) is accessible via GetCheckpoint(id).
 type LookupMatch struct {
