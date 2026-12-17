@@ -138,6 +138,8 @@ type haTopologyScan struct {
 	admittedClass string
 	classesRead   bool
 	classesErr    error
+	// bindingJudged are the classes whose binding mode is judged.
+	bindingJudged map[string]bool
 
 	failures []string
 	advice   []string
@@ -636,18 +638,7 @@ func (s *haTopologyScan) judgeStorage(ctx context.Context, client kubernetes.Int
 		}
 		class = byName[admitted]
 	}
-	binding := storagev1.VolumeBindingImmediate
-	if class.VolumeBindingMode != nil {
-		binding = *class.VolumeBindingMode
-	}
-	if binding == storagev1.VolumeBindingWaitForFirstConsumer {
-		printSuccess(s.log, fmt.Sprintf("StorageClass %s binds volumes %s", class.Name, binding))
-	} else {
-		s.finding(haFailsEnforced, haStorageAdvice, "StorageClass %s binds volumes %s; %s, which provisions a "+
-			"quorum member's volume once the member is placed, so a zonal volume cannot tie it to a zone its spread "+
-			"or a node failure leaves no room in", class.Name, binding,
-			s.mode.asks(haFailsEnforced, string(storagev1.VolumeBindingWaitForFirstConsumer)))
-	}
+	s.judgeBinding(class, "")
 	s.judgeAllowedTopologies(ctx, client, class)
 	s.judgeLocalVolumes(ctx, client, class)
 }
@@ -678,6 +669,7 @@ func (s *haTopologyScan) judgeAllowedTopologies(ctx context.Context, client kube
 				}
 				if known && sc != nil && !slices.Contains(classes, sc) {
 					classes = append(classes, sc)
+					s.judgeBinding(sc, e.svc.name)
 				}
 			}
 		}
@@ -729,6 +721,36 @@ func (s *haTopologyScan) judgeAllowedTopologies(ctx context.Context, client kube
 				describeZonesIn(zones), s.mode.asks(haFailsEnforced, fmt.Sprintf("at least %d zones", haMinZones)))
 		}
 	}
+}
+
+// judgeBinding judges class's volume binding mode, once per class: only
+// WaitForFirstConsumer provisions a quorum member's volume once the member is
+// placed. users names the service whose claims use it when it is not the
+// stack's class.
+func (s *haTopologyScan) judgeBinding(class *storagev1.StorageClass, users string) {
+	if s.bindingJudged == nil {
+		s.bindingJudged = map[string]bool{}
+	}
+	if s.bindingJudged[class.Name] {
+		return
+	}
+	s.bindingJudged[class.Name] = true
+	binding := storagev1.VolumeBindingImmediate
+	if class.VolumeBindingMode != nil {
+		binding = *class.VolumeBindingMode
+	}
+	if binding == storagev1.VolumeBindingWaitForFirstConsumer {
+		printSuccess(s.log, fmt.Sprintf("StorageClass %s binds volumes %s", class.Name, binding))
+		return
+	}
+	of := ""
+	if users != "" {
+		of = ", which " + users + " claims volumes of,"
+	}
+	s.finding(haFailsEnforced, haStorageAdvice, "StorageClass %s%s binds volumes %s; %s, which provisions a "+
+		"quorum member's volume once the member is placed, so a zonal volume cannot tie it to a zone its spread "+
+		"or a node failure leaves no room in", class.Name, of, binding,
+		s.mode.asks(haFailsEnforced, string(storagev1.VolumeBindingWaitForFirstConsumer)))
 }
 
 // storageClasses lists the StorageClasses once, by name, with the admitted

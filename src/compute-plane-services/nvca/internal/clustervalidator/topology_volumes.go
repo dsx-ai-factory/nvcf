@@ -60,6 +60,9 @@ type memberPin struct {
 	affinity []*corev1.NodeSelector
 	// unmet says nodes carry host but none meets affinity.
 	unmet bool
+	// zoneOnly says the member is held to zone, though not to one node:
+	// every node it can run on there is in that zone.
+	zoneOnly bool
 }
 
 // persistentVolumes lists the PersistentVolumes once, for the members they pin
@@ -155,11 +158,13 @@ func (s *haTopologyScan) pinOf(ctx context.Context, client kubernetes.Interface,
 		if !ok || pv == nil || !boundTo(pv, pvc) {
 			continue
 		}
-		if host := pinnedHostname(pv); host != "" {
-			if !slices.Contains(hosts, host) {
-				hosts = append(hosts, host)
-			}
-			affinity = append(affinity, pv.Spec.NodeAffinity.Required)
+		// Every bound volume's node affinity holds on the node the member
+		// runs on, whether or not it names a hostname.
+		if na := pv.Spec.NodeAffinity; na != nil && na.Required != nil {
+			affinity = append(affinity, na.Required)
+		}
+		if host := pinnedHostname(pv); host != "" && !slices.Contains(hosts, host) {
+			hosts = append(hosts, host)
 		}
 	}
 	if len(hosts) == 0 {
@@ -312,7 +317,14 @@ func (s *haTopologyScan) settlePin(p memberPin, eligible []*corev1.Node) (member
 		case len(provisionable) == 1:
 			p.node = provisionable[0]
 		default:
-			return p, false
+			// Not held to one node, but held to their zone when they share
+			// one, which the zone spread counts.
+			zone := s.zoneOfNode(provisionable[0])
+			if zone == "" || slices.ContainsFunc(provisionable, func(c string) bool { return s.zoneOfNode(c) != zone }) {
+				return p, false
+			}
+			p.node, p.zone, p.zoneOnly = "", zone, true
+			return p, true
 		}
 	}
 	if p.node != "" {
@@ -377,6 +389,10 @@ func (s *haTopologyScan) judgePins(svc haWorkloadPlacement, pins []memberPin, el
 		}
 	}
 	for _, p := range pins {
+		if p.zoneOnly {
+			placeable = append(placeable, p)
+			continue
+		}
 		switch {
 		case len(p.conflict) > 0:
 			s.finding(haFailsEnforced, haPinnedAdvice, "%s: node-local volumes pin member %s to nodes %s at once, "+
@@ -521,7 +537,11 @@ func pinnedZoneSkew(n int, pins []memberPin, eligible []*corev1.Node) (problem, 
 	}
 	var placed []string
 	for _, p := range pins {
-		placed = append(placed, p.member+" on "+p.node)
+		if p.zoneOnly {
+			placed = append(placed, p.member+" in "+p.zone)
+		} else {
+			placed = append(placed, p.member+" on "+p.node)
+		}
 	}
 	allowed := fmt.Sprintf("%d per zone", lo)
 	if extra > 0 {

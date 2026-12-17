@@ -625,3 +625,57 @@ func TestCheckHATopology_PinMeetsTheWholeVolumeAffinity(t *testing.T) {
 	s, _ = run("zone-a")
 	requireRow(t, s, rowPass)
 }
+
+// An installed claim's own StorageClass is judged for its binding mode too:
+// one that binds Immediate fails beside a WaitForFirstConsumer default.
+func TestCheckHATopology_ClaimClassBindingMode(t *testing.T) {
+	run := func(mode storagev1.VolumeBindingMode) (*ValidationState, string) {
+		nats := withClaim(natsSet(corev1.PodSpec{}), "data", "nats-data")
+		return runTopologyLogged(t, HAModeEnforced, true, append(threeZones(3), nats, openBaoSet(corev1.PodSpec{}),
+			cassandraSet(corev1.PodSpec{}), delayedDefault(), bindingClass("nats-data", bindingMode(mode), false))...)
+	}
+	s, log := run(storagev1.VolumeBindingImmediate)
+	requireRow(t, s, rowFail)
+	assert.Contains(t, log, "StorageClass nats-data, which nats-system/nats claims volumes of, binds volumes Immediate")
+	s, _ = run(storagev1.VolumeBindingWaitForFirstConsumer)
+	requireRow(t, s, rowPass)
+}
+
+// Every bound volume's node affinity holds on the member's node: data pinned
+// to node-1 in zone A beside logs bound to zone B leaves it no node; logs in
+// zone A leave it node-1.
+func TestCheckHATopology_EveryBoundVolumeAffinity(t *testing.T) {
+	run := func(logsZone string) (*ValidationState, string) {
+		nats := withClaim(claimed(natsSet(corev1.PodSpec{}), 3), "logs", "standard")
+		logs, logsPV := memberVolume(nats, 0, localClass, inZone(logsZone))
+		logs.Name, logs.UID = "logs-nats-0", "uid-logs-nats-0"
+		logsPV.Name, logs.Spec.VolumeName = "pv-logs-nats-0", "pv-logs-nats-0"
+		logsPV.Spec.ClaimRef.Name, logsPV.Spec.ClaimRef.UID = logs.Name, logs.UID
+		volumes := append(pinned(nats, "node-1", "node-2", "node-4"), logs, logsPV)
+		return runTopologyLogged(t, HAModeEnforced, true, pinnedCluster(nats, volumes...)...)
+	}
+	s, log := run("zone-b")
+	requireRow(t, s, rowFail)
+	assert.Contains(t, log, "a node-local volume pins member nats-0 to hostname node-1, but no node that carries "+
+		"it meets the rest of its volumes' node affinity")
+	s, _ = run("zone-a")
+	requireRow(t, s, rowPass)
+}
+
+// A member whose eligible hostname nodes all sit in one zone is held to that
+// zone, though not to one node, and counts there in the zone spread: with
+// another member pinned in zone A and the third in C, A holds two and B none.
+func TestCheckHATopology_HostnameNodesInOneZoneCount(t *testing.T) {
+	run := func(zone string) (*ValidationState, string) {
+		nats := claimed(natsSet(corev1.PodSpec{}), 3)
+		objs := pinnedCluster(nats, pinned(nats, "h", "node-1", "node-4")...)
+		objs = append(objs, topoNode("h-1", zone, labelledWith(corev1.LabelHostname, "h")),
+			topoNode("h-2", zone, labelledWith(corev1.LabelHostname, "h")))
+		return runTopologyLogged(t, HAModeEnforced, true, objs...)
+	}
+	s, log := run("zone-a")
+	requireRow(t, s, rowFail)
+	assert.Contains(t, log, "nats-0 in zone-a")
+	s, _ = run("zone-b")
+	requireRow(t, s, rowPass)
+}
