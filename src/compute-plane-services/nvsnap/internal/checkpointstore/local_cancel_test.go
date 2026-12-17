@@ -9,7 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
-	"time"
+	"testing/synctest"
 )
 
 // A capture canceled after the walk queued every file, while a worker is
@@ -19,49 +19,40 @@ import (
 func TestPutCanceledAfterWalkCommitsNothing(t *testing.T) {
 	t.Setenv("NVSNAP_TREECOPY_WORKERS", "1")
 	src, store := t.TempDir(), t.TempDir()
-	f, err := os.Create(filepath.Join(src, "a-shard"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := f.Truncate(48 << 20); err != nil {
-		t.Fatal(err)
-	}
-	if err := f.Close(); err != nil {
-		t.Fatal(err)
-	}
-	for _, name := range []string{"b-shard", "c-shard"} {
+	for _, name := range []string{"a-shard", "b-shard", "c-shard"} {
 		if err := os.WriteFile(filepath.Join(src, name), []byte("synthetic data"), 0o600); err != nil {
 			t.Fatal(err)
 		}
+	}
+	// The producer creates directories inline, in lexical walk order.
+	// Seeing this one proves it has enqueued all three files.
+	if err := os.Mkdir(filepath.Join(src, "z-walked"), 0o700); err != nil {
+		t.Fatal(err)
 	}
 	l, err := NewLocal(store)
 	if err != nil {
 		t.Fatal(err)
 	}
 	h := ComputeHash(HashInput{ModelID: "example"})
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	done := make(chan error, 1)
-	go func() {
-		_, err := l.Put(ctx, h, []CaptureSource{{SrcPath: src}}, Manifest{CaptureMethod: "cachedir", CacheDir: "/work",
-			Volumes: []VolumeMeta{{Name: "cachedir", Subpath: SubpathAt(""), FileCount: 3}}})
-		done <- err
-	}()
-	// Cancel once the single worker has started on the first, large file:
-	// the walk has queued the other two by then (the queue holds two jobs
-	// per worker).
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		if m, _ := filepath.Glob(filepath.Join(store, h+".tmp.*", "tree", "a-shard")); len(m) != 0 {
-			cancel()
-			break
+	// Keep the worker inside its first copy until the producer is
+	// waiting for it. On every exit cancel before releasing the worker.
+	// synctest.Test joins Put before the temporary directories go away.
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		release := make(chan struct{})
+		defer close(release)
+		defer cancel()
+		l.beforeFileCopyForTest = func() { <-release }
+		go func() {
+			_, err = l.Put(ctx, h, []CaptureSource{{SrcPath: src}}, Manifest{CaptureMethod: "cachedir", CacheDir: "/work",
+				Volumes: []VolumeMeta{{Name: "cachedir", Subpath: SubpathAt(""), FileCount: 3}}})
+		}()
+		synctest.Wait()
+		staged, globErr := filepath.Glob(filepath.Join(store, h+".tmp.*", "tree", "*"))
+		if globErr != nil || len(staged) != 2 || filepath.Base(staged[0]) != "a-shard" || filepath.Base(staged[1]) != "z-walked" {
+			t.Fatalf("expected only a-shard and z-walked in staging, got %v, err %v", staged, globErr)
 		}
-		if time.Now().After(deadline) {
-			t.Fatal("the first file's copy never started")
-		}
-		time.Sleep(100 * time.Microsecond)
-	}
-	err = <-done
+	})
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("Put = %v, want context.Canceled", err)
 	}
