@@ -22,6 +22,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -289,4 +290,26 @@ func TestCheckHAGuarantee_MemberWithoutRevisionIsUnknown(t *testing.T) {
 	state, log := f.run(t, false, nil)
 	assert.Nil(t, state.HAGuaranteeOK, log)
 	assert.Contains(t, strings.Join(state.Warnings, "; "), "carries no controller-revision-hash label")
+}
+
+// Under OnDelete, a member kept on an older revision and the members on the
+// new one each carry rules scoped by matchLabelKeys to a label that changed
+// between the revisions: each rule keeps its own revision's members apart
+// but not the other's, so the row fails.
+func TestCheckHAGuarantee_RevisionsMustCoverEachOther(t *testing.T) {
+	f := newHAFixture(t, HAModeEnforced)
+	f.revise("openbao-server", appsv1.OnDeleteStatefulSetStrategyType, true, 0)
+	tpl := f.template("openbao-server")
+	tpl.Labels["phase"] = "v2"
+	tpl.Spec.Affinity.PodAntiAffinity.RequiredDuringSchedulingIgnoredDuringExecution[0].MatchLabelKeys =
+		[]string{"phase"}
+	for i, p := range f.pods["openbao-server"] {
+		p.Labels["phase"] = map[bool]string{true: "v1", false: "v2"}[i == 0]
+		p.Spec.Affinity = tpl.Spec.Affinity.DeepCopy()
+	}
+	state, log := f.run(t, false, nil)
+	require.NotNil(t, state.HAGuaranteeOK)
+	assert.False(t, *state.HAGuaranteeOK)
+	assert.Contains(t, log, "the hostname pod anti-affinity of member openbao-server-0 does not select all of "+
+		"openbao-server-1 and openbao-server-2")
 }

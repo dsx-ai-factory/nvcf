@@ -158,7 +158,7 @@ func (s *tier1Scan) judgeServices(
 			continue
 		}
 		if gap := selectorGap(svc, deploys, sets.Items, replicaSets.Items, pods.Items, rolling,
-			func(w podWorkload) bool { return s.assesses(ns, w.obj) }); gap != "" {
+			func(w podWorkload) bool { return s.reportsDown(ns, w.obj) }); gap != "" {
 			s.serviceGaps = append(s.serviceGaps, gap)
 		}
 	}
@@ -210,30 +210,52 @@ func (s *tier1Scan) readinessJudges(ns string, p *corev1.Pod, deploys []appsv1.D
 			return false
 		}
 		owner := metav1.GetControllerOf(&replicaSets[i])
-		return owner != nil && owner.Kind == "Deployment" && slices.ContainsFunc(deploys,
-			func(d appsv1.Deployment) bool {
-				if d.UID != owner.UID || !s.assesses(ns, &d) {
-					return false
-				}
-				// Paused, or settled with Ready pods the Service does not
-				// select, readiness reports nothing and no rollout will move
-				// the Service onto new pods.
-				r := deploymentReadiness(&d, s.dates)
-				return r.rolling || r.ready < r.want
-			})
+		if owner == nil || owner.Kind != "Deployment" {
+			return false
+		}
+		j := slices.IndexFunc(deploys, func(d appsv1.Deployment) bool { return d.UID == owner.UID })
+		return j >= 0 && s.reportsDown(ns, &deploys[j])
 	case "StatefulSet":
-		return slices.ContainsFunc(sets, func(st appsv1.StatefulSet) bool {
-			if st.UID != ref.UID || !s.assesses(ns, &st) {
-				return false
-			}
-			want := int32(1)
-			if st.Spec.Replicas != nil {
-				want = *st.Spec.Replicas
-			}
-			return st.Status.ReadyReplicas < want ||
-				(st.Spec.UpdateStrategy.Type != appsv1.OnDeleteStatefulSetStrategyType &&
-					st.Status.UpdateRevision != st.Status.CurrentRevision)
-		})
+		j := slices.IndexFunc(sets, func(st appsv1.StatefulSet) bool { return st.UID == ref.UID })
+		return j >= 0 && s.reportsDown(ns, &sets[j])
+	}
+	return false
+}
+
+// scaledToZero reports whether obj, a Deployment or StatefulSet, is scaled
+// to zero replicas: a Service of it has no backend by design.
+func scaledToZero(obj metav1.Object) bool {
+	switch o := obj.(type) {
+	case *appsv1.Deployment:
+		return o.Spec.Replicas != nil && *o.Spec.Replicas == 0
+	case *appsv1.StatefulSet:
+		return o.Spec.Replicas != nil && *o.Spec.Replicas == 0
+	}
+	return false
+}
+
+// reportsDown reports whether the readiness checks will report obj, a
+// Deployment or StatefulSet of ns, as not ready, or see a rollout of it that
+// can still finish: they assess it, and its status, read in the same scan,
+// shows a replica down or a rollout in progress. A paused or settled one with
+// enough Ready pods, or one whose status has not caught up with a pod that
+// just went down, is reported by nothing.
+func (s *tier1Scan) reportsDown(ns string, obj metav1.Object) bool {
+	if !s.assesses(ns, obj) {
+		return false
+	}
+	switch o := obj.(type) {
+	case *appsv1.Deployment:
+		r := deploymentReadiness(o, s.dates)
+		return r.rolling || r.ready < r.want
+	case *appsv1.StatefulSet:
+		want := int32(1)
+		if o.Spec.Replicas != nil {
+			want = *o.Spec.Replicas
+		}
+		return o.Status.ReadyReplicas < want ||
+			(o.Spec.UpdateStrategy.Type != appsv1.OnDeleteStatefulSetStrategyType &&
+				o.Status.UpdateRevision != o.Status.CurrentRevision)
 	}
 	return false
 }
@@ -276,7 +298,7 @@ func mayServe(p *corev1.Pod) bool {
 // selector misses (relabelled).
 func selectorGap(svc *corev1.Service, deploys []appsv1.Deployment, sets []appsv1.StatefulSet,
 	replicaSets []appsv1.ReplicaSet, pods []corev1.Pod, deploymentRolling func(*appsv1.Deployment) bool,
-	assessed func(podWorkload) bool) string {
+	reported func(podWorkload) bool) string {
 	byName := map[string]*appsv1.ReplicaSet{}
 	for i := range replicaSets {
 		byName[replicaSets[i].Name] = &replicaSets[i]
@@ -309,7 +331,15 @@ func selectorGap(svc *corev1.Service, deploys []appsv1.Deployment, sets []appsv1
 		}
 		ready := readyPodsSelected(w, pods)
 		if len(ready) == 0 {
-			return ""
+			if reported(w) || scaledToZero(w.obj) {
+				return ""
+			}
+			// Readiness does not report it down, from a status that may
+			// predate the pods, or does not assess it at all.
+			return fmt.Sprintf("Service %s/%s selects %s, which matches no pod, and %s %s/%s of release %s, whose "+
+				"template it matches, has no Ready pod, which the readiness checks do not report",
+				svc.Namespace, svc.Name, labels.Set(svc.Spec.Selector), w.kind, w.obj.GetNamespace(),
+				w.obj.GetName(), release)
 		}
 		why := w.heldBack()
 		if why == "" {
@@ -356,12 +386,12 @@ func selectorGap(svc *corev1.Service, deploys []appsv1.Deployment, sets []appsv1
 		return ""
 	}
 	if len(ready[best]) == 0 {
-		if assessed(own[best]) {
+		if reported(own[best]) || scaledToZero(own[best].obj) {
 			return ""
 		}
 		w := own[best]
 		return fmt.Sprintf("Service %s/%s selects %s, which matches no pod, and %s %s/%s of release %s, whose "+
-			"template it matches best, has no Ready pod and is not one the readiness checks assess",
+			"template it matches best, has no Ready pod, which the readiness checks do not report",
 			svc.Namespace, svc.Name, labels.Set(svc.Spec.Selector), w.kind, w.obj.GetNamespace(), w.obj.GetName(),
 			release)
 	}
