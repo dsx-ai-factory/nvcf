@@ -187,10 +187,14 @@ func captureMethodFor(cacheDir string) (method, dir string) {
 	return captureMethodRootfs, ""
 }
 
+// An occupied hash may become available after retention retires it.
+// Only a successful manifest read can establish this conflict.
+var errScopeConflict = errors.New("existing capture belongs to another namespace identity")
+
 // Capture executes the full flow: hash → check existing → resolve PID →
 // read mountinfo → classify → assemble sources → Backend.Put. Idempotent:
-// if the hash already exists in the backend, returns the existing manifest
-// with no I/O work done.
+// if an authorized capture already exists in the backend, returns its
+// manifest without copying data.
 //
 // The orchestrator does NOT copy data; it hands sources (host paths +
 // excludes + destination subpaths) to the Backend, which owns the actual
@@ -232,7 +236,7 @@ func (c *Capturer) Capture(ctx context.Context, req CaptureRequest) (checkpoints
 	}
 	checkExisting := func(m checkpointstore.Manifest, err error) (checkpointstore.Manifest, error) {
 		if err == nil && c.SourceScope != nil && !source.Allows(m.SourcePodMeta) {
-			return checkpointstore.Manifest{}, errors.New("existing capture belongs to another namespace identity")
+			return checkpointstore.Manifest{}, errScopeConflict
 		}
 		return m, err
 	}
@@ -260,9 +264,17 @@ func (c *Capturer) Capture(ctx context.Context, req CaptureRequest) (checkpoints
 	// as a successful commit, so the pod looks captured while being
 	// unrestorable. Re-capture instead, loudly.
 	if existing, err := c.Backend.Stat(ctx, hash); err == nil {
-		if usableCapture(existing) {
+		// An L2-only placeholder carries just a hash. An existing
+		// manifest with an owner needs authorization even when empty.
+		usable := usableCapture(existing)
+		if usable || len(existing.SourcePodMeta) != 0 {
+			if _, conflict := checkExisting(existing, nil); conflict != nil {
+				return checkpointstore.Manifest{}, conflict
+			}
+		}
+		if usable {
 			log.Info("capture skipped: hash already exists")
-			return checkExisting(existing, nil)
+			return existing, nil
 		}
 		log.WithFields(logrus.Fields{
 			"files": existing.FileCount,
