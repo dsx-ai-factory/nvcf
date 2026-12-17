@@ -152,12 +152,11 @@ func decodeAuditPayload(t *testing.T, out []byte) map[string]any {
 	return entry.Payload
 }
 
-func TestJSONAuditorKeepsRepeatedEvents(t *testing.T) {
+func TestJSONAuditorGeneratesDistinctEventIDs(t *testing.T) {
 	var out bytes.Buffer
 	auditor := NewJSONAuditor(&out)
 	payload := AuditPayload{Operation: "authenticate", Result: "failure"}
 	original := payload
-	// Send enough identical events to catch Zap's default production sampling.
 	const count = 200
 	start := time.Now()
 	for range count {

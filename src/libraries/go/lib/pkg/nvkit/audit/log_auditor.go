@@ -52,7 +52,7 @@ func NewLogAuditor() (Auditor, error) {
 	return NewJSONAuditor(os.Stdout), nil
 }
 
-// NewJSONAuditor writes one unsampled JSON record per event to w.
+// NewJSONAuditor writes JSON audit events to w.
 // It generates missing event IDs and timestamps. Callers supply redacted fields.
 func NewJSONAuditor(w io.Writer) Auditor {
 	cfg := zap.NewProductionEncoderConfig()
