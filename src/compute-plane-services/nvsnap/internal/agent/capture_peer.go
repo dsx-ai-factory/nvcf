@@ -18,6 +18,7 @@ limitations under the License.
 package agent
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -26,6 +27,8 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
+	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/fields"
@@ -57,6 +60,9 @@ import (
 // under <CacheDir>/<hash>/ with relative paths, sizes, and mtimes.
 // 404 if the hash directory does not exist on this agent's filesystem.
 func (a *Agent) captureManifestHandler(w http.ResponseWriter, r *http.Request) {
+	a.captureFetchMu.RLock()
+	unlock := sync.OnceFunc(a.captureFetchMu.RUnlock)
+	defer unlock()
 	hash := mux.Vars(r)["hash"]
 	captureDir := a.captureDirFor(hash)
 	if captureDir == "" {
@@ -114,8 +120,15 @@ func (a *Agent) captureManifestHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Bind the listing to this generation while exchanges are excluded.
+	var generation string
+	if local, readErr := readPeerTree(captureDir); readErr == nil && local.Hash == hash {
+		generation = local.CapturedAt.UTC().Format(time.RFC3339Nano)
+	}
+	unlock()
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]interface{}{
+		"generation": generation,
 		"hash":       hash,
 		"total_size": totalSize,
 		"file_count": len(files),
@@ -130,6 +143,9 @@ func (a *Agent) captureManifestHandler(w http.ResponseWriter, r *http.Request) {
 // and is checked against the resolved capture root to defend against
 // symlink-induced traversal.
 func (a *Agent) captureFileHandler(w http.ResponseWriter, r *http.Request) {
+	a.captureFetchMu.RLock()
+	unlock := sync.OnceFunc(a.captureFetchMu.RUnlock)
+	defer unlock()
 	hash := mux.Vars(r)["hash"]
 	relPath := r.URL.Query().Get("path")
 	if relPath == "" {
@@ -183,6 +199,7 @@ func (a *Agent) captureFileHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer func() { _ = f.Close() }()
+	unlock() // the open file pins its contents for this response
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("Content-Length", fmt.Sprintf("%d", info.Size()))
 	http.ServeContent(w, r, info.Name(), info.ModTime(), f)
@@ -226,10 +243,31 @@ func (a *Agent) retireCaptureHandler(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusConflict, codeConflict, report.Msg("capture is busy or the registered generation changed"))
 		return
 	}
-	pods, err := a.kubeClient.CoreV1().Pods("").List(ctx, metav1.ListOptions{FieldSelector: fields.OneTermEqualSelector("spec.nodeName", a.config.NodeName).String()})
-	if err != nil {
+	err = a.withUnusedCapture(ctx, hash, func() error {
+		return a.localCaptures.RetireGeneration(ctx, hash, m.CapturedAt)
+	})
+	if errors.Is(err, errCaptureUsers) {
 		fail(w, http.StatusServiceUnavailable, codeUnavailable, report.Msg("cannot verify active capture users"))
 		return
+	}
+	if err != nil {
+		fail(w, http.StatusConflict, codeConflict, report.Msg("capture is busy or the registered generation changed"))
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+var (
+	errCaptureBusy  = errors.New("capture is busy")
+	errCaptureUsers = errors.New("cannot verify active capture users")
+)
+
+// The caller holds captureFetchMu exclusively. Keep overlay preparation
+// excluded until the old directory has been retired or exchanged.
+func (a *Agent) withUnusedCapture(ctx context.Context, hash string, apply func() error) error {
+	pods, err := a.kubeClient.CoreV1().Pods("").List(ctx, metav1.ListOptions{FieldSelector: fields.OneTermEqualSelector("spec.nodeName", a.config.NodeName).String()})
+	if err != nil {
+		return errCaptureUsers
 	}
 	dir := filepath.Join(a.localCaptures.Root(), hash)
 	for i := range pods.Items {
@@ -237,29 +275,25 @@ func (a *Agent) retireCaptureHandler(w http.ResponseWriter, r *http.Request) {
 		// Terminating pods may still have the mount.
 		for _, value := range p.Annotations {
 			if value == hash {
-				fail(w, http.StatusConflict, codeConflict, report.Msg("capture is busy or the registered generation changed"))
-				return
+				return errCaptureBusy
 			}
 		}
 		for j := range p.Spec.Volumes {
 			hp := p.Spec.Volumes[j].HostPath
 			if hp != nil && underRoot(dir, hp.Path) {
-				fail(w, http.StatusConflict, codeConflict, report.Msg("capture is busy or the registered generation changed"))
-				return
+				return errCaptureBusy
 			}
 		}
 	}
 	if a.overlay != nil {
 		if !a.overlay.mu.TryLock() {
-			fail(w, http.StatusConflict, codeConflict, report.Msg("capture is busy or the registered generation changed"))
-			return
+			return errCaptureBusy
 		}
 		defer a.overlay.mu.Unlock()
 		for _, mounts := range a.overlay.mounts {
 			for _, mount := range mounts {
 				if mount.hash == hash || underRoot(dir, mount.lower) {
-					fail(w, http.StatusConflict, codeConflict, report.Msg("capture is busy or the registered generation changed"))
-					return
+					return errCaptureBusy
 				}
 			}
 		}
@@ -267,12 +301,7 @@ func (a *Agent) retireCaptureHandler(w http.ResponseWriter, r *http.Request) {
 	// Recovered mounts can predate this agent process and its in-memory table.
 	info, err := os.ReadFile("/proc/self/mountinfo")
 	if err != nil || strings.Contains(string(info), hash) {
-		fail(w, http.StatusConflict, codeConflict, report.Msg("capture is busy or the registered generation changed"))
-		return
+		return errCaptureBusy
 	}
-	if err = a.localCaptures.RetireGeneration(ctx, hash, m.CapturedAt); err != nil {
-		fail(w, http.StatusConflict, codeConflict, report.Msg("capture is busy or the registered generation changed"))
-		return
-	}
-	w.WriteHeader(http.StatusNoContent)
+	return apply()
 }

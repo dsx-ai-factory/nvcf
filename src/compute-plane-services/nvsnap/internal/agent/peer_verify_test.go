@@ -517,9 +517,177 @@ func TestPeerManifestExcludesLocalPublicationMarker(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	raw := peerCaptureCM(t, "system", hash).Data[checkpointstore.CMDataKey]
+	mustWrite(t, filepath.Join(root, "manifest.json"), raw)
 	code, body := peerAt(a.captureManifestHandler, map[string]string{"hash": hash}, "")
 	var m peerManifest
-	if code != http.StatusOK || json.Unmarshal([]byte(body), &m) != nil || len(m.Files) != 2 || m.Files[0].Path != "manifest.json" || m.Files[1].Path != "tree/.publication-pending" {
+	if code != http.StatusOK || json.Unmarshal([]byte(body), &m) != nil || m.Generation != time.Unix(11, 0).UTC().Format(time.RFC3339Nano) ||
+		len(m.Files) != 2 || m.Files[0].Path != "manifest.json" || m.Files[1].Path != "tree/.publication-pending" {
 		t.Fatalf("local marker cannot be part of a peer transfer: %d %s", code, body)
+	}
+}
+
+// A node can return with its old hostPath after the hash was retired and
+// captured elsewhere. A failed refresh must never damage a previous copy.
+func TestRefreshStalePeerCapture(t *testing.T) {
+	const ns = "system"
+	hash := strings.Repeat("d", 64)
+	for _, tc := range []string{"replace", "same function", "other tenant", "unknown owner", "reused namespace", "rootfs excludes", "stale listing", "failed registration", "pending", "mounted", "listing failed", "short transfer", "missing file", "retiring", "registry unavailable", "different hash", "newer", "local changed"} {
+		t.Run(tc, func(t *testing.T) {
+			root, ctx := t.TempDir(), t.Context()
+			dir := filepath.Join(root, hash)
+			current := checkpointstore.Manifest{Hash: hash, CaptureMethod: "rootfs", CapturedAt: time.Unix(11, 0).UTC(),
+				TotalSizeBytes: 4, FileCount: 1, CapturedOnNodes: []string{"remote"}}
+			owner := checkpointstore.FilesystemScope{Namespace: "new-ns", UID: "new-uid", Function: "function-v1"}
+			current.SourcePodMeta = map[string]string{}
+			owner.Stamp(current.SourcePodMeta)
+			if tc == "rootfs excludes" {
+				// The capture totals can count a /tmp file excluded during the copy.
+				current.FileCount++
+				current.TotalSizeBytes += 17
+			}
+			cm := peerCaptureCM(t, ns, hash)
+			data, err := json.Marshal(current)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cm.Data[checkpointstore.CMDataKey] = string(data)
+			old := current
+			old.CapturedAt = old.CapturedAt.Add(-time.Hour)
+			switch tc {
+			case "other tenant":
+				owner.Namespace, owner.UID, owner.Tenant = "old-ns", "old-uid", "other"
+			case "same function":
+				owner.Namespace, owner.UID = "old-ns", "old-uid"
+			case "reused namespace":
+				owner.UID = "old-uid"
+			}
+			old.SourcePodMeta = map[string]string{}
+			if tc != "unknown owner" {
+				owner.Stamp(old.SourcePodMeta)
+			}
+			if tc == "newer" {
+				old.CapturedAt = current.CapturedAt.Add(time.Hour)
+			}
+			if tc == "different hash" {
+				old.Hash = strings.Repeat("a", 64)
+			}
+			before, err := json.Marshal(old)
+			if err != nil {
+				t.Fatal(err)
+			}
+			manifest := filepath.Join(dir, "manifest.json")
+			model := filepath.Join(dir, "tree", "model")
+			mustWrite(t, manifest, string(before))
+			mustWrite(t, model, "last")
+			k := fake.NewSimpleClientset(cm, &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "receiver"}})
+			a := &Agent{log: quietLog(), kubeClient: k, config: Config{NodeName: "receiver", RootfsCapture: RootfsCaptureConfig{CacheDir: root, CMNamespace: ns}}}
+			a.localCaptures, err = checkpointstore.NewLocal(root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var fetched atomic.Bool
+			s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if strings.HasSuffix(r.URL.Path, "/manifest") {
+					generation := current.CapturedAt
+					if tc == "stale listing" {
+						generation = old.CapturedAt
+					}
+					count := 2
+					if tc == "missing file" {
+						count++
+					}
+					_, _ = fmt.Fprintf(w, `{"generation":%q,"total_size":%d,"file_count":%d,"files":[{"path":"manifest.json","size":%d},{"path":"tree/model","size":4}]}`, generation.Format(time.RFC3339Nano), len(data)+4, count, len(data))
+					return
+				}
+				if r.URL.Query().Get("path") == "manifest.json" {
+					_, _ = w.Write(data)
+					return
+				}
+				if contents, e := os.ReadFile(model); e != nil || string(contents) != "last" {
+					t.Errorf("removed previous copy before download: %s %v", contents, e)
+				}
+				fetched.Store(true)
+				switch tc {
+				case "failed registration":
+					k.PrependReactor("update", "configmaps", func(k8stesting.Action) (bool, runtime.Object, error) {
+						if contents, e := os.ReadFile(model); e != nil || string(contents) != "next" {
+							t.Errorf("registered before exchanging the stale copy: %q %v", contents, e)
+						}
+						return true, nil, apierrors.NewServiceUnavailable("retry")
+					})
+				case "pending":
+					if e := os.WriteFile(filepath.Join(dir, checkpointstore.PendingPublicationFile), nil, 0o600); e != nil {
+						t.Error(e)
+					}
+				case "mounted":
+					p := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "active"}, Spec: corev1.PodSpec{NodeName: "receiver", Volumes: []corev1.Volume{{VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{Path: filepath.Dir(model)}}}}}}
+					if _, e := k.CoreV1().Pods("app").Create(ctx, p, metav1.CreateOptions{}); e != nil {
+						t.Error(e)
+					}
+				case "registry unavailable", "listing failed":
+					verb, resource := "get", "configmaps"
+					if tc == "listing failed" {
+						verb, resource = "list", "pods"
+					}
+					k.PrependReactor(verb, resource, func(k8stesting.Action) (bool, runtime.Object, error) {
+						return true, nil, apierrors.NewServiceUnavailable("retry")
+					})
+				case "short transfer":
+					_, _ = io.WriteString(w, "bad")
+					return
+				case "retiring":
+					update := cm.DeepCopy()
+					update.Annotations[checkpointstore.CMRetiring] = "true"
+					if _, e := k.CoreV1().ConfigMaps(ns).Update(ctx, update, metav1.UpdateOptions{}); e != nil {
+						t.Error(e)
+					}
+				case "local changed":
+					if e := os.WriteFile(manifest, []byte("{}"), 0o600); e != nil {
+						t.Error(e)
+					}
+				}
+				_, _ = io.WriteString(w, "next")
+			}))
+			defer s.Close()
+			ip, port, err := net.SplitHostPort(s.Listener.Addr().String())
+			if err != nil {
+				t.Fatal(err)
+			}
+			a.config.ListenAddr = ":" + port
+			remote := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "remote"}, Status: corev1.NodeStatus{Addresses: []corev1.NodeAddress{{Type: corev1.NodeInternalIP, Address: ip}}}}
+			if _, err = k.CoreV1().Nodes().Create(ctx, remote, metav1.CreateOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			err = a.EnsureCaptureLocal(ctx, hash)
+			switch tc {
+			case "different hash", "newer", "missing file", "stale listing", "unknown owner", "other tenant", "reused namespace":
+				if fetched.Load() {
+					t.Fatal("fetched tree files without establishing a valid replacement")
+				}
+			default:
+				if !fetched.Load() {
+					t.Fatalf("never tried to refresh old generation: %v", err)
+				}
+			}
+			want := "last"
+			if tc == "replace" || tc == "rootfs excludes" || tc == "same function" {
+				if err != nil {
+					t.Fatal(err)
+				}
+				want = "next"
+				if err = a.EnsureCaptureLocal(ctx, hash); err != nil {
+					t.Fatal(err)
+				}
+			} else if err == nil {
+				t.Fatal("unverified refresh succeeded")
+			}
+			if contents, e := os.ReadFile(model); e != nil || string(contents) != want {
+				t.Fatalf("local bytes = %q, %v, want %q", contents, e, want)
+			}
+			if stages, _ := filepath.Glob(dir + ".tmp.*"); len(stages) > 0 {
+				t.Fatalf("left stages %v", stages)
+			}
+		})
 	}
 }

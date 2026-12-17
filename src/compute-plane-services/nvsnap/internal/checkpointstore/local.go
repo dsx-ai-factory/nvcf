@@ -254,6 +254,9 @@ func verifyTreeMatchesManifest(treeRoot string, m Manifest) error {
 
 // Get copies the stored capture tree for hash into dstDir and returns its manifest.
 func (l *Local) Get(ctx context.Context, hash, dstDir string) (Manifest, error) {
+	mu := l.publicationLock(hash)
+	mu.Lock()
+	defer mu.Unlock()
 	src := filepath.Join(l.root, hash, "tree")
 	if _, err := os.Stat(src); err != nil {
 		if os.IsNotExist(err) {
@@ -591,6 +594,60 @@ func copyRegular(src, dst string, mode os.FileMode) (int64, error) {
 	}
 	defer func() { _ = out.Close() }()
 	return io.Copy(out, in)
+}
+
+// CanRefreshFilesystemCapture checks both generations before replacing
+// a hash directory. A hash alone cannot authorize replacing another
+// tenant's files or exposing a new tenant's files at an old mount path.
+func CanRefreshFilesystemCapture(old, next Manifest) bool {
+	meta := next.SourcePodMeta
+	owner := FilesystemScope{
+		Namespace: meta[SourceNamespaceMetaKey],
+		UID:       meta[SourceNamespaceUIDMetaKey],
+		Function:  meta[SourceFunctionMetaKey],
+		Tenant:    meta[SourceTenantMetaKey],
+	}
+	return IsHash(next.Hash) && old.Hash == next.Hash && old.CaptureMethod == next.CaptureMethod &&
+		(next.CaptureMethod == "rootfs" || next.CaptureMethod == "cachedir") &&
+		!old.CapturedAt.IsZero() && old.CapturedAt.Before(next.CapturedAt) && owner.Allows(old.SourcePodMeta)
+}
+
+// WithStaleCapture serializes the agent's atomic exchange with local
+// publication, Get and retirement. Both directories must still contain
+// exactly the generations observed before the exchange. Extra entries
+// include the marker for an unfinished registry publication.
+func (l *Local) WithStaleCapture(ctx context.Context, old, next Manifest, stage string, exchange func() error) error {
+	hash := next.Hash
+	if !CanRefreshFilesystemCapture(old, next) ||
+		filepath.Dir(stage) != filepath.Clean(l.root) || !strings.HasPrefix(filepath.Base(stage), hash+".tmp.") {
+		return errors.New("cannot verify stale capture identity")
+	}
+	mu := l.publicationLock(hash)
+	if !mu.TryLock() {
+		return errors.New("capture in use")
+	}
+	defer mu.Unlock()
+	for dir, expected := range map[string]*Manifest{filepath.Join(l.root, hash): &old, stage: &next} {
+		if st, err := os.Lstat(dir); err != nil || !st.IsDir() {
+			return errors.New("cannot verify capture directory")
+		}
+		entries, err := os.ReadDir(dir)
+		if err != nil || len(entries) != 2 || entries[0].Name() != "manifest.json" || !entries[0].Type().IsRegular() ||
+			entries[1].Name() != "tree" || !entries[1].IsDir() {
+			return errors.New("capture incomplete or publication pending")
+		}
+		actual, err := readManifest(filepath.Join(dir, "manifest.json"))
+		if err != nil || !SameFilesystemCapture(actual, *expected) {
+			return errors.New("capture generation changed")
+		}
+	}
+	if err := verifyTreeMatchesManifest(filepath.Join(stage, "tree"), next); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return exchange()
 }
 
 // RetireGeneration withdraws one registered copy under the same lock as
