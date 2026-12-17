@@ -1611,7 +1611,7 @@ func TestStargateProviderRetryBudget(t *testing.T) {
 					calls := 0
 					p.client.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
 						calls++
-						defer r.Body.Close()
+						require.NoError(t, r.Body.Close())
 						require.Equal(t, tc.want, r.Header.Values(header))
 						require.NotContains(t, r.Header, "x-stargate-max-wait-ms")
 						return nil, sent

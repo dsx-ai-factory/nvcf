@@ -194,7 +194,7 @@ func setStargateRetryBudget(req *http.Request) error {
 	if remaining <= 0 {
 		return context.DeadlineExceeded
 	}
-	// A positive fraction of a millisecond allows the first attempt but no retries.
+	// A positive fraction rounds down to zero so Stargate skips retries after a rejection.
 	req.Header.Set(headerStargateMaxWaitMS, strconv.FormatInt(remaining.Milliseconds(), 10))
 	return nil
 }
