@@ -781,6 +781,12 @@ func TestCheckHATopology_AllowedTopologies(t *testing.T) {
 	assert.Contains(t, log, "nats-system/nats: StorageClass standard provisions volumes only in zone(s) zone-a, "+
 		"zone-b, zone-c (allowedTopologies), where its eligible nodes span 0 zone(s)")
 
+	// An empty term admits nothing beside one that names a zone.
+	withEmpty := restricted(corev1.LabelTopologyZone, "zone-a")
+	withEmpty.AllowedTopologies = append([]corev1.TopologySelectorTerm{{}}, withEmpty.AllowedTopologies...)
+	s, _ = run(withEmpty)
+	requireRow(t, s, rowFail)
+
 	// Named explicitly, the default class still serves the claims that name
 	// no class.
 	t.Run("named default", func(t *testing.T) {
@@ -788,6 +794,21 @@ func TestCheckHATopology_AllowedTopologies(t *testing.T) {
 		s, log := run(restricted(corev1.LabelTopologyZone, "zone-a", "zone-b"))
 		requireRow(t, s, rowFail)
 		assert.Contains(t, log, "nats-system/nats: StorageClass standard provisions volumes only in zone(s)")
+	})
+
+	// A named class that is no longer marked default when the classes are
+	// listed is not the default: unnamed claims get no class.
+	t.Run("named class, no default", func(t *testing.T) {
+		t.Setenv(storageClassEnv, "standard")
+		class := restricted(corev1.LabelTopologyZone, "zone-a")
+		client := fake.NewSimpleClientset(append(threeZones(3), claimed(natsSet(corev1.PodSpec{}), 3),
+			openBaoSet(corev1.PodSpec{}), cassandraSet(corev1.PodSpec{}), class)...)
+		client.PrependReactor("list", "storageclasses", func(ktesting.Action) (bool, runtime.Object, error) {
+			unmarked := class.DeepCopy()
+			unmarked.Annotations = nil
+			return true, &storagev1.StorageClassList{Items: []storagev1.StorageClass{*unmarked}}, nil
+		})
+		requireRow(t, runTopologyWith(t, client, HAModeEnforced, true), rowPass)
 	})
 
 	// When the classes cannot be listed, whether the named class is the

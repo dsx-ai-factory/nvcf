@@ -686,7 +686,8 @@ func (s *haTopologyScan) admittedDefault(ctx context.Context, client kubernetes.
 			defaults = append(defaults, c)
 		}
 	}
-	return len(defaults) == 0 || admittedDefaultClass(defaults) == sc.Name, true
+	// With no class marked default, a claim that names none gets no class.
+	return len(defaults) > 0 && admittedDefaultClass(defaults) == sc.Name, true
 }
 
 // judgeAllowedTopologies judges, for each quorum service that provisions its
@@ -699,6 +700,12 @@ func (s *haTopologyScan) admittedDefault(ctx context.Context, client kubernetes.
 // the zone are not assessed, which a published warning says.
 func (s *haTopologyScan) judgeAllowedTopologies(class *storagev1.StorageClass, isDefault, defaultKnown bool) {
 	if len(class.AllowedTopologies) == 0 {
+		return
+	}
+	if !slices.ContainsFunc(class.AllowedTopologies, func(t corev1.TopologySelectorTerm) bool {
+		return len(t.MatchLabelExpressions) > 0
+	}) {
+		// Only empty terms, which provisioning skips: no restriction.
 		return
 	}
 	allowed, ok := zoneTerms(class.AllowedTopologies)
@@ -760,6 +767,10 @@ func zoneTerms(topologies []corev1.TopologySelectorTerm) (zones []string, ok boo
 // legacy zone key admits only nodes that carry that key.
 func topologyAdmits(topologies []corev1.TopologySelectorTerm, n *corev1.Node) bool {
 	return slices.ContainsFunc(topologies, func(term corev1.TopologySelectorTerm) bool {
+		// An empty term admits nothing: provisioning skips it.
+		if len(term.MatchLabelExpressions) == 0 {
+			return false
+		}
 		for _, r := range term.MatchLabelExpressions {
 			v, ok := n.Labels[r.Key]
 			if !ok || !slices.Contains(r.Values, v) {
