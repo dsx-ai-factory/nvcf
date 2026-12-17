@@ -520,6 +520,9 @@ type Mutator struct {
 	// Kube reads what admission needs beyond the pod: the replicas of the
 	// StatefulSet that owns it. Nil: such a pod counts as a group of one.
 	Kube kubernetes.Interface
+	// AdmissionContext lets the agent share a single namespace read
+	// among the decisions for this pod. It runs once per Mutate call.
+	AdmissionContext func(context.Context, string) context.Context
 	// CRIUGroups returns the complete group capture recorded under a
 	// configuration key (criu_group.go). Nil: multi-pod instances are not
 	// restored with CRIU.
@@ -696,6 +699,9 @@ func (m *Mutator) admissionIdentityPatches(ctx context.Context, pod *corev1.Pod)
 func (m *Mutator) Mutate(ctx context.Context, pod *corev1.Pod) ([]PatchOp, error) {
 	if pod == nil {
 		return nil, nil
+	}
+	if m.AdmissionContext != nil {
+		ctx = m.AdmissionContext(ctx, pod.Namespace)
 	}
 	admitted := pod.DeepCopy()
 	patches, err := m.mutate(ctx, pod)

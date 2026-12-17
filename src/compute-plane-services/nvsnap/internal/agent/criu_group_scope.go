@@ -9,10 +9,12 @@ import (
 	"encoding/hex"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/checkpointstore"
@@ -33,13 +35,43 @@ import (
 // with its function version.
 var criuScopeLabels = []string{"function-version-id", "FUNCTION_VERSION_ID"}
 
-// Namespace names can be reused and labels can change in place. Neither
-// labels nor restore decisions based on them can be cached by name.
+// Never share namespace identity between admissions, even if the caller
+// reuses its context. The same name may refer to a new tenant or UID.
+type admissionNamespaceKey struct {
+	agent *Agent
+	name  string
+}
+
+func (a *Agent) withAdmissionNamespace(ctx context.Context, ns string) context.Context {
+	read := sync.OnceValues(func() (*corev1.Namespace, error) {
+		client := a.kubeClient.CoreV1().Namespaces()
+		n, err := client.Get(ctx, ns, metav1.GetOptions{})
+		// One brief outage should not pin an unseeded fallback for the
+		// lifetime of a pod. Respect cancellation and server backoff.
+		if err != nil && ctx.Err() == nil && transientAPIError(err) && !apierrors.IsTooManyRequests(err) {
+			if _, wait := apierrors.SuggestsClientDelay(err); !wait {
+				return client.Get(ctx, ns, metav1.GetOptions{})
+			}
+		}
+		return n, err
+	})
+	return context.WithValue(ctx, admissionNamespaceKey{a, ns}, read)
+}
+
+// namespaceView returns the same result (including a failure) to each
+// admission lookup. Restore, capture and background work read live state.
+func (a *Agent) namespaceView(ctx context.Context, ns string) (*corev1.Namespace, error) {
+	if read, ok := ctx.Value(admissionNamespaceKey{a, ns}).(func() (*corev1.Namespace, error)); ok {
+		return read()
+	}
+	return a.kubeClient.CoreV1().Namespaces().Get(ctx, ns, metav1.GetOptions{})
+}
+
 func (a *Agent) namespaceLabels(ctx context.Context, ns string) (map[string]string, error) {
 	if a.kubeClient == nil || ns == "" {
 		return nil, nil
 	}
-	n, err := a.kubeClient.CoreV1().Namespaces().Get(ctx, ns, metav1.GetOptions{})
+	n, err := a.namespaceView(ctx, ns)
 	if err != nil {
 		return nil, err
 	}
@@ -52,7 +84,11 @@ func (a *Agent) criuGroupScope(ctx context.Context, ns string) (string, error) {
 	if a.kubeClient == nil {
 		return criuScopeOf(ns, nil), nil
 	}
-	return a.criuGroupScopeFresh(ctx, ns)
+	n, err := a.namespaceView(ctx, ns)
+	if err != nil {
+		return "", err
+	}
+	return namespaceCRIUIdentity(ns, n), nil
 }
 
 // criuGroupScopeFresh requires a Kubernetes client for the scope check.
@@ -64,13 +100,17 @@ func (a *Agent) criuGroupScopeFresh(ctx context.Context, ns string) (string, err
 	if err != nil {
 		return "", err
 	}
+	return namespaceCRIUIdentity(ns, n), nil
+}
+
+func namespaceCRIUIdentity(ns string, n *corev1.Namespace) string {
 	// Function versions intentionally share captures across deployments.
 	// A namespace with no such label shares only with its own lifetime.
 	scope := criuScopeOf(ns, n.Labels)
 	if n.UID != "" && scope == webhook.CRIUNamespaceScope(ns) {
 		scope += "/" + string(n.UID)
 	}
-	return scope, nil
+	return scope
 }
 
 // criuCaptureScope supplies both manifests from the same verified pod,

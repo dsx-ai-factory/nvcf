@@ -262,11 +262,10 @@ func refusalBundle(v string) string {
 	return b
 }
 
-// namespaceUID is the UID of namespace ns, read from the API server and
-// never cached: a namespace recreated under the same name is another
-// namespace, with its own preflight.
+// namespaceUID uses the admission's namespace identity or a fresh read
+// outside admission. A recreated namespace needs its own preflight.
 func (a *Agent) namespaceUID(ctx context.Context, ns string) (string, error) {
-	n, err := a.kubeClient.CoreV1().Namespaces().Get(ctx, ns, metav1.GetOptions{})
+	n, err := a.namespaceView(ctx, ns)
 	if err != nil {
 		return "", err
 	}

@@ -13,6 +13,7 @@ import (
 
 	"github.com/sirupsen/logrus"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -342,5 +343,106 @@ func TestDriverCoverageSharedByHoldsOnly(t *testing.T) {
 	}
 	if reads != 1 {
 		t.Errorf("concurrent holds listed nodes %d times, want once", reads)
+	}
+}
+
+// One admission must see one namespace lifetime. Reusing the caller's
+// context on the next pod must never reuse the previous pod's identity.
+func TestAdmissionNamespaceSnapshot(t *testing.T) {
+	const ns = "scope-snapshot"
+	ctx := t.Context()
+	a, kc := driverGateBed(t, ns)
+	local, err := checkpointstore.NewLocal(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	mut := webhook.Mutator{Backend: local, Kube: kc, Composer: &rootfsonly.HashInputComposer{CUDADriverMajor: 580},
+		CRIUCapture: true, NamespaceCapture: a.namespaceCaptureAdmission(), CacheDir: "/opt/nvsnap"}
+	a.wireCRIUAdmission(&mut)
+	reads, failures := 0, 0
+	kc.PrependReactor("get", "namespaces", func(ktest.Action) (bool, runtime.Object, error) {
+		reads++
+		if failures > 0 {
+			failures--
+			return true, nil, apierrors.NewServiceUnavailable("temporary failure")
+		}
+		return false, nil, nil
+	})
+	admit := func(name string, wantReads int, wantReason string, wantFingerprint bool) {
+		t.Helper()
+		reads = 0
+		ops, err := mut.Mutate(ctx, gatedPod(ns, name, gateGPUContainer()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, err := json.Marshal(ops)
+		if err != nil {
+			t.Fatal(err)
+		}
+		patched := strings.ReplaceAll(string(b), "~1", "/")
+		if reads != wantReads || !strings.Contains(patched, `"`+wantReason+`"`) ||
+			strings.Contains(patched, nscapture.FingerprintAnnotation) != wantFingerprint {
+			t.Errorf("%s: %d reads, driver=%v scope-unavailable=%v fingerprint=%v, want %d reads, %s, fingerprint=%v",
+				name, reads, strings.Contains(patched, `"driver"`), strings.Contains(patched, webhook.FallbackScope),
+				strings.Contains(patched, nscapture.FingerprintAnnotation), wantReads, wantReason, wantFingerprint)
+		}
+		if wantReason == webhook.FallbackScope && strings.Contains(patched, webhook.FallbackCaptureAnnotation) {
+			t.Error("unverified namespace received a seed")
+		}
+	}
+	admit("first", 1, webhook.FallbackDriver, true)
+	failures = 1
+	admit("retry", 2, webhook.FallbackDriver, true)
+	failures = 5
+	admit("outage", 2, webhook.FallbackScope, false)
+	failures = 0
+	if err := kc.CoreV1().Namespaces().Delete(ctx, ns, metav1.DeleteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := kc.CoreV1().Namespaces().Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
+		Name: ns, UID: "replacement"}}, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	admit("replacement", 1, webhook.FallbackDriver, false)
+
+	// A v1-only admission reaches the fallback lookup first.
+	mut.NamespaceCapture = nil
+	failures = 1
+	admit("v1", 2, webhook.FallbackDriver, false)
+}
+
+func TestAdmissionNamespaceRetryLimits(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		failure error
+		cancel  bool
+	}{
+		{name: "throttled", failure: apierrors.NewTooManyRequests("busy", 0)},
+		{name: "server requested backoff", failure: apierrors.NewServerTimeout(corev1.Resource("namespaces"), "get", 30)},
+		{name: "missing", failure: apierrors.NewNotFound(corev1.Resource("namespaces"), "fn")},
+		{name: "forbidden", failure: apierrors.NewForbidden(corev1.Resource("namespaces"), "fn", errors.New("denied"))},
+		{name: "canceled", failure: apierrors.NewServiceUnavailable("busy"), cancel: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			kc := fake.NewSimpleClientset()
+			a := &Agent{kubeClient: kc}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			reads := 0
+			kc.PrependReactor("get", "namespaces", func(ktest.Action) (bool, runtime.Object, error) {
+				reads++
+				if tc.cancel {
+					cancel()
+				}
+				return true, nil, tc.failure
+			})
+			ctx = a.withAdmissionNamespace(ctx, "fn")
+			if _, err := a.namespaceLabels(ctx, "fn"); !errors.Is(err, tc.failure) {
+				t.Fatalf("labels: %v", err)
+			}
+			if _, err := a.criuGroupScope(ctx, "fn"); !errors.Is(err, tc.failure) || reads != 1 {
+				t.Fatalf("scope: %v, %d reads", err, reads)
+			}
+		})
 	}
 }
