@@ -170,6 +170,7 @@ func TestNSColdCaptureCarriesOnlyCompileCaches(t *testing.T) {
 	pod.Spec.Containers[0].VolumeMounts = []corev1.VolumeMount{{Name: webhook.NSColdVolumeName, MountPath: webhook.NSColdRoot}}
 	const login = "cache/torchinductor/.netrc"
 	pod.Spec.Containers[0].Env = []corev1.EnvVar{{Name: "NETRC", Value: webhook.NSColdRoot + "/" + login}}
+	servePod(t, a, pod)
 	s := captured(t, a, pod)
 	if s.Capture == "" {
 		t.Fatal("nothing captured")
@@ -873,6 +874,7 @@ func TestNSColdRefusesCustomLauncherLogin(t *testing.T) {
 	pod, _ := stampedPod(t, pods, "uid-launcher", webhook.FallbackNSCold, map[string]string{"cache/torchinductor/kernel": "safe", "cache/torchinductor/login.bin": hostileNetrc})
 	pod.Spec.Containers[0].VolumeMounts = []corev1.VolumeMount{{Name: webhook.NSColdVolumeName, MountPath: webhook.NSColdRoot}}
 	pod.Spec.Containers[0].Env = []corev1.EnvVar{{Name: "NETRC", Value: webhook.NSColdRoot + "/cache/torchinductor/login.bin"}}
+	servePod(t, a, pod)
 	if s := captured(t, a, pod); s.Capture != "" {
 		t.Fatal("published a custom login path")
 	}

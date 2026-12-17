@@ -88,6 +88,7 @@ var (
 )
 
 var (
+	errNSColdLogin    = errors.New("unresolved or nonstandard login path in the cold namespace cachedir")
 	errNSColdChanged  = errors.New("the cold namespace cachedir changed while it was copied")
 	errNSColdOversize = errors.New("the cold namespace cachedir is larger than a capture may be")
 )
@@ -743,28 +744,37 @@ func (c *criuAutoRestorer) captureNSColdRank(ctx context.Context, pod *corev1.Po
 		metrics.CountNSColdCaptureSkip("engine-unknown")
 		return false, err
 	}
-	// Apply the same launch-path rule to this dedicated volume. A
-	// standard login file can be omitted by name. A custom or
-	// unresolved destination makes the tree unsafe to publish.
-	m := webhook.Mutator{Kube: c.a.kubeClient}
-	for i := range pod.Spec.Containers {
-		container := pod.Spec.Containers[i].DeepCopy()
-		mounted := false
-		for j := range container.VolumeMounts {
-			if vm := &container.VolumeMounts[j]; vm.Name == webhook.NSColdVolumeName {
-				vm.Name, mounted = webhook.CacheDirVolumeName, true
+	// Apply the ordinary launcher, process and symlink checks to this
+	// dedicated emptyDir. Keep the real volume name for mount discovery.
+	checkPod := pod.DeepCopy()
+	for _, cs := range [][]corev1.Container{checkPod.Spec.InitContainers, checkPod.Spec.Containers} {
+		for i := range cs {
+			for j := range cs[i].VolumeMounts {
+				vm := &cs[i].VolumeMounts[j]
+				if vm.Name == webhook.NSColdVolumeName {
+					vm.Name = webhook.CacheDirVolumeName
+				}
 			}
 		}
-		if !mounted {
-			continue
+	}
+	check := func() error {
+		denied, checkErr := c.a.volumeDenials(ctx, checkPod, webhook.NSColdVolumeName)
+		if checkErr != nil {
+			return checkErr
 		}
-		denied, _ := m.CachedirLauncherPaths(ctx, pod.Namespace, container)
 		for _, d := range denied {
+			// Standard login files are already omitted from the plan.
 			if !cachedirlayout.CredentialFile(d.Path) {
-				log.Warn("CRIU fallback: unresolved or nonstandard login path in the cold namespace cachedir")
-				return false, nil
+				return errNSColdLogin
 			}
 		}
+		return nil
+	}
+	if err = check(); errors.Is(err, errNSColdLogin) {
+		log.Warn(errNSColdLogin)
+		return false, nil
+	} else if err != nil {
+		return true, err
 	}
 	// Quiet first: nothing changed within cachedirSettle (I5).
 	var before nsColdListing
@@ -807,8 +817,15 @@ func (c *criuAutoRestorer) captureNSColdRank(ctx context.Context, pod *corev1.Po
 	defer lockNSColdRank(key, ordinal)()
 	start := time.Now()
 	id, man, err := c.a.publishNSCold(ctx, src, key, ordinal, before, entries, webhook.NSColdSource{
-		Spec: webhook.NSColdSpecOf(pod, gpuContainerIndex(pod)), Engine: engine})
+		Spec: webhook.NSColdSpecOf(pod, gpuContainerIndex(pod)), Engine: engine}, check)
 	switch {
+	case errors.Is(err, errNSColdLogin):
+		release()
+		log.Warn(errNSColdLogin)
+		return false, nil
+	case errors.Is(err, errCachedirRetry):
+		release()
+		return true, err
 	case errors.Is(err, errNSColdChanged):
 		release()
 		log.Info("CRIU fallback: the cold namespace cachedir changed while it was copied; nothing published, capturing on a later event")
@@ -854,7 +871,7 @@ func nsColdGenOf(id string) string {
 // the manifest, renames the directory to its content name (I3) and marks
 // it ready. It returns the capture's name, "" when there is no file to
 // capture. errNSColdChanged: nothing published.
-func (a *Agent) publishNSCold(ctx context.Context, src, key string, ordinal int, before nsColdListing, entries []fsaccess.Entry, source webhook.NSColdSource) (string, nsColdManifest, error) {
+func (a *Agent) publishNSCold(ctx context.Context, src, key string, ordinal int, before nsColdListing, entries []fsaccess.Entry, source webhook.NSColdSource, check func() error) (string, nsColdManifest, error) {
 	rnd := make([]byte, 8)
 	if _, err := rand.Read(rnd); err != nil {
 		return "", nsColdManifest{}, err
@@ -899,6 +916,11 @@ func (a *Agent) publishNSCold(ctx context.Context, src, key string, ordinal int,
 	}
 	if files == 0 {
 		return "", man, nil
+	}
+	// A launcher or child may have changed credentials while we copied.
+	// A denial here must discard the private copy before it becomes ready.
+	if checkErr := check(); checkErr != nil {
+		return "", man, checkErr
 	}
 	b, err := json.Marshal(man)
 	if err != nil {
