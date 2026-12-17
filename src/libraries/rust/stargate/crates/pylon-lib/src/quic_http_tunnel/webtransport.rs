@@ -107,6 +107,7 @@ async fn handle_webtransport_established_connection(
         task_tracker,
         move |send, recv, app| handle_webtransport_stream(send, recv, session_id, app),
         |error| tracing::warn!(%error, "WebTransport tunnel stream failed"),
+        None,
     )
     .await;
     // Keep the CONNECT stream alive until the session's streams finish.

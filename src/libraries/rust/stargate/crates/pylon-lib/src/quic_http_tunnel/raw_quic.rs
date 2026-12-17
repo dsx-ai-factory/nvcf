@@ -22,8 +22,7 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 use super::core::{
     ResponseBodyEventSink, TunnelRequestParts, TunnelRequestTransport, TunnelServerApp,
-    cut_at_drain_deadline, forward_tunnel_request, next_body_len, request_body_buffer,
-    serve_bidi_streams,
+    forward_tunnel_request, next_body_len, request_body_buffer, serve_bidi_streams,
 };
 
 // Bounds the wait after every response, not only during shutdown, where the
@@ -44,6 +43,7 @@ pub(super) async fn handle_raw_quic_connection(
         task_tracker,
         handle_stream,
         |error| tracing::warn!(%error, "quic tunnel stream failed"),
+        None,
     )
     .await;
     Ok(())
@@ -105,19 +105,6 @@ impl TunnelRequestTransport for RawQuicTunnelTransport {
 }
 
 pub(super) async fn handle_stream(
-    quinn_send: quinn::SendStream,
-    quinn_recv: quinn::RecvStream,
-    app: TunnelServerApp,
-) -> Result<()> {
-    let cut = app.cut.clone();
-    tokio::select! {
-        result = serve_stream(quinn_send, quinn_recv, app) => result,
-        // Dropping an unfinished stream resets it.
-        () = cut.cancelled() => Err(cut_at_drain_deadline()),
-    }
-}
-
-async fn serve_stream(
     quinn_send: quinn::SendStream,
     quinn_recv: quinn::RecvStream,
     app: TunnelServerApp,

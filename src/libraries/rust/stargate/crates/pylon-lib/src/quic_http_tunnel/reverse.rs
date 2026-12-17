@@ -356,6 +356,7 @@ pub async fn start_reverse_quic_tunnel(
             let mut handle =
                 ReverseQuicTunnelHandle::spawn(move |shutdown, stream_tracker| async move {
                     let _tunnel = (endpoint, open_tunnel);
+                    let cut = app.cut.clone();
                     serve_bidi_streams(
                         app,
                         connection,
@@ -363,6 +364,7 @@ pub async fn start_reverse_quic_tunnel(
                         stream_tracker,
                         handle_stream,
                         |error| tracing::warn!(%error, "reverse tunnel stream failed"),
+                        Some(cut),
                     )
                     .await;
                 });
@@ -472,6 +474,7 @@ async fn start_reverse_webtransport_tunnel(
                 stream_tracker,
                 move |send, recv, app| handle_webtransport_stream(send, recv, session_id, app),
                 |error| tracing::warn!(%error, "reverse WebTransport stream failed"),
+                None,
             )
             .await;
             linger_until_peer_closes(&connection, REVERSE_TUNNEL_CLOSE_LINGER).await;
