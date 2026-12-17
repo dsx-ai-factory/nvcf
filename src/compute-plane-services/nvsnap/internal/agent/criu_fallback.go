@@ -298,7 +298,7 @@ func (a *Agent) criuFallbackFor(ctx context.Context, ns, uri string, ordinal int
 	// The cluster's drivers keep CRIU from serving (driver_gate.go): the
 	// configuration falls back whatever its record says, or with none.
 	reason := ""
-	if why := a.driverGate(ctx); why != "" {
+	if webhook.DriverFallbackRequested(ctx) || a.driverGate(ctx) != "" {
 		reason = webhook.FallbackDriver
 	} else {
 		data, err := a.groupRecordData(ctx, key)

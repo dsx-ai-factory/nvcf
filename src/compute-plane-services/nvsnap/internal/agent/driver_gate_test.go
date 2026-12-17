@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/sirupsen/logrus"
@@ -542,41 +543,49 @@ func TestRestoreGroup_RankOnAnotherDriver(t *testing.T) {
 // read. Before, the report stopped at its first stamp.
 func TestDriverReportFollowsAnUpgrade(t *testing.T) {
 	noServiceAccount(t)
-	oldFile, oldRefresh := nvidiaVersionFile, driverReportRefresh
-	nvidiaVersionFile = filepath.Join(t.TempDir(), "version")
-	driverReportRefresh = 10 * time.Millisecond
-	t.Cleanup(func() { nvidiaVersionFile, driverReportRefresh = oldFile, oldRefresh })
-	write := func(v string) {
-		if err := os.WriteFile(nvidiaVersionFile, []byte("NVRM version: NVIDIA UNIX Open Kernel Module for x86_64  "+v+"  Release Build\n"), 0o644); err != nil {
+	oldFile := nvidiaVersionFile
+	dir, openErr := os.OpenRoot(t.TempDir())
+	if openErr != nil {
+		t.Fatal(openErr)
+	}
+	defer func() { _ = dir.Close() }()
+	nvidiaVersionFile = filepath.Join(dir.Name(), "version")
+	t.Cleanup(func() { nvidiaVersionFile = oldFile })
+	write := func(t *testing.T, v string) {
+		t.Helper()
+		if err := dir.WriteFile("version.next", []byte("NVRM version: NVIDIA UNIX Open Kernel Module for x86_64  "+v+"  Release Build\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := dir.Rename("version.next", "version"); err != nil {
 			t.Fatal(err)
 		}
 	}
-	write("580.95.05")
+	write(t, "580.95.05")
 	cs := fake.NewClientset()
 	a := &Agent{kubeClient: cs, log: logrus.New(), config: Config{NodeName: "gpu-1"}}
 	driverAgentPod(t, cs, a.criuFailedNamespace(), "gpu-1", 0)
-	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(cancel)
-	stamp := func() string {
-		p, err := cs.CoreV1().Pods(a.criuFailedNamespace()).Get(ctx, "nvsnap-agent-gpu-1", metav1.GetOptions{})
-		if err != nil {
-			t.Fatal(err)
-		}
-		return p.Annotations[DriverMajorAnnotation]
-	}
-	waitFor := func(want string) {
-		t.Helper()
-		for end := time.Now().Add(5 * time.Second); stamp() != want; {
-			if time.Now().After(end) {
-				t.Fatalf("stamp %q, want %q", stamp(), want)
+	// synctest.Test joins the reporter before the outer cleanup restores
+	// the version path. Its clock advances through the real refresh period.
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		check := func(want string) {
+			t.Helper()
+			synctest.Wait()
+			p, err := cs.CoreV1().Pods(a.criuFailedNamespace()).Get(ctx, "nvsnap-agent-gpu-1", metav1.GetOptions{})
+			if err != nil {
+				t.Fatal(err)
 			}
-			time.Sleep(5 * time.Millisecond)
+			if got := p.Annotations[DriverMajorAnnotation]; got != want {
+				t.Fatalf("stamp %q, want %q", got, want)
+			}
 		}
-	}
-	a.startDriverReport(ctx)
-	waitFor("580")
-	write("610.57.04")
-	waitFor("610")
+		a.startDriverReport(ctx)
+		check("580")
+		write(t, "610.57.04")
+		time.Sleep(driverReportRefresh)
+		check("610")
+	})
 }
 
 func TestDriverMismatchRejectsInventoryReadFailure(t *testing.T) {

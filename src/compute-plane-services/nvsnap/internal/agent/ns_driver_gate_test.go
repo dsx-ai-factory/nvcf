@@ -109,6 +109,19 @@ func TestDriverGateAdmissionHoldsNothing(t *testing.T) {
 	if has(worker, `"conditionType":"`+string(capturehold.Condition)+`"`) {
 		t.Errorf("a worker pod under an ineligible driver got the capture hold's readiness gate: %s", worker)
 	}
+
+	// A different admission can refresh the shared view between the
+	// namespace gate and fallback. Keep this admission's refusal.
+	gate := mut.NamespaceCapture.DriverGate
+	mut.NamespaceCapture.DriverGate = func(ctx context.Context) string {
+		why := gate(ctx)
+		a.seedDrivers(610)
+		return why
+	}
+	refreshed := admit(gatedPod(ns, "refreshed", gateGPUContainer()))
+	if !has(refreshed, `"`+webhook.FallbackDriver+`"`) || !has(refreshed, `"`+webhook.CacheDirVolumeName+`"`) {
+		t.Error("driver refusal lost when the view changed during admission")
+	}
 }
 
 // A pod is held for its capture only when every agent's driver is known
@@ -285,6 +298,31 @@ func TestDriverHoldNeedsEveryAgentKnown(t *testing.T) {
 				t.Errorf("the pod lost its fingerprint stamp: %s", engine)
 			}
 		})
+	}
+}
+
+// A warm scope lookup must never substitute for a live check when a
+// cachedir could be mounted or published under a reused namespace name.
+func TestFallbackChecksLiveNamespace(t *testing.T) {
+	const ns = "driver-fallback-scope"
+	a, kc := driverGateBed(t, ns)
+	ctx := t.Context()
+	if _, err := a.criuGroupScope(ctx, ns); err != nil {
+		t.Fatal(err)
+	}
+	kc.PrependReactor("get", "namespaces", func(ktest.Action) (bool, runtime.Object, error) {
+		return true, nil, errors.New("namespace unavailable")
+	})
+	if fb, _ := a.criuFallbackFor(ctx, ns, "cache://cfg", 0, ""); fb.Reason == webhook.FallbackDriver || fb.Capture != "" {
+		t.Error("computed a driver fallback from a stale scope")
+	}
+	if _, ok := a.cachedirSeedFor(ctx, ns, "cache://cfg", 0); ok {
+		t.Error("looked up a compile cache from a stale scope")
+	}
+	pod := enginePod(1)
+	pod.Namespace = ns
+	if _, _, err := a.podFallbackKey(ctx, pod); err == nil {
+		t.Error("accepted a publish key from a stale scope")
 	}
 }
 
