@@ -28,9 +28,9 @@ podDisruptionBudget:
 
 # Container registry credentials for pulling images
 registry:
-  # Use existing secret (leave empty to create one)
+  # An existing pull secret takes precedence over the settings below.
   existingSecret: ""
-  # Secret data (used only if existingSecret is empty)
+  # Set the server to create a secret and the username to use it for image pulls.
   server: ""
   username: ""
   password: ""
