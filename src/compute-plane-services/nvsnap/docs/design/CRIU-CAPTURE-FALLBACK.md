@@ -487,7 +487,8 @@ a cluster each configuration would spend up to three captures, each with a faile
   checks every rank's node before it starts (`groupDriverMismatch`), by the driver the node's agent stamps on its pod
   (this node's own for the leader): one rank on another driver ends the restore as not run, every pod of the instance
   is replaced, and the checkpoints are kept. A node whose agent reports no driver is not refused.
-- **No reports, no change.** With no agent reporting (an older agent build), keys and decisions are as before.
+- **Older agents.** With no agent reporting, group keys keep their original format. An incomplete view
+  still prevents a first capture hold.
 
 **Limits.**
 

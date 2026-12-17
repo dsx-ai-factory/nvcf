@@ -48,8 +48,8 @@ type NamespaceCaptureAdmission struct {
 	DriverGate func(ctx context.Context) string
 	// HoldGate is why no pod may be held for its capture though CRIU
 	// serves, "" when one may: the drivers are not all known (the
-	// agent's driverHoldable). It keeps holds only; a restore is checked
-	// on its own node. nil never gates.
+	// agent's driverHoldable). Checked only after the restore decision.
+	// A restore is checked on its own node. nil never gates.
 	HoldGate func(ctx context.Context) string
 }
 
@@ -69,6 +69,9 @@ type nsAdmission struct {
 	// is not its slot's placeholder; it starts cold, and a GPU pod gets
 	// the cachedir (FallbackNSCold).
 	cold bool
+	// driverFallback preserves a confirmed driver refusal even if
+	// another admission refreshes the driver view during this one.
+	driverFallback bool
 }
 
 // nsCaptureAdmission decides pod, as submitted, under namespace capture.
@@ -98,7 +101,7 @@ func (m *Mutator) nsCaptureAdmission(ctx context.Context, pod *corev1.Pod) nsAdm
 			if n.Config.Exclude.Excluded(pod) {
 				return nsAdmission{owned: true}
 			}
-			return nsAdmission{owned: true, patches: mp.annotation(nscapture.FingerprintAnnotation, nscapture.Fingerprint(&pod.Spec, pod.Namespace))}
+			return nsAdmission{owned: true, driverFallback: true, patches: mp.annotation(nscapture.FingerprintAnnotation, nscapture.Fingerprint(&pod.Spec, pod.Namespace))}
 		}
 	}
 	if n.Config.Exclude.Excluded(pod) {

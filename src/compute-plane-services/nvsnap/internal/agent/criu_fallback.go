@@ -289,7 +289,7 @@ func (a *Agent) namespaceUID(ctx context.Context, ns string) (string, error) {
 // changed only the workers, does not fall back either: a fallback leader
 // would keep its instance from ever capturing again.
 func (a *Agent) criuFallbackFor(ctx context.Context, ns, uri string, ordinal int, processConfig string) (webhook.CRIUFallback, bool) {
-	scope, err := a.criuGroupScope(ctx, ns)
+	scope, err := a.criuGroupScopeFresh(ctx, ns)
 	if err != nil {
 		return webhook.CRIUFallback{}, false
 	}
@@ -297,7 +297,7 @@ func (a *Agent) criuFallbackFor(ctx context.Context, ns, uri string, ordinal int
 	// The cluster's drivers keep CRIU from serving (driver_gate.go): the
 	// configuration falls back whatever its record says, or with none.
 	reason := ""
-	if why := a.driverGate(ctx); why != "" {
+	if webhook.DriverFallbackRequested(ctx) || a.driverGate(ctx) != "" {
 		reason = webhook.FallbackDriver
 	} else {
 		data, err := a.groupRecordData(ctx, key)
@@ -450,7 +450,7 @@ func (a *Agent) podFallbackKey(ctx context.Context, pod *corev1.Pod) (key string
 	if err != nil || ordinal < 0 {
 		return "", 0, fmt.Errorf("the pod carries no rank: %q", pod.Annotations[modelvolume.CacheOrdinalAnnotation])
 	}
-	scope, err := a.criuGroupScope(ctx, pod.Namespace)
+	scope, err := a.criuGroupScopeFresh(ctx, pod.Namespace)
 	if err != nil {
 		return "", 0, err
 	}
