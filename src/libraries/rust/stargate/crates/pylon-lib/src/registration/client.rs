@@ -194,7 +194,7 @@ impl InferenceServerRegistrationClient {
     /// returns what the drain did so that the caller can log it. If the
     /// session already stopped on its own, it returns that session's drain.
     pub async fn shutdown(&mut self) -> Option<DrainSummary> {
-        let summary = match self.running.take() {
+        match self.running.take() {
             Some(running) => {
                 let drain = self.drain.take();
                 if let Some(drain) = &drain {
@@ -204,16 +204,23 @@ impl InferenceServerRegistrationClient {
                 drain.and_then(|drain| drain.summary())
             }
             None => self.exited_drain.take(),
-        };
-        // Requests the drain left running end when Pylon exits. Closing their
-        // tunnels now, after the summary counted them, lets routers fail them
-        // at once instead of at the tunnel idle timeout.
+        }
+    }
+
+    /// Closes the reverse tunnels that a timed-out drain left open, so routers
+    /// end the requests still on them now instead of at their tunnel idle
+    /// timeout. It waits one close linger first, then up to 1 s for the
+    /// closes to reach the routers; Pylon runs it alongside its other shutdown
+    /// steps, after `shutdown`.
+    pub async fn close_open_tunnels(&self) {
         if let Some(open_tunnels) = &self.open_tunnels {
             open_tunnels
-                .close_all(super::TUNNEL_CLOSE_FLUSH_TIMEOUT)
+                .close_all(
+                    super::REVERSE_TUNNEL_CLOSE_LINGER,
+                    super::TUNNEL_CLOSE_FLUSH_TIMEOUT,
+                )
                 .await;
         }
-        summary
     }
 
     pub async fn wait_for_exit(&mut self) -> std::result::Result<(), tokio::task::JoinError> {

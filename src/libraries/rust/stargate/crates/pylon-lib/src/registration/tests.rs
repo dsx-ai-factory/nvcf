@@ -556,6 +556,23 @@ fn router_series_stay_while_a_newer_task_for_the_router_runs() {
 }
 
 #[test]
+fn router_series_go_with_the_last_task_even_when_it_never_advertised() {
+    let metrics = PylonMetrics::new().expect("metrics should initialize");
+    let update = registration_with_active_model(false, false);
+    let mut draining = RouterAdvertisedStatusTracker::new(Some(metrics.as_ref()), "router-a");
+    draining.record_successful_advertisement(advertised_model_statuses(&update));
+    // The router rejoined while the old task drains, but the new task never
+    // connects, and the old task ends first.
+    let rejoined = RouterAdvertisedStatusTracker::new(Some(metrics.as_ref()), "router-a");
+
+    drop(draining);
+    drop(rejoined);
+
+    let body = metrics.gather_text().expect("metrics should encode");
+    assert!(!body.contains(r#"router="router-a""#), "{body}");
+}
+
+#[test]
 fn router_advertisement_metrics_remove_models_omitted_from_next_snapshot() {
     let metrics = PylonMetrics::new().expect("metrics should initialize");
     let update = registration_with_active_model(false, false);

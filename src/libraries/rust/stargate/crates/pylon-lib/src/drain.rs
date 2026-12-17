@@ -195,10 +195,16 @@ impl OpenTunnels {
         }
     }
 
-    /// Closes every open tunnel, which ends the requests still on it, and
-    /// waits up to `flush_timeout` for the closes to reach the routers.
+    /// Waits `linger`, then closes every tunnel still open, which ends the
+    /// requests still on it, and waits up to `flush_timeout` for the closes
+    /// to reach the routers. The linger lets a response that finished just
+    /// before through a relay, which drops what it holds when a tunnel closes.
     /// Returns how many tunnels it closed.
-    pub(crate) async fn close_all(&self, flush_timeout: Duration) -> usize {
+    pub(crate) async fn close_all(&self, linger: Duration, flush_timeout: Duration) -> usize {
+        if self.tunnels.lock().is_empty() {
+            return 0;
+        }
+        tokio::time::sleep(linger).await;
         let tunnels: Vec<_> = self
             .tunnels
             .lock()

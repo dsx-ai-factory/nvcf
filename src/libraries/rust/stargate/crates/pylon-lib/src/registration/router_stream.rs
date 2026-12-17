@@ -179,6 +179,7 @@ pub(super) async fn run_router_registration_stream(
         tick_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut changes_open = true;
         let mut coalesced_send_at: Option<Instant> = None;
+        let mut router_ended_stream = false;
 
         let stopped = loop {
             let reverse_connected = tokio::select! {
@@ -236,6 +237,7 @@ pub(super) async fn run_router_registration_stream(
                                 cluster_id = %config.cluster_id,
                                 "Stargate registration response stream ended"
                             );
+                            router_ended_stream = true;
                             break false;
                         }
                         Some(Err(error)) => {
@@ -308,6 +310,20 @@ pub(super) async fn run_router_registration_stream(
             if stopped {
                 task.shutdown(config.shutdown_drain_timeout).await;
             } else {
+                if router_ended_stream {
+                    // A router that shuts down sends requests until it ends the
+                    // stream, so the tunnel keeps accepting them for the accept
+                    // window, as in Pylon's own drain, unless it closes first.
+                    let accept_window =
+                        super::REVERSE_TUNNEL_ACCEPT_WINDOW.min(config.shutdown_drain_timeout);
+                    tokio::select! {
+                        _ = tokio::time::timeout(
+                            accept_window,
+                            reverse_state_rx.wait_for(|state| !state.is_connected()),
+                        ) => {}
+                        _ = stop.cancelled() => {}
+                    }
+                }
                 // The router ended the stream. A router that is leaving also
                 // drops out of discovery, which stops this task, and then its
                 // tunnel gets the drain bound like any retired router's.
@@ -436,11 +452,7 @@ impl Drop for RouterAdvertisedStatusTracker<'_> {
         let Some(metrics) = self.metrics else {
             return;
         };
-        if metrics.end_router_task(self.router_addr) {
-            for advertised in self.last_advertised.drain(..) {
-                metrics.remove_model_advertised_status(self.router_addr, &advertised.model_id);
-            }
-        }
+        metrics.end_router_task(self.router_addr);
     }
 }
 
