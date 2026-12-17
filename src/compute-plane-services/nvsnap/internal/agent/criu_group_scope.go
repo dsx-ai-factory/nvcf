@@ -16,7 +16,6 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/checkpointstore"
-	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/rootfsonly"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 )
 
@@ -74,19 +73,15 @@ func (a *Agent) criuGroupScopeFresh(ctx context.Context, ns string) (string, err
 	return scope, nil
 }
 
-// criuCaptureScope supplies both manifests from one namespace read. A
-// configured tenant must come from the namespace of the original pod,
-// even if a deployment was replaced while the dump ran.
-func (a *Agent) criuCaptureScope(ctx context.Context, req CheckpointRequest) (map[string]string, error) {
-	if a.config.TenantLabel == "" {
-		scope, err := a.criuGroupScope(ctx, req.Namespace)
-		return map[string]string{checkpointstore.CRIUScopeMetaKey: scope}, err
+// criuCaptureScope supplies both manifests from the same verified pod,
+// including deployments that use function versions without a tenant label.
+func (a *Agent) criuCaptureScope(ctx context.Context, req CheckpointRequest) (map[string]string, *corev1.Pod, error) {
+	if a.kubeClient == nil && a.config.TenantLabel == "" {
+		return map[string]string{checkpointstore.CRIUScopeMetaKey: criuScopeOf(req.Namespace, nil)}, &corev1.Pod{}, nil
 	}
-	source, err := a.captureSourceScope(ctx, rootfsonly.CaptureRequest{
-		Namespace: req.Namespace, Name: req.PodName, PodUID: req.SourcePodUID,
-	})
+	source, pod, err := a.captureSourcePod(ctx, req.Namespace, req.PodName, req.SourcePodUID)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	scope := webhook.CRIUNamespaceScope(source.Namespace) + "/" + source.UID
 	if source.Function != "" {
@@ -95,7 +90,7 @@ func (a *Agent) criuCaptureScope(ctx context.Context, req CheckpointRequest) (ma
 	return map[string]string{
 		checkpointstore.CRIUScopeMetaKey:    scope,
 		checkpointstore.SourceTenantMetaKey: source.Tenant,
-	}, nil
+	}, pod, nil
 }
 
 func criuScopeOf(ns string, labels map[string]string) string {

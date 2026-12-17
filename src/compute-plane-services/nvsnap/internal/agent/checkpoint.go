@@ -1269,7 +1269,7 @@ func (a *Agent) Checkpoint(ctx context.Context, req CheckpointRequest) (_ *Check
 	// timing.
 	req.SourcePodUID = sourceUID
 	captureScope := a.recordCRIUCapture(ctx, catalog.Hash, checkpointID, req, containerInfo.Image, gpushareInfo != nil, log)
-	if a.l2Backend != nil {
+	if a.l2Backend != nil && captureScope != nil {
 		hostDumpPath, hostPathErr := a.checkpointHostPath(checkpointDir)
 		if hostPathErr != nil {
 			log.WithError(hostPathErr).Warn("L2 promote skipped: cannot translate checkpoint dir to host path")

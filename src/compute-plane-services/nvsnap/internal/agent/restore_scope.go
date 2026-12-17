@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"strings"
 
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/fields"
 
@@ -37,18 +38,25 @@ func (a *Agent) filesystemScope(ctx context.Context, ns string) (checkpointstore
 // A queued pod may have disappeared before its namespace was read.
 // Verify it still belongs to the lifetime recorded on the capture.
 func (a *Agent) captureSourceScope(ctx context.Context, req rootfsonly.CaptureRequest) (checkpointstore.FilesystemScope, error) {
-	scope, err := a.filesystemScope(ctx, req.Namespace)
+	scope, _, err := a.captureSourcePod(ctx, req.Namespace, req.Name, req.PodUID)
+	return scope, err
+}
+
+// Read the namespace first. A matching pod UID then proves membership in
+// that lifetime. Derive capture metadata from this same pod snapshot.
+func (a *Agent) captureSourcePod(ctx context.Context, namespace, name, uid string) (checkpointstore.FilesystemScope, *corev1.Pod, error) {
+	scope, err := a.filesystemScope(ctx, namespace)
 	if err != nil {
-		return scope, err
+		return scope, nil, err
 	}
-	p, err := a.kubeClient.CoreV1().Pods(req.Namespace).Get(ctx, req.Name, metav1.GetOptions{})
+	p, err := a.kubeClient.CoreV1().Pods(namespace).Get(ctx, name, metav1.GetOptions{})
 	if err != nil {
-		return checkpointstore.FilesystemScope{}, err
+		return checkpointstore.FilesystemScope{}, nil, err
 	}
-	if req.PodUID == "" || string(p.UID) != req.PodUID || p.DeletionTimestamp != nil {
-		return checkpointstore.FilesystemScope{}, errors.New("the capture pod was replaced or is terminating")
+	if uid == "" || string(p.UID) != uid || p.DeletionTimestamp != nil {
+		return checkpointstore.FilesystemScope{}, nil, errors.New("the capture pod was replaced or is terminating")
 	}
-	return scope, nil
+	return scope, p, nil
 }
 
 // overlayScopeMismatch returns why an overlay of capture hash may not be

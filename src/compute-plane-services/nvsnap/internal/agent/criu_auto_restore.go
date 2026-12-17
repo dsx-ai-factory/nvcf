@@ -797,9 +797,9 @@ func (c *criuAutoRestorer) Blocked(ctx context.Context, id string) bool {
 // nvsnap.io/restore-from restores. The checkpoint stays where it is; only
 // the record is written. Return the same scope for the L2 manifest.
 func (a *Agent) recordCRIUCapture(ctx context.Context, hash, checkpointID string, req CheckpointRequest, image string, gpushare bool, log *logrus.Entry) map[string]string {
-	scope, err := a.criuCaptureScope(ctx, req)
+	scope, pod, err := a.criuCaptureScope(ctx, req)
 	if err != nil {
-		log.WithError(err).Warn("CRIU capture not recorded: cannot read the namespace's tenant scope; pods restoring from it will start fresh")
+		log.WithError(err).Warn("CRIU capture not recorded: cannot verify the source pod and namespace")
 		return nil
 	}
 	r, ok := a.captureBackend.(checkpointstore.ManifestRecorder)
@@ -828,7 +828,7 @@ func (a *Agent) recordCRIUCapture(ctx context.Context, hash, checkpointID string
 		},
 	}
 	maps.Copy(m.SourcePodMeta, scope)
-	if gpushare || a.podGPUShareMounted(ctx, req.Namespace, req.PodName, req.ContainerName) {
+	if gpushare || webhook.GPUShareMounted(pod, req.ContainerName) {
 		// The restore mounts the checkpoint's chunk store and the library.
 		// It must also when the pod had them mounted but its processes
 		// never loaded the library (their GPU state went through the CUDA
@@ -837,22 +837,18 @@ func (a *Agent) recordCRIUCapture(ctx context.Context, hash, checkpointID string
 		// mountpoint .../nvsnap").
 		m.SourcePodMeta["gpushare"] = "true"
 	}
-	if id := a.podBundle(ctx, req.Namespace, req.PodName); id != "" {
+	if id := webhook.PodBundleID(pod); id != "" {
 		// ... the library of the bundle version the pod ran with.
 		m.SourcePodMeta[webhook.BundleMeta] = id
 	}
-	if entry := a.containerColdEntrypoint(ctx, req.Namespace, req.PodName, req.ContainerName); len(entry) > 0 {
+	if entry := a.podColdEntrypoint(ctx, pod, req.ContainerName); len(entry) > 0 {
 		// A placeholder whose restore fails, in a pod nothing would
 		// recreate, starts the workload in place with it.
 		if b, err := json.Marshal(entry); err == nil {
 			m.SourcePodMeta[webhook.ColdEntrypointMeta] = string(b)
 		}
 	}
-	pc, err := a.podProcessConfig(ctx, req.Namespace, req.PodName)
-	if err != nil {
-		log.WithError(err).Warn("CRIU capture not recorded: cannot read the pod's process configuration; pods restoring from it will start fresh")
-		return scope
-	}
+	pc := pod.Annotations[webhook.ProcessConfigAnnotation]
 	if pc != "" {
 		// A pod restores from it only with the same process configuration
 		// of the checkpointed container (of every container when the
