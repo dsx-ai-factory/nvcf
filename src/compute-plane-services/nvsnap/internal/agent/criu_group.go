@@ -1135,9 +1135,11 @@ func (c *criuAutoRestorer) captureGroup(ctx context.Context, leader *corev1.Pod,
 			}
 		}
 	}
-	results, stopped, err := c.checkpointInstance(cctx, ranks, companions, companionContainers, log)
+	results, stopped, err := c.checkpointInstance(cctx, ranks, companions, companionContainers, log, dispatchOf(key, record))
 	data := record.Data
 	delete(data, captureMembersKey)
+	delete(data, captureDriverKey)
+	delete(data, captureDriverEpochKey)
 	if err != nil {
 		c.captureFailed(context.WithoutCancel(ctx), data, members, err, log)
 	} else {
@@ -2369,7 +2371,7 @@ func recordOf(d map[string]string, id string) bool {
 // liveness probe) would take down an instance resumed after it. Its pods
 // are replaced by a restore instead (captureGroup). stopped reports that
 // a failed capture got as far as stopping the instance.
-func (c *criuAutoRestorer) checkpointInstance(ctx context.Context, ranks, companions []*corev1.Pod, companionContainers map[string]string, log *logrus.Entry) (results []*CheckpointResult, stopped bool, err error) {
+func (c *criuAutoRestorer) checkpointInstance(ctx context.Context, ranks, companions []*corev1.Pod, companionContainers map[string]string, log *logrus.Entry, dispatch *captureDispatch) (results []*CheckpointResult, stopped bool, err error) {
 	defer metrics.Active("checkpoint")()
 	capture := time.Now().UTC().Format("20060102T150405.000000000")
 	reqs := make([]CheckpointRequest, 0, len(ranks)+len(companions))
@@ -2404,7 +2406,7 @@ func (c *criuAutoRestorer) checkpointInstance(ctx context.Context, ranks, compan
 		}
 		return out, true, nil
 	}
-	res, err := c.a.groupCheckpoint(ctx, GroupCheckpointRequest{Members: reqs}, log)
+	res, err := c.a.groupCheckpoint(ctx, GroupCheckpointRequest{Members: reqs, dispatch: dispatch}, log)
 	stopped = res != nil && res.Fabric.Went
 	if err != nil {
 		return nil, stopped, err

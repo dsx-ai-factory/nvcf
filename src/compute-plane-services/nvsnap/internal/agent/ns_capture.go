@@ -462,6 +462,9 @@ type nsEngine struct {
 	// refused that way for the first time, is what CommitRecord records
 	// for the next attempt to compare.
 	key, priorRacy, racyRefusal string
+	dispatch                    *captureDispatch
+	// failedAfterStop means DeleteMembers must replace this claim after an unsuccessful dump.
+	failedAfterStop bool
 	// scanChurn is set by a Checkpoint that failed because a member's
 	// shim answered busy for scan churn (scanChurned): CommitRecord
 	// records nsScanChurnKey.
@@ -806,13 +809,15 @@ func (e *nsEngine) ClaimRecord(ctx context.Context, key string, plan *nscapture.
 		return false, "", nil // another capture took the record between the writes
 	}
 	e.key, e.priorRacy = key, rec.Data[nsRacyRefusalKey]
+	e.dispatch = dispatchOf(key, rec)
 	return true, claim, nil
 }
 
 // nsCaptureTimeout bounds a namespace's group checkpoint, as v1's.
 var nsCaptureTimeout = criuGroupCaptureTimeout
 
-func (e *nsEngine) Checkpoint(ctx context.Context, plan *nscapture.Plan) ([]nscapture.MemberResult, bool, error) {
+func (e *nsEngine) Checkpoint(ctx context.Context, plan *nscapture.Plan) (results []nscapture.MemberResult, stopped bool, err error) {
+	defer func() { e.failedAfterStop = stopped && err != nil }()
 	a := e.n.a
 	capture := time.Now().UTC().Format("20060102T150405.000000000")
 	reqs := make([]CheckpointRequest, len(plan.Members))
@@ -825,8 +830,8 @@ func (e *nsEngine) Checkpoint(ctx context.Context, plan *nscapture.Plan) ([]nsca
 	}
 	cctx, cancel := context.WithTimeout(ctx, nsCaptureTimeout)
 	defer cancel()
-	res, err := a.groupCheckpoint(cctx, GroupCheckpointRequest{Members: reqs, minMembers: 1}, e.log)
-	stopped := res != nil && res.Fabric.Went
+	res, err := a.groupCheckpoint(cctx, GroupCheckpointRequest{Members: reqs, minMembers: 1, dispatch: e.dispatch}, e.log)
+	stopped = res != nil && res.Fabric.Went
 	if err != nil {
 		// A quiesce the shim refused by name, before anything stopped:
 		// a structural refusal of the configuration, not a failed
@@ -956,6 +961,11 @@ func (e *nsEngine) CommitRecord(ctx context.Context, key, claim string, rec nsca
 		if failure != nil {
 			d["state"] = criuGroupStateFailed
 			setFailure(d, "reason", nsRefusalReason(failure))
+			// A stopped failure commits before DeleteMembers. Preserve its
+			// exact claim and original UIDs across that crash window.
+			if e.failedAfterStop && e.dispatch != nil && e.dispatch.Claim == claim {
+				d[captureCleanupKey], d[captureMembersKey] = claim, e.dispatch.members
+			}
 		}
 		if failure != nil && e.racyRefusal != "" {
 			d[nsRacyRefusalKey] = e.racyRefusal
@@ -1262,9 +1272,23 @@ func (e *nsEngine) DeleteMembers(ctx context.Context, d nscapture.Deletion, pods
 	if len(pods) > 0 {
 		e.n.membersDeleted(ctx, pods[0].Namespace, d, e.log)
 	}
+	recoverable := e.failedAfterStop && e.dispatch != nil && d.Record == e.dispatch.Key
+	done := true
 	for _, p := range pods {
-		if err := e.n.a.deletePodRetrying(ctx, p.Namespace, p.Name, p.UID); err != nil {
+		var err error
+		if recoverable {
+			err = e.n.a.replaceCaptureMember(ctx, p.Namespace, captureMember{Name: p.Name, UID: p.UID})
+		} else {
+			err = e.n.a.deletePodRetrying(ctx, p.Namespace, p.Name, p.UID)
+		}
+		if err != nil {
+			done = false
 			e.log.WithError(err).WithField("pod", p.Name).Error("namespace capture: cannot delete a member's pod")
+		}
+	}
+	if done && recoverable {
+		if err := e.n.c.clearCaptureCleanup(ctx, e.dispatch); err != nil {
+			e.log.WithError(err).Warn("namespace capture: cannot clear the recovery marker")
 		}
 	}
 }

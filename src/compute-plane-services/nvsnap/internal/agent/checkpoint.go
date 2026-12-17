@@ -368,6 +368,9 @@ type CheckpointRequest struct {
 	// GroupFreeze makes the member wait at its group's freeze point
 	// (group_freeze.go) before its dump, so the group stops together.
 	GroupFreeze bool `json:"groupFreeze,omitempty"`
+	// Recovery identifies an automatic group capture. Each participating
+	// node records its agent epoch before it can stop the pod.
+	Recovery *captureDispatch `json:"recovery,omitempty"`
 	// KeepPeers, when set, are the addresses of a namespace capture's
 	// members (pod IPs and the cluster IPs of Services that lead only to
 	// members): once the member is released from its freeze point, every
@@ -693,6 +696,12 @@ func (a *Agent) Checkpoint(ctx context.Context, req CheckpointRequest) (_ *Check
 		return nil, fmt.Errorf("%w: container %s", ErrCaptureInProgress, containerInfo.ID)
 	}
 	defer a.capturing.Delete(containerInfo.ID)
+	if req.Recovery != nil {
+		if err = a.acceptCapture(ctx, req); err != nil {
+			discoverSpan.End()
+			return nil, fmt.Errorf("record capture participation: %w", err)
+		}
+	}
 	discoverSpan.SetAttributes(
 		attribute.String("nvsnap.container_id", containerInfo.ID[:12]),
 		attribute.Int("nvsnap.container_pid", int(containerInfo.PID)),

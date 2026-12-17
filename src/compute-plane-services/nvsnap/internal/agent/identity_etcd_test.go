@@ -1157,11 +1157,11 @@ func TestCheckpointInstance_PeerResetRequest(t *testing.T) {
 	}
 	c := idAgent(t, fake.NewSimpleClientset(), true).criuRestorer()
 	w := idWorker("w", idOldIP)
-	if _, _, err := c.checkpointInstance(context.Background(), []*corev1.Pod{w}, nil, nil, idLog()); err != nil || got != nil {
+	if _, _, err := c.checkpointInstance(context.Background(), []*corev1.Pod{w}, nil, nil, idLog(), nil); err != nil || got != nil {
 		t.Fatalf("plain capture: reset %v (%v)", got, err)
 	}
 	ctx := withPeerReset(context.Background(), memberAddresses([]*corev1.Pod{w}))
-	if _, _, err := c.checkpointInstance(ctx, []*corev1.Pod{w}, nil, nil, idLog()); err != nil || strings.Join(got, ",") != idOldIP {
+	if _, _, err := c.checkpointInstance(ctx, []*corev1.Pod{w}, nil, nil, idLog(), nil); err != nil || strings.Join(got, ",") != idOldIP {
 		t.Fatalf("identity capture: reset %v (%v)", got, err)
 	}
 }
@@ -2667,7 +2667,7 @@ func TestCheckpointInstance_PeerResetNotDoneFails(t *testing.T) {
 	c := idAgent(t, fake.NewSimpleClientset(), true).criuRestorer()
 	w := idWorker("w", idOldIP)
 	ctx := withPeerReset(context.Background(), memberAddresses([]*corev1.Pod{w}))
-	if _, stopped, err := c.checkpointInstance(ctx, []*corev1.Pod{w}, nil, nil, idLog()); err == nil || !stopped {
+	if _, stopped, err := c.checkpointInstance(ctx, []*corev1.Pod{w}, nil, nil, idLog(), nil); err == nil || !stopped {
 		t.Fatalf("stopped %v, %v; want the capture failed and its pods replaced", stopped, err)
 	}
 	reqs := []CheckpointRequest{{PodName: "r0", ResetPeersOutside: []string{idOldIP}}, {PodName: "c0"}}

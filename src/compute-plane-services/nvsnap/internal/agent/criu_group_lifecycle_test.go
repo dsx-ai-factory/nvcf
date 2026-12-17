@@ -413,11 +413,14 @@ func TestRecoverInterruptedCaptures(t *testing.T) {
 			}
 			pods = append(pods, p)
 		}
-		cm, err := c.claimCapture(ctx, key, 0, pods)
+		driver := &Agent{kubeClient: kc, log: quietLog(), config: Config{NodeName: pods[0].Spec.NodeName}}
+		cm, err := driver.criuRestorer().claimCapture(ctx, key, 0, pods)
 		if err != nil {
 			t.Fatal(err)
 		}
 		cm.Data["startedAt"] = at.UTC().Format(time.RFC3339Nano)
+		cm.Data[captureDispatchKey] = "session"
+		cm.Data[captureEpochPrefix+"1"] = "previous-agent"
 		if _, err := kc.CoreV1().ConfigMaps("nvsnap-system").Update(ctx, cm, metav1.UpdateOptions{}); err != nil {
 			t.Fatal(err)
 		}
@@ -1439,5 +1442,107 @@ func TestInterruptedCaptureResumesCleanup(t *testing.T) {
 	}
 	if record, err := restart().claimCapture(ctx, "k1", 0, []*corev1.Pod{&p0}); err != nil || record == nil {
 		t.Fatalf("new bundle cannot capture after cleanup: %v", err)
+	}
+}
+
+// A failed recovery survives the startup retry budget. Even if the
+// original node has since gone, the next sweep can finish the exact
+// claim, protecting a replacement with the same name.
+func TestInterruptedCaptureSweepRetriesPendingCleanup(t *testing.T) {
+	noServiceAccount(t)
+	setDeleteRetry(t, time.Millisecond, 2*time.Millisecond, 40*time.Millisecond)
+	ctx := t.Context()
+	p, q := stsRank("kimi-0", "0", "2", "owner", true), stsRank("kimi-1", "1", "2", "owner", true)
+	p.Spec.NodeName, q.Spec.NodeName = "gpu1", "gpu2"
+	kc := fake.NewSimpleClientset(&p, &q)
+	down := true
+	kc.PrependReactor("get", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+		if down {
+			return true, nil, apierrors.NewServiceUnavailable("apiserver unavailable")
+		}
+		return false, nil, nil
+	})
+	driver := (&Agent{kubeClient: kc, log: quietLog(), config: Config{NodeName: "gpu1"}}).criuRestorer()
+	if _, err := driver.claimCapture(ctx, "k1", 0, []*corev1.Pod{&p, &q}); err != nil {
+		t.Fatal(err)
+	}
+	driver.resolveAbandonedVerifies(ctx, time.Now())
+	if got := groupData(t, kc)["state"]; got != criuGroupStateCapturing {
+		t.Fatalf("sweep interrupted a live capture: %s", got)
+	}
+	driver.recoverInterruptedCaptures(ctx, time.Now())
+	down = false
+	if !pendingCaptureCleanup(groupData(t, kc)) {
+		t.Fatal("cleanup marker lost during outage")
+	}
+	p.UID = "new"
+	if _, err := kc.CoreV1().Pods(p.Namespace).Update(ctx, &p, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	setRecord(t, kc, map[string]string{groupAgentBundleKey: "old"})
+	sweeper := (&Agent{kubeClient: kc, log: quietLog(), config: Config{NodeName: "gpu3"}}).criuRestorer()
+	sweeper.resolveAbandonedVerifies(ctx, time.Now())
+	if left := remainingPods(t, kc); !slices.Equal(left, []string{p.Name}) || pendingCaptureCleanup(groupData(t, kc)) {
+		t.Fatalf("sweep left pods %v, record %v", left, groupData(t, kc))
+	}
+	if record, err := sweeper.claimCapture(ctx, "k1", 0, []*corev1.Pod{&p}); err != nil || record == nil {
+		t.Fatalf("another bundle cannot claim after recovery: %v", err)
+	}
+}
+
+// LeaveOut can remove the driver from the plan without changing who
+// owns the claim. The first kept rank has not accepted any work yet.
+func TestInterruptedCaptureTrimmedDriver(t *testing.T) {
+	noServiceAccount(t)
+	ctx := t.Context()
+	p := stsRank("kimi-0", "0", "1", "owner", true)
+	p.Spec.NodeName = "gpu1"
+	kc := fake.NewSimpleClientset(&p)
+	node := func(name string) *criuAutoRestorer {
+		return (&Agent{kubeClient: kc, log: quietLog(), config: Config{NodeName: name}}).criuRestorer()
+	}
+	if _, err := node("driver").claimCapture(ctx, "k1", 0, []*corev1.Pod{&p}); err != nil {
+		t.Fatal(err)
+	}
+	node("gpu1").recoverInterruptedCaptures(ctx, time.Now())
+	if len(remainingPods(t, kc)) != 1 {
+		t.Fatal("a restart of the first kept rank before dispatch lost the claim")
+	}
+	node("driver").recoverInterruptedCaptures(ctx, time.Now())
+	if len(remainingPods(t, kc)) != 0 {
+		t.Fatal("the original driver could not recover its claim")
+	}
+}
+
+func TestInterruptedCaptureSweepAfterFailedTransition(t *testing.T) {
+	noServiceAccount(t)
+	ctx := t.Context()
+	p := stsRank("kimi-0", "0", "1", "owner", true)
+	p.Spec.NodeName = "gpu1"
+	kc := fake.NewSimpleClientset(&p)
+	down := true
+	kc.PrependReactor("update", "configmaps", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		cm := action.(k8stesting.UpdateAction).GetObject().(*corev1.ConfigMap)
+		if pendingCaptureCleanup(cm.Data) && down {
+			return true, nil, apierrors.NewServiceUnavailable("apiserver unavailable")
+		}
+		return false, nil, nil
+	})
+	driver := (&Agent{kubeClient: kc, log: quietLog(), config: Config{NodeName: "gpu1"}}).criuRestorer()
+	if _, err := driver.claimCapture(ctx, "k1", 0, []*corev1.Pod{&p}); err != nil {
+		t.Fatal(err)
+	}
+	restarted := (&Agent{kubeClient: kc, log: quietLog(), config: Config{NodeName: "gpu1"}}).criuRestorer()
+	restarted.watchStart = time.Now()
+	short, cancel := context.WithTimeout(ctx, 30*time.Millisecond)
+	restarted.recoverInterruptedCaptures(short, restarted.watchStart)
+	cancel()
+	down = false
+	if len(remainingPods(t, kc)) != 1 || groupData(t, kc)["state"] != criuGroupStateCapturing {
+		t.Fatal("a failed transition deleted a member")
+	}
+	restarted.resolveAbandonedVerifies(ctx, time.Now())
+	if len(remainingPods(t, kc)) != 0 || groupData(t, kc)["state"] != criuGroupStateFailed {
+		t.Fatal("the first sweep after API recovery did not retry the interrupted claim")
 	}
 }
