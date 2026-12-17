@@ -670,19 +670,29 @@ func (s *haTopologyScan) judgeAllowedTopologies(ctx context.Context, client kube
 			classes = []*storagev1.StorageClass{class}
 		} else {
 			for _, t := range e.svc.sts.Spec.VolumeClaimTemplates {
-				sc, known := s.claimClass(ctx, client, t.Spec.StorageClassName, class)
+				sc, missing, known := s.claimClass(ctx, client, t.Spec.StorageClassName, class)
+				if missing {
+					s.finding(haFailsEnforced, haStorageZonesAdvice, "%s: claim template %s names StorageClass %s, "+
+						"which does not exist, so a member that needs a new volume cannot get one; %s", e.svc.name,
+						t.Name, *t.Spec.StorageClassName, s.mode.asks(haFailsEnforced, "a StorageClass that exists"))
+				}
 				if known && sc != nil && !slices.Contains(classes, sc) {
 					classes = append(classes, sc)
 				}
 			}
 		}
+		// Every claim of a member is provisioned for the node it runs on, so
+		// its classes' topologies hold together: their intersection.
+		var restricting []string
+		var allowed []string
+		in := slices.Clone(e.nodes)
 		for _, sc := range classes {
 			if len(sc.AllowedTopologies) == 0 {
 				continue
 			}
 			// An empty term matches no node, so a list of only empty terms
 			// admits none; an empty list, above, admits every node.
-			allowed, ok := zoneTerms(sc.AllowedTopologies)
+			zones, ok := zoneTerms(sc.AllowedTopologies)
 			if !ok {
 				if !warned[sc.Name] {
 					warned[sc.Name] = true
@@ -694,22 +704,29 @@ func (s *haTopologyScan) judgeAllowedTopologies(ctx context.Context, client kube
 				}
 				continue
 			}
-			var in []*corev1.Node
-			for _, n := range e.nodes {
-				if topologyAdmits(sc.AllowedTopologies, n) {
-					in = append(in, n)
-				}
+			restricting = append(restricting, sc.Name)
+			if allowed == nil {
+				allowed = zones
+			} else {
+				allowed = slices.DeleteFunc(allowed, func(z string) bool { return !slices.Contains(zones, z) })
 			}
-			if zones, _ := zonesOf(in); len(zones) < haMinZones {
-				where := "only in zone(s) " + strings.Join(allowed, ", ")
-				if len(allowed) == 0 {
-					where = "in no zone"
-				}
-				s.finding(haFailsEnforced, haStorageZonesAdvice, "%s: StorageClass %s provisions volumes %s "+
-					"(allowedTopologies), where its eligible nodes span %d zone(s)%s; %s, one for each "+
-					"member", e.svc.name, sc.Name, where, len(zones), describeZonesIn(zones),
-					s.mode.asks(haFailsEnforced, fmt.Sprintf("at least %d zones", haMinZones)))
+			in = slices.DeleteFunc(in, func(n *corev1.Node) bool { return !topologyAdmits(sc.AllowedTopologies, n) })
+		}
+		if len(restricting) == 0 {
+			continue
+		}
+		if zones, _ := zonesOf(in); len(zones) < haMinZones {
+			where := "only in zone(s) " + strings.Join(allowed, ", ")
+			if len(allowed) == 0 {
+				where = "in no zone"
 			}
+			which := "StorageClass " + restricting[0] + " provisions"
+			if len(restricting) > 1 {
+				which = "StorageClasses " + joinAnd(restricting) + " together provision"
+			}
+			s.finding(haFailsEnforced, haStorageZonesAdvice, "%s: %s volumes %s (allowedTopologies), where its "+
+				"eligible nodes span %d zone(s)%s; %s, one for each member", e.svc.name, which, where, len(zones),
+				describeZonesIn(zones), s.mode.asks(haFailsEnforced, fmt.Sprintf("at least %d zones", haMinZones)))
 		}
 	}
 }
@@ -748,26 +765,28 @@ func (s *haTopologyScan) storageClasses(ctx context.Context, client kubernetes.I
 // claimClass is the StorageClass a claim naming name is provisioned from:
 // the admitted default when name is nil, none when it is empty, and the
 // class of that name otherwise, which fallback already holds when it is that
-// one. known is false when the classes it needs cannot be listed.
+// one. missing is true when the class it names does not exist; known is
+// false when the classes it needs cannot be listed.
 func (s *haTopologyScan) claimClass(ctx context.Context, client kubernetes.Interface, name *string,
-	fallback *storagev1.StorageClass) (*storagev1.StorageClass, bool) {
+	fallback *storagev1.StorageClass) (sc *storagev1.StorageClass, missing, known bool) {
 	if name != nil && *name == "" {
-		return nil, true
+		return nil, false, true
 	}
 	if name != nil && fallback != nil && *name == fallback.Name {
-		return fallback, true
+		return fallback, false, true
 	}
 	byName, admitted, ok := s.storageClasses(ctx, client)
 	if !ok {
-		return nil, false
+		return nil, false, false
 	}
 	if name == nil {
 		if admitted == "" {
-			return nil, true
+			return nil, false, true
 		}
-		return byName[admitted], true
+		return byName[admitted], false, true
 	}
-	return byName[*name], true
+	sc = byName[*name]
+	return sc, sc == nil, true
 }
 
 func (s *haTopologyScan) verdict() {

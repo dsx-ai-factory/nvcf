@@ -55,6 +55,11 @@ type memberPin struct {
 	// pending are the StorageClasses of its claims not yet provisioned,
 	// which must provision on the node it is pinned to.
 	pending []*storagev1.StorageClass
+	// affinity are the required node affinities of its bound volumes, which
+	// a candidate must meet as a whole, not by its hostname alone.
+	affinity []*corev1.NodeSelector
+	// unmet says nodes carry host but none meets affinity.
+	unmet bool
 }
 
 // persistentVolumes lists the PersistentVolumes once, for the members they pin
@@ -131,6 +136,7 @@ func (s *haTopologyScan) pinOf(ctx context.Context, client kubernetes.Interface,
 	memberPin, bool) {
 	var hosts []string
 	var pending []*storagev1.StorageClass
+	var affinity []*corev1.NodeSelector
 	for _, tpl := range templates {
 		pvc := claims[tpl.Name+"-"+member]
 		if pvc == nil || pvc.Spec.VolumeName == "" {
@@ -140,7 +146,7 @@ func (s *haTopologyScan) pinOf(ctx context.Context, client kubernetes.Interface,
 			if pvc != nil {
 				name = pvc.Spec.StorageClassName
 			}
-			if sc, known := s.claimClass(ctx, client, name, nil); known && sc != nil {
+			if sc, _, known := s.claimClass(ctx, client, name, nil); known && sc != nil {
 				pending = append(pending, sc)
 			}
 			continue
@@ -149,14 +155,17 @@ func (s *haTopologyScan) pinOf(ctx context.Context, client kubernetes.Interface,
 		if !ok || pv == nil || !boundTo(pv, pvc) {
 			continue
 		}
-		if host := pinnedHostname(pv); host != "" && !slices.Contains(hosts, host) {
-			hosts = append(hosts, host)
+		if host := pinnedHostname(pv); host != "" {
+			if !slices.Contains(hosts, host) {
+				hosts = append(hosts, host)
+			}
+			affinity = append(affinity, pv.Spec.NodeAffinity.Required)
 		}
 	}
 	if len(hosts) == 0 {
 		return memberPin{}, false
 	}
-	pin := memberPin{member: member, host: hosts[0], pending: pending}
+	pin := memberPin{member: member, host: hosts[0], pending: pending, affinity: affinity}
 	if len(hosts) > 1 {
 		// Every bound volume must be on the node the member runs on, and a
 		// node carries one hostname label.
@@ -169,10 +178,39 @@ func (s *haTopologyScan) pinOf(ctx context.Context, client kubernetes.Interface,
 		}
 		return pin, true
 	}
-	if pin.candidates = s.nodesNamed(hosts[0]); len(pin.candidates) > 0 {
+	named := s.nodesNamed(hosts[0])
+	// A candidate meets the whole of every bound volume's node affinity.
+	for _, name := range named {
+		if node := s.nodeObject(name); node != nil && meetsAll(affinity, node) {
+			pin.candidates = append(pin.candidates, name)
+		}
+	}
+	pin.unmet = len(named) > 0 && len(pin.candidates) == 0
+	if len(pin.candidates) > 0 {
 		pin.node = pin.candidates[0]
 	}
 	return pin, true
+}
+
+// meetsAll reports whether n meets every one of selectors: one of each one's
+// terms.
+func meetsAll(selectors []*corev1.NodeSelector, n *corev1.Node) bool {
+	for _, sel := range selectors {
+		if sel != nil && !slices.ContainsFunc(sel.NodeSelectorTerms, func(t corev1.NodeSelectorTerm) bool {
+			return nodeSelectorTermMatches(&t, n)
+		}) {
+			return false
+		}
+	}
+	return true
+}
+
+// admitsPending reports whether every class of p's claims still to be
+// provisioned can provision on n.
+func admitsPending(p memberPin, n *corev1.Node) bool {
+	return !slices.ContainsFunc(p.pending, func(sc *storagev1.StorageClass) bool {
+		return len(sc.AllowedTopologies) > 0 && !topologyAdmits(sc.AllowedTopologies, n)
+	})
 }
 
 // boundVolume is the PersistentVolume pvc is bound to, read again once when
@@ -261,10 +299,18 @@ func (s *haTopologyScan) settlePin(p memberPin, eligible []*corev1.Node) (member
 				usable = append(usable, c)
 			}
 		}
-		switch len(usable) {
-		case 0:
-		case 1:
+		// Of those, the member can run only where its claims still to be
+		// provisioned can be.
+		provisionable := slices.DeleteFunc(slices.Clone(usable), func(c string) bool {
+			n := s.nodeObject(c)
+			return n == nil || !admitsPending(p, n)
+		})
+		switch {
+		case len(usable) == 0:
+		case len(provisionable) == 0:
 			p.node = usable[0]
+		case len(provisionable) == 1:
+			p.node = provisionable[0]
 		default:
 			return p, false
 		}
@@ -335,6 +381,13 @@ func (s *haTopologyScan) judgePins(svc haWorkloadPlacement, pins []memberPin, el
 		case len(p.conflict) > 0:
 			s.finding(haFailsEnforced, haPinnedAdvice, "%s: node-local volumes pin member %s to nodes %s at once, "+
 				"so it cannot run on any node; %s", svc.name, p.member, joinAnd(p.conflict),
+				s.mode.asks(haFailsEnforced, "every member on a node it can run on"))
+			short = true
+			continue
+		case p.unmet:
+			s.finding(haFailsEnforced, haPinnedAdvice, "%s: a node-local volume pins member %s to hostname %s, "+
+				"but no node that carries it meets the rest of its volumes' node affinity, so it cannot run on any "+
+				"node; %s", svc.name, p.member, p.host,
 				s.mode.asks(haFailsEnforced, "every member on a node it can run on"))
 			short = true
 			continue

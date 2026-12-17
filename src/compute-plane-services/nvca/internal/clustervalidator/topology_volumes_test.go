@@ -534,3 +534,94 @@ func TestCheckHATopology_PendingClaimOfAPinnedMember(t *testing.T) {
 	assert.NotContains(t, log, "do not admit that node")
 	requireRow(t, s, rowPass)
 }
+
+// zonalClass is a WaitForFirstConsumer StorageClass that provisions only in
+// zones.
+func zonalClass(name string, zones ...string) *storagev1.StorageClass {
+	class := bindingClass(name, bindingMode(storagev1.VolumeBindingWaitForFirstConsumer), false)
+	class.AllowedTopologies = []corev1.TopologySelectorTerm{{MatchLabelExpressions: []corev1.
+		TopologySelectorLabelRequirement{{Key: corev1.LabelTopologyZone, Values: zones}}}}
+	return class
+}
+
+// withClaim adds to sts a claim template named name that names class.
+func withClaim(sts *appsv1.StatefulSet, name, class string) *appsv1.StatefulSet {
+	sts.Spec.VolumeClaimTemplates = append(sts.Spec.VolumeClaimTemplates, corev1.PersistentVolumeClaim{
+		ObjectMeta: metav1.ObjectMeta{Name: name}, Spec: corev1.PersistentVolumeClaimSpec{StorageClassName: &class}})
+	return sts
+}
+
+// A member's claims are all provisioned for the node it runs on, so their
+// classes' topologies hold together: data over A, B and C with logs over A,
+// D and E leave only A. Logs over A, B and C too leave all three.
+func TestCheckHATopology_ClaimClassesIntersect(t *testing.T) {
+	run := func(logsZones ...string) (*ValidationState, string) {
+		nats := withClaim(withClaim(natsSet(corev1.PodSpec{}), "data", "data-abc"), "logs", "logs-zones")
+		three := int32(3)
+		nats.Spec.Replicas = &three
+		return runTopologyLogged(t, HAModeEnforced, true, append(threeZones(3), nats, openBaoSet(corev1.PodSpec{}),
+			cassandraSet(corev1.PodSpec{}), delayedDefault(), zonalClass("data-abc", "zone-a", "zone-b", "zone-c"),
+			zonalClass("logs-zones", logsZones...))...)
+	}
+	s, log := run("zone-a", "zone-d", "zone-e")
+	requireRow(t, s, rowFail)
+	assert.Contains(t, log, "nats-system/nats: StorageClasses data-abc and logs-zones together provision volumes "+
+		"only in zone(s) zone-a")
+	s, _ = run("zone-a", "zone-b", "zone-c")
+	requireRow(t, s, rowPass)
+}
+
+// A claim template that names a StorageClass that does not exist leaves a
+// member that needs a new volume without one.
+func TestCheckHATopology_MissingClaimClass(t *testing.T) {
+	run := func(objs ...runtime.Object) (*ValidationState, string) {
+		nats := withClaim(natsSet(corev1.PodSpec{}), "data", "nats-data")
+		return runTopologyLogged(t, HAModeEnforced, true, append(append(threeZones(3), nats,
+			openBaoSet(corev1.PodSpec{}), cassandraSet(corev1.PodSpec{}), delayedDefault()), objs...)...)
+	}
+	s, log := run()
+	requireRow(t, s, rowFail)
+	assert.Contains(t, log, "nats-system/nats: claim template data names StorageClass nats-data, which does not exist")
+	s, _ = run(zonalClass("nats-data", "zone-a", "zone-b", "zone-c"))
+	requireRow(t, s, rowPass)
+}
+
+// Of several eligible nodes that carry a member's hostname, it can run only on
+// one where its claims still to be provisioned can be: both in zone A under a
+// class for B and C leave it none, while a class for A leaves it both.
+func TestCheckHATopology_PendingClaimsAcrossHostnameCandidates(t *testing.T) {
+	run := func(zones ...string) (*ValidationState, string) {
+		nats := withClaim(claimed(natsSet(corev1.PodSpec{}), 3), "logs", "logs-zones")
+		objs := pinnedCluster(nats, pinned(nats, "h", "node-2", "node-4")...)
+		objs = append(objs, topoNode("h-1", "zone-a", labelledWith(corev1.LabelHostname, "h")),
+			topoNode("h-2", "zone-a", labelledWith(corev1.LabelHostname, "h")), zonalClass("logs-zones", zones...))
+		return runTopologyLogged(t, HAModeEnforced, true, objs...)
+	}
+	s, log := run("zone-b", "zone-c")
+	requireRow(t, s, rowFail)
+	assert.Contains(t, log, "but its claim still to be provisioned uses StorageClass logs-zones")
+	s, log = run("zone-a", "zone-b", "zone-c")
+	assert.NotContains(t, log, "still to be provisioned")
+}
+
+// A volume that requires hostname h and zone A can be used only by a node
+// that carries h and is in zone A: one carrying h in zone B does not hold the
+// member when the zone-A one is cordoned.
+func TestCheckHATopology_PinMeetsTheWholeVolumeAffinity(t *testing.T) {
+	run := func(otherZone string) (*ValidationState, string) {
+		nats := claimed(natsSet(corev1.PodSpec{}), 3)
+		pvc, pv := memberVolume(nats, 0, localClass, corev1.NodeSelectorTerm{MatchExpressions: []corev1.
+			NodeSelectorRequirement{{Key: corev1.LabelHostname, Operator: corev1.NodeSelectorOpIn, Values: []string{"h"}},
+			{Key: corev1.LabelTopologyZone, Operator: corev1.NodeSelectorOpIn, Values: []string{"zone-a"}}}})
+		objs := pinnedCluster(nats, append([]runtime.Object{pvc, pv}, pinned(nats, "", "node-2", "node-4")...)...)
+		objs = append(objs, topoNode("h-old", "zone-a", labelledWith(corev1.LabelHostname, "h"),
+			func(n *corev1.Node) { n.Spec.Unschedulable = true }),
+			topoNode("h-new", otherZone, labelledWith(corev1.LabelHostname, "h")))
+		return runTopologyLogged(t, HAModeEnforced, true, objs...)
+	}
+	s, log := run("zone-b")
+	requireRow(t, s, rowFail)
+	assert.Contains(t, log, "a node-local volume pins nats-0 to node h-old, which is not usable (cordoned)")
+	s, _ = run("zone-a")
+	requireRow(t, s, rowPass)
+}
