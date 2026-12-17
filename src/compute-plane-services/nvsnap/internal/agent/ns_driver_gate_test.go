@@ -120,7 +120,7 @@ func TestDriverGateAdmissionHoldsNothing(t *testing.T) {
 func TestDriverHoldNeedsEveryAgentKnown(t *testing.T) {
 	cases := []struct {
 		name string
-		// peer is the other agent's stamp; "-" for none yet.
+		// peer is the other agent's stamp, "-" before its report, "" in a rollout gap.
 		peer string
 		// failLists fails that many agent LISTs, -1 every one.
 		failLists int
@@ -128,13 +128,27 @@ func TestDriverHoldNeedsEveryAgentKnown(t *testing.T) {
 		stale bool
 		// pending leaves the peer's pod Pending (a new node, a rollout).
 		pending bool
-		held    bool
+		// restart replaces the absent or terminating agent with a 580
+		// report after an admission has populated the driver cache.
+		restart   bool
+		tainted   bool
+		cpu       bool
+		failNodes bool
+		placement string
+		held      bool
 		// gated: the drivers keep CRIU from serving (FallbackDriver);
 		// an incomplete view only keeps the hold.
 		gated bool
 	}{
 		{name: "every agent 610", peer: "610", held: true},
-		{name: "peer without GPUs", peer: DriverNoGPU, held: true},
+		{name: "peer without GPUs", peer: DriverNoGPU, cpu: true, held: true},
+		{name: "GPU still stamped none", peer: DriverNoGPU},
+		{name: "taint lifted", restart: true, tainted: true, placement: `{"nodeSelector":{"pool":"gpu"}}`},
+		{name: "agent absent", restart: true},
+		{name: "agent terminating", peer: "580", restart: true},
+		{name: "cannot list nodes", peer: "610", failNodes: true},
+		{name: "missing agent in placement", placement: `{"nodeSelector":{"pool":"gpu"}}`},
+		{name: "GPU outside placement", placement: `{"nodeSelector":{"primary":"true"}}`, held: true},
 		{name: "peer not reported yet", peer: "-"},
 		{name: "peer reports garbage", peer: "x"},
 		{name: "first read fails", peer: "610", failLists: 1},
@@ -149,10 +163,28 @@ func TestDriverHoldNeedsEveryAgentKnown(t *testing.T) {
 			noServiceAccount(t)
 			t.Setenv("NVSNAP_DEFAULT_CAPTURE_PATH", "criu")
 			t.Cleanup(func() { nsLabelsCache.Delete(ns); criuScopeCache.Delete(ns) })
-			kc := fake.NewSimpleClientset(&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns, UID: "ns-uid",
+			first := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-1",
+				Labels: map[string]string{"pool": "gpu", "primary": "true", "nvidia.com/gpu.present": "true"}}}
+			second := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-2"}}
+			if !tc.cpu {
+				second.Labels = map[string]string{"pool": "gpu", "nvidia.com/gpu.present": "true"}
+			}
+			if tc.tainted {
+				second.Spec.Taints = []corev1.Taint{{Key: "maintenance", Effect: corev1.TaintEffectNoSchedule}}
+			}
+			kc := fake.NewSimpleClientset(first, second, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns, UID: "ns-uid",
 				Labels: map[string]string{"function-version-id": "version"}}})
 			a := &Agent{kubeClient: kc, log: logrus.New(), config: Config{CheckpointDir: t.TempDir(), NodeName: "node-1"}}
 			a.ownDriver.Store(610)
+			a.config.Webhook.AgentPlacement = tc.placement
+			nodeReads := 0
+			kc.PrependReactor("list", "nodes", func(ktest.Action) (bool, runtime.Object, error) {
+				nodeReads++
+				if tc.failNodes && nodeReads == 1 {
+					return true, nil, errors.New("synthetic node LIST failure")
+				}
+				return false, nil, nil
+			})
 			sys := a.criuFailedNamespace()
 			driverAgentPod(t, kc, sys, "node-1", 610)
 			peer := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "nvsnap-agent-node-2", Namespace: sys,
@@ -163,8 +195,16 @@ func TestDriverHoldNeedsEveryAgentKnown(t *testing.T) {
 			if tc.pending {
 				peer.Status.Phase = corev1.PodPending
 			}
-			if _, err := kc.CoreV1().Pods(sys).Create(ctx, peer, metav1.CreateOptions{}); err != nil {
-				t.Fatal(err)
+			if tc.restart {
+				peer.Name += "-old"
+				now := metav1.Now()
+				peer.DeletionTimestamp = &now
+				peer.Finalizers = []string{"example.com/terminating"}
+			}
+			if tc.peer != "" {
+				if _, err := kc.CoreV1().Pods(sys).Create(ctx, peer, metav1.CreateOptions{}); err != nil {
+					t.Fatal(err)
+				}
 			}
 			if tc.stale {
 				a.seedDrivers(610)
@@ -198,6 +238,23 @@ func TestDriverHoldNeedsEveryAgentKnown(t *testing.T) {
 				}
 				return string(b)
 			}
+			if tc.restart {
+				// The node and its driver stay put. Another admission can
+				// reuse the view even after the new agent has reported.
+				initial := admit(gatedPod(ns, "first", gateGPUContainer()))
+				// A pending pod can land on the peer when the taint is
+				// lifted without being admitted a second time.
+				if strings.Contains(initial, string(capturehold.Condition)) {
+					t.Error("held a pod during an agent restart")
+				}
+				if tc.tainted {
+					second.Spec.Taints = nil
+					if _, err := kc.CoreV1().Nodes().Update(ctx, second, metav1.UpdateOptions{}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				driverAgentPod(t, kc, sys, "node-2", 580)
+			}
 			engine := admit(gatedPod(ns, "engine", gateGPUContainer()))
 			worker := admit(gatedPod(ns, "worker", corev1.Container{Name: "utils", Image: "registry.example/utils:1.0",
 				Env: []corev1.EnvVar{{Name: "INSTANCE_ID", Value: "i-1"}}}))
@@ -210,6 +267,17 @@ func TestDriverHoldNeedsEveryAgentKnown(t *testing.T) {
 			if edgeHeld != tc.held || workerHeld != tc.held {
 				t.Fatalf("edge held %v, worker held %v; want %v\nengine: %s\nworker: %s", edgeHeld, workerHeld, tc.held, engine, worker)
 			}
+
+			if nodeReads > 1 {
+				t.Errorf("one driver view listed nodes %d times", nodeReads)
+			}
+			if tc.failNodes {
+				a.drivers.at = time.Now().Add(-2 * driverViewTTL)
+				retry := admit(gatedPod(ns, "retry", gateGPUContainer()))
+				if nodeReads != 2 || !strings.Contains(retry, string(capturehold.Condition)) {
+					t.Errorf("did not recover on the next view: %d node reads, patches %s", nodeReads, retry)
+				}
+			}
 			if fellBack := strings.Contains(engine, `"`+webhook.FallbackDriver+`"`); fellBack != tc.gated {
 				t.Errorf("driver fallback %v, want %v: %s", fellBack, tc.gated, engine)
 			}
@@ -218,5 +286,63 @@ func TestDriverHoldNeedsEveryAgentKnown(t *testing.T) {
 				t.Errorf("the pod lost its fingerprint stamp: %s", engine)
 			}
 		})
+	}
+}
+
+// A node list for a proposed hold must neither run on the normal driver
+// path nor block a restore using the same driver view.
+func TestDriverCoverageSharedByHoldsOnly(t *testing.T) {
+	noServiceAccount(t)
+	ctx := t.Context()
+	kc := fake.NewSimpleClientset()
+	a := &Agent{kubeClient: kc, log: logrus.New()}
+	driverAgentPod(t, kc, a.agentNamespace(), "node-1", 610)
+	if why := a.driverGate(ctx); why != "" {
+		t.Fatal(why)
+	}
+	for _, act := range kc.Actions() {
+		if act.Matches("list", "nodes") {
+			t.Fatal("driver gate listed nodes before a hold was proposed")
+		}
+	}
+	started, release := make(chan struct{}, 1), make(chan struct{})
+	reads := 0
+	kc.PrependReactor("list", "nodes", func(ktest.Action) (bool, runtime.Object, error) {
+		reads++
+		if reads == 1 {
+			started <- struct{}{}
+			<-release
+		}
+		return false, nil, nil
+	})
+	const ranks = 8
+	holds := make(chan string, ranks)
+	for range ranks {
+		go func() { holds <- a.driverHoldable(ctx) }()
+	}
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		close(release)
+		t.Fatal("no node read")
+	}
+	restore := make(chan string, 1)
+	go func() { restore <- a.driverGate(ctx) }()
+	select {
+	case why := <-restore:
+		if why != "" {
+			t.Error(why)
+		}
+	case <-time.After(2 * time.Second):
+		t.Error("a pending hold blocked the restore gate")
+	}
+	close(release)
+	for range ranks {
+		if why := <-holds; why != "" {
+			t.Error(why)
+		}
+	}
+	if reads != 1 {
+		t.Errorf("concurrent holds listed nodes %d times, want once", reads)
 	}
 }
