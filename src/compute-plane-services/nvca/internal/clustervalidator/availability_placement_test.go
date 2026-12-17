@@ -358,3 +358,20 @@ func TestSpreadsAcrossNodes_RevisionScopedSpread(t *testing.T) {
 	assert.True(t, spreadsAcrossNodes(sts()))
 	assert.False(t, spreadsAcrossNodes(sts(appsv1.ControllerRevisionHashLabelKey)))
 }
+
+// A match key reads as "k In (v)" and a mismatch key as "k NotIn (v)", with
+// p's value v: a peer that lacks k is not one whose k is empty, so it fails
+// the match and passes the mismatch.
+func TestPeerSelects_AbsentLabelIsNotEmpty(t *testing.T) {
+	sel := &metav1.LabelSelector{MatchLabels: map[string]string{haInstanceLabel: "nats"}}
+	pod := func(labels map[string]string) *corev1.Pod {
+		return &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Labels: labels}}
+	}
+	p := pod(map[string]string{haInstanceLabel: "nats", "track": ""})
+	lacks := pod(map[string]string{haInstanceLabel: "nats"})
+	empty := pod(map[string]string{haInstanceLabel: "nats", "track": ""})
+	assert.False(t, peerSelects(sel, []string{"track"}, nil, p, lacks), "match: absent")
+	assert.True(t, peerSelects(sel, []string{"track"}, nil, p, empty), "match: same empty value")
+	assert.True(t, peerSelects(sel, nil, []string{"track"}, p, lacks), "mismatch: absent")
+	assert.False(t, peerSelects(sel, nil, []string{"track"}, p, empty), "mismatch: same empty value")
+}

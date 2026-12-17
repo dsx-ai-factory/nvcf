@@ -183,14 +183,21 @@ func peerSelects(sel *metav1.LabelSelector, matchKeys, mismatchKeys []string, p,
 	if !selectsLabels(sel, labels.Set(q.Labels)) {
 		return false
 	}
+	// The scheduler adds "k In (v)" for a match key and "k NotIn (v)" for a
+	// mismatch key: In needs q to carry k, while NotIn holds when it does not,
+	// so a label q lacks is not one with an empty value.
 	for _, k := range matchKeys {
-		if v, ok := p.Labels[k]; ok && q.Labels[k] != v {
-			return false
+		if v, ok := p.Labels[k]; ok {
+			if qv, has := q.Labels[k]; !has || qv != v {
+				return false
+			}
 		}
 	}
 	for _, k := range mismatchKeys {
-		if v, ok := p.Labels[k]; ok && q.Labels[k] == v {
-			return false
+		if v, ok := p.Labels[k]; ok {
+			if qv, has := q.Labels[k]; has && qv == v {
+				return false
+			}
 		}
 	}
 	return true
