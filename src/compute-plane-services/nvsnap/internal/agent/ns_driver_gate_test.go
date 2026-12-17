@@ -149,9 +149,7 @@ func TestDriverHoldNeedsEveryAgentKnown(t *testing.T) {
 		failNodes bool
 		placement string
 		held      bool
-		// gated: the drivers keep CRIU from serving (FallbackDriver);
-		// an incomplete view only keeps the hold.
-		gated bool
+		gated     bool // at least one incompatible driver was reported
 	}{
 		{name: "every agent 610", peer: "610", held: true},
 		{name: "peer without GPUs", peer: DriverNoGPU, cpu: true, held: true},
@@ -290,8 +288,19 @@ func TestDriverHoldNeedsEveryAgentKnown(t *testing.T) {
 					t.Errorf("did not recover on the next view: %d node reads, patches %s", nodeReads, retry)
 				}
 			}
-			if fellBack := strings.Contains(engine, `"`+webhook.FallbackDriver+`"`); fellBack != tc.gated {
-				t.Errorf("driver fallback %v, want %v: %s", fellBack, tc.gated, engine)
+			// A missing report cannot prove an incompatible driver.
+			// Only a confirmed incompatibility changes model paths.
+			if got := strings.Contains(engine, `"`+webhook.FallbackDriver+`"`); got != tc.gated {
+				t.Errorf("driver fallback %v, want %v", got, tc.gated)
+			}
+			compileOnly := !tc.held && !tc.gated
+			if got := strings.Contains(engine, `"`+webhook.FallbackNSCold+`"`); got != compileOnly {
+				t.Errorf("compile cache fallback %v, want %v", got, compileOnly)
+			}
+			if compileOnly && (!strings.Contains(engine, `"`+webhook.NSColdVolumeName+`"`) ||
+				!strings.Contains(engine, `"mountPath":"`+webhook.NSColdRoot+`"`) ||
+				strings.Contains(engine, `"HF_HOME"`) || strings.Contains(engine, `"NIM_CACHE_PATH"`)) {
+				t.Error("an incomplete driver view must give the engine only the compile cache")
 			}
 			if !strings.Contains(engine, strings.ReplaceAll(nscapture.FingerprintAnnotation, "/", "~1")) &&
 				!strings.Contains(engine, `"`+nscapture.FingerprintAnnotation+`"`) {
