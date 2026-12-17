@@ -159,7 +159,9 @@ func (f *haFixture) addDeployment(w haWorkload, ns, name string, tpl corev1.PodT
 			ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("%s-abc12-%d", name, i), Namespace: ns, Labels: labels,
 				OwnerReferences: []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "ReplicaSet",
 					Name: name + "-abc12", UID: types.UID("rs-" + name), Controller: &controller}}},
-			Spec:   corev1.PodSpec{NodeName: f.nodes[i%len(f.nodes)].Name},
+			// A replica carries its template's placement rules.
+			Spec: corev1.PodSpec{NodeName: f.nodes[i%len(f.nodes)].Name, Affinity: tpl.Spec.Affinity.DeepCopy(),
+				TopologySpreadConstraints: tpl.Spec.TopologySpreadConstraints},
 			Status: readyPodStatus(true),
 		})
 	}
