@@ -579,7 +579,7 @@ func TestRetentionWaitsForFilesystemCopies(t *testing.T) {
 	cm.UID = "original"
 	cm.ResourceVersion = "7"
 	cm.Name = checkpointstore.CMNameFor(hash)
-	m := checkpointstore.Manifest{Hash: hash, CapturedAt: time.Now().UTC().Add(-12 * time.Hour), CapturedOnNodes: []string{node}, CaptureMethod: "rootfs", SourcePodMeta: map[string]string{"namespace": "ml"}}
+	m := checkpointstore.Manifest{Hash: hash, CapturedAt: time.Now().UTC().Add(-12 * time.Hour), CapturedOnNodes: []string{"autoscaled-away", node}, CaptureMethod: "rootfs", SourcePodMeta: map[string]string{"namespace": "ml"}}
 	data, _ := json.Marshal(m)
 	cm.Data[checkpointstore.CMDataKey] = string(data)
 	cms := s.kubeClient.CoreV1().ConfigMaps(cm.Namespace)

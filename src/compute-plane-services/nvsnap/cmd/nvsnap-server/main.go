@@ -119,6 +119,7 @@ func run(cmd *cobra.Command, args []string) error {
 		// the process argv where any pod-reading client can see it.
 		// Empty when auth is off, which sends no header (nvsnap#736).
 		AgentToken:         agentToken,
+		L2Namespace:        os.Getenv("NVSNAP_L2_NAMESPACE"),
 		RequireCallerToken: requireCallerToken,
 		// The chart runs the agent in the server's own namespace.
 		AgentNamespace: inClusterNamespace(), ManifestNamespace: inClusterNamespace(), TenantLabel: cmd.Flag("tenant-label").Value.String(),

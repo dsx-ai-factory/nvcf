@@ -238,9 +238,24 @@ func TestSnapshotClone_EnsureClaimPreProvisionsSnapshot(t *testing.T) {
 		}
 	}
 	kc := fake.NewSimpleClientset()
-	p := &SnapshotClonePromoter{KubeClient: kc, DynClient: dyn, StorageClass: "hyperdisk-ml", SnapshotClass: "hdml", ReadOnlyMany: true, SnapshotTimeout: 5 * time.Second, Log: logrus.New()}
+	assignCreatedClaimUIDs(kc)
+	p := &SnapshotClonePromoter{RecordNamespace: "control", KubeClient: kc, DynClient: dyn, StorageClass: "hyperdisk-ml", SnapshotClass: "hdml", ReadOnlyMany: true, SnapshotTimeout: 5 * time.Second, Log: logrus.New()}
 	if err := p.EnsureClaim(ctx, xnsHash, "fn-ns"); err != nil {
 		t.Fatal(err)
+	}
+	perPod := &SnapshotClonePromoter{RecordNamespace: "control", KubeClient: kc, DynClient: dyn, StorageClass: "gp3", ReadOnlyMany: false}
+	clone, err := perPod.ensurePerPodClone(ctx, "capture-ns", xnsHash, VolumeMeta{CloneID: "pod"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	record, err := CaptureClaimRecord(ctx, kc, "control", xnsHash, "capture-ns")
+	if err != nil || record == nil {
+		t.Fatalf("missing claim record: %v", err)
+	}
+	for name, path := range map[string]string{sharedROXName(xnsHash): "fn-ns/", clone: "capture-ns/"} {
+		if record.Data["uid-uid-"+name] != path+name {
+			t.Errorf("unrecorded clone %s: %v", name, record.Data)
+		}
 	}
 	pre, err := dyn.Resource(volumeSnapshotContentGVR).Get(ctx, "snapcontent-1-"+nsSuffix("fn-ns"), metav1.GetOptions{})
 	if err != nil {
@@ -260,7 +275,6 @@ func TestSnapshotClone_EnsureClaimPreProvisionsSnapshot(t *testing.T) {
 		t.Errorf("clone must come from the namespaced snapshot at the promote's restore size: %+v", pvc.Spec)
 	}
 	// Per-pod-clone storage has no shared claim to reproduce.
-	perPod := &SnapshotClonePromoter{KubeClient: kc, DynClient: dyn, StorageClass: "gp3", ReadOnlyMany: false}
 	if err := perPod.EnsureClaim(ctx, xnsHash, "fn-ns"); !errors.Is(err, ErrUnsupported) {
 		t.Errorf("per-pod clone: want ErrUnsupported, got %v", err)
 	}

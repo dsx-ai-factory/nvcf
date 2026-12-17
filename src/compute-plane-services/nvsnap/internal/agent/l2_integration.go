@@ -104,6 +104,9 @@ func resolveL2Promoter(ctx context.Context, kc kubernetes.Interface, dyn dynamic
 			Error("L2 storage profile: cannot construct promoter; L2 disabled")
 		return nil, &profile, fmt.Errorf("construct promoter for strategy %q: %w", profile.Strategy, err)
 	}
+	if snapshot, ok := promoter.(*checkpointstore.SnapshotClonePromoter); ok {
+		snapshot.RecordNamespace = namespace
+	}
 	log.WithFields(logrus.Fields{
 		"sc": scName, "provisioner": provisioner, "type": volType,
 		"profile_key": key, "strategy": profile.Strategy,

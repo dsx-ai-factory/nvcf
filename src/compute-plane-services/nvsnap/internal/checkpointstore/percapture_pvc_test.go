@@ -45,6 +45,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 	kubefake "k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
@@ -406,6 +407,7 @@ func TestPerCapturePVCBackend_ReleaseLease_OnlyOwnerCanDelete(t *testing.T) {
 
 func TestPerCapturePVCBackend_CreateRWXPVC_Spec(t *testing.T) {
 	b := newTestBackend(t)
+	assignCreatedClaimUIDs(b.KubeClient.(*kubefake.Clientset))
 	pvc, err := b.createRWXPVC(context.Background(), b.Namespace, "rwx-abc", "abc", 96*1024*1024*1024)
 	if err != nil {
 		t.Fatalf("create: %v", err)
@@ -437,6 +439,7 @@ func TestPerCapturePVCBackend_CreateRWXPVC_Spec(t *testing.T) {
 
 func TestPerCapturePVCBackend_CreateRWXPVC_Idempotent(t *testing.T) {
 	b := newTestBackend(t)
+	assignCreatedClaimUIDs(b.KubeClient.(*kubefake.Clientset))
 	ctx := context.Background()
 	if _, err := b.createRWXPVC(ctx, b.Namespace, "rwx-abc", "abc", 96*1024*1024*1024); err != nil {
 		t.Fatalf("create: %v", err)
@@ -590,6 +593,7 @@ func TestPerCapturePVCBackend_TargetNamespace_EmptySourceMetaFalsBack(t *testing
 // the hash-scoped lease where the backend acquired it.
 func TestPerCapturePVCBackend_Put_CreatesArtifactsInSourcePodNamespace(t *testing.T) {
 	b := newTestBackend(t)
+	assignCreatedClaimUIDs(b.KubeClient.(*kubefake.Clientset))
 	hash := "a4f7818605da321ee9c3cb80bb5e6fe7289bac9736d153e04e67e2e3f4a7407b"
 	m := Manifest{
 		SourcePodMeta: map[string]string{"namespace": "nvcf-backend"},
@@ -811,9 +815,10 @@ func TestReaderClaimIdentity(t *testing.T) {
 	b := newTestBackend(t)
 	b.applyDefaults()
 	seedReaderOwner(t, b, hash)
+	assignCreatedClaimUIDs(b.KubeClient.(*kubefake.Clientset))
 	name := "rox-" + ShortHash(hash)
 	p := b.Promoter.(*SnapshotClonePromoter)
-	if err := p.createROXFromSnapshot(ctx, b.Namespace, hash, name, "snap-"+ShortHash(hash), resource.MustParse("1Gi"), false); err != nil {
+	if err := p.createROXFromSnapshot(ctx, b.Namespace, hash, name, "snap-"+ShortHash(hash), resource.MustParse("1Gi"), b.Namespace); err != nil {
 		t.Fatal(err)
 	}
 	pvcs := b.KubeClient.CoreV1().PersistentVolumeClaims(b.Namespace)
@@ -870,7 +875,7 @@ func TestReaderClaimIdentity(t *testing.T) {
 			if calls[len(calls)-1].state == pvcStateReady {
 				t.Error("marked ready")
 			}
-			if err := p.createROXFromSnapshot(ctx, b.Namespace, hash, original.Name, "snap-"+ShortHash(hash), resource.MustParse("1Gi"), false); err == nil {
+			if err := p.createROXFromSnapshot(ctx, b.Namespace, hash, original.Name, "snap-"+ShortHash(hash), resource.MustParse("1Gi"), b.Namespace); err == nil {
 				t.Error("AlreadyExists accepted foreign reader")
 			}
 		})
@@ -886,5 +891,46 @@ func snapshotReaderFixture(hash, ns, class string, phase corev1.PersistentVolume
 		Spec: corev1.PersistentVolumeClaimSpec{AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadOnlyMany}, StorageClassName: &class,
 			DataSource: &corev1.TypedLocalObjectReference{APIGroup: &group, Kind: "VolumeSnapshot", Name: "snap-" + ShortHash(hash)}},
 		Status: corev1.PersistentVolumeClaimStatus{Phase: phase},
+	}
+}
+
+// The fake client does not assign the UID returned by a real CREATE.
+func assignCreatedClaimUIDs(k *kubefake.Clientset) {
+	k.PrependReactor("create", "persistentvolumeclaims", func(a k8stesting.Action) (bool, runtime.Object, error) {
+		c := a.(k8stesting.CreateAction).GetObject().(*corev1.PersistentVolumeClaim)
+		if c.UID == "" {
+			c.UID = types.UID("uid-" + c.Name)
+		}
+		if c.Status.Phase == "" {
+			c.Status.Phase = corev1.ClaimPending
+		}
+		return true, c, k.Tracker().Create(a.GetResource(), c, a.GetNamespace())
+	})
+}
+
+func TestPromoteRecordsClaimUIDsBeforeBinding(t *testing.T) {
+	const ns = "workload"
+	ctx := t.Context()
+	b := newTestBackend(t)
+	b.applyDefaults()
+	assignCreatedClaimUIDs(b.KubeClient.(*kubefake.Clientset))
+	h := xnsHash
+	short := ShortHash(h)
+	if _, err := b.createRWXPVC(ctx, ns, "rwx-"+short, h, 1<<30); err != nil {
+		t.Fatal(err)
+	}
+	p := b.Promoter.(*SnapshotClonePromoter)
+	if err := p.createROXFromSnapshot(ctx, ns, h, "rox-"+short, "snap-"+short, resource.MustParse("1Gi"), ns); err != nil {
+		t.Fatal(err)
+	}
+	got, err := b.KubeClient.CoreV1().ConfigMaps(b.Namespace).Get(ctx, "nvsnap-claims-"+short+"."+ns, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, prefix := range []string{"rwx-", "rox-"} {
+		name := prefix + short
+		if got.Data["hash"] != h || got.Data["namespace"] != ns || got.Data["uid-uid-"+name] != ns+"/"+name {
+			t.Errorf("missing claim identity for %s: %+v", name, got.Data)
+		}
 	}
 }

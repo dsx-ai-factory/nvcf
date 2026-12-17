@@ -18,6 +18,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/util/retry"
 )
 
 func ownerRecordName(hash string) string { return "nvsnap-owner-" + ShortHash(hash) }
@@ -101,4 +102,58 @@ func FilesystemOwnerAllows(ctx context.Context, kube kubernetes.Interface, syste
 	}
 	scope := NewFilesystemScope(dest, tenantLabel)
 	return scope.Namespace == destNS && scope.Allows(owner.Data), nil
+}
+
+// A claim can be garbage-collected with its workload namespace while
+// the provisioned volume remains Retain. Keep the claim UIDs outside
+// that namespace. A later same-name claim is a different object.
+func claimRecordName(hash, ns string) string {
+	return "nvsnap-claims-" + ShortHash(hash) + "." + ns
+}
+
+// CaptureClaimRecord reads the UID history for one promote. Missing
+// records on older captures grant no authority to reclaim a volume.
+func CaptureClaimRecord(ctx context.Context, kube kubernetes.Interface, systemNS, hash, ns string) (*corev1.ConfigMap, error) {
+	cm, err := kube.CoreV1().ConfigMaps(systemNS).Get(ctx, claimRecordName(hash, ns), metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if cm.DeletionTimestamp != nil || cm.Labels["app.kubernetes.io/managed-by"] != "nvsnap" || cm.Labels["nvsnap.io/kind"] != "capture-claims" || cm.Data["hash"] != hash || cm.Data["namespace"] != ns {
+		return nil, fmt.Errorf("invalid capture claim record %s/%s", systemNS, cm.Name)
+	}
+	return cm, nil
+}
+
+// Record only a successful CREATE response. An AlreadyExists collision
+// in a workload namespace is not evidence that we created the claim.
+// Recording does not depend on binding (WaitForFirstConsumer).
+func recordCreatedClaim(ctx context.Context, kube kubernetes.Interface, systemNS, hash, sourceNS string, c *corev1.PersistentVolumeClaim) error {
+	if systemNS == "" || sourceNS == "" || c.Namespace == "" || c.UID == "" || (!IsCaptureClaim(c, hash) && !IsPerPodClone(c, hash)) {
+		return fmt.Errorf("cannot record capture claim %s/%s without its identity", c.Namespace, c.Name)
+	}
+	key := "uid-" + string(c.UID)
+	name := c.Namespace + "/" + c.Name
+	cms := kube.CoreV1().ConfigMaps(systemNS)
+	return retry.OnError(retry.DefaultRetry, func(err error) bool { return apierrors.IsConflict(err) || apierrors.IsAlreadyExists(err) }, func() error {
+		cm, err := CaptureClaimRecord(ctx, kube, systemNS, hash, sourceNS)
+		if err != nil {
+			return err
+		}
+		if cm == nil {
+			_, err = cms.Create(ctx, &corev1.ConfigMap{
+				ObjectMeta: metav1.ObjectMeta{Name: claimRecordName(hash, sourceNS), Namespace: systemNS, Labels: map[string]string{"app.kubernetes.io/managed-by": "nvsnap", "nvsnap.io/kind": "capture-claims"}},
+				Data:       map[string]string{"hash": hash, "namespace": sourceNS, key: name},
+			}, metav1.CreateOptions{})
+			return err
+		}
+		if prior, ok := cm.Data[key]; ok && prior != name {
+			return fmt.Errorf("claim UID %s already recorded for another claim", c.UID)
+		}
+		cm.Data[key] = name
+		_, err = cms.Update(ctx, cm, metav1.UpdateOptions{})
+		return err
+	})
 }

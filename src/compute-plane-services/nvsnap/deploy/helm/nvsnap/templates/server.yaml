@@ -188,8 +188,9 @@ spec:
             {{- end }}
             - --log-level=info
             - --db-path=/data/nvsnap.db
-          {{- if or .Values.jaeger.enabled .Values.agent.auth.enabled }}
           env:
+            - name: NVSNAP_L2_NAMESPACE
+              value: {{ .Values.agent.l2.namespace | default "nvsnap-system" | quote }}
             {{- if .Values.jaeger.enabled }}
             # OTLP/gRPC to the bundled Jaeger collector. nvsnap-server reads
             # this via internal/tracing.Init — unset means no-op. otelhttp
@@ -213,7 +214,6 @@ spec:
             - name: NVSNAP_AGENT_AUTH_MODE
               value: {{ include "nvsnap.agent.authMode" . | quote }}
             {{- end }}
-          {{- end }}
           ports:
             - containerPort: {{ .Values.server.service.port }}
               name: http

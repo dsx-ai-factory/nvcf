@@ -183,7 +183,7 @@ binary.
 | `NVSNAP_IMAGE_STORAGE_DIR` | yes | cmd/agent/main.go |
 | `NVSNAP_KUBELET_ROOT_DIR` |  | cmd/agent/main.go |
 | `NVSNAP_L2_FETCH_WORKERS` |  | internal/agent/l2_copy.go |
-| `NVSNAP_L2_NAMESPACE` | yes | cmd/agent/main.go |
+| `NVSNAP_L2_NAMESPACE` | yes | cmd/agent/main.go, cmd/nvsnap-server/main.go |
 | `NVSNAP_L2_SNAPSHOT_CLASS` | yes | cmd/agent/main.go |
 | `NVSNAP_L2_STORAGE_CLASS` | yes | cmd/agent/main.go |
 | `NVSNAP_L2_WRITER_IMAGE` | yes | cmd/agent/main.go |

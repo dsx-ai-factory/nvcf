@@ -386,3 +386,51 @@ func TestRetireKeepsUnrelatedSnapshotsAndLeases(t *testing.T) {
 		})
 	}
 }
+
+func TestRetirementRequiresConfirmedNodeRemoval(t *testing.T) {
+	s := newTestServerWithCatalog(t)
+	k := s.kubeClient.(*kubefake.Clientset)
+	ctx := t.Context()
+	check := func(want bool) {
+		t.Helper()
+		if ok := s.deleteOnAgentNode(ctx, http.DefaultClient, "old", "checkpoint"); ok != want {
+			t.Fatalf("retired = %t, want %t", ok, want)
+		}
+	}
+	check(true)
+	// A replacement or temporarily unavailable node has no agent route yet.
+	if _, err := k.CoreV1().Nodes().Create(ctx, &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "old", UID: "new"}}, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	check(false)
+	s.config.AgentNamespace = "agents"
+	check(false) // The DaemonSet is absent, but the Node is still present.
+	k.PrependReactor("get", "nodes", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewServiceUnavailable("retry")
+	})
+	check(false)
+}
+
+func TestRetireLeaseInBackendNamespace(t *testing.T) {
+	const hash = "deadbeefcafe0123deadbeefcafe0123deadbeefcafe0123deadbeefcafe0123"
+	ctx := t.Context()
+	s := newCascadeTestServer(t, hash, "workload", []string{"row"})
+	s.config.L2Namespace = "backend"
+	leases := s.kubeClient.CoordinationV1()
+	lease, err := leases.Leases("workload").Get(ctx, "nvsnap-promote-"+short(hash), metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	lease.Namespace, lease.UID = "backend", "backend-uid"
+	if _, err = leases.Leases("backend").Create(ctx, lease, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	var res cascadeDeleteResult
+	s.deleteL2Artifacts(ctx, "workload", hash, &res)
+	if res.L2Leases != 2 || len(res.Errors) != 0 {
+		t.Fatalf("cleanup %+v", res)
+	}
+	if _, err := leases.Leases("backend").Get(ctx, lease.Name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("backend lease: %v", err)
+	}
+}

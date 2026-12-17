@@ -307,6 +307,7 @@ func (b *PerCapturePVCBackend) applyDefaults() {
 		// ReadOnlyMany (the original Hyperdisk-ML behavior). Wiring code
 		// overrides this via the resolved StorageProfile (nvsnap#171).
 		b.Promoter = &SnapshotClonePromoter{
+			RecordNamespace: b.Namespace,
 			KubeClient:      b.KubeClient,
 			DynClient:       b.DynClient,
 			StorageClass:    b.StorageClass,
@@ -724,6 +725,9 @@ func (b *PerCapturePVCBackend) createRWXPVC(ctx context.Context, ns, name, hash 
 	}
 	created, err := b.KubeClient.CoreV1().PersistentVolumeClaims(ns).Create(ctx, pvc, metav1.CreateOptions{})
 	if err == nil {
+		if recordErr := recordCreatedClaim(ctx, b.KubeClient, b.Namespace, hash, ns, created); recordErr != nil {
+			return nil, fmt.Errorf("record writer claim: %w", recordErr)
+		}
 		return created, nil
 	}
 	if !apierrors.IsAlreadyExists(err) {

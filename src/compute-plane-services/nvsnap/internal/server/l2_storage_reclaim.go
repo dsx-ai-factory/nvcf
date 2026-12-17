@@ -23,6 +23,29 @@ type l2Claim struct {
 	volume *corev1.PersistentVolume
 }
 
+func (s *Server) l2ClaimRecord(ctx context.Context, ns, hash string) (*corev1.ConfigMap, error) {
+	recordNS := s.config.L2Namespace
+	if recordNS == "" {
+		recordNS = captureManifestNamespace
+	}
+	return checkpointstore.CaptureClaimRecord(ctx, s.kubeClient, recordNS, hash, ns)
+}
+
+// A replacement can carry the same labels and point at a new volume.
+// Once we have recorded a name, never retire a different UID for it.
+func replacedClaim(cm *corev1.ConfigMap, c *corev1.PersistentVolumeClaim) bool {
+	name := c.Namespace + "/" + c.Name
+	if cm == nil || cm.Data["uid-"+string(c.UID)] == name {
+		return false
+	}
+	for key, value := range cm.Data {
+		if value == name && strings.HasPrefix(key, "uid-") {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Server) l2CaptureClaim(ctx context.Context, ns, name, hash string) (l2Claim, error) {
 	c, err := s.kubeClient.CoreV1().PersistentVolumeClaims(ns).Get(ctx, name, metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
@@ -33,6 +56,13 @@ func (s *Server) l2CaptureClaim(ctx context.Context, ns, name, hash string) (l2C
 	}
 	if !checkpointstore.IsCaptureClaim(c, hash) {
 		return l2Claim{}, fmt.Errorf("claim %s/%s does not identify this capture", ns, name)
+	}
+	record, err := s.l2ClaimRecord(ctx, ns, hash)
+	if err != nil {
+		return l2Claim{}, err
+	}
+	if replacedClaim(record, c) {
+		return l2Claim{}, fmt.Errorf("claim %s/%s was replaced", ns, name)
 	}
 	pv, err := s.boundL2Volume(ctx, c)
 	return l2Claim{claim: c, volume: pv}, err
@@ -99,6 +129,10 @@ func (s *Server) reclaimL2Clones(ctx context.Context, ns, hash string, includeEl
 	if err != nil {
 		return fmt.Errorf("list rox claims: %w", err)
 	}
+	record, err := s.l2ClaimRecord(ctx, ns, hash)
+	if err != nil {
+		return err
+	}
 	for i := range pvcs.Items {
 		c := &pvcs.Items[i]
 		here := c.Namespace == ns && checkpointstore.IsPerPodClone(c, hash)
@@ -106,7 +140,7 @@ func (s *Server) reclaimL2Clones(ctx context.Context, ns, hash string, includeEl
 		if !here && !remote {
 			continue
 		}
-		if remote && !checkpointstore.IsCaptureClaim(c, hash) {
+		if replacedClaim(record, c) || (remote && !checkpointstore.IsCaptureClaim(c, hash)) {
 			return fmt.Errorf("reader claim %s/%s does not identify this capture", c.Namespace, c.Name)
 		}
 		pv, err := s.boundL2Volume(ctx, c)
@@ -162,9 +196,15 @@ func (s *Server) claimVolumeGone(ctx context.Context, c *corev1.PersistentVolume
 	return false, nil
 }
 
-// Retry a released volume only after a previous verified attempt
-// marked it for reclaim. Names can be recycled after a PVC disappears.
-func (s *Server) reclaimReleasedL2Volumes(ctx context.Context, ns, short string, claims ...string) error {
+// Once a claim disappears, only its recorded UID or a previously
+// verified reclaim attempt can authorize a handoff. A matching name
+// alone keeps the catalog row for investigation and a later retry.
+func (s *Server) reclaimReleasedL2Volumes(ctx context.Context, ns, hash string, claims ...string) error {
+	short := checkpointstore.ShortHash(hash)
+	cm, err := s.l2ClaimRecord(ctx, ns, hash)
+	if err != nil {
+		return fmt.Errorf("read capture claim record: %w", err)
+	}
 	pvs, err := s.kubeClient.CoreV1().PersistentVolumes().List(ctx, metav1.ListOptions{})
 	if err != nil {
 		return err
@@ -177,12 +217,22 @@ func (s *Server) reclaimReleasedL2Volumes(ctx context.Context, ns, short string,
 	for i := range pvs.Items {
 		pv := &pvs.Items[i]
 		ref := pv.Spec.ClaimRef
-		if ref == nil || ref.Namespace != ns || !want[ref.Name] || pv.Status.Phase != corev1.VolumeReleased ||
-			pv.Labels["nvsnap.io/reclaim-pending"] != short ||
+		if ref == nil ||
 			pv.Spec.PersistentVolumeReclaimPolicy != corev1.PersistentVolumeReclaimRetain || isNvsnapView(pv) ||
 			pv.Annotations[annProvisionedBy] == "" {
-			// Only a dynamically provisioned volume whose claim was this
-			// checkpoint's (by namespace and name) is handed back.
+			continue
+		}
+		// A namespaced or per-pod clone is ours only with an exact receipt.
+		recorded := cm != nil && ref.UID != "" && cm.Data["uid-"+string(ref.UID)] == ref.Namespace+"/"+ref.Name
+		if !recorded && (ref.Namespace != ns || !want[ref.Name]) {
+			continue
+		}
+		if pv.Status.Phase != corev1.VolumeReleased {
+			errs = append(errs, fmt.Sprintf("PV %s has not been released", pv.Name))
+			continue
+		}
+		if !recorded && pv.Labels["nvsnap.io/reclaim-pending"] != short {
+			errs = append(errs, fmt.Sprintf("PV %s kept: cannot verify deleted claim %s/%s (UID %s)", pv.Name, ns, ref.Name, ref.UID))
 			continue
 		}
 		if err := checkpointstore.ReclaimObservedVolume(ctx, s.kubeClient, pv, types.NamespacedName{Namespace: ref.Namespace, Name: ref.Name}, short, s.log); err != nil {
@@ -191,6 +241,15 @@ func (s *Server) reclaimReleasedL2Volumes(ctx context.Context, ns, short string,
 	}
 	if len(errs) > 0 {
 		return fmt.Errorf("%s", strings.Join(errs, "; "))
+	}
+	if cm != nil {
+		if cm.UID == "" || cm.ResourceVersion == "" {
+			return fmt.Errorf("capture claim record %s lacks deletion preconditions", cm.Name)
+		}
+		pre := metav1.Preconditions{UID: &cm.UID, ResourceVersion: &cm.ResourceVersion}
+		if err := s.kubeClient.CoreV1().ConfigMaps(cm.Namespace).Delete(ctx, cm.Name, metav1.DeleteOptions{Preconditions: &pre}); err != nil && !apierrors.IsNotFound(err) {
+			return fmt.Errorf("delete capture claim record: %w", err)
+		}
 	}
 	return nil
 }

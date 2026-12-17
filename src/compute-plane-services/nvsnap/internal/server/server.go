@@ -79,6 +79,8 @@ type Config struct {
 	// and every NVCA rootfs capture timed out at 15m → Failed → no
 	// pvc_promote_state=ready → no restore. GCP-H100-a 2026-06-10.)
 	ManifestNamespace string
+	// L2Namespace holds the claim records and promotion leases.
+	L2Namespace string
 	// AgentToken is the shared bearer token the agent expects on its API
 	// (nvsnap#486). Empty when the deployment runs without
 	// agent.auth.enabled, in which case no header is sent and behaviour is
@@ -122,6 +124,9 @@ func New(cfg Config, kubeClient kubernetes.Interface, dynClient dynamic.Interfac
 	}
 	if cfg.ManifestNamespace == "" {
 		cfg.ManifestNamespace = "nvsnap-system"
+	}
+	if cfg.L2Namespace == "" {
+		cfg.L2Namespace = "nvsnap-system"
 	}
 	log := logrus.WithField("component", "server")
 	s := &Server{
@@ -1459,9 +1464,12 @@ func (s *Server) retireFilesystemCopies(ctx context.Context, client *http.Client
 		}
 	}
 	for _, node := range checkpointstore.CaptureHolders(cm, m) {
-		base, lookupErr := s.agentBaseURL(ctx, node)
+		base, lookupErr := s.retirementAgentURL(ctx, node)
 		if lookupErr != nil {
 			return nil, lookupErr
+		}
+		if base == "" {
+			continue
 		}
 		req, reqErr := http.NewRequestWithContext(ctx, http.MethodDelete, base+"/v1/captures/"+row.Hash, http.NoBody)
 		if reqErr != nil {
@@ -1569,9 +1577,9 @@ func (s *Server) deleteL2Artifacts(ctx context.Context, namespace, hash string, 
 		return
 	}
 
-	// Only volumes marked by an earlier deletion may be retried
-	// after the claims themselves have disappeared.
-	if err := s.reclaimReleasedL2Volumes(ctx, namespace, short, rwxName, roxName); err != nil {
+	// When a claim is gone, require a matching creation record or a
+	// reclaim mark left by an earlier deletion.
+	if err = s.reclaimReleasedL2Volumes(ctx, namespace, hash, rwxName, roxName); err != nil {
 		result.Errors = append(result.Errors, fmt.Sprintf("L2 released volumes of %s: %v", short, err))
 	}
 
@@ -1594,12 +1602,20 @@ func (s *Server) deleteL2Artifacts(ctx context.Context, namespace, hash string, 
 	default:
 		result.Errors = append(result.Errors, fmt.Sprintf("L2 VolumeSnapshot %s/%s: %v", namespace, snapName, err))
 	}
-	removed, err := checkpointstore.DeleteExpiredPromoteLease(ctx, s.kubeClient, namespace, hash)
-	if err != nil {
-		result.Errors = append(result.Errors, fmt.Sprintf("L2 Lease %s/%s: %v", namespace, leaseName, err))
-	} else if removed {
-		result.L2Leases++
-		result.AnySuccess = true
+	// Leases now live alongside the backend. Also retire leases created
+	// in the workload namespace by earlier deployments.
+	leaseNamespaces := []string{namespace}
+	if backend := s.config.L2Namespace; backend != "" && backend != namespace {
+		leaseNamespaces = append(leaseNamespaces, backend)
+	}
+	for _, ns := range leaseNamespaces {
+		removed, err := checkpointstore.DeleteExpiredPromoteLease(ctx, s.kubeClient, ns, hash)
+		if err != nil {
+			result.Errors = append(result.Errors, fmt.Sprintf("L2 Lease %s/%s: %v", ns, leaseName, err))
+		} else if removed {
+			result.L2Leases++
+			result.AnySuccess = true
+		}
 	}
 }
 
@@ -1635,13 +1651,35 @@ func (s *Server) reclaimAndDeleteL2Claim(ctx context.Context, short string, targ
 	return true
 }
 
+// retirementAgentURL returns an empty URL without error only for a
+// removed node. A missing DaemonSet, a pod between restarts or a failed
+// discovery request cannot establish that the node-local copy is gone.
+func (s *Server) retirementAgentURL(ctx context.Context, node string) (string, error) {
+	if node == "" || s.kubeClient == nil {
+		return "", errors.New("cannot verify capture holder")
+	}
+	// A Ready agent pod can outlive its Node object during scale-down.
+	// Never send a deletion to a stale pod IP in that window.
+	_, err := s.kubeClient.CoreV1().Nodes().Get(ctx, node, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	return s.agentBaseURL(ctx, node)
+}
+
 func (s *Server) deleteOnAgentNode(ctx context.Context, client *http.Client, nodeName, ckptID string) bool {
 	if ckptID == "." || ckptID == ".." || ckptID == "" || strings.Contains(ckptID, "/") {
 		return false
 	}
-	base, err := s.agentBaseURL(ctx, nodeName)
+	base, err := s.retirementAgentURL(ctx, nodeName)
 	if err != nil {
 		return false
+	}
+	if base == "" {
+		return true
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, base+"/v1/checkpoints/"+urlPathEscape(ckptID), http.NoBody)
 	if err != nil {

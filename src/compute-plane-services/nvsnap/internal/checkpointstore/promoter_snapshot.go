@@ -69,8 +69,10 @@ var volumeSnapshotContentGVR = schema.GroupVersionResource{
 
 // SnapshotClonePromoter implements Promoter via CSI VolumeSnapshot+clone.
 type SnapshotClonePromoter struct {
-	KubeClient kubernetes.Interface
-	DynClient  dynamic.Interface
+	// RecordNamespace retains claim UIDs outside the workload namespaces.
+	RecordNamespace string
+	KubeClient      kubernetes.Interface
+	DynClient       dynamic.Interface
 
 	// StorageClass is the L2 SC the rox clone is provisioned on (same SC
 	// the writer PVC used).
@@ -209,7 +211,7 @@ func (p *SnapshotClonePromoter) cloneROX(ctx context.Context, ns, hash, rwxName,
 	if err != nil {
 		return err
 	}
-	return p.createROXFromSnapshot(ctx, ns, hash, roxName, snapName, sizeQty, false)
+	return p.createROXFromSnapshot(ctx, ns, hash, roxName, snapName, sizeQty, ns)
 }
 
 // IsCaptureSnapshot identifies the original snapshot of a capture
@@ -377,7 +379,11 @@ func (p *SnapshotClonePromoter) ensurePerPodClone(ctx context.Context, ns, hash 
 	if apierrors.IsAlreadyExists(err) {
 		return check(claims.Get(ctx, claimName, metav1.GetOptions{}))
 	}
-	return check(c, err)
+	name, err := check(c, err)
+	if err == nil && p.RecordNamespace != "" {
+		err = recordCreatedClaim(ctx, p.KubeClient, p.RecordNamespace, hash, ns, c)
+	}
+	return name, err
 }
 
 // Delete removes the rox PVC + the snapshot (its dataSource) + any
@@ -524,7 +530,7 @@ func (p *SnapshotClonePromoter) EnsureClaim(ctx context.Context, hash, ns string
 			sizeQty = q
 		}
 	}
-	return p.createROXFromSnapshot(ctx, ns, hash, roxName, snapName, sizeQty, true)
+	return p.createROXFromSnapshot(ctx, ns, hash, roxName, snapName, sizeQty, srcNS)
 }
 
 // findPromotedSnapshot locates snap-<hash> in whichever namespace the
@@ -549,7 +555,7 @@ func (p *SnapshotClonePromoter) findPromotedSnapshot(ctx context.Context, hash s
 
 // createROXFromSnapshot is cloneROX with an explicit size, for namespaces
 // that have no writer PVC to size from.
-func (p *SnapshotClonePromoter) createROXFromSnapshot(ctx context.Context, ns, hash, roxName, snapName string, sizeQty resource.Quantity, namespaced bool) error {
+func (p *SnapshotClonePromoter) createROXFromSnapshot(ctx context.Context, ns, hash, roxName, snapName string, sizeQty resource.Quantity, sourceNS string) error {
 	apiGroup := "snapshot.storage.k8s.io"
 	roxPVC := &corev1.PersistentVolumeClaim{
 		ObjectMeta: metav1.ObjectMeta{
@@ -570,18 +576,25 @@ func (p *SnapshotClonePromoter) createROXFromSnapshot(ctx context.Context, ns, h
 			DataSource:       &corev1.TypedLocalObjectReference{APIGroup: &apiGroup, Kind: "VolumeSnapshot", Name: snapName},
 		},
 	}
-	if namespaced {
+	if sourceNS != ns {
 		roxPVC.Labels[labelNamespace] = ns
 	}
 	claims := p.KubeClient.CoreV1().PersistentVolumeClaims(ns)
 	c, err := claims.Create(ctx, roxPVC, metav1.CreateOptions{})
+	created := err == nil
 	if apierrors.IsAlreadyExists(err) {
 		c, err = claims.Get(ctx, roxName, metav1.GetOptions{})
 	}
 	if err != nil {
 		return fmt.Errorf("create reader PVC %s/%s: %w", ns, roxName, err)
 	}
-	return validateReader(c, hash, p.StorageClass, p.Caps())
+	if err := validateReader(c, hash, p.StorageClass, p.Caps()); err != nil {
+		return err
+	}
+	if created && p.RecordNamespace != "" {
+		return recordCreatedClaim(ctx, p.KubeClient, p.RecordNamespace, hash, sourceNS, c)
+	}
+	return nil
 }
 
 // deleteNamespacedClaims removes the claims, snapshots and contents that

@@ -872,3 +872,118 @@ func TestRetireChecksPVVersionsAcrossRetry(t *testing.T) {
 		t.Fatal("volume not reclaimed")
 	}
 }
+
+// Namespace garbage collection can run before retention. Only the UID
+// returned by the original claim CREATE proves whose volume survived.
+func TestRetireVolumesAfterClaimGC(t *testing.T) {
+	const ns, hash = "function", "ab12cd34ef56ab12cd34ef56ab12cd34ef56ab12cd34ef56ab12cd34ef56ab12"
+	short := checkpointstore.ShortHash(hash)
+	for _, tc := range []string{"verified", "missing", "wrong-uid", "wrong-hash", "not-released", "retry", "recycled"} {
+		t.Run(tc, func(t *testing.T) {
+			ctx := t.Context()
+			s := newCascadeTestServer(t, hash, ns, []string{"row"})
+			record := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{
+				Namespace: captureManifestNamespace, Name: "nvsnap-claims-" + short + "." + ns,
+				Labels: map[string]string{"app.kubernetes.io/managed-by": "nvsnap", "nvsnap.io/kind": "capture-claims"},
+				UID:    "record", ResourceVersion: "2"},
+				Data: map[string]string{"hash": hash, "namespace": ns}}
+			for _, role := range []string{"rwx", "rox"} {
+				name := role + "-" + short
+				claims := s.kubeClient.CoreV1().PersistentVolumeClaims(ns)
+				c, err := claims.Get(ctx, name, metav1.GetOptions{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				pv := l2PV(role, "volume-"+role, corev1.PersistentVolumeReclaimRetain, nil, ns, name)
+				if c.UID != pv.Spec.ClaimRef.UID {
+					t.Fatal("fixture claim UID mismatch")
+				}
+				record.Data["uid-"+string(c.UID)] = ns + "/" + name
+				if tc == "wrong-uid" {
+					pv.Spec.ClaimRef.UID = "someone-else"
+				}
+				if tc != "not-released" {
+					pv.Status.Phase = corev1.VolumeReleased
+				}
+				mustCreate(t, s, pv)
+				if err = claims.Delete(ctx, name, metav1.DeleteOptions{}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc == "verified" {
+				for _, other := range []struct{ ns, name string }{{ns, "rox-" + short + "-111111111111111111111111"}, {"reader", "rox-" + short}} {
+					pv := l2PV("clone-"+other.ns, "handle-"+other.ns, corev1.PersistentVolumeReclaimRetain, nil, other.ns, other.name)
+					pv.Status.Phase = corev1.VolumeReleased
+					record.Data["uid-"+string(pv.Spec.ClaimRef.UID)] = other.ns + "/" + other.name
+					mustCreate(t, s, pv)
+				}
+			}
+			if tc == "wrong-hash" {
+				record.Data["hash"] = short + "ffff"
+			}
+			cms := s.kubeClient.CoreV1().ConfigMaps(captureManifestNamespace)
+			if tc != "missing" {
+				if _, err := cms.Create(ctx, record, metav1.CreateOptions{}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc == "recycled" {
+				replacement := boundClaim(hash, ns, "rox-"+short, "replacement", nil)
+				replacement.UID = "new-owner"
+				pv := l2PV("replacement", "elsewhere", corev1.PersistentVolumeReclaimRetain, nil, ns, replacement.Name)
+				pv.Spec.ClaimRef.UID = replacement.UID
+				mustCreate(t, s, replacement, pv)
+			}
+			if tc == "retry" {
+				fail := true
+				s.kubeClient.(*kubefake.Clientset).PrependReactor("patch", "persistentvolumes", func(k8stesting.Action) (bool, runtime.Object, error) {
+					if fail {
+						fail = false
+						return true, nil, errors.New("transient storage failure")
+					}
+					return false, nil, nil
+				})
+			}
+			attempt := func(done bool) {
+				t.Helper()
+				r := s.cascadeDeleteCheckpoint(ctx, "row", short+"__capture-a", mustGetRow(t, s, "row"))
+				rows, err := s.catalog.ListByHash(hash)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if done != (len(rows) == 0) || done != (len(r.Errors) == 0) || done == r.CatalogRetained {
+					t.Fatalf("done=%t rows=%d result=%+v", done, len(rows), r)
+				}
+				for _, role := range []string{"rwx", "rox"} {
+					if ok, policy := pvState(t, s, role); !ok || done && policy != corev1.PersistentVolumeReclaimDelete || !done && tc != "retry" && policy != corev1.PersistentVolumeReclaimRetain {
+						t.Fatalf("volume %s policy=%s exists=%t", role, policy, ok)
+					}
+				}
+				if tc != "missing" {
+					if _, err = cms.Get(ctx, record.Name, metav1.GetOptions{}); done != apierrors.IsNotFound(err) {
+						t.Fatalf("record removal: %v", err)
+					}
+				}
+			}
+			attempt(tc == "verified")
+			if tc == "recycled" {
+				if _, policy := pvState(t, s, "replacement"); policy != corev1.PersistentVolumeReclaimRetain {
+					t.Errorf("replacement volume changed to %s", policy)
+				}
+				if _, err := s.kubeClient.CoreV1().PersistentVolumeClaims(ns).Get(ctx, "rox-"+short, metav1.GetOptions{}); err != nil {
+					t.Errorf("replacement claim lost: %v", err)
+				}
+			}
+			if tc == "verified" {
+				for _, n := range []string{"clone-" + ns, "clone-reader"} {
+					if _, policy := pvState(t, s, n); policy != corev1.PersistentVolumeReclaimDelete {
+						t.Errorf("registered clone %s left %s", n, policy)
+					}
+				}
+			}
+			if tc == "retry" {
+				attempt(true)
+			}
+		})
+	}
+}
