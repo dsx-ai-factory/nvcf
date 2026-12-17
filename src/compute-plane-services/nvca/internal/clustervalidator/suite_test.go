@@ -850,3 +850,33 @@ func TestSuite_LinkedRecheckCutShortIsNotReady(t *testing.T) {
 			"Guarantee could run again with the checks linked to it, so it is published unknown")
 	}
 }
+
+// Under HA mode none the HA Guarantee row does not apply, so a recheck the
+// deadline cuts short does not publish it unknown.
+func TestSuite_CutShortRecheckSkipsARowThatDoesNotApply(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var tier2Runs int
+	tier2 := check{
+		name: tier2CheckName,
+		run: func(_ context.Context, s *ValidationState) {
+			if tier2Runs++; tier2Runs == 2 {
+				cancel()
+			}
+			s.Tier2StatefulSetsOK = cpRow(false)
+		},
+		adopt:    func(dst, src *ValidationState) { dst.Tier2StatefulSetsOK = src.Tier2StatefulSetsOK },
+		critical: func(s *ValidationState) outcome { return rowOutcome(s.Tier2StatefulSetsOK) },
+	}
+	ha := check{
+		name: haGuaranteeLabel, linked: []string{tier2.name},
+		run:      func(context.Context, *ValidationState) {},
+		adopt:    func(dst, src *ValidationState) { dst.HAGuaranteeOK = src.HAGuaranteeOK },
+		critical: func(*ValidationState) outcome { return passed },
+		applies:  func(s *ValidationState) bool { return s.HAMode != HAModeNone },
+	}
+	log, _ := bufferLog()
+	state := &ValidationState{Log: log, HAMode: HAModeNone}
+	(&suite{}).runChecks(ctx, state, []check{tier2, ha}, true)
+	assert.NotContains(t, strings.Join(state.Warnings, "; "), "HA Guarantee could run again")
+}

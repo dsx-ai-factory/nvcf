@@ -186,13 +186,21 @@ func (f *haFixture) addQuorum(w haWorkload, ns, name string, tpl corev1.PodTempl
 	for i := range int(n) {
 		f.pods[w.release] = append(f.pods[w.release], &corev1.Pod{
 			ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("%s-%d", name, i), Namespace: ns,
-				Labels: maps.Clone(tpl.Labels),
+				Labels: withRevision(tpl.Labels, name+"-r1"),
 				OwnerReferences: []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "StatefulSet", Name: name,
 					UID: uid, Controller: &controller}}},
 			Spec:   corev1.PodSpec{NodeName: f.nodes[i%len(f.nodes)].Name},
 			Status: readyPodStatus(true),
 		})
 	}
+}
+
+// withRevision is labels with the revision the StatefulSet controller labels
+// each of its pods with.
+func withRevision(labels map[string]string, rev string) map[string]string {
+	out := maps.Clone(labels)
+	out[appsv1.ControllerRevisionHashLabelKey] = rev
+	return out
 }
 
 // remove drops release's workload, PDB and pods, as an install without it.

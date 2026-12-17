@@ -49,6 +49,10 @@ type check struct {
 	configured bool
 	reads      string
 	linked     []string
+	// applies reports whether the check's rows apply to the run, nil when
+	// they always do: a recheck does not publish one that does not apply as
+	// unknown.
+	applies func(s *ValidationState) bool
 }
 
 // outcome is how the critical rows of a check came out: all passed (or did
@@ -213,7 +217,7 @@ func (su *suite) recheck(
 		printInfo(log, fmt.Sprintf("%s run again with them, since they judge the same workloads", joinAnd(linked)))
 	}
 	if ctx.Err() != nil || !sleepCtx(ctx, recheckDelay) {
-		printWarning(log, "The run has no time left to recheck them; their first results stand")
+		printWarning(log, "The run has no time left to recheck them")
 		recheckCutShort(state, checks, results, 0, linked)
 		return
 	}
@@ -230,8 +234,7 @@ func (su *suite) recheck(
 			r := facts.fork()
 			c.run(ctx, r)
 			if ctx.Err() != nil {
-				printWarning(log, fmt.Sprintf("The run ended during the recheck of %s; it and the checks after it "+
-					"keep their first results", c.name))
+				printWarning(log, fmt.Sprintf("The run ended during the recheck of %s", c.name))
 				recheckCutShort(state, checks, results, i, linked)
 				return
 			}
@@ -326,7 +329,7 @@ func recheckCutShort(state *ValidationState, checks []check, results []*Validati
 		switch {
 		case checks[j].blocks(results[j]):
 			names = append(names, checks[j].name)
-		case slices.Contains(linked, checks[j].name):
+		case slices.Contains(linked, checks[j].name) && (checks[j].applies == nil || checks[j].applies(state)):
 			// Due to run again with the checks linked to it, which may defer
 			// to it what they judged on the recheck, its first-run pass is from
 			// another moment: it cannot stand, so it is published unknown.

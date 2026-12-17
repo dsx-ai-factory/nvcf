@@ -155,7 +155,8 @@ func (s *tier1Scan) judgeServices(
 		}) {
 			continue
 		}
-		if gap := selectorGap(svc, deploys, sets.Items, replicaSets.Items, pods.Items, rolling); gap != "" {
+		if gap := selectorGap(svc, deploys, sets.Items, replicaSets.Items, pods.Items, rolling,
+			func(w podWorkload) bool { return s.assesses(ns, w.obj) }); gap != "" {
 			s.serviceGaps = append(s.serviceGaps, gap)
 		}
 	}
@@ -209,12 +210,41 @@ func (s *tier1Scan) readinessJudges(ns string, p *corev1.Pod, deploys []appsv1.D
 		owner := metav1.GetControllerOf(&replicaSets[i])
 		return owner != nil && owner.Kind == "Deployment" && slices.ContainsFunc(deploys,
 			func(d appsv1.Deployment) bool {
-				return d.UID == owner.UID && !(s.shared[ns] && !stackOwned(ns, &d))
+				if d.UID != owner.UID || !s.assesses(ns, &d) {
+					return false
+				}
+				// Paused, or settled with Ready pods the Service does not
+				// select, readiness reports nothing and no rollout will move
+				// the Service onto new pods.
+				r := deploymentReadiness(&d, s.dates)
+				return r.rolling || r.ready < r.want
 			})
 	case "StatefulSet":
 		return slices.ContainsFunc(sets, func(st appsv1.StatefulSet) bool {
-			return st.UID == ref.UID && tier2Assesses(ns, &st, s.shared[ns])
+			if st.UID != ref.UID || !s.assesses(ns, &st) {
+				return false
+			}
+			want := int32(1)
+			if st.Spec.Replicas != nil {
+				want = *st.Spec.Replicas
+			}
+			return st.Status.ReadyReplicas < want ||
+				(st.Spec.UpdateStrategy.Type != appsv1.OnDeleteStatefulSetStrategyType &&
+					st.Status.UpdateRevision != st.Status.CurrentRevision)
 		})
+	}
+	return false
+}
+
+// assesses reports whether the readiness checks judge obj, a Deployment or
+// StatefulSet of ns: Tier-1 every Deployment but another's in a shared
+// namespace, and Tier-2 the StatefulSets tier2Assesses names.
+func (s *tier1Scan) assesses(ns string, obj metav1.Object) bool {
+	switch o := obj.(type) {
+	case *appsv1.Deployment:
+		return !(s.shared[ns] && !stackOwned(ns, o))
+	case *appsv1.StatefulSet:
+		return tier2Assesses(ns, o, s.shared[ns])
 	}
 	return false
 }
@@ -237,7 +267,8 @@ func mayServe(p *corev1.Pod) bool {
 // no rollout in progress. Otherwise the gap is a workload whose template the
 // selector misses (relabelled).
 func selectorGap(svc *corev1.Service, deploys []appsv1.Deployment, sets []appsv1.StatefulSet,
-	replicaSets []appsv1.ReplicaSet, pods []corev1.Pod, deploymentRolling func(*appsv1.Deployment) bool) string {
+	replicaSets []appsv1.ReplicaSet, pods []corev1.Pod, deploymentRolling func(*appsv1.Deployment) bool,
+	assessed func(podWorkload) bool) string {
 	byName := map[string]*appsv1.ReplicaSet{}
 	for i := range replicaSets {
 		byName[replicaSets[i].Name] = &replicaSets[i]
@@ -300,17 +331,31 @@ func selectorGap(svc *corev1.Service, deploys []appsv1.Deployment, sets []appsv1
 	// The intended workload is ranked before its Ready pods are looked at: one
 	// with none, such as an OpenBao server that is down, is left to the
 	// readiness findings rather than passed over for a Ready look-alike.
+	// A workload with no Ready pod keeps its rank, since relabelled reads
+	// pods it has none of. When it ranks first, the readiness findings report
+	// it down if they assess it; if not, the gap is reported without naming a
+	// Ready look-alike as the Service's target.
 	best, most := -1, 0
 	for i, w := range own {
-		if !relabelled(svc.Spec.Selector, w.labels, ready[i], releaseReady) {
+		if len(ready[i]) > 0 && !relabelled(svc.Spec.Selector, w.labels, ready[i], releaseReady) {
 			continue
 		}
 		if n := agreeing(svc.Spec.Selector, w.labels); n > most {
 			best, most = i, n
 		}
 	}
-	if best < 0 || len(ready[best]) == 0 {
+	if best < 0 {
 		return ""
+	}
+	if len(ready[best]) == 0 {
+		if assessed(own[best]) {
+			return ""
+		}
+		w := own[best]
+		return fmt.Sprintf("Service %s/%s selects %s, which matches no pod, and %s %s/%s of release %s, whose "+
+			"template it matches best, has no Ready pod and is not one the readiness checks assess",
+			svc.Namespace, svc.Name, labels.Set(svc.Spec.Selector), w.kind, w.obj.GetNamespace(), w.obj.GetName(),
+			release)
 	}
 	// The keys the template renders, and those no Ready pod carries, with the
 	// values the pods carry: a paused Deployment's Ready pods can carry values
