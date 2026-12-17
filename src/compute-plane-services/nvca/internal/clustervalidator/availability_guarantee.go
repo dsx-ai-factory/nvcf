@@ -962,9 +962,21 @@ func (g *haGuarantee) judgeCoverage(f *haFound) {
 			members = append(members, p)
 		}
 	}
-	if len(members) < 2 {
+	if len(members) == 0 {
 		return
 	}
+	// The next member the controller creates comes from the update template,
+	// with the update revision, beside the members it keeps: its rules must
+	// cover them, and theirs it, or the first replacement is not kept apart.
+	next := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: nextMember, Namespace: f.namespace,
+		Labels: maps.Clone(f.tpl.Labels)}, Spec: f.tpl.Spec}
+	if f.sts != nil && f.sts.Status.UpdateRevision != "" {
+		if next.Labels == nil {
+			next.Labels = map[string]string{}
+		}
+		next.Labels[appsv1.ControllerRevisionHashLabelKey] = f.sts.Status.UpdateRevision
+	}
+	members = append(members, next)
 	wantHost, wantZone := hostnameSeparation(f.tpl, f.namespace, f.kind()), zoneSpread(f.tpl, f.kind())
 	for _, p := range members {
 		own := &corev1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{Labels: p.Labels}, Spec: p.Spec}
@@ -984,12 +996,20 @@ func (g *haGuarantee) judgeCoverage(f *haFound) {
 		for _, q := range peers {
 			names = append(names, q.Name)
 		}
-		g.find(haFailsEnforced, haPlacementAdvice, "%s: the %s of member %s does not select all of %s, so it "+
-			"does not keep them apart: its selector, matchLabelKeys or mismatchLabelKeys reads labels they do "+
-			"not share; %s", f.ref, joinAnd(missing), p.Name, joinAnd(names),
+		who := "member " + p.Name
+		if p == next {
+			who = "the update template"
+		}
+		g.find(haFailsEnforced, haPlacementAdvice, "%s: the %s of %s does not select all of %s, so it does not "+
+			"keep them apart: its selector, matchLabelKeys or mismatchLabelKeys reads labels they do not share; %s",
+			f.ref, joinAnd(missing), who, joinAnd(names),
 			g.mode.asks(haFailsEnforced, "placement that covers every member"))
 	}
 }
+
+// nextMember names, in a coverage finding, the member the controller would
+// create next from the update template.
+const nextMember = "a member from the update template"
 
 // judgeZoneSkew reports a quorum whose Ready members crowd one zone: more than
 // one more there than in another zone of the nodes it can run on, which the

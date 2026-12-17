@@ -311,5 +311,31 @@ func TestCheckHAGuarantee_RevisionsMustCoverEachOther(t *testing.T) {
 	require.NotNil(t, state.HAGuaranteeOK)
 	assert.False(t, *state.HAGuaranteeOK)
 	assert.Contains(t, log, "the hostname pod anti-affinity of member openbao-server-0 does not select all of "+
-		"openbao-server-1 and openbao-server-2")
+		"openbao-server-1, openbao-server-2 and a member from the update template")
+}
+
+// The next member comes from the update template: under OnDelete with every
+// member still on the old revision, old rules scoped to the old value and a
+// template scoped to the new one each leave the other out, so the first
+// replacement would not be kept apart. A template that keeps the old value
+// covers them.
+func TestCheckHAGuarantee_UpdateTemplateMustCoverOldMembers(t *testing.T) {
+	setup := func(templateTrack string) *haFixture {
+		f := newHAFixture(t, HAModeEnforced)
+		f.revise("openbao-server", appsv1.OnDeleteStatefulSetStrategyType, true, 0, 1, 2)
+		tpl := f.template("openbao-server")
+		tpl.Spec.Affinity.PodAntiAffinity.RequiredDuringSchedulingIgnoredDuringExecution[0].MatchLabelKeys =
+			[]string{"track"}
+		for _, p := range f.pods["openbao-server"] {
+			p.Labels["track"] = "blue"
+			p.Spec.Affinity = tpl.Spec.Affinity.DeepCopy()
+		}
+		tpl.Labels["track"] = templateTrack
+		return f
+	}
+	_, log := setup("green").run(t, false, nil)
+	assert.Contains(t, log, "the hostname pod anti-affinity of the update template does not select all of "+
+		"openbao-server-0, openbao-server-1 and openbao-server-2")
+	_, log = setup("blue").run(t, false, nil)
+	assert.NotContains(t, log, "the update template does not select")
 }
