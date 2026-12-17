@@ -736,3 +736,29 @@ func TestTier1Scan_AssessesNoEnvoyProxy(t *testing.T) {
 	assert.False(t, s.assesses("nvcf", proxy))
 	assert.True(t, s.assesses("nvcf", plain))
 }
+
+// A Service whose template-matching Deployment has no serving pod is left to
+// readiness only when readiness reports it down. When the Deployment's
+// status still counts a replica whose pod has just started terminating, it
+// reports nothing, so the Service gap is reported here.
+func TestCheckTier1Deployments_NoServingPodReadinessDoesNotReport(t *testing.T) {
+	labels := releaseLabels("reval", "reval")
+	for _, statusReady := range []int32{1, 0} {
+		objs := releaseDeployment("nvcf", "reval", labels, 1, statusReady)
+		for _, o := range objs {
+			if p, ok := o.(*corev1.Pod); ok {
+				deleting := metav1.Now()
+				p.DeletionTimestamp, p.Finalizers = &deleting, []string{"example.com/hold"}
+			}
+		}
+		objs = append(objs, releaseService("nvcf", "reval", "reval", labels))
+		_, log, _ := runTier1Services(t, true, nil, objs...)
+		if statusReady == 1 {
+			assert.Contains(t, log, "Service nvcf/reval selects app.kubernetes.io/instance=reval,"+
+				"app.kubernetes.io/name=reval, which matches no pod, and Deployment nvcf/reval of release reval, "+
+				"whose template it matches, has no Ready pod, which the readiness checks do not report")
+		} else {
+			assert.NotContains(t, log, "matches no pod", "readiness reports it down")
+		}
+	}
+}

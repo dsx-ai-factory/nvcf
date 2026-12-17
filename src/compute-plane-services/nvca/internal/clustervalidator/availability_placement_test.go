@@ -330,3 +330,31 @@ func TestSelectsOwnPods_TwoIdentityExclusions(t *testing.T) {
 	sel.MatchExpressions = sel.MatchExpressions[:1]
 	assert.True(t, selectsOwnPods(sel, own, ownerStatefulSet), "one exclusion of its own")
 }
+
+// A pod index and a pod name that name the same member, as a live member's
+// term carries both for two mismatchLabelKeys entries, exclude that member
+// alone.
+func TestSelectsOwnPods_IndexAndNameOfOneMember(t *testing.T) {
+	own := labels.Set{haInstanceLabel: "nats", appsv1.PodIndexLabel: "0", appsv1.StatefulSetPodNameLabel: "nats-0"}
+	sel := &metav1.LabelSelector{MatchLabels: map[string]string{haInstanceLabel: "nats"},
+		MatchExpressions: []metav1.LabelSelectorRequirement{
+			{Key: appsv1.PodIndexLabel, Operator: metav1.LabelSelectorOpNotIn, Values: []string{"0"}},
+			{Key: appsv1.StatefulSetPodNameLabel, Operator: metav1.LabelSelectorOpNotIn, Values: []string{"nats-0"}},
+		}}
+	assert.True(t, selectsOwnPods(sel, own, ownerStatefulSet))
+}
+
+// A StatefulSet counts as spread for Tier-2's quorum floor only by a hostname
+// spread placement would credit: one scoped to its revision is not.
+func TestSpreadsAcrossNodes_RevisionScopedSpread(t *testing.T) {
+	sts := func(keys ...string) *appsv1.StatefulSet {
+		own := map[string]string{haInstanceLabel: "nats"}
+		return &appsv1.StatefulSet{Spec: appsv1.StatefulSetSpec{Template: corev1.PodTemplateSpec{
+			ObjectMeta: metav1.ObjectMeta{Labels: own}, Spec: corev1.PodSpec{TopologySpreadConstraints: []corev1.
+					TopologySpreadConstraint{{MaxSkew: 1, TopologyKey: corev1.LabelHostname,
+				WhenUnsatisfiable: corev1.DoNotSchedule, LabelSelector: &metav1.LabelSelector{MatchLabels: own},
+				MatchLabelKeys: keys}}}}}}
+	}
+	assert.True(t, spreadsAcrossNodes(sts()))
+	assert.False(t, spreadsAcrossNodes(sts(appsv1.ControllerRevisionHashLabelKey)))
+}

@@ -1393,3 +1393,31 @@ func TestCheckHAGuarantee_SurplusMemberBesideAForeignPod(t *testing.T) {
 	assert.NotContains(t, log, "wanted members")
 	require.NotNil(t, state.HAGuaranteeOK)
 }
+
+// Each member's own placement rules are read as the scheduler reads them on
+// that member: a required term scoped by matchLabelKeys to a template label
+// that differs between the members, as track does mid-change, keeps each
+// group apart within itself but not from the other. The same rule passes
+// once every member carries the same value.
+func TestCheckHAGuarantee_RulesMustCoverEveryMember(t *testing.T) {
+	setup := func(tracks ...string) *haFixture {
+		f := newHAFixture(t, HAModeEnforced)
+		tpl := f.template("reval")
+		tpl.Labels["track"] = "green"
+		tpl.Spec.Affinity.PodAntiAffinity.RequiredDuringSchedulingIgnoredDuringExecution[0].MatchLabelKeys =
+			[]string{"track"}
+		for i, p := range f.pods["reval"] {
+			p.Labels["track"] = tracks[i]
+			p.Spec.Affinity = tpl.Spec.Affinity.DeepCopy()
+			p.Spec.TopologySpreadConstraints = tpl.Spec.TopologySpreadConstraints
+		}
+		return f
+	}
+	state, log := setup("blue", "green").run(t, false, nil)
+	haOutcome(t, "two tracks", state, log, false, []string{
+		"nvcf/reval: the hostname pod anti-affinity of member reval-abc12-0 does not select all of reval-abc12-1",
+		"nvcf/reval: the hostname pod anti-affinity of member reval-abc12-1 does not select all of reval-abc12-0",
+	}, nil)
+	state, log = setup("green", "green").run(t, false, nil)
+	haOutcome(t, "one track", state, log, true, nil, nil)
+}

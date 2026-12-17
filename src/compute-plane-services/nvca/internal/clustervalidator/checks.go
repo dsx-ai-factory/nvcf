@@ -5944,7 +5944,8 @@ func spreadsAcrossNodes(sts *appsv1.StatefulSet) bool {
 	}
 	for i := range spec.TopologySpreadConstraints {
 		c := &spec.TopologySpreadConstraints[i]
-		if c.TopologyKey == corev1.LabelHostname && selectsLabels(c.LabelSelector, own) {
+		if c.TopologyKey == corev1.LabelHostname && selectsOwnPods(c.LabelSelector, own, ownerStatefulSet) &&
+			peersAcrossRevisions(c.MatchLabelKeys, nil, own, ownerStatefulSet) {
 			return true
 		}
 	}
@@ -5960,14 +5961,19 @@ func separatesPeers(ns string, own labels.Set, t *corev1.PodAffinityTerm, kind p
 		!peersAcrossRevisions(t.MatchLabelKeys, t.MismatchLabelKeys, own, kind) {
 		return false
 	}
+	return termCoversNamespace(ns, t)
+}
+
+// termCoversNamespace reports whether t's namespaces include ns: none named is
+// the pod's own. Only the namespace's name label is known here, so a selector
+// on any other label cannot show it covers ns.
+func termCoversNamespace(ns string, t *corev1.PodAffinityTerm) bool {
 	if len(t.Namespaces) == 0 && t.NamespaceSelector == nil {
 		return true
 	}
 	if slices.Contains(t.Namespaces, ns) {
 		return true
 	}
-	// Only the namespace's name label is known here: a selector on any other
-	// label cannot show the term covers the workload's own namespace.
 	return namespaceNameOnly(t.NamespaceSelector) &&
 		selectsLabels(t.NamespaceSelector, labels.Set{corev1.LabelMetadataName: ns})
 }
@@ -6044,7 +6050,9 @@ func selectsOwnPods(sel *metav1.LabelSelector, own labels.Set, kind podOwnerKind
 	}
 	set := append(kind.revisionLabels(), kind.memberLabels()...)
 	reqs, _ := s.Requirements()
-	identities := 0
+	// excluded are the member identities NotIn requirements name, by key: a
+	// pod index and a pod name may name one member, which is the pod's own.
+	excluded := map[string]string{}
 	for _, r := range reqs {
 		if slices.Contains(set, r.Key()) {
 			switch {
@@ -6053,11 +6061,8 @@ func selectsOwnPods(sel *metav1.LabelSelector, own labels.Set, kind podOwnerKind
 				r.Values().Len() == 1 && r.Values().Has(own.Get(r.Key())):
 				// A live member's term carries the NotIn on its own index that
 				// the scheduler adds for a mismatchLabelKeys entry: it still
-				// selects every other member. Only one such exclusion is its
-				// own: a second may name another member.
-				if identities++; identities > 1 {
-					return false
-				}
+				// selects every other member.
+				excluded[r.Key()] = own.Get(r.Key())
 			default:
 				return false
 			}
@@ -6067,7 +6072,11 @@ func selectsOwnPods(sel *metav1.LabelSelector, own labels.Set, kind podOwnerKind
 			return false
 		}
 	}
-	return true
+	// A pod index and a pod name exclude one member only when the name ends
+	// in that index, as a StatefulSet names its pods.
+	index, byIndex := excluded[appsv1.PodIndexLabel]
+	name, byName := excluded[appsv1.StatefulSetPodNameLabel]
+	return !byIndex || !byName || strings.HasSuffix(name, "-"+index)
 }
 
 // namespaceNameOnly reports whether sel selects namespaces by their name

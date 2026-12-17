@@ -460,6 +460,7 @@ func (g *haGuarantee) judgeReplicaSafe(f *haFound) {
 	g.judgePDB(f, int(max(r.want, 2)))
 	g.judgeStrategy(f, r.want)
 	g.judgeRendered(f)
+	g.judgeCoverage(f)
 	g.judgeObserved(f, "replicas")
 }
 
@@ -511,6 +512,7 @@ func (g *haGuarantee) judgeQuorum(f *haFound) {
 	}
 	g.judgePDB(f, int(max(want, minQuorumSize)))
 	g.judgeRendered(f)
+	g.judgeCoverage(f)
 	g.judgeLagging(f, want)
 	g.judgeObserved(f, "members")
 }
@@ -907,6 +909,51 @@ func (g *haGuarantee) judgeZoneConfinement(f *haFound, unit string) {
 	}
 	if f.w.tier == haQuorum {
 		g.judgeZoneSkew(f, perZone)
+	}
+}
+
+// judgeCoverage reports wanted members whose own placement rules, as firm as
+// the template's, leave out other wanted members once the scheduler reads them
+// on that member: a rule scoped by matchLabelKeys or mismatchLabelKeys to a
+// label the members do not share, such as one that changed between two
+// revisions, keeps each group apart within itself but not from the other.
+// A member whose rules are weaker than the template's is lackedPlacement's.
+func (g *haGuarantee) judgeCoverage(f *haFound) {
+	if !f.podsRead {
+		return
+	}
+	var members []*corev1.Pod
+	for _, p := range f.pods {
+		if f.sts == nil || desiredMember(f.sts, p) {
+			members = append(members, p)
+		}
+	}
+	if len(members) < 2 {
+		return
+	}
+	wantHost, wantZone := hostnameSeparation(f.tpl, f.namespace, f.kind()), zoneSpread(f.tpl, f.kind())
+	for _, p := range members {
+		own := &corev1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{Labels: p.Labels}, Spec: p.Spec}
+		peers := slices.DeleteFunc(slices.Clone(members), func(q *corev1.Pod) bool { return q == p })
+		host, zone := coveringSeparation(p, peers)
+		var missing []string
+		if wantHost > separationNone && hostnameSeparation(own, f.namespace, f.kind()) >= wantHost && host < wantHost {
+			missing = append(missing, "hostname pod anti-affinity")
+		}
+		if wantZone > separationNone && zoneSpread(own, f.kind()) >= wantZone && zone < wantZone {
+			missing = append(missing, "zone spread")
+		}
+		if len(missing) == 0 {
+			continue
+		}
+		var names []string
+		for _, q := range peers {
+			names = append(names, q.Name)
+		}
+		g.find(haFailsEnforced, haPlacementAdvice, "%s: the %s of member %s does not select all of %s, so it "+
+			"does not keep them apart: its selector, matchLabelKeys or mismatchLabelKeys reads labels they do "+
+			"not share; %s", f.ref, joinAnd(missing), p.Name, joinAnd(names),
+			g.mode.asks(haFailsEnforced, "placement that covers every member"))
 	}
 }
 
