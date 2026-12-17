@@ -21,7 +21,9 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"flag"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -364,6 +366,7 @@ func TestOperatorCommand_NVCAFlags(t *testing.T) {
 	assert.True(t, flagNames["nvca-worker-degradation-period"], "nvca-worker-degradation-period flag should exist")
 	assert.True(t, flagNames["nvca-worker-container-restart-count-to-fail-instance"], "nvca-worker-container-restart-count-to-fail-instance flag should exist")
 	assert.True(t, flagNames["nvca-worker-container-restart-score-decay-period"], "nvca-worker-container-restart-score-decay-period flag should exist")
+	assert.True(t, flagNames["nvca-utils-ha-mode"], "nvca-utils-ha-mode flag should exist")
 	assert.True(t, flagNames["additional-image-pull-secrets-b64"], "additional-image-pull-secrets-b64 flag should exist")
 	assert.True(t, flagNames["agent-override-env-vars-json-b64"], "agent-override-env-vars-json-b64 flag should exist")
 
@@ -1052,4 +1055,71 @@ func TestTokenFetcherAdapter(t *testing.T) {
 		assert.NoError(t, err)
 		assert.True(t, contextReceived, "Context should be passed to the underlying function")
 	})
+}
+
+type warnRecorder struct{ warnings []string }
+
+func (w *warnRecorder) Warnf(format string, args ...any) {
+	w.warnings = append(w.warnings, fmt.Sprintf(format, args...))
+}
+
+// TestUtilsHAModeFromCLI parses the operator's own flags, so the flag name, the normalization and the fallback that
+// reach AgentOptions are checked together.
+// agentOptionsFromFlags runs the operator action with the given flags on a self-hosted cluster and returns the options
+// it hands to NewAgent, without building the agent.
+func agentOptionsFromFlags(t *testing.T, flags ...string) *AgentOptions {
+	t.Helper()
+	errStop := errors.New("stop before building the agent")
+	var got *AgentOptions
+	orig := newAgent
+	t.Cleanup(func() { newAgent = orig })
+	newAgent = func(_ context.Context, opts *AgentOptions) (*Agent, error) {
+		got = opts
+		return nil, errStop
+	}
+	app := &cli.App{Flags: NewOperatorCommand().Flags, Action: doAction}
+	args := append([]string{"operator", "--nca-id", "test-nca", "--cluster-name", "test-cluster",
+		"--cluster-source", nvcaoptypes.ClusterSourceSelfHosted.String()}, flags...)
+	require.ErrorIs(t, app.Run(args), errStop)
+	require.NotNil(t, got)
+	return got
+}
+
+func TestUtilsHAModeFromCLI(t *testing.T) {
+	// The flag also reads its environment variable: clear it, so only the given flags decide.
+	t.Setenv("NVCA_UTILS_HA_MODE", "")
+	for name, tc := range map[string]struct {
+		args   []string
+		want   string
+		warned bool
+	}{
+		"flag absent":                    {args: nil, want: ""},
+		"none":                           {args: []string{"--nvca-utils-ha-mode", "none"}, want: "none"},
+		"mixed case with padding":        {args: []string{"--nvca-utils-ha-mode", " EnFoRcEd "}, want: "enforced"},
+		"preferred in upper case":        {args: []string{"--nvca-utils-ha-mode=PREFERRED"}, want: "preferred"},
+		"unknown value falls back":       {args: []string{"--nvca-utils-ha-mode", "always"}, want: "", warned: true},
+		"only whitespace is the default": {args: []string{"--nvca-utils-ha-mode", "  "}, want: ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var got string
+			ran := false
+			rec := &warnRecorder{}
+			app := &cli.App{Flags: NewOperatorCommand().Flags, Action: func(c *cli.Context) error {
+				got, ran = utilsHAModeFromCLI(c, rec), true
+				return nil
+			}}
+			args := append([]string{"operator", "--nca-id", "test-nca", "--cluster-name", "test-cluster"}, tc.args...)
+			require.NoError(t, app.Run(args))
+			require.True(t, ran)
+			assert.Equal(t, tc.want, got)
+			assert.Equal(t, tc.want, agentOptionsFromFlags(t, tc.args...).NVCAUtilsHAMode,
+				"the operator passes the normalized mode to the agent")
+			if tc.warned {
+				require.Len(t, rec.warnings, 1)
+				assert.Contains(t, rec.warnings[0], `"always"`)
+			} else {
+				assert.Empty(t, rec.warnings)
+			}
+		})
+	}
 }
