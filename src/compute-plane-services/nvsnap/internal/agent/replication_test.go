@@ -542,6 +542,10 @@ func TestReplicaImportScope(t *testing.T) {
 	}{
 		{"tenant", tenant, "src", "alpha", "dest", true},
 		{"function", "", "fn", "", "fn", true},
+		{"new deployment", "", "fn", "", "fn", true},
+		{"new tenant deployment", tenant, "fn", "alpha", "fn", true},
+		{"ambiguous deployment", "", "fn", "", "fn", false},
+		{"new deployment wrong tenant", tenant, "fn", "beta", "fn", false},
 		{"name only", "", "", "", "", false},
 		{"other tenant", tenant, "fn", "beta", "fn", false},
 		{"missing tenant", tenant, "fn", "", "fn", false},
@@ -560,6 +564,9 @@ func TestReplicaImportScope(t *testing.T) {
 			agent.objectStoreHome = home
 			agent.objectStorePeers = []objectstore.Bucket{peer}
 			src := checkpointstore.FilesystemScope{Namespace: nsName, UID: "remote-uid", Tenant: tc.tenant, Function: tc.function}
+			if strings.HasPrefix(tc.name, "new ") || tc.name == "ambiguous deployment" {
+				src.Namespace = "sr-old"
+			}
 			m := checkpointstore.Manifest{Hash: hash, CaptureMethod: "cachedir", SourcePodMeta: map[string]string{}, TotalSizeBytes: 5, FileCount: 1}
 			if tc.name == "missing UID" {
 				src.UID = ""
@@ -571,6 +578,14 @@ func TestReplicaImportScope(t *testing.T) {
 				t.Fatal(err)
 			}
 			agent.kubeClient = fake.NewSimpleClientset(ns)
+			if tc.name == "ambiguous deployment" {
+				other := ns.DeepCopy()
+				other.Name = "sr-other"
+				other.UID = "other"
+				if _, err = agent.kubeClient.CoreV1().Namespaces().Create(ctx, other, metav1.CreateOptions{}); err != nil {
+					t.Fatal(err)
+				}
+			}
 			if tc.name == "recreated during download" {
 				peer.beforeGet = func(ctx context.Context, key string) error {
 					if strings.HasSuffix(key, "/tree/file") {
@@ -637,4 +652,34 @@ func TestReplicaImportScope(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestReplicaDestinationSelection(t *testing.T) {
+	a := testAgent(t, t.TempDir())
+	a.config.TenantLabel = "org"
+	ns := func(name, tenant string) *corev1.Namespace {
+		return &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: name, UID: "uid", Labels: map[string]string{"org": tenant, "FUNCTION_VERSION_ID": "f"}}}
+	}
+	a.kubeClient = fake.NewSimpleClientset(ns("one", "a"), ns("two", "a"), ns("wrong", "b"))
+	m := checkpointstore.Manifest{CaptureMethod: "cachedir", SourcePodMeta: map[string]string{}}
+	src := checkpointstore.FilesystemScope{Namespace: "old", UID: "remote", Tenant: "tenant:org=a", Function: "f"}
+	src.Stamp(m.SourcePodMeta)
+	check := func(requested, want string) {
+		t.Helper()
+		got, err := a.replicaDestination(t.Context(), m, requested)
+		if (err != nil) != (want == "") || got.Namespace != want {
+			t.Fatalf("for %q got %q, %v, want %q", requested, got.Namespace, err, want)
+		}
+	}
+	check("", "")
+	check("two", "two")
+	check("wrong", "")
+	check("missing", "")
+	if err := a.kubeClient.CoreV1().Namespaces().Delete(t.Context(), "two", metav1.DeleteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	check("", "one")
+	src.Function = ""
+	src.Stamp(m.SourcePodMeta)
+	check("", "one")
 }

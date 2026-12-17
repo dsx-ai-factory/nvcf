@@ -93,6 +93,12 @@ rules:
   - apiGroups: [""]
     resources: ["namespaces"]
     verbs: ["get"]
+  {{- if and .Values.agent.replication.objectStore.provider .Values.agent.replication.objectStore.homeBucket }}
+  # Resolve a replica's destination when deployments use different names.
+  - apiGroups: [""]
+    resources: ["namespaces"]
+    verbs: ["list"]
+  {{- end }}
   # Namespace capture v2 (agent.namespaceCapture,
   # docs/design/NAMESPACE-CAPTURE-V2.md). */scale (get): each member controller's replicas, compared
   # at capture and at restore; only the kinds in nscapture's

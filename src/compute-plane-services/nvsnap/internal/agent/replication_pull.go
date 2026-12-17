@@ -29,11 +29,16 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
 	"github.com/gorilla/mux"
 	"go.opentelemetry.io/otel/attribute"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/util/validation"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/checkpointstore"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/objectstore"
@@ -65,13 +70,18 @@ func (a *Agent) replicateHandler(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusNotImplemented, codeUnavailable, report.Msg("replication not enabled on this agent"))
 		return
 	}
+	namespace := r.URL.Query().Get("namespace")
+	if namespace != "" && len(validation.IsDNS1123Label(namespace)) != 0 {
+		fail(w, http.StatusBadRequest, codeRequestInvalid, report.Msg("invalid destination namespace"))
+		return
+	}
 	// NOTE: no synchronous "already committed → 409" short-circuit here.
 	// The chain Stat used to gate this on L1 (local hostPath cache),
 	// which made a replicate that failed at L2 (the rox PVC restore
 	// actually mounts) report "already committed" forever and never
 	// self-heal. The authoritative L2 idempotency check now lives in
 	// ReplicateFromObjectStore (StatInNamespace against rox-<hash> in the
-	// source namespace), which returns nil fast when L2 is truly
+	// destination namespace), which returns nil fast when L2 is truly
 	// present and otherwise re-promotes. The handler just kicks it off.
 	// Fast reachability check so we can 404 synchronously instead of
 	// accepting a pull that will never find bytes.
@@ -84,7 +94,7 @@ func (a *Agent) replicateHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	go func() {
-		if err := a.ReplicateFromObjectStore(context.Background(), hash); err != nil {
+		if err := a.pullReplica(context.Background(), hash, namespace, false); err != nil {
 			a.log.WithError(err).WithField("hash", hash).Warn("background replicate from object store failed")
 		}
 	}()
@@ -104,33 +114,77 @@ func (a *Agent) replicateHandler(w http.ResponseWriter, r *http.Request) {
 // Returns checkpointstore.ErrNotFound if no configured bucket holds the hash.
 // Idempotent: if the hash is already committed locally, returns nil fast.
 func (a *Agent) ReplicateFromObjectStore(ctx context.Context, hash string) error {
-	return a.pullReplica(ctx, hash, false)
+	return a.pullReplica(ctx, hash, "", false)
 }
 
-// A namespace UID is meaningful only in its own cluster. On import the
-// same namespace name must also have a matching platform identity. Only
-// the local manifest receives the destination UID; the bucket record keeps
-// the original identity across pulls and re-uploads.
-func (a *Agent) replicaDestination(ctx context.Context, m checkpointstore.Manifest) (checkpointstore.FilesystemScope, error) {
+// A remote UID belongs to a different cluster. Authority comes from the
+// recorded tenant or, when neither side has a tenant, the function version.
+// The local copy is bound to a particular live namespace UID before use.
+func (a *Agent) replicaDestination(ctx context.Context, m checkpointstore.Manifest, requested string) (checkpointstore.FilesystemScope, error) {
+	var none checkpointstore.FilesystemScope
 	meta := m.SourcePodMeta
-	if (m.CaptureMethod != "cachedir" && m.CaptureMethod != "rootfs") || meta[checkpointstore.SourceNamespaceUIDMetaKey] == "" {
-		return checkpointstore.FilesystemScope{}, errors.New("replica has no filesystem source identity")
+	source := meta[checkpointstore.SourceNamespaceMetaKey]
+	if (m.CaptureMethod != "cachedir" && m.CaptureMethod != "rootfs") || meta[checkpointstore.SourceNamespaceUIDMetaKey] == "" || len(validation.IsDNS1123Label(source)) != 0 {
+		return none, errors.New("replica has no filesystem source identity")
 	}
-	dest, err := a.filesystemScope(ctx, meta[checkpointstore.SourceNamespaceMetaKey])
-	if err != nil {
-		return checkpointstore.FilesystemScope{}, fmt.Errorf("read replica destination: %w", err)
+	tenant, fn := meta[checkpointstore.SourceTenantMetaKey], meta[checkpointstore.SourceFunctionMetaKey]
+	authorized := func(d checkpointstore.FilesystemScope) bool {
+		return d.UID != "" && tenant == d.Tenant && (tenant != "" || fn != "" && fn == d.Function)
 	}
-	if tenant := meta[checkpointstore.SourceTenantMetaKey]; tenant != "" || dest.Tenant != "" {
-		if tenant != dest.Tenant {
-			return checkpointstore.FilesystemScope{}, errors.New("replica tenant mismatch")
+	// Keep the existing same-name fast path. Never redirect an explicit
+	// request to a different namespace, even if another would qualify.
+	name := requested
+	if name == "" {
+		name = source
+	}
+	dest, err := a.filesystemScope(ctx, name)
+	if err != nil && (requested != "" || !apierrors.IsNotFound(err)) {
+		return none, fmt.Errorf("read replica destination: %w", err)
+	}
+	if authorized(dest) {
+		return dest, nil
+	}
+	if requested != "" {
+		return none, errors.New("replica destination is not authorized")
+	}
+	// Deployments generate new names. Restrict discovery to the captured
+	// function (both label spellings), or the tenant for tenant-only records.
+	var selectors []labels.Set
+	if fn != "" {
+		selectors = []labels.Set{{"function-version-id": fn}, {"FUNCTION_VERSION_ID": fn}}
+	} else if key := a.config.TenantLabel; key != "" {
+		if value, ok := strings.CutPrefix(tenant, "tenant:"+key+"="); ok && value != "" {
+			selectors = []labels.Set{{key: value}}
 		}
-	} else if dest.Function == "" || dest.Function != meta[checkpointstore.SourceFunctionMetaKey] {
-		return checkpointstore.FilesystemScope{}, errors.New("replica needs a matching tenant or function version")
 	}
-	return dest, nil
+	var match checkpointstore.FilesystemScope
+	for _, set := range selectors {
+		sel, err := labels.ValidatedSelectorFromSet(set)
+		if err != nil {
+			return none, errors.New("invalid replica identity label")
+		}
+		namespaces, err := a.kubeClient.CoreV1().Namespaces().List(ctx, metav1.ListOptions{LabelSelector: sel.String()})
+		if err != nil {
+			return none, fmt.Errorf("discover replica destination: %w", err)
+		}
+		for i := range namespaces.Items {
+			d := checkpointstore.NewFilesystemScope(&namespaces.Items[i], a.config.TenantLabel)
+			if !authorized(d) || fn != "" && d.Function != fn {
+				continue
+			}
+			if match.UID != "" && match != d {
+				return none, errors.New("multiple replica destinations, specify a namespace")
+			}
+			match = d
+		}
+	}
+	if match.UID == "" {
+		return none, errors.New("no authorized replica destination")
+	}
+	return match, nil
 }
 
-func (a *Agent) pullReplica(ctx context.Context, hash string, automatic bool) error {
+func (a *Agent) pullReplica(ctx context.Context, hash, namespace string, automatic bool) error {
 	if a.objectStoreHome == nil {
 		return errors.New("ReplicateFromObjectStore: replication not enabled")
 	}
@@ -160,9 +214,8 @@ func (a *Agent) pullReplica(ctx context.Context, hash string, automatic bool) er
 	// rox PVC, so a replicate that committed L1 but failed at L2 (e.g. a
 	// transient mount-holder ImagePullBackOff) must NOT report "already
 	// committed" — that's the permanent stuck state this guards against.
-	// The rox PVC lives in the source pod's namespace (targetNamespace,
-	// nvsnap#82), which we learn from the pulled manifest, so fetch just
-	// the manifest first before committing to the full tree download.
+	// Resolve the authorized destination before checking its rox PVC
+	// or committing to the full tree download.
 	commit, err := fetchReplica(ctx, src, hash)
 	if err != nil {
 		return fmt.Errorf("fetch manifest: %w", err)
@@ -173,7 +226,7 @@ func (a *Agent) pullReplica(ctx context.Context, hash string, automatic bool) er
 	if automatic && !a.captureIsCompatible(manifest.SourcePodMeta, log) {
 		return nil
 	}
-	dest, err := a.replicaDestination(ctx, manifest)
+	dest, err := a.replicaDestination(ctx, manifest, namespace)
 	if err != nil {
 		return err
 	}

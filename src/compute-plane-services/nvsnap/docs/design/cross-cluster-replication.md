@@ -21,9 +21,15 @@ commit and allow outstanding reads and writes to finish.
 
 **Import authorization.** Limit bucket writes to trusted replication agents.
 A remote manifest must record its namespace UID and the platform identity at
-capture time. The destination namespace must have the same name and matching
-configured tenant label. When neither side has a tenant label, both must
-have the same nonempty function version. The importer keeps the source
+capture time. The destination must have the same configured tenant label.
+When neither side has a tenant label, both must have the same nonempty
+function version. Supply `?namespace=<destination>` on the import POST to
+choose a deployment explicitly. Otherwise the importer prefers an authorized
+namespace with the original name, then looks for a unique authorized match
+by function version or, for tenant-only records, by tenant. Ambiguous
+matches require an explicit destination. The chart grants the agent namespace
+listing only when object store replication is configured.
+The importer keeps the source
 identity for audit and re-export, binds the local copy to the live namespace
 UID, and registers the importing node for cleanup.
 

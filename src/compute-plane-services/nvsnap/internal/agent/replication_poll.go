@@ -146,7 +146,7 @@ func extractCaptureHashes(objs []objectstore.ObjectInfo) []string {
 func (a *Agent) replicateOne(ctx context.Context, hash string) {
 	log := a.log.WithField("subsys", "replication-poller").WithField("hash", hash)
 
-	if err := a.pullReplica(ctx, hash, true); err != nil {
+	if err := a.pullReplica(ctx, hash, "", true); err != nil {
 		log.WithError(err).Warn("replication poller: replicate failed")
 	}
 }

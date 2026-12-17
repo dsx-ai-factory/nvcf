@@ -40,6 +40,23 @@ RENDER=$(helm template "$RELEASE" "$CHART" --namespace "$NS" "${BASE[@]}") \
   || fail "helm template failed"
 pass "helm template renders"
 
+# A deployment can use a separate L2 namespace. Both processes must use
+# it, and only a replication agent needs to discover destination namespaces.
+helm template "$RELEASE" "$CHART" --namespace "$NS" "${BASE[@]}" \
+  --set agent.l2.storageClass=test --set agent.l2.namespace=storage-ns \
+  --set agent.replication.objectStore.provider=gcs --set agent.replication.objectStore.homeBucket=test | python3 -c '
+import sys, yaml
+docs = [d for d in yaml.safe_load_all(sys.stdin) if d]
+for kind, name in [("Deployment", "server"), ("DaemonSet", "agent")]:
+    c = next(c for d in docs if d["kind"] == kind for c in d["spec"]["template"]["spec"]["containers"] if c["name"] == name)
+    if [e.get("value") for e in c["env"] if e["name"] == "NVSNAP_L2_NAMESPACE"] != ["storage-ns"]:
+        sys.exit(name + " does not use the configured L2 namespace")
+role = next(d for d in docs if d["kind"] == "ClusterRole" and d["metadata"]["name"] == "nvsnap-agent")
+if not any("namespaces" in r["resources"] and "list" in r["verbs"] for r in role["rules"]):
+    sys.exit("replication needs namespace discovery")
+' || fail "L2 namespace or replica discovery configuration"
+pass "agent and server share the L2 namespace and replication can discover destinations"
+
 # Every rendered object has an apiVersion and a kind: a template comment
 # whose whitespace trim swallowed a newline once glued agent-daemonset.yaml's
 # apiVersion onto the license comment, and helm then refused every install.
@@ -314,6 +331,8 @@ for group, res in [("apps", "statefulsets/scale"), ("apps", "replicasets/scale")
                    ("leaderworkerset.x-k8s.io", "leaderworkersets/scale")]:
     if not allows(group, res, "get"):
         sys.exit("the agent ClusterRole does not allow get %s/%s" % (group, res))
+if allows("", "namespaces", "list"):
+    sys.exit("the agent can list namespaces with replication disabled")
 if allows("", "namespaces", "patch"):
     sys.exit("the agent ClusterRole allows patch on namespaces; namespace capture writes no namespace mark")
 controllers = [("apps", "statefulsets"), ("apps", "replicasets"), ("apps", "deployments"), ("grove.io", "podcliques"),
