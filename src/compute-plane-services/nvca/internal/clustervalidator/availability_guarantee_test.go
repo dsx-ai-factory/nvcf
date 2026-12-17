@@ -1415,12 +1415,8 @@ func TestCheckHAGuarantee_RulesMustCoverEveryMember(t *testing.T) {
 	}
 	state, log := setup("blue", "green").run(t, false, nil)
 	haOutcome(t, "two tracks", state, log, false, []string{
-		"nvcf/reval: the hostname pod anti-affinity of member reval-abc12-0 does not select all of reval-abc12-1 " +
-			"and a member from the update template",
-		"nvcf/reval: the hostname pod anti-affinity of member reval-abc12-1 does not select all of reval-abc12-0 " +
-			"and a member from the update template",
-		"nvcf/reval: the hostname pod anti-affinity of the update template does not select all of reval-abc12-0 " +
-			"and reval-abc12-1",
+		"nvcf/reval: reval-abc12-0 and reval-abc12-1 are kept apart by neither one's hostname pod anti-affinity",
+		"nvcf/reval: a member from the update template and reval-abc12-0 are kept apart by neither one's",
 	}, nil)
 	state, log = setup("green", "green").run(t, false, nil)
 	haOutcome(t, "one track", state, log, true, nil, nil)
@@ -1485,6 +1481,8 @@ func TestCheckHAGuarantee_RequiredTermsCoverTogether(t *testing.T) {
 	state, log := setup("blue", "green").run(t, false, nil)
 	haOutcome(t, "a term for each group", state, log, true, nil, nil)
 	_, log = setup("green").run(t, false, nil)
-	assert.Contains(t, log, "the hostname pod anti-affinity of member reval-abc12-2 does not select all of "+
-		"reval-abc12-0, reval-abc12-1 and a member from the update template")
+	// The blue replicas' own rule does not select them either, so they lack
+	// the template's placement.
+	assert.Contains(t, log, "nvcf/reval: Ready replicas reval-abc12-0 and reval-abc12-1 lack the required hostname "+
+		"pod anti-affinity its template renders")
 }

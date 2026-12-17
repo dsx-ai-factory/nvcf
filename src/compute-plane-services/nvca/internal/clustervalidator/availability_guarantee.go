@@ -24,6 +24,7 @@ import (
 	"maps"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/sirupsen/logrus"
@@ -946,12 +947,16 @@ func (g *haGuarantee) judgeHeldReplicas(f *haFound) {
 	}
 }
 
-// judgeCoverage reports wanted members whose own placement rules, as firm as
-// the template's, leave out other wanted members once the scheduler reads them
-// on that member: a rule scoped by matchLabelKeys or mismatchLabelKeys to a
-// label the members do not share, such as one that changed between two
-// revisions, keeps each group apart within itself but not from the other.
-// A member whose rules are weaker than the template's is lackedPlacement's.
+// judgeCoverage reports wanted members whose placement rules, as firm as the
+// template's, do not keep them apart once the scheduler reads them on the
+// pods: a rule scoped by matchLabelKeys or mismatchLabelKeys to a label the
+// members do not share, such as one that changed between two revisions,
+// keeps each group apart within itself but not from the other. Two members
+// are kept off one node when the required pod anti-affinity of either selects
+// the other; a zone spread counts only the members its own selector matches.
+// The members the controller creates next, from the update template, are
+// judged beside the members they join. A member whose rules are weaker than
+// the template's is lackedPlacement's.
 func (g *haGuarantee) judgeCoverage(f *haFound) {
 	if !f.podsRead {
 		return
@@ -965,51 +970,110 @@ func (g *haGuarantee) judgeCoverage(f *haFound) {
 	if len(members) == 0 {
 		return
 	}
-	// The next member the controller creates comes from the update template,
-	// with the update revision, beside the members it keeps: its rules must
-	// cover them, and theirs it, or the first replacement is not kept apart.
-	next := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: nextMember, Namespace: f.namespace,
-		Labels: maps.Clone(f.tpl.Labels)}, Spec: f.tpl.Spec}
-	if f.sts != nil && f.sts.Status.UpdateRevision != "" {
-		if next.Labels == nil {
-			next.Labels = map[string]string{}
-		}
-		next.Labels[appsv1.ControllerRevisionHashLabelKey] = f.sts.Status.UpdateRevision
-	}
-	members = append(members, next)
 	wantHost, wantZone := hostnameSeparation(f.tpl, f.namespace, f.kind()), zoneSpread(f.tpl, f.kind())
-	for _, p := range members {
+	strong := func(p *corev1.Pod) (host, zone bool) {
 		own := &corev1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{Labels: p.Labels}, Spec: p.Spec}
-		peers := slices.DeleteFunc(slices.Clone(members), func(q *corev1.Pod) bool { return q == p })
-		host, zone := coveringSeparation(p, peers)
-		var missing []string
-		if wantHost > separationNone && hostnameSeparation(own, f.namespace, f.kind()) >= wantHost && host < wantHost {
-			missing = append(missing, "hostname pod anti-affinity")
+		return wantHost > separationNone && hostnameSeparation(own, f.namespace, f.kind()) >= wantHost,
+			wantZone > separationNone && zoneSpread(own, f.kind()) >= wantZone
+	}
+	name := func(p *corev1.Pod) string {
+		if p.Name == "" {
+			return nextMember
 		}
-		if wantZone > separationNone && zoneSpread(own, f.kind()) >= wantZone && zone < wantZone {
-			missing = append(missing, "zone spread")
+		return p.Name
+	}
+	apart := map[string]bool{}
+	reportPair := func(p, q *corev1.Pod) {
+		a, b := name(p), name(q)
+		if b < a {
+			a, b = b, a
 		}
-		if len(missing) == 0 {
-			continue
+		if apart[a+"|"+b] {
+			return
 		}
-		var names []string
+		apart[a+"|"+b] = true
+		g.find(haFailsEnforced, haPlacementAdvice, "%s: %s and %s are kept apart by neither one's hostname pod "+
+			"anti-affinity: each one's selector, matchLabelKeys or mismatchLabelKeys reads labels the other does "+
+			"not carry; %s", f.ref, a, b, g.mode.asks(haFailsEnforced, "placement that covers every member"))
+	}
+	zoneShort := map[string]bool{}
+	judge := func(p *corev1.Pod, peers []*corev1.Pod) {
+		host, zone := strong(p)
 		for _, q := range peers {
-			names = append(names, q.Name)
+			if qHost, _ := strong(q); host && qHost && pairSeparation(p, q) < wantHost {
+				reportPair(p, q)
+			}
 		}
-		who := "member " + p.Name
-		if p == next {
-			who = "the update template"
+		if zone && zoneCovering(p, peers) < wantZone && !zoneShort[name(p)] {
+			zoneShort[name(p)] = true
+			var names []string
+			for _, q := range peers {
+				names = append(names, name(q))
+			}
+			g.find(haFailsEnforced, haPlacementAdvice, "%s: the zone spread of %s does not select all of %s, so "+
+				"it does not spread them: its selector or matchLabelKeys reads labels they do not share; %s", f.ref,
+				name(p), joinAnd(names), g.mode.asks(haFailsEnforced, "placement that covers every member"))
 		}
-		g.find(haFailsEnforced, haPlacementAdvice, "%s: the %s of %s does not select all of %s, so it does not "+
-			"keep them apart: its selector, matchLabelKeys or mismatchLabelKeys reads labels they do not share; %s",
-			f.ref, joinAnd(missing), who, joinAnd(names),
-			g.mode.asks(haFailsEnforced, "placement that covers every member"))
+	}
+	for _, p := range members {
+		judge(p, slices.DeleteFunc(slices.Clone(members), func(q *corev1.Pod) bool { return q == p }))
+	}
+	for _, n := range nextMembers(f, members) {
+		judge(n.pod, slices.DeleteFunc(slices.Clone(members), func(q *corev1.Pod) bool { return q == n.replaces }))
 	}
 }
 
-// nextMember names, in a coverage finding, the member the controller would
-// create next from the update template.
+// nextMember names, in a coverage finding, a member the controller would
+// create from the update template.
 const nextMember = "a member from the update template"
+
+// nextMemberOf is a member the controller would create next, and the member
+// it replaces, nil when it joins them all.
+type nextMemberOf struct {
+	pod, replaces *corev1.Pod
+}
+
+// nextMembers are the members f's controller would create from its update
+// template, labelled as it labels them: a StatefulSet's replacement for each
+// wanted ordinal, with the update revision and that member's index and name,
+// beside the members other than the one it replaces; a Deployment's new
+// replica, with a template hash none of its pods carry, beside all of them.
+func nextMembers(f *haFound, members []*corev1.Pod) []nextMemberOf {
+	pod := func(extra map[string]string) *corev1.Pod {
+		labels := maps.Clone(f.tpl.Labels)
+		if labels == nil {
+			labels = map[string]string{}
+		}
+		maps.Copy(labels, extra)
+		return &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: f.namespace, Labels: labels}, Spec: f.tpl.Spec}
+	}
+	if f.sts == nil {
+		return []nextMemberOf{{pod: pod(map[string]string{appsv1.DefaultDeploymentUniqueLabelKey: "next"})}}
+	}
+	if f.sts.Spec.Replicas == nil {
+		return nil
+	}
+	start := 0
+	if f.sts.Spec.Ordinals != nil {
+		start = int(f.sts.Spec.Ordinals.Start)
+	}
+	var out []nextMemberOf
+	for ordinal := start; ordinal < start+int(*f.sts.Spec.Replicas); ordinal++ {
+		index, podName := strconv.Itoa(ordinal), fmt.Sprintf("%s-%d", f.sts.Name, ordinal)
+		extra := map[string]string{appsv1.PodIndexLabel: index, appsv1.StatefulSetPodNameLabel: podName}
+		if f.sts.Status.UpdateRevision != "" {
+			extra[appsv1.ControllerRevisionHashLabelKey] = f.sts.Status.UpdateRevision
+		}
+		var replaces *corev1.Pod
+		for _, m := range members {
+			if podOrdinal(f.sts, m) == ordinal {
+				replaces = m
+			}
+		}
+		out = append(out, nextMemberOf{pod: pod(extra), replaces: replaces})
+	}
+	return out
+}
 
 // judgeZoneSkew reports a quorum whose Ready members crowd one zone: more than
 // one more there than in another zone of the nodes it can run on, which the
