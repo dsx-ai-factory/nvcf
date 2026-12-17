@@ -1809,11 +1809,10 @@ async fn reverse_backend_shutdown_drains_in_flight_request_until_drain_timeout()
                 "{name}: {summary:?}"
             );
         } else {
-            // One close linger after the drain times out, Pylon closes the
-            // tunnel, so the router fails the cut-off request then instead of
-            // at its tunnel idle timeout. This harness keeps running after
-            // shutdown, so without the close the router would relay the
-            // backend's late answer.
+            // When the drain times out, Pylon cuts the request, so the router
+            // fails it then instead of at its tunnel idle timeout. This harness
+            // keeps running after shutdown, so without the cut the router would
+            // relay the backend's late answer.
             assert!(
                 finished_at < released_at,
                 "{name}: the cut-off request outlived the drain"
@@ -1831,6 +1830,58 @@ async fn reverse_backend_shutdown_drains_in_flight_request_until_drain_timeout()
             );
         }
         Arc::into_inner(stargate).unwrap().shutdown().await;
+    }
+}
+
+/// When a drain times out, Pylon resets the streams of the requests it cuts,
+/// so on every tunnel transport a cut response fails at once. It neither ends
+/// as if it were complete nor waits for the tunnel close, which Pylon sends one
+/// close linger later and which can be lost on the way.
+#[tokio::test]
+async fn request_cut_mid_stream_at_the_drain_deadline_fails_at_once() {
+    const MODEL: &str = "rt-cut-mid-stream-model";
+    for tunnel_protocol in [
+        TunnelTransportProtocol::RawQuic,
+        TunnelTransportProtocol::WebTransport,
+        TunnelTransportProtocol::Http3,
+    ] {
+        let stargate = ReverseStargate::start_shared_with_protocol(
+            "test-sg-rt-cut-mid-stream",
+            Arc::new(Mutex::new(Vec::new())),
+            tunnel_protocol,
+        )
+        .await;
+        let backend = start_mid_stream_held_backend(MODEL).await;
+        let mut reg = InferenceServerRegistrationClient::default();
+        reg.start(InferenceServerRegistrationConfig {
+            shutdown_drain_timeout: Duration::from_millis(500),
+            tunnel_protocol,
+            ..reverse_backend_registration(
+                stargate.grpc_addr,
+                "rt-cut-mid-stream-inst",
+                backend.addr,
+                MODEL,
+            )
+        })
+        .expect("registration client should start");
+        stargate.wait_for_routing(MODEL).await;
+        let held = HeldStream::open(&stargate, MODEL, "req-rt-cut-mid-stream").await;
+
+        reg.shutdown().await;
+        let drain_ended_at = tokio::time::Instant::now();
+        let closing = tokio::spawn(async move { reg.close_open_tunnels().await });
+        let rest = held.response.text().await;
+        let failed_after = drain_ended_at.elapsed();
+        assert!(
+            failed_after < Duration::from_millis(500),
+            "{tunnel_protocol:?}: the cut response waited {failed_after:?} for the tunnel close"
+        );
+        assert!(
+            rest.is_err(),
+            "{tunnel_protocol:?}: the cut response ended as if complete: {rest:?}"
+        );
+        closing.await.unwrap();
+        stargate.shutdown().await;
     }
 }
 

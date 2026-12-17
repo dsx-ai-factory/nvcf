@@ -22,8 +22,8 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 use super::core::{
     ResponseBodyEventSink, TunnelRequestParts, TunnelRequestTransport, TunnelServerApp,
-    extend_body_from_buf, forward_tunnel_request, linger_until_peer_closes, next_body_len,
-    request_body_buffer,
+    cut_at_drain_deadline, extend_body_from_buf, forward_tunnel_request, linger_until_peer_closes,
+    next_body_len, request_body_buffer,
 };
 
 pub(super) async fn handle_h3_connection(
@@ -160,16 +160,22 @@ async fn handle_h3_request(
     let mut transport = H3TunnelTransport {
         stream: &mut stream,
     };
-    forward_tunnel_request(
-        app,
-        TunnelRequestParts {
-            method,
-            path_and_query,
-            headers: request.headers().clone(),
-        },
-        &mut transport,
-    )
-    .await
+    tokio::select! {
+        result = forward_tunnel_request(
+            app,
+            TunnelRequestParts {
+                method,
+                path_and_query,
+                headers: request.headers().clone(),
+            },
+            &mut transport,
+        ) => result,
+        () = app.cut.cancelled() => {
+            // Dropped, the stream would finish and pass the cut response as complete.
+            transport.stream.stop_stream(h3::error::Code::H3_REQUEST_CANCELLED);
+            Err(cut_at_drain_deadline())
+        }
+    }
 }
 
 async fn read_h3_request_body<S>(

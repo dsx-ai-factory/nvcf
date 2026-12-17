@@ -207,11 +207,12 @@ impl InferenceServerRegistrationClient {
         }
     }
 
-    /// Closes the reverse tunnels that a timed-out drain left open, so routers
-    /// end the requests still on them now instead of at their tunnel idle
-    /// timeout. It waits one close linger first, then up to 1 s for the
-    /// closes to reach the routers; Pylon runs it alongside its other shutdown
-    /// steps, after `shutdown`.
+    /// Cuts the requests that a timed-out drain left running and closes their
+    /// reverse tunnels, so routers fail those requests now instead of at their
+    /// tunnel idle timeout. It resets the requests' streams at once, closes the
+    /// tunnels one close linger later, then waits up to 1 s for the closes to
+    /// reach the routers. Pylon runs it alongside its other shutdown steps,
+    /// after `shutdown`.
     pub async fn close_open_tunnels(&self) {
         if let Some(open_tunnels) = &self.open_tunnels {
             open_tunnels

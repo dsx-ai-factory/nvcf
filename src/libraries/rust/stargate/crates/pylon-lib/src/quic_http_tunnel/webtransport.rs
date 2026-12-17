@@ -20,8 +20,8 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 use super::core::{
     ResponseBodyEventSink, TunnelRequestParts, TunnelRequestTransport, TunnelServerApp,
-    WEBTRANSPORT_STREAM_HEADER_TIMEOUT, forward_tunnel_request, next_body_len, request_body_buffer,
-    serve_bidi_streams,
+    WEBTRANSPORT_STREAM_HEADER_TIMEOUT, cut_at_drain_deadline, forward_tunnel_request,
+    next_body_len, request_body_buffer, serve_bidi_streams,
 };
 use super::http3::h3_error;
 
@@ -183,16 +183,22 @@ async fn handle_webtransport_http_stream(
         recv_stream: &mut quinn_recv,
         send_stream: &mut quinn_send,
     };
-    forward_tunnel_request(
-        app,
-        TunnelRequestParts {
-            method,
-            path_and_query,
-            headers: request_headers,
-        },
-        &mut transport,
-    )
-    .await
+    tokio::select! {
+        result = forward_tunnel_request(
+            app,
+            TunnelRequestParts {
+                method,
+                path_and_query,
+                headers: request_headers,
+            },
+            &mut transport,
+        ) => result,
+        () = app.cut.cancelled() => {
+            // Dropped, the stream would finish and pass the cut response as complete.
+            reset_webtransport_stream(transport.send_stream, transport.recv_stream);
+            Err(cut_at_drain_deadline())
+        }
+    }
 }
 
 pub(super) async fn handle_webtransport_stream(

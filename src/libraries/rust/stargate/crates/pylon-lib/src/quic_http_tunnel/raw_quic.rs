@@ -22,7 +22,8 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 use super::core::{
     ResponseBodyEventSink, TunnelRequestParts, TunnelRequestTransport, TunnelServerApp,
-    forward_tunnel_request, next_body_len, request_body_buffer, serve_bidi_streams,
+    cut_at_drain_deadline, forward_tunnel_request, next_body_len, request_body_buffer,
+    serve_bidi_streams,
 };
 
 // Bounds the wait after every response, not only during shutdown, where the
@@ -104,6 +105,19 @@ impl TunnelRequestTransport for RawQuicTunnelTransport {
 }
 
 pub(super) async fn handle_stream(
+    quinn_send: quinn::SendStream,
+    quinn_recv: quinn::RecvStream,
+    app: TunnelServerApp,
+) -> Result<()> {
+    let cut = app.cut.clone();
+    tokio::select! {
+        result = serve_stream(quinn_send, quinn_recv, app) => result,
+        // Dropping an unfinished stream resets it.
+        () = cut.cancelled() => Err(cut_at_drain_deadline()),
+    }
+}
+
+async fn serve_stream(
     quinn_send: quinn::SendStream,
     quinn_recv: quinn::RecvStream,
     app: TunnelServerApp,
@@ -221,6 +235,7 @@ mod tests {
             priority_ceiling: crate::quic_http_tunnel::DEFAULT_PRIORITY_CEILING,
             upstream_health_paths: crate::upstream_health::UpstreamHealthPaths::default(),
             metrics: None,
+            cut: CancellationToken::new(),
             #[cfg(test)]
             webtransport_stream_header_wait_tx: None,
         }

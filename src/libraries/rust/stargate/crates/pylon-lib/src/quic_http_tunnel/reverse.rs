@@ -343,11 +343,12 @@ pub async fn start_reverse_quic_tunnel(
     }
 
     let tunnel_protocol = config.tunnel_protocol;
-    let app = TunnelServerApp::from_reverse_config(config);
+    let mut app = TunnelServerApp::from_reverse_config(config);
     let open_tunnel = app
         .runtime_state
         .open_tunnels()
         .track(&endpoint, &connection);
+    app.cut = open_tunnel.cut();
 
     Ok(match tunnel_protocol {
         TunnelTransportProtocol::RawQuic => {
@@ -451,11 +452,12 @@ async fn start_reverse_webtransport_tunnel(
         });
     }
 
-    let app = TunnelServerApp::from_reverse_config(config);
+    let mut app = TunnelServerApp::from_reverse_config(config);
     let open_tunnel = app
         .runtime_state
         .open_tunnels()
         .track(&endpoint, &connection);
+    app.cut = open_tunnel.cut();
 
     Ok(ReverseQuicTunnelHandle::spawn(
         move |shutdown, stream_tracker| async move {

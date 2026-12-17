@@ -169,6 +169,9 @@ pub(super) struct TunnelServerApp {
     pub(super) priority_ceiling: u32,
     pub(super) upstream_health_paths: UpstreamHealthPaths,
     pub(super) metrics: Option<Arc<PylonMetrics>>,
+    /// Cancelled when Pylon cuts the requests still running on this tunnel at
+    /// the end of a timed-out drain. Never cancelled for a direct tunnel.
+    pub(super) cut: CancellationToken,
     #[cfg(test)]
     pub(super) webtransport_stream_header_wait_tx: Option<flume::Sender<()>>,
 }
@@ -204,10 +207,16 @@ impl TunnelServerApp {
             priority_ceiling: forwarding.priority_ceiling,
             upstream_health_paths: forwarding.upstream_health_paths,
             metrics: forwarding.metrics,
+            cut: CancellationToken::new(),
             #[cfg(test)]
             webtransport_stream_header_wait_tx: forwarding.webtransport_stream_header_wait_tx,
         }
     }
+}
+
+/// How a request ends when Pylon cuts it at the end of a timed-out drain.
+pub(super) fn cut_at_drain_deadline() -> anyhow::Error {
+    anyhow!("cut at the drain deadline")
 }
 
 /// Serves the bidirectional streams of `connection` until `shutdown` or until
