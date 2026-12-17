@@ -781,6 +781,13 @@ func TestCheckHATopology_AllowedTopologies(t *testing.T) {
 	assert.Contains(t, log, "nats-system/nats: StorageClass standard provisions volumes only in zone(s) zone-a, "+
 		"zone-b, zone-c (allowedTopologies), where its eligible nodes span 0 zone(s)")
 
+	// A list of only empty terms admits no node at all.
+	onlyEmpty := delayedDefault()
+	onlyEmpty.AllowedTopologies = []corev1.TopologySelectorTerm{{}}
+	s, log = run(onlyEmpty)
+	requireRow(t, s, rowFail)
+	assert.Contains(t, log, "nats-system/nats: StorageClass standard provisions volumes in no zone (allowedTopologies)")
+
 	// An empty term admits nothing beside one that names a zone.
 	withEmpty := restricted(corev1.LabelTopologyZone, "zone-a")
 	withEmpty.AllowedTopologies = append([]corev1.TopologySelectorTerm{{}}, withEmpty.AllowedTopologies...)

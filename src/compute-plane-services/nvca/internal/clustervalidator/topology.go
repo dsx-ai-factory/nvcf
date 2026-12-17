@@ -702,12 +702,8 @@ func (s *haTopologyScan) judgeAllowedTopologies(class *storagev1.StorageClass, i
 	if len(class.AllowedTopologies) == 0 {
 		return
 	}
-	if !slices.ContainsFunc(class.AllowedTopologies, func(t corev1.TopologySelectorTerm) bool {
-		return len(t.MatchLabelExpressions) > 0
-	}) {
-		// Only empty terms, which provisioning skips: no restriction.
-		return
-	}
+	// An empty term matches no node, so a list of only empty terms admits
+	// none; an empty list, above, admits every node.
 	allowed, ok := zoneTerms(class.AllowedTopologies)
 	if !ok {
 		msg := fmt.Sprintf("StorageClass %s restricts where it provisions volumes (allowedTopologies) by labels "+
@@ -734,9 +730,13 @@ func (s *haTopologyScan) judgeAllowedTopologies(class *storagev1.StorageClass, i
 			}
 		}
 		if zones, _ := zonesOf(in); len(zones) < haMinZones {
-			s.finding(haFailsEnforced, haStorageZonesAdvice, "%s: StorageClass %s provisions volumes only in "+
-				"zone(s) %s (allowedTopologies), where its eligible nodes span %d zone(s)%s; %s, one for each "+
-				"member", e.svc.name, class.Name, strings.Join(allowed, ", "), len(zones),
+			where := "only in zone(s) " + strings.Join(allowed, ", ")
+			if len(allowed) == 0 {
+				where = "in no zone"
+			}
+			s.finding(haFailsEnforced, haStorageZonesAdvice, "%s: StorageClass %s provisions volumes %s "+
+				"(allowedTopologies), where its eligible nodes span %d zone(s)%s; %s, one for each "+
+				"member", e.svc.name, class.Name, where, len(zones),
 				describeZonesIn(zones), s.mode.asks(haFailsEnforced, fmt.Sprintf("at least %d zones", haMinZones)))
 		}
 	}
