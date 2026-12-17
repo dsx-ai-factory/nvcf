@@ -148,7 +148,8 @@ func TestCheckHAGuarantee_MembersHeldBelowAPartition(t *testing.T) {
 		"required hostname pod anti-affinity and the DoNotSchedule zone spread of maxSkew 1 its template " +
 		"renders, mode enforced requires that placement in effect on every member; "
 	haOutcome(t, "held", state, log, false, []string{behind + "rollingUpdate partition 2 holds such members " +
-		"there: lower it to 0 so the rollout replaces them one at a time"}, nil)
+		"there: with rollingUpdate.maxUnavailable at 1, lower it to 0 so the rollout replaces them one at a time"},
+		nil)
 
 	// With maxUnavailable above 1, lowering the partition alone would replace
 	// more than one member at once, so the advice sets it to 1 first.
@@ -277,4 +278,15 @@ func TestCheckHAGuarantee_EmptyRevisionOfAStaleStatusIsUnknown(t *testing.T) {
 	s.Status.ObservedGeneration, s.Status.CurrentRevision, s.Status.UpdateRevision = 0, "", ""
 	state, log := f.run(t, false, nil)
 	assert.Nil(t, state.HAGuaranteeOK, log)
+}
+
+// An OnDelete member whose pod carries no revision label runs an unknown
+// revision, so its placement terms are not known: the row is unknown.
+func TestCheckHAGuarantee_MemberWithoutRevisionIsUnknown(t *testing.T) {
+	f := newHAFixture(t, HAModeEnforced)
+	f.revise("openbao-server", appsv1.OnDeleteStatefulSetStrategyType, true)
+	delete(f.pods["openbao-server"][1].Labels, appsv1.ControllerRevisionHashLabelKey)
+	state, log := f.run(t, false, nil)
+	assert.Nil(t, state.HAGuaranteeOK, log)
+	assert.Contains(t, strings.Join(state.Warnings, "; "), "carries no controller-revision-hash label")
 }

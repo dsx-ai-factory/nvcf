@@ -74,7 +74,15 @@ func (g *haGuarantee) judgeLagging(f *haFound, want int32) {
 			// A surplus pod a scale-down will remove is not held anywhere.
 			continue
 		}
-		if rev := p.Labels[appsv1.ControllerRevisionHashLabelKey]; rev != "" && rev != update {
+		rev := p.Labels[appsv1.ControllerRevisionHashLabelKey]
+		if rev == "" {
+			// Which revision it runs, and so which placement terms, is not
+			// known: the controller sets the label, so something removed it.
+			g.notObserved("the revision of "+f.ref+" member "+p.Name,
+				errors.New("its pod carries no "+appsv1.ControllerRevisionHashLabelKey+" label"))
+			continue
+		}
+		if rev != update {
 			lagging = append(lagging, p)
 		}
 	}
@@ -93,8 +101,8 @@ func (g *haGuarantee) judgeLagging(f *haFound, want int32) {
 		if !held {
 			return
 		}
-		how = fmt.Sprintf("rollingUpdate partition %d holds such members there: lower it to 0 so the rollout "+
-			"replaces them one at a time", partition)
+		how = fmt.Sprintf("rollingUpdate partition %d holds such members there: with rollingUpdate.maxUnavailable "+
+			"at 1, lower it to 0 so the rollout replaces them one at a time", partition)
 		if ru := sts.Spec.UpdateStrategy.RollingUpdate; ru != nil && ru.MaxUnavailable != nil {
 			if n, err := intstr.GetScaledValueFromIntOrPercent(ru.MaxUnavailable, int(want), false); err == nil &&
 				n > 1 {

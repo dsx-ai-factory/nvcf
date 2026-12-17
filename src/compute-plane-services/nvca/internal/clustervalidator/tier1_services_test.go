@@ -186,35 +186,56 @@ func TestCheckTier1Deployments_FinishedOrTerminatingPodsDoNotHideAGap(t *testing
 		}
 		return p
 	}
+	// rolling puts reval mid-rollout, which its pending replica belongs to;
+	// paused holds it on its old pods, which the readiness findings pass.
+	rolling := func(d *appsv1.Deployment) {
+		deadline := int32(600)
+		d.Spec.ProgressDeadlineSeconds = &deadline
+		d.Status.UpdatedReplicas = 0
+		d.Status.Conditions = []appsv1.DeploymentCondition{{Type: appsv1.DeploymentProgressing,
+			Status: corev1.ConditionTrue, Reason: "ReplicaSetUpdated"}}
+	}
+	paused := func(d *appsv1.Deployment) { d.Spec.Paused = true }
 	for name, tc := range map[string]struct {
-		pod *corev1.Pod
-		gap bool
+		pod    *corev1.Pod
+		gap    bool
+		mutate func(*appsv1.Deployment)
 	}{
-		"Completed hook pod": {pod("reval-hook-a", corev1.PodStatus{Phase: corev1.PodSucceeded}, false), true},
-		"Failed pod":         {pod("reval-hook-b", corev1.PodStatus{Phase: corev1.PodFailed}, false), true},
-		"terminating pod":    {pod("reval-hook-c", readyPodStatus(true), true), true},
-		"Pending hook pod":   {pod("reval-hook-d", corev1.PodStatus{Phase: corev1.PodPending}, false), true},
+		"Completed hook pod": {pod("reval-hook-a", corev1.PodStatus{Phase: corev1.PodSucceeded}, false), true, nil},
+		"Failed pod":         {pod("reval-hook-b", corev1.PodStatus{Phase: corev1.PodFailed}, false), true, nil},
+		"terminating pod":    {pod("reval-hook-c", readyPodStatus(true), true), true, nil},
+		"Pending hook pod":   {pod("reval-hook-d", corev1.PodStatus{Phase: corev1.PodPending}, false), true, nil},
 		"Pending replica": {func() *corev1.Pod {
 			// A replica of a rollout of reval, whose ReplicaSet reval controls.
 			p := pod("reval-new12-a", corev1.PodStatus{Phase: corev1.PodPending}, false)
 			p.OwnerReferences = []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "ReplicaSet",
 				Name: "reval-new12", UID: types.UID("rs-new"), Controller: &controller}}
 			return p
-		}(), false},
+		}(), false, rolling},
+		"Pending replica of a paused rollout": {func() *corev1.Pod {
+			p := pod("reval-new12-a", corev1.PodStatus{Phase: corev1.PodPending}, false)
+			p.OwnerReferences = []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "ReplicaSet",
+				Name: "reval-new12", UID: types.UID("rs-new"), Controller: &controller}}
+			return p
+		}(), true, paused},
 		"Pending pod of a missing ReplicaSet": {func() *corev1.Pod {
 			p := pod("reval-gone12-a", corev1.PodStatus{Phase: corev1.PodPending}, false)
 			p.OwnerReferences = []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "ReplicaSet",
 				Name: "reval-gone12", UID: types.UID("rs-gone"), Controller: &controller}}
 			return p
-		}(), true},
+		}(), true, nil},
 		"Pending pod of an unread StatefulSet": {func() *corev1.Pod {
 			p := pod("reval-sts-0", corev1.PodStatus{Phase: corev1.PodPending}, false)
 			p.OwnerReferences = []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "StatefulSet",
 				Name: "reval-sts", UID: types.UID("sts-gone"), Controller: &controller}}
 			return p
-		}(), true},
+		}(), true, nil},
 	} {
-		objs := append(releaseDeployment("nvcf", "reval", old, 1, 1), releaseService("nvcf", "reval", "reval", renamed),
+		deploy := releaseDeployment("nvcf", "reval", old, 1, 1)
+		if tc.mutate != nil {
+			tc.mutate(deploy[0].(*appsv1.Deployment))
+		}
+		objs := append(deploy, releaseService("nvcf", "reval", "reval", renamed),
 			tc.pod, &appsv1.ReplicaSet{ObjectMeta: metav1.ObjectMeta{Name: "reval-new12", Namespace: "nvcf",
 				UID: types.UID("rs-new"), OwnerReferences: []metav1.OwnerReference{{APIVersion: "apps/v1",
 					Kind: "Deployment", Name: "reval", UID: types.UID("deploy-reval"), Controller: &controller}}}})
@@ -471,7 +492,7 @@ func TestSelectorGap_AsksOnlyWhetherItsOwnSettledCandidateRollsOut(t *testing.T)
 			gap := selectorGap(svc, tc.deploys, nil, replicaSets, pods, func(d *appsv1.Deployment) bool {
 				asked = append(asked, d.Name)
 				return rolls
-			})
+			}, func(podWorkload) bool { return true })
 			assert.Equal(t, tc.asked, asked, "%s, rolling %t", name, rolls)
 			if rolls || !tc.settled {
 				assert.Empty(t, gap, "%s, rolling %t", name, rolls)
@@ -679,4 +700,19 @@ func TestCheckTier1Deployments_AdoptedReplicaSetCounts(t *testing.T) {
 	}
 	_, log, _ := runTier1Services(t, true, nil, append(objs, releaseService("nvcf", "reval", "reval", added))...)
 	assert.Contains(t, log, "while the 1 Ready pod(s) of Deployment nvcf/reval of release reval are labelled")
+}
+
+// A down workload the Service's selector names best keeps its rank over a
+// Ready sibling with an extra key the template lacks: the readiness findings
+// report it, and the sibling is not named as the Service's target.
+func TestCheckTier1Deployments_DownTargetKeepsItsRank(t *testing.T) {
+	server := map[string]string{haInstanceLabel: "openbao-server", "app.kubernetes.io/name": "openbao"}
+	agent := map[string]string{haInstanceLabel: "openbao-server", "component": "webhook"}
+	selector := map[string]string{haInstanceLabel: "openbao-server", "app.kubernetes.io/name": "openbao",
+		"component": "server"}
+	objs := namedDeployment("vault-system", "openbao-server", "openbao-server", server, 1, 0)
+	objs = append(objs, namedDeployment("vault-system", "agent-injector", "openbao-server", agent, 1, 1)...)
+	objs = append(objs, releaseService("vault-system", "openbao-server-active", "openbao-server", selector))
+	_, log, _ := runTier1Services(t, true, nil, objs...)
+	assert.NotContains(t, log, "Deployment vault-system/agent-injector of release")
 }

@@ -1233,9 +1233,13 @@ func TestCheckHAGuarantee_TerminatingForeignPodSharesAScaledBudget(t *testing.T)
 		ObjectMeta: metav1.ObjectMeta{Name: "nats-box-0", Namespace: "nats-system", DeletionTimestamp: &deleting,
 			Finalizers: []string{"example.com/hold"}, Labels: maps.Clone(f.template("nats").Labels),
 			OwnerReferences: []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "ReplicaSet",
-				Name: "nats-box-abc12", Controller: &controller}}},
+				Name: "nats-box-abc12", UID: "rs-nats-box", Controller: &controller}}},
 		Status: readyPodStatus(true),
 	})
+	// Its controller, with a scale the budget's expected count includes.
+	one := int32(1)
+	f.extra = append(f.extra, &appsv1.ReplicaSet{ObjectMeta: metav1.ObjectMeta{Name: "nats-box-abc12",
+		Namespace: "nats-system", UID: "rs-nats-box"}, Spec: appsv1.ReplicaSetSpec{Replicas: &one}})
 	state, log := f.run(t, false, nil)
 	haOutcome(t, "terminating foreign pod", state, log, false, []string{"nats-system/nats: PodDisruptionBudget " +
 		"nats also selects 1 pod(s) of other workloads (nats-box-0), so what its maxUnavailable 1 lets go " +
@@ -1300,4 +1304,63 @@ func TestCheckHAGuarantee_SurplusReadyPodWidensADedicatedBudget(t *testing.T) {
 	f.pods["nats"][3].Status = readyPodStatus(false)
 	state, log = f.run(t, false, nil)
 	haOutcome(t, "surplus not Ready", state, log, true, nil, nil)
+}
+
+// A budget that selects a label the StatefulSet controller sets on each pod,
+// such as the pod index with Exists, selects its pods and is found.
+func TestCheckHAGuarantee_BudgetOnAControllerSetLabel(t *testing.T) {
+	f := newHAFixture(t, HAModeEnforced)
+	f.pdbs["nats"].Spec.Selector.MatchExpressions = []metav1.LabelSelectorRequirement{{
+		Key: appsv1.PodIndexLabel, Operator: metav1.LabelSelectorOpExists}}
+	for _, p := range f.pods["nats"] {
+		p.Labels[appsv1.PodIndexLabel] = p.Name[len(p.Name)-1:]
+	}
+	state, log := f.run(t, false, nil)
+	haOutcome(t, "pod-index Exists", state, log, true, nil, nil)
+}
+
+// Two of four replicas Ready under minAvailable 3 already sit below the
+// budget's floor; a Completed pod it also selects lets nothing more go, so
+// that is a readiness deficit, not a shared budget.
+func TestCheckHAGuarantee_SharedBudgetAllowanceAlreadyZero(t *testing.T) {
+	f := newHAFixture(t, HAModeEnforced)
+	four, three := int32(4), intstr.FromInt32(3)
+	f.deploys["reval"].Spec.Replicas = &four
+	f.pdbs["reval"].Spec.MinAvailable = &three
+	controller := true
+	f.extra = append(f.extra, &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "hook-0", Namespace: "nvcf",
+		Labels: maps.Clone(f.template("reval").Labels), OwnerReferences: []metav1.OwnerReference{{
+			APIVersion: "batch/v1", Kind: "Job", Name: "hook", Controller: &controller}}},
+		Status: corev1.PodStatus{Phase: corev1.PodSucceeded}})
+	_, log := f.run(t, false, nil)
+	assert.NotContains(t, log, "pod(s) of other workloads")
+}
+
+// A Ready member on an unlabelled node and one whose node is not listed leave
+// the row unknown whichever comes first.
+func TestCheckHAGuarantee_UnlistedNodeIsUnknownInAnyOrder(t *testing.T) {
+	for _, nodes := range [][]string{{"node-a", "node-bare", "node-gone"}, {"node-a", "node-gone", "node-bare"}} {
+		f := newHAFixture(t, HAModePreferred)
+		f.nodes = append(f.nodes, haNode("node-bare", ""))
+		f.place("nats", nodes...)
+		state, log := f.run(t, false, nil)
+		assert.Nil(t, state.HAGuaranteeOK, log)
+		assert.Contains(t, strings.Join(state.Warnings, "; "), "its node node-gone is not in the node list")
+	}
+}
+
+// Four members at 2/2/0 over three zones fail the skew, and the majority too:
+// moving one to the empty zone still leaves two of four after a zone loss.
+func TestCheckHAGuarantee_ImpossibleMajorityBesideASkew(t *testing.T) {
+	f := newHAFixture(t, HAModeEnforced)
+	f.nodes = append(f.nodes, haNode("node-a2", "zone-a"), haNode("node-b2", "zone-b"))
+	f.addMembers("nats", "node-a2")
+	f.place("nats", "node-a", "node-a2", "node-b", "node-b2")
+	state, log := f.run(t, false, nil)
+	haOutcome(t, "2/2/0", state, log, false, []string{
+		"nats-system/nats: Ready members per zone zone-a 2, zone-b 2, zone-c 0; losing any one of zone-a and " +
+			"zone-b leaves 2 of 4",
+		"nats-system/nats: Ready members per zone zone-a 2, zone-b 2, zone-c 0, crowding",
+	}, nil)
+	assert.Contains(t, state.Recommendations, haZoneMajorityAdvice)
 }

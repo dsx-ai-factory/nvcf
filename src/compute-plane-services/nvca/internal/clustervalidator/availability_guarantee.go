@@ -52,9 +52,10 @@ const (
 	haCoLocationAdvice = "Move co-located replicas onto distinct nodes and zones: add schedulable nodes or zones, " +
 		"then evict one co-located pod, so its PodDisruptionBudget applies, and wait for it to be Ready before the " +
 		"next. For a quorum, restore any member that is down first."
-	haZoneSkewAdvice = "Even out a quorum crowded into one zone: delete one member in the crowded zone, a standby " +
-		"first, and wait for it to be Ready in the zone short of members before the next. A member whose volume " +
-		"is node-local stays on its node; the HA Topology row names such members."
+	haZoneSkewAdvice = "Even out a quorum crowded into one zone: restore any member that is down first, then evict " +
+		"one member in the crowded zone, a standby first, through the eviction API so its PodDisruptionBudget " +
+		"applies, and wait for its replacement to be Ready in the zone short of members before the next. A member " +
+		"whose volume is node-local stays on its node; the HA Topology row names such members."
 	haZoneMajorityAdvice = "Moving members between zones cannot keep a quorum's majority through a zone loss when " +
 		"its member count does not allow it, such as four members over three zones: run an odd member count such " +
 		"as three or five, or add usable zones."
@@ -527,7 +528,10 @@ func quorumRollingOneDown(sts *appsv1.StatefulSet, want, ready int32) bool {
 func (g *haGuarantee) pdbsSelecting(f *haFound) []*policyv1.PodDisruptionBudget {
 	var out []*policyv1.PodDisruptionBudget
 	for i := range g.pdbs {
-		if p := &g.pdbs[i]; p.Namespace == f.namespace && selectsLabels(p.Spec.Selector, labels.Set(f.tpl.Labels)) {
+		// Read against the pods the controller creates, so a budget that
+		// selects a label it sets on each pod (such as the pod index) counts.
+		if p := &g.pdbs[i]; p.Namespace == f.namespace &&
+			selectsOwnPods(p.Spec.Selector, labels.Set(f.tpl.Labels), f.kind()) {
 			out = append(out, p)
 		}
 	}
@@ -644,8 +648,16 @@ func (g *haGuarantee) judgePDBCoverage(f *haFound, p *policyv1.PodDisruptionBudg
 	if !known || !totalKnown {
 		return
 	}
+	// The other workloads' Ready pods widen what the budget lets go beyond
+	// what its own Ready pods alone allow; a deficit those alone already
+	// leave is a readiness finding, not the budget's. Only the wanted
+	// members survive a scale-down's surplus pod.
 	allowed := max(ownReady+othersReady-desired, 0)
-	kept := ownReady - min(allowed, ownReady)
+	if allowed <= max(ownReady-desired, 0) {
+		return
+	}
+	wanted := len(f.ready)
+	kept := wanted - min(allowed, wanted)
 	if kept >= need {
 		return
 	}
@@ -857,6 +869,7 @@ func (g *haGuarantee) judgeZoneConfinement(f *haFound, unit string) {
 		zoneOf[g.nodes[i].Name] = g.nodes[i].Labels[corev1.LabelTopologyZone]
 	}
 	perZone := map[string]int{}
+	unlabelled := false
 	for _, p := range f.ready {
 		z, listed := zoneOf[p.Spec.NodeName]
 		if !listed {
@@ -867,9 +880,14 @@ func (g *haGuarantee) judgeZoneConfinement(f *haFound, unit string) {
 			return
 		}
 		if z == "" {
-			return
+			unlabelled = true
+			continue
 		}
 		perZone[z]++
+	}
+	if unlabelled {
+		// The zone-label finding names the node.
+		return
 	}
 	// Where the Ready members run decides a quorum's zone loss, whatever
 	// zones are cordoned; a single zone among several is a finding of its own.
@@ -917,10 +935,14 @@ func (g *haGuarantee) judgeZoneSkew(f *haFound, perZone map[string]int) {
 	for _, z := range zones {
 		most, least = max(most, counts[z]), min(least, counts[z])
 	}
+	// A member count the zones cannot spread so that losing any one leaves a
+	// majority, such as four over three zones, is a finding whatever the skew:
+	// moving members cannot fix it.
+	want := int(*f.sts.Spec.Replicas)
+	if want-(want+len(zones)-1)/len(zones) < want/2+1 {
+		g.judgeZoneMajority(f, zones, counts, max(most, (want+len(zones)-1)/len(zones)))
+	}
 	if most-least <= 1 {
-		// Within the skew a quorum can still lose its majority with one zone,
-		// as four members at 2/1/1 or three over two zones at 2/1 do.
-		g.judgeZoneMajority(f, zones, counts, most)
 		return
 	}
 	var listed, crowded, short []string
@@ -1117,7 +1139,9 @@ func (su *suite) haGuaranteeCheck() check {
 	return check{
 		name:   haGuaranteeLabel,
 		linked: []string{tier1CheckName, tier2CheckName},
-		run:    func(ctx context.Context, s *ValidationState) { checkHAGuarantee(ctx, su.client, s) },
+		// Under mode none the row does not apply.
+		applies: func(s *ValidationState) bool { return s.HAMode != HAModeNone },
+		run:     func(ctx context.Context, s *ValidationState) { checkHAGuarantee(ctx, su.client, s) },
 		adopt: func(dst, src *ValidationState) {
 			dst.HAGuaranteeOK = src.HAGuaranteeOK
 			dst.HAPlacementAssessed, dst.HAPlacementNotAssessed = src.HAPlacementAssessed, src.HAPlacementNotAssessed

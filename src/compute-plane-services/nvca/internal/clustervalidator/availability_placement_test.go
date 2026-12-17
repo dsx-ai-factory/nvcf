@@ -301,3 +301,17 @@ func TestPeersAcrossRevisions_MemberMismatchOnLivePods(t *testing.T) {
 	assert.False(t, peersAcrossRevisions(nil, mismatch, labels.Set{haInstanceLabel: "reval",
 		appsv1.PodIndexLabel: "a"}, ownerDeployment), "a Deployment's template value")
 }
+
+// A live member's term carries the NotIn on its own index the scheduler adds
+// for a mismatchLabelKeys entry, which still selects every other member; a
+// NotIn on another index does not.
+func TestSelectsOwnPods_OwnIndexNotIn(t *testing.T) {
+	live := labels.Set{haInstanceLabel: "nats", appsv1.PodIndexLabel: "2"}
+	notIn := func(v string) *metav1.LabelSelector {
+		return &metav1.LabelSelector{MatchLabels: map[string]string{haInstanceLabel: "nats"},
+			MatchExpressions: []metav1.LabelSelectorRequirement{{Key: appsv1.PodIndexLabel,
+				Operator: metav1.LabelSelectorOpNotIn, Values: []string{v}}}}
+	}
+	assert.True(t, selectsOwnPods(notIn("2"), live, ownerStatefulSet), "its own index")
+	assert.False(t, selectsOwnPods(notIn("0"), live, ownerStatefulSet), "another member's index")
+}
