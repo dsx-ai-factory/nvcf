@@ -196,63 +196,58 @@ func peerSelects(sel *metav1.LabelSelector, matchKeys, mismatchKeys []string, p,
 	return true
 }
 
-// coveringSeparation is how firmly p's own placement rules keep it apart from
-// every one of peers, read with peerSelects. By hostname the scheduler keeps p
-// off a node any one of its required pod anti-affinity terms finds a pod on,
-// so its required terms are hard when each peer is selected by one of them;
-// with its preferred terms and hostname spreads too, soft. By zone a spread
-// counts only the pods it selects, so one DoNotSchedule spread of maxSkew 1
-// that selects them all is hard, any other zone spread that does soft.
-func coveringSeparation(p *corev1.Pod, peers []*corev1.Pod) (host, zone separation) {
-	term := func(t *corev1.PodAffinityTerm, q *corev1.Pod) bool {
-		return t.TopologyKey == corev1.LabelHostname && termCoversNamespace(p.Namespace, t) &&
-			peerSelects(t.LabelSelector, t.MatchLabelKeys, t.MismatchLabelKeys, p, q)
-	}
-	var required, preferred []*corev1.PodAffinityTerm
-	if a := p.Spec.Affinity; a != nil && a.PodAntiAffinity != nil {
-		for i := range a.PodAntiAffinity.RequiredDuringSchedulingIgnoredDuringExecution {
-			required = append(required, &a.PodAntiAffinity.RequiredDuringSchedulingIgnoredDuringExecution[i])
+// pairSeparation is how firmly the hostname rules of pods p and q keep them
+// off one node, read with peerSelects. The scheduler keeps an incoming pod off
+// a node where its own required pod anti-affinity finds the other pod, and
+// off one where the other pod's required pod anti-affinity finds it, so a
+// required term of either that selects the other is hard; a preferred term of
+// either, or a hostname spread of either that selects the other, soft.
+func pairSeparation(p, q *corev1.Pod) separation {
+	selects := func(a, b *corev1.Pod, required bool) bool {
+		aa := a.Spec.Affinity
+		if aa == nil || aa.PodAntiAffinity == nil {
+			return false
 		}
-		for i := range a.PodAntiAffinity.PreferredDuringSchedulingIgnoredDuringExecution {
-			preferred = append(preferred, &a.PodAntiAffinity.PreferredDuringSchedulingIgnoredDuringExecution[i].
-				PodAffinityTerm)
-		}
-	}
-	var hostSpreads []*corev1.TopologySpreadConstraint
-	for i := range p.Spec.TopologySpreadConstraints {
-		if c := &p.Spec.TopologySpreadConstraints[i]; c.TopologyKey == corev1.LabelHostname {
-			hostSpreads = append(hostSpreads, c)
-		}
-	}
-	// each reports whether every peer is selected by one of the rules ok
-	// reads.
-	each := func(ok func(q *corev1.Pod) bool) bool {
-		for _, q := range peers {
-			if !ok(q) {
-				return false
+		var terms []*corev1.PodAffinityTerm
+		if required {
+			for i := range aa.PodAntiAffinity.RequiredDuringSchedulingIgnoredDuringExecution {
+				terms = append(terms, &aa.PodAntiAffinity.RequiredDuringSchedulingIgnoredDuringExecution[i])
+			}
+		} else {
+			for i := range aa.PodAntiAffinity.PreferredDuringSchedulingIgnoredDuringExecution {
+				terms = append(terms, &aa.PodAntiAffinity.PreferredDuringSchedulingIgnoredDuringExecution[i].
+					PodAffinityTerm)
 			}
 		}
-		return true
+		return slices.ContainsFunc(terms, func(t *corev1.PodAffinityTerm) bool {
+			return t.TopologyKey == corev1.LabelHostname && termCoversNamespace(a.Namespace, t) &&
+				peerSelects(t.LabelSelector, t.MatchLabelKeys, t.MismatchLabelKeys, a, b)
+		})
 	}
-	byRequired := func(q *corev1.Pod) bool {
-		return slices.ContainsFunc(required, func(t *corev1.PodAffinityTerm) bool { return term(t, q) })
+	spreads := func(a, b *corev1.Pod) bool {
+		return slices.ContainsFunc(a.Spec.TopologySpreadConstraints, func(c corev1.TopologySpreadConstraint) bool {
+			return c.TopologyKey == corev1.LabelHostname && peerSelects(c.LabelSelector, c.MatchLabelKeys, nil, a, b)
+		})
 	}
 	switch {
-	case len(required) > 0 && each(byRequired):
-		host = separationHard
-	case each(func(q *corev1.Pod) bool {
-		return byRequired(q) ||
-			slices.ContainsFunc(preferred, func(t *corev1.PodAffinityTerm) bool { return term(t, q) }) ||
-			slices.ContainsFunc(hostSpreads, func(c *corev1.TopologySpreadConstraint) bool {
-				return peerSelects(c.LabelSelector, c.MatchLabelKeys, nil, p, q)
-			})
-	}) && (len(required)+len(preferred)+len(hostSpreads) > 0):
-		host = separationSoft
+	case selects(p, q, true) || selects(q, p, true):
+		return separationHard
+	case selects(p, q, false) || selects(q, p, false) || spreads(p, q) || spreads(q, p):
+		return separationSoft
 	}
+	return separationNone
+}
+
+// zoneCovering is how firmly p's own zone spreads keep it apart from every one
+// of peers: a spread counts only the pods its own selector matches, so one
+// DoNotSchedule spread of maxSkew 1 that selects them all is hard, any other
+// zone spread that does soft.
+func zoneCovering(p *corev1.Pod, peers []*corev1.Pod) separation {
+	zone := separationNone
 	for i := range p.Spec.TopologySpreadConstraints {
 		c := &p.Spec.TopologySpreadConstraints[i]
-		if c.TopologyKey != corev1.LabelTopologyZone || !each(func(q *corev1.Pod) bool {
-			return peerSelects(c.LabelSelector, c.MatchLabelKeys, nil, p, q)
+		if c.TopologyKey != corev1.LabelTopologyZone || slices.ContainsFunc(peers, func(q *corev1.Pod) bool {
+			return !peerSelects(c.LabelSelector, c.MatchLabelKeys, nil, p, q)
 		}) {
 			continue
 		}
@@ -263,5 +258,5 @@ func coveringSeparation(p *corev1.Pod, peers []*corev1.Pod) (host, zone separati
 			zone = separationSoft
 		}
 	}
-	return host, zone
+	return zone
 }

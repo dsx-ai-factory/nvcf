@@ -18,6 +18,7 @@ limitations under the License.
 package clustervalidator
 
 import (
+	"strconv"
 	"strings"
 	"testing"
 
@@ -310,8 +311,10 @@ func TestCheckHAGuarantee_RevisionsMustCoverEachOther(t *testing.T) {
 	state, log := f.run(t, false, nil)
 	require.NotNil(t, state.HAGuaranteeOK)
 	assert.False(t, *state.HAGuaranteeOK)
-	assert.Contains(t, log, "the hostname pod anti-affinity of member openbao-server-0 does not select all of "+
-		"openbao-server-1, openbao-server-2 and a member from the update template")
+	assert.Contains(t, log, "vault-system/openbao-server: openbao-server-0 and openbao-server-1 are kept apart by "+
+		"neither one's hostname pod anti-affinity")
+	assert.Contains(t, log, "vault-system/openbao-server: openbao-server-0 and openbao-server-2 are kept apart by "+
+		"neither one's hostname pod anti-affinity")
 }
 
 // The next member comes from the update template: under OnDelete with every
@@ -334,8 +337,58 @@ func TestCheckHAGuarantee_UpdateTemplateMustCoverOldMembers(t *testing.T) {
 		return f
 	}
 	_, log := setup("green").run(t, false, nil)
-	assert.Contains(t, log, "the hostname pod anti-affinity of the update template does not select all of "+
-		"openbao-server-0, openbao-server-1 and openbao-server-2")
+	assert.Contains(t, log, "vault-system/openbao-server: a member from the update template and openbao-server-")
 	_, log = setup("blue").run(t, false, nil)
-	assert.NotContains(t, log, "the update template does not select")
+	assert.NotContains(t, log, "kept apart by neither")
+}
+
+// The scheduler honours an existing pod's required anti-affinity against an
+// incoming one, so old members whose rule selects the whole release keep a
+// new member off their nodes, though the update template's rule selects only
+// its own revision: that rollout is safe.
+func TestCheckHAGuarantee_OldMembersRulesProtectNewOnes(t *testing.T) {
+	f := newHAFixture(t, HAModeEnforced)
+	f.revise("openbao-server", appsv1.OnDeleteStatefulSetStrategyType, true, 0, 1, 2)
+	tpl := f.template("openbao-server")
+	for _, p := range f.pods["openbao-server"] {
+		p.Labels["track"] = "blue"
+		p.Spec.Affinity = tpl.Spec.Affinity.DeepCopy()
+	}
+	tpl.Labels["track"] = "green"
+	tpl.Spec.Affinity.PodAntiAffinity.RequiredDuringSchedulingIgnoredDuringExecution[0].MatchLabelKeys =
+		[]string{"track"}
+	state, log := f.run(t, false, nil)
+	require.NotNil(t, state.HAGuaranteeOK)
+	assert.True(t, *state.HAGuaranteeOK, "the members only lag the update revision: %s", log)
+}
+
+// The members the controller creates next carry the labels it sets, so rules
+// that require them with Exists still select them: a StatefulSet's pod index
+// and name, and a Deployment's template hash.
+func TestCheckHAGuarantee_NextMembersCarryControllerLabels(t *testing.T) {
+	exists := func(key string) metav1.LabelSelectorRequirement {
+		return metav1.LabelSelectorRequirement{Key: key, Operator: metav1.LabelSelectorOpExists}
+	}
+	for release, keys := range map[string][]string{
+		"openbao-server": {appsv1.PodIndexLabel, appsv1.StatefulSetPodNameLabel},
+		"reval":          {appsv1.DefaultDeploymentUniqueLabelKey},
+	} {
+		f := newHAFixture(t, HAModeEnforced)
+		tpl := f.template(release)
+		term := &tpl.Spec.Affinity.PodAntiAffinity.RequiredDuringSchedulingIgnoredDuringExecution[0]
+		for _, k := range keys {
+			term.LabelSelector.MatchExpressions = append(term.LabelSelector.MatchExpressions, exists(k))
+		}
+		for i, p := range f.pods[release] {
+			p.Spec.Affinity = tpl.Spec.Affinity.DeepCopy()
+			if f.sets[release] != nil {
+				p.Labels[appsv1.PodIndexLabel] = strconv.Itoa(i)
+				p.Labels[appsv1.StatefulSetPodNameLabel] = p.Name
+			}
+		}
+		state, log := f.run(t, false, nil)
+		assert.NotContains(t, log, "kept apart by neither", release)
+		require.NotNil(t, state.HAGuaranteeOK, release)
+		assert.True(t, *state.HAGuaranteeOK, "%s: %s", release, log)
+	}
 }
