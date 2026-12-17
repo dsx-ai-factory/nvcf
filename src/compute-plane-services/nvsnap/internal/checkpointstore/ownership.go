@@ -12,6 +12,7 @@ package checkpointstore
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	corev1 "k8s.io/api/core/v1"
@@ -20,6 +21,9 @@ import (
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/util/retry"
 )
+
+// ErrScopeConflict means that an existing capture belongs to another namespace identity.
+var ErrScopeConflict = errors.New("existing capture belongs to another namespace identity")
 
 func ownerRecordName(hash string) string { return "nvsnap-owner-" + ShortHash(hash) }
 
@@ -60,8 +64,15 @@ func (b *PerCapturePVCBackend) recordOwner(ctx context.Context, hash string, m M
 			return fmt.Errorf("record capture owner: %w", err)
 		}
 	}
-	if !b.mayClaim(ctx, hash, ns) {
+	current, owner, err := filesystemOwner(ctx, b.KubeClient, b.Namespace, hash, ns, b.TenantLabel)
+	if err != nil {
+		return fmt.Errorf("read existing capture owner: %w", err)
+	}
+	if owner == nil || current != scope {
 		return fmt.Errorf("cannot verify ownership of existing capture %s", ShortHash(hash))
+	}
+	if !current.Allows(owner) {
+		return fmt.Errorf("capture %s: %w", ShortHash(hash), ErrScopeConflict)
 	}
 	return nil
 }
@@ -80,28 +91,38 @@ func (b *PerCapturePVCBackend) mayClaim(ctx context.Context, hash, ns string) bo
 // been admitted before the manifest existed. Its gate must stay closed
 // if ownership cannot be verified, even for an existing claim.
 func FilesystemOwnerAllows(ctx context.Context, kube kubernetes.Interface, systemNS, hash, destNS, tenantLabel string) (bool, error) {
+	scope, owner, err := filesystemOwner(ctx, kube, systemNS, hash, destNS, tenantLabel)
+	return scope.Allows(owner), err
+}
+
+// Only return owner metadata when both records have a verifiable identity.
+// Missing or retiring records deny reads but do not establish a conflict.
+func filesystemOwner(ctx context.Context, kube kubernetes.Interface, systemNS, hash, destNS, tenantLabel string) (FilesystemScope, map[string]string, error) {
 	if kube == nil || systemNS == "" || hash == "" || destNS == "" {
-		return false, nil
+		return FilesystemScope{}, nil, nil
 	}
 	owner, err := kube.CoreV1().ConfigMaps(systemNS).Get(ctx, ownerRecordName(hash), metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
-		return false, nil
+		return FilesystemScope{}, nil, nil
 	}
 	if err != nil {
-		return false, err
+		return FilesystemScope{}, nil, err
 	}
-	if owner.DeletionTimestamp != nil || owner.Data["hash"] != hash || owner.Data[SourceNamespaceUIDMetaKey] == "" {
-		return false, nil
+	if owner.DeletionTimestamp != nil || owner.Data["hash"] != hash || owner.Data[SourceNamespaceMetaKey] == "" || owner.Data[SourceNamespaceUIDMetaKey] == "" {
+		return FilesystemScope{}, nil, nil
 	}
 	dest, err := kube.CoreV1().Namespaces().Get(ctx, destNS, metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
-		return false, nil
+		return FilesystemScope{}, nil, nil
 	}
 	if err != nil {
-		return false, err
+		return FilesystemScope{}, nil, err
 	}
 	scope := NewFilesystemScope(dest, tenantLabel)
-	return scope.Namespace == destNS && scope.Allows(owner.Data), nil
+	if scope.Namespace != destNS {
+		return FilesystemScope{}, nil, nil
+	}
+	return scope, owner.Data, nil
 }
 
 // A claim can be garbage-collected with its workload namespace while

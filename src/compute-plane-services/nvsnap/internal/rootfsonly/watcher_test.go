@@ -878,13 +878,17 @@ func TestCachedirExpiryCoalescesConcurrentEvents(t *testing.T) {
 // retirement clears it. A transient read failure carries no ownership.
 type conflictBackend struct {
 	*countingBackend
-	occupied string
-	empty    bool
-	race     bool
-	failure  error
+	occupied   string
+	foreignPVC bool
+	empty      bool
+	race       bool
+	failure    error
 }
 
 func (b *conflictBackend) Put(ctx context.Context, hash string, src []checkpointstore.CaptureSource, m checkpointstore.Manifest) (checkpointstore.Manifest, error) {
+	if b.foreignPVC && hash == b.occupied {
+		return checkpointstore.Manifest{}, fmt.Errorf("promote: %w", checkpointstore.ErrScopeConflict)
+	}
 	if b.race {
 		b.race = false // A foreign publication won between Stat and Put.
 		return checkpointstore.Manifest{}, checkpointstore.ErrExists
@@ -896,7 +900,7 @@ func (b *conflictBackend) Stat(ctx context.Context, hash string) (checkpointstor
 	if b.failure != nil {
 		return checkpointstore.Manifest{}, b.failure
 	}
-	if hash != b.occupied || b.race {
+	if hash != b.occupied || b.race || b.foreignPVC {
 		return b.Backend.Stat(ctx, hash)
 	}
 	m := checkpointstore.Manifest{Hash: hash, SourcePodMeta: map[string]string{}}
@@ -908,7 +912,7 @@ func (b *conflictBackend) Stat(ctx context.Context, hash string) (checkpointstor
 }
 
 func TestWatcherOccupiedHash(t *testing.T) {
-	for _, mode := range []string{"retired", "empty foreign", "race", "new salt", "new stamp", "temporary"} {
+	for _, mode := range []string{"retired", "empty foreign", "foreign PVC", "race", "new salt", "new stamp", "temporary"} {
 		t.Run(mode, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				env := newWatcherEnv(t)
@@ -923,6 +927,7 @@ func TestWatcherOccupiedHash(t *testing.T) {
 					empty:           mode == "empty foreign",
 				}
 				b.race = mode == "race"
+				b.foreignPVC = mode == "foreign PVC"
 				if mode == "temporary" {
 					b.failure = apierrors.NewServiceUnavailable("unavailable")
 				}
@@ -959,10 +964,19 @@ func TestWatcherOccupiedHash(t *testing.T) {
 				default:
 					b.occupied = ""
 					time.Sleep(5 * time.Minute)
+					synctest.Wait()
+					if _, retained := w.captured.Load(p.UID); retained {
+						t.Fatal("expired conflict retained without any further pod updates")
+					}
 				}
 				event()
 				if attempts != 2 || commits != 1 || b.put != 1 {
 					t.Fatalf("eligible retry: attempts=%d commits=%d puts=%d", attempts, commits, b.put)
+				}
+				time.Sleep(6 * time.Minute)
+				synctest.Wait()
+				if _, marked := w.captured.Load(p.UID); !marked {
+					t.Fatal("an expired conflict cleared a later commit")
 				}
 			})
 		})

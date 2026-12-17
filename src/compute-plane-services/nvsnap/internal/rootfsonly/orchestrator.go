@@ -187,10 +187,6 @@ func captureMethodFor(cacheDir string) (method, dir string) {
 	return captureMethodRootfs, ""
 }
 
-// An occupied hash may become available after retention retires it.
-// Only a successful manifest read can establish this conflict.
-var errScopeConflict = errors.New("existing capture belongs to another namespace identity")
-
 // Capture executes the full flow: hash → check existing → resolve PID →
 // read mountinfo → classify → assemble sources → Backend.Put. Idempotent:
 // if an authorized capture already exists in the backend, returns its
@@ -236,7 +232,7 @@ func (c *Capturer) Capture(ctx context.Context, req CaptureRequest) (checkpoints
 	}
 	checkExisting := func(m checkpointstore.Manifest, err error) (checkpointstore.Manifest, error) {
 		if err == nil && c.SourceScope != nil && !source.Allows(m.SourcePodMeta) {
-			return checkpointstore.Manifest{}, errScopeConflict
+			return checkpointstore.Manifest{}, checkpointstore.ErrScopeConflict
 		}
 		return m, err
 	}

@@ -6,6 +6,7 @@ package checkpointstore
 import (
 	"context"
 	"errors"
+	"maps"
 	"os"
 	"path/filepath"
 	"testing"
@@ -338,5 +339,89 @@ func TestRegistryReplayPromotesTheOriginalTree(t *testing.T) {
 	body, err := os.ReadFile(filepath.Join(second.Root(), hash, "tree", "file"))
 	if err != nil || string(body) != "original" {
 		t.Fatalf("promoted different bytes: %q %v", body, err)
+	}
+}
+
+// Retention may have removed the manifest and the volume while the
+// original owner is still reserved in the system namespace.
+func TestChainPutAfterNamespaceRecreation(t *testing.T) {
+	const hash = "1111111111111111111111111111111111111111111111111111111111111111"
+	unavailable := errors.New("read temporarily unavailable")
+	for _, tc := range []struct {
+		name string
+		want error
+	}{
+		{"old UID", ErrScopeConflict},
+		{"owner read failed", unavailable},
+		{"namespace read failed", unavailable},
+		{"namespace changed", nil},
+		{"incomplete owner", nil},
+		{"short hash collision", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "source", UID: "new"}}
+			pvc := newTestBackend(t)
+			owner := &corev1.ConfigMap{
+				ObjectMeta: metav1.ObjectMeta{Name: ownerRecordName(hash), Namespace: pvc.Namespace},
+				Data:       map[string]string{"hash": hash},
+			}
+			FilesystemScope{Namespace: ns.Name, UID: "old"}.Stamp(owner.Data)
+			switch tc.name {
+			case "incomplete owner":
+				delete(owner.Data, SourceNamespaceUIDMetaKey)
+			case "short hash collision":
+				owner.Data["hash"] = hash[:63] + "2"
+			}
+			kc := fake.NewSimpleClientset(ns, owner)
+			ownerRead := false
+			kc.PrependReactor("get", "configmaps", func(a k8stesting.Action) (bool, runtime.Object, error) {
+				if a.(k8stesting.GetAction).GetName() == owner.Name && !ownerRead {
+					ownerRead = true
+					if tc.name == "owner read failed" {
+						return true, nil, unavailable
+					}
+				}
+				return false, nil, nil
+			})
+			kc.PrependReactor("get", "namespaces", func(k8stesting.Action) (bool, runtime.Object, error) {
+				if ownerRead {
+					switch tc.name {
+					case "namespace read failed":
+						return true, nil, unavailable
+					case "namespace changed":
+						replacement := ns.DeepCopy()
+						replacement.UID = "replacement"
+						return true, replacement, nil
+					}
+				}
+				return false, nil, nil
+			})
+			pvc.KubeClient = kc
+			local, err := NewLocal(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			chain := Chain{Members: []Backend{NewConfigMapBackend(local, kc, pvc.Namespace, nil), pvc}}
+			m := Manifest{CaptureMethod: "cachedir", SourcePodMeta: map[string]string{}, CapturedOnNodes: []string{"A"}}
+			NewFilesystemScope(ns, "").Stamp(m.SourcePodMeta)
+			_, err = chain.Put(ctx, hash, nil, m)
+			if !ownerRead || err == nil {
+				t.Fatalf("expected an owner rejection, read=%t err=%v", ownerRead, err)
+			}
+			if errors.Is(err, ErrScopeConflict) != errors.Is(tc.want, ErrScopeConflict) || (tc.want != nil && !errors.Is(err, tc.want)) {
+				t.Errorf("chain.Put returned %v, want rejection with cause %v", err, tc.want)
+			}
+			got, err := kc.CoreV1().ConfigMaps(pvc.Namespace).Get(ctx, owner.Name, metav1.GetOptions{})
+			if err != nil || !maps.Equal(got.Data, owner.Data) {
+				t.Errorf("owner was removed or changed: %v %v", got, err)
+			}
+			if _, err := chain.Stat(ctx, hash); !errors.Is(err, ErrNotFound) {
+				t.Errorf("manifest remained after rejection: %v", err)
+			}
+			if _, err := local.Stat(ctx, hash); !errors.Is(err, ErrNotFound) {
+				t.Errorf("local capture remained after rejection: %v", err)
+			}
+		})
 	}
 }

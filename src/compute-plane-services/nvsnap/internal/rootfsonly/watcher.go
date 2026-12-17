@@ -19,6 +19,7 @@ package rootfsonly
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"strings"
@@ -204,8 +205,8 @@ func (w *Watcher) handlePodEvent(ctx context.Context, obj any) {
 			default: // Busy. Leave expiry pending for the next event.
 			}
 		}
-		retry, occupied := state.(scopeRetry)
-		if !occupied || !retry.due(pod) || !w.captured.CompareAndDelete(pod.UID, retry) {
+		retry, occupied := state.(*scopeRetry)
+		if !occupied || *retry == retryFor(pod) || !w.captured.CompareAndDelete(pod.UID, retry) {
 			return
 		}
 	}
@@ -303,14 +304,26 @@ func (w *Watcher) refreshPodForCapture(ctx context.Context, pod *corev1.Pod, log
 // prechecks on Ready updates, but re-evaluate after retirement or a scope
 // change even when the pod has not changed. A new stamp or cache salt can
 // select a different hash immediately. No pod environment is retained.
+const scopeBackoff = 5 * time.Minute
+
 type scopeRetry struct {
-	after time.Time
-	stamp refusedExpiry
-	salt  string
+	hash, id, salt [sha256.Size]byte
 }
 
-func (r scopeRetry) due(p *corev1.Pod) bool {
-	return r.stamp != expiryFor(p) || r.salt != p.Annotations[CacheSaltAnnotation] || !time.Now().Before(r.after)
+func retryFor(pod *corev1.Pod) scopeRetry {
+	stamp := expiryFor(pod)
+	return scopeRetry{
+		hash: sha256.Sum256([]byte(stamp.hash)),
+		id:   sha256.Sum256([]byte(stamp.id)),
+		salt: sha256.Sum256([]byte(pod.Annotations[CacheSaltAnnotation])),
+	}
+}
+
+// Discard the marker even for a deleted pod that will never resync.
+// Pointer identity protects a newer attempt with the same inputs.
+func (w *Watcher) deferConflict(uid types.UID, retry *scopeRetry) {
+	w.captured.Store(uid, retry)
+	time.AfterFunc(scopeBackoff, func() { w.captured.CompareAndDelete(uid, retry) })
 }
 
 // Retain only the refused stamp, never a pod's environment.
@@ -346,10 +359,10 @@ func (w *Watcher) runCapture(ctx context.Context, pod *corev1.Pod) {
 	// defer must not read pod.UID.
 	scheduledUID := pod.UID
 	committed, refused := false, false
-	var retry scopeRetry
+	var retry *scopeRetry
 	defer func() {
-		if !retry.after.IsZero() {
-			w.captured.Store(scheduledUID, retry)
+		if retry != nil {
+			w.deferConflict(scheduledUID, retry)
 		} else if !committed && !refused {
 			w.captured.Delete(scheduledUID)
 		}
@@ -457,9 +470,10 @@ func (w *Watcher) runCapture(ctx context.Context, pod *corev1.Pod) {
 			log.WithError(err).Warn("watcher: the pod is not captured")
 			return
 		}
-		if errors.Is(err, errScopeConflict) {
-			retry = scopeRetry{after: time.Now().Add(5 * time.Minute), stamp: expiryFor(pod), salt: pod.Annotations[CacheSaltAnnotation]}
-			log.WithField("retry_after", retry.after).WithError(err).Info("watcher: deferring capture of an occupied hash")
+		if errors.Is(err, checkpointstore.ErrScopeConflict) {
+			key := retryFor(pod)
+			retry = &key
+			log.WithField("retry_after", scopeBackoff).WithError(err).Info("watcher: deferring capture of an occupied hash")
 			return
 		}
 		log.WithError(err).Warn("capture failed; will retry on next Update event")
