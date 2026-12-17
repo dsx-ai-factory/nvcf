@@ -2,6 +2,10 @@
 
 ## OVCC and OVDC
 
+Kit applications can use OVDC as a shared shader cache. See the
+[OVDC shader-cache setup for Kit](https://docs.omniverse.nvidia.com/ov/ovs/latest/kit-guide/deploying.html#derived-data-caching-ovdc)
+for the launch arguments to add to your streaming Cloud Function.
+
 Caching is a critical component of the rendering pipeline. However, being that these
 services are caches, data loss is tolerated by the rendering pipeline. Offline pods
 or missing data will result in reduced simulation performance, i.e. increased load times.
