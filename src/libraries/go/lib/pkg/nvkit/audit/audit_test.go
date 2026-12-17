@@ -20,7 +20,6 @@ package audit
 import (
 	"bytes"
 	"encoding/json"
-	"os"
 	"strings"
 	"testing"
 	"time"
@@ -42,20 +41,10 @@ func TestNewNoopAuditor(t *testing.T) {
 }
 
 func TestNewLogAuditor(t *testing.T) {
-	// Capture stdout when the constructor binds its output.
-	file, err := os.CreateTemp(t.TempDir(), "audit")
-	require.NoError(t, err)
-	defer file.Close()
-	stdout := os.Stdout
-	os.Stdout = file
-	auditor, err := NewLogAuditor()
-	os.Stdout = stdout
-	require.NoError(t, err)
-	auditor.RecordEvent(&AuditPayload{Operation: "create"})
+	var out bytes.Buffer
+	NewLogAuditor(&out).RecordEvent(&AuditPayload{Operation: "create"})
 
-	out, err := os.ReadFile(file.Name())
-	require.NoError(t, err)
-	event := decodeAuditPayload(t, out)
+	event := decodeAuditPayload(t, out.Bytes())
 	assert.Equal(t, "create", event["operation"])
 	assert.NotEmpty(t, event["id"])
 	assert.NotContains(t, event, "nspectId")
@@ -100,7 +89,7 @@ func TestNoopAuditor_RecordEventNil(t *testing.T) {
 	auditor.RecordEvent(&AuditPayload{})
 }
 
-func TestJSONAuditorRecordEvent(t *testing.T) {
+func TestLogAuditorRecordEvent(t *testing.T) {
 	var out bytes.Buffer
 	payload := AuditPayload{
 		Timestamp:     time.Date(2026, 1, 2, 3, 4, 5, 0, time.FixedZone("MST", -7*60*60)),
@@ -117,7 +106,7 @@ func TestJSONAuditorRecordEvent(t *testing.T) {
 		Summary:       "updated \"resource\"\ncompleted",
 	}
 	original := payload
-	NewJSONAuditor(&out).RecordEvent(&payload)
+	NewLogAuditor(&out).RecordEvent(&payload)
 	assert.Equal(t, original, payload)
 	assert.Subset(t, decodeAuditPayload(t, out.Bytes()), map[string]any{
 		"timestamp":     "2026-01-02T10:04:05Z",
@@ -152,9 +141,9 @@ func decodeAuditPayload(t *testing.T, out []byte) map[string]any {
 	return entry.Payload
 }
 
-func TestJSONAuditorGeneratesDistinctEventIDs(t *testing.T) {
+func TestLogAuditorGeneratesDistinctEventIDs(t *testing.T) {
 	var out bytes.Buffer
-	auditor := NewJSONAuditor(&out)
+	auditor := NewLogAuditor(&out)
 	payload := AuditPayload{Operation: "authenticate", Result: "failure"}
 	original := payload
 	const count = 200
