@@ -287,9 +287,10 @@ impl RegistrationRegistry {
         &self,
         identity: &RegistrationIdentity,
     ) -> Result<RunningRegistration, Status> {
+        let now = Instant::now();
         self.membership
             .write()
-            .begin(identity, None, false, Instant::now())
+            .begin(identity, None, false, now, now)
             .map_err(|error| match error {
                 BeginRegistrationError::Duplicate(status) => status,
                 BeginRegistrationError::Replacing => duplicate_status(identity),
@@ -298,16 +299,18 @@ impl RegistrationRegistry {
 
     /// Begins a registration that a new stream for the same inference server
     /// may replace once it has been quiet for `replaceable_after`. It replaces
-    /// a quiet registration the same way.
+    /// a quiet registration the same way. The quiet period counts from
+    /// `received_at`, when the stream's first update arrived.
     pub(super) fn begin_replaceable_registration(
         &self,
         identity: &RegistrationIdentity,
         replaceable_after: Option<Duration>,
+        received_at: Instant,
         now: Instant,
     ) -> Result<RunningRegistration, BeginRegistrationError> {
         self.membership
             .write()
-            .begin(identity, replaceable_after, true, now)
+            .begin(identity, replaceable_after, true, received_at, now)
     }
 
     pub(super) fn end_registration(
@@ -401,6 +404,7 @@ impl RegistrationMembership {
         identity: &RegistrationIdentity,
         replaceable_after: Option<Duration>,
         may_replace: bool,
+        received_at: Instant,
         now: Instant,
     ) -> Result<RunningRegistration, BeginRegistrationError> {
         let RegistrationMembership {
@@ -429,6 +433,10 @@ impl RegistrationMembership {
                     if !existing.was_replaced() {
                         warn!(
                             inference_server_id = %identity.inference_server_id,
+                            cluster_id = %identity.cluster_id,
+                            url = %identity.inference_server_url,
+                            existing_cluster_id = %existing.identity.cluster_id,
+                            existing_url = %existing.identity.inference_server_url,
                             quiet_ms = quiet_for.as_millis(),
                             "replacing a quiet registration with a new stream for the same inference_server_id"
                         );
@@ -473,7 +481,7 @@ impl RegistrationMembership {
             identity: identity.clone(),
             cluster_generation,
             tunnel_connections: RegistrationConnections::new(),
-            last_update: Mutex::new(now),
+            last_update: Mutex::new(received_at),
             replaceable_after,
             replaced: AtomicBool::new(false),
             session_stop: Mutex::new(None),

@@ -142,7 +142,7 @@ pub(super) async fn process_registration_stream(
     let replacement_deadline = Instant::now() + REPLACEMENT_WAIT;
     let session = loop {
         match RegistrationSession::start_replaceable(
-            &first_update.update,
+            &first_update,
             state.clone(),
             connection.clone(),
             auth_result.routing_key.as_deref(),
@@ -159,10 +159,18 @@ pub(super) async fn process_registration_stream(
             Err(error) => {
                 let status = match error {
                     StartError::Rejected(status) => status,
-                    StartError::Replacing => Status::already_exists(format!(
-                        "inference_server_id '{}' is already registered",
-                        first_update.update.inference_server_id
-                    )),
+                    StartError::Replacing => {
+                        warn!(
+                            inference_server_id = %first_update.update.inference_server_id,
+                            cluster_id = %first_update.update.cluster_id,
+                            wait_ms = REPLACEMENT_WAIT.as_millis(),
+                            "the replaced registration did not end in time; rejecting the new stream"
+                        );
+                        Status::already_exists(format!(
+                            "inference_server_id '{}' is already registered",
+                            first_update.update.inference_server_id
+                        ))
+                    }
                 };
                 let _ = send_registration_response(&responses, &stop, Err(status)).await;
                 return;
@@ -451,20 +459,23 @@ impl RegistrationSession {
     }
 
     /// Starts a session that a new stream for the same inference server
-    /// replaces once it has been quiet for `replaceable_after`. It replaces a
-    /// quiet registration the same way.
+    /// replaces once it has been quiet for `replaceable_after`, counted from
+    /// its first update. It replaces a quiet registration the same way.
     fn start_replaceable(
-        update: &InferenceServerRegistration,
+        first: &ReceivedRegistrationUpdate,
         state: Arc<StargateState>,
         connection: RegistrationConnectionConfig,
         routing_key: Option<&str>,
         replaceable_after: Option<Duration>,
     ) -> Result<Self, StartError> {
-        let identity =
-            admit_initial_registration(update, connection.reverse_tunnel.is_some(), routing_key)
-                .map_err(StartError::Rejected)?;
+        let identity = admit_initial_registration(
+            &first.update,
+            connection.reverse_tunnel.is_some(),
+            routing_key,
+        )
+        .map_err(StartError::Rejected)?;
         let registration = state
-            .begin_replaceable_registration(&identity, replaceable_after)
+            .begin_replaceable_registration(&identity, replaceable_after, first.received_at)
             .map_err(|error| match error {
                 BeginRegistrationError::Duplicate(status) => StartError::Rejected(status),
                 BeginRegistrationError::Replacing => StartError::Replacing,

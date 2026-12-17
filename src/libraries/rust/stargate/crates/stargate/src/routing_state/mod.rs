@@ -119,15 +119,18 @@ impl StargateState {
 
     /// Like [`Self::begin_registration`], but a new stream for the same
     /// inference server may replace the registration once it has been quiet
-    /// for `replaceable_after`, and this one replaces a quiet registration.
+    /// for `replaceable_after` since `received_at`, when its stream's first
+    /// update arrived, and this one replaces a quiet registration.
     pub(crate) fn begin_replaceable_registration(
         &self,
         identity: &RegistrationIdentity,
         replaceable_after: Option<Duration>,
+        received_at: Instant,
     ) -> Result<RunningRegistration, BeginRegistrationError> {
         self.registrations.begin_replaceable_registration(
             identity,
             replaceable_after,
+            received_at,
             Instant::now(),
         )
     }
