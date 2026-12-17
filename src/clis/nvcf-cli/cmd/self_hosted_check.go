@@ -1428,6 +1428,13 @@ func controlPlaneHAMode(stack selfhosted.StackValues) (mode string, explicit boo
 // NVCF_HA_MODE, then the config key ha_mode, all read as viper's ha_mode.
 // Empty when none is set. An error names the setting that holds a bad value.
 func configuredHAMode() (string, error) {
+	// A list or map in the config file reads as an empty string, which would
+	// pass for unset.
+	if raw := viper.Get("ha_mode"); raw != nil {
+		if _, isText := raw.(string); !isText {
+			return "", fmt.Errorf("config key ha_mode must be a single string, got %T", raw)
+		}
+	}
 	mode, err := selfhosted.ParseHAMode(viper.GetString("ha_mode"))
 	if err == nil {
 		return mode, nil

@@ -637,10 +637,18 @@ func TestCheck_InvalidHAModeIsAUsageError(t *testing.T) {
 		env, config string
 		args        []string
 		want        string
+		// exact is the whole error, for one that names no mode to choose.
+		exact string
 	}{
 		"--mode":       {args: []string{"--mode", "strict"}, want: `--mode "strict"`},
 		"NVCF_HA_MODE": {env: "best-effort", want: `NVCF_HA_MODE "best-effort"`},
 		"config":       {config: "ha_mode: required\n", want: `config key ha_mode "required"`},
+		// A list or map reads as an empty string, which must not pass for
+		// unset.
+		"config list": {config: "ha_mode: [preferred]\n",
+			exact: "config key ha_mode must be a single string, got []interface {}"},
+		"config map": {config: "ha_mode:\n  mode: preferred\n",
+			exact: "config key ha_mode must be a single string, got map[string]interface {}"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Setenv("NVCF_HA_MODE", tc.env)
@@ -650,7 +658,11 @@ func TestCheck_InvalidHAModeIsAUsageError(t *testing.T) {
 			run := runCheck(t, checkStubs{}, append([]string{"--all",
 				"--cluster-validator-image", "nvcr.io/nvidia/nvcf-byoc/cluster-validator"}, tc.args...)...)
 			require.Error(t, run.err)
-			assert.Equal(t, tc.want+": use one of none, preferred, enforced", run.err.Error())
+			if tc.exact != "" {
+				assert.Equal(t, tc.exact, run.err.Error())
+			} else {
+				assert.Equal(t, tc.want+": use one of none, preferred, enforced", run.err.Error())
+			}
 			assert.Equal(t, 1, run.code())
 			assert.NotContains(t, run.stderr, `"event"`)
 			assert.Empty(t, run.validators)
