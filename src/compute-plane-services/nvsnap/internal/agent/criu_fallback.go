@@ -308,7 +308,6 @@ func (a *Agent) criuFallbackFor(ctx context.Context, ns, uri string, ordinal int
 			}
 			return webhook.CRIUFallback{}, false
 		}
-		a.nameRecordLater(key, ns)
 		nsUID := ""
 		if isRefusal(data) {
 			// Unread, the namespace is not taken for another: it falls
@@ -318,6 +317,15 @@ func (a *Agent) criuFallbackFor(ctx context.Context, ns, uri string, ordinal int
 			}
 		}
 		reason = criuFallbackReason(data, time.Now(), a.currentBundle(), nsUID)
+		// Never name or reconfigure a previous owner's record. Preserve a
+		// refusal that keeps gpushare off, even when no seed can be used.
+		if !a.admissionOwnerCurrent(ctx, ns) {
+			if reason == "" {
+				reason = webhook.FallbackScope
+			}
+			return webhook.CRIUFallback{Reason: reason}, true
+		}
+		a.nameRecordLater(key, ns)
 		if reason != "" && otherConfiguration(data, ordinal, processConfig, time.Now()) {
 			a.log.WithFields(logrus.Fields{"criuGroup": key, "state": data["state"]}).
 				Info("CRIU fallback: the record is of another process configuration; the pod's instance captures again")
@@ -340,6 +348,9 @@ func (a *Agent) criuFallbackFor(ctx context.Context, ns, uri string, ordinal int
 	// generation, or a read that fails starts the pod cold.
 	rec, err := a.kubeClient.CoreV1().ConfigMaps(a.criuFailedNamespace()).Get(ctx, cachedirRecordName(key), metav1.GetOptions{})
 	if n := strconv.Itoa(ordinal); err == nil && rec.Data["rank."+n] == cachedirComplete && rec.Data["format."+n] == cachedirFormat && rec.Data["gen."+n] != "" {
+		if !a.admissionOwnerCurrent(ctx, ns) {
+			return fb, true
+		}
 		fb.Capture, fb.Generation = webhook.FallbackCaptureID(key, ordinal), rec.Data["gen."+n]
 	} else if err != nil && !apierrors.IsNotFound(err) {
 		a.log.WithError(err).WithField("criuGroup", key).Warn("CRIU fallback: cannot read the rank record; the pod starts without a capture")

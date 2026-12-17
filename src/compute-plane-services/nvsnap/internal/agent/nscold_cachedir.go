@@ -191,6 +191,9 @@ func (a *Agent) cachedirSeedFor(ctx context.Context, ns, uri string, ordinal int
 	if _, _, _, ok := webhook.ParseNSColdCaptureID(id); r.state != cachedirComplete || !ok || r.bytes > nsColdMaxBytes || r.source == nil {
 		return webhook.CachedirSeed{}, true
 	}
+	if !a.admissionOwnerCurrent(ctx, ns) {
+		return webhook.CachedirSeed{}, true
+	}
 	return webhook.CachedirSeed{Capture: id, Bytes: r.bytes, Source: r.source}, true
 }
 

@@ -493,3 +493,165 @@ func TestAdmissionNamespaceRetryLimits(t *testing.T) {
 		})
 	}
 }
+
+// A node may already have the marker that lets the init container seed
+// without another agent lookup. Relabel during admission, after the
+// initial namespace read and before either kind of seed is selected.
+func TestAdmissionRechecksSeedOwner(t *testing.T) {
+	for _, kind := range []string{"driver", "compile"} {
+		for _, change := range []string{"same", "retry", "function", "uid", "tenant", "deleting", "unavailable"} {
+			t.Run(kind+"/"+change, func(t *testing.T) {
+				const ns = "check-seed"
+				ctx := t.Context()
+				a, kc := driverGateBed(t, ns)
+				a.config.TenantLabel = "account"
+				if kind == "compile" {
+					a.seedDrivers(610)
+				}
+				local, err := checkpointstore.NewLocal(t.TempDir())
+				if err != nil {
+					t.Fatal(err)
+				}
+				mut := webhook.Mutator{Backend: local, Kube: kc, Composer: &rootfsonly.HashInputComposer{CUDADriverMajor: 580},
+					CRIUCapture: true, NamespaceCapture: a.namespaceCaptureAdmission(), CacheDir: "/opt/nvsnap", CheckpointHostRoot: "/test/checkpoints",
+					GPUShareByDefault: true, GPUShareHostRoot: "/test/gpushare", CaptureCandidate: a.captureCandidate}
+				a.wireCRIUAdmission(&mut)
+				if kind == "compile" {
+					mut.NamespaceCapture.HoldGate = func(context.Context) string { return "missing report" }
+				}
+				c := gateGPUContainer()
+				uid := int64(2000)
+				c.SecurityContext = &corev1.SecurityContext{RunAsUser: &uid}
+				pod := gatedPod(ns, "check", c)
+				uri, ok := mut.SpecCacheURI(pod)
+				if !ok {
+					t.Fatal("no cache URI")
+				}
+				key := criuGroupKeyDriver(webhook.CRIUURI(uri, pod), "function-version/version", a.keyDriver(ctx))
+				gen := strings.Repeat("a", 64)
+				id := webhook.FallbackCaptureID(key, 0)
+				cm := record(cachedirRecordName(key), map[string]string{"rank.0": cachedirComplete, "format.0": cachedirFormat, "gen.0": gen})
+				if kind == "compile" {
+					src, srcErr := json.Marshal(webhook.NSColdSource{Spec: webhook.NSColdSpecOf(pod, 0), Engine: webhook.NSColdEngine{UID: 2000}})
+					if srcErr != nil {
+						t.Fatal(srcErr)
+					}
+					gen = gen[:32]
+					id = webhook.NSColdCaptureID(key, 0, gen)
+					cm = record(nsColdRecordName(key), map[string]string{"rank.0": cachedirComplete, "bytes.0": "7", "gen.0": gen, "source.0": string(src)})
+				}
+				cm.Namespace = a.criuFailedNamespace()
+				if _, createErr := kc.CoreV1().ConfigMaps(cm.Namespace).Create(ctx, &cm, metav1.CreateOptions{}); createErr != nil {
+					t.Fatal(createErr)
+				}
+				gate := mut.NamespaceCapture.DriverGate
+				mut.NamespaceCapture.DriverGate = func(ctx context.Context) string {
+					why := gate(ctx)
+					first := true
+					kc.PrependReactor("get", "namespaces", func(ktest.Action) (bool, runtime.Object, error) {
+						n := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns, UID: "ns-uid", Labels: map[string]string{"function-version-id": "version"}}}
+						switch change {
+						case "function":
+							n.Labels["function-version-id"] = "other"
+						case "uid":
+							n.UID = "replacement"
+						case "tenant":
+							n.Labels["account"] = "other"
+						case "deleting":
+							now := metav1.Now()
+							n.DeletionTimestamp = &now
+						case "retry":
+							if first {
+								first = false
+								return true, nil, apierrors.NewServiceUnavailable("brief outage")
+							}
+						case "unavailable":
+							return true, nil, apierrors.NewServiceUnavailable("outage")
+						}
+						return true, n, nil
+					})
+					return why
+				}
+				ops, err := mut.Mutate(ctx, pod)
+				if err != nil {
+					t.Fatal(err)
+				}
+				b, err := json.Marshal(ops)
+				if err != nil {
+					t.Fatal(err)
+				}
+				patch := string(b)
+				want := change == "same" || change == "retry"
+				if seeded := strings.Contains(patch, id); seeded != want {
+					t.Errorf("seeded=%v after %s, want %v", seeded, change, want)
+				}
+				if kind == "driver" && (!strings.Contains(patch, `"driver"`) || strings.Contains(patch, "nvsnap-gpushare-lib") || strings.Contains(patch, string(capturehold.Condition))) {
+					t.Error("a seed lookup lost the driver refusal or enabled gpushare or a hold")
+				}
+			})
+		}
+	}
+}
+
+func TestAdmissionRechecksRestoreScope(t *testing.T) {
+	const ns, uri = "owner", "cache://rank"
+	a, kc := driverGateBed(t, ns)
+	a.seedDrivers(610)
+	mut := &webhook.Mutator{}
+	a.wireCRIUAdmission(mut)
+	ctx := a.withAdmissionNamespace(t.Context(), ns)
+	scope, err := a.criuGroupScope(ctx, ns)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := criuGroupKeyDriver(uri, scope, a.keyDriver(ctx))
+	cm := record(criuGroupConfigMapName(key), map[string]string{"state": "complete", "size": "1", "checkpoint.0": "c0"})
+	cm.Namespace = a.criuFailedNamespace()
+	if _, err = kc.CoreV1().ConfigMaps(cm.Namespace).Create(ctx, &cm, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := mut.CRIUGroups(ctx, ns, uri, ""); !ok {
+		t.Fatal("matching group missing")
+	}
+	n, err := kc.CoreV1().Namespaces().Get(ctx, ns, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	n.Labels["function-version-id"] = "other"
+	if _, err = kc.CoreV1().Namespaces().Update(ctx, n, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := mut.CRIUGroups(ctx, ns, uri, ""); ok {
+		t.Error("selected the previous owner's group")
+	}
+	if got, lookupErr := mut.CRIUScope(ctx, ns); lookupErr == nil && got == scope {
+		t.Error("selected the previous owner's explicit restore scope")
+	}
+}
+
+func TestAdmissionRechecksRefusalOwner(t *testing.T) {
+	a, kc := fallbackAgent(t)
+	ctx := a.withAdmissionNamespace(t.Context(), "fn")
+	if _, err := a.criuGroupScope(ctx, "fn"); err != nil {
+		t.Fatal(err)
+	}
+	member := func(value string) *corev1.Pod {
+		return stamped(stsRank("eng-0", "0", "1", "sts-c", true), "", corev1.EnvVar{Name: "DYN_NAMESPACE_WORKER_SUFFIX", Value: value})
+	}
+	reconfigFallbackRecord(t, a, criuGroupStateFailed, member("a1"))
+	name := criuGroupConfigMapName(fnKey(t, a))
+	n, err := kc.CoreV1().Namespaces().Get(ctx, "fn", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	n.Labels = map[string]string{"function-version-id": "other"}
+	if _, err = kc.CoreV1().Namespaces().Update(ctx, n, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if fb, ok := a.criuFallbackFor(ctx, "fn", "cache://cfg", 0, webhook.ProcessConfig(member("b7"))); !ok || fb.Capture != "" {
+		t.Errorf("expected unseeded fallback after namespace changed, got %+v, %v", fb, ok)
+	}
+	if getRecord(t, a, name)[groupReconfiguredKey] != "" {
+		t.Error("a different owner marked the previous owner's record reconfigured")
+	}
+}

@@ -44,18 +44,43 @@ type admissionNamespaceKey struct {
 
 func (a *Agent) withAdmissionNamespace(ctx context.Context, ns string) context.Context {
 	read := sync.OnceValues(func() (*corev1.Namespace, error) {
-		client := a.kubeClient.CoreV1().Namespaces()
-		n, err := client.Get(ctx, ns, metav1.GetOptions{})
-		// One brief outage should not pin an unseeded fallback for the
-		// lifetime of a pod. Respect cancellation and server backoff.
-		if err != nil && ctx.Err() == nil && transientAPIError(err) && !apierrors.IsTooManyRequests(err) {
-			if _, wait := apierrors.SuggestsClientDelay(err); !wait {
-				return client.Get(ctx, ns, metav1.GetOptions{})
-			}
-		}
-		return n, err
+		return a.readAdmissionNamespace(ctx, ns)
 	})
 	return context.WithValue(ctx, admissionNamespaceKey{a, ns}, read)
+}
+
+func (a *Agent) readAdmissionNamespace(ctx context.Context, ns string) (*corev1.Namespace, error) {
+	client := a.kubeClient.CoreV1().Namespaces()
+	n, err := client.Get(ctx, ns, metav1.GetOptions{})
+	// One brief outage should not pin an unseeded fallback for the
+	// lifetime of a pod. Respect cancellation and server backoff.
+	if err != nil && ctx.Err() == nil && transientAPIError(err) && !apierrors.IsTooManyRequests(err) {
+		if _, wait := apierrors.SuggestsClientDelay(err); !wait {
+			return client.Get(ctx, ns, metav1.GetOptions{})
+		}
+	}
+	return n, err
+}
+
+// A ready seed may be mounted without another agent lookup. Recheck the
+// identity after selecting a warm record. A replaced namespace must not
+// receive the earlier lookup's data, even when it uses the same name.
+func (a *Agent) admissionOwnerCurrent(ctx context.Context, ns string) bool {
+	read, ok := ctx.Value(admissionNamespaceKey{a, ns}).(func() (*corev1.Namespace, error))
+	if !ok {
+		return true // Outside admission the lookup already read live state.
+	}
+	before, err := read()
+	if err != nil {
+		return false
+	}
+	now, err := a.readAdmissionNamespace(ctx, ns)
+	if err != nil || now.DeletionTimestamp != nil || now.UID != before.UID ||
+		namespaceCRIUIdentity(ns, now) != namespaceCRIUIdentity(ns, before) {
+		return false
+	}
+	l := a.config.TenantLabel
+	return l == "" || now.Labels[l] == before.Labels[l]
 }
 
 // namespaceView returns the same result (including a failure) to each
@@ -169,6 +194,9 @@ func (a *Agent) lookupCRIUGroupFor(ctx context.Context, ns, uri, processConfig s
 		return webhook.CRIUGroup{}, false
 	}
 	g, ok := a.lookupCRIUGroup(ctx, key)
+	if ok && !a.admissionOwnerCurrent(ctx, ns) {
+		return webhook.CRIUGroup{}, false
+	}
 	if ok {
 		a.nameRecordLater(key, ns)
 	}
