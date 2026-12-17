@@ -136,6 +136,10 @@ assert_resource_field "$default_render" HTTPRoute invocation-service gateway '.s
 assert_resource_field "$default_render" HTTPRoute invocation-service gateway '.spec.rules[0].backendRefs[0].name' invocation
 assert_resource_field "$default_render" HTTPRoute invocation-service gateway '.spec.rules[0].backendRefs[0].namespace' nvcf
 assert_resource_field "$default_render" HTTPRoute invocation-service gateway '.spec.rules[0].backendRefs[0].port' 8080
+# http-invocation holds a request for its own poll window (60 s by default,
+# 20 min for text/event-stream, up to 1 h through NVCF-POLL-SECONDS), so the
+# route must not apply the 15 s ingress default on top of it.
+assert_resource_field "$default_render" HTTPRoute invocation-service gateway '.spec.rules[0].timeouts.request' 0s
 
 assert_resource_count "$default_render" HTTPRoute llm-api-gateway gateway 1
 assert_resource_field "$default_render" HTTPRoute llm-api-gateway gateway '.metadata.labels."app.kubernetes.io/component"' llm-api-gateway-route
@@ -248,6 +252,9 @@ helm template nvcf-gateway-routes "$repo_root/chart" \
 assert_resource_count "$enabled_render" HTTPRoute llm-invocation gateway 1
 assert_resource_field "$enabled_render" HTTPRoute llm-invocation gateway '.metadata.labels."app.kubernetes.io/component"' llm-invocation-route
 assert_resource_field "$enabled_render" HTTPRoute llm-invocation gateway '.spec.hostnames[0]' llm.invocation.localhost
+# Same backend and SSE responses as the llm-api-gateway route, so the same
+# zero request timeout applies.
+assert_resource_field "$enabled_render" HTTPRoute llm-invocation gateway '.spec.rules[0].timeouts.request' 0s
 assert_resource_field "$enabled_render" HTTPRoute llm-invocation gateway '.spec.rules[0].backendRefs[0].name' llm-api-gateway
 assert_resource_field "$enabled_render" HTTPRoute llm-invocation gateway '.spec.rules[0].backendRefs[0].namespace' nvcf
 assert_resource_field "$enabled_render" HTTPRoute llm-invocation gateway '.spec.rules[0].backendRefs[0].port' 8080
