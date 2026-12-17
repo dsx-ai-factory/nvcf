@@ -19,6 +19,7 @@ package audit
 
 import (
 	"io"
+	"os"
 	"time"
 
 	"github.com/google/uuid"
@@ -46,9 +47,13 @@ type logAuditor struct {
 	logger *zap.Logger
 }
 
-// NewLogAuditor returns an auditor that writes one JSON line per event to w.
+// NewLogAuditor returns an auditor that writes one JSON line per event to stdout.
 // It generates missing event IDs and timestamps. Callers supply redacted fields.
-func NewLogAuditor(w io.Writer) Auditor {
+func NewLogAuditor() Auditor {
+	return newLogAuditor(os.Stdout)
+}
+
+func newLogAuditor(w io.Writer) Auditor {
 	cfg := zap.NewProductionEncoderConfig()
 	cfg.EncodeLevel = AuditLevelEncoder
 	cfg.EncodeTime = func(t time.Time, enc zapcore.PrimitiveArrayEncoder) {

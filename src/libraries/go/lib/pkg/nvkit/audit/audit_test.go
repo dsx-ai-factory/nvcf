@@ -41,8 +41,12 @@ func TestNewNoopAuditor(t *testing.T) {
 }
 
 func TestNewLogAuditor(t *testing.T) {
+	assert.NotNil(t, NewLogAuditor())
+}
+
+func TestLogAuditorOmitsUnsetFields(t *testing.T) {
 	var out bytes.Buffer
-	NewLogAuditor(&out).RecordEvent(&AuditPayload{Operation: "create"})
+	newLogAuditor(&out).RecordEvent(&AuditPayload{Operation: "create"})
 
 	event := decodeAuditPayload(t, out.Bytes())
 	assert.Equal(t, "create", event["operation"])
@@ -106,7 +110,7 @@ func TestLogAuditorRecordEvent(t *testing.T) {
 		Summary:       "updated \"resource\"\ncompleted",
 	}
 	original := payload
-	NewLogAuditor(&out).RecordEvent(&payload)
+	newLogAuditor(&out).RecordEvent(&payload)
 	assert.Equal(t, original, payload)
 	assert.Subset(t, decodeAuditPayload(t, out.Bytes()), map[string]any{
 		"timestamp":     "2026-01-02T10:04:05Z",
@@ -143,7 +147,7 @@ func decodeAuditPayload(t *testing.T, out []byte) map[string]any {
 
 func TestLogAuditorGeneratesDistinctEventIDs(t *testing.T) {
 	var out bytes.Buffer
-	auditor := NewLogAuditor(&out)
+	auditor := newLogAuditor(&out)
 	payload := AuditPayload{Operation: "authenticate", Result: "failure"}
 	original := payload
 	const count = 200
