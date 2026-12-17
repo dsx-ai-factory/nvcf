@@ -392,3 +392,24 @@ func TestCheckHAGuarantee_NextMembersCarryControllerLabels(t *testing.T) {
 		assert.True(t, *state.HAGuaranteeOK, "%s: %s", release, log)
 	}
 }
+
+// Old members that lack track, with required anti-affinity on DoesNotExist
+// track, and an update template that carries an empty track with
+// matchLabelKeys track, select none of each other: a missing label is not an
+// empty one, so neither side keeps the next member apart.
+func TestCheckHAGuarantee_AbsentLabelDoesNotCoverAnEmptyOne(t *testing.T) {
+	f := newHAFixture(t, HAModeEnforced)
+	f.revise("openbao-server", appsv1.OnDeleteStatefulSetStrategyType, true, 0, 1, 2)
+	tpl := f.template("openbao-server")
+	old := tpl.Spec.Affinity.DeepCopy()
+	old.PodAntiAffinity.RequiredDuringSchedulingIgnoredDuringExecution[0].LabelSelector.MatchExpressions =
+		[]metav1.LabelSelectorRequirement{{Key: "track", Operator: metav1.LabelSelectorOpDoesNotExist}}
+	for _, p := range f.pods["openbao-server"] {
+		p.Spec.Affinity = old.DeepCopy()
+	}
+	tpl.Labels["track"] = ""
+	tpl.Spec.Affinity.PodAntiAffinity.RequiredDuringSchedulingIgnoredDuringExecution[0].MatchLabelKeys =
+		[]string{"track"}
+	_, log := f.run(t, false, nil)
+	assert.Contains(t, log, "vault-system/openbao-server: a member from the update template and openbao-server-")
+}
