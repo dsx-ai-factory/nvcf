@@ -319,7 +319,9 @@ func (h *ResponsesHandlers) relayNativeResponsesStream(
 	// A client that went away is not an upstream failure. A failed write can
 	// come before net/http cancels the request context, so check both.
 	clientGone := stream.clientWriteFailed || c.Request().Context().Err() != nil
-	if stream.terminal == nil && clientGone {
+	// Final usage settles the request even after the client has gone. Without
+	// it, a client that left pays for the output it was sent.
+	if clientGone && !stream.hasFinalUsage() {
 		h.chargeNativeResponsesSentOutput(c, request, stream.outputTextBytes, true)
 	} else {
 		h.finalizeNativeResponsesUsage(c, request, stream.terminal, true)
@@ -562,6 +564,12 @@ func (s *nativeResponsesStream) observeTerminal(eventType string, event nativeRe
 	if terminal := nativeResponsesTerminalFromEvent(eventType, event); terminal != nil {
 		s.terminal = terminal
 	}
+}
+
+// hasFinalUsage reports whether the terminal event carries token counts, which
+// settle the reservation in place of an estimate.
+func (s *nativeResponsesStream) hasFinalUsage() bool {
+	return s.terminal != nil && usageHasTokenCounts(chatUsageFromResponses(s.terminal.usage))
 }
 
 // countOutput adds the text of an output delta written to the client. Every

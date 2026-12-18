@@ -262,8 +262,8 @@ The gateway returns a failed response with any other code, or with no error, unc
 
 Token admission reserves the requested output tokens. Usage in the terminal event settles the reservation, even when the client disconnects after that event. Without that usage:
 
-- If a streaming client disconnects first, the gateway charges an estimate of the output it sent to the client and logs a warning. The estimate is 5 tokens plus one token per 4 bytes of text in the relayed delta events, such as output text, reasoning, and tool-call arguments, and at most `max_output_tokens` when the request sets it. It is not reported as actual tokens.
-- If a non-streaming client disconnects first, no output tokens are charged, because the client received no output.
+- If a streaming client disconnects, the gateway charges an estimate of the output it sent to the client and logs a warning. The estimate is 5 tokens plus one token per 4 bytes of text in the relayed delta events, such as output text, reasoning, and tool-call arguments, and at most `max_output_tokens` when the request sets it. It is not reported as actual tokens.
+- If a non-streaming client disconnects, no output tokens are charged, because the client received no output.
 - If the upstream rejects the request, the upstream call fails before response headers, or the upstream stream fails while the client is still connected, no output tokens are charged. Messages retains output after a transport failure before response headers; Responses does not, because the client received no output.
 
 In each case the estimated input tokens stay charged, and the rest of the output reservation is released.

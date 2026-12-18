@@ -54,6 +54,11 @@ const (
 	// The decoded delta, {"city":"Paris"}, is 16 bytes of text.
 	accountingToolDelta = "event: response.function_call_arguments.delta\n" +
 		`data: {"type":"response.function_call_arguments.delta","sequence_number":2,"item_id":"fc_1","output_index":1,"delta":"{\"city\":\"Paris\"}"}` + "\n\n"
+	// Final events whose usage settles nothing: none, or no token counts.
+	accountingCompletedNoUsage = "event: response.completed\n" +
+		`data: {"type":"response.completed","sequence_number":2,"response":{"id":"resp_1","object":"response","status":"completed","created_at":1,"model":"company-name/model-name","output":[]}}` + "\n\n"
+	accountingCompletedZeroUsage = "event: response.completed\n" +
+		`data: {"type":"response.completed","sequence_number":2,"response":{"id":"resp_1","object":"response","status":"completed","created_at":1,"model":"company-name/model-name","output":[],"usage":{"input_tokens":0,"output_tokens":0,"total_tokens":0}}}` + "\n\n"
 )
 
 func accountingTextDelta(text string) string {
@@ -147,6 +152,14 @@ func TestResponsesRefundsOutputReservationOnUpstreamFailure(t *testing.T) {
 			},
 		},
 		{
+			// The client got the final event, so no disconnect estimate applies.
+			name:   "stream ends without usage, client still connected",
+			stream: true,
+			upstream: func(context.CancelFunc) provider.InferenceProvider {
+				return sseResponsesProvider(accountingCreated + accountingDelta + accountingCompletedNoUsage)
+			},
+		},
+		{
 			name:   "stream dispatch fails",
 			stream: true,
 			upstream: func(context.CancelFunc) provider.InferenceProvider {
@@ -192,11 +205,12 @@ func TestResponsesRefundsOutputReservationOnUpstreamFailure(t *testing.T) {
 	}
 }
 
-func TestResponsesChargesStreamedOutputWhenClientLeavesBeforeFinalEvent(t *testing.T) {
+func TestResponsesChargesStreamedOutputWhenClientLeavesBeforeFinalUsage(t *testing.T) {
 	tests := []struct {
 		name   string
 		stream bool
-		body   string
+		// body is the whole upstream response.
+		body string
 		// okWrites, when set, is how many events the client takes before its
 		// writes fail. The request context stays live, as before net/http
 		// notices the closed connection; the failed write alone shows the
@@ -230,7 +244,7 @@ func TestResponsesChargesStreamedOutputWhenClientLeavesBeforeFinalEvent(t *testi
 			// The tool-call delta is not written, so only "hi" counts.
 			name:     "stream, client write fails mid-stream",
 			stream:   true,
-			body:     accountingCreated + accountingDelta + accountingToolDelta,
+			body:     accountingCreated + accountingDelta + accountingToolDelta + accountingCompleted,
 			okWrites: 2,
 			estimate: 6,
 			settled:  6 - 64,
@@ -249,6 +263,47 @@ func TestResponsesChargesStreamedOutputWhenClientLeavesBeforeFinalEvent(t *testi
 			name:     "stream, estimate capped at max_output_tokens",
 			stream:   true,
 			body:     accountingCreated + accountingTextDelta(strings.Repeat("a", 400)),
+			estimate: 64,
+		},
+		{
+			// The client missed the final event, and it has no usage.
+			name:     "stream, final event without usage, its write fails",
+			stream:   true,
+			body:     accountingCreated + accountingDelta + accountingCompletedNoUsage,
+			okWrites: 2,
+			estimate: 6,
+			settled:  6 - 64,
+		},
+		{
+			name:     "stream, final event without usage, client disconnects after it",
+			stream:   true,
+			body:     accountingCreated + accountingDelta + accountingCompletedNoUsage,
+			estimate: 6,
+			settled:  6 - 64,
+		},
+		{
+			// Usage without token counts settles nothing, like no usage.
+			name:     "stream, final event with zero usage, its write fails",
+			stream:   true,
+			body:     accountingCreated + accountingDelta + accountingCompletedZeroUsage,
+			okWrites: 2,
+			estimate: 6,
+			settled:  6 - 64,
+		},
+		{
+			name:          "stream, final event without usage, no max_output_tokens",
+			stream:        true,
+			body:          accountingCreated + accountingDelta + accountingCompletedNoUsage,
+			okWrites:      2,
+			noOutputLimit: true,
+			estimate:      6,
+			settled:       6 - 1,
+		},
+		{
+			name:     "stream, final event without usage, estimate capped at max_output_tokens",
+			stream:   true,
+			body:     accountingCreated + accountingTextDelta(strings.Repeat("a", 400)) + accountingCompletedNoUsage,
+			okWrites: 2,
 			estimate: 64,
 		},
 		{
@@ -273,7 +328,7 @@ func TestResponsesChargesStreamedOutputWhenClientLeavesBeforeFinalEvent(t *testi
 			}
 			var rec http.ResponseWriter = httptest.NewRecorder()
 			if tt.okWrites > 0 {
-				upstream = sseResponsesProvider(tt.body + accountingCompleted)
+				upstream = sseResponsesProvider(tt.body)
 				rec = &failAfterWritesRecorder{ResponseRecorder: httptest.NewRecorder(), okWrites: tt.okWrites}
 			}
 			e := responsesAccountingAPI(t, upstream, limiter)
@@ -343,6 +398,13 @@ func TestResponsesSettlesWhenClientClosesConnection(t *testing.T) {
 			name:       "after a delta",
 			events:     accountingCreated + accountingDelta,
 			closeAfter: "response.output_text.delta",
+			settled:    6 - 64,
+		},
+		{
+			// No final usage, so the client pays for the "hi" it read.
+			name:       "after a final event without usage",
+			events:     accountingCreated + accountingDelta + accountingCompletedNoUsage,
+			closeAfter: "response.completed",
 			settled:    6 - 64,
 		},
 	}
