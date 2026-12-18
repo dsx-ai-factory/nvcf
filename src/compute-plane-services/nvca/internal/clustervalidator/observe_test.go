@@ -911,6 +911,7 @@ func TestTLSProbe_HandshakeWithNoAnswerIsBounded(t *testing.T) {
 // Changing one must be a deliberate change on both sides.
 func TestLauncherContractStrings(t *testing.T) {
 	assert.Equal(t, "Validator role: ", RoleMarker)
+	assert.Equal(t, "HA mode: ", HAModeMarker)
 	assert.Equal(t, "Check Results:", SummaryStart)
 	assert.Equal(t, "Cluster is ", VerdictLinePrefix)
 	assert.Equal(t, "NVCF-Ready", VerdictReady)
@@ -935,6 +936,7 @@ func TestRun_PartitionHeldRolloutPrintsNoRolloutMarker(t *testing.T) {
 		RollingUpdate: &appsv1.RollingUpdateStatefulSetStrategy{Partition: &partition},
 	}
 	sts.Status.UpdateRevision, sts.Status.UpdatedReplicas = "nats-r2", 1
+	podNamed(objs, "nats-2").Labels[appsv1.ControllerRevisionHashLabelKey] = "nats-r2"
 	objs = append(objs, &storagev1.StorageClass{ObjectMeta: metav1.ObjectMeta{Name: "standard",
 		Annotations: map[string]string{"storageclass.kubernetes.io/is-default-class": "true"}}})
 
