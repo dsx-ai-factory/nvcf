@@ -208,15 +208,20 @@ func (b *boundary) waitForGuard() {
 // the API server gives every ServiceAccount.
 func (b *boundary) as(user string) kubernetes.Interface {
 	b.t.Helper()
+	c, err := kubernetes.NewForConfig(b.configAs(user))
+	b.must(err)
+	return c
+}
+
+// configAs returns a REST config that impersonates a ServiceAccount.
+func (b *boundary) configAs(user string) *rest.Config {
 	parts := strings.Split(user, ":")
 	cfg := rest.CopyConfig(b.cfg)
 	cfg.Impersonate = rest.ImpersonationConfig{
 		UserName: user,
 		Groups:   []string{"system:serviceaccounts", "system:serviceaccounts:" + parts[2], "system:authenticated"},
 	}
-	c, err := kubernetes.NewForConfig(cfg)
-	b.must(err)
-	return c
+	return cfg
 }
 
 func saUser(ns, name string) string { return "system:serviceaccount:" + ns + ":" + name }
@@ -234,13 +239,24 @@ func operatorSubject() rbacv1.Subject {
 func dryRun() metav1.CreateOptions { return metav1.CreateOptions{DryRun: []string{metav1.DryRunAll}} }
 
 // guardDenied reports whether err is a rejection by the namespace guard, as
-// opposed to RBAC or any other error.
+// opposed to RBAC or any other error. A rejection caused by an expression
+// that failed to evaluate does not count: it would pass for any request.
 func guardDenied(err error) bool {
-	return err != nil && apierrors.IsForbidden(err) && strings.Contains(err.Error(), guardName)
+	return err != nil && apierrors.IsForbidden(err) && strings.Contains(err.Error(), guardName) &&
+		!expressionFailed(err)
+}
+
+// expressionFailed reports a policy rejection caused by an expression error,
+// such as a field the object does not have, rather than by a rule.
+func expressionFailed(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "resulted in error")
 }
 
 func allowed(t *testing.T, err error) {
 	t.Helper()
+	if expressionFailed(err) {
+		t.Fatalf("a policy expression failed to evaluate: %v", err)
+	}
 	if err != nil {
 		t.Fatalf("want allowed, got: %v", err)
 	}

@@ -203,13 +203,24 @@ func TestCredentialsAndValidator(t *testing.T) {
 				j := job()
 				j.Spec.Template.Spec.ServiceAccountName = sa
 				_, err := operator.BatchV1().Jobs(operatorNS).Create(ctx, j, dryRun())
-				deniedByGuard(t, err)
+				// Both policies reject it; the API server reports whichever
+				// it evaluates first.
+				if !guardDenied(err) {
+					deniedBy(t, err, jobPinPolicy, sa)
+				}
 			}
 		})
 		t.Run("the account pin holds without the Job policy", func(t *testing.T) {
 			err := b.admin.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings().Delete(ctx, jobPinPolicy,
 				metav1.DeleteOptions{})
 			allowed(t, err)
+			// Wait until the pin no longer applies: a changed image passes.
+			changed := job()
+			changed.Spec.Template.Spec.Containers[0].Image = "registry.invalid/other:1"
+			waitFor(t, func() error {
+				_, err := operator.BatchV1().Jobs(operatorNS).Create(ctx, changed, dryRun())
+				return err
+			})
 			j := job()
 			j.Spec.Template.Spec.ServiceAccountName = cleanupSA
 			_, err = operator.BatchV1().Jobs(operatorNS).Create(ctx, j, dryRun())

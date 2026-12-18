@@ -1739,12 +1739,12 @@ func Test_setupNVCARBAC(t *testing.T) {
 			},
 			{
 				APIGroups: []string{"storage.k8s.io"},
-				Resources: []string{"storageclasses", "volumeattachments"},
+				Resources: []string{"storageclasses"},
 				Verbs:     []string{"get", "list", "watch", "create", "update", "delete", "deletecollection", "patch"},
 			},
 			{
 				APIGroups: []string{"storage.k8s.io"},
-				Resources: []string{"csidrivers"},
+				Resources: []string{"csidrivers", "volumeattachments"},
 				Verbs:     []string{"get", "list", "watch"},
 			},
 			{

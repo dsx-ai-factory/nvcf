@@ -846,3 +846,13 @@ The namespace the agent creates for model cache initialization.
 {{- define "nvcaop.modelCacheNamespace" -}}
 nvca-modelcache-init
 {{- end -}}
+
+{{/*
+CEL for "the agent owns namespace X": the agent may create Secrets in X, which
+only a binding to nvca-namespaced grants, and X is not the operator
+namespace. The argument is the CEL expression that yields X. An authorizer
+error counts as not owned.
+*/}}
+{{- define "nvcaop.guardOwned" -}}
+({{ . }} != variables.operatorNS && {{ . }} != '' && !authorizer.serviceAccount(variables.systemNS, 'nvca').group('').resource('secrets').namespace({{ . }}).check('create').errored() && authorizer.serviceAccount(variables.systemNS, 'nvca').group('').resource('secrets').namespace({{ . }}).check('create').allowed())
+{{- end -}}

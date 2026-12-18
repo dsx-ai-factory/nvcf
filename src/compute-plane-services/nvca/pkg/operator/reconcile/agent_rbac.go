@@ -86,12 +86,14 @@ func buildAgentClusterRoleRules(nb *nvidiaiov1.NVCFBackend, extraTypes []nvcacon
 		},
 		{
 			APIGroups: []string{"storage.k8s.io"},
-			Resources: []string{"storageclasses", "volumeattachments"},
+			Resources: []string{"storageclasses"},
 			Verbs:     crudWithCollectionVerbs,
 		},
+		// The agent only waits for volumes to detach; it never writes
+		// VolumeAttachments.
 		{
 			APIGroups: []string{"storage.k8s.io"},
-			Resources: []string{"csidrivers"},
+			Resources: []string{"csidrivers", "volumeattachments"},
 			Verbs:     readOnlyVerbs,
 		},
 		{

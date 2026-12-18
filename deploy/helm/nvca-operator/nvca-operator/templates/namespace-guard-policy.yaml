@@ -120,6 +120,14 @@ spec:
     expression: >-
       request.resource.group == 'admissionregistration.k8s.io' &&
       request.resource.resource in ['validatingadmissionpolicies', 'validatingadmissionpolicybindings']
+  - name: isPV
+    expression: request.resource.group == '' && request.resource.resource == 'persistentvolumes'
+  - name: isStorageClass
+    expression: request.resource.group == 'storage.k8s.io' && request.resource.resource == 'storageclasses'
+  - name: isNode
+    expression: request.resource.group == '' && request.resource.resource == 'nodes'
+  - name: storageLabel
+    expression: "'nvca.nvcf.nvidia.io/storage-request-namespace'"
   - name: isCRD
     expression: >-
       request.resource.group == 'apiextensions.k8s.io' && request.resource.resource == 'customresourcedefinitions'
@@ -301,19 +309,96 @@ spec:
             (has(oldObject.subjects) ? oldObject.subjects : []))))))
     message: NVCA may only write its own ClusterRoles and ClusterRoleBindings, and may bind the agent role only to the agent.
     reason: Forbidden
+  # Webhook configurations: only the operator, only "nvca", and every webhook
+  # calls the agent's own Service for namespaced objects in namespaces NVCA
+  # owns, so it cannot see or change anything else.
   - expression: >-
-      !variables.isWebhookConfig || (variables.isOperator && variables.name == 'nvca')
-    message: NVCA may only write its own webhook configurations.
+      !variables.isWebhookConfig || (variables.isOperator && variables.name == 'nvca' &&
+        (request.operation == 'DELETE' || !has(object.webhooks) || object.webhooks.all(w,
+          has(w.clientConfig.service) && !has(w.clientConfig.url) &&
+          w.clientConfig.service.namespace == variables.systemNS && w.clientConfig.service.name == 'nvca' &&
+          has(w.namespaceSelector) && (
+            (has(w.namespaceSelector.matchLabels) && variables.witKey in w.namespaceSelector.matchLabels &&
+              w.namespaceSelector.matchLabels[variables.witKey] in ['miniservice', 'pod_spec']) ||
+            (has(w.namespaceSelector.matchExpressions) && w.namespaceSelector.matchExpressions.exists(e,
+              e.key == variables.witKey && e.operator == 'In' && has(e.values) &&
+              e.values.all(v, v in ['miniservice', 'pod_spec'])))) &&
+          has(w.rules) && w.rules.all(r, has(r.scope) && r.scope == 'Namespaced' &&
+            !('*' in r.resources) && !('namespaces' in r.resources) && !('*' in r.apiGroups)))))
+    message: >-
+      NVCA may only write its own webhook configurations, calling the agent for namespaced objects in namespaces it owns.
     reason: Forbidden
   - expression: "!variables.isAdmissionPolicy"
     message: NVCA may not write admission policies.
     reason: Forbidden
   - expression: >-
-      !variables.isCRD || (variables.isOperator && variables.name.endsWith('.nvcf.nvidia.io'))
+      !variables.isCRD || (variables.isOperator && variables.name.endsWith('.nvcf.nvidia.io') &&
+        (request.operation == 'DELETE' || !has(object.spec.conversion) || object.spec.conversion.strategy == 'None'))
     message: NVCA may only write its own CustomResourceDefinitions.
     reason: Forbidden
   - expression: "variables.ns != '' || !(variables.isInstance || variables.isValidator) || variables.isNamespace"
     message: NVCA instance accounts and the cluster validator may not write cluster-scoped resources.
+    reason: Forbidden
+  # PersistentVolumes, agent only. A volume is a CSI volume prebound to a
+  # claim in a namespace the agent owns, and every Secret it references is in
+  # such a namespace, so it can expose neither a host path nor another
+  # namespace's credentials. Changes keep the source; deletes and changes need
+  # the claim's namespace to be owned, or NVCA's storage label, which only an
+  # owned volume can carry, so volumes whose namespace is already gone can be
+  # cleaned up.
+  - expression: >-
+      !variables.isPV || (variables.isAgent && (
+        (request.operation == 'CREATE' && has(object.spec.csi) && has(object.spec.claimRef) &&
+          has(object.spec.claimRef.namespace) &&
+          {{ include "nvcaop.guardOwned" "object.spec.claimRef.namespace" }} &&
+          [has(object.spec.csi.controllerPublishSecretRef) ? object.spec.csi.controllerPublishSecretRef.namespace : '',
+           has(object.spec.csi.nodeStageSecretRef) ? object.spec.csi.nodeStageSecretRef.namespace : '',
+           has(object.spec.csi.nodePublishSecretRef) ? object.spec.csi.nodePublishSecretRef.namespace : '',
+           has(object.spec.csi.controllerExpandSecretRef) ? object.spec.csi.controllerExpandSecretRef.namespace : '',
+           has(object.spec.csi.nodeExpandSecretRef) ? object.spec.csi.nodeExpandSecretRef.namespace : ''
+          ].all(n, n == '' || n == object.spec.claimRef.namespace || n == variables.modelCacheNS)) ||
+        (request.operation in ['UPDATE', 'DELETE'] && (
+          (has(oldObject.spec.claimRef) && has(oldObject.spec.claimRef.namespace) &&
+            {{ include "nvcaop.guardOwned" "oldObject.spec.claimRef.namespace" }}) ||
+          variables.storageLabel in variables.oldLabels) &&
+          (request.operation == 'DELETE' || (
+            has(object.spec.csi) == has(oldObject.spec.csi) &&
+            (!has(object.spec.csi) || object.spec.csi == oldObject.spec.csi) &&
+            !has(object.spec.hostPath) && !has(object.spec.local) && !has(object.spec.nfs))))))
+    message: >-
+      NVCA may only write CSI PersistentVolumes bound to claims, and referencing Secrets, in namespaces it owns.
+    reason: Forbidden
+  # StorageClasses, agent only: the SMB class of a namespace it owns, with no
+  # parameters, and the NVMesh encrypted cache class, whose key Secret is in a
+  # namespace it owns.
+  - expression: >-
+      !variables.isStorageClass || (variables.isAgent && (
+        (request.operation == 'CREATE' && (
+          (object.provisioner == 'smb.csi.k8s.io' && (!has(object.parameters) || object.parameters.size() == 0) &&
+            {{ include "nvcaop.guardOwned" "object.metadata.name" }}) ||
+          (object.provisioner == 'nvmesh-csi.excelero.com' && has(object.parameters) &&
+            object.parameters.all(k, k in ['vpg', 'csi.storage.k8s.io/fstype',
+              'csi.storage.k8s.io/node-stage-secret-name', 'csi.storage.k8s.io/node-stage-secret-namespace']) &&
+            'csi.storage.k8s.io/node-stage-secret-namespace' in object.parameters &&
+            {{ include "nvcaop.guardOwned" "object.parameters['csi.storage.k8s.io/node-stage-secret-namespace']" }}))) ||
+        (request.operation in ['UPDATE', 'DELETE'] && (
+          variables.storageLabel in variables.oldLabels ||
+          (oldObject.provisioner == 'smb.csi.k8s.io' && {{ include "nvcaop.guardOwned" "oldObject.metadata.name" }}) ||
+          (oldObject.provisioner == 'nvmesh-csi.excelero.com' && has(oldObject.parameters) &&
+            'csi.storage.k8s.io/node-stage-secret-namespace' in oldObject.parameters &&
+            {{ include "nvcaop.guardOwned" "oldObject.parameters['csi.storage.k8s.io/node-stage-secret-namespace']" }})))))
+    message: NVCA may only write the SMB and encrypted cache StorageClasses of namespaces it owns.
+    reason: Forbidden
+  # Nodes, agent only: the node updater sets one label.
+  - expression: >-
+      !variables.isNode || (variables.isAgent && request.operation == 'UPDATE' &&
+        object.spec == oldObject.spec &&
+        (has(object.metadata.annotations) ? object.metadata.annotations : {}) ==
+          (has(oldObject.metadata.annotations) ? oldObject.metadata.annotations : {}) &&
+        variables.oldLabels.all(k, k == 'nvca.nvcf.nvidia.io/instance-type' ||
+          (k in variables.newLabels && variables.newLabels[k] == variables.oldLabels[k])) &&
+        variables.newLabels.all(k, k == 'nvca.nvcf.nvidia.io/instance-type' || k in variables.oldLabels))
+    message: NVCA may only change the nvca.nvcf.nvidia.io/instance-type label of a node.
     reason: Forbidden
   # Token Secrets. Kubernetes fills a Secret of this type with a token for the
   # ServiceAccount it names, so creating one would hand out that account's
