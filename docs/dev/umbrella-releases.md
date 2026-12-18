@@ -106,12 +106,58 @@ Preserve the `deploy/stacks/` layout so the self-managed stack can find its
 sibling Observability stack. Select cluster contexts and environment/secrets
 files explicitly, and follow the existing deployment and upgrade order.
 
-The existing `nvcf-cli` remains unchanged. After verification and extraction,
-its `--control-plane-stack` flag can select
-`$bundle_dir/deploy/stacks/self-managed`, and `--compute-plane-stack` can select
-`$bundle_dir/deploy/stacks/nvcf-compute-plane`. Its default sources do not select
-an umbrella combination automatically. The CLI does not verify or report an
-umbrella identity; retain the manifest and digest with the deployment evidence.
+For installation with `nvcf-cli`, use `--control-plane-stack` to select
+`$bundle_dir/deploy/stacks/self-managed`. Use `--compute-plane-stack` to
+select `$bundle_dir/deploy/stacks/nvcf-compute-plane`. The default stack
+sources do not select an umbrella release automatically.
+
+The `self-hosted upgrade preflight` command reads the target version from
+`manifest.json` in `--release-dir` and reports it with the check results.
+Verify the archive separately. Retain the manifest and digest with the
+deployment evidence.
+
+## Maintain upgrade preflight rules
+
+The upgrade guide maintainer writes the rules for each supported path.
+Use the existing documentation review process. The release owner approves
+the rules before publication.
+
+Keep the download in `docs/overview/samples/scripts/`. Use
+`upgrade-preflight-<source>-to-<target>.yaml`. Link the matching file from
+the guide and the CLI reference. Increment `rule_version` when the content
+changes. Check source versions against the released manifests, verify every
+guide anchor and run both preflight phases on the source installation.
+
+For each 1.1.1 upgrade path, specify both `nvca_operator_chart` and
+`nvca_version` in each source. Different agent versions can share a chart.
+For a supported hotfix, add a source with its exact agent version, test the
+combination and obtain release owner approval. Keep the original source.
+
+Keep the published 1.1.1 bundle unchanged. Its guides use a single
+download with `--rules`. Keep downloads that earlier procedures still use.
+
+The CLI reads `upgrade-preflight.yaml` beside the manifest. Use schema 1
+for individual rules. Use schema 2 for a
+[rules index](../overview/cli.md#select-rules-from-the-upgrade-receipt).
+List every supported path relative to the index.
+
+```yaml
+schema_version: 2
+target: "1.1.1"
+paths:
+  - upgrade-preflight/from-1.0.4.yaml
+  - upgrade-preflight/from-1.1.0.yaml
+```
+
+Each path must contain schema 1 rules for the same target. The file name
+must match `sources[].umbrella`. Include the `installed-version` check
+and use the same receipt location in every file. Each Self-Managed version
+must identify exactly one file. Keep approved agent variants for the same
+receipt in that file. Test both phases with the index on each installation.
+
+Both schemas reject unknown fields. Change the schema version before adding
+fields that an older CLI cannot read. A new check ID under `checks` can use
+the existing schema. Older clients report an unsupported check as `unknown`.
 
 ## Qualify and publish
 

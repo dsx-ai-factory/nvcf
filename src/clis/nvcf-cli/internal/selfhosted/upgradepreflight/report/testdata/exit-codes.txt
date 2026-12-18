@@ -1,0 +1,3 @@
+satisfied 0
+unknown 4
+failed and unknown 2

@@ -1,0 +1,15 @@
+load("@rules_go//go:def.bzl", "go_library", "go_test")
+
+go_library(
+    name = "release",
+    srcs = ["release.go"],
+    importpath = "nvcf-cli/internal/selfhosted/upgradepreflight/release",
+    visibility = ["//src/clis/nvcf-cli:__subpackages__"],
+    deps = ["//src/clis/nvcf-cli/internal/selfhosted"],
+)
+
+go_test(
+    name = "release_test",
+    srcs = ["release_test.go"],
+    embed = [":release"],
+)

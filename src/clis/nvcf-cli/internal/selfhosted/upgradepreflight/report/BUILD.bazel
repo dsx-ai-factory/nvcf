@@ -1,0 +1,15 @@
+load("@rules_go//go:def.bzl", "go_library", "go_test")
+
+go_library(
+    name = "report",
+    srcs = ["report.go"],
+    importpath = "nvcf-cli/internal/selfhosted/upgradepreflight/report",
+    visibility = ["//src/clis/nvcf-cli:__subpackages__"],
+)
+
+go_test(
+    name = "report_test",
+    srcs = ["report_test.go"],
+    data = glob(["testdata/**"]),
+    embed = [":report"],
+)

@@ -1,0 +1,40 @@
+load("@rules_go//go:def.bzl", "go_library", "go_test")
+
+go_library(
+    name = "secretinput",
+    srcs = [
+        "echo_darwin.go",
+        "echo_linux.go",
+        "echo_other.go",
+        "echo_windows.go",
+        "secretinput.go",
+    ],
+    importpath = "nvcf-cli/internal/selfhosted/upgradepreflight/secretinput",
+    visibility = ["//src/clis/nvcf-cli:__subpackages__"],
+    deps = [
+        "@org_golang_x_term//:term",
+    ] + select({
+        "@rules_go//go/platform:android": [
+            "@org_golang_x_sys//unix",
+        ],
+        "@rules_go//go/platform:darwin": [
+            "@org_golang_x_sys//unix",
+        ],
+        "@rules_go//go/platform:ios": [
+            "@org_golang_x_sys//unix",
+        ],
+        "@rules_go//go/platform:linux": [
+            "@org_golang_x_sys//unix",
+        ],
+        "@rules_go//go/platform:windows": [
+            "@org_golang_x_sys//windows",
+        ],
+        "//conditions:default": [],
+    }),
+)
+
+go_test(
+    name = "secretinput_test",
+    srcs = ["secretinput_test.go"],
+    embed = [":secretinput"],
+)

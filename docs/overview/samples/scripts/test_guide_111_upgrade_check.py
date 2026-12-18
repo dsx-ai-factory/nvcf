@@ -4,8 +4,10 @@
 
 import re
 import subprocess
+import tempfile
 import textwrap
 import unittest
+from pathlib import Path
 
 from test_recovery_upgrade_check import DOCS, block_containing
 
@@ -159,14 +161,98 @@ class UpgradeGuide111Checks(unittest.TestCase):
                     block = re.search(r"```bash\n(.*?)```", step, re.DOTALL).group(1)
                     self.assertIn("set -euo pipefail", block)
 
-    def test_nats_drain_checks_every_memory_stream_including_replicated_ones(self):
-        for baseline, path in GUIDES.items():
+    def test_preflight_covers_both_phases_and_all_compute_clusters(self):
+        for baseline in GUIDES:
             with self.subTest(baseline=baseline):
-                match = re.search(r"jq -se '(.*?)' \\\n", path.read_text(), re.DOTALL)
-                self.assertIsNotNone(match)
-                # HA modes replicate every memory stream, so a single-replica filter selects nothing.
-                self.assertNotIn("== 1) |", match.group(1))
-                self.assertIn("No memory streams found", match.group(1))
+                text = self.text(baseline)
+                blocks = re.findall(r"```bash\n(.*?)```", text, re.DOTALL)
+                runs = [b for b in blocks if "self-hosted upgrade preflight" in b and "--help" not in b]
+                self.assertEqual(2, len(runs))
+                prepare, window = runs
+                self.assertLess(text.index("--compute-cluster"), text.index(prepare))
+                self.assertLess(text.index(prepare), text.index("function queue status"))
+                self.assertLess(text.index("task list --status RUNNING"), text.index(window))
+                first_apply = next(b for b in blocks if "control_helmfile " in b and re.search(r"\sapply\b", b))
+                self.assertLess(text.index(window), text.index(first_apply))
+                self.assertNotIn("NATS_MONITOR_PORT=", text)
+                self.assertNotIn("check-upgrade-image-moves.py", text)
+                self.assertIn("replicated", text)
+                self.assertIn('"$CLUSTER_NAME=$COMPUTE_KUBECONFIG:$COMPUTE_CONTEXT"', text)
+                self.assertNotIn("helm repo add nvcf-check", text)
+                self.assertIn("docker login", text)
+                if baseline == "1.0.4":
+                    self.assertIn('TMPDIR="$WORKDIR"', prepare)
+                filename = f"upgrade-preflight-{baseline}-to-1.1.1.yaml"
+                self.assertIn(f'filename="{filename}"', text)
+                self.assertIn(f'export PREFLIGHT_RULES="$UPGRADE_SCRIPTS/{filename}"', text)
+                self.assertTrue((DOCS / "overview/samples/scripts" / filename).is_file())
+                for phase, block in (("prepare", prepare), ("window", window)):
+                    # Run the actual examples, with a shell function instead of a cluster.
+                    stub = """set -euo pipefail
+NVCF_CLI=record
+record() { printf '%s\\n' "$@"; }
+PREFLIGHT_COMPUTE=(--compute-cluster "east=/dir one/config" --compute-cluster "west=/other")
+TARGET_BUNDLE="/bundle root"
+PREFLIGHT_RULES="/rules file"
+WORKDIR=/work
+UPGRADE_RECORD=/work
+BACKUP_DIR="/backup dir"
+CONTROL_STACK=/control
+CONTROL_CONTEXT="control cluster"
+COMPUTE_STACK=/compute
+"""
+                    out = subprocess.run(["bash", "-c", stub + block], capture_output=True, text=True, check=True)
+                    args = out.stdout.splitlines()
+                    self.assertEqual(["self-hosted", "upgrade", "preflight"], args[:3])
+                    self.assertEqual(["east=/dir one/config", "west=/other"],
+                                     [args[i+1] for i, arg in enumerate(args) if arg == "--compute-cluster"])
+                    for flag, value in (("--control-plane-context", "control cluster"), ("--phase", phase), ("--release-dir", "/bundle root"),
+                                        ("--rules", "/rules file"), ("--report", f"/work/preflight-{phase}.json")):
+                        self.assertEqual(value, args[args.index(flag)+1])
+                    if phase == "window":
+                        self.assertEqual("/backup dir", args[args.index("--backup-dir")+1])
+
+    def test_preflight_index_setup_in_cli_reference(self):
+        cli = (DOCS / "overview/cli.md").read_text()
+        samples = DOCS / "overview/samples/scripts"
+        index = "upgrade-preflight-index-1.1.1.yaml"
+        self.assertIn(f'filename="{index}"', cli)
+        block = block_containing(DOCS / "overview/cli.md", 'mkdir "$TARGET_BUNDLE/upgrade-preflight"')
+        with tempfile.TemporaryDirectory(prefix="preflight index ") as tmp:
+            bundle = Path(tmp)
+            subprocess.run(["bash", "-euc", 'WORKDIR="$1"\nTARGET_BUNDLE="$2"\n' + block,
+                            "setup", str(samples), str(bundle)], check=True)
+            self.assertEqual((samples / index).read_bytes(), (bundle / "upgrade-preflight.yaml").read_bytes())
+            for baseline in GUIDES:
+                src = samples / f"upgrade-preflight-{baseline}-to-1.1.1.yaml"
+                dest = bundle / "upgrade-preflight" / f"from-{baseline}.yaml"
+                self.assertEqual(src.read_bytes(), dest.read_bytes())
+
+    def test_preflight_troubleshooting_for_both_paths(self):
+        for baseline in GUIDES:
+            with self.subTest(baseline=baseline):
+                text = self.text(baseline)
+                self.assertIn("unlisted NVCA hotfix", text)
+                troubleshooting = section(text, "## Troubleshooting")
+                self.assertIn("--keep-render", troubleshooting)
+                self.assertIn("render-diagnostics.txt", troubleshooting)
+                self.assertIn("control_helmfile template --args=--is-upgrade > /dev/null", troubleshooting)
+                rules = DOCS / "overview/samples/scripts" / f"upgrade-preflight-{baseline}-to-1.1.1.yaml"
+                self.assertRegex(rules.read_text(), r"\n  render:\n    guide: [^\n]+\n    remedy: [^\n]*--keep-render")
+
+    def test_preflight_preserves_the_upgrade_baselines(self):
+        text = self.text("1.0.4")
+        self.assertLess(text.index("identity-before-$CLUSTER_NAME.json"), text.index("--phase prepare"))
+        self.assertLess(text.index("#### Carry your settings into the compute package"), text.index("--phase prepare"))
+        self.assertLess(text.index("--phase prepare"), text.index("nodetool snapshot"))
+        self.assertLess(text.index("nodetool snapshot"), text.index("--phase window"))
+        self.assertIn('select(.id == "migration-ledger-clean" and .status == "satisfied")', text)
+        self.assertIn('> "$BACKUP_DIR/schema-migrations-ledger.txt"', text)
+        text = self.text("1.1.0")
+        self.assertLess(text.index("UPGRADE_RECORD=$(mktemp -d)"), text.index("--phase prepare"))
+        self.assertLess(text.index("jwt-before.json"), text.index("--phase window"))
+        self.assertLess(text.index('.mode = "bridge"'), text.index("--phase window"))
+        self.assertLess(text.index("--phase window"), text.index("name=openbao-server apply"))
 
     def test_a_stalled_rollout_has_a_generic_troubleshooting_fix(self):
         for baseline in GUIDES:
@@ -187,25 +273,13 @@ class UpgradeGuide111Checks(unittest.TestCase):
         self.assertNotIn("apply-hostname-policy", text)
         self.assertNotIn("Refresh the hostname policy", text)
 
-    def test_nats_drain_decision_is_the_same_in_both_guides(self):
-        filters = {}
-        for baseline, path in GUIDES.items():
-            match = re.search(r"jq -se '(.*?)' \\\n", path.read_text(), re.DOTALL)
-            self.assertIsNotNone(match, baseline)
-            filters[baseline] = match.group(1)
-        self.assertEqual(filters["1.0.4"], filters["1.1.0"])
-
-    def test_nats_port_forward_runs_kubectl_directly_in_the_background(self):
-        # A shell function as the background job leaves the kubectl child running after
-        # kill, so the next pod cannot bind the same local port.
-        guides = dict(GUIDES)
-        guides["1.0.1"] = NOTES / "1.0.1-to-1.1.0-upgrade.md"
-        for name, path in guides.items():
-            with self.subTest(guide=name):
-                match = re.search(r"for pod in \$NATS_PODS; do\n\s*\(\n(.*?)forward_pid=\$!", path.read_text(), re.DOTALL)
-                self.assertIsNotNone(match)
-                self.assertIn("kubectl", match.group(1))
-                self.assertNotRegex(match.group(1), r"(?m)^\s*kc\b")
+    def test_legacy_nats_port_forward_runs_kubectl_directly_in_the_background(self):
+        # Only the older path still uses the background port-forward.
+        text = (NOTES / "1.0.1-to-1.1.0-upgrade.md").read_text()
+        match = re.search(r"for pod in \$NATS_PODS; do\n\s*\(\n(.*?)forward_pid=\$!", text, re.DOTALL)
+        self.assertIsNotNone(match)
+        self.assertIn("kubectl", match.group(1))
+        self.assertNotRegex(match.group(1), r"(?m)^\s*kc\b")
 
     def test_receipt_image_default_is_not_the_previous_release_default(self):
         previous = re.search(r"alpine/k8s:(\d+\.\d+\.\d+)`", (NOTES / "1.0.1-to-1.1.0-upgrade.md").read_text())

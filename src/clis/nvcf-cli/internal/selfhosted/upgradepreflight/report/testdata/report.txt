@@ -1,0 +1,40 @@
+Preflight for NVCF 1.1.1, rules 2026-12-03.1, phase window
+Rules: upgrade-preflight.yaml (override: false, sha256:sample)
+Run: 2026-12-03T10:00:00Z to 2026-12-03T10:00:14Z
+Guide: docs/overview/release-notes/1.0.4-to-1.1.1-upgrade.md
+Installed: control-plane Self-Managed 1.0.10 umbrella NVCF 1.0.4
+
+INPUTS
+  SATISFIED  tools  helm 3.21.4, helmfile 1.1.9, helm-diff plugin 3.11.0
+
+CONFIGURATION
+  FAILED  images-match-release  1 image differs from the release
+                                  nvcf-service-oss: the render pulls 1.18.2, NVCF 1.1.1 ships 1.28.4
+                                  what to do: Remove the pin and run the preflight again.
+                                  guide: #carry-your-settings-into-the-new-packages
+
+INSTALLATION
+  UNKNOWN  migration-ledger-clean  no Cassandra administrator password was entered; the ledger was not read
+                                     what to do: Resolve a dirty ledger before you continue.
+                                     guide: #back-up-persistent-state
+
+COMPUTE CLUSTERS
+  SATISFIED  compute-ready [gpu-1]  2 nodes Ready, backend healthy
+
+NOT RUN
+  ha-capacity: highAvailability.mode is none
+
+CONDITIONAL SECTIONS OF THE GUIDE
+  NO     Expand a single-member Cassandra first        highAvailability.mode is none (#expand-a-single-member-cassandra-first)
+  LATER  Replace OpenBao members that are not updated  known only after the apply (#check-the-openbao-pods)
+
+SETTINGS FROM THE OLD ENVIRONMENT FILE
+  NOT CARRIED  nats.cluster.size  was 1, new default 3
+  CHANGED      gateway.replicas   1 -> 2
+  CARRIED PIN  api.image.tag      1.0.7  (version pin: carry only on purpose)
+  1 of 4 overrides are carried unchanged (listed in the JSON report)
+
+NOT CHECKED BY THE PREFLIGHT (do these by hand)
+  - Receipt image pull test on the nodes; it creates a Pod.
+
+Result: 2 satisfied, 1 failed, 1 unknown. Do not start the upgrade.

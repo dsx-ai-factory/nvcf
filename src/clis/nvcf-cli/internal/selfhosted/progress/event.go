@@ -177,6 +177,8 @@ type PlannedPhase struct {
 
 // Final summarizes the orchestrator outcome and surfaces backpressure telemetry.
 type Final struct {
+	Status                string
+	UnknownCount          int
 	Success               bool
 	Cancelled             bool // true if reached via SIGINT/SIGTERM
 	PlanOnly              bool // true when reached via --plan-only short-circuit
@@ -281,6 +283,9 @@ func (CheckStarted) kind() eventKind { return "check_started" }
 // CheckCompleted carries the result of a single check. Severity is graded by
 // severity.Of. HintURL points to remediation docs when set.
 type CheckCompleted struct {
+	Status   string // Three-state upgrade result. Empty on installation checks.
+	Cluster  string
+	Remedy   string
 	Category string
 	ID       string
 	Passed   bool
