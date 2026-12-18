@@ -473,6 +473,46 @@ func TestReconcileNamespaceGuard(t *testing.T) {
 		bc, _ := newGuardCache(t, guard...)
 		require.NoError(t, bc.reconcileNamespaceGuard(ctx, k8sBackend()))
 	})
+
+	// A fresh install: nothing exists yet. The operator creates the system
+	// namespace and binds itself there before anything reads from it.
+	t.Run("fresh install bootstraps the system namespace first", func(t *testing.T) {
+		bc, clientset := newGuardCache(t, guard...)
+		require.NoError(t, bc.reconcileNamespaceGuard(ctx, k8sBackend()))
+		_, err := clientset.CoreV1().Namespaces().Get(ctx, DefaultNVCASystemNamespace, metav1.GetOptions{})
+		require.NoError(t, err)
+		rb, err := clientset.RbacV1().RoleBindings(DefaultNVCASystemNamespace).
+			Get(ctx, k8sutil.NamespacedRoleBindingName, metav1.GetOptions{})
+		require.NoError(t, err)
+		assert.Equal(t, k8sutil.NamespacedRoleName, rb.RoleRef.Name)
+	})
+
+	// An upgrade from a release whose agent ClusterRole granted Secrets and
+	// impersonation everywhere: the old grants go even while the guard is
+	// missing, and provisioning stays withheld.
+	upgradeRole := func() *rbacv1.ClusterRole {
+		return &rbacv1.ClusterRole{
+			ObjectMeta: metav1.ObjectMeta{Name: nvcaoptypes.NVCAModuleName},
+			Rules: []rbacv1.PolicyRule{
+				{APIGroups: []string{""}, Resources: []string{"secrets", "configmaps"}, Verbs: []string{"*"}},
+				{APIGroups: []string{""}, Resources: []string{"serviceaccounts"}, Verbs: []string{"impersonate"}},
+			},
+		}
+	}
+	for name, objects := range map[string][]runtime.Object{
+		"upgrade with the guard":    append([]runtime.Object{upgradeRole()}, guard...),
+		"upgrade without the guard": {upgradeRole(), testNamespaceGuardPolicy()},
+	} {
+		t.Run(name+" removes the old cluster-wide grants", func(t *testing.T) {
+			bc, clientset := newGuardCache(t, objects...)
+			_ = bc.reconcileNamespaceGuard(ctx, k8sBackend())
+			rules := agentClusterRole(t, clientset).Rules
+			assert.False(t, hasLegacyAgentGrants(rules), "old grants still present: %v", rules)
+			_, err := clientset.RbacV1().RoleBindings(DefaultNVCASystemNamespace).
+				Get(ctx, k8sutil.NamespacedRoleBindingName, metav1.GetOptions{})
+			require.NoError(t, err, "the operator must bind itself in the system namespace first")
+		})
+	}
 }
 
 // The namespace guard names the system and requests namespaces literally, so

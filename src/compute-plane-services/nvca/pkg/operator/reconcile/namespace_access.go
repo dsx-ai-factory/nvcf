@@ -234,17 +234,30 @@ func (bc *BackendK8sCache) ensureExistingNamespaceAccess(ctx context.Context, nb
 	return bc.ensureNamespaceAccess(ctx, nb, namespace)
 }
 
-// reconcileNamespaceGuard keeps the agent's namespace provisioning rules in
-// step with the namespace guard: it withdraws them when the guard is missing
-// and restores them when it returns. A guard that cannot be verified is an
-// error, so the NVCFBackend reports it. A transient API error changes
-// nothing and is retried.
+// reconcileNamespaceGuard brings the agent's RBAC to the guarded model and
+// keeps its namespace provisioning in step with the namespace guard. It runs
+// first on every sync, in an order that is safe to retry and to interrupt:
+//
+//  1. Check that the NVCFBackend's namespaces are the ones the guard covers.
+//  2. Create the system namespace if needed and bind the operator and agent
+//     there, which is the operator's only route to the agent's ServiceAccount,
+//     ConfigMaps, and Secrets.
+//  3. Replace an agent ClusterRole that still carries the old cluster-wide
+//     grants, whether or not the guard is in place.
+//  4. Grant namespace provisioning only while the guard is enforced, and
+//     withdraw it when the guard goes missing.
+//
+// A guard that cannot be verified is an error, so the NVCFBackend reports it.
+// A transient API error changes nothing and is retried.
 func (bc *BackendK8sCache) reconcileNamespaceGuard(ctx context.Context, nb *nvidiaiov1.NVCFBackend) error {
 	if !strings.EqualFold(getBackendType(nb), DefaultBackendTypeK8s) {
 		return nil
 	}
 	if err := bc.checkGuardedNamespaces(ctx, nb); err != nil {
 		return err
+	}
+	if err := bc.setupSystemNamespace(ctx, nb); err != nil {
+		return fmt.Errorf("bootstrap the system namespace: %w", err)
 	}
 	guardErr := bc.verifyNamespaceGuard(ctx)
 	if guardErr != nil && k8sutil.IsTransientK8sError(guardErr) {
@@ -258,13 +271,34 @@ func (bc *BackendK8sCache) reconcileNamespaceGuard(ctx context.Context, nb *nvid
 	if err != nil {
 		return fmt.Errorf("get agent ClusterRole: %w", err)
 	}
-	if hasNamespaceProvisioning(cr.Rules) != (guardErr == nil) {
-		return bc.setupNVCARBAC(ctx, nb)
+	if hasLegacyAgentGrants(cr.Rules) || hasNamespaceProvisioning(cr.Rules) != (guardErr == nil) {
+		if err := bc.setupNVCARBAC(ctx, nb); err != nil {
+			return err
+		}
 	}
 	if guardErr != nil {
 		return fmt.Errorf("agent cannot create namespaces until the namespace guard is in place: %w", guardErr)
 	}
 	return nil
+}
+
+// hasLegacyAgentGrants reports whether an agent ClusterRole still carries a
+// grant the guarded model removed: Secret or ConfigMap access, or
+// impersonation, cluster-wide. Such a role comes from an earlier release.
+func hasLegacyAgentGrants(rules []rbacv1.PolicyRule) bool {
+	for _, r := range rules {
+		for _, res := range r.Resources {
+			if res == "secrets" || res == "configmaps" || res == "*" {
+				return true
+			}
+		}
+		for _, v := range r.Verbs {
+			if v == "impersonate" || v == "*" {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func hasNamespaceProvisioning(rules []rbacv1.PolicyRule) bool {
