@@ -22,6 +22,8 @@ import static com.nvidia.apikeys.TestData.CREATE_KEY_REQUEST_VO;
 import static com.nvidia.apikeys.TestData.KEY_OWNER_VO_1;
 import static com.nvidia.apikeys.TestData.KEY_VO_1;
 import static com.nvidia.apikeys.TestData.TEST_TIME;
+import static com.nvidia.apikeys.scheduler.MultiTenantApiKeysMigrationTask.COMPLETION_MARKER_TABLE_NAME;
+import static com.nvidia.apikeys.scheduler.MultiTenantApiKeysMigrationTask.COMPLETION_MARKER_RECORD_KEY;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import com.datastax.oss.driver.api.core.CqlSession;
@@ -30,6 +32,7 @@ import com.nvidia.apikeys.config.IntegrationTestConfiguration;
 import com.nvidia.apikeys.config.NakProperties;
 import com.nvidia.apikeys.persistance.dao.KeysDao;
 import com.nvidia.apikeys.persistance.dao.OwnerStatusByAccountDao;
+import com.nvidia.apikeys.persistance.dao.RowUpdateLockDao;
 import com.nvidia.apikeys.persistance.models.KeyByOwnerAndAccountAndServiceModel;
 import com.nvidia.apikeys.persistance.repositories.KeyByOwnerAndAccountAndServiceRepository;
 import com.nvidia.apikeys.persistance.repositories.OwnerStatusByAccountRepository;
@@ -40,6 +43,8 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.resttestclient.autoconfigure.AutoConfigureTestRestTemplate;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -68,6 +73,8 @@ class OwnerStatusWritesIntegrationTest {
     private CqlSession session;
     @Autowired
     private NakProperties properties;
+    @Autowired
+    private RowUpdateLockDao markers;
 
     @BeforeEach
     void freezeClock() {
@@ -77,6 +84,26 @@ class OwnerStatusWritesIntegrationTest {
     @AfterEach
     void resetClock() {
         TestClock.resetToDefaults();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void v1KeyCreateKeepsStatusInConfiguredAccountWhenKeyBelongsToAnotherAccount(boolean completed) {
+        if (completed) {
+            markers.markCompleted(COMPLETION_MARKER_TABLE_NAME, COMPLETION_MARKER_RECORD_KEY, TEST_TIME);
+        }
+        var key = KEY_VO_1.toBuilder().ncaId("other-account").ncaIdInDetails("other-account").build();
+        var owner = KEY_OWNER_VO_1.toBuilder().ownerStatus(KeyOwnerStatus.SUSPENDED).build();
+
+        keysDao.create(key, owner);
+
+        assertThat(accountRepository.findByNcaIdAndOwnerTypeAndOwnerId(
+                "other-account", owner.getOwnerType(), owner.getOwnerId())).hasSize(1);
+        assertThat(keysDao.getKeyOwner(owner.getOwnerType(), owner.getOwnerId())).get()
+                .satisfies(stored -> assertThat(stored.getOwnerStatus()).isEqualTo(KeyOwnerStatus.SUSPENDED));
+        assertThat(ownerStatusRepository.findByNcaIdAndOwnerTypeAndOwnerId(
+                properties.getNcaId(), owner.getOwnerType(), owner.getOwnerId())).get()
+                .satisfies(stored -> assertThat(stored.getOwnerStatus()).isEqualTo(KeyOwnerStatus.SUSPENDED));
     }
 
     @Test

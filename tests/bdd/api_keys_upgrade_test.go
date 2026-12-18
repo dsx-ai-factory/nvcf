@@ -123,7 +123,7 @@ func runAPIKeysUpgradeWiring(t *testing.T, imageChanges bool) apiKeysUpgradeWiri
 				return harness.Result{Stdout: " key_id\n--------\n\n(0 rows)\n"}, true
 			}
 			return harness.Result{Stderr: "InvalidRequest: table keys_by_owner_and_account_and_service does not exist"}, true
-		case strings.Contains(command, "keys_by_account_index_copy"):
+		case strings.Contains(command, "multi_tenant_api_keys_migration"):
 			if upgraded {
 				return harness.Result{Stdout: " record_key\n------------\n   completed\n\n(1 rows)\n"}, true
 			}
@@ -192,7 +192,7 @@ func TestAPIKeysUpgradeFailsWhenTheImageDoesNotChange(t *testing.T) {
 	}
 	completionChecks := 0
 	for _, command := range run.runner.runs {
-		if strings.Contains(command, "keys_by_account_index_copy") {
+		if strings.Contains(command, "multi_tenant_api_keys_migration") {
 			completionChecks++
 		}
 	}

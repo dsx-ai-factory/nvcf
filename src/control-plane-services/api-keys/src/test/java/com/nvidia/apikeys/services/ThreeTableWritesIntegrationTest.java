@@ -140,16 +140,16 @@ class ThreeTableWritesIntegrationTest {
     }
 
     @Test
-    void keyWriteUsesTheResolvedAccountForOwnerStatus() {
+    void keyWriteUsesTheConfiguredAccountForOwnerStatus() {
         var ncaId = "assigned-account";
         var key = KEY_VO_1.toBuilder().ncaId(ncaId).ncaIdInDetails(ncaId).build();
 
         keysDao.create(key, KEY_OWNER_VO_1);
 
         assertThat(ownerStatusRepository.findByNcaIdAndOwnerTypeAndOwnerId(
-                ncaId, key.getOwnerType(), key.getOwnerId())).get()
+                properties.getNcaId(), key.getOwnerType(), key.getOwnerId())).get()
                 .satisfies(status -> {
-                    assertThat(status.getNcaId()).isEqualTo(ncaId);
+                    assertThat(status.getNcaId()).isEqualTo(properties.getNcaId());
                     assertThat(status.getOwnerStatus()).isEqualTo(KEY_OWNER_VO_1.getOwnerStatus());
                 });
     }

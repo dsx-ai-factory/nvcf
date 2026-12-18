@@ -15,6 +15,9 @@ and do not start the upgrade until you have read every warning on this page.
 - Every key is stored with the ID of the account it belongs to. Existing keys
   are assigned the account ID configured for API Keys, once, during the
   upgrade.
+- Owner statuses are copied into `owner_status_by_account`, including owners
+  without keys. Key indexing and owner-status backfill share one completion
+  record.
 - New keys use the service IDs `cloud-functions`, `cloud-tasks` and
   `event-ledger`. Keys created before the upgrade keep the old IDs
   (`nvidia-cloud-functions-ncp-service-id-aketm`,
@@ -104,10 +107,17 @@ kubectl -n api-keys get pods \
 Every API Keys pod must show the new image. Keys created through a pod left
 over from the old version can be missing from key lists.
 
-## Wait for the key copy to finish
+<a id="wait-for-the-key-copy-to-finish" />
 
-After the new pods start, API Keys migrates your existing keys. By default
-this begins 30 minutes after startup, and it records when it is complete.
+## Wait for the multi-tenant API Keys migration
+
+After the new pods start, API Keys migrates existing keys and owner statuses.
+Legacy owner status is copied to the configured `NVCF_NCA_ID`, which v1 uses
+for owner-status reads and writes. Keys retain their resolved account IDs.
+By default this begins 30 minutes after startup, and it records when both are
+complete. The earlier `keys_by_account_index_copy` record only covered key
+indexing and does not satisfy this migration.
+
 Define a helper that runs one CQL statement. It passes the Cassandra password
 over stdin, so it stays out of the cluster audit log. Then check for the
 completion record:
@@ -119,7 +129,7 @@ cql() {
     | kubectl -n cassandra-system exec -i cassandra-0 -c cassandra -- \
       sh -c '/opt/cassandra/bin/cqlsh -u cassandra -p "$(cat)" localhost -e "$0"' "$1"
 }
-cql "SELECT record_key FROM api_keys_api.row_update_lock WHERE table_name = 'keys_by_account_index_copy' AND record_key = 'completed';"
+cql "SELECT record_key FROM api_keys_api.row_update_lock WHERE table_name = 'multi_tenant_api_keys_migration' AND record_key = 'completed';"
 ```
 
 The upgrade is complete when the output ends with `(1 rows)`. If it shows
@@ -140,20 +150,22 @@ management endpoints stay unavailable. Do not upgrade to the next API Keys
 release until the check above shows `(1 rows)`.
 </Warning>
 
-### Run the key migration again
+<a id="run-the-key-migration-again" />
 
-The migration keeps checking for new keys on a regular schedule after it
-completes. To switch key lists and lookups back to the data from before the
-upgrade and have the migration verify its work again, delete the completion
-record:
+### Run the migration again
+
+The migration keeps checking keys and owner statuses on a regular schedule
+after it completes. To switch key lists, lookups and owner-status reads back
+to the legacy data and have the migration verify its work again, delete the
+completion record:
 
 ```sh
-cql "DELETE FROM api_keys_api.row_update_lock WHERE table_name = 'keys_by_account_index_copy' AND record_key = 'completed';"
+cql "DELETE FROM api_keys_api.row_update_lock WHERE table_name = 'multi_tenant_api_keys_migration' AND record_key = 'completed';"
 ```
 
-Key lists and lookups go back to the data from before the upgrade until the
-migration finishes again. Check for the completion record as shown above and
-wait for `(1 rows)`.
+Key lists, lookups and owner-status reads use the legacy data until the
+migration finishes again. Check for the completion record as shown above
+and wait for `(1 rows)`.
 
 <Warning>
 Delete the completion record only while every API Keys pod runs this release.
