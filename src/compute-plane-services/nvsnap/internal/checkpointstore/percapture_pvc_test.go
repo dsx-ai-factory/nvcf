@@ -33,9 +33,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"net/url"
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/sirupsen/logrus"
@@ -933,4 +936,166 @@ func TestPromoteRecordsClaimUIDsBeforeBinding(t *testing.T) {
 			t.Errorf("missing claim identity for %s: %+v", name, got.Data)
 		}
 	}
+}
+
+// A failed receipt must be retried while the CREATE response proves the
+// claim's UID. A later AlreadyExists could be a tenant's replacement.
+func TestClaimReceiptRetriesBeforeReturning(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const source, dest = "source", "dest"
+		ctx := t.Context()
+		b := newTestBackend(t)
+		b.applyDefaults()
+		k := b.KubeClient.(*kubefake.Clientset)
+		assignCreatedClaimUIDs(k)
+		creates, updates := 0, 0
+		k.PrependReactor("create", "configmaps", func(k8stesting.Action) (bool, runtime.Object, error) {
+			creates++
+			if creates == 1 {
+				return true, nil, apierrors.NewServiceUnavailable("receipt unavailable")
+			}
+			return false, nil, nil
+		})
+		k.PrependReactor("update", "configmaps", func(a k8stesting.Action) (bool, runtime.Object, error) {
+			updates++
+			if updates == 1 {
+				return true, nil, apierrors.NewConflict(a.GetResource().GroupResource(), "receipt", errors.New("stale version"))
+			}
+			if updates == 2 {
+				// The API server committed the reader receipt but the reply was lost.
+				if err := k.Tracker().Update(a.GetResource(), a.(k8stesting.UpdateAction).GetObject(), a.GetNamespace()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			return true, nil, apierrors.NewTimeoutError("lost update reply", 0)
+		})
+		short := ShortHash(xnsHash)
+		writer, reader := "rwx-"+short, "rox-"+short
+		if _, err := b.createRWXPVC(ctx, source, writer, xnsHash, 1<<30); err != nil {
+			t.Fatal(err)
+		}
+		p := b.Promoter.(*SnapshotClonePromoter)
+		if err := p.createROXFromSnapshot(ctx, dest, xnsHash, reader, "snap-"+short, resource.MustParse("1Gi"), source); err != nil {
+			t.Fatal(err)
+		}
+		// Retrying the promote now hits AlreadyExists and needs no new receipt.
+		if _, err := b.createRWXPVC(ctx, source, writer, xnsHash, 1<<30); err != nil {
+			t.Fatal(err)
+		}
+		record, err := CaptureClaimRecord(ctx, k, b.Namespace, xnsHash, source)
+		if err != nil || record == nil || record.Data["uid-uid-"+writer] != source+"/"+writer || record.Data["uid-uid-"+reader] != dest+"/"+reader {
+			t.Fatalf("missing original claim UIDs: %+v, err %v", record, err)
+		}
+		if creates != 2 || updates != 2 {
+			t.Fatalf("receipt writes = %d creates, %d updates, want 2, 2", creates, updates)
+		}
+	})
+}
+
+// A dropped connection does not tell us whether the API received the
+// receipt. Read it back before retrying with the original PVC UID.
+func TestClaimReceiptEOF(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		committed  bool
+		wantWrites int
+	}{
+		{"before commit", false, 2},
+		{"lost reply", true, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				b := newTestBackend(t)
+				k := b.KubeClient.(*kubefake.Clientset)
+				assignCreatedClaimUIDs(k)
+				writes := 0
+				k.PrependReactor("*", "configmaps", func(a k8stesting.Action) (bool, runtime.Object, error) {
+					if a.GetVerb() == "create" || a.GetVerb() == "update" {
+						writes++
+					}
+					if a.GetVerb() == "create" && writes == 1 {
+						if tc.committed {
+							if err := k.Tracker().Create(a.GetResource(), a.(k8stesting.CreateAction).GetObject(), a.GetNamespace()); err != nil {
+								t.Fatal(err)
+							}
+						}
+						return true, nil, &url.Error{Op: "Post", URL: "/api/v1/namespaces/" + b.Namespace + "/configmaps", Err: io.EOF}
+					}
+					return false, nil, nil
+				})
+				name := "rwx-" + ShortHash(xnsHash)
+				claim, err := b.createRWXPVC(t.Context(), "source", name, xnsHash, 1<<30)
+				if err != nil {
+					t.Fatal(err)
+				}
+				record, err := CaptureClaimRecord(t.Context(), k, b.Namespace, xnsHash, "source")
+				if err != nil || record == nil || record.Data["uid-"+string(claim.UID)] != "source/"+name || writes != tc.wantWrites {
+					t.Fatalf("writes=%d want=%d receipt=%+v err=%v", writes, tc.wantWrites, record, err)
+				}
+			})
+		})
+	}
+}
+
+func TestClaimReceiptNeverRecordsReplacement(t *testing.T) {
+	const ns = "workload"
+	ctx := t.Context()
+	b := newTestBackend(t)
+	b.applyDefaults()
+	k := b.KubeClient.(*kubefake.Clientset)
+	assignCreatedClaimUIDs(k)
+	name := "rwx-" + ShortHash(xnsHash)
+	claims := k.CoreV1().PersistentVolumeClaims(ns)
+	denied := true
+	k.PrependReactor("create", "configmaps", func(a k8stesting.Action) (bool, runtime.Object, error) {
+		if denied {
+			denied = false
+			return true, nil, apierrors.NewForbidden(a.GetResource().GroupResource(), "receipt", errors.New("denied"))
+		}
+		return false, nil, nil
+	})
+	if _, err := b.createRWXPVC(ctx, ns, name, xnsHash, 1<<30); !apierrors.IsForbidden(err) {
+		t.Fatalf("expected receipt error, got %v", err)
+	}
+	replacement, err := claims.Get(ctx, name, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := claims.Delete(ctx, name, metav1.DeleteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	replacement.UID = "tenant-uid"
+	if _, err := claims.Create(ctx, replacement, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	// Even if the writer accepts identical metadata on retry, it cannot
+	// issue a receipt authorizing reclamation of the replacement's PV.
+	if got, err := b.createRWXPVC(ctx, ns, name, xnsHash, 1<<30); err == nil && got.UID != replacement.UID {
+		t.Fatalf("unexpected writer UID %s", got.UID)
+	}
+	if record, err := CaptureClaimRecord(ctx, k, b.Namespace, xnsHash, ns); err != nil || record != nil {
+		t.Fatalf("AlreadyExists granted ownership: %+v, err %v", record, err)
+	}
+	if c, err := claims.Get(ctx, name, metav1.GetOptions{}); err != nil || c.UID != replacement.UID {
+		t.Fatalf("replacement removed: %+v, err %v", c, err)
+	}
+}
+
+func TestClaimReceiptRespectsThrottleAndCancellation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := newTestBackend(t)
+		k := b.KubeClient.(*kubefake.Clientset)
+		assignCreatedClaimUIDs(k)
+		writes := 0
+		k.PrependReactor("create", "configmaps", func(k8stesting.Action) (bool, runtime.Object, error) {
+			writes++
+			return true, nil, apierrors.NewTooManyRequests("busy", 3)
+		})
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		_, err := b.createRWXPVC(ctx, "source", "rwx-"+ShortHash(xnsHash), xnsHash, 1<<30)
+		if !errors.Is(err, context.DeadlineExceeded) || writes != 1 {
+			t.Fatalf("receipt retried before Retry-After or ignored deadline: %d writes, err %v", writes, err)
+		}
+	})
 }

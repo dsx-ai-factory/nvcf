@@ -14,12 +14,16 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/util/retry"
+
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/nscapture"
 )
 
 // ErrScopeConflict means that an existing capture belongs to another namespace identity.
@@ -158,7 +162,7 @@ func recordCreatedClaim(ctx context.Context, kube kubernetes.Interface, systemNS
 	key := "uid-" + string(c.UID)
 	name := c.Namespace + "/" + c.Name
 	cms := kube.CoreV1().ConfigMaps(systemNS)
-	return retry.OnError(retry.DefaultRetry, func(err error) bool { return apierrors.IsConflict(err) || apierrors.IsAlreadyExists(err) }, func() error {
+	write := func(ctx context.Context) error {
 		cm, err := CaptureClaimRecord(ctx, kube, systemNS, hash, sourceNS)
 		if err != nil {
 			return err
@@ -170,11 +174,46 @@ func recordCreatedClaim(ctx context.Context, kube kubernetes.Interface, systemNS
 			}, metav1.CreateOptions{})
 			return err
 		}
-		if prior, ok := cm.Data[key]; ok && prior != name {
-			return fmt.Errorf("claim UID %s already recorded for another claim", c.UID)
+		if prior, ok := cm.Data[key]; ok {
+			if prior != name {
+				return fmt.Errorf("claim UID %s already recorded for another claim", c.UID)
+			}
+			return nil // The previous write committed but its reply was lost.
 		}
 		cm.Data[key] = name
 		_, err = cms.Update(ctx, cm, metav1.UpdateOptions{})
 		return err
-	})
+	}
+
+	// Retry here while we still have the original UID. Never delete on
+	// failure: a consumer or provisioner may already be using the claim.
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	conflicts, transient := retry.DefaultRetry, claimRetryBackoff
+	for attempt := 1; ; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		err := write(ctx)
+		if err == nil || attempt >= retry.DefaultRetry.Steps {
+			return err
+		}
+		var delay time.Duration
+		switch {
+		case apierrors.IsConflict(err), apierrors.IsAlreadyExists(err):
+			delay = conflicts.Step()
+		case nscapture.TransientAPIError(err), errors.Is(err, io.EOF):
+			delay = transient.Step()
+		default:
+			return err
+		}
+		if seconds, ok := apierrors.SuggestsClientDelay(err); ok {
+			delay = max(delay, time.Duration(seconds)*time.Second)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(delay):
+		}
+	}
 }
