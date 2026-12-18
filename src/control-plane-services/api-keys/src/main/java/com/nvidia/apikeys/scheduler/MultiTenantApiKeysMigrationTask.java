@@ -79,7 +79,7 @@ public class MultiTenantApiKeysMigrationTask {
     private static final String RUNS_METRIC = "nvcf_api_keys_keys_by_account_index_copy_runs_total";
     private static final String COMPLETED_METRIC = "nvcf_api_keys_keys_by_account_index_copy_completed";
     private static final String OWNER_STATUS_METRIC = "nvcf_api_keys_owner_status_by_account_copy_total";
-    private static final Set<String> STATUS_RESULTS = Set.of("copied", "already_copied", "retry", "failed");
+    private static final Set<String> STATUS_RESULTS = Set.of("copied", "already_copied", "skipped", "retry", "failed");
     private static final Set<String> RESULTS = Set.of("copied", "already_copied", "skipped", "unmapped",
             "conflict", "retry", "orphan", "failed");
     private static final Set<String> OUTCOMES = Set.of("clean", "changed", "failed", "interrupted");
@@ -252,9 +252,13 @@ public class MultiTenantApiKeysMigrationTask {
     private void copyOwnerStatus(TimedRow<KeyByOwnerAndServiceModel> source, String ncaId, Summary summary) {
         var owner = source.model();
         try {
+            if (owner.getOwnerStatus() == null) {
+                recordOwnerStatus(summary, "skipped", false);
+                return;
+            }
             var timestamp = source.writeTimes().get(KeyByOwnerAndServiceModel.COLUMN_OWNER_STATUS);
-            if (owner.getOwnerStatus() == null || timestamp == null) {
-                throw new IllegalStateException("Legacy owner status or its write timestamp is missing");
+            if (timestamp == null) {
+                throw new IllegalStateException("Legacy owner status write timestamp is missing");
             }
             var updatedAt = owner.getOwnerStatusUpdatedAt();
             if (updatedAt == null) {

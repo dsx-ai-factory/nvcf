@@ -391,8 +391,28 @@ class MultiTenantApiKeysMigrationTaskTest {
     }
 
     @Test
-    void missingLegacyStatusDoesNotBecomeActiveOrAllowCompletion() {
+    void nullLegacyStatusIsSkippedAndAllowsCompletionWithoutChangingDestinationStatus() {
         statusPage(null);
+        when(markers.markCompleted(anyString(), anyString(), any())).thenAnswer(invocation -> {
+            completed.set(true);
+            return true;
+        });
+
+        task.runUnchecked(() -> { });
+
+        assertThat(statusResult("skipped")).isEqualTo(2);
+        assertThat(statusResult("failed")).isZero();
+        verify(dao, never()).copyOwnerStatus(any(), anyLong());
+        verify(markers).markCompleted("multi_tenant_api_keys_migration", "completed", TEST_TIME);
+        assertThat(registry.get("nvcf_api_keys_keys_by_account_index_copy_completed").gauge().value()).isEqualTo(1);
+    }
+
+    @Test
+    void nonNullLegacyStatusWithoutWriteTimestampBlocksCompletion() {
+        var model = KeyByOwnerAndServiceModel.builder().ownerType(KeyOwnerType.USER)
+                .ownerId("owner").ownerStatus(KeyOwnerStatus.SUSPENDED).build();
+        when(dao.ownerPage(null, 500)).thenReturn(new Page<>(List.of(new TimedRow<>(model, 0)), null));
+        when(dao.accountPage(null, 500)).thenReturn(new Page<>(List.of(), null));
 
         task.runUnchecked(() -> { });
 
@@ -417,7 +437,7 @@ class MultiTenantApiKeysMigrationTaskTest {
         var model = KeyByOwnerAndServiceModel.builder().ownerType(KeyOwnerType.USER)
                 .ownerId("owner").ownerStatus(status).build();
         when(dao.ownerPage(null, 500)).thenReturn(new Page<>(List.of(
-                new TimedRow<>(model, 0, Map.of("owner_status", 123L))), null));
+                new TimedRow<>(model, 0, status == null ? Map.of() : Map.of("owner_status", 123L))), null));
         when(dao.accountPage(null, 500)).thenReturn(new Page<>(List.of(), null));
     }
 
