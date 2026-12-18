@@ -470,7 +470,7 @@ selfManaged:
   revalServiceURL: ""
   ## @param selfManaged.revalServiceHostHeaderOverride Optional Host header override for selfManaged.revalServiceURL.
   revalServiceHostHeaderOverride: ""
-  ## @param selfManaged.natsURL (REQUIRED for self-managed clusters) URL of the NATS service. Set the endpoint generated during cluster registration.
+  ## @param selfManaged.natsURL (REQUIRED for self-managed clusters) URL of the NATS service. Set the endpoint generated during cluster registration. Use one URL that load-balances across the NATS servers.
   natsURL: ""
   ## @param selfManaged.natsHostOverride Optional TLS SNI host override for selfManaged.natsURL when using a tls or wss NATS URL.
   natsHostOverride: ""

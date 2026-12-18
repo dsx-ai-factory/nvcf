@@ -24,7 +24,9 @@ import (
 	"errors"
 	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/nats-io/nats.go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -140,9 +142,13 @@ func TestNewClientWithTokenFetcher_NatsUnreachable(t *testing.T) {
 	DefaultNATSURL = "nats://127.0.0.1:1" // unreachable
 	defer func() { DefaultNATSURL = origURL }()
 
-	_, err := NewClientWithTokenFetcher(context.Background(), "cluster",
+	// Startup retries an unreachable server, so bound the wait with the context.
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+	_, err := NewClientWithTokenFetcher(ctx, "cluster",
 		&staticTokenFetcher{token: "my-jwt"})
-	require.Error(t, err)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.ErrorIs(t, err, nats.ErrNoServers)
 }
 
 func TestFetcherHappyPath_ProducesValidEnvelope(t *testing.T) {
