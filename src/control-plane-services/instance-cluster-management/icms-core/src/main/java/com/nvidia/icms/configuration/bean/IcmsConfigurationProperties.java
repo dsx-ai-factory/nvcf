@@ -147,6 +147,8 @@ public class IcmsConfigurationProperties {
     // Feature flag to enable request state transition from OPEN to ACTIVE when first instance is created
     private boolean requestStateTransitionToActiveEnabled;
 
+    private boolean requestStatusUpdateClusterValidationEnabled = true;
+
     private boolean gpuUsageTaskSecureRandomEnabled;
 
     private boolean includeCustomPublicClustersInAccountInfoApis;
