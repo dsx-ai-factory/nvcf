@@ -94,6 +94,74 @@ NVCF_E2E=1 go test -tags=e2e -v -run TestT1 ./test/e2e/...           # Just T1
 NVCF_E2E=1 go test -tags=e2e -v -run 'TestT[123]' ./test/e2e/...     # T1-T3
 ```
 
+## Upgrade preflight
+
+### Create a disposable installation
+
+Run the following case from the repository root on a Linux host with
+Docker, k3d, kubectl, Go, Make, rsync, jq, yq v4, Helm, helm-diff and Helmfile.
+Use the versions in the target rules. Run once for each source (1.0.4 and
+1.1.0) with the matching rules and an extracted 1.1.1 target bundle. The source bundle must contain the local control and compute
+environment overrides and the control plane secrets file for the named
+environment. Use overrides only. Select local storage, local Gateway API
+listeners, disabled observability and three OpenBao members. Use one
+Cassandra member on 1.0.4. For 1.1.0, retain the source HA mode and
+its Cassandra sizing. Configure registry and chart access before running the test.
+
+```bash
+export NVCF_E2E=1
+export SOURCE_VERSION=1.0.4  # Repeat with 1.1.0 and unused ports.
+export PREFLIGHT_SOURCE_DIR="/secure/releases/$SOURCE_VERSION"
+export PREFLIGHT_SOURCE_ENV=local
+export PREFLIGHT_RELEASE_DIR=/secure/releases/1.1.1
+export PREFLIGHT_RULES="$PWD/docs/overview/samples/scripts/upgrade-preflight-${SOURCE_VERSION}-to-1.1.1.yaml"
+export HELM_PLUGINS="$(helm env HELM_PLUGINS)"
+read-password | bash src/clis/nvcf-cli/test/e2e/upgrade-preflight-k3d.sh
+```
+
+Replace `read-password` with a command that supplies the source Cassandra
+administrator password. Set `DOCKER_CONFIG_FILE` to a registry configuration
+for the fixture only. The default is `$HOME/.docker/config.json`. Set
+`PREFLIGHT_PRELOAD_FILE` to a file with one cached image reference per
+line if the nodes cannot pull public images. The loopback ports default to
+38080, 38443 and 40081. Override them with `PREFLIGHT_HTTP_PORT`,
+`PREFLIGHT_HTTPS_PORT` and `PREFLIGHT_GRPC_PORT`.
+
+The script creates one cluster and installs the source stacks. It registers
+the compute plane, copies the overrides to a private target bundle and sets
+HA mode to `preferred` only for 1.0.4. For 1.1.0, it selects the OpenBao
+bridge after preparation. It runs `prepare` with the explicit rules, takes
+backups and waits for the memory streams to drain. It stages a private
+bundle with the two-path rules index. The regression suite checks automatic
+selection in both phases against the known source release. It never
+applies the target stacks. The script prints the cluster name and private
+directory. It retains both for diagnosis. Protect the directory because it
+contains credentials and backups. After review, delete the named test
+cluster with `k3d cluster delete <name>` and remove its private directory.
+
+### Check an existing installation
+
+Use a disposable k3d installation at the supported source version. Prepare the
+target bundle, take backups and drain work as described in the upgrade guide.
+Export the session variables from the
+[CLI reference](../../../../../docs/overview/cli.md). Set `PREFLIGHT_RELEASE_DIR`
+to the extracted bundle and `PREFLIGHT_RULES` to the downloaded rules for
+a release without bundled rules. To test an index, unset `PREFLIGHT_RULES`
+and set `PREFLIGHT_EXPECTED_SOURCE` to the installed NVCF version.
+
+From `src/clis/nvcf-cli`, run only the preflight test. It uses the installed
+stack and checks both phases. The failure cases use empty local directories,
+a missing password and an invalid password. The test reads one password from
+standard input. Replace `read-password` with your secret manager command.
+
+```bash
+out=$(mktemp -d)
+go build -o "$out/nvcf-cli" .
+go test -tags=e2e -c -o "$out/preflight.test" ./test/e2e
+read-password | NVCF_BIN="$out/nvcf-cli" NVCF_E2E=1 \
+  "$out/preflight.test" -test.run '^TestUpgradePreflight$' -test.timeout 30m -test.v
+```
+
 ## Release gate
 
 Per REQ-4.6: a release is blocked if any of T1-T7 fail. Run before tagging
