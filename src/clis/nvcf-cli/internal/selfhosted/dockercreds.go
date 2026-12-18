@@ -228,6 +228,11 @@ func (rc *RegistryCredentials) settlement(registry, repo string) *scopeSettlemen
 // scope. A var so tests can shorten it.
 var credentialSettleTimeout = registryProbeTimeout
 
+// localCredentialReadTimeout bounds the read that decides whether a loopback
+// registry is probed, as registryProbeTimeout bounds the probe. A var so
+// tests can shorten it.
+var localCredentialReadTimeout = registryProbeTimeout
+
 // settleScope decides between a docker login and the NGC key behind it for
 // repo, asking /v2/ for the challenge when the caller has none. Only a 401
 // says the login is rejected. A 403 says it has no access to repo, and the
