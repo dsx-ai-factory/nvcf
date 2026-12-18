@@ -8,6 +8,8 @@ go_library(
         "blake2bAVX2_amd64.s",
         "blake2b_amd64.s",
         "blake2b_generic.go",
+        "blake2b_loong64.go",
+        "blake2b_loong64.s",
         "blake2b_ref.go",
         "blake2x.go",
         "register.go",

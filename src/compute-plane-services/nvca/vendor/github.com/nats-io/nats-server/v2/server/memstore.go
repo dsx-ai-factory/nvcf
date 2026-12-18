@@ -1,4 +1,4 @@
-// Copyright 2019-2025 The NATS Authors
+// Copyright 2019-2026 The NATS Authors
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
@@ -17,11 +17,13 @@ import (
 	crand "crypto/rand"
 	"encoding/binary"
 	"fmt"
+	"iter"
 	"math"
 	"slices"
 	"sync"
 	"time"
 
+	"github.com/antithesishq/antithesis-sdk-go/assert"
 	"github.com/nats-io/nats-server/v2/server/ats"
 	"github.com/nats-io/nats-server/v2/server/avl"
 	"github.com/nats-io/nats-server/v2/server/gsl"
@@ -44,14 +46,20 @@ type memStore struct {
 	ageChk      *time.Timer // Timer to expire messages.
 	ageChkRun   bool        // Whether message expiration is currently running.
 	ageChkTime  int64       // When the message expiration is scheduled to run.
-	consumers   int
+	recovering  bool        // Timers, schedules, TTLs etc won't fire while set.
+	consumers   []ConsumerStore
 	receivedAny bool
 	ttls        *thw.HashWheel
 	scheduling  *MsgScheduling
 	sdm         *SDMMeta
+	sources     map[string]*StreamSourceState
 }
 
 func newMemStore(cfg *StreamConfig) (*memStore, error) {
+	return newMemStoreWithMode(cfg, false)
+}
+
+func newMemStoreWithMode(cfg *StreamConfig, recovering bool) (*memStore, error) {
 	if cfg == nil {
 		return nil, fmt.Errorf("config required")
 	}
@@ -59,10 +67,11 @@ func newMemStore(cfg *StreamConfig) (*memStore, error) {
 		return nil, fmt.Errorf("memStore requires memory storage type in config")
 	}
 	ms := &memStore{
-		msgs: make(map[uint64]*StoreMsg),
-		fss:  stree.NewSubjectTree[SimpleState](),
-		maxp: cfg.MaxMsgsPer,
-		cfg:  *cfg,
+		msgs:       make(map[uint64]*StoreMsg),
+		fss:        stree.NewSubjectTree[SimpleState](),
+		maxp:       cfg.MaxMsgsPer,
+		cfg:        *cfg,
+		recovering: recovering,
 	}
 	// Only create a THW if we're going to allow TTLs.
 	if cfg.AllowMsgTTL {
@@ -70,10 +79,19 @@ func newMemStore(cfg *StreamConfig) (*memStore, error) {
 	}
 	if cfg.AllowMsgSchedules {
 		ms.scheduling = newMsgScheduling(ms.runMsgScheduling)
+		ms.scheduling.paused = recovering
 	}
 	if cfg.FirstSeq > 0 {
 		if _, err := ms.purge(cfg.FirstSeq); err != nil {
 			return nil, err
+		}
+	}
+	// Seed configured sources (zero sequence == configured but not yet observed),
+	// so storeRawMsg can validate headers against the configured set.
+	if len(cfg.Sources) > 0 {
+		ms.sources = make(map[string]*StreamSourceState, len(cfg.Sources))
+		for _, ssi := range cfg.Sources {
+			ms.sources[ssi.composeIName()] = &StreamSourceState{}
 		}
 	}
 
@@ -104,6 +122,41 @@ func (ms *memStore) UpdateConfig(cfg *StreamConfig) error {
 	} else if !cfg.AllowMsgSchedules && ms.scheduling != nil {
 		ms.scheduling = nil
 	}
+
+	// Refresh the source tracking to match the new config.
+	if len(cfg.Sources) == 0 {
+		// If no sources remain, clear.
+		ms.sources = nil
+	} else {
+		// Ensure the map exists even if sources were just added, so storeRawMsg
+		// can validate headers against the configured set.
+		if ms.sources == nil {
+			ms.sources = make(map[string]*StreamSourceState, len(cfg.Sources))
+		}
+		sources := make(map[string]*StreamSource, len(cfg.Sources))
+		for _, ssi := range cfg.Sources {
+			sources[ssi.composeIName()] = ssi
+		}
+		// Remove sources that are tracked but no longer exist.
+		for k := range ms.sources {
+			if _, ok := sources[k]; !ok {
+				delete(ms.sources, k)
+			}
+		}
+		// Seed sources that aren't in the map yet. Anything newly seeded needs its
+		// sequence recovered, otherwise it would re-source from the very beginning.
+		scan := make(map[string]*StreamSource)
+		for k, ssi := range sources {
+			if _, ok := ms.sources[k]; !ok {
+				ms.sources[k] = &StreamSourceState{}
+				scan[k] = ssi
+			}
+		}
+		if len(scan) > 0 && ms.state.Msgs > 0 {
+			ms.recoverSourcesBackwardScan(scan)
+		}
+	}
+
 	// Limits checks and enforcement.
 	ms.enforceMsgLimit()
 	ms.enforceBytesLimit()
@@ -170,6 +223,7 @@ func (ms *memStore) recoverTTLState() {
 // Lock should be held.
 func (ms *memStore) recoverMsgSchedulingState() {
 	ms.scheduling = newMsgScheduling(ms.runMsgScheduling)
+	ms.scheduling.paused = ms.recovering
 	if ms.state.Msgs == 0 {
 		return
 	}
@@ -184,7 +238,7 @@ func (ms *memStore) recoverMsgSchedulingState() {
 		if len(sm.hdr) == 0 {
 			continue
 		}
-		if schedule, ok := getMessageSchedule(sm.hdr); ok && !schedule.IsZero() {
+		if schedule, apiErr := nextMessageSchedule(sm.hdr, sm.ts); apiErr == nil && !schedule.IsZero() {
 			ms.scheduling.init(seq, sm.subj, schedule.UnixNano())
 		}
 	}
@@ -192,7 +246,7 @@ func (ms *memStore) recoverMsgSchedulingState() {
 
 // Stores a raw message with expected sequence number and timestamp.
 // Lock should be held.
-func (ms *memStore) storeRawMsg(subj string, hdr, msg []byte, seq uint64, ts, ttl int64) error {
+func (ms *memStore) storeRawMsg(subj string, hdr, msg []byte, seq uint64, ts, ttl int64, discardNewCheck bool) error {
 	if ms.msgs == nil {
 		return ErrStoreClosed
 	}
@@ -208,31 +262,31 @@ func (ms *memStore) storeRawMsg(subj string, hdr, msg []byte, seq uint64, ts, tt
 	}
 
 	// Check if we are discarding new messages when we reach the limit.
-	if ms.cfg.Discard == DiscardNew {
-		if asl && ms.cfg.DiscardNewPer {
+	// If we are clustered, we do the enforcement above and should not disqualify
+	// the message here since it could cause replicas to drift.
+	if discardNewCheck && ms.cfg.Discard == DiscardNew {
+		// Allow rollup messages through since they will purge old
+		// messages for the subject after storing, restoring the limit.
+		if asl && ms.cfg.DiscardNewPer && len(sliceHeader(JSMsgRollup, hdr)) == 0 {
 			return ErrMaxMsgsPerSubject
 		}
-		// If we are discard new and limits policy and clustered, we do the enforcement
-		// above and should not disqualify the message here since it could cause replicas to drift.
-		if ms.cfg.Retention == LimitsPolicy || ms.cfg.Replicas == 1 {
-			if ms.cfg.MaxMsgs > 0 && ms.state.Msgs >= uint64(ms.cfg.MaxMsgs) {
-				// If we are tracking max messages per subject and are at the limit we will replace, so this is ok.
-				if !asl {
-					return ErrMaxMsgs
-				}
+		if ms.cfg.MaxMsgs > 0 && ms.state.Msgs >= uint64(ms.cfg.MaxMsgs) {
+			// If we are tracking max messages per subject and are at the limit we will replace, so this is ok.
+			if !asl {
+				return ErrMaxMsgs
 			}
-			if ms.cfg.MaxBytes > 0 && ms.state.Bytes+memStoreMsgSize(subj, hdr, msg) >= uint64(ms.cfg.MaxBytes) {
-				if !asl {
-					return ErrMaxBytes
-				}
-				// If we are here we are at a subject maximum, need to determine if dropping last message gives us enough room.
-				if ss.firstNeedsUpdate || ss.lastNeedsUpdate {
-					ms.recalculateForSubj(subj, ss)
-				}
-				sm, ok := ms.msgs[ss.First]
-				if !ok || memStoreMsgSize(sm.subj, sm.hdr, sm.msg) < memStoreMsgSize(subj, hdr, msg) {
-					return ErrMaxBytes
-				}
+		}
+		if ms.cfg.MaxBytes > 0 && ms.state.Bytes+memStoreMsgSize(subj, hdr, msg) > uint64(ms.cfg.MaxBytes) {
+			if !asl {
+				return ErrMaxBytes
+			}
+			// If we are here we are at a subject maximum, need to determine if dropping last message gives us enough room.
+			if ss.firstNeedsUpdate || ss.lastNeedsUpdate {
+				ms.recalculateForSubj(subj, ss)
+			}
+			sm, ok := ms.msgs[ss.First]
+			if !ok || memStoreMsgSize(sm.subj, sm.hdr, sm.msg) < memStoreMsgSize(subj, hdr, msg) {
+				return ErrMaxBytes
 			}
 		}
 	}
@@ -249,15 +303,6 @@ func (ms *memStore) storeRawMsg(subj string, hdr, msg []byte, seq uint64, ts, tt
 	if ms.state.Msgs == 0 {
 		ms.state.FirstSeq = seq
 		ms.state.FirstTime = now
-	}
-
-	// Make copies
-	// TODO(dlc) - Maybe be smarter here.
-	if len(msg) > 0 {
-		msg = copyBytes(msg)
-	}
-	if len(hdr) > 0 {
-		hdr = copyBytes(hdr)
 	}
 
 	// FIXME(dlc) - Could pool at this level?
@@ -309,10 +354,28 @@ func (ms *memStore) storeRawMsg(subj string, hdr, msg []byte, seq uint64, ts, tt
 
 	// Message scheduling.
 	if ms.scheduling != nil {
-		if schedule, ok := getMessageSchedule(hdr); ok && !schedule.IsZero() {
+		if schedule, apiErr := nextMessageSchedule(hdr, ts); apiErr == nil && !schedule.IsZero() {
 			ms.scheduling.add(seq, subj, schedule.UnixNano())
-		} else {
+		} else if getMessageScheduler(hdr) == _EMPTY_ {
 			ms.scheduling.removeSubject(subj)
+		}
+
+		// Check for a repeating schedule and update such that it triggers again.
+		if scheduleNext := bytesToString(sliceHeader(JSScheduleNext, hdr)); scheduleNext != _EMPTY_ && scheduleNext != JSScheduleNextPurge {
+			scheduler := getMessageScheduler(hdr)
+			if next, err := time.Parse(time.RFC3339Nano, scheduleNext); err == nil && scheduler != _EMPTY_ {
+				ms.scheduling.update(scheduler, next.UnixNano())
+			}
+		}
+	}
+
+	// Track sources.
+	if len(ms.cfg.Sources) > 0 {
+		if ss := sliceHeader(JSStreamSource, hdr); len(ss) > 0 {
+			_, indexName, sseq, ident := streamAndSeq(bytesToString(ss))
+			if sss, ok := ms.sources[indexName]; ok {
+				sss.Seq, sss.Ident = sseq, ident
+			}
 		}
 	}
 
@@ -320,9 +383,9 @@ func (ms *memStore) storeRawMsg(subj string, hdr, msg []byte, seq uint64, ts, tt
 }
 
 // StoreRawMsg stores a raw message with expected sequence number and timestamp.
-func (ms *memStore) StoreRawMsg(subj string, hdr, msg []byte, seq uint64, ts, ttl int64) error {
+func (ms *memStore) StoreRawMsg(subj string, hdr, msg []byte, seq uint64, ts, ttl int64, discardNewCheck bool) error {
 	ms.mu.Lock()
-	err := ms.storeRawMsg(subj, hdr, msg, seq, ts, ttl)
+	err := ms.storeRawMsg(subj, hdr, msg, seq, ts, ttl, discardNewCheck)
 	cb := ms.scb
 	// Check if first message timestamp requires expiry
 	// sooner than initial replica expiry timer set to MaxAge when initializing.
@@ -344,7 +407,8 @@ func (ms *memStore) StoreRawMsg(subj string, hdr, msg []byte, seq uint64, ts, tt
 func (ms *memStore) StoreMsg(subj string, hdr, msg []byte, ttl int64) (uint64, int64, error) {
 	ms.mu.Lock()
 	seq, ts := ms.state.LastSeq+1, time.Now().UnixNano()
-	err := ms.storeRawMsg(subj, hdr, msg, seq, ts, ttl)
+	// This is called for a R1 with no expected sequence number, so perform DiscardNew checks on the store-level.
+	err := ms.storeRawMsg(subj, hdr, msg, seq, ts, ttl, true)
 	cb := ms.scb
 	ms.mu.Unlock()
 
@@ -424,8 +488,9 @@ func (ms *memStore) SkipMsgs(seq uint64, num uint64) error {
 }
 
 // FlushAllPending flushes all data that was still pending to be written.
-func (ms *memStore) FlushAllPending() {
+func (ms *memStore) FlushAllPending() error {
 	// Noop, in-memory store doesn't use async applying.
+	return nil
 }
 
 // RegisterStorageUpdates registers a callback for updates to storage changes.
@@ -531,13 +596,13 @@ loop:
 }
 
 // FilteredState will return the SimpleState associated with the filtered subject and a proposed starting sequence.
-func (ms *memStore) FilteredState(sseq uint64, subj string) SimpleState {
+func (ms *memStore) FilteredState(sseq uint64, subj string) (SimpleState, error) {
 	// This needs to be a write lock, as filteredStateLocked can
 	// mutate the per-subject state.
 	ms.mu.Lock()
 	defer ms.mu.Unlock()
 
-	return ms.filteredStateLocked(sseq, subj, false)
+	return ms.filteredStateLocked(sseq, subj, false), nil
 }
 
 func (ms *memStore) filteredStateLocked(sseq uint64, filter string, lastPerSubject bool) SimpleState {
@@ -814,6 +879,9 @@ func (ms *memStore) allLastSeqsLocked() ([]uint64, error) {
 // Most clients send in subjects even if they match the stream's ingest subjects.
 // Lock should be held.
 func (ms *memStore) filterIsAll(filters []string) bool {
+	if len(filters) == 1 && filters[0] == fwcs {
+		return true
+	}
 	if len(filters) != len(ms.cfg.Subjects) {
 		return false
 	}
@@ -834,7 +902,11 @@ func (ms *memStore) filterIsAll(filters []string) bool {
 func (ms *memStore) MultiLastSeqs(filters []string, maxSeq uint64, maxAllowed int) ([]uint64, error) {
 	ms.mu.Lock()
 	defer ms.mu.Unlock()
+	return ms.multiLastSeqsLocked(filters, maxSeq, maxAllowed)
+}
 
+// Write lock should be held, for recalculateForSubj.
+func (ms *memStore) multiLastSeqsLocked(filters []string, maxSeq uint64, maxAllowed int) ([]uint64, error) {
 	if len(ms.msgs) == 0 {
 		return nil, nil
 	}
@@ -869,7 +941,7 @@ func (ms *memStore) MultiLastSeqs(filters []string, maxSeq uint64, maxAllowed in
 			} else if ss.Msgs > 1 {
 				// The last is greater than maxSeq.
 				s := bytesToString(subj)
-				for seq := maxSeq; seq > 0; seq-- {
+				for seq := maxSeq; seq >= ss.First; seq-- {
 					if sm, ok := ms.msgs[seq]; ok && sm.subj == s {
 						addIfNotDupe(seq)
 						break
@@ -884,6 +956,39 @@ func (ms *memStore) MultiLastSeqs(filters []string, maxSeq uint64, maxAllowed in
 	}
 	slices.Sort(seqs)
 	return seqs, nil
+}
+
+// MultiLastMsgs delivers the last message per subject matching the filters,
+// up to maxSeq and skipping sequences below minSeq, in ascending sequence
+// order through cb, all within a single read section so the batch is a
+// point-in-time snapshot of the store.
+func (ms *memStore) MultiLastMsgs(filters []string, minSeq, maxSeq uint64, maxAllowed int, cb func(sm *StoreMsg, np uint64) bool) (uint64, uint64, error) {
+	ms.mu.Lock()
+	defer ms.mu.Unlock()
+
+	seqs, err := ms.multiLastSeqsLocked(filters, maxSeq, maxAllowed)
+	if err != nil || len(seqs) == 0 {
+		return 0, 0, err
+	}
+	total := uint64(len(seqs))
+	np := total
+	for _, seq := range seqs {
+		if np > 0 {
+			np--
+		}
+		if seq < minSeq {
+			continue
+		}
+		var svp StoreMsg
+		sm, err := ms.loadMsgLocked(seq, &svp, false)
+		if err != nil {
+			return total, np, err
+		}
+		if !cb(sm, np) {
+			break
+		}
+	}
+	return total, np, nil
 }
 
 // SubjectsTotals return message totals per subject.
@@ -916,6 +1021,41 @@ func (ms *memStore) subjectsTotalsLocked(filterSubject string) map[string]uint64
 		}
 	})
 	return fst
+}
+
+// ApplySourcesState replaces the tracked sourcing state with the leader's.
+func (ms *memStore) ApplySourcesState(sources map[string]StreamSourceState) {
+	if len(sources) == 0 {
+		return
+	}
+	ms.mu.Lock()
+	defer ms.mu.Unlock()
+	if ms.sources == nil {
+		return
+	}
+	clear(ms.sources)
+	for name, ss := range sources {
+		ms.sources[name] = &StreamSourceState{Seq: ss.Seq, Ident: ss.Ident}
+	}
+	for _, ssi := range ms.cfg.Sources {
+		if iname := ssi.composeIName(); ms.sources[iname] == nil {
+			ms.sources[iname] = &StreamSourceState{}
+		}
+	}
+}
+
+// SourcesState return sources keys and their last known state.
+func (ms *memStore) SourcesState() map[string]StreamSourceState {
+	ms.mu.RLock()
+	defer ms.mu.RUnlock()
+	if len(ms.sources) == 0 {
+		return nil
+	}
+	dst := make(map[string]StreamSourceState, len(ms.sources))
+	for k, ss := range ms.sources {
+		dst[k] = *ss
+	}
+	return dst
 }
 
 // NumPending will return the number of pending messages matching the filter subject starting at sequence.
@@ -1126,7 +1266,7 @@ func (ms *memStore) enforceBytesLimit() {
 // Will start the age check timer.
 // Lock should be held.
 func (ms *memStore) startAgeChk() {
-	if ms.ageChk != nil {
+	if ms.recovering || ms.ageChk != nil {
 		return
 	}
 	if ms.cfg.MaxAge != 0 || ms.ttls != nil {
@@ -1136,6 +1276,9 @@ func (ms *memStore) startAgeChk() {
 
 // Lock should be held.
 func (ms *memStore) resetAgeChk(delta int64) {
+	if ms.recovering {
+		return
+	}
 	// If we're already expiring messages, it will make sure to reset.
 	// Don't trigger again, as that could result in many expire goroutines.
 	if ms.ageChkRun {
@@ -1216,6 +1359,11 @@ func (ms *memStore) expireMsgs() {
 	var smv StoreMsg
 	var sm *StoreMsg
 	ms.mu.Lock()
+	if ms.recovering {
+		ms.cancelAgeChk()
+		ms.mu.Unlock()
+		return
+	}
 	maxAge := int64(ms.cfg.MaxAge)
 	minAge := time.Now().UnixNano() - maxAge
 	rmcb := ms.rmcb
@@ -1282,7 +1430,12 @@ func (ms *memStore) expireMsgs() {
 	// Remove messages collected by THW.
 	if !sdmEnabled {
 		for _, rm := range rmSeqs {
-			ms.removeMsg(rm.Seq, false)
+			// The message may already be gone, removed out of band by a path that
+			// does not consult the THW. Drop the entry in that case, otherwise it is
+			// collected again on every pass forever.
+			if !ms.removeMsg(rm.Seq, false) {
+				ms.ttls.Remove(rm.Seq, rm.Expires)
+			}
 		}
 	} else {
 		// THW is unordered, so must sort by sequence and must not be holding the lock.
@@ -1398,7 +1551,7 @@ func (ms *memStore) runMsgScheduling() {
 	defer ms.mu.Unlock()
 
 	// If scheduling is enabled, but handler isn't set up yet. Try again later.
-	if ms.scheduling == nil {
+	if ms.scheduling == nil || ms.scheduling.paused {
 		return
 	}
 	if ms.pmsgcb == nil {
@@ -1407,10 +1560,16 @@ func (ms *memStore) runMsgScheduling() {
 	}
 	ms.scheduling.running = true
 
-	scheduledMsgs := ms.scheduling.getScheduledMessages(func(seq uint64, smv *StoreMsg) *StoreMsg {
-		sm, _ := ms.loadMsgLocked(seq, smv, false)
-		return sm
-	})
+	scheduledMsgs := ms.scheduling.getScheduledMessages(
+		func(seq uint64, smv *StoreMsg) *StoreMsg {
+			sm, _ := ms.loadMsgLocked(seq, smv, false)
+			return sm
+		},
+		func(subj string, smv *StoreMsg) *StoreMsg {
+			sm, _ := ms.loadLastLocked(subj, smv)
+			return sm
+		},
+	)
 	if len(scheduledMsgs) > 0 {
 		ms.mu.Unlock()
 		for _, msg := range scheduledMsgs {
@@ -1443,32 +1602,53 @@ func (ms *memStore) PurgeEx(subject string, sequence, keep uint64) (purged uint6
 		}
 	}
 	eq := compareFn(subject)
-	if ss := ms.FilteredState(1, subject); ss.Msgs > 0 {
-		if keep > 0 {
-			if keep >= ss.Msgs {
-				return 0, nil
-			}
-			ss.Msgs -= keep
+
+	// FilteredState narrows the search range.
+	ss, _ := ms.FilteredState(1, subject)
+	if ss.Msgs == 0 {
+		return 0, nil
+	}
+	// If we have a "keep" designation need to know how many to purge.
+	var maxp uint64
+	if keep > 0 {
+		if keep >= ss.Msgs {
+			return 0, nil
 		}
-		// "Purge up to but not including sequence": sequence == 0 means no
-		// sequence filter; sequence >= 1 clamps the upper bound to sequence-1
-		// (so sequence == 1 purges nothing).
-		last := ss.Last
-		if sequence >= 1 {
-			last = sequence - 1
-		}
-		ms.mu.Lock()
-		for seq := ss.First; seq <= last; seq++ {
-			if sm, ok := ms.msgs[seq]; ok && eq(sm.subj, subject) {
-				if ok := ms.removeMsg(sm.seq, false); ok {
-					purged++
-					if purged >= ss.Msgs {
-						break
-					}
+		maxp = ss.Msgs - keep
+	}
+	// "Purge up to but not including sequence": sequence == 0 means no
+	// sequence filter; sequence >= 1 clamps the upper bound to sequence-1
+	// (so sequence == 1 purges nothing).
+	last := ss.Last
+	if sequence >= 1 && sequence <= last {
+		last = sequence - 1
+	}
+	var bytes, lowSeq uint64
+	var lowSubj string
+	ms.mu.Lock()
+	for seq := ss.First; seq <= last; seq++ {
+		if sm, ok := ms.msgs[seq]; ok && eq(sm.subj, subject) {
+			if subj, sz, ok := ms.removeMsgNoCB(sm.seq, false); ok {
+				purged++
+				bytes += sz
+				if lowSeq == 0 {
+					lowSeq, lowSubj = sm.seq, subj
+				}
+				if maxp > 0 && purged >= maxp {
+					break
 				}
 			}
 		}
-		ms.mu.Unlock()
+	}
+	cb := ms.scb
+	ms.mu.Unlock()
+
+	if cb != nil && purged > 0 {
+		if purged == 1 {
+			cb(-1, -int64(bytes), lowSeq, lowSubj)
+		} else {
+			cb(-int64(purged), -int64(bytes), 0, _EMPTY_)
+		}
 	}
 	return purged, nil
 }
@@ -1733,28 +1913,53 @@ func (ms *memStore) loadMsgLocked(seq uint64, smp *StoreMsg, needMSLock bool) (*
 // LoadLastMsg will return the last message we have that matches a given subject.
 // The subject can be a wildcard.
 func (ms *memStore) LoadLastMsg(subject string, smp *StoreMsg) (*StoreMsg, error) {
-	var sm *StoreMsg
-	var ok bool
-
 	// This needs to be a write lock, as filteredStateLocked can
 	// mutate the per-subject state.
 	ms.mu.Lock()
 	defer ms.mu.Unlock()
+	return ms.loadLastLocked(subject, smp)
+}
 
+// LoadLastSeq will return the sequence of the last message that matches a given subject.
+// The subject can be a wildcard.
+func (ms *memStore) LoadLastSeq(subject string) (uint64, error) {
+	// This needs to be a write lock, as lastSeqLocked can
+	// mutate the per-subject state.
+	ms.mu.Lock()
+	defer ms.mu.Unlock()
+	seq := ms.lastSeqLocked(subject)
+	// Only report sequences LoadLastMsg would find a message for.
+	if _, ok := ms.msgs[seq]; !ok {
+		return 0, ErrStoreMsgNotFound
+	}
+	return seq, nil
+}
+
+// lastSeqLocked returns the last sequence for a subject, or zero if no message matches.
+// Write lock should be held, for recalculateForSubj.
+func (ms *memStore) lastSeqLocked(subject string) uint64 {
 	if subject == _EMPTY_ || subject == fwcs {
-		sm, ok = ms.msgs[ms.state.LastSeq]
-	} else if subjectIsLiteral(subject) {
-		var ss *SimpleState
-		if ss, ok = ms.fss.Find(stringToBytes(subject)); ok && ss.Msgs > 0 {
+		return ms.state.LastSeq
+	}
+	if subjectIsLiteral(subject) {
+		if ss, ok := ms.fss.Find(stringToBytes(subject)); ok && ss.Msgs > 0 {
 			// Check if we need to recalculate. We only care about the last sequence.
 			if ss.lastNeedsUpdate {
 				ms.recalculateForSubj(subject, ss)
 			}
-			sm, ok = ms.msgs[ss.Last]
+			return ss.Last
 		}
-	} else if ss := ms.filteredStateLocked(1, subject, true); ss.Msgs > 0 {
-		sm, ok = ms.msgs[ss.Last]
+		return 0
 	}
+	if ss := ms.filteredStateLocked(1, subject, true); ss.Msgs > 0 {
+		return ss.Last
+	}
+	return 0
+}
+
+// Lock should be held.
+func (ms *memStore) loadLastLocked(subject string, smp *StoreMsg) (*StoreMsg, error) {
+	sm, ok := ms.msgs[ms.lastSeqLocked(subject)]
 	if !ok || sm == nil {
 		return nil, ErrStoreMsgNotFound
 	}
@@ -1965,12 +2170,83 @@ func (ms *memStore) LoadPrevMsg(filter string, wc bool, start uint64, smp *Store
 	return nil, ms.state.FirstSeq, ErrStoreEOF
 }
 
+// recoverSourcesBackwardScan recovers ms.sources by scanning the stream backwards.
+// Lock should be held.
+func (ms *memStore) recoverSourcesBackwardScan(sources map[string]*StreamSource) {
+	var sl *gsl.SimpleSublist
+	refreshSublist := func() {
+		sl = gsl.NewSimpleSublist()
+		for _, src := range sources {
+			if src.FilterSubject == _EMPTY_ {
+				sl.Insert(fwcs, struct{}{})
+			} else {
+				sl.Insert(src.FilterSubject, struct{}{})
+			}
+			for _, tr := range src.SubjectTransforms {
+				if tr.Destination == _EMPTY_ {
+					sl.Insert(fwcs, struct{}{})
+				} else {
+					sl.Insert(tr.Destination, struct{}{})
+				}
+			}
+		}
+	}
+	refreshSublist()
+
+	update := func(iName string, sseq uint64, ident string) {
+		// Only consider sources that are configured and not yet found. The backward
+		// scan visits the highest matching sequence first, so the first hit per source
+		// is the latest.
+		if _, ok := sources[iName]; !ok {
+			return
+		}
+		ms.sources[iName] = &StreamSourceState{Seq: sseq, Ident: ident}
+		delete(sources, iName)
+		refreshSublist()
+	}
+
+	var smv StoreMsg
+	for last := ms.state.LastSeq; ; {
+		sm, seq, err := ms.loadPrevMsgMultiLocked(sl, last, &smv)
+		if err != nil {
+			// Done, including ErrStoreEOF.
+			return
+		}
+		if len(sm.hdr) > 0 {
+			if ss := sliceHeader(JSStreamSource, sm.hdr); len(ss) > 0 {
+				streamName, iName, sseq, ident := streamAndSeq(bytesToString(ss))
+				if iName == _EMPTY_ {
+					// Pre-2.10 message header means it's a match for any source using that
+					// stream name. Such headers carry no identity, so it is left unset.
+					for _, ssi := range ms.cfg.Sources {
+						if streamName == ssi.Name || (ssi.External != nil && streamName == ssi.Name+":"+getHash(ssi.External.ApiPrefix)) {
+							update(ssi.composeIName(), sseq, _EMPTY_)
+						}
+					}
+				} else {
+					update(iName, sseq, ident)
+				}
+			}
+		}
+		// Done once every source has been resolved, or we've reached the floor.
+		if len(sources) == 0 || seq <= ms.state.FirstSeq {
+			return
+		}
+		last = seq - 1
+	}
+}
+
 // LoadPrevMsgMulti will find the previous message matching any entry in the sublist.
 func (ms *memStore) LoadPrevMsgMulti(sl *gsl.SimpleSublist, start uint64, smp *StoreMsg) (sm *StoreMsg, skip uint64, err error) {
-	// TODO(dlc) - for now simple linear walk to get started.
 	ms.mu.RLock()
 	defer ms.mu.RUnlock()
+	return ms.loadPrevMsgMultiLocked(sl, start, smp)
+}
 
+// loadPrevMsgMultiLocked will find the previous message matching any entry in the sublist.
+// Lock should be held.
+func (ms *memStore) loadPrevMsgMultiLocked(sl *gsl.SimpleSublist, start uint64, smp *StoreMsg) (sm *StoreMsg, skip uint64, err error) {
+	// TODO(dlc) - for now simple linear walk to get started.
 	if start > ms.state.LastSeq {
 		start = ms.state.LastSeq
 	}
@@ -2125,20 +2401,38 @@ func (ms *memStore) recalculateForSubj(subj string, ss *SimpleState) {
 // Removes the message referenced by seq.
 // Lock should be held.
 func (ms *memStore) removeMsg(seq uint64, secure bool) bool {
-	var ss uint64
-	sm, ok := ms.msgs[seq]
+	subj, size, ok := ms.removeMsgNoCB(seq, secure)
 	if !ok {
 		return false
 	}
+	if ms.scb != nil {
+		// We do not want to hold any locks here.
+		ms.mu.Unlock()
+		if ms.scb != nil {
+			ms.scb(-1, -int64(size), seq, subj)
+		}
+		ms.mu.Lock()
+	}
+	return true
+}
 
-	ss = memStoreMsgSize(sm.subj, sm.hdr, sm.msg)
+// Removes the message referenced by seq, but without calling the storage callback.
+// Returns the removed message's subject and size.
+// Lock should be held.
+func (ms *memStore) removeMsgNoCB(seq uint64, secure bool) (subj string, size uint64, ok bool) {
+	sm, ok := ms.msgs[seq]
+	if !ok {
+		return _EMPTY_, 0, false
+	}
+
+	size = memStoreMsgSize(sm.subj, sm.hdr, sm.msg)
 
 	if ms.state.Msgs > 0 {
 		ms.state.Msgs--
-		if ss > ms.state.Bytes {
-			ss = ms.state.Bytes
+		if size > ms.state.Bytes {
+			size = ms.state.Bytes
 		}
-		ms.state.Bytes -= ss
+		ms.state.Bytes -= size
 	}
 	ms.dmap.Insert(seq)
 	ms.updateFirstSeq(seq)
@@ -2167,17 +2461,7 @@ func (ms *memStore) removeMsg(seq uint64, secure bool) bool {
 	// Must delete message after updating per-subject info, to be consistent with file store.
 	delete(ms.msgs, seq)
 
-	if ms.scb != nil {
-		// We do not want to hold any locks here.
-		ms.mu.Unlock()
-		if ms.scb != nil {
-			delta := int64(ss)
-			ms.scb(-1, -delta, seq, sm.subj)
-		}
-		ms.mu.Lock()
-	}
-
-	return ok
+	return sm.subj, size, true
 }
 
 // Type returns the type of the underlying store.
@@ -2201,7 +2485,7 @@ func (ms *memStore) FastState(state *StreamState) {
 			state.NumDeleted = 0
 		}
 	}
-	state.Consumers = ms.consumers
+	state.Consumers = len(ms.consumers)
 	state.NumSubjects = ms.fss.Size()
 	ms.mu.RUnlock()
 }
@@ -2211,7 +2495,7 @@ func (ms *memStore) State() StreamState {
 	defer ms.mu.Unlock()
 
 	state := ms.state
-	state.Consumers = ms.consumers
+	state.Consumers = len(ms.consumers)
 	state.NumSubjects = ms.fss.Size()
 	state.Deleted = nil
 
@@ -2258,6 +2542,27 @@ func (ms *memStore) ResetState() {
 	}
 }
 
+func (ms *memStore) Ready() {
+	ms.mu.Lock()
+	defer ms.mu.Unlock()
+	if !ms.recovering {
+		return
+	}
+	ms.recovering = false
+	var ageDelta int64
+	if ms.cfg.MaxAge > 0 && !ms.state.FirstTime.IsZero() {
+		ageDelta = time.Until(ms.state.FirstTime.Add(ms.cfg.MaxAge)).Nanoseconds()
+		if ageDelta <= 0 {
+			ageDelta = 1
+		}
+	}
+	ms.resetAgeChk(ageDelta)
+	if ms.scheduling != nil {
+		ms.scheduling.paused = false
+		ms.scheduling.resetTimer()
+	}
+}
+
 // Delete is same as Stop for memory store.
 func (ms *memStore) Delete(_ bool) error {
 	return ms.Stop()
@@ -2295,6 +2600,7 @@ func (ms *memStore) isClosed() bool {
 type consumerMemStore struct {
 	mu     sync.Mutex
 	ms     StreamStore
+	name   string
 	cfg    ConsumerConfig
 	state  ConsumerState
 	closed bool
@@ -2310,25 +2616,41 @@ func (ms *memStore) ConsumerStore(name string, _ time.Time, cfg *ConsumerConfig)
 	if cfg == nil || name == _EMPTY_ {
 		return nil, fmt.Errorf("bad consumer config")
 	}
-	o := &consumerMemStore{ms: ms, cfg: *cfg}
+	o := &consumerMemStore{ms: ms, name: name, cfg: *cfg}
 	ms.AddConsumer(o)
 	return o, nil
 }
 
 func (ms *memStore) AddConsumer(o ConsumerStore) error {
 	ms.mu.Lock()
-	ms.consumers++
+	ms.consumers = append(ms.consumers, o)
 	ms.mu.Unlock()
 	return nil
 }
 
 func (ms *memStore) RemoveConsumer(o ConsumerStore) error {
 	ms.mu.Lock()
-	if ms.consumers > 0 {
-		ms.consumers--
+	for i, cfs := range ms.consumers {
+		if o == cfs {
+			ms.consumers = append(ms.consumers[:i], ms.consumers[i+1:]...)
+			break
+		}
 	}
 	ms.mu.Unlock()
 	return nil
+}
+
+func (ms *memStore) Consumers() iter.Seq[ConsumerStore] {
+	return func(yield func(ConsumerStore) bool) {
+		ms.mu.RLock()
+		defer ms.mu.RUnlock()
+
+		for _, v := range ms.consumers {
+			if !yield(v) {
+				return
+			}
+		}
+	}
 }
 
 func (ms *memStore) Snapshot(_ time.Duration, _, _ bool) (*SnapshotResult, error) {
@@ -2336,9 +2658,12 @@ func (ms *memStore) Snapshot(_ time.Duration, _, _ bool) (*SnapshotResult, error
 }
 
 // Binary encoded state snapshot, >= v2.10 server.
-func (ms *memStore) EncodedStreamState(failed uint64) ([]byte, error) {
+func (ms *memStore) EncodedStreamState(failed uint64, withSources bool) ([]byte, error) {
 	ms.mu.RLock()
 	defer ms.mu.RUnlock()
+
+	withSources = withSources && len(ms.sources) > 0
+	version := streamStateVersion
 
 	// Quick calculate num deleted.
 	numDeleted := int((ms.state.LastSeq - ms.state.FirstSeq + 1) - ms.state.Msgs)
@@ -2346,32 +2671,83 @@ func (ms *memStore) EncodedStreamState(failed uint64) ([]byte, error) {
 		numDeleted = 0
 	}
 
-	// Encoded is Msgs, Bytes, FirstSeq, LastSeq, Failed, NumDeleted and optional DeletedBlocks
-	var buf [1024]byte
-	buf[0], buf[1] = streamStateMagic, streamStateVersion
-	n := hdrLen
-	n += binary.PutUvarint(buf[n:], ms.state.Msgs)
-	n += binary.PutUvarint(buf[n:], ms.state.Bytes)
-	n += binary.PutUvarint(buf[n:], ms.state.FirstSeq)
-	n += binary.PutUvarint(buf[n:], ms.state.LastSeq)
-	n += binary.PutUvarint(buf[n:], failed)
-	n += binary.PutUvarint(buf[n:], uint64(numDeleted))
+	// Encoded is Msgs, Bytes, FirstSeq, LastSeq, Failed, NumDeleted and optional DeletedBlocks.
+	// Calculate the exact encoded size up front so the buffer is allocated once.
+	total := hdrLen + uvarintLen(ms.state.Msgs) + uvarintLen(ms.state.Bytes) +
+		uvarintLen(ms.state.FirstSeq) + uvarintLen(ms.state.LastSeq) +
+		uvarintLen(failed) + uvarintLen(uint64(numDeleted))
 
-	b := buf[0:n]
-
-	if numDeleted > 0 {
-		buf, err := ms.dmap.Encode(nil)
-		if err != nil {
-			return nil, err
+	var numSources uint64
+	var sourcesLen int
+	if withSources {
+		for name, ss := range ms.sources {
+			if ss.Seq == 0 {
+				continue
+			}
+			numSources++
+			// Length prefix + source bytes + seq varint +
+			// length prefix + identity bytes.
+			sourcesLen += uvarintLen(uint64(len(name))) + len(name) + uvarintLen(ss.Seq) +
+				uvarintLen(uint64(len(ss.Ident))) + len(ss.Ident)
 		}
-		b = append(b, buf...)
+		// Nothing observed yet, then there is nothing to carry.
+		if withSources = numSources > 0; withSources {
+			total += uvarintLen(numSources) + sourcesLen
+			version = streamStateVersionSources
+		}
+	}
+	if numDeleted > 0 {
+		total += ms.dmap.EncodeLen()
 	}
 
+	b := make([]byte, 0, total)
+	b = append(b, streamStateMagic, version)
+	b = binary.AppendUvarint(b, ms.state.Msgs)
+	b = binary.AppendUvarint(b, ms.state.Bytes)
+	b = binary.AppendUvarint(b, ms.state.FirstSeq)
+	b = binary.AppendUvarint(b, ms.state.LastSeq)
+	b = binary.AppendUvarint(b, failed)
+	if withSources {
+		b = binary.AppendUvarint(b, numSources)
+		for name, ss := range ms.sources {
+			if ss.Seq == 0 {
+				continue
+			}
+			b = binary.AppendUvarint(b, uint64(len(name)))
+			b = append(b, name...)
+			b = binary.AppendUvarint(b, ss.Seq)
+			b = binary.AppendUvarint(b, uint64(len(ss.Ident)))
+			b = append(b, ss.Ident...)
+		}
+	}
+	b = binary.AppendUvarint(b, uint64(numDeleted))
+
+	if numDeleted > 0 {
+		enc := ms.dmap.Encode(b[len(b):])
+		if n := len(b) + len(enc); n <= cap(b) {
+			b = b[:n]
+		} else {
+			// Fallback if the buffer didn't have spare capacity.
+			b = append(b, enc...)
+		}
+	}
+
+	if len(b) != total {
+		assert.Unreachable("Memstore EncodedStreamState size accounting mismatch", map[string]any{
+			"name":   ms.cfg.Name,
+			"total":  total,
+			"length": len(b),
+		})
+	}
 	return b, nil
 }
 
 // SyncDeleted will make sure this stream has same deleted state as dbs.
-func (ms *memStore) SyncDeleted(dbs DeleteBlocks) {
+func (ms *memStore) SyncDeleted(dbs DeleteBlocks) error {
+	if len(dbs) == 0 {
+		return nil
+	}
+
 	ms.mu.Lock()
 	defer ms.mu.Unlock()
 
@@ -2380,7 +2756,7 @@ func (ms *memStore) SyncDeleted(dbs DeleteBlocks) {
 	if len(dbs) == 1 {
 		min, max, num := ms.dmap.State()
 		if pmin, pmax, pnum := dbs[0].State(); pmin == min && pmax == max && pnum == num {
-			return
+			return nil
 		}
 	}
 	lseq := ms.state.LastSeq
@@ -2394,6 +2770,7 @@ func (ms *memStore) SyncDeleted(dbs DeleteBlocks) {
 			return true
 		})
 	}
+	return nil
 }
 
 func (o *consumerMemStore) Update(state *ConsumerState) error {
@@ -2441,10 +2818,51 @@ func (o *consumerMemStore) Update(state *ConsumerState) error {
 	return nil
 }
 
+func (o *consumerMemStore) ForceUpdate(state *ConsumerState) error {
+	// Sanity checks.
+	if state.AckFloor.Consumer > state.Delivered.Consumer {
+		return fmt.Errorf("bad ack floor for consumer")
+	}
+	if state.AckFloor.Stream > state.Delivered.Stream {
+		return fmt.Errorf("bad ack floor for stream")
+	}
+
+	// Copy to our state.
+	var pending map[uint64]*Pending
+	var redelivered map[uint64]uint64
+	if len(state.Pending) > 0 {
+		pending = make(map[uint64]*Pending, len(state.Pending))
+		for seq, p := range state.Pending {
+			pending[seq] = &Pending{p.Sequence, p.Timestamp}
+			if seq <= state.AckFloor.Stream || seq > state.Delivered.Stream {
+				return fmt.Errorf("bad pending entry, sequence [%d] out of range", seq)
+			}
+		}
+	}
+	if len(state.Redelivered) > 0 {
+		redelivered = make(map[uint64]uint64, len(state.Redelivered))
+		for seq, dc := range state.Redelivered {
+			redelivered[seq] = dc
+		}
+	}
+
+	// Replace our state.
+	o.mu.Lock()
+	defer o.mu.Unlock()
+
+	o.state.Delivered = state.Delivered
+	o.state.AckFloor = state.AckFloor
+	o.state.Pending = pending
+	o.state.Redelivered = redelivered
+
+	return nil
+}
+
 // SetStarting sets our starting stream sequence.
 func (o *consumerMemStore) SetStarting(sseq uint64) error {
 	o.mu.Lock()
 	o.state.Delivered.Stream = sseq
+	o.state.AckFloor.Stream = sseq
 	o.mu.Unlock()
 	return nil
 }
@@ -2461,6 +2879,14 @@ func (o *consumerMemStore) UpdateStarting(sseq uint64) {
 			o.state.AckFloor.Stream = sseq
 		}
 	}
+}
+
+// Reset all values in the store, and reset the starting sequence.
+func (o *consumerMemStore) Reset(sseq uint64) error {
+	o.mu.Lock()
+	o.state = ConsumerState{}
+	o.mu.Unlock()
+	return o.SetStarting(sseq)
 }
 
 // HasState returns if this store has a recorded state.
@@ -2548,8 +2974,12 @@ func (o *consumerMemStore) UpdateAcks(dseq, sseq uint64) error {
 	// We do this regardless.
 	delete(o.state.Redelivered, sseq)
 
+	// Check for AckAll (or AckFlowControl which functions like AckAll).
+	ackAll := o.cfg.AckPolicy == AckAll || o.cfg.AckPolicy == AckFlowControl
+
 	// On restarts the old leader may get a replay from the raft logs that are old.
-	if dseq <= o.state.AckFloor.Consumer {
+	// AckAll checks the stream sequence, since older servers could set the delivery floor above pending messages.
+	if (ackAll && sseq <= o.state.AckFloor.Stream) || (!ackAll && dseq <= o.state.AckFloor.Consumer) {
 		return nil
 	}
 
@@ -2557,8 +2987,11 @@ func (o *consumerMemStore) UpdateAcks(dseq, sseq uint64) error {
 		return ErrStoreMsgNotFound
 	}
 
-	// Check for AckAll here.
-	if o.cfg.AckPolicy == AckAll {
+	if ackAll {
+		// Use the original delivery sequence.
+		if p := o.state.Pending[sseq]; dseq > p.Sequence && p.Sequence > 0 {
+			dseq = p.Sequence
+		}
 		sgap := sseq - o.state.AckFloor.Stream
 		o.state.AckFloor.Consumer = dseq
 		o.state.AckFloor.Stream = sseq
@@ -2574,6 +3007,11 @@ func (o *consumerMemStore) UpdateAcks(dseq, sseq uint64) error {
 				delete(o.state.Pending, seq)
 				delete(o.state.Redelivered, seq)
 			}
+		}
+		// Nothing pending, so move the floor up to the last delivered message.
+		if len(o.state.Pending) == 0 {
+			o.state.AckFloor.Consumer = o.state.Delivered.Consumer
+			o.state.AckFloor.Stream = o.state.Delivered.Stream
 		}
 		return nil
 	}
@@ -2622,6 +3060,14 @@ func (o *consumerMemStore) RemoveRedeliveredBelow(seq uint64) {
 			delete(o.state.Redelivered, s)
 		}
 	}
+}
+
+func (o *consumerMemStore) GetConfig() *ConsumerConfig {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	clone := o.cfg.clone()
+	clone.Name = o.name
+	return clone
 }
 
 func (o *consumerMemStore) UpdateConfig(cfg *ConsumerConfig) error {
@@ -2719,14 +3165,3 @@ func (o *consumerMemStore) copyRedelivered() map[uint64]uint64 {
 
 // Type returns the type of the underlying store.
 func (o *consumerMemStore) Type() StorageType { return MemoryStorage }
-
-// Templates
-type templateMemStore struct{}
-
-func newTemplateMemStore() *templateMemStore {
-	return &templateMemStore{}
-}
-
-// No-ops for memstore.
-func (ts *templateMemStore) Store(t *streamTemplate) error  { return nil }
-func (ts *templateMemStore) Delete(t *streamTemplate) error { return nil }
