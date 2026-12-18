@@ -22,6 +22,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"time"
 
 	log "github.com/sirupsen/logrus"
@@ -95,6 +96,12 @@ func NewClientWithTokenFetcherURLAndHostOverride(
 	natsURL, natsHostOverride, clusterID string,
 	fetcher TokenFetcher,
 ) (queue.Client, error) {
+	
+	resolvedURL := natsURLOrDefault(natsURL)
+	if !strings.HasPrefix(resolvedURL, "tls://") && !strings.HasPrefix(resolvedURL, "wss://") {
+		return nil, fmt.Errorf("PSAT authentication requires a secure NATS connection (tls:// or wss://)")
+	}
+
 	if fetcher == nil {
 		return nil, fmt.Errorf("token fetcher is required")
 	}
@@ -129,7 +136,7 @@ func NewClientWithTokenFetcherURLAndHostOverride(
 	}
 	opts = append(opts, natsHostOverrideOptions(natsURL, natsHostOverride)...)
 
-	nc, err := nats.Connect(natsURLOrDefault(natsURL), opts...)
+	nc, err := nats.Connect(resolvedURL, opts...)
 	if err != nil {
 		return nil, fmt.Errorf("connect to NATS: %w", err)
 	}
