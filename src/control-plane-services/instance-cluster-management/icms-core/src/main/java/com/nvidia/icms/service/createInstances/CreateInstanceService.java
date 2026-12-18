@@ -30,6 +30,7 @@ import com.nvidia.icms.errors.IcmsBadRequestException;
 import com.nvidia.icms.inbound.rest.model.CreateSpotInstancesResponse;
 import com.nvidia.icms.inbound.rest.model.swagger.schema.SpotInstanceRequestSchema;
 import com.nvidia.icms.outbound.cassandra.cloudhealth.entity.CloudHealthEntity;
+import com.nvidia.icms.service.account.GpuUsageFilter;
 import com.nvidia.icms.service.byoc.ByocCreateService;
 import com.nvidia.icms.service.byoc.ByocValidationService;
 import com.nvidia.icms.service.byoc.ClusterTargetingHelper;
@@ -193,8 +194,16 @@ public class CreateInstanceService {
             @NotNull Map<String, CloudHealthEntity> cloudHealthByClusterId) {
 
         // Request is for BYOC, performing nca-id based validation.
-        Set<RequestInstanceDestination> filteredDestinations = filterAndValidateDestinations(requestDestinationProvider.getAllNonTargetedDestinations(instanceRequest),
-                instanceRequest, cloudHealthByClusterId);
+        var destinations = requestDestinationProvider.getAllNonTargetedDestinations(instanceRequest);
+        if (icmsConfigurationProperties.isRequestStatusUpdateClusterValidationEnabled()
+                && !isSetEmptyOrNull(instanceRequest.getClusters())) {
+            var filter = GpuUsageFilter.builder().clusterNames(instanceRequest.getClusters()).build();
+            destinations = new HashSet<>(destinations);
+            destinations.removeIf(d -> StringUtils.isBlank(d.getClusterName())
+                    || !filter.isClusterNameAllowed(d.getClusterName()));
+        }
+        var filteredDestinations = filterAndValidateDestinations(destinations, instanceRequest,
+                cloudHealthByClusterId);
 
         RequestInstanceDestination firstDestination = filteredDestinations.stream().iterator().next();
 
