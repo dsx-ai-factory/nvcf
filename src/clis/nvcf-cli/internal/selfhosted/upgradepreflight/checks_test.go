@@ -1648,3 +1648,30 @@ func TestDigestCannotProveTag(t *testing.T) {
 	f.answers[key] = strings.Replace(f.answers[key], "1.18.2", "1.18.2"+digest, 1)
 	expect(t, runAll(t, newEnv(t, f)), "no-image-moves-back", report.Unknown, "running tag")
 }
+
+func TestWorkloadMirrorPairs(t *testing.T) {
+	use := func(name, ref string) imageUse {
+		return imageUse{workload{"Deployment", "ns", name}, "containers/main", ref}
+	}
+	running := []imageUse{
+		use("a", "a.example/team/app:3"),
+		use("b", "b.example/team/app:1"),
+		use("c", "common.example/team/other:1"),
+	}
+	target := []imageUse{
+		use("a", "b.example/team/app:2"),
+		use("b", "c.example/team/app:2"),
+		running[2],
+	}
+	moves, notes, compared := compareImages(running, target)
+	if compared != 3 || len(notes) != 0 || len(moves) != 1 || !strings.Contains(moves[0], "ns/a") || !strings.Contains(moves[0], "running 3, the render pulls 2") {
+		t.Fatalf("compared %d, moves %v, notes %v", compared, moves, notes)
+	}
+	// Keep exact matches ahead of inferred mirrors in the same group.
+	running[1] = use("a", "b.example/team/app:1")
+	target[1] = use("a", "c.example/team/app:4")
+	moves, notes, compared = compareImages(running, target)
+	if compared != 3 || len(notes) != 0 || len(moves) != 0 {
+		t.Fatalf("exact repository should take precedence: compared %d, moves %v, notes %v", compared, moves, notes)
+	}
+}

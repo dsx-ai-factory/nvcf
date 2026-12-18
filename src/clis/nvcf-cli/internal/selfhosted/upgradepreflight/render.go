@@ -736,6 +736,35 @@ func runningTag(matched []imageUse) (string, bool) {
 }
 
 func compareImages(running, images []imageUse) ([]string, []string, int) {
+	// Pair repositories within a container. A mirror for one workload can
+	// be the current repository of another workload on the same cluster.
+	type slot struct {
+		workload
+		container string
+	}
+	planned := make(map[slot][]imageUse)
+	for _, target := range images {
+		key := slot{target.workload, target.container}
+		if target.name == "" {
+			key = slot{} // Compare references without a workload by repository.
+		}
+		planned[key] = append(planned[key], target)
+	}
+	var backward, notes []string
+	compared := 0
+	for _, targets := range planned {
+		current := matchingImages(targets[0], running)
+		moves, gaps, count := compareContainerImages(current, targets)
+		backward = append(backward, moves...)
+		notes = append(notes, gaps...)
+		compared += count
+	}
+	sort.Strings(backward)
+	sort.Strings(notes)
+	return backward, notes, compared
+}
+
+func compareContainerImages(running, images []imageUse) ([]string, []string, int) {
 	current, planned := groupImages(running), groupImages(images)
 	pairs, notes := pairRepositories(planned, current)
 	var backward []string
@@ -754,11 +783,7 @@ func compareImages(running, images []imageUse) ([]string, []string, int) {
 		if target.name != "" {
 			label = fmt.Sprintf("%s %s/%s %s (%s)", target.kind, target.namespace, target.name, target.container, name)
 		}
-		matched := matchingImages(target, current[repo])
-		if len(matched) == 0 {
-			continue // A new workload has no previous tag to compare.
-		}
-		curTag, ok := runningTag(matched)
+		curTag, ok := runningTag(current[repo])
 		if !ok {
 			notes = append(notes, "cannot identify a running tag for "+label)
 			continue
@@ -775,8 +800,6 @@ func compareImages(running, images []imageUse) ([]string, []string, int) {
 			backward = append(backward, fmt.Sprintf("%s: running %s, the render pulls %s", label, curTag, newTag))
 		}
 	}
-	sort.Strings(backward)
-	sort.Strings(notes)
 	return backward, notes, compared
 }
 
