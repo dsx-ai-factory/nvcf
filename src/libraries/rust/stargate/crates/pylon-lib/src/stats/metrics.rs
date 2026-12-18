@@ -446,16 +446,16 @@ impl PylonMetrics {
     /// router's last, removes all of the router's series: its connection
     /// gauges and the status of every model it advertised from any task.
     pub(crate) fn end_router_task(&self, router_addr: &str) {
-        let series = {
-            let mut routers = self.router_series.lock();
-            match routers.get_mut(router_addr) {
-                Some(series) if series.tasks > 1 => {
-                    series.tasks -= 1;
-                    return;
-                }
-                Some(_) => routers.remove(router_addr).unwrap_or_default(),
-                None => return,
+        // Held until the series are gone, so a task that rejoins meanwhile waits
+        // in `begin_router_task` and keeps the gauges it sets afterwards.
+        let mut routers = self.router_series.lock();
+        let series = match routers.get_mut(router_addr) {
+            Some(series) if series.tasks > 1 => {
+                series.tasks -= 1;
+                return;
             }
+            Some(_) => routers.remove(router_addr).unwrap_or_default(),
+            None => return,
         };
         let _ = self
             .registration_stream_connected
