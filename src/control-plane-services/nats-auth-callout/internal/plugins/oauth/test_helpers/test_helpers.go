@@ -130,14 +130,21 @@ func CreateValidJWT(t *testing.T, userID string, scopes []string) string {
 // CreateExpiredJWT creates an expired JWT token for testing
 func CreateExpiredJWT(t *testing.T, userID string, scopes []string) string {
 	t.Helper()
+	return CreateJWTWithExpiry(t, userID, scopes, time.Now().Add(-time.Hour))
+}
+
+// CreateJWTWithExpiry creates a JWT that expires at the given time.
+func CreateJWTWithExpiry(t *testing.T, userID string, scopes []string, expiry time.Time) string {
+	t.Helper()
+	issuedAt := jwt.NewNumericDate(expiry.Add(-2 * time.Hour))
 	claims := OAuthTestClaims{
 		RegisteredClaims: jwt.RegisteredClaims{
 			Issuer:    "https://test-issuer.example.com",
 			Subject:   userID,
 			Audience:  []string{"test-account"},
-			ExpiresAt: jwt.NewNumericDate(time.Now().Add(-time.Hour)), // Expired
-			NotBefore: jwt.NewNumericDate(time.Now().Add(-2 * time.Hour)),
-			IssuedAt:  jwt.NewNumericDate(time.Now().Add(-2 * time.Hour)),
+			ExpiresAt: jwt.NewNumericDate(expiry),
+			NotBefore: issuedAt,
+			IssuedAt:  issuedAt,
 		},
 		Scopes: scopes,
 	}

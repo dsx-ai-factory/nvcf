@@ -21,6 +21,7 @@ import (
 	"context"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/dsx-ai-factory/nvcf/src/control-plane-services/nats-auth-callout/internal/plugins/oauth/test_helpers"
 	"github.com/dsx-ai-factory/nvcf/src/control-plane-services/nats-auth-callout/internal/plugins/types"
@@ -86,6 +87,46 @@ func TestOAuthPlugin(t *testing.T) {
 			result, err := plugin.Authenticate(context.Background(), request)
 			assert.Error(t, err)
 			assert.Nil(t, result)
+		})
+
+		t.Run("JWT expiration on fresh authentication", func(t *testing.T) {
+			setup()
+			defer teardown()
+			plugin, err := NewPlugin(configData, logger)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			for _, tc := range []struct {
+				name     string
+				offset   time.Duration
+				wantAuth bool
+			}{
+				{"recently expired", -time.Second, false},
+				{"at expiration", 0, false},
+				{"near expiration", 5 * time.Second, true},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					token := test_helpers.CreateJWTWithExpiry(t, "test-user", []string{"read"}, time.Now().Add(tc.offset))
+					result, err := plugin.Authenticate(t.Context(), &types.Request{
+						Account:    "test-account",
+						PluginName: "oauth",
+						Payload:    token,
+					})
+					if !tc.wantAuth {
+						var authErr *types.Error
+						if assert.ErrorAs(t, err, &authErr) {
+							assert.Equal(t, types.ErrTypeUnauthorized, authErr.Type)
+							assert.Equal(t, 401, authErr.Code)
+						}
+						assert.Nil(t, result)
+						return
+					}
+					if assert.NoError(t, err) && assert.NotNil(t, result) {
+						assert.Zero(t, result.TTL)
+					}
+				})
+			}
 		})
 
 		t.Run("unauthorized for invalid audience", func(t *testing.T) {
