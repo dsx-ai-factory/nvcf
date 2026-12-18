@@ -32,6 +32,7 @@ import (
 	"os"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -2401,18 +2402,30 @@ func TestStargateProviderCountsRedialsAfterTheRequestEnds(t *testing.T) {
 	provider, err := NewStargateProvider(config.StargateConfig{URL: "http://" + address})
 	require.NoError(t, err)
 	retries := retryCounts(t, provider)
+	// The provider's dial wrapper on a transport whose dials the test can
+	// join. net/http does not cancel a dial when its request ends, so cleanup
+	// waits for it before the meter and the socket close, also after a
+	// failed assertion.
+	var dials sync.WaitGroup
+	t.Cleanup(dials.Wait)
+	redial := redialRefused((&net.Dialer{}).DialContext, provider.countRefusedRedial)
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+		dials.Add(1)
+		defer dials.Done()
+		return redial(ctx, network, address)
+	}
+	provider.client.Transport = transport
+
 	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 	defer cancel()
-	started := time.Now()
 	_, err = provider.Proxy(ctx, &requestctx.RequestContext{RequestID: "req-proxy"}, proxyTestRequest(`{}`))
 	require.Error(t, err)
 
 	// Redials 50, 150, 350 and 750 ms after the first refusal; the request
 	// ended at 100 ms.
 	require.Eventually(t, func() bool { return retries()[retryReasonRefusedDial] == 4 }, 3*time.Second, 50*time.Millisecond)
-	// The dial loop runs until its 1.5 s deadline. Wait it out, so cleanup
-	// does not close the socket and the meter under it.
-	time.Sleep(time.Until(started.Add(refusedRedialWindow + 250*time.Millisecond)))
+	dials.Wait()
 	require.Equal(t, int64(4), retries()[retryReasonRefusedDial])
 }
 
