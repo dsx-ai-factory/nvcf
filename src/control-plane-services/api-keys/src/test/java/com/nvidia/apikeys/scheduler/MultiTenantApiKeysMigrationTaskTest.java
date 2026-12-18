@@ -459,11 +459,126 @@ class MultiTenantApiKeysMigrationTaskTest {
         verify(markers, never()).markCompleted(anyString(), anyString(), any());
     }
 
-    private void statusPage(KeyOwnerStatus status) {
-        var model = KeyByOwnerAndServiceModel.builder().ownerType(KeyOwnerType.USER)
-                .ownerId("owner").ownerStatus(status).build();
+    @Test
+    void consecutiveOwnerStatusChecksAreSharedAcrossPagesAndResetForEachScan() {
+        var row = statusRow("owner", KeyOwnerStatus.ACTIVE, 123);
+        var nextPage = ByteBuffer.wrap(new byte[] {1});
+        when(dao.ownerPage(null, 500)).thenReturn(new Page<>(List.of(row, row), nextPage));
+        when(dao.ownerPage(nextPage, 500)).thenReturn(new Page<>(List.of(row), null));
+        when(dao.accountPage(null, 500)).thenReturn(new Page<>(List.of(), null));
+        when(dao.ownerStatus(any())).thenReturn(Optional.of(new TimedRow<>(ownerStatus(KeyOwnerStatus.ACTIVE), 123)));
+        when(markers.markCompleted(anyString(), anyString(), any())).thenAnswer(invocation -> {
+            completed.set(true);
+            return true;
+        });
+
+        task.runUnchecked(() -> { });
+
+        verify(dao, times(2)).ownerStatus(any());
+        verify(markers).markCompleted("multi_tenant_api_keys_migration", "completed", TEST_TIME);
+        assertThat(result("skipped")).isEqualTo(6);
+
+        task.runUnchecked(() -> { });
+
+        verify(dao, times(3)).ownerStatus(any());
+        assertThat(result("skipped")).isEqualTo(9);
+    }
+
+    @Test
+    void sharedOwnerStatusCheckStillProcessesEveryKeyAcrossPages() {
+        completed.set(true);
+        var nextPage = ByteBuffer.wrap(new byte[] {1});
+        when(services.toCanonicalId("service")).thenReturn("service");
+        for (var keyId : List.of("first-key", "second-key")) {
+            var key = KEY_BY_OWNER_AND_SERVICE_VO_1.toBuilder().ownerId("owner").keyId(keyId)
+                    .ncaId("configured-nca").ncaIdInDetails("configured-nca")
+                    .issuerServiceId("service").audienceServiceIds(Set.of()).createdAt(null).build();
+            var source = statusRow("owner", KeyOwnerStatus.ACTIVE, 123).model().toBuilder().keyId(keyId).build();
+            var target = new KeyByOwnerAndAccountAndServiceVo(key, "configured-nca");
+            var destination = accountModel().toBuilder().keyId(keyId).build();
+            when(ownerConverter.modelToVo(source)).thenReturn(key);
+            when(accountConverter.voToModel(target)).thenReturn(destination);
+            when(accountConverter.modelToVo(destination)).thenReturn(target);
+            when(dao.account(destination)).thenReturn(Optional.of(new TimedRow<>(destination, 123)));
+            var row = new TimedRow<>(source, 123, Map.of("owner_status", 123L));
+            if (keyId.equals("first-key")) {
+                when(dao.ownerPage(null, 500)).thenReturn(new Page<>(List.of(row), nextPage));
+            } else {
+                when(dao.ownerPage(nextPage, 500)).thenReturn(new Page<>(List.of(row), null));
+            }
+        }
+        when(dao.ownerStatus(any())).thenReturn(Optional.of(new TimedRow<>(ownerStatus(KeyOwnerStatus.ACTIVE), 123)));
+        when(dao.accountPage(null, 500)).thenReturn(new Page<>(List.of(), null));
+
+        task.runUnchecked(() -> { });
+
+        verify(dao).ownerStatus(any());
+        verify(dao, times(2)).credential(anyString());
+        verify(dao).account(accountModel().toBuilder().keyId("first-key").build());
+        verify(dao).account(accountModel().toBuilder().keyId("second-key").build());
+        assertThat(result("already_copied")).isEqualTo(2);
+    }
+
+    @Test
+    void returningToAnEarlierOwnerChecksItsStatusAgain() {
+        completed.set(true);
+        var first = statusRow("alice", KeyOwnerStatus.ACTIVE, 123);
+        var second = statusRow("bob", KeyOwnerStatus.ACTIVE, 123);
+        when(dao.ownerPage(null, 500)).thenReturn(new Page<>(List.of(first, second, first), null));
+        when(dao.accountPage(null, 500)).thenReturn(new Page<>(List.of(), null));
+        when(dao.ownerStatus(any())).thenAnswer(invocation ->
+                Optional.of(new TimedRow<OwnerStatusByAccountModel>(invocation.getArgument(0), 123)));
+
+        task.runUnchecked(() -> { });
+
+        verify(dao, times(2)).ownerStatus(argThat(owner -> owner.getOwnerId().equals("alice")));
+        verify(dao).ownerStatus(argThat(owner -> owner.getOwnerId().equals("bob")));
+    }
+
+    @Test
+    void changedOwnerStatusOrTimestampIsCheckedAgainWithinTheScan() {
+        completed.set(true);
         when(dao.ownerPage(null, 500)).thenReturn(new Page<>(List.of(
-                new TimedRow<>(model, 0, status == null ? Map.of() : Map.of("owner_status", 123L))), null));
+                statusRow("owner", KeyOwnerStatus.ACTIVE, 123),
+                statusRow("owner", KeyOwnerStatus.SUSPENDED, 123),
+                statusRow("owner", KeyOwnerStatus.SUSPENDED, 124)), null));
+        when(dao.accountPage(null, 500)).thenReturn(new Page<>(List.of(), null));
+        when(dao.ownerStatus(any())).thenReturn(Optional.of(new TimedRow<>(ownerStatus(KeyOwnerStatus.ACTIVE), 125)));
+
+        task.runUnchecked(() -> { });
+
+        verify(dao, times(3)).ownerStatus(any());
+    }
+
+    @Test
+    void repeatedStatusFailureStaysDirtyAndIsRetriedOnTheNextRun() {
+        var row = statusRow("owner", KeyOwnerStatus.ACTIVE, 123);
+        when(dao.ownerPage(null, 500)).thenReturn(new Page<>(List.of(row, row), null));
+        when(dao.accountPage(null, 500)).thenReturn(new Page<>(List.of(), null));
+        when(dao.ownerStatus(any())).thenThrow(new IllegalStateException("unavailable"));
+
+        task.runUnchecked(() -> { });
+
+        verify(dao).ownerStatus(any());
+        assertThat(statusResult("failed")).isEqualTo(1);
+        verify(markers, never()).markCompleted(anyString(), anyString(), any());
+
+        task.runUnchecked(() -> { });
+
+        verify(dao, times(2)).ownerStatus(any());
+        assertThat(statusResult("failed")).isEqualTo(2);
+        verify(markers, never()).markCompleted(anyString(), anyString(), any());
+    }
+
+    private TimedRow<KeyByOwnerAndServiceModel> statusRow(String ownerId, KeyOwnerStatus status, long timestamp) {
+        var model = KeyByOwnerAndServiceModel.builder().ownerType(KeyOwnerType.USER)
+                .ownerId(ownerId).ownerStatus(status).build();
+        return new TimedRow<>(model, timestamp, status == null ? Map.of() : Map.of("owner_status", timestamp));
+    }
+
+    private void statusPage(KeyOwnerStatus status) {
+        when(dao.ownerPage(null, 500)).thenReturn(new Page<>(List.of(
+                statusRow("owner", status, 123)), null));
         when(dao.accountPage(null, 500)).thenReturn(new Page<>(List.of(), null));
     }
 

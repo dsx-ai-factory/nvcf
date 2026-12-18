@@ -31,6 +31,8 @@ import com.nvidia.apikeys.persistance.models.OwnerStatusByAccountModel;
 import com.nvidia.apikeys.services.ServicesService;
 import com.nvidia.apikeys.vo.KeyByOwnerAndAccountAndServiceVo;
 import com.nvidia.apikeys.vo.KeyByOwnerAndServiceVo;
+import com.nvidia.apikeys.vo.KeyOwnerStatus;
+import com.nvidia.apikeys.vo.KeyOwnerType;
 import com.nvidia.boot.jwt.services.mapping.EncryptedModelConverter;
 import com.nvidia.boot.migration.notification.service.DataMigration;
 import io.micrometer.core.instrument.MeterRegistry;
@@ -160,15 +162,17 @@ public class MultiTenantApiKeysMigrationTask {
     }
 
     private void scan(Summary summary, Runnable renewLock) throws InterruptedException {
-        pages(state -> dao.ownerPage(state, migrationProperties.getPageSize()), row -> copy(row, summary), renewLock);
+        var ownerStatusScan = new OwnerStatusScan();
+        pages(state -> dao.ownerPage(state, migrationProperties.getPageSize()),
+                row -> copy(row, summary, ownerStatusScan), renewLock);
         pages(state -> dao.accountPage(state, migrationProperties.getPageSize()), row -> removeOrphan(row, summary), renewLock);
     }
 
-    private void copy(TimedRow<KeyByOwnerAndServiceModel> source, Summary summary) {
+    private void copy(TimedRow<KeyByOwnerAndServiceModel> source, Summary summary, OwnerStatusScan ownerStatusScan) {
         var model = source.model();
         try {
             if (StringUtils.isBlank(model.getKeyId())) {
-                copyOwnerStatus(source, properties.getNcaId(), summary);
+                copyOwnerStatus(source, properties.getNcaId(), summary, ownerStatusScan);
                 record(summary, "skipped", false);
                 return;
             }
@@ -181,7 +185,7 @@ public class MultiTenantApiKeysMigrationTask {
             if (ncaId.isEmpty()) {
                 return;
             }
-            copyOwnerStatus(source, properties.getNcaId(), summary);
+            copyOwnerStatus(source, properties.getNcaId(), summary, ownerStatusScan);
             copyKey(source, key, credential, ncaId.get(), summary);
         } catch (RuntimeException e) {
             Span.current().recordException(e).setAttribute("error", true).setStatus(StatusCode.ERROR);
@@ -248,14 +252,21 @@ public class MultiTenantApiKeysMigrationTask {
         return accountConverter.modelToVo(model).equals(target);
     }
 
-    private void copyOwnerStatus(TimedRow<KeyByOwnerAndServiceModel> source, String ncaId, Summary summary) {
+    private void copyOwnerStatus(TimedRow<KeyByOwnerAndServiceModel> source, String ncaId, Summary summary,
+            OwnerStatusScan scan) {
         var owner = source.model();
+        var timestamp = source.writeTimes().get(KeyByOwnerAndServiceModel.COLUMN_OWNER_STATUS);
+        var snapshot = new OwnerStatusSnapshot(ncaId, owner.getOwnerType(), owner.getOwnerId(),
+                owner.getOwnerStatus(), timestamp, owner.getOwnerStatusUpdatedAt());
+        if (snapshot.equals(scan.last)) {
+            return;
+        }
+        scan.last = snapshot;
         try {
             if (owner.getOwnerStatus() == null) {
                 recordOwnerStatus(summary, "skipped", false);
                 return;
             }
-            var timestamp = source.writeTimes().get(KeyByOwnerAndServiceModel.COLUMN_OWNER_STATUS);
             if (timestamp == null) {
                 throw new IllegalStateException("Legacy owner status write timestamp is missing");
             }
@@ -275,7 +286,9 @@ public class MultiTenantApiKeysMigrationTask {
             if (dao.ownerStatus(target).filter(row -> statusCopied(row, target, timestamp)).isEmpty()) {
                 log.atWarn().addKeyValue("ownerType", owner.getOwnerType()).addKeyValue("ownerId", owner.getOwnerId())
                         .addKeyValue("keyId", owner.getKeyId()).addKeyValue("ncaId", ncaId)
-                        .log("Owner-status copy verification failed; migration will retry");
+                        .log("Owner-status copy verification failed; migration will retry: "
+                                        + "ownerType=\"{}\" ownerId=\"{}\" keyId=\"{}\" ncaId=\"{}\"",
+                                owner.getOwnerType(), owner.getOwnerId(), owner.getKeyId(), ncaId);
                 recordOwnerStatus(summary, "retry", true);
                 return;
             }
@@ -375,7 +388,10 @@ public class MultiTenantApiKeysMigrationTask {
         log.atWarn().addKeyValue("keyId", key.getKeyId()).addKeyValue("ncaId", key.getNcaId())
                 .addKeyValue("ownerType", key.getOwnerType()).addKeyValue("ownerId", key.getOwnerId())
                 .addKeyValue("issuerServiceId", key.getIssuerServiceId()).addKeyValue("reason", reason)
-                .log("Multi-tenant API Keys migration will retry key");
+                .log("Multi-tenant API Keys migration will retry key: keyId=\"{}\" ncaId=\"{}\" "
+                                + "ownerType=\"{}\" ownerId=\"{}\" issuerServiceId=\"{}\" reason=\"{}\"",
+                        key.getKeyId(), key.getNcaId(), key.getOwnerType(), key.getOwnerId(),
+                        key.getIssuerServiceId(), reason);
         record(summary, "retry", true);
     }
 
@@ -383,6 +399,13 @@ public class MultiTenantApiKeysMigrationTask {
         registry.counter(KEYS_METRIC, "result", result).increment();
         summary.counts.merge(result, 1L, Long::sum);
         summary.clean &= !dirty;
+    }
+
+    private record OwnerStatusSnapshot(String ncaId, KeyOwnerType ownerType, String ownerId,
+            KeyOwnerStatus status, Long timestamp, Instant updatedAt) { }
+
+    private static class OwnerStatusScan {
+        private OwnerStatusSnapshot last;
     }
 
     private static class Summary {
