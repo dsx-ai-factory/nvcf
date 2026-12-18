@@ -1,0 +1,39 @@
+-- Two utils replicas on one node read the same log files. NVCA marks one of them as the log reader in the pod
+-- annotations. A pod with the annotations file (an HA utils replica) exports only while it is marked as the reader,
+-- so until its first mark arrives it drops records rather than export them twice. A pod without the file (the bare
+-- utils pod) always exports. The file is read at most once per second; a failed read after the file was seen keeps
+-- the last decision.
+local annotations_file = "{{.AnnotationsFile}}"
+local reader_mark = [[{{.ReaderMark}}]]
+local checked_at = -1
+local seen_file = false
+local export = true
+
+local function exporting()
+    local now = os.time()
+    if now ~= checked_at then
+        checked_at = now
+        local f = io.open(annotations_file, "r")
+        if f then
+            seen_file = true
+            export = false
+            for line in f:lines() do
+                if line == reader_mark then
+                    export = true
+                    break
+                end
+            end
+            f:close()
+        elseif not seen_file then
+            export = true
+        end
+    end
+    return export
+end
+
+function log_reader(tag, timestamp, record)
+    if exporting() then
+        return 0, timestamp, record
+    end
+    return -1, timestamp, record
+end

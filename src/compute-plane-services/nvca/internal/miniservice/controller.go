@@ -128,6 +128,17 @@ type ControllerOptions struct {
 	// profiling enabled. Shared with BackendK8sCache.
 	NsightProfilingAllowlist *profiling.Allowlist
 
+	// UtilsHAMode is the utils HA mode: UtilsHAModeNone or empty (one bare utils pod, the default), UtilsHAModePreferred
+	// or UtilsHAModeEnforced (two utils replicas with soft or hard pod anti-affinity). Replicas are only created when
+	// utilsHAImplemented is true and the instance concurrency allows at least one request per replica. An unknown value
+	// means none.
+	UtilsHAMode string
+	// WorkerIdentityEnabled gates projected ServiceAccount token provisioning for
+	// MiniService utils pods (self-hosted PSAT mode).
+	WorkerIdentityEnabled bool
+	// ClusterID is the NVCF cluster identifier, used to set the PSAT token audience.
+	ClusterID string
+
 	// Internal use.
 	cacheDir string
 }
@@ -185,6 +196,7 @@ func BuildController(ctx context.Context,
 		cfg:               cfg,
 		Client:            metrics.NewInstrumentedCRClient(mgr.GetClient()),
 		RESTConfig:        mgr.GetConfig(),
+		apiReader:         mgr.GetAPIReader(),
 		ReValClient:       rvClient,
 		tracer:            otel.NewTracer(),
 		Decoder:           newFlexibleDecoder(mgr.GetScheme(), extraGVKs...),
@@ -195,6 +207,8 @@ func BuildController(ctx context.Context,
 		enabledAttrs:      enabledAttrs,
 		gvkCache:          gvkc,
 		now:               time.Now,
+		// The reconcile context comes from the manager and carries no logrus entry, so keep the agent's here.
+		replicaEventLog: core.GetLogger(ctx),
 		newImpersonatingClient: func(namespace string) (client.Client, error) {
 			username := miniservice.InstanceServiceAccountUsername(namespace)
 			cfg := rest.CopyConfig(mgr.GetConfig())

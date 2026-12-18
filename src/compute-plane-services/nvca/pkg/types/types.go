@@ -253,6 +253,23 @@ const (
 	ErrorSourceTaskContainer = "task_container"
 )
 
+// WorkerIdentifier identifies a single worker pod by name and UID.
+type WorkerIdentifier struct {
+	Name string `json:"name"`
+	UID  string `json:"uid"`
+}
+
+// WorkerAuth carries the worker identity set that ICMS stores for a given instance.
+// Populated by NVCA for MiniService instances when delegated worker tokens are enabled.
+// ICMS matches a worker token's subject, namespace, ServiceAccount UID, and pod name+UID
+// against these values.
+type WorkerAuth struct {
+	Sub               string             `json:"sub"`
+	Namespace         string             `json:"namespace"`
+	SAuid             string             `json:"saUid"`
+	WorkerIdentifiers []WorkerIdentifier `json:"workerIdentifiers"`
+}
+
 type ICMSInstanceStatusUpdateRequest struct {
 	Status           ICMSRequestStatus        `json:"status,omitempty"`
 	InstanceState    ICMSInstanceState        `json:"instanceState,omitempty"`
@@ -265,7 +282,8 @@ type ICMSInstanceStatusUpdateRequest struct {
 	InstanceIPs      []string                 `json:"instanceIps,omitempty"`
 	// FailureCategory is NVCA-only (not sent to ICMS). Same value as
 	// nvca_workload_result_total's failure_category; stamped on K8s Event annotations for FnDs.
-	FailureCategory string `json:"-"`
+	FailureCategory string      `json:"-"`
+	WorkerAuth      *WorkerAuth `json:"workerAuth,omitempty"`
 }
 
 type ICMSRequestUpdateInfo struct {

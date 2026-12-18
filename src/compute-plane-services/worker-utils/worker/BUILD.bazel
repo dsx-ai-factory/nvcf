@@ -4,6 +4,7 @@ go_library(
     name = "worker",
     srcs = [
         "cancel.go",
+        "concurrency_share.go",
         "large.go",
         "refresh.go",
         "shutdown.go",
@@ -64,6 +65,7 @@ go_test(
     name = "worker_test",
     srcs = [
         "cancel_test.go",
+        "concurrency_share_test.go",
         "consumer_setup_test.go",
         "embedded_nats_test.go",
         "fixedports_test.go",

@@ -42,6 +42,7 @@ import (
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
 	"github.com/google/go-containerregistry/pkg/name"
+	"github.com/sirupsen/logrus"
 	otelattr "go.opentelemetry.io/otel/attribute"
 	otelcodes "go.opentelemetry.io/otel/codes"
 	oteltrace "go.opentelemetry.io/otel/trace"
@@ -79,6 +80,8 @@ import (
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/nvca/enforce/kaischeduler"
 	nvcastorage "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/storage"
 	nvcatypes "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/types"
+
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/miniservice"
 )
 
 type Reconciler struct {
@@ -86,8 +89,10 @@ type Reconciler struct {
 
 	cfg nvcaconfig.Config
 
-	Client      client.Client
-	RESTConfig  *rest.Config
+	Client     client.Client
+	RESTConfig *rest.Config
+	// apiReader reads the API server without the cache, for checks that must see objects created just before.
+	apiReader   client.Reader
 	Decoder     runtime.Decoder
 	ReValClient ReValClient
 	NFClient    nodefeatures.Client
@@ -117,6 +122,12 @@ type Reconciler struct {
 	// Cache of failed workload update attempts by revision to avoid unnecessary expensive operations like rendering.
 	failedWorkloadUpdateRevisionCache     map[string]error
 	failedWorkloadUpdateRevisionCacheLock sync.RWMutex
+
+	// HA instances serving fewer utils replicas than desired, for the degraded-instances gauge.
+	utilsDegraded utilsDegradedTracker
+	// replicaEventLog is the agent logger for the utils replica events, which need the warn level that
+	// logr does not have. Nil falls back to the logr logger of the reconcile context.
+	replicaEventLog *logrus.Entry
 }
 
 // permissionCheckerFunc checks if c can perform a minimal set of actions on an object
@@ -161,6 +172,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 	if err := r.Client.Get(ctx, req.NamespacedName, ms); err != nil {
 		if apierrors.IsNotFound(err) {
 			log.Info("MiniService was deleted, skipping requeue")
+			r.utilsDegraded.forget(req.NamespacedName, r.Metrics.SetUtilsReplicasDegradedInstances)
 			return reconcile.Result{}, nil
 		}
 		return reconcile.Result{}, err
@@ -627,6 +639,13 @@ func (r *Reconciler) doInstall(ctx context.Context,
 	if err != nil {
 		return reconcile.Result{}, err
 	}
+	// Workload charts must never assume or alter the worker identity. This check runs regardless
+	// of HelmRBACEnforcement and before any infrastructure is created; the admission webhook applies
+	// the same rule as defense in depth. The update path returns a non-terminal error instead.
+	if err := miniservice.ValidateWorkloadObjects(workloadObjs); err != nil {
+		return reconcile.Result{}, reconcile.TerminalError(
+			fmt.Errorf("workload objects violate worker identity restrictions: %w", err))
+	}
 	// Persist workload config decoded from the rendered workload config ConfigMap so later
 	// reconciles (e.g. status) can source it from the spec.
 	if err := r.saveWorkloadConfig(ctx, ms, workloadConfig); err != nil {
@@ -852,7 +871,55 @@ func (r *Reconciler) doInstall(ctx context.Context,
 		return reconcile.Result{}, reconcile.TerminalError(err)
 	}
 
-	infraObjs = append(infraObjs, utilsPod)
+	workerToken := false
+	if r.WorkerIdentityEnabled {
+		env, err := parseWorkloadEnvSet(icmsReq)
+		if err != nil {
+			return reconcile.Result{}, reconcile.TerminalError(fmt.Errorf("decode workload environment: %w", err))
+		}
+		var reason string
+		if workerToken, reason = workerTokenEligible(ms, env); !workerToken {
+			log.Info("Utils pod keeps the bootstrap worker credential", "reason", reason)
+		}
+	}
+	if workerToken {
+		ready, err := r.ensureUtilsPodWorkerIdentity(ctx, ms, utilsPod)
+		if err != nil {
+			return reconcile.Result{}, err
+		}
+		if !ready {
+			return reconcile.Result{Requeue: true}, nil
+		}
+		if mode, _ := NormalizeUtilsHAMode(r.UtilsHAMode); utilsHAImplemented && mode != UtilsHAModeNone {
+			// HA replicas: a replacement runs worker-init after the bootstrap token has expired.
+			injectWorkerTokenIntoInit(utilsPod)
+		}
+	}
+
+	// One bare utils pod, or the HA Deployment when that path is enabled and allowed (see utilsInfraObject).
+	hautils, err := r.utilsInfraObject(ctx, log, ms, utilsPod)
+	if err != nil {
+		return reconcile.Result{}, err
+	}
+	if hautils.Requeue {
+		return reconcile.Result{Requeue: true}, nil
+	}
+	if hautils.Deployment != nil && chartObjectHoldsUtilsDeploymentKey(ctx, r.Client.Scheme(), workloadObjs) != nil {
+		err := reconcile.TerminalError(fmt.Errorf("the chart renders a Deployment named %q, which utils HA reserves for the "+
+			"utils replicas; rename the chart Deployment or turn utils HA off", UtilsDeploymentName))
+		log.Error(err, "Chart object collides with the utils Deployment")
+		return reconcile.Result{}, err
+	}
+	if hautils.Unrecoverable != "" {
+		err := reconcile.TerminalError(fmt.Errorf("the utils Deployment of this HA instance is gone and cannot be rebuilt (%s); "+
+			"redeploy the instance", hautils.Unrecoverable))
+		log.Error(err, "Utils HA install cannot complete")
+		return reconcile.Result{}, err
+	}
+	utilsHA := hautils.Plan
+	if hautils.Apply != nil {
+		infraObjs = append(infraObjs, hautils.Apply)
+	}
 
 	if r.FeatureFlagFetcher.IsAttributeEnabled(featureflag.AttrNVLinkOptimized) &&
 		!workloadConfig.IsFeatureFlagEnabled(featureflag.DisableNVLinkComputeDomain) {
@@ -867,35 +934,27 @@ func (r *Reconciler) doInstall(ctx context.Context,
 	}
 
 	err = r.applyInfra(ctx, ms, infraObjectMutators, genericInfraMutator, infraObjs...)
+	r.recordBareUtilsPodAfterApply(ctx, ms, hautils, err)
 	if err != nil {
 		return reconcile.Result{}, err
 	}
 
-	// The utils pod has several init containers that may write files needed by workload pods,
-	// like secrets.json. These init containers should complete before applying workload objects.
-	if err := r.Client.Get(ctx, client.ObjectKeyFromObject(utilsPod), utilsPod); err == nil {
-		// Ensure pod is in a healthy state so an initialized but errored pod
-		// does not result in workload apply.
-		schedulingTimeout := getPodSchedulingTimeout(ctx, icmsReq, r.K8sTimeConfig)
-		if status := getPodStatus(utilsPod, r.K8sTimeConfig, schedulingTimeout); status.TerminalBad {
-			return reconcile.Result{}, reconcile.TerminalError(fmt.Errorf("utils pod is %s: %s", status.Status, status.Reason))
+	// The utils pods have init containers that may write files needed by workload pods, like secrets.json. These init
+	// containers should complete before applying workload objects.
+	if utilsHA.Replicas > 1 && hautils.Deployment != nil {
+		// Record the HA instance only after the Deployment exists. An existing Deployment is recorded too, so the record is
+		// recovered from the instance-owned Deployment if NVCA restarted before the record was saved.
+		if requeue, err := r.recordOwnedUtilsHA(ctx, ms, utilsHA.Replicas); err != nil || requeue {
+			if err != nil {
+				log.Error(err, "Cannot record the utils HA instance")
+			}
+			return reconcile.Result{Requeue: requeue}, err
 		}
-		if !isInitContainersComplete(utilsPod) {
-			log.V(1).Info("Utils pod init containers have not completed, waiting for initialization event")
-			return reconcile.Result{RequeueAfter: r.utilsPodInitRequeueAfter(ctx, utilsPod, schedulingTimeout)}, nil
-		}
-		log.V(1).Info("Utils pod init containers have completed, proceeding with install")
-	} else if apierrors.IsNotFound(err) {
-		// Utils pod not found yet - may still be creating, wait for it.
-		log.V(1).Info("Utils pod not found yet, waiting for creation")
-		return reconcile.Result{Requeue: true}, nil
-	} else if k8sutil.IsTransientK8sError(err) {
-		log.V(1).Info("Transient error getting utils pod, will retry", "error", err)
-		return reconcile.Result{Requeue: true}, nil
-	} else {
-		log.Error(err, "Non-transient error getting utils pod")
-		return reconcile.Result{}, err
 	}
+	if proceed, res, err := r.utilsInitState(ctx, ms, icmsReq, log, false); err != nil || !proceed {
+		return res, err
+	}
+	log.V(1).Info("Utils init containers have completed, proceeding with install")
 
 	err = r.applyWorkload(ctx, ms, genericWorkloadMutator, workloadObjs...)
 	if err != nil {
@@ -1013,6 +1072,24 @@ func (r *Reconciler) doUpdateWorkload(ctx context.Context,
 		return reconcile.Result{}, err
 	}
 
+	// Checked before anything is applied, so a rejected update leaves the running workload unchanged. The error is not
+	// terminal: the instance keeps running and the update proceeds once the values change.
+	switch collides, requeue, err := r.updateCollidesWithUtilsDeployment(ctx, ms, workloadObjs); {
+	case err != nil:
+		return reconcile.Result{}, err
+	case requeue:
+		return reconcile.Result{Requeue: true}, nil
+	case collides:
+		log.Error(errUtilsDeploymentKeyReserved, "Workload update collides with the utils Deployment. MiniService must be "+
+			"updated with new values to progress update")
+		// The instance stays in Installing until the values change, so the status path does not run: keep the replica
+		// health (degraded condition and gauge) current here.
+		if _, err := r.haUtilsView(ctx, ms, icmsReq, true); err != nil {
+			logUtilsAnnotationError(ctx, err, "Cannot refresh the utils replica health")
+		}
+		return reconcile.Result{}, errUtilsDeploymentKeyReserved
+	}
+
 	log.Info("Updating MiniService workload", "revision", ms.Status.Revision)
 
 	// Update the resources status in the MiniService status.
@@ -1024,31 +1101,19 @@ func (r *Reconciler) doUpdateWorkload(ctx context.Context,
 
 	// The utils pod has several init containers that may write files needed by workload pods,
 	// like secrets.json. These init containers should complete before updating workload objects.
-	utilsPod := &corev1.Pod{}
-	utilsPodKey := client.ObjectKey{Namespace: ms.Spec.Namespace, Name: common.UtilsPodName}
-	switch err := r.Client.Get(ctx, utilsPodKey, utilsPod); {
-	case err == nil:
-		// Ensure pod is in a healthy state so an initialized but errored pod
-		// does not result in workload apply.
-		schedulingTimeout := getPodSchedulingTimeout(ctx, icmsReq, r.K8sTimeConfig)
-		if status := getPodStatus(utilsPod, r.K8sTimeConfig, schedulingTimeout); status.TerminalBad {
-			return reconcile.Result{}, reconcile.TerminalError(fmt.Errorf("utils pod is %s: %s", status.Status, status.Reason))
-		}
-		if !isInitContainersComplete(utilsPod) {
-			log.V(1).Info("Utils pod init containers have not completed, waiting for initialization event to update workload")
-			return reconcile.Result{RequeueAfter: r.utilsPodInitRequeueAfter(ctx, utilsPod, schedulingTimeout)}, nil
-		}
-		log.V(1).Info("Utils pod init containers have completed, proceeding with workload update")
-	case apierrors.IsNotFound(err):
-		// The utils pod must exist at this point in the instance's lifecycle,
-		// so NotFound errors are considered non-transient.
-		log.Error(err, "Utils pod expected to be found but was not during workload update")
-		return reconcile.Result{}, reconcile.TerminalError(err)
-	case k8sutil.IsTransientK8sError(err):
-		log.V(1).Info("Transient error getting utils pod, will retry", "error", err)
-		return reconcile.Result{Requeue: true}, nil
-	default:
-		log.Error(err, "Non-transient error getting utils pod during workload update")
+	// The utils pod, or the replicas of an HA instance, must exist at this point in the instance's lifecycle, so a missing
+	// one is terminal.
+	if proceed, res, err := r.utilsInitState(ctx, ms, icmsReq, log, true); err != nil || !proceed {
+		return res, err
+	}
+	log.V(1).Info("Utils init containers have completed, proceeding with workload update")
+
+	// Same rule as install, but a running workload keeps running: return a non-terminal error, as for
+	// the terminal preparation and apply errors above and below.
+	if err := miniservice.ValidateWorkloadObjects(workloadObjs); err != nil {
+		err = fmt.Errorf("workload objects violate worker identity restrictions: %w", err)
+		log.Error(err, "Updated workload objects rejected. "+
+			"MiniService must be updated with new values to progress update")
 		return reconcile.Result{}, err
 	}
 
@@ -1318,10 +1383,20 @@ func (r *Reconciler) stopUtilsPodBeforeChart(ctx context.Context,
 ) (res reconcile.Result, stopping bool) {
 	log := logf.FromContext(ctx)
 
+	res, stopping, ha, haKnown := r.stopUtilsReplicasBeforeChart(ctx, ms)
+	if stopping || ha {
+		return res, stopping
+	}
+
 	utilsPod := &corev1.Pod{}
 	utilsPodKey := client.ObjectKey{Namespace: ms.Spec.Namespace, Name: common.UtilsPodName}
 	switch err := r.Client.Get(ctx, utilsPodKey, utilsPod); {
 	case err == nil:
+		// When the utils Deployment could not be read, a Pod named utils may be a chart Pod of an HA instance. Only a
+		// Pod that runs the worker is stopped then.
+		if !haKnown && !k8sutil.HasInfraWorkerContainer(utilsPod) {
+			return reconcile.Result{}, false
+		}
 	case apierrors.IsNotFound(err):
 		return reconcile.Result{}, false
 	case k8sutil.IsTransientK8sError(err):
@@ -1376,6 +1451,68 @@ func (r *Reconciler) stopUtilsPodBeforeChart(ctx context.Context,
 	return reconcile.Result{RequeueAfter: requeueAfter}, true
 }
 
+// stopUtilsReplicasBeforeChart stops the utils replicas of an HA instance before the chart is removed, as
+// stopUtilsPodBeforeChart does for the bare utils pod: it deletes the owned utils Deployment in the foreground and waits
+// until it is gone, or utilsPodStopSlack past the replicas' deletion deadline. ha reports an HA instance, which has no
+// bare utils pod to stop. haKnown is false when the Deployment could not be read and the instance has no HA record.
+func (r *Reconciler) stopUtilsReplicasBeforeChart(ctx context.Context,
+	ms *v1alpha1.MiniService,
+) (res reconcile.Result, stopping, ha, haKnown bool) {
+	log := logf.FromContext(ctx)
+
+	_, recorded := recordedUtilsHA(ms)
+	dep, err := getOwnedUtilsDeployment(ctx, r.Client, ms)
+	switch {
+	case err != nil && k8sutil.IsTransientK8sError(err):
+		log.V(1).Info("Transient error getting the utils Deployment for cleanup, will retry", "error", err.Error())
+		return reconcile.Result{Requeue: true}, true, recorded, recorded
+	case err != nil:
+		log.Error(err, "Failed to get the utils Deployment for cleanup, removing the chart without waiting")
+		return reconcile.Result{}, false, recorded, recorded
+	case dep == nil:
+		return reconcile.Result{}, false, recorded, true
+	}
+
+	gracePeriod := int64(corev1.DefaultTerminationGracePeriodSeconds)
+	if dep.Spec.Template.Spec.TerminationGracePeriodSeconds != nil {
+		gracePeriod = *dep.Spec.Template.Spec.TerminationGracePeriodSeconds
+	}
+	requeueAfter := utilsPodStopSlack + time.Duration(gracePeriod)*time.Second
+	if dep.DeletionTimestamp == nil {
+		pp := client.PropagationPolicy(metav1.DeletePropagationForeground)
+		switch err := r.Client.Delete(ctx, dep, pp); {
+		case err == nil:
+		case apierrors.IsNotFound(err):
+			return reconcile.Result{}, false, true, true
+		case k8sutil.IsTransientK8sError(err):
+			log.V(1).Info("Transient error deleting the utils Deployment for cleanup, will retry", "error", err.Error())
+			return reconcile.Result{Requeue: true}, true, true, true
+		default:
+			log.Error(err, "Failed to delete the utils Deployment for cleanup, removing the chart without waiting")
+			return reconcile.Result{}, false, true, true
+		}
+		log.Info("Stopping the utils replicas before removing the chart", "deployment", dep.Name)
+	} else {
+		deadline := dep.DeletionTimestamp.Add(requeueAfter)
+		if requeueAfter = deadline.Sub(r.now()); requeueAfter <= 0 {
+			log.Info("Utils replicas did not stop by their deadline, removing the chart",
+				"deployment", dep.Name, "deadline", deadline)
+			return reconcile.Result{}, false, true, true
+		}
+		log.V(1).Info("Waiting for the utils replicas to stop before removing the chart",
+			"deployment", dep.Name, "deadline", deadline)
+	}
+
+	meta.SetStatusCondition(&ms.Status.Conditions, metav1.Condition{
+		Type:   v1alpha1.MiniServiceConditionCleanupSuccessful,
+		Status: metav1.ConditionFalse,
+		Reason: "SomeObjectsPendingDeletion",
+		Message: fmt.Sprintf("Objects: %q",
+			fmt.Sprintf("%s, %s;", r.getObjectGVKOrUnknown(ctx, dep).String(), dep.Name)),
+	})
+	return reconcile.Result{RequeueAfter: requeueAfter}, true, true, true
+}
+
 func (r *Reconciler) doCleanup(ctx context.Context, //nolint:gocyclo
 	ms *v1alpha1.MiniService,
 ) (reconcile.Result, error) {
@@ -1419,22 +1556,29 @@ func (r *Reconciler) doCleanup(ctx context.Context, //nolint:gocyclo
 				})
 			}
 		}
+		// Pods are listed first: a ReplicaSet exists before its pods, so every listed replica finds its ReplicaSet in
+		// the later list.
+		if i := slices.Index(gvks, podGVK); i > 0 {
+			gvks[0], gvks[i] = gvks[i], gvks[0]
+		}
 		for _, gvk := range gvks {
 			lobjs, err := r.list(ctx, ms, gvk)
 			if err != nil {
 				return reconcile.Result{}, err
 			}
-			for i := 0; i < len(lobjs); i++ {
-				if nvcatypes.IsInfraOwnedObject(lobjs[i]) {
-					lobjs = slices.Delete(lobjs, i, i+1)
-					i--
-				} else if t, ok := lobjs[i].(*corev1.Pod); ok && (t.Name == nvcastorage.SMBServerPodName || k8sutil.IsUtilsPod(t)) {
-					lobjs = slices.Delete(lobjs, i, i+1)
-					i--
-				}
-			}
 			objs = append(objs, lobjs...)
 		}
+		// Utils replicas of an HA instance are found through the owner chain from its utils Deployment, so they are kept
+		// out of the workload objects like the bare utils pod. The chain comes from the lists above: an extra read
+		// that fails must not block the cleanup of an instance without HA utils.
+		haUtilsPods := haUtilsPodUIDsIn(ms, objs)
+		objs = slices.DeleteFunc(objs, func(o client.Object) bool {
+			if nvcatypes.IsInfraOwnedObject(o) {
+				return true
+			}
+			t, ok := o.(*corev1.Pod)
+			return ok && (t.Name == nvcastorage.SMBServerPodName || isUtilsPodInCleanup(t, haUtilsPods))
+		})
 	} else {
 		log.V(1).Info("Using cached rendered object data in cleanup")
 
@@ -1492,12 +1636,7 @@ func (r *Reconciler) doCleanup(ctx context.Context, //nolint:gocyclo
 
 	// The utils pod will have some termination grace period set for whichever workload it monitors.
 	// This will determine how long to allow workload objects to delete before infra is deleted.
-	var termGP time.Duration
-	utilsPod := &corev1.Pod{}
-	if err := r.Client.Get(ctx, client.ObjectKey{Namespace: ms.Spec.Namespace, Name: common.UtilsPodName}, utilsPod); err == nil &&
-		utilsPod.Spec.TerminationGracePeriodSeconds != nil {
-		termGP = time.Duration(*utilsPod.Spec.TerminationGracePeriodSeconds) * time.Second
-	}
+	termGP, _ := r.utilsTerminationGracePeriod(ctx, ms)
 
 	// Wait for workload objects to terminate before terminating infra objects unless a grace period is reached.
 	cleanupCond := meta.FindStatusCondition(ms.Status.Conditions, v1alpha1.MiniServiceConditionCleanupSuccessful)

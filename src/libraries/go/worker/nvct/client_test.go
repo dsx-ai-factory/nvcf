@@ -176,6 +176,7 @@ func TestSendResultMetadata(t *testing.T) {
 		ctx,
 		mockClient.Client,
 		mockClient.NvctTokenProvider,
+		false,
 	)
 	defer func() {
 		if err := mockStreamingClient.Close(); err != nil {
