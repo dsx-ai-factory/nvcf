@@ -2168,11 +2168,12 @@ func TestStargateProviderRecordsRefusedRedirectStatus(t *testing.T) {
 	}
 }
 
+// proxyTestRequest holds its body in memory, as the gateway's handlers do.
 func proxyTestRequest(body string) *ProxyRequest {
 	return &ProxyRequest{
 		Method:        http.MethodPost,
 		Path:          "/v1/responses",
-		Body:          io.NopCloser(strings.NewReader(body)),
+		Body:          BytesBody([]byte(body)),
 		ContentLength: int64(len(body)),
 	}
 }

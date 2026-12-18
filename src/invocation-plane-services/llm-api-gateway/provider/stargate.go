@@ -634,17 +634,11 @@ func (p *StargateProvider) Proxy(
 		RawQuery: request.RawQuery,
 	})
 	var body io.Reader = request.Body
-	if request.Body != nil && request.ContentLength > 0 {
-		// Callers hold a body of known length in memory. A bytes.Reader lets
-		// net/http rewind it, so the transport can send the request again when
+	if inMemory, ok := request.Body.(bytesBody); ok {
+		// net/http rewinds a *bytes.Reader from a snapshot of it, without
+		// copying the bytes, so the transport can send the request again when
 		// a reused connection failed before any of it was written.
-		data, err := io.ReadAll(request.Body)
-		_ = request.Body.Close()
-		if err != nil {
-			cancel()
-			return nil, fmt.Errorf("read stargate proxy request body: %w", err)
-		}
-		body = bytes.NewReader(data)
+		body = inMemory.Reader
 	}
 	outbound, err := http.NewRequestWithContext(
 		requestCtx,
