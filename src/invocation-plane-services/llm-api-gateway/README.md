@@ -52,7 +52,9 @@ Each request is normalized into a function-scoped request context.
   `X-NVCF-Function-ID`; the multipart payload is preserved and the configured
   downstream model is forwarded through headers.
 - `Authorization: Bearer ...` is treated as the caller principal for telemetry
-  and is forwarded to NVCF gRPC auth when that adapter is configured.
+  and is forwarded to NVCF gRPC auth when that adapter is configured. With
+  that adapter, an inference request without a credential gets 401 before the
+  gateway reads its body, so it never gets a body error such as 413.
 - `X-Request-ID` is kept when it is at most 128 characters and uses `A-Z`,
   `a-z`, `0-9`, `.`, `_`, `:`, or `-`. Otherwise the gateway generates one.
 - `X-NVCF-Target-Region` is forwarded into the request context.
@@ -329,8 +331,14 @@ Useful overrides:
   when Olric is off (default `100000`)
 - `NVCF_GATEWAY_INFERENCE_WRITE_TIMEOUT` to cap how long one response write
   may stall on a client that stopped reading (default `60s`, `0s` disables).
-  It applies only while a write is in progress, so long streams, long
-  generations, and upstream pauses are not cut off.
+  It applies only while a write is in progress, so slow uploads, long streams,
+  long generations, and upstream pauses are not cut off.
+- `NVCF_GATEWAY_INFERENCE_READ_TIMEOUT` to cap how long the body of an
+  inference request may take to arrive, counted from when the gateway has the
+  request headers (default `15s`, must be more than `0s`). A body still
+  arriving at the deadline gets 408. Other routes keep the 15 second server
+  read timeout. The Helm chart sets it with
+  `llmApiGateway.config.inferenceReadTimeout`.
 - `NVCF_GRPC_ADDR` to enable NVCF gRPC auth
 - `SECRETS_PATH` for the gateway-to-NVCF secrets file. Use `nvcfApiToken` for
   fixed bearer-token auth, or `id` and `secret` with `OAUTH2_PROVIDER_HOST` for

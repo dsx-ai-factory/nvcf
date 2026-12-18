@@ -44,12 +44,17 @@ go_test(
     name = "server_test",
     srcs = [
         "last_cluster_test.go",
+        "request_deadline_test.go",
         "server_test.go",
     ],
     embed = [":server"],
     deps = [
+        "//src/invocation-plane-services/llm-api-gateway/api",
         "//src/invocation-plane-services/llm-api-gateway/config",
         "//src/invocation-plane-services/llm-api-gateway/internal/olrictest",
+        "//src/invocation-plane-services/llm-api-gateway/nvcf",
         "//src/invocation-plane-services/llm-api-gateway/provider",
+        "@org_golang_google_grpc//codes",
+        "@org_golang_google_grpc//status",
     ],
 )

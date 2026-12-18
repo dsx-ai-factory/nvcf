@@ -90,7 +90,13 @@ func New(
 	e.HideBanner = true
 	e.HidePort = true
 	e.Use(echoMiddleware.Recover())
-	e.Use(api.NewContextMiddleware(cfg))
+	var contextOptions []api.ContextOption
+	if authClient != nil {
+		// Without a credential the auth middleware rejects the request
+		// anyway, so reject it before waiting for the body.
+		contextOptions = append(contextOptions, api.RequireCredential())
+	}
+	e.Use(api.NewContextMiddleware(cfg, contextOptions...))
 	e.Use(api.NewNVCFAuthMiddleware(authClient))
 
 	// Start replaces e.Start, which would overwrite this handler.

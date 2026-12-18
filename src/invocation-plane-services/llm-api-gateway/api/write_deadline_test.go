@@ -31,7 +31,9 @@ import (
 
 	echo "github.com/labstack/echo/v4"
 	"github.com/rs/zerolog"
+	zlog "github.com/rs/zerolog/log"
 
+	"github.com/dsx-ai-factory/nvcf/src/invocation-plane-services/llm-gateway/config"
 	"github.com/dsx-ai-factory/nvcf/src/invocation-plane-services/llm-gateway/requestctx"
 )
 
@@ -89,7 +91,13 @@ func serveWithWriteDeadline(
 			return next(gc)
 		}
 	}
-	e.POST("/v1/responses", handler, withRequestContext, newInferenceWriteDeadlineMiddleware(timeout))
+	withWriteDeadline := func(next echo.HandlerFunc) echo.HandlerFunc {
+		return func(c echo.Context) error {
+			installInferenceWriteDeadline(c, timeout)
+			return next(c)
+		}
+	}
+	e.POST("/v1/responses", handler, withRequestContext, withWriteDeadline)
 
 	req := httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
 	req = req.WithContext(zerolog.New(logs).WithContext(req.Context()))
@@ -293,5 +301,49 @@ func TestInferenceWriteTimeoutLogsOncePerRequest(t *testing.T) {
 				t.Error("write_timeout missing")
 			}
 		})
+	}
+}
+
+// NewContextMiddleware installs the write deadline before it builds the
+// request logger, and the timeout log must still carry the request fields.
+func TestInferenceWriteTimeoutLogCarriesRequestFields(t *testing.T) {
+	var logs bytes.Buffer
+	oldLogger := zlog.Logger
+	zlog.Logger = zerolog.New(&logs)
+	t.Cleanup(func() { zlog.Logger = oldLogger })
+
+	e := echo.New()
+	e.Use(NewContextMiddleware(config.Default()))
+	e.POST(chatCompletionsEndpointPath, func(c echo.Context) error {
+		_, err := c.Response().Write([]byte("data: x\n\n"))
+		return err
+	})
+	req := httptest.NewRequest(http.MethodPost, chatCompletionsEndpointPath, strings.NewReader(`{"model":"fn-alpha/company-name/model-name"}`))
+	req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+	req.Header.Set(HeaderRequestID, "request-timeout-log")
+	recorder := &deadlineRecorder{
+		ResponseRecorder: httptest.NewRecorder(),
+		writeErr:         fmt.Errorf("write tcp: %w", os.ErrDeadlineExceeded),
+	}
+	e.ServeHTTP(recorder, req)
+
+	var entry map[string]any
+	for _, line := range strings.Split(strings.TrimSpace(logs.String()), "\n") {
+		if strings.Contains(line, "inference response write timed out") {
+			if err := json.Unmarshal([]byte(line), &entry); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if entry == nil {
+		t.Fatalf("no write timeout log in:\n%s", logs.String())
+	}
+	for key, want := range map[string]any{
+		"request_id":  "request-timeout-log",
+		"routing_key": "fn-alpha",
+	} {
+		if entry[key] != want {
+			t.Errorf("%s = %v, want %v", key, entry[key], want)
+		}
 	}
 }
