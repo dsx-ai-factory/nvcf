@@ -56,6 +56,7 @@ import com.nvidia.icms.service.AppAuditService;
 import com.nvidia.icms.service.ByocService;
 import com.nvidia.icms.service.InstanceServiceHelper;
 import com.nvidia.icms.service.account.GpuUsageFilter;
+import com.nvidia.icms.service.extensions.api.PlatformStatusUpdateClusterResolver;
 import com.nvidia.icms.service.internal.InternalInstanceServiceHelper.InstancePlacementValidationResponse;
 import com.nvidia.icms.service.platform.ComputePlatformService;
 import com.nvidia.icms.service.telemetry.TelemetryEventClient;
@@ -82,6 +83,7 @@ import lombok.AllArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.StringUtils;
 import org.springframework.security.access.AccessDeniedException;
+import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.stereotype.Service;
 
 @Slf4j
@@ -117,6 +119,8 @@ public class InternalInstanceService {
 
     private final ComputePlatformService computePlatformService;
 
+    private final PlatformStatusUpdateClusterResolver platformStatusUpdateClusterResolver;
+
     public void updateInstanceStatus(
             @Nullable String instanceRequestId,
             @NotNull String instanceId,
@@ -147,9 +151,9 @@ public class InternalInstanceService {
                                 "Cannot find request with id " + requestId)
                 );
 
-        // Authorize against the stored cluster targets before interpreting caller-supplied placement.
+        // Bind the callback to an authenticated cluster before using placement for batch ownership.
         Optional<ClusterEntity> authorizedCluster = resolveRequestStatusUpdateCluster(
-                clientId, instanceRequestEntity);
+                clientId, instanceRequestEntity, getClusterIdFromRequest(updateRequest));
 
         if (!InstanceServiceHelper
                 .isRequestInOpenOrActiveState(instanceRequestEntity, icmsConfigurationProperties)) {
@@ -243,7 +247,7 @@ public class InternalInstanceService {
     }
 
     private Optional<ClusterEntity> resolveRequestStatusUpdateCluster(
-            String clientId, InstanceRequestV2Entity instanceRequest) {
+            String clientId, InstanceRequestV2Entity instanceRequest, @Nullable String reportedZone) {
         if (!icmsConfigurationProperties.isRequestStatusUpdateClusterValidationEnabled()
                 || instanceRequest.getClusters().isEmpty()) {
             return Optional.empty();
@@ -253,16 +257,24 @@ public class InternalInstanceService {
         var cluster = StringUtils.isBlank(clientId) ? Optional.<ClusterEntity>empty()
                 : byocService.getClusterEntityFromByocClusterId(clientId);
         String ncaId = instanceRequest.getNcaId();
-        if (cluster.filter(c -> !StringUtils.isBlank(c.getClusterName())
-                        && filter.isClusterNameAllowed(c.getClusterName())
-                        && isClusterAuthorizedForAccount(c, ncaId)).isEmpty()) {
+        Optional<ClusterEntity> authorized = cluster
+                .filter(c -> isClusterAuthorizedForAccount(c, ncaId));
+        if (cluster.isEmpty() && StringUtils.isNotBlank(reportedZone)) {
+            authorized = platformStatusUpdateClusterResolver.resolve(
+                    SecurityContextHolder.getContext().getAuthentication(), reportedZone, ncaId)
+                    .filter(c -> computePlatformService.isPlatformCluster(c.getClusterGroupName())
+                            && reportedZone.equals(c.getClusterName()));
+        }
+        authorized = authorized.filter(c -> StringUtils.isNotBlank(c.getClusterName())
+                && filter.isClusterNameAllowed(c.getClusterName()));
+        if (authorized.isEmpty()) {
             log.warn("Denied instance request status update: requestId={}, clusterId={}, ncaId={}",
                     instanceRequest.getRequestId(), cluster.map(ClusterEntity::getClusterId)
                             .orElseGet(() -> StringUtils.isBlank(clientId) ? null
                                     : getClusterIdFromAuthClientId(clientId)), ncaId);
             throw new AccessDeniedException("Cluster is not authorized to update this request");
         }
-        return cluster;
+        return authorized;
     }
 
     private boolean isClusterAuthorizedForAccount(ClusterEntity cluster, String ncaId) {

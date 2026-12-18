@@ -83,6 +83,7 @@ import com.nvidia.icms.outbound.sqs.model.CapacityType;
 import com.nvidia.icms.service.AppAuditService;
 import com.nvidia.icms.service.ByocService;
 import com.nvidia.icms.service.InstanceServiceHelper;
+import com.nvidia.icms.service.extensions.api.PlatformStatusUpdateClusterResolver;
 import com.nvidia.icms.service.platform.ComputePlatformTestFixtures;
 import com.nvidia.icms.service.telemetry.TelemetryEventClient;
 import com.nvidia.icms.service.telemetry.model.Events;
@@ -109,6 +110,8 @@ import org.mockito.Mockito;
 import org.mockito.Spy;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.security.access.AccessDeniedException;
+import org.springframework.security.authentication.TestingAuthenticationToken;
+import org.springframework.security.core.context.SecurityContextHolder;
 
 @ExtendWith(MockitoExtension.class)
 class InternalInstanceServiceTest {
@@ -145,6 +148,9 @@ class InternalInstanceServiceTest {
     @Mock
     private ReservationCapacityValidationHelper reservationCapacityValidationHelper;
 
+    @Mock
+    private PlatformStatusUpdateClusterResolver platformStatusUpdateClusterResolver;
+
     private Map<String, Object> auditProps;
 
     @BeforeEach
@@ -157,7 +163,8 @@ class InternalInstanceServiceTest {
                                         instanceUpdateService, byocService, sqsMessageRepository,
                                         internalInstanceServiceHelper, instanceServiceHelper,
                                         reservationCapacityValidationHelper,
-                                        ComputePlatformTestFixtures.nonByocComputePlatformService());
+                                         ComputePlatformTestFixtures.nonByocComputePlatformService(),
+                                         platformStatusUpdateClusterResolver);
     }
 
     @ParameterizedTest
@@ -222,6 +229,36 @@ class InternalInstanceServiceTest {
         when(byocService.getClusterEntityFromByocClusterId(DUMMY_CLUSTER_ID))
                 .thenReturn(Optional.of(cluster));
         assertClusterUpdateDenied(status);
+        verifyNoInteractions(platformStatusUpdateClusterResolver);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void platformServiceIdentityCanOnlyUpdateAListedZone(boolean listed) {
+        stubTargetedRequest(Set.of(listed ? DUMMY_ZONE : "different-zone"));
+        var zone = ClusterEntity.builder().clusterId(DUMMY_ZONE).clusterName(DUMMY_ZONE)
+                .clusterGroupName(ComputePlatformTestFixtures.PLATFORM_CLUSTER_GROUP_NAME).build();
+        var caller = new TestingAuthenticationToken(DUMMY_CLUSTER_ID, null, "spot-status-update");
+        when(platformStatusUpdateClusterResolver.resolve(caller, DUMMY_ZONE, DUMMY_BYOC_NCA_ID))
+                .thenReturn(Optional.of(zone));
+        var context = SecurityContextHolder.createEmptyContext();
+        context.setAuthentication(caller);
+        SecurityContextHolder.setContext(context);
+        try {
+            if (!listed) {
+                assertClusterUpdateDenied(SCHEDULE_EXPIRED);
+                return;
+            }
+
+            var update = new SpotInstanceRequestStatusUpdateRequest(SCHEDULE_EXPIRED,
+                    DUMMY_MESSAGE_BATCH_ID, 1, getDummyInstancePlacement(), null, CapacityType.SPOT);
+            assertScheduleExpiredUpdateSucceeds(update);
+            verify(sqsMessageRepository)
+                    .findByRequestIdAndMessageBatchId(DUMMY_REQUEST_ID, DUMMY_MESSAGE_BATCH_ID);
+            verifyNoInteractions(internalInstanceServiceHelper);
+        } finally {
+            SecurityContextHolder.clearContext();
+        }
     }
 
     @ParameterizedTest
@@ -283,11 +320,14 @@ class InternalInstanceServiceTest {
     }
 
     private void assertScheduleExpiredUpdateSucceeds() {
+        assertScheduleExpiredUpdateSucceeds(new SpotInstanceRequestStatusUpdateRequest(
+                SCHEDULE_EXPIRED, null, null, null, null, CapacityType.SPOT));
+    }
+
+    private void assertScheduleExpiredUpdateSucceeds(SpotInstanceRequestStatusUpdateRequest update) {
         when(instanceServiceHelper.getLaunchSpecificationForTelemetry(Mockito.any())).thenReturn(
                 getDummyClientRequestDataModel(DUMMY_BYOC_INSTANCE_TYPE, DUMMY_BYOC_NCA_ID,
                         DUMMY_REQUEST_ID, CloudProvider.UNKNOWN.toString()).getLaunchSpecification());
-        var update = new SpotInstanceRequestStatusUpdateRequest(
-                SCHEDULE_EXPIRED, null, null, null, null, CapacityType.SPOT);
 
         internalInstanceService.updateInstanceRequestStatus(
                 DUMMY_CLUSTER_ID, DUMMY_REQUEST_ID, update, auditProps);
