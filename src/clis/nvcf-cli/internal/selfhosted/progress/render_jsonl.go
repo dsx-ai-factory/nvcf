@@ -464,6 +464,10 @@ func (r *JSONLRenderer) toWire(e Event, ts string) any {
 		}
 		if ev.Verdict != "" {
 			out.Verdict = ev.Verdict
+			if ev.Status != "" {
+				out.Status = ev.Status
+				out.UnknownCount = &ev.UnknownCount
+			}
 			out.TotalChecks = ev.TotalChecks
 			passed, failed, warned := ev.PassedCount, ev.FailedCount, ev.WarningCount
 			out.PassedCount = &passed
@@ -536,6 +540,9 @@ func (r *JSONLRenderer) toWire(e Event, ts string) any {
 		}
 	case CheckCompleted:
 		return wireCheckCompleted{
+			Status:    ev.Status,
+			Cluster:   ev.Cluster,
+			Remedy:    ev.Remedy,
 			Event:     "check_completed",
 			TS:        ts,
 			Category:  ev.Category,
@@ -657,6 +664,8 @@ type wireLastProgress struct {
 //   - DroppedProgressEvents: NO omitempty — consumers need the backpressure count.
 //   - Verdict/TotalChecks/PassedCount/FailedCount/WarningCount: omitempty, check-mode only (M+8.11).
 type wireFinal struct {
+	Status                string `json:"status,omitempty"`
+	UnknownCount          *int   `json:"unknownCount,omitempty"`
 	Event                 string `json:"event"`
 	TS                    string `json:"ts"`
 	Success               bool   `json:"success"`
@@ -746,6 +755,9 @@ type wireCheckStarted struct {
 }
 
 type wireCheckCompleted struct {
+	Status   string `json:"status,omitempty"`
+	Cluster  string `json:"cluster,omitempty"`
+	Remedy   string `json:"remedy,omitempty"`
 	Event    string `json:"event"`
 	TS       string `json:"ts"`
 	Category string `json:"category"`

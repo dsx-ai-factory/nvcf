@@ -65,9 +65,13 @@ type RenderOptions struct {
 	// "use whatever the current context is" — preserves single-cluster behavior.
 	KubeContext string
 
-	Stdout io.Writer
-	Stderr io.Writer
-	Ctx    context.Context
+	// OutputDir isolates template output from the input stack. It is never used on apply.
+	OutputDir string
+	// TemplateAsUpgrade sets .Release.IsUpgrade during offline rendering.
+	TemplateAsUpgrade bool
+	Stdout            io.Writer
+	Stderr            io.Writer
+	Ctx               context.Context
 }
 
 // Render invokes helmfile template or apply against the resolved stack tree,
@@ -95,6 +99,12 @@ func Render(opts RenderOptions) error {
 		args = append(args, "--kube-context="+opts.KubeContext)
 	}
 	args = append(args, verb)
+	if !opts.Apply && opts.TemplateAsUpgrade {
+		args = append(args, "--args=--is-upgrade")
+	}
+	if !opts.Apply && opts.OutputDir != "" {
+		args = append(args, "--output-dir", opts.OutputDir)
+	}
 	if opts.Apply {
 		args = append(args, "--skip-diff-on-install")
 	}
