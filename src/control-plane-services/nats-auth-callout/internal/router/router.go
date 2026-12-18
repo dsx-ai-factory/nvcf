@@ -126,10 +126,25 @@ func (r *Router) prometheusMiddleware() gin.HandlerFunc {
 		// record request duration and count
 		duration := time.Since(start).Seconds()
 		status := strconv.Itoa(c.Writer.Status())
-		method := c.Request.Method
+		route := c.FullPath()
+		if route == "" {
+			route = "unmatched"
+		}
+		method := metricsMethodLabel(c.Request.Method)
 
-		DurationHistogram.WithLabelValues(path, method, status).Observe(duration)
-		RequestCounter.WithLabelValues(path, method, status).Inc()
+		DurationHistogram.WithLabelValues(route, method, status).Observe(duration)
+		RequestCounter.WithLabelValues(route, method, status).Inc()
+	}
+}
+
+func metricsMethodLabel(method string) string {
+	switch method {
+	case http.MethodGet, http.MethodHead, http.MethodPost, http.MethodPut,
+		http.MethodPatch, http.MethodDelete, http.MethodConnect,
+		http.MethodOptions, http.MethodTrace:
+		return method
+	default:
+		return "OTHER"
 	}
 }
 
