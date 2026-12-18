@@ -41,7 +41,7 @@ impl GrpcWorkerAuthenticator {
         endpoint: &str,
         token_provider: Option<AuthTokenProvider>,
     ) -> Result<Self> {
-        let channel = Channel::from_shared(endpoint.to_string())?
+        let mut channel_endpoint = Channel::from_shared(endpoint.to_string())?; if endpoint.starts_with("https://") { channel_endpoint = channel_endpoint.tls_config(tonic::transport::ClientTlsConfig::new())?; } let channel = channel_endpoint
             .connect()
             .await?;
         Ok(Self {
