@@ -639,6 +639,16 @@ func TestRetentionNotReadyFilesystemHolder(t *testing.T) {
 		{"origin", "rootfs", corev1.ConditionFalse, 2 * time.Hour, false, false},
 		{"interrupted-after-first-copy", "cachedir", corev1.ConditionUnknown, 2 * time.Hour, true, false},
 		{"transient", "rootfs", corev1.ConditionFalse, time.Minute, false, false},
+		{"old-owner-recovered", "rootfs", corev1.ConditionTrue, 2 * time.Hour, false, false},
+		{"retry-after-node-removal", "rootfs", corev1.ConditionUnknown, 72 * time.Hour, false, false},
+		{"missing-namespace", "cachedir", corev1.ConditionFalse, 72 * time.Hour, false, false},
+		{"incomplete-storage", "rootfs", corev1.ConditionUnknown, 72 * time.Hour, false, false},
+		{"retry-with-claim", "rootfs", corev1.ConditionFalse, 72 * time.Hour, true, true},
+		{"terminating", "rootfs", corev1.ConditionUnknown, 72 * time.Hour, false, false},
+		{"finished", "cachedir", corev1.ConditionFalse, 72 * time.Hour, false, false},
+		{"failed", "rootfs", corev1.ConditionUnknown, 72 * time.Hour, true, false},
+		{"deleting-with-claim", "cachedir", corev1.ConditionUnknown, 72 * time.Hour, false, true},
+		{"ready-no-agent", "rootfs", corev1.ConditionTrue, 72 * time.Hour, false, false},
 		{"in-use", "cachedir", corev1.ConditionFalse, 2 * time.Hour, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -648,6 +658,9 @@ func TestRetentionNotReadyFilesystemHolder(t *testing.T) {
 			cm := newCaptureCM(h)
 			cm.Name, cm.UID, cm.ResourceVersion = checkpointstore.CMNameFor(h), "old", "17"
 			m := checkpointstore.Manifest{Hash: h, CapturedAt: time.Now().UTC().Add(-12 * time.Hour), CapturedOnNodes: []string{"offline"}, CaptureMethod: tc.method, SourcePodMeta: map[string]string{"namespace": "ml"}}
+			if tc.name == "missing-namespace" {
+				delete(m.SourcePodMeta, "namespace")
+			}
 			if tc.fenced {
 				cm.Annotations[checkpointstore.CMRetiring] = "true"
 				m.CapturedOnNodes = []string{"already-removed", "offline"}
@@ -674,14 +687,32 @@ func TestRetentionNotReadyFilesystemHolder(t *testing.T) {
 					t.Fatal(err)
 				}
 			case "lost-delete-reply":
+				ticket.Data["storageRetired"] = "true"
 				if _, err := cms.Create(ctx, ticket, metav1.CreateOptions{}); err != nil {
 					t.Fatal(err)
 				}
 				if err := cms.Delete(ctx, cm.Name, metav1.DeleteOptions{}); err != nil {
 					t.Fatal(err)
 				}
-			case "unavailable":
-				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusServiceUnavailable) }))
+			case "old-owner-recovered":
+				ticket.OwnerReferences = []metav1.OwnerReference{{APIVersion: "v1", Kind: "Node", Name: node.Name, UID: node.UID}}
+				if _, err := cms.Create(ctx, ticket, metav1.CreateOptions{}); err != nil {
+					t.Fatal(err)
+				}
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) }))
+				defer srv.Close()
+				host, port, _ := splitHostPort(srv.Listener.Addr().String())
+				s.config.AgentPort = mustAtoi(port)
+				node.Status.Addresses = []corev1.NodeAddress{{Type: corev1.NodeInternalIP, Address: host}}
+			case "unavailable", "retry-with-claim":
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					if tc.name == "retry-with-claim" {
+						t.Error("contacted holder while a consumer still uses the PVC")
+						w.WriteHeader(http.StatusNoContent)
+						return
+					}
+					w.WriteHeader(http.StatusServiceUnavailable)
+				}))
 				defer srv.Close()
 				host, port, _ := splitHostPort(srv.Listener.Addr().String())
 				s.config.AgentPort = mustAtoi(port)
@@ -690,15 +721,65 @@ func TestRetentionNotReadyFilesystemHolder(t *testing.T) {
 			if _, err := v1.Nodes().Create(ctx, node, metav1.CreateOptions{}); err != nil {
 				t.Fatal(err)
 			}
-			if tc.busy {
-				pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "consumer", Annotations: map[string]string{"capture": h}}, Spec: corev1.PodSpec{NodeName: node.Name}}
-				if tc.name == "pvc" {
-					pod.Annotations = nil
+			if tc.busy || tc.name == "terminating" || tc.name == "finished" || tc.name == "failed" {
+				pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "consumer", Annotations: map[string]string{"nvsnap.io/hash": h}},
+					Spec: corev1.PodSpec{NodeName: node.Name}, Status: corev1.PodStatus{Phase: corev1.PodRunning}}
+				switch tc.name {
+				case "terminating", "deleting-with-claim":
+					then := metav1.NewTime(time.Now().Add(-70 * time.Hour))
+					pod.DeletionTimestamp = &then
+					pod.Spec.Volumes = []corev1.Volume{{VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{Path: "/cache/" + h + "/tree"}}}}
+				case "failed":
+					pod.Status.Phase = corev1.PodFailed
+				case "finished":
+					pod.Status.Phase = corev1.PodSucceeded
+				}
+				if tc.name == "pvc" || tc.name == "deleting-with-claim" || tc.name == "retry-with-claim" {
+					if tc.name == "pvc" || tc.name == "retry-with-claim" {
+						pod.Annotations = nil
+					}
 					pod.Spec.Volumes = []corev1.Volume{{VolumeSource: corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "rox-" + checkpointstore.ShortHash(h) + "-clone"}}}}
 				}
 				if _, err := v1.Pods("ml").Create(ctx, pod, metav1.CreateOptions{}); err != nil {
 					t.Fatal(err)
 				}
+			}
+			if tc.name == "incomplete-storage" || tc.name == "retry-after-node-removal" {
+				// A foreign claim forces a real L2 failure. Losing the
+				// manifest afterwards cannot turn it into success.
+				claim := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: "rox-" + checkpointstore.ShortHash(h)}}
+				if _, err := v1.PersistentVolumeClaims("ml").Create(ctx, claim, metav1.CreateOptions{}); err != nil {
+					t.Fatal(err)
+				}
+				s.enforceRetentionPolicies(ctx)
+				if _, err := cms.Get(ctx, ticket.Name, metav1.GetOptions{}); err != nil {
+					t.Fatal("expected a deferred local copy")
+				}
+				if tc.name == "retry-after-node-removal" {
+					if err := v1.PersistentVolumeClaims("ml").Delete(ctx, claim.Name, metav1.DeleteOptions{}); err != nil {
+						t.Fatal(err)
+					}
+					if err := v1.Nodes().Delete(ctx, node.Name, metav1.DeleteOptions{}); err != nil {
+						t.Fatal(err)
+					}
+					s.enforceRetentionPolicies(ctx)
+					record, err := cms.Get(ctx, ticket.Name, metav1.GetOptions{})
+					if err != nil || record.Data["storageRetired"] != "true" {
+						t.Fatal("successful storage retry left old handoff unconfirmed")
+					}
+					if _, err := s.catalog.GetCheckpoint(h); err == nil {
+						t.Fatal("catalog row not retired after retry")
+					}
+					return
+				}
+				if err := cms.Delete(ctx, cm.Name, metav1.DeleteOptions{}); err != nil {
+					t.Fatal(err)
+				}
+				s.enforceRetentionPolicies(ctx)
+				if _, err := s.catalog.GetCheckpoint(h); err != nil {
+					t.Fatal("lost retry pointer for incomplete shared storage cleanup")
+				}
+				return
 			}
 			if tc.name == "replaced-node" {
 				s.enforceRetentionPolicies(ctx)
@@ -716,8 +797,8 @@ func TestRetentionNotReadyFilesystemHolder(t *testing.T) {
 			live, err := cms.Get(ctx, cm.Name, metav1.GetOptions{})
 			_, catalogErr := s.catalog.GetCheckpoint(h)
 			stored, recordErr := cms.Get(ctx, ticket.Name, metav1.GetOptions{})
-			if tc.age == time.Minute || tc.busy {
-				if err != nil || live.Annotations[checkpointstore.CMRetiring] != "" || catalogErr != nil || recordErr == nil {
+			if tc.age == time.Minute || tc.busy || tc.name == "ready-no-agent" || tc.name == "missing-namespace" {
+				if err != nil || (live.Annotations[checkpointstore.CMRetiring] == "true") != tc.fenced || catalogErr != nil || recordErr == nil {
 					t.Fatal("temporary outage or live pod must leave capture available")
 				}
 				return
@@ -727,6 +808,12 @@ func TestRetentionNotReadyFilesystemHolder(t *testing.T) {
 			}
 			if hash, stamp, ok := checkpointstore.ParseDeferredRetirement(stored, node.Name); !ok || hash != h || !stamp.Equal(m.CapturedAt) {
 				t.Fatal("lost local copy identity")
+			}
+			if stored.Data["storageRetired"] != "true" {
+				t.Fatal("missing proof of shared storage cleanup")
+			}
+			if len(stored.OwnerReferences) != 0 {
+				t.Error("deleting the Node would discard cleanup while its disk may survive")
 			}
 			fresh := checkpointstore.NewConfigMapBackend(nil, s.kubeClient, cm.Namespace, s.log)
 			m.CapturedAt = time.Now().UTC()
