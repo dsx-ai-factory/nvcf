@@ -94,6 +94,19 @@ func (pm *Manager) Authenticate(ctx context.Context, request *types.Request) (*t
 
 // initializePlugins initializes all plugins based on current configuration.
 func (pm *Manager) initializePlugins() {
+	oauthAccounts := make(map[string]map[string]struct{})
+	for accountName, account := range pm.config.AccountConfigs {
+		for _, plugin := range account.EnabledPlugins {
+			if pm.config.PluginConfigs[plugin.ID].PluginType != "oauth" {
+				continue
+			}
+			if oauthAccounts[plugin.ID] == nil {
+				oauthAccounts[plugin.ID] = make(map[string]struct{})
+			}
+			oauthAccounts[plugin.ID][accountName] = struct{}{}
+		}
+	}
+
 	// Build plugin map
 	pluginMap := make(map[PluginKey]types.AuthPlugin)
 
@@ -126,7 +139,7 @@ func (pm *Manager) initializePlugins() {
 			}
 
 			// Create plugin instance
-			pluginInstance, err := pm.createPlugin(pluginConfig.PluginType, pluginConfig.Config)
+			pluginInstance, err := pm.createPlugin(pluginConfig, len(oauthAccounts[plugin.ID]) > 1)
 			if err != nil {
 				pm.logger.Error("failed to create plugin",
 					zap.String("account", accountName),
@@ -155,15 +168,15 @@ func (pm *Manager) initializePlugins() {
 }
 
 // createPlugin creates a new plugin instance based on type.
-func (pm *Manager) createPlugin(pluginType string, config any) (types.AuthPlugin, error) {
-	switch pluginType {
+func (pm *Manager) createPlugin(plugin config.PluginConfig, requireAccountClaim bool) (types.AuthPlugin, error) {
+	switch plugin.PluginType {
 	case "oauth":
-		return oauth.NewPlugin(config, pm.logger)
+		return oauth.NewPlugin(plugin.Config, requireAccountClaim, pm.logger)
 	case "webhook":
-		return webhook.NewPlugin(config, pm.logger)
+		return webhook.NewPlugin(plugin.Config, pm.logger)
 	case "nkey":
-		return nkey.NewPlugin(config, pm.logger)
+		return nkey.NewPlugin(plugin.Config, pm.logger)
 	default:
-		return nil, fmt.Errorf("unknown plugin type: %s", pluginType)
+		return nil, fmt.Errorf("unknown plugin type: %s", plugin.PluginType)
 	}
 }

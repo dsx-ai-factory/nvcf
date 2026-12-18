@@ -19,6 +19,7 @@ package oauth
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"time"
 
@@ -36,6 +37,7 @@ type Config struct {
 	Issuer           string                        `mapstructure:"issuer"                      yaml:"issuer"`
 	Audience         string                        `mapstructure:"audience"                    yaml:"audience"`
 	ScopePermissions map[string]*types.Permissions `mapstructure:"scope_permissions,omitempty" yaml:"scope_permissions"`
+	AccountClaim     string                        `mapstructure:"account_claim,omitempty"     yaml:"account_claim,omitempty"`
 }
 
 // OAuthPlugin implements OAuth2 JWT Bearer token authentication.
@@ -49,14 +51,49 @@ type OAuthPlugin struct {
 // Claims represents the expected JWT claims structure.
 type Claims struct {
 	jwt.RegisteredClaims
-	Scopes []string `json:"scopes"`
+	Scopes       []string `json:"scopes"`
+	accountClaim string
+	rawClaims    map[string]any
+}
+
+func (c *Claims) UnmarshalJSON(data []byte) error {
+	type typedClaims Claims
+	if err := json.Unmarshal(data, (*typedClaims)(c)); err != nil {
+		return err
+	}
+	if c.accountClaim == "" {
+		return nil
+	}
+	return json.Unmarshal(data, &c.rawClaims)
+}
+
+func (c *Claims) permitsAccount(account string) bool {
+	switch value := c.rawClaims[c.accountClaim].(type) {
+	case string:
+		return value == account
+	case []any:
+		match := false
+		for _, entry := range value {
+			name, ok := entry.(string)
+			if !ok {
+				return false
+			}
+			match = match || name == account
+		}
+		return match
+	default:
+		return false
+	}
 }
 
 // NewPlugin creates a new OAuth JWT plugin instance.
-func NewPlugin(configData any, logger *zap.Logger) (*OAuthPlugin, error) {
+func NewPlugin(configData any, requireAccountClaim bool, logger *zap.Logger) (*OAuthPlugin, error) {
 	oauthConfig, err := parseOAuthConfig(configData)
 	if err != nil {
 		return nil, fmt.Errorf("failed to parse OAuth config: %w", err)
+	}
+	if requireAccountClaim && oauthConfig.AccountClaim == "" {
+		return nil, fmt.Errorf("account_claim is required for an OAuth plugin configured for multiple accounts")
 	}
 
 	// Create keyfunc for JWKS using v3 API.
@@ -94,6 +131,9 @@ func (p *OAuthPlugin) Authenticate(_ context.Context, request *types.Request) (*
 	if err != nil {
 		return nil, err
 	}
+	if p.config.AccountClaim != "" && !claims.permitsAccount(request.Account) {
+		return nil, types.NewAuthError(types.ErrTypeUnauthorized, "account not permitted", 403)
+	}
 
 	permissions, err := p.buildPermissions(claims)
 	if err != nil {
@@ -109,7 +149,7 @@ func (p *OAuthPlugin) Authenticate(_ context.Context, request *types.Request) (*
 
 // validateJWT validates the JWT token using keyfunc and parser options.
 func (p *OAuthPlugin) validateJWT(tokenString string) (*Claims, error) {
-	token, err := p.parser.ParseWithClaims(tokenString, &Claims{}, p.keyfunc.Keyfunc)
+	token, err := p.parser.ParseWithClaims(tokenString, &Claims{accountClaim: p.config.AccountClaim}, p.keyfunc.Keyfunc)
 	if err != nil {
 		p.logger.Error("JWT validation failed", zap.Error(err))
 		return nil, types.NewAuthError(types.ErrTypeUnauthorized, "invalid JWT token", 401)

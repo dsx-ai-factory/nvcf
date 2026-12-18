@@ -60,7 +60,7 @@ func TestOAuthPlugin(t *testing.T) {
 			setup()
 			defer teardown()
 			token := test_helpers.CreateValidJWT(t, "test-user", []string{"read", "write"})
-			plugin, err := NewPlugin(configData, logger)
+			plugin, err := NewPlugin(configData, false, logger)
 			assert.NoError(t, err)
 			request := &types.Request{
 				Account:    "test-account",
@@ -76,7 +76,7 @@ func TestOAuthPlugin(t *testing.T) {
 			setup()
 			defer teardown()
 			token := test_helpers.CreateExpiredJWT(t, "test-user", []string{"read"})
-			plugin, err := NewPlugin(configData, logger)
+			plugin, err := NewPlugin(configData, false, logger)
 			assert.NoError(t, err)
 			request := &types.Request{
 				Account:    "test-account",
@@ -92,7 +92,7 @@ func TestOAuthPlugin(t *testing.T) {
 			setup()
 			defer teardown()
 			token := test_helpers.CreateJWTWithAudience(t, "test-user", []string{"read"}, "invalid-audience")
-			plugin, err := NewPlugin(configData, logger)
+			plugin, err := NewPlugin(configData, false, logger)
 			assert.NoError(t, err)
 			request := &types.Request{
 				Account:    "test-account",
@@ -108,7 +108,7 @@ func TestOAuthPlugin(t *testing.T) {
 			setup()
 			defer teardown()
 			token := test_helpers.CreateValidJWT(t, "test-user", []string{"invalid-scope"})
-			plugin, err := NewPlugin(configData, logger)
+			plugin, err := NewPlugin(configData, false, logger)
 			assert.NoError(t, err)
 			request := &types.Request{
 				Account:    "test-account",
@@ -124,7 +124,7 @@ func TestOAuthPlugin(t *testing.T) {
 			setup()
 			defer teardown()
 			token := "invalid-token"
-			plugin, err := NewPlugin(configData, logger)
+			plugin, err := NewPlugin(configData, false, logger)
 			assert.NoError(t, err)
 			request := &types.Request{
 				Account:    "test-account",
@@ -141,7 +141,7 @@ func TestOAuthPlugin(t *testing.T) {
 		logger := zaptest.NewLogger(t)
 		t.Run("when JWKSEndpointURL is missing", func(t *testing.T) {
 			configData := map[string]any{}
-			_, err := NewPlugin(configData, logger)
+			_, err := NewPlugin(configData, false, logger)
 			assert.Error(t, err)
 			assert.Contains(t, err.Error(), "jwks_endpoint_url is required")
 		})
@@ -149,7 +149,7 @@ func TestOAuthPlugin(t *testing.T) {
 			configData := Config{
 				JWKSEndpointURL: "https://example.com",
 			}
-			_, err := NewPlugin(configData, logger)
+			_, err := NewPlugin(configData, false, logger)
 			assert.Error(t, err)
 			assert.Contains(t, err.Error(), "issuer is required")
 		})
@@ -158,7 +158,7 @@ func TestOAuthPlugin(t *testing.T) {
 				JWKSEndpointURL: "https://example.com",
 				Issuer:          "https://example.com",
 			}
-			_, err := NewPlugin(configData, logger)
+			_, err := NewPlugin(configData, false, logger)
 			assert.Error(t, err)
 			assert.Contains(t, err.Error(), "audience is required")
 		})
@@ -184,7 +184,7 @@ func TestOAuthPlugin(t *testing.T) {
 					},
 				},
 			}
-			plugin, err := NewPlugin(configData, logger)
+			plugin, err := NewPlugin(configData, false, logger)
 			assert.NoError(t, err)
 			assert.NotNil(t, plugin)
 			assert.Equal(t, plugin.config.JWKSEndpointURL, "https://example.com")

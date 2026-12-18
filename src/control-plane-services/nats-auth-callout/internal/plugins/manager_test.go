@@ -18,12 +18,83 @@ limitations under the License.
 package plugins
 
 import (
+	"context"
 	"testing"
 
 	"github.com/dsx-ai-factory/nvcf/src/control-plane-services/nats-auth-callout/internal/config"
+	"github.com/dsx-ai-factory/nvcf/src/control-plane-services/nats-auth-callout/internal/plugins/oauth/test_helpers"
 	"github.com/dsx-ai-factory/nvcf/src/control-plane-services/nats-auth-callout/internal/plugins/types"
+	"github.com/stretchr/testify/require"
 	"go.uber.org/zap/zaptest"
 )
+
+func TestOAuthAccountBinding(t *testing.T) {
+	server := test_helpers.CreateMockJWKSServer(t)
+	oauthConfig := map[string]any{
+		"jwks_endpoint_url": server.URL + "/.well-known/jwks.json",
+		"issuer":            "https://test-issuer.example.com",
+		"audience":          "test-account",
+		"scope_permissions": map[string]*types.Permissions{
+			"read": {Subscribe: &types.SubPermissions{Allow: []string{"test.api.>"}}},
+		},
+	}
+	cfg := &config.ServiceConfig{
+		AccountConfigs: map[string]config.AccountConfig{
+			"APP": {EnabledPlugins: []config.EnabledPlugin{{ID: "oauth", Alias: "old"}, {ID: "oauth", Alias: "new"}}},
+		},
+		PluginConfigs: map[string]config.PluginConfig{
+			"oauth": {PluginType: "oauth", Config: oauthConfig},
+		},
+	}
+	token := test_helpers.CreateValidJWT(t, "test-user", []string{"read"})
+
+	t.Run("single account accepts both aliases with no claim", func(t *testing.T) {
+		manager := NewManager(cfg, zaptest.NewLogger(t))
+		for _, alias := range []string{"old", "new"} {
+			result, err := manager.Authenticate(context.Background(), &types.Request{Account: "APP", PluginName: alias, Payload: token})
+			require.NoError(t, err)
+			require.Equal(t, "APP", result.Account)
+		}
+	})
+
+	cfg.AccountConfigs["APP2"] = config.AccountConfig{EnabledPlugins: []config.EnabledPlugin{{ID: "oauth", Alias: "new"}}}
+	t.Run("shared plugin requires a configured claim", func(t *testing.T) {
+		manager := NewManager(cfg, zaptest.NewLogger(t))
+		require.Empty(t, manager.plugins)
+	})
+
+	oauthConfig["account_claim"] = "nats_accounts"
+	manager := NewManager(cfg, zaptest.NewLogger(t))
+	tests := []struct {
+		name    string
+		claims  map[string]any
+		account string
+		alias   string
+		allowed bool
+	}{
+		{"matching string", map[string]any{"nats_accounts": "APP"}, "APP", "old", true},
+		{"matching array", map[string]any{"nats_accounts": []string{"APP", "APP2"}}, "APP2", "new", true},
+		{"missing claim", nil, "APP", "new", false},
+		{"partial match", map[string]any{"nats_accounts": "APP2"}, "APP", "new", false},
+		{"case mismatch", map[string]any{"nats_accounts": "app"}, "APP", "new", false},
+		{"wrong type", map[string]any{"nats_accounts": 42}, "APP", "new", false},
+		{"empty array", map[string]any{"nats_accounts": []string{}}, "APP", "new", false},
+		{"mixed array", map[string]any{"nats_accounts": []any{"APP", 42}}, "APP", "new", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			token := test_helpers.CreateJWTWithClaims(t, "test-user", []string{"read"}, tt.claims)
+			result, err := manager.Authenticate(context.Background(), &types.Request{Account: tt.account, PluginName: tt.alias, Payload: token})
+			if tt.allowed {
+				require.NoError(t, err)
+				require.Equal(t, tt.account, result.Account)
+				return
+			}
+			require.ErrorContains(t, err, "account not permitted")
+			require.Nil(t, result)
+		})
+	}
+}
 
 // TestInitializePlugins_NkeyDoesNotClobberAccountName is a regression test for
 // the nkey plugin special-case in initializePlugins. The nkey plugin maintains

@@ -138,6 +138,7 @@ config:
   jwks_endpoint_url: "https://auth.provider.com/.well-known/jwks.json"
   issuer: "https://auth.provider.com"
   audience: "nats-cluster"
+  account_claim: "nats_accounts"
   scope_permissions:
     read:
       subscribe:
@@ -149,13 +150,16 @@ config:
         allow: ["data.write.>", "_INBOX.>"]
 ```
 
+Set `account_claim` when multiple distinct NATS accounts enable the same OAuth plugin ID. The named JWT claim must contain the exact requested account name as a string or an element of a string array. A plugin ID enabled for one account can omit the claim, including when it has multiple aliases for that account.
+
 **Authentication Flow**:
 
 1. Client provides JWT token in request payload
 2. Plugin validates JWT signature using JWKS
 3. Plugin verifies issuer, audience, and expiration
-4. Plugin maps OAuth2 scopes to NATS permissions
-5. Returns user identity and permissions
+4. Plugin checks the requested account when `account_claim` is configured
+5. Plugin maps OAuth2 scopes to NATS permissions
+6. Returns user identity and permissions
 
 **Key Features**:
 

@@ -104,16 +104,24 @@ type OAuthTestClaims struct {
 // CreateValidJWT creates a valid JWT token for testing
 func CreateValidJWT(t *testing.T, userID string, scopes []string) string {
 	t.Helper()
-	claims := OAuthTestClaims{
-		RegisteredClaims: jwt.RegisteredClaims{
-			Issuer:    "https://test-issuer.example.com",
-			Subject:   userID,
-			Audience:  []string{"test-account"},
-			ExpiresAt: jwt.NewNumericDate(time.Now().Add(time.Hour)),
-			NotBefore: jwt.NewNumericDate(time.Now()),
-			IssuedAt:  jwt.NewNumericDate(time.Now()),
-		},
-		Scopes: scopes,
+	return CreateJWTWithClaims(t, userID, scopes, nil)
+}
+
+// CreateJWTWithClaims adds custom claims to a valid JWT for testing.
+func CreateJWTWithClaims(t *testing.T, userID string, scopes []string, extra map[string]any) string {
+	t.Helper()
+	now := time.Now()
+	claims := jwt.MapClaims{
+		"iss":    "https://test-issuer.example.com",
+		"sub":    userID,
+		"aud":    []string{"test-account"},
+		"exp":    jwt.NewNumericDate(now.Add(time.Hour)),
+		"nbf":    jwt.NewNumericDate(now),
+		"iat":    jwt.NewNumericDate(now),
+		"scopes": scopes,
+	}
+	for name, value := range extra {
+		claims[name] = value
 	}
 
 	token := jwt.NewWithClaims(jwt.SigningMethodRS256, claims)
