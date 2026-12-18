@@ -258,10 +258,6 @@ func (ctx *genericEncrypter) addRecipient(recipient Recipient) (err error) {
 	}
 
 	recipientInfo, err = makeJWERecipient(recipient.Algorithm, recipient.Key)
-	if err != nil {
-		return err
-	}
-
 	if recipient.KeyID != "" {
 		recipientInfo.keyID = recipient.KeyID
 	}
@@ -274,8 +270,10 @@ func (ctx *genericEncrypter) addRecipient(recipient Recipient) (err error) {
 		}
 	}
 
-	ctx.recipients = append(ctx.recipients, recipientInfo)
-	return nil
+	if err == nil {
+		ctx.recipients = append(ctx.recipients, recipientInfo)
+	}
+	return err
 }
 
 func makeJWERecipient(alg KeyAlgorithm, encryptionKey interface{}) (recipientKeyInfo, error) {
@@ -408,10 +406,7 @@ func (ctx *genericEncrypter) EncryptWithAuthData(plaintext, aad []byte) (*JSONWe
 		(*obj.protected)[k] = makeRawMessage(b)
 	}
 
-	authData, err := obj.computeAuthData()
-	if err != nil {
-		return nil, err
-	}
+	authData := obj.computeAuthData()
 	parts, err := ctx.cipher.encrypt(cek, authData, plaintext)
 	if err != nil {
 		return nil, err
@@ -429,13 +424,6 @@ func (ctx *genericEncrypter) Options() EncrypterOptions {
 		Compression:  ctx.compressionAlg,
 		ExtraHeaders: ctx.extraHeaders,
 	}
-}
-
-func validateContentEncryptionKeySize(cek []byte, cipher contentCipher) error {
-	if len(cek) != cipher.keySize() {
-		return ErrInvalidKeySize
-	}
-	return nil
 }
 
 // Decrypt and validate the object and return the plaintext. This
@@ -495,33 +483,28 @@ func (obj JSONWebEncryption) Decrypt(decryptionKey interface{}) ([]byte, error) 
 		tag:        obj.tag,
 	}
 
-	authData, err := obj.computeAuthData()
-	if err != nil {
-		return nil, err
-	}
+	authData := obj.computeAuthData()
 
 	var plaintext []byte
 	recipient := obj.recipients[0]
 	recipientHeaders := obj.mergedHeaders(&recipient)
 
 	cek, err := decrypter.decryptKey(recipientHeaders, &recipient, generator)
-	if err != nil {
-		return nil, ErrCryptoFailure
+	if err == nil {
+		// Found a valid CEK -- let's try to decrypt.
+		plaintext, err = cipher.decrypt(cek, authData, parts)
 	}
-	err = validateContentEncryptionKeySize(cek, cipher)
-	if err != nil {
+
+	if plaintext == nil {
 		return nil, ErrCryptoFailure
 	}
 
-	// Found a valid CEK -- let's try to decrypt.
-	plaintext, err = cipher.decrypt(cek, authData, parts)
-	if err != nil {
-		return nil, ErrCryptoFailure
-	}
-
-	plaintext, err = obj.decompress(plaintext)
-	if err != nil {
-		return nil, err
+	// The "zip" header parameter may only be present in the protected header.
+	if comp := obj.protected.getCompression(); comp != "" {
+		plaintext, err = decompress(comp, plaintext)
+		if err != nil {
+			return nil, fmt.Errorf("go-jose/go-jose: failed to decompress plaintext: %v", err)
+		}
 	}
 
 	return plaintext, nil
@@ -537,12 +520,6 @@ func (obj JSONWebEncryption) Decrypt(decryptionKey interface{}) ([]byte, error) 
 //
 // Automatically decompresses plaintext, but returns an error if the decompressed
 // data would be >250kB or >3x the size of the compressed data, whichever is larger.
-//
-// Calling DecryptMulti() with PBES2 enabled can result in excessive CPU work.
-// The PBES2 key unwrapping algorithms are intentionally expensive, and have to
-// be run for each recipient. To be safe: don't allow PBES2 algorithms in calls
-// to ParseEncrypted / ParseEncryptedJSON. If your application requires PBES2,
-// prefer Decrypt(), which will only process single-recipient messages.
 func (obj JSONWebEncryption) DecryptMulti(decryptionKey interface{}) (int, Header, []byte, error) {
 	globalHeaders := obj.mergedHeaders(nil)
 
@@ -576,51 +553,37 @@ func (obj JSONWebEncryption) DecryptMulti(decryptionKey interface{}) (int, Heade
 		tag:        obj.tag,
 	}
 
-	authData, err := obj.computeAuthData()
-	if err != nil {
-		return -1, Header{}, nil, err
-	}
+	authData := obj.computeAuthData()
 
 	index := -1
 	var plaintext []byte
 	var headers rawHeader
 
-	if len(obj.recipients) == 0 {
-		return -1, Header{}, nil, errors.New("go-jose/go-jose: no recipients")
-	}
-
-	// Loop sets `err` in the function scope; don't shadow it.
 	for i, recipient := range obj.recipients {
 		recipientHeaders := obj.mergedHeaders(&recipient)
 
-		var cek []byte
-		cek, err = decrypter.decryptKey(recipientHeaders, &recipient, generator)
-		if err != nil {
-			continue
+		cek, err := decrypter.decryptKey(recipientHeaders, &recipient, generator)
+		if err == nil {
+			// Found a valid CEK -- let's try to decrypt.
+			plaintext, err = cipher.decrypt(cek, authData, parts)
+			if err == nil {
+				index = i
+				headers = recipientHeaders
+				break
+			}
 		}
-		err = validateContentEncryptionKeySize(cek, cipher)
-		if err != nil {
-			continue
-		}
-
-		// Found a valid CEK -- let's try to decrypt.
-		plaintext, err = cipher.decrypt(cek, authData, parts)
-		if err != nil {
-			continue
-		}
-
-		index = i
-		headers = recipientHeaders
-		break
 	}
 
-	if err != nil {
+	if plaintext == nil {
 		return -1, Header{}, nil, ErrCryptoFailure
 	}
 
-	plaintext, err = obj.decompress(plaintext)
-	if err != nil {
-		return -1, Header{}, nil, err
+	// The "zip" header parameter may only be present in the protected header.
+	if comp := obj.protected.getCompression(); comp != "" {
+		plaintext, err = decompress(comp, plaintext)
+		if err != nil {
+			return -1, Header{}, nil, fmt.Errorf("go-jose/go-jose: failed to decompress plaintext: %v", err)
+		}
 	}
 
 	sanitized, err := headers.sanitized()
@@ -629,23 +592,4 @@ func (obj JSONWebEncryption) DecryptMulti(decryptionKey interface{}) (int, Heade
 	}
 
 	return index, sanitized, plaintext, err
-}
-
-// decompress decompresses plaintext using the protected "zip" header, if present.
-// It returns plaintext unchanged when there is no protected header or "zip" value.
-func (obj JSONWebEncryption) decompress(plaintext []byte) ([]byte, error) {
-	if obj.protected == nil {
-		return plaintext, nil
-	}
-
-	comp := obj.protected.getCompression()
-	if comp == "" {
-		return plaintext, nil
-	}
-
-	plaintext, err := decompress(comp, plaintext)
-	if err != nil {
-		return nil, fmt.Errorf("go-jose/go-jose: failed to decompress plaintext: %v", err)
-	}
-	return plaintext, nil
 }

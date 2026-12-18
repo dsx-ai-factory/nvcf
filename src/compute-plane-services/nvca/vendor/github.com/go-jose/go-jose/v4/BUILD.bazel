@@ -10,8 +10,6 @@ go_library(
         "jwe.go",
         "jwk.go",
         "jws.go",
-        "mldsa.go",
-        "mldsa_stub.go",
         "opaque.go",
         "shared.go",
         "signing.go",

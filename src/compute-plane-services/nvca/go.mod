@@ -9,7 +9,7 @@ require (
 	github.com/bombsimon/logrusr/v4 v4.1.0
 	github.com/dsx-ai-factory/nvcf/src/libraries/go/lib v0.0.0-20260722095202-f5e2792f5630
 	github.com/evanphx/json-patch/v5 v5.9.11
-	github.com/go-jose/go-jose/v4 v4.1.9
+	github.com/go-jose/go-jose/v4 v4.1.4
 	github.com/go-logr/logr v1.4.4
 	github.com/google/cel-go v0.26.0
 	github.com/google/go-cmp v0.7.0
