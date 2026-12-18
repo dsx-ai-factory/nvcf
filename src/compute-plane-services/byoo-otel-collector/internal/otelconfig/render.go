@@ -164,7 +164,7 @@ func RenderOtelConfig(telemetryConfig TelemetryConfig, tmplConfig TemplateConfig
 		return nil, fmt.Errorf("failed to unmarshal backend config: %v", err)
 	}
 
-	if err := generateExportersAndService(telemetryConfig, otelConfig, tmplConfig); err != nil {
+	if err := generateExportersAndService(withEscapedEndpoints(telemetryConfig), otelConfig, tmplConfig); err != nil {
 		return nil, fmt.Errorf("failed to generate exporters and service: %v", err)
 	}
 
@@ -180,6 +180,25 @@ func RenderOtelConfig(telemetryConfig TelemetryConfig, tmplConfig TemplateConfig
 	}
 
 	return buf.Bytes(), nil
+}
+
+// withEscapedEndpoints returns a copy of config whose endpoints the collector
+// reads literally. confmap resolves ${...} references in every string of the
+// loaded config, and endpoints are user input, so they must not be resolved.
+// "$$" is confmap's escape for a literal "$".
+func withEscapedEndpoints(config TelemetryConfig) TelemetryConfig {
+	escape := func(t *Telemetry) *Telemetry {
+		if t == nil {
+			return nil
+		}
+		escaped := *t
+		escaped.Endpoint = strings.ReplaceAll(t.Endpoint, "$", "$$")
+		return &escaped
+	}
+	config.Telemetries.Logs = escape(config.Telemetries.Logs)
+	config.Telemetries.Metrics = escape(config.Telemetries.Metrics)
+	config.Telemetries.Traces = escape(config.Telemetries.Traces)
+	return config
 }
 
 func getCredentialsPath() string {
