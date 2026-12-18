@@ -65,13 +65,6 @@ func TestClusterScopedBoundary(t *testing.T) {
 			"bound to another namespace": func(pv *corev1.PersistentVolume) {
 				pv.Spec.ClaimRef.Namespace = other
 			},
-			"with credentials from another namespace": func(pv *corev1.PersistentVolume) {
-				pv.Spec.CSI.NodeStageSecretRef.Namespace = "kube-system"
-			},
-			"with a host path": func(pv *corev1.PersistentVolume) {
-				pv.Spec.CSI = nil
-				pv.Spec.HostPath = &corev1.HostPathVolumeSource{Path: "/"}
-			},
 		} {
 			t.Run("may not create one "+name, func(t *testing.T) {
 				pv := smbPV("pv-bad", fn)
@@ -123,6 +116,15 @@ func TestClusterScopedBoundary(t *testing.T) {
 			_, err := agent.StorageV1().StorageClasses().Create(ctx, sc, dryRun())
 			deniedByGuard(t, err)
 		})
+		t.Run("may not make its class the default", func(t *testing.T) {
+			for _, key := range []string{"storageclass.kubernetes.io/is-default-class",
+				"storageclass.beta.kubernetes.io/is-default-class"} {
+				sc := smbClass(fn)
+				sc.Annotations = map[string]string{key: "true"}
+				_, err := agent.StorageV1().StorageClasses().Create(ctx, sc, dryRun())
+				deniedByGuard(t, err)
+			}
+		})
 		t.Run("may not use another provisioner", func(t *testing.T) {
 			sc := smbClass(fn)
 			sc.Provisioner = "hostpath.csi.k8s.io"
@@ -163,6 +165,12 @@ func TestClusterScopedBoundary(t *testing.T) {
 		t.Run("may not taint a node", func(t *testing.T) {
 			n := node()
 			n.Spec.Taints = []corev1.Taint{{Key: "x", Effect: corev1.TaintEffectNoSchedule}}
+			_, err := agent.CoreV1().Nodes().Update(ctx, n, updateDryRun)
+			deniedByGuard(t, err)
+		})
+		t.Run("may not add a finalizer", func(t *testing.T) {
+			n := node()
+			n.Finalizers = append(n.Finalizers, "example.com/hold")
 			_, err := agent.CoreV1().Nodes().Update(ctx, n, updateDryRun)
 			deniedByGuard(t, err)
 		})

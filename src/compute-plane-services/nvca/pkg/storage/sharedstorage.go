@@ -1104,6 +1104,13 @@ func newSMBServerPVAndPVC(_ context.Context,
 			Name: fmt.Sprintf("%s-%s", namespace, SharedStorageTaskDataSMBServerPVCName),
 		},
 		Spec: corev1.PersistentVolumeSpec{
+			// Prebound to the claim below, as newPV is.
+			ClaimRef: &corev1.ObjectReference{
+				APIVersion: "v1",
+				Kind:       "PersistentVolumeClaim",
+				Namespace:  namespace,
+				Name:       SharedStorageTaskDataSMBServerPVCName,
+			},
 			Capacity: corev1.ResourceList{
 				corev1.ResourceStorage: taskData.Size,
 			},

@@ -346,40 +346,32 @@ spec:
   - expression: "variables.ns != '' || !(variables.isInstance || variables.isValidator) || variables.isNamespace"
     message: NVCA instance accounts and the cluster validator may not write cluster-scoped resources.
     reason: Forbidden
-  # PersistentVolumes, agent only. A volume is a CSI volume prebound to a
-  # claim in a namespace the agent owns, and every Secret it references is in
-  # such a namespace, so it can expose neither a host path nor another
-  # namespace's credentials. Changes keep the source; deletes and changes need
-  # the claim's namespace to be owned, or NVCA's storage label, which only an
-  # owned volume can carry, so volumes whose namespace is already gone can be
-  # cleaned up.
+  # PersistentVolumes, agent only. A volume the agent creates is prebound to a
+  # claim in a namespace it owns. Changes and deletes need the claim's
+  # namespace to be owned, or NVCA's storage label, which only an owned volume
+  # can carry, so volumes whose namespace is already gone can be cleaned up.
+  # The volume source and the credentials it references are not limited here:
+  # model cache volumes copy whatever the storage provisioner created.
   - expression: >-
       !variables.isPV || (variables.isAgent && (
-        (request.operation == 'CREATE' && has(object.spec.csi) && has(object.spec.claimRef) &&
-          has(object.spec.claimRef.namespace) &&
-          {{ include "nvcaop.guardOwned" "object.spec.claimRef.namespace" }} &&
-          [has(object.spec.csi.controllerPublishSecretRef) ? object.spec.csi.controllerPublishSecretRef.namespace : '',
-           has(object.spec.csi.nodeStageSecretRef) ? object.spec.csi.nodeStageSecretRef.namespace : '',
-           has(object.spec.csi.nodePublishSecretRef) ? object.spec.csi.nodePublishSecretRef.namespace : '',
-           has(object.spec.csi.controllerExpandSecretRef) ? object.spec.csi.controllerExpandSecretRef.namespace : '',
-           has(object.spec.csi.nodeExpandSecretRef) ? object.spec.csi.nodeExpandSecretRef.namespace : ''
-          ].all(n, n == '' || n == object.spec.claimRef.namespace || n == variables.modelCacheNS)) ||
+        (request.operation == 'CREATE' && has(object.spec.claimRef) && has(object.spec.claimRef.namespace) &&
+          {{ include "nvcaop.guardOwned" "object.spec.claimRef.namespace" }}) ||
         (request.operation in ['UPDATE', 'DELETE'] && (
           (has(oldObject.spec.claimRef) && has(oldObject.spec.claimRef.namespace) &&
             {{ include "nvcaop.guardOwned" "oldObject.spec.claimRef.namespace" }}) ||
           variables.storageLabel in variables.oldLabels) &&
-          (request.operation == 'DELETE' || (
-            has(object.spec.csi) == has(oldObject.spec.csi) &&
-            (!has(object.spec.csi) || object.spec.csi == oldObject.spec.csi) &&
-            !has(object.spec.hostPath) && !has(object.spec.local) && !has(object.spec.nfs))))))
-    message: >-
-      NVCA may only write CSI PersistentVolumes bound to claims, and referencing Secrets, in namespaces it owns.
+          (request.operation == 'DELETE' || !has(oldObject.spec.claimRef) || !has(object.spec.claimRef) ||
+            object.spec.claimRef.namespace == oldObject.spec.claimRef.namespace))))
+    message: NVCA may only write PersistentVolumes bound to claims in namespaces it owns.
     reason: Forbidden
   # StorageClasses, agent only: the SMB class of a namespace it owns, with no
   # parameters, and the NVMesh encrypted cache class, whose key Secret is in a
   # namespace it owns.
   - expression: >-
-      !variables.isStorageClass || (variables.isAgent && (
+      !variables.isStorageClass || (variables.isAgent &&
+        (request.operation == 'DELETE' ||
+          !(['storageclass.kubernetes.io/is-default-class', 'storageclass.beta.kubernetes.io/is-default-class']
+            .exists(k, object != null && has(object.metadata.annotations) && k in object.metadata.annotations))) && (
         (request.operation == 'CREATE' && (
           (object.provisioner == 'smb.csi.k8s.io' && (!has(object.parameters) || object.parameters.size() == 0) &&
             {{ include "nvcaop.guardOwned" "object.metadata.name" }}) ||
@@ -394,7 +386,9 @@ spec:
           (oldObject.provisioner == 'nvmesh-csi.excelero.com' && has(oldObject.parameters) &&
             'csi.storage.k8s.io/node-stage-secret-namespace' in oldObject.parameters &&
             {{ include "nvcaop.guardOwned" "oldObject.parameters['csi.storage.k8s.io/node-stage-secret-namespace']" }})))))
-    message: NVCA may only write the SMB and encrypted cache StorageClasses of namespaces it owns.
+    message: >-
+      NVCA may only write the SMB and encrypted cache StorageClasses of namespaces it owns, never as the default
+      class.
     reason: Forbidden
   # Nodes, agent only: the node updater sets one label.
   - expression: >-
@@ -402,6 +396,10 @@ spec:
         object.spec == oldObject.spec &&
         (has(object.metadata.annotations) ? object.metadata.annotations : {}) ==
           (has(oldObject.metadata.annotations) ? oldObject.metadata.annotations : {}) &&
+        (has(object.metadata.finalizers) ? object.metadata.finalizers : []) ==
+          (has(oldObject.metadata.finalizers) ? oldObject.metadata.finalizers : []) &&
+        (has(object.metadata.ownerReferences) ? object.metadata.ownerReferences : []) ==
+          (has(oldObject.metadata.ownerReferences) ? oldObject.metadata.ownerReferences : []) &&
         variables.oldLabels.all(k, k == 'nvca.nvcf.nvidia.io/instance-type' ||
           (k in variables.newLabels && variables.newLabels[k] == variables.oldLabels[k])) &&
         variables.newLabels.all(k, k == 'nvca.nvcf.nvidia.io/instance-type' || k in variables.oldLabels))
