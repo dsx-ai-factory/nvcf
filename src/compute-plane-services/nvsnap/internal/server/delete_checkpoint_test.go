@@ -622,3 +622,121 @@ func TestRetentionWaitsForFilesystemCopies(t *testing.T) {
 		t.Fatal("copy not retired")
 	}
 }
+
+// Drive the policy and reconciler, including the catalog's second agent
+// delete. A NotReady holder can stay in Kubernetes indefinitely.
+func TestRetentionNotReadyFilesystemHolder(t *testing.T) {
+	for _, tc := range []struct {
+		name, method string
+		ready        corev1.ConditionStatus
+		age          time.Duration
+		fenced, busy bool
+	}{
+		{"lost-delete-reply", "rootfs", corev1.ConditionFalse, 2 * time.Hour, false, false},
+		{"replaced-node", "rootfs", corev1.ConditionFalse, 2 * time.Hour, false, false},
+		{"unavailable", "rootfs", corev1.ConditionFalse, 2 * time.Hour, false, false},
+		{"pvc", "rootfs", corev1.ConditionFalse, 2 * time.Hour, false, true},
+		{"origin", "rootfs", corev1.ConditionFalse, 2 * time.Hour, false, false},
+		{"interrupted-after-first-copy", "cachedir", corev1.ConditionUnknown, 2 * time.Hour, true, false},
+		{"transient", "rootfs", corev1.ConditionFalse, time.Minute, false, false},
+		{"in-use", "cachedir", corev1.ConditionFalse, 2 * time.Hour, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			s := newTestServerWithCatalog(t)
+			h := strings.Repeat("c", 64)
+			cm := newCaptureCM(h)
+			cm.Name, cm.UID, cm.ResourceVersion = checkpointstore.CMNameFor(h), "old", "17"
+			m := checkpointstore.Manifest{Hash: h, CapturedAt: time.Now().UTC().Add(-12 * time.Hour), CapturedOnNodes: []string{"offline"}, CaptureMethod: tc.method, SourcePodMeta: map[string]string{"namespace": "ml"}}
+			if tc.fenced {
+				cm.Annotations[checkpointstore.CMRetiring] = "true"
+				m.CapturedOnNodes = []string{"already-removed", "offline"}
+			}
+			data, _ := json.Marshal(m)
+			cm.Data[checkpointstore.CMDataKey] = string(data)
+			v1 := s.kubeClient.CoreV1()
+			cms := v1.ConfigMaps(cm.Namespace)
+			if _, err := cms.Create(ctx, cm, metav1.CreateOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			rec := Reconciler{KubeClient: s.kubeClient, Namespace: cm.Namespace, Catalog: s.catalog, Log: s.log}
+			rec.reconcileOnce(ctx)
+			if err := s.catalog.CreateRetentionPolicy(&db.RetentionPolicy{Name: "limit", Enabled: true, Namespace: "*", WorkloadType: "*", MaxAgeHours: 1}); err != nil {
+				t.Fatal(err)
+			}
+			node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "offline", UID: "node-uid"}, Status: corev1.NodeStatus{Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: tc.ready, LastTransitionTime: metav1.NewTime(time.Now().Add(-tc.age))}}}}
+			ticket := checkpointstore.DeferredRetirement(cm.Namespace, node.Name, h, m.CapturedAt)
+			switch tc.name {
+			case "replaced-node":
+				// GC may not have collected a previous Node's record yet.
+				ticket.OwnerReferences = []metav1.OwnerReference{{APIVersion: "v1", Kind: "Node", Name: node.Name, UID: "previous"}}
+				if _, err := cms.Create(ctx, ticket, metav1.CreateOptions{}); err != nil {
+					t.Fatal(err)
+				}
+			case "lost-delete-reply":
+				if _, err := cms.Create(ctx, ticket, metav1.CreateOptions{}); err != nil {
+					t.Fatal(err)
+				}
+				if err := cms.Delete(ctx, cm.Name, metav1.DeleteOptions{}); err != nil {
+					t.Fatal(err)
+				}
+			case "unavailable":
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusServiceUnavailable) }))
+				defer srv.Close()
+				host, port, _ := splitHostPort(srv.Listener.Addr().String())
+				s.config.AgentPort = mustAtoi(port)
+				node.Status.Addresses = []corev1.NodeAddress{{Type: corev1.NodeInternalIP, Address: host}}
+			}
+			if _, err := v1.Nodes().Create(ctx, node, metav1.CreateOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			if tc.busy {
+				pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "consumer", Annotations: map[string]string{"capture": h}}, Spec: corev1.PodSpec{NodeName: node.Name}}
+				if tc.name == "pvc" {
+					pod.Annotations = nil
+					pod.Spec.Volumes = []corev1.Volume{{VolumeSource: corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "rox-" + checkpointstore.ShortHash(h) + "-clone"}}}}
+				}
+				if _, err := v1.Pods("ml").Create(ctx, pod, metav1.CreateOptions{}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.name == "replaced-node" {
+				s.enforceRetentionPolicies(ctx)
+				if _, err := s.catalog.GetCheckpoint(h); err != nil {
+					t.Fatal("accepted a cleanup record owned by the previous node")
+				}
+				if err := cms.Delete(ctx, ticket.Name, metav1.DeleteOptions{}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for range 2 {
+				s.enforceRetentionPolicies(ctx)
+			}
+			rec.reconcileOnce(ctx)
+			live, err := cms.Get(ctx, cm.Name, metav1.GetOptions{})
+			_, catalogErr := s.catalog.GetCheckpoint(h)
+			stored, recordErr := cms.Get(ctx, ticket.Name, metav1.GetOptions{})
+			if tc.age == time.Minute || tc.busy {
+				if err != nil || live.Annotations[checkpointstore.CMRetiring] != "" || catalogErr != nil || recordErr == nil {
+					t.Fatal("temporary outage or live pod must leave capture available")
+				}
+				return
+			}
+			if err == nil || catalogErr == nil || recordErr != nil {
+				t.Fatalf("retirement failed: registry=%v catalog=%v cleanup=%v", err, catalogErr, recordErr)
+			}
+			if hash, stamp, ok := checkpointstore.ParseDeferredRetirement(stored, node.Name); !ok || hash != h || !stamp.Equal(m.CapturedAt) {
+				t.Fatal("lost local copy identity")
+			}
+			fresh := checkpointstore.NewConfigMapBackend(nil, s.kubeClient, cm.Namespace, s.log)
+			m.CapturedAt = time.Now().UTC()
+			m.CapturedOnNodes = []string{"new"}
+			if err := fresh.RecordManifest(ctx, h, m); err != nil {
+				t.Fatalf("cannot recapture hash: %v", err)
+			}
+			if got, err := fresh.Stat(ctx, h); err != nil || !got.CapturedAt.Equal(m.CapturedAt) {
+				t.Fatalf("cannot restore next generation: %v", err)
+			}
+		})
+	}
+}

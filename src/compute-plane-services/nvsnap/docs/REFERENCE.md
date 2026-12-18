@@ -133,6 +133,7 @@ where the files column says.
 | `nvsnap.io/restore-failure-threshold` | inline: internal/manifests/restore.go |  |
 | `nvsnap.io/restore-from` | `RestoreFromAnnotation` (internal/podtimings/podtimings.go)<br>`RestoreFromAnnotation` (internal/webhook/mutate.go) | Is the annotation key NVCA's Hook A stamps to tell NvSnap's restore webhook which checkpoint to inject. |
 | `nvsnap.io/restored` | inline: internal/webhook/criu_restore.go |  |
+| `nvsnap.io/retirement-node` | `retirementNodeLabel` (internal/checkpointstore/cmregistry.go) | Deferred retirements live outside the capture registry. |
 | `nvsnap.io/retiring` | `CMRetiring` (internal/checkpointstore/cmregistry.go) | Marks a capture whose copies are being removed. |
 | `nvsnap.io/role` | `RoleAnnotation` (internal/election/election.go)<br>`ViewRoleLabel` (internal/modelvolume/modelvolume.go) | Records the admission decision: leader, follower or restore. |
 | `nvsnap.io/short-hash` | `CMLabelShortHash` (internal/checkpointstore/cmregistry.go) | Is the 32-char short hash (128 bits), suitable for label selectors. |

@@ -20,6 +20,7 @@ package checkpointstore
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -225,9 +226,26 @@ func (c *ConfigMapBackend) put(ctx context.Context, hash string, sources []Captu
 	dir := filepath.Join(local.root, hash)
 	marker := filepath.Join(dir, PendingPublicationFile)
 	var replay string
+	// Replica imports preserve the source timestamp. Re-importing the
+	// same bytes must wait until their earlier retirement is complete.
+	if !m.CapturedAt.IsZero() {
+		if err := c.checkDeferredRetirement(ctx, hash, m); err != nil {
+			return Manifest{}, "", err
+		}
+	}
 	stored, err := local.putLocked(ctx, hash, sources, m, true)
 	if errors.Is(err, ErrExists) {
 		if _, statErr := os.Lstat(marker); os.IsNotExist(statErr) {
+			// ErrExists lets the chain publish its next tier. A returning
+			// peer may still have an unregistered copy of the old tree.
+			previous, readErr := local.Stat(ctx, hash)
+			if readErr != nil {
+				return Manifest{}, "", readErr
+			}
+			previous.CapturedOnNodes = m.CapturedOnNodes
+			if checkErr := c.checkDeferredRetirement(ctx, hash, previous); checkErr != nil {
+				return Manifest{}, "", checkErr
+			}
 			return Manifest{}, "", ErrExists
 		} else if statErr != nil {
 			return Manifest{}, "", statErr
@@ -249,7 +267,12 @@ func (c *ConfigMapBackend) put(ctx context.Context, hash string, sources []Captu
 	if err != nil {
 		return Manifest{}, "", err
 	}
-	if err = c.writeManifestCM(ctx, hash, stored); err != nil {
+	if replay != "" {
+		err = c.resumePublication(ctx, hash, stored)
+	} else {
+		err = c.writeManifestCM(ctx, hash, stored)
+	}
+	if err != nil {
 		// An ambiguous Create can still commit after a missing read.
 		// Preserve the pinned tree for a fresh Put in the same scope.
 		// A retiring manifest must go through the agent's consumer checks.
@@ -272,6 +295,38 @@ func (c *ConfigMapBackend) put(ctx context.Context, hash string, sources []Captu
 		c.log.WithError(removeErr).Warn("cannot clear capture publication marker")
 	}
 	return stored, replay, nil
+}
+
+// A lost Create reply leaves a pending marker even for a published
+// capture. If its registration still exists, confirm that write without
+// another Create. If it is gone, check for a retirement recorded before
+// the manifest was removed. The publication lock excludes local cleanup.
+func (c *ConfigMapBackend) resumePublication(ctx context.Context, hash string, stored Manifest) error {
+	existing, err := c.client.CoreV1().ConfigMaps(c.namespace).Get(ctx, CMNameFor(hash), metav1.GetOptions{})
+	if err != nil && !apierrors.IsNotFound(err) {
+		return err
+	}
+	if checkErr := c.checkDeferredRetirement(ctx, hash, stored); checkErr != nil {
+		return checkErr
+	}
+	if err == nil {
+		return c.mergeManifestCM(ctx, existing, hash, stored)
+	}
+	return c.writeManifestCM(ctx, hash, stored)
+}
+
+func (c *ConfigMapBackend) checkDeferredRetirement(ctx context.Context, hash string, stored Manifest) error {
+	for _, node := range stored.CapturedOnNodes {
+		record := DeferredRetirement(c.namespace, node, hash, stored.CapturedAt)
+		_, err := c.client.CoreV1().ConfigMaps(c.namespace).Get(ctx, record.Name, metav1.GetOptions{})
+		if err == nil {
+			return errRetiring
+		}
+		if !apierrors.IsNotFound(err) {
+			return err
+		}
+	}
+	return nil
 }
 
 var errRetiring = errors.New("capture is retiring")
@@ -306,6 +361,45 @@ func (c *ConfigMapBackend) Get(ctx context.Context, hash, dstDir string) (Manife
 // CMRetiring marks a capture whose copies are being removed. A failed
 // retirement stays fenced for retry.
 const CMRetiring = "nvsnap.io/retiring"
+
+// Deferred retirements live outside the capture registry. A returning
+// node can drain its old copies even if the hash has since been reused.
+// Node names can be longer than the 63 bytes allowed in a label value.
+const retirementNodeLabel = "nvsnap.io/retirement-node"
+
+func retirementNodeID(node string) string {
+	return fmt.Sprintf("%.16x", sha256.Sum256([]byte(node)))
+}
+
+// DeferredRetirementSelector selects only this agent's cleanup records.
+func DeferredRetirementSelector(node string) string {
+	return retirementNodeLabel + "=" + retirementNodeID(node)
+}
+
+// DeferredRetirement identifies one local tree, never a whole hash.
+func DeferredRetirement(namespace, node, hash string, capturedAt time.Time) *corev1.ConfigMap {
+	stamp := capturedAt.UTC().Format(time.RFC3339Nano)
+	key := sha256.Sum256([]byte(node + "/" + hash + "/" + stamp))
+	return &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: fmt.Sprintf("nvsnap-retire-%.24x", key), Namespace: namespace,
+			Labels: map[string]string{retirementNodeLabel: retirementNodeID(node)},
+		},
+		Data: map[string]string{"node": node, "hash": hash, "capturedAt": stamp},
+	}
+}
+
+// ParseDeferredRetirement verifies the complete identity before cleanup.
+func ParseDeferredRetirement(cm *corev1.ConfigMap, node string) (string, time.Time, bool) {
+	hash := cm.Data["hash"]
+	stamp, err := time.Parse(time.RFC3339Nano, cm.Data["capturedAt"])
+	if err != nil || stamp.IsZero() || !IsHash(hash) || node == "" || cm.Data["node"] != node ||
+		cm.DeletionTimestamp != nil || cm.Labels[retirementNodeLabel] != retirementNodeID(node) ||
+		cm.Name != DeferredRetirement(cm.Namespace, node, hash, stamp).Name {
+		return "", time.Time{}, false
+	}
+	return hash, stamp, true
+}
 
 // CMPeerNodes lists copies fetched by other agents. Their local trees
 // must also be retired, but they do not become scheduling candidates.
@@ -395,35 +489,42 @@ func (c *ConfigMapBackend) writeManifestCM(ctx context.Context, hash string, m M
 		if getErr != nil {
 			return fmt.Errorf("get existing cm: %w", getErr)
 		}
-		if existing.Annotations[CMAnnotationHash] != hash || existing.Annotations[CMRetiring] != "" || existing.DeletionTimestamp != nil {
-			return errors.New("capture is retiring or belongs to another hash")
-		}
-		var old Manifest
-		if json.Unmarshal([]byte(existing.Data[CMDataKey]), &old) != nil || old.Hash != hash {
-			return errors.New("invalid existing capture manifest")
-		}
-		// CRIU records track successive checkpoint directories. A filesystem
-		// registration instead describes the exact generation to retire.
-		if (old.CaptureMethod != "criu" || m.CaptureMethod != "criu") && !SameFilesystemCapture(old, m) {
-			return errors.New("conflicting filesystem capture generation")
-		}
-		m.CapturedOnNodes = mergeNodeLists(old.CapturedOnNodes, m.CapturedOnNodes)
-		newData, _ := json.Marshal(m)
-		existing.Data = map[string]string{CMDataKey: string(newData)}
-		if existing.Labels == nil {
-			existing.Labels = map[string]string{}
-		}
-		existing.Labels[CMLabelKind] = CMLabelKindCapture
-		existing.Labels[CMLabelShortHash] = ShortHash(hash)
-		for k, v := range SourceIdentityLabels(m) {
-			existing.Labels[k] = v
-		}
-		if existing.Annotations == nil {
-			existing.Annotations = map[string]string{}
-		}
-		existing.Annotations[CMAnnotationHash] = hash
-		_, err = c.client.CoreV1().ConfigMaps(c.namespace).Update(ctx, existing, metav1.UpdateOptions{})
+		return c.mergeManifestCM(ctx, existing, hash, m)
 	}
+	return err
+}
+
+// Merge the holders on the resourceVersion we read. A retry must never
+// recreate a registration that disappeared during the merge.
+func (c *ConfigMapBackend) mergeManifestCM(ctx context.Context, existing *corev1.ConfigMap, hash string, m Manifest) error {
+	if existing.Annotations[CMAnnotationHash] != hash || existing.Annotations[CMRetiring] != "" || existing.DeletionTimestamp != nil {
+		return errors.New("capture is retiring or belongs to another hash")
+	}
+	var old Manifest
+	if json.Unmarshal([]byte(existing.Data[CMDataKey]), &old) != nil || old.Hash != hash {
+		return errors.New("invalid existing capture manifest")
+	}
+	// CRIU records track successive checkpoint directories. A filesystem
+	// registration instead describes the exact generation to retire.
+	if (old.CaptureMethod != "criu" || m.CaptureMethod != "criu") && !SameFilesystemCapture(old, m) {
+		return errors.New("conflicting filesystem capture generation")
+	}
+	m.CapturedOnNodes = mergeNodeLists(old.CapturedOnNodes, m.CapturedOnNodes)
+	newData, _ := json.Marshal(m)
+	existing.Data = map[string]string{CMDataKey: string(newData)}
+	if existing.Labels == nil {
+		existing.Labels = map[string]string{}
+	}
+	existing.Labels[CMLabelKind] = CMLabelKindCapture
+	existing.Labels[CMLabelShortHash] = ShortHash(hash)
+	for k, v := range SourceIdentityLabels(m) {
+		existing.Labels[k] = v
+	}
+	if existing.Annotations == nil {
+		existing.Annotations = map[string]string{}
+	}
+	existing.Annotations[CMAnnotationHash] = hash
+	_, err := c.client.CoreV1().ConfigMaps(c.namespace).Update(ctx, existing, metav1.UpdateOptions{})
 	return err
 }
 

@@ -230,7 +230,26 @@ func TestPublishLocalManifestGenerationCollision(t *testing.T) {
 	if err != nil || !got.CapturedAt.Equal(m.CapturedAt) || len(got.CapturedOnNodes) != 1 || got.CapturedOnNodes[0] != "A" {
 		t.Fatalf("original registration changed: %+v %v", got, err)
 	}
+	// The second importer already has a pending local tree when the
+	// first importer wins registration. Retry must add the second node.
+	fail := true
+	client.PrependReactor("create", "configmaps", func(k8stesting.Action) (bool, runtime.Object, error) {
+		if fail {
+			return true, nil, errors.New("offline")
+		}
+		return false, nil, nil
+	})
+	client.PrependReactor("get", "configmaps", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		if fail && action.(k8stesting.GetAction).GetName() == CMNameFor(hash) {
+			return true, nil, errors.New("offline")
+		}
+		return false, nil, nil
+	})
 	other.CapturedAt = m.CapturedAt
+	if _, err = b.Put(ctx, hash, nil, other); err == nil {
+		t.Fatal("expected interrupted publication")
+	}
+	fail = false
 	if _, err = b.Put(ctx, hash, nil, other); err != nil {
 		t.Fatal(err)
 	}
@@ -287,7 +306,11 @@ func TestManifestLostReplyDuringRetirement(t *testing.T) {
 		t.Fatal(err)
 	}
 	k := fake.NewSimpleClientset()
+	lost := true
 	k.PrependReactor("create", "configmaps", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		if !lost {
+			return false, nil, nil
+		}
 		obj := action.(k8stesting.CreateAction).GetObject().(*corev1.ConfigMap)
 		obj.Annotations[CMRetiring] = "true"
 		if createErr := k.Tracker().Create(action.GetResource(), obj, action.GetNamespace()); createErr != nil {
@@ -302,6 +325,29 @@ func TestManifestLostReplyDuringRetirement(t *testing.T) {
 	if _, err = local.Stat(ctx, hash); err != nil {
 		t.Fatal("deleted an admitted capture without checking consumers")
 	}
+	// The node is offline when the controller finishes retiring this
+	// generation. A pending publication on disk must not revive it.
+	lost = false
+	stored, err := local.Stat(ctx, hash)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cms := k.CoreV1().ConfigMaps("system")
+	cleanup := DeferredRetirement("system", "A", hash, stored.CapturedAt)
+	if _, err = cms.Create(ctx, cleanup, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err = cms.Delete(ctx, CMNameFor(hash), metav1.DeleteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	stored.CapturedAt = time.Time{} // ordinary retry uses the timestamp from disk
+	if _, err = b.Put(ctx, hash, nil, stored); !errors.Is(err, errRetiring) {
+		t.Fatalf("resumed retired publication: %v", err)
+	}
+	if _, err = b.Stat(ctx, hash); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("retired generation is visible: %v", err)
+	}
+
 }
 
 func TestRegistryReplayPromotesTheOriginalTree(t *testing.T) {
@@ -423,5 +469,55 @@ func TestChainPutAfterNamespaceRecreation(t *testing.T) {
 				t.Errorf("local capture remained after rejection: %v", err)
 			}
 		})
+	}
+}
+
+func TestImportWaitsForDeferredRetirement(t *testing.T) {
+	ctx := t.Context()
+	hash := "1111111111111111111111111111111111111111111111111111111111111111"
+	local, err := NewLocal(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := Manifest{Hash: hash, CaptureMethod: "rootfs", CapturedOnNodes: []string{"dest"}, CapturedAt: time.Now().UTC().Add(-time.Hour)}
+	ticket := DeferredRetirement("system", "dest", hash, m.CapturedAt)
+	k := fake.NewSimpleClientset(ticket)
+	b := NewConfigMapBackend(local, k, "system", nil)
+	if _, err = b.Put(ctx, hash, nil, m); !errors.Is(err, errRetiring) {
+		t.Fatalf("replica occupied a generation awaiting local cleanup: %v", err)
+	}
+	if _, err = local.Stat(ctx, hash); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("pending import left bytes: %v", err)
+	}
+	if err = k.CoreV1().ConfigMaps("system").Delete(ctx, ticket.Name, metav1.DeleteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = b.Put(ctx, hash, nil, m); err != nil {
+		t.Fatalf("reimport after cleanup: %v", err)
+	}
+}
+
+func TestPendingRetirementStopsCaptureChain(t *testing.T) {
+	ctx := t.Context()
+	hash := "1111111111111111111111111111111111111111111111111111111111111111"
+	local, err := NewLocal(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := NewLocal(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	old, err := local.Put(ctx, hash, nil, Manifest{CaptureMethod: "rootfs", CapturedOnNodes: []string{"source"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	k := fake.NewSimpleClientset(DeferredRetirement("system", "peer", hash, old.CapturedAt))
+	chain := Chain{Members: []Backend{NewConfigMapBackend(local, k, "system", nil), other}}
+	if _, err = chain.Put(ctx, hash, nil, Manifest{CaptureMethod: "rootfs", CapturedOnNodes: []string{"peer"}}); !errors.Is(err, errRetiring) {
+		t.Fatalf("stale peer accepted as complete: %v", err)
+	}
+	if _, err = other.Stat(ctx, hash); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("wrote secondary before registry: %v", err)
 	}
 }

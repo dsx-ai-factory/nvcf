@@ -30,6 +30,7 @@ import (
 	"sync"
 	"time"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/fields"
 
@@ -229,10 +230,7 @@ func (a *Agent) retireCaptureHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer a.captureFetchMu.Unlock()
-	ns := a.config.RootfsCapture.CMNamespace
-	if ns == "" {
-		ns = "nvsnap-system"
-	}
+	ns := a.criuFailedNamespace()
 	ctx := r.Context()
 	cm, err := a.kubeClient.CoreV1().ConfigMaps(ns).Get(ctx, checkpointstore.CMNameFor(hash), metav1.GetOptions{})
 	var m checkpointstore.Manifest
@@ -255,6 +253,72 @@ func (a *Agent) retireCaptureHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// The server leaves a cleanup record before retiring a generation whose
+// holder is offline. A returning agent may still have those bytes, or a
+// replacement capture may already occupy the same path.
+func (a *Agent) reapDeferredRetirements(ctx context.Context) {
+	node := a.config.NodeName
+	cms := a.kubeClient.CoreV1().ConfigMaps(a.criuFailedNamespace())
+	records, err := cms.List(ctx, metav1.ListOptions{LabelSelector: checkpointstore.DeferredRetirementSelector(node)})
+	if err != nil {
+		a.log.WithError(err).Warn("cannot list deferred capture retirements")
+		return
+	}
+	for i := range records.Items {
+		cm := &records.Items[i]
+		hash, capturedAt, ok := checkpointstore.ParseDeferredRetirement(cm, node)
+		if !ok || cm.UID == "" || cm.ResourceVersion == "" {
+			continue
+		}
+		if err := a.retireOfflineCopy(ctx, hash, capturedAt); err != nil {
+			a.log.WithError(err).WithField("record", cm.Name).Debug("retrying deferred capture retirement next sweep")
+			continue
+		}
+		pre := &metav1.Preconditions{UID: &cm.UID, ResourceVersion: &cm.ResourceVersion}
+		if err := cms.Delete(ctx, cm.Name, metav1.DeleteOptions{Preconditions: pre}); err != nil && !apierrors.IsNotFound(err) {
+			a.log.WithError(err).WithField("record", cm.Name).Warn("cannot clear deferred capture retirement")
+		}
+	}
+}
+
+func (a *Agent) retireOfflineCopy(ctx context.Context, hash string, capturedAt time.Time) error {
+	if !a.captureFetchMu.TryLock() {
+		return errCaptureBusy
+	}
+	defer a.captureFetchMu.Unlock()
+	// The reaper runs for the agent's lifetime. Bound the API reads
+	// under captureFetchMu so a stalled API cannot block peer fetches.
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	// A replica import can preserve the source timestamp. Never remove
+	// a directory that appeared after we started checking the registry.
+	dir := filepath.Join(a.localCaptures.Root(), hash)
+	_, statErr := os.Lstat(dir)
+	if statErr != nil && !os.IsNotExist(statErr) {
+		return statErr
+	}
+	current, err := a.readPeerCapture(ctx, hash)
+	if err != nil && !apierrors.IsNotFound(err) {
+		return err
+	}
+	if err == nil && current.manifest.CapturedAt.Equal(capturedAt) {
+		// The replica may now be registered on other nodes only.
+		holders := checkpointstore.CaptureHolders(current.cm, current.manifest)
+		if len(holders) == 0 || slices.Contains(holders, a.config.NodeName) {
+			return errCaptureBusy
+		}
+	}
+	if os.IsNotExist(statErr) {
+		return nil
+	}
+	if local, err := readPeerTree(dir); err == nil && local.Hash == hash && local.CapturedAt.After(capturedAt) {
+		return nil
+	}
+	return a.withUnusedCapture(ctx, hash, func() error {
+		return a.localCaptures.RetireGeneration(ctx, hash, capturedAt)
+	})
 }
 
 var (

@@ -125,7 +125,7 @@ subjects:
     name: nvsnap-server
     namespace: {{ .Release.Namespace }}
 ---
-# Fence a capture in the registry while its copies are retired.
+# Fence capture manifests and record deferred cleanup for offline nodes.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
@@ -134,7 +134,7 @@ metadata:
 rules:
   - apiGroups: [""]
     resources: ["configmaps"]
-    verbs: ["update"]
+    verbs: ["create", "update"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

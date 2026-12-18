@@ -32,6 +32,7 @@ import (
 	"net/http"
 	"net/url"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -1225,9 +1226,10 @@ func (s *Server) cascadeDeleteCheckpoint(ctx context.Context, id, agentID string
 	// Pin the registry generation before touching storage. A retry for
 	// the same hash cannot remove a newer manifest.
 	var manifest *corev1.ConfigMap
+	deferred := map[string]bool{}
 	if row != nil && row.Hash != "" {
 		var err error
-		manifest, err = s.retireFilesystemCopies(ctx, client, row)
+		manifest, err = s.retireFilesystemCopies(ctx, client, row, deferred)
 		if err != nil {
 			result.Errors = append(result.Errors, err.Error())
 			result.CatalogRetained = true
@@ -1237,7 +1239,7 @@ func (s *Server) cascadeDeleteCheckpoint(ctx context.Context, id, agentID string
 	// Per-row cascade across agent paths + blobstore + CRD.
 	seenNodes := map[string]bool{}
 	for i := range rowsByHash {
-		s.cascadeDeletePerRow(ctx, client, &rowsByHash[i], seenNodes, &result)
+		s.cascadeDeletePerRow(ctx, client, &rowsByHash[i], seenNodes, deferred, &result)
 	}
 
 	// A busy or unavailable agent may still depend on the shared
@@ -1249,7 +1251,9 @@ func (s *Server) cascadeDeleteCheckpoint(ctx context.Context, id, agentID string
 
 	// L2 artifacts — one set per hash. Skipped when hash or namespace
 	// is unknown (legacy rows without the column, or nil row).
-	if row != nil && row.Hash != "" && row.Namespace != "" {
+	// Manifest deletion follows successful L2 cleanup. A lost reply
+	// must not repeat that deletion against a newly published volume.
+	if row != nil && row.Hash != "" && row.Namespace != "" && (manifest != nil || len(deferred) == 0) {
 		s.deleteL2Artifacts(ctx, row.Namespace, row.Hash, &result)
 	}
 
@@ -1324,7 +1328,7 @@ func (s *Server) cascadeDeletePerRow(
 	ctx context.Context,
 	client *http.Client,
 	row *db.Checkpoint,
-	seenNodes map[string]bool,
+	seenNodes, deferred map[string]bool,
 	result *cascadeDeleteResult,
 ) {
 	rowID := row.ID
@@ -1338,8 +1342,13 @@ func (s *Server) cascadeDeletePerRow(
 	//    cascade-fetched it. Dedup by (node, agentID) so we don't
 	//    double-DELETE across sibling rows.
 	// A failed inventory request is not evidence of absence.
-	// Always address the recorded origin, even when no peers exist.
-	if row.NodeName != "" {
+	// A reconciled filesystem row repeats the manifest holder under
+	// the hash itself. Only that synthetic entry can follow its deferred
+	// cleanup. A sibling checkpoint directory still needs its own DELETE.
+	skip := func(node, id string) bool {
+		return deferred[node] && rowID == row.Hash && id == row.Hash && strings.HasPrefix(row.Message, "rootfs-only capture")
+	}
+	if row.NodeName != "" && !skip(row.NodeName, agentID) {
 		seenNodes[row.NodeName+"|"+agentID] = true
 		if s.deleteOnAgentNode(ctx, client, row.NodeName, agentID) {
 			result.OriginAgents++
@@ -1356,7 +1365,7 @@ func (s *Server) cascadeDeletePerRow(
 			continue
 		}
 		key := nodeName + "|" + ckptID
-		if seenNodes[key] {
+		if seenNodes[key] || skip(nodeName, ckptID) {
 			continue
 		}
 		seenNodes[key] = true
@@ -1374,7 +1383,7 @@ func (s *Server) cascadeDeletePerRow(
 	}
 	for _, p := range peers {
 		key := p.NodeName + "|" + agentID
-		if seenNodes[key] {
+		if seenNodes[key] || skip(p.NodeName, agentID) {
 			continue
 		}
 		seenNodes[key] = true
@@ -1422,8 +1431,9 @@ const captureManifestNamespace = "nvsnap-system"
 
 // retireFilesystemCopies prevents new admissions before asking every
 // registered holder to remove its copy. A 404 can mean an older agent
-// without this route. Only explicit confirmation counts as success.
-func (s *Server) retireFilesystemCopies(ctx context.Context, client *http.Client, row *db.Checkpoint) (*corev1.ConfigMap, error) {
+// without this route. Only a prolonged, explicit Node outage permits
+// handing cleanup to the returning agent.
+func (s *Server) retireFilesystemCopies(ctx context.Context, client *http.Client, row *db.Checkpoint, deferred map[string]bool) (*corev1.ConfigMap, error) {
 	ns := s.config.ManifestNamespace
 	if ns == "" {
 		ns = captureManifestNamespace
@@ -1431,6 +1441,22 @@ func (s *Server) retireFilesystemCopies(ctx context.Context, client *http.Client
 	cms := s.kubeClient.CoreV1().ConfigMaps(ns)
 	cm, err := cms.Get(ctx, checkpointstore.CMNameFor(row.Hash), metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
+		// A lost DELETE reply can leave the catalog row after the
+		// manifest is gone. Recover the exact origin's handoff.
+		if row.ID == row.Hash && strings.HasPrefix(row.Message, "rootfs-only capture") && row.NodeName != "" {
+			ticket := checkpointstore.DeferredRetirement(ns, row.NodeName, row.Hash, row.CreatedAt)
+			record, readErr := cms.Get(ctx, ticket.Name, metav1.GetOptions{})
+			if readErr != nil && !apierrors.IsNotFound(readErr) {
+				return nil, readErr
+			}
+			if readErr == nil {
+				hash, stamp, ok := checkpointstore.ParseDeferredRetirement(record, row.NodeName)
+				if !ok || hash != row.Hash || !stamp.Equal(row.CreatedAt) {
+					return nil, errors.New("invalid capture cleanup record")
+				}
+				deferred[row.NodeName] = true
+			}
+		}
 		return nil, nil
 	}
 	if err != nil {
@@ -1456,6 +1482,14 @@ func (s *Server) retireFilesystemCopies(ctx context.Context, client *http.Client
 	if strings.HasPrefix(row.Message, "rootfs-only capture") && !m.CapturedAt.Equal(row.CreatedAt) {
 		return nil, errors.New("filesystem capture generation changed")
 	}
+	holders := checkpointstore.CaptureHolders(cm, m)
+	// Check every holder before taking a new fence. A brief disruption
+	// must leave the whole generation readable, including healthy peers.
+	for _, name := range holders {
+		if _, checkErr := s.offlineHolder(ctx, name, m.Hash); checkErr != nil {
+			return nil, checkErr
+		}
+	}
 	if cm.Annotations[checkpointstore.CMRetiring] != "true" {
 		cm.Annotations[checkpointstore.CMRetiring] = "true"
 		cm, err = cms.Update(ctx, cm, metav1.UpdateOptions{})
@@ -1463,30 +1497,136 @@ func (s *Server) retireFilesystemCopies(ctx context.Context, client *http.Client
 			return nil, fmt.Errorf("fence filesystem capture: %w", err)
 		}
 	}
-	for _, node := range checkpointstore.CaptureHolders(cm, m) {
-		base, lookupErr := s.retirementAgentURL(ctx, node)
-		if lookupErr != nil {
-			return nil, lookupErr
-		}
-		if base == "" {
+	for _, name := range holders {
+		err := s.removeFilesystemCopy(ctx, client, cm, name, m.Hash)
+		if err == nil {
 			continue
 		}
-		req, reqErr := http.NewRequestWithContext(ctx, http.MethodDelete, base+"/v1/captures/"+row.Hash, http.NoBody)
-		if reqErr != nil {
-			return nil, reqErr
+		if !errors.Is(err, errHolderUnavailable) {
+			return nil, err
 		}
-		req.Header.Set("X-Nvsnap-Manifest-UID", string(cm.UID))
-		req.Header.Set("X-Nvsnap-Manifest-Version", cm.ResourceVersion)
-		resp, deleteErr := client.Do(req)
-		if deleteErr != nil {
-			return nil, fmt.Errorf("remove capture copy on %s: %w", node, deleteErr)
+		// Re-read the Node after a failed request. Discovery errors, a
+		// Ready holder or a new outage cannot authorize deferral.
+		node, checkErr := s.offlineHolder(ctx, name, m.Hash)
+		if checkErr != nil {
+			return nil, checkErr
 		}
-		_ = resp.Body.Close()
-		if resp.StatusCode != http.StatusNoContent {
-			return nil, fmt.Errorf("remove capture copy on %s: HTTP %d", node, resp.StatusCode)
+		if node == nil {
+			return nil, err
 		}
+		if err := s.deferOfflineCopy(ctx, cm.Namespace, node, m); err != nil {
+			return nil, err
+		}
+		deferred[name] = true
 	}
 	return cm, nil
+}
+
+var errHolderUnavailable = errors.New("capture holder unavailable")
+
+func (s *Server) removeFilesystemCopy(ctx context.Context, client *http.Client, cm *corev1.ConfigMap, node, hash string) error {
+	base, err := s.retirementAgentURL(ctx, node)
+	if err != nil || base == "" {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, base+"/v1/captures/"+hash, http.NoBody)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("X-Nvsnap-Manifest-UID", string(cm.UID))
+	req.Header.Set("X-Nvsnap-Manifest-Version", cm.ResourceVersion)
+	resp, err := client.Do(req)
+	if err != nil {
+		return fmt.Errorf("%w on %s: %w", errHolderUnavailable, node, err)
+	}
+	_ = resp.Body.Close()
+	switch resp.StatusCode {
+	case http.StatusNoContent:
+		return nil
+	case http.StatusServiceUnavailable:
+		return fmt.Errorf("%w on %s: HTTP 503", errHolderUnavailable, node)
+	default:
+		return fmt.Errorf("remove capture copy on %s: HTTP %d", node, resp.StatusCode)
+	}
+}
+
+// Only explicit, continuous NotReady for an hour qualifies. An old fence
+// may cover partial deletes, so never reopen it during the grace period.
+func (s *Server) offlineHolder(ctx context.Context, name, hash string) (*corev1.Node, error) {
+	node, err := s.kubeClient.CoreV1().Nodes().Get(ctx, name, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	for _, c := range node.Status.Conditions {
+		if c.Type != corev1.NodeReady || (c.Status != corev1.ConditionFalse && c.Status != corev1.ConditionUnknown) {
+			continue
+		}
+		if c.LastTransitionTime.IsZero() || time.Since(c.LastTransitionTime.Time) < time.Hour {
+			return nil, fmt.Errorf("waiting for capture holder %s to recover", name)
+		}
+		return node, s.checkOfflineUsers(ctx, name, hash)
+	}
+	return nil, nil
+}
+
+// A partitioned node can still be running consumers, including terminating
+// pods. The agent will additionally check its mounts before removing bytes.
+func (s *Server) checkOfflineUsers(ctx context.Context, node, hash string) error {
+	pods, err := s.kubeClient.CoreV1().Pods("").List(ctx, metav1.ListOptions{FieldSelector: "spec.nodeName=" + node})
+	if err != nil {
+		return err
+	}
+	short := checkpointstore.ShortHash(hash)
+	for i := range pods.Items {
+		p := &pods.Items[i]
+		if p.Spec.NodeName != node {
+			continue
+		}
+		for _, v := range p.Annotations {
+			if v == hash {
+				return fmt.Errorf("capture in use on %s", node)
+			}
+		}
+		for j := range p.Spec.Volumes {
+			if pvc := p.Spec.Volumes[j].PersistentVolumeClaim; pvc != nil {
+				name := pvc.ClaimName
+				if name == "rox-"+short || name == "rwx-"+short || strings.HasPrefix(name, "rox-"+short+"-") {
+					return fmt.Errorf("capture claim in use on %s", node)
+				}
+			}
+			hp := p.Spec.Volumes[j].HostPath
+			if hp != nil && strings.Contains(hp.Path, hash) {
+				return fmt.Errorf("capture mounted on %s", node)
+			}
+		}
+	}
+	return nil
+}
+
+func (s *Server) deferOfflineCopy(ctx context.Context, ns string, holder *corev1.Node, m checkpointstore.Manifest) error {
+	node := holder.Name
+	cms := s.kubeClient.CoreV1().ConfigMaps(ns)
+	record := checkpointstore.DeferredRetirement(ns, node, m.Hash, m.CapturedAt)
+	// A deleted Node no longer needs a local cleanup record.
+	if holder.UID != "" {
+		record.OwnerReferences = []metav1.OwnerReference{{APIVersion: "v1", Kind: "Node", Name: node, UID: holder.UID}}
+	}
+	_, err := cms.Create(ctx, record, metav1.CreateOptions{})
+	if apierrors.IsAlreadyExists(err) {
+		current, getErr := cms.Get(ctx, record.Name, metav1.GetOptions{})
+		if getErr != nil {
+			return getErr
+		}
+		hash, stamp, ok := checkpointstore.ParseDeferredRetirement(current, node)
+		if !ok || hash != m.Hash || !stamp.Equal(m.CapturedAt) || !slices.Equal(current.OwnerReferences, record.OwnerReferences) {
+			return errors.New("conflicting capture cleanup record")
+		}
+		return nil
+	}
+	return err
 }
 
 func (s *Server) deleteCaptureManifestCM(ctx context.Context, cm *corev1.ConfigMap, result *cascadeDeleteResult) {
@@ -1667,7 +1807,18 @@ func (s *Server) retirementAgentURL(ctx context.Context, node string) (string, e
 	if err != nil {
 		return "", err
 	}
-	return s.agentBaseURL(ctx, node)
+	urls, err := s.agentResolver().URLs(ctx, node)
+	if err != nil {
+		return "", err
+	}
+	base, found := urls[node]
+	if !found {
+		return "", fmt.Errorf("%w on %s", errHolderUnavailable, node)
+	}
+	if base == "" {
+		return "", fmt.Errorf("ambiguous agent on %s", node)
+	}
+	return base, nil
 }
 
 func (s *Server) deleteOnAgentNode(ctx context.Context, client *http.Client, nodeName, ckptID string) bool {

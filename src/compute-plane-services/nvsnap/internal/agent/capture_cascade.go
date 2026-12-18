@@ -51,7 +51,7 @@ type peerCaptureGeneration struct {
 
 func (a *Agent) readPeerCapture(ctx context.Context, hash string) (peerCaptureGeneration, error) {
 	var g peerCaptureGeneration
-	ns := a.config.RootfsCapture.CMNamespace
+	ns := a.criuFailedNamespace()
 	cm, err := a.kubeClient.CoreV1().ConfigMaps(ns).Get(ctx, checkpointstore.CMNameFor(hash), metav1.GetOptions{})
 	if err != nil {
 		return g, fmt.Errorf("read capture registration: %w", err)

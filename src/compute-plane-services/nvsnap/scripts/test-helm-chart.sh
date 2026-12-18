@@ -54,7 +54,10 @@ for kind, name in [("Deployment", "server"), ("DaemonSet", "agent")]:
 role = next(d for d in docs if d["kind"] == "ClusterRole" and d["metadata"]["name"] == "nvsnap-agent")
 if not any("namespaces" in r["resources"] and "list" in r["verbs"] for r in role["rules"]):
     sys.exit("replication needs namespace discovery")
-' || fail "L2 namespace or replica discovery configuration"
+retirement = next(d for d in docs if d["kind"] == "Role" and d["metadata"]["name"] == "nvsnap-capture-retirement")
+if not any("configmaps" in r["resources"] and {"create", "update"} <= set(r["verbs"]) for r in retirement["rules"]):
+    sys.exit("retirement needs to fence manifests and create deferred cleanup records")
+' || fail "L2 namespace, retirement or replica discovery configuration"
 pass "agent and server share the L2 namespace and replication can discover destinations"
 
 # Every rendered object has an apiVersion and a kind: a template comment

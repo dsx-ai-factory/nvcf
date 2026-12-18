@@ -504,6 +504,174 @@ func TestPeerHolderConflictAndRetirement(t *testing.T) {
 	}
 }
 
+// A node that rejoins after retirement may still hold the old generation,
+// or it may already have fetched a newer capture of the same workload.
+func TestReapDeferredRetirement(t *testing.T) {
+	const node = "receiver"
+	hash := strings.Repeat("e", 64)
+	for _, tc := range []struct {
+		name                 string
+		keepTree, keepTicket bool
+	}{
+		{"rejoin", false, false},
+		{"gone", false, false},
+		{"same generation", true, true},
+		{"registered peer", true, true},
+		{"reimported elsewhere", false, false},
+		{"default namespace", true, true},
+		{"still retiring", true, true},
+		{"registry unavailable", true, true},
+		{"invalid manifest", true, true},
+		{"recaptured elsewhere", false, false},
+		{"new local generation", true, false},
+		{"concurrent import", true, false},
+		{"retry cleanup", false, false},
+		{"in use", true, true},
+		{"fetch in progress", true, true},
+		{"other node", true, true},
+		{"unversioned", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, root := t.Context(), t.TempDir()
+			ns := "capture-system"
+			if tc.name == "default namespace" {
+				ns = "nvsnap-system"
+			}
+			local, err := checkpointstore.NewLocal(root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cm := peerCaptureCM(t, ns, hash)
+			raw := cm.Data[checkpointstore.CMDataKey]
+			var m checkpointstore.Manifest
+			if err := json.Unmarshal([]byte(raw), &m); err != nil {
+				t.Fatal(err)
+			}
+			ticket := checkpointstore.DeferredRetirement(ns, node, hash, m.CapturedAt)
+			ticket.UID, ticket.ResourceVersion = "ticket", "3"
+			k := fake.NewSimpleClientset()
+			a := &Agent{log: quietLog(), kubeClient: k, localCaptures: local, config: Config{
+				NodeName: node, CheckpointDir: t.TempDir(), RootfsCapture: RootfsCaptureConfig{CacheDir: root, CMNamespace: ns},
+			}}
+			cms := k.CoreV1().ConfigMaps(ns)
+			dir := filepath.Join(root, hash)
+			writeCapture := func() {
+				mustWrite(t, filepath.Join(dir, "manifest.json"), raw)
+				mustWrite(t, filepath.Join(dir, "tree", "data"), "intact")
+			}
+			register := func() {
+				t.Helper()
+				data, err := json.Marshal(m)
+				if err != nil {
+					t.Fatal(err)
+				}
+				cm.Data[checkpointstore.CMDataKey] = string(data)
+				if _, err := cms.Create(ctx, cm, metav1.CreateOptions{}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			switch tc.name {
+			case "concurrent import":
+				// A replica can arrive with the original capture timestamp
+				// after the registry lookup has already missed.
+				k.PrependReactor("get", "configmaps", func(action k8stesting.Action) (bool, runtime.Object, error) {
+					if action.(k8stesting.GetAction).GetName() != cm.Name {
+						return false, nil, nil
+					}
+					cm.Annotations[checkpointstore.CMPeerNodes] = node
+					writeCapture()
+					if err := k.Tracker().Create(action.GetResource(), cm, ns); err != nil {
+						t.Fatal(err)
+					}
+					return true, nil, apierrors.NewNotFound(action.GetResource().GroupResource(), cm.Name)
+				})
+			case "recaptured elsewhere", "new local generation":
+				m.CapturedAt = m.CapturedAt.Add(time.Nanosecond)
+				if tc.name == "new local generation" {
+					m.CapturedOnNodes = []string{node}
+				}
+				register()
+				if tc.name == "new local generation" {
+					raw = cm.Data[checkpointstore.CMDataKey]
+				}
+			case "still retiring":
+				cm.Annotations[checkpointstore.CMRetiring] = "true"
+				register()
+			case "invalid manifest":
+				m.Hash = ""
+				register()
+			case "registered peer":
+				cm.Annotations[checkpointstore.CMPeerNodes] = "other," + node
+				register()
+			case "reimported elsewhere":
+				register()
+			case "default namespace":
+				a.config.RootfsCapture.CMNamespace = ""
+				fallthrough
+			case "same generation":
+				m.CapturedOnNodes = []string{node}
+				register()
+			case "registry unavailable":
+				k.PrependReactor("get", "configmaps", func(action k8stesting.Action) (bool, runtime.Object, error) {
+					return action.(k8stesting.GetAction).GetName() == cm.Name, nil, errors.New("unavailable")
+				})
+			case "in use":
+				_, err := k.CoreV1().Pods("ns").Create(ctx, &corev1.Pod{
+					ObjectMeta: metav1.ObjectMeta{Name: "consumer", Annotations: map[string]string{"nvsnap.io/hash": hash}},
+					Spec:       corev1.PodSpec{NodeName: node},
+				}, metav1.CreateOptions{})
+				if err != nil {
+					t.Fatal(err)
+				}
+			case "fetch in progress":
+				a.captureFetchMu.RLock()
+				defer a.captureFetchMu.RUnlock()
+			case "other node":
+				a.config.NodeName = "other"
+			case "unversioned":
+				ticket.ResourceVersion = ""
+			}
+			if _, err := cms.Create(ctx, ticket, metav1.CreateOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			if tc.name != "gone" && tc.name != "concurrent import" {
+				writeCapture()
+			}
+			retry := tc.name == "retry cleanup"
+			k.PrependReactor("delete", "configmaps", func(action k8stesting.Action) (bool, runtime.Object, error) {
+				del := action.(k8stesting.DeleteAction)
+				pre := del.GetDeleteOptions().Preconditions
+				if del.GetName() != ticket.Name || pre == nil || pre.UID == nil || *pre.UID != ticket.UID ||
+					pre.ResourceVersion == nil || *pre.ResourceVersion != ticket.ResourceVersion {
+					t.Error("unfenced ticket deletion")
+				}
+				if retry {
+					retry = false
+					return true, nil, errors.New("temporary delete failure")
+				}
+				return false, nil, nil
+			})
+			a.reapNode(ctx, time.Now())
+			if tc.name == "retry cleanup" {
+				if _, err := os.Lstat(dir); !os.IsNotExist(err) {
+					t.Fatalf("expected removal before ticket cleanup: %v", err)
+				}
+				a.reapNode(ctx, time.Now())
+			}
+			if tc.keepTree {
+				if b, err := os.ReadFile(filepath.Join(dir, "tree", "data")); err != nil || string(b) != "intact" {
+					t.Fatalf("capture changed: %q, %v", b, err)
+				}
+			} else if _, err := os.Lstat(dir); !os.IsNotExist(err) {
+				t.Fatalf("old capture not removed: %v", err)
+			}
+			if _, err := cms.Get(ctx, ticket.Name, metav1.GetOptions{}); (tc.keepTicket && err != nil) || (!tc.keepTicket && !apierrors.IsNotFound(err)) {
+				t.Fatalf("want ticket retained = %v, get error = %v", tc.keepTicket, err)
+			}
+		})
+	}
+}
+
 func TestPeerManifestExcludesLocalPublicationMarker(t *testing.T) {
 	a := &Agent{}
 	a.config.RootfsCapture.CacheDir = t.TempDir()
