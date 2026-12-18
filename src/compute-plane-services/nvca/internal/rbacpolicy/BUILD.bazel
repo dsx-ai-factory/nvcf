@@ -1,0 +1,50 @@
+# SPDX-FileCopyrightText: Copyright (c) NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+load("@rules_go//go:def.bzl", "go_test")
+
+# testdata holds the chart render (deploy/helm/nvca-operator/tests/render_policy_testdata.sh)
+# and the agent ClusterRole golden (TestAgentClusterRoleGolden in
+# pkg/operator/reconcile), which that test also reads.
+filegroup(
+    name = "testdata",
+    srcs = glob(["testdata/**"]),
+    visibility = ["//src/compute-plane-services/nvca:__subpackages__"],
+)
+
+go_test(
+    name = "rbacpolicy_test",
+    srcs = [
+        "harness_test.go",
+        "namespaces_test.go",
+    ],
+    data = [":testdata"],
+    env_inherit = [
+        "KUBEBUILDER_ASSETS",
+        "NVCA_ENVTEST_K8S_VERSION",
+        "NVCA_POLICY_CHART_RENDER",
+    ],
+    rundir = ".",
+    # external: envtest runs kube-apiserver and etcd from outside Bazel's
+    # hermetic inputs. See //src/compute-plane-services/nvca/pkg/storage:storage_test.
+    tags = [
+        "external",
+        "requires-kubebuilder",
+    ],
+    deps = [
+        "//src/compute-plane-services/nvca/internal/envtest",
+        "//src/compute-plane-services/nvca/vendor/k8s.io/api/admissionregistration/v1:admissionregistration",
+        "//src/compute-plane-services/nvca/vendor/k8s.io/api/core/v1:core",
+        "//src/compute-plane-services/nvca/vendor/k8s.io/api/rbac/v1:rbac",
+        "//src/compute-plane-services/nvca/vendor/k8s.io/apimachinery/pkg/api/errors",
+        "//src/compute-plane-services/nvca/vendor/k8s.io/apimachinery/pkg/apis/meta/v1:meta",
+        "//src/compute-plane-services/nvca/vendor/k8s.io/apimachinery/pkg/runtime",
+        "//src/compute-plane-services/nvca/vendor/k8s.io/apimachinery/pkg/types",
+        "//src/compute-plane-services/nvca/vendor/k8s.io/apimachinery/pkg/util/wait",
+        "//src/compute-plane-services/nvca/vendor/k8s.io/apimachinery/pkg/util/yaml",
+        "//src/compute-plane-services/nvca/vendor/k8s.io/client-go/kubernetes",
+        "//src/compute-plane-services/nvca/vendor/k8s.io/client-go/kubernetes/scheme",
+        "//src/compute-plane-services/nvca/vendor/k8s.io/client-go/rest",
+        "//src/compute-plane-services/nvca/vendor/sigs.k8s.io/yaml",
+    ],
+)

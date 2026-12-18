@@ -794,3 +794,55 @@ template:
       {{ .Values.nodeSelector.key }}: {{ .Values.nodeSelector.value }}
     {{- end }}
 {{- end }}
+
+{{/*
+Name of the admission policy and binding that keep the operator and agent
+inside the namespaces NVCA owns.
+*/}}
+{{- define "nvcaop.namespaceGuardName" -}}
+{{- printf "%s-namespace-guard" (include "nvcaop.fullname" .) | trunc 63 | trimSuffix "-" -}}
+{{- end -}}
+
+{{/*
+Namespace of the agent ServiceAccount. The bundled secret mirror writes to the
+same fixed namespace.
+*/}}
+{{- define "nvcaop.agentNamespace" -}}
+nvca-system
+{{- end -}}
+
+{{/*
+Name of the ClusterRole the agent and operator are bound to, one RoleBinding
+per NVCA-owned namespace. It is never bound cluster-wide.
+*/}}
+{{- define "nvcaop.namespacedRoleName" -}}
+nvca-namespaced
+{{- end -}}
+
+{{/*
+Kubernetes usernames of the agent and the operator ServiceAccounts.
+*/}}
+{{- define "nvcaop.agentUsername" -}}
+{{- printf "system:serviceaccount:%s:nvca" (include "nvcaop.agentNamespace" .) -}}
+{{- end -}}
+
+{{- define "nvcaop.operatorUsername" -}}
+{{- printf "system:serviceaccount:%s:%s" .Release.Namespace (include "nvcaop.serviceAccountName" .) -}}
+{{- end -}}
+
+{{/*
+The requests namespace, which may be a namespace the user created before
+installing NVCA.
+*/}}
+{{- define "nvcaop.requestsNamespace" -}}
+{{- $effective := include "nvcaop.effectiveAgentConfig" . | fromYaml | default dict -}}
+{{- $agent := get $effective "agent" | default dict -}}
+{{- get $agent "requestsNamespace" | default "nvcf-backend" -}}
+{{- end -}}
+
+{{/*
+The namespace the agent creates for model cache initialization.
+*/}}
+{{- define "nvcaop.modelCacheNamespace" -}}
+nvca-modelcache-init
+{{- end -}}

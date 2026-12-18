@@ -13,6 +13,20 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+{{- /*
+The operator's cluster-wide role. It holds no Secret or ConfigMap access, no
+impersonation, and no namespaced write access to core or workload types. The
+operator writes those only in its own namespace (namespaced-rbac.yaml) and in
+the agent system and requests namespaces, where it binds itself to the
+nvca-namespaced ClusterRole.
+
+Kubernetes RBAC escalation prevention requires the operator to hold every
+permission it grants the agent in the agent's cluster-wide ClusterRole (see
+buildAgentClusterRoleRules and namespaceProvisioningRules in the operator), so
+those rules are repeated here. Test_NVCAAgentRBAC_OperatorCanDelegate fails
+when the two differ. The namespace guard admission policy confines every
+write below to objects NVCA owns.
+*/}}
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
@@ -26,36 +40,72 @@ rules:
   resources: ["nvcfbackends", "nvcfbackends/finalizers", "nvcfbackends/status"]
   verbs: ["get", "list", "watch", "patch", "create", "update", "delete"]
 - apiGroups: [""]
+  resources: ["namespaces"]
+  verbs: ["get", "list", "watch", "patch", "create", "update", "delete"]
+- apiGroups: [""]
   resources:
-  - configmaps
-  - secrets
-  - services
-  - serviceaccounts
-  - namespaces
   - pods
   - pods/log
   - pods/status
-  - resourcequotas
-  - events
-  - configmaps/status
-  - persistentvolumes
-  - persistentvolumes/status
+  - services
+  - serviceaccounts
   - persistentvolumeclaims
   - persistentvolumeclaims/status
-  - nodes
+  - resourcequotas
+  - events
+  verbs: ["get", "list", "watch"]
+- apiGroups: [""]
+  resources: ["events"]
+  verbs: ["create", "patch", "update"]
+- apiGroups: [""]
+  resources: ["persistentvolumes", "persistentvolumes/status"]
   verbs: ["get", "list", "watch", "patch", "create", "update", "delete", "deletecollection"]
 - apiGroups: [""]
-  resources: ["serviceaccounts"]
-  verbs: ["impersonate"]
+  resources: ["nodes"]
+  verbs: ["get", "list", "watch", "patch", "update"]
 - apiGroups: ["apiextensions.k8s.io"]
   resources: ["customresourcedefinitions"]
   verbs: ["get", "list", "watch", "patch", "create", "update", "delete"]
 - apiGroups: ["apps"]
-  resources: ["deployments", "replicasets", "statefulsets"]
-  verbs: ["get", "list", "watch", "patch", "create", "update", "delete"]
+  resources: ["deployments", "replicasets", "statefulsets", "daemonsets"]
+  verbs: ["get", "list", "watch"]
+- apiGroups: ["batch"]
+  resources: ["jobs", "cronjobs"]
+  verbs: ["get", "list", "watch"]
+- apiGroups: ["networking.k8s.io"]
+  resources: ["networkpolicies"]
+  verbs: ["get", "list", "watch"]
+- apiGroups: ["coordination.k8s.io"]
+  resources: ["leases"]
+  verbs: ["get", "list", "watch"]
 - apiGroups: ["rbac.authorization.k8s.io"]
   resources: ["roles", "rolebindings"]
-  verbs: ["get", "list", "watch", "patch", "create", "update", "delete"]
+  verbs: ["get", "list", "watch"]
+- apiGroups: ["rbac.authorization.k8s.io"]
+  resources: ["rolebindings"]
+  verbs: ["create"]
+- apiGroups: ["rbac.authorization.k8s.io"]
+  resources: ["clusterroles", "clusterrolebindings"]
+  verbs: ["get", "list", "watch", "create"]
+- apiGroups: ["rbac.authorization.k8s.io"]
+  resources: ["clusterroles", "clusterrolebindings"]
+  resourceNames: ["nvca", {{ include "nvcaop.fullname" . | quote }}]
+  verbs: ["patch", "update", "delete"]
+- apiGroups: ["rbac.authorization.k8s.io"]
+  resources: ["clusterroles"]
+  resourceNames: [{{ include "nvcaop.namespacedRoleName" . | quote }}]
+  verbs: ["bind"]
+- apiGroups: ["admissionregistration.k8s.io"]
+  resources: ["validatingwebhookconfigurations", "mutatingwebhookconfigurations"]
+  verbs: ["get", "list", "watch", "create"]
+- apiGroups: ["admissionregistration.k8s.io"]
+  resources: ["validatingwebhookconfigurations", "mutatingwebhookconfigurations"]
+  resourceNames: ["nvca"]
+  verbs: ["patch", "update", "delete"]
+- apiGroups: ["admissionregistration.k8s.io"]
+  resources: ["validatingadmissionpolicies", "validatingadmissionpolicybindings"]
+  resourceNames: [{{ include "nvcaop.namespaceGuardName" . | quote }}]
+  verbs: ["get"]
 - apiGroups: ["nvca.nvcf.nvidia.io"]
   resources: ["icmsrequests"]
   verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
@@ -65,21 +115,9 @@ rules:
 - apiGroups: ["nvca.nvcf.nvidia.io"]
   resources: ["modelcachebindings", "modelcachebindings/status", "storagerequests", "storagerequests/status"]
   verbs: ["get", "list", "watch", "patch", "create", "update", "delete"]
-- apiGroups: ["batch"]
-  resources: ["jobs", "cronjobs"]
-  verbs: ["get", "list", "watch", "patch", "create", "update", "delete"]
-- apiGroups: ["admissionregistration.k8s.io"]
-  resources: ["validatingwebhookconfigurations", "mutatingwebhookconfigurations"]
-  verbs: ["get", "list", "watch", "patch", "create", "update", "delete"]
-- apiGroups: ["networking.k8s.io"]
-  resources: ["networkpolicies"]
-  verbs: ["get", "list", "watch", "patch", "create", "update", "delete", "deletecollection"]
-- apiGroups: ["rbac.authorization.k8s.io"]
-  resources: ["clusterroles", "clusterrolebindings"]
-  verbs: ["get", "list", "watch", "patch", "create", "update", "delete"]
-- apiGroups: ["coordination.k8s.io"]
-  resources: ["leases"]
-  verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+- apiGroups: ["nvca.nvcf.nvidia.io"]
+  resources: ["miniservices", "miniservices/status"]
+  verbs: ["get", "list", "watch", "create", "update", "delete", "patch"]
 - apiGroups: ["storage.k8s.io"]
   resources: ["csidrivers", "storageclasses", "volumeattachments"]
   verbs: ["get", "list", "watch", "create", "update", "delete", "patch", "deletecollection"]
@@ -90,19 +128,11 @@ rules:
   resources: ["securitycontextconstraints"]
   resourceNames: ["nonroot"]
   verbs: ["use"]
-- apiGroups: ["nvca.nvcf.nvidia.io"]
-  resources: ["miniservices", "miniservices/status"]
-  verbs: ["get", "list", "watch", "create", "update", "delete", "patch"]
 # NvSnapFunctionState is granted unconditionally, NOT behind the NvSnap
 # feature flag. The operator generates the agent ClusterRole with this rule on
 # every reconcile, and Kubernetes escalation prevention rejects a role that
-# grants permissions the granting account does not itself hold:
-#   clusterroles "nvca" is forbidden: user "system:serviceaccount:
-#   nvca-operator:nvca-operator" is attempting to grant RBAC permissions not
-#   currently held: {APIGroups:["nvsnap.nvcf.nvidia.io"], ...}
-# That check runs at install time on the delegation itself, long before any
-# feature flag is consulted, so a default-off flag does not avoid it and a
-# clean install cannot reconcile its NVCFBackend without this.
+# grants permissions the granting account does not itself hold. That check
+# runs on the delegation itself, before any feature flag is consulted.
 - apiGroups: ["nvsnap.nvcf.nvidia.io"]
   resources: ["nvsnapfunctionstates", "nvsnapfunctionstates/status"]
   verbs: ["get", "list", "watch", "create", "update", "delete", "patch"]
@@ -112,9 +142,6 @@ rules:
 - apiGroups: ["resource.k8s.io"]
   resources: ["resourceclaims", "resourceclaimtemplates", "deviceclasses", "resourceslices"]
   verbs: ["get", "list", "watch", "create", "update", "delete", "deletecollection", "patch"]
-- apiGroups: ["apps"]
-  resources: ["daemonsets"]
-  verbs: ["get", "list", "watch"]
 - apiGroups: ["scheduling.run.ai"]
   resources: ["queues"]
   verbs: ["get", "list", "watch"]

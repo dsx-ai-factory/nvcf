@@ -1,0 +1,245 @@
+/*
+SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+SPDX-License-Identifier: Apache-2.0
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package operator
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"slices"
+	"strings"
+
+	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
+	authenticationv1 "k8s.io/api/authentication/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
+	k8serrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/util/k8sutil"
+	nvidiaiov1 "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/apis/nvcf/v1"
+	nvcaoptypes "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/operator/types"
+)
+
+// NamespaceGuardEnvVar names the environment variable that carries the name
+// of the ValidatingAdmissionPolicy, and its binding, that the operator chart
+// installs to keep the operator and agent inside NVCA-owned namespaces.
+const NamespaceGuardEnvVar = "NVCA_NAMESPACE_GUARD_NAME"
+
+// GuardedSystemNamespaceEnvVar and GuardedRequestsNamespaceEnvVar carry the
+// agent system and requests namespaces the chart wrote into the namespace
+// guard. The guard names those namespaces literally, so the operator refuses
+// an NVCFBackend that asks for others.
+const (
+	GuardedSystemNamespaceEnvVar   = "NVCA_GUARDED_SYSTEM_NAMESPACE"
+	GuardedRequestsNamespaceEnvVar = "NVCA_GUARDED_REQUESTS_NAMESPACE"
+)
+
+const serviceAccountUsernamePrefix = "system:serviceaccount:"
+
+// errUnsupportedNamespace is returned for an NVCFBackend whose system or
+// requests namespace differs from the one the namespace guard was rendered
+// for.
+var errUnsupportedNamespace = errors.New("namespace not supported by the namespace guard")
+
+// errNamespaceGuardNotConfigured is returned when the operator was started
+// without the name of the namespace guard policy.
+var errNamespaceGuardNotConfigured = errors.New("namespace guard policy name is not configured (" +
+	NamespaceGuardEnvVar + " is empty)")
+
+// verifyNamespaceGuard confirms that the namespace guard policy and its
+// binding exist and deny requests. The operator grants the agent cluster-wide
+// create on namespaces and rolebindings, and bind on the nvca-namespaced
+// ClusterRole, only while this holds. Any error, including a read the
+// operator is not allowed to make, counts as the guard being absent.
+func (bc *BackendK8sCache) verifyNamespaceGuard(ctx context.Context) error {
+	name := bc.namespaceGuardName
+	if name == "" {
+		name = os.Getenv(NamespaceGuardEnvVar)
+	}
+	if name == "" {
+		return errNamespaceGuardNotConfigured
+	}
+	admission := bc.clients.K8s.AdmissionregistrationV1()
+	policy, err := admission.ValidatingAdmissionPolicies().Get(ctx, name, metav1.GetOptions{})
+	if err != nil {
+		return fmt.Errorf("read ValidatingAdmissionPolicy %s: %w", name, err)
+	}
+	if fp := policy.Spec.FailurePolicy; fp != nil && *fp != admissionregistrationv1.Fail {
+		return fmt.Errorf("ValidatingAdmissionPolicy %s has failurePolicy %s, expected Fail", name, *fp)
+	}
+	binding, err := admission.ValidatingAdmissionPolicyBindings().Get(ctx, name, metav1.GetOptions{})
+	if err != nil {
+		return fmt.Errorf("read ValidatingAdmissionPolicyBinding %s: %w", name, err)
+	}
+	if binding.Spec.PolicyName != name {
+		return fmt.Errorf("ValidatingAdmissionPolicyBinding %s binds policy %q, expected %q",
+			name, binding.Spec.PolicyName, name)
+	}
+	if !slices.Contains(binding.Spec.ValidationActions, admissionregistrationv1.Deny) {
+		return fmt.Errorf("ValidatingAdmissionPolicyBinding %s does not deny (validationActions %v)",
+			name, binding.Spec.ValidationActions)
+	}
+	return nil
+}
+
+// checkGuardedNamespaces fails when the NVCFBackend's system or requests
+// namespace differs from the one the chart rendered into the namespace guard,
+// or when the operator was started without those values while the guard is
+// configured. The guard would otherwise confine the agent to the wrong
+// namespaces, so the operator grants it nothing until they match.
+func (bc *BackendK8sCache) checkGuardedNamespaces(nb *nvidiaiov1.NVCFBackend) error {
+	guard := bc.namespaceGuardName
+	if guard == "" {
+		guard = os.Getenv(NamespaceGuardEnvVar)
+	}
+	systemNS, requestsNS := bc.guardedSystemNamespace, bc.guardedRequestsNamespace
+	if systemNS == "" {
+		systemNS = os.Getenv(GuardedSystemNamespaceEnvVar)
+	}
+	if requestsNS == "" {
+		requestsNS = os.Getenv(GuardedRequestsNamespaceEnvVar)
+	}
+	if guard == "" {
+		return nil
+	}
+	if systemNS == "" || requestsNS == "" {
+		return fmt.Errorf("%w: %s and %s must be set when %s is set", errUnsupportedNamespace,
+			GuardedSystemNamespaceEnvVar, GuardedRequestsNamespaceEnvVar, NamespaceGuardEnvVar)
+	}
+	if got := getSystemNamespace(nb); got != systemNS {
+		return fmt.Errorf("%w: NVCFBackend %s/%s sets system namespace %q, but the chart guards %q",
+			errUnsupportedNamespace, nb.Namespace, nb.Name, got, systemNS)
+	}
+	if got := getRequestsNamespace(nb); got != requestsNS {
+		return fmt.Errorf("%w: NVCFBackend %s/%s sets requests namespace %q, but the chart guards %q",
+			errUnsupportedNamespace, nb.Namespace, nb.Name, got, requestsNS)
+	}
+	return nil
+}
+
+// namespaceProvisioningRules are the agent's cluster-wide rules that let it
+// create namespaces and grant itself access to them. The namespace guard
+// policy confines them to NVCA-owned namespaces, so they are granted only
+// while verifyNamespaceGuard succeeds.
+func namespaceProvisioningRules() []rbacv1.PolicyRule {
+	return []rbacv1.PolicyRule{
+		{
+			APIGroups: []string{""},
+			Resources: []string{"namespaces"},
+			Verbs:     []string{"create", "update", "patch", "delete"},
+		},
+		{
+			APIGroups: []string{rbacv1.GroupName},
+			Resources: []string{"rolebindings"},
+			Verbs:     []string{"create"},
+		},
+		{
+			APIGroups:     []string{rbacv1.GroupName},
+			Resources:     []string{"clusterroles"},
+			ResourceNames: []string{k8sutil.NamespacedRoleName},
+			Verbs:         []string{"bind"},
+		},
+	}
+}
+
+// operatorSubject returns the RoleBinding subject for the ServiceAccount the
+// operator runs as, learned from the API server rather than configuration.
+func (bc *BackendK8sCache) operatorSubject(ctx context.Context) (rbacv1.Subject, error) {
+	review, err := bc.clients.K8s.AuthenticationV1().SelfSubjectReviews().
+		Create(ctx, &authenticationv1.SelfSubjectReview{}, metav1.CreateOptions{})
+	if err != nil {
+		return rbacv1.Subject{}, fmt.Errorf("look up operator identity: %w", err)
+	}
+	username := review.Status.UserInfo.Username
+	ns, name, ok := strings.Cut(strings.TrimPrefix(username, serviceAccountUsernamePrefix), ":")
+	if !strings.HasPrefix(username, serviceAccountUsernamePrefix) || !ok || ns == "" || name == "" {
+		return rbacv1.Subject{}, fmt.Errorf("operator identity %q is not a ServiceAccount", username)
+	}
+	return rbacv1.Subject{Kind: rbacv1.ServiceAccountKind, Namespace: ns, Name: name}, nil
+}
+
+// ensureNamespaceAccess binds the operator and the agent to the
+// nvca-namespaced ClusterRole in a namespace the operator manages, so both
+// can write there without cluster-wide namespaced permissions.
+func (bc *BackendK8sCache) ensureNamespaceAccess(ctx context.Context, nb *nvidiaiov1.NVCFBackend, namespace string) error {
+	operator, err := bc.operatorSubject(ctx)
+	if err != nil {
+		return err
+	}
+	subjects := []rbacv1.Subject{k8sutil.AgentSubject(getSystemNamespace(nb)), operator}
+	if err := k8sutil.EnsureNamespaceAccess(ctx, bc.clients.K8s, namespace, subjects); err != nil {
+		return fmt.Errorf("grant access to namespace %s: %w", namespace, err)
+	}
+	return nil
+}
+
+// ensureExistingNamespaceAccess is ensureNamespaceAccess for a namespace that
+// may not exist yet, in which case there is nothing to bind.
+func (bc *BackendK8sCache) ensureExistingNamespaceAccess(ctx context.Context, nb *nvidiaiov1.NVCFBackend, namespace string) error {
+	_, err := bc.clients.K8s.CoreV1().Namespaces().Get(ctx, namespace, metav1.GetOptions{})
+	if k8serrors.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("get namespace %s: %w", namespace, err)
+	}
+	return bc.ensureNamespaceAccess(ctx, nb, namespace)
+}
+
+// reconcileNamespaceGuard keeps the agent's namespace provisioning rules in
+// step with the namespace guard: it withdraws them when the guard is missing
+// and restores them when it returns. A guard that cannot be verified is an
+// error, so the NVCFBackend reports it. A transient API error changes
+// nothing and is retried.
+func (bc *BackendK8sCache) reconcileNamespaceGuard(ctx context.Context, nb *nvidiaiov1.NVCFBackend) error {
+	if !strings.EqualFold(getBackendType(nb), DefaultBackendTypeK8s) {
+		return nil
+	}
+	if err := bc.checkGuardedNamespaces(nb); err != nil {
+		return err
+	}
+	guardErr := bc.verifyNamespaceGuard(ctx)
+	if guardErr != nil && k8sutil.IsTransientK8sError(guardErr) {
+		return fmt.Errorf("verify namespace guard: %w", guardErr)
+	}
+	cr, err := bc.clients.K8s.RbacV1().ClusterRoles().Get(ctx, nvcaoptypes.NVCAModuleName, metav1.GetOptions{})
+	if k8serrors.IsNotFound(err) {
+		// First install: setupNVCARBAC creates the role during rollout.
+		return guardErr
+	}
+	if err != nil {
+		return fmt.Errorf("get agent ClusterRole: %w", err)
+	}
+	if hasNamespaceProvisioning(cr.Rules) != (guardErr == nil) {
+		return bc.setupNVCARBAC(ctx, nb)
+	}
+	if guardErr != nil {
+		return fmt.Errorf("agent cannot create namespaces until the namespace guard is in place: %w", guardErr)
+	}
+	return nil
+}
+
+func hasNamespaceProvisioning(rules []rbacv1.PolicyRule) bool {
+	for _, r := range rules {
+		if slices.Contains(r.Verbs, "bind") && slices.Contains(r.ResourceNames, k8sutil.NamespacedRoleName) {
+			return true
+		}
+	}
+	return false
+}

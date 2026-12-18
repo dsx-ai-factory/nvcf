@@ -391,6 +391,7 @@ func newNamespaceCache(t *testing.T, objects ...runtime.Object) (*BackendK8sCach
 	t.Helper()
 
 	clientset := fake.NewSimpleClientset(objects...)
+	allowAccessReviews(clientset)
 	return &BackendK8sCache{
 		clients: &kubeclients.KubeClients{K8s: clientset},
 	}, clientset
@@ -690,7 +691,7 @@ func TestSetupNamespacesPreserveExternalMetadata(t *testing.T) {
 		bc, clientset := newNamespaceCache(t, externalMetadata(getRequestsNamespace(nb)))
 		bc.enableGXCache = true
 
-		require.NoError(t, bc.setupRequestsNamespace(ctx, getRequestsNamespace(nb)))
+		require.NoError(t, bc.setupRequestsNamespace(ctx, nb, getRequestsNamespace(nb)))
 
 		got, err := clientset.CoreV1().Namespaces().Get(ctx, getRequestsNamespace(nb), metav1.GetOptions{})
 		require.NoError(t, err)
@@ -704,7 +705,7 @@ func TestSetupNamespacesPreserveExternalMetadata(t *testing.T) {
 	t.Run("missing requests namespace is created and marked operator-created", func(t *testing.T) {
 		bc, clientset := newNamespaceCache(t)
 
-		require.NoError(t, bc.setupRequestsNamespace(ctx, "team-x"))
+		require.NoError(t, bc.setupRequestsNamespace(ctx, nb, "team-x"))
 
 		got, err := clientset.CoreV1().Namespaces().Get(ctx, "team-x", metav1.GetOptions{})
 		require.NoError(t, err)
@@ -720,9 +721,9 @@ func TestSetupNamespacesPreserveExternalMetadata(t *testing.T) {
 	t.Run("pre-existing requests namespace is labeled but not marked operator-created", func(t *testing.T) {
 		bc, clientset := newNamespaceCache(t, externalMetadata("team-x"))
 
-		require.NoError(t, bc.setupRequestsNamespace(ctx, "team-x"))
+		require.NoError(t, bc.setupRequestsNamespace(ctx, nb, "team-x"))
 		// A second sync must not mark it either.
-		require.NoError(t, bc.setupRequestsNamespace(ctx, "team-x"))
+		require.NoError(t, bc.setupRequestsNamespace(ctx, nb, "team-x"))
 
 		got, err := clientset.CoreV1().Namespaces().Get(ctx, "team-x", metav1.GetOptions{})
 		require.NoError(t, err)
@@ -737,7 +738,7 @@ func TestSetupNamespacesPreserveExternalMetadata(t *testing.T) {
 			return true, nil, k8serrors.NewForbidden(corev1.Resource("namespaces"), "team-x", fmt.Errorf("denied"))
 		})
 
-		err := bc.setupRequestsNamespace(ctx, "team-x")
+		err := bc.setupRequestsNamespace(ctx, nb, "team-x")
 		require.Error(t, err)
 		assert.True(t, k8serrors.IsForbidden(err))
 	})
@@ -749,7 +750,7 @@ func TestSetupNamespacesPreserveExternalMetadata(t *testing.T) {
 				fmt.Errorf("namespace team-x is being terminated"))
 		})
 
-		err := bc.setupRequestsNamespace(ctx, "team-x")
+		err := bc.setupRequestsNamespace(ctx, nb, "team-x")
 		require.Error(t, err)
 		assert.True(t, k8serrors.IsForbidden(err), "the API error type must survive wrapping")
 		assert.True(t, isAgentConfigNotAppliedError(requestsNamespaceSetupError("team-x", err)))
@@ -760,7 +761,7 @@ func TestSetupNamespacesPreserveExternalMetadata(t *testing.T) {
 		existing.Labels[clustermgmt.ShaderCacheLabelKey] = "true"
 		bc, clientset := newNamespaceCache(t, existing)
 
-		require.NoError(t, bc.setupRequestsNamespace(ctx, getRequestsNamespace(nb)))
+		require.NoError(t, bc.setupRequestsNamespace(ctx, nb, getRequestsNamespace(nb)))
 
 		got, err := clientset.CoreV1().Namespaces().Get(ctx, getRequestsNamespace(nb), metav1.GetOptions{})
 		require.NoError(t, err)

@@ -147,6 +147,12 @@ spec:
               fieldPath: metadata.namespace
         - name: DEPLOYMENT_NAME
           value: {{ include "nvcaop.fullname" . | quote }}
+        - name: NVCA_NAMESPACE_GUARD_NAME
+          value: {{ include "nvcaop.namespaceGuardName" . | quote }}
+        - name: NVCA_GUARDED_SYSTEM_NAMESPACE
+          value: {{ include "nvcaop.agentNamespace" . | quote }}
+        - name: NVCA_GUARDED_REQUESTS_NAMESPACE
+          value: {{ include "nvcaop.requestsNamespace" . | quote }}
         {{- if (include "nvcaop.clusterValidatorEnabled" .) }}
         {{- $cv := include "nvcaop.clusterValidatorConfig" . | fromYaml }}
         # The agent publishes the cluster-validator metrics baseline only
