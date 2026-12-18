@@ -401,7 +401,10 @@ func TestLookupCRIUGroupFor_VerifyingOnlyItsNamespace(t *testing.T) {
 // order, then either let the last node through or supersede its dispatch.
 func TestCheckpointCaptureParticipationConflicts(t *testing.T) {
 	t.Setenv("NVSNAP_DISABLE_CUDA", "false")
-	const size = 32
+	// LeaveOut can exclude the driver from the plan, leaving all 64
+	// participants to write. Make the last one lose 63 consecutive races.
+	const size = 64
+	const requestDelay = 50 * time.Millisecond
 	members := make([]captureMember, size)
 	for i := range members {
 		id := strconv.Itoa(i)
@@ -419,23 +422,23 @@ func TestCheckpointCaptureParticipationConflicts(t *testing.T) {
 		{name: "all peers"},
 		{name: "new claim", replace: nsClaimKey},
 		{name: "new session", replace: captureDispatchKey},
-		{name: "deadline during conflict wait", timeout: 55 * time.Millisecond},
+		{name: "deadline during conflict wait", timeout: 2*requestDelay + 5*time.Millisecond},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: "nvsnap-system", Name: criuGroupConfigMapName("k1")},
 					Data: map[string]string{"state": criuGroupStateCapturing, "source": "fn/" + members[0].Name,
-						captureMembersKey: string(encoded), captureDriverKey: members[0].Node, captureDriverEpochKey: "driver",
+						captureMembersKey: string(encoded), captureDriverKey: "driver-outside-plan", captureDriverEpochKey: "driver",
 						nsClaimKey: "claim", captureDispatchKey: "session"}}
 				kc := fake.NewSimpleClientset(cm)
 				casConfigMaps(kc)
 				writes := 0
 				kc.PrependReactor("update", "configmaps", func(k8stesting.Action) (bool, runtime.Object, error) {
 					writes++
-					if writes < size-1 {
+					if writes < size {
 						cm.ResourceVersion = strconv.Itoa(writes)
-						cm.Data[captureEpochPrefix+strconv.Itoa(writes)] = "peer"
-						if tc.replace != "" && writes == size-2 {
+						cm.Data[captureEpochPrefix+strconv.Itoa(writes-1)] = "peer"
+						if tc.replace != "" && writes == size-1 {
 							cm.Data[tc.replace] = "replacement"
 						}
 						if err := kc.Tracker().Update(configMapsGVR, cm, cm.Namespace); err != nil {
@@ -444,7 +447,7 @@ func TestCheckpointCaptureParticipationConflicts(t *testing.T) {
 					}
 					return false, nil, nil
 				})
-				slowConfigMaps(kc, 25*time.Millisecond)
+				slowConfigMaps(kc, requestDelay)
 				a := &Agent{runtime: uidRuntime{uid: string(last.UID)}, kubeClient: kc, config: Config{NodeName: last.Node}, log: quietLog()}
 				req := CheckpointRequest{Namespace: "fn", PodName: last.Name, SourcePodUID: string(last.UID), CapturePath: capturePathCRIU,
 					Recovery: &captureDispatch{Key: "k1", Claim: "claim"}, GroupFreeze: true,
@@ -467,16 +470,16 @@ func TestCheckpointCaptureParticipationConflicts(t *testing.T) {
 					return
 				}
 				if tc.replace != "" {
-					if writes != size-2 || epoch != "" || err == nil || !strings.Contains(err.Error(), "capture claim, participant or session changed") {
+					if writes != size-1 || epoch != "" || err == nil || !strings.Contains(err.Error(), "capture claim, participant or session changed") {
 						t.Fatalf("superseded capture: writes=%d epoch=%q err=%v", writes, epoch, err)
 					}
 					return
 				}
 				// uidRuntime has PID 0, so the first preflight after acceptance fails.
-				if writes != size-1 || epoch != a.markerEpoch() || elapsed >= groupRecordWriteTimeout || err == nil || !strings.Contains(err.Error(), "cannot list the container's processes") {
+				if writes != size || epoch != a.markerEpoch() || elapsed >= groupRecordWriteTimeout || err == nil || !strings.Contains(err.Error(), "cannot list the container's processes") {
 					t.Fatalf("after %v: writes=%d epoch=%q err=%v", elapsed, writes, epoch, err)
 				}
-				for i := 1; i < size-1; i++ {
+				for i := 0; i < size-1; i++ {
 					if data[captureEpochPrefix+strconv.Itoa(i)] != "peer" {
 						t.Fatalf("lost epoch for peer %d", i)
 					}

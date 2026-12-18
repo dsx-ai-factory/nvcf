@@ -123,10 +123,13 @@ func (a *Agent) acceptCapture(ctx context.Context, req CheckpointRequest) error 
 	epoch := a.markerEpoch()
 	accepted := false
 	// All participants can race on the same resourceVersion. Allow a
-	// conflict per peer (up to 32 tries) before the seconds-long API
-	// error backoff. Spread retries over 50 to 150 ms so the peers do not
-	// keep colliding. The entire acknowledgement still has one deadline.
-	conflicts := wait.Backoff{Steps: min(max(group.Size, 5), 32), Duration: 50 * time.Millisecond, Jitter: 2}
+	// conflict per peer before the seconds-long API error backoff.
+	conflicts := wait.Backoff{Steps: min(max(group.Size, 5), 64), Duration: 50 * time.Millisecond, Jitter: 2}
+	if conflicts.Steps > 32 {
+		// At 50 ms per GET or PUT, 64 attempts cost 6.4 s. Jitter
+		// waits over 10 to 50 ms so all 63 fit in the remaining time.
+		conflicts.Duration, conflicts.Jitter = 10*time.Millisecond, 4
+	}
 	err := a.criuRestorer().updateRecordWithBackoff(ctx, criuGroupConfigMapName(dispatch.Key), conflicts, func(d map[string]string) bool {
 		accepted = false
 		if d["state"] != criuGroupStateCapturing || d[nsClaimKey] != dispatch.Claim || d[captureDispatchKey] != group.Session {
