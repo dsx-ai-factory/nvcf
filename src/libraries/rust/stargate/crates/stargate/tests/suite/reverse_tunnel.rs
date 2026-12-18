@@ -1809,10 +1809,11 @@ async fn reverse_backend_shutdown_drains_in_flight_request_until_drain_timeout()
                 "{name}: {summary:?}"
             );
         } else {
-            // When the drain times out, Pylon cuts the request, so the router
-            // fails it then instead of at its tunnel idle timeout. This harness
-            // keeps running after shutdown, so without the cut the router would
-            // relay the backend's late answer.
+            // One close linger after the drain times out, Pylon closes the
+            // tunnel, so the router fails the cut-off request then instead of
+            // at its tunnel idle timeout. This harness keeps running after
+            // shutdown, so without the close the router would relay the
+            // backend's late answer.
             assert!(
                 finished_at < released_at,
                 "{name}: the cut-off request outlived the drain"
@@ -1833,12 +1834,11 @@ async fn reverse_backend_shutdown_drains_in_flight_request_until_drain_timeout()
     }
 }
 
-/// When a drain times out, Pylon resets the streams of the requests it cuts,
-/// so on every tunnel transport a cut response fails at once. It neither ends
-/// as if it were complete nor waits for the tunnel close, which Pylon sends one
-/// close linger later and which can be lost on the way.
+/// When a drain times out, Pylon closes the tunnels one close linger later. On
+/// every tunnel transport, a response the drain cut mid-stream then fails at
+/// the client; it never ends as if it were complete.
 #[tokio::test]
-async fn request_cut_mid_stream_at_the_drain_deadline_fails_at_once() {
+async fn request_cut_mid_stream_at_the_drain_deadline_fails() {
     const MODEL: &str = "rt-cut-mid-stream-model";
     for tunnel_protocol in [
         TunnelTransportProtocol::RawQuic,
@@ -1872,9 +1872,10 @@ async fn request_cut_mid_stream_at_the_drain_deadline_fails_at_once() {
         let closing = tokio::spawn(async move { reg.close_open_tunnels().await });
         let rest = held.response.text().await;
         let failed_after = drain_ended_at.elapsed();
+        // The close linger, then the close on loopback.
         assert!(
-            failed_after < Duration::from_millis(500),
-            "{tunnel_protocol:?}: the cut response waited {failed_after:?} for the tunnel close"
+            failed_after < Duration::from_secs(3),
+            "{tunnel_protocol:?}: the cut response waited {failed_after:?} past the tunnel close"
         );
         assert!(
             rest.is_err(),

@@ -43,7 +43,6 @@ pub(super) async fn handle_raw_quic_connection(
         task_tracker,
         handle_stream,
         |error| tracing::warn!(%error, "quic tunnel stream failed"),
-        None,
     )
     .await;
     Ok(())
@@ -222,7 +221,6 @@ mod tests {
             priority_ceiling: crate::quic_http_tunnel::DEFAULT_PRIORITY_CEILING,
             upstream_health_paths: crate::upstream_health::UpstreamHealthPaths::default(),
             metrics: None,
-            cut: CancellationToken::new(),
             #[cfg(test)]
             webtransport_stream_header_wait_tx: None,
         }

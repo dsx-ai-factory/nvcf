@@ -13,10 +13,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::HashMap;
 use std::future::Future;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, anyhow, ensure};
@@ -40,7 +38,6 @@ use stargate_telemetry::{
     inject_trace_context, parent_context_from_headers, traceparent_from_headers,
 };
 use tokio::sync::Semaphore;
-use tokio::task::AbortHandle;
 use tokio_util::{
     sync::CancellationToken,
     task::{AbortOnDropHandle, TaskTracker},
@@ -172,10 +169,6 @@ pub(super) struct TunnelServerApp {
     pub(super) priority_ceiling: u32,
     pub(super) upstream_health_paths: UpstreamHealthPaths,
     pub(super) metrics: Option<Arc<PylonMetrics>>,
-    /// Cancelled when Pylon cuts the requests still running on this tunnel at
-    /// the end of a timed-out drain. Never cancelled for a direct tunnel. Raw
-    /// QUIC aborts its stream tasks then; the other transports watch it.
-    pub(super) cut: CancellationToken,
     #[cfg(test)]
     pub(super) webtransport_stream_header_wait_tx: Option<flume::Sender<()>>,
 }
@@ -211,22 +204,15 @@ impl TunnelServerApp {
             priority_ceiling: forwarding.priority_ceiling,
             upstream_health_paths: forwarding.upstream_health_paths,
             metrics: forwarding.metrics,
-            cut: CancellationToken::new(),
             #[cfg(test)]
             webtransport_stream_header_wait_tx: forwarding.webtransport_stream_header_wait_tx,
         }
     }
 }
 
-/// How a request ends when Pylon cuts it at the end of a timed-out drain.
-pub(super) fn cut_at_drain_deadline() -> anyhow::Error {
-    anyhow!("cut at the drain deadline")
-}
-
 /// Serves the bidirectional streams of `connection` until `shutdown` or until
 /// the connection ends, then returns once the streams it accepted finish, so a
-/// caller can keep the tunnel open until then. Cancelling `abort_on` aborts the
-/// streams, so pass it only for a transport whose dropped streams reset.
+/// caller can keep the tunnel open until then.
 pub(super) async fn serve_bidi_streams<Handler, HandlerFuture, LogError>(
     app: TunnelServerApp,
     connection: quinn::Connection,
@@ -234,14 +220,12 @@ pub(super) async fn serve_bidi_streams<Handler, HandlerFuture, LogError>(
     stream_tracker: TaskTracker,
     handler: Handler,
     log_error: LogError,
-    abort_on: Option<CancellationToken>,
 ) where
     Handler:
         Fn(quinn::SendStream, quinn::RecvStream, TunnelServerApp) -> HandlerFuture + Send + 'static,
     HandlerFuture: Future<Output = Result<()>> + Send + 'static,
     LogError: Fn(anyhow::Error) + Copy + Send + 'static,
 {
-    let stream_tasks = abort_on.as_ref().map(|_| Arc::new(StreamTasks::default()));
     let accepted = TaskTracker::new();
     loop {
         tokio::select! {
@@ -249,78 +233,15 @@ pub(super) async fn serve_bidi_streams<Handler, HandlerFuture, LogError>(
             stream = connection.accept_bi() => {
                 let Ok((send, recv)) = stream else { break };
                 let future = handler(send, recv, app.clone());
-                let task = accepted.track_future(async move {
+                stream_tracker.spawn(accepted.track_future(async move {
                     let Err(error) = future.await else { return };
                     log_error(error);
-                });
-                match &stream_tasks {
-                    Some(stream_tasks) => stream_tasks.spawn(&stream_tracker, task),
-                    None => {
-                        stream_tracker.spawn(task);
-                    }
-                }
+                }));
             }
         }
     }
     accepted.close();
-    match (abort_on, stream_tasks) {
-        (Some(abort_on), Some(stream_tasks)) => tokio::select! {
-            () = accepted.wait() => {}
-            () = abort_on.cancelled() => {
-                stream_tasks.abort_all();
-                accepted.wait().await;
-            }
-        },
-        _ => accepted.wait().await,
-    }
-}
-
-/// The running stream tasks of one tunnel, so they can be aborted together
-/// without each request watching for that.
-#[derive(Default)]
-struct StreamTasks {
-    next_id: AtomicU64,
-    running: parking_lot::Mutex<HashMap<u64, AbortHandle>>,
-}
-
-/// Removes a stream task from [`StreamTasks`] when the task ends or is aborted.
-struct StreamTaskEntry {
-    tasks: Arc<StreamTasks>,
-    id: u64,
-}
-
-impl Drop for StreamTaskEntry {
-    fn drop(&mut self) {
-        self.tasks.running.lock().remove(&self.id);
-    }
-}
-
-impl StreamTasks {
-    fn spawn(
-        self: &Arc<Self>,
-        tracker: &TaskTracker,
-        task: impl Future<Output = ()> + Send + 'static,
-    ) {
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let entry = StreamTaskEntry {
-            tasks: Arc::clone(self),
-            id,
-        };
-        // Holding the lock across the spawn keeps a task that ends at once
-        // from removing its entry before the entry is in.
-        let mut running = self.running.lock();
-        let handle = tracker.spawn(async move {
-            let _entry = entry;
-            task.await;
-        });
-        running.insert(id, handle.abort_handle());
-    }
-
-    fn abort_all(&self) {
-        for (_, task) in self.running.lock().drain() {
-            task.abort();
-        }
-    }
+    accepted.wait().await;
 }
 
 /// Keeps `connection` open up to `linger` or until the peer closes it. A relay

@@ -23,7 +23,6 @@ use std::time::Duration;
 
 use parking_lot::Mutex;
 use tokio::time::Instant;
-use tokio_util::sync::CancellationToken;
 
 /// Requests forwarded through Pylon's tunnels, except health probes. One
 /// atomic holds both counts so that one load reads them at the same instant:
@@ -160,18 +159,11 @@ impl DrainSummary {
 /// Reverse tunnel connections that still serve requests. A drain that times
 /// out leaves its requests on them, and Pylon exits without closing them, so
 /// routers would fail those requests only at their tunnel idle timeout. Pylon
-/// cuts those requests and closes the tunnels once the drain ends instead.
+/// closes them once the drain ends instead.
 #[derive(Debug, Default)]
 pub(crate) struct OpenTunnels {
     next_id: AtomicU64,
-    tunnels: Mutex<HashMap<u64, OpenTunnel>>,
-}
-
-#[derive(Debug)]
-struct OpenTunnel {
-    endpoint: quinn::Endpoint,
-    connection: quinn::Connection,
-    cut: CancellationToken,
+    tunnels: Mutex<HashMap<u64, (quinn::Endpoint, quinn::Connection)>>,
 }
 
 /// Keeps one tunnel in [`OpenTunnels`] until it drops.
@@ -179,14 +171,6 @@ struct OpenTunnel {
 pub(crate) struct OpenTunnelGuard {
     tunnels: Arc<OpenTunnels>,
     id: u64,
-    cut: CancellationToken,
-}
-
-impl OpenTunnelGuard {
-    /// Cancelled when Pylon cuts the requests still running on this tunnel.
-    pub(crate) fn cut(&self) -> CancellationToken {
-        self.cut.clone()
-    }
 }
 
 impl Drop for OpenTunnelGuard {
@@ -202,33 +186,25 @@ impl OpenTunnels {
         connection: &quinn::Connection,
     ) -> OpenTunnelGuard {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let cut = CancellationToken::new();
-        self.tunnels.lock().insert(
-            id,
-            OpenTunnel {
-                endpoint: endpoint.clone(),
-                connection: connection.clone(),
-                cut: cut.clone(),
-            },
-        );
+        self.tunnels
+            .lock()
+            .insert(id, (endpoint.clone(), connection.clone()));
         OpenTunnelGuard {
             tunnels: Arc::clone(self),
             id,
-            cut,
         }
     }
 
-    /// Cuts the requests still running on every open tunnel, which resets
-    /// their streams, then closes the tunnels after `linger` and waits up to
-    /// `flush_timeout` for the closes to reach the routers. Pylon resends a
-    /// reset until the router acknowledges it but sends a close only once, so
-    /// the cut requests fail even when a close is lost. The linger gives the
-    /// resets that time and lets a response that finished just before through
-    /// a relay, which drops what it holds when a tunnel closes. Returns how
-    /// many tunnels it closed.
+    /// Waits `linger`, then closes every tunnel still open, which ends the
+    /// requests still on it, and waits up to `flush_timeout` for the closes
+    /// to reach the routers. Every router passes a close on as a lost
+    /// connection, so a cut request fails and never ends as if complete. The
+    /// linger lets a response that finished just before through a relay, which
+    /// drops what it holds when a tunnel closes. Returns how many tunnels it
+    /// closed.
     pub(crate) async fn close_all(&self, linger: Duration, flush_timeout: Duration) -> usize {
         // Hold the tunnels through the linger: a tunnel closes once Pylon drops
-        // its last handle to it, which can happen as soon as its requests end.
+        // its last handle to it, which happens as soon as its requests end.
         let tunnels: Vec<_> = self
             .tunnels
             .lock()
@@ -238,17 +214,12 @@ impl OpenTunnels {
         if tunnels.is_empty() {
             return 0;
         }
-        for tunnel in &tunnels {
-            tunnel.cut.cancel();
-        }
         tokio::time::sleep(linger).await;
-        for tunnel in &tunnels {
-            tunnel
-                .connection
-                .close(0u32.into(), b"pylon drain timed out");
+        for (_, connection) in &tunnels {
+            connection.close(0u32.into(), b"pylon drain timed out");
         }
         let flushed =
-            futures::future::join_all(tunnels.iter().map(|tunnel| tunnel.endpoint.wait_idle()));
+            futures::future::join_all(tunnels.iter().map(|(endpoint, _)| endpoint.wait_idle()));
         let _ = tokio::time::timeout(flush_timeout, flushed).await;
         tunnels.len()
     }

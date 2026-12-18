@@ -343,12 +343,11 @@ pub async fn start_reverse_quic_tunnel(
     }
 
     let tunnel_protocol = config.tunnel_protocol;
-    let mut app = TunnelServerApp::from_reverse_config(config);
+    let app = TunnelServerApp::from_reverse_config(config);
     let open_tunnel = app
         .runtime_state
         .open_tunnels()
         .track(&endpoint, &connection);
-    app.cut = open_tunnel.cut();
 
     Ok(match tunnel_protocol {
         TunnelTransportProtocol::RawQuic => {
@@ -356,7 +355,6 @@ pub async fn start_reverse_quic_tunnel(
             let mut handle =
                 ReverseQuicTunnelHandle::spawn(move |shutdown, stream_tracker| async move {
                     let _tunnel = (endpoint, open_tunnel);
-                    let cut = app.cut.clone();
                     serve_bidi_streams(
                         app,
                         connection,
@@ -364,7 +362,6 @@ pub async fn start_reverse_quic_tunnel(
                         stream_tracker,
                         handle_stream,
                         |error| tracing::warn!(%error, "reverse tunnel stream failed"),
-                        Some(cut),
                     )
                     .await;
                 });
@@ -454,12 +451,11 @@ async fn start_reverse_webtransport_tunnel(
         });
     }
 
-    let mut app = TunnelServerApp::from_reverse_config(config);
+    let app = TunnelServerApp::from_reverse_config(config);
     let open_tunnel = app
         .runtime_state
         .open_tunnels()
         .track(&endpoint, &connection);
-    app.cut = open_tunnel.cut();
 
     Ok(ReverseQuicTunnelHandle::spawn(
         move |shutdown, stream_tracker| async move {
@@ -474,7 +470,6 @@ async fn start_reverse_webtransport_tunnel(
                 stream_tracker,
                 move |send, recv, app| handle_webtransport_stream(send, recv, session_id, app),
                 |error| tracing::warn!(%error, "reverse WebTransport stream failed"),
-                None,
             )
             .await;
             linger_until_peer_closes(&connection, REVERSE_TUNNEL_CLOSE_LINGER).await;
