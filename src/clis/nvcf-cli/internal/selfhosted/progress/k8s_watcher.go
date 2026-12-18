@@ -87,10 +87,15 @@ func WatchResources(
 	factory := informers.NewSharedInformerFactory(kubeClient, 0)
 	crdFactory := apiextinformers.NewSharedInformerFactory(apiExtClient, 0)
 
+	// Workloads are listed and watched only in the watched namespaces, so
+	// objects in unrelated namespaces are never cached.
+	workloadFactories := make([]informers.SharedInformerFactory, 0, len(nsSet))
+	for ns := range nsSet {
+		workloadFactories = append(workloadFactories,
+			informers.NewSharedInformerFactoryWithOptions(kubeClient, 0, informers.WithNamespace(ns)))
+	}
+
 	nsInformer := factory.Core().V1().Namespaces().Informer()
-	deployInformer := factory.Apps().V1().Deployments().Informer()
-	ssInformer := factory.Apps().V1().StatefulSets().Informer()
-	jobInformer := factory.Batch().V1().Jobs().Informer()
 	crdInformer := crdFactory.Apiextensions().V1().CustomResourceDefinitions().Informer()
 
 	nsDebouncer := newDebouncer(debounceInterval, func() {
@@ -100,13 +105,13 @@ func WatchResources(
 		emitCRDProgress(ctx, sink, phaseNum, phaseName, crdFactory)
 	})
 	depDebouncer := newDebouncer(debounceInterval, func() {
-		emitDeploymentProgress(ctx, sink, phaseNum, phaseName, factory, nsSet)
+		emitDeploymentProgress(ctx, sink, phaseNum, phaseName, workloadFactories, nsSet)
 	})
 	ssDebouncer := newDebouncer(debounceInterval, func() {
-		emitStatefulSetProgress(ctx, sink, phaseNum, phaseName, factory, nsSet)
+		emitStatefulSetProgress(ctx, sink, phaseNum, phaseName, workloadFactories, nsSet)
 	})
 	jobDebouncer := newDebouncer(debounceInterval, func() {
-		emitJobProgress(ctx, sink, phaseNum, phaseName, factory, nsSet)
+		emitJobProgress(ctx, sink, phaseNum, phaseName, workloadFactories, nsSet)
 	})
 
 	addHandlers := func(inf cache.SharedIndexInformer, d *debouncer) {
@@ -118,25 +123,33 @@ func WatchResources(
 	}
 
 	addHandlers(nsInformer, nsDebouncer)
-	addHandlers(deployInformer, depDebouncer)
-	addHandlers(ssInformer, ssDebouncer)
-	addHandlers(jobInformer, jobDebouncer)
 	addHandlers(crdInformer, crdDebouncer)
+	for _, wf := range workloadFactories {
+		addHandlers(wf.Apps().V1().Deployments().Informer(), depDebouncer)
+		addHandlers(wf.Apps().V1().StatefulSets().Informer(), ssDebouncer)
+		addHandlers(wf.Batch().V1().Jobs().Informer(), jobDebouncer)
+	}
 
 	factory.Start(ctx.Done())
 	crdFactory.Start(ctx.Done())
+	for _, wf := range workloadFactories {
+		wf.Start(ctx.Done())
+	}
 
 	factory.WaitForCacheSync(ctx.Done())
 	crdFactory.WaitForCacheSync(ctx.Done())
+	for _, wf := range workloadFactories {
+		wf.WaitForCacheSync(ctx.Done())
+	}
 
 	// Emit initial state once each (no debounce on first emit so callers
 	// can synchronize on "all resource types have been emitted at least
 	// once" rather than racing the informer + debounce timing).
 	emitNamespaceProgress(ctx, sink, phaseNum, phaseName, factory, nsSet)
 	emitCRDProgress(ctx, sink, phaseNum, phaseName, crdFactory)
-	emitDeploymentProgress(ctx, sink, phaseNum, phaseName, factory, nsSet)
-	emitStatefulSetProgress(ctx, sink, phaseNum, phaseName, factory, nsSet)
-	emitJobProgress(ctx, sink, phaseNum, phaseName, factory, nsSet)
+	emitDeploymentProgress(ctx, sink, phaseNum, phaseName, workloadFactories, nsSet)
+	emitStatefulSetProgress(ctx, sink, phaseNum, phaseName, workloadFactories, nsSet)
+	emitJobProgress(ctx, sink, phaseNum, phaseName, workloadFactories, nsSet)
 
 	<-ctx.Done()
 
@@ -148,6 +161,9 @@ func WatchResources(
 
 	factory.Shutdown()
 	crdFactory.Shutdown()
+	for _, wf := range workloadFactories {
+		wf.Shutdown()
+	}
 
 	return ctx.Err()
 }
@@ -198,22 +214,24 @@ func emitCRDProgress(ctx context.Context, sink EventSink, phaseNum int, phaseNam
 	})
 }
 
-func emitDeploymentProgress(ctx context.Context, sink EventSink, phaseNum int, phaseName string, factory informers.SharedInformerFactory, nsSet map[string]bool) {
-	list, err := factory.Apps().V1().Deployments().Lister().List(labels.Everything())
-	if err != nil {
-		return
-	}
+func emitDeploymentProgress(ctx context.Context, sink EventSink, phaseNum int, phaseName string, factories []informers.SharedInformerFactory, nsSet map[string]bool) {
 	total, done := 0, 0
-	for _, d := range list {
-		if !nsSet[d.Namespace] {
-			continue
+	for _, factory := range factories {
+		list, err := factory.Apps().V1().Deployments().Lister().List(labels.Everything())
+		if err != nil {
+			return
 		}
-		total++
-		// "Done" = AvailableReplicas == Replicas && Replicas > 0. The
-		// Replicas > 0 guard avoids reporting a zero-replica deployment
-		// (mid-creation, before status is populated) as done.
-		if d.Status.Replicas > 0 && d.Status.AvailableReplicas == d.Status.Replicas {
-			done++
+		for _, d := range list {
+			if !nsSet[d.Namespace] {
+				continue
+			}
+			total++
+			// "Done" = AvailableReplicas == Replicas && Replicas > 0. The
+			// Replicas > 0 guard avoids reporting a zero-replica deployment
+			// (mid-creation, before status is populated) as done.
+			if d.Status.Replicas > 0 && d.Status.AvailableReplicas == d.Status.Replicas {
+				done++
+			}
 		}
 	}
 	_ = sink.Emit(ctx, PhaseProgress{
@@ -225,19 +243,21 @@ func emitDeploymentProgress(ctx context.Context, sink EventSink, phaseNum int, p
 	})
 }
 
-func emitStatefulSetProgress(ctx context.Context, sink EventSink, phaseNum int, phaseName string, factory informers.SharedInformerFactory, nsSet map[string]bool) {
-	list, err := factory.Apps().V1().StatefulSets().Lister().List(labels.Everything())
-	if err != nil {
-		return
-	}
+func emitStatefulSetProgress(ctx context.Context, sink EventSink, phaseNum int, phaseName string, factories []informers.SharedInformerFactory, nsSet map[string]bool) {
 	total, done := 0, 0
-	for _, s := range list {
-		if !nsSet[s.Namespace] {
-			continue
+	for _, factory := range factories {
+		list, err := factory.Apps().V1().StatefulSets().Lister().List(labels.Everything())
+		if err != nil {
+			return
 		}
-		total++
-		if s.Status.Replicas > 0 && s.Status.ReadyReplicas == s.Status.Replicas {
-			done++
+		for _, s := range list {
+			if !nsSet[s.Namespace] {
+				continue
+			}
+			total++
+			if s.Status.Replicas > 0 && s.Status.ReadyReplicas == s.Status.Replicas {
+				done++
+			}
 		}
 	}
 	_ = sink.Emit(ctx, PhaseProgress{
@@ -249,22 +269,24 @@ func emitStatefulSetProgress(ctx context.Context, sink EventSink, phaseNum int, 
 	})
 }
 
-func emitJobProgress(ctx context.Context, sink EventSink, phaseNum int, phaseName string, factory informers.SharedInformerFactory, nsSet map[string]bool) {
-	list, err := factory.Batch().V1().Jobs().Lister().List(labels.Everything())
-	if err != nil {
-		return
-	}
+func emitJobProgress(ctx context.Context, sink EventSink, phaseNum int, phaseName string, factories []informers.SharedInformerFactory, nsSet map[string]bool) {
 	total, done := 0, 0
-	for _, j := range list {
-		if !nsSet[j.Namespace] {
-			continue
+	for _, factory := range factories {
+		list, err := factory.Batch().V1().Jobs().Lister().List(labels.Everything())
+		if err != nil {
+			return
 		}
-		total++
-		// Succeeded >= 1 covers parallel jobs where Spec.Completions may
-		// be > 1; we treat the job as done as soon as any pod has
-		// completed successfully (matches the spec).
-		if j.Status.Succeeded >= 1 {
-			done++
+		for _, j := range list {
+			if !nsSet[j.Namespace] {
+				continue
+			}
+			total++
+			// Succeeded >= 1 covers parallel jobs where Spec.Completions may
+			// be > 1; we treat the job as done as soon as any pod has
+			// completed successfully (matches the spec).
+			if j.Status.Succeeded >= 1 {
+				done++
+			}
 		}
 	}
 	_ = sink.Emit(ctx, PhaseProgress{
