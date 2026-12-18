@@ -539,7 +539,7 @@ func TestMiniServiceGPUReservationsMixedRequests(t *testing.T) {
 }
 
 func TestHelmRedactionCollectionsAndEmptyDocuments(t *testing.T) {
-	got := redactValueTree("password", []interface{}{"dummy", map[string]interface{}{"token": "secret"}})
+	got := redactValueTree([]interface{}{"dummy", map[string]interface{}{"token": "secret"}}, true)
 	require.Len(t, got, 2)
 	require.NotContains(t, fmt.Sprint(got), "dummy")
 	require.Equal(t, "fixture", redactManifest("fixture", DumpOptions{Redact: RedactNone}))

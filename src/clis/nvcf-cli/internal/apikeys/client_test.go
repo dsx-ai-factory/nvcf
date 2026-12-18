@@ -311,6 +311,20 @@ func TestDeleteAPIKey_ErrorResponses(t *testing.T) {
 	}
 }
 
+func TestRedactKeyValues_MasksCredentialFieldsWithoutCase(t *testing.T) {
+	body := []byte(`{"id":"k1","Token":"tok-marker","data":{"SECRET":"sec-marker","apiKey":"key-marker","api_key":"key2-marker"},"Value":"val-marker"}`)
+	out := RedactKeyValues(body)
+	for _, marker := range []string{"tok-marker", "sec-marker", "key-marker", "key2-marker", "val-marker"} {
+		assert.NotContains(t, out, marker)
+	}
+	assert.Contains(t, out, "k1")
+}
+
+func TestRedactKeyValues_NonJSONBodyIsNotEchoed(t *testing.T) {
+	out := RedactKeyValues([]byte("value=nvapi-secret"))
+	assert.NotContains(t, out, "nvapi-secret")
+}
+
 // Only the "issuer not registered" rejection marks a stack that predates an
 // issuer. Other failures must stay distinguishable so callers do not treat
 // them as an empty key list.
