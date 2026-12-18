@@ -29,6 +29,7 @@ go_library(
         "//src/libraries/go/lib/pkg/nvkit/auth",
         "//src/libraries/go/lib/pkg/nvkit/clients",
         "//src/libraries/go/worker/auth",
+        "//src/libraries/go/worker/ca",
         "//src/libraries/go/worker/consumer",
         "//src/libraries/go/worker/metrics/nvcf",
         "//src/libraries/go/worker/proto/nvcf:pb",
@@ -54,12 +55,15 @@ go_test(
     name = "nvcf_test",
     srcs = [
         "client_test.go",
+        "client_tls_test.go",
         "coverage_test.go",
+        "psat_client_test.go",
     ],
     embed = [":nvcf"],
     visibility = ["//visibility:public"],
     deps = [
         "//src/libraries/go/worker/auth",
+        "//src/libraries/go/worker/ca",
         "//src/libraries/go/worker/consumer",
         "//src/libraries/go/worker/proto/nvcf:pb",
         "//src/libraries/go/worker/token",

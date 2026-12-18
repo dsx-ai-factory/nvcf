@@ -1020,6 +1020,7 @@ func TestSetupNVCADeployment_SelfHosted(t *testing.T) {
 			WorkerDegradationPeriod:                   5 * time.Hour,
 			WorkerContainerRestartCountToFailInstance: 5,
 			WorkerContainerRestartScoreDecayPeriod:    45 * time.Minute,
+			UtilsHAMode:                               "enforced",
 		},
 		workloadTolerations: []corev1.Toleration{{
 			Key:      "nvidia.com/test-workload",
@@ -1139,6 +1140,7 @@ func TestSetupNVCADeployment_SelfHosted(t *testing.T) {
 				WorkerContainerRestartCountToFailInstance: 5,
 				WorkerContainerRestartScoreDecayPeriod:    45 * time.Minute,
 			},
+			UtilsHAMode: "enforced",
 			Tolerations: []corev1.Toleration{{
 				Key:      "nvidia.com/test-workload",
 				Operator: corev1.TolerationOpExists,
@@ -2843,6 +2845,15 @@ func TestGetSharedStorageConfig(t *testing.T) {
 	}
 }
 
+func TestBackendK8sCacheBuilder_WithUtilsHAMode(t *testing.T) {
+	b := NewBackendK8sCacheBuilder().
+		WithNVCFWorkerConfig(true, "ro", time.Hour, 5, 45*time.Minute).
+		WithUtilsHAMode("enforced")
+	assert.Equal(t, "enforced", b.nvcfWorkerConfig.UtilsHAMode)
+	assert.EqualValues(t, 5, b.nvcfWorkerConfig.WorkerContainerRestartCountToFailInstance, "the other worker settings are kept")
+	assert.Equal(t, "ro", b.nvcfWorkerConfig.CacheMountOptions)
+}
+
 func TestBackendK8sCacheBuilder_WithNVCAConfig(t *testing.T) {
 	builder := NewBackendK8sCacheBuilder()
 
@@ -3331,6 +3342,36 @@ func TestMergeAgentConfigs_WorkerContainerRestartScoreDecayPeriod(t *testing.T) 
 			}
 			got := bc.mergeAgentConfigs(nb).NVCFWorkerConfig.WorkerContainerRestartScoreDecayPeriod
 			assert.Equal(t, tt.want, got)
+		})
+	}
+}
+
+func TestMergeAgentConfigs_UtilsHA(t *testing.T) {
+	helm := nvidiaiov1.NVCFWorkerConfig{UtilsHAMode: "enforced"}
+	tests := []struct {
+		name          string
+		clusterSource nvcaoptypes.ClusterSource
+		spec          nvidiaiov1.NVCFWorkerConfig
+		helm          nvidiaiov1.NVCFWorkerConfig
+		want          string
+	}{
+		{name: "ngc-managed falls back to the helm value", clusterSource: nvcaoptypes.ClusterSourceNGCManaged, helm: helm, want: "enforced"},
+		{name: "ngc-managed explicit value wins", clusterSource: nvcaoptypes.ClusterSourceNGCManaged,
+			spec: nvidiaiov1.NVCFWorkerConfig{UtilsHAMode: "preferred"}, helm: helm, want: "preferred"},
+		{name: "ngc-managed explicit none wins over the helm value", clusterSource: nvcaoptypes.ClusterSourceNGCManaged,
+			spec: nvidiaiov1.NVCFWorkerConfig{UtilsHAMode: "none"}, helm: helm, want: "none"},
+		{name: "ngc-managed with neither set stays unset", clusterSource: nvcaoptypes.ClusterSourceNGCManaged},
+		{name: "helm-managed uses the helm value", clusterSource: nvcaoptypes.ClusterSourceHelmManaged,
+			spec: nvidiaiov1.NVCFWorkerConfig{UtilsHAMode: "preferred"}, helm: helm, want: "enforced"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			bc := &BackendK8sCache{nvcfWorkerConfig: tt.helm}
+			nb := &nvidiaiov1.NVCFBackend{Spec: nvidiaiov1.NVCFBackendSpec{NVCFBackendSpecT: nvidiaiov1.NVCFBackendSpecT{
+				ClusterSource: tt.clusterSource,
+				AgentConfig:   nvidiaiov1.AgentConfig{NVCFWorkerConfig: tt.spec},
+			}}}
+			assert.Equal(t, tt.want, bc.mergeAgentConfigs(nb).NVCFWorkerConfig.UtilsHAMode)
 		})
 	}
 }
@@ -6180,4 +6221,46 @@ func TestSetupNVCAAgentInfra_RBACFailureLeavesAgentConfigConfigMapUnwritten(t *t
 		"agent config ConfigMap must not be written when RBAC setup fails, "+
 			"otherwise newAgentConfigChangedCheck will see no pending change on the next sync "+
 			"and never retry RBAC or the Deployment rollout: got err=%v", err)
+}
+
+// TestNVCAConfig_UtilsHAModeDefaultRendersTheSameBytes checks the serialized agent config the rollout check compares:
+// an unset mode and an explicit "none" render the same bytes, so switching between them does not roll out the agent,
+// while a real mode change does.
+func TestNVCAConfig_UtilsHAModeDefaultRendersTheSameBytes(t *testing.T) {
+	render := func(mode string) string {
+		t.Helper()
+		bc := &BackendK8sCache{
+			clients:              mockKubeClientsForIntegrationTests(),
+			ngcServiceKeyFetcher: &mockTokenFetcher{token: "randomkey"},
+			nvcaImageRepo:        "nvcr.io/nvidia/nvca",
+			nvcaRunAsUserID:      1000,
+			nvcaRunAsGroupID:     1000,
+			nvcfWorkerConfig:     nvidiaiov1.NVCFWorkerConfig{UtilsHAMode: mode},
+		}
+		nb := &nvidiaiov1.NVCFBackend{Spec: nvidiaiov1.NVCFBackendSpec{NVCFBackendSpecT: nvidiaiov1.NVCFBackendSpecT{
+			ClusterSource: nvcaoptypes.ClusterSourceHelmManaged,
+			Version:       "1.0.0",
+		}}}
+		cfg, err := bc.newAgentConfig(newTestContext(), nb)
+		require.NoError(t, err)
+		data, err := encodeAgentConfig(cfg, nvcaconfig.Config{}, nil, agentHostOverrides{})
+		require.NoError(t, err)
+		return string(data)
+	}
+	unset := render("")
+	assert.NotContains(t, strings.ToLower(unset), "utilshamode", "the default is omitted")
+	assert.Equal(t, unset, render("none"), "an explicit none renders like the default")
+	assert.Equal(t, unset, render(" None "), "the mode is compared case and space insensitively")
+
+	enforced := render("enforced")
+	assert.NotEqual(t, unset, enforced, "a real mode change still rolls out")
+	assert.Contains(t, enforced, "utilsHAMode: enforced")
+	assert.Equal(t, enforced, render("Enforced"))
+}
+
+func TestSerializedUtilsHAMode(t *testing.T) {
+	for in, want := range map[string]string{"": "", "none": "", " NONE ": "", "preferred": "preferred",
+		"Enforced": "enforced"} {
+		assert.Equal(t, want, serializedUtilsHAMode(in), "mode %q", in)
+	}
 }

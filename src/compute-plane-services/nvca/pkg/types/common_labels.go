@@ -68,6 +68,12 @@ const (
 	// WorkloadInstanceTypeLabel denotes what instance type will exist in a given namespace.
 	WorkloadInstanceTypeLabel = labelFQDNPrefix + "/workload-instance-type"
 
+	// PodRoleLabelKey is reserved for NVCA. It marks the role of an NVCF infrastructure pod: the utils Deployment and its
+	// pods carry it. It is a discovery hint and grants no trust on its own (replicas are found through the owner chain).
+	PodRoleLabelKey = labelFQDNPrefix + "/pod-role"
+	// PodRoleValueUtils is the PodRoleLabelKey value of a worker utils pod.
+	PodRoleValueUtils = "utils"
+
 	WorkloadInstanceTypeValuePodSpec     = "pod_spec"
 	WorkloadInstanceTypeValueMiniService = "miniservice"
 

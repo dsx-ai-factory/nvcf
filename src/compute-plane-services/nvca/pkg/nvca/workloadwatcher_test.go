@@ -30,6 +30,7 @@ import (
 	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -38,6 +39,7 @@ import (
 	listersv1 "k8s.io/client-go/listers/core/v1"
 	k8stesting "k8s.io/client-go/testing"
 	"k8s.io/client-go/tools/cache"
+	"k8s.io/utils/ptr"
 
 	nvcametrics "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/metrics"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/util/k8sutil"
@@ -226,4 +228,63 @@ func TestReportPodCrashAndRestartMetrics(t *testing.T) {
 		assert.Equal(t, 0, promtestutil.CollectAndCount(metrics.ContainerCrashTotal))
 		assert.Equal(t, 0, promtestutil.CollectAndCount(metrics.ContainerRestartTotal))
 	})
+}
+
+func TestPodCrashesReportableCoversHAUtilsPods(t *testing.T) {
+	utilsEnv := []corev1.EnvVar{{Name: k8sutil.InstanceIDEnvKey, Value: "sr-abc-miniservice"}}
+	mk := func(name, ns string, withStatus bool, containers []corev1.Container) *corev1.Pod {
+		p := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns, Labels: map[string]string{nvcatypes.ICMSRequestIDKey: "req"}},
+			Spec:       corev1.PodSpec{Containers: containers},
+		}
+		if withStatus {
+			p.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: "c"}}
+		}
+		return p
+	}
+	utilsContainer := []corev1.Container{{Name: "utils", Env: utilsEnv}}
+	web := []corev1.Container{{Name: "web"}}
+
+	assert.True(t, podCrashesReportable(mk("utils", "sr-abc", true, utilsContainer)), "the bare utils pod")
+	asReplica := func(p *corev1.Pod) *corev1.Pod {
+		p.Labels[nvcatypes.PodRoleLabelKey] = nvcatypes.PodRoleValueUtils
+		p.Labels[nvcatypes.MiniserviceNameLabel] = "sr-abc-miniservice"
+		p.Labels[appsv1.DefaultDeploymentUniqueLabelKey] = "7d9f8"
+		p.OwnerReferences = []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "ReplicaSet", Name: "utils-7d9f8",
+			UID: "rs-uid", Controller: ptr.To(true)}}
+		return p
+	}
+	replica := asReplica(mk("utils-7d9f8-x2k4q", "sr-abc", true, utilsContainer))
+	assert.True(t, podCrashesReportable(replica), "an HA utils replica")
+
+	roleOnly := mk("web-7d9f8-x2k4q", "sr-abc", true, web)
+	roleOnly.Labels[nvcatypes.PodRoleLabelKey] = nvcatypes.PodRoleValueUtils
+	assert.False(t, podCrashesReportable(roleOnly), "a chart pod with only the role label is skipped")
+	for name, mutate := range map[string]func(p *corev1.Pod){
+		"no MiniService name label": func(p *corev1.Pod) { delete(p.Labels, nvcatypes.MiniserviceNameLabel) },
+		"no pod-template-hash":      func(p *corev1.Pod) { delete(p.Labels, appsv1.DefaultDeploymentUniqueLabelKey) },
+		"no controller":             func(p *corev1.Pod) { p.OwnerReferences = nil },
+		"a StatefulSet controller":  func(p *corev1.Pod) { p.OwnerReferences[0].Kind = "StatefulSet" },
+		"a chart ReplicaSet":        func(p *corev1.Pod) { p.OwnerReferences[0].Name = "utils-extra-7d9f8" },
+		"no utils container":        func(p *corev1.Pod) { p.Spec.Containers = web },
+		"another instance id": func(p *corev1.Pod) {
+			p.Spec.Containers = []corev1.Container{{Name: "utils",
+				Env: []corev1.EnvVar{{Name: k8sutil.InstanceIDEnvKey, Value: "other"}}}}
+		},
+	} {
+		p := asReplica(mk("utils-7d9f8-x2k4q", "sr-abc", true, utilsContainer))
+		mutate(p)
+		assert.False(t, podCrashesReportable(p), "a chart pod with the role label and %s is skipped", name)
+	}
+	llmWorker := []corev1.Container{{Name: "llm-worker", Env: utilsEnv}}
+	assert.False(t, podCrashesReportable(mk("llm-0", "sr-abc", true, llmWorker)),
+		"a chart pod with the instance id env is skipped as before")
+	assert.True(t, podCrashesReportable(mk("nvcf-smb-server", "sr-abc", true, web)))
+	assert.True(t, podCrashesReportable(mk("anything", "nvcf-backend", true, web)))
+	assert.False(t, podCrashesReportable(mk("web-0", "sr-abc", true, web)), "a chart pod with the request label is skipped")
+	starting := asReplica(mk("utils-7d9f8-x2k4q", "sr-abc", false, utilsContainer))
+	assert.False(t, podCrashesReportable(starting), "no container statuses yet")
+	noLabel := mk("web-0", "sr-abc", true, web)
+	noLabel.Labels = nil
+	assert.True(t, podCrashesReportable(noLabel), "pods outside tracking keep reporting as before")
 }

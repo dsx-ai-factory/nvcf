@@ -311,6 +311,10 @@ One unhealthy object can cause the entire instance to be recreated, even when th
 service can still serve traffic. [`StatusByWorkerReadiness`](#use-worker-readiness-for-function-health)
 changes this tradeoff by using only the inference worker's readiness to determine instance health.
 
+With utils high availability, an instance runs two utils replicas. Losing a utils replica alone does not make the
+instance unhealthy while another replica serves; the other health checks on this page still apply.
+See [Utils high availability for Helm functions](../compute-plane/cluster-management/configuration.md#utils-high-availability-for-helm-functions).
+
 An instance transitions through these phases:
 
 - Scheduling: one or more Pods have not yet been assigned to a node.
@@ -441,6 +445,13 @@ rejects reading or deleting the worker Pod, for example when access is denied.
 Removal therefore takes longer while requests are in flight, by
 at most the worker Pod's grace period (120 seconds by default) plus 15
 seconds. Charts need no changes for this order.
+
+With utils high availability, NVCA deletes the `utils` Deployment instead of
+the worker Pod and waits until both replicas are gone, with the same 15-second
+bound after their grace period. If the Kubernetes API rejects reading or
+deleting the Deployment, for example when access is denied, NVCA removes the
+chart without waiting. A temporary API error is retried, and the chart stays
+until the retry succeeds.
 
 For an LLM function, the worker is the `pylon` sidecar, and its drain deadline
 follows the `worker.llmInferenceStopPause` value of the `nvca-operator` chart.
