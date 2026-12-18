@@ -35,6 +35,7 @@ import com.nvidia.icms.util.audit.AuditOperation;
 import com.nvidia.icms.util.audit.AuditState;
 import com.nvidia.icms.util.audit.AuditUtils;
 import jakarta.validation.constraints.NotNull;
+import com.nvidia.icms.service.workers.WorkerIdentifierService;
 import lombok.AllArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
@@ -92,6 +93,8 @@ public class StaleRequestDeletionTask {
     private final InstanceServiceHelper instanceServiceHelper;
 
     private final DbQueryExecutorService dbQueryExecutorService;
+
+    private final WorkerIdentifierService workerIdentifierService;
 
     public void execute() {
 
@@ -174,8 +177,10 @@ public class StaleRequestDeletionTask {
             // Validating if all CREATED instances are terminated
             if (areAllCreatedInstancesTerminated(instanceEntityList)) {
 
-                // Delete Instances
+                // Delete Instances. Their worker identifiers go first, keyed from this list: a
+                // lookup by request ID after the deletes would no longer find the instances.
                 instanceEntityList.forEach(entity -> {
+                    workerIdentifierService.deleteForInstanceQuietly(entity.getZone(), entity.getInstanceId());
                     instanceV2Repository.delete(entity, false);
                     deletedInstances.add(entity.getInstanceId());
                 });
@@ -212,6 +217,7 @@ public class StaleRequestDeletionTask {
             updateRequestStateToClosed(instanceRequestEntity);
 
             instanceRequestV2Repository.update(instanceRequestEntity);
+            workerIdentifierService.deleteForRequestQuietly(instanceRequestEntity.getRequestId());
 
             sendAuditForTerminatedRequest(entityBefore, instanceRequestEntity);
             closedRequests.add(instanceRequestEntity.getRequestId());

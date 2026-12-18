@@ -149,6 +149,16 @@ global:
       # function pods created after the change receive it.
       # functionEnvOverrides:
       #   PYLON_READINESS_GATE: "false"
+      # Utils HA mode for Helm functions. In this release every instance
+      # keeps one utils pod, whatever the mode. Once a later release turns HA
+      # on: none (one utils pod per instance), preferred (two utils replicas,
+      # on separate nodes when possible) or enforced (two utils replicas that
+      # never share a node). Each replica authenticates with its own delegated
+      # worker token, which NVCA mounts on self-hosted clusters with
+      # projected ServiceAccount tokens when the control-plane stack uses an
+      # https worker gRPC endpoint and nats.workerAuth nkey.
+      # Empty keeps the chart default, none. Applies to new instances only.
+      utilsHAMode: ""
 
   # =============================================================================
   # Node Selector / Toleration Overlays

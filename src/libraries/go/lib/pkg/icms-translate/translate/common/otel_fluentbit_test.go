@@ -72,7 +72,7 @@ func TestNewFluentbitContainer(t *testing.T) {
 	assert.Equal(t, corev1.PullIfNotPresent, container.ImagePullPolicy)
 
 	// Check environment variables
-	require.Len(t, container.Env, 2)
+	require.Len(t, container.Env, 3)
 	assert.Equal(t, "POD_NAME", container.Env[0].Name)
 	require.NotNil(t, container.Env[0].ValueFrom)
 	require.NotNil(t, container.Env[0].ValueFrom.FieldRef)
@@ -81,6 +81,7 @@ func TestNewFluentbitContainer(t *testing.T) {
 	require.NotNil(t, container.Env[1].ValueFrom)
 	require.NotNil(t, container.Env[1].ValueFrom.FieldRef)
 	assert.Equal(t, "metadata.namespace", container.Env[1].ValueFrom.FieldRef.FieldPath)
+	assert.Equal(t, corev1.EnvVar{Name: FluentbitPodTemplateHashEnv, Value: FluentbitNoPodTemplateHash}, container.Env[2])
 
 	// Check volume mounts
 	require.Len(t, container.VolumeMounts, 3)
@@ -535,7 +536,8 @@ func TestFluentbitConfigForHelmWorkload(t *testing.T) {
 	input := fluentbitSection(t, config, "INPUT")
 	assert.Equal(t, strings.Join([]string{
 		"*.gz", "*.zip", "*.bz2",
-		"/var/log/containers/utils_${POD_NAMESPACE}_*.log",
+		"/var/log/containers/${POD_NAME}_${POD_NAMESPACE}_*.log",
+		"/var/log/containers/utils-${POD_TEMPLATE_HASH}-*_${POD_NAMESPACE}_*.log",
 		"/var/log/containers/nvcf-smb-server_${POD_NAMESPACE}_*.log",
 		"/var/log/containers/*_${POD_NAMESPACE}_byoo-otel-collector-*.log",
 		"/var/log/containers/*_${POD_NAMESPACE}_fluentbit-logs-*.log",
@@ -633,13 +635,22 @@ func fnmatch(t *testing.T, pattern, name string) bool {
 	return ok
 }
 
-// fluentbitCollects reports whether the tail input of a rendered config reads
-// file: the file matches a Path glob and no Exclude_Path pattern. Fluent Bit
-// expands environment variables in both values first.
+// fluentbitCollects reports whether the tail input of a rendered config, run in
+// a pod outside an HA utils Deployment, reads file.
 func fluentbitCollects(t *testing.T, config, podName, namespace, file string) bool {
 	t.Helper()
+	return fluentbitCollectsIn(t, config, podName, FluentbitNoPodTemplateHash, namespace, file)
+}
+
+// fluentbitCollectsIn reports whether the tail input of a rendered config reads
+// file when Fluent Bit runs in pod podName with POD_TEMPLATE_HASH set to hash:
+// the file matches a Path glob and no Exclude_Path pattern. Fluent Bit expands
+// environment variables in both values first.
+func fluentbitCollectsIn(t *testing.T, config, podName, hash, namespace, file string) bool {
+	t.Helper()
 	input := fluentbitSection(t, config, "INPUT")
-	expand := strings.NewReplacer("${POD_NAME}", podName, "${POD_NAMESPACE}", namespace).Replace
+	expand := strings.NewReplacer("${POD_NAME}", podName, "${POD_NAMESPACE}", namespace,
+		"${"+FluentbitPodTemplateHashEnv+"}", hash).Replace
 
 	included := false
 	for _, glob := range strings.Split(expand(input["path"]), ",") {
@@ -682,10 +693,13 @@ func TestFluentbitHelmCollectsWorkloadLogsOnly(t *testing.T) {
 		{"workload sidecar", kubeletLogFile("mini-service-7d9f8c6b5-x2k4p", namespace, "proxy"), true},
 		{"workload statefulset pod", kubeletLogFile("worker-0", namespace, "worker"), true},
 		{"workload pod named like utils", kubeletLogFile("utils-api-0", namespace, "api"), true},
+		{"workload pod named like a utils replica without a hash", kubeletLogFile("utils--api-0", namespace, "api"), true},
 		{"workload container named utils", kubeletLogFile("worker-0", namespace, UtilsContainerName), true},
 		{"workload container named like Fluent Bit", kubeletLogFile("worker-0", namespace, "fluentbit"), true},
 		{"workload container named like model cache init", kubeletLogFile("worker-0", namespace, "model-cache"), true},
 		{"workload pod named like the model cache writer Job", kubeletLogFile("writer-job-0", namespace, "writer"), true},
+		{"workload init-db container in a pod named like a replica", kubeletLogFile("utils-api-0", namespace, InitContainerName+"-db"), true},
+		{"workload utils container in a pod named like a replica", kubeletLogFile("utils-5c4b3a2d1e-x2k4p", namespace, UtilsContainerName), true},
 
 		{"utils container", kubeletLogFile(podName, namespace, UtilsContainerName), false},
 		{"ESS container", kubeletLogFile(podName, namespace, ESSContainerName), false},
@@ -704,6 +718,46 @@ func TestFluentbitHelmCollectsWorkloadLogsOnly(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			assert.Equal(t, tc.want, fluentbitCollects(t, config, podName, namespace, tc.file), tc.file)
+		})
+	}
+}
+
+// TestFluentbitHelmReplicaCollectsWorkloadLogsOnly checks which kubelet log files the Helm tail input reads in a
+// replica of an HA utils Deployment: both replicas are left out, workload pods with similar names are kept.
+func TestFluentbitHelmReplicaCollectsWorkloadLogsOnly(t *testing.T) {
+	const (
+		namespace = "sr-0123456789abcdef"
+		hash      = "7d9f8c6b5c"
+	)
+	self := UtilsPodName + "-" + hash + "-x2k4p"
+	other := UtilsPodName + "-" + hash + "-q8w7z"
+	cm := NewFluentbitConfigMap(UtilsPodName+"-fluentbit-config", UtilsPodName, WorkloadTypeHelm)
+	config := cm.Data[fluentbitConfigCMKey]
+
+	tests := []struct {
+		name string
+		file string
+		want bool
+	}{
+		{"workload container", kubeletLogFile("mini-service-7d9f8c6b5-x2k4p", namespace, "server"), true},
+		{"workload pod named utils", kubeletLogFile(UtilsPodName, namespace, "api"), true},
+		{"workload pod named like utils", kubeletLogFile("utils-api-0", namespace, "api"), true},
+		{"workload pod named like a utils replica without a hash", kubeletLogFile("utils--api-0", namespace, "api"), true},
+		{"workload deployment pod with another hash", kubeletLogFile(UtilsPodName+"-5c4b3a2d1e-x2k4p", namespace, "api"), true},
+
+		{"utils container", kubeletLogFile(self, namespace, UtilsContainerName), false},
+		{"ESS container", kubeletLogFile(self, namespace, ESSContainerName), false},
+		{"worker init container", kubeletLogFile(self, namespace, InitContainerName), false},
+		{"Fluent Bit", kubeletLogFile(self, namespace, FluentbitContainerName), false},
+		{"utils container of the other replica", kubeletLogFile(other, namespace, UtilsContainerName), false},
+		{"ESS container of the other replica", kubeletLogFile(other, namespace, ESSContainerName), false},
+		{"worker init container of the other replica", kubeletLogFile(other, namespace, InitContainerName), false},
+		{"workload init-db container in a pod named like a replica", kubeletLogFile("utils-api-0", namespace, InitContainerName+"-db"), true},
+		{"workload utils container in a deployment pod with another hash", kubeletLogFile(UtilsPodName+"-5c4b3a2d1e-x2k4p", namespace, UtilsContainerName), true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, fluentbitCollectsIn(t, config, self, hash, namespace, tc.file), tc.file)
 		})
 	}
 }
@@ -736,4 +790,20 @@ func TestFluentbitContainerCollectsWorkloadLogsOnly(t *testing.T) {
 			assert.Equal(t, tc.want, fluentbitCollects(t, config, podName, namespace, tc.file), tc.file)
 		})
 	}
+}
+
+func TestFluentbitHelmLogReaderFilter(t *testing.T) {
+	helm := NewFluentbitConfigMap("cm", "utils", WorkloadTypeHelm)
+	script := path.Join(fluentbitConfigDir, fluentbitLogReaderCMKey)
+	assert.Contains(t, helm.Data[fluentbitConfigCMKey], "Name    lua\n    Match   *\n    script  "+script+"\n    call    log_reader")
+	lua := helm.Data[fluentbitLogReaderCMKey]
+	assert.Contains(t, lua, `local annotations_file = "`+FluentbitPodInfoAnnotationsFile+`"`)
+	// The downward API writes each annotation as key="value" on its own line.
+	assert.Contains(t, lua, `[[`+FluentbitLogReaderAnnotation+`="`+FluentbitLogReaderTrue+`"]]`)
+	assert.Contains(t, lua, "function log_reader(tag, timestamp, record)")
+
+	container := NewFluentbitConfigMap("cm", "pod", "container")
+	assert.NotContains(t, container.Data, fluentbitLogReaderCMKey, "a container workload reads its own pod only")
+	assert.NotContains(t, container.Data[fluentbitConfigCMKey], "lua")
+	assert.Contains(t, container.Data[fluentbitConfigCMKey], "NVCF-specific metadata from the OTel collector\n\n[FILTER]\n    Name    modify")
 }

@@ -25,6 +25,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -380,6 +381,12 @@ type Agent struct {
 	// clientMetricsRecorder is the shared recorder used to instrument outbound
 	// dependency clients (ICMS, ReVal). It is nil when client metrics are off.
 	clientMetricsRecorder *clientmetrics.Recorder
+	// icmsTokenFetcher is the credential NVCA authenticates to ICMS with. The JWKS updater of a managed cluster pushes
+	// with it.
+	icmsTokenFetcher nvcaauth.TokenFetcher
+	// startJWKSUpdaterFn starts the JWKS updater. It defaults to startJWKSUpdater; tests replace it to see which
+	// token path and push credential Start picks.
+	startJWKSUpdaterFn func(ctx context.Context, tokenPath string, pushTokenFetcher nvcaauth.TokenFetcher) error
 
 	icmsClient         ICMSClientInterface
 	fndsClient         fnds.Client
@@ -421,6 +428,9 @@ type Agent struct {
 	selfDestruct *atomic.Bool
 	// Claim teardown before starting its goroutine, while status reporting remains enabled.
 	selfDestructStarted atomic.Bool
+	// jwksUpdaterStops cancels the running JWKS updaters, so self-destruct also stops their ICMS pushes.
+	jwksUpdaterStopsMu sync.Mutex
+	jwksUpdaterStops   []context.CancelFunc
 }
 
 func (o *AgentOptions) sanitizedString() string {
@@ -614,6 +624,8 @@ func NewAgent(ctx context.Context, opts *AgentOptions) (*Agent, error) {
 
 	a.newKubeClients = defaultNewKubeClients
 	a.newBackendK8sCacheBuilder = NewBackendk8sCacheBuilder
+	a.icmsTokenFetcher = tokenFetcher
+	a.startJWKSUpdaterFn = a.startJWKSUpdater
 	a.icmsClient = NewICMSClientWithHostHeaderOverride(ctx, opts.ClusterID, opts.EffectiveICMSURL(), opts.ICMSHostHeaderOverride, tokenFetcher, a.tracer, icmsHTTPOpts...)
 	a.instStatusThreadPool = pool.New().WithMaxGoroutines(ICMSInstanceRequestStatusUpdatesMaxGoroutines)
 	a.ackThreadPool = pool.New().WithMaxGoroutines(ICMSRequestAckMaxGoroutines)
@@ -1383,6 +1395,18 @@ func (a *Agent) Start(ctx context.Context) error {
 	log.WithField("maintenance_mode", a.MaintenanceMode).Infof("Initializing queue manager")
 	metrics := nvcametrics.FromContext(ctx)
 
+	// A managed cluster that opted in to delegated worker identity pushes its signing keys to ICMS with NVCA's
+	// managed credentials, so ICMS can verify the utils pods' projected tokens. NVCA's own token only names the
+	// issuer.
+	if managedWorkerIdentityEnabled(a.FeatureFlagFetcher) && workerIdentityEnabled(a.FeatureFlagFetcher,
+		a.AgentOptions.Config.Authz.ClusterIssuedTokenSource) {
+		log.WithField("clusterID", a.ClusterID).
+			Info("Managed cluster with delegated worker identity, starting the JWKS updater")
+		if err := a.startJWKSUpdaterFn(ctx, k8sSATokenPath, a.icmsTokenFetcher); err != nil {
+			return err
+		}
+	}
+
 	var queueClient queue.Client
 	if a.FeatureFlagFetcher.IsFeatureFlagEnabled(featureflag.SelfHosted) {
 		// PSAT/SPIRE paths share the same projected-token file at
@@ -1418,31 +1442,9 @@ func (a *Agent) Start(ctx context.Context) error {
 			// multi-replica NVCA can switch to manager-registered leader-
 			// elected startup without touching the updater itself.
 			if source == nvcaconfig.ClusterIssuedTokenSourcePSAT {
-				// The JWKS push is a fifth ICMS route on its own client, so it
-				// needs the metrics wrapper passed in explicitly to appear
-				// alongside register, heartbeat, credentials and instances.
-				var jwksTransportWrapper func(http.RoundTripper) http.RoundTripper
-				if a.ClientMetricsEnabled && a.clientMetricsRecorder != nil {
-					jwksTransportWrapper = func(inner http.RoundTripper) http.RoundTripper {
-						return clientmetrics.NewTransport(inner, a.clientMetricsRecorder, clientmetrics.PeerServiceICMS)
-					}
+				if jerr := a.startJWKSUpdaterFn(ctx, psatPath, nil); jerr != nil {
+					return jerr
 				}
-				jwksUpdater, jerr := NewJWKSUpdater(JWKSUpdaterOptions{
-					ICMSURL:                a.EffectiveICMSURL(),
-					ICMSHostHeaderOverride: a.ICMSHostHeaderOverride,
-					ClusterID:              a.ClusterID,
-					TokenPath:              psatPath,
-					TransportWrapper:       jwksTransportWrapper,
-				})
-				if jerr != nil {
-					log.WithError(jerr).Error("Failed to construct JWKS updater")
-					return fmt.Errorf("construct JWKS updater: %w", jerr)
-				}
-				go func() {
-					if runErr := jwksUpdater.Start(ctx); runErr != nil {
-						log.WithError(runErr).Error("JWKS updater exited with error")
-					}
-				}()
 			} else {
 				log.Infof("Identity source %q: skipping K8s API JWKS updater (not applicable)", source)
 			}
@@ -2579,6 +2581,7 @@ func (a *Agent) handleSelfDestruct(ctx context.Context) error {
 
 	// Step 2: Mark agent as self-destructed (this will stop further ICMS communication).
 	a.selfDestruct.Store(true)
+	a.stopJWKSUpdaters()
 	log.Debugf("Self-destruct mode active: skipping events %v", SkippedEventsInSelfDestructMode)
 	log.Info("Self-destruct sequence completed - agent will no longer communicate with ICMS")
 	return nil
@@ -2612,4 +2615,60 @@ func (a *Agent) postProcessQueueCredentials(ctx context.Context, creds types.Que
 		}
 	}
 	return creds
+}
+
+// startJWKSUpdater starts the loop that pushes the cluster's token signing keys to ICMS. tokenPath is a projected
+// token whose issuer names the keys. pushTokenFetcher, when set, authenticates the push instead of that token.
+//
+// Launched as a plain goroutine (matches other non-controller background loops in this package). The Start signature
+// also satisfies controller-runtime's manager.Runnable, so a future multi-replica NVCA can switch to manager-registered
+// leader-elected startup without touching the updater itself.
+func (a *Agent) startJWKSUpdater(ctx context.Context, tokenPath string, pushTokenFetcher nvcaauth.TokenFetcher) error {
+	log := core.GetLogger(ctx)
+	// The JWKS push is a fifth ICMS route on its own client, so it needs the metrics wrapper passed in explicitly to
+	// appear alongside register, heartbeat, credentials and instances.
+	var jwksTransportWrapper func(http.RoundTripper) http.RoundTripper
+	if a.ClientMetricsEnabled && a.clientMetricsRecorder != nil {
+		jwksTransportWrapper = func(inner http.RoundTripper) http.RoundTripper {
+			return clientmetrics.NewTransport(inner, a.clientMetricsRecorder, clientmetrics.PeerServiceICMS)
+		}
+	}
+	jwksUpdater, err := NewJWKSUpdater(JWKSUpdaterOptions{
+		ICMSURL:                a.EffectiveICMSURL(),
+		ICMSHostHeaderOverride: a.ICMSHostHeaderOverride,
+		ClusterID:              a.ClusterID,
+		TokenPath:              tokenPath,
+		PushTokenFetcher:       pushTokenFetcher,
+		TransportWrapper:       jwksTransportWrapper,
+	})
+	if err != nil {
+		log.WithError(err).Error("Failed to construct JWKS updater")
+		return fmt.Errorf("construct JWKS updater: %w", err)
+	}
+	updaterCtx := a.jwksUpdaterContext(ctx)
+	go func() {
+		if runErr := jwksUpdater.Start(updaterCtx); runErr != nil {
+			log.WithError(runErr).Error("JWKS updater exited with error")
+		}
+	}()
+	return nil
+}
+
+// jwksUpdaterContext returns the context a JWKS updater runs on. Self-destruct cancels it.
+func (a *Agent) jwksUpdaterContext(ctx context.Context) context.Context {
+	updaterCtx, cancel := context.WithCancel(ctx)
+	a.jwksUpdaterStopsMu.Lock()
+	defer a.jwksUpdaterStopsMu.Unlock()
+	a.jwksUpdaterStops = append(a.jwksUpdaterStops, cancel)
+	return updaterCtx
+}
+
+// stopJWKSUpdaters cancels every JWKS updater started so far.
+func (a *Agent) stopJWKSUpdaters() {
+	a.jwksUpdaterStopsMu.Lock()
+	defer a.jwksUpdaterStopsMu.Unlock()
+	for _, cancel := range a.jwksUpdaterStops {
+		cancel()
+	}
+	a.jwksUpdaterStops = nil
 }

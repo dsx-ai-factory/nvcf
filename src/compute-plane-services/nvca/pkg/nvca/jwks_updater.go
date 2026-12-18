@@ -40,6 +40,7 @@ import (
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 	metricnoop "go.opentelemetry.io/otel/metric/noop"
 
+	nvcaauth "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/auth"
 	nvcametrics "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/metrics"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/metrics/clientmetrics"
 	nvcaerrors "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/nvca/errors"
@@ -56,6 +57,7 @@ type JWKSUpdater struct {
 	icmsHostHeaderOverride string
 	clusterID              string
 	tokenPath              string
+	pushTokenFetcher       nvcaauth.TokenFetcher
 	interval               time.Duration
 	lastHash               string
 	k8sClient              *http.Client
@@ -73,9 +75,14 @@ type JWKSUpdaterOptions struct {
 	ICMSHostHeaderOverride string
 	// ClusterID identifies this cluster in the ICMS push path.
 	ClusterID string
-	// TokenPath is the projected SA token file the agent reads to authenticate
-	// the ICMS push.
+	// TokenPath is the projected SA token file the agent reads to find the
+	// token issuer and, unless PushTokenFetcher is set, to authenticate the
+	// ICMS push.
 	TokenPath string
+	// PushTokenFetcher, when set, authenticates the ICMS push instead of the
+	// TokenPath token. Managed clusters set it to NVCA's ICMS credentials: their
+	// ICMS does not accept a projected token as NVCA authentication.
+	PushTokenFetcher nvcaauth.TokenFetcher
 	// TransportWrapper, when set, wraps the ICMS push client's transport as its
 	// outermost layer. The JWKS push is a fifth ICMS route that does not go
 	// through the shared retryable client, so it needs the wrapper passed in
@@ -128,6 +135,7 @@ func newJWKSUpdater(opts JWKSUpdaterOptions, caCertPath string) (*JWKSUpdater, e
 		icmsHostHeaderOverride: opts.ICMSHostHeaderOverride,
 		clusterID:              opts.ClusterID,
 		tokenPath:              opts.TokenPath,
+		pushTokenFetcher:       opts.PushTokenFetcher,
 		interval:               30 * time.Minute,
 		k8sClient:              k8sClient,
 		oidcClient:             oidcClient,
@@ -174,8 +182,28 @@ func (u *JWKSUpdater) Start(ctx context.Context) error {
 // jwksPushBody is the JSON envelope for pushing JWKS to ICMS.
 // ICMS expects `jwks` as a JSON-encoded string (the JWKS JSON serialized),
 // not as a nested JSON object.
+// OIDCIssuer is the projected token issuer. ICMS stores it with the keys and requires a worker token's iss to equal
+// it; a cluster registered without one (managed clusters) gets it here. ICMS keeps the stored issuer when it is empty.
 type jwksPushBody struct {
-	JWKS string `json:"jwks"`
+	JWKS       string `json:"jwks"`
+	OIDCIssuer string `json:"oidcIssuer,omitempty"`
+}
+
+// pushToken returns the bearer token for the ICMS push: from PushTokenFetcher
+// when set, else the current projected token at tokenPath.
+func (u *JWKSUpdater) pushToken(ctx context.Context) (string, error) {
+	if u.pushTokenFetcher != nil {
+		token, err := u.pushTokenFetcher.FetchToken(ctx)
+		if err != nil {
+			return "", fmt.Errorf("fetch ICMS token: %w", err)
+		}
+		return strings.TrimSpace(token), nil
+	}
+	token, err := os.ReadFile(u.tokenPath)
+	if err != nil {
+		return "", fmt.Errorf("read projected token: %w", err)
+	}
+	return strings.TrimSpace(string(token)), nil
 }
 
 // k8sCACertPath is the standard location for the K8s service account CA certificate.
@@ -269,9 +297,15 @@ func (u *JWKSUpdater) checkAndPush(ctx context.Context) {
 		log.WithError(err).Error("Failed to fetch JWKS")
 		return
 	}
+	// fetchJWKS has just read the token and required an issuer, so this read succeeds unless the file changed.
+	tokenMetadata, err := projectedTokenMetadataFromJWTFile(u.tokenPath)
+	if err != nil {
+		log.WithError(err).Error("Failed to read the projected token issuer")
+		return
+	}
 
-	// Check if changed
-	hash := sha256.Sum256(jwksData)
+	// Check if changed. The issuer is pushed with the keys, so a change of either is pushed.
+	hash := sha256.Sum256(append(append(append([]byte{}, jwksData...), 0), tokenMetadata.Issuer...))
 	hashStr := hex.EncodeToString(hash[:])
 	if hashStr == u.lastHash {
 		return // No change
@@ -279,10 +313,9 @@ func (u *JWKSUpdater) checkAndPush(ctx context.Context) {
 
 	log.WithField("hash", hashStr[:12]).Info("JWKS changed, pushing to ICMS")
 
-	// Read current token
-	token, err := os.ReadFile(u.tokenPath)
+	token, err := u.pushToken(ctx)
 	if err != nil {
-		log.WithError(err).Error("Failed to read PSAT token for JWKS push")
+		log.WithError(err).Error("Failed to get the token for the JWKS push")
 		return
 	}
 
@@ -291,7 +324,7 @@ func (u *JWKSUpdater) checkAndPush(ctx context.Context) {
 	// with a placeholder so the client metrics stay low cardinality.
 	ctx = clientmetrics.ContextWithURLTemplate(ctx, jwksPushURLTemplate)
 	pushURL := fmt.Sprintf("%s/v1/nvca/clusters/%s/jwks", u.icmsURL, u.clusterID)
-	bodyBytes, err := json.Marshal(jwksPushBody{JWKS: string(jwksData)})
+	bodyBytes, err := json.Marshal(jwksPushBody{JWKS: string(jwksData), OIDCIssuer: tokenMetadata.Issuer})
 	if err != nil {
 		log.WithError(err).Error("Failed to marshal JWKS push body")
 		return
@@ -302,7 +335,7 @@ func (u *JWKSUpdater) checkAndPush(ctx context.Context) {
 		return
 	}
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(string(token)))
+	req.Header.Set("Authorization", "Bearer "+token)
 	if u.icmsHostHeaderOverride != "" {
 		req.Host = u.icmsHostHeaderOverride
 	}

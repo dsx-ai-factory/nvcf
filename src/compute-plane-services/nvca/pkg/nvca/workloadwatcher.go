@@ -27,6 +27,7 @@ import (
 	"github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/core"
 	"github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/icms-translate/translate/common"
 	"github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/icms-translate/translate/function"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -62,13 +63,50 @@ func GetDefaultWorkloadContainerNamesToWatch() []string {
 
 type workloadWatcher func(ctx context.Context, oldPod, newPod *corev1.Pod)
 
-func watchForPodCrashesRestarts(ctx context.Context, oldPod, newPod *corev1.Pod) {
+// podCrashesReportable reports whether crash and restart metrics are reported for newPod. Pods NVCA tracks (they carry
+// the ICMS request id label) are reported only when they are infrastructure: the utils pod or a utils replica, the SMB
+// server, or anything in the backend namespace. This only feeds metrics, no trust decision depends on it.
+func podCrashesReportable(newPod *corev1.Pod) bool {
 	_, hasICMSRequestLabel := newPod.Labels[nvcatypes.ICMSRequestIDKey]
-	if hasICMSRequestLabel &&
-		(len(newPod.Status.ContainerStatuses) == 0 ||
-			!(newPod.Name == common.UtilsPodName ||
-				newPod.Name == nvcastorage.SMBServerPodName ||
-				newPod.Namespace == "nvcf-backend")) {
+	if !hasICMSRequestLabel {
+		return true
+	}
+	if len(newPod.Status.ContainerStatuses) == 0 {
+		return false
+	}
+	return newPod.Name == common.UtilsPodName || isUtilsReplicaPod(newPod) ||
+		newPod.Name == nvcastorage.SMBServerPodName || newPod.Namespace == "nvcf-backend"
+}
+
+// isUtilsReplicaPod reports whether pod is a replica of the HA utils Deployment, from what NVCA sets on it and a chart
+// pod does not get by copying a label: the utils role and MiniService name labels, a controlling ReplicaSet named
+// utils-<pod-template-hash> (the utils Deployment's ReplicaSet), and a utils container whose INSTANCE_ID is that
+// MiniService.
+func isUtilsReplicaPod(pod *corev1.Pod) bool {
+	msName := pod.Labels[nvcatypes.MiniserviceNameLabel]
+	if pod.Labels[nvcatypes.PodRoleLabelKey] != nvcatypes.PodRoleValueUtils || msName == "" {
+		return false
+	}
+	hash := pod.Labels[appsv1.DefaultDeploymentUniqueLabelKey]
+	owner := metav1.GetControllerOf(pod)
+	if hash == "" || owner == nil || owner.Kind != "ReplicaSet" || owner.Name != common.UtilsPodName+"-"+hash {
+		return false
+	}
+	for _, c := range pod.Spec.Containers {
+		if c.Name != common.UtilsContainerName {
+			continue
+		}
+		for _, env := range c.Env {
+			if env.Name == nvcatypes.InstanceIDEnvKey && env.Value == msName {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func watchForPodCrashesRestarts(ctx context.Context, oldPod, newPod *corev1.Pod) {
+	if !podCrashesReportable(newPod) {
 		return
 	}
 

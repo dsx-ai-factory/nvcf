@@ -118,6 +118,29 @@ class ShuttingDownInstanceTerminationTaskTest {
         verify(byocTerminateService).updateInstanceEntityState(eq(stuckInstance), eq(STUCK_IN_SHUTTING_DOWN_ERROR_LOG));
         verify(instanceV2Repository).update(eq(stuckInstance));
         verify(telemetryEventClient).triggerEvent(anyList()); // Success telemetry
+        var order = inOrder(instanceV2Repository, byocTerminateService);
+        order.verify(instanceV2Repository).update(eq(stuckInstance));
+        order.verify(byocTerminateService).revokeWorkerIdentifiers(eq(stuckInstance));
+    }
+
+    @Test
+    void execute_updateFails_keepsWorkerIdentifiers() {
+        when(icmsConfigurationProperties.getShuttingDownInstanceTerminationThresholdInHours()).thenReturn(24);
+        InstanceV2Entity stuckInstance = createTestInstance("stuck-instance-1", "test-request-1",
+                Instant.now().minus(48, ChronoUnit.HOURS), "test-zone", "dummy_gpu_4.large", "test-nca",
+                SpotInstanceInternalState.SHUTTING_DOWN);
+        when(byocTerminateService.updateInstanceEntityState(eq(stuckInstance), eq(STUCK_IN_SHUTTING_DOWN_ERROR_LOG)))
+                .thenReturn(stuckInstance);
+        doThrow(new RuntimeException("update failed")).when(instanceV2Repository).update(eq(stuckInstance));
+        doAnswer(invocation -> {
+            Consumer<InstanceV2Entity> action = invocation.getArgument(0);
+            action.accept(stuckInstance);
+            return null;
+        }).when(instanceV2Repository).findAllInstancesAndApplyAction(any(), eq(500));
+
+        task.execute();
+
+        verify(byocTerminateService, never()).revokeWorkerIdentifiers(any());
     }
 
     // Test Case 2: Don't terminate instances in shutting-down state which are less than 24 hours

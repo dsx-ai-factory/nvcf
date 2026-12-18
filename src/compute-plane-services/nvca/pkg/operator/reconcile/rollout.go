@@ -153,12 +153,39 @@ func hasAgentWorkerConfigOptionsChanged(ctx context.Context, newNVCAConfig nvidi
 			newNVCAConfig.CacheMountOptions != srcConfig.CacheMountOptions ||
 			newNVCAConfig.WorkerDegradationPeriod != srcConfig.WorkerDegradationPeriod ||
 			newNVCAConfig.WorkerContainerRestartCountToFailInstance != srcConfig.WorkerContainerRestartCountToFailInstance ||
-			newNVCAConfig.WorkerContainerRestartScoreDecayPeriod != srcConfig.WorkerContainerRestartScoreDecayPeriod {
+			newNVCAConfig.WorkerContainerRestartScoreDecayPeriod != srcConfig.WorkerContainerRestartScoreDecayPeriod ||
+			normalizeUtilsHAMode(newNVCAConfig.UtilsHAMode) != normalizeUtilsHAMode(srcConfig.UtilsHAMode) {
 			log.Infof("Agent worker config changed from %+v to %+v", nbStatus.AgentConfig.NVCFWorkerConfig, newNVCAConfig) //nolint:staticcheck
 			return true
 		}
 		return false
 	}
+}
+
+// The utils HA modes the operator accepts, as NVCA parses them.
+const (
+	utilsHAModeNone      = "none"
+	utilsHAModePreferred = "preferred"
+	utilsHAModeEnforced  = "enforced"
+)
+
+// normalizeUtilsHAMode maps an empty utils HA mode to "none", the NVCA default, so that a status written before the
+// mode existed does not differ from an explicit "none" and trigger a needless agent rollout.
+func normalizeUtilsHAMode(mode string) string {
+	mode = strings.ToLower(strings.TrimSpace(mode))
+	if mode == "" {
+		return utilsHAModeNone
+	}
+	return mode
+}
+
+// serializedUtilsHAMode is the utils HA mode written to the agent config: empty for the default (none), which the
+// config omits, so an explicit "none" and an unset mode render the same bytes and do not trigger an agent rollout.
+func serializedUtilsHAMode(mode string) string {
+	if mode = normalizeUtilsHAMode(mode); mode == utilsHAModeNone {
+		return ""
+	}
+	return mode
 }
 
 func hasAgentDeploymentConfigChanged(ctx context.Context, newDeployConfig nvidiaiov1.DeploymentConfig,

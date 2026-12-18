@@ -57,6 +57,13 @@ type Config struct {
 	FunctionTags           []string
 	TaskId                 string
 	TaskTags               []string
+	// StateDir is a directory that worker-init and utils of a pod share and that survives container restarts (the
+	// shared config emptyDir). Before its first metering event, a process of an HA replica creates a marker there.
+	// Only the process that creates it meters from the start of its grant, so the pod's startup is metered once; any
+	// later process meters from its own start. Empty means every process meters from its own start. Any other failure
+	// to create the marker, such as a directory that does not exist, holds the process's metering events until the
+	// marker can be created.
+	StateDir string
 }
 
 type inferenceEventDataProperties struct {

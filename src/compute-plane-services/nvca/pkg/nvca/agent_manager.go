@@ -25,6 +25,8 @@ import (
 
 	"github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/core"
 	cmnhttp "github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/http"
+
+	nvcaconfig "github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/types/nvca/config"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -194,6 +196,7 @@ func startControllerManagerForAgent(
 		metrics,
 		mscontroller.WithReValHostHeaderOverride(a.HelmReValServiceHostHeaderOverride),
 	)
+	utilsHAMode := utilsHAModeFrom(log, a.Config.Workload)
 	if err := mscontroller.BuildController(ctx, a.Config, mgr, rvClient,
 		a.backendk8scache.nfClient,
 		a.backendk8scache.regITCache,
@@ -212,6 +215,10 @@ func startControllerManagerForAgent(
 			CustomAnnotations:          a.backendk8scache.customAnnotations,
 			Kartas:                     kartas,
 			NsightProfilingAllowlist:   a.backendk8scache.nsightProfilingAllowlist,
+			UtilsHAMode:                utilsHAMode,
+			WorkerIdentityEnabled: workerIdentityEnabled(a.FeatureFlagFetcher,
+				a.AgentOptions.Config.Authz.ClusterIssuedTokenSource),
+			ClusterID: a.ClusterID,
 		},
 	); err != nil {
 		log.WithError(err).Error("Failed to create miniservice controller")
@@ -291,4 +298,22 @@ func deleteFinalizedSystemJobs(ctx context.Context, crclient client.Client, name
 			log.Error(err, "Failed to delete system job")
 		}
 	}
+}
+
+// workerIdentityEnabled reports whether NVCA provisions a delegated worker identity (worker ServiceAccount, projected
+// token, workerAuth registration) for MiniService utils pods. It needs the PSAT identity source and either a self-hosted
+// cluster or a managed cluster with the ManagedWorkerIdentity feature flag. An empty source means PSAT, as in the
+// config defaults and the NATS queue setup.
+func workerIdentityEnabled(ff featureflag.FeatureFlagFetcher, tokenSource nvcaconfig.ClusterIssuedTokenSource) bool {
+	if tokenSource == "" {
+		tokenSource = nvcaconfig.ClusterIssuedTokenSourcePSAT
+	}
+	return (ff.IsFeatureFlagEnabled(featureflag.SelfHosted) || managedWorkerIdentityEnabled(ff)) &&
+		tokenSource == nvcaconfig.ClusterIssuedTokenSourcePSAT
+}
+
+// managedWorkerIdentityEnabled reports whether a managed (not self-hosted) cluster opted in to delegated worker
+// identity. NVCA then also pushes the cluster's signing keys to ICMS with its managed credentials.
+func managedWorkerIdentityEnabled(ff featureflag.FeatureFlagFetcher) bool {
+	return !ff.IsFeatureFlagEnabled(featureflag.SelfHosted) && ff.IsFeatureFlagEnabled(featureflag.ManagedWorkerIdentity)
 }

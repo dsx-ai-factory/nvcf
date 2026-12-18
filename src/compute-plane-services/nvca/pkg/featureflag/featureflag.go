@@ -109,6 +109,12 @@ var (
 	// CountAllWorkerRestarts counts every NVCA worker container restart toward the worker restart threshold. When
 	// off, the worker restart score drops by 1 every worker restart score decay period.
 	CountAllWorkerRestarts = newFeatureFlag("CountAllWorkerRestarts", newBool(false))
+
+	// ManagedWorkerIdentity turns on delegated worker identity for MiniService utils pods on a managed cluster, one that
+	// is not self-hosted, as self-hosted PSAT clusters have it. NVCA keeps its own managed credentials and pushes the
+	// cluster's signing keys to ICMS with them. Off by default: the managed control plane must store the keys and accept
+	// delegated tokens first.
+	ManagedWorkerIdentity = newFeatureFlag("ManagedWorkerIdentity", newBool(false))
 )
 
 // Feature flags for migrating resource limits.
