@@ -60,6 +60,7 @@ func NewContextMiddleware(cfg *config.Config) echo.MiddlewareFunc {
 	if cfg != nil {
 		maxRequestBodyBytes = cfg.Server.MaxRequestBodyBytes
 	}
+	maxOutboundBodyBytes := outboundBodyLimit(maxRequestBodyBytes)
 
 	return func(next echo.HandlerFunc) echo.HandlerFunc {
 		return func(ec echo.Context) error {
@@ -92,7 +93,7 @@ func NewContextMiddleware(cfg *config.Config) echo.MiddlewareFunc {
 			}
 			targetRegion := targetRegionHeader(gc.Request().Header)
 			bearerToken := callerCredential(gc.Request())
-			storeRequestContext(gc, requestID, bearerToken, routingKey, targetRegion)
+			storeRequestContext(gc, requestID, bearerToken, routingKey, targetRegion, maxOutboundBodyBytes)
 
 			span.SetAttributes(
 				attribute.String("http.request.method", gc.Request().Method),
@@ -188,15 +189,17 @@ func storeRequestContext(
 	bearerToken string,
 	routingKey string,
 	targetRegion string,
+	maxOutboundBodyBytes int64,
 ) {
 	if routingKey == "" {
 		return
 	}
 	gc.store.Set(contextKeyRequestContext, &requestctx.RequestContext{
-		RequestID:    requestID,
-		BearerToken:  bearerToken,
-		RoutingKey:   routingKey,
-		TargetRegion: targetRegion,
+		RequestID:            requestID,
+		BearerToken:          bearerToken,
+		RoutingKey:           routingKey,
+		TargetRegion:         targetRegion,
+		MaxOutboundBodyBytes: maxOutboundBodyBytes,
 	})
 }
 

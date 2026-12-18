@@ -305,7 +305,10 @@ Useful overrides:
 
 - `NVCF_GATEWAY_ADDR` to bind a specific listen address
 - `NVCF_GATEWAY_MAX_REQUEST_BODY_BYTES` to reject larger request bodies with
-  413 (default `52428800`, 50 MiB; `0` disables the limit)
+  413 (default `52428800`, 50 MiB; `0` disables the limit). The gateway
+  re-encodes the JSON it forwards. It keeps `<`, `>` and `&` as sent, but Go
+  writes U+2028 and U+2029 in member names as 6-byte escapes. A forwarded
+  body more than 1 MiB over the limit also gets 413 and is not sent.
 - `NVCF_DECISION_IMAGE_TOKENS` for the flat input token estimate of each image
   on the decision routes (default `1024`, must be `0` or more). The Helm
   chart sets it with `llmApiGateway.config.decisionImageTokens`.
