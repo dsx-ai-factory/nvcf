@@ -38,6 +38,7 @@ import com.nvidia.apikeys.persistance.dao.KeysDao;
 import com.nvidia.apikeys.persistance.models.KeyByOwnerAndAccountAndServiceModel;
 import com.nvidia.apikeys.persistance.models.KeyModel;
 import com.nvidia.apikeys.persistance.repositories.KeyByOwnerAndAccountAndServiceRepository;
+import com.nvidia.apikeys.persistance.repositories.OwnerStatusByAccountRepository;
 import com.nvidia.apikeys.utils.TestClock;
 import com.nvidia.apikeys.vo.KeyByOwnerAndAccountAndServiceVo;
 import com.nvidia.apikeys.vo.KeyByOwnerAndServiceVo;
@@ -73,6 +74,8 @@ class ThreeTableWritesIntegrationTest {
     @Autowired
     private EncryptedModelConverter<KeyByOwnerAndAccountAndServiceModel,
             KeyByOwnerAndAccountAndServiceVo> accountConverter;
+    @Autowired
+    private OwnerStatusByAccountRepository ownerStatusRepository;
     @Autowired
     private CassandraTemplate cassandraTemplate;
     @Autowired
@@ -122,7 +125,33 @@ class ThreeTableWritesIntegrationTest {
                 + "and owner_type=? and owner_id=? and issuer_service_id=? and key_id=?",
                 properties.getNcaId(), key.getOwnerType().name(), key.getOwnerId(),
                 key.getIssuerServiceId(), key.getKeyId()).one().getLong("ts");
-        assertThat(keyTimestamp).isPositive().isEqualTo(ownerTimestamp).isEqualTo(accountTimestamp);
+        var statusTimestamp = session.execute("select writetime(owner_status) as ts "
+                + "from owner_status_by_account where nca_id=? and owner_type=? and owner_id=?",
+                properties.getNcaId(), key.getOwnerType().name(), key.getOwnerId())
+                .one().getLong("ts");
+        assertThat(keyTimestamp).isPositive().isEqualTo(ownerTimestamp)
+                .isEqualTo(accountTimestamp).isEqualTo(statusTimestamp);
+        assertThat(ownerStatusRepository.findByNcaIdAndOwnerTypeAndOwnerId(
+                properties.getNcaId(), key.getOwnerType(), key.getOwnerId())).get()
+                .satisfies(status -> {
+                    assertThat(status.getOwnerStatus()).isEqualTo(KEY_OWNER_VO_1.getOwnerStatus());
+                    assertThat(status.getUpdatedAt()).isEqualTo(KEY_OWNER_VO_1.getOwnerStatusUpdatedAt());
+                });
+    }
+
+    @Test
+    void keyWriteUsesTheResolvedAccountForOwnerStatus() {
+        var ncaId = "assigned-account";
+        var key = KEY_VO_1.toBuilder().ncaId(ncaId).ncaIdInDetails(ncaId).build();
+
+        keysDao.create(key, KEY_OWNER_VO_1);
+
+        assertThat(ownerStatusRepository.findByNcaIdAndOwnerTypeAndOwnerId(
+                ncaId, key.getOwnerType(), key.getOwnerId())).get()
+                .satisfies(status -> {
+                    assertThat(status.getNcaId()).isEqualTo(ncaId);
+                    assertThat(status.getOwnerStatus()).isEqualTo(KEY_OWNER_VO_1.getOwnerStatus());
+                });
     }
 
     @Test
