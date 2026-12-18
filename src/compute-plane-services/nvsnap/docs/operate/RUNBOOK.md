@@ -18,6 +18,8 @@ assume the chart's default namespace, `nvsnap-system`.
 - [NvsnapRestoreNotRunRepeatedly](#nvsnaprestorenotrunrepeatedly)
 - [NvsnapTeardownKilled](#nvsnapteardownkilled)
 - [NvsnapCaptureFailed](#nvsnapcapturefailed)
+  - [Reading a tool log](#reading-a-tool-log)
+  - [Failure evidence on the record](#failure-evidence-on-the-record)
   - [Leave-running capture failures](#leave-running-capture-failures)
 - [NvsnapInventoryStale](#nvsnapinventorystale)
 - [NvsnapCaptureStuckVerifying](#nvsnapcapturestuckverifying)
@@ -30,6 +32,7 @@ assume the chart's default namespace, `nvsnap-system`.
 - [NCCL over RDMA (`libnvsnap_ibv.so`)](#nccl-over-rdma-libnvsnap_ibvso)
 - [Checkpoint disk (`agent.captureDiskKeepPercent`)](#checkpoint-disk-agentcapturediskkeeppercent)
   - [Record retirement](#record-retirement)
+  - [Rule recapture spent](#rule-recapture-spent)
 - [Agent not ready: data on the image filesystem](#agent-not-ready-data-on-the-image-filesystem)
 - [Old data directories after a move](#old-data-directories-after-a-move)
 - [Rails fetch on device-plugin NICs (`agent.rails.nicMode: resource`)](#rails-fetch-on-device-plugin-nics-agentrailsnicmode-resource)
@@ -41,6 +44,7 @@ assume the chart's default namespace, `nvsnap-system`.
 | Question | Command |
 |---|---|
 | Which capture is this pod's, and was it restored? | `kubectl -n <ns> get pod <pod> -o jsonpath='{.metadata.annotations.nvsnap\.io/criu-group}{"\n"}{.metadata.annotations.nvsnap\.io/criu-restored}{"\n"}'` (neither: it started cold, and `nvsnap.io/fallback-reason` says why) |
+| Is a group restore running into this pod? | `kubectl -n <ns> get pod <pod> -o jsonpath='{.metadata.annotations.nvsnap\.io/criu-restore-claim}{"\n"}'`: `claimed <attempt>` (chosen; released when that attempt ends), `restoring <attempt>` (a restore started in it; never restored into again; kept with the restored mark until its group commits, then released), empty (free, or restored: see the line above). An attempt is live while its lease on the capture record, or, when there is none, on the attempt record `nvsnap-criu-attempt-<key>` (`kubectl -n nvsnap-system get cm -l nvsnap.io/attempt-record=true`), (`lease.<hash>`, a new value every 10 s) has changed within 60 s as the reading agent saw it (its own clock: node clock skew does not matter), and the attempt stops itself after 45 s without a renewal; once it is not, the agent of the pod's node deletes a `restoring` pod and releases a `claimed` one on one of its next events (each pod checked at most every 30 s) |
 | What happened, in order? | `kubectl -n <ns> get events --sort-by=.lastTimestamp \| grep Nvsnap` |
 | The capture record: state, members, last 10 restores, failure reason | `kubectl -n nvsnap-system get cm nvsnap-criu-group-<key> -o yaml` |
 | Every function version's state | `kubectl get nvsnapfunctions -o wide` |
@@ -91,12 +95,22 @@ NvsnapWebhookErrors and the API server's `apiserver_admission_webhook_fail_open_
 **Means:** a restore ran and failed; its pods are replaced and start again. `reason`: `criu`, `gpushare`, `timeout`,
 `rdma`, `mptcp`, `fetch`, `other`.
 
-**Check:** `kubectl get events -A --field-selector reason=NvsnapRestoreFailed` (the message has the error), then
-[follow it](#following-one-capture-or-restore).
+**Check:** `kubectl get events -A --field-selector reason=NvsnapRestoreFailed` (the message has the failure's codes and,
+for a tool's failure, `log=<node>/<record>/<step>`: read [the tool log](#reading-a-tool-log) for its output), then
+[follow it](#following-one-capture-or-restore). The group record keeps the failed restore's `restoreEvidence` (see
+[Failure evidence on the record](#failure-evidence-on-the-record)); the NvsnapFunction's reason names it.
 
 **Then:** a capture that fails to restore 3 times is given up (`restore-failed`) and the next instance captures anew.
 Restores on GPUs the fault probe flagged do not count ([GPU-FAULT-PROBE.md](../design/GPU-FAULT-PROBE.md)). For
 `gpushare`, keep the agent's restore lines and the rank's container log for the library's owners.
+
+A group or namespace restore's pod is watched for a dead engine only while it has a watch entry:
+`kubectl -n nvsnap-system get cm -l app.kubernetes.io/component=nvsnap-restored-pod -o json | jq '.items[].data | select(.pod=="<pod>")'`.
+A pod restored by this agent version with no entry is a bug: the restore writes it before the pod's route. Pods
+restored by an older agent have no entry, and are not watched, until they are replaced. Entries of pods proven gone
+(a pod read finds none, or another UID) are swept every 10 min, at most 32 per agent per sweep. Watch
+`nvsnap_restored_watch_writes_total{result="failed"}` (restores ended unrouted),
+`nvsnap_restored_watch_removals_total` and `nvsnap_restored_watch_entries` (per node).
 
 ## NvsnapRestoreNotRunRepeatedly
 
@@ -104,7 +118,8 @@ Restores on GPUs the fault probe flagged do not count ([GPU-FAULT-PROBE.md](../d
 instance's placeholders never all ran. Each try replaces the pods.
 
 **Check:** `fetch`: the dashboard's "Checkpoint fetch to a node" and the restoring agent's summary line. Placeholders:
-`kubectl -n <ns> get pods -o wide` (no free GPUs, a cordoned node).
+`kubectl -n <ns> get pods -o wide` (no free GPUs, a cordoned node). The last one's pods are in the record's
+`restoreEvidence` ([Failure evidence on the record](#failure-evidence-on-the-record)).
 
 ## NvsnapTeardownKilled
 
@@ -126,12 +141,18 @@ until its record is retired, 7 days after its last use. Failures of the workload
 **Check:**
 
 1. `kubectl get events -A --field-selector reason=NvsnapCaptureFailed`, then the record's `reason`: every member's
-   error, each led by what failed. `quiesce: err busy (N times)` means GPU work never drained: requests kept reaching
+   failure (`<ns>/<pod> failed:` and its codes). `GPUSHARE_BUSY` means GPU work never drained: requests kept reaching
    the engine during the capture.
 2. The node keeps the failed capture's logs (newest 20), including the GPU tool's whole output:
-   `kubectl -n nvsnap-system exec <agent> -c agent -- ls /var/lib/nvsnap/checkpoints/.failed-logs`
-3. `gpushare-failed`: the record's `gpushareFailure` (last termination) and `gpushareEvidence` (times, probes, last 20
-   events). The end of the failed run's log is in the agent's log: search "the end of the failed run's log".
+   `kubectl -n nvsnap-system exec <agent> -c agent -- ls /var/lib/nvsnap/tool-logs/.failed-logs`.
+   The record keeps the instance's `captureEvidence` ([Failure evidence on the record](#failure-evidence-on-the-record)).
+3. `gpushare-failed`: the record's `gpushareFailure` (last termination) and `gpushareEvidence` (times, probe shapes,
+   last 20 events, failure signatures). When the pods admitted without the library fail too (`without the library
+   too: …`, state `failed`), the record also keeps `fallbackEvidence`. nvsnap never copies the workload's log: the
+   agent's log says where it is and what it shows (search "the failed run's log"; fields `logPod`, `logUID`,
+   `logContainer`, `logRun`, `logSignatures`; "part of it" when no read of 3 was whole: the best part read is
+   logged, so a signature can be missing; `logReadEarlier=true` then: the run is the one at `logRestartCount`, which
+   may have moved since). Read it while the pod exists: `kubectl logs -n <ns> <pod> -c <container> [--previous]`.
 4. `fd_identity` (`err fd-identity-unavailable (kcmp denied: …)`): the workload's pod runs under a seccomp profile
    that denies `kcmp` (RuntimeDefault without `CAP_SYS_PTRACE`, or kubelet `seccompDefault: true`). The tool refused
    before anything was released; the workload runs on, uncaptured. Check the pod's `securityContext.seccompProfile`
@@ -139,6 +160,82 @@ until its record is retired, 7 days after its last use. Failures of the workload
    the profile, recreate the workload's pods before the next capture. If `kcmp` is allowed and the error still names
    `fd-identity-unavailable`, the process is tainted (the app replaced or closed one of NCCL's RDMA files; see
    GPUSHARE.md "Taint"): only a new process clears it, so recreate the workload.
+
+### Reading a tool log
+
+nvsnap keeps a tool's output (CRIU, gpushare, nvidia-smi, tar) on the node it ran on, never in an event, a record or a
+reply. A failure names it as `log=<node>/<record>/<step>`. Read it on that node's agent
+([The tool log](../design/FAILURE-VISIBILITY.md#the-tool-log)):
+
+```sh
+agent=$(kubectl -n nvsnap-system get pods -l app=nvsnap-agent --field-selector spec.nodeName=<node> -o name)
+kubectl -n nvsnap-system exec "$agent" -c agent -- cat /var/lib/nvsnap/tool-logs/<record>/<step>.log
+```
+
+A checkpoint's tool logs go with it; others are kept 7 days. Each file is at most 8 MiB, and the directory at most
+256 MiB and 1024 files of kept logs: past either, the oldest are removed first. A running restore's or net-unlock's
+work directory is outside that budget (it is removed when the run ends), so it never prunes a kept log. Logs an older agent kept under
+`.failed-logs` or `.diagnostics` in a checkpoint directory (the current one or an earlier one) are moved here at
+startup (`.diagnostics` under `.failed-logs/legacy-diagnostics`), and that directory removed. A restored pod's stacks
+are a `restored-stacks` log of its record (the agent's log line names it); a capture's kernel GPU fault lines are
+`.failed-logs/<capture>/kernel-gpu-faults.log`. The tool logs have a directory of their own
+(`agent.hostPaths.toolLogs`, by default `<dataRoot>/tool-logs`), outside the checkpoints the node serves to other
+nodes; an agent whose `--tool-log-dir` nests with a directory it serves (in the agent container, as the kernel resolves
+the paths: symlinks, a `..` after one, and bind mounts included), or that cannot read the mount table to judge it, exits
+at startup with `invalid tool log directory`. With rails on, the same holds for `--rails-jobs-dir` (host
+`agent.hostPaths.railsJobs`), where the rails pod writes what each fetch prints; the agent moves a failed fetch's
+output into the tool log and removes the job files as each fetch ends. At startup the agent makes both directories
+owned by its user and mode 0700, and writes and removes a probe in each; if it cannot, it stays up and not ready with `nvsnap_agent_data_fs_check{result=
+"private_dir_unsafe"}` (see [Agent not ready](#agent-not-ready-data-on-the-image-filesystem); the reason is in the
+agent's log, not the tool log). CRIU's restore and net-unlock logs are in work directories under
+`/var/lib/nvsnap/tool-logs/.work` while CRIU runs, removed when it ends; a failed run's log is kept as a tool log. One
+an earlier agent process opened (a crash, or a restore that outlived a rollout) is held to the same caps in a budget of
+its own, removed oldest first within it, and never removes a kept log.
+
+### Failure evidence on the record
+
+The failures in the table below keep their evidence on the group record (`nvsnap-system/nvsnap-criu-group-<key>`),
+which outlives the function's namespace and the agent's pod. Two failures keep none, as nothing failed in a pod: a
+capture the preflight refused (`criu_group.go` `recordRefusal`) and one whose capturing agent restarted
+(`criu_group_recover.go` `recoverInterruptedCaptures`). The NvsnapFunction's `reason` ends with where it is, e.g.
+`(evidence: nvsnap-criu-group-<key> restoreEvidence)`.
+
+| Key | Written when |
+|---|---|
+| `captureEvidence` | a capture failed |
+| `gpushareEvidence` | pods failed to start under the GPU library (`gpushare-failed`) |
+| `fallbackEvidence` | pods admitted without the library failed too |
+| `restoreEvidence` | the last restore that failed, did not run, or ran on a faulty GPU, of a pod with a group record (a group's, a single-rank group's included); a restore of a checkpoint without one (no `nvsnap.io/criu-group` annotation) has no record to keep it on, and leaves only the agent's log |
+
+`restoreEvidence` is the last such restore's only: a later one, a stall included, replaces it, and a restore that
+serves afterward leaves it in place. A one-pod restore whose pod is gone before its evidence is read
+(`criu_auto_restore.go`, `podEvidence`) records its failure with no evidence, and the earlier restore's
+`restoreEvidence` stays; a group restore, and a restored pod that fails later (`restored_watch.go`), keep the evidence
+of the pods as they last saw them (`currentPods`), so it replaces the earlier one. In either case, compare the
+evidence's `pod`, `uid` and its events' times with the record's `lastRestoreFailure`, `lastStall` or `reason` before
+taking it for the last failure, never as the state of the capture now.
+
+Each is JSON of at most 16 KiB, and holds none of the workload's text (`tenant_text.go`): the lead pod's last failed
+termination (reason, exit code, signal, times, and the failure signatures of its message), its probes' shapes (kind,
+handler, port, timings), its last 20 events (reason, type, count, container and the failure signatures of the message,
+never the message; Kyverno `PolicyViolation` events left out and counted in
+`policyEventsDropped`), and `logScans` of up to 3 containers: the lead's GPU container always (failed or not), then
+containers that failed (other pods' GPU containers, then the lead's others), then other pods' GPU containers. Each scan
+names where the log is (`pointer`: namespace, pod, UID, container, restart count, run), how many lines it read, and the
+failure signatures they show (`cuda.oom`, `xid.79`, `nccl.system_error`, `py.RuntimeError`, …). Its `run` says which
+run it is: `previous` (the run before the current one: the failed run when the container failed, but for a container
+that has not failed, such as the lead's GPU container, a run that may have ended well) or `current` (the running or
+terminated run, read when the previous run's read gave no lines; a previous run read in part keeps its signatures
+and its `error`). A `current` scan of a container that is
+running again is its new run, not the failure; `unverified` marks a container that restarted during the read. A log
+that could not be read leaves its `error`. Read the log itself with kubectl while the pod exists. All of one failure's
+reads run in parallel within 5 s: the failed pods are replaced only after, so a log read that hangs costs a cold start
+at most that (`error: … LOG_READ_DEADLINE deadline exceeded`).
+
+```sh
+kubectl -n nvsnap-system get cm nvsnap-criu-group-<key> -o json \
+  | jq -r '.data.restoreEvidence | fromjson | .logScans[] | "\(.pointer.pod)/\(.pointer.container) (\(.pointer.run)): \(.signatures // [] | map("\(.id) x\(.count)") | join(", ")) \(.error // "")"'
+```
 
 ### Leave-running capture failures
 
@@ -163,11 +260,12 @@ panels are affected.
 ## NvsnapCaptureStuckVerifying
 
 **Means:** a capture has been verifying for over 3 h while its namespace exists. A capture is verified when a restore
-of it has had every pod stay Ready for 6 min (`restoredServedFor`, `internal/agent/restored_verify.go`); until then
+of it has had every pod stay Ready for 6 min (`restoredServedFor`, `internal/agent/restored_verify.go`) and, for a
+namespace restore, its restore session is completed; until then
 only its own namespace restores from it.
 
 **Check:**
-`kubectl -n nvsnap-system get cm -o json | jq -r '.items[] | select(.data.state=="verifying" and (.data.abandonedAt|not)) | "\(.metadata.name) \(.data.startedAt) \(.data.sourceNamespace)"'`.
+`kubectl -n nvsnap-system get cm -o json | jq -r '.items[] | select(.data.state=="verifying") | "\(.metadata.name) \(.data.startedAt) \(.data.sourceNamespace)"'`.
 An instance deleted and restored again within 6 min each time (a test loop) never verifies; otherwise
 [follow its last restore](#following-one-capture-or-restore).
 
@@ -219,6 +317,12 @@ count as captures.
 `sum by (reason) (increase(nvsnap_not_capturable_total[24h]))`. The agents' `nvsnap capture summary` lines name each
 refusal's text. No outcomes at all: check that the chart's `captureMethod` is `criu`, and the agents' logs for
 `CRIU group capture: skipped`.
+
+A refusal record holds at most 2048 namespaces' refusals. When it is full, the agent logs warning `the refusal record is
+full`, and every namespace of that configuration falls back under that agent bundle. To clear it, delete the record
+named in the line's `criuGroup` field: `kubectl -n nvsnap-system delete cm nvsnap-criu-group-<key>`. The next capture
+preflights again. Without that, the record GC retires the record a week after its last refusal, or an agent bundle
+change clears it.
 
 ## NvsnapRecordsMissing
 
@@ -312,6 +416,33 @@ Each node sweep (10 min) retires records, logging `record retirement: retired th
 Never retired: a record being captured or verified, or, for `disk`, one used in the last hour or restored from on the
 node. `record retirement: the checkpoint disk is still short` means everything left is in use.
 
+### Rule recapture spent
+
+A build that changes the slot or namespace-dependence rule captures each older-rule namespace record once more, holding
+new namespaces of the configuration for it; their held pods carry `nvsnap.io/held-for-rule`. When those namespaces are
+refused (one structural refusal, or 3 of them with transient ones; a held namespace never decided whose hold ends counts
+as a transient `hold-expired` refusal: the edge gate's expiry, or in worker hold mode the worker hold lapsing after 2 h;
+`agents-unsettled` and `record-busy` refusals are not counted), the recapture is spent: warning `the recapture for the current rule was refused`,
+event `NvsnapRuleRecaptureSpent` on the held pod, `nvsnap_namespace_capture_rule_recapture_spent_total{class}`. The
+configuration then starts cold until its record is retired. The record's `ruleRecaptureRefused` says which namespace
+and why; once the cause is fixed, delete the record to capture the configuration again.
+
+A `verifying` record whose namespace has ended (deleted, or created again under the same name) becomes `abandoned`, a
+final state, in the same sweep. It does not block the configuration's next capture: abandoned captures are not
+spent attempts. The exception is a verify restore that ended cold while its namespace still existed: the record becomes
+`restore-failed`, not `abandoned`, and the capture spends an attempt like any failed capture.
+
+A `verifying` record whose namespace still exists but that nothing can verify any more is ended `restore-failed` by
+the same sweep, 70 min after its claim: its namespace has no restore session, or only an older capture's (the agent
+stopped, or a write failed, between publishing the record and opening the session), its session is `pending` or
+`restoring` past its wait with no `restoredPods` (the members ran on, or the restore's writes were lost; the session is
+ended `cold` first, only if it is still expired at that write, so a driver that renewed it keeps it), or the
+session is `restored` but the record has no `restoredPods`. Warning `nothing can verify the capture`. A structural
+refusal whose write failed is written again by the sweep, as the refusal, only while the agent that found it keeps
+running: the retry is held in that agent's memory. If the agent restarts first, the refusal is lost; the claim goes
+stale and the configuration is captured again (one more freeze before the refusal is recorded). A configuration abandoned 3 times starts cold until its record retires as `idle`; to capture it
+sooner, delete the record.
+
 ## Agent not ready: data on the image filesystem
 
 Not an alert. **Means:** `nvsnap_agent_data_fs_check{result="on_image_fs"}` (or `unknown`) is 1 on an agent, and its
@@ -324,11 +455,16 @@ thaws pods held for a capture and deletes a pod, for its controller to replace, 
   `nvsnap_agent_data_fs_check` on its `/metrics`, and records a Warning event `NvsnapDataOnImageFS` on its node
   (`kubectl get events -n default --field-selector reason=NvsnapDataOnImageFS`, or `kubectl describe node <node>`).
   `on_image_fs_allowed` and `unknown_allowed` mean the agent runs only because of `agent.allowDataOnImageFs`.
+  `private_dir_unsafe` is another cause with the same blocked state: the tool log or rails jobs directory could not be
+  made the agent's own and 0700 (a symlink, another owner it cannot change, a mode it cannot set), or takes no file (a
+  read-only mount: restores and net-unlock need a work directory there). Its event reason is `NvsnapPrivateDirUnsafe`;
+  `kubectl -n nvsnap-system logs <agent> | grep "private directory"` names the directory and the error. Fix the
+  host directory (or `agent.hostPaths.toolLogs`, `railsJobs`) and restart the agent.
 - **Why:** `kubectl -n nvsnap-system logs <agent> | grep data-fs` gives the data directories, the image storage and the
   kubelet root; `kubectl -n nvsnap-system port-forward <agent> 8081`, then `curl -s localhost:8081/health`, gives the
-  reason.
+  verdict (`DATA_FS_BLOCKED`) and the tool log holding its reason and directories ([Reading a tool log](#reading-a-tool-log)).
 - **Fix:** remove the per-path overrides (`agent.hostPaths.checkpoints`, `nvsnapCache`, `nvsnapStaging`,
-  `nvsnapOverlays`, `nvsnapModels`, `agent.nodeModelCache.root`) so they derive from `agent.dataRoot`, or point
+  `nvsnapOverlays`, `nvsnapModels`, `toolLogs`, `agent.nodeModelCache.root`) so they derive from `agent.dataRoot`, or point
   `agent.dataRoot` at another local disk, then upgrade and clean the old directories
   ([Moving data](INSTALL.md#moving-data)).
 - **Data on a small disk:** `nvsnap_agent_data_fs_smaller_than_image` 1 means the data sits on a smaller filesystem than

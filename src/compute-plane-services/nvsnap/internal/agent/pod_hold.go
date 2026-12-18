@@ -33,7 +33,9 @@ import (
 	"sync"
 	"time"
 
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
 	"github.com/sirupsen/logrus"
+	"golang.org/x/sys/unix"
 )
 
 // podHoldTimeout ends a hold whose capture never ended it: its driver
@@ -68,25 +70,109 @@ type podHolds struct {
 func holdKey(session, ns, pod string) string { return freezeKey(session, ns, pod) }
 
 // cgroupRoot is the host's cgroup v2 hierarchy as the agent sees it.
-func cgroupRoot() string {
+var cgroupRoot = func() string {
 	if _, err := os.Stat("/host/sys/fs/cgroup/cgroup.controllers"); err == nil {
 		return "/host/sys/fs/cgroup"
 	}
 	return "/sys/fs/cgroup"
 }
 
-// processCgroup returns the cgroup v2 path of host pid pid ("/kubepods/...").
+// processCgroup returns the cgroup v2 path of host pid pid
+// ("/kubepods/..."), as the host's cgroup namespace sees it. An agent in a
+// private cgroup namespace (the default for a container on cgroup v2)
+// reads another container's cgroup relative to its own ("/../../..."):
+// that path is read again in the host's cgroup namespace (that of host
+// pid 1, the agent runs with hostPID). cgroup v2 is a prerequisite
+// (docs/operate/INSTALL.md): a host with no v2 entry is an error.
 func processCgroup(procBase string, pid int) (string, error) {
 	b, err := os.ReadFile(filepath.Join(procBase, strconv.Itoa(pid), "cgroup"))
 	if err != nil {
 		return "", err
 	}
+	cg, err := cgroupV2Entry(b, pid)
+	if err != nil || !strings.HasPrefix(cg, "/..") {
+		return cg, err
+	}
+	if b, err = readCgroupInHostNS(procBase, pid); err != nil {
+		return "", fmt.Errorf("pid %d: cgroup %s is outside the agent's cgroup namespace, and the host's cannot be read: %w", pid, cg, err)
+	}
+	if cg, err = cgroupV2Entry(b, pid); err == nil && strings.HasPrefix(cg, "/..") {
+		return "", fmt.Errorf("pid %d: cgroup %s is outside the host's cgroup namespace too", pid, cg)
+	}
+	return cg, err
+}
+
+// cgroupV2Entry is the cgroup v2 path in /proc/<pid>/cgroup content b.
+func cgroupV2Entry(b []byte, pid int) (string, error) {
 	for _, line := range strings.Split(strings.TrimSpace(string(b)), "\n") {
 		if rest, ok := strings.CutPrefix(line, "0::"); ok && rest != "" {
 			return rest, nil
 		}
 	}
 	return "", fmt.Errorf("no cgroup v2 entry for pid %d", pid)
+}
+
+// readCgroupInHostNS reads /proc/<pid>/cgroup from a thread in the cgroup
+// namespace of host pid 1: the kernel writes it relative to the reader's
+// namespace. A variable for tests.
+var readCgroupInHostNS = func(procBase string, pid int) ([]byte, error) {
+	var b []byte
+	err := enterProcNsWith(unix.Setns, procBase, 1, "cgroup", unix.CLONE_NEWCGROUP, func() error {
+		var err error
+		b, err = os.ReadFile(filepath.Join(procBase, strconv.Itoa(pid), "cgroup"))
+		return err
+	})
+	return b, err
+}
+
+// containerCgroupOf returns the cgroup v2 path of the container host pid
+// pid runs in (containerCgroup).
+func containerCgroupOf(procBase string, pid int) (string, error) {
+	cg, err := processCgroup(procBase, pid)
+	if err != nil {
+		return "", err
+	}
+	return resolveContainerCgroup(cg)
+}
+
+// resolveContainerCgroup is containerCgroup; tests that run real processes
+// outside any pod take the process's own cgroup instead.
+var resolveContainerCgroup = containerCgroup
+
+// containerCgroup returns the cgroup of the container a process in cgroup
+// cg belongs to: the child of the pod cgroup on cg's path
+// (/kubepods/<qos>/pod<uid>/<container>,
+// /kubepods.slice/kubepods-<qos>-pod<uid>.slice/<runtime>-<id>.scope, or,
+// under a systemd cgroup root such as /kubelet,
+// /kubelet.slice/kubelet-kubepods.slice/kubelet-kubepods-<qos>-pod<uid>.slice/...).
+// A process may sit in a leaf below it: cgroup v2 allows no process in a
+// cgroup that delegates controllers to its children, so an init moves
+// itself into <container>/init and its workers run in sibling leaves.
+// Every process of the container is below the container cgroup, and only
+// those: the one CRIU dumps, checks read, and a hold freezes. An error
+// when cg has no pod cgroup under a kubepods cgroup, or none below it:
+// the walk would miss processes, so the caller fails closed.
+func containerCgroup(cg string) (string, error) {
+	parts := strings.Split(strings.Trim(cg, "/"), "/")
+	underKubepods := false
+	for i, p := range parts {
+		if podCgroupName(p) {
+			if underKubepods && i+1 < len(parts) {
+				return "/" + strings.Join(parts[:i+2], "/"), nil
+			}
+			break
+		}
+		if strings.HasPrefix(p, "kubepods") || strings.Contains(p, "-kubepods") {
+			underKubepods = true
+		}
+	}
+	return "", fmt.Errorf("cgroup %s: no container cgroup below a pod cgroup under kubepods", cg)
+}
+
+// podCgroupName reports whether cgroup name c is a pod cgroup's: pod<uid>
+// (cgroupfs) or <prefix>kubepods[-<qos>]-pod<uid>.slice (systemd).
+func podCgroupName(c string) bool {
+	return strings.HasPrefix(c, "pod") || strings.Contains(c, "kubepods") && strings.Contains(c, "-pod") && strings.HasSuffix(c, ".slice")
 }
 
 // podHoldDirs returns the cgroups to freeze to hold the pod whose
@@ -149,7 +235,12 @@ func (h *podHolds) get(key string) *podHold {
 // holdPod holds the pod of container (host pid pid): it freezes the pod's
 // containers, the container itself too unless keep.
 func (a *Agent) holdPod(key string, pid int, keep bool, log *logrus.Entry) error {
-	cg, err := processCgroup(hostProcBase(), pid)
+	return a.holdPodIn(hostProcBase(), key, pid, keep, log)
+}
+
+// holdPodIn is holdPod with the host's /proc at procBase.
+func (a *Agent) holdPodIn(procBase, key string, pid int, keep bool, log *logrus.Entry) error {
+	cg, err := containerCgroupOf(procBase, pid)
 	if err != nil {
 		return err
 	}
@@ -268,7 +359,7 @@ func (a *Agent) heldTargetSince(key string) (clocks, bool) {
 var holdRegistered func(key string)
 
 // errHoldReleased refuses a hold whose capture already released it.
-var errHoldReleased = errors.New("pod hold: the capture already released this hold")
+var errHoldReleased = report.Sentinel(report.NewCode("HOLD_RELEASED"), report.Msg("pod hold: the capture already released this hold"))
 
 // releaseHold thaws every container a hold froze. A key without a hold is
 // remembered as released, so a hold arriving after it does not freeze.
@@ -460,12 +551,15 @@ func (a *Agent) recoverPodHolds(log *logrus.Entry) {
 
 // holdMember holds a member pod of capture session (the freeze handler's
 // hold phase): it finds the member's container and freezes its pod.
-func (a *Agent) holdMember(ctx context.Context, session, ns, pod, container string, keep bool) error {
+func (a *Agent) holdMember(ctx context.Context, session, ns, pod, container, uid string, keep bool) error {
 	info, err := a.runtime.FindContainerByPod(ctx, ns, pod, container)
 	if err != nil {
 		return fmt.Errorf("find container %s of %s/%s: %w", container, ns, pod, err)
 	}
 	log := a.log.WithFields(logrus.Fields{"pod": ns + "/" + pod, "session": session})
+	if uid != "" && info.Labels["io.kubernetes.pod.uid"] != uid {
+		return errSourcePodChanged
+	}
 	return a.holdPod(holdKey(session, ns, pod), int(info.PID), keep, log)
 }
 

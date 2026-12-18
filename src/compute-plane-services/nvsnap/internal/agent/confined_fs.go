@@ -47,8 +47,16 @@ func (d *confinedDir) Close() error { return d.root.Close() }
 // (its mount namespace's root): no component, dir's included, resolves
 // outside that root.
 func openWorkloadDir(procBase string, pid int, dir string) (*confinedDir, error) {
-	rootPath := path.Join(procBase, strconv.Itoa(pid), "root")
-	top, err := os.OpenRoot(rootPath)
+	procDir := path.Join(procBase, strconv.Itoa(pid))
+	rootPath := path.Join(procDir, "root")
+	pd, err := os.Open(procDir)
+	if err != nil {
+		return nil, procLookupErr(procDir, err)
+	}
+	// The process's root, through a live thread when its leader has
+	// exited: the same lookup as the restore's (openProcessRoot).
+	top, err := openProcessRoot(int(pd.Fd()), procDir, pid, 0)
+	_ = pd.Close()
 	if err != nil {
 		return nil, err
 	}
@@ -94,7 +102,7 @@ func (d *confinedDir) readFile(name string, limit int64) ([]byte, error) {
 }
 
 // readTail reads the last max bytes of name, a regular file, without
-// blocking on it.
+// blocking on it; from a line's start when it cut the file (fromLineStart).
 func (d *confinedDir) readTail(name string, maxBytes int64) ([]byte, error) {
 	f, err := d.root.OpenFile(name, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOCTTY, 0)
 	if err != nil {
@@ -109,9 +117,16 @@ func (d *confinedDir) readTail(name string, maxBytes int64) ([]byte, error) {
 		return nil, fmt.Errorf("%s: not a regular file", path.Join(d.host, name))
 	}
 	if off := st.Size() - maxBytes; off > 0 {
-		if _, err := f.Seek(off, io.SeekStart); err != nil {
+		// With the byte before the cut: fromLineStart needs it to know
+		// whether a line starts where the tail does.
+		if _, err := f.Seek(off-1, io.SeekStart); err != nil {
 			return nil, err
 		}
+		b, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+		if err != nil {
+			return nil, err
+		}
+		return fromLineStart(b), nil
 	}
 	return io.ReadAll(io.LimitReader(f, maxBytes))
 }

@@ -36,22 +36,25 @@ import (
 // TestRecoveryRecordsOutliveARootChange: a record recovery reads belongs
 // in recoveryRecords.
 var notRecoveryRecords = map[string]string{
-	".group-freeze":    "the post-dump barrier of a dump running in this agent run; criu and its hook end with the run",
-	".restore-work":    "criu's work directory of a restore running in this agent run",
-	".rails-jobs":      "rails fetch job files; startup deletes them with the rails pods of the earlier run",
-	".catalog-pending": "retries of catalog deletes for checkpoints in this directory; a root change orphans both together (restores start cold once)",
-	".diagnostics":     "logs of restored process stacks, read by people only",
-	".disk-wanted":     "the free space a capture on this directory's filesystem needs; meaningless for another filesystem",
-	".cachedir-ready":  "readiness of cachedir captures stored in this directory, data that moves with it",
-	"gpushare-pods":    "per-pod gpushare stores in this directory; the gpushare-store preflight refuses a pod whose store is elsewhere",
+	".group-freeze":     "the post-dump barrier of a dump running in this agent run; criu and its hook end with the run",
+	".restore-work":     "a v2 restore's CRIU work directory of an earlier agent; startup removes it (the work is now in the tool log)",
+	".rails-jobs":       "rails fetch job files of an earlier agent; startup deletes them with the rails pods of the earlier run",
+	".catalog-pending":  "retries of catalog deletes for checkpoints in this directory; a root change orphans both together (restores start cold once)",
+	".diagnostics":      "restored pods' stacks (py-spy) of an earlier agent; startup moves them into the tool log",
+	".disk-wanted":      "the free space a capture on this directory's filesystem needs; meaningless for another filesystem",
+	".cachedir-ready":   "readiness of cachedir captures stored in this directory, data that moves with it",
+	"gpushare-pods":     "per-pod gpushare stores in this directory; the gpushare-store preflight refuses a pod whose store is elsewhere",
+	".cachedir-staging": "cachedir fetches of this agent run, each removed when its fetch returns; one left by an earlier run is swept once stale (sweepCachedirStaging)",
+	".restored-roots":   "the restored tree's root per container, read by the restored-pod watch; without it the watch reads the pod's GPU processes instead (restoredEngineGone)",
 }
 
 // rootChangeTests drive each kind of recovery record across a checkpoint
 // root change, forward and back. A kind without one fails.
 var rootChangeTests = map[recordKind]func(*testing.T){
-	podHoldRecords: TestRollbackToTheOldRootThawsEveryHold,
-	captureMarkers: TestRecoverInterruptedSourcesAfterTheRootChanged,
-	restoreRecords: TestRestoreRecordsAfterTheRootChanged,
+	podHoldRecords:   TestRollbackToTheOldRootThawsEveryHold,
+	captureMarkers:   TestRecoverInterruptedSourcesAfterTheRootChanged,
+	restoreRecords:   TestRestoreRecordsAfterTheRootChanged,
+	hostAliasRecords: TestHostAliasRecordsAfterTheRootChanged,
 }
 
 func TestRecoveryRecordsOutliveARootChange(t *testing.T) {
@@ -65,6 +68,9 @@ func TestRecoveryRecordsOutliveARootChange(t *testing.T) {
 	fset := token.NewFileSet()
 	var files []*ast.File
 	srcs, _ := filepath.Glob("*.go")
+	if len(srcs) < 50 {
+		t.Fatalf("%d agent source files found: this check needs the package's sources (data :go_srcs under bazel)", len(srcs))
+	}
 	for _, f := range srcs {
 		if strings.HasSuffix(f, "_test.go") {
 			continue

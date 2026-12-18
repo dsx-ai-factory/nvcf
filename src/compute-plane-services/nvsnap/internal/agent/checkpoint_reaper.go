@@ -14,8 +14,8 @@ package agent
 // A checkpoint a pod on this node is restoring from or restored from is
 // kept either way, and so are the checkpoints of a capture still running
 // (its record capturing). A record abandoned before its verification
-// (verify_abandoned.go) names nothing: its namespace is gone, and it is
-// restored only there. While the checkpoint filesystem is low
+// (verify_abandoned.go) names nothing: it is not usable, its namespace
+// having ended, and it was restored only there. While the checkpoint filesystem is low
 // (capture_disk.go) the age is pressureRetireAge. A retired instance
 // capture's catalog row goes with it, through a tombstone retried within
 // a budget after the sweep (a lone capture's row is its configuration's,
@@ -43,6 +43,8 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/checkpointstore"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/toollog"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/tracing"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 )
@@ -83,7 +85,7 @@ func (a *Agent) retirableCheckpoints(ctx context.Context, pods []corev1.Pod, now
 			continue
 		}
 		capturing := r.Data["state"] == criuGroupStateCapturing
-		if !capturing && (!recordUsable(r.Data) || r.Data[groupAbandonedKey] != "") {
+		if !capturing && !recordUsable(r.Data) {
 			continue
 		}
 		for k, v := range r.Data {
@@ -185,7 +187,7 @@ func (a *Agent) retirableCachedirCaptures(ctx context.Context, pods []corev1.Pod
 	var out []string
 	for _, e := range ents {
 		id := e.Name()
-		if !e.IsDir() || !strings.HasPrefix(id, webhook.FallbackCapturePrefix) {
+		if !e.IsDir() || !strings.HasPrefix(id, webhook.FallbackCapturePrefix) || strings.HasPrefix(id, webhook.NSColdCapturePrefix) {
 			continue
 		}
 		// From when the cachedir was HOME: it may hold credentials, and is
@@ -218,6 +220,10 @@ func (a *Agent) reapCheckpoints(ctx context.Context, pods []corev1.Pod, now time
 		// counts it among what the reaper is about to free.
 		freeing = a.retireForDisk(ctx, records.Items, pods, now)
 	}
+	if a.criuRestore != nil {
+		a.criuRestore.retireAttemptRecords(ctx) // restore_claim.go
+	}
+	a.reapNSCold(ctx, pods, now) // nscold_cachedir.go
 	age := checkpointRetireAge
 	if freeing || a.checkpointDiskLow() {
 		age = pressureRetireAge
@@ -225,6 +231,7 @@ func (a *Agent) reapCheckpoints(ctx context.Context, pods []corev1.Pod, now time
 	// Local space first; the catalog retries after it, within a budget,
 	// so an unreachable nvsnap-server cannot hold up reclamation.
 	a.reapCheckpointsOlderThan(ctx, pods, now, age)
+	a.reapToolLogs(now)
 	rctx, cancel := context.WithTimeout(ctx, catalogRetryBudget)
 	defer cancel()
 	a.retryCatalogDrops(rctx, now)
@@ -245,14 +252,27 @@ func (a *Agent) reapCheckpointsOlderThan(ctx context.Context, pods []corev1.Pod,
 		a.log.WithError(err).Warn("checkpoint reaper: cannot tell the dead cachedir captures; keeping all")
 	} else {
 		for _, id := range ids {
-			if err := os.RemoveAll(filepath.Join(a.config.CheckpointDir, id)); err != nil {
+			// Judged again under the capture's lock: a capture written
+			// since it was judged is young, and of the current format.
+			dir := filepath.Join(a.config.CheckpointDir, id)
+			retired, err := a.retireCachedirCapture(id, func() bool {
+				if man, err := readCachedirManifest(dir); err == nil && man.Format != cachedirFormat {
+					return true
+				}
+				info, err := os.Stat(dir)
+				return err == nil && now.Sub(info.ModTime()) > checkpointRetireAge
+			})
+			if err != nil {
 				a.log.WithError(err).WithField("capture", id).Warn("checkpoint reaper: cannot remove the cachedir capture")
 				continue
 			}
-			_ = os.RemoveAll(a.cachedirReadyDir(id))
-			a.log.WithField("capture", id).Info("checkpoint reaper: retired a cachedir capture that is never seeded from again")
+			if retired {
+				_ = toollog.Remove(id)
+				a.log.WithField("capture", id).Info("checkpoint reaper: retired a cachedir capture that is never seeded from again")
+			}
 		}
 	}
+	a.sweepCachedirStaging(now)
 	dead, err := a.retirableCheckpoints(ctx, pods, now, age)
 	if err != nil {
 		a.log.WithError(err).Warn("checkpoint reaper: cannot tell the dead checkpoints; keeping all")
@@ -283,6 +303,10 @@ func (a *Agent) reapCheckpointsOlderThan(ctx context.Context, pods []corev1.Pod,
 		if err := os.RemoveAll(filepath.Join(a.config.CheckpointDir, id)); err != nil {
 			log.WithError(err).Warn("checkpoint reaper: cannot remove the checkpoint")
 			continue
+		}
+		// Its tool logs go with it.
+		if err := toollog.Remove(id); err != nil {
+			log.WithError(err).Warn("checkpoint reaper: cannot remove the checkpoint's tool logs")
 		}
 		log.Info("checkpoint reaper: retired a checkpoint that is never restored again")
 	}
@@ -382,13 +406,13 @@ func (a *Agent) dropCatalogRow(ctx context.Context, id string, log *logrus.Entry
 	u := fmt.Sprintf("%s/api/v1/checkpoints/%s", a.config.CatalogURL, url.PathEscape(id))
 	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, u, nil)
 	if err != nil {
-		span.RecordError(err)
+		spanNoted(span, report.SafeOf(err, codeInternal))
 		return false
 	}
 	otel.GetTextMapPropagator().Inject(ctx, propagation.HeaderCarrier(req.Header))
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
-		span.RecordError(err)
+		spanNoted(span, report.SafeOf(err, codeInternal))
 		log.WithError(err).Warn("checkpoint reaper: cannot delete the retired checkpoint's catalog row; retried on a later sweep")
 		return false
 	}
@@ -418,4 +442,22 @@ func (a *Agent) podRestoringFrom(ctx context.Context, id string) (string, error)
 		}
 	}
 	return "", nil
+}
+
+// toolLogRetain is how long the tool logs of a record no checkpoint on this
+// node names are kept (a failed capture's, a pod's, the unattributed): the
+// operator reads them on the node within it. A checkpoint's logs are kept
+// as long as it is, and go with it.
+const toolLogRetain = 7 * 24 * time.Hour
+
+// reapToolLogs removes the tool logs of records no checkpoint here names,
+// last written over toolLogRetain ago.
+func (a *Agent) reapToolLogs(now time.Time) {
+	n := toollog.Sweep(now.Add(-toolLogRetain), func(record string) bool {
+		_, err := os.Stat(filepath.Join(a.config.CheckpointDir, record))
+		return err == nil
+	})
+	if n > 0 {
+		a.log.WithField("records", n).Info("checkpoint reaper: removed old tool logs")
+	}
 }

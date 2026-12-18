@@ -125,6 +125,35 @@ agent:
   # when another pod has that address. docs/design/RESTORE-POD-ADDRESS.md.
   restoreCapturedAddress: false
 
+  # Namespace capture v2 (docs/design/NAMESPACE-CAPTURE-V2.md): how nvsnap
+  # captures and restores a function's namespace, as one unit, every
+  # member pod by slot, whatever its controller. Always on; these tune it.
+  namespaceCapture:
+    # Override: label selector of the Services that front a function; the
+    # pods they select are its edge, the only pods held out of service
+    # until the capture. Empty: the edge is the Service the NVCF worker
+    # health-checks (HELM_CHART_INFERENCE_SERVICE_NAME or
+    # INFERENCE_SERVICE_NAME), or the worker's own pod when it names none.
+    edgeServiceSelector: ""
+    # Label selector of pods left out of a capture, besides the
+    # nvsnap.io/exclude=true label and the platform's own pods.
+    excludeSelector: ""
+    # Pod labels that carry a pod's index under its controller, first
+    # match wins. Empty: the built-in list.
+    indexLabelKeys: []
+    # How long every member must have been ready before the capture
+    # (empty: 60s), and how long a restore waits, with no placeholder
+    # advancing, for every slot's pod before the namespace starts cold
+    # (empty: 10m; transientWait bounds the whole wait).
+    warmFor: ""
+    restoreWait: ""
+    # How long a namespace held for its capture stays held after a refusal
+    # that clears on its own (an agent rollout in progress, a member still
+    # coming up, a record being written), counted from when it could first
+    # be captured; past it the namespace is released and serves cold
+    # (empty: 30m). Also the longest a restore waits for its placeholders.
+    transientWait: ""
+
   # Identity restore (docs/design/IDENTITY-RESTORE.md). A Dynamo worker that
   # registers in an etcd shared with other workers (several workers behind
   # one frontend) is refused capture today. With this on, it is captured
@@ -258,8 +287,9 @@ agent:
   # Restore replays the env stamped in each capture's manifest (the SoT),
   # so edits only affect FUTURE captures. Mirrors the agent's built-in
   # default; an unreadable/empty file falls back to that default.
-  # Only compile caches point into {cache}; the agent drops HOME and any
-  # other name pointed there, as the cache is seeded into other namespaces.
+  # Both subtrees are shared. Only compile caches belong in {cache}.
+  # Use known cache and model names (HF_HOME, NIM_CACHE_PATH, MODEL_PATH)
+  # in {model}. The agent drops unknown names pointing into either tree.
   cacheEnvTemplate: |
     TORCHINDUCTOR_CACHE_DIR={cache}/torchinductor
     TRITON_CACHE_DIR={cache}/.triton/cache
@@ -315,6 +345,11 @@ agent:
     # is no AppVersion fallback (see _helpers.tpl) — empty tag fails
     # the chart render with a clear error rather than templating a
     # known-broken image ref.
+    # The chart always passes --tool-log-dir (and --rails-jobs-dir with
+    # rails on): set this to a build from the change that adds them, or
+    # later. The default below predates them, and an agent without a flag
+    # exits at start (crash loop on every node). Releases pin the
+    # qualified tag here.
     tag: "v0.2.70-rminject1"
     pullPolicy: Always
 
@@ -403,7 +438,8 @@ agent:
 
   hostPaths:
     # nvsnap data directories. Empty = derived from agent.dataRoot
-    # (<dataRoot>/checkpoints, /cache, /staging, /overlays, /models). Set one
+    # (<dataRoot>/checkpoints, /cache, /staging, /overlays, /models,
+    # /tool-logs, /rails-jobs). Set one
     # only to keep an existing cluster's path; one under /var/lib/containerd,
     # /var/lib/containers or containerdStorage fails the render, and one on
     # the image filesystem of a node stops the agent becoming ready (see
@@ -417,6 +453,16 @@ agent:
     # overlayfs needs an upperdir on a filesystem with d_type support; the
     # kubelet volume (ext4 or xfs) qualifies.
     nvsnapOverlays: ""
+    # Tool logs: what a failed tool (CRIU, gpushare, ...) printed, kept on
+    # the node for an operator to read (docs/operate/RUNBOOK.md, "Reading a tool
+    # log"). A directory of its own: never one under checkpoints, which the
+    # node's rails serve exports and the L2 tier copies off the node.
+    toolLogs: ""
+    # Rails jobs (agent.rails.enabled): what the node's rails fetches print,
+    # kept on the node; mounted by the agent and the rails pod alone. A
+    # directory of its own: never one under or around the checkpoints, a
+    # served directory, or the tool logs. Empty = <dataRoot>/rails-jobs.
+    railsJobs: ""
     # Container runtime paths, not nvsnap data: the runtime socket, and the
     # runtime's image storage, which the agent reads and which its data must
     # never share a filesystem with (/var/lib/containers/storage on CRI-O).

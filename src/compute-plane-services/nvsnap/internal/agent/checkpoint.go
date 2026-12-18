@@ -34,10 +34,11 @@ import (
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/checkpointstore"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/hostlibs"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/toollog"
 
 	"github.com/sirupsen/logrus"
 	"go.opentelemetry.io/otel/attribute"
-	"go.opentelemetry.io/otel/codes"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/containerd"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/criu/mountinfo"
@@ -102,7 +103,7 @@ func countDistinctGPUDevices(pids []int, log *logrus.Entry) int {
 }
 
 // errNoNvidiaSMI: the node has no nvidia-smi, so no GPU to query.
-var errNoNvidiaSMI = errors.New("no nvidia-smi on this node")
+var errNoNvidiaSMI = report.Sentinel(report.NewCode("NO_NVIDIA_SMI"), report.Msg("no nvidia-smi on this node"))
 
 // nvidiaSMIRoots are the filesystem roots, seen from the agent, that may
 // hold the node's nvidia-smi, with its path in each: the driver
@@ -311,8 +312,13 @@ func parseSkippedResources(dumpLogPath string) (*SkippedResources, error) {
 	return skipped, nil
 }
 
+var errSourcePodChanged = errors.New("source pod UID changed or missing before checkpoint")
+
 // CheckpointRequest is the request to checkpoint a container
 type CheckpointRequest struct {
+	// SourcePodUID binds a controller's discovery and the group driver's
+	// cleanup to the container selected on the member node.
+	SourcePodUID  string `json:"sourcePodUid,omitempty"`
 	Namespace     string `json:"namespace"`
 	PodName       string `json:"podName"`
 	ContainerName string `json:"containerName,omitempty"`
@@ -362,16 +368,18 @@ type CheckpointRequest struct {
 	// GroupFreeze makes the member wait at its group's freeze point
 	// (group_freeze.go) before its dump, so the group stops together.
 	GroupFreeze bool `json:"groupFreeze,omitempty"`
+	// KeepPeers, when set, are the addresses of a namespace capture's
+	// members (pod IPs and the cluster IPs of Services that lead only to
+	// members): once the member is released from its freeze point, every
+	// pod held, every TCP connection of its network namespace to any other
+	// peer is destroyed before the dump, so the restore does not bring
+	// back a connection whose peer has no state for it. Loopback is kept.
+	KeepPeers []string `json:"keepPeers,omitempty"`
 
 	// CaptureID names one instance capture (criu_group.go): the checkpoint
 	// gets an identity of its own instead of the content hash, which
 	// several captures of one configuration share.
 	CaptureID string `json:"captureId,omitempty"`
-
-	// VolumeUse asks for the mounts the dumped processes use
-	// (CheckpointResult.UsedMounts), for a group capture's decision on the
-	// setup its placeholders skip (webhook/unused_volumes.go).
-	VolumeUse bool `json:"volumeUse,omitempty"`
 
 	// ResetPeersOutside, when set, holds the pod addresses of the captured
 	// group: after a dump that kills the source, its connections to any
@@ -390,15 +398,18 @@ type CheckpointRequest struct {
 
 // CheckpointResult is the result of a checkpoint operation
 type CheckpointResult struct {
-	CheckpointID   string    `json:"checkpointId"`
-	CheckpointPath string    `json:"checkpointPath"`
-	CheckpointRef  string    `json:"checkpointRef"` // containerd image reference
-	CheckpointSize int64     `json:"checkpointSize"`
-	ContainerID    string    `json:"containerID"`
-	OriginalImage  string    `json:"originalImage"`
-	GPUPID         int       `json:"gpuPid"`
-	Duration       float64   `json:"durationSeconds"`
-	Timestamp      time.Time `json:"timestamp"`
+	CheckpointID   string `json:"checkpointId"`
+	CheckpointPath string `json:"checkpointPath"`
+	CheckpointRef  string `json:"checkpointRef"` // containerd image reference
+	CheckpointSize int64  `json:"checkpointSize"`
+	ContainerID    string `json:"containerID"`
+	// ContainerName is the container dumped: the one asked for, or the
+	// one the runtime found when none was named.
+	ContainerName string    `json:"containerName,omitempty"`
+	OriginalImage string    `json:"originalImage"`
+	GPUPID        int       `json:"gpuPid"`
+	Duration      float64   `json:"durationSeconds"`
+	Timestamp     time.Time `json:"timestamp"`
 
 	// Hash is the content-addressed identity computed from
 	// CatalogInfo (image digest + model + engine flags + driver +
@@ -431,10 +442,6 @@ type CheckpointResult struct {
 	// checkpointstore.HashInput).
 	CatalogInfo *CatalogInfo `json:"catalogInfo,omitempty"`
 
-	// UsedMounts are the mountpoints of the mounts the dumped processes
-	// use (volume_uses.go), when the request asked (VolumeUse): nil when
-	// not known, empty for none.
-	UsedMounts *[]string `json:"usedMounts,omitempty"`
 	// IdentityChecked: the request's IdentityCheck passed under the
 	// freeze. An agent that predates it leaves it false, and the capture
 	// fails rather than record an identity nobody checked.
@@ -443,6 +450,12 @@ type CheckpointResult struct {
 	// copy into the checkpoint (captureReplayMounts), whose contents a
 	// restore does not bring back.
 	LargeEmptyDirs []string `json:"largeEmptyDirs,omitempty"`
+	// HostNames are the pod's own names at the capture
+	// (CheckpointMetadata.SourceHostNames): a namespace capture judges
+	// from them whether a restore elsewhere can point the names its
+	// members reach each other by at the new pods
+	// (nscapture.DecideNamespace).
+	HostNames []string `json:"hostNames,omitempty"`
 }
 
 // SkippedResources tracks resources that were intentionally skipped during dump.
@@ -529,6 +542,10 @@ type CheckpointMetadata struct {
 
 	// Network identity for restore compatibility (v1.2+)
 	SourcePodIP string `json:"source_pod_ip,omitempty"`
+	// SourceHostNames are the pod's own DNS names at capture (kubelet's
+	// /etc/hosts line for SourcePodIP); a group restore points them at the
+	// new pods (restore_hostnames.go).
+	SourceHostNames []string `json:"source_host_names,omitempty"`
 
 	// Pipe IDs for stdout/stderr (v1.3+) - needed for InheritFd restore
 	StdoutPipeID string `json:"stdout_pipe_id,omitempty"` // e.g., "pipe:[12345]"
@@ -657,15 +674,20 @@ func (a *Agent) Checkpoint(ctx context.Context, req CheckpointRequest) (_ *Check
 	case req.ContainerName != "":
 		containerInfo, err = a.runtime.FindContainerByName(ctx, req.ContainerName)
 	default:
-		discoverSpan.SetStatus(codes.Error, "missing pod/container identifier")
+		spanFailed(discoverSpan, report.Msg("missing pod/container identifier"))
 		discoverSpan.End()
 		return nil, fmt.Errorf("podName or containerId/containerName required for checkpoint")
 	}
 	if err != nil {
-		discoverSpan.RecordError(err)
-		discoverSpan.SetStatus(codes.Error, "container not found")
+		spanFailed(discoverSpan, report.Join(report.Msg("container not found"), report.SafeOf(err, codeInternal)))
 		discoverSpan.End()
 		return nil, fmt.Errorf("failed to find container: %w", err)
+	}
+	sourceUID := containerInfo.Labels["io.kubernetes.pod.uid"]
+	if (req.SourcePodUID != "" && sourceUID != req.SourcePodUID) ||
+		(req.PodName != "" && a.kubeClient != nil && sourceUID == "") {
+		discoverSpan.End()
+		return nil, errSourcePodChanged
 	}
 	if _, busy := a.capturing.LoadOrStore(containerInfo.ID, struct{}{}); busy {
 		return nil, fmt.Errorf("%w: container %s", ErrCaptureInProgress, containerInfo.ID)
@@ -736,6 +758,18 @@ func (a *Agent) Checkpoint(ctx context.Context, req CheckpointRequest) (_ *Check
 		}
 	}
 
+	// Refused before anything is frozen or closed (the external TCP close
+	// below destroys the workload's connections): CRIU cannot dump a
+	// process whose main thread exited while its other threads run. After
+	// the rootfs redirect, which does not run CRIU.
+	pids, perr := containerPIDs(hostProcBase(), int(containerInfo.PID))
+	if perr != nil {
+		return nil, fmt.Errorf("cannot list the container's processes to check them for CRIU: %w", perr)
+	}
+	if pid := mainThreadExited(hostProcBase(), pids); pid != 0 {
+		return nil, fmt.Errorf("process %d: %s", pid, mainThreadExitedText)
+	}
+
 	// Step 2: Find GPU processes
 	_, gpuDiscoverSpan := tracing.Tracer().Start(ctx, "checkpoint.discover_gpu_pids")
 	var gpuPIDs []int
@@ -746,7 +780,7 @@ func (a *Agent) Checkpoint(ctx context.Context, req CheckpointRequest) (_ *Check
 	} else {
 		gpuPIDs, err = a.cuda.FindAllGPUPIDsForContainer(ctx, int(containerInfo.PID))
 		if err != nil {
-			gpuDiscoverSpan.RecordError(err)
+			spanNoted(gpuDiscoverSpan, report.SafeOf(err, codeInternal))
 			gpuDiscoverSpan.SetAttributes(attribute.String("nvsnap.cuda.state", "no-gpu"))
 			log.WithError(err).Warn("No GPU processes found, continuing without GPU checkpoint")
 		} else {
@@ -821,6 +855,9 @@ func (a *Agent) Checkpoint(ctx context.Context, req CheckpointRequest) (_ *Check
 
 	checkpointID := buildCheckpointID(catalog, time.Now())
 	checkpointDir := filepath.Join(a.config.CheckpointDir, checkpointID)
+	// The tool logs of the capture go with its checkpoint (the reaper
+	// removes them with it, or once old when the capture failed).
+	ctx = toollog.WithRecord(ctx, checkpointID)
 	if mkErr := os.MkdirAll(checkpointDir, 0o755); mkErr != nil {
 		return nil, fmt.Errorf("failed to create checkpoint dir: %w", mkErr)
 	}
@@ -828,7 +865,7 @@ func (a *Agent) Checkpoint(ctx context.Context, req CheckpointRequest) (_ *Check
 		// A failed capture leaves nothing a restore could use; its logs are
 		// kept to say why.
 		if retErr != nil {
-			retErr = keepFailedCapture(a.config.CheckpointDir, checkpointDir, retErr, log)
+			retErr = keepFailedCapture(checkpointDir, retErr, log)
 			if err := os.RemoveAll(checkpointDir); err != nil {
 				log.WithError(err).WithField("dir", checkpointDir).Warn("cannot remove the failed capture's directory")
 			}
@@ -855,8 +892,14 @@ func (a *Agent) Checkpoint(ctx context.Context, req CheckpointRequest) (_ *Check
 		// member without one would leave its peers' connections unmapped.
 		return nil, fmt.Errorf("gpushare: fabric session %s: cannot determine the pod IP of %s/%s", req.GPUShareFabricSession, req.Namespace, req.PodName)
 	}
+	// The pod's own DNS names (restore_hostnames.go), read while the
+	// process is alive, for a group restore to point at the new pods.
+	hostNames, err := captureHostNames(hostNamesProcBase(), int(containerInfo.PID), podIP, req, log)
+	if err != nil {
+		return nil, err
+	}
 	if podIP != "" {
-		log.WithField("podIP", podIP).Info("Captured pod IP for restore compatibility")
+		log.WithFields(logrus.Fields{"podIP": podIP, "hostNames": hostNames}).Info("Captured pod IP for restore compatibility")
 	} else {
 		log.Warn("Could not determine pod IP - loopback alias won't be set on restore")
 	}
@@ -911,7 +954,7 @@ func (a *Agent) Checkpoint(ctx context.Context, req CheckpointRequest) (_ *Check
 	// TCPStore at the dump-time pod IP) stays captured and restores
 	// fine via the loopback alias. The workload reconnects after
 	// restore exactly as it would after any pod restart.
-	if destroyed, err := closeExternalTCPInNS(int(containerInfo.PID), log); err != nil {
+	if destroyed, err := closeExternalTCP(int(containerInfo.PID), log); err != nil {
 		log.WithError(err).Warn("Pre-checkpoint external-TCP close failed; continuing — restore may abort with EADDRNOTAVAIL if external peers were captured")
 	} else if destroyed > 0 {
 		log.WithField("count", destroyed).Info("Dropped external TCP_ESTABLISHED pre-checkpoint (nvsnap#187)")
@@ -947,8 +990,15 @@ func (a *Agent) Checkpoint(ctx context.Context, req CheckpointRequest) (_ *Check
 		// the member's capture, whatever its outcome.
 		defer a.releaseHold(holdKey(session, req.Namespace, req.PodName), log)
 		key := holdKey(session, req.Namespace, req.PodName)
+		pid := int(containerInfo.PID)
 		dopts.Freeze = func(ctx context.Context) error {
-			return a.awaitGroupFreeze(ctx, session, req.Namespace, req.PodName, log)
+			if err := a.awaitGroupFreeze(ctx, session, req.Namespace, req.PodName, log); err != nil {
+				return err
+			}
+			// After the hold, before the dump: a client cannot reconnect
+			// before the freeze, and the dump saves the socket closed.
+			closeNonMemberTCP(pid, req.KeepPeers, log)
+			return nil
 		}
 		// A held companion's container is frozen: a dump from outside
 		// seizes it frozen; one from inside thaws it first. Either hook runs
@@ -972,18 +1022,10 @@ func (a *Agent) Checkpoint(ctx context.Context, req CheckpointRequest) (_ *Check
 	gpushareInfo, err := a.dumpV2(ctx, containerInfo, checkpointDir, dopts, log)
 	times.add("dump", time.Since(dumpStart))
 	if err != nil {
-		criuSpan.RecordError(err)
-		criuSpan.SetStatus(codes.Error, "CRIU dump failed (criu-v2)")
+		spanFailed(criuSpan, report.Join(report.Msg("CRIU dump failed (criu-v2)"), report.SafeOf(err, codeInternal)))
 		criuSpan.End()
-		// A rank of a group capture is one engine with its peers: the
-		// group's driver replaces the whole instance.
-		if sourceMustBeReplaced(err) && a.kubeClient != nil && req.GPUShareGroupSize == 0 {
-			// Its controller replaces it with a pod that serves.
-			log.WithError(err).Error("the capture left the workload unusable; deleting its pod")
-			if derr := a.deletePodRetrying(context.WithoutCancel(ctx), req.Namespace, req.PodName, ""); derr != nil {
-				log.WithError(derr).Error("cannot delete the unusable workload's pod")
-			}
-		}
+		// dumpV2 handles a failed rollback against the captured UID
+		// before retiring the marker, even if this reply never arrives.
 		return nil, fmt.Errorf("CRIU dump failed (criu-v2): %w", err)
 	}
 	criuSpan.End()
@@ -1033,21 +1075,22 @@ func (a *Agent) Checkpoint(ctx context.Context, req CheckpointRequest) (_ *Check
 
 	// Step 10: Save enhanced metadata
 	metadata := CheckpointMetadata{
-		Version:        "1.4",
-		ID:             checkpointID,
-		CreatedAt:      time.Now(),
-		PodName:        identifier,
-		PodNamespace:   checkpointNs,
-		NodeName:       a.config.NodeName,
-		ContainerName:  containerInfo.Name,
-		ContainerID:    containerInfo.ID,
-		ContainerImage: containerInfo.Image,
-		ContainerPID:   containerInfo.PID,
-		RootFS:         containerInfo.RootFS,
-		PodLabels:      containerInfo.Labels,
-		SourcePodIP:    podIP,
-		GPUShareGroup:  gpushareGroupInfo(req),
-		Skipped:        skippedResources,
+		Version:         "1.4",
+		ID:              checkpointID,
+		CreatedAt:       time.Now(),
+		PodName:         identifier,
+		PodNamespace:    checkpointNs,
+		NodeName:        a.config.NodeName,
+		ContainerName:   containerInfo.Name,
+		ContainerID:     containerInfo.ID,
+		ContainerImage:  containerInfo.Image,
+		ContainerPID:    containerInfo.PID,
+		RootFS:          containerInfo.RootFS,
+		PodLabels:       containerInfo.Labels,
+		SourcePodIP:     podIP,
+		SourceHostNames: hostNames,
+		GPUShareGroup:   gpushareGroupInfo(req),
+		Skipped:         skippedResources,
 		CUDA: &CUDACheckpointInfo{
 			// criu-v2: cuda_plugin locks, checkpoints and (leave-running) resumes
 			// every GPU process during the in-namespace dump.
@@ -1093,8 +1136,7 @@ func (a *Agent) Checkpoint(ctx context.Context, req CheckpointRequest) (_ *Check
 	metadataBytes, _ := json.MarshalIndent(metadata, "", "  ")
 	metadataPath := filepath.Join(checkpointDir, "metadata.json")
 	if err := os.WriteFile(metadataPath, metadataBytes, 0o644); err != nil {
-		metaSpan.RecordError(err)
-		metaSpan.SetStatus(codes.Error, "write metadata")
+		spanFailed(metaSpan, report.Join(report.Msg("write metadata"), report.SafeOf(err, codeInternal)))
 		metaSpan.End()
 		return nil, fmt.Errorf("failed to write metadata: %w", err)
 	}
@@ -1122,8 +1164,7 @@ func (a *Agent) Checkpoint(ctx context.Context, req CheckpointRequest) (_ *Check
 	_, validateSpan := tracing.Tracer().Start(ctx, "checkpoint.validate")
 	if _, err := os.Stat(filepath.Join(checkpointDir, "stream.lz4")); os.IsNotExist(err) {
 		if err := validateCheckpoint(checkpointDir, false /* GPU images are validated by cuda_plugin during the in-ns dump */, log); err != nil {
-			validateSpan.RecordError(err)
-			validateSpan.SetStatus(codes.Error, "validation failed")
+			spanFailed(validateSpan, report.Join(report.Msg("validation failed"), report.SafeOf(err, codeInternal)))
 			validateSpan.End()
 			return nil, fmt.Errorf("checkpoint validation failed: %w", err)
 		}
@@ -1147,6 +1188,7 @@ func (a *Agent) Checkpoint(ctx context.Context, req CheckpointRequest) (_ *Check
 		CheckpointRef:   "", // Direct CRIU checkpoint, no containerd image
 		CheckpointSize:  checkpointSize,
 		ContainerID:     containerInfo.ID,
+		ContainerName:   containerInfo.Name,
 		OriginalImage:   containerInfo.Image,
 		GPUPID:          gpuPID,
 		Duration:        duration,
@@ -1155,18 +1197,11 @@ func (a *Agent) Checkpoint(ctx context.Context, req CheckpointRequest) (_ *Check
 		CatalogInfo:     &catalog,
 		LargeEmptyDirs:  largeEmptyDirs,
 		IdentityChecked: identityChecked,
+		HostNames:       hostNames,
 		// The reset of the source's outside connections was asked and
 		// done (beginPeerReset): an agent too old to know the request
 		// leaves this false, and the capture's driver fails the capture.
 		PeersReset: len(req.ResetPeersOutside) > 0 && !req.LeaveRunning && a.identityEnabled(),
-	}
-	if req.VolumeUse {
-		if used, uerr := dumpUsedMounts(checkpointDir); uerr != nil {
-			log.WithError(uerr).Warn("Cannot tell which mounts the dumped processes use; the group's restores run all their setup")
-		} else {
-			result.UsedMounts = &used
-			log.WithFields(logrus.Fields{"usedMounts": used, "largeEmptyDirs": largeEmptyDirs}).Info("Mounts the dumped processes use")
-		}
 	}
 
 	// Phase 5d: removed the legacy promoteCheckpointToBackend call. The
@@ -1575,7 +1610,7 @@ func (a *Agent) captureReplayMounts(ctx context.Context, containerInfo *containe
 	mountsDir := filepath.Join(checkpointDir, "mounts")
 	mis, miErr := mountinfo.ParseMountinfo(mountinfo.ProcMountinfoPath(int(containerInfo.PID)))
 	if miErr != nil {
-		replaySpan.RecordError(miErr)
+		spanNoted(replaySpan, report.SafeOf(miErr, codeInternal))
 		log.WithError(miErr).Warn("Failed to parse mountinfo for replay-mount snapshot")
 	}
 	emptyDirMax := ReplayEmptyDirMaxBytes()
@@ -1663,7 +1698,7 @@ func (a *Agent) mirrorRootfsDiff(ctx context.Context, checkpointDir, sourceUpper
 	// a restore replays it over what the agent stages for itself.
 	diffExcludes := append(append([]string{}, sourceMountPoints...), v2BinDirInContainer, v2ImagesDirInContainer)
 	if err := archiveOverlayDir(sourceUpperdir, diffDst, diffExcludes, rootfsDiffExcludeGlobs(), log); err != nil {
-		mirrorSpan.RecordError(err)
+		spanNoted(mirrorSpan, report.SafeOf(err, codeInternal))
 		return fmt.Errorf("archive the container's overlay upperdir: %w", err)
 	}
 	if fi, _ := os.Stat(diffDst); fi != nil {
