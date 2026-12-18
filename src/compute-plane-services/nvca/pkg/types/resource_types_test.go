@@ -21,6 +21,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -400,22 +401,8 @@ func TestToRegistration(t *testing.T) {
 					Storage:       "85Gi",
 					NodeType:      RegistrationInstanceTypeNodeTypeSingle,
 				},
-				{
-					Name:          "ON-PREM.GPU.A100_1x",
-					Value:         "ON-PREM.GPU.A100",
-					Description:   "Desc",
-					Default:       false,
-					CPUCores:      2,
-					CPU:           "2",
-					SystemMemory:  "2Gi",
-					GPUCount:      1,
-					GPUMemory:     "80Gi",
-					CPUArch:       "amd64",
-					OS:            "Linux",
-					DriverVersion: "525.2.02",
-					Storage:       "512Gi",
-					NodeType:      RegistrationInstanceTypeNodeTypeSingle,
-				},
+				// The 1-GPU A100-80GB node publishes ON-PREM.GPU.A100_1x too. Only the entry
+				// derived from the 6-GPU node is registered, so the name appears once.
 				{
 					Name:          "ON-PREM.GPU.A100_2x",
 					Value:         "ON-PREM.GPU.A100",
@@ -2000,4 +1987,441 @@ func TestBackendGPUsInstanceTypesRemovedByOverhead(t *testing.T) {
 			assert.Equal(t, tc.wantCPUs, cpus)
 		})
 	}
+}
+
+func TestBackendGPUsToRegistrationSharedInstanceTypeNames(t *testing.T) {
+	const (
+		name   InstanceName = "NCP.GPU.A100"
+		sxm                 = "NVIDIA-A100-SXM4-80GB"
+		pcie                = "NVIDIA-A100-80GB-PCIe"
+		shared              = "NVIDIA-A100-SXM4-80GB-SHARED"
+	)
+	shape := func(fullName, cpu, mem string, gpuCount, nodeCount uint64) InstanceType {
+		return InstanceType{
+			Name:            name,
+			FullName:        fullName,
+			Description:     fullName,
+			CPU:             resource.MustParse(cpu),
+			SystemMemory:    resource.MustParse(mem),
+			GPUCount:        gpuCount,
+			GPUMemoryPerGPU: resource.MustParse("81920Mi"),
+			Storage:         resource.MustParse("1Ti"),
+			NodeCount:       nodeCount,
+		}
+	}
+	type want struct {
+		name, cpu, product string
+	}
+
+	cases := []struct {
+		name          string
+		instanceTypes []InstanceType
+		multiNode     bool
+		want          []want
+	}{
+		{
+			// Two board SKUs of one GPU model: before the fix both registered A100_1x and A100_2x.
+			name: "SXM and PCIe boards register each name once, shaped by the larger node",
+			instanceTypes: []InstanceType{
+				shape(pcie, "24", "62Gi", 2, 1),
+				shape(sxm, "64", "1Ti", 8, 1),
+			},
+			want: []want{
+				{"NCP.GPU.A100_1x", "8", sxm},
+				{"NCP.GPU.A100_2x", "16", sxm},
+				{"NCP.GPU.A100_4x", "32", sxm},
+				{"NCP.GPU.A100_8x", "64", sxm},
+			},
+		},
+		{
+			// ParseGPUName strips "-SHARED", so time-sliced nodes collide with exclusive ones.
+			// Nodes with equal GPU count and memory merge into one entry during discovery,
+			// so the collision needs different GPU counts.
+			name: "time-sliced and exclusive nodes of one GPU register each name once",
+			instanceTypes: []InstanceType{
+				shape(shared, "32", "256Gi", 4, 1),
+				shape(sxm, "16", "128Gi", 2, 1),
+			},
+			want: []want{
+				{"NCP.GPU.A100_1x", "8", shared},
+				{"NCP.GPU.A100_2x", "16", shared},
+				{"NCP.GPU.A100_4x", "32", shared},
+			},
+		},
+		{
+			// Multi-node shapes of the smaller SKU have names of their own and stay registered,
+			// exactly as before the fix; only the repeated single-node names are dropped.
+			name: "mixed boards with multi-node keep unique multi-node names",
+			instanceTypes: []InstanceType{
+				shape(pcie, "24", "62Gi", 2, 2),
+				shape(sxm, "64", "1Ti", 8, 2),
+			},
+			multiNode: true,
+			want: []want{
+				{"NCP.GPU.A100_1x", "8", sxm},
+				{"NCP.GPU.A100_2x", "16", sxm},
+				{"NCP.GPU.A100_2x.x2", "48", pcie + ", 2 nodes"},
+				{"NCP.GPU.A100_4x", "32", sxm},
+				{"NCP.GPU.A100_8x", "64", sxm},
+				{"NCP.GPU.A100_8x.x2", "128", sxm + ", 2 nodes"},
+			},
+		},
+		{
+			// Same product, one node with a failed GPU: unchanged behavior. The 7-GPU node adds
+			// only its own full-node size, and no multi-node shapes are built from a smaller node
+			// whose full size was already registered.
+			name: "same product with a degraded node is unchanged",
+			instanceTypes: []InstanceType{
+				shape(sxm, "56", "896Gi", 7, 1),
+				shape(sxm, "32", "512Gi", 4, 2),
+				shape(sxm, "64", "1Ti", 8, 2),
+			},
+			multiNode: true,
+			want: []want{
+				{"NCP.GPU.A100_1x", "8", sxm},
+				{"NCP.GPU.A100_2x", "16", sxm},
+				{"NCP.GPU.A100_4x", "32", sxm},
+				{"NCP.GPU.A100_7x", "56", sxm},
+				{"NCP.GPU.A100_8x", "64", sxm},
+				{"NCP.GPU.A100_8x.x2", "128", sxm + ", 2 nodes"},
+			},
+		},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			// The registered set must not depend on the order nodes were listed in.
+			orders := [][]InstanceType{
+				append([]InstanceType(nil), c.instanceTypes...),
+				reversedInstanceTypes(c.instanceTypes),
+			}
+			for _, its := range orders {
+				bgs := BackendGPUs{{Name: "A100", InstanceTypes: its}}
+				rgs := bgs.ToRegistration(c.multiNode, corev1.ResourceList{})
+				require.Len(t, rgs, 1)
+
+				got := make([]want, 0, len(rgs[0].InstanceTypes))
+				for _, it := range rgs[0].InstanceTypes {
+					got = append(got, want{it.Name, it.CPU, it.Description})
+				}
+				assert.Equal(t, c.want, got)
+				require.NotEmpty(t, rgs[0].InstanceTypes)
+				assert.True(t, rgs[0].InstanceTypes[0].Default, "first instance type is the default")
+			}
+		})
+	}
+}
+
+// Node groups with equal GPU counts must register what they registered before deduplication
+// was added, so an upgrade neither removes an instance type nor changes the shape of one. ICMS
+// rejects a registration that removes an instance type with active instances. The expected
+// values are the output of the code before deduplication, which keeps these names unique.
+// The registration sort depends on input order, so the input is in discovery order.
+func TestBackendGPUsToRegistrationEqualGPUCountsKeepRegisteredShapes(t *testing.T) {
+	const name InstanceName = "NCP.GPU.A100"
+	shape := func(fullName, gpuMem, cpu string, nodeCount uint64) InstanceType {
+		return InstanceType{
+			Name:            name,
+			FullName:        fullName,
+			Description:     fullName,
+			CPU:             resource.MustParse(cpu),
+			SystemMemory:    resource.MustParse("512Gi"),
+			GPUCount:        8,
+			GPUMemoryPerGPU: resource.MustParse(gpuMem),
+			Storage:         resource.MustParse("1Ti"),
+			NodeCount:       nodeCount,
+		}
+	}
+	type entry struct{ name, gpuMem, cpu string }
+
+	cases := []struct {
+		name          string
+		instanceTypes []InstanceType
+		want          []entry
+	}{
+		{
+			// Three labeled nodes and one without the GPU memory label (memory 0). Only the
+			// first group of a product builds multi-node shapes, so the labeled group must
+			// come first or the .x2 and .x3 instance types disappear.
+			name: "node missing the GPU memory label",
+			instanceTypes: []InstanceType{
+				shape("NVIDIA-A100-SXM4-80GB", "0", "16", 1),
+				shape("NVIDIA-A100-SXM4-80GB", "80Gi", "96", 3),
+			},
+			want: []entry{
+				{"NCP.GPU.A100_1x", "80Gi", "12"},
+				{"NCP.GPU.A100_2x", "160Gi", "24"},
+				{"NCP.GPU.A100_4x", "320Gi", "48"},
+				{"NCP.GPU.A100_8x", "640Gi", "96"},
+				{"NCP.GPU.A100_8x.x2", "1280Gi", "192"},
+				{"NCP.GPU.A100_8x.x3", "1920Gi", "288"},
+			},
+		},
+		{
+			// Two products, both multi-node. The .x2 name was never duplicated, and its shape
+			// must stay the one from the 80GB group.
+			name: "two products with equal GPU counts",
+			instanceTypes: []InstanceType{
+				shape("NVIDIA-A100-PCIE-40GB", "40Gi", "64", 2),
+				shape("NVIDIA-A100-SXM4-80GB", "80Gi", "128", 2),
+			},
+			want: []entry{
+				{"NCP.GPU.A100_1x", "80Gi", "16"},
+				{"NCP.GPU.A100_2x", "160Gi", "32"},
+				{"NCP.GPU.A100_4x", "320Gi", "64"},
+				{"NCP.GPU.A100_8x", "640Gi", "128"},
+				{"NCP.GPU.A100_8x.x2", "1280Gi", "256"},
+			},
+		},
+		{
+			// Two groups of one product whose GPU memory labels differ sort ahead of another
+			// product. The second group of the product must not take the .x2 shape that the
+			// other product registered.
+			name: "same product with two GPU memory values and another product",
+			instanceTypes: []InstanceType{
+				shape("NVIDIA-A100-PCIE-40GB", "40Gi", "64", 2),
+				shape("NVIDIA-A100-SXM4-80GB", "80Gi", "128", 2),
+				shape("NVIDIA-A100-SXM4-80GB", "81559Mi", "96", 1),
+			},
+			want: []entry{
+				{"NCP.GPU.A100_1x", "79Gi", "12"},
+				{"NCP.GPU.A100_2x", "159Gi", "24"},
+				{"NCP.GPU.A100_4x", "318Gi", "48"},
+				{"NCP.GPU.A100_8x", "637Gi", "96"},
+				{"NCP.GPU.A100_8x.x2", "640Gi", "128"},
+			},
+		},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			its := inDiscoveryOrder(c.instanceTypes)
+			rgs := BackendGPUs{{Name: "A100", InstanceTypes: its}}.ToRegistration(true, corev1.ResourceList{})
+			require.Len(t, rgs, 1)
+			var got []entry
+			for _, it := range rgs[0].InstanceTypes {
+				got = append(got, entry{it.Name, it.GPUMemory, it.CPU})
+			}
+			assert.Equal(t, c.want, got)
+		})
+	}
+}
+
+// With legacy instance type labels, nodes of one product and GPU count can carry different
+// instance type names. Only the group that the registration sort puts first registers, so the
+// registration must keep the same sort: a different order registers other names, and ICMS
+// rejects a registration that removes an instance type with active instances. Above 12 groups
+// the order comes from the sort implementation rather than a simple rule. The expected values
+// are the output of the code before deduplication, with the input in discovery order.
+func TestBackendGPUsToRegistrationLegacyInstanceTypeNames(t *testing.T) {
+	gpuMem := map[string]string{
+		"NVIDIA-A100-SXM4-80GB": "80Gi",
+		"NVIDIA-A100-SXM4-40GB": "40Gi",
+		"NVIDIA-A100-80GB-PCIe": "80Gi",
+		"NVIDIA-A100-PCIE-40GB": "40Gi",
+	}
+	group := func(name InstanceName, fullName string, gpuCount, nodeCount uint64) InstanceType {
+		return InstanceType{
+			Name:            name,
+			FullName:        fullName,
+			Description:     fullName,
+			CPU:             *resource.NewQuantity(int64(12*gpuCount), resource.DecimalSI),
+			SystemMemory:    resource.MustParse("512Gi"),
+			GPUCount:        gpuCount,
+			GPUMemoryPerGPU: resource.MustParse(gpuMem[fullName]),
+			Storage:         resource.MustParse("1Ti"),
+			NodeCount:       nodeCount,
+		}
+	}
+	type entry struct {
+		name, gpuMem, cpu string
+		isDefault         bool
+	}
+
+	cases := []struct {
+		name   string
+		groups []InstanceType
+		want   []entry
+	}{
+		{
+			name: "two pools of one product",
+			groups: []InstanceType{
+				group("gpu-pool-a", "NVIDIA-A100-SXM4-80GB", 8, 2),
+				group("gpu-pool-z", "NVIDIA-A100-SXM4-80GB", 8, 1),
+			},
+			want: []entry{
+				{"gpu-pool-z_1x", "80Gi", "12", true},
+				{"gpu-pool-z_2x", "160Gi", "24", false},
+				{"gpu-pool-z_4x", "320Gi", "48", false},
+				{"gpu-pool-z_8x", "640Gi", "96", false},
+			},
+		},
+		{
+			// gpu-pool-a registers ahead of gpu-pool-z, with its multi-node sizes. Breaking ties
+			// on the key instead drops all of gpu-pool-a; breaking them on the product name
+			// registers gpu-pool-c in place of gpu-pool-d.
+			name: "13 pools",
+			groups: []InstanceType{
+				group("gpu-pool-a", "NVIDIA-A100-SXM4-80GB", 8, 3),
+				group("gpu-pool-z", "NVIDIA-A100-SXM4-80GB", 8, 1),
+				group("gpu-pool-b", "NVIDIA-A100-SXM4-80GB", 4, 1),
+				group("gpu-pool-c", "NVIDIA-A100-SXM4-40GB", 8, 1),
+				group("gpu-pool-d", "NVIDIA-A100-SXM4-40GB", 8, 1),
+				group("gpu-pool-e", "NVIDIA-A100-SXM4-40GB", 4, 2),
+				group("gpu-pool-f", "NVIDIA-A100-80GB-PCIe", 1, 2),
+				group("gpu-pool-g", "NVIDIA-A100-SXM4-40GB", 1, 1),
+				group("gpu-pool-h", "NVIDIA-A100-PCIE-40GB", 6, 1),
+				group("gpu-pool-i", "NVIDIA-A100-SXM4-40GB", 8, 1),
+				group("gpu-pool-j", "NVIDIA-A100-80GB-PCIe", 7, 1),
+				group("gpu-pool-k", "NVIDIA-A100-SXM4-80GB", 6, 2),
+				group("gpu-pool-m", "NVIDIA-A100-80GB-PCIe", 1, 2),
+			},
+			want: []entry{
+				{"gpu-pool-a_1x", "80Gi", "12", true},
+				{"gpu-pool-a_2x", "160Gi", "24", false},
+				{"gpu-pool-a_4x", "320Gi", "48", false},
+				{"gpu-pool-a_8x", "640Gi", "96", false},
+				{"gpu-pool-a_8x.x2", "1280Gi", "192", false},
+				{"gpu-pool-a_8x.x3", "1920Gi", "288", false},
+				{"gpu-pool-d_1x", "40Gi", "12", false},
+				{"gpu-pool-d_2x", "80Gi", "24", false},
+				{"gpu-pool-d_4x", "160Gi", "48", false},
+				{"gpu-pool-d_8x", "320Gi", "96", false},
+				{"gpu-pool-h_1x", "40Gi", "12", false},
+				{"gpu-pool-h_2x", "80Gi", "24", false},
+				{"gpu-pool-h_4x", "160Gi", "48", false},
+				{"gpu-pool-h_6x", "240Gi", "72", false},
+				{"gpu-pool-j_1x", "80Gi", "12", false},
+				{"gpu-pool-j_2x", "160Gi", "24", false},
+				{"gpu-pool-j_4x", "320Gi", "48", false},
+				{"gpu-pool-j_7x", "560Gi", "84", false},
+				{"gpu-pool-k_6x", "480Gi", "72", false},
+				{"gpu-pool-k_6x.x2", "960Gi", "144", false},
+			},
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			rgs := BackendGPUs{{Name: "A100", InstanceTypes: inDiscoveryOrder(c.groups)}}.
+				ToRegistration(true, corev1.ResourceList{})
+			require.Len(t, rgs, 1)
+			var got []entry
+			for _, it := range rgs[0].InstanceTypes {
+				got = append(got, entry{it.Name, it.GPUMemory, it.CPU, it.Default})
+			}
+			assert.Equal(t, c.want, got)
+		})
+	}
+}
+
+// inDiscoveryOrder returns the instance types in the order node discovery lists them: ascending
+// by key.
+func inDiscoveryOrder(its []InstanceType) []InstanceType {
+	out := append([]InstanceType(nil), its...)
+	sort.Slice(out, func(i, j int) bool { return out[i].String() < out[j].String() })
+	return out
+}
+
+func reversedInstanceTypes(its []InstanceType) []InstanceType {
+	out := make([]InstanceType, len(its))
+	for i, it := range its {
+		out[len(its)-1-i] = it
+	}
+	return out
+}
+
+func TestBackendGPUsSharedInstanceTypeNames(t *testing.T) {
+	it := func(name InstanceName, fullName string, gpuCount uint64) InstanceType {
+		return InstanceType{Name: name, FullName: fullName, GPUCount: gpuCount}
+	}
+	cases := []struct {
+		name string
+		bgs  BackendGPUs
+		want map[InstanceName][]string
+	}{
+		{
+			name: "two products share a name",
+			bgs: BackendGPUs{{Name: "A100", InstanceTypes: []InstanceType{
+				it("NCP.GPU.A100", "NVIDIA-A100-SXM4-80GB", 8),
+				it("NCP.GPU.A100", "NVIDIA-A100-80GB-PCIe", 2),
+				it("NCP.GPU.A100", "NVIDIA-A100-SXM4-80GB", 4),
+			}}},
+			want: map[InstanceName][]string{
+				"NCP.GPU.A100": {"NVIDIA-A100-80GB-PCIe", "NVIDIA-A100-SXM4-80GB"},
+			},
+		},
+		{
+			// The override label workaround makes the full product names equal.
+			name: "one product with several GPU counts",
+			bgs: BackendGPUs{{Name: "A100", InstanceTypes: []InstanceType{
+				it("NCP.GPU.A100", "A100", 8),
+				it("NCP.GPU.A100", "A100", 2),
+			}}},
+			want: map[InstanceName][]string{},
+		},
+		{
+			name: "static GPUs are configured by hand and ignored",
+			bgs: BackendGPUs{{Name: "A100", Static: true, InstanceTypes: []InstanceType{
+				it("NCP.GPU.A100", "NVIDIA-A100-SXM4-80GB", 8),
+				it("NCP.GPU.A100", "NVIDIA-A100-80GB-PCIe", 2),
+			}}},
+			want: map[InstanceName][]string{},
+		},
+		{
+			name: "nodes without GPUs are ignored",
+			bgs: BackendGPUs{{Name: "A100", InstanceTypes: []InstanceType{
+				it("NCP.GPU.A100", "NVIDIA-A100-SXM4-80GB", 8),
+				it("NCP.GPU.A100", "NVIDIA-A100-80GB-PCIe", 0),
+			}}},
+			want: map[InstanceName][]string{},
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			assert.Equal(t, c.want, c.bgs.SharedInstanceTypeNames())
+		})
+	}
+}
+
+// When infra overhead leaves no room in the largest node's entry for a name, that name is not
+// taken: a smaller node of another product whose entry still fits registers it instead.
+func TestBackendGPUsToRegistrationSharedNameAfterOverhead(t *testing.T) {
+	const (
+		sxm  = "NVIDIA-A100-SXM4-80GB"
+		pcie = "NVIDIA-A100-80GB-PCIe"
+	)
+	shape := func(fullName, cpu string, gpuCount uint64) InstanceType {
+		return InstanceType{
+			Name:            "NCP.GPU.A100",
+			FullName:        fullName,
+			Description:     fullName,
+			CPU:             resource.MustParse(cpu),
+			SystemMemory:    resource.MustParse("512Gi"),
+			GPUCount:        gpuCount,
+			GPUMemoryPerGPU: resource.MustParse("81920Mi"),
+			Storage:         resource.MustParse("1Ti"),
+			NodeCount:       1,
+		}
+	}
+	// 8-GPU node: 1 CPU per GPU, so its 1x and 2x entries do not fit 2 CPUs of overhead.
+	// 2-GPU node: 12 CPUs per GPU, so its 1x and 2x entries fit.
+	bgs := BackendGPUs{{Name: "A100", InstanceTypes: []InstanceType{
+		shape(sxm, "8", 8),
+		shape(pcie, "24", 2),
+	}}}
+	overhead := corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2")}
+
+	rgs := bgs.ToRegistration(false, overhead)
+	require.Len(t, rgs, 1)
+	type entry struct{ name, cpu, product string }
+	var got []entry
+	for _, it := range rgs[0].InstanceTypes {
+		got = append(got, entry{it.Name, it.CPU, it.Description})
+	}
+	assert.Equal(t, []entry{
+		{"NCP.GPU.A100_1x", "10", pcie},
+		{"NCP.GPU.A100_2x", "22", pcie},
+		{"NCP.GPU.A100_4x", "2", sxm},
+		{"NCP.GPU.A100_8x", "6", sxm},
+	}, got)
 }
