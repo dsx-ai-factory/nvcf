@@ -30,6 +30,7 @@ import (
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/util/k8sutil"
 	nvidiaiov1 "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/apis/nvcf/v1"
 	nvcaoptypes "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/operator/types"
 )
@@ -97,6 +98,13 @@ func (bc *BackendK8sCache) setupMiniServiceValidatingWebhook(ctx context.Context
 				MatchPolicy:             &mp,
 				NamespaceSelector: &metav1.LabelSelector{
 					MatchExpressions: nsLabelSelReqs,
+				},
+				// The agent binds itself to nvca-namespaced in a function or
+				// model cache namespace while it starts, before this webhook,
+				// which the agent serves, can answer. That one request is not
+				// a Helm chart object, so it is not sent here.
+				MatchConditions: []admissionregistrationv1.MatchCondition{
+					agentNamespaceAccessExemption(getSystemNamespace(nb)),
 				},
 				ClientConfig: admissionregistrationv1.WebhookClientConfig{
 					CABundle: webhookCert.CACertBytes,
@@ -206,4 +214,16 @@ func (bc *BackendK8sCache) getMiniServiceRBACCmData(ctx context.Context, _ *nvid
 	return map[string]string{
 		data.Name: b.String(),
 	}, nil
+}
+
+// agentNamespaceAccessExemption matches every request except the agent
+// writing its own nvca-namespaced RoleBinding.
+func agentNamespaceAccessExemption(systemNamespace string) admissionregistrationv1.MatchCondition {
+	agent := fmt.Sprintf("system:serviceaccount:%s:%s", systemNamespace, nvcaoptypes.NVCAModuleName)
+	return admissionregistrationv1.MatchCondition{
+		Name: "not-agent-namespace-access",
+		Expression: fmt.Sprintf("!(request.userInfo.username == %q && "+
+			"request.resource.group == 'rbac.authorization.k8s.io' && request.resource.resource == 'rolebindings' && "+
+			"request.name == %q)", agent, k8sutil.NamespacedRoleBindingName),
+	}
 }
