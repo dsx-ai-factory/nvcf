@@ -163,7 +163,7 @@ pub struct HostMounter;
 
 impl Mounter for HostMounter {
     fn mount(&self, erofs: &Path, dir: &Path) -> Result<()> {
-        crate::crio::rostore::mount_erofs(erofs, dir)
+        crate::crio::inject::mount_erofs(erofs, dir)
     }
 
     fn unmount(&self, dir: &Path, lazy: bool) -> Result<()> {
@@ -191,7 +191,8 @@ impl Mounter for HostMounter {
 }
 
 /// A snapshot containerd has removed: its directory is gone (or going:
-/// `work` is deleted with it).
+/// `work` is deleted with it). The same holds for a containers/storage
+/// overlay layer, `overlay/<id>/{diff,work}`.
 pub(crate) fn removed_by_containerd(dir: &Path) -> bool {
     match dir.parent() {
         Some(p) => !p.join("work").exists(),
@@ -207,14 +208,14 @@ pub fn mount_point(mnt_root: &Path, dir: &Path) -> Option<PathBuf> {
 }
 
 /// Whether `dir` is our symlink to `mnt`.
-fn links_to(dir: &Path, mnt: &Path) -> bool {
+pub(crate) fn links_to(dir: &Path, mnt: &Path) -> bool {
     std::fs::read_link(dir).is_ok_and(|t| t == mnt)
 }
 
 /// Mount `erofs` at `mnt`, creating it. On failure `mnt` is removed again:
 /// an empty directory there would turn the snapshot's dangling link into a
 /// link to an empty layer, and a container would start on it.
-fn mount_at(mounter: &dyn Mounter, erofs: &Path, mnt: &Path) -> Result<()> {
+pub(crate) fn mount_at(mounter: &dyn Mounter, erofs: &Path, mnt: &Path) -> Result<()> {
     std::fs::create_dir_all(mnt).with_context(|| format!("create {}", mnt.display()))?;
     let mounted = mounter.mount(erofs, mnt);
     if mounted.is_err() {
@@ -224,7 +225,7 @@ fn mount_at(mounter: &dyn Mounter, erofs: &Path, mnt: &Path) -> Result<()> {
 }
 
 /// Unmount `mnt` if mounted and remove it.
-fn unmount_at(mounter: &dyn Mounter, mnt: &Path, lazy: bool) -> Result<()> {
+pub(crate) fn unmount_at(mounter: &dyn Mounter, mnt: &Path, lazy: bool) -> Result<()> {
     if mounter.is_mounted(mnt) {
         mounter.unmount(mnt, lazy)?;
     }
@@ -423,7 +424,11 @@ pub fn materialize(r: &Record, mounter: &dyn Mounter) -> Result<()> {
         r.dir.display(),
         r.mnt.display()
     );
-    let new = r.dir.with_file_name("fs.containersnap-new");
+    // Beside the link: `fs.containersnap-new` for containerd,
+    // `diff.containersnap-new` for containers/storage.
+    let mut name = r.dir.file_name().unwrap_or_default().to_os_string();
+    name.push(".containersnap-new");
+    let new = r.dir.with_file_name(name);
     if new.symlink_metadata().is_ok() {
         // Left by a revert that stopped part way.
         std::fs::remove_dir_all(&new).with_context(|| format!("clear {}", new.display()))?;

@@ -27,9 +27,10 @@ listed as not recorded.
 | CRI-O | Supported in CRI-O mode, installed by hand per node | `deploy/update_crio_config.py`; `deploy/test_update_crio_config.py` |
 | Any other runtime | Not supported | No code |
 
-CRI-O 1.34.0 has been run with containersnap, and containerd 1.7.26, 2.1.5
-and 2.2.1 with its earlier proxy-snapshotter design; no record of those runs
-is kept in this tree.
+CRI-O 1.34.15 has been run with the current design on two node containers
+(not a Kubernetes cluster), and CRI-O 1.34.0 with its earlier read-only-store
+design; containerd 1.7.26, 2.1.5 and 2.2.1 with its earlier proxy-snapshotter
+design. No record of those runs is kept in this tree.
 
 ## What the node needs
 
@@ -58,4 +59,4 @@ No record of a run is kept for:
 - any cluster size, runtime version or discovery backend
   ([BENCHMARKS.md](BENCHMARKS.md));
 - BitTorrent swarming (`btPort`);
-- CRI-O mode on more than one node.
+- CRI-O mode on a Kubernetes cluster.

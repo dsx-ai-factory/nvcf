@@ -13,7 +13,6 @@ What has been tested: [SUPPORT.md](../SUPPORT.md).
 
 - [Requirements](#requirements)
 - [Install (one node)](#install-one-node)
-  - [When it takes effect](#when-it-takes-effect)
   - [Where the registries drop-in goes](#where-the-registries-drop-in-goes)
 - [Rollback](#rollback)
 - [Operate](#operate)
@@ -50,27 +49,25 @@ where images live on a separate data disk, put the data root there.
 ```mermaid
 flowchart TD
     A[install containersnapd.service<br/>Type=notify, Before=crio.service; start it] --> B
-    B[storage.conf: add our store to<br/>additionalimagestores] --> C
-    C[write registries.conf drop-in<br/>+ path unit that keeps it current;<br/>systemctl reload crio] --> D
-    D{running CRI-O<br/>loaded the store?}
-    D -->|yes| E[active now]
-    D -->|no| F[active at CRI-O's next start]
+    B[write registries.conf drop-in<br/>+ path unit that keeps it current;<br/>systemctl reload crio] --> C
+    C[active now: the next pull<br/>goes through the trigger]
 ```
 
-Install never restarts CRI-O; no cordon or drain needed. It does not need
-CRI-O to be running either.
+Install never restarts CRI-O and does not change `storage.conf`; no cordon or
+drain needed. containersnapd puts layers straight into CRI-O's own store
+while CRI-O runs ([ARCHITECTURE.md §3](../ARCHITECTURE.md#3-cri-o-mode)).
+It finds that store by asking the running CRI-O (`crio status config`), else
+from `storage.conf`, else the default `/var/lib/containers/storage`; CRI-O's
+storage driver must be `overlay`.
 
-### When it takes effect
+On new nodes, run `crio-install.sh` in node bootstrap; it works before or
+after CRI-O's first start.
 
-CRI-O loads the store only when it starts ([ARCHITECTURE.md §3](../ARCHITECTURE.md#when-it-takes-effect)):
-
-- **New nodes:** run `crio-install.sh` in node bootstrap, before CRI-O's
-  first start.
-- **Running nodes:** containersnap is active from CRI-O's next start: a
-  reboot, a CRI-O upgrade or `systemctl restart crio`. Where kubelet's unit
-  has `Requires=crio.service`, a CRI-O restart also restarts kubelet and the
-  node is NotReady meanwhile; running containers keep running. Until then,
-  pulls go to the registry as before.
+A node with the earlier read-only-store release (its unit has
+`--layer-store`) is refused: run that release's `crio-rollback.sh` first.
+The running CRI-O keeps listing that release's empty store,
+`<data root>/crio/store`, until its next start; this release's rollback
+leaves it in place while CRI-O lists it.
 
 Covered registries: `docker.io`, `nvcr.io`, every registry that already has
 mirrors configured, and any `--registry`. Pulls from other registries are not
@@ -84,9 +81,9 @@ Files it writes:
 | `/usr/local/bin/mkfs.erofs` | only if the host had none |
 | `/etc/systemd/system/containersnapd.service` | `--mode crio` |
 | `/etc/systemd/system/containersnap-registries.{path,service}` | rewrite the drop-in when any registries.conf file changes, then `systemctl reload crio` |
-| `/etc/containers/storage.conf` | `"/var/lib/containersnap/crio/store",` inserted in `additionalimagestores` |
 | `/root/.config/containers/registries.conf.d/zz-containersnap.conf` | the trigger as first mirror of each covered registry |
-| `/var/lib/containersnap/crio/` | `store` (read-only store), `erofs` (erofs images + image documents) |
+| `/var/lib/containersnap/crio/` | `erofs` (erofs images + image documents), `injected.json` (layers injected into CRI-O's store), `wanted.json` |
+| `<graphroot>/overlay/<id>/`, `<graphroot>/overlay-layers/layers.json` | one layer per injected layer, its `diff` a link to `/run/containersnap/layers/<id>` (an erofs mount); CRI-O's own records are kept as they were |
 | `/var/lib/containersnap/crio-rollback.sh` | the rollback |
 
 ### Where the registries drop-in goes
@@ -106,69 +103,68 @@ exists (it does on some OKE nodes), CRI-O ignores
 bash /var/lib/containersnap/crio-rollback.sh       # --keep-data keeps /var/lib/containersnap/crio
 ```
 
-Rollback never restarts CRI-O either.
+Rollback never restarts CRI-O either, and keeps every image and running
+container.
 
-1. Removes the drop-in and its path unit, reloads CRI-O: no pull uses the
-   store from then on.
-2. Removes the images CRI-O built on our layers (kubelet pulls them from the
-   registry again when needed). If a container still uses one, it stops and
-   says so, with containersnapd still serving those layers: delete those pods
-   or drain the node, then run it again. Without this step, containers/storage
-   would fail for the whole node once the store is unlisted ("layer not
-   known").
-3. Stops containersnapd and unpublishes every layer
-   (`containersnapd --mode crio-unpublish`), so the store is empty. If a pull
-   raced the script and uses a layer again, it restarts containersnapd and
-   stops.
-4. Removes our store from `storage.conf` (byte-identical to before when
-   nothing else changed it). The running CRI-O keeps the empty store listed
-   until its next start.
-5. Removes containersnapd, detaches mounts, deletes data. While the running
-   CRI-O still lists the store, its empty skeleton
-   (`/var/lib/containersnap/crio/store`, a few KiB) stays; delete
-   `/var/lib/containersnap` after CRI-O's next start, or let a reinstall reuse
-   it.
+1. Removes the drop-in and its path unit, reloads CRI-O: no new pull goes
+   through containersnap from then on.
+2. Stops containersnapd and reverts every layer it injected
+   (`containersnapd --mode crio-revert`): copies the layer's files into a
+   plain directory and swaps it in for the link to the erofs mount
+   (`renameat2(RENAME_EXCHANGE)`), then unmounts the erofs. A running
+   container keeps its open files and sees the same content. If a copy would
+   cross the free-space floor, or a layer's erofs image is missing, it starts
+   containersnapd again and stops: free space (or remove the images named),
+   then run it again.
+3. Removes containersnapd, its unit and, unless `--keep-data`, the data root.
+
+Reverted layers take as much space as the same layers pulled from the
+registry.
 
 ## Operate
 
 | Signal | Where |
 |---|---|
-| `containersnap_crio_lookups_total{result="local\|peer\|miss\|error\|inactive"}` | `:9880/metrics`, one per pull the trigger saw. `miss` and `error` mean CRI-O pulled every layer from the registry; `inactive` means the running CRI-O has not loaded the store yet. |
-| `containersnap_crio_store_loaded` | `:9880/metrics`, 1 when the running CRI-O has loaded the store (checked every 30 s). |
+| `containersnap_crio_lookups_total{result="local\|peer\|miss\|error"}` | `:9880/metrics`, one per pull the trigger saw. `miss` means CRI-O pulled every layer from the registry; `error` means it pulled the layers we did not inject. |
+| `containersnap_crio_injected_layers` | `:9880/metrics`, layers injected into CRI-O's store that are still there (checked every 30 s). |
 | `containersnap_erofs_builds_deferred{reason="disk_floor\|cap"}` | `:9880/metrics`, layers of pulled images left without an erofs image by the last build pass, and what stopped it. Non-zero for long means the node serves less to peers; a warning is logged when it starts. |
 | `containersnap_erofs_removed_total` | `:9880/metrics`, erofs images deleted because no image on the node uses them. |
 | `containersnap_p2p_adopted_total`, `containersnap_p2p_checksum_mismatches_total` | `:9880/metrics`, peer downloads |
 | One line per pull | `journalctl -u containersnapd` (`crio: pull registry.example.com/x:1: 5/5 layer(s) ready (Local, 239µs)`) |
-| Published layers | `<data root>/crio/store/overlay-layers/layers.json` |
+| Injected layers | `<data root>/crio/injected.json`; mounts under `/run/containersnap/layers/` |
 | Images whose layers get built | `<data root>/crio/wanted.json` (image keys of pulls the trigger saw; forgotten a day after the image leaves the node) |
 
 | Flag (`containersnapd.service`) | Default | Effect |
 |---|---|---|
 | `--crio-trigger-port` | `19890` | Must match the drop-in (`crio-install.sh` sets both). |
-| `--crio-socket` | `/var/run/crio/crio.sock` | Asked whether CRI-O loaded the store. |
-| `--crio-fetch-timeout-secs` | `300` | How long one pull may wait for peer downloads. CRI-O waits meanwhile. |
-| `--erofs-cache-cap-bytes` | `0` (no cap) | Cap on `crio/erofs/`. A build that would exceed it waits; a download that exceeds it evicts the least recently used images. Published layers' images are never evicted. |
+| `--crio-fetch-timeout-secs` | `240` | How long one pull may wait for peer downloads. CRI-O waits meanwhile. |
+| `--erofs-cache-cap-bytes` | `0` (no cap) | Cap on `crio/erofs/`. A build that would exceed it waits; a download that exceeds it evicts the least recently used images. Injected layers' images are never evicted. |
 | `--disk-min-free-bytes`, `--disk-min-free-pct` | `1073741824`, `0.05` | Free space to leave on the data root's filesystem; both must hold. Builds wait and peer downloads are refused below it. |
 | `--data-root` | `/var/lib/containersnap` | Set by `crio-install.sh --data-root`. |
-| `--layer-store`, `--crio-storage` | `<data root>/crio/store`, `/var/lib/containers/storage` | Must match storage.conf. |
+| `--crio-storage` | `/var/lib/containers/storage` | CRI-O's graph root; `crio-install.sh` asks the running CRI-O. |
 | discovery flags (`--db-backend mesh --seed-peer`, `--db-url`, `--registry`, `--peer`, `--bt-port`) | none | As in containerd mode. |
 
-A published layer no image or container references is unpublished 10 minutes
-after the last pull that asked for it.
+CRI-O owns injected layers once they are in its store: `crictl rmi` and
+kubelet image GC delete them with their images as usual, and containersnapd
+then unmounts the erofs (within 30 s). An injected layer no image, container
+or other layer uses (a pull that failed after the trigger) is removed 10
+minutes after the last pull that asked for it.
 
 If containersnapd is down, CRI-O finds the trigger port closed and goes
-straight to the next mirror or the registry. Published layers stay mounted.
+straight to the next mirror or the registry. Injected layers stay mounted.
 At boot containersnapd mounts them again before CRI-O starts (`Type=notify`,
-`Before=crio.service`). A layer whose erofs image is missing loses its `diff`
-directory, so a container on it fails to start instead of starting empty.
+`Before=crio.service`). A layer whose erofs image is missing keeps a
+dangling `diff` link, so a container on it fails to start instead of
+starting empty; containersnapd fetches the image from a peer when one has it
+and mounts it again.
 
 ## Known limitations
 
-- `crictl rmi` (and kubelet image GC) of an image built on our layers removes
-  the image but reports "layer not known": containers/storage's
-  `DeleteImage` also tries to delete the image's top layer, which is in our
-  read-only store. A retry succeeds (the image is gone).
-- `podman push`/`save` of such an image fails: we don't ship the layers'
-  `tar-split` data. Pull and run don't need it.
+- `podman push`/`save` of an image built on injected layers fails: we don't
+  write the layers' `tar-split` data. Pull and run don't need it; a reverted
+  layer has none either.
 - Images pulled as zstd:chunked partial pulls get TOC-based layer IDs; we
   only serve images whose layer IDs follow from their DiffIDs.
+- Don't cover a registry whose host has a port (`--registry registry:5000`):
+  the mirror reference built for it (`127.0.0.1:19890/registry:5000/...`) is
+  not valid.

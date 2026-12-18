@@ -24,23 +24,24 @@
 #   sudo bash crio-install.sh [--data-root DIR] [--registry ghcr.io ...] \
 #       [-- <extra containersnapd flags>]
 #
-# --data-root (default /var/lib/containersnap) holds the erofs images and the
-# read-only store. Put it on a large data disk rather than a small root disk:
+# --data-root (default /var/lib/containersnap) holds the erofs images. Put it
+# on a large data disk rather than a small root disk:
 # erofs images of the images pulled here take about as much space as those
 # images unpacked. containersnapd stops building them at the free-space floor
 # (--disk-min-free-bytes, --disk-min-free-pct) and at --erofs-cache-cap-bytes.
 #
 # Steps, each undone by crio-rollback.sh:
 #   1. install /usr/local/bin/containersnapd and containersnapd.service
-#      (Type=notify, ordered before crio.service); start it and check its
-#      pull trigger answers on 127.0.0.1
-#   2. add our read-only store to storage.conf additionalimagestores.
-#      CRI-O reads that only when it starts: run this before CRI-O's first
-#      start (node bootstrap), or the store takes effect at CRI-O's next
-#      start (reboot, upgrade). Until then pulls go to the registry as before.
-#   3. write the registries.conf drop-in that puts the trigger first among
+#      (Type=notify, ordered before crio.service, so injected layers are
+#      mounted again before CRI-O starts after a reboot); start it and check
+#      its pull trigger answers on 127.0.0.1
+#   2. write the registries.conf drop-in that puts the trigger first among
 #      each covered registry's mirrors, and a path unit that rewrites it when
-#      other registries.conf files change; reload CRI-O (no restart)
+#      other registries.conf files change; reload CRI-O (SIGHUP, no restart).
+#      Pulls use containersnap from here on.
+#
+# storage.conf is not changed: containersnapd injects layers into CRI-O's
+# own store while CRI-O runs.
 #
 # Needs: CRI-O installed, kernel erofs support, python3 >= 3.11.
 
@@ -68,7 +69,6 @@ while [ $# -gt 0 ]; do
         *) echo "usage: $0 [--data-root DIR] [--registry R ...] [-- containersnapd flags]" >&2; exit 2 ;;
     esac
 done
-STORE=$DATA_ROOT/crio/store
 
 say() { echo "crio-install: $*"; }
 die() { echo "crio-install: ERROR: $*" >&2; exit 1; }
@@ -76,6 +76,10 @@ die() { echo "crio-install: ERROR: $*" >&2; exit 1; }
 # Prerequisites: check everything before changing anything.
 case "$DATA_ROOT" in /?*) ;; *) die "--data-root must be an absolute path" ;; esac
 if [ -f "$UNIT" ]; then
+    # The read-only-store release listed a store in storage.conf, which
+    # only its own rollback (and CRI-O's next start) takes away.
+    grep -q -- '--layer-store' "$UNIT" \
+        && die "an earlier release (read-only store) is installed; run its crio-rollback.sh first"
     current=$(sed -n 's/.* --data-root \([^ ]*\).*/\1/p' "$UNIT" | head -1)
     [ "$current" = "$DATA_ROOT" ] \
         || die "already installed with --data-root $current; run $current/crio-rollback.sh first"
@@ -85,15 +89,18 @@ for f in update_crio_config.py crio-rollback.sh; do
     [ -f "$SRC/$f" ] || die "$SRC/$f missing"
 done
 command -v crio >/dev/null || die "CRI-O is not installed"
-[ -f "$CONF" ] || die "$CONF missing"
 command -v mkfs.erofs >/dev/null || [ -f "$BIN_SRC/mkfs.erofs" ] \
     || die "no mkfs.erofs on the host or in $BIN_SRC"
 python3 -c 'import tomllib' 2>/dev/null || die "python3 >= 3.11 required"
 modprobe erofs 2>/dev/null || true
 grep -qw erofs /proc/filesystems || die "kernel has no erofs support"
 ss -ltn "sport = :$PORT" | grep LISTEN >/dev/null && die "port $PORT on this host is taken"
-GRAPHROOT=$(python3 "$SRC/update_crio_config.py" graphroot --conf "$CONF")
-say "graphroot $GRAPHROOT, store $STORE, trigger 127.0.0.1:$PORT"
+# The running CRI-O's graph root; else storage.conf's; else the default.
+GRAPHROOT=$(crio status config 2>/dev/null | sed -n 's/^[[:space:]]*root[[:space:]]*=[[:space:]]*"\(.*\)"/\1/p' | head -1)
+[ -n "$GRAPHROOT" ] || GRAPHROOT=$(python3 "$SRC/update_crio_config.py" graphroot --conf "$CONF")
+DRIVER=$(crio status config 2>/dev/null | sed -n 's/^[[:space:]]*storage_driver[[:space:]]*=[[:space:]]*"\(.*\)"/\1/p' | head -1)
+[ -z "$DRIVER" ] || [ "$DRIVER" = overlay ] || die "CRI-O's storage driver is $DRIVER; containersnap needs overlay"
+say "graphroot $GRAPHROOT, trigger 127.0.0.1:$PORT"
 
 # 1. containersnapd
 install -m 0755 "$BIN_SRC/containersnapd" "$BIN"
@@ -108,22 +115,22 @@ install -m 0644 "$SRC/update_crio_config.py" "$DATA_ROOT/update_crio_config.py"
 cat > "$UNIT" <<EOF
 # Installed by containersnap crio-install.sh; remove with $DATA_ROOT/crio-rollback.sh
 [Unit]
-Description=containersnapd (CRI-O read-only image store + pull trigger)
+Description=containersnapd (erofs layers injected into CRI-O + pull trigger)
 After=network-online.target
 Wants=network-online.target
-# Mount published layers again before CRI-O starts (boot).
+# Mount injected layers again before CRI-O starts (boot).
 Before=crio.service
 
 [Service]
 Type=notify
-ExecStart=$BIN --mode crio --layer-store $STORE --crio-storage $GRAPHROOT --data-root $DATA_ROOT --crio-trigger-port $PORT ${EXTRA[*]}
+ExecStart=$BIN --mode crio --crio-storage $GRAPHROOT --data-root $DATA_ROOT --crio-trigger-port $PORT ${EXTRA[*]}
 Restart=always
 RestartSec=3
 
 [Install]
 WantedBy=multi-user.target crio.service
 EOF
-# Units for step 3, written now so one daemon-reload covers all (it can take
+# Units for step 2, written now so one daemon-reload covers all (it can take
 # minutes on hosts with very large mount tables).
 REG_CMD="/usr/bin/python3 $DATA_ROOT/update_crio_config.py registries --port $PORT ${REGISTRIES[*]}"
 echo "$REG_CMD" > "$DATA_ROOT/registries.cmd"
@@ -150,8 +157,11 @@ PathChanged=/root/.config/containers/registries.conf.d
 [Install]
 WantedBy=multi-user.target
 EOF
+# Enable before the reload: the [Install] symlinks are unit configuration
+# too, and enabling after it leaves systemd asking for another reload.
+systemctl enable --no-reload containersnapd "$REG_UNIT.path"
 systemctl daemon-reload
-systemctl enable --no-reload --now containersnapd
+systemctl start containersnapd
 for _ in $(seq 1 20); do
     curl -fsS "http://127.0.0.1:$PORT/v2/" >/dev/null 2>&1 && break
     sleep 0.5
@@ -160,19 +170,10 @@ curl -fsS "http://127.0.0.1:$PORT/v2/" >/dev/null 2>&1 \
     || { journalctl -u containersnapd -n 30 --no-pager; bash "$DATA_ROOT/crio-rollback.sh"; die "pull trigger not answering"; }
 say "containersnapd running; trigger answers on 127.0.0.1:$PORT"
 
-# 2. storage.conf
-[ -f "$DATA_ROOT/storage.conf.before-containersnap" ] || cp -p "$CONF" "$DATA_ROOT/storage.conf.before-containersnap"
-python3 "$DATA_ROOT/update_crio_config.py" add --conf "$CONF" --store "$STORE"
-
-# 3. registries.conf drop-in, kept in step with other tools' files; the
+# 2. registries.conf drop-in, kept in step with other tools' files; the
 # service reloads CRI-O (SIGHUP, no restart) when the drop-in changed.
 systemctl start "$REG_UNIT.service"
-systemctl enable --no-reload --now "$REG_UNIT.path"
+systemctl start "$REG_UNIT.path"
 
-if crio status config 2>/dev/null | grep -F "imagestore=$STORE\"" >/dev/null; then
-    say "done. CRI-O has loaded $STORE: pulls use it now"
-else
-    say "done. CRI-O reads storage.conf only when it starts: $STORE takes effect"
-    say "      at CRI-O's next start (reboot, upgrade). Pulls go to the registry until then."
-fi
+say "done. Pulls from covered registries go through containersnap now."
 say "rollback: sudo bash $DATA_ROOT/crio-rollback.sh"

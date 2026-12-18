@@ -77,30 +77,6 @@ pub fn image_key(reference: &str) -> String {
     )
 }
 
-/// The 26-character `overlay/l/<link>` name containers/storage uses to keep
-/// overlay mount options short. Any unique `[A-Z2-7]{26}` works; deriving it
-/// from the layer ID keeps it stable across restarts.
-pub fn link_name(storage_id: &str) -> String {
-    const ALPHABET: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
-    let d = Sha256::digest(format!("containersnap-link\0{storage_id}").as_bytes());
-    // 26 base32 characters = 130 bits; take 5 bits at a time from the digest.
-    let mut bits: u128 = 0;
-    for b in &d[..16] {
-        bits = (bits << 8) | u128::from(*b);
-    }
-    let mut out = String::with_capacity(26);
-    for i in 0..26i32 {
-        let shift: i32 = 125 - 5 * i;
-        let v = if shift >= 0 {
-            (bits >> shift) & 31
-        } else {
-            (bits << -shift) & 31
-        };
-        out.push(ALPHABET[v as usize] as char);
-    }
-    out
-}
-
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -161,17 +137,6 @@ pub(crate) mod tests {
         assert!(is_sha256_digest(&a) && is_sha256_digest(&b));
         assert_ne!(a, b);
         assert_eq!(a, image_key("nvcr.io/nvidia/cuda:12.4"));
-    }
-
-    #[test]
-    fn link_name_is_26_base32_chars_and_stable() {
-        let l = link_name(&"a".repeat(64));
-        assert_eq!(l.len(), 26);
-        assert!(l
-            .bytes()
-            .all(|b| b.is_ascii_uppercase() || (b'2'..=b'7').contains(&b)));
-        assert_eq!(l, link_name(&"a".repeat(64)));
-        assert_ne!(l, link_name(&"b".repeat(64)));
     }
 
     #[test]

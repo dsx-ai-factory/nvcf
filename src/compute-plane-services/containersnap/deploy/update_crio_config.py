@@ -17,21 +17,12 @@
 """
 CRI-O configuration for containersnap.
 
-storage.conf (read by CRI-O at startup; restart CRI-O to apply):
-  add / remove   our read-only store in [storage.options].additionalimagestores.
-                 Edited as text so comments and formatting survive. Every edit
-                 is checked by parsing the result: it must equal the original
-                 with only that list changed, or nothing is written.
+storage.conf (read only):
   graphroot      print CRI-O's graph root.
 
 registries.conf (CRI-O reloads it on SIGHUP: systemctl reload crio):
   registries     write the drop-in that makes our pull trigger the first mirror
                  of each covered registry; with --remove, delete it.
-
-CRI-O's store:
-  images-on-store  print the IDs of images (and containers) whose layers
-                 include one of our store's: they must be removed before the
-                 store is unlisted, or containers/storage fails for the node.
 
 containers/image merges [[registry]] entries by prefix, last file wins, so the
 drop-in restates each covered registry's merged entry with our mirror put
@@ -45,107 +36,18 @@ owner. Needs Python >= 3.11 (tomllib).
 """
 
 import argparse
-import json
 import os
 import re
 import sys
 import tomllib
 
 DEFAULT_CONF = "/etc/containers/storage.conf"
-DEFAULT_STORE = "/var/lib/containersnap/crio/store"
 DEFAULT_GRAPHROOT = "/var/lib/containers/storage"
 DEFAULT_HOME = "/root"
 DEFAULT_PORT = 19890
 DROPIN = "zz-containersnap.conf"
 # Always covered, in addition to registries that already have mirrors.
 DEFAULT_REGISTRIES = ["docker.io", "nvcr.io"]
-
-KEY = "additionalimagestores"
-# The list may span lines (`[\n]` on Ubuntu's CRI-O packages); paths hold no ']'.
-KEY_RE = re.compile(r"^([ \t]*" + KEY + r"[ \t]*=[ \t]*)\[([^\]]*)\]", re.M)
-SECTION_RE = re.compile(r"^\s*\[([^\]]+)\]\s*(#.*)?$")
-
-
-# ---------------------------------------------------------------- storage.conf
-
-def stores(cfg):
-    return cfg.get("storage", {}).get("options", {}).get(KEY, [])
-
-
-def options_span(lines):
-    """(header index, end index) of the [storage.options] table, or None."""
-    start = None
-    for i, line in enumerate(lines):
-        m = SECTION_RE.match(line)
-        if not m:
-            continue
-        if start is not None:
-            return start, i
-        if m.group(1).strip() == "storage.options":
-            start = i
-    return (start, len(lines)) if start is not None else None
-
-
-def render(values):
-    return "[" + ", ".join(f'"{v}"' for v in values) + "]"
-
-
-def edit(text, store, add):
-    """Return the new text, or None if nothing needs to change."""
-    before = tomllib.loads(text)
-    current = list(stores(before))
-    if add == (store in current):
-        return None
-    wanted = [store] + current if add else [v for v in current if v != store]
-
-    lines = text.splitlines(keepends=True)
-    span = options_span(lines)
-    if span:
-        head = "".join(lines[: span[0] + 1])
-        body = "".join(lines[span[0] + 1 : span[1]])
-        tail = "".join(lines[span[1] :])
-        m = KEY_RE.search(body)
-    else:
-        m = None
-    # Add inserts exactly `"<store>", ` after the `[`; remove deletes exactly
-    # that, so add then remove gives back the original bytes. A list someone
-    # reformatted since is rewritten on one line instead.
-    token = f'"{store}", '
-    if m:
-        inner_at = m.start(2)
-        inner = m.group(2)
-        if add:
-            body = body[:inner_at] + token + body[inner_at:]
-        elif token in inner:
-            body = body[:inner_at] + inner.replace(token, "", 1) + body[m.end(2):]
-        else:
-            body = body[: m.start()] + f"{m.group(1)}{render(wanted)}" + body[m.end() :]
-        new = head + body + tail
-    elif current:
-        raise SystemExit(f"{KEY} is not a list under [storage.options]; edit it by hand")
-    elif span:
-        lines.insert(span[0] + 1, f"{KEY} = [{token}]\n")
-        new = "".join(lines)
-    else:
-        if lines and not lines[-1].endswith("\n"):
-            lines[-1] += "\n"
-        lines += ["\n", "[storage.options]\n", f"{KEY} = {render(wanted)}\n"]
-        new = "".join(lines)
-
-    # The only difference must be the list we meant to change.
-    after = tomllib.loads(new)
-    if stores(after) != wanted:
-        raise SystemExit(f"edit check failed: got {stores(after)}, wanted {wanted}")
-    for cfg in (before, after):
-        options = cfg.get("storage", {}).get("options")
-        if options is not None:
-            options.pop(KEY, None)
-            if not options:
-                del cfg["storage"]["options"]
-    if after != before:
-        raise SystemExit("edit check failed: other settings would change; nothing written")
-    return new
-
 
 # ------------------------------------------------------------- registries.conf
 
@@ -227,41 +129,6 @@ def covered(merged, extra):
     return out
 
 
-# ------------------------------------------------------------- CRI-O's store
-
-def load_list(path):
-    try:
-        with open(path) as f:
-            return json.load(f)
-    except FileNotFoundError:
-        return []
-
-
-def on_store(graphroot, store):
-    """(image IDs, container IDs) in CRI-O's store whose layer chain reaches
-    a layer of our read-only store."""
-    ours = {l["id"] for l in load_list(os.path.join(store, "overlay-layers/layers.json"))}
-    parent = {}
-    for f in ("layers.json", "volatile-layers.json"):
-        for l in load_list(os.path.join(graphroot, "overlay-layers", f)):
-            parent[l["id"]] = l.get("parent") or None
-
-    def reaches(layer):
-        seen = set()
-        while layer and layer not in seen:
-            if layer in ours:
-                return True
-            seen.add(layer)
-            layer = parent.get(layer)
-        return False
-
-    images = [i["id"] for i in load_list(os.path.join(graphroot, "overlay-images/images.json"))
-              if reaches(i.get("layer"))]
-    containers = [c["id"] for c in load_list(os.path.join(graphroot, "overlay-containers/containers.json"))
-                  if reaches(c.get("layer"))]
-    return images, containers
-
-
 # ------------------------------------------------------------------------ main
 
 def write_atomic(path, text):
@@ -311,10 +178,8 @@ def registries_cmd(a):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("action", choices=["add", "remove", "graphroot", "registries", "images-on-store"])
-    ap.add_argument("--graphroot", default=DEFAULT_GRAPHROOT)
+    ap.add_argument("action", choices=["graphroot", "registries"])
     ap.add_argument("--conf", default=DEFAULT_CONF)
-    ap.add_argument("--store", default=DEFAULT_STORE)
     ap.add_argument("--home", default=DEFAULT_HOME, help="CRI-O's home directory (root's)")
     ap.add_argument("--etc", default="/etc/containers", help=argparse.SUPPRESS)
     ap.add_argument("--port", type=int, default=DEFAULT_PORT, help="containersnapd --crio-trigger-port")
@@ -327,25 +192,12 @@ def main():
     if a.action == "registries":
         changed = registries_cmd(a)
         return a.changed_exit_code if changed else 0
-    if a.action == "images-on-store":
-        images, containers = on_store(a.graphroot, a.store)
-        for i in images:
-            print(f"image {i}")
-        for c in containers:
-            print(f"container {c}")
-        return 0
-
-    with open(a.conf) as f:
-        text = f.read()
-    if a.action == "graphroot":
-        print(tomllib.loads(text).get("storage", {}).get("graphroot", DEFAULT_GRAPHROOT))
-        return 0
-    new = edit(text, a.store, a.action == "add")
-    if new is None:
-        print(f"{a.conf}: already {'has' if a.action == 'add' else 'lacks'} {a.store}; unchanged")
-        return 0
-    write_atomic(a.conf, new)
-    print(f"{a.conf}: {'added' if a.action == 'add' else 'removed'} {a.store} in {KEY}")
+    try:
+        with open(a.conf) as f:
+            text = f.read()
+    except FileNotFoundError:
+        text = ""
+    print(tomllib.loads(text).get("storage", {}).get("graphroot", DEFAULT_GRAPHROOT))
     return 0
 
 

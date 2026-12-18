@@ -28,11 +28,10 @@ A new term goes here in the same commit that first uses it.
 | erofs image | A compressed, read-only erofs filesystem holding one layer, built with `mkfs.erofs -zlz4 -Enoinline_data` (`src/erofs.rs`). The unit containersnap transfers and mounts. |
 | image document | A JSON file listing an image's layers by chain ID, served at `GET /imageinfo/<image key>.json`. |
 | image key | A hash of an image reference (by tag and by digest), advertised for an image whose layers all have erofs images. |
-| inject | containerd mode: make a layer a committed overlayfs snapshot in containerd whose `fs` is a symlink to the layer's erofs mount, so containerd skips its download and unpack ([ARCHITECTURE.md §2](ARCHITECTURE.md#inject)). |
-| mode | `--mode`: `containerd` (inject layers into containerd, the default), `containerd-revert` (undo that; used by the revert), `crio` (read-only store and pull trigger) or `crio-unpublish` (empty the store; used by rollback). |
+| inject | containerd mode: make a layer a committed overlayfs snapshot in containerd whose `fs` is a symlink to the layer's erofs mount, so containerd skips its download and unpack ([ARCHITECTURE.md §2](ARCHITECTURE.md#inject)). CRI-O mode: add a layer to CRI-O's containers/storage store whose `diff` is a symlink to the layer's erofs mount ([ARCHITECTURE.md §3](ARCHITECTURE.md#3-cri-o-mode)). |
+| mode | `--mode`: `containerd` (inject layers into containerd, the default), `containerd-revert` (undo that; used by the revert), `crio` (inject layers into CRI-O's store) or `crio-revert` (undo that; used by rollback). |
 | node | A Kubernetes node or a host running containerd or CRI-O with one containersnapd. |
 | pull trigger | An endpoint on 127.0.0.1 listed first for each covered registry: `:19891` in containerd's `hosts.toml` (containerd mode), `:19890` as a registry mirror (CRI-O mode). It always answers 404; a manifest request only tells containersnapd to provide the image's layers first. |
-| read-only store | CRI-O mode: the containers/storage store at `<data root>/crio/store` whose layers are erofs mounts, listed in CRI-O's `storage.conf` `additionalimagestores`. |
 | tracker | Mesh discovery: one of the 3 nodes that HRW picks to hold a chain's advertisements. It holds records, not the erofs image. |
 
 ## Retired words
