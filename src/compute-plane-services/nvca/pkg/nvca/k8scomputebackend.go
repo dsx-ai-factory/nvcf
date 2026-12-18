@@ -1744,6 +1744,27 @@ func (c K8sComputeBackend) GetICMSRequestUpdatesForCreatePodRequest(ctx context.
 		if c.bk8s.shouldReportInstanceStatusHeartbeat(ctx, req, st.ID,
 			string(types.ICMSInstanceTerminated), st.LastReportedStatus, st.LastReportedTimestamp) {
 
+			// NVCA removed this Pod because it was asked to: that is a requested termination, not a
+			// Pod that went missing.
+			if termReq := c.bk8s.findTerminationRequest(req.Spec.RequestID, id); termReq != nil {
+				payload := terminationRequestPayload(termReq)
+				// A termination with a failure category, a maintenance eviction, is counted like the other
+				// terminal failures, once.
+				if m := nvcametrics.FromContext(ctx); m != nil && !reportedTerminated && payload.FailureCategory != "" {
+					m.RecordWorkloadStatus(
+						workloadtypes.WorkloadTypeContainer,
+						nvcametrics.ActionToWorkloadKind(req.Spec.Action),
+						workloadtypes.WorkloadStatusFailure,
+						workloadtypes.FailureCategory(payload.FailureCategory),
+					)
+				}
+				return types.ICMSRequestUpdateInfo{
+					RequestID:  req.Spec.RequestID,
+					InstanceID: id,
+					Payload:    payload,
+				}, nil
+			}
+
 			srUpdateInfo := types.ICMSRequestUpdateInfo{
 				RequestID:  req.Spec.RequestID,
 				InstanceID: id,
@@ -2052,41 +2073,37 @@ func reqStatusToState(reqStatus nvcav2beta1.RequestStatus) types.ICMSInstanceReq
 	}
 }
 
+// terminationRequestPayload is the terminated report for an instance that the termination request
+// termReq asked to remove. A user undeploy carries no cause. A maintenance eviction is the
+// platform's own doing and carries its cause and category.
+func terminationRequestPayload(termReq *nvcav2beta1.ICMSRequest) types.ICMSInstanceStatusUpdateRequest {
+	payload := types.ICMSInstanceStatusUpdateRequest{
+		Status:        types.ICMSRequestInstanceTerminatedByUser,
+		InstanceState: types.ICMSInstanceTerminated,
+		Action:        toLegacyAction(termReq.Spec.Action),
+		RequestState:  types.ICMSInstanceRequestClosed,
+	}
+	if msgID, exists := termReq.Labels[SQSMessageIDKey]; exists && strings.HasPrefix(msgID, "evict-maint-") {
+		payload.Status = types.ICMSRequestInstanceTerminatedByService
+		payload.TerminationCause = types.ICMSInstanceTerminatedServiceMaintenance
+		payload.SystemFailure = string(types.ICMSInstanceTerminatedServiceMaintenance)
+		payload.FailureCategory = string(nvcametrics.ICMSInstanceStateToFailureCategory(
+			types.ICMSInstanceTerminatedServiceMaintenance))
+	}
+	return payload
+}
+
 func (c K8sComputeBackend) GetICMSRequestUpdatesForTerminationRequest(ctx context.Context, req *nvcav2beta1.ICMSRequest) []types.ICMSRequestUpdateInfo {
 	log := core.GetLogger(ctx)
 	var icmsRequestUpdates []types.ICMSRequestUpdateInfo
 
-	// Check if this is an eviction maintenance termination request
-	isEvictionMaintenance := false
-	if req.Labels != nil {
-		if msgID, exists := req.Labels[SQSMessageIDKey]; exists && strings.HasPrefix(msgID, "evict-maint-") {
-			isEvictionMaintenance = true
-		}
-	}
-
 	for id, st := range req.Status.Instances {
 		if !strings.EqualFold(string(types.ICMSInstanceTerminated), st.LastReportedStatus) {
-			updateInfo := types.ICMSRequestUpdateInfo{
+			icmsRequestUpdates = append(icmsRequestUpdates, types.ICMSRequestUpdateInfo{
 				RequestID:  req.Spec.RequestID,
 				InstanceID: id,
-				Payload: types.ICMSInstanceStatusUpdateRequest{
-					Status:        types.ICMSRequestInstanceTerminatedByUser,
-					InstanceState: types.ICMSInstanceTerminated,
-					Action:        toLegacyAction(req.Spec.Action),
-					RequestState:  types.ICMSInstanceRequestClosed,
-				},
-			}
-
-			// Set maintenance termination cause for eviction maintenance requests
-			if isEvictionMaintenance {
-				updateInfo.Payload.Status = types.ICMSRequestInstanceTerminatedByService
-				updateInfo.Payload.TerminationCause = types.ICMSInstanceTerminatedServiceMaintenance
-				updateInfo.Payload.SystemFailure = string(types.ICMSInstanceTerminatedServiceMaintenance)
-				updateInfo.Payload.FailureCategory = string(nvcametrics.ICMSInstanceStateToFailureCategory(
-					types.ICMSInstanceTerminatedServiceMaintenance))
-			}
-
-			icmsRequestUpdates = append(icmsRequestUpdates, updateInfo)
+				Payload:    terminationRequestPayload(req),
+			})
 		}
 	}
 	log.Debugf("ICMSRequestStatusUpdate: %v updates for TerminationRequest", len(icmsRequestUpdates))
