@@ -27,7 +27,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"strconv"
 	"strings"
 
 	"github.com/Masterminds/semver/v3"
@@ -313,11 +312,12 @@ func parseFile(raw []byte, name string, version int) (*File, error) {
 	if _, ok := f.Checks["tools"]; ok {
 		for _, key := range []string{"helm", "helmfile", "helm_diff"} {
 			r := f.Tools[key]
-			if _, err := semver.NewVersion(r.Min); err != nil {
+			min, err := semver.NewVersion(r.Min)
+			if err != nil {
 				return nil, fmt.Errorf("%s: missing or invalid tools.%s.min", name, key)
 			}
 			if r.Below != "" {
-				if _, err := semver.NewVersion(r.Below); err != nil || Compare(r.Min, r.Below) >= 0 {
+				if max, err := semver.NewVersion(r.Below); err != nil || !min.LessThan(max) {
 					return nil, fmt.Errorf("%s: invalid tools.%s.below", name, key)
 				}
 			}
@@ -351,49 +351,22 @@ func parseFile(raw []byte, name string, version int) (*File, error) {
 // Doc returns the guide section and remedy for a check.
 func (f *File) Doc(id string) CheckDoc { return f.Checks[id] }
 
-var numbers = regexp.MustCompile(`\d+`)
-
-// Compare compares two dotted versions numerically: -1, 0 or 1. Text such as
-// a leading v or a build suffix is ignored.
-func Compare(a, b string) int {
-	x, y := parts(a), parts(b)
-	for i := 0; i < len(x) || i < len(y); i++ {
-		var p, q int
-		if i < len(x) {
-			p = x[i]
-		}
-		if i < len(y) {
-			q = y[i]
-		}
-		if p != q {
-			if p < q {
-				return -1
-			}
-			return 1
-		}
-	}
-	return 0
-}
-
-func parts(v string) []int {
-	// Drop a build suffix such as +g813176c before reading the numbers.
-	if i := strings.IndexAny(v, "+ "); i >= 0 {
-		v = v[:i]
-	}
-	var out []int
-	for _, n := range numbers.FindAllString(v, 3) {
-		i, _ := strconv.Atoi(n)
-		out = append(out, i)
-	}
-	return out
-}
-
-// Contains reports whether the version satisfies the range.
+// Contains compares tool versions using SemVer. Stable requirements do not
+// admit prereleases, including candidates for releases above the minimum.
 func (r Range) Contains(v string) bool {
-	if r.Min != "" && Compare(v, r.Min) < 0 {
+	version, err := semver.NewVersion(v)
+	if err != nil {
 		return false
 	}
-	return r.Below == "" || Compare(v, r.Below) < 0
+	min, err := semver.NewVersion(r.Min)
+	if err != nil || version.LessThan(min) || (version.Prerelease() != "" && min.Prerelease() == "") {
+		return false
+	}
+	if r.Below == "" {
+		return true
+	}
+	max, err := semver.NewVersion(r.Below)
+	return err == nil && version.LessThan(max)
 }
 
 func (r Range) String() string {

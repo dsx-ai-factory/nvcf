@@ -18,9 +18,11 @@ limitations under the License.
 package values
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 
 	"gopkg.in/yaml.v3"
@@ -207,5 +209,26 @@ cassandra: {serviceRolePassword: new}
 	// Items that need attention come first.
 	if !reflect.DeepEqual(order, []string{"not-carried", "changed", "changed", "carried", "carried"}) {
 		t.Errorf("order: %v", order)
+	}
+}
+
+func TestLoadRedactsInvalidYAML(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "values.yaml")
+	if err := os.WriteFile(file, []byte("x: one\nprivate-fixture: two\nprivate-fixture: three\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	_, err := Load(file)
+	if err == nil || !strings.Contains(err.Error(), "line 3") || strings.Contains(err.Error(), "private-fixture") || errors.Unwrap(err) == nil {
+		t.Fatalf("unexpected YAML diagnostic: %v", err)
+	}
+}
+
+func TestCarryOverReplacedParent(t *testing.T) {
+	old := parse(t, "gateway: {replicas: 1}")
+	for raw, want := range map[string]string{"gateway: null": "changed", "gateway: false": "changed", "gateway: []": "changed", "gateway: {}": "not-carried", "{}": "not-carried"} {
+		got := CarryOver(nil, old, nil, parse(t, raw))
+		if len(got) != 1 || got[0].State != want {
+			t.Errorf("%s: %+v", raw, got)
+		}
 	}
 }

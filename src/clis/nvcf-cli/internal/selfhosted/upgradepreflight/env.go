@@ -73,13 +73,14 @@ type Env struct {
 	CassandraPasswordNote string
 
 	// Filled by checks for later checks and for the report.
-	Installed      map[string]string
-	config         *targetConfig
-	renders        *renderResult
-	helm           *helmReleases
-	controlNodes   *nodeList
-	receiptVersion string
-	ruleIndex      map[string]ruleChoice
+	Installed        map[string]string
+	config           *targetConfig
+	renders          *renderResult
+	helm             *helmReleases
+	controlNodes     *nodeList
+	receiptVersion   string
+	oldStackVerified bool
+	ruleIndex        map[string]ruleChoice
 }
 
 type ruleChoice struct {
@@ -321,6 +322,7 @@ func perCompute(id string, f func(context.Context, *Env, Compute) report.Result)
 
 // RunAll runs every check of the phase and fills the report.
 func RunAll(ctx context.Context, e *Env, rep *report.Report) {
+	e.oldStackVerified = false
 	if e.Installed == nil {
 		e.Installed = map[string]string{}
 	}

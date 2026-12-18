@@ -36,7 +36,8 @@ func write(t *testing.T, path, content string) {
 }
 
 func TestLoad(t *testing.T) {
-	dir := t.TempDir()
+	dir := filepath.Join(t.TempDir(), "nvcf[1]")
+	write(t, filepath.Join(dir, "inventories/ignore.txt"), "not JSON")
 	write(t, filepath.Join(dir, "manifest.json"), `{"version":"1.1.1","stacks":{"control-plane":{"version":"1.1.9"},"compute-plane":{"version":"1.1.1"},"observability":{"version":"1.1.0"}}}`)
 	write(t, filepath.Join(dir, "inventories/a.json"), `{"artifacts":[
 	  {"type":"container-image","repository":"nvcr.io/nvidia/nvcf/api","version":"1.2.0"},
@@ -94,7 +95,7 @@ func TestSplitImage(t *testing.T) {
 	}{
 		{"nvcr.io/nvidia/nvcf/nvcf-service-oss:1.28.4", "nvcr.io/nvidia/nvcf/nvcf-service-oss", "1.28.4", true},
 		{"registry.local:5000/team/api:2.6.3-nv-1.3.9", "registry.local:5000/team/api", "2.6.3-nv-1.3.9", true},
-		{"nvcr.io/nvidia/nvcf/api:1.2.0@sha256:abc", "nvcr.io/nvidia/nvcf/api", "1.2.0", true},
+		{"nvcr.io/nvidia/nvcf/api:1.2.0@sha256:abc", "", "", false},
 		{"nvcr.io/nvidia/nvcf/api@sha256:abc", "", "", false},
 		{"registry.local:5000/team/api", "registry.local:5000/team/api", "latest", true},
 		{"busybox", "registry-1.docker.io/library/busybox", "latest", true},

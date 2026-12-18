@@ -608,10 +608,8 @@ func TestRepositoryPairs(t *testing.T) {
 }
 
 func TestVersionKeyMatchesTheGuideScript(t *testing.T) {
-	// Flavoured tags compare by their numbers; the newest of several tags wins.
-	tag, _, ok := newest([]string{"2.6.3-nv-1.3.9", "2.6.3-nv-1.3.10", "latest"})
-	if !ok || tag != "2.6.3-nv-1.3.10" {
-		t.Errorf("newest = %q", tag)
+	if !lessKey(versionKey("2.6.3-nv-1.3.9"), versionKey("2.6.3-nv-1.3.10")) {
+		t.Error("flavoured tags must compare numerically")
 	}
 	if !lessKey(versionKey("1.9.0"), versionKey("1.18.2")) || lessKey(versionKey("1.2.0"), versionKey("1.2")) {
 		t.Error("numeric comparison")
@@ -1357,7 +1355,7 @@ func TestContinueAfterComputeRenderError(t *testing.T) {
 	f := healthy()
 	e := newEnv(t, f)
 	e.Compute = append(e.Compute, Compute{Name: "next", Kube: f})
-	write(t, e.registrationPath("next"), "clusterID: id-2\n")
+	write(t, e.registrationPath("next"), "clusterID: id-2\nncaID: nca-2\n")
 	e.Run = func(ctx context.Context, c Command) ([]byte, error) {
 		if filepath.Base(c.OutputDir) == "compute-poc-gpu" {
 			return nil, errUnavailable
@@ -1450,4 +1448,203 @@ func TestRenderCauseIsSanitized(t *testing.T) {
 			t.Error(err)
 		}
 	}
+}
+
+func TestToolPrereleases(t *testing.T) {
+	for command, output := range map[string]string{
+		"helm version --short": "v3.12.0-rc.1+build",
+		"helmfile --version":   "helmfile version 1.1.0-rc.1",
+		"helm plugin list":     "diff\t3.11.0-rc.1\tPreview",
+	} {
+		f := healthy()
+		f.answers[command] = output
+		expect(t, runAll(t, newEnv(t, f)), "tools", report.Failed, "-rc.1")
+	}
+}
+
+func TestRegistrationAccountEvidence(t *testing.T) {
+	for _, side := range []string{"file", "cluster", "mismatch"} {
+		f := healthy()
+		e := newEnv(t, f)
+		key := "get configmap nvcfbackend-self-managed"
+		if side == "file" {
+			write(t, e.registrationPath("poc-gpu"), "clusterID: id-1\nclusterGroupID: group-1\n")
+		} else {
+			f.answers[key] = strings.Replace(f.answers[key], "ncaID: nca-1", "", 1)
+		}
+		if side == "mismatch" {
+			f.answers[key] = strings.Replace(f.answers[key], "id-1", "id-2", 1)
+		}
+		r := runAll(t, e)
+		want := report.Unknown
+		if side == "mismatch" {
+			want = report.Failed
+		}
+		expect(t, r, "registration-file", want, "cannot compare ncaID")
+		if side == "file" {
+			expect(t, r, "render", report.Unknown, "no usable registration file")
+			for _, cmd := range f.seen {
+				if strings.Contains(cmd.OutputDir, "compute-") {
+					t.Error("rendered without an account ID")
+				}
+			}
+		}
+	}
+}
+
+func TestOldSettingsRequireVersionEvidence(t *testing.T) {
+	for _, stamp := range []string{"missing", "", "1.0.8"} {
+		e := newEnv(t, healthy())
+		path := filepath.Join(e.OldControlStack, "VERSION")
+		if stamp == "missing" {
+			if err := os.Remove(path); err != nil {
+				t.Fatal(err)
+			}
+		} else {
+			write(t, path, stamp)
+		}
+		want := report.Unknown
+		if stamp == "1.0.8" {
+			want = report.Failed
+		}
+		rep := runAll(t, e)
+		expect(t, rep, "installed-version", want, "")
+		if len(rep.Review) != 0 || !slices.ContainsFunc(rep.Skipped, func(s report.Skipped) bool { return s.ID == "settings-review" }) {
+			t.Fatal("used unverified settings")
+		}
+	}
+}
+
+func TestPartialStateEvidence(t *testing.T) {
+	t.Run("sequential leadership reports", func(t *testing.T) {
+		f := healthy()
+		f.answers["openbao-server-1 -c openbao"] = bao(true)
+		expect(t, runAll(t, newEnv(t, f)), "openbao-healthy", report.Unknown, "at different times")
+		f.answers["openbao-server-2 -c openbao"] = `{"initialized":true,"sealed":true}`
+		expect(t, runAll(t, newEnv(t, f)), "openbao-healthy", report.Failed, "sealed")
+	})
+	t.Run("unknown and immediate storage classes", func(t *testing.T) {
+		f := healthy()
+		f.answers["get nodes"] = list(nodeJSON("a", "1"), nodeJSON("b", "2"), nodeJSON("c", "3"))
+		f.answers["get persistentvolumeclaims -n"] = list(`{"spec":{"storageClassName":"lost"}}`, `{"spec":{"storageClassName":"fast"}}`)
+		for _, mode := range []string{"Immediate", "WaitForFirstConsumer"} {
+			f.answers["get storageclasses"] = list(`{"metadata":{"name":"fast"},"volumeBindingMode":"` + mode + `"}`)
+			e := newEnv(t, f)
+			setMode(t, e, "enforced")
+			r := runAll(t, e)
+			want := report.Unknown
+			if mode == "Immediate" {
+				want = report.Failed
+				expect(t, r, "ha-capacity", want, "StorageClass fast")
+			}
+			expect(t, r, "ha-capacity", want, "unknown StorageClass")
+		}
+	})
+}
+
+func TestSnapshotMembers(t *testing.T) {
+	for _, tc := range []struct {
+		spec, pod string
+		want      report.Status
+	}{
+		{`{}`, "cassandra-0", report.Satisfied},
+		{`{"replicas":3}`, "cassandra-0", report.Unknown},
+		{`{"replicas":1}`, "cassandra-1", report.Unknown},
+		{`{"replicas":1,"ordinals":{"start":2}}`, "cassandra-2", report.Satisfied},
+		{`{"replicas":"1"}`, "cassandra-0", report.Unknown},
+	} {
+		f := healthy()
+		f.answers["get statefulset cassandra"] = `{"spec":` + tc.spec + `}`
+		f.answers["get pods -n cassandra-system"] = list(pod(tc.pod, "cassandra"))
+		e := newEnv(t, f)
+		if r := backupsPresent(t.Context(), e); r.Status != tc.want {
+			t.Errorf("%s: %+v", tc.spec, r)
+		}
+		f.answers["nodetool listsnapshots"] = "There are no snapshots"
+		if r := backupsPresent(t.Context(), e); r.Status != report.Failed {
+			t.Error("lost missing snapshot", r)
+		}
+	}
+}
+
+func TestReplicaEvidence(t *testing.T) {
+	for _, tc := range []struct{ live, planned, want string }{
+		{`{}`, "{replicas: 3}", "yes"},
+		{`{"replicas":"1"}`, "{replicas: 3}", "unknown"},
+		{`null`, "{replicas: 3}", "unknown"},
+		{`{"replicas":1}`, "{}", "no"},
+		{`{"replicas":1}`, `{replicas: "3"}`, "unknown"},
+		{`{"replicas":1}`, "null", "unknown"},
+	} {
+		f := healthy()
+		f.answers["get statefulset cassandra"] = `{"spec":` + tc.live + `}`
+		f.render = strings.Replace(controlManifest, "{replicas: 1}", tc.planned, 1)
+		e := newEnv(t, f)
+		setMode(t, e, "preferred")
+		answers := applicableSections(t.Context(), e)
+		if !slices.ContainsFunc(answers, func(a report.Applies) bool { return a.ID == "cassandra-expansion" && a.Answer == tc.want }) {
+			t.Errorf("%+v: %+v", tc, answers)
+		}
+	}
+}
+
+func TestWorkloadImageComparison(t *testing.T) {
+	f := healthy()
+	// The old repository is mirrored. Its maximum tag increases, but the
+	// second deployment moves backwards. A second namespace uses the same name.
+	f.answers["get deployments,statefulsets,daemonsets -A"] = list(
+		`{"metadata":{"namespace":"nvcf","name":"first"},"spec":{"template":{"spec":{"containers":[{"name":"api","image":"old.example/api:8"}]}}}}`,
+		`{"metadata":{"namespace":"nvcf","name":"second"},"spec":{"template":{"spec":{"containers":[{"name":"api","image":"old.example/api:5"}],"initContainers":[{"name":"init","image":"old.example/api:4"}]}}}}`,
+		`{"metadata":{"namespace":"other","name":"second"},"spec":{"template":{"spec":{"containers":[{"name":"api","image":"old.example/api:1"}]}}}}`)
+	f.render = `kind: Deployment
+metadata: {name: first, namespace: nvcf}
+spec: {template: {spec: {containers: [{name: api, image: "mirror.example/api:9"}]}}}
+---
+kind: Deployment
+metadata: {name: second, namespace: nvcf}
+spec:
+  template:
+    spec:
+      containers: [{name: api, image: "mirror.example/api:3"}]
+      initContainers: [{name: init, image: "mirror.example/api:6"}]
+---
+kind: Deployment
+metadata: {name: first, namespace: new}
+spec: {template: {spec: {containers: [{name: api, image: "mirror.example/api:1"}]}}}
+`
+	e := newEnv(t, f)
+	e.Compute = nil
+	r := noImageMovesBack(t.Context(), e)
+	if r.Status != report.Failed || len(r.Observations) != 1 || !strings.Contains(r.Observations[0], "nvcf/second") || !strings.Contains(r.Observations[0], "running 5, the render pulls 3") {
+		t.Fatalf("missed downgrade: %+v", r)
+	}
+	f.render = strings.Replace(f.render, "api:3", "api:5", 1)
+	e = newEnv(t, f)
+	e.Compute = nil
+	if r := noImageMovesBack(t.Context(), e); r.Status != report.Satisfied {
+		t.Fatal(r)
+	}
+	f.render = strings.Replace(f.render, "name: second, namespace: nvcf", "name: second", 1)
+	e = newEnv(t, f)
+	e.Compute = nil
+	if r := noImageMovesBack(t.Context(), e); r.Status != report.Unknown {
+		t.Fatal("ambiguous namespace", r)
+	}
+}
+
+func TestDigestCannotProveTag(t *testing.T) {
+	const tag = "nvcf-service-oss:1.28.4"
+	digest := "@sha256:" + strings.Repeat("a", 64)
+	for _, ref := range []string{tag + digest, "nvcf-service-oss" + digest} {
+		f := healthy()
+		f.render = strings.Replace(controlManifest, tag, ref, 1)
+		r := runAll(t, newEnv(t, f))
+		for _, id := range []string{"images-match-release", "no-image-moves-back"} {
+			expect(t, r, id, report.Unknown, "no comparable tag")
+		}
+	}
+	f := healthy()
+	key := "get deployments,statefulsets,daemonsets -A"
+	f.answers[key] = strings.Replace(f.answers[key], "1.18.2", "1.18.2"+digest, 1)
+	expect(t, runAll(t, newEnv(t, f)), "no-image-moves-back", report.Unknown, "running tag")
 }

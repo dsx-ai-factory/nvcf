@@ -44,6 +44,30 @@ func backupsPresent(ctx context.Context, e *Env) report.Result {
 		obs = append(obs, shortErr(err))
 	}
 	l := e.Loc.Cassandra
+	layout, err := e.cassandraLayout(ctx)
+	if err != nil {
+		st = report.Unknown
+		obs = append(obs, "cannot determine the expected Cassandra members: "+shortErr(err))
+	} else {
+		// A different pod with the same selector cannot stand in for a missing ordinal.
+		seen := make(map[string]bool)
+		for _, pod := range pods {
+			seen[pod] = true
+		}
+		if len(seen) != layout.replicas {
+			st = report.Unknown
+			obs = append(obs, fmt.Sprintf("expected %d Cassandra members, found %d running", layout.replicas, len(seen)))
+		} else {
+			for i := 0; i < layout.replicas; i++ {
+				name := fmt.Sprintf("%s-%d", l.StatefulSet, layout.start+i)
+				if !seen[name] {
+					st = report.Unknown
+					obs = append(obs, "cannot inspect expected Cassandra member "+name)
+					break
+				}
+			}
+		}
+	}
 	for _, p := range pods {
 		out, err := e.Control.Snapshots(kube.Pod{Context: ctx, Namespace: l.Namespace, Name: p, Container: l.Container})
 		if err != nil {
@@ -192,15 +216,15 @@ func applicableSections(ctx context.Context, e *Env) []report.Applies {
 		case s.ID == "ha-replication":
 			a.Answer, a.Reason = yesNo(mode != "none"), "highAvailability.mode is "+mode
 		case s.ID == "cassandra-expansion":
-			replicas, err := e.cassandraReplicas(ctx)
+			layout, err := e.cassandraLayout(ctx)
 			if err != nil {
 				a.Answer, a.Reason = "unknown", "the Cassandra member count could not be read"
 				break
 			}
 			r := e.rendered(ctx)
 			if target, ok := r.statefulSets[e.Loc.Cassandra.StatefulSet]; ok {
-				a.Answer = yesNo(replicas == 1 && target > 1)
-				a.Reason = fmt.Sprintf("Cassandra runs %d member(s) and the render sets %d (highAvailability.mode %s)", replicas, target, mode)
+				a.Answer = yesNo(layout.replicas == 1 && target > 1)
+				a.Reason = fmt.Sprintf("Cassandra runs %d member(s) and the render sets %d (highAvailability.mode %s)", layout.replicas, target, mode)
 				break
 			}
 			a.Answer, a.Reason = "unknown", "no render confirmed the target size"
@@ -219,18 +243,33 @@ func yesNo(b bool) string {
 	return "no"
 }
 
-func (e *Env) cassandraReplicas(ctx context.Context) (int, error) {
+type cassandraLayout struct {
+	replicas int
+	start    int
+}
+
+func (e *Env) cassandraLayout(ctx context.Context) (cassandraLayout, error) {
 	var sts kube.Object
 	l := e.Loc.Cassandra
 	if err := e.Control.Read(ctx, &sts, "statefulsets", l.Namespace, l.StatefulSet, ""); err != nil {
-		return 0, err
+		return cassandraLayout{}, err
 	}
-	var spec struct {
-		Replicas *int `json:"replicas"`
+	var spec *struct {
+		Replicas json.RawMessage `json:"replicas"`
+		Ordinals struct {
+			Start int32 `json:"start"`
+		} `json:"ordinals"`
 	}
-	_ = json.Unmarshal(sts.Spec, &spec)
-	if spec.Replicas == nil {
-		return 1, nil
+	if err := json.Unmarshal(sts.Spec, &spec); err != nil || spec == nil || spec.Ordinals.Start < 0 {
+		return cassandraLayout{}, fmt.Errorf("invalid Cassandra StatefulSet spec")
 	}
-	return *spec.Replicas, nil
+	layout := cassandraLayout{replicas: 1, start: int(spec.Ordinals.Start)}
+	if spec.Replicas != nil {
+		var n *int32
+		if err := json.Unmarshal(spec.Replicas, &n); err != nil || n == nil || *n < 0 {
+			return cassandraLayout{}, fmt.Errorf("invalid Cassandra StatefulSet replicas")
+		}
+		layout.replicas = int(*n)
+	}
+	return layout, nil
 }

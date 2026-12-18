@@ -48,3 +48,23 @@ func TestUpgradeManifestProbe(t *testing.T) {
 		}
 	}
 }
+
+func TestParseImageRegistry(t *testing.T) {
+	for _, ref := range []string{"alpine:v1", "docker.io/alpine:v1", "index.docker.io/alpine:v1"} {
+		got, err := ParseImage(ref)
+		if err != nil || got != (ImageReference{Host: "registry-1.docker.io", Repository: "library/alpine", Reference: "v1"}) {
+			t.Fatalf("ParseImage(%q) = %+v, %v", ref, got, err)
+		}
+	}
+	for _, host := range []string{"[2001:db8::1]", "[2001:db8::1]:5000"} {
+		got, err := ParseImage(host + "/team/app:v1")
+		if err != nil || got.Host != host || got.Repository != "team/app" || got.Reference != "v1" {
+			t.Fatalf("%s: %+v %v", host, got, err)
+		}
+	}
+	for _, host := range []string{"[bad::host]", "[127.0.0.1]", "[::1]:99999", "[::1", "[::1]:abc", "[fe80::1%eth0]"} {
+		if _, err := ParseImage(host + "/team/app:v1"); err == nil {
+			t.Errorf("accepted %s", host)
+		}
+	}
+}

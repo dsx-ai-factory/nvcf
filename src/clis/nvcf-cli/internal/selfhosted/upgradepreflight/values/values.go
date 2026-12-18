@@ -31,6 +31,24 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
+// Keep decoder details available through errors.Unwrap, never in reports.
+type decodeError struct {
+	path  string
+	cause error
+}
+
+var yamlLine = regexp.MustCompile("(?m)^(?:yaml: |  )(line [0-9]+):")
+
+func (e *decodeError) Error() string {
+	msg := e.path + ": invalid YAML mapping"
+	if location := yamlLine.FindStringSubmatch(e.cause.Error()); location != nil {
+		msg += " at " + location[1]
+	}
+	return msg
+}
+
+func (e *decodeError) Unwrap() error { return e.cause }
+
 // Load reads a YAML or JSON values file.
 func Load(path string) (map[string]any, error) {
 	raw, err := os.ReadFile(path)
@@ -39,7 +57,7 @@ func Load(path string) (map[string]any, error) {
 	}
 	out := map[string]any{}
 	if err := yaml.Unmarshal(raw, &out); err != nil {
-		return nil, fmt.Errorf("%s: invalid YAML mapping", path)
+		return nil, &decodeError{path: path, cause: err}
 	}
 	return out, nil
 }
@@ -175,11 +193,10 @@ func CarryOver(oldBase, oldEnv, newBase, newEnv map[string]any) []Carried {
 		}
 		cur := newEffective[path]
 		c := Carried{Path: path, Old: Show(path, old), New: Show(path, cur), Pin: pin.MatchString(path)}
-		_, setInNewEnv := newEnvFlat[path]
 		switch {
 		case same(cur, old):
 			c.State = "carried"
-		case !setInNewEnv && !setUnder(newEnvFlat, path):
+		case !explicitOverride(newEnvFlat, path):
 			c.State = "not-carried"
 		default:
 			c.State = "changed"
@@ -196,10 +213,12 @@ func CarryOver(oldBase, oldEnv, newBase, newEnv map[string]any) []Carried {
 	return out
 }
 
-// setUnder reports whether the flat map sets the path or anything below it.
-func setUnder(flat map[string]any, path string) bool {
-	for p := range flat {
-		if p == path || strings.HasPrefix(p, path+".") {
+// A scalar, list or null at an ancestor replaces the entire old subtree.
+// Empty maps merge with the base, so they do not replace child settings.
+func explicitOverride(flat map[string]any, path string) bool {
+	for p, value := range flat {
+		_, mapping := value.(map[string]any)
+		if p == path || strings.HasPrefix(p, path+".") || (!mapping && strings.HasPrefix(path, p+".")) {
 			return true
 		}
 	}

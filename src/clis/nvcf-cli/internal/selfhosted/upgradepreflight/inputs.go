@@ -35,7 +35,7 @@ import (
 	"nvcf-cli/internal/selfhosted/upgradepreflight/values"
 )
 
-var versionText = regexp.MustCompile(`\d+\.\d+(\.\d+)?`)
+var versionText = regexp.MustCompile(`\d+\.\d+(\.\d+)?(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?`)
 
 // toolVersion runs a command and returns the first version in its output.
 func (e *Env) toolVersion(ctx context.Context, name string, args ...string) (string, error) {
@@ -295,6 +295,9 @@ var replicaPath = regexp.MustCompile(`(?i)(^|\.)replica(Count|s)$`)
 func settingsReview(e *Env) ([]report.ReviewItem, string) {
 	if e.OldControlStack == "" {
 		return nil, "--old-control-plane-stack not given"
+	}
+	if !e.oldStackVerified {
+		return nil, "old package VERSION was not verified against the upgrade receipt"
 	}
 	c := e.configuration()
 	if c.err != nil {

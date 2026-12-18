@@ -21,6 +21,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"net/netip"
 	"regexp"
 	"strings"
 	"time"
@@ -60,17 +61,29 @@ func ParseImage(image string) (ImageReference, error) {
 			host, repo = first, name[i+1:]
 		}
 	}
-	if !validRegistry.MatchString(host) || !validRepo.MatchString(repo) || !validRef.MatchString(ref) {
+	if !validRegistryHost(host) || !validRepo.MatchString(repo) || !validRef.MatchString(ref) {
 		return ImageReference{}, fmt.Errorf("invalid image reference")
 	}
 	r := ImageReference{Host: host, Repository: repo, Reference: ref}
-	if host == "docker.io" {
+	if host == "docker.io" || host == "index.docker.io" {
 		r.Host = "registry-1.docker.io"
 		if !strings.Contains(repo, "/") {
 			r.Repository = "library/" + repo
 		}
 	}
 	return r, nil
+}
+
+func validRegistryHost(host string) bool {
+	if !strings.HasPrefix(host, "[") {
+		return validRegistry.MatchString(host)
+	}
+	if strings.HasSuffix(host, "]") {
+		addr, err := netip.ParseAddr(host[1 : len(host)-1])
+		return err == nil && addr.Is6() && addr.Zone() == ""
+	}
+	endpoint, err := netip.ParseAddrPort(host)
+	return err == nil && endpoint.Addr().Is6() && endpoint.Addr().Zone() == ""
 }
 
 const manifestAccept = "application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, " +

@@ -143,3 +143,15 @@ func TestIndexFileCannotEscapeBundle(t *testing.T) {
 		t.Fatal("accepted rules outside the index directory")
 	}
 }
+
+func TestToolRange(t *testing.T) {
+	r := Range{Min: "3.12.0", Below: "4.0.0"}
+	for v, want := range map[string]bool{
+		"3.12.0-rc.1": false, "3.15.0-beta.2+build.1": false, "3.12.0+build.9": true,
+		"3.11.9": false, "4.0.0": false, "v3.13.0": true,
+	} {
+		if r.Contains(v) != want {
+			t.Errorf("range %s, version %s", r, v)
+		}
+	}
+}

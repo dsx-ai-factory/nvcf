@@ -44,10 +44,19 @@ import (
 	"nvcf-cli/internal/selfhosted/upgradepreflight/values"
 )
 
+type workload struct {
+	kind, namespace, name string
+}
+
+type imageUse struct {
+	workload
+	container, ref string
+}
+
 type renderPlane struct {
 	label   string
 	cluster kube.Reader
-	images  []string
+	images  []imageUse
 }
 
 // renderResult shares evidence from independent stack renders across checks.
@@ -114,7 +123,7 @@ var (
 
 // collectImages reads rendered manifests. Images in pod specs go to pods;
 // other concrete references written as an image go to handed.
-func collectImages(dir string, pods, handed map[string]bool, statefulSets map[string]int) (int, error) {
+func collectImages(dir string, pods map[imageUse]bool, handed map[string]bool, statefulSets map[string]int) (int, error) {
 	files := 0
 	var invalid bool
 	err := filepath.WalkDir(dir, func(path string, d os.DirEntry, err error) error {
@@ -196,10 +205,15 @@ func statefulSetReplicas(doc any, into map[string]int) {
 	if name == "" {
 		return
 	}
-	replicas := 1 // the Kubernetes default
-	if spec, ok := m["spec"].(map[string]any); ok {
-		if n, ok := spec["replicas"].(int); ok {
-			replicas = n
+	spec, ok := m["spec"].(map[string]any)
+	if !ok {
+		return
+	}
+	replicas := 1 // the Kubernetes default for an omitted field
+	if raw, set := spec["replicas"]; set {
+		replicas, ok = raw.(int)
+		if !ok || replicas < 0 || replicas > 1<<31-1 {
+			return
 		}
 	}
 	into[name] = replicas
@@ -207,7 +221,7 @@ func statefulSetReplicas(doc any, into map[string]int) {
 
 // Only test hooks are excluded. An upgrade hook can share a manifest or
 // even an image with a test, so filter documents before collecting references.
-func collectDocument(doc any, pods, handed map[string]bool, sets map[string]int) {
+func collectDocument(doc any, pods map[imageUse]bool, handed map[string]bool, sets map[string]int) {
 	m, ok := doc.(map[string]any)
 	if !ok {
 		return
@@ -236,10 +250,13 @@ func collectDocument(doc any, pods, handed map[string]bool, sets map[string]int)
 		return
 	}
 	statefulSetReplicas(doc, sets)
-	walkImages(doc, pods, handed)
+	kind, _ := m["kind"].(string)
+	ns, _ := meta["namespace"].(string)
+	name, _ := meta["name"].(string)
+	walkImages(doc, workload{kind, ns, name}, pods, handed)
 }
 
-func walkImages(v any, pods, handed map[string]bool) {
+func walkImages(v any, owner workload, pods map[imageUse]bool, handed map[string]bool) {
 	switch t := v.(type) {
 	case map[string]any:
 		for k, child := range t {
@@ -249,7 +266,8 @@ func walkImages(v any, pods, handed map[string]bool) {
 				for _, c := range list {
 					container, _ := c.(map[string]any)
 					if image, _ := container["image"].(string); image != "" {
-						pods[image] = true
+						name, _ := container["name"].(string)
+						pods[imageUse{owner, k + "/" + name, image}] = true
 					}
 				}
 			default:
@@ -257,11 +275,11 @@ func walkImages(v any, pods, handed map[string]bool) {
 					handed[ref] = true
 				}
 			}
-			walkImages(child, pods, handed)
+			walkImages(child, owner, pods, handed)
 		}
 	case []any:
 		for _, child := range t {
-			walkImages(child, pods, handed)
+			walkImages(child, owner, pods, handed)
 		}
 	case string:
 		// ConfigMaps also contain references inside embedded configuration.
@@ -310,7 +328,7 @@ func (e *Env) rendered(ctx context.Context) *renderResult {
 			return
 		}
 		// Valid documents can still prove a failure in an incomplete render.
-		pods, other, sets := map[string]bool{}, map[string]bool{}, map[string]int{}
+		pods, other, sets := map[imageUse]bool{}, map[string]bool{}, map[string]int{}
 		files, err := collectImages(out, pods, other, sets)
 		if err != nil {
 			r.gap(label + ": " + shortErr(err))
@@ -324,15 +342,14 @@ func (e *Env) rendered(ctx context.Context) *renderResult {
 			r.statefulSets = sets
 		}
 		part := renderPlane{label: label, cluster: cluster}
-		for ref := range pods {
-			images[ref] = true
-			part.images = append(part.images, ref)
+		for use := range pods {
+			images[use.ref] = true
+			delete(other, use.ref)
+			part.images = append(part.images, use)
 		}
 		for ref := range other {
-			if !pods[ref] {
-				handed[ref] = true
-				part.images = append(part.images, ref)
-			}
+			handed[ref] = true
+			part.images = append(part.images, imageUse{ref: ref})
 		}
 		r.planes = append(r.planes, part)
 		r.parts = append(r.parts, fmt.Sprintf("%s: %d manifests, %d images", label, files, len(pods)))
@@ -354,7 +371,7 @@ func (e *Env) rendered(ctx context.Context) *renderResult {
 		reg := e.registrationPath(c.Name)
 		id, err := loadRegistration(reg)
 		label := "compute " + c.Name
-		if err != nil {
+		if err != nil || id["ncaID"] == "" {
 			r.gap(label + ": not rendered, no usable registration file")
 			continue
 		}
@@ -559,26 +576,11 @@ func lessKey(a, b []int) bool {
 	return len(a) < len(b)
 }
 
-// newest returns the tag with the highest numeric key.
-func newest(tags []string) (string, []int, bool) {
-	best, bestKey, found := "", []int(nil), false
-	for _, t := range tags {
-		k := versionKey(t)
-		if len(k) == 0 {
-			continue
-		}
-		if !found || lessKey(bestKey, k) || (!lessKey(k, bestKey) && t > best) {
-			best, bestKey, found = t, k, true
-		}
-	}
-	return best, bestKey, found
-}
-
 // pairRepositories follows the guide's image comparison. Exact matches
 // take precedence. A mirror is safe to infer only for a unique pair.
-func pairRepositories(left, right map[string][]string) (map[string]string, []string) {
+func pairRepositories[T any](left, right map[string][]T) (map[string]string, []string) {
 	pairs := map[string]string{}
-	unpaired := func(a, b map[string][]string) map[string][]string {
+	unpaired := func(a, b map[string][]T) map[string][]string {
 		out := map[string][]string{}
 		for repo := range a {
 			if _, ok := b[repo]; ok {
@@ -618,30 +620,30 @@ func byRepository(refs []string) map[string][]string {
 
 // runningImages lists the images of every Deployment, StatefulSet and
 // DaemonSet, including init containers.
-func runningImages(ctx context.Context, c kube.Reader) ([]string, error) {
-	var l kube.List
-	for _, kind := range []string{"deployments", "statefulsets", "daemonsets"} {
+func runningImages(ctx context.Context, c kube.Reader) ([]imageUse, error) {
+	type container struct{ Name, Image string }
+	var out []imageUse
+	for _, kind := range []string{"Deployment", "StatefulSet", "DaemonSet"} {
 		var part kube.List
-		if err := c.Read(ctx, &part, kind, "", "", ""); err != nil {
+		if err := c.Read(ctx, &part, strings.ToLower(kind)+"s", "", "", ""); err != nil {
 			return nil, err
 		}
-		l.Items = append(l.Items, part.Items...)
-	}
-	var out []string
-	for _, w := range l.Items {
-		var spec struct {
-			Template struct {
-				Spec struct {
-					InitContainers []struct{ Image string } `json:"initContainers"`
-					Containers     []struct{ Image string } `json:"containers"`
-				} `json:"spec"`
-			} `json:"template"`
-		}
-		if json.Unmarshal(w.Spec, &spec) != nil {
-			return nil, errors.New("invalid workload specification")
-		}
-		for _, ct := range append(spec.Template.Spec.InitContainers, spec.Template.Spec.Containers...) {
-			out = append(out, ct.Image)
+		for _, w := range part.Items {
+			var spec struct {
+				Template struct {
+					Spec struct{ InitContainers, Containers []container }
+				}
+			}
+			if json.Unmarshal(w.Spec, &spec) != nil {
+				return nil, errors.New("invalid workload specification")
+			}
+			owner := workload{kind, w.Metadata.Namespace, w.Metadata.Name}
+			for _, ct := range spec.Template.Spec.InitContainers {
+				out = append(out, imageUse{owner, "initContainers/" + ct.Name, ct.Image})
+			}
+			for _, ct := range spec.Template.Spec.Containers {
+				out = append(out, imageUse{owner, "containers/" + ct.Name, ct.Image})
+			}
 		}
 	}
 	return out, nil
@@ -678,34 +680,103 @@ func noImageMovesBack(ctx context.Context, e *Env) report.Result {
 	return e.res("no-image-moves-back", GroupConfig, report.Satisfied, "no image moves to an older version (%d compared)", compared)
 }
 
-func compareImages(running, images []string) ([]string, []string, int) {
-	current, planned := byRepository(running), byRepository(images)
-	pairs, notes := pairRepositories(current, planned)
-	var backward []string
-	compared := 0
-	names := make([]string, 0, len(current))
-	for name := range current {
-		names = append(names, name)
+// Group digest pins with their repository for pairing only. A tag alongside
+// a digest never proves the version that Kubernetes will actually pull.
+func groupImages(uses []imageUse) map[string][]imageUse {
+	groups := map[string][]imageUse{}
+	for _, use := range uses {
+		base, _, _ := strings.Cut(use.ref, "@")
+		if name, _, ok := release.SplitImage(base); ok {
+			groups[name] = append(groups[name], use)
+		}
 	}
-	sort.Strings(names)
-	for _, name := range names {
-		target, ok := planned[pairs[name]]
-		if !ok {
+	return groups
+}
+
+// Match containers before comparing versions. Helm can omit the namespace
+// from the template. Resolve that case only when the version is unambiguous.
+func matchingImages(target imageUse, candidates []imageUse) []imageUse {
+	if target.name == "" { // Operator-managed images can lack a workload name.
+		return candidates
+	}
+	var exact, unnamed, anonymous []imageUse
+	for _, old := range candidates {
+		if old.name == "" {
+			anonymous = append(anonymous, old)
 			continue
 		}
-		curTag, curKey, ok1 := newest(current[name])
-		newTag, newKey, ok2 := newest(target)
-		if !ok1 || !ok2 {
-			if !slices.Equal(current[name], target) {
-				notes = append(notes, "cannot compare image versions for "+name)
+		if old.name != target.name || old.kind != target.kind || old.container != target.container {
+			continue
+		}
+		if target.namespace == old.namespace {
+			exact = append(exact, old)
+		} else if target.namespace == "" || old.namespace == "" {
+			unnamed = append(unnamed, old)
+		}
+	}
+	if len(exact) > 0 {
+		return exact
+	}
+	if len(unnamed) > 0 {
+		return unnamed
+	}
+	return anonymous
+}
+
+func runningTag(matched []imageUse) (string, bool) {
+	var tag string
+	for _, old := range matched {
+		_, v, ok := release.SplitImage(old.ref)
+		if !ok || (tag != "" && tag != v) {
+			return "", false
+		}
+		tag = v
+	}
+	return tag, tag != ""
+}
+
+func compareImages(running, images []imageUse) ([]string, []string, int) {
+	current, planned := groupImages(running), groupImages(images)
+	pairs, notes := pairRepositories(planned, current)
+	var backward []string
+	compared := 0
+	for _, target := range images {
+		name, newTag, ok := release.SplitImage(target.ref)
+		if !ok {
+			notes = append(notes, "no comparable tag: "+target.ref)
+			continue
+		}
+		repo, paired := pairs[name]
+		if !paired {
+			continue
+		}
+		label := name
+		if target.name != "" {
+			label = fmt.Sprintf("%s %s/%s %s (%s)", target.kind, target.namespace, target.name, target.container, name)
+		}
+		matched := matchingImages(target, current[repo])
+		if len(matched) == 0 {
+			continue // A new workload has no previous tag to compare.
+		}
+		curTag, ok := runningTag(matched)
+		if !ok {
+			notes = append(notes, "cannot identify a running tag for "+label)
+			continue
+		}
+		curKey, newKey := versionKey(curTag), versionKey(newTag)
+		if len(curKey) == 0 || len(newKey) == 0 {
+			if curTag != newTag {
+				notes = append(notes, "cannot compare image versions for "+label)
 			}
 			continue
 		}
 		compared++
 		if lessKey(newKey, curKey) {
-			backward = append(backward, fmt.Sprintf("%s: running %s, the render pulls %s", name, curTag, newTag))
+			backward = append(backward, fmt.Sprintf("%s: running %s, the render pulls %s", label, curTag, newTag))
 		}
 	}
+	sort.Strings(backward)
+	sort.Strings(notes)
 	return backward, notes, compared
 }
 
@@ -721,7 +792,7 @@ func loadRegistration(path string) (map[string]string, error) {
 	}
 	out := map[string]string{}
 	for _, k := range []string{"clusterID", "clusterGroupID", "clusterName", "ncaID"} {
-		out[k] = values.String(m, k)
+		out[k] = strings.TrimSpace(values.String(m, k))
 	}
 	if out["clusterID"] == "" {
 		return nil, fmt.Errorf("%s has no clusterID", filepath.Base(path))

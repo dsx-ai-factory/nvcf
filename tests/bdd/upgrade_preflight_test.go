@@ -97,6 +97,12 @@ checks:
 				t.Fatal(err)
 			}
 			defer tty.Close()
+			defer func() {
+				if cmd.ProcessState == nil {
+					cancel()
+					_ = cmd.Wait()
+				}
+			}()
 			r := bufio.NewReader(tty)
 			prompt, err := r.ReadString(':')
 			if err != nil || !strings.Contains(prompt, "Cassandra administrator password") {

@@ -193,8 +193,9 @@ func registrationFile(ctx context.Context, e *Env, c Compute) report.Result {
 	var diff, missing []string
 	for fileKey, liveKey := range registrationKeys {
 		got, _ := live[liveKey].(string)
+		got = strings.TrimSpace(got)
 		if file[fileKey] == "" || got == "" {
-			if fileKey == "clusterID" || fileKey == "clusterGroupID" {
+			if fileKey == "clusterID" || fileKey == "clusterGroupID" || fileKey == "ncaID" {
 				missing = append(missing, "cannot compare "+fileKey)
 			}
 			continue

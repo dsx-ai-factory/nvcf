@@ -25,7 +25,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 
 	"nvcf-cli/internal/selfhosted"
@@ -84,9 +83,16 @@ func Load(dir string) (*Package, error) {
 	for plane, s := range m.Stacks {
 		p.Stacks[plane] = s.Version
 	}
-	files, _ := filepath.Glob(filepath.Join(dir, "inventories", "*.json"))
-	sort.Strings(files)
-	for _, f := range files {
+	inventories := filepath.Join(dir, "inventories")
+	entries, err := os.ReadDir(inventories)
+	if err != nil && !os.IsNotExist(err) {
+		return nil, fmt.Errorf("release inventories: %w", err)
+	}
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
+			continue
+		}
+		f := filepath.Join(inventories, entry.Name())
 		raw, err := os.ReadFile(f)
 		if err != nil {
 			return nil, err
@@ -127,12 +133,14 @@ func repository(name string) string {
 }
 
 // SplitImage splits a reference into repository and tag. It returns false
-// for a digest-only reference. Untagged pulls use the implicit latest tag.
+// for any digest pin: Kubernetes pulls the digest even when a tag is present.
 func SplitImage(reference string) (name, tag string, ok bool) {
-	reference, _, digest := strings.Cut(reference, "@")
+	if strings.Contains(reference, "@") {
+		return "", "", false
+	}
 	i := strings.LastIndex(reference, ":")
 	if i <= 0 || strings.Contains(reference[i+1:], "/") {
-		if !digest && reference != "" {
+		if reference != "" {
 			return repository(reference), "latest", true
 		}
 		return "", "", false

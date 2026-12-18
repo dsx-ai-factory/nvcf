@@ -99,13 +99,18 @@ func installedVersion(ctx context.Context, e *Env) report.Result {
 		e.Installed["umbrella"] = "NVCF " + src.Umbrella
 		// The settings comparison reads the old package, so it must be the one in use.
 		if e.OldControlStack != "" {
-			if old, err := readVersion(e.OldControlStack); err == nil && old != version {
+			old, err := readVersion(e.OldControlStack)
+			if err != nil || old == "" {
+				return e.res("installed-version", GroupState, report.Unknown, "cannot verify the old control-plane package: VERSION is missing, unreadable or empty")
+			}
+			if old != version {
 				res := e.res("installed-version", GroupState, report.Failed,
 					"the cluster records Self-Managed %s but --old-control-plane-stack is the %s package", version, old)
 				res.Remedy = "Point --old-control-plane-stack at the package this installation was deployed from; the settings comparison depends on it."
 				return res
 			}
 		}
+		e.oldStackVerified = e.OldControlStack != ""
 		return with(e.res("installed-version", GroupState, report.Satisfied,
 			"Self-Managed %s (NVCF %s) can upgrade to NVCF %s", version, src.Umbrella, e.Rules.Target),
 			fmt.Sprintf("%s/%s.%s = %s", loc.Namespace, loc.ConfigMap, loc.Key, version))
@@ -301,6 +306,7 @@ func runningPods(ctx context.Context, c kube.Reader, ns, selector, container str
 		return nil, err
 	}
 	var out []string
+	var gap error
 	for _, p := range l.Items {
 		var spec struct {
 			Containers []struct {
@@ -309,21 +315,23 @@ func runningPods(ctx context.Context, c kube.Reader, ns, selector, container str
 		}
 		var ps podStatus
 		if json.Unmarshal(p.Spec, &spec) != nil || json.Unmarshal(p.Status, &ps) != nil {
-			return nil, fmt.Errorf("cannot decode pod information")
+			gap = fmt.Errorf("cannot decode pod information")
+			continue
 		}
 		has := container == ""
 		for _, ct := range spec.Containers {
 			has = has || ct.Name == container
 		}
 		if has && (ps.Phase != "Running" || p.Metadata.DeletionTimestamp != nil) {
-			return nil, fmt.Errorf("%s is not running", p.Metadata.Name)
+			gap = fmt.Errorf("%s is not running", p.Metadata.Name)
+			continue
 		}
 		if has {
 			out = append(out, p.Metadata.Name)
 		}
 	}
 	sort.Strings(out)
-	return out, nil
+	return out, gap
 }
 
 // --- Cassandra ---
@@ -542,7 +550,10 @@ func openbaoHealthy(ctx context.Context, e *Env) report.Result {
 	if len(ids) > 1 {
 		issues.failed("%d different cluster IDs", len(ids))
 	}
-	if active > 1 || active == 0 && len(issues.gaps) == 0 {
+	// Sequential reads can span a leadership change.
+	if active > 1 {
+		issues.missing("%d members reported active at different times; repeat the check after leadership stabilizes", active)
+	} else if active == 0 && len(issues.gaps) == 0 {
 		issues.failed("%d active members, expected 1", active)
 	}
 	if min := e.Rules.OpenBao.MinMembers; min > 0 && len(pods) < min {
@@ -639,14 +650,14 @@ func haCapacity(ctx context.Context, e *Env) ([]report.Result, string) {
 			problems = append(problems, fmt.Sprintf("%d schedulable nodes have no topology.kubernetes.io/zone label", unlabeled))
 		}
 		bad, err := e.immediateBindingClasses(ctx)
+		for _, sc := range bad {
+			problems = append(problems, "StorageClass "+sc+" does not use WaitForFirstConsumer binding")
+		}
 		if err != nil {
 			if len(problems) == 0 {
 				return []report.Result{e.res(id, GroupConfig, report.Unknown, "StorageClasses could not be read: %v", shortErr(err))}, ""
 			}
 			problems = append(problems, "StorageClasses could not be read: "+shortErr(err))
-		}
-		for _, sc := range bad {
-			problems = append(problems, "StorageClass "+sc+" does not use WaitForFirstConsumer binding")
 		}
 	}
 	if len(problems) > 0 {
@@ -700,9 +711,9 @@ func (e *Env) immediateBindingClasses(ctx context.Context) ([]string, error) {
 			bad = append(bad, sc.Metadata.Name)
 		}
 	}
-	if len(used) > 0 {
-		return nil, fmt.Errorf("a volume references an unknown StorageClass")
-	}
 	sort.Strings(bad)
+	if len(used) > 0 {
+		return bad, fmt.Errorf("a volume references an unknown StorageClass")
+	}
 	return bad, nil
 }
