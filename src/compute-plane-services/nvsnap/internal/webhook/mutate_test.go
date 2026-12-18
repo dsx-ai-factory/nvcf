@@ -22,6 +22,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -853,4 +854,111 @@ func TestMutate_RestoreFromWithoutCaptureKeepsColdPlacement(t *testing.T) {
 	if got.Annotations[CRIURestoreAnnotation] != "" {
 		t.Error("no capture exists, yet the pod was made a restore placeholder")
 	}
+}
+
+// A previous generation of the same hash may remain on a nonholder.
+// A direct hostPath bind never runs the agent's cascade or identity check.
+func TestMutateDirectHostPathRequiresHolder(t *testing.T) {
+	b := newBackend(t)
+	hash := strings.Repeat("4", 64)
+	if _, err := b.Put(t.Context(), hash, []checkpointstore.CaptureSource{{SrcPath: srcWith(t, "volumes/cache")}}, checkpointstore.Manifest{
+		SourcePodMeta: testSourceIdentity("default"), CapturedOnNodes: []string{"holder-a", "holder-b"},
+		Volumes: []checkpointstore.VolumeMeta{{Name: "cache", MountPath: "/cache", Type: "hostPath", FileCount: 1, SizeBytes: 1}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	broken := &stubOverlay{err: errors.New("overlay failed")}
+	for _, tc := range []struct {
+		name, target, assigned string
+		overlay                OverlayPreparer
+		want                   string
+	}{
+		{"target without prep", "stale", "", nil, "cold"},
+		{"target after overlay error", "stale", "", broken, "cold"},
+		{"assigned around affinity", "holder-a", "stale", broken, "cold"},
+		{"known holder", "holder-b", "", broken, "direct"},
+		{"overlay prepared", "stale", "", &stubOverlay{}, "overlay"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pod := podWithAnnotation(hash)
+			pod.Annotations[TargetNodeAnnotation] = tc.target
+			pod.Spec.NodeName = tc.assigned
+			m := &Mutator{RestoreScope: testRestoreScope, Backend: b, OverlayPreparer: tc.overlay}
+			got := mutated(t, m, pod)
+			mount := mountAt(got.Spec.Containers[0], "/cache")
+			if tc.want == "cold" {
+				if mount != nil || got.Spec.Affinity != nil {
+					t.Fatal("nonholder received a restore mount or pin")
+				}
+			} else if mount == nil || mount.ReadOnly != (tc.want == "direct") {
+				t.Fatalf("want %s mount, got %+v", tc.want, mount)
+			}
+			if tc.want == "direct" {
+				terms := got.Spec.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution.NodeSelectorTerms
+				if len(terms) != 1 || len(terms[0].MatchFields) != 1 || len(terms[0].MatchFields[0].Values) != 1 || terms[0].MatchFields[0].Values[0] != tc.target {
+					t.Fatalf("expected only the requested holder, got %+v", terms)
+				}
+			}
+		})
+	}
+	t.Run("chain returned a PVC", func(t *testing.T) {
+		pod := podWithAnnotation(hash)
+		pod.Annotations[TargetNodeAnnotation] = "other"
+		pvc := &stubL2Backend{mountResult: checkpointstore.PodMount{
+			Volume: corev1.Volume{Name: "rox", VolumeSource: corev1.VolumeSource{
+				PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "rox", ReadOnly: true},
+			}},
+			VolumeMount: corev1.VolumeMount{Name: "rox", MountPath: "/cache", ReadOnly: true},
+		}}
+		chain := &checkpointstore.Chain{Members: []checkpointstore.Backend{b, pvc}}
+		got := mutated(t, &Mutator{RestoreScope: testRestoreScope, Backend: chain, OverlayPreparer: broken}, pod)
+		if mount := mountAt(got.Spec.Containers[0], "/cache"); mount == nil || mount.Name != "rox" {
+			t.Fatal("nonholder lost the shared PVC")
+		}
+	})
+	for _, op := range []corev1.NodeSelectorOperator{corev1.NodeSelectorOpIn, corev1.NodeSelectorOpNotIn} {
+		t.Run("incompatible field "+string(op), func(t *testing.T) {
+			pod := podWithAnnotation(hash)
+			pod.Annotations[TargetNodeAnnotation] = "holder-a"
+			value := "holder-b"
+			if op == corev1.NodeSelectorOpNotIn {
+				value = "holder-a"
+			}
+			pod.Spec.Affinity = &corev1.Affinity{NodeAffinity: &corev1.NodeAffinity{RequiredDuringSchedulingIgnoredDuringExecution: &corev1.NodeSelector{NodeSelectorTerms: []corev1.NodeSelectorTerm{
+				{MatchFields: []corev1.NodeSelectorRequirement{{Key: "metadata.name", Operator: op, Values: []string{value}}}},
+			}}}}
+			got := mutated(t, &Mutator{RestoreScope: testRestoreScope, Backend: b}, pod)
+			if mountAt(got.Spec.Containers[0], "/cache") != nil || !reflect.DeepEqual(got.Spec.Affinity, pod.Spec.Affinity) {
+				t.Fatal("conflicting name requirements left the pod unschedulable")
+			}
+		})
+	}
+	t.Run("every placement alternative requires a holder", func(t *testing.T) {
+		pod := podWithAnnotation(hash)
+		pod.Spec.Affinity = &corev1.Affinity{NodeAffinity: &corev1.NodeAffinity{
+			RequiredDuringSchedulingIgnoredDuringExecution: &corev1.NodeSelector{NodeSelectorTerms: []corev1.NodeSelectorTerm{
+				{MatchExpressions: []corev1.NodeSelectorRequirement{{Key: "gpu", Operator: corev1.NodeSelectorOpExists}}},
+				{MatchExpressions: []corev1.NodeSelectorRequirement{{Key: "fast", Operator: corev1.NodeSelectorOpExists}}},
+			}},
+		}}
+		m := &Mutator{RestoreScope: testRestoreScope, Backend: b, OverlayPreparer: broken}
+		got := mutated(t, m, pod)
+		if mount := mountAt(got.Spec.Containers[0], "/cache"); mount == nil || !mount.ReadOnly {
+			t.Fatal("missing direct cache mount")
+		}
+		seen := map[string]bool{}
+		for _, term := range got.Spec.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution.NodeSelectorTerms {
+			if len(term.MatchExpressions) != 1 || len(term.MatchFields) != 1 {
+				t.Fatalf("unconstrained placement alternative: %+v", term)
+			}
+			field := term.MatchFields[0]
+			if field.Key != "metadata.name" || field.Operator != corev1.NodeSelectorOpIn || len(field.Values) != 1 {
+				t.Fatalf("missing exact node name: %+v", field)
+			}
+			seen[term.MatchExpressions[0].Key+"/"+field.Values[0]] = true
+		}
+		if len(seen) != 4 || !seen["gpu/holder-a"] || !seen["gpu/holder-b"] || !seen["fast/holder-a"] || !seen["fast/holder-b"] {
+			t.Fatalf("lost placement constraints: %v", seen)
+		}
+	})
 }

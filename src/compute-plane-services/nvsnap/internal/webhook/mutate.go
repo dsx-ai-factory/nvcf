@@ -32,6 +32,7 @@ import (
 	"fmt"
 	"reflect"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -72,9 +73,8 @@ const InjectDisabled = "false"
 // and any case where the operator wants control over scheduling rather than
 // letting nvsnap pin to the capture-source node.
 //
-// If the named node does not actually have the capture cached, the agent's
-// EnsureCaptureLocal cascade kicks in: tier-2 peer fetch from a node in
-// CapturedOnNodes, falling back to tier-3 blobstore.
+// A direct hostPath mount cannot fetch or validate the capture on the
+// destination node. Such a restore starts cold if the node is not a holder.
 const TargetNodeAnnotation = "nvsnap.io/target-node"
 
 // CaptureLabel is the opt-in marker for capture-side injection. cachedir
@@ -1064,7 +1064,7 @@ func (m *Mutator) mutate(ctx context.Context, pod *corev1.Pod) ([]PatchOp, error
 
 	patches, err := m.buildPatches(ctx, pod, hash, manifest)
 	if errors.Is(err, ErrRestoreScope) {
-		plog.WithError(err).Warn("overlay refused; cold start")
+		plog.WithError(err).Warn("restore mount refused; cold start")
 		return coldStart()
 	}
 	if err != nil {
@@ -1199,6 +1199,7 @@ func (m *Mutator) buildPatches(
 	// loops "unmounted volumes=[<name>]" forever. Dedupe by name; emit
 	// the volumeMount (with its subPath) every time.
 	addedVolumes := map[string]struct{}{}
+	directHostPath := false
 
 	emitMount := func(vm checkpointstore.VolumeMeta) error {
 		// Conflict check: customer already mounts something here? Skip.
@@ -1216,6 +1217,7 @@ func (m *Mutator) buildPatches(
 			return fmt.Errorf("backend mount %s (%s): %w", vm.Name, vm.MountPath, err)
 		}
 		if _, dupe := addedVolumes[pm.Volume.Name]; !dupe {
+			directHostPath = directHostPath || pm.Volume.HostPath != nil
 			patches = append(patches, PatchOp{Op: "add", Path: "/spec/volumes/-", Value: pm.Volume})
 			addedVolumes[pm.Volume.Name] = struct{}{}
 		}
@@ -1389,16 +1391,19 @@ func (m *Mutator) buildPatches(
 	//    relevant for per-node-storage backends like Local; for
 	//    shared-storage backends manifest.CapturedOnNodes is empty
 	//    and this is a no-op).
-	//
-	//    nvsnap.io/target-node overrides the auto-pin: when set, the
-	//    pod is pinned to that single node instead, and the agent's
-	//    EnsureCaptureLocal cascade fetches the bytes if they aren't
-	//    already cached locally.
-	affinityNodes := manifest.CapturedOnNodes
-	if target := pod.Annotations[TargetNodeAnnotation]; target != "" {
-		affinityNodes = []string{target}
+	if directHostPath && len(manifest.CapturedOnNodes) > 0 {
+		pin, err := directHostPathAffinity(pod, manifest.CapturedOnNodes)
+		if err != nil {
+			return nil, err
+		}
+		patches = append(patches, pin)
+	} else {
+		affinityNodes := manifest.CapturedOnNodes
+		if target := pod.Annotations[TargetNodeAnnotation]; target != "" {
+			affinityNodes = []string{target}
+		}
+		patches = append(patches, m.nodeAffinityPatches(pod, affinityNodes)...)
 	}
-	patches = append(patches, m.nodeAffinityPatches(pod, affinityNodes)...)
 
 	// 4. securityContext: runAsUser=0 for rootfs warm restore.
 	//    The captured tree is root-owned, and the engine WRITES into its
@@ -1421,6 +1426,56 @@ func (m *Mutator) buildPatches(
 	}
 
 	return patches, nil
+}
+
+// A bare hash path may still hold a retired generation on a nonholder.
+// Match the Node name exactly in every customer term (terms are ORed).
+// spec.nodeName bypasses the scheduler, so check it at admission too.
+func directHostPathAffinity(pod *corev1.Pod, holders []string) (PatchOp, error) {
+	op := "replace"
+	affinity := pod.Spec.Affinity.DeepCopy()
+	if affinity == nil {
+		op = "add"
+		affinity = &corev1.Affinity{}
+	}
+	if affinity.NodeAffinity == nil {
+		affinity.NodeAffinity = &corev1.NodeAffinity{}
+	}
+	required := affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution
+	terms := []corev1.NodeSelectorTerm{{}}
+	if required != nil {
+		terms = required.NodeSelectorTerms
+	}
+	target := pod.Annotations[TargetNodeAnnotation]
+	pinned := &corev1.NodeSelector{}
+	for _, node := range holders {
+		if node == "" || (target != "" && target != node) || (pod.Spec.NodeName != "" && pod.Spec.NodeName != node) {
+			continue
+		}
+		// A metadata.name field selector accepts one name per term.
+	alternatives:
+		for i := range terms {
+			term := terms[i].DeepCopy()
+			if required != nil && len(term.MatchExpressions)+len(term.MatchFields) == 0 {
+				continue // An empty term matches no nodes.
+			}
+			for _, field := range term.MatchFields {
+				if field.Key == "metadata.name" && ((field.Operator == corev1.NodeSelectorOpIn && !slices.Contains(field.Values, node)) ||
+					(field.Operator == corev1.NodeSelectorOpNotIn && slices.Contains(field.Values, node))) {
+					continue alternatives
+				}
+			}
+			term.MatchFields = append(term.MatchFields, corev1.NodeSelectorRequirement{
+				Key: "metadata.name", Operator: corev1.NodeSelectorOpIn, Values: []string{node},
+			})
+			pinned.NodeSelectorTerms = append(pinned.NodeSelectorTerms, *term)
+		}
+	}
+	if len(pinned.NodeSelectorTerms) == 0 {
+		return PatchOp{}, fmt.Errorf("%w: direct hostPath requires a current capture holder", ErrRestoreScope)
+	}
+	affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution = pinned
+	return PatchOp{Op: op, Path: "/spec/affinity", Value: affinity}, nil
 }
 
 // nodeAffinityPatches produces JSON Patch ops that ensure the FRESH pod
