@@ -30,6 +30,7 @@ import (
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -487,29 +488,51 @@ func removeInfraAnnotationFromTemplates(o client.Object) {
 	case *batchv1.CronJob:
 		delete(ot.Spec.JobTemplate.Annotations, key)
 		delete(ot.Spec.JobTemplate.Spec.Template.Annotations, key)
+	case *corev1.ReplicationController:
+		if ot.Spec.Template != nil {
+			delete(ot.Spec.Template.Annotations, key)
+		}
+	case *corev1.PodTemplate:
+		delete(ot.Template.Annotations, key)
+	case *corev1.Pod:
+		// A pod has no embedded templates.
 	case *unstructured.Unstructured:
 		// Extra allowed kinds can embed pod templates at any depth.
 		removeNestedAnnotation(ot.Object, key)
+	default:
+		// Any other typed kind may embed templates too: check its unstructured form, and
+		// write it back only when the annotation was found, so other objects are unchanged.
+		u, err := runtime.DefaultUnstructuredConverter.ToUnstructured(o)
+		if err != nil || !removeNestedAnnotation(u, key) {
+			return
+		}
+		_ = runtime.DefaultUnstructuredConverter.FromUnstructured(u, o)
 	}
 }
 
-// removeNestedAnnotation deletes key from every metadata.annotations map nested in v.
-func removeNestedAnnotation(v any, key string) {
+// removeNestedAnnotation deletes key from every metadata.annotations map nested in v,
+// and reports whether it deleted any.
+func removeNestedAnnotation(v any, key string) bool {
+	removed := false
 	switch t := v.(type) {
 	case map[string]any:
 		if md, ok := t["metadata"].(map[string]any); ok {
 			if annos, ok := md["annotations"].(map[string]any); ok {
-				delete(annos, key)
+				if _, ok := annos[key]; ok {
+					delete(annos, key)
+					removed = true
+				}
 			}
 		}
 		for _, child := range t {
-			removeNestedAnnotation(child, key)
+			removed = removeNestedAnnotation(child, key) || removed
 		}
 	case []any:
 		for _, child := range t {
-			removeNestedAnnotation(child, key)
+			removed = removeNestedAnnotation(child, key) || removed
 		}
 	}
+	return removed
 }
 
 func mergeMaps(m1, m2 map[string]string) map[string]string {

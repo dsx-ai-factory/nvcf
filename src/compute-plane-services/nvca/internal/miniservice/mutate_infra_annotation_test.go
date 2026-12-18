@@ -128,6 +128,21 @@ func TestGenericMutator_WorkloadObjectsLoseInfraAnnotation(t *testing.T) {
 			return []map[string]string{o.GetAnnotations(), o.(*appsv1.DaemonSet).Spec.Template.Annotations}
 		},
 	}
+	rcTemplate := podTemplate(true)
+	objs["ReplicationController"] = annotatedObject{
+		obj: &corev1.ReplicationController{ObjectMeta: metav1.ObjectMeta{Name: "rc", Annotations: chartAnnotations(true)},
+			Spec: corev1.ReplicationControllerSpec{Template: &rcTemplate}},
+		maps: func(o client.Object) []map[string]string {
+			return []map[string]string{o.GetAnnotations(), o.(*corev1.ReplicationController).Spec.Template.Annotations}
+		},
+	}
+	objs["PodTemplate"] = annotatedObject{
+		obj: &corev1.PodTemplate{ObjectMeta: metav1.ObjectMeta{Name: "pt", Annotations: chartAnnotations(true)},
+			Template: podTemplate(true)},
+		maps: func(o client.Object) []map[string]string {
+			return []map[string]string{o.GetAnnotations(), o.(*corev1.PodTemplate).Template.Annotations}
+		},
+	}
 	for name, tc := range objs {
 		t.Run(name, func(t *testing.T) {
 			require.NoError(t, m.mutate(context.Background(), tc.obj))
@@ -205,4 +220,20 @@ func TestGeneralObjectMetadataMutators_InfraAnnotation(t *testing.T) {
 			})
 		}
 	}
+}
+
+func TestRemoveInfraAnnotationFromTemplates_OtherTypedKinds(t *testing.T) {
+	// A ReplicationController with no template is left alone.
+	rc := &corev1.ReplicationController{ObjectMeta: metav1.ObjectMeta{Name: "rc"}}
+	removeInfraAnnotationFromTemplates(rc)
+	assert.Nil(t, rc.Spec.Template)
+
+	// A typed kind with no embedded templates is not rewritten.
+	svc := &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{Name: "svc", Annotations: map[string]string{"chart": "kept"}},
+		Spec:       corev1.ServiceSpec{Ports: []corev1.ServicePort{{Port: 80}}},
+	}
+	want := svc.DeepCopy()
+	removeInfraAnnotationFromTemplates(svc)
+	assert.Equal(t, want, svc)
 }
