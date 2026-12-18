@@ -30,6 +30,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -2327,11 +2328,14 @@ func TestStargateProviderResendsARequestNothingWasWrittenFor(t *testing.T) {
 	require.Equal(t, map[string]int64{retryReasonResend: 1}, retries())
 }
 
-// refusingAddress binds a TCP socket without listening on it. Dials to the
-// address are refused, and no other test can take the port meanwhile. listen
-// starts listening on the same socket.
+// refusingAddress binds a TCP socket without listening on it. On Linux, dials
+// to the address are refused, and no other test can take the port meanwhile.
+// listen starts listening on the same socket.
 func refusingAddress(t *testing.T) (address string, listen func() net.Listener) {
 	t.Helper()
+	if runtime.GOOS != "linux" {
+		t.Skip("needs Linux, which refuses a connection to a bound socket that is not listening; macOS drops it")
+	}
 	fd, err := syscall.Socket(syscall.AF_INET, syscall.SOCK_STREAM, 0)
 	require.NoError(t, err)
 	file := os.NewFile(uintptr(fd), "refusing-socket")
