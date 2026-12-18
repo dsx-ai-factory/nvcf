@@ -445,3 +445,148 @@ func TestPrimaryMissing(t *testing.T) {
 		})
 	}
 }
+
+// The storage class retains volumes, so a deleted claim leaves a Released PV
+// behind. A reader or unpublished writer PV carries no primary label, which
+// the primary-PV pass requires, so these PVs were never reclaimed. They are
+// reclaimed once Released for the idle period, unless the backing volume is
+// still shared with a live PV or request.
+func TestReclaimReleasedModelCachePVs(t *testing.T) {
+	const handle = "single-zone-cluster:csi-aaaa:uuid-1"
+	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	idle := 60 * time.Minute
+
+	releasedPV := func(name string, releasedAgo time.Duration, mutate func(*corev1.PersistentVolume)) *corev1.PersistentVolume {
+		since := metav1.NewTime(now.Add(-releasedAgo))
+		pv := &corev1.PersistentVolume{
+			ObjectMeta: metav1.ObjectMeta{Name: name},
+			Spec: corev1.PersistentVolumeSpec{
+				PersistentVolumeReclaimPolicy: corev1.PersistentVolumeReclaimRetain,
+				StorageClassName:              "nvcf-sc",
+				ClaimRef:                      &corev1.ObjectReference{Name: "ro-pvc-abc", Namespace: "nvcf-backend"},
+				PersistentVolumeSource: corev1.PersistentVolumeSource{CSI: &corev1.CSIPersistentVolumeSource{
+					Driver: "nvmesh-csi.excelero.com", VolumeHandle: handle + ":nvcf-backend",
+				}},
+			},
+			Status: corev1.PersistentVolumeStatus{Phase: corev1.VolumeReleased, LastPhaseTransitionTime: &since},
+		}
+		if mutate != nil {
+			mutate(pv)
+		}
+		return pv
+	}
+	alias := func(phase corev1.PersistentVolumePhase) *corev1.PersistentVolume {
+		return &corev1.PersistentVolume{
+			ObjectMeta: metav1.ObjectMeta{Name: "alias"},
+			Spec: corev1.PersistentVolumeSpec{
+				PersistentVolumeSource: corev1.PersistentVolumeSource{CSI: &corev1.CSIPersistentVolumeSource{
+					Driver: "nvmesh-csi.excelero.com", VolumeHandle: handle + ":nvca-modelcache-init",
+				}},
+			},
+			Status: corev1.PersistentVolumeStatus{Phase: phase},
+		}
+	}
+	request := func() *nvcav1new.StorageRequest {
+		return &nvcav1new.StorageRequest{
+			ObjectMeta: metav1.ObjectMeta{Name: "mc", Namespace: "sr-live"},
+			Status: nvcav1new.StorageRequestStatus{
+				Phase:      nvcav1new.StorageReady,
+				ModelCache: &nvcav1new.ModelCacheStatus{VolumeHandle: handle + ":sr-live"},
+			},
+		}
+	}
+
+	tests := []struct {
+		name     string
+		pv       *corev1.PersistentVolume
+		others   []client.Object
+		wantGone bool
+	}{
+		{name: "released past the idle period is reclaimed", pv: releasedPV("pv", 2*time.Hour, nil), wantGone: true},
+		{name: "released inside the idle period is kept", pv: releasedPV("pv", 10*time.Minute, nil)},
+		{name: "writer claim is reclaimed too", pv: releasedPV("pv", 2*time.Hour, func(p *corev1.PersistentVolume) {
+			p.Spec.ClaimRef.Name = "rw-pvc-abc"
+		}), wantGone: true},
+		{name: "no release time recorded is kept", pv: releasedPV("pv", 2*time.Hour, func(p *corev1.PersistentVolume) {
+			p.Status.LastPhaseTransitionTime = nil
+		})},
+		{name: "claim that is not a model cache claim is kept", pv: releasedPV("pv", 2*time.Hour, func(p *corev1.PersistentVolume) {
+			p.Spec.ClaimRef.Name = "data-postgres-0"
+		})},
+		{name: "bound PV on the same backing volume keeps it", pv: releasedPV("pv", 2*time.Hour, nil),
+			others: []client.Object{alias(corev1.VolumeBound)}},
+		{name: "released alias does not keep it", pv: releasedPV("pv", 2*time.Hour, nil),
+			others: []client.Object{alias(corev1.VolumeReleased)}, wantGone: true},
+		{name: "active request serving from the volume keeps it", pv: releasedPV("pv", 2*time.Hour, nil),
+			others: []client.Object{request()}},
+		{name: "released primary PV on the same backing volume keeps it", pv: releasedPV("pv", 2*time.Hour, nil),
+			others: []client.Object{func() client.Object {
+				p := alias(corev1.VolumeReleased)
+				p.Labels = map[string]string{primaryPVLabelKey: primaryPVLabelValue}
+				return p
+			}()}},
+		{name: "primary PV is left to the primary pass", pv: releasedPV("pv", 2*time.Hour, func(p *corev1.PersistentVolume) {
+			p.Labels = map[string]string{primaryPVLabelKey: primaryPVLabelValue}
+		})},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			c := fake.NewClientBuilder().WithScheme(mgrScheme).
+				WithObjects(append([]client.Object{tc.pv}, tc.others...)...).
+				WithStatusSubresource(&corev1.PersistentVolume{}).Build()
+			r := &Reconciler{
+				Client:        c,
+				nowFunc:       func() time.Time { return now },
+				k8sTimeConfig: (&k8sutil.TimeConfig{ModelCacheIdlePeriod: idle}).Complete(),
+			}
+
+			stList := &nvcav1new.StorageRequestList{}
+			require.NoError(t, c.List(ctx, stList))
+			require.NoError(t, r.reclaimReleasedModelCachePVs(ctx, stList))
+
+			got := &corev1.PersistentVolume{}
+			err := c.Get(ctx, client.ObjectKey{Name: tc.pv.Name}, got)
+			if tc.wantGone {
+				assert.True(t, errors.IsNotFound(err), "PV should be deleted, got err=%v", err)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, corev1.PersistentVolumeReclaimRetain, got.Spec.PersistentVolumeReclaimPolicy,
+				"a kept PV must not have its reclaim policy flipped")
+		})
+	}
+}
+
+// The idle model cache GC pass must run the released-PV reclaim, so a Released
+// reader PV without the primary label does not stay Retained forever.
+func TestCleanupIdleModelCaches_ReclaimsReleasedReaderPV(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	since := metav1.NewTime(now.Add(-2 * time.Hour))
+	pv := &corev1.PersistentVolume{
+		ObjectMeta: metav1.ObjectMeta{Name: "pvc-released-reader"},
+		Spec: corev1.PersistentVolumeSpec{
+			PersistentVolumeReclaimPolicy: corev1.PersistentVolumeReclaimRetain,
+			StorageClassName:              "nvcf-sc",
+			ClaimRef:                      &corev1.ObjectReference{Name: "ro-pvc-abc", Namespace: "nvcf-backend"},
+			PersistentVolumeSource: corev1.PersistentVolumeSource{CSI: &corev1.CSIPersistentVolumeSource{
+				Driver: "nvmesh-csi.excelero.com", VolumeHandle: "single-zone-cluster:csi-aaaa:uuid-1:nvcf-backend",
+			}},
+		},
+		Status: corev1.PersistentVolumeStatus{Phase: corev1.VolumeReleased, LastPhaseTransitionTime: &since},
+	}
+	c := fake.NewClientBuilder().WithScheme(mgrScheme).WithObjects(pv).
+		WithIndex(&nvcav1new.StorageRequest{}, objectNameFieldPath, objectNameExtractValues).Build()
+	r := &Reconciler{
+		Client:        c,
+		nowFunc:       func() time.Time { return now },
+		initStatuses:  newInitStatusCache(c),
+		k8sTimeConfig: (&k8sutil.TimeConfig{ModelCacheIdlePeriod: time.Hour}).Complete(),
+	}
+
+	require.NoError(t, r.cleanupIdleModelCaches(ctx))
+
+	err := c.Get(ctx, client.ObjectKeyFromObject(pv), &corev1.PersistentVolume{})
+	assert.True(t, errors.IsNotFound(err), "released reader PV should be reclaimed, got err=%v", err)
+}
