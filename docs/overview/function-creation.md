@@ -22,6 +22,116 @@ For LLM functions, see [LLM Gateway](./llm-gateway.md#function-configuration) fo
 To inspect function deployment state and the control-plane and Kubernetes
 events associated with each instance, see [Event Ledger](./event-ledger.md).
 
+## What Happens During Creation and Deployment
+
+Creating a function records it and checks that the artifacts it references
+(container image, Helm chart, models, resources) exist, unless artifact
+validation is disabled for that registry. By default, a validation error
+rejects creation. In log-only mode, handled exceptions (not found,
+unauthorized, forbidden, bad request, or rate limited) stop validation, skip
+the remaining checks, and allow creation to continue. Exceptions from the
+preliminary registry-credential check, and `IllegalStateException` or
+`IllegalArgumentException` from an individual artifact check, are wrapped as
+bad-request errors before this handling. Only exceptions still outside the
+handled types after wrapping propagate. Creation does not start any instances.
+
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant GW as Envoy Gateway
+    participant API as NVCF API
+    participant ESS as ESS
+    participant OB as OpenBao
+    participant DB as Cassandra
+    participant REG as Registry
+
+    C->>GW: POST /v2/nvcf/functions (Host: api.{domain})
+    GW->>API: HTTPRoute nvcf-api
+    opt registry credential not in the 5-minute cache
+        API->>ESS: get registry credential (NVCF API service token)
+        opt JWKS not cached
+            ESS->>OB: get JWKS
+        end
+        ESS->>ESS: validate NVCF API service token
+        ESS->>DB: read encrypted secret
+        ESS->>ESS: decrypt with cached encryption key
+        ESS-->>API: registry credential
+    end
+    opt artifact validation enabled for the registry
+        API->>REG: check each referenced artifact (container image, Helm chart, models, resources)
+        REG-->>API: artifacts found
+    end
+    Note over API,REG: validation errors reject creation unless handled in log-only mode, which logs the error, skips remaining credential and artifact checks, and continues creation
+    API->>DB: store function and version (INACTIVE)
+    API-->>C: {"function": {"id": "...", "versionId": "...", "status": "INACTIVE"}}
+```
+
+When a deployment requests instances, NVCF API asks SIS for them. SIS
+publishes a creation message to the registered GPU cluster, and the NVIDIA
+Cluster Agent (NVCA) starts the function pod. If every deployment
+specification has `minInstances` set to 0, no instances are requested initially.
+An available Function Autoscaler can add instances when needed. The `compute`
+and `disabled` self-managed observability profiles do not install it, so a
+zero-minimum deployment can remain ACTIVE without instances. See
+[Function Autoscaler setup](../self-managed/autoscaling/index.md#self-hosted-deployment).
+
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant GW as Envoy Gateway
+    participant API as NVCF API
+    participant REG as Registry
+    participant DB as Cassandra
+    participant SIS as SIS
+    participant NATS as NATS JetStream
+    participant NVCA as NVCA
+    participant K8S as Kubernetes
+
+    C->>GW: POST /v2/nvcf/deployments/functions/{functionId}/versions/{versionId}
+    GW->>API: HTTPRoute nvcf-api
+    Note over API: with Reval enabled for the account, Helm validation can reject before artifact checks regardless of log-only mode or zero minimums, including missing credentials when validation is enabled for that registry
+    opt artifact validation enabled for the registry
+        API->>REG: check each referenced artifact
+    end
+    Note over API,REG: artifact checks use creation's log-only rule, but instance requests still reject missing registry credentials when validation is enabled for that registry
+    alt every deployment specification has minInstances 0
+        API->>DB: store deployment (ACTIVE)
+        Note over API: an available Function Autoscaler can deploy instances when needed
+    else at least one specification has minInstances greater than 0
+        API->>SIS: POST /v1/si?Action=RequestInstances
+        SIS->>DB: read cluster info
+        SIS->>NATS: publish Create.NVCA message for the cluster
+        SIS->>DB: store instance request
+        SIS-->>API: request recorded
+        API->>DB: store deployment (DEPLOYING)
+    end
+    API-->>C: deployment status
+    Note over NATS,K8S: when instances are requested
+    NATS->>NVCA: Create.NVCA message
+    NVCA->>K8S: create ICMSRequest, then Pod or Helm release
+    NVCA->>GW: PUT /v1/sirs/{requestId} (Host: sis.{domain})
+    GW->>SIS: acknowledge the instance request
+    NVCA->>GW: POST /v1/sirs/{requestId}/{instanceId}
+    GW->>SIS: instance status
+    loop while DEPLOYING, scheduled reconciliation (default every minute)
+        API->>SIS: get instances for the deployment
+        alt instance lookup fails
+            SIS-->>API: error
+            API->>DB: save error health info, then attempt DEPLOYING to ERROR
+        else lookup succeeds
+            SIS-->>API: instance states
+            alt every specification has at least its minimum number of running instances
+                API->>DB: DEPLOYING to ACTIVE
+            else instance count reaches the sum of minInstances, every instance has health info recorded, and a specification has fewer running instances than its minimum
+                API->>DB: DEPLOYING to ERROR
+            else otherwise
+                Note over API: stays DEPLOYING (instances still starting or not yet reported), may request more instances
+            end
+        end
+        Note over API: a health-info save failure can prevent the ERROR transition, leaving DEPLOYING or an already persisted ACTIVE status unchanged
+    end
+```
+
 ## Invocation Types
 
 - [Generic HTTP function invocation](./generic-http-function-invocation.md):
