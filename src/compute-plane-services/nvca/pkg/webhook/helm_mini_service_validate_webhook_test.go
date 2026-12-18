@@ -20,6 +20,7 @@ package webhook
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"sort"
 	"testing"
@@ -603,7 +604,8 @@ func encodeObject(t *testing.T, obj runtime.Object) []byte {
 	scheme := runtime.NewScheme()
 	require.NoError(t, corev1.AddToScheme(scheme))
 	require.NoError(t, appsv1.AddToScheme(scheme))
-	codec := serializer.NewCodecFactory(scheme).LegacyCodec(corev1.SchemeGroupVersion)
+	require.NoError(t, rbacv1.AddToScheme(scheme))
+	codec := serializer.NewCodecFactory(scheme).LegacyCodec(corev1.SchemeGroupVersion, rbacv1.SchemeGroupVersion)
 	data, err := runtime.Encode(codec, obj)
 	require.NoError(t, err)
 	return data
@@ -732,6 +734,50 @@ func TestHelmMiniServiceValWebhookHandler_ReservedObjects(t *testing.T) {
 			resp := handler.Handle(context.Background(), admission.Request{AdmissionRequest: req})
 			assert.Equal(t, tt.wantAllowed, resp.Allowed, resp.Result)
 		})
+	}
+}
+
+// NVCA creates and updates the reserved objects with its own identity, so the webhook
+// must allow those requests.
+func TestHelmMiniServiceValWebhookHandler_ReservedObjectsAllowedForNVCA(t *testing.T) {
+	handler := newHelmMiniServiceValWebhookHandler(&featureflagmock.Fetcher{})
+	nvcaUser := authenticationv1.UserInfo{Username: "system:serviceaccount:nvca-system:nvca"}
+
+	meta := func(name string) metav1.ObjectMeta { return metav1.ObjectMeta{Name: name, Namespace: "sr-test"} }
+	tests := []struct {
+		gvk metav1.GroupVersionKind
+		obj client.Object
+	}{
+		{metav1.GroupVersionKind{Version: "v1", Kind: "ConfigMap"},
+			&corev1.ConfigMap{ObjectMeta: meta(nvcatypes.MiniserviceMetadataConfigMapName)}},
+		{metav1.GroupVersionKind{Version: "v1", Kind: "ConfigMap"},
+			&corev1.ConfigMap{ObjectMeta: meta("nvcf-transport-trust-bundle")}},
+		{metav1.GroupVersionKind{Version: "v1", Kind: "ServiceAccount"},
+			&corev1.ServiceAccount{ObjectMeta: meta(miniservice.InstanceServiceAccountName)}},
+		{metav1.GroupVersionKind{Version: "v1", Kind: "ServiceAccount"},
+			&corev1.ServiceAccount{ObjectMeta: meta(miniservice.HelmChartInstanceServiceAccountName)}},
+		{metav1.GroupVersionKind{Group: rbacv1.GroupName, Version: "v1", Kind: "Role"},
+			&rbacv1.Role{ObjectMeta: meta(miniservice.InstanceServiceAccountName)}},
+		{metav1.GroupVersionKind{Group: rbacv1.GroupName, Version: "v1", Kind: "RoleBinding"},
+			&rbacv1.RoleBinding{ObjectMeta: meta(miniservice.InstanceServiceAccountName)}},
+	}
+	for _, tt := range tests {
+		for _, op := range []admissionv1.Operation{admissionv1.Create, admissionv1.Update} {
+			t.Run(fmt.Sprintf("%s %s %s", op, tt.gvk.Kind, tt.obj.GetName()), func(t *testing.T) {
+				raw := encodeObject(t, tt.obj)
+				req := admissionv1.AdmissionRequest{
+					Operation: op,
+					Kind:      tt.gvk,
+					UserInfo:  nvcaUser,
+					Object:    runtime.RawExtension{Raw: raw},
+				}
+				if op == admissionv1.Update {
+					req.OldObject = runtime.RawExtension{Raw: raw}
+				}
+				resp := handler.Handle(context.Background(), admission.Request{AdmissionRequest: req})
+				assert.True(t, resp.Allowed, resp.Result)
+			})
+		}
 	}
 }
 
