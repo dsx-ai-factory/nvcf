@@ -35,10 +35,11 @@ render() {
       --set-string ngcConfig.clusterSource=self-managed \
       --set-string selfManaged.icmsServiceURL=http://icms.example.invalid:8080 \
       --set-string selfManaged.revalServiceURL=http://reval.example.invalid:8080 \
-      --set-string selfManaged.natsURL=nats://nats.example.invalid:4222 |
+      --set-string selfManaged.natsURL=nats://nats.example.invalid:4222 \
+      --set clusterValidator.enabled=true |
       yq ea 'select(.kind == "ValidatingAdmissionPolicy" or .kind == "ValidatingAdmissionPolicyBinding" or
         .kind == "ClusterRole" or .kind == "ClusterRoleBinding" or .kind == "Role" or .kind == "RoleBinding" or
-        .kind == "ServiceAccount") | del(.metadata.labels) | del(.metadata.annotations) | del(.metadata.finalizers)
+        .kind == "ServiceAccount" or .kind == "CronJob") | del(.metadata.labels) | del(.metadata.annotations) | del(.metadata.finalizers)
         | split_doc'
   }
 }

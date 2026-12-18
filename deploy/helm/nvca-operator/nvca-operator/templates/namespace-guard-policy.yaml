@@ -36,6 +36,8 @@ install fails because the API server does not serve the kind.
 {{- $modelCacheNS := include "nvcaop.modelCacheNamespace" . }}
 {{- $agentUser := include "nvcaop.agentUsername" . }}
 {{- $operatorUser := include "nvcaop.operatorUsername" . }}
+{{- $validatorUser := printf "system:serviceaccount:%s:%s-cluster-validator" .Release.Namespace (include "nvcaop.fullname" .) }}
+{{- $validatorEnabled := ternary "true" "false" (not (empty (include "nvcaop.clusterValidatorEnabled" .))) }}
 {{- $namespacedRole := include "nvcaop.namespacedRoleName" . }}
 {{- $instanceAccounts := list "miniservice-instance-permissions" "helm-instance-permissions" }}
 {{- $rbacNames := list "nvca" (include "nvcaop.fullname" .) }}
@@ -57,7 +59,7 @@ spec:
   matchConditions:
   - name: nvca-identity
     expression: >-
-      request.userInfo.username in [{{ $agentUser | quote }}, {{ $operatorUser | quote }}] ||
+      request.userInfo.username in [{{ $agentUser | quote }}, {{ $operatorUser | quote }}, {{ $validatorUser | quote }}] ||
       (request.userInfo.username.startsWith('system:serviceaccount:') &&
       request.userInfo.username.split(':').size() == 4 &&
       request.userInfo.username.split(':')[3] in {{ $instanceAccounts | toJson }})
@@ -68,8 +70,17 @@ spec:
     expression: variables.user == {{ $agentUser | quote }}
   - name: isOperator
     expression: variables.user == {{ $operatorUser | quote }}
+  - name: isValidator
+    expression: variables.user == {{ $validatorUser | quote }}
   - name: isInstance
-    expression: "!variables.isAgent && !variables.isOperator"
+    expression: "!variables.isAgent && !variables.isOperator && !variables.isValidator"
+  - name: validatorEnabled
+    expression: "{{ $validatorEnabled }}"
+  # The label the cluster validator puts on its run namespaces and probe
+  # objects. It is reserved: no other guarded identity may set it on a
+  # namespace.
+  - name: validatorManaged
+    expression: "'nvcf-cluster-validator'"
   # The namespace an instance ServiceAccount belongs to.
   - name: instanceNamespace
     expression: "variables.isInstance ? variables.user.split(':')[2] : ''"
@@ -124,6 +135,21 @@ spec:
     expression: "object != null ? object.metadata.name : ''"
   - name: oldName
     expression: "oldObject != null ? oldObject.metadata.name : ''"
+  - name: newValidatorRun
+    expression: >-
+      'app.kubernetes.io/managed-by' in variables.newLabels &&
+      variables.newLabels['app.kubernetes.io/managed-by'] == variables.validatorManaged
+  - name: oldValidatorRun
+    expression: >-
+      'app.kubernetes.io/managed-by' in variables.oldLabels &&
+      variables.oldLabels['app.kubernetes.io/managed-by'] == variables.validatorManaged
+  - name: targetValidatorRun
+    expression: >-
+      namespaceObject != null && has(namespaceObject.metadata.labels) &&
+      'app.kubernetes.io/managed-by' in namespaceObject.metadata.labels &&
+      namespaceObject.metadata.labels['app.kubernetes.io/managed-by'] == variables.validatorManaged
+  - name: oldAnnotations
+    expression: "oldObject != null && has(oldObject.metadata.annotations) ? oldObject.metadata.annotations : {}"
   # Ownership of the request namespace: the agent may create Secrets there.
   # Only a binding to nvca-namespaced, or a cluster administrator, grants
   # that. An authorizer error counts as not owned.
@@ -155,9 +181,9 @@ spec:
   # namespace, changes only those, and deletes only function namespaces.
   - expression: >-
       !variables.isNamespace || !variables.isAgent ||
-      (request.operation == 'CREATE' && !(variables.newName in variables.fixedNS) &&
+      (request.operation == 'CREATE' && !(variables.newName in variables.fixedNS) && !variables.newValidatorRun &&
         (variables.newWIT == 'miniservice' || variables.newName == variables.modelCacheNS)) ||
-      (request.operation == 'UPDATE' && (
+      (request.operation == 'UPDATE' && !variables.newValidatorRun && (
         (variables.oldName == variables.modelCacheNS && variables.newWIT in ['', 'miniservice']) ||
         (variables.oldName == variables.requestsNS &&
           variables.oldLabels.all(k, k == 'nvca.nvcf.nvidia.io/gxcache-client-inject' ||
@@ -174,10 +200,25 @@ spec:
   - expression: >-
       !variables.isNamespace || !variables.isOperator ||
       (request.operation in ['CREATE', 'UPDATE'] && variables.newName in variables.fixedNS &&
-        (request.operation == 'CREATE' || variables.oldName == variables.newName)) ||
-      (request.operation == 'DELETE' && (variables.oldName in [variables.systemNS, variables.requestsNS] ||
-        (variables.oldWIT == 'miniservice' && !(variables.oldName in variables.fixedNS))))
-    message: The NVCA operator may only write the system, requests, and operator namespaces, and delete function namespaces.
+        !variables.newValidatorRun && (request.operation == 'CREATE' || variables.oldName == variables.newName)) ||
+      (request.operation == 'DELETE' && variables.oldName != variables.operatorNS && (
+        variables.oldName in [variables.systemNS, variables.requestsNS, variables.modelCacheNS] ||
+        (variables.oldWIT != '' && variables.oldWIT != 'pod_spec') ||
+        (variables.oldWIT == 'pod_spec' && 'nvca.nvcf.nvidia.io/created-by-operator' in variables.oldAnnotations &&
+          variables.oldAnnotations['nvca.nvcf.nvidia.io/created-by-operator'] == 'true') ||
+        variables.oldValidatorRun))
+    message: >-
+      The NVCA operator may only write the system, requests, and operator namespaces, and delete the namespaces
+      NVCA created.
+    reason: Forbidden
+  # Namespaces, cluster validator: only its labelled run namespaces.
+  - expression: >-
+      !variables.isNamespace || !variables.isValidator ||
+      (request.operation == 'CREATE' && variables.newValidatorRun && variables.newWIT == '' &&
+        !(variables.newName in variables.fixedNS) && variables.newName != variables.modelCacheNS) ||
+      (request.operation == 'DELETE' && variables.oldValidatorRun && variables.oldWIT == '' &&
+        !(variables.oldName in variables.fixedNS))
+    message: The cluster validator may only create and delete its own run namespaces.
     reason: Forbidden
   - expression: "!variables.isNamespace || !variables.isInstance"
     message: NVCA instance accounts may not write namespaces.
@@ -226,8 +267,24 @@ spec:
         (variables.ns == variables.operatorNS && request.operation == 'DELETE' &&
           request.resource.group == '' && request.resource.resource == 'configmaps' &&
           variables.name == 'cluster-validator-metrics-reset'))) ||
-      (variables.isOperator && variables.ns in variables.fixedNS) ||
-      (variables.isInstance && variables.ns == variables.instanceNamespace)
+      (variables.isOperator && variables.ns in variables.fixedNS &&
+        !(variables.ns == variables.operatorNS && request.resource.group == 'batch' &&
+          request.resource.resource == 'jobs' && request.operation in ['CREATE', 'UPDATE'] &&
+          (!variables.validatorEnabled || !has(object.spec.template.spec.serviceAccountName) ||
+           object.spec.template.spec.serviceAccountName != {{ printf "%s-cluster-validator" (include "nvcaop.fullname" .) | quote }}))) ||
+      (variables.isInstance && variables.ns == variables.instanceNamespace) ||
+      (variables.isValidator && (
+        (variables.targetValidatorRun && variables.ns != variables.operatorNS &&
+          ((request.resource.group == '' && request.resource.resource == 'pods') ||
+           (request.resource.group == 'apps' && request.resource.resource == 'daemonsets') ||
+           (request.resource.group == 'networking.k8s.io' && request.resource.resource == 'networkpolicies'))) ||
+        (variables.ns == 'default' && request.operation == 'DELETE' &&
+          request.resource.group == 'apps' && request.resource.resource == 'daemonsets' &&
+          variables.oldValidatorRun && variables.name.startsWith('nvcf-n2n-server-')) ||
+        (variables.ns == variables.operatorNS && request.resource.group == '' &&
+          request.resource.resource == 'configmaps' && request.operation in ['CREATE', 'UPDATE'] &&
+          variables.name in ['', 'cluster-validator-summary'] &&
+          (object == null || object.metadata.name == 'cluster-validator-summary'))))
     message: NVCA may only write namespaced resources in namespaces it owns.
     reason: Forbidden
   # Cluster RBAC: only the operator, only its own objects. The agent's
@@ -255,8 +312,18 @@ spec:
       !variables.isCRD || (variables.isOperator && variables.name.endsWith('.nvcf.nvidia.io'))
     message: NVCA may only write its own CustomResourceDefinitions.
     reason: Forbidden
-  - expression: "variables.ns != '' || !variables.isInstance || variables.isNamespace"
-    message: NVCA instance accounts may not write cluster-scoped resources.
+  - expression: "variables.ns != '' || !(variables.isInstance || variables.isValidator) || variables.isNamespace"
+    message: NVCA instance accounts and the cluster validator may not write cluster-scoped resources.
+    reason: Forbidden
+  # Token Secrets. Kubernetes fills a Secret of this type with a token for the
+  # ServiceAccount it names, so creating one would hand out that account's
+  # credentials. NVCA never needs one.
+  - expression: >-
+      !(request.resource.group == '' && request.resource.resource == 'secrets') ||
+      request.operation == 'DELETE' ||
+      ((object == null || !has(object.type) || object.type != 'kubernetes.io/service-account-token') &&
+       (oldObject == null || !has(oldObject.type) || oldObject.type != 'kubernetes.io/service-account-token'))
+    message: NVCA may not create or change ServiceAccount token Secrets.
     reason: Forbidden
 ---
 apiVersion: admissionregistration.k8s.io/v1

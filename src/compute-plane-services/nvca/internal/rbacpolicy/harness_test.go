@@ -34,6 +34,7 @@ import (
 	"time"
 
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -169,6 +170,8 @@ func (b *boundary) create(obj runtime.Object) error {
 		_, err = rbac.Roles(o.Namespace).Create(ctx, o, metav1.CreateOptions{})
 	case *rbacv1.RoleBinding:
 		_, err = rbac.RoleBindings(o.Namespace).Create(ctx, o, metav1.CreateOptions{})
+	case *batchv1.CronJob:
+		_, err = b.admin.BatchV1().CronJobs(o.Namespace).Create(ctx, o, metav1.CreateOptions{})
 	case *admissionregistrationv1.ValidatingAdmissionPolicy:
 		_, err = adm.ValidatingAdmissionPolicies().Create(ctx, o, metav1.CreateOptions{})
 	case *admissionregistrationv1.ValidatingAdmissionPolicyBinding:

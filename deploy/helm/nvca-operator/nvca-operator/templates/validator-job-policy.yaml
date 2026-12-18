@@ -1,0 +1,68 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+{{- /*
+The operator starts the cluster validator outside its schedule by creating a
+Job from the validator CronJob. It may create Jobs in its namespace for that
+reason only, so every Job it creates there must run exactly the CronJob's pod
+template: same containers, images, commands, environment, volumes, and
+ServiceAccount. The policy reads the CronJob as its parameter; the operator
+can read the CronJob but not change it. When the CronJob is missing, every
+such Job is denied.
+*/}}
+{{- if (include "nvcaop.clusterValidatorEnabled" .) }}
+{{- $name := printf "%s-validator-job" (include "nvcaop.fullname" .) | trunc 63 | trimSuffix "-" }}
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "nvcaop.labels" . | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  paramKind:
+    apiVersion: batch/v1
+    kind: CronJob
+  matchConstraints:
+    resourceRules:
+    - apiGroups: ["batch"]
+      apiVersions: ["v1"]
+      operations: ["CREATE", "UPDATE"]
+      resources: ["jobs"]
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: {{ .Release.Namespace }}
+  matchConditions:
+  - name: operator
+    expression: request.userInfo.username == {{ include "nvcaop.operatorUsername" . | quote }}
+  validations:
+  - expression: object.spec.template.spec == params.spec.jobTemplate.spec.template.spec
+    message: The NVCA operator may only create Jobs that run the cluster validator CronJob's pod template.
+    reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "nvcaop.labels" . | nindent 4 }}
+spec:
+  policyName: {{ $name }}
+  validationActions: ["Deny"]
+  paramRef:
+    name: {{ include "nvcaop.fullname" . }}-cluster-validator
+    namespace: {{ .Release.Namespace }}
+    parameterNotFoundAction: Deny
+{{- end }}

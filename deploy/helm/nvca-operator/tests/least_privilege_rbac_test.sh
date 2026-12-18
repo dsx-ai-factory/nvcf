@@ -121,4 +121,20 @@ test -n "$(q "${namespaced} | select(.resources[] == \"secrets\") | .verbs" "${m
 open_impersonate="$(q "${namespaced} | select(.verbs[] == \"impersonate\") | select((.resourceNames // []) | length == 0) | .resources" "${manifest}")"
 test -z "${open_impersonate}" || fail "nvca-namespaced allows impersonating any ServiceAccount"
 
+# The validator Job pin exists only with the validator, compares against the
+# validator CronJob, and denies when that CronJob is missing. Without the
+# validator, the guard lets the operator create no Jobs in its namespace.
+test "$(var validatorEnabled "${manifest}")" = "false" || fail "validatorEnabled is not false by default"
+test -z "$(q 'select(.kind == "ValidatingAdmissionPolicy" and .metadata.name == "nvca-operator-helm-nvca-operator-validator-job") | .metadata.name' "${manifest}")" ||
+  fail "the validator Job pin is rendered without the validator"
+validator="${work_dir}/validator.yaml"
+render "${validator}" --set clusterValidator.enabled=true
+pin='select(.kind == "ValidatingAdmissionPolicyBinding" and .metadata.name == "nvca-operator-helm-nvca-operator-validator-job")'
+test "$(q "${pin} | .spec.paramRef.name" "${validator}")" = "nvca-operator-helm-nvca-operator-cluster-validator" ||
+  fail "the validator Job pin does not read the validator CronJob"
+test "$(q "${pin} | .spec.paramRef.parameterNotFoundAction" "${validator}")" = "Deny" ||
+  fail "the validator Job pin must deny when the CronJob is missing"
+test "$(q "${pin} | .spec.validationActions | join(\",\")" "${validator}")" = "Deny" || fail "the validator Job pin must deny"
+test "$(var validatorEnabled "${validator}")" = "true" || fail "validatorEnabled is not true with the validator"
+
 echo "least-privilege-rbac: ok"
