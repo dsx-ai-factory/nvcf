@@ -51,6 +51,9 @@ type Role struct {
 
 	// Headers defines header values to be set on the issued JWT; each header must be allowed by the plugin config.
 	Headers map[string]interface{} `json:"headers"`
+
+	// AllowedClaims defines claims that are allowed to be set on issued JWTs for this role.
+	AllowedClaims []string `json:"allowed_claims"`
 }
 
 // Return response data for a role
@@ -61,6 +64,7 @@ func (r *Role) toResponseData() map[string]interface{} {
 		keyHeaders:         r.Headers,
 		keySubjectPattern:  r.SubjectPattern,
 		keyAudiencePattern: r.AudiencePattern,
+		keyAllowedClaims: r.AllowedClaims,
 	}
 	return respData
 }
@@ -221,6 +225,16 @@ func (b *backend) pathRolesWrite(ctx context.Context, req *logical.Request, d *f
 		if err != nil {
 			return logical.ErrorResponse("invalid audience pattern"), err
 		}
+	}
+
+	if newAllowedClaims, ok := d.GetOk(keyAllowedClaims); ok {
+		// Check allowed claims doesn't contain reserved claims
+		for _, newAllowedClaim := range newAllowedClaims.([]string) {
+			if stringInSlice(newAllowedClaim, ReservedClaims) {
+				return logical.ErrorResponse("'%s' claim is reserved and not permitted in allowed_claims", newAllowedClaim), logical.ErrInvalidRequest
+			}
+		}
+		role.AllowedClaims = newAllowedClaims.([]string)
 	}
 
 	if newSubjectPattern, ok := d.GetOk(keySubjectPattern); ok {
