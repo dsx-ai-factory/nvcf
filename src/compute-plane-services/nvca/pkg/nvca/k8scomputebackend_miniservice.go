@@ -373,7 +373,7 @@ func (c K8sComputeBackend) GetICMSRequestUpdatesForMiniServiceRequest(ctx contex
 					if imgRegSet.Has(reg) {
 						continue
 					}
-					metrics.ImagePullIssueTotal.WithLabelValues(metrics.WithDefaultLabelValues(reg)...).Inc()
+					metrics.ImagePullIssueTotal.WithLabelValues(metrics.WithDefaultLabelValues(metrics.BoundedImageRegistry(reg))...).Inc()
 					imgRegSet.Insert(reg)
 				}
 			}
