@@ -1387,11 +1387,9 @@ func (m *Mutator) buildPatches(
 		}).Info("nvsnap#202: nvsnap-mount-prep init container injected")
 	}
 
-	// 3. Pin FRESH pod to a node where the cache data lives (only
-	//    relevant for per-node-storage backends like Local; for
-	//    shared-storage backends manifest.CapturedOnNodes is empty
-	//    and this is a no-op).
-	if directHostPath && len(manifest.CapturedOnNodes) > 0 {
+	// A bare hostPath requires a verified holder even when the manifest
+	// lists none. Shared PVC mounts have no such requirement.
+	if directHostPath {
 		pin, err := directHostPathAffinity(pod, manifest.CapturedOnNodes)
 		if err != nil {
 			return nil, err

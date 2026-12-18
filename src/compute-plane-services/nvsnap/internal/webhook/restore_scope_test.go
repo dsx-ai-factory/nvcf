@@ -41,7 +41,7 @@ func TestMutate_RestoreFromScope(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			b := newBackend(t)
-			m := checkpointstore.Manifest{SourcePodMeta: tc.meta, Volumes: []checkpointstore.VolumeMeta{{Name: "nim-cache", MountPath: "/opt/nim/.cache", Type: "emptyDir", SizeBytes: 1, FileCount: 1}}}
+			m := checkpointstore.Manifest{SourcePodMeta: tc.meta, CapturedOnNodes: []string{"holder"}, Volumes: []checkpointstore.VolumeMeta{{Name: "nim-cache", MountPath: "/opt/nim/.cache", Type: "emptyDir", SizeBytes: 1, FileCount: 1}}}
 			if _, err := b.Put(t.Context(), scopeTestHash, []checkpointstore.CaptureSource{{SrcPath: srcForManifest(t, m)}}, m); err != nil {
 				t.Fatal(err)
 			}
