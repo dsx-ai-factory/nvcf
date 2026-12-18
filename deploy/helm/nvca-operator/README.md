@@ -109,8 +109,9 @@ enforce this:
 | Cluster validator | Its run namespaces, and its summary ConfigMap | Creating and deleting its run namespaces |
 
 Bindings to `nvca-namespaced` are limited to: the operator, in the system and
-requests namespaces, for the agent and itself; and the agent, in a function
-namespace, the model cache namespace, or the requests namespace, for itself.
+requests namespaces, for the agent and itself; and the agent, for itself, in
+a namespace NVCA marked as a workload namespace (function namespaces, the
+model cache namespace, and current or earlier requests namespaces).
 No guarded identity may create or change ServiceAccount token Secrets.
 
 The operator checks the guard on every sync by submitting a dry-run request

@@ -115,6 +115,16 @@ func TestNamespaceBoundary(t *testing.T) {
 		t.Run("deletes its function namespace", func(t *testing.T) {
 			allowed(t, agent.CoreV1().Namespaces().Delete(ctx, fn, deleteDryRun))
 		})
+		t.Run("binds itself in an earlier requests namespace", func(t *testing.T) {
+			// A namespace an earlier requests-namespace setting left behind:
+			// its container functions may still run and need the agent.
+			_, err := b.admin.CoreV1().Namespaces().Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
+				Name: "old-requests", Labels: map[string]string{witKey: "pod_spec"}}}, metav1.CreateOptions{})
+			allowed(t, err)
+			_, err = agent.RbacV1().RoleBindings("old-requests").Create(ctx,
+				namespacedBinding("old-requests", agentSubject()), dryRun())
+			allowed(t, err)
+		})
 		t.Run("may not bind itself in the operator namespace", func(t *testing.T) {
 			_, err := agent.RbacV1().RoleBindings(operatorNS).Create(ctx,
 				namespacedBinding(operatorNS, agentSubject()), dryRun())

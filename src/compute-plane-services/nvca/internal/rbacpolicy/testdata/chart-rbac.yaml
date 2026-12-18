@@ -695,6 +695,13 @@ spec:
     - name: targetIsInstance
       expression: >-
         variables.targetWIT == 'miniservice' && !(variables.ns in variables.fixedNS) && variables.ns != variables.modelCacheNS
+    # A namespace NVCA marked as a workload namespace: function namespaces, the
+    # model cache namespace, and current or earlier requests namespaces. Only
+    # NVCA or a cluster administrator can mark one; the agent may bind itself
+    # there, as its cluster-wide access let it act there before.
+    - name: targetIsWorkload
+      expression: >-
+        variables.targetWIT != '' && variables.ns != variables.operatorNS && variables.ns != variables.systemNS
     - name: subjects
       expression: "object != null && has(object.subjects) ? object.subjects : []"
     - name: onlyAgentSubject
@@ -750,20 +757,20 @@ spec:
     - expression: "!variables.isNamespace || !variables.isInstance"
       message: NVCA instance accounts may not write namespaces.
       reason: Forbidden
-    # RoleBindings, agent. It binds itself to nvca-namespaced in function
-    # namespaces, the model cache namespace, and the requests namespace, and
-    # binds the instance Role to the instance ServiceAccounts.
+    # RoleBindings, agent. It binds itself to nvca-namespaced in NVCA's
+    # workload namespaces, the model cache namespace, and the requests
+    # namespace, and binds the instance Role to the instance ServiceAccounts.
     - expression: >-
         !variables.isRoleBinding || !variables.isAgent || (request.operation == 'DELETE' &&
 
-          (variables.targetIsInstance || variables.ns in [variables.modelCacheNS, variables.requestsNS])) ||
+          (variables.targetIsWorkload || variables.ns in [variables.modelCacheNS, variables.requestsNS])) ||
         (request.operation != 'DELETE' && object.roleRef.kind == 'ClusterRole' &&
 
           object.roleRef.name == "nvca-namespaced" && variables.onlyAgentSubject &&
-          (variables.targetIsInstance || variables.ns in [variables.modelCacheNS, variables.requestsNS])) ||
+          (variables.targetIsWorkload || variables.ns in [variables.modelCacheNS, variables.requestsNS])) ||
         (request.operation != 'DELETE' && object.roleRef.kind == 'Role' &&
 
-          (variables.targetIsInstance || variables.ns in [variables.modelCacheNS, variables.requestsNS]) &&
+          (variables.targetIsWorkload || variables.ns in [variables.modelCacheNS, variables.requestsNS]) &&
           variables.subjects.size() > 0 &&
           variables.subjects.all(s, s.kind == 'ServiceAccount' && s.namespace == variables.ns &&
             s.name in ["miniservice-instance-permissions","helm-instance-permissions"]))
