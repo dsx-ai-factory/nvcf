@@ -319,7 +319,7 @@ func TestRenderOtelConfigKeepsEndpointsLiteral(t *testing.T) {
 	assert.Contains(t, got, "endpoint: https://logs.example.com/ingest?t=$${env:FOO}")
 	assert.NotContains(t, got, "t=${env:")
 	assert.Contains(t, got, "site: $${file:/tmp/foo}")
-	assert.Contains(t, got, "IngestionEndpoint=https://traces.example.com/$${https://example.com/x};LiveEndpoint=${file:/secrets/traces-liveEndpoint}")
+	assert.Contains(t, got, "LiveEndpoint=${file:/secrets/traces-liveEndpoint};ApplicationId=${file:/secrets/traces-applicationId};IngestionEndpoint=https://traces.example.com/$${https://example.com/x}")
 	assert.Contains(t, got, "token: ${file:/secrets/logs}")
 	assert.Equal(t, "https://logs.example.com/ingest?t=${env:FOO}", telemetryConfig.Telemetries.Logs.Endpoint)
 }
