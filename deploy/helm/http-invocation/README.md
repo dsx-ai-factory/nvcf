@@ -68,6 +68,7 @@ Important settings to review before deployment:
 - `invocation.image.*` for the invocation service container image
 - `invocation.imagePullSecrets` for private registry access
 - `invocation.replicaCount`, resource requests, and limits for your environment
+- `invocation.terminationGracePeriodSeconds` for how long a stopping pod waits for invocations in flight
 - `invocation.env.*` for the NVCF API address, NATS connection settings, and Rate Limiter address
 - `invocation.cors.allowedOrigins` for browser access to legacy exec/pexec routes
 - `invocation.polling.enforceOwnership` for the staged polling ownership rollout
