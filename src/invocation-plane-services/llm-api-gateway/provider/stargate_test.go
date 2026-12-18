@@ -2177,6 +2177,8 @@ func proxyTestRequest(body string) *ProxyRequest {
 
 func readProxyResponse(t *testing.T, response *ProxyResponse) {
 	t.Helper()
+	// Closes the body when a failed read ends the test too; a second Close is harmless.
+	defer func() { _ = response.Body.Close() }()
 	_, err := io.Copy(io.Discard, response.Body)
 	require.NoError(t, err)
 	require.NoError(t, response.Body.Close())
@@ -2397,12 +2399,17 @@ func TestStargateProviderCountsRedialsAfterTheRequestEnds(t *testing.T) {
 	retries := retryCounts(t, provider)
 	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 	defer cancel()
+	started := time.Now()
 	_, err = provider.Proxy(ctx, &requestctx.RequestContext{RequestID: "req-proxy"}, proxyTestRequest(`{}`))
 	require.Error(t, err)
 
 	// Redials 50, 150, 350 and 750 ms after the first refusal; the request
 	// ended at 100 ms.
 	require.Eventually(t, func() bool { return retries()[retryReasonRefusedDial] == 4 }, 3*time.Second, 50*time.Millisecond)
+	// The dial loop runs until its 1.5 s deadline. Wait it out, so cleanup
+	// does not close the socket and the meter under it.
+	time.Sleep(time.Until(started.Add(refusedRedialWindow + 250*time.Millisecond)))
+	require.Equal(t, int64(4), retries()[retryReasonRefusedDial])
 }
 
 // A router that shuts down refuses new connections until kube-proxy stops
