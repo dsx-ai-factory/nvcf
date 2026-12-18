@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 	"unicode/utf8"
 
@@ -392,6 +393,96 @@ func TestLookupCRIUGroupFor_VerifyingOnlyItsNamespace(t *testing.T) {
 	}
 	if _, ok := parseCRIUGroup("k", map[string]string{"state": "verifying", "size": "1", "checkpoint.0": "c0"}); ok {
 		t.Error("a capture being verified without its namespace is usable")
+	}
+}
+
+// A node can lose a race to every other peer before recording its epoch.
+// Advance the live resourceVersion between each GET and PUT to force that
+// order, then either let the last node through or supersede its dispatch.
+func TestCheckpointCaptureParticipationConflicts(t *testing.T) {
+	t.Setenv("NVSNAP_DISABLE_CUDA", "false")
+	const size = 32
+	members := make([]captureMember, size)
+	for i := range members {
+		id := strconv.Itoa(i)
+		members[i] = captureMember{Name: "rank-" + id, UID: types.UID("uid-" + id), Node: "node-" + id}
+	}
+	encoded, err := json.Marshal(members)
+	if err != nil {
+		t.Fatal(err)
+	}
+	last := members[size-1]
+	for _, tc := range []struct {
+		name, replace string
+		timeout       time.Duration
+	}{
+		{name: "all peers"},
+		{name: "new claim", replace: nsClaimKey},
+		{name: "new session", replace: captureDispatchKey},
+		{name: "deadline during conflict wait", timeout: 55 * time.Millisecond},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: "nvsnap-system", Name: criuGroupConfigMapName("k1")},
+					Data: map[string]string{"state": criuGroupStateCapturing, "source": "fn/" + members[0].Name,
+						captureMembersKey: string(encoded), captureDriverKey: members[0].Node, captureDriverEpochKey: "driver",
+						nsClaimKey: "claim", captureDispatchKey: "session"}}
+				kc := fake.NewSimpleClientset(cm)
+				casConfigMaps(kc)
+				writes := 0
+				kc.PrependReactor("update", "configmaps", func(k8stesting.Action) (bool, runtime.Object, error) {
+					writes++
+					if writes < size-1 {
+						cm.ResourceVersion = strconv.Itoa(writes)
+						cm.Data[captureEpochPrefix+strconv.Itoa(writes)] = "peer"
+						if tc.replace != "" && writes == size-2 {
+							cm.Data[tc.replace] = "replacement"
+						}
+						if err := kc.Tracker().Update(configMapsGVR, cm, cm.Namespace); err != nil {
+							t.Fatal(err)
+						}
+					}
+					return false, nil, nil
+				})
+				slowConfigMaps(kc, 25*time.Millisecond)
+				a := &Agent{runtime: uidRuntime{uid: string(last.UID)}, kubeClient: kc, config: Config{NodeName: last.Node}, log: quietLog()}
+				req := CheckpointRequest{Namespace: "fn", PodName: last.Name, SourcePodUID: string(last.UID), CapturePath: capturePathCRIU,
+					Recovery: &captureDispatch{Key: "k1", Claim: "claim"}, GroupFreeze: true,
+					GPUShareFabricSession: "session", GPUShareGroupSize: size, GPUShareGroupIndex: size - 1}
+				ctx := t.Context()
+				if tc.timeout != 0 {
+					var cancel context.CancelFunc
+					ctx, cancel = context.WithTimeout(ctx, tc.timeout)
+					defer cancel()
+				}
+				start := time.Now()
+				_, err := a.Checkpoint(ctx, req)
+				elapsed := time.Since(start)
+				data := groupData(t, kc)
+				epoch := data[captureEpochPrefix+strconv.Itoa(size-1)]
+				if tc.timeout != 0 {
+					if writes != 1 || epoch != "" || elapsed != tc.timeout || err == nil || !strings.Contains(err.Error(), "record capture participation") {
+						t.Fatalf("cancelled after %v: writes=%d epoch=%q err=%v", elapsed, writes, epoch, err)
+					}
+					return
+				}
+				if tc.replace != "" {
+					if writes != size-2 || epoch != "" || err == nil || !strings.Contains(err.Error(), "capture claim, participant or session changed") {
+						t.Fatalf("superseded capture: writes=%d epoch=%q err=%v", writes, epoch, err)
+					}
+					return
+				}
+				// uidRuntime has PID 0, so the first preflight after acceptance fails.
+				if writes != size-1 || epoch != a.markerEpoch() || elapsed >= groupRecordWriteTimeout || err == nil || !strings.Contains(err.Error(), "cannot list the container's processes") {
+					t.Fatalf("after %v: writes=%d epoch=%q err=%v", elapsed, writes, epoch, err)
+				}
+				for i := 1; i < size-1; i++ {
+					if data[captureEpochPrefix+strconv.Itoa(i)] != "peer" {
+						t.Fatalf("lost epoch for peer %d", i)
+					}
+				}
+			})
+		})
 	}
 }
 

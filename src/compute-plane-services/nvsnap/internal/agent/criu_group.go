@@ -37,6 +37,7 @@ import (
 
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/uuid"
+	"k8s.io/apimachinery/pkg/util/wait"
 
 	"github.com/sirupsen/logrus"
 	corev1 "k8s.io/api/core/v1"
@@ -2256,17 +2257,14 @@ func (c *criuAutoRestorer) updateGroupRecord(ctx context.Context, key string, ch
 
 // updateRecord is updateGroupRecord on the ConfigMap named name.
 func (c *criuAutoRestorer) updateRecord(ctx context.Context, name string, change func(map[string]string) bool) error {
-	_, err := c.updateRecordToken(ctx, name, change)
-	return err
+	return c.updateRecordWithBackoff(ctx, name, retry.DefaultRetry, change)
 }
 
-// updateRecordToken is updateRecord that also returns its write's token,
-// which a write that landed leaves on the record.
-func (c *criuAutoRestorer) updateRecordToken(ctx context.Context, name string, change func(map[string]string) bool) (string, error) {
+func (c *criuAutoRestorer) updateRecordWithBackoff(ctx context.Context, name string, conflicts wait.Backoff, change func(map[string]string) bool) error {
 	token := newGroupWriteToken()
 	// Even a terminal Update error may be from a second PUT within
 	// client-go after a lost response with Retry-After. Remember any PUT
-	// across client-go, RetryOnConflict and our outer retries. A refusal
+	// across client-go, conflicts and our outer retries. A refusal
 	// on the initial GET still means nothing was sent.
 	sent := false
 	once := func(d map[string]string) bool {
@@ -2289,7 +2287,7 @@ func (c *criuAutoRestorer) updateRecordToken(ctx context.Context, name string, c
 	err := retryUntil(octx, groupRecordRetry.first, groupRecordRetry.most, groupRecordRetry.total, func() (bool, error) {
 		actx, cancel := context.WithTimeout(octx, groupRecordWriteTimeout)
 		defer cancel()
-		err := c.updateRecordOnce(actx, name, once)
+		err := c.updateRecordOnce(actx, name, conflicts, once)
 		if err == nil || !retriableAPIError(err) {
 			final = err
 			return true, nil
@@ -2301,9 +2299,9 @@ func (c *criuAutoRestorer) updateRecordToken(ctx context.Context, name string, c
 	}
 	if err != nil && sent {
 		// Settle on the record before undoing any publication.
-		return token, fmt.Errorf("%w: %v", errRecordWriteUnknown, err)
+		return fmt.Errorf("%w: %s", errRecordWriteUnknown, err.Error())
 	}
-	return token, err
+	return err
 }
 
 // errRecordWriteUnknown is a record write whose outcome is not known: an
@@ -2312,14 +2310,12 @@ func (c *criuAutoRestorer) updateRecordToken(ctx context.Context, name string, c
 // that would undo on a failed write settles it on the record first.
 var errRecordWriteUnknown = errors.New("the record write may have landed")
 
-// updateRecordOnce is one attempt of updateRecord.
-func (c *criuAutoRestorer) updateRecordOnce(ctx context.Context, name string, change func(map[string]string) bool) error {
+// updateRecordOnce is one attempt of updateRecord. A conflict needs a
+// fresh read and decision. The waits share the API calls' deadline.
+func (c *criuAutoRestorer) updateRecordOnce(ctx context.Context, name string, conflicts wait.Backoff, change func(map[string]string) bool) error {
 	cms := c.a.kubeClient.CoreV1().ConfigMaps(c.a.criuFailedNamespace())
-	// The attempt's own error: retry.RetryOnConflict returns nil for a
-	// first try that ends with its context (wait.Interrupted), which would
-	// report a write that timed out as done.
 	var last error
-	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+	err := wait.ExponentialBackoffWithContext(ctx, conflicts, func(ctx context.Context) (bool, error) {
 		last = func() error {
 			cm, err := cms.Get(ctx, name, metav1.GetOptions{})
 			if err != nil {
@@ -2334,10 +2330,14 @@ func (c *criuAutoRestorer) updateRecordOnce(ctx context.Context, name string, ch
 			_, err = cms.Update(ctx, cm, metav1.UpdateOptions{})
 			return err
 		}()
-		return last
+		if apierrors.IsConflict(last) {
+			return false, nil
+		}
+		return true, last
 	})
-	if err == nil {
-		err = last
+	// Preserve the API error when the conflict budget runs out.
+	if wait.Interrupted(err) && last != nil && ctx.Err() == nil {
+		return last
 	}
 	return err
 }

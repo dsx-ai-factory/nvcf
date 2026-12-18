@@ -24,6 +24,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/wait"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
 )
@@ -121,7 +122,12 @@ func (a *Agent) acceptCapture(ctx context.Context, req CheckpointRequest) error 
 	defer cancel()
 	epoch := a.markerEpoch()
 	accepted := false
-	err := a.criuRestorer().updateGroupRecord(ctx, dispatch.Key, func(d map[string]string) bool {
+	// All participants can race on the same resourceVersion. Allow a
+	// conflict per peer (up to 32 tries) before the seconds-long API
+	// error backoff. Spread retries over 50 to 150 ms so the peers do not
+	// keep colliding. The entire acknowledgement still has one deadline.
+	conflicts := wait.Backoff{Steps: min(max(group.Size, 5), 32), Duration: 50 * time.Millisecond, Jitter: 2}
+	err := a.criuRestorer().updateRecordWithBackoff(ctx, criuGroupConfigMapName(dispatch.Key), conflicts, func(d map[string]string) bool {
 		accepted = false
 		if d["state"] != criuGroupStateCapturing || d[nsClaimKey] != dispatch.Claim || d[captureDispatchKey] != group.Session {
 			return false
