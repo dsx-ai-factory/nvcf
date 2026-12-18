@@ -71,6 +71,18 @@ filegroup(
     visibility = ["//src/clis/nvcf-cli:__subpackages__"],
 )
 
+filegroup(
+    name = "nvcf-preflight-rules",
+    srcs = [
+        "docs/overview/release-notes/1.0.4-to-1.1.1-upgrade.md",
+        "docs/overview/release-notes/1.1.0-to-1.1.1-upgrade.md",
+        "docs/overview/samples/scripts/upgrade-preflight-1.1.0-to-1.1.1.yaml",
+        "docs/overview/samples/scripts/upgrade-preflight-1.0.4-to-1.1.1.yaml",
+        "docs/overview/samples/scripts/upgrade-preflight-index-1.1.1.yaml",
+    ],
+    visibility = ["//src/clis/nvcf-cli:__subpackages__"],
+)
+
 # NVCF docs that name LLM request-router algorithms. Stargate's routing-method
 # drift test compiles them in, so a stale or misspelled algorithm name fails
 # its tests. The stargate row in .github/workflows/bazel.yml also runs when
