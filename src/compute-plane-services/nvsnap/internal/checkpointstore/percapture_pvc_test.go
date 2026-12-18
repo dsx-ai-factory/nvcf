@@ -1086,16 +1086,109 @@ func TestClaimReceiptRespectsThrottleAndCancellation(t *testing.T) {
 		b := newTestBackend(t)
 		k := b.KubeClient.(*kubefake.Clientset)
 		assignCreatedClaimUIDs(k)
+		start := time.Now()
+		var last time.Time
 		writes := 0
 		k.PrependReactor("create", "configmaps", func(k8stesting.Action) (bool, runtime.Object, error) {
+			if time.Since(last) < 3*time.Second {
+				t.Fatal("retried before Retry-After")
+			}
+			last = time.Now()
 			writes++
 			return true, nil, apierrors.NewTooManyRequests("busy", 3)
 		})
 		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 		defer cancel()
 		_, err := b.createRWXPVC(ctx, "source", "rwx-"+ShortHash(xnsHash), xnsHash, 1<<30)
-		if !errors.Is(err, context.DeadlineExceeded) || writes != 1 {
-			t.Fatalf("receipt retried before Retry-After or ignored deadline: %d writes, err %v", writes, err)
+		if !errors.Is(err, context.DeadlineExceeded) || writes < 2 || time.Since(start) > 30*time.Second {
+			t.Fatalf("receipt budget: %d writes in %s, err %v", writes, time.Since(start), err)
 		}
 	})
+}
+
+// Once the PVC exists, only this CREATE response can prove ownership.
+// Losing the capture context or a short API outage must not lose the UID.
+func TestClaimReceiptAfterCreate(t *testing.T) {
+	for _, scenario := range []string{"cancelled", "outage"} {
+		t.Run(scenario, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				b := newTestBackend(t)
+				k := b.KubeClient.(*kubefake.Clientset)
+				assignCreatedClaimUIDs(k)
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				start := time.Now()
+				k.PrependReactor("create", "configmaps", func(k8stesting.Action) (bool, runtime.Object, error) {
+					if scenario == "cancelled" && ctx.Err() == nil {
+						cancel()
+						return true, nil, apierrors.NewServiceUnavailable("lost receipt")
+					}
+					if scenario == "outage" && time.Since(start) < 15*time.Second {
+						return true, nil, apierrors.NewServiceUnavailable("API unavailable")
+					}
+					return false, nil, nil
+				})
+				name := "rwx-" + ShortHash(xnsHash)
+				_, err := b.createRWXPVC(ctx, "source", name, xnsHash, 1<<30)
+				if !errors.Is(err, ctx.Err()) {
+					t.Fatalf("caller got %v, want %v", err, ctx.Err())
+				}
+				record, err := CaptureClaimRecord(t.Context(), k, b.Namespace, xnsHash, "source")
+				if err != nil || record == nil || record.Data["uid-uid-"+name] != "source/"+name {
+					t.Fatalf("lost receipt after %s: %+v, err %v", scenario, record, err)
+				}
+			})
+		})
+	}
+}
+
+// The original writer needs a receipt even if its name is reused during
+// the retry. A successful receipt must not send the copy to the new PVC.
+func TestClaimReceiptRejectsChangedWriter(t *testing.T) {
+	for _, scenario := range []string{"replaced", "gone", "terminating"} {
+		t.Run(scenario, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				const ns = "source"
+				b := newTestBackend(t)
+				k := b.KubeClient.(*kubefake.Clientset)
+				assignCreatedClaimUIDs(k)
+				name := "rwx-" + ShortHash(xnsHash)
+				claims := corev1.SchemeGroupVersion.WithResource("persistentvolumeclaims")
+				first := true
+				k.PrependReactor("create", "configmaps", func(k8stesting.Action) (bool, runtime.Object, error) {
+					if !first {
+						return false, nil, nil
+					}
+					first = false
+					obj, err := k.Tracker().Get(claims, ns, name)
+					if err != nil {
+						t.Fatal(err)
+					}
+					pvc := obj.(*corev1.PersistentVolumeClaim)
+					if scenario == "terminating" {
+						now := metav1.Now()
+						pvc.DeletionTimestamp = &now
+						err = k.Tracker().Update(claims, pvc, ns)
+					} else {
+						err = k.Tracker().Delete(claims, ns, name)
+						if err == nil && scenario == "replaced" {
+							pvc.UID = "replacement"
+							err = k.Tracker().Create(claims, pvc, ns)
+						}
+					}
+					if err != nil {
+						t.Fatal(err)
+					}
+					return true, nil, apierrors.NewTooManyRequests("busy", 15)
+				})
+				if writer, err := b.createRWXPVC(t.Context(), ns, name, xnsHash, 1<<30); err == nil || writer != nil {
+					t.Fatalf("allowed copy to %s writer", scenario)
+				}
+				record, err := CaptureClaimRecord(t.Context(), k, b.Namespace, xnsHash, ns)
+				if err != nil || record == nil || record.Data["uid-uid-"+name] != ns+"/"+name || record.Data["uid-replacement"] != "" {
+					t.Fatalf("wrong receipt after %s: %+v, err %v", scenario, record, err)
+				}
+			})
+		})
+	}
 }

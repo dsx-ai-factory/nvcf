@@ -185,24 +185,45 @@ func recordCreatedClaim(ctx context.Context, kube kubernetes.Interface, systemNS
 		return err
 	}
 
-	// Retry here while we still have the original UID. Never delete on
-	// failure: a consumer or provisioner may already be using the claim.
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	// The PVC survives cancellation and may already be in use. Finish its
+	// receipt with the original CREATE UID, then honor caller cancellation.
+	deadline := time.Now().Add(30 * time.Second)
+	receiptCtx, cancel := context.WithDeadline(context.WithoutCancel(ctx), deadline)
 	defer cancel()
 	conflicts, transient := retry.DefaultRetry, claimRetryBackoff
-	for attempt := 1; ; attempt++ {
-		if err := ctx.Err(); err != nil {
+	transient.Cap = 4 * time.Second
+	for retried := false; ; retried = true {
+		if err := receiptCtx.Err(); err != nil {
 			return err
 		}
-		err := write(ctx)
-		if err == nil || attempt >= retry.DefaultRetry.Steps {
-			return err
-		}
+		// One stalled call must leave time to read back an ambiguous write.
+		attempt, stop := context.WithTimeout(receiptCtx, 10*time.Second)
+		err := write(attempt)
+		stop()
 		var delay time.Duration
 		switch {
+		case err == nil:
+			if !retried || ctx.Err() != nil {
+				return ctx.Err()
+			}
+			// The receipt covers the original UID. The caller will use the
+			// claim by name, which may now identify a different volume.
+			checkCtx, done := context.WithDeadline(ctx, deadline)
+			live, getErr := kube.CoreV1().PersistentVolumeClaims(c.Namespace).Get(checkCtx, c.Name, metav1.GetOptions{})
+			done()
+			if getErr != nil {
+				return fmt.Errorf("recheck claim %s after receipt retry: %w", name, getErr)
+			}
+			if live.UID != c.UID || live.DeletionTimestamp != nil {
+				return fmt.Errorf("claim %s changed while recording its UID", name)
+			}
+			return ctx.Err()
 		case apierrors.IsConflict(err), apierrors.IsAlreadyExists(err):
+			if conflicts.Steps <= 1 {
+				return err
+			}
 			delay = conflicts.Step()
-		case nscapture.TransientAPIError(err), errors.Is(err, io.EOF):
+		case nscapture.TransientAPIError(err), errors.Is(err, io.EOF), errors.Is(err, context.DeadlineExceeded):
 			delay = transient.Step()
 		default:
 			return err
@@ -211,8 +232,8 @@ func recordCreatedClaim(ctx context.Context, kube kubernetes.Interface, systemNS
 			delay = max(delay, time.Duration(seconds)*time.Second)
 		}
 		select {
-		case <-ctx.Done():
-			return ctx.Err()
+		case <-receiptCtx.Done():
+			return receiptCtx.Err()
 		case <-time.After(delay):
 		}
 	}
