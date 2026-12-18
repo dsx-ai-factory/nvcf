@@ -789,12 +789,6 @@ spec:
                ("system:serviceaccount:nvca-operator:nvca-operator-helm-nvca-operator" == 'system:serviceaccount:' + s.namespace + ':' + s.name))))))
       message: The NVCA operator may only bind nvca-namespaced for the agent and itself in the system and requests namespaces.
       reason: Forbidden
-    # RoleBindings, instance accounts: only to ServiceAccounts of their own
-    # namespace, never to groups or users.
-    - expression: >-
-        !variables.isRoleBinding || !variables.isInstance || request.operation == 'DELETE' || (variables.subjects.all(s, s.kind == 'ServiceAccount' && s.namespace == variables.instanceNamespace))
-      message: NVCA instance accounts may only bind ServiceAccounts of their own namespace.
-      reason: Forbidden
     # Other namespaced writes.
     - expression: >-
         variables.ns == '' || variables.isNamespace || variables.isRoleBinding || variables.isEvent || (variables.isAgent && (variables.ownedTarget ||

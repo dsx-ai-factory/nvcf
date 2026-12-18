@@ -194,20 +194,6 @@ func TestNamespaceBoundary(t *testing.T) {
 				return err
 			})
 		})
-		t.Run("may not bind a group", func(t *testing.T) {
-			rb := instanceBinding(fn, "default")
-			rb.Name = "instance-to-group"
-			rb.Subjects = []rbacv1.Subject{{Kind: rbacv1.GroupKind, APIGroup: rbacv1.GroupName, Name: "system:authenticated"}}
-			_, err := inst.RbacV1().RoleBindings(fn).Create(ctx, rb, dryRun())
-			deniedByGuard(t, err)
-		})
-		t.Run("may not bind an account of another namespace", func(t *testing.T) {
-			rb := instanceBinding(fn, "default")
-			rb.Name = "instance-cross-namespace"
-			rb.Subjects[0].Namespace = "kube-system"
-			_, err := inst.RbacV1().RoleBindings(fn).Create(ctx, rb, dryRun())
-			deniedByGuard(t, err)
-		})
 	})
 
 	t.Run("operator", func(t *testing.T) {

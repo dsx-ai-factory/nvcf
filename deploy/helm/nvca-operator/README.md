@@ -105,7 +105,7 @@ enforce this:
 |---|---|---|
 | Operator | Agent system and requests namespaces; its own namespace through a chart Role (configuration, and validator Jobs that run the validator CronJob's pod template) | Namespaces it manages; the `nvca` ClusterRole and its binding, which may name only the agent; the `nvca` webhook configurations, which may call only the agent for NVCA namespaces; NVCA CRDs without conversion webhooks |
 | Agent | Function namespaces, the model cache namespace, the requests namespace, the system namespace; deleting the validator reset ConfigMap in the operator namespace | Function and model cache namespaces; PersistentVolumes bound to claims in its namespaces; the SMB and encrypted cache StorageClasses, never as the default class; the instance-type label on nodes; NVCA custom resources |
-| Instance accounts | Their own namespace only; RoleBindings only to that namespace's ServiceAccounts | None |
+| Instance accounts | Their own namespace only | None |
 | Cluster validator | Its run namespaces, and its summary ConfigMap | Creating and deleting its run namespaces |
 
 Bindings to `nvca-namespaced` are limited to: the operator, in the system and
