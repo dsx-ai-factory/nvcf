@@ -129,6 +129,7 @@ go_test(
         "rate_limit_accounting_test.go",
         "request_body_errors_test.go",
         "request_id_test.go",
+        "responses_accounting_test.go",
         "responses_handler_test.go",
         "responses_stream_metrics_test.go",
         "routing_key_case_test.go",
