@@ -168,6 +168,7 @@ func executeTemplateFunc(t *template.Template) func(string, ...interface{}) (str
 // fileFunc returns or accumulates file dependencies.
 func fileFunc(b *Brain, used, missing *dep.Set, sandboxPath string) func(string) (string, error) {
 	return func(s string) (string, error) {
+		s = strings.TrimSpace(s)
 		if len(s) == 0 {
 			return "", nil
 		}
