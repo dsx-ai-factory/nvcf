@@ -27,6 +27,7 @@ import (
 
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	authenticationv1 "k8s.io/api/authentication/v1"
+	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -95,7 +96,32 @@ func (bc *BackendK8sCache) verifyNamespaceGuard(ctx context.Context) error {
 		return fmt.Errorf("ValidatingAdmissionPolicyBinding %s does not deny (validationActions %v)",
 			name, binding.Spec.ValidationActions)
 	}
-	return nil
+	return bc.probeNamespaceGuard(ctx, name)
+}
+
+// guardProbeNamespace is the namespace the operator asks, as a server-side
+// dry run, to create. The guard rejects it: the operator may create only the
+// system, requests, and operator namespaces.
+const guardProbeNamespace = "nvca-namespace-guard-probe"
+
+// probeNamespaceGuard proves the guard is in force, not just installed: it
+// submits a request only the guard rejects and accepts nothing but that
+// guard's rejection. A request the API server allows, a rejection by anything
+// else, or a policy expression that failed to evaluate all count as the guard
+// not being enforced.
+func (bc *BackendK8sCache) probeNamespaceGuard(ctx context.Context, name string) error {
+	_, err := bc.clients.K8s.CoreV1().Namespaces().Create(ctx,
+		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: guardProbeNamespace}},
+		metav1.CreateOptions{DryRun: []string{metav1.DryRunAll}})
+	switch {
+	case err == nil:
+		return fmt.Errorf("ValidatingAdmissionPolicy %s did not reject a namespace the operator may not create", name)
+	case k8serrors.IsForbidden(err) && strings.Contains(err.Error(), name) &&
+		!strings.Contains(err.Error(), "resulted in error"):
+		return nil
+	default:
+		return fmt.Errorf("probe ValidatingAdmissionPolicy %s: %w", name, err)
+	}
 }
 
 // checkGuardedNamespaces fails when the NVCFBackend's system or requests
@@ -103,7 +129,7 @@ func (bc *BackendK8sCache) verifyNamespaceGuard(ctx context.Context) error {
 // or when the operator was started without those values while the guard is
 // configured. The guard would otherwise confine the agent to the wrong
 // namespaces, so the operator grants it nothing until they match.
-func (bc *BackendK8sCache) checkGuardedNamespaces(nb *nvidiaiov1.NVCFBackend) error {
+func (bc *BackendK8sCache) checkGuardedNamespaces(ctx context.Context, nb *nvidiaiov1.NVCFBackend) error {
 	guard := bc.namespaceGuardName
 	if guard == "" {
 		guard = os.Getenv(NamespaceGuardEnvVar)
@@ -126,7 +152,13 @@ func (bc *BackendK8sCache) checkGuardedNamespaces(nb *nvidiaiov1.NVCFBackend) er
 		return fmt.Errorf("%w: NVCFBackend %s/%s sets system namespace %q, but the chart guards %q",
 			errUnsupportedNamespace, nb.Namespace, nb.Name, got, systemNS)
 	}
-	if got := getRequestsNamespace(nb); got != requestsNS {
+	// The chart's worker.requestsNamespace overrides the NVCFBackend's, as it
+	// does when the operator sets the namespace up.
+	got, err := bc.getEffectiveRequestsNamespace(ctx, nb)
+	if err != nil {
+		return fmt.Errorf("resolve the requests namespace: %w", err)
+	}
+	if got != requestsNS {
 		return fmt.Errorf("%w: NVCFBackend %s/%s sets requests namespace %q, but the chart guards %q",
 			errUnsupportedNamespace, nb.Namespace, nb.Name, got, requestsNS)
 	}
@@ -211,7 +243,7 @@ func (bc *BackendK8sCache) reconcileNamespaceGuard(ctx context.Context, nb *nvid
 	if !strings.EqualFold(getBackendType(nb), DefaultBackendTypeK8s) {
 		return nil
 	}
-	if err := bc.checkGuardedNamespaces(nb); err != nil {
+	if err := bc.checkGuardedNamespaces(ctx, nb); err != nil {
 		return err
 	}
 	guardErr := bc.verifyNamespaceGuard(ctx)

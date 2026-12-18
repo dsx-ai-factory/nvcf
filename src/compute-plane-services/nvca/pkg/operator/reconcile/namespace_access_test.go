@@ -28,6 +28,7 @@ import (
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	authenticationv1 "k8s.io/api/authentication/v1"
 	authorizationv1 "k8s.io/api/authorization/v1"
+	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -97,6 +98,63 @@ func allowAccessReviews(c *fake.Clientset) {
 			Status: authorizationv1.SubjectAccessReviewStatus{Allowed: true},
 		}, nil
 	})
+	rejectGuardProbe(c, guardRejection(testNamespaceGuardName))
+}
+
+// rejectGuardProbe answers the operator's dry-run guard probe with err, as an
+// API server running the guard would.
+func rejectGuardProbe(c *fake.Clientset, err error) {
+	c.PrependReactor("create", "namespaces", func(a k8stesting.Action) (bool, runtime.Object, error) {
+		create, ok := a.(k8stesting.CreateAction)
+		if !ok {
+			return false, nil, nil
+		}
+		ns, ok := create.GetObject().(*corev1.Namespace)
+		if !ok || ns.Name != guardProbeNamespace {
+			return false, nil, nil
+		}
+		if err == nil {
+			return true, ns, nil
+		}
+		return true, nil, err
+	})
+}
+
+func guardRejection(policy string) error {
+	return k8serrors.NewForbidden(corev1.Resource("namespaces"), guardProbeNamespace,
+		fmt.Errorf("ValidatingAdmissionPolicy '%s' with binding '%s' denied request: The NVCA operator may only "+
+			"write the system, requests, and operator namespaces", policy, policy))
+}
+
+// The guard counts as enforced only when it rejects the probe itself.
+func TestProbeNamespaceGuard(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name    string
+		answer  error
+		wantErr bool
+	}{
+		{name: "rejected by the guard", answer: guardRejection(testNamespaceGuardName)},
+		{name: "allowed", answer: nil, wantErr: true},
+		{name: "rejected by another policy", answer: guardRejection("someone-else"), wantErr: true},
+		{name: "rejected by RBAC", answer: k8serrors.NewForbidden(corev1.Resource("namespaces"), guardProbeNamespace,
+			fmt.Errorf("cannot create resource")), wantErr: true},
+		{name: "guard expression failed", answer: k8serrors.NewForbidden(corev1.Resource("namespaces"),
+			guardProbeNamespace, fmt.Errorf("ValidatingAdmissionPolicy '%s' denied request: expression 'x' "+
+				"resulted in error: no such key", testNamespaceGuardName)), wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := fake.NewSimpleClientset()
+			rejectGuardProbe(client, tc.answer)
+			bc := &BackendK8sCache{clients: &kubeclients.KubeClients{K8s: client}}
+			err := bc.probeNamespaceGuard(ctx, testNamespaceGuardName)
+			if tc.wantErr {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
 }
 
 func k8sBackend() *nvidiaiov1.NVCFBackend {
@@ -449,8 +507,9 @@ func TestCheckGuardedNamespaces(t *testing.T) {
 			t.Setenv(GuardedSystemNamespaceEnvVar, "")
 			t.Setenv(GuardedRequestsNamespaceEnvVar, "")
 			bc := &BackendK8sCache{namespaceGuardName: tc.guard,
-				guardedSystemNamespace: tc.guardSys, guardedRequestsNamespace: tc.guardReq}
-			err := bc.checkGuardedNamespaces(tc.nb)
+				guardedSystemNamespace: tc.guardSys, guardedRequestsNamespace: tc.guardReq,
+				clients: &kubeclients.KubeClients{K8s: fake.NewSimpleClientset()}}
+			err := bc.checkGuardedNamespaces(context.Background(), tc.nb)
 			if tc.wantErr {
 				require.ErrorIs(t, err, errUnsupportedNamespace)
 				return
@@ -458,4 +517,23 @@ func TestCheckGuardedNamespaces(t *testing.T) {
 			require.NoError(t, err)
 		})
 	}
+}
+
+// The chart's worker.requestsNamespace, carried by the agent config merge
+// ConfigMap, overrides the NVCFBackend's requests namespace; the check
+// compares the namespace the operator will actually use.
+func TestCheckGuardedNamespacesUsesEffectiveRequestsNamespace(t *testing.T) {
+	merge := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: agentConfigMergeConfigMapName, Namespace: "nvca-operator"},
+		Data:       map[string]string{agentConfigFile: "agent:\n  requestsNamespace: team-requests\n"},
+	}
+	newBC := func(guarded string) *BackendK8sCache {
+		return &BackendK8sCache{namespaceGuardName: "g", operatorNamespace: "nvca-operator",
+			guardedSystemNamespace: DefaultNVCASystemNamespace, guardedRequestsNamespace: guarded,
+			clients: &kubeclients.KubeClients{K8s: fake.NewSimpleClientset(merge.DeepCopy())}}
+	}
+	nb := &nvidiaiov1.NVCFBackend{}
+	require.NoError(t, newBC("team-requests").checkGuardedNamespaces(context.Background(), nb))
+	require.ErrorIs(t, newBC(DefaultNVCARequestsNamespace).checkGuardedNamespaces(context.Background(), nb),
+		errUnsupportedNamespace)
 }
