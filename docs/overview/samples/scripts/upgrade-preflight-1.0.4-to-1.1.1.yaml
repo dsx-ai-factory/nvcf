@@ -1,0 +1,140 @@
+# Preflight rules for the NVCF 1.0.4 to 1.1.1 upgrade.
+#
+# This file holds only what the release package cannot tell the preflight:
+# which installed versions may start this upgrade, tool constraints, and the
+# guide sections behind each check. Stack versions come from the package's
+# manifest.json, expected images from its inventories, and the charts and
+# images that will be applied from a render of the operator's own
+# configuration. Guide references are section anchors, never line numbers.
+schema_version: 1
+rule_version: "2026-12-18.1"
+target: "1.1.1"
+guide: docs/overview/release-notes/1.0.4-to-1.1.1-upgrade.md
+
+# Installed versions that may start this upgrade, as recorded by the upgrade
+# receipt (Self-Managed stack version), NVCA operator chart and agent.
+sources:
+  - umbrella: "1.0.4"
+    control_plane: "1.0.10"
+    nvca_operator_chart: "1.28.0"
+    nvca_version: "3.10.3"
+
+# Other installed versions the guide names, with what it tells the operator.
+elsewhere:
+  - control_plane: "1.1.9"
+    advice: This installation already records Self-Managed 1.1.9, the target of this upgrade.
+  - control_plane: "1.1.5"
+    advice: This installation runs NVCF 1.1.0. Use the 1.1.0 to 1.1.1 guide and its upgrade-preflight-1.1.0-to-1.1.1.yaml rules.
+default_advice: >-
+  These rules require NVCF 1.0.4 (Self-Managed 1.0.10).
+  Upgrade to NVCF 1.0.4 first if you run an earlier 1.0.x release.
+
+
+tools:
+  helm: {min: "3.12.0", below: "4.0.0"}
+  helmfile: {min: "1.1.0", below: "1.2.0"}
+  helm_diff: {min: "3.11.0"}
+
+# Self-Managed 1.1.9 works with either Observability version.
+observability_versions: ["1.1.0", "1.0.0"]
+
+ha:
+  min_nodes: 3
+  min_zones: 3
+openbao:
+  min_members: 2
+
+namespaces: [cassandra-system, nats-system, vault-system, nvcf, api-keys, ess]
+optional_namespaces:
+  - {namespace: sis, release: sis}
+
+backup:
+  cassandra_snapshot_tag: pre-1-1-9
+  files:
+    - openbao-pre-1-1-9.snap
+    - openbao-server-unseal.yaml
+    - openbao-server-root-token.yaml
+    - schema-migrations-ledger.txt
+
+# Guide section and the guide's own advice for each check.
+checks:
+  tools:
+    guide: before-starting
+    remedy: Use helm 3.12 or later (not Helm 4), helmfile 1.1.x and the helm-diff plugin 3.11 or later. Helmfile 1.2.0 removed sequential execution, which these stacks need.
+  package-versions:
+    guide: get-the-119-packages-and-check-artifacts
+    remedy: Stop on a missing or mismatched stamp. Obtain a correctly stamped package through the release process; do not edit VERSION.
+  environment-files:
+    guide: carry-your-settings-into-the-new-packages
+    remedy: Copy the new base.yaml to your environment file name, re-apply your own changes, copy your secrets file, and set highAvailability.mode.
+  render:
+    guide: render-and-review-the-changes
+    remedy: Correct the values or restore chart access. Rerun with --keep-render for private diagnostics.
+  images-reachable:
+    guide: get-the-119-packages-and-check-artifacts
+    remedy: Mirror every missing image before maintenance; a missing image shows up later as ImagePullBackOff in the middle of a stage.
+  images-match-release:
+    guide: carry-your-settings-into-the-new-packages
+    remedy: Do not carry over image tag or chart version overrides unless you pin them on purpose. Remove the pin and run the preflight again.
+  no-image-moves-back:
+    guide: render-and-review-the-changes
+    remedy: Stop. Remove the pin you did not set on purpose, render again and re-run the check.
+  ha-sizing-overrides:
+    guide: check-the-secrets-file-for-replica-overrides
+    remedy: Remove any replica override the HA sizing should control, or choose highAvailability.mode none.
+  ha-capacity:
+    guide: choose-the-ha-mode
+    remedy: Add capacity, or choose highAvailability.mode none. You can move to HA later.
+  installed-version:
+    guide: choose-your-upgrade-path
+    remedy: Stop. Restore read access to the upgrade receipt. If it is missing, contact NVCF support to recover the evidence and rerun preflight.
+  releases-deployed:
+    guide: check-the-starting-state
+    remedy: Do not continue unless every check passes.
+  pods-ready:
+    guide: check-the-starting-state
+    remedy: Restore control-plane node and workload readiness. Rerun preflight before maintenance.
+  cassandra-members-up:
+    guide: check-the-starting-state
+    remedy: Cassandra must report every member UN. Wait for the member to become Ready and check again.
+  migration-ledger-clean:
+    guide: back-up-persistent-state
+    remedy: Resolve a dirty ledger before you continue.
+  openbao-healthy:
+    guide: check-the-starting-state
+    remedy: Every OpenBao member must be initialized and unsealed with the same cluster ID and exactly one active member. A single-member OpenBao is not covered by the guide; plan the change with your NVCF contact.
+  compute-ready:
+    guide: set-up-the-session
+    remedy: Verify node and backend health and NVCA 3.10.3 with chart 1.28.0. For an unlisted hotfix, stop and request approved rules from NVCF support.
+  registration-file:
+    guide: set-up-the-session
+    remedy: Keep the registration file for each GPU cluster. Do not run register-cluster again; restore the original file.
+  backups-present:
+    guide: back-up-persistent-state
+    remedy: Do not continue until the Cassandra and OpenBao backups exist.
+  nats-drained:
+    guide: 3-drain-pending-work
+    remedy: Wait for the work to drain and repeat; do not discard messages.
+
+# Sections of the guide that apply only under a condition. The preflight
+# decides each from the effective configuration and the installation.
+conditional_sections:
+  - id: cassandra-expansion
+    title: Expand a single-member Cassandra first
+    guide: expand-a-single-member-cassandra-first
+  - id: enforced-preparation
+    title: Prepare for enforced mode
+    guide: prepare-for-enforced-mode
+  - id: ha-replication
+    title: Raise replication for HA
+    guide: raise-replication-for-ha
+  - id: openbao-member-replacement
+    title: Replace OpenBao members that are not updated
+    guide: check-the-openbao-pods
+
+not_checked:
+  - "Receipt image pull test on the nodes; it creates a Pod (#render-and-review-the-changes)."
+  - "Volume snapshots or copies of the Cassandra and OpenBao volumes (#back-up-persistent-state)."
+  - "Task worker image checks, if you run tasks (#render-and-review-the-changes)."
+  - "cert-manager image repository settings for a private mirror (#cert-manager-images-come-from-upstream)."
+  - "Whether callers are stopped; the preflight sees only that queues are empty (#3-drain-pending-work)."

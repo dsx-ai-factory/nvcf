@@ -1,0 +1,7 @@
+# Place this index beside manifest.json as upgrade-preflight.yaml.
+# Each rules file supplies its own Self-Managed receipt version.
+schema_version: 2
+target: "1.1.1"
+paths:
+  - upgrade-preflight/from-1.0.4.yaml
+  - upgrade-preflight/from-1.1.0.yaml
