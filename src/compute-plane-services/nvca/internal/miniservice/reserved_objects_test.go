@@ -64,6 +64,14 @@ func TestCheckWorkloadObjectsNotReserved(t *testing.T) {
 		&rbacv1.Role{ObjectMeta: meta("chart-role")},
 	}
 	assert.NoError(t, r.checkWorkloadObjectsNotReserved(newTestContext(), allowed...))
+
+	// In system trust mode NVCA does not create the trust bundle ConfigMap, so its name is free.
+	r.cfg.Workload.TransportTLS = &nvcaconfig.TransportTLSConfig{
+		TrustMode:                transporttls.TrustModeSystem,
+		TrustBundleConfigMapName: "test-trust-bundle",
+	}
+	assert.NoError(t, r.checkWorkloadObjectsNotReserved(newTestContext(),
+		&corev1.ConfigMap{ObjectMeta: meta("test-trust-bundle")}))
 }
 
 func TestDoUpdateWorkload_RejectsReservedConfigMap(t *testing.T) {

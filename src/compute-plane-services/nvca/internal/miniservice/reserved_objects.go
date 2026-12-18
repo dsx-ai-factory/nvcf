@@ -37,8 +37,10 @@ func (r *Reconciler) reservedObjectNames() map[schema.GroupKind]sets.Set[string]
 	instanceRBACNames := sets.New(serviceAccountName, miniservice.HelmChartInstanceServiceAccountName)
 	configMaps := sets.New(nvcatypes.MiniserviceMetadataConfigMapName)
 	if r.cfg.Workload.TransportTLS != nil {
-		if name := transporttls.NormalizeConfig(*r.cfg.Workload.TransportTLS).TrustBundleConfigMapName; name != "" {
-			configMaps.Insert(name)
+		// NVCA manages the trust bundle ConfigMap only in bundle trust mode.
+		cfg := transporttls.NormalizeConfig(*r.cfg.Workload.TransportTLS)
+		if cfg.TrustMode == transporttls.TrustModeBundle && cfg.TrustBundleConfigMapName != "" {
+			configMaps.Insert(cfg.TrustBundleConfigMapName)
 		}
 	}
 	return map[schema.GroupKind]sets.Set[string]{
