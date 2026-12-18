@@ -25,6 +25,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import org.apache.commons.lang3.StringUtils;
 import tools.jackson.databind.JsonNode;
@@ -41,6 +42,12 @@ public final class TelemetryProviderValidator {
     private static final String CLIENT_CERT = "clientCert";
     private static final String CLIENT_KEY = "clientKey";
     private static final String CA_FILE = "caFile";
+
+    // The collector writes each object field to a file named "<secret name>-<field>", so a
+    // field name must not contain a path separator or start with a dot. Matches the secret
+    // name pattern in SecretDto.
+    private static final Pattern SECRET_FIELD_NAME_PATTERN =
+            Pattern.compile("^[a-z0-9A-Z][a-z0-9A-Z_.\\-]*$");
 
     // Signals the collector exports for each provider.
     static final Map<TelemetryProviderEnum, Set<TelemetryTypeEnum>> SUPPORTED_TYPES =
@@ -95,6 +102,9 @@ public final class TelemetryProviderValidator {
             "Telemetry provider '%s': secret value must be a string or a JSON object";
     private static final String MESG_SECRET_FIELD_NOT_STRING =
             "Telemetry provider '%s': secret field '%s' must be a string";
+    private static final String MESG_SECRET_FIELD_INVALID_NAME =
+            "Telemetry provider '%s': secret field '%s' must conform to regex "
+                    + SECRET_FIELD_NAME_PATTERN.pattern();
     private static final String MESG_SECRET_MUST_BE_STRING =
             "Telemetry provider '%s' with types %s: secret value must be a non-empty string";
     private static final String MESG_SECRET_MUST_BE_OBJECT =
@@ -253,6 +263,10 @@ public final class TelemetryProviderValidator {
             return;
         }
         for (var entry : value.properties()) {
+            if (!SECRET_FIELD_NAME_PATTERN.matcher(entry.getKey()).matches()) {
+                throw new BadRequestException(
+                        MESG_SECRET_FIELD_INVALID_NAME.formatted(provider, entry.getKey()));
+            }
             if (!entry.getValue().isString()) {
                 throw new BadRequestException(
                         MESG_SECRET_FIELD_NOT_STRING.formatted(provider, entry.getKey()));
