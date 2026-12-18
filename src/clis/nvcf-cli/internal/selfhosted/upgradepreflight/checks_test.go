@@ -177,7 +177,7 @@ func healthy() *fake {
 		"get deployments -n nvca-operator":       list(`{"metadata":{"name":"nvca-operator","labels":{"helm.sh/chart":"helm-nvca-operator-1.28.0"}}}`),
 		"get configmap nvcfbackend-self-managed": `{"data":{"cluster-dto.yaml":"clusterId: id-1\nclusterGroupId: group-1\nclusterName: poc-gpu\nncaID: nca-1\n"}}`,
 		"get deployments,statefulsets,daemonsets -A": list(
-			`{"spec":{"template":{"spec":{"containers":[{"image":"nvcr.io/nvidia/nvcf/nvcf-service-oss:1.18.2"}],"initContainers":[{"image":"nvcr.io/nvidia/nvcf/nvcf-openbao:2.6.3-nv-1.3.9"}]}}}}`),
+			`{"metadata":{"name":"nvcf-api","namespace":"nvcf"},"spec":{"template":{"spec":{"containers":[{"name":"api","image":"nvcr.io/nvidia/nvcf/nvcf-service-oss:1.18.2"}],"initContainers":[{"name":"init","image":"nvcr.io/nvidia/nvcf/nvcf-openbao:2.6.3-nv-1.3.9"}]}}}}`),
 		"get statefulset cassandra": `{"spec":{"replicas":1}}`,
 
 		"nodetool listsnapshots": "Snapshot name  Keyspace name  Column family name\npre-1-1-9  nvcf_api  functions\npre-1-1-9  sis_api  requests\n",
@@ -1673,5 +1673,35 @@ func TestWorkloadMirrorPairs(t *testing.T) {
 	moves, notes, compared = compareImages(running, target)
 	if compared != 3 || len(notes) != 0 || len(moves) != 0 {
 		t.Fatalf("exact repository should take precedence: compared %d, moves %v, notes %v", compared, moves, notes)
+	}
+}
+
+func TestUnpairedWorkloadImage(t *testing.T) {
+	f := healthy()
+	f.answers["get deployments,statefulsets,daemonsets -A"] = list(
+		`{"metadata":{"namespace":"ns","name":"api"},"spec":{"template":{"spec":{"containers":[{"name":"main","image":"example.org/api:3"},{"name":"proxy","image":"example.org/proxy:1"}]}}}}`)
+	e := newEnv(t, f)
+	owner := workload{"Deployment", "ns", "api"}
+	images := []imageUse{
+		{owner, "containers/main", "example.org/api:3"},
+		{owner, "containers/proxy", "example.org/proxy:2"},
+		{owner, "containers/new", "example.org/new:1"},
+		{ref: "example.org/operator-managed:1"},
+	}
+	e.renders = &renderResult{
+		images: []string{images[0].ref},
+		planes: []renderPlane{{cluster: e.Control, images: images}},
+	}
+	if r := noImageMovesBack(t.Context(), e); r.Status != report.Satisfied {
+		t.Fatalf("new and anonymous images do not need a running counterpart: %+v", r)
+	}
+	images[0].ref = "example.org/replacement:2"
+	r := noImageMovesBack(t.Context(), e)
+	if r.Status != report.Unknown || len(r.Observations) != 1 || !strings.Contains(r.Observations[0], "ns/api containers/main") {
+		t.Fatalf("lost unpaired container: %+v", r)
+	}
+	images[1].ref = "example.org/proxy:0"
+	if r := noImageMovesBack(t.Context(), e); r.Status != report.Failed {
+		t.Fatalf("lost confirmed downgrade: %+v", r)
 	}
 }

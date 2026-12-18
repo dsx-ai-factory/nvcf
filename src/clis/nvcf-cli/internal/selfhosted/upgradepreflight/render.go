@@ -699,12 +699,8 @@ func matchingImages(target imageUse, candidates []imageUse) []imageUse {
 	if target.name == "" { // Operator-managed images can lack a workload name.
 		return candidates
 	}
-	var exact, unnamed, anonymous []imageUse
+	var exact, unnamed []imageUse
 	for _, old := range candidates {
-		if old.name == "" {
-			anonymous = append(anonymous, old)
-			continue
-		}
 		if old.name != target.name || old.kind != target.kind || old.container != target.container {
 			continue
 		}
@@ -717,10 +713,7 @@ func matchingImages(target imageUse, candidates []imageUse) []imageUse {
 	if len(exact) > 0 {
 		return exact
 	}
-	if len(unnamed) > 0 {
-		return unnamed
-	}
-	return anonymous
+	return unnamed
 }
 
 func runningTag(matched []imageUse) (string, bool) {
@@ -775,13 +768,17 @@ func compareContainerImages(running, images []imageUse) ([]string, []string, int
 			notes = append(notes, "no comparable tag: "+target.ref)
 			continue
 		}
-		repo, paired := pairs[name]
-		if !paired {
-			continue
-		}
 		label := name
 		if target.name != "" {
 			label = fmt.Sprintf("%s %s/%s %s (%s)", target.kind, target.namespace, target.name, target.container, name)
+		}
+		repo, paired := pairs[name]
+		if !paired {
+			// Only an existing container establishes a version to compare.
+			if target.name != "" && len(running) > 0 {
+				notes = append(notes, "cannot pair the running repository for "+label)
+			}
+			continue
 		}
 		curTag, ok := runningTag(current[repo])
 		if !ok {
