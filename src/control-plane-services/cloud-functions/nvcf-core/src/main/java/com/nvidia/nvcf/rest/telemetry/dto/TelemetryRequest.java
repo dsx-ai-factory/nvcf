@@ -50,5 +50,5 @@ public record TelemetryRequest(
 
     // The endpoint is written into the OTel collector config, where ${...} is
     // interpreted as a config reference rather than literal text.
-    private static final String ENDPOINT_REGEX = "^[^\\s${}]+$";
+    private static final String ENDPOINT_REGEX = "(?U)^[^\\s${}]+$";
 }

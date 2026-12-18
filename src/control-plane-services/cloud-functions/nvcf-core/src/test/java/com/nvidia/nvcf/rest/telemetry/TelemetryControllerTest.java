@@ -340,6 +340,7 @@ class TelemetryControllerTest {
         "https://example.com/$HOME",
         "https://example.com/{path}",
         "https://example.com/a b",
+        "https://example.com/a\u2003b",
     })
     void shouldFailWhenEndpointHasReservedCharacters(String endpoint) {
         String token = MOCK_OAUTH2_TOKEN_SERVER.getJwt(TEST_CLIENT_SUBJECT,
