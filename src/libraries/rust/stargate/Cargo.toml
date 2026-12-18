@@ -128,8 +128,10 @@ pylon-lib = { path = "crates/pylon-lib" }
 # until the connection closes, so every failed tunnel request holds memory.
 # The fix (quinn-rs/quinn#2961, 0.11.x backport quinn-rs/quinn#2959) is in no
 # release yet. quinn (and with it quinn-udp) comes from the same revision,
-# because a git quinn uses the quinn-proto of its own revision. Move both
-# patches together, and remove both once a 0.11 release includes the fix.
+# because a git quinn uses the quinn-proto of its own revision. Keep both
+# patches on one revision. Remove the quinn patch once a crates.io release
+# includes quinn-rs/quinn#2959 (0.11.12 does not); the quinn-proto patch
+# also waits for the release named above.
 [patch.crates-io]
 quinn = { git = "https://github.com/estroz/quinn", rev = "48a7b08437cf8d7caa0227830e81a99e1a3c816d" }
 quinn-proto = { git = "https://github.com/estroz/quinn", rev = "48a7b08437cf8d7caa0227830e81a99e1a3c816d" }

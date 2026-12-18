@@ -1246,7 +1246,7 @@
           "FILE:@@//src/invocation-plane-services/http-invocation/Cargo.toml a092a718b3d93b3664e2434c5c89025e8db88a1971a995650977f6d03edaaaf9",
           "FILE:@@//src/invocation-plane-services/http-invocation/crates/server/Cargo.toml fbb7f15266899212a9a5e45b7f850edce0910a0276ecb315f36097a3c60ca349",
           "FILE:@@//src/libraries/rust/stargate/Cargo.lock abacd334a9730e52c853e0b7b5ab094140d6a2498e39cbe95197e0c1c85c7ec4",
-          "FILE:@@//src/libraries/rust/stargate/Cargo.toml c39eca4180812e6b96be88c3e6f46751808b6ce360fb075bb5ddd2d031d03647",
+          "FILE:@@//src/libraries/rust/stargate/Cargo.toml 269f9cc7ce877458a2c947726a330d5200e59ff2b4461c242a49e0a619e75bab",
           "FILE:@@//src/libraries/rust/stargate/crates/mock-dynamo/Cargo.toml 234038ec0266ae116131399e5c601529af215a9fc524c41101ef949c3c18376b",
           "FILE:@@//src/libraries/rust/stargate/crates/mock-engine/Cargo.toml 5e4719af928811005f889cee9255763ed1eb5fb3001883dc790d329630621a7e",
           "FILE:@@//src/libraries/rust/stargate/crates/proto/Cargo.toml 14c9ed935d6daf6223c449bb026778c4395c2e8d6dc84a67fb372a90b24ffae0",
