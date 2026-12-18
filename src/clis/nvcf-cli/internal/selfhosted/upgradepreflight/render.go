@@ -704,7 +704,7 @@ func matchingImages(target imageUse, candidates []imageUse) []imageUse {
 		if old.name != target.name || old.kind != target.kind || old.container != target.container {
 			continue
 		}
-		if target.namespace == old.namespace {
+		if target.namespace != "" && target.namespace == old.namespace {
 			exact = append(exact, old)
 		} else if target.namespace == "" || old.namespace == "" {
 			unnamed = append(unnamed, old)
@@ -746,7 +746,14 @@ func compareImages(running, images []imageUse) ([]string, []string, int) {
 	var backward, notes []string
 	compared := 0
 	for _, targets := range planned {
-		current := matchingImages(targets[0], running)
+		target := targets[0]
+		current := matchingImages(target, running)
+		// An exact repository match cannot identify the intended namespace.
+		// Check for conflicting sources before discarding mirror candidates.
+		if target.name != "" && target.namespace == "" && ambiguousSources(current) {
+			notes = append(notes, fmt.Sprintf("ambiguous running repositories across namespaces for %s %s %s", target.kind, target.name, target.container))
+			continue
+		}
 		moves, gaps, count := compareContainerImages(current, targets)
 		backward = append(backward, moves...)
 		notes = append(notes, gaps...)
@@ -755,6 +762,15 @@ func compareImages(running, images []imageUse) ([]string, []string, int) {
 	sort.Strings(backward)
 	sort.Strings(notes)
 	return backward, notes, compared
+}
+
+func ambiguousSources(current []imageUse) bool {
+	for i := 1; i < len(current); i++ {
+		if current[i].namespace != current[0].namespace {
+			return len(groupImages(current)) != 1
+		}
+	}
+	return false
 }
 
 func compareContainerImages(running, images []imageUse) ([]string, []string, int) {

@@ -1705,3 +1705,32 @@ func TestUnpairedWorkloadImage(t *testing.T) {
 		t.Fatalf("lost confirmed downgrade: %+v", r)
 	}
 }
+
+func TestNamespaceLessMirrorEvidence(t *testing.T) {
+	use := func(ns, ref string) imageUse {
+		return imageUse{workload{"Deployment", ns, "api"}, "containers/main", ref}
+	}
+	running := []imageUse{use("ns-a", "a.example/app:1"), use("ns-b", "b.example/app:3")}
+	target := use("", "a.example/app:2")
+	for _, tc := range []struct {
+		namespace              string
+		moves, notes, compared int
+	}{
+		{"", 0, 1, 0},
+		{"ns-a", 0, 0, 1},
+		{"ns-b", 1, 0, 1},
+	} {
+		target.namespace = tc.namespace
+		moves, notes, compared := compareImages(running, []imageUse{target})
+		if len(moves) != tc.moves || len(notes) != tc.notes || compared != tc.compared {
+			t.Errorf("namespace %q: moves %v, notes %v, compared %d", tc.namespace, moves, notes, compared)
+		}
+	}
+	// Both namespaces now agree on the running repository and tag.
+	running[1].ref = running[0].ref
+	target.namespace = ""
+	moves, notes, compared := compareImages(running, []imageUse{target})
+	if len(moves) != 0 || len(notes) != 0 || compared != 1 {
+		t.Fatalf("identical running references: moves %v, notes %v, compared %d", moves, notes, compared)
+	}
+}
