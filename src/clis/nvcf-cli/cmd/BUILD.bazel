@@ -65,6 +65,7 @@ go_library(
         "//src/clis/nvcf-cli/internal/clusteragent",
         "//src/clis/nvcf-cli/internal/clusterdump",
         "//src/clis/nvcf-cli/internal/eventledger",
+        "//src/clis/nvcf-cli/internal/httpsafe",
         "//src/clis/nvcf-cli/internal/k8s",
         "//src/clis/nvcf-cli/internal/logging",
         "//src/clis/nvcf-cli/internal/openbao",

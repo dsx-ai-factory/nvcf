@@ -28,6 +28,7 @@ import (
 	"strings"
 	"time"
 
+	"nvcf-cli/internal/httpsafe"
 	"nvcf-cli/internal/logging"
 )
 
@@ -125,7 +126,7 @@ func DefaultICMSScopes() []string {
 // NewClient creates a new API Keys service client
 func NewClient(cfg *Config) *Client {
 	// Build transport chain with host header override if configured
-	var transport http.RoundTripper = http.DefaultTransport
+	var transport = httpsafe.NewTransport(http.DefaultTransport)
 	if cfg.HostHeader != "" {
 		transport = &hostHeaderTransport{
 			hostHeader: cfg.HostHeader,
