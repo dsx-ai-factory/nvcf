@@ -240,9 +240,13 @@ func TestOutboundLimitFollowsInboundLimit(t *testing.T) {
 		name                string
 		maxRequestBodyBytes int64
 		u2028s              int
+		// When forwardedAtMost is set, the forwarded body must be larger than
+		// forwardedOver and at most forwardedAtMost bytes.
+		forwardedOver, forwardedAtMost int
 	}{
-		// About 0.9 MB in and 1.8 MB out, within 2 MiB + 1 MiB.
-		{name: "growth within the margin", maxRequestBodyBytes: 2 << 20, u2028s: 300_000},
+		// About 1.2 MB in and 2.4 MB out: over the 2 MiB inbound limit, so
+		// only the margin lets it through, and within 2 MiB + 1 MiB.
+		{name: "growth within the margin", maxRequestBodyBytes: 2 << 20, u2028s: 400_000, forwardedOver: 2 << 20, forwardedAtMost: 3 << 20},
 		// About 1.8 MB in and 3.6 MB out.
 		{name: "no inbound limit keeps no outbound limit", maxRequestBodyBytes: 0, u2028s: 600_000},
 		{name: "a higher inbound limit raises the outbound limit", maxRequestBodyBytes: 8 << 20, u2028s: 600_000},
@@ -261,7 +265,12 @@ func TestOutboundLimitFollowsInboundLimit(t *testing.T) {
 			rec := servePassthroughRequest(t, e, "/v1/chat/completions", clientBody)
 			require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 			require.Len(t, upstream.requests, 1)
-			require.Greater(t, len(<-upstream.requests), len(clientBody), "the fixture must grow when re-encoded")
+			forwarded := len(<-upstream.requests)
+			require.Greater(t, forwarded, len(clientBody), "the fixture must grow when re-encoded")
+			if tt.forwardedAtMost > 0 {
+				require.Greater(t, forwarded, tt.forwardedOver, "the forwarded body must be over the inbound limit")
+				require.LessOrEqual(t, forwarded, tt.forwardedAtMost, "the forwarded body must be within the outbound limit")
+			}
 		})
 	}
 }
