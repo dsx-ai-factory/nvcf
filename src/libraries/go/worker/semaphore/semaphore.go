@@ -115,13 +115,16 @@ func (s *Weighted) TryAcquire(n int64) bool {
 
 /// OUR NEW CODE
 
-// AcquireMax acquires the semaphore with the max weight available without blocking.
+// AcquireMax acquires the semaphore with the max weight available without blocking. It acquires nothing and returns 0
+// when nothing is available, for example after Resize shrank the semaphore below the weight already held.
 func (s *Weighted) AcquireMax() int64 {
 	s.mu.Lock()
-	newCur := s.size - int64(s.waiters.Len())
-	n := newCur - s.cur
-	s.cur = newCur
-	s.mu.Unlock()
+	defer s.mu.Unlock()
+	n := s.size - int64(s.waiters.Len()) - s.cur
+	if n <= 0 {
+		return 0
+	}
+	s.cur += n
 	return n
 }
 
@@ -133,6 +136,26 @@ func (s *Weighted) MaxAvailable() int64 {
 	n := newCur - s.cur
 	s.mu.Unlock()
 	return n
+}
+
+// Resize sets the maximum combined weight to n and wakes the queued waiters that now fit. A smaller size does not take
+// back weight already held: MaxAvailable stays at or below zero until enough is released. An Acquire that asked for
+// more than the size at the time of the call is not queued (it waits for its context only), so growing the size does
+// not wake it. A queued Acquire whose weight is above the new size is removed from the queue when it reaches the
+// front, in this call or a later Resize or Release. It then waits for its context only, and growing the size again
+// does not restore it.
+func (s *Weighted) Resize(n int64) {
+	s.mu.Lock()
+	s.size = n
+	s.notifyWaiters()
+	s.mu.Unlock()
+}
+
+// Size returns the current maximum combined weight.
+func (s *Weighted) Size() int64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.size
 }
 
 /// END OUR NEW CODE
@@ -157,6 +180,13 @@ func (s *Weighted) notifyWaiters() {
 		}
 
 		w := next.Value.(waiter)
+		if w.n > s.size {
+			// Resize shrank the semaphore below this waiter's weight, so it can never be satisfied. Take it out of the
+			// queue, as Acquire does for a weight above the size: it waits for its context only and does not block the
+			// waiters behind it.
+			s.waiters.Remove(next)
+			continue
+		}
 		if s.size-s.cur < w.n {
 			// Not enough tokens for the next waiter.  We could keep going (to try to
 			// find a waiter with a smaller request), but under load that could cause
