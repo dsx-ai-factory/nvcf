@@ -194,6 +194,13 @@ The following metrics are reported in addition to the default go prometheus metr
 
 Note: Each `ess_templates_*` metric is labeled with an internal id of the template generated on startup which can change on each launch.
 
+The `secret` label of `ess_templates_request_total` carries a short hash of the
+secret path (for example `sha256:1f2e3d4c5b6a7980`) instead of the path itself,
+so that metrics do not list the secret paths a workload uses. The hash is
+unsalted and the same on every agent, so a metrics reader can still confirm a
+guessed path and match the same path across agents. To record plain secret
+paths, set `label_secret_paths = true` in the `telemetry` block.
+
 Default labels:
 
 | Label | Description | Example |
@@ -224,8 +231,8 @@ ess_templates_rendered_total{ess_agent_id="45852a0cd7b290d5b804a07e3d16d5e4",id=
 
 # HELP ess_templates_request_total A counter of requests per secret paths with labels id=templateID and status=(success|fail)
 # TYPE ess_templates_request_total counter
-ess_templates_request_total{ess_agent_id="ea1b91173404189224dae79dc55765e6",id="6322d47a1f820e41d7355002bbe2b23c",operation="read",secret="abc/data/test1",status="fail"} 1
-ess_templates_request_total{ess_agent_id="ea1b91173404189224dae79dc55765e6",id="fd0d88c4c3ef155e529c953fe8cd317f",operation="read",secret="kv2/data/test",status="success"} 1
+ess_templates_request_total{ess_agent_id="ea1b91173404189224dae79dc55765e6",id="6322d47a1f820e41d7355002bbe2b23c",operation="read",secret="sha256:8d1c4e1f5a3b2c7d",status="fail"} 1
+ess_templates_request_total{ess_agent_id="ea1b91173404189224dae79dc55765e6",id="fd0d88c4c3ef155e529c953fe8cd317f",operation="read",secret="sha256:4a7f0c2e9b6d1e3f",status="success"} 1
 
 target_info{otel_scope_name="ess-agent",otel_scope_version="v0.1.0",ess_agent_id="45852a0cd7b290d5b804a07e3d16d5e4"} 1
 ...

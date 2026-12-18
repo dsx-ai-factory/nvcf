@@ -599,7 +599,14 @@ template {
 
   # If a sandbox path is provided, any path provided to the `file` function is
   # checked that it falls within the sandbox path. Relative paths that try to
-  # traverse outside the sandbox path will exit with an error.
+  # traverse outside the sandbox path will exit with an error. Every read is
+  # resolved beneath the sandbox directory, so symlinks inside the sandbox
+  # must be relative and must not point outside it. The sandbox directory is
+  # opened on the first read of each file, so the sandbox path and its
+  # parent directories must not be writable by untrusted users. The sandbox
+  # applies only to the `file` function. It does not restrict `plugin`,
+  # which runs arbitrary commands (deny it with `function_denylist`), or the
+  # destination file that `pkiCert` reads back.
   sandbox_path = ""
 
   # This is the `minimum(:maximum)` to wait before rendering a new template to

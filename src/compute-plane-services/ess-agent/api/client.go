@@ -1424,6 +1424,11 @@ START:
 			return result, fmt.Errorf("redirect would cause protocol downgrade")
 		}
 
+		// Do not send credentials to a different host
+		if !sameRedirectHost(req.URL, respLoc) {
+			r.stripCredentials()
+		}
+
 		// Update the request
 		r.URL = respLoc
 
@@ -1562,6 +1567,11 @@ func (c *Client) httpRequestWithContext(ctx context.Context, r *Request) (*Respo
 		// Ensure a protocol downgrade doesn't happen
 		if req.URL.Scheme == "https" && respLoc.Scheme != "https" {
 			return result, fmt.Errorf("redirect would cause protocol downgrade")
+		}
+
+		// Do not send credentials to a different host
+		if !sameRedirectHost(req.URL, respLoc) {
+			stripCredentialHeaders(req.Header)
 		}
 
 		// Update the request
