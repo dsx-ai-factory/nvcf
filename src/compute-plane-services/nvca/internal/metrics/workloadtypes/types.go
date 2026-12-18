@@ -49,8 +49,11 @@ type FailureCategory string
 
 // Failure categories mapped from ICMSInstanceState.
 const (
-	FailureCategoryNone                  FailureCategory = ""
-	FailureCategoryImagePull             FailureCategory = "image_pull"
+	FailureCategoryNone      FailureCategory = ""
+	FailureCategoryImagePull FailureCategory = "image_pull"
+	// FailureCategoryWorkerImagePull is an image pull failure of a container NVCF adds to the
+	// workload (utils, init, ess, sidecars), which the workload owner cannot fix.
+	FailureCategoryWorkerImagePull       FailureCategory = "worker_image_pull"
 	FailureCategoryInitStuck             FailureCategory = "init_stuck"
 	FailureCategoryInitRestartLoop       FailureCategory = "init_restart_loop"
 	FailureCategoryContainerRestart      FailureCategory = "container_restart_loop"
@@ -83,6 +86,7 @@ var AllWorkloadKinds = []WorkloadKind{
 // AllFailureCategories for zero-initialization.
 var AllFailureCategories = []FailureCategory{
 	FailureCategoryImagePull,
+	FailureCategoryWorkerImagePull,
 	FailureCategoryInitStuck,
 	FailureCategoryInitRestartLoop,
 	FailureCategoryContainerRestart,

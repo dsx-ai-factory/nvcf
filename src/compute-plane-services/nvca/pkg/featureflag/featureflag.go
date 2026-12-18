@@ -91,6 +91,17 @@ var (
 	// default, every Pod instance is read live on every pass. The agent reads the flag when it starts.
 	InstancePodCacheReads = newFeatureFlag("InstancePodCacheReads", newBool(false))
 
+	// WorkerImagePullCategory reports an image pull failure that comes only from containers NVCF adds to the
+	// workload as failure category worker_image_pull instead of image_pull. The reported instance state is
+	// unchanged. Disabled by default so the reclassification can be rolled out, and back, per cluster.
+	WorkerImagePullCategory = newFeatureFlag("WorkerImagePullCategory", newBool(false))
+
+	// UnscheduledStorageCategory reports a Pod that stays unscheduled because a PersistentVolumeClaim it uses
+	// cannot bind as failure category shared_storage or persistent_storage instead of no_capacity. The reported
+	// instance state is unchanged. Disabled by default so the reclassification can be rolled out, and back, per
+	// cluster.
+	UnscheduledStorageCategory = newFeatureFlag("UnscheduledStorageCategory", newBool(false))
+
 	// AllowWorkloadKubernetesAPIAccess allows workload pods to access the Kubernetes API.
 	// Required for First Class Operator (FCO) support.
 	AllowWorkloadKubernetesAPIAccess = newFeatureFlag("AllowWorkloadKubernetesAPIAccess", newBool(false))
