@@ -34,7 +34,7 @@ import com.nvidia.apikeys.config.IntegrationTestConfiguration;
 import com.nvidia.apikeys.config.MultiTenantApiKeysMigrationProperties;
 import com.nvidia.apikeys.config.NakProperties;
 import com.nvidia.apikeys.facade.AdminFacade;
-import com.nvidia.apikeys.persistance.dao.MultiTenantApiKeysMigrationDao.TimedRow;
+import com.nvidia.apikeys.persistance.dao.MultiTenantApiKeysMigrationDao.RowWithWriteTimes;
 import com.nvidia.apikeys.persistance.dao.MultiTenantApiKeysMigrationDao;
 import com.nvidia.apikeys.persistance.dao.KeysDao;
 import com.nvidia.apikeys.persistance.dao.OwnerStatusByAccountDao;
@@ -98,13 +98,13 @@ class MultiTenantApiKeysMigrationIntegrationTest {
     @Autowired
     private OwnerStatusByAccountDao ownerStatuses;
     @Autowired
-    private RowUpdateLockDao markers;
+    private RowUpdateLockDao rowUpdateLockDao;
     @Autowired
-    private NakProperties properties;
+    private NakProperties nakProperties;
     @Autowired
     private MultiTenantApiKeysMigrationProperties migrationProperties;
     @Autowired
-    private ServicesService services;
+    private ServicesService servicesService;
     @Autowired
     private OpenTelemetry telemetry;
     @Autowired
@@ -116,70 +116,70 @@ class MultiTenantApiKeysMigrationIntegrationTest {
     @MockitoSpyBean
     private MultiTenantApiKeysMigrationTask migrationTask;
     @Autowired
-    private EncryptedModelConverter<KeyByOwnerAndServiceModel, KeyByOwnerAndServiceVo> ownerConverter;
+    private EncryptedModelConverter<KeyByOwnerAndServiceModel, KeyByOwnerAndServiceVo> legacyKeyConverter;
     @Autowired
     private EncryptedModelConverter<KeyByOwnerAndAccountAndServiceModel,
-            KeyByOwnerAndAccountAndServiceVo> accountConverter;
+            KeyByOwnerAndAccountAndServiceVo> accountKeyConverter;
     @Autowired
     private EncryptedModelConverter<KeyModel, KeyVo> credentialConverter;
 
     private MultiTenantApiKeysMigrationProperties savedConfig;
     private String savedNcaId;
     private long timestamp;
-    private SimpleMeterRegistry registry;
+    private SimpleMeterRegistry meterRegistry;
 
     @BeforeEach
     void configure() {
         savedConfig = new MultiTenantApiKeysMigrationProperties();
         BeanUtils.copyProperties(migrationProperties, savedConfig);
-        savedNcaId = properties.getNcaId();
+        savedNcaId = nakProperties.getNcaId();
         BeanUtils.copyProperties(MultiTenantApiKeysMigrationProperties.builder()
                 .pageSize(1).batchDelay(Duration.ZERO).settleDelay(Duration.ofMillis(1)).build(), migrationProperties);
         timestamp = Instant.now().minusSeconds(600).toEpochMilli() * 1000;
-        registry = new SimpleMeterRegistry();
+        meterRegistry = new SimpleMeterRegistry();
     }
 
     @AfterEach
     void restore() {
         BeanUtils.copyProperties(savedConfig, migrationProperties);
-        properties.setNcaId(savedNcaId);
-        registry.close();
+        nakProperties.setNcaId(savedNcaId);
+        meterRegistry.close();
     }
 
     @Test
     void copiesRawEncryptedLegacyRowsAndKeepsCredentialDetailsAndStaticStatus() {
         var source = source().toBuilder().createdAt(Instant.parse("2023-10-03T08:25:24.123456789Z")).build();
         seed(source, true);
-        var credentialBefore = dao.credential(source.getKeyHash()).orElseThrow().model();
+        var credentialBefore = dao.findCredential(source.getKeyHash()).orElseThrow().model();
         session.execute("UPDATE keys_by_owner_and_service USING TIMESTAMP ? SET owner_status=? "
                 + "WHERE owner_type=? AND owner_id=?", timestamp + 10000, "SUSPENDED",
                 source.getOwnerType().name(), source.getOwnerId());
         var task = task(dao);
 
-        task.runUnchecked(() -> { });
+        task.runMigration(() -> { });
 
         var copied = account(source);
         assertThat(copied.getKeyStatus()).isEqualTo(KeyStatus.ACTIVE);
         assertThat(copied.getCreatedAt()).isEqualTo(source.getCreatedAt().truncatedTo(ChronoUnit.MILLIS));
         assertThat(copied.getExpiresAt()).isEqualTo(source.getExpiresAt());
         assertThat(copied.getDeletesAt()).isEqualTo(source.getDeletesAt());
-        assertThat(copied.getIssuerServiceId()).isEqualTo(services.toCanonicalId(source.getIssuerServiceId()));
+        assertThat(copied.getIssuerServiceId()).isEqualTo(servicesService.toCanonicalId(source.getIssuerServiceId()));
         assertThat(copied.getAudienceServiceIds()).isEqualTo(Set.of(
-                services.toCanonicalId(source.getIssuerServiceId())));
+                servicesService.toCanonicalId(source.getIssuerServiceId())));
         assertThat(copied.getNcaIdInDetails()).isEqualTo(savedNcaId);
-        assertThat(dao.account(accountModel(source)).orElseThrow().timestamp()).isEqualTo(timestamp);
-        assertThat(dao.ownerPage(null, 10).rows().getFirst().timestamp()).isEqualTo(timestamp);
-        var credentialAfter = dao.credential(source.getKeyHash()).orElseThrow();
+        assertThat(dao.findAccountKey(accountModel(source)).orElseThrow().rowWriteTimeMicros()).isEqualTo(timestamp);
+        assertThat(dao.legacyKeyPage(null, 10).rows().getFirst().rowWriteTimeMicros()).isEqualTo(timestamp);
+        var credentialAfter = dao.findCredential(source.getKeyHash()).orElseThrow();
         assertThat(credentialAfter.model().getNcaId()).isEqualTo(savedNcaId);
         assertThat(credentialAfter.model().getKeyDetails()).isEqualTo(credentialBefore.getKeyDetails());
-        assertThat(credentialAfter.timestamp()).isEqualTo(timestamp);
+        assertThat(credentialAfter.rowWriteTimeMicros()).isEqualTo(timestamp);
         var status = ownerStatuses.getAccountStatus(savedNcaId, source.getOwnerType(), source.getOwnerId()).orElseThrow();
         assertThat(status.getOwnerStatus()).isEqualTo(KeyOwnerStatus.SUSPENDED);
-        assertThat(dao.ownerStatus(status).orElseThrow().timestamp()).isEqualTo(timestamp + 10000);
-        assertThat(completed()).isFalse();
+        assertThat(dao.findAccountStatus(status).orElseThrow().rowWriteTimeMicros()).isEqualTo(timestamp + 10000);
+        assertThat(markerPresent()).isFalse();
 
-        task.runUnchecked(() -> { });
-        assertThat(completed()).isTrue();
+        task.runMigration(() -> { });
+        assertThat(markerPresent()).isTrue();
         assertThat(result("already_copied")).isEqualTo(2);
     }
 
@@ -189,7 +189,7 @@ class MultiTenantApiKeysMigrationIntegrationTest {
                 .expiresAt(Instant.parse("2030-01-01T00:00:00Z"))
                 .deletesAt(Instant.parse("2031-01-01T00:00:00Z")).build();
         seed(source, false);
-        var updatedDetails = ownerConverter.voToModel(source.toBuilder().description("updated details").build());
+        var updatedDetails = legacyKeyConverter.voToModel(source.toBuilder().description("updated details").build());
         session.execute("UPDATE keys_by_owner_and_service USING TIMESTAMP ? SET key_details=? "
                         + "WHERE owner_type=? AND owner_id=? AND issuer_service_id=? AND key_id=?",
                 timestamp + 20, updatedDetails.getKeyDetails(), source.getOwnerType().name(), source.getOwnerId(),
@@ -200,16 +200,16 @@ class MultiTenantApiKeysMigrationIntegrationTest {
                 source.getOwnerId(), source.getIssuerServiceId(), source.getKeyId());
         setOwnerNcaId(source, savedNcaId, timestamp + 100);
 
-        task(dao).runUnchecked(() -> { });
+        task(dao).runMigration(() -> { });
 
-        var copied = dao.account(accountModel(source)).orElseThrow();
-        assertThat(copied.writeTimes()).containsEntry("key_status", timestamp)
+        var copied = dao.findAccountKey(accountModel(source)).orElseThrow();
+        assertThat(copied.columnWriteTimes()).containsEntry("key_status", timestamp)
                 .containsEntry("expires_at", timestamp + 10).containsEntry("deletes_at", timestamp + 10)
                 .containsEntry("key_details", timestamp + 20).containsEntry("created_at", timestamp + 20);
-        assertThat(copied.timestamp()).isEqualTo(timestamp + 20);
+        assertThat(copied.rowWriteTimeMicros()).isEqualTo(timestamp + 20);
         assertThat(account(source).getDescription()).isEqualTo("updated details");
-        task(dao).runUnchecked(() -> { });
-        assertThat(completed()).isTrue();
+        task(dao).runMigration(() -> { });
+        assertThat(markerPresent()).isTrue();
     }
 
     @Test
@@ -224,20 +224,20 @@ class MultiTenantApiKeysMigrationIntegrationTest {
         doAnswer(call -> {
             call.callRealMethod();
             throw new IllegalStateException("interrupted between column writes");
-        }).when(interrupted).copy(any(), anyLong());
+        }).when(interrupted).insertAccountKeyAt(any(), anyLong());
 
-        task(interrupted).runUnchecked(() -> { });
+        task(interrupted).runMigration(() -> { });
 
-        assertThat(dao.account(accountModel(source)).orElseThrow().model().getKeyDetails()).isNotBlank();
-        assertThat(completed()).isFalse();
-        task(dao).runUnchecked(() -> { });
-        task(dao).runUnchecked(() -> { });
+        assertThat(dao.findAccountKey(accountModel(source)).orElseThrow().model().getKeyDetails()).isNotBlank();
+        assertThat(markerPresent()).isFalse();
+        task(dao).runMigration(() -> { });
+        task(dao).runMigration(() -> { });
 
-        var copied = dao.account(accountModel(source)).orElseThrow();
+        var copied = dao.findAccountKey(accountModel(source)).orElseThrow();
         assertThat(copied.model().getKeyStatus()).isEqualTo(KeyStatus.SUSPENDED);
-        assertThat(copied.writeTimes()).containsEntry("key_status", timestamp + 10)
+        assertThat(copied.columnWriteTimes()).containsEntry("key_status", timestamp + 10)
                 .containsEntry("key_details", timestamp);
-        assertThat(completed()).isTrue();
+        assertThat(markerPresent()).isTrue();
     }
 
     @Test
@@ -247,18 +247,18 @@ class MultiTenantApiKeysMigrationIntegrationTest {
         var newer = target(source).toBuilder().keyStatus(KeyStatus.SUSPENDED)
                 .description("newer account details").expiresAt(Instant.parse("2030-01-01T00:00:00Z"))
                 .deletesAt(Instant.parse("2031-01-01T00:00:00Z")).build();
-        dao.copy(accountConverter.voToModel(newer), timestamp + 50);
+        dao.insertAccountKeyAt(accountKeyConverter.voToModel(newer), timestamp + 50);
         setOwnerNcaId(source, savedNcaId, timestamp + 100);
 
-        task(dao).runUnchecked(() -> { });
+        task(dao).runMigration(() -> { });
 
         var stored = account(source);
         assertThat(stored.getKeyStatus()).isEqualTo(newer.getKeyStatus());
         assertThat(stored.getDescription()).isEqualTo(newer.getDescription());
         assertThat(stored.getExpiresAt()).isEqualTo(newer.getExpiresAt());
         assertThat(stored.getDeletesAt()).isEqualTo(newer.getDeletesAt());
-        assertThat(dao.account(accountModel(source)).orElseThrow().timestamp()).isEqualTo(timestamp + 50);
-        assertThat(completed()).isFalse();
+        assertThat(dao.findAccountKey(accountModel(source)).orElseThrow().rowWriteTimeMicros()).isEqualTo(timestamp + 50);
+        assertThat(markerPresent()).isFalse();
     }
 
     @Test
@@ -267,17 +267,17 @@ class MultiTenantApiKeysMigrationIntegrationTest {
                 .expiresAt(Instant.parse("2030-01-01T00:00:00Z")).build();
         seed(source, true);
         var target = accountModel(source);
-        dao.copy(target, timestamp);
+        dao.insertAccountKeyAt(target, timestamp);
         session.execute("UPDATE keys_by_owner_and_account_and_service USING TIMESTAMP ? SET expires_at=null "
                         + "WHERE nca_id=? AND owner_type=? AND owner_id=? AND issuer_service_id=? AND key_id=?",
                 timestamp + 50, target.getNcaId(), target.getOwnerType().name(), target.getOwnerId(),
                 target.getIssuerServiceId(), target.getKeyId());
         setOwnerNcaId(source, savedNcaId, timestamp + 100);
 
-        task(dao).runUnchecked(() -> { });
+        task(dao).runMigration(() -> { });
 
-        assertThat(dao.account(target).orElseThrow().model().getExpiresAt()).isNull();
-        assertThat(completed()).isFalse();
+        assertThat(dao.findAccountKey(target).orElseThrow().model().getExpiresAt()).isNull();
+        assertThat(markerPresent()).isFalse();
     }
 
     @Test
@@ -289,7 +289,7 @@ class MultiTenantApiKeysMigrationIntegrationTest {
                 + "WHERE owner_type=? AND owner_id=?", "ACTIVE", "USER", "status-only");
         var task = task(dao);
 
-        task.runUnchecked(() -> { });
+        task.runMigration(() -> { });
 
         for (var i = 0; i < 4; i++) {
             assertThat(account(source().toBuilder().keyId("key-" + i).keyHash("hash-" + i).build())
@@ -297,9 +297,9 @@ class MultiTenantApiKeysMigrationIntegrationTest {
         }
         assertThat(result("copied")).isEqualTo(4);
         assertThat(result("skipped")).isEqualTo(1);
-        assertThat(completed()).isFalse();
-        task.runUnchecked(() -> { });
-        assertThat(completed()).isTrue();
+        assertThat(markerPresent()).isFalse();
+        task.runMigration(() -> { });
+        assertThat(markerPresent()).isTrue();
     }
 
     @Test
@@ -307,15 +307,15 @@ class MultiTenantApiKeysMigrationIntegrationTest {
         session.execute("UPDATE keys_by_owner_and_service USING TIMESTAMP ? SET owner_status=? "
                 + "WHERE owner_type=? AND owner_id=?", timestamp, "SUSPENDED", "USER", "status-only");
 
-        task(dao).runUnchecked(() -> { });
+        task(dao).runMigration(() -> { });
 
         assertThat(ownerStatuses.getEffectiveStatus(savedNcaId, KeyOwnerType.USER, "status-only", "new-issuer"))
                 .isEqualTo(KeyOwnerStatus.SUSPENDED);
         var status = ownerStatuses.getAccountStatus(savedNcaId, KeyOwnerType.USER, "status-only").orElseThrow();
         assertThat(status.getUpdatedAt()).isEqualTo(Instant.ofEpochMilli(timestamp / 1000));
-        assertThat(completed()).isFalse();
-        task(dao).runUnchecked(() -> { });
-        assertThat(completed()).isTrue();
+        assertThat(markerPresent()).isFalse();
+        task(dao).runMigration(() -> { });
+        assertThat(markerPresent()).isTrue();
     }
 
     @Test
@@ -327,15 +327,15 @@ class MultiTenantApiKeysMigrationIntegrationTest {
         seed(first, true);
         seed(second, true);
 
-        task(dao).runUnchecked(() -> { });
+        task(dao).runMigration(() -> { });
 
         assertThat(ownerStatuses.getEffectiveStatus(savedNcaId, first.getOwnerType(), first.getOwnerId(), "new-issuer"))
                 .isEqualTo(KeyOwnerStatus.SUSPENDED);
         for (var source : List.of(first, second)) {
-            assertThat(dao.account(accountModel(source).toBuilder().ncaId(source.getNcaId()).build())).isPresent();
+            assertThat(dao.findAccountKey(accountModel(source).toBuilder().ncaId(source.getNcaId()).build())).isPresent();
         }
-        task(dao).runUnchecked(() -> { });
-        assertThat(completed()).isTrue();
+        task(dao).runMigration(() -> { });
+        assertThat(markerPresent()).isTrue();
         assertThat(keysDao.getKeyOwner(first.getOwnerType(), first.getOwnerId())).get()
                 .satisfies(owner -> assertThat(owner.getOwnerStatus()).isEqualTo(KeyOwnerStatus.SUSPENDED));
     }
@@ -347,34 +347,34 @@ class MultiTenantApiKeysMigrationIntegrationTest {
         var racing = spy(dao);
         doAnswer(call -> {
             OwnerStatusByAccountModel target = call.getArgument(0);
-            dao.copyOwnerStatus(target.toBuilder().ownerStatus(KeyOwnerStatus.ACTIVE).build(), timestamp + 10);
+            dao.insertAccountStatusAt(target.toBuilder().ownerStatus(KeyOwnerStatus.ACTIVE).build(), timestamp + 10);
             return call.callRealMethod();
-        }).when(racing).copyOwnerStatus(any(), anyLong());
+        }).when(racing).insertAccountStatusAt(any(), anyLong());
 
-        task(racing).runUnchecked(() -> { });
-        task(dao).runUnchecked(() -> { });
+        task(racing).runMigration(() -> { });
+        task(dao).runMigration(() -> { });
 
         assertThat(ownerStatuses.getEffectiveStatus(savedNcaId, source.getOwnerType(), source.getOwnerId(),
                 source.getIssuerServiceId())).isEqualTo(KeyOwnerStatus.ACTIVE);
-        assertThat(completed()).isTrue();
+        assertThat(markerPresent()).isTrue();
     }
 
     @Test
     void laterLegacySuspensionIsPickedUpOnRetry() {
         var source = source();
         seed(source, true);
-        task(dao).runUnchecked(() -> { });
+        task(dao).runMigration(() -> { });
         session.execute("UPDATE keys_by_owner_and_service USING TIMESTAMP ? SET owner_status=? "
                 + "WHERE owner_type=? AND owner_id=?", timestamp + 10, "SUSPENDED",
                 source.getOwnerType().name(), source.getOwnerId());
 
-        task(dao).runUnchecked(() -> { });
+        task(dao).runMigration(() -> { });
 
         assertThat(ownerStatuses.getEffectiveStatus(savedNcaId, source.getOwnerType(), source.getOwnerId(),
                 "new-issuer")).isEqualTo(KeyOwnerStatus.SUSPENDED);
-        assertThat(completed()).isFalse();
-        task(dao).runUnchecked(() -> { });
-        assertThat(completed()).isTrue();
+        assertThat(markerPresent()).isFalse();
+        task(dao).runMigration(() -> { });
+        assertThat(markerPresent()).isTrue();
     }
 
     @Test
@@ -382,38 +382,38 @@ class MultiTenantApiKeysMigrationIntegrationTest {
         var source = source().toBuilder().issuerServiceId("unregistered-issuer").build();
         seed(source, false);
 
-        task(dao).runUnchecked(() -> { });
+        task(dao).runMigration(() -> { });
 
         assertThat(account(source).getIssuerServiceId()).isEqualTo("unregistered-issuer");
-        assertThat(dao.credential(source.getKeyHash())).isEmpty();
+        assertThat(dao.findCredential(source.getKeyHash())).isEmpty();
         assertThat(result("unmapped")).isEqualTo(1);
         assertThat(adminFacade.listKeysInAllServices(source.getOwnerType(), source.getOwnerId()).getKeys())
                 .extracting("id").containsExactly(source.getKeyId());
-        task(dao).runUnchecked(() -> { });
-        assertThat(completed()).isTrue();
+        task(dao).runMigration(() -> { });
+        assertThat(markerPresent()).isTrue();
     }
 
     @Test
     void assignmentsSurviveConfigurationChangesAndConflictsBlockCompletion() {
         var source = source().toBuilder().ncaId("assigned").ncaIdInDetails("assigned").build();
         seed(source, true);
-        properties.setNcaId("new-default");
+        nakProperties.setNcaId("new-default");
 
-        task(dao).runUnchecked(() -> { });
+        task(dao).runMigration(() -> { });
 
         var target = accountModel(source).toBuilder().ncaId("assigned").build();
-        assertThat(dao.account(target)).isPresent();
-        assertThat(dao.credential(source.getKeyHash()).orElseThrow().model().getNcaId()).isEqualTo("assigned");
-        assertThat(dao.account(accountModel(source))).isEmpty();
+        assertThat(dao.findAccountKey(target)).isPresent();
+        assertThat(dao.findCredential(source.getKeyHash()).orElseThrow().model().getNcaId()).isEqualTo("assigned");
+        assertThat(dao.findAccountKey(accountModel(source))).isEmpty();
         session.execute("UPDATE keys USING TIMESTAMP ? SET nca_id=? WHERE api_key_hash=?",
                 timestamp + 1, "conflicting", source.getKeyHash());
 
-        task(dao).runUnchecked(() -> { });
+        task(dao).runMigration(() -> { });
 
         assertThat(result("conflict")).isEqualTo(1);
-        assertThat(completed()).isFalse();
-        assertThat(dao.credential(source.getKeyHash()).orElseThrow().model().getNcaId()).isEqualTo("conflicting");
-        assertThat(dao.account(target).orElseThrow().timestamp()).isEqualTo(timestamp);
+        assertThat(markerPresent()).isFalse();
+        assertThat(dao.findCredential(source.getKeyHash()).orElseThrow().model().getNcaId()).isEqualTo("conflicting");
+        assertThat(dao.findAccountKey(target).orElseThrow().rowWriteTimeMicros()).isEqualTo(timestamp);
     }
 
     @Test
@@ -422,21 +422,21 @@ class MultiTenantApiKeysMigrationIntegrationTest {
         seed(source, true);
         session.execute("UPDATE keys USING TIMESTAMP ? SET nca_id=? WHERE api_key_hash=?",
                 timestamp, "assigned", source.getKeyHash());
-        properties.setNcaId("new-default");
+        nakProperties.setNcaId("new-default");
         var stale = target(source).toBuilder().ncaId("assigned").ncaIdInDetails(null)
                 .description("stale").build();
-        dao.copy(accountConverter.voToModel(stale), timestamp - 1);
+        dao.insertAccountKeyAt(accountKeyConverter.voToModel(stale), timestamp - 1);
 
-        task(dao).runUnchecked(() -> { });
+        task(dao).runMigration(() -> { });
 
-        var copied = accountConverter.modelToVo(dao.account(accountConverter.voToModel(stale))
+        var copied = accountKeyConverter.modelToVo(dao.findAccountKey(accountKeyConverter.voToModel(stale))
                 .orElseThrow().model());
         assertThat(copied.getNcaId()).isEqualTo("assigned");
         assertThat(copied.getNcaIdInDetails()).isEqualTo("assigned");
         assertThat(copied.getDescription()).isEqualTo(source.getDescription());
-        assertThat(dao.credential(source.getKeyHash()).orElseThrow().model().getNcaId()).isEqualTo("assigned");
-        task(dao).runUnchecked(() -> { });
-        assertThat(completed()).isTrue();
+        assertThat(dao.findCredential(source.getKeyHash()).orElseThrow().model().getNcaId()).isEqualTo("assigned");
+        task(dao).runMigration(() -> { });
+        assertThat(markerPresent()).isTrue();
     }
 
     @Test
@@ -445,22 +445,22 @@ class MultiTenantApiKeysMigrationIntegrationTest {
         seed(first, true);
         var interrupted = spy(dao);
         doAnswer(call -> { throw new IllegalStateException("restart before account scan"); })
-                .when(interrupted).accountPage(any(), anyInt());
-        task(interrupted).runUnchecked(() -> { });
-        assertThat(completed()).isFalse();
+                .when(interrupted).accountKeyPage(any(), anyInt());
+        task(interrupted).runMigration(() -> { });
+        assertThat(markerPresent()).isFalse();
 
-        task(dao).runUnchecked(() -> { });
-        assertThat(completed()).isTrue();
+        task(dao).runMigration(() -> { });
+        assertThat(markerPresent()).isTrue();
         var second = first.toBuilder().keyId("second-key").keyHash("second-hash").build();
         seed(second, true);
-        task(dao).runUnchecked(() -> { });
+        task(dao).runMigration(() -> { });
         assertThat(account(second).getKeyId()).isEqualTo("second-key");
-        assertThat(completed()).isTrue();
+        assertThat(markerPresent()).isTrue();
     }
 
     @Test
     void keyCreatedByTheWritePathMatchesWhatTheMigrationExpects() {
-        var key = KEY_VO_1.toBuilder().ncaId(properties.getNcaId()).build();
+        var key = KEY_VO_1.toBuilder().ncaId(nakProperties.getNcaId()).build();
         keysDao.create(key, KEY_OWNER_VO_1);
         var owner = new KeyByOwnerAndServiceVo(key, KEY_OWNER_VO_1);
 
@@ -469,20 +469,20 @@ class MultiTenantApiKeysMigrationIntegrationTest {
 
     @Test
     void rerunAfterDeletingTheMarkerRecreatesItForAKeyCreatedByTheWritePath() {
-        var key = KEY_VO_1.toBuilder().ncaId(properties.getNcaId()).build();
+        var key = KEY_VO_1.toBuilder().ncaId(nakProperties.getNcaId()).build();
         keysDao.create(key, KEY_OWNER_VO_1);
         var task = task(dao);
-        task.runUnchecked(() -> { });
-        assertThat(ownerStatuses.getAccountStatus(properties.getNcaId(), key.getOwnerType(), key.getOwnerId()))
+        task.runMigration(() -> { });
+        assertThat(ownerStatuses.getAccountStatus(nakProperties.getNcaId(), key.getOwnerType(), key.getOwnerId()))
                 .isPresent();
-        assertThat(completed()).isTrue();
+        assertThat(markerPresent()).isTrue();
 
         session.execute("DELETE FROM row_update_lock WHERE table_name=? AND record_key=?",
-                MultiTenantApiKeysMigrationTask.COMPLETION_MARKER_NAME, MultiTenantApiKeysMigrationTask.COMPLETION_MARKER_RECORD);
-        assertThat(completed()).isFalse();
-        task.runUnchecked(() -> { });
+                MultiTenantApiKeysMigrationTask.COMPLETION_MARKER_TABLE_NAME, MultiTenantApiKeysMigrationTask.COMPLETION_MARKER_RECORD_KEY);
+        assertThat(markerPresent()).isFalse();
+        task.runMigration(() -> { });
 
-        assertThat(completed()).isTrue();
+        assertThat(markerPresent()).isTrue();
     }
 
     @Test
@@ -492,21 +492,21 @@ class MultiTenantApiKeysMigrationIntegrationTest {
         var racing = spy(dao);
         doAnswer(call -> {
             var updated = source.toBuilder().keyStatus(KeyStatus.SUSPENDED).description("concurrent update").build();
-            template.insert(ownerConverter.voToModel(updated), insertAt(timestamp + 10));
-            dao.copy(accountConverter.voToModel(target(updated)), timestamp + 10);
+            template.insert(legacyKeyConverter.voToModel(updated), insertAt(timestamp + 10));
+            dao.insertAccountKeyAt(accountKeyConverter.voToModel(target(updated)), timestamp + 10);
             return call.callRealMethod();
-        }).when(racing).copy(any(), any(TimedRow.class));
+        }).when(racing).copyAccountKeyPerColumn(any(), any(RowWithWriteTimes.class));
 
-        task(racing).runUnchecked(() -> { });
+        task(racing).runMigration(() -> { });
 
         assertThat(account(source).getKeyStatus()).isEqualTo(KeyStatus.SUSPENDED);
         assertThat(account(source).getDescription()).isEqualTo("concurrent update");
         assertThat(result("retry")).isEqualTo(1);
-        assertThat(completed()).isFalse();
-        task(dao).runUnchecked(() -> { });
-        assertThat(completed()).isFalse();
-        task(dao).runUnchecked(() -> { });
-        assertThat(completed()).isTrue();
+        assertThat(markerPresent()).isFalse();
+        task(dao).runMigration(() -> { });
+        assertThat(markerPresent()).isFalse();
+        task(dao).runMigration(() -> { });
+        assertThat(markerPresent()).isTrue();
     }
 
     @Test
@@ -515,18 +515,18 @@ class MultiTenantApiKeysMigrationIntegrationTest {
         seed(source, true);
         var racing = spy(dao);
         doAnswer(call -> {
-            template.delete(ownerConverter.voToModel(source), deleteAt(timestamp + 10));
+            template.delete(legacyKeyConverter.voToModel(source), deleteAt(timestamp + 10));
             template.delete(accountModel(source), deleteAt(timestamp + 10));
             template.delete(KeyModel.builder().keyHash(source.getKeyHash()).build(), deleteAt(timestamp + 10));
             return call.callRealMethod();
-        }).when(racing).copy(any(), any(TimedRow.class));
+        }).when(racing).copyAccountKeyPerColumn(any(), any(RowWithWriteTimes.class));
 
-        task(racing).runUnchecked(() -> { });
+        task(racing).runMigration(() -> { });
 
-        assertThat(dao.account(accountModel(source))).isEmpty();
-        assertThat(dao.credential(source.getKeyHash())).isEmpty();
+        assertThat(dao.findAccountKey(accountModel(source))).isEmpty();
+        assertThat(dao.findCredential(source.getKeyHash())).isEmpty();
         assertThat(result("retry")).isEqualTo(1);
-        assertThat(completed()).isFalse();
+        assertThat(markerPresent()).isFalse();
     }
 
     @Test
@@ -539,39 +539,39 @@ class MultiTenantApiKeysMigrationIntegrationTest {
             return call.callRealMethod();
         }).when(racing).setCredentialNcaId(anyString(), anyString(), anyLong());
 
-        task(racing).runUnchecked(() -> { });
+        task(racing).runMigration(() -> { });
 
-        assertThat(dao.credential(source.getKeyHash())).isEmpty();
+        assertThat(dao.findCredential(source.getKeyHash())).isEmpty();
         assertThat(result("retry")).isEqualTo(1);
-        assertThat(completed()).isFalse();
+        assertThat(markerPresent()).isFalse();
     }
 
     @Test
     void agedOrphanDeleteBeatsCopyButLosesToLaterRealWrite() {
         var source = source();
         var model = accountModel(source);
-        dao.copy(model, timestamp);
+        dao.insertAccountKeyAt(model, timestamp);
 
-        task(dao).runUnchecked(() -> { });
-        assertThat(dao.account(model)).isEmpty();
+        task(dao).runMigration(() -> { });
+        assertThat(dao.findAccountKey(model)).isEmpty();
         assertThat(result("orphan")).isEqualTo(1);
-        dao.copy(model, timestamp);
-        assertThat(dao.account(model)).isEmpty();
-        dao.copy(model, timestamp + 2);
-        assertThat(dao.account(model)).isPresent();
+        dao.insertAccountKeyAt(model, timestamp);
+        assertThat(dao.findAccountKey(model)).isEmpty();
+        dao.insertAccountKeyAt(model, timestamp + 2);
+        assertThat(dao.findAccountKey(model)).isPresent();
     }
 
     @Test
     void youngOrphanAndOwnerAppearingOnRecheckAreRetained() {
         var source = source();
         var model = accountModel(source);
-        dao.copy(model, Instant.now().toEpochMilli() * 1000);
-        task(dao).runUnchecked(() -> { });
-        assertThat(dao.account(model)).isPresent();
-        assertThat(completed()).isFalse();
+        dao.insertAccountKeyAt(model, Instant.now().toEpochMilli() * 1000);
+        task(dao).runMigration(() -> { });
+        assertThat(dao.findAccountKey(model)).isPresent();
+        assertThat(markerPresent()).isFalse();
 
         template.getCqlOperations().execute("TRUNCATE keys_by_owner_and_account_and_service");
-        dao.copy(model, timestamp);
+        dao.insertAccountKeyAt(model, timestamp);
         var racing = spy(dao);
         var checks = new AtomicInteger();
         doAnswer(call -> {
@@ -579,46 +579,46 @@ class MultiTenantApiKeysMigrationIntegrationTest {
                 seed(source, false);
             }
             return call.callRealMethod();
-        }).when(racing).ownerExists(any(), any());
-        task(racing).runUnchecked(() -> { });
-        assertThat(dao.account(model)).isPresent();
-        assertThat(completed()).isFalse();
+        }).when(racing).legacyKeyExists(any(), any());
+        task(racing).runMigration(() -> { });
+        assertThat(dao.findAccountKey(model)).isPresent();
+        assertThat(markerPresent()).isFalse();
     }
 
     @Test
     void legacyKeyIndexMarkerDoesNotCompleteAccountScopedMigration() {
         var source = source().toBuilder().ownerStatus(KeyOwnerStatus.SUSPENDED).build();
         seed(source, true);
-        markers.markCompleted("keys_by_account_index_copy", "completed", Instant.now());
+        rowUpdateLockDao.markCompleted("keys_by_account_index_copy", "completed", Instant.now());
         var task = task(dao);
 
         assertThat(keysDao.getKeyOwner(source.getOwnerType(), source.getOwnerId()))
                 .get().extracting(owner -> owner.getOwnerStatus()).isEqualTo(KeyOwnerStatus.SUSPENDED);
-        task.runUnchecked(() -> { });
+        task.runMigration(() -> { });
 
         assertThat(ownerStatuses.getAccountStatus(savedNcaId, source.getOwnerType(), source.getOwnerId()))
                 .get().extracting(owner -> owner.getOwnerStatus()).isEqualTo(KeyOwnerStatus.SUSPENDED);
-        assertThat(completed()).isFalse();
-        task.runUnchecked(() -> { });
-        assertThat(completed()).isTrue();
+        assertThat(markerPresent()).isFalse();
+        task.runMigration(() -> { });
+        assertThat(markerPresent()).isTrue();
     }
 
     @Test
     void markerHasNoTtlAndDeletionIsObservedWithoutCaching() {
         var task = task(dao);
-        task.runUnchecked(() -> { });
-        assertThat(completed()).isTrue();
+        task.runMigration(() -> { });
+        assertThat(markerPresent()).isTrue();
         var row = session.execute("SELECT TTL(updated_at) AS ttl FROM row_update_lock "
-                + "WHERE table_name=? AND record_key=?", MultiTenantApiKeysMigrationTask.COMPLETION_MARKER_NAME,
-                MultiTenantApiKeysMigrationTask.COMPLETION_MARKER_RECORD).one();
+                + "WHERE table_name=? AND record_key=?", MultiTenantApiKeysMigrationTask.COMPLETION_MARKER_TABLE_NAME,
+                MultiTenantApiKeysMigrationTask.COMPLETION_MARKER_RECORD_KEY).one();
         assertThat(row.isNull("ttl")).isTrue();
-        assertThat(markers.markCompleted(MultiTenantApiKeysMigrationTask.COMPLETION_MARKER_NAME,
-                MultiTenantApiKeysMigrationTask.COMPLETION_MARKER_RECORD, Instant.now())).isFalse();
+        assertThat(rowUpdateLockDao.markCompleted(MultiTenantApiKeysMigrationTask.COMPLETION_MARKER_TABLE_NAME,
+                MultiTenantApiKeysMigrationTask.COMPLETION_MARKER_RECORD_KEY, Instant.now())).isFalse();
         session.execute("DELETE FROM row_update_lock WHERE table_name=? AND record_key=?",
-                MultiTenantApiKeysMigrationTask.COMPLETION_MARKER_NAME, MultiTenantApiKeysMigrationTask.COMPLETION_MARKER_RECORD);
-        assertThat(completed()).isFalse();
-        task.runUnchecked(() -> { });
-        assertThat(completed()).isTrue();
+                MultiTenantApiKeysMigrationTask.COMPLETION_MARKER_TABLE_NAME, MultiTenantApiKeysMigrationTask.COMPLETION_MARKER_RECORD_KEY);
+        assertThat(markerPresent()).isFalse();
+        task.runMigration(() -> { });
+        assertThat(markerPresent()).isTrue();
     }
 
     @Test
@@ -634,7 +634,7 @@ class MultiTenantApiKeysMigrationIntegrationTest {
             // Advance elapsed time instead of sleeping through a full lease.
             nanos.addAndGet(Duration.ofSeconds(20).toNanos());
             return call.callRealMethod();
-        }).when(racing).credential(anyString());
+        }).when(racing).findCredential(anyString());
         var executor = new DefaultLockingTaskExecutor(lockProvider);
         executor.executeWithLock((Runnable) () -> {
             var renewal = new MultiTenantApiKeysMigrationTask.LockRenewal(() -> {
@@ -655,12 +655,12 @@ class MultiTenantApiKeysMigrationIntegrationTest {
                 renewals.incrementAndGet();
             }, Duration.ofSeconds(20), nanos::get);
 
-            task(racing).runUnchecked(renewal);
+            task(racing).runMigration(renewal);
         }, new LockConfiguration(Instant.now(), "slow-page-test", Duration.ofSeconds(30), Duration.ZERO));
 
         assertThat(renewals.get()).isEqualTo(4);
         assertThat(result("copied")).isEqualTo(3);
-        assertThat(completed()).isFalse();
+        assertThat(markerPresent()).isFalse();
     }
 
     @Test
@@ -683,12 +683,12 @@ class MultiTenantApiKeysMigrationIntegrationTest {
         } finally {
             ClockProvider.setClock(Clock.systemUTC());
         }
-        assertThat(completed()).isTrue();
+        assertThat(markerPresent()).isTrue();
     }
 
     private MultiTenantApiKeysMigrationTask task(MultiTenantApiKeysMigrationDao migrationDao) {
-        var task = new MultiTenantApiKeysMigrationTask(migrationDao, markers, properties, migrationProperties, services,
-                ownerConverter, accountConverter, registry, telemetry, Clock.systemUTC());
+        var task = new MultiTenantApiKeysMigrationTask(migrationDao, rowUpdateLockDao, nakProperties, migrationProperties, servicesService,
+                legacyKeyConverter, accountKeyConverter, meterRegistry, telemetry, Clock.systemUTC());
         task.initializeMetrics();
         return task;
     }
@@ -706,7 +706,7 @@ class MultiTenantApiKeysMigrationIntegrationTest {
     }
 
     private void seed(KeyByOwnerAndServiceVo source, boolean credential) {
-        template.insert(ownerConverter.voToModel(source), insertAt(timestamp));
+        template.insert(legacyKeyConverter.voToModel(source), insertAt(timestamp));
         if (credential) {
             var key = KEY_VO_1.toBuilder().keyHash(source.getKeyHash()).ncaId(source.getNcaId())
                     .ncaIdInDetails(source.getNcaIdInDetails()).build();
@@ -715,19 +715,19 @@ class MultiTenantApiKeysMigrationIntegrationTest {
     }
 
     private KeyByOwnerAndAccountAndServiceVo target(KeyByOwnerAndServiceVo source) {
-        return new KeyByOwnerAndAccountAndServiceVo(source, properties.getNcaId()).toBuilder()
-                .issuerServiceId(services.toCanonicalId(source.getIssuerServiceId()))
-                .audienceServiceIds(source.getAudienceServiceIds().stream().map(services::toCanonicalId)
+        return new KeyByOwnerAndAccountAndServiceVo(source, nakProperties.getNcaId()).toBuilder()
+                .issuerServiceId(servicesService.toCanonicalId(source.getIssuerServiceId()))
+                .audienceServiceIds(source.getAudienceServiceIds().stream().map(servicesService::toCanonicalId)
                         .collect(java.util.stream.Collectors.toSet()))
-                .ncaIdInDetails(properties.getNcaId()).build();
+                .ncaIdInDetails(nakProperties.getNcaId()).build();
     }
 
     private KeyByOwnerAndAccountAndServiceModel accountModel(KeyByOwnerAndServiceVo source) {
-        return accountConverter.voToModel(target(source));
+        return accountKeyConverter.voToModel(target(source));
     }
 
     private KeyByOwnerAndAccountAndServiceVo account(KeyByOwnerAndServiceVo source) {
-        return accountConverter.modelToVo(dao.account(accountModel(source)).orElseThrow().model());
+        return accountKeyConverter.modelToVo(dao.findAccountKey(accountModel(source)).orElseThrow().model());
     }
 
     private InsertOptions insertAt(long value) {
@@ -738,13 +738,13 @@ class MultiTenantApiKeysMigrationIntegrationTest {
         return DeleteOptions.builder().timestamp(value).build();
     }
 
-    private boolean completed() {
-        return markers.isCompleted(MultiTenantApiKeysMigrationTask.COMPLETION_MARKER_NAME,
-                MultiTenantApiKeysMigrationTask.COMPLETION_MARKER_RECORD);
+    private boolean markerPresent() {
+        return rowUpdateLockDao.isCompleted(MultiTenantApiKeysMigrationTask.COMPLETION_MARKER_TABLE_NAME,
+                MultiTenantApiKeysMigrationTask.COMPLETION_MARKER_RECORD_KEY);
     }
 
     private double result(String value) {
-        return registry.get("nvcf_api_keys_multi_tenant_migration_keys_total")
+        return meterRegistry.get("nvcf_api_keys_multi_tenant_migration_keys_total")
                 .tag("result", value).counter().count();
     }
 }

@@ -37,7 +37,7 @@ import static org.mockito.Mockito.when;
 import com.nvidia.apikeys.config.MultiTenantApiKeysMigrationProperties;
 import com.nvidia.apikeys.config.NakProperties;
 import com.nvidia.apikeys.persistance.dao.MultiTenantApiKeysMigrationDao.Page;
-import com.nvidia.apikeys.persistance.dao.MultiTenantApiKeysMigrationDao.TimedRow;
+import com.nvidia.apikeys.persistance.dao.MultiTenantApiKeysMigrationDao.RowWithWriteTimes;
 import com.nvidia.apikeys.persistance.dao.MultiTenantApiKeysMigrationDao;
 import com.nvidia.apikeys.persistance.dao.RowUpdateLockDao;
 import com.nvidia.apikeys.persistance.models.KeyByOwnerAndAccountAndServiceModel;
@@ -83,33 +83,33 @@ class MultiTenantApiKeysMigrationTaskTest {
     @Mock
     private MultiTenantApiKeysMigrationDao dao;
     @Mock
-    private RowUpdateLockDao markers;
+    private RowUpdateLockDao rowUpdateLockDao;
     @Mock
-    private ServicesService services;
+    private ServicesService servicesService;
     @Mock
-    private EncryptedModelConverter<KeyByOwnerAndServiceModel, KeyByOwnerAndServiceVo> ownerConverter;
+    private EncryptedModelConverter<KeyByOwnerAndServiceModel, KeyByOwnerAndServiceVo> legacyKeyConverter;
     @Mock
     private EncryptedModelConverter<KeyByOwnerAndAccountAndServiceModel,
-            KeyByOwnerAndAccountAndServiceVo> accountConverter;
+            KeyByOwnerAndAccountAndServiceVo> accountKeyConverter;
 
-    private NakProperties properties;
+    private NakProperties nakProperties;
     private MultiTenantApiKeysMigrationProperties migrationProperties;
-    private PrometheusMeterRegistry registry;
+    private PrometheusMeterRegistry meterRegistry;
     private MultiTenantApiKeysMigrationTask task;
-    private final AtomicBoolean completed = new AtomicBoolean();
+    private final AtomicBoolean markerPresent = new AtomicBoolean();
 
     @BeforeEach
     void setUp() {
-        properties = NakProperties.builder().ncaId("configured-nca").build();
+        nakProperties = NakProperties.builder().ncaId("configured-nca").build();
         migrationProperties = new MultiTenantApiKeysMigrationProperties();
         var config = migrationProperties;
         config.setSettleDelay(Duration.ZERO);
         config.setBatchDelay(Duration.ZERO);
-        registry = new PrometheusMeterRegistry(PrometheusConfig.DEFAULT);
-        task = new MultiTenantApiKeysMigrationTask(dao, markers, properties, migrationProperties, services,
-                ownerConverter, accountConverter, registry, OpenTelemetry.noop(),
+        meterRegistry = new PrometheusMeterRegistry(PrometheusConfig.DEFAULT);
+        task = new MultiTenantApiKeysMigrationTask(dao, rowUpdateLockDao, nakProperties, migrationProperties, servicesService,
+                legacyKeyConverter, accountKeyConverter, meterRegistry, OpenTelemetry.noop(),
                 Clock.fixed(TEST_TIME, ZoneOffset.UTC));
-        when(markers.isCompleted(anyString(), anyString())).thenAnswer(invocation -> completed.get());
+        when(rowUpdateLockDao.isCompleted(anyString(), anyString())).thenAnswer(invocation -> markerPresent.get());
         task.initializeMetrics();
     }
 
@@ -143,7 +143,7 @@ class MultiTenantApiKeysMigrationTaskTest {
     void disabledTaskDoesNotScan() {
         migrationProperties.setEnabled(false);
 
-        task.runUnchecked();
+        task.runMigration();
 
         verifyNoInteractions(dao);
     }
@@ -151,63 +151,63 @@ class MultiTenantApiKeysMigrationTaskTest {
     @Test
     void twoCleanScansMarkCompletedAndLaterRunsStillScan() {
         emptyPages();
-        when(markers.markCompleted(anyString(), anyString(), any())).thenAnswer(invocation -> {
-            completed.set(true);
+        when(rowUpdateLockDao.markCompleted(anyString(), anyString(), any())).thenAnswer(invocation -> {
+            markerPresent.set(true);
             return true;
         });
 
-        task.runUnchecked(() -> { });
+        task.runMigration(() -> { });
 
-        var order = inOrder(dao, markers);
-        order.verify(dao).ownerPage(null, 500);
-        order.verify(dao).accountPage(null, 500);
-        order.verify(dao).ownerPage(null, 500);
-        order.verify(dao).accountPage(null, 500);
-        order.verify(markers).markCompleted("multi_tenant_api_keys_migration", "completed", TEST_TIME);
+        var order = inOrder(dao, rowUpdateLockDao);
+        order.verify(dao).legacyKeyPage(null, 500);
+        order.verify(dao).accountKeyPage(null, 500);
+        order.verify(dao).legacyKeyPage(null, 500);
+        order.verify(dao).accountKeyPage(null, 500);
+        order.verify(rowUpdateLockDao).markCompleted("multi_tenant_api_keys_migration", "completed", TEST_TIME);
 
-        task.runUnchecked(() -> { });
+        task.runMigration(() -> { });
 
-        verify(dao, times(3)).ownerPage(null, 500);
-        verify(dao, times(3)).accountPage(null, 500);
-        verify(markers).markCompleted("multi_tenant_api_keys_migration", "completed", TEST_TIME);
-        assertThat(registry.get("nvcf_api_keys_multi_tenant_migration_completed").gauge().value()).isEqualTo(1);
+        verify(dao, times(3)).legacyKeyPage(null, 500);
+        verify(dao, times(3)).accountKeyPage(null, 500);
+        verify(rowUpdateLockDao).markCompleted("multi_tenant_api_keys_migration", "completed", TEST_TIME);
+        assertThat(meterRegistry.get("nvcf_api_keys_multi_tenant_migration_completed").gauge().value()).isEqualTo(1);
     }
 
     @Test
     void pageFetchRetriesAreBoundedAndFailureDoesNotMarkCompletion() {
-        when(dao.ownerPage(null, 500)).thenThrow(new IllegalStateException("fetch failed"));
+        when(dao.legacyKeyPage(null, 500)).thenThrow(new IllegalStateException("fetch failed"));
 
-        task.runUnchecked(() -> { });
+        task.runMigration(() -> { });
 
-        verify(dao, times(3)).ownerPage(null, 500);
-        verify(markers, never()).markCompleted(anyString(), anyString(), any());
-        assertThat(registry.get("nvcf_api_keys_multi_tenant_migration_runs_total")
+        verify(dao, times(3)).legacyKeyPage(null, 500);
+        verify(rowUpdateLockDao, never()).markCompleted(anyString(), anyString(), any());
+        assertThat(meterRegistry.get("nvcf_api_keys_multi_tenant_migration_runs_total")
                 .tag("outcome", "failed").counter().count()).isEqualTo(1);
     }
 
     @Test
     void retryContinuesFromTheSamePageWithoutSkippingRows() {
-        var nextPage = ByteBuffer.wrap(new byte[] {1});
+        var nextPagingState = ByteBuffer.wrap(new byte[] {1});
         var staticRow = KeyByOwnerAndServiceModel.builder()
                 .ownerType(KeyOwnerType.USER).ownerId("owner").ownerStatus(KeyOwnerStatus.ACTIVE).build();
-        when(dao.ownerPage(null, 500))
-                .thenReturn(new Page<>(List.of(new TimedRow<>(staticRow, 0, Map.of("owner_status", 123L))), nextPage));
-        when(dao.ownerStatus(any())).thenReturn(Optional.of(new TimedRow<>(
+        when(dao.legacyKeyPage(null, 500))
+                .thenReturn(new Page<>(List.of(new RowWithWriteTimes<>(staticRow, 0, Map.of("owner_status", 123L))), nextPagingState));
+        when(dao.findAccountStatus(any())).thenReturn(Optional.of(new RowWithWriteTimes<>(
                 ownerStatus(KeyOwnerStatus.ACTIVE), 123)));
-        when(dao.ownerPage(nextPage, 500))
+        when(dao.legacyKeyPage(nextPagingState, 500))
                 .thenThrow(new IllegalStateException("temporary fetch failure"))
                 .thenReturn(new Page<>(List.of(), null));
-        when(dao.accountPage(null, 500)).thenReturn(new Page<>(List.of(), null));
-        when(markers.markCompleted(anyString(), anyString(), any())).thenAnswer(invocation -> {
-            completed.set(true);
+        when(dao.accountKeyPage(null, 500)).thenReturn(new Page<>(List.of(), null));
+        when(rowUpdateLockDao.markCompleted(anyString(), anyString(), any())).thenAnswer(invocation -> {
+            markerPresent.set(true);
             return true;
         });
 
-        task.runUnchecked(() -> { });
+        task.runMigration(() -> { });
 
-        verify(dao, times(2)).ownerPage(null, 500);
-        verify(dao, times(3)).ownerPage(nextPage, 500);
-        assertThat(completed).isTrue();
+        verify(dao, times(2)).legacyKeyPage(null, 500);
+        verify(dao, times(3)).legacyKeyPage(nextPagingState, 500);
+        assertThat(markerPresent).isTrue();
         assertThat(result("skipped")).isEqualTo(2);
     }
 
@@ -215,19 +215,19 @@ class MultiTenantApiKeysMigrationTaskTest {
     void ncaConflictWritesNothingAndBlocksCompletion() {
         var model = KeyByOwnerAndServiceModel.builder().ownerType(KeyOwnerType.USER)
                 .ownerId("owner").keyId("key").build();
-        when(dao.ownerPage(null, 500)).thenReturn(new Page<>(List.of(new TimedRow<>(model, 123)), null));
-        when(dao.accountPage(null, 500)).thenReturn(new Page<>(List.of(), null));
-        when(ownerConverter.modelToVo(model)).thenReturn(KEY_BY_OWNER_AND_SERVICE_VO_1.toBuilder()
+        when(dao.legacyKeyPage(null, 500)).thenReturn(new Page<>(List.of(new RowWithWriteTimes<>(model, 123)), null));
+        when(dao.accountKeyPage(null, 500)).thenReturn(new Page<>(List.of(), null));
+        when(legacyKeyConverter.modelToVo(model)).thenReturn(KEY_BY_OWNER_AND_SERVICE_VO_1.toBuilder()
                 .ncaId("column-nca").ncaIdInDetails("details-nca").build());
-        when(dao.credential(anyString())).thenReturn(Optional.empty());
+        when(dao.findCredential(anyString())).thenReturn(Optional.empty());
 
-        task.runUnchecked(() -> { });
+        task.runMigration(() -> { });
 
-        verify(dao, never()).copy(any(), any(TimedRow.class));
+        verify(dao, never()).copyAccountKeyPerColumn(any(), any(RowWithWriteTimes.class));
         verify(dao, never()).setCredentialNcaId(anyString(), anyString(), anyLong());
-        verify(markers, never()).markCompleted(anyString(), anyString(), any());
+        verify(rowUpdateLockDao, never()).markCompleted(anyString(), anyString(), any());
         assertThat(result("conflict")).isEqualTo(1);
-        assertThat(registry.get("nvcf_api_keys_multi_tenant_migration_runs_total")
+        assertThat(meterRegistry.get("nvcf_api_keys_multi_tenant_migration_runs_total")
                 .tag("outcome", "failed").counter().count()).isEqualTo(1);
     }
 
@@ -235,15 +235,15 @@ class MultiTenantApiKeysMigrationTaskTest {
     @ExtendWith(OutputCaptureExtension.class)
     void youngOrphanIsKeptAndBlocksCompletion(CapturedOutput output) {
         var model = accountModel();
-        when(dao.ownerPage(null, 500)).thenReturn(new Page<>(List.of(), null));
-        when(dao.accountPage(null, 500)).thenReturn(new Page<>(List.of(
-                new TimedRow<>(model, TEST_TIME.toEpochMilli() * 1000)), null));
-        when(services.storedServiceIds("service")).thenReturn(Set.of("service"));
+        when(dao.legacyKeyPage(null, 500)).thenReturn(new Page<>(List.of(), null));
+        when(dao.accountKeyPage(null, 500)).thenReturn(new Page<>(List.of(
+                new RowWithWriteTimes<>(model, TEST_TIME.toEpochMilli() * 1000)), null));
+        when(servicesService.storedServiceIds("service")).thenReturn(Set.of("service"));
 
-        task.runUnchecked(() -> { });
+        task.runMigration(() -> { });
 
-        verify(dao, never()).deleteOrphan(any(), anyLong());
-        verify(markers, never()).markCompleted(anyString(), anyString(), any());
+        verify(dao, never()).deleteAccountKeyAt(any(), anyLong());
+        verify(rowUpdateLockDao, never()).markCompleted(anyString(), anyString(), any());
         assertThat(result("retry")).isEqualTo(1);
         assertThat(output.getOut()).contains("WARN", "keyId=\"key\"", "ncaId=\"configured-nca\"",
                 "ownerType=\"USER\"", "ownerId=\"owner\"", "orphan is younger than the minimum age");
@@ -252,94 +252,94 @@ class MultiTenantApiKeysMigrationTaskTest {
     @Test
     void orphanIsNotDeletedWhenOwnerAppearsOnRecheck() {
         var model = accountModel();
-        when(dao.ownerPage(null, 500)).thenReturn(new Page<>(List.of(), null));
-        when(dao.accountPage(null, 500)).thenReturn(new Page<>(List.of(
-                new TimedRow<>(model, TEST_TIME.minusSeconds(600).toEpochMilli() * 1000)), null));
-        when(services.storedServiceIds("service")).thenReturn(Set.of("service"));
-        when(dao.ownerExists(model, Set.of("service"))).thenReturn(false, true);
+        when(dao.legacyKeyPage(null, 500)).thenReturn(new Page<>(List.of(), null));
+        when(dao.accountKeyPage(null, 500)).thenReturn(new Page<>(List.of(
+                new RowWithWriteTimes<>(model, TEST_TIME.minusSeconds(600).toEpochMilli() * 1000)), null));
+        when(servicesService.storedServiceIds("service")).thenReturn(Set.of("service"));
+        when(dao.legacyKeyExists(model, Set.of("service"))).thenReturn(false, true);
 
-        task.runUnchecked(() -> { });
+        task.runMigration(() -> { });
 
-        verify(dao, never()).deleteOrphan(any(), anyLong());
-        verify(markers, never()).markCompleted(anyString(), anyString(), any());
+        verify(dao, never()).deleteAccountKeyAt(any(), anyLong());
+        verify(rowUpdateLockDao, never()).markCompleted(anyString(), anyString(), any());
     }
 
     @Test
     void oldOrphanIsDeletedAtItsTimestampPlusOne() {
         var model = accountModel();
         var timestamp = TEST_TIME.minusSeconds(600).toEpochMilli() * 1000;
-        when(dao.ownerPage(null, 500)).thenReturn(new Page<>(List.of(), null));
-        when(dao.accountPage(null, 500)).thenReturn(new Page<>(List.of(new TimedRow<>(model, timestamp)), null));
-        when(services.storedServiceIds("service")).thenReturn(Set.of("service"));
-        when(dao.account(model)).thenReturn(Optional.empty());
+        when(dao.legacyKeyPage(null, 500)).thenReturn(new Page<>(List.of(), null));
+        when(dao.accountKeyPage(null, 500)).thenReturn(new Page<>(List.of(new RowWithWriteTimes<>(model, timestamp)), null));
+        when(servicesService.storedServiceIds("service")).thenReturn(Set.of("service"));
+        when(dao.findAccountKey(model)).thenReturn(Optional.empty());
 
-        task.runUnchecked(() -> { });
+        task.runMigration(() -> { });
 
-        verify(dao).deleteOrphan(model, timestamp + 1);
+        verify(dao).deleteAccountKeyAt(model, timestamp + 1);
         assertThat(result("orphan")).isEqualTo(1);
-        verify(markers, never()).markCompleted(anyString(), anyString(), any());
+        verify(rowUpdateLockDao, never()).markCompleted(anyString(), anyString(), any());
     }
 
     @Test
     void rowFailureIsReportedAsFailedAndBlocksCompletion() {
         var model = KeyByOwnerAndServiceModel.builder().ownerType(KeyOwnerType.USER)
                 .ownerId("owner").keyId("key").build();
-        when(dao.ownerPage(null, 500)).thenReturn(new Page<>(List.of(new TimedRow<>(model, 123)), null));
-        when(dao.accountPage(null, 500)).thenReturn(new Page<>(List.of(), null));
-        when(ownerConverter.modelToVo(model)).thenThrow(new IllegalStateException("cannot decrypt"));
+        when(dao.legacyKeyPage(null, 500)).thenReturn(new Page<>(List.of(new RowWithWriteTimes<>(model, 123)), null));
+        when(dao.accountKeyPage(null, 500)).thenReturn(new Page<>(List.of(), null));
+        when(legacyKeyConverter.modelToVo(model)).thenThrow(new IllegalStateException("cannot decrypt"));
 
-        task.runUnchecked(() -> { });
+        task.runMigration(() -> { });
 
         assertThat(result("failed")).isEqualTo(1);
-        assertThat(registry.get("nvcf_api_keys_multi_tenant_migration_runs_total")
+        assertThat(meterRegistry.get("nvcf_api_keys_multi_tenant_migration_runs_total")
                 .tag("outcome", "failed").counter().count()).isEqualTo(1);
-        verify(markers, never()).markCompleted(anyString(), anyString(), any());
+        verify(rowUpdateLockDao, never()).markCompleted(anyString(), anyString(), any());
     }
 
     @Test
     void lostLockStopsTheScanAndBlocksCompletion() {
-        task.runUnchecked(() -> { throw new IllegalStateException("lock lost"); });
+        task.runMigration(() -> { throw new IllegalStateException("lock lost"); });
 
         verifyNoInteractions(dao);
-        verify(markers, never()).markCompleted(anyString(), anyString(), any());
-        assertThat(registry.get("nvcf_api_keys_multi_tenant_migration_runs_total")
+        verify(rowUpdateLockDao, never()).markCompleted(anyString(), anyString(), any());
+        assertThat(meterRegistry.get("nvcf_api_keys_multi_tenant_migration_runs_total")
                 .tag("outcome", "failed").counter().count()).isEqualTo(1);
     }
 
     @Test
     void renewalFailureInsidePageStopsBeforeNextRow() {
         var model = KeyByOwnerAndServiceModel.builder().ownerType(KeyOwnerType.USER).ownerId("owner").build();
-        var row = new TimedRow<>(model, 0);
-        when(dao.ownerPage(null, 500)).thenReturn(new Page<>(List.of(row, row, row), null));
+        var row = new RowWithWriteTimes<>(model, 0);
+        when(dao.legacyKeyPage(null, 500)).thenReturn(new Page<>(List.of(row, row, row), null));
 
-        task.runUnchecked(() -> {
+        task.runMigration(() -> {
             if (result("skipped") > 0) {
                 throw new IllegalStateException("lock lost during page");
             }
         });
 
         assertThat(result("skipped")).isEqualTo(1);
-        verify(markers, never()).markCompleted(anyString(), anyString(), any());
-        assertThat(registry.get("nvcf_api_keys_multi_tenant_migration_runs_total")
+        verify(rowUpdateLockDao, never()).markCompleted(anyString(), anyString(), any());
+        assertThat(meterRegistry.get("nvcf_api_keys_multi_tenant_migration_runs_total")
                 .tag("outcome", "failed").counter().count()).isEqualTo(1);
     }
 
     @Test
     void renewalFailureBetweenFetchAttemptsStopsRetries() {
         var attempts = new AtomicInteger();
-        when(dao.ownerPage(null, 500)).thenAnswer(call -> {
+        when(dao.legacyKeyPage(null, 500)).thenAnswer(call -> {
             attempts.incrementAndGet();
             throw new IllegalStateException("fetch failed");
         });
 
-        task.runUnchecked(() -> {
+        task.runMigration(() -> {
             if (attempts.get() > 0) {
                 throw new IllegalStateException("lock lost between retries");
             }
         });
 
-        verify(dao).ownerPage(null, 500);
-        verify(markers, never()).markCompleted(anyString(), anyString(), any());
+        verify(dao).legacyKeyPage(null, 500);
+        verify(rowUpdateLockDao, never()).markCompleted(anyString(), anyString(), any());
     }
 
     @Test
@@ -366,7 +366,7 @@ class MultiTenantApiKeysMigrationTaskTest {
 
     @Test
     void firstScrapeContainsZeroCountersAndCompletionGauge() {
-        var scrape = registry.scrape();
+        var scrape = meterRegistry.scrape();
         assertThat(scrape).contains("nvcf_api_keys_multi_tenant_migration_keys_total{result=\"copied\"} 0.0");
         assertThat(scrape).contains("nvcf_api_keys_multi_tenant_migration_keys_total{result=\"orphan\"} 0.0");
         assertThat(scrape).contains("nvcf_api_keys_multi_tenant_migration_runs_total{outcome=\"failed\"} 0.0");
@@ -377,29 +377,29 @@ class MultiTenantApiKeysMigrationTaskTest {
     @Test
     void statusOnlyOwnerIsCopiedAndBlocksMarkerUntilVerifiedClean() {
         statusPage(KeyOwnerStatus.SUSPENDED);
-        when(dao.ownerStatus(any())).thenReturn(Optional.empty(),
-                Optional.of(new TimedRow<>(ownerStatus(KeyOwnerStatus.SUSPENDED), 123)));
+        when(dao.findAccountStatus(any())).thenReturn(Optional.empty(),
+                Optional.of(new RowWithWriteTimes<>(ownerStatus(KeyOwnerStatus.SUSPENDED), 123)));
 
-        task.runUnchecked(() -> { });
+        task.runMigration(() -> { });
 
-        verify(dao).copyOwnerStatus(argThat(model ->
+        verify(dao).insertAccountStatusAt(argThat(model ->
                 model.getNcaId().equals("configured-nca") && model.getOwnerId().equals("owner")
                         && model.getOwnerStatus() == KeyOwnerStatus.SUSPENDED
                         && model.getUpdatedAt().equals(Instant.EPOCH)), eq(123L));
-        verify(markers, never()).markCompleted(anyString(), anyString(), any());
+        verify(rowUpdateLockDao, never()).markCompleted(anyString(), anyString(), any());
         assertThat(statusResult("copied")).isEqualTo(1);
     }
 
     @Test
     void newerAccountStatusSurvivesRetryAndAllowsCompletion() {
         statusPage(KeyOwnerStatus.SUSPENDED);
-        when(dao.ownerStatus(any())).thenReturn(Optional.of(new TimedRow<>(ownerStatus(KeyOwnerStatus.ACTIVE), 124)));
-        when(markers.markCompleted(anyString(), anyString(), any())).thenReturn(true);
+        when(dao.findAccountStatus(any())).thenReturn(Optional.of(new RowWithWriteTimes<>(ownerStatus(KeyOwnerStatus.ACTIVE), 124)));
+        when(rowUpdateLockDao.markCompleted(anyString(), anyString(), any())).thenReturn(true);
 
-        task.runUnchecked(() -> { });
+        task.runMigration(() -> { });
 
-        verify(dao, never()).copyOwnerStatus(any(), anyLong());
-        verify(markers).markCompleted("multi_tenant_api_keys_migration", "completed", TEST_TIME);
+        verify(dao, never()).insertAccountStatusAt(any(), anyLong());
+        verify(rowUpdateLockDao).markCompleted("multi_tenant_api_keys_migration", "completed", TEST_TIME);
         assertThat(statusResult("already_copied")).isEqualTo(2);
     }
 
@@ -408,87 +408,87 @@ class MultiTenantApiKeysMigrationTaskTest {
     void unverifiedStatusCopyBlocksSharedMarker(CapturedOutput output) {
         statusPage(KeyOwnerStatus.SUSPENDED);
 
-        task.runUnchecked(() -> { });
+        task.runMigration(() -> { });
 
         assertThat(statusResult("retry")).isEqualTo(1);
         assertThat(output.getOut()).contains("WARN", "ncaId=\"configured-nca\"", "ownerType=\"USER\"",
                 "ownerId=\"owner\"", "Owner-status copy verification failed");
-        verify(markers, never()).markCompleted(anyString(), anyString(), any());
+        verify(rowUpdateLockDao, never()).markCompleted(anyString(), anyString(), any());
     }
 
     @Test
     void nullLegacyStatusIsSkippedAndAllowsCompletionWithoutChangingDestinationStatus() {
         statusPage(null);
-        when(markers.markCompleted(anyString(), anyString(), any())).thenAnswer(invocation -> {
-            completed.set(true);
+        when(rowUpdateLockDao.markCompleted(anyString(), anyString(), any())).thenAnswer(invocation -> {
+            markerPresent.set(true);
             return true;
         });
 
-        task.runUnchecked(() -> { });
+        task.runMigration(() -> { });
 
         assertThat(statusResult("skipped")).isEqualTo(2);
         assertThat(statusResult("failed")).isZero();
-        verify(dao, never()).copyOwnerStatus(any(), anyLong());
-        verify(markers).markCompleted("multi_tenant_api_keys_migration", "completed", TEST_TIME);
-        assertThat(registry.get("nvcf_api_keys_multi_tenant_migration_completed").gauge().value()).isEqualTo(1);
+        verify(dao, never()).insertAccountStatusAt(any(), anyLong());
+        verify(rowUpdateLockDao).markCompleted("multi_tenant_api_keys_migration", "completed", TEST_TIME);
+        assertThat(meterRegistry.get("nvcf_api_keys_multi_tenant_migration_completed").gauge().value()).isEqualTo(1);
     }
 
     @Test
     void nonNullLegacyStatusWithoutWriteTimestampBlocksCompletion() {
         var model = KeyByOwnerAndServiceModel.builder().ownerType(KeyOwnerType.USER)
                 .ownerId("owner").ownerStatus(KeyOwnerStatus.SUSPENDED).build();
-        when(dao.ownerPage(null, 500)).thenReturn(new Page<>(List.of(new TimedRow<>(model, 0)), null));
-        when(dao.accountPage(null, 500)).thenReturn(new Page<>(List.of(), null));
+        when(dao.legacyKeyPage(null, 500)).thenReturn(new Page<>(List.of(new RowWithWriteTimes<>(model, 0)), null));
+        when(dao.accountKeyPage(null, 500)).thenReturn(new Page<>(List.of(), null));
 
-        task.runUnchecked(() -> { });
+        task.runMigration(() -> { });
 
         assertThat(statusResult("failed")).isEqualTo(1);
-        verify(dao, never()).copyOwnerStatus(any(), anyLong());
-        verify(markers, never()).markCompleted(anyString(), anyString(), any());
+        verify(dao, never()).insertAccountStatusAt(any(), anyLong());
+        verify(rowUpdateLockDao, never()).markCompleted(anyString(), anyString(), any());
     }
 
     @Test
     void statusWriteFailureBlocksSharedMarker() {
         statusPage(KeyOwnerStatus.SUSPENDED);
         doThrow(new IllegalStateException("unavailable"))
-                .when(dao).copyOwnerStatus(any(), anyLong());
+                .when(dao).insertAccountStatusAt(any(), anyLong());
 
-        task.runUnchecked(() -> { });
+        task.runMigration(() -> { });
 
         assertThat(statusResult("failed")).isEqualTo(1);
-        verify(markers, never()).markCompleted(anyString(), anyString(), any());
+        verify(rowUpdateLockDao, never()).markCompleted(anyString(), anyString(), any());
     }
 
     @Test
     void consecutiveOwnerStatusChecksAreSharedAcrossPagesAndResetForEachScan() {
         var row = statusRow("owner", KeyOwnerStatus.ACTIVE, 123);
-        var nextPage = ByteBuffer.wrap(new byte[] {1});
-        when(dao.ownerPage(null, 500)).thenReturn(new Page<>(List.of(row, row), nextPage));
-        when(dao.ownerPage(nextPage, 500)).thenReturn(new Page<>(List.of(row), null));
-        when(dao.accountPage(null, 500)).thenReturn(new Page<>(List.of(), null));
-        when(dao.ownerStatus(any())).thenReturn(Optional.of(new TimedRow<>(ownerStatus(KeyOwnerStatus.ACTIVE), 123)));
-        when(markers.markCompleted(anyString(), anyString(), any())).thenAnswer(invocation -> {
-            completed.set(true);
+        var nextPagingState = ByteBuffer.wrap(new byte[] {1});
+        when(dao.legacyKeyPage(null, 500)).thenReturn(new Page<>(List.of(row, row), nextPagingState));
+        when(dao.legacyKeyPage(nextPagingState, 500)).thenReturn(new Page<>(List.of(row), null));
+        when(dao.accountKeyPage(null, 500)).thenReturn(new Page<>(List.of(), null));
+        when(dao.findAccountStatus(any())).thenReturn(Optional.of(new RowWithWriteTimes<>(ownerStatus(KeyOwnerStatus.ACTIVE), 123)));
+        when(rowUpdateLockDao.markCompleted(anyString(), anyString(), any())).thenAnswer(invocation -> {
+            markerPresent.set(true);
             return true;
         });
 
-        task.runUnchecked(() -> { });
+        task.runMigration(() -> { });
 
-        verify(dao, times(2)).ownerStatus(any());
-        verify(markers).markCompleted("multi_tenant_api_keys_migration", "completed", TEST_TIME);
+        verify(dao, times(2)).findAccountStatus(any());
+        verify(rowUpdateLockDao).markCompleted("multi_tenant_api_keys_migration", "completed", TEST_TIME);
         assertThat(result("skipped")).isEqualTo(6);
 
-        task.runUnchecked(() -> { });
+        task.runMigration(() -> { });
 
-        verify(dao, times(3)).ownerStatus(any());
+        verify(dao, times(3)).findAccountStatus(any());
         assertThat(result("skipped")).isEqualTo(9);
     }
 
     @Test
     void sharedOwnerStatusCheckStillProcessesEveryKeyAcrossPages() {
-        completed.set(true);
-        var nextPage = ByteBuffer.wrap(new byte[] {1});
-        when(services.toCanonicalId("service")).thenReturn("service");
+        markerPresent.set(true);
+        var nextPagingState = ByteBuffer.wrap(new byte[] {1});
+        when(servicesService.toCanonicalId("service")).thenReturn("service");
         for (var keyId : List.of("first-key", "second-key")) {
             var key = KEY_BY_OWNER_AND_SERVICE_VO_1.toBuilder().ownerId("owner").keyId(keyId)
                     .ncaId("configured-nca").ncaIdInDetails("configured-nca")
@@ -496,90 +496,90 @@ class MultiTenantApiKeysMigrationTaskTest {
             var source = statusRow("owner", KeyOwnerStatus.ACTIVE, 123).model().toBuilder().keyId(keyId).build();
             var target = new KeyByOwnerAndAccountAndServiceVo(key, "configured-nca");
             var destination = accountModel().toBuilder().keyId(keyId).build();
-            when(ownerConverter.modelToVo(source)).thenReturn(key);
-            when(accountConverter.voToModel(target)).thenReturn(destination);
-            when(accountConverter.modelToVo(destination)).thenReturn(target);
-            when(dao.account(destination)).thenReturn(Optional.of(new TimedRow<>(destination, 123)));
-            var row = new TimedRow<>(source, 123, Map.of("owner_status", 123L));
+            when(legacyKeyConverter.modelToVo(source)).thenReturn(key);
+            when(accountKeyConverter.voToModel(target)).thenReturn(destination);
+            when(accountKeyConverter.modelToVo(destination)).thenReturn(target);
+            when(dao.findAccountKey(destination)).thenReturn(Optional.of(new RowWithWriteTimes<>(destination, 123)));
+            var row = new RowWithWriteTimes<>(source, 123, Map.of("owner_status", 123L));
             if (keyId.equals("first-key")) {
-                when(dao.ownerPage(null, 500)).thenReturn(new Page<>(List.of(row), nextPage));
+                when(dao.legacyKeyPage(null, 500)).thenReturn(new Page<>(List.of(row), nextPagingState));
             } else {
-                when(dao.ownerPage(nextPage, 500)).thenReturn(new Page<>(List.of(row), null));
+                when(dao.legacyKeyPage(nextPagingState, 500)).thenReturn(new Page<>(List.of(row), null));
             }
         }
-        when(dao.ownerStatus(any())).thenReturn(Optional.of(new TimedRow<>(ownerStatus(KeyOwnerStatus.ACTIVE), 123)));
-        when(dao.accountPage(null, 500)).thenReturn(new Page<>(List.of(), null));
+        when(dao.findAccountStatus(any())).thenReturn(Optional.of(new RowWithWriteTimes<>(ownerStatus(KeyOwnerStatus.ACTIVE), 123)));
+        when(dao.accountKeyPage(null, 500)).thenReturn(new Page<>(List.of(), null));
 
-        task.runUnchecked(() -> { });
+        task.runMigration(() -> { });
 
-        verify(dao).ownerStatus(any());
-        verify(dao, times(2)).credential(anyString());
-        verify(dao).account(accountModel().toBuilder().keyId("first-key").build());
-        verify(dao).account(accountModel().toBuilder().keyId("second-key").build());
+        verify(dao).findAccountStatus(any());
+        verify(dao, times(2)).findCredential(anyString());
+        verify(dao).findAccountKey(accountModel().toBuilder().keyId("first-key").build());
+        verify(dao).findAccountKey(accountModel().toBuilder().keyId("second-key").build());
         assertThat(result("already_copied")).isEqualTo(2);
     }
 
     @Test
     void returningToAnEarlierOwnerChecksItsStatusAgain() {
-        completed.set(true);
+        markerPresent.set(true);
         var first = statusRow("alice", KeyOwnerStatus.ACTIVE, 123);
         var second = statusRow("bob", KeyOwnerStatus.ACTIVE, 123);
-        when(dao.ownerPage(null, 500)).thenReturn(new Page<>(List.of(first, second, first), null));
-        when(dao.accountPage(null, 500)).thenReturn(new Page<>(List.of(), null));
-        when(dao.ownerStatus(any())).thenAnswer(invocation ->
-                Optional.of(new TimedRow<OwnerStatusByAccountModel>(invocation.getArgument(0), 123)));
+        when(dao.legacyKeyPage(null, 500)).thenReturn(new Page<>(List.of(first, second, first), null));
+        when(dao.accountKeyPage(null, 500)).thenReturn(new Page<>(List.of(), null));
+        when(dao.findAccountStatus(any())).thenAnswer(invocation ->
+                Optional.of(new RowWithWriteTimes<OwnerStatusByAccountModel>(invocation.getArgument(0), 123)));
 
-        task.runUnchecked(() -> { });
+        task.runMigration(() -> { });
 
-        verify(dao, times(2)).ownerStatus(argThat(owner -> owner.getOwnerId().equals("alice")));
-        verify(dao).ownerStatus(argThat(owner -> owner.getOwnerId().equals("bob")));
+        verify(dao, times(2)).findAccountStatus(argThat(owner -> owner.getOwnerId().equals("alice")));
+        verify(dao).findAccountStatus(argThat(owner -> owner.getOwnerId().equals("bob")));
     }
 
     @Test
     void changedOwnerStatusOrTimestampIsCheckedAgainWithinTheScan() {
-        completed.set(true);
-        when(dao.ownerPage(null, 500)).thenReturn(new Page<>(List.of(
+        markerPresent.set(true);
+        when(dao.legacyKeyPage(null, 500)).thenReturn(new Page<>(List.of(
                 statusRow("owner", KeyOwnerStatus.ACTIVE, 123),
                 statusRow("owner", KeyOwnerStatus.SUSPENDED, 123),
                 statusRow("owner", KeyOwnerStatus.SUSPENDED, 124)), null));
-        when(dao.accountPage(null, 500)).thenReturn(new Page<>(List.of(), null));
-        when(dao.ownerStatus(any())).thenReturn(Optional.of(new TimedRow<>(ownerStatus(KeyOwnerStatus.ACTIVE), 125)));
+        when(dao.accountKeyPage(null, 500)).thenReturn(new Page<>(List.of(), null));
+        when(dao.findAccountStatus(any())).thenReturn(Optional.of(new RowWithWriteTimes<>(ownerStatus(KeyOwnerStatus.ACTIVE), 125)));
 
-        task.runUnchecked(() -> { });
+        task.runMigration(() -> { });
 
-        verify(dao, times(3)).ownerStatus(any());
+        verify(dao, times(3)).findAccountStatus(any());
     }
 
     @Test
     void repeatedStatusFailureStaysDirtyAndIsRetriedOnTheNextRun() {
         var row = statusRow("owner", KeyOwnerStatus.ACTIVE, 123);
-        when(dao.ownerPage(null, 500)).thenReturn(new Page<>(List.of(row, row), null));
-        when(dao.accountPage(null, 500)).thenReturn(new Page<>(List.of(), null));
-        when(dao.ownerStatus(any())).thenThrow(new IllegalStateException("unavailable"));
+        when(dao.legacyKeyPage(null, 500)).thenReturn(new Page<>(List.of(row, row), null));
+        when(dao.accountKeyPage(null, 500)).thenReturn(new Page<>(List.of(), null));
+        when(dao.findAccountStatus(any())).thenThrow(new IllegalStateException("unavailable"));
 
-        task.runUnchecked(() -> { });
+        task.runMigration(() -> { });
 
-        verify(dao).ownerStatus(any());
+        verify(dao).findAccountStatus(any());
         assertThat(statusResult("failed")).isEqualTo(1);
-        verify(markers, never()).markCompleted(anyString(), anyString(), any());
+        verify(rowUpdateLockDao, never()).markCompleted(anyString(), anyString(), any());
 
-        task.runUnchecked(() -> { });
+        task.runMigration(() -> { });
 
-        verify(dao, times(2)).ownerStatus(any());
+        verify(dao, times(2)).findAccountStatus(any());
         assertThat(statusResult("failed")).isEqualTo(2);
-        verify(markers, never()).markCompleted(anyString(), anyString(), any());
+        verify(rowUpdateLockDao, never()).markCompleted(anyString(), anyString(), any());
     }
 
-    private TimedRow<KeyByOwnerAndServiceModel> statusRow(String ownerId, KeyOwnerStatus status, long timestamp) {
+    private RowWithWriteTimes<KeyByOwnerAndServiceModel> statusRow(String ownerId, KeyOwnerStatus status, long timestamp) {
         var model = KeyByOwnerAndServiceModel.builder().ownerType(KeyOwnerType.USER)
                 .ownerId(ownerId).ownerStatus(status).build();
-        return new TimedRow<>(model, timestamp, status == null ? Map.of() : Map.of("owner_status", timestamp));
+        return new RowWithWriteTimes<>(model, timestamp, status == null ? Map.of() : Map.of("owner_status", timestamp));
     }
 
     private void statusPage(KeyOwnerStatus status) {
-        when(dao.ownerPage(null, 500)).thenReturn(new Page<>(List.of(
+        when(dao.legacyKeyPage(null, 500)).thenReturn(new Page<>(List.of(
                 statusRow("owner", status, 123)), null));
-        when(dao.accountPage(null, 500)).thenReturn(new Page<>(List.of(), null));
+        when(dao.accountKeyPage(null, 500)).thenReturn(new Page<>(List.of(), null));
     }
 
     private OwnerStatusByAccountModel ownerStatus(KeyOwnerStatus status) {
@@ -588,13 +588,13 @@ class MultiTenantApiKeysMigrationTaskTest {
     }
 
     private double statusResult(String result) {
-        return registry.get("nvcf_api_keys_multi_tenant_migration_owner_status_total")
+        return meterRegistry.get("nvcf_api_keys_multi_tenant_migration_owner_status_total")
                 .tag("result", result).counter().count();
     }
 
     private void emptyPages() {
-        when(dao.ownerPage(null, 500)).thenReturn(new Page<>(List.of(), null));
-        when(dao.accountPage(null, 500)).thenReturn(new Page<>(List.of(), null));
+        when(dao.legacyKeyPage(null, 500)).thenReturn(new Page<>(List.of(), null));
+        when(dao.accountKeyPage(null, 500)).thenReturn(new Page<>(List.of(), null));
     }
 
     private KeyByOwnerAndAccountAndServiceModel accountModel() {
@@ -603,7 +603,7 @@ class MultiTenantApiKeysMigrationTaskTest {
     }
 
     private double result(String result) {
-        return registry.get("nvcf_api_keys_multi_tenant_migration_keys_total")
+        return meterRegistry.get("nvcf_api_keys_multi_tenant_migration_keys_total")
                 .tag("result", result).counter().count();
     }
 }

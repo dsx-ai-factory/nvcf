@@ -22,7 +22,7 @@ import com.nvidia.apikeys.config.MultiTenantApiKeysMigrationProperties;
 import com.nvidia.apikeys.config.NakProperties;
 import com.nvidia.apikeys.persistance.dao.MultiTenantApiKeysMigrationDao;
 import com.nvidia.apikeys.persistance.dao.MultiTenantApiKeysMigrationDao.Page;
-import com.nvidia.apikeys.persistance.dao.MultiTenantApiKeysMigrationDao.TimedRow;
+import com.nvidia.apikeys.persistance.dao.MultiTenantApiKeysMigrationDao.RowWithWriteTimes;
 import com.nvidia.apikeys.persistance.dao.RowUpdateLockDao;
 import com.nvidia.apikeys.persistance.models.KeyByOwnerAndAccountAndServiceModel;
 import com.nvidia.apikeys.persistance.models.KeyByOwnerAndServiceModel;
@@ -74,75 +74,79 @@ import org.springframework.stereotype.Service;
         requiresTables = {KeyModel.TABLE_NAME, KeyByOwnerAndServiceModel.TABLE_NAME, "row_update_lock", "lock"},
         description = "Copy legacy keys, credential NCA IDs and account-scoped owner statuses")
 public class MultiTenantApiKeysMigrationTask {
-    public static final String COMPLETION_MARKER_NAME = "multi_tenant_api_keys_migration";
-    public static final String COMPLETION_MARKER_RECORD = "completed";
+    public static final String COMPLETION_MARKER_TABLE_NAME = "multi_tenant_api_keys_migration";
+    public static final String COMPLETION_MARKER_RECORD_KEY = "completed";
     private static final String KEYS_METRIC = "nvcf_api_keys_multi_tenant_migration_keys_total";
     private static final String RUNS_METRIC = "nvcf_api_keys_multi_tenant_migration_runs_total";
     private static final String COMPLETED_METRIC = "nvcf_api_keys_multi_tenant_migration_completed";
     private static final String OWNER_STATUS_METRIC = "nvcf_api_keys_multi_tenant_migration_owner_status_total";
-    private static final Set<String> STATUS_RESULTS = Set.of("copied", "already_copied", "skipped", "retry", "failed");
-    private static final Set<String> RESULTS = Set.of("copied", "already_copied", "skipped", "unmapped",
+    private static final Set<String> OWNER_STATUS_RESULTS = Set.of("copied", "already_copied", "skipped", "retry", "failed");
+    private static final Set<String> KEY_RESULTS = Set.of("copied", "already_copied", "skipped", "unmapped",
             "conflict", "retry", "orphan", "failed");
     private static final Set<String> OUTCOMES = Set.of("clean", "changed", "failed", "interrupted");
 
     private final MultiTenantApiKeysMigrationDao dao;
-    private final RowUpdateLockDao markers;
-    private final NakProperties properties;
+    private final RowUpdateLockDao rowUpdateLockDao;
+    private final NakProperties nakProperties;
     private final MultiTenantApiKeysMigrationProperties migrationProperties;
-    private final ServicesService services;
-    private final EncryptedModelConverter<KeyByOwnerAndServiceModel, KeyByOwnerAndServiceVo> ownerConverter;
+    private final ServicesService servicesService;
+    private final EncryptedModelConverter<KeyByOwnerAndServiceModel, KeyByOwnerAndServiceVo> legacyKeyConverter;
     private final EncryptedModelConverter<KeyByOwnerAndAccountAndServiceModel,
-            KeyByOwnerAndAccountAndServiceVo> accountConverter;
-    private final MeterRegistry registry;
+            KeyByOwnerAndAccountAndServiceVo> accountKeyConverter;
+    private final MeterRegistry meterRegistry;
     private final OpenTelemetry openTelemetry;
     private final Clock clock;
-    private final AtomicInteger completed = new AtomicInteger();
+    private final AtomicInteger markerPresent = new AtomicInteger();
 
     @PostConstruct
     void initializeMetrics() {
-        RESULTS.forEach(result -> registry.counter(KEYS_METRIC, "result", result));
-        OUTCOMES.forEach(outcome -> registry.counter(RUNS_METRIC, "outcome", outcome));
-        STATUS_RESULTS.forEach(result -> registry.counter(OWNER_STATUS_METRIC, "result", result));
-        registry.gauge(COMPLETED_METRIC, completed);
-        completed.set(markers.isCompleted(COMPLETION_MARKER_NAME, COMPLETION_MARKER_RECORD) ? 1 : 0);
+        KEY_RESULTS.forEach(result -> meterRegistry.counter(KEYS_METRIC, "result", result));
+        OUTCOMES.forEach(outcome -> meterRegistry.counter(RUNS_METRIC, "outcome", outcome));
+        OWNER_STATUS_RESULTS.forEach(result -> meterRegistry.counter(OWNER_STATUS_METRIC, "result", result));
+        meterRegistry.gauge(COMPLETED_METRIC, markerPresent);
+        markerPresent.set(rowUpdateLockDao.isCompleted(COMPLETION_MARKER_TABLE_NAME, COMPLETION_MARKER_RECORD_KEY) ? 1 : 0);
     }
 
     public void run() {
         if (!migrationProperties.isEnabled()) {
             return;
         }
-        runUnchecked();
+        runMigration();
+    }
+
+    private String configuredNcaId() {
+        return nakProperties.getNcaId();
     }
 
     @VisibleForTesting
-    public void runUnchecked() {
+    public void runMigration() {
         var atMost = migrationProperties.getLockAtMostFor();
         var atLeast = migrationProperties.getLockAtLeastFor();
-        runUnchecked(new LockRenewal(() -> LockExtender.extendActiveLock(atMost, atLeast),
+        runMigration(new LockRenewal(() -> LockExtender.extendActiveLock(atMost, atLeast),
                 atMost.dividedBy(3), System::nanoTime));
     }
 
     @VisibleForTesting
-    void runUnchecked(Runnable renewLock) {
+    void runMigration(Runnable renewLock) {
         var span = openTelemetry.getTracer("com.nvidia.apikeys.migration")
                 .spanBuilder("apikeys.multi-tenant-migration.run").startSpan();
-        span.setAttribute("nvcf.org.id", properties.getNcaId());
-        var summary = new Summary();
+        span.setAttribute("nvcf.org.id", configuredNcaId());
+        var scanResult = new ScanResult();
         var outcome = "failed";
         try (var ignored = span.makeCurrent()) {
-            completed.set(markers.isCompleted(COMPLETION_MARKER_NAME, COMPLETION_MARKER_RECORD) ? 1 : 0);
-            scan(summary, renewLock);
-            if (summary.clean && completed.get() == 0) {
-                pause(migrationProperties.getSettleDelay(), renewLock);
-                scan(summary, renewLock);
-                if (summary.clean) {
-                    markers.markCompleted(COMPLETION_MARKER_NAME, COMPLETION_MARKER_RECORD, clock.instant());
-                    completed.set(markers.isCompleted(COMPLETION_MARKER_NAME, COMPLETION_MARKER_RECORD) ? 1 : 0);
+            markerPresent.set(rowUpdateLockDao.isCompleted(COMPLETION_MARKER_TABLE_NAME, COMPLETION_MARKER_RECORD_KEY) ? 1 : 0);
+            scan(scanResult, renewLock);
+            if (!scanResult.blocksCompletion && markerPresent.get() == 0) {
+                sleepRenewingLock(migrationProperties.getSettleDelay(), renewLock);
+                scan(scanResult, renewLock);
+                if (!scanResult.blocksCompletion) {
+                    rowUpdateLockDao.markCompleted(COMPLETION_MARKER_TABLE_NAME, COMPLETION_MARKER_RECORD_KEY, clock.instant());
+                    markerPresent.set(rowUpdateLockDao.isCompleted(COMPLETION_MARKER_TABLE_NAME, COMPLETION_MARKER_RECORD_KEY) ? 1 : 0);
                 }
             }
-            outcome = summary.counts.containsKey("failed") || summary.counts.containsKey("owner_status_failed")
-                    || summary.counts.containsKey("conflict")
-                    ? "failed" : summary.clean ? "clean" : "changed";
+            outcome = scanResult.resultCounts.containsKey("failed") || scanResult.resultCounts.containsKey("owner_status_failed")
+                    || scanResult.resultCounts.containsKey("conflict")
+                    ? "failed" : !scanResult.blocksCompletion ? "clean" : "changed";
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             outcome = "interrupted";
@@ -153,219 +157,225 @@ public class MultiTenantApiKeysMigrationTask {
                     .setStatus(StatusCode.ERROR, e.getClass().getSimpleName());
             log.atError().setCause(e).log("Multi-tenant API Keys migration failed");
         } finally {
-            registry.counter(RUNS_METRIC, "outcome", outcome).increment();
-            log.atInfo().addKeyValue("outcome", outcome).addKeyValue("results", summary.counts)
-                    .addKeyValue("completed", completed.get() == 1)
+            meterRegistry.counter(RUNS_METRIC, "outcome", outcome).increment();
+            log.atInfo().addKeyValue("outcome", outcome).addKeyValue("results", scanResult.resultCounts)
+                    .addKeyValue("completed", markerPresent.get() == 1)
                     .log("Multi-tenant API Keys migration run finished");
             span.end();
         }
     }
 
-    private void scan(Summary summary, Runnable renewLock) throws InterruptedException {
+    private void scan(ScanResult scanResult, Runnable renewLock) throws InterruptedException {
         var ownerStatusScan = new OwnerStatusScan();
-        pages(state -> dao.ownerPage(state, migrationProperties.getPageSize()),
-                row -> copy(row, summary, ownerStatusScan), renewLock);
-        pages(state -> dao.accountPage(state, migrationProperties.getPageSize()), row -> removeOrphan(row, summary), renewLock);
+        forEachRow(state -> dao.legacyKeyPage(state, migrationProperties.getPageSize()),
+                row -> migrateLegacyRow(row, scanResult, ownerStatusScan), renewLock);
+        forEachRow(state -> dao.accountKeyPage(state, migrationProperties.getPageSize()),
+                row -> removeIfOrphan(row, scanResult), renewLock);
     }
 
-    private void copy(TimedRow<KeyByOwnerAndServiceModel> source, Summary summary, OwnerStatusScan ownerStatusScan) {
-        var model = source.model();
+    private void migrateLegacyRow(RowWithWriteTimes<KeyByOwnerAndServiceModel> legacyRow, ScanResult scanResult,
+            OwnerStatusScan ownerStatusScan) {
+        var legacyModel = legacyRow.model();
         try {
-            if (StringUtils.isBlank(model.getKeyId())) {
-                copyOwnerStatus(source, properties.getNcaId(), summary, ownerStatusScan);
-                record(summary, "skipped", false);
+            if (StringUtils.isBlank(legacyModel.getKeyId())) {
+                copyOwnerStatus(legacyRow, configuredNcaId(), scanResult, ownerStatusScan);
+                recordKeyResult(scanResult, "skipped", false);
                 return;
             }
-            var key = ownerConverter.modelToVo(model);
-            if (StringUtils.isBlank(key.getKeyHash())) {
+            var legacyKey = legacyKeyConverter.modelToVo(legacyModel);
+            if (StringUtils.isBlank(legacyKey.getKeyHash())) {
                 throw new IllegalStateException("Key hash is missing from owner-index details");
             }
-            var credential = dao.credential(key.getKeyHash());
-            var ncaId = resolveNcaId(key, credential, summary);
-            if (ncaId.isEmpty()) {
+            var credentialRow = dao.findCredential(legacyKey.getKeyHash());
+            var keyAccountId = resolveKeyAccount(legacyKey, credentialRow, scanResult);
+            if (keyAccountId.isEmpty()) {
                 return;
             }
-            copyOwnerStatus(source, properties.getNcaId(), summary, ownerStatusScan);
-            copyKey(source, key, credential, ncaId.get(), summary);
+            copyOwnerStatus(legacyRow, configuredNcaId(), scanResult, ownerStatusScan);
+            copyKey(legacyRow, legacyKey, credentialRow, keyAccountId.get(), scanResult);
         } catch (RuntimeException e) {
             Span.current().recordException(e).setAttribute("error", true).setStatus(StatusCode.ERROR);
-            log.atError().addKeyValue("keyId", model.getKeyId()).setCause(e)
+            log.atError().addKeyValue("keyId", legacyModel.getKeyId()).setCause(e)
                     .log("Failed to copy account-index key");
-            record(summary, "failed", true);
+            recordKeyResult(scanResult, "failed", true);
         }
     }
 
-    private Optional<String> resolveNcaId(KeyByOwnerAndServiceVo key,
-            Optional<TimedRow<KeyModel>> credential, Summary summary) {
-        var assignments = Stream.of(key.getNcaId(), key.getNcaIdInDetails(),
-                        credential.map(row -> row.model().getNcaId()).orElse(null))
+    private Optional<String> resolveKeyAccount(KeyByOwnerAndServiceVo legacyKey,
+            Optional<RowWithWriteTimes<KeyModel>> credentialRow, ScanResult scanResult) {
+        var accountAssignments = Stream.of(legacyKey.getNcaId(), legacyKey.getNcaIdInDetails(),
+                        credentialRow.map(row -> row.model().getNcaId()).orElse(null))
                 .map(StringUtils::trimToNull).filter(StringUtils::isNotBlank)
                 .collect(Collectors.toSet());
-        if (assignments.size() > 1) {
-            log.atError().addKeyValue("keyId", key.getKeyId())
-                    .addKeyValue("ncaIds", assignments).log("Conflicting key NCA IDs block migration");
-            record(summary, "conflict", true);
+        if (accountAssignments.size() > 1) {
+            log.atError().addKeyValue("keyId", legacyKey.getKeyId())
+                    .addKeyValue("ncaIds", accountAssignments).log("Conflicting key NCA IDs block migration");
+            recordKeyResult(scanResult, "conflict", true);
             return Optional.empty();
         }
-        return Optional.of(assignments.stream().findFirst().orElse(properties.getNcaId()));
+        return Optional.of(accountAssignments.stream().findFirst().orElse(configuredNcaId()));
     }
 
-    private void copyKey(TimedRow<KeyByOwnerAndServiceModel> source, KeyByOwnerAndServiceVo key,
-            Optional<TimedRow<KeyModel>> credential, String ncaId, Summary summary) {
-        if (services.getServiceById(key.getIssuerServiceId()).isEmpty()) {
-            record(summary, "unmapped", false);
+    private void copyKey(RowWithWriteTimes<KeyByOwnerAndServiceModel> legacyRow, KeyByOwnerAndServiceVo legacyKey,
+            Optional<RowWithWriteTimes<KeyModel>> credentialRow, String keyAccountId, ScanResult scanResult) {
+        if (servicesService.getServiceById(legacyKey.getIssuerServiceId()).isEmpty()) {
+            recordKeyResult(scanResult, "unmapped", false);
         }
-        var target = new KeyByOwnerAndAccountAndServiceVo(key, ncaId).toBuilder()
-                .createdAt(key.getCreatedAt() == null ? null : key.getCreatedAt().truncatedTo(ChronoUnit.MILLIS))
-                .issuerServiceId(services.toCanonicalId(key.getIssuerServiceId()))
-                .audienceServiceIds(SetUtils.emptyIfNull(key.getAudienceServiceIds()).stream()
-                        .map(services::toCanonicalId).collect(Collectors.toSet()))
-                .ncaIdInDetails(StringUtils.isBlank(key.getNcaIdInDetails()) ? ncaId : key.getNcaIdInDetails())
+        var accountKey = new KeyByOwnerAndAccountAndServiceVo(legacyKey, keyAccountId).toBuilder()
+                .createdAt(legacyKey.getCreatedAt() == null ? null : legacyKey.getCreatedAt().truncatedTo(ChronoUnit.MILLIS))
+                .issuerServiceId(servicesService.toCanonicalId(legacyKey.getIssuerServiceId()))
+                .audienceServiceIds(SetUtils.emptyIfNull(legacyKey.getAudienceServiceIds()).stream()
+                        .map(servicesService::toCanonicalId).collect(Collectors.toSet()))
+                .ncaIdInDetails(StringUtils.isBlank(legacyKey.getNcaIdInDetails()) ? keyAccountId : legacyKey.getNcaIdInDetails())
                 .build();
-        var targetModel = accountConverter.voToModel(target);
-        var stored = dao.account(targetModel);
+        var accountKeyModel = accountKeyConverter.voToModel(accountKey);
+        var storedAccountKey = dao.findAccountKey(accountKeyModel);
         var changed = false;
-        if (stored.isEmpty() || !sameAccount(stored.get().model(), target)) {
-            dao.copy(targetModel, source);
+        if (storedAccountKey.isEmpty() || !accountKeyMatches(storedAccountKey.get().model(), accountKey)) {
+            dao.copyAccountKeyPerColumn(accountKeyModel, legacyRow);
             changed = true;
-            var written = dao.account(targetModel);
-            if (written.isEmpty() || !sameAccount(written.get().model(), target)) {
-                recordKeyRetry(targetModel, "Account-index copy verification failed", summary);
+            var writtenAccountKey = dao.findAccountKey(accountKeyModel);
+            if (writtenAccountKey.isEmpty() || !accountKeyMatches(writtenAccountKey.get().model(), accountKey)) {
+                recordKeyRetry(accountKeyModel, "Account-index copy verification failed", scanResult);
                 return;
             }
         }
-        if (credential.isPresent() && StringUtils.isBlank(credential.get().model().getNcaId())) {
-            var current = credential.get();
-            dao.setCredentialNcaId(key.getKeyHash(), ncaId, current.timestamp());
+        if (credentialRow.isPresent() && StringUtils.isBlank(credentialRow.get().model().getNcaId())) {
+            var storedCredentialRow = credentialRow.get();
+            dao.setCredentialNcaId(legacyKey.getKeyHash(), keyAccountId, storedCredentialRow.rowWriteTimeMicros());
             changed = true;
-            var written = dao.credential(key.getKeyHash());
-            if (written.isEmpty() || !ncaId.equals(written.get().model().getNcaId())) {
-                recordKeyRetry(targetModel, "Credential NCA ID backfill verification failed", summary);
+            var writtenCredentialRow = dao.findCredential(legacyKey.getKeyHash());
+            if (writtenCredentialRow.isEmpty() || !keyAccountId.equals(writtenCredentialRow.get().model().getNcaId())) {
+                recordKeyRetry(accountKeyModel, "Credential NCA ID backfill verification failed", scanResult);
                 return;
             }
         }
-        record(summary, changed ? "copied" : "already_copied", changed);
+        recordKeyResult(scanResult, changed ? "copied" : "already_copied", changed);
     }
 
-    private boolean sameAccount(KeyByOwnerAndAccountAndServiceModel model,
-            KeyByOwnerAndAccountAndServiceVo target) {
-        return accountConverter.modelToVo(model).equals(target);
+    private boolean accountKeyMatches(KeyByOwnerAndAccountAndServiceModel storedAccountKey,
+            KeyByOwnerAndAccountAndServiceVo accountKey) {
+        return accountKeyConverter.modelToVo(storedAccountKey).equals(accountKey);
     }
 
-    private void copyOwnerStatus(TimedRow<KeyByOwnerAndServiceModel> source, String ncaId, Summary summary,
-            OwnerStatusScan scan) {
-        var owner = source.model();
-        var timestamp = source.writeTimes().get(KeyByOwnerAndServiceModel.COLUMN_OWNER_STATUS);
-        var snapshot = new OwnerStatusSnapshot(ncaId, owner.getOwnerType(), owner.getOwnerId(),
-                owner.getOwnerStatus(), timestamp, owner.getOwnerStatusUpdatedAt());
-        if (snapshot.equals(scan.last)) {
+    private void copyOwnerStatus(RowWithWriteTimes<KeyByOwnerAndServiceModel> legacyRow, String ncaId, ScanResult scanResult,
+            OwnerStatusScan ownerStatusScan) {
+        var legacyModel = legacyRow.model();
+        var legacyStatusWriteTimeMicros = legacyRow.columnWriteTimes().get(KeyByOwnerAndServiceModel.COLUMN_OWNER_STATUS);
+        var snapshot = new OwnerStatusSnapshot(ncaId, legacyModel.getOwnerType(), legacyModel.getOwnerId(),
+                legacyModel.getOwnerStatus(), legacyStatusWriteTimeMicros, legacyModel.getOwnerStatusUpdatedAt());
+        if (snapshot.equals(ownerStatusScan.last)) {
             return;
         }
-        scan.last = snapshot;
+        ownerStatusScan.last = snapshot;
         try {
-            if (owner.getOwnerStatus() == null) {
-                recordOwnerStatus(summary, "skipped", false);
+            if (legacyModel.getOwnerStatus() == null) {
+                recordOwnerStatusResult(scanResult, "skipped", false);
                 return;
             }
-            if (timestamp == null) {
+            if (legacyStatusWriteTimeMicros == null) {
                 throw new IllegalStateException("Legacy owner status write timestamp is missing");
             }
-            var updatedAt = owner.getOwnerStatusUpdatedAt();
+            var updatedAt = legacyModel.getOwnerStatusUpdatedAt();
             if (updatedAt == null) {
-                updatedAt = Instant.ofEpochMilli(Math.floorDiv(timestamp, 1000));
+                updatedAt = Instant.ofEpochMilli(Math.floorDiv(legacyStatusWriteTimeMicros, 1000));
             }
-            var target = OwnerStatusByAccountModel.builder()
-                    .ncaId(ncaId).ownerType(owner.getOwnerType()).ownerId(owner.getOwnerId())
-                    .ownerStatus(owner.getOwnerStatus()).createdAt(updatedAt).updatedAt(updatedAt).build();
-            var stored = dao.ownerStatus(target);
-            if (stored.filter(row -> statusCopied(row, target, timestamp)).isPresent()) {
-                recordOwnerStatus(summary, "already_copied", false);
+            var accountStatus = OwnerStatusByAccountModel.builder()
+                    .ncaId(ncaId).ownerType(legacyModel.getOwnerType()).ownerId(legacyModel.getOwnerId())
+                    .ownerStatus(legacyModel.getOwnerStatus()).createdAt(updatedAt).updatedAt(updatedAt).build();
+            var storedAccountStatus = dao.findAccountStatus(accountStatus);
+            if (storedAccountStatus.filter(row -> accountStatusIsCurrent(row, accountStatus, legacyStatusWriteTimeMicros))
+                    .isPresent()) {
+                recordOwnerStatusResult(scanResult, "already_copied", false);
                 return;
             }
-            dao.copyOwnerStatus(target, timestamp);
-            if (dao.ownerStatus(target).filter(row -> statusCopied(row, target, timestamp)).isEmpty()) {
-                log.atWarn().addKeyValue("ownerType", owner.getOwnerType()).addKeyValue("ownerId", owner.getOwnerId())
-                        .addKeyValue("keyId", owner.getKeyId()).addKeyValue("ncaId", ncaId)
+            dao.insertAccountStatusAt(accountStatus, legacyStatusWriteTimeMicros);
+            if (dao.findAccountStatus(accountStatus)
+                    .filter(row -> accountStatusIsCurrent(row, accountStatus, legacyStatusWriteTimeMicros)).isEmpty()) {
+                log.atWarn().addKeyValue("ownerType", legacyModel.getOwnerType()).addKeyValue("ownerId", legacyModel.getOwnerId())
+                        .addKeyValue("keyId", legacyModel.getKeyId()).addKeyValue("ncaId", ncaId)
                         .log("Owner-status copy verification failed; migration will retry: "
                                         + "ownerType=\"{}\" ownerId=\"{}\" keyId=\"{}\" ncaId=\"{}\"",
-                                owner.getOwnerType(), owner.getOwnerId(), owner.getKeyId(), ncaId);
-                recordOwnerStatus(summary, "retry", true);
+                                legacyModel.getOwnerType(), legacyModel.getOwnerId(), legacyModel.getKeyId(), ncaId);
+                recordOwnerStatusResult(scanResult, "retry", true);
                 return;
             }
-            recordOwnerStatus(summary, "copied", true);
+            recordOwnerStatusResult(scanResult, "copied", true);
         } catch (RuntimeException e) {
             Span.current().recordException(e).setAttribute("error", true).setStatus(StatusCode.ERROR);
-            log.atError().addKeyValue("ownerType", owner.getOwnerType()).addKeyValue("ownerId", owner.getOwnerId())
+            log.atError().addKeyValue("ownerType", legacyModel.getOwnerType()).addKeyValue("ownerId", legacyModel.getOwnerId())
                     .addKeyValue("ncaId", ncaId).setCause(e).log("Failed to copy account-scoped owner status");
-            recordOwnerStatus(summary, "failed", true);
+            recordOwnerStatusResult(scanResult, "failed", true);
         }
     }
 
-    private boolean statusCopied(TimedRow<OwnerStatusByAccountModel> stored,
-            OwnerStatusByAccountModel source, long timestamp) {
-        return stored.model().getOwnerStatus() != null && (stored.timestamp() > timestamp
-                || (stored.timestamp() == timestamp && stored.model().getOwnerStatus() == source.getOwnerStatus()));
+    private boolean accountStatusIsCurrent(RowWithWriteTimes<OwnerStatusByAccountModel> storedAccountStatus,
+            OwnerStatusByAccountModel accountStatus, long legacyStatusWriteTimeMicros) {
+        return storedAccountStatus.model().getOwnerStatus() != null
+                && (storedAccountStatus.rowWriteTimeMicros() > legacyStatusWriteTimeMicros
+                || (storedAccountStatus.rowWriteTimeMicros() == legacyStatusWriteTimeMicros
+                && storedAccountStatus.model().getOwnerStatus() == accountStatus.getOwnerStatus()));
     }
 
-    private void recordOwnerStatus(Summary summary, String result, boolean dirty) {
-        registry.counter(OWNER_STATUS_METRIC, "result", result).increment();
-        summary.counts.merge("owner_status_" + result, 1L, Long::sum);
-        summary.clean &= !dirty;
+    private void recordOwnerStatusResult(ScanResult scanResult, String result, boolean blocksCompletion) {
+        meterRegistry.counter(OWNER_STATUS_METRIC, "result", result).increment();
+        scanResult.resultCounts.merge("owner_status_" + result, 1L, Long::sum);
+        scanResult.blocksCompletion |= blocksCompletion;
     }
 
-    private void removeOrphan(TimedRow<KeyByOwnerAndAccountAndServiceModel> row, Summary summary) {
-        var key = row.model();
+    private void removeIfOrphan(RowWithWriteTimes<KeyByOwnerAndAccountAndServiceModel> accountKeyRow, ScanResult scanResult) {
+        var accountKey = accountKeyRow.model();
         try {
-            var issuers = services.storedServiceIds(key.getIssuerServiceId());
-            if (dao.ownerExists(key, issuers)) {
+            var legacyIssuerIds = servicesService.storedServiceIds(accountKey.getIssuerServiceId());
+            if (dao.legacyKeyExists(accountKey, legacyIssuerIds)) {
                 return;
             }
-            var oldestAllowed = clock.instant().minus(migrationProperties.getOrphanMinAge()).toEpochMilli() * 1000;
-            if (row.timestamp() > oldestAllowed) {
-                recordKeyRetry(key, "Account-index orphan is younger than the minimum age", summary);
+            var orphanCutoffMicros = clock.instant().minus(migrationProperties.getOrphanMinAge()).toEpochMilli() * 1000;
+            if (accountKeyRow.rowWriteTimeMicros() > orphanCutoffMicros) {
+                recordKeyRetry(accountKey, "Account-index orphan is younger than the minimum age", scanResult);
                 return;
             }
-            if (dao.ownerExists(key, issuers)) {
-                recordKeyRetry(key, "Legacy key reappeared during orphan verification", summary);
+            if (dao.legacyKeyExists(accountKey, legacyIssuerIds)) {
+                recordKeyRetry(accountKey, "Legacy key reappeared during orphan verification", scanResult);
                 return;
             }
-            dao.deleteOrphan(key, Math.addExact(row.timestamp(), 1));
-            if (dao.account(key).isPresent()) {
-                recordKeyRetry(key, "Account-index orphan deletion verification failed", summary);
+            dao.deleteAccountKeyAt(accountKey, Math.addExact(accountKeyRow.rowWriteTimeMicros(), 1));
+            if (dao.findAccountKey(accountKey).isPresent()) {
+                recordKeyRetry(accountKey, "Account-index orphan deletion verification failed", scanResult);
                 return;
             }
-            record(summary, "orphan", true);
+            recordKeyResult(scanResult, "orphan", true);
         } catch (RuntimeException e) {
             Span.current().recordException(e).setAttribute("error", true).setStatus(StatusCode.ERROR);
-            log.atError().addKeyValue("keyId", key.getKeyId()).addKeyValue("ncaId", key.getNcaId())
+            log.atError().addKeyValue("keyId", accountKey.getKeyId()).addKeyValue("ncaId", accountKey.getNcaId())
                     .setCause(e).log("Failed to check account-index orphan");
-            record(summary, "failed", true);
+            recordKeyResult(scanResult, "failed", true);
         }
     }
 
-    private <T> void pages(Function<ByteBuffer, Page<T>> fetch,
-            Consumer<TimedRow<T>> process, Runnable renewLock) throws InterruptedException {
-        ByteBuffer cursor = null;
+    private <T> void forEachRow(Function<ByteBuffer, Page<T>> fetchPage,
+            Consumer<RowWithWriteTimes<T>> processRow, Runnable renewLock) throws InterruptedException {
+        ByteBuffer pagingState = null;
         do {
             renewLock.run();
-            var state = cursor;
-            var page = fetch(() -> fetch.apply(state), renewLock);
+            var currentPagingState = pagingState;
+            var page = fetchPageWithRetry(() -> fetchPage.apply(currentPagingState), renewLock);
             for (var row : page.rows()) {
                 renewLock.run();
-                process.accept(row);
+                processRow.accept(row);
             }
             renewLock.run();
-            cursor = page.nextPage();
-            pause(migrationProperties.getBatchDelay(), renewLock);
-        } while (cursor != null);
+            pagingState = page.nextPagingState();
+            sleepRenewingLock(migrationProperties.getBatchDelay(), renewLock);
+        } while (pagingState != null);
     }
 
-    private <T> Page<T> fetch(Supplier<Page<T>> fetch, Runnable renewLock) {
+    private <T> Page<T> fetchPageWithRetry(Supplier<Page<T>> fetchPage, Runnable renewLock) {
         RuntimeException failure = null;
         for (var attempt = 0; attempt < migrationProperties.getPageFetchAttempts(); attempt++) {
             renewLock.run();
             try {
-                return fetch.get();
+                return fetchPage.get();
             } catch (RuntimeException e) {
                 failure = e;
             }
@@ -373,7 +383,7 @@ public class MultiTenantApiKeysMigrationTask {
         throw failure;
     }
 
-    private void pause(Duration delay, Runnable renewLock) throws InterruptedException {
+    private void sleepRenewingLock(Duration delay, Runnable renewLock) throws InterruptedException {
         var remaining = delay.toMillis();
         var chunk = Math.max(1, Math.min(30_000, migrationProperties.getLockAtMostFor().toMillis() / 3));
         while (remaining > 0) {
@@ -384,33 +394,33 @@ public class MultiTenantApiKeysMigrationTask {
         }
     }
 
-    private void recordKeyRetry(KeyByOwnerAndAccountAndServiceModel key, String reason, Summary summary) {
-        log.atWarn().addKeyValue("keyId", key.getKeyId()).addKeyValue("ncaId", key.getNcaId())
-                .addKeyValue("ownerType", key.getOwnerType()).addKeyValue("ownerId", key.getOwnerId())
-                .addKeyValue("issuerServiceId", key.getIssuerServiceId()).addKeyValue("reason", reason)
+    private void recordKeyRetry(KeyByOwnerAndAccountAndServiceModel accountKey, String reason, ScanResult scanResult) {
+        log.atWarn().addKeyValue("keyId", accountKey.getKeyId()).addKeyValue("ncaId", accountKey.getNcaId())
+                .addKeyValue("ownerType", accountKey.getOwnerType()).addKeyValue("ownerId", accountKey.getOwnerId())
+                .addKeyValue("issuerServiceId", accountKey.getIssuerServiceId()).addKeyValue("reason", reason)
                 .log("Multi-tenant API Keys migration will retry key: keyId=\"{}\" ncaId=\"{}\" "
                                 + "ownerType=\"{}\" ownerId=\"{}\" issuerServiceId=\"{}\" reason=\"{}\"",
-                        key.getKeyId(), key.getNcaId(), key.getOwnerType(), key.getOwnerId(),
-                        key.getIssuerServiceId(), reason);
-        record(summary, "retry", true);
+                        accountKey.getKeyId(), accountKey.getNcaId(), accountKey.getOwnerType(), accountKey.getOwnerId(),
+                        accountKey.getIssuerServiceId(), reason);
+        recordKeyResult(scanResult, "retry", true);
     }
 
-    private void record(Summary summary, String result, boolean dirty) {
-        registry.counter(KEYS_METRIC, "result", result).increment();
-        summary.counts.merge(result, 1L, Long::sum);
-        summary.clean &= !dirty;
+    private void recordKeyResult(ScanResult scanResult, String result, boolean blocksCompletion) {
+        meterRegistry.counter(KEYS_METRIC, "result", result).increment();
+        scanResult.resultCounts.merge(result, 1L, Long::sum);
+        scanResult.blocksCompletion |= blocksCompletion;
     }
 
     private record OwnerStatusSnapshot(String ncaId, KeyOwnerType ownerType, String ownerId,
-            KeyOwnerStatus status, Long timestamp, Instant updatedAt) { }
+            KeyOwnerStatus status, Long legacyStatusWriteTimeMicros, Instant updatedAt) { }
 
     private static class OwnerStatusScan {
         private OwnerStatusSnapshot last;
     }
 
-    private static class Summary {
-        private final Map<String, Long> counts = new HashMap<>();
-        private boolean clean = true;
+    private static class ScanResult {
+        private final Map<String, Long> resultCounts = new HashMap<>();
+        private boolean blocksCompletion;
     }
 
     static final class LockRenewal implements Runnable {

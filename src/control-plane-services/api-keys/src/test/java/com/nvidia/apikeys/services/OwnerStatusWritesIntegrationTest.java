@@ -22,8 +22,8 @@ import static com.nvidia.apikeys.TestData.CREATE_KEY_REQUEST_VO;
 import static com.nvidia.apikeys.TestData.KEY_OWNER_VO_1;
 import static com.nvidia.apikeys.TestData.KEY_VO_1;
 import static com.nvidia.apikeys.TestData.TEST_TIME;
-import static com.nvidia.apikeys.scheduler.MultiTenantApiKeysMigrationTask.COMPLETION_MARKER_NAME;
-import static com.nvidia.apikeys.scheduler.MultiTenantApiKeysMigrationTask.COMPLETION_MARKER_RECORD;
+import static com.nvidia.apikeys.scheduler.MultiTenantApiKeysMigrationTask.COMPLETION_MARKER_TABLE_NAME;
+import static com.nvidia.apikeys.scheduler.MultiTenantApiKeysMigrationTask.COMPLETION_MARKER_RECORD_KEY;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import com.datastax.oss.driver.api.core.CqlSession;
@@ -90,7 +90,7 @@ class OwnerStatusWritesIntegrationTest {
     @ValueSource(booleans = {false, true})
     void v1KeyCreateKeepsStatusInConfiguredAccountWhenKeyBelongsToAnotherAccount(boolean completed) {
         if (completed) {
-            markers.markCompleted(COMPLETION_MARKER_NAME, COMPLETION_MARKER_RECORD, TEST_TIME);
+            markers.markCompleted(COMPLETION_MARKER_TABLE_NAME, COMPLETION_MARKER_RECORD_KEY, TEST_TIME);
         }
         var key = KEY_VO_1.toBuilder().ncaId("other-account").ncaIdInDetails("other-account").build();
         var owner = KEY_OWNER_VO_1.toBuilder().ownerStatus(KeyOwnerStatus.SUSPENDED).build();

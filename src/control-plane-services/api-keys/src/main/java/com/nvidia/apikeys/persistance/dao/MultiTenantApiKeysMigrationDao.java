@@ -51,21 +51,22 @@ import org.springframework.util.Assert;
 @Service
 @RequiredArgsConstructor
 public class MultiTenantApiKeysMigrationDao {
+    private static final String WRITE_TIME_ALIAS_PREFIX = "wt_";
     private final CassandraTemplate template;
     private final CqlSession session;
-    private final KeyByOwnerAndServiceRepository ownerRepository;
-    private final KeyByOwnerAndAccountAndServiceRepository accountRepository;
-    private final KeyRepository keyRepository;
+    private final KeyByOwnerAndServiceRepository legacyKeyRepository;
+    private final KeyByOwnerAndAccountAndServiceRepository accountKeyRepository;
+    private final KeyRepository credentialRepository;
     private final OpenTelemetry openTelemetry;
 
-    public record TimedRow<T>(T model, long timestamp, Map<String, Long> writeTimes) {
-        public TimedRow(T model, long timestamp) {
-            this(model, timestamp, Map.of());
+    public record RowWithWriteTimes<T>(T model, long rowWriteTimeMicros, Map<String, Long> columnWriteTimes) {
+        public RowWithWriteTimes(T model, long rowWriteTimeMicros) {
+            this(model, rowWriteTimeMicros, Map.of());
         }
     }
-    public record Page<T>(List<TimedRow<T>> rows, ByteBuffer nextPage) { }
+    public record Page<T>(List<RowWithWriteTimes<T>> rows, ByteBuffer nextPagingState) { }
 
-    public Page<KeyByOwnerAndServiceModel> ownerPage(ByteBuffer pagingState, int pageSize) {
+    public Page<KeyByOwnerAndServiceModel> legacyKeyPage(ByteBuffer pagingState, int pageSize) {
         return page("SELECT " + KeyByOwnerAndServiceModel.COLUMN_OWNER_TYPE
                         + ", " + KeyByOwnerAndServiceModel.COLUMN_OWNER_ID
                         + ", " + KeyByOwnerAndServiceModel.COLUMN_ISSUER_SERVICE_ID
@@ -77,23 +78,23 @@ public class MultiTenantApiKeysMigrationDao {
                         + ", " + KeyByOwnerAndServiceModel.COLUMN_DELETES_AT
                         + ", " + KeyByOwnerAndServiceModel.COLUMN_KEY_STATUS
                         + ", " + KeyByOwnerAndServiceModel.COLUMN_KEY_DETAILS
-                        + ", WRITETIME(" + KeyByOwnerAndServiceModel.COLUMN_OWNER_STATUS + ") AS wt_"
+                        + ", WRITETIME(" + KeyByOwnerAndServiceModel.COLUMN_OWNER_STATUS + ") AS " + WRITE_TIME_ALIAS_PREFIX
                         + KeyByOwnerAndServiceModel.COLUMN_OWNER_STATUS
-                        + ", WRITETIME(" + KeyByOwnerAndServiceModel.COLUMN_NCA_ID + ") AS wt_"
+                        + ", WRITETIME(" + KeyByOwnerAndServiceModel.COLUMN_NCA_ID + ") AS " + WRITE_TIME_ALIAS_PREFIX
                         + KeyByOwnerAndServiceModel.COLUMN_NCA_ID
-                        + ", WRITETIME(" + KeyByOwnerAndServiceModel.COLUMN_EXPIRES_AT + ") AS wt_"
+                        + ", WRITETIME(" + KeyByOwnerAndServiceModel.COLUMN_EXPIRES_AT + ") AS " + WRITE_TIME_ALIAS_PREFIX
                         + KeyByOwnerAndServiceModel.COLUMN_EXPIRES_AT
-                        + ", WRITETIME(" + KeyByOwnerAndServiceModel.COLUMN_DELETES_AT + ") AS wt_"
+                        + ", WRITETIME(" + KeyByOwnerAndServiceModel.COLUMN_DELETES_AT + ") AS " + WRITE_TIME_ALIAS_PREFIX
                         + KeyByOwnerAndServiceModel.COLUMN_DELETES_AT
-                        + ", WRITETIME(" + KeyByOwnerAndServiceModel.COLUMN_KEY_STATUS + ") AS wt_"
+                        + ", WRITETIME(" + KeyByOwnerAndServiceModel.COLUMN_KEY_STATUS + ") AS " + WRITE_TIME_ALIAS_PREFIX
                         + KeyByOwnerAndServiceModel.COLUMN_KEY_STATUS
-                        + ", WRITETIME(" + KeyByOwnerAndServiceModel.COLUMN_KEY_DETAILS + ") AS wt_"
+                        + ", WRITETIME(" + KeyByOwnerAndServiceModel.COLUMN_KEY_DETAILS + ") AS " + WRITE_TIME_ALIAS_PREFIX
                         + KeyByOwnerAndServiceModel.COLUMN_KEY_DETAILS
                         + " FROM " + KeyByOwnerAndServiceModel.TABLE_NAME,
                 pagingState, pageSize, KeyByOwnerAndServiceModel.class);
     }
 
-    public Page<KeyByOwnerAndAccountAndServiceModel> accountPage(ByteBuffer pagingState, int pageSize) {
+    public Page<KeyByOwnerAndAccountAndServiceModel> accountKeyPage(ByteBuffer pagingState, int pageSize) {
         return page("SELECT " + KeyByOwnerAndAccountAndServiceModel.COLUMN_NCA_ID
                         + ", " + KeyByOwnerAndAccountAndServiceModel.COLUMN_OWNER_TYPE
                         + ", " + KeyByOwnerAndAccountAndServiceModel.COLUMN_OWNER_ID
@@ -104,112 +105,113 @@ public class MultiTenantApiKeysMigrationDao {
                         + ", " + KeyByOwnerAndAccountAndServiceModel.COLUMN_EXPIRES_AT
                         + ", " + KeyByOwnerAndAccountAndServiceModel.COLUMN_DELETES_AT
                         + ", " + KeyByOwnerAndAccountAndServiceModel.COLUMN_KEY_DETAILS
-                        + ", WRITETIME(" + KeyByOwnerAndAccountAndServiceModel.COLUMN_KEY_STATUS + ") AS wt_"
+                        + ", WRITETIME(" + KeyByOwnerAndAccountAndServiceModel.COLUMN_KEY_STATUS + ") AS " + WRITE_TIME_ALIAS_PREFIX
                         + KeyByOwnerAndAccountAndServiceModel.COLUMN_KEY_STATUS
-                        + ", WRITETIME(" + KeyByOwnerAndAccountAndServiceModel.COLUMN_CREATED_AT + ") AS wt_"
+                        + ", WRITETIME(" + KeyByOwnerAndAccountAndServiceModel.COLUMN_CREATED_AT + ") AS " + WRITE_TIME_ALIAS_PREFIX
                         + KeyByOwnerAndAccountAndServiceModel.COLUMN_CREATED_AT
-                        + ", WRITETIME(" + KeyByOwnerAndAccountAndServiceModel.COLUMN_EXPIRES_AT + ") AS wt_"
+                        + ", WRITETIME(" + KeyByOwnerAndAccountAndServiceModel.COLUMN_EXPIRES_AT + ") AS " + WRITE_TIME_ALIAS_PREFIX
                         + KeyByOwnerAndAccountAndServiceModel.COLUMN_EXPIRES_AT
-                        + ", WRITETIME(" + KeyByOwnerAndAccountAndServiceModel.COLUMN_DELETES_AT + ") AS wt_"
+                        + ", WRITETIME(" + KeyByOwnerAndAccountAndServiceModel.COLUMN_DELETES_AT + ") AS " + WRITE_TIME_ALIAS_PREFIX
                         + KeyByOwnerAndAccountAndServiceModel.COLUMN_DELETES_AT
-                        + ", WRITETIME(" + KeyByOwnerAndAccountAndServiceModel.COLUMN_KEY_DETAILS + ") AS wt_"
+                        + ", WRITETIME(" + KeyByOwnerAndAccountAndServiceModel.COLUMN_KEY_DETAILS + ") AS " + WRITE_TIME_ALIAS_PREFIX
                         + KeyByOwnerAndAccountAndServiceModel.COLUMN_KEY_DETAILS
                         + " FROM " + KeyByOwnerAndAccountAndServiceModel.TABLE_NAME,
                 pagingState, pageSize, KeyByOwnerAndAccountAndServiceModel.class);
     }
 
-    public Optional<TimedRow<KeyModel>> credential(String hash) {
-        return Optional.ofNullable(traced("read-row", () -> keyRepository.findMigrationRow(hash).one()))
-                .map(row -> map(row, KeyModel.class));
+    public Optional<RowWithWriteTimes<KeyModel>> findCredential(String hash) {
+        return Optional.ofNullable(traced("read-row", () -> credentialRepository.findMigrationRow(hash).one()))
+                .map(row -> toRowWithWriteTimes(row, KeyModel.class));
     }
 
-    public Optional<TimedRow<KeyByOwnerAndAccountAndServiceModel>> account(
-            KeyByOwnerAndAccountAndServiceModel key) {
-        return Optional.ofNullable(traced("read-row", () -> accountRepository.findMigrationRow(
-                        key.getNcaId(), key.getOwnerType(), key.getOwnerId(),
-                        key.getIssuerServiceId(), key.getKeyId()).one()))
-                .map(row -> map(row, KeyByOwnerAndAccountAndServiceModel.class));
+    public Optional<RowWithWriteTimes<KeyByOwnerAndAccountAndServiceModel>> findAccountKey(
+            KeyByOwnerAndAccountAndServiceModel accountKey) {
+        return Optional.ofNullable(traced("read-row", () -> accountKeyRepository.findMigrationRow(
+                        accountKey.getNcaId(), accountKey.getOwnerType(), accountKey.getOwnerId(),
+                        accountKey.getIssuerServiceId(), accountKey.getKeyId()).one()))
+                .map(row -> toRowWithWriteTimes(row, KeyByOwnerAndAccountAndServiceModel.class));
     }
 
-    public boolean ownerExists(KeyByOwnerAndAccountAndServiceModel key, Set<String> issuerIds) {
+    public boolean legacyKeyExists(KeyByOwnerAndAccountAndServiceModel accountKey, Set<String> issuerIds) {
         for (var issuer : issuerIds) {
-            if (traced("read-row", () -> ownerRepository.findByOwnerTypeAndOwnerIdAndIssuerServiceIdAndKeyId(
-                    key.getOwnerType(), key.getOwnerId(), issuer, key.getKeyId())).isPresent()) {
+            if (traced("read-row", () -> legacyKeyRepository.findByOwnerTypeAndOwnerIdAndIssuerServiceIdAndKeyId(
+                    accountKey.getOwnerType(), accountKey.getOwnerId(), issuer, accountKey.getKeyId())).isPresent()) {
                 return true;
             }
         }
         return false;
     }
 
-    public void copy(KeyByOwnerAndAccountAndServiceModel model, long timestamp) {
-        traced("copy-account", () -> template.insert(model,
-                InsertOptions.builder().timestamp(timestamp).withInsertNulls(false).idempotent(true).build()));
+    public void insertAccountKeyAt(KeyByOwnerAndAccountAndServiceModel accountKey, long rowWriteTimeMicros) {
+        traced("copy-account", () -> template.insert(accountKey,
+                InsertOptions.builder().timestamp(rowWriteTimeMicros).withInsertNulls(false).idempotent(true).build()));
     }
 
-    public void copy(KeyByOwnerAndAccountAndServiceModel model, TimedRow<KeyByOwnerAndServiceModel> source) {
+    public void copyAccountKeyPerColumn(KeyByOwnerAndAccountAndServiceModel accountKey,
+            RowWithWriteTimes<KeyByOwnerAndServiceModel> legacyRow) {
         var writes = new LinkedHashMap<Long, KeyByOwnerAndAccountAndServiceModel>();
-        var times = source.writeTimes();
-        var detailsTime = times.get(KeyByOwnerAndServiceModel.COLUMN_KEY_DETAILS);
-        Assert.notNull(detailsTime, "Source key details must have a write timestamp");
+        var columnWriteTimes = legacyRow.columnWriteTimes();
+        var detailsWriteTimeMicros = columnWriteTimes.get(KeyByOwnerAndServiceModel.COLUMN_KEY_DETAILS);
+        Assert.notNull(detailsWriteTimeMicros, "Source key details must have a write timestamp");
         // Write decryptable details first so an interrupted copy can be repaired on the next scan.
-        var details = copyAt(writes, model, detailsTime);
-        details.setKeyDetails(model.getKeyDetails());
-        details.setCreatedAt(model.getCreatedAt());
-        if (times.containsKey(KeyByOwnerAndServiceModel.COLUMN_KEY_STATUS)) {
-            copyAt(writes, model, times.get(KeyByOwnerAndServiceModel.COLUMN_KEY_STATUS))
-                    .setKeyStatus(model.getKeyStatus());
+        var details = partialRowAt(writes, accountKey, detailsWriteTimeMicros);
+        details.setKeyDetails(accountKey.getKeyDetails());
+        details.setCreatedAt(accountKey.getCreatedAt());
+        if (columnWriteTimes.containsKey(KeyByOwnerAndServiceModel.COLUMN_KEY_STATUS)) {
+            partialRowAt(writes, accountKey, columnWriteTimes.get(KeyByOwnerAndServiceModel.COLUMN_KEY_STATUS))
+                    .setKeyStatus(accountKey.getKeyStatus());
         }
-        if (times.containsKey(KeyByOwnerAndServiceModel.COLUMN_EXPIRES_AT)) {
-            copyAt(writes, model, times.get(KeyByOwnerAndServiceModel.COLUMN_EXPIRES_AT))
-                    .setExpiresAt(model.getExpiresAt());
+        if (columnWriteTimes.containsKey(KeyByOwnerAndServiceModel.COLUMN_EXPIRES_AT)) {
+            partialRowAt(writes, accountKey, columnWriteTimes.get(KeyByOwnerAndServiceModel.COLUMN_EXPIRES_AT))
+                    .setExpiresAt(accountKey.getExpiresAt());
         }
-        if (times.containsKey(KeyByOwnerAndServiceModel.COLUMN_DELETES_AT)) {
-            copyAt(writes, model, times.get(KeyByOwnerAndServiceModel.COLUMN_DELETES_AT))
-                    .setDeletesAt(model.getDeletesAt());
+        if (columnWriteTimes.containsKey(KeyByOwnerAndServiceModel.COLUMN_DELETES_AT)) {
+            partialRowAt(writes, accountKey, columnWriteTimes.get(KeyByOwnerAndServiceModel.COLUMN_DELETES_AT))
+                    .setDeletesAt(accountKey.getDeletesAt());
         }
         // Unset fields stay absent; never fabricate a timestamp for a null source cell.
-        writes.forEach((timestamp, partial) -> copy(partial, timestamp));
+        writes.forEach((rowWriteTimeMicros, partial) -> insertAccountKeyAt(partial, rowWriteTimeMicros));
     }
 
-    private KeyByOwnerAndAccountAndServiceModel copyAt(
+    private KeyByOwnerAndAccountAndServiceModel partialRowAt(
             Map<Long, KeyByOwnerAndAccountAndServiceModel> writes,
-            KeyByOwnerAndAccountAndServiceModel key, long timestamp) {
-        return writes.computeIfAbsent(timestamp, ignored -> KeyByOwnerAndAccountAndServiceModel.builder()
-                .ncaId(key.getNcaId()).ownerType(key.getOwnerType()).ownerId(key.getOwnerId())
-                .issuerServiceId(key.getIssuerServiceId()).keyId(key.getKeyId()).build());
+            KeyByOwnerAndAccountAndServiceModel accountKey, long rowWriteTimeMicros) {
+        return writes.computeIfAbsent(rowWriteTimeMicros, ignored -> KeyByOwnerAndAccountAndServiceModel.builder()
+                .ncaId(accountKey.getNcaId()).ownerType(accountKey.getOwnerType()).ownerId(accountKey.getOwnerId())
+                .issuerServiceId(accountKey.getIssuerServiceId()).keyId(accountKey.getKeyId()).build());
     }
 
-    public void deleteOrphan(KeyByOwnerAndAccountAndServiceModel model, long timestamp) {
-        traced("delete-orphan", () -> template.delete(model,
-                DeleteOptions.builder().timestamp(timestamp).idempotent(true).build()));
+    public void deleteAccountKeyAt(KeyByOwnerAndAccountAndServiceModel accountKey, long rowWriteTimeMicros) {
+        traced("delete-orphan", () -> template.delete(accountKey,
+                DeleteOptions.builder().timestamp(rowWriteTimeMicros).idempotent(true).build()));
     }
 
-    public void setCredentialNcaId(String hash, String ncaId, long timestamp) {
-        traced("assign-nca", () -> keyRepository.setNcaIdAtTimestamp(hash, ncaId, timestamp));
+    public void setCredentialNcaId(String hash, String ncaId, long rowWriteTimeMicros) {
+        traced("assign-nca", () -> credentialRepository.setNcaIdAtTimestamp(hash, ncaId, rowWriteTimeMicros));
     }
 
-    public Optional<TimedRow<OwnerStatusByAccountModel>> ownerStatus(OwnerStatusByAccountModel model) {
+    public Optional<RowWithWriteTimes<OwnerStatusByAccountModel>> findAccountStatus(OwnerStatusByAccountModel accountStatus) {
         var query = SimpleStatement.builder("SELECT " + OwnerStatusByAccountModel.COLUMN_NCA_ID
                         + ", " + OwnerStatusByAccountModel.COLUMN_OWNER_TYPE
                         + ", " + OwnerStatusByAccountModel.COLUMN_OWNER_ID
                         + ", " + OwnerStatusByAccountModel.COLUMN_OWNER_STATUS
                         + ", " + OwnerStatusByAccountModel.COLUMN_CREATED_AT
                         + ", " + OwnerStatusByAccountModel.COLUMN_UPDATED_AT
-                        + ", WRITETIME(" + OwnerStatusByAccountModel.COLUMN_OWNER_STATUS + ") AS wt_"
+                        + ", WRITETIME(" + OwnerStatusByAccountModel.COLUMN_OWNER_STATUS + ") AS " + WRITE_TIME_ALIAS_PREFIX
                         + OwnerStatusByAccountModel.COLUMN_OWNER_STATUS + " FROM "
                         + OwnerStatusByAccountModel.TABLE_NAME
                         + " WHERE " + OwnerStatusByAccountModel.COLUMN_NCA_ID + "=?"
                         + " AND " + OwnerStatusByAccountModel.COLUMN_OWNER_TYPE + "=?"
                         + " AND " + OwnerStatusByAccountModel.COLUMN_OWNER_ID + "=?")
-                .addPositionalValues(model.getNcaId(), model.getOwnerType().name(), model.getOwnerId())
+                .addPositionalValues(accountStatus.getNcaId(), accountStatus.getOwnerType().name(), accountStatus.getOwnerId())
                 .setConsistencyLevel(DefaultConsistencyLevel.LOCAL_QUORUM).setIdempotence(true).build();
         return Optional.ofNullable(traced("read-owner-status", () -> session.execute(query).one()))
-                .map(row -> map(row, OwnerStatusByAccountModel.class));
+                .map(row -> toRowWithWriteTimes(row, OwnerStatusByAccountModel.class));
     }
 
-    public void copyOwnerStatus(OwnerStatusByAccountModel model, long timestamp) {
-        traced("copy-owner-status", () -> template.insert(model,
-                InsertOptions.builder().timestamp(timestamp).withInsertNulls(false).idempotent(true).build()));
+    public void insertAccountStatusAt(OwnerStatusByAccountModel accountStatus, long rowWriteTimeMicros) {
+        traced("copy-owner-status", () -> template.insert(accountStatus,
+                InsertOptions.builder().timestamp(rowWriteTimeMicros).withInsertNulls(false).idempotent(true).build()));
     }
 
     private <T> Page<T> page(String cql, ByteBuffer pagingState, int pageSize, Class<T> type) {
@@ -223,25 +225,25 @@ public class MultiTenantApiKeysMigrationDao {
         var result = traced("scan-page", () -> session.execute(query.build()));
         var available = result.getAvailableWithoutFetching();
         var iterator = result.iterator();
-        var rows = new ArrayList<TimedRow<T>>(available);
+        var rows = new ArrayList<RowWithWriteTimes<T>>(available);
         for (var i = 0; i < available; i++) {
-            rows.add(map(iterator.next(), type));
+            rows.add(toRowWithWriteTimes(iterator.next(), type));
         }
         return new Page<>(List.copyOf(rows), result.getExecutionInfo().getPagingState());
     }
 
-    private <T> TimedRow<T> map(Row row, Class<T> type) {
-        var writeTimes = new HashMap<String, Long>();
+    private <T> RowWithWriteTimes<T> toRowWithWriteTimes(Row row, Class<T> type) {
+        var columnWriteTimes = new HashMap<String, Long>();
         StreamSupport.stream(row.getColumnDefinitions().spliterator(), false)
                 .map(column -> column.getName().asInternal())
-                .filter(column -> column.startsWith("wt_") && !row.isNull(column))
-                .forEach(column -> writeTimes.put(column.substring(3), row.getLong(column)));
+                .filter(column -> column.startsWith(WRITE_TIME_ALIAS_PREFIX) && !row.isNull(column))
+                .forEach(column -> columnWriteTimes.put(column.substring(WRITE_TIME_ALIAS_PREFIX.length()), row.getLong(column)));
         // Static owner updates must not promote stale key cells to a newer timestamp.
-        var timestamp = writeTimes.entrySet().stream()
+        var rowWriteTimeMicros = columnWriteTimes.entrySet().stream()
                 .filter(entry -> type != KeyByOwnerAndServiceModel.class
                         || !entry.getKey().equals(KeyByOwnerAndServiceModel.COLUMN_OWNER_STATUS))
                 .mapToLong(Map.Entry::getValue).max().orElse(0);
-        return new TimedRow<>(template.getConverter().read(type, row), timestamp, Map.copyOf(writeTimes));
+        return new RowWithWriteTimes<>(template.getConverter().read(type, row), rowWriteTimeMicros, Map.copyOf(columnWriteTimes));
     }
 
     private <T> T traced(String operation, Supplier<T> action) {

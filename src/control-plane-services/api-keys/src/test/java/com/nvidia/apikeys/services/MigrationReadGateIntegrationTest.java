@@ -22,8 +22,8 @@ import static com.nvidia.apikeys.TestData.KEY_OWNER_VO_1;
 import static com.nvidia.apikeys.TestData.KEY_VO_1;
 import static com.nvidia.apikeys.TestData.SERVICE_ID_1;
 import static com.nvidia.apikeys.TestData.TEST_TIME;
-import static com.nvidia.apikeys.scheduler.MultiTenantApiKeysMigrationTask.COMPLETION_MARKER_RECORD;
-import static com.nvidia.apikeys.scheduler.MultiTenantApiKeysMigrationTask.COMPLETION_MARKER_NAME;
+import static com.nvidia.apikeys.scheduler.MultiTenantApiKeysMigrationTask.COMPLETION_MARKER_RECORD_KEY;
+import static com.nvidia.apikeys.scheduler.MultiTenantApiKeysMigrationTask.COMPLETION_MARKER_TABLE_NAME;
 import static com.nvidia.apikeys.utils.TestUtils.assertThrowsExceptionWithDetails;
 import static com.nvidia.apikeys.vo.KeyOwnerStatus.ACTIVE;
 import static com.nvidia.apikeys.vo.KeyOwnerStatus.SUSPENDED;
@@ -279,10 +279,10 @@ class MigrationReadGateIntegrationTest {
 
     private void setMarker(boolean enabled) {
         if (enabled) {
-            markers.markCompleted(COMPLETION_MARKER_NAME, COMPLETION_MARKER_RECORD, TEST_TIME);
+            markers.markCompleted(COMPLETION_MARKER_TABLE_NAME, COMPLETION_MARKER_RECORD_KEY, TEST_TIME);
         } else {
             session.execute("DELETE FROM row_update_lock WHERE table_name=? AND record_key=?",
-                    COMPLETION_MARKER_NAME, COMPLETION_MARKER_RECORD);
+                    COMPLETION_MARKER_TABLE_NAME, COMPLETION_MARKER_RECORD_KEY);
         }
     }
 }
