@@ -1,0 +1,117 @@
+# SPDX-FileCopyrightText: Copyright (c) NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# NVCA envtest matrix. The bazel (nvca) row in bazel.yml runs every NVCA test
+# against whatever envtest binaries the bazel-ci image ships. This workflow
+# runs the envtest-backed targets (tag requires-kubebuilder) once per
+# supported Kubernetes version, so policy and controller behavior is checked
+# on the minimum supported version as well as the current one.
+#
+# Each leg:
+#   - downloads the envtest binaries for its version with a pinned
+#     setup-envtest, and fails if they are missing;
+#   - runs the preflight target first, which asserts the API server version
+#     from discovery and proves RBAC and Pod Security enforcement;
+#   - runs the suite with --nocache_test_results, so no leg is satisfied by a
+#     cached result;
+#   - reports executed, failed, and skipped tests and excluded targets, and
+#     fails on any skip in a required target.
+
+name: nvca-envtest
+
+on:
+  push:
+    branches: [main, 'release-**', 'release/**']
+    paths: &paths
+      - 'src/compute-plane-services/nvca/**'
+      - 'deploy/helm/nvca-operator/**'
+      - '.github/workflows/nvca-envtest.yml'
+  pull_request:
+    branches: [main, 'release-**', 'release/**']
+    paths: *paths
+  merge_group:
+    types: [checks_requested]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: read
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: nvca-envtest-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  envtest:
+    name: nvca envtest (k8s ${{ matrix.k8s }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    container:
+      image: ${{ vars.BAZEL_CI_IMAGE || 'ghcr.io/dsx-ai-factory/nvcf/bazel-ci:0.14.0' }}
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # The minimum supported Kubernetes version and the current one.
+        k8s: ['1.30', '1.34']
+    env:
+      NVCA_ENVTEST_K8S_VERSION: ${{ matrix.k8s }}
+      SCOPE: //src/compute-plane-services/nvca/...
+      PREFLIGHT: //src/compute-plane-services/nvca/internal/envtest:envtest_test
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Download envtest binaries
+        working-directory: src/compute-plane-services/nvca
+        run: |
+          set -euo pipefail
+          export GOBIN="$RUNNER_TEMP/bin"
+          go install "sigs.k8s.io/controller-runtime/tools/setup-envtest@$(sed -n 's/^SETUP_ENVTEST_VERSION=//p' scripts/setup_envtest)"
+          assets="$("$GOBIN/setup-envtest" use -p path --bin-dir "$RUNNER_TEMP/envtest" "${NVCA_ENVTEST_K8S_VERSION}.x!")"
+          test -x "$assets/kube-apiserver" && test -x "$assets/etcd"
+          echo "KUBEBUILDER_ASSETS=$assets" >> "$GITHUB_ENV"
+          echo "envtest binaries: $assets"
+
+      - name: Select targets
+        run: |
+          set -euo pipefail
+          bazel query "attr(tags, 'requires-kubebuilder', tests($SCOPE)) except attr(tags, 'manual', tests($SCOPE))" \
+            | LC_ALL=C sort > "$RUNNER_TEMP/ran.txt"
+          bazel query "tests($SCOPE) except attr(tags, 'manual', tests($SCOPE))" \
+            | LC_ALL=C sort > "$RUNNER_TEMP/all.txt"
+          grep -qx "$PREFLIGHT" "$RUNNER_TEMP/ran.txt"
+          cat "$RUNNER_TEMP/ran.txt"
+
+      # The preflight runs alone first: a wrong version or missing
+      # enforcement stops the leg before the suite starts.
+      - name: Preflight
+        run: |
+          bazel test "$PREFLIGHT" --nocache_test_results --test_output=all \
+            --test_arg=-test.v --remote_cache=
+
+      - name: Envtest suite
+        run: |
+          set -euo pipefail
+          grep -vx "$PREFLIGHT" "$RUNNER_TEMP/ran.txt" > "$RUNNER_TEMP/suite.txt"
+          bazel test --nocache_test_results --test_output=errors --test_arg=-test.v \
+            --flaky_test_attempts=1 --remote_cache= \
+            --target_pattern_file="$RUNNER_TEMP/suite.txt"
+
+      - name: Report
+        if: always()
+        run: |
+          python3 src/compute-plane-services/nvca/scripts/envtest_report \
+            --testlogs bazel-testlogs \
+            --version "$NVCA_ENVTEST_K8S_VERSION" \
+            --targets-file "$RUNNER_TEMP/ran.txt" \
+            --all-targets-file "$RUNNER_TEMP/all.txt" \
+            --preflight "$PREFLIGHT" \
+            --required "$PREFLIGHT"
