@@ -20,8 +20,8 @@ Feature: An API key created before the API Keys upgrade keeps working
   # KUBECONFIG_FILE=<kubeconfig>" from UPGRADE_ENV and UPGRADE_KUBECONFIG. That
   # only upgrades if the checkout pins the candidate versions, so the feature fails fast
   # when the API Keys image does not change. On a test cluster, lower the
-  # account-index migration initial delay in the command
-  # (APIKEYS_ACCOUNT_INDEX_MIGRATION_INITIAL_DELAY), because the default is 30
+  # multi-tenant migration initial delay in the command
+  # (APIKEYS_MULTI_TENANT_MIGRATION_INITIAL_DELAY), because the default is 30
   # minutes and the wait below is 45 minutes.
   #
   # UPGRADE_NCA_ID is the account ID the upgraded API Keys is configured with

@@ -553,6 +553,28 @@ class KeysDaoTest {
 
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
+    void keyWriteUsesConfiguredAccountForStatusAndResolvedAccountForKey(boolean batchTimeout) {
+        mockSaveBatch("configured-account");
+        var expectedStatus = OWNER_STATUS_MODEL_1.toBuilder().ncaId("configured-account").build();
+        if (batchTimeout) {
+            when(cassandraBatchOperationsMock.execute()).thenThrow(batchlogTimeout());
+        } else {
+            when(cassandraBatchOperationsMock.execute()).thenReturn(writeResultMock);
+            when(writeResultMock.wasApplied()).thenReturn(true);
+        }
+
+        dao.create(KEY_VO_1, KEY_OWNER_VO_1);
+
+        verify(cassandraBatchOperationsMock).insert(List.of(expectedStatus));
+        verify(cassandraBatchOperationsMock).insert(List.of(KEY_BY_ACCOUNT_MODEL_1));
+        if (batchTimeout) {
+            verify(cassandraTemplateMock).insert(expectedStatus, DIRECT_INSERT_OPTIONS);
+            verify(cassandraTemplateMock).insert(KEY_BY_ACCOUNT_MODEL_1, DIRECT_INSERT_OPTIONS);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
     void keyFallbackWritesTheStatusReadSourceFirst(boolean accountFirst) {
         mockSaveBatch();
         when(cassandraBatchOperationsMock.execute()).thenThrow(batchlogTimeout());
@@ -737,7 +759,12 @@ class KeysDaoTest {
     }
 
     private void mockSaveBatch() {
+        mockSaveBatch(NCA_ID);
+    }
+
+    private void mockSaveBatch(String configuredNcaId) {
         mockBatch();
+        when(properties.getNcaId()).thenReturn(configuredNcaId);
         when(converterMock.voToModel(KEY_VO_1)).thenReturn(modelMock);
         when(keyByOwnerAndServiceConverterMock.voToModel(KEY_BY_OWNER_AND_SERVICE_VO_1))
                 .thenReturn(KEY_BY_OWNER_AND_SERVICE_MODEL_1);
@@ -749,7 +776,7 @@ class KeysDaoTest {
         when(clockMock.instant()).thenReturn(TEST_TIME);
         when(cassandraBatchOperationsMock.insert(List.of(KEY_BY_ACCOUNT_MODEL_1)))
                 .thenReturn(cassandraBatchOperationsMock);
-        when(cassandraBatchOperationsMock.insert(List.of(OWNER_STATUS_MODEL_1)))
+        when(cassandraBatchOperationsMock.insert(List.of(OWNER_STATUS_MODEL_1.toBuilder().ncaId(configuredNcaId).build())))
                 .thenReturn(cassandraBatchOperationsMock);
     }
 

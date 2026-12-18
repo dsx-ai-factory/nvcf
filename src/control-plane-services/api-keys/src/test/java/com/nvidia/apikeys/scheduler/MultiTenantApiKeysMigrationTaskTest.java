@@ -68,8 +68,15 @@ import java.util.concurrent.atomic.AtomicLong;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.boot.env.YamlPropertySourceLoader;
+import org.springframework.boot.test.system.CapturedOutput;
+import org.springframework.boot.test.system.OutputCaptureExtension;
+import org.springframework.core.io.ClassPathResource;
+import org.springframework.mock.env.MockEnvironment;
 
 @ExtendWith(MockitoExtension.class)
 class MultiTenantApiKeysMigrationTaskTest {
@@ -111,7 +118,6 @@ class MultiTenantApiKeysMigrationTaskTest {
         var migration = MultiTenantApiKeysMigrationTask.class.getAnnotation(DataMigration.class);
 
         assertThat(migration).isNotNull();
-        assertThat(migration.keyspace()).isEqualTo("nvcf_api_keys");
         assertThat(migration.newTables()).containsExactlyInAnyOrder(
                 "keys_by_owner_and_account_and_service", "owner_status_by_account");
         assertThat(migration.newColumns()).containsExactlyInAnyOrder(
@@ -119,6 +125,18 @@ class MultiTenantApiKeysMigrationTaskTest {
         assertThat(migration.requiresTables()).containsExactlyInAnyOrder(
                 "keys", "keys_by_owner_and_service", "row_update_lock", "lock");
         assertThat(migration.description()).isNotBlank();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"application.yaml", "application-ncp.yaml"})
+    void migrationKeyspaceMetadataResolvesConfiguredProfile(String resource) throws Exception {
+        var environment = new MockEnvironment();
+        new YamlPropertySourceLoader().load(resource, new ClassPathResource(resource))
+                .forEach(source -> environment.getPropertySources().addLast(source));
+        var migration = MultiTenantApiKeysMigrationTask.class.getAnnotation(DataMigration.class);
+
+        assertThat(environment.resolveRequiredPlaceholders(migration.keyspace()))
+                .isEqualTo(environment.getRequiredProperty("spring.cassandra.keyspace-name"));
     }
 
     @Test
@@ -152,7 +170,7 @@ class MultiTenantApiKeysMigrationTaskTest {
         verify(dao, times(3)).ownerPage(null, 500);
         verify(dao, times(3)).accountPage(null, 500);
         verify(markers).markCompleted("multi_tenant_api_keys_migration", "completed", TEST_TIME);
-        assertThat(registry.get("nvcf_api_keys_keys_by_account_index_copy_completed").gauge().value()).isEqualTo(1);
+        assertThat(registry.get("nvcf_api_keys_multi_tenant_migration_completed").gauge().value()).isEqualTo(1);
     }
 
     @Test
@@ -163,7 +181,7 @@ class MultiTenantApiKeysMigrationTaskTest {
 
         verify(dao, times(3)).ownerPage(null, 500);
         verify(markers, never()).markCompleted(anyString(), anyString(), any());
-        assertThat(registry.get("nvcf_api_keys_keys_by_account_index_copy_runs_total")
+        assertThat(registry.get("nvcf_api_keys_multi_tenant_migration_runs_total")
                 .tag("outcome", "failed").counter().count()).isEqualTo(1);
     }
 
@@ -209,10 +227,13 @@ class MultiTenantApiKeysMigrationTaskTest {
         verify(dao, never()).setCredentialNcaId(anyString(), anyString(), anyLong());
         verify(markers, never()).markCompleted(anyString(), anyString(), any());
         assertThat(result("conflict")).isEqualTo(1);
+        assertThat(registry.get("nvcf_api_keys_multi_tenant_migration_runs_total")
+                .tag("outcome", "failed").counter().count()).isEqualTo(1);
     }
 
     @Test
-    void youngOrphanIsKeptAndBlocksCompletion() {
+    @ExtendWith(OutputCaptureExtension.class)
+    void youngOrphanIsKeptAndBlocksCompletion(CapturedOutput output) {
         var model = accountModel();
         when(dao.ownerPage(null, 500)).thenReturn(new Page<>(List.of(), null));
         when(dao.accountPage(null, 500)).thenReturn(new Page<>(List.of(
@@ -224,6 +245,8 @@ class MultiTenantApiKeysMigrationTaskTest {
         verify(dao, never()).deleteOrphan(any(), anyLong());
         verify(markers, never()).markCompleted(anyString(), anyString(), any());
         assertThat(result("retry")).isEqualTo(1);
+        assertThat(output.getOut()).contains("WARN", "keyId=\"key\"", "ncaId=\"configured-nca\"",
+                "ownerType=\"USER\"", "ownerId=\"owner\"", "orphan is younger than the minimum age");
     }
 
     @Test
@@ -268,7 +291,7 @@ class MultiTenantApiKeysMigrationTaskTest {
         task.runUnchecked(() -> { });
 
         assertThat(result("failed")).isEqualTo(1);
-        assertThat(registry.get("nvcf_api_keys_keys_by_account_index_copy_runs_total")
+        assertThat(registry.get("nvcf_api_keys_multi_tenant_migration_runs_total")
                 .tag("outcome", "failed").counter().count()).isEqualTo(1);
         verify(markers, never()).markCompleted(anyString(), anyString(), any());
     }
@@ -279,7 +302,7 @@ class MultiTenantApiKeysMigrationTaskTest {
 
         verifyNoInteractions(dao);
         verify(markers, never()).markCompleted(anyString(), anyString(), any());
-        assertThat(registry.get("nvcf_api_keys_keys_by_account_index_copy_runs_total")
+        assertThat(registry.get("nvcf_api_keys_multi_tenant_migration_runs_total")
                 .tag("outcome", "failed").counter().count()).isEqualTo(1);
     }
 
@@ -297,7 +320,7 @@ class MultiTenantApiKeysMigrationTaskTest {
 
         assertThat(result("skipped")).isEqualTo(1);
         verify(markers, never()).markCompleted(anyString(), anyString(), any());
-        assertThat(registry.get("nvcf_api_keys_keys_by_account_index_copy_runs_total")
+        assertThat(registry.get("nvcf_api_keys_multi_tenant_migration_runs_total")
                 .tag("outcome", "failed").counter().count()).isEqualTo(1);
     }
 
@@ -344,11 +367,11 @@ class MultiTenantApiKeysMigrationTaskTest {
     @Test
     void firstScrapeContainsZeroCountersAndCompletionGauge() {
         var scrape = registry.scrape();
-        assertThat(scrape).contains("nvcf_api_keys_keys_by_account_index_copy_keys_total{result=\"copied\"} 0.0");
-        assertThat(scrape).contains("nvcf_api_keys_keys_by_account_index_copy_keys_total{result=\"orphan\"} 0.0");
-        assertThat(scrape).contains("nvcf_api_keys_keys_by_account_index_copy_runs_total{outcome=\"failed\"} 0.0");
-        assertThat(scrape).contains("nvcf_api_keys_keys_by_account_index_copy_completed 0.0");
-        assertThat(scrape).contains("nvcf_api_keys_owner_status_by_account_copy_total{result=\"copied\"} 0.0");
+        assertThat(scrape).contains("nvcf_api_keys_multi_tenant_migration_keys_total{result=\"copied\"} 0.0");
+        assertThat(scrape).contains("nvcf_api_keys_multi_tenant_migration_keys_total{result=\"orphan\"} 0.0");
+        assertThat(scrape).contains("nvcf_api_keys_multi_tenant_migration_runs_total{outcome=\"failed\"} 0.0");
+        assertThat(scrape).contains("nvcf_api_keys_multi_tenant_migration_completed 0.0");
+        assertThat(scrape).contains("nvcf_api_keys_multi_tenant_migration_owner_status_total{result=\"copied\"} 0.0");
     }
 
     @Test
@@ -381,12 +404,15 @@ class MultiTenantApiKeysMigrationTaskTest {
     }
 
     @Test
-    void unverifiedStatusCopyBlocksSharedMarker() {
+    @ExtendWith(OutputCaptureExtension.class)
+    void unverifiedStatusCopyBlocksSharedMarker(CapturedOutput output) {
         statusPage(KeyOwnerStatus.SUSPENDED);
 
         task.runUnchecked(() -> { });
 
         assertThat(statusResult("retry")).isEqualTo(1);
+        assertThat(output.getOut()).contains("WARN", "ncaId=\"configured-nca\"", "ownerType=\"USER\"",
+                "ownerId=\"owner\"", "Owner-status copy verification failed");
         verify(markers, never()).markCompleted(anyString(), anyString(), any());
     }
 
@@ -404,7 +430,7 @@ class MultiTenantApiKeysMigrationTaskTest {
         assertThat(statusResult("failed")).isZero();
         verify(dao, never()).copyOwnerStatus(any(), anyLong());
         verify(markers).markCompleted("multi_tenant_api_keys_migration", "completed", TEST_TIME);
-        assertThat(registry.get("nvcf_api_keys_keys_by_account_index_copy_completed").gauge().value()).isEqualTo(1);
+        assertThat(registry.get("nvcf_api_keys_multi_tenant_migration_completed").gauge().value()).isEqualTo(1);
     }
 
     @Test
@@ -447,7 +473,7 @@ class MultiTenantApiKeysMigrationTaskTest {
     }
 
     private double statusResult(String result) {
-        return registry.get("nvcf_api_keys_owner_status_by_account_copy_total")
+        return registry.get("nvcf_api_keys_multi_tenant_migration_owner_status_total")
                 .tag("result", result).counter().count();
     }
 
@@ -462,7 +488,7 @@ class MultiTenantApiKeysMigrationTaskTest {
     }
 
     private double result(String result) {
-        return registry.get("nvcf_api_keys_keys_by_account_index_copy_keys_total")
+        return registry.get("nvcf_api_keys_multi_tenant_migration_keys_total")
                 .tag("result", result).counter().count();
     }
 }

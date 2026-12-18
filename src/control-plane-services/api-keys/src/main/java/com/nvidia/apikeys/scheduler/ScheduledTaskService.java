@@ -36,8 +36,7 @@ import org.springframework.stereotype.Service;
 @ConditionalOnProperty(prefix = "apikeys.scheduler",
         name = "enabled", havingValue = "true", matchIfMissing = true)
 public class ScheduledTaskService implements ApplicationListener<ApplicationReadyEvent> {
-    // Reuse the lock name so old and new pods cannot migrate concurrently.
-    private static final String MULTI_TENANT_API_KEYS_MIGRATION_LOCK = "keys-by-account-index-copy";
+    private static final String MULTI_TENANT_API_KEYS_MIGRATION_LOCK = "multi-tenant-api-keys-migration";
     private final CountDownLatch initialised = new CountDownLatch(1);
     private final MultiTenantApiKeysMigrationTask task;
 
@@ -46,11 +45,11 @@ public class ScheduledTaskService implements ApplicationListener<ApplicationRead
         initialised.countDown();
     }
 
-    @Scheduled(initialDelayString = "${apikeys.account-index-migration.initial-delay:PT30M}",
-            fixedDelayString = "${apikeys.account-index-migration.fixed-delay:PT5M}")
+    @Scheduled(initialDelayString = "${apikeys.multi-tenant-migration.initial-delay:PT30M}",
+            fixedDelayString = "${apikeys.multi-tenant-migration.fixed-delay:PT5M}")
     @SchedulerLock(name = MULTI_TENANT_API_KEYS_MIGRATION_LOCK,
-            lockAtLeastFor = "${apikeys.account-index-migration.lock-at-least-for:PT1S}",
-            lockAtMostFor = "${apikeys.account-index-migration.lock-at-most-for:PT5M}")
+            lockAtLeastFor = "${apikeys.multi-tenant-migration.lock-at-least-for:PT1S}",
+            lockAtMostFor = "${apikeys.multi-tenant-migration.lock-at-most-for:PT5M}")
     public void migrateMultiTenantApiKeys() throws InterruptedException {
         initialised.await();
         LockAssert.assertLocked();

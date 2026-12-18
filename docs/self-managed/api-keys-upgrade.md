@@ -112,6 +112,8 @@ over from the old version can be missing from key lists.
 ## Wait for the multi-tenant API Keys migration
 
 After the new pods start, API Keys migrates existing keys and owner statuses.
+Legacy owner status is copied to the configured `NVCF_NCA_ID`, which v1 uses
+for owner-status reads and writes. Keys retain their resolved account IDs.
 By default this begins 30 minutes after startup, and it records when both are
 complete. The earlier `keys_by_account_index_copy` record only covered key
 indexing and does not satisfy this migration.

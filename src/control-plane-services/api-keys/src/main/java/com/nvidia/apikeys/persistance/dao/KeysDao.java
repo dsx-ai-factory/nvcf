@@ -143,7 +143,7 @@ public class KeysDao {
         var keyByOwnerAndServiceModel = keyByOwnerAndServiceConverter.voToModel(
                 keyByOwnerAndServiceVo);
         var keyByAccountModel = toAccountModel(keyByOwnerAndServiceVo);
-        var ownerStatusModel = toAccountStatusModel(keyByAccountModel.getNcaId(), owner);
+        var ownerStatusModel = toAccountStatusModel(properties.getNcaId(), owner);
 
         long timestamp = writeTimestamp();
         CassandraBatchOperations batchOperations = cassandraTemplate.batchOps()

@@ -107,6 +107,6 @@ class ScheduledTaskServiceTest {
     }
 
     private LockConfiguration lockConfig() {
-        return new LockConfiguration(Instant.now(), "keys-by-account-index-copy", Duration.ofMinutes(5), Duration.ZERO);
+        return new LockConfiguration(Instant.now(), "multi-tenant-api-keys-migration", Duration.ofMinutes(5), Duration.ZERO);
     }
 }

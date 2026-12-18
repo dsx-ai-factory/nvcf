@@ -83,7 +83,7 @@ Export these before the run. The harness exports `NVCF_CLI` and `REPO_ROOT`.
 | `UPGRADE_APPLY_COMMAND` | Optional. Replaces the default upgrade command. |
 
 The key migration waits 30 minutes by default and the test waits up to 45. On a
-test cluster, lower `APIKEYS_ACCOUNT_INDEX_MIGRATION_INITIAL_DELAY` for the
+test cluster, lower `APIKEYS_MULTI_TENANT_MIGRATION_INITIAL_DELAY` for the
 upgrade. `helm`, `jq` and `kubectl` must be on the PATH.
 
 ```sh

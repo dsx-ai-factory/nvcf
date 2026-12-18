@@ -65,7 +65,7 @@ import org.springframework.stereotype.Service;
 @Service
 @RequiredArgsConstructor
 @DataMigration(
-        keyspace = "nvcf_api_keys",
+        keyspace = "${spring.cassandra.keyspace-name}",
         newTables = {KeyByOwnerAndAccountAndServiceModel.TABLE_NAME, OwnerStatusByAccountModel.TABLE_NAME},
         newColumns = {KeyModel.TABLE_NAME + "." + KeyModel.COLUMN_NCA_ID,
                 KeyByOwnerAndServiceModel.TABLE_NAME + "." + KeyByOwnerAndServiceModel.COLUMN_NCA_ID},
@@ -74,11 +74,10 @@ import org.springframework.stereotype.Service;
 public class MultiTenantApiKeysMigrationTask {
     public static final String COMPLETION_MARKER_NAME = "multi_tenant_api_keys_migration";
     public static final String COMPLETION_MARKER_RECORD = "completed";
-    // Keep existing metric and span names for monitoring compatibility.
-    private static final String KEYS_METRIC = "nvcf_api_keys_keys_by_account_index_copy_keys_total";
-    private static final String RUNS_METRIC = "nvcf_api_keys_keys_by_account_index_copy_runs_total";
-    private static final String COMPLETED_METRIC = "nvcf_api_keys_keys_by_account_index_copy_completed";
-    private static final String OWNER_STATUS_METRIC = "nvcf_api_keys_owner_status_by_account_copy_total";
+    private static final String KEYS_METRIC = "nvcf_api_keys_multi_tenant_migration_keys_total";
+    private static final String RUNS_METRIC = "nvcf_api_keys_multi_tenant_migration_runs_total";
+    private static final String COMPLETED_METRIC = "nvcf_api_keys_multi_tenant_migration_completed";
+    private static final String OWNER_STATUS_METRIC = "nvcf_api_keys_multi_tenant_migration_owner_status_total";
     private static final Set<String> STATUS_RESULTS = Set.of("copied", "already_copied", "skipped", "retry", "failed");
     private static final Set<String> RESULTS = Set.of("copied", "already_copied", "skipped", "unmapped",
             "conflict", "retry", "orphan", "failed");
@@ -123,9 +122,8 @@ public class MultiTenantApiKeysMigrationTask {
 
     @VisibleForTesting
     void runUnchecked(Runnable renewLock) {
-        var config = migrationProperties;
         var span = openTelemetry.getTracer("com.nvidia.apikeys.migration")
-                .spanBuilder("apikeys.keys-by-account-index-copy.run").startSpan();
+                .spanBuilder("apikeys.multi-tenant-migration.run").startSpan();
         span.setAttribute("nvcf.org.id", properties.getNcaId());
         var summary = new Summary();
         var outcome = "failed";
@@ -133,7 +131,7 @@ public class MultiTenantApiKeysMigrationTask {
             completed.set(markers.isCompleted(COMPLETION_MARKER_NAME, COMPLETION_MARKER_RECORD) ? 1 : 0);
             scan(summary, renewLock);
             if (summary.clean && completed.get() == 0) {
-                pause(config.getSettleDelay(), renewLock);
+                pause(migrationProperties.getSettleDelay(), renewLock);
                 scan(summary, renewLock);
                 if (summary.clean) {
                     markers.markCompleted(COMPLETION_MARKER_NAME, COMPLETION_MARKER_RECORD, clock.instant());
@@ -141,6 +139,7 @@ public class MultiTenantApiKeysMigrationTask {
                 }
             }
             outcome = summary.counts.containsKey("failed") || summary.counts.containsKey("owner_status_failed")
+                    || summary.counts.containsKey("conflict")
                     ? "failed" : summary.clean ? "clean" : "changed";
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
@@ -182,7 +181,7 @@ public class MultiTenantApiKeysMigrationTask {
             if (ncaId.isEmpty()) {
                 return;
             }
-            copyOwnerStatus(source, ncaId.get(), summary);
+            copyOwnerStatus(source, properties.getNcaId(), summary);
             copyKey(source, key, credential, ncaId.get(), summary);
         } catch (RuntimeException e) {
             Span.current().recordException(e).setAttribute("error", true).setStatus(StatusCode.ERROR);
@@ -227,7 +226,7 @@ public class MultiTenantApiKeysMigrationTask {
             changed = true;
             var written = dao.account(targetModel);
             if (written.isEmpty() || !sameAccount(written.get().model(), target)) {
-                record(summary, "retry", true);
+                recordKeyRetry(targetModel, "Account-index copy verification failed", summary);
                 return;
             }
         }
@@ -237,7 +236,7 @@ public class MultiTenantApiKeysMigrationTask {
             changed = true;
             var written = dao.credential(key.getKeyHash());
             if (written.isEmpty() || !ncaId.equals(written.get().model().getNcaId())) {
-                record(summary, "retry", true);
+                recordKeyRetry(targetModel, "Credential NCA ID backfill verification failed", summary);
                 return;
             }
         }
@@ -274,6 +273,9 @@ public class MultiTenantApiKeysMigrationTask {
             }
             dao.copyOwnerStatus(target, timestamp);
             if (dao.ownerStatus(target).filter(row -> statusCopied(row, target, timestamp)).isEmpty()) {
+                log.atWarn().addKeyValue("ownerType", owner.getOwnerType()).addKeyValue("ownerId", owner.getOwnerId())
+                        .addKeyValue("keyId", owner.getKeyId()).addKeyValue("ncaId", ncaId)
+                        .log("Owner-status copy verification failed; migration will retry");
                 recordOwnerStatus(summary, "retry", true);
                 return;
             }
@@ -306,13 +308,17 @@ public class MultiTenantApiKeysMigrationTask {
                 return;
             }
             var oldestAllowed = clock.instant().minus(migrationProperties.getOrphanMinAge()).toEpochMilli() * 1000;
-            if (row.timestamp() > oldestAllowed || dao.ownerExists(key, issuers)) {
-                record(summary, "retry", true);
+            if (row.timestamp() > oldestAllowed) {
+                recordKeyRetry(key, "Account-index orphan is younger than the minimum age", summary);
+                return;
+            }
+            if (dao.ownerExists(key, issuers)) {
+                recordKeyRetry(key, "Legacy key reappeared during orphan verification", summary);
                 return;
             }
             dao.deleteOrphan(key, Math.addExact(row.timestamp(), 1));
             if (dao.account(key).isPresent()) {
-                record(summary, "retry", true);
+                recordKeyRetry(key, "Account-index orphan deletion verification failed", summary);
                 return;
             }
             record(summary, "orphan", true);
@@ -363,6 +369,14 @@ public class MultiTenantApiKeysMigrationTask {
             Thread.sleep(step);
             remaining -= step;
         }
+    }
+
+    private void recordKeyRetry(KeyByOwnerAndAccountAndServiceModel key, String reason, Summary summary) {
+        log.atWarn().addKeyValue("keyId", key.getKeyId()).addKeyValue("ncaId", key.getNcaId())
+                .addKeyValue("ownerType", key.getOwnerType()).addKeyValue("ownerId", key.getOwnerId())
+                .addKeyValue("issuerServiceId", key.getIssuerServiceId()).addKeyValue("reason", reason)
+                .log("Multi-tenant API Keys migration will retry key");
+        record(summary, "retry", true);
     }
 
     private void record(Summary summary, String result, boolean dirty) {

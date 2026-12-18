@@ -246,7 +246,7 @@ public class MultiTenantApiKeysMigrationDao {
 
     private <T> T traced(String operation, Supplier<T> action) {
         var span = openTelemetry.getTracer("com.nvidia.apikeys.migration")
-                .spanBuilder("apikeys.keys-by-account-index-copy." + operation)
+                .spanBuilder("apikeys.multi-tenant-migration." + operation)
                 .setSpanKind(SpanKind.CLIENT).startSpan();
         try (var ignored = span.makeCurrent()) {
             return action.get();

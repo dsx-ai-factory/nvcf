@@ -58,6 +58,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.time.temporal.ChronoUnit;
+import java.util.List;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
@@ -318,7 +319,7 @@ class MultiTenantApiKeysMigrationIntegrationTest {
     }
 
     @Test
-    void backfillsEveryDiscoveredAccountAndCoversIssuersWithoutExistingKeys() {
+    void backfillsV1StatusInConfiguredAccountWhilePreservingEachKeysAccount() {
         var first = source().toBuilder().ncaId("account-a").ncaIdInDetails("account-a")
                 .ownerStatus(KeyOwnerStatus.SUSPENDED).build();
         var second = first.toBuilder().ncaId("account-b").ncaIdInDetails("account-b")
@@ -328,14 +329,15 @@ class MultiTenantApiKeysMigrationIntegrationTest {
 
         task(dao).runUnchecked(() -> { });
 
-        for (var ncaId : Set.of("account-a", "account-b")) {
-            assertThat(ownerStatuses.getEffectiveStatus(ncaId, first.getOwnerType(), first.getOwnerId(), "new-issuer"))
-                    .isEqualTo(KeyOwnerStatus.SUSPENDED);
+        assertThat(ownerStatuses.getEffectiveStatus(savedNcaId, first.getOwnerType(), first.getOwnerId(), "new-issuer"))
+                .isEqualTo(KeyOwnerStatus.SUSPENDED);
+        for (var source : List.of(first, second)) {
+            assertThat(dao.account(accountModel(source).toBuilder().ncaId(source.getNcaId()).build())).isPresent();
         }
-        assertThat(ownerStatuses.getEffectiveStatus("unrelated-account", first.getOwnerType(), first.getOwnerId(),
-                "new-issuer")).isEqualTo(KeyOwnerStatus.ACTIVE);
         task(dao).runUnchecked(() -> { });
         assertThat(completed()).isTrue();
+        assertThat(keysDao.getKeyOwner(first.getOwnerType(), first.getOwnerId())).get()
+                .satisfies(owner -> assertThat(owner.getOwnerStatus()).isEqualTo(KeyOwnerStatus.SUSPENDED));
     }
 
     @Test
@@ -665,12 +667,12 @@ class MultiTenantApiKeysMigrationIntegrationTest {
     void schedulerExtendsItsCassandraLockDuringMigration() throws InterruptedException {
         var lockTime = Instant.now().truncatedTo(ChronoUnit.MILLIS);
         doAnswer(call -> {
-            var before = session.execute("SELECT lockuntil FROM lock WHERE name=?", "keys-by-account-index-copy")
+            var before = session.execute("SELECT lockuntil FROM lock WHERE name=?", "multi-tenant-api-keys-migration")
                     .one().getInstant("lockuntil");
             // Advance ShedLock's clock so renewal must move the persisted deadline forward.
             ClockProvider.setClock(Clock.fixed(lockTime.plusSeconds(1), ZoneOffset.UTC));
             call.callRealMethod();
-            var after = session.execute("SELECT lockuntil FROM lock WHERE name=?", "keys-by-account-index-copy")
+            var after = session.execute("SELECT lockuntil FROM lock WHERE name=?", "multi-tenant-api-keys-migration")
                     .one().getInstant("lockuntil");
             assertThat(after).isAfter(before);
             return null;
@@ -742,7 +744,7 @@ class MultiTenantApiKeysMigrationIntegrationTest {
     }
 
     private double result(String value) {
-        return registry.get("nvcf_api_keys_keys_by_account_index_copy_keys_total")
+        return registry.get("nvcf_api_keys_multi_tenant_migration_keys_total")
                 .tag("result", value).counter().count();
     }
 }
