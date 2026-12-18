@@ -68,7 +68,7 @@ openbao:
     image:
       registry: nvcr.io
       repository: nvidia/nvcf/nvcf-openbao-migrations
-      tag: 0.23.1
+      tag: 1.0.0
       pullPolicy: IfNotPresent
     issuerDiscovery:
       enabled: false

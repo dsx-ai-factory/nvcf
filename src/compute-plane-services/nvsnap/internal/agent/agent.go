@@ -25,11 +25,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	corev1 "k8s.io/api/core/v1"
 	"net/http"
 	"net/http/pprof"
 	"os"
 	"os/signal"
+	"path"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -37,8 +37,12 @@ import (
 	"syscall"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
+
 	"github.com/gorilla/mux"
 	"github.com/sirupsen/logrus"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
 	k8sevents "k8s.io/client-go/tools/record"
@@ -50,10 +54,13 @@ import (
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/metrics"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/modelvolume"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/objectstore"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/redact"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/runtime"
 	_ "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/runtime/crio" // register CRI-O factory
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/tenant"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/tracing"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 )
 
 // Config holds agent configuration
@@ -65,6 +72,21 @@ type Config struct {
 	// own tenant.
 	TenantLabel   string
 	CheckpointDir string
+	// ToolLogDir holds the tool logs (internal/toollog): what a tool
+	// printed, kept on the node. It is a directory of its own, under no
+	// directory the agent serves or copies off the node (servedDirs,
+	// toollog_root_test.go). Empty is DefaultToolLogDir.
+	ToolLogDir string
+	// RecordDir holds the records startup recovery reads (recoveryRecords:
+	// pod holds, capture markers), in a directory no data root change can
+	// move or hide (the chart mounts the host's /run/nvsnap). Empty keeps
+	// them under CheckpointDir only, where agents before it kept them.
+	RecordDir string
+	// PreviousCheckpointDirs are earlier checkpoint directories, as the
+	// agent sees them (read-write mounts). Each record is also written
+	// there, for an agent rolled back to one of them, and recovery reads
+	// them.
+	PreviousCheckpointDirs []string
 	// CRIUGhostLimit bounds, in bytes, the contents of one deleted file a
 	// dump saves (criu --ghost-limit); 0 is defaultGhostLimit.
 	CRIUGhostLimit int64
@@ -79,6 +101,13 @@ type Config struct {
 	// on its loopback, translated at its edge, when no other pod uses it
 	// (restore_address.go).
 	RestoreCapturedAddress bool
+
+	// NamespaceCapture configures namespace capture v2: a function
+	// namespace's pods captured and restored as one unit, with no
+	// controller or engine branches (docs/design/NAMESPACE-CAPTURE-V2.md).
+	// It does not switch v2 on or off: a namespace whose labels carry a
+	// function scope (nscapture.Config.ScopeLabels) is v2's.
+	NamespaceCapture NamespaceCaptureConfig
 	// IdentityRestore captures a Dynamo worker that registers in a shared
 	// etcd alone, with its etcd identity, and restores it as that identity
 	// (identity_etcd.go; --identity-restore).
@@ -330,6 +359,20 @@ const DefaultWriterPullSecret = "nvsnap-agent-pull" //nolint:gosec // secret nam
 
 // Agent is the NVSNAP node agent
 type Agent struct {
+	// markers serializes capture markers between a capture's start and
+	// end and startup recovery (capture_marker.go); epoch names this run.
+	markers struct {
+		mu    sync.Mutex
+		once  sync.Once
+		epoch string
+		// seen: when this run first judged each marker by its pod.
+		seen map[string]time.Time
+	}
+
+	// tenantScans bounds the tenant log scans in flight and keeps a run's
+	// scan for the next reader of the same run (tenant_text.go).
+	tenantScans tenantScanState
+
 	// identityDisabledSeen holds the identity records admission found
 	// with identity restore off, each counted once (identityRecordVisible).
 	identityDisabledSeen sync.Map
@@ -357,6 +400,13 @@ type Agent struct {
 	// leavingIgnored holds the leaving listings admission ignored and
 	// logged (leavingPod), so each is logged once.
 	leavingIgnored sync.Map
+	// recordNotUsedSeen holds the group records admission found and did
+	// not use, with why, each logged once (recordNotUsed).
+	recordNotUsedSeen sync.Map
+
+	// hostAliases keeps restored names in placeholders' /etc/hosts
+	// (restore_hostnames.go).
+	hostAliases hostAliasKeeper
 
 	// fabricSessions maps a multi-node gpushare session's pod key to its
 	// directory on this node (see gpushare_fabric.go).
@@ -397,7 +447,9 @@ type Agent struct {
 	runtime    runtime.Runtime
 	containerd *containerd.Client // non-nil only when runtime is containerd (for containerd-specific calls)
 	cuda       *cuda.Manager
-	server     *http.Server
+	// findGPUProcesses replaces cuda.FindGPUProcesses in tests.
+	findGPUProcesses func(context.Context) ([]int, error)
+	server           *http.Server
 
 	// captureBackend is the rootfs-only auto-capture loop's backend
 	// (Local hostpath + ConfigMap manifest registry). Non-nil only
@@ -443,10 +495,18 @@ type Agent struct {
 	// enabled; populated by startRootfsCapture before the webhook
 	// server starts.
 	kubeClient kubernetes.Interface
+	// recordedGen, when set (tests), stands in for the rank record a
+	// cachedir fetch reads its generation from (recordedCachedirGeneration).
+	recordedGen func(ctx context.Context, id string) (string, error)
 
 	// dynClient reads custom resources (grove_replicas.go); nil without
 	// a kube client.
 	dynClient dynamic.Interface
+
+	// nsCapture is namespace capture v2 (ns_capture.go), made once on
+	// first use; nil when it is off.
+	nsCaptureOnce sync.Once
+	nsCapture     *nsCapture
 
 	// groveReplicas, when set, reads a namespace's Grove scaling groups'
 	// replicas in place of the API (grove_replicas.go); for tests.
@@ -504,10 +564,24 @@ type Agent struct {
 	prewarmed sync.Map
 }
 
+// newAgentLogger is the agent's logger. Every entry is redacted
+// (internal/redact) before any hook or the formatter sees it: a log field
+// can hold a workload's log, or an error naming a signed URL.
+// (redact_guard_test.go fails when New builds its logger otherwise.)
+//
+// The standard logger redacts too: the package's own logrus calls
+// (logrus.WithField) and the components that fall back to
+// logrus.StandardLogger write the same log.
+func newAgentLogger() *logrus.Logger {
+	redact.Install(logrus.StandardLogger())
+	log := redact.NewLogger()
+	log.SetFormatter(&logrus.TextFormatter{FullTimestamp: true})
+	return log
+}
+
 // New creates a new agent
 func New(cfg Config) (*Agent, error) {
-	log := logrus.New()
-	log.SetFormatter(&logrus.TextFormatter{FullTimestamp: true})
+	log := newAgentLogger()
 	level, _ := logrus.ParseLevel(cfg.LogLevel)
 	log.SetLevel(level)
 
@@ -611,16 +685,32 @@ func New(cfg Config) (*Agent, error) {
 	return agent, nil
 }
 
+// recoverAtStart takes up what an earlier run of the agent left in
+// progress (recoveryRecords).
+func (a *Agent) recoverAtStart(ctx context.Context) {
+	// A capture this agent was holding pods for ended with its last run.
+	a.recoverPodHolds(a.log.WithField("subsys", "pod-hold"))
+	// Restored names kubelet may drop from a placeholder's /etc/hosts are
+	// kept by whichever run of the agent is up.
+	a.recoverHostAliasKeepers(hostNamesProcBase(), a.log.WithField("subsys", "host-aliases"))
+	// So did a dump it was running: replace what it may have left stopped.
+	go a.recoverInterruptedSources(ctx, a.log.WithField("subsys", "capture-marker"))
+}
+
 // Run starts the agent
 func (a *Agent) Run(ctx context.Context) error {
 	metrics.RegisterAgent()
+	// The output of the tools the agent runs stays on the node, in the
+	// tool log directory (internal/toollog). Failed captures' logs an
+	// earlier agent kept under a served checkpoint directory, this one or
+	// an earlier one, move there, and the restore work directories it
+	// left there go.
+	ConfigureToolLog(a.config)
+	a.moveLegacyToolOutput()
 	// Every agent exports nvsnap_build_info, whatever its capture method,
 	// so a missing series means an agent is not scraped.
 	a.publishBuildInfo()
-	// A capture this agent was holding pods for ended with its last run.
-	a.recoverPodHolds(a.log.WithField("subsys", "pod-hold"))
-	// So did a dump it was running: replace what it may have left stopped.
-	go a.recoverInterruptedSources(ctx, a.log.WithField("subsys", "capture-marker"))
+	a.recoverAtStart(ctx)
 
 	// OpenTelemetry. No-op when OTEL_EXPORTER_OTLP_ENDPOINT is unset,
 	// so prod clusters without Jaeger pay zero overhead.
@@ -636,147 +726,7 @@ func (a *Agent) Run(ctx context.Context) error {
 		}
 	}()
 
-	router := mux.NewRouter()
-
-	// RED metrics for every route: rate and status via APIRequestsTotal,
-	// duration via APIRequestDuration, keyed on the route TEMPLATE rather
-	// than the concrete path so checkpoint IDs never become label values.
-	// Registered outermost so it also observes requests the auth guard
-	// rejects -- a spike of 401s is exactly what the rollout needs to see.
-	router.Use(metrics.InstrumentRoute())
-
-	// Present the token on our own peer calls too. Set unconditionally: an
-	// agent in permissive mode still has peers that may already require it.
-	SetOutboundToken(a.config.AuthToken)
-
-	// Order matters: gorilla/mux runs middleware in registration order, so
-	// auth is registered FIRST. Otherwise pathVarGuard answers a malformed
-	// {id} with 400 before the caller is authenticated, telling an
-	// unauthenticated client which routes exist and how their variables are
-	// shaped. Authenticate, then validate.
-	if guard := tokenGuard(a.config.AuthMode, a.config.AuthToken, a.log); guard != nil {
-		router.Use(guard)
-		a.log.WithField("mode", a.config.AuthMode).Info("Agent API authentication enabled")
-	} else {
-		a.log.Warn("Agent API is UNAUTHENTICATED: set NVSNAP_AGENT_TOKEN and " +
-			"--auth-mode to require a bearer token (GH #486)")
-	}
-
-	// Every {id}/{hash}/{pod-uid} below names a directory under a hostPath
-	// mount. Validate them in one place so a route added later is covered
-	// without remembering to. See pathVarGuard in pathsafe.go.
-	router.Use(pathVarGuard)
-
-	// Metrics endpoint
-	router.Handle("/metrics", metrics.Handler()).Methods("GET")
-
-	// API routes
-	router.HandleFunc("/health", a.healthHandler).Methods("GET")
-	router.HandleFunc("/v1/checkpoint", a.checkpointHandler).Methods("POST")
-	// Multi-node gpushare: a group checkpoint drives one fabric session; the
-	// fabric routes serve this node's pods in a session to that driver.
-	router.HandleFunc("/v1/gpushare/group-checkpoint", a.groupCheckpointHandler).Methods("POST")
-	router.HandleFunc("/v1/gpushare/fabric/{session}/{namespace}/{pod}", a.fabricStateHandler).Methods("GET")
-	router.HandleFunc("/v1/gpushare/fabric/{session}/{namespace}/{pod}/verdict", a.fabricVerdictHandler).Methods("PUT")
-	router.HandleFunc("/v1/gpushare/fabric/{session}/{namespace}/{pod}/in", a.fabricInHandler).Methods("PUT")
-	router.HandleFunc("/v1/gpushare/fabric/{session}/{namespace}/{pod}/unlock", a.fabricUnlockHandler).Methods("PUT")
-	router.HandleFunc("/v1/gpushare/fabric/{session}/{namespace}/{pod}/open", a.fabricOpenHandler).Methods("PUT")
-	router.HandleFunc("/v1/gpushare/group-restore", a.groupRestoreHandler).Methods("POST")
-	router.HandleFunc("/v1/restore", a.restoreHandler).Methods("POST")
-	// Instance companions (criu_companion.go): a rank's connections, and
-	// the continue of a companion restored stopped.
-	router.HandleFunc("/v1/pods/{namespace}/{pod}/peers", a.peersHandler).Methods("GET")
-	// Capture preflight (capture_preflight.go): an instance's report, and
-	// the host checks of a pod on this node.
-	router.HandleFunc("/v1/capture-preflight/pod/{namespace}/{pod}", a.podPreflightHandler).Methods("GET")
-	router.HandleFunc("/v1/capture-preflight/{namespace}/{pod}", a.instancePreflightHandler).Methods("GET")
-	// A node bundle version, for a peer whose restore placeholder needs it
-	// (bundle_versions.go).
-	router.HandleFunc("/v1/bundles/{id}", a.bundleHandler).Methods("GET")
-	router.HandleFunc("/v1/group-freeze/{session}/{namespace}/{pod}", a.freezeHandler).Methods("GET", "POST")
-	router.HandleFunc("/v1/restore/manifest", a.getPlaceholderManifestHandler).Methods("POST")
-	router.HandleFunc("/v1/checkpoints", a.listCheckpointsHandler).Methods("GET")
-	// A ready rank's cache tree for the agent collecting its set
-	// (bearer-guarded like every agent-to-agent route).
-	router.HandleFunc("/v1/cache-rank/{key}/{ordinal}", a.cacheRankHandler).Methods("GET")
-	router.HandleFunc("/v1/containers", a.listContainersHandler).Methods("GET")
-	router.HandleFunc("/v1/gpu/processes", a.gpuProcessesHandler).Methods("GET")
-	router.HandleFunc("/v1/checkpoints/{id}", a.deleteCheckpointHandler).Methods("DELETE")
-	router.HandleFunc("/v1/checkpoints/{id}/files", a.listCheckpointFilesHandler).Methods("GET")
-	router.HandleFunc("/v1/checkpoints/{id}/file", a.readCheckpointFileHandler).Methods("GET")
-	// Phase 5d.1: peer-fanout manifest endpoint. Returns a flat,
-	// recursive list of every file in the checkpoint dir with size +
-	// modtime. Receivers iterate this list to drive parallel
-	// per-file downloads via /v1/checkpoints/{id}/file?path=...
-	router.HandleFunc("/v1/checkpoints/{id}/manifest", a.checkpointManifestHandler).Methods("GET")
-	// Phase 5d.1: cascading fetch entrypoint. Restore caller hits
-	// this BEFORE applying the restore manifest so the dump is
-	// guaranteed to exist on this node's hostPath. Tier order:
-	// same-node → peer agents → blob store (5d.2).
-	router.HandleFunc("/v1/checkpoints/{id}/ensure-local", a.ensureLocalHandler).Methods("POST")
-	// Rails over pods' own NICs: serve a checkpoint from a pod of its
-	// tenant scope on this node, for a fetch on another (rails_netns.go).
-	router.HandleFunc("/v1/rails/pod-serve/{id}", a.railsPodServeHandler).Methods("POST")
-
-	// pprof — for diagnosing cascade throughput on the actual cluster.
-	// Off-the-shelf net/http/pprof handlers registered on the agent's
-	// existing mux. Profiles accessible via curl/go-tool from inside
-	// the agent pod, e.g.
-	//   kubectl exec nvsnap-agent-X -- curl -sS \
-	//     localhost:8081/debug/pprof/profile?seconds=30 > cpu.pb
-	router.HandleFunc("/debug/pprof/", pprof.Index)
-	router.HandleFunc("/debug/pprof/cmdline", pprof.Cmdline)
-	router.HandleFunc("/debug/pprof/profile", pprof.Profile)
-	router.HandleFunc("/debug/pprof/symbol", pprof.Symbol)
-	router.HandleFunc("/debug/pprof/trace", pprof.Trace)
-	router.Handle("/debug/pprof/goroutine", pprof.Handler("goroutine"))
-	router.Handle("/debug/pprof/heap", pprof.Handler("heap"))
-	router.Handle("/debug/pprof/allocs", pprof.Handler("allocs"))
-	router.Handle("/debug/pprof/block", pprof.Handler("block"))
-	router.Handle("/debug/pprof/mutex", pprof.Handler("mutex"))
-	router.Handle("/debug/pprof/threadcreate", pprof.Handler("threadcreate"))
-
-	// Rootfs-only multi-GPU peer endpoints. Mirror the CRIU
-	// manifest/file pair above but root in <RootfsCapture.CacheDir>/<hash>.
-	// EnsureCaptureLocal (capture_cascade.go) drives these from a peer
-	// agent when the in-agent admission webhook resolves a hash that
-	// landed on a different node than the one answering the webhook.
-	router.HandleFunc("/v1/captures/{hash}/manifest", a.captureManifestHandler).Methods("GET")
-	router.HandleFunc("/v1/captures/{hash}/file", a.captureFileHandler).Methods("GET")
-	// Rootfs cascade fan-out trigger (GH #114). The CRIU sibling
-	// (/v1/checkpoints/{id}/ensure-local) exists; this is the
-	// rootfs analog. Synchronously calls EnsureCaptureLocal:
-	// returns when the per-hash rootfs cache is populated on this
-	// node (or all peer tiers failed). The eventual webhook fix
-	// for #114 will inject an init container that POSTs here on
-	// each receiver, instead of pinning the pod via nodeAffinity
-	// to the source node.
-	router.HandleFunc("/v1/captures/{hash}/ensure-local", a.ensureCaptureLocalHandler).Methods("POST")
-
-	// Cross-cluster pull-through (docs/design/cross-cluster-replication.md).
-	// Probes the replication home + peer buckets for {hash}, downloads the
-	// capture, and replays the commit locally (manifest CM + L2 rox PVC) so
-	// NVCA and the webhook find it warm. 404 if no configured bucket holds
-	// the hash; 501 if replication isn't enabled on this agent.
-	router.HandleFunc("/v1/replicate/{hash}", a.replicateHandler).Methods("POST")
-
-	// nvsnap#194: per-restore-pod OverlayFS unions on top of the
-	// rootfs capture's read-only tree, so workloads that write into
-	// captured cache dirs (vLLM compile cache, etc.) stop crashing
-	// with EROFS. Routes are an out-of-band trigger for the webhook
-	// (in-process prep is the primary path) and a manual cleanup hook
-	// for tests / debugging.
-	router.HandleFunc("/v1/restore/overlay", a.prepareRestoreOverlayHandler).Methods("POST")
-	router.HandleFunc("/v1/restore/overlay/{pod-uid}", a.cleanupRestoreOverlayHandler).Methods("DELETE")
-	// nvsnap#202: async overlay-prep for nvsnap-mount-prep init container.
-	// Webhook patches a tiny init container into the restored pod; the
-	// init container POSTs /v1/restore/prep then polls
-	// /v1/restore/prep/{pod-uid} until state=ready. Moves the mount
-	// work out of K8s admission (where the 10–30s budget is too tight
-	// for hundreds of OverlayFS mounts) into pod-lifecycle.
-	router.HandleFunc("/v1/restore/prep", a.startRestorePrepHandler).Methods("POST")
-	router.HandleFunc("/v1/restore/prep/{pod-uid}", a.statusRestorePrepHandler).Methods("GET")
-	router.HandleFunc("/v1/restore/prep/{pod-uid}", a.cleanupRestorePrepHandler).Methods("DELETE")
+	router := a.newRouter()
 
 	// Node-local model cache: its peer routes and its controller.
 	a.startNodeModelCache(ctx, router)
@@ -907,7 +857,7 @@ func (a *Agent) healthHandler(w http.ResponseWriter, r *http.Request) {
 func (a *Agent) checkpointHandler(w http.ResponseWriter, r *http.Request) {
 	var req CheckpointRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, fmt.Sprintf("invalid request: %v", err), http.StatusBadRequest)
+		failErr(w, http.StatusBadRequest, err, codeRequestInvalid)
 		return
 	}
 
@@ -933,18 +883,12 @@ func (a *Agent) checkpointHandler(w http.ResponseWriter, r *http.Request) {
 			metrics.CheckpointTotal.WithLabelValues("redirected", workload, ns).Inc()
 			a.log.WithField("backend", string(redirect.Backend)).
 				Warn("Checkpoint redirected to rootfs capture path")
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusUnprocessableEntity)
-			_ = json.NewEncoder(w).Encode(map[string]string{
-				"redirect": "rootfs",
-				"backend":  string(redirect.Backend),
-				"reason":   redirect.Error(),
-			})
+			writeRedirect(w, redirect.Backend)
 			return
 		}
 		metrics.CheckpointTotal.WithLabelValues("failed", workload, ns).Inc()
 		a.log.WithError(err).Error("Checkpoint failed")
-		http.Error(w, fmt.Sprintf("checkpoint failed: %v", err), http.StatusInternalServerError)
+		writeFailure(w, http.StatusInternalServerError, checkpointFailure(err))
 		return
 	}
 
@@ -966,7 +910,7 @@ var restoreForRequest = (*Agent).restoreProbed
 func (a *Agent) restoreHandler(w http.ResponseWriter, r *http.Request) {
 	var req RestoreRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, fmt.Sprintf("invalid request: %v", err), http.StatusBadRequest)
+		failErr(w, http.StatusBadRequest, err, codeRequestInvalid)
 		return
 	}
 
@@ -1013,7 +957,7 @@ func (a *Agent) deleteCheckpointHandler(w http.ResponseWriter, r *http.Request) 
 	id := mux.Vars(r)["id"]
 	dir := filepath.Join(a.config.CheckpointDir, id)
 	if _, err := os.Stat(dir); os.IsNotExist(err) {
-		http.Error(w, "checkpoint not found", http.StatusNotFound)
+		fail(w, http.StatusNotFound, codeNotFound, report.Msg("checkpoint not found"))
 		return
 	}
 	// A copy a pod on this node restores from, or restored from, stays: a
@@ -1021,25 +965,190 @@ func (a *Agent) deleteCheckpointHandler(w http.ResponseWriter, r *http.Request) 
 	// pull it from under a restore. Its own node retires it once no pod
 	// holds it.
 	if pod, err := a.podRestoringFrom(r.Context(), id); err != nil || pod != "" {
-		why := "pod " + pod + " on this node restores from it"
+		why := report.Join(report.Msg("checkpoint kept: pod"), report.Name(pod), report.Msg("on this node restores from it"))
 		if err != nil {
-			why = "cannot tell whether a pod on this node restores from it: " + err.Error()
+			why = report.Join(report.Msg("checkpoint kept: cannot tell whether a pod on this node restores from it:"), report.SafeOf(err, codeInternal))
 		}
-		http.Error(w, "checkpoint kept: "+why, http.StatusConflict)
+		fail(w, http.StatusConflict, codeConflict, why)
 		return
 	}
-	if err := os.RemoveAll(dir); err != nil {
-		http.Error(w, fmt.Sprintf("failed to delete: %v", err), http.StatusInternalServerError)
+	var removeErr error
+	if strings.HasPrefix(id, webhook.FallbackCapturePrefix) {
+		_, removeErr = a.retireCachedirCapture(id, nil)
+	} else {
+		removeErr = os.RemoveAll(dir)
+	}
+	if err := removeErr; err != nil {
+		failErr(w, http.StatusInternalServerError, err, codeInternal)
 		return
 	}
 	a.log.WithField("id", id).Info("Deleted checkpoint")
 	w.WriteHeader(http.StatusNoContent)
 }
 
+// newRouter is the agent's API: every route but the node model cache's,
+// which startNodeModelCache adds once its cache runs. Behind it, in order:
+// the route metrics, the bearer guard, and pathVarGuard.
+func (a *Agent) newRouter() *mux.Router {
+	router := mux.NewRouter()
+
+	// RED metrics for every route: rate and status via APIRequestsTotal,
+	// duration via APIRequestDuration, keyed on the route TEMPLATE rather
+	// than the concrete path so checkpoint IDs never become label values.
+	// Registered outermost so it also observes requests the auth guard
+	// rejects -- a spike of 401s is exactly what the rollout needs to see.
+	router.Use(metrics.InstrumentRoute())
+
+	// Present the token on our own peer calls too. Set unconditionally: an
+	// agent in permissive mode still has peers that may already require it.
+	SetOutboundToken(a.config.AuthToken)
+
+	// Order matters: gorilla/mux runs middleware in registration order, so
+	// auth is registered FIRST. Otherwise pathVarGuard answers a malformed
+	// {id} with 400 before the caller is authenticated, telling an
+	// unauthenticated client which routes exist and how their variables are
+	// shaped. Authenticate, then validate.
+	if guard := tokenGuard(a.config.AuthMode, a.config.AuthToken, a.log); guard != nil {
+		router.Use(guard)
+		a.log.WithField("mode", a.config.AuthMode).Info("Agent API authentication enabled")
+	} else {
+		a.log.Warn("Agent API is UNAUTHENTICATED: set NVSNAP_AGENT_TOKEN and " +
+			"--auth-mode to require a bearer token (GH #486)")
+	}
+
+	// Every {id}/{hash}/{pod-uid} below names a directory under a hostPath
+	// mount. Validate them in one place so a route added later is covered
+	// without remembering to. See pathVarGuard in pathsafe.go.
+	router.Use(pathVarGuard)
+
+	// Metrics endpoint
+	router.Handle("/metrics", metrics.Handler()).Methods("GET")
+
+	// API routes
+	router.HandleFunc("/health", a.healthHandler).Methods("GET")
+	// Readiness: a running agent is ready. An agent whose data is on the
+	// image filesystem never gets here; it serves ServeDataFSBlocked,
+	// whose /ready fails (data_fs_guard.go).
+	router.HandleFunc("/ready", readyHandler).Methods("GET")
+	router.HandleFunc("/v1/checkpoint", a.checkpointHandler).Methods("POST")
+	// Multi-node gpushare: a group checkpoint drives one fabric session; the
+	// fabric routes serve this node's pods in a session to that driver.
+	router.HandleFunc("/v1/gpushare/group-checkpoint", a.groupCheckpointHandler).Methods("POST")
+	router.HandleFunc("/v1/gpushare/fabric/{session}/{namespace}/{pod}", a.fabricStateHandler).Methods("GET")
+	router.HandleFunc("/v1/gpushare/fabric/{session}/{namespace}/{pod}/verdict", a.fabricVerdictHandler).Methods("PUT")
+	router.HandleFunc("/v1/gpushare/fabric/{session}/{namespace}/{pod}/in", a.fabricInHandler).Methods("PUT")
+	router.HandleFunc("/v1/gpushare/fabric/{session}/{namespace}/{pod}/unlock", a.fabricUnlockHandler).Methods("PUT")
+	router.HandleFunc("/v1/gpushare/fabric/{session}/{namespace}/{pod}/open", a.fabricOpenHandler).Methods("PUT")
+	router.HandleFunc("/v1/gpushare/group-restore", a.groupRestoreHandler).Methods("POST")
+	router.HandleFunc("/v1/restore", a.restoreHandler).Methods("POST")
+	// Instance companions (criu_companion.go): a rank's connections, and
+	// the continue of a companion restored stopped.
+	router.HandleFunc("/v1/pods/{namespace}/{pod}/peers", a.peersHandler).Methods("GET")
+	// A namespace capture's edge check (ns_capture.go).
+	router.HandleFunc("/v1/pods/{namespace}/{pod}/inbound", a.inboundHandler).Methods("GET")
+	router.HandleFunc("/v1/pods/{namespace}/{pod}/worker-state", a.workerStateHandler).Methods("GET")
+	// Capture preflight (capture_preflight.go): an instance's report, and
+	// the host checks of a pod on this node.
+	router.HandleFunc("/v1/capture-preflight/pod/{namespace}/{pod}", a.podPreflightHandler).Methods("GET")
+	router.HandleFunc("/v1/capture-preflight/{namespace}/{pod}", a.instancePreflightHandler).Methods("GET")
+	// A node bundle version, for a peer whose restore placeholder needs it
+	// (bundle_versions.go).
+	router.HandleFunc("/v1/bundles/{id}", a.bundleHandler).Methods("GET")
+	router.HandleFunc("/v1/group-freeze/{session}/{namespace}/{pod}", a.freezeHandler).Methods("GET", "POST")
+	router.HandleFunc("/v1/restore/manifest", a.getPlaceholderManifestHandler).Methods("POST")
+	router.HandleFunc("/v1/checkpoints", a.listCheckpointsHandler).Methods("GET")
+	// A ready rank's cache tree for the agent collecting its set
+	// (bearer-guarded like every agent-to-agent route).
+	router.HandleFunc("/v1/cache-rank/{key}/{ordinal}", a.cacheRankHandler).Methods("GET")
+	router.HandleFunc("/v1/containers", a.listContainersHandler).Methods("GET")
+	router.HandleFunc("/v1/gpu/processes", a.gpuProcessesHandler).Methods("GET")
+	router.HandleFunc("/v1/checkpoints/{id}", a.deleteCheckpointHandler).Methods("DELETE")
+	router.HandleFunc("/v1/checkpoints/{id}/files", a.listCheckpointFilesHandler).Methods("GET")
+	router.HandleFunc("/v1/checkpoints/{id}/file", a.readCheckpointFileHandler).Methods("GET")
+	// A group restore's driver reads each GPU rank's clock budget input
+	// here (groupClockBudget).
+	router.HandleFunc("/v1/checkpoints/{id}/restore-clock", a.restoreClockInputHandler).Methods("GET")
+	// Phase 5d.1: peer-fanout manifest endpoint. Returns a flat,
+	// recursive list of every file in the checkpoint dir with size +
+	// modtime. Receivers iterate this list to drive parallel
+	// per-file downloads via /v1/checkpoints/{id}/file?path=...
+	router.HandleFunc("/v1/checkpoints/{id}/manifest", a.checkpointManifestHandler).Methods("GET")
+	// Phase 5d.1: cascading fetch entrypoint. Restore caller hits
+	// this BEFORE applying the restore manifest so the dump is
+	// guaranteed to exist on this node's hostPath. Tier order:
+	// same-node → peer agents → blob store (5d.2).
+	router.HandleFunc("/v1/checkpoints/{id}/ensure-local", a.ensureLocalHandler).Methods("POST")
+	// Rails over pods' own NICs: serve a checkpoint from a pod of its
+	// tenant scope on this node, for a fetch on another (rails_netns.go).
+	router.HandleFunc("/v1/rails/pod-serve/{id}", a.railsPodServeHandler).Methods("POST")
+
+	// pprof — for diagnosing cascade throughput on the actual cluster.
+	// Off-the-shelf net/http/pprof handlers registered on the agent's
+	// existing mux. Profiles accessible via curl/go-tool from inside
+	// the agent pod, e.g.
+	//   kubectl exec nvsnap-agent-X -- curl -sS \
+	//     localhost:8081/debug/pprof/profile?seconds=30 > cpu.pb
+	router.HandleFunc("/debug/pprof/", pprof.Index)
+	router.HandleFunc("/debug/pprof/cmdline", pprof.Cmdline)
+	router.HandleFunc("/debug/pprof/profile", pprof.Profile)
+	router.HandleFunc("/debug/pprof/symbol", pprof.Symbol)
+	router.HandleFunc("/debug/pprof/trace", pprof.Trace)
+	router.Handle("/debug/pprof/goroutine", pprof.Handler("goroutine"))
+	router.Handle("/debug/pprof/heap", pprof.Handler("heap"))
+	router.Handle("/debug/pprof/allocs", pprof.Handler("allocs"))
+	router.Handle("/debug/pprof/block", pprof.Handler("block"))
+	router.Handle("/debug/pprof/mutex", pprof.Handler("mutex"))
+	router.Handle("/debug/pprof/threadcreate", pprof.Handler("threadcreate"))
+
+	// Rootfs-only multi-GPU peer endpoints. Mirror the CRIU
+	// manifest/file pair above but root in <RootfsCapture.CacheDir>/<hash>.
+	// EnsureCaptureLocal (capture_cascade.go) drives these from a peer
+	// agent when the in-agent admission webhook resolves a hash that
+	// landed on a different node than the one answering the webhook.
+	router.HandleFunc("/v1/captures/{hash}/manifest", a.captureManifestHandler).Methods("GET")
+	router.HandleFunc("/v1/captures/{hash}/file", a.captureFileHandler).Methods("GET")
+	// Rootfs cascade fan-out trigger (GH #114). The CRIU sibling
+	// (/v1/checkpoints/{id}/ensure-local) exists; this is the
+	// rootfs analog. Synchronously calls EnsureCaptureLocal:
+	// returns when the per-hash rootfs cache is populated on this
+	// node (or all peer tiers failed). The eventual webhook fix
+	// for #114 will inject an init container that POSTs here on
+	// each receiver, instead of pinning the pod via nodeAffinity
+	// to the source node.
+	router.HandleFunc("/v1/captures/{hash}/ensure-local", a.ensureCaptureLocalHandler).Methods("POST")
+
+	// Cross-cluster pull-through (docs/design/cross-cluster-replication.md).
+	// Probes the replication home + peer buckets for {hash}, downloads the
+	// capture, and replays the commit locally (manifest CM + L2 rox PVC) so
+	// NVCA and the webhook find it warm. 404 if no configured bucket holds
+	// the hash; 501 if replication isn't enabled on this agent.
+	router.HandleFunc("/v1/replicate/{hash}", a.replicateHandler).Methods("POST")
+
+	// nvsnap#194: per-restore-pod OverlayFS unions on top of the
+	// rootfs capture's read-only tree, so workloads that write into
+	// captured cache dirs (vLLM compile cache, etc.) stop crashing
+	// with EROFS. Routes are an out-of-band trigger for the webhook
+	// (in-process prep is the primary path) and a manual cleanup hook
+	// for tests / debugging.
+	router.HandleFunc("/v1/restore/overlay", a.prepareRestoreOverlayHandler).Methods("POST")
+	router.HandleFunc("/v1/restore/overlay/{pod-uid}", a.cleanupRestoreOverlayHandler).Methods("DELETE")
+	// nvsnap#202: async overlay-prep for nvsnap-mount-prep init container.
+	// Webhook patches a tiny init container into the restored pod; the
+	// init container POSTs /v1/restore/prep then polls
+	// /v1/restore/prep/{pod-uid} until state=ready. Moves the mount
+	// work out of K8s admission (where the 10–30s budget is too tight
+	// for hundreds of OverlayFS mounts) into pod-lifecycle.
+	router.HandleFunc("/v1/restore/prep", a.startRestorePrepHandler).Methods("POST")
+	router.HandleFunc("/v1/restore/prep/{pod-uid}", a.statusRestorePrepHandler).Methods("GET")
+	router.HandleFunc("/v1/restore/prep/{pod-uid}", a.cleanupRestorePrepHandler).Methods("DELETE")
+
+	return router
+}
+
 func (a *Agent) listCheckpointsHandler(w http.ResponseWriter, r *http.Request) {
 	entries, err := os.ReadDir(a.config.CheckpointDir)
 	if err != nil {
-		http.Error(w, fmt.Sprintf("failed to list checkpoints: %v", err), http.StatusInternalServerError)
+		failErr(w, http.StatusInternalServerError, err, codeInternal)
 		return
 	}
 
@@ -1088,7 +1197,7 @@ func (a *Agent) listCheckpointsHandler(w http.ResponseWriter, r *http.Request) {
 func (a *Agent) listContainersHandler(w http.ResponseWriter, r *http.Request) {
 	containers, err := a.runtime.ListContainers(r.Context())
 	if err != nil {
-		http.Error(w, fmt.Sprintf("failed to list containers: %v", err), http.StatusInternalServerError)
+		failErr(w, http.StatusInternalServerError, err, codeInternal)
 		return
 	}
 
@@ -1100,7 +1209,7 @@ func (a *Agent) listContainersHandler(w http.ResponseWriter, r *http.Request) {
 func (a *Agent) gpuProcessesHandler(w http.ResponseWriter, r *http.Request) {
 	pids, err := a.cuda.FindGPUProcesses(r.Context())
 	if err != nil {
-		http.Error(w, fmt.Sprintf("failed to get GPU processes: %v", err), http.StatusInternalServerError)
+		failErr(w, http.StatusInternalServerError, err, codeInternal)
 		return
 	}
 
@@ -1115,14 +1224,14 @@ func (a *Agent) gpuProcessesHandler(w http.ResponseWriter, r *http.Request) {
 func (a *Agent) getPlaceholderManifestHandler(w http.ResponseWriter, r *http.Request) {
 	var req PlaceholderManifestRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, fmt.Sprintf("invalid request: %v", err), http.StatusBadRequest)
+		failErr(w, http.StatusBadRequest, err, codeRequestInvalid)
 		return
 	}
 
 	manifest, err := a.GeneratePlaceholderManifest(r.Context(), req)
 	if err != nil {
 		a.log.WithError(err).Error("Generate manifest failed")
-		http.Error(w, fmt.Sprintf("generate manifest failed: %v", err), http.StatusInternalServerError)
+		failErr(w, http.StatusInternalServerError, err, codeInternal)
 		return
 	}
 
@@ -1139,7 +1248,7 @@ func (a *Agent) listCheckpointFilesHandler(w http.ResponseWriter, r *http.Reques
 
 	// Validate checkpoint exists
 	if _, err := os.Stat(checkpointDir); os.IsNotExist(err) {
-		http.Error(w, "checkpoint not found", http.StatusNotFound)
+		fail(w, http.StatusNotFound, codeNotFound, report.Msg("checkpoint not found"))
 		return
 	}
 
@@ -1148,7 +1257,7 @@ func (a *Agent) listCheckpointFilesHandler(w http.ResponseWriter, r *http.Reques
 	if relPath != "" {
 		cleaned := filepath.Clean(relPath)
 		if strings.Contains(cleaned, "..") {
-			http.Error(w, "invalid path", http.StatusBadRequest)
+			fail(w, http.StatusBadRequest, codeRequestInvalid, report.Msg("invalid path"))
 			return
 		}
 		targetDir = filepath.Join(checkpointDir, cleaned)
@@ -1157,13 +1266,34 @@ func (a *Agent) listCheckpointFilesHandler(w http.ResponseWriter, r *http.Reques
 	// Double-check the resolved path is still under checkpointDir
 	absTarget, err := filepath.Abs(targetDir)
 	if err != nil || !strings.HasPrefix(absTarget, checkpointDir) {
-		http.Error(w, "invalid path", http.StatusBadRequest)
+		fail(w, http.StatusBadRequest, codeRequestInvalid, report.Msg("invalid path"))
+		return
+	}
+	serves, ok := a.peerServes(w, r, id, true)
+	if !ok {
+		return
+	}
+	// The agent's private output is never listed, whatever aliases it
+	// under a served tree (inPrivateDir).
+	if a.config.inPrivateDir(targetDir) {
+		fail(w, http.StatusNotFound, codeNotFound, report.Msg("failed to read directory"))
+		return
+	}
+	private := a.config.privateIDs()
+	relDir, _ := filepath.Rel(checkpointDir, targetDir)
+	relDir = filepath.ToSlash(relDir)
+	if !serves(relDir, true) {
+		fail(w, http.StatusNotFound, codeNotFound, report.Msg("failed to read directory"))
+		return
+	}
+	if real, rerr := filepath.EvalSymlinks(targetDir); rerr != nil || !servesResolved(serves, checkpointDir, real, true) {
+		fail(w, http.StatusNotFound, codeNotFound, report.Msg("failed to read directory"))
 		return
 	}
 
 	entries, err := os.ReadDir(targetDir)
 	if err != nil {
-		http.Error(w, fmt.Sprintf("failed to read directory: %v", err), http.StatusInternalServerError)
+		failErr(w, http.StatusInternalServerError, err, codeInternal)
 		return
 	}
 
@@ -1175,7 +1305,10 @@ func (a *Agent) listCheckpointFilesHandler(w http.ResponseWriter, r *http.Reques
 	files := make([]fileEntry, 0, len(entries))
 	for _, entry := range entries {
 		info, err := entry.Info()
-		if err != nil {
+		if err != nil || !serves(path.Join(relDir, entry.Name()), entry.IsDir()) {
+			continue
+		}
+		if id, ok := idOf(filepath.Join(targetDir, entry.Name())); (ok && private[id]) || a.config.legacyPrivateAt(filepath.Join(targetDir, entry.Name())) {
 			continue
 		}
 		files = append(files, fileEntry{
@@ -1219,9 +1352,37 @@ func (a *Agent) checkpointManifestHandler(w http.ResponseWriter, r *http.Request
 	id := mux.Vars(r)["id"]
 	checkpointDir := filepath.Join(a.config.CheckpointDir, id)
 	if _, err := os.Stat(checkpointDir); os.IsNotExist(err) {
-		http.Error(w, "checkpoint not found", http.StatusNotFound)
+		fail(w, http.StatusNotFound, codeNotFound, report.Msg("checkpoint not found"))
 		return
 	}
+	// A cachedir capture's listing names its generation: the fetch asks
+	// every file of that one (readCheckpointFileHandler). It is read
+	// before the manifest the serving rule comes from, so the check
+	// after the walk covers both.
+	cachedir := strings.HasPrefix(id, webhook.FallbackCapturePrefix)
+	var generation string
+	if cachedir {
+		var gerr error
+		if generation, gerr = cachedirGeneration(checkpointDir); gerr != nil {
+			fail(w, http.StatusNotFound, codeNotFound, report.Msg("checkpoint not found"))
+			return
+		}
+	}
+	// A fetch names the generation its record names; any other is refused,
+	// listing included (S3: the peer serves only the generation asked for).
+	if want := r.URL.Query().Get(cachedirGenerationParam); cachedir && want != "" && want != generation {
+		fail(w, http.StatusConflict, codeConflict, report.Msg("this node holds another generation of the capture"))
+		return
+	}
+	serves, ok := a.peerServes(w, r, id, true)
+	if !ok {
+		return
+	}
+	if a.config.inPrivateDir(checkpointDir) {
+		fail(w, http.StatusNotFound, codeNotFound, report.Msg("checkpoint not found"))
+		return
+	}
+	private := a.config.privateIDs()
 
 	type manifestFile struct {
 		Path  string `json:"path"`
@@ -1236,6 +1397,9 @@ func (a *Agent) checkpointManifestHandler(w http.ResponseWriter, r *http.Request
 		if err != nil {
 			return err
 		}
+		if err := a.config.privateWalkDir(private, path, info); err != nil {
+			return err
+		}
 		if info.IsDir() || !info.Mode().IsRegular() {
 			return nil
 		}
@@ -1243,7 +1407,7 @@ func (a *Agent) checkpointManifestHandler(w http.ResponseWriter, r *http.Request
 		if err != nil {
 			return err
 		}
-		if nodeLocalCheckpointFile(rel) {
+		if nodeLocalCheckpointFile(rel) || !serves(filepath.ToSlash(rel), false) {
 			return nil
 		}
 		files = append(files, manifestFile{
@@ -1255,17 +1419,77 @@ func (a *Agent) checkpointManifestHandler(w http.ResponseWriter, r *http.Request
 		return nil
 	})
 	if err != nil {
-		http.Error(w, fmt.Sprintf("walk: %v", err), http.StatusInternalServerError)
+		failErr(w, http.StatusInternalServerError, err, codeInternal)
 		return
+	}
+	if cachedir {
+		afterCachedirListed(id)
+		// The listing is of one generation only if it is the same after
+		// the walk as before it.
+		if after, gerr := cachedirGeneration(checkpointDir); gerr != nil || after != generation {
+			fail(w, http.StatusConflict, codeConflict, report.Msg("the capture changed while it was listed"))
+			return
+		}
 	}
 
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]interface{}{
+	out := map[string]interface{}{
 		"checkpoint_id": id,
 		"total_size":    totalSize,
 		"file_count":    len(files),
 		"files":         files,
-	})
+	}
+	if cachedir {
+		out["generation"] = generation
+	}
+	_ = json.NewEncoder(w).Encode(out)
+}
+
+// peerCachedirRefusedSpan traces a peer request refused for a cachedir
+// capture the receiving side would refuse.
+const peerCachedirRefusedSpan = "peer.cachedir_refused"
+
+// peerServes is cachedirServed for a peer API handler: what of checkpoint
+// id it may serve (all of a checkpoint that is not a cachedir capture);
+// false, with 404 written, for a cachedir capture this node may not serve.
+// fresh judges the tree as it is now (the manifest and listing requests a
+// fetch starts with); a file request uses the set last judged, and a file
+// gone since is not found when it is opened.
+func (a *Agent) peerServes(w http.ResponseWriter, r *http.Request, id string, fresh bool) (func(rel string, dir bool) bool, bool) {
+	serves, cachedir := a.cachedirServed(id, fresh)
+	switch {
+	case !cachedir:
+		return func(string, bool) bool { return true }, true
+	case serves == nil:
+		_, span := tracing.Tracer().Start(r.Context(), peerCachedirRefusedSpan,
+			trace.WithAttributes(attribute.String("nvsnap.checkpoint", id), attribute.String("nvsnap.peer_route", r.URL.Path)))
+		spanFailed(span, report.Msg("cachedir capture refused"))
+		span.End()
+		a.log.WithFields(logrus.Fields{"checkpoint": id, "route": r.URL.Path}).
+			Info("peer API: not serving a cachedir capture the receiving side would refuse (invalid or incomplete)")
+		fail(w, http.StatusNotFound, codeNotFound, report.Msg("checkpoint not found"))
+		return nil, false
+	}
+	afterCachedirServesRead(id)
+	return serves, true
+}
+
+// servesResolved reports whether serves allows real, a path with its links
+// resolved, under checkpoint directory root (resolved too): a path outside
+// it, or one that cannot be told, is not served.
+func servesResolved(serves func(rel string, dir bool) bool, root, real string, dir bool) bool {
+	if serves == nil {
+		return false
+	}
+	realRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		return false
+	}
+	rel, err := filepath.Rel(realRoot, real)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return false
+	}
+	return serves(filepath.ToSlash(rel), dir)
 }
 
 // ensureLocalHandler runs EnsureLocal synchronously and returns once
@@ -1278,12 +1502,12 @@ func (a *Agent) checkpointManifestHandler(w http.ResponseWriter, r *http.Request
 func (a *Agent) ensureLocalHandler(w http.ResponseWriter, r *http.Request) {
 	id := mux.Vars(r)["id"]
 	if id == "" {
-		http.Error(w, "checkpoint id required", http.StatusBadRequest)
+		fail(w, http.StatusBadRequest, codeRequestInvalid, report.Msg("checkpoint id required"))
 		return
 	}
 	if err := a.EnsureLocal(r.Context(), id); err != nil {
 		a.log.WithError(err).WithField("checkpoint_id", id).Warn("ensure-local cascade failed")
-		http.Error(w, err.Error(), http.StatusBadGateway)
+		failErr(w, http.StatusBadGateway, err, codeBadGateway)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
@@ -1302,12 +1526,12 @@ func (a *Agent) ensureLocalHandler(w http.ResponseWriter, r *http.Request) {
 func (a *Agent) ensureCaptureLocalHandler(w http.ResponseWriter, r *http.Request) {
 	hash := mux.Vars(r)["hash"]
 	if hash == "" {
-		http.Error(w, "capture hash required", http.StatusBadRequest)
+		fail(w, http.StatusBadRequest, codeRequestInvalid, report.Msg("capture hash required"))
 		return
 	}
 	if err := a.EnsureCaptureLocal(r.Context(), hash); err != nil {
 		a.log.WithError(err).WithField("hash", hash).Warn("ensure-capture-local cascade failed")
-		http.Error(w, err.Error(), http.StatusBadGateway)
+		failErr(w, http.StatusBadGateway, err, codeBadGateway)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
@@ -1318,7 +1542,7 @@ func (a *Agent) readCheckpointFileHandler(w http.ResponseWriter, r *http.Request
 	id := mux.Vars(r)["id"]
 	relPath := r.URL.Query().Get("path")
 	if relPath == "" {
-		http.Error(w, "path parameter required", http.StatusBadRequest)
+		fail(w, http.StatusBadRequest, codeRequestInvalid, report.Msg("path parameter required"))
 		return
 	}
 
@@ -1326,7 +1550,27 @@ func (a *Agent) readCheckpointFileHandler(w http.ResponseWriter, r *http.Request
 
 	// Validate checkpoint exists
 	if _, err := os.Stat(checkpointDir); os.IsNotExist(err) {
-		http.Error(w, "checkpoint not found", http.StatusNotFound)
+		fail(w, http.StatusNotFound, codeNotFound, report.Msg("checkpoint not found"))
+		return
+	}
+	// A file of a cachedir capture is served only of the generation the
+	// fetch asks for, checked before the manifest the serving rule
+	// comes from is read and after the file is opened
+	// (cachedirGeneration).
+	generation := ""
+	if strings.HasPrefix(id, webhook.FallbackCapturePrefix) {
+		generation = r.URL.Query().Get(cachedirGenerationParam)
+		if g, gerr := cachedirGeneration(checkpointDir); generation == "" || gerr != nil || g != generation {
+			fail(w, http.StatusConflict, codeConflict, report.Msg("not the generation asked for"))
+			return
+		}
+	}
+	serves, ok := a.peerServes(w, r, id, false)
+	if !ok {
+		return
+	}
+	if !serves(filepath.ToSlash(relPath), false) {
+		fail(w, http.StatusNotFound, codeNotFound, report.Msg("file not found"))
 		return
 	}
 
@@ -1335,20 +1579,27 @@ func (a *Agent) readCheckpointFileHandler(w http.ResponseWriter, r *http.Request
 	targetFile, err := resolveWithinRoot(checkpointDir, relPath)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			http.Error(w, "file not found", http.StatusNotFound)
+			fail(w, http.StatusNotFound, codeNotFound, report.Msg("file not found"))
 		} else {
-			http.Error(w, "invalid path", http.StatusBadRequest)
+			fail(w, http.StatusBadRequest, codeRequestInvalid, report.Msg("invalid path"))
 		}
 		return
 	}
 
+	// What a link leads to is served only if it is served itself: a
+	// listed path that is a link must not hand out a file the serving
+	// rules leave out (a private one the manifest does not list).
+	if a.config.inPrivateDir(targetFile) || !servesResolved(serves, checkpointDir, targetFile, false) {
+		fail(w, http.StatusNotFound, codeNotFound, report.Msg("file not found"))
+		return
+	}
 	info, err := os.Stat(targetFile)
 	if err != nil {
-		http.Error(w, "file not found", http.StatusNotFound)
+		fail(w, http.StatusNotFound, codeNotFound, report.Msg("file not found"))
 		return
 	}
 	if info.IsDir() {
-		http.Error(w, "path is a directory", http.StatusBadRequest)
+		fail(w, http.StatusBadRequest, codeRequestInvalid, report.Msg("path is a directory"))
 		return
 	}
 
@@ -1359,10 +1610,22 @@ func (a *Agent) readCheckpointFileHandler(w http.ResponseWriter, r *http.Request
 	// receiver saturate network bandwidth on a single file).
 	f, err := os.Open(targetFile)
 	if err != nil {
-		http.Error(w, fmt.Sprintf("failed to open file: %v", err), http.StatusInternalServerError)
+		failErr(w, http.StatusInternalServerError, err, codeInternal)
 		return
 	}
 	defer func() { _ = f.Close() }()
+	if generation != "" {
+		afterCachedirFileOpened(id)
+		if g, gerr := cachedirGeneration(checkpointDir); gerr != nil || g != generation {
+			fail(w, http.StatusConflict, codeConflict, report.Msg("the capture changed while the file was opened"))
+			return
+		}
+		// What is served is what was opened.
+		if info, err = f.Stat(); err != nil {
+			fail(w, http.StatusNotFound, codeNotFound, report.Msg("file not found"))
+			return
+		}
+	}
 	// Content type based on extension. Most CRIU images are
 	// application/octet-stream; small textual files get text/plain so
 	// the UI viewer (CheckpointDetail.tsx isViewable() set) and any
@@ -1388,8 +1651,12 @@ func (a *Agent) modelHostRoot() string {
 	if a.config.ModelVolume.HostRoot != "" {
 		return a.config.ModelVolume.HostRoot
 	}
-	return "/var/lib/containerd/nvsnap-models"
+	return defaultModelVolumeHostRoot
 }
+
+// defaultModelVolumeHostRoot is the model volume bind root when
+// --model-volume-host-root is unset (the chart always sets it).
+const defaultModelVolumeHostRoot = "/var/lib/containerd/nvsnap-models"
 
 // modelVolumeTenantLabel is the tenant label model volumes are scoped by:
 // the model volume's own when set, else the agent's, so one setting

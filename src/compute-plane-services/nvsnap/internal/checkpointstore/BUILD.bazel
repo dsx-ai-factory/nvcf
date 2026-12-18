@@ -22,6 +22,7 @@ go_library(
     importpath = "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/checkpointstore",
     visibility = ["//src/compute-plane-services/nvsnap:__subpackages__"],
     deps = [
+        "//src/compute-plane-services/nvsnap/internal/cachedirlayout",
         "//src/compute-plane-services/nvsnap/internal/tracing",
         "//src/compute-plane-services/nvsnap/internal/treecopy",
         "@com_github_sirupsen_logrus//:logrus",
@@ -47,6 +48,7 @@ go_test(
     srcs = [
         "chain_rollback_test.go",
         "hash_test.go",
+        "local_cancel_test.go",
         "local_test.go",
         "mount_holder_test.go",
         "mounter_test.go",

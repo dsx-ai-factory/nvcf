@@ -19,6 +19,8 @@ import (
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
+
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/metrics"
 )
 
 const (
@@ -40,6 +42,14 @@ const (
 	// than one major. The gpushare library is left out too: nothing is
 	// captured with it.
 	FallbackDriver = "driver"
+	// FallbackScope starts without a seed when admission cannot read
+	// the namespace to identify its capture or a previous refusal.
+	FallbackScope = "scope-unavailable"
+	// FallbackNSCold is the reason of a GPU pod that namespace capture
+	// admitted cold although its function version has a record (refused,
+	// blocked, no session, or left out of a restore): it gets the cold
+	// namespace cachedir (nscold.go), and keeps the gpushare library.
+	FallbackNSCold = metrics.FallbackNSCold
 
 	// FallbackCapturePrefix starts the name of every cachedir capture in
 	// the checkpoint directory: cachedir-<configuration key>-<rank>.
@@ -73,11 +83,18 @@ const (
 // pod's rank to seed it from.
 type CRIUFallback struct {
 	// Reason is the group record state (failed, restore-failed or
-	// gpushare-failed), or FallbackDriver.
+	// gpushare-failed), FallbackDriver, or FallbackScope.
 	Reason string
 	// Capture is the complete cachedir capture of the pod's rank, a
 	// directory of the checkpoint directory; "" for none yet.
 	Capture string
+	// Generation is the generation of Capture the rank record names, read
+	// at admission: the only one the pod's seed installs. A capture with
+	// none is not seeded.
+	Generation string
+	// NSCold is the seed of a FallbackNSCold pod (nscold.go): the
+	// capture's bytes and the identity its seed is given; nil for v1.
+	NSCold *NSColdSeed
 }
 
 // FallbackCaptureID is the name of the cachedir capture of rank ordinal of
@@ -92,10 +109,34 @@ func validFallbackCapture(id string) bool {
 	return strings.HasPrefix(id, FallbackCapturePrefix) && !strings.ContainsAny(id, "/\x00") && id != "." && id != ".."
 }
 
+// validFallbackGeneration reports a generation the seed may be given: a
+// manifest digest, 64 lower-case hex digits.
+func validFallbackGeneration(gen string) bool {
+	if len(gen) != 64 {
+		return false
+	}
+	for _, c := range gen {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+type driverFallbackKey struct{}
+
+// DriverFallbackRequested reports a driver refusal for this admission.
+// The agent still checks the namespace scope and the seed generation.
+func DriverFallbackRequested(ctx context.Context) bool {
+	requested, _ := ctx.Value(driverFallbackKey{}).(bool)
+	return requested
+}
+
 // criuFallback reports whether pod's configuration falls back, and how.
 // Only a GPU pod admitted fresh on a CRIU cluster can: a restore
-// placeholder is CRIU's.
-func (m *Mutator) criuFallback(ctx context.Context, pod *corev1.Pod) (CRIUFallback, bool) {
+// placeholder is CRIU's. A driver refusal selects the driver fallback.
+// With no v1 reason, cold namespace pods can use the compile cache.
+func (m *Mutator) criuFallback(ctx context.Context, pod *corev1.Pod, nsa nsAdmission) (CRIUFallback, bool) {
 	if !m.CRIUCapture || m.CRIUFallback == nil || m.CacheDir == "" || gpuRequest(pod) == 0 {
 		return CRIUFallback{}, false
 	}
@@ -106,12 +147,18 @@ func (m *Mutator) criuFallback(ctx context.Context, pod *corev1.Pod) (CRIUFallba
 	if !ok {
 		return CRIUFallback{}, false
 	}
+	if nsa.driverFallback {
+		ctx = context.WithValue(ctx, driverFallbackKey{}, true)
+	}
 	fb, ok := m.CRIUFallback(ctx, pod.Namespace, CRIUURI(uri, pod), podOrdinal(pod), ProcessConfig(pod))
 	if !ok || fb.Reason == "" {
+		if nsa.cold {
+			return m.nsColdFallback(ctx, pod, CRIUURI(uri, pod))
+		}
 		return CRIUFallback{}, false
 	}
-	if fb.Capture != "" && !validFallbackCapture(fb.Capture) {
-		fb.Capture = ""
+	if fb.Capture != "" && (!validFallbackCapture(fb.Capture) || !validFallbackGeneration(fb.Generation)) {
+		fb.Capture, fb.Generation = "", ""
 	}
 	return fb, true
 }
@@ -135,8 +182,11 @@ func criuFallbackOf(ctx context.Context) (CRIUFallback, bool) {
 // and its ready directory are mounted into an init container that waits
 // for the agent to have the capture whole on the node, then copies it into
 // the cachedir. The pod's containers never see the checkpoint directory.
-// The cachedir volume and its mount are the caller's.
-func (m *Mutator) fallbackPatches(pod *corev1.Pod, main *corev1.Container, fb CRIUFallback) []PatchOp {
+// The cachedir volume and its mount are the caller's: prior are the
+// admission's patches so far, which may add them. The seed writes the
+// cachedir as the app mounts it (cachedirWriteMount); a mount it cannot
+// match keeps the capture from being seeded, and the pod starts cold.
+func (m *Mutator) fallbackPatches(pod *corev1.Pod, main *corev1.Container, fb CRIUFallback, prior []PatchOp) []PatchOp {
 	mp := newMetaPatcher(pod)
 	patches := mp.annotation(CaptureMethodAnnotation, "cachedir")
 	patches = append(patches, mp.annotation(FallbackReasonAnnotation, fb.Reason)...)
@@ -147,23 +197,36 @@ func (m *Mutator) fallbackPatches(pod *corev1.Pod, main *corev1.Container, fb CR
 	if root == "" {
 		return patches
 	}
+	dst, ok := cachedirWriteMount(pod, main, m.CacheDir, prior)
+	if !ok {
+		m.logger().WithField("pod", pod.Namespace+"/"+pod.Name).
+			Warn("CRIU fallback: the app's cachedir mount cannot be matched (read-only, subPathExpr, more than one, or not an emptyDir of the pod); not seeding the capture")
+		return patches
+	}
 	patches = append(patches, mp.annotation(FallbackCaptureAnnotation, fb.Capture)...)
 	orCreate := corev1.HostPathDirectoryOrCreate
+	// Names no volume of the pod has: a second volume of one name makes
+	// the pod invalid.
+	captureVol := freeVolumeName(pod, fallbackCaptureVolume)
+	readyVol := freeVolumeName(pod, fallbackReadyVolume, captureVol)
 	vols := []corev1.Volume{
-		{Name: fallbackCaptureVolume, VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{
+		{Name: captureVol, VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{
 			Path: path.Join(root, fb.Capture), Type: &orCreate}}},
-		{Name: fallbackReadyVolume, VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{
+		{Name: readyVol, VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{
 			Path: path.Join(root, FallbackReadySubdir, fb.Capture), Type: &orCreate}}},
 	}
 	for i := range vols {
 		patches = append(patches, PatchOp{Op: "add", Path: "/spec/volumes/-", Value: vols[i]})
 	}
 	// Root reads the capture whatever owners the fetch left; the copy is
-	// the pod's scratch and is opened to the engine's user.
-	seed := seedStep(fallbackSeedInit, main, volumeAt{Volume: fallbackCaptureVolume, Path: fallbackCaptureMount}, FallbackCaptureTree,
-		volumeAt{Volume: cacheDirVolumeName, Path: m.CacheDir}, "", "fallback cache "+fb.Capture, rootPosture, false)
+	// the pod's scratch and is opened to the engine's user: readable by
+	// all, files writable only by their owner, each mode given through
+	// the descriptor of the entry made.
+	seed := seedStep(fallbackSeedInit, main, volumeAt{Volume: captureVol, Path: fallbackCaptureMount}, FallbackCaptureTree,
+		dst, "", "fallback cache "+fb.Capture, rootPosture, false)
 	seed.Command = append(seed.Command, "--marker", path.Join(fallbackReadyMount, FallbackReadyFile),
-		"--deadline", strconv.Itoa(fallbackSeedDeadline), "--links", path.Join(fallbackCaptureMount, FallbackManifestFile))
-	seed.VolumeMounts = append(seed.VolumeMounts, corev1.VolumeMount{Name: fallbackReadyVolume, MountPath: fallbackReadyMount, ReadOnly: true})
+		"--deadline", strconv.Itoa(fallbackSeedDeadline), "--links", path.Join(fallbackCaptureMount, FallbackManifestFile),
+		"--generation", fb.Generation)
+	seed.VolumeMounts = append(seed.VolumeMounts, corev1.VolumeMount{Name: readyVol, MountPath: fallbackReadyMount, ReadOnly: true})
 	return m.withHelperVolume(pod, appendInits(pod, patches, seed))
 }

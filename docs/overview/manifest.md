@@ -63,7 +63,7 @@ nats:
     image:
       registry: <your-registry>
       repository: <your-repository>/nats-server
-      tag: "2.14.9-alpine3.22"
+      tag: "2.14.10-alpine3.22"
   natsBox:
     container:
       image:
@@ -97,7 +97,7 @@ Hub by default. To run them as non-root and pin the box image by digest, merge
 these values into
 `deploy/stacks/self-managed/environments/<environment>.yaml`. Helmfile passes
 these settings to the selected NATS chart; no chart or release-definition
-changes are needed. This example uses NATS server 2.14.9, reloader 0.25.0, and
+changes are needed. This example uses NATS server 2.14.10, reloader 0.25.0, and
 NATS box 0.20.1. The box pin identifies the upstream multi-platform index for
 Linux AMD64 and ARM64.
 
@@ -107,7 +107,7 @@ nats:
     image:
       registry: docker.io
       repository: synadia/nats-server
-      tag: "2.14.9-alpine3.22"
+      tag: "2.14.10-alpine3.22"
   reloader:
     image:
       registry: docker.io
@@ -410,10 +410,10 @@ inventories. See [Runtime images created by operators](#runtime-images-created-b
 | `nats` | `2.10.21-alpine` | `compute-plane` | Optional | Provides messaging for the optional NVIDIA Dynamo operator. | `docker.io/library/nats:2.10.21-alpine` | [Upstream](https://github.com/nats-io/nats-server) |
 | `nvca` | `3.18.10` | `compute-plane` | Required | Registers GPU clusters and orchestrates deployments in-cluster. | `nvcr.io/nvidia/nvcf/nvca:3.18.10` | [GitHub](https://github.com/NVIDIA/nvcf/tree/main/src/compute-plane-services/nvca) |
 | `nvca-operator` | `3.18.10` | `compute-plane` | Required | Reconciles NVCA resources and compute-plane configuration. | `nvcr.io/nvidia/nvcf/nvca-operator:3.18.10` |  |
-| `nvcf-container-cache` | `v1.1.36` | `compute-plane` | Optional | Caches container image layers on GPU cluster nodes. | `nvcr.io/nvidia/nvcf/nvcf-container-cache:v1.1.36` | [GitHub](https://github.com/NVIDIA/nvcf/tree/main/deploy/helm/container-cache) |
+| `nvcf-container-cache` | `v1.1.45` | `compute-plane` | Optional | Caches container image layers on GPU cluster nodes. | `nvcr.io/nvidia/nvcf/nvcf-container-cache:v1.1.45` | [GitHub](https://github.com/NVIDIA/nvcf/tree/main/deploy/helm/container-cache) |
 | `nvcf-image-credential-helper` | `0.11.4` | `compute-plane` | Required | Resolves container image credentials for function workloads. | `nvcr.io/nvidia/nvcf/nvcf-image-credential-helper:0.11.4` | [GitHub](https://github.com/NVIDIA/nvcf/tree/main/src/compute-plane-services/image-credential-helper) |
 | `nvcf-otel-collector` | `0.160.0-nv-0.4.9` | `compute-plane` | Optional | Collects compute-plane workload telemetry. | `nvcr.io/nvidia/nvcf/nvcf-otel-collector:0.160.0-nv-0.4.9` | [GitHub](https://github.com/NVIDIA/nvcf/tree/main/src/compute-plane-services/byoo-otel-collector) |
-| `nvcf-proxy-tls-certs` | `v1.2.10` | `compute-plane` | Optional | Configures TLS trust for the optional container cache proxy. | `nvcr.io/nvidia/nvcf/nvcf-proxy-tls-certs:v1.2.10` |  |
+| `nvcf-proxy-tls-certs` | `v1.2.17` | `compute-plane` | Optional | Configures TLS trust for the optional container cache proxy. | `nvcr.io/nvidia/nvcf/nvcf-proxy-tls-certs:v1.2.17` |  |
 | `operator` | `v0.17.1` | `compute-plane` | Optional | Reconciles KAI Scheduler resources. | `ghcr.io/kai-scheduler/kai-scheduler/operator:v0.17.1` | [Upstream](https://github.com/NVIDIA/KAI-Scheduler) |
 | `samba` | `1.0.9` | `compute-plane` | Required | Provides shared model storage for worker pods; retains its root runtime. | `nvcr.io/nvidia/nvcf/samba:1.0.9` | [Upstream](https://github.com/samba-team/samba) |
 

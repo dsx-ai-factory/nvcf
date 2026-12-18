@@ -6,6 +6,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -238,8 +239,10 @@ func TestRestoreRefusal_Group(t *testing.T) {
 	}
 }
 
-// A group rank is watched only when its group record names it restored.
-func TestRestoredBy_GroupRankNeedsTheRecord(t *testing.T) {
+// A group rank is watched only when the agent wrote its watch entry
+// (restored_watch_entries.go): the capture's record naming it is not
+// enough, and is not needed.
+func TestRestoredBy_GroupRankNeedsItsWatchEntry(t *testing.T) {
 	c, kc, _ := groupFixture(t)
 	ctx := context.Background()
 	p, err := kc.CoreV1().Pods("fn").Get(ctx, "kimi-1", metav1.GetOptions{})
@@ -247,17 +250,49 @@ func TestRestoredBy_GroupRankNeedsTheRecord(t *testing.T) {
 		t.Fatal(err)
 	}
 	p.Annotations[webhook.CRIUGroupOrdinalAnnotation], p.Annotations[webhook.CRIUGroupSizeAnnotation] = "1", "2"
-	if _, ok, rerr := c.restoredBy(ctx, p); rerr != nil || ok {
-		t.Fatalf("a rank the record does not name: ok=%v err=%v", ok, rerr)
-	}
+	p.Annotations[webhook.CRIURestoreContainerAnnotation] = "engine"
 	cm, _ := kc.CoreV1().ConfigMaps("nvsnap-system").Get(ctx, criuGroupConfigMapName("k1"), metav1.GetOptions{})
-	cm.Data[groupRestoredPodsKey] = "kimi-0/engine,kimi-1/engine"
+	cm.Data[groupRestoredPodsKey] = string(p.UID) + "/engine"
 	if _, uerr := kc.CoreV1().ConfigMaps("nvsnap-system").Update(ctx, cm, metav1.UpdateOptions{}); uerr != nil {
 		t.Fatal(uerr)
 	}
+	if _, ok, rerr := c.restoredBy(ctx, p); rerr != nil || ok {
+		t.Fatalf("a rank with no watch entry, named on the record: ok=%v err=%v", ok, rerr)
+	}
+	if err := c.recordRestoredWatches(ctx, "k1", []*corev1.Pod{p}); err != nil {
+		t.Fatal(err)
+	}
 	ref, ok, err := c.restoredBy(ctx, p)
-	if err != nil || !ok || ref.group != "k1" || ref.container != "engine" {
-		t.Errorf("a rank the record names: %+v ok=%v err=%v", ref, ok, err)
+	if err != nil || !ok || ref.group != "k1" || ref.container != "engine" || ref.instance != string(p.UID)+"/engine" {
+		t.Errorf("a rank with its entry: %+v ok=%v err=%v", ref, ok, err)
+	}
+	// An entry at the pod's name that names another pod, or no
+	// container, vouches for nothing.
+	cms := kc.CoreV1().ConfigMaps("nvsnap-system")
+	for _, bad := range []map[string]string{{"uid": "someone-else"}, {"container": ""}} {
+		e, err := cms.Get(ctx, restoredWatchName(p.UID), metav1.GetOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		saved := maps.Clone(e.Data)
+		maps.Copy(e.Data, bad)
+		if _, err := cms.Update(ctx, e, metav1.UpdateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok, _ := c.restoredBy(ctx, p); ok {
+			t.Errorf("an entry with %v vouched for the pod", bad)
+		}
+		e, _ = cms.Get(ctx, restoredWatchName(p.UID), metav1.GetOptions{})
+		e.Data = saved
+		if _, err := cms.Update(ctx, e, metav1.UpdateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Another pod's entry does not vouch for this one.
+	other := p.DeepCopy()
+	other.UID = "someone-else"
+	if _, ok, _ := c.restoredBy(ctx, other); ok {
+		t.Error("a pod with no entry of its own was watched")
 	}
 }
 
@@ -305,5 +340,81 @@ func TestSweepRestoreRecords(t *testing.T) {
 	}
 	if _, ok := c.restoredRecordOf("gone"); ok {
 		t.Error("the record of a pod gone was kept")
+	}
+}
+
+// The record of a lone restore (which the restored-pod watch needs to
+// dispose of a placeholder whose engine died, or whose failure is
+// recorded) survives a checkpoint root change, forward and back.
+func TestRestoreRecordsAfterTheRootChanged(t *testing.T) {
+	rec := restoreRecord{Checkpoint: "t0", Container: "engine", Namespace: "ns", Pod: "p", Failed: true}
+	for _, tc := range []struct {
+		name          string
+		before, after func(state, r1, r2 string) Config
+	}{
+		{"older agent, then a new root", func(_, r1, _ string) Config { return Config{CheckpointDir: r1} },
+			func(state, r1, r2 string) Config {
+				return Config{CheckpointDir: r2, RecordDir: state, PreviousCheckpointDirs: []string{r1}}
+			}},
+		{"rolled back to the old root and image", func(state, r1, r2 string) Config {
+			return Config{CheckpointDir: r2, RecordDir: state, PreviousCheckpointDirs: []string{r1}}
+		}, func(_, r1, _ string) Config { return Config{CheckpointDir: r1} }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			state, r1, r2 := t.TempDir(), t.TempDir(), t.TempDir()
+			before := &criuAutoRestorer{a: &Agent{config: tc.before(state, r1, r2)}}
+			if err := before.recordRestore("uid-1", rec); err != nil {
+				t.Fatal(err)
+			}
+			after := &criuAutoRestorer{a: &Agent{config: tc.after(state, r1, r2)}}
+			got, ok := after.restoredRecordOf("uid-1")
+			if !ok || got != rec {
+				t.Fatalf("restore record after the root change = %+v, %v; want %+v", got, ok, rec)
+			}
+			after.dropRestoreRecord("uid-1")
+			if _, ok := after.restoredRecordOf("uid-1"); ok {
+				t.Error("a dropped record still reads")
+			}
+		})
+	}
+}
+
+// A copy of a restore record that cannot be written (an earlier checkpoint
+// filesystem full or read-only) neither fails the record nor deletes the
+// copies there are: the first write keeps the primary, and an update keeps
+// the old copy, which still names the restore.
+func TestRestoreRecordCopyFailureKeepsRecords(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory permissions")
+	}
+	state, cur, old := t.TempDir(), t.TempDir(), t.TempDir()
+	c := &criuAutoRestorer{a: &Agent{config: Config{CheckpointDir: cur, RecordDir: state, PreviousCheckpointDirs: []string{old}}}}
+	rec := restoreRecord{Checkpoint: "t0", Container: "engine", Namespace: "ns", Pod: "p"}
+	if err := c.recordRestore("uid-1", rec); err != nil {
+		t.Fatal(err)
+	}
+	copyDir := filepath.Join(old, restoreRecordsDir)
+	if err := os.Chmod(copyDir, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(copyDir, 0o755) })
+	failed := rec
+	failed.Failed = true
+	if err := c.recordRestore("uid-1", failed); err != nil {
+		t.Errorf("update with only an earlier copy unwritable: %v", err)
+	}
+	if got, ok := c.restoredRecordOf("uid-1"); !ok || got != failed {
+		t.Errorf("after the update: %+v, %v; want %+v", got, ok, failed)
+	}
+	rolledBack := &criuAutoRestorer{a: &Agent{config: Config{CheckpointDir: old}}}
+	if got, ok := rolledBack.restoredRecordOf("uid-1"); !ok || got != rec {
+		t.Errorf("the earlier copy was not kept: %+v, %v", got, ok)
+	}
+	// A first write with that copy unwritable keeps the others.
+	if err := c.recordRestore("uid-2", rec); err != nil {
+		t.Errorf("first write with only an earlier copy unwritable: %v", err)
+	}
+	if _, ok := c.restoredRecordOf("uid-2"); !ok {
+		t.Error("the restore was left without its record")
 	}
 }

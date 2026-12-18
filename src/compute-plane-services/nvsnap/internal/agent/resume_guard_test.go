@@ -18,9 +18,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/toollog"
 	"github.com/sirupsen/logrus"
-
-	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/metrics"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -55,17 +55,25 @@ func TestGPUFaultWatch_FailsOnXid(t *testing.T) {
 	w := startGPUFaultWatchAt(path, guardLog())
 	defer w.close()
 	appendFile(t, path, kmsgRecord(7, "eth0: link up")+kmsgRecord(8, xid137))
-	dir := t.TempDir()
+	root := t.TempDir()
+	t.Cleanup(toollog.Configure(root, "n0"))
+	dir := filepath.Join(t.TempDir(), "ck1")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
 	err := w.check(drv, "GPU-aaa\n", dir)
 	if !errors.Is(err, errXidFault) {
 		t.Fatalf("check = %v, want a GPU fault", err)
 	}
-	if got := metrics.Reason(err.Error()); got != "gpu_xid" {
+	if got := metricReason(err, codeInternal); got != "gpu_xid" {
 		t.Errorf("reason %q", got)
 	}
-	b, rerr := os.ReadFile(filepath.Join(dir, kernelGPUFaultsLog))
+	b, rerr := os.ReadFile(filepath.Join(root, toollog.FailedDir, "ck1", kernelGPUFaultsLog))
 	if rerr != nil || !strings.Contains(string(b), xid137) {
-		t.Errorf("the kernel's lines are not kept with the logs: %q %v", b, rerr)
+		t.Errorf("the kernel's lines are not kept in the tool log with the capture's logs: %q %v", b, rerr)
+	}
+	if ents, _ := os.ReadDir(dir); len(ents) != 0 {
+		t.Errorf("the capture's served directory holds %v: the kernel's lines go to the tool log only", ents)
 	}
 	// Nothing new since: the next check passes.
 	if err := w.check(drv, "GPU-aaa\n", t.TempDir()); err != nil {
@@ -121,7 +129,7 @@ func TestMembersAfterResume(t *testing.T) {
 	if !errors.Is(err, errResumeStalled) || !strings.Contains(err.Error(), "812") {
 		t.Fatalf("one ended: %v, want a stall naming 812", err)
 	}
-	if got := metrics.Reason(err.Error()); got != "resume_stalled" {
+	if got := metricReason(err, codeInternal); got != "resume_stalled" {
 		t.Errorf("reason %q", got)
 	}
 	if sourceMustBeReplaced(err) {
@@ -190,10 +198,10 @@ func TestWatchMembersAfterResume_Failures(t *testing.T) {
 			if !errors.Is(err, errResumeStalled) || !strings.Contains(err.Error(), tc.want) || !strings.Contains(err.Error(), "ns/a") {
 				t.Fatalf("%v, want a stall naming ns/a and %q", err, tc.want)
 			}
-			if got := metrics.Reason(err.Error()); got != "resume_stalled" {
+			if got := metricReason(err, codeInternal); got != "resume_stalled" {
 				t.Errorf("reason %q", got)
 			}
-			if sourceMustBeReplacedText(err.Error()) {
+			if replacedAcrossTheWire(err) {
 				t.Error("a stall deletes the pods")
 			}
 		})
@@ -402,13 +410,13 @@ func TestGroupCheckpoint_ReleasedMembersAreNotWaitedFor(t *testing.T) {
 	}
 }
 
-// groupOpenFixture runs a leave-running group checkpoint of pods a and b
+// groupOpenFixture runs a group checkpoint of pods a and b
 // against a fake peer agent that plays both members' tools on the fabric
 // routes: each holds its launches and reports resumed as its checkpoint
 // runs, and its checkpoint returns once the driver answered it (or after
-// 10 s). failB: b's checkpoint fails after a moment without resuming.
-// Returns the verdict each member got.
-func groupOpenFixture(t *testing.T, failB bool) (map[string]string, error) {
+// 10 s). A failed move rolls back with b's state unavailable for at least
+// one poll after a resumes. With failB, b ends without resuming.
+func groupOpenFixture(t *testing.T, failB, leaveRunning bool) (map[string]string, error) {
 	t.Helper()
 	old := postResumeWatch
 	postResumeWatch = resumeWatchOpts{ReadyWait: 300 * time.Millisecond, Steady: 100 * time.Millisecond, Poll: 20 * time.Millisecond}
@@ -416,6 +424,8 @@ func groupOpenFixture(t *testing.T, failB bool) (map[string]string, error) {
 
 	var mu sync.Mutex
 	verdicts, resumed := map[string]string{}, map[string]bool{}
+	var aReports int
+	var bReported bool
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		parts := strings.Split(strings.TrimPrefix(r.URL.Path, "/v1/gpushare/fabric/"), "/")
 		switch {
@@ -429,7 +439,7 @@ func groupOpenFixture(t *testing.T, failB bool) (map[string]string, error) {
 				return
 			}
 			if failB && req.PodName == "b" {
-				time.Sleep(5 * fabricPollInterval) // the driver sees it hold first
+				time.Sleep(5 * fabricPollInterval)
 				http.Error(w, "gpushare resume: remap failed", http.StatusInternalServerError)
 				return
 			}
@@ -444,19 +454,38 @@ func groupOpenFixture(t *testing.T, failB bool) (map[string]string, error) {
 					break
 				}
 			}
+			if !leaveRunning {
+				http.Error(w, "move failed after release", http.StatusInternalServerError)
+				return
+			}
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{"checkpointId":"c"}`))
 		case strings.HasPrefix(r.URL.Path, "/v1/gpushare/fabric/") && r.Method == http.MethodGet && len(parts) == 3:
 			mu.Lock()
+			// State reads within one poll race each other. Wait for a's
+			// second report so a complete poll misses b's hold.
+			if !leaveRunning && parts[2] == "b" && (aReports < 2 || failB) {
+				mu.Unlock()
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
 			st := fabricState{HoldsOpen: true}
 			if resumed[parts[2]] {
 				st.Resumed = map[string]string{"a": "11-0", "b": "22-0"}[parts[2]]
+				if parts[2] == "a" {
+					aReports++
+				} else {
+					bReported = true
+				}
 			}
 			mu.Unlock()
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(st)
 		case strings.HasPrefix(r.URL.Path, "/v1/gpushare/fabric/") && len(parts) == 4 && parts[3] == "open":
 			mu.Lock()
+			if !bReported && r.URL.Query().Get("verdict") == "open" {
+				t.Errorf("driver opened %s before b reported resumed", parts[2])
+			}
 			verdicts[parts[2]] = r.URL.Query().Get("token") + " " + r.URL.Query().Get("verdict")
 			mu.Unlock()
 			w.WriteHeader(http.StatusNoContent)
@@ -476,7 +505,7 @@ func groupOpenFixture(t *testing.T, failB bool) (map[string]string, error) {
 	ag := &Agent{kubeClient: fake.NewClientset(node, a, b), config: Config{ListenAddr: ":" + u.Port()}}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	_, err = ag.groupCheckpoint(ctx, GroupCheckpointRequest{LeaveRunning: true,
+	_, err = ag.groupCheckpoint(ctx, GroupCheckpointRequest{LeaveRunning: leaveRunning,
 		Members: []CheckpointRequest{{Namespace: "ns", PodName: "a"}, {Namespace: "ns", PodName: "b"}}}, guardLog())
 	mu.Lock()
 	defer mu.Unlock()
@@ -488,21 +517,21 @@ func groupOpenFixture(t *testing.T, failB bool) (map[string]string, error) {
 // gets the others "abort" (they open anyway), and the capture fails as
 // stalled, naming it.
 func TestGroupCheckpoint_LeaveRunningOpensOnceEveryMemberResumed(t *testing.T) {
-	got, err := groupOpenFixture(t, false)
+	got, err := groupOpenFixture(t, false, true)
 	if err != nil {
 		t.Fatalf("healthy instance: %v", err)
 	}
 	if want := map[string]string{"a": "11-0 open", "b": "22-0 open"}; !maps.Equal(got, want) {
 		t.Errorf("verdicts = %v, want %v", got, want)
 	}
-	got, err = groupOpenFixture(t, true)
+	got, err = groupOpenFixture(t, true, true)
 	if want := map[string]string{"a": "11-0 abort"}; !maps.Equal(got, want) {
 		t.Errorf("verdicts = %v, want %v", got, want)
 	}
 	if !errors.Is(err, errResumeStalled) || !strings.Contains(err.Error(), "ended before reporting resumed: ns/b") {
 		t.Fatalf("b failed without resuming: %v, want a stall naming ns/b", err)
 	}
-	if sourceMustBeReplacedText(err.Error()) {
+	if replacedAcrossTheWire(err) {
 		t.Errorf("an unsynced open deletes the pods: %v", err)
 	}
 }
@@ -526,6 +555,9 @@ func TestGroupCheckpoint_SendsTheRankNodes(t *testing.T) {
 					var req CheckpointRequest
 					_ = json.NewDecoder(r.Body).Decode(&req)
 					mu.Lock()
+					if req.SourcePodUID != "uid-"+req.PodName {
+						t.Errorf("driver did not bind %s to the captured UID", req.PodName)
+					}
 					got = append(got, req.GPUShareRankNodes)
 					mu.Unlock()
 					w.Header().Set("Content-Type", "application/json")
@@ -609,6 +641,137 @@ func TestGroupCheckpoint_SendsTheFabricMembers(t *testing.T) {
 			defer mu.Unlock()
 			if got["a"] != tc.want {
 				t.Errorf("GPU member a was sent %d fabric members, want %d (all sent: %v)", got["a"], tc.want, got)
+			}
+		})
+	}
+}
+
+// A checkpoint for a move can roll back before stopping the source.
+// The driver must coordinate that resume even though a successful move
+// leaves the source stopped.
+func TestGroupCheckpoint_MoveRollbackOpensEveryMember(t *testing.T) {
+	got, err := groupOpenFixture(t, false, false)
+	if !report.HasCode(err, codePeerFailed) || strings.Contains(err.Error(), "move failed after release") || errors.Is(err, errResumeStalled) {
+		t.Fatalf("want the move failure after a synchronized rollback, got %v", err)
+	}
+	if want := map[string]string{"a": "11-0 open", "b": "22-0 open"}; !maps.Equal(got, want) {
+		t.Fatalf("rollback verdicts %v, want %v", got, want)
+	}
+}
+
+func TestGroupCheckpoint_MoveRollbackAbortsWhenUnseenMemberEnds(t *testing.T) {
+	got, err := groupOpenFixture(t, true, false)
+	if want := map[string]string{"a": "11-0 abort"}; !maps.Equal(got, want) {
+		t.Errorf("rollback verdicts %v, want %v", got, want)
+	}
+	if !errors.Is(err, errResumeStalled) || !strings.Contains(err.Error(), "ended before reporting resumed: ns/b") {
+		t.Fatalf("b ended without reporting its hold: %v, want a stall naming ns/b", err)
+	}
+}
+
+// A name and UID can still match while the pod is being torn down.
+func TestGroupCheckpointSkipsEndingMembers(t *testing.T) {
+	for _, phase := range []corev1.PodPhase{corev1.PodRunning, corev1.PodSucceeded, corev1.PodFailed} {
+		pod := memberPod("a", true, 0)
+		pod.Status.Phase = phase
+		if phase == corev1.PodRunning {
+			now := metav1.Now()
+			pod.DeletionTimestamp = &now
+		}
+		a := &Agent{kubeClient: fake.NewClientset(pod)}
+		_, err := a.groupCheckpoint(t.Context(), GroupCheckpointRequest{Members: []CheckpointRequest{
+			{Namespace: pod.Namespace, PodName: pod.Name, SourcePodUID: string(pod.UID)},
+			{Namespace: "ns", PodName: "b"},
+		}}, guardLog())
+		if err == nil || !strings.Contains(err.Error(), "source pod is ending") {
+			t.Errorf("phase %s reached member discovery: %v", phase, err)
+		}
+	}
+}
+
+func TestNamedCheckpointRequiresRuntimeUID(t *testing.T) {
+	a := &Agent{kubeClient: fake.NewClientset(), runtime: uidRuntime{}, log: guardLog().Logger}
+	a.capturing.Store("0123456789abcdef", struct{}{})
+	_, err := a.Checkpoint(t.Context(), CheckpointRequest{Namespace: "ns", PodName: "a"})
+	if !errors.Is(err, errSourcePodChanged) {
+		t.Fatalf("expected a refusal before reservation without a runtime UID, got %v", err)
+	}
+}
+
+// A hold conflict means the member changed or already left this session.
+// Other failures to freeze a pod remain best effort.
+func TestGroupCheckpoint_HoldConflict(t *testing.T) {
+	for _, tc := range []struct {
+		name, pod string
+		status    int
+		wantGo    string
+	}{
+		{"rank changed", "a", http.StatusConflict, "false"},
+		{"companion changed", "b", http.StatusConflict, "false"},
+		{"no freezer", "b", http.StatusInternalServerError, "true"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			decisions := make(chan string, 2)
+			var mu sync.Mutex
+			released := map[string]bool{}
+			conflicted := false
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/v1/checkpoint" {
+					select {
+					case goAhead := <-decisions:
+						if goAhead != tc.wantGo {
+							t.Errorf("go=%s, want %s", goAhead, tc.wantGo)
+						}
+						if goAhead == "true" {
+							_, _ = w.Write([]byte(`{"checkpointId":"c"}`))
+						} else {
+							w.WriteHeader(http.StatusConflict)
+						}
+					case <-r.Context().Done():
+						t.Error("member received no decision")
+					}
+					return
+				}
+				if r.Method == http.MethodGet {
+					_, _ = w.Write([]byte(`{"reached":true}`))
+					return
+				}
+				pod, q := filepath.Base(r.URL.Path), r.URL.Query()
+				mu.Lock()
+				defer mu.Unlock()
+				switch q.Get("phase") {
+				case "hold":
+					if pod == tc.pod {
+						conflicted = true
+						w.WriteHeader(tc.status)
+						return
+					}
+				case "release":
+					released[pod] = true
+				case "":
+					decisions <- q.Get("go")
+				}
+				w.WriteHeader(http.StatusNoContent)
+			}))
+			defer srv.Close()
+			u, err := url.Parse(srv.URL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "n1"},
+				Status: corev1.NodeStatus{Addresses: []corev1.NodeAddress{{Type: "InternalIP", Address: u.Hostname()}}}}
+			a, b := memberPod("a", true, 0), memberPod("b", true, 0)
+			a.Spec.NodeName, b.Spec.NodeName = "n1", "n1"
+			ag := &Agent{kubeClient: fake.NewClientset(node, a, b), config: Config{ListenAddr: ":" + u.Port()}}
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			_, err = ag.groupCheckpoint(ctx, GroupCheckpointRequest{Members: []CheckpointRequest{
+				{Namespace: "ns", PodName: "a"}, {Namespace: "ns", PodName: "b", Companion: true},
+			}}, guardLog())
+			mu.Lock()
+			defer mu.Unlock()
+			if !conflicted || !released["a"] || !released["b"] || (err == nil) != (tc.wantGo == "true") {
+				t.Fatalf("attempted=%v released=%v err=%v", conflicted, released, err)
 			}
 		})
 	}

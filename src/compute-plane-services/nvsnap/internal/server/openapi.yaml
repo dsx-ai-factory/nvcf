@@ -275,6 +275,7 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/CheckpointFiles' }
+        '401': { $ref: '#/components/responses/AgentTokenRequired' }
         '404': { $ref: '#/components/responses/NotFound' }
 
   /api/v1/checkpoints/{id}/file:
@@ -296,6 +297,7 @@ paths:
           content:
             application/octet-stream:
               schema: { type: string, format: binary }
+        '401': { $ref: '#/components/responses/AgentTokenRequired' }
         '404': { $ref: '#/components/responses/NotFound' }
 
   # ─── Restores ──────────────────────────────────────────────────────
@@ -322,6 +324,7 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/OperationAccepted' }
+        '401': { $ref: '#/components/responses/AgentTokenRequired' }
         '400': { $ref: '#/components/responses/BadRequest' }
         '404': { $ref: '#/components/responses/NotFound' }
         '500': { $ref: '#/components/responses/InternalError' }
@@ -579,11 +582,13 @@ paths:
         ### Protocol details
 
         - Max client message size: 4096 bytes.
-        - Server-initiated WebSocket Ping every 54s; client must respond
-          with Pong within 60s or the server closes the connection.
+        - Server-initiated WebSocket Ping every 54s; the server closes
+          the connection if the Pong does not arrive within 6s.
+        - A client message over the size limit closes the connection
+          with status 1009 (message too big).
         - Send buffer per client: 256 messages — slow consumers drop
           excess broadcasts rather than block the hub.
-        - `CheckOrigin` is currently permissive (any origin). Do not
+        - Origin checking is currently permissive (any origin). Do not
           rely on this — production deployments may add an origin
           allow-list without an API bump.
       responses:
@@ -874,6 +879,14 @@ components:
       schema: { type: string }
 
   responses:
+    AgentTokenRequired:
+      description: >-
+        With agent auth on, this route needs the agent token as a bearer
+        token (`Authorization: Bearer <token>`): the server acts on the
+        agents with it on the caller's behalf.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
     BadRequest:
       description: Malformed request
       content:

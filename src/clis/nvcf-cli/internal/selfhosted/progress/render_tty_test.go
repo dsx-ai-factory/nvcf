@@ -1280,3 +1280,87 @@ func TestTTY_UpdateInstallEventStateTransitions(t *testing.T) {
 	require.NotNil(t, cmd)
 	assert.IsType(t, tea.QuitMsg{}, cmd())
 }
+
+func TestTTYInstallPlanSummaryIncludesPhaseEstimates(t *testing.T) {
+	model := NewModel(ModelOpts{Mode: ModeInstall, Cluster: "fixture", AsciiOnly: true})
+	model.planned = &Planned{Cluster: "fixture", Target: "https://example.test", Stack: "stack-v1", Phases: []PlannedPhase{{Num: 1, Name: "preflight", ETASec: 12}, {Num: 2, Name: "install", ETASec: 34}}, TotalETASec: 46}
+	output := model.renderPlanOnly()
+	for _, value := range []string{"Plan (dry run)", "cluster=fixture", "preflight", "install", "~12s", "~34s", "~46s"} {
+		assert.Contains(t, output, value)
+	}
+}
+
+func TestTTYRendererLifecycleBeforeStart(t *testing.T) {
+	r := NewTTYRenderer(&bytes.Buffer{}, ModelOpts{})
+
+	err := r.Emit(context.Background(), PhaseStarted{Num: 1, Name: "Preflight checks"})
+	require.EqualError(t, err, "progress.TTYRenderer: Emit called before Start")
+	require.NoError(t, r.Close())
+}
+
+func TestTTY_ModelUpdateAndRenderBoundaries(t *testing.T) {
+	now := ts("2026-04-29T01:31:25Z")
+	nowCalls := 0
+	nowFunc := func() time.Time { nowCalls++; return now }
+	updateModel := func(m *Model, e Event) { t.Helper(); next, _ := m.Update(eventMsg{e}); *m = next.(Model) }
+	down := NewModel(ModelOpts{Mode: ModeDown, TotalPhases: 3, AsciiOnly: true, NowFunc: nowFunc})
+	for i := 0; i < 3; i++ {
+		updateModel(&down, PhaseStarted{Num: i + 1})
+		require.Equal(t, phaseRunning, down.phases[i].state)
+	}
+	model, cmd := down.Update(tea.WindowSizeMsg{Width: 91, Height: 27})
+	down = model.(Model)
+	assert.Equal(t, 91, down.width)
+	assert.Equal(t, 27, down.height)
+	assert.Nil(t, cmd)
+	for _, msg := range []tea.Msg{
+		tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'x'}},
+		struct{ value string }{value: "unknown"},
+	} {
+		_, cmd = down.Update(msg)
+		assert.Nil(t, cmd)
+	}
+	down.finished = true
+	_, cmd = down.Update(tickMsg(now.Add(time.Second)))
+	assert.Nil(t, cmd)
+
+	install := NewModel(ModelOpts{AsciiOnly: true, NowFunc: nowFunc})
+	before := install.phases[0]
+	invalidEvents := []Event{
+		PhaseStarted{Num: 0}, PhaseProgress{Num: totalPhases + 1, Resource: "invalid"},
+		PhaseCompleted{Num: -1}, PhaseFailed{Num: totalPhases + 1},
+		PhaseCancelled{Num: 0}, Waiting{Num: totalPhases + 1},
+		LastProgress{Num: 0, Detail: "invalid"},
+	}
+	for _, event := range invalidEvents {
+		updateModel(&install, event)
+	}
+	assert.Equal(t, before.state, install.phases[0].state)
+	assert.Empty(t, install.phases[0].subs)
+	assert.False(t, install.finished)
+	assert.False(t, install.failed)
+
+	install.phases[0].subKeys = nil
+	updateModel(&install, PhaseProgress{Num: 1, Resource: "pods", Done: 2, Total: 5})
+	updateModel(&install, PhaseProgress{Num: 1, Resource: "pods", Done: 4, Total: 5})
+	require.Len(t, install.phases[0].subs, 1)
+	assert.Equal(t, 4, install.phases[0].subs[0].done)
+	assert.Equal(t, 5, install.phases[0].subs[0].total)
+	updateModel(&install, LastProgress{Num: 1, Detail: "scheduled"})
+	assert.Equal(t, now, install.phases[0].lastProgAt)
+	assert.Equal(t, 1, nowCalls)
+
+	for _, width := range []int{0, 25} {
+		panelModel := NewModel(ModelOpts{AsciiOnly: true, NowFunc: nowFunc})
+		panelModel.width = width
+		longLine := strings.Repeat("x", 240)
+		updateModel(&panelModel, LogLine{Line: longLine})
+		panel := panelModel.renderRecentPanel()
+		assert.Contains(t, panel, "Recent:")
+		assert.Contains(t, panel, "…")
+		assert.NotContains(t, panel, longLine)
+	}
+	emptyPanel := NewModel(ModelOpts{AsciiOnly: true, NowFunc: nowFunc})
+	assert.Empty(t, emptyPanel.renderRecentPanel())
+	assert.False(t, emptyPanel.compact(), "unset dimensions use the full layout")
+}

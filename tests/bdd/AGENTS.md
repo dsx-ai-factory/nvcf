@@ -21,7 +21,7 @@ command or output-format mechanics. Keep `When I run command` plus an
 assertion as the escape hatch for uncommon or command-specific behavior.
 
 Function and task lifecycle steps, plus API key generation for their backing
-services and Event Ledger, are a narrow command-adapter exception. They
+services, Event Ledger and ICMS, are a narrow command-adapter exception. They
 store only the selected `nvcf-cli` config, pass visible arguments to one CLI
 command, and preserve the real command result. They do not store function or
 task identity, apply defaults, parse or normalize product values, or enforce
@@ -279,6 +279,15 @@ multi-cluster feature:
    ... no matching key(s) found"). Switch the context to the
    compute context explicitly through `COMPUTE_KUBE_CONTEXT` (or a
    compute-scoped kubeconfig) before `make register-cluster`, not after.
+
+## Topology-sensitive coverage
+
+For changes affecting cross-cluster worker connectivity, follow the root
+validation rule and `ai-tooling/dev/skills/nvcf-self-hosted-local-dev/SKILL.md`.
+Reuse the workload scenarios in `features/multi-cluster-helmfile.feature` for
+HTTP, gRPC, Helm functions, and LLM invocation. Select coverage for the affected
+path; the CLI multi-cluster install/profile checks alone do not prove worker
+traffic. Keep feature setup dependencies intact when selecting scenarios.
 
 ## Tests
 

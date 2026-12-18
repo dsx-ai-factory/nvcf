@@ -52,7 +52,6 @@ import (
 
 	"github.com/sirupsen/logrus"
 	"go.opentelemetry.io/otel/attribute"
-	"go.opentelemetry.io/otel/codes"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -61,6 +60,7 @@ import (
 	"k8s.io/client-go/util/retry"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/metrics"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/tracing"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 )
@@ -518,7 +518,7 @@ func awaitRequestPlane(ctx context.Context, addrs []string, ttl int64) error {
 	outcome, err := dialRequestPlanes(ctx, addrs, ttl)
 	span.SetAttributes(attribute.String("nvsnap.identity.request_plane_outcome", outcome))
 	if err != nil {
-		span.SetStatus(codes.Error, outcome)
+		spanFailed(span, report.SafeOf(err, codeInternal))
 	}
 	return err
 }
@@ -772,7 +772,7 @@ func identityUnchecked(id *capturedIdentity, results []*CheckpointResult) error 
 		return nil
 	}
 	if id.Member >= len(results) || results[id.Member] == nil || !results[id.Member].IdentityChecked {
-		return errors.New("identity capture: the agent that dumped the lease holder did not confirm its etcd identity under the freeze")
+		return errIdentityNotConfirmed
 	}
 	return nil
 }
@@ -905,7 +905,7 @@ func (a *Agent) identityPlaceholder(ctx context.Context, pod *corev1.Pod) (bool,
 // errIdentityRefused marks a restore the identity restore refused before
 // anything was restored: the pod starts cold, and the checkpoint is not
 // held against.
-var errIdentityRefused = errors.New("identity restore refused")
+var errIdentityRefused = report.Sentinel(report.NewCode("IDENTITY_REFUSED"), report.Msg("identity restore refused"))
 
 // identityRefusal is one refusal, with its decision.
 type identityRefusal struct {
@@ -1235,16 +1235,17 @@ type leaseKeeper struct {
 	release, onAborted, onZombie, onHandoff func()
 	writeKeys                               func(context.Context) error
 
-	once    sync.Once
-	resumed chan struct{}
-	aborted chan struct{}
-	done    chan struct{}
-	outcome string
+	once          sync.Once
+	resumed       chan struct{}
+	aborted       chan error
+	keepOnRefusal func() bool
+	done          chan struct{}
+	outcome       string
 }
 
 func newLeaseKeeper(e identityEtcd, id, ttl int64, log *logrus.Entry) *leaseKeeper {
 	return &leaseKeeper{e: e, id: id, ttl: ttl, log: log, release: func() {},
-		resumed: make(chan struct{}), aborted: make(chan struct{}), done: make(chan struct{})}
+		resumed: make(chan struct{}), aborted: make(chan error, 1), done: make(chan struct{})}
 }
 
 // restored tells the keeper how the restore ended: resumed (err nil, or
@@ -1259,7 +1260,7 @@ func (k *leaseKeeper) restored(err error) {
 		if err == nil || errors.Is(err, errNotPlaceholder) {
 			close(k.resumed)
 		} else {
-			close(k.aborted)
+			k.aborted <- err
 		}
 	})
 }
@@ -1312,7 +1313,12 @@ func (k *leaseKeeper) run(ctx context.Context) {
 			k.log.Warn("identity restore: the agent stops; the lease is no longer kept alive by it")
 			end(identityKeeperAgentStopped, false, nil)
 			return
-		case <-k.aborted:
+		case cause := <-k.aborted:
+			if errors.Is(cause, errIdentityRefused) && k.keepOnRefusal != nil && k.keepOnRefusal() {
+				k.log.Warn("identity restore: cannot confirm the placeholder, retaining its existing lease")
+				end(identityRestoreAborted, false, nil)
+				return
+			}
 			k.log.Warn("identity restore: the restore failed; revoking the regranted lease")
 			end(identityRestoreAborted, true, k.onAborted)
 			return
@@ -1572,6 +1578,22 @@ func (c *criuAutoRestorer) identityBeforeRestore(ctx, keep context.Context, key 
 		}
 	}
 	k := c.identityKeeper(keep, key, id, e, closeFn, holder, newIP, log)
+	if granted {
+		// This attempt found the holder's existing live grant. A
+		// refused preflight says nothing about the running worker.
+		// Release on confirmed disappearance or actual restore failure.
+		k.keepOnRefusal = func() bool {
+			check, cancel := context.WithTimeout(keep, time.Duration(id.TTL)*time.Second)
+			defer cancel()
+			live, readErr := c.a.holderAlive(check, holderOf(holder))
+			if !live && readErr == nil {
+				// One transient NotFound must not revoke a serving
+				// worker's lease. Confirm absence in the same budget.
+				live, readErr = c.a.holderAlive(check, holderOf(holder))
+			}
+			return live || readErr != nil
+		}
+	}
 	// The keeper renews the lease from the grant on, while the grant is
 	// recorded.
 	go k.run(keep)
@@ -1852,7 +1874,7 @@ const (
 
 // errRefusalListFull is a refusal that cannot be recorded: too many are in
 // progress on the record.
-var errRefusalListFull = errors.New("too many refusals in progress on the group record")
+var errRefusalListFull = report.Sentinel(report.NewCode("REFUSAL_LIST_FULL"), report.Msg("too many refusals in progress on the group record"))
 
 // listed returns record list v.
 func listed(v string) []string {
@@ -2390,3 +2412,8 @@ func (a *Agent) identityRecordAlone(ctx context.Context, key string) (bool, erro
 	}
 	return true, nil
 }
+
+// errIdentityNotConfirmed: the agent that dumped the lease holder did not
+// confirm its etcd identity under the freeze.
+var errIdentityNotConfirmed = report.Sentinel(report.NewCode("IDENTITY_NOT_CONFIRMED"),
+	report.Msg("identity capture: the agent that dumped the lease holder did not confirm its etcd identity under the freeze"))

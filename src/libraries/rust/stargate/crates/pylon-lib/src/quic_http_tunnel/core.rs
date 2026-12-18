@@ -29,10 +29,10 @@ use stargate_protocol::common::{connection_header_names, is_hop_by_hop_header};
 use stargate_protocol::tunnel_contract::{
     HEADER_MODEL, HEADER_STARGATE_ERROR_CODE, HEADER_STARGATE_EXPECTED_QUEUE_MS,
     HEADER_STARGATE_RETRY_AFTER_MS, HEADER_STARGATE_RETRY_REASON, HEADER_STARGATE_RETRYABLE,
-    RETRY_REASON_CHAT_USAGE_REWRITE_SATURATED, RETRY_REASON_QUEUE_ESTIMATE_MISMATCH,
-    RETRY_REASON_UPSTREAM_MODEL_UNREGISTERED, RETRY_REASON_UPSTREAM_OVERLOADED,
-    RETRY_REASON_UPSTREAM_REDIRECT_REFUSED, RETRY_REASON_UPSTREAM_UNAVAILABLE,
-    is_internal_control_header,
+    HEADER_TUNNEL_PROBE, RETRY_REASON_CHAT_USAGE_REWRITE_SATURATED,
+    RETRY_REASON_QUEUE_ESTIMATE_MISMATCH, RETRY_REASON_UPSTREAM_MODEL_UNREGISTERED,
+    RETRY_REASON_UPSTREAM_OVERLOADED, RETRY_REASON_UPSTREAM_REDIRECT_REFUSED,
+    RETRY_REASON_UPSTREAM_UNAVAILABLE, TUNNEL_PROBE_PATH, is_internal_control_header,
 };
 use stargate_telemetry::{
     inject_trace_context, parent_context_from_headers, traceparent_from_headers,
@@ -151,6 +151,7 @@ impl Default for TunnelForwardingConfig {
 
 #[derive(Clone)]
 pub(super) struct TunnelServerApp {
+    pub(super) is_reverse: bool,
     pub(super) http_client: Client,
     pub(super) inference_server_id: String,
     pub(super) upstream_http_base_url: String,
@@ -179,6 +180,7 @@ impl TunnelServerApp {
         forwarding: TunnelForwardingConfig,
     ) -> Self {
         Self {
+            is_reverse: false,
             // Follows redirects only within the upstream origin. A redirect
             // status it returns is refused before relay.
             http_client: crate::upstream_url::upstream_http_client(),
@@ -208,8 +210,10 @@ impl TunnelServerApp {
     }
 }
 
-pub(super) async fn serve_bidi_streams<Retained, Handler, HandlerFuture, LogError>(
-    retained: Retained,
+/// Serves the bidirectional streams of `connection` until `shutdown` or until
+/// the connection ends, then returns once the streams it accepted finish, so a
+/// caller can keep the tunnel open until then.
+pub(super) async fn serve_bidi_streams<Handler, HandlerFuture, LogError>(
     app: TunnelServerApp,
     connection: quinn::Connection,
     shutdown: CancellationToken,
@@ -217,26 +221,34 @@ pub(super) async fn serve_bidi_streams<Retained, Handler, HandlerFuture, LogErro
     handler: Handler,
     log_error: LogError,
 ) where
-    Retained: Send + 'static,
     Handler:
         Fn(quinn::SendStream, quinn::RecvStream, TunnelServerApp) -> HandlerFuture + Send + 'static,
     HandlerFuture: Future<Output = Result<()>> + Send + 'static,
     LogError: Fn(anyhow::Error) + Copy + Send + 'static,
 {
-    let _retained = retained;
+    let accepted = TaskTracker::new();
     loop {
         tokio::select! {
             _ = shutdown.cancelled() => break,
             stream = connection.accept_bi() => {
                 let Ok((send, recv)) = stream else { break };
                 let future = handler(send, recv, app.clone());
-                stream_tracker.spawn(async move {
+                stream_tracker.spawn(accepted.track_future(async move {
                     let Err(error) = future.await else { return };
                     log_error(error);
-                });
+                }));
             }
         }
     }
+    accepted.close();
+    accepted.wait().await;
+}
+
+/// Keeps `connection` open up to `linger` or until the peer closes it. A relay
+/// in front of the router acknowledges response bytes before it passes them on
+/// and drops them when the tunnel closes.
+pub(super) async fn linger_until_peer_closes(connection: &quinn::Connection, linger: Duration) {
+    let _ = tokio::time::timeout(linger, connection.closed()).await;
 }
 
 macro_rules! emit_at_info_or_debug {
@@ -460,6 +472,7 @@ impl TunnelRequestLifecycle {
             .as_mut()
             .and_then(TunnelRequestObserver::generation_mut)
             .expect("streaming relay requires a generation observer");
+        obs.begin_upstream_event();
         obs.observe_upstream_event(message.received_at);
         let output_token_calibration_enabled = obs.output_token_calibration_enabled();
         let mut quality_progress = None;
@@ -511,6 +524,7 @@ impl TunnelRequestLifecycle {
                 }
             }
         }
+        obs.finish_upstream_event();
         if (message.facts.generated_output.is_some() || message.facts.exact_usage.is_some())
             && let Some(quality_check) = self.quality_check.as_mut()
         {
@@ -719,6 +733,19 @@ pub(super) async fn forward_tunnel_request(
         path_and_query,
         headers: mut request_headers,
     } = request;
+    if app.is_reverse
+        && method == Method::GET
+        && path_and_query == TUNNEL_PROBE_PATH
+        && request_headers
+            .get(HEADER_TUNNEL_PROBE)
+            .is_some_and(|value| value == "1")
+        && !request_headers.contains_key(HEADER_MODEL)
+    {
+        transport
+            .send_response_head(StatusCode::NO_CONTENT, HeaderMap::new())
+            .await?;
+        return transport.finish_response().await;
+    }
     let health_request = is_health_request_path(&path_and_query);
     // Counted for the drain summary. A health probe is not a request.
     let _drain_request = (!health_request).then(|| app.runtime_state.begin_drain_request());
@@ -769,6 +796,7 @@ pub(super) async fn forward_tunnel_request(
     let mut body_bytes = transport
         .read_request_body(&request_headers, app.max_request_body_bytes)
         .await?;
+    release_request_body_slack(&mut body_bytes);
     if let Some(lifecycle) = lifecycle.as_mut() {
         if let Some(observer) = lifecycle.observer.as_mut() {
             observer.observe_request_body(&body_bytes);
@@ -1064,6 +1092,15 @@ async fn send_upstream_request(
     let send = async {
         let request_url = join_base_path(&app.upstream_http_base_url, path_and_query)
             .map_err(UpstreamRequestError::Build)?;
+        // The upstream client follows same-origin 307/308 redirects, so reqwest
+        // keeps a replayable copy of the body until the upstream answers with
+        // response headers, not only until the body is sent. Model servers that
+        // preprocess large inputs, such as media, before sending headers make
+        // every in-flight body stay resident for that whole time. In a local
+        // reproduction with 4 MiB bodies, 1.5 s before headers, and 25 req/s,
+        // sending the body without a replay copy cut steady-state memory from
+        // about 297 MiB to 92 MiB. Redirect replay is kept on purpose; see
+        // `quic_tunnel_follows_same_origin_redirects_with_the_request_body`.
         let request = app
             .http_client
             .request(method, request_url)
@@ -1202,7 +1239,10 @@ fn apply_chat_completions_usage_rewrite(mut body: serde_json::Value) -> Vec<u8> 
         .as_object_mut()
         .expect("prepared stream_options should be a JSON object");
     stream_options.insert("include_usage".to_string(), serde_json::Value::Bool(true));
-    serde_json::to_vec(&body).expect("parsed request JSON should serialize")
+    let mut body_bytes = serde_json::to_vec(&body).expect("parsed request JSON should serialize");
+    // The rewritten body replaces the trimmed one and is held the same way.
+    release_request_body_slack(&mut body_bytes);
+    body_bytes
 }
 
 pub(super) fn is_health_request_path(path_and_query: &str) -> bool {
@@ -1268,6 +1308,13 @@ pub(super) fn request_body_capacity(
     // allocation so a legal large body cannot reserve tens of MiB up front.
     let capacity = content_length.min(MAX_SPECULATIVE_REQUEST_BODY_PREALLOC_BYTES);
     Ok(Some(capacity))
+}
+
+/// Drops the spare capacity left by growing the request body buffer, which can
+/// be as large as the body itself, before the body is held for the upstream
+/// request.
+pub(super) fn release_request_body_slack(body_bytes: &mut Vec<u8>) {
+    body_bytes.shrink_to_fit();
 }
 
 pub(super) fn next_body_len(
@@ -1617,6 +1664,44 @@ mod tests {
     use crate::test_support::TestHttpServer;
 
     use super::*;
+
+    #[test]
+    fn request_body_slack_is_released_before_forwarding() {
+        let mut body_bytes = Vec::with_capacity(64 * 1024);
+        for _ in 0..3 {
+            extend_body_from_buf(&mut body_bytes, &mut &[7u8; 40 * 1024][..]);
+        }
+        assert!(body_bytes.capacity() > body_bytes.len());
+
+        release_request_body_slack(&mut body_bytes);
+
+        assert_eq!(body_bytes.len(), 120 * 1024);
+        assert_eq!(body_bytes.capacity(), body_bytes.len());
+        assert!(body_bytes.iter().all(|byte| *byte == 7));
+    }
+
+    #[test]
+    fn rewritten_chat_body_has_no_spare_capacity() {
+        let content = "x".repeat(3 * 1024 * 1024);
+        let body = serde_json::to_vec(&serde_json::json!({
+            "model": "m",
+            "stream": true,
+            "messages": [{"role": "user", "content": content}],
+        }))
+        .unwrap();
+
+        let (rewritten, applied) = force_chat_usage(&body).unwrap();
+
+        assert!(applied);
+        assert!(rewritten.len() > content.len());
+        assert_eq!(rewritten.capacity(), rewritten.len());
+        let rewritten: serde_json::Value = serde_json::from_slice(&rewritten).unwrap();
+        assert_eq!(rewritten["stream_options"]["include_usage"], true);
+        assert_eq!(
+            rewritten["messages"][0]["content"].as_str(),
+            Some(content.as_str())
+        );
+    }
 
     #[test]
     fn classifies_sse_delivery_backpressure_as_downstream_failure() {
@@ -2531,6 +2616,73 @@ mod tests {
             path_and_query: path.to_string(),
             headers,
         }
+    }
+
+    #[tokio::test]
+    async fn only_internal_reverse_probe_skips_request_accounting() {
+        let query = format!("{TUNNEL_PROBE_PATH}?q=1");
+        for (label, reverse, method, path, marker, local) in [
+            ("probe", true, Method::GET, TUNNEL_PROBE_PATH, "1", true),
+            ("direct", false, Method::GET, TUNNEL_PROBE_PATH, "1", false),
+            ("post", true, Method::POST, TUNNEL_PROBE_PATH, "1", false),
+            ("query", true, Method::GET, query.as_str(), "1", false),
+            ("unmarked", true, Method::GET, TUNNEL_PROBE_PATH, "", false),
+            ("unknown", true, Method::GET, TUNNEL_PROBE_PATH, "2", false),
+        ] {
+            let (mut app, observations) = observed_app("http://127.0.0.1:1");
+            app.is_reverse = reverse;
+            let mut headers = HeaderMap::new();
+            if !marker.is_empty() {
+                headers.insert(HEADER_TUNNEL_PROBE, marker.parse().unwrap());
+            }
+            let request = TunnelRequestParts {
+                method,
+                path_and_query: path.into(),
+                headers,
+            };
+            let mut transport = TestTransport::default();
+            forward_tunnel_request(&app, request, &mut transport)
+                .await
+                .unwrap();
+            let expected = if local {
+                StatusCode::NO_CONTENT
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            assert_eq!(transport.response_heads, [expected], "{label}");
+            assert_eq!(transport.response_events.is_empty(), local, "{label}");
+            assert_eq!(
+                app.runtime_state.drain_counters().snapshot() == Default::default(),
+                local,
+                "{label}"
+            );
+            assert!(observations.is_empty(), "{label}");
+        }
+    }
+
+    #[tokio::test]
+    async fn model_request_on_probe_path_still_reaches_backend() {
+        let server = TestHttpServer::spawn(Router::new().route(
+            TUNNEL_PROBE_PATH,
+            axum::routing::get(|| async { "application" }),
+        ))
+        .await;
+        let (mut app, _) = observed_app(server.as_str());
+        app.is_reverse = true;
+        let mut request = observed_request(TUNNEL_PROBE_PATH);
+        request.method = Method::GET;
+        request
+            .headers
+            .insert(HEADER_TUNNEL_PROBE, HeaderValue::from_static("1"));
+        let mut transport = TestTransport {
+            request_body: b"{}".to_vec(),
+            ..TestTransport::default()
+        };
+        forward_tunnel_request(&app, request, &mut transport)
+            .await
+            .unwrap();
+        assert_eq!(transport.response_heads, [StatusCode::OK]);
+        assert_eq!(transport.response_events.concat(), b"application");
     }
 
     fn observed_states(

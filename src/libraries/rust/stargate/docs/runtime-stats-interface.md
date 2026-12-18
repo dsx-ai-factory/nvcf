@@ -36,6 +36,10 @@ two cases:
 - As a heartbeat when nothing has been sent for `--min-update-interval-ms`
   (default `1000`). Stargate uses this interval for registration liveness.
 
+Each update is a full snapshot, so a Stargate that falls behind gets the next
+snapshot instead of every update. Pylon reconnects a registration stream that
+gets no ack for `--registration-ack-timeout-ms` (default `60000`).
+
 Stargate routes on the most recent update plus its own pending reservations.
 Change-driven updates keep that view within the coalescing window and network
 delay of the backend's actual load, instead of up to one heartbeat behind.
@@ -186,8 +190,9 @@ window.
 Fallback input throughput counts only uncached prompt tokens when usage reports
 `cached_tokens` (Chat `prompt_tokens_details` or Responses
 `input_tokens_details`), and total prompt tokens otherwise. Chat Completions
-usage is available only when the client sets `stream_options.include_usage=true`
-or the deployment sets `--force-chat-completions-include-usage`. vLLM reports
+usage is available only when the request sets `stream_options.include_usage=true`
+or the deployment sets `--force-chat-completions-include-usage`. The LLM API
+gateway sets it on every chat request. vLLM reports
 Chat cached tokens only when started with `--enable-prompt-tokens-details`;
 vLLM Responses usage and Dynamo vLLM workers report them by default. Engines
 that report cached tokens may omit Chat details on a cache miss, so once a model

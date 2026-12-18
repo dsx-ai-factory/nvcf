@@ -21,10 +21,12 @@ package agent
 import (
 	"bufio"
 	"context"
+	"debug/elf"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"net/url"
 	"os"
@@ -44,6 +46,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/modelvolume"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/rootfsonly"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 )
@@ -66,7 +69,7 @@ type PreflightFinding struct {
 	Severity  string `json:"severity"`
 	Check     string `json:"check"`
 	Detail    string `json:"detail"`
-	// PID is the process an RDMA finding is about (host numbering).
+	// PID is the process an RDMA or socket finding is about (host numbering).
 	PID int `json:"pid,omitempty"`
 	// Node, DiskBytes and DiskRoom are a disk finding's node, the bytes the
 	// member's capture writes there and the room the node has
@@ -74,6 +77,9 @@ type PreflightFinding struct {
 	Node      string `json:"node,omitempty"`
 	DiskBytes int64  `json:"diskBytes,omitempty"`
 	DiskRoom  int64  `json:"diskRoom,omitempty"`
+	// agentUnreachable: the member's agent did not answer, so its host
+	// checks did not run (agentUnreachable). Not sent.
+	agentUnreachable bool
 }
 
 // PreflightReport is the preflight of one instance.
@@ -96,25 +102,37 @@ func blocking(fs []PreflightFinding) []PreflightFinding {
 	return out
 }
 
+// preflightRefusalPrefix starts the reason of every refusal
+// configurationRefusal makes: how a record tells a refusal (nothing was
+// frozen) from a capture that failed (isRefusal).
+const preflightRefusalPrefix = preflightRefusalWord + " "
+
+const preflightRefusalWord = "preflight:"
+
 // configurationRefusal is why the blocking findings fs refuse every
 // capture of the configuration, not only of this instance; "" when they
 // may not. A socket a checkpoint cannot save (MPTCP) is opened by the
 // program itself, so every pod of the configuration holds one. The other
 // blocks can clear: a pod restarted after an agent upgrade (bundle, a
 // read-only ghost file), RDMA devices released, an operator opting a
-// companion in (liveness).
-func configurationRefusal(fs []PreflightFinding) string {
-	var why []string
+// companion in (liveness), a process seen while it exits
+// (mainThreadExited: a sample of the process's state, never proof about
+// the configuration).
+func configurationRefusal(fs []PreflightFinding) report.Safe {
+	var why []report.Safe
 	for _, f := range fs {
 		if f.Severity == preflightBlock && f.Check == "socket" {
-			why = append(why, f.Pod+": "+f.Detail)
+			why = append(why, report.Join(report.Msg("process"), report.Int(f.PID), report.Msg("in"), report.Name(f.Pod), report.Msg(mptcpRefusal)))
 		}
 	}
 	if len(why) == 0 {
-		return ""
+		return report.Safe{}
 	}
-	return "preflight: " + strings.Join(why, "; ")
+	return report.Join(report.Msg(preflightRefusalWord), report.List(why...))
 }
+
+// mptcpRefusal is what a refusal says of a process holding MPTCP sockets.
+const mptcpRefusal = "holds MPTCP sockets: a checkpoint cannot save them; a Go program opens them by default since Go 1.24 (GODEBUG=multipathtcp=0 turns that off)"
 
 // podPreflight is the spec checks of member pod, whose container is
 // dumped; rank marks a GPU rank.
@@ -134,6 +152,11 @@ func (a *Agent) podPreflight(pod *corev1.Pod, container string, rank bool) []Pre
 	}
 	if rank && !a.gpushareEnabledFor(pod) {
 		add(container, preflightBlock, "gpushare", "a GPU rank without the gpushare library: its GPU memory cannot be saved")
+	}
+	if store := gpushareStoreOutside(pod, a.checkpointHostRoot()); store != "" {
+		add(container, preflightBlock, "gpushare-store", "the pod's gpushare store is at "+store+", outside the agent's checkpoint directory "+
+			a.checkpointHostRoot()+": the pod was admitted before nvsnap's data moved (agent.dataRoot), and the agent saves stores and "+
+			"opens fabric sessions where the pod does not see them; recreate the pod to capture it")
 	}
 	// An opted-in engine (nixlOptIn) that spans nodes is refused
 	// nixl-pause by its spec too: its processes may not show it (a fabric
@@ -179,7 +202,7 @@ func (a *Agent) hostPreflight(ctx context.Context, ns, pod, container string) ([
 		return nil, fmt.Errorf("container %s of %s/%s not found", container, ns, pod)
 	}
 	procBase := hostProcBase()
-	cg, err := processCgroup(procBase, int(info.PID))
+	cg, err := containerCgroupOf(procBase, int(info.PID))
 	if err != nil {
 		return nil, err
 	}
@@ -195,6 +218,13 @@ func (a *Agent) hostPreflight(ctx context.Context, ns, pod, container string) ([
 // bundle, and what the capture releases before its suspend
 // (releaseFindings).
 func (a *Agent) containerFindings(ctx context.Context, procBase string, initPID int, pids []int, ns, pod, container string) []PreflightFinding {
+	// The other checks read the process's own /proc entries, which a
+	// process whose main thread exited no longer has: they would report
+	// what they could not read (no node bundle) instead of why.
+	if pid := mainThreadExited(procBase, pids); pid != 0 {
+		return []PreflightFinding{{Pod: pod, Container: container, Severity: preflightBlock, Check: mainThreadCheck, PID: pid,
+			Detail: fmt.Sprintf("process %d: %s", pid, mainThreadExitedText)}}
+	}
 	fs := processFindings(procBase, pids, pod, container, a.ghostLimit())
 	fs = append(fs, a.diskFindings(procBase, initPID, pids, pod, container)...)
 	// The capture runs its tools from the node bundle mounted in the
@@ -213,13 +243,17 @@ func (a *Agent) containerFindings(ctx context.Context, procBase string, initPID 
 
 // releaseFindings applies to a container's findings fs what the capture
 // releases before its suspend, with a GPU tool (its text, toolText) that
-// can: ModelExpress's RDMA (mx-pause) and, for a pod that opted in
+// can: ModelExpress's RDMA (mx-pause), UCX's that the shim itself releases
+// at the quiesce (releasedByShimUCX), and, for a pod that opted in
 // (nixlOptIn), the NIXL KV connector's (nixl-pause). sessionHostPID is the
 // container's init. A pod that asked for nixl-pause but is not opted in
 // gets a finding saying why, when RDMA blocks its capture.
 func (a *Agent) releaseFindings(ctx context.Context, fs []PreflightFinding, toolText, procBase string, sessionHostPID int, ns, pod, container string) []PreflightFinding {
 	if gpushareMXSupported(toolText) {
 		fs = releasedByMXPause(fs, mxPausable(procBase, sessionHostPID))
+	}
+	if gpushareUCXSupported(toolText) {
+		fs = releasedByShimUCX(fs, ucxReleasable(procBase, sessionHostPID))
 	}
 	if !gpushareNIXLSupported(toolText) {
 		return fs
@@ -335,10 +369,8 @@ func (s *socketScan) findings(procBase, pod, container string) []PreflightFindin
 	sort.Ints(pids)
 	var fs []PreflightFinding
 	for _, pid := range pids {
-		comm, _ := os.ReadFile(filepath.Join(procBase, strconv.Itoa(pid), "comm"))
-		fs = append(fs, PreflightFinding{Pod: pod, Container: container, Severity: preflightBlock, Check: "socket",
-			Detail: fmt.Sprintf("process %d (%s) holds MPTCP sockets (%s): a checkpoint cannot save them; a Go program opens them by default since Go 1.24 (GODEBUG=multipathtcp=0 turns that off)",
-				pid, strings.TrimSpace(string(comm)), strings.Join(s.mptcp[pid], ", "))})
+		fs = append(fs, PreflightFinding{Pod: pod, Container: container, Severity: preflightBlock, Check: "socket", PID: pid,
+			Detail: fmt.Sprintf("process %d %s (%s)", pid, mptcpRefusal, strings.Join(s.mptcp[pid], ", "))})
 	}
 	if s.checked == 0 && s.err != nil {
 		fs = append(fs, PreflightFinding{Pod: pod, Container: container, Severity: preflightWarn, Check: "socket",
@@ -383,8 +415,8 @@ func rdmaDevices(procBase string, pid int) []string {
 	return devs
 }
 
-// ibvLibName is the verbs library a pod annotated nvsnap.io/gpushare-ibv
-// gives NCCL (webhook GPUShareIBVLibPath).
+// ibvLibName is the verbs library the webhook gives NCCL in pods under the
+// gpushare library (webhook GPUShareIBVLibPath).
 const ibvLibName = "libnvsnap_ibv.so"
 
 // mapsIBVLib reports whether process pid has libnvsnap_ibv.so loaded.
@@ -401,6 +433,76 @@ func mapsIBVLib(procBase string, pid int) bool {
 	return false
 }
 
+// netPlugin is the NCCL net plugin process pid has loaded (libnccl-net*.so,
+// the name NCCL looks for), by its file name, or "".
+func netPlugin(procBase string, pid int) string {
+	b, err := os.ReadFile(filepath.Join(procBase, strconv.Itoa(pid), "maps"))
+	if err != nil {
+		return ""
+	}
+	for _, line := range strings.Split(string(b), "\n") {
+		if f := strings.Fields(line); len(f) >= 6 && strings.HasPrefix(filepath.Base(f[5]), "libnccl-net") {
+			return filepath.Base(f[5])
+		}
+	}
+	return ""
+}
+
+// maxEnvironBytes bounds the read of a process's environment.
+const maxEnvironBytes = 1 << 20
+
+// ownIBVerbsLib returns the NCCL_IBVERBS_LIB process pid started with when
+// it names a library other than libnvsnap_ibv.so: the workload's own (its
+// image set it; the preloaded library never sets it, gpushare.c
+// ibv_redirect). "" when it names none or the environment cannot be
+// read. /proc/<pid>/environ is the environment the process was started
+// with, as the image and the pod gave it.
+func ownIBVerbsLib(procBase string, pid int) string {
+	f, err := os.Open(filepath.Join(procBase, strconv.Itoa(pid), "environ"))
+	if err != nil {
+		return ""
+	}
+	defer func() { _ = f.Close() }()
+	b, err := io.ReadAll(io.LimitReader(f, maxEnvironBytes))
+	if err != nil {
+		return ""
+	}
+	// A read that stopped at the limit may end inside an entry: only
+	// NUL-terminated entries are whole (a cut value would name a library
+	// that is not the one the process uses).
+	if len(b) == maxEnvironBytes {
+		if i := strings.LastIndexByte(string(b), 0); i >= 0 {
+			b = b[:i+1]
+		} else {
+			b = nil
+		}
+	}
+	const key = "NCCL_IBVERBS_LIB="
+	for _, kv := range strings.Split(string(b), "\x00") {
+		if v, ok := strings.CutPrefix(kv, key); ok {
+			if filepath.Base(v) == ibvLibName {
+				return ""
+			}
+			return v
+		}
+	}
+	return ""
+}
+
+// maxDetailLibBytes bounds a library path quoted in a finding's detail:
+// the host's response for a container is read with a limit, and an exec
+// string may be 128 KiB.
+const maxDetailLibBytes = 256
+
+// detailLib is lib as a finding quotes it: whole up to maxDetailLibBytes,
+// else its first bytes and how long it is.
+func detailLib(lib string) string {
+	if len(lib) <= maxDetailLibBytes {
+		return lib
+	}
+	return fmt.Sprintf("%s... (%d bytes)", strings.ToValidUTF8(lib[:maxDetailLibBytes], ""), len(lib))
+}
+
 // rdmaFindings blocks the capture of a container whose processes hold
 // RDMA devices, one finding per process, naming it and its devices. A
 // process whose NCCL takes its verbs from libnvsnap_ibv.so only warns:
@@ -408,7 +510,11 @@ func mapsIBVLib(procBase string, pid int) bool {
 // again. Which of its device files are NCCL's cannot be told from here;
 // the process itself tells them apart (nvsnap_ibv_fds), and its "quiesce"
 // refuses RDMA left outside NCCL's (UCX, NIXL), before anything stops, so
-// the workload runs on (gpushare.c do_quiesce).
+// the workload runs on (gpushare.c do_quiesce). The warning names the NCCL
+// net plugin the process has loaded: if the plugin links libibverbs
+// (DT_NEEDED) and holds the devices (or NCCL GIN is in use, which is not
+// visible from here), "quiesce" refuses by name (nvsnap_rdma_users.c). DEVX channel files are not looked at:
+// UCX's IB transport (NIXL) keeps one, and the nixl pause handles it.
 func rdmaFindings(procBase, pod, container string, rdma map[int][]string) []PreflightFinding {
 	pids := make([]int, 0, len(rdma))
 	for pid := range rdma {
@@ -419,16 +525,216 @@ func rdmaFindings(procBase, pod, container string, rdma map[int][]string) []Pref
 	for _, pid := range pids {
 		comm, _ := os.ReadFile(filepath.Join(procBase, strconv.Itoa(pid), "comm"))
 		if mapsIBVLib(procBase, pid) {
+			plugin := ""
+			if p := netPlugin(procBase, pid); p != "" {
+				plugin = fmt.Sprintf("; NCCL net plugin %s is loaded: if it links libibverbs and holds them, or NCCL GIN is in use, the quiesce refuses by name", p)
+			}
 			fs = append(fs, PreflightFinding{Pod: pod, Container: container, Severity: preflightWarn, Check: "rdma", PID: pid,
-				Detail: fmt.Sprintf("process %d (%s) holds RDMA devices %s through %s: NCCL's are released at the GPU suspend; RDMA anything else in it holds refuses the quiesce, and the workload runs on uncaptured",
-					pid, strings.TrimSpace(string(comm)), strings.Join(rdma[pid], ", "), ibvLibName)})
+				Detail: fmt.Sprintf("process %d (%s) holds RDMA devices %s through %s: NCCL's are released at the GPU suspend; RDMA anything else in it holds refuses the quiesce, and the workload runs on uncaptured%s",
+					pid, strings.TrimSpace(string(comm)), strings.Join(rdma[pid], ", "), ibvLibName, plugin)})
 			continue
 		}
+		detail := fmt.Sprintf("process %d (%s) holds RDMA devices %s: a checkpoint cannot save RDMA state (checkpoint-restore/criu#267); the workload has to release them before it is captured",
+			pid, strings.TrimSpace(string(comm)), strings.Join(rdma[pid], ", "))
+		if lib := ownIBVerbsLib(procBase, pid); lib != "" {
+			detail += fmt.Sprintf("; its NCCL_IBVERBS_LIB names %s, the workload's own verbs library, which nvsnap does not replace with %s", detailLib(lib), ibvLibName)
+		}
 		fs = append(fs, PreflightFinding{Pod: pod, Container: container, Severity: preflightBlock, Check: "rdma", PID: pid,
-			Detail: fmt.Sprintf("process %d (%s) holds RDMA devices %s: a checkpoint cannot save RDMA state (checkpoint-restore/criu#267); the workload has to release them before it is captured",
-				pid, strings.TrimSpace(string(comm)), strings.Join(rdma[pid], ", "))})
+			Detail: detail})
 	}
 	return fs
+}
+
+// gpushareUCXSupported reports whether the GPU tool (its text) exchanges
+// UCX's rebuilt addresses at a restore (its "ucx" verb): a bundle whose
+// shim releases UCX at the quiesce and makes it again at the load.
+func gpushareUCXSupported(toolText string) bool {
+	return strings.Contains(toolText, "ok ucx ")
+}
+
+// ucxLibPrefix starts the file name of UCX's protocol library (libucp.so.0,
+// or a wheel's renamed copy, libucp-<hash>.so.0.0.0).
+const ucxLibPrefix = "libucp"
+
+// shimUCXCache holds, per shim file (device, inode, size, mtime), whether
+// it releases UCX: a file's symbols do not change.
+var shimUCXCache sync.Map
+
+// shimReleasesUCX reports whether the open shim file f exports UCX's calls
+// (ucp_init_version, ucp_worker_create): one that does stands between the
+// app and its UCX, and its quiesce releases UCX's RDMA. The symbols are
+// read from f itself, the file openMappedShim matched to the mapping. A
+// variable for tests.
+var shimReleasesUCX = func(f *os.File) bool {
+	st, err := f.Stat()
+	if err != nil {
+		return false
+	}
+	key := ""
+	if s, ok := st.Sys().(*syscall.Stat_t); ok {
+		key = fmt.Sprintf("%d:%d:%d:%d", s.Dev, s.Ino, st.Size(), st.ModTime().UnixNano())
+		if v, ok := shimUCXCache.Load(key); ok {
+			return v.(bool)
+		}
+	}
+	ok := readerExports(f, "ucp_init_version", "ucp_worker_create")
+	if key != "" {
+		shimUCXCache.Store(key, ok)
+	}
+	return ok
+}
+
+// elfExports reports whether the ELF file at path defines every one of
+// syms in its dynamic symbol table.
+func elfExports(path string, syms ...string) bool {
+	f, err := os.Open(path) //nolint:gosec // a library the agent inspects, never runs
+	if err != nil {
+		return false
+	}
+	defer func() { _ = f.Close() }()
+	return readerExports(f, syms...)
+}
+
+// readerExports is elfExports of an ELF file open as r.
+func readerExports(r io.ReaderAt, syms ...string) bool {
+	f, err := elf.NewFile(r)
+	if err != nil {
+		return false
+	}
+	dyn, err := f.DynamicSymbols()
+	if err != nil {
+		return false
+	}
+	want := map[string]bool{}
+	for _, s := range syms {
+		want[s] = true
+	}
+	for _, s := range dyn {
+		if want[s.Name] && s.Section != elf.SHN_UNDEF && elf.ST_TYPE(s.Info) == elf.STT_FUNC {
+			delete(want, s.Name)
+		}
+	}
+	return len(want) == 0
+}
+
+// openMappedShim opens the file process pid has mapped as the shim: the
+// mapping itself (map_files, the file the process loaded even when
+// replaced since), else its path in the process's root. Either is used
+// only when it is the mapped file, its device and inode those maps shows:
+// a shim replaced at the path since the process loaded it is another
+// file, whose exports say nothing of what the process runs. nil when the
+// process does not map the shim, or no file can be told to be the one it
+// maps.
+func openMappedShim(procBase string, pid int) *os.File {
+	b, err := os.ReadFile(filepath.Join(procBase, strconv.Itoa(pid), "maps"))
+	if err != nil {
+		return nil
+	}
+	for _, line := range strings.Split(string(b), "\n") {
+		f := strings.Fields(line)
+		if len(f) < 6 || filepath.Base(f[5]) != gpushareLibName {
+			continue
+		}
+		for _, p := range []string{
+			filepath.Join(procBase, strconv.Itoa(pid), "map_files", f[0]),
+			filepath.Join(procBase, strconv.Itoa(pid), "root", strings.TrimPrefix(f[5], "/")),
+		} {
+			fh, err := os.Open(p) //nolint:gosec // the process's own mapping, read, never run
+			if err != nil {
+				continue
+			}
+			if isMappedFile(fh, f[3], f[4]) {
+				return fh
+			}
+			_ = fh.Close()
+		}
+		return nil
+	}
+	return nil
+}
+
+// isMappedFile reports whether open file fh is the file a maps line names
+// by device dev ("major:minor", hex) and inode ino.
+func isMappedFile(fh *os.File, dev, ino string) bool {
+	var st unix.Stat_t
+	if err := unix.Fstat(int(fh.Fd()), &st); err != nil {
+		return false
+	}
+	majS, minS, ok := strings.Cut(dev, ":")
+	if !ok {
+		return false
+	}
+	maj, err1 := strconv.ParseUint(majS, 16, 32)
+	minor, err2 := strconv.ParseUint(minS, 16, 32)
+	n, err3 := strconv.ParseUint(ino, 10, 64)
+	if err1 != nil || err2 != nil || err3 != nil {
+		return false
+	}
+	d := uint64(st.Dev) //nolint:unconvert // Dev's type differs by arch
+	if uint64(unix.Major(d)) != maj || uint64(unix.Minor(d)) != minor {
+		return false
+	}
+	return uint64(st.Ino) == n //nolint:unconvert // Ino's type differs by arch
+}
+
+// mapsUCX reports whether process pid has UCX's protocol library loaded.
+func mapsUCX(procBase string, pid int) bool {
+	b, err := os.ReadFile(filepath.Join(procBase, strconv.Itoa(pid), "maps"))
+	if err != nil {
+		return false
+	}
+	for _, line := range strings.Split(string(b), "\n") {
+		if f := strings.Fields(line); len(f) >= 6 && strings.HasPrefix(filepath.Base(f[5]), ucxLibPrefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// ucxReleasable lists the processes of the session whose leader is
+// sessionHostPID (host numbering) whose RDMA the shim releases at the
+// quiesce: those the capture suspends (the shim mapped and GPU state, as
+// gpushareSession picks them) that have UCX loaded and run a shim that
+// stands between them and UCX (shimReleasesUCX).
+func ucxReleasable(procBase string, sessionHostPID int) map[int]bool {
+	out := map[int]bool{}
+	for _, pid := range sessionPIDs(procBase, sessionHostPID) {
+		dir := filepath.Join(procBase, strconv.Itoa(pid))
+		shim, gpu, _ := scanMaps(filepath.Join(dir, "maps"))
+		if !gpu {
+			gpu = holdsNvidiaFD(filepath.Join(dir, "fd"))
+		}
+		if !shim || !gpu || !mapsUCX(procBase, pid) {
+			continue
+		}
+		if lib := openMappedShim(procBase, pid); lib != nil {
+			if shimReleasesUCX(lib) {
+				out[pid] = true
+			}
+			_ = lib.Close()
+		}
+	}
+	return out
+}
+
+// releasedByShimUCX turns the RDMA findings of the processes in
+// releasable (ucxReleasable) from blocking into information: the shim's
+// quiesce, the capture's one quiesce boundary, releases UCX's RDMA (NIXL's
+// KV transfers) for any engine, and refuses there, before anything is
+// stopped or destroyed, RDMA it cannot release (any left outside UCX's and
+// NCCL's), so the workload runs on. RDMA of any other process still
+// blocks: nothing releases it, and the dump would fail on it.
+func releasedByShimUCX(fs []PreflightFinding, releasable map[int]bool) []PreflightFinding {
+	out := make([]PreflightFinding, len(fs))
+	for i, f := range fs {
+		if f.Check == "rdma" && f.Severity == preflightBlock && releasable[f.PID] {
+			f.Severity = preflightInfo
+			f.Detail += "; the process runs UCX under the gpushare library, which releases UCX's RDMA at the quiesce and makes it again " +
+				"at the restore; the quiesce refuses, before the instance is stopped, any RDMA it cannot release"
+		}
+		out[i] = f
+	}
+	return out
 }
 
 // ghostFile is a deleted file a container's processes hold.
@@ -466,19 +772,213 @@ func ghostFindings(pod, container string, ghosts map[string]ghostFile, anon, lim
 
 func gib(n int64) string { return fmt.Sprintf("%.1f GiB", float64(n)/(1<<30)) }
 
-// cgroupPIDs lists the processes of cgroup dir.
-func cgroupPIDs(dir string) ([]int, error) {
-	b, err := os.ReadFile(filepath.Join(dir, "cgroup.procs"))
+// mainThreadCheck is the check of a process whose main thread exited
+// while its other threads run.
+const mainThreadCheck = "main-thread"
+
+// mainThreadExitedText is why such a process is not captured. CRIU
+// refuses it in its seize ("Zombies with threads are not supported"),
+// after the capture has frozen the instance and dropped its external
+// connections.
+const mainThreadExitedText = "the process's main thread exited; CRIU cannot dump it"
+
+// mainThreadExited returns the first of pids whose main thread exited
+// while other threads of it run: Linux shows its thread-group leader a
+// zombie (or dead) counting more than one thread, one of which is live
+// and not exiting. 0 when there is none. A process in exit_group(2) shows
+// the same leader until its last thread has torn it down, but every live
+// thread of it is exiting: in exit (PF_EXITING), or with the SIGKILL
+// exit_group sent it pending (seen 2026-12-12 on a Go process: threads
+// running, SigPnd 0x100, before PF_EXITING). It is not counted. A process
+// whose stat cannot be read is left to the other checks. The answer is a
+// sample: it blocks this capture only (configurationRefusal).
+func mainThreadExited(procBase string, pids []int) int {
+	for _, pid := range pids {
+		// Twice, mainThreadRecheck apart: a thread of an exiting process
+		// is seen neither killed nor in exit for an instant (between
+		// taking its SIGKILL and entering exit); a main thread that exited
+		// while others serve stays so.
+		if leaderExitedWithServingThread(procBase, pid) {
+			time.Sleep(mainThreadRecheck)
+			if leaderExitedWithServingThread(procBase, pid) {
+				return pid
+			}
+		}
+	}
+	return 0
+}
+
+// mainThreadRecheck is how long mainThreadExited waits before it looks
+// again at a process it found with its main thread exited.
+const mainThreadRecheck = 50 * time.Millisecond
+
+// leaderExitedWithServingThread is one look at process pid: its leader a
+// zombie (or dead) counting more than one thread, one of them serving.
+func leaderExitedWithServingThread(procBase string, pid int) bool {
+	st, err := readProcStat(procBase, pid)
+	return err == nil && (st.state == 'Z' || st.state == 'X') && st.threads > 1 && hasServingThread(procBase, pid)
+}
+
+// pfExiting is PF_EXITING, the flag (stat field 9) of a task in exit.
+const pfExiting = 0x4
+
+// sigkillBit is SIGKILL's bit in /proc/<pid>/task/<tid>/status's pending
+// signal masks.
+const sigkillBit = 1 << (9 - 1)
+
+// hasServingThread reports whether a thread of process pid other than its
+// leader is live and not exiting. A task list that cannot be read counts
+// as one: the capture is not tried on a process it could not read.
+func hasServingThread(procBase string, pid int) bool {
+	dir := filepath.Join(procBase, strconv.Itoa(pid), "task")
+	names, err := os.ReadDir(dir)
+	if err != nil {
+		return true
+	}
+	for _, n := range names {
+		if n.Name() == strconv.Itoa(pid) {
+			continue
+		}
+		b, err := os.ReadFile(filepath.Join(dir, n.Name(), "stat"))
+		if err != nil {
+			continue // the thread has ended since the listing
+		}
+		state, flags, ok := taskStateFlags(b)
+		if !ok {
+			return true
+		}
+		if state == 'Z' || state == 'X' || flags&pfExiting != 0 {
+			continue
+		}
+		killed, err := sigkillPending(filepath.Join(dir, n.Name(), "status"))
+		if err != nil && errors.Is(err, fs.ErrNotExist) {
+			continue // the thread has ended since its stat was read
+		}
+		if err != nil || !killed {
+			return true
+		}
+	}
+	return false
+}
+
+// sigkillPending reports whether the task whose status is at path has a
+// SIGKILL pending, to it (SigPnd) or to its process (ShdPnd).
+func sigkillPending(path string) (bool, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return false, err
+	}
+	seen := 0
+	for _, line := range strings.Split(string(b), "\n") {
+		for _, key := range []string{"SigPnd:", "ShdPnd:"} {
+			v, ok := strings.CutPrefix(line, key)
+			if !ok {
+				continue
+			}
+			mask, err := strconv.ParseUint(strings.TrimSpace(v), 16, 64)
+			if err != nil {
+				return false, fmt.Errorf("%s: %s %w", path, key, err)
+			}
+			if mask&sigkillBit != 0 {
+				return true, nil
+			}
+			seen++
+		}
+	}
+	if seen != 2 {
+		return false, fmt.Errorf("%s: no pending signal masks", path)
+	}
+	return false, nil
+}
+
+// taskStateFlags returns the state (field 3) and flags (field 9) of a
+// task's stat.
+func taskStateFlags(b []byte) (byte, uint64, bool) {
+	s := string(b)
+	i := strings.LastIndexByte(s, ')')
+	if i < 0 {
+		return 0, 0, false
+	}
+	f := strings.Fields(s[i+1:])
+	const stateField, flagsField = 0, 9 - 3
+	if len(f) <= flagsField || f[stateField] == "" {
+		return 0, 0, false
+	}
+	flags, err := strconv.ParseUint(f[flagsField], 10, 64)
+	if err != nil {
+		return 0, 0, false
+	}
+	return f[stateField][0], flags, true
+}
+
+// containerPIDs returns the processes of the container whose init is host
+// pid initPID: those of its cgroup. A cgroup that cannot be read is an
+// error, never the init alone: a check over an incomplete list would pass
+// a process it never read.
+func containerPIDs(procBase string, initPID int) ([]int, error) {
+	cg, err := containerCgroupOf(procBase, initPID)
 	if err != nil {
 		return nil, err
 	}
-	var pids []int
-	for _, f := range strings.Fields(string(b)) {
-		if n, err := strconv.Atoi(f); err == nil {
-			pids = append(pids, n)
-		}
+	pids, err := cgroupPIDs(filepath.Join(cgroupRoot(), cg))
+	if err != nil {
+		return nil, err
+	}
+	if len(pids) == 0 {
+		return nil, fmt.Errorf("cgroup %s lists no process", cg)
 	}
 	return pids, nil
+}
+
+// cgroupPIDs lists the processes of cgroup dir and of every cgroup below
+// it. CRIU dumps a container's whole process tree, and a workload may move
+// its processes into child cgroups (a delegated layout): checks over
+// dir's own cgroup.procs alone would pass a worker they never read. A
+// child cgroup removed while it is read has no processes; any other read
+// that fails is an error, never a shorter list.
+func cgroupPIDs(dir string) ([]int, error) {
+	var pids []int
+	err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			if path != dir && errors.Is(err, fs.ErrNotExist) {
+				return nil // removed since its parent was read
+			}
+			return err
+		}
+		if !d.IsDir() {
+			return nil
+		}
+		if path != dir && threadedCgroup(path) {
+			// A threaded cgroup's cgroup.procs is not readable
+			// (EOPNOTSUPP); its processes are listed in its threaded
+			// domain's, an ancestor read already.
+			return fs.SkipDir
+		}
+		b, err := os.ReadFile(filepath.Join(path, "cgroup.procs"))
+		if err != nil {
+			if path != dir && errors.Is(err, fs.ErrNotExist) {
+				return nil
+			}
+			return err
+		}
+		for _, f := range strings.Fields(string(b)) {
+			if n, err := strconv.Atoi(f); err == nil {
+				pids = append(pids, n)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return pids, nil
+}
+
+// threadedCgroup reports a cgroup v2 directory whose cgroup.type is
+// "threaded". A domain, a threaded domain, or a type not read is not.
+func threadedCgroup(path string) bool {
+	b, err := os.ReadFile(filepath.Join(path, "cgroup.type"))
+	return err == nil && strings.TrimSpace(string(b)) == "threaded"
 }
 
 // deletedFiles adds the deleted regular files process pid holds open or
@@ -592,7 +1092,7 @@ func (a *Agent) capturePreflight(ctx context.Context, ranks, companions []*corev
 			if err != nil {
 				log.WithError(err).WithField("pod", m.pod.Name).Warn("capture preflight: cannot run the host checks of a member")
 				fs = append(fs, PreflightFinding{Pod: m.pod.Name, Container: m.container, Severity: preflightWarn, Check: "host",
-					Detail: "host checks did not run: " + err.Error()})
+					Detail: "host checks did not run: " + err.Error(), agentUnreachable: agentUnreachable(err)})
 				// The disk check is one of them, and does not fail open
 				// (capture_disk.go).
 				if a.config.CaptureDiskKeepPercent > 0 {
@@ -654,9 +1154,9 @@ func (a *Agent) fetchHostPreflight(ctx context.Context, pod *corev1.Pod, contain
 		return nil, err
 	}
 	defer func() { _ = resp.Body.Close() }()
-	b, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	b, _ := io.ReadAll(io.LimitReader(resp.Body, peerBodyLimit(resp)))
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("%s: %s", resp.Status, strings.TrimSpace(string(b)))
+		return nil, peerBodyFailure(ctx, "preflight", resp.StatusCode, b)
 	}
 	var fs []PreflightFinding
 	if err := json.Unmarshal(b, &fs); err != nil {
@@ -670,7 +1170,7 @@ func (a *Agent) podPreflightHandler(w http.ResponseWriter, r *http.Request) {
 	v := mux.Vars(r)
 	fs, err := hostPreflightOf(a, r.Context(), v["namespace"], v["pod"], r.URL.Query().Get("container"))
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusNotFound)
+		failErr(w, http.StatusNotFound, err, codeNotFound)
 		return
 	}
 	// Only a capture's own preflight asks this node to make room for it
@@ -690,29 +1190,29 @@ func (a *Agent) instancePreflightHandler(w http.ResponseWriter, r *http.Request)
 	log := a.log.WithFields(logrus.Fields{"pod": v["namespace"] + "/" + v["pod"], "op": "capture-preflight"})
 	leader, err := a.kubeClient.CoreV1().Pods(v["namespace"]).Get(ctx, v["pod"], metav1.GetOptions{})
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusNotFound)
+		failErr(w, http.StatusNotFound, err, codeNotFound)
 		return
 	}
 	o, size, ok := podRank(leader, modelvolume.CacheOrdinalAnnotation, modelvolume.CacheGroupSizeAnnotation)
 	if !ok || o != 0 {
-		http.Error(w, "the pod is not rank 0 of an instance", http.StatusBadRequest)
+		fail(w, http.StatusBadRequest, codeRequestInvalid, report.Msg("the pod is not rank 0 of an instance"))
 		return
 	}
 	pods, err := a.kubeClient.CoreV1().Pods(leader.Namespace).List(ctx, metav1.ListOptions{})
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		failErr(w, http.StatusInternalServerError, err, codeInternal)
 		return
 	}
 	ranks, err := instanceRanks(pods.Items, leader, size, modelvolume.CacheOrdinalAnnotation, modelvolume.CacheGroupSizeAnnotation, func(p *corev1.Pod) bool {
 		return p.Annotations[webhook.CRIURestoreAnnotation] == "" && rootfsonly.IsPodReady(p)
 	})
 	if err != nil {
-		http.Error(w, "the instance is not ready: "+err.Error(), http.StatusConflict)
+		writeFailure(w, http.StatusConflict, report.FailureOf(err, codeConflict))
 		return
 	}
 	companions, containers, err := a.discoverCompanions(ctx, ranks, log)
 	if err != nil {
-		http.Error(w, "a companion cannot be captured: "+err.Error(), http.StatusConflict)
+		writeFailure(w, http.StatusConflict, report.FailureOf(err, codeConflict))
 		return
 	}
 	rep := PreflightReport{Namespace: leader.Namespace, Findings: a.capturePreflight(ctx, ranks, companions, containers, log)}
@@ -768,4 +1268,20 @@ func mountReadOnly(mounts []mountEntry, path string) bool {
 		}
 	}
 	return ro
+}
+
+// gpushareStoreOutside is the host path of pod's gpushare store volume
+// when it lies outside the checkpoint host root, "" otherwise (or without
+// the volume).
+func gpushareStoreOutside(pod *corev1.Pod, root string) string {
+	for _, v := range pod.Spec.Volumes {
+		if v.Name != webhook.GPUShareStoreVolume || v.HostPath == nil {
+			continue
+		}
+		p, r := filepath.Clean(v.HostPath.Path), filepath.Clean(root)
+		if p != r && !strings.HasPrefix(p, r+"/") {
+			return v.HostPath.Path
+		}
+	}
+	return ""
 }

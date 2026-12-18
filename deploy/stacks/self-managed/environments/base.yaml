@@ -77,7 +77,7 @@ global:
     nvcfGrpcServiceURL: ""
     # NVCF function worker env: NVCF_FQDN_NATS
     nvcfNatsServiceURL: ""
-    # NVCF function worker env: ESS_FQDN
+    # NVCF function and NVCT task worker env: ESS_FQDN
     essServiceURL: ""
     # NVCT task worker env: NVCT_FQDN
     nvctServiceURL: ""
@@ -214,7 +214,8 @@ api:
     configData: {}
 
 # NVCT API in-cluster ESS base URL, mirroring api.essBaseURL. Empty defaults to
-# global.workerEndpoints.essServiceURL; NVCT_ESS_WORKER_BASE_URL stays on it.
+# global.workerEndpoints.essServiceURL. Task workers still get essServiceURL,
+# through NVCT_ESS_WORKER_BASE_URL.
 # Remote config is passed to the NVCT API chart and overrides its packaged
 # application profile, mirroring api.remoteConfig.
 nvctApi:
@@ -307,7 +308,7 @@ nats:
     #   tls:
     #     enabled: true
     #     secretName: nats-server-tls   # cert-manager-issued; SAN = external NATS hostname
-  # The server defaults to docker.io/synadia/nats-server:2.14.9-alpine3.22.
+  # The server defaults to docker.io/synadia/nats-server:2.14.10-alpine3.22.
   # Set container.image.registry, repository, and tag together for a mirror.
   # CPU and memory for each NATS server container. The chart sets none, so the
   # servers run as BestEffort and nats-server sizes its Go runtime to every

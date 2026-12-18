@@ -73,9 +73,26 @@ percentiles there.
 | `nvsnap_gpu_probes_total` | `gpu`, `result`, `error` | GPU probes after a failure: `healthy`, `faulty` (not counted against nvsnap), `unknown` |
 | `nvsnap_build_info` | `version` | 1 per agent, for its bundle version |
 | `nvsnap_model_cache_inits_total` | `result` | Model downloads: `seeded` (from the cache), `downloaded`, `failed` |
-| `nvsnap_model_cache_operations_total`, `nvsnap_model_cache_bytes_total` | `op`, `result` | `harvest`, `fetch`, `evict` |
+| `nvsnap_model_cache_operations_total` | `op`, `result` | `harvest`, `fetch`, `link` (a sibling key's copy), `evict` |
+| `nvsnap_model_cache_bytes_total` | `op` | Bytes written by `harvest` and `fetch`; a `link` writes none |
+| `nvsnap_model_cache_source_inits_total`, `nvsnap_model_cache_source_bytes_total` | `model`, `source` | Per model (`ShareKey`): where an init's volume came from, `ngc` (its own download), `peer` (another node) or `node` (this node's cache), and the bytes; peer fetches into the cache add to `peer` bytes. `sum by (model) (nvsnap_model_cache_source_inits_total{source="ngc"}) > 1` is a model downloaded twice. Each init that succeeds also logs `model cache: the model download init finished` with `source` and `bytes`; a failed init logs neither and counts in `nvsnap_model_cache_inits_total{result="failed"}` |
 | `nvsnap_identity_restore_decisions_total` | `decision` | Identity restore ([IDENTITY-RESTORE.md](../design/IDENTITY-RESTORE.md), off by default): `captured`, `capture_refused`, `peers_reset`, `peers_reset_failed`, `refused_live_lease`, `refused_held`, `refused_error`, `refused_disabled`, `regranted`, `keepalive_handoff`, `keepalive_handoff_timeout`, `keepalive_lease_lost`, `keys_write_failed`, `restore_aborted`, `keeper_agent_stopped` |
+| `nvsnap_restored_watch_writes_total` | `result` | Restored-pod watch entries written by group and namespace restores: `ok`, `failed` (the restore ends before its routes) |
+| `nvsnap_restored_watch_removals_total` | `result` | Watch entries of pods proven gone removed by the sweeps: `removed`, `failed` |
+| `nvsnap_restored_watch_entries` | | Watch entries of this node's pods at the agent's last sweep |
 | `nvsnap_records_retired_total` | `reason` | Records retired: `idle` (7 days unused), `disk` (a node short of checkpoint space) |
+| `nvsnap_namespace_capture_hold_mode_total` | `mode`, `outcome` | Decided namespace capture attempts (v2) by how invocations were kept away: `worker` (every NVCF worker held) or `edge` (the edge hold fallback); see [NAMESPACE-CAPTURE-V2.md](../design/NAMESPACE-CAPTURE-V2.md#worker-hold) |
+| `nvsnap_nscold_capture_skips_total` | `reason` | Cold namespace captures that published nothing: `engine-unknown` (the engine's identity could not be read), `still-changing`, `source-changed` (changed while copied), `oversize`, `empty` (no compile cache yet). Alerting on it is an open question for SRE |
+| `nvsnap_nscold_seed_skips_total` | `reason` | Cold namespace pods given no seed although their rank has a capture: `target-unknown` (the pod's identity is not known from its spec). Alerting on it is an open question for SRE |
+| `nvsnap_nscold_rank_releases_total` | `reason` | Complete cold namespace ranks released so the next pod captures them again: `files-lost`, `node-gone`, `disk` |
+| `nvsnap_namespace_capture_rule_recapture_spent_total` | `class` | Rule recaptures of older-rule namespace records spent by refusals of the namespaces admission held for them (`structural`: one refusal; `transient`: 3 held namespaces, `agents-unsettled` and `record-busy` refusals not counted); each leaves its configuration cold until its record is retired; see [NAMESPACE-CAPTURE-V2.md](../design/NAMESPACE-CAPTURE-V2.md) |
+| `nvsnap_agent_data_fs_check` | `result` | 1 on the agent's startup check result: `ok`, `shared_fs` (image and kubelet on one filesystem), `on_image_fs`, `unknown` or `private_dir_unsafe` (the agent is not running), `on_image_fs_allowed`, `unknown_allowed` ([Node data paths](INSTALL.md#node-data-paths)) |
+| `nvsnap_agent_data_fs_bytes` | `fs`, `kind` | Size and available bytes of the `data`, `image` and `kubelet` filesystems at agent start |
+| `nvsnap_agent_data_fs_smaller_than_image` | none | 1 when the data filesystem is smaller than a separate image filesystem |
+| `nvsnap_harm_events_total` | `kind` | Workloads nvsnap hurt: `gpushare_failed` (a pod never started under the GPU library), `source_replaced` (a failed capture's instance was replaced, cold), `hold_expired` (a pod held for a capture until the hold limit) |
+| `nvsnap_not_capturable_total` | `reason` | Configurations refused a capture: `rdma_outside_shim`, `mptcp`, `other` |
+| `nvsnap_capture_hold_seconds` | `outcome` | How long a pod was kept out of service while it could have served, by how its hold ended: `captured` (when its delete is accepted), `released`, `expired`. The hold starts at admission (the readiness gate), so the time is counted from its containers' latest transition to Ready, not from when a capture started: a pod Ready for two hours before a two-minute capture records about two hours and two minutes, all of it out of service. A captured hold runs from the Ready transition the capture read when it held the member to its delete; readiness changes after that (containers NotReady during the dump) do not shorten it, so it is not only time the containers could have served. A captured member records 0 when its containers were not Ready when the capture held it, even if they became Ready before its delete was accepted; a pod released without a capture records 0 when its containers were not Ready when its hold ended. So the counts include pods that never served, and the quantiles sit lower. Buckets add 3960 (the 66-minute limit), 4200 and 7200. Pods replaced because their capture failed are not counted (`source_replaced` harm) |
+| `nvsnap_group_records` | `state` | Records by state, every state exported (0 where none): `capturing`, `verifying`, `complete`, `failed`, `restore-failed`, `gpushare-failed`, `alias`, `abandoned`, `unknown`. Inventory leader only, after its first successful scan |
 
 Older `nvsnap_checkpoint_*`, `nvsnap_restore_total` and API series are kept as before.
 
@@ -95,6 +112,7 @@ Older `nvsnap_checkpoint_*`, `nvsnap_restore_total` and API series are kept as b
 | `mptcp`, `rdma`, `gpushare`, `fetch`, `timeout`, `criu`, `other` | nvsnap or the platform | the step that failed |
 | `no_agent` | platform | a companion runs on a node with no nvsnap agent |
 | `bundle_unavailable` | platform | the node could not get the bundle version the checkpoint recorded ([VERSIONED-NODE-BUNDLE.md](../design/VERSIONED-NODE-BUNDLE.md)) |
+| `fd_identity` | platform (pod seccomp) or workload | the GPU tool refused before anything was released: it cannot prove that NCCL's RDMA files and exported memory fds are still the files at their numbers. Causes: the process may not call `kcmp` (a seccomp profile such as RuntimeDefault denies it), or the process is tainted because the app replaced or closed one of NCCL's files behind the library ([GPUSHARE.md](../design/GPUSHARE.md), "Taint"; `nvsnap_ibv.c` `pin_ours`, `foreign_files`; `gpushare.c` `fd_identity_refusal`). The workload runs on |
 | `host_memory` | workload limits | the GPU tool refused: the checkpoint copy would not fit in the container's memory; the workload runs on |
 | `workload_exited` | workload (not alerted) | the workload's process ended during the capture |
 | `no_gpu_process` | workload (not alerted) | a pod of a multi-node instance had nothing on the GPU |
@@ -102,8 +120,20 @@ Older `nvsnap_checkpoint_*`, `nvsnap_restore_total` and API series are kept as b
 | `gpu_xid`, `resume_stalled` | nvsnap | a leave-running capture broke its workload (in the error and log only, not in the capture outcomes) |
 
 `fallback` and `cold` admissions carry their reason: the configuration's state (`failed`, `restore-failed`,
-`gpushare-failed`), `driver`, `size-mismatch`, `not-restorable-as-group`, `checkpoint-blocked`, `own-instance`,
+`gpushare-failed`), `driver`, `ns-cold` (a GPU pod of a namespace-captured function admitted cold
+although its function version has a record; the label says the pod got the cold namespace cachedir, not that it was
+seeded), `size-mismatch`, `not-restorable-as-group`, `checkpoint-blocked`, `own-instance`,
 `config-changed`, `prepare-failed`, `model-unavailable`.
+
+**Health series start at zero.** `nvsnap_harm_events_total`, `nvsnap_not_capturable_total` and
+`nvsnap_capture_hold_seconds` take a fixed set of label values, and the agent exports every one at zero from its start
+(`internal/metrics/health.go`), so `absent()` means no agent exports them; an event before an agent's first scrape is
+held until a scrape has read the zero, or for at most 2 min, as below: with no scrape in those 2 min, the first scrape
+may miss it in `increase()`. A value outside the set is not exported (a refusal's text
+outside it counts as `other`). Per agent: 3 harm, 3 refusal and 3 × 26 hold series (23 finite buckets, `+Inf`,
+`_sum`, `_count`), 84 in all. `nvsnap_group_records` is not seeded: 9 series, on the leader only, after its first
+successful scan. Their
+alerts are in `files/prometheus-rules-health.yaml`, rendered as the PrometheusRule `nvsnap-health`.
 
 **First observations count.** `rate()` and `increase()` miss the observation that creates a series, which on a quiet
 node is most of them. So the agent creates each series at zero and holds its first observations until every regular scraper has scraped
@@ -167,7 +197,7 @@ agent:
 
 - **A collector that does not read ServiceMonitors** (an OpenTelemetry collector): add a scrape job for the endpoints
   of the `nvsnap-agent` Service, port `http-api`, path `/metrics`, every 40 s or less. Load `prometheus-rules.yaml`
-  into the rule evaluator of the store it writes to.
+  and `prometheus-rules-health.yaml` into the rule evaluator of the store it writes to.
 - **An installer that may not read namespaces:** set `namespace: ""` to use the release's namespace without a lookup.
 - **The dashboard** is generated by `scripts/grafana-dashboard-history.py` (edit the script, not the JSON). Its
   queries filter on a `cluster` label.

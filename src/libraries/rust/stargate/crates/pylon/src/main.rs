@@ -128,7 +128,7 @@ struct Args {
     /// Interval between active canary requests in milliseconds. Models with request progress within the interval skip the canary. `0` disables active canaries
     #[arg(long, default_value_t = 5000, value_name = "MS")]
     active_canary_interval_ms: u64,
-    /// Canary `max_tokens`. Generating more tokens than this is runaway generation; exact usage overrides the output estimate
+    /// Canary `max_tokens`. A reply over it still passes
     #[arg(long, default_value_t = 16, value_name = "TOKENS")]
     canary_max_generation_threshold: u32,
     /// Initial calibration request count; doubles after each completed load step
@@ -178,6 +178,27 @@ struct Args {
     /// Minimum interval between stat updates triggered by request state changes
     #[arg(long, default_value_t = 10, value_name = "MS")]
     stats_update_coalesce_ms: u64,
+    /// Longest wait to open a stargate discovery watch or to receive its next
+    /// snapshot before reconnecting it. Keep it at least 3x the router's
+    /// --watch-heartbeat-ms; 0 disables the bound
+    #[arg(
+        long,
+        default_value_t = pylon_lib::DEFAULT_WATCH_IDLE_TIMEOUT.as_millis() as u64,
+        env = "PYLON_WATCH_IDLE_TIMEOUT_MS",
+        value_name = "MS"
+    )]
+    watch_idle_timeout_ms: u64,
+    /// Longest wait to open a stargate registration stream, or for its router
+    /// to ack an update, before reconnecting the stream. A router can take its
+    /// --reverse-tunnel-connect-timeout-ms plus 30 s to ack, so keep it above
+    /// that; 0 disables the bound
+    #[arg(
+        long,
+        default_value_t = pylon_lib::DEFAULT_REGISTRATION_ACK_TIMEOUT.as_millis() as u64,
+        env = "PYLON_REGISTRATION_ACK_TIMEOUT_MS",
+        value_name = "MS"
+    )]
+    registration_ack_timeout_ms: u64,
     /// Static auth token for registration and reverse tunnel handshake
     #[arg(long, env = "STARGATE_AUTH_TOKEN", value_name = "TOKEN")]
     auth_token: Option<String>,
@@ -316,8 +337,10 @@ struct Args {
     pylon_output_chunk_timeout_ms: u64,
     /// Longest wait for in-flight requests after SIGTERM, counted from the
     /// signal. It also bounds the window of up to 2 s that still accepts tunnel
-    /// streams and the final tunnel wait. Pylon needs up to 5 s more to stop, so set it
-    /// at least 5 s below the worker pod termination grace period
+    /// streams and the final tunnel wait, and the same drain of a router that
+    /// leaves the discovery topology, counted from when it left. Pylon needs up
+    /// to 5 s more to stop, so set it at least 5 s below the worker pod
+    /// termination grace period
     #[arg(
         long,
         default_value_t = pylon_lib::DEFAULT_SHUTDOWN_DRAIN_TIMEOUT.as_millis() as u64,
@@ -576,6 +599,25 @@ mod tests {
             argument.get_env(),
             Some(std::ffi::OsStr::new("STARGATE_GRPC_TLS_CA_CERT_PATH"))
         );
+    }
+
+    #[test]
+    fn liveness_timeouts_declare_environment_bindings() {
+        let command = <Args as clap::CommandFactory>::command();
+        for (id, env) in [
+            ("watch_idle_timeout_ms", "PYLON_WATCH_IDLE_TIMEOUT_MS"),
+            (
+                "registration_ack_timeout_ms",
+                "PYLON_REGISTRATION_ACK_TIMEOUT_MS",
+            ),
+        ] {
+            let argument = command
+                .get_arguments()
+                .find(|argument| argument.get_id() == id)
+                .unwrap_or_else(|| panic!("{id} argument should exist"));
+
+            assert_eq!(argument.get_env(), Some(std::ffi::OsStr::new(env)), "{id}");
+        }
     }
 
     #[test]

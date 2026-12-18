@@ -31,6 +31,7 @@ import (
 	k8stesting "k8s.io/client-go/testing"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/checkpointstore"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 )
 
@@ -201,7 +202,7 @@ func TestClaimGroupRecord_FailedCaptureWaitsForAnotherRelease(t *testing.T) {
 	if err != nil || first == nil || first.Data[groupAgentBundleKey] != "a1" {
 		t.Fatalf("first claim = %v, %v; want one naming release a1", first, err)
 	}
-	first.Data["state"], first.Data["reason"] = criuGroupStateFailed, "inet: Unsupported proto 262"
+	first.Data["state"], first.Data["reason"] = criuGroupStateFailed, "CRIU_SOCKET criu dump failed exit=1"
 	if _, err := kc.CoreV1().ConfigMaps("nvsnap-system").Update(ctx, first, metav1.UpdateOptions{}); err != nil {
 		t.Fatal(err)
 	}
@@ -211,7 +212,7 @@ func TestClaimGroupRecord_FailedCaptureWaitsForAnotherRelease(t *testing.T) {
 	release("b1")
 	next, err := c.claimGroupRecord(ctx, "k2", 0, &p, 2)
 	if err != nil || next == nil || next.Data["captures"] != "2" || next.Data[groupAgentBundleKey] != "b1" ||
-		next.Data["previousReason"] != "inet: Unsupported proto 262" {
+		next.Data["previousReason"] != "CRIU_SOCKET" {
 		t.Fatalf("another release's claim = %v, %v; want the second capture under b1", next, err)
 	}
 }
@@ -228,7 +229,7 @@ func TestFailGroup_VerifiedCaptureSurvivesAFailedRestore(t *testing.T) {
 	}
 	cm, _ := kc.CoreV1().ConfigMaps("nvsnap-system").Get(ctx, criuGroupConfigMapName("k1"), metav1.GetOptions{})
 	if cm.Data["state"] != criuGroupStateComplete || cm.Data[groupRestoreFailuresKey] != "1" ||
-		!strings.Contains(cm.Data[groupLastRestoreFailureKey], "no reply") || criuGroupRecaptures(cm.Data, time.Now(), "") {
+		cm.Data[groupLastRestoreFailureKey] != "RESTORE_FAILED" || criuGroupRecaptures(cm.Data, time.Now(), "") {
 		t.Errorf("record = %v, want it complete with one failure counted", cm.Data)
 	}
 	if got := remainingPods(t, kc); len(got) != 1 || got[0] != "other-0" {
@@ -291,11 +292,11 @@ func TestFailGroup_SparesRestoredPods(t *testing.T) {
 }
 
 func TestAllRefusedAsRestored(t *testing.T) {
-	refused := GroupRestoreMemberResult{Error: "restore: criu-v2: target pod is running a GPU workload (pid 7): " + errNotPlaceholder.Error()}
+	refused := GroupRestoreMemberResult{Failure: report.FailureOf(fmt.Errorf("restore: %w", errNotPlaceholder), codeRestoreFailed)}
 	if !allRefusedAsRestored([]GroupRestoreMemberResult{refused, refused}) {
 		t.Error("every member already restored must read as done")
 	}
-	if allRefusedAsRestored([]GroupRestoreMemberResult{refused, {Error: "criu restore: exit status 1"}}) {
+	if allRefusedAsRestored([]GroupRestoreMemberResult{refused, {Failure: report.Fail(codeRestoreFailed)}}) {
 		t.Error("a member that failed to restore must fail the group")
 	}
 }
@@ -481,7 +482,9 @@ func TestReplaceColliding(t *testing.T) {
 		}
 		return cm.Data
 	}
-	c.replaceColliding(ctx, leader, "k1", &addressCollision{Pods: []string{"fn/kimi-1"}}, log)
+	ranks := namedPods(t, kc, "fn", "kimi-0", "kimi-1")
+	token := begunAttempt(t, c, kc, leader)
+	c.replaceColliding(ctx, leader, "k1", token, ranks, &addressCollision{Pods: []string{"fn/kimi-1"}}, log)
 	if got := remainingPods(t, kc); !slices.Contains(got, "kimi-0") || slices.Contains(got, "kimi-1") {
 		t.Fatalf("pods left = %v, want the leader without kimi-1", got)
 	}
@@ -489,7 +492,7 @@ func TestReplaceColliding(t *testing.T) {
 		t.Fatalf("record = %v, want one replacement and the capture still complete", d)
 	}
 	for i := 0; i < criuGroupMaxReplacements; i++ {
-		c.replaceColliding(ctx, leader, "k1", &addressCollision{Pods: []string{"fn/kimi-0"}}, log)
+		c.replaceColliding(ctx, leader, "k1", token, ranks, &addressCollision{Pods: []string{"fn/kimi-0"}}, log)
 	}
 	if got := remainingPods(t, kc); slices.Contains(got, "kimi-0") {
 		t.Errorf("pods left = %v after the bound, want the instance gone", got)
@@ -507,7 +510,7 @@ func TestReplaceColliding(t *testing.T) {
 func TestReplaceCollidingReleasesTheCompanionsSlot(t *testing.T) {
 	c, kc, leader := groupFixture(t)
 	ctx := context.Background()
-	fe := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "frontend-a", Namespace: "fn", Annotations: map[string]string{
+	fe := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "frontend-a", Namespace: "fn", UID: "uid-frontend-a", Annotations: map[string]string{
 		webhook.CRIUGroupAnnotation: "k1", webhook.CRIUGroupCompanionAnnotation: "true", webhook.CRIUGroupOrdinalAnnotation: "4"}}}
 	if _, err := kc.CoreV1().Pods("fn").Create(ctx, fe, metav1.CreateOptions{}); err != nil {
 		t.Fatal(err)
@@ -521,7 +524,8 @@ func TestReplaceCollidingReleasesTheCompanionsSlot(t *testing.T) {
 	if _, err := kc.CoreV1().ConfigMaps("nvsnap-system").Update(ctx, cm, metav1.UpdateOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	c.replaceColliding(ctx, leader, "k1", &addressCollision{Pods: []string{"fn/frontend-a"}}, logrus.NewEntry(logrus.New()))
+	token := begunAttempt(t, c, kc, leader)
+	c.replaceColliding(ctx, leader, "k1", token, namedPods(t, kc, "fn", "kimi-0", "kimi-1", "frontend-a"), &addressCollision{Pods: []string{"fn/frontend-a"}}, logrus.NewEntry(logrus.New()))
 	cm, _ = kc.CoreV1().ConfigMaps("nvsnap-system").Get(ctx, criuGroupConfigMapName("k1"), metav1.GetOptions{})
 	if _, held := cm.Data[claimKey("fn", 4)]; held {
 		t.Error("the replaced companion's slot is still claimed")
@@ -609,85 +613,58 @@ func TestFailGroup_RecordsOnlyOnItsOwnRecord(t *testing.T) {
 	}
 }
 
-// A group's failure, as its record keeps it, names every member with the
-// start and end of its own error, however long each member's error is: the member
-// that failed on its own is not hidden behind the others' aborts.
+// A group's failure, as its record keeps it, names every member with its
+// own Code, however long each member's detail is: the member that failed
+// on its own is not hidden behind the others' aborts.
 func TestMembersFailedKeepsEveryMember(t *testing.T) {
-	abort := "checkpoint failed: CRIU dump failed (criu-v2): action.sh exited, status=1 " + strings.Repeat("Unseizing 4174664 into 1 | ", 400)
-	failed := []string{
-		memberFailure("fn/worker-0", abort),
-		memberFailure("fn/etcd-0", abort),
-		memberFailure("fn/nats-0", "checkpoint failed: first errors: inet: Unsupported proto 262 for socket 8808bc3 "+strings.Repeat("x", 5000)),
+	long := report.Join(slices.Repeat([]report.Safe{report.Msg("Unseizing into 1 |")}, 400)...)
+	abort := report.Failure{Code: codeGroupAborted, Detail: report.Join(codeGroupAborted.Safe(), long)}
+	nats := report.Failure{Code: sig("CRIU_SOCKET"), Detail: report.Join(sig("CRIU_SOCKET").Safe(), long)}
+	failed := []memberFailed{
+		{report.NamespacedName("fn", "worker-0"), abort},
+		{report.NamespacedName("fn", "etcd-0"), abort},
+		{report.NamespacedName("fn", "nats-0"), nats},
 	}
-	reason := truncate(membersFailed("group checkpoint", "s1", 3, failed).Error(), groupReasonMax)
-	if !strings.HasPrefix(reason, "group checkpoint s1: 3 of 3 members failed: fn/worker-0: ") {
-		t.Errorf("reason starts %q", reason[:80])
+	err := membersFailed(report.Msg("group checkpoint"), "s1", 3, failed)
+	reason := report.SafeOf(err, codeInternal).Cut(groupReasonMax).String()
+	if !strings.HasPrefix(reason, "GROUP_MEMBERS_FAILED group checkpoint session=s1 3 of 3 members failed; fn/worker-0 failed: GROUP_RESTORE_ABORTED") {
+		t.Errorf("reason starts %q", reason[:min(len(reason), 120)])
 	}
-	for _, want := range []string{"fn/worker-0: checkpoint failed", "fn/etcd-0: checkpoint failed", "fn/nats-0: checkpoint failed: first errors: inet: Unsupported proto 262"} {
+	for _, want := range []string{"fn/etcd-0 failed: GROUP_RESTORE_ABORTED", "fn/nats-0 failed: CRIU_SOCKET"} {
 		if !strings.Contains(reason, want) {
 			t.Errorf("the recorded reason lost %q", want)
 		}
 	}
-	if len(reason) > groupReasonMax || len(reason) > 3*(groupMemberErrorMax+16)+64 {
+	if len(reason) > 3*(groupMemberErrorMax+32)+128 {
 		t.Errorf("reason of %d bytes, want each member bounded", len(reason))
 	}
-}
-
-// A member's error keeps its end: a tool's own error comes after its
-// command line and its progress, which alone fill the bound.
-func TestMemberFailureKeepsTheEnd(t *testing.T) {
-	err := "500 Internal Server Error: restore failed: gpushare resume: nvsnap-gpu-suspend --hold-gate --fabric-map /w/.fabric-s1 resume " +
-		strings.Repeat("123 ", 60) + ": exit status 1 (output: " + strings.Repeat("pid=883 fabmap /w/out.883: ok 267 fabric handle(s) | ", 12) +
-		"fabric map: 267 handle(s) in /w/out; waiting for /w/in | no /w/in after 600 s)"
-	got := memberFailure("fn/worker-0", err)
-	if !strings.HasPrefix(got, "fn/worker-0: 500 Internal Server Error: restore failed: gpushare resume") {
-		t.Errorf("lost the start: %q", got[:80])
-	}
-	if !strings.HasSuffix(got, "no /w/in after 600 s)") {
-		t.Errorf("lost the cause at the end: %q", got[len(got)-80:])
-	}
-	if n := len(got) - len("fn/worker-0: "); n != groupMemberErrorMax {
-		t.Errorf("member error of %d bytes, want %d", n, groupMemberErrorMax)
-	}
-	if short := memberFailure("p", "boom"); short != "p: boom" {
-		t.Errorf("a short error changed: %q", short)
+	if !report.HasCode(err, sig("CRIU_SOCKET")) || !errors.Is(err, report.Sentinel(codeGroupAborted)) {
+		t.Error("a member's code is not in the group's error")
 	}
 }
 
-// A multibyte rune at either cut is kept whole or left out, never split:
-// the recorded error stays valid UTF-8 within the bound.
-func TestTruncateMiddleRuneBoundaries(t *testing.T) {
-	const n = groupMemberErrorMax
-	head := n / 3
-	tail := n - head - len(" … ")
-	for _, tc := range []struct{ name, s string }{
-		// é (2 bytes) starts one byte before the head cut.
-		{"head cut", strings.Repeat("a", head-1) + "é" + strings.Repeat("b", 2*n)},
-		// 世 (3 bytes) and 🙂 (4 bytes) straddling the head cut.
-		{"head cut, 3-byte rune", strings.Repeat("a", head-2) + "世" + strings.Repeat("b", 2*n)},
-		{"head cut, 4-byte rune", strings.Repeat("a", head-1) + "🙂" + strings.Repeat("b", 2*n)},
-		// The tail cut falls on é's second byte.
-		{"tail cut", strings.Repeat("a", 2*n) + "é" + strings.Repeat("b", tail-1)},
-		{"tail cut, 4-byte rune", strings.Repeat("a", 2*n) + "🙂" + strings.Repeat("b", tail-2)},
-	} {
-		got := truncateMiddle(tc.s, n)
-		if !utf8.ValidString(got) {
-			t.Errorf("%s: invalid UTF-8 around the cuts: %q ... %q", tc.name, got[head-4:head+8], got[len(got)-tail-8:len(got)-tail+4])
-		}
-		if len(got) > n {
-			t.Errorf("%s: %d bytes, want at most %d", tc.name, len(got), n)
-		}
-		if !strings.HasPrefix(got, "aaaa") || !strings.HasSuffix(got, "bbbb") || !strings.Contains(got, " … ") {
-			t.Errorf("%s: lost the start, the end or the gap", tc.name)
-		}
+// A member's failure leads with its Code and is bounded: the Code is what
+// a group record must keep, the rest is on its node.
+func TestMemberFailureLeadsWithTheCode(t *testing.T) {
+	long := report.Join(slices.Repeat([]report.Safe{report.Msg("pid=883 fabmap: ok |")}, 200)...)
+	got := memberFailure(report.NamespacedName("fn", "worker-0"), report.Failure{Code: sig("GPUSHARE_BUSY"), Detail: report.Join(sig("GPUSHARE_BUSY").Safe(), long)}).String()
+	if !strings.HasPrefix(got, "fn/worker-0 failed: GPUSHARE_BUSY") {
+		t.Errorf("lost the code: %q", got[:80])
+	}
+	if n := len(got) - len("fn/worker-0 failed: "); n > groupMemberErrorMax {
+		t.Errorf("member error of %d bytes, want at most %d", n, groupMemberErrorMax)
+	}
+	if short := memberFailure(report.Name("p"), report.Fail(codeRestoreFailed)).String(); short != "p failed: RESTORE_FAILED" {
+		t.Errorf("a short failure: %q", short)
 	}
 }
 
 // A capture being verified restores only into its own namespace. Once that
 // namespace is gone (the function undeployed, or scaled to zero, before a
 // restore of it served), the configuration is captured again by the next
-// Ready instance instead of starting cold for good. While the namespace
-// exists, or the attempts are spent, the record stands.
+// Ready instance instead of starting cold for good, even at its last
+// attempt: an abandoned capture spends none. While the namespace exists,
+// or the abandoned captures are at their bound, the record stands.
 func TestGroupRecaptures_VerifyingWithoutItsNamespace(t *testing.T) {
 	ctx := context.Background()
 	terminating := metav1.Now()
@@ -707,11 +684,13 @@ func TestGroupRecaptures_VerifyingWithoutItsNamespace(t *testing.T) {
 		{"its namespace exists", verifying("fn", "1"), false},
 		{"its namespace is gone", verifying("gone", "1"), true},
 		{"its namespace is being deleted", verifying("leaving", "1"), true},
-		{"its namespace is gone, attempts spent", verifying("gone", strconv.Itoa(criuGroupMaxCaptures)), false},
+		{"its namespace is gone, at the last attempt", verifying("gone", strconv.Itoa(criuGroupMaxCaptures)), true},
+		{"its namespace is gone, abandoned at the bound", map[string]string{"state": criuGroupStateVerifying, "captures": "3",
+			"sourceNamespace": "gone", groupAbandonedCapturesKey: strconv.Itoa(criuGroupMaxAbandoned - 1)}, false},
 		{"complete, whatever the namespace", map[string]string{"state": criuGroupStateComplete, "captures": "1", "sourceNamespace": "gone"}, false},
 		{"capturing, whatever the namespace", map[string]string{"state": criuGroupStateCapturing, "captures": "1", "startedAt": time.Now().UTC().Format(time.RFC3339), "sourceNamespace": "gone"}, false},
 	} {
-		if got := c.groupRecaptures(ctx, tc.data); got != tc.want {
+		if got, err := c.groupRecaptures(ctx, tc.data, ""); err != nil || got != tc.want {
 			t.Errorf("%s: recaptures = %v, want %v", tc.name, got, tc.want)
 		}
 	}
@@ -725,7 +704,7 @@ func TestGroupRecaptures_UnreadableNamespaceKeepsTheRecord(t *testing.T) {
 	})
 	c := (&Agent{kubeClient: kc, log: logrus.New()}).criuRestorer()
 	data := map[string]string{"state": criuGroupStateVerifying, "captures": "1", "sourceNamespace": "fn"}
-	if c.groupRecaptures(context.Background(), data) {
+	if again, _ := c.groupRecaptures(context.Background(), data, ""); again {
 		t.Error("a namespace the agent cannot read must not release the record")
 	}
 }
@@ -882,5 +861,335 @@ func TestFailGroup_NIXLNodeRefusalsAreBounded(t *testing.T) {
 	}
 	if !recordRestored(cm.Data, "c0", "u/c") || cm.Data[groupNodeRefusalsKey] != "" || cm.Data[groupLastNodeRefusalAtKey] != "" {
 		t.Errorf("record = %v: a restore that ran left the node refusals", cm.Data)
+	}
+}
+
+// Share the reason among the failed members. Each part starts with its
+// code, even if the rest of its safe detail exceeds one member's share.
+func TestMembersFailedFitsTensOfMembers(t *testing.T) {
+	const n = 40
+	long := report.Join(slices.Repeat([]report.Safe{report.Msg("é")}, 2000)...)
+	var failed []memberFailed
+	for i := range n {
+		name := report.NamespacedName("fn", fmt.Sprintf("decode-%02d", i))
+		failed = append(failed, memberFailed{name, report.Fail(codeRestoreFailed, long)})
+	}
+	err := membersFailed(report.Msg("group restore"), "s1", n, failed)
+	reason := "its verify restore ended cold: the restore failed: " + report.SafeOf(err, codeInternal).String()
+	if len(reason) > groupReasonMax || !utf8.ValidString(reason) {
+		t.Fatalf("reason of %d bytes, valid UTF-8 %v", len(reason), utf8.ValidString(reason))
+	}
+	for i := range n {
+		if !strings.Contains(reason, fmt.Sprintf("fn/decode-%02d failed: RESTORE_FAILED", i)) {
+			t.Fatalf("member %d lost", i)
+		}
+	}
+	if memberErrorBound(3) != groupMemberErrorMax || memberErrorBound(10000) != groupMemberErrorMin {
+		t.Fatalf("bounds %d %d", memberErrorBound(3), memberErrorBound(10000))
+	}
+}
+
+// When even the smallest shares overflow the reason, count omitted
+// members. Their codes and tool logs must still be in the error chain.
+func TestMembersFailedSaysHowManyMembersItOmits(t *testing.T) {
+	const n = 160
+	long := report.Join(slices.Repeat([]report.Safe{report.Msg("detail")}, 80)...)
+	var failed []memberFailed
+	for i := range n {
+		name := report.NamespacedName("fn", fmt.Sprintf("w-%07d", i))
+		failed = append(failed, memberFailed{name, report.Fail(codeRestoreFailed, long)})
+	}
+	ref, ok := report.NewLogRef("node", "checkpoint", "restore")
+	if !ok {
+		t.Fatal("invalid log reference")
+	}
+	failed[n-1].f = report.Fail(codeGroupAborted, long)
+	failed[n-1].f.Refs = []report.LogRef{ref}
+	err := membersFailed(report.Msg("group restore"), "s1", n, failed)
+	reason := "its verify restore ended cold: the restore failed: " + report.SafeOf(err, codeInternal).String()
+	if len(reason) > groupReasonMax {
+		t.Fatalf("reason of %d bytes, over the record's bound %d", len(reason), groupReasonMax)
+	}
+	listed := strings.Count(reason, " failed: RESTORE_FAILED")
+	if listed == 0 || listed == n || !strings.Contains(reason, fmt.Sprintf("%d more members failed", n-listed)) {
+		t.Fatalf("%d of %d members listed whole, wrong omission count in %q", listed, n, reason[max(0, len(reason)-120):])
+	}
+	if strings.Contains(reason, "GROUP_RESTORE_ABORTED") || !report.HasCode(err, codeGroupAborted) ||
+		!errors.Is(err, report.Sentinel(codeGroupAborted)) || !slices.Equal(report.RefsOf(err), []report.LogRef{ref}) {
+		t.Fatal("the last failure must be omitted from the reason but retained in the chain")
+	}
+}
+
+// unschedulable is a placeholder the scheduler found no room for.
+func unschedulable(p *corev1.Pod) {
+	p.Spec.NodeName = ""
+	p.Status = corev1.PodStatus{Phase: corev1.PodPending, Conditions: []corev1.PodCondition{
+		{Type: corev1.PodScheduled, Status: corev1.ConditionFalse, Reason: corev1.PodReasonUnschedulable}}}
+}
+
+// A wait that ran out because a placeholder could not be scheduled (the
+// cluster has no room) says nothing about the capture: it is a node
+// refusal, held off for a while, never a stall that retires the record for
+// good. Three capacity-starved restores on a full cluster used to leave a
+// complete capture unusable, silently.
+func TestFailGroup_UnschedulablePlaceholdersAreNotAStall(t *testing.T) {
+	c, kc, leader := groupFixture(t)
+	ctx := context.Background()
+	pending := stsRank("kimi-1", "1", "2", "sts-a", false)
+	pending.Annotations[webhook.CRIUGroupAnnotation] = "k1"
+	unschedulable(&pending)
+	cause := placeholderWaitError([]corev1.Pod{pending}, leader, "k1", errors.New("rank 1 of 2 is not ready"))
+	if !errors.Is(cause, errPlaceholdersUnschedulable) || !strings.Contains(cause.Error(), "fn/kimi-1") {
+		t.Fatalf("cause %v: want errPlaceholdersUnschedulable naming fn/kimi-1", cause)
+	}
+	for range 3 {
+		c.failGroup(ctx, leader, "k1", false, cause, logrus.NewEntry(logrus.New()))
+	}
+	cm, _ := kc.CoreV1().ConfigMaps("nvsnap-system").Get(ctx, criuGroupConfigMapName("k1"), metav1.GetOptions{})
+	if cm.Data["stalls"] != "" || cm.Data[groupNodeRefusalsKey] != "3" {
+		t.Errorf("record = stalls %q node refusals %q, want no stall and 3 refusals", cm.Data["stalls"], cm.Data[groupNodeRefusalsKey])
+	}
+	// Held off for criuGroupNodeRefusalHold, then usable again.
+	if _, ok := parseCRIUGroup("k1", cm.Data); ok {
+		t.Error("usable right after 3 refusals")
+	}
+	cm.Data[groupLastNodeRefusalAtKey] = time.Now().Add(-criuGroupNodeRefusalHold - time.Minute).UTC().Format(time.RFC3339)
+	if _, ok := parseCRIUGroup("k1", cm.Data); !ok {
+		t.Error("not usable again after the hold")
+	}
+}
+
+// Placeholders that are scheduled but not running yet (pulling, init) are
+// the capture's to answer for: still a stall. So is an unschedulable
+// placeholder of another instance of the same configuration (same key):
+// it says nothing about this instance's wait.
+func TestPlaceholderWaitError_OnlyThisInstanceUnschedulableIsARefusal(t *testing.T) {
+	leader := stsRank("kimi-0", "0", "2", "sts-a", true)
+	leader.Annotations[webhook.CRIUGroupAnnotation] = "k1"
+	slow := stsRank("kimi-1", "1", "2", "sts-a", false)
+	slow.Annotations[webhook.CRIUGroupAnnotation] = "k1"
+	slow.Spec.NodeName = "n1"
+	slow.Status = corev1.PodStatus{Phase: corev1.PodPending, Conditions: []corev1.PodCondition{{Type: corev1.PodScheduled, Status: corev1.ConditionTrue}}}
+	otherKey := stsRank("x-1", "1", "2", "sts-a", false)
+	otherKey.Annotations[webhook.CRIUGroupAnnotation] = "other"
+	unschedulable(&otherKey)
+	otherInstance := stsRank("kimi-b-1", "1", "2", "sts-b", false)
+	otherInstance.Annotations[webhook.CRIUGroupAnnotation] = "k1"
+	unschedulable(&otherInstance)
+	cause := placeholderWaitError([]corev1.Pod{slow, otherKey, otherInstance}, &leader, "k1", errors.New("rank 1 of 2 is not ready"))
+	if errors.Is(cause, errPlaceholdersUnschedulable) {
+		t.Errorf("cause %v counted as a refusal", cause)
+	}
+}
+
+// The wiring: restoreGroup's placeholder wait, run out with a rank of the
+// instance unschedulable, records a node refusal; run out with only
+// another instance's placeholder unschedulable, a stall.
+func TestRestoreGroup_PlaceholderWaitClassifiesUnschedulable(t *testing.T) {
+	wait, poll := groupPlaceholderWait, groupPlaceholderPoll
+	groupPlaceholderWait, groupPlaceholderPoll = 50*time.Millisecond, 10*time.Millisecond
+	t.Cleanup(func() { groupPlaceholderWait, groupPlaceholderPoll = wait, poll })
+	for _, tc := range []struct {
+		name        string
+		ownerOfRank types.UID // the owner of the unschedulable rank 1
+		wantRefusal bool
+	}{
+		{"this instance's rank unschedulable", "sts-a", true},
+		{"only another instance's placeholder unschedulable", "sts-c", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, kc, _ := groupFixture(t)
+			ctx := context.Background()
+			var leader *corev1.Pod
+			for _, name := range []string{"kimi-0", "kimi-1"} {
+				p, err := kc.CoreV1().Pods("fn").Get(ctx, name, metav1.GetOptions{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				p.Annotations[webhook.CRIURestoreContainerAnnotation] = "engine"
+				p.Annotations[webhook.CRIUGroupOrdinalAnnotation] = name[len(name)-1:]
+				p.Annotations[webhook.CRIUGroupSizeAnnotation] = "2"
+				if name == "kimi-0" {
+					p.Spec.NodeName = "node-kimi-0"
+					p.Status.Phase = corev1.PodRunning
+					p.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: "engine", State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}}}
+				} else {
+					unschedulable(p)
+					if tc.ownerOfRank != "sts-a" {
+						// Not scheduled, not (yet) unschedulable: still waiting.
+						p.Status.Conditions = nil
+					}
+				}
+				if _, err := kc.CoreV1().Pods("fn").Update(ctx, p, metav1.UpdateOptions{}); err != nil {
+					t.Fatal(err)
+				}
+				if name == "kimi-0" {
+					leader = p
+				}
+			}
+			if tc.ownerOfRank != "sts-a" {
+				other := stsRank("kimi-c-1", "1", "2", tc.ownerOfRank, false)
+				other.Annotations[webhook.CRIUGroupAnnotation] = "k1"
+				other.Annotations[webhook.CRIURestoreAnnotation] = "c1"
+				other.Annotations[webhook.CRIUGroupOrdinalAnnotation] = "1"
+				other.Annotations[webhook.CRIUGroupSizeAnnotation] = "2"
+				unschedulable(&other)
+				if _, err := kc.CoreV1().Pods("fn").Create(ctx, &other, metav1.CreateOptions{}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			rctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			defer cancel()
+			c.restoreGroup(rctx, leader, "k1", 2)
+			if rctx.Err() != nil {
+				t.Fatal("restoreGroup did not end at the placeholder wait")
+			}
+			cm, _ := kc.CoreV1().ConfigMaps("nvsnap-system").Get(ctx, criuGroupConfigMapName("k1"), metav1.GetOptions{})
+			if tc.wantRefusal {
+				if cm.Data["stalls"] != "" || cm.Data[groupNodeRefusalsKey] != "1" {
+					t.Errorf("record = %v, want one node refusal and no stall", cm.Data)
+				}
+			} else if cm.Data["stalls"] != "1" || cm.Data[groupNodeRefusalsKey] != "" {
+				t.Errorf("record = %v, want one stall and no node refusal", cm.Data)
+			}
+		})
+	}
+}
+
+// The wait is classified from the namespace as it is when the wait runs
+// out, never from an older listing: with the listing of the last poll
+// failed, a placeholder unschedulable earlier but scheduled since (pulling,
+// init) is a stall, and one still unschedulable a node refusal. With no
+// listing to be had at all, a stall. An agent stopping while the fresh
+// listing is pending records nothing and deletes nothing: the next agent
+// drives the restore.
+func TestRestoreGroup_PlaceholderWaitNotClassifiedFromAnOlderListing(t *testing.T) {
+	wait, poll := groupPlaceholderWait, groupPlaceholderPoll
+	t.Cleanup(func() { groupPlaceholderWait, groupPlaceholderPoll = wait, poll })
+	for _, tc := range []struct {
+		name          string
+		scheduled     bool // kimi-1 is scheduled once listed unschedulable
+		failedListing int  // listings from the second on that fail
+		stop          bool // the agent stops during the fresh listing
+		wantRefusal   bool
+	}{
+		{"scheduled since the older listing", true, 1, false, false},
+		{"still unschedulable", false, 1, false, true},
+		{"no listing to be had", false, 2, false, false},
+		{"the agent stops during the fresh listing", false, 2, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, kc, _ := groupFixture(t)
+			ctx := context.Background()
+			var leader, rank *corev1.Pod
+			for _, name := range []string{"kimi-0", "kimi-1"} {
+				p, err := kc.CoreV1().Pods("fn").Get(ctx, name, metav1.GetOptions{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				p.Annotations[webhook.CRIURestoreContainerAnnotation] = "engine"
+				p.Annotations[webhook.CRIUGroupOrdinalAnnotation] = name[len(name)-1:]
+				p.Annotations[webhook.CRIUGroupSizeAnnotation] = "2"
+				if name == "kimi-0" {
+					p.Spec.NodeName = "node-kimi-0"
+					p.Status.Phase = corev1.PodRunning
+					p.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: "engine", State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}}}
+				} else {
+					unschedulable(p)
+				}
+				p, err = kc.CoreV1().Pods("fn").Update(ctx, p, metav1.UpdateOptions{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if name == "kimi-0" {
+					leader = p
+				} else {
+					rank = p
+				}
+			}
+			// The wait runs out at the second listing, whatever the time
+			// the first poll took: the pods of the namespace are listed
+			// once, then (failing) at the poll the wait runs out on. The
+			// reactor runs on restoreGroup's goroutine.
+			groupPlaceholderWait, groupPlaceholderPoll = time.Hour, time.Millisecond
+			rctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			defer cancel()
+			var lists int // the listings of the instance's namespace
+			kc.PrependReactor("list", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+				if action.GetNamespace() != "fn" {
+					return false, nil, nil // the agents' pods
+				}
+				lists++
+				if lists < 2 || lists > 1+tc.failedListing {
+					return false, nil, nil
+				}
+				if lists == 2 {
+					groupPlaceholderWait = 0
+				}
+				if lists == 3 && tc.stop {
+					cancel()
+				}
+				if lists == 2 && tc.scheduled {
+					p := rank.DeepCopy()
+					p.Spec.NodeName = "node-kimi-1"
+					p.Status = corev1.PodStatus{Phase: corev1.PodPending, Conditions: []corev1.PodCondition{{Type: corev1.PodScheduled, Status: corev1.ConditionTrue}}}
+					if err := kc.Tracker().Update(corev1.SchemeGroupVersion.WithResource("pods"), p, "fn"); err != nil {
+						t.Error(err)
+					}
+				}
+				return true, nil, errors.New("the API server is unavailable")
+			})
+			c.restoreGroup(rctx, leader, "k1", 2)
+			if !tc.stop && rctx.Err() != nil {
+				t.Fatal("restoreGroup did not end at the placeholder wait")
+			}
+			// The first listing, the failing ones, then the fresh one (or
+			// the cleanup's); a stopping agent lists no further.
+			want := 2 + tc.failedListing
+			if tc.stop {
+				want--
+			}
+			if lists < want || tc.stop && lists != want {
+				t.Fatalf("pods listed %d times: the wait ran out before the failing listing", lists)
+			}
+			cm, _ := kc.CoreV1().ConfigMaps("nvsnap-system").Get(ctx, criuGroupConfigMapName("k1"), metav1.GetOptions{})
+			if tc.stop {
+				if cm.Data["stalls"] != "" || cm.Data[groupNodeRefusalsKey] != "" {
+					t.Errorf("record = %v, want nothing recorded by a stopping agent", cm.Data)
+				}
+				if _, err := kc.CoreV1().Pods("fn").Get(ctx, "kimi-1", metav1.GetOptions{}); err != nil {
+					t.Errorf("placeholder kimi-1 gone after the agent stopped: %v", err)
+				}
+				return
+			}
+			if tc.wantRefusal {
+				if cm.Data["stalls"] != "" || cm.Data[groupNodeRefusalsKey] != "1" {
+					t.Errorf("record = %v, want one node refusal and no stall", cm.Data)
+				}
+			} else if cm.Data["stalls"] != "1" || cm.Data[groupNodeRefusalsKey] != "" {
+				t.Errorf("record = %v, want one stall and no node refusal", cm.Data)
+			}
+		})
+	}
+}
+
+// A record found but not used says why, once.
+func TestLookupCRIUGroup_SaysWhyAStalledRecordIsNotUsed(t *testing.T) {
+	c, kc, _ := groupFixture(t)
+	var logs bytes.Buffer
+	l := logrus.New()
+	l.SetOutput(&logs)
+	c.a.log = l
+	setRecord(t, kc, map[string]string{"stalls": strconv.Itoa(criuGroupMaxStalls), "lastStall": "placeholders not running"})
+	for range 2 {
+		if _, ok := c.a.lookupCRIUGroup(context.Background(), "k1"); ok {
+			t.Fatal("a stalled record was used")
+		}
+	}
+	if n := strings.Count(logs.String(), "CRIU group restore: the capture is not used"); n != 1 {
+		t.Errorf("logged %d times, want once:\n%s", n, logs.String())
+	}
+	if !strings.Contains(logs.String(), "stalled") {
+		t.Errorf("no reason:\n%s", logs.String())
 	}
 }

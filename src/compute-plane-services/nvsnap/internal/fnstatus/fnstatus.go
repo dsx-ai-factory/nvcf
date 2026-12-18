@@ -62,10 +62,11 @@ const (
 	// run MaxStalls times: admission starts its pods cold, keeping it.
 	StateStalled = "stalled"
 
-	// StateAbandoned is a capture being verified whose namespace went
-	// before a restore of it served (the agent marked its record
-	// AbandonedKey): nothing can verify it, and the configuration's next
-	// deployment captures it again.
+	// StateAbandoned is a capture whose verification ended with its
+	// namespace, before a restore of it served (the agent's
+	// criuGroupStateAbandoned; AbandonedKey says when): nothing can verify
+	// it, and the configuration's next deployment captures it again
+	// within its attempts.
 	StateAbandoned = "abandoned"
 	// AbandonedKey is the agent's groupAbandonedKey.
 	AbandonedKey = "abandonedAt"
@@ -238,8 +239,6 @@ func configuration(key string, d, c map[string]string) Configuration {
 		cfg.Cachedir = cachedirRanks(c, cfg.Ranks)
 	}
 	switch {
-	case cfg.State == StateVerifying && d[AbandonedKey] != "":
-		cfg.State = StateAbandoned
 	case Restorable(d):
 		cfg.Method = MethodCRIU
 	case cfg.State == StateComplete && cfg.Stalls >= MaxStalls:
@@ -250,8 +249,50 @@ func configuration(key string, d, c map[string]string) Configuration {
 			cfg.Method = MethodCachedir
 		}
 	}
-	cfg.Reason = reasonSummary(firstOf(d["reason"], d["lastRestoreFailure"], d["gpushareFailure"]))
+	reason := firstOf(d["reason"], d["lastRestoreFailure"], d["gpushareFailure"])
+	if cfg.State == StateStalled && d["lastStall"] != "" {
+		// A capture whose restores stalled MaxStalls times: the last
+		// stall is why it starts cold, not an earlier restore failure.
+		reason = d["lastStall"]
+	}
+	cfg.Reason = withEvidence(reasonSummary(reason), key, d)
 	return cfg
+}
+
+// evidenceKeys are the group record's keys that keep a failure's evidence,
+// with the failed containers' log scans (the agent's
+// gpushare_evidence.go), in the order the reason names them.
+var evidenceKeys = []string{"captureEvidence", "fallbackEvidence", "gpushareEvidence", "restoreEvidence"}
+
+// withEvidence is reason, a configuration's failure, followed by where
+// its group record (of key, data d) keeps the failure's evidence, within
+// reasonMax: reason is cut to make room. reason as it is when it is ""
+// or the record keeps none.
+func withEvidence(reason, key string, d map[string]string) string {
+	if reason == "" {
+		return reason
+	}
+	var keys []string
+	for _, k := range evidenceKeys {
+		if d[k] != "" {
+			keys = append(keys, k)
+		}
+	}
+	if len(keys) == 0 {
+		return reason
+	}
+	where := " (evidence: " + GroupRecordPrefix + key + " " + strings.Join(keys, ", ") + ")"
+	n := reasonMax - len(where)
+	if n < 0 {
+		return truncate(reason)
+	}
+	for n < len(reason) && n > 0 && !utf8.RuneStart(reason[n]) {
+		n--
+	}
+	if n < len(reason) {
+		reason = reason[:n]
+	}
+	return reason + where
 }
 
 // Restorable reports whether admission restores the configuration of group

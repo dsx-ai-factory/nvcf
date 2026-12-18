@@ -49,6 +49,16 @@ var errVolumeStillAttached = errors.New("model cache init writer volume still at
 // writer volume still attached.
 const volumeDetachRequeueInterval = 2 * time.Second
 
+// volumeDetachStuckAfter is how long after the writer Job completed a still
+// attached writer volume is reported as stuck, and volumeDetachStuckRequeueInterval
+// is the slower poll used from then on. The wait itself is never abandoned:
+// failing the init would run cleanup and release the init lease while the
+// volume is still attached, letting a second writer start against it.
+const (
+	volumeDetachStuckAfter           = 10 * time.Minute
+	volumeDetachStuckRequeueInterval = 30 * time.Second
+)
+
 var primaryPVSel labels.Selector
 
 func init() {

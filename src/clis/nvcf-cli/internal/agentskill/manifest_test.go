@@ -19,11 +19,75 @@ package agentskill
 
 import (
 	"encoding/json"
+	"errors"
 	"io/fs"
 	"strings"
 	"testing"
 	"testing/fstest"
 )
+
+type manifestReadFailureFS struct {
+	fs.FS
+	cause error
+}
+type manifestReadFailureFile struct {
+	fs.File
+	cause error
+}
+
+func (f manifestReadFailureFile) Read([]byte) (int, error) { return 0, f.cause }
+func (f manifestReadFailureFS) Open(name string) (fs.File, error) {
+	file, err := f.FS.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	return manifestReadFailureFile{File: file, cause: f.cause}, nil
+}
+
+func replaceEmbeddedSkillFS(t *testing.T, fsys fs.FS) {
+	t.Helper()
+	FS()
+	originalFS, originalError := skillDataFS, skillDataErr
+	t.Cleanup(func() { skillDataFS, skillDataErr = originalFS, originalError })
+	skillDataFS, skillDataErr = fsys, nil
+}
+
+func TestManifestLoadPreservesOpenReadAndJSONErrors(t *testing.T) {
+	cause := errors.New("fixture manifest read failure")
+	for _, tc := range []struct {
+		name  string
+		fsys  fs.FS
+		want  string
+		cause error
+	}{
+		{name: "open", fsys: fstest.MapFS{}, want: "open manifest", cause: fs.ErrNotExist},
+		{name: "read", fsys: manifestReadFailureFS{FS: fstest.MapFS{"data/manifest.json": &fstest.MapFile{Data: []byte("{}")}}, cause: cause}, want: "read manifest", cause: cause},
+		{name: "JSON", fsys: fstest.MapFS{"data/manifest.json": &fstest.MapFile{Data: []byte("{")}}, want: "unmarshal manifest"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := LoadManifest(tc.fsys)
+			if got != nil || err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("manifest = %+v, error = %v", got, err)
+			}
+			if tc.cause != nil && !errors.Is(err, tc.cause) {
+				t.Fatalf("error %v does not wrap %v", err, tc.cause)
+			}
+		})
+	}
+}
+
+func TestManifestVerificationRejectsCorrectDigestWithWrongSize(t *testing.T) {
+	fsys, manifest := buildMapFSFromEmbedded(t)
+	manifest.Files[0].Size++
+	body, err := json.Marshal(manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fsys["data/manifest.json"] = &fstest.MapFile{Data: body}
+	if err := Verify(fsys); err == nil || !strings.Contains(err.Error(), "size mismatch") {
+		t.Fatalf("verification error = %v", err)
+	}
+}
 
 func TestLoadManifest_OK(t *testing.T) {
 	m, err := LoadManifest(FS())

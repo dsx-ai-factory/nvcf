@@ -41,6 +41,11 @@ const NO_READY_BACKENDS_RETRY_AFTER_SECS: &str = "5";
 const ADMISSION_REASON_INPUT_WORK_LIMIT_EXCEEDED: &str = "input_work_limit_exceeded";
 const ADMISSION_REASON_INPUT_WORK_CAPACITY_UNAVAILABLE: &str = "input_work_capacity_unavailable";
 const ADMISSION_REASON_ROUTING_CAPACITY_UNAVAILABLE: &str = "routing_capacity_unavailable";
+pub(crate) const ADMISSION_REJECTION_REASONS: [&str; 3] = [
+    ADMISSION_REASON_INPUT_WORK_LIMIT_EXCEEDED,
+    ADMISSION_REASON_INPUT_WORK_CAPACITY_UNAVAILABLE,
+    ADMISSION_REASON_ROUTING_CAPACITY_UNAVAILABLE,
+];
 const ROUTING_RETRY_SLEEP_MIN_MS: u64 = 1;
 const ROUTING_RETRY_SLEEP_MAX_MS: u64 = 10;
 const ROUTING_RETRY_MAX_WAIT_MS: u64 = 60_000;
@@ -159,6 +164,7 @@ pub(super) struct NoRoutingFinalizationContext<'a> {
     /// The load balancer had eligible candidates but none could admit the
     /// request (capacity, queue-time limit, KV tokens, or a closed bucket).
     pub(super) routing_capacity_rejected: bool,
+    pub(super) tunnel_lost: bool,
 }
 
 pub(super) fn finalize_no_routing_choice(
@@ -191,6 +197,18 @@ pub(super) fn finalize_no_routing_choice(
                 .requests_total(None, "", "", "404")
                 .inc();
             Ok(no_eligible_candidates_response())
+        }
+        // The lost attempt may have run, so it must not get a retryable 503.
+        NoRoutingFinalization::NoReadyBackends | NoRoutingFinalization::ServiceUnavailable
+            if context.tunnel_lost
+                && !context.capacity_rejected
+                && !context.routing_capacity_rejected =>
+        {
+            context
+                .metrics
+                .requests_total(rk_ref, model_id, "", "502")
+                .inc();
+            Err(StatusCode::BAD_GATEWAY)
         }
         NoRoutingFinalization::NoReadyBackends | NoRoutingFinalization::ServiceUnavailable => {
             context
@@ -401,6 +419,7 @@ mod tests {
                 routing_retry_attempts: 0,
                 capacity_rejected: false,
                 routing_capacity_rejected: false,
+                tunnel_lost: false,
             })
             .unwrap();
             assert_eq!(response.status(), StatusCode::NOT_FOUND);
@@ -525,6 +544,7 @@ mod tests {
             routing_retry_attempts: 0,
             capacity_rejected,
             routing_capacity_rejected: false,
+            tunnel_lost: false,
         })
     }
 
@@ -567,6 +587,42 @@ mod tests {
             .find(|family| family.name() == "stargate_proxy_retry_exhausted_total")
             .unwrap();
         assert_eq!(retry_exhausted.get_metric()[0].get_counter().value(), 3.0);
+    }
+
+    #[test]
+    fn tunnel_loss_without_alternate_returns_502_unless_capacity_rejected() {
+        // (label, capacity_rejected, routing_capacity_rejected, status)
+        #[rustfmt::skip]
+        let cases = [
+            ("no alternate backend", false, false, StatusCode::BAD_GATEWAY),
+            ("upstream capacity rejection", true, false, StatusCode::SERVICE_UNAVAILABLE),
+            ("routing capacity rejection", false, true, StatusCode::SERVICE_UNAVAILABLE),
+        ];
+        for (label, capacity_rejected, routing_capacity_rejected, status) in cases {
+            let metrics = StargateMetrics::new().unwrap();
+            let target = routing_target();
+            let result = finalize_no_routing_choice(NoRoutingFinalizationContext {
+                metrics: &metrics,
+                target: &target,
+                finalization: NoRoutingFinalization::NoReadyBackends,
+                failed_backend_count: 1,
+                failed_cluster_count: 1,
+                routing_retry_attempts: 0,
+                capacity_rejected,
+                routing_capacity_rejected,
+                tunnel_lost: true,
+            });
+
+            let actual = result.map_or_else(|status| status, |response| response.status());
+            assert_eq!(actual, status, "{label}");
+            let requests = metrics.requests_total(
+                target.routing_key.as_deref(),
+                &target.model_id,
+                "",
+                status.as_str(),
+            );
+            assert_eq!(requests.get(), 1, "{label}");
+        }
     }
 
     #[test]

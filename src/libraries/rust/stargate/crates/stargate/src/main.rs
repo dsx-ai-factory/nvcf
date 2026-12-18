@@ -44,6 +44,14 @@ const BUILD_VERSION: &str = match option_env!("STARGATE_BUILD_VERSION") {
         None => "unknown",
     },
 };
+// Bazel stamps the commit; a cargo build takes it from the checkout.
+const BUILD_REVISION: &str = match option_env!("STARGATE_BUILD_COMMIT") {
+    Some(commit) => commit,
+    None => match built_info::GIT_COMMIT_HASH_SHORT {
+        Some(commit) => commit,
+        None => "",
+    },
+};
 const DEFAULT_PROXY_MAX_REPLAY_BODY_BYTES: usize = 64 * 1024 * 1024;
 
 fn parse_nonzero_millis(value: &str) -> std::result::Result<u64, String> {
@@ -191,7 +199,8 @@ struct Args {
     /// Grace period for shutdown tasks after Stargate starts draining.
     #[arg(long, default_value_t = 30000, value_name = "MS")]
     shutdown_drain_timeout_ms: u64,
-    /// Timeout for establishing outbound direct QUIC connections and development-only peer relays.
+    /// Timeout for direct QUIC connections, development-only peer relays,
+    /// reverse HTTP/3 setup, handshake replies and WebTransport CONNECT responses.
     #[arg(long, default_value_t = 2000, value_name = "MS")]
     quic_connect_timeout_ms: u64,
     /// Timeout for response headers on each proxied request over an
@@ -216,7 +225,7 @@ struct Args {
         value_name = "N"
     )]
     proxy_max_connect_retries: u32,
-    /// Maximum retries for explicit retryable upstream responses
+    /// Maximum retries shared by retryable upstream responses and opted-in tunnel loss
     #[arg(
         long,
         default_value_t = 2,
@@ -224,6 +233,17 @@ struct Args {
         value_name = "N"
     )]
     proxy_max_request_retries: u32,
+    /// Maximum retries of a buffered POST on another backend after its tunnel
+    /// fails before response headers. Each retry also counts toward
+    /// --proxy-max-request-retries. 0 disables; 1 is recommended. The original
+    /// backend may already have processed the request.
+    #[arg(
+        long,
+        default_value_t = 0,
+        env = "STARGATE_PROXY_MAX_TUNNEL_LOSS_RETRIES",
+        value_name = "N"
+    )]
+    proxy_max_tunnel_loss_retries: u32,
     /// Maximum request body bytes buffered for proxy retry replay
     #[arg(
         long,
@@ -455,7 +475,7 @@ async fn run(args: Args) -> Result<()> {
 fn log_startup(args: &Args) {
     info!(
         version = BUILD_VERSION,
-        commit_short_sha = built_info::GIT_COMMIT_HASH_SHORT.unwrap_or("unknown"),
+        commit_short_sha = BUILD_REVISION,
         config = ?args,
         "starting stargate"
     );
@@ -807,7 +827,7 @@ mod tests {
              --secrets-json-path auth.token",
         );
         let (_, output) = capture_logs(tracing::Level::INFO, || log_startup(&args));
-        let expected_commit = built_info::GIT_COMMIT_HASH_SHORT.unwrap_or("unknown");
+        let expected_commit = BUILD_REVISION;
         for expected in [
             format!("version=\"{BUILD_VERSION}\""),
             format!("commit_short_sha=\"{expected_commit}\""),
@@ -1115,6 +1135,10 @@ mod tests {
         let args = parse_args("");
         let retry = proxy_retry_config_from_args(&args).expect("retry config should parse");
         assert_eq!(
+            retry.max_tunnel_loss_retries, 0,
+            "tunnel-loss replay is opt-in"
+        );
+        assert_eq!(
             retry_values(&retry),
             retry_values(&ProxyRetryConfig::default())
         );
@@ -1124,11 +1148,13 @@ mod tests {
     fn proxy_retry_cli_overrides_are_applied() {
         let args = parse_args(
             "--proxy-max-connect-retries 7 --proxy-max-request-retries 9 \
+             --proxy-max-tunnel-loss-retries 3 \
              --proxy-max-replay-body-bytes 12345 \
              --proxy-require-pylon-retry-signal=false \
              --proxy-retry-budget-header x-test-budget-ms",
         );
         let retry = proxy_retry_config_from_args(&args).expect("retry config should parse");
+        assert_eq!(retry.max_tunnel_loss_retries, 3);
         assert_eq!(
             retry_values(&retry),
             (7, 9, 12345, false, Some("x-test-budget-ms"))

@@ -27,12 +27,15 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
 	"github.com/sirupsen/logrus"
+	"golang.org/x/sys/unix"
 )
 
 // podHoldTimeout ends a hold whose capture never ended it: its driver
@@ -50,7 +53,7 @@ type podHold struct {
 	// frozenAt is when target was frozen (frozen_clock.go); zero when the
 	// hold left it running.
 	frozenAt clocks
-	record   string // the hold's record, for an agent that restarts
+	record   holdRecord // the hold's record, for an agent that restarts
 	timer    *time.Timer
 }
 
@@ -67,25 +70,109 @@ type podHolds struct {
 func holdKey(session, ns, pod string) string { return freezeKey(session, ns, pod) }
 
 // cgroupRoot is the host's cgroup v2 hierarchy as the agent sees it.
-func cgroupRoot() string {
+var cgroupRoot = func() string {
 	if _, err := os.Stat("/host/sys/fs/cgroup/cgroup.controllers"); err == nil {
 		return "/host/sys/fs/cgroup"
 	}
 	return "/sys/fs/cgroup"
 }
 
-// processCgroup returns the cgroup v2 path of host pid pid ("/kubepods/...").
+// processCgroup returns the cgroup v2 path of host pid pid
+// ("/kubepods/..."), as the host's cgroup namespace sees it. An agent in a
+// private cgroup namespace (the default for a container on cgroup v2)
+// reads another container's cgroup relative to its own ("/../../..."):
+// that path is read again in the host's cgroup namespace (that of host
+// pid 1, the agent runs with hostPID). cgroup v2 is a prerequisite
+// (docs/operate/INSTALL.md): a host with no v2 entry is an error.
 func processCgroup(procBase string, pid int) (string, error) {
 	b, err := os.ReadFile(filepath.Join(procBase, strconv.Itoa(pid), "cgroup"))
 	if err != nil {
 		return "", err
 	}
+	cg, err := cgroupV2Entry(b, pid)
+	if err != nil || !strings.HasPrefix(cg, "/..") {
+		return cg, err
+	}
+	if b, err = readCgroupInHostNS(procBase, pid); err != nil {
+		return "", fmt.Errorf("pid %d: cgroup %s is outside the agent's cgroup namespace, and the host's cannot be read: %w", pid, cg, err)
+	}
+	if cg, err = cgroupV2Entry(b, pid); err == nil && strings.HasPrefix(cg, "/..") {
+		return "", fmt.Errorf("pid %d: cgroup %s is outside the host's cgroup namespace too", pid, cg)
+	}
+	return cg, err
+}
+
+// cgroupV2Entry is the cgroup v2 path in /proc/<pid>/cgroup content b.
+func cgroupV2Entry(b []byte, pid int) (string, error) {
 	for _, line := range strings.Split(strings.TrimSpace(string(b)), "\n") {
 		if rest, ok := strings.CutPrefix(line, "0::"); ok && rest != "" {
 			return rest, nil
 		}
 	}
 	return "", fmt.Errorf("no cgroup v2 entry for pid %d", pid)
+}
+
+// readCgroupInHostNS reads /proc/<pid>/cgroup from a thread in the cgroup
+// namespace of host pid 1: the kernel writes it relative to the reader's
+// namespace. A variable for tests.
+var readCgroupInHostNS = func(procBase string, pid int) ([]byte, error) {
+	var b []byte
+	err := enterProcNsWith(unix.Setns, procBase, 1, "cgroup", unix.CLONE_NEWCGROUP, func() error {
+		var err error
+		b, err = os.ReadFile(filepath.Join(procBase, strconv.Itoa(pid), "cgroup"))
+		return err
+	})
+	return b, err
+}
+
+// containerCgroupOf returns the cgroup v2 path of the container host pid
+// pid runs in (containerCgroup).
+func containerCgroupOf(procBase string, pid int) (string, error) {
+	cg, err := processCgroup(procBase, pid)
+	if err != nil {
+		return "", err
+	}
+	return resolveContainerCgroup(cg)
+}
+
+// resolveContainerCgroup is containerCgroup; tests that run real processes
+// outside any pod take the process's own cgroup instead.
+var resolveContainerCgroup = containerCgroup
+
+// containerCgroup returns the cgroup of the container a process in cgroup
+// cg belongs to: the child of the pod cgroup on cg's path
+// (/kubepods/<qos>/pod<uid>/<container>,
+// /kubepods.slice/kubepods-<qos>-pod<uid>.slice/<runtime>-<id>.scope, or,
+// under a systemd cgroup root such as /kubelet,
+// /kubelet.slice/kubelet-kubepods.slice/kubelet-kubepods-<qos>-pod<uid>.slice/...).
+// A process may sit in a leaf below it: cgroup v2 allows no process in a
+// cgroup that delegates controllers to its children, so an init moves
+// itself into <container>/init and its workers run in sibling leaves.
+// Every process of the container is below the container cgroup, and only
+// those: the one CRIU dumps, checks read, and a hold freezes. An error
+// when cg has no pod cgroup under a kubepods cgroup, or none below it:
+// the walk would miss processes, so the caller fails closed.
+func containerCgroup(cg string) (string, error) {
+	parts := strings.Split(strings.Trim(cg, "/"), "/")
+	underKubepods := false
+	for i, p := range parts {
+		if podCgroupName(p) {
+			if underKubepods && i+1 < len(parts) {
+				return "/" + strings.Join(parts[:i+2], "/"), nil
+			}
+			break
+		}
+		if strings.HasPrefix(p, "kubepods") || strings.Contains(p, "-kubepods") {
+			underKubepods = true
+		}
+	}
+	return "", fmt.Errorf("cgroup %s: no container cgroup below a pod cgroup under kubepods", cg)
+}
+
+// podCgroupName reports whether cgroup name c is a pod cgroup's: pod<uid>
+// (cgroupfs) or <prefix>kubepods[-<qos>]-pod<uid>.slice (systemd).
+func podCgroupName(c string) bool {
+	return strings.HasPrefix(c, "pod") || strings.Contains(c, "kubepods") && strings.Contains(c, "-pod") && strings.HasSuffix(c, ".slice")
 }
 
 // podHoldDirs returns the cgroups to freeze to hold the pod whose
@@ -148,7 +235,12 @@ func (h *podHolds) get(key string) *podHold {
 // holdPod holds the pod of container (host pid pid): it freezes the pod's
 // containers, the container itself too unless keep.
 func (a *Agent) holdPod(key string, pid int, keep bool, log *logrus.Entry) error {
-	cg, err := processCgroup(hostProcBase(), pid)
+	return a.holdPodIn(hostProcBase(), key, pid, keep, log)
+}
+
+// holdPodIn is holdPod with the host's /proc at procBase.
+func (a *Agent) holdPodIn(procBase, key string, pid int, keep bool, log *logrus.Entry) error {
+	cg, err := containerCgroupOf(procBase, pid)
 	if err != nil {
 		return err
 	}
@@ -189,7 +281,7 @@ func (a *Agent) holdCgroups(key, target string, keep bool, log *logrus.Entry) er
 	}
 	// Unrecorded, a hold would outlive an agent restart: the record is
 	// what the next run thaws (recoverPodHolds).
-	if err := writeHoldRecord(h.record, dirs); err != nil {
+	if err := h.record.write(dirs); err != nil {
 		a.holds.mu.Lock()
 		if a.holds.m[key] == h {
 			delete(a.holds.m, key)
@@ -267,7 +359,7 @@ func (a *Agent) heldTargetSince(key string) (clocks, bool) {
 var holdRegistered func(key string)
 
 // errHoldReleased refuses a hold whose capture already released it.
-var errHoldReleased = errors.New("pod hold: the capture already released this hold")
+var errHoldReleased = report.Sentinel(report.NewCode("HOLD_RELEASED"), report.Msg("pod hold: the capture already released this hold"))
 
 // releaseHold thaws every container a hold froze. A key without a hold is
 // remembered as released, so a hold arriving after it does not freeze.
@@ -296,11 +388,11 @@ func (a *Agent) releaseHold(key string, log *logrus.Entry) {
 	}
 	if left := thawAll(h.frozen, log); len(left) > 0 {
 		// Kept recorded until thawed: retried here, and by the next run.
-		_ = writeHoldRecord(h.record, left)
+		_ = h.record.update(left)
 		go retryThaw(h.record, left, log)
 		return
 	}
-	_ = os.Remove(h.record)
+	h.record.remove()
 	log.WithField("containers", len(h.frozen)).Info("pod hold: pod thawed")
 }
 
@@ -322,67 +414,152 @@ func thawAll(dirs []string, log *logrus.Entry) []string {
 var thawRetry = struct{ first, max, total time.Duration }{time.Second, 30 * time.Second, podHoldTimeout}
 
 // retryThaw thaws dirs until it can, then removes their record.
-func retryThaw(record string, dirs []string, log *logrus.Entry) {
+func retryThaw(record holdRecord, dirs []string, log *logrus.Entry) {
 	wait := thawRetry.first
 	for deadline := time.Now().Add(thawRetry.total); time.Now().Before(deadline); wait = min(2*wait, thawRetry.max) {
 		time.Sleep(wait)
 		if dirs = thawAll(dirs, log); len(dirs) == 0 {
-			_ = os.Remove(record)
+			record.remove()
 			log.Info("pod hold: pod thawed on a retry")
 			return
 		}
-		_ = writeHoldRecord(record, dirs)
+		_ = record.update(dirs)
 	}
 	log.WithField("cgroups", dirs).Error("pod hold: cannot thaw the pod; the next run of the agent tries again")
 }
 
-func (a *Agent) holdRecordDir() string { return filepath.Join(a.config.CheckpointDir, ".pod-holds") }
+// holdRecordDir is where this run records its holds.
+func (a *Agent) holdRecordDir() string { return a.recordDirs(podHoldRecords)[0] }
 
-func (a *Agent) holdRecordPath(key string) string {
-	return filepath.Join(a.holdRecordDir(), strings.NewReplacer("/", "_").Replace(key)+".json")
+// holdRecordDirsToRecover lists every directory a hold may be recorded in
+// (recordDirs). A data root move must not hide a frozen pod.
+func (a *Agent) holdRecordDirsToRecover() []string { return a.recordDirs(podHoldRecords) }
+
+// holdRecordPath is the record of hold key: in holdRecordDir, and also in
+// every other directory an agent may recover from: under the checkpoint
+// directory, and under each earlier one. An agent rolled back to (older
+// image, older checkpoint directory) reads only <its CheckpointDir>/.pod-holds.
+func (a *Agent) holdRecordPath(key string) holdRecord {
+	return a.holdRecordFor(strings.NewReplacer("/", "_").Replace(key) + ".json")
+}
+
+func (a *Agent) holdRecordFor(name string) holdRecord {
+	return holdRecord(a.recordPaths(podHoldRecords, name))
+}
+
+// holdRecord is a hold's record files: the primary, then the copies for
+// other agents. All must be written: a hold without its copy would be
+// invisible to an agent rolled back to, and stay frozen.
+type holdRecord []string
+
+// write records a new hold: every copy, or none.
+func (r holdRecord) write(dirs []string) error {
+	for _, p := range r {
+		if err := writeHoldRecord(p, dirs); err != nil {
+			r.remove()
+			return err
+		}
+	}
+	return nil
+}
+
+// update rewrites the record of a hold still (partly) frozen. It never
+// deletes a copy: one it cannot rewrite keeps naming what it named, which
+// still thaws the pod. It fails only when the primary cannot be written.
+func (r holdRecord) update(dirs []string) error {
+	var first error
+	for i, p := range r {
+		if err := writeHoldRecord(p, dirs); err != nil && i == 0 {
+			first = err
+		}
+	}
+	return first
+}
+
+func (r holdRecord) remove() {
+	for _, p := range r {
+		_ = os.Remove(p)
+	}
 }
 
 func writeHoldRecord(path string, dirs []string) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return err
-	}
 	b, err := json.Marshal(dirs)
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(path, b, 0o644)
+	return writeRecordFile(path, b)
 }
 
 // recoverPodHolds thaws the pods an earlier run of the agent held: their
-// captures ended with it.
+// captures ended with it. It reads every directory a hold may have been
+// recorded in; a hold it cannot thaw yet is kept in this run's directory,
+// which it can write, for the retries and the next run.
 func (a *Agent) recoverPodHolds(log *logrus.Entry) {
-	entries, err := os.ReadDir(a.holdRecordDir())
-	if err != nil {
-		return
-	}
-	for _, e := range entries {
-		p := filepath.Join(a.holdRecordDir(), e.Name())
-		var dirs []string
-		if b, err := os.ReadFile(p); err == nil && json.Unmarshal(b, &dirs) == nil {
-			if left := thawAll(dirs, log); len(left) > 0 {
-				_ = writeHoldRecord(p, left)
-				go retryThaw(p, left, log)
-				continue
+	primary := a.holdRecordDir()
+	handled := map[string]bool{}
+	for _, dir := range a.holdRecordDirsToRecover() {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			if !os.IsNotExist(err) {
+				log.WithError(err).WithField("dir", dir).Error("pod hold: cannot read the hold records of an earlier run")
 			}
-			log.WithField("hold", e.Name()).Warn("pod hold: thawed a pod held by an earlier run of the agent")
+			continue
 		}
-		_ = os.Remove(p)
+		for _, e := range entries {
+			p := filepath.Join(dir, e.Name())
+			if isRecordTemp(e.Name()) {
+				continue // a record being written
+			}
+			if handled[e.Name()] && filepath.Clean(dir) != filepath.Clean(primary) {
+				continue // the copy of a record handled above
+			}
+			var dirs []string
+			if b, err := os.ReadFile(p); err == nil && json.Unmarshal(b, &dirs) == nil {
+				if filepath.Clean(dir) == filepath.Clean(primary) {
+					// Only a record that reads: else its copy is read below.
+					handled[e.Name()] = true
+				}
+				rec := a.holdRecordFor(e.Name())
+				if left := thawAll(dirs, log); len(left) > 0 {
+					if filepath.Clean(dir) != filepath.Clean(primary) {
+						var have []string
+						if b, err := os.ReadFile(rec[0]); err == nil && json.Unmarshal(b, &have) == nil {
+							left = append(have, left...)
+						}
+						if err := rec.update(left); err != nil {
+							log.WithError(err).WithField("hold", p).Error("pod hold: cannot move an unthawed hold record")
+							rec = holdRecord{p}
+						} else if !slices.Contains(rec, p) {
+							_ = os.Remove(p)
+						}
+					} else {
+						_ = rec.update(left)
+					}
+					go retryThaw(rec, left, log)
+					continue
+				}
+				log.WithFields(logrus.Fields{"hold": e.Name(), "dir": dir}).Warn("pod hold: thawed a pod held by an earlier run of the agent")
+				if filepath.Clean(dir) == filepath.Clean(primary) {
+					rec.remove()
+					continue
+				}
+			}
+			_ = os.Remove(p) // unreadable, or thawed: its copy, if any, is read next
+		}
 	}
 }
 
 // holdMember holds a member pod of capture session (the freeze handler's
 // hold phase): it finds the member's container and freezes its pod.
-func (a *Agent) holdMember(ctx context.Context, session, ns, pod, container string, keep bool) error {
+func (a *Agent) holdMember(ctx context.Context, session, ns, pod, container, uid string, keep bool) error {
 	info, err := a.runtime.FindContainerByPod(ctx, ns, pod, container)
 	if err != nil {
 		return fmt.Errorf("find container %s of %s/%s: %w", container, ns, pod, err)
 	}
 	log := a.log.WithFields(logrus.Fields{"pod": ns + "/" + pod, "session": session})
+	if uid != "" && info.Labels["io.kubernetes.pod.uid"] != uid {
+		return errSourcePodChanged
+	}
 	return a.holdPod(holdKey(session, ns, pod), int(info.PID), keep, log)
 }
 
@@ -390,7 +567,7 @@ func (a *Agent) holdMember(ctx context.Context, session, ns, pod, container stri
 // its hold record. A dump that ends the container's processes (a capture
 // that stops the instance) leaves no cgroup to thaw: that is the end of
 // the hold, not a failure. A thaw that fails otherwise is retried.
-func thawAfterDump(cg, record string, log *logrus.Entry) {
+func thawAfterDump(cg string, record holdRecord, log *logrus.Entry) {
 	err := setFrozen(cg, false)
 	switch {
 	case err == nil:
@@ -401,5 +578,5 @@ func thawAfterDump(cg, record string, log *logrus.Entry) {
 		go retryThaw(record, []string{cg}, log)
 		return
 	}
-	_ = os.Remove(record)
+	record.remove()
 }

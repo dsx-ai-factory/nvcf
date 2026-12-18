@@ -69,6 +69,21 @@ the selected function/model and estimated prompt size, including
 `x-routing-key`, `x-model`, `x-input-tokens`, and `x-token-estimate`.
 On every route it removes `Authorization`, `X-Api-Key`, `Proxy-Authorization`,
 and `Cookie`, because caller credentials authorize NVCF, not the model server.
+It also removes client copies of the Stargate control headers
+`x-input-tokens`, `x-token-estimate`, `x-max-wait-ms`, `x-request-slo-ms`,
+`x-cache-affinity-key`, and every `x-stargate-*` header. It always sets its own
+token estimate; outside the decision routes, a zero estimate is sent as `0`. It
+sets its own affinity key when the request has a session.
+
+Just before dispatch, the gateway sets `x-stargate-max-wait-ms` to the whole
+milliseconds left on the upstream request deadline. The gateway stops expired
+requests before dispatch.
+
+- With less than 1 ms left, the gateway sends `0`. Stargate allows the first
+  attempt but skips retries after a retryable rejection.
+- With a positive value, Stargate can retry while time remains and the retry
+  policy allows it.
+- Without a deadline, the gateway omits the header. The usual retry limits apply.
 
 For OpenAI-compatible multi-turn stickiness, chat completions and responses
 accept `prompt_cache_key` and return the selected session value, trimmed, in
@@ -110,11 +125,10 @@ streams depends on the request it receives.
   server, with these exceptions. `Authorization`, `X-Api-Key`,
   `Proxy-Authorization`, and `Cookie` are removed, because caller credentials
   authorize NVCF, not the model server. Client copies of the Stargate control
-  headers `x-input-tokens`, `x-token-estimate`, `x-max-wait-ms`,
-  `x-request-slo-ms`, and `x-cache-affinity-key` are removed; the gateway
-  always sends `x-input-tokens` and `x-token-estimate` as the estimate, at
-  least `1`. `Accept-Encoding` is set to `identity` so the gateway can read
-  the reported usage.
+  headers are removed, as on every route. The gateway always sends
+  `x-input-tokens` and `x-token-estimate` as the estimate, at least `1`.
+  `Accept-Encoding` is set to `identity` so the gateway can read the reported
+  usage.
 - The gateway holds the whole request body in memory and reads it a few
   times. Images make these bodies large; size
   `NVCF_GATEWAY_MAX_REQUEST_BODY_BYTES` (default 50 MiB) against the pod
@@ -296,7 +310,9 @@ Useful overrides:
   on the decision routes (default `1024`, must be `0` or more). The Helm
   chart sets it with `llmApiGateway.config.decisionImageTokens`.
 - `STARGATE_CONNECT_TIMEOUT` to control Stargate dial timeout
-- `STARGATE_REQUEST_TIMEOUT` to cap end-to-end Stargate request time
+- `STARGATE_REQUEST_TIMEOUT` to cap the Stargate request, including the response
+  stream. The timer starts after the last-cluster lookup. An earlier parent
+  deadline takes precedence. The default (`0`) disables the timer.
 - `STARGATE_LAST_CLUSTER_ENABLED=true` to send session last-cluster hints to
   Stargate (default `false`)
 - `STARGATE_LAST_CLUSTER_TTL` for the last-cluster entry lifetime, reset on

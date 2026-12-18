@@ -33,7 +33,7 @@ global:
   # NVCA Operator Configuration
   # =============================================================================
   nvcaOperator:
-    imageTag: "3.19.5"
+    imageTag: "3.23.4"
     # Optional task pod utils and init container reservation, applied as both
     # requests and limits. NVCA subtracts it from every instance type it
     # registers. Leave unset to keep the chart default. Quote the CPU value.
@@ -44,7 +44,8 @@ global:
     # Optional Bring Your Own Observability (BYOO) sidecar settings, passed to
     # the nvca-operator chart as its byoo values: resources (collector),
     # fluentbit.resources, logChunking, otelCollector, and
-    # additionalResourceOverhead. The collector and Fluent Bit sidecars run in
+    # additionalResourceOverhead (node capacity reserved for DaemonSets; see
+    # docs/self-managed/byoo.md). The collector and Fluent Bit sidecars run in
     # every BYOO workload. Leave unset to keep the agent defaults. Quote
     # plain-number quantities.
     #
@@ -104,7 +105,7 @@ global:
       # credential helper release that runs as a non-root user.
       imageCredHelper:
         imageTag: "0.11.4"
-      nvcaVersion: "3.19.5"
+      nvcaVersion: "3.23.4"
       otelCollector:
         # Self-hosted registries do not always mirror this optional image.
         # Enable it only after publishing the collector in global.image.

@@ -19,14 +19,38 @@ package teardown
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
+	ktesting "k8s.io/client-go/testing"
 )
+
+func TestRemovePersistentPreservesListAndDeleteFailures(t *testing.T) {
+	for _, verb := range []string{"list", "delete"} {
+		t.Run(verb, func(t *testing.T) {
+			client := fake.NewSimpleClientset(&corev1.PersistentVolumeClaim{
+				ObjectMeta: metav1.ObjectMeta{Name: "fixture", Namespace: "control", Labels: map[string]string{"cluster": "fixture"}},
+			})
+			cause := errors.New("fixture PVC " + verb + " denied")
+			calls := 0
+			client.PrependReactor(verb, "persistentvolumeclaims", func(action ktesting.Action) (bool, runtime.Object, error) {
+				calls++
+				assert.Equal(t, "control", action.GetNamespace())
+				return true, nil, cause
+			})
+			err := RemovePersistent(context.Background(), client, []string{"control"}, "cluster=fixture")
+			require.ErrorIs(t, err, cause)
+			assert.ErrorContains(t, err, verb+" pvc")
+			assert.Equal(t, 1, calls)
+		})
+	}
+}
 
 // TestRemovePersistent_DeletesOnlyLabeled: 3 PVCs in one namespace (2 labeled,
 // 1 not). Only the 2 labeled PVCs must be deleted.

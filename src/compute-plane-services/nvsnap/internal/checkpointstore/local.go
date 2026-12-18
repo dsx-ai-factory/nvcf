@@ -25,6 +25,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -55,7 +56,8 @@ type Local struct {
 	// putMu serializes Put for the same hash so two concurrent captures
 	// don't both succeed (the first wins, second sees ErrExists). Map
 	// keyed by hash; values are *sync.Mutex.
-	putMu sync.Map
+	putMu                 sync.Map
+	beforeFileCopyForTest func()
 }
 
 // NewLocal returns a Local Store rooted at dir. The directory is created
@@ -128,6 +130,7 @@ func (l *Local) Put(ctx context.Context, hash string, sources []CaptureSource, m
 	}
 
 	var totalSize, totalFiles int64
+	filtered := false
 	for _, src := range sources {
 		// Reject before the Join: filepath.Join resolves "../" instead of
 		// refusing it, so an escaping DstSubpath would write outside the
@@ -138,9 +141,27 @@ func (l *Local) Put(ctx context.Context, hash string, sources []CaptureSource, m
 		}
 		dst := filepath.Join(treeRoot, src.DstSubpath)
 		copier := treecopy.NewCopier(src.Excludes, nil)
+		copier.BeforeFileCopyForTest = l.beforeFileCopyForTest
+		if src.SkipCredentials {
+			copier.SetCachedir(src.CheckedFiles, src.BeforeCommit)
+		}
 		bytes, files, copyErr := copier.Copy(ctx, src.SrcPath, dst)
 		if copyErr != nil {
 			return Manifest{}, fmt.Errorf("copy %s → %s: %w", src.SrcPath, src.DstSubpath, copyErr)
+		}
+		if src.SkipCredentials {
+			// The pre-copy scan counted regular files, including credentials
+			// and live writes that the filtered copy did not commit.
+			files = copier.CachedirFileCount()
+			if !filtered {
+				m.Volumes = slices.Clone(m.Volumes)
+				filtered = true
+			}
+			for i, v := range m.Volumes {
+				if sub, ok := VolumeSubpath(v); ok && filepath.Clean(sub) == filepath.Clean(src.DstSubpath) {
+					m.Volumes[i].SizeBytes, m.Volumes[i].FileCount = bytes, files
+				}
+			}
 		}
 		totalSize += bytes
 		totalFiles += files
@@ -153,10 +174,10 @@ func (l *Local) Put(ctx context.Context, hash string, sources []CaptureSource, m
 	if m.CaptureFormatVersion == 0 {
 		m.CaptureFormatVersion = CaptureFormatVersion
 	}
-	if m.TotalSizeBytes == 0 {
+	if filtered || m.TotalSizeBytes == 0 {
 		m.TotalSizeBytes = totalSize
 	}
-	if m.FileCount == 0 {
+	if filtered || m.FileCount == 0 {
 		m.FileCount = totalFiles
 	}
 	// Refuse to commit an artifact that contradicts its own manifest. Every

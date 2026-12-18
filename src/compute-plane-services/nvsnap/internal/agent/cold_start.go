@@ -36,6 +36,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 )
 
@@ -57,7 +58,7 @@ func coldStarted(pod *corev1.Pod) bool {
 // idle program was not given the workload's argv (an older webhook, or a
 // capture that did not record it), or the pod's containers would not be
 // restarted in place.
-var errNoColdStart = errors.New("the placeholder cannot start its workload in place")
+var errNoColdStart = report.Sentinel(report.NewCode("NO_COLD_START"), report.Msg("the placeholder cannot start its workload in place"))
 
 // disposeFailedPlaceholder gets placeholder ns/name (uid, when known),
 // whose restore failed, going again. Deleting it leaves its replacement to
@@ -124,6 +125,7 @@ func (a *Agent) disposeFailedPlaceholderIn(ctx context.Context, ns, name string,
 		}
 		log.WithError(cerr).Error("CRIU auto-restore failed in a pod nothing would recreate, and it cannot start cold in place; deleting it")
 	}
+	a.placeholderDeleted(ctx, pod, "a placeholder's restore failed and it could not start cold in place", log)
 	if err := a.deletePodRetrying(ctx, ns, name, pod.UID); err != nil {
 		log.WithError(err).Error("CRIU auto-restore: could not delete the failed pod")
 		return false
@@ -174,7 +176,7 @@ func (a *Agent) coldStartInPlace(ctx context.Context, pod *corev1.Pod, container
 	if err := syscall.Kill(pid, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
 		return fmt.Errorf("restart the placeholder container (pid %d): %w", pid, err)
 	}
-	if err := a.setRestoredConditionReason(ctx, pod.Namespace, pod.Name, "ColdStarted",
+	if err := a.setRestoredConditionReason(ctx, pod.Namespace, pod.Name, pod.UID, "ColdStarted",
 		"the restore failed; the workload started cold in place and its own readiness probe decides"); err != nil {
 		log.WithError(err).Warn("cold start: cannot set the pod's restored condition yet; the agent sets it on the pod's next event")
 	}

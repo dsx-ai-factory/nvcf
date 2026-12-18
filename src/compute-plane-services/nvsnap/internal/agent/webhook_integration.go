@@ -69,8 +69,6 @@ type WebhookConfig struct {
 	// freeze is held out of service until its capture is settled
 	// (capture_hold.go).
 	CaptureHold bool
-	// GPUShareIBV is webhook.Mutator.GPUShareIBVByDefault.
-	GPUShareIBV bool
 	// NIXLPause is webhook.Mutator.NIXLPause: the cluster honors the
 	// nvsnap.io/nixl-pause annotation (gpushare_nixl.go).
 	NIXLPause bool
@@ -231,9 +229,6 @@ func (a *Agent) startWebhook(ctx context.Context, cfg WebhookConfig, backend che
 		// On a CRIU cluster every GPU pod runs under the gpushare library,
 		// which keeps GPU memory out of the CRIU image.
 		GPUShareByDefault: criuIsDefault(),
-		// NCCL in pods under the library takes its verbs from the bundled
-		// library, which releases its RDMA state around a capture.
-		GPUShareIBVByDefault: cfg.GPUShareIBV,
 		// Pods annotated nvsnap.io/nixl-pause get the env nixl-pause
 		// needs, where the cluster enables it.
 		NIXLPause: cfg.NIXLPause,
@@ -268,24 +263,11 @@ func (a *Agent) startWebhook(ctx context.Context, cfg WebhookConfig, backend che
 	if a.kubeClient != nil {
 		mut.Kube = a.kubeClient
 	}
-	if a.kubeClient != nil {
-		// A checkpoint that failed to restore starts its next pods fresh.
-		mut.CRIURestoreBlocked = a.criuRestorer().Blocked
-		// An explicit CRIU restore admits only captures of the pod's scope.
-		mut.CRIUScope = a.criuGroupScope
-		// A rootfs or cachedir restore admits only captures of the pod's
-		// tenant.
-		mut.SameTenant = a.sameRestoreTenant
-		if criuIsDefault() {
-			// Helm instances restore from their group captures.
-			mut.CRIUGroups = a.lookupCRIUGroupFor
-			// A configuration CRIU cannot serve falls back to the caches.
-			mut.CRIUFallback = a.criuFallbackFor
-			mut.CRIUGroupAdmits = a.criuGroupAdmits
-			mut.CRIUCompanionAdmits = a.criuCompanionAdmits
-			mut.CRIUCompanionSlot = a.claimCompanionSlot
-			a.specCacheURI = mut.SpecCacheURI
-		}
+	a.wireCRIUAdmission(mut)
+	// Namespace capture v2 (agent.namespaceCapture): function namespaces
+	// are admitted by their restore sessions (ns_capture.go).
+	if criuIsDefault() {
+		mut.NamespaceCapture = a.namespaceCaptureAdmission()
 	}
 	handler := &webhook.Handler{
 		Mutator: mut,
@@ -309,6 +291,32 @@ func (a *Agent) startWebhook(ctx context.Context, cfg WebhookConfig, backend che
 		}
 	}()
 	return nil
+}
+
+// wireCRIUAdmission gives the webhook the agent's CRIU lookups: blocked
+// checkpoints, scopes, group captures and the fallback to the caches.
+func (a *Agent) wireCRIUAdmission(mut *webhook.Mutator) {
+	if a.kubeClient != nil {
+		// A checkpoint that failed to restore starts its next pods fresh.
+		mut.CRIURestoreBlocked = a.criuRestorer().Blocked
+		// An explicit CRIU restore admits only captures of the pod's scope.
+		mut.CRIUScope = a.criuGroupScope
+		// A rootfs or cachedir restore admits only captures of the pod's
+		// tenant.
+		mut.SameTenant = a.sameRestoreTenant
+		if criuIsDefault() {
+			// Helm instances restore from their group captures.
+			mut.CRIUGroups = a.lookupCRIUGroupFor
+			// A configuration CRIU cannot serve falls back to the caches.
+			mut.CRIUFallback = a.criuFallbackFor
+			// A GPU pod namespace capture admits cold gets the cachedir.
+			mut.CachedirSeed = a.cachedirSeedFor
+			mut.CRIUGroupAdmits = a.criuGroupAdmits
+			mut.CRIUCompanionAdmits = a.criuCompanionAdmits
+			mut.CRIUCompanionSlot = a.claimCompanionSlot
+			a.specCacheURI = mut.SpecCacheURI
+		}
+	}
 }
 
 // modelViewMinter is the webhook's view minter; nil (a nil interface)

@@ -36,6 +36,7 @@ Run: python3 -I tests/gpushare/host/test_rdma_nccl.py
 (CUDA_INC names the directory with cuda.h; default /usr/local/cuda/include.)
 """
 
+import errno
 import os
 import selectors
 import shutil
@@ -58,6 +59,23 @@ CUresult cuDevicePrimaryCtxRelease(int d) { (void)d; return 0; }
 CUresult cuCtxPushCurrent(void *c) { (void)c; return 0; }
 CUresult cuCtxPopCurrent(void **c) { *c = (void *)1; return 0; }
 CUresult cuCtxSynchronize(void) { return 0; }
+/* Called by "release" only, once the memory is gone (log_left_to_driver):
+ * with OPEN_IN_RELEASE set, an RDMA file is opened then, once. */
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+CUresult cuDeviceGetDefaultMemPool(void **p, int d)
+{
+    static int done;
+    char f[512];
+    (void)d;
+    *p = 0;
+    if (getenv("OPEN_IN_RELEASE") && !done++) {
+        snprintf(f, sizeof(f), "%s/uverbs0", getenv("IBDIR"));
+        if (open(f, O_RDONLY) < 0) abort();
+    }
+    return 1;
+}
 """
 
 # A fake libnvsnap_ibv: at load it opens IBDIR/uverbs0 and maps it, and
@@ -65,6 +83,8 @@ CUresult cuCtxSynchronize(void) { return 0; }
 # closes them and "restore" opens them again. -DOLD leaves out
 # nvsnap_ibv_fds (a library from before it).
 SHIM = r"""
+#define _GNU_SOURCE
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -75,6 +95,14 @@ SHIM = r"""
 static int fd0 = -1, ev0 = -1;
 static void *map0;
 
+/* As libnvsnap_ibv: each context file is handed to gpushare's keeper when
+ * it opens, and dropped when it closes (if gpushare is there). */
+static void keep(int fd, int open)
+{
+    void (*h)(int, int) = (void (*)(int, int))dlsym(RTLD_DEFAULT, "nvsnap_gpushare_rdma_fd");
+    if (h && fd >= 0) h(fd, open);
+}
+
 static void up(void)
 {
     char p[512];
@@ -82,14 +110,28 @@ static void up(void)
     fd0 = open(p, O_RDWR | O_CLOEXEC);
     map0 = fd0 < 0 ? MAP_FAILED : mmap(NULL, 4096, PROT_READ, MAP_SHARED, fd0, 0);
     ev0 = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC);
+    keep(fd0, 1);
+    keep(ev0, 1);
 }
-__attribute__((constructor)) static void init(void) { up(); }
+/* LATE: NCCL has no context yet when the scan's first look at its list
+ * comes; it opens its first one (device file, mapping, event file) during
+ * the scan, after that look. */
+__attribute__((constructor)) static void init(void) { if (!getenv("LATE")) up(); }
 
-int nvsnap_ibv_fence(char *r, size_t n) { snprintf(r, n, "ok"); return 0; }
+/* FENCE_REFUSE: the fence refuses with that reply (a context it could not
+ * record, say: "err not capturable: shim_oom ..."). */
+int nvsnap_ibv_fence(char *r, size_t n)
+{
+    const char *e = getenv("FENCE_REFUSE");
+    snprintf(r, n, "%s", e ? e : "ok");
+    return e ? -1 : 0;
+}
 int nvsnap_ibv_suspend(char *r, size_t n)
 {
     if (getenv("REFUSE")) { snprintf(r, n, "err refused"); return -1; }
     if (map0 != MAP_FAILED) munmap(map0, 4096);
+    keep(fd0, 0);
+    keep(ev0, 0);
     if (fd0 >= 0) close(fd0);
     if (ev0 >= 0) close(ev0);
     fd0 = ev0 = -1;
@@ -98,7 +140,16 @@ int nvsnap_ibv_suspend(char *r, size_t n)
     return 0;
 }
 int nvsnap_ibv_restore(char *r, size_t n) { if (fd0 < 0) up(); snprintf(r, n, "ok"); return 0; }
-int nvsnap_ibv_map(FILE *fp) { (void)fp; return 0; }
+int nvsnap_ibv_map(FILE *fp)
+{
+    if (getenv("MAP_WRITE_ERROR")) {
+        /* An unbuffered write to /dev/full fails, but fclose succeeds. */
+        setvbuf(fp, NULL, _IONBF, 0);
+        fputs("ibvp:row\n", fp);
+        return 1;
+    }
+    return getenv("MAP_RC") ? atoi(getenv("MAP_RC")) : 0;
+}
 int nvsnap_ibv_connect(const char *p, char *r, size_t n) { (void)p; snprintf(r, n, "ok"); return 0; }
 int shim_opens;  /* nvsnap_ibv_open calls */
 void nvsnap_ibv_open(void) { shim_opens++; }
@@ -114,7 +165,8 @@ int nvsnap_ibv_doom_if_fenced(void) { shim_doom_calls++; return 1; }
 #ifndef OLD
 int nvsnap_ibv_fds(int *fds, int max)
 {
-    static int calls;
+    static int calls, late;
+    if (getenv("LATE") && !late++) { up(); return 0; }  /* the list as it was before the open */
     /* FLIP: every other call finds no device, as if NCCL had just closed
      * one, and its number might have gone to another user. */
     if (fd0 < 0 || (getenv("FLIP") && calls++ % 2)) return 0;
@@ -135,8 +187,53 @@ int nvsnap_ibv_fds(int *fds, int max)
 #   noshim      no libnvsnap_ibv; a file open as in "owned"
 # then prints the pause's count (pause_open, pause_mapped).
 PROBE = r"""
+#define _GNU_SOURCE
+#include <stdlib.h>
+#include <stdio.h>
+#include <sys/wait.h>
+static int fail_line, fail_ref;
+static ssize_t probe_line(char **s, size_t *n, FILE *fp);
+static void *probe_alloc(void *p, size_t n);
+#define getline probe_line
+#define realloc probe_alloc
 #include "gpushare.c"
+#undef getline
+#undef realloc
+
+static ssize_t probe_line(char **s, size_t *n, FILE *fp)
+{
+    if (fail_line && !--fail_line) { errno = ENOMEM; return -1; }  /* no stream error */
+    return getline(s, n, fp);
+}
+static void *probe_alloc(void *p, size_t n)
+{
+    if (fail_ref && n == 16 * sizeof(struct rref) && p == rrefs) { errno = ENOMEM; return NULL; }
+    return realloc(p, n);
+}
+static int ipc_count;
+static CUresult fake_ipc(CUdeviceptr *out, CUipcMemHandle hd, unsigned flags)
+{
+    (void)out; (void)hd; (void)flags;
+    ipc_count = mgate.inflight;
+    return CUDA_ERROR_INVALID_HANDLE;
+}
+#include <linux/filter.h>
+#include <linux/seccomp.h>
 #include <sys/timerfd.h>
+
+/* kcmp fails with EPERM from now on, in every thread. */
+static int deny_kcmp(void)
+{
+    struct sock_filter f[] = {
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_kcmp, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+    };
+    struct sock_fprog p = { 4, f };
+    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)) return -1;
+    return (int)syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_TSYNC, &p);
+}
 
 static int closed_gate(struct gate *g) { return __atomic_load_n(&g->closed, __ATOMIC_SEQ_CST); }
 /* "release" from another thread than the one holding the state lock. */
@@ -151,10 +248,143 @@ static void open_map(const char *dev, int keep)
     if (!keep) close(fd);
 }
 
+/* What CRIU cannot dump, counted from procfs apart from the library's own
+ * scan: files under IBDIR, and mappings of them. */
+static void procfs_blockers(int *fds, int *maps)
+{
+    char p[600], l[512], d[512];
+    snprintf(d, sizeof(d), "%s/", getenv("IBDIR"));
+    *fds = *maps = 0;
+    DIR *dir = opendir("/proc/self/fd");
+    for (struct dirent *e; dir && (e = readdir(dir));) {
+        snprintf(p, sizeof(p), "/proc/self/fd/%s", e->d_name);
+        ssize_t k = readlink(p, l, sizeof(l) - 1);
+        if (k > 0 && (l[k] = 0, !strncmp(l, d, strlen(d)))) (*fds)++;
+    }
+    if (dir) closedir(dir);
+    FILE *f = fopen("/proc/self/maps", "r");
+    while (f && fgets(p, sizeof(p), f)) *maps += strstr(p, d) != NULL;
+    if (f) fclose(f);
+}
+
+/* FENCE: an RDMA file of the app's open (open), a mapping of NCCL's
+ * device left with its file closed (map), either made between quiesce and
+ * release (lateopen, latemap), or a regular file opened before and between
+ * them (plain). */
+/* privateopen, lateprivate: a thread with a file table of its own
+ * (unshare(CLONE_FILES)) opens uverbs0 there and stays. */
+static volatile int private_up;
+static void *private_main(void *x)
+{
+    char p[512];
+    snprintf(p, sizeof(p), "%s/uverbs0", getenv("IBDIR"));
+    __atomic_store_n(&private_up, !unshare(CLONE_FILES) && open(p, O_RDWR) >= 0 ? 1 : -1, __ATOMIC_SEQ_CST);
+    for (;;) pause();
+    return x;
+}
+
+static void fence_step(const char *s, int late)
+{
+    char p[512];
+    if (!strcmp(s, late ? "lateprivate" : "privateopen")) {
+        pthread_t t;
+        if (pthread_create(&t, NULL, private_main, NULL)) exit(8);
+        while (!__atomic_load_n(&private_up, __ATOMIC_SEQ_CST)) usleep(1000);
+        if (private_up < 0) exit(8);
+    }
+    if (!strcmp(s, late ? "lateopen" : "open")) {
+        snprintf(p, sizeof(p), "%s/uverbs0", getenv("IBDIR"));
+        if (open(p, O_RDWR) < 0) exit(8);
+    }
+    if (!strcmp(s, late ? "latemap" : "map")) open_map("uverbs0", 0);
+    if (!strcmp(s, "plain") && open(getenv("PLAIN"), O_RDONLY) < 0) exit(9);
+}
+
 int main(int argc, char **argv)
 {
     const char *c = argc > 2 ? argv[1] : "";
-    if (strcmp(c, "noshim") && !dlopen(argv[2], RTLD_NOW | RTLD_LOCAL)) { puts(dlerror()); return 3; }
+    if (getenv("DENY_KCMP") && !strcmp(getenv("DENY_KCMP"), "start") && deny_kcmp()) return 3;
+    if (strcmp(c, "noshim") && strcmp(c, "oom") && !dlopen(argv[2], RTLD_NOW | RTLD_LOCAL)) { puts(dlerror()); return 3; }
+    if (getenv("DENY_KCMP") && !strcmp(getenv("DENY_KCMP"), "late") && deny_kcmp()) return 3;
+    if (!strcmp(c, "publish")) {
+        char rep[512] = "";
+        do_fabmap(rep, sizeof(rep), getenv("MAP"));
+        printf("err=%d oom=%d conflict=%d\n", !strncmp(rep, "err ", 4),
+               strstr(rep, "out of memory") != NULL, strstr(rep, "no single address") != NULL);
+        return 0;
+    }
+    if (!strcmp(c, "partial")) {
+        char rep[512] = "";
+        fail_line = 2;
+        int r = read_fabmap(getenv("MAP"), rep, sizeof(rep));
+        printf("failed=%d retained=%d\n", r < 0, n_fmap);
+        return 0;
+    }
+    if (!strcmp(c, "ipc")) {
+        CUipcMemHandle hd = {0};
+        CUdeviceptr va;
+        r_ipc_open = fake_ipc;
+        w_ipc_open(&va, hd, 0);
+        printf("in_driver=%d left=%d\n", ipc_count, mgate.inflight);
+        return 0;
+    }
+    if (!strcmp(c, "child")) {
+        ucx_dev_live = 1;
+        ucx_dev_record(&mu, NULL);
+        pthread_mutex_lock(&ucx_dev_mu);
+        pid_t pid = fork();
+        if (pid == 0) {
+            shim_image();
+            _exit(!!(pthread_mutex_trylock(&ucx_dev_mu) || n_ucx_dev_tab || ucx_dev_live || ucx_dev_made));
+        }
+        pthread_mutex_unlock(&ucx_dev_mu);
+        int status;
+        if (pid < 0 || waitpid(pid, &status, 0) != pid) return 4;
+        printf("clean=%d parent=%d\n", status == 0, ucx_dev_live);
+        return 0;
+    }
+    if (!strcmp(c, "oom")) {
+        int fd = open("/dev/null", O_RDONLY);
+        if (fd < 0) return 5;
+        fail_ref = 1;
+        nvsnap_gpushare_rdma_fd(fd, 1);
+        nvsnap_gpushare_rdma_fd(fd, 0);
+        slock(&klmu);
+        printf("kept=%d marked=%d live=%d\n", n_krefs, untracked, fcntl(fd, F_GETFD) >= 0);
+        pthread_mutex_unlock(&klmu);
+        close(fd);
+        return 0;
+    }
+    if (!strcmp(c, "fence")) {
+        char rep[GPUSHARE_REPLY_MAX];
+        int fo, fm;
+        fence_step(getenv("FENCE"), 0);
+        do_quiesce(rep, sizeof(rep));
+        int q = !strcmp(rep, "ok quiesced");
+        if (!q) fprintf(stderr, "quiesce: %s\n", rep);
+        int rel = -1;
+        if (q) {
+            fence_step(getenv("FENCE"), 1);
+            do_release(rep, sizeof(rep), NULL);
+            rel = !strncmp(rep, "ok", 2);
+            fprintf(stderr, "release: %s\n", rep);
+        }
+        procfs_blockers(&fo, &fm);
+        printf("quiesce_ok=%d release_ok=%d release_rdma=%d doomed=%d procfs_open=%d procfs_mapped=%d\n", q, rel,
+               rel == 0 && !!strstr(rep, " RDMA device file(s) open, "), ibv_doomed_here, fo, fm);
+        return 0;
+    }
+    if (!strcmp(c, "reused")) {
+        /* NCCL's command file is closed, and another RDMA file (another
+         * device) now has its number. */
+        int (*fds)(int *, int) = (int (*)(int *, int))dlsym(dlopen(argv[2], RTLD_NOW | RTLD_NOLOAD), "nvsnap_ibv_fds");
+        int own[2], n = fds ? fds(own, 2) : 0;
+        char p[512];
+        snprintf(p, sizeof(p), "%s/uverbs1", getenv("IBDIR"));
+        int other = open(p, O_RDWR);
+        if (n < 1 || other < 0 || dup2(other, own[0]) != own[0]) return 4;
+        close(other);
+    }
     if (!strcmp(c, "refused")) {
         /* Quiesce (unless UNFENCED), then a release whose NCCL verbs
          * refuse (REFUSE), or that finds the state lock busy (BUSY), then
@@ -169,6 +399,7 @@ int main(int argc, char **argv)
         } else {
             hold_launches();
         }
+        if (getenv("DEVX")) devx_creating = 1;
         pthread_t locker;
         if (getenv("BUSY")) {
             pthread_mutex_lock(&mu);  /* another thread's: the release cannot take it */
@@ -200,6 +431,20 @@ int main(int argc, char **argv)
                q, rel, refused, closed_gate(&lgate), closed_gate(&mgate), *opens - o0, dooms ? *dooms : -1);
         return 0;
     }
+    if (!strcmp(c, "eintr")) {  /* the fences' procfs reads under EINTR_SO */
+        int o, m;
+        if (getenv("EINTR_OPEN")) {  /* an RDMA file: the task walk compares it with the process table's */
+            char p[512];
+            snprintf(p, sizeof(p), "%s/uverbs0", getenv("IBDIR"));
+            if (open(p, O_RDWR) < 0) return 4;
+        }
+        char rep[GPUSHARE_REPLY_MAX] = "";
+        int scanned = rdma_files(&o, &m, NULL, 1) == 0;
+        int left = rdma_fence_frozen(rep, sizeof(rep));
+        printf("scanned=%d pause_open=%d frozen_left=%d frozen_unread=%d\n", scanned, scanned ? o : -1, left,
+               strstr(rep, "cannot read this process's open files") != NULL);
+        return 0;
+    }
     if (!strcmp(c, "noshim")) {
         char p[512];
         snprintf(p, sizeof(p), "%s/uverbs0", getenv("IBDIR"));
@@ -214,14 +459,16 @@ int main(int argc, char **argv)
     if (!strcmp(c, "samemap")) open_map("uverbs0", 0);
     if (!strcmp(c, "foreignev") && timerfd_create(CLOCK_MONOTONIC, 0) < 0) return 5;
     int o, m;
-    int scanned = rdma_files(&o, &m, 1) == 0;
+    int scanned = rdma_files(&o, &m, NULL, 1) == 0;
     printf("scanned=%d pause_open=%d pause_mapped=%d\n", scanned, o, m);
     char rep[GPUSHARE_REPLY_MAX];
     do_py(rep, sizeof(rep), mx_py, sizeof(mx_py), "mx", "pause", "");
-    printf("mx_pause_ok=%d\n", !strncmp(rep, "ok", 2));
+    printf("mx_pause_ok=%d mx_pause_busy=%d mx_pause_rdma=%d\n", !strncmp(rep, "ok", 2), !strncmp(rep, "err busy", 8),
+           strstr(rep, "RDMA device file(s) still open") != NULL);
     do_quiesce(rep, sizeof(rep));
     int q = !strcmp(rep, "ok quiesced");
-    printf("quiesce_ok=%d\n", q);
+    printf("quiesce_ok=%d quiesce_shim_oom=%d quiesce_busy=%d quiesce_rdma=%d\n", q, strstr(rep, "shim_oom") != NULL,
+           !strncmp(rep, "err busy", 8), strstr(rep, "RDMA device file(s) open") != NULL);
     /* After a quiesce, the paths that let the app run without a release. */
     int *opens = dlsym(RTLD_DEFAULT, "shim_opens");
     void *h = strcmp(c, "noshim") ? dlopen(argv[2], RTLD_NOW | RTLD_NOLOAD) : NULL;
@@ -235,6 +482,62 @@ int main(int argc, char **argv)
         printf("opens_at_hold=%d opens_at_open=%d\n", o1 - o0, *opens - o1);
     }
     return 0;
+}
+"""
+
+# Preloaded into the probe: readlinkat (EINTR_ON=readlinkat), or a read
+# of a maps file (EINTR_ON=maps), fails with EINTR every time, as a signal
+# storm would. Past 100000 such calls it aborts: a retry loop without a
+# bound fails the test instead of hanging it.
+EINTR_SO = r"""
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+static int eintr_calls;
+static ssize_t eintr(void)
+{
+    if (++eintr_calls > 100000) {
+        static const char m[] = "eintr.so: unbounded EINTR retry\n";
+        syscall(SYS_write, 2, m, sizeof(m) - 1);
+        abort();
+    }
+    errno = EINTR;
+    return -1;
+}
+ssize_t readlinkat(int d, const char *p, char *b, size_t n)
+{
+    const char *on = getenv("EINTR_ON");
+    if (on && !strcmp(on, "readlinkat")) return eintr();
+    if (on && !strcmp(on, "procfd")) {  /* only names read in the process's table, by a directory fd */
+        char q[64], l[256];
+        snprintf(q, sizeof(q), "/proc/self/fd/%d", d);
+        long k = syscall(SYS_readlinkat, AT_FDCWD, q, l, sizeof(l) - 1);
+        if (k > 3 && !memcmp(l + k - 3, "/fd", 3) && !memmem(l, (size_t)k, "/task/", 6)) return eintr();
+    }
+    return syscall(SYS_readlinkat, d, p, b, n);
+}
+ssize_t read(int fd, void *b, size_t n)
+{
+    const char *on = getenv("EINTR_ON");
+    if (on && !strcmp(on, "maps")) {
+        char p[64], l[256];
+        snprintf(p, sizeof(p), "/proc/self/fd/%d", fd);
+        long k = syscall(SYS_readlinkat, AT_FDCWD, p, l, sizeof(l) - 1);
+        if (k > 5 && !memcmp(l + k - 5, "/maps", 5)) return eintr();
+    }
+    return syscall(SYS_read, fd, b, n);
+}
+/* A fortified build (_FORTIFY_SOURCE) calls this for a read whose length
+ * is not a constant, as rdma_frozen_maps' is. */
+ssize_t __read_chk(int fd, void *b, size_t n, size_t buflen)
+{
+    if (n > buflen) abort();
+    return read(fd, b, n);
 }
 """
 
@@ -304,32 +607,38 @@ class RdmaNCCL(unittest.TestCase):
         def cc(*args):
             subprocess.run(["gcc", "-O2", "-Wall", "-Wextra", "-Werror", "-I", SRC, "-I", CUDA_INC,
                             *rdma_defines(cls.ib), *args], check=True)
-        for name, text in (("stub.c", STUB), ("shim.c", SHIM), ("probe.c", PROBE)):
+        for name, text in (("stub.c", STUB), ("shim.c", SHIM), ("probe.c", PROBE), ("eintr.c", EINTR_SO)):
             with open(os.path.join(t, name), "w") as f:
                 f.write(text)
         cc("-shared", "-fPIC", "-o", os.path.join(t, "libcuda.so.1"), os.path.join(t, "stub.c"))
+        cc("-shared", "-fPIC", "-o", os.path.join(t, "eintr.so"), os.path.join(t, "eintr.c"))
         for out, extra in (("libnvsnap_ibv.so", []), ("old/libnvsnap_ibv.so", ["-DOLD"]),
                            ("nodoom/libnvsnap_ibv.so", ["-DNODOOM"])):
             os.makedirs(os.path.dirname(os.path.join(t, out)), exist_ok=True)
             cc("-shared", "-fPIC", "-Wl,-soname,libnvsnap_ibv.so", *extra, "-o", os.path.join(t, out),
                os.path.join(t, "shim.c"))
-        cc("-Wno-unused-function", "-o", os.path.join(t, "probe"), os.path.join(t, "probe.c"),
+        cc("-Wno-unused-function", "-rdynamic", "-o", os.path.join(t, "probe"), os.path.join(t, "probe.c"),
            os.path.join(t, "libcuda.so.1"), "-Wl,-rpath," + t, "-ldl", "-lpthread")
         # A process whose files cannot be listed.
         cc("-Wno-unused-function", "-DGPUSHARE_PROC_SELF=\"%s/noproc\"" % t, "-o", os.path.join(t, "probe-noproc"),
            os.path.join(t, "probe.c"), os.path.join(t, "libcuda.so.1"), "-Wl,-rpath," + t, "-ldl", "-lpthread")
         # A process whose file table lists a file that cannot be looked at
         # (a regular file stands for it: readlink fails), and one whose
-        # table, "." and ".." included, reads cleanly.
+        # table, "." and ".." included, reads cleanly. Each has a task
+        # directory, as /proc does (the fence reads threads' own tables
+        # there); with no thread listed, the process table is all.
+        # A long root exercises the procfs path bounds in both RDMA and UCX.
+        proc = os.path.join(t, "proc-" + "x" * 64)
         for name, target in (("badproc", None), ("fakeproc", "/dev/null")):
-            fd = os.path.join(t, name, "fd")
+            fd = os.path.join(proc, name, "fd")
             os.makedirs(fd)
+            os.makedirs(os.path.join(proc, name, "task"))
             if target:
                 os.symlink(target, os.path.join(fd, "3"))
             else:
                 open(os.path.join(fd, "3"), "w").close()
-            open(os.path.join(t, name, "maps"), "w").close()
-            cc("-Wno-unused-function", "-DGPUSHARE_PROC_SELF=\"%s/%s\"" % (t, name), "-o",
+            open(os.path.join(proc, name, "maps"), "w").close()
+            cc("-Wno-unused-function", "-DGPUSHARE_PROC_SELF=\"%s/%s\"" % (proc, name), "-o",
                os.path.join(t, "probe-" + name), os.path.join(t, "probe.c"), os.path.join(t, "libcuda.so.1"),
                "-Wl,-rpath," + t, "-ldl", "-lpthread")
         cc("-fpatchable-function-entry=4", "-shared", "-fPIC", "-o", os.path.join(t, "libnvsnap_gpushare.so"),
@@ -347,6 +656,76 @@ class RdmaNCCL(unittest.TestCase):
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         return dict(kv.split("=", 1) for kv in p.stdout.split())
 
+    def fence(self, step):
+        return self.probe("fence", FENCE=step, PLAIN=os.path.join(self.tmp, "stub.c"))
+
+    # External review 2026-12-13 pm: release's last step is one procfs
+    # fence for every rank; checked here on an NCCL-only rank (the UCX and
+    # NCCL+UCX ranks: test_ucx_release.py, test_fence_*).
+    def test_fence_an_rdma_file_beside_nccls_refuses(self):
+        out = self.fence("open")
+        self.assertEqual((out["quiesce_ok"], out["procfs_open"]), ("0", "2"), out)  # its own and NCCL's
+
+    def test_fence_an_rdma_file_in_a_threads_own_file_table_refuses(self):
+        # External review 2026-12-14 (P2): quiesce's and release's fence
+        # read only the process's table; a thread with a table of its own
+        # (unshare(CLONE_FILES)) holding a verbs file passed them.
+        out = self.fence("privateopen")
+        self.assertEqual(out["quiesce_ok"], "0", out)
+        out = self.fence("lateprivate")  # opened between quiesce and release: release's fence
+        self.assertEqual((out["quiesce_ok"], out["release_ok"], out["release_rdma"]), ("1", "0", "1"), out)
+
+    def test_eintr_forever_ends_the_fences_procfs_reads_with_a_refusal(self):
+        # Sweep of the 2026-12-14 external review (bounded retries): the
+        # fences retried readlinkat, and the frozen fence a read of maps,
+        # for as long as EINTR came back. Under a persistent EINTR the
+        # control thread never answered. A bounded retry refuses instead:
+        # the files were not looked at.
+        out = self.probe("eintr", LD_PRELOAD=os.path.join(self.tmp, "eintr.so"), EINTR_ON="readlinkat")
+        self.assertEqual((out["scanned"], out["frozen_left"], out["frozen_unread"]), ("0", "1", "1"), out)
+        out = self.probe("eintr", LD_PRELOAD=os.path.join(self.tmp, "eintr.so"), EINTR_ON="maps")
+        self.assertEqual((out["frozen_left"], out["frozen_unread"]), ("1", "1"), out)
+        # The task walk's second read: the process table's entry at the
+        # same number. Unread, the thread's file is counted (not skipped).
+        out = self.probe("eintr", LD_PRELOAD=os.path.join(self.tmp, "eintr.so"), EINTR_ON="procfd", EINTR_OPEN="1")
+        self.assertEqual(out["scanned"], "1", out)
+        self.assertGreaterEqual(int(out["pause_open"]), 1, out)
+        self.assertEqual((out["frozen_left"], out["frozen_unread"]), ("1", "1"), out)
+
+    def test_fence_a_residual_mapping_of_nccls_device_refuses(self):
+        out = self.fence("map")
+        # NCCL's verbs are released: the process never runs again.
+        self.assertEqual((out["quiesce_ok"], out["release_ok"], out["release_rdma"], out["doomed"]),
+                         ("1", "0", "1", "1"), out)
+        self.assertEqual((out["procfs_open"], out["procfs_mapped"]), ("0", "1"), out)
+
+    def test_fence_a_residual_mapping_made_after_quiesce_refuses(self):
+        out = self.fence("latemap")
+        # NCCL's verbs are released: the process never runs again.
+        self.assertEqual((out["quiesce_ok"], out["release_ok"], out["release_rdma"], out["doomed"]),
+                         ("1", "0", "1", "1"), out)
+        self.assertEqual((out["procfs_open"], out["procfs_mapped"]), ("0", "1"), out)
+
+    def test_fence_a_late_open_refuses(self):
+        out = self.fence("lateopen")
+        # NCCL's verbs are released: the process never runs again.
+        self.assertEqual((out["quiesce_ok"], out["release_ok"], out["release_rdma"], out["doomed"]),
+                         ("1", "0", "1", "1"), out)
+        self.assertEqual((out["procfs_open"], out["procfs_mapped"]), ("1", "0"), out)
+
+    def test_fence_a_file_opened_while_the_memory_goes_refuses(self):
+        # The fence runs again as the release's last step.
+        out = self.probe("fence", FENCE="none", OPEN_IN_RELEASE="1")
+        # NCCL's verbs are released: the process never runs again.
+        self.assertEqual((out["quiesce_ok"], out["release_ok"], out["release_rdma"], out["doomed"]),
+                         ("1", "0", "1", "1"), out)
+        self.assertEqual((out["procfs_open"], out["procfs_mapped"]), ("1", "0"), out)
+
+    def test_fence_regular_files_do_not_refuse(self):
+        out = self.fence("plain")
+        self.assertEqual((out["quiesce_ok"], out["release_ok"], out["doomed"]), ("1", "1", "0"), out)
+        self.assertEqual((out["procfs_open"], out["procfs_mapped"]), ("0", "0"), out)
+
     def test_nccls_own_are_left_to_release(self):
         out = self.probe("owned")
         self.assertEqual((out["pause_open"], out["pause_mapped"]), ("0", "0"), out)
@@ -357,6 +736,14 @@ class RdmaNCCL(unittest.TestCase):
                          ("owned", {"FLIP": "1"})):
             out = self.probe(case, **kw)
             self.assertEqual(out["quiesce_ok"], "0", "%s %s: quiesce passed with RDMA left: %s" % (case, kw, out))
+
+    def test_quiesce_answers_the_verbs_fence_refusal(self):
+        # The verbs library refuses at the fence (shim_oom: an object it
+        # could not record): quiesce must ask it, and pass the refusal on.
+        out = self.probe("owned", FENCE_REFUSE="err not capturable: shim_oom (out of memory recording NCCL's verbs objects)")
+        self.assertEqual((out["quiesce_ok"], out["quiesce_shim_oom"]), ("0", "1"), out)
+        # Not "busy", which the tool retries until its deadline: it refuses for good.
+        self.assertEqual(out["quiesce_busy"], "0", out)
 
     def test_unreadable_files_fail_the_pause_and_quiesce(self):
         out = self.probe("owned", prog="probe-noproc")
@@ -377,6 +764,38 @@ class RdmaNCCL(unittest.TestCase):
         self.assertEqual(out["quiesce_ok"], "1", out)
         self.assertEqual(out["opens_at_hold"], "1", "a hold after a quiesce left NCCL's verbs calls held")
         self.assertEqual(out["opens_at_open"], "1", "opening the gates after a quiesce left NCCL's verbs calls held")
+
+    def test_fabmap_remembers_an_earlier_write_failure(self):
+        out = self.probe("publish", MAP="/dev/full", MAP_WRITE_ERROR="1")
+        self.assertEqual(out, {"err": "1", "oom": "0", "conflict": "0"})
+
+    def test_fabmap_refuses_oom_and_distinguishes_conflicting_addresses(self):
+        with tempfile.NamedTemporaryFile() as f:
+            for rc in (-errno.ENOMEM, -1, 0):
+                with self.subTest(rc=rc):
+                    out = self.probe("publish", MAP=f.name, MAP_RC=str(rc))
+                    self.assertEqual(out, {"err": str(int(rc < 0)), "oom": str(int(rc == -errno.ENOMEM)),
+                                           "conflict": str(int(rc == -1))})
+
+    def test_release_refused_by_devx_after_the_fence_never_runs_again(self):
+        out = self.probe("refused", DEVX="1")
+        self.assertEqual((out["quiesce_ok"], out["release_ok"], out["doom_calls"], out["refused"]),
+                         ("1", "0", "1", "7"), out)
+
+    def test_a_short_exchange_discards_even_the_first_row(self):
+        with tempfile.NamedTemporaryFile(mode="w") as f:
+            f.write(("0" * 128 + " " + "1" * 128 + "\n") * 2)
+            f.flush()
+            self.assertEqual(self.probe("partial", MAP=f.name), {"failed": "1", "retained": "0"})
+
+    def test_a_fork_clears_the_ucx_list_lock_and_records(self):
+        self.assertEqual(self.probe("child"), {"clean": "1", "parent": "1"})
+
+    def test_a_failed_record_drops_the_keepers_copy(self):
+        self.assertEqual(self.probe("oom"), {"kept": "0", "marked": "1", "live": "1"})
+
+    def test_a_failed_ipc_open_runs_inside_the_memory_gate(self):
+        self.assertEqual(self.probe("ipc"), {"in_driver": "1", "left": "0"})
 
     def test_release_refused_after_the_fence_never_runs_again(self):
         out = self.probe("refused", REFUSE="1")
@@ -409,6 +828,25 @@ class RdmaNCCL(unittest.TestCase):
         self.assertEqual((out["quiesce_ok"], out["release_ok"], out["refused"]), ("1", "0", "0"), out)
         self.assertEqual((out["launch_closed"], out["memory_closed"]), ("0", "0"), out)
 
+    def test_t6_nccls_number_reused_by_another_rdma_file_counts(self):
+        # Invariant 9 (T6): the number is NCCL's, the file is not.
+        out = self.probe("reused")
+        self.assertEqual((out["scanned"], out["pause_open"]), ("1", "1"), out)
+        self.assertEqual(out["quiesce_ok"], "0", out)
+
+    def test_t7_with_kcmp_denied_from_the_start_nccls_numbers_are_left_out(self):
+        # Invariant 9 (T7): as before the keeper (no new refusal); only its
+        # own files open: passes.
+        out = self.probe("owned", DENY_KCMP="start")
+        self.assertEqual((out["scanned"], out["pause_open"], out["quiesce_ok"]), ("1", "0", "1"), out)
+        out = self.probe("reused", DENY_KCMP="start")
+        self.assertEqual(out["pause_open"], "0", out)
+
+    def test_t7b_kcmp_denied_after_it_worked_counts_nccls_files(self):
+        # Invariant 9 (T7b): unproven, so counted: the quiesce refuses.
+        out = self.probe("owned", DENY_KCMP="late")
+        self.assertEqual((out["pause_open"], out["quiesce_ok"]), ("2", "0"), out)
+
     def test_another_file_on_nccls_device_counts(self):
         out = self.probe("foreignfd")
         self.assertEqual((out["pause_open"], out["pause_mapped"]), ("1", "0"), out)
@@ -424,6 +862,39 @@ class RdmaNCCL(unittest.TestCase):
     def test_a_list_that_changes_during_the_check_leaves_nothing_out(self):
         out = self.probe("owned", FLIP="1")
         self.assertEqual((out["pause_open"], out["pause_mapped"]), ("2", "1"), out)
+
+    def test_a_list_that_changes_during_the_quiesce_is_busy_not_named(self):
+        # NCCL opening or closing a device while "quiesce" scans: the
+        # count of every file is no finding about what the code holds,
+        # only a moment's. The quiesce refuses busy (the tool tries again,
+        # the agent reads it transient), never with the named RDMA reply
+        # the agent reads as structural.
+        out = self.probe("owned", FLIP="1")
+        self.assertEqual((out["quiesce_ok"], out["quiesce_busy"], out["quiesce_rdma"]), ("0", "1", "0"), out)
+        out = self.probe("foreignfd")
+        self.assertEqual((out["quiesce_ok"], out["quiesce_busy"], out["quiesce_rdma"]), ("0", "0", "1"), out)
+
+    def test_a_list_that_changes_during_the_pause_check_is_busy_not_named(self):
+        # Review: the pause's check of the process's files read the count
+        # of a scan that never held still as RDMA held, and failed the
+        # pause with the named reply. As quiesce: busy, never named.
+        out = self.probe("owned", FLIP="1")
+        self.assertEqual((out["mx_pause_ok"], out["mx_pause_busy"], out["mx_pause_rdma"]), ("0", "1", "0"), out)
+        out = self.probe("foreignfd")
+        self.assertEqual((out["mx_pause_ok"], out["mx_pause_busy"], out["mx_pause_rdma"]), ("0", "0", "1"), out)
+
+    def test_nccls_first_context_opened_during_the_scan_is_not_foreign(self):
+        # NCCL had no RDMA when the scan first looked at its list, and
+        # opened its first context (a device file, its mapping, an event
+        # file) during the scan. An empty first look is no reason not to
+        # look again: the list changed, so the scan is taken again until
+        # the list holds still, and NCCL's files are left out. Counted as
+        # another user's, they made the quiesce refuse with the named RDMA
+        # reply, which the agent records as a property of the workload.
+        out = self.probe("owned", LATE="1")
+        self.assertEqual((out["scanned"], out["pause_open"], out["pause_mapped"]), ("1", "0", "0"),
+                         "NCCL's first context, opened during the scan, was counted as another user's: %s" % out)
+        self.assertEqual((out["quiesce_ok"], out["quiesce_rdma"]), ("1", "0"), out)
 
     def test_a_mapping_of_nccls_device_without_its_file_is_not_seen(self):
         # rdma-core unmaps at close, so another user leaves none; if one is

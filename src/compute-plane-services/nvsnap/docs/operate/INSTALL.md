@@ -19,6 +19,10 @@ is described in [ARCHITECTURE.md](../ARCHITECTURE.md#1-what-nvsnap-is-and-what-a
   - [Verify](#verify)
 - [Choose how nvsnap behaves](#choose-how-nvsnap-behaves)
 - [Turning nvsnap off for some or all pods](#turning-nvsnap-off-for-some-or-all-pods)
+- [Node data paths](#node-data-paths)
+  - [Before choosing agent.dataRoot (required, per cluster)](#before-choosing-agentdataroot-required-per-cluster)
+  - [Guards](#guards)
+  - [Moving data](#moving-data)
 - [Upgrade](#upgrade)
 - [Uninstall](#uninstall)
 - [Troubleshooting](#troubleshooting)
@@ -36,8 +40,8 @@ is described in [ARCHITECTURE.md](../ARCHITECTURE.md#1-what-nvsnap-is-and-what-a
 | Kubernetes and Helm 3 | The chart and its subcharts |
 | GPU nodes labelled `nvidia.com/gpu.present=true` (GPU Operator), `cloud.google.com/gke-gpu=true` (GKE) or `feature.node.kubernetes.io/pci-10de.present=true` (Node Feature Discovery) | The agent DaemonSet's node affinity (`agent.nodeAffinity`) |
 | An NVIDIA driver with the CUDA checkpoint driver API (`cuCheckpointProcess*`); for `criu`, major 610 or later and the same major on every GPU node, else every GPU pod gets the cachedir fallback (`agent.criuMinDriverMajor`; `clusterDriver.Gate`, `internal/agent/driver_gate.go`) | CRIU capture checkpoints GPU state through it |
-| containerd (default) or CRI-O | The agent talks to the runtime's socket (`agent.hostPaths.containerdSock`) and reads its storage directory (`agent.hostPaths.containerdStorage`); `agent.runtime` is informational |
-| cgroup v2 | Process discovery and freezing |
+| containerd (default) or CRI-O | The agent talks to the runtime's socket (`agent.hostPaths.containerdSock`) and reads its storage directory (`agent.hostPaths.containerdStorage`); `agent.runtime` is informational. On CRI-O set those two ([deploy/helm/examples/values-crio.yaml](../../deploy/helm/examples/values-crio.yaml)); nvsnap's data goes under `agent.dataRoot` ([Node data paths](#node-data-paths)) |
+| cgroup v2 | Process discovery and freezing. The agent reads other containers' cgroups as the host's cgroup namespace sees them (it runs privileged with `hostPID`), also when its own container has a private cgroup namespace |
 | Credentials for the image registry (`nvsnap.imageRegistry`) | Every nvsnap image is pulled from it |
 
 The chart installs cert-manager and the NVIDIA GPU Operator as subcharts by
@@ -69,8 +73,12 @@ From a checkout of the repository:
 
 ```bash
 helm dependency build deploy/helm/nvsnap
-helm install nvsnap deploy/helm/nvsnap --namespace nvsnap-system
+helm install nvsnap deploy/helm/nvsnap --namespace nvsnap-system \
+  --set agent.dataRoot=<directory on the nodes>
 ```
+
+`agent.dataRoot` has no default: choose it from the nodes' disks first
+([Node data paths](#node-data-paths)).
 
 `scripts/install-nvsnap.sh` runs the same steps (it creates the pull secret
 from `$NGC_API_KEY` or your `docker login nvcr.io` credentials, and passes
@@ -93,7 +101,7 @@ pod is prepared for capture or restore, and every pod starts cold.
 | Value | Default | What it decides |
 |---|---|---|
 | `agent.captureMethod` | `cachedir` | `cachedir` captures caches and the model, of pods labelled `nvsnap.io/capture: "true"` (or picked by the election); `criu` captures the processes ([ARCHITECTURE.md §2](../ARCHITECTURE.md#2-the-two-capture-methods-and-how-one-is-chosen)) |
-| `agent.image.tag` | `v0.2.70-rminject1` | The agent build. Older than every build in [BENCHMARKS.md](../BENCHMARKS.md) and [SUPPORT.md](../SUPPORT.md), which used pre-release `v0.2.75` to `v0.2.92` builds |
+| `agent.image.tag` | `v0.2.70-rminject1` | The agent build. Older than every build in [BENCHMARKS.md](../BENCHMARKS.md) and [SUPPORT.md](../SUPPORT.md), which used pre-release `v0.2.75` to `v0.2.92` builds. The chart passes `--tool-log-dir` (and `--rails-jobs-dir` with rails on), which the default build does not have: set a build that has them, or the agent exits at start on every node |
 | `agent.criuCaptureOptIn` | `[]` | Under `criu`, which multi-pod instances are captured, by pod label (for example `function-id`); an entry without `values` opts in every pod carrying the label |
 | `webhook.injectScope` | `all` | `all` namespaces not labelled `nvsnap.io/inject=false`, or `optIn`: only namespaces labelled `nvsnap.io/inject=true` |
 | `agent.modelVolume.enabled` | `false` | One model volume per model artifact and tenant |
@@ -111,14 +119,253 @@ pod is prepared for capture or restore, and every pod starts cold.
 - `agent.modelVolume.enabled` and `agent.election.enabled` turn off only
   their own mechanism.
 
+## Node data paths
+
+All nvsnap host data lives under `agent.dataRoot`, which the operator sets;
+the chart refuses to render without it, so no install or upgrade moves a
+cluster's bulk data by itself:
+
+| Data | Path | Override (empty derives it) |
+|---|---|---|
+| Checkpoints, and the gpushare stores of running pods (`gpushare-pods/`) | `<dataRoot>/checkpoints` | `agent.hostPaths.checkpoints` |
+| Captured caches | `<dataRoot>/cache` | `agent.hostPaths.nvsnapCache` |
+| Staging | `<dataRoot>/staging` | `agent.hostPaths.nvsnapStaging` |
+| Restore overlays | `<dataRoot>/overlays` | `agent.hostPaths.nvsnapOverlays` |
+| Model volume binds (`agent.modelVolume`) | `<dataRoot>/models` | `agent.hostPaths.nvsnapModels` |
+| Node model cache (`agent.nodeModelCache`) | `<dataRoot>/model-cache` | `agent.nodeModelCache.root` |
+| Tool logs: a failed tool's output, on the node only ([Reading a tool log](RUNBOOK.md#reading-a-tool-log)) | `<dataRoot>/tool-logs` | `agent.hostPaths.toolLogs` |
+| Rails jobs (`agent.rails`): what rails fetches print, on the node only | `<dataRoot>/rails-jobs` | `agent.hostPaths.railsJobs` |
+
+When every override is set, `agent.dataRoot` is not needed. A release that
+set every path before the tool log directory existed, and no
+`agent.dataRoot`, sets `agent.hostPaths.toolLogs` on upgrade: the render
+asks for `agent.dataRoot` otherwise. The chart refuses a tool log path that
+contains, or lies under, any host directory served off the node or mounted
+into pods: the checkpoints and earlier checkpoint directories, the cache,
+staging, overlays, model volumes (when on), node model cache (when on),
+kubelet pods directory and bundle root. It also refuses a cache, staging,
+overlays, model volume (when on), node model cache (when on), runtime
+storage, runtime socket directory or bundle root path that contains, or
+lies under,
+`/var/lib/nvsnap/tool-logs`: the agent mounts those at their host path,
+beside its tool logs there. With
+`agent.rails.enabled`, the same holds for the rails jobs
+(`agent.hostPaths.railsJobs`, `/var/lib/nvsnap/rails-jobs` in the agent),
+which also must not nest with the tool logs; a release with rails on and no
+`agent.dataRoot` sets `agent.hostPaths.railsJobs` on upgrade.
+
+The data never goes on the container runtime's image filesystem
+(`/var/lib/containerd`, `/var/lib/containers`). Image pulls and nvsnap's
+writes would then fill one disk, and a full image filesystem puts the node in
+DiskPressure, which evicts the agent and kills restores in progress. A
+restore copies a whole checkpoint, which for a large model is hundreds of
+GB, so a few restores can fill an image volume.
+
+It should also be on the node's large local disk. On some GPU nodes
+containerd's root is the large local NVMe and `/var/lib/kubelet` a small boot
+volume (GKE H100 nodes keep the overlays under
+`/mnt/stateful_partition/...` for that reason, `internal/agent/agent.go`,
+`OverlayRoot`). There, `/var/lib/kubelet/nvsnap` trades one DiskPressure for
+another: mount a dedicated local disk and point `agent.dataRoot` at it.
+
+### Before choosing agent.dataRoot (required, per cluster)
+
+On one GPU node of each node pool, before every install or upgrade that sets
+or changes `agent.dataRoot`:
+
+```bash
+kubectl debug node/<node> -it --image=<registry>/nvsnap-agent:<tag> -- \
+  chroot /host sh -c 'for p in /var/lib/kubelet /var/lib/containerd /var/lib/containers/storage; do
+    [ -e "$p" ] && { printf "%s: " "$p"; findmnt -n -T "$p" -o TARGET,SOURCE,FSTYPE,SIZE,AVAIL; }; done'
+```
+
+(`findmnt -T` prints the filesystem holding a path, one path per call: a
+second `-T` replaces the first. Paths the node does not use are skipped.) Then:
+
+- the runtime path on its own filesystem, `/var/lib/kubelet` on a large one:
+  `agent.dataRoot=/var/lib/kubelet/nvsnap`;
+- both on one filesystem (a single disk): `/var/lib/kubelet/nvsnap`; the agent
+  accepts this (`shared_fs`), as there is no other place;
+- `/var/lib/kubelet` on a small boot volume and the runtime on a large separate
+  one: a dedicated local disk mounted on the nodes, never the runtime's
+  filesystem.
+
+Record the output and the choice in the change.
+
+### Guards
+
+- **The chart** requires `agent.dataRoot` unless every override is set, and
+  refuses it, or any override that is set, when relative or under
+  `/var/lib/containerd`, `/var/lib/containers` or
+  `agent.hostPaths.containerdStorage`.
+  `scripts/test-helm-chart.sh` (check 8, CI workflow `nvsnap chart`) fails if
+  the example values put a data path outside `/var/lib/kubelet`, or a path
+  disagrees between its volume, mount, flag and env.
+- **The agent**, before it starts anything, compares the filesystem of each
+  data directory with that of the runtime's image storage (the configured
+  `agent.hostPaths.containerdStorage`, env `NVSNAP_IMAGE_STORAGE_DIR`, and
+  `/var/lib/containerd` and `/var/lib/containers/storage`, each counted when
+  it holds runtime storage) and of `/var/lib/kubelet`, symlinks resolved as
+  on the host
+  (`internal/agent/data_fs_guard.go`). A data directory on the image
+  filesystem, where that filesystem is not also the kubelet's, keeps the agent
+  from running: it logs the paths at error, serves `/metrics`, answers
+  `/health` (the readiness probe, and what nvsnap-server reads) and `/ready`
+  with 503 and the reason, and `nvsnap_agent_data_fs_check{result="on_image_fs"}`
+  is 1. Liveness is a TCP check, so the pod stays up, not ready. A node with
+  one filesystem for both (`shared_fs`) runs. A filesystem it cannot read
+  (`unknown`) also keeps it from running. It also reports each filesystem's
+  size (`nvsnap_agent_data_fs_bytes`) and warns, with
+  `nvsnap_agent_data_fs_smaller_than_image` 1, when the data is on a smaller
+  filesystem than a separate image filesystem.
+- **The escape hatch** `agent.allowDataOnImageFs=true` lets both through, for
+  dev setups only.
+- **Not caught:** the agent compares filesystems by device (st_dev). btrfs
+  subvolumes and ZFS datasets each have their own while sharing one pool, so
+  data in another subvolume or dataset of the image filesystem's pool passes;
+  the layout check above is the guard there.
+
+**Agent image:** the guard needs an agent image built with it (first release
+after this chart change; tag to be filled in at release). Older images ignore
+its environment variables and run without it; the probes work with any image.
+
+### Moving data
+
+An upgrade with `--reuse-values` carries the previous chart's default paths
+(`/var/lib/containerd/nvsnap-*`, `/var/lib/containers/nvsnap-model-cache`) as
+explicit values, and the chart refuses those: the upgrade fails, naming the
+key, and nothing changes on the cluster. Upgrade with
+`--reset-then-reuse-values` (Helm 3.14 or later), which takes the new
+chart's defaults (no per-path keys) and your own values, and set
+`agent.dataRoot`:
+
+```bash
+helm upgrade nvsnap deploy/helm/nvsnap --namespace nvsnap-system \
+  --reset-then-reuse-values --set agent.dataRoot=<chosen directory>
+```
+
+If you set per-path keys yourself, remove them (`--set agent.hostPaths.checkpoints=`
+and so on) or they keep winning; one under the runtime's storage fails the
+render. Only a dev setup keeps the old paths, with
+`agent.allowDataOnImageFs=true`.
+
+**Pods admitted before the move** mount their gpushare store from the old
+checkpoint directory, which the agent no longer uses: a capture of such a
+pod is refused (preflight check `gpushare-store`, "recreate the pod"), and
+its store is freed by the cleanup below, not by the agent. Roll the
+workloads after the move to capture them again.
+
+Moving the paths orphans what the old directories hold: existing checkpoints,
+caches and model-cache copies are not found at the new paths, so the next
+start of each workload is cold and captures again. Nothing is copied. During
+the agent roll, a pod admitted by an upgraded agent's webhook can land on a
+node whose agent is not yet upgraded, and the reverse; such a restore finds
+no checkpoint at the path it mounts and starts cold. Expect cold starts until
+the roll ends.
+
+The old data is **left behind**, not migrated and not removed by the agent or
+the chart: the old directories keep their full size on their filesystem (often
+hundreds of GB per node, one checkpoint per captured workload plus caches)
+until removed by hand, as below. Measure it per node before and after with
+`du -sh` on each old directory (through the same node shell). The same holds
+for a later change of `agent.dataRoot` or of a per-path key: existing capture
+records restore cold once, and the previous directory stays until cleaned.
+
+After every agent runs at the new paths, list the old directories node by
+node with `scripts/nvsnap-data-cleanup.sh`. It removes nothing. No nvsnap
+record shows that an entry there is nvsnap's and unused: a `metadata.json`
+can be anyone's, and a pod can read a checkpoint through a symlink or a
+mount that names no nvsnap path. It accepts only nvsnap data directories
+(named `nvsnap-*`, or `<dataRoot>/checkpoints` and its siblings), and prints
+each entry with its size. Remove entries by hand after the checks in
+[RUNBOOK, "Old data directories after a move"](RUNBOOK.md#old-data-directories-after-a-move).
+Directories of a previous `agent.dataRoot` not named `nvsnap` are accepted
+with `--old-data-root <that dataRoot>`.
+
+Pass the old directories as the previous release had them
+(`helm get values nvsnap -n nvsnap-system --all --revision <previous>`), and
+the agent image from your registry for the node shell:
+
+```bash
+scripts/nvsnap-data-cleanup.sh --node <node> --image <registry>/nvsnap-agent:<tag> \
+  --old-dir /var/lib/containerd/nvsnap-checkpoints --old-dir /var/lib/containerd/nvsnap-cache \
+  --old-dir /var/lib/containerd/nvsnap-staging --old-dir /var/lib/containerd/nvsnap-overlays \
+  --old-dir /var/lib/containerd/nvsnap-models --old-dir /var/lib/containers/nvsnap-model-cache
+```
+
+It prints each entry and its size, and removes nothing (`--apply` is
+accepted and changes nothing). Leave the bundle root
+(`agent.l2.hostBundleRoot`); it did not move.
+
+**Chart and image move together.** The guard runs in the agent image and
+reads its settings from the chart. A new agent image under the previous
+chart (an image tag override alone) judges the previous chart's paths under
+`/var/lib/containerd`: on a node whose runtime storage is a filesystem of its
+own it blocks, and the previous chart's HTTP liveness probe restarts it in a
+loop. Upgrade the chart and the image in one `helm upgrade`. The raw
+manifests under `deploy/k8s/agent-daemonset*.yaml` are not updated for the
+guard (no `/host` mount on CRI-O, data under `/var/lib/containerd`); do not
+run the new image with them.
+
+**Rollback.** `helm rollback nvsnap <previous revision>` restores the
+previous chart, image and paths; nothing is deleted. What was captured
+under the new paths after the upgrade is not found at the old ones (the
+next start of each such workload is cold again) and stays on disk until
+removed by hand, as below (list them with the script, passing the new directories as `--old-dir`).
+Pods admitted after the upgrade keep their gpushare store under the new
+checkpoint directory until recreated; recreate them after the rollback so
+the previous agent captures them from its own directory.
+
+**Interrupted captures across a move or rollback.** The agent keeps records
+of what a restart may cut short, so that the next run of the agent finishes
+or undoes it:
+
+- pods frozen for a capture (thawed);
+- a dump that stopped a pod. The record alone proves nothing (a capture
+  whose end could not be written, on a full disk, leaves it too). The pod
+  is deleted, for its controller to replace, only when every readable
+  copy of its record was written in this boot by an earlier run of the
+  agent and says capturing or dispose, and then either a copy says
+  dispose (the agent had found a restored placeholder serving nothing) or
+  the pod's `ContainersReady` condition is False. That condition decides
+  alone: it is False whenever a container is not ready, for a failed
+  readiness probe or any other reason, with or without a probe. Under a
+  record with no dispose copy, a pod whose containers read ready is left,
+  and logged: once their readiness probe window has passed, or at once
+  when no container has a readiness probe. A record from an earlier
+  boot, one that says done or pending, or an older agent's, leaves the
+  pod; a copy that cannot be read or listed holds the decision, and the
+  pod is left meanwhile;
+- what it restored into each pod (a placeholder whose engine died is disposed of).
+
+The records are kept in `/run/nvsnap` on the host, outside every data root.
+They are copied under the current checkpoint directory and under each
+earlier one: the previous chart default `/var/lib/containerd/nvsnap-checkpoints`,
+plus any you list in `agent.previousCheckpointDirs`. The chart mounts each
+earlier directory read-write into the agent (creating it if absent), and a
+record counts only when every copy is written. So an agent of any version,
+rolled back to any of these directories, finds the records, and this
+release's agent reads them all at startup. List in
+`agent.previousCheckpointDirs` every checkpoint directory a previous
+release used.
+An agent older than this release does not read the done mark: rolled
+back onto a record whose removal failed after a good capture, it deletes
+that pod, and its controller replaces it.
+
 ## Upgrade
 
 ```bash
 helm upgrade nvsnap deploy/helm/nvsnap --namespace nvsnap-system --reuse-values
 ```
 
+`--reuse-values` keeps the previous chart's defaults, so new chart values
+take effect only if set on the command line; `--reset-then-reuse-values`
+(Helm 3.14 or later) takes the new defaults and keeps your own values.
+
 The agent DaemonSet rolls one node at a time. An instance capture does not
-start while agents run different revisions.
+start while agents run different revisions. An upgrade that changes where
+nvsnap keeps its data on the nodes (from before `agent.dataRoot`) orphans the
+old checkpoints: read [Moving data](#moving-data) first.
 
 Before this chart version the server's Service was a `LoadBalancer` by
 default (`server.service.type`). It is now always `ClusterIP`, and
@@ -184,6 +431,21 @@ The chart has no option for a load balancer; an operator who needs the
 server reachable from elsewhere exposes it themselves, with their own
 authentication in front.
 
+When `agent.auth.enabled` is true, Helm accepts only `disabled`,
+`permissive` or `required` for `agent.auth.mode`. When authentication is
+disabled, the chart ignores the mode. The server refuses to start with
+an unreadable mode beside a token or with `required` and no token.
+
+With authentication enabled and `agent.auth.mode: required`, callers must
+supply the agents' token (`Authorization: Bearer <token>` from the
+`nvsnap-agent-token` Secret) when reading checkpoint files
+(`GET /api/v1/checkpoints/{id}/files` and `.../file`, and the demo
+equivalents) or calling `POST /api/v1/restores` or `POST /api/v1/demo/checkpoint`.
+Without it these routes answer 401, including to the UI's file browser and restore
+form. In `permissive` mode they stay open, as the agents are. The other
+routes do not check the caller yet: creating and deleting checkpoints
+(NVCA calls these without a token), and listing the agents' checkpoints.
+
 ### Restored pods start cold
 
 Check, in order: the webhook registration exists (Verify above); the pod's
@@ -200,5 +462,5 @@ mismatch).
 | Server | Deployment `nvsnap-system/nvsnap-server`, Service port 8080 |
 | Catalog | PVC `nvsnap-server-db` (SQLite) |
 | Webhook | MutatingWebhookConfiguration `nvsnap-rootfs-restore` |
-| Checkpoints on each node | `agent.hostPaths.checkpoints` (default `/var/lib/containerd/nvsnap-checkpoints`) |
-| Captured caches and model volumes on each node | `agent.hostPaths.nvsnapCache`, `agent.hostPaths.nvsnapModels` (under `/var/lib/containerd`) |
+| Checkpoints on each node | `<agent.dataRoot>/checkpoints` |
+| Captured caches, overlays, staging, model volume binds and the node model cache on each node | under `agent.dataRoot`; see [Node data paths](#node-data-paths) |

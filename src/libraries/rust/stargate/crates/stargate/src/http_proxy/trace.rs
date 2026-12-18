@@ -176,6 +176,7 @@ fn pulsar_weight_source(
 
 #[cfg(test)]
 mod tests {
+    use super::super::test_support::CapturedLogs;
     use super::{proxy_openai_request_span, pulsar_weight_source};
     use crate::load_balancer::{
         LoadBalancerAlgorithm, LoadBalancerAlgorithmConfig, PulsarRendezvousWeight,
@@ -257,20 +258,6 @@ mod tests {
         );
     }
 
-    #[derive(Clone, Default)]
-    struct CapturedLogs(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
-
-    impl std::io::Write for CapturedLogs {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(bytes);
-            Ok(bytes.len())
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
     #[test]
     fn session_state_records_span_field_and_debug_event() {
         use crate::load_balancer::{
@@ -310,7 +297,7 @@ mod tests {
             );
         });
 
-        let output = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+        let output = logs.contents();
         for field in [
             "DEBUG",
             "routing.session_state=\"returning\"",

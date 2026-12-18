@@ -21,18 +21,22 @@ package agent
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"k8s.io/apimachinery/pkg/types"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 	"unicode/utf8"
+
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/uuid"
 
 	"github.com/sirupsen/logrus"
 	corev1 "k8s.io/api/core/v1"
@@ -42,6 +46,8 @@ import (
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/metrics"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/modelvolume"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/nscapture"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/rootfsonly"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 )
@@ -197,37 +203,6 @@ func recordProcessConfig(data map[string]string, i int, pod *corev1.Pod, contain
 	data[fmt.Sprintf("processConfig.%d", i)] = pc
 }
 
-// groupUnusedVolumesKey holds, comma-separated, the emptyDir volumes every
-// placeholder of the group skips filling (webhook.GroupUnusedVolumes).
-const groupUnusedVolumesKey = "unusedVolumes"
-
-// recordUnusedVolumes decides, from the members' dumps, the volumes the
-// group's placeholders skip filling, and records them in data; it records
-// none, and logs why, when the group skips nothing. members holds the
-// ranks first, then the companions, in results' order.
-func recordUnusedVolumes(data map[string]string, members []*corev1.Pod, ranks int, companionContainers map[string]string, results []*CheckpointResult, log *logrus.Entry) {
-	uses := make([]webhook.MemberVolumeUse, len(results))
-	for i, r := range results {
-		ctr := companionContainers[members[i].Name]
-		if i < ranks {
-			ctr = gpuContainer(members[i])
-		}
-		u := webhook.MemberVolumeUse{Pod: members[i], Container: ctr,
-			Large: webhook.VolumesAt(members[i], ctr, r.LargeEmptyDirs)}
-		if r.UsedMounts != nil {
-			u.Used = webhook.VolumesAt(members[i], ctr, *r.UsedMounts)
-		}
-		uses[i] = u
-	}
-	unused, why := webhook.GroupUnusedVolumes(uses)
-	if len(unused) == 0 {
-		log.WithField("reason", why).Info("CRIU group capture: its restores run all their setup")
-		return
-	}
-	data[groupUnusedVolumesKey] = strings.Join(unused, ",")
-	log.WithField("volumes", unused).Info("CRIU group capture: no restored process uses these volumes, too large to copy; its restores skip filling them")
-}
-
 // processConfigRecordBudget bounds the room the members' process
 // configurations take in a group record, a ConfigMap of at most 1 MiB that
 // also holds the members' failures (groupReasonMax). A Dynamo worker's is
@@ -248,8 +223,10 @@ func nodeRefusalsHold(d map[string]string, now time.Time) bool {
 }
 
 // parseCRIUGroup reads a complete group record.
+// A record of any schema version is not one: v1 records carry none, and
+// namespace capture's (schemaVersion 2) are read by internal/nscapture.
 func parseCRIUGroup(key string, data map[string]string) (webhook.CRIUGroup, bool) {
-	if !recordUsable(data) {
+	if _, versioned := data[nscapture.SchemaVersionKey]; versioned || !recordUsable(data) {
 		return webhook.CRIUGroup{}, false
 	}
 	if n, _ := strconv.Atoi(data["stalls"]); n >= criuGroupMaxStalls {
@@ -279,9 +256,6 @@ func parseCRIUGroup(key string, data map[string]string) (webhook.CRIUGroup, bool
 	}
 	if at, err := time.Parse(time.RFC3339, data[groupLeavingAtKey]); err == nil && data[groupLeavingKey] != "" {
 		g.Leaving, g.LeavingAt = strings.Split(data[groupLeavingKey], ","), at
-	}
-	if v := data[groupUnusedVolumesKey]; v != "" {
-		g.UnusedVolumes = strings.Split(v, ",")
 	}
 	return g, true
 }
@@ -387,11 +361,66 @@ func (a *Agent) lookupCRIUGroup(ctx context.Context, key string) (webhook.CRIUGr
 		if !a.identityRecordVisible(target, cm.Data) {
 			return webhook.CRIUGroup{}, false
 		}
+		if a.verifyNotAdmitted(ctx, target, cm.Data) {
+			return webhook.CRIUGroup{}, false
+		}
 		g, ok := parseCRIUGroup(target, cm.Data)
+		if !ok {
+			a.recordNotUsed(target, cm.Data)
+		}
 		g.Slots = slots
 		return g, ok
 	}
-	return parseCRIUGroup(key, cm.Data)
+	if a.verifyNotAdmitted(ctx, key, cm.Data) {
+		return webhook.CRIUGroup{}, false
+	}
+	g, ok := parseCRIUGroup(key, cm.Data)
+	if !ok {
+		a.recordNotUsed(key, cm.Data)
+	}
+	return g, ok
+}
+
+// verifyNotAdmitted reports a capture being verified that admission does
+// not restore from: its verification ended with its namespace
+// (verify_abandoned.go), so a same-named namespace is another instance,
+// or its namespace cannot be read, so that is not known.
+func (a *Agent) verifyNotAdmitted(ctx context.Context, key string, d map[string]string) bool {
+	ended, err := a.criuRestorer().verifyEndedForAdmission(ctx, d)
+	if err != nil {
+		a.log.WithError(err).WithFields(logrus.Fields{"criuGroup": key, "namespace": d["sourceNamespace"]}).
+			Warn("CRIU group restore: cannot read the namespace of the capture being verified; cold start")
+	}
+	return ended || err != nil
+}
+
+// recordNotUsed logs, once per record and reason, why a complete group
+// record admission found is not restored from: a capture that silently
+// starts every pod cold cannot be told from one that was never taken.
+func (a *Agent) recordNotUsed(key string, d map[string]string) {
+	why := recordNotUsedWhy(d, time.Now())
+	if why == "" {
+		return
+	}
+	if _, seen := a.recordNotUsedSeen.LoadOrStore(key+"\x00"+why, struct{}{}); seen {
+		return
+	}
+	a.log.WithFields(logrus.Fields{"criuGroup": key, "reason": why}).Warn("CRIU group restore: the capture is not used; cold start")
+}
+
+// recordNotUsedWhy is why parseCRIUGroup refuses a complete record d, ""
+// for a record not complete or refused for another reason.
+func recordNotUsedWhy(d map[string]string, now time.Time) string {
+	if d["state"] != criuGroupStateComplete {
+		return ""
+	}
+	if n, _ := strconv.Atoi(d["stalls"]); n >= criuGroupMaxStalls {
+		return fmt.Sprintf("its restores stalled %d times (last: %s)", n, d["lastStall"])
+	}
+	if nodeRefusalsHold(d, now) {
+		return fmt.Sprintf("%s restores were refused by their nodes (last: %s); cold until %s after %s", d[groupNodeRefusalsKey], d[groupLastNodeRefusalKey], criuGroupNodeRefusalHold, d[groupLastNodeRefusalAtKey])
+	}
+	return ""
 }
 
 // hasInstance reports whether the pod belongs to a workload instance: a
@@ -573,6 +602,10 @@ func (c *criuAutoRestorer) considerGroupCapture(ctx context.Context, pod *corev1
 	if pod.Annotations[webhook.FallbackReasonAnnotation] != "" {
 		// Admitted to fall back (criu_fallback.go): its cachedir is
 		// captured instead, and a CRIU placeholder would not have it.
+		// A leader still writes the aliases its instance's refusal
+		// lacks: no later leader reaches captureGroup once the refusal
+		// stands.
+		c.repairRefusalAliases(ctx, pod)
 		return false
 	}
 	if !c.mayCaptureInstance(pod) {
@@ -640,15 +673,28 @@ func (c *criuAutoRestorer) considerGroupCapture(ctx context.Context, pod *corev1
 			if c.a.poolHasFreeSlot(ctx, pod.Namespace, base, pod) {
 				return false
 			}
-			if _, ok := c.poolSlotForCapture(ctx, base, func(d map[string]string) bool {
+			_, ok, perr := c.poolSlotForCapture(ctx, base, pod.Namespace, func(d map[string]string) bool {
 				return replaceableRecord(d, time.Now()) && len(processConfigChanged(d, []*corev1.Pod{pod}, 1, nil)) > 0
-			}); !ok {
+			})
+			if perr != nil {
+				c.a.log.WithError(perr).WithField("pod", pod.Namespace+"/"+pod.Name).Info("CRIU group capture: cannot read the identity pool; tried again")
+				return true // tried again on the pod's next event
+			}
+			if !ok {
 				return false
 			}
-		} else if prev, err := c.a.kubeClient.CoreV1().ConfigMaps(c.a.criuFailedNamespace()).Get(ctx, criuGroupConfigMapName(base), metav1.GetOptions{}); err == nil && !c.groupRecaptures(ctx, prev.Data) &&
-			prev.Data["state"] != criuGroupStateAlias &&
-			!(replaceableRecord(prev.Data, time.Now()) && len(processConfigChanged(prev.Data, []*corev1.Pod{pod}, 1, nil)) > 0) {
-			return false
+		} else if prev, err := c.a.kubeClient.CoreV1().ConfigMaps(c.a.criuFailedNamespace()).Get(ctx, criuGroupConfigMapName(base), metav1.GetOptions{}); err == nil {
+			again, rerr := c.groupRecaptures(ctx, prev.Data, pod.Namespace)
+			if rerr != nil {
+				c.a.log.WithError(rerr).WithField("pod", pod.Namespace+"/"+pod.Name).Info("CRIU group capture: cannot read the namespace for the record's refusal; tried again")
+				return true // tried again on the pod's next event
+			}
+			// Not a refusal this agent wrote whose write it never
+			// confirmed: captureGroup finishes it (observes it once).
+			if !again && prev.Data["state"] != criuGroupStateAlias && c.unconfirmedRefusal(base, prev.Data) == "" &&
+				(!replaceableRecord(prev.Data, time.Now()) || len(processConfigChanged(prev.Data, []*corev1.Pod{pod}, 1, nil)) == 0) {
+				return false
+			}
 		}
 	}
 	if _, busy := c.attempted.LoadOrStore("capture/"+string(pod.UID), struct{}{}); busy {
@@ -759,7 +805,8 @@ func (c *criuAutoRestorer) captureGroup(ctx context.Context, leader *corev1.Pod,
 			log.WithError(err).Info("CRIU group capture: waiting for the node agents to settle")
 			return true
 		}
-		c.observeRefusal(ctx, "", leader, len(ranks), fmt.Sprintf("no nvsnap agent came after %s: %v", agentArrivalWait, err), log)
+		c.observeRefusal(ctx, "", leader, len(ranks), report.Join(report.Msg("no nvsnap agent came after"), report.Dur(agentArrivalWait),
+			report.Msg(":"), report.SafeOf(err, codeCaptureNoAgent)), log)
 		return false
 	}
 	c.agentWaitSince.Delete(leader.UID)
@@ -768,7 +815,7 @@ func (c *criuAutoRestorer) captureGroup(ctx context.Context, leader *corev1.Pod,
 		// Decided before anything waits on that node's agent, which does
 		// not exist, so the instance's held pods serve at once. Counted
 		// for this instance only: no record.
-		c.observeRefusal(ctx, "", leader, len(ranks), noAgent.Error(), log)
+		c.observeRefusal(ctx, "", leader, len(ranks), noAgent.Safe(), log)
 		return false
 	}
 	if err != nil {
@@ -853,9 +900,13 @@ func (c *criuAutoRestorer) captureGroup(ctx context.Context, leader *corev1.Pod,
 	pooled := len(ranks) == 1 && len(companions) == 0 && (kubeDiscoveryRank(ranks[0]) || alone)
 	if pooled {
 		// Into the identity pool's next slot (identity_pool.go).
-		slot, ok := c.poolSlotForCapture(ctx, key, func(d map[string]string) bool {
+		slot, ok, perr := c.poolSlotForCapture(ctx, key, leader.Namespace, func(d map[string]string) bool {
 			return replaceableRecord(d, time.Now()) && reconfigured(d)
 		})
+		if perr != nil {
+			log.WithError(perr).WithField("criuGroup", key).Info("CRIU group capture: cannot read the identity pool; tried again")
+			return true
+		}
 		if !ok {
 			log.WithField("criuGroup", key).Info("CRIU group capture: skipped; the configuration's identity pool is full")
 			return false
@@ -863,12 +914,41 @@ func (c *criuAutoRestorer) captureGroup(ctx context.Context, leader *corev1.Pod,
 		key = slot
 	}
 	log = log.WithField("criuGroup", key)
-	if prev, gerr := cms.Get(ctx, criuGroupConfigMapName(key), metav1.GetOptions{}); gerr == nil && !c.groupRecaptures(ctx, prev.Data) {
+	// A record that this instance may not capture again: the
+	// configuration is captured, being captured, or out of attempts.
+	prev, gerr := cms.Get(ctx, criuGroupConfigMapName(key), metav1.GetOptions{})
+	settled := gerr == nil
+	if settled {
+		again, rerr := c.groupRecaptures(ctx, prev.Data, leader.Namespace)
+		if rerr != nil {
+			log.WithError(rerr).Info("CRIU group capture: cannot read the namespace for the record's refusal; tried again")
+			return true
+		}
+		settled = !again
+	}
+	if settled {
 		if changed := processConfigChanged(prev.Data, members0, len(ranks), companionContainers); len(changed) > 0 && replaceableRecord(prev.Data, time.Now()) {
 			log.WithFields(logrus.Fields{"state": prev.Data["state"], "changed": changed[0]}).
 				Info("CRIU group capture: the configuration's record is of another process configuration, which no pod of this one restores from; capturing again")
 		} else {
-			c.writeGroupAliases(ctx, key, scope, drv, uris, len(ranks), log)
+			if uid := c.unconfirmedRefusal(key, prev.Data); uid != "" {
+				// A refusal this agent wrote, its write's reply and its
+				// readback both lost: finished as any retry of it
+				// (recordRefusal), so it is observed once, its event and
+				// summary included, rather than settled unobserved.
+				if rerr := c.recordRefusal(ctx, key, scope, drv, uris, len(ranks), leader, uid, recordedCode(prev.Data["reason"]), log); rerr != nil && !errors.Is(rerr, errRefusalAliasUnwritten) {
+					log.WithError(rerr).Warn("CRIU group capture: cannot finish recording the preflight's refusal; tried again")
+					return true
+				}
+			}
+			if aerr := c.groupAliases(ctx, key, scope, drv, uris, len(ranks), log); aerr != nil && isRefusal(prev.Data) {
+				// The refusal is written, so it settles the instance: held
+				// for an alias, it could stay out of service for good. A
+				// member configuration whose alias is missing may start
+				// cold or from an older record until a later leader writes
+				// it here.
+				log.WithError(aerr).Warn("CRIU group capture: a refusal's alias is not written; the instance is released, and the alias is written by a later leader")
+			}
 			log.WithFields(logrus.Fields{"state": prev.Data["state"], "captures": prev.Data["captures"], "source": prev.Data["source"]}).
 				Info("CRIU group capture: skipped; the configuration's record says it is captured, being captured, or out of attempts")
 			return false
@@ -901,6 +981,14 @@ func (c *criuAutoRestorer) captureGroup(ctx context.Context, leader *corev1.Pod,
 		log.WithError(serr).Info("CRIU group capture: waiting for the node agents to settle")
 		return true
 	}
+	// The namespace the preflight runs in, by its UID read now: a refusal
+	// is written for that namespace only (recordRefusal), not for one
+	// recreated under its name while the preflight runs.
+	nsUID, uerr := a.namespaceUID(ctx, leader.Namespace)
+	if uerr != nil {
+		log.WithError(uerr).Info("CRIU group capture: cannot read the namespace; tried again")
+		return true
+	}
 	// Everything that would fail the capture, found before it is claimed:
 	// a capture that fails stops the instance and uses an attempt.
 	findings := a.capturePreflight(withCaptureIntent(ctx), ranks, companions, companionContainers, log)
@@ -918,8 +1006,19 @@ func (c *criuAutoRestorer) captureGroup(ctx context.Context, leader *corev1.Pod,
 			return true
 		}
 		log.WithField("blocking", len(b)).Warn("CRIU group capture: skipped; the preflight found what would fail it")
-		if why := configurationRefusal(b); why != "" {
-			c.recordRefusal(ctx, key, scope, drv, uris, len(ranks), leader, why, log)
+		if why := configurationRefusal(b); !why.IsZero() {
+			rerr := c.recordRefusal(ctx, key, scope, drv, uris, len(ranks), leader, nsUID, why, log)
+			if errors.Is(rerr, errRefusalAliasUnwritten) {
+				// The refusal is written and settles the instance; see
+				// errRefusalAliasUnwritten.
+				log.WithError(rerr).Warn("CRIU group capture: a refusal's alias is not written; the instance is released, and the alias is written by a later leader")
+			} else if rerr != nil {
+				// Nothing is settled: unrecorded, the refusal would leave
+				// the configuration admitted for CRIU in this namespace,
+				// not falling back, and the leader decided for good.
+				log.WithError(rerr).Warn("CRIU group capture: cannot record the preflight's refusal; tried again")
+				return true
+			}
 		}
 		return false
 	}
@@ -948,12 +1047,13 @@ func (c *criuAutoRestorer) captureGroup(ctx context.Context, leader *corev1.Pod,
 	}
 	// Held for the capture before it is claimed: a member already
 	// released into service (its hold expired) is not stopped for it.
-	if serves, err := c.holdForCapture(ctx, members, log); serves != "" {
+	serves, starts, herr := c.holdForCapture(ctx, members, log)
+	if serves != "" {
 		log.WithField("member", serves).Warn("CRIU group capture: skipped; a member of the instance already serves")
 		c.unholdForCapture(ctx, members, log)
 		return false
-	} else if err != nil {
-		log.WithError(err).Info("CRIU group capture: cannot hold the instance for its capture; tried again")
+	} else if herr != nil {
+		log.WithError(herr).Info("CRIU group capture: cannot hold the instance for its capture; tried again")
 		// The members it marked before the failure did not start a
 		// capture either.
 		c.unholdForCapture(ctx, members, log)
@@ -1023,8 +1123,7 @@ func (c *criuAutoRestorer) captureGroup(ctx context.Context, leader *corev1.Pod,
 	results, stopped, err := c.checkpointInstance(cctx, ranks, companions, companionContainers, log)
 	data := record.Data
 	if err != nil {
-		log.WithError(err).Error("CRIU group capture failed; this configuration starts fresh")
-		data["state"], data["reason"] = criuGroupStateFailed, truncate(err.Error(), groupReasonMax)
+		c.captureFailed(context.WithoutCancel(ctx), data, members, err, log)
 	} else {
 		// The dump stopped the instance for good. Its replacements restore
 		// from the capture, which verifies it: until then, only they may.
@@ -1046,7 +1145,6 @@ func (c *criuAutoRestorer) captureGroup(ctx context.Context, leader *corev1.Pod,
 		if c.a.gpushareEnabledFor(ranks[0]) {
 			data["gpushare"] = "true"
 		}
-		recordUnusedVolumes(data, members, len(ranks), companionContainers, results, log)
 		if aliases != "" {
 			data["serviceAddrs"] = aliases
 		}
@@ -1065,8 +1163,8 @@ func (c *criuAutoRestorer) captureGroup(ctx context.Context, leader *corev1.Pod,
 	}
 	c.observeGroupCapture(ctx, key, leader, len(ranks), len(members), err, time.Since(t0), log)
 	// A failed capture that stopped the instance replaces its pods.
-	replaceStopped := err != nil && (stopped || sourceMustBeReplacedText(err.Error()))
-	c.commitCapture(context.WithoutCancel(ctx), key, record.Data["startedAt"], data, members, replaceStopped, func() {
+	replaceStopped := err != nil && (stopped || sourceMustBeReplaced(err))
+	c.commitCapture(context.WithoutCancel(ctx), key, record.Data["startedAt"], data, members, starts, replaceStopped, func() {
 		c.writeGroupAliases(context.WithoutCancel(ctx), key, scope, drv, uris, len(ranks), log)
 		nodes := make([]string, len(members))
 		for i, m := range members {
@@ -1076,6 +1174,16 @@ func (c *criuAutoRestorer) captureGroup(ctx context.Context, leader *corev1.Pod,
 		go c.a.spreadSmallCheckpoints(context.WithoutCancel(ctx), results, nodes, log)
 	}, log)
 	return false
+}
+
+// captureFailed records on a capture's record data that the capture of
+// members (the leader first) failed with err, with their evidence
+// (gpushare_evidence.go): the capture leaves them stopped or replaced.
+func (c *criuAutoRestorer) captureFailed(ctx context.Context, data map[string]string, members []*corev1.Pod, err error, log *logrus.Entry) {
+	log.WithError(err).Error("CRIU group capture failed; this configuration starts fresh")
+	data["state"] = criuGroupStateFailed
+	setFailure(data, "reason", report.SafeOf(err, codeCaptureFailed))
+	putEvidence(data, groupCaptureEvidenceKey, c.a.podsFailureEvidence(ctx, members, log))
 }
 
 // commitCapture writes data, a capture's outcome, over group record key,
@@ -1093,13 +1201,15 @@ func (c *criuAutoRestorer) captureGroup(ctx context.Context, leader *corev1.Pod,
 // A failed capture that stopped its instance (replaceStopped) has its pods
 // deleted first, without listing them: rather than resume a stopped
 // instance, its controllers replace every pod of it, cold.
-func (c *criuAutoRestorer) commitCapture(ctx context.Context, key, started string, data map[string]string, members []*corev1.Pod, replaceStopped bool, published func(), log *logrus.Entry) {
+func (c *criuAutoRestorer) commitCapture(ctx context.Context, key, started string, data map[string]string, members []*corev1.Pod, starts holdStarts, replaceStopped bool, published func(), log *logrus.Entry) {
 	if replaceStopped {
 		log.Error("CRIU group capture: the instance was stopped for it; replacing its pods, which start fresh")
+		metrics.CountHarm(metrics.HarmSourceReplaced)
 		// No key: the record is not being verified, so no replacement of
 		// theirs restores and nothing is listed; a read of it would only
-		// hold the stopped pods back.
-		c.deleteInstance(ctx, "", "", members, log)
+		// hold the stopped pods back. Not captured: its holds are not
+		// counted (source_replaced harm).
+		c.deleteInstance(ctx, "", "", members, nil, log)
 	}
 	written := false
 	if uerr := c.updateGroupRecord(ctx, key, func(d map[string]string) bool {
@@ -1124,13 +1234,21 @@ func (c *criuAutoRestorer) commitCapture(ctx context.Context, key, started strin
 	if data["state"] != criuGroupStateVerifying {
 		return
 	}
+	// Captured and recorded: the members' holds end as their deletes are
+	// accepted (deleteInstance counts each then).
 	if !written {
 		log.Warn("CRIU group capture: deleting the captured pods unlisted; their replacements start fresh")
-		c.deleteInstance(ctx, "", "", members, log)
+		if !replaceStopped {
+			// Stopped by a dump nothing restores from: replaced cold.
+			metrics.CountHarm(metrics.HarmSourceReplaced)
+		}
+		// Replaced cold, not restored: source_replaced harm, not a
+		// captured hold.
+		c.deleteInstance(ctx, "", "", members, nil, log)
 		return
 	}
 	published()
-	c.deleteInstance(ctx, key, started, members, log)
+	c.deleteInstance(ctx, key, started, members, starts, log)
 }
 
 // companionMaxFailures bounds the attempts to tell an instance's
@@ -1156,8 +1274,9 @@ func (c *criuAutoRestorer) companionsUnknown(ctx context.Context, key string, le
 		return true
 	}
 	c.companionFailures.Delete(leader.UID)
-	why := fmt.Sprintf("a companion of the instance cannot be captured (%d attempts): %v", n, err)
-	log.WithError(err).Warn("CRIU group capture: skipped; " + why)
+	why := report.Join(report.Msg("a companion of the instance cannot be captured ("), report.Int(n), report.Msg("attempts):"),
+		report.SafeOf(err, codeCaptureCompanion))
+	log.WithError(err).Warn("CRIU group capture: skipped; " + why.String())
 	c.observeRefusal(ctx, key, leader, ranks, why, log)
 	return false
 }
@@ -1181,7 +1300,12 @@ var deleteMember = (*Agent).deletePodRetrying
 //
 // Every member's delete is then issued at once, each retried on its own,
 // so the listed pods are gone soon after they are listed.
-func (c *criuAutoRestorer) deleteInstance(ctx context.Context, key, started string, members []*corev1.Pod, log *logrus.Entry) {
+//
+// A captured instance's holds (starts, nil for an instance not captured)
+// end as each member's delete is accepted, and are counted then
+// (nvsnap_capture_hold_seconds{outcome="captured"}): one whose delete
+// fails is still held, and is counted when its hold is released.
+func (c *criuAutoRestorer) deleteInstance(ctx context.Context, key, started string, members []*corev1.Pod, starts holdStarts, log *logrus.Entry) {
 	c.listLeaving(ctx, key, started, members, log)
 	var wg sync.WaitGroup
 	for _, p := range members {
@@ -1190,7 +1314,9 @@ func (c *criuAutoRestorer) deleteInstance(ctx context.Context, key, started stri
 			defer wg.Done()
 			if err := deleteMember(c.a, ctx, p.Namespace, p.Name, p.UID); err != nil {
 				log.WithError(err).WithField("pod", p.Name).Error("CRIU group capture: cannot delete a pod of the captured instance")
+				return
 			}
+			observeCapturedHold(starts, p)
 		}(p)
 	}
 	wg.Wait()
@@ -1281,6 +1407,21 @@ func ranksAgreePerTemplate(ranks []*corev1.Pod) error {
 // admission looks it up. A real record already under a rank's key (a
 // uniform instance of that configuration) is left alone.
 func (c *criuAutoRestorer) writeGroupAliases(ctx context.Context, key, scope string, drv int, uris []string, ranks int, log *logrus.Entry) {
+	_ = c.groupAliases(ctx, key, scope, drv, uris, ranks, log)
+}
+
+// groupAliases is writeGroupAliases, with the writes that failed (each
+// logged) as its error.
+func (c *criuAutoRestorer) groupAliases(ctx context.Context, key, scope string, drv int, uris []string, ranks int, log *logrus.Entry) error {
+	return c.writeAliases(ctx, key, scope, drv, uris, ranks, false, log)
+}
+
+// writeAliases is groupAliases; onlyMissing writes only the aliases that
+// are not there, leaving every alias already there as it is, even one
+// leading to another record (a companion configuration two instances
+// share).
+func (c *criuAutoRestorer) writeAliases(ctx context.Context, key, scope string, drv int, uris []string, ranks int, onlyMissing bool, log *logrus.Entry) error {
+	var errs []error
 	cms := c.a.kubeClient.CoreV1().ConfigMaps(c.a.criuFailedNamespace())
 	// A companion is admitted by its own configuration alone: its alias
 	// names its slot, or the slots of every companion of that
@@ -1309,69 +1450,184 @@ func (c *criuAutoRestorer) writeGroupAliases(ctx context.Context, key, scope str
 			Data:       data,
 		}
 		_, err := cms.Create(ctx, alias, metav1.CreateOptions{})
+		if onlyMissing && apierrors.IsAlreadyExists(err) {
+			continue
+		}
 		if apierrors.IsAlreadyExists(err) {
+			// An alias already there may lead elsewhere (an earlier
+			// instance's record): unread, it is not written.
 			prev, gerr := cms.Get(ctx, alias.Name, metav1.GetOptions{})
-			if gerr != nil || prev.Data["state"] != criuGroupStateAlias ||
-				(prev.Data["alias"] == key && prev.Data["slot"] == data["slot"] && prev.Data["slots"] == data["slots"]) {
+			switch {
+			case gerr != nil:
+				err = gerr
+			case prev.Data["state"] != criuGroupStateAlias ||
+				(prev.Data["alias"] == key && prev.Data["slot"] == data["slot"] && prev.Data["slots"] == data["slots"]):
 				continue
+			default:
+				prev.Data = data
+				_, err = cms.Update(ctx, prev, metav1.UpdateOptions{})
 			}
-			prev.Data = data
-			_, err = cms.Update(ctx, prev, metav1.UpdateOptions{})
 		}
 		if err != nil {
+			errs = append(errs, err)
 			log.WithError(err).WithField("slot", i).Warn("CRIU group capture: cannot record a member's alias; it will start cold")
 		}
 	}
+	return errors.Join(errs...)
 }
 
 // criuGroupRecaptures reports whether a group record lets its
 // configuration be captured again by an agent running node bundle
 // version bundle: its capture failed under another bundle version, or its
-// restore failed, and attempts remain; or its capture stopped without
-// finishing.
+// restore failed, or its verification was abandoned, and attempts remain
+// (captureBudgetLeft); or its capture stopped without finishing.
 func criuGroupRecaptures(data map[string]string, now time.Time, bundle string) bool {
-	n, _ := strconv.Atoi(data["captures"])
+	left := captureBudgetLeft(data, false)
 	switch data["state"] {
 	case criuGroupStateFailed, criuGroupStateGPUShareFailed:
-		return n < criuGroupMaxCaptures && data[groupAgentBundleKey] != bundle
-	case criuGroupStateRestoreFailed:
-		return n < criuGroupMaxCaptures
+		// A namespace capture failed as an ordered start under the
+		// earlier timing rule (pod creation times; a pod replaced late
+		// read as one) is captured again once, even with its attempts
+		// spent: the spec rule decides it now, before any freeze. The
+		// recapture replaces the record, which then carries no
+		// orderedStart key, so it is never recaptured on this ground
+		// again.
+		if captureBudgetLeft(data, true) && orderedStartUnderTimingRule(data) {
+			return true
+		}
+		// A quiesce refused for a count a scan took at one moment
+		// (nsRacyRefusalKey): tried again under the same bundle, within
+		// the attempts, so that the refusal is the configuration's only
+		// if it repeats.
+		if left && data[nsRacyRefusalKey] != "" {
+			return true
+		}
+		// A shim busy with NCCL's RDMA files changing through every scan
+		// (nsScanChurnKey): a moment's, tried again under the same
+		// bundle, within the attempts, and never a refusal.
+		if left && data[nsScanChurnKey] != "" {
+			return true
+		}
+		// A preflight refusal is decided per namespace (refusalRetries).
+		return left && !isRefusal(data) && data[groupAgentBundleKey] != bundle
+	case criuGroupStateRestoreFailed, criuGroupStateAbandoned:
+		return left
 	case criuGroupStateVerifying:
 		// Its own instance never got to restore from it.
 		stalls, _ := strconv.Atoi(data["stalls"])
-		return n < criuGroupMaxCaptures && stalls >= criuGroupMaxStalls
+		return left && stalls >= criuGroupMaxStalls
 	case criuGroupStateCapturing:
 		started, err := time.Parse(time.RFC3339, data["startedAt"])
-		return n < criuGroupMaxCaptures && (err != nil || now.Sub(started) > criuGroupCaptureTimeout+10*time.Minute)
+		return left && (err != nil || now.Sub(started) > criuGroupCaptureTimeout+10*time.Minute)
+	case criuGroupStateComplete:
+		// A namespace capture recorded under an older rule (without its
+		// members' namespace dependence, or with slot fingerprints no pod
+		// admitted now matches) restores nowhere: its configuration is
+		// captured again, or it would start cold for good. The rule
+		// change says nothing bad about the capture, so its spent
+		// attempts do not stop it: once per rule (RuleRecaptureDue; the
+		// claim records the rule), within the abandoned-capture limit,
+		// which stops a configuration whose captures never get to be
+		// verified from being frozen again and again.
+		abandonedN, _ := strconv.Atoi(data[groupAbandonedCapturesKey])
+		return nscapture.RuleRecaptureDue(data) && abandonedN < criuGroupMaxAbandoned
 	}
 	return false
 }
 
-// groupRecaptures is criuGroupRecaptures with the one fact the record
-// cannot hold: whether the namespace of a capture being verified still
-// exists. Only that namespace restores from such a capture, so once it is
-// gone (the function undeployed, or scaled to zero, before a restore of
-// it had served) the capture can never be verified or retried there, and
-// the configuration would start cold for good. The next Ready instance
-// captures it anew instead.
-func (c *criuAutoRestorer) groupRecaptures(ctx context.Context, data map[string]string) bool {
-	if criuGroupRecaptures(data, time.Now(), c.a.currentBundle()) {
-		return true
-	}
-	if data["state"] != criuGroupStateVerifying || data["sourceNamespace"] == "" {
-		return false
-	}
-	if n, _ := strconv.Atoi(data["captures"]); n >= criuGroupMaxCaptures {
-		return false
-	}
-	return c.namespaceGone(ctx, data["sourceNamespace"])
+// orderedStartUnderTimingRule reports v2 record data d that the timing
+// rule failed as an ordered start: committed failed with the record's
+// orderedStart key, which only that rule wrote. A refusal under the spec
+// rule (RecordRefusal) carries a refusal class and is not one.
+func orderedStartUnderTimingRule(d map[string]string) bool {
+	return d[nscapture.SchemaVersionKey] == nscapture.SchemaVersion && d["state"] == criuGroupStateFailed &&
+		d["orderedStart"] == "true" && d[nsRefusalClassKey] == ""
 }
 
-// namespaceGone reports a namespace that no longer exists or is being
-// deleted. Any other error reads as present: a record is only given up on
-// what is known.
-func (c *criuAutoRestorer) namespaceGone(ctx context.Context, name string) bool {
-	ns, err := c.a.kubeClient.CoreV1().Namespaces().Get(ctx, name, metav1.GetOptions{})
+// groupRecaptures is criuGroupRecaptures for an instance of namespace ns
+// ("" when not known), with the facts the record cannot hold.
+//
+// Whether the namespace of a capture being verified has ended
+// (verifyEnded). Only that namespace restores from such a capture, so
+// once it ends the capture is abandoned (verify_abandoned.go), and is
+// read so here before the record says it; likewise a complete capture
+// bound to an ended namespace (boundToEndedNamespace).
+//
+// Whether a preflight refusal lets namespace ns be preflighted again
+// (refusalRetries): a namespace it did not refuse is, whatever attempts
+// are left, since a refusal froze nothing; one it refused under this
+// bundle is not; one it refused under another bundle is while attempts
+// remain, each such refusal spending one. So agents of two bundles that
+// alternate during a rollout preflight a namespace a bounded number of
+// times; where it is not preflighted, the configuration falls back
+// (criuFallbackReason). The namespace is told by its UID, read from the
+// API server: err when it cannot be read, and nothing may be decided on
+// the record.
+func (c *criuAutoRestorer) groupRecaptures(ctx context.Context, data map[string]string, ns string) (bool, error) {
+	bundle := c.a.currentBundle()
+	if isRefusal(data) {
+		if ns == "" {
+			return false, nil
+		}
+		uid, err := c.a.namespaceUID(ctx, ns)
+		if err != nil {
+			return false, err
+		}
+		return refusalRetries(data, uid, bundle), nil
+	}
+	if criuGroupRecaptures(data, time.Now(), bundle) {
+		return true, nil
+	}
+	if c.boundToEndedNamespace(ctx, data) {
+		return true, nil
+	}
+	return c.verifyEnded(ctx, data) && criuGroupRecaptures(abandoned(data), time.Now(), bundle), nil
+}
+
+// boundToEndedNamespace reports a complete namespace capture bound to its
+// namespace (it restores only there) whose namespace has ended, recorded
+// by another agent build than this one. Nothing restores from it again:
+// every deployment runs in a new namespace. Under this build's rules the
+// configuration may no longer bind, so it is captured again, once per
+// agent build (the recapture records this build), within the older-rule
+// budget. A capture this build bound stays: capturing again would bind
+// again. Admission reads such a record as none (nsCapture.record), so the
+// new namespace is held for the capture like any namespace without one.
+func (c *criuAutoRestorer) boundToEndedNamespace(ctx context.Context, d map[string]string) bool {
+	bound := d["boundNamespace"]
+	// An unknown build on either side (a node whose bundle is not staged)
+	// is no other build: it would read every record as another's.
+	cur, rec := c.a.currentBundle(), d[groupAgentBundleKey]
+	if d[nscapture.SchemaVersionKey] != nscapture.SchemaVersion || d["state"] != criuGroupStateComplete || bound == "" ||
+		cur == "" || rec == "" || rec == cur || !captureBudgetLeft(d, true) || slices.Contains(boundRecaptureBundles(d), cur) {
+		return false
+	}
+	started, _ := time.Parse(time.RFC3339, d["startedAt"])
+	return c.namespaceEnded(ctx, bound, started)
+}
+
+// boundRecapturesKey, in record data, lists the builds (bundles) that
+// captured the configuration again as a bound capture of an ended
+// namespace (boundToEndedNamespace): each does so once, so an A/B rollout
+// does not take the record back and forth.
+const boundRecapturesKey = "boundRecaptures"
+
+// boundRecapturesMax bounds boundRecapturesKey: the oldest go first.
+const boundRecapturesMax = 16
+
+// boundRecaptureBundles are the builds record data d lists as having
+// captured it again as a bound capture (boundRecapturesKey).
+func boundRecaptureBundles(d map[string]string) []string {
+	if d[boundRecapturesKey] == "" {
+		return nil
+	}
+	return strings.Split(d[boundRecapturesKey], ",")
+}
+
+// goneOrDeleting reports a namespace read as ns, err that does not exist
+// or is being deleted. Any other error reads as present: a record is only
+// given up on what is known.
+func goneOrDeleting(ns *corev1.Namespace, err error) bool {
 	if apierrors.IsNotFound(err) {
 		return true
 	}
@@ -1386,18 +1642,31 @@ func (c *criuAutoRestorer) namespaceGone(ctx context.Context, name string) bool 
 // captured again but is of another process configuration than the
 // instance's (replaceableRecord): that configuration's attempts start over.
 func (c *criuAutoRestorer) claimGroupRecord(ctx context.Context, key string, drv int, leader *corev1.Pod, size int, replaceIf ...func(map[string]string) bool) (*corev1.ConfigMap, error) {
+	return c.takeGroupRecord(ctx, key, drv, leader, size, nil, replaceIf...)
+}
+
+// takeGroupRecord is claimGroupRecord; finish, when given, changes the
+// claimed record's data d before it is written, so the record is taken and
+// left in its final state in one write (create or compare-and-swap): an
+// API error leaves the record as it was, not claimed (invariant 7). prev
+// is the data of the record taken over; nil when it is created.
+func (c *criuAutoRestorer) takeGroupRecord(ctx context.Context, key string, drv int, leader *corev1.Pod, size int, finish func(d, prev map[string]string), replaceIf ...func(map[string]string) bool) (*corev1.ConfigMap, error) {
+	if finish == nil {
+		finish = func(_, _ map[string]string) {}
+	}
 	cms := c.a.kubeClient.CoreV1().ConfigMaps(c.a.criuFailedNamespace())
 	data := map[string]string{"state": criuGroupStateCapturing, "size": strconv.Itoa(size), "captures": "1",
 		"source": leader.Namespace + "/" + leader.Name, "startedAt": time.Now().UTC().Format(time.RFC3339),
-		groupAgentBundleKey: c.a.currentBundle()}
+		groupAgentBundleKey: c.a.currentBundle(), nsClaimKey: string(uuid.NewUUID())}
 	if drv > 0 {
 		// The driver its key was made with (driver_gate.go).
 		data[recordDriverKey] = strconv.Itoa(drv)
 	}
 	record := &corev1.ConfigMap{
 		ObjectMeta: metav1.ObjectMeta{Name: criuGroupConfigMapName(key), Labels: map[string]string{"app.kubernetes.io/managed-by": "nvsnap"}},
-		Data:       data,
+		Data:       maps.Clone(data),
 	}
+	finish(record.Data, nil)
 	created, err := cms.Create(ctx, record, metav1.CreateOptions{})
 	if err == nil {
 		c.a.nameRecordLater(key, leader.Namespace)
@@ -1410,8 +1679,28 @@ func (c *criuAutoRestorer) claimGroupRecord(ctx context.Context, key string, drv
 	if err != nil {
 		return nil, err
 	}
+	if c.verifyEnded(ctx, prev.Data) {
+		// Its verification ended with its namespace: abandoned first, so
+		// the outcome is counted and the attempt is not spent.
+		c.abandonVerify(ctx, key, prev.Data["sourceNamespace"], prev.Data["startedAt"], time.Now())
+		if prev, err = cms.Get(ctx, record.Name, metav1.GetOptions{}); err != nil {
+			return nil, err
+		}
+		if c.verifyEnded(ctx, prev.Data) {
+			// The abandonment was not written (abandonVerify logged why):
+			// taking the record over now would spend the attempt it gives
+			// back and leave it uncounted. The next attempt or sweep
+			// abandons it, then claims it.
+			return nil, nil
+		}
+	}
 	replace := false
-	if !c.groupRecaptures(ctx, prev.Data) {
+	boundRecapture := c.boundToEndedNamespace(ctx, prev.Data)
+	again, err := c.groupRecaptures(ctx, prev.Data, leader.Namespace)
+	if err != nil {
+		return nil, err
+	}
+	if !again && !c.a.structuralRefusalLifted(key, prev.Data) {
 		for _, f := range replaceIf {
 			replace = replace || (replaceableRecord(prev.Data, time.Now()) && f(prev.Data))
 		}
@@ -1424,10 +1713,55 @@ func (c *criuAutoRestorer) claimGroupRecord(ctx context.Context, key string, drv
 		n = 0 // a new configuration: its own attempts
 	}
 	data["captures"] = strconv.Itoa(n + 1)
-	if prev.Data["reason"] != "" {
-		data["previousReason"] = truncate(prev.Data["reason"], groupReasonMax)
+	if a := prev.Data[groupAbandonedCapturesKey]; a != "" && !replace {
+		data[groupAbandonedCapturesKey] = a
 	}
+	// The agent configurations a structural refusal was found under: each
+	// tries the configuration once (refusedStickies).
+	if !replace {
+		keepRefusedStickies(data, refusedStickies(prev.Data))
+	}
+	// The builds that captured it again as a bound capture, this one too
+	// when it does now: each once (boundToEndedNamespace).
+	if !replace {
+		bs := boundRecaptureBundles(prev.Data)
+		if boundRecapture {
+			bs = append(bs, c.a.currentBundle())
+		}
+		if len(bs) > boundRecapturesMax {
+			bs = bs[len(bs)-boundRecapturesMax:]
+		}
+		if len(bs) > 0 {
+			data[boundRecapturesKey] = strings.Join(bs, ",")
+		}
+	}
+	// A capture of an older rule's record is that rule's one recapture.
+	if r := prev.Data[nscapture.RuleRecaptureKey]; r != "" && !replace {
+		data[nscapture.RuleRecaptureKey] = r
+	}
+	if nscapture.RuleRecaptureDue(prev.Data) {
+		data[nscapture.RuleRecaptureKey] = nscapture.RecordRule
+	}
+	if prev.Data["reason"] != "" {
+		setFailure(data, "previousReason", recordedCode(prev.Data["reason"]))
+	}
+	// The last attempt's racy quiesce refusal: this attempt's same refusal
+	// makes it the configuration's (nsEngine.Checkpoint).
+	if r := prev.Data[nsRacyRefusalKey]; r != "" && !replace {
+		data[nsRacyRefusalKey] = r
+	}
+	// The commit entries go to the new record: a rank of a restore that
+	// committed under the old one may still hold its claim, which the
+	// sweep releases, not ends, only by its entry (settleAttempt); the
+	// next commit prunes them once none does (heldCommits).
+	for k, v := range prev.Data {
+		if strings.HasPrefix(k, committedPrefix) {
+			data[k] = v
+		}
+	}
+	old := prev.Data
 	prev.Data = data
+	finish(prev.Data, old)
 	// The resource version makes the takeover a compare-and-swap: of two
 	// agents taking over, one gets a conflict.
 	updated, err := cms.Update(ctx, prev, metav1.UpdateOptions{})
@@ -1534,56 +1868,473 @@ func processConfigChanged(data map[string]string, members []*corev1.Pod, ranks i
 }
 
 // recordRefusal records on group record key that the preflight refuses
-// every capture of the configuration (configurationRefusal): the capture
-// is failed for the current agent bundle without freezing the instance,
-// so the configuration falls back to the cachedir (criu_fallback.go) and
-// a new bundle tries CRIU again. The record is claimed as for a capture,
-// so only one agent writes it, and it counts as an attempt. Like a
+// every capture of the configuration (configurationRefusal) in leader's
+// namespace: the capture is failed for the current agent bundle without
+// freezing the instance, so the configuration falls back to the cachedir
+// in that namespace (criuFallbackReason), any other namespace, or this
+// one recreated, is preflighted again, and a new bundle tries CRIU again
+// while attempts remain. The refusal is keyed by the namespace's UID and
+// the bundle (refusedIn), and the refusals of other namespaces, of
+// whatever bundle, are kept: namespaces that alternate, or agents of two
+// bundles during a rollout, do not displace each other's refusal. Once
+// recorded, a namespace is not preflighted again under the bundle, and
+// under another only while attempts remain: its refusal again spends one
+// (refusalRetries).
+//
+// err when the refusal is written but one of its aliases is not wraps
+// errRefusalAliasUnwritten: the refusal settles the instance.
+//
+// The record is taken as for a capture, so only one agent writes it, but
+// in the same write it is failed and, as nothing was frozen, the attempt
+// is given back: no claim is ever left to release (invariant 7). Like a
 // capture's record, it gets the aliases admission looks it up by: an
 // instance with companions is keyed by all its members, its pods by their
 // own configuration.
-func (c *criuAutoRestorer) recordRefusal(ctx context.Context, key, scope string, drv int, uris []string, ranks int, leader *corev1.Pod, why string, log *logrus.Entry) {
-	record, err := c.claimGroupRecord(ctx, key, drv, leader, len(uris))
+//
+// nsUID is the UID of leader's namespace read before the preflight ran:
+// the refusal is written for that namespace only. One deleted or recreated
+// under the same name since is another namespace, whose own instance is
+// preflighted; nothing is written then.
+//
+// Any other err: the refusal is not known written, the caller settles
+// nothing and tries again, which finds the refusal already recorded and
+// writes what is missing. A write whose reply was lost (an
+// ambiguous error) may have committed: the record is read again, and a
+// refusal found there with this agent's token is this agent's, observed
+// once (its metric and event) as one whose reply came back.
+func (c *criuAutoRestorer) recordRefusal(ctx context.Context, key, scope string, drv int, uris []string, ranks int, leader *corev1.Pod, nsUID string, why report.Safe, log *logrus.Entry) error {
+	now, err := c.a.namespaceUID(ctx, leader.Namespace)
+	if err != nil && !apierrors.IsNotFound(err) {
+		return err
+	}
+	if now != nsUID {
+		log.WithFields(logrus.Fields{"preflighted": nsUID, "now": now}).
+			Info("CRIU group capture: the namespace was deleted or recreated during the preflight; its refusal is not recorded, and a namespace of that name now is preflighted on its own")
+		return nil
+	}
+	bundle := c.a.currentBundle()
+	// This agent's token for the refusal, the same on every try until the
+	// refusal is observed, so a try whose reply was lost is recognised.
+	pending := "refusal/" + key + "/" + nsUID
+	t, _ := c.attempted.LoadOrStore(pending, bundle+"/"+c.a.config.NodeName+"-"+strconv.FormatInt(time.Now().UnixNano(), 36))
+	token := t.(string)
+	cms := c.a.kubeClient.CoreV1().ConfigMaps(c.a.criuFailedNamespace())
+	markedFull := false // this write marked the record full (refusalsFull)
+	record, err := c.takeGroupRecord(ctx, key, drv, leader, len(uris), func(d, prev map[string]string) {
+		refusedBefore := false
+		if isRefusal(prev) {
+			// Every other namespace's refusal, of whatever bundle: an
+			// agent of another bundle during a rollout must not wipe them
+			// (each namespace's own entry says under which bundle it was
+			// refused, and refusalRetries decides on it).
+			for k, v := range prev {
+				if strings.HasPrefix(k, refusalKeyPrefix) || k == refusalsFullKey {
+					d[k] = v
+				}
+			}
+			refusedBefore = prev[refusalKeyPrefix+nsUID] != ""
+		}
+		// Bounded (refusalsFull). At the bound, the entries of other
+		// bundles go first: kept for every bundle, they grew until the
+		// record could not be written. Still at the bound with this
+		// bundle's own, the record fails closed under this bundle: this
+		// refusal is written, and no other namespace is preflighted
+		// under the bundle to add another.
+		if refusalsFull(d) {
+			for k, v := range d {
+				if (strings.HasPrefix(k, refusalKeyPrefix) || k == refusalsFullKey) && refusalBundle(v) != bundle {
+					delete(d, k)
+				}
+			}
+		}
+		markedFull = false
+		if refusalsFull(d) {
+			markedFull = prev[refusalsFullKey] != bundle
+			d[refusalsFullKey] = bundle
+		}
+		d[refusalKeyPrefix+nsUID] = token
+		d["state"] = criuGroupStateFailed
+		setFailure(d, "reason", why)
+		// In the same write as the refusal: what its aliases are, so a
+		// later leader that falls back writes any that is missing
+		// (repairRefusalAliases).
+		if plan := encodeAliasPlan(scope, drv, uris, ranks); plan != "" {
+			d[refusalAliasPlanKey] = plan
+		}
+		// A namespace's first refusal froze nothing: the attempt is given
+		// back. Its refusal again, under another bundle, spends it, so
+		// bundles that alternate re-preflight it a bounded number of times
+		// (refusalRetries).
+		if n, _ := strconv.Atoi(d["captures"]); n > 0 && !refusedBefore {
+			d["captures"] = strconv.Itoa(n - 1)
+		}
+	})
 	if err != nil {
-		log.WithError(err).Warn("CRIU group capture: cannot record the preflight's refusal")
-		return
+		cur, gerr := cms.Get(ctx, criuGroupConfigMapName(key), metav1.GetOptions{})
+		if gerr != nil || cur.Data[refusalKeyPrefix+nsUID] != token {
+			return err
+		}
+		record = cur // committed; its reply was lost
 	}
 	if record == nil {
-		return // another agent holds it
-	}
-	if err := c.updateGroupRecord(ctx, key, func(d map[string]string) bool {
-		if d["state"] != criuGroupStateCapturing || d["startedAt"] != record.Data["startedAt"] {
-			return false
-		}
-		d["state"], d["reason"] = criuGroupStateFailed, truncate(why, groupReasonMax)
-		return true
-	}); err != nil {
-		log.WithError(err).Warn("CRIU group capture: cannot record the preflight's refusal")
-		return
-	}
-	c.writeGroupAliases(ctx, key, scope, drv, uris, ranks, log)
-	log.Warn("CRIU group capture: recorded as failed; the preflight refuses every capture of this configuration under this agent version")
-	c.observeRefusal(ctx, key, leader, ranks, why, log)
-}
-
-// updateGroupRecord applies change to the group record of key; change
-// returns false to leave the record as it is.
-func (c *criuAutoRestorer) updateGroupRecord(ctx context.Context, key string, change func(map[string]string) bool) error {
-	cms := c.a.kubeClient.CoreV1().ConfigMaps(c.a.criuFailedNamespace())
-	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
-		cm, err := cms.Get(ctx, criuGroupConfigMapName(key), metav1.GetOptions{})
+		// Not taken: the record refuses this namespace already (an earlier
+		// try whose alias write failed or whose reply was lost, or another
+		// agent of it), another namespace's refusal was written at the same
+		// moment, or another agent's capture holds the record.
+		cur, err := cms.Get(ctx, criuGroupConfigMapName(key), metav1.GetOptions{})
 		if err != nil {
 			return err
 		}
-		if cm.Data == nil {
-			cm.Data = map[string]string{}
+		switch {
+		case cur.Data[refusalKeyPrefix+nsUID] == token:
+			record = cur
+		case isRefusal(cur.Data) && refusalRetries(cur.Data, nsUID, bundle):
+			return errors.New("another namespace's refusal was recorded at the same moment")
+		case isRefusal(cur.Data):
+			// Settled for this namespace: another agent's refusal of it,
+			// or its attempts spent.
+			c.attempted.CompareAndDelete(pending, token)
+		default:
+			c.attempted.CompareAndDelete(pending, token)
+			return nil // another agent captures it
 		}
-		if !change(cm.Data) {
-			return nil
+	}
+	if record != nil && markedFull && record.Data[refusalsFullKey] == bundle {
+		log.WithFields(logrus.Fields{"criuGroup": key, "bundle": bundle, "entries": refusalEntriesMax}).
+			Warn("CRIU group capture: the refusal record is full; every namespace of the configuration falls back under this agent bundle until the record is deleted, another bundle's agents run, or the record GC retires it a week after its last refusal")
+	}
+	if record != nil && c.attempted.CompareAndDelete(pending, token) {
+		// Observed once, when the refusal is known written: before the
+		// aliases, whose write may fail and be retried.
+		log.Warn("CRIU group capture: recorded as refused; the configuration falls back in this namespace under this agent version, and any other namespace of it is preflighted again")
+		c.observeRefusal(ctx, key, leader, ranks, why, log)
+	}
+	if err := c.groupAliases(ctx, key, scope, drv, uris, ranks, log); err != nil {
+		return fmt.Errorf("%w: %w", errRefusalAliasUnwritten, err)
+	}
+	return nil
+}
+
+// refusalAliasPlanKey in a refusal record holds what its aliases are
+// (encodeAliasPlan): written with the refusal, so the aliases converge
+// whichever leader writes them.
+const refusalAliasPlanKey = "aliasPlan"
+
+// aliasPlan is what groupAliases needs to write a record's aliases.
+type aliasPlan struct {
+	Scope  string   `json:"scope"`
+	Driver int      `json:"driver"`
+	URIs   []string `json:"uris"`
+	Ranks  int      `json:"ranks"`
+}
+
+// encodeAliasPlan is the plan of an instance's aliases, "" when it has no
+// members.
+func encodeAliasPlan(scope string, drv int, uris []string, ranks int) string {
+	if len(uris) == 0 {
+		return ""
+	}
+	b, err := json.Marshal(aliasPlan{Scope: scope, Driver: drv, URIs: uris, Ranks: ranks})
+	if err != nil {
+		return ""
+	}
+	return string(b)
+}
+
+// repairRefusalAliases writes the aliases a refusal of pod's instance
+// lacks, when pod, admitted to fall back, is its instance's leader (rank
+// 0): the record is found as admission found it, by pod's own
+// configuration, through its alias when it has one. A refusal's aliases
+// are written once it is (recordRefusal) and by any later leader that
+// reaches captureGroup; once the refusal stands every later leader falls
+// back and never does, so a companion whose alias write failed would
+// stay without its refusal for good. Tried on each of the leader's
+// events until the aliases are known written (then not again for that
+// pod). Only missing aliases are written: an alias already there, even
+// one leading to another record, is left as it is, so two configurations
+// that share a companion never repoint it at each other. Bounded by
+// groupRecordWriteTimeout, as it runs on the pod's event.
+func (c *criuAutoRestorer) repairRefusalAliases(ctx context.Context, pod *corev1.Pod) {
+	if pod.DeletionTimestamp != nil || pod.Annotations[webhook.CRIURestoreAnnotation] != "" {
+		return
+	}
+	uri := criuURI(pod)
+	if o, _, isRank := podRank(pod, modelvolume.CacheOrdinalAnnotation, modelvolume.CacheGroupSizeAnnotation); uri == "" || !isRank || o != 0 {
+		return
+	}
+	done := "alias-repair/" + string(pod.UID)
+	if _, busy := c.attempted.LoadOrStore(done, struct{}{}); busy {
+		return
+	}
+	log := c.a.log.WithField("pod", pod.Namespace+"/"+pod.Name)
+	rctx, cancel := context.WithTimeout(ctx, groupRecordWriteTimeout)
+	defer cancel()
+	ok, err := c.repairRefusalAliasesOnce(rctx, pod, uri, log)
+	if err != nil || !ok {
+		if err != nil {
+			log.WithError(err).Info("CRIU group capture: cannot write a refusal's missing aliases yet; tried again on the pod's next event")
 		}
-		_, err = cms.Update(ctx, cm, metav1.UpdateOptions{})
-		return err
+		c.attempted.Delete(done)
+	}
+}
+
+// repairRefusalAliasesOnce is one try of repairRefusalAliases. ok: the
+// aliases are written, or there is nothing to write (no refusal, no plan).
+func (c *criuAutoRestorer) repairRefusalAliasesOnce(ctx context.Context, pod *corev1.Pod, uri string, log *logrus.Entry) (ok bool, err error) {
+	scope, err := c.a.criuGroupScope(ctx, pod.Namespace)
+	if err != nil {
+		return false, err
+	}
+	cms := c.a.kubeClient.CoreV1().ConfigMaps(c.a.criuFailedNamespace())
+	key := criuGroupKeyDriver(uri, scope, c.a.keyDriver(ctx))
+	cm, err := cms.Get(ctx, criuGroupConfigMapName(key), metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return true, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if cm.Data["state"] == criuGroupStateAlias {
+		key = cm.Data["alias"]
+		if key == "" {
+			return true, nil
+		}
+		if cm, err = cms.Get(ctx, criuGroupConfigMapName(key), metav1.GetOptions{}); apierrors.IsNotFound(err) {
+			return true, nil
+		} else if err != nil {
+			return false, err
+		}
+	}
+	if !isRefusal(cm.Data) || cm.Data[refusalAliasPlanKey] == "" {
+		return true, nil
+	}
+	var plan aliasPlan
+	if json.Unmarshal([]byte(cm.Data[refusalAliasPlanKey]), &plan) != nil || len(plan.URIs) == 0 {
+		return true, nil
+	}
+	if err := c.writeAliases(ctx, key, plan.Scope, plan.Driver, plan.URIs, plan.Ranks, true, log); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// errRefusalAliasUnwritten is recordRefusal's error when the refusal is
+// written but one of its aliases is not. The refusal settles the instance
+// (it falls back in its namespace), so its caller releases it and logs
+// the error rather than hold it for the alias: a member configuration
+// whose alias is missing may start cold or from an older record until a
+// later leader of the namespace writes it (captureGroup's settled branch).
+var errRefusalAliasUnwritten = errors.New("the refusal is recorded, but not all its aliases")
+
+// unconfirmedRefusal is the namespace UID of a refusal in record d of key
+// that this agent wrote and has not observed (recordRefusal's token still
+// pending): its write's outcome was unknown when it was tried. "" when
+// there is none.
+func (c *criuAutoRestorer) unconfirmedRefusal(key string, d map[string]string) string {
+	if !isRefusal(d) {
+		return ""
+	}
+	for k, v := range d {
+		uid, ok := strings.CutPrefix(k, refusalKeyPrefix)
+		if !ok || uid == "" {
+			continue
+		}
+		if t, ok := c.attempted.Load("refusal/" + key + "/" + uid); ok && t == v {
+			return uid
+		}
+	}
+	return ""
+}
+
+// groupRecordWriteTimeout bounds one attempt of updateGroupRecord: a get
+// and an update of one ConfigMap, repeated on a conflict (retry.DefaultRetry:
+// at most 5 tries, 10ms apart), each round trip normally milliseconds. Many
+// callers pass contexts that carry no deadline and the clients set no
+// request timeout, so without it a ConfigMap call to an API server that does
+// not answer holds what follows it, such as a restored pod's mark, forever.
+// 10s, as a registration write's attempt. Unmeasured.
+var groupRecordWriteTimeout = 10 * time.Second
+
+// groupRecordRetry bounds the attempts of updateGroupRecord: an attempt that
+// timed out or met an API server error is tried again, so a slow API server
+// does not cost a restore its bookkeeping (restoredPods, which
+// verification reads). 60s rides out an API server's
+// restart or failover, normally tens of seconds; the write then fails and
+// its caller logs it. Unmeasured.
+var groupRecordRetry = struct{ first, most, total time.Duration }{time.Second, 4 * time.Second, time.Minute}
+
+// groupWritePrefix keys the writes updateGroupRecord made to a group
+// record: groupWritePrefix + a token drawn for one call, valued with when
+// it was written (Unix seconds). An update the API server committed but
+// whose reply was lost (a timeout) is tried again; the retry finds its
+// token and leaves the record as it is, so a change that counts (a failed
+// restore, a stall, a GPU fault) is counted once per call, not once per
+// attempt.
+const groupWritePrefix = "write."
+
+// groupWriteTTL is how long a record keeps a write's token. A writer reads
+// its token back only within its own retry loop: the token is written no
+// earlier than the call starts, and every attempt of the call, its reads
+// included, ends within groupRecordRetry.total of that (one context bounds
+// them all), 60s as set. No number of writes by other agents evicts a
+// token whose writer may still retry: past groupWriteCap tokens, only
+// those older than every writer's retry window go early. noteGroupWrite uses the larger of this and twice the sum of
+// groupRecordRetry.total and groupRecordWriteTimeout; the 10 minutes leave
+// about 9 for the clocks of the agents that write the record to differ. A
+// token takes about 30 bytes, so a record reaches the 1 MiB ConfigMap limit
+// only past about 60 writes a second for 10 minutes; a group record is
+// written per capture and restore event of its instance. Unmeasured.
+var groupWriteTTL = 10 * time.Minute
+
+// newGroupWriteToken draws a token for one updateGroupRecord call.
+func newGroupWriteToken() string {
+	b := make([]byte, 8)
+	_, _ = rand.Read(b)
+	return hex.EncodeToString(b)
+}
+
+// groupWriteCap is the number of write tokens past which a record keeps
+// only the tokens whose writers may still retry (noteGroupWrite): tens of
+// workers, each writing a few times a minute, stay below it within
+// groupWriteTTL.
+const groupWriteCap = 512
+
+// noteGroupWrite records token on group record d, and drops the tokens
+// older than groupWriteTTL. Past groupWriteCap tokens it drops, too, those
+// older than any writer's retry window (twice groupRecordRetry.total plus
+// groupRecordWriteTimeout), giving up the margin for clock skew only then;
+// a token whose writer may still retry is never dropped.
+func noteGroupWrite(d map[string]string, token string, now time.Time) {
+	window := 2 * (groupRecordRetry.total + groupRecordWriteTimeout)
+	ttl := max(groupWriteTTL, window)
+	n := 0
+	for k, v := range d {
+		if !strings.HasPrefix(k, groupWritePrefix) {
+			continue
+		}
+		at, err := strconv.ParseInt(v, 10, 64)
+		if err != nil || now.Sub(time.Unix(at, 0)) > ttl {
+			delete(d, k)
+			continue
+		}
+		n++
+	}
+	if n >= groupWriteCap {
+		for k, v := range d {
+			if at, _ := strconv.ParseInt(v, 10, 64); strings.HasPrefix(k, groupWritePrefix) && now.Sub(time.Unix(at, 0)) > window {
+				delete(d, k)
+			}
+		}
+	}
+	d[groupWritePrefix+token] = strconv.FormatInt(now.Unix(), 10)
+}
+
+// updateGroupRecord applies change to the group record of key; change
+// returns false to leave the record as it is. Each attempt is bounded by
+// groupRecordWriteTimeout; one that fails on an error the API server may
+// not give again is retried within groupRecordRetry. The change is applied
+// at most once: its write carries a token (groupWritePrefix), and an
+// attempt that finds it in the record, written by an earlier attempt whose
+// reply was lost, does not apply it again. change's own results (variables
+// it sets) are then those of the call that was written.
+func (c *criuAutoRestorer) updateGroupRecord(ctx context.Context, key string, change func(map[string]string) bool) error {
+	return c.updateRecord(ctx, criuGroupConfigMapName(key), change)
+}
+
+// updateRecord is updateGroupRecord on the ConfigMap named name.
+func (c *criuAutoRestorer) updateRecord(ctx context.Context, name string, change func(map[string]string) bool) error {
+	_, err := c.updateRecordToken(ctx, name, change)
+	return err
+}
+
+// updateRecordToken is updateRecord that also returns its write's token,
+// which a write that landed leaves on the record.
+func (c *criuAutoRestorer) updateRecordToken(ctx context.Context, name string, change func(map[string]string) bool) (string, error) {
+	token := newGroupWriteToken()
+	// Even a terminal Update error may be from a second PUT within
+	// client-go after a lost response with Retry-After. Remember any PUT
+	// across client-go, RetryOnConflict and our outer retries. A refusal
+	// on the initial GET still means nothing was sent.
+	sent := false
+	once := func(d map[string]string) bool {
+		if _, written := d[groupWritePrefix+token]; written {
+			return false
+		}
+		if !change(d) {
+			return false
+		}
+		noteGroupWrite(d, token, time.Now())
+		sent = true
+		return true
+	}
+	// One budget for every attempt, the last included: an attempt that
+	// starts near its end is cut short with it, and the write reports
+	// that attempt's error.
+	octx, ocancel := context.WithTimeout(ctx, groupRecordRetry.total)
+	defer ocancel()
+	var final error
+	err := retryUntil(octx, groupRecordRetry.first, groupRecordRetry.most, groupRecordRetry.total, func() (bool, error) {
+		actx, cancel := context.WithTimeout(octx, groupRecordWriteTimeout)
+		defer cancel()
+		err := c.updateRecordOnce(actx, name, once)
+		if err == nil || !retriableAPIError(err) {
+			final = err
+			return true, nil
+		}
+		return false, err
 	})
+	if err == nil {
+		err = final
+	}
+	if err != nil && sent {
+		// Settle on the record before undoing any publication.
+		return token, fmt.Errorf("%w: %v", errRecordWriteUnknown, err)
+	}
+	return token, err
+}
+
+// errRecordWriteUnknown is a record write whose outcome is not known: an
+// attempt's reply was lost after it sent the write, and the attempts after
+// it did not read it back. It is retriable (retriableAPIError): a caller
+// that would undo on a failed write settles it on the record first.
+var errRecordWriteUnknown = errors.New("the record write may have landed")
+
+// updateRecordOnce is one attempt of updateRecord.
+func (c *criuAutoRestorer) updateRecordOnce(ctx context.Context, name string, change func(map[string]string) bool) error {
+	cms := c.a.kubeClient.CoreV1().ConfigMaps(c.a.criuFailedNamespace())
+	// The attempt's own error: retry.RetryOnConflict returns nil for a
+	// first try that ends with its context (wait.Interrupted), which would
+	// report a write that timed out as done.
+	var last error
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		last = func() error {
+			cm, err := cms.Get(ctx, name, metav1.GetOptions{})
+			if err != nil {
+				return err
+			}
+			if cm.Data == nil {
+				cm.Data = map[string]string{}
+			}
+			if !change(cm.Data) {
+				return nil
+			}
+			_, err = cms.Update(ctx, cm, metav1.UpdateOptions{})
+			return err
+		}()
+		return last
+	})
+	if err == nil {
+		err = last
+	}
+	return err
+}
+
+// retriableAPIError reports whether an API call that failed with err may
+// succeed when tried again: not for an object that is gone or a request the
+// API server refuses as such.
+func retriableAPIError(err error) bool {
+	return !apierrors.IsNotFound(err) && !apierrors.IsForbidden(err) && !apierrors.IsUnauthorized(err) &&
+		!apierrors.IsInvalid(err) && !apierrors.IsBadRequest(err) && !apierrors.IsMethodNotSupported(err)
 }
 
 // recordOf reports whether the group record data is of the capture
@@ -1611,15 +2362,12 @@ func (c *criuAutoRestorer) checkpointInstance(ctx context.Context, ranks, compan
 	defer metrics.Active("checkpoint")()
 	capture := time.Now().UTC().Format("20060102T150405.000000000")
 	reqs := make([]CheckpointRequest, 0, len(ranks)+len(companions))
-	// Only an instance of several members restores as a group, whose
-	// placeholders may skip setup.
-	use := len(ranks)+len(companions) > 1
 	// The identity read before the freeze is checked again under it, by
 	// the agent that dumps the rank holding the lease (maybe on another
 	// node).
 	idc := identityCheckFrom(ctx)
 	for i, p := range ranks {
-		req := CheckpointRequest{Namespace: p.Namespace, PodName: p.Name, ContainerName: gpuContainer(p), CaptureID: capture, VolumeUse: use,
+		req := CheckpointRequest{Namespace: p.Namespace, PodName: p.Name, SourcePodUID: string(p.UID), ContainerName: gpuContainer(p), CaptureID: capture,
 			ResetPeersOutside: peerResetFrom(ctx)}
 		if idc != nil && i == idc.Member {
 			req.IdentityCheck = idc
@@ -1627,8 +2375,8 @@ func (c *criuAutoRestorer) checkpointInstance(ctx context.Context, ranks, compan
 		reqs = append(reqs, req)
 	}
 	for _, p := range companions {
-		reqs = append(reqs, CheckpointRequest{Namespace: p.Namespace, PodName: p.Name, ContainerName: companionContainers[p.Name],
-			CaptureID: capture, Companion: true, VolumeUse: use})
+		reqs = append(reqs, CheckpointRequest{Namespace: p.Namespace, PodName: p.Name, SourcePodUID: string(p.UID), ContainerName: companionContainers[p.Name],
+			CaptureID: capture, Companion: true})
 	}
 	if len(reqs) == 1 {
 		// A failed dump puts the pod back as it was.
@@ -1775,58 +2523,154 @@ func (c *criuAutoRestorer) considerGroupRestore(ctx context.Context, pod *corev1
 	go c.restoreGroup(ctx, pod, key, size)
 }
 
+// restoreSharedReason is why leader's instance (group record key) may not
+// be restored because its namespace's instances share companions, "" when
+// it may; an error when that cannot be read yet. A variable so a test can
+// make it refuse at one call (the one after the ranks are chosen).
+var restoreSharedReason = func(c *criuAutoRestorer, ctx context.Context, leader *corev1.Pod, key string) (string, error) {
+	why, err := c.a.sharedCompanionsReason(ctx, leader, nil)
+	if err != nil || why != "" {
+		return why, err
+	}
+	cm, err := c.a.kubeClient.CoreV1().ConfigMaps(c.a.criuFailedNamespace()).Get(ctx, criuGroupConfigMapName(key), metav1.GetOptions{})
+	if err != nil {
+		return "", fmt.Errorf("cannot read the record: %w", err)
+	}
+	if kubeDiscoveryRank(leader) {
+		if why, err = c.a.kubeSharedCompanions(ctx, leader, nil, recordHasCompanions(cm.Data)); err != nil || why != "" {
+			return why, err
+		}
+	}
+	// A placeholder carries the group's annotations, not the cache rank
+	// stamps: the record says how many GPU ranks it has.
+	return c.a.replicasShareCompanions(ctx, leader, nil, recordGPURanks(cm.Data) == 1, recordHasCompanions(cm.Data), true)
+}
+
+// groupDriverCheck is groupDriverMismatch; a variable so a test can make
+// a rank's node run another driver.
+var groupDriverCheck = (*criuAutoRestorer).groupDriverMismatch
+
+// claimInstanceCompanions is claimCompanions; a variable so a test can
+// make another leader hold a companion.
+var claimInstanceCompanions = claimCompanions
+
 // mayRestoreShared reports whether leader's group restore may go on as
 // far as shared companions go (grove_replicas.go). When the namespace runs
 // several Grove instances, the restore ends as not run, so its ranks start
 // cold rather than hold their GPUs waiting. When their count cannot be
 // read yet, it is tried again on the leader's next event.
-func (c *criuAutoRestorer) mayRestoreShared(ctx context.Context, leader *corev1.Pod, key string, log *logrus.Entry) bool {
-	why, err := c.a.sharedCompanionsReason(ctx, leader, nil)
+//
+// owned is the pods the restore has chosen (ownedUIDs), nil before it
+// chose any: its end deletes only those (failOwned).
+func (c *criuAutoRestorer) mayRestoreShared(ctx context.Context, leader *corev1.Pod, key string, owned map[types.UID]bool, log *logrus.Entry) bool {
+	why, err := restoreSharedReason(c, ctx, leader, key)
 	if err != nil {
 		log.WithError(err).Warn("CRIU group restore: trying again on the leader's next event")
 		c.attempted.Delete("restore/" + string(leader.UID))
 		return false
 	}
-	if why == "" {
-		cm, gerr := c.a.kubeClient.CoreV1().ConfigMaps(c.a.criuFailedNamespace()).Get(ctx, criuGroupConfigMapName(key), metav1.GetOptions{})
-		if gerr != nil {
-			log.WithError(gerr).Warn("CRIU group restore: cannot read the record; trying again on the leader's next event")
-			c.attempted.Delete("restore/" + string(leader.UID))
-			return false
-		}
-		if kubeDiscoveryRank(leader) {
-			why, err = c.a.kubeSharedCompanions(ctx, leader, nil, recordHasCompanions(cm.Data))
-		}
-		if err == nil && why == "" {
-			// A placeholder carries the group's annotations, not the cache
-			// rank stamps: the record says how many GPU ranks it has.
-			why, err = c.a.replicasShareCompanions(ctx, leader, nil, recordGPURanks(cm.Data) == 1, recordHasCompanions(cm.Data), true)
-		}
-		if err != nil {
-			log.WithError(err).Warn("CRIU group restore: trying again on the leader's next event")
-			c.attempted.Delete("restore/" + string(leader.UID))
-			return false
-		}
-	}
 	if why != "" {
-		c.failGroup(ctx, leader, key, false, errors.New(why), log)
+		c.failOwned(ctx, leader, key, false, owned, errors.New(why), log)
 		return false
 	}
 	return true
 }
 
+// errPlaceholdersUnschedulable: a placeholder of the restore could not be
+// scheduled, as the cluster has no room for it. That says nothing about the
+// capture: the restore counts as a node refusal (the configuration starts
+// cold for criuGroupNodeRefusalHold), not as a stall, which after
+// criuGroupMaxStalls retires a complete capture for good.
+var errPlaceholdersUnschedulable = report.Sentinel(report.NewCode("PLACEHOLDERS_UNSCHEDULABLE"), report.Msg("a placeholder cannot be scheduled: the cluster has no room for it"))
+
+// groupPlaceholderWait and groupPlaceholderPoll are how long restoreGroup
+// waits for an instance's placeholders to run (criuGroupPlaceholderWait)
+// and how often it looks; tests shorten them.
+var (
+	groupPlaceholderWait = criuGroupPlaceholderWait
+	groupPlaceholderPoll = 5 * time.Second
+)
+
+// placeholderWaitError is why the wait for the placeholders of leader's
+// instance (group key) ran out, pods being the namespace as listed when
+// it ran out (never an older listing):
+// errPlaceholdersUnschedulable when one of them is unschedulable. Only the
+// instance's own placeholders count: another instance of the same
+// configuration in the namespace shares the key, and its unschedulable
+// placeholder says nothing about why this one's did not run.
+func placeholderWaitError(pods []corev1.Pod, leader *corev1.Pod, key string, waitErr error) error {
+	for i := range pods {
+		p := &pods[i]
+		if p.Annotations[webhook.CRIUGroupAnnotation] != key || p.Spec.NodeName != "" || p.Status.Phase != corev1.PodPending || !groupMember(leader, p) {
+			continue
+		}
+		for _, c := range p.Status.Conditions {
+			if c.Type == corev1.PodScheduled && c.Status == corev1.ConditionFalse && c.Reason == corev1.PodReasonUnschedulable {
+				return fmt.Errorf("placeholders not running after %s: %w: %s/%s: %w", groupPlaceholderWait, errPlaceholdersUnschedulable, p.Namespace, p.Name, waitErr)
+			}
+		}
+	}
+	return fmt.Errorf("placeholders not running after %s: %w", groupPlaceholderWait, waitErr)
+}
+
 func (c *criuAutoRestorer) restoreGroup(ctx context.Context, leader *corev1.Pod, key string, size int) {
 	a := c.a
 	log := a.log.WithFields(logrus.Fields{"criuGroup": key, "pod": leader.Namespace + "/" + leader.Name, "size": size})
-	if !c.mayRestoreShared(ctx, leader, key, log) {
+	ok, token, err := c.beginAttemptToken(ctx, key, leader)
+	if !errors.Is(err, errAttemptsFull) {
+		c.attemptsFullSince.Delete(leader.UID)
+	} else if first, _ := c.attemptsFullSince.LoadOrStore(leader.UID, time.Now()); time.Since(first.(time.Time)) > groupPlaceholderWait {
+		// A record full of running instances' attempts may stay so: after
+		// the placeholder wait, the instance ends as a node refusal, so
+		// the configuration starts cold for the hold rather than waiting
+		// without end.
+		c.attemptsFullSince.Delete(leader.UID)
+		c.failGroup(ctx, leader, key, false, fmt.Errorf("%w; waited %s", errAttemptsFull, groupPlaceholderWait), log)
+		return
+	}
+	if err != nil || !ok {
+		c.forgetRenewal(leader.UID, token)
+		// Another live leader drives the instance's restore, or the
+		// record cannot be read: the leader's next event asks again.
+		log.WithError(err).WithField("held", err == nil).Info("CRIU group restore: not starting; trying again on the leader's next event")
+		c.attempted.Delete("restore/" + string(leader.UID))
+		return
+	}
+	// The attempt's token: its claims on the pods (restore_claim.go), and
+	// what its end undoes (endGroup). Its lease, written with its entry, is
+	// renewed while it runs and dropped when it returns: from then on none
+	// of its claims is live.
+	log = log.WithField("attempt", token)
+	c.runningTokens.Store(token, struct{}{})
+	leaseCtx, stopLease := context.WithCancel(ctx)
+	leaseDone := make(chan struct{})
+	go func() {
+		defer close(leaseDone)
+		c.renewLease(leaseCtx, key, leader, token, log)
+	}()
+	defer func() {
+		stopLease()
+		// A renewal in flight ends first (each is bounded by
+		// claimLeaseMargin): none lands after the lease is dropped, nor
+		// records a renewal after the attempt.
+		<-leaseDone
+		c.runningTokens.Delete(token)
+		c.begun.Delete(token)
+		c.forgetRenewal(leader.UID, token)
+		c.dropLease(context.WithoutCancel(ctx), key, token, log)
+		c.retireAttemptRecord(context.WithoutCancel(ctx), key, log)
+	}()
+	if !c.mayRestoreShared(ctx, leader, key, nil, log) {
 		return
 	}
 	t0 := time.Now()
 	var ranks []*corev1.Pod
 	var waitErr error
+	var listed []corev1.Pod
 	for {
 		pods, err := a.kubeClient.CoreV1().Pods(leader.Namespace).List(ctx, metav1.ListOptions{})
 		if err == nil {
+			listed = pods.Items
 			if err := doubledSlot(pods.Items, leader, key); err != nil {
 				// No restore can use both; replacements are admitted anew.
 				c.failGroup(ctx, leader, key, false, err, log)
@@ -1848,16 +2692,30 @@ func (c *criuAutoRestorer) restoreGroup(ctx context.Context, leader *corev1.Pod,
 				return
 			}
 		} else {
-			waitErr = err
+			// An older listing says nothing about the placeholders now: one
+			// unschedulable then may be scheduled since, its wait the
+			// capture's to answer for.
+			waitErr, listed = err, nil
 		}
 		if ctx.Err() != nil {
 			return // the agent stops; the next one drives the restore
 		}
-		if time.Since(t0) > criuGroupPlaceholderWait {
-			c.failGroup(ctx, leader, key, false, fmt.Errorf("placeholders not running after %s: %w", criuGroupPlaceholderWait, waitErr), log)
+		if time.Since(t0) > groupPlaceholderWait {
+			if listed == nil {
+				// The last listing failed: the wait is classified from a
+				// fresh one, so a placeholder still unschedulable remains a
+				// node refusal. None to be had, it is a stall.
+				if pods, err := a.kubeClient.CoreV1().Pods(leader.Namespace).List(ctx, metav1.ListOptions{}); err == nil {
+					listed = pods.Items
+				}
+				if ctx.Err() != nil {
+					return // the agent stopped during it; the next one drives the restore
+				}
+			}
+			c.failGroup(ctx, leader, key, false, placeholderWaitError(listed, leader, key, waitErr), log)
 			return
 		}
-		time.Sleep(5 * time.Second)
+		time.Sleep(groupPlaceholderPoll)
 	}
 
 	// Every rank's restore is its pod's to ask for, so each is checked as
@@ -1875,19 +2733,67 @@ func (c *criuAutoRestorer) restoreGroup(ctx context.Context, leader *corev1.Pod,
 			return
 		}
 	}
+	// The attempt owns the ranks it chose, by UID: recorded on its attempt
+	// entry in one fenced swap before any route, identity or restore
+	// write, so every ending (endGroup) knows them and a newer attempt's
+	// end can tell them from its own. Already superseded, it ends here,
+	// having restored nothing: its ranks are plain placeholders, the
+	// newer attempt's to choose. A record that cannot be read or written
+	// says nothing yet: the leader's next event tries again.
+	superseded := false
+	if uerr := c.updateLeaseRecord(ctx, key, token, func(d map[string]string, rec string) bool {
+		if superseded = !c.attemptOwns(d, rec, leader, token); superseded {
+			return false
+		}
+		return recordAttemptRanks(d, leader, ranks)
+	}); uerr != nil {
+		log.WithError(uerr).Warn("CRIU group restore: cannot record the attempt's ranks yet; trying again on the leader's next event")
+		c.attempted.Delete("restore/" + string(leader.UID))
+		return
+	}
+	if superseded {
+		log.Warn("CRIU group restore: another restore of the instance started before this one restored anything; ending it")
+		return
+	}
+	// Each chosen rank carries the attempt's claim from now on, bound to
+	// the pod as it was read: a pod another live attempt claimed or that
+	// changed since is a conflict, and the attempt ends. Until its restore
+	// starts (restoreStarted), every exit releases its claims: no restore
+	// ran in its pods (restore_claim.go; TestRestoreGroup_EveryExitBeforeTheRestoreReleasesTheClaims
+	// checks this source).
+	restoreStarted := false
+	defer func() {
+		if !restoreStarted {
+			c.releaseClaims(context.WithoutCancel(ctx), ranks, token, log)
+		}
+	}()
+	if err := c.claimRanks(ctx, ranks, claimChosen, token); err != nil {
+		c.failRanks(ctx, leader, key, ranks, false, err, log)
+		return
+	}
+	// Still the instance's attempt once it holds its ranks: one that lost
+	// the instance meanwhile takes nothing over.
+	if serr := c.attemptStillCurrent(ctx, key, leader, token); serr != nil {
+		c.failRanks(ctx, leader, key, ranks, false, serr, log)
+		return
+	}
 	// A capture is restored only under the driver it was taken with, on
 	// every rank's node (driver_gate.go). Not run, and not held against the
 	// capture: the replacements are admitted under the drivers as they are
 	// now.
-	if why := c.groupDriverMismatch(ctx, key, ranks); why != "" {
-		c.failGroup(ctx, leader, key, false, fmt.Errorf("%w: %s", errCheckpointUnavailable, why), log)
+	if why := groupDriverCheck(c, ctx, key, ranks); why != "" {
+		c.failRanks(ctx, leader, key, ranks, false, fmt.Errorf("%w: %s", errCheckpointUnavailable, why), log)
 		return
 	}
 	// failGroup deletes the pods after it has blocked their checkpoints. Were
 	// the driver to delete them first, their replacements could be admitted
 	// as placeholders of the same checkpoints and wait for a restore that
 	// never comes.
-	req := GroupRestoreRequest{Members: make([]GroupRestoreMember, size), KeepFailedPods: true, ServiceAddrs: c.groupServiceAddrs(ctx, key)}
+	// Every member refusing as already running a GPU process is a
+	// failure, as for a namespace restore: a GPU process in the
+	// placeholder is no proof the restored engine runs, and a restore an
+	// agent restart cut short is ended by its restoring claims (sweep).
+	req := GroupRestoreRequest{Members: make([]GroupRestoreMember, size), KeepFailedPods: true, ServiceAddrs: c.groupServiceAddrs(ctx, key), refusedIsFailure: true}
 	for i, p := range ranks {
 		req.Members[i] = GroupRestoreMember{
 			CheckpointID:             p.Annotations[webhook.CRIURestoreAnnotation],
@@ -1901,17 +2807,17 @@ func (c *criuAutoRestorer) restoreGroup(ctx context.Context, leader *corev1.Pod,
 	// Placeholders an earlier agent admitted for a scaling group of
 	// several replicas start cold instead: each replica's restore would
 	// restore the companions they share (grove_replicas.go).
-	if !c.mayRestoreShared(ctx, leader, key, log) {
+	if !c.mayRestoreShared(ctx, leader, key, ownedUIDs(append([]*corev1.Pod{leader}, ranks...)), log) {
 		return
 	}
 	// A companion is restored by one group restore only. Losing it to
 	// another live leader ends this leader's restore as not run: its ranks
 	// start again, and the claimed companions are spared
 	// (groupPlaceholders).
-	if err := claimCompanions(ctx, a.kubeClient, ranks, leader); err != nil {
+	if err := claimInstanceCompanions(ctx, a.kubeClient, ranks, leader); err != nil {
 		var claimed errCompanionClaimed
 		if errors.As(err, &claimed) {
-			c.failGroup(ctx, leader, key, false, err, log)
+			c.failRanks(ctx, leader, key, ranks, false, err, log)
 			return
 		}
 		log.WithError(err).Warn("CRIU group restore: cannot claim the companions yet; trying again on the leader's next event")
@@ -1921,10 +2827,21 @@ func (c *criuAutoRestorer) restoreGroup(ctx context.Context, leader *corev1.Pod,
 	// Before the restore: a rank that registers through Kubernetes is
 	// routed to only once its registration names its placeholder. Not
 	// written, the instance starts cold rather than restore unreachable.
-	if err := c.writeGroupRegistrations(ctx, key, ranks); err != nil {
-		c.failGroup(ctx, leader, key, false, fmt.Errorf("registrations: %w", err), log)
+	// A rank whose container is ready while it is a placeholder gets its
+	// registration only after the restore (kube_discovery.go).
+	later, err := c.writeGroupRegistrations(ctx, token, key, ranks)
+	if err != nil {
+		c.failRanks(ctx, leader, key, ranks, false, fmt.Errorf("registrations: %w", err), log)
 		return
 	}
+	// Release the instance claims on return unless we release them
+	// before a retry or hand them to the publication.
+	releaseOnReturn := true
+	defer func() {
+		if releaseOnReturn {
+			c.a.releaseClaimsOf(context.WithoutCancel(ctx), later)
+		}
+	}()
 	log.Info("CRIU group restore: every placeholder runs; restoring the instance")
 	rctx, cancel := context.WithTimeout(ctx, criuAutoRestoreTimeout)
 	defer cancel()
@@ -1938,36 +2855,207 @@ func (c *criuAutoRestorer) restoreGroup(ctx context.Context, leader *corev1.Pod,
 			func() { c.attempted.Delete("restore/" + string(leader.UID)) }, log)
 		return
 	}
-	_, err := restoreInstance(a, rctx, req, log)
+	// Every check before the restore passed. Restoring from here on: every
+	// rank's claim says so, after one more check that this is still the
+	// instance's attempt, each bound to the pod as this attempt last wrote
+	// it. A rank whose claim is restoring is never a restore target, and
+	// is deleted once its attempt is not live (restore_claim.go).
+	if serr := c.attemptStillCurrent(ctx, key, leader, token); serr != nil {
+		keeper.restored(serr)
+		c.failRanks(ctx, leader, key, ranks, false, serr, log)
+		return
+	}
+	if err := c.claimRanks(ctx, ranks, claimRestoring, token); err != nil {
+		keeper.restored(err)
+		c.failRanks(ctx, leader, key, ranks, false, err, log)
+		return
+	}
+	restoreStarted = true
+	_, err = restoreInstance(a, rctx, req, log)
+	finished := time.Now() // the restored marks' time
 	keeper.restored(err)
 	if ac := new(addressCollision); errors.As(err, &ac) {
-		c.replaceColliding(ctx, leader, key, ac, log)
+		// replaceColliding can immediately retry on the same leader.
+		// Finish releasing its instance claims first, so a deferred
+		// delete cannot race the retry's takeover of a claim.
+		c.a.releaseClaimsOf(context.WithoutCancel(ctx), later)
+		releaseOnReturn = false
+		c.releaseClaims(context.WithoutCancel(ctx), ranks, token, log)
+		c.replaceColliding(ctx, leader, key, token, ranks, ac, log)
 		return
 	}
 	if err == nil {
-		log.WithField("duration", time.Since(t0).Round(time.Millisecond).String()).Info("CRIU group restore: restored")
-		c.observeRestore(key, leader, a.podGPU(ctx, leader), gpuRanks(ranks), metrics.RestoreRestored, nil, time.Since(t0), log)
+		wctx := context.WithoutCancel(ctx)
+		owned := ownedUIDs(append([]*corev1.Pod{leader}, ranks...))
+		id := leader.Annotations[webhook.CRIURestoreAnnotation]
+		var took time.Duration
+		// Restored only once its commit lands (restore_publish.go). Every
+		// step is fenced at its write: the record is read again just
+		// before it (attemptStillCurrent), and a read that finds another
+		// restore of the instance started, or cannot tell, fails the
+		// publication. Any failure, from here to the commit, undoes it
+		// all in one place: the routes are withdrawn, and the ranks it
+		// restored, marked or not, are deleted by UID (endGroup; a
+		// superseded attempt deletes only its own, by their claims).
+		pub := c.beginPublish(wctx, publishEnd{
+			check: func() error { return c.attemptStillCurrent(wctx, key, leader, token) },
+			failed: func(cause error) {
+				if errors.Is(cause, errAttemptSuperseded) {
+					log.WithError(cause).Warn("CRIU group restore: another restore of the instance started while this one published; ending it")
+				}
+				c.observeRestore(key, leader, a.podGPU(ctx, leader), gpuRanks(ranks), metrics.RestoreNotRun, cause, 0, log)
+				c.endGroup(ctx, leader, key, false, true, owned, cause, log)
+			},
+			restored: func() {
+				log.WithField("duration", took.Round(time.Millisecond).String()).Info("CRIU group restore: restored")
+				c.observeRestore(key, leader, a.podGPU(ctx, leader), gpuRanks(ranks), metrics.RestoreRestored, nil, took, log)
+			},
+		}, log)
+		defer pub.undoUnlessCommitted()
+		pub.claims(later)
+		releaseOnReturn = false // the publication's undo releases the claims
+		// Watched before it is routed to or declared restored: every
+		// restored instance with a route is watched (its own entries,
+		// never the capture's record, restored_watch_entries.go).
+		if werr := pub.watches(c, key, ranks); werr != nil {
+			return
+		}
+		// The routes only now, to watched ranks, then the marks. A rank
+		// replaced or gone at its mark is not marked (errRankNotMarked).
+		if werr := pub.routes(later); werr != nil {
+			return
+		}
 		uids := make([]string, 0, len(ranks))
 		for _, p := range ranks {
-			a.markRestored(context.WithoutCancel(ctx), p.Namespace, p.Name, log)
+			if merr := pub.mark(p, finished); merr != nil {
+				return
+			}
 			uids = append(uids, string(p.UID)+"/"+p.Annotations[webhook.CRIURestoreContainerAnnotation])
 		}
-		id := leader.Annotations[webhook.CRIURestoreAnnotation]
-		took, now := time.Since(t0), time.Now()
-		if uerr := c.updateGroupRecord(context.WithoutCancel(ctx), key, func(d map[string]string) bool {
-			// The pods this restore made: the restored-pod watch acts on a
-			// rank only when its group record names it.
-			changed := recordRestored(d, id, strings.Join(uids, ","))
-			return recordRestoreHistory(d, id, now, took, ranks[0].UID) || changed
-		}); uerr != nil && !apierrors.IsNotFound(uerr) {
-			log.WithError(uerr).Warn("CRIU group restore: cannot record the restored pods; their engines are not watched")
-		}
+		took = time.Since(t0)
+		pods, now := strings.Join(uids, ","), time.Now()
+		_ = pub.commit(func() error {
+			return c.commitGroupRestore(wctx, key, leader, token)
+		}, func() {
+			// The restore stands. Until the record names its pods, the
+			// first rank's claim lets the sweep recover verification
+			// after an API failure or an agent restart.
+			release := ranks
+			if recordErr := c.recordGroupRestore(wctx, key, leader, token, id, pods, ranks[0].UID, took, now, log); recordErr != nil {
+				release = ranks[1:]
+			}
+			c.releaseClaims(wctx, release, token, log)
+		})
 		return
 	}
 	if ctx.Err() != nil && !errors.As(err, new(*groupRestoreFailure)) {
 		return // the agent stops before the restore ran
 	}
-	c.failGroup(ctx, leader, key, errors.As(err, new(*groupRestoreFailure)), err, log)
+	// Only the pods this restore chose, by the UIDs it chose them under:
+	// a rollout may have replaced them while it ran (failRanks).
+	c.failRanks(ctx, leader, key, ranks, errors.As(err, new(*groupRestoreFailure)), err, log)
+}
+
+// commitGroupRestore is a group restore's commit: one compare-and-swap,
+// on its attempt's home record (beginAttemptToken), refused when the
+// attempt no longer owns that record (attemptOwns, and its entry there
+// still its token: settleAttempt removes it) or its lease lapsed. It
+// writes the commit entry (committedKey) and the fence alone: the pods
+// the restore made, its history and its cleared counters are bookkeeping
+// after it (recordGroupRestore), on either home. nil only when it
+// landed: any error, the home record gone (NotFound) among them, a
+// takeover seen in it (errAttemptSuperseded) or a lapsed lease
+// (errLeaseLapsed), fails the restore. A write whose outcome is not known
+// (its reply lost, and the API server not answering for the rest of its
+// retries) is settled on the record (settleAttempt): committed, or never
+// to be; one that cannot be settled is errCommitUnsettled, neither.
+func (c *criuAutoRestorer) commitGroupRestore(ctx context.Context, key string, leader *corev1.Pod, token string) error {
+	home := c.attemptHome(key, token)
+	superseded, lapsed := false, false
+	err := c.updateRecord(ctx, home, func(d map[string]string) bool {
+		// A recapture can replace the record between a lost reply and
+		// this retry. It carries the commit entry, but neither the
+		// attempt nor the per-write token (takeGroupRecord).
+		if _, committed := d[committedKey(token)]; committed {
+			return false
+		}
+		if superseded = !c.attemptOwns(d, home, leader, token) || attemptToken(d[groupAttemptKey(leader)]) != token; superseded {
+			return false
+		}
+		// Lapsed: another agent may take the attempt as not live, and end
+		// its ranks; it settles the attempt here first.
+		if lapsed = c.leaseLapsed(leader.UID); lapsed {
+			return false
+		}
+		// The commit entry, in the fence's write: the one fact that the
+		// group restored, which the sweep reads for a rank whose claim
+		// the attempt could not release (settleAttempt).
+		now := time.Now()
+		pruneCommitted(d, now, c.a.heldCommits(ctx, d, now))
+		d[committedKey(token)] = commitEntry(now, token)
+		return true
+	})
+	if err != nil {
+		if !retriableAPIError(err) {
+			return fmt.Errorf("commit the restore: %w", err)
+		}
+		committed, serr := c.settleAttempt(context.WithoutCancel(ctx), key, token)
+		switch {
+		case serr != nil:
+			return fmt.Errorf("%w: %v (the commit: %v)", errCommitUnsettled, serr, err)
+		case committed:
+			return nil
+		}
+		return fmt.Errorf("commit the restore: %w", err)
+	}
+	if superseded {
+		return errAttemptSuperseded
+	}
+	if lapsed {
+		return errLeaseLapsed
+	}
+	return nil
+}
+
+// attemptHome is the home record of attempt token of group key: the
+// group record, or the attempt's own record (beginAttemptToken).
+func (c *criuAutoRestorer) attemptHome(key, token string) string {
+	if b, ok := c.begun.Load(token); ok {
+		return b.(attemptBegun).home
+	}
+	return criuGroupConfigMapName(key)
+}
+
+// recordGroupRestore is a committed group restore's bookkeeping, on
+// either home: the group record names the pods it made (which
+// verification reads; it acts on them once named, on a later event of the
+// pods), gets its history, and its counters cleared. The commit proved
+// the attempt's ownership; a group record the leader may not act under
+// (groupRecordRefusal: another configuration's), gone, taken over since,
+// or not written is logged, and the restore stands. An API error leaves
+// verification to the claim sweep (recoverGroupVerification).
+func (c *criuAutoRestorer) recordGroupRestore(ctx context.Context, key string, leader *corev1.Pod, token, id, pods string, first types.UID, took time.Duration, now time.Time, log *logrus.Entry) error {
+	group := criuGroupConfigMapName(key)
+	if why, err := c.groupRecordRefusal(ctx, leader, key); err != nil || why != "" {
+		log.WithError(err).WithField("reason", why).Warn("CRIU group restore: restored, but the leader may not act under the capture's record; not naming the pods there")
+		return err
+	}
+	taken := false
+	err := c.updateGroupRecord(ctx, key, func(d map[string]string) bool {
+		if taken = !c.attemptOwns(d, group, leader, token); taken {
+			return false
+		}
+		changed := recordRestored(d, id, pods)
+		return recordRestoreHistory(d, id, now, took, first) || changed
+	})
+	switch {
+	case err != nil && !apierrors.IsNotFound(err):
+		log.WithError(err).Warn("CRIU group restore: restored, but the capture's record does not name the restored pods")
+		return err
+	case taken:
+		log.Warn("CRIU group restore: restored, but another restore of the instance holds the capture's record now; not naming the pods there")
+	}
+	return nil
 }
 
 // placeholderWithoutAgent is why a placeholder of leader's instance (group
@@ -2005,7 +3093,11 @@ func (c *criuAutoRestorer) placeholderWithoutAgent(ctx context.Context, pods []c
 // their instance's leader drives the restore again (this one, unless it is
 // among them). The group record counts the replacements across leaders;
 // past criuGroupMaxReplacements the instance starts cold.
-func (c *criuAutoRestorer) replaceColliding(agentCtx context.Context, leader *corev1.Pod, key string, ac *addressCollision, log *logrus.Entry) {
+//
+// Only the restore's own ranks are deleted, each bound to the UID the
+// restore chose it under: a pod of that name another rollout made since
+// is not this restore's to replace.
+func (c *criuAutoRestorer) replaceColliding(agentCtx context.Context, leader *corev1.Pod, key, token string, ranks []*corev1.Pod, ac *addressCollision, log *logrus.Entry) {
 	ctx := context.WithoutCancel(agentCtx)
 	id := leader.Annotations[webhook.CRIURestoreAnnotation]
 	// A replaced companion's slot is its replacement's: its claim, held for
@@ -2022,9 +3114,15 @@ func (c *criuAutoRestorer) replaceColliding(agentCtx context.Context, leader *co
 			claims = append(claims, claimKey(ns, o))
 		}
 	}
+	// A restore another one of the instance superseded counts no
+	// replacement, releases no claim and replaces nothing: checked at the
+	// write (attemptOwns).
 	n := 0
+	stale, counted := false, false
 	if err := c.updateGroupRecord(ctx, key, func(d map[string]string) bool {
-		if !recordOf(d, id) {
+		stale = !c.attemptOwns(d, criuGroupConfigMapName(key), leader, token)
+		counted = !stale && recordOf(d, id)
+		if !counted {
 			return false
 		}
 		n, _ = strconv.Atoi(d["replacements"])
@@ -2035,17 +3133,40 @@ func (c *criuAutoRestorer) replaceColliding(agentCtx context.Context, leader *co
 		}
 		return true
 	}); err != nil && !apierrors.IsNotFound(err) {
-		log.WithError(err).Warn("CRIU group restore: cannot update the group record")
+		log.WithError(err).Warn("CRIU group restore: cannot update the group record; trying again on the leader's next event")
+		c.attempted.Delete("restore/" + string(leader.UID))
+		return
+	}
+	if stale {
+		log.Warn("CRIU group restore: another restore of the instance started since; replacing nothing")
+		return
+	}
+	if !counted {
+		// No record names the checkpoint any more (gone, or another
+		// capture's): nothing authorizes a replacement or bounds it. The
+		// leader's next event decides again.
+		log.Warn("CRIU group restore: the group record no longer names the checkpoint; replacing nothing")
+		c.attempted.Delete("restore/" + string(leader.UID))
+		return
 	}
 	log = log.WithFields(logrus.Fields{"replace": ac.Pods, "replacements": n})
 	if n > criuGroupMaxReplacements {
-		c.failGroup(ctx, leader, key, false, fmt.Errorf("%w; replaced target pods %d times", ac, n-1), log)
+		c.failRanks(ctx, leader, key, ranks, false, fmt.Errorf("%w; replaced target pods %d times", ac, n-1), log)
 		return
+	}
+	chosen := make(map[string]types.UID, len(ranks))
+	for _, p := range ranks {
+		chosen[p.Namespace+"/"+p.Name] = p.UID
 	}
 	log.Warn("CRIU group restore: a target pod got an address another pod of the instance had at capture; replacing it before restoring")
 	for _, name := range ac.Pods {
 		ns, pod, _ := strings.Cut(name, "/")
-		if err := c.a.kubeClient.CoreV1().Pods(ns).Delete(ctx, pod, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
+		uid, ok := chosen[name]
+		if !ok || uid == "" {
+			log.WithField("placeholder", name).Warn("CRIU group restore: a colliding pod is not among the restore's ranks; not replacing it")
+			continue
+		}
+		if err := c.a.kubeClient.CoreV1().Pods(ns).Delete(ctx, pod, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &uid}}); err != nil && !apierrors.IsNotFound(err) && !apierrors.IsConflict(err) {
 			log.WithError(err).WithField("placeholder", name).Error("CRIU group restore: could not replace the target pod")
 		}
 	}
@@ -2058,34 +3179,49 @@ func (c *criuAutoRestorer) replaceColliding(agentCtx context.Context, leader *co
 }
 
 // groupRestoredPodsKey in a group record lists the pods its last restore
-// made, as UID/container, comma-separated.
+// made, as UID/container, comma-separated: what verification reads
+// (restored_verify.go). Never what the restored-pod watch reads: a later
+// restore of the same capture replaces it, and each restore's pods are
+// watched from their own entries (restored_watch_entries.go).
 const groupRestoredPodsKey = "restoredPods"
 
-// groupRestoredContainer returns the container the agent restored into
-// pod uid as a rank of group record key, per the record, or "" when the
-// record names no such pod.
-func (c *criuAutoRestorer) groupRestoredContainer(ctx context.Context, key string, uid types.UID) (string, error) {
-	cm, err := c.a.kubeClient.CoreV1().ConfigMaps(c.a.criuFailedNamespace()).Get(ctx, criuGroupConfigMapName(key), metav1.GetOptions{})
+// livePodUIDs returns the UID of every pod in the cluster, for
+// restoreGroup to tell which watched entries' pods are gone. The replicas
+// of one configuration may run in several namespaces.
+func (c *criuAutoRestorer) livePodUIDs(ctx context.Context) (map[string]bool, error) {
+	pods, err := c.a.kubeClient.CoreV1().Pods(metav1.NamespaceAll).List(ctx, metav1.ListOptions{})
 	if err != nil {
-		if apierrors.IsNotFound(err) {
-			return "", nil
-		}
-		return "", err
+		return nil, err
 	}
-	for _, e := range strings.Split(cm.Data[groupRestoredPodsKey], ",") {
-		if u, container, ok := strings.Cut(e, "/"); ok && u == string(uid) && container != "" {
-			return container, nil
-		}
+	live := make(map[string]bool, len(pods.Items))
+	for i := range pods.Items {
+		live[string(pods.Items[i].UID)] = true
 	}
-	return "", nil
+	return live, nil
 }
 
 // failGroup ends a group restore that did not succeed: it deletes every
-// pod of the instance admitted for it, so their replacements start again.
+// pod of the instance admitted for it, so their replacements start again,
+// but only while its leader is still there (endGroup).
 // A restore that ran and failed (restoreFailed) also blocks the
 // checkpoints and lets the configuration be captured again; any other
 // failure keeps them, and counts toward criuGroupMaxStalls.
 func (c *criuAutoRestorer) failGroup(ctx context.Context, leader *corev1.Pod, key string, restoreFailed bool, cause error, log *logrus.Entry) {
+	c.failOwned(ctx, leader, key, restoreFailed, nil, cause, log)
+}
+
+// failRanks is failGroup for a restore that has chosen its ranks: it
+// deletes only those pods (by UID), never a pod the instance lists by the
+// time it fails. A rollout may replace the ranks under the same names
+// while the restore runs (a peer question can take minutes); the
+// replacements are another restore's to drive, and this one's failure
+// must not delete them.
+func (c *criuAutoRestorer) failRanks(ctx context.Context, leader *corev1.Pod, key string, ranks []*corev1.Pod, restoreFailed bool, cause error, log *logrus.Entry) {
+	c.failOwned(ctx, leader, key, restoreFailed, ownedUIDs(append([]*corev1.Pod{leader}, ranks...)), cause, log)
+}
+
+// failOwned is failGroup fenced to owned (ownedMembers).
+func (c *criuAutoRestorer) failOwned(ctx context.Context, leader *corev1.Pod, key string, restoreFailed bool, owned map[types.UID]bool, cause error, log *logrus.Entry) {
 	outcome := metrics.RestoreNotRun
 	switch {
 	case restoreFailed && onFaultyGPU(cause) != nil:
@@ -2094,20 +3230,424 @@ func (c *criuAutoRestorer) failGroup(ctx context.Context, leader *corev1.Pod, ke
 		outcome = metrics.RestoreFailed
 	}
 	c.observeRestore(key, leader, c.a.podGPU(ctx, leader), c.instanceRanks(ctx, leader), outcome, cause, 0, log)
-	c.endGroup(ctx, leader, key, restoreFailed, false, cause, log)
+	c.endGroup(ctx, leader, key, restoreFailed, false, owned, cause, log)
+}
+
+// ownedUIDs is the set of pods' UIDs: the pods a restore itself chose,
+// the only ones its end may delete or unregister (endGroup).
+func ownedUIDs(pods []*corev1.Pod) map[types.UID]bool {
+	out := make(map[types.UID]bool, len(pods))
+	for _, p := range pods {
+		if p != nil && p.UID != "" {
+			out[p.UID] = true
+		}
+	}
+	return out
+}
+
+// ownedMembers fences what endGroup acts on to what the ending restore
+// owns: with owned, only those UIDs (the list endGroup takes only says
+// which of them are still there, never adds a pod); without (a restore
+// ended before it chose its ranks), the instance as listed.
+func ownedMembers(members []*corev1.Pod, owned map[types.UID]bool) []*corev1.Pod {
+	if owned == nil {
+		return members
+	}
+	return slices.DeleteFunc(members, func(p *corev1.Pod) bool { return !owned[p.UID] })
+}
+
+// podLive reports whether pod is among pods under its UID and not being
+// deleted.
+func podLive(pods []corev1.Pod, pod *corev1.Pod) bool {
+	for i := range pods {
+		if pods[i].UID == pod.UID {
+			return pods[i].DeletionTimestamp == nil
+		}
+	}
+	return false
+}
+
+// groupAttemptPrefix keys, in a group record, the restore attempt that
+// currently drives each instance restoring from it (groupAttemptKey): the
+// fence every write a restore's end makes is checked against at the write.
+// Its value is "<namespace>/<driver UID>@<RFC3339 start>", and, once that
+// restore made its ranks, ";<rank UID>,<rank UID>...".
+const groupAttemptPrefix = "attempt."
+
+// groupAttemptsMax bounds the attempt entries of a record (instances of
+// one configuration, some 60 bytes each plus their ranks). A new entry
+// makes room only from entries none of whose pods (driver or restored
+// ranks) is there; with no room, the restore does not start
+// (errAttemptsFull), so no live restore's fence is ever dropped.
+const groupAttemptsMax = 256
+
+// errAttemptsFull: the record holds groupAttemptsMax attempt entries of
+// restores whose pods are all still there.
+var errAttemptsFull = errors.New("the group record holds the attempts of too many running instances")
+
+// errAttemptSuperseded: another restore of the instance started since this
+// one did (attemptCurrent).
+var errAttemptSuperseded = errors.New("another restore of the instance started since")
+
+// attemptStillCurrent reads the record that holds leader's attempt token
+// of key (leaseRecordOf) and reports whether leader's
+// restore is still its instance's current attempt: nil when it is,
+// errAttemptSuperseded when another restore started since, errLeaseLapsed
+// when its lease was not renewed in time (leaseLapsed), and any other
+// error when it cannot be told (the record cannot be read, or is gone).
+// Called just before each write the restore publishes.
+func (c *criuAutoRestorer) attemptStillCurrent(ctx context.Context, key string, leader *corev1.Pod, token string) error {
+	if c.leaseLapsed(leader.UID) {
+		// Not renewed in time: another agent may take the attempt as not
+		// live and end its pods. It publishes nothing more.
+		return errLeaseLapsed
+	}
+	// Both records of key: a takeover on either supersedes it. Its home
+	// record must be there and hold it; the other may be gone.
+	b, ok := c.begun.Load(token)
+	if !ok {
+		return errAttemptSuperseded // not an attempt this agent runs
+	}
+	home := b.(attemptBegun).home
+	cms := c.a.kubeClient.CoreV1().ConfigMaps(c.a.criuFailedNamespace())
+	for _, rec := range []string{criuGroupConfigMapName(key), attemptRecordName(key)} {
+		cm, err := cms.Get(ctx, rec, metav1.GetOptions{})
+		if apierrors.IsNotFound(err) && rec != home {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("cannot tell whether this restore is still the instance's: %w", err)
+		}
+		if !c.attemptOwns(cm.Data, rec, leader, token) {
+			return errAttemptSuperseded
+		}
+	}
+	if c.leaseLapsed(leader.UID) {
+		// Lapsed during the read (it may take groupRecordRetry.total).
+		return errLeaseLapsed
+	}
+	return nil
+}
+
+// groupAttemptKey is the record key of pod's instance's restore attempt:
+// the same for every rank of the instance (instanceIdentity). The replicas
+// of a Deployment share their ReplicaSet but are each an instance of one
+// pod (instanceRanks), so theirs is keyed by the pod: one replica's
+// restore never holds another's.
+func groupAttemptKey(pod *corev1.Pod) string {
+	id := instanceIdentity(pod)
+	if o := metav1.GetControllerOf(pod); o != nil && o.Kind == "ReplicaSet" && strings.HasPrefix(id, "owner:") {
+		id = "pod:" + string(pod.UID)
+	}
+	sum := sha256.Sum256([]byte(pod.Namespace + "\x00" + id))
+	return groupAttemptPrefix + hex.EncodeToString(sum[:8])
+}
+
+// parseAttempt splits an attempt entry into its driver's namespace and
+// UID and the ranks it restored (nil before it did). The start time after
+// "@" is for people reading the record.
+func parseAttempt(v string) (ns string, driver types.UID, ranks map[types.UID]bool) {
+	head, rest, hasRanks := strings.Cut(v, ";")
+	who, _, _ := strings.Cut(head, "@")
+	n, u, _ := strings.Cut(who, "/")
+	if hasRanks {
+		ranks = map[types.UID]bool{}
+		for _, r := range strings.Split(rest, ",") {
+			if r != "" {
+				ranks[types.UID(r)] = true
+			}
+		}
+	}
+	return n, types.UID(u), ranks
+}
+
+// attemptCurrent reports whether the restore that actor ended is still its
+// instance's current attempt, by the entry v the record holds for the
+// instance: one driven by actor (a restore ending before or while it
+// restores), or, for a restored rank (restored), one that made actor. No
+// entry (one evicted, or an attempt that never wrote one: a full record)
+// fences nothing here; a running attempt checks attemptHeld instead.
+func attemptCurrent(v string, actor types.UID, restored bool) bool {
+	if v == "" {
+		return true
+	}
+	_, driver, ranks := parseAttempt(v)
+	if restored {
+		return ranks[actor]
+	}
+	return driver == actor
+}
+
+// attemptHeld reports whether a running attempt driven by actor, which
+// wrote its entry when it began (beginAttemptToken), still holds entry v:
+// an entry gone (a capture took the record over and wiped it, or it was
+// evicted) is not current, and the attempt ends rather than publish onto
+// a record that no longer names it.
+func attemptHeld(v string, actor types.UID) bool {
+	return v != "" && attemptCurrent(v, actor, false)
+}
+
+// attemptBegun is where a running attempt began (beginAttemptToken):
+// home, the record its entry and lease were written to, and seen, its
+// instance's entry on key's other record just before.
+type attemptBegun struct{ home, seen string }
+
+// attemptOwns reports whether record rec's data d, read for a write the
+// running attempt token of leader makes (in its compare-and-swap), leaves
+// the attempt its instance's current one (invariant 2): on its home
+// record its entry is still leader's (attemptHeld); on key's other record
+// the instance's entry is none, the one there when the attempt began, or
+// leader's. Any other there is a restore that took the instance over on
+// that record: a takeover on either record supersedes the attempt. An
+// attempt this agent did not begin, or no longer runs, is current
+// nowhere.
+func (c *criuAutoRestorer) attemptOwns(d map[string]string, rec string, leader *corev1.Pod, token string) bool {
+	b, ok := c.begun.Load(token)
+	if !ok {
+		return false
+	}
+	at := b.(attemptBegun)
+	v := d[groupAttemptKey(leader)]
+	if rec == at.home {
+		return attemptHeld(v, leader.UID)
+	}
+	_, driver, _ := parseAttempt(v)
+	return v == "" || attemptToken(v) == attemptToken(at.seen) || driver == leader.UID
+}
+
+// attemptRoom reports whether record data d may take one more attempt
+// entry, first dropping, when it is full, the entries none of whose pods
+// (driver or restored ranks) is among live.
+func attemptRoom(d map[string]string, live func() (map[string]bool, error)) (bool, error) {
+	var keys []string
+	for k := range d {
+		if strings.HasPrefix(k, groupAttemptPrefix) {
+			keys = append(keys, k)
+		}
+	}
+	if len(keys) < groupAttemptsMax {
+		return true, nil
+	}
+	alive, err := live()
+	if err != nil {
+		return false, err
+	}
+	n := len(keys)
+	for _, k := range keys {
+		_, driver, ranks := parseAttempt(d[k])
+		used := alive[string(driver)]
+		for r := range ranks {
+			used = used || alive[string(r)]
+		}
+		if !used {
+			delete(d, k)
+			n--
+		}
+	}
+	return n < groupAttemptsMax, nil
+}
+
+// beginAttempt records, on group record key, leader as the driver of its
+// instance's restore, and reports whether it may drive it: not while
+// another pod of the namespace that is there and not being deleted drives
+// it (that restore decides; the leader's next event asks again). A driver
+// that is gone or being deleted has lost the instance: the leader takes it
+// over, and that restore's later writes are fenced off (attemptCurrent).
+// Without a group record, or with one the leader may not act under
+// (endGroup then records nothing there either), the entry and the lease
+// go on key's attempt record (createAttemptRecord), so every attempt is
+// fenced and leased the same way. A record or tenant scope that cannot be
+// read, or a record that cannot be written, is an error: the caller
+// retries on the leader's next event.
+func (c *criuAutoRestorer) beginAttempt(ctx context.Context, key string, leader *corev1.Pod) (bool, error) {
+	ok, _, err := c.beginAttemptToken(ctx, key, leader)
+	return ok, err
+}
+
+// beginAttemptToken is beginAttempt that also returns the attempt's
+// token (restore_claim.go): the head it wrote, fresh on every attempt,
+// a driver's own earlier entry included, so the claims of an attempt cut
+// short (an agent restart) are no longer current.
+func (c *criuAutoRestorer) beginAttemptToken(ctx context.Context, key string, leader *corev1.Pod) (bool, string, error) {
+	head := newAttemptHead(leader)
+	why, err := c.groupRecordRefusal(ctx, leader, key)
+	if err != nil {
+		return false, "", err
+	}
+	k := groupAttemptKey(leader)
+	// The instance's entry on each record of key before this attempt
+	// writes its own. One a live other driver wrote holds the instance,
+	// on either record (invariant 2); on the record this attempt does not
+	// write, another driver's later change is a takeover there
+	// (attemptOwns).
+	before := map[string]string{}
+	for _, name := range []string{criuGroupConfigMapName(key), attemptRecordName(key)} {
+		cm, gerr := c.a.kubeClient.CoreV1().ConfigMaps(c.a.criuFailedNamespace()).Get(ctx, name, metav1.GetOptions{})
+		if apierrors.IsNotFound(gerr) {
+			continue
+		}
+		if gerr != nil {
+			return false, "", gerr
+		}
+		v := cm.Data[k]
+		before[name] = v
+		if ns, driver, _ := parseAttempt(v); v != "" && driver != leader.UID {
+			alive, aerr := leaderAlive(ctx, c.a.kubeClient, ns, string(driver))
+			if aerr != nil {
+				return false, "", aerr
+			}
+			if alive {
+				return false, head, nil
+			}
+		}
+	}
+	held, leased := false, false
+	var sentAt time.Time // when the lease write was sent
+	var lerr error
+	var live map[string]bool // listed on each record read, only for a full record
+	listLive := func() (map[string]bool, error) {
+		if live != nil {
+			return live, nil
+		}
+		var err error
+		live, err = c.livePodUIDs(ctx)
+		return live, err
+	}
+	rec := criuGroupConfigMapName(key) // the record change writes
+	var gone []string                  // sightings to forget once it lands
+	change := func(d map[string]string) bool {
+		// A retry after a conflict reads the record anew: its entries'
+		// pods are listed anew too, after that read.
+		held, lerr, live, leased, sentAt, gone = false, nil, nil, false, time.Now(), nil
+		if v, ok := d[k]; ok {
+			ns, driver, _ := parseAttempt(v)
+			if driver == leader.UID {
+				// Its own, from an earlier pass: a fresh token, and no
+				// ranks until this attempt chooses them.
+				gone = dropLeaseFrom(rec, d, leaseKey(attemptToken(v)), c.pruneLeases(rec, d))
+				d[k], d[leaseKey(head)] = head, leaseValue()
+				leased = true
+				return true
+			}
+			// Read after the record: a driver that wrote its entry
+			// before the read was there before it.
+			alive, err := leaderAlive(ctx, c.a.kubeClient, ns, string(driver))
+			if err != nil {
+				lerr = err
+				return false
+			}
+			if alive {
+				held = true
+				return false
+			}
+		}
+		if _, ok := d[k]; !ok {
+			room, err := attemptRoom(d, listLive)
+			if err != nil || !room {
+				lerr = err
+				if lerr == nil {
+					lerr = errAttemptsFull
+				}
+				return false
+			}
+		}
+		gone = c.pruneLeases(rec, d)
+		// The attempt taken over is not live from now on.
+		if v, ok := d[k]; ok {
+			gone = dropLeaseFrom(rec, d, leaseKey(attemptToken(v)), gone)
+		}
+		d[k], d[leaseKey(head)] = head, leaseValue()
+		leased = true
+		return true
+	}
+	// Every attempt has its entry and lease (restore_claim.go): on the
+	// group record, or, when there is none or the leader may not act
+	// under it (endGroup records nothing there either), on the key's
+	// attempt record, created with them.
+	if why == "" {
+		err = c.updateGroupRecord(ctx, key, change)
+	}
+	if why != "" || apierrors.IsNotFound(err) {
+		rec = attemptRecordName(key)
+		err = c.createAttemptRecord(ctx, key, change)
+	}
+	switch {
+	case err != nil:
+		return false, "", err
+	case lerr != nil:
+		return false, "", lerr
+	}
+	if leased {
+		c.renewed(leader.UID, head, sentAt)
+		c.forgetSightings(gone)
+		other := criuGroupConfigMapName(key)
+		if rec == other {
+			other = attemptRecordName(key)
+		}
+		c.begun.Store(head, attemptBegun{home: rec, seen: before[other]})
+	}
+	return !held, head, nil
+}
+
+// recordAttemptRanks records, in record data d, the ranks leader's restore
+// made, on its instance's attempt entry: a rank's later failure is then
+// the restore's own (attemptCurrent) until another restore of the
+// instance starts. An entry of another driver is left as it is.
+func recordAttemptRanks(d map[string]string, leader *corev1.Pod, ranks []*corev1.Pod) bool {
+	k := groupAttemptKey(leader)
+	v, ok := d[k]
+	if !ok {
+		return false // a restore that recorded no attempt (beginAttempt)
+	}
+	if _, driver, _ := parseAttempt(v); driver != leader.UID {
+		return false
+	}
+	head, _, _ := strings.Cut(v, ";")
+	uids := make([]string, 0, len(ranks))
+	for _, p := range ranks {
+		uids = append(uids, string(p.UID))
+	}
+	nv := head + ";" + strings.Join(uids, ",")
+	if v == nv {
+		return false
+	}
+	d[k] = nv
+	return true
 }
 
 // endGroup is failGroup, also deleting the instance's restored pods when
-// includeRestored (their engine died).
-func (c *criuAutoRestorer) endGroup(ctx context.Context, leader *corev1.Pod, key string, restoreFailed, includeRestored bool, cause error, log *logrus.Entry) {
+// includeRestored (their engine died; leader is then the dead rank).
+// owned, when not nil, is every pod the ending restore may delete
+// (ownedMembers).
+//
+// Every record write it makes (a failure counted, a capture ended) is one
+// compare-and-swap that also requires the ending restore to still be its
+// instance's current attempt (attemptCurrent): a restore another one has
+// superseded writes nothing, blocks no checkpoint and deletes nothing. The
+// current one always records its failure, its pods there or not.
+func (c *criuAutoRestorer) endGroup(ctx context.Context, leader *corev1.Pod, key string, restoreFailed, includeRestored bool, owned map[types.UID]bool, cause error, log *logrus.Entry) {
 	ctx = context.WithoutCancel(ctx)
 	log = log.WithField("restoreRan", restoreFailed)
-	pods, err := c.a.kubeClient.CoreV1().Pods(leader.Namespace).List(ctx, metav1.ListOptions{})
+	// Listed again within a bound: a superseded leader is never driven
+	// again, so its end may be the only one.
+	var pods *corev1.PodList
+	err := retryUntil(ctx, groupRecordRetry.first, groupRecordRetry.most, groupRecordRetry.total, func() (bool, error) {
+		var lerr error
+		pods, lerr = c.a.kubeClient.CoreV1().Pods(leader.Namespace).List(ctx, metav1.ListOptions{})
+		return lerr == nil, lerr
+	})
 	if err != nil {
-		log.WithError(err).Error("CRIU group restore: cannot list the instance's pods")
+		// Nothing deleted: the leader's next event ends the instance
+		// again. A pod this attempt restored into keeps its restoring
+		// claim: never a restore target, and deleted on its own events
+		// once this attempt is not current (considerRestoringClaim).
+		log.WithError(err).Error("CRIU group restore: cannot list the instance's pods; trying again on the leader's next event, its restoring pods on theirs")
+		c.attempted.Delete("restore/" + string(leader.UID))
 		return
 	}
-	members := groupPlaceholders(pods.Items, leader, key, includeRestored)
+	// Pods being deleted are not among them (groupPlaceholders): a
+	// terminating dead rank is left to its delete, and its live ranks end.
+	members := ownedMembers(groupPlaceholders(pods.Items, leader, key, includeRestored), owned)
 	// The checkpoints these pods restore from: the record may since name
 	// another capture of the configuration, which this failure says
 	// nothing about.
@@ -2134,45 +3674,222 @@ func (c *criuAutoRestorer) endGroup(ctx context.Context, leader *corev1.Pod, key
 	// failures to another tenant's capture and have its restores start cold.
 	why, rerr := c.groupRecordRefusal(ctx, leader, key)
 	mayRecord := rerr == nil && why == "" && ids[leaderID]
-	if !mayRecord {
-		log.WithError(rerr).WithField("reason", why).Warn("CRIU group restore: not recording the failure on a group record the pod may not act under")
+	fault := onFaultyGPU(cause)
+	// Without a record it may act under, a restore that ran and failed
+	// blocks the pods' own checkpoints, as when the record is gone.
+	blocked := restoreFailed && fault == nil
+	// stale: another restore of the instance started since. unknown:
+	// whether one did cannot be told (the record or the pod's tenant
+	// scope could not be read or written).
+	stale, unknown := false, rerr != nil
+	if mayRecord {
+		k := groupAttemptKey(leader)
+		evidence := c.a.podsFailureEvidence(ctx, append([]*corev1.Pod{leader}, members...), log)
+		err := c.updateGroupRecord(ctx, key, withRestoreEvidence(evidence, func(d map[string]string) bool {
+			stale, blocked = false, restoreFailed && fault == nil
+			if !attemptCurrent(d[k], leader.UID, includeRestored) {
+				stale = true
+				return false
+			}
+			switch {
+			case restoreFailed && fault != nil:
+				return recordGPUFault(d, leaderID, fault)
+			case !restoreFailed:
+				return recordFailure(d, leaderID, false, cause)
+			case !recordFailure(d, leaderID, true, cause):
+				return false // a record of another capture: blocked
+			default:
+				blocked = d["state"] == criuGroupStateRestoreFailed
+				return true
+			}
+		}))
+		if err != nil && !apierrors.IsNotFound(err) {
+			rerr, unknown = err, true
+		}
+	} else if !unknown {
+		log.WithField("reason", why).Warn("CRIU group restore: not recording the failure on a group record the pod may not act under")
 	}
-	switch fault := onFaultyGPU(cause); {
+	if stale {
+		// Superseded: nothing recorded, nothing blocked. Ended by its
+		// pods' claims (endClaims), whatever the current attempt lists.
+		// An attempt that ended before it chose its ranks owns none.
+		if owned == nil {
+			log.WithError(cause).Warn("CRIU group restore: another restore of the instance started since; this one writes nothing, blocks nothing and deletes nothing")
+			return
+		}
+		log.WithError(cause).Warn("CRIU group restore: another restore of the instance started since; recording nothing, ending the pods this one restored into and releasing the ones it only chose")
+		c.endClaims(ctx, pods.Items, leader.UID, includeRestored, owned, log)
+		return
+	}
+	if unknown {
+		// Whether this restore is still the instance's current one is
+		// not known: nothing is recorded and no checkpoint blocked, and
+		// the leader's next event ends it again. A restore that chose its
+		// ranks still ends them by their claims (endClaims): a later
+		// event may never come (a leader being deleted is not driven
+		// again).
+		c.attempted.Delete("restore/" + string(leader.UID))
+		if owned == nil {
+			log.WithError(rerr).Warn("CRIU group restore: cannot read or update the group record; ending nothing, trying again on the leader's next event")
+			return
+		}
+		log.WithError(rerr).Warn("CRIU group restore: cannot read or update the group record; recording nothing, ending the pods this restore restored into and releasing the ones it only chose")
+		c.endClaims(ctx, pods.Items, leader.UID, includeRestored, owned, log)
+		return
+	}
+	switch {
 	case restoreFailed && fault != nil:
 		log.WithError(cause).Warn("CRIU group restore failed on a faulty GPU; it is not counted against the capture, and its pods are deleted so their replacements restore again")
-		if !mayRecord {
-			break
-		}
-		if err := c.updateGroupRecord(ctx, key, func(d map[string]string) bool {
-			return recordGPUFault(d, leaderID, fault)
-		}); err != nil && !apierrors.IsNotFound(err) {
-			log.WithError(err).Warn("CRIU group restore: cannot update the group record")
-		}
 	case !restoreFailed:
 		log.WithError(cause).Warn("CRIU group restore did not run; deleting its pods so their replacements try again")
-		if !mayRecord {
-			break
-		}
-		if err := c.updateGroupRecord(ctx, key, func(d map[string]string) bool {
-			return recordFailure(d, leaderID, false, cause)
-		}); err != nil && !apierrors.IsNotFound(err) {
-			log.WithError(err).Warn("CRIU group restore: cannot update the group record")
-		}
-	case !mayRecord || c.failedRestoreBlocks(ctx, key, leaderID, cause, log):
-		// Without a record it may act under, a failed restore blocks the
-		// pods' own checkpoints, as when the record cannot be read.
+	case blocked:
 		log.WithError(cause).Error("CRIU group restore failed; blocking its checkpoints and deleting its pods so their replacements start fresh")
-		for id := range ids {
-			if id == "" {
-				continue
+	default:
+		log.WithError(cause).Error("CRIU group restore failed; its capture was verified, so it is kept and the replacements restore from it again")
+	}
+	if includeRestored {
+		// A restored rank whose container is ready with no engine in it
+		// is routed to while its registration lasts: every rank's
+		// registration goes first, with one cleanup, the leader's too
+		// (its delete may fail, and a failed mark or publication ends
+		// here with no failRestored before it). Not a companion's:
+		// another live leader may claim it after the list above, and keep
+		// it (deleteCompanionUnlessClaimed); its registration goes with it.
+		ranks := []*corev1.Pod{leader}
+		for _, p := range members {
+			if p.UID != leader.UID && !isCompanion(p) {
+				ranks = append(ranks, p)
 			}
+		}
+		c.a.unregisterRestoredPods(ctx, ranks)
+	}
+	if blocked {
+		for id := range ids {
 			if err := c.markFailed(ctx, id, cause); err != nil {
 				log.WithError(err).WithField("checkpoint", id).Error("CRIU group restore: could not block the checkpoint")
 			}
 		}
-	default:
-		log.WithError(cause).Error("CRIU group restore failed; its capture was verified, so it is kept and the replacements restore from it again")
 	}
+	if owned == nil && !podLive(pods.Items, leader) {
+		// A restore that ended before it chose its ranks names its pods
+		// only by the instance as listed: without its leader that list
+		// may be its replacements'.
+		log.Warn("CRIU group restore: the leader is gone; deleting none of the instance's pods")
+		return
+	}
+	// A pod another live attempt claimed is that attempt's; one whose
+	// liveness cannot be told is spared (restore_claim.go).
+	c.deleteMembers(ctx, slices.DeleteFunc(members, func(p *corev1.Pod) bool {
+		_, t := podClaim(p)
+		if t == "" || claimDriver(t) == leader.UID {
+			return false
+		}
+		live, err := c.claimLive(ctx, p, t)
+		return live || err != nil
+	}), leader, log)
+}
+
+// endClaims ends an attempt that is superseded, or whose currency cannot
+// be told, by its pods' claims (restore_claim.go): every pod carrying its
+// restoring claim, and every rank it owns that it marked restored
+// (includeRestored), may run its engine and is deleted by its UID, with
+// its route, whoever else lists it; every pod it only chose (claimed) is
+// released, never deleted: it is a plain placeholder, the current
+// attempt's to choose. A claim is the attempt's when its driver is the
+// leader: one leader drives one attempt at a time, so a claim of an
+// earlier attempt of the leader is not current either.
+func (c *criuAutoRestorer) endClaims(ctx context.Context, pods []corev1.Pod, leader types.UID, includeRestored bool, owned map[types.UID]bool, log *logrus.Entry) {
+	var engines, routed []*corev1.Pod
+	for i := range pods {
+		p := &pods[i]
+		phase, t := podClaim(p)
+		mine := t != "" && claimDriver(t) == leader
+		switch {
+		case mine && phase == claimRestoring, includeRestored && owned[p.UID] && p.Annotations[webhook.CRIURestoredAnnotation] != "":
+			if !isCompanion(p) {
+				routed = append(routed, p)
+			}
+			if p.DeletionTimestamp == nil {
+				if phase != claimRestoring || p.Annotations[webhook.CRIURestoredAnnotation] != "" {
+					// Marked: a committed restore's rank has no claim, and
+					// this attempt's marked rank keeps its own until the
+					// commit (markRankRestored). A restoring claim no
+					// attempt runs under keeps an exit if the delete below
+					// fails (the sweep deletes it).
+					if np := c.endedClaim(ctx, p, leader, log); np != nil {
+						p = np
+					}
+				}
+				engines = append(engines, p)
+			}
+		case mine && phase == claimChosen:
+			if err := c.unclaim(ctx, p, t); err != nil {
+				log.WithError(err).WithField("placeholder", p.Name).Warn("CRIU group restore: could not release a placeholder this attempt chose; another attempt may claim it over")
+			}
+		}
+	}
+	c.a.unregisterRestoredPods(ctx, routed)
+	c.deleteEngines(ctx, engines, log)
+}
+
+// endedClaim writes, on marked pod p, a restoring claim under a token no
+// attempt runs under (endedToken), bound to the pod as read and read again
+// on each conflict (the kubelet writes the pod's status): the pod keeps an
+// exit if its delete fails. It returns the pod as written, nil when the
+// claim was not written (p replaced, gone, being deleted, claimed anew,
+// or the write failed: logged).
+func (c *criuAutoRestorer) endedClaim(ctx context.Context, p *corev1.Pod, leader types.UID, log *logrus.Entry) *corev1.Pod {
+	v := claimRestoring + " " + endedToken(p.Namespace, leader)
+	// The claim it replaces: none, or this attempt's own, kept through
+	// the rank's mark.
+	_, was := podClaim(p)
+	cur := p
+	var out *corev1.Pod
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		if cur == nil {
+			np, err := c.a.kubeClient.CoreV1().Pods(p.Namespace).Get(ctx, p.Name, metav1.GetOptions{})
+			if apierrors.IsNotFound(err) {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			if np.UID != p.UID || np.DeletionTimestamp != nil {
+				return nil
+			}
+			if phase, t := podClaim(np); phase != "" && t != was {
+				return nil // claimed since: that claim has its own exit
+			}
+			cur = np
+		}
+		np, err := c.a.patchClaim(ctx, cur, &v)
+		if err != nil {
+			cur = nil
+			return err
+		}
+		out = np
+		return nil
+	})
+	if err != nil && !apierrors.IsNotFound(err) {
+		log.WithError(err).WithField("placeholder", p.Name).Warn("CRIU group restore: could not give a marked pod of an ended attempt its ended claim; deleting it all the same")
+	}
+	return out
+}
+
+// deleteEngines deletes, each by its UID, pods that may run an ended
+// attempt's engine. A companion among them too: its restoring claim keeps
+// every other leader from choosing it, so none holds it.
+func (c *criuAutoRestorer) deleteEngines(ctx context.Context, pods []*corev1.Pod, log *logrus.Entry) {
+	for _, p := range pods {
+		if err := c.a.deletePodRetrying(ctx, p.Namespace, p.Name, p.UID); err != nil {
+			log.WithError(err).WithField("placeholder", p.Name).Error("CRIU group restore: could not delete a pod an ended attempt restored into; its restoring claim, of an attempt no longer live, has the sweep delete it")
+		}
+	}
+}
+
+// deleteMembers deletes an ending attempt's members, each by its UID, a
+// companion only unless another leader claimed it.
+func (c *criuAutoRestorer) deleteMembers(ctx context.Context, members []*corev1.Pod, leader *corev1.Pod, log *logrus.Entry) {
 	for _, p := range members {
 		var del error
 		if isCompanion(p) {
@@ -2189,22 +3906,23 @@ func (c *criuAutoRestorer) endGroup(ctx context.Context, leader *corev1.Pod, key
 }
 
 // failedRestoreBlocks records on group record key that a restore of
-// checkpoint id ran and failed, and reports whether its checkpoints are to
+// checkpoint id ran and failed, with its evidence (none: "", any earlier
+// one kept), and reports whether its checkpoints are to
 // be blocked: always but for a verified capture of this record that has
 // failures to spare. When the record cannot be read or updated, they are.
-func (c *criuAutoRestorer) failedRestoreBlocks(ctx context.Context, key, id string, cause error, log *logrus.Entry) bool {
+func (c *criuAutoRestorer) failedRestoreBlocks(ctx context.Context, key, id string, cause error, evidence report.Safe, log *logrus.Entry) bool {
 	if key == "" {
 		return true
 	}
 	blocked := true
-	err := c.updateGroupRecord(ctx, key, func(d map[string]string) bool {
+	err := c.updateGroupRecord(ctx, key, withRestoreEvidence(evidence, func(d map[string]string) bool {
 		blocked = true
 		if !recordFailure(d, id, true, cause) {
 			return false
 		}
 		blocked = d["state"] == criuGroupStateRestoreFailed
 		return true
-	})
+	}))
 	if err != nil {
 		if !apierrors.IsNotFound(err) {
 			log.WithError(err).Warn("CRIU restore: cannot update the group record")
@@ -2227,23 +3945,27 @@ func recordFailure(d map[string]string, id string, restoreFailed bool, cause err
 		if d["state"] == criuGroupStateComplete {
 			n, _ := strconv.Atoi(d[groupRestoreFailuresKey])
 			if n+1 < criuGroupMaxRestoreFailures {
-				d[groupRestoreFailuresKey], d[groupLastRestoreFailureKey] = strconv.Itoa(n+1), truncate(cause.Error(), groupReasonMax)
+				d[groupRestoreFailuresKey] = strconv.Itoa(n + 1)
+				setFailure(d, groupLastRestoreFailureKey, report.SafeOf(cause, codeRestoreFailed))
 				return true
 			}
 		}
 		delete(d, groupRestoreFailuresKey)
 		delete(d, groupLastRestoreFailureKey)
-		d["state"], d["reason"] = criuGroupStateRestoreFailed, truncate(cause.Error(), groupReasonMax)
+		d["state"] = criuGroupStateRestoreFailed
+		setFailure(d, "reason", report.SafeOf(cause, codeRestoreFailed))
 		return true
 	}
-	if errors.Is(cause, errNIXLResumeUnavailable) {
+	if errors.Is(cause, errNIXLResumeUnavailable) || errors.Is(cause, errPlaceholdersUnschedulable) || errors.Is(cause, errAttemptsFull) {
 		n, _ := strconv.Atoi(d[groupNodeRefusalsKey])
-		d[groupNodeRefusalsKey], d[groupLastNodeRefusalKey] = strconv.Itoa(n+1), truncate(cause.Error(), groupReasonMax)
+		d[groupNodeRefusalsKey] = strconv.Itoa(n + 1)
+		setFailure(d, groupLastNodeRefusalKey, report.SafeOf(cause, codeNodeRefused))
 		d[groupLastNodeRefusalAtKey] = time.Now().UTC().Format(time.RFC3339)
 		return true
 	}
 	n, _ := strconv.Atoi(d["stalls"])
-	d["stalls"], d["lastStall"] = strconv.Itoa(n+1), truncate(cause.Error(), groupReasonMax)
+	d["stalls"] = strconv.Itoa(n + 1)
+	setFailure(d, "lastStall", report.SafeOf(cause, codeRestoreStall))
 	return true
 }
 
@@ -2254,12 +3976,13 @@ func recordGPUFault(d map[string]string, id string, f *gpuFaultError) bool {
 	if !recordUsable(d) || !recordOf(d, id) {
 		return false
 	}
-	gpus := make([]string, len(f.Faults))
+	gpus := make([]report.Safe, len(f.Faults))
 	for i, g := range f.Faults {
-		gpus[i] = g.String()
+		gpus[i] = g.Safe()
 	}
 	n, _ := strconv.Atoi(d[groupGPUFaultsKey])
-	d[groupGPUFaultsKey], d[groupLastGPUFaultKey] = strconv.Itoa(n+1), truncate(strings.Join(gpus, ", "), groupReasonMax)
+	d[groupGPUFaultsKey] = strconv.Itoa(n + 1)
+	setFailure(d, groupLastGPUFaultKey, report.List(gpus...))
 	return true
 }
 
@@ -2268,13 +3991,157 @@ func recordGPUFault(d map[string]string, id string, f *gpuFaultError) bool {
 // stalls and node refusals are cleared as its restores run. A capture being verified stays
 // so until those pods serve (restored_verify.go).
 func recordRestored(d map[string]string, id, pods string) bool {
+	changed := recordRestoredPods(d, id, pods)
+	return clearRestoreCounters(d, id) || changed
+}
+
+// recordRestoredPods is recordRestored's naming of the pods alone: what a
+// lone restore writes before its commit, and its undo takes back.
+func recordRestoredPods(d map[string]string, id, pods string) bool {
+	if !recordOf(d, id) || (d[groupRestoredPodsKey] == pods && d[groupRestoredPodsByKey] == "") {
+		return false
+	}
+	d[groupRestoredPodsKey] = pods
+	delete(d, groupRestoredPodsByKey) // committed: no undo takes it back
+	return true
+}
+
+// groupRestoredPodsByKey names the provisional write (its token) that put
+// the current groupRestoredPodsKey value there, until that write's restore
+// commits (commitProvisionalRestoredPods) or is undone
+// (undoProvisionalRestoredPods). Absent, the value is a committed
+// restore's. groupRestoredPodsPrevPrefix+token holds what that write
+// replaced (provisionalPrev), so an undo puts back exactly that, by token,
+// never by comparing values: two provisional writes undone in any order
+// leave the value the last committed restore wrote.
+const (
+	groupRestoredPodsByKey      = "restoredPodsBy"
+	groupRestoredPodsPrevPrefix = "restoredPodsPrev."
+	// Far past the publication window, undo a write whose agent
+	// stopped before committing or undoing it.
+	provisionalPrevTTL = 6 * time.Hour
+)
+
+// provisionalPrev is what a provisional write of groupRestoredPodsKey
+// replaced: the value (Had: there was one) and the provisional write that
+// had put it there (By, "" when committed).
+type provisionalPrev struct {
+	Pods string    `json:"pods,omitempty"`
+	Had  bool      `json:"had,omitempty"`
+	By   string    `json:"by,omitempty"`
+	At   time.Time `json:"at"`
+}
+
+func readProvisionalPrev(d map[string]string, w string) (provisionalPrev, bool) {
+	var p provisionalPrev
+	raw, ok := d[groupRestoredPodsPrevPrefix+w]
+	if !ok || json.Unmarshal([]byte(raw), &p) != nil {
+		return p, false
+	}
+	return p, true
+}
+
+func writeProvisionalPrev(d map[string]string, w string, p provisionalPrev) {
+	b, _ := json.Marshal(p)
+	d[groupRestoredPodsPrevPrefix+w] = string(b)
+}
+
+// provisionalRestoredPods is a lone restore's naming of its pods before
+// its commit, as write w: recordRestoredPods, with what it replaced kept
+// under w. false when nothing was written (the pods named already, or the
+// record not of id's capture): then there is nothing to undo.
+func provisionalRestoredPods(d map[string]string, id, pods, w string, now time.Time) bool {
+	if !recordOf(d, id) || d[groupRestoredPodsKey] == pods {
+		return false
+	}
+	for k := range d {
+		if strings.HasPrefix(k, groupRestoredPodsPrevPrefix) {
+			token := strings.TrimPrefix(k, groupRestoredPodsPrevPrefix)
+			if p, ok := readProvisionalPrev(d, token); !ok {
+				delete(d, k)
+			} else if now.Sub(p.At) > provisionalPrevTTL {
+				// Both the current value and a later writer's saved
+				// predecessor can still name this abandoned pod.
+				undoProvisionalRestoredPods(d, token)
+			}
+		}
+	}
+	prev, had := d[groupRestoredPodsKey]
+	writeProvisionalPrev(d, w, provisionalPrev{Pods: prev, Had: had, By: d[groupRestoredPodsByKey], At: now.UTC()})
+	d[groupRestoredPodsKey] = pods
+	d[groupRestoredPodsByKey] = w
+	return true
+}
+
+// undoProvisionalRestoredPods takes back provisional write w: the value w
+// replaced goes back when w's value is still current; when a later
+// provisional write replaced w's value, that write's own replaced value
+// becomes w's, so its undo puts back what w found. A committed value
+// written since stays. false when w left nothing on the record.
+func undoProvisionalRestoredPods(d map[string]string, w string) bool {
+	mine, ok := readProvisionalPrev(d, w)
+	if !ok {
+		return false
+	}
+	delete(d, groupRestoredPodsPrevPrefix+w)
+	if d[groupRestoredPodsByKey] == w {
+		if mine.Had {
+			d[groupRestoredPodsKey] = mine.Pods
+		} else {
+			delete(d, groupRestoredPodsKey)
+		}
+		if mine.By != "" {
+			d[groupRestoredPodsByKey] = mine.By
+		} else {
+			delete(d, groupRestoredPodsByKey)
+		}
+		return true
+	}
+	for k := range d {
+		if !strings.HasPrefix(k, groupRestoredPodsPrevPrefix) {
+			continue
+		}
+		v := strings.TrimPrefix(k, groupRestoredPodsPrevPrefix)
+		if later, ok := readProvisionalPrev(d, v); ok && later.By == w {
+			mine.At = later.At
+			writeProvisionalPrev(d, v, mine)
+		}
+	}
+	return true
+}
+
+// commitProvisionalRestoredPods makes provisional write w committed: its
+// value, current or replaced by a later provisional write, is no longer
+// taken back by anything.
+func commitProvisionalRestoredPods(d map[string]string, w string) bool {
+	if _, ok := d[groupRestoredPodsPrevPrefix+w]; !ok {
+		return false
+	}
+	delete(d, groupRestoredPodsPrevPrefix+w)
+	if d[groupRestoredPodsByKey] == w {
+		delete(d, groupRestoredPodsByKey)
+	}
+	for k := range d {
+		if !strings.HasPrefix(k, groupRestoredPodsPrevPrefix) {
+			continue
+		}
+		v := strings.TrimPrefix(k, groupRestoredPodsPrevPrefix)
+		if later, ok := readProvisionalPrev(d, v); ok && later.By == w {
+			later.By = ""
+			writeProvisionalPrev(d, v, later)
+		}
+	}
+	return true
+}
+
+// clearRestoreCounters is recordRestored's clearing of the stalls,
+// replacements and node refusals: only once a restore committed, as no
+// undo puts them back.
+func clearRestoreCounters(d map[string]string, id string) bool {
 	if !recordOf(d, id) {
 		return false
 	}
 	changed := false
-	if d[groupRestoredPodsKey] != pods {
-		d[groupRestoredPodsKey], changed = pods, true
-	}
 	if d["stalls"] != "" || d["replacements"] != "" || d[groupNodeRefusalsKey] != "" {
 		delete(d, "stalls")
 		delete(d, "replacements")
@@ -2303,54 +4170,95 @@ func groupPlaceholders(pods []corev1.Pod, leader *corev1.Pod, key string, includ
 }
 
 // groupMemberErrorMax bounds one member's error in a group's failure, and
-// groupReasonMax a failure recorded in a group record: every member's
-// error is kept, not the first member's alone. One member's own failure
+// groupReasonMax the group's whole recorded reason. One member's failure
 // (a NATS server's MPTCP socket) was hidden behind another's abort, which
 // filled the record's whole reason (2026-10-26).
 const (
 	groupMemberErrorMax = 768
+	groupMemberErrorMin = 96
 	groupReasonMax      = 16 << 10
 )
 
-// memberFailure is one member's part of a group's failure: the start of
-// its error (what failed) and its end (why: a tool's error comes last,
-// after its command line and progress). A failed gpushare resume's error
-// was cut after the progress, losing the cause (2026-11-06).
-func memberFailure(name, err string) string {
-	return name + ": " + truncateMiddle(err, groupMemberErrorMax)
+// memberFailed is a member of a group operation that failed, and how.
+type memberFailed struct {
+	name report.Safe
+	f    report.Failure
 }
 
-// truncateMiddle bounds s to n bytes, keeping its first third and its end,
-// with "…" between them.
-func truncateMiddle(s string, n int) string {
-	const gap = " … "
-	if len(s) <= n || n <= 3*len(gap) {
-		return truncate(s, n)
-	}
-	// Both cuts move inward to rune boundaries, so a multibyte rune at
-	// either is left out whole, never split.
-	head := n / 3
-	for head > 0 && !utf8.RuneStart(s[head]) {
-		head--
-	}
-	from := len(s) - (n - n/3 - len(gap))
-	for from < len(s) && !utf8.RuneStart(s[from]) {
-		from++
-	}
-	return s[:head] + gap + s[from:]
+// memberFailure is one member's part of a group's failure: its name, its
+// Code and its tool logs (the logs say the rest, on its node).
+func memberFailure(name report.Safe, f report.Failure) report.Safe {
+	return report.Join(name, report.Msg("failed:"), f.Safe().Cut(groupMemberErrorMax))
 }
 
-// membersFailed is the failure of a group operation (what, in session)
-// that failed members of total failed, each named with its own error.
-func membersFailed(what, session string, total int, failed []string) error {
-	return fmt.Errorf("%s %s: %d of %d members failed: %s", what, session, len(failed), total, strings.Join(failed, "; "))
+// Leave room for the group header and the cold-session and verification
+// prefixes. Each share also needs its pod's name and a separator.
+const groupReasonRoom = 1 << 10
+
+func memberErrorBound(members int) int {
+	if members <= 0 {
+		return groupMemberErrorMax
+	}
+	share := (groupReasonMax-groupReasonRoom)/members - 128
+	return max(groupMemberErrorMin, min(share, groupMemberErrorMax))
 }
+
+// membersFailed keeps each failure in the chain for errors.Is, HasCode
+// and RefsOf. The record lists whole parts while they fit, then counts
+// the rest once. SafeOf skips empty parts and joins the others with "; ".
+func membersFailed(what report.Safe, session string, total int, failed []memberFailed) error {
+	head := report.New(codeGroupMembers, what, report.KV("session", report.Name(session)), report.Int(len(failed)), report.Msg("of"),
+		report.Int(total), report.Msg("members failed"))
+	budget := groupReasonMax - groupReasonRoom - len(head.Safe().String())
+	share := memberErrorBound(len(failed))
+	errs := make([]error, len(failed))
+	for i, m := range failed {
+		part := &memberError{f: m.f}
+		errs[i] = part
+		if budget <= 0 {
+			continue
+		}
+		// Only the rendered detail shrinks. The chain retains the
+		// original failure, including any refs past the cut.
+		m.f.Detail = m.f.Safe().Cut(share)
+		s := memberFailure(m.name, m.f)
+		more := report.Join(report.Int(len(failed)-i), report.Msg("more members failed (not listed: the reason's bound)"))
+		reserve := 0
+		if i+1 < len(failed) {
+			reserve = len("; ") + len(more.String())
+		}
+		cost := len("; ") + len(s.String())
+		if cost+reserve > budget {
+			part.s = more
+			budget = 0
+			continue
+		}
+		part.s = s
+		budget -= cost
+	}
+	return head.Wrap(errors.Join(errs...))
+}
+
+// memberError is one member's failure in a group's error.
+type memberError struct {
+	s report.Safe
+	f report.Failure
+}
+
+func (e *memberError) Error() string         { return e.s.String() }
+func (e *memberError) Safe() report.Safe     { return e.s }
+func (e *memberError) Code() report.Code     { return e.f.Code }
+func (e *memberError) Refs() []report.LogRef { return e.f.Refs }
+func (e *memberError) Is(target error) bool  { return errors.Is(e.f.Err(), target) }
 
 func truncate(s string, n int) string {
-	if len(s) > n {
-		return s[:n]
+	if len(s) <= n {
+		return s
 	}
-	return s
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
 }
 
 // groupServiceAddrs returns the Service aliases group key's capture
