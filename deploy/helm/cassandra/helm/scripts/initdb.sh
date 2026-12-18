@@ -184,18 +184,14 @@ initialize_db() {
     wait_for_cassandra_hosts_stable "desired" || return 1
     run_keyspace_cql "$CASSANDRA_USER" "$CASSANDRA_PASSWORD" || return 1
   else
-    echo "Desired superuser password is not active yet; initializing schema with bootstrap credentials before password rotation"
+    echo "Desired superuser password is not active yet; rotating credentials immediately"
     wait_for_cassandra_hosts_stable "default" || return 1
 
-    # On first boot with a non-default desired password, running keyspace.cql
-    # immediately after ALTER ROLE can hit Cassandra auth/permission propagation
-    # races against system keyspaces. Initialize with the bootstrap superuser,
-    # then rotate credentials and require the desired credentials everywhere.
-    run_keyspace_cql "$DEFAULT_CASSANDRA_USER" "$DEFAULT_CASSANDRA_PASSWORD" || return 1
     if ! ensure_superuser_password "$CASSANDRA_HOSTS"; then
       return 1
     fi
     wait_for_cassandra_hosts_stable "desired" || return 1
+    run_keyspace_cql "$CASSANDRA_USER" "$CASSANDRA_PASSWORD" || return 1
   fi
 }
 
