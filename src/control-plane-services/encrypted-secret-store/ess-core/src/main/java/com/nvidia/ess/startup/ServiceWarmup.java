@@ -21,6 +21,7 @@ import static java.lang.String.format;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.nvidia.boot.core.warmup.BootWarmupBase;
+import com.nvidia.ess.auth.IssuerOriginPolicy;
 import com.nvidia.ess.auth.jwk.JwkCacheProperties;
 import com.nvidia.ess.auth.jwk.JwkSetService;
 import com.nvidia.ess.exceptions.WarmupException;
@@ -51,6 +52,7 @@ public class ServiceWarmup extends BootWarmupBase {
     private final JwkSetService jwkSetService;
     private final JwkCacheProperties jwkCacheProperties;
     private final EncryptionProperties encryptionProperties;
+    private final IssuerOriginPolicy issuerOriginPolicy;
 
     // self-proxy injection to activate AOP on bean proxy (similar to dealing with calling @Transactional methods from same bean)
     @Setter(onMethod_ = {@Autowired, @Lazy})
@@ -65,9 +67,11 @@ public class ServiceWarmup extends BootWarmupBase {
             NamespaceService namespaceService,
             JwkCacheProperties jwkCacheProperties,
             CrudEncryptionKeyService crudEncryptionKeyService,
-            EncryptionProperties encryptionProperties) {
+            EncryptionProperties encryptionProperties,
+            IssuerOriginPolicy issuerOriginPolicy) {
         super(blockHealthStatusUntilComplete, maxTimeout);
         this.jwkSetService = jwkSetService;
+        this.issuerOriginPolicy = issuerOriginPolicy;
         this.namespaceService = namespaceService;
         this.jwkCacheProperties = jwkCacheProperties;
         this.crudEncryptionKeyService = crudEncryptionKeyService;
@@ -85,6 +89,7 @@ public class ServiceWarmup extends BootWarmupBase {
                         MapUtils.emptyIfNull(namespaceModel.getNotaryAuthorizations()).values(),
                         MapUtils.emptyIfNull(namespaceModel.getOauthAuthorizations()).values()))
                 // populate half of cache max size to not force eviction immediately
+                .filter(udt -> issuerOriginPolicy.allowsStored(udt.getIssuer(), udt.getJwksUrl()))
                 .take(jwkCacheProperties.getMaxSize() / 2)
                 .map(AuthorizationUdt::getJwksUrl)
                 .flatMap(jwksUrl -> jwkSetService.getJwkSet(jwksUrl)

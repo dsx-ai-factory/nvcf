@@ -120,6 +120,7 @@ public final class Constants {
     public static final String MSG_ONLY_FETCH_SECRET_ALLOWED = "only fetch operations are allowed for notary token";
     public static final String MSG_NO_AUTH_HEADER = "no authorization header provided";
     public static final String MSG_FAILED_TO_LOOKUP_AUTH = "failed to look up auth information";
+    public static final String MSG_ISSUER_ORIGIN_NOT_ALLOWED = "registered issuer origin is not an allowed issuer origin";
     public static final String MSG_MISSING_AUTHORIZATION = "missing authorization";
     public static final String MSG_OPERATION_ALLOWED_BY_OPERATOR_ONLY = "operation only allowed by ess operators";
     public static final String MSG_OPERATION_NOT_ALLOWED_BY_OPERATOR = "operation not allowed by ess operators";
