@@ -197,11 +197,13 @@ impl OpenTunnels {
 
     /// Waits `linger`, then closes every tunnel still open, which ends the
     /// requests still on it, and waits up to `flush_timeout` for the closes
-    /// to reach the routers. Every router passes a close on as a lost
-    /// connection, so a cut request fails and never ends as if complete. The
-    /// linger lets a response that finished just before through a relay, which
-    /// drops what it holds when a tunnel closes. Returns how many tunnels it
-    /// closed.
+    /// to reach the routers. It closes rather than resets the cut streams,
+    /// because stargate-k8s-router passes a reset on as a clean end of stream
+    /// for WebTransport, and for raw QUIC before v0.30.4. A raw QUIC relay can
+    /// still end a cut stream cleanly when the close arrives (#4279). The
+    /// linger lets a response that finished just before through a relay,
+    /// which drops what it holds when a tunnel closes. Returns how many
+    /// tunnels it closed.
     pub(crate) async fn close_all(&self, linger: Duration, flush_timeout: Duration) -> usize {
         // Hold the tunnels through the linger: a tunnel closes once Pylon drops
         // its last handle to it, which happens as soon as its requests end.
