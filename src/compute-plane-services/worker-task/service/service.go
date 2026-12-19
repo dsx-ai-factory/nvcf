@@ -19,12 +19,11 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/signal"
 	"reflect"
-	"strings"
-	"syscall"
 	"time"
 
 	"github.com/go-viper/mapstructure/v2"
@@ -35,6 +34,7 @@ import (
 
 	"github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/nvkit/config"
 	"github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/nvkit/logs"
+	"github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/nvkit/shutdown"
 	"github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/nvkit/tracing"
 	sharedTypes "github.com/dsx-ai-factory/nvcf/src/libraries/go/worker/types"
 	"github.com/dsx-ai-factory/nvcf/src/libraries/go/worker/utils"
@@ -60,6 +60,12 @@ var workerEnvAliases = map[string][]string{
 
 // ------------------------------------------------------------------------
 
+// isFatalRunError reports whether a terminal error from the root command is a
+// genuine failure rather than the expected response to a shutdown signal.
+func isFatalRunError(err error) bool {
+	return err != nil && !shutdown.IsSignalError(err) && !errors.Is(err, types.ErrWorkerTerminatedUngracefully)
+}
+
 // Run is the entrypoint for the NVCT worker service.
 func Run() {
 	startupTime := time.Now().UTC()
@@ -69,8 +75,11 @@ func Run() {
 
 	rootCmd := NewRootCommand(context.Background(), logger, startupTime)
 	err := rootCmd.Execute()
-	// err is returned as a string by nv-kit. type assertion is not possible.
-	if err != nil && strings.ToLower(err.Error()) != "received signal interrupt" {
+	if errors.Is(err, types.ErrWorkerTerminatedUngracefully) {
+		utils.ExitReason(err)
+		return
+	}
+	if isFatalRunError(err) {
 		utils.ExitReason(err)
 		zap.S().Panic(err)
 	}
@@ -118,31 +127,51 @@ func NewRootCommand(ctx context.Context, logger *logs.ZapLogger, startupTime tim
 			return w.Setup(withHttpServer)
 		},
 		RunE: func(cmd *cobra.Command, args []string) error {
-			ctx, cancel := context.WithCancel(ctx)
+			ctx, cancel := context.WithCancelCause(ctx)
 			defer func() {
 				if ctx.Err() == nil {
-					cancel()
+					cancel(nil)
 				}
 			}()
 
-			// Wait for SIGTERM and terminate the worker gracefully
+			// Wait for shutdown signals and terminate the worker gracefully
 			signalChan := make(chan os.Signal, 1)
-			signal.Notify(signalChan, syscall.SIGINT, syscall.SIGTERM)
+			signal.Notify(signalChan, shutdown.Signals()...)
+			defer signal.Stop(signalChan)
 			go func() {
-				<-signalChan
-				if err := w.PreStopCheck(ctx); err == nil {
-					zap.L().Info("Pre stop check passed, wait for graceful termination")
-					workerTerminationPeriod := min(20*terminationGracePeriod/100, configs.MaxTerminationPeriod)
-					// Wait for wrapping up ongoing uploads and sending final task results
-					// before cancel child goroutines and terminate.
-					time.Sleep(terminationGracePeriod - workerTerminationPeriod)
-				} else {
-					zap.L().Error("Pre stop check failed, terminating", zap.Error(err))
+				select {
+				case sig := <-signalChan:
+					if err := w.PreStopCheck(ctx); err == nil {
+						zap.L().Info("Pre stop check passed, wait for graceful termination")
+						workerTerminationPeriod := min(20*terminationGracePeriod/100, configs.MaxTerminationPeriod)
+						// Wait for wrapping up ongoing uploads and sending final task results
+						// before cancel child goroutines and terminate.
+						if waitDuration := terminationGracePeriod - workerTerminationPeriod; waitDuration > 0 {
+							timer := time.NewTimer(waitDuration)
+							select {
+							case <-timer.C:
+							case <-ctx.Done():
+								timer.Stop()
+							}
+						}
+					} else {
+						zap.L().Error("Pre stop check failed, terminating", zap.Error(err))
+					}
+					cancel(shutdown.NewSignalError(sig))
+				case <-ctx.Done():
 				}
-				cancel()
 			}()
 
-			return w.Run(ctx, withHttpServer)
+			if err := w.Run(ctx, withHttpServer); err != nil {
+				if cause := context.Cause(ctx); shutdown.IsSignalError(cause) {
+					if errors.Is(err, types.ErrWorkerTerminatedUngracefully) {
+						utils.ExitReason(err)
+					}
+					return cause
+				}
+				return err
+			}
+			return nil
 		},
 	}
 
