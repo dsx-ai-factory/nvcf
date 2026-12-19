@@ -54,6 +54,12 @@ const (
 	// The decoded delta, {"city":"Paris"}, is 16 bytes of text.
 	accountingToolDelta = "event: response.function_call_arguments.delta\n" +
 		`data: {"type":"response.function_call_arguments.delta","sequence_number":2,"item_id":"fc_1","output_index":1,"delta":"{\"city\":\"Paris\"}"}` + "\n\n"
+	// The decoded delta, "step one", is 8 bytes of text.
+	accountingReasoningDelta = "event: response.reasoning_text.delta\n" +
+		`data: {"type":"response.reasoning_text.delta","sequence_number":1,"item_id":"rs_1","output_index":0,"content_index":0,"delta":"step one"}` + "\n\n"
+	// The decoded delta, "I cannot say", is 12 bytes of text.
+	accountingRefusalDelta = "event: response.refusal.delta\n" +
+		`data: {"type":"response.refusal.delta","sequence_number":1,"item_id":"msg_1","output_index":0,"content_index":0,"delta":"I cannot say"}` + "\n\n"
 	// Final events whose usage settles nothing: none, or no token counts.
 	accountingCompletedNoUsage = "event: response.completed\n" +
 		`data: {"type":"response.completed","sequence_number":2,"response":{"id":"resp_1","object":"response","status":"completed","created_at":1,"model":"company-name/model-name","output":[]}}` + "\n\n"
@@ -232,6 +238,22 @@ func TestResponsesChargesStreamedOutputWhenClientLeavesBeforeFinalUsage(t *testi
 			body:     accountingCreated + accountingDelta + accountingToolDelta,
 			estimate: 10,
 			settled:  10 - 64,
+		},
+		{
+			// "step one" is 8 bytes: 5 + ceil(8/4) tokens.
+			name:     "stream, client disconnects after a reasoning text delta",
+			stream:   true,
+			body:     accountingCreated + accountingReasoningDelta,
+			estimate: 7,
+			settled:  7 - 64,
+		},
+		{
+			// "I cannot say" is 12 bytes: 5 + ceil(12/4) tokens.
+			name:     "stream, client disconnects after a refusal delta",
+			stream:   true,
+			body:     accountingCreated + accountingRefusalDelta,
+			estimate: 8,
+			settled:  8 - 64,
 		},
 		{
 			name:     "stream, client disconnects before any output",
