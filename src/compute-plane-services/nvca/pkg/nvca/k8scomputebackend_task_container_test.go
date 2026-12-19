@@ -366,6 +366,14 @@ func Test_applyContainerTaskCreationMessage(t *testing.T) {
 	cctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	t.Cleanup(cancel)
 	cache.WaitForCacheSync(cctx.Done(), pi.Informer().HasSynced)
+	// HasSynced covers only the informer's initial list. The pods created above reach the cache through
+	// watch events, and the status aggregation below reads that cache, so wait until it holds both.
+	require.EventuallyWithT(t, func(ct *assert.CollectT) {
+		for _, name := range []string{podName1, podName2} {
+			_, err := pi.Lister().Pods(bc.podInstanceNamespace).Get(name)
+			assert.NoError(ct, err)
+		}
+	}, 10*time.Second, 50*time.Millisecond)
 
 	// Re-apply to make sure ICMSRequest is marked as in progress
 	err = kb.applyContainerTaskCreationMessage(ctx, req)
