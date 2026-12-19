@@ -155,56 +155,98 @@ func TestEnsureNamespaceAccessReplacesEarlierAgent(t *testing.T) {
 		Name: "nvca-operator"})
 }
 
-// A requests namespace the operator could not prepare keeps no binding the
-// operator made for it; a transient failure keeps it for the retry, and a
-// binding that was there before stays.
-func TestSetupRequestsNamespaceRemovesItsGrantOnFailure(t *testing.T) {
-	failSA := func(c *fake.Clientset, err error) {
-		c.PrependReactor("*", "serviceaccounts", func(a k8stesting.Action) (bool, runtime.Object, error) {
-			if a.GetNamespace() != "team-requests" || a.GetVerb() == "get" {
-				return false, nil, nil
-			}
-			return true, nil, err
-		})
-		c.PrependReactor("get", "serviceaccounts", func(a k8stesting.Action) (bool, runtime.Object, error) {
-			if a.GetNamespace() != "team-requests" {
-				return false, nil, nil
-			}
-			return true, nil, k8serrors.NewNotFound(corev1.Resource("serviceaccounts"), "default")
-		})
-	}
+// A requests namespace the operator could not prepare keeps no access this
+// setup added: a binding it created is removed, or the subjects it added to an
+// existing binding, even when a transient failure came first. Access that
+// existed before is kept, a transient failure keeps the grant for the retry,
+// and a setup that succeeds clears the record.
+func TestSetupRequestsNamespaceRollsBackItsGrant(t *testing.T) {
+	const ns = "team-requests"
 	forbidden := k8serrors.NewForbidden(corev1.Resource("serviceaccounts"), "default", fmt.Errorf("denied"))
 	transient := k8serrors.NewServerTimeout(corev1.Resource("serviceaccounts"), "create", 1)
-	binding := func(ctx context.Context, c *fake.Clientset) error {
-		_, err := c.RbacV1().RoleBindings("team-requests").Get(ctx, k8sutil.NamespacedRoleBindingName, metav1.GetOptions{})
-		return err
+	operator := rbacv1.Subject{Kind: rbacv1.ServiceAccountKind, Namespace: "nvca-operator", Name: "nvca-operator"}
+	agent := k8sutil.AgentSubject(DefaultNVCASystemNamespace)
+	other := rbacv1.Subject{Kind: rbacv1.ServiceAccountKind, Namespace: ns, Name: "team-bot"}
+	binding := func(subjects ...rbacv1.Subject) *rbacv1.RoleBinding {
+		return &rbacv1.RoleBinding{
+			ObjectMeta: metav1.ObjectMeta{Name: k8sutil.NamespacedRoleBindingName, Namespace: ns},
+			RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: k8sutil.NamespacedRoleName},
+			Subjects:   subjects,
+		}
+	}
+	// run sets up the namespace once per answer: nil lets the ServiceAccount
+	// write succeed, an error fails it.
+	run := func(t *testing.T, pre *rbacv1.RoleBinding, answers ...error) (*rbacv1.RoleBinding, error) {
+		t.Helper()
+		ctx := newTestContext()
+		var objs []runtime.Object
+		if pre != nil {
+			objs = append(objs, pre)
+		}
+		bc, c := newGuardCache(t, objs...)
+		var answer error
+		c.PrependReactor("*", "serviceaccounts", func(a k8stesting.Action) (bool, runtime.Object, error) {
+			if a.GetNamespace() != ns || a.GetVerb() == "get" || answer == nil {
+				return false, nil, nil
+			}
+			return true, nil, answer
+		})
+		for _, answer = range answers {
+			_ = bc.setupRequestsNamespace(ctx, k8sBackend(), ns)
+		}
+		rb, err := c.RbacV1().RoleBindings(ns).Get(ctx, k8sutil.NamespacedRoleBindingName, metav1.GetOptions{})
+		return rb, err
+	}
+	gone := func(t *testing.T, err error) {
+		t.Helper()
+		assert.True(t, k8serrors.IsNotFound(err), "binding kept: %v", err)
 	}
 
-	t.Run("a permanent failure removes the new binding", func(t *testing.T) {
-		ctx := newTestContext()
-		bc, c := newGuardCache(t)
-		failSA(c, forbidden)
-		require.Error(t, bc.setupRequestsNamespace(ctx, k8sBackend(), "team-requests"))
-		assert.True(t, k8serrors.IsNotFound(binding(ctx, c)), "binding kept after a rejected setup")
+	t.Run("a permanent failure removes a binding it created", func(t *testing.T) {
+		_, err := run(t, nil, forbidden)
+		gone(t, err)
 	})
-	t.Run("a transient failure keeps the binding for the retry", func(t *testing.T) {
-		ctx := newTestContext()
-		bc, c := newGuardCache(t)
-		failSA(c, transient)
-		require.Error(t, bc.setupRequestsNamespace(ctx, k8sBackend(), "team-requests"))
-		require.NoError(t, binding(ctx, c))
+	t.Run("a transient failure then a permanent one removes it", func(t *testing.T) {
+		_, err := run(t, nil, transient, forbidden)
+		gone(t, err)
 	})
-	t.Run("a binding that was there before stays", func(t *testing.T) {
-		ctx := newTestContext()
-		pre := &rbacv1.RoleBinding{
-			ObjectMeta: metav1.ObjectMeta{Name: k8sutil.NamespacedRoleBindingName, Namespace: "team-requests"},
-			RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: k8sutil.NamespacedRoleName},
-			Subjects:   []rbacv1.Subject{k8sutil.AgentSubject(DefaultNVCASystemNamespace)},
-		}
-		bc, c := newGuardCache(t, pre)
-		failSA(c, forbidden)
-		require.Error(t, bc.setupRequestsNamespace(ctx, k8sBackend(), "team-requests"))
-		require.NoError(t, binding(ctx, c))
+	t.Run("a transient failure keeps the grant for the retry", func(t *testing.T) {
+		rb, err := run(t, nil, transient)
+		require.NoError(t, err)
+		assert.Contains(t, rb.Subjects, agent)
+	})
+	t.Run("a setup that succeeds keeps the grant and clears the record", func(t *testing.T) {
+		rb, err := run(t, nil, transient, nil)
+		require.NoError(t, err)
+		assert.Contains(t, rb.Subjects, agent)
+		assert.NotContains(t, rb.Annotations, pendingRequestsAccessAnnotation)
+		rb, err = run(t, rb.DeepCopy(), forbidden)
+		require.NoError(t, err, "an accepted grant must survive a later failure")
+		assert.Contains(t, rb.Subjects, agent)
+	})
+	t.Run("a permanent failure removes the subjects it added to an existing binding", func(t *testing.T) {
+		rb, err := run(t, binding(other), forbidden)
+		require.NoError(t, err)
+		assert.Equal(t, []rbacv1.Subject{other}, rb.Subjects)
+		assert.NotContains(t, rb.Annotations, pendingRequestsAccessAnnotation)
+	})
+	t.Run("a transient failure then a permanent one restores an existing binding", func(t *testing.T) {
+		rb, err := run(t, binding(other), transient, forbidden)
+		require.NoError(t, err)
+		assert.Equal(t, []rbacv1.Subject{other}, rb.Subjects)
+	})
+	t.Run("a retry keeps the record of an earlier attempt", func(t *testing.T) {
+		// An earlier attempt created the binding; a subject has gone missing
+		// since. The retry must not replace that record with a narrower one.
+		pre := binding(agent)
+		pre.Annotations = map[string]string{pendingRequestsAccessAnnotation: pendingRequestsAccessCreated}
+		_, err := run(t, pre, forbidden)
+		gone(t, err)
+	})
+	t.Run("access that existed before is kept", func(t *testing.T) {
+		rb, err := run(t, binding(agent, operator, other), forbidden)
+		require.NoError(t, err)
+		assert.ElementsMatch(t, []rbacv1.Subject{agent, operator, other}, rb.Subjects)
 	})
 }
 

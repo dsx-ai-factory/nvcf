@@ -450,16 +450,19 @@ spec:
   # Role in the operator namespace names the wrong ServiceAccount, so the
   # operator keeps one more binding of that Role there for the agent. The
   # agent is any ServiceAccount named "nvca", which the guard confines like
-  # the agent.
+  # the agent. An update may keep subjects the binding already had, so the
+  # operator can remove an earlier agent from a binding that also names
+  # others, but it may add only the agent and itself.
   - expression: >-
       !variables.isRoleBinding || !variables.isOperator ||
       (variables.targetOperatorManaged &&
         (request.operation == 'DELETE' ||
           (object.roleRef.kind == 'ClusterRole' && object.roleRef.name == {{ $namespacedRole | quote }} &&
           variables.subjects.size() > 0 &&
-          variables.subjects.all(s, s.kind == 'ServiceAccount' &&
+          variables.subjects.all(s, (s.kind == 'ServiceAccount' &&
             ((s.name == 'nvca' && s.namespace != variables.operatorNS) ||
-             ({{ $operatorUser | quote }} == 'system:serviceaccount:' + s.namespace + ':' + s.name)))))) ||
+             ({{ $operatorUser | quote }} == 'system:serviceaccount:' + s.namespace + ':' + s.name))) ||
+            (request.operation == 'UPDATE' && oldObject != null && has(oldObject.subjects) && s in oldObject.subjects))))) ||
       (variables.ns != '' && variables.ns != 'kube-system' && variables.name == {{ $agentMirrorBinding | quote }} &&
         (request.operation == 'DELETE' ||
           (object.metadata.name == {{ $agentMirrorBinding | quote }} && object.roleRef.kind == 'ClusterRole' &&

@@ -131,6 +131,30 @@ func TestCustomNamespaces(t *testing.T) {
 				namespacedBinding("team-untouched", customAgentSubject, operatorSubject()), dryRun())
 			deniedByGuard(t, err)
 		})
+		// After the system namespace moves, the operator drops the earlier
+		// agent from a binding that also names others: existing subjects may
+		// stay, but nothing new beyond the agent and itself may be added.
+		t.Run("removes an earlier agent from a binding that names others", func(t *testing.T) {
+			helper := rbacv1.Subject{Kind: rbacv1.ServiceAccountKind, Namespace: customRequests, Name: "nvca-helper"}
+			old := rbacv1.Subject{Kind: rbacv1.ServiceAccountKind, Namespace: upgradedSystem, Name: "nvca"}
+			rb := namespacedBinding(customRequests, old, operatorSubject(), helper)
+			rb.Name = "mixed"
+			_, err := b.admin.RbacV1().RoleBindings(customRequests).Create(ctx, rb, metav1.CreateOptions{})
+			allowed(t, err)
+			live, err := b.admin.RbacV1().RoleBindings(customRequests).Get(ctx, "mixed", metav1.GetOptions{})
+			allowed(t, err)
+			live.Subjects = []rbacv1.Subject{customAgentSubject, operatorSubject(), helper}
+			live.Annotations = map[string]string{"nvca.nvcf.nvidia.io/pending-requests-access": "created"}
+			_, err = operator.RbacV1().RoleBindings(customRequests).Update(ctx, live, metav1.UpdateOptions{DryRun: []string{metav1.DryRunAll}})
+			allowed(t, err)
+
+			live, err = b.admin.RbacV1().RoleBindings(customRequests).Get(ctx, "mixed", metav1.GetOptions{})
+			allowed(t, err)
+			live.Subjects = append(live.Subjects, rbacv1.Subject{Kind: rbacv1.ServiceAccountKind, Namespace: customRequests,
+				Name: "default"})
+			_, err = operator.RbacV1().RoleBindings(customRequests).Update(ctx, live, metav1.UpdateOptions{DryRun: []string{metav1.DryRunAll}})
+			deniedByGuard(t, err)
+		})
 		t.Run("may not bind nvca-namespaced to another account", func(t *testing.T) {
 			_, err := operator.RbacV1().RoleBindings(customSystem).Create(ctx, &rbacv1.RoleBinding{
 				ObjectMeta: metav1.ObjectMeta{Name: "other"},
