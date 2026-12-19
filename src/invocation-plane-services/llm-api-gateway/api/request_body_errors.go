@@ -73,6 +73,16 @@ func requireJSONContentType(req *http.Request) error {
 	return nil
 }
 
+// decodeRequestBody decodes a body that requireJSONBody accepted. It decodes
+// the bytes the handler already holds, where the binder would read the whole
+// body again into a buffer of its own.
+func decodeRequestBody(body []byte, v any) error {
+	if err := json.Unmarshal(body, v); err != nil {
+		return requestDecodeError(err)
+	}
+	return nil
+}
+
 // requestDecodeError maps a failure to decode the request body to a client
 // error that names the field and the expected JSON type, not the Go type.
 func requestDecodeError(err error) error {

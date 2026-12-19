@@ -77,8 +77,8 @@ func (h *ResponsesHandlers) CreateResponse(ec echo.Context) error {
 	}
 
 	var request openairesponses.CreateRequest
-	if err := c.Bind(&request); err != nil {
-		return requestDecodeError(err)
+	if err := decodeRequestBody(body, &request); err != nil {
+		return err
 	}
 
 	if err := request.Validate(); err != nil {
