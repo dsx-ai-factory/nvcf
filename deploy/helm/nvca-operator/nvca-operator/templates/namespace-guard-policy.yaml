@@ -185,6 +185,12 @@ spec:
   - name: targetIsWorkload
     expression: >-
       variables.targetWIT != '' && variables.ns != variables.operatorNS && variables.ns != variables.systemNS
+  # A workload namespace that is being deleted. Kubernetes removes the
+  # agent's RoleBinding there before the agent clears the finalizers on its
+  # own objects, so ownership can no longer be read from RBAC.
+  - name: targetTerminatingWorkload
+    expression: >-
+      variables.targetIsWorkload && has(namespaceObject.metadata.deletionTimestamp)
   - name: subjects
     expression: "object != null && has(object.subjects) ? object.subjects : []"
   - name: onlyAgentSubject
@@ -272,6 +278,8 @@ spec:
   - expression: >-
       variables.ns == '' || variables.isNamespace || variables.isRoleBinding || variables.isEvent ||
       (variables.isAgent && (variables.ownedTarget ||
+        (variables.targetTerminatingWorkload && request.operation in ['UPDATE', 'DELETE'] &&
+          request.resource.group in ['nvca.nvcf.nvidia.io', 'nvcf.nvidia.io']) ||
         (variables.ns == variables.operatorNS && request.operation == 'DELETE' &&
           request.resource.group == '' && request.resource.resource == 'configmaps' &&
           variables.name == 'cluster-validator-metrics-reset'))) ||
