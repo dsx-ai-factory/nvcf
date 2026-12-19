@@ -131,3 +131,46 @@ func TestRunSecretsExtractor(t *testing.T) {
 	assert.NoError(t, err)
 	assert.Equal(t, "subvalue2", string(key2Subkey2Content))
 }
+
+func TestRunSecretsExtractorSkipsKeysOutsideOutputDir(t *testing.T) {
+	rootDir := t.TempDir()
+	outputDir := filepath.Join(rootDir, "secrets")
+	assert.NoError(t, os.Mkdir(outputDir, 0755))
+	configPath := filepath.Join(rootDir, "config.yaml")
+	assert.NoError(t, os.WriteFile(configPath, []byte("original"), 0644))
+
+	secretsFile := filepath.Join(rootDir, "accounts-secrets.json")
+	secrets := map[string]interface{}{
+		"../config.yaml":      "changed",
+		"/abs":                "changed",
+		".hidden":             "changed",
+		"a/../../config.yaml": "changed",
+		"valid":               "value",
+		"grafana": map[string]interface{}{
+			"instanceId":          "id",
+			"x/../../config.yaml": "changed",
+			"../escape":           "changed",
+		},
+	}
+	secretsJSON, err := json.Marshal(secrets)
+	assert.NoError(t, err)
+	assert.NoError(t, os.WriteFile(secretsFile, secretsJSON, 0644))
+
+	assert.NoError(t, RunSecretsExtractor(secretsFile, outputDir))
+
+	config, err := os.ReadFile(configPath)
+	assert.NoError(t, err)
+	assert.Equal(t, "original", string(config))
+
+	entries, err := os.ReadDir(outputDir)
+	assert.NoError(t, err)
+	var names []string
+	for _, entry := range entries {
+		names = append(names, entry.Name())
+	}
+	assert.ElementsMatch(t, []string{"valid", "grafana-instanceId"}, names)
+
+	rootEntries, err := os.ReadDir(rootDir)
+	assert.NoError(t, err)
+	assert.Len(t, rootEntries, 3)
+}

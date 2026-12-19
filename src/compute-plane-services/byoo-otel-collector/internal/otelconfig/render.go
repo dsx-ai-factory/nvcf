@@ -25,11 +25,17 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 
 	"gopkg.in/yaml.v3"
 )
+
+// telemetryNamePattern matches the telemetry names the API accepts. The name is
+// part of the credential file paths in the rendered config, so it must not
+// contain a path separator or start with a dot.
+var telemetryNamePattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]*$`)
 
 type Telemetry struct {
 	Protocol Protocol `json:"protocol"`
@@ -152,6 +158,9 @@ func RenderOtelConfig(telemetryConfig TelemetryConfig, tmplConfig TemplateConfig
 	if err := tmplConfig.OTelCollector.Validate(); err != nil {
 		return nil, fmt.Errorf("validate BYOO OTel collector config: %w", err)
 	}
+	if err := validateTelemetryNames(telemetryConfig.Telemetries); err != nil {
+		return nil, err
+	}
 
 	configData := &bytes.Buffer{}
 	if err := ExecuteTemplate(configData, tmplConfig); err != nil {
@@ -201,6 +210,15 @@ func withEscapedEndpoints(config TelemetryConfig) TelemetryConfig {
 	config.Telemetries.Metrics = escape(config.Telemetries.Metrics)
 	config.Telemetries.Traces = escape(config.Telemetries.Traces)
 	return config
+}
+
+func validateTelemetryNames(telemetries Telemetries) error {
+	for _, telemetry := range []*Telemetry{telemetries.Logs, telemetries.Metrics, telemetries.Traces} {
+		if telemetry != nil && !telemetryNamePattern.MatchString(telemetry.Name) {
+			return fmt.Errorf("invalid telemetry name %q: must match %s", telemetry.Name, telemetryNamePattern)
+		}
+	}
+	return nil
 }
 
 func getCredentialsPath() string {

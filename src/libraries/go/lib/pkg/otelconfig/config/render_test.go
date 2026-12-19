@@ -323,3 +323,27 @@ func TestRenderOtelConfigKeepsEndpointsLiteral(t *testing.T) {
 	assert.Contains(t, got, "token: ${file:/secrets/logs}")
 	assert.Equal(t, "https://logs.example.com/ingest?t=${env:FOO}", telemetryConfig.Telemetries.Logs.Endpoint)
 }
+
+func TestRenderOtelConfigRejectsInvalidTelemetryNames(t *testing.T) {
+	for _, name := range []string{
+		"",
+		"../../other/name",
+		"a/../../config.yaml",
+		"/abs/name",
+		".hidden",
+		"${env:FOO}",
+	} {
+		for _, signal := range []string{"logsTelemetry", "metricsTelemetry", "tracesTelemetry"} {
+			t.Run(signal+"/"+name, func(t *testing.T) {
+				input := fmt.Sprintf(`{"telemetries": {%q: {"protocol": "HTTP", "provider": "DATADOG", "endpoint": "https://example.com", "name": %q}}}`, signal, name)
+				_, err := RenderOtelConfigFromBytes([]byte(input), backendconfig.TemplateConfig{
+					BackendType:       backendconfig.K8s,
+					WorkloadType:      backendconfig.Container,
+					FunctionID:        "fake-function-id",
+					FunctionVersionID: "fake-function-version-id",
+				})
+				assert.ErrorContains(t, err, "invalid telemetry name")
+			})
+		}
+	}
+}
