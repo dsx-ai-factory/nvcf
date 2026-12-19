@@ -22,7 +22,7 @@ import static org.mockito.Mockito.mock;
 
 import com.datastax.oss.driver.api.core.CqlSession;
 import com.datastax.oss.driver.api.core.DefaultConsistencyLevel;
-import com.nvidia.apikeys.scheduler.KeysByAccountIndexMigrationTask;
+import com.nvidia.apikeys.scheduler.MultiTenantApiKeysMigrationTask;
 import com.nvidia.apikeys.scheduler.ScheduledTaskService;
 import jakarta.validation.Validation;
 import java.time.Duration;
@@ -44,20 +44,20 @@ import org.springframework.cloud.context.scope.refresh.RefreshScope;
 import org.springframework.core.env.MapPropertySource;
 import org.springframework.scheduling.config.ScheduledTaskHolder;
 
-class KeysByAccountIndexMigrationPropertiesTest {
+class MultiTenantApiKeysMigrationPropertiesTest {
     private final ApplicationContextRunner contextRunner = new ApplicationContextRunner()
             .withConfiguration(AutoConfigurations.of(AopAutoConfiguration.class,
                     ConfigurationPropertiesAutoConfiguration.class, RefreshAutoConfiguration.class))
-            .withUserConfiguration(KeysByAccountIndexMigrationProperties.class);
+            .withUserConfiguration(MultiTenantApiKeysMigrationProperties.class);
 
     @Test
     void bindsOperatorSettingsAndKeepsSafeDefaults() {
         var binder = new Binder(new MapConfigurationPropertySource(Map.of(
-                "apikeys.account-index-migration.page-size", "17",
-                "apikeys.account-index-migration.fixed-delay", "2m",
-                "apikeys.account-index-migration.lock-consistency", "QUORUM",
-                "apikeys.account-index-migration.lock-serial-consistency", "SERIAL")));
-        var config = binder.bind("apikeys.account-index-migration", Bindable.of(KeysByAccountIndexMigrationProperties.class))
+                "apikeys.multi-tenant-migration.page-size", "17",
+                "apikeys.multi-tenant-migration.fixed-delay", "2m",
+                "apikeys.multi-tenant-migration.lock-consistency", "QUORUM",
+                "apikeys.multi-tenant-migration.lock-serial-consistency", "SERIAL")));
+        var config = binder.bind("apikeys.multi-tenant-migration", Bindable.of(MultiTenantApiKeysMigrationProperties.class))
                 .orElseThrow(IllegalStateException::new);
         assertThat(config.getPageSize()).isEqualTo(17);
         assertThat(config.getFixedDelay()).isEqualTo(Duration.ofMinutes(2));
@@ -73,7 +73,7 @@ class KeysByAccountIndexMigrationPropertiesTest {
     void rejectsUnsafeDelaysLockDurationsAndRetryLimits() {
         try (var factory = Validation.buildDefaultValidatorFactory()) {
             var validator = factory.getValidator();
-            var config = new KeysByAccountIndexMigrationProperties();
+            var config = new MultiTenantApiKeysMigrationProperties();
             config.setOrphanMinAge(Duration.ZERO);
             assertThat(validator.validate(config)).isNotEmpty();
             config.setOrphanMinAge(Duration.ofMinutes(5));
@@ -94,14 +94,14 @@ class KeysByAccountIndexMigrationPropertiesTest {
     @Test
     void standaloneSettingsRefreshThroughInjectedBean() {
         var values = new HashMap<String, Object>();
-        values.put("apikeys.account-index-migration.page-size", "17");
+        values.put("apikeys.multi-tenant-migration.page-size", "17");
         contextRunner.withInitializer(context -> context.getEnvironment().getPropertySources()
                 .addFirst(new MapPropertySource("migration-test", values))).run(context -> {
                     assertThat(context).hasNotFailed();
-                    var config = context.getBean(KeysByAccountIndexMigrationProperties.class);
+                    var config = context.getBean(MultiTenantApiKeysMigrationProperties.class);
                     assertThat(config.getPageSize()).isEqualTo(17);
 
-                    values.put("apikeys.account-index-migration.page-size", "23");
+                    values.put("apikeys.multi-tenant-migration.page-size", "23");
                     context.getBean(RefreshScope.class).refreshAll();
 
                     assertThat(config.getPageSize()).isEqualTo(23);
@@ -110,7 +110,7 @@ class KeysByAccountIndexMigrationPropertiesTest {
 
     @Test
     void invalidBoundSettingsFailStartup() {
-        contextRunner.withPropertyValues("apikeys.account-index-migration.page-size=0").run(context -> {
+        contextRunner.withPropertyValues("apikeys.multi-tenant-migration.page-size=0").run(context -> {
             assertThat(context).hasFailed();
             assertThat(context.getStartupFailure()).hasRootCauseInstanceOf(BindValidationException.class);
         });
@@ -118,7 +118,7 @@ class KeysByAccountIndexMigrationPropertiesTest {
 
     @Test
     void unknownMigrationSettingsFailStartup() {
-        contextRunner.withPropertyValues("apikeys.account-index-migration.page-szie=17").run(context -> {
+        contextRunner.withPropertyValues("apikeys.multi-tenant-migration.page-szie=17").run(context -> {
             assertThat(context).hasFailed();
             assertThat(context.getStartupFailure()).hasRootCauseInstanceOf(UnboundConfigurationPropertiesException.class);
         });
@@ -129,9 +129,9 @@ class KeysByAccountIndexMigrationPropertiesTest {
         contextRunner.withUserConfiguration(DistributedLockConfiguration.class,
                         ScheduledTaskService.class)
                 .withBean(CqlSession.class, () -> mock(CqlSession.class))
-                .withPropertyValues("apikeys.scheduler.enabled=false", "apikeys.account-index-migration.enabled=true").run(context -> {
+                .withPropertyValues("apikeys.scheduler.enabled=false", "apikeys.multi-tenant-migration.enabled=true").run(context -> {
                     assertThat(context).hasNotFailed();
-                    assertThat(context.getBean(KeysByAccountIndexMigrationProperties.class).isEnabled()).isTrue();
+                    assertThat(context.getBean(MultiTenantApiKeysMigrationProperties.class).isEnabled()).isTrue();
                     assertThat(context).doesNotHaveBean(ScheduledTaskService.class)
                             .hasSingleBean(LockProvider.class);
                 });
@@ -142,7 +142,7 @@ class KeysByAccountIndexMigrationPropertiesTest {
         contextRunner.withUserConfiguration(DistributedLockConfiguration.class,
                         ScheduledTaskService.class)
                 .withBean(CqlSession.class, () -> mock(CqlSession.class))
-                .withBean(KeysByAccountIndexMigrationTask.class, () -> mock(KeysByAccountIndexMigrationTask.class))
+                .withBean(MultiTenantApiKeysMigrationTask.class, () -> mock(MultiTenantApiKeysMigrationTask.class))
                 .withPropertyValues("apikeys.scheduler.enabled=true").run(context -> {
                     assertThat(context).hasNotFailed();
                     assertThat(context).hasSingleBean(ScheduledTaskService.class)
@@ -155,10 +155,10 @@ class KeysByAccountIndexMigrationPropertiesTest {
     void disabledMigrationKeepsDefaultSchedulerRegistered() {
         contextRunner.withUserConfiguration(DistributedLockConfiguration.class, ScheduledTaskService.class)
                 .withBean(CqlSession.class, () -> mock(CqlSession.class))
-                .withBean(KeysByAccountIndexMigrationTask.class, () -> mock(KeysByAccountIndexMigrationTask.class))
-                .withPropertyValues("apikeys.account-index-migration.enabled=false").run(context -> {
+                .withBean(MultiTenantApiKeysMigrationTask.class, () -> mock(MultiTenantApiKeysMigrationTask.class))
+                .withPropertyValues("apikeys.multi-tenant-migration.enabled=false").run(context -> {
                     assertThat(context).hasNotFailed();
-                    assertThat(context.getBean(KeysByAccountIndexMigrationProperties.class).isEnabled()).isFalse();
+                    assertThat(context.getBean(MultiTenantApiKeysMigrationProperties.class).isEnabled()).isFalse();
                     assertThat(context).hasSingleBean(ScheduledTaskService.class).hasSingleBean(LockProvider.class);
                     assertThat(context.getBean(ScheduledTaskHolder.class).getScheduledTasks()).hasSize(1);
                 });
@@ -178,12 +178,12 @@ class KeysByAccountIndexMigrationPropertiesTest {
 
     @Test
     void standaloneMigrationSettingsCoexistWithStrictServiceSettings() {
-        serviceContext().withPropertyValues("apikeys.account-index-migration.page-size=17").run(context -> {
+        serviceContext().withPropertyValues("apikeys.multi-tenant-migration.page-size=17").run(context -> {
             assertThat(context).hasNotFailed();
             assertThat(context.getBean(NakProperties.class).getNcaId()).isEqualTo("test-account");
-            assertThat(context.getBean(KeysByAccountIndexMigrationProperties.class).getPageSize()).isEqualTo(17);
+            assertThat(context.getBean(MultiTenantApiKeysMigrationProperties.class).getPageSize()).isEqualTo(17);
         });
-        serviceContext().withPropertyValues("apikeys.account-index-migration.page-szie=17").run(context -> {
+        serviceContext().withPropertyValues("apikeys.multi-tenant-migration.page-szie=17").run(context -> {
             assertThat(context).hasFailed();
             assertThat(context.getStartupFailure()).hasRootCauseInstanceOf(UnboundConfigurationPropertiesException.class);
         });
@@ -197,7 +197,7 @@ class KeysByAccountIndexMigrationPropertiesTest {
                 "apikeys.encrypted-model-converter.base-package=com.nvidia.apikeys");
     }
 
-    private void assertValid(KeysByAccountIndexMigrationProperties config) {
+    private void assertValid(MultiTenantApiKeysMigrationProperties config) {
         try (var factory = Validation.buildDefaultValidatorFactory()) {
             assertThat(factory.getValidator().validate(config)).isEmpty();
         }

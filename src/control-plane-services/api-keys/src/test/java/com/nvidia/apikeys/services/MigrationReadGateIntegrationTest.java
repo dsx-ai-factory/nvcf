@@ -22,8 +22,8 @@ import static com.nvidia.apikeys.TestData.KEY_OWNER_VO_1;
 import static com.nvidia.apikeys.TestData.KEY_VO_1;
 import static com.nvidia.apikeys.TestData.SERVICE_ID_1;
 import static com.nvidia.apikeys.TestData.TEST_TIME;
-import static com.nvidia.apikeys.scheduler.KeysByAccountIndexMigrationTask.MARKER_RECORD;
-import static com.nvidia.apikeys.scheduler.KeysByAccountIndexMigrationTask.MARKER_TABLE;
+import static com.nvidia.apikeys.scheduler.MultiTenantApiKeysMigrationTask.COMPLETION_MARKER_RECORD_KEY;
+import static com.nvidia.apikeys.scheduler.MultiTenantApiKeysMigrationTask.COMPLETION_MARKER_TABLE_NAME;
 import static com.nvidia.apikeys.utils.TestUtils.assertThrowsExceptionWithDetails;
 import static com.nvidia.apikeys.vo.KeyOwnerStatus.ACTIVE;
 import static com.nvidia.apikeys.vo.KeyOwnerStatus.SUSPENDED;
@@ -42,6 +42,7 @@ import com.nvidia.apikeys.persistance.dao.KeyByOwnerAndServiceModelConverter;
 import com.nvidia.apikeys.persistance.dao.KeysDao;
 import com.nvidia.apikeys.persistance.dao.RowUpdateLockDao;
 import com.nvidia.apikeys.persistance.models.KeyByOwnerAndAccountAndServiceModel;
+import com.nvidia.apikeys.persistance.models.OwnerStatusByAccountModel;
 import com.nvidia.apikeys.persistance.repositories.KeyByOwnerAndAccountAndServiceRepository;
 import com.nvidia.apikeys.validators.KeysOperationByOwnerValidator;
 import com.nvidia.apikeys.vo.KeyByOwnerAndAccountAndServiceVo;
@@ -69,7 +70,7 @@ import org.springframework.test.context.ContextConfiguration;
 @SpringBootTest(classes = App.class, webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT,
         properties = "spring.profiles.active=integrationtest")
 @ContextConfiguration(initializers = IntegrationTestConfiguration.Initializer.class)
-class M0ReadGateIntegrationTest {
+class MigrationReadGateIntegrationTest {
 
     @Autowired
     private KeysDao keysDao;
@@ -168,7 +169,7 @@ class M0ReadGateIntegrationTest {
     }
 
     @Test
-    void userStatusAndIntrospectionStayOnLegacyStorageAcrossMarkerChanges() {
+    void userStatusUpdatesAndIntrospectionWorkAcrossMarkerChanges() {
         keysDao.create(KEY_VO_1, KEY_OWNER_VO_1);
         accountRepository.findByNcaIdAndOwnerTypeAndOwnerId(properties.getNcaId(),
                 KEY_VO_1.getOwnerType(), KEY_VO_1.getOwnerId()).forEach(template::delete);
@@ -189,6 +190,53 @@ class M0ReadGateIntegrationTest {
             ownerValidator.invalidateCaches();
             ownerValidator.assertKeyOwnerValid(keyLoader.loadKeyByHash(KEY_VO_1.getKeyHash()));
         }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void ownerStatusManagementAndFreshIntrospectionSwitchTables(boolean accountSuspended) {
+        var legacyStatus = accountSuspended ? ACTIVE : SUSPENDED;
+        var accountStatus = accountSuspended ? SUSPENDED : ACTIVE;
+        var owner = KEY_OWNER_VO_1.toBuilder().ownerStatus(legacyStatus).build();
+        keysDao.create(KEY_VO_1, owner);
+        template.insert(OwnerStatusByAccountModel.builder()
+                .ncaId(properties.getNcaId()).ownerType(owner.getOwnerType()).ownerId(owner.getOwnerId())
+                .ownerStatus(accountStatus).createdAt(TEST_TIME).updatedAt(TEST_TIME.plusSeconds(60)).build());
+        var key = keyLoader.loadKeyByHash(KEY_VO_1.getKeyHash());
+
+        for (var completed : new boolean[] {false, true, false}) {
+            setMarker(completed);
+            var expected = completed ? accountStatus : legacyStatus;
+            assertThat(adminFacade.getKeyOwner(owner.getOwnerType(), owner.getOwnerId()).getStatus())
+                    .isEqualTo(expected);
+            ownerValidator.invalidateCaches();
+            if (expected == SUSPENDED) {
+                assertThatThrownBy(() -> ownerValidator.assertKeyOwnerValid(key))
+                        .isInstanceOf(NotFoundException.class);
+            } else {
+                ownerValidator.assertKeyOwnerValid(key);
+            }
+        }
+    }
+
+    @Test
+    void missingAccountStatusRemainsUnknownUntilTheMarkerIsRemoved() {
+        keysDao.create(KEY_VO_1, KEY_OWNER_VO_1);
+        template.delete(OwnerStatusByAccountModel.builder().ncaId(properties.getNcaId())
+                .ownerType(KEY_OWNER_VO_1.getOwnerType()).ownerId(KEY_OWNER_VO_1.getOwnerId()).build());
+        var key = keyLoader.loadKeyByHash(KEY_VO_1.getKeyHash());
+        setMarker(true);
+
+        assertThatThrownBy(() -> adminFacade.getKeyOwner(KEY_OWNER_VO_1.getOwnerType(), KEY_OWNER_VO_1.getOwnerId()))
+                .isInstanceOf(NotFoundException.class);
+        assertThrowsExceptionWithDetails(BadRequestException.class,
+                () -> ownerValidator.assertKeyOwnerValid(key), "Invalid key owner");
+
+        setMarker(false);
+        ownerValidator.invalidateCaches();
+        assertThat(adminFacade.getKeyOwner(KEY_OWNER_VO_1.getOwnerType(), KEY_OWNER_VO_1.getOwnerId()).getStatus())
+                .isEqualTo(ACTIVE);
+        ownerValidator.assertKeyOwnerValid(key);
     }
 
     @ParameterizedTest
@@ -231,10 +279,10 @@ class M0ReadGateIntegrationTest {
 
     private void setMarker(boolean enabled) {
         if (enabled) {
-            markers.markCompleted(MARKER_TABLE, MARKER_RECORD, TEST_TIME);
+            markers.markCompleted(COMPLETION_MARKER_TABLE_NAME, COMPLETION_MARKER_RECORD_KEY, TEST_TIME);
         } else {
             session.execute("DELETE FROM row_update_lock WHERE table_name=? AND record_key=?",
-                    MARKER_TABLE, MARKER_RECORD);
+                    COMPLETION_MARKER_TABLE_NAME, COMPLETION_MARKER_RECORD_KEY);
         }
     }
 }

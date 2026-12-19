@@ -316,7 +316,8 @@ for table in keys keys_by_owner_and_service; do
     fail "API Keys upgrade migration does not add ${table}.nca_id idempotently"
   fi
 done
-for table in keys_by_owner_and_account_and_service lock; do
+for table in keys_by_owner_and_account_and_service lock \
+  owner_status_by_account owner_status_by_account_and_service; do
   if ! grep -F -q "CREATE TABLE IF NOT EXISTS api_keys_api.${table}" "${api_keys_migration}"; then
     fail "API Keys upgrade migration does not create ${table} idempotently"
   fi
