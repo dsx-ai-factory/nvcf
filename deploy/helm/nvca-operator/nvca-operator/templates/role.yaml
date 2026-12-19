@@ -93,8 +93,15 @@ rules:
   verbs: ["patch", "update", "delete"]
 - apiGroups: ["rbac.authorization.k8s.io"]
   resources: ["clusterroles"]
-  resourceNames: [{{ include "nvcaop.namespacedRoleName" . | quote }}]
+  resourceNames: [{{ include "nvcaop.namespacedRoleName" . | quote }}, {{ include "nvcaop.fullnameWithSuffix" (list . "agent-mirror-read") | quote }}]
   verbs: ["bind"]
+# The agent's read access to the namespace it mirrors Secrets from, which the
+# NVCFBackend may name. The namespace guard limits this binding to the
+# Secret-read ClusterRole and the agent.
+- apiGroups: ["rbac.authorization.k8s.io"]
+  resources: ["rolebindings"]
+  resourceNames: [{{ include "nvcaop.fullnameWithSuffix" (list . "agent-mirror") | quote }}]
+  verbs: ["update", "patch", "delete"]
 - apiGroups: ["admissionregistration.k8s.io"]
   resources: ["validatingwebhookconfigurations", "mutatingwebhookconfigurations"]
   verbs: ["get", "list", "watch", "create"]

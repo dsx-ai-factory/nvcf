@@ -174,6 +174,35 @@ func TestCustomNamespaces(t *testing.T) {
 				rbacv1.Subject{Kind: rbacv1.ServiceAccountKind, Namespace: customSystem, Name: "default"}), dryRun())
 			deniedByGuard(t, err)
 		})
+		// The agent mirrors Secrets from a namespace the NVCFBackend may name;
+		// the operator binds the Secret-read ClusterRole for it there.
+		mirror := func(ns string, subject rbacv1.Subject, role string) *rbacv1.RoleBinding {
+			return &rbacv1.RoleBinding{
+				ObjectMeta: metav1.ObjectMeta{Name: operatorSA + "-agent-mirror", Namespace: ns},
+				RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: role},
+				Subjects:   []rbacv1.Subject{subject},
+			}
+		}
+		mirrorRole := operatorSA + "-agent-mirror-read"
+		t.Run("gives the agent Secret reads in the mirror source namespace", func(t *testing.T) {
+			_, err := operator.RbacV1().RoleBindings(unmarked).Create(ctx, mirror(unmarked, customAgentSubject, mirrorRole), dryRun())
+			allowed(t, err)
+		})
+		t.Run("may not give mirror reads in kube-system", func(t *testing.T) {
+			_, err := operator.RbacV1().RoleBindings("kube-system").Create(ctx,
+				mirror("kube-system", customAgentSubject, mirrorRole), dryRun())
+			deniedByGuard(t, err)
+		})
+		t.Run("may not give mirror reads to another account", func(t *testing.T) {
+			_, err := operator.RbacV1().RoleBindings(unmarked).Create(ctx, mirror(unmarked,
+				rbacv1.Subject{Kind: rbacv1.ServiceAccountKind, Namespace: unmarked, Name: "default"}, mirrorRole), dryRun())
+			deniedByGuard(t, err)
+		})
+		t.Run("may not bind another ClusterRole as the mirror binding", func(t *testing.T) {
+			_, err := operator.RbacV1().RoleBindings(unmarked).Create(ctx,
+				mirror(unmarked, customAgentSubject, namespaced), dryRun())
+			deniedByGuard(t, err)
+		})
 		t.Run("may not bind another Role in the operator namespace", func(t *testing.T) {
 			rb := agentSystemBinding(customAgentSubject)
 			rb.RoleRef.Name = operatorSA + "-operator"

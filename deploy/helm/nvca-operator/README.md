@@ -137,6 +137,11 @@ such a namespace, except `kube-system`, `kube-public`, `kube-node-lease`,
 The guard treats every ServiceAccount named `nvca` as an agent of its own
 namespace.
 
+The agent reads the Secrets it mirrors through the chart's
+`<fullname>-agent-mirror-read` ClusterRole, which the operator binds for it in
+the effective mirror source namespace, wherever the chart, the NVCFBackend, or
+the cluster configuration sets it. `kube-system` cannot be the mirror source.
+
 The agent may not change the Deployment, Service, endpoints, or certificates
 that serve NVCA's webhooks, or put a pod behind that Service. NVCA's mutating
 webhook injects only the instance ServiceAccounts and never AppArmor or

@@ -1726,3 +1726,50 @@ func TestMiniserviceWebhook_RefusesUnsafeInjectedMetadata(t *testing.T) {
 		assert.Equal(t, "operator-created-sa", got.Spec.ServiceAccountName)
 	})
 }
+
+// A rejected metadata ConfigMap is not cached: once it is corrected in place, the next
+// admission reads it again and applies it.
+func TestMiniserviceWebhook_RejectedMetadataIsNotCached(t *testing.T) {
+	ctx := core.WithDefaultLogger(context.Background())
+	bad := nvcatypes.MiniserviceMetadata{
+		MessageAction:      common.FunctionCreationAction,
+		Labels:             map[string]string{nvcatypes.MiniserviceNameLabel: testInstanceID},
+		ServiceAccountName: "deployer",
+	}
+	cm := createConfigMapFromMeta(t, testNamespace, bad)
+	k8sClient := k8sfake.NewSimpleClientset(cm)
+	handler, err := newMiniserviceMutatingWebhook(t.Context(), k8sClient)
+	require.NoError(t, err)
+	wh := handler.(*miniserviceMutatingWebhook)
+	wh.fff = &featureflagmock.Fetcher{}
+
+	pod := &corev1.Pod{
+		TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "Pod"},
+		ObjectMeta: metav1.ObjectMeta{Name: "inference-abc", Namespace: testNamespace, Labels: miniserviceNameLabels()},
+		Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "app", Image: "app:latest"}}},
+	}
+	raw, err := json.Marshal(pod)
+	require.NoError(t, err)
+	req := admission.Request{}
+	req.Namespace = testNamespace
+	req.Kind = metav1.GroupVersionKind{Version: "v1", Kind: "Pod"}
+	req.Object = runtime.RawExtension{Raw: raw}
+	req.Operation = admissionv1.Create
+
+	resp := wh.Handle(ctx, req)
+	require.False(t, resp.Allowed, "unsafe metadata was applied")
+	require.NotNil(t, resp.Result)
+	assert.Equal(t, http.StatusForbidden, int(resp.Result.Code))
+
+	good := bad
+	good.ServiceAccountName = miniservice.InstanceServiceAccountName
+	fixed := createConfigMapFromMeta(t, testNamespace, good)
+	_, err = k8sClient.CoreV1().ConfigMaps(testNamespace).Update(ctx, fixed, metav1.UpdateOptions{})
+	require.NoError(t, err)
+
+	resp = wh.Handle(ctx, req)
+	require.True(t, resp.Allowed, "corrected metadata still refused: %v", resp.Result)
+	var got corev1.Pod
+	require.NoError(t, json.Unmarshal(applyPatches(t, raw, resp.Patches), &got))
+	assert.Equal(t, miniservice.InstanceServiceAccountName, got.Spec.ServiceAccountName)
+}

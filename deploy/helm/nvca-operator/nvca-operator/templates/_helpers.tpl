@@ -800,7 +800,19 @@ Name of the admission policy and binding that keep the operator and agent
 inside the namespaces NVCA owns.
 */}}
 {{- define "nvcaop.namespaceGuardName" -}}
-{{- printf "%s-namespace-guard" (include "nvcaop.fullname" .) | trunc 63 | trimSuffix "-" -}}
+{{- include "nvcaop.fullnameWithSuffix" (list . "namespace-guard") -}}
+{{- end -}}
+
+{{/*
+The full name followed by a suffix, within 63 characters. The full name is
+shortened rather than the suffix, so names that differ only in their suffix
+stay distinct. Shorter names are unchanged. The argument is a list of the root
+context and the suffix.
+*/}}
+{{- define "nvcaop.fullnameWithSuffix" -}}
+{{- $suffix := index . 1 -}}
+{{- $base := include "nvcaop.fullname" (index . 0) | trunc (int (sub 62 (len $suffix))) | trimSuffix "-" -}}
+{{- printf "%s-%s" $base $suffix -}}
 {{- end -}}
 
 {{/*

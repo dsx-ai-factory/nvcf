@@ -23,7 +23,7 @@ can read the CronJob but not change it. When the CronJob is missing, every
 such Job is denied.
 */}}
 {{- if (include "nvcaop.clusterValidatorEnabled" .) }}
-{{- $name := printf "%s-validator-job" (include "nvcaop.fullname" .) | trunc 63 | trimSuffix "-" }}
+{{- $name := include "nvcaop.fullnameWithSuffix" (list . "validator-job") }}
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata:

@@ -101,6 +101,19 @@ rules:
     resourceNames: ["miniservice-instance-permissions", "helm-instance-permissions"]
     verbs: ["impersonate"]
 ---
+# Source: helm-nvca-operator/templates/namespaced-rbac.yaml
+# Read access to the Secrets the agent mirrors. The operator binds it in the
+# effective mirror source namespace when that is not the operator namespace or
+# the agent's system namespace, which the agent can already read.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: nvca-operator-helm-nvca-operator-agent-mirror-read
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["get", "list", "watch"]
+---
 # Source: helm-nvca-operator/templates/rbac.yaml
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
@@ -241,8 +254,15 @@ rules:
     verbs: ["patch", "update", "delete"]
   - apiGroups: ["rbac.authorization.k8s.io"]
     resources: ["clusterroles"]
-    resourceNames: ["nvca-namespaced"]
+    resourceNames: ["nvca-namespaced", "nvca-operator-helm-nvca-operator-agent-mirror-read"]
     verbs: ["bind"]
+  # The agent's read access to the namespace it mirrors Secrets from, which the
+  # NVCFBackend may name. The namespace guard limits this binding to the
+  # Secret-read ClusterRole and the agent.
+  - apiGroups: ["rbac.authorization.k8s.io"]
+    resources: ["rolebindings"]
+    resourceNames: ["nvca-operator-helm-nvca-operator-agent-mirror"]
+    verbs: ["update", "patch", "delete"]
   - apiGroups: ["admissionregistration.k8s.io"]
     resources: ["validatingwebhookconfigurations", "mutatingwebhookconfigurations"]
     verbs: ["get", "list", "watch", "create"]
@@ -1004,6 +1024,11 @@ spec:
             variables.subjects.all(s, s.kind == 'ServiceAccount' &&
               ((s.name == 'nvca' && s.namespace != variables.operatorNS) ||
                ("system:serviceaccount:nvca-operator:nvca-operator-helm-nvca-operator" == 'system:serviceaccount:' + s.namespace + ':' + s.name)))))) ||
+        (variables.ns != '' && variables.ns != 'kube-system' && variables.name == "nvca-operator-helm-nvca-operator-agent-mirror" &&
+
+          (request.operation == 'DELETE' ||
+            (object.metadata.name == "nvca-operator-helm-nvca-operator-agent-mirror" && object.roleRef.kind == 'ClusterRole' &&
+            object.roleRef.name == "nvca-operator-helm-nvca-operator-agent-mirror-read" && variables.onlyAnyAgentSubject))) ||
         (variables.ns == variables.operatorNS && variables.name == "nvca-operator-helm-nvca-operator-agent-system" &&
 
           (request.operation == 'DELETE' ||
@@ -1012,7 +1037,7 @@ spec:
             variables.subjects[0].kind == 'ServiceAccount' && variables.subjects[0].name == 'nvca' &&
             variables.subjects[0].namespace != variables.operatorNS)))
       message: >-
-        The NVCA operator may only bind nvca-namespaced for the agent and itself in the system and requests namespaces, and the agent's read Role for the agent in the operator namespace.
+        The NVCA operator may only bind nvca-namespaced for the agent and itself in the system and requests namespaces, the agent's read Role for the agent in the operator namespace, and Secret reads for the agent in the namespace it mirrors Secrets from.
       reason: Forbidden
     # Other namespaced writes.
     - expression: >-

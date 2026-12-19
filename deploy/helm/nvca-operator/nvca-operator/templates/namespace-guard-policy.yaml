@@ -55,6 +55,8 @@ install fails because the API server does not serve the kind.
 {{- $baselineCapabilities := list "AUDIT_WRITE" "CHOWN" "DAC_OVERRIDE" "FOWNER" "FSETID" "KILL" "MKNOD" "NET_BIND_SERVICE" "SETFCAP" "SETGID" "SETPCAP" "SETUID" "SYS_CHROOT" }}
 {{- $baselineSysctls := list "kernel.shm_rmid_forced" "net.ipv4.ip_local_port_range" "net.ipv4.ip_unprivileged_port_start" "net.ipv4.tcp_syncookies" "net.ipv4.ping_group_range" "net.ipv4.ip_local_reserved_ports" "net.ipv4.tcp_keepalive_time" "net.ipv4.tcp_fin_timeout" "net.ipv4.tcp_keepalive_intvl" "net.ipv4.tcp_keepalive_probes" }}
 {{- $agentSystemBinding := printf "%s-agent-system" (include "nvcaop.fullname" .) }}
+{{- $agentMirrorBinding := include "nvcaop.fullnameWithSuffix" (list . "agent-mirror") }}
+{{- $agentMirrorRole := include "nvcaop.fullnameWithSuffix" (list . "agent-mirror-read") }}
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata:
@@ -458,6 +460,10 @@ spec:
           variables.subjects.all(s, s.kind == 'ServiceAccount' &&
             ((s.name == 'nvca' && s.namespace != variables.operatorNS) ||
              ({{ $operatorUser | quote }} == 'system:serviceaccount:' + s.namespace + ':' + s.name)))))) ||
+      (variables.ns != '' && variables.ns != 'kube-system' && variables.name == {{ $agentMirrorBinding | quote }} &&
+        (request.operation == 'DELETE' ||
+          (object.metadata.name == {{ $agentMirrorBinding | quote }} && object.roleRef.kind == 'ClusterRole' &&
+          object.roleRef.name == {{ $agentMirrorRole | quote }} && variables.onlyAnyAgentSubject))) ||
       (variables.ns == variables.operatorNS && variables.name == {{ $agentSystemBinding | quote }} &&
         (request.operation == 'DELETE' ||
           (object.metadata.name == {{ $agentSystemBinding | quote }} && object.roleRef.kind == 'Role' &&
@@ -466,7 +472,8 @@ spec:
           variables.subjects[0].namespace != variables.operatorNS)))
     message: >-
       The NVCA operator may only bind nvca-namespaced for the agent and itself in the system and requests namespaces,
-      and the agent's read Role for the agent in the operator namespace.
+      the agent's read Role for the agent in the operator namespace, and Secret reads for the agent in the namespace
+      it mirrors Secrets from.
     reason: Forbidden
   # Other namespaced writes.
   - expression: >-

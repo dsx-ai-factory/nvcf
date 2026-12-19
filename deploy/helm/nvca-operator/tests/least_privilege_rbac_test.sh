@@ -73,6 +73,22 @@ grep -qF "miniservice-instance-permissions" <<<"${identities}" ||
 grep -qF "authorizer.serviceAccount(variables.systemNS, 'nvca')" <<<"$(var agentSecretsDecision "${manifest}")" ||
   fail "namespace ownership is not decided by the authorizer"
 
+# A 63-character full name keeps the two admission policies, and their
+# bindings, distinct: the full name is shortened, not the suffix.
+long="${work_dir}/long-name.yaml"
+render "${long}" --set-string fullnameOverride="$(printf 'a%.0s' $(seq 1 63))" --set clusterValidator.enabled=true
+policy_names="$(q 'select(.kind == "ValidatingAdmissionPolicy") | .metadata.name' "${long}" | sort)"
+binding_names="$(q 'select(.kind == "ValidatingAdmissionPolicyBinding") | .metadata.name' "${long}" | sort)"
+test "$(wc -l <<<"${policy_names}" | tr -d ' ')" = 2 && test "$(sort -u <<<"${policy_names}" | wc -l | tr -d ' ')" = 2 ||
+  fail "admission policy names collide with a long full name: ${policy_names}"
+test "$(sort -u <<<"${binding_names}" | wc -l | tr -d ' ')" = 2 ||
+  fail "admission policy binding names collide with a long full name: ${binding_names}"
+while read -r n; do test "${#n}" -le 63 || fail "admission policy name ${n} is longer than 63 characters"; done <<<"${policy_names}"
+grep -q -- "-namespace-guard$" <<<"${policy_names}" && grep -q -- "-validator-job$" <<<"${policy_names}" ||
+  fail "admission policy names lost their suffixes: ${policy_names}"
+test "$(q 'select(.kind == "ValidatingAdmissionPolicy") | .metadata.name' "${manifest}")" = \
+  "nvca-operator-helm-nvca-operator-namespace-guard" || fail "the default namespace guard name changed"
+
 custom="${work_dir}/custom-requests.yaml"
 render "${custom}" --set-string worker.requestsNamespace=team-requests
 test "$(var requestsNS "${custom}")" = "'team-requests'" || fail "namespace guard ignores worker.requestsNamespace"

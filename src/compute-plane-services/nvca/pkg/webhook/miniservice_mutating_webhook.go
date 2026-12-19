@@ -20,6 +20,7 @@ package webhook
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"net/http"
@@ -147,6 +148,11 @@ func (w *miniserviceMutatingWebhook) miniserviceMetadataFromConfigMap(
 	if err != nil {
 		return nvcatypes.MiniserviceMetadata{}, fmt.Errorf("parse miniservice metadata: %w", err)
 	}
+	// Only metadata the webhook may apply is cached, so a corrected ConfigMap is
+	// read again on the next admission instead of a cached rejection.
+	if err := validateInjectedMetadata(meta); err != nil {
+		return nvcatypes.MiniserviceMetadata{}, &unsafeMetadataError{err: err}
+	}
 
 	w.metaCacheMu.Lock()
 	w.metaCache[namespace] = meta
@@ -256,17 +262,15 @@ func (w *miniserviceMutatingWebhook) Handle(ctx context.Context, req admission.R
 			}
 
 			if meta, err = w.miniserviceMetadataFromConfigMap(namespace, cm.Data); err != nil {
+				var unsafe *unsafeMetadataError
+				if errors.As(err, &unsafe) {
+					return admission.Denied(fmt.Sprintf("NVCF metadata for namespace %q: %v", namespace, unsafe.err))
+				}
 				return admission.Errored(http.StatusInternalServerError,
 					fmt.Errorf("parse miniservice metadata: %w", err))
 			}
 		}
 
-		// The metadata comes from a ConfigMap the agent writes, and the pods this webhook
-		// mutates are often created by controllers the namespace guard does not check, so
-		// the webhook itself refuses to inject anything beyond what NVCA's builders produce.
-		if err := validateInjectedMetadata(meta); err != nil {
-			return admission.Denied(fmt.Sprintf("NVCF metadata for namespace %q: %v", namespace, err))
-		}
 		if err := w.mutate(ctx, obj, meta, isCreate); err != nil {
 			return admission.Errored(http.StatusInternalServerError,
 				fmt.Errorf("mutate admitted %s: %w", gvk, err))
@@ -479,8 +483,18 @@ var unconfinedAnnotationPrefixes = []string{
 	"container.seccomp.security.alpha.kubernetes.io/",
 }
 
+// unsafeMetadataError marks metadata the webhook refuses to apply, which it reports as a
+// denial rather than an internal error.
+type unsafeMetadataError struct{ err error }
+
+func (e *unsafeMetadataError) Error() string { return e.err.Error() }
+
 // validateInjectedMetadata rejects metadata that would make the webhook inject an account
 // other than the instance accounts, or an annotation that turns off AppArmor or seccomp.
+// The metadata comes from a ConfigMap the agent writes, and the pods this webhook mutates
+// are often created by controllers the namespace guard does not check, so the webhook
+// itself refuses to inject anything beyond what NVCA's builders produce. It runs before
+// the metadata is cached, so only valid metadata is ever reused.
 // Both annotation inputs are checked, as both end up on pods. A pod's own account is not
 // checked here: the webhook keeps it when AllowWorkloadKubernetesAPIAccess is on.
 func validateInjectedMetadata(meta nvcatypes.MiniserviceMetadata) error {

@@ -282,7 +282,8 @@ func validateRequestsNamespaceConfig(mergeCfg nvcaconfig.Config) error {
 	return nil
 }
 
-func (bc *BackendK8sCache) setupRequestsNamespace(ctx context.Context, nb *nvidiaiov1.NVCFBackend, requestsNamespace string) error {
+func (bc *BackendK8sCache) setupRequestsNamespace(ctx context.Context, nb *nvidiaiov1.NVCFBackend,
+	requestsNamespace string) (retErr error) {
 	labels := map[string]string{
 		// This namespace will be reconciled by the ICMSRequest controller in NVCA
 		// so must be managed by it.
@@ -319,9 +320,27 @@ func (bc *BackendK8sCache) setupRequestsNamespace(ctx context.Context, nb *nvidi
 		return fmt.Errorf("failed to setup namespace %v: %w", reqNSObj.Name, err)
 	}
 
+	// The grant below must not outlive a requests namespace the operator could
+	// not prepare: when a later step fails for good, a binding this call
+	// created is removed again. Transient failures keep it for the retry.
+	_, getErr := bc.clients.K8s.RbacV1().RoleBindings(requestsNamespace).Get(ctx, k8sutil.NamespacedRoleBindingName, metav1.GetOptions{})
+	createdBinding := k8serr.IsNotFound(getErr)
+	if getErr != nil && !createdBinding {
+		return fmt.Errorf("get RoleBinding %s/%s: %w", requestsNamespace, k8sutil.NamespacedRoleBindingName, getErr)
+	}
 	if err := bc.ensureNamespaceAccess(ctx, nb, requestsNamespace); err != nil {
 		return err
 	}
+	defer func() {
+		if retErr == nil || !createdBinding || k8sutil.IsTransientK8sError(retErr) {
+			return
+		}
+		if err := bc.clients.K8s.RbacV1().RoleBindings(requestsNamespace).Delete(context.WithoutCancel(ctx),
+			k8sutil.NamespacedRoleBindingName, metav1.DeleteOptions{}); err != nil && !k8serr.IsNotFound(err) {
+			core.GetLogger(ctx).WithError(err).Errorf("remove access to requests namespace %s after a failed setup",
+				requestsNamespace)
+		}
+	}()
 
 	defaultSA := &corev1.ServiceAccount{
 		AutomountServiceAccountToken: boolPtr(false),
@@ -794,6 +813,19 @@ func (bc *BackendK8sCache) setupOTELConfigSecret(ctx context.Context, nb *nvidia
 	return bc.createOrUpdateSecret(ctx, s)
 }
 
+// agentHasNamespaceProvisioning reports whether the agent's current
+// ClusterRole grants namespace provisioning in full.
+func (bc *BackendK8sCache) agentHasNamespaceProvisioning(ctx context.Context) (bool, error) {
+	cr, err := bc.clients.K8s.RbacV1().ClusterRoles().Get(ctx, nvcaoptypes.NVCAModuleName, metav1.GetOptions{})
+	if k8serr.IsNotFound(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("get agent ClusterRole: %w", err)
+	}
+	return hasNamespaceProvisioning(cr.Rules), nil
+}
+
 func (bc *BackendK8sCache) setupNVCARBAC(ctx context.Context, nb *nvidiaiov1.NVCFBackend) error {
 	log := core.GetLogger(ctx)
 	var err error
@@ -833,11 +865,23 @@ func (bc *BackendK8sCache) setupNVCARBAC(ctx context.Context, nb *nvidiaiov1.NVC
 	// withhold them. The agent keeps working in namespaces it is already
 	// bound in, and the error below surfaces on the NVCFBackend.
 	guardErr := bc.verifyNamespaceGuard(ctx)
-	if !strings.EqualFold(getBackendType(nb), DefaultBackendTypeK8s) {
+	switch {
+	case !strings.EqualFold(getBackendType(nb), DefaultBackendTypeK8s):
 		guardErr = nil
-	} else if guardErr == nil {
+	case guardErr == nil:
 		cr.Rules = append(cr.Rules, namespaceProvisioningRules()...)
-	} else {
+	case k8sutil.IsTransientK8sError(guardErr):
+		// The guard could not be read just now: keep the agent's provisioning
+		// as it is rather than withdraw or grant it on a transient error. The
+		// periodic check retries.
+		log.WithError(guardErr).Debug("Namespace guard check failed transiently; keeping current namespace provisioning")
+		if keep, err := bc.agentHasNamespaceProvisioning(ctx); err != nil {
+			return err
+		} else if keep {
+			cr.Rules = append(cr.Rules, namespaceProvisioningRules()...)
+		}
+		guardErr = nil
+	default:
 		log.WithError(guardErr).Error("Namespace guard policy is not in place; " +
 			"withholding namespace provisioning permissions from the agent")
 	}

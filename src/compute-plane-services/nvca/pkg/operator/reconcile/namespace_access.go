@@ -32,6 +32,7 @@ import (
 	rbacv1 "k8s.io/api/rbac/v1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/apimachinery/pkg/util/sets"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/util/k8sutil"
@@ -183,6 +184,97 @@ func (bc *BackendK8sCache) ensureAgentOperatorNamespaceAccess(ctx context.Contex
 	return nil
 }
 
+// errReservedMirrorNamespace is returned when Secrets are to be mirrored from
+// kube-system, which the agent may not read.
+var errReservedMirrorNamespace = errors.New("kube-system cannot be the Secret mirror source namespace")
+
+// fullnameWithSuffix matches the chart's nvcaop.fullnameWithSuffix: the full
+// name, shortened so the suffix fits in 63 characters.
+func fullnameWithSuffix(fullname, suffix string) string {
+	if keep := 62 - len(suffix); len(fullname) > keep {
+		fullname = fullname[:keep]
+	}
+	return strings.TrimSuffix(fullname, "-") + "-" + suffix
+}
+
+// ensureAgentMirrorAccess gives the agent read access to the Secrets of the
+// namespace it mirrors Secrets from, which the chart, the NVCFBackend, or the
+// cluster configuration may name. The agent already reads the operator
+// namespace and its own system namespace. Elsewhere the operator binds the
+// chart's Secret-read ClusterRole for the agent there, and removes that
+// binding from any other namespace, so it follows the mirror source.
+func (bc *BackendK8sCache) ensureAgentMirrorAccess(ctx context.Context, nb *nvidiaiov1.NVCFBackend) error {
+	cfg, err := bc.getEffectiveAgentConfig(ctx, nb)
+	if err != nil {
+		return fmt.Errorf("resolve the Secret mirror source: %w", err)
+	}
+	source := cfg.DeploymentConfig.SecretMirrorSourceNamespace
+	enabled := source != "" && cfg.DeploymentConfig.SecretMirrorLabelSelector != ""
+	if enabled && source == "kube-system" {
+		return fmt.Errorf("%w: NVCFBackend %s/%s", errReservedMirrorNamespace, nb.Namespace, nb.Name)
+	}
+	systemNS := getSystemNamespace(nb)
+	wanted := enabled && source != bc.operatorNamespace && source != systemNS
+	fullname := bc.chartFullname
+	if fullname == "" {
+		fullname = os.Getenv(DeploymentNameEnvVar)
+	}
+	if fullname == "" {
+		if wanted {
+			return fmt.Errorf("grant the agent read access to Secret mirror source %s: %s is not set",
+				source, DeploymentNameEnvVar)
+		}
+		return nil
+	}
+	name := fullnameWithSuffix(fullname, "agent-mirror")
+	roleRef := rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: fullnameWithSuffix(fullname, "agent-mirror-read")}
+	subjects := []rbacv1.Subject{k8sutil.AgentSubject(systemNS)}
+
+	all, err := bc.clients.K8s.RbacV1().RoleBindings("").List(ctx,
+		metav1.ListOptions{FieldSelector: fields.OneTermEqualSelector("metadata.name", name).String()})
+	if err != nil {
+		return fmt.Errorf("list Secret mirror RoleBindings: %w", err)
+	}
+	var existing *rbacv1.RoleBinding
+	for i := range all.Items {
+		rb := &all.Items[i]
+		if rb.Name != name {
+			continue
+		}
+		if wanted && rb.Namespace == source && rb.RoleRef == roleRef {
+			existing = rb
+			continue
+		}
+		if err := bc.clients.K8s.RbacV1().RoleBindings(rb.Namespace).Delete(ctx, name, metav1.DeleteOptions{}); err != nil &&
+			!k8serrors.IsNotFound(err) {
+			return fmt.Errorf("delete RoleBinding %s/%s: %w", rb.Namespace, name, err)
+		}
+	}
+	if !wanted {
+		return nil
+	}
+	bindings := bc.clients.K8s.RbacV1().RoleBindings(source)
+	if existing == nil {
+		_, err := bindings.Create(ctx, &rbacv1.RoleBinding{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: source,
+				Labels: map[string]string{ManagedbyLabelKey: NVCAOperatorName}},
+			RoleRef:  roleRef,
+			Subjects: subjects,
+		}, metav1.CreateOptions{})
+		if err != nil && !k8serrors.IsAlreadyExists(err) {
+			return fmt.Errorf("create RoleBinding %s/%s: %w", source, name, err)
+		}
+		return nil
+	}
+	if !reflect.DeepEqual(existing.Subjects, subjects) {
+		existing.Subjects = subjects
+		if _, err := bindings.Update(ctx, existing, metav1.UpdateOptions{}); err != nil {
+			return fmt.Errorf("update RoleBinding %s/%s: %w", source, name, err)
+		}
+	}
+	return nil
+}
+
 // errReservedNamespace is returned for an NVCFBackend whose system or requests
 // namespace is a Kubernetes namespace or the operator's own. The namespace guard
 // refuses to let the operator adopt those, as adopting one would hand the agent
@@ -258,8 +350,13 @@ func (bc *BackendK8sCache) ensureNamespaceAccess(ctx context.Context, nb *nvidia
 	if err != nil {
 		return err
 	}
-	subjects := []rbacv1.Subject{k8sutil.AgentSubject(getSystemNamespace(nb)), operator}
-	if err := k8sutil.EnsureNamespaceAccess(ctx, bc.clients.K8s, namespace, subjects); err != nil {
+	agent := k8sutil.AgentSubject(getSystemNamespace(nb))
+	subjects := []rbacv1.Subject{agent, operator}
+	// An agent of an earlier system namespace loses its access here.
+	staleAgent := func(s rbacv1.Subject) bool {
+		return s.Kind == rbacv1.ServiceAccountKind && s.Name == agent.Name && s.Namespace != agent.Namespace
+	}
+	if err := k8sutil.EnsureNamespaceAccessReplacing(ctx, bc.clients.K8s, namespace, subjects, staleAgent); err != nil {
 		return fmt.Errorf("grant access to namespace %s: %w", namespace, err)
 	}
 	return nil
@@ -295,8 +392,24 @@ func (bc *BackendK8sCache) ensureExistingNamespaceAccess(ctx context.Context, nb
 // A guard that cannot be verified is an error, so the NVCFBackend reports it.
 // A transient API error changes nothing and is retried.
 func (bc *BackendK8sCache) reconcileNamespaceGuard(ctx context.Context, nb *nvidiaiov1.NVCFBackend) error {
-	if !strings.EqualFold(getBackendType(nb), DefaultBackendTypeK8s) {
-		return nil
+	// Only Kubernetes backends get namespace provisioning, so only they need
+	// the guard. Every backend type runs the agent in its system namespace and
+	// gets the bootstrap below.
+	k8sBackend := strings.EqualFold(getBackendType(nb), DefaultBackendTypeK8s)
+	var guardErr error
+	if k8sBackend {
+		guardErr = bc.verifyNamespaceGuard(ctx)
+		if guardErr != nil && k8sutil.IsTransientK8sError(guardErr) {
+			return fmt.Errorf("verify namespace guard: %w", guardErr)
+		}
+		// A missing guard withdraws provisioning before anything else, so a
+		// failing bootstrap below cannot leave the agent able to create
+		// namespaces without the guard.
+		if guardErr != nil {
+			if err := bc.withdrawNamespaceProvisioning(ctx); err != nil {
+				return err
+			}
+		}
 	}
 	if err := bc.checkReservedNamespaces(ctx, nb); err != nil {
 		return err
@@ -307,9 +420,11 @@ func (bc *BackendK8sCache) reconcileNamespaceGuard(ctx context.Context, nb *nvid
 	if err := bc.ensureAgentOperatorNamespaceAccess(ctx, nb); err != nil {
 		return err
 	}
-	guardErr := bc.verifyNamespaceGuard(ctx)
-	if guardErr != nil && k8sutil.IsTransientK8sError(guardErr) {
-		return fmt.Errorf("verify namespace guard: %w", guardErr)
+	if err := bc.ensureAgentMirrorAccess(ctx, nb); err != nil {
+		return err
+	}
+	if !k8sBackend {
+		return nil
 	}
 	cr, err := bc.clients.K8s.RbacV1().ClusterRoles().Get(ctx, nvcaoptypes.NVCAModuleName, metav1.GetOptions{})
 	if k8serrors.IsNotFound(err) {
@@ -319,13 +434,42 @@ func (bc *BackendK8sCache) reconcileNamespaceGuard(ctx context.Context, nb *nvid
 	if err != nil {
 		return fmt.Errorf("get agent ClusterRole: %w", err)
 	}
-	if hasLegacyAgentGrants(cr.Rules) || hasNamespaceProvisioning(cr.Rules) != (guardErr == nil) {
+	needsRepair := hasLegacyAgentGrants(cr.Rules)
+	if guardErr == nil {
+		needsRepair = needsRepair || !hasNamespaceProvisioning(cr.Rules)
+	} else {
+		needsRepair = needsRepair || hasAnyNamespaceProvisioning(cr.Rules)
+	}
+	if needsRepair {
 		if err := bc.setupNVCARBAC(ctx, nb); err != nil {
 			return err
 		}
 	}
 	if guardErr != nil {
 		return fmt.Errorf("agent cannot create namespaces until the namespace guard is in place: %w", guardErr)
+	}
+	return nil
+}
+
+// withdrawNamespaceProvisioning removes the namespace provisioning rules from
+// the agent's ClusterRole, leaving its other rules as they are. It writes only
+// the cluster-scoped role, so it works before the operator has any access in
+// the system namespace.
+func (bc *BackendK8sCache) withdrawNamespaceProvisioning(ctx context.Context) error {
+	roles := bc.clients.K8s.RbacV1().ClusterRoles()
+	cr, err := roles.Get(ctx, nvcaoptypes.NVCAModuleName, metav1.GetOptions{})
+	if k8serrors.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("get agent ClusterRole: %w", err)
+	}
+	if !hasAnyNamespaceProvisioning(cr.Rules) {
+		return nil
+	}
+	cr.Rules = withoutNamespaceProvisioning(cr.Rules)
+	if _, err := roles.Update(ctx, cr, metav1.UpdateOptions{}); err != nil {
+		return fmt.Errorf("withdraw namespace provisioning from the agent ClusterRole: %w", err)
 	}
 	return nil
 }
@@ -349,11 +493,47 @@ func hasLegacyAgentGrants(rules []rbacv1.PolicyRule) bool {
 	return false
 }
 
+// provisioningFamily reports which of namespaceProvisioningRules' three rule
+// families a rule grants: namespace writes, RoleBinding creation, or binding
+// the nvca-namespaced ClusterRole. The agent's other rules only read
+// namespaces and RoleBindings, so write verbs tell the families apart.
+func provisioningFamily(r rbacv1.PolicyRule) (namespaceWrite, bindingCreate, bindRole bool) {
+	namespaceWrite = slices.Contains(r.APIGroups, "") && slices.Contains(r.Resources, "namespaces") &&
+		slices.ContainsFunc(r.Verbs, func(v string) bool { return v == "create" || v == "update" || v == "patch" || v == "delete" })
+	bindingCreate = slices.Contains(r.APIGroups, rbacv1.GroupName) && slices.Contains(r.Resources, "rolebindings") &&
+		slices.Contains(r.Verbs, "create")
+	bindRole = slices.Contains(r.Verbs, "bind") && slices.Contains(r.ResourceNames, k8sutil.NamespacedRoleName)
+	return namespaceWrite, bindingCreate, bindRole
+}
+
+// hasNamespaceProvisioning reports whether every provisioning rule family is
+// granted in full, so a role missing any of them is repaired.
 func hasNamespaceProvisioning(rules []rbacv1.PolicyRule) bool {
+	var nsWrite, rbCreate, bind bool
 	for _, r := range rules {
-		if slices.Contains(r.Verbs, "bind") && slices.Contains(r.ResourceNames, k8sutil.NamespacedRoleName) {
-			return true
+		a, b, c := provisioningFamily(r)
+		if a && slices.Contains(r.Verbs, "create") && slices.Contains(r.Verbs, "update") &&
+			slices.Contains(r.Verbs, "patch") && slices.Contains(r.Verbs, "delete") {
+			nsWrite = true
 		}
+		rbCreate = rbCreate || b
+		bind = bind || c
 	}
-	return false
+	return nsWrite && rbCreate && bind
+}
+
+// hasAnyNamespaceProvisioning reports whether any provisioning rule family is
+// granted, even in part, so a role keeping any of them loses it while the
+// guard is missing.
+func hasAnyNamespaceProvisioning(rules []rbacv1.PolicyRule) bool {
+	return slices.ContainsFunc(rules, isProvisioningRule)
+}
+
+func isProvisioningRule(r rbacv1.PolicyRule) bool {
+	a, b, c := provisioningFamily(r)
+	return a || b || c
+}
+
+func withoutNamespaceProvisioning(rules []rbacv1.PolicyRule) []rbacv1.PolicyRule {
+	return slices.DeleteFunc(slices.Clone(rules), isProvisioningRule)
 }

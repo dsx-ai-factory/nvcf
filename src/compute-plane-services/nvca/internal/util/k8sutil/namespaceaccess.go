@@ -70,6 +70,15 @@ func AgentSubject(systemNamespace string) rbacv1.Subject {
 // ClusterRole. The namespace guard admission policy limits both to
 // namespaces NVCA owns.
 func EnsureNamespaceAccess(ctx context.Context, kube kubernetes.Interface, namespace string, subjects []rbacv1.Subject) error {
+	return EnsureNamespaceAccessReplacing(ctx, kube, namespace, subjects, nil)
+}
+
+// EnsureNamespaceAccessReplacing is EnsureNamespaceAccess that also removes,
+// from an existing binding, the subjects stale reports, such as the agent of a
+// system namespace no longer in use. Subjects it does not report, and the ones
+// requested, are kept.
+func EnsureNamespaceAccessReplacing(ctx context.Context, kube kubernetes.Interface, namespace string,
+	subjects []rbacv1.Subject, stale func(rbacv1.Subject) bool) error {
 	if namespace == "" {
 		return fmt.Errorf("ensure namespace access: empty namespace")
 	}
@@ -101,6 +110,15 @@ func EnsureNamespaceAccess(ctx context.Context, kube kubernetes.Interface, names
 				namespace, NamespacedRoleBindingName, existing.RoleRef.Kind, existing.RoleRef.Name, NamespacedRoleName)
 		}
 		missing := false
+		if stale != nil {
+			kept := slices.DeleteFunc(slices.Clone(existing.Subjects), func(s rbacv1.Subject) bool {
+				return stale(s) && !slices.Contains(subjects, s)
+			})
+			if len(kept) != len(existing.Subjects) {
+				existing.Subjects = kept
+				missing = true
+			}
+		}
 		for _, s := range subjects {
 			if !slices.Contains(existing.Subjects, s) {
 				existing.Subjects = append(existing.Subjects, s)

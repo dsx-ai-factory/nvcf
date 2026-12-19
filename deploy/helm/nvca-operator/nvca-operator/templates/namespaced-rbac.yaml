@@ -154,3 +154,17 @@ subjects:
 - kind: ServiceAccount
   name: nvca
   namespace: {{ include "nvcaop.agentNamespace" . }}
+---
+# Read access to the Secrets the agent mirrors. The operator binds it in the
+# effective mirror source namespace when that is not the operator namespace or
+# the agent's system namespace, which the agent can already read.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ include "nvcaop.fullnameWithSuffix" (list . "agent-mirror-read") }}
+  labels:
+    {{- include "nvcaop.labels" . | nindent 4 }}
+rules:
+- apiGroups: [""]
+  resources: ["secrets"]
+  verbs: ["get", "list", "watch"]
