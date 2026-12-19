@@ -46,10 +46,12 @@ func TestNamespaceBoundary(t *testing.T) {
 	const fn = "sr-policy"
 
 	// The operator binds nvca-namespaced for the agent and itself in the
-	// system and requests namespaces, as ensureNamespaceAccess does.
+	// system and requests namespaces, as ensureNamespaceAccess does. The
+	// harness made those bindings; the operator may make them too.
 	for _, ns := range []string{systemNS, requestsNS} {
-		_, err := operator.RbacV1().RoleBindings(ns).Create(ctx,
-			namespacedBinding(ns, agentSubject(), operatorSubject()), metav1.CreateOptions{})
+		rb := namespacedBinding(ns, agentSubject(), operatorSubject())
+		rb.Name += "-bootstrap"
+		_, err := operator.RbacV1().RoleBindings(ns).Create(ctx, rb, dryRun())
 		if err != nil {
 			t.Fatalf("operator binding nvca-namespaced in %s: %v", ns, err)
 		}

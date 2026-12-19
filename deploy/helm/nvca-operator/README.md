@@ -103,8 +103,8 @@ enforce this:
 
 | Identity | Namespaced writes | Cluster-scoped writes |
 |---|---|---|
-| Operator | Agent system and requests namespaces; its own namespace through a chart Role (configuration, and validator Jobs that run the validator CronJob's pod template) | Namespaces it manages; the `nvca` ClusterRole and its binding, which may name only the agent; the `nvca` webhook configurations, which may call only the agent for NVCA namespaces; NVCA CRDs without conversion webhooks |
-| Agent | Function namespaces, the model cache namespace, the requests namespace, the system namespace; deleting the validator reset ConfigMap in the operator namespace | Function and model cache namespaces; PersistentVolumes bound to claims in its namespaces; the SMB and encrypted cache StorageClasses, never as the default class; the instance-type label on nodes; NVCA custom resources |
+| Operator | Agent system and requests namespaces; its own namespace through a chart Role (configuration, validator Jobs that run the validator CronJob's pod template, and the agent's read binding when the agent runs in another system namespace) | Namespaces it manages; the `nvca` ClusterRole and its binding, which may name only the agent; the `nvca` webhook configurations, which may call only the agent for NVCA namespaces; NVCA CRDs without conversion webhooks |
+| Agent | Function namespaces, the model cache namespace, the requests namespace, the system namespace; deleting the validator reset ConfigMap in the operator namespace | Function and model cache namespaces; CSI PersistentVolumes bound to claims in its namespaces; the SMB and encrypted cache StorageClasses, never as the default class; the instance-type label on nodes; NVCA custom resources |
 | Instance accounts | Their own namespace only | None |
 | Cluster validator | Its run namespaces, and its summary ConfigMap | Creating and deleting its run namespaces |
 
@@ -119,17 +119,27 @@ only the guard rejects. While the guard is missing or not enforcing, it
 withdraws the agent's ability to create namespaces and fails the sync. This
 is delayed containment, not continuous denial.
 
-The guard names the agent system namespace and the requests namespace the
-chart is rendered with. The operator fails the sync with a named error when
-the NVCFBackend asks for a different system namespace, or when the effective
-requests namespace differs from the chart's `worker.requestsNamespace`.
+Pods and pod templates (Deployments, StatefulSets, ReplicaSets, Jobs, and
+CronJobs) that these identities write may not use privileged containers, host
+namespaces, host ports, host paths, or capabilities and security settings
+beyond the Kubernetes Baseline profile. Two exceptions keep existing features
+working: the optional log collector mounts the node's `/var/log` read-only,
+and local mode (NVCFBackend `icmsConfig.isLocal`) runs the agent Deployment
+with host networking. These workloads may run only as the `default` or
+instance ServiceAccounts, as the agent in its system namespace, or as the
+cluster validator in the operator namespace. PersistentVolumes the agent
+creates must be CSI volumes.
 
-This boundary does not yet cover: workloads the agent creates in its
-namespaces (Pod Security is not enforced, so a pod there can use any
-ServiceAccount or Secret of its namespace and request host access), the
-contents of storage volumes, or what controllers of allowed extra Kubernetes
-types do on the agent's behalf. The agent can reach every function namespace
-it manages.
+The NVCFBackend may name its own agent system namespace and requests
+namespace. The operator may create such a namespace with its marker labels,
+or keep managing one that an earlier release labelled, but may not mark an
+existing namespace as NVCA's. The guard treats every ServiceAccount named
+`nvca` as an agent of its own namespace.
+
+This is least-privilege hardening, not complete isolation. It assumes the
+accounts NVCA workloads run as carry no other permissions, including through
+group bindings. Further hardening of workloads, storage credentials, and
+extension controllers is tracked separately.
 
 To check these boundaries on an installed cluster, run as a cluster
 administrator:

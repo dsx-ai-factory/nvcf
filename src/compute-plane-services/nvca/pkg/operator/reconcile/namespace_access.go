@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"reflect"
 	"slices"
 	"strings"
 
@@ -42,21 +43,11 @@ import (
 // installs to keep the operator and agent inside NVCA-owned namespaces.
 const NamespaceGuardEnvVar = "NVCA_NAMESPACE_GUARD_NAME"
 
-// GuardedSystemNamespaceEnvVar and GuardedRequestsNamespaceEnvVar carry the
-// agent system and requests namespaces the chart wrote into the namespace
-// guard. The guard names those namespaces literally, so the operator refuses
-// an NVCFBackend that asks for others.
-const (
-	GuardedSystemNamespaceEnvVar   = "NVCA_GUARDED_SYSTEM_NAMESPACE"
-	GuardedRequestsNamespaceEnvVar = "NVCA_GUARDED_REQUESTS_NAMESPACE"
-)
+// DeploymentNameEnvVar carries the chart's full name, which names the agent's
+// read Role in the operator namespace.
+const DeploymentNameEnvVar = "DEPLOYMENT_NAME"
 
 const serviceAccountUsernamePrefix = "system:serviceaccount:"
-
-// errUnsupportedNamespace is returned for an NVCFBackend whose system or
-// requests namespace differs from the one the namespace guard was rendered
-// for.
-var errUnsupportedNamespace = errors.New("namespace not supported by the namespace guard")
 
 // errNamespaceGuardNotConfigured is returned when the operator was started
 // without the name of the namespace guard policy.
@@ -124,43 +115,69 @@ func (bc *BackendK8sCache) probeNamespaceGuard(ctx context.Context, name string)
 	}
 }
 
-// checkGuardedNamespaces fails when the NVCFBackend's system or requests
-// namespace differs from the one the chart rendered into the namespace guard,
-// or when the operator was started without those values while the guard is
-// configured. The guard would otherwise confine the agent to the wrong
-// namespaces, so the operator grants it nothing until they match.
-func (bc *BackendK8sCache) checkGuardedNamespaces(ctx context.Context, nb *nvidiaiov1.NVCFBackend) error {
-	guard := bc.namespaceGuardName
-	if guard == "" {
-		guard = os.Getenv(NamespaceGuardEnvVar)
+// ensureAgentOperatorNamespaceAccess keeps the agent's read access to the
+// operator namespace, where it reads the Secrets it mirrors and the cluster
+// validator's ConfigMaps. The chart binds that Role for the agent in
+// nvca-system. For an agent in another system namespace, which the NVCFBackend
+// may set, the operator adds a binding of the same Role, and removes it once
+// the agent is back in nvca-system.
+func (bc *BackendK8sCache) ensureAgentOperatorNamespaceAccess(ctx context.Context, nb *nvidiaiov1.NVCFBackend) error {
+	fullname := bc.chartFullname
+	if fullname == "" {
+		fullname = os.Getenv(DeploymentNameEnvVar)
 	}
-	systemNS, requestsNS := bc.guardedSystemNamespace, bc.guardedRequestsNamespace
-	if systemNS == "" {
-		systemNS = os.Getenv(GuardedSystemNamespaceEnvVar)
+	systemNS := getSystemNamespace(nb)
+	bindings := bc.clients.K8s.RbacV1().RoleBindings(bc.operatorNamespace)
+	if fullname == "" {
+		if systemNS == DefaultNVCASystemNamespace {
+			return nil
+		}
+		return fmt.Errorf("grant the agent in %s read access to %s: %s is not set",
+			systemNS, bc.operatorNamespace, DeploymentNameEnvVar)
 	}
-	if requestsNS == "" {
-		requestsNS = os.Getenv(GuardedRequestsNamespaceEnvVar)
+	name := fullname + "-agent-system"
+	existing, err := bindings.Get(ctx, name, metav1.GetOptions{})
+	switch {
+	case k8serrors.IsNotFound(err):
+		existing = nil
+	case err != nil:
+		return fmt.Errorf("get RoleBinding %s/%s: %w", bc.operatorNamespace, name, err)
 	}
-	if guard == "" {
+	if systemNS == DefaultNVCASystemNamespace {
+		if existing == nil {
+			return nil
+		}
+		if err := bindings.Delete(ctx, name, metav1.DeleteOptions{}); err != nil && !k8serrors.IsNotFound(err) {
+			return fmt.Errorf("delete RoleBinding %s/%s: %w", bc.operatorNamespace, name, err)
+		}
 		return nil
 	}
-	if systemNS == "" || requestsNS == "" {
-		return fmt.Errorf("%w: %s and %s must be set when %s is set", errUnsupportedNamespace,
-			GuardedSystemNamespaceEnvVar, GuardedRequestsNamespaceEnvVar, NamespaceGuardEnvVar)
+	subjects := []rbacv1.Subject{k8sutil.AgentSubject(systemNS)}
+	roleRef := rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "Role", Name: fullname + "-agent"}
+	if existing == nil {
+		_, err := bindings.Create(ctx, &rbacv1.RoleBinding{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: bc.operatorNamespace},
+			RoleRef:    roleRef,
+			Subjects:   subjects,
+		}, metav1.CreateOptions{})
+		if err != nil && !k8serrors.IsAlreadyExists(err) {
+			return fmt.Errorf("create RoleBinding %s/%s: %w", bc.operatorNamespace, name, err)
+		}
+		return nil
 	}
-	if got := getSystemNamespace(nb); got != systemNS {
-		return fmt.Errorf("%w: NVCFBackend %s/%s sets system namespace %q, but the chart guards %q",
-			errUnsupportedNamespace, nb.Namespace, nb.Name, got, systemNS)
+	if existing.RoleRef != roleRef {
+		// The role reference cannot change; recreate the binding on the next sync.
+		if err := bindings.Delete(ctx, name, metav1.DeleteOptions{}); err != nil && !k8serrors.IsNotFound(err) {
+			return fmt.Errorf("delete RoleBinding %s/%s: %w", bc.operatorNamespace, name, err)
+		}
+		return fmt.Errorf("RoleBinding %s/%s referenced %s/%s; recreating it", bc.operatorNamespace, name,
+			existing.RoleRef.Kind, existing.RoleRef.Name)
 	}
-	// The chart's worker.requestsNamespace overrides the NVCFBackend's, as it
-	// does when the operator sets the namespace up.
-	got, err := bc.getEffectiveRequestsNamespace(ctx, nb)
-	if err != nil {
-		return fmt.Errorf("resolve the requests namespace: %w", err)
-	}
-	if got != requestsNS {
-		return fmt.Errorf("%w: NVCFBackend %s/%s sets requests namespace %q, but the chart guards %q",
-			errUnsupportedNamespace, nb.Namespace, nb.Name, got, requestsNS)
+	if !reflect.DeepEqual(existing.Subjects, subjects) {
+		existing.Subjects = subjects
+		if _, err := bindings.Update(ctx, existing, metav1.UpdateOptions{}); err != nil {
+			return fmt.Errorf("update RoleBinding %s/%s: %w", bc.operatorNamespace, name, err)
+		}
 	}
 	return nil
 }
@@ -238,13 +255,14 @@ func (bc *BackendK8sCache) ensureExistingNamespaceAccess(ctx context.Context, nb
 // keeps its namespace provisioning in step with the namespace guard. It runs
 // first on every sync, in an order that is safe to retry and to interrupt:
 //
-//  1. Check that the NVCFBackend's namespaces are the ones the guard covers.
-//  2. Create the system namespace if needed and bind the operator and agent
+//  1. Create the system namespace if needed and bind the operator and agent
 //     there, which is the operator's only route to the agent's ServiceAccount,
-//     ConfigMaps, and Secrets.
-//  3. Replace an agent ClusterRole that still carries the old cluster-wide
+//     ConfigMaps, and Secrets. The NVCFBackend may name a system or requests
+//     namespace other than the chart's; the guard follows the namespaces'
+//     markers, and the agent keeps its read access to the operator namespace.
+//  2. Replace an agent ClusterRole that still carries the old cluster-wide
 //     grants, whether or not the guard is in place.
-//  4. Grant namespace provisioning only while the guard is enforced, and
+//  3. Grant namespace provisioning only while the guard is enforced, and
 //     withdraw it when the guard goes missing.
 //
 // A guard that cannot be verified is an error, so the NVCFBackend reports it.
@@ -253,11 +271,11 @@ func (bc *BackendK8sCache) reconcileNamespaceGuard(ctx context.Context, nb *nvid
 	if !strings.EqualFold(getBackendType(nb), DefaultBackendTypeK8s) {
 		return nil
 	}
-	if err := bc.checkGuardedNamespaces(ctx, nb); err != nil {
-		return err
-	}
 	if err := bc.setupSystemNamespace(ctx, nb); err != nil {
 		return fmt.Errorf("bootstrap the system namespace: %w", err)
+	}
+	if err := bc.ensureAgentOperatorNamespaceAccess(ctx, nb); err != nil {
+		return err
 	}
 	guardErr := bc.verifyNamespaceGuard(ctx)
 	if guardErr != nil && k8sutil.IsTransientK8sError(guardErr) {

@@ -93,6 +93,13 @@ rules:
 - apiGroups: ["networking.k8s.io"]
   resources: ["networkpolicies"]
   verbs: ["create"]
+# The agent's read binding for an agent in a system namespace other than
+# nvca-system. The operator creates it through its cluster-wide create on
+# rolebindings, which the namespace guard limits to this one binding here.
+- apiGroups: ["rbac.authorization.k8s.io"]
+  resources: ["rolebindings"]
+  resourceNames: [{{ printf "%s-agent-system" (include "nvcaop.fullname" .) | quote }}]
+  verbs: ["get", "update", "patch", "delete"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

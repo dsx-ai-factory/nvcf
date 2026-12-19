@@ -804,8 +804,9 @@ inside the namespaces NVCA owns.
 {{- end -}}
 
 {{/*
-Namespace of the agent ServiceAccount. The bundled secret mirror writes to the
-same fixed namespace.
+Default namespace of the agent ServiceAccount. The NVCFBackend may name
+another; the namespace guard and the operator follow it. The bundled secret
+mirror writes to this fixed namespace.
 */}}
 {{- define "nvcaop.agentNamespace" -}}
 nvca-system
@@ -820,12 +821,8 @@ nvca-namespaced
 {{- end -}}
 
 {{/*
-Kubernetes usernames of the agent and the operator ServiceAccounts.
+Kubernetes username of the operator ServiceAccount.
 */}}
-{{- define "nvcaop.agentUsername" -}}
-{{- printf "system:serviceaccount:%s:nvca" (include "nvcaop.agentNamespace" .) -}}
-{{- end -}}
-
 {{- define "nvcaop.operatorUsername" -}}
 {{- printf "system:serviceaccount:%s:%s" .Release.Namespace (include "nvcaop.serviceAccountName" .) -}}
 {{- end -}}
@@ -845,6 +842,36 @@ The namespace the agent creates for model cache initialization.
 */}}
 {{- define "nvcaop.modelCacheNamespace" -}}
 nvca-modelcache-init
+{{- end -}}
+
+{{/*
+CEL for "these namespace labels mark an NVCA system namespace": the app labels
+the operator puts on the system namespace, and no workload-type label. The
+agent puts the same app labels on the workload namespaces it creates, which
+always carry a workload type. The argument is the CEL expression that yields
+the label map.
+*/}}
+{{- define "nvcaop.guardSystemMarked" -}}
+(!('nvca.nvcf.nvidia.io/workload-instance-type' in {{ . }}) && 'app.kubernetes.io/managed-by' in {{ . }} && {{ . }}['app.kubernetes.io/managed-by'] == 'nvca-operator' && 'app.kubernetes.io/name' in {{ . }} && {{ . }}['app.kubernetes.io/name'] == 'nvca' && 'app.kubernetes.io/instance' in {{ . }} && {{ . }}['app.kubernetes.io/instance'] == 'nvca')
+{{- end -}}
+
+{{/*
+CEL for "these SELinux options are allowed by the Kubernetes Baseline
+profile": no user or role, and a container type. The argument is the CEL
+expression that yields the options.
+*/}}
+{{- define "nvcaop.guardSELinuxBaseline" -}}
+((!has({{ . }}.type) || {{ . }}.type in ['', 'container_t', 'container_init_t', 'container_kvm_t', 'container_engine_t']) && (!has({{ . }}.user) || {{ . }}.user == '') && (!has({{ . }}.role) || {{ . }}.role == ''))
+{{- end -}}
+
+{{/*
+CEL for "namespace X is an agent's system namespace": the "nvca"
+ServiceAccount of X may create Secrets in X, which only a binding to
+nvca-namespaced grants, and X is not the operator namespace. The argument is
+the CEL expression that yields X. An authorizer error counts as not.
+*/}}
+{{- define "nvcaop.guardAgentSystemNS" -}}
+({{ . }} != variables.operatorNS && {{ . }} != '' && !authorizer.serviceAccount({{ . }}, 'nvca').group('').resource('secrets').namespace({{ . }}).check('create').errored() && authorizer.serviceAccount({{ . }}, 'nvca').group('').resource('secrets').namespace({{ . }}).check('create').allowed())
 {{- end -}}
 
 {{/*

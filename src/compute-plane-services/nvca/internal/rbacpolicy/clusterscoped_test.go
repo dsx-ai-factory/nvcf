@@ -18,6 +18,7 @@ limitations under the License.
 package rbacpolicy
 
 import (
+	"encoding/json"
 	"testing"
 
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
@@ -60,10 +61,31 @@ func TestClusterScopedBoundary(t *testing.T) {
 			_, err := agent.CoreV1().PersistentVolumes().Create(ctx, smbPV("pv-ok", fn), dryRun())
 			allowed(t, err)
 		})
+		// A model cache reader volume copies the provisioner's volume, so its
+		// driver and credential references are the storage system's.
+		t.Run("creates a model cache reader volume of another driver", func(t *testing.T) {
+			pv := smbPV("pv-reader", fn)
+			ref := &corev1.SecretReference{Name: "weka-creds", Namespace: "csi-wekafs"}
+			pv.Spec.CSI = &corev1.CSIPersistentVolumeSource{Driver: "csi.weka.io", VolumeHandle: "dir/v1/fs/cache",
+				ReadOnly: true, NodeStageSecretRef: ref, NodePublishSecretRef: ref}
+			_, err := agent.CoreV1().PersistentVolumes().Create(ctx, pv, dryRun())
+			allowed(t, err)
+		})
 		for name, mutate := range map[string]func(*corev1.PersistentVolume){
 			"without a claim": func(pv *corev1.PersistentVolume) { pv.Spec.ClaimRef = nil },
 			"bound to another namespace": func(pv *corev1.PersistentVolume) {
 				pv.Spec.ClaimRef.Namespace = other
+			},
+			"on a host path": func(pv *corev1.PersistentVolume) {
+				pv.Spec.PersistentVolumeSource = corev1.PersistentVolumeSource{
+					HostPath: &corev1.HostPathVolumeSource{Path: "/"}}
+			},
+			"on a local disk": func(pv *corev1.PersistentVolume) {
+				pv.Spec.PersistentVolumeSource = corev1.PersistentVolumeSource{
+					Local: &corev1.LocalVolumeSource{Path: "/var/lib/kubelet"}}
+				pv.Spec.NodeAffinity = &corev1.VolumeNodeAffinity{Required: &corev1.NodeSelector{
+					NodeSelectorTerms: []corev1.NodeSelectorTerm{{MatchExpressions: []corev1.NodeSelectorRequirement{{
+						Key: "kubernetes.io/hostname", Operator: corev1.NodeSelectorOpIn, Values: []string{"gpu-1"}}}}}}}
 			},
 		} {
 			t.Run("may not create one "+name, func(t *testing.T) {
@@ -183,6 +205,27 @@ func TestClusterScopedBoundary(t *testing.T) {
 	})
 
 	t.Run("webhook configurations", func(t *testing.T) {
+		// The configurations the operator writes, with every webhook NVCA
+		// registers, as read from a cluster (CA data removed). The guard asks
+		// the authorizer about their target once, within its cost limit.
+		t.Run("registers the operator's full webhook configurations", func(t *testing.T) {
+			var mwc admissionregistrationv1.MutatingWebhookConfiguration
+			mustUnmarshal(t, readFile(t, testdata(t, "agent-mutatingwebhook.json")), &mwc)
+			var vwc admissionregistrationv1.ValidatingWebhookConfiguration
+			mustUnmarshal(t, readFile(t, testdata(t, "agent-validatingwebhook.json")), &vwc)
+			if len(mwc.Webhooks) < 2 {
+				t.Fatalf("fixture has %d mutating webhooks, want the full set", len(mwc.Webhooks))
+			}
+			_, err := operator.AdmissionregistrationV1().MutatingWebhookConfigurations().Create(ctx, &mwc, dryRun())
+			allowed(t, err)
+			_, err = operator.AdmissionregistrationV1().ValidatingWebhookConfigurations().Create(ctx, &vwc, dryRun())
+			allowed(t, err)
+
+			last := mwc.DeepCopy()
+			last.Webhooks[len(last.Webhooks)-1].ClientConfig.Service.Namespace = other
+			_, err = operator.AdmissionregistrationV1().MutatingWebhookConfigurations().Create(ctx, last, dryRun())
+			deniedByGuard(t, err)
+		})
 		t.Run("registers the agent's webhook", func(t *testing.T) {
 			_, err := operator.AdmissionregistrationV1().MutatingWebhookConfigurations().Create(ctx,
 				agentWebhook(), dryRun())
@@ -310,5 +353,12 @@ func agentWebhook() *admissionregistrationv1.MutatingWebhookConfiguration {
 			AdmissionReviewVersions: []string{"v1"},
 			FailurePolicy:           ptr.To(admissionregistrationv1.Ignore),
 		}},
+	}
+}
+
+func mustUnmarshal(t *testing.T, data []byte, into any) {
+	t.Helper()
+	if err := json.Unmarshal(data, into); err != nil {
+		t.Fatal(err)
 	}
 }

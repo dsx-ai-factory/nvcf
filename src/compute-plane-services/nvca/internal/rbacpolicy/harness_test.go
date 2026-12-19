@@ -99,7 +99,7 @@ func newBoundary(t *testing.T) *boundary {
 
 	for _, ns := range []*corev1.Namespace{
 		{ObjectMeta: metav1.ObjectMeta{Name: operatorNS}},
-		{ObjectMeta: metav1.ObjectMeta{Name: systemNS}},
+		{ObjectMeta: metav1.ObjectMeta{Name: systemNS, Labels: systemNSLabels()}},
 		{ObjectMeta: metav1.ObjectMeta{Name: requestsNS, Labels: map[string]string{witKey: "pod_spec"}}},
 	} {
 		_, err := b.admin.CoreV1().Namespaces().Create(ctx, ns, metav1.CreateOptions{})
@@ -121,8 +121,26 @@ func newBoundary(t *testing.T) *boundary {
 		Subjects:   []rbacv1.Subject{agentSubject()},
 	}, metav1.CreateOptions{})
 	b.must(err)
+	// The operator's bootstrap, which runs before anything else it does:
+	// nvca-namespaced for the agent and itself in the system and requests
+	// namespaces.
+	for _, ns := range []string{systemNS, requestsNS} {
+		_, err = b.admin.RbacV1().RoleBindings(ns).Create(ctx,
+			namespacedBinding(ns, agentSubject(), operatorSubject()), metav1.CreateOptions{})
+		b.must(err)
+	}
 	b.waitForGuard()
 	return b
+}
+
+// systemNSLabels are the labels the operator puts on the system namespace,
+// which the namespace guard reads as its marker.
+func systemNSLabels() map[string]string {
+	return map[string]string{
+		"app.kubernetes.io/managed-by": "nvca-operator",
+		"app.kubernetes.io/name":       "nvca",
+		"app.kubernetes.io/instance":   "nvca",
+	}
 }
 
 func (b *boundary) must(err error) {

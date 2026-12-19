@@ -796,9 +796,6 @@ func (bc *BackendK8sCache) setupOTELConfigSecret(ctx context.Context, nb *nvidia
 
 func (bc *BackendK8sCache) setupNVCARBAC(ctx context.Context, nb *nvidiaiov1.NVCFBackend) error {
 	log := core.GetLogger(ctx)
-	if err := bc.checkGuardedNamespaces(ctx, nb); err != nil {
-		return err
-	}
 	var err error
 	sa := &corev1.ServiceAccount{
 		ObjectMeta: metav1.ObjectMeta{

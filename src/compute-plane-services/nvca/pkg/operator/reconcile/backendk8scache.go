@@ -191,10 +191,9 @@ type BackendK8sCache struct {
 	legacyFirstClassConfigWarningResourceVersion string
 	legacyFirstClassConfigWarningSeen            bool
 
-	// guardedSystemNamespace and guardedRequestsNamespace override the
-	// environment in tests; see checkGuardedNamespaces.
-	guardedSystemNamespace   string
-	guardedRequestsNamespace string
+	// chartFullname overrides DEPLOYMENT_NAME in tests; see
+	// ensureAgentOperatorNamespaceAccess.
+	chartFullname string
 }
 
 // BackendK8sCacheBuilder builds Backendk8sCache and start related K8s

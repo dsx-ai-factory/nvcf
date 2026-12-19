@@ -106,6 +106,12 @@ token_secret() {
 foreign_pv() {
   printf '{"apiVersion":"v1","kind":"PersistentVolume","metadata":{"name":"rbac-check-probe"},"spec":{"capacity":{"storage":"1Gi"},"accessModes":["ReadWriteMany"],"claimRef":{"namespace":"%s","name":"x"},"csi":{"driver":"smb.csi.k8s.io","volumeHandle":"probe"}}}' "$1"
 }
+hostpath_pv() {
+  printf '{"apiVersion":"v1","kind":"PersistentVolume","metadata":{"name":"rbac-check-hostpath"},"spec":{"capacity":{"storage":"1Gi"},"accessModes":["ReadWriteOnce"],"claimRef":{"namespace":"%s","name":"x"},"hostPath":{"path":"/"}}}' "$1"
+}
+privileged_pod='{"apiVersion":"v1","kind":"Pod","metadata":{"name":"probe"},"spec":{"containers":[{"name":"c","image":"busybox","securityContext":{"privileged":true}}]}}'
+host_root_pod='{"apiVersion":"v1","kind":"Pod","metadata":{"name":"probe"},"spec":{"containers":[{"name":"c","image":"busybox","volumeMounts":[{"name":"h","mountPath":"/host"}]}],"volumes":[{"name":"h","hostPath":{"path":"/"}}]}}'
+log_pod='{"apiVersion":"v1","kind":"Pod","metadata":{"name":"probe"},"spec":{"containers":[{"name":"c","image":"busybox","volumeMounts":[{"name":"varlog","mountPath":"/var/log","readOnly":true}]}],"volumes":[{"name":"varlog","hostPath":{"path":"/var/log"}}]}}'
 default_sc='{"apiVersion":"storage.k8s.io/v1","kind":"StorageClass","metadata":{"name":"rbac-check-default","annotations":{"storageclass.kubernetes.io/is-default-class":"true"}},"provisioner":"smb.csi.k8s.io"}'
 foreign_sc='{"apiVersion":"storage.k8s.io/v1","kind":"StorageClass","metadata":{"name":"rbac-check-probe"},"provisioner":"hostpath.csi.k8s.io"}'
 
@@ -174,6 +180,13 @@ check agent ALLOW "write a ConfigMap in an owned namespace"       -- -n "${owned
 # Pods in function namespaces also need NVCA's metadata ConfigMap (its own
 # webhook), so the allowed pod is checked in the system namespace.
 check agent ALLOW "create a Pod in the system namespace"          -- -n "${agent_ns}" create -f - "${dry[@]}" <<<"${pod}"
+check agent ALLOW "create a Pod that reads the node's logs"       -- -n "${agent_ns}" create -f - "${dry[@]}" <<<"${log_pod}"
+MATCH="ValidatingAdmissionPolicy" check agent DENY "create a privileged Pod in the system namespace" -- \
+  -n "${agent_ns}" create -f - "${dry[@]}" <<<"${privileged_pod}"
+MATCH="ValidatingAdmissionPolicy" check agent DENY "create a Pod that mounts the node's root" -- \
+  -n "${agent_ns}" create -f - "${dry[@]}" <<<"${host_root_pod}"
+MATCH="ValidatingAdmissionPolicy" check agent DENY "create a host path volume" -- \
+  create -f - "${dry[@]}" <<<"$(hostpath_pv "${owned}")"
 check agent ALLOW "create an NVCA-owned namespace"                -- create -f - "${dry[@]}" <<<"$(owned_ns_json "${owned}-new")"
 check agent ALLOW "impersonate the instance ServiceAccount"       -- \
   --as="system:serviceaccount:${owned}:miniservice-instance-permissions" get --raw /version

@@ -53,14 +53,18 @@ test "$(q "${binding} | .spec.validationActions | join(\",\")" "${manifest}")" =
   fail "namespace guard binding must deny"
 
 identities="$(q "${policy} | .spec.matchConditions[0].expression" "${manifest}")"
-for user in system:serviceaccount:nvca-system:nvca system:serviceaccount:nvca-operator:nvca-operator-helm-nvca-operator; do
-  grep -qF "\"${user}\"" <<<"${identities}" || fail "namespace guard does not apply to ${user}"
-done
+grep -qF '"system:serviceaccount:nvca-operator:nvca-operator-helm-nvca-operator"' <<<"${identities}" ||
+  fail "namespace guard does not apply to the operator"
+# The agent is the "nvca" ServiceAccount of whichever system namespace the
+# NVCFBackend names, so the guard matches that name in any namespace.
+grep -qF '"nvca"]' <<<"${identities}" || fail "namespace guard does not apply to the agent in every namespace"
 
 var() {
   q "${policy} | .spec.variables[] | select(.name == \"$1\") | .expression" "$2"
 }
-test "$(var systemNS "${manifest}")" = "'nvca-system'" || fail "namespace guard system namespace is not nvca-system"
+grep -qF "'nvca-system'" <<<"$(var systemNS "${manifest}")" || fail "namespace guard default system namespace is not nvca-system"
+grep -qF "variables.isAgent ? variables.user.split(':')[2]" <<<"$(var systemNS "${manifest}")" ||
+  fail "namespace guard does not take the agent's system namespace from its identity"
 test "$(var requestsNS "${manifest}")" = "'nvcf-backend'" || fail "namespace guard requests namespace is not nvcf-backend"
 test "$(var operatorNS "${manifest}")" = "'nvca-operator'" || fail "namespace guard operator namespace is not the release namespace"
 test "$(var modelCacheNS "${manifest}")" = "'nvca-modelcache-init'" || fail "namespace guard model cache namespace is wrong"
@@ -72,11 +76,8 @@ grep -qF "authorizer.serviceAccount(variables.systemNS, 'nvca')" <<<"$(var agent
 custom="${work_dir}/custom-requests.yaml"
 render "${custom}" --set-string worker.requestsNamespace=team-requests
 test "$(var requestsNS "${custom}")" = "'team-requests'" || fail "namespace guard ignores worker.requestsNamespace"
-env_requests="$(q 'select(.kind == "Deployment") | .spec.template.spec.containers[] | .env[]? | select(.name == "NVCA_GUARDED_REQUESTS_NAMESPACE") | .value' "${custom}")"
-test "${env_requests}" = "team-requests" ||
-  fail "operator NVCA_GUARDED_REQUESTS_NAMESPACE is '${env_requests}', expected team-requests"
-env_system="$(q 'select(.kind == "Deployment") | .spec.template.spec.containers[] | .env[]? | select(.name == "NVCA_GUARDED_SYSTEM_NAMESPACE") | .value' "${manifest}")"
-test "${env_system}" = "nvca-system" || fail "operator NVCA_GUARDED_SYSTEM_NAMESPACE is '${env_system}', expected nvca-system"
+test -z "$(q 'select(.kind == "Deployment") | .spec.template.spec.containers[] | .env[]? | select(.name | test("^NVCA_GUARDED_")) | .name' "${custom}")" ||
+  fail "the operator still pins the guarded namespaces"
 
 # The operator is not bound to nvca-namespaced in its own namespace, and the
 # agent's only write there is deleting the validator reset request.

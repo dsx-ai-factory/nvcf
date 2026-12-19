@@ -49,13 +49,10 @@ const (
 )
 
 // TestMain points every BackendK8sCache the tests build at the guard policy
-// the fake clientsets hold, and at the namespaces it guards, as the chart does
-// for the real operator.
+// the fake clientsets hold, as the chart does for the real operator.
 func TestMain(m *testing.M) {
 	for name, value := range map[string]string{
-		NamespaceGuardEnvVar:           testNamespaceGuardName,
-		GuardedSystemNamespaceEnvVar:   DefaultNVCASystemNamespace,
-		GuardedRequestsNamespaceEnvVar: DefaultNVCARequestsNamespace,
+		NamespaceGuardEnvVar: testNamespaceGuardName,
 	} {
 		if os.Getenv(name) == "" {
 			_ = os.Setenv(name, value)
@@ -515,65 +512,102 @@ func TestReconcileNamespaceGuard(t *testing.T) {
 	}
 }
 
-// The namespace guard names the system and requests namespaces literally, so
-// an NVCFBackend asking for other ones is refused before any agent RBAC is
-// written, and a guard without those values fails closed.
-func TestCheckGuardedNamespaces(t *testing.T) {
-	backend := func(systemNS, requestsNS string) *nvidiaiov1.NVCFBackend {
-		nb := &nvidiaiov1.NVCFBackend{ObjectMeta: metav1.ObjectMeta{Namespace: "nvca-operator", Name: "nvcf-backend"}}
-		nb.Spec.ClusterConfig.SystemNamespace = systemNS
-		nb.Spec.ClusterConfig.RequestsNamespace = requestsNS
-		return nb
-	}
-	for _, tc := range []struct {
-		name                      string
-		guard, guardSys, guardReq string
-		nb                        *nvidiaiov1.NVCFBackend
-		wantErr                   bool
-	}{
-		{name: "defaults match", guard: "g", guardSys: DefaultNVCASystemNamespace,
-			guardReq: DefaultNVCARequestsNamespace, nb: backend("", "")},
-		{name: "explicit values match", guard: "g", guardSys: "nvca-system", guardReq: "reqs",
-			nb: backend("nvca-system", "reqs")},
-		{name: "custom system namespace", guard: "g", guardSys: DefaultNVCASystemNamespace,
-			guardReq: DefaultNVCARequestsNamespace, nb: backend("custom-system", ""), wantErr: true},
-		{name: "custom requests namespace", guard: "g", guardSys: DefaultNVCASystemNamespace,
-			guardReq: DefaultNVCARequestsNamespace, nb: backend("", "custom-requests"), wantErr: true},
-		{name: "guard without namespaces fails closed", guard: "g", nb: backend("", ""), wantErr: true},
-		{name: "no guard configured", nb: backend("custom-system", "")},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Setenv(NamespaceGuardEnvVar, "")
-			t.Setenv(GuardedSystemNamespaceEnvVar, "")
-			t.Setenv(GuardedRequestsNamespaceEnvVar, "")
-			bc := &BackendK8sCache{namespaceGuardName: tc.guard,
-				guardedSystemNamespace: tc.guardSys, guardedRequestsNamespace: tc.guardReq,
-				clients: &kubeclients.KubeClients{K8s: fake.NewSimpleClientset()}}
-			err := bc.checkGuardedNamespaces(context.Background(), tc.nb)
-			if tc.wantErr {
-				require.ErrorIs(t, err, errUnsupportedNamespace)
-				return
-			}
-			require.NoError(t, err)
-		})
-	}
+// An NVCFBackend that names its own system namespace, as earlier releases
+// allowed, keeps working: the operator sets up that namespace, binds the agent
+// there and in the operator namespace, and grants the agent role bound to that
+// namespace's ServiceAccount.
+func TestReconcileNamespaceGuardCustomSystemNamespace(t *testing.T) {
+	ctx := newTestContext()
+	bc, clientset := newGuardCache(t, testNamespaceGuardPolicy(), testNamespaceGuardBinding())
+	bc.operatorNamespace, bc.chartFullname = "nvca-operator", "nvca-operator-helm"
+	nb := k8sBackend()
+	nb.Spec.ClusterConfig.SystemNamespace = "team-system"
+
+	require.NoError(t, bc.setupNVCARBAC(ctx, nb))
+	require.NoError(t, bc.reconcileNamespaceGuard(ctx, nb))
+
+	ns, err := clientset.CoreV1().Namespaces().Get(ctx, "team-system", metav1.GetOptions{})
+	require.NoError(t, err)
+	assert.Equal(t, getAppLabels(), ns.Labels, "the guard recognizes the system namespace by these labels")
+	rb, err := clientset.RbacV1().RoleBindings("team-system").Get(ctx, k8sutil.NamespacedRoleBindingName, metav1.GetOptions{})
+	require.NoError(t, err)
+	assert.Contains(t, rb.Subjects, k8sutil.AgentSubject("team-system"))
+	_, err = clientset.RbacV1().RoleBindings("nvca-operator").Get(ctx, "nvca-operator-helm-agent-system", metav1.GetOptions{})
+	require.NoError(t, err)
+	crb, err := clientset.RbacV1().ClusterRoleBindings().Get(ctx, nvcaoptypes.NVCAModuleName, metav1.GetOptions{})
+	require.NoError(t, err)
+	assert.Equal(t, []rbacv1.Subject{k8sutil.AgentSubject("team-system")}, crb.Subjects)
+	assert.True(t, hasNamespaceProvisioning(agentClusterRole(t, clientset).Rules))
 }
 
-// The chart's worker.requestsNamespace, carried by the agent config merge
-// ConfigMap, overrides the NVCFBackend's requests namespace; the check
-// compares the namespace the operator will actually use.
-func TestCheckGuardedNamespacesUsesEffectiveRequestsNamespace(t *testing.T) {
-	merge := &corev1.ConfigMap{
-		ObjectMeta: metav1.ObjectMeta{Name: agentConfigMergeConfigMapName, Namespace: "nvca-operator"},
-		Data:       map[string]string{agentConfigFile: "agent:\n  requestsNamespace: team-requests\n"},
+// An agent in a system namespace other than nvca-system, which the
+// NVCFBackend may set, is not the subject of the chart's binding of its read
+// Role in the operator namespace, so the operator binds that Role for it, and
+// removes the binding once the agent is back in nvca-system.
+func TestEnsureAgentOperatorNamespaceAccess(t *testing.T) {
+	ctx := context.Background()
+	const opNS, fullname = "nvca-operator", "nvca-operator-helm"
+	backend := func(systemNS string) *nvidiaiov1.NVCFBackend {
+		nb := &nvidiaiov1.NVCFBackend{}
+		nb.Spec.ClusterConfig.SystemNamespace = systemNS
+		return nb
 	}
-	newBC := func(guarded string) *BackendK8sCache {
-		return &BackendK8sCache{namespaceGuardName: "g", operatorNamespace: "nvca-operator",
-			guardedSystemNamespace: DefaultNVCASystemNamespace, guardedRequestsNamespace: guarded,
-			clients: &kubeclients.KubeClients{K8s: fake.NewSimpleClientset(merge.DeepCopy())}}
+	newBC := func(objs ...runtime.Object) (*BackendK8sCache, *fake.Clientset) {
+		cs := fake.NewSimpleClientset(objs...)
+		return &BackendK8sCache{operatorNamespace: opNS, chartFullname: fullname,
+			clients: &kubeclients.KubeClients{K8s: cs}}, cs
 	}
-	nb := &nvidiaiov1.NVCFBackend{}
-	require.NoError(t, newBC("team-requests").checkGuardedNamespaces(context.Background(), nb))
-	require.ErrorIs(t, newBC(DefaultNVCARequestsNamespace).checkGuardedNamespaces(context.Background(), nb),
-		errUnsupportedNamespace)
+	getBinding := func(cs *fake.Clientset) (*rbacv1.RoleBinding, error) {
+		return cs.RbacV1().RoleBindings(opNS).Get(ctx, fullname+"-agent-system", metav1.GetOptions{})
+	}
+
+	t.Run("custom system namespace gets a binding", func(t *testing.T) {
+		bc, cs := newBC()
+		require.NoError(t, bc.ensureAgentOperatorNamespaceAccess(ctx, backend("team-system")))
+		rb, err := getBinding(cs)
+		require.NoError(t, err)
+		assert.Equal(t, rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "Role", Name: fullname + "-agent"}, rb.RoleRef)
+		assert.Equal(t, []rbacv1.Subject{k8sutil.AgentSubject("team-system")}, rb.Subjects)
+	})
+	t.Run("a changed system namespace moves the subject", func(t *testing.T) {
+		bc, cs := newBC()
+		require.NoError(t, bc.ensureAgentOperatorNamespaceAccess(ctx, backend("team-system")))
+		require.NoError(t, bc.ensureAgentOperatorNamespaceAccess(ctx, backend("other-system")))
+		rb, err := getBinding(cs)
+		require.NoError(t, err)
+		assert.Equal(t, []rbacv1.Subject{k8sutil.AgentSubject("other-system")}, rb.Subjects)
+	})
+	t.Run("default system namespace removes the binding", func(t *testing.T) {
+		bc, cs := newBC()
+		require.NoError(t, bc.ensureAgentOperatorNamespaceAccess(ctx, backend("team-system")))
+		require.NoError(t, bc.ensureAgentOperatorNamespaceAccess(ctx, backend("")))
+		_, err := getBinding(cs)
+		assert.True(t, k8serrors.IsNotFound(err), "binding still present: %v", err)
+	})
+	t.Run("default system namespace without a binding writes nothing", func(t *testing.T) {
+		bc, cs := newBC()
+		require.NoError(t, bc.ensureAgentOperatorNamespaceAccess(ctx, backend(DefaultNVCASystemNamespace)))
+		for _, a := range cs.Actions() {
+			assert.Equal(t, "get", a.GetVerb(), "unexpected %s", a.GetVerb())
+		}
+	})
+	t.Run("a binding to another role is replaced", func(t *testing.T) {
+		stale := &rbacv1.RoleBinding{
+			ObjectMeta: metav1.ObjectMeta{Name: fullname + "-agent-system", Namespace: opNS},
+			RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "Role", Name: "other"},
+			Subjects:   []rbacv1.Subject{k8sutil.AgentSubject("team-system")},
+		}
+		bc, cs := newBC(stale)
+		require.Error(t, bc.ensureAgentOperatorNamespaceAccess(ctx, backend("team-system")))
+		require.NoError(t, bc.ensureAgentOperatorNamespaceAccess(ctx, backend("team-system")))
+		rb, err := getBinding(cs)
+		require.NoError(t, err)
+		assert.Equal(t, fullname+"-agent", rb.RoleRef.Name)
+	})
+	t.Run("custom system namespace without the chart name fails", func(t *testing.T) {
+		t.Setenv(DeploymentNameEnvVar, "")
+		bc := &BackendK8sCache{operatorNamespace: opNS, clients: &kubeclients.KubeClients{K8s: fake.NewSimpleClientset()}}
+		require.Error(t, bc.ensureAgentOperatorNamespaceAccess(ctx, backend("team-system")))
+		require.NoError(t, bc.ensureAgentOperatorNamespaceAccess(ctx, backend("")))
+	})
 }
