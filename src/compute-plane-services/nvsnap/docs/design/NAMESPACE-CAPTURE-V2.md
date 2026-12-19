@@ -1004,7 +1004,10 @@ cannot serve again.
   anything is restored. A headless Service's names (`<svc>.<captured ns>`,
   `.svc`, `.svc.<domain>`) go into every restored pod's `/etc/hosts`, as
   the captured pod names are (v1's rule), at the restore's own pods its
-  counterpart selects. A Service with a cluster address gets no
+  counterpart selects: one line per address of each selected pod, so a Service of several
+  pods (a StatefulSet's ranks, a Grove gang) has its names at each, as
+  cluster DNS answers them with each
+  (`TestWithHostAliasesGivesAHeadlessServiceNameEveryEndpoint`). A Service with a cluster address gets no
   `/etc/hosts` line: pinned to the counterpart's address, the line would
   outlive that Service (deleted and created again, its address given to
   an unrelated Service) and send fresh lookups to whatever holds the

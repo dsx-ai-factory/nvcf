@@ -171,8 +171,12 @@ The block is only ever appended, never written over the file (`appendHostsFile`)
 a sidecar added after the agent read it. A block that is there but not as wanted is refused, not rewritten, and the file
 is read back after the append to check the block. A kubelet rewrite around the append (its truncate before it, its
 write at offset 0 after) can cut the block, leaving its tail after kubelet's lines; the block is appended again from a
-fresh read, in the same call or at the keeper's next check. The tail stays, as another writer's lines; a tail that names a
-restored name with another address is a collision, reported and left as it is.
+fresh read, in the same call or at the keeper's next check. The tail stays, as another writer's lines; a tail that gives a
+restored name an address the block does not give it is a collision, reported and left as it is. The block's own tail cut
+at a line boundary, a headless Service's endpoint lines among it, gives only the block's addresses and is repaired
+(`TestWithHostAliasesRepairsACutTailOfServiceLines`); one cut mid-line whose first piece still reads as an address (a
+leading digit gone) gives a name a wrong one above the block, which no append can undo, and is refused
+(`TestEnsureHostAliases_RefusesACutThatMisnamesAPeer`).
 
 A name the plan cannot place fails the group restore before any member restores (`groupHostAliases` in
 `internal/agent/restore_hostnames.go`): a name two captured pods claim for different new addresses (the same name at
@@ -183,7 +187,9 @@ a sidecar's) gives a captured name another address, that member's restore fails.
 first line naming it and `getaddrinfo` and Go every line's address, so no line the restore writes makes the restored
 peer the only answer. The restore writes nothing (no partial block), records nothing, and fails with the colliding names
 as its reason (`hostNameCollision`). The pod then falls back to its cachedir or a cold start. A name the destination
-gives the same address is no collision. Names are matched as both resolvers match them: without case and without a
+gives the same address is no collision, nor are a headless Service's names at each of its endpoints (one line per
+address of each selected pod, as cluster DNS answers them; `hostAlias.Service`); a pod's name at another address than a Service line
+gives it is. Names are matched as both resolvers match them: without case and without a
 trailing dot (`hostNameKey`); the group plan matches them the same way.
 
 After a successful restore, a collision a sidecar adds is logged by the keeper, which then leaves the file as it is; it

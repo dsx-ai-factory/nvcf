@@ -300,7 +300,8 @@ func ofServiceFamily(svc corev1.Service, ip string, primary bool) bool {
 }
 
 // serviceHostAliases are the /etc/hosts lines of names: each Service's
-// names as a resolver completes them, one line per address, under the
+// names as a resolver completes them, one line per address (every
+// endpoint, as cluster DNS answers them; hostAlias.Service), under the
 // cluster domain domain. With the domain unknown (""), the name under it
 // is left for the restoring agent to complete from the restored pod's
 // resolver configuration (hostAlias.InClusterDomain), never guessed.
@@ -308,7 +309,7 @@ func serviceHostAliases(names []serviceName, domain string) []hostAlias {
 	var out []hostAlias
 	for _, n := range names {
 		for _, ip := range n.IPs {
-			a := hostAlias{IP: ip, Names: []string{n.Base, n.Base + ".svc"}}
+			a := hostAlias{IP: ip, Names: []string{n.Base, n.Base + ".svc"}, Service: n.Base}
 			if domain != "" {
 				a.Names = append(a.Names, n.Base+".svc."+domain)
 			} else {

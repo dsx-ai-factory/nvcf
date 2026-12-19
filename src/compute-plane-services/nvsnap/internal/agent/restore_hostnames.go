@@ -25,8 +25,10 @@ package agent
 // The restore's lines are one marked block; nothing else in the file is
 // the restore's, so nothing else is ever written (withHostAliases): kubelet's
 // lines, a hostAliases entry and a sidecar's later addition stay byte for
-// byte. A captured name the destination's own lines give another address
-// fails the restore (hostNameCollision): no place in the file makes the
+// byte. A captured name the destination's own lines, or another line of
+// the block, give another address fails the restore (hostNameCollision;
+// one headless Service's lines, one per endpoint, are its address set, not
+// a collision): no place in the file makes the
 // restored peer the only answer in both glibc and Go, and a block without
 // that name would leave it resolving elsewhere. Nothing is written; the
 // error names the colliding names, and the pod falls back (cachedir or a
@@ -439,6 +441,11 @@ type hostAlias struct {
 	// capture could not tell (restoreClusterDomain). Unreadable there,
 	// the restore fails rather than guess it (completeClusterDomain).
 	InClusterDomain []string `json:"inClusterDomain,omitempty"`
+	// Service is the headless Service (<service>.<captured namespace>)
+	// whose endpoint this line is (serviceHostAliases), "" for a pod's
+	// own names. One Service's lines give its names each endpoint, as
+	// cluster DNS answers them with every endpoint (withHostAliases).
+	Service string `json:"service,omitempty"`
 }
 
 // groupHostAliases returns, for a group restore, each member's captured
@@ -485,11 +492,13 @@ func groupHostAliases(names [][]string, newIPs []string) ([]hostAlias, error) {
 }
 
 // hostNameCollision is a restore whose captured names the destination's own
-// /etc/hosts lines already give another address (withHostAliases).
+// /etc/hosts lines give an address the block does not, or the block gives
+// two addresses of one family other than one headless Service's endpoints
+// (withHostAliases).
 type hostNameCollision struct{ Names []string }
 
 func (e *hostNameCollision) Error() string {
-	return fmt.Sprintf("captured host names %s: the placeholder's /etc/hosts already gives them another address", strings.Join(e.Names, ","))
+	return fmt.Sprintf("captured host names %s: another line of the placeholder's /etc/hosts, or of the restore's own, gives them another address", strings.Join(e.Names, ","))
 }
 
 // withHostAliases returns hosts with the restore's block holding aliases
@@ -499,8 +508,10 @@ func (e *hostNameCollision) Error() string {
 // place; one that is not there yet goes at the end (after a newline ending
 // the last line, if it has none). An unchanged block leaves hosts as it is.
 //
-// A name a line outside the block gives another address is a
-// *hostNameCollision, and nothing is returned to write: glibc's
+// A name a line outside the block gives an address the block does not
+// give it (the block's own tail a kubelet rewrite cut off at a line
+// boundary gives only the block's), or the block gives two addresses of one family other than as
+// one headless Service's endpoints, is a *hostNameCollision, and nothing is returned to write: glibc's
 // gethostbyname returns the first line naming it, getaddrinfo and Go's
 // resolver every line's address (getaddrinfo then sorts them by RFC 6724),
 // so no place in the file makes the restored peer's address the only answer
@@ -561,11 +572,21 @@ func withHostAliases(hosts []byte, aliases []hostAlias) ([]byte, error) {
 	}
 	var block strings.Builder
 	var collide []string
-	// The address of each family the block gives each name: a name it
-	// gives two of one family (a pod alias and a Service alias that
-	// became one name) collides, since a resolver takes the first. An
-	// IPv4 and an IPv6 address (a dual-stack pod) do not.
-	mine := map[string]netip.Addr{}
+	// What the block gives each name, per address family: its addresses,
+	// and the Service whose lines gave them ("" for a pod's own line). A
+	// name the block gives two addresses of one family collides (a pod
+	// alias and a Service alias that became one name), since a resolver
+	// takes the first, unless one headless Service's lines, and only
+	// they, give it both: its name has each endpoint, as cluster DNS
+	// answers it with each. An IPv4 and an IPv6 address (a dual-stack
+	// pod) do not collide. Read whole before any check, so neither
+	// depends on the order of the block's lines.
+	type given struct {
+		ips      []netip.Addr
+		services map[string]bool
+	}
+	mine := map[string]*given{}
+	gives := map[string][]netip.Addr{} // every address the block gives each name
 	for _, a := range aliases {
 		ip, err := netip.ParseAddr(a.IP)
 		if err != nil || ip.Zone() != "" {
@@ -576,20 +597,41 @@ func withHostAliases(hosts []byte, aliases []hostAlias) ([]byte, error) {
 			if n == "" || strings.ContainsAny(n, " \t\r\n#") {
 				return nil, fmt.Errorf("host name %q", n)
 			}
-			if slices.ContainsFunc(other[hostNameKey(n)], func(o netip.Addr) bool { return o != ip }) {
-				collide = append(collide, n)
-			} else if was, ok := mine[family(ip)+hostNameKey(n)]; ok && was != ip {
-				collide = append(collide, n)
+			k := family(ip) + hostNameKey(n)
+			g := mine[k]
+			if g == nil {
+				g = &given{services: map[string]bool{}}
+				mine[k] = g
 			}
-			mine[family(ip)+hostNameKey(n)] = ip
+			if !slices.Contains(g.ips, ip) {
+				g.ips = append(g.ips, ip)
+			}
+			g.services[a.Service] = true
+			if !slices.Contains(gives[hostNameKey(n)], ip) {
+				gives[hostNameKey(n)] = append(gives[hostNameKey(n)], ip)
+			}
 		}
 		if len(a.Names) > 0 {
 			block.WriteString(a.IP + "\t" + strings.Join(a.Names, " ") + "\n")
 		}
 	}
+	for _, a := range aliases {
+		ip := netip.MustParseAddr(a.IP).Unmap()
+		for _, n := range a.Names {
+			g := mine[family(ip)+hostNameKey(n)]
+			oneService := len(g.services) == 1 && !g.services[""]
+			// Another line gives it an address the block does not: the
+			// block's own tail that a kubelet rewrite cut off (the
+			// keeper's repair, ensureHostAliases) gives only the block's.
+			if slices.ContainsFunc(other[hostNameKey(n)], func(o netip.Addr) bool { return !slices.Contains(gives[hostNameKey(n)], o) }) ||
+				len(g.ips) > 1 && !oneService {
+				collide = append(collide, hostNameKey(n)) // once per name, as resolvers match it
+			}
+		}
+	}
 	if len(collide) > 0 {
 		sort.Strings(collide)
-		return nil, &hostNameCollision{Names: collide}
+		return nil, &hostNameCollision{Names: slices.Compact(collide)}
 	}
 	var b bytes.Buffer
 	b.Grow(len(hosts) + block.Len() + len(hostsBlockBegin) + len(hostsBlockEnd) + 3)
