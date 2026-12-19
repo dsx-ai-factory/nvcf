@@ -26,6 +26,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -102,17 +103,13 @@ func (h *ResponsesHandlers) CreateResponse(ec echo.Context) error {
 		outboundBody,
 	)
 	if err != nil {
-		if errors.Is(err, provider.ErrOutboundBodyTooLarge) {
-			// The body never reached the backend, so release the output
-			// reservation as for a backend rejection. Like Messages, release
-			// it even if the client has gone away, within a bounded time.
-			ctx, cancel := context.WithTimeout(context.WithoutCancel(c.UserContext()), 5*time.Second)
-			h.handlers.releaseReservedTokenConsumption(ctx, normalized)
-			cancel()
-		}
+		// No output reached the client, so release the output reservation.
+		// Unlike Messages, this holds even if the backend may have started.
+		h.finalizeNativeResponsesUsage(c, normalized, nil, clientWantsStream)
 		return err
 	}
 	if resp == nil {
+		h.finalizeNativeResponsesUsage(c, normalized, nil, clientWantsStream)
 		return echo.NewHTTPError(http.StatusBadGateway, "proxy provider returned no response")
 	}
 	if resp.StatusCode >= http.StatusBadRequest {
@@ -320,10 +317,17 @@ func (h *ResponsesHandlers) relayNativeResponsesStream(
 		h.recordNativeResponsesProviderTime(c, start, true)
 	}
 	h.recordNativeResponsesStreamTimes(c, start, stream, err)
-	h.finalizeNativeResponsesUsage(c, request, stream.terminal, true)
 	// A client that went away is not an upstream failure. A failed write can
 	// come before net/http cancels the request context, so check both.
-	if stream.terminal == nil && !stream.clientWriteFailed && c.Request().Context().Err() == nil {
+	clientGone := stream.clientWriteFailed || c.Request().Context().Err() != nil
+	// Final usage settles the request even after the client has gone. Without
+	// it, a client that left pays for the output it was sent.
+	if clientGone && !stream.hasFinalUsage() {
+		h.chargeNativeResponsesSentOutput(c, request, stream.outputTextBytes, true)
+	} else {
+		h.finalizeNativeResponsesUsage(c, request, stream.terminal, true)
+	}
+	if stream.terminal == nil && !clientGone {
 		return failNativeResponsesStream(c, stream, err)
 	}
 	return err
@@ -431,7 +435,12 @@ func (h *ResponsesHandlers) aggregateNativeResponsesStream(
 	stream, err := consumeNativeResponsesSSE(resp.Body, nil)
 	terminalResponse := stream.terminal
 	if terminalResponse == nil {
-		h.finalizeNativeResponsesUsage(c, request, nil, false)
+		if c.Request().Context().Err() != nil {
+			// The client gets no output before the final response.
+			h.chargeNativeResponsesSentOutput(c, request, 0, false)
+		} else {
+			h.finalizeNativeResponsesUsage(c, request, nil, false)
+		}
 		return echo.NewHTTPError(http.StatusBadGateway, msgNativeResponsesNoTerminal).SetInternal(stream.failureCause(err))
 	}
 
@@ -499,6 +508,9 @@ type nativeResponsesStream struct {
 	createdResponse   json.RawMessage
 	sequenceNumber    *int
 	clientWriteFailed bool
+	// outputTextBytes is the length of the output delta text written to the
+	// client, which a client that leaves before the final usage pays for.
+	outputTextBytes int
 	// upstreamError is an error event that came before any terminal event. It
 	// ends the stream, and its message goes into the gateway's response.failed.
 	upstreamError *provider.UpstreamStreamError
@@ -546,8 +558,30 @@ func (s *nativeResponsesStream) observeEvent(eventType string, event nativeRespo
 	if s.firstOutput.IsZero() && strings.HasSuffix(eventType, ".delta") {
 		s.firstOutput = decodedAt
 	}
+	s.observeTerminal(eventType, event)
+}
+
+func (s *nativeResponsesStream) observeTerminal(eventType string, event nativeResponsesEvent) {
 	if terminal := nativeResponsesTerminalFromEvent(eventType, event); terminal != nil {
 		s.terminal = terminal
+	}
+}
+
+// hasFinalUsage reports whether the terminal event carries token counts, which
+// settle the reservation in place of an estimate.
+func (s *nativeResponsesStream) hasFinalUsage() bool {
+	return s.terminal != nil && usageHasTokenCounts(chatUsageFromResponses(s.terminal.usage))
+}
+
+// countOutput adds the text of an output delta written to the client. Every
+// delta type is model output: text, refusals, reasoning and tool arguments.
+func (s *nativeResponsesStream) countOutput(eventType string, event nativeResponsesEvent) {
+	if !strings.HasSuffix(eventType, ".delta") || len(event.Delta) == 0 || event.Delta[0] != '"' {
+		return
+	}
+	var text string
+	if err := json.Unmarshal(event.Delta, &text); err == nil {
+		s.outputTextBytes += len(text)
 	}
 }
 
@@ -579,10 +613,16 @@ func consumeNativeResponsesSSE(
 				return stream, nil
 			}
 			if writeErr := stream.relay(writer, eventBlock.Bytes()); writeErr != nil {
+				// The client missed this event, but the usage in a terminal
+				// event still settles the reservation.
+				if ok {
+					stream.observeTerminal(eventType, event)
+				}
 				return stream, writeErr
 			}
 			if ok {
 				stream.observeEvent(eventType, event, decodedAt)
+				stream.countOutput(eventType, event)
 			}
 			eventBlock.Reset()
 		}
@@ -643,6 +683,7 @@ type nativeResponsesEvent struct {
 	Type           string          `json:"type"`
 	SequenceNumber json.RawMessage `json:"sequence_number"`
 	Response       json.RawMessage `json:"response"`
+	Delta          json.RawMessage `json:"delta"`
 }
 
 // splitNativeResponsesSSEBlock returns the event field and the joined data
@@ -707,13 +748,23 @@ func nativeResponsesTerminalFromEvent(eventType string, event nativeResponsesEve
 	return terminal
 }
 
+// detachedSettlementContext is for settling the token reservation, which must
+// apply after the client has gone away: the rate limiter drops an update on a
+// cancelled context. It is bounded in time as for Messages.
+func detachedSettlementContext(c *GatewayContext) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(c.UserContext()), 5*time.Second)
+}
+
+// finalizeNativeResponsesUsage settles the token reservation with the usage in
+// the terminal response, or releases the output reservation without usage.
 func (h *ResponsesHandlers) finalizeNativeResponsesUsage(
 	c *GatewayContext,
 	request *provider.NormalizedRequest,
 	response *nativeResponsesTerminal,
 	stream bool,
 ) {
-	ctx := c.UserContext()
+	ctx, cancel := detachedSettlementContext(c)
+	defer cancel()
 	var usage *models.ChatCompletionUsage
 	if response != nil {
 		usage = chatUsageFromResponses(response.usage)
@@ -727,6 +778,41 @@ func (h *ResponsesHandlers) finalizeNativeResponsesUsage(
 			stream,
 		)
 	}
+	h.handlers.finalizeTokenConsumption(ctx, request, usage)
+}
+
+// chargeNativeResponsesSentOutput settles the reservation of a request whose
+// client left before the final usage. The client pays its input estimate and
+// an estimate of the output text it was sent, so it cannot read most of a long
+// answer for free, and the rest of the output reservation is released.
+func (h *ResponsesHandlers) chargeNativeResponsesSentOutput(
+	c *GatewayContext,
+	request *provider.NormalizedRequest,
+	outputTextBytes int,
+	stream bool,
+) {
+	if request == nil {
+		return
+	}
+	// Without limits the request holds a nil *AdmissionPlan, which is not a
+	// nil interface, and nothing is reserved.
+	if plan, _ := request.AdmissionPlan.(*AdmissionPlan); plan == nil {
+		return
+	}
+	outputTokens := estimatedTokenCountForTextBytes(outputTextBytes)
+	if maxTokens, ok := requestedMaxOutputTokens(request.ChatRequest); ok {
+		// The model cannot produce more than the client's max_output_tokens.
+		outputTokens = min(outputTokens, maxTokens)
+	}
+	telemetry.Logger(c.UserContext()).Warn().
+		Str("function_id", requestFunctionID(c)).
+		Bool("stream", stream).
+		Int("estimated_output_tokens", outputTokens).
+		Int("reserved_output_tokens", request.MaxOutputTokens).
+		Msg("Responses client left before final usage; charging the output it was sent")
+	ctx, cancel := detachedSettlementContext(c)
+	defer cancel()
+	usage := &models.ChatCompletionUsage{CompletionTokens: uint32(min(int64(outputTokens), math.MaxUint32))}
 	h.handlers.finalizeTokenConsumption(ctx, request, usage)
 }
 

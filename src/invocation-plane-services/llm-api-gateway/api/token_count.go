@@ -196,22 +196,41 @@ func estimatedTokenCountForRawJSON(raw []byte) int {
 }
 
 func estimatedTokenCountForText(text string) int {
-	if text == "" {
+	return estimatedTokenCountForTextBytes(len(text))
+}
+
+// estimatedTokenCountForTextBytes estimates the tokens in n bytes of text, for
+// a caller that counts text without keeping it.
+func estimatedTokenCountForTextBytes(n int) int {
+	if n == 0 {
 		return 0
 	}
 
-	return 5 + int(math.Ceil(float64(len(text))/4.0))
+	return 5 + int(math.Ceil(float64(n)/4.0))
 }
 
 func maxOutputTokensForRequest(request *models.ChatCompletionRequest) int {
 	if request == nil {
 		return 0
 	}
-	if request.MaxCompletionTokens != nil {
-		return int(*request.MaxCompletionTokens)
-	}
-	if request.MaxTokens != nil {
-		return int(*request.MaxTokens)
+	if tokens, ok := requestedMaxOutputTokens(request); ok {
+		return tokens
 	}
 	return 1
+}
+
+// requestedMaxOutputTokens returns the output token limit the client set.
+// Without one, maxOutputTokensForRequest reserves a single token, which does
+// not limit the output.
+func requestedMaxOutputTokens(request *models.ChatCompletionRequest) (int, bool) {
+	if request == nil {
+		return 0, false
+	}
+	if request.MaxCompletionTokens != nil {
+		return int(*request.MaxCompletionTokens), true
+	}
+	if request.MaxTokens != nil {
+		return int(*request.MaxTokens), true
+	}
+	return 0, false
 }
