@@ -202,9 +202,11 @@ func fullnameWithSuffix(fullname, suffix string) string {
 // cluster configuration may name. The agent already reads the operator
 // namespace and its own system namespace. Elsewhere the operator binds the
 // chart's Secret-read ClusterRole for the agent there. When the source
-// changes, the binding in the source the running agent was configured with
-// stays until a rollout applies the new one, so the agent never loses the
-// source it reads. Only bindings this operator created are removed.
+// changes, the binding in the earlier source stays until every agent pod runs
+// with the new one: the status records the source of the last Deployment
+// update, and every update restarts the pods, so the earlier source is free
+// once that update has rolled out. Only bindings this operator created are
+// removed.
 func (bc *BackendK8sCache) ensureAgentMirrorAccess(ctx context.Context, nb *nvidiaiov1.NVCFBackend) error {
 	cfg, err := bc.getEffectiveAgentConfig(ctx, nb)
 	if err != nil {
@@ -287,11 +289,63 @@ func (bc *BackendK8sCache) ensureAgentMirrorAccess(ctx context.Context, nb *nvid
 			}
 		}
 	}
+	if len(stale) == 0 {
+		return nil
+	}
+	settled, err := bc.agentRolloutSettled(ctx, systemNS)
+	if err != nil || !settled {
+		// An agent pod may still read an earlier source: keep its binding.
+		return err
+	}
 	for _, rb := range stale {
 		err := bc.clients.K8s.RbacV1().RoleBindings(rb.Namespace).Delete(ctx, name, metav1.DeleteOptions{
 			Preconditions: &metav1.Preconditions{UID: &rb.UID, ResourceVersion: &rb.ResourceVersion}})
 		if err != nil && !k8serrors.IsNotFound(err) {
 			return fmt.Errorf("delete RoleBinding %s/%s: %w", rb.Namespace, name, err)
+		}
+	}
+	return nil
+}
+
+// agentRolloutSettled reports whether every agent pod runs the latest
+// Deployment template, or no agent Deployment exists.
+func (bc *BackendK8sCache) agentRolloutSettled(ctx context.Context, systemNS string) (bool, error) {
+	d, err := bc.clients.K8s.AppsV1().Deployments(systemNS).Get(ctx, nvcaoptypes.NVCAModuleName, metav1.GetOptions{})
+	if k8serrors.IsNotFound(err) {
+		return true, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("get agent Deployment %s/%s: %w", systemNS, nvcaoptypes.NVCAModuleName, err)
+	}
+	want := int32(1)
+	if d.Spec.Replicas != nil {
+		want = *d.Spec.Replicas
+	}
+	st := d.Status
+	return st.ObservedGeneration >= d.Generation && st.UpdatedReplicas == want &&
+		st.Replicas == st.UpdatedReplicas && st.AvailableReplicas == st.UpdatedReplicas, nil
+}
+
+// settleAbandonedRequestsAccess rolls back the access an unfinished setup
+// recorded in a namespace that is no longer the requests namespace, so a
+// grant there does not outlive a configuration that moved away before the
+// setup could settle it.
+func (bc *BackendK8sCache) settleAbandonedRequestsAccess(ctx context.Context, nb *nvidiaiov1.NVCFBackend) error {
+	requestsNS, err := bc.getEffectiveRequestsNamespace(ctx, nb)
+	if err != nil {
+		return fmt.Errorf("resolve the requests namespace: %w", err)
+	}
+	all, err := bc.clients.K8s.RbacV1().RoleBindings("").List(ctx,
+		metav1.ListOptions{FieldSelector: fields.OneTermEqualSelector("metadata.name", k8sutil.NamespacedRoleBindingName).String()})
+	if err != nil {
+		return fmt.Errorf("list %s RoleBindings: %w", k8sutil.NamespacedRoleBindingName, err)
+	}
+	for _, rb := range all.Items {
+		if _, pending := rb.Annotations[pendingRequestsAccessAnnotation]; !pending || rb.Namespace == requestsNS {
+			continue
+		}
+		if err := bc.rollBackRequestsAccess(ctx, rb.Namespace); err != nil {
+			return fmt.Errorf("roll back access to earlier requests namespace %s: %w", rb.Namespace, err)
 		}
 	}
 	return nil
@@ -447,6 +501,9 @@ func (bc *BackendK8sCache) reconcileNamespaceGuard(ctx context.Context, nb *nvid
 		return err
 	}
 	if err := bc.ensureAgentMirrorAccess(ctx, nb); err != nil {
+		return err
+	}
+	if err := bc.settleAbandonedRequestsAccess(ctx, nb); err != nil {
 		return err
 	}
 	if !k8sBackend {

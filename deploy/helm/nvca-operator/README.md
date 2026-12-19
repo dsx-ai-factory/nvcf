@@ -141,8 +141,9 @@ The agent reads the Secrets it mirrors through the chart's
 `<fullname>-agent-mirror-read` ClusterRole, which the operator binds for it in
 the effective mirror source namespace, wherever the chart, the NVCFBackend, or
 the cluster configuration sets it. `kube-system` cannot be the mirror source.
-When the source changes, the binding in the earlier source stays until the
-agent runs with the new one. The operator removes only bindings it created.
+When the source changes, the binding in the earlier source stays until every
+agent pod runs with the new one. The operator removes only bindings it
+created.
 
 The agent may not change the Deployment, Service, endpoints, or certificates
 that serve NVCA's webhooks, or put a pod behind that Service. NVCA's mutating

@@ -24,6 +24,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
@@ -563,6 +564,40 @@ func TestEnsureAgentMirrorAccess(t *testing.T) {
 		assert.NotContains(t, got, "team-secrets")
 		assert.Contains(t, got, "other-secrets")
 	})
+	t.Run("a stalled agent rollout keeps the earlier source", func(t *testing.T) {
+		ctx := newTestContext()
+		_, c := newBC(t)
+		require.NoError(t, bc.ensureAgentMirrorAccess(ctx, backend("team-secrets")))
+		// The Deployment was updated for the new source and the status
+		// recorded it, but the old agent pod is still running.
+		replicas := int32(1)
+		agent := &appsv1.Deployment{
+			ObjectMeta: metav1.ObjectMeta{Name: nvcaoptypes.NVCAModuleName, Namespace: DefaultNVCASystemNamespace, Generation: 3},
+			Spec:       appsv1.DeploymentSpec{Replicas: &replicas},
+			Status: appsv1.DeploymentStatus{ObservedGeneration: 3, Replicas: 2, UpdatedReplicas: 1,
+				AvailableReplicas: 1},
+		}
+		_, err := c.AppsV1().Deployments(DefaultNVCASystemNamespace).Create(ctx, agent, metav1.CreateOptions{})
+		require.NoError(t, err)
+		require.NoError(t, bc.ensureAgentMirrorAccess(ctx, applied(backend("other-secrets"), "other-secrets")))
+		assert.Contains(t, bindings(ctx, t, c), "team-secrets", "an old agent pod still reads the earlier source")
+
+		agent.Status = appsv1.DeploymentStatus{ObservedGeneration: 3, Replicas: 1, UpdatedReplicas: 1, AvailableReplicas: 1}
+		_, err = c.AppsV1().Deployments(DefaultNVCASystemNamespace).UpdateStatus(ctx, agent, metav1.UpdateOptions{})
+		require.NoError(t, err)
+		require.NoError(t, bc.ensureAgentMirrorAccess(ctx, applied(backend("other-secrets"), "other-secrets")))
+		assert.NotContains(t, bindings(ctx, t, c), "team-secrets")
+	})
+	t.Run("an unreadable agent rollout keeps the earlier source", func(t *testing.T) {
+		ctx := newTestContext()
+		_, c := newBC(t)
+		require.NoError(t, bc.ensureAgentMirrorAccess(ctx, backend("team-secrets")))
+		c.PrependReactor("get", "deployments", func(k8stesting.Action) (bool, runtime.Object, error) {
+			return true, nil, k8serrors.NewServerTimeout(appsv1.Resource("deployments"), "get", 1)
+		})
+		require.Error(t, bc.ensureAgentMirrorAccess(ctx, applied(backend("other-secrets"), "other-secrets")))
+		assert.Contains(t, bindings(ctx, t, c), "team-secrets")
+	})
 	t.Run("a failed grant to the new source keeps the current one", func(t *testing.T) {
 		ctx := newTestContext()
 		_, c := newBC(t)
@@ -611,4 +646,58 @@ func TestEnsureAgentMirrorAccess(t *testing.T) {
 		assert.LessOrEqual(t, len(long), 63)
 		assert.Contains(t, long, "-agent-mirror-read")
 	})
+}
+
+// A setup whose rollback could not finish leaves its record; when the
+// requests namespace then moves elsewhere, the next sync rolls that grant back
+// even though no setup runs for the earlier namespace again.
+func TestReconcileNamespaceGuardRollsBackAnEarlierRequestsNamespace(t *testing.T) {
+	ctx := newTestContext()
+	bc, c := newGuardCache(t)
+	nb := k8sBackend()
+	nb.Spec.ClusterConfig.BackendType = BCPACEBackendType
+	nb.Spec.ClusterConfig.RequestsNamespace = "team-b"
+	forbidden := k8serrors.NewForbidden(corev1.Resource("serviceaccounts"), "default", fmt.Errorf("denied"))
+	c.PrependReactor("*", "serviceaccounts", func(a k8stesting.Action) (bool, runtime.Object, error) {
+		if a.GetNamespace() != "team-b" || a.GetVerb() == "get" {
+			return false, nil, nil
+		}
+		return true, nil, forbidden
+	})
+	failDelete := true
+	c.PrependReactor("delete", "rolebindings", func(k8stesting.Action) (bool, runtime.Object, error) {
+		if failDelete {
+			return true, nil, k8serrors.NewServerTimeout(rbacv1.Resource("rolebindings"), "delete", 1)
+		}
+		return false, nil, nil
+	})
+	err := bc.setupRequestsNamespace(ctx, nb, "team-b")
+	require.ErrorContains(t, err, "roll back access to requests namespace team-b")
+	rb, err := c.RbacV1().RoleBindings("team-b").Get(ctx, k8sutil.NamespacedRoleBindingName, metav1.GetOptions{})
+	require.NoError(t, err)
+	require.Contains(t, rb.Annotations, pendingRequestsAccessAnnotation)
+
+	// Untouched by the sweep: the current requests namespace's record, which
+	// its own setup settles, and a binding with no record.
+	current := &rbacv1.RoleBinding{
+		ObjectMeta: metav1.ObjectMeta{Name: k8sutil.NamespacedRoleBindingName, Namespace: "team-a",
+			Annotations: map[string]string{pendingRequestsAccessAnnotation: pendingRequestsAccess{Created: true}.encode()}},
+		RoleRef: rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: k8sutil.NamespacedRoleName},
+	}
+	plain := current.DeepCopy()
+	plain.Namespace, plain.Annotations = "sr-1", nil
+	for _, b := range []*rbacv1.RoleBinding{current, plain} {
+		_, err := c.RbacV1().RoleBindings(b.Namespace).Create(ctx, b, metav1.CreateOptions{})
+		require.NoError(t, err)
+	}
+
+	failDelete = false
+	nb.Spec.ClusterConfig.RequestsNamespace = "team-a"
+	require.NoError(t, bc.reconcileNamespaceGuard(ctx, nb))
+	_, err = c.RbacV1().RoleBindings("team-b").Get(ctx, k8sutil.NamespacedRoleBindingName, metav1.GetOptions{})
+	assert.True(t, k8serrors.IsNotFound(err), "the earlier requests namespace keeps its grant: %v", err)
+	for _, ns := range []string{"team-a", "sr-1"} {
+		_, err := c.RbacV1().RoleBindings(ns).Get(ctx, k8sutil.NamespacedRoleBindingName, metav1.GetOptions{})
+		assert.NoError(t, err, ns)
+	}
 }
