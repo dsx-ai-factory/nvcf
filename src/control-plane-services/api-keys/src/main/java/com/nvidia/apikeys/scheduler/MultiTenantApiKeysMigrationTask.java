@@ -84,6 +84,13 @@ public class MultiTenantApiKeysMigrationTask {
     private static final Set<String> KEY_RESULTS = Set.of("copied", "already_copied", "skipped", "unmapped",
             "conflict", "retry", "orphan", "failed");
     private static final Set<String> OUTCOMES = Set.of("clean", "changed", "failed", "interrupted");
+    // created_at is derived from key_details and shares its source write time.
+    private static final Map<String, String> LEGACY_COLUMN_BY_ACCOUNT_COLUMN = Map.of(
+            KeyByOwnerAndAccountAndServiceModel.COLUMN_KEY_DETAILS, KeyByOwnerAndServiceModel.COLUMN_KEY_DETAILS,
+            KeyByOwnerAndAccountAndServiceModel.COLUMN_CREATED_AT, KeyByOwnerAndServiceModel.COLUMN_KEY_DETAILS,
+            KeyByOwnerAndAccountAndServiceModel.COLUMN_KEY_STATUS, KeyByOwnerAndServiceModel.COLUMN_KEY_STATUS,
+            KeyByOwnerAndAccountAndServiceModel.COLUMN_EXPIRES_AT, KeyByOwnerAndServiceModel.COLUMN_EXPIRES_AT,
+            KeyByOwnerAndAccountAndServiceModel.COLUMN_DELETES_AT, KeyByOwnerAndServiceModel.COLUMN_DELETES_AT);
 
     private final MultiTenantApiKeysMigrationDao dao;
     private final RowUpdateLockDao rowUpdateLockDao;
@@ -231,11 +238,11 @@ public class MultiTenantApiKeysMigrationTask {
         var accountKeyModel = accountKeyConverter.voToModel(accountKey);
         var storedAccountKey = dao.findAccountKey(accountKeyModel);
         var changed = false;
-        if (storedAccountKey.isEmpty() || !accountKeyMatches(storedAccountKey.get().model(), accountKey)) {
+        if (storedAccountKey.isEmpty() || !accountKeyMatches(storedAccountKey.get(), accountKey, legacyRow)) {
             dao.copyAccountKeyPerColumn(accountKeyModel, legacyRow);
             changed = true;
             var writtenAccountKey = dao.findAccountKey(accountKeyModel);
-            if (writtenAccountKey.isEmpty() || !accountKeyMatches(writtenAccountKey.get().model(), accountKey)) {
+            if (writtenAccountKey.isEmpty() || !accountKeyMatches(writtenAccountKey.get(), accountKey, legacyRow)) {
                 recordKeyRetry(accountKeyModel, "Account-index copy verification failed", scanResult);
                 return;
             }
@@ -253,9 +260,20 @@ public class MultiTenantApiKeysMigrationTask {
         recordKeyResult(scanResult, changed ? "copied" : "already_copied", changed);
     }
 
-    private boolean accountKeyMatches(KeyByOwnerAndAccountAndServiceModel storedAccountKey,
-            KeyByOwnerAndAccountAndServiceVo accountKey) {
-        return accountKeyConverter.modelToVo(storedAccountKey).equals(accountKey);
+    private boolean accountKeyMatches(RowWithWriteTimes<KeyByOwnerAndAccountAndServiceModel> storedAccountKey,
+            KeyByOwnerAndAccountAndServiceVo accountKey, RowWithWriteTimes<KeyByOwnerAndServiceModel> legacyRow) {
+        if (!accountKeyConverter.modelToVo(storedAccountKey.model()).equals(accountKey)) {
+            return false;
+        }
+        for (var columns : LEGACY_COLUMN_BY_ACCOUNT_COLUMN.entrySet()) {
+            var legacyWriteTimeMicros = legacyRow.columnWriteTimes().get(columns.getValue());
+            var accountWriteTimeMicros = storedAccountKey.columnWriteTimes().get(columns.getKey());
+            if (legacyWriteTimeMicros != null
+                    && (accountWriteTimeMicros == null || accountWriteTimeMicros < legacyWriteTimeMicros)) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private void copyOwnerStatus(RowWithWriteTimes<KeyByOwnerAndServiceModel> legacyRow, String ncaId, ScanResult scanResult,

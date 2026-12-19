@@ -143,9 +143,10 @@ class MultiTenantApiKeysMigrationTaskTest {
     void disabledTaskDoesNotScan() {
         migrationProperties.setEnabled(false);
 
-        task.runMigration();
+        task.run();
 
         verifyNoInteractions(dao);
+        verify(rowUpdateLockDao).isCompleted(anyString(), anyString());
     }
 
     @Test

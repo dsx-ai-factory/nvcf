@@ -213,6 +213,39 @@ class MultiTenantApiKeysMigrationIntegrationTest {
     }
 
     @Test
+    void matchingStatusValuesAdvanceWriteTimeAndRejectAnOlderDelayedUpdate() {
+        var source = source().toBuilder().ncaId(savedNcaId).ncaIdInDetails(savedNcaId)
+                .createdAt(Instant.parse("2023-10-03T08:25:24.123Z")).keyStatus(KeyStatus.ACTIVE).build();
+        seed(source, true);
+        var accountKey = accountModel(source);
+        dao.insertAccountKeyAt(accountKey, timestamp);
+        session.execute("UPDATE keys_by_owner_and_service USING TIMESTAMP ? SET key_status=? "
+                        + "WHERE owner_type=? AND owner_id=? AND issuer_service_id=? AND key_id=?",
+                timestamp + 100, KeyStatus.ACTIVE.name(), source.getOwnerType().name(), source.getOwnerId(),
+                source.getIssuerServiceId(), source.getKeyId());
+        assertThat(account(source)).isEqualTo(target(source));
+        assertThat(dao.findAccountKey(accountKey).orElseThrow().columnWriteTimes())
+                .containsEntry(KeyByOwnerAndAccountAndServiceModel.COLUMN_KEY_STATUS, timestamp);
+        var task = task(dao);
+
+        task.runMigration(() -> { });
+
+        assertThat(dao.findAccountKey(accountKey).orElseThrow().columnWriteTimes())
+                .containsEntry(KeyByOwnerAndAccountAndServiceModel.COLUMN_KEY_STATUS, timestamp + 100);
+        assertThat(markerPresent()).isFalse();
+        session.execute("UPDATE keys_by_owner_and_account_and_service USING TIMESTAMP ? SET key_status=? "
+                        + "WHERE nca_id=? AND owner_type=? AND owner_id=? AND issuer_service_id=? AND key_id=?",
+                timestamp + 50, KeyStatus.SUSPENDED.name(), accountKey.getNcaId(),
+                accountKey.getOwnerType().name(), accountKey.getOwnerId(),
+                accountKey.getIssuerServiceId(), accountKey.getKeyId());
+        assertThat(account(source).getKeyStatus()).isEqualTo(KeyStatus.ACTIVE);
+
+        task.runMigration(() -> { });
+
+        assertThat(markerPresent()).isTrue();
+    }
+
+    @Test
     void interruptedCopyBetweenColumnTimesConvergesOnRetry() {
         var source = source();
         seed(source, false);
