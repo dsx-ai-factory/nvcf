@@ -28,6 +28,7 @@ import (
 	"github.com/stretchr/testify/require"
 	authorizationv1 "k8s.io/api/authorization/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
+	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
@@ -124,4 +125,34 @@ func TestEnsureNamespaceAccess_FailsWhenAccessReviewErrors(t *testing.T) {
 func TestEnsureNamespaceAccess_RejectsEmptyNamespace(t *testing.T) {
 	err := EnsureNamespaceAccess(context.Background(), fake.NewSimpleClientset(), "", nil)
 	require.Error(t, err)
+}
+
+// When another writer creates the binding between the read and the create,
+// its subjects are reconciled like any existing binding's: the requested
+// subjects are added and a stale one removed, instead of being taken as done.
+func TestEnsureNamespaceAccessReplacing_ReconcilesABindingCreatedFirstByAnotherWriter(t *testing.T) {
+	ctx := context.Background()
+	operator := rbacv1.Subject{Kind: rbacv1.ServiceAccountKind, Namespace: "nvca-operator", Name: "nvca-operator"}
+	agent := AgentSubject("new-system")
+	earlier := AgentSubject("old-system")
+	c := fake.NewSimpleClientset()
+	accessAfter(c, 0)
+	c.PrependReactor("create", "rolebindings", func(k8stesting.Action) (bool, runtime.Object, error) {
+		theirs := &rbacv1.RoleBinding{
+			ObjectMeta: metav1.ObjectMeta{Name: NamespacedRoleBindingName, Namespace: "nvca-system"},
+			RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: NamespacedRoleName},
+			Subjects:   []rbacv1.Subject{earlier, operator},
+		}
+		if err := c.Tracker().Add(theirs); err != nil {
+			return true, nil, err
+		}
+		return true, nil, k8serrors.NewAlreadyExists(rbacv1.Resource("rolebindings"), NamespacedRoleBindingName)
+	})
+	stale := func(s rbacv1.Subject) bool { return s.Name == agent.Name && s.Namespace != agent.Namespace }
+
+	require.NoError(t, EnsureNamespaceAccessReplacing(ctx, c, "nvca-system", []rbacv1.Subject{agent, operator}, stale))
+
+	rb, err := c.RbacV1().RoleBindings("nvca-system").Get(ctx, NamespacedRoleBindingName, metav1.GetOptions{})
+	require.NoError(t, err)
+	assert.ElementsMatch(t, []rbacv1.Subject{agent, operator}, rb.Subjects)
 }

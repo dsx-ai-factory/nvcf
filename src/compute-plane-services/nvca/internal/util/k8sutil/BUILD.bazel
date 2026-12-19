@@ -51,6 +51,7 @@ go_library(
         "//src/compute-plane-services/nvca/vendor/k8s.io/apimachinery/pkg/util/wait",
         "//src/compute-plane-services/nvca/vendor/k8s.io/client-go/kubernetes",
         "//src/compute-plane-services/nvca/vendor/k8s.io/client-go/kubernetes/scheme",
+        "//src/compute-plane-services/nvca/vendor/k8s.io/client-go/kubernetes/typed/rbac/v1:rbac",
         "//src/compute-plane-services/nvca/vendor/sigs.k8s.io/controller-runtime/pkg/cache",
         "//src/compute-plane-services/nvca/vendor/sigs.k8s.io/controller-runtime/pkg/client",
         "//src/compute-plane-services/nvca/vendor/sigs.k8s.io/controller-runtime/pkg/controller/controllerutil",

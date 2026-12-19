@@ -320,28 +320,33 @@ func (bc *BackendK8sCache) planRequestsAccess(ctx context.Context, nb *nvidiaiov
 	if err != nil {
 		return pendingRequestsAccess{}, false, fmt.Errorf("get RoleBinding %s/%s: %w", namespace, k8sutil.NamespacedRoleBindingName, err)
 	}
+	var p pendingRequestsAccess
 	if v, ok := rb.Annotations[pendingRequestsAccessAnnotation]; ok {
-		var p pendingRequestsAccess
 		if err := json.Unmarshal([]byte(v), &p); err != nil {
 			return pendingRequestsAccess{}, true, fmt.Errorf("read %s on RoleBinding %s/%s: %w", pendingRequestsAccessAnnotation,
 				namespace, k8sutil.NamespacedRoleBindingName, err)
 		}
-		return p, true, nil
+		if p.Created {
+			return p, true, nil
+		}
 	}
+	// Extend the record, kept from an earlier attempt or new, with what this
+	// grant changes now, which differs from what it recorded when the system
+	// namespace changed in between. The binding's other subjects are access
+	// that existed before the setup.
 	operator, err := bc.operatorSubject(ctx)
 	if err != nil {
 		return pendingRequestsAccess{}, true, err
 	}
 	agent := k8sutil.AgentSubject(getSystemNamespace(nb))
-	var p pendingRequestsAccess
 	for _, s := range []rbacv1.Subject{agent, operator} {
-		if !slices.Contains(rb.Subjects, s) {
+		if !slices.Contains(rb.Subjects, s) && !slices.Contains(p.Added, s) {
 			p.Added = append(p.Added, s)
 		}
 	}
 	stale := staleAgentOf(agent)
 	for _, s := range rb.Subjects {
-		if stale(s) && s != operator {
+		if stale(s) && s != operator && !slices.Contains(p.Added, s) && !slices.Contains(p.Removed, s) {
 			p.Removed = append(p.Removed, s)
 		}
 	}
@@ -406,6 +411,18 @@ func (bc *BackendK8sCache) recordPendingRequestsAccess(ctx context.Context, name
 // setup added: it deletes a binding the setup created, or removes the
 // subjects it added, keeping the others.
 func (bc *BackendK8sCache) rollBackRequestsAccess(ctx context.Context, namespace string) error {
+	// A conflict means the binding changed after it was read, or was
+	// replaced: read it again and decide from its own record.
+	var err error
+	for range 3 {
+		if err = bc.rollBackRequestsAccessOnce(ctx, namespace); !k8serr.IsConflict(err) {
+			return err
+		}
+	}
+	return err
+}
+
+func (bc *BackendK8sCache) rollBackRequestsAccessOnce(ctx context.Context, namespace string) error {
 	rbs := bc.clients.K8s.RbacV1().RoleBindings(namespace)
 	rb, err := rbs.Get(ctx, k8sutil.NamespacedRoleBindingName, metav1.GetOptions{})
 	if k8serr.IsNotFound(err) {
@@ -424,11 +441,16 @@ func (bc *BackendK8sCache) rollBackRequestsAccess(ctx context.Context, namespace
 			k8sutil.NamespacedRoleBindingName, err)
 	}
 	if pending.Created {
-		if err := rbs.Delete(ctx, k8sutil.NamespacedRoleBindingName, metav1.DeleteOptions{}); err != nil && !k8serr.IsNotFound(err) {
+		// Delete only the binding that was read, never one that replaced it.
+		err := rbs.Delete(ctx, k8sutil.NamespacedRoleBindingName, metav1.DeleteOptions{
+			Preconditions: &metav1.Preconditions{UID: &rb.UID, ResourceVersion: &rb.ResourceVersion}})
+		if err != nil && !k8serr.IsNotFound(err) {
 			return fmt.Errorf("delete RoleBinding %s/%s: %w", namespace, k8sutil.NamespacedRoleBindingName, err)
 		}
 		return nil
 	}
+	// A binding that existed before the setup stays, even with no subjects
+	// left.
 	rb.Subjects = slices.DeleteFunc(rb.Subjects, func(s rbacv1.Subject) bool { return slices.Contains(pending.Added, s) })
 	for _, s := range pending.Removed {
 		if !slices.Contains(rb.Subjects, s) {
@@ -436,12 +458,6 @@ func (bc *BackendK8sCache) rollBackRequestsAccess(ctx context.Context, namespace
 		}
 	}
 	delete(rb.Annotations, pendingRequestsAccessAnnotation)
-	if len(rb.Subjects) == 0 {
-		if err := rbs.Delete(ctx, k8sutil.NamespacedRoleBindingName, metav1.DeleteOptions{}); err != nil && !k8serr.IsNotFound(err) {
-			return fmt.Errorf("delete RoleBinding %s/%s: %w", namespace, k8sutil.NamespacedRoleBindingName, err)
-		}
-		return nil
-	}
 	if _, err := rbs.Update(ctx, rb, metav1.UpdateOptions{}); err != nil {
 		return fmt.Errorf("update RoleBinding %s/%s: %w", namespace, k8sutil.NamespacedRoleBindingName, err)
 	}
@@ -450,6 +466,29 @@ func (bc *BackendK8sCache) rollBackRequestsAccess(ctx context.Context, namespace
 
 func (bc *BackendK8sCache) setupRequestsNamespace(ctx context.Context, nb *nvidiaiov1.NVCFBackend,
 	requestsNamespace string) (retErr error) {
+	// The grant below must not outlive a requests namespace the operator could
+	// not prepare. What this setup changes is recorded on the binding, so a
+	// retry after a transient failure still knows it. When any step fails for
+	// good, on this attempt or a retry, the setup removes a binding it
+	// created, or the subjects it added to an existing one, and restores an
+	// earlier agent it replaced. A successful setup clears the record. Access
+	// that existed before the setup is kept. Settling is part of the result:
+	// if it fails, so does the setup, and the record stays for the retry.
+	defer func() {
+		if retErr != nil && k8sutil.IsTransientK8sError(retErr) {
+			return
+		}
+		settleCtx := context.WithoutCancel(ctx)
+		if retErr == nil {
+			if err := bc.recordPendingRequestsAccess(settleCtx, requestsNamespace, ""); err != nil {
+				retErr = fmt.Errorf("accept access to requests namespace %s: %w", requestsNamespace, err)
+			}
+			return
+		}
+		if err := bc.rollBackRequestsAccess(settleCtx, requestsNamespace); err != nil {
+			retErr = fmt.Errorf("%v; roll back access to requests namespace %s: %w", retErr, requestsNamespace, err)
+		}
+	}()
 	labels := map[string]string{
 		// This namespace will be reconciled by the ICMSRequest controller in NVCA
 		// so must be managed by it.
@@ -486,27 +525,6 @@ func (bc *BackendK8sCache) setupRequestsNamespace(ctx context.Context, nb *nvidi
 		return fmt.Errorf("failed to setup namespace %v: %w", reqNSObj.Name, err)
 	}
 
-	// The grant below must not outlive a requests namespace the operator could
-	// not prepare. What this setup changes is recorded on the binding, so a
-	// retry after a transient failure still knows it: when a step fails for
-	// good, including the grant itself, the setup removes a binding it created,
-	// or the subjects it added to an existing one, and restores an earlier
-	// agent it replaced. A successful setup clears the record. Access that
-	// existed before the setup is kept.
-	defer func() {
-		if retErr != nil && k8sutil.IsTransientK8sError(retErr) {
-			return
-		}
-		var err error
-		if retErr == nil {
-			err = bc.recordPendingRequestsAccess(context.WithoutCancel(ctx), requestsNamespace, "")
-		} else {
-			err = bc.rollBackRequestsAccess(context.WithoutCancel(ctx), requestsNamespace)
-		}
-		if err != nil {
-			core.GetLogger(ctx).WithError(err).Errorf("settle access to requests namespace %s", requestsNamespace)
-		}
-	}()
 	pending, exists, err := bc.planRequestsAccess(ctx, nb, requestsNamespace)
 	if err != nil {
 		return err
@@ -1013,17 +1031,17 @@ func (bc *BackendK8sCache) setupOTELConfigSecret(ctx context.Context, nb *nvidia
 	return bc.createOrUpdateSecret(ctx, s)
 }
 
-// agentHasNamespaceProvisioning reports whether the agent's current
-// ClusterRole grants namespace provisioning in full.
-func (bc *BackendK8sCache) agentHasNamespaceProvisioning(ctx context.Context) (bool, error) {
+// agentNamespaceProvisioning returns the namespace provisioning permissions
+// the agent's current ClusterRole grants, in full or in part.
+func (bc *BackendK8sCache) agentNamespaceProvisioning(ctx context.Context) ([]rbacv1.PolicyRule, error) {
 	cr, err := bc.clients.K8s.RbacV1().ClusterRoles().Get(ctx, nvcaoptypes.NVCAModuleName, metav1.GetOptions{})
 	if k8serr.IsNotFound(err) {
-		return false, nil
+		return nil, nil
 	}
 	if err != nil {
-		return false, fmt.Errorf("get agent ClusterRole: %w", err)
+		return nil, fmt.Errorf("get agent ClusterRole: %w", err)
 	}
-	return hasNamespaceProvisioning(cr.Rules), nil
+	return provisioningRulesOf(cr.Rules), nil
 }
 
 func (bc *BackendK8sCache) setupNVCARBAC(ctx context.Context, nb *nvidiaiov1.NVCFBackend) error {
@@ -1075,11 +1093,11 @@ func (bc *BackendK8sCache) setupNVCARBAC(ctx context.Context, nb *nvidiaiov1.NVC
 		// as it is rather than withdraw or grant it on a transient error. The
 		// periodic check retries.
 		log.WithError(guardErr).Debug("Namespace guard check failed transiently; keeping current namespace provisioning")
-		if keep, err := bc.agentHasNamespaceProvisioning(ctx); err != nil {
+		live, err := bc.agentNamespaceProvisioning(ctx)
+		if err != nil {
 			return err
-		} else if keep {
-			cr.Rules = append(cr.Rules, namespaceProvisioningRules()...)
 		}
+		cr.Rules = append(cr.Rules, live...)
 		guardErr = nil
 	default:
 		log.WithError(guardErr).Error("Namespace guard policy is not in place; " +

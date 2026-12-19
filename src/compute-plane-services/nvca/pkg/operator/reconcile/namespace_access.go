@@ -201,8 +201,10 @@ func fullnameWithSuffix(fullname, suffix string) string {
 // namespace it mirrors Secrets from, which the chart, the NVCFBackend, or the
 // cluster configuration may name. The agent already reads the operator
 // namespace and its own system namespace. Elsewhere the operator binds the
-// chart's Secret-read ClusterRole for the agent there, and removes that
-// binding from any other namespace, so it follows the mirror source.
+// chart's Secret-read ClusterRole for the agent there. When the source
+// changes, the binding in the source the running agent was configured with
+// stays until a rollout applies the new one, so the agent never loses the
+// source it reads. Only bindings this operator created are removed.
 func (bc *BackendK8sCache) ensureAgentMirrorAccess(ctx context.Context, nb *nvidiaiov1.NVCFBackend) error {
 	cfg, err := bc.getEffectiveAgentConfig(ctx, nb)
 	if err != nil {
@@ -214,7 +216,17 @@ func (bc *BackendK8sCache) ensureAgentMirrorAccess(ctx context.Context, nb *nvid
 		return fmt.Errorf("%w: NVCFBackend %s/%s", errReservedMirrorNamespace, nb.Namespace, nb.Name)
 	}
 	systemNS := getSystemNamespace(nb)
-	wanted := enabled && source != bc.operatorNamespace && source != systemNS
+	needsBinding := func(ns string) bool { return ns != "kube-system" && ns != bc.operatorNamespace && ns != systemNS }
+	wanted := enabled && needsBinding(source)
+	applied := nb.Status.AgentConfig.DeploymentConfig //nolint:staticcheck
+	keep := sets.New[string]()
+	if wanted {
+		keep.Insert(source)
+	}
+	if applied.SecretMirrorSourceNamespace != "" && applied.SecretMirrorLabelSelector != "" &&
+		needsBinding(applied.SecretMirrorSourceNamespace) {
+		keep.Insert(applied.SecretMirrorSourceNamespace)
+	}
 	fullname := bc.chartFullname
 	if fullname == "" {
 		fullname = os.Getenv(DeploymentNameEnvVar)
@@ -229,6 +241,9 @@ func (bc *BackendK8sCache) ensureAgentMirrorAccess(ctx context.Context, nb *nvid
 	name := fullnameWithSuffix(fullname, "agent-mirror")
 	roleRef := rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: fullnameWithSuffix(fullname, "agent-mirror-read")}
 	subjects := []rbacv1.Subject{k8sutil.AgentSubject(systemNS)}
+	managed := func(rb *rbacv1.RoleBinding) bool {
+		return rb.Labels[ManagedbyLabelKey] == NVCAOperatorName && rb.RoleRef == roleRef
+	}
 
 	all, err := bc.clients.K8s.RbacV1().RoleBindings("").List(ctx,
 		metav1.ListOptions{FieldSelector: fields.OneTermEqualSelector("metadata.name", name).String()})
@@ -236,40 +251,47 @@ func (bc *BackendK8sCache) ensureAgentMirrorAccess(ctx context.Context, nb *nvid
 		return fmt.Errorf("list Secret mirror RoleBindings: %w", err)
 	}
 	var existing *rbacv1.RoleBinding
+	var stale []*rbacv1.RoleBinding
 	for i := range all.Items {
 		rb := &all.Items[i]
-		if rb.Name != name {
-			continue
-		}
-		if wanted && rb.Namespace == source && rb.RoleRef == roleRef {
+		switch {
+		case rb.Name != name:
+		case wanted && rb.Namespace == source:
 			existing = rb
-			continue
+		case managed(rb) && !keep.Has(rb.Namespace):
+			stale = append(stale, rb)
 		}
-		if err := bc.clients.K8s.RbacV1().RoleBindings(rb.Namespace).Delete(ctx, name, metav1.DeleteOptions{}); err != nil &&
-			!k8serrors.IsNotFound(err) {
+	}
+	// Grant the new source before removing any other, so a failure here
+	// leaves the agent's current access in place.
+	if wanted {
+		bindings := bc.clients.K8s.RbacV1().RoleBindings(source)
+		switch {
+		case existing == nil:
+			_, err := bindings.Create(ctx, &rbacv1.RoleBinding{
+				ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: source,
+					Labels: map[string]string{ManagedbyLabelKey: NVCAOperatorName}},
+				RoleRef:  roleRef,
+				Subjects: subjects,
+			}, metav1.CreateOptions{})
+			if err != nil && !k8serrors.IsAlreadyExists(err) {
+				return fmt.Errorf("create RoleBinding %s/%s: %w", source, name, err)
+			}
+		case !managed(existing):
+			return fmt.Errorf("RoleBinding %s/%s exists and is not managed by %s; remove or rename it to mirror Secrets from %s",
+				source, name, NVCAOperatorName, source)
+		case !reflect.DeepEqual(existing.Subjects, subjects):
+			existing.Subjects = subjects
+			if _, err := bindings.Update(ctx, existing, metav1.UpdateOptions{}); err != nil {
+				return fmt.Errorf("update RoleBinding %s/%s: %w", source, name, err)
+			}
+		}
+	}
+	for _, rb := range stale {
+		err := bc.clients.K8s.RbacV1().RoleBindings(rb.Namespace).Delete(ctx, name, metav1.DeleteOptions{
+			Preconditions: &metav1.Preconditions{UID: &rb.UID, ResourceVersion: &rb.ResourceVersion}})
+		if err != nil && !k8serrors.IsNotFound(err) {
 			return fmt.Errorf("delete RoleBinding %s/%s: %w", rb.Namespace, name, err)
-		}
-	}
-	if !wanted {
-		return nil
-	}
-	bindings := bc.clients.K8s.RbacV1().RoleBindings(source)
-	if existing == nil {
-		_, err := bindings.Create(ctx, &rbacv1.RoleBinding{
-			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: source,
-				Labels: map[string]string{ManagedbyLabelKey: NVCAOperatorName}},
-			RoleRef:  roleRef,
-			Subjects: subjects,
-		}, metav1.CreateOptions{})
-		if err != nil && !k8serrors.IsAlreadyExists(err) {
-			return fmt.Errorf("create RoleBinding %s/%s: %w", source, name, err)
-		}
-		return nil
-	}
-	if !reflect.DeepEqual(existing.Subjects, subjects) {
-		existing.Subjects = subjects
-		if _, err := bindings.Update(ctx, existing, metav1.UpdateOptions{}); err != nil {
-			return fmt.Errorf("update RoleBinding %s/%s: %w", source, name, err)
 		}
 	}
 	return nil
@@ -497,47 +519,137 @@ func hasLegacyAgentGrants(rules []rbacv1.PolicyRule) bool {
 	return false
 }
 
-// provisioningFamily reports which of namespaceProvisioningRules' three rule
-// families a rule grants: namespace writes, RoleBinding creation, or binding
-// the nvca-namespaced ClusterRole. The agent's other rules only read
-// namespaces and RoleBindings, so write verbs tell the families apart.
-func provisioningFamily(r rbacv1.PolicyRule) (namespaceWrite, bindingCreate, bindRole bool) {
-	namespaceWrite = slices.Contains(r.APIGroups, "") && slices.Contains(r.Resources, "namespaces") &&
-		slices.ContainsFunc(r.Verbs, func(v string) bool { return v == "create" || v == "update" || v == "patch" || v == "delete" })
-	bindingCreate = slices.Contains(r.APIGroups, rbacv1.GroupName) && slices.Contains(r.Resources, "rolebindings") &&
-		slices.Contains(r.Verbs, "create")
-	bindRole = slices.Contains(r.Verbs, "bind") && slices.Contains(r.ResourceNames, k8sutil.NamespacedRoleName)
-	return namespaceWrite, bindingCreate, bindRole
+// provisioningGrant is one of the permissions namespaceProvisioningRules
+// grant: verbs on a resource, limited to one name where name is set.
+type provisioningGrant struct {
+	group, resource, name string
+	verbs                 []string
 }
 
-// hasNamespaceProvisioning reports whether every provisioning rule family is
-// granted in full, so a role missing any of them is repaired.
-func hasNamespaceProvisioning(rules []rbacv1.PolicyRule) bool {
-	var nsWrite, rbCreate, bind bool
-	for _, r := range rules {
-		a, b, c := provisioningFamily(r)
-		if a && slices.Contains(r.Verbs, "create") && slices.Contains(r.Verbs, "update") &&
-			slices.Contains(r.Verbs, "patch") && slices.Contains(r.Verbs, "delete") {
-			nsWrite = true
+var provisioningGrants = []provisioningGrant{
+	{group: "", resource: "namespaces", verbs: []string{"create", "update", "patch", "delete"}},
+	{group: rbacv1.GroupName, resource: "rolebindings", verbs: []string{"create"}},
+	{group: rbacv1.GroupName, resource: "clusterroles", name: k8sutil.NamespacedRoleName, verbs: []string{"bind"}},
+}
+
+// provisioningVerbs returns the verbs of a provisioning grant that apply to a
+// resource in a group, for a rule limited to names (nil: unlimited). Binding
+// counts only for the nvca-namespaced ClusterRole by name, as a broader bind
+// is not a provisioning grant.
+func provisioningVerbs(group, resource string, names []string) []string {
+	for _, g := range provisioningGrants {
+		if g.group != group || g.resource != resource {
+			continue
 		}
-		rbCreate = rbCreate || b
-		bind = bind || c
+		if g.name != "" && !slices.Equal(names, []string{g.name}) {
+			return nil
+		}
+		return g.verbs
 	}
-	return nsWrite && rbCreate && bind
+	return nil
 }
 
-// hasAnyNamespaceProvisioning reports whether any provisioning rule family is
-// granted, even in part, so a role keeping any of them loses it while the
-// guard is missing.
+// splitProvisioning splits a rule into the part that grants namespace
+// provisioning and the rest, which together grant what the rule did. A rule
+// that grants no provisioning comes back whole in rest.
+func splitProvisioning(r rbacv1.PolicyRule) (prov, rest []rbacv1.PolicyRule) {
+	type part struct {
+		group, resource string
+		names           []string
+	}
+	var parts []part
+	touches := false
+	for _, g := range r.APIGroups {
+		for _, res := range r.Resources {
+			nameSets := [][]string{r.ResourceNames}
+			if g == rbacv1.GroupName && res == "clusterroles" && len(r.ResourceNames) > 1 {
+				nameSets = nil
+				for _, n := range r.ResourceNames {
+					nameSets = append(nameSets, []string{n})
+				}
+			}
+			for _, names := range nameSets {
+				parts = append(parts, part{g, res, names})
+				if slices.ContainsFunc(r.Verbs, func(v string) bool { return slices.Contains(provisioningVerbs(g, res, names), v) }) {
+					touches = true
+				}
+			}
+		}
+	}
+	if !touches || len(r.NonResourceURLs) > 0 {
+		return nil, []rbacv1.PolicyRule{r}
+	}
+	for _, p := range parts {
+		pv := provisioningVerbs(p.group, p.resource, p.names)
+		var provVerbs, restVerbs []string
+		for _, v := range r.Verbs {
+			if slices.Contains(pv, v) {
+				provVerbs = append(provVerbs, v)
+			} else {
+				restVerbs = append(restVerbs, v)
+			}
+		}
+		rule := func(verbs []string) rbacv1.PolicyRule {
+			return rbacv1.PolicyRule{APIGroups: []string{p.group}, Resources: []string{p.resource},
+				ResourceNames: slices.Clone(p.names), Verbs: verbs}
+		}
+		if len(provVerbs) > 0 {
+			prov = append(prov, rule(provVerbs))
+		}
+		if len(restVerbs) > 0 {
+			rest = append(rest, rule(restVerbs))
+		}
+	}
+	return prov, rest
+}
+
+// provisioningRulesOf returns the provisioning parts of rules.
+func provisioningRulesOf(rules []rbacv1.PolicyRule) []rbacv1.PolicyRule {
+	var out []rbacv1.PolicyRule
+	for _, r := range rules {
+		prov, _ := splitProvisioning(r)
+		out = append(out, prov...)
+	}
+	return out
+}
+
+// hasNamespaceProvisioning reports whether every provisioning grant is
+// present in full, so a role missing any part of one is repaired.
+func hasNamespaceProvisioning(rules []rbacv1.PolicyRule) bool {
+	prov := provisioningRulesOf(rules)
+	for _, g := range provisioningGrants {
+		for _, v := range g.verbs {
+			granted := slices.ContainsFunc(prov, func(r rbacv1.PolicyRule) bool {
+				want := []string(nil)
+				if g.name != "" {
+					want = []string{g.name}
+				}
+				return r.APIGroups[0] == g.group && r.Resources[0] == g.resource &&
+					slices.Equal(r.ResourceNames, want) && slices.Contains(r.Verbs, v)
+			})
+			if !granted {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// hasAnyNamespaceProvisioning reports whether any provisioning permission is
+// granted, even in part, so a role keeping any of it loses it while the guard
+// is missing.
 func hasAnyNamespaceProvisioning(rules []rbacv1.PolicyRule) bool {
-	return slices.ContainsFunc(rules, isProvisioningRule)
+	return len(provisioningRulesOf(rules)) > 0
 }
 
-func isProvisioningRule(r rbacv1.PolicyRule) bool {
-	a, b, c := provisioningFamily(r)
-	return a || b || c
-}
-
+// withoutNamespaceProvisioning removes the provisioning permissions from
+// rules and keeps everything else they grant, splitting a rule that mixes
+// both.
 func withoutNamespaceProvisioning(rules []rbacv1.PolicyRule) []rbacv1.PolicyRule {
-	return slices.DeleteFunc(slices.Clone(rules), isProvisioningRule)
+	var out []rbacv1.PolicyRule
+	for _, r := range rules {
+		_, rest := splitProvisioning(r)
+		out = append(out, rest...)
+	}
+	return out
 }

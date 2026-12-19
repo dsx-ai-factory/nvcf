@@ -60,6 +60,40 @@ func TestNamespaceProvisioningFamilies(t *testing.T) {
 		assert.True(t, hasAnyNamespaceProvisioning(partial))
 		assert.Equal(t, base, withoutNamespaceProvisioning(partial))
 	}
+
+	// bind counts only on the ClusterRole: the same rule on a namespaced Role,
+	// or outside the RBAC group, leaves the role incomplete.
+	for name, bind := range map[string]rbacv1.PolicyRule{
+		"on a Role": {APIGroups: []string{rbacv1.GroupName}, Resources: []string{"roles"},
+			ResourceNames: []string{k8sutil.NamespacedRoleName}, Verbs: []string{"bind"}},
+		"outside the RBAC group": {APIGroups: []string{""}, Resources: []string{"clusterroles"},
+			ResourceNames: []string{k8sutil.NamespacedRoleName}, Verbs: []string{"bind"}},
+	} {
+		t.Run("bind "+name, func(t *testing.T) {
+			rules := append(append(append([]rbacv1.PolicyRule{}, base...), full[:2]...), bind)
+			assert.False(t, hasNamespaceProvisioning(rules))
+		})
+	}
+
+	// Withdrawing a rule that mixes provisioning with other access keeps the
+	// other access.
+	mixed := []rbacv1.PolicyRule{
+		{APIGroups: []string{""}, Resources: []string{"namespaces"}, Verbs: []string{"get", "patch"}},
+		{APIGroups: []string{rbacv1.GroupName}, Resources: []string{"clusterroles"},
+			ResourceNames: []string{k8sutil.NamespacedRoleName, "view"}, Verbs: []string{"bind", "get"}},
+	}
+	assert.Equal(t, []rbacv1.PolicyRule{
+		{APIGroups: []string{""}, Resources: []string{"namespaces"}, Verbs: []string{"get"}},
+		{APIGroups: []string{rbacv1.GroupName}, Resources: []string{"clusterroles"},
+			ResourceNames: []string{k8sutil.NamespacedRoleName}, Verbs: []string{"get"}},
+		{APIGroups: []string{rbacv1.GroupName}, Resources: []string{"clusterroles"},
+			ResourceNames: []string{"view"}, Verbs: []string{"bind", "get"}},
+	}, withoutNamespaceProvisioning(mixed))
+	assert.Equal(t, []rbacv1.PolicyRule{
+		{APIGroups: []string{""}, Resources: []string{"namespaces"}, Verbs: []string{"patch"}},
+		{APIGroups: []string{rbacv1.GroupName}, Resources: []string{"clusterroles"},
+			ResourceNames: []string{k8sutil.NamespacedRoleName}, Verbs: []string{"bind"}},
+	}, provisioningRulesOf(mixed))
 }
 
 func provisionedAgentRole(rules ...rbacv1.PolicyRule) *rbacv1.ClusterRole {
@@ -85,33 +119,40 @@ func TestReconcileNamespaceGuardRepairsPartialProvisioning(t *testing.T) {
 func TestReconcileNamespaceGuardWithdrawsBeforeBootstrap(t *testing.T) {
 	ctx := newTestContext()
 	bc, clientset := newGuardCache(t, provisionedAgentRole(namespaceProvisioningRules()...))
+	bootstrapped, withdrawnFirst := false, false
 	clientset.PrependReactor("get", "namespaces", func(a k8stesting.Action) (bool, runtime.Object, error) {
+		// The bootstrap starts here: provisioning must be gone already.
+		bootstrapped = true
+		obj, err := clientset.Tracker().Get(rbacv1.SchemeGroupVersion.WithResource("clusterroles"), "", nvcaoptypes.NVCAModuleName)
+		withdrawnFirst = err == nil && !hasAnyNamespaceProvisioning(obj.(*rbacv1.ClusterRole).Rules)
 		return true, nil, k8serrors.NewForbidden(corev1.Resource("namespaces"), "nvca-system", fmt.Errorf("denied"))
 	})
 	require.Error(t, bc.reconcileNamespaceGuard(ctx, k8sBackend()))
+	assert.True(t, bootstrapped, "the bootstrap must still run after the withdrawal")
+	assert.True(t, withdrawnFirst, "provisioning must be withdrawn before the bootstrap")
 	rules := agentClusterRole(t, clientset).Rules
 	assert.False(t, hasAnyNamespaceProvisioning(rules), "provisioning kept after a failed bootstrap: %v", rules)
 	assert.Len(t, rules, 1, "the agent's other rules must stay")
 }
 
 // A transient error reading the guard during a rollout keeps the agent's
-// provisioning as it is, granted or not.
+// provisioning permissions exactly as they are: full, partial, or none.
 func TestSetupNVCARBACKeepsProvisioningOnTransientGuardError(t *testing.T) {
-	for _, had := range []bool{true, false} {
-		t.Run(fmt.Sprintf("had provisioning %v", had), func(t *testing.T) {
+	full := namespaceProvisioningRules()
+	for name, live := range map[string][]rbacv1.PolicyRule{
+		"full":                        full,
+		"none":                        nil,
+		"namespace writes only":       full[:1],
+		"part of the namespace verbs": {{APIGroups: []string{""}, Resources: []string{"namespaces"}, Verbs: []string{"patch"}}},
+	} {
+		t.Run(name, func(t *testing.T) {
 			ctx := newTestContext()
-			var role *rbacv1.ClusterRole
-			if had {
-				role = provisionedAgentRole(namespaceProvisioningRules()...)
-			} else {
-				role = provisionedAgentRole()
-			}
-			bc, clientset := newGuardCache(t, role)
+			bc, clientset := newGuardCache(t, provisionedAgentRole(live...))
 			clientset.PrependReactor("get", "validatingadmissionpolicies", func(k8stesting.Action) (bool, runtime.Object, error) {
 				return true, nil, k8serrors.NewServerTimeout(corev1.Resource("validatingadmissionpolicies"), "get", 1)
 			})
 			require.NoError(t, bc.setupNVCARBAC(ctx, k8sBackend()))
-			assert.Equal(t, had, hasNamespaceProvisioning(agentClusterRole(t, clientset).Rules))
+			assert.ElementsMatch(t, provisioningRulesOf(live), provisioningRulesOf(agentClusterRole(t, clientset).Rules))
 		})
 	}
 }
@@ -183,6 +224,15 @@ func TestSetupRequestsNamespaceRollsBackItsGrant(t *testing.T) {
 	// failIdentity makes the operator's identity lookup fail from its nth call
 	// within one setup, so the grant itself fails after the record is written.
 	failIdentity := 0
+	// prepare, when set, adds reactors to the clientset before any attempt;
+	// backend, when set, gives the NVCFBackend of each attempt; outcome, when
+	// set, checks each attempt's result instead of the default checks.
+	var prepare func(c *fake.Clientset)
+	var backend func(attempt int) *nvidiaiov1.NVCFBackend
+	var outcome func(t *testing.T, attempt int, err error)
+	reset := func(t *testing.T) {
+		t.Cleanup(func() { race, failIdentity, prepare, backend, outcome = nil, 0, nil, nil, nil })
+	}
 	run := func(t *testing.T, pre *rbacv1.RoleBinding, answers ...error) (*rbacv1.RoleBinding, error) {
 		t.Helper()
 		ctx := newTestContext()
@@ -217,9 +267,30 @@ func TestSetupRequestsNamespaceRollsBackItsGrant(t *testing.T) {
 			}
 			return false, nil, nil
 		})
-		for _, answer = range answers {
-			lookups = 0
-			_ = bc.setupRequestsNamespace(ctx, k8sBackend(), ns)
+		if prepare != nil {
+			prepare(c)
+		}
+		for i, a := range answers {
+			answer, lookups = a, 0
+			nb := k8sBackend()
+			if backend != nil {
+				nb = backend(i)
+			}
+			// Every attempt must end the way its injected failure says, so a
+			// case cannot pass by failing early for another reason.
+			err := bc.setupRequestsNamespace(ctx, nb, ns)
+			switch {
+			case outcome != nil:
+				outcome(t, i, err)
+			case failIdentity > 0:
+				require.ErrorContains(t, err, "look up operator identity", "attempt %d", i)
+				require.False(t, k8sutil.IsTransientK8sError(err))
+			case a == nil:
+				require.NoError(t, err, "attempt %d", i)
+			default:
+				require.ErrorContains(t, err, "ServiceAccount", "attempt %d", i)
+				require.Equal(t, k8sutil.IsTransientK8sError(a), k8sutil.IsTransientK8sError(err), "attempt %d: %v", i, err)
+			}
 		}
 		rb, err := c.RbacV1().RoleBindings(ns).Get(ctx, k8sutil.NamespacedRoleBindingName, metav1.GetOptions{})
 		return rb, err
@@ -273,14 +344,14 @@ func TestSetupRequestsNamespaceRollsBackItsGrant(t *testing.T) {
 	t.Run("a failed grant removes a binding it created", func(t *testing.T) {
 		// The second identity lookup is the grant's own, after the binding
 		// was created.
+		reset(t)
 		failIdentity = 2
-		t.Cleanup(func() { failIdentity = 0 })
 		_, err := run(t, nil, nil)
 		gone(t, err)
 	})
 	t.Run("a failed grant removes the subjects it added to an existing binding", func(t *testing.T) {
+		reset(t)
 		failIdentity = 2
-		t.Cleanup(func() { failIdentity = 0 })
 		rb, err := run(t, binding(other), nil)
 		require.NoError(t, err)
 		assert.Equal(t, []rbacv1.Subject{other}, rb.Subjects)
@@ -304,12 +375,116 @@ func TestSetupRequestsNamespaceRollsBackItsGrant(t *testing.T) {
 		assert.NotContains(t, rb.Annotations, pendingRequestsAccessAnnotation)
 	})
 	t.Run("a binding another actor creates during setup is restored on failure", func(t *testing.T) {
+		reset(t)
 		race = binding(other)
-		t.Cleanup(func() { race = nil })
 		rb, err := run(t, nil, forbidden)
 		require.NoError(t, err)
 		assert.Equal(t, []rbacv1.Subject{other}, rb.Subjects)
 		assert.NotContains(t, rb.Annotations, pendingRequestsAccessAnnotation)
+	})
+	t.Run("a retry for a changed system namespace records the new agent", func(t *testing.T) {
+		// The first attempt records its grant for the old agent and fails
+		// transiently; the system namespace changes before the retry, which
+		// fails for good. Neither agent may keep the grant.
+		reset(t)
+		backend = func(attempt int) *nvidiaiov1.NVCFBackend {
+			nb := k8sBackend()
+			if attempt == 0 {
+				nb.Spec.ClusterConfig.SystemNamespace = "old-system"
+			}
+			return nb
+		}
+		rb, err := run(t, binding(other), transient, forbidden)
+		require.NoError(t, err)
+		assert.Equal(t, []rbacv1.Subject{other}, rb.Subjects)
+	})
+	t.Run("an existing binding left with no subjects stays", func(t *testing.T) {
+		rb, err := run(t, binding(), forbidden)
+		require.NoError(t, err, "a binding that existed before the setup must not be deleted")
+		assert.Empty(t, rb.Subjects)
+		assert.NotContains(t, rb.Annotations, pendingRequestsAccessAnnotation)
+	})
+	t.Run("a rollback keeps a binding that replaced the one it read", func(t *testing.T) {
+		// Another actor replaces the binding while the rollback deletes it;
+		// the precondition fails and the replacement, which carries no
+		// record, is kept.
+		reset(t)
+		prepare = func(c *fake.Clientset) {
+			c.PrependReactor("delete", "rolebindings", func(a k8stesting.Action) (bool, runtime.Object, error) {
+				del := a.(k8stesting.DeleteActionImpl)
+				if del.DeleteOptions.Preconditions == nil || del.DeleteOptions.Preconditions.UID == nil {
+					return false, nil, nil
+				}
+				theirs := binding(other)
+				theirs.UID = "replacement"
+				if err := c.Tracker().Update(rbacv1.SchemeGroupVersion.WithResource("rolebindings"), theirs, ns); err != nil {
+					return true, nil, err
+				}
+				return true, nil, k8serrors.NewConflict(rbacv1.Resource("rolebindings"), theirs.Name, fmt.Errorf("precondition failed"))
+			})
+		}
+		rb, err := run(t, nil, forbidden)
+		require.NoError(t, err)
+		assert.Equal(t, []rbacv1.Subject{other}, rb.Subjects)
+	})
+	t.Run("a namespace failure on a retry rolls back the earlier grant", func(t *testing.T) {
+		// The first attempt grants and fails transiently; the retry fails for
+		// good before it reaches the grant, while preparing the namespace.
+		reset(t)
+		attempts := 0
+		prepare = func(c *fake.Clientset) {
+			c.PrependReactor("*", "namespaces", func(a k8stesting.Action) (bool, runtime.Object, error) {
+				if attempts == 0 || a.GetNamespace() != "" || a.(interface{ GetName() string }).GetName() != ns {
+					return false, nil, nil
+				}
+				return true, nil, k8serrors.NewForbidden(corev1.Resource("namespaces"), ns, fmt.Errorf("denied"))
+			})
+		}
+		outcome = func(t *testing.T, attempt int, err error) {
+			attempts++
+			if attempt == 0 {
+				require.True(t, k8sutil.IsTransientK8sError(err), "attempt 0: %v", err)
+				return
+			}
+			require.ErrorContains(t, err, "failed to get namespace")
+			require.False(t, k8sutil.IsTransientK8sError(err))
+		}
+		_, err := run(t, nil, transient, nil)
+		gone(t, err)
+	})
+	t.Run("a failure to clear the record fails the setup and keeps the record", func(t *testing.T) {
+		reset(t)
+		prepare = func(c *fake.Clientset) {
+			c.PrependReactor("update", "rolebindings", func(a k8stesting.Action) (bool, runtime.Object, error) {
+				rb := a.(k8stesting.UpdateAction).GetObject().(*rbacv1.RoleBinding)
+				if _, pending := rb.Annotations[pendingRequestsAccessAnnotation]; pending {
+					return false, nil, nil
+				}
+				return true, nil, k8serrors.NewServerTimeout(rbacv1.Resource("rolebindings"), "update", 1)
+			})
+		}
+		outcome = func(t *testing.T, _ int, err error) {
+			require.ErrorContains(t, err, "accept access to requests namespace")
+			require.True(t, k8sutil.IsTransientK8sError(err), "a retry must finish the setup: %v", err)
+		}
+		rb, err := run(t, binding(other), nil)
+		require.NoError(t, err)
+		assert.Contains(t, rb.Annotations, pendingRequestsAccessAnnotation)
+	})
+	t.Run("a failed rollback fails the setup so it is retried", func(t *testing.T) {
+		reset(t)
+		prepare = func(c *fake.Clientset) {
+			c.PrependReactor("delete", "rolebindings", func(k8stesting.Action) (bool, runtime.Object, error) {
+				return true, nil, k8serrors.NewServerTimeout(rbacv1.Resource("rolebindings"), "delete", 1)
+			})
+		}
+		outcome = func(t *testing.T, _ int, err error) {
+			require.ErrorContains(t, err, "roll back access to requests namespace")
+			require.True(t, k8sutil.IsTransientK8sError(err), "the rollback must be retried: %v", err)
+		}
+		rb, err := run(t, nil, forbidden)
+		require.NoError(t, err, "the grant stays, recorded, until the rollback succeeds")
+		assert.Contains(t, rb.Annotations, pendingRequestsAccessAnnotation)
 	})
 	t.Run("access that existed before is kept", func(t *testing.T) {
 		rb, err := run(t, binding(agent, operator, other), forbidden)
@@ -369,6 +544,54 @@ func TestEnsureAgentMirrorAccess(t *testing.T) {
 
 		require.NoError(t, bc.ensureAgentMirrorAccess(ctx, backend("")))
 		assert.Empty(t, bindings(ctx, t, c))
+	})
+	applied := func(nb *nvidiaiov1.NVCFBackend, source string) *nvidiaiov1.NVCFBackend {
+		nb.Status.AgentConfig.DeploymentConfig.SecretMirrorSourceNamespace = source                      //nolint:staticcheck
+		nb.Status.AgentConfig.DeploymentConfig.SecretMirrorLabelSelector = "nvcf.nvidia.com/mirror=true" //nolint:staticcheck
+		return nb
+	}
+	t.Run("the running agent keeps its source until a rollout applies the new one", func(t *testing.T) {
+		ctx := newTestContext()
+		_, c := newBC(t)
+		require.NoError(t, bc.ensureAgentMirrorAccess(ctx, backend("team-secrets")))
+		require.NoError(t, bc.ensureAgentMirrorAccess(ctx, applied(backend("other-secrets"), "team-secrets")))
+		got := bindings(ctx, t, c)
+		assert.Contains(t, got, "team-secrets", "the agent still runs with the earlier source")
+		assert.Contains(t, got, "other-secrets")
+		require.NoError(t, bc.ensureAgentMirrorAccess(ctx, applied(backend("other-secrets"), "other-secrets")))
+		got = bindings(ctx, t, c)
+		assert.NotContains(t, got, "team-secrets")
+		assert.Contains(t, got, "other-secrets")
+	})
+	t.Run("a failed grant to the new source keeps the current one", func(t *testing.T) {
+		ctx := newTestContext()
+		_, c := newBC(t)
+		require.NoError(t, bc.ensureAgentMirrorAccess(ctx, backend("team-secrets")))
+		c.PrependReactor("create", "rolebindings", func(a k8stesting.Action) (bool, runtime.Object, error) {
+			return true, nil, k8serrors.NewNotFound(corev1.Resource("namespaces"), a.GetNamespace())
+		})
+		require.Error(t, bc.ensureAgentMirrorAccess(ctx, backend("other-secrets")))
+		assert.Contains(t, bindings(ctx, t, c), "team-secrets")
+	})
+	t.Run("bindings it did not create are left alone", func(t *testing.T) {
+		ctx := newTestContext()
+		_, c := newBC(t)
+		theirs := func(ns string) *rbacv1.RoleBinding {
+			return &rbacv1.RoleBinding{
+				ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns},
+				RoleRef: rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole",
+					Name: fullnameWithSuffix(fullname, "agent-mirror-read")},
+			}
+		}
+		for _, ns := range []string{"team-a", "team-secrets"} {
+			_, err := c.RbacV1().RoleBindings(ns).Create(ctx, theirs(ns), metav1.CreateOptions{})
+			require.NoError(t, err)
+		}
+		require.NoError(t, bc.ensureAgentMirrorAccess(ctx, backend("")))
+		assert.Contains(t, bindings(ctx, t, c), "team-a", "an unmanaged binding with the same name must not be deleted")
+		err := bc.ensureAgentMirrorAccess(ctx, backend("team-secrets"))
+		require.ErrorContains(t, err, "is not managed by")
+		assert.Empty(t, bindings(ctx, t, c)["team-secrets"].Subjects, "an unmanaged binding must not be changed")
 	})
 	t.Run("the operator namespace needs no binding", func(t *testing.T) {
 		ctx := newTestContext()

@@ -29,6 +29,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/kubernetes"
+	rbacclientv1 "k8s.io/client-go/kubernetes/typed/rbac/v1"
 )
 
 const (
@@ -84,24 +85,22 @@ func EnsureNamespaceAccessReplacing(ctx context.Context, kube kubernetes.Interfa
 	}
 	rbs := kube.RbacV1().RoleBindings(namespace)
 	existing, err := rbs.Get(ctx, NamespacedRoleBindingName, metav1.GetOptions{})
+	if k8serrors.IsNotFound(err) {
+		created, cerr := createNamespaceAccessBinding(ctx, rbs, namespace, subjects)
+		if cerr != nil {
+			return cerr
+		}
+		if created {
+			return waitForNamespaceAccess(ctx, kube, namespace)
+		}
+		// Another writer created the binding first: reconcile its subjects
+		// as for any existing binding.
+		existing, err = rbs.Get(ctx, NamespacedRoleBindingName, metav1.GetOptions{})
+	}
 	switch {
 	case k8serrors.IsNotFound(err):
-		rb := &rbacv1.RoleBinding{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:      NamespacedRoleBindingName,
-				Namespace: namespace,
-				Labels:    map[string]string{"app.kubernetes.io/managed-by": "nvca"},
-			},
-			RoleRef: rbacv1.RoleRef{
-				APIGroup: rbacv1.GroupName,
-				Kind:     "ClusterRole",
-				Name:     NamespacedRoleName,
-			},
-			Subjects: subjects,
-		}
-		if _, err := rbs.Create(ctx, rb, metav1.CreateOptions{}); err != nil && !k8serrors.IsAlreadyExists(err) {
-			return fmt.Errorf("create RoleBinding %s/%s: %w", namespace, NamespacedRoleBindingName, err)
-		}
+		return k8serrors.NewConflict(rbacv1.Resource("rolebindings"), NamespacedRoleBindingName,
+			fmt.Errorf("RoleBinding %s/%s was deleted during setup", namespace, NamespacedRoleBindingName))
 	case err != nil:
 		return fmt.Errorf("get RoleBinding %s/%s: %w", namespace, NamespacedRoleBindingName, err)
 	default:
@@ -132,6 +131,33 @@ func EnsureNamespaceAccessReplacing(ctx context.Context, kube kubernetes.Interfa
 		}
 	}
 	return waitForNamespaceAccess(ctx, kube, namespace)
+}
+
+// createNamespaceAccessBinding creates the nvca-namespaced RoleBinding for
+// subjects. It reports false when another writer created it first.
+func createNamespaceAccessBinding(ctx context.Context, rbs rbacclientv1.RoleBindingInterface, namespace string,
+	subjects []rbacv1.Subject) (bool, error) {
+	rb := &rbacv1.RoleBinding{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      NamespacedRoleBindingName,
+			Namespace: namespace,
+			Labels:    map[string]string{"app.kubernetes.io/managed-by": "nvca"},
+		},
+		RoleRef: rbacv1.RoleRef{
+			APIGroup: rbacv1.GroupName,
+			Kind:     "ClusterRole",
+			Name:     NamespacedRoleName,
+		},
+		Subjects: subjects,
+	}
+	_, err := rbs.Create(ctx, rb, metav1.CreateOptions{})
+	if k8serrors.IsAlreadyExists(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("create RoleBinding %s/%s: %w", namespace, NamespacedRoleBindingName, err)
+	}
+	return true, nil
 }
 
 func waitForNamespaceAccess(ctx context.Context, kube kubernetes.Interface, namespace string) error {
