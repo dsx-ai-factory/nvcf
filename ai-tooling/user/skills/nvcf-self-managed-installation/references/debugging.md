@@ -392,7 +392,7 @@ helm get values cassandra -n cassandra-system -a -o json \
   | jq -r .cassandra.dbUser.password \
   | kubectl -n cassandra-system exec -i cassandra-0 -c cassandra -- \
     sh -c '/opt/cassandra/bin/cqlsh -u cassandra -p "$(cat)" localhost -e "$0"' \
-    "SELECT record_key FROM api_keys_api.row_update_lock WHERE table_name = 'keys_by_account_index_copy' AND record_key = 'completed';"
+    "SELECT record_key FROM api_keys_api.row_update_lock WHERE table_name = 'multi_tenant_api_keys_migration' AND record_key = 'completed';"
 ```
 
 ### Fix

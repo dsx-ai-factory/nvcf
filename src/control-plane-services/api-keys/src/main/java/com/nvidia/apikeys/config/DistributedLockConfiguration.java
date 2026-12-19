@@ -28,8 +28,8 @@ import org.springframework.context.annotation.Configuration;
 @EnableSchedulerLock(defaultLockAtMostFor = "60s")
 public class DistributedLockConfiguration {
     @Bean
-    public LockProvider accountIndexMigrationLockProvider(
-            CqlSession session, KeysByAccountIndexMigrationProperties properties) {
+    public LockProvider multiTenantApiKeysMigrationLockProvider(
+            CqlSession session, MultiTenantApiKeysMigrationProperties properties) {
         return new CassandraLockProvider(CassandraLockProvider.Configuration.builder()
                 .withCqlSession(session)
                 .withTableName("lock")

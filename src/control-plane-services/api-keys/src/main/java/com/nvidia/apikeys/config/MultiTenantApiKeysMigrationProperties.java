@@ -38,8 +38,8 @@ import org.springframework.validation.annotation.Validated;
 @Configuration
 @RefreshScope
 @Validated
-@ConfigurationProperties(prefix = "apikeys.account-index-migration", ignoreUnknownFields = false)
-public class KeysByAccountIndexMigrationProperties {
+@ConfigurationProperties(prefix = "apikeys.multi-tenant-migration", ignoreUnknownFields = false)
+public class MultiTenantApiKeysMigrationProperties {
     @Builder.Default
     private boolean enabled = true;
     @NotNull
