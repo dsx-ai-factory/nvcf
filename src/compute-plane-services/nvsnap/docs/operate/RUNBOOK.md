@@ -33,6 +33,7 @@ assume the chart's default namespace, `nvsnap-system`.
 - [Checkpoint disk (`agent.captureDiskKeepPercent`)](#checkpoint-disk-agentcapturediskkeeppercent)
   - [Record retirement](#record-retirement)
   - [Rule recapture spent](#rule-recapture-spent)
+  - [Member on a node without an agent](#member-on-a-node-without-an-agent)
 - [GPU driver changes](#gpu-driver-changes)
 - [Agent not ready: data on the image filesystem](#agent-not-ready-data-on-the-image-filesystem)
 - [Old data directories after a move](#old-data-directories-after-a-move)

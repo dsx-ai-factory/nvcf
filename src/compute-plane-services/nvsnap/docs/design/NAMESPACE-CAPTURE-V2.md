@@ -34,6 +34,7 @@ resource name of each controller kind's `/scale`.
 - [Worker hold](#worker-hold)
 - [Edge hold](#edge-hold)
 - [Sequence](#sequence)
+  - [Agent placement](#agent-placement)
   - [Ordered start](#ordered-start)
   - [No harm after the dump](#no-harm-after-the-dump)
 - [Slots and the restore session](#slots-and-the-restore-session)
