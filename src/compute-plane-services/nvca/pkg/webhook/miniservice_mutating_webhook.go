@@ -25,6 +25,7 @@ import (
 	"net/http"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -46,6 +47,7 @@ import (
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/util/k8sutil"
 	nvcfdra "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/dra"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/featureflag"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/miniservice"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/storage"
 	nvcatypes "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/types"
 )
@@ -259,6 +261,12 @@ func (w *miniserviceMutatingWebhook) Handle(ctx context.Context, req admission.R
 			}
 		}
 
+		// The metadata comes from a ConfigMap the agent writes, and the pods this webhook
+		// mutates are often created by controllers the namespace guard does not check, so
+		// the webhook itself refuses to inject anything beyond what NVCA's builders produce.
+		if err := validateInjectedMetadata(meta); err != nil {
+			return admission.Denied(fmt.Sprintf("NVCF metadata for namespace %q: %v", namespace, err))
+		}
 		if err := w.mutate(ctx, obj, meta, isCreate); err != nil {
 			return admission.Errored(http.StatusInternalServerError,
 				fmt.Errorf("mutate admitted %s: %w", gvk, err))
@@ -454,4 +462,39 @@ func mergeImagePullSecrets(ps *corev1.PodSpec, secretNames []string) {
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	ps.ImagePullSecrets = out
+}
+
+// injectableServiceAccounts are the accounts the webhook may set on a pod: the instance
+// accounts the MiniService controller creates in the namespace.
+var injectableServiceAccounts = map[string]bool{
+	miniservice.InstanceServiceAccountName:          true,
+	miniservice.HelmChartInstanceServiceAccountName: true,
+}
+
+// unconfinedAnnotationPrefixes are the annotation keys that can turn off a pod's AppArmor or
+// seccomp confinement. The webhook never injects them with an "unconfined" value.
+var unconfinedAnnotationPrefixes = []string{
+	"container.apparmor.security.beta.kubernetes.io/",
+	"seccomp.security.alpha.kubernetes.io/pod",
+	"container.seccomp.security.alpha.kubernetes.io/",
+}
+
+// validateInjectedMetadata rejects metadata that would make the webhook inject an account
+// other than the instance accounts, or an annotation that turns off AppArmor or seccomp.
+// Both annotation inputs are checked, as both end up on pods. A pod's own account is not
+// checked here: the webhook keeps it when AllowWorkloadKubernetesAPIAccess is on.
+func validateInjectedMetadata(meta nvcatypes.MiniserviceMetadata) error {
+	if meta.ServiceAccountName != "" && !injectableServiceAccounts[meta.ServiceAccountName] {
+		return fmt.Errorf("service account %q is not an NVCF instance account", meta.ServiceAccountName)
+	}
+	for _, annotations := range []map[string]string{meta.Annotations, meta.PodAnnotations} {
+		for k, v := range annotations {
+			for _, prefix := range unconfinedAnnotationPrefixes {
+				if strings.HasPrefix(k, prefix) && strings.EqualFold(strings.TrimSpace(v), "unconfined") {
+					return fmt.Errorf("annotation %q=%q would turn off pod confinement", k, v)
+				}
+			}
+		}
+	}
+	return nil
 }

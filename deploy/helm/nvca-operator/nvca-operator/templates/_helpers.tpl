@@ -865,6 +865,23 @@ expression that yields the options.
 {{- end -}}
 
 {{/*
+CEL for "these labels match the agent Service's selector": the operator's three
+app labels, whatever other labels are present. The argument is the CEL
+expression that yields the label map.
+*/}}
+{{- define "nvcaop.guardAgentSelected" -}}
+('app.kubernetes.io/managed-by' in {{ . }} && {{ . }}['app.kubernetes.io/managed-by'] == 'nvca-operator' && 'app.kubernetes.io/name' in {{ . }} && {{ . }}['app.kubernetes.io/name'] == 'nvca' && 'app.kubernetes.io/instance' in {{ . }} && {{ . }}['app.kubernetes.io/instance'] == 'nvca')
+{{- end -}}
+
+{{/*
+CEL for "annotation key K sets AppArmor or seccomp confinement". The argument
+is the CEL expression that yields K.
+*/}}
+{{- define "nvcaop.guardConfinementKey" -}}
+({{ . }}.startsWith('container.apparmor.security.beta.kubernetes.io/') || {{ . }} == 'seccomp.security.alpha.kubernetes.io/pod' || {{ . }}.startsWith('container.seccomp.security.alpha.kubernetes.io/'))
+{{- end -}}
+
+{{/*
 CEL for "namespace X is an agent's system namespace": the "nvca"
 ServiceAccount of X may create Secrets in X, which only a binding to
 nvca-namespaced grants, and X is not the operator namespace. The argument is

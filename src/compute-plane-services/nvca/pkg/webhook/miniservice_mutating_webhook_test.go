@@ -43,6 +43,7 @@ import (
 	nvcfdra "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/dra"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/featureflag"
 	featureflagmock "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/featureflag/mock"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/miniservice"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/nodefeatures/sharedcluster"
 	cmnnvcastorage "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/storage"
 	nvcatypes "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/types"
@@ -1626,5 +1627,102 @@ func TestMiniserviceOperatorWebhook_NVLinkComputeDomain_OptOut(t *testing.T) {
 			}
 		}
 		assert.True(t, warned, "expected a warning log entry for the conflicting annotations")
+	})
+}
+
+// The metadata ConfigMap is written by the agent, and the pods this webhook mutates are
+// often created by controllers the namespace guard does not check. The webhook therefore
+// refuses metadata that would inject an account other than the instance accounts, or an
+// annotation that turns off AppArmor or seccomp, through either annotation input, whatever
+// the AllowWorkloadKubernetesAPIAccess setting.
+func TestMiniserviceWebhook_RefusesUnsafeInjectedMetadata(t *testing.T) {
+	ctx := core.WithDefaultLogger(context.Background())
+	podRequest := func(sa string) (admission.Request, []byte) {
+		pod := &corev1.Pod{
+			TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "Pod"},
+			ObjectMeta: metav1.ObjectMeta{Name: "inference-abc", Namespace: testNamespace, Labels: miniserviceNameLabels()},
+			Spec: corev1.PodSpec{
+				ServiceAccountName: sa,
+				Containers:         []corev1.Container{{Name: "app", Image: "app:latest"}},
+			},
+		}
+		raw, err := json.Marshal(pod)
+		require.NoError(t, err)
+		req := admission.Request{}
+		req.Namespace = testNamespace
+		req.Kind = metav1.GroupVersionKind{Version: "v1", Kind: "Pod"}
+		req.Object = runtime.RawExtension{Raw: raw}
+		req.Operation = admissionv1.Create
+		return req, raw
+	}
+	safeMeta := func() nvcatypes.MiniserviceMetadata {
+		return nvcatypes.MiniserviceMetadata{
+			MessageAction:      common.FunctionCreationAction,
+			Labels:             map[string]string{nvcatypes.MiniserviceNameLabel: testInstanceID},
+			Annotations:        map[string]string{nvcatypes.ICMSRequestIDKey: testReqID},
+			PodAnnotations:     map[string]string{"example.com/team": "a"},
+			ServiceAccountName: miniservice.InstanceServiceAccountName,
+		}
+	}
+	flags := map[string]featureflag.Fetcher{
+		"API access off": &featureflagmock.Fetcher{},
+		"API access on": &featureflagmock.Fetcher{
+			EnabledFFs: []*featureflag.FeatureFlag{featureflag.AllowWorkloadKubernetesAPIAccess}},
+	}
+
+	for flagName, fff := range flags {
+		t.Run(flagName, func(t *testing.T) {
+			t.Run("NVCA's own metadata is applied", func(t *testing.T) {
+				wh := makeWebhook(t, createConfigMapFromMeta(t, testNamespace, safeMeta()))
+				wh.fff = fff
+				req, raw := podRequest("")
+				resp := wh.Handle(ctx, req)
+				require.True(t, resp.Allowed, "expected Allowed, got: %v", resp.Result)
+				var got corev1.Pod
+				require.NoError(t, json.Unmarshal(applyPatches(t, raw, resp.Patches), &got))
+				assert.Equal(t, miniservice.InstanceServiceAccountName, got.Spec.ServiceAccountName)
+				assert.Equal(t, "a", got.Annotations["example.com/team"])
+			})
+			for name, change := range map[string]func(*nvcatypes.MiniserviceMetadata){
+				"another account": func(m *nvcatypes.MiniserviceMetadata) { m.ServiceAccountName = "deployer" },
+				"the agent's account": func(m *nvcatypes.MiniserviceMetadata) {
+					m.ServiceAccountName = "nvca"
+				},
+				"an unconfined AppArmor pod annotation": func(m *nvcatypes.MiniserviceMetadata) {
+					m.PodAnnotations["container.apparmor.security.beta.kubernetes.io/app"] = "unconfined"
+				},
+				"an unconfined AppArmor object annotation": func(m *nvcatypes.MiniserviceMetadata) {
+					m.Annotations["container.apparmor.security.beta.kubernetes.io/app"] = "Unconfined"
+				},
+				"an unconfined seccomp annotation": func(m *nvcatypes.MiniserviceMetadata) {
+					m.PodAnnotations["seccomp.security.alpha.kubernetes.io/pod"] = "unconfined"
+				},
+			} {
+				t.Run("metadata with "+name+" is refused", func(t *testing.T) {
+					meta := safeMeta()
+					change(&meta)
+					wh := makeWebhook(t, createConfigMapFromMeta(t, testNamespace, meta))
+					wh.fff = fff
+					req, _ := podRequest("")
+					resp := wh.Handle(ctx, req)
+					require.False(t, resp.Allowed, "unsafe metadata was applied")
+					require.NotNil(t, resp.Result)
+					assert.Equal(t, http.StatusForbidden, int(resp.Result.Code))
+				})
+			}
+		})
+	}
+
+	// With API access on, a pod's own custom account is kept, as before; only what the
+	// webhook injects is checked.
+	t.Run("a pod's own custom account is kept when API access is on", func(t *testing.T) {
+		wh := makeWebhook(t, createConfigMapFromMeta(t, testNamespace, safeMeta()))
+		wh.fff = flags["API access on"]
+		req, raw := podRequest("operator-created-sa")
+		resp := wh.Handle(ctx, req)
+		require.True(t, resp.Allowed, "expected Allowed, got: %v", resp.Result)
+		var got corev1.Pod
+		require.NoError(t, json.Unmarshal(applyPatches(t, raw, resp.Patches), &got))
+		assert.Equal(t, "operator-created-sa", got.Spec.ServiceAccountName)
 	})
 }

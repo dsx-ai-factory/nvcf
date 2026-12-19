@@ -32,6 +32,7 @@ import (
 	rbacv1 "k8s.io/api/rbac/v1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/sets"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/util/k8sutil"
 	nvidiaiov1 "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/apis/nvcf/v1"
@@ -182,6 +183,32 @@ func (bc *BackendK8sCache) ensureAgentOperatorNamespaceAccess(ctx context.Contex
 	return nil
 }
 
+// errReservedNamespace is returned for an NVCFBackend whose system or requests
+// namespace is a Kubernetes namespace or the operator's own. The namespace guard
+// refuses to let the operator adopt those, as adopting one would hand the agent
+// that namespace's Secrets.
+var errReservedNamespace = errors.New("namespace is reserved and cannot be an NVCA namespace")
+
+// reservedNVCANamespaces are the namespaces the operator may never adopt.
+var reservedNVCANamespaces = sets.New("kube-system", "kube-public", "kube-node-lease", "default")
+
+// checkReservedNamespaces fails with a named error, before anything is
+// written, when the NVCFBackend's system namespace or the effective requests
+// namespace is reserved.
+func (bc *BackendK8sCache) checkReservedNamespaces(ctx context.Context, nb *nvidiaiov1.NVCFBackend) error {
+	requestsNS, err := bc.getEffectiveRequestsNamespace(ctx, nb)
+	if err != nil {
+		return fmt.Errorf("resolve the requests namespace: %w", err)
+	}
+	for role, ns := range map[string]string{"system": getSystemNamespace(nb), "requests": requestsNS} {
+		if reservedNVCANamespaces.Has(ns) || ns == bc.operatorNamespace {
+			return fmt.Errorf("%w: NVCFBackend %s/%s uses %q as its %s namespace",
+				errReservedNamespace, nb.Namespace, nb.Name, ns, role)
+		}
+	}
+	return nil
+}
+
 // namespaceProvisioningRules are the agent's cluster-wide rules that let it
 // create namespaces and grant itself access to them. The namespace guard
 // policy confines them to NVCA-owned namespaces, so they are granted only
@@ -270,6 +297,9 @@ func (bc *BackendK8sCache) ensureExistingNamespaceAccess(ctx context.Context, nb
 func (bc *BackendK8sCache) reconcileNamespaceGuard(ctx context.Context, nb *nvidiaiov1.NVCFBackend) error {
 	if !strings.EqualFold(getBackendType(nb), DefaultBackendTypeK8s) {
 		return nil
+	}
+	if err := bc.checkReservedNamespaces(ctx, nb); err != nil {
+		return err
 	}
 	if err := bc.setupSystemNamespace(ctx, nb); err != nil {
 		return fmt.Errorf("bootstrap the system namespace: %w", err)

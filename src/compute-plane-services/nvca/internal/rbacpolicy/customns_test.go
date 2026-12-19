@@ -18,19 +18,22 @@ limitations under the License.
 package rbacpolicy
 
 import (
+	"encoding/json"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/kubernetes"
 )
 
 // TestCustomNamespaces covers an NVCFBackend that names its own system and
 // requests namespaces, which earlier releases supported. The operator may
-// create those namespaces with their markers, or keep managing ones an
-// earlier release marked, and the agent of a custom system namespace is
-// guarded like the default one. Neither may make an existing, unmarked
-// namespace NVCA's.
+// create those namespaces with their markers, keep managing ones an earlier
+// release marked, or adopt ones created beforehand, except the Kubernetes
+// namespaces and its own. The agent of a custom system namespace is guarded
+// like the default one and may not make another namespace NVCA's.
 func TestCustomNamespaces(t *testing.T) {
 	b := newBoundary(t)
 	ctx := b.ctx
@@ -76,11 +79,28 @@ func TestCustomNamespaces(t *testing.T) {
 				Name: "team-new"}}, dryRun())
 			deniedByGuard(t, err)
 		})
-		t.Run("may not mark an existing namespace as a system namespace", func(t *testing.T) {
-			deniedByGuard(t, patchLabels(b, operator, unmarked, systemNSLabels()))
+		// A namespace created beforehand, for example by GitOps, is adopted as
+		// earlier releases did. Adoption is authority the operator keeps.
+		t.Run("adopts a pre-created namespace as a system namespace", func(t *testing.T) {
+			allowed(t, patchLabels(b, operator, unmarked, systemNSLabels()))
 		})
-		t.Run("may not mark an existing namespace as a requests namespace", func(t *testing.T) {
-			deniedByGuard(t, patchLabels(b, operator, unmarked, map[string]string{witKey: "pod_spec"}))
+		t.Run("adopts a pre-created namespace as a requests namespace", func(t *testing.T) {
+			allowed(t, patchLabels(b, operator, unmarked, map[string]string{witKey: "pod_spec"}))
+		})
+		for _, ns := range []string{"kube-system", "kube-public", "default", operatorNS} {
+			t.Run("may not adopt "+ns, func(t *testing.T) {
+				deniedByGuard(t, patchLabels(b, operator, ns, systemNSLabels()))
+				deniedByGuard(t, patchLabels(b, operator, ns, map[string]string{witKey: "pod_spec"}))
+			})
+		}
+		t.Run("binds the agent in a namespace it adopted", func(t *testing.T) {
+			_, err := b.admin.CoreV1().Namespaces().Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
+				Name: "gitops-requests"}}, metav1.CreateOptions{})
+			allowed(t, err)
+			allowed(t, patchLabelsLive(b, operator, "gitops-requests", map[string]string{witKey: "pod_spec"}))
+			_, err = operator.RbacV1().RoleBindings("gitops-requests").Create(ctx,
+				namespacedBinding("gitops-requests", customAgentSubject, operatorSubject()), dryRun())
+			allowed(t, err)
 		})
 		t.Run("binds the agent and itself in the custom namespaces", func(t *testing.T) {
 			for _, ns := range []string{customSystem, customRequests} {
@@ -104,8 +124,11 @@ func TestCustomNamespaces(t *testing.T) {
 			denied(t, err)
 		})
 		t.Run("may not bind in an unmarked namespace", func(t *testing.T) {
-			_, err := operator.RbacV1().RoleBindings(unmarked).Create(ctx,
-				namespacedBinding(unmarked, customAgentSubject, operatorSubject()), dryRun())
+			_, err := b.admin.CoreV1().Namespaces().Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
+				Name: "team-untouched"}}, metav1.CreateOptions{})
+			allowed(t, err)
+			_, err = operator.RbacV1().RoleBindings("team-untouched").Create(ctx,
+				namespacedBinding("team-untouched", customAgentSubject, operatorSubject()), dryRun())
 			deniedByGuard(t, err)
 		})
 		t.Run("may not bind nvca-namespaced to another account", func(t *testing.T) {
@@ -234,4 +257,15 @@ func withResourceVersion(b *boundary, crb *rbacv1.ClusterRoleBinding) *rbacv1.Cl
 	b.must(err)
 	crb.ResourceVersion = live.ResourceVersion
 	return crb
+}
+
+// patchLabelsLive is patchLabels without dry run, for a sequence that needs
+// the labels in place.
+func patchLabelsLive(b *boundary, c kubernetes.Interface, ns string, labels map[string]string) error {
+	patch, err := json.Marshal(map[string]any{"metadata": map[string]any{"labels": labels}})
+	if err != nil {
+		return err
+	}
+	_, err = c.CoreV1().Namespaces().Patch(b.ctx, ns, types.MergePatchType, patch, metav1.PatchOptions{})
+	return err
 }

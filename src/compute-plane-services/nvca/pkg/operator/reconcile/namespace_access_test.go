@@ -540,6 +540,54 @@ func TestReconcileNamespaceGuardCustomSystemNamespace(t *testing.T) {
 	assert.True(t, hasNamespaceProvisioning(agentClusterRole(t, clientset).Rules))
 }
 
+// The operator refuses a Kubernetes namespace or its own as the system or
+// requests namespace, with a named error and before writing anything, whether
+// the NVCFBackend or the chart names it.
+func TestCheckReservedNamespaces(t *testing.T) {
+	ctx := context.Background()
+	merge := func(requestsNS string) *corev1.ConfigMap {
+		return &corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{Name: agentConfigMergeConfigMapName, Namespace: "nvca-operator"},
+			Data:       map[string]string{agentConfigFile: "agent:\n  requestsNamespace: " + requestsNS + "\n"},
+		}
+	}
+	for _, tc := range []struct {
+		name              string
+		systemNS, nbReqNS string
+		chartReqNS        string
+		wantErr           bool
+	}{
+		{name: "defaults"},
+		{name: "custom namespaces", systemNS: "team-system", nbReqNS: "team-requests"},
+		{name: "kube-system as system namespace", systemNS: "kube-system", wantErr: true},
+		{name: "default as system namespace", systemNS: "default", wantErr: true},
+		{name: "operator namespace as system namespace", systemNS: "nvca-operator", wantErr: true},
+		{name: "kube-public as NVCFBackend requests namespace", nbReqNS: "kube-public", wantErr: true},
+		{name: "kube-node-lease as chart requests namespace", chartReqNS: "kube-node-lease", wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			objs := []runtime.Object{}
+			if tc.chartReqNS != "" {
+				objs = append(objs, merge(tc.chartReqNS))
+			}
+			cs := fake.NewSimpleClientset(objs...)
+			bc := &BackendK8sCache{operatorNamespace: "nvca-operator", clients: &kubeclients.KubeClients{K8s: cs}}
+			nb := &nvidiaiov1.NVCFBackend{}
+			nb.Spec.ClusterConfig.SystemNamespace = tc.systemNS
+			nb.Spec.ClusterConfig.RequestsNamespace = tc.nbReqNS
+			err := bc.checkReservedNamespaces(ctx, nb)
+			if tc.wantErr {
+				require.ErrorIs(t, err, errReservedNamespace)
+				for _, a := range cs.Actions() {
+					assert.Equal(t, "get", a.GetVerb(), "wrote %s before refusing", a.GetResource())
+				}
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
+}
+
 // An agent in a system namespace other than nvca-system, which the
 // NVCFBackend may set, is not the subject of the chart's binding of its read
 // Role in the operator namespace, so the operator binds that Role for it, and

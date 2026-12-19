@@ -24,6 +24,20 @@ if [[ "${1:-}" == "--check" ]]; then
 fi
 out="${1:-${default_out}}"
 
+# Extra types the policy tests' instance Roles use: one in a built-in group
+# and one in a custom group.
+extra_types='cluster:
+  validationPolicy:
+    allowedExtraKubernetesTypes:
+    - group: policy
+      version: v1
+      kind: PodDisruptionBudget
+      resource: poddisruptionbudgets
+    - group: nvidia.com
+      version: v1alpha1
+      kind: DynamoGraphDeployment
+      resource: dynamographdeployments'
+
 render() {
   {
     echo "# SPDX-FileCopyrightText: Copyright (c) NVIDIA CORPORATION & AFFILIATES. All rights reserved."
@@ -36,7 +50,8 @@ render() {
       --set-string selfManaged.icmsServiceURL=http://icms.example.invalid:8080 \
       --set-string selfManaged.revalServiceURL=http://reval.example.invalid:8080 \
       --set-string selfManaged.natsURL=nats://nats.example.invalid:4222 \
-      --set clusterValidator.enabled=true |
+      --set clusterValidator.enabled=true \
+      --set-string agentConfig.mergeConfig="${extra_types}" |
       yq ea 'select(.kind == "ValidatingAdmissionPolicy" or .kind == "ValidatingAdmissionPolicyBinding" or
         .kind == "ClusterRole" or .kind == "ClusterRoleBinding" or .kind == "Role" or .kind == "RoleBinding" or
         .kind == "ServiceAccount" or .kind == "CronJob") | del(.metadata.labels) | del(.metadata.annotations) | del(.metadata.finalizers)

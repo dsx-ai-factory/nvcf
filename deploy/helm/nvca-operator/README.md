@@ -131,14 +131,26 @@ cluster validator in the operator namespace. PersistentVolumes the agent
 creates must be CSI volumes.
 
 The NVCFBackend may name its own agent system namespace and requests
-namespace. The operator may create such a namespace with its marker labels,
-or keep managing one that an earlier release labelled, but may not mark an
-existing namespace as NVCA's. The guard treats every ServiceAccount named
-`nvca` as an agent of its own namespace.
+namespace, including one created beforehand. The operator may create or adopt
+such a namespace, except `kube-system`, `kube-public`, `kube-node-lease`,
+`default`, and the operator namespace, which it refuses with a named error.
+The guard treats every ServiceAccount named `nvca` as an agent of its own
+namespace.
 
-This is least-privilege hardening, not complete isolation. It assumes the
-accounts NVCA workloads run as carry no other permissions, including through
-group bindings. Further hardening of workloads, storage credentials, and
+The agent may not change the Deployment, Service, endpoints, or certificates
+that serve NVCA's webhooks, or put a pod behind that Service. NVCA's mutating
+webhook injects only the instance ServiceAccounts and never AppArmor or
+seccomp annotations that turn confinement off. The agent may write only its
+instance Roles, limited to the instance Role template's permissions on
+built-in resources; the operator writes no Roles. A PersistentVolume update
+may rename its claim but may bind it only within the same namespace or one the
+agent owns.
+
+This is least-privilege hardening, not complete isolation. The rules check
+requests made by NVCA's own identities. It assumes the accounts NVCA workloads
+run as carry no other permissions, including through group bindings, and the
+operator keeps authority over namespace adoption and local mode. Further
+hardening of delegated permissions, workloads, storage credentials, and
 extension controllers is tracked separately.
 
 To check these boundaries on an installed cluster, run as a cluster

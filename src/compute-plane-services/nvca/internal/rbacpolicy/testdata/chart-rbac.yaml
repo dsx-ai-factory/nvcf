@@ -137,6 +137,33 @@ rules:
   - nonResourceURLs: ["/readyz", "/version"]
     verbs: ["get"]
 ---
+# Source: helm-nvca-operator/templates/rbac_allowed_extra_types.yaml
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: nvca-operator-helm-nvca-operator-allowed-extra-types
+rules:
+  - apiGroups: ["policy"]
+    resources: ["poddisruptionbudgets"]
+    verbs: ["get", "list", "watch", "create", "update", "delete", "patch"]
+  - apiGroups: ["nvidia.com"]
+    resources: ["dynamographdeployments"]
+    verbs: ["get", "list", "watch", "create", "update", "delete", "patch"]
+---
 # Source: helm-nvca-operator/templates/role.yaml
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
@@ -285,6 +312,20 @@ roleRef:
 subjects:
   - kind: ServiceAccount
     name: nvca-operator-helm-nvca-operator-cluster-validator
+    namespace: nvca-operator
+---
+# Source: helm-nvca-operator/templates/rbac_allowed_extra_types.yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: nvca-operator-helm-nvca-operator-allowed-extra-types
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: nvca-operator-helm-nvca-operator-allowed-extra-types
+subjects:
+  - kind: ServiceAccount
+    name: nvca-operator-helm-nvca-operator
     namespace: nvca-operator
 # Source: helm-nvca-operator/templates/role_binding.yaml
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
@@ -763,6 +804,31 @@ spec:
     - name: webhookServiceNS
       expression: >-
         variables.isWebhookConfig && object != null && has(object.webhooks) && object.webhooks.size() > 0 && has(object.webhooks[0].clientConfig.service) ? object.webhooks[0].clientConfig.service.namespace : ''
+    # The claim namespaces of a PersistentVolume write and whether the agent owns
+    # them. Each is asked of the authorizer at most once, which keeps the volume
+    # rule within its cost limit.
+    - name: pvNewClaimNS
+      expression: >-
+        variables.isPV && object != null && has(object.spec.claimRef) && has(object.spec.claimRef.namespace) ?
+
+          object.spec.claimRef.namespace : ''
+    - name: pvOldClaimNS
+      expression: >-
+        variables.isPV && oldObject != null && has(oldObject.spec.claimRef) && has(oldObject.spec.claimRef.namespace) ?
+
+          oldObject.spec.claimRef.namespace : ''
+    - name: pvNewClaimDecision
+      expression: >-
+        authorizer.serviceAccount(variables.systemNS, 'nvca').group('').resource('secrets') .namespace(variables.pvNewClaimNS).check('create')
+    - name: pvOldClaimDecision
+      expression: >-
+        authorizer.serviceAccount(variables.systemNS, 'nvca').group('').resource('secrets') .namespace(variables.pvOldClaimNS).check('create')
+    - name: pvNewClaimOwned
+      expression: >-
+        variables.pvNewClaimNS != '' && variables.pvNewClaimNS != variables.operatorNS && !variables.pvNewClaimDecision.errored() && variables.pvNewClaimDecision.allowed()
+    - name: pvOldClaimOwned
+      expression: >-
+        variables.pvOldClaimNS != '' && variables.pvOldClaimNS != variables.operatorNS && !variables.pvOldClaimDecision.errored() && variables.pvOldClaimDecision.allowed()
     # Pod specs a write carries: a pod's, or the pod template of a workload that
     # makes pods. Scale and status subresources carry none.
     - name: subResource
@@ -794,11 +860,48 @@ spec:
           (has(object.spec.jobTemplate.spec.template.metadata) &&
             has(object.spec.jobTemplate.spec.template.metadata.annotations) ?
             object.spec.jobTemplate.spec.template.metadata.annotations : {})
+    - name: oldPodAnnotations
+      expression: >-
+        oldObject == null || variables.workloadKind == '' ? {} : variables.workloadKind == 'pod' ? (has(oldObject.metadata.annotations) ? oldObject.metadata.annotations : {}) : variables.workloadKind == 'template' ?
+
+          (has(oldObject.spec.template.metadata) && has(oldObject.spec.template.metadata.annotations) ?
+            oldObject.spec.template.metadata.annotations : {}) :
+          (has(oldObject.spec.jobTemplate.spec.template.metadata) &&
+            has(oldObject.spec.jobTemplate.spec.template.metadata.annotations) ?
+            oldObject.spec.jobTemplate.spec.template.metadata.annotations : {})
+    # Annotations that set AppArmor or seccomp confinement, as key=value pairs.
+    - name: confinementAnnotations
+      expression: >-
+        variables.podAnnotations.filter(k, (k.startsWith('container.apparmor.security.beta.kubernetes.io/') || k == 'seccomp.security.alpha.kubernetes.io/pod' || k.startsWith('container.seccomp.security.alpha.kubernetes.io/')))
+
+          .map(k, k + '=' + variables.podAnnotations[k])
+    - name: oldConfinementAnnotations
+      expression: >-
+        variables.oldPodAnnotations.filter(k, (k.startsWith('container.apparmor.security.beta.kubernetes.io/') || k == 'seccomp.security.alpha.kubernetes.io/pod' || k.startsWith('container.seccomp.security.alpha.kubernetes.io/')))
+
+          .map(k, k + '=' + variables.oldPodAnnotations[k])
     # Workload rules apply when a pod or template is created, and when an update
-    # changes it, so labelling or cleaning up an existing pod is never refused.
+    # changes its spec or its confinement annotations, so ordinary labelling or
+    # cleanup of an existing pod is never refused.
     - name: checkWorkload
       expression: >-
-        variables.podSpecs.size() > 0 && (request.operation == 'CREATE' || variables.podSpecs != variables.oldPodSpecs)
+        variables.podSpecs.size() > 0 && (request.operation == 'CREATE' || variables.podSpecs != variables.oldPodSpecs ||
+
+          !variables.confinementAnnotations.all(a, a in variables.oldConfinementAnnotations) ||
+          !variables.oldConfinementAnnotations.all(a, a in variables.confinementAnnotations))
+    # Labels of the pod or pod template a write carries.
+    - name: podLabels
+      expression: >-
+        object == null || variables.workloadKind == '' ? {} : variables.workloadKind == 'pod' ? (has(object.metadata.labels) ? object.metadata.labels : {}) : variables.workloadKind == 'template' ?
+
+          (has(object.spec.template.metadata) && has(object.spec.template.metadata.labels) ?
+            object.spec.template.metadata.labels : {}) :
+          (has(object.spec.jobTemplate.spec.template.metadata) &&
+            has(object.spec.jobTemplate.spec.template.metadata.labels) ?
+            object.spec.jobTemplate.spec.template.metadata.labels : {})
+    # Namespaces the operator may never adopt as NVCA's.
+    - name: reservedNS
+      expression: "['kube-system', 'kube-public', 'kube-node-lease', 'default', variables.operatorNS]"
     # Local mode: the operator runs the agent Deployment with host networking.
     - name: hostNetworkAllowed
       expression: >-
@@ -826,16 +929,22 @@ spec:
       reason: Forbidden
     # Namespaces, operator. It manages the system, requests, and its own
     # namespace, and deletes function namespaces on cleanup. The NVCFBackend may
-    # name a system or requests namespace other than the chart's: the operator
-    # may create it with its marker, or keep managing one that already carries
-    # the marker, but never mark a namespace that exists without one.
+    # name a system or requests namespace other than the chart's, which may
+    # already exist: the operator may create it or adopt it by adding its
+    # marker, except the Kubernetes namespaces and its own. That adoption is
+    # authority the operator keeps.
     - expression: >-
-        !variables.isNamespace || !variables.isOperator || (request.operation == 'CREATE' && !variables.newValidatorRun && variables.newName != variables.operatorNS &&
+        !variables.isNamespace || !variables.isOperator || (!(request.operation != 'DELETE' && variables.newName == variables.operatorNS &&
+
+          (variables.newSystemMarked || variables.newWIT != '')) && (
+        (request.operation == 'CREATE' && !variables.newValidatorRun && variables.newName != variables.operatorNS &&
 
           (variables.newName in variables.fixedNS || variables.newSystemMarked || variables.newWIT == 'pod_spec')) ||
-        (request.operation == 'UPDATE' && !variables.newValidatorRun && variables.oldName == variables.newName &&
+        (request.operation == 'UPDATE' && !variables.newValidatorRun && !variables.oldValidatorRun &&
 
-          (variables.oldName in variables.fixedNS || variables.oldSystemMarked || variables.oldWIT == 'pod_spec')) ||
+          variables.oldName == variables.newName &&
+          (variables.oldName in variables.fixedNS || variables.oldSystemMarked || variables.oldWIT == 'pod_spec' ||
+            (!(variables.oldName in variables.reservedNS) && (variables.newSystemMarked || variables.newWIT == 'pod_spec')))) ||
         (request.operation == 'DELETE' && variables.oldName != variables.operatorNS && (
 
           variables.oldName in [variables.systemNS, variables.requestsNS, variables.modelCacheNS] ||
@@ -843,9 +952,9 @@ spec:
           (variables.oldWIT != '' && variables.oldWIT != 'pod_spec') ||
           (variables.oldWIT == 'pod_spec' && 'nvca.nvcf.nvidia.io/created-by-operator' in variables.oldAnnotations &&
             variables.oldAnnotations['nvca.nvcf.nvidia.io/created-by-operator'] == 'true') ||
-          variables.oldValidatorRun))
+          variables.oldValidatorRun))))
       message: >-
-        The NVCA operator may only write the system, requests, and operator namespaces, never mark an existing namespace as one of them, and delete only the namespaces NVCA created.
+        The NVCA operator may only write the system, requests, and operator namespaces, never adopt a Kubernetes namespace or its own, and delete only the namespaces NVCA created.
       reason: Forbidden
     # Namespaces, cluster validator: only its labelled run namespaces.
     - expression: >-
@@ -974,9 +1083,9 @@ spec:
               (!has(c.securityContext.seLinuxOptions) || ((!has(c.securityContext.seLinuxOptions.type) || c.securityContext.seLinuxOptions.type in ['', 'container_t', 'container_init_t', 'container_kvm_t', 'container_engine_t']) && (!has(c.securityContext.seLinuxOptions.user) || c.securityContext.seLinuxOptions.user == '') && (!has(c.securityContext.seLinuxOptions.role) || c.securityContext.seLinuxOptions.role == ''))) &&
               (!has(c.securityContext.windowsOptions) || !has(c.securityContext.windowsOptions.hostProcess) ||
                 !c.securityContext.windowsOptions.hostProcess))))) &&
-        variables.podAnnotations.all(k, !k.startsWith('container.apparmor.security.beta.kubernetes.io/') ||
+        variables.podAnnotations.all(k, !((k.startsWith('container.apparmor.security.beta.kubernetes.io/') || k == 'seccomp.security.alpha.kubernetes.io/pod' || k.startsWith('container.seccomp.security.alpha.kubernetes.io/'))) ||
 
-          variables.podAnnotations[k] != 'unconfined')
+          variables.podAnnotations[k].lowerAscii().trim() != 'unconfined')
       message: >-
         NVCA workloads may not use privileged containers, host namespaces, host ports, host paths other than a read-only /var/log, or capabilities and security settings beyond the Kubernetes Baseline profile.
       reason: Forbidden
@@ -997,6 +1106,44 @@ spec:
               variables.ns == variables.operatorNS)))
       message: >-
         NVCA workloads may run only as the default or instance ServiceAccounts, the agent in its system namespace, or the cluster validator in the operator namespace.
+      reason: Forbidden
+    # The agent's webhook infrastructure. NVCA's mutating webhooks run in the
+    # agent's pods and change pods that controllers create, which this policy
+    # does not check, so the agent may not change what serves them: its
+    # Deployment, Service, endpoints, or serving certificate, put a pod behind
+    # that Service, or write a pod that Service selects through any subresource:
+    # a status update can change the address its endpoints route to. The
+    # operator manages all of these, and the kubelet reports pod status.
+    - expression: >-
+        !variables.isAgent || variables.ns != variables.systemNS || (
+
+          !(request.resource.group == '' && request.resource.resource in ['services', 'endpoints'] && variables.name == 'nvca') &&
+          !(request.resource.group == 'discovery.k8s.io' && request.resource.resource == 'endpointslices') &&
+          !(request.resource.group == '' && request.resource.resource == 'secrets' &&
+            variables.name in ['nvca-webhook-tls-server-certs', 'nvca-webhook-tls-ca-certs']) &&
+          !(request.resource.group == 'apps' && request.resource.resource == 'deployments' && variables.name == 'nvca') &&
+          !(('app.kubernetes.io/managed-by' in variables.podLabels && variables.podLabels['app.kubernetes.io/managed-by'] == 'nvca-operator' && 'app.kubernetes.io/name' in variables.podLabels && variables.podLabels['app.kubernetes.io/name'] == 'nvca' && 'app.kubernetes.io/instance' in variables.podLabels && variables.podLabels['app.kubernetes.io/instance'] == 'nvca')) &&
+          !(request.resource.group == '' && request.resource.resource == 'pods' && request.operation != 'DELETE' && (
+            (object != null && has(object.metadata.labels) &&
+              ('app.kubernetes.io/managed-by' in object.metadata.labels && object.metadata.labels['app.kubernetes.io/managed-by'] == 'nvca-operator' && 'app.kubernetes.io/name' in object.metadata.labels && object.metadata.labels['app.kubernetes.io/name'] == 'nvca' && 'app.kubernetes.io/instance' in object.metadata.labels && object.metadata.labels['app.kubernetes.io/instance'] == 'nvca')) ||
+            (oldObject != null && has(oldObject.metadata.labels) &&
+              ('app.kubernetes.io/managed-by' in oldObject.metadata.labels && oldObject.metadata.labels['app.kubernetes.io/managed-by'] == 'nvca-operator' && 'app.kubernetes.io/name' in oldObject.metadata.labels && oldObject.metadata.labels['app.kubernetes.io/name'] == 'nvca' && 'app.kubernetes.io/instance' in oldObject.metadata.labels && oldObject.metadata.labels['app.kubernetes.io/instance'] == 'nvca')))))
+      message: >-
+        The NVCA agent may not change the Deployment, Service, endpoints, or certificates that serve its webhooks, or put a pod behind that Service.
+      reason: Forbidden
+    # Roles. The agent writes two Roles, both from the instance Role template:
+    # they may grant only that template's permissions plus the extra types the
+    # chart's validation policy allows, which this policy renders at install
+    # time. The operator writes no Roles.
+    - expression: >-
+        !(request.resource.group == 'rbac.authorization.k8s.io' && request.resource.resource == 'roles') || !(variables.isAgent || variables.isOperator) || request.operation == 'DELETE' || (variables.isAgent && variables.name in ["mini-service-restrictions","miniservice-instance-permissions"] && object.metadata.name in ["mini-service-restrictions","miniservice-instance-permissions"] &&
+
+          (has(object.rules) ? object.rules : []).all(r,
+            has(r.verbs) && r.verbs.all(v, v in ["get","list","watch","create","update","delete","patch"]) &&
+            has(r.apiGroups) && has(r.resources) && !has(r.resourceNames) &&
+            r.apiGroups.all(g, r.resources.all(x, (g + '/' + x) in ["/configmaps","/persistentvolumeclaims","/pods","/pods/status","/pods/log","/secrets","/serviceaccounts","/services","apps/deployments","apps/replicasets","apps/statefulsets","rbac.authorization.k8s.io/roles","rbac.authorization.k8s.io/rolebindings","batch/jobs","batch/cronjobs","policy/poddisruptionbudgets","nvidia.com/dynamographdeployments"]))))
+      message: >-
+        NVCA may only write its instance Roles, with the instance template's permissions and the allowed extra types.
       reason: Forbidden
     # Cluster RBAC: only the operator, only its own objects. The agent's
     # ClusterRoleBinding binds the agent's ClusterRole to the agent alone; the
@@ -1050,21 +1197,20 @@ spec:
     # never a host path or local volume, prebound to a claim in a namespace it
     # owns. Changes and deletes need the claim's
     # namespace to be owned, or NVCA's storage label, which only an owned volume
-    # can carry, so volumes whose namespace is already gone can be cleaned up.
+    # can carry, so volumes whose namespace is already gone can be cleaned up. An
+    # update may rename the claim but may bind the volume only to a claim in the
+    # same namespace as before or in one the agent owns.
     # The CSI driver and the credentials it references are not limited here:
     # model cache volumes copy whatever the storage provisioner created.
     - expression: >-
         !variables.isPV || (variables.isAgent && (
 
-          (request.operation == 'CREATE' && has(object.spec.csi) && has(object.spec.claimRef) &&
-            has(object.spec.claimRef.namespace) &&
-            (object.spec.claimRef.namespace != variables.operatorNS && object.spec.claimRef.namespace != '' && !authorizer.serviceAccount(variables.systemNS, 'nvca').group('').resource('secrets').namespace(object.spec.claimRef.namespace).check('create').errored() && authorizer.serviceAccount(variables.systemNS, 'nvca').group('').resource('secrets').namespace(object.spec.claimRef.namespace).check('create').allowed())) ||
-          (request.operation in ['UPDATE', 'DELETE'] && (
-            (has(oldObject.spec.claimRef) && has(oldObject.spec.claimRef.namespace) &&
-              (oldObject.spec.claimRef.namespace != variables.operatorNS && oldObject.spec.claimRef.namespace != '' && !authorizer.serviceAccount(variables.systemNS, 'nvca').group('').resource('secrets').namespace(oldObject.spec.claimRef.namespace).check('create').errored() && authorizer.serviceAccount(variables.systemNS, 'nvca').group('').resource('secrets').namespace(oldObject.spec.claimRef.namespace).check('create').allowed())) ||
-            variables.storageLabel in variables.oldLabels) &&
-            (request.operation == 'DELETE' || !has(oldObject.spec.claimRef) || !has(object.spec.claimRef) ||
-              object.spec.claimRef.namespace == oldObject.spec.claimRef.namespace))))
+          (request.operation == 'CREATE' && has(object.spec.csi) && variables.pvNewClaimOwned) ||
+          (request.operation in ['UPDATE', 'DELETE'] &&
+            (variables.pvOldClaimOwned || variables.storageLabel in variables.oldLabels) &&
+            (request.operation == 'DELETE' || variables.pvNewClaimNS == '' ||
+              (variables.pvOldClaimNS != '' && variables.pvNewClaimNS == variables.pvOldClaimNS) ||
+              variables.pvNewClaimOwned))))
       message: NVCA may only write CSI PersistentVolumes bound to claims in namespaces it owns.
       reason: Forbidden
     # StorageClasses, agent only: the SMB class of a namespace it owns, with no

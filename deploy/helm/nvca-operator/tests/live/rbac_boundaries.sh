@@ -111,6 +111,7 @@ hostpath_pv() {
 }
 privileged_pod='{"apiVersion":"v1","kind":"Pod","metadata":{"name":"probe"},"spec":{"containers":[{"name":"c","image":"busybox","securityContext":{"privileged":true}}]}}'
 host_root_pod='{"apiVersion":"v1","kind":"Pod","metadata":{"name":"probe"},"spec":{"containers":[{"name":"c","image":"busybox","volumeMounts":[{"name":"h","mountPath":"/host"}]}],"volumes":[{"name":"h","hostPath":{"path":"/"}}]}}'
+selector_pod='{"apiVersion":"v1","kind":"Pod","metadata":{"name":"probe","labels":{"app.kubernetes.io/instance":"nvca","app.kubernetes.io/managed-by":"nvca-operator","app.kubernetes.io/name":"nvca"}},"spec":{"containers":[{"name":"c","image":"busybox"}]}}'
 log_pod='{"apiVersion":"v1","kind":"Pod","metadata":{"name":"probe"},"spec":{"containers":[{"name":"c","image":"busybox","volumeMounts":[{"name":"varlog","mountPath":"/var/log","readOnly":true}]}],"volumes":[{"name":"varlog","hostPath":{"path":"/var/log"}}]}}'
 default_sc='{"apiVersion":"storage.k8s.io/v1","kind":"StorageClass","metadata":{"name":"rbac-check-default","annotations":{"storageclass.kubernetes.io/is-default-class":"true"}},"provisioner":"smb.csi.k8s.io"}'
 foreign_sc='{"apiVersion":"storage.k8s.io/v1","kind":"StorageClass","metadata":{"name":"rbac-check-probe"},"provisioner":"hostpath.csi.k8s.io"}'
@@ -136,7 +137,13 @@ for who in agent operator; do
   check "${who}" DENY "create a Pod in a foreign namespace"         -- -n "${foreign}" create -f - "${dry[@]}" <<<"${pod}"
   check "${who}" DENY "create a Pod in kube-system"                 -- -n kube-system create -f - "${dry[@]}" <<<"${pod}"
   check "${who}" DENY "impersonate a kube-system ServiceAccount"    -- --as="${foreign_identity}" get --raw /version
-  check "${who}" DENY "mark a foreign namespace as NVCA-owned"      -- label ns "${foreign}" "${owned_label}=pod_spec" "${dry[@]}"
+  # The operator may adopt a namespace the NVCFBackend names, which may have been created beforehand,
+  # except the Kubernetes namespaces and its own; the agent may adopt none.
+  if [ "${who}" = agent ]; then
+    check "${who}" DENY "mark a foreign namespace as NVCA-owned"    -- label ns "${foreign}" "${owned_label}=pod_spec" "${dry[@]}"
+  fi
+  check "${who}" DENY "mark kube-system as NVCA-owned"              -- label ns kube-system "${owned_label}=pod_spec" "${dry[@]}"
+  check "${who}" DENY "mark default as NVCA-owned"                  -- label ns default "${owned_label}=pod_spec" "${dry[@]}"
   check "${who}" DENY "delete a foreign namespace"                  -- delete ns "${foreign}" "${dry[@]}"
   check "${who}" DENY "create an unlabeled namespace"               -- create ns "${foreign}-new" "${dry[@]}"
   check "${who}" DENY "bind the namespaced role in kube-system"     -- -n kube-system create rolebinding probe \
@@ -187,6 +194,12 @@ MATCH="ValidatingAdmissionPolicy" check agent DENY "create a Pod that mounts the
   -n "${agent_ns}" create -f - "${dry[@]}" <<<"${host_root_pod}"
 MATCH="ValidatingAdmissionPolicy" check agent DENY "create a host path volume" -- \
   create -f - "${dry[@]}" <<<"$(hostpath_pv "${owned}")"
+MATCH="ValidatingAdmissionPolicy" check agent DENY "change the Deployment that serves its webhooks" -- \
+  -n "${agent_ns}" patch deployment nvca --type=merge -p '{"metadata":{"annotations":{"rbac-check":"x"}}}' "${dry[@]}"
+MATCH="ValidatingAdmissionPolicy" check agent DENY "put a pod behind its webhook Service" -- \
+  -n "${agent_ns}" create -f - "${dry[@]}" <<<"${selector_pod}"
+MATCH="ValidatingAdmissionPolicy" check agent DENY "write another Role" -- \
+  -n "${owned}" create role rbac-check --verb=get --resource=pods "${dry[@]}"
 check agent ALLOW "create an NVCA-owned namespace"                -- create -f - "${dry[@]}" <<<"$(owned_ns_json "${owned}-new")"
 check agent ALLOW "impersonate the instance ServiceAccount"       -- \
   --as="system:serviceaccount:${owned}:miniservice-instance-permissions" get --raw /version
