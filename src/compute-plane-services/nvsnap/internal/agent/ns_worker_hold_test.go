@@ -257,7 +257,10 @@ func TestCaptureDecisionReleasesReplacementWorker(t *testing.T) {
 			Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("1")}}}}},
 		Status: corev1.PodStatus{Phase: corev1.PodRunning},
 	}
-	kc := fake.NewSimpleClientset(gpu, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns, UID: "ns-uid", Labels: map[string]string{"function-version-id": "version"}}})
+	// n1, a GPU node: the agent runs there (AgentPlaced), so its agent decides.
+	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "n1"},
+		Status: corev1.NodeStatus{Allocatable: corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("1")}}}
+	kc := fake.NewSimpleClientset(gpu, node, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns, UID: "ns-uid", Labels: map[string]string{"function-version-id": "version"}}})
 	a := &Agent{kubeClient: kc, log: quietLog(), config: Config{CheckpointDir: t.TempDir(), NodeName: "n1"}}
 	n := a.namespaceCapture()
 	pods := kc.CoreV1().Pods(ns)

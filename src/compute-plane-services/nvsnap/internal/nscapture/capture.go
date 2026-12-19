@@ -311,20 +311,30 @@ func (c *Capturer) decide(ctx context.Context, ns string, nsLabels map[string]st
 	if scope, ok := c.Config.Scope(nsLabels); ok {
 		key = RecordKey(scope, c.Driver)
 	}
+	place := c.placement(ctx)
 	var ref *Refusal
 	if errors.As(err, &ref) {
-		// Only the node of the lowest member by name speaks for a
-		// namespace it cannot plan: one decision, not one per node.
+		// Only the leader's node (leaderNode, over the members by name)
+		// speaks for a namespace it cannot plan: one decision, not one
+		// per node.
 		ms := c.Config.Members(pods)
-		if len(ms.Members) > 0 && ms.Members[0].Spec.NodeName != c.Node {
-			return CaptureResult{Outcome: CaptureNotLeader}
+		if len(ms.Members) > 0 {
+			node, lerr := leaderNode(place, ms.Members)
+			if lerr != nil {
+				return CaptureResult{Outcome: CaptureWait, Detail: lerr.Error()}
+			}
+			if node != c.Node {
+				return CaptureResult{Outcome: CaptureNotLeader}
+			}
 		}
 		return c.refuse(ctx, key, ms.Members, ref)
 	}
 	if err != nil {
 		return CaptureResult{Outcome: CaptureWait, Detail: err.Error()}
 	}
-	if plan.Leader().Spec.NodeName != c.Node {
+	if node, lerr := leaderNode(place, plan.Pods()); lerr != nil {
+		return CaptureResult{Outcome: CaptureWait, Key: key, Detail: lerr.Error()}
+	} else if node != c.Node {
 		return CaptureResult{Outcome: CaptureNotLeader, Key: key}
 	}
 	// The leader is the whole namespace's, so one node decides whatever
@@ -361,6 +371,14 @@ func (c *Capturer) decide(ctx context.Context, ns string, nsLabels map[string]st
 	// the controllers' spec, never from when pods were created (a pod
 	// replaced late is no ordered start), and before the warm wait, so
 	// the edge is not held for a capture that will not happen.
+	// A member where no agent runs can never be captured: decided now,
+	// before the warm wait, so the edge is not held for nothing either.
+	if off, perr := offPlacement(place, plan.Pods()); perr != nil {
+		res.Outcome, res.Detail = CaptureWait, perr.Error()
+		return res
+	} else if off != "" {
+		return c.with(res, c.refuse(ctx, key, plan.Edge, refuse(ReasonNoNodeAgent, "%s; not captured", off)))
+	}
 	if lister, ok := c.Scale.(ControllerLister); ok {
 		ctrls, err := c.listControllers(ctx, lister, ns)
 		if err != nil {

@@ -423,10 +423,21 @@ A build that changes the slot or namespace-dependence rule captures each older-r
 new namespaces of the configuration for it; their held pods carry `nvsnap.io/held-for-rule`. When those namespaces are
 refused (one structural refusal, or 3 of them with transient ones; a held namespace never decided whose hold ends counts
 as a transient `hold-expired` refusal: the edge gate's expiry, or in worker hold mode the worker hold lapsing after 2 h;
-`agents-unsettled` and `record-busy` refusals are not counted), the recapture is spent: warning `the recapture for the current rule was refused`,
+`agents-unsettled` and `record-busy` refusals are not counted; `no-node-agent` is), the recapture is spent: warning `the recapture for the current rule was refused`,
 event `NvsnapRuleRecaptureSpent` on the held pod, `nvsnap_namespace_capture_rule_recapture_spent_total{class}`. The
 configuration then starts cold until its record is retired. The record's `ruleRecaptureRefused` says which namespace
 and why; once the cause is fixed, delete the record to capture the configuration again.
+
+### Member on a node without an agent
+
+Warning `namespace capture: not captured; the namespace serves cold` with `reason=no-node-agent`: a member of the
+function's namespace (often a CPU-only pod: a Dynamo frontend, etcd, NATS, a telemetry collector) runs on a node
+outside the agent DaemonSet's placement (`agent.nodeSelector`, `agent.nodeAffinity`, `agent.tolerations`), usually a
+CPU node. No agent can capture it, so the namespace is refused at once and serves cold; nothing is held for it. The
+next scale-up is tried again, and is captured if all its members land on nodes the agent runs on. If the same
+function is refused this way every time, either keep its pods on the agent's nodes (the function's own node
+selector) or widen the agent's placement to the nodes its CPU pods use. Three such refusals of namespaces held for a
+rule recapture spend that recapture ([Rule recapture spent](#rule-recapture-spent)).
 
 A `verifying` record whose namespace has ended (deleted, or created again under the same name) becomes `abandoned`, a
 final state, in the same sweep. It does not block the configuration's next capture: abandoned captures are not

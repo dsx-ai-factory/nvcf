@@ -359,6 +359,7 @@ member:
 | Step | What | Reused code |
 |---|---|---|
 | Plan | members, slots, edge, member addresses | `internal/nscapture` |
+| Placement | the leader is the first member on a node the agent runs on; a member on a node outside the agent's placement refuses the namespace before the warm wait ([Agent placement](#agent-placement)) | `nscapture.leaderNode`, `offPlacement` |
 | Ordered start | refuse, before anything stops, a namespace whose controllers start its members in order ([Ordered start](#ordered-start)) | `nscapture.StartsInOrder` |
 | Preflight | the v1 capture preflight on every member | `capture_preflight.go` |
 | Hold mode | every worker reports itself held, or fall back to the edge hold | `Capturer.holdMode`, `/v1/pods/{ns}/{pod}/worker-state` |
@@ -375,6 +376,38 @@ Member addresses are every member's pod IPs plus the cluster IPs of every
 Service whose selected pods are all members, so a worker's connection to
 its etcd through the etcd Service is kept. The v1 single-backend Service
 aliases (`serviceAddrs`) are kept for the restore.
+
+### Agent placement
+
+One agent decides a namespace: the agent of the leader's node. The leader
+is the first member, in slot order, on a node the agent runs on: the agent
+DaemonSet's placement (its node selector, affinity and tolerations, the
+chart's `--webhook-agent-placement`; without one, a node with GPUs), read
+from the node's labels and taints (`AgentPlacement`), so every agent picks
+the same leader. A node outside the placement that an agent pod runs on all
+the same (a NoSchedule taint added after the agent started) counts as one
+the agent runs on. A member on a node outside the placement (a CPU frontend,
+etcd or a telemetry collector the scheduler put on a CPU node) is passed
+over: were it the leader, no agent would ever decide the namespace, and
+its edge would stay held. A member not scheduled yet ahead of the first
+placed one leaves the leader open, so nothing is decided until it is
+placed. A node whose placement cannot be read is waited on.
+
+No agent can capture a member outside the placement, and none will come,
+so the namespace is refused (`no-node-agent`, transient) before the warm
+wait, its edge released at once: it serves cold, and another pod set,
+placed elsewhere, may be captured. A member left out (it would not be
+captured anyway) does not count. A node inside the placement whose agent
+pod is not there yet (a rollout, a new node) is not this: it is
+`agents-unsettled`, waited out.
+
+Known misses: a node labelled for the agent only after a member landed on
+it (a new GPU node before its labels) is read as outside the placement for
+up to a minute (each agent keeps a node's answer that long), and refused
+then. A held edge on a node without an agent is still held with no bound
+when nothing can decide the namespace: no member is on a node the agent
+runs on, a member that never schedules sorts first, or the leader node's
+agent never starts.
 
 ### Ordered start
 
@@ -1291,7 +1324,8 @@ unused; v1 records are untouched by v2.
 | `member-changed` | transient | a member added, removed or restarted during the attempt |
 | `edge-not-held` | transient | an edge pod received data from a non-member before the vote (a kubelet probe is not; [Edge hold](#edge-hold)), or its connections could not be read |
 | `edge-dependency` | transient | a member has not started while the edge is held |
-| `agents-unsettled` | transient | the members' node agents are not settled: two revisions (a rollout in progress), one terminating, not Ready, or missing; or a member's agent cannot be connected to for a preflight, peers or edge-sample call (dial refused, unroutable or timed out: an agent restarting after the settled check) |
+| `agents-unsettled` | transient | the members' node agents are not settled: two revisions (a rollout in progress), one terminating, not Ready, or not there yet on a node in the agent's placement; or a member's agent cannot be connected to for a preflight, peers or edge-sample call (dial refused, unroutable or timed out: an agent restarting after the settled check) |
+| `no-node-agent` | transient | a member runs on a node outside the agent's placement (a CPU node outside the agent DaemonSet's affinity): no agent can capture it and none will come, so it is decided before the warm wait ([Agent placement](#agent-placement)); counted toward spending a rule recapture; another pod set may be placed where agents run |
 | `member-settling` | transient | a member that restarted may be crash-looping (read between two back-offs), or whether a member reaches it could not be read: waited on, `not-warm` past the bound ([Left-out members](#left-out-members)) |
 | `record-busy` | transient | another capture of the function version is writing the record |
 | `not-warm` | transient | a member restarted before the capture: it is never warm, so its pod set is never captured. A crash-looping member with no GPU that is not the edge is left out instead ([Left-out members](#left-out-members)) |

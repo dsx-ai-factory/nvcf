@@ -98,6 +98,9 @@ type nsCapture struct {
 	sessions *nscapture.Sessions
 	scale    nscapture.ScaleReader
 
+	// placed: node name -> placedAnswer, AgentPlaced's cache.
+	placed sync.Map
+
 	// running: namespace -> an attempt of it runs on this agent.
 	running sync.Map
 	// next: namespace -> time.Time before which it is not attempted again.
@@ -657,6 +660,63 @@ func memberIPs(plan *nscapture.Plan) map[string]bool {
 	}
 	return out
 }
+
+// placedTTL is how long AgentPlaced keeps a node's answer: every agent
+// with a member asks for every member's node on every attempt, and the
+// answer, from the node's labels and taints, rarely changes.
+const placedTTL = time.Minute
+
+// placedAnswer is a node's cached AgentPlaced answer.
+type placedAnswer struct {
+	placed bool
+	at     time.Time
+}
+
+// placedNow is AgentPlaced's clock.
+var placedNow = time.Now
+
+// AgentPlaced is nscapture.AgentPlacement: whether an agent runs on node,
+// or will: node is one the agent DaemonSet runs on (nodeInAgentPlacement,
+// whether or not its agent pod is there yet), or an agent pod runs on it
+// all the same (a NoSchedule taint added after the agent started, which
+// the DaemonSet does not evict it for). An answer is kept placedTTL; an
+// error is not kept.
+func (e *nsEngine) AgentPlaced(ctx context.Context, node string) (bool, error) {
+	if v, ok := e.n.placed.Load(node); ok {
+		if a := v.(placedAnswer); placedNow().Sub(a.at) < placedTTL {
+			return a.placed, nil
+		}
+	}
+	placed, err := e.n.a.nodeInAgentPlacement(ctx, node)
+	if err != nil {
+		return false, err
+	}
+	if !placed {
+		if placed, err = e.n.a.agentPodOn(ctx, node); err != nil {
+			return false, err
+		}
+	}
+	e.n.placed.Store(node, placedAnswer{placed: placed, at: placedNow()})
+	return placed, nil
+}
+
+// agentPodOn reports whether a node agent pod that is not terminating is
+// bound to node.
+func (a *Agent) agentPodOn(ctx context.Context, node string) (bool, error) {
+	pods, err := a.kubeClient.CoreV1().Pods(a.criuFailedNamespace()).List(ctx, metav1.ListOptions{
+		LabelSelector: agentLabelSelector, FieldSelector: "spec.nodeName=" + node})
+	if err != nil {
+		return false, fmt.Errorf("list the node agents on %s: %w", node, err)
+	}
+	for i := range pods.Items {
+		if p := &pods.Items[i]; p.Spec.NodeName == node && p.DeletionTimestamp == nil {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+var _ nscapture.AgentPlacement = (*nsEngine)(nil)
 
 func (e *nsEngine) Preflight(ctx context.Context, plan *nscapture.Plan) *nscapture.Refusal {
 	a := e.n.a

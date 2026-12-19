@@ -43,6 +43,10 @@ type fakeEngine struct {
 	serving        string
 	marks, unmarks int
 	preflight      *Refusal
+	// unplaced: nodes outside the agent's placement (AgentPlaced);
+	// placementErr: AgentPlaced's error.
+	unplaced     map[string]bool
+	placementErr error
 	// inbound: pod name -> its successive connection samples.
 	inbound map[string][][]Conn
 	sampled map[string]int
@@ -200,6 +204,13 @@ func (e *fakeEngine) setHold(edge []*corev1.Pod, status corev1.ConditionStatus, 
 			q.Status.Conditions = append(conds, corev1.PodCondition{Type: capturehold.Condition, Status: status, Reason: reason})
 		}
 	}
+}
+
+func (e *fakeEngine) AgentPlaced(_ context.Context, node string) (bool, error) {
+	if e.placementErr != nil {
+		return false, e.placementErr
+	}
+	return !e.unplaced[node], nil
 }
 
 func (e *fakeEngine) Preflight(_ context.Context, plan *Plan) *Refusal {
