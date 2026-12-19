@@ -37,6 +37,7 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 
 	openairesponses "github.com/dsx-ai-factory/nvcf/src/invocation-plane-services/llm-gateway/api/adapters/openairesponses"
+	jsonenc "github.com/dsx-ai-factory/nvcf/src/invocation-plane-services/llm-gateway/internal/encoding/json"
 	"github.com/dsx-ai-factory/nvcf/src/invocation-plane-services/llm-gateway/internal/must"
 	"github.com/dsx-ai-factory/nvcf/src/invocation-plane-services/llm-gateway/internal/ptr"
 	"github.com/dsx-ai-factory/nvcf/src/invocation-plane-services/llm-gateway/models"
@@ -214,18 +215,18 @@ func rewriteResponsesProxyBody(body []byte, model string, stream bool) ([]byte, 
 		return nil, fmt.Errorf("unmarshal responses request: %w", err)
 	}
 
-	encodedModel, err := json.Marshal(model)
+	encodedModel, err := jsonenc.MarshalNoEscapeHTML(model)
 	if err != nil {
 		return nil, fmt.Errorf("marshal responses model: %w", err)
 	}
-	encodedStream, err := json.Marshal(stream)
+	encodedStream, err := jsonenc.MarshalNoEscapeHTML(stream)
 	if err != nil {
 		return nil, fmt.Errorf("marshal responses stream flag: %w", err)
 	}
 
 	payload["model"] = encodedModel
 	payload["stream"] = encodedStream
-	return json.Marshal(payload)
+	return jsonenc.MarshalNoEscapeHTML(payload)
 }
 
 func (h *ResponsesHandlers) dispatchNativeResponsesRequest(
@@ -251,7 +252,7 @@ func (h *ResponsesHandlers) dispatchNativeResponsesRequest(
 			Path:          stargatePath(c.Request().URL.Path),
 			RawQuery:      c.Request().URL.RawQuery,
 			Header:        headers,
-			Body:          io.NopCloser(bytes.NewReader(body)),
+			Body:          provider.BytesBody(body),
 			ContentLength: int64(len(body)),
 			InputTokens:   request.InputTokens,
 			TokenEstimate: request.InputTokens + request.MaxOutputTokens,
