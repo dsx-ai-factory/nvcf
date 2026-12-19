@@ -239,13 +239,16 @@ func logCompletedHTTPRequest(ctx context.Context, gc *GatewayContext, requestSta
 
 // completionLogEvent logs request-router rejections at info or above with
 // router_error_code, because clients see the code only when
-// ExposeRouterErrorCodes is enabled.
+// ExposeRouterErrorCodes is enabled. It logs a body refused for the outbound
+// limit at info with body_limit=outbound, because the client gets the same 413
+// as for the inbound limit.
 func completionLogEvent(ctx context.Context, statusCode int, err error) *zerolog.Event {
 	var upstream *provider.UpstreamError
 	routerCode := ""
 	if errors.As(err, &upstream) {
 		routerCode = upstream.RouterCode
 	}
+	outboundLimit := errors.Is(err, provider.ErrOutboundBodyTooLarge)
 	var log *zerolog.Event
 	switch {
 	case statusCode >= http.StatusInternalServerError:
@@ -253,13 +256,16 @@ func completionLogEvent(ctx context.Context, statusCode int, err error) *zerolog
 		if err != nil {
 			log = log.Err(provider.TelemetryError(err))
 		}
-	case routerCode != "":
+	case routerCode != "" || outboundLimit:
 		log = telemetry.Logger(ctx).Info()
 	default:
 		return telemetry.Logger(ctx).Debug()
 	}
 	if routerCode != "" {
 		log = log.Str("router_error_code", routerCode)
+	}
+	if outboundLimit {
+		log = log.Str("body_limit", "outbound")
 	}
 	return log
 }

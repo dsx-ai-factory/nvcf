@@ -311,6 +311,7 @@ Useful overrides:
   decoded member names as 6-byte escapes. The decision and System One routes
   forward the client's bytes and replace only top-level `model` values. A
   forwarded body more than 1 MiB over the limit also gets 413 and is not sent.
+  The gateway logs that 413 at info with `body_limit=outbound`.
 - `NVCF_DECISION_IMAGE_TOKENS` for the flat input token estimate of each image
   on the decision routes (default `1024`, must be `0` or more). The Helm
   chart sets it with `llmApiGateway.config.decisionImageTokens`.

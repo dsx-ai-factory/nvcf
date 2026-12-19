@@ -18,6 +18,7 @@ limitations under the License.
 package api
 
 import (
+	"bytes"
 	"context"
 	"net/http"
 	"net/http/httptest"
@@ -26,6 +27,8 @@ import (
 	"testing"
 
 	echo "github.com/labstack/echo/v4"
+	"github.com/rs/zerolog"
+	zlog "github.com/rs/zerolog/log"
 	"github.com/stretchr/testify/require"
 
 	"github.com/dsx-ai-factory/nvcf/src/invocation-plane-services/llm-gateway/config"
@@ -146,9 +149,19 @@ func want413Body(t *testing.T, path, requestID string) string {
 	}
 }
 
-func TestForwardedBodyOverOutboundLimitGets413InRouteFormat(t *testing.T) {
-	t.Parallel()
+// overOutboundLimitRequest is a request whose body is under a 2 MiB inbound
+// limit and grows past the 3 MiB outbound limit when the gateway re-encodes it.
+type overOutboundLimitRequest struct {
+	name         string
+	path         string
+	contentType  string
+	upstreamBody string
+	clientBody   string
+}
 
+// overOutboundLimitRequests returns one such request per route that re-encodes
+// or rewrites the client's JSON.
+func overOutboundLimitRequests() []overOutboundLimitRequest {
 	// With a 2 MiB inbound limit the outbound limit is 3 MiB. 600,000 U+2028
 	// characters make a body of about 1.8 MB that re-encodes to about 3.6 MB.
 	// The decision routes keep the client's bytes apart from model values, so
@@ -156,13 +169,7 @@ func TestForwardedBodyOverOutboundLimitGets413InRouteFormat(t *testing.T) {
 	// 1.4 MB in and 4 MB out.
 	member := u2028Member(600_000)
 	decisionBody := `{` + duplicateModelMembers(120_000) + `"model":"fn-alpha/company/decision-model","input":"hi","questions":[{"type":"predicate","name":"escalate"}]}`
-	tests := []struct {
-		name         string
-		path         string
-		contentType  string
-		upstreamBody string
-		clientBody   string
-	}{
+	return []overOutboundLimitRequest{
 		{
 			name:         "chat",
 			path:         "/v1/chat/completions",
@@ -213,8 +220,12 @@ func TestForwardedBodyOverOutboundLimitGets413InRouteFormat(t *testing.T) {
 			clientBody:   decisionBody,
 		},
 	}
+}
 
-	for _, tt := range tests {
+func TestForwardedBodyOverOutboundLimitGets413InRouteFormat(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range overOutboundLimitRequests() {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
@@ -231,6 +242,50 @@ func TestForwardedBodyOverOutboundLimitGets413InRouteFormat(t *testing.T) {
 			require.JSONEq(t, want413Body(t, tt.path, requestID), rec.Body.String())
 		})
 	}
+}
+
+// Clients get the same 413 for the inbound and outbound limits, so the
+// completion log says when the outbound limit refused the body, at info so it
+// shows with debug logs off. Not parallel: it replaces the global logger.
+func TestOutboundLimitRefusalIsLoggedWithItsLimit(t *testing.T) {
+	var logs bytes.Buffer
+	oldLogger := zlog.Logger
+	zlog.Logger = zerolog.New(&logs)
+	t.Cleanup(func() { zlog.Logger = oldLogger })
+
+	serve := func(t *testing.T, path, contentType, upstreamBody, clientBody string) string {
+		t.Helper()
+		logs.Reset()
+		upstream := newPassthroughUpstream(t, contentType, upstreamBody)
+		cfg := config.Default()
+		cfg.Server.MaxRequestBodyBytes = 2 << 20
+		e := newPassthroughAPIWithConfig(t, upstream.server.URL, cfg)
+
+		rec := servePassthroughRequest(t, e, path, clientBody)
+		require.Equal(t, http.StatusRequestEntityTooLarge, rec.Code, rec.Body.String())
+		for _, line := range strings.Split(logs.String(), "\n") {
+			if strings.Contains(line, `"message":"completed http request"`) {
+				require.Contains(t, line, `"status":413`)
+				return line
+			}
+		}
+		require.FailNow(t, "no completion log", logs.String())
+		return ""
+	}
+
+	for _, tt := range overOutboundLimitRequests() {
+		t.Run(tt.name, func(t *testing.T) {
+			line := serve(t, tt.path, tt.contentType, tt.upstreamBody, tt.clientBody)
+			require.Contains(t, line, `"level":"info"`)
+			require.Contains(t, line, `"body_limit":"outbound"`)
+		})
+	}
+
+	t.Run("inbound limit", func(t *testing.T) {
+		clientBody := `{"model":"fn-alpha/company-name/model-name","messages":[{"role":"user","content":"` + strings.Repeat("a", 2<<20) + `"}]}`
+		line := serve(t, "/v1/chat/completions", "text/event-stream", passthroughChatUpstreamSSE, clientBody)
+		require.NotContains(t, line, "body_limit")
+	})
 }
 
 func TestOutboundLimitFollowsInboundLimit(t *testing.T) {
