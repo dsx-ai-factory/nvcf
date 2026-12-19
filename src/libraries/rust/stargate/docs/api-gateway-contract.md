@@ -300,9 +300,10 @@ running when the timeout expired, so the timeout is too short. One close
 linger later, Pylon closes the tunnels that still carry those requests, so the
 routers end them then instead of at their tunnel idle timeout. The close is a
 single packet sent just before Pylon exits; if it is lost, those requests still
-end only at the tunnel idle timeout, about 20 s later. A streamed response cut
-this way ends without `[DONE]`, and through a raw QUIC relay it can end without
-a transport error, so treat a stream that ends without `[DONE]` as failed.
+end only at the tunnel idle timeout, which takes about 15 to 20 s with the
+default router settings. A streamed response cut this way ends without
+`[DONE]`, and through a raw QUIC relay it can end without a transport error, so
+treat a stream that ends without `[DONE]` as failed.
 
 A router that leaves Pylon's discovery topology, for example when it turns
 unready, gets the same drain: Pylon closes that registration, then drains the
