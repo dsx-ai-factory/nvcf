@@ -167,6 +167,7 @@ func TestSetupRequestsNamespaceRollsBackItsGrant(t *testing.T) {
 	operator := rbacv1.Subject{Kind: rbacv1.ServiceAccountKind, Namespace: "nvca-operator", Name: "nvca-operator"}
 	agent := k8sutil.AgentSubject(DefaultNVCASystemNamespace)
 	other := rbacv1.Subject{Kind: rbacv1.ServiceAccountKind, Namespace: ns, Name: "team-bot"}
+	earlierAgent := k8sutil.AgentSubject("old-system")
 	binding := func(subjects ...rbacv1.Subject) *rbacv1.RoleBinding {
 		return &rbacv1.RoleBinding{
 			ObjectMeta: metav1.ObjectMeta{Name: k8sutil.NamespacedRoleBindingName, Namespace: ns},
@@ -176,6 +177,9 @@ func TestSetupRequestsNamespaceRollsBackItsGrant(t *testing.T) {
 	}
 	// run sets up the namespace once per answer: nil lets the ServiceAccount
 	// write succeed, an error fails it.
+	// failIdentity makes the operator's identity lookup fail from its nth call
+	// within one setup, so the grant itself fails after the record is written.
+	failIdentity := 0
 	run := func(t *testing.T, pre *rbacv1.RoleBinding, answers ...error) (*rbacv1.RoleBinding, error) {
 		t.Helper()
 		ctx := newTestContext()
@@ -191,7 +195,16 @@ func TestSetupRequestsNamespaceRollsBackItsGrant(t *testing.T) {
 			}
 			return true, nil, answer
 		})
+		lookups := 0
+		c.PrependReactor("create", "selfsubjectreviews", func(k8stesting.Action) (bool, runtime.Object, error) {
+			lookups++
+			if failIdentity > 0 && lookups >= failIdentity {
+				return true, nil, forbidden
+			}
+			return false, nil, nil
+		})
 		for _, answer = range answers {
+			lookups = 0
 			_ = bc.setupRequestsNamespace(ctx, k8sBackend(), ns)
 		}
 		rb, err := c.RbacV1().RoleBindings(ns).Get(ctx, k8sutil.NamespacedRoleBindingName, metav1.GetOptions{})
@@ -239,9 +252,42 @@ func TestSetupRequestsNamespaceRollsBackItsGrant(t *testing.T) {
 		// An earlier attempt created the binding; a subject has gone missing
 		// since. The retry must not replace that record with a narrower one.
 		pre := binding(agent)
-		pre.Annotations = map[string]string{pendingRequestsAccessAnnotation: pendingRequestsAccessCreated}
+		pre.Annotations = map[string]string{pendingRequestsAccessAnnotation: pendingRequestsAccess{Created: true}.encode()}
 		_, err := run(t, pre, forbidden)
 		gone(t, err)
+	})
+	t.Run("a failed grant removes a binding it created", func(t *testing.T) {
+		// The second identity lookup is the grant's own, after the binding
+		// was created.
+		failIdentity = 2
+		t.Cleanup(func() { failIdentity = 0 })
+		_, err := run(t, nil, nil)
+		gone(t, err)
+	})
+	t.Run("a failed grant removes the subjects it added to an existing binding", func(t *testing.T) {
+		failIdentity = 2
+		t.Cleanup(func() { failIdentity = 0 })
+		rb, err := run(t, binding(other), nil)
+		require.NoError(t, err)
+		assert.Equal(t, []rbacv1.Subject{other}, rb.Subjects)
+		assert.NotContains(t, rb.Annotations, pendingRequestsAccessAnnotation)
+	})
+	t.Run("a failure restores an earlier agent the setup replaced", func(t *testing.T) {
+		rb, err := run(t, binding(earlierAgent, operator, other), forbidden)
+		require.NoError(t, err)
+		assert.ElementsMatch(t, []rbacv1.Subject{earlierAgent, operator, other}, rb.Subjects)
+		assert.NotContains(t, rb.Annotations, pendingRequestsAccessAnnotation)
+	})
+	t.Run("a transient failure then a permanent one restores an earlier agent", func(t *testing.T) {
+		rb, err := run(t, binding(earlierAgent, operator), transient, forbidden)
+		require.NoError(t, err)
+		assert.ElementsMatch(t, []rbacv1.Subject{earlierAgent, operator}, rb.Subjects)
+	})
+	t.Run("a setup that succeeds replaces an earlier agent", func(t *testing.T) {
+		rb, err := run(t, binding(earlierAgent, operator), nil)
+		require.NoError(t, err)
+		assert.ElementsMatch(t, []rbacv1.Subject{agent, operator}, rb.Subjects)
+		assert.NotContains(t, rb.Annotations, pendingRequestsAccessAnnotation)
 	})
 	t.Run("access that existed before is kept", func(t *testing.T) {
 		rb, err := run(t, binding(agent, operator, other), forbidden)

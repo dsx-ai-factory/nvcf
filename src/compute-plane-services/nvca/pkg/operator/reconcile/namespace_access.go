@@ -352,14 +352,18 @@ func (bc *BackendK8sCache) ensureNamespaceAccess(ctx context.Context, nb *nvidia
 	}
 	agent := k8sutil.AgentSubject(getSystemNamespace(nb))
 	subjects := []rbacv1.Subject{agent, operator}
-	// An agent of an earlier system namespace loses its access here.
-	staleAgent := func(s rbacv1.Subject) bool {
-		return s.Kind == rbacv1.ServiceAccountKind && s.Name == agent.Name && s.Namespace != agent.Namespace
-	}
-	if err := k8sutil.EnsureNamespaceAccessReplacing(ctx, bc.clients.K8s, namespace, subjects, staleAgent); err != nil {
+	if err := k8sutil.EnsureNamespaceAccessReplacing(ctx, bc.clients.K8s, namespace, subjects, staleAgentOf(agent)); err != nil {
 		return fmt.Errorf("grant access to namespace %s: %w", namespace, err)
 	}
 	return nil
+}
+
+// staleAgentOf reports the agent of an earlier system namespace, which loses
+// its access where the current agent is bound.
+func staleAgentOf(agent rbacv1.Subject) func(rbacv1.Subject) bool {
+	return func(s rbacv1.Subject) bool {
+		return s.Kind == rbacv1.ServiceAccountKind && s.Name == agent.Name && s.Namespace != agent.Namespace
+	}
 }
 
 // ensureExistingNamespaceAccess is ensureNamespaceAccess for a namespace that

@@ -283,44 +283,68 @@ func validateRequestsNamespaceConfig(mergeCfg nvcaconfig.Config) error {
 }
 
 // pendingRequestsAccessAnnotation records, on the requests namespace's
-// nvca-namespaced RoleBinding, what an unfinished setup added there: "created"
-// for a binding it created, or the JSON list of subjects it added.
+// nvca-namespaced RoleBinding, what an unfinished setup changed there, as a
+// JSON pendingRequestsAccess.
 const pendingRequestsAccessAnnotation = "nvca.nvcf.nvidia.io/pending-requests-access"
 
-const pendingRequestsAccessCreated = "created"
+// pendingRequestsAccess is what an unfinished requests-namespace setup changes
+// on the binding: that it created the binding, or the subjects it adds and the
+// earlier agents it removes.
+type pendingRequestsAccess struct {
+	Created bool             `json:"created,omitempty"`
+	Added   []rbacv1.Subject `json:"added,omitempty"`
+	Removed []rbacv1.Subject `json:"removed,omitempty"`
+}
 
-// pendingRequestsAccess returns what the coming grant will add to the
+func (p pendingRequestsAccess) empty() bool {
+	return !p.Created && len(p.Added) == 0 && len(p.Removed) == 0
+}
+
+func (p pendingRequestsAccess) encode() string {
+	if p.empty() {
+		return ""
+	}
+	b, _ := json.Marshal(p)
+	return string(b)
+}
+
+// planRequestsAccess returns what the coming grant will change in the
 // requests namespace, carrying over a record an earlier attempt left.
-func (bc *BackendK8sCache) pendingRequestsAccess(ctx context.Context, nb *nvidiaiov1.NVCFBackend,
-	namespace string) (string, error) {
+func (bc *BackendK8sCache) planRequestsAccess(ctx context.Context, nb *nvidiaiov1.NVCFBackend,
+	namespace string) (pendingRequestsAccess, error) {
 	rb, err := bc.clients.K8s.RbacV1().RoleBindings(namespace).Get(ctx, k8sutil.NamespacedRoleBindingName, metav1.GetOptions{})
 	if k8serr.IsNotFound(err) {
-		return pendingRequestsAccessCreated, nil
+		return pendingRequestsAccess{Created: true}, nil
 	}
 	if err != nil {
-		return "", fmt.Errorf("get RoleBinding %s/%s: %w", namespace, k8sutil.NamespacedRoleBindingName, err)
+		return pendingRequestsAccess{}, fmt.Errorf("get RoleBinding %s/%s: %w", namespace, k8sutil.NamespacedRoleBindingName, err)
 	}
 	if v, ok := rb.Annotations[pendingRequestsAccessAnnotation]; ok {
-		return v, nil
+		var p pendingRequestsAccess
+		if err := json.Unmarshal([]byte(v), &p); err != nil {
+			return pendingRequestsAccess{}, fmt.Errorf("read %s on RoleBinding %s/%s: %w", pendingRequestsAccessAnnotation,
+				namespace, k8sutil.NamespacedRoleBindingName, err)
+		}
+		return p, nil
 	}
 	operator, err := bc.operatorSubject(ctx)
 	if err != nil {
-		return "", err
+		return pendingRequestsAccess{}, err
 	}
-	var added []rbacv1.Subject
-	for _, s := range []rbacv1.Subject{k8sutil.AgentSubject(getSystemNamespace(nb)), operator} {
+	agent := k8sutil.AgentSubject(getSystemNamespace(nb))
+	var p pendingRequestsAccess
+	for _, s := range []rbacv1.Subject{agent, operator} {
 		if !slices.Contains(rb.Subjects, s) {
-			added = append(added, s)
+			p.Added = append(p.Added, s)
 		}
 	}
-	if len(added) == 0 {
-		return "", nil
+	stale := staleAgentOf(agent)
+	for _, s := range rb.Subjects {
+		if stale(s) && s != operator {
+			p.Removed = append(p.Removed, s)
+		}
 	}
-	b, err := json.Marshal(added)
-	if err != nil {
-		return "", err
-	}
-	return string(b), nil
+	return p, nil
 }
 
 // createRequestsAccessBinding creates the requests namespace's nvca-namespaced
@@ -337,7 +361,7 @@ func (bc *BackendK8sCache) createRequestsAccessBinding(ctx context.Context, nb *
 			Name:        k8sutil.NamespacedRoleBindingName,
 			Namespace:   namespace,
 			Labels:      map[string]string{ManagedbyLabelKey: nvcaoptypes.NVCAModuleName},
-			Annotations: map[string]string{pendingRequestsAccessAnnotation: pendingRequestsAccessCreated},
+			Annotations: map[string]string{pendingRequestsAccessAnnotation: pendingRequestsAccess{Created: true}.encode()},
 		},
 		RoleRef:  rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: k8sutil.NamespacedRoleName},
 		Subjects: []rbacv1.Subject{k8sutil.AgentSubject(getSystemNamespace(nb)), operator},
@@ -385,22 +409,27 @@ func (bc *BackendK8sCache) rollBackRequestsAccess(ctx context.Context, namespace
 	if err != nil {
 		return fmt.Errorf("get RoleBinding %s/%s: %w", namespace, k8sutil.NamespacedRoleBindingName, err)
 	}
-	pending, ok := rb.Annotations[pendingRequestsAccessAnnotation]
+	v, ok := rb.Annotations[pendingRequestsAccessAnnotation]
 	if !ok {
 		return nil
 	}
-	if pending == pendingRequestsAccessCreated {
+	var pending pendingRequestsAccess
+	if err := json.Unmarshal([]byte(v), &pending); err != nil {
+		return fmt.Errorf("read %s on RoleBinding %s/%s: %w", pendingRequestsAccessAnnotation, namespace,
+			k8sutil.NamespacedRoleBindingName, err)
+	}
+	if pending.Created {
 		if err := rbs.Delete(ctx, k8sutil.NamespacedRoleBindingName, metav1.DeleteOptions{}); err != nil && !k8serr.IsNotFound(err) {
 			return fmt.Errorf("delete RoleBinding %s/%s: %w", namespace, k8sutil.NamespacedRoleBindingName, err)
 		}
 		return nil
 	}
-	var added []rbacv1.Subject
-	if err := json.Unmarshal([]byte(pending), &added); err != nil {
-		return fmt.Errorf("read %s on RoleBinding %s/%s: %w", pendingRequestsAccessAnnotation, namespace,
-			k8sutil.NamespacedRoleBindingName, err)
+	rb.Subjects = slices.DeleteFunc(rb.Subjects, func(s rbacv1.Subject) bool { return slices.Contains(pending.Added, s) })
+	for _, s := range pending.Removed {
+		if !slices.Contains(rb.Subjects, s) {
+			rb.Subjects = append(rb.Subjects, s)
+		}
 	}
-	rb.Subjects = slices.DeleteFunc(rb.Subjects, func(s rbacv1.Subject) bool { return slices.Contains(added, s) })
 	delete(rb.Annotations, pendingRequestsAccessAnnotation)
 	if len(rb.Subjects) == 0 {
 		if err := rbs.Delete(ctx, k8sutil.NamespacedRoleBindingName, metav1.DeleteOptions{}); err != nil && !k8serr.IsNotFound(err) {
@@ -453,30 +482,12 @@ func (bc *BackendK8sCache) setupRequestsNamespace(ctx context.Context, nb *nvidi
 	}
 
 	// The grant below must not outlive a requests namespace the operator could
-	// not prepare. What this setup adds is recorded on the binding, so a retry
-	// after a transient failure still knows it: when a later step fails for
-	// good, the setup removes a binding it created, or the subjects it added to
-	// an existing one, and a successful setup clears the record. Access that
+	// not prepare. What this setup changes is recorded on the binding, so a
+	// retry after a transient failure still knows it: when a step fails for
+	// good, including the grant itself, the setup removes a binding it created,
+	// or the subjects it added to an existing one, and restores an earlier
+	// agent it replaced. A successful setup clears the record. Access that
 	// existed before the setup is kept.
-	pending, err := bc.pendingRequestsAccess(ctx, nb, requestsNamespace)
-	if err != nil {
-		return err
-	}
-	// The record goes on before the grant, so no failure can leave a grant
-	// without it.
-	switch {
-	case pending == pendingRequestsAccessCreated:
-		if err := bc.createRequestsAccessBinding(ctx, nb, requestsNamespace); err != nil {
-			return err
-		}
-	case pending != "":
-		if err := bc.recordPendingRequestsAccess(ctx, requestsNamespace, pending); err != nil {
-			return err
-		}
-	}
-	if err := bc.ensureNamespaceAccess(ctx, nb, requestsNamespace); err != nil {
-		return err
-	}
 	defer func() {
 		if retErr != nil && k8sutil.IsTransientK8sError(retErr) {
 			return
@@ -491,6 +502,25 @@ func (bc *BackendK8sCache) setupRequestsNamespace(ctx context.Context, nb *nvidi
 			core.GetLogger(ctx).WithError(err).Errorf("settle access to requests namespace %s", requestsNamespace)
 		}
 	}()
+	pending, err := bc.planRequestsAccess(ctx, nb, requestsNamespace)
+	if err != nil {
+		return err
+	}
+	// The record goes on before the grant, so no failure can leave a grant
+	// without it.
+	switch {
+	case pending.Created:
+		if err := bc.createRequestsAccessBinding(ctx, nb, requestsNamespace); err != nil {
+			return err
+		}
+	case !pending.empty():
+		if err := bc.recordPendingRequestsAccess(ctx, requestsNamespace, pending.encode()); err != nil {
+			return err
+		}
+	}
+	if err := bc.ensureNamespaceAccess(ctx, nb, requestsNamespace); err != nil {
+		return err
+	}
 
 	defaultSA := &corev1.ServiceAccount{
 		AutomountServiceAccountToken: boolPtr(false),
