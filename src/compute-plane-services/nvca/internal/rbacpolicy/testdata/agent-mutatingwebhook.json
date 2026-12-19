@@ -1,0 +1,446 @@
+{
+  "apiVersion": "admissionregistration.k8s.io/v1",
+  "kind": "MutatingWebhookConfiguration",
+  "metadata": {
+    "name": "nvca"
+  },
+  "webhooks": [
+    {
+      "admissionReviewVersions": [
+        "v1"
+      ],
+      "clientConfig": {
+        "service": {
+          "name": "nvca",
+          "namespace": "nvca-system",
+          "path": "/mutate-miniservice",
+          "port": 8443
+        }
+      },
+      "failurePolicy": "Fail",
+      "matchConditions": [
+        {
+          "expression": "request.kind.kind == 'Pod' && (!has(request.name) || request.name != 'nvcf-smb-server')",
+          "name": "exclude-smb-server-pod"
+        },
+        {
+          "expression": "request.kind.kind == 'Pod' && (!has(object.metadata.ownerReferences) || !object.metadata.ownerReferences.exists(o, o.kind == 'Job' && o.name == request.namespace + '-cred-init'))",
+          "name": "exclude-cred-init-job-pods"
+        }
+      ],
+      "matchPolicy": "Exact",
+      "name": "miniservice-mutate-create.nvca.nvcf.nvidia.io",
+      "namespaceSelector": {
+        "matchLabels": {
+          "nvca.nvcf.nvidia.io/workload-instance-type": "miniservice"
+        }
+      },
+      "objectSelector": {},
+      "reinvocationPolicy": "Never",
+      "rules": [
+        {
+          "apiGroups": [
+            ""
+          ],
+          "apiVersions": [
+            "v1"
+          ],
+          "operations": [
+            "CREATE"
+          ],
+          "resources": [
+            "pods"
+          ],
+          "scope": "Namespaced"
+        }
+      ],
+      "sideEffects": "None",
+      "timeoutSeconds": 10
+    },
+    {
+      "admissionReviewVersions": [
+        "v1"
+      ],
+      "clientConfig": {
+        "service": {
+          "name": "nvca",
+          "namespace": "nvca-system",
+          "path": "/mutate-miniservice",
+          "port": 8443
+        }
+      },
+      "failurePolicy": "Ignore",
+      "matchConditions": [
+        {
+          "expression": "request.kind.kind == 'Pod' && (!has(request.name) || request.name != 'nvcf-smb-server')",
+          "name": "exclude-smb-server-pod"
+        },
+        {
+          "expression": "request.kind.kind == 'Pod' && (!has(object.metadata.ownerReferences) || !object.metadata.ownerReferences.exists(o, o.kind == 'Job' && o.name == request.namespace + '-cred-init'))",
+          "name": "exclude-cred-init-job-pods"
+        }
+      ],
+      "matchPolicy": "Exact",
+      "name": "miniservice-mutate-update.nvca.nvcf.nvidia.io",
+      "namespaceSelector": {
+        "matchLabels": {
+          "nvca.nvcf.nvidia.io/workload-instance-type": "miniservice"
+        }
+      },
+      "objectSelector": {},
+      "reinvocationPolicy": "Never",
+      "rules": [
+        {
+          "apiGroups": [
+            ""
+          ],
+          "apiVersions": [
+            "v1"
+          ],
+          "operations": [
+            "UPDATE"
+          ],
+          "resources": [
+            "pods"
+          ],
+          "scope": "Namespaced"
+        }
+      ],
+      "sideEffects": "None",
+      "timeoutSeconds": 10
+    },
+    {
+      "admissionReviewVersions": [
+        "v1"
+      ],
+      "clientConfig": {
+        "service": {
+          "name": "nvca",
+          "namespace": "nvca-system",
+          "path": "/mutate-pod-nodeaffinity",
+          "port": 8443
+        }
+      },
+      "failurePolicy": "Fail",
+      "matchPolicy": "Equivalent",
+      "name": "mutate-pod-nodeaffinity.nvca.nvcf.nvidia.io",
+      "namespaceSelector": {
+        "matchExpressions": [
+          {
+            "key": "nvca.nvcf.nvidia.io/workload-instance-type",
+            "operator": "In",
+            "values": [
+              "pod_spec",
+              "miniservice"
+            ]
+          }
+        ]
+      },
+      "objectSelector": {},
+      "reinvocationPolicy": "Never",
+      "rules": [
+        {
+          "apiGroups": [
+            ""
+          ],
+          "apiVersions": [
+            "v1"
+          ],
+          "operations": [
+            "CREATE",
+            "UPDATE"
+          ],
+          "resources": [
+            "pods"
+          ],
+          "scope": "Namespaced"
+        }
+      ],
+      "sideEffects": "None",
+      "timeoutSeconds": 10
+    },
+    {
+      "admissionReviewVersions": [
+        "v1"
+      ],
+      "clientConfig": {
+        "service": {
+          "name": "nvca",
+          "namespace": "nvca-system",
+          "path": "/mutate-pod-enforcement",
+          "port": 8443
+        }
+      },
+      "failurePolicy": "Fail",
+      "matchPolicy": "Equivalent",
+      "name": "mutate-miniservice-pod-enforcement.nvca.nvcf.nvidia.io",
+      "namespaceSelector": {
+        "matchExpressions": [
+          {
+            "key": "nvca.nvcf.nvidia.io/workload-instance-type",
+            "operator": "In",
+            "values": [
+              "miniservice"
+            ]
+          },
+          {
+            "key": "nvca.nvcf.nvidia.io/needs-enforce",
+            "operator": "In",
+            "values": [
+              "true"
+            ]
+          }
+        ]
+      },
+      "objectSelector": {},
+      "reinvocationPolicy": "Never",
+      "rules": [
+        {
+          "apiGroups": [
+            ""
+          ],
+          "apiVersions": [
+            "v1"
+          ],
+          "operations": [
+            "CREATE",
+            "UPDATE"
+          ],
+          "resources": [
+            "pods"
+          ],
+          "scope": "Namespaced"
+        }
+      ],
+      "sideEffects": "None",
+      "timeoutSeconds": 10
+    },
+    {
+      "admissionReviewVersions": [
+        "v1"
+      ],
+      "clientConfig": {
+        "service": {
+          "name": "nvca",
+          "namespace": "nvca-system",
+          "path": "/mutate-pod-enforcement",
+          "port": 8443
+        }
+      },
+      "failurePolicy": "Fail",
+      "matchPolicy": "Equivalent",
+      "name": "mutate-pod-enforcement.nvca.nvcf.nvidia.io",
+      "namespaceSelector": {
+        "matchExpressions": [
+          {
+            "key": "nvca.nvcf.nvidia.io/workload-instance-type",
+            "operator": "In",
+            "values": [
+              "pod_spec"
+            ]
+          }
+        ]
+      },
+      "objectSelector": {
+        "matchExpressions": [
+          {
+            "key": "nvca.nvcf.nvidia.io/needs-enforce",
+            "operator": "In",
+            "values": [
+              "true"
+            ]
+          }
+        ]
+      },
+      "reinvocationPolicy": "Never",
+      "rules": [
+        {
+          "apiGroups": [
+            ""
+          ],
+          "apiVersions": [
+            "v1"
+          ],
+          "operations": [
+            "CREATE",
+            "UPDATE"
+          ],
+          "resources": [
+            "pods"
+          ],
+          "scope": "Namespaced"
+        }
+      ],
+      "sideEffects": "None",
+      "timeoutSeconds": 10
+    },
+    {
+      "admissionReviewVersions": [
+        "v1"
+      ],
+      "clientConfig": {
+        "service": {
+          "name": "nvca",
+          "namespace": "nvca-system",
+          "path": "/mutate-helm-storage",
+          "port": 8443
+        }
+      },
+      "failurePolicy": "Fail",
+      "matchPolicy": "Equivalent",
+      "name": "mutate-helm-storage.nvca.nvcf.nvidia.io",
+      "namespaceSelector": {
+        "matchExpressions": [
+          {
+            "key": "nvca.nvcf.nvidia.io/workload-instance-type",
+            "operator": "In",
+            "values": [
+              "miniservice"
+            ]
+          }
+        ]
+      },
+      "objectSelector": {},
+      "reinvocationPolicy": "Never",
+      "rules": [
+        {
+          "apiGroups": [
+            ""
+          ],
+          "apiVersions": [
+            "v1"
+          ],
+          "operations": [
+            "CREATE",
+            "UPDATE"
+          ],
+          "resources": [
+            "pods"
+          ],
+          "scope": "Namespaced"
+        }
+      ],
+      "sideEffects": "None",
+      "timeoutSeconds": 10
+    },
+    {
+      "admissionReviewVersions": [
+        "v1"
+      ],
+      "clientConfig": {
+        "service": {
+          "name": "nvca",
+          "namespace": "nvca-system",
+          "path": "/mutate-helm-persistent-storage",
+          "port": 8443
+        }
+      },
+      "failurePolicy": "Fail",
+      "matchPolicy": "Equivalent",
+      "name": "mutate-helm-persistent-storage.nvca.nvcf.nvidia.io",
+      "namespaceSelector": {
+        "matchExpressions": [
+          {
+            "key": "nvca.nvcf.nvidia.io/workload-instance-type",
+            "operator": "In",
+            "values": [
+              "miniservice"
+            ]
+          }
+        ]
+      },
+      "objectSelector": {},
+      "reinvocationPolicy": "Never",
+      "rules": [
+        {
+          "apiGroups": [
+            ""
+          ],
+          "apiVersions": [
+            "v1"
+          ],
+          "operations": [
+            "CREATE",
+            "UPDATE"
+          ],
+          "resources": [
+            "persistentvolumeclaims"
+          ],
+          "scope": "Namespaced"
+        },
+        {
+          "apiGroups": [
+            "apps"
+          ],
+          "apiVersions": [
+            "v1"
+          ],
+          "operations": [
+            "CREATE",
+            "UPDATE"
+          ],
+          "resources": [
+            "statefulsets"
+          ],
+          "scope": "Namespaced"
+        }
+      ],
+      "sideEffects": "None",
+      "timeoutSeconds": 10
+    },
+    {
+      "admissionReviewVersions": [
+        "v1"
+      ],
+      "clientConfig": {
+        "service": {
+          "name": "nvca",
+          "namespace": "nvca-system",
+          "path": "/nvca-mutating-webhook",
+          "port": 8443
+        }
+      },
+      "failurePolicy": "Fail",
+      "matchPolicy": "Equivalent",
+      "name": "nvca-mutating-webhook.nvca.nvcf.nvidia.io",
+      "namespaceSelector": {
+        "matchExpressions": [
+          {
+            "key": "nvca.nvcf.nvidia.io/workload-instance-type",
+            "operator": "In",
+            "values": [
+              "miniservice",
+              "pod_spec"
+            ]
+          }
+        ]
+      },
+      "objectSelector": {},
+      "reinvocationPolicy": "Never",
+      "rules": [
+        {
+          "apiGroups": [
+            ""
+          ],
+          "apiVersions": [
+            "v1"
+          ],
+          "operations": [
+            "CREATE",
+            "UPDATE"
+          ],
+          "resources": [
+            "configmaps",
+            "pods",
+            "persistentvolumeclaims",
+            "secrets",
+            "services"
+          ],
+          "scope": "Namespaced"
+        }
+      ],
+      "sideEffects": "None",
+      "timeoutSeconds": 10
+    }
+  ]
+}

@@ -1,0 +1,156 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+{{- /*
+nvca-namespaced holds every namespaced permission the agent and operator
+need. It is never bound cluster-wide: the operator binds it in the agent
+system and requests namespaces, and the agent binds it in each namespace it
+creates. Because it is shipped by Helm, neither ServiceAccount can change it.
+It must cover the instance Role template the agent grants in each namespace
+(rbacTemplate.yaml in the operator), or that grant fails RBAC escalation
+prevention.
+*/}}
+{{- $crud := list "get" "list" "watch" "create" "update" "patch" "delete" "deletecollection" }}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ include "nvcaop.namespacedRoleName" . }}
+  labels:
+    {{- include "nvcaop.labels" . | nindent 4 }}
+rules:
+- apiGroups: [""]
+  resources:
+  - configmaps
+  - secrets
+  - pods
+  - pods/log
+  - pods/status
+  - services
+  - serviceaccounts
+  - persistentvolumeclaims
+  - persistentvolumeclaims/status
+  - resourcequotas
+  - events
+  verbs: {{ $crud | toJson }}
+- apiGroups: ["apps"]
+  resources: ["deployments", "replicasets", "statefulsets"]
+  verbs: {{ $crud | toJson }}
+- apiGroups: ["batch"]
+  resources: ["jobs", "cronjobs"]
+  verbs: {{ $crud | toJson }}
+- apiGroups: ["networking.k8s.io"]
+  resources: ["networkpolicies"]
+  verbs: {{ $crud | toJson }}
+- apiGroups: ["rbac.authorization.k8s.io"]
+  resources: ["roles", "rolebindings"]
+  verbs: {{ $crud | toJson }}
+- apiGroups: ["coordination.k8s.io"]
+  resources: ["leases"]
+  verbs: {{ $crud | toJson }}
+# The MiniService controller applies Helm workloads as the instance
+# ServiceAccount, so they get only the instance Role, not the agent's access.
+- apiGroups: [""]
+  resources: ["serviceaccounts"]
+  resourceNames: ["miniservice-instance-permissions", "helm-instance-permissions"]
+  verbs: ["impersonate"]
+---
+# The operator's access to its own namespace: its configuration, the cluster
+# validator's Jobs and ConfigMaps, and dry-run validation of custom
+# NetworkPolicies. It holds no other workload, RBAC, or ServiceAccount writes
+# here, and is not bound to nvca-namespaced in this namespace.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "nvcaop.fullname" . }}-operator
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "nvcaop.labels" . | nindent 4 }}
+rules:
+- apiGroups: [""]
+  resources: ["configmaps", "secrets", "events"]
+  verbs: {{ $crud | toJson }}
+- apiGroups: ["coordination.k8s.io"]
+  resources: ["leases"]
+  verbs: {{ $crud | toJson }}
+- apiGroups: ["batch"]
+  resources: ["cronjobs"]
+  verbs: ["get", "list", "watch"]
+- apiGroups: ["batch"]
+  resources: ["jobs"]
+  verbs: ["get", "list", "watch", "create", "delete"]
+- apiGroups: ["networking.k8s.io"]
+  resources: ["networkpolicies"]
+  verbs: ["create"]
+# The agent's read binding for an agent in a system namespace other than
+# nvca-system. The operator creates it through its cluster-wide create on
+# rolebindings, which the namespace guard limits to this one binding here.
+- apiGroups: ["rbac.authorization.k8s.io"]
+  resources: ["rolebindings"]
+  resourceNames: [{{ printf "%s-agent-system" (include "nvcaop.fullname" .) | quote }}]
+  verbs: ["get", "update", "patch", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "nvcaop.fullname" . }}-operator
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "nvcaop.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "nvcaop.fullname" . }}-operator
+subjects:
+- kind: ServiceAccount
+  name: {{ include "nvcaop.serviceAccountName" . }}
+  namespace: {{ .Release.Namespace }}
+---
+# The agent reads the Secrets it mirrors and the cluster validator's
+# ConfigMaps from the operator namespace. Its only write there is deleting the
+# validator's reset request once handled.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "nvcaop.fullname" . }}-agent
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "nvcaop.labels" . | nindent 4 }}
+rules:
+- apiGroups: [""]
+  resources: ["secrets"]
+  verbs: ["get", "list", "watch"]
+- apiGroups: [""]
+  resources: ["configmaps"]
+  verbs: ["get", "list", "watch"]
+- apiGroups: [""]
+  resources: ["configmaps"]
+  resourceNames: ["cluster-validator-metrics-reset"]
+  verbs: ["delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "nvcaop.fullname" . }}-agent
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "nvcaop.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "nvcaop.fullname" . }}-agent
+subjects:
+- kind: ServiceAccount
+  name: nvca
+  namespace: {{ include "nvcaop.agentNamespace" . }}

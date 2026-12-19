@@ -239,3 +239,44 @@ func TestDoCleanup_UtilsPodErrorsAndTasks(t *testing.T) {
 		})
 	}
 }
+
+// When the instance namespace is already gone, the agent's RoleBinding there
+// is gone with it, so reads in the namespace are denied. Cleanup must still
+// finish and remove the finalizer instead of retrying the denied reads.
+func TestDoCleanup_NamespaceGoneDeniesReads(t *testing.T) {
+	forbidden := func(obj any) error {
+		if _, ok := obj.(*corev1.Pod); ok {
+			return nil
+		}
+		if _, ok := obj.(*corev1.PodList); ok {
+			return nil
+		}
+		return apierrors.NewForbidden(schema.GroupResource{Resource: "secrets"}, "", errors.New("no RoleBinding"))
+	}
+	funcs := interceptor.Funcs{
+		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if key.Namespace == cleanupTestNamespace {
+				if err := forbidden(obj); err != nil {
+					return err
+				}
+			}
+			return c.Get(ctx, key, obj, opts...)
+		},
+		List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			if err := forbidden(list); err != nil {
+				return err
+			}
+			return c.List(ctx, list, opts...)
+		},
+	}
+	r, ms := setupCleanupTest(t, time.Now(), cleanupTestOptions{funcs: funcs, mutateUtilsPod: func(p *corev1.Pod) {
+		p.DeletionTimestamp = &metav1.Time{Time: time.Now()}
+		p.DeletionGracePeriodSeconds = ptr.To[int64](0)
+	}})
+	ctx := newTestContext()
+	require.NoError(t, r.Client.Delete(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: cleanupTestNamespace}}))
+
+	_, err := r.doCleanup(ctx, ms)
+	require.NoError(t, err)
+	assert.NotContains(t, ms.Finalizers, finalizer)
+}

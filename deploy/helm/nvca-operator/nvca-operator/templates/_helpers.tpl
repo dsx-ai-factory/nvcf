@@ -794,3 +794,92 @@ template:
       {{ .Values.nodeSelector.key }}: {{ .Values.nodeSelector.value }}
     {{- end }}
 {{- end }}
+
+{{/*
+Name of the admission policy and binding that keep the operator and agent
+inside the namespaces NVCA owns.
+*/}}
+{{- define "nvcaop.namespaceGuardName" -}}
+{{- printf "%s-namespace-guard" (include "nvcaop.fullname" .) | trunc 63 | trimSuffix "-" -}}
+{{- end -}}
+
+{{/*
+Default namespace of the agent ServiceAccount. The NVCFBackend may name
+another; the namespace guard and the operator follow it. The bundled secret
+mirror writes to this fixed namespace.
+*/}}
+{{- define "nvcaop.agentNamespace" -}}
+nvca-system
+{{- end -}}
+
+{{/*
+Name of the ClusterRole the agent and operator are bound to, one RoleBinding
+per NVCA-owned namespace. It is never bound cluster-wide.
+*/}}
+{{- define "nvcaop.namespacedRoleName" -}}
+nvca-namespaced
+{{- end -}}
+
+{{/*
+Kubernetes username of the operator ServiceAccount.
+*/}}
+{{- define "nvcaop.operatorUsername" -}}
+{{- printf "system:serviceaccount:%s:%s" .Release.Namespace (include "nvcaop.serviceAccountName" .) -}}
+{{- end -}}
+
+{{/*
+The requests namespace, which may be a namespace the user created before
+installing NVCA.
+*/}}
+{{- define "nvcaop.requestsNamespace" -}}
+{{- $effective := include "nvcaop.effectiveAgentConfig" . | fromYaml | default dict -}}
+{{- $agent := get $effective "agent" | default dict -}}
+{{- get $agent "requestsNamespace" | default "nvcf-backend" -}}
+{{- end -}}
+
+{{/*
+The namespace the agent creates for model cache initialization.
+*/}}
+{{- define "nvcaop.modelCacheNamespace" -}}
+nvca-modelcache-init
+{{- end -}}
+
+{{/*
+CEL for "these namespace labels mark an NVCA system namespace": the app labels
+the operator puts on the system namespace, and no workload-type label. The
+agent puts the same app labels on the workload namespaces it creates, which
+always carry a workload type. The argument is the CEL expression that yields
+the label map.
+*/}}
+{{- define "nvcaop.guardSystemMarked" -}}
+(!('nvca.nvcf.nvidia.io/workload-instance-type' in {{ . }}) && 'app.kubernetes.io/managed-by' in {{ . }} && {{ . }}['app.kubernetes.io/managed-by'] == 'nvca-operator' && 'app.kubernetes.io/name' in {{ . }} && {{ . }}['app.kubernetes.io/name'] == 'nvca' && 'app.kubernetes.io/instance' in {{ . }} && {{ . }}['app.kubernetes.io/instance'] == 'nvca')
+{{- end -}}
+
+{{/*
+CEL for "these SELinux options are allowed by the Kubernetes Baseline
+profile": no user or role, and a container type. The argument is the CEL
+expression that yields the options.
+*/}}
+{{- define "nvcaop.guardSELinuxBaseline" -}}
+((!has({{ . }}.type) || {{ . }}.type in ['', 'container_t', 'container_init_t', 'container_kvm_t', 'container_engine_t']) && (!has({{ . }}.user) || {{ . }}.user == '') && (!has({{ . }}.role) || {{ . }}.role == ''))
+{{- end -}}
+
+{{/*
+CEL for "namespace X is an agent's system namespace": the "nvca"
+ServiceAccount of X may create Secrets in X, which only a binding to
+nvca-namespaced grants, and X is not the operator namespace. The argument is
+the CEL expression that yields X. An authorizer error counts as not.
+*/}}
+{{- define "nvcaop.guardAgentSystemNS" -}}
+({{ . }} != variables.operatorNS && {{ . }} != '' && !authorizer.serviceAccount({{ . }}, 'nvca').group('').resource('secrets').namespace({{ . }}).check('create').errored() && authorizer.serviceAccount({{ . }}, 'nvca').group('').resource('secrets').namespace({{ . }}).check('create').allowed())
+{{- end -}}
+
+{{/*
+CEL for "the agent owns namespace X": the agent may create Secrets in X, which
+only a binding to nvca-namespaced grants, and X is not the operator
+namespace. The argument is the CEL expression that yields X. An authorizer
+error counts as not owned.
+*/}}
+{{- define "nvcaop.guardOwned" -}}
+({{ . }} != variables.operatorNS && {{ . }} != '' && !authorizer.serviceAccount(variables.systemNS, 'nvca').group('').resource('secrets').namespace({{ . }}).check('create').errored() && authorizer.serviceAccount(variables.systemNS, 'nvca').group('').resource('secrets').namespace({{ . }}).check('create').allowed())
+{{- end -}}

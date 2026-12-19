@@ -26,6 +26,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"sync"
+	"testing"
 	"time"
 
 	"k8s.io/client-go/kubernetes"
@@ -39,10 +40,46 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/webhook"
 )
 
+// AssetsEnv names the directory holding the envtest kube-apiserver and etcd
+// binaries.
+const AssetsEnv = "KUBEBUILDER_ASSETS"
+
+// AssetsDir returns the envtest binary directory. It fails, rather than
+// letting a caller skip, when the variable is unset or the binaries are
+// missing or not executable.
+func AssetsDir() (string, error) {
+	dir := os.Getenv(AssetsEnv)
+	if dir == "" {
+		return "", fmt.Errorf("%s is not set; run scripts/setup_envtest", AssetsEnv)
+	}
+	for _, name := range []string{"kube-apiserver", "etcd"} {
+		info, err := os.Stat(filepath.Join(dir, name))
+		if err != nil {
+			return "", fmt.Errorf("%s=%s: envtest binary %s: %w", AssetsEnv, dir, name, err)
+		}
+		if info.IsDir() || info.Mode().Perm()&0o111 == 0 {
+			return "", fmt.Errorf("%s=%s: envtest binary %s is not an executable file", AssetsEnv, dir, name)
+		}
+	}
+	return dir, nil
+}
+
+// RequireAssets fails the test when the envtest binaries are unavailable.
+// Envtest-backed tests call it instead of skipping, so a missing asset
+// directory can never turn a test run vacuous.
+func RequireAssets(t testing.TB) string {
+	t.Helper()
+	dir, err := AssetsDir()
+	if err != nil {
+		t.Fatalf("envtest assets unavailable: %v", err)
+	}
+	return dir
+}
+
 func NewEnvironment() (*envtest.Environment, error) {
-	binAssetsDir := os.Getenv("KUBEBUILDER_ASSETS")
-	if binAssetsDir == "" {
-		return nil, fmt.Errorf("KUBEBUILDER_ASSETS not set")
+	binAssetsDir, err := AssetsDir()
+	if err != nil {
+		return nil, err
 	}
 	_, callerPath, _, ok := runtime.Caller(0)
 	if !ok {

@@ -696,6 +696,7 @@ func initSharedStoragePVs(
 
 	if rwPVCName != "" {
 		rwPV := newPV(fmt.Sprintf("%s-%s", namespace, rwPVCName),
+			rwPVCName,
 			storageClassName,
 			sambaVolumeShare,
 			podIP,
@@ -715,6 +716,7 @@ func initSharedStoragePVs(
 
 	if roPVCName != "" {
 		roPV := newPV(fmt.Sprintf("%s-%s", namespace, roPVCName),
+			roPVCName,
 			storageClassName,
 			sambaVolumeShare,
 			podIP,
@@ -735,7 +737,10 @@ func initSharedStoragePVs(
 	return status, createdObjects
 }
 
-func newPV(pvName, storageClassName, sambaVolumeShare, podIP, credsSecretName, namespace string,
+// newPV builds the SMB PersistentVolume for one claim. It is prebound to that
+// claim through ClaimRef, so the volume can only bind to the claim NVCA
+// created it for, and the namespace guard can tell whose volume it is.
+func newPV(pvName, pvcName, storageClassName, sambaVolumeShare, podIP, credsSecretName, namespace string,
 	uid, gid uint16,
 	dirMode, fileMode string,
 	accessMode corev1.PersistentVolumeAccessMode,
@@ -746,6 +751,12 @@ func newPV(pvName, storageClassName, sambaVolumeShare, podIP, credsSecretName, n
 			Name: pvName,
 		},
 		Spec: corev1.PersistentVolumeSpec{
+			ClaimRef: &corev1.ObjectReference{
+				APIVersion: "v1",
+				Kind:       "PersistentVolumeClaim",
+				Namespace:  namespace,
+				Name:       pvcName,
+			},
 			Capacity: corev1.ResourceList{
 				corev1.ResourceStorage: capacity,
 			},
@@ -1093,6 +1104,13 @@ func newSMBServerPVAndPVC(_ context.Context,
 			Name: fmt.Sprintf("%s-%s", namespace, SharedStorageTaskDataSMBServerPVCName),
 		},
 		Spec: corev1.PersistentVolumeSpec{
+			// Prebound to the claim below, as newPV is.
+			ClaimRef: &corev1.ObjectReference{
+				APIVersion: "v1",
+				Kind:       "PersistentVolumeClaim",
+				Namespace:  namespace,
+				Name:       SharedStorageTaskDataSMBServerPVCName,
+			},
 			Capacity: corev1.ResourceList{
 				corev1.ResourceStorage: taskData.Size,
 			},

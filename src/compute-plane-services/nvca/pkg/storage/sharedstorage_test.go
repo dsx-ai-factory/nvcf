@@ -418,6 +418,7 @@ func TestNewPV(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			pv := newPV(
 				test.pvName,
+				"claim",
 				test.storageClassName,
 				test.sambaVolumeShare,
 				test.podIP,
@@ -435,6 +436,10 @@ func TestNewPV(t *testing.T) {
 			assert.Equal(t, test.expectedVolumeHandle, pv.Spec.CSI.VolumeHandle)
 			assert.Equal(t, test.storageClassName, pv.Spec.StorageClassName)
 			assert.Equal(t, test.capacity, pv.Spec.Capacity[corev1.ResourceStorage])
+			if assert.NotNil(t, pv.Spec.ClaimRef, "the PV must be prebound to its claim") {
+				assert.Equal(t, test.namespace, pv.Spec.ClaimRef.Namespace)
+				assert.Equal(t, "claim", pv.Spec.ClaimRef.Name)
+			}
 		})
 	}
 }

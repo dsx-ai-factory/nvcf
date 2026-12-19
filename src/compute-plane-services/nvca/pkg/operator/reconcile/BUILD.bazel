@@ -7,11 +7,13 @@ go_library(
     name = "reconcile",
     srcs = [
         "agent.go",
+        "agent_rbac.go",
         "backendk8scache.go",
         "cli.go",
         "crd_reconcile.go",
         "infra_overhead_validation.go",
         "miniservice_restrictions.go",
+        "namespace_access.go",
         "nvcaagent_reconcile.go",
         "nvcaagent_selfmanaged.go",
         "nvca_config_mapper.go",
@@ -92,6 +94,7 @@ go_library(
         "//src/compute-plane-services/nvca/vendor/gopkg.in/yaml.v3:yaml_v3",
         "//src/compute-plane-services/nvca/vendor/k8s.io/api/admissionregistration/v1:admissionregistration",
         "//src/compute-plane-services/nvca/vendor/k8s.io/api/apps/v1:apps",
+        "//src/compute-plane-services/nvca/vendor/k8s.io/api/authentication/v1:authentication",
         "//src/compute-plane-services/nvca/vendor/k8s.io/api/batch/v1:batch",
         "//src/compute-plane-services/nvca/vendor/k8s.io/api/core/v1:core",
         "//src/compute-plane-services/nvca/vendor/k8s.io/api/networking/v1:networking",
@@ -133,6 +136,7 @@ alias(
 go_test(
     name = "reconcile_test",
     srcs = [
+        "agent_clusterrole_golden_test.go",
         "agent_config_key_conflict_test.go",
         "agent_test.go",
         "authconfig_helpers_test.go",
@@ -146,6 +150,7 @@ go_test(
         "infra_overhead_validation_test.go",
         "legacy_config_deprecation_test.go",
         "miniservice_restrictions_test.go",
+        "namespace_access_test.go",
         "namespace_helpers_test.go",
         "nvca_config_mapper_test.go",
         "nvcaagent_rbac_delegation_test.go",
@@ -162,6 +167,7 @@ go_test(
         "validator_initial_run_test.go",
         "vault_config_data_test.go",
         "version_detection_test.go",
+        "webhook_agent_exemption_test.go",
         "webhook_miniservice_mutating_test.go",
         "webhooks_cert_test.go",
         "webhooks_certrefresh_test.go",
@@ -171,6 +177,7 @@ go_test(
     ],
     data = glob(["testdata/**"]) + [
         "//src/compute-plane-services/nvca/internal/envtest:crds",
+        "//src/compute-plane-services/nvca/internal/rbacpolicy:testdata",
     ],
     embed = [":reconcile"],
     env_inherit = ["KUBEBUILDER_ASSETS"],
@@ -185,11 +192,15 @@ go_test(
     # regressions (GHA fresh run on bazel-ci:0.4.0 surfaced multiple
     # failures that GitLab kept reporting as `(cached) PASSED`). Force
     # fresh execution.
-    tags = ["external"],
+    tags = [
+        "external",
+        "requires-kubebuilder",
+    ],
     rundir = ".",
     deps = [
         "//src/compute-plane-services/nvca/internal/clustervalidator",
         "//src/compute-plane-services/nvca/internal/envtest",
+        "//src/compute-plane-services/nvca/internal/util/k8sutil",
         "//src/compute-plane-services/nvca/pkg/apis/nvca/v2beta1",
         "//src/compute-plane-services/nvca/pkg/apis/nvcf/v1:nvcf",
         "//src/compute-plane-services/nvca/pkg/client/clientset/versioned",
@@ -220,6 +231,8 @@ go_test(
         "//src/compute-plane-services/nvca/vendor/k8s.io/api/admission/v1:admission",
         "//src/compute-plane-services/nvca/vendor/k8s.io/api/admissionregistration/v1:admissionregistration",
         "//src/compute-plane-services/nvca/vendor/k8s.io/api/apps/v1:apps",
+        "//src/compute-plane-services/nvca/vendor/k8s.io/api/authentication/v1:authentication",
+        "//src/compute-plane-services/nvca/vendor/k8s.io/api/authorization/v1:authorization",
         "//src/compute-plane-services/nvca/vendor/k8s.io/api/batch/v1:batch",
         "//src/compute-plane-services/nvca/vendor/k8s.io/api/core/v1:core",
         "//src/compute-plane-services/nvca/vendor/k8s.io/api/networking/v1:networking",

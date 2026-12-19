@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-load("@rules_go//go:def.bzl", "go_library")
+load("@rules_go//go:def.bzl", "go_library", "go_test")
 
 # Exported CRD manifests. envtest.go resolves crds/ via runtime.Caller(0),
 # which under rules_go (compiled with -trimpath) returns
@@ -18,10 +18,17 @@ filegroup(
 
 go_library(
     name = "envtest",
-    srcs = ["envtest.go"],
+    srcs = [
+        "envtest.go",
+        "policy.go",
+    ],
     importpath = "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/envtest",
     visibility = ["//src/compute-plane-services/nvca:__subpackages__"],
     deps = [
+        "//src/compute-plane-services/nvca/vendor/k8s.io/api/core/v1:core",
+        "//src/compute-plane-services/nvca/vendor/k8s.io/apimachinery/pkg/api/errors",
+        "//src/compute-plane-services/nvca/vendor/k8s.io/apimachinery/pkg/apis/meta/v1:meta",
+        "//src/compute-plane-services/nvca/vendor/k8s.io/apimachinery/pkg/util/version",
         "//src/compute-plane-services/nvca/vendor/k8s.io/client-go/kubernetes",
         "//src/compute-plane-services/nvca/vendor/k8s.io/client-go/rest",
         "//src/compute-plane-services/nvca/vendor/sigs.k8s.io/controller-runtime/pkg/envtest",
@@ -38,4 +45,26 @@ alias(
     name = "go_default_library",
     actual = ":envtest",
     visibility = ["//src/compute-plane-services/nvca:__subpackages__"],
+)
+
+# The envtest preflight: fails unless KUBEBUILDER_ASSETS holds usable
+# binaries, the server matches NVCA_ENVTEST_K8S_VERSION when set, and RBAC
+# and Pod Security are enforced.
+go_test(
+    name = "envtest_test",
+    srcs = ["envtest_test.go"],
+    data = [":crds"],
+    embed = [":envtest"],
+    env_inherit = [
+        "KUBEBUILDER_ASSETS",
+        "NVCA_ENVTEST_K8S_VERSION",
+    ],
+    rundir = ".",
+    # external: envtest runs kube-apiserver and etcd from outside Bazel's
+    # hermetic inputs. See //src/compute-plane-services/nvca/pkg/storage:storage_test.
+    tags = [
+        "external",
+        "requires-kubebuilder",
+    ],
+    deps = ["//src/compute-plane-services/nvca/vendor/k8s.io/apimachinery/pkg/util/version"],
 )

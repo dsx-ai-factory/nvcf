@@ -34,7 +34,7 @@ A `values.schema.json` is included in the chart and validates the supplied value
 
 ## Prerequisites
 
-- Kubernetes cluster
+- Kubernetes 1.30 or later. The chart installs ValidatingAdmissionPolicies, which are generally available from 1.30; on an older cluster the install fails.
 - Helm 3.x
 - `kubectl`
 - A reachable NVCF control plane
@@ -84,6 +84,69 @@ Important settings to review before deployment:
 - `clusterValidator.*` for the cluster-validator: the operator's init container, the CronJob, and under role `control-plane` the runs the operator starts when the validator spec changes
 
 The default values include development-oriented placeholders. Override them before using the chart in any shared or production environment.
+
+## RBAC
+
+The operator, the agent, and the accounts the agent runs function workloads
+as get only the access they need, in the namespaces NVCA owns. Two mechanisms
+enforce this:
+
+- RBAC. Namespaced access comes from the `nvca-namespaced` ClusterRole, bound
+  with one RoleBinding per namespace NVCA owns. It is never bound
+  cluster-wide. Neither the operator nor the agent can read Secrets or
+  ConfigMaps cluster-wide or impersonate arbitrary ServiceAccounts.
+- The namespace guard, a ValidatingAdmissionPolicy the chart installs. It
+  rejects writes by the operator, the agent, the instance accounts, and the
+  cluster validator outside NVCA's namespaces, and limits what they may write
+  to cluster-scoped objects. A namespace counts as NVCA's when the agent is
+  bound to `nvca-namespaced` there; labels on the namespace prove nothing.
+
+| Identity | Namespaced writes | Cluster-scoped writes |
+|---|---|---|
+| Operator | Agent system and requests namespaces; its own namespace through a chart Role (configuration, validator Jobs that run the validator CronJob's pod template, and the agent's read binding when the agent runs in another system namespace) | Namespaces it manages; the `nvca` ClusterRole and its binding, which may name only the agent; the `nvca` webhook configurations, which may call only the agent for NVCA namespaces; NVCA CRDs without conversion webhooks |
+| Agent | Function namespaces, the model cache namespace, the requests namespace, the system namespace; deleting the validator reset ConfigMap in the operator namespace | Function and model cache namespaces; CSI PersistentVolumes bound to claims in its namespaces; the SMB and encrypted cache StorageClasses, never as the default class; the instance-type label on nodes; NVCA custom resources |
+| Instance accounts | Their own namespace only | None |
+| Cluster validator | Its run namespaces, and its summary ConfigMap | Creating and deleting its run namespaces |
+
+Bindings to `nvca-namespaced` are limited to: the operator, in the system and
+requests namespaces, for the agent and itself; and the agent, for itself, in
+a namespace NVCA marked as a workload namespace (function namespaces, the
+model cache namespace, and current or earlier requests namespaces).
+No guarded identity may create or change ServiceAccount token Secrets.
+
+The operator checks the guard on every sync by submitting a dry-run request
+only the guard rejects. While the guard is missing or not enforcing, it
+withdraws the agent's ability to create namespaces and fails the sync. This
+is delayed containment, not continuous denial.
+
+Pods and pod templates (Deployments, StatefulSets, ReplicaSets, Jobs, and
+CronJobs) that these identities write may not use privileged containers, host
+namespaces, host ports, host paths, or capabilities and security settings
+beyond the Kubernetes Baseline profile. Two exceptions keep existing features
+working: the optional log collector mounts the node's `/var/log` read-only,
+and local mode (NVCFBackend `icmsConfig.isLocal`) runs the agent Deployment
+with host networking. These workloads may run only as the `default` or
+instance ServiceAccounts, as the agent in its system namespace, or as the
+cluster validator in the operator namespace. PersistentVolumes the agent
+creates must be CSI volumes.
+
+The NVCFBackend may name its own agent system namespace and requests
+namespace. The operator may create such a namespace with its marker labels,
+or keep managing one that an earlier release labelled, but may not mark an
+existing namespace as NVCA's. The guard treats every ServiceAccount named
+`nvca` as an agent of its own namespace.
+
+This is least-privilege hardening, not complete isolation. It assumes the
+accounts NVCA workloads run as carry no other permissions, including through
+group bindings. Further hardening of workloads, storage credentials, and
+extension controllers is tracked separately.
+
+To check these boundaries on an installed cluster, run as a cluster
+administrator:
+
+```bash
+deploy/helm/nvca-operator/tests/live/rbac_boundaries.sh
+```
 
 ## Notes
 
