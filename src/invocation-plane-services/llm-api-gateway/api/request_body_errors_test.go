@@ -83,6 +83,20 @@ func TestJSONRoutesDescribeBadBodiesWithoutInternals(t *testing.T) {
 			wantMessage: `field "stream_options.include_usage" must be a boolean`,
 		},
 		{name: "responses empty body", path: "/v1/responses", body: "", wantStatus: http.StatusBadRequest, wantMessage: "request body must be a JSON object"},
+		{
+			name:        "responses field type",
+			path:        "/v1/responses",
+			body:        `{"model":"fn-alpha/company/model","input":"hi","max_output_tokens":"x"}`,
+			wantStatus:  http.StatusBadRequest,
+			wantMessage: `field "max_output_tokens" must be an integer from -9223372036854775808 to 9223372036854775807`,
+		},
+		{
+			name:        "embeddings field type",
+			path:        "/v1/embeddings",
+			body:        `{"model":1,"input":["hi"]}`,
+			wantStatus:  http.StatusBadRequest,
+			wantMessage: `field "model" must be a string`,
+		},
 		{name: "embeddings empty body", path: "/v1/embeddings", body: "", wantStatus: http.StatusBadRequest, wantMessage: "request body must be a JSON object"},
 		{name: "embeddings array body", path: "/v1/embeddings", body: "[]", wantStatus: http.StatusBadRequest, wantMessage: "request body must be a JSON object"},
 		{name: "embeddings without model", path: "/v1/embeddings", body: "{}", wantStatus: http.StatusBadRequest, wantMessage: "model prefix is required"},
@@ -106,6 +120,39 @@ func TestJSONRoutesDescribeBadBodiesWithoutInternals(t *testing.T) {
 			for _, internal := range []string{"internal=", "code=", "json:", "Go ", "map[string]"} {
 				require.NotContains(t, message, internal)
 			}
+		})
+	}
+}
+
+// Media types are case-insensitive, so every JSON route takes a body sent as
+// Application/JSON.
+func TestJSONRoutesAcceptJSONMediaTypeInAnyLetterCase(t *testing.T) {
+	t.Parallel()
+
+	upstream := httptest.NewServer(http.HandlerFunc(largeBodyUpstream))
+	t.Cleanup(upstream.Close)
+	e := newPassthroughAPI(t, upstream.URL)
+
+	tests := []struct {
+		name string
+		path string
+		body string
+	}{
+		{"chat", "/v1/chat/completions", `{"model":"fn-alpha/company/model","messages":[{"role":"user","content":"hi"}]}`},
+		{"responses", "/v1/responses", `{"model":"fn-alpha/company/model","input":"hi"}`},
+		{"messages", "/v1/messages", `{"model":"fn-alpha/company/model","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`},
+		{"embeddings", "/v1/embeddings", `{"model":"fn-alpha/company/model","input":["hi"]}`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			req := httptest.NewRequest(http.MethodPost, tt.path, strings.NewReader(tt.body))
+			req.Header.Set(echo.HeaderContentType, "Application/JSON")
+			rec := httptest.NewRecorder()
+			e.ServeHTTP(rec, req)
+
+			require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 		})
 	}
 }

@@ -64,9 +64,24 @@ func bufferRequestBody(req *http.Request, limit int64) error {
 		return requestBodyReadError(err)
 	}
 
-	req.Body = io.NopCloser(bytes.NewReader(body))
-	req.ContentLength = int64(len(body))
+	setBufferedBody(req, body)
 	return nil
+}
+
+// bufferedBody is a request body the gateway holds in memory.
+// captureRequestBody returns its bytes to each caller instead of reading the
+// body again into a new copy.
+type bufferedBody struct {
+	*bytes.Reader
+	data []byte
+}
+
+func (bufferedBody) Close() error { return nil }
+
+// setBufferedBody makes data the request body, readable from the start.
+func setBufferedBody(req *http.Request, data []byte) {
+	req.Body = bufferedBody{Reader: bytes.NewReader(data), data: data}
+	req.ContentLength = int64(len(data))
 }
 
 // outboundBodyMargin is how much larger than the inbound limit a body may be

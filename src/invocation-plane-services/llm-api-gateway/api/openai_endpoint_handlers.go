@@ -170,8 +170,8 @@ func (h *OpenAIProxyHandlers) Embeddings(ec echo.Context) error {
 	}
 
 	var request models.CreateEmbeddingRequest
-	if err := c.Bind(&request); err != nil {
-		return requestDecodeError(err)
+	if err := decodeRequestBody(rawBody, &request); err != nil {
+		return err
 	}
 	reqCtx, err := h.handlers.requireFunctionRequestContext(c)
 	if err != nil {
@@ -626,17 +626,23 @@ func (h *OpenAIProxyHandlers) admitProxyRequest(
 	return err
 }
 
+// captureRequestBody returns the request body and leaves it readable from the
+// start for the next reader. Once the body is in memory, every caller gets the
+// same bytes, so callers must not modify them.
 func captureRequestBody(req *http.Request) ([]byte, error) {
 	if req == nil || req.Body == nil {
 		return nil, nil
+	}
+	if buffered, ok := req.Body.(bufferedBody); ok {
+		setBufferedBody(req, buffered.data)
+		return buffered.data, nil
 	}
 
 	body, err := io.ReadAll(req.Body)
 	if err != nil {
 		return nil, requestBodyReadError(err)
 	}
-	req.Body = io.NopCloser(bytes.NewReader(body))
-	req.ContentLength = int64(len(body))
+	setBufferedBody(req, body)
 	return body, nil
 }
 
