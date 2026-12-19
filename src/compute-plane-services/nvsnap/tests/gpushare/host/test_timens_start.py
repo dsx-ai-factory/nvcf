@@ -33,9 +33,10 @@ it, against the stub libcuda of test_result_line. The test checks:
 
 Creating a time namespace with offsets needs root: the test re-runs itself
 with `sudo -n` when it is not root (and skips when neither works; CI fails
-a skipped test). It runs in a private mount namespace with its own /tmp,
-so the tool's state directory, made by root here, never reaches other
-tests.
+a skipped test). Its tools are built with state directories of their
+own (-DSTATE_DIR, in the test's temporary directory, removed at the
+end), so nothing root makes here reaches the tool's real state directory
+or other tests.
 
 Run: python3 -I tests/gpushare/host/test_timens_start.py
 (CUDA_INC names the directory with cuda.h; default /usr/local/cuda/include.)
@@ -54,7 +55,7 @@ import unittest
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import test_result_line  # noqa: E402  (the module, not its class: unittest would run its tests here too)
-from test_sync_open import CUDA_INC, RANK  # noqa: E402
+from test_sync_open import CUDA_INC, RANK, SRC  # noqa: E402
 
 STAGE = "NVSNAP_TIMENS_TEST_STAGE"
 OFFSET_S = 1000
@@ -62,12 +63,11 @@ NOBODY = 65534
 
 
 def reexec():
-    """Run this file again as root in a private mount namespace with a
-    tmpfs /tmp; None when this process already is that run."""
+    """Run this file again as root; None when this process already is
+    that run."""
     if os.environ.get(STAGE) == "inner":
         return None
-    inner = ["unshare", "--mount", "--propagation", "private", "sh", "-c",
-             'mount -t tmpfs tmpfs /tmp && exec "$0" -I "$1"', sys.executable, os.path.abspath(__file__)]
+    inner = [sys.executable, "-I", os.path.abspath(__file__)]
     env = ["env", STAGE + "=inner", "CUDA_INC=" + CUDA_INC, "PATH=" + os.environ.get("PATH", "/usr/bin:/bin")]
     if os.geteuid() == 0:
         return subprocess.run(env + inner).returncode
@@ -100,8 +100,21 @@ class TimeNamespaceStart(unittest.TestCase):
             raise unittest.SkipTest("needs root (sudo -n) to make a time namespace with offsets")
         if not os.path.exists("/proc/self/ns/time"):
             raise unittest.SkipTest("the kernel has no time namespaces")
-        test_result_line.ResultLine.setUpClass.__func__(cls)  # the stub libcuda and the tool, in cls.tmp
+        test_result_line.ResultLine.setUpClass.__func__(cls)  # the stub libcuda, in cls.tmp
         os.chmod(cls.tmp, 0o755)
+        cls.tool = cls.build_tool("state", 0)
+        cls.tool_nobody = cls.build_tool("state-nobody", NOBODY)
+
+    @classmethod
+    def build_tool(cls, name, uid):
+        """The tool, with a state directory of uid's own in cls.tmp."""
+        d = os.path.join(cls.tmp, name)
+        os.mkdir(d, 0o700)
+        os.chown(d, uid, uid)
+        tool = os.path.join(cls.tmp, "nvsnap-gpu-suspend-" + name)
+        subprocess.run(["gcc", "-O2", "-Wall", "-Wextra", "-Werror", "-I", SRC, "-I", CUDA_INC, '-DSTATE_DIR="%s"' % d,
+                        "-o", tool, os.path.join(SRC, "nvsnap-gpu-suspend.c"), "-ldl", "-lpthread"], check=True)
+        return tool
 
     @classmethod
     def tearDownClass(cls):
@@ -199,16 +212,12 @@ class TimeNamespaceStart(unittest.TestCase):
     def test_tool_that_cannot_join_refuses_and_leaves_the_rank_alone(self):
         # Unprivileged tool: it cannot join the rank's time namespace
         # (EPERM), so it cannot read the rank's start time as the rank
-        # does. It refuses before touching the rank. Its state directory is
-        # a tmpfs of its own uid (the root runs above made /tmp's).
+        # does. It refuses before touching the rank.
         pid = self.rank(uid=NOBODY)
-        sd = "/tmp/nvsnap-gpu-suspend"
-        os.makedirs(sd, mode=0o700, exist_ok=True)
-        inner = ('mount -t tmpfs -o uid=%d,gid=%d,mode=0700 tmpfs %s && exec setpriv --reuid %d --regid %d '
-                 '--clear-groups --inh-caps=-all --bounding-set=-all -- "$@"' % (NOBODY, NOBODY, sd, NOBODY, NOBODY))
         env = {**os.environ, "LD_LIBRARY_PATH": self.tmp, "STUB_FAIL": "", "STUB_STATE": "0"}
-        p = subprocess.run(["unshare", "--mount", "--propagation", "private", "sh", "-c", inner, "sh",
-                            self.tool, "suspend", str(pid)], env=env, capture_output=True, text=True, timeout=60)
+        p = subprocess.run(["setpriv", "--reuid", str(NOBODY), "--regid", str(NOBODY), "--clear-groups",
+                            "--inh-caps=-all", "--bounding-set=-all", "--", self.tool_nobody, "suspend", str(pid)],
+                           env=env, capture_output=True, text=True, timeout=60)
         last = [line for line in p.stderr.split("\n") if line][-1]
         self.assertTrue(last.startswith("nvsnap-result v1 "), p.stdout + p.stderr)
         f = json.loads(last[len("nvsnap-result v1 "):])
