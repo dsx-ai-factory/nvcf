@@ -309,27 +309,28 @@ func (p pendingRequestsAccess) encode() string {
 }
 
 // planRequestsAccess returns what the coming grant will change in the
-// requests namespace, carrying over a record an earlier attempt left.
+// requests namespace, carrying over a record an earlier attempt left, and
+// whether the binding exists yet.
 func (bc *BackendK8sCache) planRequestsAccess(ctx context.Context, nb *nvidiaiov1.NVCFBackend,
-	namespace string) (pendingRequestsAccess, error) {
+	namespace string) (pendingRequestsAccess, bool, error) {
 	rb, err := bc.clients.K8s.RbacV1().RoleBindings(namespace).Get(ctx, k8sutil.NamespacedRoleBindingName, metav1.GetOptions{})
 	if k8serr.IsNotFound(err) {
-		return pendingRequestsAccess{Created: true}, nil
+		return pendingRequestsAccess{Created: true}, false, nil
 	}
 	if err != nil {
-		return pendingRequestsAccess{}, fmt.Errorf("get RoleBinding %s/%s: %w", namespace, k8sutil.NamespacedRoleBindingName, err)
+		return pendingRequestsAccess{}, false, fmt.Errorf("get RoleBinding %s/%s: %w", namespace, k8sutil.NamespacedRoleBindingName, err)
 	}
 	if v, ok := rb.Annotations[pendingRequestsAccessAnnotation]; ok {
 		var p pendingRequestsAccess
 		if err := json.Unmarshal([]byte(v), &p); err != nil {
-			return pendingRequestsAccess{}, fmt.Errorf("read %s on RoleBinding %s/%s: %w", pendingRequestsAccessAnnotation,
+			return pendingRequestsAccess{}, true, fmt.Errorf("read %s on RoleBinding %s/%s: %w", pendingRequestsAccessAnnotation,
 				namespace, k8sutil.NamespacedRoleBindingName, err)
 		}
-		return p, nil
+		return p, true, nil
 	}
 	operator, err := bc.operatorSubject(ctx)
 	if err != nil {
-		return pendingRequestsAccess{}, err
+		return pendingRequestsAccess{}, true, err
 	}
 	agent := k8sutil.AgentSubject(getSystemNamespace(nb))
 	var p pendingRequestsAccess
@@ -344,17 +345,18 @@ func (bc *BackendK8sCache) planRequestsAccess(ctx context.Context, nb *nvidiaiov
 			p.Removed = append(p.Removed, s)
 		}
 	}
-	return p, nil
+	return p, true, nil
 }
 
 // createRequestsAccessBinding creates the requests namespace's nvca-namespaced
 // RoleBinding for the agent and the operator, already marked as created by an
-// unfinished setup. A binding that appeared meanwhile is left to the caller.
+// unfinished setup. It reports false, and leaves the binding to the caller,
+// when one appeared meanwhile.
 func (bc *BackendK8sCache) createRequestsAccessBinding(ctx context.Context, nb *nvidiaiov1.NVCFBackend,
-	namespace string) error {
+	namespace string) (bool, error) {
 	operator, err := bc.operatorSubject(ctx)
 	if err != nil {
-		return err
+		return false, err
 	}
 	_, err = bc.clients.K8s.RbacV1().RoleBindings(namespace).Create(ctx, &rbacv1.RoleBinding{
 		ObjectMeta: metav1.ObjectMeta{
@@ -366,10 +368,13 @@ func (bc *BackendK8sCache) createRequestsAccessBinding(ctx context.Context, nb *
 		RoleRef:  rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: k8sutil.NamespacedRoleName},
 		Subjects: []rbacv1.Subject{k8sutil.AgentSubject(getSystemNamespace(nb)), operator},
 	}, metav1.CreateOptions{})
-	if err != nil && !k8serr.IsAlreadyExists(err) {
-		return fmt.Errorf("create RoleBinding %s/%s: %w", namespace, k8sutil.NamespacedRoleBindingName, err)
+	if k8serr.IsAlreadyExists(err) {
+		return false, nil
 	}
-	return nil
+	if err != nil {
+		return false, fmt.Errorf("create RoleBinding %s/%s: %w", namespace, k8sutil.NamespacedRoleBindingName, err)
+	}
+	return true, nil
 }
 
 // recordPendingRequestsAccess sets the pending record on the binding, or
@@ -502,17 +507,32 @@ func (bc *BackendK8sCache) setupRequestsNamespace(ctx context.Context, nb *nvidi
 			core.GetLogger(ctx).WithError(err).Errorf("settle access to requests namespace %s", requestsNamespace)
 		}
 	}()
-	pending, err := bc.planRequestsAccess(ctx, nb, requestsNamespace)
+	pending, exists, err := bc.planRequestsAccess(ctx, nb, requestsNamespace)
 	if err != nil {
 		return err
 	}
 	// The record goes on before the grant, so no failure can leave a grant
 	// without it.
-	switch {
-	case pending.Created:
-		if err := bc.createRequestsAccessBinding(ctx, nb, requestsNamespace); err != nil {
+	if !exists {
+		created, err := bc.createRequestsAccessBinding(ctx, nb, requestsNamespace)
+		if err != nil {
 			return err
 		}
+		if !created {
+			// Someone else created the binding since it was read: plan
+			// against theirs, so what this setup adds to it is recorded.
+			if pending, exists, err = bc.planRequestsAccess(ctx, nb, requestsNamespace); err != nil {
+				return err
+			}
+			if !exists {
+				return k8serr.NewConflict(rbacv1.Resource("rolebindings"), k8sutil.NamespacedRoleBindingName,
+					fmt.Errorf("binding in %s changed during setup", requestsNamespace))
+			}
+		}
+	}
+	switch {
+	case !exists, pending.Created:
+		// The binding carries its record already.
 	case !pending.empty():
 		if err := bc.recordPendingRequestsAccess(ctx, requestsNamespace, pending.encode()); err != nil {
 			return err

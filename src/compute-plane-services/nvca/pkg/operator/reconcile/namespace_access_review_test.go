@@ -177,6 +177,9 @@ func TestSetupRequestsNamespaceRollsBackItsGrant(t *testing.T) {
 	}
 	// run sets up the namespace once per answer: nil lets the ServiceAccount
 	// write succeed, an error fails it.
+	// race makes the setup's own create of the binding lose to one another
+	// actor creates at that moment.
+	var race *rbacv1.RoleBinding
 	// failIdentity makes the operator's identity lookup fail from its nth call
 	// within one setup, so the grant itself fails after the record is written.
 	failIdentity := 0
@@ -194,6 +197,17 @@ func TestSetupRequestsNamespaceRollsBackItsGrant(t *testing.T) {
 				return false, nil, nil
 			}
 			return true, nil, answer
+		})
+		c.PrependReactor("create", "rolebindings", func(a k8stesting.Action) (bool, runtime.Object, error) {
+			if race == nil || a.GetNamespace() != ns {
+				return false, nil, nil
+			}
+			theirs := race
+			race = nil
+			if err := c.Tracker().Add(theirs); err != nil {
+				return true, nil, err
+			}
+			return true, nil, k8serrors.NewAlreadyExists(rbacv1.Resource("rolebindings"), theirs.Name)
 		})
 		lookups := 0
 		c.PrependReactor("create", "selfsubjectreviews", func(k8stesting.Action) (bool, runtime.Object, error) {
@@ -287,6 +301,14 @@ func TestSetupRequestsNamespaceRollsBackItsGrant(t *testing.T) {
 		rb, err := run(t, binding(earlierAgent, operator), nil)
 		require.NoError(t, err)
 		assert.ElementsMatch(t, []rbacv1.Subject{agent, operator}, rb.Subjects)
+		assert.NotContains(t, rb.Annotations, pendingRequestsAccessAnnotation)
+	})
+	t.Run("a binding another actor creates during setup is restored on failure", func(t *testing.T) {
+		race = binding(other)
+		t.Cleanup(func() { race = nil })
+		rb, err := run(t, nil, forbidden)
+		require.NoError(t, err)
+		assert.Equal(t, []rbacv1.Subject{other}, rb.Subjects)
 		assert.NotContains(t, rb.Annotations, pendingRequestsAccessAnnotation)
 	})
 	t.Run("access that existed before is kept", func(t *testing.T) {
