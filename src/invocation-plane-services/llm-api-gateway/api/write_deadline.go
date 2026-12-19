@@ -26,58 +26,53 @@ import (
 
 	echo "github.com/labstack/echo/v4"
 
-	"github.com/dsx-ai-factory/nvcf/src/invocation-plane-services/llm-gateway/config"
 	"github.com/dsx-ai-factory/nvcf/src/invocation-plane-services/llm-gateway/telemetry"
 )
 
-// newInferenceWriteDeadlineMiddleware replaces the server-wide write deadline
-// on inference routes. http.Server.WriteTimeout bounds the whole response, so
-// it cuts off streams and long generations that outlive it. Here a deadline is
-// armed only while a write is in progress, so timeout bounds how long a single
-// write may stall on a client that stopped reading, and never the time spent
-// waiting on the upstream between writes. A timeout <= 0 removes the write
-// deadline entirely.
-func newInferenceWriteDeadlineMiddleware(timeout time.Duration) echo.MiddlewareFunc {
-	return func(next echo.HandlerFunc) echo.HandlerFunc {
-		return func(ec echo.Context) error {
-			response := ec.Response()
-			w := &deadlineWriter{
-				ResponseWriter: response.Writer,
-				controller:     http.NewResponseController(response.Writer),
-				timeout:        timeout,
-				ctx:            ec.Request().Context(),
-			}
-			if gc, ok := ec.(*GatewayContext); ok {
-				w.gc = gc
-			}
-			w.clearDeadline()
-			if timeout > 0 {
-				response.Writer = w
-				if final, ok := ec.Request().Context().Value(finalWriteDeadlineKey{}).(*finalWriteDeadline); ok {
-					final.needed = true
-				}
-			}
-			return next(ec)
+// installInferenceWriteDeadline replaces the server-wide write deadline for an
+// inference request. http.Server.WriteTimeout bounds the whole response, so
+// it cuts off slow uploads, streams and long generations that outlive it.
+// Here a deadline is armed only while a write is in progress, so timeout
+// bounds how long a single write may stall on a client that stopped reading,
+// and never the time spent reading the request or waiting on the upstream
+// between writes. Call it before the body is read. A timeout <= 0 removes the
+// write deadline entirely.
+func installInferenceWriteDeadline(ec echo.Context, timeout time.Duration) {
+	response := ec.Response()
+	w := &deadlineWriter{
+		ResponseWriter: response.Writer,
+		controller:     http.NewResponseController(response.Writer),
+		timeout:        timeout,
+		ctx:            ec.Request().Context(),
+	}
+	if gc, ok := ec.(*GatewayContext); ok {
+		w.gc = gc
+	}
+	w.clearDeadline()
+	if timeout > 0 {
+		response.Writer = w
+		if final, ok := ec.Request().Context().Value(finalWriteDeadlineKey{}).(*finalWriteDeadline); ok {
+			final.needed = true
 		}
 	}
 }
 
 type finalWriteDeadlineKey struct{}
 
-// finalWriteDeadline records whether the inference middleware replaced the
-// server-wide write deadline for a request.
+// finalWriteDeadline records whether installInferenceWriteDeadline replaced
+// the server-wide write deadline for a request.
 type finalWriteDeadline struct {
 	needed bool
 }
 
 // WithFinalWriteDeadline arms the write deadline once next has returned, for
-// requests whose server-wide deadline the inference middleware replaced, so
-// the flush net/http performs after the handler (the rest of the buffered
+// requests whose server-wide deadline installInferenceWriteDeadline replaced,
+// so the flush net/http performs after the handler (the rest of the buffered
 // body, the chunked terminator, or the HTTP/2 end of stream) cannot block
 // forever on a client that stopped reading. Wrap the whole Echo instance so
 // the deadline starts only after every middleware and the error handler are
 // done. Other routes keep http.Server.WriteTimeout. A timeout <= 0 disables
-// this, matching the inference middleware.
+// this, matching installInferenceWriteDeadline.
 func WithFinalWriteDeadline(next http.Handler, timeout time.Duration) http.Handler {
 	if timeout <= 0 {
 		return next
@@ -89,13 +84,6 @@ func WithFinalWriteDeadline(next http.Handler, timeout time.Duration) http.Handl
 			_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(timeout))
 		}
 	})
-}
-
-func (h *Handlers) inferenceWriteTimeout() time.Duration {
-	if h == nil || h.config == nil {
-		return config.Default().Server.InferenceWriteTimeout
-	}
-	return h.config.Server.InferenceWriteTimeout
 }
 
 // deadlineWriter arms the write deadline around each Write and Flush and
@@ -158,7 +146,12 @@ func (w *deadlineWriter) logTimeout(err error) {
 		return
 	}
 	w.logged = true
-	event := telemetry.Logger(w.ctx).
+	ctx := w.ctx
+	if w.gc != nil {
+		// The request logger is added after the deadline is installed.
+		ctx = w.gc.UserContext()
+	}
+	event := telemetry.Logger(ctx).
 		Warn().
 		Err(err).
 		Dur("write_timeout", w.timeout)
