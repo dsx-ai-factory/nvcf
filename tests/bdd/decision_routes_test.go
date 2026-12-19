@@ -589,6 +589,7 @@ func TestDecisionRouteScenariosSkipWithoutDecisionsImage(t *testing.T) {
 	t.Setenv("REPO_ROOT", "/repo-root-placeholder")
 	t.Setenv("NVCF_CLI", "/usr/bin/nvcf-cli")
 	t.Setenv(sampleLLMDecisionsImageEnv, "")
+	t.Setenv(llmUndeployUnderLoadEnv, "1")
 	runner := newFakeRunner(map[string]harness.Result{})
 	suite := newWiringSuite(t, runner)
 	fake := newDecisionRoutesFake("", &llmRoutingHTTPFake{seen: map[string]bool{}})
