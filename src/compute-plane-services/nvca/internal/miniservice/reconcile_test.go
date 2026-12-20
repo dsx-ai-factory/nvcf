@@ -1122,7 +1122,7 @@ v1.Pod utils
 
 	gotRes, err = r.Reconcile(ctx, req)
 	require.NoError(t, err)
-	assert.Equal(t, reconcile.Result{}, gotRes)
+	assert.Equal(t, reconcile.Result{RequeueAfter: r.K8sTimeConfig.RunningStatusRequeueInterval}, gotRes)
 
 	sms = &v1alpha1.MiniService{}
 	err = r.Client.Get(ctx, client.ObjectKeyFromObject(ms), sms)
@@ -2990,7 +2990,7 @@ rules:
 
 	gotRes, err = r.Reconcile(ctx, req)
 	require.NoError(t, err)
-	assert.Equal(t, reconcile.Result{}, gotRes)
+	assert.Equal(t, reconcile.Result{RequeueAfter: r.K8sTimeConfig.RunningStatusRequeueInterval}, gotRes)
 
 	sms := &v1alpha1.MiniService{}
 	err = r.Client.Get(ctx, client.ObjectKeyFromObject(ms), sms)
@@ -3584,7 +3584,7 @@ rules:
 
 	gotRes, err = r.Reconcile(ctx, req)
 	require.NoError(t, err)
-	assert.Equal(t, reconcile.Result{}, gotRes)
+	assert.Equal(t, reconcile.Result{RequeueAfter: r.K8sTimeConfig.RunningStatusRequeueInterval}, gotRes)
 
 	err = r.Client.Get(ctx, client.ObjectKeyFromObject(ms), ms)
 	require.NoError(t, err)
@@ -3625,7 +3625,7 @@ rules:
 
 	gotRes, err = r.Reconcile(ctx, req)
 	require.NoError(t, err)
-	assert.Equal(t, reconcile.Result{}, gotRes)
+	assert.Equal(t, reconcile.Result{RequeueAfter: r.K8sTimeConfig.RunningStatusRequeueInterval}, gotRes)
 
 	err = r.Client.Get(ctx, client.ObjectKeyFromObject(ms), ms)
 	require.NoError(t, err)

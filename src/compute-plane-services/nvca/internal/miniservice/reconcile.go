@@ -256,6 +256,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 					})
 				}
 			}
+			res = withRunningStatusRequeue(res, rerr, msCopy.Status.Phase, r.K8sTimeConfig.RunningStatusRequeueInterval)
 		case v1alpha1.MiniServiceCompleted:
 			log.Info("Skipping reconcile on completed MiniService")
 			return reconcile.Result{}, nil
@@ -2294,4 +2295,20 @@ func ephemeralModelCacheInitEnv(
 	data["INSTANCE_ID"] = ms.Name
 
 	return data, initImage, nil
+}
+
+// withRunningStatusRequeue schedules the next status check of a Running MiniService when the status path set
+// none. Rendered Secrets and ConfigMaps are not watched, so without it a deleted one would go unnoticed until an
+// unrelated event.
+func withRunningStatusRequeue(res reconcile.Result, err error, phase v1alpha1.MiniServicePhase,
+	interval time.Duration) reconcile.Result {
+	if err != nil || phase != v1alpha1.MiniServiceRunning || interval <= 0 {
+		return res
+	}
+	//nolint:staticcheck // Requeue is read only to keep an immediate requeue the status path asked for.
+	if res.Requeue || (res.RequeueAfter > 0 && res.RequeueAfter <= interval) {
+		return res
+	}
+	res.RequeueAfter = interval
+	return res
 }
