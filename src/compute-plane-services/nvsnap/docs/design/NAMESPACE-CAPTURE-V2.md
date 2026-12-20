@@ -1046,7 +1046,8 @@ cannot serve again.
   pod names carry, read by label position
   (`<host>.<subdomain>.<namespace>.svc.<domain>`), so a Service or
   namespace named `svc` does not move it
-  (`TestCrossNamespaceHeadlessServiceGetsEveryFormAtEveryRank`); when none does, each restoring agent reads it from
+  (`TestRestoreClusterDomainWithLabelsNamedSvc`,
+  `TestCrossNamespaceHeadlessServiceGetsEveryFormAtEveryRank`); when none does, each restoring agent reads it from
   its pod's resolver search list (`svc.<domain>`), and a pod without one
   fails the restore rather than guess it. A captured Service the new
   namespace lacks, a headless one whose counterpart has a cluster address

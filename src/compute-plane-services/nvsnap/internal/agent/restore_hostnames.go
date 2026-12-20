@@ -850,8 +850,10 @@ func (a *Agent) pointRestoredHostNames(procBase string, pid int, start uint64, a
 // alike: a record the restore writes is one an agent restart reads. A
 // record is its block's aliases in JSON, larger than the block's lines
 // (each name quoted, each endpoint line naming its Service), which are at
-// most maxHostsBytes. A record over it is refused when written: the
-// restore fails, rather than its names going unkept after a restart.
+// most maxHostsBytes: about 1.9x for many Services at 64 endpoints, 2.8x
+// at worst measured (tens of thousands of one-letter names), so 4x is
+// headroom, not a proven bound. A record over it is refused when written:
+// the restore fails, rather than its names going unkept after a restart.
 const maxHostAliasRecordBytes = 4 * maxHostsBytes
 
 // writeHostAliasRecord writes rec under every directory of its kind
