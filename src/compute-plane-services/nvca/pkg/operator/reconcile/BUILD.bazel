@@ -136,6 +136,7 @@ go_test(
     name = "reconcile_test",
     srcs = [
         "agent_config_key_conflict_test.go",
+        "agent_rbac_equivalence_test.go",
         "agent_test.go",
         "authconfig_helpers_test.go",
         "authconfig_validation_test.go",
@@ -149,6 +150,7 @@ go_test(
         "legacy_config_deprecation_test.go",
         "miniservice_restrictions_test.go",
         "namespace_access_helpers_test.go",
+        "namespace_access_test.go",
         "namespace_helpers_test.go",
         "nvca_config_mapper_test.go",
         "nvcaagent_rbac_delegation_test.go",
@@ -165,6 +167,7 @@ go_test(
         "validator_initial_run_test.go",
         "vault_config_data_test.go",
         "version_detection_test.go",
+        "webhook_agent_exemption_test.go",
         "webhook_miniservice_mutating_test.go",
         "webhooks_cert_test.go",
         "webhooks_certrefresh_test.go",
@@ -174,6 +177,7 @@ go_test(
     ],
     data = glob(["testdata/**"]) + [
         "//src/compute-plane-services/nvca/internal/envtest:crds",
+        "//src/compute-plane-services/nvca/internal/rbacpolicy:testdata",
     ],
     embed = [":reconcile"],
     env_inherit = ["KUBEBUILDER_ASSETS"],
