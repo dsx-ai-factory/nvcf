@@ -104,6 +104,18 @@ func agentManagerCacheOptions() cache.Options {
 	}
 }
 
+// agentManagerClientOptions keeps Secrets and ConfigMaps out of the manager
+// cache. A cached read starts a cluster-wide list and watch, so they are read
+// from the API server instead and the agent needs no cluster-wide list or watch
+// on them.
+func agentManagerClientOptions() client.Options {
+	return client.Options{
+		Cache: &client.CacheOptions{
+			DisableFor: []client.Object{&corev1.Secret{}, &corev1.ConfigMap{}},
+		},
+	}
+}
+
 func startControllerManagerForAgent(
 	ctx context.Context,
 	a *Agent,
@@ -117,6 +129,7 @@ func startControllerManagerForAgent(
 		Scheme:        mgrScheme,
 		WebhookServer: fakeWebhookServer{},
 		Cache:         agentManagerCacheOptions(),
+		Client:        agentManagerClientOptions(),
 	})
 	if err != nil {
 		log.WithError(err).Error("Failed to create controller manager")
