@@ -846,12 +846,23 @@ func (a *Agent) pointRestoredHostNames(procBase string, pid int, start uint64, a
 	return nil
 }
 
+// maxHostAliasRecordBytes bounds a keeper's record, written and read back
+// alike: a record the restore writes is one an agent restart reads. A
+// record is its block's aliases in JSON, larger than the block's lines
+// (each name quoted, each endpoint line naming its Service), which are at
+// most maxHostsBytes. A record over it is refused when written: the
+// restore fails, rather than its names going unkept after a restart.
+const maxHostAliasRecordBytes = 4 * maxHostsBytes
+
 // writeHostAliasRecord writes rec under every directory of its kind
 // (recordPaths): a data root change, forward or back, keeps it readable.
 func (a *Agent) writeHostAliasRecord(rec hostAliasRecord) error {
 	b, err := json.Marshal(rec)
 	if err != nil {
 		return err
+	}
+	if len(b) > maxHostAliasRecordBytes {
+		return fmt.Errorf("record of %d bytes: over %d, more than an agent restart reads back", len(b), maxHostAliasRecordBytes)
 	}
 	return writeRecordCopies(a.recordPaths(hostAliasRecords, hostAliasKey(rec.PID, rec.Start)+".json"), b, 0o755, 0o644)
 }
@@ -948,7 +959,7 @@ func (a *Agent) recoverHostAliasKeepersIn(procBase, recDir string, log *logrus.E
 		}
 		p := filepath.Join(recDir, e.Name())
 		var rec hostAliasRecord
-		b, err := dir.readFile(e.Name(), maxHostsBytes)
+		b, err := dir.readFile(e.Name(), maxHostAliasRecordBytes)
 		if err != nil {
 			// Not known to be invalid: kept for a later start.
 			log.WithError(err).WithField("record", p).Warn("restore: cannot read a kept placeholder's record; left for a later start")

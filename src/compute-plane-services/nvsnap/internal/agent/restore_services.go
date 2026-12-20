@@ -30,6 +30,7 @@ package agent
 import (
 	"fmt"
 	"net"
+	"slices"
 	"sort"
 	"strings"
 
@@ -323,13 +324,17 @@ func serviceHostAliases(names []serviceName, domain string) []hostAlias {
 
 // restoreClusterDomain is the cluster domain kubelet's /etc/hosts lines
 // give the captured pods' names (<host>.<subdomain>.<ns>.svc.<domain>),
-// "" when none of them says (pods without a subdomain).
+// "" when none of them says (pods without a subdomain). It is read by
+// label position, never at the first ".svc.": a hostname, governing
+// Service or namespace may itself be named "svc".
 func restoreClusterDomain(names [][]string) string {
 	for _, ns := range names {
 		for _, n := range ns {
-			if _, d, ok := strings.Cut(n, ".svc."); ok && d != "" {
-				return d
+			l := strings.Split(strings.TrimSuffix(n, "."), ".")
+			if len(l) < 5 || l[3] != "svc" || slices.Contains(l, "") {
+				continue
 			}
+			return strings.Join(l[4:], ".")
 		}
 	}
 	return ""

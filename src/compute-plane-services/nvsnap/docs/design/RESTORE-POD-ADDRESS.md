@@ -142,7 +142,11 @@ kubelet rewrites the file whenever a container of the pod starts, which drops th
 (`runHostAliasKeeper`) checks the file every `hostAliasKeepInterval` (1 s) and appends the block again. That is how
 often it checks, not a bound on how long a lookup can miss the names: a check can fail, and a resolver may cache the
 file (Go's for up to 5 s). The keeper's records (`hostAliasRecords`) are recovery
-records: an agent restarted after a data root change, forward or back, takes up the keeping. Every read and append goes through
+records: an agent restarted after a data root change, forward or back, takes up the keeping. A record is bounded
+written and read alike (`maxHostAliasRecordBytes`, four times the hosts file's bound, since the aliases' JSON is
+larger than their lines): one too large is refused when written, failing the restore, never skipped by a later start
+(`TestHostAliasRecordOfALargeBlockIsReadBack`); each alias keeps its Service across the record and the restore
+request (`TestHostAliasesKeepTheirServiceAcrossJSON`). Every read and append goes through
 one handle on `/proc/<pid>`, opened first and proven to be the placeholder by its start time (`openPlaceholderEtc`): a
 pid another process takes later cannot redirect a write into that process's `/etc/hosts`. The placeholder is gone, so
 nothing is written and the keeping ends, only on proof that its whole thread group is: its pid is free, it started at

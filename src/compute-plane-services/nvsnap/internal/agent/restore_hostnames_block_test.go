@@ -5,10 +5,18 @@ package agent
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
+
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
 // A name the restore's own block would give two addresses (a pod alias
@@ -140,5 +148,178 @@ func TestWithHostAliasesPodAndServiceNameCollideInAnyOrder(t *testing.T) {
 		if _, err := withHostAliases(hosts, aliases); !errors.As(err, &c) || !slices.Contains(c.Names, "s.ns") {
 			t.Errorf("%s: %v, want a collision on s.ns", name, err)
 		}
+	}
+}
+
+// The cluster domain is what follows "<host>.<subdomain>.<namespace>.svc."
+// in kubelet's line, whatever the labels before it are named: a governing
+// Service, a namespace or a hostname named "svc" does not move it.
+func TestRestoreClusterDomainWithLabelsNamedSvc(t *testing.T) {
+	for _, n := range []string{
+		"rank-0.svc.sr-a.svc.cluster.local",  // the governing Service
+		"rank-0.ranks.svc.svc.cluster.local", // the namespace
+		"svc.ranks.sr-a.svc.cluster.local",   // the hostname
+		"svc.svc.svc.svc.cluster.local",
+	} {
+		if d := restoreClusterDomain([][]string{{n}}); d != "cluster.local" {
+			t.Errorf("%s: domain %q, want cluster.local", n, d)
+		}
+	}
+	for _, n := range []string{"rank-0.ranks.sr-a.svc", "ranks.sr-a.svc.cluster.local", "rank-0.ranks.sr-a.cluster.local"} {
+		if d := restoreClusterDomain([][]string{{n}}); d != "" {
+			t.Errorf("%s: domain %q read from a name not of kubelet's form", n, d)
+		}
+	}
+}
+
+// A cross-namespace restore of a two-rank StatefulSet gives the governing
+// Service's captured names, in every form a resolver completes them, both
+// new rank addresses: whether the Service is named "ranks" or "svc" (whose
+// kubelet line, rank-0.svc.sr-a.svc.cluster.local, has ".svc." twice).
+// The request crosses the wire (JSON) on the way, as between agents.
+func TestCrossNamespaceHeadlessServiceGetsEveryFormAtEveryRank(t *testing.T) {
+	for _, svc := range []string{"ranks", "svc"} {
+		t.Run(svc, func(t *testing.T) {
+			sel := map[string]string{"app": "ranks"}
+			headless := corev1.Service{ObjectMeta: metav1.ObjectMeta{Namespace: "sr-b", Name: svc},
+				Spec: corev1.ServiceSpec{ClusterIP: corev1.ClusterIPNone, Selector: sel, PublishNotReadyAddresses: true}}
+			var pods []corev1.Pod
+			var names [][]string
+			var ips []string
+			own := map[string]bool{}
+			for i := 0; i < 2; i++ {
+				name, ip, old := fmt.Sprintf("rank-%d", i), fmt.Sprintf("10.1.1.%d", 10+i), fmt.Sprintf("10.1.0.%d", 10+i)
+				pods = append(pods, corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "sr-b", Name: name, Labels: sel},
+					Status: corev1.PodStatus{Phase: corev1.PodRunning, PodIP: ip}})
+				names = append(names, podHostNames([]byte(fmt.Sprintf("%s\t%s.%s.sr-a.svc.cluster.local\t%s\n", old, name, svc, name)), old))
+				own[name] = true
+				ips = append(ips, ip)
+			}
+			_, svcs, err := crossNamespaceServices("sr-a", "sr-b", []string{svc + "=None"}, []corev1.Service{headless}, nil, pods, own)
+			if err != nil {
+				t.Fatal(err)
+			}
+			aliases, err := groupHostAliases(names, ips)
+			if err != nil {
+				t.Fatal(err)
+			}
+			aliases = append(aliases, serviceHostAliases(svcs, restoreClusterDomain(names))...)
+			wire, err := json.Marshal(RestoreRequest{HostAliases: aliases})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var req RestoreRequest
+			if err := json.Unmarshal(wire, &req); err != nil {
+				t.Fatal(err)
+			}
+			out, err := withHostAliases([]byte(kubeletHosts), req.HostAliases)
+			if err != nil {
+				t.Fatal(err)
+			}
+			at := map[string]map[string]bool{} // name -> addresses
+			for _, l := range strings.Split(string(out), "\n") {
+				f := strings.Fields(l)
+				if len(f) < 2 || strings.HasPrefix(f[0], "#") {
+					continue
+				}
+				for _, n := range f[1:] {
+					if at[n] == nil {
+						at[n] = map[string]bool{}
+					}
+					at[n][f[0]] = true
+				}
+			}
+			for _, form := range []string{svc + ".sr-a", svc + ".sr-a.svc", svc + ".sr-a.svc.cluster.local"} {
+				for _, ip := range ips {
+					if !at[form][ip] {
+						t.Errorf("%s not at %s:\n%s", form, ip, out)
+					}
+				}
+				if len(at[form]) != len(ips) {
+					t.Errorf("%s at %v; want only the new ranks %v", form, at[form], ips)
+				}
+			}
+		})
+	}
+}
+
+// A restore request and a keeper's record keep every field of each alias
+// across JSON: a Service's endpoint lines without hostAlias.Service would
+// read as one name at two addresses, a collision, and the restore (or the
+// keeper an agent restart takes up) would refuse them.
+func TestHostAliasesKeepTheirServiceAcrossJSON(t *testing.T) {
+	aliases := serviceHostAliases([]serviceName{{IPs: []string{"10.1.0.30", "10.1.0.31"}, Base: "m-ranks.ns-a"}}, "")
+	aliases = append(aliases, hostAlias{IP: "10.1.0.30", Names: []string{"m-0"}})
+	wire, err := json.Marshal(RestoreRequest{HostAliases: aliases})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var req RestoreRequest
+	if err := json.Unmarshal(wire, &req); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(req.HostAliases, aliases) {
+		t.Errorf("request round trip:\n got %+v\nwant %+v", req.HostAliases, aliases)
+	}
+
+	base := t.TempDir()
+	fakeHostsProc(t, base, 4242, kubeletHosts, 777)
+	t.Cleanup(func() { setFakeStart(t, base, 4242, 778) })
+	a := hostNamesTestAgent(t, base, 4242)
+	if err := a.writeHostAliasRecord(hostAliasRecord{PID: 4242, Start: 777, Aliases: aliases}); err != nil {
+		t.Fatal(err)
+	}
+	a.recoverHostAliasKeepers(base, quietFabricLog())
+	a.hostAliases.mu.Lock()
+	rec := a.hostAliases.running[hostAliasKey(4242, 777)]
+	a.hostAliases.mu.Unlock()
+	if rec == nil || !reflect.DeepEqual(rec.Aliases, aliases) {
+		t.Errorf("record after an agent restart: %+v; want %+v", rec, aliases)
+	}
+}
+
+// Every record the restore writes is one an agent restart reads back: a
+// block of many headless Services, each at many endpoints (whose JSON is
+// larger than the hosts lines it renders), is still kept after a restart.
+// A record too large to read back is refused when written, never left
+// for a restart to skip.
+func TestHostAliasRecordOfALargeBlockIsReadBack(t *testing.T) {
+	var ips []string
+	for i := 1; i <= 64; i++ {
+		ips = append(ips, fmt.Sprintf("10.1.1.%d", i))
+	}
+	var names []serviceName
+	for i := 0; i < 160; i++ {
+		names = append(names, serviceName{Base: fmt.Sprintf("rank-%03d.sr-a", i), IPs: ips})
+	}
+	aliases := serviceHostAliases(names, "cluster.local")
+	if _, err := withHostAliases([]byte(kubeletHosts), aliases); err != nil {
+		t.Fatalf("the block is refused: %v", err)
+	}
+	base := t.TempDir()
+	fakeHostsProc(t, base, 4242, kubeletHosts, 777)
+	t.Cleanup(func() { setFakeStart(t, base, 4242, 778) })
+	a := hostNamesTestAgent(t, base, 4242)
+	if err := a.writeHostAliasRecord(hostAliasRecord{PID: 4242, Start: 777, Aliases: aliases}); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.Stat(filepath.Join(a.hostAliasRecordDir(), "4242-777.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f.Size() <= maxHostsBytes {
+		t.Fatalf("record of %d bytes: the case needs one larger than the hosts bound", f.Size())
+	}
+	a.recoverHostAliasKeepers(base, quietFabricLog())
+	a.hostAliases.mu.Lock()
+	rec := a.hostAliases.running[hostAliasKey(4242, 777)]
+	a.hostAliases.mu.Unlock()
+	if rec == nil {
+		t.Fatalf("a %d-byte record was not read back after an agent restart", f.Size())
+	}
+
+	huge := []hostAlias{{IP: "10.1.0.1", Names: []string{strings.Repeat("a", maxHostAliasRecordBytes)}}}
+	if err := a.writeHostAliasRecord(hostAliasRecord{PID: 4242, Start: 777, Aliases: huge}); err == nil {
+		t.Errorf("a record over %d bytes was written", maxHostAliasRecordBytes)
 	}
 }
