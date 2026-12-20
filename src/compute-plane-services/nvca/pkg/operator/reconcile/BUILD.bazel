@@ -189,7 +189,10 @@ go_test(
     # regressions (GHA fresh run on bazel-ci:0.4.0 surfaced multiple
     # failures that GitLab kept reporting as `(cached) PASSED`). Force
     # fresh execution.
-    tags = ["external"],
+    tags = [
+        "external",
+        "requires-kubebuilder",
+    ],
     rundir = ".",
     deps = [
         "//src/compute-plane-services/nvca/internal/clustervalidator",
