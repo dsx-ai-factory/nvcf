@@ -56,6 +56,12 @@ rules:
 - apiGroups: ["rbac.authorization.k8s.io"]
   resources: ["roles", "rolebindings"]
   verbs: ["get", "list", "watch", "patch", "create", "update", "delete"]
+# The operator binds the agent and itself to nvca-namespaced, one RoleBinding
+# per namespace, in the agent system and requests namespaces.
+- apiGroups: ["rbac.authorization.k8s.io"]
+  resources: ["clusterroles"]
+  resourceNames: [{{ include "nvcaop.namespacedRoleName" . | quote }}]
+  verbs: ["bind"]
 - apiGroups: ["nvca.nvcf.nvidia.io"]
   resources: ["icmsrequests"]
   verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]

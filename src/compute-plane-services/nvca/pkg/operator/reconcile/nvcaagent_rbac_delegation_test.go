@@ -140,9 +140,25 @@ func agentClusterRoleRules(t *testing.T) []rbacv1.PolicyRule {
 // keeps the test honest about what actually ships.
 func renderOperatorClusterRoleRules(t *testing.T) []rbacv1.PolicyRule {
 	t.Helper()
+	var rules []rbacv1.PolicyRule
+	for _, cr := range renderChartClusterRoles(t, "templates/role.yaml") {
+		// The chart also ships narrower helper roles; the operator's own role
+		// is the one the operator ServiceAccount binds to.
+		if !strings.Contains(cr.Name, "cluster-validator") {
+			rules = append(rules, cr.Rules...)
+		}
+	}
+	require.NotEmpty(t, rules, "no operator ClusterRole rules rendered from chart")
+	return rules
+}
+
+// renderChartClusterRoles renders one chart template and returns its
+// ClusterRoles.
+func renderChartClusterRoles(t *testing.T, template string) []rbacv1.ClusterRole {
+	t.Helper()
 	helm, err := exec.LookPath("helm")
 	if err != nil {
-		t.Skip("helm not on PATH; skipping chart delegation check")
+		t.Skip("helm not on PATH; skipping chart RBAC check")
 	}
 	abs, err := filepath.Abs(chartPath)
 	require.NoError(t, err)
@@ -155,10 +171,10 @@ func renderOperatorClusterRoleRules(t *testing.T) []rbacv1.PolicyRule {
 	// Any non-empty value renders; nothing here depends on its contents.
 	out, err := exec.Command(helm, "template", "nvca-operator", abs,
 		"--set", "ngcConfig.serviceKey=test-key-not-a-secret",
-		"--show-only", "templates/role.yaml").CombinedOutput()
+		"--show-only", template).CombinedOutput()
 	require.NoErrorf(t, err, "helm template failed: %s", out)
 
-	var rules []rbacv1.PolicyRule
+	var roles []rbacv1.ClusterRole
 	for _, doc := range strings.Split(string(out), "\n---") {
 		if !strings.Contains(doc, "kind: ClusterRole") {
 			continue
@@ -167,12 +183,79 @@ func renderOperatorClusterRoleRules(t *testing.T) []rbacv1.PolicyRule {
 		if err := yaml.Unmarshal([]byte(doc), &cr); err != nil {
 			continue // not a ClusterRole document we can read; skip
 		}
-		// The chart also ships narrower helper roles; the operator's own role
-		// is the one the operator ServiceAccount binds to.
-		if cr.Kind == "ClusterRole" && !strings.Contains(cr.Name, "cluster-validator") {
-			rules = append(rules, cr.Rules...)
+		if cr.Kind == "ClusterRole" {
+			roles = append(roles, cr)
 		}
 	}
-	require.NotEmpty(t, rules, "no operator ClusterRole rules rendered from chart")
-	return rules
+	return roles
+}
+
+// Test_NamespacedRole_CoversInstanceRole asserts nvca-namespaced holds every
+// permission in the instance Role the agent grants in an instance namespace.
+// RBAC escalation prevention rejects that grant when the agent's access in
+// the namespace comes only from nvca-namespaced and misses a permission.
+func Test_NamespacedRole_CoversInstanceRole(t *testing.T) {
+	var namespaced []rbacv1.PolicyRule
+	for _, cr := range renderChartClusterRoles(t, "templates/namespaced-rbac.yaml") {
+		if cr.Name == "nvca-namespaced" {
+			namespaced = cr.Rules
+		}
+	}
+	require.NotEmpty(t, namespaced, "nvca-namespaced not rendered from chart")
+
+	bc := &BackendK8sCache{clients: mockKubeClientsForIntegrationTests()}
+	data, err := bc.getMiniServiceRBACCmData(newTestContext(), nil)
+	require.NoError(t, err)
+	var role rbacv1.Role
+	require.NoError(t, yaml.Unmarshal([]byte(data[MiniServicesPermissionsRoleName]), &role))
+	require.NotEmpty(t, role.Rules)
+
+	missing := uncovered(role.Rules, namespaced)
+	require.Emptyf(t, missing,
+		"nvca-namespaced must cover the instance Role the agent grants.\nmissing: %s",
+		strings.Join(missing, "\n         "))
+}
+
+// uncovered lists each group/resource/verb/name in want that rules do not
+// grant, using the same matching the RBAC escalation check applies: a rule
+// with resourceNames covers only those names.
+func uncovered(want, rules []rbacv1.PolicyRule) []string {
+	var missing []string
+	for _, w := range want {
+		names := w.ResourceNames
+		if len(names) == 0 {
+			names = []string{""}
+		}
+		for _, group := range w.APIGroups {
+			for _, resource := range w.Resources {
+				for _, verb := range w.Verbs {
+					for _, name := range names {
+						if !covers(rules, group, resource, verb, name) {
+							missing = append(missing, fmt.Sprintf("apiGroup=%q resource=%q verb=%q name=%q",
+								group, resource, verb, name))
+						}
+					}
+				}
+			}
+		}
+	}
+	return missing
+}
+
+func covers(rules []rbacv1.PolicyRule, group, resource, verb, name string) bool {
+	for _, r := range rules {
+		if !contains(r.APIGroups, group) && !contains(r.APIGroups, "*") {
+			continue
+		}
+		if !contains(r.Resources, resource) && !contains(r.Resources, "*") {
+			continue
+		}
+		if !contains(r.Verbs, verb) && !contains(r.Verbs, "*") {
+			continue
+		}
+		if len(r.ResourceNames) == 0 || (name != "" && contains(r.ResourceNames, name)) {
+			return true
+		}
+	}
+	return false
 }
