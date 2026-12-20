@@ -30,6 +30,7 @@ import (
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/util/k8sutil"
 	nvidiaiov1 "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/apis/nvcf/v1"
 	nvcaoptypes "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/operator/types"
 )
@@ -73,6 +74,15 @@ func (bc *BackendK8sCache) setupMiniServiceRBACConfigmap(ctx context.Context, nb
 
 func (bc *BackendK8sCache) setupMiniServiceValidatingWebhook(ctx context.Context, nb *nvidiaiov1.NVCFBackend,
 	webhookCert WebhookCert) error {
+	// Without the operator's identity, only the agent is exempt; the
+	// operator's upgrade step then waits for the webhook and retries.
+	operatorUser := ""
+	if operator, err := bc.operatorSubject(ctx); err != nil {
+		core.GetLogger(ctx).WithError(err).Warn("Could not look up the operator identity; " +
+			"its nvca-namespaced RoleBindings will go through the Helm chart webhook")
+	} else {
+		operatorUser = serviceAccountUsernamePrefix + operator.Namespace + ":" + operator.Name
+	}
 	sec := admissionregistrationv1.SideEffectClassNone
 	fpt := admissionregistrationv1.Fail
 	mp := admissionregistrationv1.Equivalent
@@ -97,6 +107,14 @@ func (bc *BackendK8sCache) setupMiniServiceValidatingWebhook(ctx context.Context
 				MatchPolicy:             &mp,
 				NamespaceSelector: &metav1.LabelSelector{
 					MatchExpressions: nsLabelSelReqs,
+				},
+				// The agent binds itself to nvca-namespaced in a function or
+				// model cache namespace while it starts, and the operator binds
+				// it in namespaces that exist when it upgrades, possibly before
+				// this webhook, which the agent serves, can answer. That one
+				// RoleBinding is not a Helm chart object, so it is not sent here.
+				MatchConditions: []admissionregistrationv1.MatchCondition{
+					agentNamespaceAccessExemption(getSystemNamespace(nb), operatorUser),
 				},
 				ClientConfig: admissionregistrationv1.WebhookClientConfig{
 					CABundle: webhookCert.CACertBytes,
@@ -206,4 +224,19 @@ func (bc *BackendK8sCache) getMiniServiceRBACCmData(ctx context.Context, _ *nvid
 	return map[string]string{
 		data.Name: b.String(),
 	}, nil
+}
+
+// agentNamespaceAccessExemption matches every request except the agent or
+// the operator writing the nvca-namespaced RoleBinding.
+func agentNamespaceAccessExemption(systemNamespace, operatorUser string) admissionregistrationv1.MatchCondition {
+	users := fmt.Sprintf("%q", fmt.Sprintf("system:serviceaccount:%s:%s", systemNamespace, nvcaoptypes.NVCAModuleName))
+	if operatorUser != "" {
+		users += fmt.Sprintf(", %q", operatorUser)
+	}
+	return admissionregistrationv1.MatchCondition{
+		Name: "not-agent-namespace-access",
+		Expression: fmt.Sprintf("!(request.userInfo.username in [%s] && "+
+			"request.resource.group == 'rbac.authorization.k8s.io' && request.resource.resource == 'rolebindings' && "+
+			"request.name == %q)", users, k8sutil.NamespacedRoleBindingName),
+	}
 }

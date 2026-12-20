@@ -43,6 +43,7 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	toolscache "k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/util/workqueue"
@@ -180,6 +181,15 @@ func BuildController(ctx context.Context,
 		}
 	}
 
+	kube, err := kubernetes.NewForConfig(mgr.GetConfig())
+	if err != nil {
+		return fmt.Errorf("create kubernetes client: %w", err)
+	}
+	agentSubject := []rbacv1.Subject{k8sutil.AgentSubject(opts.SystemNamespace)}
+	namespaceAccess := func(ctx context.Context, namespace string) error {
+		return k8sutil.EnsureNamespaceAccess(ctx, kube, namespace, agentSubject)
+	}
+
 	r := &Reconciler{
 		ControllerOptions: opts,
 		cfg:               cfg,
@@ -208,6 +218,7 @@ func BuildController(ctx context.Context,
 			return c, err
 		},
 		newPermissionsChecker:             newSelfSubjectAccessReviewPermissionsChecker,
+		namespaceAccess:                   namespaceAccess,
 		failedWorkloadUpdateRevisionCache: map[string]error{},
 	}
 

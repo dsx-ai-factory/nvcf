@@ -43,7 +43,6 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	netv1 "k8s.io/api/networking/v1"
-	rbacv1 "k8s.io/api/rbac/v1"
 	k8serr "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -282,7 +281,7 @@ func validateRequestsNamespaceConfig(mergeCfg nvcaconfig.Config) error {
 	return nil
 }
 
-func (bc *BackendK8sCache) setupRequestsNamespace(ctx context.Context, requestsNamespace string) error {
+func (bc *BackendK8sCache) setupRequestsNamespace(ctx context.Context, nb *nvidiaiov1.NVCFBackend, requestsNamespace string) error {
 	labels := map[string]string{
 		// This namespace will be reconciled by the ICMSRequest controller in NVCA
 		// so must be managed by it.
@@ -319,6 +318,10 @@ func (bc *BackendK8sCache) setupRequestsNamespace(ctx context.Context, requestsN
 		return fmt.Errorf("failed to setup namespace %v: %w", reqNSObj.Name, err)
 	}
 
+	if err := bc.ensureNamespaceAccess(ctx, nb, requestsNamespace); err != nil {
+		return err
+	}
+
 	defaultSA := &corev1.ServiceAccount{
 		AutomountServiceAccountToken: boolPtr(false),
 		ObjectMeta: metav1.ObjectMeta{
@@ -347,6 +350,10 @@ func (bc *BackendK8sCache) setupSystemNamespace(ctx context.Context, nb *nvidiai
 
 	if err := bc.createOrUpdateNamespace(ctx, sysNSObj, namespaceOwnedKeys{}); err != nil {
 		return fmt.Errorf("failed to setup namespace %s: %v", sysNSObj.Name, err)
+	}
+
+	if err := bc.ensureNamespaceAccess(ctx, nb, systemNamespace); err != nil {
+		return err
 	}
 
 	// setup resource quota on systemNamespace
@@ -564,7 +571,7 @@ func (bc *BackendK8sCache) setupNVCAAgentInfra(
 		return fmt.Errorf("failed to resolve requests namespace for NVCFBackend %v/%v, err: %w",
 			nb.Namespace, nb.Name, err)
 	}
-	if err := bc.setupRequestsNamespace(ctx, requestsNamespace); err != nil {
+	if err := bc.setupRequestsNamespace(ctx, nb, requestsNamespace); err != nil {
 		return requestsNamespaceSetupError(requestsNamespace, err)
 	}
 
@@ -786,9 +793,12 @@ func (bc *BackendK8sCache) setupOTELConfigSecret(ctx context.Context, nb *nvidia
 	return bc.createOrUpdateSecret(ctx, s)
 }
 
+// setupNVCARBAC creates the agent's ServiceAccount and binds it to the agent
+// ClusterRoles the NVCFBackend needs. The chart ships those roles; the
+// operator only chooses the subjects of their bindings, and binds the
+// provisioning role only while the namespace guard is in place.
 func (bc *BackendK8sCache) setupNVCARBAC(ctx context.Context, nb *nvidiaiov1.NVCFBackend) error {
 	log := core.GetLogger(ctx)
-	var err error
 	sa := &corev1.ServiceAccount{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:        nvcaoptypes.NVCAModuleName,
@@ -799,253 +809,29 @@ func (bc *BackendK8sCache) setupNVCARBAC(ctx context.Context, nb *nvidiaiov1.NVC
 		AutomountServiceAccountToken: boolPtr(false),
 		ImagePullSecrets:             getImagePullSecretReferences(ctx, nb, bc.generateImagePullSecret, bc.additionalImagePullSecrets),
 	}
-
-	err = bc.createOrUpdateServiceAccount(ctx, sa)
-	if err != nil {
+	if err := bc.createOrUpdateServiceAccount(ctx, sa); err != nil {
 		log.WithError(err).Errorf("failed to setup ServiceAccount %v/%v", sa.Namespace, sa.Name)
 		return err
 	}
 
-	readOnlyVerbs := []string{"get", "list", "watch"}
-	crudVerbs := []string{"get", "list", "watch", "create", "update", "delete", "patch"}
-	crudWithCollectionVerbs := []string{"get", "list", "watch", "create", "update", "delete", "deletecollection", "patch"}
-
-	cr := &rbacv1.ClusterRole{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:        nvcaoptypes.NVCAModuleName,
-			Annotations: getNBAnnotations(nb),
-			Labels:      getAppLabels(),
-		},
-		Rules: []rbacv1.PolicyRule{
-			{
-				APIGroups: []string{""},
-				Resources: []string{"secrets", "configmaps"},
-				Verbs:     crudVerbs,
-			},
-			{
-				APIGroups: []string{""},
-				Resources: []string{"persistentvolumes"},
-				Verbs:     crudWithCollectionVerbs,
-			},
-			{
-				APIGroups: []string{"nvca.nvcf.nvidia.io"},
-				Resources: []string{"icmsrequests"},
-				Verbs:     crudVerbs,
-			},
-			{
-				APIGroups: []string{"nvca.nvcf.nvidia.io"},
-				Resources: []string{"icmsrequests/status"},
-				Verbs:     []string{"get", "update", "patch"},
-			},
-			{
-				APIGroups: []string{"nvca.nvcf.nvidia.io"},
-				Resources: []string{
-					"modelcachebindings", "modelcachebindings/status",
-					"storagerequests", "storagerequests/status",
-				},
-				Verbs: crudVerbs,
-			},
-			{
-				APIGroups: []string{"storage.k8s.io"},
-				Resources: []string{"storageclasses", "volumeattachments"},
-				Verbs:     crudWithCollectionVerbs,
-			},
-			{
-				APIGroups: []string{"storage.k8s.io"},
-				Resources: []string{"csidrivers"},
-				Verbs:     readOnlyVerbs,
-			},
-			{
-				APIGroups:     []string{"security.openshift.io"},
-				Resources:     []string{"securitycontextconstraints"},
-				ResourceNames: []string{"nonroot"},
-				Verbs:         []string{"use"},
-			},
-			{
-				APIGroups:     []string{"admissionregistration.k8s.io"},
-				Resources:     []string{"mutatingwebhookconfigurations", "validatingwebhookconfigurations"},
-				ResourceNames: []string{nvcaoptypes.NVCAModuleName},
-				Verbs:         []string{"get", "list", "watch"},
-			},
-			// NvSnap integration (PR-3 + PR-5): NVCA agent reads and
-			// writes NvSnapFunctionState — cluster-scoped CRD that tracks
-			// per-function-version checkpoint state. Read in Hook A to
-			// decide whether to stamp nvsnap.io/restore-from at pod
-			// apply; written by Hook B's reconciler after a successful
-			// checkpoint. The integration is gated behind
-			// featureflag.NvSnapCheckpointRestore (default off), so this
-			// rule is dormant until that flag is enabled on a cluster.
-			{
-				APIGroups: []string{"nvsnap.nvcf.nvidia.io"},
-				Resources: []string{"nvsnapfunctionstates", "nvsnapfunctionstates/status"},
-				Verbs:     crudVerbs,
-			},
-		},
+	// Without the namespace guard, cluster-wide namespace and RoleBinding
+	// writes would let the agent grant itself access to any namespace, so
+	// withhold them. The agent keeps working in namespaces it is already
+	// bound in, and the error below surfaces on the NVCFBackend.
+	guardErr := bc.verifyNamespaceGuard(ctx)
+	if !strings.EqualFold(getBackendType(nb), DefaultBackendTypeK8s) {
+		guardErr = nil
+	} else if guardErr != nil {
+		log.WithError(guardErr).Error("Namespace guard policy is not in place; " +
+			"withholding namespace provisioning permissions from the agent")
 	}
-
-	if nb.Spec.ClusterConfig.GPUDiscovery.Static == nil {
-		cr.Rules = append(cr.Rules, rbacv1.PolicyRule{
-			APIGroups: []string{""},
-			Resources: []string{"nodes"},
-			// Update/patch are needed for NVCA's node label updater.
-			Verbs: []string{"get", "list", "watch", "update", "patch"},
-		})
-	} else {
-		cr.Rules = append(cr.Rules, rbacv1.PolicyRule{
-			APIGroups: []string{""},
-			Resources: []string{"nodes"},
-			// Nodes are read-only in static mode.
-			Verbs: readOnlyVerbs,
-		})
-	}
-
-	if strings.EqualFold(getBackendType(nb), DefaultBackendTypeK8s) {
-		// setting-up for k8s only
-		k8sPolicyRuleList := []rbacv1.PolicyRule{
-			{
-				APIGroups: []string{""},
-				Resources: []string{
-					"serviceaccounts",
-					"namespaces",
-					"pods",
-					"pods/log",
-					"pods/status",
-					"events",
-					"services",
-					"persistentvolumes",
-					"persistentvolumes/status",
-					"persistentvolumeclaims",
-					"persistentvolumeclaims/status",
-					"resourcequotas",
-				},
-				Verbs: crudVerbs,
-			},
-			{
-				APIGroups: []string{""},
-				Resources: []string{"serviceaccounts"},
-				Verbs:     []string{"impersonate"},
-			},
-			{
-				APIGroups: []string{"batch"},
-				Resources: []string{"jobs", "cronjobs"},
-				Verbs:     crudVerbs,
-			},
-			{
-				APIGroups: []string{"apps"},
-				Resources: []string{"replicasets", "deployments", "statefulsets"},
-				Verbs:     crudVerbs,
-			},
-			{
-				APIGroups: []string{"networking.k8s.io"},
-				Resources: []string{"networkpolicies"},
-				Verbs:     crudWithCollectionVerbs,
-			},
-			{
-				APIGroups: []string{"node.k8s.io"},
-				Resources: []string{"runtimeclasses"},
-				Verbs:     readOnlyVerbs,
-			},
-			{
-				APIGroups: []string{"rbac.authorization.k8s.io"},
-				Resources: []string{"roles", "rolebindings"},
-				Verbs:     crudVerbs,
-			},
-			{
-				APIGroups: []string{"coordination.k8s.io"},
-				Resources: []string{"leases"},
-				Verbs:     crudVerbs,
-			},
-			// required for fetching run:ai queues
-			{
-				APIGroups: []string{"scheduling.run.ai"},
-				Resources: []string{"queues"},
-				Verbs:     readOnlyVerbs,
-			},
-			{
-				APIGroups: []string{"nvca.nvcf.nvidia.io"},
-				Resources: []string{"miniservices", "miniservices/status"},
-				Verbs:     crudVerbs,
-			},
-			{
-				APIGroups: []string{"run.ai"},
-				Resources: []string{"kartas"},
-				Verbs:     readOnlyVerbs,
-			},
-		}
-
-		if slices.Contains(nb.Spec.ClusterConfig.Attributes, featureflag.AttrNVLinkOptimized.Key+"=true") {
-			k8sPolicyRuleList = append(k8sPolicyRuleList,
-				rbacv1.PolicyRule{
-					APIGroups: []string{"resource.nvidia.com"},
-					Resources: []string{"computedomains"},
-					Verbs:     crudWithCollectionVerbs,
-				},
-				rbacv1.PolicyRule{
-					APIGroups: []string{"resource.k8s.io"},
-					Resources: []string{"resourceclaims", "resourceclaimtemplates"},
-					Verbs:     crudWithCollectionVerbs,
-				},
-				rbacv1.PolicyRule{
-					APIGroups: []string{"resource.k8s.io"},
-					Resources: []string{"deviceclasses", "resourceslices"},
-					Verbs:     readOnlyVerbs,
-				},
-				rbacv1.PolicyRule{
-					APIGroups: []string{"apps"},
-					Resources: []string{"daemonsets"},
-					Verbs:     readOnlyVerbs,
-				},
-			)
-		}
-
-		cfg, foundCfg, err := bc.getAgentConfigToMerge(ctx)
-		if err != nil {
-			log.WithError(err).Error("Failed to get NVCA merge config")
-			return err
-		}
-		if foundCfg && cfg.Cluster.ValidationPolicy != nil {
-			for _, kt := range cfg.Cluster.ValidationPolicy.AllowedExtraKubernetesTypes {
-				k8sPolicyRuleList = append(k8sPolicyRuleList, rbacv1.PolicyRule{
-					APIGroups: []string{kt.Group},
-					Resources: []string{kt.Resource},
-					Verbs:     crudVerbs,
-				})
-			}
-		}
-
-		cr.Rules = append(cr.Rules, k8sPolicyRuleList...)
-	}
-	err = bc.createOrUpdateClusterRole(ctx, cr)
-	if err != nil {
-		log.WithError(err).Errorf("failed to setup ClusterRole %v", cr.Name)
+	if err := bc.setAgentRoleBindings(ctx, nb, guardErr); err != nil {
+		log.WithError(err).Error("failed to bind the agent to its ClusterRoles")
 		return err
 	}
-
-	crb := &rbacv1.ClusterRoleBinding{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:        nvcaoptypes.NVCAModuleName,
-			Annotations: getNBAnnotations(nb),
-			Labels:      getAppLabels(),
-		},
-		Subjects: []rbacv1.Subject{
-			{
-				Kind:      "ServiceAccount",
-				Name:      sa.Name,
-				Namespace: sa.Namespace,
-			},
-		},
-		RoleRef: rbacv1.RoleRef{
-			Kind:     "ClusterRole",
-			Name:     nvcaoptypes.NVCAModuleName,
-			APIGroup: "rbac.authorization.k8s.io",
-		},
+	if guardErr != nil {
+		return fmt.Errorf("agent cannot create namespaces until the namespace guard is in place: %w", guardErr)
 	}
-	err = bc.createOrUpdateClusterRoleBinding(ctx, crb)
-	if err != nil {
-		log.WithError(err).Errorf("failed to setup ClusterRoleBinding %v", crb.Name)
-		return err
-	}
-
 	return nil
 }
 
@@ -1224,11 +1010,11 @@ func (bc *BackendK8sCache) getCustomNetworkPoliciesData(
 func (bc *BackendK8sCache) validateNetworkPolicy(ctx context.Context, netPol *netv1.NetworkPolicy) error {
 	log := core.GetLogger(ctx)
 
-	// Set a temporary namespace if not specified for validation
+	// Validate in the operator's own namespace, the only namespace outside
+	// NVCA-owned ones where the operator may write. The dry run persists
+	// nothing.
 	netPolToValidate := netPol.DeepCopy()
-	if netPolToValidate.Namespace == "" {
-		netPolToValidate.Namespace = "default"
-	}
+	netPolToValidate.Namespace = bc.chartNamespace()
 
 	// Attempt to create the NetworkPolicy with dry-run to validate it
 	_, err := bc.clients.K8s.NetworkingV1().NetworkPolicies(netPolToValidate.Namespace).Create(
@@ -2414,7 +2200,8 @@ func (bc *BackendK8sCache) setupNVCADeployment(
 			},
 			Template: corev1.PodTemplateSpec{
 				ObjectMeta: metav1.ObjectMeta{
-					Labels: getAppLabels(),
+					Labels:      getAppLabels(),
+					Annotations: map[string]string{AgentRBACModelAnnotation: AgentRBACModelNamespaced},
 				},
 				Spec: corev1.PodSpec{
 					AutomountServiceAccountToken: boolPtr(true),
