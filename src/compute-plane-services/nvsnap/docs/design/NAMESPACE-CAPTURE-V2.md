@@ -402,10 +402,25 @@ captured anyway) does not count. A node inside the placement whose agent
 pod is not there yet (a rollout, a new node) is not this: it is
 `agents-unsettled`, waited out.
 
-Known misses: a node labelled for the agent only after a member landed on
-it (a new GPU node before its labels) is read as outside the placement for
-up to a minute (each agent keeps a node's answer that long), and refused
-then. A held edge on a node without an agent is still held with no bound
+Every agent chooses the leader from these answers, so they must agree
+while a capture runs: an agent that passes over a member whose node's
+agent has started takes the lead too, and its refusal clears the worker
+holds of the capture that agent leads. An agent keeps a node's "an agent
+runs here" for a minute but never its "no agent"
+(`TestNSEngineAgentPlacedRereadsANodeWithoutAnAgent`), and reads that
+node again just before refusing on it: an agent found there now makes
+the attempt wait, and the next chooses the leader again
+(`TestNoAgentRefusalRereadsTheNodeBeforeRefusing`). Left is the moment
+between that read and the refusal, far shorter than an agent takes to
+start and lead a capture. Not covered: agents that read the placement
+differently (an upgrade that changes it, while old and new agents both
+run), an agent pod terminating outside the placement while its agent
+still captures, and a passed-over member that the attempt then leaves out
+(crash-looping, no GPU, not the edge), whose node is not read again.
+
+Known misses: a member on a node labelled for the agent only after the
+member landed (a new GPU node before its labels), and before its agent
+pod starts, is refused. A held edge on a node without an agent is still held with no bound
 when nothing can decide the namespace: no member is on a node the agent
 runs on, a member that never schedules sorts first, or the leader node's
 agent never starts.

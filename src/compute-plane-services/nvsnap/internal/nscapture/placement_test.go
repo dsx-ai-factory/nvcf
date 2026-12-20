@@ -108,6 +108,45 @@ func TestNoAgentMemberIsPassedOverAndRefusedBeforeTheWarmWait(t *testing.T) {
 	}
 }
 
+// An agent that starts on the passed-over member's node during the
+// attempt may already lead the namespace's capture there: the attempt
+// does not refuse on what it read at its start (that refusal clears every
+// worker hold of the namespace, that capture's too). It reads the node
+// again before refusing, and, finding an agent, decides nothing: the next
+// attempt picks the leader again.
+func TestNoAgentRefusalRereadsTheNodeBeforeRefusing(t *testing.T) {
+	b := placementBed(t)
+	ms := slotOrder(t, b)
+	off := ms[0].Spec.NodeName
+	var leader string
+	for _, m := range ms {
+		if !b.eng.unplaced[m.Spec.NodeName] {
+			leader = m.Spec.NodeName
+			break
+		}
+	}
+	b.eng.onPlaced = func(node string) {
+		if node == off {
+			delete(b.eng.unplaced, off) // its agent starts once read
+		}
+	}
+	b.now = t0.Add(time.Minute)
+	b.cap.Node = leader
+	res := b.cap.Attempt(context.Background(), "sr-a")
+	if res.Outcome != CaptureWait || !strings.Contains(res.Detail, off) {
+		t.Fatalf("node %s: want wait (an agent started on %s during the attempt), got %+v", leader, off, res)
+	}
+	if len(b.eng.releasedWorkers) != 0 || len(b.eng.released) != 0 || len(b.eng.checkpoints) != 0 {
+		t.Fatalf("worker releases %v edge releases %v checkpoints %v; want none", b.eng.releasedWorkers, b.eng.released, b.eng.checkpoints)
+	}
+	// The next attempt reads the node's agent from the start: the
+	// member there leads, this node does not.
+	b.eng.onPlaced = nil
+	if res := b.cap.Attempt(context.Background(), "sr-a"); res.Outcome != CaptureNotLeader {
+		t.Fatalf("node %s next attempt: want not leader (%s's agent leads), got %+v", leader, off, res)
+	}
+}
+
 // A member not scheduled yet ahead of the first placed one leaves the
 // leader open: nothing decides until it is placed, so the leader does
 // not move once chosen.

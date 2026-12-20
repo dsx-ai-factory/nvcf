@@ -98,7 +98,8 @@ type nsCapture struct {
 	sessions *nscapture.Sessions
 	scale    nscapture.ScaleReader
 
-	// placed: node name -> placedAnswer, AgentPlaced's cache.
+	// placed: node name -> time.Time AgentPlaced last read an agent
+	// there, AgentPlaced's cache.
 	placed sync.Map
 
 	// running: namespace -> an attempt of it runs on this agent.
@@ -661,16 +662,11 @@ func memberIPs(plan *nscapture.Plan) map[string]bool {
 	return out
 }
 
-// placedTTL is how long AgentPlaced keeps a node's answer: every agent
-// with a member asks for every member's node on every attempt, and the
-// answer, from the node's labels and taints, rarely changes.
+// placedTTL is how long AgentPlaced keeps a node's "an agent runs here":
+// every agent with a member asks for every member's node on every attempt,
+// and the answer, from the node's labels and taints, rarely changes. A
+// node without an agent is never kept (AgentPlaced).
 const placedTTL = time.Minute
-
-// placedAnswer is a node's cached AgentPlaced answer.
-type placedAnswer struct {
-	placed bool
-	at     time.Time
-}
 
 // placedNow is AgentPlaced's clock.
 var placedNow = time.Now
@@ -679,12 +675,22 @@ var placedNow = time.Now
 // or will: node is one the agent DaemonSet runs on (nodeInAgentPlacement,
 // whether or not its agent pod is there yet), or an agent pod runs on it
 // all the same (a NoSchedule taint added after the agent started, which
-// the DaemonSet does not evict it for). An answer is kept placedTTL; an
-// error is not kept.
+// the DaemonSet does not evict it for). Only "placed" is kept, for
+// placedTTL; "not placed" and an error are read again at the next ask.
+// Every agent chooses a namespace's leader from these answers (leaderNode,
+// which passes over a member on a node without an agent), so they must
+// agree whenever an agent leads a capture: a kept "not placed" for a node
+// whose agent has since started would let a second agent take the lead
+// and refuse the namespace (no-node-agent), clearing the worker holds of
+// the capture the first agent runs. Read fresh, it is stale only until
+// that agent's pod is bound there (agentPodOn), before the agent runs;
+// nscapture reads the node again just before refusing on it
+// (offPlacement), so the race left is that read against an agent
+// starting, holding and capturing in the moment before the refusal.
 func (e *nsEngine) AgentPlaced(ctx context.Context, node string) (bool, error) {
 	if v, ok := e.n.placed.Load(node); ok {
-		if a := v.(placedAnswer); placedNow().Sub(a.at) < placedTTL {
-			return a.placed, nil
+		if placedNow().Sub(v.(time.Time)) < placedTTL {
+			return true, nil
 		}
 	}
 	placed, err := e.n.a.nodeInAgentPlacement(ctx, node)
@@ -696,7 +702,9 @@ func (e *nsEngine) AgentPlaced(ctx context.Context, node string) (bool, error) {
 			return false, err
 		}
 	}
-	e.n.placed.Store(node, placedAnswer{placed: placed, at: placedNow()})
+	if placed {
+		e.n.placed.Store(node, placedNow())
+	}
 	return placed, nil
 }
 

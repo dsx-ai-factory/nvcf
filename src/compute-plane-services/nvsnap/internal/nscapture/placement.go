@@ -12,10 +12,12 @@ import (
 
 // AgentPlacement is a CaptureEngine that tells the nodes the node agent
 // runs on: its DaemonSet's placement (node selector, affinity and
-// tolerations), read from the node's labels and taints, never from
-// whether an agent pod is there now. Every agent answers the same for a
-// node, so every agent picks the same leader (leaderNode). An engine
-// without it places an agent on every node.
+// tolerations), read from the node's labels and taints, or an agent pod
+// bound to the node all the same. Every agent picks the leader from these
+// answers (leaderNode), so a node whose agent runs must never read as
+// without one: an engine keeps no "not placed" answer, and a refusal on
+// one is read again first (offPlacement). An engine without it places an
+// agent on every node.
 type AgentPlacement interface {
 	AgentPlaced(ctx context.Context, node string) (bool, error)
 }
@@ -73,7 +75,11 @@ func leaderNode(p *placement, members []*corev1.Pod) (string, error) {
 // offPlacement names a member on a node outside the agent's placement
 // ("" for none): no agent can capture it, and none will come, so the
 // namespace is refused (ReasonNoNodeAgent) before the warm wait, not held
-// for a capture that cannot happen.
+// for a capture that cannot happen. The node is read again first, past
+// the attempt's memo: an agent that started there since the attempt chose
+// its leader may lead the namespace's capture, and the refusal would
+// clear that capture's worker holds. Found there, it is an error (wait):
+// the next attempt chooses the leader again.
 func offPlacement(p *placement, members []*corev1.Pod) (string, error) {
 	for _, m := range members {
 		if m.Spec.NodeName == "" {
@@ -83,9 +89,15 @@ func offPlacement(p *placement, members []*corev1.Pod) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		if !ok {
-			return fmt.Sprintf("member %s runs on node %s, where no nvsnap agent runs", m.Name, m.Spec.NodeName), nil
+		if ok {
+			continue
 		}
+		if now, err := p.eng.AgentPlaced(p.ctx, m.Spec.NodeName); err != nil {
+			return "", fmt.Errorf("whether an nvsnap agent runs on node %s: %w", m.Spec.NodeName, err)
+		} else if now {
+			return "", fmt.Errorf("an nvsnap agent started on node %s (member %s) during the attempt; the leader is chosen again", m.Spec.NodeName, m.Name)
+		}
+		return fmt.Sprintf("member %s runs on node %s, where no nvsnap agent runs", m.Name, m.Spec.NodeName), nil
 	}
 	return "", nil
 }

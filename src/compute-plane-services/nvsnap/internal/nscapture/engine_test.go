@@ -44,9 +44,11 @@ type fakeEngine struct {
 	marks, unmarks int
 	preflight      *Refusal
 	// unplaced: nodes outside the agent's placement (AgentPlaced);
-	// placementErr: AgentPlaced's error.
+	// placementErr: AgentPlaced's error; onPlaced runs after each
+	// AgentPlaced answer (an agent starting on a node meanwhile).
 	unplaced     map[string]bool
 	placementErr error
+	onPlaced     func(node string)
 	// inbound: pod name -> its successive connection samples.
 	inbound map[string][][]Conn
 	sampled map[string]int
@@ -210,7 +212,11 @@ func (e *fakeEngine) AgentPlaced(_ context.Context, node string) (bool, error) {
 	if e.placementErr != nil {
 		return false, e.placementErr
 	}
-	return !e.unplaced[node], nil
+	placed := !e.unplaced[node]
+	if e.onPlaced != nil {
+		e.onPlaced(node)
+	}
+	return placed, nil
 }
 
 func (e *fakeEngine) Preflight(_ context.Context, plan *Plan) *Refusal {
