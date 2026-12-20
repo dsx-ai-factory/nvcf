@@ -38,6 +38,10 @@ type fakeEngine struct {
 
 	blocks string
 	busy   bool
+	// liveNS, liveClaim: the capture writing the record now
+	// (LiveCapture); liveErr its read's error.
+	liveNS, liveClaim string
+	liveErr           error
 	// serving: MarkCapturing's answer; marks counts its calls, unmarks
 	// UnmarkCapturing's.
 	serving        string
@@ -170,6 +174,10 @@ func (e *fakeEngine) RecordBlocks(_ context.Context, key, _ string) (string, boo
 		return "a capture exists", false, nil
 	}
 	return "", false, nil
+}
+
+func (e *fakeEngine) LiveCapture(context.Context, string) (string, string, error) {
+	return e.liveNS, e.liveClaim, e.liveErr
 }
 
 func (e *fakeEngine) MarkCapturing(_ context.Context, edge []*corev1.Pod) (string, error) {

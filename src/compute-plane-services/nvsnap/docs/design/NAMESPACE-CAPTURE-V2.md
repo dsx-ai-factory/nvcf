@@ -242,8 +242,22 @@ These cases still refuse or wait, as before:
   that fails is decided again. A decision that leaves the members running
   (not applicable, skipped, refused, failed before the stop) also releases
   every pod the edge readiness gate still holds (`Capturer.releaseHeld`),
-  whatever admission gated it as. If nvsnap stops, the hold ends at most
-  5 min after the last renewal.
+  whatever admission gated it as; a decided namespace with a pod still so
+  held (its read or patch failed) is decided again until the release
+  lands (`TestDecidedNamespaceRetriesAnEdgeReleaseThatFailed`). Two
+  agents that read the placement differently can both take the lead. No
+  decision releases anything while a capture of the namespace under
+  another claim writes its record and is within its timeout
+  (`Capturer.heldByAnotherCapture`, `nsEngine.LiveCapture`;
+  `TestDecisionLeavesTheHoldsOfAnotherLiveCapture`,
+  `TestNSEngineLiveCapture`). Not covered: before either claims the
+  record, the second can mark the first's edge as being captured too,
+  and, failing to claim, take that mark back to awaiting, so the first
+  dumps with its edge held but unmarked, and a later refusal of the
+  second can release it. Marks carry no owner a tenant cannot write;
+  this is open.
+
+  If nvsnap stops, the hold ends at most 5 min after the last renewal.
 - **Coming up.** Nothing is decided while a function namespace comes up:
   while any controller of the configured kinds wants more pods than it
   has live (`missingPods`: a controller that runs its pods through another,
@@ -410,15 +424,19 @@ runs here" for a minute but never its "no agent"
 (`TestNSEngineAgentPlacedRereadsANodeWithoutAnAgent`), and reads that
 node again just before refusing on it: an agent found there now makes
 the attempt wait, and the next chooses the leader again
-(`TestNoAgentRefusalRereadsTheNodeBeforeRefusing`). Left is the moment
-between that read and the refusal, far shorter than an agent takes to
-start and lead a capture. Not covered: agents that read the placement
-differently (an upgrade that changes it, while old and new agents both
-run), an agent pod terminating outside the placement while its agent
-still captures, and a passed-over member that the attempt then leaves out
-(crash-looping, no GPU, not the edge), whose node is not read again.
+(`TestNoAgentRefusalRereadsTheNodeBeforeRefusing`). This does not make
+the agents agree: the read and the refusal are not atomic, agents can
+read the placement differently (an upgrade that changes it, while old and
+new agents both run; an agent pod terminating outside the placement while
+its agent still captures), and a passed-over member that the attempt then
+leaves out (crash-looping, no GPU, not the edge) is not read again. What
+keeps a second leader from harming a capture is the live-capture check
+on every release (see the worker hold above), with the gap noted there.
 
-Known misses: a member on a node labelled for the agent only after the
+Known misses: a mark another node left on an edge pod on a node without
+an agent (that node's agent gone mid-capture) is never ended: nothing
+there expires it, and no decision releases a pod marked as being
+captured. A member on a node labelled for the agent only after the
 member landed (a new GPU node before its labels), and before its agent
 pod starts, is refused. A held edge on a node without an agent is still held with no bound
 when nothing can decide the namespace: no member is on a node the agent

@@ -341,3 +341,79 @@ func TestCaptureRechecksWorkersBeforeCheckpoint(t *testing.T) {
 		})
 	}
 }
+
+// peerDuringCheckpoint runs peer's attempt at the namespace while the
+// leader's checkpoint runs, with the leader's node read by the peer as
+// one without an agent (an agent being replaced, a placement changed).
+type peerDuringCheckpoint struct {
+	*fakeEngine
+	peer     func(context.Context)
+	departed bool
+}
+
+func (e *peerDuringCheckpoint) AgentPlaced(_ context.Context, node string) (bool, error) {
+	return !(node == "node-b" && e.departed), nil
+}
+
+func (e *peerDuringCheckpoint) Checkpoint(ctx context.Context, p *Plan) ([]MemberResult, bool, error) {
+	e.peer(ctx)
+	return e.fakeEngine.Checkpoint(ctx, p)
+}
+
+// Two agents that both take the lead (each reads the placement its own
+// way) never let one clear the holds the other's capture runs under: an
+// attempt that decides the namespace while a capture of it, under another
+// claim, writes its record leaves every hold to that capture. A capture's
+// own decision still clears them, and a record that cannot be read
+// clears nothing (decided again).
+func TestDecisionLeavesTheHoldsOfAnotherLiveCapture(t *testing.T) {
+	b := newCaptureBed(t, shapes[2], "sr-a")
+	b.now = t0.Add(20 * time.Minute)
+	for i := range b.eng.pods {
+		if p := &b.eng.pods[i]; IsGPUPod(p) {
+			p.Spec.NodeName = "node-b"
+		}
+	}
+	names := heldWorkers(b)
+	ack(b, names, b.now.Add(-4*time.Minute))
+	peer := *b.cap
+	b.cap.Node, peer.Node = "node-b", "node-a"
+	hook := &peerDuringCheckpoint{fakeEngine: b.eng}
+	ran := false
+	hook.peer = func(ctx context.Context) {
+		ran = true
+		b.eng.blocks, b.eng.busy = "the record is capturing", true
+		b.eng.liveNS, b.eng.liveClaim = "sr-a", "started-1" // the leader's claim
+		hook.departed = true
+		peer.Engine = hook
+		res := peer.Attempt(ctx, "sr-a")
+		if res.Outcome != CaptureRefused {
+			t.Errorf("peer: want it to take the lead and refuse (the race), got %+v", res)
+		}
+		if len(b.eng.releasedWorkers) != 0 {
+			t.Errorf("peer %s cleared the worker holds of the capture that runs (%v)", res.Outcome, b.eng.releasedWorkers)
+		}
+		for i := range b.eng.pods {
+			if p := &b.eng.pods[i]; IsGPUPod(p) && p.Annotations[HoldAnnotation] == "" {
+				t.Errorf("worker %s: hold cleared during the checkpoint", p.Name)
+			}
+		}
+		b.eng.liveErr = errors.New("configmaps is forbidden")
+		if res := peer.Attempt(ctx, "sr-a"); res.ReleaseErr == "" || len(b.eng.releasedWorkers) != 0 {
+			t.Errorf("record unreadable: want no release and a decision made again, got %+v released %v", res, b.eng.releasedWorkers)
+		}
+		b.eng.liveErr = nil
+		b.eng.blocks, b.eng.busy = "", false
+		hook.departed = false
+	}
+	b.cap.Engine = hook
+	res := b.cap.Attempt(context.Background(), "sr-a")
+	if !ran || res.HoldMode != HoldModeWorker {
+		t.Fatalf("fixture: the peer must run during a worker-mode checkpoint: %+v", res)
+	}
+	// The record still names the leader's own claim: its own decision
+	// is the capture's, and clears the holds.
+	if len(b.eng.releasedWorkers) != 1 {
+		t.Fatalf("leader %s: its own decision must clear the holds once (released %v)", res.Outcome, b.eng.releasedWorkers)
+	}
+}

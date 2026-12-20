@@ -159,6 +159,15 @@ type CaptureResult struct {
 	// stopped: the attempt stopped the members (dumped them); they are
 	// deleted, not released into service.
 	stopped bool
+	// claim is the record claim this attempt took ("" for none).
+	claim string
+}
+
+// LiveCaptures is a CaptureEngine that tells the capture writing record
+// key now: the namespace it captures and its claim, "" for none (none is
+// writing it, or one past its time that another may take over).
+type LiveCaptures interface {
+	LiveCapture(ctx context.Context, key string) (ns, claim string, err error)
 }
 
 // Capturer captures namespaces.
@@ -225,11 +234,19 @@ func (c *Capturer) sleep(ctx context.Context, d time.Duration) error {
 // before the stop) also releases every pod of the namespace still held by
 // its readiness gate (releaseHeld), whatever admission gated it as: the
 // edge, or every member while the edge was unknown.
+//
+// Nothing is released while another claim's capture of ns writes its
+// record (heldByAnotherCapture): the holds are that capture's, which an
+// attempt that also took the lead (agents that read the placement
+// differently) must not clear under its dump.
 func (c *Capturer) Attempt(ctx context.Context, ns string) CaptureResult {
 	res := c.attempt(ctx, ns)
 	switch res.Outcome {
 	case CaptureWait, CaptureDeferred, CaptureNotLeader:
 	default:
+		if c.heldByAnotherCapture(ctx, ns, &res) {
+			return res
+		}
 		if err := c.Engine.ReleaseWorkers(context.WithoutCancel(ctx), ns); err != nil {
 			res.ReleaseErr = err.Error()
 		}
@@ -238,6 +255,27 @@ func (c *Capturer) Attempt(ctx context.Context, ns string) CaptureResult {
 		}
 	}
 	return res
+}
+
+// heldByAnotherCapture reports whether a capture of ns under another claim
+// than res's writes res's record now: its holds are not res's to clear.
+// A record that cannot be read is reported so too (res.ReleaseErr: the
+// namespace is decided again).
+func (c *Capturer) heldByAnotherCapture(ctx context.Context, ns string, res *CaptureResult) bool {
+	lc, ok := c.Engine.(LiveCaptures)
+	if !ok || res.Key == "" {
+		return false
+	}
+	liveNS, claim, err := lc.LiveCapture(context.WithoutCancel(ctx), res.Key)
+	if err != nil {
+		res.ReleaseErr = "cannot read whether another capture of the namespace runs: " + err.Error()
+		return true
+	}
+	if liveNS != ns || claim == res.claim {
+		return false
+	}
+	res.Detail += "; its holds are left to the capture of it that runs"
+	return true
 }
 
 // releaseHeld releases into service every live pod of namespace ns that
@@ -538,6 +576,7 @@ func (c *Capturer) decide(ctx context.Context, ns string, nsLabels map[string]st
 		c.Engine.UnmarkCapturing(context.WithoutCancel(ctx), plan.Edge)
 		return c.with(res, c.refuseOrWait(ctx, key, plan.Edge, refuse(ReasonRecordBusy, "another capture holds the record"), warmAt))
 	}
+	res.claim = claim
 	addrs := c.Engine.ServiceAddrs(ctx, plan)
 	if mode == HoldModeWorker {
 		// Claiming the record and looking up Services can outlast a
@@ -1149,7 +1188,7 @@ func asRefusal(err error) *Refusal {
 // with is r, an outcome of an attempt that got as far as res, with res's
 // counts and hold mode.
 func (c *Capturer) with(res, r CaptureResult) CaptureResult {
-	r.Members, r.HoldMode, r.HoldDetail, r.LeftOut = res.Members, res.HoldMode, res.HoldDetail, res.LeftOut
+	r.Members, r.HoldMode, r.HoldDetail, r.LeftOut, r.claim = res.Members, res.HoldMode, res.HoldDetail, res.LeftOut, res.claim
 	return r
 }
 

@@ -378,12 +378,18 @@ func (n *nsCapture) attempt(ctx context.Context, ns string) time.Duration {
 	}
 	snap := nscapture.Snapshot(n.cfg.Members(pods.Items).Members)
 	if d, ok := n.decided.Load(ns); ok && d.(string) == snap {
-		// A replacement utils worker can still be held even though it
-		// is excluded from the capture snapshot. Reconcile its hold
-		// through the normal leader and record checks.
+		// A decision leaves nothing held. A pod still held is decided
+		// again, through the normal leader and record checks: a
+		// replacement utils worker (excluded from the snapshot) with a
+		// worker hold, or an edge pod the decision's release did not
+		// reach (its read or patch failed). An edge on a node without an
+		// agent has nothing else to end its hold.
 		if !slices.ContainsFunc(pods.Items, func(p corev1.Pod) bool {
+			if p.DeletionTimestamp != nil || nscapture.Terminal(&p) {
+				return false
+			}
 			_, held := p.Annotations[nscapture.HoldAnnotation]
-			return held && p.DeletionTimestamp == nil && !nscapture.Terminal(&p)
+			return held || stillHeldEdge(&p)
 		}) {
 			return nsDecidedRecheck
 		}
@@ -447,6 +453,16 @@ func (n *nsCapture) attempt(ctx context.Context, ns string) time.Duration {
 	}
 	n.decided.Store(ns, snap)
 	return nsDecidedRecheck
+}
+
+// stillHeldEdge reports a pod its capture readiness gate still holds, not
+// marked as being captured: a decided namespace's release missed it.
+func stillHeldEdge(p *corev1.Pod) bool {
+	if !capturehold.Held(p) {
+		return false
+	}
+	c := capturehold.Get(p)
+	return c == nil || c.Reason != capturehold.CapturingReason
 }
 
 // nsEngine is nscapture.CaptureEngine over the agent.
@@ -578,6 +594,30 @@ func (e *nsEngine) RecordBlocks(ctx context.Context, key, sticky string) (string
 		again, _ := e.n.c.groupRecaptures(ctx, d, "")
 		return again
 	})
+}
+
+// LiveCapture is nscapture.LiveCaptures: the namespace and claim of the
+// capture writing record key now (state capturing, started within the
+// capture's timeout and the margin a takeover waits); "" when there is
+// none. Past that, the capture is dead whether or not an attempt is left
+// to take it over (claimAbandonedAtLimit reads the last one so too).
+func (e *nsEngine) LiveCapture(ctx context.Context, key string) (string, string, error) {
+	cm, err := e.n.a.kubeClient.CoreV1().ConfigMaps(e.n.a.criuFailedNamespace()).Get(ctx, criuGroupConfigMapName(key), metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return "", "", nil
+	}
+	if err != nil {
+		return "", "", err
+	}
+	d := cm.Data
+	if d["state"] != criuGroupStateCapturing {
+		return "", "", nil
+	}
+	if started, err := time.Parse(time.RFC3339, d["startedAt"]); err != nil || time.Since(started) > criuGroupCaptureTimeout+10*time.Minute {
+		return "", "", nil
+	}
+	ns, _, _ := strings.Cut(d["source"], "/")
+	return ns, d[nsClaimKey], nil
 }
 
 // recordBlocks is RecordBlocks over record data d: busy when another

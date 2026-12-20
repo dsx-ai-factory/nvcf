@@ -5,6 +5,7 @@ package agent
 
 import (
 	"context"
+	"strconv"
 	"testing"
 	"time"
 
@@ -15,6 +16,8 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
+
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/nscapture"
 )
 
 // The namespace capture's placement: a GPU node is one the agent runs on
@@ -142,5 +145,51 @@ func TestNSEngineAgentPlacedRereadsANodeWithoutAnAgent(t *testing.T) {
 	now = now.Add(time.Second)
 	if got, err := e.AgentPlaced(ctx, "gpu-new"); err != nil || !got {
 		t.Fatalf("its agent started a second later: placed %v err %v; want true (a node without an agent is not kept)", got, err)
+	}
+}
+
+// LiveCapture names the namespace and claim of the capture writing a
+// record (its source, its claim) only while it may not be taken over:
+// none for a record ended, past its time, or absent.
+func TestNSEngineLiveCapture(t *testing.T) {
+	ctx := context.Background()
+	kc := fake.NewSimpleClientset()
+	a := &Agent{kubeClient: kc, log: quietLog(), config: Config{CheckpointDir: t.TempDir(), NodeName: "n1"}}
+	n := a.namespaceCapture()
+	e := &nsEngine{n: n, log: logrus.NewEntry(a.log)}
+	const key = "ns2-live"
+	put := func(d map[string]string) {
+		cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: a.criuFailedNamespace(), Name: criuGroupConfigMapName(key)}, Data: d}
+		_ = kc.CoreV1().ConfigMaps(cm.Namespace).Delete(ctx, cm.Name, metav1.DeleteOptions{})
+		if _, err := kc.CoreV1().ConfigMaps(cm.Namespace).Create(ctx, cm, metav1.CreateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if ns, claim, err := e.LiveCapture(ctx, key); err != nil || ns != "" || claim != "" {
+		t.Fatalf("no record: %q %q %v", ns, claim, err)
+	}
+	live := func(started time.Time, state string) map[string]string {
+		return map[string]string{nscapture.SchemaVersionKey: nscapture.SchemaVersion, "state": state, "source": "sr-a/engine-0",
+			"startedAt": started.UTC().Format(time.RFC3339Nano), nsClaimKey: "claim-1", "captures": "1", "size": "2"}
+	}
+	put(live(time.Now(), criuGroupStateCapturing))
+	if ns, claim, err := e.LiveCapture(ctx, key); err != nil || ns != "sr-a" || claim != "claim-1" {
+		t.Fatalf("capturing: %q %q %v; want sr-a claim-1", ns, claim, err)
+	}
+	put(live(time.Now(), criuGroupStateComplete))
+	if ns, _, err := e.LiveCapture(ctx, key); err != nil || ns != "" {
+		t.Fatalf("complete: %q %v; want none", ns, err)
+	}
+	put(live(time.Now().Add(-48*time.Hour), criuGroupStateCapturing))
+	if ns, _, err := e.LiveCapture(ctx, key); err != nil || ns != "" {
+		t.Fatalf("capturing past its time: %q %v; want none (taken over)", ns, err)
+	}
+	// The configuration's last capture, its agent gone mid-dump: no
+	// attempt is left to take it over, but it is no less dead.
+	spent := live(time.Now().Add(-48*time.Hour), criuGroupStateCapturing)
+	spent["captures"] = strconv.Itoa(criuGroupMaxCaptures)
+	put(spent)
+	if ns, _, err := e.LiveCapture(ctx, key); err != nil || ns != "" {
+		t.Fatalf("last capture past its time: %q %v; want none (dead, though no attempt is left)", ns, err)
 	}
 }

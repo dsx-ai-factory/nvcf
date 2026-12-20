@@ -370,6 +370,7 @@ go_test(
         "node_model_cache_test.go",
         "node_model_cache_varies_test.go",
         "ns_capture_agents_test.go",
+        "ns_capture_edge_retry_test.go",
         "ns_capture_placement_test.go",
         "ns_capture_test.go",
         "ns_cold_unregister_test.go",
@@ -978,6 +979,7 @@ go_test(
         "toollog_state_test.go",
         "verify_abandoned_budget_test.go",
         "ns_driver_gate_test.go",
+        "ns_capture_edge_retry_test.go",
     ],
     env = {
         "NVSNAP_HELPER_BIN": "$(rootpath //src/compute-plane-services/nvsnap/cmd/nvsnap-helper)",
