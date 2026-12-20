@@ -1,0 +1,52 @@
+/*
+SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+SPDX-License-Identifier: Apache-2.0
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package webhook
+
+import (
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	k8sfake "k8s.io/client-go/kubernetes/fake"
+
+	nvcatypes "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/types"
+)
+
+// The webhook reads the metadata ConfigMap of one namespace with a GET. It
+// must not list or watch ConfigMaps, which would need cluster-wide access.
+func TestMiniserviceWebhookReadsMetadataWithNamespacedGet(t *testing.T) {
+	k8sClient := k8sfake.NewClientset(testConfigMap(t, testNamespace))
+	handler, err := newMiniserviceMutatingWebhook(t.Context(), k8sClient)
+	require.NoError(t, err)
+	wh, ok := handler.(*miniserviceMutatingWebhook)
+	require.True(t, ok)
+
+	k8sClient.ClearActions()
+	cm, err := wh.getConfigMap(testNamespace)
+	require.NoError(t, err)
+	assert.Equal(t, nvcatypes.MiniserviceMetadataConfigMapName, cm.Name)
+
+	for _, a := range k8sClient.Actions() {
+		if a.GetResource().Resource != "configmaps" {
+			continue
+		}
+		assert.Equal(t, "get", a.GetVerb(), "ConfigMaps may only be read with a namespaced get")
+		assert.Equal(t, testNamespace, a.GetNamespace())
+	}
+	assert.NotEmpty(t, k8sClient.Actions(), "the read must reach the API server")
+}

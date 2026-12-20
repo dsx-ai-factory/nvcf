@@ -1,10 +1,16 @@
 #!/usr/bin/env bash
 
-K8S_MAJ_MIN_VERSION=1.34
+# Kubernetes minor version of the envtest binaries: the first argument, else
+# NVCA_ENVTEST_K8S_VERSION, else 1.34. CI runs one leg per supported minimum
+# and current version (see .github/workflows/nvca-envtest.yml).
+K8S_MAJ_MIN_VERSION="${1:-${NVCA_ENVTEST_K8S_VERSION:-1.34}}"
+# Pinned so the tool that downloads and verifies the binaries does not change
+# under a run.
+SETUP_ENVTEST_VERSION=v0.25.3
 
 >&2 echo "Setting up envtest for k8s version $K8S_MAJ_MIN_VERSION"
 
->&2 GOBIN="$(pwd)/_output" go install sigs.k8s.io/controller-runtime/tools/setup-envtest@latest
+>&2 GOBIN="$(pwd)/_output" go install "sigs.k8s.io/controller-runtime/tools/setup-envtest@${SETUP_ENVTEST_VERSION}"
 
 "$(pwd)/_output/setup-envtest" use -p env ${K8S_MAJ_MIN_VERSION}.x!
 

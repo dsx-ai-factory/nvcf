@@ -74,6 +74,7 @@ go_test(
         "encoding_test.go",
         "errors_test.go",
         "namespace_test.go",
+        "namespaceaccess_test.go",
         "netpol_test.go",
         "nvcf_resources_test.go",
         "nvcf_test.go",
