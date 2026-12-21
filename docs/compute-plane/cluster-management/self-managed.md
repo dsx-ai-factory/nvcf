@@ -466,6 +466,13 @@ kubectl get nvcfbackends -n nvca-operator -o jsonpath='{.items[0].status}' | pyt
 # Look for GPU information in the status output
 ```
 
+### Recommended Workload Security Policies
+
+NVCF does not enforce Pod security on workloads by default. Before you run
+workloads you do not fully trust, install Kyverno and the Kubernetes Pod
+Security Standards policies. See
+[Workload Security Policies](./workload-security.md).
+
 ### Optional Nsight Profiling
 
 After NVCA is healthy, you can install NVIDIA Nsight Operator on the GPU cluster

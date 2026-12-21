@@ -48,12 +48,13 @@ The table below summarizes the isolation available at each layer and how to enab
 
 | Layer | Default Behavior | Stronger Option | How to Enable |
 |---|---|---|---|
-| **Namespace** | Helm-deployed functions run in a dedicated Kubernetes namespace; custom container functions run in the shared `nvcf-backend` namespace | — | Namespace isolation is automatic for helm deployments; not available for custom container deployments |
-| **Network** | Egress and cross-namespace traffic controlled by NetworkPolicy | Custom policies via `nvca-namespace-networkpolicies` configmap | See [Network Configuration](../compute-plane/cluster-management/configuration.md#network-configuration) |
-| **Node (function-level)** | Functions and tasks may share nodes | One active workload instance per node via k8s scheduling constraints | Enable `HostIsolation` cluster attribute — see [Host-Isolated Clusters](../compute-plane/cluster-management/configuration.md#host-isolated-clusters) |
-| **Node (account-level)** | Multiple NCA accounts may share nodes | Hard anti-affinity: pods from different NCA accounts are never co-located via k8s scheduling constraints | Enable `AccountIsolation` cluster attribute — see [Account-Isolated Clusters](../compute-plane/cluster-management/configuration.md#account-isolated-clusters) |
-| **Container runtime** | Standard container runtime (runc) | Kata Containers — each pod runs inside a lightweight VM | Enable `KataRuntimeIsolation` cluster attribute — see [Kata Container-Isolated Workloads](../compute-plane/cluster-management/configuration.md#kata-container-isolated-workloads) |
-| **Hardware (GPU)** | Shared GPU; no hardware isolation | **Not supported by NVCF** — hardware-level GPU isolation is the infrastructure provider's responsibility | — |
+| Namespace | Helm-deployed functions run in a dedicated Kubernetes namespace; custom container functions run in the shared `nvcf-backend` namespace | None | Namespace isolation is automatic for helm deployments; not available for custom container deployments |
+| Network | Egress and cross-namespace traffic controlled by NetworkPolicy | Custom policies via `nvca-namespace-networkpolicies` configmap | See [Network Configuration](../compute-plane/cluster-management/configuration.md#network-configuration) |
+| Pod security | NVCF does not enforce Pod security by default. ReVal Pod security checks are off by default | Enforce the Kubernetes Pod Security Standards with an admission policy engine such as Kyverno | See [Workload Security Policies](../compute-plane/cluster-management/workload-security.md) |
+| Node (function-level) | Functions and tasks may share nodes | One active workload instance per node via k8s scheduling constraints | Enable `HostIsolation` cluster attribute. See [Host-Isolated Clusters](../compute-plane/cluster-management/configuration.md#host-isolated-clusters) |
+| Node (account-level) | Multiple NCA accounts may share nodes | Hard anti-affinity: pods from different NCA accounts are never co-located via k8s scheduling constraints | Enable `AccountIsolation` cluster attribute. See [Account-Isolated Clusters](../compute-plane/cluster-management/configuration.md#account-isolated-clusters) |
+| Container runtime | Standard container runtime (runc) | Kata Containers: each pod runs inside a lightweight VM | Enable `KataRuntimeIsolation` cluster attribute. See [Kata Container-Isolated Workloads](../compute-plane/cluster-management/configuration.md#kata-container-isolated-workloads) |
+| Hardware (GPU) | Shared GPU; no hardware isolation | Not supported by NVCF. Hardware-level GPU isolation is the infrastructure provider's responsibility | None |
 
 <Warning>
 `HostIsolation` and `AccountIsolation` are mutually exclusive. Enabling both on the same cluster is not supported. Choose one based on your isolation boundary: function-level (`HostIsolation`) or account-level (`AccountIsolation`).

@@ -45,4 +45,5 @@ After installing NVCA on a cluster:
 ### Considerations
 
 - The NVIDIA Cluster Agent currently only supports caching if the cluster is enabled with `StorageClass` configurations. If the "Caching Support" capability is enabled, the agent will make the best effort by attempting to detect storage during deployments and fall back on non-cached workflows.
+- NVCF does not enforce Pod security on workloads by default. Install an admission policy engine such as Kyverno with the Kubernetes Pod Security Standards policies. See [Workload Security Policies](./workload-security.md).
 - Each function and task requires several infrastructure containers be deployed alongside workload containers. These infrastructure containers collectively need 6 CPU cores and 8 Gi of system memory to execute. Each GPU node must have at least this many resources, ideally significantly more for workload resource usage.
