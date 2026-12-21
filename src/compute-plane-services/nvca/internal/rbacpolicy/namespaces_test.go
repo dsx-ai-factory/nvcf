@@ -253,11 +253,13 @@ func TestNamespaceBoundary(t *testing.T) {
 				clusterRoleBinding(systemNS, agentRole+"-read", "ClusterRole", agentSubject()), dryRun())
 			deniedByGuard(t, err)
 		})
-		t.Run("grants mirror read access only in the configured mirror source", func(t *testing.T) {
-			// The chart's default mirror source is the operator namespace.
+		t.Run("grants no mirror read access while mirroring is off", func(t *testing.T) {
+			// The chart's defaults set no mirror label selector, so mirroring is
+			// off and the operator needs no mirror read binding anywhere. The
+			// chart test checks the namespace the guard allows when it is on.
 			_, err := operator.RbacV1().RoleBindings(operatorNS).Create(ctx,
 				clusterRoleBinding(operatorNS, agentRole+"-mirror-read", "ClusterRole", agentSubject()), dryRun())
-			allowed(t, err)
+			deniedByGuard(t, err)
 			_, err = operator.RbacV1().RoleBindings("kube-system").Create(ctx,
 				clusterRoleBinding("kube-system", agentRole+"-mirror-read", "ClusterRole", agentSubject()), dryRun())
 			deniedByGuard(t, err)

@@ -136,10 +136,10 @@ render "${mixed}" --set-string 'agentConfig.mergeConfig=Cluster:
   ValidationPolicy:
     name: Unrestricted
     AllowedExtraKubernetesTypes:
-      - group: nvidia.com
-        kind: DynamoGraphDeployment
-        resource: dynamographdeployments
-        version: v1alpha1'
+      - Group: nvidia.com
+        Kind: DynamoGraphDeployment
+        Resource: dynamographdeployments
+        Version: v1alpha1'
 for role in nvca-operator-helm-nvca-operator-agent-k8s nvca-operator-helm-nvca-operator-allowed-extra-types; do
   test -n "$(q "select(.kind == \"ClusterRole\" and .metadata.name == \"${role}\") | .rules[] | select(.resources[] == \"dynamographdeployments\") | .verbs" "${mixed}")" ||
     fail "an allowed extra type under mixed-case config keys is missing from ${role}"
@@ -175,5 +175,23 @@ for override in "$(printf 'n%.0s' {1..40})-agent" "$(printf 'n%.0s' {1..39})-age
     test "${#name}" -le 63 || fail "agent ClusterRole name ${name} is longer than 63 characters"
   done < <(grep -F "${agent_role}" <<<"${names}")
 done
+
+# The guard allows the agent's mirror read binding only in the namespace the
+# operator resolves as the Secret mirror source: an agentConfig.mergeConfig
+# override wins over agent.secretMirrorNamespace, and no selector means none.
+mirror_ns() {
+  local out="${work_dir}/mirror.yaml"
+  render "${out}" --api-versions admissionregistration.k8s.io/v1/ValidatingAdmissionPolicy "$@"
+  q 'select(.kind == "ValidatingAdmissionPolicy") | .spec.validations[].expression' "${out}" |
+    grep -A1 -- '-agent-mirror-read' | sed -n "s/.*variables.ns == '\([^']*\)'.*/\1/p"
+}
+test "$(mirror_ns --set-string agent.secretMirrorNamespace=team-secrets)" = "" ||
+  fail "the guard allows mirror read access while mirroring has no label selector"
+test "$(mirror_ns --set-string agent.secretMirrorNamespace=team-secrets --set-string agent.secretMirrorLabelSelector=mirror=true)" = "team-secrets" ||
+  fail "the guard does not allow mirror read access in agent.secretMirrorNamespace"
+test "$(mirror_ns --set-string agent.secretMirrorNamespace=team-secrets --set-string 'agentConfig.mergeConfig=Agent:
+  SecretMirrorSourceNamespace: other-secrets
+  SecretMirrorLabelSelector: mirror=true')" = "other-secrets" ||
+  fail "the guard does not follow a mirror source set in agentConfig.mergeConfig"
 
 echo "least-privilege-rbac: ok"

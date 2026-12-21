@@ -221,7 +221,7 @@ spec:
         (variables.roleRefName == 'ClusterRole/{{ include "nvcaop.agentRoleName" (list . "read") }}' &&
           variables.ns == variables.operatorNS && variables.agentSubjects) ||
         (variables.roleRefName == 'ClusterRole/{{ include "nvcaop.agentRoleName" (list . "mirror-read") }}' &&
-          variables.ns == '{{ (.Values.agent).secretMirrorNamespace | default "" }}' &&
+          variables.ns == '{{ include "nvcaop.secretMirrorSource" . }}' &&
           variables.ns != '' && variables.agentSubjects) ||
         (variables.roleRefName == 'Role/{{ include "nvcaop.agentRoleName" (list . "validator-reset") }}' &&
           variables.ns == variables.operatorNS && variables.agentSubjects)))

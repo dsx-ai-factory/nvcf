@@ -837,12 +837,14 @@ nvca-modelcache-init
 {{- end -}}
 
 {{/*
-The agent config's cluster.validationPolicy.allowedExtraKubernetesTypes, as a
-YAML list. Keys are matched without regard to case, as NVCA decodes them.
+A value of the effective agent config, found by a list of keys matched without
+regard to case, as NVCA decodes them. The argument is a list of the root
+context and the keys. Returns YAML of a map whose "value" key holds the value,
+which is empty when any key is missing.
 */}}
-{{- define "nvcaop.agentExtraTypes" -}}
-{{- $node := include "nvcaop.effectiveAgentConfig" . | fromYaml | default dict -}}
-{{- range $key := list "cluster" "validationPolicy" "allowedExtraKubernetesTypes" -}}
+{{- define "nvcaop.agentConfigValue" -}}
+{{- $node := include "nvcaop.effectiveAgentConfig" (index . 0) | fromYaml | default dict -}}
+{{- range $key := index . 1 -}}
 {{- $next := dict "value" "" -}}
 {{- if kindIs "map" $node -}}
 {{- range $k, $v := $node -}}
@@ -851,7 +853,40 @@ YAML list. Keys are matched without regard to case, as NVCA decodes them.
 {{- end -}}
 {{- $node = get $next "value" -}}
 {{- end -}}
-{{- if kindIs "slice" $node -}}{{- toYaml $node -}}{{- end -}}
+{{- dict "value" $node | toYaml -}}
+{{- end -}}
+
+{{/*
+The agent config's cluster.validationPolicy.allowedExtraKubernetesTypes, as a
+YAML list. Keys, including each entry's, are matched without regard to case,
+as NVCA decodes them; each entry is returned with lowercase keys.
+*/}}
+{{- define "nvcaop.agentExtraTypes" -}}
+{{- $types := (include "nvcaop.agentConfigValue" (list . (list "cluster" "validationPolicy" "allowedExtraKubernetesTypes")) | fromYaml).value -}}
+{{- $out := list -}}
+{{- if kindIs "slice" $types -}}
+{{- range $entry := $types -}}
+{{- $lowered := dict -}}
+{{- if kindIs "map" $entry -}}
+{{- range $k, $v := $entry -}}{{- $_ := set $lowered (lower $k) $v -}}{{- end -}}
+{{- end -}}
+{{- $out = append $out $lowered -}}
+{{- end -}}
+{{- end -}}
+{{- if $out -}}{{- toYaml $out -}}{{- end -}}
+{{- end -}}
+
+{{/*
+The namespace the agent mirrors Secrets from: the effective agent config's
+agent.secretMirrorSourceNamespace when set, else agent.secretMirrorNamespace,
+as the operator resolves it. Empty when mirroring has no label selector.
+*/}}
+{{- define "nvcaop.secretMirrorSource" -}}
+{{- $source := (include "nvcaop.agentConfigValue" (list . (list "agent" "secretMirrorSourceNamespace")) | fromYaml).value -}}
+{{- $selector := (include "nvcaop.agentConfigValue" (list . (list "agent" "secretMirrorLabelSelector")) | fromYaml).value -}}
+{{- if not $source -}}{{- $source = (.Values.agent).secretMirrorNamespace | default "" -}}{{- end -}}
+{{- if not $selector -}}{{- $selector = (.Values.agent).secretMirrorLabelSelector | default "" -}}{{- end -}}
+{{- if and $source $selector -}}{{- $source -}}{{- end -}}
 {{- end -}}
 
 {{/*

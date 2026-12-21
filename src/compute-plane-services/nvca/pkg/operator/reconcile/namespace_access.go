@@ -18,6 +18,7 @@ limitations under the License.
 package operator
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -303,9 +304,16 @@ func (bc *BackendK8sCache) ensureAgentReadAccess(ctx context.Context, nb *nvidia
 	if err != nil {
 		return fmt.Errorf("resolve the Secret mirror source: %w", err)
 	}
+	// Resolve the mirror settings as the agent receives them: the
+	// agent-config-merge overlay replaces a value it sets.
+	mergeCfg, _, err := bc.getAgentConfigToMerge(ctx)
+	if err != nil {
+		return fmt.Errorf("resolve the Secret mirror source: %w", err)
+	}
+	source := cmp.Or(mergeCfg.Agent.SecretMirrorSourceNamespace, cfg.DeploymentConfig.SecretMirrorSourceNamespace)
+	selector := cmp.Or(mergeCfg.Agent.SecretMirrorLabelSelector, cfg.DeploymentConfig.SecretMirrorLabelSelector)
 	mirrorRef := rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: mirrorRead}
-	source := cfg.DeploymentConfig.SecretMirrorSourceNamespace
-	if cfg.DeploymentConfig.SecretMirrorLabelSelector == "" || source == opNS {
+	if selector == "" || source == opNS {
 		source = ""
 	}
 	if source != "" {

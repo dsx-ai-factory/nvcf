@@ -234,6 +234,39 @@ func TestEnsureAgentReadAccess(t *testing.T) {
 		assert.Equal(t, []rbacv1.Subject{agent}, rb.Subjects)
 	})
 
+	t.Run("follows mirror settings from the agent config merge", func(t *testing.T) {
+		mergeCM := func(data string) *corev1.ConfigMap {
+			return &corev1.ConfigMap{
+				ObjectMeta: metav1.ObjectMeta{Name: agentConfigMergeConfigMapName, Namespace: NVCAOperatorNamespace},
+				Data:       map[string]string{agentConfigFile: data},
+			}
+		}
+		for name, tc := range map[string]struct {
+			merge string
+			want  string
+		}{
+			"selector set only in the merge": {merge: "agent:\n  secretMirrorLabelSelector: mirror=true\n", want: "team-secrets"},
+			"source overridden in the merge": {
+				merge: "agent:\n  secretMirrorSourceNamespace: other-secrets\n  secretMirrorLabelSelector: mirror=true\n",
+				want:  "other-secrets",
+			},
+		} {
+			t.Run(name, func(t *testing.T) {
+				bc, clientset := newAgentRolesCache(mergeCM(tc.merge))
+				bc.deploymentConfig = nvidiaiov1.DeploymentConfig{SecretMirrorSourceNamespace: "team-secrets"}
+				require.NoError(t, bc.ensureAgentReadAccess(ctx, agentRolesBackend()))
+				assert.Equal(t, []rbacv1.Subject{agent}, binding(t, clientset, tc.want, mirror.Name).Subjects)
+				list, err := clientset.RbacV1().RoleBindings("").List(ctx, metav1.ListOptions{})
+				require.NoError(t, err)
+				for _, rb := range list.Items {
+					if rb.RoleRef == mirror {
+						assert.Equal(t, tc.want, rb.Namespace, "mirror read granted outside the source")
+					}
+				}
+			})
+		}
+	})
+
 	for name, cfg := range map[string]nvidiaiov1.DeploymentConfig{
 		"no mirror read for the operator namespace": {SecretMirrorSourceNamespace: NVCAOperatorNamespace, SecretMirrorLabelSelector: "mirror=true"},
 		"no mirror read without a selector":         {SecretMirrorSourceNamespace: "team-secrets"},

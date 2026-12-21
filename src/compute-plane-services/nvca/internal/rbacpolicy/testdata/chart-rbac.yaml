@@ -692,7 +692,7 @@ spec:
           (variables.roleRefName == 'ClusterRole/nvca-operator-helm-nvca-operator-agent-read' &&
             variables.ns == variables.operatorNS && variables.agentSubjects) ||
           (variables.roleRefName == 'ClusterRole/nvca-operator-helm-nvca-operator-agent-mirror-read' &&
-            variables.ns == 'nvca-operator' &&
+            variables.ns == '' &&
             variables.ns != '' && variables.agentSubjects) ||
           (variables.roleRefName == 'Role/nvca-operator-helm-nvca-operator-agent-validator-reset' &&
             variables.ns == variables.operatorNS && variables.agentSubjects)))
