@@ -113,6 +113,10 @@ type Reconciler struct {
 	newImpersonatingClient func(namespace string) (client.Client, error)
 	// Creatse a function that checks verb permissions for resources, caching responses per GVK in caniCache.
 	newPermissionsChecker func(caniCache map[schema.GroupVersionKind]error, verbs []string) permissionCheckerFunc
+	// namespaceAccess binds the agent to the nvca-namespaced ClusterRole in
+	// an instance namespace. The controller always sets it; it is nil only
+	// in tests that build a Reconciler directly.
+	namespaceAccess func(ctx context.Context, namespace string) error
 
 	// Cache of failed workload update attempts by revision to avoid unnecessary expensive operations like rendering.
 	failedWorkloadUpdateRevisionCache     map[string]error
@@ -1082,6 +1086,13 @@ func (r *Reconciler) doUpdateWorkload(ctx context.Context,
 	return reconcile.Result{}, nil
 }
 
+func (r *Reconciler) ensureNamespaceAccess(ctx context.Context, namespace string) error {
+	if r.namespaceAccess == nil {
+		return nil
+	}
+	return r.namespaceAccess(ctx, namespace)
+}
+
 func (r *Reconciler) ensureInstanceNamespace(
 	ctx context.Context,
 	ms *v1alpha1.MiniService,
@@ -1134,6 +1145,12 @@ func (r *Reconciler) ensureInstanceNamespace(
 		}
 	} else {
 		return err
+	}
+
+	// Bind the agent to nvca-namespaced here, so it keeps write access in
+	// this namespace without a cluster-wide role.
+	if err := r.ensureNamespaceAccess(ctx, namespaceName); err != nil {
+		return fmt.Errorf("grant agent access to namespace %s: %w", namespaceName, err)
 	}
 
 	return nil

@@ -45,6 +45,7 @@ import (
 	"gopkg.in/yaml.v2"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
@@ -786,6 +787,14 @@ func (b *BackendK8sCacheBuilder) Start(ctx context.Context) (*BackendK8sCache, <
 		// on upgraded clusters receive the label immediately at startup.
 		if err := ensureModelCacheNamespaceLabel(ctx, c.clients.K8s.CoreV1().Namespaces(), mcInitNamespace.Name); err != nil {
 			return nil, nil, fmt.Errorf("failed to patch model cache init namespace labels: %w", err)
+		}
+
+		// Bind the agent to the nvca-namespaced ClusterRole in the namespaces
+		// it writes in, so it keeps access there without a cluster-wide role.
+		for _, namespace := range []string{c.podInstanceNamespace, mcInitNamespace.Name} {
+			if err := c.ensureAgentNamespaceAccess(ctx, namespace); err != nil {
+				return nil, nil, err
+			}
 		}
 
 		// Network policies must exist in all workload namespaces;
@@ -1671,9 +1680,63 @@ func (c *BackendK8sCache) initInstanceNamespaceInformer(ctx context.Context) err
 	)
 	namespaceInf := infFactory.Core().V1().Namespaces()
 	c.instanceNamespaceLister = namespaceInf.Lister()
+
+	// Bind the agent in every instance namespace it sees, including those
+	// created by an earlier agent version that relied on cluster-wide access.
+	wq := workqueue.NewTypedRateLimitingQueueWithConfig(
+		workqueue.DefaultTypedControllerRateLimiter[string](),
+		workqueue.TypedRateLimitingQueueConfig[string]{Name: "instance-namespace-access"},
+	)
+	enqueue := func(obj any) {
+		if ns, ok := obj.(*corev1.Namespace); ok && ns.Status.Phase != corev1.NamespaceTerminating {
+			wq.Add(ns.Name)
+		}
+	}
+	if _, err := namespaceInf.Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{
+		AddFunc:    enqueue,
+		UpdateFunc: func(_, obj any) { enqueue(obj) },
+	}); err != nil {
+		return fmt.Errorf("add instance namespace event handler: %w", err)
+	}
+	go func() {
+		<-ctx.Done()
+		wq.ShutDown()
+	}()
+	go c.runNamespaceAccessWorker(ctx, wq)
+
 	c.syncedFuncs = append(c.syncedFuncs, namespaceInf.Informer().HasSynced)
 	infFactory.Start(ctx.Done())
 	return nil
+}
+
+// ensureNamespaceAccess binds the agent in a namespace; a variable so tests
+// on fake clientsets, which cannot answer access reviews, can replace it.
+var ensureNamespaceAccess = k8sutil.EnsureNamespaceAccess
+
+func (c *BackendK8sCache) ensureAgentNamespaceAccess(ctx context.Context, namespace string) error {
+	err := ensureNamespaceAccess(ctx, c.clients.K8s, namespace,
+		[]rbacv1.Subject{k8sutil.AgentSubject(c.systemNamespace)})
+	if err != nil {
+		return fmt.Errorf("grant agent access to namespace %s: %w", namespace, err)
+	}
+	return nil
+}
+
+func (c *BackendK8sCache) runNamespaceAccessWorker(ctx context.Context, wq workqueue.TypedRateLimitingInterface[string]) {
+	log := core.GetLogger(ctx)
+	for {
+		namespace, shutdown := wq.Get()
+		if shutdown {
+			return
+		}
+		if err := c.ensureAgentNamespaceAccess(ctx, namespace); err != nil {
+			log.WithError(err).WithField("namespace", namespace).Warn("Failed to grant agent access to instance namespace, will retry")
+			wq.AddRateLimited(namespace)
+		} else {
+			wq.Forget(namespace)
+		}
+		wq.Done(namespace)
+	}
 }
 
 func (c *BackendK8sCache) ForceSync(ctx context.Context) {

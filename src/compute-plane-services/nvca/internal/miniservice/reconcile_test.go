@@ -5696,3 +5696,38 @@ func TestSaveWorkloadConfigUsesTargetedSSA(t *testing.T) {
 	assert.Empty(t, cmp.Diff(wantSpec.HelmChartConfig, got.Spec.HelmChartConfig))
 	assert.Empty(t, cmp.Diff(desired, got.Spec.WorkloadConfig))
 }
+
+// TestEnsureInstanceNamespace_BindsAgent checks that the agent binds itself
+// in the instance namespace it creates, and that a failed binding fails the
+// step instead of leaving the namespace without access.
+func TestEnsureInstanceNamespace_BindsAgent(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		bindErr error
+	}{
+		{name: "bound"},
+		{name: "binding fails", bindErr: errors.New("forbidden")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := newTestContext()
+			c, _ := newFakeClient(mgrScheme)
+			var bound []string
+			r := &Reconciler{
+				Client: c,
+				namespaceAccess: func(_ context.Context, namespace string) error {
+					bound = append(bound, namespace)
+					return tc.bindErr
+				},
+			}
+			ms := &v1alpha1.MiniService{Spec: v1alpha1.MiniServiceSpec{Namespace: "sr-new"}}
+
+			err := r.ensureInstanceNamespace(ctx, ms, &nvcav2beta1.ICMSRequest{})
+			assert.Equal(t, []string{"sr-new"}, bound)
+			if tc.bindErr != nil {
+				require.ErrorIs(t, err, tc.bindErr)
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
+}

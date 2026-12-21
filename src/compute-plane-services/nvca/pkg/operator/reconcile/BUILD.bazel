@@ -166,6 +166,7 @@ go_test(
         "validator_initial_run_test.go",
         "vault_config_data_test.go",
         "version_detection_test.go",
+        "webhook_agent_exemption_test.go",
         "webhook_miniservice_mutating_test.go",
         "webhooks_cert_test.go",
         "webhooks_certrefresh_test.go",
