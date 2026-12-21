@@ -34,7 +34,8 @@ import (
 )
 
 // The webhook reads the metadata ConfigMap of one namespace with a GET. It
-// must not list or watch ConfigMaps, which would need cluster-wide access.
+// must not list or watch ConfigMaps, which would need cluster-wide access,
+// neither while it is built nor when it reads.
 func TestMiniserviceWebhookReadsMetadataWithNamespacedGet(t *testing.T) {
 	k8sClient := k8sfake.NewClientset(testConfigMap(t, testNamespace))
 	handler, err := newMiniserviceMutatingWebhook(t.Context(), k8sClient)
@@ -42,19 +43,20 @@ func TestMiniserviceWebhookReadsMetadataWithNamespacedGet(t *testing.T) {
 	wh, ok := handler.(*miniserviceMutatingWebhook)
 	require.True(t, ok)
 
-	k8sClient.ClearActions()
 	cm, err := wh.getConfigMap(t.Context(), testNamespace)
 	require.NoError(t, err)
 	assert.Equal(t, nvcatypes.MiniserviceMetadataConfigMapName, cm.Name)
 
+	var gets int
 	for _, a := range k8sClient.Actions() {
 		if a.GetResource().Resource != "configmaps" {
 			continue
 		}
-		assert.Equal(t, "get", a.GetVerb(), "ConfigMaps may only be read with a namespaced get")
+		assert.Equal(t, "get", a.GetVerb(), "ConfigMaps may only be read with a namespaced get, during construction too")
 		assert.Equal(t, testNamespace, a.GetNamespace())
+		gets++
 	}
-	assert.NotEmpty(t, k8sClient.Actions(), "the read must reach the API server")
+	assert.Equal(t, 1, gets, "the read must reach the API server with one get")
 }
 
 // The read follows the admission request's context: a cancelled request
