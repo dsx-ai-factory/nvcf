@@ -208,7 +208,10 @@ pub async fn app(
                 return tlb_router.oneshot(request).await;
             }
             path_based_router.oneshot(request).await
-        });
+        })
+        // Outermost, so it sees the final response of both routers, including
+        // rejections from the auth middleware and the handlers.
+        .layer(axum_mw::from_fn(nvcf_mw::unread_body::close_if_body_unread));
 
     Ok(host_router)
 }
