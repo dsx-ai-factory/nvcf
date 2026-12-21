@@ -5697,6 +5697,41 @@ func TestSaveWorkloadConfigUsesTargetedSSA(t *testing.T) {
 	assert.Empty(t, cmp.Diff(desired, got.Spec.WorkloadConfig))
 }
 
+// TestSetUpInstanceNamespace_TransientErrorsRequeue checks that a transient
+// error from the agent's binding requeues quietly, and any other error still
+// fails the reconcile.
+func TestSetUpInstanceNamespace_TransientErrorsRequeue(t *testing.T) {
+	denied := apierrors.NewForbidden(apischema.GroupResource{Resource: "rolebindings"}, "nvca-namespaced", errors.New("denied"))
+	for _, tc := range []struct {
+		name    string
+		bindErr error
+		want    reconcile.Result
+		wantErr error
+	}{
+		{name: "bound"},
+		{name: "unavailable", bindErr: apierrors.NewServiceUnavailable("unavailable"), want: reconcile.Result{Requeue: true}},
+		{name: "throttled", bindErr: apierrors.NewTooManyRequests("slow down", 1), want: reconcile.Result{Requeue: true}},
+		{name: "forbidden", bindErr: denied, wantErr: denied},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, _ := newFakeClient(mgrScheme)
+			r := &Reconciler{
+				Client:          c,
+				namespaceAccess: func(context.Context, string) error { return tc.bindErr },
+			}
+			ms := &v1alpha1.MiniService{Spec: v1alpha1.MiniServiceSpec{Namespace: "sr-new"}}
+
+			res, err := r.setUpInstanceNamespace(newTestContext(), ms, &nvcav2beta1.ICMSRequest{})
+			assert.Equal(t, tc.want, res)
+			if tc.wantErr != nil {
+				require.ErrorIs(t, err, tc.wantErr)
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
+}
+
 // TestEnsureInstanceNamespace_BindsAgent checks that the agent binds itself
 // in the instance namespace it creates, and that a failed binding fails the
 // step instead of leaving the namespace without access.

@@ -673,8 +673,8 @@ func (r *Reconciler) doInstall(ctx context.Context,
 	genericWorkloadMutator := newGenericMutator(r.FeatureFlagFetcher, ms, icmsReq,
 		r.ClusterRegion, r.ClusterName, functionName, taskName, false)
 
-	if err := r.ensureInstanceNamespace(ctx, ms, icmsReq); err != nil {
-		return reconcile.Result{}, err
+	if res, err := r.setUpInstanceNamespace(ctx, ms, icmsReq); err != nil || !res.IsZero() {
+		return res, err
 	}
 
 	transportTLSObjs := append([]client.Object{utilsPod}, workloadObjs...)
@@ -1091,6 +1091,21 @@ func (r *Reconciler) ensureNamespaceAccess(ctx context.Context, namespace string
 		return nil
 	}
 	return r.namespaceAccess(ctx, namespace)
+}
+
+// setUpInstanceNamespace runs ensureInstanceNamespace for doInstall. A
+// transient API error, from the namespace or from the agent's binding in it,
+// requeues without counting as a reconcile failure.
+func (r *Reconciler) setUpInstanceNamespace(ctx context.Context,
+	ms *v1alpha1.MiniService,
+	icmsReq *nvcav2beta1.ICMSRequest,
+) (reconcile.Result, error) {
+	err := r.ensureInstanceNamespace(ctx, ms, icmsReq)
+	if err != nil && k8sutil.IsTransientK8sError(err) {
+		logf.FromContext(ctx).V(1).Info("Transient error setting up the instance namespace, will retry", "error", err)
+		return reconcile.Result{Requeue: true}, nil
+	}
+	return reconcile.Result{}, err
 }
 
 func (r *Reconciler) ensureInstanceNamespace(
