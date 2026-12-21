@@ -114,4 +114,5 @@ jobs:
             --targets-file "$RUNNER_TEMP/ran.txt" \
             --all-targets-file "$RUNNER_TEMP/all.txt" \
             --preflight "$PREFLIGHT" \
-            --required "$PREFLIGHT"
+            --required "$PREFLIGHT" \
+            --required //src/compute-plane-services/nvca/internal/rbacpolicy:rbacpolicy_test

@@ -1219,11 +1219,13 @@ func (bc *BackendK8sCache) getCustomNetworkPoliciesData(
 func (bc *BackendK8sCache) validateNetworkPolicy(ctx context.Context, netPol *netv1.NetworkPolicy) error {
 	log := core.GetLogger(ctx)
 
-	// Set a temporary namespace if not specified for validation
+	// Validate in the operator's own namespace, the only namespace outside
+	// NVCA-owned ones where the operator may write. The dry run persists
+	// nothing. The API server validates and admits the object before it checks
+	// whether the name is taken, so AlreadyExists from a policy of the same
+	// name there means the submitted policy passed validation.
 	netPolToValidate := netPol.DeepCopy()
-	if netPolToValidate.Namespace == "" {
-		netPolToValidate.Namespace = "default"
-	}
+	netPolToValidate.Namespace = bc.chartNamespace()
 
 	// Attempt to create the NetworkPolicy with dry-run to validate it
 	_, err := bc.clients.K8s.NetworkingV1().NetworkPolicies(netPolToValidate.Namespace).Create(
@@ -1234,7 +1236,7 @@ func (bc *BackendK8sCache) validateNetworkPolicy(ctx context.Context, netPol *ne
 		},
 	)
 
-	if err != nil {
+	if err != nil && !k8serr.IsAlreadyExists(err) {
 		log.Debugf("NetworkPolicy validation failed for %s: %v", netPol.Name, err)
 		return fmt.Errorf("NetworkPolicy validation failed: %w", err)
 	}

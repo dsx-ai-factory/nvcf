@@ -85,6 +85,33 @@ Important settings to review before deployment:
 
 The default values include development-oriented placeholders. Override them before using the chart in any shared or production environment.
 
+## Namespace guard
+
+On Kubernetes 1.30 or newer, where the ValidatingAdmissionPolicy API is
+generally available, the chart installs the `<release>-namespace-guard` policy.
+Kubernetes RBAC cannot limit the agent's namespace and RoleBinding creation to
+particular namespaces; the guard does. It applies to every ServiceAccount named
+`nvca` (as the agent of its own namespace), the operator, and the instance
+ServiceAccounts, and:
+
+- lets the agent create only namespaces it marks as workload namespaces, plus the model cache namespace, and never mark a namespace that exists, except the model cache namespace;
+- lets the agent bind `nvca-namespaced` only to itself, and instance Roles only to the instance ServiceAccounts, in both cases only in namespaces NVCA marked;
+- keeps the agent's and instance accounts' other namespaced writes inside namespaces NVCA marked, even while the agent's cluster-wide role grants more;
+- lets the operator bind `nvca-namespaced` only to the agent and itself, and write only in its own namespace and namespaces NVCA marked;
+- denies the agent and instance accounts any write to ClusterRoles or ClusterRoleBindings.
+
+A namespace is NVCA's when it carries the workload-type label, which the agent
+sets on namespaces it creates and the operator sets on the requests namespace;
+when it carries the operator's app labels without a workload-type label (the
+system namespace); or when it is the model cache namespace. The operator may
+mark a system or requests namespace created before NVCA, except the namespaces
+Kubernetes reserves.
+
+The policy's `nvca.nvcf.nvidia.io/guard-capabilities` annotation lists what it
+enforces. On an API server without the policy API the chart skips the guard,
+and NVCA runs as before. `helm template` renders the guard only when given
+`--api-versions admissionregistration.k8s.io/v1/ValidatingAdmissionPolicy`.
+
 ## Notes
 
 - If you publish or mirror the required images into another registry, set the image registry, repository, tag, and pull secret values explicitly in your override file.

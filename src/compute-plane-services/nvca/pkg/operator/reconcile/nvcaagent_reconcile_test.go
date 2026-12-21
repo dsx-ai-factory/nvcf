@@ -4012,6 +4012,50 @@ func TestValidateNetworkPolicy_DeepCopyBehavior(t *testing.T) {
 	assert.Empty(t, originalPolicy.Namespace, "Original policy should not be modified")
 }
 
+// The namespace guard limits the operator's writes to its own and NVCA's
+// namespaces, so the dry-run validation of a custom NetworkPolicy runs in the
+// operator namespace, whatever namespace the policy names.
+// A custom policy named like one already in the operator namespace still
+// validates: the API server returns AlreadyExists only after the policy has
+// passed validation and admission. Other errors still fail it.
+func TestValidateNetworkPolicy_SameNameInOperatorNamespace(t *testing.T) {
+	clients := mockKubeClients()
+	clients.K8s.(*fakek8sclient.Clientset).PrependReactor("create", "networkpolicies",
+		func(action k8stesting.Action) (bool, runtime.Object, error) {
+			np := action.(k8stesting.CreateAction).GetObject().(*netv1.NetworkPolicy)
+			switch np.Name {
+			case "taken":
+				return true, nil, k8serr.NewAlreadyExists(netv1.Resource("networkpolicies"), np.Name)
+			case "invalid":
+				return true, nil, k8serr.NewInvalid(netv1.SchemeGroupVersion.WithKind("NetworkPolicy").GroupKind(), np.Name, nil)
+			}
+			return true, np, nil
+		})
+	bc := &BackendK8sCache{clients: clients, operatorNamespace: "nvca-operator"}
+
+	require.NoError(t, bc.validateNetworkPolicy(context.Background(),
+		&netv1.NetworkPolicy{ObjectMeta: metav1.ObjectMeta{Name: "taken"}}))
+	require.Error(t, bc.validateNetworkPolicy(context.Background(),
+		&netv1.NetworkPolicy{ObjectMeta: metav1.ObjectMeta{Name: "invalid"}}))
+}
+
+func TestValidateNetworkPolicy_DryRunsInOperatorNamespace(t *testing.T) {
+	for _, policyNS := range []string{"", "default", "nvcf-backend"} {
+		clients := mockKubeClients()
+		var got []string
+		clients.K8s.(*fakek8sclient.Clientset).PrependReactor("create", "networkpolicies",
+			func(action k8stesting.Action) (bool, runtime.Object, error) {
+				got = append(got, action.GetNamespace())
+				return false, nil, nil
+			})
+		bc := &BackendK8sCache{clients: clients, operatorNamespace: "nvca-operator"}
+		policy := &netv1.NetworkPolicy{ObjectMeta: metav1.ObjectMeta{Name: "custom", Namespace: policyNS}}
+		require.NoError(t, bc.validateNetworkPolicy(context.Background(), policy))
+		assert.Equal(t, []string{"nvca-operator"}, got, "policy namespace %q", policyNS)
+		assert.Equal(t, policyNS, policy.Namespace, "the policy itself is not changed")
+	}
+}
+
 func TestGetCustomNetworkPoliciesData_WithValidation(t *testing.T) {
 	ctx := context.Background()
 	clients := mockKubeClients()
