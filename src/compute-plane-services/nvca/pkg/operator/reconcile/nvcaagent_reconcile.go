@@ -2013,6 +2013,18 @@ func (bc *BackendK8sCache) setupNVCADeployment(
 		Value: strconv.FormatBool(bc.clusterValidatorEnabled),
 	})
 
+	// The agent marks its own pod once it runs a build that needs only
+	// per-namespace access; the operator removes the agent ClusterRole of
+	// earlier releases only when every agent pod carries that mark.
+	for _, field := range []struct{ env, path string }{
+		{"POD_NAME", "metadata.name"}, {"POD_NAMESPACE", "metadata.namespace"},
+	} {
+		nvcaContainer.Env = append(nvcaContainer.Env, corev1.EnvVar{
+			Name:      field.env,
+			ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{FieldPath: field.path}},
+		})
+	}
+
 	// Add OAuth authentication environment variables.
 	oauthConfig := getOAuthConfig(nb)
 	oauthEnvVars := getOAuthEnvVars(nb, oauthConfig)

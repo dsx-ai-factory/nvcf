@@ -724,6 +724,7 @@ func (b *BackendK8sCacheBuilder) Start(ctx context.Context) (*BackendK8sCache, <
 		if err := c.initInstanceNamespaceInformer(ctx); err != nil {
 			return nil, nil, err
 		}
+		go reportRBACModel(ctx, c.clients.K8s)
 
 		// Lister for all events in the cluster
 		if c.featureFlagFetcher.IsFeatureFlagEnabled(featureflag.UseFunctionDeploymentStages) {

@@ -421,9 +421,11 @@ func requireGuardCapability(policy *admissionregistrationv1.ValidatingAdmissionP
 
 // agentRolloutSettled reports whether an agent Deployment exists and every
 // one of its pods runs its latest template, and that template is marked as
-// using nvca-namespaced RoleBindings. A terminating pod is not counted in the
-// Deployment status but can still run the old agent, so every pod the
-// Deployment selects, terminating or not, must carry the marker too.
+// using nvca-namespaced RoleBindings. Every pod the Deployment selects,
+// terminating ones included since the Deployment status does not count them,
+// must also carry the mark its agent sets once it runs a build that needs only
+// per-namespace access. An agent image from before that change, pinned or
+// chosen by the control plane, never sets it, so the old role stays.
 func (bc *BackendK8sCache) agentRolloutSettled(ctx context.Context, systemNS string) (bool, error) {
 	d, err := bc.clients.K8s.AppsV1().Deployments(systemNS).Get(ctx, nvcaoptypes.NVCAModuleName, metav1.GetOptions{})
 	if k8serrors.IsNotFound(err) {
@@ -453,7 +455,7 @@ func (bc *BackendK8sCache) agentRolloutSettled(ctx context.Context, systemNS str
 		return false, fmt.Errorf("list agent pods in %s: %w", systemNS, err)
 	}
 	for _, pod := range pods.Items {
-		if pod.Annotations[AgentRBACModelAnnotation] != AgentRBACModelNamespaced {
+		if pod.Annotations[nvcatypes.AgentRBACModelAnnotationKey] != nvcatypes.AgentRBACModelNamespaced {
 			return false, nil
 		}
 	}

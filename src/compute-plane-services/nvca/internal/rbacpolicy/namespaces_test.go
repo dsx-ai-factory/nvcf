@@ -68,6 +68,16 @@ func TestNamespaceBoundary(t *testing.T) {
 	}
 
 	t.Run("agent", func(t *testing.T) {
+		t.Run("marks its own pod with its RBAC model", func(t *testing.T) {
+			_, err := b.admin.CoreV1().Pods(systemNS).Create(ctx, pod("nvca-self"), metav1.CreateOptions{})
+			allowed(t, err)
+			patch := []byte(`{"metadata":{"annotations":{"nvca.nvcf.nvidia.io/agent-rbac-model":"namespaced"}}}`)
+			waitFor(t, func() error {
+				_, err := agent.CoreV1().Pods(systemNS).Patch(ctx, "nvca-self", types.MergePatchType, patch,
+					metav1.PatchOptions{DryRun: []string{metav1.DryRunAll}})
+				return err
+			})
+		})
 		t.Run("creates a function namespace", func(t *testing.T) {
 			_, err := agent.CoreV1().Namespaces().Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
 				Name: fn, Labels: map[string]string{witKey: "miniservice"}}}, metav1.CreateOptions{})

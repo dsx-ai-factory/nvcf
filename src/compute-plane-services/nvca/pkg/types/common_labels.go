@@ -174,3 +174,14 @@ func IsInfraOwnedObject(obj client.Object) bool {
 // records a per-request fallback so later passes create non-cached workers instead of restarting the
 // cache writer.
 const ModelCachingFailedAnnotationKey = labelFQDNPrefix + "/model-caching-failed"
+
+// AgentRBACModelAnnotationKey is set by a running agent on its own pod. The value
+// AgentRBACModelNamespaced says the agent works from per-namespace RoleBindings
+// and needs no cluster-wide Secret, ConfigMap, or workload access, so the
+// operator may remove the cluster-wide role of earlier releases. An agent image
+// from before that change never sets it.
+const AgentRBACModelAnnotationKey = labelFQDNPrefix + "/agent-rbac-model"
+
+// AgentRBACModelNamespaced is the AgentRBACModelAnnotationKey value of an agent
+// that needs only per-namespace access.
+const AgentRBACModelNamespaced = "namespaced"

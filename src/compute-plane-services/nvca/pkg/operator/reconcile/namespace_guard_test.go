@@ -432,12 +432,14 @@ func rolloutAgentDeployment(namespacedModel, settled bool) *appsv1.Deployment {
 	return d
 }
 
-// agentPod returns an agent pod in the default system namespace, from a
-// template with or without the namespaced RBAC marker.
-func agentPod(name string, marked, terminating bool) *corev1.Pod {
-	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: DefaultNVCASystemNamespace, Labels: getAppLabels()}}
-	if marked {
-		pod.Annotations = map[string]string{AgentRBACModelAnnotation: AgentRBACModelNamespaced}
+// agentPod returns an agent pod in the default system namespace from the
+// marked template, whose agent has, when reported, marked it as needing only
+// per-namespace access.
+func agentPod(name string, reported, terminating bool) *corev1.Pod {
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: DefaultNVCASystemNamespace, Labels: getAppLabels(),
+		Annotations: map[string]string{AgentRBACModelAnnotation: AgentRBACModelNamespaced}}}
+	if reported {
+		pod.Annotations[nvcatypes.AgentRBACModelAnnotationKey] = nvcatypes.AgentRBACModelNamespaced
 	}
 	if terminating {
 		pod.DeletionTimestamp = &metav1.Time{Time: time.Now()}
@@ -477,6 +479,11 @@ func TestRemoveLegacyAgentRBAC(t *testing.T) {
 			// The Deployment status does not count a terminating pod.
 			name: "an old agent pod is still terminating", deployment: rolloutAgentDeployment(true, true),
 			pods: []runtime.Object{agentPod("new-1", true, false), agentPod("new-2", true, false), agentPod("old", false, true)},
+		},
+		{
+			// An agent image from before namespaced access, on the new template.
+			name: "an agent pod runs an image that does not report namespaced access", deployment: rolloutAgentDeployment(true, true),
+			pods: []runtime.Object{agentPod("new-1", true, false), agentPod("pinned", false, false)},
 		},
 	} {
 		t.Run(tt.name+" keeps the old role", func(t *testing.T) {

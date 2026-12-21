@@ -458,6 +458,8 @@ func TestSetupNVCADeployment(t *testing.T) {
 			Name:  clustervalidator.EnabledEnv,
 			Value: "false",
 		},
+		{Name: "POD_NAME", ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.name"}}},
+		{Name: "POD_NAMESPACE", ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.namespace"}}},
 		{
 			Name: auth.ClientIDEnv,
 			ValueFrom: &corev1.EnvVarSource{
@@ -941,6 +943,8 @@ func TestSetupNVCADeployment_Vault(t *testing.T) {
 			Name:  clustervalidator.EnabledEnv,
 			Value: "false",
 		},
+		{Name: "POD_NAME", ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.name"}}},
+		{Name: "POD_NAMESPACE", ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.namespace"}}},
 	}, nvcaContainer.Env)
 	assert.Equal(t, []corev1.VolumeMount{
 		{
