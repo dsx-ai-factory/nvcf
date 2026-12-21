@@ -794,3 +794,11 @@ template:
       {{ .Values.nodeSelector.key }}: {{ .Values.nodeSelector.value }}
     {{- end }}
 {{- end }}
+
+{{/*
+Name of the ClusterRole the agent and operator are bound to, one RoleBinding
+per NVCA-owned namespace. It is never bound cluster-wide.
+*/}}
+{{- define "nvcaop.namespacedRoleName" -}}
+nvca-namespaced
+{{- end -}}

@@ -22,10 +22,12 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/yaml"
@@ -33,6 +35,10 @@ import (
 	nvidiaiov1 "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/apis/nvcf/v1"
 	nvcaoptypes "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/operator/types"
 )
+
+// requireChartRenderEnv makes the chart RBAC checks fail, rather than skip,
+// when helm or the chart is missing.
+const requireChartRenderEnv = "NVCA_REQUIRE_CHART_RENDER"
 
 // chartPath is the operator chart this test renders. It is the single
 // published chart; there is no second copy to keep in step.
@@ -140,25 +146,47 @@ func agentClusterRoleRules(t *testing.T) []rbacv1.PolicyRule {
 // keeps the test honest about what actually ships.
 func renderOperatorClusterRoleRules(t *testing.T) []rbacv1.PolicyRule {
 	t.Helper()
+	var rules []rbacv1.PolicyRule
+	for _, cr := range renderChartClusterRoles(t, "templates/role.yaml") {
+		// The chart also ships narrower helper roles; the operator's own role
+		// is the one the operator ServiceAccount binds to.
+		if !strings.Contains(cr.Name, "cluster-validator") {
+			rules = append(rules, cr.Rules...)
+		}
+	}
+	require.NotEmpty(t, rules, "no operator ClusterRole rules rendered from chart")
+	return rules
+}
+
+// renderChartClusterRoles renders one chart template and returns its
+// ClusterRoles.
+func renderChartClusterRoles(t *testing.T, template string) []rbacv1.ClusterRole {
+	t.Helper()
+	// Bazel runs the test without helm and without the chart in its
+	// runfiles, so the check skips there. CI runs it in the helm charts job
+	// with requireChartRenderEnv set, where a skip is a failure.
+	skip := t.Skipf
+	if os.Getenv(requireChartRenderEnv) != "" {
+		skip = t.Fatalf
+	}
 	helm, err := exec.LookPath("helm")
 	if err != nil {
-		t.Skip("helm not on PATH; skipping chart delegation check")
+		skip("helm not on PATH; skipping chart RBAC check")
 	}
 	abs, err := filepath.Abs(chartPath)
 	require.NoError(t, err)
 	if _, err := os.Stat(abs); err != nil {
-		// Bazel runs the test from its runfiles, which hold no chart.
-		t.Skipf("chart not available at %s: %v", abs, err)
+		skip("chart not available at %s: %v", abs, err)
 	}
 
 	// ngcConfig.serviceKey is `required` by the chart's pull-secret helper.
 	// Any non-empty value renders; nothing here depends on its contents.
 	out, err := exec.Command(helm, "template", "nvca-operator", abs,
 		"--set", "ngcConfig.serviceKey=test-key-not-a-secret",
-		"--show-only", "templates/role.yaml").CombinedOutput()
+		"--show-only", template).CombinedOutput()
 	require.NoErrorf(t, err, "helm template failed: %s", out)
 
-	var rules []rbacv1.PolicyRule
+	var roles []rbacv1.ClusterRole
 	for _, doc := range strings.Split(string(out), "\n---") {
 		if !strings.Contains(doc, "kind: ClusterRole") {
 			continue
@@ -167,12 +195,141 @@ func renderOperatorClusterRoleRules(t *testing.T) []rbacv1.PolicyRule {
 		if err := yaml.Unmarshal([]byte(doc), &cr); err != nil {
 			continue // not a ClusterRole document we can read; skip
 		}
-		// The chart also ships narrower helper roles; the operator's own role
-		// is the one the operator ServiceAccount binds to.
-		if cr.Kind == "ClusterRole" && !strings.Contains(cr.Name, "cluster-validator") {
-			rules = append(rules, cr.Rules...)
+		if cr.Kind == "ClusterRole" {
+			roles = append(roles, cr)
 		}
 	}
-	require.NotEmpty(t, rules, "no operator ClusterRole rules rendered from chart")
-	return rules
+	return roles
+}
+
+// Test_NamespacedRole_CoversInstanceRole asserts nvca-namespaced holds every
+// permission in the instance Role the agent grants in an instance namespace.
+// RBAC escalation prevention rejects that grant when the agent's access in
+// the namespace comes only from nvca-namespaced and misses a permission.
+func Test_NamespacedRole_CoversInstanceRole(t *testing.T) {
+	var namespaced []rbacv1.PolicyRule
+	for _, cr := range renderChartClusterRoles(t, "templates/namespaced-rbac.yaml") {
+		if cr.Name == "nvca-namespaced" {
+			namespaced = cr.Rules
+		}
+	}
+	require.NotEmpty(t, namespaced, "nvca-namespaced not rendered from chart")
+
+	bc := &BackendK8sCache{clients: mockKubeClientsForIntegrationTests()}
+	data, err := bc.getMiniServiceRBACCmData(newTestContext(), nil)
+	require.NoError(t, err)
+	var role rbacv1.Role
+	require.NoError(t, yaml.Unmarshal([]byte(data[MiniServicesPermissionsRoleName]), &role))
+	require.NotEmpty(t, role.Rules)
+
+	missing := uncovered(role.Rules, namespaced)
+	require.Emptyf(t, missing,
+		"nvca-namespaced must cover the instance Role the agent grants.\nmissing: %s",
+		strings.Join(missing, "\n         "))
+}
+
+// Test_InstanceRole_ExtraTypesCovered asserts the agent holds every
+// permission of the instance Role when the agent config allows an extra
+// type: the fixed rules through nvca-namespaced, and the extra type's rule
+// through the agent's cluster-wide role, which reads the same setting.
+func Test_InstanceRole_ExtraTypesCovered(t *testing.T) {
+	var namespaced []rbacv1.PolicyRule
+	for _, cr := range renderChartClusterRoles(t, "templates/namespaced-rbac.yaml") {
+		if cr.Name == "nvca-namespaced" {
+			namespaced = cr.Rules
+		}
+	}
+	require.NotEmpty(t, namespaced, "nvca-namespaced not rendered from chart")
+
+	ctx := newTestContext()
+	clients := mockKubeClientsForIntegrationTests()
+	_, err := clients.K8s.CoreV1().ConfigMaps(NVCAOperatorNamespace).Create(ctx, &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: agentConfigMergeConfigMapName, Namespace: NVCAOperatorNamespace},
+		Data: map[string]string{agentConfigFile: "cluster:\n  validationPolicy:\n    name: Unrestricted\n" +
+			"    allowedExtraKubernetesTypes:\n      - group: example.com\n        kind: Widget\n" +
+			"        resource: widgets\n        version: v1\n"},
+	}, metav1.CreateOptions{})
+	require.NoError(t, err)
+	bc := &BackendK8sCache{clients: clients, operatorNamespace: NVCAOperatorNamespace, generateImagePullSecret: true}
+
+	data, err := bc.getMiniServiceRBACCmData(ctx, nil)
+	require.NoError(t, err)
+	var role rbacv1.Role
+	require.NoError(t, yaml.Unmarshal([]byte(data[MiniServicesPermissionsRoleName]), &role))
+	require.True(t, covers(role.Rules, "example.com", "widgets", "create", ""), "the instance Role must carry the extra type")
+
+	nb := &nvidiaiov1.NVCFBackend{Spec: nvidiaiov1.NVCFBackendSpec{NVCFBackendSpecT: nvidiaiov1.NVCFBackendSpecT{
+		AccountConfig: nvidiaiov1.AccountConfig{NCAID: "1234-5678"},
+		ClusterConfig: nvidiaiov1.ClusterConfig{ClusterName: "my-cluster"},
+	}}}
+	require.NoError(t, bc.setupNVCARBAC(ctx, nb))
+	agentRole, err := clients.K8s.RbacV1().ClusterRoles().Get(ctx, nvcaoptypes.NVCAModuleName, metav1.GetOptions{})
+	require.NoError(t, err)
+
+	missing := uncovered(role.Rules, append(slices.Clone(namespaced), agentRole.Rules...))
+	require.Emptyf(t, missing, "the agent must hold every permission of the instance Role.\nmissing: %s",
+		strings.Join(missing, "\n         "))
+}
+
+// Test_NamespacedRole_WithinAgentRole asserts the agent already holds every
+// permission in nvca-namespaced through its cluster-wide role. The agent binds
+// nvca-namespaced in its own namespaces without bind permission, which RBAC
+// escalation prevention allows only in that case.
+func Test_NamespacedRole_WithinAgentRole(t *testing.T) {
+	var namespaced []rbacv1.PolicyRule
+	for _, cr := range renderChartClusterRoles(t, "templates/namespaced-rbac.yaml") {
+		if cr.Name == "nvca-namespaced" {
+			namespaced = cr.Rules
+		}
+	}
+	require.NotEmpty(t, namespaced, "nvca-namespaced not rendered from chart")
+
+	missing := uncovered(namespaced, agentClusterRoleRules(t))
+	require.Emptyf(t, missing,
+		"the agent ClusterRole must hold every permission in nvca-namespaced.\nmissing: %s",
+		strings.Join(missing, "\n         "))
+}
+
+// uncovered lists each group/resource/verb/name in want that rules do not
+// grant, using the same matching the RBAC escalation check applies: a rule
+// with resourceNames covers only those names.
+func uncovered(want, rules []rbacv1.PolicyRule) []string {
+	var missing []string
+	for _, w := range want {
+		names := w.ResourceNames
+		if len(names) == 0 {
+			names = []string{""}
+		}
+		for _, group := range w.APIGroups {
+			for _, resource := range w.Resources {
+				for _, verb := range w.Verbs {
+					for _, name := range names {
+						if !covers(rules, group, resource, verb, name) {
+							missing = append(missing, fmt.Sprintf("apiGroup=%q resource=%q verb=%q name=%q",
+								group, resource, verb, name))
+						}
+					}
+				}
+			}
+		}
+	}
+	return missing
+}
+
+func covers(rules []rbacv1.PolicyRule, group, resource, verb, name string) bool {
+	for _, r := range rules {
+		if !contains(r.APIGroups, group) && !contains(r.APIGroups, "*") {
+			continue
+		}
+		if !contains(r.Resources, resource) && !contains(r.Resources, "*") {
+			continue
+		}
+		if !contains(r.Verbs, verb) && !contains(r.Verbs, "*") {
+			continue
+		}
+		if len(r.ResourceNames) == 0 || (name != "" && contains(r.ResourceNames, name)) {
+			return true
+		}
+	}
+	return false
 }

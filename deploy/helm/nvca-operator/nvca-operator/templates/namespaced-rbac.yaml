@@ -1,0 +1,72 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+{{- /*
+nvca-namespaced holds every namespaced permission the agent and operator
+need in a namespace NVCA owns. It is never bound cluster-wide: the operator
+binds it to the agent and itself, with one RoleBinding per namespace, in the
+agent system and requests namespaces. Because it is shipped by Helm, neither
+ServiceAccount can change it. It must cover the fixed rules of the instance
+Role template the agent grants in each instance namespace (rbacTemplate.yaml
+in the operator), so that grant passes RBAC escalation prevention. The
+template also adds one rule per extra type the agent config allows; the
+agent's cluster-wide role grants those types from the same setting, so they
+are covered there, not here. It must also stay within the agent's cluster-wide role, so that the
+agent can bind it in its own namespaces without bind permission. The agent
+deletes collections only of NetworkPolicies.
+*/}}
+{{- $crud := list "get" "list" "watch" "create" "update" "patch" "delete" }}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ include "nvcaop.namespacedRoleName" . }}
+  labels:
+    {{- include "nvcaop.labels" . | nindent 4 }}
+rules:
+- apiGroups: [""]
+  resources:
+  - configmaps
+  - secrets
+  - pods
+  - pods/log
+  - pods/status
+  - services
+  - serviceaccounts
+  - persistentvolumeclaims
+  - persistentvolumeclaims/status
+  - resourcequotas
+  - events
+  verbs: {{ $crud | toJson }}
+- apiGroups: ["apps"]
+  resources: ["deployments", "replicasets", "statefulsets"]
+  verbs: {{ $crud | toJson }}
+- apiGroups: ["batch"]
+  resources: ["jobs", "cronjobs"]
+  verbs: {{ $crud | toJson }}
+- apiGroups: ["networking.k8s.io"]
+  resources: ["networkpolicies"]
+  verbs: {{ append $crud "deletecollection" | toJson }}
+- apiGroups: ["rbac.authorization.k8s.io"]
+  resources: ["roles", "rolebindings"]
+  verbs: {{ $crud | toJson }}
+- apiGroups: ["coordination.k8s.io"]
+  resources: ["leases"]
+  verbs: {{ $crud | toJson }}
+# The MiniService controller applies Helm workloads as the instance
+# ServiceAccount, so they get only the instance Role, not the agent's access.
+- apiGroups: [""]
+  resources: ["serviceaccounts"]
+  resourceNames: ["miniservice-instance-permissions", "helm-instance-permissions"]
+  verbs: ["impersonate"]
