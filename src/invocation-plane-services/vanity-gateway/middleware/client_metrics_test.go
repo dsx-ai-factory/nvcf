@@ -569,6 +569,7 @@ func TestSSEDataScanner(t *testing.T) {
 		{name: "carriage return", chunks: []string{": ping\r\rdata:x\r\r"}, want: 0},
 		{name: "CRLF", chunks: []string{": ping\r\n\r\ndata: x\r\n", "\r\n"}, want: 1},
 		{name: "CRLF is one line end", chunks: []string{"data: x\r\n"}, want: -1},
+		{name: "CRLF split across reads", chunks: []string{"data: x\r", "\n"}, want: -1},
 		{name: "split across reads", chunks: []string{": ping\n\nda", "ta: {", "}\n", "\n"}, want: 3},
 		{name: "data line without its blank line", chunks: []string{"data: {}\n"}, want: -1},
 		{name: "multiline event", chunks: []string{"data: a\n", "data: b\n", "\n"}, want: 2},
@@ -576,7 +577,7 @@ func TestSSEDataScanner(t *testing.T) {
 		{name: "unterminated data line", chunks: []string{"data: {"}, want: -1},
 		{name: "byte order mark", chunks: []string{"\xef\xbb\xbfdata: {}\n\n"}, want: 0},
 		{name: "byte order mark split across reads", chunks: []string{"\xef", "\xbb\xbfda", "ta: {}\n", "\n"}, want: 3},
-		{name: "partial byte order mark", chunks: []string{"\xefdata: a\n\ndata: b\n\n"}, want: 0},
+		{name: "partial byte order mark", chunks: []string{"\xefdata: a\n\n", "data: b\n\n"}, want: 1},
 		{name: "byte order mark after the start", chunks: []string{": ping\n\xef\xbb\xbfdata: x\n\n"}, want: -1},
 		{name: "comment mentioning data", chunks: []string{": data: x\n\n"}, want: -1},
 		{name: "not at line start", chunks: []string{"xdata: x\n\n"}, want: -1},
@@ -733,7 +734,7 @@ func TestFirstEventRecordsCallerCancelThroughProxy(t *testing.T) {
 	})
 	t.Cleanup(proxy.Close)
 
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	t.Cleanup(cancel)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, proxy.URL+"/v1/chat/completions", nil)
 	require.NoError(t, err)
