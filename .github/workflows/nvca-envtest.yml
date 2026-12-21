@@ -69,6 +69,9 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Test the report script
+        run: python3 src/compute-plane-services/nvca/scripts/envtest_report_test.py
+
       - name: Download envtest binaries
         working-directory: src/compute-plane-services/nvca
         run: |

@@ -6,8 +6,8 @@
 Reports, per target, the tests executed, failed, and skipped, then the NVCA
 test targets the leg excluded. Exits non-zero when a target produced no
 test.xml or no test cases, when any test failed, when a required target
-skipped any test, or when the preflight log does not name the expected
-server version.
+did not run or skipped any test, or when the preflight log does not name
+the expected server version.
 
 Usage:
   envtest_report --testlogs DIR --version 1.30 \
@@ -87,6 +87,13 @@ def main():
     print(f"excluded NVCA test targets: {len(excluded)} (covered by the bazel (nvca) row)")
     for label in excluded:
         print(f"  {label}")
+
+    # A required target that is renamed, loses its requires-kubebuilder tag,
+    # or is marked manual drops out of the executed set; that must fail the
+    # leg, not show up only as excluded.
+    for label in args.required:
+        if label not in ran:
+            problems.append(f"{label}: required target was not run")
 
     log_path = os.path.join(label_dir(args.testlogs, args.preflight), "test.log")
     want = re.escape(args.version)
