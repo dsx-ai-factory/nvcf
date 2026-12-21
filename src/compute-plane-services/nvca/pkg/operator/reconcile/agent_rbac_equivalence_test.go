@@ -161,11 +161,13 @@ var namespacedMoves = map[string][]string{
 var readVerbs = []string{"get", "list", "watch"}
 
 // expectedAgentPermissions is main's agent ClusterRole with exactly the
-// changes the chart roles make: no Secrets, ConfigMaps, or impersonation
-// cluster-wide; no namespace writes; writes to namespaced workloads moved to
-// nvca-namespaced.
-func expectedAgentPermissions(nb *nvidiaiov1.NVCFBackend, extra []rbacv1.PolicyRule) map[permission]bool {
+// changes this fix makes: no Secrets, ConfigMaps, or impersonation
+// cluster-wide; writes to namespaced workloads moved to nvca-namespaced;
+// namespace writes, RoleBinding create, and bind on nvca-namespaced only
+// while the namespace guard is in place.
+func expectedAgentPermissions(nb *nvidiaiov1.NVCFBackend, extra []rbacv1.PolicyRule, guardOK bool) map[permission]bool {
 	want := map[permission]bool{}
+	k8s := strings.EqualFold(getBackendType(nb), DefaultBackendTypeK8s)
 	for p := range expand(mainAgentRules(nb, extra)) {
 		switch {
 		case p.group == "" && (p.resource == "secrets" || p.resource == "configmaps"):
@@ -173,7 +175,7 @@ func expectedAgentPermissions(nb *nvidiaiov1.NVCFBackend, extra []rbacv1.PolicyR
 		case p.verb == "impersonate":
 			continue
 		case p.group == "" && p.resource == "namespaces" && !slices.Contains(readVerbs, p.verb):
-			continue
+			continue // granted below, with the guard
 		case slices.Contains(namespacedMoves[p.group], p.resource) && !slices.Contains(readVerbs, p.verb):
 			if p.group == "" && p.resource == "events" && slices.Contains([]string{"create", "patch", "update"}, p.verb) {
 				break
@@ -181,6 +183,13 @@ func expectedAgentPermissions(nb *nvidiaiov1.NVCFBackend, extra []rbacv1.PolicyR
 			continue
 		}
 		want[p] = true
+	}
+	if k8s && guardOK {
+		for _, v := range []string{"create", "update", "patch", "delete"} {
+			want[permission{"", "namespaces", v, ""}] = true
+		}
+		want[permission{rbacv1.GroupName, "rolebindings", "create", ""}] = true
+		want[permission{rbacv1.GroupName, "clusterroles", "bind", k8sutil.NamespacedRoleName}] = true
 	}
 	return want
 }
@@ -238,11 +247,10 @@ func diff(a, b map[permission]bool) []string {
 // TestChartAgentRBAC_MatchesMain checks, for every combination of the
 // settings that change the agent's cluster-wide access, that the chart's
 // agent ClusterRoles, bound the way the operator binds them, grant exactly
-// main's agent ClusterRole with the intended changes: nothing missing, so no
-// feature loses access once that role is gone, and nothing extra, so binding
-// them next to it changes nothing today. It also checks that every write
-// moved off the cluster-wide role is in nvca-namespaced, and that the read
-// roles grant nothing main did not.
+// main's agent ClusterRole with this fix's intended changes: nothing
+// missing, so no feature loses access, and nothing extra. It also checks
+// that every write moved off the cluster-wide role is in nvca-namespaced,
+// and that the read roles grant nothing main did not.
 func TestChartAgentRBAC_MatchesMain(t *testing.T) {
 	roles, objs := loadChartRBAC(t)
 	extra := []rbacv1.PolicyRule{fixtureExtraType}
@@ -251,37 +259,39 @@ func TestChartAgentRBAC_MatchesMain(t *testing.T) {
 	for _, staticGPU := range []bool{false, true} {
 		for _, nvlink := range []bool{false, true} {
 			for _, backend := range []string{DefaultBackendTypeK8s, "slurm"} {
-				name := fmt.Sprintf("static=%v/nvlink=%v/backend=%s", staticGPU, nvlink, backend)
-				t.Run(name, func(t *testing.T) {
-					nb := agentRolesBackend()
-					nb.Spec.ClusterConfig.BackendType = backend
-					if staticGPU {
-						nb.Spec.ClusterConfig.GPUDiscovery.Static = &nvidiaiov1.StaticGPUDiscoveryConfig{}
-					}
-					if nvlink {
-						nb.Spec.ClusterConfig.Attributes = []string{featureflag.AttrNVLinkOptimized.Key + "=true"}
-					}
-					clientset := fake.NewSimpleClientset(objs...)
-					bc := &BackendK8sCache{clients: &kubeclients.KubeClients{K8s: clientset}, agentRoleBase: fixtureRoleBase}
-					require.NoError(t, bc.setAgentRoleBindings(context.Background(), nb))
-
-					crbs, err := clientset.RbacV1().ClusterRoleBindings().List(context.Background(), metav1.ListOptions{})
-					require.NoError(t, err)
-					var got []rbacv1.PolicyRule
-					for _, crb := range crbs.Items {
-						if slices.Contains(crb.Subjects, agent) {
-							require.Contains(t, roles, crb.RoleRef.Name, "binding %s refers to a role the chart does not ship", crb.Name)
-							got = append(got, roles[crb.RoleRef.Name].Rules...)
+				for _, guardOK := range []bool{true, false} {
+					name := fmt.Sprintf("static=%v/nvlink=%v/backend=%s/guard=%v", staticGPU, nvlink, backend, guardOK)
+					t.Run(name, func(t *testing.T) {
+						nb := agentRolesBackend()
+						nb.Spec.ClusterConfig.BackendType = backend
+						if staticGPU {
+							nb.Spec.ClusterConfig.GPUDiscovery.Static = &nvidiaiov1.StaticGPUDiscoveryConfig{}
 						}
-					}
-					gotSet, wantSet := expand(got), expectedAgentPermissions(nb, extra)
-					require.Empty(t, diff(wantSet, gotSet), "the chart's agent roles miss permissions main granted")
-					require.Empty(t, diff(gotSet, wantSet), "the chart's agent roles grant permissions main did not")
-					// Bound alongside the agent ClusterRole the operator
-					// creates, they add nothing to what the agent holds.
-					require.Empty(t, diff(gotSet, expand(mainAgentRules(nb, extra))),
-						"the chart's agent roles grant permissions beyond the agent ClusterRole")
-				})
+						if nvlink {
+							nb.Spec.ClusterConfig.Attributes = []string{featureflag.AttrNVLinkOptimized.Key + "=true"}
+						}
+						clientset := fake.NewSimpleClientset(objs...)
+						bc := &BackendK8sCache{clients: &kubeclients.KubeClients{K8s: clientset}, agentRoleBase: fixtureRoleBase}
+						var guardErr error
+						if !guardOK {
+							guardErr = errNamespaceGuardNotConfigured
+						}
+						require.NoError(t, bc.setAgentRoleBindings(context.Background(), nb, guardErr))
+
+						crbs, err := clientset.RbacV1().ClusterRoleBindings().List(context.Background(), metav1.ListOptions{})
+						require.NoError(t, err)
+						var got []rbacv1.PolicyRule
+						for _, crb := range crbs.Items {
+							if slices.Contains(crb.Subjects, agent) {
+								require.Contains(t, roles, crb.RoleRef.Name, "binding %s refers to a role the chart does not ship", crb.Name)
+								got = append(got, roles[crb.RoleRef.Name].Rules...)
+							}
+						}
+						gotSet, wantSet := expand(got), expectedAgentPermissions(nb, extra, guardOK)
+						require.Empty(t, diff(wantSet, gotSet), "the chart's agent roles miss permissions main granted")
+						require.Empty(t, diff(gotSet, wantSet), "the chart's agent roles grant permissions main did not")
+					})
+				}
 			}
 		}
 	}
@@ -319,34 +329,4 @@ func TestChartAgentRBAC_MatchesMain(t *testing.T) {
 			require.Empty(t, beyond, "%s grants permissions main did not", name)
 		}
 	})
-}
-
-// TestMainAgentRules_MatchesOperator checks that the frozen baseline is what
-// the operator still creates, so the comparisons above measure the agent's
-// real access.
-func TestMainAgentRules_MatchesOperator(t *testing.T) {
-	for _, staticGPU := range []bool{false, true} {
-		for _, nvlink := range []bool{false, true} {
-			for _, backend := range []string{DefaultBackendTypeK8s, "slurm"} {
-				t.Run(fmt.Sprintf("static=%v/nvlink=%v/backend=%s", staticGPU, nvlink, backend), func(t *testing.T) {
-					nb := agentRolesBackend()
-					nb.Spec.ClusterConfig.BackendType = backend
-					if staticGPU {
-						nb.Spec.ClusterConfig.GPUDiscovery.Static = &nvidiaiov1.StaticGPUDiscoveryConfig{}
-					}
-					if nvlink {
-						nb.Spec.ClusterConfig.Attributes = []string{featureflag.AttrNVLinkOptimized.Key + "=true"}
-					}
-					clients := mockKubeClientsForIntegrationTests()
-					bc := &BackendK8sCache{clients: clients, generateImagePullSecret: true}
-					require.NoError(t, bc.setupNVCARBAC(newTestContext(), nb))
-					cr, err := clients.K8s.RbacV1().ClusterRoles().Get(newTestContext(), "nvca", metav1.GetOptions{})
-					require.NoError(t, err)
-					live, frozen := expand(cr.Rules), expand(mainAgentRules(nb, nil))
-					require.Empty(t, diff(live, frozen), "the operator grants permissions the baseline lacks")
-					require.Empty(t, diff(frozen, live), "the baseline grants permissions the operator does not")
-				})
-			}
-		}
-	}
 }

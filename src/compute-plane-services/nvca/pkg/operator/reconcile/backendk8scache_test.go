@@ -39,6 +39,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	v1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	fakeapiextensionclient "k8s.io/apiextensions-apiserver/pkg/client/clientset/clientset/fake"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -59,6 +60,7 @@ import (
 	"k8s.io/client-go/tools/record"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/clustervalidator"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/util/k8sutil"
 	nvcav2beta1 "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/apis/nvca/v2beta1"
 	nvidiaiov1 "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/apis/nvcf/v1"
 	fakenvcaopclient "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/client/clientset/versioned/fake"
@@ -500,7 +502,8 @@ func newTestScheme() *runtime.Scheme {
 
 func mockKubeClientsForIntegrationTests() *kubeclients.KubeClients {
 	scheme := newTestScheme()
-	k8sClient := fakek8sclient.NewSimpleClientset(newStaticGPUSConfigMap())
+	k8sClient := fakek8sclient.NewSimpleClientset(append(chartAgentBindings(),
+		newStaticGPUSConfigMap(), testNamespaceGuardPolicy(), testNamespaceGuardBinding())...)
 	allowAccessReviews(k8sClient)
 	discClient := k8sClient.Discovery().(*fakediscovery.FakeDiscovery)
 	icmsCRD := makeICMSRequestCRD()
@@ -578,7 +581,14 @@ func mockKubeClients() *kubeclients.KubeClients {
 			},
 			Data: map[string]string{nvcastorage.StorageCapabilityConfigMapKey: testStorageCapabilityCatalog},
 		},
+		testNamespaceGuardPolicy(),
+		testNamespaceGuardBinding(),
 	)
+	for _, obj := range chartAgentBindings() {
+		if err := k8sClient.Tracker().Add(obj); err != nil {
+			panic(err)
+		}
+	}
 	allowAccessReviews(k8sClient)
 	discClient := k8sClient.Discovery().(*fakediscovery.FakeDiscovery)
 	icmsCRD := makeICMSRequestCRD()
@@ -736,11 +746,9 @@ func TestBackendK8sSyncMinimal(t *testing.T) {
 		_, err = bc.clients.K8s.CoreV1().Secrets(getSystemNamespace(nb)).Get(ctx, OAuthClientKeySecretName, metav1.GetOptions{})
 		require.NoError(ct, err)
 
-		_, err = bc.clients.K8s.RbacV1().ClusterRoles().Get(ctx, nvcaoptypes.NVCAModuleName, metav1.GetOptions{})
+		coreBinding, err := bc.clients.K8s.RbacV1().ClusterRoleBindings().Get(ctx, testAgentRoleBase, metav1.GetOptions{})
 		require.NoError(ct, err)
-
-		_, err = bc.clients.K8s.RbacV1().ClusterRoleBindings().Get(ctx, nvcaoptypes.NVCAModuleName, metav1.GetOptions{})
-		require.NoError(ct, err)
+		require.Equal(ct, []rbacv1.Subject{k8sutil.AgentSubject(getSystemNamespace(nb))}, coreBinding.Subjects)
 
 		_, err = bc.clients.K8s.CoreV1().ConfigMaps(getSystemNamespace(nb)).Get(ctx, MiniServiceRBACConfigmapName, metav1.GetOptions{})
 		require.NoError(ct, err)
@@ -933,11 +941,9 @@ func TestBackendK8sSyncMinimalExternal(t *testing.T) {
 		_, err = bc.clients.K8s.CoreV1().Secrets(getSystemNamespace(nb)).Get(ctx, OAuthClientKeySecretName, metav1.GetOptions{})
 		require.NoError(ct, err)
 
-		_, err = bc.clients.K8s.RbacV1().ClusterRoles().Get(ctx, nvcaoptypes.NVCAModuleName, metav1.GetOptions{})
+		coreBinding, err := bc.clients.K8s.RbacV1().ClusterRoleBindings().Get(ctx, testAgentRoleBase, metav1.GetOptions{})
 		require.NoError(ct, err)
-
-		_, err = bc.clients.K8s.RbacV1().ClusterRoleBindings().Get(ctx, nvcaoptypes.NVCAModuleName, metav1.GetOptions{})
-		require.NoError(ct, err)
+		require.Equal(ct, []rbacv1.Subject{k8sutil.AgentSubject(getSystemNamespace(nb))}, coreBinding.Subjects)
 
 		_, err = bc.clients.K8s.CoreV1().ConfigMaps(getSystemNamespace(nb)).Get(ctx, MiniServiceRBACConfigmapName, metav1.GetOptions{})
 		require.NoError(ct, err)
@@ -1135,13 +1141,11 @@ func TestBackendK8sSyncAllFeatures(t *testing.T) {
 			return
 		}
 
-		_, err = bc.clients.K8s.RbacV1().ClusterRoles().Get(ctx, nvcaoptypes.NVCAModuleName, metav1.GetOptions{})
+		coreBinding, err := bc.clients.K8s.RbacV1().ClusterRoleBindings().Get(ctx, testAgentRoleBase, metav1.GetOptions{})
 		if !assert.NoError(ct, err) {
 			return
 		}
-
-		_, err = bc.clients.K8s.RbacV1().ClusterRoleBindings().Get(ctx, nvcaoptypes.NVCAModuleName, metav1.GetOptions{})
-		if !assert.NoError(ct, err) {
+		if !assert.Equal(ct, []rbacv1.Subject{k8sutil.AgentSubject(getSystemNamespace(nb))}, coreBinding.Subjects) {
 			return
 		}
 
@@ -1355,11 +1359,9 @@ func TestBackendK8sSyncAllFeaturesCSIOptionOverride(t *testing.T) {
 		_, err = bc.clients.K8s.CoreV1().Secrets(getSystemNamespace(nb)).Get(ctx, OAuthClientKeySecretName, metav1.GetOptions{})
 		require.NoError(ct, err)
 
-		_, err = bc.clients.K8s.RbacV1().ClusterRoles().Get(ctx, nvcaoptypes.NVCAModuleName, metav1.GetOptions{})
+		coreBinding, err := bc.clients.K8s.RbacV1().ClusterRoleBindings().Get(ctx, testAgentRoleBase, metav1.GetOptions{})
 		require.NoError(ct, err)
-
-		_, err = bc.clients.K8s.RbacV1().ClusterRoleBindings().Get(ctx, nvcaoptypes.NVCAModuleName, metav1.GetOptions{})
-		require.NoError(ct, err)
+		require.Equal(ct, []rbacv1.Subject{k8sutil.AgentSubject(getSystemNamespace(nb))}, coreBinding.Subjects)
 
 		_, err = bc.clients.K8s.CoreV1().ConfigMaps(getSystemNamespace(nb)).Get(ctx, MiniServiceRBACConfigmapName, metav1.GetOptions{})
 		require.NoError(ct, err)
@@ -1534,11 +1536,9 @@ func TestBackendK8sSyncAllFeaturesCSIOptionDisabled(t *testing.T) {
 		_, err = bc.clients.K8s.CoreV1().Secrets(getSystemNamespace(nb)).Get(ctx, OAuthClientKeySecretName, metav1.GetOptions{})
 		require.NoError(ct, err)
 
-		_, err = bc.clients.K8s.RbacV1().ClusterRoles().Get(ctx, nvcaoptypes.NVCAModuleName, metav1.GetOptions{})
+		coreBinding, err := bc.clients.K8s.RbacV1().ClusterRoleBindings().Get(ctx, testAgentRoleBase, metav1.GetOptions{})
 		require.NoError(ct, err)
-
-		_, err = bc.clients.K8s.RbacV1().ClusterRoleBindings().Get(ctx, nvcaoptypes.NVCAModuleName, metav1.GetOptions{})
-		require.NoError(ct, err)
+		require.Equal(ct, []rbacv1.Subject{k8sutil.AgentSubject(getSystemNamespace(nb))}, coreBinding.Subjects)
 
 		_, err = bc.clients.K8s.CoreV1().ConfigMaps(getSystemNamespace(nb)).Get(ctx, MiniServiceRBACConfigmapName, metav1.GetOptions{})
 		require.NoError(ct, err)
@@ -1710,11 +1710,9 @@ func TestBackendBCPSyncAllFeatures(t *testing.T) {
 		_, err = bc.clients.K8s.CoreV1().Secrets(getSystemNamespace(nb)).Get(ctx, OAuthClientKeySecretName, metav1.GetOptions{})
 		require.NoError(ct, err)
 
-		_, err = bc.clients.K8s.RbacV1().ClusterRoles().Get(ctx, nvcaoptypes.NVCAModuleName, metav1.GetOptions{})
+		coreBinding, err := bc.clients.K8s.RbacV1().ClusterRoleBindings().Get(ctx, testAgentRoleBase, metav1.GetOptions{})
 		require.NoError(ct, err)
-
-		_, err = bc.clients.K8s.RbacV1().ClusterRoleBindings().Get(ctx, nvcaoptypes.NVCAModuleName, metav1.GetOptions{})
-		require.NoError(ct, err)
+		require.Equal(ct, []rbacv1.Subject{k8sutil.AgentSubject(getSystemNamespace(nb))}, coreBinding.Subjects)
 
 		// NB: none of these should be created but there are no feature flags
 		// in NVCA 2.0 to turn them off. Perhaps later these feature flags will be re-added.

@@ -19,6 +19,7 @@ package operator
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -26,7 +27,9 @@ import (
 	"strconv"
 	"strings"
 
+	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	authenticationv1 "k8s.io/api/authentication/v1"
+	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -159,6 +162,7 @@ const (
 	agentRoleNodeLabels   = "node-labels"
 	agentRoleK8s          = "k8s"
 	agentRoleNVLink       = "nvlink"
+	agentRoleProvisioning = "provisioning"
 	agentRoleRead         = "read"
 	agentRoleMirrorRead   = "mirror-read"
 	agentRoleValidatorRst = "validator-reset"
@@ -166,7 +170,9 @@ const (
 
 // agentClusterRoleBindings are the agent ClusterRoleBindings whose subjects
 // the operator sets.
-var agentClusterRoleBindings = []string{agentRoleCore, agentRoleNodeLabels, agentRoleK8s, agentRoleNVLink}
+var agentClusterRoleBindings = []string{
+	agentRoleCore, agentRoleNodeLabels, agentRoleK8s, agentRoleNVLink, agentRoleProvisioning,
+}
 
 // nvlinkAttribute is the cluster attribute that turns on NVLink-optimized
 // scheduling, which needs the agent's NVLink role.
@@ -194,23 +200,26 @@ func (bc *BackendK8sCache) agentRoleName(suffix string) (string, error) {
 }
 
 // wantedAgentRoles returns, for each agent ClusterRoleBinding, whether the
-// NVCFBackend needs the agent bound to its role.
-func wantedAgentRoles(nb *nvidiaiov1.NVCFBackend) map[string]bool {
+// NVCFBackend needs the agent bound to its role. Provisioning also needs the
+// namespace guard, so guardErr withholds it.
+func wantedAgentRoles(nb *nvidiaiov1.NVCFBackend, guardErr error) map[string]bool {
 	k8s := strings.EqualFold(getBackendType(nb), DefaultBackendTypeK8s)
 	return map[string]bool{
-		agentRoleCore:       true,
-		agentRoleNodeLabels: nb.Spec.ClusterConfig.GPUDiscovery.Static == nil,
-		agentRoleK8s:        k8s,
-		agentRoleNVLink:     k8s && slices.Contains(nb.Spec.ClusterConfig.Attributes, nvlinkAttribute),
+		agentRoleCore:         true,
+		agentRoleNodeLabels:   nb.Spec.ClusterConfig.GPUDiscovery.Static == nil,
+		agentRoleK8s:          k8s,
+		agentRoleNVLink:       k8s && slices.Contains(nb.Spec.ClusterConfig.Attributes, nvlinkAttribute),
+		agentRoleProvisioning: k8s && guardErr == nil,
 	}
 }
 
 // setAgentRoleBindings sets the agent as the only subject of each agent
 // ClusterRoleBinding the NVCFBackend needs, and clears the others. The chart
-// creates the bindings; a missing one is an error.
-func (bc *BackendK8sCache) setAgentRoleBindings(ctx context.Context, nb *nvidiaiov1.NVCFBackend) error {
+// creates the bindings; a missing one is an error. guardErr is the result of
+// verifyNamespaceGuard: any error withholds the provisioning role.
+func (bc *BackendK8sCache) setAgentRoleBindings(ctx context.Context, nb *nvidiaiov1.NVCFBackend, guardErr error) error {
 	agent := k8sutil.AgentSubject(getSystemNamespace(nb))
-	wanted := wantedAgentRoles(nb)
+	wanted := wantedAgentRoles(nb, guardErr)
 	crbs := bc.clients.K8s.RbacV1().ClusterRoleBindings()
 	for _, suffix := range agentClusterRoleBindings {
 		name, err := bc.agentRoleName(suffix)
@@ -310,13 +319,217 @@ func (bc *BackendK8sCache) ensureAgentReadAccess(ctx context.Context, nb *nvidia
 		rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: mirrorRead})
 }
 
-// reconcileAgentRoles binds the agent to the chart's agent roles and grants
-// its read access. The agent ClusterRole the operator creates still grants
-// all of this, so a failure is returned for the caller to log, not to stop
-// the sync.
-func (bc *BackendK8sCache) reconcileAgentRoles(ctx context.Context, nb *nvidiaiov1.NVCFBackend) error {
-	if err := bc.setAgentRoleBindings(ctx, nb); err != nil {
+// NamespaceGuardEnvVar names the environment variable that carries the name
+// of the ValidatingAdmissionPolicy, and its binding, that the operator chart
+// installs to keep the agent inside NVCA-owned namespaces.
+const NamespaceGuardEnvVar = "NVCA_NAMESPACE_GUARD_NAME"
+
+// GuardCapabilitiesAnnotation lists, as a JSON array of exact tokens, what
+// the namespace guard enforces.
+const GuardCapabilitiesAnnotation = "nvca.nvcf.nvidia.io/guard-capabilities"
+
+// AgentBoundaryCapability is the guard capability the agent's provisioning
+// role depends on: the agent's namespace, RoleBinding, and namespaced writes
+// stay inside namespaces NVCA owns.
+const AgentBoundaryCapability = "agent-boundary/v1"
+
+// AgentRBACModelAnnotation marks an agent pod template whose agent gets its
+// namespaced access from nvca-namespaced RoleBindings. The operator removes
+// the agent ClusterRole of earlier releases only once every agent pod runs
+// such a template.
+const (
+	AgentRBACModelAnnotation = "nvca.nvcf.nvidia.io/rbac-model"
+	AgentRBACModelNamespaced = "namespaced"
+)
+
+// legacyAgentRBACName is the ClusterRole and ClusterRoleBinding that earlier
+// releases created for the agent at run time.
+const legacyAgentRBACName = nvcaoptypes.NVCAModuleName
+
+// Event reasons for the namespace guard on the NVCFBackend.
+const (
+	eventReasonAgentBoundaryNotEnforced = "AgentBoundaryNotEnforced"
+	eventReasonLegacyAgentRBACRemoved   = "LegacyAgentRBACRemoved"
+)
+
+// errNamespaceGuardNotConfigured is returned when the operator was started
+// without the name of the namespace guard policy.
+var errNamespaceGuardNotConfigured = errors.New("namespace guard policy name is not configured (" +
+	NamespaceGuardEnvVar + " is empty)")
+
+// verifyNamespaceGuard confirms that the namespace guard policy and its
+// binding exist, deny requests, and enforce AgentBoundaryCapability. The
+// operator binds the agent's provisioning role, which lets it create
+// namespaces and RoleBindings, only while this holds. Any error, including a
+// read the operator is not allowed to make, counts as the guard being absent.
+func (bc *BackendK8sCache) verifyNamespaceGuard(ctx context.Context) error {
+	name := bc.namespaceGuardName
+	if name == "" {
+		name = os.Getenv(NamespaceGuardEnvVar)
+	}
+	if name == "" {
+		return errNamespaceGuardNotConfigured
+	}
+	admission := bc.clients.K8s.AdmissionregistrationV1()
+	policy, err := admission.ValidatingAdmissionPolicies().Get(ctx, name, metav1.GetOptions{})
+	if err != nil {
+		return fmt.Errorf("read ValidatingAdmissionPolicy %s: %w", name, err)
+	}
+	if fp := policy.Spec.FailurePolicy; fp != nil && *fp != admissionregistrationv1.Fail {
+		return fmt.Errorf("ValidatingAdmissionPolicy %s has failurePolicy %s, expected Fail", name, *fp)
+	}
+	if err := requireGuardCapability(policy, AgentBoundaryCapability); err != nil {
 		return err
 	}
-	return bc.ensureAgentReadAccess(ctx, nb)
+	binding, err := admission.ValidatingAdmissionPolicyBindings().Get(ctx, name, metav1.GetOptions{})
+	if err != nil {
+		return fmt.Errorf("read ValidatingAdmissionPolicyBinding %s: %w", name, err)
+	}
+	if binding.Spec.PolicyName != name {
+		return fmt.Errorf("ValidatingAdmissionPolicyBinding %s binds policy %q, expected %q",
+			name, binding.Spec.PolicyName, name)
+	}
+	if !slices.Contains(binding.Spec.ValidationActions, admissionregistrationv1.Deny) {
+		return fmt.Errorf("ValidatingAdmissionPolicyBinding %s does not deny (validationActions %v)",
+			name, binding.Spec.ValidationActions)
+	}
+	return nil
+}
+
+// requireGuardCapability checks that the policy's capabilities annotation, a
+// JSON array of strings, holds want exactly. Other capabilities are allowed,
+// so a newer guard still satisfies an older operator.
+func requireGuardCapability(policy *admissionregistrationv1.ValidatingAdmissionPolicy, want string) error {
+	raw, ok := policy.Annotations[GuardCapabilitiesAnnotation]
+	if !ok {
+		return fmt.Errorf("ValidatingAdmissionPolicy %s has no %s annotation", policy.Name, GuardCapabilitiesAnnotation)
+	}
+	var capabilities []string
+	if err := json.Unmarshal([]byte(raw), &capabilities); err != nil {
+		return fmt.Errorf("ValidatingAdmissionPolicy %s annotation %s is not a JSON list of strings: %w",
+			policy.Name, GuardCapabilitiesAnnotation, err)
+	}
+	if !slices.Contains(capabilities, want) {
+		return fmt.Errorf("ValidatingAdmissionPolicy %s does not enforce %s (capabilities %v)", policy.Name, want, capabilities)
+	}
+	return nil
+}
+
+// agentRolloutSettled reports whether an agent Deployment exists and every
+// one of its pods runs its latest template, and that template is marked as
+// using nvca-namespaced RoleBindings.
+func (bc *BackendK8sCache) agentRolloutSettled(ctx context.Context, systemNS string) (bool, error) {
+	d, err := bc.clients.K8s.AppsV1().Deployments(systemNS).Get(ctx, nvcaoptypes.NVCAModuleName, metav1.GetOptions{})
+	if k8serrors.IsNotFound(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("get agent Deployment %s/%s: %w", systemNS, nvcaoptypes.NVCAModuleName, err)
+	}
+	if d.Spec.Template.Annotations[AgentRBACModelAnnotation] != AgentRBACModelNamespaced {
+		return false, nil
+	}
+	want := int32(1)
+	if d.Spec.Replicas != nil {
+		want = *d.Spec.Replicas
+	}
+	st := d.Status
+	return st.ObservedGeneration >= d.Generation && st.UpdatedReplicas == want &&
+		st.Replicas == st.UpdatedReplicas && st.AvailableReplicas == st.UpdatedReplicas, nil
+}
+
+// removeLegacyAgentRBAC deletes the agent ClusterRole and ClusterRoleBinding
+// that earlier releases created, which grant the agent Secrets, ConfigMaps,
+// impersonation, and workload writes cluster-wide. It waits until every
+// agent pod runs a template that uses nvca-namespaced, then binds the agent
+// to nvca-namespaced in every namespace NVCA marked as a workload namespace,
+// so no namespace loses access, and only then deletes. It reports whether
+// the legacy objects are gone.
+func (bc *BackendK8sCache) removeLegacyAgentRBAC(ctx context.Context, nb *nvidiaiov1.NVCFBackend) (bool, error) {
+	rbac := bc.clients.K8s.RbacV1()
+	_, crErr := rbac.ClusterRoles().Get(ctx, legacyAgentRBACName, metav1.GetOptions{})
+	_, crbErr := rbac.ClusterRoleBindings().Get(ctx, legacyAgentRBACName, metav1.GetOptions{})
+	for _, err := range []error{crErr, crbErr} {
+		if err != nil && !k8serrors.IsNotFound(err) {
+			return false, fmt.Errorf("get legacy agent RBAC %s: %w", legacyAgentRBACName, err)
+		}
+	}
+	if k8serrors.IsNotFound(crErr) && k8serrors.IsNotFound(crbErr) {
+		return true, nil
+	}
+	systemNS := getSystemNamespace(nb)
+	settled, err := bc.agentRolloutSettled(ctx, systemNS)
+	if err != nil || !settled {
+		return false, err
+	}
+	namespaces, err := bc.clients.K8s.CoreV1().Namespaces().List(ctx, metav1.ListOptions{LabelSelector: nvcatypes.WorkloadInstanceTypeLabel})
+	if err != nil {
+		return false, fmt.Errorf("list NVCA workload namespaces: %w", err)
+	}
+	agent := []rbacv1.Subject{k8sutil.AgentSubject(systemNS)}
+	for i := range namespaces.Items {
+		ns := &namespaces.Items[i]
+		if ns.Status.Phase == corev1.NamespaceTerminating || ns.DeletionTimestamp != nil || ns.Name == bc.chartNamespace() {
+			continue
+		}
+		if err := k8sutil.BindNamespacedRole(ctx, bc.clients.K8s, ns.Name, agent); err != nil {
+			return false, fmt.Errorf("bind the agent in workload namespace %s: %w", ns.Name, err)
+		}
+	}
+	if err := rbac.ClusterRoleBindings().Delete(ctx, legacyAgentRBACName, metav1.DeleteOptions{}); err != nil && !k8serrors.IsNotFound(err) {
+		return false, fmt.Errorf("delete legacy agent ClusterRoleBinding %s: %w", legacyAgentRBACName, err)
+	}
+	if err := rbac.ClusterRoles().Delete(ctx, legacyAgentRBACName, metav1.DeleteOptions{}); err != nil && !k8serrors.IsNotFound(err) {
+		return false, fmt.Errorf("delete legacy agent ClusterRole %s: %w", legacyAgentRBACName, err)
+	}
+	bc.recordEvent(nb, corev1.EventTypeNormal, eventReasonLegacyAgentRBACRemoved,
+		"Removed the agent ClusterRole and ClusterRoleBinding %q of an earlier release", legacyAgentRBACName)
+	return true, nil
+}
+
+// reconcileNamespaceGuard keeps the agent's RBAC in step with the namespace
+// guard on every sync, in an order that is safe to retry and to interrupt:
+//
+//  1. Bind the agent to the roles the NVCFBackend needs, and to the
+//     provisioning role only while the guard is enforced.
+//  2. Grant the agent its read access outside the namespaces it owns.
+//  3. Remove the agent role of earlier releases once it is no longer needed.
+//
+// A transient error reading the guard changes nothing and is returned. A
+// guard that is missing or does not enforce AgentBoundaryCapability withholds
+// provisioning and is reported as a Warning event on the NVCFBackend; it does
+// not stop the rest of the sync, so existing functions keep running and other
+// changes still roll out. Failing to remove the earlier role is logged and
+// retried on the next sync.
+func (bc *BackendK8sCache) reconcileNamespaceGuard(ctx context.Context, nb *nvidiaiov1.NVCFBackend) error {
+	log := core.GetLogger(ctx)
+	guardErr := bc.verifyNamespaceGuard(ctx)
+	if guardErr != nil && k8sutil.IsTransientK8sError(guardErr) {
+		return fmt.Errorf("verify namespace guard: %w", guardErr)
+	}
+	if err := bc.setAgentRoleBindings(ctx, nb, guardErr); err != nil {
+		return err
+	}
+	if err := bc.ensureAgentReadAccess(ctx, nb); err != nil {
+		return err
+	}
+	if done, err := bc.removeLegacyAgentRBAC(ctx, nb); err != nil {
+		log.WithError(err).Error("Could not remove the agent ClusterRole of an earlier release; retrying on the next sync")
+	} else if !done {
+		log.Info("Keeping the agent ClusterRole of an earlier release until the agent rollout completes")
+	}
+	if guardErr != nil && strings.EqualFold(getBackendType(nb), DefaultBackendTypeK8s) {
+		log.WithError(guardErr).Error("Namespace guard is not enforced; the agent cannot create function namespaces")
+		bc.recordEvent(nb, corev1.EventTypeWarning, eventReasonAgentBoundaryNotEnforced,
+			"The agent cannot create function namespaces until the namespace guard is in place: %v", guardErr)
+	}
+	return nil
+}
+
+// recordEvent records an event on the NVCFBackend when the operator has an
+// event recorder.
+func (bc *BackendK8sCache) recordEvent(nb *nvidiaiov1.NVCFBackend, eventType, reason, format string, args ...any) {
+	if bc.eventRecorder != nil {
+		bc.eventRecorder.Eventf(nb, eventType, reason, format, args...)
+	}
 }

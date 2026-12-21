@@ -100,12 +100,13 @@ func agentRolesBackend() *nvidiaiov1.NVCFBackend {
 }
 
 // noClusterRoleWrites fails if the operator created or changed a
-// ClusterRole, or created a ClusterRoleBinding, while binding the chart roles.
+// ClusterRole, or created a ClusterRoleBinding. Deleting the agent role of
+// an earlier release is allowed.
 func noClusterRoleWrites(t *testing.T, c *fake.Clientset) {
 	t.Helper()
 	for _, a := range c.Actions() {
 		res := a.GetResource().Resource
-		if res == "clusterroles" && a.GetVerb() != "get" && a.GetVerb() != "list" {
+		if res == "clusterroles" && a.GetVerb() != "get" && a.GetVerb() != "list" && a.GetVerb() != "delete" {
 			t.Errorf("operator wrote a ClusterRole: %s %v", a.GetVerb(), a)
 		}
 		if res == "clusterrolebindings" && a.GetVerb() == "create" {
@@ -123,21 +124,21 @@ func TestSetAgentRoleBindings_BindsTheRolesTheBackendNeeds(t *testing.T) {
 	}{
 		{
 			name:      "kubernetes backend with dynamic GPU discovery",
-			wantBound: []string{agentRoleCore, agentRoleNodeLabels, agentRoleK8s},
+			wantBound: []string{agentRoleCore, agentRoleNodeLabels, agentRoleK8s, agentRoleProvisioning},
 		},
 		{
 			name: "static GPU discovery leaves node labels unbound",
 			mutate: func(nb *nvidiaiov1.NVCFBackend) {
 				nb.Spec.ClusterConfig.GPUDiscovery.Static = &nvidiaiov1.StaticGPUDiscoveryConfig{}
 			},
-			wantBound: []string{agentRoleCore, agentRoleK8s},
+			wantBound: []string{agentRoleCore, agentRoleK8s, agentRoleProvisioning},
 		},
 		{
 			name: "NVLink-optimized attribute binds the NVLink role",
 			mutate: func(nb *nvidiaiov1.NVCFBackend) {
 				nb.Spec.ClusterConfig.Attributes = []string{featureflag.AttrNVLinkOptimized.Key + "=true"}
 			},
-			wantBound: []string{agentRoleCore, agentRoleNodeLabels, agentRoleK8s, agentRoleNVLink},
+			wantBound: []string{agentRoleCore, agentRoleNodeLabels, agentRoleK8s, agentRoleNVLink, agentRoleProvisioning},
 		},
 		{
 			name: "another backend gets no Kubernetes or NVLink role",
@@ -154,7 +155,7 @@ func TestSetAgentRoleBindings_BindsTheRolesTheBackendNeeds(t *testing.T) {
 				tt.mutate(nb)
 			}
 			bc, clientset := newAgentRolesCache()
-			require.NoError(t, bc.setAgentRoleBindings(ctx, nb))
+			require.NoError(t, bc.setAgentRoleBindings(ctx, nb, nil))
 			assert.ElementsMatch(t, tt.wantBound, boundAgentRoles(t, clientset, DefaultNVCASystemNamespace))
 			noClusterRoleWrites(t, clientset)
 		})
@@ -164,17 +165,17 @@ func TestSetAgentRoleBindings_BindsTheRolesTheBackendNeeds(t *testing.T) {
 		nb := agentRolesBackend()
 		nb.Spec.ClusterConfig.SystemNamespace = "custom-system"
 		bc, clientset := newAgentRolesCache()
-		require.NoError(t, bc.setAgentRoleBindings(ctx, nb))
-		assert.ElementsMatch(t, []string{agentRoleCore, agentRoleNodeLabels, agentRoleK8s},
+		require.NoError(t, bc.setAgentRoleBindings(ctx, nb, nil))
+		assert.ElementsMatch(t, []string{agentRoleCore, agentRoleNodeLabels, agentRoleK8s, agentRoleProvisioning},
 			boundAgentRoles(t, clientset, "custom-system"))
 	})
 
 	t.Run("a role no longer needed is unbound", func(t *testing.T) {
 		bc, clientset := newAgentRolesCache()
-		require.NoError(t, bc.setAgentRoleBindings(ctx, agentRolesBackend()))
+		require.NoError(t, bc.setAgentRoleBindings(ctx, agentRolesBackend(), nil))
 		nb := agentRolesBackend()
 		nb.Spec.ClusterConfig.GPUDiscovery.Static = &nvidiaiov1.StaticGPUDiscoveryConfig{}
-		require.NoError(t, bc.setAgentRoleBindings(ctx, nb))
+		require.NoError(t, bc.setAgentRoleBindings(ctx, nb, nil))
 		assert.NotContains(t, boundAgentRoles(t, clientset, DefaultNVCASystemNamespace), agentRoleNodeLabels)
 	})
 
@@ -182,7 +183,7 @@ func TestSetAgentRoleBindings_BindsTheRolesTheBackendNeeds(t *testing.T) {
 		bc, clientset := newAgentRolesCache()
 		require.NoError(t, clientset.RbacV1().ClusterRoleBindings().
 			Delete(ctx, testAgentRoleName(agentRoleK8s), metav1.DeleteOptions{}))
-		err := bc.setAgentRoleBindings(ctx, agentRolesBackend())
+		err := bc.setAgentRoleBindings(ctx, agentRolesBackend(), nil)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), testAgentRoleName(agentRoleK8s))
 		noClusterRoleWrites(t, clientset)
@@ -192,7 +193,7 @@ func TestSetAgentRoleBindings_BindsTheRolesTheBackendNeeds(t *testing.T) {
 		t.Setenv(AgentRoleNameEnvVar, "")
 		bc, clientset := newAgentRolesCache()
 		bc.agentRoleBase = ""
-		require.ErrorIs(t, bc.setAgentRoleBindings(ctx, agentRolesBackend()), errAgentRoleNotConfigured)
+		require.ErrorIs(t, bc.setAgentRoleBindings(ctx, agentRolesBackend(), nil), errAgentRoleNotConfigured)
 		assert.Empty(t, boundAgentRoles(t, clientset, DefaultNVCASystemNamespace))
 	})
 }
@@ -268,13 +269,11 @@ func TestEnsureAgentReadAccess(t *testing.T) {
 
 // TestSyncNVCFBackend_BindsAgentRoles checks that a sync binds the agent to
 // the chart's agent roles and grants its read access, not only a rollout.
+// mockKubeClients holds the chart's agent bindings and the namespace guard.
 func TestSyncNVCFBackend_BindsAgentRoles(t *testing.T) {
 	ctx := newTestContext()
 	clients := mockKubeClients()
 	fakeK8s := clients.K8s.(*fake.Clientset)
-	for _, obj := range chartAgentBindings() {
-		require.NoError(t, fakeK8s.Tracker().Add(obj))
-	}
 	backend := getTestNVCFBackendAllFeatures()
 	backend.Spec.Overrides = nil
 	backend.Spec.ClusterSource = nvcaoptypes.ClusterSourceSelfHosted

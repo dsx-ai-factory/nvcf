@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"reflect"
 	"sort"
 	"strings"
@@ -104,6 +105,7 @@ type BackendK8sCache struct {
 	httpClient           *http.Client
 	operatorNamespace    string
 	systemNamespace      string
+	namespaceGuardName   string // admission policy confining the agent; see verifyNamespaceGuard
 	k8sVersionOverride   string
 	ngcServiceKeyFetcher cmnsecret.TokenFetcher
 	nvcaRunAsUserID      int64
@@ -433,6 +435,7 @@ func (b *BackendK8sCacheBuilder) newCache() *BackendK8sCache {
 		eventRecorder:        eventBroadcaster.NewRecorder(scheme.Scheme, corev1.EventSource{Component: "nvca-operator"}),
 		systemNamespace:      b.systemNamespace,
 		operatorNamespace:    b.operatorNamespace,
+		namespaceGuardName:   os.Getenv(NamespaceGuardEnvVar),
 		ngcServiceKeyFetcher: b.ngcServiceKeyFetcher,
 		k8sVersionOverride:   b.k8sVersionOverride,
 		tracer:               b.tracer,
@@ -1296,15 +1299,11 @@ func (bc *BackendK8sCache) syncNVCFBackend(ctx context.Context, nb *nvidiaiov1.N
 		}
 	}
 
-	// Bind the agent to the chart's agent roles on every sync. The agent
-	// ClusterRole this operator creates still grants the same, so a failure
-	// is logged and retried without stopping the sync.
-	if err := bc.reconcileAgentRoles(ctx, nbMerged); err != nil {
-		if k8sutil.IsTransientK8sError(err) {
-			log.WithError(err).Debug("Could not bind the agent to its chart roles; retrying on the next sync")
-		} else {
-			log.WithError(err).Error("Could not bind the agent to its chart roles; retrying on the next sync")
-		}
+	// Keep the agent's RBAC in step with the namespace guard on every sync,
+	// not only on rollout, so the agent loses namespace provisioning soon
+	// after the guard goes away.
+	if err := bc.reconcileNamespaceGuard(ctx, nbMerged); err != nil {
+		return err
 	}
 
 	// Ensure CRDs always exist, regardless of rollout status.

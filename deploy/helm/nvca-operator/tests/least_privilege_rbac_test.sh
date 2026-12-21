@@ -85,7 +85,14 @@ env_role="$(q 'select(.kind == "Deployment") | .spec.template.spec.containers[] 
 test "${env_role}" = "nvca-operator-helm-nvca-operator-agent" ||
   fail "operator NVCA_AGENT_ROLE_NAME is '${env_role}', expected nvca-operator-helm-nvca-operator-agent"
 agent_bindings="$(q 'select(.kind == "ClusterRoleBinding" and (.metadata.name | test("-agent(-[a-z0-9-]+)?$"))) | .metadata.name' "${manifest}")"
-test "$(wc -l <<<"${agent_bindings}" | tr -d ' ')" = "4" || fail "expected 4 agent ClusterRoleBindings, got: ${agent_bindings}"
+test "$(wc -l <<<"${agent_bindings}" | tr -d ' ')" = "5" || fail "expected 5 agent ClusterRoleBindings, got: ${agent_bindings}"
+env_guard="$(q 'select(.kind == "Deployment") | .spec.template.spec.containers[] | .env[]? | select(.name == "NVCA_NAMESPACE_GUARD_NAME") | .value' "${manifest}")"
+test "${env_guard}" = "${guard}" ||
+  fail "operator NVCA_NAMESPACE_GUARD_NAME is '${env_guard}', expected ${guard}"
+op_rules='select(.kind == "ClusterRole" and .metadata.name == "nvca-operator-helm-nvca-operator") | .rules[]'
+policy_reads="$(q "${op_rules} | select(.resources[] == \"validatingadmissionpolicies\") | (.verbs | join(\",\")) + \"/\" + ((.resourceNames // [\"*\"]) | join(\",\"))" "${manifest}")"
+test "${policy_reads}" = "get/${guard}" ||
+  fail "the operator's access to admission policies is '${policy_reads}', expected get on ${guard} only"
 test -z "$(q 'select(.kind == "ClusterRoleBinding" and (.metadata.name | test("-agent(-[a-z0-9-]+)?$"))) | .subjects // [] | .[] | .name' "${manifest}")" ||
   fail "the chart binds an agent ClusterRole; the operator must set the subjects"
 for role in agent-read agent-mirror-read; do
@@ -108,6 +115,14 @@ for role in $(q 'select(.kind == "ClusterRole" and (.metadata.name | test("-agen
         fail "agent ClusterRole ${role} grants Secret or ConfigMap access"
       ;;
   esac
+  if [[ "${role}" == *-agent-provisioning ]]; then
+    # Provisioning: namespaces, RoleBinding create, and bind on
+    # nvca-namespaced only. The namespace guard confines all three.
+    got="$(q "${rules} | (.resources | join(\",\")) + \":\" + (.verbs | join(\",\")) + \":\" + ((.resourceNames // []) | join(\",\"))" "${manifest}" | sort | tr '\n' ';')"
+    test "${got}" = "clusterroles:bind:nvca-namespaced;namespaces:create,update,patch,delete:;rolebindings:create:;" ||
+      fail "agent provisioning role grants '${got}'"
+    continue
+  fi
   test -z "$(q "${rules} | select(.verbs[] | test(\"^(impersonate|escalate|bind|\\\\*)$\")) | .resources" "${manifest}")" ||
     fail "agent ClusterRole ${role} grants impersonate, escalate, or bind"
   test -z "$(q "${rules} | select(.resources[] | test(\"^(namespaces|pods|pods/exec|pods/attach|deployments|replicasets|statefulsets|daemonsets|jobs|cronjobs|serviceaccounts|serviceaccounts/token|roles|rolebindings)$\")) | select(.verbs[] | test(\"^(create|update|patch|delete|deletecollection|\\\\*)$\")) | .resources" "${manifest}")" ||

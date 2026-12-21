@@ -62,6 +62,12 @@ rules:
   resources: ["clusterroles"]
   resourceNames: [{{ include "nvcaop.namespacedRoleName" . | quote }}]
   verbs: ["bind"]
+# The operator binds the agent's provisioning role only while the namespace
+# guard is in place, so it reads the guard, and nothing else of its kind.
+- apiGroups: ["admissionregistration.k8s.io"]
+  resources: ["validatingadmissionpolicies", "validatingadmissionpolicybindings"]
+  resourceNames: [{{ include "nvcaop.namespaceGuardName" . | quote }}]
+  verbs: ["get"]
 - apiGroups: ["nvca.nvcf.nvidia.io"]
   resources: ["icmsrequests"]
   verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]

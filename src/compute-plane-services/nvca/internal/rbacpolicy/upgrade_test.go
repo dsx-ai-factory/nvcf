@@ -31,6 +31,92 @@ func pod(name string) *corev1.Pod {
 	}
 }
 
+// TestWorkloadsStayInNVCANamespaces covers the agent's workload writes. Its
+// ClusterRoles grant only reads of namespaced workloads; it writes them
+// through nvca-namespaced, which it holds only in namespaces NVCA owns. So
+// a leaked agent token cannot start a pod in another namespace to read that
+// namespace's Secrets, even with the namespace guard removed.
+func TestWorkloadsStayInNVCANamespaces(t *testing.T) {
+	b := newBoundary(t)
+	ctx := b.ctx
+	agent := b.as(agentUser())
+	const fn = "sr-workloads"
+	_, err := agent.CoreV1().Namespaces().Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
+		Name: fn, Labels: map[string]string{witKey: "miniservice"}}}, metav1.CreateOptions{})
+	b.must(err)
+	_, err = agent.RbacV1().RoleBindings(fn).Create(ctx, namespacedBinding(fn, agentSubject()), metav1.CreateOptions{})
+	b.must(err)
+
+	t.Run("agent starts a pod in its function namespace", func(t *testing.T) {
+		waitFor(t, func() error {
+			_, err := agent.CoreV1().Pods(fn).Create(ctx, pod("p"), dryRun())
+			return err
+		})
+	})
+	t.Run("agent may not start a pod in another namespace", func(t *testing.T) {
+		_, err := agent.CoreV1().Pods("kube-system").Create(ctx, pod("p"), dryRun())
+		denied(t, err)
+	})
+	t.Run("agent may not read Secrets in another namespace", func(t *testing.T) {
+		_, err := agent.CoreV1().Secrets("kube-system").List(ctx, metav1.ListOptions{})
+		denied(t, err)
+	})
+	t.Run("agent may not impersonate another account", func(t *testing.T) {
+		review, err := b.admin.AuthorizationV1().SubjectAccessReviews().Create(ctx, impersonateReview("kube-system", "default"), metav1.CreateOptions{})
+		allowed(t, err)
+		if review.Status.Allowed {
+			t.Fatal("the agent may impersonate kube-system/default")
+		}
+		review, err = b.admin.AuthorizationV1().SubjectAccessReviews().Create(ctx, impersonateReview(fn, instanceSA), metav1.CreateOptions{})
+		allowed(t, err)
+		if !review.Status.Allowed {
+			t.Fatalf("the agent may not impersonate its instance account in %s: %s", fn, review.Status.Reason)
+		}
+	})
+	t.Run("removing the guard does not let the agent start a pod elsewhere", func(t *testing.T) {
+		b.must(b.admin.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings().Delete(ctx, guardName, metav1.DeleteOptions{}))
+		_, err := agent.CoreV1().Pods("kube-system").Create(ctx, pod("p"), dryRun())
+		denied(t, err)
+		_, err = agent.CoreV1().Secrets("kube-system").List(ctx, metav1.ListOptions{})
+		denied(t, err)
+	})
+}
+
+// TestMirrorSourceIsReadOnly covers a Secret mirror source namespace other
+// than the operator namespace. The agent reads its Secrets there and nothing
+// more: no writes, no workloads, and no nvca-namespaced binding.
+func TestMirrorSourceIsReadOnly(t *testing.T) {
+	b := newBoundary(t)
+	ctx := b.ctx
+	agent := b.as(agentUser())
+	const source = "team-secrets"
+	_, err := b.admin.CoreV1().Namespaces().Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: source}},
+		metav1.CreateOptions{})
+	b.must(err)
+	_, err = b.admin.RbacV1().RoleBindings(source).Create(ctx,
+		clusterRoleBinding(source, agentRole+"-mirror-read", "ClusterRole", agentSubject()), metav1.CreateOptions{})
+	b.must(err)
+
+	t.Run("agent reads Secrets there", func(t *testing.T) {
+		waitFor(t, func() error {
+			_, err := agent.CoreV1().Secrets(source).List(ctx, metav1.ListOptions{})
+			return err
+		})
+	})
+	t.Run("agent may not write Secrets there", func(t *testing.T) {
+		_, err := agent.CoreV1().Secrets(source).Create(ctx, secret("s"), dryRun())
+		denied(t, err)
+	})
+	t.Run("agent may not start a workload there", func(t *testing.T) {
+		_, err := agent.CoreV1().Pods(source).Create(ctx, pod("p"), dryRun())
+		denied(t, err)
+	})
+	t.Run("agent may not bind itself there", func(t *testing.T) {
+		_, err := agent.RbacV1().RoleBindings(source).Create(ctx, namespacedBinding(source, agentSubject()), dryRun())
+		deniedByGuard(t, err)
+	})
+}
+
 // TestUpgradeWindow covers an agent whose cluster-wide role grants
 // everything, as a role edited by hand or one from another release might.
 // The guard keeps the agent's writes inside namespaces NVCA marked, because
@@ -93,13 +179,14 @@ func TestCustomSystemNamespace(t *testing.T) {
 		_, err := operator.RbacV1().RoleBindings(custom).Create(ctx,
 			namespacedBinding(custom, customAgent, operatorSubject()), metav1.CreateOptions{})
 		allowed(t, err)
-		// The operator binds the custom agent to its cluster-wide role.
-		_, err = b.admin.RbacV1().ClusterRoleBindings().Create(ctx, &rbacv1.ClusterRoleBinding{
-			ObjectMeta: metav1.ObjectMeta{Name: "nvca-custom"},
-			RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: legacyRole},
-			Subjects:   []rbacv1.Subject{customAgent},
-		}, metav1.CreateOptions{})
-		allowed(t, err)
+		// The operator binds the custom agent to its chart ClusterRoles.
+		for _, suffix := range []string{"", "-k8s", "-provisioning"} {
+			crb, err := b.admin.RbacV1().ClusterRoleBindings().Get(ctx, agentRole+suffix, metav1.GetOptions{})
+			allowed(t, err)
+			crb.Subjects = []rbacv1.Subject{customAgent}
+			_, err = operator.RbacV1().ClusterRoleBindings().Update(ctx, crb, metav1.UpdateOptions{})
+			allowed(t, err)
+		}
 	})
 	agent := b.as(saUser(custom, "nvca"))
 	t.Run("agent writes in its custom system namespace", func(t *testing.T) {
@@ -177,12 +264,15 @@ func TestModelCacheNamespaceByName(t *testing.T) {
 	b.must(err)
 
 	t.Run("agent binds itself before marking it", func(t *testing.T) {
-		_, err := agent.RbacV1().RoleBindings(modelCacheNS).Create(ctx, namespacedBinding(modelCacheNS, agentSubject()), dryRun())
+		_, err := agent.RbacV1().RoleBindings(modelCacheNS).Create(ctx, namespacedBinding(modelCacheNS, agentSubject()),
+			metav1.CreateOptions{})
 		allowed(t, err)
 	})
 	t.Run("agent starts a writer pod before marking it", func(t *testing.T) {
-		_, err := agent.CoreV1().Pods(modelCacheNS).Create(ctx, pod("writer"), dryRun())
-		allowed(t, err)
+		waitFor(t, func() error {
+			_, err := agent.CoreV1().Pods(modelCacheNS).Create(ctx, pod("writer"), dryRun())
+			return err
+		})
 	})
 	t.Run("agent marks it", func(t *testing.T) {
 		allowed(t, patchLabels(b, agent, modelCacheNS, map[string]string{witKey: "miniservice"}))

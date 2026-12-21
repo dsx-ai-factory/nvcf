@@ -34,7 +34,7 @@ A `values.schema.json` is included in the chart and validates the supplied value
 
 ## Prerequisites
 
-- Kubernetes cluster
+- Kubernetes 1.30 or newer for function deployment. The agent creates function namespaces only while the namespace guard, a ValidatingAdmissionPolicy (generally available from 1.30), is in place.
 - Helm 3.x
 - `kubectl`
 - A reachable NVCF control plane
@@ -98,14 +98,21 @@ the bindings the NVCFBackend needs and clears the others:
 - `<release>-agent-node-labels`: with dynamic GPU discovery.
 - `<release>-agent-k8s`: for the Kubernetes backend. It includes the extra types the agent config allows.
 - `<release>-agent-nvlink`: for the Kubernetes backend with the NVLink-optimized attribute.
+- `<release>-agent-provisioning`: for the Kubernetes backend while the namespace guard is in place. It lets the agent create function namespaces and bind `nvca-namespaced` in them.
 
 The operator also grants the agent read access to Secrets and ConfigMaps in
 the operator namespace, read access to Secrets in a separate Secret mirror
 source, and delete of the cluster validator reset ConfigMap, each with one
 RoleBinding.
 
-These roles grant nothing beyond the agent ClusterRole `nvca` the operator
-creates at run time, which is still bound.
+### Upgrades
+
+An upgrade from a release that created the agent ClusterRole `nvca` at run
+time keeps that role until every agent pod runs the new release. The operator
+then binds the agent to `nvca-namespaced` in every namespace NVCA marked, and
+only then deletes the `nvca` ClusterRole and ClusterRoleBinding, recording a
+`LegacyAgentRBACRemoved` event on the NVCFBackend. Until then the guard keeps
+the agent's writes inside NVCA's namespaces.
 
 ## Namespace guard
 
@@ -130,8 +137,13 @@ mark a system or requests namespace created before NVCA, except the namespaces
 Kubernetes reserves.
 
 The policy's `nvca.nvcf.nvidia.io/guard-capabilities` annotation lists what it
-enforces. On an API server without the policy API the chart skips the guard,
-and NVCA runs as before. `helm template` renders the guard only when given
+enforces. The operator checks the policy, its binding, and the
+`agent-boundary/v1` capability on every sync. While any is missing it unbinds
+the agent's provisioning role and records an `AgentBoundaryNotEnforced`
+Warning event on the NVCFBackend. The agent keeps running functions in the
+namespaces it is already bound in, but cannot create new function namespaces
+until the guard is back. On an API server without the policy API the chart skips the guard,
+so new function deployments fail there. `helm template` renders the guard only when given
 `--api-versions admissionregistration.k8s.io/v1/ValidatingAdmissionPolicy`.
 
 ## Notes
