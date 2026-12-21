@@ -1343,12 +1343,12 @@ and add `error_type` only as listed:
 - `nvcf_vanity_gateway_upstream_response_complete_seconds` ends at the end of
   the body. `error_type` is `aborted` or `read_error` when the body was closed
   before EOF.
-- `nvcf_vanity_gateway_upstream_first_event_seconds` covers
-  `text/event-stream` responses only. It ends at the first line that starts
-  with `data:`, so comment lines such as `: ping` do not count. A stream that
-  ends before a data line is still recorded, with `error_type` `canceled` when
-  the caller went away, `timeout` when the request deadline passed, or
-  `no_data` otherwise.
+- `nvcf_vanity_gateway_upstream_first_event_seconds` covers uncompressed
+  `text/event-stream` responses only. It ends when the first line that starts
+  with `data:` is complete, so comment lines such as `: ping` do not count. A
+  stream that ends before one is still recorded, with `error_type` `canceled`
+  when the caller went away, `timeout` when the request deadline passed,
+  `read_error` when the upstream body failed, or `no_data` otherwise.
 
 ### Request duration boundaries
 
