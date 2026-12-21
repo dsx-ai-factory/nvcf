@@ -639,16 +639,19 @@ func TestFirstEventRecordedAtFirstDataLine(t *testing.T) {
 
 func TestFirstEventTagsStreamsEndedBeforeData(t *testing.T) {
 	for _, tc := range []struct {
-		name      string
-		body      io.Reader
-		cancel    bool
-		deadline  bool
-		wantError string
+		name       string
+		body       io.Reader
+		cancel     bool
+		deadline   bool
+		closeEarly bool
+		wantError  string
 	}{
 		{name: "caller canceled after a partial data line", body: strings.NewReader("data: {"), cancel: true, wantError: "canceled"},
+		{name: "data line read after the caller canceled", body: strings.NewReader("data: {}\n\n"), cancel: true, wantError: "canceled"},
 		{name: "deadline", body: strings.NewReader(": ping\n\n"), deadline: true, wantError: "timeout"},
 		{name: "read error", body: io.MultiReader(strings.NewReader(": ping\n\n"), iotest.ErrReader(io.ErrUnexpectedEOF)), wantError: "read_error"},
 		{name: "ended with only pings", body: strings.NewReader(": ping\n\n"), wantError: "no_data"},
+		{name: "closed before the end", body: strings.NewReader(": ping\n\n"), closeEarly: true, wantError: "aborted"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			reader := useTestMeterProvider(t)
@@ -665,7 +668,13 @@ func TestFirstEventTagsStreamsEndedBeforeData(t *testing.T) {
 			if tc.cancel {
 				cancel()
 			}
-			_, _ = io.ReadAll(resp.Body)
+			if !tc.closeEarly {
+				_, _ = io.ReadAll(resp.Body)
+				// Recorded when the body ended, so a later cancel or a slow
+				// Close cannot change it.
+				require.Len(t, histogramPoints(t, reader, firstEventMetricName), 1)
+				cancel()
+			}
 			require.NoError(t, resp.Body.Close())
 
 			points := histogramPoints(t, reader, firstEventMetricName)

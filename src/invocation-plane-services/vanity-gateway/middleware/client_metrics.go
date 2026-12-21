@@ -50,7 +50,7 @@ const (
 	responseCompleteMetricName  = "nvcf_vanity_gateway_upstream_response_complete"
 	responseCompleteDescription = "Time from sending the upstream request to the end of the response body. error.type is set to aborted or read_error when the body was closed before EOF."
 	firstEventMetricName        = "nvcf_vanity_gateway_upstream_first_event"
-	firstEventDescription       = "Time from sending the upstream request to the first data line of a text/event-stream response. error.type is set to canceled, timeout, read_error or no_data when the stream ended before one."
+	firstEventDescription       = "Time from sending the upstream request to the first data line of a text/event-stream response. error.type is set to canceled, timeout, read_error, aborted or no_data when the stream ended before one."
 )
 
 type callKindContextKey struct{}
@@ -182,13 +182,10 @@ func isEventStream(h http.Header) bool {
 	return mediaType == "text/event-stream"
 }
 
-// firstEventErrorType labels a stream that ended before its first data line.
-// A caller that went away or a passed deadline also fails the upstream read,
-// so the request context decides first.
+// firstEventErrorType labels a first event observation. The request context
+// decides first: a caller that went away or a passed deadline also fails the
+// upstream read, and a data line read after that never reached the caller.
 func firstEventErrorType(ctx context.Context, errorType string) string {
-	if errorType == "" {
-		return ""
-	}
 	switch err := ctx.Err(); {
 	case errors.Is(err, context.Canceled):
 		return "canceled"
@@ -245,8 +242,9 @@ const (
 // completeErrorAborted otherwise (for example the client went away).
 //
 // firstEvent, when set, is called once: with no error type when the first
-// server-sent event data line is read, or when the body ends first, tagged
-// completeErrorReadError if a read failed or firstEventErrorNoData otherwise.
+// server-sent event data line is read, or when the body ends first, at that
+// moment: firstEventErrorNoData on EOF, completeErrorReadError on a failed
+// read, or completeErrorAborted on Close.
 type completeTimingBody struct {
 	io.ReadCloser
 	once       sync.Once
@@ -261,21 +259,22 @@ type completeTimingBody struct {
 func (b *completeTimingBody) Read(p []byte) (int, error) {
 	n, err := b.ReadCloser.Read(p)
 	if b.firstEvent != nil && b.sse.scan(p[:n]) {
-		b.firstEventOnce.Do(func() { b.firstEvent("") })
+		b.recordFirstEvent("")
 	}
 	switch {
 	case err == io.EOF:
-		b.endFirstEvent()
+		b.recordFirstEvent(firstEventErrorNoData)
 		b.once.Do(func() { b.record("") })
 	case err != nil:
 		b.readFailed.Store(true)
+		b.recordFirstEvent(completeErrorReadError)
 	}
 	return n, err
 }
 
 func (b *completeTimingBody) Close() error {
 	err := b.ReadCloser.Close()
-	b.endFirstEvent()
+	b.recordFirstEvent(completeErrorAborted)
 	b.once.Do(func() {
 		if b.readFailed.Load() {
 			b.record(completeErrorReadError)
@@ -286,18 +285,10 @@ func (b *completeTimingBody) Close() error {
 	return err
 }
 
-// endFirstEvent records a stream that ended before its first data line.
-func (b *completeTimingBody) endFirstEvent() {
-	if b.firstEvent == nil {
-		return
+func (b *completeTimingBody) recordFirstEvent(errorType string) {
+	if b.firstEvent != nil {
+		b.firstEventOnce.Do(func() { b.firstEvent(errorType) })
 	}
-	b.firstEventOnce.Do(func() {
-		if b.readFailed.Load() {
-			b.firstEvent(completeErrorReadError)
-		} else {
-			b.firstEvent(firstEventErrorNoData)
-		}
-	})
 }
 
 // completeAttributes mirrors the labels otelhttp v0.65.0 puts on

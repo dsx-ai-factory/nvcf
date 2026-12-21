@@ -1348,7 +1348,8 @@ and add `error_type` only as listed:
   with `data:` is complete, so comment lines such as `: ping` do not count. A
   stream that ends before one is still recorded, with `error_type` `canceled`
   when the caller went away, `timeout` when the request deadline passed,
-  `read_error` when the upstream body failed, or `no_data` otherwise.
+  `read_error` when the upstream body failed, `aborted` when the gateway
+  closed it early, or `no_data` when the upstream ended it.
 
 ### Request duration boundaries
 
