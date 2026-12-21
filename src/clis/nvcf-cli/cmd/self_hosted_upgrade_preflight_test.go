@@ -22,6 +22,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -30,6 +31,7 @@ import (
 	"testing"
 
 	"nvcf-cli/internal/selfhosted/upgradepreflight/report"
+	"nvcf-cli/internal/selfhosted/upgradepreflight/secretinput"
 )
 
 func TestUpgradePreflightTargets(t *testing.T) {
@@ -139,7 +141,10 @@ checks:
 		if err := json.Unmarshal([]byte(line), &event); err != nil || event["status"] != "unknown" {
 			t.Fatal(line)
 		}
-		if i < 3 && (event["passed"] != false || event["severity"] != "error") || i == 3 && (event["success"] != false || event["unknownCount"] != float64(3)) {
+		if i < 3 && (event["passed"] != false || event["severity"] != "error") {
+			t.Fatal(line)
+		}
+		if i == 3 && (event["success"] != false || event["verdict"] != "unknown" || event["unknownCount"] != float64(3)) {
 			t.Fatal(line)
 		}
 	}
@@ -326,14 +331,45 @@ users: [{name: fixture, user: {}}]
 }
 
 func TestUpgradePreflightPassword(t *testing.T) {
-	opts := preflightOptions{passwordStdin: true}
-	p, _, err := opts.password(strings.NewReader("first line\nsecond\n"))
-	if err != nil || string(p) != "first line" {
-		t.Fatal("stdin line")
+	saved := selfHostedNonInter
+	t.Cleanup(func() { selfHostedNonInter = saved })
+	terminal, err := os.Open(os.DevNull)
+	if err != nil {
+		t.Fatal(err)
 	}
-	p, note, err := opts.password(strings.NewReader("\n"))
-	if err != nil || len(p) != 0 || note == "" {
-		t.Fatal("empty stdin")
+	defer func() { _ = terminal.Close() }()
+	const note = "no Cassandra password supplied; use --cassandra-password-stdin"
+	for _, tc := range []struct {
+		name           string
+		in             io.Reader
+		passwordStdin  bool
+		nonInteractive bool
+		wantPrompt     bool
+		wantPassword   string
+		wantNote       string
+		wantError      string
+	}{
+		{name: "first stdin line", in: strings.NewReader("first line\nsecond\n"), passwordStdin: true, nonInteractive: true, wantPassword: "first line"},
+		{name: "empty stdin", in: strings.NewReader("\n"), passwordStdin: true, wantNote: note},
+		{name: "terminal stdin", in: terminal, passwordStdin: true, wantError: "--cassandra-password-stdin requires non-terminal input"},
+		{name: "non-interactive", in: terminal, nonInteractive: true, wantNote: note},
+		{name: "no controlling terminal", in: strings.NewReader("ignored\n"), wantPrompt: true, wantNote: note},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			selfHostedNonInter = tc.nonInteractive
+			o := preflightOptions{passwordStdin: tc.passwordStdin}
+			prompted := false
+			p, gotNote, err := o.password(tc.in, func(f *os.File) bool { return f == terminal }, func(string) ([]byte, error) {
+				prompted = true
+				return nil, secretinput.ErrNoTerminal
+			})
+			if (err != nil) != (tc.wantError != "") || (err != nil && err.Error() != tc.wantError) {
+				t.Fatalf("password error = %v, want %q", err, tc.wantError)
+			}
+			if prompted != tc.wantPrompt || string(p) != tc.wantPassword || gotNote != tc.wantNote {
+				t.Errorf("unexpected password result: prompted=%t, note=%q", prompted, gotNote)
+			}
+		})
 	}
 }
 

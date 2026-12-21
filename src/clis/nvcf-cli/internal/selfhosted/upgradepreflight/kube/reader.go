@@ -221,13 +221,6 @@ func (c *client) Bao(p Pod, addr string) ([]byte, error) {
 
 var identifier = regexp.MustCompile("^[a-z][a-z0-9_]*$")
 
-const readLedger = `umask 077
-d=$(mktemp -d); trap 'rm -rf "$d"' EXIT
-IFS= read -r p
-printf '[auth_provider]\nmodule = cassandra.auth\nclassname = PlainTextAuthProvider\n' > "$d/cqlshrc"
-printf '[PlainTextAuthProvider]\nusername = %s\npassword = %s\n' "$2" "$p" > "$d/credentials"
-cqlsh --cqlshrc="$d/cqlshrc" --credentials="$d/credentials" --no-color -e "$1"`
-
 func (c *client) Ledger(p Pod, table, user string, password []byte) ([]byte, error) {
 	if !identifier.MatchString(user) || len(password) == 0 || bytes.ContainsAny(password, "\r\n\x00") {
 		return nil, errors.New("invalid Cassandra login input")
@@ -241,7 +234,10 @@ func (c *client) Ledger(p Pod, table, user string, password []byte) ([]byte, err
 	}
 	input := append(bytes.Clone(password), '\n')
 	defer clear(input)
-	return c.exec(p, input, "sh", "-ec", readLedger, "sh", query, user)
+	// Ignore pod-local login files. Without a TTY, cqlsh reads the password
+	// from stdin. An interrupted exec cannot leave a credentials file behind.
+	return c.exec(p, input, "cqlsh", "--cqlshrc=/dev/null", "--credentials=/dev/null",
+		"--username", user, "--no-color", "-e", query)
 }
 
 var loginRejected = regexp.MustCompile("(?i)bad credentials|AuthenticationFailed")

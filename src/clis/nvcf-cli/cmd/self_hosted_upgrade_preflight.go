@@ -211,20 +211,20 @@ func (o preflightOptions) inputs(debug func(string, ...any)) (*pf.Env, *report.R
 	return e, rep, nil
 }
 
-func (o preflightOptions) password(in io.Reader) ([]byte, string, error) {
+func (o preflightOptions) password(in io.Reader, isTerminal func(*os.File) bool, prompt func(string) ([]byte, error)) ([]byte, string, error) {
 	const note = "no Cassandra password supplied; use --cassandra-password-stdin"
 	var p []byte
 	var err error
 	switch {
 	case o.passwordStdin:
-		if f, ok := in.(*os.File); ok && secretinput.IsTerminal(f) {
+		if f, ok := in.(*os.File); ok && isTerminal(f) {
 			return nil, "", errors.New("--cassandra-password-stdin requires non-terminal input")
 		}
 		p, err = secretinput.Line(in)
 	case selfHostedNonInter:
 		return nil, note, nil
 	default:
-		p, err = secretinput.Prompt("Cassandra administrator password (Enter skips ledger check): ")
+		p, err = prompt("Cassandra administrator password (Enter skips ledger check): ")
 		if errors.Is(err, secretinput.ErrNoTerminal) {
 			return nil, note, nil
 		}
@@ -265,7 +265,7 @@ func (o *preflightOptions) run(c *cobra.Command, _ []string) error {
 	rep.StartedAt = time.Now().UTC()
 	if e.SelectRules(ctx, rep) && ctx.Err() == nil {
 		if _, ok := e.Rules.Checks["migration-ledger-clean"]; ok {
-			e.CassandraPassword, e.CassandraPasswordNote, err = o.password(c.InOrStdin())
+			e.CassandraPassword, e.CassandraPasswordNote, err = o.password(c.InOrStdin(), secretinput.IsTerminal, secretinput.Prompt)
 			if err != nil {
 				return err
 			}

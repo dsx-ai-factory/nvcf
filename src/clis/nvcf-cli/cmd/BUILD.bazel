@@ -175,6 +175,7 @@ go_test(
         "//src/clis/nvcf-cli/internal/selfhosted/status",
         "//src/clis/nvcf-cli/internal/selfhosted/teardown",
         "//src/clis/nvcf-cli/internal/selfhosted/upgradepreflight/report",
+        "//src/clis/nvcf-cli/internal/selfhosted/upgradepreflight/secretinput",
         "//src/clis/nvcf-cli/internal/state",
         "//src/clis/nvcf-cli/internal/trustbundle",
         "@com_github_masterminds_semver_v3//:semver",

@@ -45,8 +45,9 @@ func TestReadBoundary(t *testing.T) {
 			q := r.URL.Query()
 			cmd := q["command"]
 			commands = append(commands, cmd)
-			if q.Get("stdin") == "true" != (len(cmd) > 0 && cmd[0] == "sh") || strings.Contains(r.URL.RawQuery, "synthetic-password") {
-				t.Error("unexpected stdin or credential in URL")
+			wantStdin := len(cmd) > 0 && cmd[0] == "cqlsh"
+			if (q.Get("stdin") == "true") != wantStdin || q.Get("tty") == "true" || strings.Contains(r.URL.RawQuery, "synthetic-password") {
+				t.Error("unexpected stdin, TTY or credential in URL")
 			}
 			http.Error(w, "stop before protocol upgrade", http.StatusBadRequest)
 			return
@@ -103,8 +104,10 @@ users: [{name: test, user: {}}]
 		{"nodetool", "status"},
 		{"nodetool", "listsnapshots"},
 		{"bao", "status", "-format=json", "-address=http://127.0.0.1:8200"},
-		{"sh", "-ec", readLedger, "sh", "SELECT table_name FROM system_schema.tables WHERE keyspace_name = 'schema_migrations';", "cassandra"},
-		{"sh", "-ec", readLedger, "sh", "SELECT version, dirty FROM schema_migrations.app;", "cassandra"},
+		{"cqlsh", "--cqlshrc=/dev/null", "--credentials=/dev/null", "--username", "cassandra", "--no-color", "-e",
+			"SELECT table_name FROM system_schema.tables WHERE keyspace_name = 'schema_migrations';"},
+		{"cqlsh", "--cqlshrc=/dev/null", "--credentials=/dev/null", "--username", "cassandra", "--no-color", "-e",
+			"SELECT version, dirty FROM schema_migrations.app;"},
 	}
 	if !reflect.DeepEqual(commands, expected) {
 		t.Errorf("unexpected pod read commands: %v", commands)

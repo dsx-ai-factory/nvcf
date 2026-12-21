@@ -188,10 +188,10 @@ type Final struct {
 	Duration              time.Duration
 	DroppedProgressEvents int // count of phase_progress events dropped under load
 
-	// Check-mode terminal fields (M+8.11, REQ-19): set by `nvcf self-hosted check`
-	// to surface the verdict + tally. Zero values for other modes (omit on wire).
-	// FailedCount counts blocking failures only; WarningCount the other misses.
-	Verdict      string // "ok" | "warnings" | "failed" | "timeout"
+	// Self-hosted check and upgrade preflight report a verdict and counts.
+	// Only upgrade preflight emits "unknown" when evidence is incomplete
+	// and no check failed. FailedCount counts blocking failures only.
+	Verdict      string // "ok" | "warnings" | "failed" | "timeout" | "unknown"
 	TotalChecks  int
 	PassedCount  int
 	FailedCount  int

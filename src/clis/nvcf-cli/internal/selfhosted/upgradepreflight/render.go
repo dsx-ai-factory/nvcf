@@ -146,8 +146,9 @@ func collectImages(dir string, pods map[imageUse]bool, handed map[string]bool, s
 			}
 			var doc any
 			if err := node.Decode(&doc); err != nil {
-				// Some charts repeat an identical field. Retry only that
-				// document and let YAML reject any conflicting definitions.
+				// nvcf-unbound 0.7.19 repeats name: dns-logger in the
+				// StatefulSet. Remove this retry when no supported chart
+				// repeats a field. Conflicting values must still fail.
 				collapseRepeatedFields(&node)
 				doc = nil
 				if err := node.Decode(&doc); err != nil {
