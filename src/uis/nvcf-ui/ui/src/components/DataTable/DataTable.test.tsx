@@ -196,6 +196,9 @@ describe("DataTable", () => {
 				expect(screen.getByText("No columns selected")).toBeInTheDocument();
 			});
 			expect(screen.queryByRole("table")).not.toBeInTheDocument();
+			expect(
+				screen.queryByRole("navigation", { name: "Pagination" }),
+			).not.toBeInTheDocument();
 
 			await user.click(
 				screen.getByRole("button", { name: /Show all columns/ }),
@@ -204,6 +207,9 @@ describe("DataTable", () => {
 			await waitFor(() => {
 				expect(screen.getByRole("table")).toBeInTheDocument();
 			});
+			expect(
+				screen.getByRole("navigation", { name: "Pagination" }),
+			).toBeInTheDocument();
 			for (const label of columnLabels) {
 				expect(
 					screen.getByRole("columnheader", { name: new RegExp(label) }),
