@@ -794,3 +794,76 @@ template:
       {{ .Values.nodeSelector.key }}: {{ .Values.nodeSelector.value }}
     {{- end }}
 {{- end }}
+
+{{/*
+Name of the admission policy and binding that keep the operator and agent
+inside the namespaces NVCA owns.
+*/}}
+{{- define "nvcaop.namespaceGuardName" -}}
+{{- printf "%s-namespace-guard" (include "nvcaop.fullname" .) | trunc 63 | trimSuffix "-" -}}
+{{- end -}}
+
+{{/*
+Namespace of the agent ServiceAccount. The bundled secret mirror writes to the
+same fixed namespace.
+*/}}
+{{- define "nvcaop.agentNamespace" -}}
+nvca-system
+{{- end -}}
+
+{{/*
+Name of the ClusterRole the agent and operator are bound to, one RoleBinding
+per NVCA-owned namespace. It is never bound cluster-wide.
+*/}}
+{{- define "nvcaop.namespacedRoleName" -}}
+nvca-namespaced
+{{- end -}}
+
+{{/*
+Name of an agent ClusterRole and its ClusterRoleBinding. The argument is a
+list of the root context and a suffix; an empty suffix names the core role.
+The release name part is cut to 40 characters so that every suffix fits in
+63 characters and the operator can append suffixes to the core name.
+*/}}
+{{- define "nvcaop.agentRoleName" -}}
+{{- $root := index . 0 -}}
+{{- $suffix := index . 1 -}}
+{{- $base := printf "%s-agent" (include "nvcaop.fullname" $root | trunc 40 | trimSuffix "-") -}}
+{{- if $suffix -}}{{- $base = printf "%s-%s" $base $suffix -}}{{- end -}}
+{{- $base -}}
+{{- end -}}
+
+{{/*
+Kubernetes username of the operator ServiceAccount.
+*/}}
+{{- define "nvcaop.operatorUsername" -}}
+{{- printf "system:serviceaccount:%s:%s" .Release.Namespace (include "nvcaop.serviceAccountName" .) -}}
+{{- end -}}
+
+{{/*
+The requests namespace, which may be a namespace the user created before
+installing NVCA.
+*/}}
+{{- define "nvcaop.requestsNamespace" -}}
+{{- $effective := include "nvcaop.effectiveAgentConfig" . | fromYaml | default dict -}}
+{{- $agent := get $effective "agent" | default dict -}}
+{{- get $agent "requestsNamespace" | default "nvcf-backend" -}}
+{{- end -}}
+
+{{/*
+CEL for "these namespace labels mark an NVCA system namespace": the app labels
+the operator puts on the agent's system namespace, and no workload-type
+label. The agent puts the workload-type label on every namespace it creates,
+and the namespace guard lets only the operator add these labels to a
+namespace that exists. The argument is the CEL expression for the label map.
+*/}}
+{{- define "nvcaop.guardSystemMarked" -}}
+(!('nvca.nvcf.nvidia.io/workload-instance-type' in {{ . }}) && 'app.kubernetes.io/managed-by' in {{ . }} && {{ . }}['app.kubernetes.io/managed-by'] == 'nvca-operator' && 'app.kubernetes.io/name' in {{ . }} && {{ . }}['app.kubernetes.io/name'] == 'nvca' && 'app.kubernetes.io/instance' in {{ . }} && {{ . }}['app.kubernetes.io/instance'] == 'nvca')
+{{- end -}}
+
+{{/*
+The namespace the agent creates for model cache initialization.
+*/}}
+{{- define "nvcaop.modelCacheNamespace" -}}
+nvca-modelcache-init
+{{- end -}}

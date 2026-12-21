@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"reflect"
 	"sort"
 	"strings"
@@ -103,6 +104,7 @@ type BackendK8sCache struct {
 	httpClient           *http.Client
 	operatorNamespace    string
 	systemNamespace      string
+	namespaceGuardName   string // admission policy confining the operator and agent; see verifyNamespaceGuard
 	k8sVersionOverride   string
 	ngcServiceKeyFetcher cmnsecret.TokenFetcher
 	nvcaRunAsUserID      int64
@@ -188,6 +190,9 @@ type BackendK8sCache struct {
 	legacyFirstClassConfigWarningMu              sync.Mutex
 	legacyFirstClassConfigWarningResourceVersion string
 	legacyFirstClassConfigWarningSeen            bool
+
+	// agentRoleBase overrides the environment in tests; see agentRoleName.
+	agentRoleBase string
 }
 
 // BackendK8sCacheBuilder builds Backendk8sCache and start related K8s
@@ -429,6 +434,7 @@ func (b *BackendK8sCacheBuilder) newCache() *BackendK8sCache {
 		eventRecorder:        eventBroadcaster.NewRecorder(scheme.Scheme, corev1.EventSource{Component: "nvca-operator"}),
 		systemNamespace:      b.systemNamespace,
 		operatorNamespace:    b.operatorNamespace,
+		namespaceGuardName:   os.Getenv(NamespaceGuardEnvVar),
 		ngcServiceKeyFetcher: b.ngcServiceKeyFetcher,
 		k8sVersionOverride:   b.k8sVersionOverride,
 		tracer:               b.tracer,
@@ -1281,6 +1287,12 @@ func (bc *BackendK8sCache) syncNVCFBackend(ctx context.Context, nb *nvidiaiov1.N
 		nbMerged.Spec.ClusterSource = bc.clusterSource
 	}
 
+	// Re-check the namespace guard on every sync, not only on rollout, so
+	// the agent loses namespace provisioning soon after the guard goes away.
+	if err := bc.reconcileNamespaceGuard(ctx, nbMerged); err != nil {
+		return err
+	}
+
 	// Ensure CRDs always exist, regardless of rollout status.
 	// CRDs are foundational infrastructure and must be present before any rollout.
 	err = bc.setupCRDs(ctx)
@@ -1326,6 +1338,14 @@ func (bc *BackendK8sCache) syncNVCFBackend(ctx context.Context, nb *nvidiaiov1.N
 
 	// Always check if additional image pull secrets have changed (handles additions, removals, and changes)
 	nvcaRolloutChecks = append(nvcaRolloutChecks, hasAdditionalImagePullSecretsChanged(ctx, bc.additionalImagePullSecrets, nbMerged.Status))
+
+	// The rollout checks read the agent's ConfigMap and Secrets in its system
+	// namespace, which the operator may read only through its RoleBinding
+	// there. On a first install the namespace does not exist yet and
+	// setupSystemNamespace binds it after creating it.
+	if err := bc.ensureExistingNamespaceAccess(ctx, nbMerged, getSystemNamespace(nbMerged)); err != nil {
+		return err
+	}
 
 	desiredAgentConfigCM, err := bc.newAgentConfigConfigMap(ctx, nbMerged)
 	if err != nil {
