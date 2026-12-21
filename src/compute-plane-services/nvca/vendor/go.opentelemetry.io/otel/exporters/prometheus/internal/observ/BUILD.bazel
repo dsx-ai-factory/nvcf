@@ -2,9 +2,7 @@ load("@rules_go//go:def.bzl", "go_library")
 
 go_library(
     name = "observ",
-    srcs = [
-        "instrumentation.go",
-    ],
+    srcs = ["instrumentation.go"],
     importmap = "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/vendor/go.opentelemetry.io/otel/exporters/prometheus/internal/observ",
     importpath = "go.opentelemetry.io/otel/exporters/prometheus/internal/observ",
     visibility = ["//visibility:public"],
