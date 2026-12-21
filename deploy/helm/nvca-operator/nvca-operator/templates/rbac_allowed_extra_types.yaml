@@ -15,8 +15,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-{{- $mc := $effectiveConfig }}
-{{- if and $mc.cluster ($mc.cluster.validationPolicy).allowedExtraKubernetesTypes }}
+{{- $extraTypes := include "nvcaop.agentExtraTypes" . | fromYamlArray }}
+{{- if $extraTypes }}
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
@@ -24,7 +24,7 @@ metadata:
   labels:
     {{- include "nvcaop.labels" . | nindent 4 }}
 rules:
-{{- range $i, $kt := $mc.cluster.validationPolicy.allowedExtraKubernetesTypes }}
+{{- range $i, $kt := $extraTypes }}
 - apiGroups: ["{{ $kt.group | required "allowed extra type group must be set" }}"]
   resources: ["{{ $kt.resource | required "allowed extra type resource must be set" }}"]
   verbs: ["get", "list", "watch", "create", "update", "delete", "patch"]

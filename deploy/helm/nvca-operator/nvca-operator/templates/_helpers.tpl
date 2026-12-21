@@ -837,15 +837,39 @@ nvca-modelcache-init
 {{- end -}}
 
 {{/*
+The agent config's cluster.validationPolicy.allowedExtraKubernetesTypes, as a
+YAML list. Keys are matched without regard to case, as NVCA decodes them.
+*/}}
+{{- define "nvcaop.agentExtraTypes" -}}
+{{- $node := include "nvcaop.effectiveAgentConfig" . | fromYaml | default dict -}}
+{{- range $key := list "cluster" "validationPolicy" "allowedExtraKubernetesTypes" -}}
+{{- $next := dict "value" "" -}}
+{{- if kindIs "map" $node -}}
+{{- range $k, $v := $node -}}
+{{- if eq (lower $k) (lower $key) -}}{{- $_ := set $next "value" $v -}}{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- $node = get $next "value" -}}
+{{- end -}}
+{{- if kindIs "slice" $node -}}{{- toYaml $node -}}{{- end -}}
+{{- end -}}
+
+{{/*
 Name of an agent ClusterRole and its ClusterRoleBinding. The argument is a
 list of the root context and a suffix; an empty suffix names the core role.
-The release name part is cut to 40 characters so that every suffix fits in
-63 characters and the operator can append suffixes to the core name.
+The release name part is kept to 40 characters so that every suffix fits in
+63 characters and the operator can append suffixes to the core name. A longer
+release name is cut to 33 characters plus a hash of the whole name, so a
+shortened agent name cannot equal the operator's own ClusterRole name.
 */}}
 {{- define "nvcaop.agentRoleName" -}}
 {{- $root := index . 0 -}}
 {{- $suffix := index . 1 -}}
-{{- $base := printf "%s-agent" (include "nvcaop.fullname" $root | trunc 40 | trimSuffix "-") -}}
+{{- $fullname := include "nvcaop.fullname" $root -}}
+{{- if gt (len $fullname) 40 -}}
+{{- $fullname = printf "%s-%s" ($fullname | trunc 33 | trimSuffix "-") ($fullname | sha256sum | trunc 6) -}}
+{{- end -}}
+{{- $base := printf "%s-agent" $fullname -}}
 {{- if $suffix -}}{{- $base = printf "%s-%s" $base $suffix -}}{{- end -}}
 {{- $base -}}
 {{- end -}}

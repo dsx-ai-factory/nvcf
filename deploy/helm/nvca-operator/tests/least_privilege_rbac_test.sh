@@ -127,6 +127,23 @@ render "${extra}" --set-string 'agentConfig.mergeConfig=cluster:
         version: v1alpha1'
 test -n "$(q 'select(.kind == "ClusterRole" and .metadata.name == "nvca-operator-helm-nvca-operator-agent-k8s") | .rules[] | select(.resources[] == "dynamographdeployments") | .verbs' "${extra}")" ||
   fail "an allowed extra type is missing from the agent's Kubernetes role"
+test -n "$(q 'select(.kind == "ClusterRole" and .metadata.name == "nvca-operator-helm-nvca-operator-allowed-extra-types") | .rules[] | select(.resources[] == "dynamographdeployments") | .verbs' "${extra}")" ||
+  fail "an allowed extra type is missing from the operator's extra-types role"
+
+# NVCA matches config keys without regard to case, so the chart must as well.
+mixed="${work_dir}/extra-types-mixed-case.yaml"
+render "${mixed}" --set-string 'agentConfig.mergeConfig=Cluster:
+  ValidationPolicy:
+    name: Unrestricted
+    AllowedExtraKubernetesTypes:
+      - group: nvidia.com
+        kind: DynamoGraphDeployment
+        resource: dynamographdeployments
+        version: v1alpha1'
+for role in nvca-operator-helm-nvca-operator-agent-k8s nvca-operator-helm-nvca-operator-allowed-extra-types; do
+  test -n "$(q "select(.kind == \"ClusterRole\" and .metadata.name == \"${role}\") | .rules[] | select(.resources[] == \"dynamographdeployments\") | .verbs" "${mixed}")" ||
+    fail "an allowed extra type under mixed-case config keys is missing from ${role}"
+done
 
 namespaced='select(.kind == "ClusterRole" and .metadata.name == "nvca-namespaced") | .rules[]'
 test -n "$(q "${namespaced} | select(.resources[] == \"secrets\") | .verbs" "${manifest}")" ||
@@ -143,5 +160,20 @@ op_rules='select(.kind == "ClusterRole" and .metadata.name == "nvca-operator-hel
 bind_names="$(q "${op_rules} | select(.resources[] == \"clusterroles\") | select(.verbs[] == \"bind\") | (.resourceNames // [\"*\"]) | join(\",\")" "${manifest}")"
 test "${bind_names}" = "nvca-namespaced" ||
   fail "the operator may bind ClusterRoles other than nvca-namespaced: '${bind_names}'"
+
+# A release name long enough to be shortened must not make an agent role name
+# equal the operator's ClusterRole name or another role's name.
+for override in "$(printf 'n%.0s' {1..40})-agent" "$(printf 'n%.0s' {1..39})-agent-read" "$(printf 'n%.0s' {1..62})"; do
+  long="${work_dir}/long-name.yaml"
+  render "${long}" --set-string "fullnameOverride=${override}"
+  names="$(q 'select(.kind == "ClusterRole") | .metadata.name' "${long}")"
+  test -z "$(sort <<<"${names}" | uniq -d)" ||
+    fail "ClusterRole names collide with fullnameOverride=${override}: $(sort <<<"${names}" | uniq -d | tr '\n' ' ')"
+  agent_role="$(q 'select(.kind == "Deployment") | .spec.template.spec.containers[].env[] | select(.name == "NVCA_AGENT_ROLE_NAME") | .value' "${long}")"
+  grep -qxF "${agent_role}" <<<"${names}" || fail "the operator's agent role name ${agent_role} is not a rendered ClusterRole"
+  while read -r name; do
+    test "${#name}" -le 63 || fail "agent ClusterRole name ${name} is longer than 63 characters"
+  done < <(grep -F "${agent_role}" <<<"${names}")
+done
 
 echo "least-privilege-rbac: ok"

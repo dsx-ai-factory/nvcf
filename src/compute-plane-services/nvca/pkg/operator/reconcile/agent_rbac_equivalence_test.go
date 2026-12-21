@@ -140,8 +140,22 @@ func expand(rules []rbacv1.PolicyRule) map[permission]bool {
 				}
 			}
 		}
+		// A URL starts with "/", so it cannot collide with a resource name.
+		for _, url := range r.NonResourceURLs {
+			for _, v := range r.Verbs {
+				set[permission{"", url, v, ""}] = true
+			}
+		}
 	}
 	return set
+}
+
+// A non-resource URL grant is a permission too: a role that adds one must not
+// compare equal to one that does not.
+func TestExpandCountsNonResourceURLs(t *testing.T) {
+	base := []rbacv1.PolicyRule{{APIGroups: []string{""}, Resources: []string{"nodes"}, Verbs: []string{"get"}}}
+	withURL := append(slices.Clone(base), rbacv1.PolicyRule{NonResourceURLs: []string{"/metrics"}, Verbs: []string{"get"}})
+	require.NotEmpty(t, diff(expand(withURL), expand(base)))
 }
 
 // namespacedMoves are the namespaced resources whose writes the agent now

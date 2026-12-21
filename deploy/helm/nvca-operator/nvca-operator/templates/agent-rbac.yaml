@@ -32,10 +32,7 @@ them cluster-wide as well.
 {{- $read := list "get" "list" "watch" }}
 {{- $crud := list "get" "list" "watch" "create" "update" "delete" "patch" }}
 {{- $crudCollection := list "get" "list" "watch" "create" "update" "delete" "deletecollection" "patch" }}
-{{- $effective := include "nvcaop.effectiveAgentConfig" . | fromYaml | default dict }}
-{{- $cluster := get $effective "cluster" | default dict }}
-{{- $policy := get $cluster "validationPolicy" | default dict }}
-{{- $extraTypes := get $policy "allowedExtraKubernetesTypes" | default list }}
+{{- $extraTypes := include "nvcaop.agentExtraTypes" . | fromYamlArray }}
 # Always bound: cluster-scoped storage and NVCA custom resources.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
