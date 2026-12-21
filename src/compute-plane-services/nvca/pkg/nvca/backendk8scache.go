@@ -1723,14 +1723,19 @@ func (c *BackendK8sCache) ensureAgentNamespaceAccess(ctx context.Context, namesp
 }
 
 // instanceNamespaceActive reports whether the instance namespace still
-// exists and is not being deleted. A lookup error other than not found
-// counts as active, so the binding is retried.
+// exists, still carries the workload-type label, and is not being deleted. A
+// lookup error other than not found counts as active, so the binding is
+// retried.
 func (c *BackendK8sCache) instanceNamespaceActive(name string) bool {
 	ns, err := c.instanceNamespaceLister.Get(name)
 	if k8serrors.IsNotFound(err) {
 		return false
 	}
-	return err != nil || (ns.Status.Phase != corev1.NamespaceTerminating && ns.DeletionTimestamp == nil)
+	if err != nil {
+		return true
+	}
+	_, labeled := ns.Labels[nvcatypes.WorkloadInstanceTypeLabel]
+	return labeled && ns.Status.Phase != corev1.NamespaceTerminating && ns.DeletionTimestamp == nil
 }
 
 func (c *BackendK8sCache) runNamespaceAccessWorker(ctx context.Context, wq workqueue.TypedRateLimitingInterface[string]) {
@@ -1740,12 +1745,16 @@ func (c *BackendK8sCache) runNamespaceAccessWorker(ctx context.Context, wq workq
 		if shutdown {
 			return
 		}
-		if err := c.ensureAgentNamespaceAccess(ctx, namespace); err != nil && c.instanceNamespaceActive(namespace) {
+		// Check before binding, not only after a failure: a queued name can
+		// outlive its namespace, and one recreated under that name without
+		// the workload-type label must not get the agent's binding.
+		if !c.instanceNamespaceActive(namespace) {
+			wq.Forget(namespace)
+		} else if err := c.ensureAgentNamespaceAccess(ctx, namespace); err != nil && c.instanceNamespaceActive(namespace) {
 			log.WithError(err).WithField("namespace", namespace).Warn("Failed to grant agent access to instance namespace, will retry")
 			wq.AddRateLimited(namespace)
 		} else {
-			// Bound, or the namespace is gone or being deleted, where no
-			// binding can be created and none is needed.
+			// Bound, or the namespace went away while binding.
 			wq.Forget(namespace)
 		}
 		wq.Done(namespace)

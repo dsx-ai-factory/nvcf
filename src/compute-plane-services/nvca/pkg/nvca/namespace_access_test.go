@@ -205,13 +205,17 @@ func TestNamespaceAccessWorkerDropsGoneNamespaces(t *testing.T) {
 			Status: corev1.NamespaceStatus{Phase: corev1.NamespaceTerminating}}, retried: false},
 		{name: "being deleted", namespace: &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "sr-1",
 			DeletionTimestamp: &now, Finalizers: []string{"kubernetes"}}}, retried: false},
-		{name: "active", namespace: &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "sr-1"}}, retried: true},
+		{name: "recreated without the workload label", namespace: &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "sr-1"}}},
+		{name: "active", namespace: &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "sr-1",
+			Labels: map[string]string{nvcatypes.WorkloadInstanceTypeLabel: "miniservice"}}}, retried: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(newTestContext())
 			t.Cleanup(cancel)
 			client := fakek8sclient.NewSimpleClientset()
+			var bindAttempts atomic.Int32
 			client.PrependReactor("create", "rolebindings", func(k8stesting.Action) (bool, runtime.Object, error) {
+				bindAttempts.Add(1)
 				return true, nil, k8serrors.NewForbidden(rbacv1.Resource("rolebindings"), "", assert.AnError)
 			})
 			indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
@@ -233,6 +237,7 @@ func TestNamespaceAccessWorkerDropsGoneNamespaces(t *testing.T) {
 			time.Sleep(100 * time.Millisecond)
 			assert.Zero(t, wq.NumRequeues("sr-1"), "a gone namespace must not be retried")
 			assert.Zero(t, wq.Len())
+			assert.Zero(t, bindAttempts.Load(), "the agent must not be bound in a namespace that is not an active instance namespace")
 		})
 	}
 }
