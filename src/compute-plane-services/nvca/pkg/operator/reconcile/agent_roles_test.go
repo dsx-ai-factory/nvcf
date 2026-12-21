@@ -115,6 +115,8 @@ func noClusterRoleWrites(t *testing.T, c *fake.Clientset) {
 	}
 }
 
+// TestSetAgentRoleBindings_BindsTheRolesTheBackendNeeds checks that the agent is
+// the subject of exactly the chart role bindings its NVCFBackend needs.
 func TestSetAgentRoleBindings_BindsTheRolesTheBackendNeeds(t *testing.T) {
 	ctx := newTestContext()
 	for _, tt := range []struct {
@@ -198,6 +200,8 @@ func TestSetAgentRoleBindings_BindsTheRolesTheBackendNeeds(t *testing.T) {
 	})
 }
 
+// TestEnsureAgentReadAccess checks the agent's read access outside the
+// namespaces it owns: the operator namespace and the Secret mirror source.
 func TestEnsureAgentReadAccess(t *testing.T) {
 	ctx := newTestContext()
 	agent := k8sutil.AgentSubject(DefaultNVCASystemNamespace)
