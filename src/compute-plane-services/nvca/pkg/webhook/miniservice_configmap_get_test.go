@@ -18,11 +18,17 @@ limitations under the License.
 package webhook
 
 import (
+	"context"
+	"net/http"
+	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"k8s.io/client-go/kubernetes"
 	k8sfake "k8s.io/client-go/kubernetes/fake"
+	"k8s.io/client-go/rest"
 
 	nvcatypes "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/types"
 )
@@ -37,7 +43,7 @@ func TestMiniserviceWebhookReadsMetadataWithNamespacedGet(t *testing.T) {
 	require.True(t, ok)
 
 	k8sClient.ClearActions()
-	cm, err := wh.getConfigMap(testNamespace)
+	cm, err := wh.getConfigMap(t.Context(), testNamespace)
 	require.NoError(t, err)
 	assert.Equal(t, nvcatypes.MiniserviceMetadataConfigMapName, cm.Name)
 
@@ -49,4 +55,30 @@ func TestMiniserviceWebhookReadsMetadataWithNamespacedGet(t *testing.T) {
 		assert.Equal(t, testNamespace, a.GetNamespace())
 	}
 	assert.NotEmpty(t, k8sClient.Actions(), "the read must reach the API server")
+}
+
+// The read follows the admission request's context: a cancelled request
+// returns at once instead of waiting out configMapGetTimeout against an API
+// server that does not answer.
+func TestMiniserviceWebhookMetadataReadFollowsRequestContext(t *testing.T) {
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-r.Context().Done():
+		case <-release:
+		}
+	}))
+	t.Cleanup(func() { close(release); srv.Close() })
+	k8sClient, err := kubernetes.NewForConfig(&rest.Config{Host: srv.URL})
+	require.NoError(t, err)
+	wh := &miniserviceMutatingWebhook{}
+	wh.initConfigMapGetter(k8sClient)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	start := time.Now()
+	_, err = wh.getConfigMap(ctx, testNamespace)
+	require.Error(t, err)
+	assert.ErrorIs(t, err, context.Canceled)
+	assert.Less(t, time.Since(start), configMapGetTimeout/2, "a cancelled request must not wait for the read timeout")
 }

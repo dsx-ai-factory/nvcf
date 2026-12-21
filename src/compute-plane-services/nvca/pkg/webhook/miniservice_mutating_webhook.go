@@ -64,7 +64,7 @@ type miniserviceMutatingWebhook struct {
 	// k8sClient reads the nvcf-miniservice-metadata ConfigMap from each MiniService namespace.
 	// Using a direct API call is correct and simple; an informer-backed cache would reduce
 	// API server load at high admission rates and can be added as a follow-up optimization.
-	getConfigMap func(namespace string) (*corev1.ConfigMap, error)
+	getConfigMap func(ctx context.Context, namespace string) (*corev1.ConfigMap, error)
 
 	fff featureflag.Fetcher
 
@@ -116,7 +116,7 @@ func newMiniserviceMutatingWebhook(ctx context.Context, k8sClient kubernetes.Int
 
 	go wh.metaCacheCleanup(ctx)
 
-	wh.initConfigMapGetter(ctx, k8sClient)
+	wh.initConfigMapGetter(k8sClient)
 
 	return wh, nil
 }
@@ -127,9 +127,11 @@ const configMapGetTimeout = 5 * time.Second
 // initConfigMapGetter reads the metadata ConfigMap straight from the API
 // server rather than from a cluster-wide informer, so the webhook's
 // ServiceAccount needs no cluster-wide list or watch on ConfigMaps. Each
-// namespace's metadata is read once and then cached in metaCache.
-func (w *miniserviceMutatingWebhook) initConfigMapGetter(ctx context.Context, k8sClient kubernetes.Interface) {
-	w.getConfigMap = func(namespace string) (*corev1.ConfigMap, error) {
+// namespace's metadata is read once and then cached in metaCache. The read
+// follows the admission request's context, so it stops when the request is
+// cancelled, and is capped at configMapGetTimeout.
+func (w *miniserviceMutatingWebhook) initConfigMapGetter(k8sClient kubernetes.Interface) {
+	w.getConfigMap = func(ctx context.Context, namespace string) (*corev1.ConfigMap, error) {
 		gctx, cancel := context.WithTimeout(ctx, configMapGetTimeout)
 		defer cancel()
 		return k8sClient.CoreV1().ConfigMaps(namespace).Get(gctx, nvcatypes.MiniserviceMetadataConfigMapName, metav1.GetOptions{})
@@ -241,7 +243,7 @@ func (w *miniserviceMutatingWebhook) Handle(ctx context.Context, req admission.R
 			// Read the metadata ConfigMap written by the MiniService controller before object
 			// creation. A missing ConfigMap triggers a Denied response (Fail policy) so that no
 			// uninjected object is admitted into a MiniService namespace.
-			cm, err := w.getConfigMap(namespace)
+			cm, err := w.getConfigMap(ctx, namespace)
 			if err != nil {
 				if apierrors.IsNotFound(err) {
 					return admission.Denied(fmt.Sprintf(
