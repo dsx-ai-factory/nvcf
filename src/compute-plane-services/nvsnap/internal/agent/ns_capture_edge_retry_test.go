@@ -6,6 +6,7 @@ package agent
 import (
 	"errors"
 	"testing"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -21,7 +22,8 @@ import (
 // A decided namespace whose held edge pod could not be released (its read
 // or its status patch failed, every try of the decision) is decided again
 // until the release lands: the edge is on a node without an agent, so
-// nothing else ever ends its hold. Once released, the decision stands and
+// nothing else ever ends its hold. A status patch that failed without the
+// API server's answer leaves the namespace lock to expire first. Once released, the decision stands and
 // the edge is not touched again.
 func TestDecidedNamespaceRetriesAnEdgeReleaseThatFailed(t *testing.T) {
 	for _, fail := range []struct {
@@ -32,6 +34,7 @@ func TestDecidedNamespaceRetriesAnEdgeReleaseThatFailed(t *testing.T) {
 		{"status patch", "patch", "status", 6},
 	} {
 		t.Run(fail.name, func(t *testing.T) {
+			lockTimes(t, 100*time.Millisecond, 10*time.Millisecond, 50*time.Millisecond)
 			ctx := t.Context()
 			const ns = "sr-a"
 			ctrl := true
@@ -87,7 +90,19 @@ func TestDecidedNamespaceRetriesAnEdgeReleaseThatFailed(t *testing.T) {
 			if !held() {
 				t.Fatalf("fixture: the first decision's release must fail (%d failures)", failed)
 			}
-			for i := 0; i < 3 && held(); i++ {
+			if fail.verb == "patch" {
+				// A status patch that failed without the API server's
+				// answer may still land: the namespace lock is left to
+				// expire, so the next attempt waits on it and touches
+				// nothing until then.
+				before := touched
+				n.attempt(ctx, ns)
+				if touched != before {
+					t.Fatalf("the edge was touched again under a lock left to expire (%d more)", touched-before)
+				}
+			}
+			for i := 0; i < 20 && held(); i++ {
+				time.Sleep(2 * nsLockDuration / 3)
 				n.attempt(ctx, ns)
 			}
 			if held() {

@@ -1434,7 +1434,8 @@ func (n *nsCapture) membersDeleted(ctx context.Context, ns string, d nscapture.D
 	}
 }
 
-func (e *nsEngine) ReleaseEdge(ctx context.Context, edge []*corev1.Pod, reason, message string) {
+func (e *nsEngine) ReleaseEdge(ctx context.Context, edge []*corev1.Pod, reason, message string) error {
+	var errs []error
 	for _, p := range edge {
 		for attempt := 0; attempt < 3; attempt++ {
 			cur, err := e.n.a.kubeClient.CoreV1().Pods(p.Namespace).Get(ctx, p.Name, metav1.GetOptions{})
@@ -1448,12 +1449,17 @@ func (e *nsEngine) ReleaseEdge(ctx context.Context, edge []*corev1.Pod, reason, 
 				break
 			}
 			// Bound to the read (resourceVersion): a mark set since fails it.
-			if err := e.n.a.patchCaptureHold(ctx, cur, corev1.ConditionTrue, reason, message); err == nil {
+			err = e.n.a.patchCaptureHold(ctx, cur, corev1.ConditionTrue, reason, message)
+			if err == nil {
 				e.log.WithFields(logrus.Fields{"pod": p.Name, "reason": reason}).Info("namespace capture: edge pod released into service")
 				break
 			}
+			// Kept even if a retry succeeds: a patch that failed
+			// without the API server's answer may still be applied.
+			errs = append(errs, fmt.Errorf("pod %s: %w", p.Name, err))
 		}
 	}
+	return errors.Join(errs...)
 }
 
 // MarkCapturing marks the held edge pods as being captured
@@ -1494,8 +1500,8 @@ func (e *nsEngine) ungatedServing(ctx context.Context, edge []*corev1.Pod) (stri
 }
 
 // UnmarkCapturing removes the mark of a capture that did not start.
-func (e *nsEngine) UnmarkCapturing(ctx context.Context, edge []*corev1.Pod) {
-	e.n.c.unholdForCapture(ctx, edge, e.log)
+func (e *nsEngine) UnmarkCapturing(ctx context.Context, edge []*corev1.Pod) error {
+	return e.n.c.unholdForCapture(ctx, edge, e.log)
 }
 
 // placeholderDeleted records, before pod is deleted, the deletion of a

@@ -27,6 +27,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -201,7 +202,9 @@ func (c *criuAutoRestorer) holdForCapture(ctx context.Context, members []*corev1
 
 // unholdForCapture removes the capturing mark of members whose capture
 // did not start: they stay held, by the limit since they became warm.
-func (c *criuAutoRestorer) unholdForCapture(ctx context.Context, members []*corev1.Pod, log *logrus.Entry) {
+// The error joins those of the patches that failed.
+func (c *criuAutoRestorer) unholdForCapture(ctx context.Context, members []*corev1.Pod, log *logrus.Entry) error {
+	var errs []error
 	for _, m := range members {
 		if !capturehold.HasGate(m) {
 			continue
@@ -215,8 +218,10 @@ func (c *criuAutoRestorer) unholdForCapture(ctx context.Context, members []*core
 		}
 		if err := c.a.patchCaptureHold(ctx, cur, corev1.ConditionFalse, capturehold.AwaitingReason, "waiting for the instance's capture"); err != nil {
 			log.WithError(err).WithField("member", m.Name).Warn("capture hold: cannot clear the member's capturing mark; it expires with the capture's timeout")
+			errs = append(errs, fmt.Errorf("member %s: %w", m.Name, err))
 		}
 	}
+	return errors.Join(errs...)
 }
 
 // holdExpiredReason is the release reason of a hold past its limit.

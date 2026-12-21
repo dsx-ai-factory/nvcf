@@ -556,6 +556,61 @@ func TestNSReleaseEdgeSkipsAPodBeingCaptured(t *testing.T) {
 	}
 }
 
+// An edge release or unmark whose status patch fails returns the error
+// (the capturer leaves the namespace lock to expire on one that may
+// still land: nscapture.mayHaveLanded), even when a retry then succeeds:
+// the failed patch may still be applied. One that succeeds returns nil.
+func TestNSEdgeWritesReturnTheirPatchErrors(t *testing.T) {
+	gated := func(name, reason string) *corev1.Pod {
+		return &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "sr-a", UID: types.UID("u-" + name)},
+			Spec:   corev1.PodSpec{ReadinessGates: []corev1.PodReadinessGate{{ConditionType: capturehold.Condition}}},
+			Status: corev1.PodStatus{Conditions: []corev1.PodCondition{{Type: capturehold.Condition, Status: corev1.ConditionFalse, Reason: reason}}}}
+	}
+	reset := errors.New("connection reset by peer")
+	for _, tc := range []struct {
+		name  string
+		fails int // status patches that fail before one succeeds
+		write func(e *nsEngine, p *corev1.Pod) error
+		from  string
+	}{
+		{"release fails", 9, func(e *nsEngine, p *corev1.Pod) error {
+			return e.ReleaseEdge(context.Background(), []*corev1.Pod{p}, "NotCaptured", "test")
+		}, capturehold.AwaitingReason},
+		{"release fails then lands", 1, func(e *nsEngine, p *corev1.Pod) error {
+			return e.ReleaseEdge(context.Background(), []*corev1.Pod{p}, "NotCaptured", "test")
+		}, capturehold.AwaitingReason},
+		{"unmark fails", 9, func(e *nsEngine, p *corev1.Pod) error {
+			return e.UnmarkCapturing(context.Background(), []*corev1.Pod{p})
+		}, capturehold.CapturingReason},
+		{"release lands", 0, func(e *nsEngine, p *corev1.Pod) error {
+			return e.ReleaseEdge(context.Background(), []*corev1.Pod{p}, "NotCaptured", "test")
+		}, capturehold.AwaitingReason},
+		{"unmark lands", 0, func(e *nsEngine, p *corev1.Pod) error {
+			return e.UnmarkCapturing(context.Background(), []*corev1.Pod{p})
+		}, capturehold.CapturingReason},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := gated("edge", tc.from)
+			kc := fake.NewSimpleClientset(p)
+			left := tc.fails
+			kc.PrependReactor("patch", "pods", func(act k8stesting.Action) (bool, runtime.Object, error) {
+				if act.GetSubresource() == "status" && left > 0 {
+					left--
+					return true, nil, reset
+				}
+				return false, nil, nil
+			})
+			a := newTestAgent(t, t.TempDir())
+			a.kubeClient = kc
+			e := &nsEngine{n: a.namespaceCapture(), log: logrus.NewEntry(a.log)}
+			err := tc.write(e, p)
+			if want := tc.fails > 0; (err != nil) != want || (want && !errors.Is(err, reset)) {
+				t.Fatalf("error %v, want the patch error: %v", err, want)
+			}
+		})
+	}
+}
+
 // A namespace plan is selected before the driver reads the pod and
 // before the member opens its container. Reusing the name at either
 // step must not checkpoint the replacement.
