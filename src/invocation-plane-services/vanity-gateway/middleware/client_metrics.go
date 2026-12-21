@@ -50,7 +50,7 @@ const (
 	responseCompleteMetricName  = "nvcf_vanity_gateway_upstream_response_complete"
 	responseCompleteDescription = "Time from sending the upstream request to the end of the response body. error.type is set to aborted or read_error when the body was closed before EOF."
 	firstEventMetricName        = "nvcf_vanity_gateway_upstream_first_event"
-	firstEventDescription       = "Time from sending the upstream request to the first complete event with data in a text/event-stream response. error.type is set to canceled, timeout, read_error, aborted or no_data when the stream ended before one."
+	firstEventDescription       = "Time from sending the upstream request to the first complete event with data in a text/event-stream response. error.type is set to canceled or timeout when the request had ended, even if an event arrived, or else to read_error, aborted or no_data when the stream ended before one."
 )
 
 type callKindContextKey struct{}
@@ -144,7 +144,7 @@ func (rt clientMetricsRoundTripper) RoundTrip(r *http.Request) (*http.Response, 
 	//
 	// A 101 Switching Protocols body is the upgraded connection and must stay an
 	// io.Writer for httputil.ReverseProxy, so it is not wrapped.
-	if rt.complete != nil && err == nil && response != nil && response.Body != nil &&
+	if (rt.complete != nil || rt.firstEvent != nil) && err == nil && response != nil && response.Body != nil &&
 		response.StatusCode != http.StatusSwitchingProtocols {
 		observe := func(histogram metric.Float64Histogram, errorType string) {
 			attrs := completeAttributes(r, response, labeler)
@@ -154,9 +154,9 @@ func (rt clientMetricsRoundTripper) RoundTrip(r *http.Request) (*http.Response, 
 			histogram.Record(r.Context(), time.Since(start).Seconds(),
 				metric.WithAttributes(attrs...))
 		}
-		body := &completeTimingBody{
-			ReadCloser: response.Body,
-			record:     func(errorType string) { observe(rt.complete, errorType) },
+		body := &completeTimingBody{ReadCloser: response.Body, record: func(string) {}}
+		if rt.complete != nil {
+			body.record = func(errorType string) { observe(rt.complete, errorType) }
 		}
 		// Upstreams can send headers and keep-alive comments long before the
 		// first event, so neither marks the first token of a streamed call.

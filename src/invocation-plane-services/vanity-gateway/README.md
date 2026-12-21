@@ -1346,11 +1346,11 @@ and add `error_type` only as listed:
 - `nvcf_vanity_gateway_upstream_first_event_seconds` covers uncompressed
   `text/event-stream` responses only. It ends when the first event with a
   `data:` line is complete, at the blank line that ends it, so comment lines
-  such as `: ping` do not count. A stream that ends before one is still
-  recorded, with `error_type` `canceled` when the caller went away, `timeout`
-  when the request deadline passed, `read_error` when the upstream body
-  failed, `aborted` when the gateway closed it early, or `no_data` when the
-  upstream ended it.
+  such as `: ping` do not count. `error_type` is `canceled` when the caller
+  went away or `timeout` when the request deadline passed, even if an event
+  arrived after that. Otherwise a stream that ends before one is still
+  recorded, with `read_error` when the upstream body failed, `aborted` when
+  the gateway closed it early, or `no_data` when the upstream ended it.
 
 ### Request duration boundaries
 

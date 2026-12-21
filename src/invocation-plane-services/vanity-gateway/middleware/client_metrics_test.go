@@ -696,6 +696,22 @@ func TestFirstEventTagsStreamsEndedBeforeData(t *testing.T) {
 	}
 }
 
+// Each histogram may be nil, so the first event is timed without the other.
+func TestFirstEventRecordedWithoutCompleteHistogram(t *testing.T) {
+	reader := useTestMeterProvider(t)
+	transport := clientMetricsRoundTripper{
+		RoundTripper: streamTransport("text/event-stream", "", 0, strings.NewReader("data: {}\n\n")),
+		firstEvent:   newUpstreamHistogram(otel.GetMeterProvider(), firstEventMetricName, firstEventDescription),
+	}
+	resp, err := transport.RoundTrip(completeTestRequest(t))
+	require.NoError(t, err)
+	_, err = io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	require.NoError(t, resp.Body.Close())
+
+	require.Len(t, histogramPoints(t, reader, firstEventMetricName), 1)
+}
+
 func TestFirstEventSkipsBodiesItCannotRead(t *testing.T) {
 	for _, tc := range []struct{ name, contentType, contentEncoding string }{
 		{name: "json", contentType: "application/json"},
