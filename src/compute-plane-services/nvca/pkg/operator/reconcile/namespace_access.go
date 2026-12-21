@@ -30,6 +30,7 @@ import (
 	rbacv1 "k8s.io/api/rbac/v1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/client-go/util/retry"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/util/k8sutil"
@@ -302,12 +303,53 @@ func (bc *BackendK8sCache) ensureAgentReadAccess(ctx context.Context, nb *nvidia
 	if err != nil {
 		return fmt.Errorf("resolve the Secret mirror source: %w", err)
 	}
+	mirrorRef := rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: mirrorRead}
 	source := cfg.DeploymentConfig.SecretMirrorSourceNamespace
-	if cfg.DeploymentConfig.SecretMirrorLabelSelector == "" || source == "" || source == opNS {
-		return nil
+	if cfg.DeploymentConfig.SecretMirrorLabelSelector == "" || source == opNS {
+		source = ""
 	}
-	return bc.ensureAgentRoleBinding(ctx, nb, source, mirrorRead,
-		rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: mirrorRead})
+	if source != "" {
+		if err := bc.ensureAgentRoleBinding(ctx, nb, source, mirrorRead, mirrorRef); err != nil {
+			return err
+		}
+	}
+	return bc.removeStaleMirrorRead(ctx, mirrorRef, source, opNS)
+}
+
+// removeStaleMirrorRead deletes the agent's mirror read RoleBindings outside
+// the current Secret mirror source, so a source that changed or mirroring
+// that was turned off leaves no read access behind. It deletes only bindings
+// of the mirror read role whose subjects are all agents.
+func (bc *BackendK8sCache) removeStaleMirrorRead(ctx context.Context, ref rbacv1.RoleRef, source, opNS string) error {
+	list, err := bc.clients.K8s.RbacV1().RoleBindings(metav1.NamespaceAll).List(ctx,
+		metav1.ListOptions{FieldSelector: fields.OneTermEqualSelector("metadata.name", ref.Name).String()})
+	if err != nil {
+		return fmt.Errorf("list agent mirror read RoleBindings: %w", err)
+	}
+	var errs []error
+	for _, rb := range list.Items {
+		if rb.Name != ref.Name || rb.Namespace == source || rb.RoleRef != ref || !onlyAgentSubjects(rb.Subjects, opNS) {
+			continue
+		}
+		err := bc.clients.K8s.RbacV1().RoleBindings(rb.Namespace).Delete(ctx, rb.Name, metav1.DeleteOptions{
+			Preconditions: &metav1.Preconditions{UID: &rb.UID},
+		})
+		if err != nil && !k8serrors.IsNotFound(err) {
+			errs = append(errs, fmt.Errorf("delete agent mirror read RoleBinding %s/%s: %w", rb.Namespace, rb.Name, err))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// onlyAgentSubjects reports whether every subject is an agent ServiceAccount:
+// one named nvca, outside the operator namespace.
+func onlyAgentSubjects(subjects []rbacv1.Subject, opNS string) bool {
+	for _, s := range subjects {
+		if s.Kind != rbacv1.ServiceAccountKind || s.Name != nvcaoptypes.NVCAModuleName || s.Namespace == "" || s.Namespace == opNS {
+			return false
+		}
+	}
+	return true
 }
 
 // reconcileAgentRoles binds the agent to the chart's agent roles and grants

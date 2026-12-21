@@ -24,6 +24,7 @@ import (
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
+	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
@@ -244,6 +245,33 @@ func TestEnsureAgentReadAccess(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("removes mirror read from a source that is no longer configured", func(t *testing.T) {
+		stale := func(ns string, subjects ...rbacv1.Subject) *rbacv1.RoleBinding {
+			return &rbacv1.RoleBinding{
+				ObjectMeta: metav1.ObjectMeta{Name: mirror.Name, Namespace: ns},
+				RoleRef:    mirror,
+				Subjects:   subjects,
+			}
+		}
+		someoneElse := rbacv1.Subject{Kind: rbacv1.ServiceAccountKind, Name: "reader", Namespace: "team-old"}
+		for name, cfg := range map[string]nvidiaiov1.DeploymentConfig{
+			"source moved":       {SecretMirrorSourceNamespace: "team-new", SecretMirrorLabelSelector: "mirror=true"},
+			"mirroring disabled": {},
+		} {
+			t.Run(name, func(t *testing.T) {
+				bc, clientset := newAgentRolesCache(stale("team-old", agent), stale("team-shared", agent, someoneElse))
+				bc.deploymentConfig = cfg
+				require.NoError(t, bc.ensureAgentReadAccess(ctx, agentRolesBackend()))
+				_, err := clientset.RbacV1().RoleBindings("team-old").Get(ctx, mirror.Name, metav1.GetOptions{})
+				assert.True(t, k8serrors.IsNotFound(err), "the old source keeps mirror read: %v", err)
+				binding(t, clientset, "team-shared", mirror.Name)
+				if cfg.SecretMirrorSourceNamespace != "" {
+					assert.Equal(t, []rbacv1.Subject{agent}, binding(t, clientset, "team-new", mirror.Name).Subjects)
+				}
+			})
+		}
+	})
 
 	t.Run("replaces other subjects with the agent", func(t *testing.T) {
 		bc, clientset := newAgentRolesCache(&rbacv1.RoleBinding{

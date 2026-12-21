@@ -628,6 +628,8 @@ spec:
           (s.kind == 'ServiceAccount' && s.name == 'nvca' && has(s.namespace) && s.namespace != variables.operatorNS))
     - name: roleRefName
       expression: "object != null ? object.roleRef.kind + '/' + object.roleRef.name : ''"
+    - name: oldRoleRefName
+      expression: "oldObject != null ? oldObject.roleRef.kind + '/' + oldObject.roleRef.name : ''"
   validations:
     # Namespaces, agent: it creates namespaces marked as workload namespaces,
     # and the model cache namespace; changes namespaces without changing their
@@ -671,8 +673,15 @@ spec:
     # the namespaces it writes in other than its own; the agent's read access
     # in the operator namespace and in the configured Secret mirror source; and
     # the agent's validator reset Role in the operator namespace.
+    # Outside the namespaces it owns, it deletes only the agent's mirror read
+    # bindings, so a mirror source that changed leaves no read access behind.
     - expression: >-
-        !variables.isRoleBinding || !variables.isOperator || (request.operation == 'DELETE' && variables.operatorOwned) || (request.operation != 'DELETE' && variables.subjects.size() > 0 && (
+        !variables.isRoleBinding || !variables.isOperator || (request.operation == 'DELETE' && variables.operatorOwned) || (request.operation == 'DELETE' &&
+
+          variables.oldRoleRefName == 'ClusterRole/nvca-operator-helm-nvca-operator-agent-mirror-read' &&
+          variables.oldSubjects.all(s, s.kind == 'ServiceAccount' && s.name == 'nvca' &&
+            has(s.namespace) && s.namespace != variables.operatorNS)) ||
+        (request.operation != 'DELETE' && variables.subjects.size() > 0 && (
 
           (variables.roleRefName == 'ClusterRole/nvca-namespaced' &&
             variables.operatorOwned && variables.ns != variables.operatorNS &&

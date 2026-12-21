@@ -262,6 +262,32 @@ func TestNamespaceBoundary(t *testing.T) {
 				clusterRoleBinding("kube-system", agentRole+"-mirror-read", "ClusterRole", agentSubject()), dryRun())
 			deniedByGuard(t, err)
 		})
+		t.Run("removes only the agent's mirror read access from a former mirror source", func(t *testing.T) {
+			_, err := b.admin.CoreV1().Namespaces().Create(ctx,
+				&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "former-source"}}, metav1.CreateOptions{})
+			allowed(t, err)
+			someoneElse := rbacv1.Subject{Kind: rbacv1.ServiceAccountKind, Name: "reader", Namespace: "former-source"}
+			deleteDryRun := metav1.DeleteOptions{DryRun: []string{metav1.DryRunAll}}
+			for _, tc := range []struct {
+				name  string
+				rb    *rbacv1.RoleBinding
+				allow bool
+			}{
+				{name: "agent-mirror", rb: clusterRoleBinding("former-source", agentRole+"-mirror-read", "ClusterRole", agentSubject()), allow: true},
+				{name: "shared-mirror", rb: clusterRoleBinding("former-source", agentRole+"-mirror-read", "ClusterRole", agentSubject(), someoneElse)},
+				{name: "agent-other", rb: clusterRoleBinding("former-source", "view", "ClusterRole", agentSubject())},
+			} {
+				tc.rb.Name = tc.name
+				_, err := b.admin.RbacV1().RoleBindings("former-source").Create(ctx, tc.rb, metav1.CreateOptions{})
+				allowed(t, err)
+				err = operator.RbacV1().RoleBindings("former-source").Delete(ctx, tc.name, deleteDryRun)
+				if tc.allow {
+					allowed(t, err)
+				} else {
+					deniedByGuard(t, err)
+				}
+			}
+		})
 		t.Run("writes the agent's objects in the system namespace", func(t *testing.T) {
 			_, err := operator.CoreV1().ConfigMaps(systemNS).Create(ctx, &corev1.ConfigMap{
 				ObjectMeta: metav1.ObjectMeta{Name: "agent-config"}}, dryRun())
