@@ -38,6 +38,12 @@ func lockAgent(t *testing.T, kc *fake.Clientset, node string) *nsEngine {
 	return &nsEngine{n: n, log: quietEntry()}
 }
 
+// unlockAtCleanup ends e's lock of ns at the test's end, so no renewer
+// outlives the test (it runs before lockTimes restores the timings).
+func unlockAtCleanup(t *testing.T, e *nsEngine, ns, owner string) {
+	t.Cleanup(func() { e.UnlockNamespace(context.Background(), ns, owner) })
+}
+
 func lockHolder(t *testing.T, kc *fake.Clientset, ns string) string {
 	t.Helper()
 	l, err := kc.CoordinationV1().Leases("nvsnap-system").Get(context.Background(), nsLockName(ns), metav1.GetOptions{})
@@ -59,6 +65,7 @@ func TestNamespaceLockIsExclusive(t *testing.T) {
 	if err != nil || lost == nil || holder != "" {
 		t.Fatalf("first: lost=%v holder=%q err=%v", lost, holder, err)
 	}
+	unlockAtCleanup(t, a, "sr-a", "1")
 	for i := 0; i < 5; i++ { // past the Lease's duration: the holder renews it
 		time.Sleep(100 * time.Millisecond)
 		if l, h, err := b.LockNamespace(ctx, "sr-a", "2"); err != nil || l != nil || h != lockHolder(t, kc, "sr-a") {
@@ -74,6 +81,7 @@ func TestNamespaceLockIsExclusive(t *testing.T) {
 	if h := lockHolder(t, kc, "sr-a"); h != "" {
 		t.Fatalf("unlock left the lock held by %q", h)
 	}
+	unlockAtCleanup(t, b, "sr-a", "2")
 	if l, _, err := b.LockNamespace(ctx, "sr-a", "2"); err != nil || l == nil {
 		t.Fatalf("after unlock: lost=%v err=%v", l, err)
 	}
@@ -94,6 +102,7 @@ func TestNamespaceLockTakenOverOnlyOnceExpired(t *testing.T) {
 	}
 	close(a.lock.stop) // the agent dies: no more renewals, no unlock
 	<-a.lock.done
+	a.lock = nil
 	start := time.Now()
 	var took nscapture.NamespaceLock
 	for took == nil && time.Since(start) < 2*time.Second {
@@ -102,6 +111,7 @@ func TestNamespaceLockTakenOverOnlyOnceExpired(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
+	unlockAtCleanup(t, b, "sr-a", "2")
 	if took == nil {
 		t.Fatal("an expired lock was never taken over")
 	}
@@ -117,6 +127,7 @@ func TestNamespaceLockTakenOverOnlyOnceExpired(t *testing.T) {
 	if err != nil || lost == nil {
 		t.Fatal(lost, err)
 	}
+	unlockAtCleanup(t, c, "sr-b", "3")
 	l, err := kc.CoordinationV1().Leases("nvsnap-system").Get(ctx, nsLockName("sr-b"), metav1.GetOptions{})
 	if err != nil {
 		t.Fatal(err)
@@ -150,6 +161,7 @@ func TestNamespaceLockLostWhenItCannotBeRenewed(t *testing.T) {
 	if err != nil || lost == nil {
 		t.Fatal(lost, err)
 	}
+	unlockAtCleanup(t, a, "sr-a", "1")
 	first := lost.ValidUntil()
 	if until := time.Until(first); until <= 0 || until > nsLockLostAfter {
 		t.Fatalf("valid for %s after taking it; want within (0, %s]", until, nsLockLostAfter)
@@ -203,27 +215,63 @@ func TestNamespaceLockThatRanOutStaysLost(t *testing.T) {
 	}
 }
 
-// A lock no agent renewed for nsLockStaleAfter is deleted by the sweep;
-// one renewed since stays, and so does any other Lease.
-func TestSweepDeletesOnlyStaleNamespaceLocks(t *testing.T) {
+// The sweep deletes a lock only once this agent has seen it unchanged for
+// nsLockStaleAfter on its own clock: a lock still renewed stays whatever
+// its renew time reads (the holder's clock may lag this one's by more than
+// nsLockStaleAfter), a lock seen for the first time stays, and so does
+// any other Lease.
+func TestSweepDeletesOnlyLocksSeenUnchangedForTheirStaleTime(t *testing.T) {
 	ctx := t.Context()
-	old, fresh := metav1.NewMicroTime(time.Now().Add(-nsLockStaleAfter-time.Minute)), metav1.NewMicroTime(time.Now())
-	lease := func(name, component string, renew metav1.MicroTime) *coordv1.Lease {
+	was, every := nsLockStaleAfter, nsLockSweepEvery
+	nsLockStaleAfter, nsLockSweepEvery = 100*time.Millisecond, 0
+	t.Cleanup(func() { nsLockStaleAfter, nsLockSweepEvery = was, every })
+	// Every renew time is far in the past on this agent's clock: a
+	// holder whose clock lags reads so, though it renews.
+	old := metav1.NewMicroTime(time.Now().Add(-time.Hour))
+	lease := func(name, component string) *coordv1.Lease {
 		h := "x"
 		return &coordv1.Lease{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "nvsnap-system", Labels: map[string]string{"app.kubernetes.io/component": component}},
-			Spec: coordv1.LeaseSpec{HolderIdentity: &h, RenewTime: &renew}}
+			Spec: coordv1.LeaseSpec{HolderIdentity: &h, RenewTime: &old}}
 	}
-	kc := fake.NewSimpleClientset(lease(nsLockName("gone"), nsLockComponent, old), lease(nsLockName("live"), nsLockComponent, fresh),
-		lease("nvsnap-model-dl-k", modelCacheComponent, old))
+	kc := fake.NewSimpleClientset(lease(nsLockName("gone"), nsLockComponent), lease(nsLockName("live"), nsLockComponent),
+		lease("nvsnap-model-dl-k", modelCacheComponent))
 	e := lockAgent(t, kc, "node-a")
-	e.n.sweepLocks(ctx)
-	got := map[string]bool{}
-	list, _ := kc.CoordinationV1().Leases("nvsnap-system").List(ctx, metav1.ListOptions{})
-	for _, l := range list.Items {
-		got[l.Name] = true
+	leases := kc.CoordinationV1().Leases("nvsnap-system")
+	have := func() map[string]bool {
+		got := map[string]bool{}
+		list, _ := leases.List(ctx, metav1.ListOptions{})
+		for _, l := range list.Items {
+			got[l.Name] = true
+		}
+		return got
 	}
-	if got[nsLockName("gone")] || !got[nsLockName("live")] || !got["nvsnap-model-dl-k"] {
-		t.Fatalf("after the sweep: %v", got)
+	e.n.sweepLocks(ctx)
+	if got := have(); !got[nsLockName("gone")] || !got[nsLockName("live")] {
+		t.Fatalf("first sight deleted a lock: %v", got)
+	}
+	time.Sleep(150 * time.Millisecond)
+	// "live" is renewed (its renew time still reads old to this clock).
+	l, err := leases.Get(ctx, nsLockName("live"), metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	l.Annotations = map[string]string{"renewed": "1"}
+	l.ResourceVersion = "2" // the API server's on a renewal (the fake keeps it)
+	if _, err := leases.Update(ctx, l, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	e.n.sweepLocks(ctx)
+	if got := have(); got[nsLockName("gone")] || !got[nsLockName("live")] || !got["nvsnap-model-dl-k"] {
+		t.Fatalf("after the stale time: %v; want gone deleted, live and the other Lease kept", got)
+	}
+}
+
+// A release the holder sent before its lock ran out cannot land after
+// another agent took the lock over: the takeover waits longer than the
+// holder's validity plus the longest the API server serves a request.
+func TestNamespaceLockTakeoverOutlastsTheHoldersLastWrite(t *testing.T) {
+	if nsLockDuration <= nsLockLostAfter+apiserverRequestTimeout {
+		t.Fatalf("takeover after %s; a write sent up to %s after the last renewal can be served for %s more", nsLockDuration, nsLockLostAfter, apiserverRequestTimeout)
 	}
 }
 

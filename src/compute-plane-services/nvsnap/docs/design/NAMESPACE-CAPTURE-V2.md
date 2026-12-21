@@ -460,13 +460,21 @@ capture never overlap, whatever each agent read
 `TestPeerWithAnotherRecordKeyLeavesTheLockHoldersHold`).
 
 The holder renews it every 10 s. Another agent takes it over only after
-seeing its renew time stand still for the Lease's 60 s, judged on its
-own clock as client-go's leader election does. The holder counts it
+seeing its renew time stand still for the Lease's 120 s, judged on its
+own clock as client-go's leader election does: longer than the holder's
+30 s validity plus the API server's 60 s request timeout, so a write the
+holder sent before its validity ended has been applied or ended by the
+server before anyone else holds the lock
+(`TestNamespaceLockTakeoverOutlastsTheHoldersLastWrite`). A worker-hold
+release removes only the hold value it read, so a hold set or renewed
+after its read stays (`TestReleaseWorkersRemovesOnlyTheHoldItRead`); an
+edge release and an unmark are bound to the pod's resource version read
+just before them. The holder counts it
 valid only for 30 s past the send of its last renewal that succeeded,
 on its own monotonic clock: each write is checked against that when it
 is made and bounded by it (a write that cannot finish by then fails),
 so a write delayed by a stall, a pause or a slow API server cannot land
-under the next holder, which is at least 30 s later. Once it runs out,
+under the next holder. Once it runs out,
 or the holder finds another holding it, the attempt is cancelled and
 makes no more writes. That is final: a renewal that gets through only
 after the lock ran out does not make it valid again, and neither the
@@ -487,19 +495,16 @@ looked up by its namespace (`TestNextHolderClearsMarksNoLiveCaptureBacks`,
 decided namespace with a pod still marked is decided again, so such a
 mark ends even on a node without an agent, where no capturing hold limit
 runs (`TestDecidedNamespaceEndsACapturingMarkNoCaptureBacks`). The lock is deleted when the attempt ends; one an agent died
-holding is taken over once it expires, and one no agent renewed for ten
-minutes is deleted by any agent (this one compares the renew time with
-the local clock, with ten minutes of margin;
-`TestSweepDeletesOnlyStaleNamespaceLocks`). A leader that waits (warm
+holding is taken over once it expires, and one an agent has seen
+unchanged (same UID and resource version) for ten minutes on its own
+clock is deleted by it, never judged from the renew time another node's
+clock wrote (`TestSweepDeletesOnlyLocksSeenUnchangedForTheirStaleTime`). A leader that waits (warm
 wait, every 15 s) takes and deletes the Lease each attempt: four calls,
 and one renewal per 10 s while it decides. The live-capture check on
 every release (see the worker hold above) stays as a second line, for a
 capture whose agent lost the lock while its dump still runs.
 
-Known misses: a mark another node left on an edge pod on a node without
-an agent (that node's agent gone mid-capture) is never ended: nothing
-there expires it, and no decision releases a pod marked as being
-captured. A member on a node labelled for the agent only after the
+Known misses: a member on a node labelled for the agent only after the
 member landed (a new GPU node before its labels), and before its agent
 pod starts, is refused. A held edge on a node without an agent is still held with no bound
 when nothing can decide the namespace: no member is on a node the agent

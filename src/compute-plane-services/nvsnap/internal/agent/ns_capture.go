@@ -122,11 +122,13 @@ type nsCapture struct {
 	// lockOnce, lockID: this agent process's namespace lock identity
 	// (lockIdentity); lockSeen: namespace -> the holder and renew time
 	// last seen on its lock (lockObs), to judge it expired; lockSwept:
-	// when stale locks were last swept (sweepLocks).
-	lockOnce  sync.Once
-	lockID    string
-	lockSeen  sync.Map
-	lockSwept atomic.Value
+	// when stale locks were last swept (sweepLocks); lockSightings: lock
+	// name -> how sweepLocks last saw it changed (lockSighting).
+	lockOnce      sync.Once
+	lockID        string
+	lockSeen      sync.Map
+	lockSwept     atomic.Value
+	lockSightings sync.Map
 	// lapsed: pod UID -> its lapsed worker hold was counted toward
 	// spending a rule recapture (considerWorkerHoldLapse); dropped when
 	// the pod is deleted (forgetPod).

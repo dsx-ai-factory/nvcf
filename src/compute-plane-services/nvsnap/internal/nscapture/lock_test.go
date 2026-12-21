@@ -314,7 +314,9 @@ func TestNextHolderUnderAnotherRecordKeyLeavesARunningCapturesMarks(t *testing.T
 	b.cap.Engine, peer.Engine = eng, eng
 	var during []string
 	var peerRes CaptureResult
+	ran := false
 	eng.during = func() {
+		ran = true
 		eng.records[leaderKey] = [2]string{"sr-a", "started-1"} // the leader's claim, under its key
 		b.eng.loseLock("sr-a")                                  // its renewals failed: another may take the lock
 		b.eng.blocks = "the record is failed"                   // the peer's key: a decision that releases
@@ -329,6 +331,12 @@ func TestNextHolderUnderAnotherRecordKeyLeavesARunningCapturesMarks(t *testing.T
 		}
 	}
 	res := b.cap.Attempt(context.Background(), "sr-a")
+	if !ran {
+		t.Fatalf("fixture: the peer must run during the leader's checkpoint (leader %s %q)", res.Outcome, res.Detail)
+	}
+	if peerRes.Outcome == CaptureCaptured || peerRes.Outcome == "" {
+		t.Errorf("the next holder: %s %q, want it not to capture", peerRes.Outcome, peerRes.Detail)
+	}
 	if len(during) > 0 {
 		t.Errorf("the next holder (%s %q) unmarked or released %v while the capture under %s ran", peerRes.Outcome, peerRes.Detail, during, leaderKey)
 	}
@@ -382,7 +390,9 @@ func TestNextHolderStartsNoCaptureOverOneUnderAnotherRecordKey(t *testing.T) {
 		var peerRes CaptureResult
 		var claimsBefore, ckBefore, unmarksBefore, claimsDuring, ckDuring, unmarksDuring int
 		var unmarkedDuring []string
+		ran := false
 		eng.during = func() {
+			ran = true
 			eng.records[leaderKey] = [2]string{"sr-a", "started-1"}
 			b.eng.loseLock("sr-a")
 			eng.during = nil
@@ -402,7 +412,13 @@ func TestNextHolderStartsNoCaptureOverOneUnderAnotherRecordKey(t *testing.T) {
 				}
 			}
 		}
-		_ = b.cap.Attempt(context.Background(), "sr-a")
+		lres := b.cap.Attempt(context.Background(), "sr-a")
+		if !ran {
+			t.Fatalf("mode=%s fixture: the peer must run during the leader's checkpoint (leader %s %q)", mode, lres.Outcome, lres.Detail)
+		}
+		if peerRes.Outcome != CaptureRefused && peerRes.Outcome != CaptureDeferred {
+			t.Errorf("mode=%s: the next holder: %s %q, want refused or deferred as a busy record", mode, peerRes.Outcome, peerRes.Detail)
+		}
 		t.Logf("mode=%s notClaimed=%v peer: outcome=%s detail=%q claims=%d checkpoints=%d unmarks=%d unmarkedPods=%v deleted=%v",
 			mode, notClaimed, peerRes.Outcome, peerRes.Detail, claimsDuring, ckDuring, unmarksDuring, unmarkedDuring, b.eng.deleted)
 		if claimsDuring > 0 || ckDuring > 0 {

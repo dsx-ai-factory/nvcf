@@ -13,6 +13,7 @@ import (
 	coordv1 "k8s.io/api/coordination/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/nscapture"
 )
@@ -26,8 +27,13 @@ const (
 
 var (
 	// nsLockDuration is the Lease's duration: another agent takes a lock
-	// over only after seeing its renew time stand still this long.
-	nsLockDuration = 60 * time.Second
+	// over only after seeing its renew time stand still this long. It
+	// covers the holder's validity (nsLockLostAfter: no write is sent
+	// after it) plus the longest a write already sent can take to be
+	// applied: the API server ends a request after its request timeout
+	// (apiserverRequestTimeout), so a release the old holder sent cannot
+	// land after another took the lock over.
+	nsLockDuration = 120 * time.Second
 	// nsLockRenewEvery is how often the holder renews it.
 	nsLockRenewEvery = 10 * time.Second
 	// nsLockLostAfter: a holder that has not renewed for this long counts
@@ -39,6 +45,11 @@ var (
 	// nsLockSweepEvery bounds how often an agent sweeps stale locks.
 	nsLockSweepEvery = 10 * time.Minute
 )
+
+// apiserverRequestTimeout is the API server's default request timeout
+// (kube-apiserver --request-timeout): the longest a non-watch request is
+// served before the server ends it.
+const apiserverRequestTimeout = 60 * time.Second
 
 func nsLockName(ns string) string { return nsLockPrefix + ns }
 
@@ -212,10 +223,15 @@ func (e *nsEngine) UnlockNamespace(ctx context.Context, ns, owner string) {
 	}
 }
 
-// sweepLocks deletes the namespace locks no agent has renewed for
-// nsLockStaleAfter (an agent that died holding one, for a namespace
-// nobody attempts again), at most every nsLockSweepEvery. Each delete is
-// bound to the Lease read: one renewed meanwhile stays.
+// sweepLocks deletes namespace locks no agent renewed for
+// nsLockStaleAfter: left by an agent that died holding them. Staleness is
+// judged by this agent's own observation, as a takeover is: a Lease is
+// deleted only once this agent has seen it unchanged (same UID and
+// resource version) for nsLockStaleAfter on its own clock, never by
+// comparing the Lease's renew time, written on another node's clock, with
+// this one's. The delete is bound to the Lease seen (UID and resource
+// version), so a renewal in between keeps it. At most once per
+// nsLockSweepEvery.
 func (n *nsCapture) sweepLocks(ctx context.Context) {
 	now := time.Now()
 	if last, ok := n.lockSwept.Load().(time.Time); ok && now.Sub(last) < nsLockSweepEvery {
@@ -227,14 +243,37 @@ func (n *nsCapture) sweepLocks(ctx context.Context) {
 	if err != nil {
 		return
 	}
+	listed := map[string]bool{}
 	for i := range list.Items {
 		l := &list.Items[i]
-		if l.Spec.RenewTime != nil && now.Sub(l.Spec.RenewTime.Time) < nsLockStaleAfter {
-			continue
+		listed[l.Name] = true
+		cur := lockSighting{uid: l.UID, rv: l.ResourceVersion, since: now}
+		if v, ok := n.lockSightings.Load(l.Name); ok {
+			if seen := v.(lockSighting); seen.uid == cur.uid && seen.rv == cur.rv {
+				if now.Sub(seen.since) < nsLockStaleAfter {
+					continue
+				}
+				rv, uid := l.ResourceVersion, l.UID
+				if err := leases.Delete(ctx, l.Name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &uid, ResourceVersion: &rv}}); err == nil {
+					n.a.log.WithField("lock", l.Name).Info("namespace capture: deleted a namespace lock no agent renewed")
+				}
+				n.lockSightings.Delete(l.Name)
+				continue
+			}
 		}
-		rv, uid := l.ResourceVersion, l.UID
-		if err := leases.Delete(ctx, l.Name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &uid, ResourceVersion: &rv}}); err == nil {
-			n.a.log.WithField("lock", l.Name).Info("namespace capture: deleted a namespace lock no agent renewed")
-		}
+		n.lockSightings.Store(l.Name, cur)
 	}
+	n.lockSightings.Range(func(k, _ any) bool {
+		if !listed[k.(string)] {
+			n.lockSightings.Delete(k)
+		}
+		return true
+	})
+}
+
+// lockSighting is a namespace lock as sweepLocks last saw it changed.
+type lockSighting struct {
+	uid   types.UID
+	rv    string
+	since time.Time
 }
