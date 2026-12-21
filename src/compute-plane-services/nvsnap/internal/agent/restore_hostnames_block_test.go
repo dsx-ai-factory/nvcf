@@ -447,7 +447,7 @@ func TestHostAliasesRepairTheLargestAcceptedBlockAfterACut(t *testing.T) {
 			block := whole[len(kubeletHosts):]
 			// kubelet's grown lines end on a line boundary of the block,
 			// past the padding, so the repair sees whole lines only.
-			lead := 2 + hostsCutPadBytes(len(kubeletHosts))
+			lead := 1 + len(hostsPadding(len(kubeletHosts)))
 			off := 0
 			for off < 10 {
 				off += bytes.IndexByte(block[off:], '\n') + 1

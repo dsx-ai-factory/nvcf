@@ -74,7 +74,7 @@ const maxHostsBytes = 1 << 20
 // included, so that any block written is one a repair can always put
 // back. The repair only appends (ensureHostAliases: a rewrite could drop
 // another writer's line), each append being the block after a padding
-// line of at most kubeletHostsReserveBytes (hostsCutPadBytes). A kubelet
+// of at most kubeletHostsReserveBytes (hostsPadding). A kubelet
 // rewrite around an append (kubelet's file of K bytes written at offset 0
 // over the append) leaves kubelet's lines and the append past K: with
 // K within the padding, the whole block; otherwise its tail, after which
@@ -82,14 +82,17 @@ const maxHostsBytes = 1 << 20
 // two appends (K cancels out: kubelet's lines replace the first K bytes
 // of the first), within maxHostsBytes. kubeletHostsReserveBytes bounds
 // kubelet's own lines as well (a few hundred bytes for a pod's file; more
-// with a long hostAliases list in the pod spec): assumed, not enforced.
+// with a long hostAliases list in the pod spec, or a host-network pod's
+// copy of the node's): a file of kubelet's lines over it is refused
+// before anything is written (ensureHostAliasesIn).
 const (
 	kubeletHostsReserveBytes = 64 << 10
 	maxHostsBlockBytes       = (maxHostsBytes - 2*(kubeletHostsReserveBytes+2)) / 2
 )
 
-// hostsCutPadBytes is the padding line ensureHostAliases writes ahead of
-// the block when appending to a file of n bytes: "#" and spaces. kubelet
+// hostsCutPadBytes is the size of the padding ensureHostAliases writes
+// ahead of the block when appending to a file of n bytes (hostsPadding:
+// short lines of "#" and spaces). kubelet
 // rewrites /etc/hosts by truncating it and writing its lines from offset
 // 0; an append between the two lands at offset 0, and kubelet's lines
 // (K bytes) then overwrite its first K bytes. While K is within the
@@ -97,12 +100,29 @@ const (
 // comment, and the block is whole. kubelet's lines are the start of the
 // file appended to, so K is at most n, unless they grew (a host-network
 // pod's file copies the node's /etc/hosts): the padding is twice n, at
-// least 4 KiB, at most kubeletHostsReserveBytes. Without it the cut could
+// least 4 KiB, at most kubeletHostsReserveBytes (kubelet's lines over it
+// are refused). Without it the cut could
 // land inside a line of the block, leaving a piece of its address
 // ("0.1.1.12" of "10.1.1.12") that resolvers take, above the block where
 // no append can override it (withHostAliases refuses it as a collision).
 func hostsCutPadBytes(n int) int {
 	return min(max(2*n, 4<<10), kubeletHostsReserveBytes)
+}
+
+// hostsPadLine is the length of each padding line, newline included:
+// short enough for any resolver's line buffer (Go's resolver stops
+// reading /etc/hosts at a line over 64 KiB; glibc's gethostbyname_r with
+// a caller's fixed buffer fails on one longer than that buffer).
+const hostsPadLine = 64
+
+// hostsPadding is the padding ahead of the block for a file of n bytes:
+// hostsCutPadBytes(n), rounded up to whole lines of "#" and spaces of
+// hostsPadLine bytes. What a cut leaves of a line is spaces, or "#" and
+// spaces: blank or a comment.
+func hostsPadding(n int) []byte {
+	line := append([]byte{'#'}, bytes.Repeat([]byte(" "), hostsPadLine-2)...)
+	line = append(line, '\n')
+	return bytes.Repeat(line, (hostsCutPadBytes(n)+hostsPadLine-1)/hostsPadLine)
 }
 
 const (
@@ -753,7 +773,7 @@ var errHostsChanging = errors.New("being rewritten")
 // block as wanted; otherwise (a kubelet rewrite cut the block) the block
 // is appended again from a fresh read, and the next call (keeper tick)
 // repairs a cut that lands after the read-back the same way. Each append
-// puts a padding line ahead of the block (hostsCutPadBytes), so a kubelet
+// puts padding ahead of the block (hostsPadding), so a kubelet
 // rewrite during it cuts the padding, not the block, unless kubelet's
 // lines grew past the padding. The tail of a cut block stays (it is not
 // the restore's to remove); one that names a restored name with another
@@ -791,6 +811,11 @@ func ensureHostAliasesIn(etc *confinedDir, p string, pid int, aliases []hostAlia
 		if !bytes.HasPrefix(cur, []byte(kubeletHostsHeader)) {
 			continue
 		}
+		if !bytes.Contains(cur, []byte(hostsBlockEnd)) && len(cur) > kubeletHostsReserveBytes {
+			// kubelet's lines alone: past the padding's bound, a kubelet
+			// rewrite during the append could cut a line of the block.
+			return fmt.Errorf("%s: kubelet's lines are %d bytes, over the %d the padding ahead of the restore's names keeps a kubelet rewrite out of; not written", p, len(cur), kubeletHostsReserveBytes)
+		}
 		want, err := withHostAliases(cur, aliases)
 		if err != nil {
 			return fmt.Errorf("%s: %w", p, err)
@@ -806,14 +831,13 @@ func ensureHostAliasesIn(etc *confinedDir, p string, pid int, aliases []hostAlia
 		}
 		// The block starts on a line of its own even when another
 		// writer added a line without a final newline after the read,
-		// after a padding line that a kubelet rewrite during the append
-		// cuts instead of the block (hostsCutPadBytes).
-		pad := hostsCutPadBytes(len(cur))
+		// after padding that a kubelet rewrite during the append
+		// cuts instead of the block (hostsPadding).
+		pad := hostsPadding(len(cur))
 		rest := bytes.TrimPrefix(want[len(cur):], []byte("\n"))
-		suffix := make([]byte, 0, 2+pad+len(rest))
-		suffix = append(suffix, '\n', '#')
-		suffix = append(suffix, bytes.Repeat([]byte(" "), pad-1)...)
+		suffix := make([]byte, 0, 1+len(pad)+len(rest))
 		suffix = append(suffix, '\n')
+		suffix = append(suffix, pad...)
 		suffix = append(suffix, rest...)
 		if len(cur)+len(suffix) > maxHostsBytes {
 			return fmt.Errorf("%s: with the restore's names: over %d bytes", p, maxHostsBytes)

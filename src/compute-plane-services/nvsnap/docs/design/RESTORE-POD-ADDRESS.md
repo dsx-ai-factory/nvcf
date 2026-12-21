@@ -175,12 +175,15 @@ The block is only ever appended, never written over the file (`appendHostsFile`)
 a sidecar added after the agent read it. A block that is there but not as wanted is refused, not rewritten, and the file
 is read back after the append to check the block. kubelet rewrites the file by truncating it and writing its lines from
 offset 0; an append between the two lands at offset 0 and kubelet's lines then overwrite its start. So each append puts
-a padding line (`#` and spaces: twice the file appended to, at least 4 KiB, at most 64 KiB; `hostsCutPadBytes`) ahead of
-the block: kubelet's lines are the start of that file, so the cut lands in the padding, and the block is whole
+padding (twice the file appended to, at least 4 KiB, at most 64 KiB; `hostsCutPadBytes`) ahead of the block, as lines
+of 64 bytes, `#` and spaces (`hostsPadding`): resolvers read a hosts line into a buffer (Go's resolver stops reading the
+file at a line over 64 KiB, and glibc's `gethostbyname_r` fails on one longer than its caller's buffer), so no line the
+restore writes is long (`TestHostAliasesWriteNoLongLine`). kubelet's lines are the start of the file appended to: kubelet's lines are the start of that file, so the cut lands in the padding, and the block is whole
 (`TestKubeletRewriteDuringTheAppendNeverMisnamesAName`: every kubelet file length from 217 to 616 bytes, cut mid-line
 too, leaves every name resolving first to its address; without the padding 7 of the 400 left a piece of an address,
-`0.1.1.12` of `10.1.1.12`, and the repair was refused for good). Only kubelet lines grown past the padding (a
-host-network pod's copy of the node's file) cut the block, leaving its tail after them; the block is then appended
+`0.1.1.12` of `10.1.1.12`, and the repair was refused for good). kubelet's lines over 64 KiB (a host-network pod's
+copy of a node's file that lists many hosts) are refused before anything is written, the restore failing
+(`TestHostAliasesRefuseKubeletLinesOverTheReserve`). Only kubelet lines grown past the padding after the install cut the block, leaving its tail after them; the block is then appended
 again from a fresh read, in the same call or at the keeper's next check. The tail stays, as another writer's lines, so
 the file then holds at most two appends (kubelet's lines replace the start of the first): a block is accepted only if
 two appends of it, padding included, fit in the hosts file's bound (`maxHostsBlockBytes`, about 448 KiB, 96 headless
