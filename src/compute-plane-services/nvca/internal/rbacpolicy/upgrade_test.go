@@ -90,9 +90,13 @@ func TestCustomSystemNamespace(t *testing.T) {
 
 	t.Run("operator marks and binds the custom system namespace", func(t *testing.T) {
 		allowed(t, patchLabelsLive(b, operator, custom, systemLabels()))
-		_, err := operator.RbacV1().RoleBindings(custom).Create(ctx,
-			namespacedBinding(custom, customAgent, operatorSubject()), metav1.CreateOptions{})
-		allowed(t, err)
+		// Admission reads the namespace from a cache that can lag the patch.
+		waitFor(t, func() error {
+			_, err := operator.RbacV1().RoleBindings(custom).Create(ctx,
+				namespacedBinding(custom, customAgent, operatorSubject()), metav1.CreateOptions{})
+			return err
+		})
+		var err error
 		// The operator binds the custom agent to its cluster-wide role.
 		_, err = b.admin.RbacV1().ClusterRoleBindings().Create(ctx, &rbacv1.ClusterRoleBinding{
 			ObjectMeta: metav1.ObjectMeta{Name: "nvca-custom"},
@@ -112,9 +116,11 @@ func TestCustomSystemNamespace(t *testing.T) {
 		_, err := agent.CoreV1().Namespaces().Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
 			Name: "sr-custom", Labels: map[string]string{witKey: "miniservice"}}}, metav1.CreateOptions{})
 		allowed(t, err)
-		_, err = agent.RbacV1().RoleBindings("sr-custom").Create(ctx,
-			namespacedBinding("sr-custom", customAgent), dryRun())
-		allowed(t, err)
+		waitFor(t, func() error {
+			_, err := agent.RbacV1().RoleBindings("sr-custom").Create(ctx,
+				namespacedBinding("sr-custom", customAgent), dryRun())
+			return err
+		})
 	})
 	t.Run("agent may not bind another agent", func(t *testing.T) {
 		_, err := agent.RbacV1().RoleBindings("sr-custom").Create(ctx,
@@ -177,8 +183,10 @@ func TestModelCacheNamespaceByName(t *testing.T) {
 	b.must(err)
 
 	t.Run("agent binds itself before marking it", func(t *testing.T) {
-		_, err := agent.RbacV1().RoleBindings(modelCacheNS).Create(ctx, namespacedBinding(modelCacheNS, agentSubject()), dryRun())
-		allowed(t, err)
+		waitFor(t, func() error {
+			_, err := agent.RbacV1().RoleBindings(modelCacheNS).Create(ctx, namespacedBinding(modelCacheNS, agentSubject()), dryRun())
+			return err
+		})
 	})
 	t.Run("agent starts a writer pod before marking it", func(t *testing.T) {
 		_, err := agent.CoreV1().Pods(modelCacheNS).Create(ctx, pod("writer"), dryRun())

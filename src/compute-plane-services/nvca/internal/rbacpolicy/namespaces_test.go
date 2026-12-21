@@ -125,9 +125,11 @@ func TestNamespaceBoundary(t *testing.T) {
 			_, err := b.admin.CoreV1().Namespaces().Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
 				Name: "old-requests", Labels: map[string]string{witKey: "pod_spec"}}}, metav1.CreateOptions{})
 			allowed(t, err)
-			_, err = agent.RbacV1().RoleBindings("old-requests").Create(ctx,
-				namespacedBinding("old-requests", agentSubject()), dryRun())
-			allowed(t, err)
+			waitFor(t, func() error {
+				_, err := agent.RbacV1().RoleBindings("old-requests").Create(ctx,
+					namespacedBinding("old-requests", agentSubject()), dryRun())
+				return err
+			})
 		})
 		t.Run("may not bind itself in the operator namespace", func(t *testing.T) {
 			_, err := agent.RbacV1().RoleBindings(operatorNS).Create(ctx,
