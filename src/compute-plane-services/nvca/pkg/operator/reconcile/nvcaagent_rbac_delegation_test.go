@@ -35,14 +35,14 @@ import (
 const chartPath = "../../../../../../deploy/helm/nvca-operator/nvca-operator"
 
 // Test_NVCAAgentRBAC_OperatorCanDelegate asserts the operator may bind the
-// agent to every role the chart ships for it.
+// agent to every role the chart ships for it, with bind on the role by name,
+// without holding the role's permissions itself.
 //
 // Kubernetes RBAC escalation prevention refuses a binding to a role whose
 // permissions the caller does not hold, unless the caller has bind on that
 // role. The operator sets the subjects of the agent's ClusterRoleBindings and
-// creates the agent's RoleBindings to the read roles, so a rule added to an
-// agent role without a matching operator rule fails on a customer's clean
-// install, before any feature flag is read.
+// creates the agent's RoleBindings to the read roles, so a role added to the
+// chart without bind here fails on a customer's clean install.
 func Test_NVCAAgentRBAC_OperatorCanDelegate(t *testing.T) {
 	operatorRules := renderOperatorClusterRoleRules(t)
 	agentRoles := renderChartClusterRoles(t, "templates/agent-rbac.yaml")
@@ -50,16 +50,55 @@ func Test_NVCAAgentRBAC_OperatorCanDelegate(t *testing.T) {
 
 	var missing []string
 	for _, cr := range agentRoles {
-		if covers(operatorRules, rbacv1.GroupName, "clusterroles", "bind", cr.Name) {
+		if !covers(operatorRules, rbacv1.GroupName, "clusterroles", "bind", cr.Name) {
+			missing = append(missing, "bind on ClusterRole "+cr.Name)
+		}
+		// Every agent role but the two read roles has a ClusterRoleBinding
+		// of the same name whose subjects the operator sets.
+		if strings.HasSuffix(cr.Name, "-agent-read") || strings.HasSuffix(cr.Name, "-agent-mirror-read") {
 			continue
 		}
-		for _, m := range uncovered(cr.Rules, operatorRules) {
-			missing = append(missing, cr.Name+": "+m)
+		if !covers(operatorRules, rbacv1.GroupName, "clusterrolebindings", "update", cr.Name) {
+			missing = append(missing, "update on ClusterRoleBinding "+cr.Name)
 		}
 	}
-	require.Emptyf(t, missing,
-		"the operator ClusterRole in %s must hold, or have bind on, every agent role.\nmissing: %s",
+	if !covers(operatorRules, rbacv1.GroupName, "clusterroles", "bind", "nvca-namespaced") {
+		missing = append(missing, "bind on ClusterRole nvca-namespaced")
+	}
+	require.Emptyf(t, missing, "the operator ClusterRole in %s must let it bind the agent.\nmissing: %s",
 		chartPath, strings.Join(missing, "\n         "))
+}
+
+// Test_OperatorClusterRole_LeastPrivilege fails if the operator's
+// cluster-wide role again grants Secrets, ConfigMaps, impersonation,
+// escalation, unrestricted bind, or ClusterRole and ClusterRoleBinding
+// creation or changes beyond the names it manages.
+func Test_OperatorClusterRole_LeastPrivilege(t *testing.T) {
+	for _, r := range renderOperatorClusterRoleRules(t) {
+		for _, g := range r.APIGroups {
+			for _, res := range r.Resources {
+				if g == "" && (res == "secrets" || res == "configmaps" || res == "*") {
+					t.Errorf("operator ClusterRole grants %v on %q cluster-wide", r.Verbs, res)
+				}
+				if contains(r.Verbs, "impersonate") || contains(r.Verbs, "escalate") || contains(r.Verbs, "*") {
+					t.Errorf("operator ClusterRole grants %v on %s/%s", r.Verbs, g, res)
+				}
+				if contains(r.Verbs, "bind") && len(r.ResourceNames) == 0 {
+					t.Errorf("operator ClusterRole grants bind on every %s/%s", g, res)
+				}
+				if g == rbacv1.GroupName && (res == "clusterroles" || res == "clusterrolebindings") {
+					if contains(r.Verbs, "create") {
+						t.Errorf("operator ClusterRole grants create on %s", res)
+					}
+					for _, v := range []string{"update", "patch", "delete"} {
+						if contains(r.Verbs, v) && len(r.ResourceNames) == 0 {
+							t.Errorf("operator ClusterRole grants %s on every %s", v, res)
+						}
+					}
+				}
+			}
+		}
+	}
 }
 
 // Test_AgentClusterRoles_NoClusterWideSecretsOrImpersonation is the

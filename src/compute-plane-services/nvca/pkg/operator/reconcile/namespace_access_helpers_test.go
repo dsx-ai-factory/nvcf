@@ -77,7 +77,7 @@ func testNamespaceGuardPolicy() *admissionregistrationv1.ValidatingAdmissionPoli
 	fail := admissionregistrationv1.Fail
 	return &admissionregistrationv1.ValidatingAdmissionPolicy{
 		ObjectMeta: metav1.ObjectMeta{Name: testNamespaceGuardName,
-			Annotations: map[string]string{GuardCapabilitiesAnnotation: `["` + AgentBoundaryCapability + `"]`}},
+			Annotations: map[string]string{GuardCapabilitiesAnnotation: `["` + AgentBoundaryCapability + `","` + OperatorRBACCapability + `"]`}},
 		Spec: admissionregistrationv1.ValidatingAdmissionPolicySpec{FailurePolicy: &fail},
 	}
 }

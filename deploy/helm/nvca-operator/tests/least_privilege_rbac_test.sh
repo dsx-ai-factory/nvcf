@@ -53,8 +53,8 @@ test "$(q "${binding} | .spec.policyName" "${manifest}")" = "${guard}" ||
 test "$(q "${binding} | .spec.validationActions | join(\",\")" "${manifest}")" = "Deny" ||
   fail "namespace guard binding must deny"
 capabilities="$(q "${policy} | .metadata.annotations.\"nvca.nvcf.nvidia.io/guard-capabilities\"" "${manifest}")"
-test "${capabilities}" = '["agent-boundary/v1"]' ||
-  fail "namespace guard capabilities are '${capabilities}', expected [\"agent-boundary/v1\"]"
+test "${capabilities}" = '["agent-boundary/v1","operator-rbac/v1"]' ||
+  fail "namespace guard capabilities are '${capabilities}', expected agent-boundary/v1 and operator-rbac/v1"
 
 identities="$(q "${policy} | .spec.matchConditions[0].expression" "${manifest}")"
 grep -qF '"system:serviceaccount:nvca-operator:nvca-operator-helm-nvca-operator"' <<<"${identities}" ||
@@ -143,6 +143,40 @@ render "${extra}" --set-string 'agentConfig.mergeConfig=cluster:
 test -n "$(q 'select(.kind == "ClusterRole" and .metadata.name == "nvca-operator-helm-nvca-operator-agent-k8s") | .rules[] | select(.resources[] == "dynamographdeployments") | .verbs' "${extra}")" ||
   fail "an allowed extra type is missing from the agent's Kubernetes role"
 
+# The operator creates no ClusterRole or ClusterRoleBinding, changes only its
+# own ClusterRole by name, and changes or deletes others only by name.
+test -z "$(q "${op_rules} | select(.resources[] | test(\"^cluster(roles|rolebindings)$\")) | select(.verbs[] == \"create\") | .resources" "${manifest}")" ||
+  fail "the operator may create ClusterRoles or ClusterRoleBindings"
+cr_writes="$(q "${op_rules} | select(.resources[] == \"clusterroles\") | select(.verbs[] | test(\"^(update|patch)$\")) | (.resourceNames // [\"*\"]) | join(\",\")" "${manifest}")"
+test "${cr_writes}" = "nvca-operator-helm-nvca-operator" ||
+  fail "the operator may change ClusterRoles other than its own: '${cr_writes}'"
+test -z "$(q "${op_rules} | select(.resources[] | test(\"^cluster(roles|rolebindings)$\")) | select(.verbs[] | test(\"^(update|patch|delete)$\")) | select((.resourceNames // []) | length == 0) | .resources" "${manifest}")" ||
+  fail "the operator may change or delete any ClusterRole or ClusterRoleBinding"
+
+# No ClusterRole the chart binds cluster-wide may impersonate, escalate, or
+# bind without a name, and none that runs outside uninstall may read Secrets
+# or ConfigMaps or write workloads. The pre-delete cleanup hook exists only
+# while the release is being removed.
+hooks="$(q 'select(.kind == "ClusterRoleBinding" and .metadata.annotations."helm.sh/hook" != null) | .roleRef.name' "${manifest}")"
+cluster_bound="$(q 'select(.kind == "ClusterRoleBinding") | .roleRef.name' "${manifest}")"
+while IFS= read -r role; do
+  [ -n "${role}" ] || continue
+  rules="select(.kind == \"ClusterRole\" and .metadata.name == \"${role}\") | .rules[]"
+  if ! grep -qxF -- "${role}" <<<"${hooks}" &&
+    [ -n "$(q "${rules} | select(.apiGroups[] == \"\") | select(.resources[] | test(\"^(secrets|configmaps|\\\\*)$\")) | .verbs" "${manifest}")" ]; then
+    fail "cluster-wide ClusterRole ${role} grants Secret or ConfigMap access"
+  fi
+  if [ -n "$(q "${rules} | select(.verbs[] | test(\"^(impersonate|escalate|\\\\*)$\")) | .resources" "${manifest}")" ]; then
+    fail "cluster-wide ClusterRole ${role} grants impersonate or escalate"
+  fi
+  if [ -n "$(q "${rules} | select(.verbs[] == \"bind\") | select((.resourceNames // []) | length == 0) | .resources" "${manifest}")" ]; then
+    fail "cluster-wide ClusterRole ${role} grants bind without resourceNames"
+  fi
+  if ! grep -qxF -- "${role}" <<<"${hooks}" && [ -n "$(q "${rules} | select(.resources[] | test(\"^(pods|pods/exec|pods/attach|deployments|replicasets|statefulsets|daemonsets|jobs|cronjobs|serviceaccounts/token)$\")) | select(.verbs[] | test(\"^(create|update|patch|\\\\*)$\")) | .resources" "${manifest}")" ]; then
+    fail "cluster-wide ClusterRole ${role} grants workload writes"
+  fi
+done <<<"${cluster_bound}"
+
 namespaced='select(.kind == "ClusterRole" and .metadata.name == "nvca-namespaced") | .rules[]'
 test -n "$(q "${namespaced} | select(.resources[] == \"secrets\") | .verbs" "${manifest}")" ||
   fail "nvca-namespaced is missing"
@@ -156,7 +190,11 @@ test -z "$(q 'select(.kind == "RoleBinding" and .roleRef.name == "nvca-namespace
 
 op_rules='select(.kind == "ClusterRole" and .metadata.name == "nvca-operator-helm-nvca-operator") | .rules[]'
 bind_names="$(q "${op_rules} | select(.resources[] == \"clusterroles\") | select(.verbs[] == \"bind\") | (.resourceNames // [\"*\"]) | join(\",\")" "${manifest}")"
-test "${bind_names}" = "nvca-namespaced" ||
-  fail "the operator may bind ClusterRoles other than nvca-namespaced: '${bind_names}'"
+want_binds="nvca-namespaced"
+for suffix in "" -node-labels -k8s -nvlink -provisioning -read -mirror-read; do
+  want_binds="${want_binds},nvca-operator-helm-nvca-operator-agent${suffix}"
+done
+test "${bind_names}" = "${want_binds}" ||
+  fail "the operator may bind ClusterRoles other than nvca-namespaced and the agent's roles: '${bind_names}'"
 
 echo "least-privilege-rbac: ok"
