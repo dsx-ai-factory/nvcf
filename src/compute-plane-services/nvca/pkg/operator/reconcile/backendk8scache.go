@@ -54,6 +54,7 @@ import (
 	"k8s.io/client-go/tools/record"
 	"k8s.io/client-go/util/retry"
 
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/util/k8sutil"
 	nvidiaiov1 "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/apis/nvcf/v1"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/client/clientset/versioned/scheme"
 	nvcabeinformers "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/client/informers/externalversions"
@@ -1279,6 +1280,17 @@ func (bc *BackendK8sCache) syncNVCFBackend(ctx context.Context, nb *nvidiaiov1.N
 	// Set cluster source if empty for downstream conditionals.
 	if nbMerged.Spec.ClusterSource == "" {
 		nbMerged.Spec.ClusterSource = bc.clusterSource
+	}
+
+	// Keep the system and requests namespaces marked as NVCA's on every sync.
+	// A failure is logged and retried on the next sync; it does not stop the
+	// rest of the sync.
+	if err := bc.repairNamespaceMarkers(ctx, nbMerged); err != nil {
+		if k8sutil.IsTransientK8sError(err) {
+			log.WithError(err).Debug("Could not check NVCA namespace labels; retrying on the next sync")
+		} else {
+			log.WithError(err).Error("Could not restore NVCA namespace labels; retrying on the next sync")
+		}
 	}
 
 	// Ensure CRDs always exist, regardless of rollout status.

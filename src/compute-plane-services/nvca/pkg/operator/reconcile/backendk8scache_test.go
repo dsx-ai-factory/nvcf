@@ -501,6 +501,7 @@ func newTestScheme() *runtime.Scheme {
 func mockKubeClientsForIntegrationTests() *kubeclients.KubeClients {
 	scheme := newTestScheme()
 	k8sClient := fakek8sclient.NewSimpleClientset(newStaticGPUSConfigMap())
+	allowAccessReviews(k8sClient)
 	discClient := k8sClient.Discovery().(*fakediscovery.FakeDiscovery)
 	icmsCRD := makeICMSRequestCRD()
 	icmsGVK := schema.GroupVersionKind{
@@ -578,6 +579,7 @@ func mockKubeClients() *kubeclients.KubeClients {
 			Data: map[string]string{nvcastorage.StorageCapabilityConfigMapKey: testStorageCapabilityCatalog},
 		},
 	)
+	allowAccessReviews(k8sClient)
 	discClient := k8sClient.Discovery().(*fakediscovery.FakeDiscovery)
 	icmsCRD := makeICMSRequestCRD()
 	icmsGVK := schema.GroupVersionKind{

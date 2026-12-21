@@ -1122,7 +1122,7 @@ v1.Pod utils
 
 	gotRes, err = r.Reconcile(ctx, req)
 	require.NoError(t, err)
-	assert.Equal(t, reconcile.Result{}, gotRes)
+	assert.Equal(t, reconcile.Result{RequeueAfter: r.K8sTimeConfig.RunningStatusRequeueInterval}, gotRes)
 
 	sms = &v1alpha1.MiniService{}
 	err = r.Client.Get(ctx, client.ObjectKeyFromObject(ms), sms)
@@ -2990,7 +2990,7 @@ rules:
 
 	gotRes, err = r.Reconcile(ctx, req)
 	require.NoError(t, err)
-	assert.Equal(t, reconcile.Result{}, gotRes)
+	assert.Equal(t, reconcile.Result{RequeueAfter: r.K8sTimeConfig.RunningStatusRequeueInterval}, gotRes)
 
 	sms := &v1alpha1.MiniService{}
 	err = r.Client.Get(ctx, client.ObjectKeyFromObject(ms), sms)
@@ -3584,7 +3584,7 @@ rules:
 
 	gotRes, err = r.Reconcile(ctx, req)
 	require.NoError(t, err)
-	assert.Equal(t, reconcile.Result{}, gotRes)
+	assert.Equal(t, reconcile.Result{RequeueAfter: r.K8sTimeConfig.RunningStatusRequeueInterval}, gotRes)
 
 	err = r.Client.Get(ctx, client.ObjectKeyFromObject(ms), ms)
 	require.NoError(t, err)
@@ -3625,7 +3625,7 @@ rules:
 
 	gotRes, err = r.Reconcile(ctx, req)
 	require.NoError(t, err)
-	assert.Equal(t, reconcile.Result{}, gotRes)
+	assert.Equal(t, reconcile.Result{RequeueAfter: r.K8sTimeConfig.RunningStatusRequeueInterval}, gotRes)
 
 	err = r.Client.Get(ctx, client.ObjectKeyFromObject(ms), ms)
 	require.NoError(t, err)
@@ -5695,4 +5695,74 @@ func TestSaveWorkloadConfigUsesTargetedSSA(t *testing.T) {
 	assert.Equal(t, wantSpec.ICMSRequestName, got.Spec.ICMSRequestName)
 	assert.Empty(t, cmp.Diff(wantSpec.HelmChartConfig, got.Spec.HelmChartConfig))
 	assert.Empty(t, cmp.Diff(desired, got.Spec.WorkloadConfig))
+}
+
+// TestSetUpInstanceNamespace_TransientErrorsRequeue checks that a transient
+// error from the agent's binding requeues quietly, and any other error still
+// fails the reconcile.
+func TestSetUpInstanceNamespace_TransientErrorsRequeue(t *testing.T) {
+	denied := apierrors.NewForbidden(apischema.GroupResource{Resource: "rolebindings"}, "nvca-namespaced", errors.New("denied"))
+	for _, tc := range []struct {
+		name    string
+		bindErr error
+		want    reconcile.Result
+		wantErr error
+	}{
+		{name: "bound"},
+		{name: "unavailable", bindErr: apierrors.NewServiceUnavailable("unavailable"), want: reconcile.Result{Requeue: true}},
+		{name: "throttled", bindErr: apierrors.NewTooManyRequests("slow down", 1), want: reconcile.Result{Requeue: true}},
+		{name: "forbidden", bindErr: denied, wantErr: denied},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, _ := newFakeClient(mgrScheme)
+			r := &Reconciler{
+				Client:          c,
+				namespaceAccess: func(context.Context, string) error { return tc.bindErr },
+			}
+			ms := &v1alpha1.MiniService{Spec: v1alpha1.MiniServiceSpec{Namespace: "sr-new"}}
+
+			res, err := r.setUpInstanceNamespace(newTestContext(), ms, &nvcav2beta1.ICMSRequest{})
+			assert.Equal(t, tc.want, res)
+			if tc.wantErr != nil {
+				require.ErrorIs(t, err, tc.wantErr)
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
+}
+
+// TestEnsureInstanceNamespace_BindsAgent checks that the agent binds itself
+// in the instance namespace it creates, and that a failed binding fails the
+// step instead of leaving the namespace without access.
+func TestEnsureInstanceNamespace_BindsAgent(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		bindErr error
+	}{
+		{name: "bound"},
+		{name: "binding fails", bindErr: errors.New("forbidden")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := newTestContext()
+			c, _ := newFakeClient(mgrScheme)
+			var bound []string
+			r := &Reconciler{
+				Client: c,
+				namespaceAccess: func(_ context.Context, namespace string) error {
+					bound = append(bound, namespace)
+					return tc.bindErr
+				},
+			}
+			ms := &v1alpha1.MiniService{Spec: v1alpha1.MiniServiceSpec{Namespace: "sr-new"}}
+
+			err := r.ensureInstanceNamespace(ctx, ms, &nvcav2beta1.ICMSRequest{})
+			assert.Equal(t, []string{"sr-new"}, bound)
+			if tc.bindErr != nil {
+				require.ErrorIs(t, err, tc.bindErr)
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
 }

@@ -41,6 +41,7 @@ const (
 	defaultNamespaceStuckTimeout                     = 5 * time.Minute
 	defaultFailingObjectsBackoffTimeout              = 90 * time.Second
 	defaultFailingObjectsBackoffRequeueInterval      = 30 * time.Second
+	defaultRunningStatusRequeueInterval              = 5 * time.Minute
 	defaultWorkerContainerRestartCountToFailInstance = RestartCountToFailInstance
 	defaultWorkerContainerRestartScoreDecayPeriod    = time.Hour
 )
@@ -82,6 +83,9 @@ type TimeConfig struct {
 	FailingObjectsBackoffTimeout time.Duration
 	// FailingObjectsBackoffRequeueInterval is the interval to requeue reconciliation when objects are failing within the backoff period.
 	FailingObjectsBackoffRequeueInterval time.Duration
+	// RunningStatusRequeueInterval bounds how long a Running MiniService goes without a status check. Rendered
+	// Secrets and ConfigMaps are not watched, so a deleted one is detected at the next check.
+	RunningStatusRequeueInterval time.Duration
 	// WorkerContainerRestartCountToFailInstance is the NVCA worker container restart count at which a Pod is
 	// considered to be in a restart loop and its instance is marked failed. Other containers always use 3.
 	WorkerContainerRestartCountToFailInstance int32
@@ -169,6 +173,9 @@ func (t *TimeConfig) Complete() *TimeConfig {
 	}
 	if t.FailingObjectsBackoffRequeueInterval == 0 {
 		t.FailingObjectsBackoffRequeueInterval = defaultFailingObjectsBackoffRequeueInterval
+	}
+	if t.RunningStatusRequeueInterval == 0 {
+		t.RunningStatusRequeueInterval = defaultRunningStatusRequeueInterval
 	}
 	if t.WorkerContainerRestartCountToFailInstance <= 0 {
 		t.WorkerContainerRestartCountToFailInstance = defaultWorkerContainerRestartCountToFailInstance

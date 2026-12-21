@@ -113,6 +113,10 @@ type Reconciler struct {
 	newImpersonatingClient func(namespace string) (client.Client, error)
 	// Creatse a function that checks verb permissions for resources, caching responses per GVK in caniCache.
 	newPermissionsChecker func(caniCache map[schema.GroupVersionKind]error, verbs []string) permissionCheckerFunc
+	// namespaceAccess binds the agent to the nvca-namespaced ClusterRole in
+	// an instance namespace. The controller always sets it; it is nil only
+	// in tests that build a Reconciler directly.
+	namespaceAccess func(ctx context.Context, namespace string) error
 
 	// Cache of failed workload update attempts by revision to avoid unnecessary expensive operations like rendering.
 	failedWorkloadUpdateRevisionCache     map[string]error
@@ -256,6 +260,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 					})
 				}
 			}
+			res = withRunningStatusRequeue(res, rerr, msCopy.Status.Phase, r.K8sTimeConfig.RunningStatusRequeueInterval)
 		case v1alpha1.MiniServiceCompleted:
 			log.Info("Skipping reconcile on completed MiniService")
 			return reconcile.Result{}, nil
@@ -668,8 +673,8 @@ func (r *Reconciler) doInstall(ctx context.Context,
 	genericWorkloadMutator := newGenericMutator(r.FeatureFlagFetcher, ms, icmsReq,
 		r.ClusterRegion, r.ClusterName, functionName, taskName, false)
 
-	if err := r.ensureInstanceNamespace(ctx, ms, icmsReq); err != nil {
-		return reconcile.Result{}, err
+	if res, err := r.setUpInstanceNamespace(ctx, ms, icmsReq); err != nil || !res.IsZero() {
+		return res, err
 	}
 
 	transportTLSObjs := append([]client.Object{utilsPod}, workloadObjs...)
@@ -1081,6 +1086,28 @@ func (r *Reconciler) doUpdateWorkload(ctx context.Context,
 	return reconcile.Result{}, nil
 }
 
+func (r *Reconciler) ensureNamespaceAccess(ctx context.Context, namespace string) error {
+	if r.namespaceAccess == nil {
+		return nil
+	}
+	return r.namespaceAccess(ctx, namespace)
+}
+
+// setUpInstanceNamespace runs ensureInstanceNamespace for doInstall. A
+// transient API error, from the namespace or from the agent's binding in it,
+// requeues without counting as a reconcile failure.
+func (r *Reconciler) setUpInstanceNamespace(ctx context.Context,
+	ms *v1alpha1.MiniService,
+	icmsReq *nvcav2beta1.ICMSRequest,
+) (reconcile.Result, error) {
+	err := r.ensureInstanceNamespace(ctx, ms, icmsReq)
+	if err != nil && k8sutil.IsTransientK8sError(err) {
+		logf.FromContext(ctx).V(1).Info("Transient error setting up the instance namespace, will retry", "error", err)
+		return reconcile.Result{Requeue: true}, nil
+	}
+	return reconcile.Result{}, err
+}
+
 func (r *Reconciler) ensureInstanceNamespace(
 	ctx context.Context,
 	ms *v1alpha1.MiniService,
@@ -1133,6 +1160,12 @@ func (r *Reconciler) ensureInstanceNamespace(
 		}
 	} else {
 		return err
+	}
+
+	// Bind the agent to nvca-namespaced here, so it keeps write access in
+	// this namespace without a cluster-wide role.
+	if err := r.ensureNamespaceAccess(ctx, namespaceName); err != nil {
+		return fmt.Errorf("grant agent access to namespace %s: %w", namespaceName, err)
 	}
 
 	return nil
@@ -2294,4 +2327,20 @@ func ephemeralModelCacheInitEnv(
 	data["INSTANCE_ID"] = ms.Name
 
 	return data, initImage, nil
+}
+
+// withRunningStatusRequeue schedules the next status check of a Running MiniService when the status path set
+// none. Rendered Secrets and ConfigMaps are not watched, so without it a deleted one would go unnoticed until an
+// unrelated event.
+func withRunningStatusRequeue(res reconcile.Result, err error, phase v1alpha1.MiniServicePhase,
+	interval time.Duration) reconcile.Result {
+	if err != nil || phase != v1alpha1.MiniServiceRunning || interval <= 0 {
+		return res
+	}
+	//nolint:staticcheck // Requeue is read only to keep an immediate requeue the status path asked for.
+	if res.Requeue || (res.RequeueAfter > 0 && res.RequeueAfter <= interval) {
+		return res
+	}
+	res.RequeueAfter = interval
+	return res
 }

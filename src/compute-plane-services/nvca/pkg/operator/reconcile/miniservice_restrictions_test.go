@@ -95,6 +95,7 @@ func TestSetupNVCAMiniServiceInfra(t *testing.T) {
 			_ = admissionregistrationv1.AddToScheme(s)
 
 			k8sClient := fake.NewSimpleClientset()
+			allowAccessReviews(k8sClient)
 			clients := &kubeclients.KubeClients{
 				K8s: k8sClient,
 			}
@@ -153,6 +154,7 @@ func TestSetupMiniServiceRBACConfigmap(t *testing.T) {
 			_ = corev1.AddToScheme(s)
 
 			k8sClient := fake.NewSimpleClientset()
+			allowAccessReviews(k8sClient)
 			clients := &kubeclients.KubeClients{
 				K8s: k8sClient,
 			}
@@ -208,6 +210,7 @@ func TestSetupMiniServiceValidatingWebhook(t *testing.T) {
 			_ = admissionregistrationv1.AddToScheme(s)
 
 			k8sClient := fake.NewSimpleClientset()
+			allowAccessReviews(k8sClient)
 			clients := &kubeclients.KubeClients{
 				K8s: k8sClient,
 			}
@@ -302,6 +305,7 @@ rules:
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			k8sClient := fake.NewSimpleClientset()
+			allowAccessReviews(k8sClient)
 			clients := &kubeclients.KubeClients{
 				K8s: k8sClient,
 			}
@@ -339,6 +343,7 @@ rules:
 func TestSetupMiniServiceValidatingWebhook_CoversConfigMaps(t *testing.T) {
 	ctx := context.WithValue(context.Background(), logrus.StandardLogger(), logrus.New())
 	k8sClient := fake.NewSimpleClientset()
+	allowAccessReviews(k8sClient)
 	bc := &BackendK8sCache{clients: &kubeclients.KubeClients{K8s: k8sClient}}
 	nb := &nvidiaiov1.NVCFBackend{ObjectMeta: metav1.ObjectMeta{Name: "test-backend", Namespace: "default"}}
 
@@ -355,4 +360,31 @@ func TestSetupMiniServiceValidatingWebhook_CoversConfigMaps(t *testing.T) {
 	}
 	assert.Contains(t, coreResources, "configmaps")
 	assert.Contains(t, coreResources, "serviceaccounts")
+}
+
+// Without the operator's identity the webhook is still saved with the agent
+// exempt, so the agent can start, but the step fails so the rollout retries
+// it; once the identity is known, the operator is exempt too.
+func TestSetupMiniServiceValidatingWebhook_RetriesWithoutOperatorIdentity(t *testing.T) {
+	ctx := context.WithValue(context.Background(), logrus.StandardLogger(), logrus.New())
+	k8sClient := fake.NewSimpleClientset()
+	bc := &BackendK8sCache{clients: &kubeclients.KubeClients{K8s: k8sClient}}
+	nb := &nvidiaiov1.NVCFBackend{ObjectMeta: metav1.ObjectMeta{Name: "test-backend", Namespace: "default"}}
+	cert := WebhookCert{CACertBytes: []byte("test-ca-cert")}
+	exemption := func() string {
+		vw, err := k8sClient.AdmissionregistrationV1().ValidatingWebhookConfigurations().
+			Get(ctx, nvcaoptypes.NVCAModuleName, metav1.GetOptions{})
+		require.NoError(t, err)
+		require.Len(t, vw.Webhooks[0].MatchConditions, 1)
+		return vw.Webhooks[0].MatchConditions[0].Expression
+	}
+
+	err := bc.setupMiniServiceValidatingWebhook(ctx, nb, cert)
+	require.Error(t, err, "an unknown operator identity must not count as done")
+	assert.Contains(t, exemption(), "system:serviceaccount:"+DefaultNVCASystemNamespace+":nvca")
+	assert.NotContains(t, exemption(), testOperatorUsername)
+
+	allowAccessReviews(k8sClient)
+	require.NoError(t, bc.setupMiniServiceValidatingWebhook(ctx, nb, cert))
+	assert.Contains(t, exemption(), testOperatorUsername)
 }

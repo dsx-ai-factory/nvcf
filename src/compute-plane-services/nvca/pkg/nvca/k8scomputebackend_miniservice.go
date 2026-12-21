@@ -477,6 +477,11 @@ func (c *BackendK8sCache) ensureHelmChartRBACFromConfigMap(ctx context.Context, 
 	rbacCM *corev1.ConfigMap) (string, error) {
 	log := core.GetLogger(ctx)
 
+	// The Role below may only grant what the agent itself holds here.
+	if err := c.ensureAgentNamespaceAccess(ctx, namespace); err != nil {
+		return "", err
+	}
+
 	instanceSAName := miniservice.HelmChartInstanceServiceAccountName
 	sa, err := c.clients.K8s.CoreV1().ServiceAccounts(namespace).Get(ctx, instanceSAName, metav1.GetOptions{})
 	if err != nil {

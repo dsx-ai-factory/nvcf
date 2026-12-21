@@ -282,18 +282,8 @@ func validateRequestsNamespaceConfig(mergeCfg nvcaconfig.Config) error {
 	return nil
 }
 
-func (bc *BackendK8sCache) setupRequestsNamespace(ctx context.Context, requestsNamespace string) error {
-	labels := map[string]string{
-		// This namespace will be reconciled by the ICMSRequest controller in NVCA
-		// so must be managed by it.
-		ManagedbyLabelKey:                   nvcaoptypes.NVCAModuleName,
-		nvcatypes.WorkloadInstanceTypeLabel: WorkloadInstanceTypeValuePodSpec,
-	}
-
-	// set the label for gxcache if enabled
-	if bc.enableGXCache {
-		labels[clustermgmt.ShaderCacheLabelKey] = strconv.FormatBool(true)
-	}
+func (bc *BackendK8sCache) setupRequestsNamespace(ctx context.Context, nb *nvidiaiov1.NVCFBackend, requestsNamespace string) error {
+	labels, ownedKeys := bc.requestsNamespaceLabels()
 
 	reqNSObj := &corev1.Namespace{
 		ObjectMeta: metav1.ObjectMeta{
@@ -312,11 +302,12 @@ func (bc *BackendK8sCache) setupRequestsNamespace(ctx context.Context, requestsN
 		return fmt.Errorf("failed to get namespace %v: %w", requestsNamespace, err)
 	}
 
-	// The GXCache label is NVCA-owned but conditional, so name it explicitly: reconciliation drops it from the
-	// namespace once the feature is turned off, while leaving metadata owned by other controllers alone.
-	ownedKeys := namespaceOwnedKeys{labels: []string{clustermgmt.ShaderCacheLabelKey}}
 	if err := bc.createOrUpdateNamespace(ctx, reqNSObj, ownedKeys); err != nil {
 		return fmt.Errorf("failed to setup namespace %v: %w", reqNSObj.Name, err)
+	}
+
+	if err := bc.ensureNamespaceAccess(ctx, nb, requestsNamespace); err != nil {
+		return err
 	}
 
 	defaultSA := &corev1.ServiceAccount{
@@ -347,6 +338,10 @@ func (bc *BackendK8sCache) setupSystemNamespace(ctx context.Context, nb *nvidiai
 
 	if err := bc.createOrUpdateNamespace(ctx, sysNSObj, namespaceOwnedKeys{}); err != nil {
 		return fmt.Errorf("failed to setup namespace %s: %v", sysNSObj.Name, err)
+	}
+
+	if err := bc.ensureNamespaceAccess(ctx, nb, systemNamespace); err != nil {
+		return err
 	}
 
 	// setup resource quota on systemNamespace
@@ -564,7 +559,7 @@ func (bc *BackendK8sCache) setupNVCAAgentInfra(
 		return fmt.Errorf("failed to resolve requests namespace for NVCFBackend %v/%v, err: %w",
 			nb.Namespace, nb.Name, err)
 	}
-	if err := bc.setupRequestsNamespace(ctx, requestsNamespace); err != nil {
+	if err := bc.setupRequestsNamespace(ctx, nb, requestsNamespace); err != nil {
 		return requestsNamespaceSetupError(requestsNamespace, err)
 	}
 

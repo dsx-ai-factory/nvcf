@@ -43,6 +43,7 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	toolscache "k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/util/workqueue"
@@ -180,6 +181,15 @@ func BuildController(ctx context.Context,
 		}
 	}
 
+	kube, err := kubernetes.NewForConfig(mgr.GetConfig())
+	if err != nil {
+		return fmt.Errorf("create kubernetes client: %w", err)
+	}
+	agentSubject := []rbacv1.Subject{k8sutil.AgentSubject(opts.SystemNamespace)}
+	namespaceAccess := func(ctx context.Context, namespace string) error {
+		return k8sutil.EnsureNamespaceAccess(ctx, kube, namespace, agentSubject)
+	}
+
 	r := &Reconciler{
 		ControllerOptions: opts,
 		cfg:               cfg,
@@ -208,6 +218,7 @@ func BuildController(ctx context.Context,
 			return c, err
 		},
 		newPermissionsChecker:             newSelfSubjectAccessReviewPermissionsChecker,
+		namespaceAccess:                   namespaceAccess,
 		failedWorkloadUpdateRevisionCache: map[string]error{},
 	}
 
@@ -267,13 +278,14 @@ func BuildController(ctx context.Context,
 		For(&nvcav1alpha1.MiniService{}).
 		// Labels will be set on these objects and their children
 		// in order to capture events by un-owned objects by the same type.
+		// Secrets and ConfigMaps are not watched: a watch is cluster-wide, and
+		// the agent must not need cluster-wide list or watch on them. Running
+		// MiniServices are rechecked every RunningStatusRequeueInterval instead.
 		Watches(&nvcav1.StorageRequest{}, miniserviceLabelEventHandler).
 		Watches(&batchv1.Job{}, miniserviceLabelEventHandler).
 		Watches(&batchv1.CronJob{}, miniserviceLabelEventHandler).
 		Watches(&corev1.Namespace{}, miniserviceLabelEventHandler).
 		Watches(&corev1.Pod{}, miniserviceLabelEventHandler).
-		Watches(&corev1.Secret{}, miniserviceLabelEventHandler).
-		Watches(&corev1.ConfigMap{}, miniserviceLabelEventHandler).
 		Watches(&corev1.Service{}, miniserviceLabelEventHandler).
 		Watches(&corev1.PersistentVolumeClaim{}, miniserviceLabelEventHandler).
 		Watches(&appsv1.Deployment{}, miniserviceLabelEventHandler).

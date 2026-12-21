@@ -36,13 +36,10 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
-	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/runtime/serializer"
-	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes"
-	"k8s.io/client-go/tools/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
@@ -119,36 +116,24 @@ func newMiniserviceMutatingWebhook(ctx context.Context, k8sClient kubernetes.Int
 
 	go wh.metaCacheCleanup(ctx)
 
-	if err := wh.initConfigMapInformer(ctx, k8sClient); err != nil {
-		return nil, err
-	}
+	wh.initConfigMapGetter(ctx, k8sClient)
 
 	return wh, nil
 }
 
-func (w *miniserviceMutatingWebhook) initConfigMapInformer(ctx context.Context, k8sClient kubernetes.Interface) error {
-	cmIF := informers.NewSharedInformerFactoryWithOptions(
-		k8sClient,
-		resync,
-		informers.WithTweakListOptions(func(lo *metav1.ListOptions) {
-			lo.FieldSelector = fields.OneTermEqualSelector(metav1.ObjectNameField, nvcatypes.MiniserviceMetadataConfigMapName).String()
-		}),
-	)
-	cmInf := cmIF.Core().V1().ConfigMaps().Informer()
-	cmLister := cmIF.Core().V1().ConfigMaps().Lister()
+// configMapGetTimeout bounds one metadata ConfigMap read during admission.
+const configMapGetTimeout = 5 * time.Second
 
+// initConfigMapGetter reads the metadata ConfigMap straight from the API
+// server rather than from a cluster-wide informer, so the webhook's
+// ServiceAccount needs no cluster-wide list or watch on ConfigMaps. Each
+// namespace's metadata is read once and then cached in metaCache.
+func (w *miniserviceMutatingWebhook) initConfigMapGetter(ctx context.Context, k8sClient kubernetes.Interface) {
 	w.getConfigMap = func(namespace string) (*corev1.ConfigMap, error) {
-		return cmLister.ConfigMaps(namespace).Get(nvcatypes.MiniserviceMetadataConfigMapName)
+		gctx, cancel := context.WithTimeout(ctx, configMapGetTimeout)
+		defer cancel()
+		return k8sClient.CoreV1().ConfigMaps(namespace).Get(gctx, nvcatypes.MiniserviceMetadataConfigMapName, metav1.GetOptions{})
 	}
-
-	cmIF.Start(ctx.Done())
-	cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-	if !cache.WaitForCacheSync(cctx.Done(), cmInf.HasSynced) {
-		return fmt.Errorf("timeout while waiting for configmap informer sync")
-	}
-
-	return nil
 }
 
 // miniserviceMetadataFromConfigMap parses a MiniserviceMetadata from ConfigMap data.

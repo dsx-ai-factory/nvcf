@@ -22,7 +22,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -50,6 +49,7 @@ import (
 	"k8s.io/client-go/tools/cache"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 
+	nvcaenvtest "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/envtest"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/kubeclients"
 	nvcametrics "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/metrics"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/util/k8sutil"
@@ -1842,10 +1842,7 @@ func createEnvtestPod(ctx context.Context, t *testing.T, client kubernetes.Inter
 // purge sends delete preconditions that the API server enforces, so that neither a replacement Pod
 // with the same name nor a Pod that changed after the confirming read is deleted.
 func TestInstancePodReads_Envtest(t *testing.T) {
-	binAssetsDir := os.Getenv("KUBEBUILDER_ASSETS")
-	if binAssetsDir == "" {
-		t.Skip("KUBEBUILDER_ASSETS not set")
-	}
+	binAssetsDir := nvcaenvtest.RequireAssets(t)
 	// Never run against an existing cluster, even when USE_EXISTING_CLUSTER is set: the test creates
 	// a namespace and mutates Pods.
 	useExistingCluster := false
