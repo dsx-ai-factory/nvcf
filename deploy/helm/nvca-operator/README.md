@@ -88,9 +88,11 @@ The default values include development-oriented placeholders. Override them befo
 ## Agent roles
 
 The chart ships the agent's cluster-wide ClusterRoles (`templates/agent-rbac.yaml`).
-None grants Secrets, ConfigMaps, impersonation, namespace writes, or writes to
-namespaced workloads; the agent gets those from `nvca-namespaced`, bound one
-RoleBinding per namespace NVCA owns. Each ClusterRoleBinding is installed
+None grants Secrets, ConfigMaps, impersonation, or writes to namespaced
+workloads; the agent gets those from `nvca-namespaced`, bound one RoleBinding
+per namespace NVCA owns. Only `<release>-agent-provisioning` grants namespace
+and RoleBinding writes, which the namespace guard limits to namespaces NVCA
+owns, and the operator binds it only while the guard is enforced. Each ClusterRoleBinding is installed
 without subjects. The operator sets the agent ServiceAccount as the subject of
 the bindings the NVCFBackend needs and clears the others:
 

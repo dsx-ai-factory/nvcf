@@ -17,6 +17,7 @@ package operator
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -187,6 +188,22 @@ func TestSetAgentRoleBindings_BindsTheRolesTheBackendNeeds(t *testing.T) {
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), testAgentRoleName(agentRoleK8s))
 		noClusterRoleWrites(t, clientset)
+	})
+
+	t.Run("a failing binding does not keep provisioning once the guard is gone", func(t *testing.T) {
+		bc, clientset := newAgentRolesCache()
+		require.NoError(t, bc.setAgentRoleBindings(ctx, agentRolesBackend(), nil))
+		require.Contains(t, boundAgentRoles(t, clientset, DefaultNVCASystemNamespace), agentRoleProvisioning)
+		require.NoError(t, clientset.RbacV1().ClusterRoleBindings().
+			Delete(ctx, testAgentRoleName(agentRoleCore), metav1.DeleteOptions{}))
+
+		err := bc.setAgentRoleBindings(ctx, agentRolesBackend(), errors.New("guard not enforced"))
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), testAgentRoleName(agentRoleCore))
+		provisioning, err := clientset.RbacV1().ClusterRoleBindings().
+			Get(ctx, testAgentRoleName(agentRoleProvisioning), metav1.GetOptions{})
+		require.NoError(t, err)
+		assert.Empty(t, provisioning.Subjects, "the agent must lose provisioning")
 	})
 
 	t.Run("without the role name configured nothing is bound", func(t *testing.T) {

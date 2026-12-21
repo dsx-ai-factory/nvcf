@@ -44,8 +44,11 @@ func TestWorkloadsStayInNVCANamespaces(t *testing.T) {
 	_, err := agent.CoreV1().Namespaces().Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
 		Name: fn, Labels: map[string]string{witKey: "miniservice"}}}, metav1.CreateOptions{})
 	b.must(err)
-	_, err = agent.RbacV1().RoleBindings(fn).Create(ctx, namespacedBinding(fn, agentSubject()), metav1.CreateOptions{})
-	b.must(err)
+	// Admission reads the new namespace from a cache that can lag its create.
+	waitFor(t, func() error {
+		_, err := agent.RbacV1().RoleBindings(fn).Create(ctx, namespacedBinding(fn, agentSubject()), metav1.CreateOptions{})
+		return err
+	})
 
 	t.Run("agent starts a pod in its function namespace", func(t *testing.T) {
 		waitFor(t, func() error {
@@ -75,6 +78,7 @@ func TestWorkloadsStayInNVCANamespaces(t *testing.T) {
 	})
 	t.Run("removing the guard does not let the agent start a pod elsewhere", func(t *testing.T) {
 		b.must(b.admin.AdmissionregistrationV1().ValidatingAdmissionPolicyBindings().Delete(ctx, guardName, metav1.DeleteOptions{}))
+		b.waitForGuardGone()
 		_, err := agent.CoreV1().Pods("kube-system").Create(ctx, pod("p"), dryRun())
 		denied(t, err)
 		_, err = agent.CoreV1().Secrets("kube-system").List(ctx, metav1.ListOptions{})
@@ -264,9 +268,11 @@ func TestModelCacheNamespaceByName(t *testing.T) {
 	b.must(err)
 
 	t.Run("agent binds itself before marking it", func(t *testing.T) {
-		_, err := agent.RbacV1().RoleBindings(modelCacheNS).Create(ctx, namespacedBinding(modelCacheNS, agentSubject()),
-			metav1.CreateOptions{})
-		allowed(t, err)
+		waitFor(t, func() error {
+			_, err := agent.RbacV1().RoleBindings(modelCacheNS).Create(ctx, namespacedBinding(modelCacheNS, agentSubject()),
+				metav1.CreateOptions{})
+			return err
+		})
 	})
 	t.Run("agent starts a writer pod before marking it", func(t *testing.T) {
 		waitFor(t, func() error {

@@ -1676,3 +1676,33 @@ func TestHasClusterValidatorEnabledChangedCheck(t *testing.T) {
 		})
 	}
 }
+
+// An agent Deployment from before the namespaced RBAC model must roll out even
+// when nothing else changed, so the operator can then remove the legacy grant.
+func TestHasAgentRBACModelChangedCheck(t *testing.T) {
+	marked := map[string]string{AgentRBACModelAnnotation: AgentRBACModelNamespaced}
+	for _, tc := range []struct {
+		name        string
+		annotations map[string]string
+		getErr      error
+		want        bool
+	}{
+		{name: "marked", annotations: marked},
+		{name: "unmarked", want: true},
+		{name: "other value", annotations: map[string]string{AgentRBACModelAnnotation: "cluster"}, want: true},
+		{name: "no deployment", getErr: k8serrors.NewNotFound(appsv1.Resource("deployments"), "nvca")},
+		{name: "read error", getErr: k8serrors.NewServiceUnavailable("unavailable")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			get := func(context.Context, string, metav1.GetOptions) (*appsv1.Deployment, error) {
+				if tc.getErr != nil {
+					return nil, tc.getErr
+				}
+				dep := &appsv1.Deployment{}
+				dep.Spec.Template.Annotations = tc.annotations
+				return dep, nil
+			}
+			assert.Equal(t, tc.want, hasAgentRBACModelChangedCheck(context.Background(), get)())
+		})
+	}
+}

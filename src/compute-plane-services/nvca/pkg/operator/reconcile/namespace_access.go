@@ -216,11 +216,14 @@ func wantedAgentRoles(nb *nvidiaiov1.NVCFBackend, guardErr error) map[string]boo
 // setAgentRoleBindings sets the agent as the only subject of each agent
 // ClusterRoleBinding the NVCFBackend needs, and clears the others. The chart
 // creates the bindings; a missing one is an error. guardErr is the result of
-// verifyNamespaceGuard: any error withholds the provisioning role.
+// verifyNamespaceGuard: any error withholds the provisioning role. Every
+// binding is attempted even when another fails, so a failure elsewhere never
+// keeps the agent bound to provisioning after the guard is gone.
 func (bc *BackendK8sCache) setAgentRoleBindings(ctx context.Context, nb *nvidiaiov1.NVCFBackend, guardErr error) error {
 	agent := k8sutil.AgentSubject(getSystemNamespace(nb))
 	wanted := wantedAgentRoles(nb, guardErr)
 	crbs := bc.clients.K8s.RbacV1().ClusterRoleBindings()
+	var errs []error
 	for _, suffix := range agentClusterRoleBindings {
 		name, err := bc.agentRoleName(suffix)
 		if err != nil {
@@ -232,17 +235,18 @@ func (bc *BackendK8sCache) setAgentRoleBindings(ctx context.Context, nb *nvidiai
 		}
 		crb, err := crbs.Get(ctx, name, metav1.GetOptions{})
 		if err != nil {
-			return fmt.Errorf("get agent ClusterRoleBinding %s: %w", name, err)
+			errs = append(errs, fmt.Errorf("get agent ClusterRoleBinding %s: %w", name, err))
+			continue
 		}
 		if slices.Equal(crb.Subjects, subjects) {
 			continue
 		}
 		crb.Subjects = subjects
 		if _, err := crbs.Update(ctx, crb, metav1.UpdateOptions{}); err != nil {
-			return fmt.Errorf("set subjects of agent ClusterRoleBinding %s: %w", name, err)
+			errs = append(errs, fmt.Errorf("set subjects of agent ClusterRoleBinding %s: %w", name, err))
 		}
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 // ensureAgentRoleBinding makes the RoleBinding name in namespace bind roleRef
@@ -417,7 +421,9 @@ func requireGuardCapability(policy *admissionregistrationv1.ValidatingAdmissionP
 
 // agentRolloutSettled reports whether an agent Deployment exists and every
 // one of its pods runs its latest template, and that template is marked as
-// using nvca-namespaced RoleBindings.
+// using nvca-namespaced RoleBindings. A terminating pod is not counted in the
+// Deployment status but can still run the old agent, so every pod the
+// Deployment selects, terminating or not, must carry the marker too.
 func (bc *BackendK8sCache) agentRolloutSettled(ctx context.Context, systemNS string) (bool, error) {
 	d, err := bc.clients.K8s.AppsV1().Deployments(systemNS).Get(ctx, nvcaoptypes.NVCAModuleName, metav1.GetOptions{})
 	if k8serrors.IsNotFound(err) {
@@ -434,8 +440,24 @@ func (bc *BackendK8sCache) agentRolloutSettled(ctx context.Context, systemNS str
 		want = *d.Spec.Replicas
 	}
 	st := d.Status
-	return st.ObservedGeneration >= d.Generation && st.UpdatedReplicas == want &&
-		st.Replicas == st.UpdatedReplicas && st.AvailableReplicas == st.UpdatedReplicas, nil
+	if st.ObservedGeneration < d.Generation || st.UpdatedReplicas != want ||
+		st.Replicas != st.UpdatedReplicas || st.AvailableReplicas != st.UpdatedReplicas {
+		return false, nil
+	}
+	selector, err := metav1.LabelSelectorAsSelector(d.Spec.Selector)
+	if err != nil {
+		return false, fmt.Errorf("agent Deployment %s/%s selector: %w", systemNS, d.Name, err)
+	}
+	pods, err := bc.clients.K8s.CoreV1().Pods(systemNS).List(ctx, metav1.ListOptions{LabelSelector: selector.String()})
+	if err != nil {
+		return false, fmt.Errorf("list agent pods in %s: %w", systemNS, err)
+	}
+	for _, pod := range pods.Items {
+		if pod.Annotations[AgentRBACModelAnnotation] != AgentRBACModelNamespaced {
+			return false, nil
+		}
+	}
+	return true, nil
 }
 
 // removeLegacyAgentRBAC deletes the agent ClusterRole and ClusterRoleBinding

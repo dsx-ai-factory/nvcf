@@ -810,8 +810,7 @@ func (bc *BackendK8sCache) setupNVCARBAC(ctx context.Context, nb *nvidiaiov1.NVC
 		return fmt.Errorf("verify namespace guard: %w", guardErr)
 	}
 	if err := bc.setAgentRoleBindings(ctx, nb, guardErr); err != nil {
-		log.WithError(err).Error("failed to bind the agent to its ClusterRoles")
-		return err
+		return fmt.Errorf("bind the agent to its ClusterRoles: %w", err)
 	}
 	return nil
 }

@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -416,7 +417,8 @@ func rolloutAgentDeployment(namespacedModel, settled bool) *appsv1.Deployment {
 	replicas := int32(2)
 	d := &appsv1.Deployment{
 		ObjectMeta: metav1.ObjectMeta{Name: nvcaoptypes.NVCAModuleName, Namespace: DefaultNVCASystemNamespace, Generation: 3},
-		Spec:       appsv1.DeploymentSpec{Replicas: &replicas},
+		Spec: appsv1.DeploymentSpec{Replicas: &replicas,
+			Selector: &metav1.LabelSelector{MatchLabels: getAppLabels()}},
 		Status: appsv1.DeploymentStatus{
 			ObservedGeneration: 3, Replicas: 2, UpdatedReplicas: 2, AvailableReplicas: 2,
 		},
@@ -428,6 +430,20 @@ func rolloutAgentDeployment(namespacedModel, settled bool) *appsv1.Deployment {
 		d.Status.Replicas, d.Status.UpdatedReplicas = 3, 1
 	}
 	return d
+}
+
+// agentPod returns an agent pod in the default system namespace, from a
+// template with or without the namespaced RBAC marker.
+func agentPod(name string, marked, terminating bool) *corev1.Pod {
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: DefaultNVCASystemNamespace, Labels: getAppLabels()}}
+	if marked {
+		pod.Annotations = map[string]string{AgentRBACModelAnnotation: AgentRBACModelNamespaced}
+	}
+	if terminating {
+		pod.DeletionTimestamp = &metav1.Time{Time: time.Now()}
+		pod.Finalizers = []string{"test/held"}
+	}
+	return pod
 }
 
 func workloadNamespace(name, wit string, terminating bool) *corev1.Namespace {
@@ -452,16 +468,23 @@ func TestRemoveLegacyAgentRBAC(t *testing.T) {
 	for _, tt := range []struct {
 		name       string
 		deployment *appsv1.Deployment
+		pods       []runtime.Object
 	}{
 		{name: "no agent Deployment yet"},
 		{name: "agent pods still run a template from an earlier release", deployment: rolloutAgentDeployment(false, true)},
 		{name: "agent rollout still in progress", deployment: rolloutAgentDeployment(true, false)},
+		{
+			// The Deployment status does not count a terminating pod.
+			name: "an old agent pod is still terminating", deployment: rolloutAgentDeployment(true, true),
+			pods: []runtime.Object{agentPod("new-1", true, false), agentPod("new-2", true, false), agentPod("old", false, true)},
+		},
 	} {
 		t.Run(tt.name+" keeps the old role", func(t *testing.T) {
 			objects := legacyAgentRBAC()
 			if tt.deployment != nil {
 				objects = append(objects, tt.deployment)
 			}
+			objects = append(objects, tt.pods...)
 			bc, clientset := newGuardCache(t, objects...)
 			done, err := bc.removeLegacyAgentRBAC(ctx, k8sBackend())
 			require.NoError(t, err)

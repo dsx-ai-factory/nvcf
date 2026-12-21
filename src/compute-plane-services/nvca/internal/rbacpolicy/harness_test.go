@@ -195,6 +195,25 @@ func (b *boundary) create(obj runtime.Object) error {
 
 // waitForGuard polls until the guard rejects a namespace the agent may not
 // create. A policy that never takes effect fails the test.
+// waitForGuardGone waits until admission stops applying a removed guard:
+// policy bindings are refreshed asynchronously, so a request the guard denies
+// but RBAC allows must succeed before a later denial can be credited to RBAC.
+func (b *boundary) waitForGuardGone() {
+	b.t.Helper()
+	agent := b.as(agentUser())
+	deadline := time.Now().Add(time.Minute)
+	var last error
+	for time.Now().Before(deadline) {
+		_, last = agent.CoreV1().Namespaces().Create(b.ctx,
+			&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "guard-removal-probe"}}, dryRun())
+		if last == nil {
+			return
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+	b.t.Fatalf("the removed namespace guard still applies; last result: %v", last)
+}
+
 func (b *boundary) waitForGuard() {
 	b.t.Helper()
 	agent := b.as(agentUser())

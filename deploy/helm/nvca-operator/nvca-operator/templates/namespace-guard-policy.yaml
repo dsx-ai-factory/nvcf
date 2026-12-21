@@ -41,8 +41,9 @@ relies on it. agent-boundary/v1 means the agent and instance accounts are
 confined as described above.
 
 The policy API is generally available from Kubernetes 1.30. On an older API
-server the chart does not install the policy, and NVCA keeps working as
-before without it.
+server the chart does not install the policy. The install still succeeds and
+existing functions keep running, but without the guard the operator does not
+grant the agent namespace provisioning, so new function deployments fail.
 */}}
 {{- $operatorUser := include "nvcaop.operatorUsername" . }}
 {{- $namespacedRole := include "nvcaop.namespacedRoleName" . }}

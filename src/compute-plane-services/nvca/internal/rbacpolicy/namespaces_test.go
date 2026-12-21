@@ -81,9 +81,11 @@ func TestNamespaceBoundary(t *testing.T) {
 		})
 		t.Run("binds itself in its namespaces", func(t *testing.T) {
 			for _, ns := range []string{fn, modelCacheNS} {
-				_, err := agent.RbacV1().RoleBindings(ns).Create(ctx, namespacedBinding(ns, agentSubject()),
-					metav1.CreateOptions{})
-				allowed(t, err)
+				waitFor(t, func() error {
+					_, err := agent.RbacV1().RoleBindings(ns).Create(ctx, namespacedBinding(ns, agentSubject()),
+						metav1.CreateOptions{})
+					return err
+				})
 			}
 		})
 		t.Run("writes in a namespace it owns", func(t *testing.T) {

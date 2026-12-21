@@ -317,6 +317,29 @@ func hasOTelCollectorConfigChangedCheck(ctx context.Context,
 	}
 }
 
+// hasAgentRBACModelChangedCheck requests a rollout when the agent Deployment's
+// pod template lacks the namespaced RBAC marker. The operator removes the
+// agent's legacy cluster-wide grant only after a rollout has added the marker,
+// so an operator upgrade that changes nothing else must still roll the agent.
+func hasAgentRBACModelChangedCheck(ctx context.Context,
+	getDeployment func(ctx context.Context, name string, opts metav1.GetOptions) (*appsv1.Deployment, error),
+) func() bool {
+	return func() bool {
+		dep, err := getDeployment(ctx, nvcaoptypes.NVCAModuleName, metav1.GetOptions{})
+		if err != nil {
+			if !k8serrors.IsNotFound(err) {
+				core.GetLogger(ctx).WithError(err).Warn("failed to read the agent Deployment to check its RBAC model")
+			}
+			return false
+		}
+		if dep.Spec.Template.Annotations[AgentRBACModelAnnotation] == AgentRBACModelNamespaced {
+			return false
+		}
+		core.GetLogger(ctx).Infof("Agent pod template has no %s=%s, rolling out", AgentRBACModelAnnotation, AgentRBACModelNamespaced)
+		return true
+	}
+}
+
 // hasClusterValidatorEnabledChangedCheck compares the cluster-validator
 // setting the running agent was given with the operator's own. The setting is
 // stored nowhere else, so without this a validator enabled or disabled by a
