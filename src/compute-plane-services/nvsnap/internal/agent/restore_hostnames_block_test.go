@@ -285,15 +285,8 @@ func TestHostAliasesKeepTheirServiceAcrossJSON(t *testing.T) {
 // A record too large to read back is refused when written, never left
 // for a restart to skip.
 func TestHostAliasRecordOfALargeBlockIsReadBack(t *testing.T) {
-	var ips []string
-	for i := 1; i <= 64; i++ {
-		ips = append(ips, fmt.Sprintf("10.1.1.%d", i))
-	}
-	var names []serviceName
-	for i := 0; i < 160; i++ {
-		names = append(names, serviceName{Base: fmt.Sprintf("rank-%03d.sr-a", i), IPs: ips})
-	}
-	aliases := serviceHostAliases(names, "cluster.local")
+	// The largest block the restore accepts (maxHostsBlockBytes).
+	aliases := manyServiceAliases(t, largestAcceptedServiceBlock(t))
 	if _, err := withHostAliases([]byte(kubeletHosts), aliases); err != nil {
 		t.Fatalf("the block is refused: %v", err)
 	}
@@ -308,8 +301,8 @@ func TestHostAliasRecordOfALargeBlockIsReadBack(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if f.Size() <= maxHostsBytes {
-		t.Fatalf("record of %d bytes: the case needs one larger than the hosts bound", f.Size())
+	if f.Size() <= maxHostsBlockBytes {
+		t.Fatalf("record of %d bytes: the case needs one larger than the block it keeps", f.Size())
 	}
 	a.recoverHostAliasKeepers(base, quietFabricLog())
 	a.hostAliases.mu.Lock()
@@ -336,14 +329,238 @@ func stopKeeperAtCleanup(t *testing.T, a *Agent, base string, pid int, start uin
 	hostAliasKeepInterval = 10 * time.Millisecond
 	t.Cleanup(func() { hostAliasKeepInterval = old })
 	rec := filepath.Join(a.hostAliasRecordDir(), fmt.Sprintf("%d-%d.json", pid, start))
+	running := func() bool {
+		a.hostAliases.mu.Lock()
+		defer a.hostAliases.mu.Unlock()
+		_, ok := a.hostAliases.running[hostAliasKey(pid, start)]
+		return ok
+	}
 	t.Cleanup(func() {
+		if !running() {
+			return // no keeper was taken up (the test ended before)
+		}
 		setFakeStart(t, base, pid, start+1)
 		waitHostsCond(t, func() bool {
-			a.hostAliases.mu.Lock()
-			_, running := a.hostAliases.running[hostAliasKey(pid, start)]
-			a.hostAliases.mu.Unlock()
 			_, err := os.Stat(rec)
-			return !running && os.IsNotExist(err)
+			return !running() && os.IsNotExist(err)
 		}, "the keeper ended")
 	})
+}
+
+// A Service's full name the capture could not complete (its pods named no
+// subdomain) takes the cluster domain of the destination's resolver, which
+// kubelet writes as "<ns>.svc.<domain> svc.<domain> <domain>". A
+// destination namespace named "svc" makes its own entry
+// "svc.svc.<domain>", which is not the Service entry: the domain is the
+// one both entries agree on. Through the restore request, as the restore
+// takes it.
+func TestServiceNamesTakeTheClusterDomainInADestinationNamedSvc(t *testing.T) {
+	for _, ns := range []string{"sr-b", "svc"} {
+		t.Run(ns, func(t *testing.T) {
+			sel := map[string]string{"app": "rank"}
+			headless := corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: "ranks", Namespace: ns}, Spec: corev1.ServiceSpec{ClusterIP: corev1.ClusterIPNone, Selector: sel, PublishNotReadyAddresses: true}}
+			own := map[string]bool{}
+			var pods []corev1.Pod
+			var names [][]string
+			var ips []string
+			for i := 0; i < 2; i++ {
+				name, ip, old := fmt.Sprintf("rank-%d", i), fmt.Sprintf("10.1.1.%d", 10+i), fmt.Sprintf("10.1.0.%d", 10+i)
+				pods = append(pods, corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns, Labels: sel}, Status: corev1.PodStatus{Phase: corev1.PodRunning, PodIP: ip}})
+				names = append(names, podHostNames([]byte(old+"\t"+name+"\n"), old))
+				ips = append(ips, ip)
+				own[name] = true
+			}
+			_, services, err := crossNamespaceServices("sr-a", ns, []string{"ranks=None"}, []corev1.Service{headless}, nil, pods, own)
+			if err != nil {
+				t.Fatal(err)
+			}
+			aliases, err := groupHostAliases(names, ips)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if d := restoreClusterDomain(names); d != "" {
+				t.Fatalf("fixture: the captured names must not give the domain, got %q", d)
+			}
+			aliases = append(aliases, serviceHostAliases(services, restoreClusterDomain(names))...)
+			wire, err := json.Marshal(RestoreRequest{HostAliases: aliases})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var req RestoreRequest
+			if err := json.Unmarshal(wire, &req); err != nil {
+				t.Fatal(err)
+			}
+			base := t.TempDir()
+			p := fakeHostsProc(t, base, 7, kubeletHosts, 1)
+			search := "search " + ns + ".svc.cluster.local svc.cluster.local cluster.local\n"
+			if err := os.WriteFile(filepath.Join(filepath.Dir(p), "resolv.conf"), []byte(search), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			got, err := completeClusterDomain(base, 7, 1, req.HostAliases)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err = ensureHostAliases(base, 7, 1, got); err != nil {
+				t.Fatal(err)
+			}
+			b, err := os.ReadFile(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if r := resolveAll(string(b), "ranks.sr-a.svc.cluster.local"); len(r) != 2 {
+				t.Errorf("%s: ranks.sr-a.svc.cluster.local has %d of 2 addresses\n%s", search, len(r), b)
+			}
+			if r := resolveAll(string(b), "ranks.sr-a.svc.svc.cluster.local"); len(r) != 0 {
+				t.Errorf("%s: a name under a wrong domain was written: %v", search, r)
+			}
+		})
+	}
+}
+
+// Any block the restore accepts is one the keeper can always put back:
+// after a kubelet rewrite cut the block short (it truncated the file while
+// the keeper appended, then wrote its own lines over the start), the
+// repair keeps the outside lines and the whole block within the hosts
+// limit, at the largest block the restore accepts as well as a small one.
+func TestHostAliasesRepairTheLargestAcceptedBlockAfterACut(t *testing.T) {
+	largest := largestAcceptedServiceBlock(t)
+	for _, svcCount := range []int{40, largest} {
+		t.Run(fmt.Sprint(svcCount), func(t *testing.T) {
+			aliases := manyServiceAliases(t, svcCount)
+			whole, err := withHostAliases([]byte(kubeletHosts), aliases)
+			if err != nil {
+				t.Fatalf("%.180s", err.Error())
+			}
+			block := whole[len(kubeletHosts):]
+			off := 0
+			for off < len(kubeletHosts)+10 {
+				off += bytes.IndexByte(block[off:], '\n') + 1
+			}
+			header := kubeletHosts + "#" + strings.Repeat("x", off-len(kubeletHosts)-1) + "\n"
+			base := t.TempDir()
+			p := fakeHostsProc(t, base, 8, header, 1)
+			if _, err := ensureHostAliases(base, 8, 1, aliases); err != nil {
+				t.Fatalf("initial install refused: %v", err)
+			}
+			// kubelet rewrites the file; a second rewrite truncates it
+			// during the keeper's append and writes its lines over the
+			// start of the block.
+			if err := os.WriteFile(p, []byte(header), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			once := false
+			testHostsHooks.Store(&hostsHooks{pid: 8, beforeWrite: func() {
+				if !once {
+					if err := os.Truncate(p, 0); err != nil {
+						t.Error(err)
+					}
+				}
+			}, afterWrite: func() {
+				if once {
+					return
+				}
+				once = true
+				f, err := os.OpenFile(p, os.O_WRONLY, 0)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				_, err = f.WriteAt([]byte(header), 0)
+				_ = f.Close()
+				if err != nil {
+					t.Error(err)
+				}
+			}})
+			t.Cleanup(func() { testHostsHooks.Store(nil) })
+			var errs []error
+			for i := 0; i < 3; i++ {
+				_, err = ensureHostAliases(base, 8, 1, aliases)
+				errs = append(errs, err)
+			}
+			if !once {
+				t.Fatal("fixture: the cut did not happen")
+			}
+			after, _ := os.ReadFile(p)
+			if !bytes.HasPrefix(after, []byte(header)) {
+				t.Fatal("kubelet's lines lost")
+			}
+			if len(after) > maxHostsBytes {
+				t.Errorf("repaired file is %d bytes, over the %d limit", len(after), maxHostsBytes)
+			}
+			if r := resolveFirst(string(after), "worker-0.rank-000.sr-a.svc.cluster.local"); r != "10.1.1.1" {
+				t.Errorf("worker-0's name after three repairs: %q (repairs: %v)", r, errs)
+			}
+			if n := len(resolveAll(string(after), "rank-000.sr-a.svc.cluster.local")); n != 64 {
+				t.Errorf("the first Service has %d of 64 addresses", n)
+			}
+		})
+	}
+}
+
+// The cluster domain is the one a namespace entry and the Service entry of
+// the search list agree on, whatever the namespace is named; a list
+// without both gives none (the restore fails rather than guess).
+func TestSearchClusterDomain(t *testing.T) {
+	for _, c := range []struct{ conf, want string }{
+		{"search sr-b.svc.cluster.local svc.cluster.local cluster.local\n", "cluster.local"},
+		{"search svc.svc.cluster.local svc.cluster.local cluster.local\n", "cluster.local"},
+		{"search svc.svc.example.org. svc.example.org. example.org.\noptions ndots:5\n", "example.org"},
+		{"search svc.svc.svc.cluster.local svc.svc.cluster.local svc.cluster.local\n", "svc.cluster.local"},
+		{"search svc.cluster.local cluster.local\n", ""},                       // no namespace entry
+		{"search a.b.svc.cluster.local svc.cluster.local\n", ""},               // not one label
+		{"search sr-b.svc.cluster.local cluster.local\n", ""},                  // no Service entry
+		{"search sr-b.svc.old.local svc.old.local\nsearch corp.example\n", ""}, // the last search line rules
+		{"nameserver 10.96.0.10\n", ""},
+	} {
+		if got := searchClusterDomain([]byte(c.conf)); got != c.want {
+			t.Errorf("%q: %q, want %q", c.conf, got, c.want)
+		}
+	}
+}
+
+// manyServiceAliases is a block of 64 pods, each with its own names, and
+// svcCount headless Services selecting all 64.
+func manyServiceAliases(t *testing.T, svcCount int) []hostAlias {
+	t.Helper()
+	var ips []string
+	var podNames [][]string
+	for i := 0; i < 64; i++ {
+		ips = append(ips, fmt.Sprintf("10.1.1.%d", i+1))
+		podNames = append(podNames, []string{fmt.Sprintf("worker-%d.rank-000.sr-a.svc.cluster.local", i), fmt.Sprintf("worker-%d", i)})
+	}
+	aliases, err := groupHostAliases(podNames, ips)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []serviceName
+	for i := 0; i < svcCount; i++ {
+		names = append(names, serviceName{Base: fmt.Sprintf("rank-%03d.sr-a", i), IPs: ips})
+	}
+	return append(aliases, serviceHostAliases(names, "cluster.local")...)
+}
+
+// largestAcceptedServiceBlock is the most Services manyServiceAliases can
+// have with the block still accepted: one more is refused at install,
+// before anything is written.
+func largestAcceptedServiceBlock(t *testing.T) int {
+	t.Helper()
+	n := 1
+	for {
+		if _, err := withHostAliases([]byte(kubeletHosts), manyServiceAliases(t, n+1)); err != nil {
+			if !strings.Contains(err.Error(), "can always put back") {
+				t.Fatalf("%d Services: %v", n+1, err)
+			}
+			break
+		}
+		n++
+	}
+	base := t.TempDir()
+	p := fakeHostsProc(t, base, 9, kubeletHosts, 1)
+	if _, err := ensureHostAliases(base, 9, 1, manyServiceAliases(t, n+1)); err == nil {
+		t.Fatalf("%d Services: installed, want refused", n+1)
+	}
+	if b, _ := os.ReadFile(p); string(b) != kubeletHosts {
+		t.Fatalf("a refused block was written:\n%.300s", b)
+	}
+	return n
 }

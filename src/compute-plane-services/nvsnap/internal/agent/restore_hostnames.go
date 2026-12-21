@@ -70,6 +70,21 @@ var hostNamesProcBase = hostProcBase
 // refused, not read into the agent's memory.
 const maxHostsBytes = 1 << 20
 
+// maxHostsBlockBytes bounds the restore's block of names, markers
+// included, so that any block written is one a repair can always put
+// back. The repair only appends (ensureHostAliases: a rewrite could drop
+// another writer's line), and a kubelet rewrite around an append leaves
+// kubelet's lines and what follows them of the appended block; the repair
+// then appends the whole block after that tail. The file then holds
+// kubelet's lines, at most one block's tail and one whole block: two
+// blocks within maxHostsBytes, with kubeletHostsReserveBytes left for
+// kubelet's own lines (a few hundred bytes for a pod's file; more with
+// a long hostAliases list in the pod spec).
+const (
+	kubeletHostsReserveBytes = 64 << 10
+	maxHostsBlockBytes       = (maxHostsBytes - kubeletHostsReserveBytes) / 2
+)
+
 const (
 	hostsBlockBegin = "# nvsnap restore: names of the captured instance (begin)"
 	hostsBlockEnd   = "# nvsnap restore: names of the captured instance (end)"
@@ -646,6 +661,9 @@ func withHostAliases(hosts []byte, aliases []hostAlias) ([]byte, error) {
 		sort.Strings(collide)
 		return nil, &hostNameCollision{Names: slices.Compact(collide)}
 	}
+	if n := len(hostsBlockBegin) + 1 + block.Len() + len(hostsBlockEnd) + 1; n > maxHostsBlockBytes {
+		return nil, fmt.Errorf("the restore's names: %d bytes in /etc/hosts, over the %d a repair after a kubelet rewrite can always put back", n, maxHostsBlockBytes)
+	}
 	var b bytes.Buffer
 	b.Grow(len(hosts) + block.Len() + len(hostsBlockBegin) + len(hostsBlockEnd) + 3)
 	put := func() {
@@ -863,10 +881,11 @@ func (a *Agent) pointRestoredHostNames(procBase string, pid int, start uint64, a
 // alike: a record the restore writes is one an agent restart reads. A
 // record is its block's aliases in JSON, larger than the block's lines
 // (each name quoted, each endpoint line naming its Service), which are at
-// most maxHostsBytes: about 1.9x for many Services at 64 endpoints, 2.8x
-// at worst measured (tens of thousands of one-letter names), so 4x is
-// headroom, not a proven bound. A record over it is refused when written:
-// the restore fails, rather than its names going unkept after a restart.
+// most maxHostsBlockBytes: about 1.9x for many Services at 64 endpoints,
+// 2.8x at worst measured (tens of thousands of one-letter names), so 4x
+// maxHostsBytes (over 8x the block) is headroom, not a proven bound. A
+// record over it is refused when written: the restore fails, rather than
+// its names going unkept after a restart.
 const maxHostAliasRecordBytes = 4 * maxHostsBytes
 
 // writeHostAliasRecord writes rec under every directory of its kind
@@ -993,11 +1012,44 @@ func (a *Agent) recoverHostAliasKeepersIn(procBase, recDir string, log *logrus.E
 // maxResolvConfBytes bounds the read of a pod's /etc/resolv.conf.
 const maxResolvConfBytes = 64 << 10
 
+// searchClusterDomain is the cluster domain of resolv.conf b: kubelet
+// writes the search list "<ns>.svc.<domain> svc.<domain> <domain>" for a
+// pod with cluster DNS. The domain is the first "svc.<domain>" entry that
+// another entry names as "<label>.svc.<domain>" (the pod's namespace, one
+// label): an entry starting "svc." alone is not enough, as a namespace
+// named "svc" makes its own entry "svc.svc.<domain>". "" when no entry
+// pairs.
+func searchClusterDomain(b []byte) string {
+	var search []string
+	for _, line := range strings.Split(string(b), "\n") {
+		f := strings.Fields(line)
+		if len(f) > 0 && f[0] == "search" {
+			// The last search line is the one resolvers use.
+			search = search[:0]
+			for _, e := range f[1:] {
+				search = append(search, strings.TrimSuffix(e, "."))
+			}
+		}
+	}
+	for _, e := range search {
+		d, ok := strings.CutPrefix(e, "svc.")
+		if !ok || d == "" {
+			continue
+		}
+		for _, o := range search {
+			if label, ok := strings.CutSuffix(o, ".svc."+d); ok && label != "" && !strings.Contains(label, ".") {
+				return d
+			}
+		}
+	}
+	return ""
+}
+
 // completeClusterDomain completes each alias's InClusterDomain names with
 // the cluster domain of placeholder process pid (proven to have started at
-// start, as openPlaceholderEtc): the domain of the "svc.<domain>" entry of
-// its resolver's search list, which kubelet writes for every pod with
-// cluster DNS. Without one, the restore fails: a name left out would still
+// start, as openPlaceholderEtc): the domain of its resolver's search list
+// (searchClusterDomain), which kubelet writes for every pod with cluster
+// DNS. Without one, the restore fails: a name left out would still
 // resolve to the captured instance. The aliases given are not changed.
 func completeClusterDomain(procBase string, pid int, start uint64, aliases []hostAlias) ([]hostAlias, error) {
 	need := false
@@ -1016,20 +1068,9 @@ func completeClusterDomain(procBase string, pid int, start uint64, aliases []hos
 	if err != nil {
 		return nil, fmt.Errorf("the cluster domain of the restored names: %w", err)
 	}
-	domain := ""
-	for _, line := range strings.Split(string(b), "\n") {
-		f := strings.Fields(line)
-		if len(f) == 0 || f[0] != "search" {
-			continue
-		}
-		for _, e := range f[1:] {
-			if d, ok := strings.CutPrefix(e, "svc."); ok && d != "" && domain == "" {
-				domain = strings.TrimSuffix(d, ".")
-			}
-		}
-	}
+	domain := searchClusterDomain(b)
 	if domain == "" {
-		return nil, fmt.Errorf("the cluster domain of the restored names: the placeholder's /etc/resolv.conf has no svc.<domain> search entry, and the capture's names did not say it")
+		return nil, fmt.Errorf("the cluster domain of the restored names: the placeholder's /etc/resolv.conf has no <namespace>.svc.<domain> and svc.<domain> search entries, and the capture's names did not say it")
 	}
 	out := make([]hostAlias, len(aliases))
 	for i, a := range aliases {

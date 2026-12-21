@@ -143,8 +143,8 @@ kubelet rewrites the file whenever a container of the pod starts, which drops th
 often it checks, not a bound on how long a lookup can miss the names: a check can fail, and a resolver may cache the
 file (Go's for up to 5 s). The keeper's records (`hostAliasRecords`) are recovery
 records: an agent restarted after a data root change, forward or back, takes up the keeping. A record is bounded
-written and read alike (`maxHostAliasRecordBytes`, four times the hosts file's bound, since the aliases' JSON is
-larger than their lines): one too large is refused when written, failing the restore, never skipped by a later start
+written and read alike (`maxHostAliasRecordBytes`, four times the hosts file's bound and over eight times the
+block's, since the aliases' JSON is larger than their lines): one too large is refused when written, failing the restore, never skipped by a later start
 (`TestHostAliasRecordOfALargeBlockIsReadBack`); each alias keeps its Service across the record and the restore
 request (`TestHostAliasesKeepTheirServiceAcrossJSON`). Every read and append goes through
 one handle on `/proc/<pid>`, opened first and proven to be the placeholder by its start time (`openPlaceholderEtc`): a
@@ -175,7 +175,11 @@ The block is only ever appended, never written over the file (`appendHostsFile`)
 a sidecar added after the agent read it. A block that is there but not as wanted is refused, not rewritten, and the file
 is read back after the append to check the block. A kubelet rewrite around the append (its truncate before it, its
 write at offset 0 after) can cut the block, leaving its tail after kubelet's lines; the block is appended again from a
-fresh read, in the same call or at the keeper's next check. The tail stays, as another writer's lines; a tail that gives a
+fresh read, in the same call or at the keeper's next check. The tail stays, as another writer's lines, so the file
+then holds kubelet's lines, at most one block's tail and the whole block: a block is accepted only if two of it fit in
+the hosts file's bound with 64 KiB left for kubelet's own lines (`maxHostsBlockBytes`, 480 KiB, about 100 headless
+Services of 64 endpoints each); a larger one fails the restore before anything is written, rather than leave a cut
+block the keeper cannot repair (`TestHostAliasesRepairTheLargestAcceptedBlockAfterACut`). A tail that gives a
 restored name an address the block does not give it is a collision, reported and left as it is. The block's own tail cut
 at a line boundary, a headless Service's endpoint lines among it, gives only the block's addresses and is repaired
 (`TestWithHostAliasesRepairsACutTailOfServiceLines`); one cut mid-line whose first piece still reads as an address (a

@@ -1048,8 +1048,13 @@ cannot serve again.
   namespace named `svc` does not move it
   (`TestRestoreClusterDomainWithLabelsNamedSvc`,
   `TestCrossNamespaceHeadlessServiceGetsEveryFormAtEveryRank`); when none does, each restoring agent reads it from
-  its pod's resolver search list (`svc.<domain>`), and a pod without one
-  fails the restore rather than guess it. A captured Service the new
+  its pod's resolver search list: the domain the namespace entry
+  (`<namespace>.svc.<domain>`) and the Service entry (`svc.<domain>`)
+  agree on, so a destination namespace named `svc` (its own entry
+  `svc.svc.<domain>`) does not move it either (`searchClusterDomain`;
+  `TestServiceNamesTakeTheClusterDomainInADestinationNamedSvc`,
+  `TestSearchClusterDomain`), and a pod without both entries fails the
+  restore rather than guess it. A captured Service the new
   namespace lacks, a headless one whose counterpart has a cluster address
   or selects none of the restore's pods, a cluster address with no
   counterpart of its family, or a captured address that moves while
