@@ -5,3 +5,9 @@
 **/zz_generated*.go linguist-generated=true
 **/generated.openapi.go linguist-generated=true
 pkg/client/** linguist-generated=true
+
+# The chart RBAC and namespace guard render the policy tests apply. It is
+# produced by deploy/helm/nvca-operator/tests/render_policy_testdata.sh, and
+# CI fails when it is stale (make test-policy-testdata); review the chart
+# templates, not the render.
+internal/rbacpolicy/testdata/chart-rbac.yaml linguist-generated=true

@@ -4,7 +4,9 @@
 #
 # Renders the chart and checks the per-namespace RBAC contract: the
 # nvca-namespaced ClusterRole exists, is never bound cluster-wide, impersonates
-# only named ServiceAccounts, and the operator may bind it only by name.
+# only named ServiceAccounts, and the operator may bind it only by name. Also
+# checks the namespace guard: installed only where the policy API is served,
+# failing closed, denying, and advertising exactly what it enforces.
 
 set -euo pipefail
 
@@ -36,7 +38,46 @@ q() {
 }
 
 manifest="${work_dir}/default.yaml"
-render "${manifest}"
+render "${manifest}" --api-versions admissionregistration.k8s.io/v1/ValidatingAdmissionPolicy
+
+guard="nvca-operator-helm-nvca-operator-namespace-guard"
+policy='select(.kind == "ValidatingAdmissionPolicy")'
+binding='select(.kind == "ValidatingAdmissionPolicyBinding")'
+
+test "$(q "${policy} | .metadata.name" "${manifest}")" = "${guard}" ||
+  fail "namespace guard policy is not rendered as ${guard}"
+test "$(q "${policy} | .spec.failurePolicy" "${manifest}")" = "Fail" ||
+  fail "namespace guard policy must fail closed"
+test "$(q "${binding} | .spec.policyName" "${manifest}")" = "${guard}" ||
+  fail "namespace guard binding does not bind the policy"
+test "$(q "${binding} | .spec.validationActions | join(\",\")" "${manifest}")" = "Deny" ||
+  fail "namespace guard binding must deny"
+capabilities="$(q "${policy} | .metadata.annotations.\"nvca.nvcf.nvidia.io/guard-capabilities\"" "${manifest}")"
+test "${capabilities}" = '["agent-boundary/v1"]' ||
+  fail "namespace guard capabilities are '${capabilities}', expected [\"agent-boundary/v1\"]"
+
+identities="$(q "${policy} | .spec.matchConditions[0].expression" "${manifest}")"
+grep -qF '"system:serviceaccount:nvca-operator:nvca-operator-helm-nvca-operator"' <<<"${identities}" ||
+  fail "namespace guard does not apply to the operator"
+for account in nvca miniservice-instance-permissions helm-instance-permissions; do
+  grep -qF "\"${account}\"" <<<"${identities}" || fail "namespace guard does not apply to ServiceAccounts named ${account}"
+done
+var() {
+  q "${policy} | .spec.variables[] | select(.name == \"$1\") | .expression" "$2"
+}
+test "$(var operatorNS "${manifest}")" = "'nvca-operator'" || fail "namespace guard operator namespace is not the release namespace"
+test "$(var modelCacheNS "${manifest}")" = "'nvca-modelcache-init'" || fail "namespace guard model cache namespace is wrong"
+# Ownership comes from namespace marks only NVCA can set, not from RBAC, so
+# the guard holds while the agent's cluster-wide role still grants more.
+grep -qF "variables.targetWIT != ''" <<<"$(var agentOwned "${manifest}")" ||
+  fail "namespace guard does not decide agent ownership from the workload-type mark"
+test -z "$(grep -F authorizer "${manifest}" || true)" || fail "namespace guard reads ownership from RBAC"
+
+# An API server without the policy API gets no guard, and the install works.
+old_api="${work_dir}/no-policy-api.yaml"
+render "${old_api}"
+test -z "$(q "select(.kind == \"ValidatingAdmissionPolicy\" or .kind == \"ValidatingAdmissionPolicyBinding\") | .kind" "${old_api}")" ||
+  fail "namespace guard is rendered for an API server that does not serve the policy API"
 
 namespaced='select(.kind == "ClusterRole" and .metadata.name == "nvca-namespaced") | .rules[]'
 test -n "$(q "${namespaced} | select(.resources[] == \"secrets\") | .verbs" "${manifest}")" ||

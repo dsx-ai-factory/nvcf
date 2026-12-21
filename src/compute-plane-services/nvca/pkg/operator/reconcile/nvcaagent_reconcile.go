@@ -1219,11 +1219,11 @@ func (bc *BackendK8sCache) getCustomNetworkPoliciesData(
 func (bc *BackendK8sCache) validateNetworkPolicy(ctx context.Context, netPol *netv1.NetworkPolicy) error {
 	log := core.GetLogger(ctx)
 
-	// Set a temporary namespace if not specified for validation
+	// Validate in the operator's own namespace, the only namespace outside
+	// NVCA-owned ones where the operator may write. The dry run persists
+	// nothing.
 	netPolToValidate := netPol.DeepCopy()
-	if netPolToValidate.Namespace == "" {
-		netPolToValidate.Namespace = "default"
-	}
+	netPolToValidate.Namespace = bc.chartNamespace()
 
 	// Attempt to create the NetworkPolicy with dry-run to validate it
 	_, err := bc.clients.K8s.NetworkingV1().NetworkPolicies(netPolToValidate.Namespace).Create(
