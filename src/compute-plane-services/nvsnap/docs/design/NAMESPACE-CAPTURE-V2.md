@@ -496,7 +496,16 @@ looked up by its namespace (`TestNextHolderClearsMarksNoLiveCaptureBacks`,
 `TestNextHolderUnderAnotherRecordKeyLeavesARunningCapturesMarks`). A
 decided namespace with a pod still marked is decided again, so such a
 mark ends even on a node without an agent, where no capturing hold limit
-runs (`TestDecidedNamespaceEndsACapturingMarkNoCaptureBacks`). The lock is deleted when the attempt ends; one an agent died
+runs (`TestDecidedNamespaceEndsACapturingMarkNoCaptureBacks`). The lock is deleted when the attempt ends, but only if every
+write made under it succeeded and it was never lost. A write that did
+not succeed (its context ended before it returned, or it failed without
+the API server's answer) may still be applied, so then, and after a
+loss, the agent stops renewing the Lease and leaves it to expire: the
+next holder takes it only after the same 120 s as from a holder that
+died, by when that write was applied or dropped
+(`TestWriteThatMayStillLandLeavesTheLockToExpire`,
+`TestLockThatRanOutIsLeftNotGivenUp`,
+`TestLeftNamespaceLockIsTakenOverOnlyOnceExpired`). One an agent died
 holding is taken over once it expires, and one an agent has seen
 unchanged (same UID and resource version) for ten minutes on its own
 clock is deleted by it, never judged from the renew time another node's

@@ -47,7 +47,10 @@ type fakeEngine struct {
 	locks   map[string]string
 	lost    map[string]chan struct{}
 	expired map[string]bool
-	lockErr error
+	left    []string // namespaces whose lock was left to expire (LeaveNamespace)
+	// validFor, when set, is how long a held lock stays valid from now.
+	validFor time.Duration
+	lockErr  error
 	// serving: MarkCapturing's answer; marks counts its calls, unmarks
 	// UnmarkCapturing's.
 	serving        string
@@ -222,6 +225,9 @@ func (l *fakeLock) ValidUntil() time.Time {
 	if l.e.expired[l.ns] {
 		return time.Time{}
 	}
+	if l.e.validFor > 0 {
+		return time.Now().Add(l.e.validFor)
+	}
 	return time.Now().Add(time.Hour)
 }
 
@@ -232,6 +238,16 @@ func (e *fakeEngine) UnlockNamespace(_ context.Context, ns, owner string) {
 		delete(e.locks, ns)
 		delete(e.lost, ns)
 		delete(e.expired, ns)
+	}
+}
+
+// LeaveNamespace keeps the lock held in the fake: left to expire, it is
+// not free to another until it does (it never does here).
+func (e *fakeEngine) LeaveNamespace(ns, owner string) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.locks[ns] == owner {
+		e.left = append(e.left, ns)
 	}
 }
 

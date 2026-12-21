@@ -223,6 +223,22 @@ func (e *nsEngine) UnlockNamespace(ctx context.Context, ns, owner string) {
 	}
 }
 
+// LeaveNamespace stops renewing owner's lock of ns and leaves the Lease
+// in place: a write made under it may still be in flight (its context
+// ended before it returned), so the lock is not given up but left to
+// expire. Another agent takes it over only once it has seen it unrenewed
+// for nsLockDuration, after any such write has been applied or dropped.
+func (e *nsEngine) LeaveNamespace(ns, owner string) {
+	h := e.lock
+	if h == nil || h.ns != ns {
+		return
+	}
+	e.lock = nil
+	close(h.stop)
+	<-h.done
+	e.log.Info("namespace capture: left the namespace lock to expire; a write made under it may still be in flight")
+}
+
 // sweepLocks deletes namespace locks no agent renewed for
 // nsLockStaleAfter: left by an agent that died holding them. Staleness is
 // judged by this agent's own observation, as a takeover is: a Lease is

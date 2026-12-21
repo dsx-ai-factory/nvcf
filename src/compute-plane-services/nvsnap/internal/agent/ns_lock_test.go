@@ -148,6 +148,53 @@ func TestNamespaceLockTakenOverOnlyOnceExpired(t *testing.T) {
 	}
 }
 
+// A lock left to expire (a write made under it may still be in flight)
+// stays in place unrenewed: it is not deleted, and another agent takes it
+// only once it has seen it stand still for the Lease's duration, the same
+// wait as for a holder that died, by when the write was applied or
+// dropped.
+func TestLeftNamespaceLockIsTakenOverOnlyOnceExpired(t *testing.T) {
+	lockTimes(t, 300*time.Millisecond, 20*time.Millisecond, 150*time.Millisecond)
+	ctx := t.Context()
+	kc := fake.NewSimpleClientset()
+	a, b := lockAgent(t, kc, "node-a"), lockAgent(t, kc, "node-b")
+	if l, _, err := a.LockNamespace(ctx, "sr-a", "1"); err != nil || l == nil {
+		t.Fatal(l, err)
+	}
+	time.Sleep(60 * time.Millisecond) // a renewal or two
+	held := lockHolder(t, kc, "sr-a")
+	a.LeaveNamespace("sr-a", "1")
+	if a.lock != nil {
+		t.Fatal("the engine still keeps the lock it left")
+	}
+	before, err := kc.CoordinationV1().Leases("nvsnap-system").Get(ctx, nsLockName("sr-a"), metav1.GetOptions{})
+	if err != nil || before.Spec.HolderIdentity == nil || *before.Spec.HolderIdentity != held {
+		t.Fatalf("leaving must keep the Lease, held by its holder: %v %v", before, err)
+	}
+	start := time.Now()
+	var took nscapture.NamespaceLock
+	for took == nil && time.Since(start) < 3*time.Second {
+		if took, _, err = b.LockNamespace(ctx, "sr-a", "2"); err != nil {
+			t.Fatal(err)
+		}
+		if took == nil {
+			l, err := kc.CoordinationV1().Leases("nvsnap-system").Get(ctx, nsLockName("sr-a"), metav1.GetOptions{})
+			if err != nil || !l.Spec.RenewTime.Equal(before.Spec.RenewTime) {
+				t.Fatalf("a left lock was renewed or deleted: %v %v", l, err)
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	unlockAtCleanup(t, b, "sr-a", "2")
+	if took == nil {
+		t.Fatal("a left lock was never taken over")
+	}
+	if waited := time.Since(start); waited < nsLockDuration {
+		t.Fatalf("a left lock was taken over after %s, before the Lease's duration (%s)", waited, nsLockDuration)
+	}
+	b.UnlockNamespace(ctx, "sr-a", "2")
+}
+
 // A held lock is valid for nsLockLostAfter past its last renewal, and
 // each renewal moves that on; a holder that cannot renew it (the Lease
 // deleted, the API server unreachable) sees its validity run out, and

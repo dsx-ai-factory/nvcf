@@ -351,7 +351,10 @@ func (c *Capturer) attempt(ctx context.Context, ns string) CaptureResult {
 	// how admission let the namespace in, so that only a namespace held
 	// for a due rule recapture spends it (RuleRecaptureRefusals).
 	if rr, ok := c.Engine.(RuleRecaptureRefusals); ok && res.Outcome == CaptureRefused && res.Key != "" && res.Refusal != nil && c.mayWrite(ctx) {
-		if err := rr.RefusedBeforeClaim(ctx, res.Key, AdmissionOf(ns, pods), res.Refusal); err != nil {
+		wctx, done := writeCtx(ctx)
+		err := rr.RefusedBeforeClaim(wctx, res.Key, AdmissionOf(ns, pods), res.Refusal)
+		done(err)
+		if err != nil {
 			res.RuleRecaptureErr = err.Error()
 		}
 	}
@@ -624,7 +627,7 @@ func (c *Capturer) decide(ctx context.Context, ns string, nsLabels map[string]st
 	}
 	mctx, mdone := writeCtx(ctx)
 	serving, err := c.Engine.MarkCapturing(mctx, plan.Edge)
-	mdone()
+	mdone(err)
 	if err != nil {
 		c.unmarkCapturing(context.WithoutCancel(ctx), plan.Edge)
 		return c.with(res, c.refuseOrWait(ctx, key, plan.Edge, refuse(ReasonMemberChanged, "mark the edge as being captured: %v", err), warmAt))
@@ -647,7 +650,7 @@ func (c *Capturer) decide(ctx context.Context, ns string, nsLabels map[string]st
 	}
 	cctx, cdone := writeCtx(ctx)
 	claimed, claim, err := c.Engine.ClaimRecord(cctx, key, plan)
-	cdone()
+	cdone(err)
 	if err != nil {
 		c.unmarkCapturing(context.WithoutCancel(ctx), plan.Edge)
 		res.Outcome, res.Detail = CaptureWait, "cannot claim the record: "+err.Error()
@@ -1338,8 +1341,7 @@ func AdmissionOf(ns string, pods []corev1.Pod) NamespaceAdmission {
 func (c *Capturer) refuse(ctx context.Context, key string, edge []*corev1.Pod, r *Refusal) CaptureResult {
 	if r.Class() == Structural && key != "" && c.mayWrite(ctx) {
 		wctx, done := writeCtx(ctx)
-		_ = c.Engine.RecordRefusal(wctx, key, c.Engine.Sticky(key), r)
-		done()
+		done(c.Engine.RecordRefusal(wctx, key, c.Engine.Sticky(key), r))
 	}
 	c.releaseEdge(ctx, edge, "NotCaptured", r.Error())
 	return CaptureResult{Outcome: CaptureRefused, Key: key, Refusal: r, Detail: r.Error()}

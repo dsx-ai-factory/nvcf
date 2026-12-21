@@ -7,11 +7,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/capturehold"
 )
@@ -506,5 +509,151 @@ func TestLiveCaptureIsWaitedOutAsABusyRecord(t *testing.T) {
 		if b.eng.claims != 0 || b.eng.marks != 0 || len(b.eng.checkpoints) != 0 {
 			t.Errorf("ownKey=%v: claimed %d, marked %d, dumped %d over a running capture", ownKey, b.eng.claims, b.eng.marks, len(b.eng.checkpoints))
 		}
+	}
+}
+
+// pendingRelease's worker release does not succeed: "failed" returns a
+// transport error (the request may have reached the API server),
+// "deadline" outlives its context (the lock's validity) before it
+// returns; either may still be applied after the attempt ends.
+// "refused" gets the API server's answer that it applied nothing (a pod
+// gone, a hold changed since its read): nothing is left to land.
+type pendingRelease struct {
+	*fakeEngine
+	mode string
+}
+
+func (e *pendingRelease) ReleaseWorkers(ctx context.Context, ns string) error {
+	switch e.mode {
+	case "failed":
+		return errors.New("connection reset by peer")
+	case "deadline":
+		<-ctx.Done()
+		return nil // as if sent and its answer lost
+	case "refused":
+		_ = e.fakeEngine.ReleaseWorkers(ctx, ns)
+		return errors.Join(
+			fmt.Errorf("pod w-0: %w", apierrors.NewNotFound(schema.GroupResource{Resource: "pods"}, "w-0")),
+			fmt.Errorf("pod w-1: %w", apierrors.NewInvalid(schema.GroupKind{Kind: "Pod"}, "w-1", nil)))
+	}
+	return e.fakeEngine.ReleaseWorkers(ctx, ns)
+}
+
+// A write made under the lock that did not succeed may still be applied
+// (the API server serves a request it received after the client gave up
+// on it). The attempt must not give the lock up then: it leaves it to
+// expire, so no other attempt takes it (and starts a capture whose holds
+// that late release would clear) before the write was applied or
+// dropped (an attempt waits on a held lock:
+// TestLeaderWaitsWhileAnotherHoldsTheLock). A release that succeeds
+// still gives the lock up at once.
+func TestWriteThatMayStillLandLeavesTheLockToExpire(t *testing.T) {
+	for _, mode := range []string{"failed", "deadline", "refused", "succeeded"} {
+		t.Run(mode, func(t *testing.T) {
+			b := newCaptureBed(t, shapes[2], "sr-a")
+			b.now = t0.Add(20 * time.Minute)
+			ack(b, heldWorkers(b), b.now.Add(-4*time.Minute))
+			if mode == "deadline" {
+				b.eng.validFor = 50 * time.Millisecond
+			}
+			b.cap.Engine = &pendingRelease{fakeEngine: b.eng, mode: mode}
+			res := b.cap.Attempt(context.Background(), "sr-a")
+			if res.Outcome != CaptureCaptured {
+				t.Fatalf("fixture: want the capture made, got %+v", res)
+			}
+			held, left := b.eng.locks["sr-a"], strings.Join(b.eng.left, ",")
+			if mode == "succeeded" || mode == "refused" {
+				if held != "" || left != "" {
+					t.Fatalf("a release that %s must give the lock up: held by %q, left %q", mode, held, left)
+				}
+				return
+			}
+			if held == "" || left != "sr-a" {
+				t.Fatalf("a release that may still land must leave the lock to expire: held by %q, left %q", held, left)
+			}
+		})
+	}
+}
+
+// A lock that ran out during the attempt is left to expire too: writes
+// sent before it ran out may still be in flight.
+func TestLockThatRanOutIsLeftNotGivenUp(t *testing.T) {
+	b := newCaptureBed(t, shapes[2], "sr-a")
+	b.now = t0.Add(20 * time.Minute)
+	ack(b, heldWorkers(b), b.now.Add(-4*time.Minute))
+	b.cap.Engine = &staleWrite{b.eng}
+	if res := b.cap.Attempt(context.Background(), "sr-a"); res.Outcome != CaptureFailed {
+		t.Fatalf("fixture: want the capture failed, got %+v", res)
+	}
+	if held, left := b.eng.locks["sr-a"], strings.Join(b.eng.left, ","); held == "" || left != "sr-a" {
+		t.Fatalf("a lock that ran out must be left to expire: held by %q, left %q", held, left)
+	}
+}
+
+// Only the API server's answer that it applied nothing makes a failed
+// write one that cannot land later: a refusal (4xx) but its request
+// timeout, for every error joined. A transport error, a context that
+// ended, a server error or timeout, or an error of the engine's own may
+// still be applied.
+func TestMayHaveLanded(t *testing.T) {
+	pods := schema.GroupResource{Resource: "pods"}
+	transport := &url.Error{Op: "Patch", URL: "https://api/pods/w-0", Err: errors.New("connection reset by peer")}
+	for _, tc := range []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"none", nil, false},
+		{"conflict", apierrors.NewConflict(pods, "w-0", errors.New("changed")), false},
+		{"not found, wrapped", fmt.Errorf("pod w-0: %w", apierrors.NewNotFound(pods, "w-0")), false},
+		{"patch test failed", apierrors.NewInvalid(schema.GroupKind{Kind: "Pod"}, "w-0", nil), false},
+		{"too many requests", apierrors.NewTooManyRequests("slow down", 1), false},
+		{"all joined refused", errors.Join(apierrors.NewNotFound(pods, "a"), apierrors.NewConflict(pods, "b", nil)), false},
+		{"request timeout 408", apierrors.NewTimeoutError("timed out", 1), true},
+		{"server timeout 504", apierrors.NewServerTimeout(pods, "patch", 1), true},
+		{"internal error", apierrors.NewInternalError(errors.New("etcd")), true},
+		{"transport", transport, true},
+		{"deadline", fmt.Errorf("patch: %w", context.DeadlineExceeded), true},
+		{"engine's own", errors.New("member replaced"), true},
+		{"one joined may land", errors.Join(apierrors.NewNotFound(pods, "a"), transport), true},
+	} {
+		if got := mayHaveLanded(tc.err); got != tc.want {
+			t.Errorf("%s: mayHaveLanded(%v) = %v, want %v", tc.name, tc.err, got, tc.want)
+		}
+	}
+}
+
+// pendingRuleRefusal records the context its rule-recapture refusal is
+// written under, and fails it as a transport error would.
+type pendingRuleRefusal struct {
+	*fakeEngine
+	deadline time.Time
+	bounded  bool
+}
+
+func (e *pendingRuleRefusal) RefusedBeforeClaim(ctx context.Context, _ string, _ NamespaceAdmission, _ *Refusal) error {
+	e.deadline, e.bounded = ctx.Deadline()
+	return errors.New("connection reset by peer")
+}
+
+// The refusal told to the rule recapture is a write under the lock like
+// any other: bounded by the lock's validity, and one that may still land
+// leaves the lock to expire.
+func TestRuleRecaptureRefusalIsWrittenUnderTheLock(t *testing.T) {
+	b := newCaptureBed(t, shapes[0], "sr-a")
+	eng := &pendingRuleRefusal{fakeEngine: b.eng}
+	b.cap.Engine = eng
+	b.eng.preflight = refuse(ReasonTransport, "process 7 holds RDMA devices")
+	b.eng.validFor = time.Minute
+	start := time.Now()
+	res := b.cap.Attempt(context.Background(), "sr-a")
+	if res.Outcome != CaptureRefused || res.RuleRecaptureErr == "" {
+		t.Fatalf("fixture: want a refusal told to the rule recapture, got %+v", res)
+	}
+	if !eng.bounded || eng.deadline.Before(start) || eng.deadline.After(time.Now().Add(time.Minute)) {
+		t.Fatalf("the rule-recapture refusal was not bounded by the lock's validity (deadline %v, bounded %v)", eng.deadline, eng.bounded)
+	}
+	if held, left := b.eng.locks["sr-a"], strings.Join(b.eng.left, ","); held == "" || left != "sr-a" {
+		t.Fatalf("a rule-recapture refusal that may still land must leave the lock to expire: held by %q, left %q", held, left)
 	}
 }

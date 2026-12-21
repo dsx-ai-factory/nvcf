@@ -7,10 +7,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"sync/atomic"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 )
 
 // NamespaceLocks is a CaptureEngine that keeps one attempt at a time
@@ -23,8 +25,13 @@ type NamespaceLocks interface {
 	// keeps it until UnlockNamespace. When another holds it, the lock is
 	// nil and holder names who.
 	LockNamespace(ctx context.Context, ns, owner string) (lock NamespaceLock, holder string, err error)
-	// UnlockNamespace gives up owner's lock of ns, if it still holds it.
+	// UnlockNamespace gives up owner's lock of ns, if it still holds it:
+	// another may take it at once.
 	UnlockNamespace(ctx context.Context, ns, owner string)
+	// LeaveNamespace stops keeping owner's lock of ns without giving it
+	// up: another takes it only once it expires, after any write the
+	// attempt sent has been applied or ended by the API server.
+	LeaveNamespace(ns, owner string)
 }
 
 // NamespaceLock is a held namespace lock.
@@ -57,6 +64,10 @@ type nsLock struct {
 	// lost latches the lock's loss: once lost (or run out), every later
 	// write is refused, though a late renewal extends ValidUntil.
 	lost atomic.Bool
+	// unsure: a write made under the lock did not succeed (its context
+	// ended before it returned, or it failed), so it may still be
+	// applied: the lock is left to expire, not given up (withLock).
+	unsure atomic.Bool
 }
 
 type nsLockKey struct{}
@@ -93,6 +104,12 @@ func (c *Capturer) withLock(ctx context.Context, ns string) (context.Context, fu
 			lk.cancel()
 		}
 		if lk.held != nil {
+			if lk.unsure.Load() || lk.isLost() {
+				// A write may still land: no other attempt may hold the
+				// lock until it has (the lock's duration covers it).
+				lk.locks.LeaveNamespace(ns, lk.owner)
+				return
+			}
 			uctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), unlockTimeout)
 			defer cancel()
 			lk.locks.UnlockNamespace(uctx, ns, lk.owner)
@@ -195,13 +212,51 @@ func lockLost(ctx context.Context) bool {
 }
 
 // writeCtx bounds a write by the lock's validity: one that cannot finish
-// before it fails rather than land under the next holder. done releases
-// it.
-func writeCtx(ctx context.Context) (context.Context, context.CancelFunc) {
-	if lk := lockOf(ctx); lk != nil && lk.held != nil {
-		return context.WithDeadline(ctx, lk.held.ValidUntil())
+// before it fails rather than land under the next holder. done(err)
+// releases it, and notes a write that may still be applied (unsure): one
+// whose context ended before it returned, or that failed without the API
+// server's answer that it was not applied (mayHaveLanded). The lock is
+// then left to expire (another takes it only after any such write was
+// applied or dropped), not given up. Writes whose errors the engine keeps
+// pass nil.
+func writeCtx(ctx context.Context) (context.Context, func(error)) {
+	lk := lockOf(ctx)
+	if lk == nil || lk.held == nil {
+		return ctx, func(error) {}
 	}
-	return ctx, func() {}
+	wctx, cancel := context.WithDeadline(ctx, lk.held.ValidUntil())
+	return wctx, func(err error) {
+		if mayHaveLanded(err) || wctx.Err() != nil {
+			lk.unsure.Store(true) // may still land
+		}
+		cancel()
+	}
+}
+
+// mayHaveLanded reports whether a write that returned err may still be
+// applied by the API server: any error but the server's own answer that
+// it refused the request (a 4xx status other than 408, its request
+// timeout), for every error joined in err. A conflict, a pod gone or a
+// failed JSON-patch test is such an answer; a transport error, a context
+// that ended, a server error or an error the engine made up is not.
+func mayHaveLanded(err error) bool {
+	if err == nil {
+		return false
+	}
+	if j, ok := err.(interface{ Unwrap() []error }); ok {
+		for _, e := range j.Unwrap() {
+			if mayHaveLanded(e) {
+				return true
+			}
+		}
+		return false
+	}
+	var st apierrors.APIStatus
+	if errors.As(err, &st) && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+		code := st.Status().Code
+		return code < 400 || code >= 500 || code == http.StatusRequestTimeout
+	}
+	return true
 }
 
 // releaseEdge, unmarkCapturing and releaseWorkers are the engine's,
@@ -209,16 +264,16 @@ func writeCtx(ctx context.Context) (context.Context, context.CancelFunc) {
 func (c *Capturer) releaseEdge(ctx context.Context, edge []*corev1.Pod, reason, message string) {
 	if c.mayWrite(ctx) {
 		wctx, done := writeCtx(ctx)
-		defer done()
 		c.Engine.ReleaseEdge(wctx, edge, reason, message)
+		done(nil)
 	}
 }
 
 func (c *Capturer) unmarkCapturing(ctx context.Context, edge []*corev1.Pod) {
 	if c.mayWrite(ctx) {
 		wctx, done := writeCtx(ctx)
-		defer done()
 		c.Engine.UnmarkCapturing(wctx, edge)
+		done(nil)
 	}
 }
 
@@ -227,8 +282,9 @@ func (c *Capturer) releaseWorkers(ctx context.Context, ns string) error {
 		return errLockLost
 	}
 	wctx, done := writeCtx(ctx)
-	defer done()
-	return c.Engine.ReleaseWorkers(wctx, ns)
+	err := c.Engine.ReleaseWorkers(wctx, ns)
+	done(err)
+	return err
 }
 
 var errLockLost = errors.New("the attempt does not hold the namespace's lock")
