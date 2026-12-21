@@ -197,9 +197,12 @@ func firstEventErrorType(ctx context.Context, errorType string) string {
 
 // sseDataScanner finds the end of the first line that starts with "data:" in
 // a server-sent event stream read in chunks, so a partly received line does
-// not count. Comment lines such as ": ping" and other fields do not match.
+// not count. Comment lines such as ": ping" and other fields do not match,
+// and one leading byte order mark is skipped, as the SSE format requires.
 // Its zero value is ready to use.
 type sseDataScanner struct {
+	bom     int  // bytes of a leading byte order mark seen so far
+	started bool // past the point where a byte order mark can occur
 	midLine bool // the current line can no longer be a data line
 	matched int  // bytes of "data:" matched at the start of the current line
 	found   bool
@@ -207,11 +210,20 @@ type sseDataScanner struct {
 
 // scan reports true only for the chunk that ends the first data line.
 func (s *sseDataScanner) scan(p []byte) bool {
-	const field = "data:"
+	const field, bom = "data:", "\xef\xbb\xbf"
 	if s.found {
 		return false
 	}
 	for _, c := range p {
+		if !s.started {
+			if c == bom[s.bom] {
+				s.bom++
+				s.started = s.bom == len(bom)
+				continue
+			}
+			// A partial mark is not one, so the first line is not data.
+			s.started, s.midLine = true, s.bom > 0
+		}
 		switch {
 		case c == '\n' || c == '\r':
 			if s.matched == len(field) {
