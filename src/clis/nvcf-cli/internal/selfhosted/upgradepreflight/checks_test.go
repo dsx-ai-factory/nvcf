@@ -619,6 +619,30 @@ func TestVersionKeyMatchesTheGuideScript(t *testing.T) {
 	}
 }
 
+func TestNumericImageTags(t *testing.T) {
+	const key = "get deployments,statefulsets,daemonsets -A"
+	for _, tc := range []struct {
+		running, rendered string
+		want              report.Status
+	}{
+		{"20261221000000000002", "20261221000000000001", report.Failed},
+		{"20261221000000000001", "20261221000000000002", report.Satisfied},
+		{"3", "2", report.Failed},
+		{"v02.000", "v2.0", report.Satisfied},
+		{"v2.0", "v2.00.1", report.Satisfied},
+		{"v2.0", "v2", report.Failed},
+	} {
+		f := healthy()
+		f.answers[key] = strings.Replace(f.answers[key], "1.18.2", tc.running, 1)
+		f.render = strings.Replace(controlManifest, "1.28.4", tc.rendered, 1)
+		e := newEnv(t, f)
+		e.Compute = nil
+		if r := noImageMovesBack(t.Context(), e); r.Status != tc.want {
+			t.Errorf("%s -> %s: want %s, got %+v", tc.running, tc.rendered, tc.want, r)
+		}
+	}
+}
+
 func TestInstalledVersion(t *testing.T) {
 	cases := map[string]struct {
 		receipt string

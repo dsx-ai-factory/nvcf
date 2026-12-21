@@ -30,7 +30,6 @@ import (
 	"regexp"
 	"slices"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -557,19 +556,23 @@ func imagesMatchRelease(ctx context.Context, e *Env) report.Result {
 	return with(e.res("images-match-release", GroupConfig, report.Satisfied, "%d rendered images have the versions NVCF %s ships", matched, e.Release.Version), notes...)
 }
 
-// versionKey returns the numbers in a tag, the comparison key of the guide's
-// image-move script.
-func versionKey(tag string) []int {
-	var out []int
-	for _, n := range regexp.MustCompile(`\d+`).FindAllString(tag, -1) {
-		i, _ := strconv.Atoi(n)
-		out = append(out, i)
+var tagDigits = regexp.MustCompile(`\d+`)
+
+// Match the guide's numeric comparison even when a component exceeds int.
+// Keep each zero component as an empty string so it still counts in the key.
+func versionKey(tag string) []string {
+	parts := tagDigits.FindAllString(tag, -1)
+	for i := range parts {
+		parts[i] = strings.TrimLeft(parts[i], "0")
 	}
-	return out
+	return parts
 }
 
-func lessKey(a, b []int) bool {
+func lessKey(a, b []string) bool {
 	for i := 0; i < len(a) && i < len(b); i++ {
+		if len(a[i]) != len(b[i]) {
+			return len(a[i]) < len(b[i])
+		}
 		if a[i] != b[i] {
 			return a[i] < b[i]
 		}
