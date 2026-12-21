@@ -18,6 +18,7 @@ limitations under the License.
 package middleware
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
@@ -25,6 +26,8 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
 	"strings"
 	"testing"
 	"testing/iotest"
@@ -552,4 +555,165 @@ func TestResponseCompleteLabelsMatchClientDuration(t *testing.T) {
 			require.Equal(t, CallKindInference, kind.AsString())
 		})
 	}
+}
+
+func TestSSEDataScanner(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		chunks []string
+		want   int // index of the chunk that completes the first data line, -1 for none
+	}{
+		{name: "data first", chunks: []string{"data: {}\n\n"}, want: 0},
+		{name: "after ping", chunks: []string{": ping\n\n", "data: {}\n\n"}, want: 1},
+		{name: "after other field", chunks: []string{"event: message\ndata: {}\n\n"}, want: 0},
+		{name: "carriage return", chunks: []string{": ping\r\rdata:x"}, want: 0},
+		{name: "split field", chunks: []string{": ping\n\nda", "ta", ": {}"}, want: 2},
+		{name: "comment mentioning data", chunks: []string{": data: x\n\n"}, want: -1},
+		{name: "not at line start", chunks: []string{"xdata: x\n"}, want: -1},
+		{name: "field without colon", chunks: []string{"data\n\n"}, want: -1},
+		{name: "only once", chunks: []string{"data: a\n\n", "data: b\n\n"}, want: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var s sseDataScanner
+			got := -1
+			for i, chunk := range tc.chunks {
+				if s.scan([]byte(chunk)) {
+					require.Equal(t, -1, got, "scan matched twice")
+					got = i
+				}
+			}
+			require.Equal(t, tc.want, got)
+		})
+	}
+}
+
+func eventStreamTransport(body io.Reader) http.RoundTripper {
+	return clientMetricTestTransport(func(*http.Request) (*http.Response, error) {
+		h := http.Header{}
+		h.Set("Content-Type", "text/event-stream; charset=utf-8")
+		return &http.Response{StatusCode: 200, Header: h, Body: io.NopCloser(body)}, nil
+	})
+}
+
+func TestFirstEventRecordedAtFirstDataLine(t *testing.T) {
+	reader := useTestMeterProvider(t)
+	// MultiReader returns one part per Read, like chunks off the wire.
+	body := io.MultiReader(strings.NewReader(": ping\n\n"), strings.NewReader("data: {}\n\n"), strings.NewReader("data: [DONE]\n\n"))
+	resp, err := TracedRoundTripper(eventStreamTransport(body)).RoundTrip(completeTestRequest(t))
+	require.NoError(t, err)
+
+	_, err = resp.Body.Read(make([]byte, 64))
+	require.NoError(t, err)
+	require.Empty(t, histogramPoints(t, reader, firstEventMetricName), "a ping is not an event")
+
+	_, err = resp.Body.Read(make([]byte, 64))
+	require.NoError(t, err)
+	points := histogramPoints(t, reader, firstEventMetricName)
+	require.Len(t, points, 1)
+
+	_, err = io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	require.NoError(t, resp.Body.Close())
+
+	points = histogramPoints(t, reader, firstEventMetricName)
+	require.Len(t, points, 1)
+	require.EqualValues(t, 1, points[0].Count)
+	require.Equal(t, responseCompleteHistogramBoundaries, points[0].Bounds)
+	client := histogramPoints(t, reader, "http.client.request.duration")
+	require.Len(t, client, 1)
+	require.Equal(t, client[0].Attributes.ToSlice(), points[0].Attributes.ToSlice())
+	require.Len(t, histogramPoints(t, reader, completeMetricName), 1)
+}
+
+func TestFirstEventTagsStreamsEndedBeforeData(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		cancel    func(context.CancelCauseFunc)
+		deadline  bool
+		readAll   bool
+		wantError string
+	}{
+		{name: "caller canceled", cancel: func(c context.CancelCauseFunc) { c(nil) }, wantError: "canceled"},
+		{name: "deadline", deadline: true, wantError: "timeout"},
+		{name: "ended with only pings", readAll: true, wantError: "no_data"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reader := useTestMeterProvider(t)
+			ctx, cancel := context.WithCancelCause(context.Background())
+			t.Cleanup(func() { cancel(nil) })
+			if tc.deadline {
+				var stop context.CancelFunc
+				ctx, stop = context.WithDeadline(ctx, time.Now())
+				t.Cleanup(stop)
+			}
+			req := completeTestRequest(t).WithContext(ctx)
+			resp, err := TracedRoundTripper(eventStreamTransport(strings.NewReader(": ping\n\n"))).RoundTrip(req)
+			require.NoError(t, err)
+			if tc.cancel != nil {
+				tc.cancel(cancel)
+			}
+			if tc.readAll {
+				_, err = io.ReadAll(resp.Body)
+				require.NoError(t, err)
+			}
+			require.NoError(t, resp.Body.Close())
+
+			points := histogramPoints(t, reader, firstEventMetricName)
+			require.Len(t, points, 1)
+			require.EqualValues(t, 1, points[0].Count)
+			requireCompleteErrorType(t, points[0], tc.wantError)
+		})
+	}
+}
+
+func TestFirstEventSkipsOtherContentTypes(t *testing.T) {
+	reader := useTestMeterProvider(t)
+	transport := TracedRoundTripper(clientMetricTestTransport(func(*http.Request) (*http.Response, error) {
+		h := http.Header{}
+		h.Set("Content-Type", "application/json")
+		return &http.Response{StatusCode: 200, Header: h, Body: io.NopCloser(strings.NewReader("data: {}\n"))}, nil
+	}))
+	resp, err := transport.RoundTrip(completeTestRequest(t))
+	require.NoError(t, err)
+	_, err = io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	require.NoError(t, resp.Body.Close())
+	require.Empty(t, histogramPoints(t, reader, firstEventMetricName))
+	require.Len(t, histogramPoints(t, reader, completeMetricName), 1)
+}
+
+// A caller that gives up before the first token, through a real proxy, is
+// recorded as canceled at the time it went away.
+func TestFirstEventRecordsCallerCancelThroughProxy(t *testing.T) {
+	reader := useTestMeterProvider(t)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, ": ping\n\n")
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+	}))
+	t.Cleanup(upstream.Close)
+	target, err := url.Parse(upstream.URL)
+	require.NoError(t, err)
+	proxy := httptest.NewServer(&httputil.ReverseProxy{
+		Rewrite:   func(pr *httputil.ProxyRequest) { pr.SetURL(target) },
+		Transport: TracedRoundTripper(http.DefaultTransport),
+	})
+	t.Cleanup(proxy.Close)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, proxy.URL+"/v1/chat/completions", nil)
+	require.NoError(t, err)
+	resp, err := http.DefaultClient.Do(req)
+	require.NoError(t, err)
+	line, err := bufio.NewReader(resp.Body).ReadString('\n')
+	require.NoError(t, err)
+	require.Equal(t, ": ping\n", line)
+	require.Empty(t, histogramPoints(t, reader, firstEventMetricName))
+
+	cancel()
+	_ = resp.Body.Close()
+	require.Eventually(t, func() bool { return len(histogramPoints(t, reader, firstEventMetricName)) == 1 }, 5*time.Second, 10*time.Millisecond)
+	requireCompleteErrorType(t, histogramPoints(t, reader, firstEventMetricName)[0], "canceled")
 }

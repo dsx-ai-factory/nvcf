@@ -1332,6 +1332,24 @@ see separate call-kind and error-source series. The same labels are also
 recorded on `http_client_request_body_size_bytes`, so queries that aggregate
 that metric by all labels will see extra series too.
 
+### Upstream response body timing
+
+The client histogram stops when upstream response headers arrive. A
+non-streamed response gets them only after the whole answer, and an upstream
+can open a stream with headers and keep-alive comments before its first event.
+Two histograms time the body instead. They carry the client histogram's labels
+and add `error_type` only as listed:
+
+- `nvcf_vanity_gateway_upstream_response_complete_seconds` ends at the end of
+  the body. `error_type` is `aborted` or `read_error` when the body was closed
+  before EOF.
+- `nvcf_vanity_gateway_upstream_first_event_seconds` covers
+  `text/event-stream` responses only. It ends at the first line that starts
+  with `data:`, so comment lines such as `: ping` do not count. A stream that
+  ends before a data line is still recorded, with `error_type` `canceled` when
+  the caller went away, `timeout` when the request deadline passed, or
+  `no_data` otherwise.
+
 ### Request duration boundaries
 
 `http_server_request_duration_seconds` measures the full handler lifetime,
