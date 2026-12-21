@@ -352,6 +352,27 @@ class CreateInstanceServiceTest extends CreateInstancesTestBase {
         verify(clusterRepository).getClusterInfoByClusterId(DUMMY_CLUSTER_ID, false);
     }
 
+    @Test
+    void backendWithExplicitTargetsDoesNotDispatchToUnlistedGroupMember() {
+        var request = createInstanceRequestSchema(DUMMY_NON_BYOC_INSTANCE_TYPE,
+                DUMMY_BYOC_CLUSTER_GROUP_NAME, DUMMY_GPU, DUMMY_BYOC_NCA_ID, false);
+        var cluster = createClusterForByoc(DUMMY_BYOC_NCA_ID, DUMMY_BYOC_CLUSTER_GROUP_NAME,
+                PLATFORM_CLUSTER_GROUP_ID, DUMMY_CLUSTER_ID);
+        request.setClusters(Set.of("different-target"));
+        cluster.setClusterStatus(ClusterStatusEnum.READY);
+        cluster.setClusterProvider(ClusterProviderEnum.GDN);
+        when(nvcaClusterRepository.getAllClustersInAuthorizedAccount(DUMMY_BYOC_NCA_ID))
+                .thenReturn(List.of(cluster));
+        when(clusterRepository.getClusterInfoByClusterId(DUMMY_CLUSTER_ID, false))
+                .thenReturn(Optional.of(cluster));
+        when(icmsConfigurationProperties.isRequestStatusUpdateClusterValidationEnabled()).thenReturn(true);
+
+        var error = assertThrows(IcmsBadRequestException.class, () ->
+                createInstanceService.processInstanceRequest(TEST_CUSTOMER, request, new HashMap<>()));
+        assertTrue(error.getMessage().contains("no available clusters"));
+        verifyNoInteractions(byocCreateService, reservationProcessor);
+    }
+
     /**
      * Tests the targeted instance request flow with valid NCA ID and GPU.
      * This scenario occurs when a user wants to target specific clusters with valid parameters.
