@@ -835,3 +835,17 @@ The namespace the agent creates for model cache initialization.
 {{- define "nvcaop.modelCacheNamespace" -}}
 nvca-modelcache-init
 {{- end -}}
+
+{{/*
+Name of an agent ClusterRole and its ClusterRoleBinding. The argument is a
+list of the root context and a suffix; an empty suffix names the core role.
+The release name part is cut to 40 characters so that every suffix fits in
+63 characters and the operator can append suffixes to the core name.
+*/}}
+{{- define "nvcaop.agentRoleName" -}}
+{{- $root := index . 0 -}}
+{{- $suffix := index . 1 -}}
+{{- $base := printf "%s-agent" (include "nvcaop.fullname" $root | trunc 40 | trimSuffix "-") -}}
+{{- if $suffix -}}{{- $base = printf "%s-%s" $base $suffix -}}{{- end -}}
+{{- $base -}}
+{{- end -}}

@@ -229,6 +229,39 @@ func TestNamespaceBoundary(t *testing.T) {
 		t.Run("may not mark a namespace Kubernetes reserves", func(t *testing.T) {
 			deniedByGuard(t, patchLabels(b, operator, "kube-system", systemLabels()))
 		})
+		t.Run("grants the agent read access in its namespace", func(t *testing.T) {
+			for _, rb := range []*rbacv1.RoleBinding{
+				clusterRoleBinding(operatorNS, agentRole+"-read", "ClusterRole", agentSubject()),
+				clusterRoleBinding(operatorNS, agentRole+"-validator-reset", "Role", agentSubject()),
+			} {
+				_, err := operator.RbacV1().RoleBindings(operatorNS).Create(ctx, rb, metav1.CreateOptions{})
+				allowed(t, err)
+			}
+			rb, err := b.admin.RbacV1().RoleBindings(operatorNS).Get(ctx, agentRole+"-read", metav1.GetOptions{})
+			allowed(t, err)
+			_, err = operator.RbacV1().RoleBindings(operatorNS).Update(ctx, rb, updateDryRun)
+			allowed(t, err)
+		})
+		t.Run("may not grant itself read access", func(t *testing.T) {
+			rb := clusterRoleBinding(operatorNS, agentRole+"-read", "ClusterRole", operatorSubject())
+			rb.Name = "self-read"
+			_, err := operator.RbacV1().RoleBindings(operatorNS).Create(ctx, rb, dryRun())
+			deniedByGuard(t, err)
+		})
+		t.Run("may not grant read access outside its namespace", func(t *testing.T) {
+			_, err := operator.RbacV1().RoleBindings(systemNS).Create(ctx,
+				clusterRoleBinding(systemNS, agentRole+"-read", "ClusterRole", agentSubject()), dryRun())
+			deniedByGuard(t, err)
+		})
+		t.Run("grants mirror read access only in the configured mirror source", func(t *testing.T) {
+			// The chart's default mirror source is the operator namespace.
+			_, err := operator.RbacV1().RoleBindings(operatorNS).Create(ctx,
+				clusterRoleBinding(operatorNS, agentRole+"-mirror-read", "ClusterRole", agentSubject()), dryRun())
+			allowed(t, err)
+			_, err = operator.RbacV1().RoleBindings("kube-system").Create(ctx,
+				clusterRoleBinding("kube-system", agentRole+"-mirror-read", "ClusterRole", agentSubject()), dryRun())
+			deniedByGuard(t, err)
+		})
 		t.Run("writes the agent's objects in the system namespace", func(t *testing.T) {
 			_, err := operator.CoreV1().ConfigMaps(systemNS).Create(ctx, &corev1.ConfigMap{
 				ObjectMeta: metav1.ObjectMeta{Name: "agent-config"}}, dryRun())

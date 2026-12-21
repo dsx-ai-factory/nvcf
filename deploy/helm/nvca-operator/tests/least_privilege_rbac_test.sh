@@ -79,6 +79,55 @@ render "${old_api}"
 test -z "$(q "select(.kind == \"ValidatingAdmissionPolicy\" or .kind == \"ValidatingAdmissionPolicyBinding\") | .kind" "${old_api}")" ||
   fail "namespace guard is rendered for an API server that does not serve the policy API"
 
+# The chart ships the agent's ClusterRoles and bindings; the operator only
+# sets the binding subjects.
+env_role="$(q 'select(.kind == "Deployment") | .spec.template.spec.containers[] | .env[]? | select(.name == "NVCA_AGENT_ROLE_NAME") | .value' "${manifest}")"
+test "${env_role}" = "nvca-operator-helm-nvca-operator-agent" ||
+  fail "operator NVCA_AGENT_ROLE_NAME is '${env_role}', expected nvca-operator-helm-nvca-operator-agent"
+agent_bindings="$(q 'select(.kind == "ClusterRoleBinding" and (.metadata.name | test("-agent(-[a-z0-9-]+)?$"))) | .metadata.name' "${manifest}")"
+test "$(wc -l <<<"${agent_bindings}" | tr -d ' ')" = "4" || fail "expected 4 agent ClusterRoleBindings, got: ${agent_bindings}"
+test -z "$(q 'select(.kind == "ClusterRoleBinding" and (.metadata.name | test("-agent(-[a-z0-9-]+)?$"))) | .subjects // [] | .[] | .name' "${manifest}")" ||
+  fail "the chart binds an agent ClusterRole; the operator must set the subjects"
+for role in agent-read agent-mirror-read; do
+  test -z "$(q "select(.kind == \"ClusterRoleBinding\" and .roleRef.name == \"nvca-operator-helm-nvca-operator-${role}\") | .metadata.name" "${manifest}")" ||
+    fail "${role} is bound cluster-wide; it may only be bound per namespace"
+done
+reset_role='select(.kind == "Role" and .metadata.name == "nvca-operator-helm-nvca-operator-agent-validator-reset") | .rules[]'
+agent_writes="$(q "${reset_role} | select(.verbs[] | test(\"^(create|update|patch|delete|deletecollection|\\\\*)$\")) | (.resourceNames // []) | join(\",\")" "${manifest}")"
+test "${agent_writes}" = "cluster-validator-metrics-reset" ||
+  fail "the agent may write in the operator namespace beyond the validator reset request: '${agent_writes}'"
+
+# No agent ClusterRole grants Secret or ConfigMap access, impersonation,
+# escalate, bind, namespace writes, or workload writes.
+for role in $(q 'select(.kind == "ClusterRole" and (.metadata.name | test("-agent(-[a-z0-9-]+)?$"))) | .metadata.name' "${manifest}"); do
+  rules="select(.kind == \"ClusterRole\" and .metadata.name == \"${role}\") | .rules[]"
+  case "${role}" in
+    *-agent-read | *-agent-mirror-read) ;; # bound per namespace only, checked above
+    *)
+      test -z "$(q "${rules} | select(.apiGroups[] == \"\") | select(.resources[] | test(\"^(secrets|configmaps|\\\\*)$\")) | .verbs" "${manifest}")" ||
+        fail "agent ClusterRole ${role} grants Secret or ConfigMap access"
+      ;;
+  esac
+  test -z "$(q "${rules} | select(.verbs[] | test(\"^(impersonate|escalate|bind|\\\\*)$\")) | .resources" "${manifest}")" ||
+    fail "agent ClusterRole ${role} grants impersonate, escalate, or bind"
+  test -z "$(q "${rules} | select(.resources[] | test(\"^(namespaces|pods|pods/exec|pods/attach|deployments|replicasets|statefulsets|daemonsets|jobs|cronjobs|serviceaccounts|serviceaccounts/token|roles|rolebindings)$\")) | select(.verbs[] | test(\"^(create|update|patch|delete|deletecollection|\\\\*)$\")) | .resources" "${manifest}")" ||
+    fail "agent ClusterRole ${role} grants namespace or workload writes"
+done
+
+# Extra types allowed in the agent config are granted through the agent's
+# Kubernetes role.
+extra="${work_dir}/extra-types.yaml"
+render "${extra}" --set-string 'agentConfig.mergeConfig=cluster:
+  validationPolicy:
+    name: Unrestricted
+    allowedExtraKubernetesTypes:
+      - group: nvidia.com
+        kind: DynamoGraphDeployment
+        resource: dynamographdeployments
+        version: v1alpha1'
+test -n "$(q 'select(.kind == "ClusterRole" and .metadata.name == "nvca-operator-helm-nvca-operator-agent-k8s") | .rules[] | select(.resources[] == "dynamographdeployments") | .verbs' "${extra}")" ||
+  fail "an allowed extra type is missing from the agent's Kubernetes role"
+
 namespaced='select(.kind == "ClusterRole" and .metadata.name == "nvca-namespaced") | .rules[]'
 test -n "$(q "${namespaced} | select(.resources[] == \"secrets\") | .verbs" "${manifest}")" ||
   fail "nvca-namespaced is missing"

@@ -85,6 +85,28 @@ Important settings to review before deployment:
 
 The default values include development-oriented placeholders. Override them before using the chart in any shared or production environment.
 
+## Agent roles
+
+The chart ships the agent's cluster-wide ClusterRoles (`templates/agent-rbac.yaml`).
+None grants Secrets, ConfigMaps, impersonation, namespace writes, or writes to
+namespaced workloads; the agent gets those from `nvca-namespaced`, bound one
+RoleBinding per namespace NVCA owns. Each ClusterRoleBinding is installed
+without subjects. The operator sets the agent ServiceAccount as the subject of
+the bindings the NVCFBackend needs and clears the others:
+
+- `<release>-agent`: always.
+- `<release>-agent-node-labels`: with dynamic GPU discovery.
+- `<release>-agent-k8s`: for the Kubernetes backend. It includes the extra types the agent config allows.
+- `<release>-agent-nvlink`: for the Kubernetes backend with the NVLink-optimized attribute.
+
+The operator also grants the agent read access to Secrets and ConfigMaps in
+the operator namespace, read access to Secrets in a separate Secret mirror
+source, and delete of the cluster validator reset ConfigMap, each with one
+RoleBinding.
+
+These roles grant nothing beyond the agent ClusterRole `nvca` the operator
+creates at run time, which is still bound.
+
 ## Namespace guard
 
 On Kubernetes 1.30 or newer, where the ValidatingAdmissionPolicy API is

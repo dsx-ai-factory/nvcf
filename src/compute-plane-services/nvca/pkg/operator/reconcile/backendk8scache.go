@@ -189,6 +189,9 @@ type BackendK8sCache struct {
 	legacyFirstClassConfigWarningMu              sync.Mutex
 	legacyFirstClassConfigWarningResourceVersion string
 	legacyFirstClassConfigWarningSeen            bool
+
+	// agentRoleBase overrides the environment in tests; see agentRoleName.
+	agentRoleBase string
 }
 
 // BackendK8sCacheBuilder builds Backendk8sCache and start related K8s
@@ -1290,6 +1293,17 @@ func (bc *BackendK8sCache) syncNVCFBackend(ctx context.Context, nb *nvidiaiov1.N
 			log.WithError(err).Debug("Could not check NVCA namespace labels; retrying on the next sync")
 		} else {
 			log.WithError(err).Error("Could not restore NVCA namespace labels; retrying on the next sync")
+		}
+	}
+
+	// Bind the agent to the chart's agent roles on every sync. The agent
+	// ClusterRole this operator creates still grants the same, so a failure
+	// is logged and retried without stopping the sync.
+	if err := bc.reconcileAgentRoles(ctx, nbMerged); err != nil {
+		if k8sutil.IsTransientK8sError(err) {
+			log.WithError(err).Debug("Could not bind the agent to its chart roles; retrying on the next sync")
+		} else {
+			log.WithError(err).Error("Could not bind the agent to its chart roles; retrying on the next sync")
 		}
 	}
 

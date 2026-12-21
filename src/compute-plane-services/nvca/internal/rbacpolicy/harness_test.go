@@ -57,6 +57,7 @@ const (
 	guardName    = "nvca-operator-helm-nvca-operator-namespace-guard"
 	namespaced   = "nvca-namespaced"
 	legacyRole   = "nvca"
+	agentRole    = "nvca-operator-helm-nvca-operator-agent"
 	witKey       = "nvca.nvcf.nvidia.io/workload-instance-type"
 	instanceSA   = "miniservice-instance-permissions"
 )
@@ -129,6 +130,15 @@ func newBoundary(t *testing.T) *boundary {
 		Subjects:   []rbacv1.Subject{agentSubject()},
 	}, metav1.CreateOptions{})
 	b.must(err)
+	// The operator also binds the agent to the chart's agent ClusterRoles,
+	// which grant nothing beyond that role.
+	for _, suffix := range []string{"", "-node-labels", "-k8s"} {
+		crb, err := b.admin.RbacV1().ClusterRoleBindings().Get(ctx, agentRole+suffix, metav1.GetOptions{})
+		b.must(err)
+		crb.Subjects = []rbacv1.Subject{agentSubject()}
+		_, err = b.admin.RbacV1().ClusterRoleBindings().Update(ctx, crb, metav1.UpdateOptions{})
+		b.must(err)
+	}
 	b.waitForGuard()
 	return b
 }

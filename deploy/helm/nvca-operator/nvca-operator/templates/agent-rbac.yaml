@@ -1,0 +1,233 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+{{- /*
+The agent's cluster-wide access. The chart owns every ClusterRole the agent is
+bound to, so the operator writes no RBAC rules for them. Each
+ClusterRoleBinding is created without subjects: the operator sets the agent
+ServiceAccount, which depends on the NVCFBackend, as the only subject of the
+bindings whose role the NVCFBackend needs, and clears the others. The roleRef
+of a binding cannot change, so the operator can only choose who holds these
+roles.
+
+None of these roles grants Secrets, ConfigMaps, impersonation, namespace
+writes, or writes to namespaced workloads. The agent gets those from
+nvca-namespaced, bound one RoleBinding per namespace NVCA owns. Until the
+agent ClusterRole the operator creates at run time is removed, it still holds
+them cluster-wide as well.
+*/}}
+{{- $fullname := include "nvcaop.fullname" . }}
+{{- $read := list "get" "list" "watch" }}
+{{- $crud := list "get" "list" "watch" "create" "update" "delete" "patch" }}
+{{- $crudCollection := list "get" "list" "watch" "create" "update" "delete" "deletecollection" "patch" }}
+{{- $effective := include "nvcaop.effectiveAgentConfig" . | fromYaml | default dict }}
+{{- $cluster := get $effective "cluster" | default dict }}
+{{- $policy := get $cluster "validationPolicy" | default dict }}
+{{- $extraTypes := get $policy "allowedExtraKubernetesTypes" | default list }}
+# Always bound: cluster-scoped storage and NVCA custom resources.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ include "nvcaop.agentRoleName" (list . "") }}
+  labels:
+    {{- include "nvcaop.labels" . | nindent 4 }}
+rules:
+- apiGroups: [""]
+  resources: ["persistentvolumes"]
+  verbs: {{ $crudCollection | toJson }}
+- apiGroups: [""]
+  resources: ["nodes"]
+  verbs: {{ $read | toJson }}
+- apiGroups: ["nvca.nvcf.nvidia.io"]
+  resources: ["icmsrequests"]
+  verbs: {{ $crud | toJson }}
+- apiGroups: ["nvca.nvcf.nvidia.io"]
+  resources: ["icmsrequests/status"]
+  verbs: ["get", "update", "patch"]
+- apiGroups: ["nvca.nvcf.nvidia.io"]
+  resources: ["modelcachebindings", "modelcachebindings/status", "storagerequests", "storagerequests/status"]
+  verbs: {{ $crud | toJson }}
+- apiGroups: ["storage.k8s.io"]
+  resources: ["storageclasses", "volumeattachments"]
+  verbs: {{ $crudCollection | toJson }}
+- apiGroups: ["storage.k8s.io"]
+  resources: ["csidrivers"]
+  verbs: {{ $read | toJson }}
+- apiGroups: ["security.openshift.io"]
+  resources: ["securitycontextconstraints"]
+  resourceNames: ["nonroot"]
+  verbs: ["use"]
+- apiGroups: ["admissionregistration.k8s.io"]
+  resources: ["mutatingwebhookconfigurations", "validatingwebhookconfigurations"]
+  resourceNames: ["nvca"]
+  verbs: {{ $read | toJson }}
+# NvSnapFunctionState tracks checkpoint state per function version. It is
+# used only when the NvSnapCheckpointRestore feature flag is on.
+- apiGroups: ["nvsnap.nvcf.nvidia.io"]
+  resources: ["nvsnapfunctionstates", "nvsnapfunctionstates/status"]
+  verbs: {{ $crud | toJson }}
+---
+# Bound with dynamic GPU discovery: the node label updater writes GPU labels.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ include "nvcaop.agentRoleName" (list . "node-labels") }}
+  labels:
+    {{- include "nvcaop.labels" . | nindent 4 }}
+rules:
+- apiGroups: [""]
+  resources: ["nodes"]
+  verbs: ["get", "list", "watch", "update", "patch"]
+---
+# Bound for the Kubernetes backend: cluster-wide reads for the agent's
+# watches, events, MiniServices, and the extra types the agent config allows.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ include "nvcaop.agentRoleName" (list . "k8s") }}
+  labels:
+    {{- include "nvcaop.labels" . | nindent 4 }}
+rules:
+- apiGroups: [""]
+  resources:
+  - serviceaccounts
+  - namespaces
+  - pods
+  - pods/log
+  - pods/status
+  - events
+  - services
+  - persistentvolumeclaims
+  - persistentvolumeclaims/status
+  - resourcequotas
+  verbs: {{ $read | toJson }}
+- apiGroups: [""]
+  resources: ["persistentvolumes/status"]
+  verbs: {{ $crud | toJson }}
+# The event recorder writes events about cluster-scoped objects, such as
+# MiniServices, into the default namespace.
+- apiGroups: [""]
+  resources: ["events"]
+  verbs: ["create", "patch", "update"]
+- apiGroups: ["batch"]
+  resources: ["jobs", "cronjobs"]
+  verbs: {{ $read | toJson }}
+- apiGroups: ["apps"]
+  resources: ["replicasets", "deployments", "statefulsets"]
+  verbs: {{ $read | toJson }}
+- apiGroups: ["networking.k8s.io"]
+  resources: ["networkpolicies"]
+  verbs: {{ $read | toJson }}
+- apiGroups: ["node.k8s.io"]
+  resources: ["runtimeclasses"]
+  verbs: {{ $read | toJson }}
+- apiGroups: ["rbac.authorization.k8s.io"]
+  resources: ["roles", "rolebindings"]
+  verbs: {{ $read | toJson }}
+- apiGroups: ["coordination.k8s.io"]
+  resources: ["leases"]
+  verbs: {{ $read | toJson }}
+- apiGroups: ["scheduling.run.ai"]
+  resources: ["queues"]
+  verbs: {{ $read | toJson }}
+- apiGroups: ["nvca.nvcf.nvidia.io"]
+  resources: ["miniservices", "miniservices/status"]
+  verbs: {{ $crud | toJson }}
+- apiGroups: ["run.ai"]
+  resources: ["kartas"]
+  verbs: {{ $read | toJson }}
+{{- range $extraTypes }}
+# Extra type allowed by the agent config. It may be cluster-scoped, so it is
+# granted cluster-wide; the namespace guard confines namespaced writes of it.
+- apiGroups: [{{ .group | quote }}]
+  resources: [{{ .resource | quote }}]
+  verbs: {{ $crud | toJson }}
+{{- end }}
+---
+# Bound for the Kubernetes backend when the NVLink-optimized attribute is set.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ include "nvcaop.agentRoleName" (list . "nvlink") }}
+  labels:
+    {{- include "nvcaop.labels" . | nindent 4 }}
+rules:
+- apiGroups: ["resource.nvidia.com"]
+  resources: ["computedomains"]
+  verbs: {{ $crudCollection | toJson }}
+- apiGroups: ["resource.k8s.io"]
+  resources: ["resourceclaims", "resourceclaimtemplates"]
+  verbs: {{ $crudCollection | toJson }}
+- apiGroups: ["resource.k8s.io"]
+  resources: ["deviceclasses", "resourceslices"]
+  verbs: {{ $read | toJson }}
+- apiGroups: ["apps"]
+  resources: ["daemonsets"]
+  verbs: {{ $read | toJson }}
+{{- range list "" "node-labels" "k8s" "nvlink" }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ include "nvcaop.agentRoleName" (list $ .) }}
+  labels:
+    {{- include "nvcaop.labels" $ | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ include "nvcaop.agentRoleName" (list $ .) }}
+{{- end }}
+---
+# Read access the operator grants the agent, one RoleBinding per namespace:
+# the operator namespace, for the cluster validator's ConfigMaps and the
+# Secrets the agent mirrors by default.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ include "nvcaop.agentRoleName" (list . "read") }}
+  labels:
+    {{- include "nvcaop.labels" . | nindent 4 }}
+rules:
+- apiGroups: [""]
+  resources: ["secrets", "configmaps"]
+  verbs: {{ $read | toJson }}
+---
+# Read access to the Secrets the agent mirrors from a source namespace other
+# than the operator namespace.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ include "nvcaop.agentRoleName" (list . "mirror-read") }}
+  labels:
+    {{- include "nvcaop.labels" . | nindent 4 }}
+rules:
+- apiGroups: [""]
+  resources: ["secrets"]
+  verbs: {{ $read | toJson }}
+---
+# The agent's only write in the operator namespace: deleting the cluster
+# validator's reset request once it has handled it.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "nvcaop.agentRoleName" (list . "validator-reset") }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "nvcaop.labels" . | nindent 4 }}
+rules:
+- apiGroups: [""]
+  resources: ["configmaps"]
+  resourceNames: ["cluster-validator-metrics-reset"]
+  verbs: ["delete"]
