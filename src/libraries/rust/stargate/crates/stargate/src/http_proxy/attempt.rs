@@ -367,6 +367,7 @@ fn record_proxy_attempt_start(
 ) {
     info!(
         request_id = %run.request.request_inputs.request_id,
+        attempt = run.attempt_counters.attempt,
         routing_key = ?run.request.request_inputs.target.routing_key,
         model_id = %run.model_id(),
         input_tokens = run.request.request_inputs.input_tokens,
@@ -727,7 +728,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn proxy_attempt_start_logs_request_id_at_info() {
+    async fn proxy_attempt_start_logs_request_id_and_attempt_at_info() {
         let app = test_proxy_app_state();
         let target = RoutingTargetKey::new(None, "model-a");
         let resolution = app
@@ -759,7 +760,8 @@ mod tests {
             replay_body: ReplayableRequestBody::new(&HeaderMap::new(), Body::empty(), 1024)
                 .unwrap(),
         };
-        let run = ProxyRequestRun::new(&app, request);
+        let mut run = ProxyRequestRun::new(&app, request);
+        run.attempt_counters.attempt = 2;
         let logs = CapturedLogs::default();
         let writer = logs.clone();
         let subscriber = tracing_subscriber::fmt()
@@ -780,8 +782,9 @@ mod tests {
                     && line
                         .split_whitespace()
                         .any(|field| field == "request_id=req-1")
+                    && line.split_whitespace().any(|field| field == "attempt=2")
             }),
-            "expected the proxy attempt INFO event to include request_id=req-1, got {output}"
+            "expected the proxy attempt INFO event to include request_id=req-1 and attempt=2, got {output}"
         );
     }
 
