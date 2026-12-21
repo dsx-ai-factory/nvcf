@@ -375,6 +375,13 @@ rules:
       - "nvca-operator-helm-nvca-operator-agent-mirror-read"
       - "nvca-operator-helm-nvca-operator-agent-validator-reset"
     verbs: ["update", "patch"]
+  # It removes the agent's mirror read binding from a former Secret mirror
+  # source. The namespace guard limits this to bindings that name only agents.
+  - apiGroups: ["rbac.authorization.k8s.io"]
+    resources: ["rolebindings"]
+    resourceNames:
+      - "nvca-operator-helm-nvca-operator-agent-mirror-read"
+    verbs: ["delete"]
   # The chart owns every ClusterRole and ClusterRoleBinding. The operator only
   # sets the subjects of the agent's bindings, whose roleRef cannot change,
   # clears the cleanup finalizer from its own, and deletes the agent role and

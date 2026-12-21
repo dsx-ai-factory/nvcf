@@ -125,7 +125,7 @@ for role in $(q 'select(.kind == "ClusterRole" and (.metadata.name | test("-agen
   fi
   test -z "$(q "${rules} | select(.verbs[] | test(\"^(impersonate|escalate|bind|\\\\*)$\")) | .resources" "${manifest}")" ||
     fail "agent ClusterRole ${role} grants impersonate, escalate, or bind"
-  test -z "$(q "${rules} | select(.resources[] | test(\"^(namespaces|pods|pods/exec|pods/attach|deployments|replicasets|statefulsets|daemonsets|jobs|cronjobs|serviceaccounts|serviceaccounts/token|roles|rolebindings)$\")) | select(.verbs[] | test(\"^(create|update|patch|delete|deletecollection|\\\\*)$\")) | .resources" "${manifest}")" ||
+  test -z "$(q "${rules} | select(.resources[] | test(\"^(namespaces|pods|pods/exec|pods/attach|deployments|replicasets|statefulsets|daemonsets|jobs|cronjobs|serviceaccounts|serviceaccounts/token|roles|rolebindings|\\\\*)$\")) | select(.verbs[] | test(\"^(create|update|patch|delete|deletecollection|\\\\*)$\")) | .resources" "${manifest}")" ||
     fail "agent ClusterRole ${role} grants namespace or workload writes"
 done
 
@@ -172,7 +172,7 @@ while IFS= read -r role; do
   if [ -n "$(q "${rules} | select(.verbs[] == \"bind\") | select((.resourceNames // []) | length == 0) | .resources" "${manifest}")" ]; then
     fail "cluster-wide ClusterRole ${role} grants bind without resourceNames"
   fi
-  if ! grep -qxF -- "${role}" <<<"${hooks}" && [ -n "$(q "${rules} | select(.resources[] | test(\"^(pods|pods/exec|pods/attach|deployments|replicasets|statefulsets|daemonsets|jobs|cronjobs|serviceaccounts/token)$\")) | select(.verbs[] | test(\"^(create|update|patch|\\\\*)$\")) | .resources" "${manifest}")" ]; then
+  if ! grep -qxF -- "${role}" <<<"${hooks}" && [ -n "$(q "${rules} | select(.resources[] | test(\"^(pods|pods/exec|pods/attach|deployments|replicasets|statefulsets|daemonsets|jobs|cronjobs|serviceaccounts/token|\\\\*)$\")) | select(.verbs[] | test(\"^(create|update|patch|delete|deletecollection|\\\\*)$\")) | .resources" "${manifest}")" ]; then
     fail "cluster-wide ClusterRole ${role} grants workload writes"
   fi
 done <<<"${cluster_bound}"
